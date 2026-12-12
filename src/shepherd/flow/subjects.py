@@ -1,9 +1,10 @@
-"""主体核验 —— 凭据 → 主体，五级判定逐级分离（批 2 + #28 P1b）。
+"""主体核验 —— 凭据 → 主体，六级判定逐级分离（批 2 + #28 P1b + #51 P5a）。
 
 依据（唯一权威）：
 
 - ``docs/design/api-and-state-integrity.md`` §4.3（逐级判定）/ §4.4（撤权三粒度）
-- ``docs/design/agent-ownership.md`` §6.2（核验链从四级变五级）
+- ``docs/design/agent-ownership.md`` §8（核验链：authenticated → account_active →
+  ownership → grant → project_authorized → task_responsible）
 - ``docs/contracts/api-v1.yaml``（错误码枚举）
 - ``docs/design/account-identity.md``（凭据 = ``agent_keys``：一机一把、只存哈希）
 
@@ -17,8 +18,11 @@
 2. ``account_active`` —— 账号存在且未停用
 3. ``ownership`` —— **只对 ``kind=agent``**：有没有归属绑定 / 绑定还有效吗 /
    owner 还活着吗 / 凭据版本是不是绑定的那一版（人类 / app 主体直接通过）
-4. ``project_authorized`` —— 项目成员且角色够（直接复用 :func:`shepherd.flow.authz.may`）
-5. ``task_responsible`` —— 是这条任务的派发对象，或持有该任务未过期的租约
+4. ``grant`` —— **只对 ``kind=agent``**：这次动作要的作用域授没授（授权是天花板）
+5. ``project_authorized`` —— 项目成员且角色够（直接复用 :func:`shepherd.flow.authz.may`）；
+   智能体自己行动时，**owner 的角色也必须够**（#51 P5a：owner 自己做不了的事，
+   不该由分身代做）
+6. ``task_responsible`` —— 是这条任务的派发对象，或持有该任务未过期的租约
 
 🔴 **「在线」不参与任何一级**（``ONLINE_IS_NOT_A_LEVEL``，写死在代码里）：
 本模块**不读**任何存活表、连接表、上报表。执行体随时可以下线，状态推进不该取决于
@@ -52,22 +56,30 @@ from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz
 from shepherd.flow import credentials as credential_store
+from shepherd.flow import grant_policy
 
 logger = logging.getLogger(__name__)
 
-# ── 五级（顺序即判定顺序）──
+# ── 六级（顺序即判定顺序）──
 
 LEVEL_AUTHENTICATED = "authenticated"
 LEVEL_ACCOUNT_ACTIVE = "account_active"
 #: #28 P1b 新增的**归属级**。只对 ``kind=agent`` 生效 —— 归属是「智能体 → 人类」的
 #: 关系，把人类 / app 卷进来只会给它们凭空多一个失败点（卡片硬边界：零回归）。
 LEVEL_OWNERSHIP = "ownership"
+#: #51 P5a 新增的**授权级**（授权天花板）。同样只对 ``kind=agent`` 生效：
+#: 人类 / app 没有「授权表」这回事，它们的权限就是它们的项目角色。
+#: 位置在归属之后、项目之前 —— 先证明「你是谁、归谁」，再说「你能做这项动作吗」，
+#: 最后才谈「这个项目让不让你做」。没有 ``action`` 可言的调用（读自己绑定等）
+#: **不评估**这一级（不评估 ≠ 通过）。
+LEVEL_GRANT = "grant"
 LEVEL_PROJECT_AUTHORIZED = "project_authorized"
 LEVEL_TASK_RESPONSIBLE = "task_responsible"
 LEVELS: tuple[str, ...] = (
     LEVEL_AUTHENTICATED,
     LEVEL_ACCOUNT_ACTIVE,
     LEVEL_OWNERSHIP,
+    LEVEL_GRANT,
     LEVEL_PROJECT_AUTHORIZED,
     LEVEL_TASK_RESPONSIBLE,
 )
@@ -117,6 +129,26 @@ OWNERSHIP_CODES: frozenset[str] = frozenset(
     }
 )
 
+# ── 第四级 · 授权（#51 P5a）· 码的真源在 ``flow/grant_policy`` ─────────────
+#: 绑定有效、但这次动作要的作用域没授（或该动作永不授予智能体）。
+CODE_GRANT_MISSING = grant_policy.CODE_GRANT_MISSING
+#: 智能体有授权，但它的 owner 在目标项目里的角色不够做这个动作。
+CODE_OWNER_FORBIDDEN_ROLE = grant_policy.CODE_OWNER_FORBIDDEN_ROLE
+#: 身份维度（``X-Shepherd-Acting-As``）只能用在智能体凭据上 —— 人类 / app 没有
+#: 「代表谁行动」这回事（它们本来就只有自己的身份）。400：请求形状不对。
+CODE_ACTING_AS_NOT_SUPPORTED = "acting_as_not_supported"
+#: 身份维度取值非法（只认 ``self`` / ``owner``，大小写不敏感）。400。
+CODE_INVALID_ACTING_AS = "invalid_acting_as"
+
+#: 授权级的全部**拒绝码**（一律 403；顺序无关）。
+GRANT_CODES: frozenset[str] = frozenset(
+    {CODE_GRANT_MISSING, CODE_OWNER_FORBIDDEN_ROLE}
+)
+#: 身份维度相关的**参数**拒绝码（一律 400 —— 这是请求形状错，不是权限不够）。
+ACTING_AS_CODES: frozenset[str] = frozenset(
+    {CODE_ACTING_AS_NOT_SUPPORTED, CODE_INVALID_ACTING_AS}
+)
+
 #: 账号状态的两种口径（大小写不敏感）。空串 = 老数据未填 ⇒ 视为 active。
 _DISABLED_STATUSES = frozenset({"disabled", "suspended", "revoked", "locked", "deleted"})
 _ACTIVE_STATUSES = frozenset({"active", "enabled", "ok", ""})
@@ -142,6 +174,11 @@ class Credential:
     不相等 ⇒ ``authz_stale``（撤销 / 换绑 / 改授权之后，旧凭据的下一次请求即失效，
     不必批量吊销 key）。存量凭据这一列如实为 ``0``（本列存在之前签发），
     它同时是 **legacy 放行** 的判据之一（见 :func:`_check_ownership`）。
+
+    ``acting_as`` 是这次调用**以谁的身份**行动（``self`` / ``owner``，#51 P5a）：
+    它**不是**凭据属性，而是请求头 ``X-Shepherd-Acting-As`` 解析出来的**本次**身份
+    维度（``api/auth.py`` 负责解析与「只允许智能体用」的判定）。放在凭据对象上是因为
+    它必须和 uid 一起进判定函数 —— 判定链只有一个入参入口。
     """
 
     uid: str
@@ -151,10 +188,17 @@ class Credential:
     verified: bool = True
     owner_uid: str = ""
     authz_revision: int = 0
+    acting_as: str = grant_policy.ACTING_AS_SELF
 
     @property
     def normalized_uid(self) -> str:
         return str(self.uid or "").strip()
+
+    @property
+    def normalized_acting_as(self) -> str:
+        """归一化后的身份维度；空/未知 ⇒ ``self``（**不猜 owner** —— 那是提权方向）。"""
+        value = grant_policy.normalize_acting_as(self.acting_as)
+        return value if value in grant_policy.ACTING_AS_VALUES else grant_policy.ACTING_AS_SELF
 
     def to_dict(self) -> dict[str, Any]:
         """对外形状：**不含**任何凭据材料（没有哈希、没有明文）。"""
@@ -165,6 +209,7 @@ class Credential:
             "device_label": self.device_label,
             "authz_epoch": int(self.authz_epoch or 0),
             "authz_revision": int(self.authz_revision or 0),
+            "acting_as": self.normalized_acting_as,
         }
 
 
@@ -222,6 +267,10 @@ class Subject:
     前者是凭据签发时的绑定版本（P2 的 grant 判定直接拿它比），后者标记「这是一把
     存量凭据，账本里还没有它的归属」——放行但留痕（warning + 标记），不是一条
     可复用的长期豁免。
+
+    ``acting_as`` 是本次调用的**身份维度**（``self`` / ``owner``）：决定授权查哪一组
+    作用域、以及项目角色按谁算。``project_role`` 是**实际用于授权**的那个身份的角色
+    （``self`` ⇒ 智能体自己的；``owner`` ⇒ owner 的）。
     """
 
     uid: str
@@ -237,6 +286,7 @@ class Subject:
     claim_fence: int | None = None
     authz_revision: int = 0
     legacy_unbound: bool = False
+    acting_as: str = grant_policy.ACTING_AS_SELF
     checks: tuple[Check, ...] = field(default_factory=tuple)
 
     @property
@@ -281,6 +331,7 @@ class Subject:
             "claim_fence": self.claim_fence,
             "authz_revision": int(self.authz_revision or 0),
             "legacy_unbound": bool(self.legacy_unbound),
+            "acting_as": str(self.acting_as or grant_policy.ACTING_AS_SELF),
             "verified": self.verified,
             "code": self.code,
             "failed_level": self.failed_level,
@@ -676,17 +727,135 @@ def _check_ownership(
     )
 
 
-def _check_project(uid: str, project_id: str, action: str, conn: sqlite3.Connection | None) -> Check:
-    decision = authz.may(uid, project_id, action, conn=conn)
-    if decision.allowed:
+def _check_grant(
+    credential: Credential | None,
+    *,
+    acting_as: str,
+    action: str,
+) -> Check:
+    """第四级 · 授权（#51 P5a）—— 只对 ``kind=agent`` 生效。
+
+    判的是「这次动作要的作用域，这个智能体有没有」。三件事**刻意分开报**：
+
+    1. 动作用的作用域**永不授予智能体**（``grant_policy.ACTION_GRANT_SCOPE`` 里显式
+       ``None``：验收 / Gate 裁定 / 销毁项目……）⇒ ``grant_missing``，detail 里写明
+       「永不授予」—— 这与「还没授」处理动作不同（前者找谁都没用）。
+    2. 作用域存在、但授权表里没有 ⇒ ``grant_missing``。
+    3. 动作根本不在 ``authz.ACTION_MIN_ROLE`` 里 ⇒ ``unknown_action``（fail closed）：
+       一个不认识的 action 不能因为「查不到映射」就当成「不需要授权」。
+
+    ``acting_as=owner`` 时查 ``:owner`` 列（``grant_policy.action_owner_scope``）：
+    **不**接受用 self 作用域顶替 —— 那会让「以 owner 身份读 issue」靠一条 self 授权
+    伪装出来（设计 §四「作用域自带身份维度」）。
+
+    授权是**天花板**，不是 ACL 替代品：这里给的是「能不能做这类事」，项目成员与角色
+    仍由下一级判定。
+    """
+    uid = credential.normalized_uid if credential is not None else ""
+    act = str(action or "").strip()
+    if not uid:
+        return Check(LEVEL_GRANT, False, CODE_UNAUTHORIZED, "无主体")
+
+    scope = grant_policy.scope_for_action(act, acting_as)
+    if scope is None:
+        if act in authz.ACTION_MIN_ROLE:
+            return Check(
+                LEVEL_GRANT,
+                False,
+                CODE_GRANT_MISSING,
+                f"action={act} 永不授予智能体（授权清单里显式为 None）",
+            )
         return Check(
-            LEVEL_PROJECT_AUTHORIZED, True, "", f"role={decision.role} action={action}"
+            LEVEL_GRANT, False, CODE_UNKNOWN_ACTION, f"未知 action={act}（fail closed）"
+        )
+
+    grants = ownership.grant_rows_of(uid)
+    # 查哪一列由**作用域自己**决定（``:owner`` ⇒ owner 列）。owner 模式撞上没有
+    # owner 变体的作用域时，映射退回 self 作用域，这里也随它退回 self 列 ——
+    # 否则「退回」等于「永远查不到」。
+    dimension = grant_policy.lookup_dimension(scope, acting_as)
+    if not grant_policy.has_scope(uid, scope, dimension, grants=grants):
+        return Check(
+            LEVEL_GRANT,
+            False,
+            CODE_GRANT_MISSING,
+            f"action={act} 需要 scope={scope} acting_as={acting_as}："
+            f"现有授权 {len(grants)} 项未覆盖（fail closed）",
         )
     return Check(
-        LEVEL_PROJECT_AUTHORIZED,
-        False,
-        decision.code,
-        f"action={action} role={decision.role or '-'} {decision.detail}".strip(),
+        LEVEL_GRANT, True, "", f"action={act} scope={scope} acting_as={acting_as}"
+    )
+
+
+def _check_project(
+    uid: str,
+    project_id: str,
+    action: str,
+    conn: sqlite3.Connection | None,
+    *,
+    owner_uid: str = "",
+    owner_ceiling: bool = False,
+) -> Check:
+    """第五级 · 项目授权：``uid`` 在该项目里的角色够不够做 ``action``。
+
+    ``owner_ceiling``（#51 P5a）只给 ``kind=agent`` + ``acting_as=self`` 用：智能体
+    自己的角色够了还不够，**绑定的 owner 也要够**。理由不是「多一道检查更安全」，
+    而是权力来源：以 ``self`` 身份做的事，用的是「owner 把这件事交给了它」的授权 ——
+    owner 自己在目标项目里都做不了的事，不该由它的分身代做（否则就是一个绕过 owner
+    自身角色的提权面）。
+
+    **天花板只对「owner 在该项目里有成员行」生效**：owner 若不是这个项目的成员，
+    就没有一个可以施加的上限（智能体的项目权限来自项目管理员把它拉进项目这件事）。
+    这一条是**边界声明**，不是遗漏 —— 见下面 ``CODE_FORBIDDEN_PROJECT`` 分支。
+
+    ``acting_as=owner`` 时不叠加这一条：那时项目角色**本来就按 owner 算**，
+    再判一次是同一件事。
+
+    失败码分三档，互不替代：acting 身份不是成员 ⇒ ``forbidden_project``（对外 404）；
+    角色不足 ⇒ ``forbidden_role``；owner 角色不足 ⇒ ``owner_forbidden_role``。
+    """
+    decision = authz.may(uid, project_id, action, conn=conn)
+    if not decision.allowed:
+        return Check(
+            LEVEL_PROJECT_AUTHORIZED,
+            False,
+            decision.code,
+            f"action={action} role={decision.role or '-'} {decision.detail}".strip(),
+        )
+    if owner_ceiling:
+        owner = str(owner_uid or "").strip()
+        if not owner:
+            # 绑定有效却拿不到 owner？只能是脏数据 —— 不放行，也不猜一个 owner 出来。
+            return Check(
+                LEVEL_PROJECT_AUTHORIZED,
+                False,
+                CODE_OWNER_FORBIDDEN_ROLE,
+                f"action={action} owner 不可得（fail closed）",
+            )
+        owner_decision = authz.may(owner, project_id, action, conn=conn)
+        if not owner_decision.allowed:
+            if owner_decision.code == authz.CODE_FORBIDDEN_PROJECT:
+                # owner 在这个项目里**没有成员行** ⇒ 没有天花板可施加。
+                #
+                # 天花板的前提是「owner 在这个项目里表达过一个上限」。不是成员，就没有
+                # 那个上限：此时智能体的项目权限来自**项目管理员把它拉进来**（成员管理
+                # 本身是 owner 档动作），不是 owner 转移过来的。若在这里一律拒，所有
+                # 「把智能体加进项目、owner 本人不加」的既有部署与用例会在升级当天全
+                # 挂掉，而且 403 把责任指向一个可能根本没权限加自己进项目的人。
+                #
+                # 反过来也要说清：这不是放行 owner 的越权 —— 智能体自己的角色（上一段
+                # ``decision``）仍然要够，只是不再被一个「不存在的上限」二次折算。
+                pass
+            else:
+                return Check(
+                    LEVEL_PROJECT_AUTHORIZED,
+                    False,
+                    CODE_OWNER_FORBIDDEN_ROLE,
+                    f"action={action} owner={owner} owner_role={owner_decision.role or '-'}"
+                    f"（{owner_decision.code}）",
+                )
+    return Check(
+        LEVEL_PROJECT_AUTHORIZED, True, "", f"role={decision.role} action={action}"
     )
 
 
@@ -812,14 +981,14 @@ def verified_subject(
     owner_resolver: Callable[[str], str] | None = None,
     check_ownership: bool = True,
 ) -> Subject:
-    """凭据 → 主体。五级逐级判定，**失败即停**，返回已评估的那几级。
+    """凭据 → 主体。六级逐级判定，**失败即停**，返回已评估的那几级。
 
     Args:
         credential: 通信层验签后的凭据（``None`` ⇒ 必然第一级就拒）
         conn: 复用调用方连接（**命令服务在事务内调用它**，判定与写入同一事务）
-        project_id: 给了才判第 3 级（``action`` 也必须给）
-        action: ``authz.ACTION_MIN_ROLE`` 里的动作名
-        task_id: 给了才判第 4 级
+        project_id: 给了才判项目级（``action`` 也必须给）
+        action: ``authz.ACTION_MIN_ROLE`` 里的动作名（给了才判授权级）
+        task_id: 给了才判任务级
         now_ms: 「现在」（租约过期判定用；测试可注入）
         account: 显式账号事实（接口层已解析时直接传，避免重复取数）
         owner_resolver: 责任主体解析器（牧笛侧归属的唯一注入点）
@@ -828,6 +997,8 @@ def verified_subject(
             要能发起申请，否则「先有绑定才能申请绑定」是个死锁。关掉这一级**不关**
             凭据级 / 账号级 / ``kind == "agent"`` / 路径 uid 与凭据 uid 一致 ——
             那些判据在上层（``api/app.py`` 的 handler）照旧执行。
+            #51 P5a 起这一级同时也是**授权级的前提**：没判归属就没有绑定可谈授权，
+            所以 ``False`` 时授权级也不评估。
 
     Returns:
         :class:`Subject`。``verified`` 为真才允许继续写；否则看 ``code`` / ``failed_level``。
@@ -864,7 +1035,7 @@ def _evaluate(
     owner_resolver: Callable[[str], str] | None,
     check_ownership: bool = True,
 ) -> Subject:
-    """五级判定的实现体（连接由 :func:`verified_subject` 负责开合）。"""
+    """六级判定的实现体（连接由 :func:`verified_subject` 负责开合）。"""
     uid = credential.normalized_uid if credential is not None else ""
     checks: list[Check] = []
 
@@ -894,6 +1065,12 @@ def _evaluate(
         owner_resolver=owner_resolver,
         credential_owner_uid=credential.owner_uid if credential is not None else "",
     )
+    acting_as = (
+        credential.normalized_acting_as
+        if credential is not None
+        else grant_policy.ACTING_AS_SELF
+    )
+    kind = str(acct.kind or "").strip().lower() if acct is not None else ""
     subject_kwargs: dict[str, Any] = {
         "uid": uid,
         "owner_uid": owner_uid,
@@ -901,7 +1078,22 @@ def _evaluate(
         "handle": acct.handle if acct else "",
         "project_id": project_id,
         "task_id": task_id,
+        "acting_as": acting_as,
     }
+
+    # #51 P5a · 「代表谁行动」只能用在智能体凭据上：人类 / app 本来就只有自己的身份，
+    # 给它们一个 owner 维度不是「多一种用法」，而是把「这个人是谁」变成可声明的参数。
+    # 400 一档（请求形状错），并且**先于**归属级报出来。
+    if acting_as != grant_policy.ACTING_AS_SELF and kind != "agent":
+        checks.append(
+            Check(
+                LEVEL_GRANT,
+                False,
+                CODE_ACTING_AS_NOT_SUPPORTED,
+                f"acting_as={acting_as} 只对 kind=agent 有意义（当前 kind={kind or '-'}）",
+            )
+        )
+        return Subject(**subject_kwargs, checks=tuple(checks))
 
     # 第三级 · 归属（#28 P1b）：先证明「你是谁、还活着」，再证明「你归谁」，
     # 最后才谈「你在项目里够不够格 / 这条任务是不是你的」。
@@ -910,6 +1102,7 @@ def _evaluate(
     # #28 P2a：``check_ownership=False`` 时**不评估**这一级（唯一调用点是「申请归属」
     # 端点）。不评估 = 不进 ``checks`` ⇒ ``verified`` 仍要求「评估过的全通过」，
     # 不会把跳过当成通过。
+    legacy_unbound = False
     if check_ownership:
         ownership_check, authz_revision, legacy_unbound = _check_ownership(
             credential,
@@ -923,12 +1116,45 @@ def _evaluate(
         if not ownership_check.ok:
             return Subject(**subject_kwargs, checks=tuple(checks))
 
+    # 第四级 · 授权（#51 P5a）：只对 ``kind=agent`` 生效，且只在「有动作」时可判。
+    #
+    # 三个**不评估**的口径（都写出来，别让读者去猜）：
+    #   * 人类 / app —— 它们没有授权表，权限就是项目角色（零回归）；
+    #   * ``check_ownership=False`` —— 「申请归属」那个 bootstrap 端点，尚未绑定更谈不上授权；
+    #   * ``legacy_unbound`` —— 存量凭据**放行但留痕**（卡片：不因本次升级失效），
+    #     不替它回填授权（回填是运维的显式动作，见 ``ownership backfill-grants``）；
+    #   * 没有 ``action`` 的调用（读自己的绑定等）—— 没有「要授权的那件事」。
+    if (
+        check_ownership
+        and kind == "agent"
+        and not legacy_unbound
+        and str(action or "").strip()
+    ):
+        grant_check = _check_grant(
+            credential, acting_as=acting_as, action=str(action).strip()
+        )
+        checks.append(grant_check)
+        if not grant_check.ok:
+            return Subject(**subject_kwargs, checks=tuple(checks))
+
     if project_id and action:
-        project_check = _check_project(uid, project_id, action, conn)
+        # ``self`` ⇒ 项目角色按智能体算，但 owner 的角色也要够（owner 天花板）；
+        # ``owner`` ⇒ 直接用 owner 的身份判（那时两者是同一件事，不重复判）。
+        owner_mode = acting_as == grant_policy.ACTING_AS_OWNER
+        project_check = _check_project(
+            owner_uid if owner_mode else uid,
+            project_id,
+            action,
+            conn,
+            owner_uid=owner_uid,
+            owner_ceiling=(kind == "agent" and not legacy_unbound and not owner_mode),
+        )
         checks.append(project_check)
         if not project_check.ok:
             return Subject(**subject_kwargs, project_role="", checks=tuple(checks))
-        subject_kwargs["project_role"] = _role_of(uid, project_id, conn)
+        subject_kwargs["project_role"] = _role_of(
+            owner_uid if owner_mode else uid, project_id, conn
+        )
 
     if task_id:
         now = int(now_ms if now_ms is not None else guard.now_ms())
@@ -960,26 +1186,33 @@ def _role_of(uid: str, project_id: str, conn: sqlite3.Connection | None) -> str:
 
 
 __all__ = [
+    "ACTING_AS_CODES",
     "CODE_ACCOUNT_DISABLED",
+    "CODE_ACTING_AS_NOT_SUPPORTED",
     "CODE_AGENT_NOT_BOUND",
     "CODE_AUTHZ_STALE",
     "CODE_AUTHZ_UNAVAILABLE",
     "CODE_BINDING_REVOKED",
     "CODE_FORBIDDEN_PROJECT",
     "CODE_FORBIDDEN_ROLE",
+    "CODE_GRANT_MISSING",
+    "CODE_INVALID_ACTING_AS",
     "CODE_INVALID_ARGUMENT",
     "CODE_NOT_TASK_ASSIGNEE",
     "CODE_NOT_TASK_RESPONSIBLE",
+    "CODE_OWNER_FORBIDDEN_ROLE",
     "CODE_OWNER_INACTIVE",
     "CODE_OWNER_MISMATCH",
     "CODE_TASK_NOT_FOUND",
     "CODE_TOKEN_EXPIRED",
     "CODE_UNAUTHORIZED",
     "CODE_UNKNOWN_ACTION",
+    "GRANT_CODES",
     "LEGACY_WARN_INTERVAL_MS",
     "LEVELS",
     "LEVEL_ACCOUNT_ACTIVE",
     "LEVEL_AUTHENTICATED",
+    "LEVEL_GRANT",
     "LEVEL_OWNERSHIP",
     "LEVEL_PROJECT_AUTHORIZED",
     "LEVEL_TASK_RESPONSIBLE",

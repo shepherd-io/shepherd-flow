@@ -121,6 +121,7 @@ def bind_agent(
     revision: int = 1,
     owner_kind: str = "human",
     owner_status: str = "active",
+    grants: tuple[str, ...] | None = None,
 ) -> int:
     """在**测试身份账本**里落一条归属绑定，返回绑定版本（= 凭据该记的 ``authz_revision``）。
 
@@ -128,6 +129,10 @@ def bind_agent(
     （``mint_key`` 会拒），P1b 起**每次核验**都要过归属级（绑定有效 + 凭据版本一致 +
     owner 还活着），所以夹具必须显式造出这套事实 —— 否则既有用例会因为「agent 没主」
     而全红，而那并不是这些用例要验的东西。
+
+    #51 P5a 起还要过**授权级**：``confirm`` 落下的那一行本来就带默认 self 七项
+    （``DEFAULT_SELF_GRANTS``），夹具照抄这个语义 —— 否则每个用例都会先撞
+    ``grant_missing``。要造「有绑定但没授权」的负例，显式传 ``grants=()``。
 
     四条刻意的取舍：
 
@@ -149,8 +154,10 @@ def bind_agent(
         revision: 绑定版本（撤销后重新绑定要 +1，模拟真源的状态机）。
         owner_kind: owner 的主体类型（``human`` / ``app`` / ``agent``）。
         owner_status: owner 的状态（``active`` / ``disabled`` …）。
+        grants: 授权集合（缺省 ``DEFAULT_SELF_GRANTS`` = ``confirm`` 的基线；
+            ``()`` = 有绑定但零授权，用于 ``grant_missing`` 负例）。
     """
-    from shepherd.identity_ownership import OwnershipStore
+    from shepherd.identity_ownership import DEFAULT_SELF_GRANTS, OwnershipStore
 
     agent = str(uid or "").strip()
     owner = str(owner_uid or "").strip() or f"{agent}-owner"
@@ -184,9 +191,26 @@ def bind_agent(
                     now,
                 ),
             )
+            # 授权行与绑定同事务（真源 ``confirm`` 就是这个语义）：默认 self 七项。
+            # 先清后插 —— 同一个 uid 在不同用例里换授权集合时不会留下上一轮的残渣。
+            conn.execute(
+                "DELETE FROM agent_permission_grants WHERE agent_uid = ?", (agent,)
+            )
+            for scope in DEFAULT_SELF_GRANTS if grants is None else grants:
+                conn.execute(
+                    "INSERT OR IGNORE INTO agent_permission_grants"
+                    " (agent_uid, scope, acting_as, granted_by, granted_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (agent, str(scope), _acting_as_of(scope), "test-fixture", now),
+                )
     finally:
         store.close()
     return int(revision)
+
+
+def _acting_as_of(scope: str) -> str:
+    """作用域自带身份维度（``:owner`` 后缀 ⇒ ``owner``，其余 ⇒ ``self``）。"""
+    return "owner" if str(scope).endswith(":owner") else "self"
 
 
 class Subject:

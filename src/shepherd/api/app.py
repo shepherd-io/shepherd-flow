@@ -2637,6 +2637,10 @@ def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
     ``authz_revision`` 同理必须原样带过去（#28 P1b）：命令服务的 ``_verify()`` 会
     用**同一个** :func:`shepherd.flow.subjects.verified_subject` 再判一次归属级，
     拿 0 去比绑定版本会把每一把正常凭据都判成 ``authz_stale``。
+
+    ``acting_as`` 是 #51 P5a 的同一类事实：命令服务会**再判一次**授权级与项目级，
+    丢了这个值，``owner`` 模式会在命令层静默降级成 ``self`` 模式（查错一组授权、
+    算错一个人的角色）—— 方向恰好是提权。
     """
     return flow_subjects.Credential(
         uid=who.uid,
@@ -2646,6 +2650,7 @@ def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
         verified=True,
         owner_uid=who.owner_uid,
         authz_revision=who.authz_revision,
+        acting_as=who.acting_as,
     )
 
 
@@ -2690,6 +2695,22 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ownership_denied(
             code,
             level=str(data.get("failed_level") or "ownership"),
+            details=details,
+        )
+    if code in flow_subjects.GRANT_CODES:
+        # #51 P5a：授权级（没授这项作用域 / owner 角色不够）同样是 403 + 稳定 code。
+        # 同样**必须在这里登记**：命令层与接口层用的是同一个 gate，命令层的拒绝
+        # 若不进这张表就会变成 500 ``unmapped_command_code``。
+        return errors.grant_denied(
+            code,
+            level=str(data.get("failed_level") or "grant"),
+            details=details,
+        )
+    if code in flow_subjects.ACTING_AS_CODES:
+        # 身份维度的参数错 ⇒ 400（不是权限问题）
+        return errors.acting_as_denied(
+            code,
+            level=str(data.get("failed_level") or "grant"),
             details=details,
         )
     if code in (

@@ -254,6 +254,14 @@ _HTTP_STATUS: dict[str, int] = {
     subjects.CODE_AUTHZ_STALE: 403,
     subjects.CODE_OWNER_MISMATCH: 403,
     subjects.CODE_OWNER_INACTIVE: 403,
+    # #51 P5a · 授权级（同样只对 kind=agent 生效）：没授这项作用域 / owner 的角色不够。
+    # 两个码都是 403（调用方身份已确定，拒的是「这项动作」），与归属级同一档。
+    subjects.CODE_GRANT_MISSING: 403,
+    subjects.CODE_OWNER_FORBIDDEN_ROLE: 403,
+    # #51 P5a · 身份维度（``X-Shepherd-Acting-As``）的两类参数错：400。
+    # 它们不是「权限不够」，是「请求形状不对」—— 客户端该改请求，不是换凭据。
+    subjects.CODE_INVALID_ACTING_AS: 400,
+    subjects.CODE_ACTING_AS_NOT_SUPPORTED: 400,
     # #28 P3 · 归属写路径的条件更新（CAS）失败 ⇒ 409（与接口层同一档：不是 403
     # 「人不对」，也不是 400「参数不对」，而是「你读到的那一版已经不在了」）。
     # 码的真源同样是 ``identity_ownership``，这里只登记状态码，不另写字面量。
@@ -554,6 +562,13 @@ def _verify(
     owner_resolver: Any = None,
     account: subjects.Account | None = None,
 ) -> subjects.Subject:
+    """命令层的**唯一**核验入口（与接口层同一套判定）。
+
+    🔴 ``credential`` 原样传下去，**不在这里重建**：它带着 ``acting_as``（本次身份维度，
+    #51 P5a）、``owner_uid``（归属）与 ``authz_revision``（绑定版本）——缺一样，判定
+    就会在错误的级别上拒绝（丢了 acting_as 会把 owner 模式悄悄降级成 self 模式，
+    那正是提权方向）。
+    """
     return subjects.verified_subject(
         credential,
         conn=conn,

@@ -1880,6 +1880,17 @@ components:
       required: true
       description: '形如 "rev=7"'
       schema: {type: string, pattern: '^"rev=[0-9]+"$'}
+    ActingAs:
+      name: X-Shepherd-Acting-As
+      in: header
+      required: false
+      description: >-
+        本次调用的身份维度：`self`（以智能体自己的身份行动，项目角色按智能体算）或
+        `owner`（代表绑定的 owner 行动，项目角色按 owner 算）。取值去空白、大小写不敏感，
+        缺省 `self`。**只对智能体凭据有效**：用在人类 / app 凭据上 ⇒ 400
+        `acting_as_not_supported`；取值不认识 ⇒ 400 `invalid_acting_as`。
+        身份维度只从这个 header 来，请求体里不接收同名字段。
+      schema: {type: string, enum: [self, owner], default: self}
 
   headers:
     ETag:
@@ -2009,6 +2020,16 @@ components:
             - idempotency_key_required
             # #28 P3 · 归属写路径的条件更新（CAS）失败（409；读到的那一版已被并发改动）
             - revision_conflict
+            # #51 P5a · 授权级（授权是天花板；只对 kind=agent 生效）
+            # grant_missing：绑定有效但这次动作要的作用域没授（403）
+            # owner_forbidden_role：授权有，但 owner 在目标项目里的角色不够（403）
+            - grant_missing
+            - owner_forbidden_role
+            # #51 P5a · X-Shepherd-Acting-As（身份维度）参数错：400，改请求即可
+            # invalid_acting_as：取值不是 self / owner
+            # acting_as_not_supported：用在了非智能体凭据上
+            - invalid_acting_as
+            - acting_as_not_supported
             - forbidden
             - rate_limited
             - internal_error

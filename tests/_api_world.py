@@ -144,8 +144,13 @@ class World:
         revision: int = 1,
         owner_kind: str = "human",
         owner_status: str = "active",
+        grants: tuple[str, ...] | None = None,
     ) -> int:
-        """在测试身份账本里落一条归属绑定（返回版本号）· Fixture helper."""
+        """在测试身份账本里落一条归属绑定（返回版本号）· Fixture helper.
+
+        ``grants`` 缺省 = ``DEFAULT_SELF_GRANTS``（与真源 ``confirm`` 同语义）；
+        传 ``()`` 造「有绑定但零授权」的 ``grant_missing`` 负例。
+        """
         return foundation.bind_agent(
             uid,
             owner_uid,
@@ -153,6 +158,7 @@ class World:
             revision=revision,
             owner_kind=owner_kind,
             owner_status=owner_status,
+            grants=grants,
         )
 
     def drop_binding(self, uid: str) -> None:

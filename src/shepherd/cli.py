@@ -545,6 +545,20 @@ def _parse_args():
         help="flow.db 路径（默认 SHEPHERD_FLOW_DB_PATH / $SHEPHERD_HOME/data/flow.db）",
     )
 
+    # #51 P5a · 默认授权回填（幂等）。**缺省只报告**：写库必须显式 `--apply`——
+    # 「查一下」与「改一批人的权限」是两种动作，不能共用一个默认值。
+    own_backfill = own_sub.add_parser(
+        "backfill-grants",
+        help="回填：给「有 active 绑定、零授权」的智能体补默认 self 七项（幂等）· Backfill",
+    )
+    own_backfill.add_argument(
+        "--apply", action="store_true",
+        help="真的写库（缺省只报告要补谁）· Write for real (default: dry run)",
+    )
+    own_backfill.add_argument(
+        "--actor", default="", help="记进审计的操作人 uid（缺省记 system）· Actor uid",
+    )
+
     # soul subcommand — 框架内置 SOUL 的**只读**查看入口
     # 「人能看，改不了」：写保护在 security/self_guard.py（souls/*.md = 铁底线），
     # 本入口只有 list / show —— 没有任何写入形态。
@@ -1815,6 +1829,57 @@ def _ownership_reconcile(args) -> int:
     return 0
 
 
+def _ownership_backfill(args) -> int:
+    """``ownership backfill-grants`` —— 给「有 active 绑定、零授权」的智能体补默认七项。
+
+    为什么要这一步（#51 P5a）：授权在这一阶段变成**运行时**判据，绑定有效但一条授权都
+    没有的智能体会在下一次受保护调用上 ``grant_missing``。这批形态是 P5a 之前
+    「不经 confirm 直接写表」留下的（部署脚本 / 离线修复 / 夹具），不回填就会在升级
+    当天把在跑的智能体按在地上。
+
+    纪律（与 ``reconcile`` 同源，但这条**可以**写）：
+
+    - **缺省只报告**：写库必须显式 ``--apply``（两种动作不共用一个默认值）；
+    - **只补默认 self 七项**，不推断 owner 组授权（那是 owner 的显式决定）；
+    - **只碰 active 绑定**、只碰零授权的 → 幂等，重复跑不新增不重复写事件；
+    - **不动 revision**：抬版本会让所有在跑的凭据立刻 ``authz_stale``；
+    - 账本不存在 ⇒ 退出码 1，**不建库**（一次回填不该顺手造出一个空账本）。
+    """
+    from . import identity_ownership as own
+    from .flow import _sqlite_guard as guard
+
+    probe = own.open_identity_db()
+    if probe is None:
+        print(
+            "Error: 身份账本不存在（本命令不建库）：先用 `shepherd ownership request/confirm`"
+            " 建立第一条绑定",
+            file=sys.stderr,
+        )
+        return 1
+    guard.close_quietly(probe)
+
+    actor = str(getattr(args, "actor", "") or "").strip()
+    apply_ = bool(getattr(args, "apply", False))
+    with own.OwnershipStore() as store:
+        report = store.backfill_default_grants(actor_uid=actor, dry_run=not apply_)
+
+    mode = "写入 · apply" if apply_ else "只报告 · dry run（加 --apply 才写库）"
+    print(f"默认授权回填 · ownership backfill-grants（{mode}）")
+    print(f"  扫描 · scanned   {report['scanned']} 个 active 绑定")
+    print(f"  待补 · backfill  {len(report['backfilled'])}")
+    print(f"  跳过 · skipped   {len(report['skipped'])}（已有授权，不覆盖人的决定）")
+    print(f"  作用域 · scopes  {', '.join(report['scopes'])}")
+    for uid in report["backfilled"]:
+        print(f"    · agent {uid}")
+    if not report["backfilled"]:
+        print("  ⇒ 没有需要回填的智能体（每个 active 绑定都至少有一行授权）")
+        return 0
+    if not apply_:
+        print()
+        print("  下一步 · next: shepherd ownership backfill-grants --apply")
+    return 0
+
+
 def _handle_ownership(args) -> int:
     """ownership 子命令 —— 归属绑定的运维入口（**P2 门户之前的过渡入口**）。
 
@@ -1838,10 +1903,12 @@ def _handle_ownership(args) -> int:
         "show": _ownership_show,
         "list": _ownership_list,
         "reconcile": _ownership_reconcile,
+        "backfill-grants": _ownership_backfill,
     }
     if action not in handlers:
         print(
-            "Error: missing ownership action (request|confirm|revoke|show|list|reconcile)",
+            "Error: missing ownership action "
+            "(request|confirm|revoke|show|list|reconcile|backfill-grants)",
             file=sys.stderr,
         )
         return 2

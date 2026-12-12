@@ -1,4 +1,4 @@
-"""``flow/subjects.py`` · 归属级（#28 P1b 运行时 gate）
+"""``flow/subjects.py`` · 归属级（#28 P1b）+ 授权级（#51 P5a）运行时 gate
 
 真源：``docs/design/agent-ownership.md`` §6.2（核验链从四级变五级）
 
@@ -62,8 +62,20 @@ def env(tmp_path, monkeypatch):
     conn.close()
 
 
-def _cred(uid: str = AGENT, *, owner: str = OWNER, revision: int = 1) -> subjects.Credential:
-    return subjects.Credential(uid, key_label="k", owner_uid=owner, authz_revision=revision)
+def _cred(
+    uid: str = AGENT,
+    *,
+    owner: str = OWNER,
+    revision: int = 1,
+    acting_as: str = "self",
+) -> subjects.Credential:
+    return subjects.Credential(
+        uid,
+        key_label="k",
+        owner_uid=owner,
+        authz_revision=revision,
+        acting_as=acting_as,
+    )
 
 
 def _check(cred, conn, **kwargs) -> subjects.Subject:
@@ -270,6 +282,7 @@ def test_active_binding_passes_and_exports_the_ownership_context(env):
         subjects.LEVEL_AUTHENTICATED,
         subjects.LEVEL_ACCOUNT_ACTIVE,
         subjects.LEVEL_OWNERSHIP,
+        subjects.LEVEL_GRANT,
         subjects.LEVEL_PROJECT_AUTHORIZED,
     )
     assert (subject.owner_uid, subject.authz_revision, subject.legacy_unbound) == (
@@ -286,15 +299,18 @@ def test_active_binding_passes_and_exports_the_ownership_context(env):
 
 
 def test_ownership_level_sits_between_account_and_project():
-    """顺序写死：先「你是谁、还活着」，再「你归谁」，最后才谈项目与任务。"""
+    """顺序写死：先「你是谁、还活着」，再「你归谁」，再「授没授权」，最后才谈项目与任务。"""
     assert subjects.LEVELS == (
         "authenticated",
         "account_active",
         "ownership",
+        "grant",
         "project_authorized",
         "task_responsible",
     )
     assert subjects.LEVELS.index(subjects.LEVEL_OWNERSHIP) == 2
+    # #51 P5a：授权级夹在归属与项目之间（先证明归属，再谈这项动作被授过权吗）
+    assert subjects.LEVELS.index(subjects.LEVEL_GRANT) == 3
 
 
 def test_ownership_codes_have_a_single_source_of_truth():
@@ -342,3 +358,249 @@ def test_ownership_level_has_exactly_five_codes():
         }
     )
     assert subjects.OWNERSHIP_CODES <= api_errors.ENVELOPE_CODES
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  #51 P5a · 第四级 · 授权（grant）+ 身份维度（acting_as）+ owner 天花板
+# ══════════════════════════════════════════════════════════════════════
+#
+# 夹具现状：``AGENT`` 是 ``PRJ`` 的 developer，``OWNER`` 是 ``PRJ`` 的 owner，
+# 绑定 revision=1 且带默认 self 七项（``fx.bind_agent`` 照 ``confirm`` 的语义写）。
+
+
+def test_missing_grant_is_stopped_at_the_grant_level(env):
+    """有绑定、**零授权** ⇒ 卡在授权级，且项目级不被评估（失败即停）。"""
+    fx.bind_agent(AGENT, OWNER, grants=())
+
+    subject = _check(_cred(), env, project_id=PRJ, action="task:claim")
+
+    assert subject.verified is False
+    assert subject.failed_level == subjects.LEVEL_GRANT
+    assert subject.code == subjects.CODE_GRANT_MISSING
+    assert subjects.LEVEL_PROJECT_AUTHORIZED not in subject.evaluated_levels
+
+
+def test_default_grants_pass_the_grant_level(env):
+    fx.bind_agent(AGENT, OWNER)
+    """默认 self 七项覆盖日常动作（领活 / 提交交付 / 读项目 / 读写 Issue）。"""
+    for action in ("task:claim", "delivery:submit", "project:read", "issue:read", "issue:create"):
+        subject = _check(_cred(), env, project_id=PRJ, action=action)
+        assert subject.verified is True, (action, subject.code, subject.failed_level)
+        assert subjects.LEVEL_GRANT in subject.evaluated_levels
+
+
+def test_grant_that_is_not_in_the_default_set_is_required(env):
+    fx.bind_agent(AGENT, OWNER)
+    """``task:dispatch``（task:manage）不在默认七项里 ⇒ 没显式授权就是 ``grant_missing``。"""
+    subject = _check(_cred(), env, project_id=PRJ, action="task:dispatch")
+
+    assert subject.failed_level == subjects.LEVEL_GRANT
+    assert subject.code == subjects.CODE_GRANT_MISSING
+
+
+def test_never_grantable_action_is_grant_missing(env):
+    """验收类动作**永不授予**智能体：即使给了一堆授权也照拒（detail 写明永不授予）。"""
+    fx.bind_agent(
+        AGENT,
+        OWNER,
+        grants=tuple(ownership.SELF_SCOPES) + ("task:manage", "version:manage"),
+    )
+
+    subject = _check(_cred(), env, project_id=PRJ, action="acceptance:accept")
+
+    assert subject.failed_level == subjects.LEVEL_GRANT
+    assert subject.code == subjects.CODE_GRANT_MISSING
+    assert "永不授予" in (subject.failed.detail if subject.failed else "")
+
+
+def test_unknown_action_fails_closed_at_the_grant_level(env):
+    fx.bind_agent(AGENT, OWNER)
+    """不认识的 action ⇒ ``unknown_action``（不是「查不到映射 ⇒ 不需要授权」）。"""
+    subject = _check(_cred(), env, project_id=PRJ, action="issue:brand_new")
+
+    assert subject.failed_level == subjects.LEVEL_GRANT
+    assert subject.code == subjects.CODE_UNKNOWN_ACTION
+
+
+def test_owner_mode_needs_the_owner_scope(env):
+    fx.bind_agent(AGENT, OWNER)
+    """``acting_as=owner`` 查的是 ``:owner`` 列：只有 self 授权 ⇒ ``grant_missing``。"""
+    subject = _check(
+        _cred(acting_as="owner"), env, project_id=PRJ, action="issue:read"
+    )
+    assert subject.failed_level == subjects.LEVEL_GRANT
+    assert subject.code == subjects.CODE_GRANT_MISSING
+
+    fx.bind_agent(AGENT, OWNER, grants=("issue:read:owner",))
+    subject = _check(
+        _cred(acting_as="owner"), env, project_id=PRJ, action="issue:read"
+    )
+    assert subject.verified is True
+    assert subject.acting_as == "owner"
+
+
+def test_owner_mode_resolves_the_project_role_against_the_owner(env):
+    """``owner`` 模式：项目角色按 **owner** 算（智能体自己的角色不参与）。
+
+    ``task:dispatch`` 要 maintainer：智能体只是 developer，但它代表 owner 行动 ——
+    owner 在项目里是 owner 档 ⇒ 放行；同一个动作在 ``self`` 模式下仍会被项目级拒。
+    """
+    fx.bind_agent(AGENT, OWNER, grants=("task:manage",))
+
+    as_self = _check(_cred(), env, project_id=PRJ, action="task:dispatch")
+    assert as_self.failed_level == subjects.LEVEL_PROJECT_AUTHORIZED
+    assert as_self.code == subjects.CODE_FORBIDDEN_ROLE
+
+    as_owner = _check(_cred(acting_as="owner"), env, project_id=PRJ, action="task:dispatch")
+    assert as_owner.verified is True
+    assert as_owner.project_role == "owner"
+
+
+def test_owner_ceiling_blocks_the_agent_when_the_owner_is_too_low(env):
+    fx.bind_agent(AGENT, OWNER)
+    """``self`` 模式：智能体自己的角色够了，但 **owner 的角色不够** ⇒ ``owner_forbidden_role``。"""
+    env.execute(
+        "UPDATE project_members SET role = 'reporter' WHERE uid = ? AND project_id = ?",
+        (OWNER, PRJ),
+    )
+    env.commit()
+
+    subject = _check(_cred(), env, project_id=PRJ, action="task:claim")
+
+    assert subject.verified is False
+    assert subject.failed_level == subjects.LEVEL_PROJECT_AUTHORIZED
+    assert subject.code == subjects.CODE_OWNER_FORBIDDEN_ROLE
+
+
+def test_owner_ceiling_needs_an_owner_row_to_apply(env):
+    """owner **不是**该项目成员 ⇒ 没有天花板可施加（智能体的成员身份本身就是授权）。
+
+    这是刻意的边界（不是遗漏）：天花板的前提是 owner 在该项目里表达过一个上限。owner
+    不在项目里，智能体仍可能被项目管理员拉进来 —— 那时把它 403 掉，会把责任指向一个
+    可能根本无权加自己进项目的人，且会让所有既有「只加智能体、不加 owner」的部署在
+    升级当天全挂。
+    """
+    fx.bind_agent(AGENT, OWNER)
+    fx.add_project(env, "prj-2")
+    fx.add_member(env, AGENT, "developer", project_id="prj-2")
+
+    subject = _check(_cred(), env, project_id="prj-2", action="task:claim")
+
+    assert subject.verified is True
+    assert subject.project_role == "developer"
+
+
+def test_owner_ceiling_still_applies_when_the_agent_role_is_higher(env):
+    """天花板是**上界**：owner 只是 reporter ⇒ 智能体的 developer 也被压到线下。"""
+    fx.bind_agent(AGENT, OWNER)
+    env.execute(
+        "UPDATE project_members SET role = 'reporter' WHERE uid = ? AND project_id = ?",
+        (OWNER, PRJ),
+    )
+    env.commit()
+
+    subject = _check(_cred(), env, project_id=PRJ, action="task:claim")
+
+    assert subject.failed_level == subjects.LEVEL_PROJECT_AUTHORIZED
+    assert subject.code == subjects.CODE_OWNER_FORBIDDEN_ROLE
+
+
+def test_legacy_unbound_key_skips_the_grant_level(env):
+    """存量凭据（revision=0、账本里没有绑定）照旧放行：授权级**不评估**（不为它回填）。"""
+    subject = _check(_cred(revision=0), env, project_id=PRJ, action="task:claim")
+
+    assert subject.verified is True
+    assert subject.legacy_unbound is True
+    assert subjects.LEVEL_GRANT not in subject.evaluated_levels
+
+
+def test_bootstrap_endpoint_skips_the_grant_level(env):
+    """``check_ownership=False``（申请归属）也跳过授权级：还没绑定，谈不上授权。"""
+    subject = _check(_cred(), env, check_ownership=False, project_id=PRJ, action="task:claim")
+
+    assert subjects.LEVEL_OWNERSHIP not in subject.evaluated_levels
+    assert subjects.LEVEL_GRANT not in subject.evaluated_levels
+    assert subject.code != subjects.CODE_GRANT_MISSING
+
+
+def test_call_without_action_skips_the_grant_level(env):
+    fx.bind_agent(AGENT, OWNER)
+    """没有 ``action`` 的调用（读自己的绑定等）不评估授权级 —— 没有「要授权的那件事」。"""
+    subject = _check(_cred(), env)
+
+    assert subject.verified is True
+    assert subject.evaluated_levels == (
+        subjects.LEVEL_AUTHENTICATED,
+        subjects.LEVEL_ACCOUNT_ACTIVE,
+        subjects.LEVEL_OWNERSHIP,
+    )
+
+
+@pytest.mark.parametrize("kind", ["human", "app"])
+def test_non_agent_subjects_never_evaluate_the_grant_level(env, kind):
+    """人类 / app 没有授权表：带 action 也**不评估**授权级（零回归）。"""
+    uid = f"{kind}-grant-skip"
+    fx.add_account(env, uid, kind=kind)
+    fx.add_member(env, uid, "owner", project_id=PRJ)
+
+    subject = _check(subjects.Credential(uid, key_label="k"), env, project_id=PRJ, action="task:dispatch")
+
+    assert subject.verified is True
+    assert subjects.LEVEL_GRANT not in subject.evaluated_levels
+
+
+@pytest.mark.parametrize("kind", ["human", "app"])
+def test_acting_as_on_a_non_agent_is_not_supported(env, kind):
+    """``acting_as=owner`` 用在人类 / app 凭据上 ⇒ 400 一档的 ``acting_as_not_supported``。"""
+    uid = f"{kind}-acting-as"
+    fx.add_account(env, uid, kind=kind)
+
+    subject = _check(subjects.Credential(uid, key_label="k", acting_as="owner"), env)
+
+    assert subject.verified is False
+    assert subject.code == subjects.CODE_ACTING_AS_NOT_SUPPORTED
+    error = api_errors.from_subject_code(
+        subject.code, level=subject.failed_level, project_id=subject.project_id
+    )
+    assert error.http_status == 400
+
+
+def test_invalid_acting_as_value_falls_back_to_self_in_the_gate(env):
+    fx.bind_agent(AGENT, OWNER)
+    """非法取值**不进**判定链：``Credential`` 归一化成 ``self``（400 由接口层解析时抛）。"""
+    subject = _check(
+        subjects.Credential(AGENT, key_label="k", owner_uid=OWNER, authz_revision=1, acting_as="bogus"),
+        env,
+        project_id=PRJ,
+        action="task:claim",
+    )
+
+    assert subject.verified is True
+    assert subject.acting_as == "self"
+
+
+def test_subject_exports_the_acting_dimension(env):
+    """放行后的上下文带出 ``acting_as``（命令服务的审计与查询靠它）。"""
+    fx.bind_agent(AGENT, OWNER, grants=("issue:read:owner",))
+    subject = _check(_cred(acting_as="owner"), env, project_id=PRJ, action="issue:read")
+
+    assert subject.to_dict()["acting_as"] == "owner"
+    assert subject.evaluated_levels.index(subjects.LEVEL_GRANT) == 3
+
+
+def test_grant_codes_have_a_single_source_of_truth():
+    """``subjects`` / ``api.errors`` / ``grant_policy`` 三处一套码，状态码一处一张表。"""
+    from shepherd.flow import commands as flow_commands
+    from shepherd.flow import grant_policy
+
+    assert subjects.GRANT_CODES == api_errors.GRANT_CODES == frozenset(
+        {grant_policy.CODE_GRANT_MISSING, grant_policy.CODE_OWNER_FORBIDDEN_ROLE}
+    )
+    assert subjects.ACTING_AS_CODES == api_errors.ACTING_AS_CODES
+    for code in sorted(subjects.GRANT_CODES):
+        assert flow_commands.http_status_for(code) == 403
+        assert api_errors.from_subject_code(code, level="grant").http_status == 403
+    for code in sorted(subjects.ACTING_AS_CODES):
+        assert flow_commands.http_status_for(code) == 400
+        assert api_errors.from_subject_code(code, level="grant").http_status == 400
+    assert (subjects.GRANT_CODES | subjects.ACTING_AS_CODES) <= api_errors.ENVELOPE_CODES

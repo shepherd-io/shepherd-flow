@@ -64,10 +64,12 @@ def _call(
     *,
     token: str,
     body: Mapping[str, object] | None = None,
+    headers: Mapping[str, str] | None = None,
 ):
-    headers = {"Authorization": f"Bearer {token}"}
+    merged = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    merged.update(dict(headers or {}))
     raw = None if body is None else json.dumps(dict(body)).encode()
-    return world.app.handle(method, target, headers, raw)
+    return world.app.handle(method, target, merged, raw)
 
 
 def _unbound_agent(world: World) -> str:
@@ -243,3 +245,197 @@ def test_revision_conflict_maps_to_409_everywhere() -> None:
     assert flow_commands.http_status_for(ownership.CODE_REVISION_CONFLICT) == 409
     # 契约 enum 里必须登记（``api-v1.yaml`` 的 Error.code），否则信封构造就会拒
     assert ownership.CODE_REVISION_CONFLICT in api_errors.ENVELOPE_CODES
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  #51 P5a · 授权级（grant）+ ``X-Shepherd-Acting-As``
+# ══════════════════════════════════════════════════════════════════════
+
+ACTING_AS = "X-Shepherd-Acting-As"
+
+
+def _agent(world: World, *, role: str = "developer", grants: tuple[str, ...] | None = None) -> str:
+    """铸一把 agent 凭据并给它项目角色；``grants=()`` ⇒ 有绑定但零授权。
+
+    先 ``bind_agent`` 再 ``mint``：同一个测试会话共用一个身份账本，前面的用例可能给
+    同一个 uid 留了 ``revoked`` 绑定，而 ``mint_key`` 会拒掉这种形态。
+    """
+    world.bind_agent(AGENT, OWNER, grants=grants)
+    token = world.mint(AGENT, owner_uid=OWNER)
+    world.add_member(AGENT, role, project_id=PRJ)
+    return token
+
+
+def test_agent_without_the_grant_is_403_grant_missing(world):
+    """有绑定、零授权 ⇒ 403 ``grant_missing``（不是 500，也不是落数据）。"""
+    _seed(world)
+    token = _agent(world, grants=())
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "没授权就不该建出来"},
+    )
+
+    assert response.status == 403, response.payload
+    body = envelope_of(response)
+    assert body["code"] == subjects.CODE_GRANT_MISSING
+    assert body["details"]["failed_level"] == "grant"
+
+    row = world.writer()
+    try:
+        count = row.execute("SELECT COUNT(*) FROM issues").fetchone()[0]
+    finally:
+        row.close()
+    assert count == 1  # 只有夹具里那条 STORY
+
+
+def test_agent_with_the_default_grant_passes(world):
+    """默认七项含 ``issue:write``（developer 档）⇒ 同一请求放行。"""
+    _seed(world)
+    token = _agent(world)
+
+    response = _call(
+        world, "POST", f"/v1/projects/{PRJ}/issues", token=token, body={"title": "正常建单"}
+    )
+
+    assert response.status == 201, response.payload
+
+
+def test_acting_as_on_a_human_credential_is_400(world):
+    """人类凭据带 ``X-Shepherd-Acting-As`` ⇒ 400 ``acting_as_not_supported``（请求形状错）。"""
+    _seed(world)
+    token = world.mint(OWNER, kind="human")
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "人类不需要 acting_as"},
+        headers={ACTING_AS: "owner"},
+    )
+
+    assert response.status == 400, response.payload
+    assert envelope_of(response)["code"] == subjects.CODE_ACTING_AS_NOT_SUPPORTED
+
+
+def test_invalid_acting_as_value_is_400(world):
+    """非法取值 ⇒ 400 ``invalid_acting_as``（在解析阶段就拒，不进判定链）。"""
+    _seed(world)
+    token = _agent(world)
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "x"},
+        headers={ACTING_AS: "boss"},
+    )
+
+    assert response.status == 400, response.payload
+    assert envelope_of(response)["code"] == subjects.CODE_INVALID_ACTING_AS
+
+
+def test_acting_as_header_is_case_insensitive_and_trimmed(world):
+    """`` OWNER `` 也认（大小写不敏感 + 去空白），否则同一件事在不同客户端上会分裂。"""
+    _seed(world)
+    token = _agent(world, grants=("issue:write:owner",))
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "owner 身份建单"},
+        headers={ACTING_AS: " OWNER "},
+    )
+
+    assert response.status == 201, response.payload
+
+
+def test_owner_mode_requires_the_owner_scope(world):
+    """``owner`` 模式查 ``:owner`` 列：只有 self 授权 ⇒ ``grant_missing``。"""
+    _seed(world)
+    token = _agent(world)  # 默认 self 七项
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "代表 owner 建单"},
+        headers={ACTING_AS: "owner"},
+    )
+
+    assert response.status == 403, response.payload
+    assert envelope_of(response)["code"] == subjects.CODE_GRANT_MISSING
+
+
+def test_acting_as_cannot_be_smuggled_in_the_body(world):
+    """身份只来自 header：body 里写 ``acting_as`` 不算数（只有 owner 授权 ⇒ 仍拒）。"""
+    _seed(world)
+    token = _agent(world, grants=("issue:write:owner",))
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "偷偷代表 owner", "acting_as": "owner"},
+    )
+
+    assert response.status == 403, response.payload
+    assert envelope_of(response)["code"] == subjects.CODE_GRANT_MISSING
+
+
+@pytest.mark.parametrize("code", sorted(subjects.GRANT_CODES))
+def test_command_layer_grant_codes_map_to_403(code):
+    """命令层给授权码时接口层必须 403（没登记就会变 ``unmapped_command_code``/500）。"""
+    result = flow_commands.CommandResult(
+        ok=False,
+        code=code,
+        http_status=flow_commands.http_status_for(code),
+        data={"message": "detail", "failed_level": "grant", "project_id": PRJ},
+    )
+
+    error = _command_error(result)
+
+    assert error.http_status == 403
+    assert error.code == code
+    assert error.details["failed_level"] == "grant"
+
+
+@pytest.mark.parametrize("code", sorted(subjects.ACTING_AS_CODES))
+def test_command_layer_acting_as_codes_map_to_400(code):
+    result = flow_commands.CommandResult(
+        ok=False,
+        code=code,
+        http_status=flow_commands.http_status_for(code),
+        data={"message": "detail", "failed_level": "grant", "project_id": PRJ},
+    )
+
+    error = _command_error(result)
+
+    assert error.http_status == 400
+    assert error.code == code
+
+
+def test_new_codes_have_one_source_of_truth():
+    """``subjects`` / ``api.errors`` / ``grant_policy`` / 契约枚举，一套码。"""
+    from shepherd.flow import grant_policy
+
+    assert subjects.GRANT_CODES == api_errors.GRANT_CODES == frozenset(
+        {grant_policy.CODE_GRANT_MISSING, grant_policy.CODE_OWNER_FORBIDDEN_ROLE}
+    )
+    assert subjects.ACTING_AS_CODES == api_errors.ACTING_AS_CODES == frozenset(
+        {
+            subjects.CODE_INVALID_ACTING_AS,
+            subjects.CODE_ACTING_AS_NOT_SUPPORTED,
+        }
+    )
+    # 契约 enum 的比对在 ``test_api_contract_conformance`` 里统一钉（一处口径）
+    assert (subjects.GRANT_CODES | subjects.ACTING_AS_CODES) <= api_errors.ENVELOPE_CODES

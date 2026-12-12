@@ -250,8 +250,12 @@ def test_expired_lease_is_not_responsible(env):
     assert subject.code == subjects.CODE_NOT_TASK_RESPONSIBLE
 
 
-def test_task_without_project_binding_only_checks_first_two_levels(env):
-    """老数据没有项目绑定 ⇒ 跳过第 3 级（项目），归属级仍然要过。"""
+def test_task_without_project_binding_skips_only_the_project_level(env):
+    """老数据没有项目绑定 ⇒ 跳过项目级，**归属级与授权级仍然要过**（#51 P5a）。
+
+    授权是「这件事你被授过权吗」，与「在哪个项目做」无关 —— 所以即使这次调用没有
+    ``project_id``，只要带了 ``action`` 就要判授权。
+    """
     task_id = _story_task(env, assignee="agent-a", with_binding=False)
     subject = subjects.verified_subject(
         _cred("agent-a"), conn=env, action="task:claim", task_id=task_id
@@ -261,6 +265,7 @@ def test_task_without_project_binding_only_checks_first_two_levels(env):
         subjects.LEVEL_AUTHENTICATED,
         subjects.LEVEL_ACCOUNT_ACTIVE,
         subjects.LEVEL_OWNERSHIP,
+        subjects.LEVEL_GRANT,
         subjects.LEVEL_TASK_RESPONSIBLE,
     )
     assert subject.project_id == ""
@@ -278,6 +283,7 @@ def test_online_is_not_a_level_and_source_never_reads_liveness():
         "authenticated",
         "account_active",
         "ownership",
+        "grant",
         "project_authorized",
         "task_responsible",
     )
@@ -317,7 +323,7 @@ def test_owner_unknown_stays_empty_string(env):
 def test_credential_to_dict_has_no_secret_material():
     payload = _cred("agent-a", device_label="box-1").to_dict()
     # 030 起多一个 identity 事实 owner_uid（责任主体）；040 起多签发版本；
-    # 仍然不许出现凭据材料。
+    # #51 P5a 起多一个本次身份维度 acting_as；仍然不许出现凭据材料。
     assert set(payload) == {
         "uid",
         "owner_uid",
@@ -325,6 +331,7 @@ def test_credential_to_dict_has_no_secret_material():
         "device_label",
         "authz_epoch",
         "authz_revision",
+        "acting_as",
     }
     assert "key" not in payload and "hash" not in payload
 
