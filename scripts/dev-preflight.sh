@@ -167,6 +167,23 @@ run_redline() {
   esac
 }
 
+# Linked worktrees share objects but not gitignored files: the private lexicon
+# stays in the main checkout. Find it there instead of silently dropping to the
+# generic layer. Public clones have no lexicon and keep the generic behaviour.
+resolve_private_patterns() {
+  [ -n "${REDLINE_PRIVATE_PATTERNS:-}" ] && return 0
+  [ -f "$SCRIPT_DIR/redline-private.patterns" ] && return 0
+  local common main_root candidate
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
+  [ -n "$common" ] || return 0
+  main_root="$(dirname "$common")"
+  candidate="$main_root/scripts/redline-private.patterns"
+  if [ -f "$candidate" ]; then
+    export REDLINE_PRIVATE_PATTERNS="$candidate"
+    note "private redline layer: inherited from $candidate"
+  fi
+}
+
 mode_start() {
   local f priv
   for f in AGENTS.md CONTRIBUTING.md docs/README.md; do
@@ -218,6 +235,8 @@ mode_range() {
     check_message_file "$tmp" "$(printf '%s' "$c" | cut -c1-12)"
   done
 }
+
+resolve_private_patterns
 
 case "$MODE" in
   start) mode_start ;;
