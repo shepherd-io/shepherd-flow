@@ -344,16 +344,27 @@ commands:
   tip_4: "输入 /tools on|off 开关工具调用进度显示"
   tip_5: "需要帮忙时直接说「帮我...」或「写一个...」即可触发 coding-flow"
 approval:
-  title: "🔐 审批请求 — {action}"
+  # ── 动作 ⇒ 人话标签（卡片标题用，不再把枚举端给人看）· Action labels ─────
+  # 未登记的 action ⇒ 回退原文（不编造）；新增 action 时在此登记一行即可。
+  action_labels:
+    code_modify: "修改代码"
+    project_create: "创建项目"
+    project_delete: "删除项目"
+    story_delete: "删除 Story"
+    story_complete: "验收"
+    story_archive: "归档 Story"
+    cron_remove: "删除定时任务"
+    self_process: "终止进程"
+  # 通用审批卡标题：动作 · 对象（对象 = target 第一段，<=60 字符）
+  generic_title: "🔐 {action} · {target}"
+  # 正文四段：① 原因 ② 目标（落全长） ③ 参数预览（仅 code.*） ④ 灰色脚注
+  why_label: "**为什么需要授权**"
+  target_label: "**目标**"
+  params_label: "**参数预览**"
+  target_truncated: "…（完整内容见审批单 `{id}`）"
   risk_p0: "P0 高危 · 强制审批"
   risk_p1: "P1 中危 · 默认审批"
   risk_p2: "P2 低危 · 审计记录"
-  field_action: "**操作**: `{action}`"
-  field_target: "**目标**: {target}"
-  field_risk: "**风险**: {risk}"
-  field_requester: "**发起方**: {requester}"
-  field_created: "**发起时间**: {created}"
-  details: "**详情**"
   requires_approval: "此操作需要您的授权。"
   approve_btn: "✅ 批准"
   reject_btn: "❌ 拒绝"

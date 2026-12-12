@@ -67,6 +67,24 @@
 
 审批期间执行方**阻塞在该操作上**，而不是继续往下跑——因为后续步骤可能依赖该操作的结果。这也是网关侧必须做「事件循环不阻塞」改造的原因之一（见[消息可靠性](message-reliability.md)）：等待审批的分钟级时长绝不能让长连接线程停摆。
 
+### 4.4 通用审批卡的正文：四段式
+
+审批人要回答的只有三个问题：**做什么**、**为什么**、**具体做什么**。卡片正文按这个顺序排四段，顺序固定（`approval/adapters.py::_generic_body`）：
+
+1. **标题** —— 「动作 · 对象」的人话形式（`approval.generic_title`）。动作走标签表 `approval.action_labels`（`code.modify` ⇒ 修改代码 / Modify code，`project.delete` ⇒ 删除项目，`story.delete` ⇒ 删除 Story，`story.complete` ⇒ 验收 …），**未登记的动作回退原文**——不编造，也不吞掉真实动作名。对象取 `target` 的第一段（`: ` 之后），截到 60 字符。
+2. **原因** —— `context.reason`，放在**正文第一段**（目标之前），标签「为什么需要授权 / Why」。没有原因时明确写「（未提供理由）」，不静默省略。
+3. **目标 + 参数** —— 目标**落全长**；`code.*` 动作额外给参数预览代码块（`tool` + 目标前 3 行 / 前 200 字符），不压成一句话。
+4. **灰色脚注** —— 内部枚举（`action` / `tool` / `category` / `mode` / `operator_role` / `target_class`）、发起方、发起时间、其余上下文降为 `<font color='grey'>` 小字，不占正文版面；`reason` 已在第一段出现，脚注**不重复**。
+
+风险等级不占新段落：头部配色与等级标签已有，P0 才在正文里多给一句短警示（「P0 高危 · 强制审批」），P1/P2 不重复。
+
+`story.delete` / `story.complete` 有各自的专用渲染（用户已习惯的文案与按钮），**不走**这套通用四段式；通用卡改动后必须跑它们的回归。
+
+**截断纪律 · Truncation discipline**：
+
+- **写入侧不截断** —— 审批记录里的 `target` 是**全长**（`request_code_modify_approval` 不再 `[:120]`）。写入侧截断是不可逆的信息丢失：审批人看不到长命令的尾部参数（往往才是危险的那一段），等于让人盲批。
+- **展示层截断必须明说** —— 卡片正文只在超过 `TARGET_BODY_MAX`（4000 字符）时截断，并附「完整内容见审批单 `apv-…`」，绝不静默缩短。
+
 ---
 
 ## 五、接入方式：观察者模式
@@ -128,11 +146,14 @@ python3 -m pytest tests/test_approval_guard.py -q
 # 平台适配器
 python3 -m pytest tests/test_approval_adapters.py -q
 
+# 卡片 v2：目标落全长 + 四段式正文
+python3 -m pytest tests/test_approval_card_v2.py -q
+
 # 全量（含风险分级相关）
 python3 -m pytest tests/ -k approval -q
 ```
 
-手工路径：触发一次工作区外写入 → 应收到审批卡片；**不操作等待超时** → 该操作应被拒绝（fail-closed），执行方继续后续步骤；连续两次同一目标操作 → 应只出现一个挂起请求。
+手工路径：触发一次工作区外写入 → 应收到审批卡片（标题是人话「动作 · 对象」、正文第一段是原因、目标完整可见、内部枚举只在灰色脚注）；**不操作等待超时** → 该操作应被拒绝（fail-closed），执行方继续后续步骤；连续两次同一目标操作 → 应只出现一个挂起请求。
 
 ---
 

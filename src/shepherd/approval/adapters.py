@@ -352,43 +352,188 @@ def _story_complete_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
     )
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 通用审批卡正文 · Generic approval body（四段式：标题 / 原因 / 目标+参数 / 脚注）
+# ══════════════════════════════════════════════════════════════════════
+# 审批人要回答的只有三件事：**做什么**（标题）· **为什么**（正文第一行）·
+# **具体做什么**（目标 + 参数，落全长）。内部枚举（action / tool / category /
+# mode / operator_role / target_class）是给排障看的 ⇒ 降为**灰色脚注**，不占正文。
+
+#: 目标在卡片正文里的上限 —— 超出才截断，并**如实指向审批单**（不静默丢内容）
+TARGET_BODY_MAX = 4000
+#: 标题里「对象」的摘要长度（标题一行放得下）
+TARGET_HEADLINE_MAX = 60
+#: ``code.*`` 动作的参数预览上限（前 N 行 / 前 N 字符）
+CODE_PREVIEW_MAX_LINES = 3
+CODE_PREVIEW_MAX_CHARS = 200
+
+#: 动作 ⇒ 人话标签的 key · Action → human label key.
+#: 未登记的 action **回退原文**（不编造、也不吞掉真实动作名）。
+_ACTION_LABEL_KEYS: dict[str, str] = {
+    "code.modify": "approval.action_labels.code_modify",
+    "project.create": "approval.action_labels.project_create",
+    "project.delete": "approval.action_labels.project_delete",
+    "story.delete": "approval.action_labels.story_delete",
+    "story.complete": "approval.action_labels.story_complete",
+    "story.archive": "approval.action_labels.story_archive",
+    "cron.remove": "approval.action_labels.cron_remove",
+    "self.process": "approval.action_labels.self_process",
+}
+
+#: 只在灰色脚注里出现的内部枚举 · Internal enums shown in the grey footnote only.
+_FOOTNOTE_ENUM_KEYS = ("tool", "category", "mode", "operator_role", "target_class")
+
+
+def _value_text(value: Any) -> str:
+    """上下文取值 ⇒ 一行文本（容器用 JSON，不用 Python repr）· Context value → text."""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _action_label(action: str, lm: LocaleManager) -> str:
+    """动作 ⇒ 人话标签（未登记 ⇒ 原文）· Human label for an approval action."""
+    key = _ACTION_LABEL_KEYS.get(action)
+    if key:
+        label = lm.t_or_none(key)
+        if label and label.strip():
+            return label.strip()
+    return action
+
+
+def _target_headline(target: str) -> str:
+    """标题里的「对象」：``target`` 第一段 ``: `` 之后，截 ``TARGET_HEADLINE_MAX``。
+
+    例：``terminal: python -m pytest tests/ -k approval`` ⇒ ``python -m pytest …``
+    （``tool: `` 前缀是内部形状，人不必看）。取不到 ⇒ 用 target 前 60 字符。
+    """
+    text = (target or "").strip()
+    if not text:
+        return ""
+    head = text.split("\n", 1)[0].strip()
+    if ": " in head:
+        tail = head.split(": ", 1)[1].strip()
+        if tail:
+            head = tail
+    return head[:TARGET_HEADLINE_MAX]
+
+
+def _body_target(req: ApprovalRequest, lm: LocaleManager) -> str:
+    """正文里的目标 —— **落全长**；>``TARGET_BODY_MAX`` 才截，并指向审批单。
+
+    截断只发生在**展示层**，且**明说**（「完整内容见审批单 apv-…」）——
+    审批人不需要猜自己是不是只看到了一半。
+    """
+    text = (req.target or "").strip()
+    if not text:
+        return "—"
+    if len(text) <= TARGET_BODY_MAX:
+        return text
+    kept = text[:TARGET_BODY_MAX]
+    return f"{kept}\n{lm.t('approval.target_truncated', id=req.id)}"
+
+
+def _code_preview(target: str, tool: str) -> str:
+    """``code.*`` 动作的参数预览：``tool`` + target 前 3 行 / 前 200 字符."""
+    text = (target or "").strip()
+    if not text:
+        return ""
+    head = "\n".join(text.splitlines()[:CODE_PREVIEW_MAX_LINES])
+    if tool and not head.startswith(f"{tool}:"):
+        head = f"{tool}: {head}"
+    return head[:CODE_PREVIEW_MAX_CHARS]
+
+
+def _generic_footnote(req: ApprovalRequest, lm: LocaleManager, ctx: dict) -> str:
+    """灰色脚注：内部枚举 + 发起方 + 其余上下文 · Grey footnote.
+
+    枚举是**机器口径**（``tool`` / ``category`` / ``mode`` / ``operator_role`` /
+    ``target_class``）—— 审批人不需要它们在正文里抢版面，但排障时要能查到。
+    ``reason`` 已在正文第一行 ⇒ 脚注**不重复**。
+    """
+    parts = [f"action: {req.action}"]
+    for key in _FOOTNOTE_ENUM_KEYS:
+        value = ctx.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        parts.append(f"{key}: {_value_text(value)}")
+    parts.append(f"requester: {req.requester or lm.t('approval.unspecified')}")
+    if req.created_at:
+        parts.append(f"created: {req.created_at}")
+    for key, value in ctx.items():
+        if key == "reason" or key in _FOOTNOTE_ENUM_KEYS:
+            continue
+        parts.append(f"{key}: {_value_text(value)}")
+    return f"<font color='grey'>{' · '.join(parts)}</font>"
+
+
 def _generic_body(req: ApprovalRequest, lm: LocaleManager) -> tuple[str, str]:
     """通用审批正文（主体, 状态句）· Generic approval body parts.
 
-    主体 = 操作 / 目标 / 风险 / 发起方 / 发起时间（+ 上下文详情）；
+    **四段式 · Four sections**（顺序固定 —— 审批人从上往下读就能做决定）::
+
+        **为什么需要授权**            ← ① 原因（正文第一行，目标之前；缺 ⇒ 明写「未提供」）
+        <reason>
+        **目标**                     ← ② 目标：**落全长**（>4000 字符才截，并指向审批单）
+        <target>
+        **参数预览**                 ← ③ 仅 ``code.*``：tool + 前 3 行/前 200 字符，代码块
+        ```<preview>```
+        P0 高危 · 强制审批           ← ④ 风险：只有 P0 再给一句（P1/P2 不重复）
+        <font color='grey'>…</font>  ← ⑤ 脚注：内部枚举（action/tool/category/mode/…）灰色小字
+
+    正文只回答「**做什么 / 为什么**」；枚举是排障用的，降到脚注，不占正文。
+    `reason` 只在①②之间出现一次（脚注不重复）。
+
     状态句 = 「此操作需要您的授权。」（决策后换成决策状态句）。
     """
     t = lm.t
-    risk_label = (
-        t("approval.risk_p0") if req.risk_level == "P0"
-        else t("approval.risk_p1") if req.risk_level == "P1"
-        else t("approval.risk_p2")
-    )
-    requester_text = req.requester or t("approval.unspecified")
+    ctx = req.context_dict() or {}
 
-    ctx_lines: list[str] = []
-    for k, v in (req.context_dict() or {}).items():
-        ctx_lines.append(f"- **{k}**: {v}")
-    context_text = (f"\n{t('approval.details')}:\n" + "\n".join(ctx_lines)) if ctx_lines else ""
+    # ① 原因 —— 审批人第一眼要知道「为什么找我」，缺了就明写（不静默省略）
+    raw_reason = ctx.get("reason")
+    reason_text = _value_text(raw_reason).strip() if raw_reason is not None else ""
+    why_text = reason_text or t("approval.no_reason")
 
-    body_main = (
-        f"{t('approval.field_action', action=req.action)}\n"
-        f"{t('approval.field_target', target=req.target or '—')}\n"
-        f"{t('approval.field_risk', risk=risk_label)}\n"
-        f"{t('approval.field_requester', requester=requester_text)}\n"
-        f"{t('approval.field_created', created=req.created_at or '—')}"
-        f"{context_text}"
-    )
-    return body_main, t("approval.requires_approval")
+    # ② 目标 —— **不静默截断**（长命令的尾部参数往往才是真正要看的那一段）
+    blocks = [
+        f"{t('approval.why_label')}\n{why_text}",
+        f"{t('approval.target_label')}\n{_body_target(req, lm)}",
+    ]
+
+    # ③ 参数预览 —— 代码类动作保留可读的命令/补丁预览（不要压成一句话）
+    if req.action.startswith("code."):
+        preview = _code_preview(req.target, _value_text(ctx.get("tool")).strip())
+        if preview:
+            blocks.append(f"{t('approval.params_label')}\n```\n{preview}\n```")
+
+    # ④ 风险 —— 头部颜色/标签已有；正文只给 P0 一句短警示
+    if req.risk_level == "P0":
+        blocks.append(t("approval.risk_p0"))
+
+    # ⑤ 脚注 —— 内部枚举（决策与排障用）灰色小字，不占正文
+    blocks.append(_generic_footnote(req, lm, ctx))
+
+    return "\n\n".join(blocks), t("approval.requires_approval")
 
 
 def _generic_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
-    """通用审批**意图**（非 story.delete）· Generic approval intent."""
+    """通用审批**意图**（非 story.delete / story.complete）· Generic approval intent.
+
+    标题 = 「🔐 **动作 · 对象**」—— 动作走人话标签（``approval.action_labels``），
+    不再把 ``code.modify`` 这类枚举直接端给人看；未登记的动作**回退原文**
+    （不编造、不吞掉真实动作名）。对象取 ``target`` 的第一段（``: `` 之后）。
+    """
     t = lm.t
     body_main, status_sentence = _generic_body(req, lm)
     return RichForm(
         kind=KIND_APPROVAL,
-        title=t("approval.title", action=req.action),
+        title=t(
+            "approval.generic_title",
+            action=_action_label(req.action, lm),
+            target=_target_headline(req.target) or "—",
+        ),
         body=_join_body(body_main, status_sentence),
         status=req.risk_level or "",
         actions=_buttons(req, lm, story_delete=False),

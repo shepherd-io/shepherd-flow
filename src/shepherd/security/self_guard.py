@@ -2559,8 +2559,9 @@ _APPROVAL_ACTION_DEFAULT = "code.modify"
 
 #: 类别 → 审批动作名 · Per-category approval action name.
 #  kill 闸门（v3.0）是**另一件事**：终止一个进程不是改代码 ⇒ 单独登记。
-#  卡片会把动作名**直接显示**给人类（``approval.field_action``）⇒ 名不副实
-#  （拿「代码修改」的名去要一次杀进程的授权）会让人点错卡。
+#  卡片标题会把动作**直接显示**给人类（``approval.action_labels`` 的人话标签；
+#  未登记的 action 回退原文）⇒ 名不副实（拿「代码修改」的名去要一次杀进程的
+#  授权）会让人点错卡。
 _APPROVAL_ACTION_BY_CATEGORY: dict[str, str] = {
     "self_process": "self.process",
 }
@@ -2634,7 +2635,9 @@ async def request_code_modify_approval(
     approved = False
     async with approval_guard(
         action=approval_action_name(result),
-        target=f"{tool_name}: {target[:120]}",
+        # 目标**落全长**：截断发生在写入侧就再也找不回来（审批人看不到长命令的
+        # 关键尾部参数 ⇒ 只能盲批）。展示层的截断由适配器负责，且必须**明说**。
+        target=f"{tool_name}: {target}",
         risk_level="P0",
         requester=session_agent_profile() or "agent:unknown",
         chat_id=chat_id,
