@@ -6,7 +6,7 @@
 
 ## 摘要
 
-- 扫描文件: 293（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 扫描文件: 294（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
 - 登记键: 109（有消费者 98 / 死键 11）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
@@ -75,7 +75,7 @@
 | `hooks.post_tool_call` | list | — | src/shepherd/core/hooks.py:542 | startup | human | 钩子 id 列表（管理员注册表内） |
 | `hooks.pre_tool_call` | list | — | src/shepherd/core/hooks.py:541 | startup | human | 钩子 id 列表（管理员注册表内） |
 | `knowledge.enabled` | bool | false | src/shepherd/rollout.py:160 | live | agent | rollout.py::knowledge_enabled 每次经 load_feature_flag 读；关 ⇒ scaffold/search 受门禁入口零副作用（不建目录、不检索） |
-| `language` | str | — | src/shepherd/gateway/core.py:3104 | startup | human | 缺省 zh |
+| `language` | str | — | src/shepherd/gateway/core.py:3119 | startup | human | 缺省 zh |
 | `memory.imprint.enabled` | bool | true | src/shepherd/gateway/imprint_async.py:118 | live | agent | gateway/imprint_async.py 每次经 load_feature_flag 读（上线保险开关） |
 | `memory.imprint.grace_seconds` | float | 0.25 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
 | `memory.imprint.max_candidates` | int | 3 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
@@ -103,7 +103,7 @@
 | `providers.doubao.base_url` | str | https://ark.cn-beijing.volces.com/api/v3 | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.doubao.type` | str | openai_chat | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `role` | str | — | src/shepherd/security/roles.py:137 | startup | human | security/roles.py::_declared_role_in 现读 profile.yaml 顶层（未知值不扩权） |
-| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:4881 | startup | agent | gateway/core.py 启动期读 |
+| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:4896 | startup | agent | gateway/core.py 启动期读 |
 | `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3209 | startup | agent | gateway 启动期读（回执策略） |
 | `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3232 | startup | agent | gateway 启动期读 |
 | `runtime.clarify_timeout` | int | 300 | **—（无消费者）** | never | agent | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |
