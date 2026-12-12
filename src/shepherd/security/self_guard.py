@@ -166,10 +166,25 @@ v3.1 git 本地写判据归位（2026-09-30 · 判据一致性修复）：git �
 - 三条铁律**一条不放宽**：``git push`` 任何身份一律审批 / 保护文件（凭据 · 密钥 · 审计库 ·
   框架内置 SOUL）铁底线 / 实例自有 SOUL 永不豁免。
 - 真源：docs/security/self-guard.md §Git 写判据。
+v4.0 code-exec 只读证明（2026-12-12）：代码执行的判定从「看字符串」改成
+「**取源 + 分类**」。旧判据只认 ``python3 -c`` / ``python3 -m`` 的文本形态，再拿全文找
+保护路径 —— ``python3 - <<'PY' … PY`` 与 ``echo … | python3 -`` **一种都不识别**（同一段
+代码换个写法就绕过），而纯只读查询又被一律按身份判据拦（违反「读永远放行」）。
+- **取源**（``_extract_code_exec_source``）：统一 token + heredoc 解析（不复用一条条正则），
+  覆盖 ``-c`` / heredoc / 管道字面量；``-m`` / ``- < file`` / 脚本文件**识别为代码执行但
+  取不到源**（⇒ ``unknown``，不读文件内容再执行）。
+- **分类**（``classify_code_exec``）：``ast`` 白名单（只许 ``import sqlite3`` / 字面量赋值 /
+  ``execute|fetchone|fetchall|print`` 调用链）＋ 只读连接（``file:…?mode=ro`` 或
+  ``immutable=1`` 且 ``uri=True``）＋ SQL 词法（``SELECT`` / ``EXPLAIN`` / 只读 ``PRAGMA``；
+  写关键字 ⇒ ``write``）。任何一步证不出来 ⇒ ``unknown``。
+- **放行必留痕**：只有 ``read`` 且命令文本命中保护范围才走 ``_code_exec_read_pass_result``
+  （``decision=allow`` ＋ 审计行）；未命中保护范围 ⇒ ``None``（不制造审计噪音）。
+  ``write`` / ``unknown`` **逐字沿用**旧判据（文本兜底 + 身份判据），不放宽。
 """
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextvars
 import fnmatch
@@ -2000,6 +2015,653 @@ def _sqlite3_write_hit(command: str) -> Optional[str]:
     return None
 
 
+# ══ v4.0 · code-exec 只读证明 · Read-only proof for inline code execution ══
+# 真源 · Source of truth: docs/security/self-guard.md §4.5
+#
+# 旧判据对代码执行**只看字符串**：``_RE_CODE_EXEC`` 命中 ``python3 -c`` / ``python3 -m``
+# 之后，再拿命令全文去找保护路径 —— 完全不看这段代码到底做什么。两个后果：
+#   1. ``python3 - <<'PY' … PY``（heredoc）与 ``echo … | python3 -``（管道字面量）
+#      **一种都不识别** ⇒ 同一段代码换个写法就绕过；
+#   2. 纯只读查询被当作「可能的写」一律按身份判据拦 ⇒ 违反「读永远放行」。
+# 本节把形态识别统一到 :func:`_extract_code_exec_source`（token + heredoc 解析，
+# 不为每种写法各写一条正则），再对**可完整证明只读**的源码放行并留痕
+# （:func:`classify_code_exec` ⇒ ``read``）；证不出来的一律维持现状（fail-closed）。
+
+#: 解释器命令名（按 basename 比）· Interpreter command names (compared on basename)
+_INTERP_NAMES = frozenset({"python", "python3", "perl"}) | {
+    f"python3.{minor}" for minor in range(6, 20)
+}
+
+#: heredoc 起始标记 · Heredoc marker: ``<<'PY'`` / ``<<-PY`` / ``<<"EOF"``
+_RE_HEREDOC = re.compile(r"<<-?\s*(?P<q>['\"]?)(?P<delim>[A-Za-z_][A-Za-z0-9_]*)(?P=q)")
+
+#: 段首可跳过的前缀词（其后才是命令词）· Prefix words before the command word
+_CMD_PREFIX_WORDS = frozenset({"sudo", "command", "exec", "time", "nohup"})
+
+#: 解释器**带值**选项（其值不是源码）· Interpreter options that take a value
+#: 只登记真正带值的：``python -W ignore`` / ``python -X utf8``。
+#: ⚠️ ``-I`` / ``-B`` / ``-u`` 是**开关**（不带值）—— 当成带值会把后面的 ``-c`` 吞掉。
+_INTERP_VALUE_OPTIONS = frozenset({"-W", "-X"})
+
+#: perl 不带值的短选项（组合形态 ``-pe`` / ``-ne`` 里 ``e`` 之前的字母）
+_PERL_VALUELESS_FLAGS = frozenset("wWnplastTcCSvVRA")
+
+#: ``echo`` 的无值选项（拼接源码时跳过）· Valueless `echo` flags
+_ECHO_FLAGS = frozenset({"-n", "-e", "-E", "-ne", "-en"})
+
+#: 赋值前缀 ``VAR=value`` · Environment-assignment prefix
+_RE_ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+
+
+def _unit_tokens(text: str) -> Optional[list[str]]:
+    """shlex 分词；引号不闭合 ⇒ None（调用方按「证不出来」处理）. """
+    try:
+        return shlex.split(text, posix=True)
+    except ValueError:
+        return None
+
+
+def _interp_index(tokens: list[str]) -> Optional[int]:
+    """命令词位置（跳过 ``sudo`` / ``VAR=value`` 前缀）；不是解释器 ⇒ None.
+
+    只在**命令词位置**认解释器 —— ``pgrep -af python`` 这类把解释器当参数的形态
+    不构成代码执行（否则只读的 pgrep 会被当成 python 调用）。
+    """
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _CMD_PREFIX_WORDS or _RE_ENV_ASSIGN.fullmatch(tok):
+            i += 1
+            continue
+        break
+    if i < len(tokens) and os.path.basename(tokens[i]) in _INTERP_NAMES:
+        return i
+    return None
+
+
+def _interp_invocation(tokens: list[str]) -> Optional[tuple[str, str]]:
+    """一段简单命令 → ``(形态, 内联源码)``；不是解释器调用 ⇒ None.
+
+    形态 · form：``c`` / ``e``（内联源码）· ``module``（``-m``）· ``stdin``（``-`` 或
+    无参数）· ``script``（脚本文件）。**除内联源码外源码一律为空串** —— 拿不到就
+    按 ``unknown`` 处置，绝不读文件内容再执行（那是另一种绕过）。
+
+    ⚠️ perl 的 ``-c`` 是**语法检查开关**（后接脚本文件），内联源码只认 ``-e``/``-E``；
+    把 ``perl -c file.pl`` 的参数当源码，就等于把文件名当程序。
+    """
+    idx = _interp_index(tokens)
+    if idx is None:
+        return None
+    is_perl = os.path.basename(tokens[idx]) == "perl"
+    rest = tokens[idx + 1:]
+    if is_perl:
+        for k, tok in enumerate(rest):
+            if tok == "-":
+                return "stdin", ""
+            if not tok.startswith("-"):
+                return "script", ""
+            cluster = tok[1:]
+            if cluster[:1] in ("e", "E"):
+                # ``-e``（源码在下一个 token）或 ``-e'code'`` 紧凑形态
+                tail = cluster[1:]
+                return "e", (tail or (rest[k + 1] if k + 1 < len(rest) else ""))
+            if cluster[-1:] in ("e", "E") and all(
+                c in _PERL_VALUELESS_FLAGS for c in cluster[:-1]
+            ):
+                # 组合短选项 ``-pe`` / ``-ne``：``e`` 在末位 ⇒ 源码在下一个 token
+                return "e", (rest[k + 1] if k + 1 < len(rest) else "")
+            # 其余短选项（含 ``-c`` 语法检查）只是开关：自己吞掉自己。
+            # 带值形态（``-I lib``）的 ``lib`` 会被当成脚本名 ⇒ ``unknown``（只收紧）。
+        return "stdin", ""
+    k = 0
+    while k < len(rest):
+        tok = rest[k]
+        if tok == "-":
+            return "stdin", ""
+        if tok == "-m" or (tok.startswith("-m") and len(tok) > 2):
+            return "module", ""
+        if tok == "-c":
+            return "c", (rest[k + 1] if k + 1 < len(rest) else "")
+        if len(tok) > 2 and tok.startswith("-c"):
+            return "c", tok[2:]                       # -c'code' 紧凑形态
+        if tok.startswith("-"):
+            k += 2 if tok in _INTERP_VALUE_OPTIONS else 1
+            continue
+        return "script", ""
+    return "stdin", ""
+
+
+def _split_heredoc_units(command: str) -> list[tuple[str, Optional[str]]]:
+    """把命令切成 ``(头文本, heredoc 正文)`` —— 正文从命令流里**摘出来**.
+
+    heredoc 的正文不是命令文本的一部分（它是 stdin），所以先摘掉再分词，
+    否则正文里的 SQL / Python 会被当成 shell 命令解析。
+
+    支持 ``<<'PY'``（单/双引号）· ``<<-PY``（正文允许前导 tab）· ``<<PY``。
+    未闭合的 heredoc ⇒ 正文取到命令末尾（内容照样交给分类器，不吞证据）。
+    """
+    lines = command.split("\n")
+    units: list[tuple[str, Optional[str]]] = []
+    buf: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _RE_HEREDOC.search(line)
+        if m is None:
+            buf.append(line)
+            i += 1
+            continue
+        buf.append(line[: m.start()])                 # 头行只留 marker 之前的部分
+        strip_tabs = line[m.start(): m.start() + 3] == "<<-"
+        delim = m.group("delim")
+        body: list[str] = []
+        j = i + 1
+        while j < len(lines):
+            cand = lines[j].lstrip("\t") if strip_tabs else lines[j]
+            if cand.strip() == delim:
+                break
+            body.append(cand)
+            j += 1
+        units.append(("\n".join(buf), "\n".join(body)))
+        buf = []
+        i = j + 1
+    if "\n".join(buf).strip():
+        units.append(("\n".join(buf), None))
+    return units
+
+
+def _literal_stdin_source(seg: str) -> str:
+    """管道上游的字面量 → 源码 · Literal stdin producer → source text.
+
+    只认 ``echo '<code>'`` / ``printf '%s' '<code>'`` 这类**纯字面量**上游；
+    含变量（``$``）/ 命令替换 / 其他命令（``cat`` / ``curl`` …）⇒ 空串（取不到源）。
+    """
+    if not seg.strip() or "$" in seg:
+        return ""
+    toks = _unit_tokens(seg)
+    if not toks:
+        return ""
+    idx = 0
+    while idx < len(toks) and toks[idx] in _CMD_PREFIX_WORDS:
+        idx += 1
+    if idx >= len(toks):
+        return ""
+    verb = os.path.basename(toks[idx])
+    rest = toks[idx + 1:]
+    if verb == "echo":
+        return " ".join(t for t in rest if t not in _ECHO_FLAGS)
+    if verb == "printf":
+        if len(rest) == 2 and rest[0] == "%s":
+            return rest[1]
+        if len(rest) == 1 and "%" not in rest[0]:
+            return rest[0]
+    return ""
+
+
+def _extract_code_exec_source(command: str) -> tuple[str, str]:
+    """统一取源：命令 → ``(源码, 形态)`` · Extract inline source and its form.
+
+    返回语义（调用方据此判 fail-closed）：
+
+    - ``("", "")`` —— **不是**代码执行；
+    - ``form`` 非空而 ``source`` 为空 —— 确认是代码执行但**拿不到源码**
+      （``-m`` / ``-`` 读文件 / 脚本文件 / 管道里是变量 / 引号解析失败）
+      ⇒ 调用方按 ``unknown`` 处理，不放行。
+
+    覆盖形态（同一套 token/heredoc 解析，不为每种写法各写一条正则）：
+    ``python3 -c …`` · ``python3 - <<'PY' … PY`` · ``python3 <<'PY'`` ·
+    ``echo '{code}' | python3 -`` · ``printf '%s' '{code}' | python3 -`` ·
+    ``perl -e …`` · ``perl -c …``。
+    """
+    if not command or not command.strip():
+        return "", ""
+    found: list[tuple[str, str]] = []                 # (form, source)
+    for head, body in _split_heredoc_units(command):
+        segs = _split_segments(head)
+        for pos, seg in enumerate(segs):
+            toks = _unit_tokens(seg)
+            if toks is None:
+                # 引号不闭合：只保留「文本像代码执行」的形态标记（fail-closed）
+                if _RE_CODE_EXEC.search(seg):
+                    found.append(("unparsed", ""))
+                continue
+            inv = _interp_invocation(toks)
+            if inv is None:
+                continue
+            form, source = inv
+            if form == "stdin" and body is not None:
+                found.append(("heredoc", body))
+                continue
+            if form == "stdin" and not source:
+                source = _literal_stdin_source(segs[pos - 1] if pos else "")
+            found.append((form, source))
+    if not found:
+        return "", ""
+    if len(found) == 1:
+        return found[0][1], found[0][0]
+    # 多段代码执行：**任一段取不到源** 或 **源码不一致** ⇒ 给不出单一来源（unknown）
+    sources = {src for _form, src in found}
+    if len(sources) > 1 or "" in sources:
+        return "", found[0][0]
+    return found[0][1], found[0][0]
+
+
+# ── SQL 词法 · SQL lexical check（只对**常量**串做，不做动态拼装推断）─────
+
+#: 只读 PRAGMA 白名单 · Read-only PRAGMA whitelist
+_READ_ONLY_PRAGMAS = frozenset({
+    "quick_check", "integrity_check", "foreign_key_check",
+    "table_info", "table_xinfo", "table_list", "index_list", "index_info",
+    "index_xinfo", "user_version", "application_id", "schema_version",
+    "page_count", "page_size", "freelist_count", "database_list",
+    "compile_options", "collation_list", "encoding", "function_list",
+})
+
+#: 写型 PRAGMA（出现即 ``write``）· Write-capable PRAGMAs
+_WRITE_PRAGMAS = frozenset({
+    "journal_mode", "synchronous", "writable_schema", "locking_mode",
+    "auto_vacuum", "incremental_vacuum", "cache_size", "temp_store",
+    "mmap_size", "analysis_limit", "optimize", "secure_delete",
+    "legacy_file_format", "max_page_count", "recursive_triggers",
+})
+
+#: SQL 写关键字 · SQL write keywords
+_WRITE_SQL_WORDS = frozenset({
+    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "REPLACE",
+    "ATTACH", "DETACH", "VACUUM", "REINDEX", "TRUNCATE",
+})
+
+#: ``PRAGMA [schema.]name`` · PRAGMA target name
+_RE_PRAGMA_NAME = re.compile(
+    r"pragma\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+
+
+def _strip_sql_literals(sql: str) -> Optional[str]:
+    """去掉 SQL 里的字符串字面量与注释 · Strip literals and comments.
+
+    目的：``SELECT 'DELETE'`` 这种**字符串里出现写关键字**不该被判写。
+    未闭合的引号 / 注释 ⇒ None（证不出来 ⇒ 调用方 ``unknown``）。
+    """
+    out: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in "'\"`":
+            j = i + 1
+            while j < n:
+                if sql[j] == ch:
+                    if j + 1 < n and sql[j + 1] == ch:      # '' 转义
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                return None
+            out.append(" ")
+            i = j + 1
+            continue
+        if ch == "[":
+            j = sql.find("]", i + 1)
+            if j < 0:
+                return None
+            out.append(" ")
+            i = j + 1
+            continue
+        if sql.startswith("--", i):
+            j = sql.find("\n", i + 2)
+            i = n if j < 0 else j + 1
+            out.append(" ")
+            continue
+        if sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            if j < 0:
+                return None
+            i = j + 2
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _classify_sql(sql: str) -> tuple[str, str]:
+    """常量 SQL 串 → ``(结论, 动词标签)`` · Verdict + verb label for one SQL literal.
+
+    结论 · Verdict：``read`` / ``write`` / ``unknown``。
+    - 只放行 ``SELECT`` / ``EXPLAIN`` / 只读 ``PRAGMA``（白名单内且无赋值）
+    - 出现写关键字或写型 ``PRAGMA`` ⇒ ``write``
+    - 其余（``WITH`` / 未知 PRAGMA / 空语句 …）⇒ ``unknown``（证不出来）
+    """
+    stripped = _strip_sql_literals(sql)
+    if stripped is None:
+        return "unknown", ""
+    words = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", stripped)
+    if not words:
+        return "unknown", ""
+    first = words[0].lower()
+    if first == "pragma":
+        m = _RE_PRAGMA_NAME.search(stripped)
+        name = (m.group(1) if m else "").lower()
+        if "=" in stripped:
+            return "write", f"PRAGMA {name} = …".strip()
+        if name in _READ_ONLY_PRAGMAS:
+            return "read", f"PRAGMA {name}"
+        if name in _WRITE_PRAGMAS:
+            return "write", f"PRAGMA {name}"
+        return "unknown", ""
+    if first in ("select", "explain"):
+        hits = sorted({w.upper() for w in words if w.upper() in _WRITE_SQL_WORDS})
+        if hits:
+            return "write", "/".join(hits)
+        return "read", first.upper()
+    if first.upper() in _WRITE_SQL_WORDS:
+        return "write", first.upper()
+    return "unknown", ""
+
+
+# ── AST 白名单 · AST whitelist（正向证明：只认枚举得出来的形态）───────────
+
+#: 允许的**方法调用**（其余一律证不出来）· Allowed method call attributes
+_ALLOWED_CALL_ATTRS = frozenset({
+    "connect", "cursor", "execute", "fetchone", "fetchall", "fetchmany", "close",
+})
+
+#: 允许的**函数调用**（裸名字）· Allowed bare-name calls
+_ALLOWED_CALL_NAMES = frozenset({"print"})
+
+
+@dataclass
+class _CodeExecState:
+    """分类过程的状态（名字 → 绑定类型；只读连接是否已建立；SQL 动词标签）."""
+
+    kinds: dict[str, str] = field(default_factory=dict)
+    readonly_connect: bool = False
+    verbs: list[str] = field(default_factory=list)
+    write_hits: list[str] = field(default_factory=list)
+
+
+def _ce_import_ok(node: ast.stmt) -> bool:
+    """只允许 ``import sqlite3``（``from … import`` 一律证不出来）."""
+    if isinstance(node, ast.ImportFrom):
+        return False
+    if not isinstance(node, ast.Import):
+        return False
+    return all(
+        alias.name == "sqlite3" and alias.asname in (None, "sqlite3")
+        for alias in node.names
+    )
+
+
+def _ce_connect_readonly(call: ast.Call) -> bool:
+    """``sqlite3.connect(…)`` 是否是**只读**连接 · Is this a read-only connection?
+
+    必要条件（全满足）：``uri=True`` + 字面量 ``file:…`` DSN 里带 ``mode=ro`` 或
+    ``immutable=1``。普通 ``connect("path")`` ⇒ 可能写 ⇒ 证不出来。
+    """
+    func = call.func
+    if not isinstance(func, ast.Attribute) or func.attr != "connect":
+        return False
+    owner = func.value
+    if not isinstance(owner, ast.Name) or owner.id != "sqlite3":
+        return False
+    if any(kw.arg is None for kw in call.keywords):          # **kwargs ⇒ 证不出来
+        return False
+    uri = next((kw.value for kw in call.keywords if kw.arg == "uri"), None)
+    if not (isinstance(uri, ast.Constant) and uri.value is True):
+        return False
+    for kw in call.keywords:
+        if kw.arg != "uri" and not isinstance(kw.value, ast.Constant):
+            return False
+    if not call.args:
+        return False
+    target = call.args[0]
+    if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
+        return False
+    for extra in call.args[1:]:
+        if not isinstance(extra, ast.Constant):
+            return False
+    dsn = target.value
+    if not dsn.startswith("file:"):
+        return False
+    return "mode=ro" in dsn or "immutable=1" in dsn
+
+
+def _ce_root_name(node: ast.expr) -> str:
+    """调用链根部的名字（``cur.execute(…).fetchall()`` → ``cur``）· Root name of a chain."""
+    while True:
+        if isinstance(node, ast.Attribute):
+            node = node.value
+        elif isinstance(node, ast.Call):
+            node = node.func
+        else:
+            break
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _ce_value_ok(node: ast.expr, state: _CodeExecState) -> bool:
+    """值表达式白名单（字面量 / 已绑定名字 / 常量容器 / 只读调用链）."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.Name):
+        return node.id in state.kinds
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return all(_ce_value_ok(e, state) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        if any(k is None for k in node.keys):                # **{…} ⇒ 证不出来
+            return False
+        return all(_ce_value_ok(k, state) for k in node.keys if k is not None) and all(
+            _ce_value_ok(v, state) for v in node.values
+        )
+    if isinstance(node, ast.Call):
+        return _ce_call_ok(node, state)
+    return False
+
+
+def _ce_call_ok(node: ast.Call, state: _CodeExecState) -> bool:
+    """调用白名单 · Call whitelist（``print`` / ``sqlite3.connect`` / 连接方法链）.
+
+    **接收者本身也要过白名单** —— 否则 ``print(conn.execute("DELETE …").fetchall())``
+    这种「链尾调用是 fetchall」的写法会跳过对里层 SQL 的检查。
+    """
+    if isinstance(node.func, ast.Name):
+        if node.func.id not in _ALLOWED_CALL_NAMES:
+            return False
+        return not node.keywords and all(_ce_value_ok(a, state) for a in node.args)
+    if not isinstance(node.func, ast.Attribute):
+        return False
+    attr = node.func.attr
+    if attr not in _ALLOWED_CALL_ATTRS:
+        return False
+    receiver = node.func.value
+    if attr == "connect":
+        # 只认 ``sqlite3.connect``（只读性在 _ce_assign_ok / _ce_connect_readonly 校验）
+        return isinstance(receiver, ast.Name) and receiver.id == "sqlite3"
+    root = _ce_root_name(receiver)
+    if not root or root not in state.kinds:
+        return False
+    if any(kw.arg is None for kw in node.keywords):
+        return False
+    if isinstance(receiver, ast.Call) and not _ce_call_ok(receiver, state):
+        return False                          # 链上每一环都要过白名单
+    if attr == "execute":
+        if not state.readonly_connect:
+            return False                      # 只读 SQL **必须**绑定只读连接
+        if not node.args or not isinstance(node.args[0], ast.Constant):
+            return False                      # 只允许**常量** SQL
+        sql = node.args[0].value
+        if not isinstance(sql, str):
+            return False
+        verdict, label = _classify_sql(sql)
+        state.verbs.append(label)
+        if verdict == "write":
+            state.write_hits.append(label)     # 结论记 write（不是 unknown）
+            return False
+        return verdict == "read"
+    return not node.keywords and all(_ce_value_ok(a, state) for a in node.args)
+
+
+def _ce_assign_ok(st: ast.Assign, state: _CodeExecState) -> bool:
+    """赋值只允许字面量 / 只读连接 / 连接方法链（``cursor`` · ``execute().fetchall()``）."""
+    if len(st.targets) != 1 or not isinstance(st.targets[0], ast.Name):
+        return False
+    name = st.targets[0].id
+    value = st.value
+    if isinstance(value, ast.Call) and _ce_connect_readonly(value):
+        state.kinds[name] = "conn"
+        state.readonly_connect = True
+        return True
+    if isinstance(value, ast.Call):
+        func = value.func
+        if isinstance(func, ast.Attribute) and func.attr == "cursor":
+            if _ce_call_ok(value, state):
+                state.kinds[name] = "cursor"
+                return True
+            return False
+    if not _ce_value_ok(value, state):
+        return False
+    state.kinds[name] = "value"
+    return True
+
+
+def _ce_stmt_ok(st: ast.stmt, state: _CodeExecState) -> bool:
+    """语句白名单：``import sqlite3`` / 赋值 / 调用表达式 —— 其余一律证不出来."""
+    if isinstance(st, (ast.Import, ast.ImportFrom)):
+        return _ce_import_ok(st)
+    if isinstance(st, ast.Assign):
+        return _ce_assign_ok(st, state)
+    if isinstance(st, ast.Expr):
+        return isinstance(st.value, ast.Call) and _ce_call_ok(st.value, state)
+    return False
+
+
+def _classify_code_exec_detail(source: str) -> tuple[str, str]:
+    """源码 → ``(结论, 依据标签)`` · Verdict + evidence label.
+
+    结论 ``read`` 需要**全部**满足：``ast.parse`` 成功、只用白名单节点、数据库连接是
+    只读 URI、SQL 全是常量且只读。任何一步证不出来 ⇒ ``unknown``；
+    出现写 SQL ⇒ ``write``（明确写意图，不是「不确定」）。
+    """
+    if not source or not source.strip():
+        return "unknown", ""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return "unknown", ""
+    state = _CodeExecState()
+    ok = True
+    for st in tree.body:
+        if not _ce_stmt_ok(st, state):
+            ok = False
+    verbs = ", ".join(dict.fromkeys(v for v in state.verbs if v))
+    if state.write_hits:
+        return "write", ", ".join(dict.fromkeys(v for v in state.write_hits if v))
+    if not ok:
+        return "unknown", verbs
+    return "read", verbs
+
+
+def classify_code_exec(source: str) -> str:
+    """分类内联源码：``"read" | "write" | "unknown"`` · Classify inline source.
+
+    **只有能完整证明只读才返回 ``read``** —— 解析失败、未识别节点、动态构造、
+    普通（非只读 URI）连接、非常量 SQL ⇒ ``unknown``（调用方维持原判据，fail-closed）。
+    真源 · Design: docs/security/self-guard.md §4.5
+    """
+    return _classify_code_exec_detail(source)[0]
+
+
+@dataclass(frozen=True)
+class CodeExecEvidence:
+    """只读证明的审计证据 · Evidence for an audited read-only pass-through."""
+
+    form: str                 # 形态：c / heredoc / stdin …
+    basis: str                # 依据：ro URI + SELECT / PRAGMA quick_check …
+    summary: str              # 命令摘要（≤120 字符，开头 + 结尾）
+    matched: str              # 命中的保护对象描述
+    target: str = ""          # 命中的目标路径（审计 target_class 用）
+    hit_kind: str = "dir"
+
+
+def _command_summary(command: str, limit: int = 120) -> str:
+    """命令摘要：压平空白并截到 ``limit``，**保留开头与结尾** · Head + tail summary."""
+    text = " ".join(command.split())
+    if len(text) <= limit:
+        return text
+    head = (limit - 1) // 2
+    tail = limit - 1 - head
+    return f"{text[:head]}…{text[-tail:]}"
+
+
+def _code_exec_read_hit(
+    command: str, basis: str, form: str,
+) -> Optional[CodeExecEvidence]:
+    """只读证明成立时，命令是否命中保护范围 · Does the command touch protected scope?
+
+    命中（保护文件优先，其次保护目录）⇒ 返回证据（调用方放行**并留痕**）；
+    未命中 ⇒ None（不放行也不留痕 —— 普通只读命令不制造审计噪音）。
+
+    ``basis`` 必须来自 :func:`_classify_code_exec_detail` 的结论为 ``read`` 的调用，
+    本函数不重复解析源码（证明只做一次，证据只取一份）。
+    """
+    f_hit = _protected_file_hits_in_text(command)
+    if f_hit:
+        return CodeExecEvidence(
+            form=form, basis=f"ro URI + {basis or 'literal'}",
+            summary=_command_summary(command), matched=f_hit, hit_kind="file",
+        )
+    for d in SelfIdentity.protected_dirs():
+        if d and d in command:
+            return CodeExecEvidence(
+                form=form, basis=f"ro URI + {basis or 'literal'}",
+                summary=_command_summary(command),
+                matched=f"protected dir: {d}", target=d, hit_kind="dir",
+            )
+    return None
+
+
+def _code_exec_read_pass_result(evidence: CodeExecEvidence) -> GuardResult:
+    """只读证明成立 ⇒ **放行但留痕** · Audited pass-through for read-only code.
+
+    ``decision="allow"`` ＋ ``category="self_modify"`` ⇒ 由 :func:`_record_admin_pass`
+    落一行 ``self_guard_events``（谁 × 身份 × 模式 × 形态 × SQL 动词 × 命令摘要）。
+    reason 只写**依据**（ro URI / SELECT / PRAGMA 名）与 ≤120 字符的命令摘要 ——
+    不把整段源码写进卡片，明细仍可由审计表回溯。
+    """
+    from ..locales import LocaleManager
+
+    actor, role = _actor_identity()
+    mode = _actor_mode()
+    try:
+        text = LocaleManager().t(
+            "security.code_exec_read_pass",
+            form=evidence.form,
+            basis=evidence.basis,
+            summary=evidence.summary,
+        )
+    except Exception:  # pragma: no cover - 文案缺 key 不得改变判定
+        text = (
+            f"read-only code exec pass-through: form={evidence.form}"
+            f" basis={evidence.basis} summary={evidence.summary}"
+        )
+    where = evidence.target or evidence.matched
+    if evidence.hit_kind == "file":
+        tclass = _TARGET_PROTECTED_FILE
+    else:
+        tclass = _classify_target(evidence.target) if evidence.target else _TARGET_OTHER
+    return GuardResult(
+        blocked=False, category="self_modify", decision="allow",
+        reason=(
+            f"{text}｜命中 {evidence.matched}"
+            f" [operator={actor} role={role} mode={mode}"
+            f" target_class={tclass} target={where}]"
+        ),
+        matched=evidence.matched[:500], mode=mode,
+        operator=actor, operator_role=role, target_class=tclass,
+    )
+
+
 def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     """判断命令是否为作用于保护目录的写操作 · Detect write commands on protected dirs.
 
@@ -2011,6 +2673,11 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     Returns: 命中返回 GuardResult（按「身份 × 目标」判据），未命中返回 None.
     """
     is_code_exec = bool(_RE_CODE_EXEC.search(command))
+    # v4.0：形态识别走统一取源（heredoc / 管道字面量 / -c 同源同判）；
+    # ``_RE_CODE_EXEC`` 只作为**预筛下限**保留 —— 取源认出来的形态一定算，
+    # 正则认出来的也算（旧行为不退化：判据只收紧，不放宽）。
+    code_source, code_form = _extract_code_exec_source(command)
+    is_code_exec = is_code_exec or bool(code_form)
     git_action = _git_write_action(command)          # v2.7：写形态 git 调用（子命令语义判定）
     is_git_write = git_action is not None
 
@@ -2080,9 +2747,17 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
         if git_verdict is not None:
             return git_verdict
 
-    # 代码执行（python -c/-m / perl -e/-c）：路径可由代码任意拼装 → 保留字符串兜底
-    # （兜底仅在此类「确认为写意图」的命令触发，cat/echo 等只读形态不再命中）
+    # 代码执行（python -c/-m / perl -e/-c / heredoc / 管道字面量）：
+    #   v4.0 先**取源 + 分类**——
+    #   - ``read``（可完整证明只读）：命中保护范围 ⇒ 放行并留痕；未命中 ⇒ None（不放噪）
+    #   - ``write`` / ``unknown``：**逐字沿用**下面的文本兜底（不放宽，fail-closed）
     if is_code_exec:
+        verdict, basis = _classify_code_exec_detail(code_source) if code_source else ("unknown", "")
+        if verdict == "read":
+            evidence = _code_exec_read_hit(command, basis, code_form)
+            if evidence is not None:
+                return _code_exec_read_pass_result(evidence)
+            return None
         for d in SelfIdentity.protected_dirs():
             if d in command:
                 return _self_modify_result(
