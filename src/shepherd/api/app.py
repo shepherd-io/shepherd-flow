@@ -85,6 +85,11 @@ class RouteSpec:
     handler: str
     body_required: bool = False
     public: bool = False
+    #: 是否判**归属级**（#28 P2a）。缺省 ``True``；``False`` 只开在「申请归属」这一个
+    #: 端点上 —— 尚未绑定的 agent 要能发起申请，否则「先有绑定才能申请绑定」是死锁。
+    #: 关掉它**不关**凭据级 / 账号级 / ``kind == "agent"`` / 路径 uid 与凭据 uid 一致
+    #: （后两条在 handler 里判，见 :meth:`ApiApp._request_ownership`）。
+    check_ownership: bool = True
     pattern: re.Pattern[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -135,6 +140,11 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/stories/{storyId}/events", "story_events"),
     #: 幂等结果查询（批次 E）：只读幂等表，**不重放副作用**。
     RouteSpec("GET", "/v1/operations/{key}", "idempotency_result"),
+    # #28 P2a · 归属只读：绑定（agent 本人或当前 owner 可读）与请求（发起 agent 或
+    # 目标 owner 可读）。两者都走完整体检 —— 未绑定的 agent 在这里仍会被 gate 拒，
+    # 拒绝码 ``agent_not_bound`` 按规定映射 404（这个资源确实不存在）。
+    RouteSpec("GET", "/v1/agents/{agentUid}/ownership", "agent_ownership"),
+    RouteSpec("GET", "/v1/agent-ownership/requests/{requestId}", "ownership_request"),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -235,6 +245,25 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/issues/{issueId}/target-version",
         "clear_target_version",
         body_required=False,
+    ),
+    # #28 P2a · 归属请求 / 确认 / 拒绝（revoke 与 owner 反查留 P2b）。
+    # 🔴 三件里**只有「申请」**关归属级：未绑定的 agent 必须先能发起申请。
+    RouteSpec(
+        "POST",
+        "/v1/agents/{agentUid}/ownership-requests",
+        "request_ownership",
+        body_required=True,
+        check_ownership=False,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-ownership/requests/{requestId}/confirm",
+        "confirm_ownership",
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-ownership/requests/{requestId}/reject",
+        "reject_ownership",
     ),
 )
 
@@ -422,6 +451,13 @@ class ApiApp:
                     path=path,
                     request_id=request_id,
                 )
+            if spec.handler in ("agent_ownership", "ownership_request"):
+                # #28 P2a 读侧：走完整体检，但把 ``agent_not_bound`` 对外映射成 404
+                # （这个资源确实不存在，403 会让人以为「我有权但被拒」）。
+                who = self._authenticate_agent_ownership(conn, headers)
+                if spec.handler == "agent_ownership":
+                    return self._agent_ownership_view(who, params.get("agentUid", ""))
+                return self._ownership_request_view(who, params.get("requestId", ""))
             if spec.handler in ("project_versions", "project_version_detail"):
                 self._authenticate_project(
                     conn,
@@ -622,7 +658,7 @@ class ApiApp:
         if conn is None:
             raise errors.internal_error("flow_db_unavailable")
         try:
-            who = self._authenticate(conn, headers)
+            who = self._authenticate(conn, headers, check_ownership=spec.check_ownership)
             request = build_write_request(
                 spec.method, path, headers, body, request_id=request_id
             )
@@ -630,6 +666,11 @@ class ApiApp:
             db_access.close_quietly(conn)
         handler = _WRITE_HANDLERS.get(request.operation)
         if handler is None:
+            # 归属类写操作**不进命令服务**（它们写的是身份账本，不是 flow.db），
+            # 所以单独一张表；它们要 ``Authenticated``（含 kind），不是 ``Credential``。
+            ownership_handler = _OWNERSHIP_WRITE_HANDLERS.get(request.operation)
+            if ownership_handler is not None:
+                return ownership_handler(self, request, who)
             # 批次 A 的占位：路由在、动作未落地（501，不是 404）
             raise errors.not_implemented(request.route, operation=request.operation)
         return handler(self, request, _credential_of(who))
@@ -641,6 +682,7 @@ class ApiApp:
         *,
         project_id: str = "",
         action: str = "",
+        check_ownership: bool = True,
     ) -> auth.Authenticated:
         return auth.authenticate(
             conn,
@@ -649,6 +691,7 @@ class ApiApp:
             project_id=project_id,
             action=action,
             now_ms=self._now(),
+            check_ownership=check_ownership,
         )
 
     def _authenticate_project(
@@ -1194,6 +1237,187 @@ class ApiApp:
             path=self.config.resolved_db_path(),
         )
         return self._command_result(request, credential, result, _DECLINE_FIELDS)
+
+    # ── 写操作 · 归属（#28 P2a：申请 / 确认 / 拒绝）───────────────────────────
+    #
+    # 数据层复用 ``identity_ownership.OwnershipStore``（唯一写入口），本层只做
+    # 「认证 → 参数 → 领域调用 → 投影」。三个 handler 各自的纪律：
+    #
+    # - 身份一律来自 bearer 凭据（``credential``）；请求体不参与身份判定。
+    # - 申请：``kind=agent`` 且路径 uid == 凭据 uid（**这两条不因关归属级而放宽**）。
+    # - 确认 / 拒绝：``kind=human``；「是不是 target owner」交给领域层判，API 只映射。
+    # - claim token 只在申请的 202 里出现一次；本层不打日志、不落任何存储。
+
+    def _request_ownership(self, request: WriteRequest, who: auth.Authenticated) -> Response:
+        """``POST /v1/agents/{agentUid}/ownership-requests`` —— agent 申请被某人认领。
+
+        202 ``{request_id, expires_at, claim_token}``；同一 ``Idempotency-Key`` 重放
+        ⇒ 同 request_id 且 ``claim_token=""``（库里只有哈希，重发不出来）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _OWNERSHIP_REQUEST_BODY_FIELDS)
+        if extra:
+            # ``approved_by`` / ``owner_uid`` 之类客户端身份字段也走这里：出现即拒，
+            # 不做「顺手也接受」—— 那等于把身份判定挪到请求体里。
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        if who.kind != "agent":
+            raise _forbidden("kind_not_agent")
+        agent_uid = request.path_params.get("agentUid", "")
+        if who.uid != agent_uid:
+            raise _forbidden("agent_uid_mismatch")
+        target = _require_text(body, "target_owner_uid")
+        key = request.idempotency_key
+        if not key:
+            raise errors.ApiError(
+                code=errors.CODE_IDEMPOTENCY_KEY_REQUIRED,
+                http_status=400,
+                details={"reason": "idempotency_key_required"},
+            )
+        # 目标必须是「活着的人类」：不是人类 / 查不到 / 已停用一律不进领域层
+        # （领域层只判「自己认领自己」，它没有身份账本的读者视角）。
+        self._require_active_human(target)
+        with ownership.OwnershipStore() as store:
+            request_id, token = _ownership_call(
+                store.request_binding, agent_uid, target, idempotency_key=key
+            )
+            row = store.get_request(request_id)
+        return _json(
+            202,
+            {
+                "request_id": request_id,
+                "expires_at": row.expires_at if row is not None else "",
+                "claim_token": token,
+            },
+        )
+
+    def _confirm_ownership(self, request: WriteRequest, who: auth.Authenticated) -> Response:
+        """``POST /v1/agent-ownership/requests/{requestId}/confirm`` —— 目标 owner 本人确认。
+
+        200 返回确认后的绑定 + 授权集合（默认 self 七项 ∪ ``initial_grants``）。
+        """
+        if who.kind != "human":
+            raise _forbidden("kind_not_human")
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _CONFIRM_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        grants = body.get("initial_grants")
+        if grants is not None and (
+            not isinstance(grants, list) or not all(isinstance(item, str) for item in grants)
+        ):
+            raise errors.invalid_argument("initial_grants_not_string_list", field="initial_grants")
+        request_id = request.path_params.get("requestId", "")
+        with ownership.OwnershipStore() as store:
+            binding = _ownership_call(
+                store.confirm, request_id, who.uid, initial_grants=grants
+            )
+            rows = store.list_grants(binding.agent_uid)
+        return _json(200, _binding_payload(binding, rows))
+
+    def _reject_ownership(self, request: WriteRequest, who: auth.Authenticated) -> Response:
+        """``POST /v1/agent-ownership/requests/{requestId}/reject`` —— 目标 owner 本人拒绝。
+
+        200 返回请求现状（``status=rejected``）；重复拒绝幂等（领域层原样返回）。
+        """
+        if who.kind != "human":
+            raise _forbidden("kind_not_human")
+        body = dict(request.body or {})
+        if body:
+            raise errors.invalid_argument("unknown_body_field", field=sorted(body)[0])
+        request_id = request.path_params.get("requestId", "")
+        with ownership.OwnershipStore() as store:
+            row = _ownership_call(store.reject, request_id, who.uid)
+        return _json(200, _request_payload(row))
+
+    # ── 读操作 · 归属（#28 P2a）─────────────────────────────────────────────
+
+    def _authenticate_agent_ownership(
+        self,
+        conn: sqlite3.Connection | None,
+        headers: Mapping[str, str] | None,
+    ) -> auth.Authenticated:
+        """归属端点的认证：**完整体检**，唯一差别是 ``agent_not_bound`` 对外 404。
+
+        gate 一条都不放宽（凭据 / 账号 / 归属三级全判）；变的只是「没绑定」这个结论
+        的对外状态码 —— 读写一条不存在的绑定，404 比 403 准确。P1b 在**别的动作**
+        上的 403 口径不受影响（那一条走 ``from_subject_code``，没动）。
+        """
+        try:
+            return self._authenticate(conn, headers)
+        except errors.ApiError as exc:
+            if exc.code != errors.CODE_AGENT_NOT_BOUND:
+                raise
+            raise _agent_not_bound() from None
+
+    def _agent_ownership_view(self, who: auth.Authenticated, agent_uid: str) -> Response:
+        """``GET /v1/agents/{agentUid}/ownership`` —— agent 本人或当前 owner 可读。
+
+        身份资格先判、绑定后读：agent 拿别人的 uid 一律 403 ``agent_uid_mismatch``，
+        不能因为「对方有没有绑定」退回 404 —— 否则路径 uid 的判据会被绑定存在性
+        改写，也顺手把「这个 uid 有没有绑定」变成一条探测面。
+        """
+        if who.kind == "agent":
+            if who.uid != agent_uid:
+                raise _forbidden("agent_uid_mismatch")
+        elif who.kind != "human":
+            raise _forbidden("kind_not_allowed")
+        with ownership.OwnershipStore() as store:
+            binding = store.get_binding(agent_uid)
+            grants = store.list_grants(agent_uid) if binding is not None else []
+        if binding is None:
+            raise _agent_not_bound()
+        if who.kind == "human" and binding.owner_uid != who.uid:
+            raise errors.ApiError(
+                code=errors.CODE_NOT_OWNER,
+                http_status=403,
+                details={"reason": "not_owner"},
+            )
+        return _json(200, _binding_payload(binding, grants))
+
+    def _ownership_request_view(self, who: auth.Authenticated, request_id: str) -> Response:
+        """``GET /v1/agent-ownership/requests/{requestId}`` —— 发起 agent 或目标 owner 可读。
+
+        🔴 响应里**没有** ``token_hash``：请求体只回状态与时间，凭据材料不进任何读出。
+        """
+        with ownership.OwnershipStore() as store:
+            row = store.get_request(request_id)
+        if row is None:
+            raise _request_not_found()
+        if who.kind == "agent":
+            if who.uid != row.agent_uid:
+                raise _not_target_owner()
+        elif who.kind == "human":
+            if who.uid != row.target_owner_uid:
+                raise _not_target_owner()
+        else:
+            raise _forbidden("kind_not_allowed")
+        return _json(200, _request_payload(row))
+
+    def _require_active_human(self, uid: str) -> None:
+        """目标 owner 必须是**活着的人类**（查不到 ⇒ 404；非 human / 停用 ⇒ 400）。"""
+        conn, _ = db_access.connect_readonly(self.config.resolved_db_path())
+        try:
+            kind, status = ownership.subject_facts(uid, conn=conn)
+        finally:
+            db_access.close_quietly(conn)
+        if not kind:
+            raise errors.ApiError(
+                code=errors.CODE_INVALID_TARGET_OWNER,
+                http_status=404,
+                details={"reason": "target_owner_not_found"},
+            )
+        if kind != "human":
+            raise errors.ApiError(
+                code=errors.CODE_INVALID_TARGET_OWNER,
+                http_status=400,
+                details={"reason": "target_owner_not_human"},
+            )
+        if status != "active":
+            raise errors.ApiError(
+                code=errors.CODE_INVALID_TARGET_OWNER,
+                http_status=400,
+                details={"reason": "target_owner_inactive"},
+            )
 
     # ── 写操作 · 项目运行模式（PATCH /v1/projects/{projectId}）──────────────
 
@@ -1928,6 +2152,90 @@ _REASSIGN_FIELDS: tuple[str, ...] = (
 #: 不把 ``from_uid`` 外泄 —— 契约这一小节只声明这三个字段（`assignee` 恒为空串）。
 _DECLINE_FIELDS: tuple[str, ...] = ("task_id", "assignee", "revision")
 
+# ── #28 P2a · 归属（申请 / 确认 / 拒绝）────────────────────────────────────
+
+#: 申请端点的请求体白名单：**只有** ``target_owner_uid``。
+#: ``approved_by`` / ``owner_uid`` / ``actor_uid`` 之类客户端身份字段出现即 400 ——
+#: 身份只从凭据来，请求体能改身份就是一条旁路。
+_OWNERSHIP_REQUEST_BODY_FIELDS: frozenset[str] = frozenset({"target_owner_uid"})
+#: 确认端点的请求体白名单：只有 ``initial_grants``（可选）。
+_CONFIRM_BODY_FIELDS: frozenset[str] = frozenset({"initial_grants"})
+
+
+def _forbidden(reason: str) -> errors.ApiError:
+    """已认证但身份资格不对 ⇒ 403 ``forbidden``（``details.reason`` 说明是哪一种）。"""
+    return errors.ApiError(
+        code=errors.CODE_FORBIDDEN, http_status=403, details={"reason": reason}
+    )
+
+
+def _agent_not_bound() -> errors.ApiError:
+    """归属端点上的「没有绑定」⇒ **404**（资源不存在），code 仍是 ``agent_not_bound``。
+
+    与 P1b gate 的 403 口径不冲突：那一条针对「你在某个业务动作上被归属拦住」，
+    这一条针对「你请求的这条绑定根本不存在」。
+    """
+    return errors.ApiError(
+        code=errors.CODE_AGENT_NOT_BOUND,
+        http_status=404,
+        details={"reason": errors.CODE_AGENT_NOT_BOUND},
+    )
+
+
+def _request_not_found() -> errors.ApiError:
+    return errors.ApiError(
+        code=errors.CODE_REQUEST_NOT_FOUND, http_status=404, details={"reason": "request_not_found"}
+    )
+
+
+def _not_target_owner() -> errors.ApiError:
+    return errors.ApiError(
+        code=errors.CODE_NOT_TARGET_OWNER, http_status=403, details={"reason": "not_target_owner"}
+    )
+
+
+def _ownership_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """调领域写方法并把 ``OwnershipError`` 翻成信封（**唯一**翻译点）。"""
+    try:
+        return fn(*args, **kwargs)
+    except ownership.OwnershipError as exc:
+        raise errors.from_ownership_store_error(exc) from exc
+
+
+def _grant_payload(grants: list[Any]) -> list[dict[str, str]]:
+    """授权集合投影：``[{scope, acting_as}]``（作用域自带身份维度，不另造字段）。"""
+    return [
+        {"scope": str(grant.scope), "acting_as": str(grant.acting_as)} for grant in grants
+    ]
+
+
+def _binding_payload(binding: Any, grants: list[Any]) -> dict[str, Any]:
+    """绑定投影 —— 字段**逐字**照契约 ``OwnershipBinding``（多一个就是自造形状）。"""
+    return {
+        "agent_uid": str(binding.agent_uid),
+        "owner_uid": str(binding.owner_uid),
+        "status": str(binding.status),
+        "revision": int(binding.revision),
+        "created_at": str(binding.created_at),
+        "confirmed_at": str(binding.confirmed_at),
+        "grants": _grant_payload(grants),
+    }
+
+
+def _request_payload(row: Any) -> dict[str, Any]:
+    """请求投影 —— **没有** ``token_hash``：凭据材料不进任何读出口。"""
+    return {
+        "request_id": str(row.request_id),
+        "agent_uid": str(row.agent_uid),
+        "target_owner_uid": str(row.target_owner_uid),
+        "status": str(row.status),
+        "revision": int(row.revision),
+        "created_at": str(row.created_at),
+        "expires_at": str(row.expires_at),
+        "decided_at": str(row.decided_at),
+        "decided_by": str(row.decided_by),
+    }
+
 #: ``POST /v1/issues/{issueId}/assign`` 的 200 schema：指派前后 + 版本 + 是否真变了。
 _ASSIGN_FIELDS: tuple[str, ...] = (
     "issue_id",
@@ -2449,6 +2757,17 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "archive_version": ApiApp._archive_version,
     "set_target_version": ApiApp._set_target_version,
     "clear_target_version": ApiApp._clear_target_version,
+}
+
+#: 归属类写操作的 handler 表（#28 P2a）。与 :data:`_WRITE_HANDLERS` 分开的**理由**：
+#: 这些操作写的是**身份账本**（``identity.db``），不经过 ``flow/commands.py`` 的
+#: ``BEGIN IMMEDIATE`` 事务，也不做 flow 侧幂等；它们需要 ``Authenticated``
+#: （要 ``kind`` 区分 agent / human），而不是命令层要的 ``Credential``。
+#: 🔴 身份一律来自凭据：请求体不参与身份判定（``credential`` 就是唯一来源）。
+_OWNERSHIP_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
+    "request_ownership": ApiApp._request_ownership,
+    "confirm_ownership": ApiApp._confirm_ownership,
+    "reject_ownership": ApiApp._reject_ownership,
 }
 
 

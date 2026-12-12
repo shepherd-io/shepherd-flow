@@ -84,6 +84,10 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/projects/{projectId}/versions/{versionId}/archive",
         "PUT /v1/issues/{issueId}/target-version",
         "DELETE /v1/issues/{issueId}/target-version",
+        # #28 P2a · 归属请求 / 确认 / 拒绝（申请端点开 bootstrap 例外，其余走完整 gate）
+        "POST /v1/agents/{agentUid}/ownership-requests",
+        "POST /v1/agent-ownership/requests/{requestId}/confirm",
+        "POST /v1/agent-ownership/requests/{requestId}/reject",
     }
 )
 
@@ -261,6 +265,24 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
     "DELETE /v1/issues/{issueId}/target-version": (
         "DELETE",
         "/v1/issues/issue-1/target-version",
+        None,
+    ),
+    # #28 P2a · 归属：样例里路径 uid ≠ 凭据 uid ⇒ 403 forbidden（不是 501）；
+    # 确认 / 拒绝的样例请求 id 不存在 ⇒ 404 request_not_found（先撞 kind 判据则 403）。
+    # 正面语义（202 + claim token / 默认七项 / 410 / 409）由 test_api_ownership.py 覆盖。
+    "POST /v1/agents/{agentUid}/ownership-requests": (
+        "POST",
+        "/v1/agents/agent-missing/ownership-requests",
+        {"target_owner_uid": "uid-1-owner"},
+    ),
+    "POST /v1/agent-ownership/requests/{requestId}/confirm": (
+        "POST",
+        "/v1/agent-ownership/requests/request-missing/confirm",
+        {},
+    ),
+    "POST /v1/agent-ownership/requests/{requestId}/reject": (
+        "POST",
+        "/v1/agent-ownership/requests/request-missing/reject",
         None,
     ),
 }

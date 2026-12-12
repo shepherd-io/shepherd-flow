@@ -30,6 +30,7 @@ tags:
   - name: run
   - name: delivery
   - name: ops
+  - name: ownership
 
 paths:
   /health:
@@ -1511,6 +1512,207 @@ paths:
                   response: {type: object}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  # ── 智能体归属（#28 P2a：申请 / 查询 / 确认 / 拒绝；撤销与 owner 反查属 P2b）──
+  #
+  # 三个约定钉在这里：
+  # 1. **身份只来自凭据**：请求体不接受 `approved_by` / `owner_uid` / `actor_uid`
+  #    之类客户端身份字段（出现即 400 `invalid_argument`）。谁在操作 = bearer 是谁。
+  # 2. **第一把凭据不在这里铸**：新 agent 的 bootstrap 仍是「运维 CLI request →
+  #    目标 owner confirm → mint」。本组端点不绕过签发 gate，只让**已有凭据、尚未
+  #    绑定**的 agent 能发起申请（否则「先有绑定才能申请绑定」是死锁）。
+  # 3. **claim token 只出现一次**：`request` 的 202 里有它，库里只有 `sha256`；
+  #    同 `Idempotency-Key` 重放 ⇒ 同 `request_id` 且 `claim_token` 为空串。
+
+  /v1/agents/{agentUid}/ownership-requests:
+    post:
+      tags: [ownership]
+      summary: 智能体发起归属申请（bootstrap 例外：不要求已有绑定）
+      description: |
+        唯一**关闭归属级判定**的端点：凭据有效 + 账号 active + `kind=agent` + 路径
+        uid 与凭据 uid 一致，这四条照旧全判；只是不再要求「已有 active 绑定」。
+
+        - 目标必须是 **active 的 `kind=human` 主体**：查不到 ⇒ 404 `invalid_target_owner`
+          （`details.reason=target_owner_not_found`）；非人类 / 已停用 ⇒ 400
+          `invalid_target_owner`。校验在进领域层**之前**做。
+        - 必须有 `Idempotency-Key`（空 ⇒ 400 `idempotency_key_required`）：同一键重放
+          返回同一条请求，且不重发 claim token（拿不到明文比拿错强）。
+        - 该 agent 已有 active 绑定 ⇒ 409 `ownership_exists`（换绑要先 revoke，P2b）。
+      parameters:
+        - $ref: "#/components/parameters/AgentUid"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_owner_uid]
+              properties:
+                target_owner_uid:
+                  type: string
+                  description: 目标 owner 的 uid（必须是 active 的 kind=human 主体）
+      responses:
+        "202":
+          description: 已受理（claim_token 只此一次；幂等重放为空串）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnershipRequestAccepted"}
+        "400":
+          description: 缺 Idempotency-Key / 目标非人类或已停用 / 请求体形状不对（invalid_argument、invalid_target_owner）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 目标 owner 查不到（invalid_target_owner）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 已有 active 绑定（ownership_exists）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agents/{agentUid}/ownership:
+    get:
+      tags: [ownership]
+      summary: 读智能体的归属绑定（agent 本人或当前 owner）
+      description: |
+        返回绑定事实与授权集合。可见性只有两个主体：**该 agent 本人**（路径 uid 与
+        凭据 uid 必须一致，否则 403 `forbidden`）与**当前 owner**（别人 ⇒ 403
+        `not_owner`）。没有任何绑定 ⇒ 404 `agent_not_bound`（资源不存在，不是「无权」）。
+      parameters:
+        - $ref: "#/components/parameters/AgentUid"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnershipBinding"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 没有归属绑定（agent_not_bound）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-ownership/requests/{requestId}:
+    get:
+      tags: [ownership]
+      summary: 读一条归属请求（发起 agent 或目标 owner）
+      description: |
+        只有**发起申请的 agent 本人**与**请求里的目标 owner** 可读，第三方一律 403
+        `not_target_owner`。响应**不含** `token_hash` —— 凭据材料不进任何读出口。
+      parameters:
+        - $ref: "#/components/parameters/OwnershipRequestId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnershipRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 请求不存在（request_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-ownership/requests/{requestId}/confirm:
+    post:
+      tags: [ownership]
+      summary: 目标 owner 本人确认归属（落 active 绑定 + 默认 self 七项授权）
+      description: |
+        actor 一律从 bearer 凭据解析，**必须等于** `target_owner_uid`（领域层判，
+        不满足 ⇒ 403 `not_target_owner`）。`initial_grants` 为空 ⇒ 只落领域默认的
+        self 七项（`issue:read` / `issue:write` / `task:read_own` / `task:work` /
+        `project:read` / `file:read` / `file:write`），确认后 `revision=1`。
+
+        过期请求 ⇒ 410 `request_expired`（同事务里标 `expired` 并留痕）；
+        已经是终态 ⇒ 409 `already_decided`；重复确认同一 owner 幂等返回现状。
+      parameters:
+        - $ref: "#/components/parameters/OwnershipRequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                initial_grants:
+                  type: array
+                  items: {type: string}
+                  description: 确认时一并授予的作用域（可含 `:owner` 变体）
+      responses:
+        "200":
+          description: 确认后的绑定 + 授权集合
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnershipBinding"}
+        "400":
+          description: 授权清单不成立（未知作用域 / 永不授予 / 身份维度不符 / 形态不对）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 请求不存在（request_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 请求已是终态（already_decided）/ 该 agent 已有别的 active 绑定（ownership_exists）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "410":
+          description: 请求已过期（request_expired）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-ownership/requests/{requestId}/reject:
+    post:
+      tags: [ownership]
+      summary: 目标 owner 本人拒绝归属请求
+      description: |
+        只有 `target_owner_uid` 本人可拒（否则 403 `not_target_owner`）；重复拒绝幂等
+        （已 `rejected` ⇒ 原样返回 200，不写第二遍事件）。请求体不接受任何字段。
+      parameters:
+        - $ref: "#/components/parameters/OwnershipRequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 拒绝后的请求现状（status=rejected）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnershipRequest"}
+        "400":
+          description: 请求体出现未知字段（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 请求不存在（request_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 请求已是终态（already_decided）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "410":
+          description: 请求已过期（request_expired）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1554,6 +1756,18 @@ components:
       in: header
       required: true
       schema: {type: string, minLength: 8, maxLength: 128}
+    AgentUid:
+      name: agentUid
+      in: path
+      required: true
+      description: 智能体 uid（16 位 Crockford Base32；与凭据 uid 逐字相等才认）
+      schema: {type: string}
+    OwnershipRequestId:
+      name: requestId
+      in: path
+      required: true
+      description: 归属请求 id（32 位十六进制 uuid4）
+      schema: {type: string}
     IfMatch:
       name: If-Match
       in: header
@@ -1678,6 +1892,16 @@ components:
             - owner_mismatch
             - owner_inactive
             - permission_denied
+            # #28 P2a · 归属请求 / 确认 / 拒绝（400 / 403 / 404 / 409 / 410）
+            - ownership_exists
+            - request_not_found
+            - request_expired
+            - not_target_owner
+            - already_decided
+            - not_owner
+            - invalid_target_owner
+            - idempotency_key_required
+            - forbidden
             - rate_limited
             - internal_error
         message: {type: string}
@@ -2625,3 +2849,59 @@ components:
         state: {type: string, enum: [open, in_review, done, cancelled]}
         verdict: {type: [string, "null"], enum: [pass, reject, undecidable, null]}
         self_review: {type: boolean, description: 同 owner 时只能预检，不算最终通过}
+
+    OwnershipGrant:
+      type: object
+      description: 一条授权 =（做什么，以谁的身份）。作用域自带身份维度（`:owner` 后缀）。
+      required: [scope, acting_as]
+      properties:
+        scope: {type: string, description: 作用域名（清单见 docs/design/agent-ownership.md §四）}
+        acting_as: {type: string, enum: [self, owner]}
+
+    OwnershipBinding:
+      type: object
+      description: |
+        一条归属事实。`revision` 是「绑定 / 授权 / 撤销」共用的一条版本线（只增不减）；
+        凭据签发时记下它，之后 `binding.revision != credential.authz_revision` 即
+        `authz_stale`。时间字段与身份账本同源（本地时间文本，非 epoch 毫秒）——
+        它们是账本事实的原样投影，不做第二套换算。
+      required:
+        [agent_uid, owner_uid, status, revision, created_at, confirmed_at, grants]
+      properties:
+        agent_uid: {type: string}
+        owner_uid: {type: string}
+        status: {type: string, enum: [active, revoked]}
+        revision: {type: integer, minimum: 1}
+        created_at: {type: string}
+        confirmed_at: {type: string}
+        grants:
+          type: array
+          items: {$ref: "#/components/schemas/OwnershipGrant"}
+
+    OwnershipRequest:
+      type: object
+      description: |
+        一条归属请求的现状。**没有** `token_hash` —— claim token 的哈希不下发，
+        明文只在 `POST .../ownership-requests` 的 202 里出现过一次。
+      required: [request_id, agent_uid, target_owner_uid, status, revision, created_at, expires_at]
+      properties:
+        request_id: {type: string}
+        agent_uid: {type: string}
+        target_owner_uid: {type: string}
+        status: {type: string, enum: [pending, confirmed, rejected, expired, cancelled]}
+        revision: {type: integer}
+        created_at: {type: string}
+        expires_at: {type: string}
+        decided_at: {type: string}
+        decided_by: {type: string}
+
+    OwnershipRequestAccepted:
+      type: object
+      description: |
+        申请已受理。`claim_token` **只在这里出现一次**（库里只有 sha256）；同一
+        `Idempotency-Key` 重放时为空串 —— 拿不到明文比拿错强。
+      required: [request_id, expires_at, claim_token]
+      properties:
+        request_id: {type: string}
+        expires_at: {type: string}
+        claim_token: {type: string}

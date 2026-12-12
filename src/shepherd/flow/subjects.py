@@ -810,6 +810,7 @@ def verified_subject(
     now_ms: int | None = None,
     account: Account | None = None,
     owner_resolver: Callable[[str], str] | None = None,
+    check_ownership: bool = True,
 ) -> Subject:
     """凭据 → 主体。五级逐级判定，**失败即停**，返回已评估的那几级。
 
@@ -822,6 +823,11 @@ def verified_subject(
         now_ms: 「现在」（租约过期判定用；测试可注入）
         account: 显式账号事实（接口层已解析时直接传，避免重复取数）
         owner_resolver: 责任主体解析器（牧笛侧归属的唯一注入点）
+        check_ownership: 是否判**归属级**（缺省 ``True``，现有行为逐字不变）。
+            ``False`` **只给「申请归属」那一个端点**（#28 P2a）用：尚未绑定的 agent
+            要能发起申请，否则「先有绑定才能申请绑定」是个死锁。关掉这一级**不关**
+            凭据级 / 账号级 / ``kind == "agent"`` / 路径 uid 与凭据 uid 一致 ——
+            那些判据在上层（``api/app.py`` 的 handler）照旧执行。
 
     Returns:
         :class:`Subject`。``verified`` 为真才允许继续写；否则看 ``code`` / ``failed_level``。
@@ -839,6 +845,7 @@ def verified_subject(
             now_ms=now_ms,
             account=account,
             owner_resolver=owner_resolver,
+            check_ownership=check_ownership,
         )
     finally:
         if owned_conn:
@@ -855,6 +862,7 @@ def _evaluate(
     now_ms: int | None,
     account: Account | None,
     owner_resolver: Callable[[str], str] | None,
+    check_ownership: bool = True,
 ) -> Subject:
     """五级判定的实现体（连接由 :func:`verified_subject` 负责开合）。"""
     uid = credential.normalized_uid if credential is not None else ""
@@ -898,17 +906,22 @@ def _evaluate(
     # 第三级 · 归属（#28 P1b）：先证明「你是谁、还活着」，再证明「你归谁」，
     # 最后才谈「你在项目里够不够格 / 这条任务是不是你的」。
     # 只对 kind=agent 生效；人类 / app 在这一级直接通过（零回归）。
-    ownership_check, authz_revision, legacy_unbound = _check_ownership(
-        credential,
-        acct,
-        conn=conn,
-        now_ms=int(now_ms if now_ms is not None else guard.now_ms()),
-    )
-    subject_kwargs["authz_revision"] = authz_revision
-    subject_kwargs["legacy_unbound"] = legacy_unbound
-    checks.append(ownership_check)
-    if not ownership_check.ok:
-        return Subject(**subject_kwargs, checks=tuple(checks))
+    #
+    # #28 P2a：``check_ownership=False`` 时**不评估**这一级（唯一调用点是「申请归属」
+    # 端点）。不评估 = 不进 ``checks`` ⇒ ``verified`` 仍要求「评估过的全通过」，
+    # 不会把跳过当成通过。
+    if check_ownership:
+        ownership_check, authz_revision, legacy_unbound = _check_ownership(
+            credential,
+            acct,
+            conn=conn,
+            now_ms=int(now_ms if now_ms is not None else guard.now_ms()),
+        )
+        subject_kwargs["authz_revision"] = authz_revision
+        subject_kwargs["legacy_unbound"] = legacy_unbound
+        checks.append(ownership_check)
+        if not ownership_check.ok:
+            return Subject(**subject_kwargs, checks=tuple(checks))
 
     if project_id and action:
         project_check = _check_project(uid, project_id, action, conn)

@@ -150,11 +150,16 @@ def authenticate(
     action: str = "",
     task_id: str = "",
     now_ms: int | None = None,
+    check_ownership: bool = True,
 ) -> Authenticated:
     """Header ⇒ 主体。四级判定复用 :func:`shepherd.flow.subjects.verified_subject`。
 
     只传 ``project_id`` 时才做第 3 级；只传 ``task_id`` 时才做第 4 级。
     失败按**最靠前的那一级**返回（不合并、不复用错误码）。
+
+    ``check_ownership=False`` 只关**归属级**（#28 P2a 的「申请归属」端点：未绑定的
+    agent 必须先能发起申请）。凭据级 / 账号级照旧全判 —— 这个开关不是「放松鉴权」，
+    它只是把「先有绑定才能申请绑定」这个死锁解开。
     """
     token = bearer_token(headers)
     credential = resolve_credential(conn, token, audience=audience, now_ms=now_ms)
@@ -165,6 +170,7 @@ def authenticate(
         action=action,
         task_id=task_id,
         now_ms=now_ms,
+        check_ownership=check_ownership,
     )
     if not subject.verified:
         raise errors.from_subject_code(
