@@ -348,16 +348,27 @@ commands:
   tip_4: "Type /tools on|off to toggle tool progress display"
   tip_5: "Need help? Just say 'help me...' or 'write a...' to trigger coding-flow"
 approval:
-  title: "🔐 Approval — {action}"
+  # ── Action labels (card titles never show the raw enum) ───────────────────
+  # Unregistered actions fall back to the raw action name (never invented).
+  action_labels:
+    code_modify: "Modify code"
+    project_create: "Create project"
+    project_delete: "Delete project"
+    story_delete: "Delete story"
+    story_complete: "Accept"
+    story_archive: "Archive story"
+    cron_remove: "Delete scheduled job"
+    self_process: "Stop a process"
+  # Generic card title: action · object (object = first segment of target, <=60 chars)
+  generic_title: "🔐 {action} · {target}"
+  # Body sections: 1 reason 2 target (full length) 3 command preview (code.* only) 4 grey footnote
+  why_label: "**Why this needs approval**"
+  target_label: "**Target**"
+  params_label: "**Command preview**"
+  target_truncated: "… (full content in approval record `{id}`)"
   risk_p0: "P0 High Risk · Mandatory Approval"
   risk_p1: "P1 Medium Risk · Default Approval"
   risk_p2: "P2 Low Risk · Audit Only"
-  field_action: "**Action**: `{action}`"
-  field_target: "**Target**: {target}"
-  field_risk: "**Risk**: {risk}"
-  field_requester: "**Requester**: {requester}"
-  field_created: "**Created**: {created}"
-  details: "**Details**"
   requires_approval: "This operation requires your approval."
   approve_btn: "✅ Approve"
   reject_btn: "❌ Reject"
