@@ -43,6 +43,9 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_HOME", str(root))
     # profiles 根也要跟着走，否则会读到真实 profiles/<id>/AGENTS.md
     monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)
+    # projects 根同理：conftest 为项目家测试钉了临时目录，这里要回到
+    # SHEPHERD_HOME/projects，才能验证「路径跟随 SHEPHERD_HOME」。
+    monkeypatch.delenv("SHEPHERD_PROJECTS_DIR", raising=False)
     return root
 
 
