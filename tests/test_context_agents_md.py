@@ -205,3 +205,23 @@ def test_total_cap(home):
     assert "以下文件未注入：project:shepherd" in text
     # 总量受 128 KiB 约束（标题/说明/截断标记只占几百字节余量）
     assert len(text.encode("utf-8")) <= MAX_TOTAL_BYTES + 1024
+
+
+# ── 12. 零副作用 ───────────────────────────────────
+
+def test_loading_creates_nothing(home):
+    """加载器只读：没有文件时不建文件，有文件时也不建新东西。
+
+    「不创建任何目录或文件」是验收项（design/agents-md.md §七）：
+    `paths.get_*_agents_path()` 只返回路径，加载器只 `open(..., "rb")`。
+    """
+    before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    assert load_agents_md("alpha", project_id="shepherd") == ""
+    after = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    assert after == before, "没有文件时不得创建任何目录/文件"
+
+    _write(home / "AGENTS.md", "实例团队规范\n")
+    before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    assert "实例团队规范" in load_agents_md("alpha", project_id="shepherd")
+    after = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    assert after == before, "有文件时也不得创建目录/文件（项目级不存在就不建）"
