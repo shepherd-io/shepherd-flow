@@ -174,14 +174,17 @@ async def create_handler(
     description: str = "",
     paths: Any = None,
     project_key: str = "",
+    workspace_mode: str = "integrated",
 ) -> str:
     """建项目（人类授权后执行）· Create a project (human authorization required).
 
     Args:
         name: 项目名（调用方按名引用的键，全局唯一）
         description: 项目描述（可选）
-        paths: 项目路径列表（**必须非空**；**第一条 = primary**，其余 secondary）
+        paths: 项目路径列表（``integrated`` **必须非空**；``none`` **必须为空**）
         project_key: Issue 编号前缀（**必填**，2–6 位大写字母/数字，创建后不可改）
+        workspace_mode: ``integrated``（默认，项目有工程路径）/ ``none``（管理型项目，
+            没有工程 —— 计划 / 文档 / 讨论类项目不需要假路径）
 
     Returns:
         JSON —— ``created`` / ``rejected`` / ``denied`` / ``timeout`` /
@@ -201,18 +204,35 @@ async def create_handler(
     except project_store.ProjectKeyInvalid as exc:
         return _reject("project_key_invalid", str(exc), name=clean_name)
 
+    try:
+        clean_mode = project_store.normalize_workspace_mode(workspace_mode)
+    except project_store.ProjectError as exc:
+        return _reject("workspace_mode_invalid", str(exc), name=clean_name)
+
     clean_paths, path_error = _clean_paths(paths)
     if path_error:
         return _reject("invalid_path", path_error, name=clean_name)
-    if not clean_paths:
+    if clean_mode == project_store.WORKSPACE_MODE_NONE:
+        # 意图自相矛盾：要工作区就该用 integrated（不静默丢弃给出的路径）
+        if clean_paths:
+            return _reject(
+                "workspace_mode_conflict",
+                "workspace_mode=none 的项目不接受 paths · a workspace-less project "
+                "takes no paths（管理型项目没有工作区；要挂路径请用 "
+                "workspace_mode=integrated）",
+                name=clean_name,
+                paths=clean_paths,
+            )
+    elif not clean_paths:
         return _reject(
             "paths_required",
-            "必须至少给一条项目路径 · at least one path is required"
+            "integrated 项目必须至少给一条项目路径 · at least one path is required"
             " —— **不建空项目** · an empty project is NOT created"
-            "（无路径的项目 = 没有业务范围，Story 绑上去只会全部「越界」）",
+            "（没有工程的项目请显式用 workspace_mode=\"none\"）",
             name=clean_name,
-            hint="用 paths=[\"/abs/path\"] 重试（必须是**绝对**路径）· "
-                 "retry with absolute paths",
+            hint="用 paths=[\"/abs/path\"] 重试（必须是**绝对**路径），"
+                 "或 workspace_mode=\"none\" 建管理型项目 · retry with absolute paths, "
+                 "or use workspace_mode=\"none\"",
         )
 
     try:
@@ -279,13 +299,14 @@ async def create_handler(
             "description": description,
             "paths": clean_paths,
             "project_key": clean_key,
+            "workspace_mode": clean_mode,
         },
         timeout=APPROVAL_TTL_SECONDS,
         engine=_engine,
         adapter=_adapter,
     ) as req:
         if req.approved():
-            return _create_now(req, clean_name, description, clean_paths, clean_key)
+            return _create_now(req, clean_name, description, clean_paths, clean_key, clean_mode)
         if req.rejected():
             return _dumps({
                 "status": "rejected",
@@ -311,11 +332,16 @@ async def create_handler(
     })
 
 
-def _create_now(req, name: str, description: str, paths: list, project_key: str) -> str:
+def _create_now(
+    req, name: str, description: str, paths: list, project_key: str, workspace_mode: str
+) -> str:
     """授权通过 ⇒ 落库 · Approved ⇒ persist（**先建项目，再逐条挂路径**）.
 
     ``created_by`` = **授权人**（``human:<open_id>``）；拿不到决策人 ⇒
     ``human:unknown``（**不编造**，审计侧如实体现）。
+
+    ``workspace_mode='none'`` ⇒ **不挂任何路径**（校验阶段已保证 ``paths`` 为空）：
+    管理型项目的「没有工作区」是创建时的事实，不是事后补出来的。
     """
     approved_by = f"{HUMAN_PREFIX}{req.decided_by}" if req.decided_by else f"{HUMAN_PREFIX}unknown"
     try:
@@ -324,6 +350,7 @@ def _create_now(req, name: str, description: str, paths: list, project_key: str)
             description=description or "",
             created_by=approved_by,
             project_key=project_key,
+            workspace_mode=workspace_mode,
             # 项目一出生就「一个人 + 一个 AI」：人是 owner（批准者），AI 是 maintainer
             agent_uid=_caller(),
         )
@@ -333,12 +360,13 @@ def _create_now(req, name: str, description: str, paths: list, project_key: str)
             "error": "create_failed",
             "name": name,
             "project_key": project_key,
+            "workspace_mode": workspace_mode,
             "approval_id": req.id,
             "message": f"授权已通过，但建项目失败 · approved, but creation failed: {exc}",
         })
 
     added, failed = [], []
-    for index, path in enumerate(paths):
+    for index, path in enumerate([] if workspace_mode == project_store.WORKSPACE_MODE_NONE else paths):
         role = project_store.ROLE_PRIMARY if index == 0 else project_store.ROLE_SECONDARY
         try:
             row = project_store.add_path(project.id, path, role=role)
@@ -355,15 +383,23 @@ def _create_now(req, name: str, description: str, paths: list, project_key: str)
         "description": project.description,
         "created_by": project.created_by,
         "created_at": project.created_at,
+        "workspace_mode": project.workspace_mode,
         "approved_by": approved_by,
         "approval_id": req.id,
         "primary": next((p["path"] for p in added if p["role"] == project_store.ROLE_PRIMARY), ""),
         "paths": added,
         "message": (
-            f"项目已创建 · project created: {project.name}"
-            if not failed else
-            f"项目已创建，但有 {len(failed)} 条路径未挂上 · project created, "
-            f"{len(failed)} path(s) failed"
+            (
+                f"项目已创建（管理型，无工作区）· project created without a workspace: "
+                f"{project.name}"
+            )
+            if project.workspace_mode == project_store.WORKSPACE_MODE_NONE else
+            (
+                f"项目已创建 · project created: {project.name}"
+                if not failed else
+                f"项目已创建，但有 {len(failed)} 条路径未挂上 · project created, "
+                f"{len(failed)} path(s) failed"
+            )
         ),
     }
     if failed:
@@ -391,6 +427,8 @@ def _project_view(project) -> dict:
         "description": project.description,
         "created_by": project.created_by,
         "created_at": project.created_at,
+        # 读面同口径：管理型项目 paths 为空**不是**异常，调用方看 mode 就知道为什么
+        "workspace_mode": project.workspace_mode,
         "primary": next((p["path"] for p in paths if p["role"] == project_store.ROLE_PRIMARY), ""),
         "paths": paths,
     }
@@ -442,11 +480,13 @@ PROJECT_CREATE_TOOL_DEF: dict[str, Any] = {
         "项目建好后 `story(action='create', project=\"<name>\")` 即可把 Story 绑到该范围。\\n"
         "参数：name（项目名，全局唯一，调用方按名引用）/ project_key（**必填**，Issue "
         "编号前缀，2–6 位大写字母/数字，创建后不可改）/ description（可选）/ "
-        "paths（**必须至少一条**，绝对路径；**第一条 = primary**，其余 secondary）"
-        "—— 路径为空 ⇒ 明确报错，不建空项目。\\n"
+        "workspace_mode（默认 integrated）/ paths（integrated **必须 ≥1 条**绝对路径，"
+        "**第一条 = primary**；workspace_mode=\"none\" **必须为空** —— 管理型项目"
+        "（计划 / 文档 / 讨论）没有工程，不需要假路径）\\n"
         "Requires human authorization: sends a Feishu approval card and waits; "
-        "nothing is created unless approved. `project_key` is mandatory and immutable; "
-        "`paths` is mandatory and absolute; the first path becomes the primary one."
+        "nothing is created unless approved. `project_key` is mandatory and immutable. "
+        "`paths` is required for integrated projects (first one becomes primary) and "
+        "must be empty when `workspace_mode` is \"none\"."
     ),
     "input_schema": {
         "type": "object",
@@ -467,17 +507,27 @@ PROJECT_CREATE_TOOL_DEF: dict[str, Any] = {
                 "type": "string",
                 "description": "项目描述（可选）· Optional project description",
             },
+            "workspace_mode": {
+                "type": "string",
+                "enum": ["integrated", "none"],
+                "default": "integrated",
+                "description": (
+                    "工作区模式 · Workspace mode. integrated（默认）= 项目有工程路径，"
+                    "paths 必填；none = **管理型项目**（没有工程，paths 必须为空）"
+                ),
+            },
             "paths": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "项目路径（**必须 ≥1 条，绝对路径**）· Project paths "
-                    "(at least one, absolute). 第一条为 primary（单文件类工具的默认落点），"
-                    "其余为 secondary（搜索类工具会覆盖全部）"
+                    "项目路径（integrated **必须 ≥1 条**，绝对路径；"
+                    "workspace_mode=\"none\" **必须为空**）· Project paths "
+                    "(required ≥1 absolute path for integrated; must be empty for none). "
+                    "第一条为 primary（单文件类工具的默认落点），其余为 secondary"
                 ),
             },
         },
-        "required": ["name", "project_key", "paths"],
+        "required": ["name", "project_key"],
     },
     "handler": create_handler,
 }

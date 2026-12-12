@@ -7,6 +7,7 @@ Usage:
     python -m shepherd.cli --listen-feishu
     python -m shepherd.cli curator run --user <id>
     python -m shepherd.cli project create <name> --key KEY --path /abs/path [--path ...] [--primary N]
+    python -m shepherd.cli project create <name> --key KEY --workspace-mode none  # 管理型项目
     python -m shepherd.cli project list | show <name> | add-path <name> <path> [--primary]
 """
 
@@ -265,7 +266,14 @@ def _parse_args():
     )
     prj_create.add_argument(
         "--path", dest="paths", action="append", default=[], metavar="P",
-        help="项目路径（**绝对路径**，可重复）· Absolute path (repeatable)",
+        help="项目路径（**绝对路径**，可重复；`--workspace-mode none` 时**不接受**）"
+             "· Absolute path (repeatable)",
+    )
+    prj_create.add_argument(
+        "--workspace-mode", dest="workspace_mode", default="integrated",
+        choices=["integrated", "none"],
+        help="工作区模式：integrated 有工程路径（默认，必须给 --path）/ "
+             "none 管理型项目无工程（**不接受** --path）· Workspace mode",
     )
     prj_create.add_argument("--description", default="", help="项目描述 · Description")
     prj_create.add_argument(
@@ -288,7 +296,8 @@ def _parse_args():
     prj_add.add_argument("path", help="绝对路径 · Absolute path")
     prj_add.add_argument(
         "--primary", action="store_true",
-        help="设为 primary（默认 secondary）· Make it the primary path",
+        help="设为 primary（默认 secondary；`workspace_mode=none` 的项目第一次必须 primary）"
+             "· Make it the primary path",
     )
     prj_add.add_argument(
         "--alias", default="", help="路径别名（项目内唯一）· Path alias (unique per project)",
@@ -794,6 +803,11 @@ def _print_project(project, paths: list) -> None:
     print(f"  {'description':12s} {project.description}")
     print(f"  {'created_by':12s} {project.created_by}")
     print(f"  {'created_at':12s} {project.created_at}")
+    print(f"  {'workspace':12s} {project.workspace_mode}")
+    if project.workspace_mode == "none":
+        # 管理型项目：没有工作区是**设计**，不是缺数据
+        print("    无工作区 · workspace: none")
+        return
     print(f"  {'paths':12s} {len(paths)}")
     for path in paths:
         mark = "*" if path.is_primary else " "
@@ -1079,11 +1093,18 @@ def _handle_project(args) -> int:
             return 0
         for project in projects:
             paths = project_mod.list_paths(project.id)
-            primary = next((p.path for p in paths if p.is_primary), "")
-            print(
-                f"  {project.name:20s} {project.id:20s} paths={len(paths):<3d} "
-                f"primary={primary or '—'}"
-            )
+            if project.workspace_mode == project_mod.WORKSPACE_MODE_NONE:
+                # 管理型项目：**没有工作区不是异常**，如实说清楚
+                print(
+                    f"  {project.name:20s} {project.id:20s} "
+                    f"无工作区 · workspace: none"
+                )
+            else:
+                primary = next((p.path for p in paths if p.is_primary), "")
+                print(
+                    f"  {project.name:20s} {project.id:20s} paths={len(paths):<3d} "
+                    f"workspace={project.workspace_mode} primary={primary or '—'}"
+                )
             if project.description:
                 print(f"    {project.description}")
         return 0
@@ -1103,11 +1124,32 @@ def _handle_project(args) -> int:
         if not name:
             print("Error: 项目名不能为空 · project name is required", file=sys.stderr)
             return 2
+        try:
+            workspace_mode = project_mod.normalize_workspace_mode(
+                getattr(args, "workspace_mode", project_mod.DEFAULT_WORKSPACE_MODE)
+            )
+        except project_mod.ProjectError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         raw_paths = [p for p in (args.paths or []) if p and p.strip()]
-        if not raw_paths:
+        # 两个方向都**明确报错**，不静默忽略、也不自动转模式：
+        #   ① integrated（默认）必须给路径 —— 既有铁律「不建空项目」
+        #   ② none 给了路径 ⇒ 意图自相矛盾（要工作区就该用 integrated）
+        if workspace_mode == project_mod.WORKSPACE_MODE_NONE:
+            if raw_paths:
+                print(
+                    "Error: --workspace-mode none 不接受 --path —— 管理型项目没有工作区；"
+                    "要挂路径请用 --workspace-mode integrated"
+                    " · a workspace-less project takes no --path",
+                    file=sys.stderr,
+                )
+                return 2
+        elif not raw_paths:
             print(
                 "Error: 至少给一条 --path（绝对路径）· at least one --path is required"
-                " —— 不建空项目 · an empty project is not created",
+                " —— 不建空项目 · an empty project is not created"
+                "（没有工程的项目请显式用 --workspace-mode none · "
+                "use --workspace-mode none for a management-only project）",
                 file=sys.stderr,
             )
             return 2
@@ -1135,6 +1177,7 @@ def _handle_project(args) -> int:
                 description=args.description or "",
                 created_by=created_by,
                 project_key=args.project_key,
+                workspace_mode=workspace_mode,
             )
         except project_mod.ProjectError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -1151,7 +1194,12 @@ def _handle_project(args) -> int:
             except project_mod.ProjectError as exc:
                 failed.append((path, str(exc)))
 
-        print(f"created project {project.name} ({project.id}) key={project.project_key} by {project.created_by}")
+        print(
+            f"created project {project.name} ({project.id}) key={project.project_key}"
+            f" workspace={project.workspace_mode} by {project.created_by}"
+        )
+        if project.workspace_mode == project_mod.WORKSPACE_MODE_NONE:
+            print("  无工作区 · workspace: none（管理型项目，不挂路径）")
         for row in added:
             mark = "*" if row.is_primary else " "
             print(f"  {mark} {row.role:9s} {row.path}")

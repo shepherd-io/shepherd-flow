@@ -1659,6 +1659,15 @@ components:
             项目运行模式 —— `solo` 个人 / `team` 协作。缺列的老库与非法存量值
             读侧一律兜底为 `solo`（不会返回空串）。只影响**新建** Issue 的默认
             完成策略取用；不动态改变在途 Issue。
+        workspace_mode:
+          type: string
+          enum: [integrated, none]
+          default: integrated
+          description: >-
+            项目工作区模式 —— `integrated` 项目挂了工程路径 / `none` **管理型项目**
+            （没有工程，一条路径都没有不违规）。缺列的老库与非法存量值读侧一律兜底为
+            `integrated`。语义由**显式列**表达，不从「有没有路径」推断：`none` 项目
+            第一次挂路径（`add_path`）会转成 `integrated`，把路径删光**不会**转回去。
 
     ProjectUpdateInput:
       type: object
