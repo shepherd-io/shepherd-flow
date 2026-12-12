@@ -93,6 +93,41 @@ def add_member(
         ),
     )
     conn.commit()
+    # #51 P5a：给「已绑定、刚进项目」的智能体补上全部 self 授权。
+    # 夹具的职责是把**授权这一层**铺平，让用例验到它本来要验的那一层（项目角色 /
+    # 任务责任）；授权级本身由 ``test_subjects_ownership_gate`` /
+    # ``test_api_ownership_errors`` 专门验，那里用 ``bind_agent(grants=…)`` 精确控制。
+    # 只在**绑定已经存在**时补（先 bind 后 add_member 的顺序），因此不影响「先 add_member
+    # 再 bind」的用例 —— 那些用例自己决定授权集合。
+    if not revoked:
+        _top_up_self_grants(uid)
+
+
+def _top_up_self_grants(uid: str) -> None:
+    """按「全部 self 作用域」补授权（幂等；人类 / app / 未绑定 ⇒ 什么都不做）。"""
+    from shepherd import identity_ownership as ownership
+
+    binding = ownership.binding_of(uid)
+    if binding is None or binding.status != "active":
+        return
+    with ownership.OwnershipStore() as store:
+        conn = store.store.connection
+        # 身份库与 flow 库可能是两个文件：``accounts`` 不在本库时按 agent 处理
+        # （有 active 绑定本身就是 agent 的充分证据），查不到表不算错。
+        try:
+            kind = conn.execute("SELECT kind FROM accounts WHERE uid = ?", (uid,)).fetchone()
+        except sqlite3.OperationalError:
+            kind = None
+        if kind is not None and str(kind["kind"]) != "agent":
+            return
+        for scope in ownership.SELF_SCOPES:
+            conn.execute(
+                "INSERT OR IGNORE INTO agent_permission_grants"
+                " (agent_uid, scope, acting_as, granted_by, granted_at)"
+                " VALUES (?, ?, 'self', 'test-member-topup', ?)",
+                (uid, scope, "2026-01-01 00:00:00"),
+            )
+        conn.commit()
 
 
 def add_account(

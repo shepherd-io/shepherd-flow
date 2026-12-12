@@ -260,6 +260,9 @@ def _agent(world: World, *, role: str = "developer", grants: tuple[str, ...] | N
     先 ``bind_agent`` 再 ``mint``：同一个测试会话共用一个身份账本，前面的用例可能给
     同一个 uid 留了 ``revoked`` 绑定，而 ``mint_key`` 会拒掉这种形态。
     """
+    # 本文件的用例要验的就是「授权表里有什么」，所以先关掉「按角色补授权」的夹具便利
+    # —— 必须在 ``mint`` 之前关，否则 ``mint`` 里的补授权会先把 ``grants=()`` 填满。
+    world.grant_scopes_for_role = False
     world.bind_agent(AGENT, OWNER, grants=grants)
     token = world.mint(AGENT, owner_uid=OWNER)
     world.add_member(AGENT, role, project_id=PRJ)
