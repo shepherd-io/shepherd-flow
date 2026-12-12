@@ -34,6 +34,19 @@
 
 ---
 
+## 2026-12-12: P4 门户不进入内核交付，归属管理只开放 API
+
+- **Status**：accepted（取代 `agent-ownership.md` 中「剩余 P4（门户）」的旧口径）
+- **Context**：归属绑定只在**多人协作**场景才有需求；通用 Web 面向个人使用，没有成员、角色、审批与多人权限模型，硬做一套能覆盖各种团队的门户，成本高且必然只覆盖一部分组织形态。内核侧已经具备完整的归属生命周期 API（申请 / 读绑定 / 读请求 / 确认 / 拒绝 / 撤销 / owner 反查），且这些能力与业务 Web 的个人模式无关。
+- **Decision**：
+  1. **P4 门户不作为内核交付物**：不新增归属管理页面，不把成员/角色/审批 UI 塞进通用 Web。
+  2. **内核只维护 API 与 CLI**：多人协作的团队若要自己的门户、成员管理、审批流与通知，由集成方基于 `docs/contracts/api-v1.yaml` 自建；内核不为某个团队的 UI 形状做定制。
+  3. **保留运维边界**：第一把凭据的铸造、管理员撤销仍走 CLI（API 没有 admin 凭据种类）；授权编辑当前没有 HTTP 端点，若接入方需要「确认后改授权」，另立契约任务，不混进 P4。
+- **Consequences**：少一个长期维护的前端面；内核交付面收敛为「状态机 + 契约 + 审计 + 运行时 gate」。代价是接入方要自己承担登录态、页面、通知与成员模型；内核只保证归属事实、版本线与错误码的稳定。归属 API 的契约测试与快照边界文档就是对接方的最小依据。
+- **相关**：[design/agent-ownership.md](design/agent-ownership.md)、[api-v1.yaml](contracts/api-v1.yaml)
+
+---
+
 ## 2026-12-12: 归属写路径加条件更新，快照只搬数据不搬判据
 
 - **Status**：accepted（落地 [智能体归属 · §九](design/agent-ownership.md#九快照边界导出--导入) · `src/shepherd/identity_ownership.py`（`_require_single_row` / `revoke` / `set_grants` / `_activate`）、`src/shepherd/api/errors.py`（`CODE_REVISION_CONFLICT` / `from_ownership_store_error`）、`src/shepherd/flow/commands.py`（`_HTTP_STATUS`）、`docs/contracts/api-v1.yaml`、`tests/test_identity_ownership.py`、`tests/test_api_ownership.py`、`tests/test_cli_ownership.py`）
