@@ -5,7 +5,7 @@
 
 真源代码：`identity_invitations.py`（规则）、`identity_store.py::_SCHEMA`（表）、
 `cli.py::_handle_project_invite`（人用入口）、`plugins/platforms/web/embed.py`（认领入口）。
-评估与决策依据：`Obsidian 🎨 设计部/design-email-invitation-evaluation-2026-12-10.md`（D1–D8）。
+评估与决策依据：issue #18 的评审记录与讨论（D1–D8）。
 
 ## 一、机制是什么
 

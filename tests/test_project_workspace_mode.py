@@ -444,8 +444,8 @@ def approval_env(tmp_path, monkeypatch):
     monkeypatch.setattr(pt, "_engine", engine)
     monkeypatch.setattr(pt, "_adapter", channel)
     monkeypatch.setattr(pt, "_chat_id", "oc_ws")
-    monkeypatch.setattr(pt, "_agent_profile", "explorer-sheep")
-    monkeypatch.setattr(pt, "_caller", lambda: "explorer-sheep")
+    monkeypatch.setattr(pt, "_agent_profile", "agent-0001")
+    monkeypatch.setattr(pt, "_caller", lambda: "agent-0001")
     channel.engine = engine  # type: ignore[attr-defined]
     return channel
 
