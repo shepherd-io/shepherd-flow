@@ -7,7 +7,8 @@
 
 ## 一、要解决的问题
 
-项目要做三件事，而 `projects` 表（id / name / project_key / operating_mode）一件都表达不了：
+项目要做三件事，而 `projects` 表（id / name / display_name / project_key / operating_mode / workspace_mode）
+一件都表达不了：
 
 1. **一个项目可以挂多只智能体**，同一只智能体也可以服务多个项目 ⇒ 多对多；
 2. **接消息、生成回答、整理知识库是三件不同的事**，可以由不同智能体承担

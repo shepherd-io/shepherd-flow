@@ -80,6 +80,25 @@ def _read_config(profile: str | None = None) -> dict:
     return load_profile_config(profile or "default", "~/.shepherd")
 
 
+class _RejectNameFlag(argparse.Action):
+    """``project rename --name``：**解析期**就拒（稳定键 ``name`` 不可改）。
+
+    为什么不用 argparse 的默认行为（未知参数 ⇒ ``unrecognized arguments``）：
+    它的报错打的是**顶层** usage，看不到 ``--display-name``，用户只知道自己写错了、
+    不知道该怎么写。这里用 ``parser.error`` 让 argparse 打出 **rename 子命令** 的
+    usage（其中就有 ``--display-name``），并明确说「未知参数：--name」+「改显示名
+    请用 --display-name」—— 既保留了「未知参数」这个事实，也给了下一步。
+
+    ``help=argparse.SUPPRESS`` ⇒ 不出现在 ``--help`` 与 usage 里（它不是可用参数）。
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):  # noqa: D102
+        parser.error(
+            "unrecognized arguments: --name（`name` 是稳定引用键，永不改 · "
+            "the stable key is immutable；改项目叫法请用 --display-name）"
+        )
+
+
 def _parse_args():
     p = argparse.ArgumentParser(description="Shepherd — AI Agent framework")
     # Agent loop flags
@@ -290,6 +309,33 @@ def _parse_args():
 
     prj_show = project_sub.add_parser("show", help="Show one project")
     prj_show.add_argument("name", help="项目名或 id · Project name or id")
+
+    # 改显示名（042）：name 是**稳定引用键**（Story 按名引用），这里改的是 display_name。
+    # 🔴 刻意**不提供** ``--name``：argparse 见到它会报未知参数（usage 里带着
+    #    --display-name），而不是让「改引用键」在 CLI 上变成一条看似可用的路。
+    prj_rename = project_sub.add_parser(
+        "rename", help="Set a project's display name (the stable key `name` is immutable)"
+    )
+    prj_rename.add_argument("name", help="项目名或 id · Project name or id")
+    prj_rename.add_argument(
+        "--display-name", dest="display_name", default=None, metavar="TEXT",
+        help="新的显示名（**必填**，≤80 字符；**空串 = 清除**，显示回落 name）· New "
+             "display name (required; empty string clears it)",
+    )
+    # 稳定键 name **不可改**：``--name`` 不是「未知的拼写错误」，而是「这条入口不存在」。
+    # 用自定义 action 在解析期就拒，并让 argparse 打出带 --display-name 的 usage。
+    prj_rename.add_argument(
+        "--name", dest="_rejected_name", nargs="?", action=_RejectNameFlag,
+        help=argparse.SUPPRESS,
+    )
+    prj_rename.add_argument(
+        "--reason", default="", help="变更原因（进审计事件）· Reason for the audit trail",
+    )
+    prj_rename.add_argument(
+        "--as", dest="actor", default=None, metavar="UID",
+        help="操作者 uid（默认：项目里恰好只有一个 owner 时取它）· Acting uid "
+             "(default: the project's sole owner)",
+    )
 
     prj_add = project_sub.add_parser("add-path", help="Add a path to a project")
     prj_add.add_argument("name", help="项目名或 id · Project name or id")
@@ -797,7 +843,10 @@ def _resolve_primary_index(raw: Any, paths: list) -> int:
 
 def _print_project(project, paths: list) -> None:
     """打印一个项目（含路径）· Print one project with its paths."""
-    print(f"  {'name':12s} {project.name}")
+    # 显示名优先（空 ⇒ 回落 name）；下面再单列稳定键，避免「改过的名字」看起来
+    # 像是引用键也跟着变了
+    print(f"  {'display':12s} {project.label}")
+    print(f"  {'name':12s} {project.name}  (稳定键 · stable key, 不可改/永不改)")
     print(f"  {'project_key':12s} {project.project_key}")
     print(f"  {'id':12s} {project.id}")
     print(f"  {'description':12s} {project.description}")
@@ -815,6 +864,87 @@ def _print_project(project, paths: list) -> None:
         print(f"    {mark} {path.role:9s} {path.path}{alias}")
     if not paths:
         print("    (no paths)")
+
+
+def _handle_project_rename(args) -> int:
+    """``project rename`` —— 改项目**显示名**（``display_name``），稳定键 ``name`` 不动。
+
+    退出码 · Exit codes:
+      0 成功（含同值幂等：``changed=false``，未写库、未写事件）
+      1 未找到 / 权限不足 / 执行失败（**未变更**）
+      2 参数非法（缺项目 / 缺操作者 / 形状不合；**未落库**）
+
+    为什么走**命令层**而不是 ``flow.projects.update_project``：改显示名要
+    鉴权（``project:update`` = owner）+ 幂等 + ``project.display_name_changed``
+    审计事件 —— 那三件事只在 ``flow.commands.set_project_display_name`` 里；
+    数据层没有判据，也不能有两个写口径。
+
+    🔴 本入口**没有** ``--name``：稳定键不可改（argparse 见到 ``--name`` 直接报
+    未知参数）。「改项目叫什么」一律走 ``--display-name``。
+    """
+    from .flow import commands as flow_commands
+    from .flow import projects as project_mod
+    from .flow import subjects as flow_subjects
+
+    ref = (getattr(args, "name", "") or "").strip()
+    if not ref:
+        print("Error: 项目名或 id 必填 · project name or id is required", file=sys.stderr)
+        return 2
+    raw = getattr(args, "display_name", None)
+    if raw is None:
+        print(
+            "Error: --display-name 必填（空串 = 清除显示名）· --display-name is required "
+            "(`name` 是稳定键，不可改 · the stable key is immutable)",
+            file=sys.stderr,
+        )
+        return 2
+    project = project_mod.get_project_opt(ref)
+    if project is None:
+        print(f"Error: project not found: {ref}", file=sys.stderr)
+        return 1
+    # 操作者：显式 --as 优先；否则「项目里恰好只有一个 owner」时取它。
+    # 既不猜多 owner 里的哪一个，也不拿 cli:<OS user> 冒充项目成员。
+    actor = (getattr(args, "actor", "") or "").strip() or _sole_owner_uid(project.id)
+    if not actor:
+        print(
+            "Error: 需要 --as <uid>（项目里有多个或没有 owner 时无法自动判断操作者）"
+            " · pass --as <uid>",
+            file=sys.stderr,
+        )
+        return 2
+    result = flow_commands.set_project_display_name(
+        flow_subjects.Credential(uid=actor),
+        project_id=project.id,
+        display_name=raw,
+        reason=getattr(args, "reason", "") or "",
+        # CLI 的操作者身份由**人**给出（不是模型自述）⇒ 账号事实可断言，免一次取数；
+        # 「必须是项目 owner」这条判据仍在命令层第 3 级，不在这里重复实现。
+        account=flow_subjects.Account(uid=actor, kind="human", status="active", source="cli"),
+    )
+    if not result.ok:
+        payload = result.data if isinstance(result.data, dict) else {}
+        detail = str(payload.get("message") or payload.get("reason") or "")
+        print(f"Error: [{result.code or 'unknown'}] {detail}", file=sys.stderr)
+        # 400/415/422 = 参数或语义不合法（库没动）⇒ 退出码 2；401/403/404/409 ⇒ 1
+        return 2 if result.http_status in (400, 415, 422) else 1
+    data = dict(result.data)
+    before = project.display_name
+    after = str(data.get("display_name") or "")
+    shown_before = before or f"(none · 回落 name={project.name})"
+    shown_after = after or f"(none · 回落 name={project.name})"
+    print(f"ok display_name: {shown_before} -> {shown_after}")
+    print(f"   name (稳定键 · stable key, 未改): {data.get('name') or project.name}")
+    if not data.get("changed"):
+        print("   changed=false（同值，未写库、未写事件 · idempotent no-op）")
+    return 0
+
+
+def _sole_owner_uid(project_id: str) -> str:
+    """项目里**恰好一个** owner ⇒ 返回它；0 个或多个 ⇒ 空串（不猜谁在操作）。"""
+    from .flow import authz as authz_mod
+
+    owners = [m["uid"] for m in authz_mod.list_members(project_id) if m["role"] == "owner"]
+    return owners[0] if len(owners) == 1 else ""
 
 
 def _handle_project_invite(args) -> int:
@@ -1018,7 +1148,7 @@ def _handle_project(args) -> int:
     action = getattr(args, "project_action", None)
     if action is None:
         print(
-            "Error: missing project action (create|list|show|add-path)",
+            "Error: missing project action (create|list|show|rename|add-path)",
             file=sys.stderr,
         )
         return 2
@@ -1093,18 +1223,23 @@ def _handle_project(args) -> int:
             return 0
         for project in projects:
             paths = project_mod.list_paths(project.id)
+            # 显示名优先；为空回落 name（稳定键）。两者的区别在下面那行注明，
+            # 免得「改了显示名」看起来像「编号前缀换了个项目」
+            label = project.label
             if project.workspace_mode == project_mod.WORKSPACE_MODE_NONE:
                 # 管理型项目：**没有工作区不是异常**，如实说清楚
                 print(
-                    f"  {project.name:20s} {project.id:20s} "
+                    f"  {label:20s} {project.id:20s} "
                     f"无工作区 · workspace: none"
                 )
             else:
                 primary = next((p.path for p in paths if p.is_primary), "")
                 print(
-                    f"  {project.name:20s} {project.id:20s} paths={len(paths):<3d} "
+                    f"  {label:20s} {project.id:20s} paths={len(paths):<3d} "
                     f"workspace={project.workspace_mode} primary={primary or '—'}"
                 )
+            if project.display_name:
+                print(f"    name (稳定键 · stable key): {project.name}")
             if project.description:
                 print(f"    {project.description}")
         return 0
@@ -1117,6 +1252,10 @@ def _handle_project(args) -> int:
             return 1
         _print_project(project, project_mod.list_paths(project.id))
         return 0
+
+    # ── rename（改显示名；**不**改稳定键 name）──
+    if action == "rename":
+        return _handle_project_rename(args)
 
     # ── create ──
     if action == "create":

@@ -34,6 +34,20 @@
 
 ---
 
+## 2026-12-12: 项目显示名与稳定键分离 —— `name` 永不改，`display_name` 只管展示
+
+- **Status**：accepted（落地 [术语表](design/glossary.md)「项目名与稳定键（name / display_name）」· `src/shepherd/flow/db.py`、`src/shepherd/flow/projects.py`、`src/shepherd/flow/commands.py::set_project_display_name`、`src/shepherd/api/app.py::_set_project_display_name`、`src/shepherd/cli.py::_handle_project_rename`、`src/shepherd/migrations/042_project_display_name.sql`）
+- **Context**：`projects.name` 同时承担两件事：**引用键**（`story(action='create', ..., project="shepherd")` 按名引用，`idx_prj_name` 全局唯一）和**界面上显示的名字**。于是「把项目改个叫法」变成一个两难：让 `name` 可改 ⇒ 所有按名引用的历史（Story 创建时写的项目名、工具调用、人脑里的记忆锚点）在改名瞬间指向了另一个东西；不让改 ⇒ 命名错误（打错字、团队更名、想用中文简称）永远修不掉。备选还有两个：(a) 加一张 `project_aliases` 别名表（谁是权威名 / 别名能否重复 / 按别名能否引用，三个问题都必须回答，且必然分叉出第二套引用语义）；(b) 只加一个只读的「备注」字段，不提供修改入口（等于把问题留给下一个人）。
+- **Decision**：拆成**两列**，一条写路径：
+  1. **`name` 是稳定引用键，永不改**。命令层 / API / CLI **都不提供**改它的入口：`set_project_display_name` 没有 `name` 形参；API 的 `POST /v1/projects/{projectId}/rename` 收到 `name` ⇒ **422** `invalid_argument` + `details.reason=name_immutable` + `details.use=display_name`（**不是** 400 `unknown_body_field` —— 那是「字段写错了」，而这里调用方的意图是对的，错的是「这个键不能改」）；CLI 的 `project rename --name` 在**解析期**就报未知参数，并让 argparse 打出带 `--display-name` 的 usage。数据层 `update_project(name=...)` 保留给框架内部/历史调用方，但文档明确「不是对外入口」。
+  2. **`display_name` 只管展示**：可变、**不唯一**（无唯一索引）、**不参与查找/路由**（`get_project` / `<id|name>` 解析仍只查 `name`），长度 ≤ 80（strip 后），空串 = **清除**（显示回落 `name`）。写入**只有一条路**：命令层 `set_project_display_name`（`project:update` = owner，幂等 + `project.display_name_changed` 事件带 `old_display_name` / `new_display_name` / `actor` / `reason`）。数据层 `update_project` **不**碰这一列 —— 两条写路径会让「谁改的、什么时候改的」出现两个口径。
+  3. **老库不回填**：补列默认空串只保证「列在」；显示侧回落 `name`（`Project.label` 是唯一回落口径）。空串不写回 `name` 的拷贝 —— 「从没设过」与「设成和 name 一样」必须可区分。
+  4. **保留全部既有锚点**：project id / `project_key` / Issue 编号 / 成员 / 路径 / 历史一字不动（改名只写一列）。
+- **Consequences**：`GET /v1/projects`、`PATCH /v1/projects/{projectId}` 与新增的 `POST …/rename` 都多一个 `display_name` 键，旧客户端忽略即可（向后兼容）；`project list` / `show` 改为**优先显示** `display_name` 并单列稳定键 `name`（依赖旧输出格式的脚本需要注意多出来的那一行）。已知限制：显示名不唯一 ⇒ 不能靠它定位项目（这是**设计**，不是缺陷 —— 定位一律用 id / `name`）；显示名不表达权限或编号语义，改它不会触发任何迁移；`name` 永久不可改意味着「项目名打错字」只能用显示名覆盖显示，数据库里的引用键仍是原来那个拼写（本卡选择「引用稳定 > 拼写好看」）。
+- **相关**：[design/glossary.md](design/glossary.md)（项目名与稳定键 / 身份与编号）、[contracts/api-v1.yaml](contracts/api-v1.yaml)（`Project.display_name`、`ProjectDisplayNameInput`、`ProjectRenameResult`、`POST /v1/projects/{projectId}/rename`）、`src/shepherd/flow/db.py`、`src/shepherd/flow/projects.py`、`src/shepherd/flow/commands.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py::project_name_immutable`、`src/shepherd/api/reads.py`、`src/shepherd/cli.py`、`src/shepherd/migrations/042_project_display_name.sql`、`tests/test_project_display_name.py`
+
+---
+
 ## 2026-12-12: 管理型项目允许没有工作区 —— 用显式 `workspace_mode`，不从「缺 path」推断
 
 - **Status**：accepted（落地 [术语表](design/glossary.md)「项目与工作区（workspace_mode）」· `src/shepherd/flow/projects.py`、`src/shepherd/flow/db.py::_migrate_project_workspace_mode`、`src/shepherd/migrations/041_project_workspace_mode.sql`、`src/shepherd/cli.py::_handle_project`、`src/shepherd/tools/project_tool.py`、`src/shepherd/api/reads.py::_project_row`）

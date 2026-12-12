@@ -99,7 +99,9 @@ Project（项目）
   - 序号**按项目递增、永不复用**
   - 未绑定项目的历史行：`issue_key` 为空，读面回落到内部 id
 - **两者都不可变**：`issue_key` / `project_key` 一经分配，改就报错（schema 触发器兜底，
-  不依赖调用方自觉）。项目改名只改 `projects.name`，KEY 不动。
+  不依赖调用方自觉）。**项目改名改的是 `projects.display_name`**（显示名），
+  稳定引用键 `projects.name` 与 KEY 都**不动** —— 见
+  [项目名与稳定键](#项目名与稳定键name--display_name)。
 - 三条读路径等价：
   - `GET /v1/issues/PAY-12`（全局，靠 key）
   - `GET /v1/issues/story-xxxxxxxx`（内部 id）
@@ -142,6 +144,32 @@ SQLite 自动改写子表外键、索引、触发器引用。
   有 `project_paths` 行的项目 = `integrated`，一条都没有的 = `none`（
   `migrations/041_project_workspace_mode.sql` + 运行时 `_migrate_project_workspace_mode`，
   用 `schema_flags` 标记只跑一次；不在每次读写时重算）。
+
+## 项目名与稳定键（name / display_name）
+
+项目有**两个名字**，一个都不能少，也不能混用（042 · ADR「项目显示名与稳定键分离」）：
+
+- `projects.name` —— **稳定引用键**（`story(action='create', ..., project="shepherd")`
+  按名引用，`idx_prj_name` 全局唯一）。它一经创建**永不改**：改了它就等于把所有
+  「按名引用这个项目」的历史（Story 创建、工具调用等业务引用）
+  换成指向另一个东西。**没有任何入口可以改它** —— 命令层没有形参，API 收到
+  `name` 一律 **422** `name_immutable`（`details.use = display_name`），CLI 的
+  `project rename --name` 在解析期就报「未知参数」（usage 里带 `--display-name`）。
+- `projects.display_name` —— **显示名**（人看的、界面上印的）。
+  - **可变**：`POST /v1/projects/{projectId}/rename`（owner，
+    `project:update`）或 `shepherd project rename <id|name> --display-name <text>`。
+  - **不唯一**：两条项目用同一个显示名是**合法状态**（它不是引用键，没有唯一约束、
+    没有索引）。
+  - **不参与查找/路由**：`get_project` / `<id|name>` 解析只查 `name`；显示名改了，
+    Story 绑定、Issue 编号前缀、成员、路径、历史一概不变。
+  - **空串 = 没设** ⇒ 显示侧回落到 `name`（读侧兜底 `Project.label`；
+    库里的空串**不会**被回填成 `name` —— 「从没设过」与「设成和 name 一样」
+    必须可区分）。
+  - 长度 ≤ 80 字符（strip 之后），形状校验在**命令层**；列表/详情投影、API 的
+    `GET /v1/projects` 与 `PATCH /v1/projects/{projectId}` 都按同一投影带上它。
+- **为什么不是「加个别名表」**：别名表要回答「谁是权威名、别名能不能重复、
+  按别名能不能引用」——那必然分叉出第二套引用语义。这里只有**两列**：
+  一列永远不动（引用），一列随便改（展示），没有第三种。
 
 ## 物理列名
 

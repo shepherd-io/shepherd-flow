@@ -275,6 +275,71 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {$ref: "#/components/responses/Conflict"}
 
+  /v1/projects/{projectId}/rename:
+    post:
+      tags: [delivery]
+      summary: 改项目显示名（display_name；owner。稳定键 name 不可改）
+      description: >-
+        只写 `projects.display_name`。两个名字别混：
+
+
+        - `name` 是**稳定引用键** —— Story 按名引用（`project="shepherd"`）、全局唯一，
+          一经创建**永不改**；本接口**没有**改它的入口。
+        - `display_name` 是**显示名** —— 可变、**不唯一**、**不参与查找/路由**；
+          空串表示**清除**，显示侧回落到 `name`。
+
+
+        body 只允许 `display_name`（必填，可为空串）与可选 `reason`：
+
+
+        - 出现 `name` ⇒ **422** `invalid_argument` + `details.reason=name_immutable`
+          + `details.use=display_name`（这不是「字段写错了」，是「这个键不能改」）；
+        - 其他字段 ⇒ 400 `unknown_body_field`；
+        - 缺 `display_name` ⇒ 400 `display_name_required`；非字符串 ⇒ 400
+          `display_name_not_string`；strip 后超过 80 字 ⇒ 400 `display_name_too_long`；
+        - 与当前值相同（含「本来没设、又传空串」）⇒ 200 `changed=false`，
+          **不写库、不写事件**（幂等读回）。
+
+
+        权限：`project:update` = owner。非成员 / 项目不存在 ⇒ 404（不区分，避免探测）；
+        是成员但角色不足 ⇒ 403 `forbidden_role`。
+
+
+        示例（token 由调用方按第 1 节自铸，本契约不写实例凭据）：
+
+
+        ```bash
+        curl -sS -X POST "$BASE/v1/projects/$PROJECT_ID/rename" \
+             -H "Authorization: Bearer ***" \
+             -H 'Content-Type: application/json' \
+             -H 'Idempotency-Key: project-rename-0001' \
+             -d '{"display_name": "支付中心", "reason": "团队更名"}'
+        # 200 {"id": "project-1a2b3c4d", "name": "shepherd", "display_name": "支付中心",
+        #      "project_key": "PAY", "role": "owner", "operating_mode": "solo",
+        #      "changed": true}
+        ```
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, description: 项目内部 id（project-xxxxxxxx）}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectDisplayNameInput"}
+      responses:
+        "200":
+          description: 已更新（值未变也返回 200，不写事件）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectRenameResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/BadRequest"}
+
   /v1/projects/{projectId}/issues:
     get:
       tags: [read]
@@ -1644,7 +1709,17 @@ components:
       type: object
       properties:
         id: {type: string}
-        name: {type: string}
+        name:
+          type: string
+          description: >-
+            **稳定引用键** —— Story 按名引用（`project="shepherd"`）、全局唯一，
+            一经创建**永不改**。改名请用 `display_name`。
+        display_name:
+          type: string
+          description: >-
+            显示名（042）—— 可变、**不唯一**、**不参与查找/路由**；空串表示没设，
+            显示侧回落到 `name`。非 owner 也可读，写入口是
+            `POST /v1/projects/{projectId}/rename`（owner）。
         project_key:
           type: string
           description: >-
@@ -1678,6 +1753,41 @@ components:
           type: string
           enum: [solo, team]
           description: 目标模式。与当前值相同 ⇒ 200 且不写事件（幂等读回）。
+
+    ProjectDisplayNameInput:
+      type: object
+      required: [display_name]
+      additionalProperties: false
+      properties:
+        display_name:
+          type: string
+          maxLength: 80
+          description: >-
+            目标显示名（strip 后 ≤ 80 字符）。**空串 = 清除**（显示回落 `name`）。
+            与当前值相同 ⇒ 200 `changed=false`，不写库、不写事件。
+        reason:
+          type: string
+          description: 变更原因（写进 `project.display_name_changed` 事件 payload）
+
+    ProjectRenameResult:
+      type: object
+      required: [id, name, display_name, project_key, role, operating_mode, changed]
+      properties:
+        id: {type: string}
+        name:
+          type: string
+          description: 稳定引用键（本接口**不**改它，原值回显）
+        display_name:
+          type: string
+          description: 生效后的显示名（空串 = 已清除，显示回落 `name`）
+        project_key: {type: string}
+        role: {type: string, enum: [reporter, developer, maintainer, owner]}
+        operating_mode:
+          type: string
+          enum: [solo, team]
+        changed:
+          type: boolean
+          description: 是否真的改了（false = 同值幂等读回，未写库、未写事件）
 
     ProjectDeleteInput:
       type: object

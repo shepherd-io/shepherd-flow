@@ -508,6 +508,25 @@ def invalid_argument(reason: str, **extra: Any) -> ApiError:
     )
 
 
+def project_name_immutable(**extra: Any) -> ApiError:
+    """422：``projects.name`` 是**稳定引用键**，本服务不改它（改显示名用 ``display_name``）。
+
+    为什么是 422 而不是 400 ``unknown_body_field``：调用方表达的是**一个真实的意图**
+    （给项目改名），错的不是「这个字段不存在」，而是「这个字段**不能改**」——
+    两者的下一步完全不同（前者去查字段名，后者去改用 ``display_name``）。
+    所以：状态码单列一档（422 = 语义上听得懂但拒绝执行），``code`` 复用
+    ``invalid_argument``（契约 enum 里没有独立的 422 码），原因进
+    ``details.reason = name_immutable``，并**指名替代字段** ``details.use = display_name``。
+
+    形状：``{code: invalid_argument, details: {reason: name_immutable, use: display_name}}``
+    """
+    return ApiError(
+        code=CODE_INVALID_ARGUMENT,
+        http_status=422,
+        details={"reason": "name_immutable", "use": "display_name", **extra},
+    )
+
+
 def invalid_cursor(reason: str = "malformed") -> ApiError:
     return ApiError(code=CODE_INVALID_CURSOR, http_status=400, details={"reason": reason})
 
@@ -695,6 +714,7 @@ __all__ = [
     "operation_not_found",
     "ownership_denied",
     "project_hidden",
+    "project_name_immutable",
     "story_hidden",
     "token_expired",
     "unauthorized",

@@ -428,6 +428,10 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 🔴 同样**不带 CHECK**（理由同 operating_mode：ALTER TABLE 只补列、不重跑表级
     #    约束）⇒ 合法值由 projects.py 写入时校验、读侧兜底（非法/缺失 ⇒ integrated）。
     ("projects", "workspace_mode", "TEXT NOT NULL DEFAULT 'integrated'"),
+    # 042（项目显示名：可变的「人看的名字」，与稳定引用键 name 分开）。
+    # 空串 = 没设显示名 ⇒ 显示侧回落到 name（读侧兜底，不写回填值）。
+    # 🔴 不给唯一索引：显示名允许重复（它不是引用键，不参与查找/路由）。
+    ("projects", "display_name", "TEXT NOT NULL DEFAULT ''"),
     # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
     ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
     # 036 · 阶段 3（阶段图的两条非图元数据；存量行默认 = 「无并行批次 / 汇合口径 all」）
@@ -837,7 +841,13 @@ def ensure_schema(path: str | None = None) -> None:
             -- ADD COLUMN 不重跑表级约束）⇒ 应用层 projects.py 与读侧投影各自
             -- 校验/兜底，见 _RUNTIME_COLUMN_DDL 的 workspace_mode 条目。
             workspace_mode TEXT NOT NULL DEFAULT 'integrated'
-                CHECK (workspace_mode IN ('integrated', 'none'))
+                CHECK (workspace_mode IN ('integrated', 'none')),
+            -- 项目显示名（042）：**人看的名字**，可变、可重复、**不**参与查找/路由。
+            -- 稳定引用键是上面那列 ``name``（Story 按名引用、全局唯一、永不改）。
+            -- 空串 = 没设显示名 ⇒ 显示侧回落到 ``name``（读侧兜底，不写回填值）；
+            -- 老库走 ALTER TABLE 补列（同 operating_mode 的理由：ADD COLUMN 不重跑
+            -- 表级约束，所以这里刻意不给 CHECK —— 长度/形状由命令层校验）。
+            display_name TEXT NOT NULL DEFAULT ''
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_name ON projects(name);
         -- idx_prj_key 必须在 project_key 补列之后建（老库没有该列），见 034 块
