@@ -44,6 +44,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional
 
+from .. import paths as _paths
 from . import db as _flow_db
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,12 @@ PROJECT_KEY_RE = re.compile(r"^[A-Z0-9]{2,6}$")
 #: 与 ``flow/commands.py::DISPLAY_NAME_MAX`` 同一判据 —— 命令层独立写一份是既有
 #: 纪律（不把数据层模块拖进写事务），**两处都必须改**。
 DISPLAY_NAME_MAX = 80
+
+#: 项目家清单文件名与 schema 版本（#26c · docs/design/project-home.md）。
+#: 清单是 **DB 事实的生成物**：``schema`` 只是给读这份文件的工具一个版本锚点，
+#: 没有任何「按版本迁移」的路径 —— 真源始终是 flow.db。
+PROJECT_MANIFEST_NAME = "project.yaml"
+PROJECT_MANIFEST_SCHEMA = 1
 
 
 # ── 异常 · Errors ─────────────────────────────────────────────────────
@@ -585,6 +592,174 @@ def update_project(
     return get_project(project.id)
 
 
+# ── 项目家 · Project home ───────────────────────────────────────────
+# 一个项目一处元数据目录：``$SHEPHERD_HOME/projects/<id>/project.yaml``
+# （#26c · docs/design/project-home.md）。
+#
+# 三条纪律（顺序即优先级）：
+#   1. **惰性** —— ``create_project`` 不碰文件系统；「首次使用」= 第一次挂路径
+#      （:func:`add_path`）或第一次建 issue（``flow/commands.create_issue``）才落盘。
+#   2. **DB 是唯一真源** —— 清单是**生成物**，不反向读回数据库、不做迁移；
+#      内容与当前事实不一致就整体重写，一致就一个字节都不写。
+#   3. **失败不反噬业务** —— 建目录 / 写文件失败只 ``logger.warning``：项目、路径、
+#      issue 都已经在库里生效；下次访问自动重试（幂等）。
+
+def _valid_project_home_id(project_id: object) -> str:
+    """能安全拼进路径的 project_id；空 / 含分隔符 / ``.`` / ``..`` ⇒ 空串。
+
+    **不**做「非法就清洗成合法」的静默修补：拼出一个别的目录比不落盘危险得多
+    （``../`` 会把项目家写到 ``projects/`` 之外）。
+    """
+    raw = str(project_id or "").strip()
+    if not raw:
+        return ""
+    if raw in (".", ".."):
+        return ""
+    if "/" in raw or "\\" in raw or os.sep in raw or (os.altsep and os.altsep in raw):
+        return ""
+    return raw
+
+
+def get_project_home(project_id: str) -> str:
+    """``$SHEPHERD_HOME/projects/<id>`` —— **只给路径，不建**（返回空串 = id 非法）.
+
+    目录根经 :func:`shepherd.paths.get_projects_dir` 解析（改 ``SHEPHERD_HOME``
+    就整组跟着走），调用方不得自己拼。
+    """
+    pid = _valid_project_home_id(project_id)
+    if not pid:
+        logger.warning("projects: 非法 project_id，拒绝解析项目家: %r", project_id)
+        return ""
+    return os.path.join(_paths.get_projects_dir(), pid)
+
+
+def get_project_manifest_path(project_id: str) -> str:
+    """``projects/<id>/project.yaml`` —— **只给路径，不建**（id 非法 ⇒ 空串）."""
+    home = get_project_home(project_id)
+    return os.path.join(home, PROJECT_MANIFEST_NAME) if home else ""
+
+
+def project_manifest(project: Project) -> dict:
+    """清单内容（**字段固定**）：DB 事实的只读投影。
+
+    ``name`` 是不可变引用键、``display_name`` 是显示名 —— 两个都带上，
+    因为读这份文件的工具（编辑器 / 外部脚本）需要「按哪个名字引用」与
+    「给人看哪个名字」两件事。这里**不**做 ``display_name`` 回落 ``name``：
+    空串就是空串，回落口径只有 :attr:`Project.label` 一处。
+    """
+    return {
+        "schema": PROJECT_MANIFEST_SCHEMA,
+        "id": project.id,
+        "name": project.name,
+        "display_name": project.display_name,
+        "workspace_mode": project.workspace_mode,
+        "created_at": project.created_at,
+    }
+
+
+#: 清单抬头（注释行，不影响 YAML 解析）：一句话说清「别在这儿改」。
+_MANIFEST_HEADER = (
+    "# 项目清单 · 由 flow.db 生成，真源是数据库；改这里不会回流，下次访问会被覆盖\n"
+)
+
+
+def _render_manifest(data: dict) -> str:
+    """把事实投影渲染成 YAML 文本（**确定性**：同样的事实逐字相同）。"""
+    import yaml  # 延迟导入：数据层绝大多数路径用不到 YAML
+
+    return _MANIFEST_HEADER + yaml.safe_dump(
+        data, allow_unicode=True, sort_keys=False, default_flow_style=False
+    )
+
+
+def _read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:  # 权限 / 是目录：当作「读不出来」，下面按需重写
+        logger.warning("projects: 读项目清单失败 path=%s err=%s", path, exc)
+        return ""
+
+
+def _write_manifest_atomic(path: str, text: str) -> bool:
+    """tmp + ``os.replace`` 原子落盘；内容已一致 ⇒ 不写（返回 False）.
+
+    tmp 名带 pid + 随机后缀：两个进程同时 ensure 时各写各的临时文件，
+    唯一可见的目标文件永远是一次完整的 replace（不会有半截文件）。
+    """
+    if _read_text(path) == text:
+        return False
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        return True
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:  # pragma: no cover - 清理失败不该盖住真实错误
+                pass
+
+
+def ensure_project_home(project_id: str) -> str:
+    """幂等：建 ``projects/<id>/`` + 写 ``project.yaml``，返回目录；**失败不抛**.
+
+    规则（见 docs/design/project-home.md）：
+
+    - 只建 ``projects/<id>/``，**不建** ``knowledge/``（那是
+      ``knowledge/scaffold.py`` 的职责）、**不建**任何 workspace 子目录。
+    - 清单只由 DB 事实生成；已有文件内容不一致 ⇒ 原子重写，一致 ⇒ 不写。
+    - 目录/文件操作失败（权限 / 磁盘 / 竞态）⇒ 只 ``logger.warning``：
+      库里的项目、路径、issue **都照旧生效**，下次访问自动重试。
+    - ``project_id`` 为空 / 非法 ⇒ 返回空串（**不拼路径**）；项目不存在同样返回空串。
+    """
+    try:
+        home = get_project_home(project_id)
+        if not home:
+            return ""
+        project = get_project_opt(project_id)
+        if project is None:
+            logger.warning("projects: 项目不存在，跳过项目家落盘: %r", project_id)
+            return ""
+        os.makedirs(home, exist_ok=True)
+        try:
+            _write_manifest_atomic(
+                os.path.join(home, PROJECT_MANIFEST_NAME),
+                _render_manifest(project_manifest(project)),
+            )
+        except Exception as exc:  # noqa: BLE001 - 落盘失败不反噬业务（下面还有重试）
+            logger.warning(
+                "projects: project.yaml 写入失败 id=%s err=%s（下次访问重试）",
+                project.id, exc,
+            )
+        return home
+    except Exception as exc:  # noqa: BLE001 - 见 docstring「失败不抛」
+        logger.warning("projects: 项目家落盘失败 id=%r err=%s", project_id, exc)
+        return ""
+
+
+def sync_project_home(project_id: str) -> str:
+    """**项目家已存在**时把清单刷新成当前 DB 事实；不存在 ⇒ 什么都不做（保持惰性）.
+
+    用于 ``set_project_display_name``：改名要跟着改已落盘的清单，但**不能**因为一次
+    改名就把一个从没用过的项目目录造出来 —— 那会把「惰性」变成「改个名就落盘」。
+    """
+    try:
+        home = get_project_home(project_id)
+        if not home or not os.path.isdir(home):
+            return ""
+        return ensure_project_home(project_id)
+    except Exception as exc:  # noqa: BLE001 - 同 :func:`ensure_project_home`
+        logger.warning("projects: 项目清单同步失败 id=%r err=%s", project_id, exc)
+        return ""
+
+
 # ── 路径 · Project paths ────────────────────────────────────────────
 
 def _paths_of(project_id: str) -> list:
@@ -663,6 +838,9 @@ def add_path(ref: str, path: str, *, name: str = "", role: str = ROLE_PRIMARY) -
         conn.close()
     if not path_id:  # pragma: no cover - INSERT 成功必有 rowid
         raise ProjectError(f"路径写入未返回 rowid: {target}")
+    # 首次使用（第一次挂路径）⇒ 惰性落项目家。文件 IO **不进事务**：路径已经提交，
+    # 落盘失败只 warning（下次 add_path / create_issue 自动重试），不影响这次写入。
+    ensure_project_home(project.id)
     return _fetch_path(path_id)
 
 

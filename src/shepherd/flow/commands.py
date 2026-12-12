@@ -72,6 +72,7 @@ from shepherd.flow import issues as issue_store
 from shepherd.flow import lifecycle_policy
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
+from shepherd.flow import projects as project_store
 from shepherd.flow import versions as version_store
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
@@ -1129,7 +1130,8 @@ def create_issue(
                 revision=0,
             )
             _idem_finish(conn, credential, key, result)
-            return result
+            # 文件 IO **不进事务**：项目家等 with 退出（COMMIT）之后才落盘（见下）
+            created = result
     except flow_db.FlowBindingError as exc:
         # 绑定模型拒绝（作用域非法 / 唯一性冲突）：事务已 ROLLBACK，Issue 未落库。
         return _fail(exc.code, str(exc), **exc.detail)
@@ -1143,6 +1145,13 @@ def create_issue(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
     except sqlite3.IntegrityError as exc:
         return _fail(CODE_INVALID_ARGUMENT, f"约束冲突：{exc}")
+
+    # 事务已提交（with 正常退出即 COMMIT）：**项目第一次建 issue = 首次使用** ⇒ 惰性落
+    # 项目家（``projects/<id>/project.yaml``）。文件 IO 在事务之外；失败只在数据层记
+    # warning，**不影响**已经建好的 Issue，下次建 issue / 挂路径自动重试。
+    # 外部传入 ``conn`` 时提交由调用方负责 —— 项目本身早已存在，故落盘不依赖本笔提交。
+    project_store.ensure_project_home(project_s)
+    return created
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1414,7 +1423,9 @@ def set_project_display_name(
                 },
             )
             _idem_finish(work, credential, key, result)
-            return result
+            # 清单同步在事务之外（文件 IO 不进事务），见下
+            display_changed = changed
+            renamed = result
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
     except sqlite3.IntegrityError as exc:
@@ -1423,6 +1434,13 @@ def set_project_display_name(
             f"约束冲突：{exc}",
             reason="invalid_display_name",
         )
+
+    # 事务已提交：**项目家已存在**时把 ``project.yaml`` 的 ``display_name`` 同步成新值；
+    # 项目家不存在 ⇒ 什么都不做（改名不负责把从未用过的项目落盘），下次首次使用时按
+    # 当时的 DB 事实生成（幂等，失败只 warning）。
+    if display_changed:
+        project_store.sync_project_home(project_s)
+    return renamed
 
 
 # ══════════════════════════════════════════════════════════════════════════

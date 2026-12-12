@@ -237,6 +237,28 @@ def _isolate_flute_closure_state():
     flute_closure.reset_state()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_projects_dir(tmp_path, monkeypatch):
+    """把**项目家**根（``$SHEPHERD_HOME/projects``）钉到临时目录。
+
+    Why this is autouse: 自 #26c 起「第一次挂路径 / 第一次建 issue」会在磁盘上落
+    ``projects/<id>/project.yaml``（见 design/project-home.md）。项目家根由
+    ``paths.get_projects_dir()`` 在**调用期**解析 —— 不隔离的话，跑一遍测试就会在
+    **真实实例目录**里造出一批 ``project-xxxxxxxx/``，与 flow.db 隔离同源的理由。
+
+    与 ``_isolate_flow_db`` 同一手法：``shepherd.*`` 与 ``src.shepherd.*`` 两份模块
+    对象都要钉（同一文件可能被两条路径各导入一次）。
+    """
+    root = str(tmp_path / "projects")
+    for name in ("shepherd.paths", "src.shepherd.paths"):
+        try:
+            module = importlib.import_module(name)
+        except Exception:  # pragma: no cover - src.* 别名可能不存在
+            continue
+        monkeypatch.setattr(module, "get_projects_dir", lambda: root, raising=False)
+    yield root
+
+
 @pytest.fixture
 def registry():
     """Return an empty ToolRegistry."""
