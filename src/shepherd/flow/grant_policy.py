@@ -25,7 +25,6 @@
 from __future__ import annotations
 
 from shepherd import identity_ownership as ownership
-from shepherd.flow import authz
 
 # ── 稳定错误码（真源在本模块；``flow/subjects`` 与 ``api/errors`` 都引它）──────
 
@@ -73,8 +72,10 @@ SELF_OF_OWNER_VARIANT: dict[str, str] = {
 #
 # 取值只有两种：
 #   * 作用域名（必须出现在 ``ownership.SELF_SCOPES`` 里）
-#   * ``None`` —— 该动作**永不授予**智能体（人类决定类动作：验收 / 归档之外的
-#     管理裁定、成员与项目的销毁）。``None`` 是显式裁定，不是漏写。
+#   * ``None`` —— 该动作**永不授予**智能体（人类专属的覆盖 Gate / 销毁项目 /
+#     管成员，以及其 deprecated 别名）。``None`` 是显式裁定，不是漏写。
+#     验收结论 / 联调 Gate / 绑定 Flow 走 ``task:manage``：它们是管理任务流的
+#     具体动作，不是人类身份本身。
 ACTION_GRANT_SCOPE: dict[str, str | None] = {
     # ── reporter 档：读 / 建 / 评论 ──
     "project:read": "project:read",
@@ -105,13 +106,14 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     "task:update_status": "task:manage",
     "delivery:reject": "task:manage",
     "version:manage": "version:manage",
-    # 验收独立性（设计 §5 约束 3）：验收是**人类**的判断，不是智能体的授权项。
-    # 给智能体一条「能验收」的授权，等于把自证的洞合法化。
-    "acceptance:accept": None,
-    "acceptance:verdict": None,
-    # 联调 Gate 结论 / 绑定 Flow：都是人（Integrator）对工作结构的裁定。
-    "issue:gate_decide": None,
-    "issue:bind_flow": None,
+    # 验收结论 / 联调 Gate / 绑定 Flow 都属于「管理任务流」的能力；它们不是
+    # 人类专属的裁定权，而是 task:manage 这个显式授权的具体动作。把这几项
+    # 直接写死 None 会静默收掉既有智能体的能力（P5a 只做「让授权生效」，不
+    # 在这一步重新定义谁能验收）。
+    "acceptance:accept": "task:manage",
+    "acceptance:verdict": "task:manage",
+    "issue:gate_decide": "task:manage",
+    "issue:bind_flow": "task:manage",
     # ── owner 档：归档 / 项目设置 / 成员 ──
     "story:archive": "issue:archive",  # deprecated：新名 issue:archive
     "issue:archive": "issue:archive",
@@ -152,14 +154,14 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     "task:update_status": "task:manage",
     "delivery:reject": "task:manage",
     "version:manage": "version:manage",
+    "acceptance:accept": "task:manage",
+    "acceptance:verdict": "task:manage",
+    "issue:gate_decide": "task:manage",
+    "issue:bind_flow": "task:manage",
     "story:archive": "issue:archive",
     "issue:archive": "issue:archive",
     "project:update": "project:write",
     # 永不授予（与 self 表同判：换身份不能把人类裁定变成智能体授权）
-    "acceptance:accept": None,
-    "acceptance:verdict": None,
-    "issue:gate_decide": None,
-    "issue:bind_flow": None,
     "story:override_gate": None,
     "issue:override_gate": None,
     "issue:delete": None,

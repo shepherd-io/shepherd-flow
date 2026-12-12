@@ -351,7 +351,8 @@ authenticated → account_active → ownership → grant → project_authorized 
 两张**静态**映射收在 `flow/grant_policy.py`，它们是唯一真源：
 
 - `ACTION_GRANT_SCOPE`：`authz.ACTION_MIN_ROLE` 的**每一个** action → 一个 self 作用域，
-  或显式 `None`（永不授予智能体：验收 / Gate 裁定 / 销毁项目 / 管成员）；
+  或显式 `None`（永不授予智能体：覆盖 Gate / 销毁项目 / 管成员）；验收结论、联调 Gate
+  结论与绑定 Flow 走 `task:manage`，属于显式管理授权而非人类身份；
 - `ACTION_OWNER_GRANT_SCOPE`：代表 owner 行动时查哪个作用域 —— 有 `:owner` 变体的换成
   变体，没有的退回 self 作用域；
 - `SCOPE_MIN_ROLE`：授予某作用域所需的最低项目角色（设置期的粗筛；硬边界是运行时按

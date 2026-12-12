@@ -27,8 +27,7 @@ from __future__ import annotations
 import pytest
 
 from shepherd import identity_ownership as ownership
-from shepherd.flow import authz
-from shepherd.flow import grant_policy
+from shepherd.flow import authz, grant_policy
 
 
 def _unmapped(actions: dict[str, str], table: dict[str, str | None]) -> list[str]:
@@ -108,14 +107,11 @@ def test_owner_variant_is_used_whenever_it_exists():
 def test_never_grantable_actions_are_explicit_none():
     """人类裁定类动作显式写 ``None`` —— 不靠「漏写」表达。
 
-    验收 / Gate 裁定 / 绑定 Flow / 销毁项目 / 管成员：这些是人的判断，给智能体一条
-    授权就等于把自证或越权合法化。
+    Gate 覆盖 / 销毁项目 / 管成员：这些是人的判断，给智能体一条授权就等于把自证
+    或越权合法化。验收 / 联调 Gate / 绑定 Flow 不在此列：它们由 ``task:manage``
+    这个显式管理授权覆盖，不能因为 P5a 就把既有智能体能力静默收掉。
     """
     never = {
-        "acceptance:accept",
-        "acceptance:verdict",
-        "issue:gate_decide",
-        "issue:bind_flow",
         "issue:override_gate",
         "story:override_gate",
         "issue:delete",
@@ -127,6 +123,15 @@ def test_never_grantable_actions_are_explicit_none():
         assert grant_policy.ACTION_OWNER_GRANT_SCOPE[action] is None
         assert grant_policy.scope_for_action(action) is None
         assert grant_policy.scope_for_action(action, "owner") is None
+
+    for action in (
+        "acceptance:accept",
+        "acceptance:verdict",
+        "issue:gate_decide",
+        "issue:bind_flow",
+    ):
+        assert grant_policy.scope_for_action(action) == "task:manage"
+        assert grant_policy.scope_for_action(action, "owner") == "task:manage"
 
 
 def test_never_grantable_scopes_are_never_reachable():

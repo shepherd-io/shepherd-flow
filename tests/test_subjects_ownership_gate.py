@@ -399,14 +399,19 @@ def test_grant_that_is_not_in_the_default_set_is_required(env):
 
 
 def test_never_grantable_action_is_grant_missing(env):
-    """验收类动作**永不授予**智能体：即使给了一堆授权也照拒（detail 写明永不授予）。"""
+    """人类裁定类动作**永不授予**智能体：即使给了一堆授权也照拒（detail 写明永不授予）。"""
+    env.execute(
+        "UPDATE project_members SET role = 'owner' WHERE project_id = ? AND uid = ?",
+        (PRJ, AGENT),
+    )
+    env.commit()
     fx.bind_agent(
         AGENT,
         OWNER,
         grants=tuple(ownership.SELF_SCOPES) + ("task:manage", "version:manage"),
     )
 
-    subject = _check(_cred(), env, project_id=PRJ, action="acceptance:accept")
+    subject = _check(_cred(), env, project_id=PRJ, action="issue:override_gate")
 
     assert subject.failed_level == subjects.LEVEL_GRANT
     assert subject.code == subjects.CODE_GRANT_MISSING

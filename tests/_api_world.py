@@ -239,13 +239,18 @@ class World:
         if self.grant_scopes_for_role and not revoked:
             self._top_up_grants(uid, role)
 
-    def _top_up_grants(self, uid: str, role: str) -> None:
+    def _top_up_grants(self, uid: str, _role: str) -> None:
         """按项目角色补 self 侧授权（只增不减；人类 / app 不碰）。"""
         from shepherd import identity_ownership as ownership
-        from shepherd.flow import authz, grant_policy
+        from shepherd.flow import grant_policy
 
-        row = self._conn.execute("SELECT kind FROM accounts WHERE uid = ?", (uid,)).fetchone()
-        if row is None or str(row["kind"]) != "agent":
+        # 身份库与 flow 库可能是两个文件：``accounts`` 不在本库时按 agent 处理
+        # （有 active 绑定本身就是 agent 的充分证据），查不到表不算错。
+        try:
+            row = self._conn.execute("SELECT kind FROM accounts WHERE uid = ?", (uid,)).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        if row is not None and str(row["kind"]) != "agent":
             return
         binding = ownership.binding_of(uid)
         if binding is None or binding.status != "active":
@@ -253,10 +258,9 @@ class World:
         # 给**全部** self 作用域（不是按角色）：夹具的职责是把「授权这一层」铺平，让用例
         # 验到它本来要验的那一层（项目角色 / 任务责任）；授权级本身由
         # ``test_subjects_ownership_gate`` / ``test_api_ownership_errors`` 专门验。
-        _ = authz.ROLE_ORDER.get(str(role))
         with ownership.OwnershipStore() as store:
             conn = store.store.connection
-            for scope, need in grant_policy.SCOPE_MIN_ROLE.items():
+            for scope in grant_policy.SCOPE_MIN_ROLE:
                 if scope.endswith(":owner") or ownership.scope_acting_as(scope) != "self":
                     continue
                 conn.execute(
