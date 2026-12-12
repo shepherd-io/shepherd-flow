@@ -119,6 +119,17 @@ def _normalized_operating_mode(value: Any) -> str:
     return mode if mode in ("solo", "team") else "solo"
 
 
+def _normalized_workspace_mode(value: Any) -> str:
+    """读侧兜底：``integrated`` / ``none`` 之外（含缺列时的空串）一律 ``integrated``.
+
+    与 ``flow/projects.py::workspace_mode_of`` 同一判据（补列之前的老行为 =
+    ``integrated``）。读面**不**按「有没有路径」推断 —— ``paths`` 为空但
+    ``workspace_mode='integrated'`` 是合法状态（路径被删了，项目还在等新路径）。
+    """
+    mode = str(value or "").strip()
+    return mode if mode in ("integrated", "none") else "integrated"
+
+
 def _project_row(row: sqlite3.Row) -> dict[str, Any]:
     keys = row.keys()
     return {
@@ -130,6 +141,11 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
         # 项目运行模式：solo 个人 / team 协作（缺列 ⇒ solo，见 _normalized_operating_mode）
         "operating_mode": _normalized_operating_mode(
             row["operating_mode"] if "operating_mode" in keys else ""
+        ),
+        # 工作区模式（041）：integrated 有工程路径 / none 管理型项目。
+        # 缺列 / 脏值 ⇒ integrated（缺列 ⇒ 如实缺；不把老库读成 500）。
+        "workspace_mode": _normalized_workspace_mode(
+            row["workspace_mode"] if "workspace_mode" in keys else ""
         ),
     }
 
@@ -509,10 +525,16 @@ def list_projects(
         if "project_key" in columns
         else "'' AS project_key"
     )
+    # 041：工作区模式（缺列 ⇒ 常量空串，_project_row 兜底成 integrated）
+    workspace_expr = (
+        "p.workspace_mode AS workspace_mode"
+        if "workspace_mode" in columns
+        else "'' AS workspace_mode"
+    )
 
     rows = conn.execute(
         "SELECT p.id AS id, p.name AS name, p.created_at AS created_at,"
-        f" {mode_expr}, {key_expr},"
+        f" {mode_expr}, {key_expr}, {workspace_expr},"
         " pm.role AS role, pm.granted_at_ms AS granted_at_ms, pm.id AS member_id"
         " FROM project_members pm JOIN projects p ON p.id = pm.project_id"
         " WHERE pm.uid = ? AND pm.revoked_at_ms IS NULL"

@@ -396,9 +396,16 @@ class TestWiring:
         names = {t["name"] for t in registry.get_schemas()}
         assert {"project_create", "project_list"} <= names
 
-    def test_create_schema_requires_name_and_paths(self):
+    def test_create_schema_requires_name_and_key_only(self):
+        """`paths` 不再是 schema 级必填：管理型项目（workspace_mode=none）没有路径.
+
+        必填的判据在 handler 里按 mode 分流（integrated 必须给 paths / none 必须不给），
+        见 tests/test_project_workspace_mode.py。
+        """
         schema = pt.PROJECT_CREATE_TOOL_DEF["input_schema"]
-        assert set(schema["required"]) == {"name", "project_key", "paths"}
+        assert set(schema["required"]) == {"name", "project_key"}
+        assert schema["properties"]["workspace_mode"]["enum"] == ["integrated", "none"]
+        assert schema["properties"]["workspace_mode"]["default"] == "integrated"
         assert pt.PROJECT_CREATE_TOOL_DEF["handler"] is pt.create_handler
         assert pt.PROJECT_LIST_TOOL_DEF["handler"] is pt.list_handler
 
@@ -450,14 +457,34 @@ class TestCli:
         )) == 0
         assert P.get_project("who").created_by == "cli:haoyang"
 
-    def test_no_path_creates_nothing(self, capsys):
-        """CLI 同一条铁律：**不建空项目**（正向对照在下一断言）."""
+    def test_no_path_creates_nothing_unless_workspace_mode_none(self, capsys):
+        """integrated（默认）：**不建空项目**；none：不建**空壳**项目而是合法管理型项目."""
         assert cli._handle_project(_ns(name="empty-cli", project_key="EMPTY")) == 2
-        assert "不建空项目" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "不建空项目" in err
+        assert "--workspace-mode none" in err      # 提示出路，而不是让人自己猜
         assert _project_rows() == []
 
         assert cli._handle_project(_ns(name="empty-cli", paths=["/tmp/ec"], project_key="EMPTY")) == 0
         assert [r[1] for r in _project_rows()] == ["empty-cli"]
+
+        # 管理型项目：没有工作区是**设计**（workspace_mode=none，路径必须为空）
+        assert cli._handle_project(_ns(
+            name="mgmt-cli", project_key="MGMT", workspace_mode="none",
+        )) == 0
+        out = capsys.readouterr().out
+        assert "workspace=none" in out
+        assert _path_roles("mgmt-cli") == []
+        assert P.get_project("mgmt-cli").workspace_mode == "none"
+
+        # 反向：none 给了 --path ⇒ 参数非法，**未落库**（不静默忽略、不自动转模式）
+        assert cli._handle_project(_ns(
+            name="mgmt-conflict", project_key="MGCF",
+            workspace_mode="none", paths=["/tmp/mg"],
+        )) == 2
+        err = capsys.readouterr().err
+        assert "不接受 --path" in err
+        assert [r[1] for r in _project_rows()] == ["empty-cli", "mgmt-cli"]
 
     def test_duplicate_name_exits_1_without_second_row(self, capsys):
         assert cli._handle_project(_ns(name="twice", paths=["/tmp/t"], project_key="TWICE")) == 0

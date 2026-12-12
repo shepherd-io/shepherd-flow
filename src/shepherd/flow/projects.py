@@ -60,6 +60,16 @@ OPERATING_MODE_TEAM = "team"
 VALID_OPERATING_MODES = (OPERATING_MODE_SOLO, OPERATING_MODE_TEAM)
 DEFAULT_OPERATING_MODE = OPERATING_MODE_SOLO
 
+#: 项目工作区模式（041 · docs/design/glossary.md「项目与工作区」）:
+#: ``integrated`` = 项目挂了工程路径（既有行为，入口必须给路径）；
+#: ``none`` = **管理型项目** —— 没有工程，一条路径都没有也不违规（计划 / 文档 /
+#: 讨论类项目）。语义只由**显式列**表达，**不从「有没有路径」推断**：
+#: 一条 ``integrated`` 项目在路径被删光之后仍然是 integrated（它只是在等新路径）。
+WORKSPACE_MODE_INTEGRATED = "integrated"
+WORKSPACE_MODE_NONE = "none"
+VALID_WORKSPACE_MODES = (WORKSPACE_MODE_INTEGRATED, WORKSPACE_MODE_NONE)
+DEFAULT_WORKSPACE_MODE = WORKSPACE_MODE_INTEGRATED
+
 #: 项目 id 前缀（与 ``story-<hex8>`` 同款的短 id 风格）
 _ID_PREFIX = "project-"
 
@@ -109,6 +119,9 @@ class Project:
     project_key: str = ""
     #: ``solo`` 个人 / ``team`` 协作。老行 / 非法值 ⇒ ``solo``（读侧兜底）。
     operating_mode: str = DEFAULT_OPERATING_MODE
+    #: ``integrated`` 有工程路径 / ``none`` 管理型项目（无工程）。老行 / 非法值 ⇒
+    #: ``integrated``（读侧兜底 = 补列之前的老行为）。
+    workspace_mode: str = DEFAULT_WORKSPACE_MODE
 
 
 @dataclass
@@ -277,6 +290,32 @@ def operating_mode_of(row: sqlite3.Row) -> str:
     return raw if raw in VALID_OPERATING_MODES else DEFAULT_OPERATING_MODE
 
 
+def normalize_workspace_mode(value: object) -> str:
+    """**写入值**规范化：只接受（去首尾空白后**逐字**）``integrated`` / ``none``.
+
+    非法值 ⇒ :class:`ProjectError`，**不静默回落** ``integrated``：写错一个值却拿到
+    200，等于告诉调用方「已生效」。读侧兜底是另一件事（见 :func:`workspace_mode_of`）
+    —— 那里保的是**老行**读得出来，不是把新写入的错值吞掉。
+    """
+    mode = str(value or "").strip()
+    if mode not in VALID_WORKSPACE_MODES:
+        raise ProjectError(
+            f"workspace_mode 只能是 {' / '.join(VALID_WORKSPACE_MODES)}: {value!r}"
+        )
+    return mode
+
+
+def workspace_mode_of(row: sqlite3.Row) -> str:
+    """**读侧兜底**：列缺失（老库 ALTER 前）/ 空 / 非法值 ⇒ ``integrated``.
+
+    等于「补列之前的世界」（老行为就是有路径才建项目），所以老行不会因为升级而
+    改变语义。合法值原样返回。与 :func:`normalize_workspace_mode` 是同一判据的两端。
+    """
+    keys = row.keys()
+    raw = str(row["workspace_mode"] or "").strip() if "workspace_mode" in keys else ""
+    return raw if raw in VALID_WORKSPACE_MODES else DEFAULT_WORKSPACE_MODE
+
+
 def normalize_project_key(value: object) -> str:
     """校验并归一项目 KEY。
 
@@ -305,6 +344,7 @@ def _row_to_project(row: sqlite3.Row) -> Project:
         created_by=row["created_by"], created_at=row["created_at"],
         project_key=str(row["project_key"] or "") if "project_key" in keys else "",
         operating_mode=operating_mode_of(row),
+        workspace_mode=workspace_mode_of(row),
     )
 
 
@@ -335,6 +375,7 @@ def create_project(
     operating_mode: str = DEFAULT_OPERATING_MODE,
     project_key: str = "",
     agent_uid: str = "",
+    workspace_mode: str = DEFAULT_WORKSPACE_MODE,
 ) -> Project:
     """建项目 · Create a project.
 
@@ -355,12 +396,21 @@ def create_project(
 
     ``project_key`` **必填**：Issue 编号前缀，2–6 位大写字母/数字；创建后由触发器
     锁定，不能再改。缺失/非法 ⇒ :class:`ProjectKeyInvalid`，**不**自动生成 ``PRJ``。
+
+    ``workspace_mode`` = ``integrated``（默认，项目有工程路径）/ ``none``（管理型
+    项目，没有工程）。非法值报 :class:`ProjectError`（**不**静默回落）。
+
+    🔴 本函数**不接收路径**（路径由调用方在创建后 :func:`add_path` 挂上），所以
+    「``none`` 不给路径 / ``integrated`` 必须给路径」的入口约束由调用方（CLI /
+    ``project_create`` 工具）在**申请之前**校验；本层只保证写进库里的 mode 合法。
+    ``none`` 项目之后第一次 :func:`add_path` 会把 mode 翻成 ``integrated``。
     """
     clean = (name or "").strip()
     if not clean:
         raise ProjectError("项目名不能为空（调用方按名引用，如 project='shepherd'）")
     key = normalize_project_key(project_key)
     mode = normalize_operating_mode(operating_mode)
+    workspace = normalize_workspace_mode(workspace_mode)
     creator = (created_by or "").strip()
     agent = (agent_uid or "").strip()
     _ensure_schema()
@@ -368,8 +418,9 @@ def create_project(
     conn = _connect()
     try:
         conn.execute(
-            "INSERT INTO projects (id, name, description, created_by, project_key, operating_mode)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO projects"
+            " (id, name, description, created_by, project_key, operating_mode, workspace_mode)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 pid,
                 clean,
@@ -377,6 +428,7 @@ def create_project(
                 creator,
                 key,
                 mode,
+                workspace,
             ),
         )
         if creator:
@@ -399,6 +451,11 @@ def create_project(
         raise
     finally:
         conn.close()
+    # 创建事件（审计口径：**mode 是创建时的事实**，不是事后按路径反推出来的）
+    logger.info(
+        "project.created id=%s name=%s key=%s operating_mode=%s workspace_mode=%s by=%s",
+        pid, clean, key, mode, workspace, creator or "-",
+    )
     return get_project(pid)
 
 
@@ -505,6 +562,13 @@ def add_path(ref: str, path: str, *, name: str = "", role: str = ROLE_PRIMARY) -
     - ``name`` = 路径**别名**（``flow`` / ``flute``），同项目内唯一；空别名可多条
     - ``role`` = ``primary`` / ``secondary``；一个项目至多一条 primary ⇒ 已有则
       :class:`ProjectConflict`（**不静默降级别人**：让调用方显式表达意图）
+
+    🔴 ``workspace_mode='none'``（管理型项目）的**第一次**挂路径是**同一个事务**里
+    的两件事：插入这条路径（primary）+ 把项目翻成 ``integrated``。所以:
+      - 显式要 ``secondary`` ⇒ :class:`ProjectError`（还没有 primary，先有 primary
+        才能加 secondary —— 不要靠"自动挑一条当 primary"猜意图）；
+      - 任何一步失败 ⇒ **整体回滚**，绝不留下「mode=integrated 但一条路径都没有」
+        的半状态（那正是「按路径猜 mode」会制造出来的脏数据）。
     """
     project = get_project(ref)
     clean_role = (role or ROLE_PRIMARY).strip()
@@ -512,16 +576,38 @@ def add_path(ref: str, path: str, *, name: str = "", role: str = ROLE_PRIMARY) -
         raise ProjectError(f"role 只能是 {' / '.join(VALID_ROLES)}: {role!r}")
     target = normalize_path(path)
     alias = (name or "").strip()
+    promotes = project.workspace_mode == WORKSPACE_MODE_NONE
+    if promotes and clean_role != ROLE_PRIMARY:
+        raise ProjectError(
+            f"项目 {project.name} 是管理型项目（workspace_mode=none，还没有工作区）"
+            f"；第一条路径必须是 primary（先有 primary 才能加 secondary）"
+            f" —— 不静默把它降级成 primary · first path of a workspace-less project"
+            f" must be primary"
+        )
     conn = _connect()
     try:
         cur = conn.execute(
             "INSERT INTO project_paths (project_id, name, path, role) VALUES (?, ?, ?, ?)",
             (project.id, alias, target, clean_role),
         )
+        if promotes:
+            # 同一事务：路径挂上了，项目才「有工作区」（失败一起回滚，不留半状态）
+            conn.execute(
+                "UPDATE projects SET workspace_mode = ? WHERE id = ? AND workspace_mode = ?",
+                (WORKSPACE_MODE_INTEGRATED, project.id, WORKSPACE_MODE_NONE),
+            )
+            logger.info(
+                "project.workspace_mode_changed id=%s from=none to=integrated path=%s",
+                project.id, target,
+            )
         conn.commit()
         path_id = int(cur.lastrowid or 0)
     except sqlite3.IntegrityError as exc:
+        conn.rollback()
         raise ProjectConflict(_explain_path_conflict(str(exc), project, target, alias)) from exc
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
     if not path_id:  # pragma: no cover - INSERT 成功必有 rowid

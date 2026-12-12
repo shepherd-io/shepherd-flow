@@ -122,6 +122,27 @@ Project（项目）
 旧库由 `ensure_schema()` 里的 `_migrate_issue_table_names()` 一次性改名；
 SQLite 自动改写子表外键、索引、触发器引用。
 
+## 项目与工作区（workspace_mode）
+
+「项目」是**业务范围**，「工作区」是**在哪儿干活**——两件事，`projects` 上用**显式列**
+表达，不从另一件事派生：
+
+- `projects.workspace_mode` —— `integrated`（默认）/ `none`
+  - `integrated`：项目挂了工程路径（`project_paths`）。入口（CLI / `project_create`
+    工具）**必须**给路径，「不建空项目」这条铁律对它是成立的。
+  - `none`：**管理型项目**——计划 / 文档 / 讨论类项目没有工程，**一条路径都没有不违规**。
+    入口**不接受**任何路径（给了就报错，不静默忽略、不自动转模式）。
+- **语义不靠路径推断**：`paths=[]` 不是「推导 mode 的输入」，读面只如实返回
+  `workspace_mode`。一条 `integrated` 项目即使路径被删光也仍是 `integrated`
+  （它在等新路径，不是悄悄变成管理型）。
+- **单向自动转换**：`none` 项目**第一次**挂路径（`add_path`，同一事务）⇒ 该路径
+  `primary` + mode 转 `integrated`；对 `none` 项目显式要 `secondary` 直接报错
+  （先有 primary 才能加 secondary，不猜）。反向（删路径 ⇒ 转回 `none`）**不自动**。
+- **老库迁移**：补列默认 `integrated` 只保证「列在」，事实由一次性回填写入 ——
+  有 `project_paths` 行的项目 = `integrated`，一条都没有的 = `none`（
+  `migrations/041_project_workspace_mode.sql` + 运行时 `_migrate_project_workspace_mode`，
+  用 `schema_flags` 标记只跑一次；不在每次读写时重算）。
+
 ## 物理列名
 
 - 含 issue 语义的外键列统一叫 `issue_id`（原 `story_id`），迁移清单共 15 张表，

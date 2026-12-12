@@ -422,6 +422,12 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #    约束 ⇒ 老库永远拿不到 CHECK。合法值由 projects.py 写入时校验、
     #    reads._project_row 读时兜底（非法/缺失 ⇒ solo），两处都在应用层。
     ("projects", "operating_mode", "TEXT NOT NULL DEFAULT 'solo'"),
+    # 041（项目工作区模式：integrated 有工程 / none 管理型项目无工程）。
+    # 存量行该值由 :func:`_migrate_project_workspace_mode` 按**事实**一次性回填：
+    # 建列默认的 'integrated' 只保证「列在」，不声称任何项目真的有路径。
+    # 🔴 同样**不带 CHECK**（理由同 operating_mode：ALTER TABLE 只补列、不重跑表级
+    #    约束）⇒ 合法值由 projects.py 写入时校验、读侧兜底（非法/缺失 ⇒ integrated）。
+    ("projects", "workspace_mode", "TEXT NOT NULL DEFAULT 'integrated'"),
     # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
     ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
     # 036 · 阶段 3（阶段图的两条非图元数据；存量行默认 = 「无并行批次 / 汇合口径 all」）
@@ -824,7 +830,14 @@ def ensure_schema(path: str | None = None) -> None:
             -- ADD COLUMN 不重跑表级约束）⇒ 应用层 projects.py 与读侧投影各自
             -- 校验/兜底，见 _RUNTIME_COLUMN_DDL 的 operating_mode 条目。
             operating_mode TEXT NOT NULL DEFAULT 'solo'
-                CHECK (operating_mode IN ('solo', 'team'))
+                CHECK (operating_mode IN ('solo', 'team')),
+            -- 工作区模式（041）：integrated = 项目挂了工程路径；none = **管理型项目**
+            -- （没有工程，一条路径都没有也不违规 —— 计划 / 文档 / 讨论类项目）。
+            -- CHECK 只在**新建库**上生效：老库走 ALTER TABLE 补列（SQLite 的
+            -- ADD COLUMN 不重跑表级约束）⇒ 应用层 projects.py 与读侧投影各自
+            -- 校验/兜底，见 _RUNTIME_COLUMN_DDL 的 workspace_mode 条目。
+            workspace_mode TEXT NOT NULL DEFAULT 'integrated'
+                CHECK (workspace_mode IN ('integrated', 'none'))
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_name ON projects(name);
         -- idx_prj_key 必须在 project_key 补列之后建（老库没有该列），见 034 块
@@ -1181,6 +1194,10 @@ def ensure_schema(path: str | None = None) -> None:
     )
     # 批 E · project_id 成为 Issue 项目归属的唯一真相（回填 + 去触发器 + 唯一索引）
     _ensure_issue_project_truth(conn)
+    # 041：存量项目的 workspace_mode 按**事实**回填（有路径 = integrated / 无路径 =
+    # none）。一次性动作：跑过即打 schema_flags 标记，之后不再按「今天有没有路径」
+    # 反复改写（把路径全删掉的项目不该在下次读写时被静默改成 none）。
+    _migrate_project_workspace_mode(conn)
     conn.commit()
     conn.close()
 
@@ -1240,6 +1257,54 @@ def _ensure_issue_project_truth(conn: sqlite3.Connection) -> None:
         " BEGIN SELECT RAISE(ABORT, 'issue_project_immutable'); END"
     )
     conn.execute("INSERT INTO schema_flags(name) VALUES ('issue_project_truth_v1')")
+
+
+def _migrate_project_workspace_mode(conn: sqlite3.Connection) -> dict:
+    """041 · 存量项目的 ``workspace_mode`` 按**事实**回填 · One-time fact-based backfill.
+
+    口径（机械可判，**不猜**）:
+
+      - 已有 ``project_paths`` 行的项目 ⇒ ``integrated``（它有工程要挂）
+      - 一条路径都没有的项目 ⇒ ``none``（管理型项目：没有工程不是错误）
+
+    为什么必须**回填**而不能靠列默认值：``ALTER TABLE ADD COLUMN … DEFAULT
+    'integrated'`` 会让所有存量行在补列的瞬间就自称「有工程」—— 那是拿默认值
+    冒充事实。默认值只保证「列在」，事实由本函数写一次。
+
+    幂等：靠 ``schema_flags`` 标记（同 :func:`_migrate_issue_project_truth`），
+    **不是**靠「每次按今天有没有路径重算」。后者会在有人把项目的路径全删掉之后，
+    把一条 ``integrated`` 静默改成 ``none`` —— 改 mode 应该是显式动作（``add_path``
+    只做单向 none → integrated），不是下次读写时的副作用。
+
+    Returns:
+        ``{"applied": bool, "integrated": n, "none": n}``
+    """
+    report: dict = {"applied": False, "integrated": 0, "none": 0}
+    if "workspace_mode" not in _table_columns(conn, "projects"):
+        # 列还没补上（ensure_schema 先补列再调本函数）—— 不猜、不写。
+        return report
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_flags ("
+        " name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))"
+    )
+    if conn.execute(
+        "SELECT 1 FROM schema_flags WHERE name = 'project_workspace_mode_v1'"
+    ).fetchone() is not None:
+        return report
+
+    has_paths = (
+        "UPDATE projects SET workspace_mode = 'integrated'"
+        " WHERE id IN (SELECT project_id FROM project_paths)"
+    )
+    no_paths = (
+        "UPDATE projects SET workspace_mode = 'none'"
+        " WHERE id NOT IN (SELECT project_id FROM project_paths)"
+    )
+    report["integrated"] = conn.execute(has_paths).rowcount or 0
+    report["none"] = conn.execute(no_paths).rowcount or 0
+    conn.execute("INSERT INTO schema_flags(name) VALUES ('project_workspace_mode_v1')")
+    report["applied"] = True
+    return report
 
 
 #: Task 四态（036 · 阶段 4）：``open`` / ``assigned`` / ``in_progress`` / ``resolved``。
