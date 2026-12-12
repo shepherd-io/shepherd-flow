@@ -1350,26 +1350,28 @@ class ApiApp:
             raise _agent_not_bound() from None
 
     def _agent_ownership_view(self, who: auth.Authenticated, agent_uid: str) -> Response:
-        """``GET /v1/agents/{agentUid}/ownership`` —— agent 本人或当前 owner 可读。"""
-        with ownership.OwnershipStore() as store:
-            binding = store.get_binding(agent_uid)
-            grants = store.list_grants(agent_uid) if binding is not None else []
+        """``GET /v1/agents/{agentUid}/ownership`` —— agent 本人或当前 owner 可读。
+
+        身份资格先判、绑定后读：agent 拿别人的 uid 一律 403 ``agent_uid_mismatch``，
+        不能因为「对方有没有绑定」退回 404 —— 否则路径 uid 的判据会被绑定存在性
+        改写，也顺手把「这个 uid 有没有绑定」变成一条探测面。
+        """
         if who.kind == "agent":
             if who.uid != agent_uid:
                 raise _forbidden("agent_uid_mismatch")
-        elif who.kind == "human":
-            if binding is None:
-                raise _agent_not_bound()
-            if binding.owner_uid != who.uid:
-                raise errors.ApiError(
-                    code=errors.CODE_NOT_OWNER,
-                    http_status=403,
-                    details={"reason": "not_owner"},
-                )
-        else:
+        elif who.kind != "human":
             raise _forbidden("kind_not_allowed")
+        with ownership.OwnershipStore() as store:
+            binding = store.get_binding(agent_uid)
+            grants = store.list_grants(agent_uid) if binding is not None else []
         if binding is None:
             raise _agent_not_bound()
+        if who.kind == "human" and binding.owner_uid != who.uid:
+            raise errors.ApiError(
+                code=errors.CODE_NOT_OWNER,
+                http_status=403,
+                details={"reason": "not_owner"},
+            )
         return _json(200, _binding_payload(binding, grants))
 
     def _ownership_request_view(self, who: auth.Authenticated, request_id: str) -> Response:
@@ -1410,7 +1412,7 @@ class ApiApp:
                 http_status=400,
                 details={"reason": "target_owner_not_human"},
             )
-        if status and status != "active":
+        if status != "active":
             raise errors.ApiError(
                 code=errors.CODE_INVALID_TARGET_OWNER,
                 http_status=400,

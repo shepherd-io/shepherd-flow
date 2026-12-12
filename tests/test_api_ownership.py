@@ -255,6 +255,7 @@ def test_target_owner_must_be_active_human(world: World) -> None:
     # 另一个智能体（kind=agent，有绑定所以能铸凭据）
     _agent_token(world, OTHER_AGENT)
     world.add_account(DORMANT_HUMAN, kind="human", status="disabled")
+    world.add_account("EMPTYA0000000001", kind="human", status="")
 
     not_human = _request(world, token, owner_uid=OTHER_AGENT)
     assert not_human.status == 400, not_human.payload
@@ -264,6 +265,11 @@ def test_target_owner_must_be_active_human(world: World) -> None:
     inactive = _request(world, token, owner_uid=DORMANT_HUMAN)
     assert inactive.status == 400, inactive.payload
     assert inactive.payload["details"]["reason"] == "target_owner_inactive"
+
+    # 空状态不是 active：不能靠「没有状态字段」混过「活着」判据。
+    unknown_status = _request(world, token, owner_uid="EMPTYA0000000001")
+    assert unknown_status.status == 400, unknown_status.payload
+    assert unknown_status.payload["details"]["reason"] == "target_owner_inactive"
 
     unknown = _request(world, token, owner_uid=GHOST)
     assert unknown.status == 404, unknown.payload
