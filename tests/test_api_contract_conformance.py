@@ -90,6 +90,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/agent-ownership/requests/{requestId}/reject",
         # #28 P2b · 撤销（owner 反查是读侧路由，不进这张写侧清单）
         "DELETE /v1/agents/{agentUid}/ownership",
+        # #51 P5b · owner 自管授权（PUT 完整替换）
+        "PUT /v1/agents/{agentUid}/ownership/grants",
     }
 )
 
@@ -294,6 +296,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "DELETE",
         "/v1/agents/agent-missing/ownership",
         {"reason": "handover"},
+    ),
+    # #51 P5b · owner 自管授权：样例主体是 agent 凭据 ⇒ 403 kind_not_human（不是 501）；
+    # 正面语义（完整替换 / 幂等 / 409 / 天花板）由 test_api_ownership.py 覆盖。
+    "PUT /v1/agents/{agentUid}/ownership/grants": (
+        "PUT",
+        "/v1/agents/agent-missing/ownership/grants",
+        {"grants": ["issue:read"], "expected_revision": 1},
     ),
 }
 

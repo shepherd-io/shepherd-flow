@@ -55,6 +55,13 @@ OPERATIONS_P2B = frozenset(
     }
 )
 
+#: #51 P5b 的端点（owner 自管授权）。同样单列 —— 本批新增的只有这一条。
+OPERATIONS_P5B = frozenset({"PUT /v1/agents/{agentUid}/ownership/grants"})
+
+#: 共享项目的 id（owner 天花板用例造数用）。
+PROJECT = "prj-grants-0001"
+PROJECT_2 = "prj-grants-0002"
+
 _LEDGER_TABLES = (
     "agent_ownership",
     "agent_ownership_requests",
@@ -330,6 +337,9 @@ def test_confirm_honours_initial_grants(world: World) -> None:
     agent_token = _unbound_agent_token(world)
     owner_token = _human_token(world)
     created = _request(world, agent_token)
+    # #51 P5b：``initial_grants`` 里**超出默认基线**的部分要过 owner 天花板 ——
+    # ``issue:write:owner`` 要 reporter 档，所以先造一个双方共享的项目。
+    _shared_project(world, owner_role="reporter")
 
     response = _call(
         world,
@@ -602,9 +612,9 @@ def test_error_envelopes_carry_stable_codes_and_no_identity(world: World) -> Non
 
 
 def test_ownership_operations_are_contract_declared_and_routed() -> None:
-    """契约 conformance：P2a 五条 + P2b 两条全部在 ``api-v1.yaml``，且没有未声明的路由。"""
+    """契约 conformance：P2a 五条 + P2b 两条 + P5b 一条全在 ``api-v1.yaml``，且没有未声明的路由。"""
     declared = app_module.contract_operations()
-    for group in (OPERATIONS, OPERATIONS_P2B):
+    for group in (OPERATIONS, OPERATIONS_P2B, OPERATIONS_P5B):
         assert group <= declared, sorted(group - declared)
         assert group <= app_module.served_operations()
         assert group <= app_module.routed_operations()
@@ -641,6 +651,25 @@ def _confirmed_binding(world: World) -> tuple[str, str, int]:
     read = _call(world, "GET", f"/v1/agents/{AGENT}/ownership", token=agent_token)
     assert read.status == 200, read.payload
     return agent_token, owner_token, int(read.payload["revision"])
+
+
+def _shared_project(
+    world: World,
+    *,
+    owner_role: str,
+    project_id: str = PROJECT,
+    agent_role: str = "reporter",
+) -> str:
+    """造一个 **owner 与 agent 都是有效成员** 的项目（= 授权天花板里的「共享项目」）。
+
+    🔴 关掉夹具的「按角色补授权」：本组用例验的就是授权集合本身，夹具顺手补一批
+    会让「集合没变」这条断言失去意义。human / app 本来也不会被补。
+    """
+    world.grant_scopes_for_role = False
+    world.add_project(project_id)
+    world.add_member(OWNER, owner_role, project_id=project_id)
+    world.add_member(AGENT, agent_role, project_id=project_id)
+    return project_id
 
 
 def _events_of(agent_uid: str) -> list[dict[str, Any]]:
@@ -926,3 +955,364 @@ def test_confirm_revision_conflict_maps_to_409(world: World, monkeypatch) -> Non
     assert response.payload["details"]["reason"] == "revision_conflict"
     with ownership.OwnershipStore() as store:
         assert store.get_request(request_id).status == "pending"
+
+
+# ── 10. owner 自管授权（#51 P5b · PUT grants + owner 天花板）────────────────
+#
+# 本组钉五件事：
+#
+# 1. **只有当前 owner 本人**能改（人类；第三方 ⇒ not_owner；智能体 ⇒ kind_not_human）；
+# 2. **丢失更新防护**：``expected_revision`` 必填，给了对不上 ⇒ 409 且账本一个字节没动；
+# 3. **PUT 幂等**：同一份清单重复发 ⇒ 200、``revision`` 不变、不写第二条 ``grant`` 事件；
+# 4. **owner 天花板**：授不出去的项 ⇒ 403 ``grant_exceeds_owner`` + ``details.scope``；
+#    没有共享项目时只允许默认七项；``initial_grants`` 走同一条判据（不再有旁路）；
+# 5. 改完授权 ⇒ 旧 revision 的凭据下一次请求即 ``authz_stale``。
+
+
+def _put_grants(
+    world: World,
+    token: str,
+    *,
+    agent_uid: str = AGENT,
+    body: dict[str, Any] | None = None,
+):
+    return _call(
+        world, "PUT", f"/v1/agents/{agent_uid}/ownership/grants", token=token, body=body
+    )
+
+
+def _grants_of(world: World, *, agent_uid: str = AGENT) -> dict[str, str]:
+    with ownership.OwnershipStore() as store:
+        return {grant.scope: grant.acting_as for grant in store.list_grants(agent_uid)}
+
+
+def _revision_of(agent_uid: str = AGENT) -> int:
+    with ownership.OwnershipStore() as store:
+        binding = store.get_binding(agent_uid)
+    assert binding is not None
+    return int(binding.revision)
+
+
+def test_owner_replaces_grants_and_sees_new_revision(world: World) -> None:
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="maintainer")
+
+    response = _put_grants(
+        world,
+        owner_token,
+        body={
+            "grants": ["issue:read", "task:manage"],
+            "expected_revision": revision,
+            "reason": "让分身能派活",
+        },
+    )
+
+    assert response.status == 200, response.payload
+    assert response.payload["revision"] == revision + 1
+    assert {g["scope"] for g in response.payload["grants"]} == {"issue:read", "task:manage"}
+    assert _grants_of(world) == {"issue:read": "self", "task:manage": "self"}
+    # 完整替换：确认时的默认七项里没点名的全部消失
+    assert "file:write" not in _grants_of(world)
+    # 一次 grant 事件，revision 与响应一致，reason 落进审计
+    events = _events_of(AGENT)
+    assert events[-1]["action"] == "grant"
+    assert int(events[-1]["revision"]) == revision + 1
+    assert "让分身能派活" in events[-1]["reason"]
+
+
+def test_grants_put_on_unbound_agent_is_404(world: World) -> None:
+    owner_token = _human_token(world)
+
+    response = _put_grants(
+        world, owner_token, body={"grants": ["issue:read"], "expected_revision": 1}
+    )
+
+    assert response.status == 404, response.payload
+    assert response.payload["code"] == errors.CODE_AGENT_NOT_BOUND
+
+
+def test_grants_put_by_third_party_human_is_403_not_owner(world: World) -> None:
+    _agent_token, _owner_token, revision = _confirmed_binding(world)
+    stranger = _human_token(world, OTHER_HUMAN)
+
+    response = _put_grants(
+        world, stranger, body={"grants": [], "expected_revision": revision}
+    )
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_NOT_OWNER
+    assert _grants_of(world) == {scope: "self" for scope in ownership.DEFAULT_SELF_GRANTS}
+
+
+def test_grants_put_by_agent_credential_is_403_kind_not_human(world: World) -> None:
+    agent_token, _owner_token, revision = _confirmed_binding(world)
+
+    response = _put_grants(
+        world, agent_token, body={"grants": [], "expected_revision": revision}
+    )
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_FORBIDDEN
+    assert response.payload["details"]["reason"] == "kind_not_human"
+
+
+def test_grants_put_body_is_a_strict_whitelist(world: World) -> None:
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+
+    def code_and_reason(body: dict[str, Any]) -> tuple[int, str, str]:
+        response = _put_grants(world, owner_token, body=body)
+        assert response.status == 400, response.payload
+        return (
+            response.status,
+            response.payload["code"],
+            response.payload["details"]["reason"],
+        )
+
+    # 身份字段出现即拒：谁能改只由凭据决定
+    assert code_and_reason(
+        {"grants": [], "expected_revision": revision, "actor_uid": AGENT}
+    )[2] == "unknown_body_field"
+    assert code_and_reason(
+        {"grants": [], "expected_revision": revision, "admin": True}
+    )[2] == "unknown_body_field"
+    # grants 必填；类型必须是字符串数组（空数组合法，见下一条用例）
+    assert code_and_reason({"expected_revision": revision})[2] == "grants_required"
+    assert code_and_reason(
+        {"grants": "issue:read", "expected_revision": revision}
+    )[2] == "grants_not_string_list"
+    assert code_and_reason(
+        {"grants": [1, 2], "expected_revision": revision}
+    )[2] == "grants_not_string_list"
+    # reason 必须是字符串（空串合法）
+    assert code_and_reason(
+        {"grants": [], "expected_revision": revision, "reason": 7}
+    )[2] == "reason_not_string"
+
+
+def test_grants_put_requires_an_integer_expected_revision(world: World) -> None:
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+
+    for body in (
+        {"grants": []},
+        {"grants": [], "expected_revision": "1"},
+        {"grants": [], "expected_revision": True},
+        {"grants": [], "expected_revision": None},
+    ):
+        response = _put_grants(world, owner_token, body=body)
+        assert response.status == 400, response.payload
+        assert response.payload["code"] == errors.CODE_EXPECTED_REVISION_REQUIRED
+
+    # 一个字节都没写
+    assert _revision_of() == revision
+
+
+def test_grants_put_rejects_out_of_catalog_scopes(world: World) -> None:
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="owner")
+
+    cases = (
+        (["chat:read"], "unknown_scope"),
+        (["ownership:manage"], "scope_not_grantable"),
+        (["admin:anything"], "scope_not_grantable"),
+    )
+    for grants, reason in cases:
+        response = _put_grants(
+            world, owner_token, body={"grants": grants, "expected_revision": revision}
+        )
+        assert response.status == 400, response.payload
+        assert response.payload["code"] == errors.CODE_INVALID_ARGUMENT
+        assert response.payload["details"]["reason"] == reason
+
+    # 形状错先于天花板：未知作用域不会被当成「越权」403
+    assert _revision_of() == revision
+
+
+def test_grants_put_stale_revision_is_409_without_event_or_bump(world: World) -> None:
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+
+    response = _put_grants(
+        world, owner_token, body={"grants": [], "expected_revision": revision + 5}
+    )
+
+    assert response.status == 409, response.payload
+    assert response.payload["code"] == errors.CODE_REVISION_CONFLICT
+    assert response.payload["details"]["reason"] == "revision_conflict"
+    assert _revision_of() == revision
+    assert [event["action"] for event in _events_of(AGENT)] == ["request", "confirm"]
+
+
+def test_grants_put_is_idempotent_for_the_same_set(world: World) -> None:
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    body = {
+        "grants": sorted(ownership.DEFAULT_SELF_GRANTS),
+        "expected_revision": revision,
+    }
+
+    first = _put_grants(world, owner_token, body=body)
+    assert first.status == 200, first.payload
+    # 与确认时的基线逐条相同 ⇒ 不抬版本、不写第二个事件
+    assert first.payload["revision"] == revision
+    assert _revision_of() == revision
+    assert [event["action"] for event in _events_of(AGENT)] == ["request", "confirm"]
+
+    # 顺序不同、重复项不同也算「同一集合」（按集合比较，不按字面量）
+    shuffled = {
+        "grants": sorted(ownership.DEFAULT_SELF_GRANTS, reverse=True),
+        "expected_revision": revision,
+    }
+    second = _put_grants(world, owner_token, body=shuffled)
+    assert second.status == 200, second.payload
+    assert second.payload["revision"] == revision
+    assert _revision_of() == revision
+
+
+def test_grants_put_empty_array_clears_the_set(world: World) -> None:
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+
+    response = _put_grants(world, owner_token, body={"grants": [], "expected_revision": revision})
+
+    assert response.status == 200, response.payload
+    assert response.payload["grants"] == []
+    assert response.payload["revision"] == revision + 1
+    assert _grants_of(world) == {}
+    assert _events_of(AGENT)[-1]["reason"] == "none"
+
+
+def test_old_credential_is_stale_after_grants_change(world: World) -> None:
+    """改授权 = 抬 revision ⇒ 旧凭据下一次业务请求 403 ``authz_stale``（不必逐一吊销）。"""
+    agent_token, owner_token, revision = _confirmed_binding(world)
+    assert world.get("/v1/projects", token=agent_token).status == 200
+
+    changed = _put_grants(
+        world, owner_token, body={"grants": ["issue:read"], "expected_revision": revision}
+    )
+    assert changed.status == 200, changed.payload
+
+    response = world.get("/v1/projects", token=agent_token)
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_AUTHZ_STALE
+
+
+# ── 10.1 owner 天花板（#51 P5b）────────────────────────────────────────────
+
+
+def test_ceiling_blocks_reporter_owner_from_granting_task_manage(world: World) -> None:
+    """reporter 的 owner 授不出 ``task:manage``（那是 maintainer 档）⇒ 403 + details.scope。"""
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="reporter")
+
+    response = _put_grants(
+        world, owner_token, body={"grants": ["task:manage"], "expected_revision": revision}
+    )
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_GRANT_EXCEEDS_OWNER
+    assert response.payload["details"]["scope"] == "task:manage"
+    assert response.payload["details"]["reason"] == errors.CODE_GRANT_EXCEEDS_OWNER
+    # 越权不入账：集合与 revision 都没动
+    assert _grants_of(world) == {scope: "self" for scope in ownership.DEFAULT_SELF_GRANTS}
+    assert _revision_of() == revision
+
+
+def test_ceiling_allows_maintainer_owner_to_grant_task_manage(world: World) -> None:
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="maintainer")
+
+    response = _put_grants(
+        world,
+        owner_token,
+        body={"grants": ["task:manage", "issue:read"], "expected_revision": revision},
+    )
+
+    assert response.status == 200, response.payload
+    assert {g["scope"] for g in response.payload["grants"]} == {"task:manage", "issue:read"}
+
+
+def test_ceiling_without_a_shared_project_allows_only_the_default_baseline(
+    world: World,
+) -> None:
+    """没有共享项目 ⇒ 只允许 ``DEFAULT_SELF_GRANTS``（「先确认、再拉进项目」是正常顺序）。"""
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+
+    baseline = _put_grants(
+        world,
+        owner_token,
+        body={"grants": sorted(ownership.DEFAULT_SELF_GRANTS), "expected_revision": revision},
+    )
+    assert baseline.status == 200, baseline.payload
+
+    extra = _put_grants(
+        world,
+        owner_token,
+        body={"grants": ["issue:read", "version:manage"], "expected_revision": revision},
+    )
+    assert extra.status == 403, extra.payload
+    assert extra.payload["code"] == errors.CODE_GRANT_EXCEEDS_OWNER
+    assert extra.payload["details"]["scope"] == "version:manage"
+
+
+def test_ceiling_uses_the_best_shared_project_role(world: World) -> None:
+    """多个共享项目取**够格的那个**：P1 里是 reporter 不够，P2 里是 maintainer 就够。"""
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="reporter", project_id=PROJECT)
+    _shared_project(world, owner_role="maintainer", project_id=PROJECT_2)
+
+    response = _put_grants(
+        world, owner_token, body={"grants": ["task:manage"], "expected_revision": revision}
+    )
+
+    assert response.status == 200, response.payload
+
+
+def test_ceiling_ignores_revoked_memberships(world: World) -> None:
+    """成员关系被撤销 ⇒ 不算共享项目（``revoked_at_ms`` 置位即失效）。"""
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    # 只造「owner 的成员行已经是撤销态」的项目：双方都在，但 owner 那一侧不算数
+    world.grant_scopes_for_role = False
+    world.add_project(PROJECT)
+    world.add_member(OWNER, "maintainer", project_id=PROJECT, revoked=True)
+    world.add_member(AGENT, "reporter", project_id=PROJECT)
+
+    response = _put_grants(
+        world, owner_token, body={"grants": ["task:manage"], "expected_revision": revision}
+    )
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_GRANT_EXCEEDS_OWNER
+
+
+def test_confirm_initial_grants_cannot_bypass_the_owner_ceiling(world: World) -> None:
+    """P5b 关掉的旁路：``initial_grants`` 越出默认基线的部分同样过天花板。"""
+    agent_token = _unbound_agent_token(world)
+    owner_token = _human_token(world)
+    created = _request(world, agent_token)
+    _shared_project(world, owner_role="reporter")
+    request_id = created.payload["request_id"]
+
+    blocked = _call(
+        world,
+        "POST",
+        f"/v1/agent-ownership/requests/{request_id}/confirm",
+        token=owner_token,
+        body={"initial_grants": ["task:manage"]},
+    )
+    assert blocked.status == 403, blocked.payload
+    assert blocked.payload["code"] == errors.CODE_GRANT_EXCEEDS_OWNER
+    assert blocked.payload["details"]["scope"] == "task:manage"
+    # 请求仍是 pending（没有半截写入）
+    with ownership.OwnershipStore() as store:
+        pending = store.get_request(request_id)
+    assert pending is not None and pending.status == "pending"
+
+    # 去掉越权项就能确认：默认七项 + 一个够格的额外项
+    ok = _call(
+        world,
+        "POST",
+        f"/v1/agent-ownership/requests/{request_id}/confirm",
+        token=owner_token,
+        body={"initial_grants": ["issue:write:owner"]},
+    )
+    assert ok.status == 200, ok.payload
+    assert {g["scope"] for g in ok.payload["grants"]} == set(
+        ownership.DEFAULT_SELF_GRANTS
+    ) | {"issue:write:owner"}

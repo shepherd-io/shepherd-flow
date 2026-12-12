@@ -198,6 +198,17 @@ CODE_OWNER_FORBIDDEN_ROLE = "owner_forbidden_role"
 CODE_ACTING_AS_NOT_SUPPORTED = "acting_as_not_supported"
 CODE_INVALID_ACTING_AS = "invalid_acting_as"
 
+# #51 P5b · owner 自管授权（``PUT /v1/agents/{agentUid}/ownership/grants``）。两个码：
+#:
+#: ``grant_exceeds_owner``（403）：请求里的某个作用域**超出 owner 自己的项目角色** ——
+#: 真源 ``flow/grant_ceiling.py``，``details.scope`` 指出是哪一个。与 ``grant_missing``
+#: 分档：那个是运行时「智能体没这项授权」，这个是设置期「你自己都没资格授它」。
+#: ``expected_revision_required``（400）：请求体缺 ``expected_revision``（或不是整数）。
+#: 它是**请求形状**错（改请求即可），不是 ``revision_conflict``（那个 409 说的是
+#: 「你给的版本对不上现状」）—— 把两者合并会让客户端不知道该改参数还是该重读。
+CODE_GRANT_EXCEEDS_OWNER = "grant_exceeds_owner"
+CODE_EXPECTED_REVISION_REQUIRED = "expected_revision_required"
+
 #: 授权级的两条拒绝码（403 一档，与 ``flow/subjects.GRANT_CODES`` 逐字一致）。
 GRANT_CODES: frozenset[str] = frozenset(
     {CODE_GRANT_MISSING, CODE_OWNER_FORBIDDEN_ROLE}
@@ -345,6 +356,9 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         # #51 P5a · 授权级（403）与身份维度（400）
         *GRANT_CODES,
         *ACTING_AS_CODES,
+        # #51 P5b · owner 自管授权：越权授予（403）+ 缺版本号（400）
+        CODE_GRANT_EXCEEDS_OWNER,
+        CODE_EXPECTED_REVISION_REQUIRED,
         CODE_FORBIDDEN,
     }
 )
@@ -460,6 +474,11 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_INVALID_TARGET_OWNER: "target_owner_uid must be an active human account",
     CODE_IDEMPOTENCY_KEY_REQUIRED: "Idempotency-Key header is required for ownership requests",
     CODE_REVISION_CONFLICT: "the binding changed while you were acting on it; re-read it and retry",
+    # #51 P5b · owner 自管授权
+    CODE_GRANT_EXCEEDS_OWNER: (
+        "a requested scope exceeds your own project role; raise your role or drop the scope"
+    ),
+    CODE_EXPECTED_REVISION_REQUIRED: "expected_revision is required and must be an integer",
     CODE_FORBIDDEN: "this credential may not perform this action",
 }
 
@@ -592,6 +611,37 @@ def acting_as_denied(
     return ApiError(code=code, http_status=400, details=body)
 
 
+def grant_exceeds_owner(scope: str) -> ApiError:
+    """**设置期**越权授予 ⇒ 403 ``grant_exceeds_owner``（#51 P5b）。
+
+    与 :func:`grant_denied` 的两条运行时码不同档：那两条说的是「智能体这次调用做不了」
+    （授权没给 / owner 角色不够），这一条说的是「**你自己**都没资格把这项写进账本」——
+    请求在写入那一刻就被拒，账本一个字节都没动。
+
+    ``details.scope`` 带上**越权的那一个作用域**：客户端要改的是清单里的某一项，
+    只回 code 会让它挨个试。
+    """
+    return ApiError(
+        code=CODE_GRANT_EXCEEDS_OWNER,
+        http_status=403,
+        details={"reason": CODE_GRANT_EXCEEDS_OWNER, "scope": str(scope or "")},
+    )
+
+
+def expected_revision_required() -> ApiError:
+    """请求体缺 ``expected_revision``（或不是整数）⇒ 400（#51 P5b）。
+
+    为什么单独一个码而不是 ``invalid_argument``：这是 PUT 授权的**必填并发前提**，
+    客户端漏了它就没有丢失更新防护。给它稳定码，SDK 才能把「补上 revision 再发」
+    这条修复建议直接挂在错误上。
+    """
+    return ApiError(
+        code=CODE_EXPECTED_REVISION_REQUIRED,
+        http_status=400,
+        details={"reason": CODE_EXPECTED_REVISION_REQUIRED},
+    )
+
+
 def acting_as_invalid() -> ApiError:
     """``X-Shepherd-Acting-As`` 取值不认识 ⇒ 400 ``invalid_acting_as``。
 
@@ -652,6 +702,7 @@ def from_ownership_store_error(exc: BaseException) -> ApiError:
     未登记的码不猜：落 ``500 internal_error`` 并点名字面量，宁可显眼。
     """
     from shepherd import identity_ownership as ownership
+    from shepherd.flow import grant_ceiling
 
     code = str(getattr(exc, "code", "") or "").strip()
     #: 码 → HTTP 状态。键一律取自领域层常量（不在这里另写字面量）。
@@ -674,6 +725,10 @@ def from_ownership_store_error(exc: BaseException) -> ApiError:
         ownership.CODE_UNKNOWN_SCOPE: 400,
         ownership.CODE_SCOPE_NOT_GRANTABLE: 400,
         ownership.CODE_ACTING_AS_MISMATCH: 400,
+        # #51 P5b · 越权授予：设置期拒绝，403。真源在 ``flow/grant_ceiling``；
+        # 正常路径上接口层自己映射（要带 ``details.scope``），这里登记是防「它从
+        # 领域层漏出来」时落进 500。
+        grant_ceiling.CODE_GRANT_EXCEEDS_OWNER: 403,
     }
     status = status_by_code.get(code)
     if status is None:
@@ -907,7 +962,9 @@ __all__ = [
     "CODE_TASK_HAS_DELIVERY",
     "CODE_PROJECT_NOT_EMPTY",
     "CODE_ALREADY_DECIDED",
+    "CODE_EXPECTED_REVISION_REQUIRED",
     "CODE_FORBIDDEN",
+    "CODE_GRANT_EXCEEDS_OWNER",
     "CODE_IDEMPOTENCY_KEY_REQUIRED",
     "CODE_INVALID_TARGET_OWNER",
     "CODE_NOT_OWNER",
@@ -933,8 +990,10 @@ __all__ = [
     "acting_as_denied",
     "acting_as_invalid",
     "acting_as_not_supported",
+    "expected_revision_required",
     "forbidden_role",
     "grant_denied",
+    "grant_exceeds_owner",
     "from_ownership_error",
     "from_ownership_store_error",
     "from_subject_code",

@@ -486,7 +486,7 @@ def _parse_args():
     # 调领域层、把结果上屏 —— 不写 SQL、不自己判「能不能确认 / 能不能撤销」。
     own_parser = subparsers.add_parser(
         "ownership",
-        help="Agent ownership binding — request / confirm / revoke / show / list / reconcile",
+        help="Agent ownership binding — request / confirm / revoke / grants / show / list / reconcile",
     )
     own_sub = own_parser.add_subparsers(dest="ownership_action")
 
@@ -522,6 +522,34 @@ def _parse_args():
         "--admin", action="store_true", help="以管理员身份撤销（actor_kind='admin'）"
     )
     own_revoke.add_argument("--reason", default="", help="撤销原因（写进审计）· Reason")
+
+    # #51 P5b · owner 自管授权：完整替换（带版本号防空写覆盖）。
+    # 🔴 CLI 同样过 owner 天花板（与 HTTP 共用 ``flow/grant_ceiling``）—— 运维入口
+    # 不是绕过口：一个人自己都没资格授的作用域，命令行也不该写得进去。
+    own_grants = own_sub.add_parser(
+        "grants", help="替换授权集合（owner 本人；owner 天花板）· Replace grants"
+    )
+    grants_sub = own_grants.add_subparsers(dest="grants_action")
+    grants_set = grants_sub.add_parser(
+        "set", help="**完整替换**某 agent 的授权集合 · Replace the whole grant set"
+    )
+    grants_set.add_argument("--agent", required=True, help="智能体 uid · Agent uid")
+    grants_set.add_argument(
+        "--actor", required=True, help="操作人 uid（必须是当前 owner）· Actor uid"
+    )
+    grants_set.add_argument(
+        "--grant", dest="grants", action="append", default=None,
+        help="要授予的作用域（可重复；完整替换的**全部**内容）· Scope to grant",
+    )
+    grants_set.add_argument(
+        "--clear", action="store_true",
+        help="清空授权集合（空集合合法；不给 --grant 时必须显式给这个 flag）",
+    )
+    grants_set.add_argument(
+        "--revision", type=int, default=None,
+        help="期望的当前 revision（给了就做丢失更新防护）· Expected revision",
+    )
+    grants_set.add_argument("--reason", default="", help="说明（写进审计）· Reason")
 
     own_show = own_sub.add_parser("show", help="查看某 agent 的归属与授权（只读）· Show one")
     own_show.add_argument("--agent", required=True, help="智能体 uid · Agent uid")
@@ -1618,8 +1646,25 @@ def _print_grants(grants: list, indent: str = "  ") -> None:
 def _ownership_confirm(args) -> int:
     """``ownership confirm`` —— 目标 owner 本人确认绑定（领域层判人，本层不判）。"""
     from . import identity_ownership as own
+    from .flow import grant_ceiling
 
     with own.OwnershipStore() as store:
+        if args.grants:
+            # #51 P5b：``--grant`` 越出默认基线的部分要过 owner 天花板 —— 命令行不是
+            # 绕过口。顺序与 HTTP 侧一致：**先**归一化（未知作用域 / 永不授予 ⇒
+            # ``unknown_scope`` / ``scope_not_grantable``），**再**判天花板；且只在
+            # 「请求确实 pending、调用方就是目标 owner」时提前判 —— 其余情形
+            # （不存在 / 终态 / 过期 / 换个人）交给领域层，它的判据更具体。
+            normalized = own.normalize_grants(args.grants)
+            request = store.get_request(args.request_id)
+            if (
+                request is not None
+                and request.status == "pending"
+                and request.target_owner_uid == args.actor
+            ):
+                grant_ceiling.enforce_owner_ceiling(
+                    args.actor, request.agent_uid, [scope for scope, _ in normalized]
+                )
         binding = store.confirm(args.request_id, args.actor, initial_grants=args.grants)
         grants = store.list_grants(binding.agent_uid)
     print("绑定已确认 · binding confirmed")
@@ -1660,6 +1705,69 @@ def _ownership_revoke(args) -> int:
     print("  ⇒ 授权行保留但绑定已失效（生效 = 绑定有效 ∧ 有授权 ∧ 项目 ACL 允许）")
     print(f"  ⇒ 旧 revision 的凭据下一次请求即 authz_stale；重新绑定："
           f"shepherd ownership request --agent {binding.agent_uid} --owner <owner_uid>")
+    return 0
+
+
+def _ownership_grants(args) -> int:
+    """``ownership grants`` —— owner 自管授权的 CLI 入口（#51 P5b，目前只有 ``set``）。
+
+    与 HTTP 的 ``PUT /v1/agents/{agentUid}/ownership/grants`` 是同一件事、同一套判据：
+    解析参数 → 归一化清单 → owner 天花板 → 领域层完整替换 → 上屏。
+    """
+    action = getattr(args, "grants_action", None)
+    if action != "set":
+        print("Error: missing grants action (set)", file=sys.stderr)
+        return 2
+    return _ownership_grants_set(args)
+
+
+def _ownership_grants_set(args) -> int:
+    """``ownership grants set`` —— **完整替换**某 agent 的授权集合。
+
+    三条纪律：
+
+    - **完整替换**：``--grant`` 给的就是全部内容；清空要显式 ``--clear``
+      （「什么也没给」与「刻意清空」在命令行上不能长得一样）；
+    - **owner 天花板**：与 HTTP 共用 ``flow/grant_ceiling``，越权 ⇒ 退出码 2 +
+      ``[grant_exceeds_owner]``（CLI 不是绕过口）；
+    - **不写 SQL**：唯一写入口仍是 ``OwnershipStore.set_grants``。
+    """
+    from . import identity_ownership as own
+    from .flow import grant_ceiling
+
+    grants = list(args.grants or [])
+    if not grants and not args.clear:
+        print(
+            "Error: [grants_required] 完整替换必须显式给出 --grant <scope> ..."
+            "（清空请用 --clear）",
+            file=sys.stderr,
+        )
+        return 2
+    normalized = own.normalize_grants(grants)  # 形状 / 清单错 ⇒ 稳定码（与 HTTP 同一套）
+    grant_ceiling.enforce_owner_ceiling(
+        args.actor, args.agent, [scope for scope, _ in normalized]
+    )
+
+    with own.OwnershipStore() as store:
+        binding = store.set_grants(
+            args.agent,
+            args.actor,
+            grants,
+            expected_revision=args.revision,
+            reason=args.reason,
+        )
+        rows = store.list_grants(binding.agent_uid)
+    print("授权已替换 · grants replaced")
+    print(f"  agent     {binding.agent_uid}")
+    print(f"  owner     {binding.owner_uid}")
+    print(f"  revision  {binding.revision}")
+    print(f"  授权        {len(rows)} 项 · grants")
+    _print_grants(rows)
+    print()
+    print(
+        "  ⇒ 改动会抬 revision：旧 revision 的凭据下一次请求即 authz_stale"
+        "（按新 revision 重铸即可）"
+    )
     return 0
 
 
@@ -1900,6 +2008,7 @@ def _handle_ownership(args) -> int:
         "request": _ownership_request,
         "confirm": _ownership_confirm,
         "revoke": _ownership_revoke,
+        "grants": _ownership_grants,
         "show": _ownership_show,
         "list": _ownership_list,
         "reconcile": _ownership_reconcile,
@@ -1908,7 +2017,7 @@ def _handle_ownership(args) -> int:
     if action not in handlers:
         print(
             "Error: missing ownership action "
-            "(request|confirm|revoke|show|list|reconcile|backfill-grants)",
+            "(request|confirm|revoke|grants|show|list|reconcile|backfill-grants)",
             file=sys.stderr,
         )
         return 2

@@ -592,6 +592,23 @@ def _ttl_seconds(value: Any) -> int:
     return ttl
 
 
+def _expected_revision(value: Any) -> int | None:
+    """归一化 ``expected_revision``（``None`` = 不做版本比对）。
+
+    形状错（布尔 / 字符串 / 浮点）也归 ``revision_conflict``：领域层不替接口层判
+    「请求形状」（那是 400 ``expected_revision_required`` 的事），它只保证**不会**拿一个
+    非整数去和 ``revision`` 比较（那种比较永远不等，等于静默把每次写都判成冲突）。
+    走到这里才报错的调用方说明它漏了形状校验 —— 失败方向仍然是「什么都没写」。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise OwnershipError(
+            CODE_REVISION_CONFLICT, f"expected_revision 必须是整数：{value!r}"
+        )
+    return int(value)
+
+
 def _idempotency_key(value: Any) -> str:
     key = str(value or "").strip()
     if len(key) > KEY_MAX:
@@ -741,6 +758,19 @@ def _replace_grants(
             " VALUES (?, ?, ?, ?, ?)",
             (agent_uid, scope, acting, granted_by, now),
         )
+
+
+def _grant_pairs(conn: sqlite3.Connection, agent_uid: str) -> list[tuple[str, str]]:
+    """事务内读授权集合 ⇒ ``sorted([(scope, acting_as), ...])``。
+
+    排序与 :func:`normalize_grants` 的返回值**同一口径**（``sorted`` 默认按元组逐位比），
+    否则「集合没变」会被判成「变了」—— 那样 PUT 的幂等性就成了摆设。
+    """
+    rows = conn.execute(
+        "SELECT scope, acting_as FROM agent_permission_grants WHERE agent_uid = ?",
+        (agent_uid,),
+    ).fetchall()
+    return sorted({(str(row[0]), str(row[1])) for row in rows})
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1264,20 +1294,40 @@ class OwnershipStore:
         grants: Iterable[str | Sequence[str]] | None,
         *,
         actor_kind: str = "human",
+        expected_revision: int | None = None,
+        reason: str = "",
     ) -> Ownership:
         """**完整替换**授权集合 · Replace the whole grant set.
 
         为什么是完整集合而不是增量：增量在并发勾选时会丢权限，也难做审计快照
-        （设计 §六）。本方法同时 ``revision += 1``（授权与撤销共用一条版本线）。
+        （设计 §六）。改动时 ``revision += 1``（授权与撤销共用一条版本线）。
+
+        **幂等（#51 P5b）**：新集合与现状**逐条相同** ⇒ 原样返回现状，不抬
+        ``revision``、不写事件。HTTP 侧是 ``PUT``：同一份请求重复发不该有副作用 ——
+        抬版本会让所有在跑的凭据在下一次请求立刻 ``authz_stale``，一次重复提交
+        不该有这种代价。
+
+        **条件更新（CAS，P3 + P5b）**：
+
+        * ``expected_revision`` 给了就必须等于**事务内读到**的 ``revision``，否则
+          ``revision_conflict``（丢失更新防护：调用方以为的版本已被别人改过）；
+        * 写之前仍按「事务内读到的 revision」做条件更新（:func:`_require_single_row`），
+          两条一起表达「改的是我刚判断过的那一版」。
+
+        Args:
+            expected_revision: 调用方读到的版本号（``None`` = 不做版本比对）。
+            reason: 可选说明（落进 ``grant`` 事件，与作用域摘要拼在一起）。
 
         Raises:
             OwnershipError: ``agent_not_bound``（没有 active 绑定）/ ``not_owner`` /
                 ``invalid_actor_kind`` / ``unknown_scope`` / ``scope_not_grantable`` /
-                ``revision_conflict``（读到的那一版在写之前被别的事务改掉了；
-                整笔回滚 —— 授权表与事件都不写，重读后重试即可）。
+                ``acting_as_mismatch`` /
+                ``revision_conflict``（``expected_revision`` 与现状不符，或读到的那一版
+                在写之前被别的事务改掉了；整笔回滚 —— 授权表与事件都不写，重读后重试即可）。
 
-        不校验「owner 自己在项目里有没有这个权限」—— 授权是天花板，项目 ACL 在
-        运行时判定（``flow/authz``）。
+        不校验「owner 自己在项目里有没有这个权限」—— 那是设置期的天花板检查
+        （``flow/grant_ceiling``，由接口层 / CLI 在**调用本方法之前**做）与运行时的
+        项目 ACL（``flow/authz``）。本层只管身份账本，不读 flow.db。
         """
         agent = _uid(agent_uid, "agent_uid")
         actor = _uid(actor_uid, "actor_uid")
@@ -1286,13 +1336,32 @@ class OwnershipStore:
             raise OwnershipError(
                 CODE_INVALID_ACTOR_KIND, f"actor_kind 必须是 {'/'.join(ACTOR_KINDS)}"
             )
+        expected = _expected_revision(expected_revision)
         normalized = normalize_grants(grants)
+        note = _reason(reason)
 
         with self.store.transaction() as conn:
             current = _ownership_row(conn, agent)
             if current is None or current.status != "active":
                 raise OwnershipError(CODE_AGENT_NOT_BOUND, f"智能体 {agent} 没有 active 归属绑定")
             self._require_owner_or_admin(current, actor, kind, action="修改授权")
+            # 丢失更新防护先于幂等判定：调用方说「我认为版本是 N」，而现状已是 N+1，
+            # 哪怕授权集合碰巧相同，它的前提也已经不成立（它读到的世界过期了）。
+            if expected is not None and expected != int(current.revision):
+                raise OwnershipError(
+                    CODE_REVISION_CONFLICT,
+                    f"expected_revision={expected} 与当前 revision={current.revision} 不一致"
+                    f"（agent={agent}）：本次未写任何事件、未改 revision",
+                )
+            existing = _grant_pairs(conn, agent)
+            if existing == normalized:
+                logger.info(
+                    "[ownership] 授权未变（幂等）agent=%s revision=%s grants=%d",
+                    agent,
+                    current.revision,
+                    len(normalized),
+                )
+                return current
             now = _now()
             revision = int(current.revision) + 1
             # 🔴 顺序：**先** CAS 命中原行，**再**换授权行。反过来就会在「命中 0 行」
@@ -1307,6 +1376,9 @@ class OwnershipStore:
                 cursor, agent_uid=agent, revision=current.revision, action="修改授权"
             )
             _replace_grants(conn, agent, normalized, granted_by=actor, now=now)
+            event_reason = _scope_summary(normalized)
+            if note:
+                event_reason = f"{event_reason} | {note}"
             _event(
                 conn,
                 agent_uid=agent,
@@ -1315,7 +1387,7 @@ class OwnershipStore:
                 actor_uid=actor,
                 actor_kind=kind,
                 revision=revision,
-                reason=_scope_summary(normalized),
+                reason=event_reason,
             )
             updated = _ownership_row(conn, agent)
         logger.info(
