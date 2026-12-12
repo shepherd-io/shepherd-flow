@@ -95,13 +95,21 @@ def get_profile_config_path(profile_id: str) -> str:
 
 
 def get_projects_dir() -> str:
-    """项目目录根 · Projects root (default $SHEPHERD_HOME/projects).
+    """项目目录根 · Projects root (default ``$SHEPHERD_HOME/projects``).
+
+    覆盖 · Override: ``SHEPHERD_PROJECTS_DIR``。
 
     一个项目一处：``projects/<project_id>/project.yaml``（父仓库跟踪）+
     ``projects/<project_id>/knowledge/``（独立 git 仓库，见 ``knowledge/scaffold.py``）。
     项目不归任何实例所有，所以与 ``profiles/`` 同级、各占一个目录。
+
+    环境变量覆盖与 :func:`get_profiles_dir` 同款（``SHEPHERD_PROFILES_DIR`` 的先例）：
+    部署要把项目树挪到别的卷、测试要把项目家摘到临时目录时，**不必**搬整个
+    ``SHEPHERD_HOME``（那会把真 profile 配置一起搬走）。
     """
-    return os.path.join(get_shepherd_home(), "projects")
+    return os.path.expanduser(
+        os.environ.get("SHEPHERD_PROJECTS_DIR", os.path.join(get_shepherd_home(), "projects"))
+    )
 
 
 def get_instance_agents_path() -> str:

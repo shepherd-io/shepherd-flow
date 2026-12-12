@@ -323,6 +323,7 @@ L4 是**部署期的显式意图声明**（临时调试、容器编排），因�
 | `SHEPHERD_RUNTIME_DB_PATH` | 运行时库路径 |
 | `SHEPHERD_FLOW_DB_PATH` | 流程库路径 |
 | `SHEPHERD_WORKSPACE` | 默认工作区根（**空值 = 未设置**，按 `$SHEPHERD_HOME/workspaces/<profile>` 推导） |
+| `SHEPHERD_PROJECTS_DIR` | 项目家根（默认 `$SHEPHERD_HOME/projects`；**只挪项目树、不搬 profile**） |
 | `SHEPHERD_TERMINAL_TIMEOUT` | `terminal` 前台时间预算（默认 **180s**，对齐 Hermes） |
 | `SHEPHERD_TERMINAL_MAX_TIMEOUT` | `terminal` 前台上限（默认 **600s**；超上限**直接拒绝**，请改后台跑） |
 | `SHEPHERD_PROC_MAX_CONCURRENT` | 并发后台进程数上限（默认 **8**；防泄漏，超限拒绝并列出在跑的句柄） |
@@ -355,6 +356,15 @@ L4 是**部署期的显式意图声明**（临时调试、容器编排），因�
 
 三份文件都**只是路径**：解析函数不建目录、不建文件。加载顺序、更新语义与大小上限
 见 [团队规范 AGENTS.md](agents-md.md)。
+
+**项目家（`projects/<id>/`）** 的元数据清单同样只经本模块出土：
+
+- `flow.projects.get_project_home(<project_id>)` → `$SHEPHERD_HOME/projects/<id>`（只给路径，不建）
+- `flow.projects.get_project_manifest_path(<project_id>)` → `$SHEPHERD_HOME/projects/<id>/project.yaml`
+
+`project.yaml` 是 **DB 事实的生成物**：只在「首次使用」（第一次挂工程路径或第一次建
+issue）时落盘，内容不一致才原子重写；落盘失败只记 warning、不回滚业务。它不反向
+回流数据库，也不负责建 `knowledge/`。详见 [项目家](project-home.md)。
 
 > ⚠️ **半迁移是静默的**：只要有**一个**库仍自己拼 `~/.shepherd/...`，改 `SHEPHERD_HOME`
 > 之后进程照跑、数据却分了家 —— 没有任何一处会报错，只是"数据看起来不见了"。
