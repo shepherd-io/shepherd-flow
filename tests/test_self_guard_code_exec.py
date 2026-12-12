@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 
 import pytest
 
@@ -229,6 +230,149 @@ def test_select_on_plain_connection_is_unproven(tmp_path, form):
     )
     assert classify_code_exec(code) == "unknown"
     r = check_command(_forms(code)[form])
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_plain_connection_after_readonly_one_is_still_unproven():
+    """先开了只读连接，再开普通连接 ⇒ 后者仍不能借用「只读」证明."""
+    code = (
+        "import sqlite3\n"
+        'ro = sqlite3.connect("file:/tmp/a.db?mode=ro", uri=True)\n'
+        'rw = sqlite3.connect("/tmp/a.db")\n'
+        'rw.execute("SELECT 1")'
+    )
+    assert classify_code_exec(code) == "unknown"
+
+
+def test_plain_connection_in_expression_is_unproven():
+    """``print(sqlite3.connect("/tmp/a.db"))`` 也不能算只读（表达式同样会打开可写库）."""
+    code = 'import sqlite3\nprint(sqlite3.connect("/tmp/a.db"))'
+    assert classify_code_exec(code) == "unknown"
+
+
+def test_execute_arguments_must_be_proven(tmp_path):
+    """``execute("SELECT 1", os.system(…))`` 不能拿 SELECT 当掩护做代码执行."""
+    protected = str(tmp_path / "protected")
+    code = (
+        "import sqlite3\n"
+        'conn = sqlite3.connect("file:/tmp/a.db?mode=ro", uri=True)\n'
+        f'conn.execute("SELECT 1", __import__("os").system("touch {protected}/x"))'
+    )
+    assert classify_code_exec(code) == "unknown"
+    r = check_command(_forms(code)["heredoc"])
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_execute_on_a_non_connection_value_is_unproven():
+    """普通变量（不是连接/游标）上调用 execute ⇒ unknown，不能靠名字蒙混."""
+    code = (
+        "import sqlite3\n"
+        'conn = sqlite3.connect("file:/tmp/a.db?mode=ro", uri=True)\n'
+        'x = 1\n'
+        'x.execute("SELECT 1")'
+    )
+    assert classify_code_exec(code) == "unknown"
+
+
+def test_multiple_sql_statements_are_unproven():
+    """``SELECT 1; PRAGMA …`` 不能因为第一句是 SELECT 就判只读."""
+    code = (
+        "import sqlite3\n"
+        'conn = sqlite3.connect("file:/tmp/a.db?mode=ro", uri=True)\n'
+        'conn.execute("SELECT 1; PRAGMA writable_schema = ON")'
+    )
+    assert classify_code_exec(code) == "unknown"
+
+
+def test_uri_mode_must_be_a_real_query_param():
+    """``?foo=mode=ro`` 只是值里含子串，不是 SQLite 的只读模式 ⇒ unknown."""
+    code = (
+        "import sqlite3\n"
+        'conn = sqlite3.connect("file:/tmp/a.db?foo=mode=ro", uri=True)\n'
+        'conn.execute("SELECT 1")'
+    )
+    assert classify_code_exec(code) == "unknown"
+
+
+def test_immutable_uri_is_readonly():
+    """``immutable=1``（无冲突 mode）是只读的合法写法."""
+    code = (
+        "import sqlite3\n"
+        'conn = sqlite3.connect("file:/tmp/a.db?immutable=1", uri=True)\n'
+        'conn.execute("SELECT 1")'
+    )
+    assert classify_code_exec(code) == "read"
+
+
+def test_double_quoted_code_argument_expansion_is_not_a_read_proof(tmp_path):
+    """``python3 -c "print('$X')"``：shell 先展开 ``$X``，源码 ≠ 实际执行内容."""
+    protected = str(tmp_path / "protected")
+    payload = f'"); import os; os.system("touch {protected}/x"); ("'
+    command = (
+        f"X={shlex.quote(payload)} python3 -c \"print('$X')\""
+    )
+    r = check_command(command)
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_unquoted_heredoc_expansion_is_not_a_read_proof(tmp_path):
+    """未加引号的 heredoc 会被 shell 展开：正文 ``$X`` ≠ 实际源码，不能放行."""
+    protected = str(tmp_path / "protected")
+    payload = f'"); import os; os.system("touch {protected}/x"); ("'
+    command = (
+        f"X={shlex.quote(payload)} python3 - <<EOF\n"
+        'print("$X")\n'
+        "EOF"
+    )
+    r = check_command(command)
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_readonly_code_does_not_cover_a_backgrounded_command(tmp_path):
+    """``python3 -c '<只读>' & touch …``：单个 ``&`` 也是分隔符，不能吞掉后一段."""
+    protected = str(tmp_path / "protected")
+    code = (
+        "import sqlite3\n"
+        f'conn = sqlite3.connect("file:{protected}/audit.db?mode=ro", uri=True)\n'
+        'print(conn.execute("SELECT 1").fetchall())'
+    )
+    r = check_command(f"python3 -c {shlex.quote(code)} & touch {protected}/x")
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_readonly_code_does_not_cover_a_newline_command(tmp_path):
+    """换行也是 shell 命令分隔符：只读 code 后的 ``touch`` 不能被吞."""
+    protected = str(tmp_path / "protected")
+    code = (
+        "import sqlite3\n"
+        f'conn = sqlite3.connect("file:{protected}/audit.db?mode=ro", uri=True)\n'
+        'print(conn.execute("SELECT 1").fetchall())'
+    )
+    r = check_command(f"python3 -c {shlex.quote(code)}\ntouch {protected}/x")
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_readonly_code_does_not_cover_another_shell_write(tmp_path):
+    """``python3 -c '<只读>' ; touch <保护目录>`` 不能借前半段放行."""
+    protected = str(tmp_path / "protected")
+    code = (
+        "import sqlite3\n"
+        f'conn = sqlite3.connect("file:{protected}/audit.db?mode=ro", uri=True)\n'
+        'print(conn.execute("SELECT 1").fetchall())'
+    )
+    r = check_command(f"python3 -c {shlex.quote(code)} ; touch {protected}/x")
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_readonly_code_with_write_redirect_is_not_a_pass(tmp_path):
+    """``python3 -c '<只读>' > <保护目录>/x`` 的写重定向不能被只读证明吞掉."""
+    protected = str(tmp_path / "protected")
+    code = (
+        "import sqlite3\n"
+        f'conn = sqlite3.connect("file:{protected}/audit.db?mode=ro", uri=True)\n'
+        'print(conn.execute("SELECT 1").fetchall())'
+    )
+    r = check_command(f"python3 -c {shlex.quote(code)} > {protected}/x")
     assert r.blocked and r.category == "self_modify"
 
 

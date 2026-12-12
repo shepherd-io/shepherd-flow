@@ -223,8 +223,27 @@ token + heredoc 解析（不为每种写法各写一条正则），因此同一�
   `pathlib` / `socket` / `globals` / `locals` / `getattr` 动态调用 ⇒ 一律 `unknown`
   （即使 SQL 看着只读）
 - 只读 SQL 必须**绑定**只读连接：`conn.execute("SELECT …")` 但连接不是只读 URI ⇒ `unknown`
+- `execute` 的**参数**也要过同一白名单：`execute("SELECT 1", os.system(…))` 会用
+  SELECT 掩护一次代码执行 ⇒ `unknown`；常量参数（`(1,)` / `{"a": 1}`）不受影响
+- 只读 URI 的 `mode=ro` / `immutable=1` 必须是**查询参数本身的取值**，
+  `?foo=mode=ro` 只是值里含子串，不算只读；重复 / 冲突参数 ⇒ `unknown`
 
-**③ 接线**（`_is_self_modify_command`）：
+**③ 整条命令的边界**（`_code_exec_single_unit`）：只读证明只覆盖**这段源码**，不能
+给同一条 shell 命令里的其他段借通行证。满足以下全部才允许走 `read`：
+
+- 整条命令只有一个解释器调用段（`-c` / heredoc / `-`），可带一个紧邻的
+  `echo` / `printf` 字面量生产者（`echo … | python3 -`）；
+- 没有其他段：`python3 -c '<只读>' ; rm -rf <保护目录>`、换行后的 `touch`、
+  `| tee` 等一律不满足；
+- 没有**未加引号**的写重定向（`>` / `>>`）；
+- 解释器参数里的 `$` / 反引号必须位于**单引号**内（否则 shell 先展开，
+  源码 ≠ 实际执行内容）；
+- heredoc 必须是**加引号的定界符**（`<<'PY'`）——未加引号的 heredoc 会做
+  参数展开与转义处理，一律不用于只读证明
+
+不满足 ⇒ 回落到旧的文本兜底（命中保护范围就拦），**不是**放行。
+
+**④ 接线**（`_is_self_modify_command`）：
 
 - `read` ＋ 命令文本命中**保护范围**（保护文件优先，其次保护目录）⇒
   `_code_exec_read_pass_result`：`decision="allow"` ＋ `category="self_modify"`
@@ -236,8 +255,9 @@ token + heredoc 解析（不为每种写法各写一条正则），因此同一�
 - `write` / `unknown` ⇒ **逐字沿用**旧判据（文本兜底 ＋ 身份判据），不放宽：
   字符串命中保护范围就拦，未命中就 `None`
 
-**不变式**（机检见 §九）：形态同源同判；只读证明成立才放行；`exec/eval` 永不因
-「看起来只读」放行；普通连接上的 `SELECT` 保持拦截；未命中保护范围的只读零留痕。
+**不变式**（机检见 §九）：形态同源同判；只读证明只对**单条**代码执行命令成立；
+`exec/eval` 永不因「看起来只读」放行；普通连接上的 `SELECT` 保持拦截；
+未命中保护范围的只读零留痕。
 
 ---
 

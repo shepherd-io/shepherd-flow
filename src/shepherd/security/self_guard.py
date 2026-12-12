@@ -199,6 +199,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import parse_qs, urlsplit
 
 from ..paths import (
     get_data_dir,
@@ -1741,7 +1742,7 @@ def _strip_quotes(text: str) -> str:
 
 
 def _split_segments(command: str) -> list[str]:
-    """引号感知的命令段切分 · Quote-aware split on && || ; |（cd 跨段持续生效）。"""
+    """引号感知的命令段切分 · Quote-aware split on ``&&`` / ``||`` / ``;`` / ``|`` / newline（cd 跨段持续生效）。"""
     segs: list[str] = []
     buf: list[str] = []
     quote: Optional[str] = None
@@ -1760,7 +1761,11 @@ def _split_segments(command: str) -> list[str]:
         elif command.startswith(("&&", "||"), i):
             segs.append("".join(buf).strip())
             buf, i = [], i + 2
-        elif ch in ";|":
+        elif ch in ";|\n":
+            segs.append("".join(buf).strip())
+            buf, i = [], i + 1
+        elif ch == "&":
+            # 单个 ``&`` 也是命令分隔符（``cmd & other``）；``&&`` 已在上面处理
             segs.append("".join(buf).strip())
             buf, i = [], i + 1
         else:
@@ -2131,17 +2136,19 @@ def _interp_invocation(tokens: list[str]) -> Optional[tuple[str, str]]:
     return "stdin", ""
 
 
-def _split_heredoc_units(command: str) -> list[tuple[str, Optional[str]]]:
-    """把命令切成 ``(头文本, heredoc 正文)`` —— 正文从命令流里**摘出来**.
+def _split_heredoc_units(command: str) -> list[tuple[str, Optional[str], bool]]:
+    """把命令切成 ``(头文本, heredoc 正文, shell 是否会展开正文)``.
 
     heredoc 的正文不是命令文本的一部分（它是 stdin），所以先摘掉再分词，
     否则正文里的 SQL / Python 会被当成 shell 命令解析。
 
+    第三项：``<<EOF``（未加引号）时 shell 会展开正文里的 ``$`` / 反引号，
+    正文文本 ≠ 实际执行的源码 —— 这样的 heredoc 不能作为只读证明的输入。
     支持 ``<<'PY'``（单/双引号）· ``<<-PY``（正文允许前导 tab）· ``<<PY``。
     未闭合的 heredoc ⇒ 正文取到命令末尾（内容照样交给分类器，不吞证据）。
     """
     lines = command.split("\n")
-    units: list[tuple[str, Optional[str]]] = []
+    units: list[tuple[str, Optional[str], bool]] = []
     buf: list[str] = []
     i = 0
     while i < len(lines):
@@ -2154,6 +2161,7 @@ def _split_heredoc_units(command: str) -> list[tuple[str, Optional[str]]]:
         buf.append(line[: m.start()])                 # 头行只留 marker 之前的部分
         strip_tabs = line[m.start(): m.start() + 3] == "<<-"
         delim = m.group("delim")
+        expanded = m.group("q") == ""                 # 未加引号 ⇒ shell 会展开
         body: list[str] = []
         j = i + 1
         while j < len(lines):
@@ -2162,11 +2170,11 @@ def _split_heredoc_units(command: str) -> list[tuple[str, Optional[str]]]:
                 break
             body.append(cand)
             j += 1
-        units.append(("\n".join(buf), "\n".join(body)))
+        units.append(("\n".join(buf), "\n".join(body), expanded))
         buf = []
         i = j + 1
     if "\n".join(buf).strip():
-        units.append(("\n".join(buf), None))
+        units.append(("\n".join(buf), None, False))
     return units
 
 
@@ -2198,6 +2206,89 @@ def _literal_stdin_source(seg: str) -> str:
     return ""
 
 
+def _has_shell_write_redirect(seg: str) -> bool:
+    """段内是否有**未加引号**的写重定向（``>`` / ``>>``）· Unquoted write redirect."""
+    quote: Optional[str] = None
+    i, n = 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == ">":
+            return True
+        i += 1
+    return False
+
+
+def _has_shell_expansion(seg: str) -> bool:
+    """段内是否有会被 shell 展开的 ``$`` / 反引号（单引号内不算）."""
+    quote: Optional[str] = None
+    i, n = 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+        elif quote == '"':
+            if ch == '"':
+                quote = None
+            elif ch in ("$", "`"):
+                return True
+        elif ch in "'\"":
+            quote = ch
+        elif ch in ("$", "`"):
+            return True
+        i += 1
+    return False
+
+
+def _code_exec_single_unit(command: str) -> bool:
+    """整条命令是否只有「一次代码执行 + 可选的 stdin 字面量生产者」.
+
+    只读放行必须作用在**整条命令**上：``python3 -c '<只读>' ; rm -rf <保护目录>``
+    里，源码本身是只读的，但 shell 后半段是写 —— 不能因为前半段能证明就放行。
+    因此只允许：
+    - 一个解释器调用段（``-c`` / heredoc / ``-``）；
+    - 它前面最多一个 ``echo`` / ``printf`` 字面量生产者（``echo … | python3 -``）。
+
+    其他任何段（``rm`` / ``touch`` / ``tee`` / ``cd`` …）或写重定向 ⇒ 不满足，
+    调用方回落到旧的文本兜底（命中保护范围就拦）。
+    """
+    for head, body, expanded in _split_heredoc_units(command):
+        segs = _split_segments(head)
+        exec_count = 0
+        for pos, seg in enumerate(segs):
+            if _has_shell_write_redirect(seg):
+                return False
+            if re.search(r"(?:^|\s)nohup\s", seg):
+                # ``nohup`` 默认会把 stdout 写进 nohup.out —— 只读代码也可能落一个文件
+                return False
+            toks = _unit_tokens(seg)
+            if toks is None:
+                return False
+            if _interp_invocation(toks) is not None:
+                if _has_shell_expansion(seg):
+                    # ``python3 -c "print('$X')"``：双引号/裸参数里的 $ 会被
+                    # shell 先展开，源码 ≠ 实际执行内容 ⇒ 不能证明只读
+                    return False
+                exec_count += 1
+                continue
+            # 允许管道上游的纯字面量生产者（且必须紧邻解释器段）
+            if pos + 1 < len(segs) and _literal_stdin_source(seg):
+                continue
+            return False
+        if exec_count != 1:
+            return False
+        if body is not None and expanded:
+            # 未加引号的 heredoc 会被 shell 展开（含转义处理）：正文 ≠ 实际源码，
+            # 一律不用于只读证明；需要放行请用 ``<<'PY'``。
+            return False
+    return True
+
+
 def _extract_code_exec_source(command: str) -> tuple[str, str]:
     """统一取源：命令 → ``(源码, 形态)`` · Extract inline source and its form.
 
@@ -2216,7 +2307,7 @@ def _extract_code_exec_source(command: str) -> tuple[str, str]:
     if not command or not command.strip():
         return "", ""
     found: list[tuple[str, str]] = []                 # (form, source)
-    for head, body in _split_heredoc_units(command):
+    for head, body, _expanded in _split_heredoc_units(command):
         segs = _split_segments(head)
         for pos, seg in enumerate(segs):
             toks = _unit_tokens(seg)
@@ -2340,6 +2431,9 @@ def _classify_sql(sql: str) -> tuple[str, str]:
     words = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", stripped)
     if not words:
         return "unknown", ""
+    # 多语句：``execute`` 只接受单条 SQL；出现第二条 ⇒ 证不出来（不靠运行时报错兜底）
+    if ";" in stripped.rstrip().rstrip(";"):
+        return "unknown", ""
     first = words[0].lower()
     if first == "pragma":
         m = _RE_PRAGMA_NAME.search(stripped)
@@ -2425,7 +2519,19 @@ def _ce_connect_readonly(call: ast.Call) -> bool:
     dsn = target.value
     if not dsn.startswith("file:"):
         return False
-    return "mode=ro" in dsn or "immutable=1" in dsn
+    # 只认 URI 查询参数里的**精确**取值：``?foo=mode=ro`` 不是只读模式，
+    # 只是值里恰好含有这个子串。重复参数 / 冲突参数一律证不出来。
+    try:
+        query = parse_qs(urlsplit(dsn).query, keep_blank_values=True)
+    except ValueError:
+        return False
+    modes = query.get("mode", [])
+    immutable = query.get("immutable", [])
+    if modes == ["ro"]:
+        return True
+    if not modes and immutable == ["1"]:
+        return True
+    return False
 
 
 def _ce_root_name(node: ast.expr) -> str:
@@ -2476,22 +2582,39 @@ def _ce_call_ok(node: ast.Call, state: _CodeExecState) -> bool:
         return False
     receiver = node.func.value
     if attr == "connect":
-        # 只认 ``sqlite3.connect``（只读性在 _ce_assign_ok / _ce_connect_readonly 校验）
-        return isinstance(receiver, ast.Name) and receiver.id == "sqlite3"
+        # 只认 ``sqlite3.connect``，而且**必须是只读 URI** —— 普通 connect
+        # 在表达式里（如 ``print(sqlite3.connect(...))``）同样可能打开可写库，
+        # 不能因为没赋值就跳过只读校验。
+        return (
+            isinstance(receiver, ast.Name)
+            and receiver.id == "sqlite3"
+            and _ce_connect_readonly(node)
+        )
     root = _ce_root_name(receiver)
     if not root or root not in state.kinds:
         return False
+    kind = state.kinds[root]
     if any(kw.arg is None for kw in node.keywords):
         return False
     if isinstance(receiver, ast.Call) and not _ce_call_ok(receiver, state):
         return False                          # 链上每一环都要过白名单
+    if attr == "cursor":
+        return kind == "conn" and not node.keywords and not node.args
     if attr == "execute":
         if not state.readonly_connect:
             return False                      # 只读 SQL **必须**绑定只读连接
+        if kind not in ("conn", "cursor"):
+            return False                      # 不是连接/游标（如普通变量）⇒ 证不出来
         if not node.args or not isinstance(node.args[0], ast.Constant):
             return False                      # 只允许**常量** SQL
         sql = node.args[0].value
         if not isinstance(sql, str):
+            return False
+        # 参数化查询的参数也必须过白名单：否则 ``execute("SELECT 1",
+        # os.system("…"))`` 会用「SQL 是 SELECT」掩护一次代码执行。
+        if not all(_ce_value_ok(a, state) for a in node.args[1:]):
+            return False
+        if not all(_ce_value_ok(kw.value, state) for kw in node.keywords):
             return False
         verdict, label = _classify_sql(sql)
         state.verbs.append(label)
@@ -2499,6 +2622,12 @@ def _ce_call_ok(node: ast.Call, state: _CodeExecState) -> bool:
             state.write_hits.append(label)     # 结论记 write（不是 unknown）
             return False
         return verdict == "read"
+    if attr in ("fetchone", "fetchall", "fetchmany"):
+        if kind not in ("conn", "cursor"):
+            return False
+        return not node.keywords and all(_ce_value_ok(a, state) for a in node.args)
+    if attr == "close":
+        return kind in ("conn", "cursor") and not node.args and not node.keywords
     return not node.keywords and all(_ce_value_ok(a, state) for a in node.args)
 
 
@@ -2515,6 +2644,13 @@ def _ce_assign_ok(st: ast.Assign, state: _CodeExecState) -> bool:
     if isinstance(value, ast.Call):
         func = value.func
         if isinstance(func, ast.Attribute) and func.attr == "cursor":
+            if _ce_call_ok(value, state):
+                state.kinds[name] = "cursor"
+                return True
+            return False
+        if isinstance(func, ast.Attribute) and func.attr == "execute":
+            # ``rows = conn.execute("SELECT …")``：execute 本身已过白名单（含只读
+            # SQL 校验），结果绑定为游标，后续 ``rows.fetchall()`` 才可继续证明。
             if _ce_call_ok(value, state):
                 state.kinds[name] = "cursor"
                 return True
@@ -2754,10 +2890,15 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
     if is_code_exec:
         verdict, basis = _classify_code_exec_detail(code_source) if code_source else ("unknown", "")
         if verdict == "read":
-            evidence = _code_exec_read_hit(command, basis, code_form)
-            if evidence is not None:
-                return _code_exec_read_pass_result(evidence)
-            return None
+            # 只读证明只覆盖**这段源码**；整条命令里若还有别的 shell 段或写重定向，
+            # 不能拿它给整条命令放行（否则 `python3 -c '<只读>' ; rm -rf <保护目录>`
+            # 会从前半段借到通行证）。
+            if _code_exec_single_unit(command):
+                evidence = _code_exec_read_hit(command, basis, code_form)
+                if evidence is not None:
+                    return _code_exec_read_pass_result(evidence)
+                return None
+            # 非单一单元 ⇒ 回落到下面的文本兜底（命中保护范围就拦）
         for d in SelfIdentity.protected_dirs():
             if d in command:
                 return _self_modify_result(
