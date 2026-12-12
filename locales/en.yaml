@@ -668,3 +668,10 @@ knowledge:
   # not a reason to fall back to some default agent.
   no_curator_notice: "This project has no knowledge-base curator assigned, so candidate knowledge is piling up in the inbox ({pending} pending). Assign a curator, or set the curator agent in the config."
 
+
+# ── SelfGuard (security/self_guard.py · v4.0 code-exec read-only proof) ──────
+# A read-only proof (read-only connection + SELECT / read-only PRAGMA) passes with
+# an audit trail. The text carries only the EVIDENCE plus a <=120-char command
+# summary; the full source never goes into the card (details stay in self_guard_events).
+security:
+  code_exec_read_pass: "read-only query allowed: form {form}; basis {basis}; command summary {summary}"

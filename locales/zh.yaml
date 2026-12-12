@@ -661,3 +661,9 @@ knowledge:
   # 没有整理者时的每日告警：只进不出是**可见的失败**，不是兜底的理由。
   no_curator_notice: "该项目还没有指定知识库整理者：候选知识只进不出，已积压 {pending} 条。请指派整理者，或在配置里指定整理者智能体。"
 
+
+# ── 自我防护 · SelfGuard（security/self_guard.py · v4.0 code-exec 只读证明）─────
+# 只读证明成立（只读连接 + SELECT / 只读 PRAGMA）⇒ 放行并留痕。文案只写**依据**
+# 与命令摘要（≤120 字符），不把整段源码写进卡片；明细由 self_guard_events 回溯。
+security:
+  code_exec_read_pass: "只读查询已放行：形态 {form}；依据 {basis}；命令摘要 {summary}"
