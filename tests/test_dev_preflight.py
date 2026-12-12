@@ -7,6 +7,7 @@ public issue references for `feat`, and the staged redline scan.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -137,3 +138,34 @@ def test_push_with_empty_range_is_not_a_pass(checkout: Path) -> None:
     head = _git(checkout, "rev-parse", "HEAD").stdout.strip()
     result = _preflight(checkout, "push", "--base", head)
     assert result.returncode == 2
+
+
+def test_linked_worktree_inherits_the_private_lexicon(checkout: Path) -> None:
+    """A worktree lacks gitignored files; preflight must find the main one."""
+    scripts = checkout / "scripts"
+    scripts.mkdir()
+    for name in ("dev-preflight.sh", "prepush-redline-check.sh"):
+        shutil.copy(REPO_ROOT / "scripts" / name, scripts / name)
+    _git(checkout, "add", "scripts")
+    _git(checkout, "commit", "-qm", "chore: add the gate scripts")
+    # The lexicon is local-only and gitignored: main checkout has it, the
+    # linked worktree does not.
+    (scripts / "redline-private.patterns").write_text("internal-name\n", encoding="utf-8")
+
+    worktree = checkout.parent / "linked-wt"
+    _git(checkout, "worktree", "add", "-q", str(worktree), "-b", "linked")
+
+    result = subprocess.run(
+        [
+            "bash",
+            str(worktree / "scripts" / "dev-preflight.sh"),
+            "start",
+            "--root",
+            str(worktree),
+        ],
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "inherited from" in result.stdout
+    assert "private redline layer: configured" in result.stdout
