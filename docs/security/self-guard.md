@@ -58,7 +58,7 @@
 - `cp` / `install` 的**目标侧**
 - 就地编辑类命令（`sed -i`、`perl -p/-i`）
 - `dd of=`
-- 脚本内联执行（`python3 -c` 等）
+- 脚本内联执行（`python3 -c` / heredoc / 管道字面量 —— 形态与判定见 §4.5）
 
 **为什么**：前缀匹配会同时产生两类错误——误伤只读操作（`cat` 无重定向、`grep`）与漏判真写操作（各种别名写法）。判定真实目标是唯一可靠的方式。
 
@@ -182,6 +182,62 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
   （本地写白名单）/ `_git_push_gate`（推送）/ `_git_destructive_hit`（销毁档）
 
 机检：`python3 -m pytest tests/test_git_commit_exemption.py tests/test_developer_mode_exemption.py -q`
+
+### 4.5 code-exec 只读证明（v4.0）
+
+**问题**：代码执行（`python3 -c` / `python3 -m` / `perl -e`）的路径可以由代码任意拼装，
+所以早期判据对这类命令**只看字符串** —— 命中 `python3 -c` 之后，拿命令全文去找保护路径，
+不看这段代码到底做什么。两个后果：
+
+- **形态漏判**：`python3 - <<'PY' … PY`（heredoc）与 `echo … | python3 -`（管道字面量）
+  一种都不识别 ⇒ **同一段代码换个写法就绕过**；
+- **反向误伤**：纯只读查询（`SELECT` / `PRAGMA quick_check`）被当作「可能的写」，
+  一律按身份判据拦 ⇒ 与「读永远放行」冲突（§2 设计原则）。
+
+**处置**：把代码执行的判定从「看字符串」改成「**取源 + 分类**」，只对**可完整证明只读**
+的源码放行，证明不了一律维持现状（fail-closed）。
+
+**① 取源**（`_extract_code_exec_source`）：返回 `(source, form)`。形态识别复用**同一套**
+token + heredoc 解析（不为每种写法各写一条正则），因此同一段源码的三种写法必然同源同判：
+
+- `form` 为空 ⇒ **不是**代码执行（`pgrep -af python` 这类把解释器当参数的形态不算）；
+- `form` 非空而 `source` 为空 ⇒ 确认是代码执行但**拿不到源码** ⇒ 按 `unknown` 处理
+  （`-m` / `- < file` / 脚本文件 / 管道里是变量 / 引号解析失败）；**绝不读文件内容
+  再执行** —— 那只是把绕过挪了个位置。
+
+**② 分类**（`classify_code_exec` → `read` / `write` / `unknown`）：`read` 需要**全部**满足：
+
+- `ast.parse` 成功，且语句只用白名单：`import sqlite3`、赋值（字面量 / 只读连接 /
+  连接方法链）、调用表达式（`execute` / `fetchone` / `fetchall` / `print` 链）。
+  循环 / 条件 / `try` / 函数 / 类 / `lambda` / `with` ⇒ `unknown`
+- 数据库连接**必须是只读**：`sqlite3.connect("file:…?mode=ro", uri=True)` 或
+  `immutable=1`；普通 `connect("path")` ⇒ `unknown`（可能是写）
+- SQL 必须是**常量**且只读：`SELECT` / `EXPLAIN` / 只读 `PRAGMA`（`quick_check` /
+  `integrity_check` / `foreign_key_check` / `table_info` / `index_list` / `user_version` …）。
+  出现 `INSERT/UPDATE/DELETE/DROP/ALTER/CREATE/REPLACE/ATTACH/DETACH/VACUUM/REINDEX`
+  或写型 `PRAGMA`（含 `PRAGMA x = y` 赋值形态）⇒ `write`
+- 变量拼 SQL / f-string / `+` 拼接 / `%` 格式化 ⇒ `unknown`（只允许常量 SQL）；
+  SQL 词法检查前先剥离字符串字面量与注释，所以 `SELECT … WHERE note = 'DROP'`
+  **不算**写
+- `open` / `exec` / `eval` / `compile` / `__import__` / `os.*` / `subprocess` / `shutil` /
+  `pathlib` / `socket` / `globals` / `locals` / `getattr` 动态调用 ⇒ 一律 `unknown`
+  （即使 SQL 看着只读）
+- 只读 SQL 必须**绑定**只读连接：`conn.execute("SELECT …")` 但连接不是只读 URI ⇒ `unknown`
+
+**③ 接线**（`_is_self_modify_command`）：
+
+- `read` ＋ 命令文本命中**保护范围**（保护文件优先，其次保护目录）⇒
+  `_code_exec_read_pass_result`：`decision="allow"` ＋ `category="self_modify"`
+  ⇒ 由 `_record_admin_pass` 落一行 `self_guard_events`（**与 git 放行留痕同一口径**）。
+  reason 写「只读查询已放行 ＋ 形态 ＋ 依据（ro URI / SELECT / PRAGMA 名）＋
+  命令摘要」——摘要压到 **≤120 字符**并保留开头与结尾，**不把整段源码写进卡片**，
+  明细由 `self_guard_events` 回溯
+- `read` ＋ **未**命中保护范围 ⇒ `None`（普通只读命令不制造审计噪音）
+- `write` / `unknown` ⇒ **逐字沿用**旧判据（文本兜底 ＋ 身份判据），不放宽：
+  字符串命中保护范围就拦，未命中就 `None`
+
+**不变式**（机检见 §九）：形态同源同判；只读证明成立才放行；`exec/eval` 永不因
+「看起来只读」放行；普通连接上的 `SELECT` 保持拦截；未命中保护范围的只读零留痕。
 
 ---
 
@@ -308,6 +364,9 @@ python3 -m pytest tests/test_developer_mode_exemption.py -q
 # git 本地写判据（仓库归属分类 / 推送闸门 / 铁底线 / 销毁档不被绕过）
 python3 -m pytest tests/test_git_commit_exemption.py tests/test_git_destructive_gate.py -q
 
+# code-exec 只读证明（形态同源同判 / 只读证明才放行 / 普通连接与 exec 保持拦截 / 零噪音）
+python3 -m pytest tests/test_self_guard_code_exec.py -q
+
 # 框架内置 SOUL 铁底线
 python3 -m pytest tests/test_soul_readonly.py -q
 
@@ -348,3 +407,8 @@ python3 -m pytest tests/ -q
   `-C` / `cd` / 命令里出现的仓库路径推断）：命令里**不出现**框架仓库路径、只是 cwd 恰好在
   框架仓库的 git 写，会按「未命中保护范围」放行并留痕（`target_class=other`）——宁可少判
   也不误伤；判据更严的一侧（多保护目录同现、探针失败）一律保守回落
+- **code-exec 只读证明只覆盖可枚举的形态**（v4.0，§4.5）：证明面是「sqlite3 只读连接 ＋
+  常量只读 SQL」，其余一律 `unknown` ⇒ 保持拦截。因此 `pandas.read_sql` / `subprocess`
+  包装的查询、`bash -c 'python -c …'` 这类**嵌套一层**的形态仍走文本兜底（与 kill 闸门的
+  `bash -c 'kill …'` 是同一类残留）；`perl -e` 取到源码也必然是 `unknown`（分类器只认
+  Python AST）。代价是「读被拦」（多等一次审批），方向安全
