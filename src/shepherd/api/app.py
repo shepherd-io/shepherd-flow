@@ -36,6 +36,7 @@ from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import commands as flow_commands
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import pagination
+from shepherd.flow import grant_ceiling
 from shepherd.flow import subjects as flow_subjects
 
 SERVICE_NAME = "shepherd-api"
@@ -274,6 +275,15 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     # 🔴 HTTP **不开放 admin 撤销**：API 没有 admin 凭据种类，管理员撤销走 CLI
     # （``shepherd ownership revoke --admin``），不为一个端点凭空造一个身份种类。
     RouteSpec("DELETE", "/v1/agents/{agentUid}/ownership", "revoke_ownership"),
+    # #51 P5b · owner 自管授权：**完整替换**授权集合（PUT 语义）。完整六级 gate；
+    # 只有当前 owner 本人能调，且每个作用域都要过 owner 天花板（``flow/grant_ceiling``）。
+    # 请求体必需（``grants`` + ``expected_revision``）⇒ ``body_required=True``。
+    RouteSpec(
+        "PUT",
+        "/v1/agents/{agentUid}/ownership/grants",
+        "set_ownership_grants",
+        body_required=True,
+    ),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -1323,6 +1333,23 @@ class ApiApp:
             raise errors.invalid_argument("initial_grants_not_string_list", field="initial_grants")
         request_id = request.path_params.get("requestId", "")
         with ownership.OwnershipStore() as store:
+            if grants:
+                # 🔴 #51 P5b：``initial_grants`` 曾经是一条**绕过 owner 天花板**的路径
+                # （确认时想授什么就授什么）。现在越出默认基线的部分要先过同一套检查。
+                #
+                # 顺序：**先**按清单归一化（未知作用域 / 永不授予 / 维度不符 ⇒ 400，
+                # 与领域层同一套码），**再**判天花板（403 ``grant_exceeds_owner``）。
+                # 只在「请求确实是 pending 且调用方就是目标 owner」时提前判 —— 其余
+                # 情形（不存在 / 终态 / 过期 / 换个人）交给领域层，它们的判据更具体
+                # （404 / 409 / 410 / 403 not_target_owner），不该被一条 403 盖住。
+                _ownership_call(ownership.normalize_grants, grants)
+                row = _ownership_call(store.get_request, request_id)
+                if (
+                    row is not None
+                    and row.status == "pending"
+                    and row.target_owner_uid == who.uid
+                ):
+                    self._require_grant_ceiling(who.uid, row.agent_uid, grants)
             binding = _ownership_call(
                 store.confirm, request_id, who.uid, initial_grants=grants
             )
@@ -1449,6 +1476,107 @@ class ApiApp:
             binding = _ownership_call(store.revoke, agent_uid, who.uid, "human", reason=reason)
             grants = store.list_grants(agent_uid)
         return _json(200, _binding_payload(binding, grants))
+
+    # ── 写操作 · owner 自管授权（#51 P5b）──────────────────────────────────
+
+    def _set_ownership_grants(self, request: WriteRequest, who: auth.Authenticated) -> Response:
+        """``PUT /v1/agents/{agentUid}/ownership/grants`` —— 当前 owner 本人替换授权集合。
+
+        判据顺序（每一步都是**独立**的下一步，不合并成一个「无权」）：
+
+        1. ``kind != human`` ⇒ 403 ``forbidden`` / ``details.reason=kind_not_human``。
+           **本端点不开放管理员改授权**：凭据种类里没有 admin，管理员通道仍只有 CLI。
+        2. 请求体形状：白名单只认 ``grants`` / ``expected_revision`` / ``reason``；
+           ``grants`` 必填且是字符串数组（空数组合法 = 清空）；
+           ``expected_revision`` 必填且是整数，缺 / 错 ⇒ 400 ``expected_revision_required``。
+        3. 路径 agent 没有 active 绑定 ⇒ 404 ``agent_not_bound``（资源不存在）。
+        4. 绑定在、但不是本人在改 ⇒ 403 ``not_owner``。必须**先于**领域层调用：
+           ``set_grants`` 的幂等分支会原样返回现状，先调它等于让任何第三方从 200
+           里读出别人的授权集合。
+        5. ``expected_revision`` 与现状不符 ⇒ 409 ``revision_conflict``（丢失更新防护）。
+        6. 清单不成立（未知作用域 / 永不授予 / 维度不符）⇒ 400（领域码，``invalid_argument``）。
+        7. 某个作用域超出 owner 自己的项目角色 ⇒ 403 ``grant_exceeds_owner``（``details.scope``）。
+        8. 成功 200 + ``OwnershipBinding``（含新 ``grants`` 与 ``revision``）。
+
+        幂等：与现状逐条相同 ⇒ 200、``revision`` 不变、不写 ``grant`` 事件（PUT 语义）。
+        改动 ⇒ ``revision += 1`` + 一条 ``grant`` 事件，旧 revision 的凭据在下一次业务
+        请求即 ``authz_stale``（不需要逐一吊销 key）。
+        """
+        if who.kind != "human":
+            raise _forbidden("kind_not_human")
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _GRANTS_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        if "grants" not in body:
+            raise errors.invalid_argument("grants_required", field="grants")
+        grants = body.get("grants")
+        if not isinstance(grants, list) or not all(isinstance(item, str) for item in grants):
+            raise errors.invalid_argument("grants_not_string_list", field="grants")
+        expected = body.get("expected_revision")
+        if isinstance(expected, bool) or not isinstance(expected, int):
+            # 缺失与「不是整数」同一码：客户端要做的都是「补上/改对版本号再发」。
+            raise errors.expected_revision_required()
+        reason = body.get("reason", "")
+        if not isinstance(reason, str):
+            raise errors.invalid_argument("reason_not_string", field="reason")
+        agent_uid = request.path_params.get("agentUid", "")
+        with ownership.OwnershipStore() as store:
+            current = _ownership_call(store.get_binding, agent_uid)
+            if current is None or current.status != "active":
+                raise _agent_not_bound()
+            if current.owner_uid != who.uid:
+                raise errors.ApiError(
+                    code=errors.CODE_NOT_OWNER,
+                    http_status=403,
+                    details={"reason": "not_owner"},
+                )
+            if int(current.revision) != expected:
+                raise errors.ApiError(
+                    code=errors.CODE_REVISION_CONFLICT,
+                    http_status=409,
+                    details={"reason": errors.CODE_REVISION_CONFLICT},
+                )
+            # 形状先于天花板：未知作用域 / 永不授予是 400（改清单），不冒充 403（改角色）。
+            normalized = _ownership_call(ownership.normalize_grants, grants)
+            self._require_grant_ceiling(
+                current.owner_uid, agent_uid, [scope for scope, _acting in normalized]
+            )
+            # 领域层再做一次 CAS（``expected_revision`` + 事务内读到的 revision）：
+            # 上面几次读是「为了给出准确的状态码」，真正的原子性在这一次调用里。
+            binding = _ownership_call(
+                store.set_grants,
+                agent_uid,
+                who.uid,
+                grants,
+                actor_kind="human",
+                expected_revision=expected,
+                reason=reason,
+            )
+            rows = store.list_grants(agent_uid)
+        return _json(200, _binding_payload(binding, rows))
+
+    def _require_grant_ceiling(
+        self, owner_uid: str, agent_uid: str, scopes: list[str]
+    ) -> None:
+        """owner 天花板：任一作用域超出 owner 自己的项目角色 ⇒ 403 ``grant_exceeds_owner``。
+
+        共享项目在 ``project_members``（**flow.db**），绑定在 ``identity.db`` —— 两个库
+        本来就分开（设计 §二），所以这里开一条**只读**的 flow 连接（``mode=ro``，绝不
+        建库）。表不存在 / 读不到 ⇒ 没有共享项目 ⇒ 只允许 ``DEFAULT_SELF_GRANTS``。
+
+        🔴 这是**设置期**粗筛：真正的硬边界是运行时按 action 逐条判（``flow/subjects``
+        的第四级 + owner 角色）。这里放行的东西，运行时照样可能按目标项目拒掉。
+        """
+        conn, _readonly = db_access.connect_readonly(self.config.resolved_db_path())
+        try:
+            offending = grant_ceiling.first_scope_above_owner(
+                owner_uid, agent_uid, scopes, conn=conn
+            )
+        finally:
+            db_access.close_quietly(conn)
+        if offending:
+            raise errors.grant_exceeds_owner(offending)
 
     # ── 读操作 · owner 反查（#28 P2b）──────────────────────────────────────
 
@@ -2267,6 +2395,15 @@ _CONFIRM_BODY_FIELDS: frozenset[str] = frozenset({"initial_grants"})
 #: ``actor_uid`` / ``admin`` 之类「谁能撤」的字段出现即 400 —— 撤销权只来自凭据。
 _REVOKE_BODY_FIELDS: frozenset[str] = frozenset({"reason"})
 
+# ── #51 P5b · owner 自管授权（``PUT /v1/agents/{agentUid}/ownership/grants``）──────
+
+#: 授权替换端点的请求体白名单：``grants`` / ``expected_revision`` / ``reason``。
+#: 🔴 ``actor_uid`` / ``owner_uid`` / ``admin`` / ``actor_kind`` 出现即 400：本端点
+#: **不开放管理员改授权**（管理员通道仍只有 CLI），谁能改只由凭据决定。
+_GRANTS_BODY_FIELDS: frozenset[str] = frozenset(
+    {"grants", "expected_revision", "reason"}
+)
+
 
 def _forbidden(reason: str) -> errors.ApiError:
     """已认证但身份资格不对 ⇒ 403 ``forbidden``（``details.reason`` 说明是哪一种）。"""
@@ -2897,6 +3034,8 @@ _OWNERSHIP_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "reject_ownership": ApiApp._reject_ownership,
     # #28 P2b · 撤销（``DELETE /v1/agents/{agentUid}/ownership``）
     "revoke_ownership": ApiApp._revoke_ownership,
+    # #51 P5b · owner 自管授权（``PUT /v1/agents/{agentUid}/ownership/grants``）
+    "set_ownership_grants": ApiApp._set_ownership_grants,
 }
 
 

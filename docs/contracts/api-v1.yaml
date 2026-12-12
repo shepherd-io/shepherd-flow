@@ -1656,6 +1656,86 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  # #51 P5b · owner 自管授权：完整替换（PUT）。授权到此为止是**可管理**的：
+  # 只有当前 owner 本人能改，且没有一项能超过 owner 自己的项目角色（owner 天花板）。
+  /v1/agents/{agentUid}/ownership/grants:
+    put:
+      tags: [ownership]
+      summary: 完整替换智能体的授权集合（当前 owner 本人；owner 天花板）
+      description: |
+        授权是**天花板**：`生效 = 绑定有效 ∧ 有对应授权 ∧ 项目 ACL 允许`。本端点让 owner
+        自己管理这份授权清单 —— **完整替换**（不是增量），空数组合法（= 清空）。
+
+        - 只有**当前 owner 本人**可改（`kind != human` ⇒ 403 `forbidden`
+          / `details.reason=kind_not_human`；第三方 human ⇒ 403 `not_owner`）。
+          **不开放管理员改授权**：API 没有 admin 凭据种类，管理员通道只有 CLI。
+        - `expected_revision` **必填**：调用方从 `GET /v1/agents/{agentUid}/ownership`
+          读到的版本号。缺失或不是整数 ⇒ 400 `expected_revision_required`；
+          与现状不符 ⇒ 409 `revision_conflict`（**丢失更新防护**：不写事件、不动 revision）。
+          领域层在事务内再做一次条件更新，读到的那一版被并发改掉同样 409。
+        - **owner 天花板（设置期粗筛）**：授予某作用域的人，自己要在**与智能体共享的
+          某个项目**里达到 `SCOPE_MIN_ROLE`（`issue:read` 类 reporter、`task:work` 类
+          developer、`task:manage` 类 maintainer、`project:write` / `issue:archive` 类
+          owner）。没有共享项目时只允许 `DEFAULT_SELF_GRANTS` 那七项基线。
+          越权 ⇒ 403 `grant_exceeds_owner`，`details.scope` 指出是哪一项。
+          真正的硬边界仍是运行时按目标项目逐条判（owner 在一个项目里够格，不代表在
+          另一个项目里也够格）。
+        - **幂等（PUT 语义）**：与现状逐条相同 ⇒ 200、`revision` 不变、不写 `grant` 事件。
+          集合有变化 ⇒ `revision += 1` + 一条 `grant` 事件（`reason` 进审计），
+          旧 revision 的凭据在下一次业务请求即 `authz_stale`（按新版本重铸即可）。
+        - 清单不成立（未知作用域 / 永不授予 / 身份维度不符）⇒ 400 `invalid_argument`
+          （`details.reason` 为领域稳定码 `unknown_scope` / `scope_not_grantable` /
+          `acting_as_mismatch`）。
+        - 路径 agent 没有 active 绑定 ⇒ 404 `agent_not_bound`（资源不存在）。
+      parameters:
+        - $ref: "#/components/parameters/AgentUid"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [grants, expected_revision]
+              properties:
+                grants:
+                  type: array
+                  items: {type: string}
+                  description: 完整替换的作用域清单（空数组合法 = 清空；可含 `:owner` 变体）
+                expected_revision:
+                  type: integer
+                  minimum: 1
+                  description: 调用方读到的当前 revision（防丢失更新；必填）
+                reason:
+                  type: string
+                  description: 改动说明（落审计事件；空串合法）
+      responses:
+        "200":
+          description: 替换后的绑定 + 授权集合（未变化时 revision 不递增）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnershipBinding"}
+        "400":
+          description: 缺 expected_revision / 请求体形状不对 / 清单不成立（invalid_argument、expected_revision_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 非人类凭据（forbidden）/ 不是当前 owner（not_owner）/ 超出 owner 自己的项目角色（grant_exceeds_owner）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 没有 active 归属绑定（agent_not_bound）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: expected_revision 与现状不符 / 读到的那一版已被并发改动（revision_conflict；本笔未写事件）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/agent-ownership/requests/{requestId}:
     get:
       tags: [ownership]
@@ -1690,6 +1770,11 @@ paths:
 
         过期请求 ⇒ 410 `request_expired`（同事务里标 `expired` 并留痕）；
         已经是终态 ⇒ 409 `already_decided`；重复确认同一 owner 幂等返回现状。
+
+        **owner 天花板**：`initial_grants` 里超出默认基线的部分，与
+        `PUT /v1/agents/{agentUid}/ownership/grants` 走**同一条**判据（#51 P5b 之前这里
+        是一条绕过天花板的旁路）：超出 owner 自己的项目角色 ⇒ 403 `grant_exceeds_owner`
+        （`details.scope`），请求仍是 `pending`（没有半截写入）。
 
         **条件更新**：换绑分支在事务内读到的 `status` 与 `revision` 一起进 `WHERE`；
         命中的不是那一版 ⇒ 409 `revision_conflict`，且整笔回滚（绑定、授权、请求状态、
@@ -2030,6 +2115,12 @@ components:
             # acting_as_not_supported：用在了非智能体凭据上
             - invalid_acting_as
             - acting_as_not_supported
+            # #51 P5b · owner 自管授权
+            # grant_exceeds_owner：请求里的作用域超出 owner 自己的项目角色（403，
+            #   details.scope 指出是哪一项；设置期拒绝，运行时的两码见 P5a）
+            # expected_revision_required：缺 expected_revision 或不是整数（400，改请求即可）
+            - grant_exceeds_owner
+            - expected_revision_required
             - forbidden
             - rate_limited
             - internal_error

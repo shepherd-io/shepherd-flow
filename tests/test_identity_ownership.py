@@ -967,3 +967,149 @@ def test_backfill_records_the_actor_in_the_event(owned):
         "system",
     )
     assert event["reason"].startswith("backfill:")
+
+
+# ── #51 P5b · ``expected_revision`` + 幂等 set_grants ─────────────────────
+#
+# PUT 语义要求两件事同时在领域层成立：
+#
+# 1. **同一份集合重复发不产生副作用**（不抬 revision、不写事件）；
+# 2. **版本前提不成立就什么都不写**（``expected_revision`` 与事务内读到的
+#    ``revision`` 不一致 ⇒ ``revision_conflict``，整笔回滚）。
+#
+# 幂等与版本检查的先后是判据：版本对不上时**连幂等分支都不进** —— 调用方说
+# 「我认为版本是 N」，而现状已是 N+1，哪怕集合碰巧相同，它读到的世界也过期了。
+
+
+def _grants_job_at(grants, revision: int):
+    def job():
+        with OwnershipStore() as store:
+            return store.set_grants(AGENT, OWNER, grants, expected_revision=revision)
+
+    return job
+
+
+def test_set_grants_with_expected_revision_bumps_once_and_audits_reason(owned):
+    _bind(owned)  # revision 1
+
+    binding = owned.set_grants(
+        AGENT, OWNER, ["issue:read"], expected_revision=1, reason="收窄到只读"
+    )
+
+    assert (binding.status, binding.revision) == ("active", 2)
+    assert _grants(owned) == {("issue:read", "self")}
+    event = owned.list_events(AGENT)[-1]
+    assert event["action"] == "grant"
+    assert int(event["revision"]) == 2
+    # 摘要在前、理由在后：摘要仍可被脚本按 `self=...` 解析
+    assert event["reason"].startswith("self=issue:read")
+    assert "收窄到只读" in event["reason"]
+
+
+def test_set_grants_with_stale_expected_revision_writes_nothing(owned):
+    _bind(owned)  # revision 1
+
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.set_grants(AGENT, OWNER, ["issue:read"], expected_revision=7)
+
+    assert excinfo.value.code == CODE_REVISION_CONFLICT
+    binding = owned.get_binding(AGENT)
+    assert binding is not None
+    assert (binding.status, binding.revision) == ("active", 1)
+    assert _grants(owned) == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+    assert _actions(owned) == ["request", "confirm"]
+
+
+def test_stale_expected_revision_beats_the_noop_branch(owned):
+    """版本前提不成立时，即使集合一模一样也 409（不是静默 200）。"""
+    _bind(owned)
+
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.set_grants(
+            AGENT, OWNER, list(DEFAULT_SELF_GRANTS), expected_revision=2
+        )
+
+    assert excinfo.value.code == CODE_REVISION_CONFLICT
+    assert owned.get_binding(AGENT).revision == 1
+    assert _actions(owned) == ["request", "confirm"]
+
+
+def test_set_grants_identical_set_is_a_noop(owned):
+    """逐条相同的集合 ⇒ 原样返回现状：不抬 revision、不写第二条 ``grant`` 事件。"""
+    _bind(owned)
+    owned.set_grants(AGENT, OWNER, ["issue:read", "file:read"])  # revision 2（真的变了）
+    events_before = len(owned.list_events(AGENT))
+
+    again = owned.set_grants(
+        AGENT, OWNER, ["file:read", "issue:read", "issue:read"], expected_revision=2
+    )
+
+    assert again.revision == 2
+    assert len(owned.list_events(AGENT)) == events_before
+    assert _grants(owned) == {("issue:read", "self"), ("file:read", "self")}
+
+
+def test_noop_set_grants_keeps_credentials_usable(owned):
+    """幂等不改 revision ⇒ 在跑的凭据不该被打成 ``authz_stale``。"""
+    _bind(owned)
+    binding = owned.get_binding(AGENT)
+    assert binding is not None
+
+    owned.set_grants(AGENT, OWNER, list(DEFAULT_SELF_GRANTS), expected_revision=1)
+
+    after = owned.get_binding(AGENT)
+    assert after is not None and after.revision == 1
+    assert _credential_usable(after, 1) is True
+
+
+def test_two_concurrent_set_grants_with_the_same_expected_revision_bump_once(owned):
+    """两个并发 PUT 都读到 revision 1：只有一个落地，另一个 ``revision_conflict``。"""
+    _bind(owned)  # revision 1
+    target = ["issue:read", "task:work"]
+
+    results = _run_in_threads(_grants_job_at(target, 1), _grants_job_at(target, 1))
+
+    kinds = [kind for kind, _ in results]
+    assert kinds.count("ok") == 1, results
+    assert [payload for kind, payload in results if kind == "error"] == [
+        CODE_REVISION_CONFLICT
+    ]
+
+    binding = owned.get_binding(AGENT)
+    assert binding is not None
+    assert (binding.status, binding.revision) == ("active", 2)
+    assert _grants(owned) == {(scope, "self") for scope in target}
+    assert _actions(owned) == ["request", "confirm", "grant"]
+
+
+def test_set_grants_job_racing_revoke_with_expected_revision_is_safe(owned):
+    """带版本的改授权与撤销并发：结局只有「授权先落地再被撤」或 ``agent_not_bound``。"""
+    _bind(owned)  # revision 1
+
+    results = _run_in_threads(_grants_job_at(["issue:read"], 1), _revoke_job())
+    grants_kind, grants_payload = results[0]
+    revoke_kind, _revoke_payload = results[1]
+    assert revoke_kind == "ok"
+
+    binding = owned.get_binding(AGENT)
+    assert binding is not None and binding.status == "revoked"
+    if grants_kind == "ok":
+        # 授权赢了 → revision 2（授权）→ 3（撤销）
+        assert binding.revision == 3
+        assert _grants(owned) == {("issue:read", "self")}
+    else:
+        # 撤销先提交 ⇒ 改授权撞 ``agent_not_bound`` 或版本冲突，授权表保持基线
+        assert grants_payload in {CODE_AGENT_NOT_BOUND, CODE_REVISION_CONFLICT}
+        assert binding.revision == 2
+        assert _grants(owned) == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+
+
+def test_set_grants_rejects_a_non_integer_expected_revision(owned):
+    """领域层不替接口层判形状，但绝不会拿非整数去和 ``revision`` 比较（fail closed）。"""
+    _bind(owned)
+
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.set_grants(AGENT, OWNER, ["issue:read"], expected_revision="1")
+
+    assert excinfo.value.code == CODE_REVISION_CONFLICT
+    assert owned.get_binding(AGENT).revision == 1

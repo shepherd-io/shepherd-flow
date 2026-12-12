@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
 import sys
@@ -335,8 +336,10 @@ def test_reconcile_reports_legacy_keys_without_writing(monkeypatch, capsys, sand
             AGENT2, OWNER, idempotency_key="reconcile-1"
         )
         binding = store.confirm(request_id, OWNER)
-        for _ in range(2):
-            binding = store.set_grants(AGENT2, OWNER, ["issue:read"])
+        # 两次**真的不同**的替换才各抬一版（P5b 起同一集合重复发是幂等的，见
+        # test_set_grants_identical_set_is_a_noop）：这里要的是「revision=3 的存量」。
+        for grants in (["issue:read"], ["issue:write"]):
+            binding = store.set_grants(AGENT2, OWNER, grants)
     assert binding.revision == 3
 
     before = (_db_bytes(sandbox["flow"]), _db_bytes(sandbox["identity"]))
@@ -378,7 +381,7 @@ def test_reconcile_missing_flow_db_exits_1(monkeypatch, capsys, sandbox):
     assert not sandbox["flow"].exists()  # 没有顺手建一个空库
 
 
-def test_ownership_help_lists_five_groups(monkeypatch, capsys):
+def test_ownership_help_lists_every_group(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["shepherd", "ownership", "--help"])
     with pytest.raises(SystemExit) as excinfo:
         cli._parse_args()
@@ -388,6 +391,7 @@ def test_ownership_help_lists_five_groups(monkeypatch, capsys):
         "request",
         "confirm",
         "revoke",
+        "grants",
         "show",
         "list",
         "reconcile",
@@ -520,3 +524,243 @@ def test_backfill_grants_missing_ledger_exits_1(monkeypatch, capsys, sandbox):
     assert rc == 1
     assert "身份账本不存在" in err
     assert not sandbox["identity"].exists()
+
+
+# ── #51 P5b · ``ownership grants set`` ───────────────────────────────
+#
+# CLI 与 HTTP 是同一件事的两个入口，本组只钉命令行这一层：
+#
+# 1. **完整替换**上屏（revision 抬一、非基线项消失）；
+# 2. **清空必须显式** ``--clear``（「什么也没给」≠「刻意清空」）；
+# 3. **owner 天花板不是只装在 HTTP 上** —— 命令行同样拦（退出码 2 + 稳定码）；
+# 4. ``--revision`` 可选：给了对不上 ⇒ 2 ``[revision_conflict]``；不给 ⇒ 按现状写。
+
+_MEMBERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS project_members (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id    TEXT NOT NULL,
+  uid           TEXT NOT NULL,
+  role          TEXT NOT NULL CHECK (role IN ('reporter','developer','maintainer','owner')),
+  granted_by    TEXT NOT NULL,
+  granted_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER,
+  revoked_by    TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pm_active
+  ON project_members(project_id, uid) WHERE revoked_at_ms IS NULL;
+"""
+
+
+def _seed_active_binding(agent: str = AGENT, owner: str = OWNER) -> int:
+    """造一条 active 绑定（默认 self 七项），返回当时的 revision。"""
+    _seed_identities((agent, "agent"))
+    with OwnershipStore() as store:
+        request_id, _token = store.request_binding(
+            agent, owner, idempotency_key=f"grants-{agent}"
+        )
+        binding = store.confirm(request_id, owner)
+    return int(binding.revision)
+
+
+def _seed_shared_project(
+    owner_role: str,
+    *,
+    agent_role: str = "reporter",
+    project_id: str = "prj-cli-01",
+    owner: str = OWNER,
+    agent: str = AGENT,
+) -> None:
+    """在 flow.db 里造「双方都是有效成员」的项目 —— 天花板唯一读的那张表。"""
+    conn = sqlite3.connect(os.environ["SHEPHERD_FLOW_DB_PATH"])
+    try:
+        conn.executescript(_MEMBERS_SCHEMA)
+        for uid, role in ((owner, owner_role), (agent, agent_role)):
+            conn.execute(
+                "INSERT INTO project_members (project_id, uid, role, granted_by,"
+                " granted_at_ms, revoked_at_ms, revoked_by)"
+                " VALUES (?, ?, ?, 'test', 1700000000000, NULL, '')",
+                (project_id, uid, role),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_grants_set_replaces_the_whole_set(monkeypatch, capsys, sandbox):
+    revision = _seed_active_binding()
+    _seed_shared_project("maintainer")
+
+    assert run_cli(
+        monkeypatch, "ownership", "grants", "set",
+        "--agent", AGENT, "--actor", OWNER,
+        "--grant", "issue:read", "--grant", "task:manage",
+        "--revision", str(revision), "--reason", "让分身能派活",
+    ) == 0
+    out = capsys.readouterr().out
+
+    assert _field(out, "revision") == str(revision + 1)
+    assert "issue:read" in out and "task:manage" in out
+    assert "file:write" not in out  # 完整替换：没点名的基线项消失
+    assert _grants_of(AGENT) == {("issue:read", "self"), ("task:manage", "self")}
+    with OwnershipStore() as store:
+        event = store.list_events(AGENT)[-1]
+    assert (event["action"], int(event["revision"])) == ("grant", revision + 1)
+    assert "让分身能派活" in event["reason"]
+
+
+def test_grants_set_without_revision_uses_the_current_one(monkeypatch, capsys, sandbox):
+    """``--revision`` 省略 = 不设版本前提（给脚本/人肉运维留的窄门），照样完整替换。"""
+    revision = _seed_active_binding()
+
+    assert run_cli(
+        monkeypatch, "ownership", "grants", "set",
+        "--agent", AGENT, "--actor", OWNER, "--grant", "issue:read",
+    ) == 0
+    out = capsys.readouterr().out
+
+    assert _field(out, "revision") == str(revision + 1)
+    assert _grants_of(AGENT) == {("issue:read", "self")}
+
+
+def test_grants_set_requires_an_explicit_clear_to_empty(monkeypatch, capsys, sandbox):
+    revision = _seed_active_binding()
+    before = _grants_of(AGENT)
+
+    rc = run_cli(
+        monkeypatch, "ownership", "grants", "set",
+        "--agent", AGENT, "--actor", OWNER, "--revision", str(revision),
+    )
+    err = capsys.readouterr().err
+
+    assert rc == 2
+    assert "[grants_required]" in err
+    assert _grants_of(AGENT) == before  # 一个字节没动
+
+
+def test_grants_set_clear_empties_the_set(monkeypatch, capsys, sandbox):
+    revision = _seed_active_binding()
+
+    assert run_cli(
+        monkeypatch, "ownership", "grants", "set",
+        "--agent", AGENT, "--actor", OWNER, "--clear", "--revision", str(revision),
+    ) == 0
+    out = capsys.readouterr().out
+
+    assert _field(out, "revision") == str(revision + 1)
+    assert "0 项" in out
+    assert _grants_of(AGENT) == set()
+
+
+def test_grants_set_stale_revision_exits_2(monkeypatch, capsys, sandbox):
+    from shepherd.identity_ownership import DEFAULT_SELF_GRANTS
+
+    revision = _seed_active_binding()
+
+    rc = run_cli(
+        monkeypatch, "ownership", "grants", "set",
+        "--agent", AGENT, "--actor", OWNER,
+        "--grant", "issue:read", "--revision", str(revision + 3),
+    )
+    err = capsys.readouterr().err
+
+    assert rc == 2
+    assert "[revision_conflict]" in err
+    assert "Traceback" not in err
+    assert _grants_of(AGENT) == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+
+
+def test_grants_set_enforces_the_owner_ceiling_too(monkeypatch, capsys, sandbox):
+    """reporter 档 owner 授 ``task:manage`` ⇒ 命令行同样拦（不是只有 HTTP 拦）。"""
+    revision = _seed_active_binding()
+    _seed_shared_project("reporter")
+
+    rc = run_cli(
+        monkeypatch, "ownership", "grants", "set",
+        "--agent", AGENT, "--actor", OWNER,
+        "--grant", "task:manage", "--revision", str(revision),
+    )
+    err = capsys.readouterr().err
+
+    assert rc == 2
+    assert "[grant_exceeds_owner]" in err
+    assert "task:manage" in err
+    # 越权不入账
+    with OwnershipStore() as store:
+        binding = store.get_binding(AGENT)
+    assert binding is not None and binding.revision == revision
+
+
+def test_grants_set_by_a_stranger_exits_2_not_owner(monkeypatch, capsys, sandbox):
+    revision = _seed_active_binding()
+    _seed_identities((HUMAN, "human"))
+
+    rc = run_cli(
+        monkeypatch, "ownership", "grants", "set",
+        "--agent", AGENT, "--actor", HUMAN,
+        "--grant", "issue:read", "--revision", str(revision),
+    )
+    err = capsys.readouterr().err
+
+    assert rc == 2
+    assert "[not_owner]" in err
+    with OwnershipStore() as store:
+        binding = store.get_binding(AGENT)
+    assert binding is not None and binding.revision == revision
+
+
+def test_grants_set_on_an_unbound_agent_exits_2_agent_not_bound(
+    monkeypatch, capsys, sandbox
+):
+    """没有绑定 ⇒ 退出码 2 + ``[agent_not_bound]``。
+
+    与 ``show`` / ``list`` 的 1 分档：那两个是**只读**命令，「查不到」就是它们的结果；
+    写命令的「查不到」是一次**被拒绝的写入**，与 ``revoke`` / ``confirm`` 同档（2）。
+    """
+    _seed_identities((AGENT, "agent"))
+
+    rc = run_cli(
+        monkeypatch, "ownership", "grants", "set",
+        "--agent", AGENT, "--actor", OWNER, "--grant", "issue:read",
+    )
+    err = capsys.readouterr().err
+
+    assert rc == 2
+    assert "[agent_not_bound]" in err
+    assert "Traceback" not in err
+
+
+def test_grants_set_rejects_unknown_scopes_before_the_ceiling(monkeypatch, capsys, sandbox):
+    revision = _seed_active_binding()
+    _seed_shared_project("owner")
+
+    rc = run_cli(
+        monkeypatch, "ownership", "grants", "set",
+        "--agent", AGENT, "--actor", OWNER,
+        "--grant", "chat:read", "--revision", str(revision),
+    )
+    err = capsys.readouterr().err
+
+    assert rc == 2
+    assert "[unknown_scope]" in err  # 清单错先于天花板：不会被当成越权
+    with OwnershipStore() as store:
+        binding = store.get_binding(AGENT)
+    assert binding is not None and binding.revision == revision
+
+
+def test_grants_set_is_idempotent_for_the_same_baseline(monkeypatch, capsys, sandbox):
+    from shepherd.identity_ownership import DEFAULT_SELF_GRANTS
+
+    revision = _seed_active_binding()
+    argv = ["ownership", "grants", "set", "--agent", AGENT, "--actor", OWNER]
+    for scope in sorted(DEFAULT_SELF_GRANTS):
+        argv += ["--grant", scope]
+
+    assert run_cli(monkeypatch, *argv, "--revision", str(revision)) == 0
+    out = capsys.readouterr().out
+
+    assert _field(out, "revision") == str(revision)  # 集合没变 ⇒ 幂等，不抬版本
+    with OwnershipStore() as store:
+        assert [event["action"] for event in store.list_events(AGENT)] == [
+            "request",
+            "confirm",
+        ]

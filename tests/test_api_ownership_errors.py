@@ -442,3 +442,50 @@ def test_new_codes_have_one_source_of_truth():
     )
     # 契约 enum 的比对在 ``test_api_contract_conformance`` 里统一钉（一处口径）
     assert (subjects.GRANT_CODES | subjects.ACTING_AS_CODES) <= api_errors.ENVELOPE_CODES
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  #51 P5b · owner 自管授权：越权授予（403）+ 缺版本号（400）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def test_grant_exceeds_owner_is_403_with_the_offending_scope():
+    """设置期越权 ⇒ 403 ``grant_exceeds_owner``，``details.scope`` 指出是哪一项。
+
+    与运行时两码分档：``grant_missing`` / ``owner_forbidden_role`` 说的是「智能体这次
+    做不了」，这一条说的是「你自己都没资格把这项写进账本」—— 写成 500 会让客户端以为
+    服务坏了，写成 400 会让它去改格式。
+    """
+    from shepherd.flow import grant_ceiling
+
+    assert api_errors.CODE_GRANT_EXCEEDS_OWNER == grant_ceiling.CODE_GRANT_EXCEEDS_OWNER
+    assert grant_ceiling.CODE_GRANT_EXCEEDS_OWNER in api_errors.ENVELOPE_CODES
+
+    error = api_errors.grant_exceeds_owner("task:manage")
+    assert error.http_status == 403
+    assert error.code == grant_ceiling.CODE_GRANT_EXCEEDS_OWNER
+    assert error.details == {"reason": "grant_exceeds_owner", "scope": "task:manage"}
+
+    # 领域异常万一从 ``_ownership_call`` 漏出来，也不能落 500（映射表里有它）
+    mapped = api_errors.from_ownership_store_error(
+        grant_ceiling.GrantExceedsOwner("task:manage", owner_uid=OWNER, agent_uid=AGENT)
+    )
+    assert mapped.http_status == 403
+    assert mapped.code == grant_ceiling.CODE_GRANT_EXCEEDS_OWNER
+    # 领域文案（含 uid）不搬到响应里
+    assert OWNER not in mapped.message
+    assert AGENT not in mapped.message
+
+
+def test_expected_revision_required_is_400_and_distinct_from_conflict():
+    """缺 ``expected_revision`` ⇒ 400（改请求）；版本对不上 ⇒ 409（重读）。
+
+    两个码合并会让客户端不知道该改参数还是该重读绑定 —— 这是本用例的主要断言。
+    """
+    error = api_errors.expected_revision_required()
+
+    assert error.http_status == 400
+    assert error.code == api_errors.CODE_EXPECTED_REVISION_REQUIRED
+    assert error.details["reason"] == api_errors.CODE_EXPECTED_REVISION_REQUIRED
+    assert error.code in api_errors.ENVELOPE_CODES
+    assert api_errors.CODE_EXPECTED_REVISION_REQUIRED != api_errors.CODE_REVISION_CONFLICT

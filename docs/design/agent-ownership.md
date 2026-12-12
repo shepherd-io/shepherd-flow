@@ -142,10 +142,10 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 | 方法 | 语义 | 关键失败码 |
 |---|---|---|
 | `request_binding(agent_uid, target_owner_uid, *, idempotency_key, ttl_seconds=600)` | 发起请求，返回 `(request_id, claim_token)`；token 只返回一次 | `ownership_exists`（已绑定，须先 revoke）、`invalid_target_owner`（自己认领自己）、`invalid_uid`、`invalid_ttl` |
-| `confirm(request_id, actor_uid, *, initial_grants=None)` | 目标 owner 本人确认；同事务写 active 绑定 + 默认 self 授权 ∪ `initial_grants` + 事件 | `request_not_found`、`not_target_owner`、`request_expired`、`already_decided` |
+| `confirm(request_id, actor_uid, *, initial_grants=None)` | 目标 owner 本人确认；同事务写 active 绑定 + 默认 self 授权 ∪ `initial_grants` + 事件（`initial_grants` 超出基线的部分由接口层/CLI 先过 owner 天花板） | `request_not_found`、`not_target_owner`、`request_expired`、`already_decided` |
 | `reject(request_id, actor_uid)` | 目标 owner 本人拒绝 | 同上 |
 | `revoke(agent_uid, actor_uid, actor_kind, *, reason)` | owner 本人或 `admin` 撤销；`revision += 1` | `agent_not_bound`、`not_owner`、`invalid_actor_kind` |
-| `set_grants(agent_uid, actor_uid, grants, *, actor_kind="human")` | **完整替换**授权集合；`revision += 1` | `agent_not_bound`、`not_owner`、`unknown_scope`、`scope_not_grantable`、`acting_as_mismatch` |
+| `set_grants(agent_uid, actor_uid, grants, *, expected_revision=None, reason="", actor_kind="human")` | **完整替换**授权集合；集合有变 ⇒ `revision += 1` + 一条 `grant` 事件；集合一字不差 ⇒ 幂等原样返回；`expected_revision` 与事务内读到的版本不符 ⇒ 整笔回滚 | `agent_not_bound`、`not_owner`、`unknown_scope`、`scope_not_grantable`、`acting_as_mismatch`、`revision_conflict`（含非整数 `expected_revision`，fail closed） |
 | `get_binding(agent_uid)` / `list_agents_of(owner_uid, *, include_revoked=False)` | 读事实（任何状态都返回；调用方自己判 `status`） | — |
 | `get_request(request_id)` / `list_events(agent_uid)` | 读请求行与审计轨迹 | — |
 | `has_grant(agent_uid, scope, acting_as="self", *, imply_write=True)` | **只看授权表**，不判绑定状态 | 未知作用域返回 `False`（不抛错） |
@@ -176,6 +176,7 @@ P2a 落前五条（申请 / 查询绑定 / 查询请求 / 确认 / 拒绝），P
 | `POST /v1/agent-ownership/requests/{requestId}/reject` | human | `target_owner_uid` 本人 | `200` 请求现状（`rejected`） | 同上 |
 | `DELETE /v1/agents/{agentUid}/ownership` | human | **当前 owner 本人** | `200` 绑定（`status=revoked`、`revision` +1） | `not_owner`（403）、`kind_not_human`（403）、`agent_not_bound`（**404**）、`invalid_argument`（400，请求体形状） |
 | `GET /v1/owners/{ownerUid}/agents?include_revoked=` | human | **只有** `ownerUid` 本人（路径 uid = 凭据 uid） | `200 {owner_uid, agents: [OwnershipBinding]}`（空名册是 `200 + []`） | `owner_uid_mismatch`（403）、`kind_not_human`（403）、`invalid_include_revoked`（400） |
+| `PUT /v1/agents/{agentUid}/ownership/grants` | human | **当前 owner 本人** | `200` 绑定 + 新授权集合（`revision` +1；同一集合 ⇒ 幂等不抬） | `not_owner`（403）、`kind_not_human`（403）、`agent_not_bound`（**404**）、`expected_revision_required`（400）、`revision_conflict`（409）、`grant_exceeds_owner`（403） |
 
 P2b 两条的可见性与语义：
 
@@ -192,6 +193,27 @@ P2b 两条的可见性与语义：
   `true` / `false`（大小写不敏感），其他值 ⇒ 400 `invalid_include_revoked`。
   排序沿用领域层 `created_at, agent_uid`，每项复用 `OwnershipBinding`，
   **不含** claim token / `token_hash` / 请求材料。
+
+P5b 一条的语义（owner 自管授权）：
+
+- **完整替换（PUT）**：请求里的 `grants` 就是替换后的**全部**内容；空数组 `[]` 合法
+  （= 清空）。不做增量、不做合并 —— 增量在并发下会退化成「谁最后写谁赢」的盲写。
+- **`expected_revision` 必填**：缺或不是整数 ⇒ 400 `expected_revision_required`
+  （改请求即可）；与现状不符 ⇒ 409 `revision_conflict`（重读绑定再试）。两个码**不合并**：
+  合并后客户端不知道该改参数还是该重读。版本检查先于幂等分支：版本对不上时哪怕集合
+  一字不差也 409（调用方读到的世界已经过期）。
+- **幂等**：同一集合重复发 ⇒ 200、`revision` 不变、不写第二条 `grant` 事件。比较口径是
+  `(scope, acting_as)` 集合（顺序/重复项不影响判定）。
+- **owner 天花板**：只能授出自己项目角色够格的作用域，判据在 `flow/grant_ceiling.py`
+  （读 `project_members`）：双方都有**有效**成员行的项目才算共享项目；角色取「任一共享
+  项目里够格」；没有共享项目时只允许 `DEFAULT_SELF_GRANTS` 基线。越权 ⇒ 403
+  `grant_exceeds_owner`，`details.scope` 指出是哪一项。
+- **CLI 不是绕过口**：`shepherd ownership grants set` 与 HTTP 共用同一套天花板判据
+  （清空必须显式 `--clear`，否则「什么也没给」与「刻意清空」在命令行上长得一样）。
+- 🔴 **不开放管理员改授权**：API 没有 admin 凭据种类，管理员通道只有 CLI；请求体里出现
+  `actor_uid` / `owner_uid` / `admin` 之类字段即 400 `unknown_body_field`。
+- 改授权 = 抬 `revision` ⇒ 旧 revision 的凭据下一次业务请求即 `authz_stale`（不必逐一
+  吊销 key，与撤销同一套口径）。
 
 三条贯穿全组的纪律：
 
