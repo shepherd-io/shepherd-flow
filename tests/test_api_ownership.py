@@ -380,7 +380,7 @@ def test_confirm_by_agent_credential_is_403(world: World) -> None:
 
 
 def test_confirm_expired_request_is_410(world: World) -> None:
-    agent_token = _unbound_agent_token(world)
+    _unbound_agent_token(world)  # 先铸凭据（未绑定），再直接造一条已过期的请求
     owner_token = _human_token(world)
     with ownership.OwnershipStore() as store:
         request_id, _token = store.request_binding(
@@ -396,7 +396,6 @@ def test_confirm_expired_request_is_410(world: World) -> None:
     )
     assert response.status == 410, response.payload
     assert response.payload["code"] == "request_expired"
-    del agent_token
 
 
 def test_confirm_unknown_request_is_404(world: World) -> None:
@@ -547,8 +546,7 @@ def test_binding_readable_by_agent_and_owner_only(world: World) -> None:
     assert as_third.status == 403, as_third.payload
     assert as_third.payload["code"] == "not_owner"
 
-    _agent_token(world, OTHER_AGENT)
-    other_agent_token = world.mint(OTHER_AGENT, kind="agent", binding_owner=OWNER)
+    other_agent_token = _agent_token(world, OTHER_AGENT)
     as_other_agent = _call(world, "GET", target, token=other_agent_token)
     assert as_other_agent.status == 403, as_other_agent.payload
     assert as_other_agent.payload["code"] == errors.CODE_FORBIDDEN
