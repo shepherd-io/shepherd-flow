@@ -384,7 +384,15 @@ def test_ownership_help_lists_five_groups(monkeypatch, capsys):
         cli._parse_args()
     assert excinfo.value.code == 0
     out = capsys.readouterr().out
-    for action in ("request", "confirm", "revoke", "show", "list", "reconcile"):
+    for action in (
+        "request",
+        "confirm",
+        "revoke",
+        "show",
+        "list",
+        "reconcile",
+        "backfill-grants",
+    ):
         assert action in out
 
 
@@ -422,3 +430,93 @@ def test_revision_conflict_exits_2_with_stable_code(
     assert rc == 2
     assert "Error: [revision_conflict]" in captured.err
     assert "Traceback" not in captured.err
+
+
+# ── #51 P5a · ``ownership backfill-grants`` ──────────────────────────
+
+
+def _seed_zero_grant_agent(agent: str = AGENT, owner: str = OWNER) -> None:
+    """造「有 active 绑定、零授权」的智能体（P5a 之前直接写表留下的形态）。"""
+    _seed_identities((agent, "agent"))
+    with OwnershipStore() as store:
+        request_id, _token = store.request_binding(agent, owner, idempotency_key=f"bf-{agent}")
+        store.confirm(request_id, owner)
+        store.set_grants(agent, owner, [])
+
+
+def _grants_of(agent: str) -> set[tuple[str, str]]:
+    with OwnershipStore() as store:
+        return {(grant.scope, grant.acting_as) for grant in store.list_grants(agent)}
+
+
+def test_backfill_grants_defaults_to_a_dry_run(monkeypatch, capsys, sandbox):
+    """缺省**只报告**：报告要点名 agent、给出下一步命令，但库里一行都不写。"""
+    _seed_zero_grant_agent()
+    before = _db_bytes(sandbox["identity"])
+
+    assert run_cli(monkeypatch, "ownership", "backfill-grants") == 0
+    out = capsys.readouterr().out
+
+    assert AGENT in out
+    assert "dry run" in out
+    assert "--apply" in out
+    assert _grants_of(AGENT) == set()
+    assert _db_bytes(sandbox["identity"]) == before
+
+
+def test_backfill_grants_apply_writes_the_default_seven(monkeypatch, capsys, sandbox):
+    """``--apply`` 才写库：补上默认 self 七项，且不带任何 owner 作用域。"""
+    from shepherd.identity_ownership import DEFAULT_SELF_GRANTS
+
+    _seed_zero_grant_agent()
+
+    assert run_cli(monkeypatch, "ownership", "backfill-grants", "--apply") == 0
+    out = capsys.readouterr().out
+
+    assert "写入" in out
+    assert _grants_of(AGENT) == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+
+
+def test_backfill_grants_apply_is_idempotent(monkeypatch, capsys, sandbox):
+    """重复跑：第二次报「没有要补的」，授权集合不变。"""
+    from shepherd.identity_ownership import DEFAULT_SELF_GRANTS
+
+    _seed_zero_grant_agent()
+    assert run_cli(monkeypatch, "ownership", "backfill-grants", "--apply") == 0
+    capsys.readouterr()
+    after_first = _grants_of(AGENT)
+
+    assert run_cli(monkeypatch, "ownership", "backfill-grants", "--apply") == 0
+    out = capsys.readouterr().out
+
+    assert "没有需要回填" in out
+    assert _grants_of(AGENT) == after_first
+    assert after_first == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+
+
+def test_backfill_grants_records_the_actor(monkeypatch, capsys, sandbox):
+    """``--actor`` 记进审计事件（离线运维留痕）。"""
+    _seed_zero_grant_agent()
+
+    assert run_cli(
+        monkeypatch, "ownership", "backfill-grants", "--apply", "--actor", HUMAN
+    ) == 0
+    capsys.readouterr()
+
+    with OwnershipStore() as store:
+        event = store.list_events(AGENT)[-1]
+    assert (event["action"], event["actor_uid"], event["actor_kind"]) == (
+        "grant",
+        HUMAN,
+        "system",
+    )
+
+
+def test_backfill_grants_missing_ledger_exits_1(monkeypatch, capsys, sandbox):
+    """账本不存在 ⇒ 退出码 1 且**不建库**（一次回填不该顺手造出一个空账本）。"""
+    rc = run_cli(monkeypatch, "ownership", "backfill-grants", "--apply")
+
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "身份账本不存在" in err
+    assert not sandbox["identity"].exists()

@@ -182,6 +182,31 @@ CODE_OWNER_INACTIVE = "owner_inactive"
 #: 「归属层拒绝但原因缺失」时的中性兜底码（不能拿某个具体原因冒充）。
 CODE_PERMISSION_DENIED = "permission_denied"
 
+# #51 P5a · 授权级（grant）与身份维度（acting_as）。码的真源在
+# ``flow/grant_policy.py``（``grant_missing`` / ``owner_forbidden_role``）与
+# ``flow/subjects.py``（``acting_as_*``），这里只登记「本服务会发出去」。
+#:
+#: ``grant_missing``：绑定有效，但这次动作要的作用域没授（或该动作永不授予智能体）。
+#: ``owner_forbidden_role``：授权有，但 owner 在目标项目里的角色不够 —— 这一条**不是**
+#: 「智能体角色不够」（那是 ``forbidden_role``），客户端下一步也不同：找 owner 提角色，
+#: 或者让 owner 自己来。合并成一个 ``forbidden_role`` 会把责任指错人。
+CODE_GRANT_MISSING = "grant_missing"
+CODE_OWNER_FORBIDDEN_ROLE = "owner_forbidden_role"
+#: ``acting_as_not_supported``：``X-Shepherd-Acting-As`` 用在了非智能体凭据上。
+#: ``invalid_acting_as``：取值不是 ``self`` / ``owner``。两个都是 400（请求形状错，
+#: 改请求即可）—— 不是 403（换凭据才管用）。
+CODE_ACTING_AS_NOT_SUPPORTED = "acting_as_not_supported"
+CODE_INVALID_ACTING_AS = "invalid_acting_as"
+
+#: 授权级的两条拒绝码（403 一档，与 ``flow/subjects.GRANT_CODES`` 逐字一致）。
+GRANT_CODES: frozenset[str] = frozenset(
+    {CODE_GRANT_MISSING, CODE_OWNER_FORBIDDEN_ROLE}
+)
+#: 身份维度的两条参数错（400 一档，与 ``flow/subjects.ACTING_AS_CODES`` 逐字一致）。
+ACTING_AS_CODES: frozenset[str] = frozenset(
+    {CODE_ACTING_AS_NOT_SUPPORTED, CODE_INVALID_ACTING_AS}
+)
+
 # #28 P2a · 归属请求 / 确认 / 拒绝（``api`` 的五个端点）。码的真源在
 # ``identity_ownership``（一个码只有一个字面量），这里只登记「本服务会发出去」。
 CODE_OWNERSHIP_EXISTS = "ownership_exists"
@@ -317,6 +342,9 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         # 被别的事务改掉了。与 P2a 的 ``ownership_exists``（业务前置没满足）分档
         # —— 这个重试就可能过，那个得先撤销。
         CODE_REVISION_CONFLICT,
+        # #51 P5a · 授权级（403）与身份维度（400）
+        *GRANT_CODES,
+        *ACTING_AS_CODES,
         CODE_FORBIDDEN,
     }
 )
@@ -528,6 +556,67 @@ def ownership_denied(
     return ApiError(code=reason, http_status=403, details=body)
 
 
+def grant_denied(
+    code: str,
+    *,
+    level: str = "grant",
+    details: dict[str, Any] | None = None,
+) -> ApiError:
+    """**授权级**的拒绝 ⇒ 403（``grant_missing`` / ``owner_forbidden_role``）。
+
+    为什么是 403 而不是 404：调用方已经是这个项目的成员（项目级在它之后判），
+    隐藏项目这一层已经没有意义；而 401 会让客户端去换票重试 —— 换票不会多出授权。
+    两个码刻意分开：``grant_missing`` 的下一步是「让 owner 给授权」，
+    ``owner_forbidden_role`` 的下一步是「让 owner 在项目里提角色」。
+    """
+    body: dict[str, Any] = {"reason": code, "failed_level": level}
+    for key, value in (details or {}).items():
+        body.setdefault(key, value)
+    return ApiError(code=code, http_status=403, details=body)
+
+
+def acting_as_denied(
+    code: str,
+    *,
+    level: str = "grant",
+    details: dict[str, Any] | None = None,
+) -> ApiError:
+    """**身份维度的参数错** ⇒ 400（``invalid_acting_as`` / ``acting_as_not_supported``）。
+
+    400 而不是 403：请求里那个 header 的值 / 用法本身不成立，换个凭据也一样错。
+    客户端要改的是请求，不是权限。
+    """
+    body: dict[str, Any] = {"reason": code, "failed_level": level}
+    for key, value in (details or {}).items():
+        body.setdefault(key, value)
+    return ApiError(code=code, http_status=400, details=body)
+
+
+def acting_as_invalid() -> ApiError:
+    """``X-Shepherd-Acting-As`` 取值不认识 ⇒ 400 ``invalid_acting_as``。
+
+    **不回显收到的值**：它是客户端输入，进 message 只会让日志里多一段不可控文本。
+    """
+    return ApiError(
+        code=CODE_INVALID_ACTING_AS,
+        http_status=400,
+        details={"reason": CODE_INVALID_ACTING_AS, "allowed": ["self", "owner"]},
+    )
+
+
+def acting_as_not_supported(*, kind: str = "") -> ApiError:
+    """身份维度用在了非智能体凭据上 ⇒ 400 ``acting_as_not_supported``。
+
+    人类 / app 本来就只有自己的身份：允许它们声明 ``owner``，等于把「这个人是谁」
+    变成请求参数。``kind`` 只写进 details（客户端要知道自己是哪一类主体）。
+    """
+    return ApiError(
+        code=CODE_ACTING_AS_NOT_SUPPORTED,
+        http_status=400,
+        details={"reason": CODE_ACTING_AS_NOT_SUPPORTED, "kind": kind or "unknown"},
+    )
+
+
 def from_ownership_error(exc: BaseException) -> ApiError:
     """``OwnershipError`` 及其子类 ⇒ 403 信封（**唯一**一处翻译）。
 
@@ -736,6 +825,13 @@ def from_subject_code(code: str, *, level: str, project_id: str = "") -> ApiErro
     if code in OWNERSHIP_CODES:
         # 归属层：403 + 稳定原因码（调用方按 code 决定下一步，见各码的定义处）
         return ownership_denied(code, level=level)
+    if code in GRANT_CODES:
+        # #51 P5a 授权层：403 + 稳定原因码。**不能漏这一支** —— 漏了就会落进最后
+        # 的 ``unauthorized(...)``，把「授权不够」说成「你凭据有问题」（401）。
+        return grant_denied(code, level=level)
+    if code in ACTING_AS_CODES:
+        # 身份维度的参数错：400（请求形状错，与权限无关）
+        return acting_as_denied(code, level=level)
     if code in _FORBIDDEN_CODES:
         return project_hidden(code, level=level, project_id=project_id)
     if code == CODE_PROJECT_NOT_FOUND:
@@ -820,6 +916,13 @@ __all__ = [
     "CODE_REQUEST_EXPIRED",
     "CODE_REQUEST_NOT_FOUND",
     "CODE_REVISION_CONFLICT",
+    # #51 P5a · 授权级（403）+ 身份维度（400）
+    "ACTING_AS_CODES",
+    "CODE_ACTING_AS_NOT_SUPPORTED",
+    "CODE_GRANT_MISSING",
+    "CODE_INVALID_ACTING_AS",
+    "CODE_OWNER_FORBIDDEN_ROLE",
+    "GRANT_CODES",
     "CONTRACT_DRIFT_CODES",
     "ENVELOPE_CODES",
     "OWNERSHIP_CODES",
@@ -827,7 +930,11 @@ __all__ = [
     "REASON_OWNER_UID_MISMATCH",
     "ApiError",
     "account_disabled",
+    "acting_as_denied",
+    "acting_as_invalid",
+    "acting_as_not_supported",
     "forbidden_role",
+    "grant_denied",
     "from_ownership_error",
     "from_ownership_store_error",
     "from_subject_code",

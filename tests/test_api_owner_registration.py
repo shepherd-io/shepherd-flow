@@ -29,12 +29,12 @@ from typing import Any
 import pytest
 from _api_world import AUDIENCE, CURSOR_SECRET, World
 
+from shepherd import identity_ownership as ownership
 from shepherd.api import auth as api_auth
 from shepherd.api import db as api_db
 from shepherd.api import errors as api_errors
 from shepherd.api.app import ApiApp, Config
-from shepherd.flow import authz
-from shepherd.flow import credentials
+from shepherd.flow import authz, credentials
 
 PRJ = "prj-owner"
 STORY = "story-owner"
@@ -331,7 +331,11 @@ def test_production_copy_self_heals_and_accepts(world: World, tmp_path, capsys) 
     world.add_member(UID_B, "maintainer", project_id=PRJ)
     # 归属的真相在身份账本里（#28 P0 之后）：先有 active 绑定，才签得出带归属的凭据
     world.bind_agent(UID_A, OWNER_A)
-    world.bind_agent(UID_B, OWNER_B)
+    world.bind_agent(
+        UID_B,
+        OWNER_B,
+        grants=(*ownership.SELF_SCOPES, "task:manage"),
+    )
     source = sqlite3.connect(world.db_path)
     target = sqlite3.connect(copy_path)
     try:
