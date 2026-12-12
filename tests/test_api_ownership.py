@@ -863,3 +863,66 @@ def test_owner_agents_entries_reuse_the_binding_projection(world: World) -> None
         "grants",
     }
     assert {grant["scope"] for grant in item["grants"]} == set(ownership.DEFAULT_SELF_GRANTS)
+
+
+# ── 9. 条件更新冲突（#28 P3）─────────────────────────────────────────────
+#
+# 领域层在事务内读完现状、写时用「读到的那一版」做条件更新；命中 0 行 ⇒
+# ``revision_conflict``。接口层要做的只有一件事：把它翻成 **409**（不是 500，
+# 也不是 403 —— 调用方既不是没资格、参数也没错，只是读到的那一版不在了）。
+# 制造那一版要靠并发注入（见 ``test_identity_ownership.py``），这里钉映射与
+# 「不搬运领域文案」这两条契约。
+
+
+def test_revoke_revision_conflict_maps_to_409(world: World, monkeypatch) -> None:
+    """撤销时的 CAS 失败 ⇒ 409 + 稳定 code，且绑定没被动过。"""
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+
+    def conflicted(*_args: Any, **_kwargs: Any):
+        raise ownership.OwnershipError(
+            ownership.CODE_REVISION_CONFLICT, f"绑定 {AGENT} 被并发改动（内部文案）"
+        )
+
+    monkeypatch.setattr(ownership.OwnershipStore, "revoke", conflicted)
+
+    response = _revoke(world, owner_token)
+
+    assert response.status == 409, response.payload
+    assert response.payload["code"] == errors.CODE_REVISION_CONFLICT
+    assert response.payload["details"]["reason"] == "revision_conflict"
+    # 领域文案（含 uid）不搬到响应里
+    assert AGENT not in json.dumps(response.payload, ensure_ascii=False)
+    assert "内部文案" not in json.dumps(response.payload, ensure_ascii=False)
+
+    with ownership.OwnershipStore() as store:
+        binding = store.get_binding(AGENT)
+    assert binding is not None
+    assert (binding.status, binding.revision) == ("active", revision)
+
+
+def test_confirm_revision_conflict_maps_to_409(world: World, monkeypatch) -> None:
+    """换绑确认时的 CAS 失败同样 409，且请求仍是 pending（不写半截状态）。"""
+    agent_token = _unbound_agent_token(world)
+    owner_token = _human_token(world)
+    created = _request(world, agent_token)
+    assert created.status == 202, created.payload
+    request_id = created.payload["request_id"]
+
+    def conflicted(*_args: Any, **_kwargs: Any):
+        raise ownership.OwnershipError(ownership.CODE_REVISION_CONFLICT, "换绑冲突")
+
+    monkeypatch.setattr(ownership.OwnershipStore, "confirm", conflicted)
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/agent-ownership/requests/{request_id}/confirm",
+        token=owner_token,
+        body={},
+    )
+
+    assert response.status == 409, response.payload
+    assert response.payload["code"] == errors.CODE_REVISION_CONFLICT
+    assert response.payload["details"]["reason"] == "revision_conflict"
+    with ownership.OwnershipStore() as store:
+        assert store.get_request(request_id).status == "pending"

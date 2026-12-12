@@ -195,6 +195,11 @@ CODE_NOT_OWNER = "not_owner"
 CODE_INVALID_TARGET_OWNER = "invalid_target_owner"
 #: 「申请归属」端点必须带 ``Idempotency-Key``（缺了就没法回答「这是不是同一次申请」）。
 CODE_IDEMPOTENCY_KEY_REQUIRED = "idempotency_key_required"
+#: #28 P3 · 归属写路径的**条件更新（CAS）失败**。真源
+#: ``identity_ownership.CODE_REVISION_CONFLICT``；这里登记是因为「本服务会发出去」。
+#: 与 ``ownership_exists`` 分档：那个是「业务前置没满足」（先撤销再来），
+#: 这个是「读到的那一版在写之前被别的事务改掉了」（重读后再试，失败事务一行没写）。
+CODE_REVISION_CONFLICT = "revision_conflict"
 
 # #28 P2b · 撤销归属 / owner 反查。**没有新信封 code**：两个端点复用 ``forbidden``
 # （kind_not_human / owner_uid_mismatch）、``not_owner``、``agent_not_bound`` 与
@@ -308,6 +313,10 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_NOT_OWNER,
         CODE_INVALID_TARGET_OWNER,
         CODE_IDEMPOTENCY_KEY_REQUIRED,
+        # #28 P3 · 归属写路径的条件更新（CAS）失败（409）：读到的那一版在写之前
+        # 被别的事务改掉了。与 P2a 的 ``ownership_exists``（业务前置没满足）分档
+        # —— 这个重试就可能过，那个得先撤销。
+        CODE_REVISION_CONFLICT,
         CODE_FORBIDDEN,
     }
 )
@@ -422,6 +431,7 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_NOT_OWNER: "only the bound owner may read or change this agent",
     CODE_INVALID_TARGET_OWNER: "target_owner_uid must be an active human account",
     CODE_IDEMPOTENCY_KEY_REQUIRED: "Idempotency-Key header is required for ownership requests",
+    CODE_REVISION_CONFLICT: "the binding changed while you were acting on it; re-read it and retry",
     CODE_FORBIDDEN: "this credential may not perform this action",
 }
 
@@ -562,6 +572,9 @@ def from_ownership_store_error(exc: BaseException) -> ApiError:
         ownership.CODE_REQUEST_EXPIRED: 410,
         ownership.CODE_NOT_TARGET_OWNER: 403,
         ownership.CODE_ALREADY_DECIDED: 409,
+        # #28 P3 · 条件更新失败：也是 409（「当前状态与你读到的不一致」），
+        # 但与 already_decided 不是一件事 —— 原因进 details.reason，客户端按 code 分支。
+        ownership.CODE_REVISION_CONFLICT: 409,
         ownership.CODE_AGENT_NOT_BOUND: 404,
         ownership.CODE_NOT_OWNER: 403,
         ownership.CODE_INVALID_TARGET_OWNER: 400,
@@ -806,6 +819,7 @@ __all__ = [
     "CODE_OWNERSHIP_EXISTS",
     "CODE_REQUEST_EXPIRED",
     "CODE_REQUEST_NOT_FOUND",
+    "CODE_REVISION_CONFLICT",
     "CONTRACT_DRIFT_CODES",
     "ENVELOPE_CODES",
     "OWNERSHIP_CODES",

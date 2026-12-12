@@ -1512,7 +1512,8 @@ paths:
                   response: {type: object}
         "404": {$ref: "#/components/responses/NotFound"}
 
-  # ── 智能体归属（#28 P2a：申请 / 查询 / 确认 / 拒绝；P2b：撤销 / owner 反查）──
+  # ── 智能体归属（#28 P2a：申请 / 查询 / 确认 / 拒绝；P2b：撤销 / owner 反查；
+  #    P3：写路径的条件更新失败 = 409 `revision_conflict`）──
   #
   # 三个约定钉在这里：
   # 1. **身份只来自凭据**：请求体不接受 `approved_by` / `owner_uid` / `actor_uid`
@@ -1615,6 +1616,10 @@ paths:
         - 请求体**可选**，只认 `reason`（字符串，空串合法）；出现别的字段 ⇒ 400
           `invalid_argument` / `details.reason=unknown_body_field`。
         - 幂等：已 `revoked` 再调仍 200、`revision` 不变（不写第二条 revoke 事件）。
+        - **条件更新**：领域层在事务内读到的 `status=active` 与 `revision` 一起进
+          `WHERE`；命中的不是那一版 ⇒ 409 `revision_conflict`（`details.reason`
+          同码），且整笔回滚 —— 不写事件、不动 `revision`。客户端的动作是重新读绑定
+          再决定（重试安全），不是改参数也不是换人。
       parameters:
         - $ref: "#/components/parameters/AgentUid"
       requestBody:
@@ -1642,6 +1647,11 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404":
           description: 没有归属绑定（agent_not_bound）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 读到的那一版绑定已被并发改动（revision_conflict；本笔事务未写任何事件）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -1680,6 +1690,10 @@ paths:
 
         过期请求 ⇒ 410 `request_expired`（同事务里标 `expired` 并留痕）；
         已经是终态 ⇒ 409 `already_decided`；重复确认同一 owner 幂等返回现状。
+
+        **条件更新**：换绑分支在事务内读到的 `status` 与 `revision` 一起进 `WHERE`；
+        命中的不是那一版 ⇒ 409 `revision_conflict`，且整笔回滚（绑定、授权、请求状态、
+        事件一条都不写）—— 客户端重新读绑定后再确认即可，重试是安全的。
       parameters:
         - $ref: "#/components/parameters/OwnershipRequestId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -1713,7 +1727,7 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
         "409":
-          description: 请求已是终态（already_decided）/ 该 agent 已有别的 active 绑定（ownership_exists）
+          description: 请求已是终态（already_decided）/ 该 agent 已有别的 active 绑定（ownership_exists）/ 读到的那一版绑定已被并发改动（revision_conflict）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -1993,6 +2007,8 @@ components:
             - not_owner
             - invalid_target_owner
             - idempotency_key_required
+            # #28 P3 · 归属写路径的条件更新（CAS）失败（409；读到的那一版已被并发改动）
+            - revision_conflict
             - forbidden
             - rate_limited
             - internal_error

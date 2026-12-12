@@ -215,3 +215,31 @@ def test_revoked_binding_is_403_binding_revoked(world):
 
     assert response.status == 403, response.payload
     assert envelope_of(response)["code"] == subjects.CODE_BINDING_REVOKED
+
+
+# ── #28 P3 · 条件更新冲突（revision_conflict）⇒ 409，三处一张表 ─────────────
+
+
+def test_revision_conflict_maps_to_409_everywhere() -> None:
+    """领域码 → 接口层 409 / 命令层状态表 409：一处真源，两张表不许各写一份。
+
+    ``revision_conflict`` 不是 403（人是对的）也不是 400（参数是对的）—— 客户端
+    的下一步是「重新读绑定再试」，所以只能落在 409（当前状态与读到的不一致）。
+    """
+    from shepherd import identity_ownership as ownership
+
+    assert ownership.CODE_REVISION_CONFLICT == "revision_conflict"
+    assert api_errors.CODE_REVISION_CONFLICT == ownership.CODE_REVISION_CONFLICT
+
+    error = api_errors.from_ownership_store_error(
+        ownership.OwnershipError(ownership.CODE_REVISION_CONFLICT, "内部文案（不搬运）")
+    )
+    assert isinstance(error, api_errors.ApiError)
+    assert error.http_status == 409
+    assert error.code == ownership.CODE_REVISION_CONFLICT
+    assert error.details["reason"] == ownership.CODE_REVISION_CONFLICT
+    assert "内部文案" not in error.message
+
+    assert flow_commands.http_status_for(ownership.CODE_REVISION_CONFLICT) == 409
+    # 契约 enum 里必须登记（``api-v1.yaml`` 的 Error.code），否则信封构造就会拒
+    assert ownership.CODE_REVISION_CONFLICT in api_errors.ENVELOPE_CODES
