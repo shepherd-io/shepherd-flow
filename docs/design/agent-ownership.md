@@ -2,7 +2,7 @@
 
 > 面向读者：改身份层、签发凭据、做门户权限页的贡献者 · 前置阅读：[统一身份](unified-uid.md)、[账号身份](account-identity.md)、[接入与成员](access-and-membership.md)
 >
-> 状态：**P0（数据与领域层）、P1a/P1b（凭据派生 + 运行时 gate）、P1c（运维 CLI）、P2a（申请 / 查询 / 确认 / 拒绝五个端点）、P2b（撤销 + owner 反查）、P3（写路径条件更新 + 快照边界）已实现**。剩余：P4（门户）。本文只描述已落地的那一层，并显式标出后面几层要接的口。
+> 状态：**P0（数据与领域层）、P1a/P1b（凭据派生 + 运行时 gate）、P1c（运维 CLI）、P2a（申请 / 查询 / 确认 / 拒绝五个端点）、P2b（撤销 + owner 反查）、P3（写路径条件更新 + 快照边界）已实现**。**P4（门户）不在内核交付范围**：通用 Web 只服务个人，多人协作由集成方基于 API 自建（见 ADR 2026-12-12）。本文只描述已落地的那一层。
 
 一句话定位：**「这个智能体归谁」是一条有状态的绑定关系，不是凭据上的一个字段** —— 人在自己的身份下确认，之后撤销 / 换绑 / 改授权都留痕，旧凭据按版本线自然失效。
 
@@ -38,7 +38,7 @@
 | `revoked_at` | TEXT NOT NULL DEFAULT '' | 最近一次撤销时间（重新绑定时清空） |
 | `updated_at` | TEXT NOT NULL | 最后变更时间 |
 
-索引 `idx_agent_ownership_owner(owner_uid, status)`：**一个人可以有多个 agent**，门户反查走它。
+索引 `idx_agent_ownership_owner(owner_uid, status)`：**一个人可以有多个 agent**，owner 反查（API / 集成方门户）走它。
 
 ### `agent_ownership_requests` —— 请求
 
