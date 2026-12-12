@@ -221,7 +221,7 @@ P1b 的 `subjects.verified_subject()` 对**没有绑定**的 agent 返回 `agent
 关掉归属级**不关**的四条判据：凭据有效、账号 active、`kind == "agent"`、
 路径 uid 与凭据 uid 逐字相等。它们不在 gate 里就在 handler 里，一条都没放宽。
 其余六个端点（GET 绑定 / GET 请求 / confirm / reject / **DELETE 撤销** /
-**GET owner 反查**）一律走完整五级 gate —— 撤销改的是一条**已存在**的绑定，
+**GET owner 反查**）一律走完整六级 gate —— 撤销改的是一条**已存在**的绑定，
 反查读的是**自己**的名册，两者都没有 bootstrap 例外可讲。
 
 **P2 不放开发凭据的 gate**：申请端点只让「已有凭据、尚未绑定」的 agent 发起申请，
@@ -293,8 +293,8 @@ CLI **只做转接**：解析参数 → 调领域层 → 上屏，不写一行 S
 
 ## 七、本层不做什么
 
-- ~~不改运行时判定~~：**#28 P1b 已接入**，`subjects.verified_subject` 从四级变五级（见下一节）；
-- ~~不动凭据~~：**#28 P1a/P1b 已接入** —— `agent_keys` 增加 `authz_revision`，`mint_key()` 对智能体从绑定派生 owner / revision（不再接受自述），`subjects.verified_subject` 第五级按 revision 判定；人类 / app 路径一行未改；
+- ~~不改运行时判定~~：**#28 P1b 已接入**、**#51 P5a 再接入授权级**，`subjects.verified_subject` 从四级变六级（见下一节）；
+- ~~不动凭据~~：**#28 P1a/P1b 已接入** —— `agent_keys` 增加 `authz_revision`，`mint_key()` 对智能体从绑定派生 owner / revision（不再接受自述），`subjects.verified_subject` 第三级按 revision 判定；人类 / app 路径一行未改；
 - ~~不提供 HTTP~~：**#28 P2a 已接入 5 个端点、P2b 已接入撤销与 owner 反查 2 个端点**（见 §6.1）；HTTP 层不写一条 SQL —— 七条路由全部走 `identity_ownership.OwnershipStore`（撤销与反查也一样）。
 - **不实现并发条件更新**：写方法已在 `BEGIN IMMEDIATE` 里，但「撤销与确认竞争」的显式用例与 `WHERE revision = ...` 的全面收紧属 P3；
 - **不碰 `identities` / `account_bindings`**：身份账本与渠道绑定维持原语义 —— 归属是**人与人之间的关系**，不是渠道绑定。
@@ -307,13 +307,14 @@ CLI **只做转接**：解析参数 → 调领域层 → 上屏，不写一行 S
 
 ---
 
-## 八、运行时判定：核验链从四级变五级（#28 P1b）
+## 八、运行时判定：核验链从五级变六级（#28 P1b + #51 P5a）
 
 ```
-authenticated → account_active → ownership → project_authorized → task_responsible
+authenticated → account_active → ownership → grant → project_authorized → task_responsible
 ```
 
-`ownership` 是第三级（`flow/subjects.py::_check_ownership`），**只对 `kind=agent` 生效**：
+`ownership` 是第三级（`flow/subjects.py::_check_ownership`），`grant` 是第四级
+（`_check_grant`），**两级都只对 `kind=agent` 生效**：
 归属是 agent→human 的关系，人类 / app 主体直接通过（把人类卷进来只会凭空多一个
 失败点，而没有任何安全收益）。
 
@@ -341,6 +342,65 @@ authenticated → account_active → ownership → project_authorized → task_r
 404 则藏在「项目不可见」后面，两者都指错方向。命令层的同一套码走
 `api/app.py::_command_error`（**不在这里登记就会落进 `unmapped_command_code`→500**），
 `flow/commands.py::_HTTP_STATUS` 与接口层同口径（CLI 也读它）。
+
+### 第四级 · 授权（grant，#51 P5a）
+
+判的是「这次动作要的作用域，这个智能体有没有」—— 授权是**天花板**，不是 ACL 的替代
+品：这一级给的是「能不能做这类事」，项目成员与角色仍由下一级判定。
+
+两张**静态**映射收在 `flow/grant_policy.py`，它们是唯一真源：
+
+- `ACTION_GRANT_SCOPE`：`authz.ACTION_MIN_ROLE` 的**每一个** action → 一个 self 作用域，
+  或显式 `None`（永不授予智能体：验收 / Gate 裁定 / 销毁项目 / 管成员）；
+- `ACTION_OWNER_GRANT_SCOPE`：代表 owner 行动时查哪个作用域 —— 有 `:owner` 变体的换成
+  变体，没有的退回 self 作用域；
+- `SCOPE_MIN_ROLE`：授予某作用域所需的最低项目角色（设置期的粗筛；硬边界是运行时按
+  action 逐条判）。
+
+穷尽性由 `tests/test_grant_policy.py` 直接比对两张键集合：只加 `ACTION_MIN_ROLE` 却忘了
+给授权，会让「有项目角色但没有授权」变成一条静默放行路径，测试必须当场红。未知 action
+在运行时是 `unknown_action`（fail closed），不是「不需要授权」。
+
+**身份维度 `X-Shepherd-Acting-As: self|owner`**（#51 P5a）：
+
+- 取值只认 `self` / `owner`（去空白、大小写不敏感；缺省 `self`）；写错 ⇒ 400
+  `invalid_acting_as`（**不**默默当 self —— 那会让客户端以为它声明的维度生效了）；
+- **只对智能体凭据有效**：人类 / app 本来就只有自己的身份，允许它们声明 `owner` 等于把
+  「这个人是谁」变成请求参数 ⇒ 400 `acting_as_not_supported`；
+- **不是 body 字段**：身份维度只来自 header，与「身份只来自凭据」同一条纪律；
+- `self` ⇒ 项目角色按智能体算，但 **owner 的角色也必须够**（owner 天花板）；
+  `owner` ⇒ 项目角色按 owner 算，任务责任仍按智能体算。
+
+**owner 天花板只对「owner 在该项目里有成员行」生效**：owner 不是成员 ⇒ 不施加天花板。
+理由是权力来源 —— 智能体的项目权限来自**项目管理员把它拉进项目**，不是 owner 转移过来
+的；对「不存在的上限」二次折算会把所有「只加智能体、不加 owner」的既有部署在升级当天
+打成 403，并把责任指向一个可能无权加自己进项目的人。
+
+拒绝码两档，互不替代（都 403）：`grant_missing`（作用域没授 / 该动作永不授予智能体，
+下一步找 owner 授权）、`owner_forbidden_role`（授权有但 owner 在目标项目角色不够，下一
+步找 owner 提角色）。合并成一个 `forbidden_role` 会把责任指错人。
+
+两个**不评估**的口径（不评估 ≠ 通过）：
+
+- `check_ownership=False`（仅「申请归属」这个 bootstrap 端点）—— 未绑定谈不上授权；
+- `legacy_unbound`（存量凭据）—— 放行但留痕，**不**替它回填授权。
+
+### 存量绑定的授权回填（#51 P5a）
+
+授权在这一阶段变成运行时判据，而 P5a 之前有一批绑定是绕过 `confirm` 直接写表的（部署
+脚本 / 离线修复 / 夹具）—— 它们有效却一行授权都没有，不回填就会在升级当天全部
+`grant_missing`。
+
+```bash
+shepherd ownership backfill-grants            # 缺省只报告要补谁
+shepherd ownership backfill-grants --apply    # 真的写库
+```
+
+四条边界：只补 `DEFAULT_SELF_GRANTS` 七项（**不推断** owner 组授权，那是 owner 的显式
+决定）；只碰 active 绑定；只补「零授权」的（被刻意收窄到子集的 agent 一律跳过 —— 空集合
+与被收窄在库里长得一样，后者是人的决定）；**不动 revision**（抬版本会让所有在跑凭据立刻
+`authz_stale`，那正是这次升级要避免的事故）。`INSERT OR IGNORE` + 「零授权才补」两条
+一起保证幂等。
 
 ### 存量数据的 reconcile（不是迁移回填）
 
@@ -377,7 +437,7 @@ shepherd ownership confirm --request <request_id> --actor <owner_uid> [--grant .
    - 快照里的 `active` 只说明「导出那一刻是 active」，下一毫秒就可能被撤销。
 2. **旧 revision 的凭据在快照导入后照样失效**：撤销把 `revision` +1 之后，
    凭据记着的旧值永远追不上。导入方不得因为「快照里写着 active + 某个 revision」
-   就把旧凭据复活 —— 唯一判据仍是运行时五级 gate（§八），快照不是判据。
+   就把旧凭据复活 —— 唯一判据仍是运行时六级 gate（§八），快照不是判据。
 3. **撤销不同步快照是刻意的，不是遗漏**：没有回调、没有广播、没有「快照失效通知」。
    归属层只保证**自己库里的读**是当前的；跨系统一致性若靠推送，就要引入重试队列、
    乱序处理与「推送丢了怎么办」—— 那是把一张四行的表变成分布式系统。导入方每次
@@ -400,7 +460,7 @@ shepherd ownership confirm --request <request_id> --actor <owner_uid> [--grant .
 PYTHONPATH=$PWD/src python -m pytest tests/test_identity_ownership.py tests/test_identity_store.py -q
 # #28 P1c 运维 CLI（五组命令 + 幂等重放 + reconcile 只读）
 PYTHONPATH=$PWD/src python -m pytest tests/test_cli_ownership.py -q
-# #28 P1b 运行时 gate（五级链 + 归属五码 403 映射 + 存量凭据）
+# #28 P1b 运行时 gate（六级链 + 归属五码 403 / 授权两码 403 映射 + 存量凭据）
 PYTHONPATH=$PWD/src python -m pytest tests/test_subjects_ownership_gate.py \
   tests/test_api_ownership_errors.py tests/test_flow_subjects.py -q
 # #28 P2a 五个端点（bootstrap 例外只开在申请 / 幂等重放 / 默认七项 / 410 / 403 / 契约）

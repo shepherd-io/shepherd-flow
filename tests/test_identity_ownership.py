@@ -848,3 +848,122 @@ def test_revision_conflict_is_a_registered_stable_code(owned):
     assert CODE_REVISION_CONFLICT == "revision_conflict"
     assert "CODE_REVISION_CONFLICT" in ownership_module.__all__
     assert ownership_module.CODE_REVISION_CONFLICT == CODE_REVISION_CONFLICT
+
+
+# ── #51 P5a · 默认授权回填（backfill_default_grants）────────────────────
+
+
+def _zero_grant_binding(store: OwnershipStore, agent: str = AGENT, owner: str = OWNER):
+    """造「有 active 绑定、但零授权」的形态 —— P5a 之前直接写表留下的那种。"""
+    _bind(store, key=f"k-{agent}", agent=agent, owner=owner)
+    return store.set_grants(agent, owner, [])
+
+
+def test_backfill_fills_defaults_only_for_zero_grant_agents(owned):
+    """有绑定零授权 ⇒ 补默认七项；已有授权 ⇒ 跳过（不覆盖人的决定）。"""
+    _zero_grant_binding(owned, AGENT)
+    _bind(owned, key="k-2", agent=AGENT2)  # confirm 自带默认七项
+
+    report = owned.backfill_default_grants()
+
+    assert report["dry_run"] is False
+    assert report["scanned"] == 2
+    assert report["backfilled"] == [AGENT]
+    assert report["skipped"] == [AGENT2]
+    assert _grants(owned, AGENT) == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+    assert _actions(owned, AGENT)[-1] == "grant"
+
+
+def test_backfill_is_idempotent(owned):
+    """跑第二遍：没有要补的，不新增行、不再写事件。"""
+    _zero_grant_binding(owned)
+    first = owned.backfill_default_grants()
+    events_after_first = len(owned.list_events(AGENT))
+    grants_after_first = _grants(owned)
+
+    second = owned.backfill_default_grants()
+
+    assert first["backfilled"] == [AGENT]
+    assert second["backfilled"] == []
+    assert second["skipped"] == [AGENT]
+    assert _grants(owned) == grants_after_first
+    assert len(owned.list_events(AGENT)) == events_after_first
+
+
+def test_backfill_dry_run_writes_nothing(owned, identity_db):
+    """``dry_run`` 只报告要补谁：授权行与事件一条都不多。"""
+    _zero_grant_binding(owned)
+    before_bytes = identity_db.read_bytes()
+    events_before = owned.list_events(AGENT)
+
+    report = owned.backfill_default_grants(dry_run=True)
+
+    assert report["dry_run"] is True
+    assert report["backfilled"] == [AGENT]
+    assert _grants(owned) == set()
+    assert owned.list_events(AGENT) == events_before
+    assert identity_db.read_bytes() == before_bytes
+
+
+def test_backfill_skips_revoked_bindings(owned):
+    """``revoked`` 的绑定一行都不动：它的授权基线要靠重新 request+confirm 重建。"""
+    _bind(owned)
+    owned.revoke(AGENT, OWNER, reason="测试撤销")
+    before_grants = _grants(owned)
+    before_events = len(owned.list_events(AGENT))
+
+    report = owned.backfill_default_grants()
+
+    assert report["scanned"] == 0
+    assert report["backfilled"] == []
+    assert _grants(owned) == before_grants
+    assert len(owned.list_events(AGENT)) == before_events
+
+
+def test_backfill_does_not_bump_revision(owned):
+    """不动 revision：回填不是授权变更，抬版本会让在跑的凭据立刻 ``authz_stale``。"""
+    binding = _zero_grant_binding(owned)
+    assert binding.revision == 2  # request(1) → confirm(1) → set_grants([]) 抬到 2
+
+    owned.backfill_default_grants()
+
+    assert owned.get_binding(AGENT).revision == 2
+    assert _credential_usable(owned.get_binding(AGENT), 2) is True
+
+
+def test_backfill_never_adds_owner_scopes(owned):
+    """只补 self 七项：「代表 owner 行动」是 owner 的显式决定，回填不代劳。"""
+    _zero_grant_binding(owned)
+
+    owned.backfill_default_grants()
+
+    assert _grants(owned) == {(scope, "self") for scope in DEFAULT_SELF_GRANTS}
+    assert all(acting == "self" for _scope, acting in _grants(owned))
+    assert not any(scope.endswith(":owner") for scope, _acting in _grants(owned))
+
+
+def test_backfill_keeps_a_deliberate_subset_untouched(owned):
+    """「被刻意收窄到一个子集」与「零授权」在库里不一样：前者跳过。"""
+    _bind(owned)
+    owned.set_grants(AGENT, OWNER, ["issue:read"])
+
+    report = owned.backfill_default_grants()
+
+    assert report["backfilled"] == []
+    assert report["skipped"] == [AGENT]
+    assert _grants(owned) == {("issue:read", "self")}
+
+
+def test_backfill_records_the_actor_in_the_event(owned):
+    """离线运维可以留下操作人；缺省记 ``system``（与 set_grants 的事件同表）。"""
+    _zero_grant_binding(owned)
+
+    owned.backfill_default_grants(actor_uid=KEEPER)
+
+    event = owned.list_events(AGENT)[-1]
+    assert (event["action"], event["actor_uid"], event["actor_kind"]) == (
+        "grant",
+        KEEPER,
+        "system",
+    )
+    assert event["reason"].startswith("backfill:")

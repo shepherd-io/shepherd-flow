@@ -413,14 +413,44 @@ def grants_of(agent_uid: str, *, path: str | None = None) -> list[Grant]:
     if conn is None:
         return []
     try:
-        if not guard.has_table(conn, "agent_permission_grants"):
-            return []
-        rows = conn.execute(
-            "SELECT * FROM agent_permission_grants WHERE agent_uid = ?"
-            " ORDER BY acting_as, scope",
-            (agent,),
-        )
-        return [_grant_from_row(row) for row in rows]
+        return load_grants(conn, agent)
+    finally:
+        guard.close_quietly(conn)
+
+
+def load_grants(conn: sqlite3.Connection, agent_uid: str) -> list[Grant]:
+    """从**已有连接**读某 agent 的授权集合（**不做 uid 形状校验**）。
+
+    与 :func:`load_binding` 同一口径、同一理由：运行时 gate（``flow/subjects``）
+    拿到的 uid 是凭据里那一行字面值，可能是历史遗留的短名 —— 「形状不合格」不等于
+    「没有授权」，但判定结果都是 fail closed（查不到就是 ``[]``），所以不在这里抛错。
+    uid 形状校验留给写入口（:func:`normalize_grants` / :func:`_uid`）。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    if not guard.has_table(conn, "agent_permission_grants"):
+        return []
+    rows = conn.execute(
+        "SELECT * FROM agent_permission_grants WHERE agent_uid = ?"
+        " ORDER BY acting_as, scope",
+        (str(agent_uid or "").strip(),),
+    )
+    return [_grant_from_row(row) for row in rows]
+
+
+def grant_rows_of(agent_uid: str, *, path: str | None = None) -> list[Grant]:
+    """运行时 gate 用的授权读取（自己开**只读**账本；不建库、不校验 uid 形状）。
+
+    与 :func:`grants_of` 的唯一差别就是最后那条：那个是运维 CLI 的入口（uid 由人输入，
+    形状必须合法）；这个在**每一次受保护的请求**上跑，形状不合格只按「没有授权」处理。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    conn = open_identity_db(path)
+    if conn is None:
+        return []
+    try:
+        return load_grants(conn, agent_uid)
     finally:
         guard.close_quietly(conn)
 
@@ -1304,6 +1334,110 @@ class OwnershipStore:
         )
         return [_grant_from_row(row) for row in rows]
 
+    def backfill_default_grants(
+        self,
+        *,
+        actor_uid: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """给「有 active 绑定、但一条授权都没有」的智能体补上默认 self 七项。
+
+        为什么需要它：``#51 P5a`` 起授权变成**运行时**判据 —— 绑定有效但没有授权行的
+        智能体，下一次受保护调用就会 ``grant_missing``。P5a 之前建立的绑定里有一批
+        正是这种形态（``confirm`` 之外的路径直接写表：部署脚本、离线修复、测试夹具），
+        不回填就会在升级当天把在跑的智能体按在地上。
+
+        🔴 四条边界（每条都有对应用例）：
+
+        1. **只补默认 self 七项**（``DEFAULT_SELF_GRANTS``）：**不推断** owner 组授权 ——
+           「代表 owner 行动」是 owner 的显式决定，不能由一次回填代劳。
+        2. **只碰 active 绑定**：``revoked`` 的绑定一行都不动（它下次要重新 request +
+           confirm，届时按当时的授权基线重写）。
+        3. **只补「零授权」的**：已有任何一行授权的 agent 一律跳过 —— 空集合与
+           「被刻意收窄到一个子集」在库里看起来一样，但后者是人的决定，不该被覆盖。
+        4. **不动 revision**：回填不是授权变更（不是 ``set_grants``）。抬 revision 会让
+           所有在跑的凭据立刻 ``authz_stale`` —— 那正好是这次升级要避免的事故。
+           审计照样写一条 ``grant`` 事件（``actor_kind=system``），带当前 revision。
+
+        幂等：``INSERT OR IGNORE`` + 「零授权才补」两条一起保证重复执行不新增行、
+        不重复写事件（第二次跑时这些 agent 已有授权 ⇒ 进 skipped）。
+
+        Args:
+            actor_uid: 记进审计的操作人（离线运维留空即 ``system``）。
+            dry_run: 只报告要补谁，**一个字节都不写**。
+
+        Returns:
+            ``{"dry_run", "scanned", "backfilled", "skipped", "scopes"}`` ——
+            ``backfilled`` / ``skipped`` 是排好序的 uid 列表（可审计、可对照）。
+        """
+        actor = str(actor_uid or "").strip()
+        defaults = normalize_grants(DEFAULT_SELF_GRANTS)
+        scopes = [scope for scope, _acting in defaults]
+
+        def _probe(conn: sqlite3.Connection) -> tuple[list[str], list[str]]:
+            rows = conn.execute(
+                "SELECT * FROM agent_ownership WHERE status = 'active' ORDER BY agent_uid"
+            ).fetchall()
+            todo: list[str] = []
+            done: list[str] = []
+            for row in rows:
+                binding = _ownership_from_row(row)
+                granted = conn.execute(
+                    "SELECT 1 FROM agent_permission_grants WHERE agent_uid = ? LIMIT 1",
+                    (binding.agent_uid,),
+                ).fetchone()
+                (done if granted is not None else todo).append(binding.agent_uid)
+            return todo, done
+
+        if dry_run:
+            todo, done = _probe(self.store.connection)
+            return {
+                "dry_run": True,
+                "scanned": len(todo) + len(done),
+                "backfilled": todo,
+                "skipped": done,
+                "scopes": scopes,
+            }
+
+        todo: list[str] = []
+        done: list[str] = []
+        with self.store.transaction() as conn:
+            todo, done = _probe(conn)
+            now = _now()
+            for agent in todo:
+                for scope, acting in defaults:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO agent_permission_grants"
+                        " (agent_uid, scope, acting_as, granted_by, granted_at)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (agent, scope, acting, actor or SYSTEM_ACTOR_KIND, now),
+                    )
+                binding = _ownership_row(conn, agent)
+                _event(
+                    conn,
+                    agent_uid=agent,
+                    owner_uid=binding.owner_uid if binding is not None else "",
+                    action="grant",
+                    actor_uid=actor,
+                    actor_kind=SYSTEM_ACTOR_KIND,
+                    revision=int(binding.revision) if binding is not None else 0,
+                    reason=f"backfill: {_scope_summary(defaults)}",
+                )
+        if todo:
+            logger.info(
+                "[ownership] 默认授权回填 agent=%d skipped=%d scopes=%d",
+                len(todo),
+                len(done),
+                len(defaults),
+            )
+        return {
+            "dry_run": False,
+            "scanned": len(todo) + len(done),
+            "backfilled": todo,
+            "skipped": done,
+            "scopes": scopes,
+        }
+
     def has_grant(
         self,
         agent_uid: str,
@@ -1390,10 +1524,12 @@ __all__ = [
     "OwnershipStore",
     "agents_of",
     "binding_of",
+    "grant_rows_of",
     "grants_of",
     "hash_token",
     "is_agent",
     "load_binding",
+    "load_grants",
     "normalize_grants",
     "open_identity_db",
     "scope_acting_as",

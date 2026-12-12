@@ -93,6 +93,41 @@ def add_member(
         ),
     )
     conn.commit()
+    # #51 P5a：给「已绑定、刚进项目」的智能体补上全部 self 授权。
+    # 夹具的职责是把**授权这一层**铺平，让用例验到它本来要验的那一层（项目角色 /
+    # 任务责任）；授权级本身由 ``test_subjects_ownership_gate`` /
+    # ``test_api_ownership_errors`` 专门验，那里用 ``bind_agent(grants=…)`` 精确控制。
+    # 只在**绑定已经存在**时补（先 bind 后 add_member 的顺序），因此不影响「先 add_member
+    # 再 bind」的用例 —— 那些用例自己决定授权集合。
+    if not revoked:
+        _top_up_self_grants(uid)
+
+
+def _top_up_self_grants(uid: str) -> None:
+    """按「全部 self 作用域」补授权（幂等；人类 / app / 未绑定 ⇒ 什么都不做）。"""
+    from shepherd import identity_ownership as ownership
+
+    binding = ownership.binding_of(uid)
+    if binding is None or binding.status != "active":
+        return
+    with ownership.OwnershipStore() as store:
+        conn = store.store.connection
+        # 身份库与 flow 库可能是两个文件：``accounts`` 不在本库时按 agent 处理
+        # （有 active 绑定本身就是 agent 的充分证据），查不到表不算错。
+        try:
+            kind = conn.execute("SELECT kind FROM accounts WHERE uid = ?", (uid,)).fetchone()
+        except sqlite3.OperationalError:
+            kind = None
+        if kind is not None and str(kind["kind"]) != "agent":
+            return
+        for scope in ownership.SELF_SCOPES:
+            conn.execute(
+                "INSERT OR IGNORE INTO agent_permission_grants"
+                " (agent_uid, scope, acting_as, granted_by, granted_at)"
+                " VALUES (?, ?, 'self', 'test-member-topup', ?)",
+                (uid, scope, "2026-01-01 00:00:00"),
+            )
+        conn.commit()
 
 
 def add_account(
@@ -121,6 +156,7 @@ def bind_agent(
     revision: int = 1,
     owner_kind: str = "human",
     owner_status: str = "active",
+    grants: tuple[str, ...] | None = None,
 ) -> int:
     """在**测试身份账本**里落一条归属绑定，返回绑定版本（= 凭据该记的 ``authz_revision``）。
 
@@ -128,6 +164,10 @@ def bind_agent(
     （``mint_key`` 会拒），P1b 起**每次核验**都要过归属级（绑定有效 + 凭据版本一致 +
     owner 还活着），所以夹具必须显式造出这套事实 —— 否则既有用例会因为「agent 没主」
     而全红，而那并不是这些用例要验的东西。
+
+    #51 P5a 起还要过**授权级**：``confirm`` 落下的那一行本来就带默认 self 七项
+    （``DEFAULT_SELF_GRANTS``），夹具照抄这个语义 —— 否则每个用例都会先撞
+    ``grant_missing``。要造「有绑定但没授权」的负例，显式传 ``grants=()``。
 
     四条刻意的取舍：
 
@@ -149,8 +189,10 @@ def bind_agent(
         revision: 绑定版本（撤销后重新绑定要 +1，模拟真源的状态机）。
         owner_kind: owner 的主体类型（``human`` / ``app`` / ``agent``）。
         owner_status: owner 的状态（``active`` / ``disabled`` …）。
+        grants: 授权集合（缺省 ``DEFAULT_SELF_GRANTS`` = ``confirm`` 的基线；
+            ``()`` = 有绑定但零授权，用于 ``grant_missing`` 负例）。
     """
-    from shepherd.identity_ownership import OwnershipStore
+    from shepherd.identity_ownership import DEFAULT_SELF_GRANTS, OwnershipStore
 
     agent = str(uid or "").strip()
     owner = str(owner_uid or "").strip() or f"{agent}-owner"
@@ -184,9 +226,26 @@ def bind_agent(
                     now,
                 ),
             )
+            # 授权行与绑定同事务（真源 ``confirm`` 就是这个语义）：默认 self 七项。
+            # 先清后插 —— 同一个 uid 在不同用例里换授权集合时不会留下上一轮的残渣。
+            conn.execute(
+                "DELETE FROM agent_permission_grants WHERE agent_uid = ?", (agent,)
+            )
+            for scope in DEFAULT_SELF_GRANTS if grants is None else grants:
+                conn.execute(
+                    "INSERT OR IGNORE INTO agent_permission_grants"
+                    " (agent_uid, scope, acting_as, granted_by, granted_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (agent, str(scope), _acting_as_of(scope), "test-fixture", now),
+                )
     finally:
         store.close()
     return int(revision)
+
+
+def _acting_as_of(scope: str) -> str:
+    """作用域自带身份维度（``:owner`` 后缀 ⇒ ``owner``，其余 ⇒ ``self``）。"""
+    return "owner" if str(scope).endswith(":owner") else "self"
 
 
 class Subject:
