@@ -182,6 +182,22 @@ CODE_OWNER_INACTIVE = "owner_inactive"
 #: 「归属层拒绝但原因缺失」时的中性兜底码（不能拿某个具体原因冒充）。
 CODE_PERMISSION_DENIED = "permission_denied"
 
+# #28 P2a · 归属请求 / 确认 / 拒绝（``api`` 的五个端点）。码的真源在
+# ``identity_ownership``（一个码只有一个字面量），这里只登记「本服务会发出去」。
+CODE_OWNERSHIP_EXISTS = "ownership_exists"
+CODE_REQUEST_NOT_FOUND = "request_not_found"
+CODE_REQUEST_EXPIRED = "request_expired"
+CODE_NOT_TARGET_OWNER = "not_target_owner"
+CODE_ALREADY_DECIDED = "already_decided"
+#: 绑定存在但不是 active / 不是 owner 本人 —— 读侧与撤销共用一个码（``not_owner``）。
+CODE_NOT_OWNER = "not_owner"
+#: 目标 owner 不是可用的人类主体（查不到 / 非 human / 已停用）。
+CODE_INVALID_TARGET_OWNER = "invalid_target_owner"
+#: 「申请归属」端点必须带 ``Idempotency-Key``（缺了就没法回答「这是不是同一次申请」）。
+CODE_IDEMPOTENCY_KEY_REQUIRED = "idempotency_key_required"
+#: 主体种类不对（app / 未知）或 agent 动了别人的资源 —— 已认证，缺的是身份资格。
+CODE_FORBIDDEN = "forbidden"
+
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
 OWNERSHIP_CODES: frozenset[str] = frozenset(
@@ -274,6 +290,16 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         # #28 P1b · 归属运行时 gate（403 一档）
         *OWNERSHIP_CODES,
         CODE_PERMISSION_DENIED,
+        # #28 P2a · 归属请求 / 确认 / 拒绝（400 / 403 / 404 / 409 / 410）
+        CODE_OWNERSHIP_EXISTS,
+        CODE_REQUEST_NOT_FOUND,
+        CODE_REQUEST_EXPIRED,
+        CODE_NOT_TARGET_OWNER,
+        CODE_ALREADY_DECIDED,
+        CODE_NOT_OWNER,
+        CODE_INVALID_TARGET_OWNER,
+        CODE_IDEMPOTENCY_KEY_REQUIRED,
+        CODE_FORBIDDEN,
     }
 )
 
@@ -378,6 +404,16 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_OWNER_MISMATCH: "the binding owner and the credential owner disagree; mint a new key",
     CODE_OWNER_INACTIVE: "the agent's owner is missing or not active",
     CODE_PERMISSION_DENIED: "the agent is not granted this scope",
+    # #28 P2a · 归属请求 / 确认 / 拒绝（message 只描述「怎么办」，不含任何 uid / token）
+    CODE_OWNERSHIP_EXISTS: "this agent already has an active owner; revoke before rebinding",
+    CODE_REQUEST_NOT_FOUND: "ownership request not found",
+    CODE_REQUEST_EXPIRED: "ownership request expired; request again",
+    CODE_NOT_TARGET_OWNER: "only the target owner may act on this ownership request",
+    CODE_ALREADY_DECIDED: "this ownership request is already decided",
+    CODE_NOT_OWNER: "only the bound owner may read or change this agent",
+    CODE_INVALID_TARGET_OWNER: "target_owner_uid must be an active human account",
+    CODE_IDEMPOTENCY_KEY_REQUIRED: "Idempotency-Key header is required for ownership requests",
+    CODE_FORBIDDEN: "this credential may not perform this action",
 }
 
 
@@ -487,6 +523,62 @@ def from_ownership_error(exc: BaseException) -> ApiError:
     """
     code = str(getattr(exc, "code", "") or "").strip()
     return ownership_denied(code or CODE_PERMISSION_DENIED)
+
+
+def from_ownership_store_error(exc: BaseException) -> ApiError:
+    """``identity_ownership.OwnershipError`` ⇒ API 信封（#28 P2a 的稳定映射表）。
+
+    与 :func:`from_ownership_error` 的分工：那一份是**运行时 gate**的结论（一律 403），
+    这一份是**归属领域写方法**的失败（``OwnershipStore.request_binding`` /
+    ``confirm`` / ``reject``），状态码按「客户端下一步该做什么」分档：
+
+    - ``409`` 已存在 / 已决定 —— 换个人或先撤销，不是重试就能过
+    - ``404`` 请求或绑定不存在 —— 去查 id
+    - ``410`` 请求过期 —— 重新发起
+    - ``403`` 人不对 —— 换凭据
+    - ``400`` 参数不成立（含 ``invalid_uid`` / ``invalid_ttl`` / 授权清单类拒绝）
+
+    🔴 **message 不搬运领域文案**：``OwnershipError.message`` 里有 uid / owner 原文，
+    照抄进响应就是身份泄露。这里只用 :data:`_DEFAULT_MESSAGES` 的静态文案，
+    机器事实走 ``details.reason``（就是领域层的稳定 code）。
+    未登记的码不猜：落 ``500 internal_error`` 并点名字面量，宁可显眼。
+    """
+    from shepherd import identity_ownership as ownership
+
+    code = str(getattr(exc, "code", "") or "").strip()
+    #: 码 → HTTP 状态。键一律取自领域层常量（不在这里另写字面量）。
+    status_by_code: dict[str, int] = {
+        ownership.CODE_OWNERSHIP_EXISTS: 409,
+        ownership.CODE_REQUEST_NOT_FOUND: 404,
+        ownership.CODE_REQUEST_EXPIRED: 410,
+        ownership.CODE_NOT_TARGET_OWNER: 403,
+        ownership.CODE_ALREADY_DECIDED: 409,
+        ownership.CODE_AGENT_NOT_BOUND: 404,
+        ownership.CODE_NOT_OWNER: 403,
+        ownership.CODE_INVALID_TARGET_OWNER: 400,
+        ownership.CODE_INVALID_UID: 400,
+        ownership.CODE_INVALID_TTL: 400,
+        ownership.CODE_INVALID_ACTOR_KIND: 400,
+        ownership.CODE_INVALID_IDEMPOTENCY_KEY: 400,
+        ownership.CODE_UNKNOWN_SCOPE: 400,
+        ownership.CODE_SCOPE_NOT_GRANTABLE: 400,
+        ownership.CODE_ACTING_AS_MISMATCH: 400,
+    }
+    status = status_by_code.get(code)
+    if status is None:
+        return internal_error(f"unmapped_ownership_code:{code or 'empty'}")
+    if status == 400:
+        # 参数形状类：契约只认 ``invalid_argument``，具体原因进 details.reason。
+        return ApiError(
+            code=CODE_INVALID_ARGUMENT,
+            http_status=400,
+            details={"reason": code},
+        )
+    return ApiError(
+        code=code,
+        http_status=status,
+        details={"reason": code},
+    )
 
 
 def story_hidden(reason: str, *, level: str = "project_authorized") -> ApiError:
@@ -696,6 +788,15 @@ __all__ = [
     "CODE_ISSUE_BATCH_COUNT_MISMATCH",
     "CODE_TASK_HAS_DELIVERY",
     "CODE_PROJECT_NOT_EMPTY",
+    "CODE_ALREADY_DECIDED",
+    "CODE_FORBIDDEN",
+    "CODE_IDEMPOTENCY_KEY_REQUIRED",
+    "CODE_INVALID_TARGET_OWNER",
+    "CODE_NOT_OWNER",
+    "CODE_NOT_TARGET_OWNER",
+    "CODE_OWNERSHIP_EXISTS",
+    "CODE_REQUEST_EXPIRED",
+    "CODE_REQUEST_NOT_FOUND",
     "CONTRACT_DRIFT_CODES",
     "ENVELOPE_CODES",
     "OWNERSHIP_CODES",
@@ -703,6 +804,7 @@ __all__ = [
     "account_disabled",
     "forbidden_role",
     "from_ownership_error",
+    "from_ownership_store_error",
     "from_subject_code",
     "identity_lookup_error",
     "internal_error",
