@@ -1,0 +1,227 @@
+"""团队规范加载器测试 · ``context/agents_md.py``.
+
+覆盖（对应 design/agents-md.md 的规则编号）：
+
+1. 只有实例文件 ⇒ 一段，标题是 instance
+2. 实例 + profile ⇒ 顺序 instance 在前、profile 在后
+3. instance + profile + project ⇒ 三段按由宽到窄排列
+4. 三份都不存在 ⇒ 空串
+5. 空白文件跳过，不产生空标题
+6. 不缓存：改文件后立刻看到新内容
+7. ``SHEPHERD_HOME`` 指向临时目录 ⇒ 路径跟随，不读真实 home
+8. 单文件超过 64 KiB ⇒ 截断标记存在、长度受限
+9. 非普通文件（同名目录）⇒ 跳过
+10. 只认大写 ``AGENTS.md``，不做 ``agents.md`` 小写兜底
+11. 三份都超限 ⇒ 总注入受 128 KiB 约束
+"""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from shepherd.context.agents_md import (
+    MAX_FILE_BYTES,
+    MAX_TOTAL_BYTES,
+    load_agents_md,
+)
+from shepherd.paths import (
+    get_instance_agents_path,
+    get_profile_agents_path,
+    get_project_agents_path,
+)
+
+INSTANCE_HEADING = "## 团队规范 · AGENTS.md（instance）"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """把 ``SHEPHERD_HOME`` 指向临时目录（不碰真实实例数据）。"""
+    root = tmp_path / "shepherd-home"
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SHEPHERD_HOME", str(root))
+    # profiles 根也要跟着走，否则会读到真实 profiles/<id>/AGENTS.md
+    monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)
+    return root
+
+
+def _write(path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+# ── 1. 只有实例文件 ────────────────────────────────
+
+def test_instance_only(home):
+    _write(home / "AGENTS.md", "实例团队规范：先读文档再动手。\n")
+
+    text = load_agents_md("alpha")
+
+    assert INSTANCE_HEADING in text
+    assert "先读文档再动手" in text
+    # 只有一份文件 ⇒ 只有一段（实例标题出现一次）
+    assert text.count("## 团队规范 · AGENTS.md（") == 1
+    # 顺序即优先级，文案必须写明
+    assert "越靠后越具体" in text
+
+
+# ── 2. 实例 + profile ──────────────────────────────
+
+def test_instance_then_profile(home):
+    _write(home / "AGENTS.md", "实例级：提交前跑预检。\n")
+    _write(home / "profiles" / "alpha" / "AGENTS.md", "alpha 级：只改自己的目录。\n")
+
+    text = load_agents_md("alpha")
+
+    i_instance = text.index("（instance）")
+    i_profile = text.index("（profile:alpha）")
+    assert i_instance < i_profile, "顺序必须是 instance → profile（由宽到窄）"
+    assert text.index("提交前跑预检") < text.index("只改自己的目录")
+
+
+# ── 3. 三份都有（传 project_id）────────────────────
+
+def test_instance_profile_project_order(home):
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+    _write(home / "profiles" / "alpha" / "AGENTS.md", "PROFILE-BODY\n")
+    _write(home / "projects" / "shepherd" / "AGENTS.md", "PROJECT-BODY\n")
+
+    text = load_agents_md("alpha", project_id="shepherd")
+
+    order = [
+        text.index("（instance）"),
+        text.index("（profile:alpha）"),
+        text.index("（project:shepherd）"),
+    ]
+    assert order == sorted(order)
+    assert text.index("INSTANCE-BODY") < text.index("PROFILE-BODY") < text.index("PROJECT-BODY")
+
+
+def test_project_ignored_when_project_id_empty(home):
+    _write(home / "projects" / "shepherd" / "AGENTS.md", "PROJECT-BODY\n")
+
+    assert load_agents_md("alpha") == ""
+    assert "PROJECT-BODY" in load_agents_md("alpha", project_id="shepherd")
+
+
+# ── 4. 全都不存在 ──────────────────────────────────
+
+def test_nothing_exists_returns_empty(home):
+    assert load_agents_md("alpha", project_id="shepherd") == ""
+
+
+# ── 5. 空白文件跳过 ────────────────────────────────
+
+def test_blank_file_skipped(home):
+    _write(home / "AGENTS.md", "   \n\n\t\n")
+    _write(home / "profiles" / "alpha" / "AGENTS.md", "PROFILE-BODY\n")
+
+    text = load_agents_md("alpha")
+
+    assert "（instance）" not in text, "空白文件不得产生空标题"
+    assert "（profile:alpha）" in text
+    assert text.count("## 团队规范 · AGENTS.md（") == 1
+
+
+# ── 6. 不缓存 ──────────────────────────────────────
+
+def test_no_cache_rereads_every_call(home):
+    path = home / "AGENTS.md"
+    _write(path, "第一版：先读文档。\n")
+    assert "第一版" in load_agents_md("alpha")
+
+    _write(path, "第二版：先写测试。\n")
+    second = load_agents_md("alpha")
+    assert "第二版" in second
+    assert "第一版" not in second
+
+
+# ── 7. 路径跟随 SHEPHERD_HOME ──────────────────────
+
+def test_paths_follow_shepherd_home(home):
+    assert get_instance_agents_path() == os.path.join(str(home), "AGENTS.md")
+    assert get_profile_agents_path("alpha") == os.path.join(str(home), "profiles", "alpha", "AGENTS.md")
+    assert get_project_agents_path("shepherd") == os.path.join(
+        str(home), "projects", "shepherd", "AGENTS.md"
+    )
+    # 真实 home 里的同名文件绝不能混进来
+    assert os.path.expanduser("~/.shepherd/AGENTS.md") != get_instance_agents_path()
+
+
+# ── 8. 单文件 64 KiB 截断 ──────────────────────────
+
+def test_single_file_truncated_at_64k(home):
+    original = "x" * (MAX_FILE_BYTES + 5000)
+    _write(home / "AGENTS.md", original)
+
+    text = load_agents_md("alpha")
+
+    assert "已截断，原文" in text
+    assert f"原文 {len(original.encode('utf-8'))} 字节" in text
+    # 正文被截到 64 KiB 附近（加标题与截断标记，不该到原文大小）
+    assert len(text.encode("utf-8")) < MAX_FILE_BYTES + 4096
+
+
+# ── 9. 非普通文件跳过 ──────────────────────────────
+
+def test_non_regular_file_skipped(home):
+    (home / "AGENTS.md").mkdir(parents=True)  # 同名目录
+    _write(home / "profiles" / "alpha" / "AGENTS.md", "PROFILE-BODY\n")
+
+    text = load_agents_md("alpha")
+
+    assert "（instance）" not in text
+    assert "PROFILE-BODY" in text
+
+
+def test_broken_symlink_skipped(home):
+    (home / "AGENTS.md").symlink_to(home / "missing-target.md")
+
+    assert load_agents_md("alpha") == ""
+
+
+# ── 10. 只认大写 ───────────────────────────────────
+
+def test_lowercase_agents_md_not_read(home):
+    _write(home / "agents.md", "小写文件是私有笔记，不该被当成团队规范。\n")
+
+    assert load_agents_md("alpha") == ""
+
+
+# ── 11. 总量 128 KiB ───────────────────────────────
+
+def test_total_cap(home):
+    _write(home / "AGENTS.md", "i" * (MAX_FILE_BYTES - 100))
+    _write(home / "profiles" / "alpha" / "AGENTS.md", "p" * (MAX_FILE_BYTES - 100))
+    _write(home / "projects" / "shepherd" / "AGENTS.md", "r" * (MAX_FILE_BYTES - 100))
+
+    text = load_agents_md("alpha", project_id="shepherd")
+
+    # 按顺序吃满：前两份进得来（第二份被总量截断），第三份必须**明说**未注入
+    assert "（instance）" in text
+    assert "（profile:alpha）" in text
+    assert "总注入上限" in text
+    assert "以下文件未注入：project:shepherd" in text
+    # 总量受 128 KiB 约束（标题/说明/截断标记只占几百字节余量）
+    assert len(text.encode("utf-8")) <= MAX_TOTAL_BYTES + 1024
+
+
+# ── 12. 零副作用 ───────────────────────────────────
+
+def test_loading_creates_nothing(home):
+    """加载器只读：没有文件时不建文件，有文件时也不建新东西。
+
+    「不创建任何目录或文件」是验收项（design/agents-md.md §七）：
+    `paths.get_*_agents_path()` 只返回路径，加载器只 `open(..., "rb")`。
+    """
+    before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    assert load_agents_md("alpha", project_id="shepherd") == ""
+    after = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    assert after == before, "没有文件时不得创建任何目录/文件"
+
+    _write(home / "AGENTS.md", "实例团队规范\n")
+    before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    assert "实例团队规范" in load_agents_md("alpha", project_id="shepherd")
+    after = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    assert after == before, "有文件时也不得创建目录/文件（项目级不存在就不建）"

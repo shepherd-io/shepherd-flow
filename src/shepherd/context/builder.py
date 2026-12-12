@@ -1,7 +1,7 @@
 """Context Builder — 三区框架 · Three-Zone Architecture.
 
 三区注入管线（按稳定度递减）：
-  Zone 1 · Identity（★★★★★）: soul → tool_use_enforcement → output_rules
+  Zone 1 · Identity（★★★★★）: soul → tool_use_enforcement → output_rules → 边界 → agents_md
   Zone 2 · Environment（★★★☆☆）: skill_index → tool_defs → memories → user_profile → shared_memory
   Zone 3 · Task（★☆☆☆☆）: perceived_signals → flow_instructions
 
@@ -463,13 +463,15 @@ class ContextBuilder:
         language: str = "zh",           # 语言设置（zh=中文, en=英文），从 shared.yaml 读取
         mode: str = "production",       # 自我防护模式（production | developer），影响边界规则注入
                                         # （唯一来源：profile.yaml developer_mode 开关 · v2.5）
+        agents_md: str = "",            # 团队规范（instance/profile/project AGENTS.md 已装配好）
+                                        # 由 context/agents_md.load_agents_md() 产出，空串 ⇒ 不加
     ) -> tuple[AgentContext]:
         """构建完整 Agent 上下文。
 
         返回 AgentContext。
 
         三区注入管线（按稳定度递减）：
-        Zone 1 · Identity: soul → tool_use_enforcement → output_rules
+        Zone 1 · Identity: soul → tool_use_enforcement → output_rules → 边界 → agents_md
         Zone 2 · Environment: skill_index → tool_defs → memories → user_profile → shared_memory
         Zone 3 · Task: perceived_signals → flow_instructions
         非注入区: mode_classify → history → token_budget/compress
@@ -510,6 +512,12 @@ class ContextBuilder:
             ctx.system_parts.append(DEVELOPER_BOUNDARIES)
         else:
             ctx.system_parts.append(PRODUCTION_BOUNDARIES)
+
+        # [3.7] 团队规范 · AGENTS.md（instance / profile / project 已由加载器装配）★
+        #        属于**身份层**（与 SOUL 同级），不是环境层 ⇒ 放在边界规则之后、
+        #        Zone 1→2 分隔之前。空串 ⇒ 一个字节都不加（不留空标题）。
+        if agents_md and agents_md.strip():
+            ctx.system_parts.append(agents_md)
 
         # Zone 1→2 分隔 · Identity → Environment
         ctx.system_parts.append(

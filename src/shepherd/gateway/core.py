@@ -3056,6 +3056,20 @@ class ContextAssembler:
                     # Profile layer — uppercase SOUL.md first, lowercase soul.md legacy fallback
                     soul_md = _load_profile_soul(profile_id)
 
+                # 团队规范 · AGENTS.md（实例 → profile）——
+                # 加载器自己吞掉所有异常（缺失 / 非普通文件 / 读失败 ⇒ 跳过），
+                # 这里再兜一层：**绝不让** AGENTS.md 的问题把上下文拖进 fallback。
+                agents_md = ""
+                try:
+                    from shepherd.context.agents_md import load_agents_md
+
+                    agents_md = load_agents_md(profile_id)
+                except Exception as exc:  # noqa: BLE001 - 团队规范注入失败不得降级上下文
+                    logger.warning(
+                        "ContextAssembler: AGENTS.md load failed for %s: %s",
+                        profile_id, exc,
+                    )
+
                 ctx = await self.context_builder.build(
                     soul_md=soul_md,
                     output_rules="",
@@ -3068,6 +3082,7 @@ class ContextAssembler:
                     model_name=model_name,
                     language=self._get_language(profile_id),
                     mode=self._get_mode(profile_id),
+                    agents_md=agents_md,
                 )
                 return ctx
             except Exception as exc:

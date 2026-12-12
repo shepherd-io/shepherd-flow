@@ -127,6 +127,7 @@
 | [design/coding-flow.md](design/coding-flow.md) | `src/shepherd/skills/coding-flow/`、`coding-philosophy/`、`code-review-flow/`、`src/shepherd/gateway/flow_enforcer.py` |
 | [design/i18n.md](design/i18n.md) | `src/shepherd/locales.py`、`locales/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/`、`src/shepherd/tools/session_search.py` |
+| [design/agents-md.md](design/agents-md.md) | `src/shepherd/context/agents_md.py`、`src/shepherd/paths.py`、`src/shepherd/context/builder.py`、`src/shepherd/gateway/core.py` |
 | [design/memory-write-channel.md](design/memory-write-channel.md) | `src/shepherd/tools/memory.py`、`src/shepherd/context/injector.py`、`src/shepherd/memory_backend.py`、`src/shepherd/learning/conflict_detector.py` |
 | [design/kanban-collaboration.md](design/kanban-collaboration.md) | `src/shepherd/kanban/` |
 | [design/perception.md](design/perception.md) | `src/shepherd/perception/`、`src/shepherd/memory/` |

@@ -550,3 +550,33 @@ Body
         )
         tokens = ctx.estimate_tokens()
         assert tokens > 0
+
+    @pytest.mark.asyncio
+    async def test_agents_md_injected_between_boundaries_and_zone2(self, backend):
+        """``agents_md`` 注入在边界规则之后、Zone 2 分隔之前；不传则没有该段。
+
+        位置即语义：团队规范是**身份层**（与 SOUL 同级），不是环境层 ——
+        它必须落在边界规则之后、`Zone 2` 分隔之前（design/agents-md.md）。
+        """
+        builder = ContextBuilder(backend, skills_dir="")
+        ctx = await builder.build(
+            soul_md="soul",
+            agent_profile="test",
+            agents_md="## 团队规范 · AGENTS.md（instance）\n- 先读文档再动手",
+        )
+        parts = ctx.system_parts
+        i_boundary = next(
+            i for i, p in enumerate(parts) if "## 边界 · Boundaries（生产模式）" in p
+        )
+        i_agents = next(i for i, p in enumerate(parts) if "先读文档再动手" in p)
+        i_zone2 = next(i for i, p in enumerate(parts) if "Zone 2: 你在什么环境" in p)
+        assert i_boundary < i_agents < i_zone2
+
+        # 不传 / 传空串 ⇒ 一个字节都不加（与"没有这份文件"完全等价）
+        baseline = await builder.build(soul_md="soul", agent_profile="test")
+        for empty in ("", "   "):
+            plain = await builder.build(
+                soul_md="soul", agent_profile="test", agents_md=empty,
+            )
+            assert "团队规范" not in "\n".join(plain.system_parts)
+            assert plain.system_parts == baseline.system_parts
