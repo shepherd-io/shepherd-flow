@@ -71,6 +71,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/tasks/{taskId}/decline",
         # 项目运行模式（solo / team）：owner 才可改
         "PATCH /v1/projects/{projectId}",
+        # 项目显示名（042）：改 display_name；name 一律 422 name_immutable
+        "POST /v1/projects/{projectId}/rename",
         # 项目清理：批量删 Issue（owner）
         "POST /v1/projects/{projectId}/issues/batch-delete",
         # 项目删除（owner；空项目）
@@ -208,6 +210,14 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PATCH",
         "/v1/projects/prj-1",
         {"operating_mode": "team"},
+    ),
+    # 项目显示名（042）：样例主体是 developer（非 owner）⇒ 403 forbidden_role，不是 501；
+    # 正面语义（owner 改名 / 同值幂等 / 空串清除 / name ⇒ 422）由
+    # tests/test_project_display_name.py 覆盖
+    "POST /v1/projects/{projectId}/rename": (
+        "POST",
+        "/v1/projects/prj-1/rename",
+        {"display_name": "项目显示名"},
     ),
     # 项目清理：样例主体是 developer（非 owner）⇒ 403 forbidden_role，不是 501
     "POST /v1/projects/{projectId}/issues/batch-delete": (

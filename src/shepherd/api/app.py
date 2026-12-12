@@ -191,6 +191,10 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
     # 项目运行模式（solo 个人 / team 协作）：owner 才能改，body 只有 operating_mode
     RouteSpec("PATCH", "/v1/projects/{projectId}", "update_project", body_required=True),
+    # 项目显示名（042）：改 display_name（可变 / 不唯一）；body 出现 name ⇒ 422 name_immutable
+    RouteSpec(
+        "POST", "/v1/projects/{projectId}/rename", "set_project_display_name", body_required=True
+    ),
     # 删除项目：owner；项目内不能有未删除 Issue（先 batch-delete）
     RouteSpec("DELETE", "/v1/projects/{projectId}", "delete_project", body_required=True),
     # 批量删除项目内 Issue：owner 清理项目的前置步骤；all=true 需带 expected_count
@@ -1223,11 +1227,66 @@ class ApiApp:
             {
                 "id": str(data.get("id") or ""),
                 "name": str(data.get("name") or ""),
+                # 042：显示名与 GET /v1/projects、rename 同一投影
+                "display_name": str(data.get("display_name") or ""),
                 "project_key": str(data.get("project_key") or ""),
                 "role": str(data.get("role") or ""),
                 "operating_mode": str(data.get("operating_mode") or "solo"),
                 # 与 GET /v1/projects 同一口径：库里的本地时间文本 ⇒ UTC epoch 毫秒
                 "created_at_ms": db_access.local_ms(str(data.get("created_at") or "")),
+            },
+        )
+
+    # ── 写操作 · 项目显示名（POST /v1/projects/{projectId}/rename）───────────
+
+    def _set_project_display_name(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/projects/{projectId}/rename`` —— 改显示名（200 / 400 / 403 / 404 / 422）。
+
+        body **只收** ``display_name``（必填，**可为空串 = 清除**）与可选 ``reason``：
+
+        - 出现 ``name`` ⇒ **422** ``invalid_argument`` + ``details.reason=name_immutable``
+          + ``details.use=display_name`` —— ``name`` 是稳定引用键（Story 按名引用、
+            编号以外的一切历史锚点都靠它），本服务**没有**改它的入口。回 400
+            ``unknown_body_field`` 会把「我知道你想改名，但那个键不能改」说成
+            「你写错了字段」，客户端下一步就错了。
+        - 其他未知字段 ⇒ 400 ``unknown_body_field``（与 PATCH 同一白名单纪律）。
+        - ``display_name`` 缺失 ⇒ 400 ``display_name_required``（空串是合法动作，
+          缺失不是）；非字符串 ⇒ 400 ``display_name_not_string``。
+
+        权限 ``project:update`` = owner；非成员 / 项目不存在 ⇒ 404（不区分）；
+        成员但角色不足 ⇒ 403 ``forbidden_role``。
+        """
+        body = dict(request.body or {})
+        if "name" in body:
+            raise errors.project_name_immutable()
+        extra = sorted(set(body) - {"display_name", "reason"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.set_project_display_name(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            display_name=_required_text_allow_empty(body, "display_name"),
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        if not result.ok:
+            # 失败走统一映射 + 写侧拒绝审计（project_hidden / forbidden_role 都进账）
+            return self._command_result(request, credential, result, ())
+        data = dict(result.data)
+        return _json(
+            200,
+            {
+                "id": str(data.get("id") or ""),
+                "name": str(data.get("name") or ""),
+                "display_name": str(data.get("display_name") or ""),
+                "project_key": str(data.get("project_key") or ""),
+                "role": str(data.get("role") or ""),
+                "operating_mode": str(data.get("operating_mode") or "solo"),
+                "changed": bool(data.get("changed")),
             },
         )
 
@@ -2381,6 +2440,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
     "update_project": ApiApp._update_project,
+    "set_project_display_name": ApiApp._set_project_display_name,
     "delete_project": ApiApp._delete_project,
     "batch_delete_issues": ApiApp._batch_delete_issues,
     "create_version": ApiApp._create_version,

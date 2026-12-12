@@ -140,6 +140,8 @@ CODE_INTERNAL_ERROR = "internal_error"
 _IDEM_PATH = {
     "create_issue": "flow.commands.create_issue",
     "update_project": "flow.commands.update_project",
+    # 042：项目显示名（改的是 display_name，不是稳定键 name）
+    "set_project_display_name": "flow.commands.set_project_display_name",
     "create_version": "flow.commands.create_version",
     "update_version": "flow.commands.update_version",
     "start_version": "flow.commands.start_version",
@@ -1204,7 +1206,7 @@ def update_project(
             if not subject.verified:
                 return _from_subject(subject)
             row = work.execute(
-                "SELECT id, name, project_key, created_at, operating_mode"
+                "SELECT id, name, project_key, created_at, operating_mode, display_name"
                 " FROM projects WHERE id = ?",
                 (project_s,),
             ).fetchone()
@@ -1243,6 +1245,8 @@ def update_project(
                     "project_key": str(row["project_key"] or ""),
                     "operating_mode": mode_s,
                     "role": subject.project_role,
+                    # 042：与 GET /v1/projects、POST …/rename 同一投影（显示名一起回）
+                    "display_name": str(row["display_name"] or ""),
                     # 原值透传：接口层负责换算成 created_at_ms（读写同一口径）
                     "created_at": str(row["created_at"] or ""),
                     "changed": changed,
@@ -1258,6 +1262,166 @@ def update_project(
             CODE_INVALID_ARGUMENT,
             f"约束冲突：{exc}",
             reason="invalid_operating_mode",
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ①b² set_project_display_name（显示名：可变 / 不唯一 / 不参与路由）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 显示名长度上限（**字符**，strip 之后计数）。
+#: 与 ``flow/projects.py::DISPLAY_NAME_MAX`` 同一判据 —— 命令层独立写一份是既有
+#: 纪律（不把「数据层模块」拖进写事务），**两处都必须改**。
+DISPLAY_NAME_MAX = 80
+
+
+def set_project_display_name(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    display_name: str,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    account: subjects.Account | None = None,
+) -> CommandResult:
+    """改项目**显示名**（``POST /v1/projects/{projectId}/rename``，``project:update`` = owner）。
+
+    🔴 **改的是 ``display_name``，不是 ``name``**（042 · ADR「项目显示名与稳定键分离」）:
+
+    - ``name`` 是**稳定引用键**（Story 按名引用、全局唯一）—— 本命令**没有**改它的
+      形参，也不接受「顺手也改 name」；API 层收到 ``name`` 字段直接 422
+      ``name_immutable``。
+    - ``display_name`` 可变、**不唯一**、**不参与查找/路由**。
+
+    ``display_name=""``（strip 之后）是**清除**：显示侧回落到 ``name``。这是明确定义
+    的动作，不是「没填」——「没填」由接口层挡成 400 ``display_name_required``。
+
+    判定顺序（顺序即判据）：
+
+    1. 形状不合法（非字符串 / strip 后超过 :data:`DISPLAY_NAME_MAX` 个字符）⇒
+       400 ``invalid_argument`` —— 在鉴权**之前**做形状校验：写错的值不该先换来
+       一条拒绝审计。
+    2. 凭据/账号不合法 ⇒ 401；项目不可见 / 不存在 / 非成员 ⇒ 404
+       （``_verify`` 第 3 级 fail closed，对外统一 ``project_hidden``）。
+    3. 是成员但角色不足 owner ⇒ 403 ``forbidden_role``（不降级成 404）。
+    4. 值未变（含「本来就是空串、又传空串」）⇒ 200 ``changed=false``，
+       **不写库、不写事件**（幂等读回）。
+    5. 真变了 ⇒ UPDATE + ``project.display_name_changed`` 事件
+       （payload 含 ``old_display_name`` / ``new_display_name`` / ``actor`` / ``reason``）。
+
+    本命令**不碰** ``name`` / ``project_key`` / ``operating_mode`` / 成员 / 路径 ——
+    只写 ``projects.display_name`` 这一列。
+    """
+    if not isinstance(display_name, str):
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "display_name 必须是字符串（空串=清除显示名）",
+            reason="display_name_not_string",
+        )
+    clean = display_name.strip()
+    if len(clean) > DISPLAY_NAME_MAX:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"display_name 最多 {DISPLAY_NAME_MAX} 个字符（strip 之后）",
+            reason="display_name_too_long",
+            max_length=DISPLAY_NAME_MAX,
+            length=len(clean),
+        )
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    reason_s = str(reason or "").strip()
+    now = _now(now_ms)
+    body = {"project_id": project_s, "display_name": clean, "reason": reason_s}
+    try:
+        # 老库补列：启动侧 ensure_schema 已跑过就是空操作；API 单独起在旧库上时
+        # 由这里自愈（与 update_project 同一手法，绝不手写 ALTER）。
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "set_project_display_name")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="project:update",
+                account=account,
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            # 读侧兜底：老库若仍缺列（ensure_schema 失败过），按空串读，不 500
+            columns = guard.table_columns(work, "projects")
+            display_expr = (
+                "display_name" if "display_name" in columns else "'' AS display_name"
+            )
+            row = work.execute(
+                "SELECT id, name, project_key, created_at, operating_mode,"
+                f" {display_expr} FROM projects WHERE id = ?",
+                (project_s,),
+            ).fetchone()
+            if row is None:
+                # _verify 的项目级判定已经把「不存在」并进 404，这里只是兜底
+                return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            key, early = _idem_begin(
+                work, credential, "set_project_display_name", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            before = str(row["display_name"] or "")
+            changed = before != clean
+            if changed:
+                work.execute(
+                    "UPDATE projects SET display_name = ? WHERE id = ?", (clean, project_s)
+                )
+                _emit(
+                    work,
+                    "project.display_name_changed",
+                    "project",
+                    project_s,
+                    subject=subject,
+                    project_id=project_s,
+                    payload={
+                        "old_display_name": before,
+                        "new_display_name": clean,
+                        # 事件行本身也有 actor_uid；payload 里再带一份是给
+                        # 「只看 payload 的消费方」用的（ADR 口径）
+                        "actor": subject.uid,
+                        "reason": reason_s,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "id": project_s,
+                    "name": str(row["name"] or ""),
+                    "display_name": clean,
+                    "project_key": str(row["project_key"] or ""),
+                    "role": subject.project_role,
+                    "operating_mode": str(row["operating_mode"] or "").strip() or "solo",
+                    "changed": changed,
+                },
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"约束冲突：{exc}",
+            reason="invalid_display_name",
         )
 
 

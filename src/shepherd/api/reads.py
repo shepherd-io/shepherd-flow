@@ -147,6 +147,9 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
         "workspace_mode": _normalized_workspace_mode(
             row["workspace_mode"] if "workspace_mode" in keys else ""
         ),
+        # 显示名（042）：可变、不唯一、不参与路由；空串 = 没设（显示回落 name）。
+        # 缺列（老库 ALTER 前）⇒ 空串 —— 与 flow/projects.py::display_name_of 同一口径。
+        "display_name": str(row["display_name"] or "") if "display_name" in keys else "",
     }
 
 
@@ -531,10 +534,16 @@ def list_projects(
         if "workspace_mode" in columns
         else "'' AS workspace_mode"
     )
+    # 042：显示名（缺列 ⇒ 常量空串，_project_row 兜底成「没设过」）
+    display_expr = (
+        "p.display_name AS display_name"
+        if "display_name" in columns
+        else "'' AS display_name"
+    )
 
     rows = conn.execute(
         "SELECT p.id AS id, p.name AS name, p.created_at AS created_at,"
-        f" {mode_expr}, {key_expr}, {workspace_expr},"
+        f" {mode_expr}, {key_expr}, {workspace_expr}, {display_expr},"
         " pm.role AS role, pm.granted_at_ms AS granted_at_ms, pm.id AS member_id"
         " FROM project_members pm JOIN projects p ON p.id = pm.project_id"
         " WHERE pm.uid = ? AND pm.revoked_at_ms IS NULL"

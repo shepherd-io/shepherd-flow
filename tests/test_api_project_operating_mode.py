@@ -329,8 +329,9 @@ def test_owner_switches_solo_to_team_and_back(world: World):
     assert to_team.payload["role"] == "owner"
     assert isinstance(to_team.payload["created_at_ms"], int)
     assert set(to_team.payload) == {
-        "id", "name", "project_key", "role", "operating_mode", "created_at_ms",
+        "id", "name", "display_name", "project_key", "role", "operating_mode", "created_at_ms",
     }
+    assert to_team.payload["display_name"] == ""  # 没设显示名 ⇒ 空串（显示回落 name）
     assert _mode_in_db(world) == "team"
 
     event = _events(world)[-1]

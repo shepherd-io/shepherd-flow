@@ -1,0 +1,36 @@
+-- 042: 项目显示名（纯增量列，无回填）
+-- Project display name · a mutable, non-unique label separate from the stable key
+--
+-- 对应设计：docs/design/glossary.md「项目名与稳定键（name / display_name）」
+-- 对应代码：src/shepherd/flow/projects.py::Project.display_name / display_name_of
+--           src/shepherd/flow/commands.py::set_project_display_name（唯一写入口）
+--           src/shepherd/api/reads.py::_project_row（读侧投影）
+--           src/shepherd/api/app.py::_set_project_display_name（POST …/rename）
+--           src/shepherd/cli.py::_handle_project（shepherd project rename）
+--
+-- requires-table: projects
+--
+-- 为什么需要：
+--   * `projects.name` 是**稳定引用键**：`story(action='create', ..., project="shepherd")`
+--     按名引用，`idx_prj_name` 全局唯一。它一旦可变，「昨天建的 Story」和
+--     「今天按名找到的项目」就可能是两个东西 —— 引用键必须永不变。
+--   * 但人确实想改项目在界面上叫什么（更名 / 简称 / 多语言）。把这件事塞进 name
+--     就成了「改引用键」，代价是所有按名引用、编号前缀以外的历史都失去锚点。
+--   * 于是拆成两列：`name`（稳定键，不变）+ `display_name`（显示名，可变）。
+--
+-- 口径：
+--   * `display_name` **不唯一**：它不是引用键，两条项目重名是合法状态。
+--   * 它**不参与查找/路由**：按名查项目仍然只查 `name`；API / CLI 的 `<id|name>`
+--     解析口径不变。
+--   * 空串 = 没设显示名 ⇒ 显示侧回落到 `name`（读侧兜底，本迁移**不回填**任何值）。
+--   * 长度 ≤ 80，形状校验在命令层（`set_project_display_name`）；这里刻意不给 CHECK
+--     —— 与 `operating_mode` / `workspace_mode` 同一理由：SQLite 的 ADD COLUMN
+--     不重跑表级约束，老库永远拿不到 CHECK，判据不能只写在库里。
+--
+-- 旧库兼容：ADD COLUMN 重复执行会 duplicate column ⇒ 由 `flow/db.py` 的
+--   「先查列再 ALTER」闸门挡住。存量行默认空串 ⇒ 显示回落 `name`，与补列前一致。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 `flow/db.py::ensure_schema()` 自愈
+--      （列走 `_RUNTIME_COLUMN_DDL`）。本文件是同一件事的可审阅契约与 repair 基线
+--      —— **改一处要改两处**。
+
+ALTER TABLE projects ADD COLUMN display_name TEXT NOT NULL DEFAULT '';

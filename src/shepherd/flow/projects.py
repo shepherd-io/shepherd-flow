@@ -77,6 +77,12 @@ _ID_PREFIX = "project-"
 #: 口径：2–6 个字符，只含大写字母 A-Z 与数字 0-9。
 PROJECT_KEY_RE = re.compile(r"^[A-Z0-9]{2,6}$")
 
+#: 项目显示名（042）的长度上限（**字符**，strip 之后计数）。
+#: 显示名可变、**不唯一**、**不参与查找/路由**；空串 = 没设（显示回落 ``name``）。
+#: 与 ``flow/commands.py::DISPLAY_NAME_MAX`` 同一判据 —— 命令层独立写一份是既有
+#: 纪律（不把数据层模块拖进写事务），**两处都必须改**。
+DISPLAY_NAME_MAX = 80
+
 
 # ── 异常 · Errors ─────────────────────────────────────────────────────
 # 调用方**尽力捕获基类** :class:`ProjectError` 即可；细化类型只为给出可读的失败原因。
@@ -109,7 +115,18 @@ class BindingConflict(ProjectConflict):
 
 @dataclass
 class Project:
-    """一个项目 = 名字 + 一组路径（§P0）。"""
+    """一个项目 = 名字 + 一组路径（§P0）。
+
+    🔴 **两个名字，别混**（042 · docs/design/glossary.md「项目名与稳定键」）:
+
+    - ``name`` —— **稳定引用键**：``story(action='create', ..., project="shepherd")``
+      按名引用，``idx_prj_name`` 全局唯一，**永不改**。
+    - ``display_name`` —— **显示名**：可变、**不唯一**、**不参与查找/路由**；
+      空串 = 没设 ⇒ 显示侧回落 ``name``（:attr:`label`）。
+
+    改 ``name`` 的入口已关闭（命令层 / API / CLI 都没有这条路）；改 ``display_name``
+    走命令层 :func:`shepherd.flow.commands.set_project_display_name`。
+    """
     id: str
     name: str
     description: str = ""
@@ -122,6 +139,13 @@ class Project:
     #: ``integrated`` 有工程路径 / ``none`` 管理型项目（无工程）。老行 / 非法值 ⇒
     #: ``integrated``（读侧兜底 = 补列之前的老行为）。
     workspace_mode: str = DEFAULT_WORKSPACE_MODE
+    #: 显示名（042）。空串 = 没设 ⇒ 显示回落 ``name``（读侧兜底，老行即空串）。
+    display_name: str = ""
+
+    @property
+    def label(self) -> str:
+        """**显示用**名字：``display_name`` 为空 ⇒ ``name``（唯一的回落口径）。"""
+        return self.display_name or self.name
 
 
 @dataclass
@@ -316,6 +340,21 @@ def workspace_mode_of(row: sqlite3.Row) -> str:
     return raw if raw in VALID_WORKSPACE_MODES else DEFAULT_WORKSPACE_MODE
 
 
+def display_name_of(row: sqlite3.Row) -> str:
+    """**读侧兜底**：列缺失（老库 ALTER 前）⇒ 空串（= 没设显示名，显示回落 ``name``）。
+
+    为什么不像 ``operating_mode`` 那样兜一个默认值：显示名的「未设置」本身就是
+    **合法状态**（回落 ``name``），没有第二个合理取值。这里只保证「读得出来」，
+    不把老行的显示名凭空写成一个和 ``name`` 一样的值 —— 那会让「从没设过」
+    与「显式设成和 name 一样」在库里长得一样，无法区分。
+
+    形状（长度 / strip）由写侧（命令层 :func:`shepherd.flow.commands.
+    set_project_display_name`）把关；读侧**不改写**存量值，只在缺列时给空串。
+    """
+    keys = row.keys()
+    return str(row["display_name"] or "") if "display_name" in keys else ""
+
+
 def normalize_project_key(value: object) -> str:
     """校验并归一项目 KEY。
 
@@ -345,6 +384,7 @@ def _row_to_project(row: sqlite3.Row) -> Project:
         project_key=str(row["project_key"] or "") if "project_key" in keys else "",
         operating_mode=operating_mode_of(row),
         workspace_mode=workspace_mode_of(row),
+        display_name=display_name_of(row),
     )
 
 
@@ -504,6 +544,17 @@ def update_project(
     """改项目（改名 / 改描述 / 改运行模式）· Update a project. 未给出的字段**不动**.
 
     ``operating_mode`` 只接受 ``solo`` / ``team``（非法 ⇒ :class:`ProjectError`）。
+
+    🔴 **本函数不是 ``name`` 的对外入口**（042）：``name`` 是稳定引用键，命令层
+    （``flow.commands``）/ API / CLI 都**不得**经由它改 ``name`` —— 唯一的人用改名
+    入口是 ``shepherd project rename --display-name``（改的是 ``display_name``）。
+    保留 ``name=`` 形参只为兼容框架内部与历史调用方（数据层不替调用方判意图），
+    新代码不要用它改名。
+
+    ``display_name`` **不在**本函数里改：它只有一条写路径（命令层
+    :func:`shepherd.flow.commands.set_project_display_name`），那里才有鉴权、
+    幂等与 ``project.display_name_changed`` 审计事件。两条写路径会让「谁改的、
+    什么时候改的」出现两个口径。
     """
     project = get_project(ref)
     sets, params = [], []
