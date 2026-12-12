@@ -39,10 +39,6 @@ from shepherd.flow import commands, subjects
 from shepherd.flow import db as flow_db
 from shepherd.flow import projects as P
 
-#: autouse 夹具会把 ``get_projects_dir`` 钉到 tmp；这里留**真身**给「跟随
-#: ``SHEPHERD_HOME``」那条用例（它要验的正是真实解析函数）。
-REAL_GET_PROJECTS_DIR = spaths.get_projects_dir
-
 PROJECT_ID = "project-home0001"
 OWNER_UID = "human-h1"
 AGENT_UID = "agent-a"
@@ -284,7 +280,8 @@ def test_hand_edited_manifest_is_overwritten_from_db(tmp_path):
 
 
 def test_home_follows_shepherd_home(tmp_path, monkeypatch):
-    monkeypatch.setattr(spaths, "get_projects_dir", REAL_GET_PROJECTS_DIR)
+    # 夹具用 ``SHEPHERD_PROJECTS_DIR`` 隔离；这条用例要验**默认推导**，先摘掉覆盖
+    monkeypatch.delenv("SHEPHERD_PROJECTS_DIR", raising=False)
     monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "gnome"))
     assert P.get_project_home("project-abc") == os.path.join(
         str(tmp_path / "gnome"), "projects", "project-abc"
@@ -294,6 +291,18 @@ def test_home_follows_shepherd_home(tmp_path, monkeypatch):
     )
     # 解析函数**只给路径**：什么都没建
     assert not (tmp_path / "gnome").exists()
+
+
+def test_projects_dir_env_override_wins(tmp_path, monkeypatch):
+    """``SHEPHERD_PROJECTS_DIR`` 优先于 ``SHEPHERD_HOME``（与 ``SHEPHERD_PROFILES_DIR`` 同款）.
+
+    这条是**测试隔离的承重墙**：CLI 端到端用例用子进程，只能继承环境变量。
+    """
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "gnome"))
+    monkeypatch.setenv("SHEPHERD_PROJECTS_DIR", str(tmp_path / "elsewhere"))
+    assert P.get_project_home("project-abc") == os.path.join(
+        str(tmp_path / "elsewhere"), "project-abc"
+    )
 
 
 @pytest.mark.parametrize("bad", ["", "   ", ".", "..", "a/b", "a\\b", "../escape"])

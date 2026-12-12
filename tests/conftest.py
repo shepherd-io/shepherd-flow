@@ -55,6 +55,13 @@ for _env_var, _file_name in (
 ):
     os.environ[_env_var] = os.path.join(_TEST_DATA_DIR, _file_name)
 
+# 项目家根（#26c）**会话级**也钉到临时目录：上面那个 autouse 夹具是**用例级**的，
+# 而「测试里起子进程」（CLI 端到端）继承的是 ``os.environ`` —— 没有这条兜底时，
+# 在 collect / import 阶段起的子进程会写进**真实**实例目录。
+os.environ.setdefault(
+    "SHEPHERD_PROJECTS_DIR", os.path.join(_TEST_HOME, ".shepherd", "projects")
+)
+
 
 def _temp_db_path(tmp_path, *parts: str) -> str:
     """临时库路径 —— **先把父目录建好**再返回。
@@ -242,20 +249,16 @@ def _isolate_projects_dir(tmp_path, monkeypatch):
     """把**项目家**根（``$SHEPHERD_HOME/projects``）钉到临时目录。
 
     Why this is autouse: 自 #26c 起「第一次挂路径 / 第一次建 issue」会在磁盘上落
-    ``projects/<id>/project.yaml``（见 design/project-home.md）。项目家根由
-    ``paths.get_projects_dir()`` 在**调用期**解析 —— 不隔离的话，跑一遍测试就会在
-    **真实实例目录**里造出一批 ``project-xxxxxxxx/``，与 flow.db 隔离同源的理由。
+    ``projects/<id>/project.yaml``（见 design/project-home.md）。不隔离的话，跑一遍
+    测试就会在**真实实例目录**里造出一批 ``project-xxxxxxxx/``。
 
-    与 ``_isolate_flow_db`` 同一手法：``shepherd.*`` 与 ``src.shepherd.*`` 两份模块
-    对象都要钉（同一文件可能被两条路径各导入一次）。
+    🔴 用**环境变量**（``SHEPHERD_PROJECTS_DIR``）而不是 monkeypatch 模块属性：
+    CLI 端到端用例用 ``subprocess`` 起 ``python -m shepherd.cli``，
+    ``env={**os.environ}`` 会继承环境变量而**不会**继承进程内的模块补丁 ——
+    实测漏掉这条时真的在 ``~/.shepherd/projects/`` 里落了两个测试项目。
     """
     root = str(tmp_path / "projects")
-    for name in ("shepherd.paths", "src.shepherd.paths"):
-        try:
-            module = importlib.import_module(name)
-        except Exception:  # pragma: no cover - src.* 别名可能不存在
-            continue
-        monkeypatch.setattr(module, "get_projects_dir", lambda: root, raising=False)
+    monkeypatch.setenv("SHEPHERD_PROJECTS_DIR", root)
     yield root
 
 

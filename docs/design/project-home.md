@@ -46,8 +46,9 @@ $SHEPHERD_HOME/
    **不碰**，也不读 `knowledge.enabled` 灰度开关。
 2. **不建任何 workspace 子目录**：项目是业务范围，workspace 是「在哪儿干活」。
    `workspace_mode='none'` 的管理型项目同样只有这一个元数据目录。
-3. 目录根由 `paths.get_projects_dir()` 解析（改 `SHEPHERD_HOME` 整组跟着走），
-   调用方与测试都**不得**自己拼路径。
+3. 目录根由 `paths.get_projects_dir()` 解析（改 `SHEPHERD_HOME` 整组跟着走；
+   `SHEPHERD_PROJECTS_DIR` 可**只**把项目树挪到别处 —— 与 `SHEPHERD_PROFILES_DIR`
+   同款），调用方与测试都**不得**自己拼路径。
 
 ## 三、`project.yaml` 字段
 
@@ -140,7 +141,10 @@ PYTHONPATH=$PWD/src .venv/bin/python -m pytest tests/test_project_home.py -q
 非法 id 不逃逸 / `os.replace` 抛错时业务仍成功。
 
 测试隔离：`tests/conftest.py::_isolate_projects_dir`（autouse）把
-`paths.get_projects_dir()` 钉到 `tmp_path`。不隔离的话，跑一遍测试就会在**真实实例
+`SHEPHERD_PROJECTS_DIR` 钉到 `tmp_path`（会话级还有一条 `setdefault` 兜底）。
+用环境变量而不是 monkeypatch，是因为 CLI 端到端用例用 `subprocess` 起
+`python -m shepherd.cli`，子进程只继承环境变量 —— 实测用模块补丁时真的在真实
+`~/.shepherd/projects/` 里落了两个测试项目。不隔离的话，跑一遍测试就会在**真实实例
 目录**里造出一批 `project-xxxxxxxx/` —— 与 `flow.db` 隔离同一理由。
 
 ## 九、已知限制

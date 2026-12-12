@@ -323,6 +323,7 @@ L4 是**部署期的显式意图声明**（临时调试、容器编排），因�
 | `SHEPHERD_RUNTIME_DB_PATH` | 运行时库路径 |
 | `SHEPHERD_FLOW_DB_PATH` | 流程库路径 |
 | `SHEPHERD_WORKSPACE` | 默认工作区根（**空值 = 未设置**，按 `$SHEPHERD_HOME/workspaces/<profile>` 推导） |
+| `SHEPHERD_PROJECTS_DIR` | 项目家根（默认 `$SHEPHERD_HOME/projects`；**只挪项目树、不搬 profile**） |
 | `SHEPHERD_TERMINAL_TIMEOUT` | `terminal` 前台时间预算（默认 **180s**，对齐 Hermes） |
 | `SHEPHERD_TERMINAL_MAX_TIMEOUT` | `terminal` 前台上限（默认 **600s**；超上限**直接拒绝**，请改后台跑） |
 | `SHEPHERD_PROC_MAX_CONCURRENT` | 并发后台进程数上限（默认 **8**；防泄漏，超限拒绝并列出在跑的句柄） |
