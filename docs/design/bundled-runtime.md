@@ -209,7 +209,7 @@ uv sync --extra dev          # 或：pip install -e ".[dev]"
 bash <检出>/scripts/install.sh doctor --deps
 ```
 
-> 设计稿写的入口是 `shepherd doctor --deps`；本仓的 doctor 实体是**安装器子命令**
+> 早期方案里写的入口是 `shepherd doctor --deps`；本仓的 doctor 实体是**安装器子命令**
 > （`scripts/install.sh doctor`）—— 智能体起不来时它必须还能跑，不能依赖网关进程、不能 import 网关。
 > `--deps` 是全量 doctor 的**收口视图**：只跑下面三条，且与全量 doctor **共用同一份实现**
 > （两套判据迟早漂移成「一个说绿、一个说红」）。

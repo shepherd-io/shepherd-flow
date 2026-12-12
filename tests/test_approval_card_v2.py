@@ -65,7 +65,7 @@ def _req(
     target: str = COMMAND,
     risk: str = "P1",
     context: dict | None = None,
-    requester: str = "agent:explorer-sheep",
+    requester: str = "agent:agent-0001",
 ) -> ApprovalRequest:
     return ApprovalRequest(
         id=rid,
