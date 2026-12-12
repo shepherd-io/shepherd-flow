@@ -111,6 +111,10 @@ from shepherd.gateway.core import (
 )
 from shepherd.gateway.status import StatusReporter
 from shepherd.gateway.status import clear_turn_origin, note_turn_origin, route_tool_lines_to
+from shepherd.gateway.people_lookup import (
+    decided_by_display,
+    display_name as resolve_display_name,
+)
 from shepherd.gateway.commands import render_help as _render_help
 from shepherd.gateway.status import set_framework_event_sink
 from shepherd.gateway.status import set_story_card_sink
@@ -3264,7 +3268,7 @@ _CARD_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 # ── Sender name cache: open_id → display name ──────────────────────────
 # 审批卡 decided_by 显示飞书名字（对齐 Hermes `_get_cached_sender_name`）：
 # 消息事件解析 sender 时收集（on_msg / _handle_approval_engine_callback），
-# `_display_name(open_id)` 命中缓存返回名字，否则回退 open_id。
+# `_display_name(open_id, chat_id)` 按三级链解析名字，末级是**掩码**（不回退 open_id）。
 _sender_name_cache: dict[str, str] = {}
 
 
@@ -3274,11 +3278,25 @@ def _remember_sender_name(open_id: str, name: str) -> None:
         _sender_name_cache[open_id] = name
 
 
-def _display_name(open_id: str) -> str:
-    """open_id → 显示名；未命中缓存回退 open_id."""
-    if not open_id:
-        return open_id
-    return _sender_name_cache.get(open_id, open_id)
+def _display_name(open_id: str, chat_id: str = "", *, deep: bool = True) -> str:
+    """open_id → 显示名（缓存 → 人员库 → 掩码）· Resolve a human-readable name.
+
+    链路（真源在 :func:`shepherd.gateway.people_lookup.display_name`）：
+
+    1. 进程内 ``_sender_name_cache``；
+    2. ``chat_members_cache`` 主键读（``chat_id`` + ``open_id``，O(1)）；
+    3. ``deep=True`` 时 ``people_lookup.resolve_person`` 里 ``matched_by == "open_id"``
+       的那条 ``name``（**会扫 ``messages``**）；
+    4. 掩码 ``ou_04b4…d07``（前 6 + ``…`` + 后 4）。
+
+    🔴 **绝不回退完整 36 位 open_id**：那串东西对人不携带信息，还把卡片版面撑破；
+       审计要精确回查请用 ``approval_requests.decided_by``（机器键）。
+    🔴 ``deep=False`` 是**卡片回调同步路径**专用：只做进程缓存 + 成员缓存主键读，
+       不扫 ``messages`` —— ws 回调必须立刻返回，无界增长的表不能挂在它上面。
+    """
+    return resolve_display_name(
+        open_id, chat_id=chat_id, cache=_sender_name_cache, deep=deep
+    )
 
 
 def _get_allowed_users() -> set[str]:
@@ -3518,10 +3536,14 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
 
     # fire-and-forget：提交后台线程执行 resolve（不等待结果）· Submit & return
     _CARD_EXECUTOR.submit(_run_resolve_background, callback)
-    # decided_by 用 _display_name 解析（命中名字缓存显示飞书名字，否则回退 open_id）
+    # 卡片回执上的审批人：**浅链**解析（缓存 + 成员缓存主键读，不扫 messages）。
+    # 后台线程随后用深链解析**同一个名字**并落快照；浅链未命中 ⇒ 显示掩码，
+    # 绝不放完整 open_id（审计用库里的机器键 decided_by）。
     return {
         "decision": callback.action,
-        "decided_by": _display_name(callback.decided_by),
+        "decided_by": _display_name(
+            callback.decided_by, getattr(req, "chat_id", "") or "", deep=False
+        ),
         # 三段式：主体逐字留存要靠 req（缓存未命中时重建）+ 回执底部要审批时间
         "req": req,
         "decided_at": callback_at,
@@ -3543,8 +3565,21 @@ async def _resolve_approval_and_notify(callback) -> None:
         print(f"[approval] approval already resolved: {callback.approval_id} -> {req.status}", flush=True)
         return
     try:
+        # 审批人显示名：**快照优先**（老行 decided_by_name 是空串 ⇒ 这里实时深链
+        # 解析：缓存 → 成员缓存 → people_lookup → 掩码），与卡片回执同口径。
+        # decided_by 仍是机器键，原样落库、不改写（审计精确回查靠它）。
+        name = decided_by_display(
+            callback.decided_by,
+            getattr(req, "decided_by_name", "") or "",
+            chat_id=getattr(req, "chat_id", "") or "",
+            cache=_sender_name_cache,
+            mask_fallback=False,
+        )
         await approval_engine.resolve(
-            callback.approval_id, callback.action, decided_by=callback.decided_by
+            callback.approval_id,
+            callback.action,
+            decided_by=callback.decided_by,
+            decided_by_name=name,
         )
     except Exception as exc:
         print(f"[approval] resolve failed: {callback.approval_id}: {exc}", flush=True)

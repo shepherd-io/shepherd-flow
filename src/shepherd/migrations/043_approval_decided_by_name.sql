@@ -1,0 +1,35 @@
+-- 043: 审批人显示名（纯增量列，无回填）
+-- Approval decider · a display-name SNAPSHOT next to the machine key
+--
+-- 对应设计：docs/design/approval.md「四·5 审批人身份：机器键 + 名字快照」
+-- 对应代码：src/shepherd/approval/engine.py::SCHEMA_SQL / ApprovalRequest.decided_by_name
+--           src/shepherd/approval/engine.py::ApprovalEngine.resolve(decided_by_name=…)
+--           src/shepherd/gateway/people_lookup.py::display_name / decided_by_display
+--           src/shepherd/gateway/run_feishu.py::_display_name（三级解析链）
+--           src/shepherd/plugins/platforms/web/static/approval-card.js（Web 同口径）
+--
+-- requires-table: approval_requests
+--
+-- 为什么需要：
+--   * `decided_by` 是**机器键**（飞书 open_id / 机器键）：审计要按它精确回查，
+--     所以它必须原封不动 —— 不改语义、不迁移、不回填。
+--   * 但机器键不是给人看的：36 位 open_id 印在审批卡上，既读不懂又撑破版面。
+--     显示名要想「重启后还在」，就得在决策那一刻**落一份快照** —— 进程缓存会
+--     丢、`people_lookup` 也可能查不到人。
+--   * 于是拆成两列：`decided_by`（机器键，审计）+ `decided_by_name`（名字快照，展示）。
+--
+-- 口径：
+--   * `decided_by_name` **不是**机器键的替代品：任何按人精确回查的地方仍然只查
+--     `decided_by`。
+--   * 空串 = 本列存在之前的老行（以及拿不到名字、只落到掩码的决策）⇒ 渲染侧
+--     按 `decided_by` **实时解析**（进程缓存 → 成员缓存 → 掩码），不显示空串。
+--   * 本迁移**不回填**：回填等于按今天的名字改写历史决策人的显示，属于伪造证据。
+--   * 长度无限制、无 CHECK：名字是自由文本（含重名），合法性由写入侧保证。
+--
+-- 旧库兼容：ADD COLUMN 重复执行 ⇒ duplicate column，由两处闸门挡住：
+--   * `approval/engine.py::_ensure_schema_on`（审批引擎自己的建表路径）；
+--   * `flow/db.py::_RUNTIME_COLUMN_DDL`（flow.db 的运行时自愈，表不存在时跳过）。
+--   🔴 生产 flow.db 不跑 MigrationRunner：本文件是同一件事的可审阅契约与 repair
+--     基线 —— **改一处要改三处**。
+
+ALTER TABLE approval_requests ADD COLUMN decided_by_name TEXT NOT NULL DEFAULT '';

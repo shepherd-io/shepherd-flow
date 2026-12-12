@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     chat_id       TEXT NOT NULL DEFAULT '',-- 来源会话（回执用）
     status        TEXT NOT NULL DEFAULT 'pending',  -- pending/approved/rejected/timeout
     decision      TEXT NOT NULL DEFAULT '',-- approve/reject
-    decided_by    TEXT NOT NULL DEFAULT '',-- 决策人
+    decided_by    TEXT NOT NULL DEFAULT '',-- 决策人机器键（飞书 open_id / 机器键，审计精确回查用）
+    decided_by_name TEXT NOT NULL DEFAULT '',-- 决策人名字**快照**（展示用）
     context       TEXT NOT NULL DEFAULT '',-- JSON 扩展（业务上下文，用于执行或审计）
     created_at    TEXT NOT NULL DEFAULT (datetime('now','localtime')),
     resolved_at   TEXT
@@ -87,7 +88,8 @@ class ApprovalRequest:
     chat_id: str = ""
     status: str = "pending"
     decision: str = ""
-    decided_by: str = ""
+    decided_by: str = ""       # 机器键（open_id / 机器键），审计用
+    decided_by_name: str = ""  # 名字快照（展示用）；空串 = 本列之前的老行
     context: str = ""          # JSON string
     created_at: str = ""
     resolved_at: str = ""
@@ -165,7 +167,20 @@ def _connect(db_path: str | None = None) -> sqlite3.Connection:
 
 
 def _ensure_schema_on(conn: sqlite3.Connection) -> None:
+    """建表 + **老库补列**（``CREATE TABLE IF NOT EXISTS`` 对已存在的表不补列）.
+
+    ``decided_by_name`` 是纯增量列：新库由 ``SCHEMA_SQL`` 直接带出来，老库靠这里的
+    ``ALTER TABLE ADD COLUMN``（幂等：先查 ``PRAGMA table_info``）。
+    🔴 生产 flow.db 的**同一条 DDL** 还写在 ``flow/db.py::_RUNTIME_COLUMN_DDL``
+       与 ``migrations/043_approval_decided_by_name.sql`` —— 改一处要改三处。
+    """
     conn.executescript(SCHEMA_SQL)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(approval_requests)")}
+    if "decided_by_name" not in columns:
+        conn.execute(
+            "ALTER TABLE approval_requests "
+            "ADD COLUMN decided_by_name TEXT NOT NULL DEFAULT ''"
+        )
     conn.commit()
 
 
@@ -176,6 +191,16 @@ def ensure_schema(db_path: str | None = None) -> None:
         _ensure_schema_on(conn)
     finally:
         conn.close()
+
+
+def ensure_schema_on(conn: sqlite3.Connection) -> None:
+    """在**已打开的连接**上建表/补列 · Ensure the table on an open connection.
+
+    给 ``flow/db.py::ensure_schema()`` 复用：``approval_requests`` 与 flow.db 同库，
+    DDL 归审批引擎所有 —— 让 flow.db 再抄一份必然漂移（类型/默认值悄悄分叉，
+    只在生产暴露）。所以那边**请引擎自愈**，而不是自己写第二份 ``CREATE TABLE``。
+    """
+    _ensure_schema_on(conn)
 
 
 def _row_to_request(row: sqlite3.Row) -> ApprovalRequest:
@@ -189,6 +214,9 @@ def _row_to_request(row: sqlite3.Row) -> ApprovalRequest:
         status=row["status"] if "status" in row.keys() else "pending",
         decision=row["decision"] if "decision" in row.keys() else "",
         decided_by=row["decided_by"] if "decided_by" in row.keys() else "",
+        decided_by_name=(
+            row["decided_by_name"] if "decided_by_name" in row.keys() else ""
+        ),
         context=row["context"] if "context" in row.keys() else "",
         created_at=row["created_at"] if "created_at" in row.keys() else "",
         resolved_at=row["resolved_at"] if "resolved_at" in row.keys() else "",
@@ -382,11 +410,16 @@ class ApprovalEngine:
         approval_id: str,
         decision: str,
         decided_by: str = "",
+        decided_by_name: str = "",
     ) -> bool:
         """决策审批 · Resolve approval (approve/reject).
 
         返回是否通过（decision == 'approve' 且成功解析）。
         校验状态为 pending，否则返回 False（不改变状态）。
+
+        ``decided_by`` 是**机器键**（飞书 open_id / 机器键）：审计按它精确回查，
+        语义不变、不回填。``decided_by_name`` 是决策当时的**名字快照**（展示用），
+        解析不到名字时由调用方传掩码；老行没有它就是空串 ⇒ 渲染侧实时解析。
         """
         if decision not in VALID_DECISIONS:
             raise ValueError(f"invalid decision: {decision!r} (valid: {VALID_DECISIONS})")
@@ -400,8 +433,9 @@ class ApprovalEngine:
                 return False
             new_status = "approved" if decision == "approve" else "rejected"
             conn.execute(
-                "UPDATE approval_requests SET status = ?, decision = ?, decided_by = ?, resolved_at = ? WHERE id = ?",
-                (new_status, decision, decided_by, _now(), approval_id),
+                "UPDATE approval_requests SET status = ?, decision = ?, decided_by = ?, "
+                "decided_by_name = ?, resolved_at = ? WHERE id = ?",
+                (new_status, decision, decided_by, decided_by_name, _now(), approval_id),
             )
             conn.commit()
         finally:
@@ -497,10 +531,11 @@ class ApprovalEngine:
         conn = _connect(self._db_path)
         try:
             conn.execute(
-                "INSERT INTO approval_requests (id, action, target, risk_level, requester, chat_id, status, decision, decided_by, context, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO approval_requests (id, action, target, risk_level, requester, chat_id, status, decision, decided_by, decided_by_name, context, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (req.id, req.action, req.target, req.risk_level, req.requester, req.chat_id,
-                 req.status, req.decision, req.decided_by, req.context, req.created_at),
+                 req.status, req.decision, req.decided_by, req.decided_by_name,
+                 req.context, req.created_at),
             )
             conn.commit()
         finally:

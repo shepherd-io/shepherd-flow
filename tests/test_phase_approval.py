@@ -310,11 +310,26 @@ class TestCriterion2TtlDecoupled:
         assert rows[0]["ttl"] != 600
 
     def test_separate_table_from_a_class(self, env, story):
-        """物理分表：B 类落在 issue_phase_approvals，A 类留在 approval_requests."""
-        PA.request_phase_approval(story.story_id, story.phase2.id)
+        """物理分表：B 类落 issue_phase_approvals，A 类落 approval_requests。
+
+        ⚠️ 两张表**同库**：``approval/engine.py::default_db_path()`` 就是
+        ``paths.get_flow_db_path()``（审批库与流程库是同一个文件），flow.db 的
+        运行时自愈会把 ``approval_requests`` 一起建出来（空表）。
+        所以「分表」的判据是**记录不混表**，不是「A 类表不在这个文件里」：
+        B 类记录只在 ``issue_phase_approvals``，A 类表里一行都不许有。
+        """
+        approval = PA.request_phase_approval(story.story_id, story.phase2.id)
         names = {r["name"] for r in _raw(env, "SELECT name FROM sqlite_master WHERE type='table'")}
         assert "issue_phase_approvals" in names
-        assert "approval_requests" not in names  # A 类表不在 flow.db（另有其库）
+        assert "approval_requests" in names  # 同库：DDL 归 approval/engine.py 所有
+
+        # 记录不混表：B 类在 B 表，A 表（approval_requests）零行
+        assert _raw(env, "SELECT COUNT(*) AS n FROM approval_requests")[0]["n"] == 0
+        assert _raw(
+            env,
+            "SELECT COUNT(*) AS n FROM issue_phase_approvals WHERE approval_id = ?",
+            (approval.approval_id,),
+        )[0]["n"] == 1
 
         # B 类代码里不碰 A 类的表（物理分表）
         code_strings = [s for s in _code_references(Path(PA.__file__)) if isinstance(s, str)]

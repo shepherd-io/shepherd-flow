@@ -920,6 +920,32 @@ const PENDING = {
     A.decisionText({ status: "expired", decided_at: "2026-11-22 14:02:00" }, "u_1")
   ];
 
+  /* 审批人身份（#25b）：名字优先 → 「我」→ 人话运行名 → **掩码**。
+     36 位 open_id 任何路径都不许原样上卡。 */
+  const OPEN_ID = "ou_TEST_OPEN_ID_0000000000";
+  out.identity = {
+    named: A.decisionText({
+      status: "approved", decided_by: OPEN_ID, decided_by_name: "张三",
+      decided_at: "2026-11-22 14:02:00"
+    }, "u_1"),
+    masked: A.decisionText({
+      status: "approved", decided_by: OPEN_ID, decided_at: "2026-11-22 14:02:00"
+    }, "u_1"),
+    me: A.decisionText({
+      status: "approved", decided_by: OPEN_ID, decided_at: "2026-11-22 14:02:00"
+    }, OPEN_ID),
+    mask: A.maskWho(OPEN_ID),
+    short: A.maskWho("u_1"),
+    worker: A.shortWho("agent-worker-01", "u_1"),
+    agent: A.shortWho("agent-a", "u_1")
+  };
+  out.titles = {
+    fromTitle: A.cardTitle({ title: "部署到生产", action: "story.delete" }),
+    fromAction: A.cardTitle({ action: "story.delete" }),
+    unknownAction: A.cardTitle({ action: "weird.thing" }),
+    nothing: A.cardTitle({})
+  };
+
   const ctx = { viewerUid: "", now: function () { return NOON; }, skew: 0, onChoice: function () {} };
   const r1 = A.renderCard(doc, PENDING, ctx);
   out.pending = {
@@ -1135,6 +1161,48 @@ def test_card_decided_shows_decider_and_time():
     assert decided["status"] == "denied"
     assert decided["state"] == "已拒绝 · 我 · 11-22 14:02"
     assert all(b["disabled"] is True for b in decided["buttons"])
+
+
+#: 长机器键（open_id 形态、> 12 字符 ⇒ 必然被掩码；带下划线的假值，不是真身份）
+OPEN_ID = "ou_TEST_OPEN_ID_0000000000"
+
+
+def test_card_decider_name_beats_the_machine_key():
+    """有名字（快照 / 上游给的名字）⇒ 显示名字，不显示机器键。"""
+    identity = _run_card_js()["identity"]
+    assert identity["named"] == "已批准 · 张三 · 11-22 14:02"
+
+
+def test_card_decider_without_a_name_is_masked_not_raw():
+    """没有名字 ⇒ 掩码（`ou_04b…2d07`）；**绝不**把 36 位 open_id 端上去。"""
+    identity = _run_card_js()["identity"]
+    masked = identity["masked"]
+    assert OPEN_ID not in masked, f"完整 open_id 上卡了：{masked}"
+    assert masked == f"已批准 · {identity['mask']} · 11-22 14:02"
+    assert len(identity["mask"]) < 20
+    assert identity["mask"] == OPEN_ID[:6] + "…" + OPEN_ID[-4:]
+
+
+def test_card_viewer_sees_themselves_as_me():
+    """查看者本人 ⇒ 仍显示「我」（身份优先于名字）。"""
+    identity = _run_card_js()["identity"]
+    assert identity["me"] == "已批准 · 我 · 11-22 14:02"
+
+
+def test_card_short_ids_stay_readable_and_running_names_stay_human():
+    identity = _run_card_js()["identity"]
+    assert identity["short"] == "u_1"          # 短键不打码
+    assert identity["worker"] == "agent-…r-01"  # 长机器键兜底掩码
+    assert identity["agent"] == "agent-a"
+
+
+def test_card_title_falls_back_to_the_action_label():
+    """标题：title 优先 → 动作人话标签 → 中性兜底（不再一律「需要授权」）。"""
+    titles = _run_card_js()["titles"]
+    assert titles["fromTitle"] == "部署到生产"
+    assert titles["fromAction"] == "删除 Story"
+    assert titles["unknownAction"] == "weird.thing"   # 未登记动作回退原文
+    assert titles["nothing"] == "需要授权"
 
 
 def test_card_controller_sends_one_request_per_decision():
