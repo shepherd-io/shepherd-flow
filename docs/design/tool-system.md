@@ -55,7 +55,7 @@
 | **执行** | `terminal` |
 | **网络** | `web_search` |
 | **通信与协作** | `send_message`、`list_flute_agents`、`write_signal` |
-| **需求与任务** | `story`（六动作：create / list / view / bind / flow_bind / owner）、`story_flow`（三动作：progress / advance / complete）、`story_archive`、`story_delete`、`todo` |
+| **需求与任务** | `story`（六动作：create / list / view / bind / flow_bind / owner）、`story_flow`（四动作：start / progress / advance / complete）、`story_archive`、`story_delete`、`todo` |
 | **技能与记忆** | `skill`（五动作：view / list / create / patch / archive）、`skill_manage`、`memory` |
 | **数据与观测** | `db_query`、`gen_inventory` |
 
@@ -124,7 +124,7 @@ unchanged tool surface.
 
 **现状**：共 21 个工具，审批类只有 3 个（`project_create` / `story_archive` / `story_delete`）。
 合并式已有 `cron` / `process`（五动作）/ `skill`（五动作）/ `story`（六动作，含二级动作
-`owner.view` / `owner.transfer`）/ `story_flow`（三动作）/ `story_approval`；
+`owner.view` / `owner.transfer`）/ `story_flow`（四动作）/ `story_approval`；
 `story_*` 家族已从 12 个逐动词工具收敛为 `story` + `story_flow`（**审批三类仍独立** ——
 风险不同档 ⇒ 判据 1 要求拆）。
 **全部 21 个工具都已带动作级策略声明**（`"policy"` 键，§5.2），

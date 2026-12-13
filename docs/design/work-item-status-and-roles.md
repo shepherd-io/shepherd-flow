@@ -246,8 +246,8 @@
   一致（不一致 = 409），不再接受客户端自报版本。
 - 换绑可以不先调 `supersede`：给 `POST .../flow-bindings` 带 `supersede_binding_id`，
   同一事务里旧行停用、新行落库。
-- `transitions` 的 `actionKey` 目前只有 `resolve` / `confirm` / `reopen` 三个，分派到
-  `complete` / `verify` 两个既有命令，没有另写一套判定。
+- `transitions` 的 `actionKey` 目前有 `start` / `resolve` / `confirm` / `reopen` 四个，分派到
+  `start` / `complete` / `verify` 三个既有命令，没有另写一套判定。
 - `GET` 读面的 `available_actions` 是状态级清单（`action` / `to_status` /
   `requires_reason` / `requires_evidence`），不含授权结论。
 

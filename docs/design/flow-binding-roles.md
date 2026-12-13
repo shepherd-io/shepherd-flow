@@ -183,7 +183,8 @@ CREATE UNIQUE INDEX idx_ifb_sub_scope_active
 | 入口 | 是否写 `issues.status ∈ {assigned, in_progress}` | 处理 |
 | --- | --- | --- |
 | `db.update_story_status` | 是（`assigned` / `in_progress`） | 加 `require_primary_flow`（判定与写在同一个连接） |
-| `tools/issue_flow.advance_handler` | 是（`open|assigned → in_progress`，直写 SQL） | 推进前先 `require_primary_flow`，拒绝时 `rejected + primary_flow_required`，一行不写 |
+| `tools/issue_flow.advance_handler` | 否（委托 `start_issue`；阶段推进顺带开始） | 不再直接写 `issues.status`，开始写入统一由 `start_issue` 承担 |
+| `flow/lifecycle_actions.start_issue` | 是（`open → in_progress`，走 `_apply_update`） | 只接受 `open`，否则 `invalid_transition`；不要求主 Flow，一行不写 |
 | `db.reopen_story` / `db.reopen_story_detail` | 是（`archived → in_progress`，阶段 3.5 起） | 按 active 主 Flow 二分：有 ⇒ `in_progress`；没有 ⇒ `open`（不伪造主绑定、不借恢复绕守卫） |
 | `commands.claim` / `start_run` | **否**（只写 `task_claims` / `flow_tasks` / `runs`） | 不动：Task 级领取不等于 Issue 进入执行态，硬挂上去只会把租约语义搅乱 |
 | `flow/phase_approval.py`（阶段审批放行） | **否**（只写 `flow_phases.status` 与 `issue_phase_approvals`） | 不动：阶段状态 ≠ Issue 执行态；Issue 进 `in_progress` 仍由 `advance` 那一刻问守卫 |

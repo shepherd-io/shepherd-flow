@@ -63,7 +63,8 @@ issue(action="create", entity="story", title="新任务", flow="coding-flow")
   用于 Story 处于「流程待选 / 未绑定流程」时（如牧笛 request 吸入的需求）：流程确定后由此显式绑定，
   **不要手工建 Phase**。已绑定同一流程时幂等（不会建第二套阶段）；未知流程名会被拒绝 —— 不要臆造流程名。
 
-## 推进 / 完成 —— 单工具三动作 · `issue_flow(action=...)`
+## 推进 / 完成 —— 单工具四动作 · `issue_flow(action=...)`
+- `issue_flow(action="start", story_id=...)` — 开始执行（open → in_progress，不要求主 Flow）
 - `issue_flow(action="progress", story_id=..., task_id=..., status="in_progress"|"done", summary="...")` — 更新 Task 进度
 - `issue_flow(action="advance", story_id=...)` — Phase 完成 → 推进
 - `issue_flow(action="complete", story_id=..., final_summary="...")` — L3 门禁检查 → 完成

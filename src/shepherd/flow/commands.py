@@ -5640,6 +5640,119 @@ def accept(
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# ⑤½ start（Issue 开始执行）—— open -> in_progress
+# ══════════════════════════════════════════════════════════════════════════
+
+def start(
+    credential: subjects.Credential | None,
+    *,
+    story_id: str,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """把 Issue 从 ``open`` 推进到 ``in_progress``。
+
+    权限与完成一致：``task:update_status``（maintainer）。开始执行不要求主 Flow：
+    「已开始」是执行事实，Flow 是后续阶段推进的结构（用户 2026-12-13 裁定）。
+    """
+    story_s = str(story_id or "").strip()
+    if not story_s:
+        return _fail(CODE_INVALID_ARGUMENT, "story_id 必填")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "start")
+            if broken is not None:
+                return broken
+            story = _read_story(conn, story_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+            project = subjects.project_of_story(conn, story_s)
+            subject = _verify(
+                credential, conn, now_ms=now, project_id=project, action="task:update_status"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(
+                conn, credential, "start", {"story_id": story_s}, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(story)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+
+            # start 的目标态已经是事实：与 resolve 的幂等口径一致，重复开始不是
+            # 409，而是 200 + changed=false（不写库、不写事件）。
+            if str(story["status"] or "").strip().lower() == "in_progress":
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "story_id": story_s,
+                        "issue_id": story_s,
+                        "status": "in_progress",
+                        "previous_status": "in_progress",
+                        "revision": current,
+                        "changed": False,
+                        "action": "start",
+                    },
+                    revision=current,
+                )
+                _idem_finish(conn, credential, key, result)
+                return result
+
+            try:
+                started = flow_lifecycle.start_issue(
+                    conn,
+                    story_s,
+                    actor_uid=subject.uid,
+                    actor_owner_uid=str(getattr(subject, "owner_uid", "") or ""),
+                    actor_kind=str(getattr(subject, "kind", "") or ""),
+                    expected_revision=current,
+                    surface="flow.commands.start",
+                    now_ms=now,
+                )
+            except flow_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
+            except flow_db.FlowBindingError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
+
+            new_revision = int(started.get("revision") or current + 1)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "story_id": story_s,
+                    "issue_id": story_s,
+                    "status": started.get("status", "in_progress"),
+                    "previous_status": started.get("previous_status", ""),
+                    "revision": new_revision,
+                    "changed": True,
+                    "action": "start",
+                },
+                revision=new_revision,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # ⑥ complete（Story 完成判定）
 # ══════════════════════════════════════════════════════════════════════════
 
@@ -6648,7 +6761,9 @@ def transition_issue(
         "path": path,
         "now_ms": now_ms,
     }
-    if act == lifecycle_vocab.ACTION_RESOLVE:
+    if act == lifecycle_vocab.ACTION_START:
+        result = start(credential, **common)
+    elif act == lifecycle_vocab.ACTION_RESOLVE:
         result = complete(credential, **common)
     else:
         result = verify(
@@ -6716,6 +6831,7 @@ __all__ = [
     "record_verdict",
     "release_claim",
     "revoke_claims",
+    "start",
     "start_run",
     "submit_delivery",
     "supersede_binding",

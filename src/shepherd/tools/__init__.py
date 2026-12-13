@@ -27,7 +27,7 @@ from .db_query import db_query_tool
 # ``story``：单工具六动作（create / list / view / bind / flow_bind / owner）——
 # §3.4 判据 4 合并（同一对象、同风险、动作数 ≤ 8）。旧六兄弟不留别名。
 from .issue import STORY_TOOL_DEF, set_bind_callbacks, set_locale as story_set_locale
-# ``story_flow``：单工具三动作（progress / advance / complete）——
+# ``story_flow``：单工具四动作（start / progress / advance / complete）——
 # 「推动需求前进」与「需求本身」是两个概念（判据 5），故不并进 ``story``。
 from .issue_flow import STORY_FLOW_TOOL_DEF, set_advance_callbacks
 from .issue_approval import STORY_APPROVAL_TOOL_DEF, set_locale as story_approval_set_locale

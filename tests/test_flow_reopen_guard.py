@@ -212,8 +212,8 @@ ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
     ("flow/db.py", "reopen_story_detail"),      # 阶段 3.5：按主 Flow 二分
     # 036 上线前补口：完成收口唯一写入者（先过发布门禁 + resolved 守卫）
     ("flow/completion.py", "_write_resolved"),
-    ("tools/issue_flow.py", "advance_handler"), # 守卫：推进前置 require_primary_flow
     # 037 卡 2：生命周期动作服务（done 的唯一写入者 + 打回落点）
+    ("flow/lifecycle_actions.py", "start_issue"),      # 守卫：open 限定 + 不要求主 Flow
     ("flow/lifecycle_actions.py", "confirm_done"),     # 守卫：确认策略 + 独立性/人类 owner
     ("flow/lifecycle_actions.py", "reopen_resolved"),  # 守卫：resolved 限定 + 必须有原因
     # 私有公共底座：语句前缀由上面两个调用方以字面量传入；本身要求
@@ -251,7 +251,7 @@ def test_issue_status_writers_match_registry():
 def test_execution_state_writers_are_guarded():
     """每条能写 assigned / in_progress 的路径：要么有守卫，要么只按主 Flow 二分。"""
     assert "require_primary_flow" in inspect.getsource(flow_db.update_story_status)
-    assert "require_primary_flow" in inspect.getsource(story_flow_tool.advance_handler)
+    assert "start_issue" in inspect.getsource(story_flow_tool.advance_handler)
 
     reopen_body = inspect.getsource(flow_db.reopen_story_detail)
     assert "get_primary_flow(" in reopen_body

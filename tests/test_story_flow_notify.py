@@ -67,9 +67,8 @@ def _mk_story(env, story_id="story-notify-0001", title="Notify Story", status="o
     )
     conn.commit()
     conn.close()
-    # 036：推进（open/assigned → in_progress）受启动守卫约束 —— fixture 建的是一条
-    # **已绑定主 Flow** 的 Story，否则 advance 会按裸 Issue 拒绝（primary_flow_required）。
-    # Gate 声明取绑定时刻快照：模板不存在会把收口判成 flow_binding_unresolved，故用真实模板。
+    # 036：推进（open/assigned → in_progress）走 start_issue；绑定主 Flow 只为
+    # 让 Gate 声明有快照，不再作为开始执行的前置条件。
     flow_db.record_flow_binding(
         story_id,
         "coding-flow",
@@ -198,7 +197,7 @@ class TestAdvanceNotify:
 class TestCompleteNotify:
     def test_complete_success_notifies_completed(self, flow_env, notify_collector):
         """完成成功 → 回调 completed。"""
-        _mk_story(flow_env)
+        _mk_story(flow_env, status="in_progress")
         ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
         _mk_task_done_with_log(flow_env, ph1, "story-notify-0001", "写需求文档")
         # 所有 Phase 标记 done（check_story_complete 要求）
@@ -222,7 +221,7 @@ class TestCompleteNotify:
 
     def test_complete_sends_acceptance_card(self, flow_env, notify_collector, monkeypatch):
         """执行完成 ⇒ 只发验收卡并停在 resolved；不阻塞、不直接 done。"""
-        _mk_story(flow_env)
+        _mk_story(flow_env, status="in_progress")
         ph1 = _mk_phase(flow_env, "story-notify-0001", "需求分析", 1)
         _mk_task_done_with_log(flow_env, ph1, "story-notify-0001", "写需求文档")
         conn = flow_env.conn()

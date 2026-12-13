@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Issue lifecycle now has an explicit `start` action.** `POST /v1/issues/{issueId}/transitions/start` (and `story_flow(action="start")`) moves `open` to `in_progress`; it does not require a primary Flow and uses the same `task:update_status` role as completion. `resolve` now rejects `open` with `invalid_transition` instead of jumping straight to `resolved`, so every completion has a recorded start (#46).
 - **Python 3.14.7 is now the only supported runtime.** `requires-python` is `>=3.14,<3.15`; the CI test matrix runs only 3.14.7; 3.11–3.13 are no longer supported. This aligns the declared support range with the bundled runtime and removes the 3.11/3.12 matrix.
 - **`shepherd project create` now requires `--owner <uid>`.** The uid must be an active identity in the ledger; `--created-by` remains audit-only and no longer becomes the project owner. This closes the CLI path that created a project whose only owner (`cli:<OS user>`) could never authenticate (#45). Projects created through the authenticated API keep their existing `created_by`-as-owner behavior.
 

@@ -93,6 +93,16 @@ class SimpleWorld:
     def claim(self, uid: str, task_id: str, **kwargs) -> commands.CommandResult:
         return commands.claim(self.cred[uid], task_id=task_id, lease_seconds=120, **kwargs)
 
+    def start(self, story_id: str, *, uid: str = "agent-b") -> commands.CommandResult:
+        """绑主 Flow 后把 Story 推进到 in_progress（#46 之后 complete 的前置）。"""
+        bound = commands.bind_flow(
+            self.cred["agent-a2"], issue_id=story_id, flow="coding-flow"
+        )
+        assert bound.ok, bound.to_dict()
+        started = commands.start(self.cred[uid], story_id=story_id)
+        assert started.ok, started.to_dict()
+        return started
+
     def deliver(self, uid: str, task_id: str, fence: int, **kwargs) -> commands.CommandResult:
         return commands.submit_delivery(
             self.cred[uid],
@@ -117,6 +127,7 @@ class SimpleWorld:
 
 def test_seven_commands_happy_path_and_events(world):
     story_id = world.story()
+    world.start(story_id)
     task_id = world.task(story_id)
 
     dispatched = commands.dispatch(world.cred["agent-b"], task_id=task_id, to_uid="agent-a")
@@ -155,6 +166,8 @@ def test_seven_commands_happy_path_and_events(world):
     actions = [e.action for e in events.list_after(0, conn=world.conn)]
     assert actions == [
         "story.created",
+        "issue.flow_bound",
+        "issue.started",
         "task.dispatched",
         "task.claimed",
         "delivery.submitted",
@@ -452,6 +465,7 @@ def test_version_conflict(world):
 
 def test_complete_passes_when_gate_disabled(world):
     story_id = world.story("门禁关闭")
+    world.start(story_id)
     task_id = world.task(story_id)
     # 执行侧先收口（Task 完成后守卫才放行进 resolved）
     world.conn.execute("UPDATE flow_tasks SET status = 'resolved' WHERE id = ?", (task_id,))
@@ -475,6 +489,7 @@ def test_complete_blocked_when_gate_enforced(world):
     )
     world.conn.commit()
     story_id = world.story("门禁启用")
+    world.start(story_id)
     task_id = world.task(story_id)
     # 执行侧先收口：resolved 守卫通过，剩下的唯一障碍是门禁自己的判定。
     # （守卫顺序见 ADR「完成守卫先判后签」：未完成的 Task 会先被
@@ -487,7 +502,7 @@ def test_complete_blocked_when_gate_enforced(world):
     assert result.http_status == 409
     # 已完成任务既无进度日志、也无交付 ⇒ 证据面 blocker
     assert "missing_evidence" in result.data["blocker_codes"]
-    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "open"
+    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "in_progress"
 
 
 def test_complete_unfinished_task_comes_before_gate(world):
@@ -499,11 +514,12 @@ def test_complete_unfinished_task_comes_before_gate(world):
     )
     world.conn.commit()
     story_id = world.story("先判后签")
+    world.start(story_id)
     world.task(story_id)  # 未完成
     result = commands.complete(world.cred["agent-b"], story_id=story_id)
     assert result.ok is False
     assert result.code == gate_results.CODE_TASKS_NOT_RESOLVED
-    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "open"
+    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "in_progress"
     tokens = world.conn.execute(
         "SELECT COUNT(*) FROM gate_tokens WHERE issue_id = ?", (story_id,)
     ).fetchone()[0]
