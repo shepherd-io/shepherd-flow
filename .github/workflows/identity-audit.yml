@@ -1,0 +1,42 @@
+name: Identity Audit
+
+# GitHub-side squash/rebase merges rewrite the committer to
+# `GitHub <noreply@github.com>` while keeping the PR author. Preflight only
+# sees the PR head, so this post-merge audit is the place that can tell a
+# platform merge apart from a real identity mismatch.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: identity-audit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Selftest the auditor
+        run: bash scripts/check-merged-identity.sh --selftest
+
+      - name: Audit merged commit identities
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          BASE="$BEFORE"
+          case "$BASE" in
+            ""|0000000000000000000000000000000000000000)
+              BASE="HEAD~1"
+              ;;
+          esac
+          bash scripts/check-merged-identity.sh "$BASE..HEAD"
