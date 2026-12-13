@@ -4,11 +4,15 @@
 
 ## 一、项目成员与首个 owner（CLI）
 
-新部署的授权自举问题：`project create` 不写成员，而 `grant` 又要求授予者本身是成员 ——
-没有入口时只能写 SQL。现在补三条人用命令：
+新部署的授权自举问题：此前 `project create` 不写成员，而 `grant` 又要求授予者本身是成员 ——
+没有入口时只能写 SQL。现在 `project create` 在同一事务里写入首个 owner，且 owner 必须
+显式给一个**身份账本里的 active 账号**：
 
 ```bash
-# 1) 首个 owner（只能对空成员项目执行一次）
+# 0) 建项目：owner 必填；cli:<OS user> 只作审计归属，不是可认证主体
+shepherd project create <项目> --key KEY --path /abs/path --owner <内核 uid>
+
+# 1) 首个 owner（只能对空成员项目执行一次；用于修复旧项目）
 shepherd project owner init <项目> --uid <内核 uid> [--by <操作者标识>]
 
 # 2) 授权 / 改角色（reporter / developer / maintainer）
@@ -21,6 +25,8 @@ shepherd project member list <项目>
 
 规则：
 
+- `project create --owner` 的 uid 必须在身份账本里且为 active；校验失败项目回滚，不留孤儿
+- `--created-by` 只记审计归属，默认 `cli:<OS user>`，不再自动升级为 owner
 - `owner init` 只在「零有效成员」时成立（否则 `already_initialized`），绕过「授予者必须是成员」
 - `member add` 走既有 `grant`：不可自我提权、不可授高于自己的角色、不可授给子 agent
 - `member remove` 保留历史行；**最后一个 owner 不可撤**（`last_owner`），否则项目失去授权能力

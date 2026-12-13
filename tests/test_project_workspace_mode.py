@@ -63,6 +63,17 @@ def _pin_flow_db(monkeypatch, path: str) -> None:
         monkeypatch.setattr(module, "FLOW_DB_PATH", path)
 
 
+@pytest.fixture(autouse=True)
+def cli_identity_ledger(tmp_path, monkeypatch):
+    """CLI 建项目要求 owner 在身份账本里；测试给一个固定 human."""
+    from shepherd.identity_store import IdentityStore
+
+    path = str(tmp_path / "cli-identity.db")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", path)
+    with IdentityStore(path) as store:
+        store.create_identity("human", uid="0000000000000001", handle="cli-test")
+
+
 def _connect(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
@@ -366,7 +377,7 @@ def _ns(**kwargs) -> argparse.Namespace:
     base = dict(
         command="project", project_action="create", name="", paths=[],
         description="", primary=None, created_by=None, project_key="",
-        workspace_mode="integrated",
+        workspace_mode="integrated", owner="0000000000000001", agent=None,
     )
     base.update(kwargs)
     return argparse.Namespace(**base)

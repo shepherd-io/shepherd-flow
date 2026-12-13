@@ -302,7 +302,16 @@ def _parse_args():
     )
     prj_create.add_argument(
         "--created-by", dest="created_by", default=None,
-        help="创建者标识 · Creator identity (default: cli:<OS user>)",
+        help="创建者标识（审计用）· Creator identity for audit (default: cli:<OS user>)",
+    )
+    prj_create.add_argument(
+        "--owner", default=None, metavar="UID",
+        help="项目 owner 的内核 uid（必须在身份账本里且 active）· "
+             "Kernel uid of the project owner (must be active in the identity ledger)",
+    )
+    prj_create.add_argument(
+        "--agent", default=None, metavar="UID",
+        help="代建的 AI uid（可选，落 maintainer）· Optional AI uid to grant maintainer",
     )
 
     project_sub.add_parser("list", help="List projects")
@@ -1183,7 +1192,8 @@ def _handle_project(args) -> int:
       / 2 参数非法（**未落库**）
 
     ⚠️ 本入口**不再走审批** —— §13 裁定 2 管的是「**智能体**建项目需人类授权」；
-    人自己敲 CLI 就是他本人的授权（``created_by`` 记 ``cli:<OS user>``）。
+    人自己敲 CLI 就是他本人的授权：``created_by`` 记 ``cli:<OS user>`` 作审计归属，
+    真正的 owner 必须由 ``--owner`` 给一个身份账本里的 active uid。
     """
     from .flow import projects as project_mod
 
@@ -1352,6 +1362,16 @@ def _handle_project(args) -> int:
             return 2
 
         created_by = (args.created_by or "").strip() or _operator_identity()
+        owner = (getattr(args, "owner", None) or "").strip()
+        if not owner:
+            print(
+                "Error: project create 需要 --owner <uid>（身份账本里的 active 人类）"
+                " · --owner is required and must be an active ledger identity; "
+                "cli:<OS user> 不能当 owner",
+                file=sys.stderr,
+            )
+            return 2
+        agent = (getattr(args, "agent", None) or "").strip()
         try:
             project = project_mod.create_project(
                 name=name,
@@ -1359,7 +1379,13 @@ def _handle_project(args) -> int:
                 created_by=created_by,
                 project_key=args.project_key,
                 workspace_mode=workspace_mode,
+                owner_uid=owner,
+                agent_uid=agent,
+                require_owner=True,
             )
+        except project_mod.ProjectOwnerUnknown as exc:
+            print(f"Error: [project_owner_unknown] {exc}", file=sys.stderr)
+            return 1
         except project_mod.ProjectError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1

@@ -172,15 +172,16 @@ def test_claim_first_login_activates_membership_once(flow, store):
 
 def test_repeated_import_updates_instead_of_new_row(flow, store):
     """D6：重复导入是更新角色/有效期，不长新行；完全同参 ⇒ skipped_duplicate。"""
-    _import(store)
+    # 固定绝对有效期：默认 7d 会按当前秒生成，跨秒重放会被判成「参数变了」。
+    _import(store, expires_at="2026-12-24")
     first = inv.list_invitations(store, tenant=TENANT)[0]
 
-    again = _import(store)
+    again = _import(store, expires_at="2026-12-24")
     assert len(again["skipped_duplicate"]) == 1
     assert again["created"] == []
     assert len(inv.list_invitations(store, tenant=TENANT)) == 1
 
-    changed = _import(store, role="maintainer")
+    changed = _import(store, expires_at="2026-12-24", role="maintainer")
     assert len(changed["updated"]) == 1
     rows = inv.list_invitations(store, tenant=TENANT)
     assert len(rows) == 1
