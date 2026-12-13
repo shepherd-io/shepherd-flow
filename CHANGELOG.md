@@ -8,9 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
-## [1.0.1] - 2026-12-13
+## [0.1.1] - 2026-12-13
 
-Patch release focused on safer code execution, a real home for projects, enforceable agent ownership, and day-to-day approval/project usability. The full release narrative and upgrade steps are in [docs/releases/v1.0.1.md](docs/releases/v1.0.1.md).
+Patch release focused on safer code execution, a real home for projects, enforceable agent ownership, and day-to-day approval/project usability. The full release narrative and upgrade steps are in [docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
 
 ### Highlights
 
@@ -224,6 +224,6 @@ Initial release — the core framework skeleton.
 - Commit history before 0.1.0 was squashed into the initial commit `c363a4c`.
 - The project was renamed from the working directory name to `shepherd-flow` in the initial commits; the Python package name is `shepherd`.
 
-[Unreleased]: https://github.com/shepherd-io/shepherd-flow/compare/v1.0.1...HEAD
-[1.0.1]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v1.0.1
+[Unreleased]: https://github.com/shepherd-io/shepherd-flow/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v0.1.1
 [0.1.0]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v0.1.0
