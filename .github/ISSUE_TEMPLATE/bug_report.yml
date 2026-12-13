@@ -83,7 +83,7 @@ body:
     attributes:
       label: Python Version
       description: Output of `python --version`
-      placeholder: "3.11.9"
+      placeholder: "3.14.7"
 
   - type: input
     id: shepherd-version
