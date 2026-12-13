@@ -343,7 +343,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"1.0.0"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.1.1"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo
