@@ -28,8 +28,8 @@ Before opening an issue or PR, search [existing issues](https://github.com/sheph
 | Requirement | Notes |
 |-------------|-------|
 | **Git** | Standard git workflow |
-| **Python 3.11+** | Required by `pyproject.toml` |
-| **pip / venv** | Any Python 3.11+ environment works |
+| **Python 3.14.7** | Required by `pyproject.toml` (`>=3.14,<3.15`); the bundled runtime pin |
+| **pip / venv** | Use Python 3.14.7; 3.11–3.13 are not supported |
 
 ### Install
 
