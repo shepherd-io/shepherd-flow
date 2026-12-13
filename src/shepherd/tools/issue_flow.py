@@ -1,19 +1,18 @@
-"""story_flow — 需求流程推进工具（单工具三动作）· The story_flow tool (three actions).
+"""story_flow — 需求流程推进工具（单工具四动作）· The story_flow tool (four actions).
 
 合并史 · Merge history: ``story_progress`` + ``story_advance`` + ``story_complete``
 三工具合并为 ``story_flow``（依据 docs/design/tool-system.md §3.4 判据 4：同一对象
 （Story 的生命周期推进）、同风险、动作数 ≤ 8 ⇒ 合）。**旧名不保留别名**。
 
 为什么与 ``story`` 分开（而不是合成一个）：
-  「需求本身」（建立 / 查看 / 绑定 / 归属）与「推动需求前进」（汇报 / 推进 / 完成）
+  「需求本身」（建立 / 查看 / 绑定 / 归属）与「推动需求前进」（开始 / 汇报 / 推进 / 完成）
   是两个概念（§3.4 判据 5）；且 9 个非审批动作 > 8（判据 4 的动作数上限）。
 
 Actions:
+  - start    — 把 Issue 从待办推进到执行态（不要求 active 主 Flow）
   - progress — 汇报 Task 进度（落 progress_log，后续推进 / 完成时被核验）
   - advance  — 当前 Phase 全部 Task 完成 ⇒ 申请推进到下一 Phase
   - complete — 申请完成 Story（L3 硬拦截：无痕迹的完成不算完成）
-
-设计 · Design: docs/design/tool-system.md §3.4（合并判据）· §5.2（动作级文案与图标）
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ from .tool_policy import CLASS_DISPATCH, CLASS_EXECUTE, RISK_RISKY_WRITE, declar
 
 import json
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from ..flow import completion as _completion
 from ..flow.db import (
@@ -30,22 +29,78 @@ from ..flow.db import (
     check_phase_has_progress_logs,
     check_story_complete,
     ensure_schema,
-    FlowBindingError,
     get_phase_tasks,
     get_issue,
     get_story_phases,
     get_task,
     refresh_phase_statuses,
-    require_primary_flow,
-    update_task_status,
     write_progress_log,
 )
 from ..flow.gate import GateBlocked as _GateBlocked
 
 logger = logging.getLogger(__name__)
 
-#: 动作集合 · The three actions.
-STORY_FLOW_ACTIONS: tuple[str, ...] = ("progress", "advance", "complete")
+#: 动作集合 · The four actions.
+STORY_FLOW_ACTIONS: tuple[str, ...] = ("start", "progress", "advance", "complete")
+
+
+# ── action=start ────────────────────────────────────────────────────
+async def start_handler(story_id: str) -> str:
+    """把 Issue 从待办推进到执行态（``open -> in_progress``）。
+
+    与 ``advance`` 的所有权闸一致：开始执行是调度动作，只随 Story 所有权。
+    Flow 不是「开始」的前置条件：没有主 Flow 也可以表示「已开始」。
+    """
+    try:
+        ensure_schema()
+    except Exception:
+        pass
+
+    try:
+        get_issue(story_id)
+    except KeyError:
+        return json.dumps({"error": f"Story not found: {story_id}"})
+
+    refusal = _owner_gate(story_id)
+    if refusal is not None:
+        return refusal
+
+    from ..flow import db as _db
+    from ..flow import lifecycle_actions as _lifecycle
+
+    try:
+        with _db._connect() as conn:
+            started = _lifecycle.start_issue(
+                conn,
+                story_id,
+                actor_uid=_PROFILE or "agent",
+                actor_kind="agent",
+                surface="tools.story_flow.start",
+            )
+            conn.commit()
+    except _lifecycle.LifecycleError as exc:
+        return json.dumps(
+            {
+                "rejected": True,
+                "error": exc.code,
+                "reason": str(exc),
+                "detail": exc.detail,
+            },
+            ensure_ascii=False,
+        )
+
+    return json.dumps(
+        {
+            "started": True,
+            "story_id": story_id,
+            "status": started.get("status", "in_progress"),
+            "previous_status": started.get("previous_status", ""),
+            "revision": started.get("revision", 0),
+            "primary_flow": started.get("primary_flow"),
+            "message": "▶️ 已开始执行 · now in progress",
+        },
+        ensure_ascii=False,
+    )
 
 
 # ── action=progress ────────────────────────────────────────────────
@@ -374,8 +429,8 @@ def set_advance_callbacks(send_notify_fn) -> None:
     _send_notify_fn = send_notify_fn
 
 
-def _owner_gate(story_id: str) -> Optional[str]:
-    """所有权闸（P0 · 设计 §L2.5）· Ownership gate for advance / complete.
+def _owner_gate(story_id: str) -> str | None:
+    """所有权闸（P0 · 设计 §L2.5）· Ownership gate for start / advance / complete.
 
     「推进」在 §L2.5 的调度定义里（派发 / 拆解 / **推进**）⇒ 只有**所有者**可以做，
     且**分身一律不做**。两条判据都由 ``flow.issue_owner.may_dispatch`` 承担 ——
@@ -390,9 +445,9 @@ def _owner_gate(story_id: str) -> Optional[str]:
     if judge.allowed:
         return None
     return owner_model.refusal_payload(judge, hint=(
-        "推进 / 完成属于调度动作，只随 Story 所有权（且分身不做调度）。"
+        "开始 / 推进 / 完成属于调度动作，只随 Story 所有权（且分身不做调度）。"
         "分身请用 feedback / deliver 把结果交回派发者 · "
-        "Advancing a Story is a dispatch action; only the owner (a host) may do it."
+        "Starting or advancing a Story is a dispatch action; only the owner (a host) may do it."
     ))
 
 
@@ -519,26 +574,8 @@ async def advance_handler(story_id: str) -> str:
     # 推进前的阶段状态：用来识别「这次推进解锁了哪些阶段」（可能是多个）。
     status_before = {phase.id: phase.status for phase in phases}
 
-    # 🚧 启动守卫（036 · 阶段 2）：本次推进若把 Issue 从 open/assigned 推进到
-    # in_progress（即「开始执行」），必须先有 active 主 Flow。裸 Issue / 未分类行
-    # / 已被 supersede 的行 ⇒ ``primary_flow_required``，什么都不写。
-    if story.status in ("open", "assigned"):
-        try:
-            require_primary_flow(story_id, surface="story_flow.advance")
-        except FlowBindingError as exc:
-            _notify("advance_rejected", story_id, {"reason": str(exc)})
-            return json.dumps(
-                {
-                    "rejected": True,
-                    "error": exc.code,
-                    "reason": str(exc),
-                    "hint": (
-                        "先绑定主 Flow（story(action='flow_bind', flow='<name>')），"
-                        "或建 Issue 时直接给 flow · bind a primary flow before starting"
-                    ),
-                },
-                ensure_ascii=False,
-            )
+    # 推进前不再单独要求主 Flow：开始执行由 start_issue 统一写入，
+    # Flow 只在阶段结构里起作用。这里只处理阶段与解锁。
 
     with _connect() as conn:
         conn.execute(
@@ -552,9 +589,16 @@ async def advance_handler(story_id: str) -> str:
         refresh_phase_statuses_on(conn, story_id)
 
         if story.status in ("open", "assigned"):
-            conn.execute(
-                "UPDATE issues SET status = 'in_progress', updated_at = datetime('now', 'localtime') WHERE id = ?",
-                (story_id,),
+            from ..flow import lifecycle_actions as _lifecycle
+
+            # 与显式 start 共用同一个写入者：阶段推进只是「顺带开始」，
+            # 不再保留第二个写 issues.status 的入口。
+            _lifecycle.start_issue(
+                conn,
+                story_id,
+                actor_uid=_PROFILE or "agent",
+                actor_kind="agent",
+                surface="tools.story_flow.advance",
             )
 
         conn.commit()
@@ -892,8 +936,8 @@ async def handler(
     """需求流程推进工具入口 · The single entry point of the ``story_flow`` tool.
 
     Args:
-        action: progress | advance | complete
-        story_id: Story ID（三个动作都必填）
+        action: start | progress | advance | complete
+        story_id: Story ID（四个动作都必填）
         task_id: progress —— Task ID
         status: progress —— 'in_progress' | 'done'
         summary: progress —— 一句话进度描述
@@ -905,6 +949,8 @@ async def handler(
     """
     act = (action or "").strip().lower()
 
+    if act == "start":
+        return await start_handler(story_id=story_id)
     if act == "progress":
         return await progress_handler(
             story_id=story_id, task_id=task_id, status=status, summary=summary,
@@ -940,6 +986,7 @@ STORY_FLOW_TOOL_DEF: dict[str, Any] = {
         action_param="action",
         hint="report-or-dispatch",
         actions={
+            "start": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
             "progress": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
             "advance": {
                 "risk": RISK_RISKY_WRITE, "summary_turn": True, "class": CLASS_DISPATCH,
@@ -952,8 +999,10 @@ STORY_FLOW_TOOL_DEF: dict[str, Any] = {
         },
     ),
     "description": (
-        "推动需求前进 · Drive a Story through its lifecycle (one tool, three actions).\n\n"
+        "推动需求前进 · Drive a Story through its lifecycle (one tool, four actions).\n\n"
         "ACTIONS:\n"
+        "- start: 把 Issue 从 open 推进到 in_progress（不要求主 Flow，"
+        "只有 Story 所有者可以做）· start working on the Story\n"
         "- progress: 汇报 Task 进度（status='in_progress' 开始 / 'done' 完成；"
         "blockers 非空自动标 Blocked）—— 落 progress_log，推进与完成时被核验 · "
         "report task progress\n"
@@ -970,11 +1019,11 @@ STORY_FLOW_TOOL_DEF: dict[str, Any] = {
             "action": {
                 "type": "string",
                 "enum": list(STORY_FLOW_ACTIONS),
-                "description": "操作类型 · Action: progress / advance / complete",
+                "description": "操作类型 · Action: start / progress / advance / complete",
             },
             "story_id": {
                 "type": "string",
-                "description": "Story ID（需求单 ID，三个动作都必填）· Story id",
+                "description": "Story ID（需求单 ID，四个动作都必填）· Story id",
             },
             "task_id": {
                 "type": "string",

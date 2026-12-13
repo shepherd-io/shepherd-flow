@@ -110,11 +110,11 @@ def _build_registry() -> ToolRegistry:
     # ── Story tools ──
     # story: 需求工具（单工具六动作 · §3.4 判据 4 —— 同一对象、同风险、≤ 8 动作）
     #   create / list / view / bind / flow_bind / owner 六兄弟合并；旧名不外露。
-    # story_flow: 需求流程推进（单工具三动作 —— 「推动需求前进」与「需求本身」
+    # story_flow: 需求流程推进（单工具四动作 —— 「推动需求前进」与「需求本身」
     #   是两个概念（判据 5），且 9 个非审批动作 > 8（判据 4 上限）⇒ 分两个工具）。
     # story: the story tool (one tool, six actions — create / list / view / bind /
-    #   flow_bind / owner). story_flow: lifecycle driving (progress / advance /
-    #   complete). Old per-verb names are not exposed to the model.
+    #   flow_bind / owner). story_flow: lifecycle driving (start / progress /
+    #   advance / complete). Old per-verb names are not exposed to the model.
     registry.register(STORY_TOOL_DEF)
     registry.register(STORY_FLOW_TOOL_DEF)
     registry.register(STORY_DELETE_TOOL_DEF)

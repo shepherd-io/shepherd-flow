@@ -44,7 +44,10 @@ from typing import Any
 from . import _sqlite_guard as guard
 from . import gate as _gate
 from . import gate_results
+from .lifecycle_actions import CODE_INVALID_TRANSITION
 
+#: 执行完成的前置状态（``open`` / ``assigned`` 不得直接跳到 ``resolved``）。
+STATUS_IN_PROGRESS = "in_progress"
 #: 执行完成的落点（**不是** ``done``）。
 STATUS_RESOLVED = "resolved"
 #: 历史完成态：只读保留，本模块不再写它。
@@ -193,6 +196,17 @@ def _resolve_body(
             changed=False,
             summary=summary,
             legacy=current == STATUS_LEGACY_DONE,
+        )
+
+    if current != STATUS_IN_PROGRESS:
+        # 写面必须遵守读面承诺的 available_actions：open / assigned 只能先 start，
+        # 不能凭“没有 Task 就空真满足”直接跳到 resolved。
+        raise CompletionError(
+            CODE_INVALID_TRANSITION,
+            f"只有 in_progress 能收口为 resolved（当前 {current or '-'}）",
+            story_id=sid,
+            status=current,
+            surface=surface,
         )
 
     # ① 进 resolved 守卫（036 阶段 4）：Task 全完成 + 必需联调 Gate 全 pass。

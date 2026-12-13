@@ -410,7 +410,7 @@ def _message_text(msg: dict[str, Any]) -> str:
 #: Story 工具名判定 · Story-tool name test.
 #:
 #: §3.4 合并后，需求工具叫**裸名** ``story``（六动作：create / list / view / bind /
-#: flow_bind / owner），另有 ``story_flow``（三动作）与三个审批工具
+#: flow_bind / owner），另有 ``story_flow``（四动作）与三个审批工具
 #: （``story_delete`` / ``story_archive`` / ``story_approval``）。
 #:
 #: ⚠️ 只按前缀 ``story_`` 判会**静默漏掉**裸名 ``story`` —— 而那恰恰是合并后最常用

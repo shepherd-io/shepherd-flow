@@ -362,6 +362,8 @@ def test_available_actions_follow_status(world: World):
         detail = _call(world, "GET", f"/v1/issues/{STORY}", token=token)
         return [item["action"] for item in detail.payload["available_actions"]]
 
+    assert actions() == ["start"]
+    _set_issue(world, status="assigned")
     assert actions() == []
     _set_issue(world, status="in_progress")
     assert actions() == ["resolve"]
@@ -369,6 +371,59 @@ def test_available_actions_follow_status(world: World):
     assert actions() == ["confirm", "reopen"]
     _set_issue(world, status="done")
     assert actions() == []
+
+
+def test_start_without_primary_flow_lands_in_progress(world: World):
+    maintainer = _token(world, MAINTAINER)
+
+    started = _transition(world, maintainer, "start")
+    assert started.status == 200, started.payload
+    assert started.payload["status"] == "in_progress"
+    assert started.payload["previous_status"] == "open"
+    assert started.payload["action"] == "start"
+
+    row = _rows(world, "SELECT status, revision FROM issues WHERE id = ?", (STORY,))[0]
+    assert row["status"] == "in_progress"
+    detail = _call(world, "GET", f"/v1/issues/{STORY}", token=maintainer)
+    assert [item["action"] for item in detail.payload["available_actions"]] == ["resolve"]
+
+
+def test_start_is_idempotent_when_already_in_progress(world: World):
+    maintainer = _token(world, MAINTAINER)
+    assert _bind(world, maintainer).status == 201
+    first = _transition(world, maintainer, "start")
+    assert first.status == 200, first.payload
+    revision = _rows(world, "SELECT revision FROM issues WHERE id = ?", (STORY,))[0]["revision"]
+
+    again = _transition(world, maintainer, "start")
+    assert again.status == 200, again.payload
+    assert again.payload["changed"] is False
+    assert again.payload["status"] == "in_progress"
+    assert _rows(world, "SELECT revision FROM issues WHERE id = ?", (STORY,))[0]["revision"] == revision
+    assert _rows(
+        world, "SELECT COUNT(*) AS n FROM domain_events WHERE action = 'issue.started'"
+    )[0]["n"] == 1
+
+
+def test_start_requires_maintainer_role(world: World):
+    developer = _token(world, DEVELOPER)
+    response = _transition(world, developer, "start")
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == "forbidden_role"
+    row = _rows(world, "SELECT status FROM issues WHERE id = ?", (STORY,))[0]
+    assert row["status"] == "open"
+
+
+def test_resolve_from_open_is_rejected_without_writing(world: World):
+    maintainer = _token(world, MAINTAINER)
+    before = _rows(world, "SELECT status, revision FROM issues WHERE id = ?", (STORY,))[0]
+
+    response = _transition(world, maintainer, "resolve")
+    assert response.status == 409, response.payload
+    assert response.payload["code"] == "invalid_transition"
+    after = _rows(world, "SELECT status, revision FROM issues WHERE id = ?", (STORY,))[0]
+    assert after["status"] == before["status"] == "open"
+    assert after["revision"] == before["revision"]
 
 
 def test_resolve_confirm_reopen_round_trip(world: World):

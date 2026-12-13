@@ -730,7 +730,12 @@ class TestDispatchClass:
         ⇒ 本卡把判据降到动作级：``progress`` 拒（带归因）、advance / complete 放行
         **但必须过 ``dispatch_binding``**（「已有的、自己拥有的 Story」）。
         """
-        for action, expect in (("progress", False), ("advance", True), ("complete", True)):
+        for action, expect in (
+            ("start", False),
+            ("progress", False),
+            ("advance", True),
+            ("complete", True),
+        ):
             SM.clear_refusals()
             registry = _build_registry()
             registry.set_policy(SM.policy_for(agent=HOST, wake=dict(WAKE)))

@@ -87,6 +87,7 @@ MAX_EVIDENCE_CHARS = 8192
 #: 确认类事件的稳定名字（设计 §8.3）。
 ACTION_DONE = "issue.done"
 ACTION_REOPENED = "issue.reopened"
+ACTION_STARTED = "issue.started"
 #: 归档事件沿用既有名字（commands.archive 一直写 story.archived），
 #: 两个入口不能对同一件事各记一个名字。
 ACTION_ARCHIVED = "story.archived"
@@ -411,6 +412,94 @@ def _emit(
         ),
         conn=conn,
     )
+
+
+# ── ⓪ 开始执行：open/assigned -> in_progress ─────────────────────────────
+
+def start_issue(
+    conn: sqlite3.Connection,
+    story_id: str,
+    *,
+    actor_uid: str,
+    actor_owner_uid: str = "",
+    actor_kind: str = "",
+    expected_revision: int | None = None,
+    surface: str = "lifecycle.start_issue",
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """把 Issue 从待办推进到执行态（``open -> in_progress``）。
+
+    这是「开始」的唯一写入者。调用方负责鉴权与事务；本函数只做状态判定与写入。
+    ``start`` 不是「完成了第一个 Phase」的副作用 —— 它必须在执行开始时就能表达。
+    不要求 active 主 Flow：Flow 是后续阶段推进的结构，不是「已开始」的准入闸。
+
+    Raises:
+        LifecycleError: ``story_not_found`` / ``invalid_transition`` /
+            ``version_conflict`` / ``invalid_argument``。
+    """
+    sid = str(story_id or "").strip()
+    if not sid:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "story_id 必填")
+    actor = str(actor_uid or "").strip()
+    if not actor:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "actor_uid 必填（开始执行必须有主体）")
+
+    row = _require_row(conn, sid)
+    status = _status_of(row)
+    if status != STATUS_OPEN:
+        raise LifecycleError(
+            CODE_INVALID_TRANSITION,
+            f"只有 open 能开始执行（当前 {status or '-'}）",
+            story_id=sid,
+            status=status,
+            allowed=[STATUS_OPEN],
+        )
+    current_rev = _check_expected_revision(row, expected_revision, sid=sid)
+
+    # 主 Flow 不是「开始」的前置条件；有就记进事件，没有就留空。
+    from . import db as _db
+
+    primary = _db.get_primary_flow(sid, conn=conn) or {}
+
+    columns = guard.table_columns(conn, "issues")
+    _apply_update(
+        conn,
+        sid,
+        statement="UPDATE issues SET status = 'in_progress'",
+        sets=[],
+        params=[],
+        expected_status=status,
+        expected_revision=current_rev if "revision" in columns else None,
+    )
+    new_rev = current_rev + 1 if "revision" in columns else current_rev
+    when = int(now_ms if now_ms is not None else guard.now_ms())
+    _emit(
+        conn,
+        action=ACTION_STARTED,
+        sid=sid,
+        actor_uid=actor,
+        actor_kind=actor_kind,
+        owner_uid=str(actor_owner_uid or "").strip(),
+        project_id=_text(row, "project_id"),
+        before_rev=current_rev,
+        after_rev=new_rev,
+        payload={
+            "previous_status": status,
+            "to_status": STATUS_IN_PROGRESS,
+            "primary_flow": str(primary.get("flow") or ""),
+            "primary_binding_id": primary.get("id"),
+        },
+        now_ms=when,
+    )
+    return {
+        "story_id": sid,
+        "issue_id": sid,
+        "status": STATUS_IN_PROGRESS,
+        "previous_status": status,
+        "changed": True,
+        "revision": new_rev,
+        "primary_flow": dict(primary),
+    }
 
 
 # ── ① 完成确认：resolved -> done ────────────────────────────────────────
@@ -900,6 +989,7 @@ __all__ = [
     "ACTION_ARCHIVED",
     "ACTION_DONE",
     "ACTION_REOPENED",
+    "ACTION_STARTED",
     "AUTO_ARCHIVE_STATUSES",
     "CODE_ALREADY_TERMINAL",
     "CODE_HUMAN_AUTHORIZATION_REQUIRED",
@@ -928,4 +1018,5 @@ __all__ = [
     "is_human_uid",
     "legacy_archived",
     "reopen_resolved",
+    "start_issue",
 ]

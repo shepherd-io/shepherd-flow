@@ -1242,12 +1242,15 @@ paths:
   /v1/issues/{issueId}/transitions/{actionKey}:
     post:
       tags: [lifecycle]
-      summary: 生命周期迁移（resolve / confirm / reopen）
+      summary: 生命周期迁移（start / resolve / confirm / reopen）
       description: |
         迁移显式表达，不用通用 `PATCH status`。`actionKey` 取自 `available_actions`：
 
+        - `start`：`open -> in_progress`。不要求 active 主 Flow；权限同完成
+          （`task:update_status`）。
         - `resolve`：`in_progress -> resolved`。守卫要求所有必需 Task 已解决、必需联调
-          Gate 已 `pass`（无 Gate 的 Flow 空真放行，不伪造 `pass`）。
+          Gate 已 `pass`（无 Gate 的 Flow 空真放行，不伪造 `pass`）。`open`
+          直接调用 ⇒ `invalid_transition`，不会跳到 `resolved`。
         - `confirm`：`resolved -> done`。完成确认按创建时快照的 `completion_policy`
           判权：协作模式只认 `verifier_uid` 且必须与经办人不同责任主体；个人模式只认
           人类 Issue owner。
@@ -1262,7 +1265,7 @@ paths:
         - name: actionKey
           in: path
           required: true
-          schema: {type: string, enum: [resolve, confirm, reopen]}
+          schema: {type: string, enum: [start, resolve, confirm, reopen]}
         - $ref: "#/components/parameters/IdempotencyKey"
         - $ref: "#/components/parameters/IfMatch"
       requestBody:
@@ -2468,7 +2471,7 @@ components:
           items:
             type: object
             properties:
-              action: {type: string, enum: [resolve, confirm, reopen]}
+              action: {type: string, enum: [start, resolve, confirm, reopen]}
               to_status: {type: string}
               requires_reason: {type: boolean}
               requires_evidence: {type: boolean}
@@ -2902,7 +2905,7 @@ components:
         一次生命周期迁移的回执。`status` 是落点状态（原值透传）；`changed=false` 表示
         这次是幂等读回（状态已经是目标态），没有写库。
       properties:
-        action: {type: string, enum: [resolve, confirm, reopen]}
+        action: {type: string, enum: [start, resolve, confirm, reopen]}
         issue_id: {type: string}
         status: {type: string}
         previous_status: {type: string}

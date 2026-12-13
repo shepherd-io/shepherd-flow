@@ -19,8 +19,9 @@
    ``primary_flow`` 投影；列表同样有 ``primary_flow``；``GET .../flow`` 只认
    active 主 Flow（sub / superseded 行顶不掉它）；未分类行（``binding_role=''``）
    一律不算主 Flow。
-5. 启动守卫：裸 Issue（108 条 unbound 同形）不得进入 ``assigned`` / ``in_progress``
-   ⇒ ``primary_flow_required``；legacy（31 条已分类为 primary/active）照常放行。
+5. 启动守卫：``db.update_story_status`` 仍拒绝裸 Issue（108 条 unbound 同形）进入
+   ``assigned`` / ``in_progress`` ⇒ ``primary_flow_required``；显式 ``start`` 与
+   ``advance`` 的 ``start_issue`` 不要求主 Flow（2026-12-13 裁定）。
 """
 
 from __future__ import annotations
@@ -506,16 +507,15 @@ def _story_with_done_phase(story_id: str, *, bound: bool) -> None:
     )
 
 
-def test_advance_rejects_bare_issue_primary_flow_required(flow_env, monkeypatch):
+def test_advance_allows_bare_issue_after_start(flow_env, monkeypatch):
     monkeypatch.setattr(flow_db, "DB_PATH", flow_env)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", flow_env)
     _story_with_done_phase("story-guard-4", bound=False)
 
     result = json.loads(_run(story_flow_tool.advance_handler("story-guard-4")))
-    assert result["rejected"] is True
-    assert result["error"] == flow_db.ERR_PRIMARY_FLOW_REQUIRED
-    # 一行状态都没推进：Issue 仍 open（Phase 状态由 write_progress_log 自行推进）
-    assert flow_db.get_issue("story-guard-4").status == "open"
+    assert result.get("advanced") is True, result
+    # 开始执行不再要求主 Flow：阶段推进顺带把 Issue 推进到 in_progress。
+    assert flow_db.get_issue("story-guard-4").status == "in_progress"
 
 
 def test_advance_passes_with_legacy_primary(flow_env, monkeypatch):

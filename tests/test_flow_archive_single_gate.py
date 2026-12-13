@@ -172,6 +172,9 @@ def test_update_story_status_done_asks_complete_gate(db, monkeypatch):
     但落点是 ``resolved``（036 上线前补口：done 只当老动作名）。"""
     calls = _spy_release(monkeypatch)
     _story(db, story_id="story-done")
+    # 完成收口只接受 in_progress（#46）；本用例只验门禁，不起 Flow。
+    db.execute("UPDATE issues SET status='in_progress' WHERE id='story-done'")
+    db.commit()
     flow_db.update_story_status("story-done", "done")
     assert calls == [("story-done", "complete")]
     assert db.execute(

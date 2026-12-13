@@ -189,7 +189,7 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/issues/{issueId}/flow-bindings/{bindingId}/supersede",
         "supersede_binding",
     ),
-    # 生命周期迁移：actionKey ∈ resolve / confirm / reopen，按词表分派。
+    # 生命周期迁移：actionKey ∈ start / resolve / confirm / reopen，按词表分派。
     RouteSpec(
         "POST",
         "/v1/issues/{issueId}/transitions/{actionKey}",
@@ -1187,7 +1187,7 @@ class ApiApp:
         )
         return self._command_result(request, credential, result, _BINDING_FIELDS)
 
-    # ── 写操作 · 生命周期迁移（resolve / confirm / reopen）──────────────────
+    # ── 写操作 · 生命周期迁移（start / resolve / confirm / reopen）──────────────────
     def _transition_issue(
         self, request: WriteRequest, credential: flow_subjects.Credential
     ) -> Response:

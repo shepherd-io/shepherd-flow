@@ -7,7 +7,7 @@
 ``docs/design/tool-system.md`` §3.4 判据合并为：
 
   - ``story``（六动作）：create / list / view / bind / flow_bind / owner
-  - ``story_flow``（三动作）：progress / advance / complete
+  - ``story_flow``（四动作）：start / progress / advance / complete
 
 审批三类仍独立（``story_delete`` / ``story_archive`` / ``story_approval``）。
 **旧名不保留别名**。
@@ -116,7 +116,7 @@ class TestStoryFlowActionCoverage:
         schema = STORY_FLOW_TOOL_DEF["input_schema"]
         assert schema["required"] == ["action"]
         assert schema["properties"]["action"]["enum"] == list(STORY_FLOW_ACTIONS)
-        assert set(STORY_FLOW_ACTIONS) == {"progress", "advance", "complete"}
+        assert set(STORY_FLOW_ACTIONS) == {"start", "progress", "advance", "complete"}
 
     @pytest.mark.parametrize("action", STORY_FLOW_ACTIONS)
     @pytest.mark.asyncio

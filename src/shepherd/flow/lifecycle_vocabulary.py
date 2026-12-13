@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+ACTION_START = "start"
 ACTION_RESOLVE = "resolve"
 ACTION_CONFIRM = "confirm"
 ACTION_REOPEN = "reopen"
@@ -19,10 +20,18 @@ STATUS_IN_PROGRESS = "in_progress"
 STATUS_RESOLVED = "resolved"
 STATUS_DONE = "done"
 
-ALL_ACTIONS: tuple[str, ...] = (ACTION_RESOLVE, ACTION_CONFIRM, ACTION_REOPEN)
+ALL_ACTIONS: tuple[str, ...] = (ACTION_START, ACTION_RESOLVE, ACTION_CONFIRM, ACTION_REOPEN)
 
 #: 状态 → 允许的动作（顺序即展示顺序）。
 _TRANSITIONS: dict[str, tuple[dict[str, Any], ...]] = {
+    STATUS_OPEN: (
+        {
+            "action": ACTION_START,
+            "to_status": STATUS_IN_PROGRESS,
+            "requires_reason": False,
+            "requires_evidence": False,
+        },
+    ),
     STATUS_IN_PROGRESS: (
         {
             "action": ACTION_RESOLVE,

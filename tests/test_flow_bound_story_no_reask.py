@@ -256,7 +256,12 @@ def _make_bound_story(status: str = "in_progress") -> str:
         scope_id=story.id,
     )
     if status != flow_db.get_story_opt(story.id).status:
-        flow_db.update_story_status(story.id, status)
+        # 本夹具只验「绑定闸」，不验生命周期；直接落状态，避免依赖 start 的
+        # 前置条件（#46 起 done 只能从 in_progress 收口）。
+        conn = flow_db._connect()
+        conn.execute("UPDATE issues SET status = ? WHERE id = ?", (status, story.id))
+        conn.commit()
+        conn.close()
     return story.id
 
 
