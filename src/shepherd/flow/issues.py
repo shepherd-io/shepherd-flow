@@ -19,6 +19,18 @@ ISSUE_TYPE_STORY = "story"
 ISSUE_TYPE_BUG = "bug"
 ISSUE_TYPES = (ISSUE_TYPE_STORY, ISSUE_TYPE_BUG)
 
+#: Issue 标题长度上限（**字符**，``strip()`` 之后计数）。
+#: ``create_issue`` / ``update_issue`` / ``story(action='create')`` 三个**创建与编辑入口**
+#: 必须**同一口径** —— 各写一个数字，迟早出现「创建能过、编辑不能过」（或工具建的
+#: 单比 API 建的短），而这种差异只会表现为用户投诉。所以常量住在这里（Issue 领域词汇），
+#: 而不是住在某一个入口里。
+TITLE_MAX = 200
+
+#: 消息源（人类 / 定时 / 牧笛）落 Story 时的**摘要**长度上限 —— 这类入口的 ``title``
+#: 是一句话摘要（全文在 ``content``），机械截断到 50 是既有行为，保持不变。
+#: 工具 / API 入口是「用户给定的标题」，走 :data:`TITLE_MAX`，**不**截断。
+TITLE_SUMMARY_MAX = 50
+
 
 class ProjectKeyMissing(ValueError):
     """项目没有 KEY，且 KEY 不允许在编号时静默生成。"""

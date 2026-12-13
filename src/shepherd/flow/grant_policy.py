@@ -96,6 +96,10 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     "delivery:submit": "task:work",
     # 改的是 Issue 的计划归属（内容字段），与写 Issue 同域
     "issue:set_target_version": "issue:write",
+    # 编辑 Issue 的 title / content / type（#43 + #47）—— 改的是 Issue 自己写下的
+    # 内容，与写入同域；创建者本人这条并集由命令层判（见 update_issue），
+    # 不在这里开新作用域：多一个作用域就多一条要显式授给存量智能体的债。
+    "issue:update": "issue:write",
     # ── maintainer 档：调度 / 改状态 / 版本管理 ──
     # 读全项目任务（不是自己的那些）需要 task:manage —— 与派发同域：
     # 「能看整张板」本身就是管理面权限，不是 read_own。
@@ -144,6 +148,8 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     "task:claim": "task:work:owner",
     "delivery:submit": "task:work:owner",
     "issue:set_target_version": "issue:write:owner",
+    # 编辑 Issue 内容：owner 变体与 self 同域（有 ``issue:write:owner`` 就够）
+    "issue:update": "issue:write:owner",
     # 无 owner 变体 ⇒ 退回 self 作用域
     "project:read": "project:read",
     "version:read": "project:read",

@@ -657,6 +657,73 @@ paths:
               schema: {$ref: "#/components/schemas/IssueDetail"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+    patch:
+      tags: [lifecycle]
+      summary: 编辑 Issue 的标题 / 描述 / 类型
+      description: |
+        **编辑不是重建**：写错了改一个字即可，编号（`KEY-12`）、`domain_events`、
+        Flow 绑定与项目上下文全都保留。
+
+        body 白名单只有四个字段 —— `title` / `content` / `type` / `reason`：
+
+        - **字段缺省 = 不改**。显式 `null` ⇒ 400 `invalid_argument`
+          （`details.reason=null_not_allowed`）：`null` 不表示清空。要清空正文请传
+          `content: ""`（空串是一个明确定义的动作）。
+        - 未知字段 ⇒ 400 `invalid_argument`（`details.reason=unknown_body_field`）。
+        - `title`：trim 后非空，**上限 200 字符**（与创建同一口径）；空 ⇒ 400
+          `title_required`，超限 ⇒ 400 `title_too_long`。
+        - `type`：`story` / `bug`；非法值 ⇒ 400 `invalid_type`。**空串同样是非法值**
+          （⇒ 400 `invalid_type`，不回落 `story`）：显式给一个空 `type` 不是「不改」，
+          更不允许把一条 bug 静默改判成需求。
+          **改类型必须同时给 `reason`**（否则 400 `reason_required`）。
+        - `reason`：写进审计事件；`title` / `content` 的变更可选，但建议填写。
+
+        并发与幂等：`Idempotency-Key` 与 `If-Match` **两个头都必填**。
+        `If-Match` 与当前版本不符 ⇒ 409 `version_conflict`（不静默覆盖别人的改动）。
+        同值 ⇒ 200 + `changed=false`：`revision` 不涨、不写事件、不动 `updated_at`。
+        有变化 ⇒ `revision+1`；同一 PATCH 可落两条事件（按 `revision` / `request_id` 关联）：
+        `type` 变更写 `issue.type_changed`（from / to / reason / actor），
+        `title` / `content` 变更写 `issue.updated`（fields_changed / old / new / reason）。
+
+        权限 `issue:update` = **developer**（写错了自己能改）；非成员 / 不存在 / 已软删
+        ⇒ 404 `story_not_found`（不区分），成员但角色不足 ⇒ 403 `forbidden_role`。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          description: Issue 内部 id 或 `KEY-123`
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/IssueUpdateInput"}
+      responses:
+        "200":
+          description: 编辑已落库（或同值 no-op / 幂等重放）
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueUpdateResult"}
+        "400":
+          description: >-
+            参数非法（unknown_body_field / null_not_allowed / title_required /
+            title_too_long / invalid_type / reason_required / if_match_required /
+            if_match_invalid / idempotency_key_required / missing_body）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: 版本冲突（version_conflict）—— 先重读再改
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/issues/{issueId}/flow:
     get:
       tags: [read]
@@ -2538,7 +2605,7 @@ components:
       type: object
       required: [title]
       properties:
-        title: {type: string}
+        title: {type: string, minLength: 1, maxLength: 200, description: trim 后非空（上限 200 字符，与 PATCH 同一口径）}
         content: {type: string}
         type: {type: string, enum: [story, bug], default: story}
         flow: {type: string}
@@ -2585,6 +2652,44 @@ components:
                         `<阶段>.<任务>` = 跨阶段引用。未满足 ⇒ 读面 `blocked`、claim 409。
                       items: {type: string}
         source_ref: {type: string, description: 外部系统引用（可选）}
+
+    IssueUpdateInput:
+      type: object
+      additionalProperties: false
+      description: |
+        `PATCH /v1/issues/{issueId}` 的白名单。**字段缺省 = 不改**；
+        显式 `null` 一律 400（`null_not_allowed`）—— 要清空 `content` 传空串。
+        未知字段 ⇒ 400 `invalid_argument`（`details.reason=unknown_body_field`）。
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: 新标题（trim 后非空，≤200 字符；与创建同一口径）
+        content:
+          type: string
+          description: 新描述；空串 = 清空正文（缺省 = 不改）
+        type:
+          type: string
+          enum: [story, bug]
+          description: 新类型；**变更时必须同时给 reason**（否则 400 reason_required）
+        reason:
+          type: string
+          description: 变更原因（写进 issue.updated / issue.type_changed 事件）
+
+    IssueUpdateResult:
+      type: object
+      description: >-
+        编辑回执。`changed=false` = 同值 no-op（`revision` 不涨、不写事件）；
+        `revision` 是编辑后的版本（同值 no-op 时是当前版本）。
+      properties:
+        issue_id: {type: string}
+        issue_key: {type: string, description: 项目级编号（如 KEY-12），创建后不变}
+        title: {type: string}
+        content: {type: string}
+        type: {type: string, enum: [story, bug]}
+        revision: {type: integer}
+        changed: {type: boolean}
 
     IssuePage:
       type: object

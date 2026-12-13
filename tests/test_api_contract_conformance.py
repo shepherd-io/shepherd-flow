@@ -49,6 +49,8 @@ PENDING_WRITE_OPS: frozenset[str] = frozenset()
 IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
     {
         "POST /v1/projects/{projectId}/issues",
+        # Issue 编辑（#43 + #47）：改 title / content / type（PATCH，developer 档）
+        "PATCH /v1/issues/{issueId}",
         "POST /v1/tasks/{taskId}/claims",
         "DELETE /v1/claims/{claimId}",
         "POST /v1/claims/{claimId}/runs",
@@ -126,6 +128,14 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/projects/prj-missing/issues",
         {"title": "样例工作项", "type": "bug"},
+    ),
+    # Issue 编辑：样例不带 If-Match ⇒ 400 if_match_required（不是 501）；
+    # 正面语义（三字段各自可改 / 同值 no-op / 409 / 404 软删 / 403 角色）由
+    # tests/test_issue_update.py 覆盖
+    "PATCH /v1/issues/{issueId}": (
+        "PATCH",
+        "/v1/issues/story-missing",
+        {"title": "改个标题"},
     ),
     "POST /v1/tasks/{taskId}/claims": (
         "POST",
