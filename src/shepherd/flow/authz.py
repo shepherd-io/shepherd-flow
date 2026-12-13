@@ -68,6 +68,10 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "delivery:submit": "developer",
     # Issue 关联目标版本：改的是工作项的计划归属，与交付同档
     "issue:set_target_version": "developer",
+    # Issue 内容 / 类型编辑（#43 + #47）：创建 / 描述写错时**开发者自己能改**，
+    # 不必删了重建（删了会丢编号、事件与绑定）。与「交付」同档而不是 maintainer：
+    # 编辑的是自己写下的字，不是别人的活。换人仍是 ``issue:assign``（maintainer）。
+    "issue:update": "developer",
     # maintainer
     "task:read": "maintainer",
     "task:dispatch": "maintainer",

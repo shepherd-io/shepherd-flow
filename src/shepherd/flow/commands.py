@@ -141,6 +141,8 @@ CODE_INTERNAL_ERROR = "internal_error"
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
 _IDEM_PATH = {
     "create_issue": "flow.commands.create_issue",
+    # Issue 内容 / 类型编辑（#43 + #47）：改 title / content / type
+    "update_issue": "flow.commands.update_issue",
     "update_project": "flow.commands.update_project",
     # 042：项目显示名（改的是 display_name，不是稳定键 name）
     "set_project_display_name": "flow.commands.set_project_display_name",
@@ -178,6 +180,8 @@ _IDEM_PATH = {
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
 _REQUIRED_TABLES = {
     "create_issue": ("project_members", "domain_events"),
+    # Issue 编辑：读 / 写 ``issues`` 本体 + 项目角色判定 + 审计流水
+    "update_issue": ("issues", "project_members", "domain_events"),
     "update_project": ("projects", "project_members"),
     "create_version": ("projects", "project_members", "project_versions", "domain_events"),
     "update_version": ("projects", "project_members", "project_versions", "domain_events"),
@@ -685,6 +689,11 @@ def _idem_finish(
 _MAX_PHASES = 50
 _MAX_TASKS_PER_PHASE = 200
 
+#: Issue 标题长度上限（**字符**，``strip()`` 之后计数）。
+#: ``create_issue`` 与 :func:`update_issue` 必须**同一口径** —— 两处各写一个数字，
+#: 迟早出现「创建能过、编辑不能过」（或反之），而这种差异只会表现为用户投诉。
+TITLE_MAX = 200
+
 #: 当前支持的汇合口径：``all`` = 全部入边完成才解锁。
 #: （``any``/``quorum`` 留给后续；**不静默接受**不认识的取值。）
 _SUPPORTED_JOIN_POLICIES = ("all",)
@@ -899,6 +908,15 @@ def create_issue(
     project_s = str(project_id or "").strip()
     if not project_s or not title_s:
         return _fail(CODE_INVALID_ARGUMENT, "project_id 与 title 必填")
+    # 长度上限与 PATCH **同一口径**（``TITLE_MAX``）：两个入口各写一个数字，
+    # 迟早出现「建得进、改不进」。超限不截断（静默吞掉用户的字比报错更坏）。
+    if len(title_s) > TITLE_MAX:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"title 超过 {TITLE_MAX} 字符（收到 {len(title_s)}）",
+            reason="title_too_long",
+            max_length=TITLE_MAX,
+        )
     type_s = str(type or "story").strip().lower()
     if type_s not in ("story", "bug"):
         return _fail(CODE_INVALID_ARGUMENT, "type 只能是 story 或 bug")
@@ -2984,6 +3002,309 @@ def assign_issue(
             return result
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ①c update_issue（Issue 内容 / 类型编辑 —— #43 + #47）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def update_issue(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    title: str | None = None,
+    content: str | None = None,
+    type: str | None = None,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    account: subjects.Account | None = None,
+) -> CommandResult:
+    """编辑 Issue 的 ``title`` / ``content`` / ``type``（``issue:update`` = developer）。
+
+    🔴 为什么必须有这条命令（#43）：``issues.title`` / ``content`` 自建单起就**只写一次**
+    —— 写错了只能删了重建，而删了会丢编号（``KEY-12``）、丢 ``domain_events``、丢
+    Flow 绑定与项目上下文。编辑是「改一个字」的动作，不该等价于「换一张单」。
+
+    🔴 为什么 ``type`` 也在这里（#47）：工具 / API 都能在创建时传 ``type`` 之后，
+    「传错了改不了」就成了新的窗户纸 —— 两个单同批交付，不留「能传错但改不了」的窗口。
+
+    判定顺序（顺序即判据）：
+
+    1. 形状（**鉴权之前**）：空 ``title`` / 超 200 字符 / 非法 ``type`` ⇒ 400
+       ``invalid_argument``（``details.reason`` 分别 ``title_required`` /
+       ``title_too_long`` / ``invalid_type``）。写错的值不该先换来一条拒绝审计。
+    2. Issue 不存在 / 已软删（``deleted_at_ms`` 非空）⇒ 404 ``story_not_found``
+       —— 「软删」与「不存在」同一口径，不泄露它曾经存在。
+    3. 没挂项目 ⇒ 400（fail closed：没有项目就没有第 3 级角色判定，不能默认放行）。
+    4. 非成员 / 角色不足 developer ⇒ 404 / 403（``_verify`` 的老规矩）。
+       **例外（并集，2026-12-13 补充裁定）**：``issues.user_id == 调用者`` 时
+       「角色 ≥ developer」这一级不判 —— reporter 能改**自己创建**的 Issue，
+       改别人的仍需 developer。凭据 / 账号 / 归属 / 授权四级照旧，不免。
+    5. ``type`` **真的变了**却没给 ``reason`` ⇒ 400 ``reason_required``
+       （改判是审计事件，必须回答「为什么」）。
+    6. 同值 ⇒ 200 ``changed=false``：不涨 ``revision``、不写 ``updated_at``、不写事件。
+    7. 有变化 ⇒ 条件更新（``WHERE revision = 读到的版本``）``revision+1``；
+       读后被别人改过（``rowcount == 0`` 或 ``expected_revision`` 不符）⇒ 409
+       ``version_conflict`` —— 不静默覆盖别人的改动。
+
+    审计（同一 PATCH 可产生两条，按 ``revision`` / ``request_id`` 关联）：
+    ``type`` 变更写 ``issue.type_changed``（from / to / reason / actor），
+    ``title`` / ``content`` 变更写 ``issue.updated``（fields_changed / old / new / reason）。
+
+    ``None`` = **字段缺省 ⇒ 不改**。显式 ``null`` 在接口层就被拒成 400：
+    「没提这个字段」与「把它清空」是两件事，``null`` 只表达前者的歧义，服务端不接受。
+    """
+    issue_s = str(issue_id or "").strip()
+    if not issue_s:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填", reason="issue_id_required")
+
+    title_s: str | None = None
+    if title is not None:
+        title_s = str(title).strip()
+        if not title_s:
+            return _fail(
+                CODE_INVALID_ARGUMENT, "title 不能为空（空串不是「不改」，是不合法）",
+                reason="title_required",
+            )
+        if len(title_s) > TITLE_MAX:
+            return _fail(
+                CODE_INVALID_ARGUMENT,
+                f"title 超过 {TITLE_MAX} 字符（收到 {len(title_s)}）",
+                reason="title_too_long",
+                max_length=TITLE_MAX,
+            )
+
+    content_s: str | None = None
+    if content is not None:
+        if not isinstance(content, str):
+            return _fail(CODE_INVALID_ARGUMENT, "content 必须是字符串", reason="content_not_string")
+        content_s = content
+
+    type_s: str | None = None
+    if type is not None:
+        try:
+            # 与创建同一套归一（空 ⇒ story，非法 ⇒ 拒绝，**不静默降级**）
+            type_s = issue_store.normalize_type(type)
+        except ValueError as exc:
+            return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_type")
+
+    reason_s = str(reason or "").strip()
+    now = _now(now_ms)
+    # 幂等指纹只描述「本次请求要什么」：缺省与显式空串必须可区分（``None`` ≠ ``""``），
+    # 否则「清空 content」与「不改 content」会共用同一把幂等键的指纹。
+    body = {
+        "issue_id": issue_s,
+        "title": title_s,
+        "content": content_s,
+        "type": type_s,
+        "reason": reason_s,
+    }
+    try:
+        # 老库补列：与 create_issue / update_project 同一手法（绝不手写 ALTER）。
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_issue")
+            if broken is not None:
+                return broken
+            # 🔴 软删显式过滤（026）：``deleted_at_ms`` 非空 ⇒ 与「不存在」同义。
+            #    ``_alive_filter`` 是读侧 / 删除路径共用的那一个判据（列未装 ⇒ 空串，
+            #    老库上本来就没有软删行）。
+            alive = flow_db._alive_filter(work)
+            row = work.execute(
+                f"SELECT * FROM issues WHERE (id = ? OR issue_key = ?){alive} LIMIT 1",
+                (issue_s, issue_s.upper()),
+            ).fetchone()
+            if row is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_s}")
+            internal_id = str(row["id"] or "")
+            project = subjects.project_of_story(work, internal_id)
+            if not project:
+                # 与 assign_issue 同一条纪律：没有项目 ⇒ 角色判定整级被跳过 ⇒ 拒绝。
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "Issue 未挂项目：无法按项目角色判定编辑权（先补 project_id）",
+                    issue_id=internal_id,
+                )
+            # 🔴 编辑权 = **创建者本人** OR 项目角色 ≥ developer（2026-12-13 补充裁定）。
+            #    并集只放宽第 5 级（角色）：凭据 / 账号 / 归属 / 授权四级照旧判，
+            #    失败档也照旧 —— 创建者身份**不能**免掉「凭据过期」或「归属被撤」。
+            #    为什么创建者这一条要单独存在：reporter 写错了自己建的这条单，
+            #    不该为了改一个字去找 maintainer，更不该删了重建。
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project,
+                action="issue:update", account=account,
+            )
+            creator = str(row["user_id"] or "")
+            # ``acting_as=owner`` 时代理的是别人 ⇒ 不算「本人所写」
+            is_creator = bool(
+                creator
+                and creator == subject.uid
+                and isinstance(credential, subjects.Credential)
+                and creator == credential.normalized_uid
+            )
+            if (
+                not subject.verified
+                and is_creator
+                and subject.code == subjects.CODE_FORBIDDEN_ROLE
+            ):
+                # 只作废角色那一级：project_id 传空 ⇒ 第 5 级不评估（未评估 ≠ 通过），
+                # 授权与归属仍逐级判，通过后才放行。
+                subject = _verify(
+                    credential, work, now_ms=now, project_id="",
+                    action="issue:update", account=account,
+                )
+            if not subject.verified:
+                # 🔴 非成员 / 项目不存在 ⇒ 对外与「这条单不存在」**同一口径**
+                #    （404 ``story_not_found``），与 ``GET /v1/issues/{id}``
+                #    （``reads.get_issue`` 的可见性过滤 + ``_deny_story``）逐字一致：
+                #    同一资源的作用域内「看不见」就该长得像「没有」。真实原因由
+                #    ``_fail`` 带 ``failed_level`` 交给接口层落审计。
+                if subject.code in (
+                    subjects.CODE_FORBIDDEN_PROJECT,
+                    CODE_PROJECT_NOT_FOUND,
+                ):
+                    return _fail(
+                        CODE_STORY_NOT_FOUND,
+                        f"issue={issue_s}",
+                        failed_level=subject.failed_level,
+                    )
+                return _from_subject(subject)
+            key, early = _idem_begin(work, credential, "update_issue", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current = _revision_of(row)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+
+            old_title = str(row["title"] or "")
+            old_content = str(row["content"] or "")
+            old_type = str(row["type"] or "").strip().lower() or issue_store.ISSUE_TYPE_STORY
+            new_title = old_title if title_s is None else title_s
+            new_content = old_content if content_s is None else content_s
+            new_type = old_type if type_s is None else type_s
+
+            fields_changed = [
+                name
+                for name, before, after in (
+                    ("title", old_title, new_title),
+                    ("content", old_content, new_content),
+                )
+                if before != after
+            ]
+            type_changed = new_type != old_type
+            if type_changed and not reason_s:
+                # 改判要能回答「为什么」—— 审计与读面都靠这句解释前后矛盾的历史。
+                return _fail(
+                    flow_lifecycle.CODE_REASON_REQUIRED,
+                    "改 type 必须给出 reason（为什么改判）",
+                    issue_id=internal_id,
+                )
+
+            if not fields_changed and not type_changed:
+                # 同值 no-op：200 + changed=false。不涨 revision、不动 updated_at、不写事件。
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "issue_id": internal_id,
+                        "issue_key": str(row["issue_key"] or ""),
+                        "title": old_title,
+                        "content": old_content,
+                        "type": old_type,
+                        "revision": current,
+                        "changed": False,
+                    },
+                    revision=current,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            updated = work.execute(
+                "UPDATE issues SET title = ?, content = ?, type = ?, "
+                "revision = revision + 1, updated_at = datetime('now', 'localtime') "
+                "WHERE id = ? AND revision = ?",
+                (new_title, new_content, new_type, internal_id, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(
+                    CODE_VERSION_CONFLICT, "Issue 在判定后被改动", current_revision=current
+                )
+
+            if type_changed:
+                _emit(
+                    work,
+                    "issue.type_changed",
+                    "issue",
+                    internal_id,
+                    subject=subject,
+                    project_id=project,
+                    before_rev=current,
+                    after_rev=current + 1,
+                    payload={
+                        "from": old_type,
+                        "to": new_type,
+                        "reason": reason_s,
+                        "actor": subject.uid,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            if fields_changed:
+                _emit(
+                    work,
+                    "issue.updated",
+                    "issue",
+                    internal_id,
+                    subject=subject,
+                    project_id=project,
+                    before_rev=current,
+                    after_rev=current + 1,
+                    payload={
+                        "fields_changed": fields_changed,
+                        "old": {"title": old_title, "content": old_content},
+                        "new": {"title": new_title, "content": new_content},
+                        "reason": reason_s,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "issue_id": internal_id,
+                    "issue_key": str(row["issue_key"] or ""),
+                    "title": new_title,
+                    "content": new_content,
+                    "type": new_type,
+                    "revision": current + 1,
+                    "changed": True,
+                },
+                revision=current + 1,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, f"约束冲突：{exc}")
+
 
 #: 改派响应的三个事实（契约 ``/v1/tasks/{taskId}/reassign`` 的 200 schema）。
 _REASSIGN_FIELDS = ("inherited", "base_ref", "handoff_commit")
@@ -6836,6 +7157,7 @@ __all__ = [
     "submit_delivery",
     "supersede_binding",
     "transition_issue",
+    "update_issue",
 ]
 
 

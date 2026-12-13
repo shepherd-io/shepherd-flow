@@ -159,6 +159,11 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec(
         "POST", "/v1/projects/{projectId}/issues", "create_issue", body_required=True
     ),
+    # Issue 编辑（#43 + #47）：改 title / content / type。body 白名单四字段，
+    # 未知字段 400；`Idempotency-Key` + `If-Match` 两个头**都必填**（编辑是并发敏感动作）。
+    RouteSpec(
+        "PATCH", "/v1/issues/{issueId}", "update_issue", body_required=True
+    ),
     RouteSpec("POST", "/v1/tasks/{taskId}/claims", "claim_task", body_required=True),
     RouteSpec("DELETE", "/v1/claims/{claimId}", "release_claim", body_required=True),
     RouteSpec("POST", "/v1/claims/{claimId}/runs", "start_run", body_required=True),
@@ -943,6 +948,66 @@ class ApiApp:
                 "tasks",
             ),
         )
+
+    # ── 写操作 · Issue 编辑（#43 + #47）───────────────────────────────────
+
+    def _update_issue(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/issues/{issueId}`` —— 编辑 title / content / type（200 / 400 / 403 / 404 / 409）。
+
+        三条传输判据（**先于业务**，顺序即判据）：
+
+        1. body 白名单 ``{title, content, type, reason}``：其余字段 ⇒ 400
+           ``invalid_argument``（``details.reason=unknown_body_field``）——
+           不新增错误码，客户端按 ``details`` 分支。
+        2. 白名单字段**显式 `null`** ⇒ 400（``details.reason=null_not_allowed``）。
+           `null` 不表示清空：字段缺省才是「不改」。清空 content 用空串（明确定义的动作）。
+        3. ``Idempotency-Key`` 与 ``If-Match`` **两个头都必填**（契约 ``required: true``）：
+           编辑是「读一版、改一版」的动作，没有版本前提就只能靠覆盖。缺失 / 形状不合
+           一律 400，**不**退化成「不校验版本」。
+
+        权限：**创建者本人**（``issues.user_id == 调用者``）或项目角色 ≥ developer
+        （``issue:update``）—— reporter 能改自己创建的单，改别人的仍需 developer。
+        非成员 / 不存在 / 已软删 ⇒ 404 ``story_not_found``，成员但角色不足 ⇒ 403
+        ``forbidden_role``。同值 ⇒ 200 ``changed=false``（不涨 revision、不写事件）；
+        stale ``If-Match`` ⇒ 409 ``version_conflict``。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"title", "content", "type", "reason"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        for name in ("title", "content", "type", "reason"):
+            if name in body and body[name] is None:
+                raise errors.invalid_argument("null_not_allowed", field=name)
+        if not request.idempotency_key:
+            raise errors.invalid_argument("idempotency_key_required", header="Idempotency-Key")
+        if not request.if_match:
+            raise errors.invalid_argument("if_match_required", header="If-Match")
+        if request.expected_revision is None:
+            # 头在、形状不合约（如 ``rev=abc``）：不当作 rev=0 —— 那会把「没看懂」变成
+            # 「你过期了」，客户端会去重读而不是改请求。
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+
+        result = flow_commands.update_issue(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            title=_optional_text(body, "title") if "title" in body else None,
+            content=_optional_text(body, "content") if "content" in body else None,
+            type=_optional_text(body, "type") if "type" in body else None,
+            reason=_optional_text(body, "reason"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        if not result.ok:
+            # 失败走统一映射 + 写侧拒绝审计（story_not_found / forbidden_role 都进账）
+            return self._command_result(request, credential, result, ())
+        data = dict(result.data)
+        payload = {name: data[name] for name in _ISSUE_UPDATE_FIELDS if name in data}
+        revision = int(data.get("revision") or 0)
+        return _json(200, payload, headers={"ETag": f'"rev={revision}"'})
 
     # ── 写操作（批次 B：claims 三件）──────────────────────────────────────
 
@@ -2272,6 +2337,18 @@ def build_write_request(
 
 # ── 写操作：入参校验 / 响应投影 / 命令结果翻译 ──────────────────────────
 
+#: ``PATCH /v1/issues/{issueId}`` 的 200 schema（``IssueUpdateResult``）：编辑后的四格事实
+#: + 版本 + 是否真变了。``changed=false`` 是同值 no-op（revision 不涨、不写事件）。
+_ISSUE_UPDATE_FIELDS: tuple[str, ...] = (
+    "issue_id",
+    "issue_key",
+    "title",
+    "content",
+    "type",
+    "revision",
+    "changed",
+)
+
 #: 契约 ``components.schemas.Claim`` 的字段。响应**只投影这些** —— 多一个字段就是
 #: 一份「实现自己的形状」，按 schema 解析的客户端迟早对不上。
 _CLAIM_FIELDS: tuple[str, ...] = (
@@ -2994,6 +3071,8 @@ def _record_write_denial(
 #: 已接上命令服务的 handler（**唯一**注册点：路由表里的 handler 名 → 方法）。
 _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "create_issue": ApiApp._create_issue,
+    # Issue 编辑（#43 + #47）：PATCH /v1/issues/{issueId}
+    "update_issue": ApiApp._update_issue,
     "claim_task": ApiApp._claim_task,
     "release_claim": ApiApp._release_claim,
     "start_run": ApiApp._start_run,

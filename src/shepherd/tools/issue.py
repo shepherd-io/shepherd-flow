@@ -12,6 +12,8 @@ Actions:
   - bind      — 绑定 / 解绑当前会话焦点到某条 Story
   - flow_bind — 把 Story **显式**绑定到某个已知流程并按模板建 Phase
   - owner     — 查看 / 转让 Story 所有权
+  - assign    — 指派 / 撤销工作项负责人
+  - update    — 编辑 title / content / type（与 HTTP ``PATCH /v1/issues/{issueId}`` 同一条命令）
 
 审批类三兄弟**不进这个工具**（§3.4 判据 1：审批粒度不能粗化到整个工具）⇒
 ``story_delete`` / ``story_archive`` / ``story_approval`` 保持独立。
@@ -54,9 +56,10 @@ from ..locales import LocaleManager
 
 logger = logging.getLogger(__name__)
 
-#: 动作集合 · The six actions.
+#: 动作集合 · The actions (八动作；``≤ 8`` 是合并判据的上限 —— 已到顶，再加动作
+#: 就要先按 docs/design/tool-system.md §3.4 重新分工具，不能硬塞第九个).
 STORY_ACTIONS: tuple[str, ...] = (
-    "create", "list", "view", "bind", "flow_bind", "owner", "assign",
+    "create", "list", "view", "bind", "flow_bind", "owner", "assign", "update",
 )
 
 
@@ -875,14 +878,94 @@ async def assign_handler(
     return json.dumps(payload, ensure_ascii=False)
 
 
+# ── action=update（编辑标题 / 描述 / 类型 —— 与 HTTP PATCH 同一条命令）──────
+
+
+async def update_handler(
+    story_id: str = "",
+    title: Optional[str] = None,
+    content: Optional[str] = None,
+    type: Optional[str] = None,
+    reason: str = "",
+    expected_revision: Optional[int] = None,
+) -> str:
+    """编辑 Issue 的标题 / 描述 / 类型 · Edit an issue's title / content / type.
+
+    与 ``PATCH /v1/issues/{issueId}`` **完全一致**：同一条命令
+    (:func:`flow.commands.update_issue`)、同一套角色判据 (``issue:update`` = developer)、
+    同一套审计事件。工具层不另造一套「改单」逻辑 —— 两套判据是这一层最容易长出来的债。
+
+    🔴 为什么要有它（#43）：``title`` / ``content`` 以前**创建后不可改**，写错了只能删了
+    重建，而删了会丢编号 / 事件 / 绑定。编辑是改一个字，不该等价于换一张单。
+
+    ``None`` = **不改**（参数缺省）。要清空描述传空串 ``content=""`` ——
+    空串是一个明确定义的动作，``null`` 不是（HTTP 层直接拒成 400）。
+
+    Args:
+        story_id: 目标 Issue（内部 id 或 ``KEY-123``）
+        title: 新标题（trim 后 1–200 字符）；不传 = 不改
+        content: 新描述（空串 = 清空正文）；不传 = 不改
+        type: ``story`` | ``bug``；不传 = 不改。**改类型必须同时给 reason**
+        reason: 变更原因（写进事件；``type`` 变更时必填）
+        expected_revision: 期望的当前版本（乐观锁）。给了且不符 ⇒ ``version_conflict``；
+            不给 = 不校验（但要清楚：不校验就可能覆盖别人的改动）
+
+    Returns:
+        JSON 结果（``changed=false`` = 同值 no-op，版本不涨）；被拒时带 ``code``。
+    """
+    from ..flow import commands as flow_commands
+    from ..flow import subjects as flow_subjects
+
+    sid = (story_id or "").strip()
+    if not sid:
+        return json.dumps({"error": "story_id is required"}, ensure_ascii=False)
+
+    caller = _create_caller()
+    if not caller:
+        # 身份不可得 ⇒ 不猜（与 assign / owner 转让同一条纪律：拿不到主体就 fail closed）
+        return json.dumps(
+            {
+                "error": "caller_unknown",
+                "message": "拿不到当前调用者身份 ⇒ 不猜、不改",
+            },
+            ensure_ascii=False,
+        )
+
+    result = flow_commands.update_issue(
+        flow_subjects.Credential(uid=caller),
+        issue_id=sid,
+        title=title,
+        content=content,
+        type=type,
+        reason=(reason or "").strip(),
+        expected_revision=expected_revision,
+        # 工具层身份由框架给出（不是模型自述）⇒ 账号事实可直接断言，免一次取数
+        account=flow_subjects.Account(
+            uid=caller, kind="agent", status="active", source="tool"
+        ),
+    )
+    if not result.ok:
+        return json.dumps(
+            {
+                "error": result.code,
+                "http_status": result.http_status,
+                "details": result.data,
+            },
+            ensure_ascii=False,
+        )
+    payload = dict(result.data)
+    payload["ok"] = True
+    return json.dumps(payload, ensure_ascii=False)
+
+
 # ── 工具入口（单 handler · 按 args["action"] 分支）· Single entry point ──────
 
 async def handler(
     action: str,
     entity: str = "story",
-    title: str = "",
+    title: Optional[str] = None,
     flow: str = "",
-    content: str = "",
+    content: Optional[str] = None,
     story_id: str = "",
     phase_id: str = "",
     sequence: int = 1,
@@ -897,34 +980,43 @@ async def handler(
     reason: str = "",
     new_owner: str = "",
     owner_action: str = "view",
+    type: Optional[str] = None,
+    expected_revision: Optional[int] = None,
 ) -> str:
     """需求工具入口 · The single entry point of the ``story`` tool.
 
     Args:
-        action: create | list | view | bind | flow_bind | owner | assign
+        action: create | list | view | bind | flow_bind | owner | assign | update
         entity: create —— 'story'（默认）| 'phase' | 'task'（省略 = story）
-        title: create —— 实体标题（entity='story' 时 = 需求一句话摘要）
+        title: create —— 实体标题（entity='story' 时 = 需求一句话摘要）；
+            update —— 新标题（缺省 = 不改）
         flow: create / flow_bind —— 流程名
-        content: create —— 完整需求描述（仅 entity='story'）
-        story_id: view / bind / flow_bind / owner / assign / create(phase|task)
+        content: create —— 完整需求描述（仅 entity='story'）；
+            update —— 新描述（缺省 = 不改；空串 = 清空正文）
+        story_id: view / bind / flow_bind / owner / assign / update / create(phase|task)
         phase_id: create(task) —— 所属 Phase
         sequence: create —— 排序序号
-        assignee: create(task) —— 任务负责 Agent profile ID
+        assignee: create(task) —— 任务负责 Agent profile ID；assign —— 新负责人
         project: create(story) —— 项目名或 id（创建时即绑定上下文）
         status: list —— 过滤状态；flow_bind 的返回值里也有同名字段
         limit / order_by / order_dir / verbose: list —— 分页与口径
         unbind: bind —— True = 解绑（旧 ``story_bind(action="unbind")``）
-        reason: flow_bind —— 绑定原因（写入绑定历史）
+        reason: flow_bind —— 绑定原因；update —— 变更原因（改 type 时必填）
         new_owner: owner —— 新所有者本体 agent id（仅 transfer 用）
         owner_action: owner —— 'view'（默认）| 'transfer'
+        type: create / update —— 'story'（默认）| 'bug'。**仅 create 的 entity='story'
+            与 update 有效**；create 的 entity='phase'/'task' 传了也回落 story
+        expected_revision: update —— 期望的当前版本（乐观锁；缺省 = 不校验）
     """
     act = (action or "").strip().lower()
 
     if act == "create":
         return await create_handler(
-            entity=entity, title=title, flow=flow, content=content,
-            story_id=story_id, phase_id=phase_id, sequence=sequence,
-            assignee=assignee, project=project,
+            entity=entity, title=title or "", flow=flow or "", content=content or "",
+            story_id=story_id or "", phase_id=phase_id or "", sequence=sequence,
+            assignee=assignee or "", project=project or "",
+            # 🔴 type 必须一路传到 trigger：CREATE 传对了、UPDATE 才改得动（#47）
+            type=type or "story",
         )
     if act == "list":
         return await list_handler(
@@ -944,6 +1036,11 @@ async def handler(
     if act == "assign":
         return await assign_handler(
             story_id=story_id, assignee=assignee, reason=reason,
+        )
+    if act == "update":
+        return await update_handler(
+            story_id=story_id, title=title, content=content, type=type,
+            reason=reason, expected_revision=expected_revision,
         )
 
     if not act:
@@ -976,6 +1073,8 @@ STORY_TOOL_DEF: dict[str, Any] = {
             "owner": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
             # 指派负责人：与「派发」同档（换人 = 调度动作）；角色判据在命令层
             "assign": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
+            # 编辑标题 / 描述 / 类型：改的是工作项本体（写），角色判据在命令层（developer）
+            "update": {"risk": RISK_RISKY_WRITE, "summary_turn": False, "class": CLASS_EXECUTE},
         },
         sub_actions={
             "owner": {
@@ -994,12 +1093,12 @@ STORY_TOOL_DEF: dict[str, Any] = {
         },
     ),
     "description": (
-        "需求工具 · The story tool (one tool, six actions).\n\n"
+        "需求工具 · The story tool (one tool, eight actions).\n\n"
         "ACTIONS:\n"
         "- create: 建 Story / Phase / Task（entity='story'|'phase'|'task'，按层级顺序）"
         "—— entity='story' 时 title = 一句话摘要、content = 完整需求、"
-        "可选 flow 按模板建 Phase、可选 project 创建时即绑定项目上下文 · "
-        "create a Story / Phase / Task\n"
+        "可选 flow 按模板建 Phase、可选 project 创建时即绑定项目上下文、"
+        "可选 type='story'|'bug' 分类 · create a Story / Phase / Task\n"
         "- list: 列出 Story（状态过滤 + 排序 + 精简/完整标题口径）· list Stories\n"
         "- view: 查看一条 Story 的详情（含全部 Phase / Task 与 project_scope）· "
         "view one Story\n"
@@ -1011,6 +1110,10 @@ STORY_TOOL_DEF: dict[str, Any] = {
         "转让**只由人类显式指定**生效）· inspect or transfer Story ownership\n\n"
         "- assign: 指派 / 撤销需求或缺陷的**负责人**（assignee=profile id；空串 = 撤销；"
         "判据与 HTTP 接口同源 = 项目 maintainer 档）· assign or unassign the person doing it\n"
+        "- update: 编辑 Issue 的 title / content / type（写错了不用删了重建 —— "
+        "删了会丢编号 / 事件 / 绑定）。字段缺省 = 不改，content 空串 = 清空正文；"
+        "改 type 必须给 reason；带 expected_revision 可做乐观锁（不符 ⇒ version_conflict）· "
+        "edit an issue's title / content / type\n"
         "审批类动作（删除 / 归档 / 审批放行）不在本工具内："
         "story_delete / story_archive / story_approval 各自独立，风险不同档。"
     ),
@@ -1021,7 +1124,8 @@ STORY_TOOL_DEF: dict[str, Any] = {
                 "type": "string",
                 "enum": list(STORY_ACTIONS),
                 "description": (
-                    "操作类型 · Action: create / list / view / bind / flow_bind / owner / assign"
+                    "操作类型 · Action: create / list / view / bind / flow_bind / owner /"
+                    " assign / update"
                 ),
             },
             "entity": {
@@ -1037,14 +1141,29 @@ STORY_TOOL_DEF: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "create 的实体标题；entity='story' 时 = 需求一句话摘要"
-                    "（建议 ≤50 字，超 50 自动截断）· title"
+                    "（建议 ≤50 字，超 50 自动截断）；update = 新标题"
+                    "（trim 后 1–200 字符，缺省 = 不改）· title"
                 ),
             },
             "content": {
                 "type": "string",
                 "description": (
-                    "完整需求描述（可选，仅 create 的 entity='story' 用；"
-                    "title/content 分开落库）· full requirement text"
+                    "create：完整需求描述（可选，仅 entity='story' 用；"
+                    "title/content 分开落库）；update：新描述（缺省 = 不改，"
+                    "空串 = 清空正文）· full requirement text"
+                ),
+            },
+            "type": {
+                "type": "string",
+                "enum": ["story", "bug"],
+                "default": "story",
+                "description": (
+                    "Issue 类型：story（需求，默认）| bug（缺陷）。"
+                    "**仅 create 的 entity='story' 与 update 有效** —— "
+                    "create 的 entity='phase'/'task' 不属于 Issue，传了也回落 story。"
+                    "只是分类：bug 与需求走同一套 claim / delivery / acceptance，"
+                    "不会因为类型少一步或换一套状态。update 改类型必须同时给 reason"
+                    "（审计要回答「为什么改判」）· issue type"
                 ),
             },
             "flow": {
@@ -1057,8 +1176,8 @@ STORY_TOOL_DEF: dict[str, Any] = {
             "story_id": {
                 "type": "string",
                 "description": (
-                    "Story ID（create 建 phase/task、view、bind、flow_bind、owner 用）· "
-                    "Story id"
+                    "Story ID（create 建 phase/task、view、bind、flow_bind、owner、"
+                    "assign、update 用；内部 id 或 KEY-123）· Story id"
                 ),
             },
             "phase_id": {
@@ -1127,7 +1246,17 @@ STORY_TOOL_DEF: dict[str, Any] = {
             },
             "reason": {
                 "type": "string",
-                "description": "flow_bind 的绑定原因（写入绑定历史）· binding reason",
+                "description": (
+                    "flow_bind 的绑定原因（写入绑定历史）；update 的变更原因"
+                    "（**改 type 时必填**，写进事件）· binding / edit reason"
+                ),
+            },
+            "expected_revision": {
+                "type": "integer",
+                "description": (
+                    "update：期望的当前 revision（乐观锁）。给了且与库里不一致 ⇒ "
+                    "version_conflict（不覆盖别人的改动）；省略 = 不校验 · expected revision"
+                ),
             },
             "new_owner": {
                 "type": "string",

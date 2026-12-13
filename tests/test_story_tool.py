@@ -6,8 +6,11 @@
 其中 ``story_phase`` 一个模块承载 advance / complete 两个注册名）按
 ``docs/design/tool-system.md`` §3.4 判据合并为：
 
-  - ``story``（六动作）：create / list / view / bind / flow_bind / owner
+  - ``story``（八动作）：create / list / view / bind / flow_bind / owner / assign / update
   - ``story_flow``（四动作）：start / progress / advance / complete
+
+``assign``（#46 派发）与 ``update``（#43 编辑 title/content/type）都已在同一工具内；
+八个动作正好卡满 §3.4 判据 4 的上限 —— 再加第九个动作必须重新分工具，不是加一行枚举。
 
 审批三类仍独立（``story_delete`` / ``story_archive`` / ``story_approval``）。
 **旧名不保留别名**。
@@ -24,6 +27,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 
 import pytest
 
@@ -78,8 +82,10 @@ class TestStoryActionCoverage:
         assert schema["required"] == ["action"]
         assert schema["properties"]["action"]["enum"] == list(STORY_ACTIONS)
         assert set(STORY_ACTIONS) == {
-            "create", "list", "view", "bind", "flow_bind", "owner", "assign",
+            "create", "list", "view", "bind", "flow_bind", "owner", "assign", "update",
         }
+        # 合并判据（§3.4 判据 4）的动作上限是 8：已到顶，第九个动作必须重新分工具
+        assert len(STORY_ACTIONS) == 8
 
     @pytest.mark.parametrize("action", STORY_ACTIONS)
     @pytest.mark.asyncio
@@ -203,3 +209,152 @@ class TestOwnerActionParamIsDistinct:
         props = STORY_TOOL_DEF["input_schema"]["properties"]
         assert "owner_action" in props
         assert props["owner_action"]["default"] == "view"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 4 · type 参数（#47）：schema 声明 + 只对 entity='story' 生效
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestCreateTypeParam:
+    """``type`` 以前根本不在 schema 里 ⇒ 工具路径永远建不出 bug。
+    现在要证明两件事：schema 说得清楚，且实现真的只对 Issue 生效。"""
+
+    def test_schema_declares_type_enum(self):
+        prop = STORY_TOOL_DEF["input_schema"]["properties"]["type"]
+        assert prop["enum"] == ["story", "bug"]
+        assert prop["default"] == "story"
+        assert "story" in prop["description"] and "bug" in prop["description"]
+
+    def test_description_scopes_type_to_story_entity(self):
+        prop = STORY_TOOL_DEF["input_schema"]["properties"]["type"]["description"]
+        assert "entity='story'" in prop
+        assert "phase" in prop, "描述必须写明 phase/task 回落 story"
+
+    @pytest.mark.asyncio
+    async def test_entity_story_forwards_type_to_trigger(self, monkeypatch):
+        """``entity='story'`` + ``type='bug'`` ⇒ 触发源拿到 bug（落库即 bug）。"""
+        captured: dict[str, object] = {}
+
+        class _Result:
+            class story:  # noqa: N801 — 只用于属性访问
+                id = "st-1"
+                title = "标题"
+                content = "正文"
+                status = "open"
+                source_type = "agent-tool"
+                flow_status = "none"
+
+        def _trigger(trigger):  # noqa: ANN001 — 测试桩
+            captured["type"] = trigger.type
+            return _Result()
+
+        monkeypatch.setattr(story_mod, "_create_owner_gate", lambda *a, **k: None)
+        import shepherd.flow.trigger as trigger_mod
+
+        monkeypatch.setattr(trigger_mod, "trigger_issue", _trigger)
+        out = await story_mod.create_handler(entity="story", title="标题", type="bug")
+        assert captured["type"] == "bug"
+        assert json.loads(out)["created"] == "story"
+
+    @pytest.mark.asyncio
+    async def test_entity_phase_ignores_type(self, monkeypatch):
+        """``entity='phase'`` 时 type 不属于 Issue：不报错、按 story 语义建阶段。"""
+        captured: dict[str, object] = {}
+
+        def _create_phase(**kwargs):  # noqa: ANN003 — 测试桩
+            captured.update(kwargs)
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                id="ph-1",
+                story_id=kwargs["story_id"],
+                title=kwargs["title"],
+                sequence=kwargs["sequence"],
+                status="pending",
+            )
+
+        monkeypatch.setattr(story_mod, "_create_owner_gate", lambda *a, **k: None)
+        monkeypatch.setattr(story_mod, "get_issue", lambda sid: object())
+        monkeypatch.setattr(story_mod, "create_phase", _create_phase)
+        out = await story_mod.handler(
+            action="create", entity="phase", story_id="st-1", title="阶段", type="bug"
+        )
+        result = json.loads(out)
+        assert result["created"] == "phase"
+        assert "type" not in captured, "phase 没有 type 字段，不该被塞进去"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 5 · update 动作（#43）：字段映射到同一条命令，缺省就是「不改」
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestUpdateAction:
+    def test_schema_declares_expected_revision(self):
+        props = STORY_TOOL_DEF["input_schema"]["properties"]
+        assert props["expected_revision"]["type"] == "integer"
+
+    @pytest.mark.asyncio
+    async def test_update_forwards_fields_and_keeps_none(self, monkeypatch):
+        captured: dict[str, object] = {}
+
+        def _fake_update(credential, **kwargs):  # noqa: ANN001 — 测试桩
+            from shepherd.flow.commands import CommandResult
+
+            captured["credential"] = credential
+            captured.update(kwargs)
+            return CommandResult(True, "", 200, {"issue_id": "st-1", "changed": True})
+
+        import shepherd.flow.commands as flow_cmds
+
+        monkeypatch.setattr(story_mod, "_create_caller", lambda: "agent-x")
+        monkeypatch.setattr(flow_cmds, "update_issue", _fake_update)
+
+        out = json.loads(
+            await story_mod.handler(
+                action="update",
+                story_id="st-1",
+                title="新标题",
+                content="",
+                type="bug",
+                reason="其实写错了",
+                expected_revision=3,
+            )
+        )
+        assert out["ok"] is True and out["changed"] is True
+        assert captured["issue_id"] == "st-1"
+        assert captured["title"] == "新标题"
+        assert captured["content"] == ""          # 空串 = 清空，不是「不改」
+        assert captured["type"] == "bug"
+        assert captured["reason"] == "其实写错了"
+        assert captured["expected_revision"] == 3
+        assert captured["credential"].uid == "agent-x"
+
+    @pytest.mark.asyncio
+    async def test_update_without_fields_passes_none(self, monkeypatch):
+        captured: dict[str, object] = {}
+
+        def _fake_update(credential, **kwargs):  # noqa: ANN001 — 测试桩
+            from shepherd.flow.commands import CommandResult
+
+            captured.update(kwargs)
+            return CommandResult(True, "", 200, {"issue_id": "st-1", "changed": False})
+
+        import shepherd.flow.commands as flow_cmds
+
+        monkeypatch.setattr(story_mod, "_create_caller", lambda: "agent-x")
+        monkeypatch.setattr(flow_cmds, "update_issue", _fake_update)
+        out = json.loads(await story_mod.handler(action="update", story_id="st-1"))
+        assert out["ok"] is True
+        assert captured["title"] is None
+        assert captured["content"] is None
+        assert captured["type"] is None
+        assert captured["expected_revision"] is None
+
+    @pytest.mark.asyncio
+    async def test_update_without_caller_fails_closed(self, monkeypatch):
+        """拿不到调用者身份 ⇒ 不猜、不改（与 assign / owner 同一条纪律）。"""
+        monkeypatch.setattr(story_mod, "_create_caller", lambda: "")
+        out = json.loads(await story_mod.handler(action="update", story_id="st-1", title="x"))
+        assert out["error"] == "caller_unknown"
