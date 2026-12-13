@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-_Nothing yet._
+### Changed
+
+- **`shepherd project create` now requires `--owner <uid>`.** The uid must be an active identity in the ledger; `--created-by` remains audit-only and no longer becomes the project owner. This closes the CLI path that created a project whose only owner (`cli:<OS user>`) could never authenticate (#45). Projects created through the authenticated API keep their existing `created_by`-as-owner behavior.
 
 ## [0.1.1] - 2026-12-13
 

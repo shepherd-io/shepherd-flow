@@ -74,6 +74,41 @@ def test_agent_equal_to_creator_is_not_duplicated(flow_env):
     assert _members(flow_env, project.id) == {"agent-x": "owner"}
 
 
+def test_cli_creator_without_owner_is_rejected(flow_env):
+    """CLI 的 cli:<OS user> 只是审计归属，不能直接当 owner。"""
+    with pytest.raises(P.ProjectOwnerUnknown):
+        P.create_project("缺 owner", created_by="cli:ubuntu", project_key="NOOWN")
+    assert P.get_project_opt("缺 owner") is None
+
+
+def test_cli_creator_with_unknown_owner_is_rejected(flow_env):
+    with pytest.raises(P.ProjectOwnerUnknown):
+        P.create_project(
+            "坏 owner",
+            created_by="cli:ubuntu",
+            owner_uid="human:nobody",
+            project_key="BADOWN",
+        )
+    assert P.get_project_opt("坏 owner") is None
+
+
+def test_cli_creator_with_active_owner_gets_owner(flow_env, tmp_path, monkeypatch):
+    from shepherd.identity_store import IdentityStore
+
+    identity_db = str(tmp_path / "identity.db")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", identity_db)
+    with IdentityStore(identity_db) as store:
+        store.create_identity("human", uid="0000000000000001", handle="ou_1")
+
+    project = P.create_project(
+        "有 owner",
+        created_by="cli:ubuntu",
+        owner_uid="0000000000000001",
+        project_key="WITHOW",
+    )
+    assert _members(flow_env, project.id) == {"0000000000000001": "owner"}
+
+
 def test_bootstrap_refuses_non_empty_project(flow_env):
     project = P.create_project("戊项目", created_by="human:ou_1", project_key="EEE")
     conn = sqlite3.connect(flow_env)

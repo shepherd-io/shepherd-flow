@@ -84,6 +84,17 @@ def env(engine, monkeypatch):
     return channel
 
 
+@pytest.fixture(autouse=True)
+def cli_identity_ledger(tmp_path, monkeypatch):
+    """CLI 建项目现在要求 owner 在身份账本里；测试给一个固定 human."""
+    from shepherd.identity_store import IdentityStore
+
+    path = str(tmp_path / "cli-identity.db")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", path)
+    with IdentityStore(path) as store:
+        store.create_identity("human", uid="0000000000000001", handle="cli-test")
+
+
 def _project_rows() -> list:
     """`projects` 表的全部行 —— 「不留半成品」的判据（行数 + 名字）.
 
@@ -422,6 +433,7 @@ def _ns(**kwargs) -> argparse.Namespace:
     base = dict(
         command="project", project_action="create", name="", paths=[],
         description="", primary=None, created_by=None, project_key="",
+        owner="0000000000000001", agent=None,
     )
     base.update(kwargs)
     return argparse.Namespace(**base)
@@ -456,6 +468,22 @@ class TestCli:
             name="who", paths=["/tmp/w"], created_by="cli:haoyang", project_key="WHO",
         )) == 0
         assert P.get_project("who").created_by == "cli:haoyang"
+
+    def test_missing_owner_exits_2(self, capsys):
+        """CLI 不再把 cli:<OS user> 当 owner；缺 --owner 必须拒绝。"""
+        assert cli._handle_project(_ns(
+            name="no-owner", paths=["/tmp/no-owner"], owner=None, project_key="NOOWN",
+        )) == 2
+        assert "--owner" in capsys.readouterr().err
+        assert _project_rows() == []
+
+    def test_unknown_owner_exits_1(self, capsys):
+        assert cli._handle_project(_ns(
+            name="bad-owner", paths=["/tmp/bad-owner"],
+            owner="0000000000000002", project_key="BADOW",
+        )) == 1
+        assert "project_owner_unknown" in capsys.readouterr().err
+        assert _project_rows() == []
 
     def test_no_path_creates_nothing_unless_workspace_mode_none(self, capsys):
         """integrated（默认）：**不建空项目**；none：不建**空壳**项目而是合法管理型项目."""
@@ -532,7 +560,8 @@ async def test_cli_project_is_immediately_usable_by_story_create_action(tmp_path
     env = {**os.environ, "SHEPHERD_FLOW_DB_PATH": db_path, "PYTHONPATH": str(REPO_ROOT / "src")}
     proc = subprocess.run(
         [sys.executable, "-m", "shepherd.cli", "project", "create", "cli-e2e",
-         "--key", "CLI", "--path", str(project_dir), "--path", str(extra_dir),
+         "--key", "CLI", "--owner", "0000000000000001",
+         "--path", str(project_dir), "--path", str(extra_dir),
          "--description", "端到端", "--primary", "0"],
         cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, timeout=120,
     )
@@ -568,7 +597,8 @@ async def test_cli_list_shows_the_project_in_subprocess(tmp_path):
         )
 
     assert "no projects" in _run("list").stdout
-    assert _run("create", "sub-prj", "--key", "SUB", "--path", "/tmp/sub-ws").returncode == 0
+    assert _run("create", "sub-prj", "--key", "SUB", "--owner", "0000000000000001",
+                "--path", "/tmp/sub-ws").returncode == 0
     listed = _run("list")
     assert "sub-prj" in listed.stdout and "primary=/tmp/sub-ws" in listed.stdout
     shown = _run("show", "sub-prj")

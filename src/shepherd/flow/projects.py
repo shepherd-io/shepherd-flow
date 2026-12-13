@@ -114,6 +114,13 @@ class ProjectKeyInvalid(ProjectError):
     """项目 KEY 缺失或不符合 ``2–6 位大写字母/数字`` 的口径。"""
 
 
+class ProjectOwnerUnknown(ProjectError):
+    """建项目时 owner 不在身份账本里，或不是 active 账号。
+
+    CLI 的 ``cli:<OS user>`` 只是审计归属，不是可认证主体；它不能当 owner。
+    """
+
+
 class BindingConflict(ProjectConflict):
     """Story 已有**有效**绑定 —— 一个 Story 最多绑一个项目（§九 1）· Already bound."""
 
@@ -415,6 +422,21 @@ def _fetch_path(path_id: int) -> ProjectPath:
 
 # ── 项目 · Projects ─────────────────────────────────────────────────
 
+def _require_active_account(uid: str) -> None:
+    """owner 必须在身份账本里且是 active 账号；否则建项目回滚."""
+    from .subjects import resolve_account
+
+    try:
+        account = resolve_account(uid)
+    except Exception as exc:  # noqa: BLE001 - 账本读不动按 fail closed
+        raise ProjectOwnerUnknown(f"owner 身份账本不可读: {uid}") from exc
+    if account is None or not account.status_known or not account.active:
+        raise ProjectOwnerUnknown(
+            f"owner 不在身份账本里或不是 active 账号: {uid}"
+            "（CLI 的 cli:<OS user> 不是可认证主体，请用 --owner 指定人类 uid）"
+        )
+
+
 def create_project(
     name: str,
     description: str = "",
@@ -423,6 +445,8 @@ def create_project(
     project_key: str = "",
     agent_uid: str = "",
     workspace_mode: str = DEFAULT_WORKSPACE_MODE,
+    owner_uid: str = "",
+    require_owner: bool = False,
 ) -> Project:
     """建项目 · Create a project.
 
@@ -430,13 +454,19 @@ def create_project(
     ⇒ 全局唯一（``idx_prj_name``）；重复报 :class:`ProjectConflict`。
 
     ``created_by`` 记**归属**（谁建的），与 issues 的创建归属同一意图（可审计）。
-    **给了 ``created_by`` 就同时落成 owner 成员**（用户 2026-12-03 裁定：「默认创建
-    项目的人是管理员，确保项目创建时一定有人」）—— 项目与它的第一个 owner 在同一
-    事务里出生，不会出现「项目存在、无人能管」。
+    API 路径的 ``created_by`` 是已认证 uid，仍默认落成 owner；CLI 路径必须显式给
+    ``owner_uid``（一个身份账本里的 active 账号），``cli:<OS user>`` 只作审计归属，
+    不再被升级成 owner。
 
     ``agent_uid`` = 代替人建项目的 AI（大多数情况是 AI 建）。给了就同时落成
     ``maintainer``：项目一出生就是「一个人 + 一个 AI」。人类仍是 owner
     （管成员 / 归档 / 项目设置），AI 拿到派发级权限。
+
+    ``owner_uid`` = 显式 owner。给了就先校验账本，再写入成员；校验失败抛
+    :class:`ProjectOwnerUnknown`，整个建项目事务回滚。
+
+    ``require_owner`` = 调用方要求必须显式给 owner（CLI 用）。为 True 而
+    ``owner_uid`` 为空 ⇒ 直接拒绝，不再回落到 ``created_by``。
 
     ``operating_mode`` = ``solo``（默认，个人模式）/ ``team``（协作模式）；
     非法值报 :class:`ProjectError`（**不**静默回落 solo）。
@@ -460,6 +490,17 @@ def create_project(
     workspace = normalize_workspace_mode(workspace_mode)
     creator = (created_by or "").strip()
     agent = (agent_uid or "").strip()
+    owner = (owner_uid or "").strip()
+    if require_owner and not owner:
+        raise ProjectOwnerUnknown(
+            "CLI 建项目必须显式给 --owner <uid>；cli:<OS user> 不是可认证主体"
+        )
+    if owner:
+        _require_active_account(owner)
+    elif creator.startswith("cli:"):
+        raise ProjectOwnerUnknown(
+            "CLI 建项目不能把 cli:<OS user> 当 owner；请给 --owner <uid>"
+        )
     _ensure_schema()
     pid = _ID_PREFIX + uuid.uuid4().hex[:8]
     conn = _connect()
@@ -478,14 +519,17 @@ def create_project(
                 workspace,
             ),
         )
-        if creator:
+        effective_owner = owner or creator
+        if effective_owner:
             # 同一事务：项目与首个 owner 一起成立（此后再加人必须走 grant）
             from . import authz as _authz
 
-            members = [(creator, "owner")]
-            if agent and agent != creator:
+            members = [(effective_owner, "owner")]
+            if agent and agent != effective_owner:
                 members.append((agent, "maintainer"))
-            _authz.bootstrap_members(pid, members, granted_by=creator, conn=conn)
+            _authz.bootstrap_members(
+                pid, members, granted_by=creator or effective_owner, conn=conn
+            )
         conn.commit()
     except sqlite3.IntegrityError as exc:
         conn.rollback()
@@ -500,8 +544,8 @@ def create_project(
         conn.close()
     # 创建事件（审计口径：**mode 是创建时的事实**，不是事后按路径反推出来的）
     logger.info(
-        "project.created id=%s name=%s key=%s operating_mode=%s workspace_mode=%s by=%s",
-        pid, clean, key, mode, workspace, creator or "-",
+        "project.created id=%s name=%s key=%s operating_mode=%s workspace_mode=%s by=%s owner=%s",
+        pid, clean, key, mode, workspace, creator or "-", owner or creator or "-",
     )
     return get_project(pid)
 
