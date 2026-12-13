@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [1.0.1] - 2026-12-13
+
+Patch release focused on safer code execution, a real home for projects, enforceable agent ownership, and day-to-day approval/project usability. The full release narrative and upgrade steps are in [docs/releases/v1.0.1.md](docs/releases/v1.0.1.md).
+
+### Highlights
+
+- **Security:** code execution must prove it is read-only before it passes; `python -c`, heredoc and piped forms are judged by the same source-level analysis (#42).
+- **Workspace:** an empty `SHEPHERD_WORKSPACE` now means unset and resolves to `$SHEPHERD_HOME/workspaces/<profile>` (#29).
+- **Project home:** first use lazily creates `projects/<id>/` and the generated `project.yaml` projection (#41).
+- **Team conventions:** instance, profile and project `AGENTS.md` are injected into the prompt (#40).
+- **Project model:** management-only projects (`workspace_mode: integrated | none`) (#34) and a separate editable `display_name` (#35).
+- **Ownership and grants:** ownership ledger and runtime gate (#30–#33), binding API (#44, #48, #49), runtime grant enforcement with `acting_as` (#52), and owner-managed grant updates (#53).
+- **No portal in the kernel:** P4 is intentionally out of scope; integrations build on the public API (#50).
+- **Approval cards:** full target is retained and the decider is shown by display name (#36, #38).
+- **Tooling:** preflight finds the private lexicon from a linked worktree (#39); internal references were removed from the public tree (#37).
+
+### Upgrade notes
+
+- Run `shepherd ownership backfill-grants` (dry run) and then `shepherd ownership backfill-grants --apply` before serving traffic. Existing active bindings with no grant rows will otherwise receive `403 grant_missing`.
+- `SHEPHERD_WORKSPACE=` now means unset. Set an explicit path if a deployment relied on the old current-directory fallback.
+- `#45`, `#46`, `#47` are not part of this release; see the release notes for the next-patch queue.
+
 ### Changed
 
 - **`shepherd profile set` / `restart` now gate on role + cgroup proof, not just
@@ -200,5 +224,6 @@ Initial release — the core framework skeleton.
 - Commit history before 0.1.0 was squashed into the initial commit `c363a4c`.
 - The project was renamed from the working directory name to `shepherd-flow` in the initial commits; the Python package name is `shepherd`.
 
-[Unreleased]: https://github.com/shepherd-io/shepherd-flow/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/shepherd-io/shepherd-flow/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v1.0.1
 [0.1.0]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v0.1.0
