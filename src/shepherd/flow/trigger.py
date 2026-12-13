@@ -35,6 +35,7 @@ from typing import Any, Callable, Iterable
 
 from . import db as flow_db
 from . import issue_owner
+from . import issues as issue_store
 
 logger = logging.getLogger(__name__)
 
@@ -420,7 +421,18 @@ def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
     #    替上游把需求**物化**成边界。**自我发起**的两条路径各有各的闸：
     #    ``tools/story.py``（action='create'，自己决定开新 Story）与
     #    ``tools/send_message``（自己决定向对方开新会话 ⇒ 真回声入口）。
-    title_clean, _truncated = flow_db.truncate_title(t.title or t.content or "", max_len=50)
+    # 🔴 标题上限**按来源分档**（#43 follow-up）：
+    #    - ``agent-tool``：工具是创建入口，与 ``flow.commands.create_issue`` /
+    #      ``PATCH /v1/issues/{id}`` **同一口径**（``TITLE_MAX`` = 200，不截断）——
+    #      否则同一个标题「API 建得进、工具建出来只有 50 字」。
+    #    - 人类 / 定时 / 牧笛消息入口：``title`` 是**一句话摘要**（全文在 ``content``），
+    #      机械截断到 ``TITLE_SUMMARY_MAX``（50）是存量语义，保持不变。
+    title_max = (
+        issue_store.TITLE_MAX
+        if (t.source_type or "").strip() == SOURCE_AGENT_TOOL
+        else issue_store.TITLE_SUMMARY_MAX
+    )
+    title_clean, _truncated = flow_db.truncate_title(t.title or t.content or "", max_len=title_max)
     creator = resolve_creator_incarnation(t)
     actor = issue_owner.current_actor()
     new_owner = issue_owner.normalize_owner(

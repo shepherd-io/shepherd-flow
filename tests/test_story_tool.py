@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import sqlite3
 
 import pytest
 
@@ -358,3 +359,62 @@ class TestUpdateAction:
         monkeypatch.setattr(story_mod, "_create_caller", lambda: "")
         out = json.loads(await story_mod.handler(action="update", story_id="st-1", title="x"))
         assert out["error"] == "caller_unknown"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 6 · create 的标题上限（#43 follow-up）：工具与 API 创建/编辑**同一口径** 200
+# ══════════════════════════════════════════════════════════════════════
+
+
+@pytest.fixture()
+def tool_db(tmp_path, monkeypatch):
+    """把 flow 库钉到临时文件 —— 这一组用例要**真落库**（不打桩创建链路）。"""
+    import shepherd.flow.db as flow_db
+
+    db_path = str(tmp_path / "flow.db")
+    monkeypatch.setattr(flow_db, "DB_PATH", db_path)
+    monkeypatch.setattr(flow_db, "FLOW_DB_PATH", db_path)
+    flow_db.ensure_schema()
+    return db_path
+
+
+def _landed_titles(db_path: str) -> list[str]:
+    with sqlite3.connect(db_path) as conn:
+        return [str(r[0]) for r in conn.execute("SELECT title FROM issues ORDER BY rowid")]
+
+
+class TestCreateTitleLimit:
+    """``trigger_issue`` 只会**截断**、不会拒绝：工具路径若只把 ``max_len`` 调成 200，
+    201 字会被静默截成 200 —— 与 ``commands.create_issue`` 的 400 ``title_too_long``
+    仍是两套标准。所以上限必须在 tool 层**先拒**，200 字则完整落库（不再被截成 50）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_200_chars_lands_intact(self, tool_db):
+        title = "题" * 200
+        out = json.loads(
+            await story_mod.handler(action="create", title=title, content="正文")
+        )
+        assert out["created"] == "story"
+        assert out["title"] == title
+        assert "title_truncated" not in out, "工具路径不该再出现 50 字截断"
+        assert _landed_titles(tool_db) == [title]
+
+    @pytest.mark.asyncio
+    async def test_201_chars_is_refused_and_creates_nothing(self, tool_db):
+        out = json.loads(
+            await story_mod.handler(action="create", title="题" * 201, content="正文")
+        )
+        assert out["code"] == "invalid_argument"
+        assert out["reason"] == "title_too_long"
+        assert out["max_length"] == 200
+        assert _landed_titles(tool_db) == [], "被拒时不该落下任何一行"
+
+    @pytest.mark.asyncio
+    async def test_empty_title_still_falls_back_to_content(self, tool_db):
+        """空 title **不新增拒绝**：沿用 ``t.title or t.content`` 这个存量回落。"""
+        out = json.loads(
+            await story_mod.handler(action="create", title="", content="正文摘要")
+        )
+        assert out["created"] == "story"
+        assert _landed_titles(tool_db) == ["正文摘要"]

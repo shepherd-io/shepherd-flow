@@ -6,7 +6,7 @@ content 落库 + story(action="list") 增强。
 覆盖:
 - 迁移：issues 有 content 列；旧表（无 content 列）ensure_schema 后补列
 - db 层：create_story(title=摘要, content=正文) 分开落库；list_stories 排序/总数/不含 content
-- story(action="create") 工具：title 超长截断 + 提示、content 落库、摘要约束
+- story(action="create") 工具：title 上限 200（与 API 同口径，超限拒绝、不截断）、content 落库、摘要约束
 - story(action="list") 工具：order_by/order_dir 排序、title 截断 40、总数提示、无 content
 - story(action="view") 工具：返回 content
 - 自动创建分流：_ensure_story 交给统一触发源的数据（来源/回程随 Story 落库）
@@ -232,23 +232,42 @@ class TestDbLayer:
 # ── story(action="create") · Tool layer ─────────
 
 class TestStoryCreateTool:
-    def test_title_overlong_truncated_with_hint(self, flow_env):
-        """title 超 50 字 → 截断 + title_truncated 提示（LLM 应提炼）。"""
-        long_title = "这是一个超长的需求标题" * 8  # > 50 字
-        out = json.loads(_run(story_tool.handler("create", 
-            entity="story", title=long_title, content="完整需求正文在这里",
+    def test_title_at_limit_lands_intact(self, flow_env):
+        """title 上限与 API 创建/编辑**同一口径**（200 字符）⇒ 完整落库、不截断。
+
+        历史：工具路径曾把所有来源都按 50 字摘要截断，于是「API 建得进 200 字的标题、
+        工具建出来只有 50 字」—— 同一个入口两个标准（#43 follow-up 修掉）。
+        """
+        title = "题" * 200
+        out = json.loads(_run(story_tool.handler("create",
+            entity="story", title=title, content="完整需求正文在这里",
         )))
         assert out["created"] == "story"
-        assert out["title_truncated"] is True
-        assert "截断" in out["hint_title"]
+        assert "title_truncated" not in out
+        assert out["title"] == title
         assert out["content"] == "完整需求正文在这里"
         # DB 验证分开落库
         s = flow_db.get_story(out["id"])
-        assert len(s.title) == 50
+        assert s.title == title
         assert s.content == "完整需求正文在这里"
 
+    def test_title_over_limit_refused_not_truncated(self, flow_env):
+        """>200 字 ⇒ 拒绝建单（``title_too_long``），不静默截成 200。
+
+        ``trigger_issue`` 只会截断、不会拒绝：上限必须由工具层先拒，才能与
+        ``commands.create_issue`` 的 400 同一口径。
+        """
+        out = json.loads(_run(story_tool.handler("create",
+            entity="story", title="题" * 201, content="完整需求正文在这里",
+        )))
+        assert out["reason"] == "title_too_long"
+        assert out["max_length"] == 200
+        assert out["code"] == "invalid_argument"
+        with flow_env.conn() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0] == 0
+
     def test_title_within_limit_no_truncation(self, flow_env):
-        """title ≤50 不截断、无 title_truncated 标记。"""
+        """title 在 200 字上限内不截断、无 title_truncated 标记。"""
         out = json.loads(_run(story_tool.handler("create", 
             entity="story", title="一句话需求摘要", content="正文",
         )))
@@ -275,10 +294,10 @@ class TestStoryCreateTool:
         assert task_out["created"] == "task"
 
     def test_schema_declares_summary_constraint(self):
-        """schema 描述明确 title=摘要、content=完整需求。"""
+        """schema 描述明确 title=摘要（≤200 字符）、content=完整需求。"""
         assert "一句话摘要" in story_tool.STORY_TOOL_DEF["input_schema"]["properties"]["title"]["description"]
         assert "content" in story_tool.STORY_TOOL_DEF["input_schema"]["properties"]
-        assert "50" in story_tool.STORY_TOOL_DEF["input_schema"]["properties"]["title"]["description"]
+        assert "200" in story_tool.STORY_TOOL_DEF["input_schema"]["properties"]["title"]["description"]
 
 
 # ── story(action="list") · Tool layer ───────────

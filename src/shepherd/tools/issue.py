@@ -38,6 +38,7 @@ from typing import Any, Optional
 
 from ..flow import projects as project_store
 from ..flow import trigger as story_trigger
+from ..flow.issues import TITLE_MAX as ISSUE_TITLE_MAX
 from ..flow.db import (
     create_phase,
     create_task,
@@ -180,7 +181,9 @@ async def create_handler(
 
     Args:
         entity: 'story' | 'phase' | 'task'
-        title: 实体标题。entity='story' 时 = 需求的一句话摘要（建议 ≤50 字），超 50 字自动截断
+        title: 实体标题。entity='story' 时 = 需求的一句话摘要（上限 200 字符，
+               与 ``POST /v1/projects/{id}/issues`` / ``PATCH /v1/issues/{id}`` 同一口径；
+               超 200 直接拒绝建单，不截断；空 title 回落为 content 摘要）
         content: 完整需求描述（可选，仅 entity='story' 时使用，title/content 分开落库）
         flow: Flow 模板名（如 "coding-flow"），仅 entity="story" 时有效
         story_id: 所属 Story ID（创建 phase/task 时必填）
@@ -206,6 +209,30 @@ async def create_handler(
     type_clean = (type or "story").strip().lower()
     if type_clean not in ("story", "bug"):
         return json.dumps({"error": "无效的 type", "allowed": ["story", "bug"]}, ensure_ascii=False)
+
+    # 🔴 标题长度**先于落库**判（#43 follow-up）：工具是创建入口，与
+    #    ``flow.commands.create_issue`` / ``PATCH /v1/issues/{id}`` 同一口径（``TITLE_MAX``）。
+    #    ``trigger_issue`` 只会**截断**不会拒绝 —— 201 字若放它进去会被静默截成 200，
+    #    与 API 的 400 ``title_too_long`` 长出第二套标准。这里拦在前头：干脆不建单。
+    #    ⚠️ 空 title **不在这里拒**：``trigger_issue`` 的 ``t.title or t.content``
+    #    回落是存量语义（标题为空时用正文摘要），保持不变。
+    title_s = str(title or "").strip()
+    if entity == "story" and len(title_s) > ISSUE_TITLE_MAX:
+        return json.dumps({
+            "error": "title too long",
+            "message": (
+                f"title 超过 {ISSUE_TITLE_MAX} 字符（收到 {len(title_s)}）"
+                f" —— Story **未创建** · the Story was NOT created"
+            ),
+            "code": "invalid_argument",
+            "reason": "title_too_long",
+            "max_length": ISSUE_TITLE_MAX,
+            "hint": (
+                f"把 title 收到 {ISSUE_TITLE_MAX} 字符以内（一句话摘要），"
+                "完整需求放 content 参数 · keep `title` within "
+                f"{ISSUE_TITLE_MAX} characters and put the full text in `content`."
+            ),
+        }, ensure_ascii=False)
 
     # ── 🚫 所有权闸（P0 · 设计 §L2.5）· Ownership gates ─────────────────
     refusal = _create_owner_gate(entity, story_id)
@@ -277,8 +304,8 @@ async def create_handler(
         if truncated:
             result["title_truncated"] = True
             result["hint_title"] = (
-                "title 超 50 字已截断为摘要；完整需求应放 content 参数，"
-                "title 只保留一句话摘要（建议 ≤50 字）"
+                f"title 超 {ISSUE_TITLE_MAX} 字已截断为摘要；完整需求应放 content 参数，"
+                "title 只保留一句话摘要"
             )
         if created_phases:
             result["flow"] = flow
@@ -1141,7 +1168,8 @@ STORY_TOOL_DEF: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "create 的实体标题；entity='story' 时 = 需求一句话摘要"
-                    "（建议 ≤50 字，超 50 自动截断）；update = 新标题"
+                    "（≤200 字符，与 API 创建/编辑同一口径；超 200 直接拒绝、不截断）；"
+                    "update = 新标题"
                     "（trim 后 1–200 字符，缺省 = 不改）· title"
                 ),
             },

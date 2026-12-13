@@ -672,7 +672,9 @@ paths:
         - 未知字段 ⇒ 400 `invalid_argument`（`details.reason=unknown_body_field`）。
         - `title`：trim 后非空，**上限 200 字符**（与创建同一口径）；空 ⇒ 400
           `title_required`，超限 ⇒ 400 `title_too_long`。
-        - `type`：`story` / `bug`；非法值 ⇒ 400 `invalid_type`。
+        - `type`：`story` / `bug`；非法值 ⇒ 400 `invalid_type`。**空串同样是非法值**
+          （⇒ 400 `invalid_type`，不回落 `story`）：显式给一个空 `type` 不是「不改」，
+          更不允许把一条 bug 静默改判成需求。
           **改类型必须同时给 `reason`**（否则 400 `reason_required`）。
         - `reason`：写进审计事件；`title` / `content` 的变更可选，但建议填写。
 

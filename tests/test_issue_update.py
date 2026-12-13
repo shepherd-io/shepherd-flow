@@ -306,6 +306,40 @@ def test_title_limit_is_shared_with_create(world):
     assert rejected_edit.data.get("max_length") == 200
 
 
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_explicit_empty_type_is_rejected_not_downgraded_to_story(world, blank):
+    """``type=""`` 不是「不改」，更不能被 ``normalize_type`` 静默归一成 story。
+
+    对一条 bug 调 ``PATCH {"type": ""}`` 若能成功，等于**静默改判**（需求 ↔ 缺陷），
+    违反「非法 type 400，不静默落 story」。空串 ⇒ 400 ``invalid_type``，
+    库里仍是 bug、``revision`` 不变、没有编辑事件。
+    """
+    made = commands.create_issue(
+        _cred(DEV), project_id=PRJ, title="导出按钮崩溃", type="bug", path=world.db,
+    )
+    assert made.ok, made
+    bug_id = made.data["issue_id"]
+    before = _row(world.conn, bug_id)
+    assert str(before["type"]) == "bug"
+
+    result = commands.update_issue(
+        _cred(DEV),
+        issue_id=bug_id,
+        type=blank,
+        reason="想改成需求",
+        account=_acct(DEV),
+        path=world.db,
+    )
+    assert not result.ok
+    assert result.http_status == 400
+    assert result.data.get("reason") == "invalid_type"
+
+    after = _row(world.conn, bug_id)
+    assert str(after["type"]) == "bug"                                  # 没被改判
+    assert int(after["revision"] or 0) == int(before["revision"] or 0)   # 没涨版本
+    assert _edit_events(world.conn, bug_id) == []                        # 没写事件
+
+
 def test_missing_issue_and_soft_deleted_are_the_same_404(world):
     missing = commands.update_issue(
         _cred(REP), issue_id="story-nope", title="x", account=_acct(REP), path=world.db
@@ -653,3 +687,28 @@ def test_http_patch_type_change_needs_reason(api):
     )
     assert ok.status == 200, ok.payload
     assert ok.payload["type"] == "bug"
+
+
+def test_http_patch_empty_type_is_400_and_does_not_rejudge(api):
+    """传输层同样钉住：``{"type": ""}`` ⇒ 400 ``invalid_type``（不是「不改」，
+    更不是 story），库里 type / revision 都不动。"""
+    to_bug = _http(
+        api.world, "PATCH", f"/v1/issues/{api.issue_id}",
+        token=api.tokens["uid-rep"], body={"type": "bug", "reason": "其实是缺陷"},
+        headers=_headers(etag=api.etag, key="K-empty-type-setup"),
+    )
+    assert to_bug.status == 200, to_bug.payload
+    revision = int(to_bug.payload["revision"])
+
+    got = _http(
+        api.world, "PATCH", f"/v1/issues/{api.issue_id}",
+        token=api.tokens["uid-rep"], body={"type": "  "},
+        headers=_headers(etag=f'"rev={revision}"', key="K-empty-type"),
+    )
+    assert got.status == 400, got.payload
+    assert got.payload["code"] == "invalid_argument"
+    assert got.payload["details"]["reason"] == "invalid_type"
+
+    after = _http(api.world, "GET", f"/v1/issues/{api.issue_id}", token=api.tokens["uid-rep"])
+    assert after.payload["type"] == "bug"                        # 没被改判成 story
+    assert int(after.payload["revision"]) == revision            # 没涨版本

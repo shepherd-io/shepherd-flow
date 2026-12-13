@@ -692,7 +692,8 @@ _MAX_TASKS_PER_PHASE = 200
 #: Issue 标题长度上限（**字符**，``strip()`` 之后计数）。
 #: ``create_issue`` 与 :func:`update_issue` 必须**同一口径** —— 两处各写一个数字，
 #: 迟早出现「创建能过、编辑不能过」（或反之），而这种差异只会表现为用户投诉。
-TITLE_MAX = 200
+#: 常量本身住在 :mod:`shepherd.flow.issues`（Issue 领域词汇），工具 / 触发源同源引用。
+TITLE_MAX = issue_store.TITLE_MAX
 
 #: 当前支持的汇合口径：``all`` = 全部入边完成才解锁。
 #: （``any``/``quorum`` 留给后续；**不静默接受**不认识的取值。）
@@ -3088,8 +3089,18 @@ def update_issue(
 
     type_s: str | None = None
     if type is not None:
+        # 🔴 显式空串**不是**「不改」，也**不是** story（#43 follow-up）：
+        #    ``normalize_type("")`` 会返回 ``story``，对一条 bug 调
+        #    ``PATCH {"type": ""}`` 就等于**静默改判**成需求 —— 违反「非法 type 400，
+        #    不静默落 story」。空串在这里明确拒绝，再把非空值交给同一套归一
+        #    （非法 ⇒ 400，**不静默降级**）。
+        if not str(type).strip():
+            return _fail(
+                CODE_INVALID_ARGUMENT,
+                "type 不能为空串（空串既不是「不改」，也不是 story）",
+                reason="invalid_type",
+            )
         try:
-            # 与创建同一套归一（空 ⇒ story，非法 ⇒ 拒绝，**不静默降级**）
             type_s = issue_store.normalize_type(type)
         except ValueError as exc:
             return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_type")
