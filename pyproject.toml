@@ -48,6 +48,7 @@ dev = [
     #    却足以让每次推 main 全红。钉死后升级是**显式动作**（改这一行 + 复跑 CI）。
     "pytest==9.1.1",
     "pytest-asyncio==1.4.0",
+    "pytest-split==0.11.0",
     "ruff",
 ]
 
