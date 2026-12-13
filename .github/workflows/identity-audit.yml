@@ -39,4 +39,12 @@ jobs:
               BASE="HEAD~1"
               ;;
           esac
+          # A force push leaves the old tip unreachable: it is not fetched by
+          # actions/checkout, so `old..HEAD` cannot be resolved. Audit the new
+          # tip instead and say so explicitly; the pre-push check already saw
+          # the commits before they were pushed.
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "::warning::previous tip $BASE is not in this checkout (force push); auditing HEAD only"
+            BASE="HEAD~1"
+          fi
           bash scripts/check-merged-identity.sh "$BASE..HEAD"
