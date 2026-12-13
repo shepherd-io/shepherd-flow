@@ -153,6 +153,24 @@ subject; otherwise an audit that reads only the subject will miss it.
 Keep a change reviewable: above roughly 800 changed lines (or 500 for complex logic),
 stage the work as a series of smaller PRs rather than one large diff.
 
+### Commit identity on merges
+
+A human-created commit must have the **same author and committer** (`preflight` checks
+this on the PR head). A GitHub-side squash or rebase merge is different: GitHub keeps
+the PR author but writes itself as the committer (`GitHub <noreply@github.com>`). That
+address is a platform identity, not a mailbox.
+
+The `Identity Audit` workflow runs on pushes to `main` and accepts exactly two forms:
+
+- `author == committer` — a human-created commit;
+- `committer == GitHub <noreply@github.com>` and the subject ends with `(#N)` — a
+  platform merge of PR `N`.
+
+Any other mismatch fails. If you require a human committer even for merge commits,
+merge locally and push with maintainer rights instead of using the GitHub merge button;
+that bypasses GitHub's platform identity but also bypasses the normal PR merge path, so
+it is not the default.
+
 Code and CLI stay English; user-facing strings are bilingual via `locales` (see above).
 
 ### Preflight
