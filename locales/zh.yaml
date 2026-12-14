@@ -155,6 +155,7 @@ tool:
     declare_closure: "声明收尾"
     remember: "记住"
     session_search: "查会话"
+    workspace: "工作区"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
     story_delete: "需求"
     story_archive: "归档需求"
