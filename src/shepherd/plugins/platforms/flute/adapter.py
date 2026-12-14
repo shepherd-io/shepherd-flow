@@ -361,9 +361,13 @@ def _normalize_handle(value: Any) -> str:
     Returns:
         可比较的 handle；空入参 / 只剩前缀 ⇒ 空串。
     """
+    from .... import identity as _identity
+
     text = str(value or "").strip().lower()
-    prefix = "shepherd:"
-    if text.startswith(prefix):
+    # 前缀字面量只有一处真源（``identity.LEGACY_ID_PREFIX``）；本仓不允许在业务代码里
+    # 再写一遍 ``shepherd:`` —— 「同一条规则拼两遍然后发散」是复发过的病。
+    prefix = _identity.LEGACY_ID_PREFIX
+    if prefix and text.startswith(prefix):
         text = text[len(prefix):].strip()
     return text
 
