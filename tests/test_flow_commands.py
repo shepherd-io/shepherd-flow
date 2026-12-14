@@ -172,7 +172,8 @@ def test_seven_commands_happy_path_and_events(world):
         "task.claimed",
         "delivery.submitted",
         "acceptance.decided",
-        "story.completed",
+        "issue.resolved",
+        "story.completed",  # deprecated alias（0.1.x 兼容期，0.2 删除）
         "story.archived",
     ]
 

@@ -5,8 +5,10 @@
 - §3.2 状态迁移：``resolved -> done``（完成确认通过）/ ``resolved -> reopen``
   （完成确认发现问题，回到执行态）。
 - §3.1 归档：**归档 = 收纳，不代表完成**。``archived`` 是历史兼容状态，
-  终态（``done`` / ``closed``）可自动归档；其它状态**提前归档需人类授权**，
+  终态（``done``）可自动归档；其它状态**提前归档需人类授权**，
   且归档路径复用与完成相同的完成条件判定，不再只走旧发布门禁。
+  ``closed`` 是**不可达状态**（没有 refuse/close 写入口），不再进终态集合 ——
+  见 :data:`STATUS_CLOSED`。
 - §7 权限与错误码：``verifier_required`` / ``self_acceptance`` /
   ``human_confirmation_required`` / ``not_verifier`` / ``reason_required`` /
   ``already_terminal``。
@@ -54,12 +56,17 @@ STATUS_OPEN = "open"
 STATUS_IN_PROGRESS = "in_progress"
 STATUS_RESOLVED = "resolved"
 STATUS_DONE = "done"
+#: .. deprecated:: 0.1.4
+#:     ``closed`` 是**不可达状态**（没有 refuse/close 写入口，状态语义字典也不列它），
+#:     已从终态 / 自动归档集合移除。常量仅保留一版兼容旧引用，**不参与状态机**；
+#:     0.2 删除。
 STATUS_CLOSED = "closed"
 STATUS_ARCHIVED = "archived"
 
 #: 终态：对它们做常规迁移一律 ``already_terminal``（归档除外，见 §3.1）。
-TERMINAL_STATUSES: tuple[str, ...] = (STATUS_DONE, STATUS_CLOSED)
-#: 可以**自动归档**的状态：完成确认通过 / 拒绝结论被确认。
+#: 只含 ``done`` —— 不可达的 ``closed`` 不再获得终态身份。
+TERMINAL_STATUSES: tuple[str, ...] = (STATUS_DONE,)
+#: 可以**自动归档**的状态：完成确认通过（``done``）。
 AUTO_ARCHIVE_STATUSES: tuple[str, ...] = TERMINAL_STATUSES
 
 # ── 稳定错误码（错误信封按 code 分支，不按文案匹配）──────────────────────
@@ -360,7 +367,7 @@ def _status_of(row: sqlite3.Row) -> str:
 
 
 def _guard_not_terminal(row: sqlite3.Row, *, action: str) -> None:
-    """终态（done / closed）上的常规迁移 ⇒ ``already_terminal``。"""
+    """终态（``done``）上的常规迁移 ⇒ ``already_terminal``。"""
     status = _status_of(row)
     if status in TERMINAL_STATUSES:
         raise LifecycleError(
@@ -771,7 +778,7 @@ def archive_issue(
     规则（§3.1）：
 
     - 已归档 ⇒ ``changed=False``；``legacy_archived`` 如实回报。
-    - ``done`` / ``closed``（终态）⇒ **自动归档**，无需人类授权。
+    - ``done``（终态）⇒ **自动归档**，无需人类授权。
     - 其它状态（``resolved`` 也算）⇒ **提前归档**：必须人类授权（智能体不能自己
       收口）；原因可选，给了就永久留痕。同时复用与完成相同的完成条件判定
       （Task + 联调 Gate），把 readiness 如实记进事件，**不**把未完成说成完成。
@@ -1007,7 +1014,7 @@ __all__ = [
     "LifecycleError",
     "MAX_EVIDENCE_CHARS",
     "STATUS_ARCHIVED",
-    "STATUS_CLOSED",
+    "STATUS_CLOSED",  # deprecated（0.1.4）：不可达状态，仅兼容旧引用，不参与状态机
     "STATUS_DONE",
     "STATUS_IN_PROGRESS",
     "STATUS_RESOLVED",
