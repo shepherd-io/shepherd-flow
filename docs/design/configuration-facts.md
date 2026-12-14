@@ -7,7 +7,7 @@
 ## 摘要
 
 - 扫描文件: 296（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 109（有消费者 98 / 死键 11）
+- 登记键: 110（有消费者 99 / 死键 11）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -122,6 +122,7 @@
 | `tools.file_read.range_default_limit` | int | 500 | （块级变量键动态读取，无精确行号） | live | human | 同上 |
 | `tools.file_read.range_max_bytes` | int | 5242880 | （块级变量键动态读取，无精确行号） | live | human | 同上 |
 | `tools.file_read.range_max_limit` | int | 2000 | （块级变量键动态读取，无精确行号） | live | human | 同上 |
+| `workspace.mode` | str | team | src/shepherd/paths.py:179 | startup | human | 布局模式（实例级；shared.yaml 覆盖）：team=单团队共用 $SHEPHERD_HOME/workspaces/team，solo=按 profile 分目录。paths.py::get_workspace_mode 每次调用现读；网关在 import 期解析一次 ⇒ 改了要重启网关；非法值报错不静默回退 |
 | `workspace.path` | str | — | src/shepherd/core/hooks.py:1113 | startup | human | 不设内置默认（SHEPHERD_WORKSPACE 可覆盖） |
 
 ## 死键（无消费者，改了不生效）

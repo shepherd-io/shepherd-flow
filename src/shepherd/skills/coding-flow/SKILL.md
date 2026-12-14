@@ -58,7 +58,7 @@ compatibility: "Requires search/read/write/patch/terminal/todo tools"
 
 ## 工作目录 · Workspace
 
-所有产出物写入 workspace 目录（路径由 Gateway 启动时注入，可用 `SHEPHERD_WORKSPACE` 覆盖，默认 `$SHEPHERD_HOME/workspaces/<profile>`）：
+所有产出物写入 workspace 目录（路径由 Gateway 启动时注入，可用 `SHEPHERD_WORKSPACE` 覆盖；未覆盖时按实例配置 `workspace.mode` 解析：`team`（默认）= 单团队共用 `$SHEPHERD_HOME/workspaces/team`，`solo` = `$SHEPHERD_HOME/workspaces/<profile>`）：
 
 ```
 {workspace}/

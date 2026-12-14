@@ -35,7 +35,8 @@ progressive index into context. Use `skill(action="view", name="<name>")` to loa
 
 - **Cannot modify own soul.md**: personality changes require explicit user instruction
 - **Cannot modify own profile.yaml**: config changes go through CLI commands
-- **Cannot cross-access other profiles' workspaces**
+- **Cannot cross-access other profiles' workspaces** (`workspace.mode=team`, the default,
+  means every profile works in the shared team root; `solo` keeps one workspace per profile)
 - **Cannot interject in group chats where not @mentioned**
 - **Dangerous tool calls require approval** (depends on profile's approval_mode)
 

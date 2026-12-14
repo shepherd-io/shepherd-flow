@@ -322,7 +322,7 @@ L4 是**部署期的显式意图声明**（临时调试、容器编排），因�
 | `SHEPHERD_DB_PATH` | 记忆库路径 |
 | `SHEPHERD_RUNTIME_DB_PATH` | 运行时库路径 |
 | `SHEPHERD_FLOW_DB_PATH` | 流程库路径 |
-| `SHEPHERD_WORKSPACE` | 默认工作区根（**空值 = 未设置**，按 `$SHEPHERD_HOME/workspaces/<profile>` 推导） |
+| `SHEPHERD_WORKSPACE` | 默认工作区根（**空值 = 未设置**，按 `workspace.mode` 推导：`team`=团队根 / `solo`=`$SHEPHERD_HOME/workspaces/<profile>`，见 §3.1） |
 | `SHEPHERD_PROJECTS_DIR` | 项目家根（默认 `$SHEPHERD_HOME/projects`；**只挪项目树、不搬 profile**） |
 | `SHEPHERD_TERMINAL_TIMEOUT` | `terminal` 前台时间预算（默认 **180s**，对齐 Hermes） |
 | `SHEPHERD_TERMINAL_MAX_TIMEOUT` | `terminal` 前台上限（默认 **600s**；超上限**直接拒绝**，请改后台跑） |
@@ -400,10 +400,45 @@ issue）时落盘，内容不一致才原子重写；落盘失败只记 warning�
 
 两条原则：
 
-1. **默认值 = 现有部署路径**——不设环境变量时行为完全不变（零迁移成本）
+1. **默认值 = 现有部署路径**——不设环境变量时行为完全不变（零迁移成本）。
+   ⚠️ 唯一例外是工作区**布局模式**（`workspace.mode`，默认 `team`）：显式配了
+   `SHEPHERD_WORKSPACE` 的部署不受影响，未配的落到团队根 —— 见 §3.1
 2. **路径只能从这里解析**——调用方不允许拼接硬编码路径
 
 **为什么要集中**：路径是最容易散落各处、又最难排查的配置。集中在单一模块后，"这台机器上数据在哪"永远只有一个答案，也为容器化/多实例部署留下一致的入口。
+
+### 3.1 工作区布局：单团队 vs 单人（`workspace.mode`）
+
+工作区**根**由三档解析（`paths.get_workspace_path()`，顺序不可颠倒）：
+
+1. `SHEPHERD_WORKSPACE` **非空** ⇒ 原样返回（部署 / 测试覆盖；空串 / 纯空白 = 未设置）
+2. `workspace.mode=team`（默认）⇒ `$SHEPHERD_HOME/workspaces/team`
+3. `workspace.mode=solo` ⇒ `$SHEPHERD_HOME/workspaces/<profile>`
+   （profile 解析：传入 > `SHEPHERD_PROFILE` > `default`，与历史行为一致）
+
+| 模式 | 语义 | 工作区根 |
+|---|---|---|
+| `team`（默认） | 单团队：团队内所有智能体共用同一个工作区 | `$SHEPHERD_HOME/workspaces/team` |
+| `solo` | 单人安装：每个 Profile 各自一处 | `$SHEPHERD_HOME/workspaces/<profile>` |
+
+- **团队知识库**在 `…/workspaces/team/knowledge`；`paths.get_team_workspace_path()`
+  与模式解耦 —— `solo` 下同样能拿到团队根（知识库布局不随工作区模式变）。
+- **单团队 = 固定一个团队**：不做自定义团队名、`team_id`、多团队注册表。
+- **解析不落盘**：`paths.get_workspace_path()` 不建目录 ⇒ 团队模式不会凭空产生
+  `workspaces/<profile>` 这种按实例分家的持久目录（工具侧锚点走同一个出口）。
+- **配置口径**：`workspace.mode` 是**实例级**键（`shared.yaml` / `defaults.yaml` 覆盖，
+  `writable_by: human`，`reload: startup` —— 网关在 import 期解析一次，改了要重启网关）；
+  默认值只在 `config_loader.DEFAULT_CONFIG`（单一真源）。
+- **非法值报错不静默回退**：拼错的模式若被默默当成 `team`，实际生效的是**另一套目录布局**。
+- **项目不动**：项目工作区与项目知识库（`projects/<id>/knowledge`，独立 git/vault）逻辑不变，
+  与团队根、Profile 都无关；项目自身的 `workspace_mode`（`integrated` / `none`）是**另一个轴**
+  （见 `docs/design/glossary.md`「项目与工作区」）。
+- **兼容性**：显式配了 `SHEPHERD_WORKSPACE` 的既有部署行为**逐字不变**；未配且未设模式的
+  部署一律落到团队根 —— 这是本次唯一的**行为变化**。要保留旧的按 profile 布局，
+  单人安装显式写 `workspace.mode: solo`（或直接给 `SHEPHERD_WORKSPACE`）。
+- 判据：`tests/test_paths_resolution.py`（默认 team / 显式 solo / env 覆盖 / 空串回落 /
+  profile fallback / 非法值报错 / 不建目录）+ `tests/test_workspace_fallback.py`
+  （空值语义在两种模式下的工具锚点）。
 
 ---
 
