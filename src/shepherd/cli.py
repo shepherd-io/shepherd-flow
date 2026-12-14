@@ -635,6 +635,39 @@ def _parse_args():
         "--actor", default="", help="记进审计的操作人 uid（缺省记 system）· Actor uid",
     )
 
+    # 0.1.4 · 身份卫生：存量 agent profiles → 身份账本（幂等，显式命令）。
+    own_import_agents = own_sub.add_parser(
+        "import-agents",
+        help="导入存量 agent profiles 身份到身份账本（幂等）· Import existing agent profiles",
+    )
+    own_import_agents.add_argument(
+        "--profiles-dir", dest="profiles_dir", default=None,
+        help="profiles 目录（缺省 SHEPHERD_PROFILES_DIR / $SHEPHERD_HOME/profiles）",
+    )
+
+    # 0.1.4 · 身份卫生：``project_members`` 旧 profile 名别名迁移。
+    # **缺省只报告**，写库必须显式 ``--apply``；`--by` 必填，apply 时必须是 active human。
+    own_migrate_aliases = own_sub.add_parser(
+        "migrate-member-aliases",
+        help="迁移 project_members 里的旧 profile 名别名（缺省只报告）· Migrate member aliases",
+    )
+    own_migrate_aliases.add_argument(
+        "--apply", action="store_true",
+        help="真的写库（缺省只报告计划）· Write for real (default: dry run)",
+    )
+    own_migrate_aliases.add_argument(
+        "--by", required=True,
+        help="操作人 uid（apply 时必须是身份账本里的 active human）· Acting human uid",
+    )
+    own_migrate_aliases.add_argument(
+        "--flow-db", dest="flow_db", default=None,
+        help="flow.db 路径（默认 SHEPHERD_FLOW_DB_PATH / $SHEPHERD_HOME/data/flow.db）",
+    )
+    own_migrate_aliases.add_argument(
+        "--identity-db", dest="identity_db", default=None,
+        help="identity.db 路径（默认 SHEPHERD_IDENTITY_DB / $SHEPHERD_HOME/data/identity.db）",
+    )
+
     # soul subcommand — 框架内置 SOUL 的**只读**查看入口
     # 「人能看，改不了」：写保护在 security/self_guard.py（souls/*.md = 铁底线），
     # 本入口只有 list / show —— 没有任何写入形态。
@@ -2188,6 +2221,116 @@ def _ownership_backfill(args) -> int:
     return 0
 
 
+def _ownership_import_agents(args) -> int:
+    """``ownership import-agents`` —— 导入存量 ``profiles/*/agent.json``（幂等）。
+
+    显式写命令（不需要 ``--apply``）：调 :func:`identity_store.import_agent_profiles`，
+    打印 profiles / identities / aliases / skipped 及跳过原因。只碰身份账本，
+    不动 flow.db。
+    """
+    from . import identity_store
+
+    try:
+        report = identity_store.import_agent_profiles(getattr(args, "profiles_dir", None))
+    except identity_store.IdentityStoreError as exc:
+        print(f"Error: [identity_import_failed] {exc}", file=sys.stderr)
+        return 1
+
+    skipped = list(report.get("skipped") or [])
+    print("存量身份导入 · ownership import-agents（幂等 · idempotent）")
+    print(f"  profiles    {report.get('profiles', 0)}")
+    print(f"  identities  {report.get('identities', 0)}")
+    print(f"  aliases     {report.get('aliases', 0)}")
+    print(f"  skipped     {len(skipped)}")
+    for entry, reason in skipped:
+        print(f"    - {entry}: {reason}")
+    print()
+    print(
+        "  ⇒ 导入写身份账本（identities / identity_legacy_aliases）；"
+        "重复执行不新增行；不动 flow.db"
+    )
+    return 0
+
+
+def _print_migration_section(report: dict[str, Any], *, applied: bool) -> None:
+    """打印成员别名迁移的计划 / 完成清单（CLI 上屏契约在这里收口）。"""
+    items = report["done"] if applied else report["candidates"]
+    label = "完成 · done" if applied else "计划 · plan"
+    print(f"  {label}         {len(items)}")
+    if not items:
+        print("    （没有候选 · no candidates）")
+        return
+    for item in items:
+        print(
+            f"    · project={item['project_id']} from={item['from_uid']} "
+            f"to={item['to_uid']} role={item['role_after']} action={item['action']}"
+            + (f" role_before={item['role_before']}" if item.get("merged") else "")
+        )
+
+
+def _ownership_migrate_member_aliases(args) -> int:
+    """``ownership migrate-member-aliases`` —— 迁移 ``project_members`` 旧 profile 名别名。
+
+    缺省 dry-run（只读扫描、只报告）；``--apply`` 才写 flow.db，且 ``--by`` 必须是
+    身份账本里的 active human。别名解析只认 ``identity_legacy_aliases``：唯一 uid
+    才迁移，多个不同 uid ⇒ ambiguous 跳过，没有匹配 ⇒ unresolved 跳过（绝不猜）。
+    """
+    from . import identity_migration as migration
+
+    apply_ = bool(getattr(args, "apply", False))
+    try:
+        report = migration.migrate_member_aliases(
+            flow_db=getattr(args, "flow_db", None),
+            identity_db=getattr(args, "identity_db", None),
+            by=getattr(args, "by", ""),
+            apply=apply_,
+        )
+    except migration.MigrationError as exc:
+        print(f"Error: [{exc.code}] {exc.message}", file=sys.stderr)
+        return exc.exit_code
+
+    mode = "写入 · apply" if apply_ else "只报告 · dry run（加 --apply 才写库）"
+    counts = report["skipped_counts"]
+    print(f"成员别名迁移 · ownership migrate-member-aliases（{mode}）")
+    print(f"  flow 库 · db      {report['flow_db'] or '(未解析出路径)'}")
+    print(f"  identity 库       {report['identity_db']}")
+    print(f"  操作人 · by       {report['actor'] or '—'}")
+    print(f"  扫描 · scanned    {report['scanned']} 个 active 成员行")
+    print(f"  跳过 · skipped    {len(report['skipped'])}")
+    for reason in migration.SKIP_REASONS:
+        print(f"    - {reason}: {counts.get(reason, 0)}")
+    if report["skipped"]:
+        print("  跳过明细 · skipped rows:")
+        for item in report["skipped"]:
+            extra = ""
+            if item.get("aliases"):
+                extra = f" aliases={','.join(item['aliases'])}"
+            print(
+                f"    · project={item['project_id']} uid={item['uid']} "
+                f"role={item['role']} reason={item['reason']}{extra}"
+            )
+    if report["pending_grants"]:
+        print(
+            f"  ⚠️ pending_grants 有 {report['pending_grants']} 行 pending："
+            "0.1.4 不迁移，保持原样"
+        )
+    _print_migration_section(report, applied=apply_)
+    if apply_:
+        print()
+        if not report["done"]:
+            print("  ⇒ 没有需要迁移的成员别名（第二次 apply 即此状态，幂等）")
+    elif report["candidates"]:
+        print()
+        print(
+            "  下一步 · next: shepherd ownership migrate-member-aliases --apply "
+            f"--by {report['actor'] or '<active_human_uid>'}"
+        )
+    else:
+        print()
+        print("  ⇒ 没有需要迁移的成员别名（无 candidate）")
+    return 0
+
+
 def _handle_ownership(args) -> int:
     """ownership 子命令 —— 归属绑定的运维入口（**P2 门户之前的过渡入口**）。
 
@@ -2213,11 +2356,14 @@ def _handle_ownership(args) -> int:
         "list": _ownership_list,
         "reconcile": _ownership_reconcile,
         "backfill-grants": _ownership_backfill,
+        "import-agents": _ownership_import_agents,
+        "migrate-member-aliases": _ownership_migrate_member_aliases,
     }
     if action not in handlers:
         print(
             "Error: missing ownership action "
-            "(request|confirm|revoke|grants|show|list|reconcile|backfill-grants)",
+            "(request|confirm|revoke|grants|show|list|reconcile|backfill-grants"
+            "|import-agents|migrate-member-aliases)",
             file=sys.stderr,
         )
         return 2

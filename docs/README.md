@@ -116,7 +116,7 @@
 | [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/hooks.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/audit.py`、`src/shepherd/paths.py` |
 | [design/access-and-membership.md](design/access-and-membership.md) | `src/shepherd/flow/authz.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/identity_lookup.py` |
 | [design/email-invitations.md](design/email-invitations.md) | `src/shepherd/identity_invitations.py`、`src/shepherd/identity_store.py`、`src/shepherd/uid_res.py`、`src/shepherd/cli.py`、`src/shepherd/plugins/platforms/web/embed.py` |
-| [design/agent-ownership.md](design/agent-ownership.md) | `src/shepherd/identity_ownership.py`、`src/shepherd/identity_store.py` |
+| [design/agent-ownership.md](design/agent-ownership.md) | `src/shepherd/identity_ownership.py`、`src/shepherd/identity_store.py`、`src/shepherd/identity_migration.py` |
 | [design/mcp-access.md](design/mcp-access.md) | `src/shepherd/mcp/` |
 | [design/identity-federation.md](design/identity-federation.md) | `src/shepherd/flow/flute_identity.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/auth.py` |
 | [design/takeover.md](design/takeover.md) | `src/shepherd/flow/commands.py`、`src/shepherd/api/app.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/032_run_workspace_id.sql` |

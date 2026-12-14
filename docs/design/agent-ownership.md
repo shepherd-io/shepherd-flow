@@ -266,6 +266,8 @@ CLI **只做转接**：解析参数 → 调领域层 → 上屏，不写一行 S
 | `revoke --agent A --actor O [--admin] [--reason TEXT]` | owner 本人（`--admin` 时以管理员身份）撤销；`revision += 1` | 0（含幂等）/ 2（`agent_not_bound`、`not_owner`） |
 | `show --agent A` / `list --owner O [--include-revoked]` | 只读查询 | 0；无绑定时 `show` 退出码 1 + `agent_not_bound` |
 | `reconcile [--dry-run]` | 只读盘点存量凭据（见 §八「存量数据的 reconcile」） | 0（含「有发现」）/ 1（库不可读） |
+| `import-agents [--profiles-dir PATH]` | 导入存量 agent profiles 身份（幂等，显式写命令） | 0 / 1（身份账本错误） |
+| `migrate-member-aliases [--apply] --by HUMAN [--flow-db PATH] [--identity-db PATH]` | 迁移 `project_members` 旧 profile 名别名（缺省 dry-run） | 0 / 1（库不可读）/ 2（apply 的 `--by` 非 active human） |
 
 三条上屏契约：
 
@@ -457,6 +459,34 @@ shepherd ownership confirm --request <request_id> --actor <owner_uid> [--grant .
 `reconcile` 是**只读**的（`--dry-run` 是默认行为，flag 只为兼容脚本）：它按 uid 聚合
 「`authz_revision=0` 或 `owner_uid=''` 的 active 智能体凭据」，给建议命令，
 **不自动写库、不自动铸 key** —— 建立绑定是人的动作，不该由盘点顺手完成。
+
+### 旧 profile 名别名迁移（0.1.4）
+
+升级前的 `project_members.uid` 可能直接存着 profile 名（不是身份账本里的 uid），
+与真实 ledger uid 并存。授权层**不做** profile 名解析（#74 定调），因此清理只走显式迁移，
+不在运行时偷偷转译。两步显式运维命令：
+
+```bash
+shepherd ownership import-agents                                  # 存量 profiles → 身份账本（幂等）
+shepherd ownership migrate-member-aliases --by <human_uid>        # 缺省 dry-run：只报告
+shepherd ownership migrate-member-aliases --apply --by <human_uid>
+```
+
+- **别名来源**：只查 `identity_legacy_aliases`（`profile` 列跨 framework 取 distinct uid）。
+  唯一 uid ⇒ candidate；多个不同 uid ⇒ `ambiguous` 跳过；没有匹配 ⇒ `unresolved` 跳过。
+  `uid` 已在 `identities` 里、或以 `cli:` 开头、或无 profile 匹配的行一律跳过。**绝不猜**。
+- **迁移动作**（同一 flow.db 事务）：目标项目没有 canonical uid 的 active 行 ⇒ 原地
+  `UPDATE project_members SET uid = ?`（不新建行）；已有 active 行 ⇒ 按 `ROLE_ORDER` 保留
+  较高角色，alias 角色更高时先把目标行升到该角色再撤销 alias 行（`revoked_at_ms=now`、
+  `revoked_by=by`）。不使用 `revoke_member`（最后一个 owner 守卫不适用于这次显式迁移），
+  但保证项目迁移后不会失去唯一的有效 owner。
+- **事件**：每个迁移行写 `member.alias_migrated`（`resource_type="project"`、
+  `resource_id=project_id`、`actor=by`；payload 含 `subject_uid`、`from_uid`、
+  `role` / `role_before` / `role_after`、`merged`）；合并时目标角色被提升的，另写
+  `member.role_changed`（payload 带 `subject_uid`、`from_role`、`to_role`）。事件写失败
+  不回滚成员迁移（沿用 `flow.events.append` 降级口径）。
+- **边界**：不动 `pending_grants`（输出里只提示存在，0.1.4 不迁移）、不碰 revoked 行、
+  不新增表/列/迁移。`--apply` 时 `--by` 必须是身份账本里的 active human，否则拒绝退出非零。
 
 ---
 
