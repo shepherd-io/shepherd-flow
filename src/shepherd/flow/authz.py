@@ -36,6 +36,7 @@ from typing import Any, Iterable
 
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import credentials as credential_store
+from shepherd.flow import events as flow_events
 
 # ── 角色 ──
 
@@ -123,6 +124,85 @@ CODE_LAST_OWNER = "last_owner"
 #: 与 ``agent_without_owner``（账号数据事实：确实没有归属）不同：本码说的是
 #: 「判定当场拿不到归属」，属于 fail-closed 的拒绝理由。
 CODE_OWNER_UNKNOWN = "owner_unknown"
+#: owner repair 只允许处置当前 active owner 中的不可认证账号（``cli:`` / 非 active）。
+#: 正常 owner 不得被 repair 覆盖。
+CODE_REPAIR_FORBIDDEN = "repair_forbidden"
+#: repair 的新 owner 必须是身份账本里的 active 账号。
+CODE_TARGET_NOT_ACTIVE = "target_not_active"
+
+# ── 成员变更审计事件名（``domain_events.action``）──
+EVENT_MEMBER_GRANTED = "member.granted"
+EVENT_MEMBER_ROLE_CHANGED = "member.role_changed"
+EVENT_MEMBER_REVOKED = "member.revoked"
+EVENT_MEMBER_PROPOSED = "member.proposed"
+EVENT_MEMBER_APPROVED = "member.approved"
+
+
+def _emit_member_event(
+    conn: sqlite3.Connection | None,
+    action: str,
+    project_id: str,
+    *,
+    actor: str,
+    payload: dict[str, Any],
+) -> None:
+    """在同一连接/事务里追加一条成员变更事件。
+
+    ``flow_events.append`` 自带降级语义：表不存在 / 写失败返回 ``None``，不抛，
+    因此审计事件永远不会破坏成员写入本身。正常路径（表在）事件与成员写同事务提交。
+    """
+    if conn is None:
+        return
+    flow_events.append(
+        flow_events.DomainEvent(
+            action=action,
+            resource_type="project",
+            resource_id=str(project_id),
+            project_id=str(project_id),
+            actor_uid=str(actor or ""),
+            payload=dict(payload),
+        ),
+        conn=conn,
+    )
+
+
+def _emit_membership_change(
+    conn: sqlite3.Connection | None,
+    project_id: str,
+    subject_uid: str,
+    old_role: str | None,
+    new_role: str,
+    *,
+    actor: str,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """新成员 → ``member.granted``；已有成员改角色 → ``member.role_changed``。"""
+    extra_payload = dict(extra or {})
+    if old_role is None:
+        payload = {
+            "subject_uid": str(subject_uid),
+            "uid": str(subject_uid),
+            "role": str(new_role),
+            "granted_by": str(actor or ""),
+        }
+        payload.update(extra_payload)
+        _emit_member_event(
+            conn, EVENT_MEMBER_GRANTED, project_id, actor=actor, payload=payload
+        )
+        return
+    if old_role == new_role:
+        return  # 角色未变：幂等授予，不伪造一次「变更」
+    payload = {
+        "subject_uid": str(subject_uid),
+        "uid": str(subject_uid),
+        "from_role": str(old_role),
+        "to_role": str(new_role),
+        "granted_by": str(actor or ""),
+    }
+    payload.update(extra_payload)
+    _emit_member_event(
+        conn, EVENT_MEMBER_ROLE_CHANGED, project_id, actor=actor, payload=payload
+    )
 
 
 class AuthzError(Exception):
@@ -227,14 +307,25 @@ def _relation_parent_cols(conn: sqlite3.Connection | None) -> tuple[str, str] | 
 
 
 def _is_human(conn: sqlite3.Connection | None, uid: str) -> bool | None:
-    """``accounts.kind='human'``。表缺失 / 列缺失 / 查无此人 ⇒ ``None``（未知）。"""
-    cols = guard.table_columns(conn, "accounts")
-    if "kind" not in cols:
+    """是否人类账号（``accounts`` → 身份账本 ``identities``）。查无此人 ⇒ ``None``。
+
+    生产 ``flow.db`` 通常没有 ``accounts`` 表，人类身份在内核身份账本
+    ``identities`` 里 —— 复用 :func:`subjects.resolve_account` 同一取数口径
+    （不另造一份判断）。停用的人类账号不算有效审批人（``False``）。
+    """
+    from .subjects import resolve_account
+
+    try:
+        account = resolve_account(str(uid), conn=conn)
+    except Exception:  # noqa: BLE001 - 账本读不动按未知（fail closed）
         return None
-    row = _query_one(conn, "SELECT kind FROM accounts WHERE uid = ?", (uid,))
-    if row is None:
+    if account is None:
         return None
-    return str(row[0] or "").strip().lower() == "human"
+    if str(account.kind or "").strip().lower() != "human":
+        return False
+    if account.status_known and not account.active:
+        return False
+    return True
 
 
 # ── 读路径 ──
@@ -584,9 +675,22 @@ def revoke_member(
             ).fetchone()[0]
             if int(others) == 0:
                 raise AuthzError(CODE_LAST_OWNER, "不能撤销最后一个 owner（项目会失去授权能力）")
+        old_role = str(row[1])
         conn.execute(
             "UPDATE project_members SET revoked_at_ms = ?, revoked_by = ? WHERE id = ?",
             (guard.now_ms(), str(revoked_by), int(row[0])),
+        )
+        _emit_member_event(
+            conn,
+            EVENT_MEMBER_REVOKED,
+            project_id,
+            actor=str(revoked_by),
+            payload={
+                "subject_uid": str(subject_uid),
+                "uid": str(subject_uid),
+                "role": old_role,
+                "revoked_by": str(revoked_by),
+            },
         )
         if owned:
             conn.commit()
@@ -645,6 +749,19 @@ def bootstrap_members(
                 " revoked_at_ms, revoked_by) VALUES (?, ?, ?, ?, ?, NULL, '')",
                 (str(project_id), uid, role, str(granted_by), ts),
             )
+            _emit_member_event(
+                conn,
+                EVENT_MEMBER_GRANTED,
+                project_id,
+                actor=str(granted_by),
+                payload={
+                    "subject_uid": uid,
+                    "uid": uid,
+                    "role": role,
+                    "granted_by": str(granted_by),
+                    "source": "bootstrap",
+                },
+            )
         if owned:
             conn.commit()  # type: ignore[union-attr]
     finally:
@@ -673,6 +790,7 @@ def grant(
     *,
     granted_by: str,
     conn: sqlite3.Connection | None = None,
+    event_extra: dict[str, Any] | None = None,
 ) -> None:
     """授予（或改）项目角色。四条硬约束在这里落地。
 
@@ -711,8 +829,18 @@ def grant(
         if is_sub_agent(str(granted_by), str(subject_uid), conn=conn):
             raise AuthzError(CODE_GRANT_TO_SUB_AGENT, "不可授给自己的子 agent")
 
+        old_role, _ = _active_role(conn, str(project_id), str(subject_uid))
         _guarded_upsert_membership(
             conn, str(project_id), str(subject_uid), target_role, str(granted_by)
+        )
+        _emit_membership_change(
+            conn,
+            str(project_id),
+            str(subject_uid),
+            old_role,
+            target_role,
+            actor=str(granted_by),
+            extra=event_extra,
         )
         if owned:
             conn.commit()  # type: ignore[union-attr]
@@ -749,7 +877,10 @@ def propose_grant(
             raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
         if proposer_role is None:
             raise AuthzError(CODE_FORBIDDEN_PROJECT, "提议者不是该项目成员")
-        if ROLE_ORDER[proposer_role] < ROLE_ORDER[target_role]:
+        # ``owner`` 可由 maintainer（以及 owner）提议 —— 审批边界仍是人类
+        # （``approve_grant`` 要求 active human 且不得自批）。其余角色受角色天花板约束。
+        ceiling_role = "maintainer" if target_role == "owner" else target_role
+        if ROLE_ORDER[proposer_role] < ROLE_ORDER[ceiling_role]:
             raise AuthzError(
                 CODE_FORBIDDEN_ROLE,
                 f"提议角色 {target_role} 高于自己的角色 {proposer_role}",
@@ -771,6 +902,20 @@ def propose_grant(
                 str(reason or ""),
                 guard.now_ms(),
             ),
+        )
+        _emit_member_event(
+            conn,
+            EVENT_MEMBER_PROPOSED,
+            project_id,
+            actor=str(proposed_by),
+            payload={
+                "grant_id": grant_id,
+                "subject_uid": str(subject_uid),
+                "uid": str(subject_uid),
+                "role": target_role,
+                "proposed_by": str(proposed_by),
+                "reason": str(reason or ""),
+            },
         )
         if owned:
             conn.commit()  # type: ignore[union-attr]
@@ -818,6 +963,7 @@ def approve_grant(
         if str(approved_by) == proposed_by:
             raise AuthzError(CODE_SELF_APPROVAL, "提议者不得自批")
 
+        old_role, _ = _active_role(conn, project_id, subject_uid)
         if target_role == "owner":
             if not _is_human(conn, str(approved_by)):
                 raise AuthzError(
@@ -827,20 +973,199 @@ def approve_grant(
             _guarded_upsert_membership(
                 conn, project_id, subject_uid, target_role, str(approved_by)
             )
+            # owner 分支不走 grant()：这里补成员变更事件（带 grant_id），
+            # 只订阅 member.granted / member.role_changed 的消费者不会漏掉 owner 批准。
+            _emit_membership_change(
+                conn,
+                project_id,
+                subject_uid,
+                old_role,
+                target_role,
+                actor=str(approved_by),
+                extra={
+                    "grant_id": str(grant_id),
+                    "proposed_by": proposed_by,
+                    "approved_by": str(approved_by),
+                },
+            )
         else:
-            # 非 owner：按常规四条约束落地
+            # 非 owner：按常规四条约束落地（grant 自己发成员变更事件，不重复发）
             grant(
                 project_id,
                 subject_uid,
                 target_role,
                 granted_by=str(approved_by),
                 conn=conn,
+                event_extra={
+                    "grant_id": str(grant_id),
+                    "proposed_by": proposed_by,
+                    "approved_by": str(approved_by),
+                },
             )
 
         conn.execute(  # type: ignore[union-attr]
             "UPDATE pending_grants SET state = 'approved', decided_at_ms = ?, "
             "decided_by = ? WHERE id = ? AND state = 'pending'",
             (guard.now_ms(), str(approved_by), str(grant_id)),
+        )
+        _emit_member_event(
+            conn,
+            EVENT_MEMBER_APPROVED,
+            project_id,
+            actor=str(approved_by),
+            payload={
+                "grant_id": str(grant_id),
+                "subject_uid": str(subject_uid),
+                "uid": str(subject_uid),
+                "role": target_role,
+                "from_role": str(old_role or ""),
+                "to_role": target_role,
+                "proposed_by": proposed_by,
+                "approved_by": str(approved_by),
+            },
+        )
+        if owned:
+            conn.commit()  # type: ignore[union-attr]
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def _is_unrecognized_owner(conn: sqlite3.Connection, uid: str) -> bool:
+    """当前 owner 是否「不可认证」：``cli:`` 前缀，或身份账本里查不到 / 非 active。"""
+    if str(uid or "").strip().startswith("cli:"):
+        return True
+    from .subjects import resolve_account
+
+    try:
+        account = resolve_account(str(uid), conn=conn)
+    except Exception:  # noqa: BLE001 - 账本读不动按不可认证
+        return True
+    if account is None:
+        return True
+    if not account.status_known or not account.active:
+        return True
+    return False
+
+
+def _require_active_human(conn: sqlite3.Connection, uid: str, *, action: str) -> None:
+    """owner 级操作的人类审批边界：必须在账本里且是 active human。"""
+    from .subjects import resolve_account
+
+    try:
+        account = resolve_account(str(uid), conn=conn)
+    except Exception as exc:  # noqa: BLE001 - 账本读不动 fail closed
+        raise AuthzError(
+            CODE_PENDING_HUMAN_APPROVAL,
+            f"{action} 必须由身份账本中的 active human 执行（账本不可读）",
+        ) from exc
+    if (
+        account is None
+        or str(account.kind or "").strip().lower() != "human"
+        or not account.status_known
+        or not account.active
+    ):
+        raise AuthzError(
+            CODE_PENDING_HUMAN_APPROVAL,
+            f"{action} 必须由身份账本中的 active human 执行（agent / 未知账号 / cli: 都不算）",
+        )
+
+
+def repair_owner(
+    project_id: str,
+    stale_owner_uid: str,
+    new_owner_uid: str,
+    *,
+    repaired_by: str,
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    """处置不可认证的历史 owner（``cli:<OS user>`` / 非 active 账号）。
+
+    只在同一事务里撤销旧 owner 并授予新 owner，并写 ``member.revoked`` +
+    ``member.granted``（新成员）或 ``member.role_changed``（已是成员）事件。
+
+    边界（缺一条都会被绕过）：
+
+    - ``repaired_by`` 必须是身份账本里的 active human（``cli:`` owner 不算人类审批人）；
+    - ``new_owner_uid`` 必须是身份账本里的 active 账号；
+    - 只允许修复**当前 active owner** 中的不可认证账号：正常 owner 不得被任意覆盖。
+    """
+    stale = str(stale_owner_uid or "").strip()
+    new = str(new_owner_uid or "").strip()
+    by = str(repaired_by or "").strip()
+    if not project_id or not stale or not new or not by:
+        raise AuthzError(
+            CODE_INVALID_ARGUMENT, "project_id/from/to/by 必填"
+        )
+    if stale == new:
+        raise AuthzError(CODE_INVALID_ARGUMENT, "from 与 to 不能是同一个 uid")
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, "project_members"):
+            raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
+        _require_active_human(conn, by, action="owner repair")
+
+        from .subjects import resolve_account
+
+        try:
+            target_account = resolve_account(new, conn=conn)
+        except Exception:  # noqa: BLE001 - 账本读不动 fail closed
+            target_account = None
+        if (
+            target_account is None
+            or not target_account.status_known
+            or not target_account.active
+        ):
+            raise AuthzError(
+                CODE_TARGET_NOT_ACTIVE,
+                f"新 owner 必须是身份账本中的 active 账号: {new}",
+            )
+
+        row = conn.execute(
+            "SELECT id, role FROM project_members WHERE project_id = ? AND uid = ?"
+            " AND revoked_at_ms IS NULL ORDER BY granted_at_ms DESC LIMIT 1",
+            (str(project_id), stale),
+        ).fetchone()
+        if row is None or str(row[1]) != "owner":
+            raise AuthzError(
+                CODE_REPAIR_FORBIDDEN,
+                f"{stale} 不是该项目当前 active owner",
+            )
+        if not _is_unrecognized_owner(conn, stale):
+            raise AuthzError(
+                CODE_REPAIR_FORBIDDEN,
+                f"{stale} 是正常可认证 owner，不得被 repair 覆盖",
+            )
+
+        old_target_role, _ = _active_role(conn, str(project_id), new)
+        now = guard.now_ms()
+        conn.execute(
+            "UPDATE project_members SET revoked_at_ms = ?, revoked_by = ? WHERE id = ?",
+            (now, by, int(row[0])),
+        )
+        _emit_member_event(
+            conn,
+            EVENT_MEMBER_REVOKED,
+            project_id,
+            actor=by,
+            payload={
+                "subject_uid": stale,
+                "uid": stale,
+                "role": "owner",
+                "revoked_by": by,
+                "reason": "owner_repair",
+                "replaced_by": new,
+            },
+        )
+        _guarded_upsert_membership(conn, str(project_id), new, "owner", by)
+        _emit_membership_change(
+            conn,
+            str(project_id),
+            new,
+            old_target_role,
+            "owner",
+            actor=by,
+            extra={"reason": "owner_repair", "replaces": stale},
         )
         if owned:
             conn.commit()  # type: ignore[union-attr]
@@ -865,5 +1190,6 @@ __all__ = [
     "may",
     "owner_uid_of",
     "propose_grant",
+    "repair_owner",
     "role_of",
 ]

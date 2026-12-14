@@ -18,9 +18,14 @@ shepherd project owner init <项目> --uid <内核 uid> [--by <操作者标识>]
 # 2) 授权 / 改角色（reporter / developer / maintainer）
 shepherd project member add <项目> --uid <内核 uid> --role developer [--by <授予者>]
 shepherd project member remove <项目> --uid <内核 uid> [--by <操作者>]
+shepherd project member propose <项目> --uid <内核 uid> --role owner [--reason ...] [--by <提议者>]
+shepherd project member approve <grant_id> --by <人类 uid>
 
 # 3) 查成员
 shepherd project member list <项目>
+
+# 4) 处置历史不可认证 owner（cli:<OS user> / 非 active 账号）
+shepherd project owner repair <项目> --from <旧 owner uid> --to <新 owner uid> --by <人类 uid>
 ```
 
 规则：
@@ -28,9 +33,32 @@ shepherd project member list <项目>
 - `project create --owner` 的 uid 必须在身份账本里且为 active；校验失败项目回滚，不留孤儿
 - `--created-by` 只记审计归属，默认 `cli:<OS user>`，不再自动升级为 owner
 - `owner init` 只在「零有效成员」时成立（否则 `already_initialized`），绕过「授予者必须是成员」
-- `member add` 走既有 `grant`：不可自我提权、不可授高于自己的角色、不可授给子 agent
+- `member add` 走既有 `grant`：不可自我提权、不可授高于自己的角色、不可授给子 agent；
+  **不直接接受 `owner`**（argparse 拒绝，须走 `member propose` + `member approve`）
+- `owner` 可由 `maintainer` / `owner` 提议（`propose_grant`），但批准仍必须
+  `_is_human` 且 `approved_by != proposed_by`；人类身份从 `accounts` → 身份账本
+  `identities` 解析（生产 `flow.db` 没有 `accounts` 表）
 - `member remove` 保留历史行；**最后一个 owner 不可撤**（`last_owner`），否则项目失去授权能力
-- `--by` 缺省时取项目唯一的 owner；有多个 owner 时必须显式给
+- `--by` 缺省时取项目唯一的**可认证** owner（`cli:` owner 排除在外）；有多个 owner 或只有
+  `cli:` owner 时必须显式给
+- `owner repair` 只允许处置当前 active owner 中不可认证的账号（`cli:` 前缀 / 非 active /
+  账本查无此人）：正常 owner 不得被覆盖；`--by` 必须是身份账本里的 active human，`--to`
+  必须是 active 账号；同一事务撤销旧 owner 并授予新 owner
+
+### 1.1 成员变更审计
+
+成员写路径在同一事务追加 `domain_events`（`resource_type="project"`，
+`resource_id=<project_id>`，`actor_uid` = 实际操作人），事件写失败按
+`flow/events.append` 降级语义不破坏成员写入：
+
+- `member.granted` —— 新成员；payload 含 `subject_uid`、`role`
+- `member.role_changed` —— 已有成员改角色；payload 含 `subject_uid`、`from_role`、`to_role`
+- `member.revoked` —— 撤销成员；payload 含 `subject_uid`、`role`
+- `member.proposed` / `member.approved` —— 提议与批准；payload 含 `grant_id`、
+  `subject_uid`、`role`（`approved` 同时带 `from_role` / `to_role`）
+- `approve_grant` 落地时同时写成员变更事件（带 `grant_id`）与 `member.approved`；
+  非 owner 路径复用 `grant`，不重复发两条成员变更事件
+- `bootstrap_members` / `bootstrap_owner` 的初始成员也写 `member.granted`（`source=bootstrap`）
 
 ## 二、门户换票（POST /v1/auth/exchange）
 
