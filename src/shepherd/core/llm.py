@@ -277,7 +277,7 @@ class LLMError(Exception):
     - ``retryable``   —— 是否属于可重试的上游错误（超时 / 网络 / 408 / 425 /
       429 / 5xx）
     - ``retry_after`` —— 服务端 ``Retry-After`` 解析出的秒数（无 / 解析失败为 ``None``）
-    - ``kind``        —— 错误类别（``http`` / ``timeout`` / ``network`` / ``config``）
+    - ``kind``        —— 错误类别（``http`` / ``timeout`` / ``network``；其余为 ``unknown``）
 
     所有新参数均有默认值 ⇒ 旧的 ``LLMError("...")`` 调用保持兼容。
     """
