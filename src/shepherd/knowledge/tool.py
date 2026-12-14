@@ -111,11 +111,11 @@ async def _handler(
         )
 
     if name == "view":
-        return _view(pid)
+        return _view(pid, locales)
     return _search(pid, query, glob, limit, context, locales)
 
 
-def _view(project_id: str) -> str:
+def _view(project_id: str, locales: LocaleManager) -> str:
     """``view`` —— 入口 MOC + 机器事实（各自失败各自进 ``warnings``）."""
     try:
         root = kb_search.resolve_kb_root(project_id=project_id)
@@ -148,6 +148,10 @@ def _view(project_id: str) -> str:
     if not loaded:
         # 库在，但入口与事实表都读不出来 ⇒ 不是「空库」，是「读不了」，要说清
         payload["error"] = ERROR_KB_UNREADABLE
+        payload["message"] = locales.t(
+            "knowledge.tool_kb_unreadable",
+            details="; ".join(warnings),
+        )
     return _json(payload)
 
 

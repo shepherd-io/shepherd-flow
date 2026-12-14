@@ -675,6 +675,7 @@ knowledge:
   tool_project_required: "A project id is required (project=...). This tool does not guess the current project, and neither the current directory nor the team knowledge base substitutes for a project knowledge base."
   tool_query_required: "The search action needs a search term; it cannot be empty."
   tool_unknown_action: "Unknown action: {action}. Use view (load PROJECT.md and the fact table) or search (full-text search)."
+  tool_kb_unreadable: "The knowledge base exists, but neither PROJECT.md nor facts.yaml could be read: {details}"
 
 
 # ── Workspace landing zones & scratch lifecycle · workspace/lifecycle.py ────

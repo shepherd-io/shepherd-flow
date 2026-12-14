@@ -221,6 +221,8 @@ def test_unreadable_kb_reports_error_status(bound, kb):
 
     assert result["status"] == "error"
     assert result["error"] == KT.ERROR_KB_UNREADABLE
+    assert result["message"], "错误体必须带可读原因（不能只有机器码）"
+    assert "PROJECT.md" in result["message"] and "facts.yaml" in result["message"]
     assert len(result["warnings"]) == 2
 
 

@@ -667,6 +667,7 @@ knowledge:
   tool_project_required: "必须给项目编号：本工具不猜当前项目，也不拿当前目录或团队知识库顶替项目知识库。"
   tool_query_required: "检索动作必须给检索词，不能为空。"
   tool_unknown_action: "未知动作：{action}。可选「查看」（加载入口文件与事实表）或「检索」（全文检索）。"
+  tool_kb_unreadable: "知识库目录在，但入口文件与事实表都读不出来：{details}"
 
 
 # ── 工作区落点与临时区生命周期 · workspace/lifecycle.py ──────────────────────
