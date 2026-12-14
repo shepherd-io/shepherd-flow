@@ -213,6 +213,75 @@ class Credential:
         }
 
 
+# ── 构造完整凭据（单一构造入口 · #74）────────────────────────────────────
+#
+# 为什么要有这两层（#74）：``api/auth.py``（凭据行）与 ``tools/issue.py``（运行
+# profile）是两条**来源不同**的构造路径，各自 ``Credential(...)`` 手写字段 ⇒ 工具层
+# 漏了 ``owner_uid`` / ``authz_revision``，归属级判不出 legacy 放行（``agent_not_bound``），
+# 同一 agent HTTP 成功、tool 失败。单一构造入口把字段拼装收成一处，两条路径不再漂移。
+
+
+def build_credential(
+    uid: str,
+    *,
+    key_label: str = "",
+    device_label: str = "",
+    authz_epoch: int = 0,
+    verified: bool = True,
+    owner_uid: str = "",
+    authz_revision: int = 0,
+    acting_as: str = grant_policy.ACTING_AS_SELF,
+) -> Credential:
+    """② 构造/补全 :class:`Credential` 的**共享**函数（tool 与 API 都用）。
+
+    调用方负责提供事实（API 从 ``CredentialRecord`` 传 uid/owner_uid/authz_revision；
+    工具层从 :func:`profile_binding_facts` 传），这里只做字段归一（去空白 / int）。
+    **不**在这里查库、不解析 profile 名 —— 那归 ① 层，别把 token 记录路径拉进
+    profile 解析里。
+    """
+    return Credential(
+        uid=str(uid or "").strip(),
+        key_label=str(key_label or ""),
+        device_label=str(device_label or ""),
+        authz_epoch=int(authz_epoch or 0),
+        verified=bool(verified),
+        owner_uid=str(owner_uid or "").strip(),
+        authz_revision=int(authz_revision or 0),
+        acting_as=acting_as,
+    )
+
+
+def profile_binding_facts(profile_id: str | None = None) -> tuple[str, str, int]:
+    """① profile id → ``(uid, owner_uid, authz_revision)``（工具层专用）。
+
+    - ``uid``：走 :func:`shepherd.identity.agent_id`（身份唯一出口；有 ``agent.json``
+      取 16 位 uid，无则存量回落 ``shepherd:<profile>``）。**不**把 profile 名当 uid。
+    - ``owner_uid`` / ``authz_revision``：从 ``identity_ownership.binding_of(uid)``
+      取账本事实；没有可用绑定时如实给空串 / 0（调用方按 fail closed 判定，
+      这里不猜 owner、不回填版本）。
+
+    不解析 profile 名的鉴权也不在这里 —— 归属判定（``_check_ownership``）只认 ledger uid。
+    """
+    from shepherd import identity
+
+    pid = str(profile_id or "").strip() or identity.current_profile()
+    uid = identity.agent_id(pid)
+    binding = ownership.binding_of(uid)
+    if binding is None:
+        return uid, "", 0
+    return (
+        uid,
+        str(binding.owner_uid or "").strip(),
+        int(binding.revision or 0),
+    )
+
+
+def credential_for_profile(profile_id: str | None = None) -> Credential:
+    """profile id → 完整 :class:`Credential`（① → ② 的组合，工具层用）。"""
+    uid, owner_uid, revision = profile_binding_facts(profile_id)
+    return build_credential(uid=uid, owner_uid=owner_uid, authz_revision=revision)
+
+
 @dataclass(frozen=True)
 class Account:
     """账号事实（分级取数的结果）。``source`` 说明从哪张表读到的（可审计）。"""
@@ -1224,6 +1293,9 @@ __all__ = [
     "Check",
     "Credential",
     "Subject",
+    "build_credential",
+    "credential_for_profile",
+    "profile_binding_facts",
     "project_of_story",
     "resolve_account",
     "resolve_owner",

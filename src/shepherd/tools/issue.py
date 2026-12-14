@@ -82,6 +82,24 @@ def _create_caller() -> str:
         return ""
 
 
+def _caller_credential(profile_id: str):
+    """调用方 profile id ⇒ **完整**凭据（uid 走 identity，归属字段取自 ledger · #74）。
+
+    ``_create_caller()`` 返回的是 profile id（审计/日志用），**不是** uid：拿它当
+    ``Credential.uid`` 既查不到归属绑定，也拿不到 ``owner_uid`` / ``authz_revision``
+    ⇒ 工具层写操作在归属级被判 ``agent_not_bound``。这里统一走
+    :func:`shepherd.flow.subjects.credential_for_profile`，与 HTTP 路径同一套构造。
+    身份解析失败（如 agent.json 损坏）⇒ ``None``（调用方 fail closed）。
+    """
+    from ..flow import subjects as flow_subjects
+
+    try:
+        return flow_subjects.credential_for_profile(profile_id)
+    except Exception as exc:  # noqa: BLE001 - 身份不可得 ⇒ 不猜
+        logger.warning("story: caller credential unavailable for %s: %s", profile_id, exc)
+        return None
+
+
 def _create_available_projects() -> list:
     """可用项目清单（名 + id）—— 交给模型**自纠** · Available projects, for correction.
 
@@ -880,15 +898,24 @@ async def assign_handler(
             },
             ensure_ascii=False,
         )
+    credential = _caller_credential(caller)
+    if credential is None or not credential.normalized_uid:
+        return json.dumps(
+            {
+                "error": "caller_unknown",
+                "message": "当前调用者身份解析失败 ⇒ 不猜、不指派",
+            },
+            ensure_ascii=False,
+        )
 
     result = flow_commands.assign_issue(
-        flow_subjects.Credential(uid=caller),
+        credential,
         issue_id=sid,
         assignee_uid=(assignee or "").strip(),
         reason=(reason or "").strip(),
         # 工具层身份由框架给出（不是模型自述）⇒ 账号事实可直接断言，免一次取数
         account=flow_subjects.Account(
-            uid=caller, kind="agent", status="active", source="tool"
+            uid=credential.normalized_uid, kind="agent", status="active", source="tool"
         ),
     )
     if not result.ok:
@@ -957,9 +984,18 @@ async def update_handler(
             },
             ensure_ascii=False,
         )
+    credential = _caller_credential(caller)
+    if credential is None or not credential.normalized_uid:
+        return json.dumps(
+            {
+                "error": "caller_unknown",
+                "message": "当前调用者身份解析失败 ⇒ 不猜、不改",
+            },
+            ensure_ascii=False,
+        )
 
     result = flow_commands.update_issue(
-        flow_subjects.Credential(uid=caller),
+        credential,
         issue_id=sid,
         title=title,
         content=content,
@@ -968,7 +1004,7 @@ async def update_handler(
         expected_revision=expected_revision,
         # 工具层身份由框架给出（不是模型自述）⇒ 账号事实可直接断言，免一次取数
         account=flow_subjects.Account(
-            uid=caller, kind="agent", status="active", source="tool"
+            uid=credential.normalized_uid, kind="agent", status="active", source="tool"
         ),
     )
     if not result.ok:

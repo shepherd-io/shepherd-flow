@@ -292,6 +292,12 @@ class TestCreateTypeParam:
 
 
 class TestUpdateAction:
+    @pytest.fixture(autouse=True)
+    def _isolated_identity(self, tmp_path, monkeypatch):
+        """别读到真实 ``$SHEPHERD_HOME``：临时 profile 目录 + 空身份账本。"""
+        monkeypatch.setenv("SHEPHERD_PROFILES_DIR", str(tmp_path / "profiles"))
+        monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "identity.db"))
+
     def test_schema_declares_expected_revision(self):
         props = STORY_TOOL_DEF["input_schema"]["properties"]
         assert props["expected_revision"]["type"] == "integer"
@@ -330,7 +336,8 @@ class TestUpdateAction:
         assert captured["type"] == "bug"
         assert captured["reason"] == "其实写错了"
         assert captured["expected_revision"] == 3
-        assert captured["credential"].uid == "agent-x"
+        # profile id 不是 uid：无 agent.json ⇒ identity.agent_id 的存量回落口径（#74）
+        assert captured["credential"].uid == "shepherd:agent-x"
 
     @pytest.mark.asyncio
     async def test_update_without_fields_passes_none(self, monkeypatch):

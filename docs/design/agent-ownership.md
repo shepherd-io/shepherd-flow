@@ -365,6 +365,22 @@ authenticated → account_active → ownership → grant → project_authorized 
 `api/app.py::_command_error`（**不在这里登记就会落进 `unmapped_command_code`→500**），
 `flow/commands.py::_HTTP_STATUS` 与接口层同口径（CLI 也读它）。
 
+### 凭据构造：单一入口（#74）
+
+构造 `subjects.Credential` 的字段拼装收在 `flow/subjects.py` 一处，避免 HTTP 与
+工具层两条路径漂移：
+
+- `build_credential(uid, *, owner_uid, authz_revision, ...)` —— 共享构造/补全函数；
+  API（`api/auth.py::resolve_credential` 从 `CredentialRecord` 传 uid / owner_uid /
+  authz_revision）与工具层都走它。token 记录路径**不**解析 profile。
+- `profile_binding_facts(profile_id)` / `credential_for_profile(profile_id)` —— 工具层
+  专用：`uid` 通过 `identity.agent_id(profile)` 解析，`owner_uid` / `authz_revision`
+  取自 `identity_ownership.binding_of(uid)`；无绑定 ⇒ 空 / 0（调用方按 fail closed
+  判 `agent_not_bound`）。`_create_caller()` 的 profile 名只作审计字符串，不再当 uid。
+- 工具层 `issue` 的 `assign` / `update` 因此与 HTTP 同一条构造口径：同一 agent
+  在两边得到等价的 `Credential`（active 绑定通过；legacy 无绑定但有 `owner_uid`、
+  `authz_revision=0` 仍放行；无绑定且无 `owner_uid` 仍 `agent_not_bound`）。
+
 ### 第四级 · 授权（grant，#51 P5a）
 
 判的是「这次动作要的作用域，这个智能体有没有」—— 授权是**天花板**，不是 ACL 的替代

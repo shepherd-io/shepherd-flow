@@ -2856,7 +2856,7 @@ def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
     丢了这个值，``owner`` 模式会在命令层静默降级成 ``self`` 模式（查错一组授权、
     算错一个人的角色）—— 方向恰好是提权。
     """
-    return flow_subjects.Credential(
+    return flow_subjects.build_credential(
         uid=who.uid,
         key_label=who.key_label,
         device_label=who.device_label,
