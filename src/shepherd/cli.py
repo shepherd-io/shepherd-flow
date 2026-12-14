@@ -359,27 +359,66 @@ def _parse_args():
     )
 
     # 成员与首个 owner —— 授权初始化的人用入口（此前只有库函数，新部署无法自举）
-    member_p = project_sub.add_parser("member", help="Project members — list / add / remove")
+    member_p = project_sub.add_parser(
+        "member", help="Project members — list / add / remove / propose / approve"
+    )
     member_sub = member_p.add_subparsers(dest="member_action")
     m_list = member_sub.add_parser("list", help="List active members")
     m_list.add_argument("name", help="项目名或 id · Project name or id")
-    m_add = member_sub.add_parser("add", help="Grant a role to a member")
+    m_add = member_sub.add_parser(
+        "add", help="Grant a role to a member (owner needs propose + approve)"
+    )
     m_add.add_argument("name", help="项目名或 id")
     m_add.add_argument("--uid", required=True, help="成员的内核 uid")
     m_add.add_argument("--role", default="developer",
-                       choices=["reporter", "developer", "maintainer"], help="角色")
+                       choices=["reporter", "developer", "maintainer"],
+                       help="角色（owner 不能直接 add：请用 member propose + approve）")
     m_add.add_argument("--by", default="", help="授予者 uid（默认：项目唯一的 owner）")
     m_rm = member_sub.add_parser("remove", help="Revoke a membership")
     m_rm.add_argument("name", help="项目名或 id")
     m_rm.add_argument("--uid", required=True, help="成员的内核 uid")
     m_rm.add_argument("--by", default="", help="操作者 uid（默认：项目唯一的 owner）")
+    m_propose = member_sub.add_parser(
+        "propose", help="Propose a grant (owner still requires human approve)"
+    )
+    m_propose.add_argument("name", help="项目名或 id")
+    m_propose.add_argument("--uid", required=True, help="成员的内核 uid")
+    m_propose.add_argument(
+        "--role", default="developer",
+        choices=["reporter", "developer", "maintainer", "owner"], help="角色",
+    )
+    m_propose.add_argument("--by", default="", help="提议者 uid（默认：项目唯一的 owner）")
+    m_propose.add_argument("--reason", default="", help="提议原因 · Reason")
+    m_approve = member_sub.add_parser(
+        "approve", help="Approve a pending grant (human approver required)"
+    )
+    m_approve.add_argument("grant_id", help="pending grant id（propose 输出）")
+    m_approve.add_argument(
+        "--by", required=True, help="批准人 uid（必须是身份账本中的 active human）"
+    )
 
-    owner_p = project_sub.add_parser("owner", help="First owner bootstrap — init")
+    owner_p = project_sub.add_parser("owner", help="First owner bootstrap — init / repair")
     owner_sub = owner_p.add_subparsers(dest="owner_action")
     o_init = owner_sub.add_parser("init", help="Set the first owner (empty project only)")
     o_init.add_argument("name", help="项目名或 id")
     o_init.add_argument("--uid", required=True, help="首任 owner 的内核 uid")
     o_init.add_argument("--by", default="", help="操作者标识（审计用，默认 cli:<OS user>）")
+    o_repair = owner_sub.add_parser(
+        "repair", help="Replace a stale/unrecognizable owner (e.g. cli:<OS user>)"
+    )
+    o_repair.add_argument("name", help="项目名或 id")
+    o_repair.add_argument(
+        "--from", dest="from_uid", required=True,
+        help="当前不可认证的 active owner uid（cli:* / 非 active 账号）",
+    )
+    o_repair.add_argument(
+        "--to", dest="to_uid", required=True,
+        help="新 owner uid（身份账本中的 active 账号）",
+    )
+    o_repair.add_argument(
+        "--by", required=True,
+        help="操作人 uid（身份账本中的 active human）",
+    )
 
     # 邮箱预置 · Email invitations（#18 MVP）—— 人用入口：导入 / 列 / 撤销 / 补偿
     # 设计：docs/design/email-invitations.md。**不发邮件**：CLI 拿到 CSV 就落 pending 邀请，
@@ -1283,18 +1322,61 @@ def _handle_project(args) -> int:
     if action in ("member", "owner"):
         from .flow import authz as authz_mod
 
+        member_action = getattr(args, "member_action", None)
+        # ``member approve`` 只需要 grant_id + --by（grant_id 全局唯一，不需要项目名）
+        if action == "member" and member_action == "approve":
+            by = (args.by or "").strip()
+            if not by:
+                print("Error: member approve 需要 --by <人类 uid>", file=sys.stderr)
+                return 2
+            try:
+                authz_mod.approve_grant(args.grant_id.strip(), approved_by=by)
+            except authz_mod.AuthzError as exc:
+                print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+                return 1
+            print(f"ok approved grant_id={args.grant_id.strip()} by={by}")
+            return 0
+
         project = project_mod.get_project_opt(args.name)
         if project is None:
             print(f"Error: project not found: {args.name}", file=sys.stderr)
             return 1
 
         def _sole_owner() -> str:
-            owners = [m["uid"] for m in authz_mod.list_members(project.id) if m["role"] == "owner"]
+            # ``cli:<OS user>`` 不是可认证主体：不能当默认操作人，更不能当人类审批人
+            owners = [
+                m["uid"]
+                for m in authz_mod.list_members(project.id)
+                if m["role"] == "owner" and not str(m["uid"]).startswith("cli:")
+            ]
             return owners[0] if len(owners) == 1 else ""
 
         if action == "owner":
-            if getattr(args, "owner_action", None) != "init":
-                print("Error: missing owner action (init)", file=sys.stderr)
+            owner_action = getattr(args, "owner_action", None)
+            if owner_action == "repair":
+                stale = (args.from_uid or "").strip()
+                target = (args.to_uid or "").strip()
+                by = (args.by or "").strip()
+                if not stale or not target or not by:
+                    print(
+                        "Error: owner repair 需要显式 --from / --to / --by",
+                        file=sys.stderr,
+                    )
+                    return 2
+                try:
+                    authz_mod.repair_owner(
+                        project.id, stale, target, repaired_by=by
+                    )
+                except authz_mod.AuthzError as exc:
+                    print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+                    return 1
+                print(
+                    f"ok repaired owner from={stale} to={target}"
+                    f" project={project.id} by={by}"
+                )
+                return 0
+            if owner_action != "init":
+                print("Error: missing owner action (init|repair)", file=sys.stderr)
                 return 2
             by = (args.by or "").strip() or _operator_identity()
             try:
@@ -1305,7 +1387,6 @@ def _handle_project(args) -> int:
             print(f"ok owner={args.uid.strip()} project={project.id} by={by}")
             return 0
 
-        member_action = getattr(args, "member_action", None)
         if member_action == "list":
             members = authz_mod.list_members(project.id)
             if not members:
@@ -1318,7 +1399,7 @@ def _handle_project(args) -> int:
         by = (args.by or "").strip() or _sole_owner()
         if not by:
             print(
-                "Error: 需要 --by（授予者），或项目里恰好只有一个 owner 时自动取它",
+                "Error: 需要 --by（授予者），或项目里恰好只有一个可认证 owner 时自动取它",
                 file=sys.stderr,
             )
             return 2
@@ -1331,8 +1412,29 @@ def _handle_project(args) -> int:
                     print(f"Error: {args.uid.strip()} 不是该项目有效成员", file=sys.stderr)
                     return 1
                 print(f"ok revoked {args.uid.strip()} project={project.id}")
+            elif member_action == "propose":
+                if str(by).startswith("cli:"):
+                    print(
+                        "Error: 提议者不能是 cli: 身份；请用 --by <可认证成员 uid>",
+                        file=sys.stderr,
+                    )
+                    return 2
+                grant_id = authz_mod.propose_grant(
+                    project.id,
+                    args.uid.strip(),
+                    args.role,
+                    proposed_by=by,
+                    reason=getattr(args, "reason", "") or "",
+                )
+                print(
+                    f"ok proposed grant_id={grant_id} uid={args.uid.strip()}"
+                    f" role={args.role} project={project.id} by={by}"
+                )
             else:
-                print("Error: missing member action (list|add|remove)", file=sys.stderr)
+                print(
+                    "Error: missing member action (list|add|remove|propose|approve)",
+                    file=sys.stderr,
+                )
                 return 2
         except authz_mod.AuthzError as exc:
             print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
