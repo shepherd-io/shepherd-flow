@@ -347,7 +347,29 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         ("int", "null"), min=0, writable_by="human",
         note="core/llm.py 构造期读（null ⇒ 请求里不出现思考参数）",
     ),
-    "model.fallback": _S("list", writable_by="human", note="core/llm.py 构造期读（模型回退链）"),
+    "model.max_retries": _S(
+        "int", min=0, writable_by="human",
+        note="core/llm.py 构造期读（额外重试次数；0 = 完全不重试，行为与改动前一致）",
+    ),
+    "model.retry_base_delay": _S(
+        "float", min=0, writable_by="human",
+        note="core/llm.py 构造期读（指数退避基数秒）",
+    ),
+    "model.retry_max_delay": _S(
+        "float", min=0, writable_by="human",
+        note="core/llm.py 构造期读（指数退避上限秒）",
+    ),
+    "model.timeout": _S(
+        "float", min=0.1, writable_by="human",
+        note="core/llm.py 构造期读（单次 HTTP 请求超时秒数）",
+    ),
+    "model.fallback": _S(
+        "list", writable_by="human",
+        note=(
+            "reserved，未消费：0.1.4 只做错误分类 + 有界重试，core/llm.py 不做 "
+            "provider fallback（80b 另行设计）；仅 providers/model_catalog.py 当作候选来源读取"
+        ),
+    ),
 
     # ── 运行时默认值 · Runtime defaults（普通调参 ⇒ agent）──
     "runtime.max_turns": _S(

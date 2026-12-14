@@ -52,6 +52,7 @@
 35. [runbooks/upgrade.md](runbooks/upgrade.md) — 装过之后怎么更新：内核 / 牧笛 / 扩展壳 / 适配器四块分开升，含验收与回滚
 36. [runbooks/git-hooks.md](runbooks/git-hooks.md) — 把红线检查挂成 pre-push：装一次，之后漏跑不再可能
 37. [postmortem/](postmortem/) — 事故复盘与防复发
+38. [design/llm-upstream-retry.md](design/llm-upstream-retry.md) — 模型上游错误分类与有界重试（不做 fallback）
 
 ## 对外接口与状态完整性
 
@@ -124,6 +125,7 @@
 | [design/tool-system.md](design/tool-system.md) | `src/shepherd/tools/`、`src/shepherd/core/loop.py` |
 | [design/core-loop.md](design/core-loop.md) | `src/shepherd/core/`、`src/shepherd/context/comparator.py`、`checker.py` |
 | [design/llm-output-budget.md](design/llm-output-budget.md) | `src/shepherd/core/llm.py`、`src/shepherd/core/loop.py`、`src/shepherd/providers/adapters.py`、`src/shepherd/config_loader.py` |
+| [design/llm-upstream-retry.md](design/llm-upstream-retry.md) | `src/shepherd/core/llm.py`、`src/shepherd/config_loader.py`、`src/shepherd/config_schema.py` |
 | [design/coding-flow.md](design/coding-flow.md) | `src/shepherd/skills/coding-flow/`、`coding-philosophy/`、`code-review-flow/`、`src/shepherd/gateway/flow_enforcer.py` |
 | [design/i18n.md](design/i18n.md) | `src/shepherd/locales.py`、`locales/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/`、`src/shepherd/tools/session_search.py` |
