@@ -218,6 +218,9 @@ TOOL_ICONS: dict[str, str] = {
     # 跨实例只读会话检索（session_search）：🔎 与 search_files 的 🔍 区分
     # —— 一个搜文件内容、一个搜历史会话。
     "session_search": "🔎",
+    # 工作区落点与临时区生命周期（workspace 工具）：🗂️ = 三类落点分格存放。
+    # 与 story_archive 共图（归档/落点同属「收起来」），工具名仍可判别。
+    "workspace": "🗂️",
     # 牧笛收尾**声明**（投递归属）：声明 = 交出去的那条终结答复 ⇒ 终点旗。
     "declare_closure": "🏁",
 }

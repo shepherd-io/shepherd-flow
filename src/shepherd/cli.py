@@ -611,6 +611,78 @@ def _parse_args():
         help="语言：zh（默认）或 en（英文镜像缺失时回落中文）",
     )
 
+    # workspace — 工作区落点与临时区生命周期（人 / 运维入口）
+    # 与工具 ``workspace`` 同一套库（workspace/lifecycle.py），只是按「区」分组。
+    ws_parser = subparsers.add_parser(
+        "workspace",
+        help="工作区落点与临时区生命周期 · Workspace landing zones / scratch lifecycle",
+    )
+    ws_parser.add_argument(
+        "--base", dest="workspace_base", default=None,
+        help="工作区根覆盖（默认 SHEPHERD_WORKSPACE / workspace.mode 解析）· Workspace root",
+    )
+    ws_sub = ws_parser.add_subparsers(dest="workspace_action")
+
+    ws_scratch = ws_sub.add_parser("scratch", help="临时区 · Scratch area")
+    scratch_sub = ws_scratch.add_subparsers(dest="scratch_action")
+
+    sc_check = scratch_sub.add_parser(
+        "check", help="检查未处置文件（非零退出 = 有未处置）· Check for unsettled files"
+    )
+    sc_check.add_argument("--task-id", default="", help="任务 id · Task id")
+    sc_check.add_argument("--story-id", default="", help="需求单 id · Story id")
+    sc_check.add_argument("--agent", default="", help="profile（缺省 SHEPHERD_PROFILE）· Agent")
+    sc_check.add_argument("--json", action="store_true", help="输出 JSON · Print JSON")
+
+    sc_sweep = scratch_sub.add_parser(
+        "sweep", help="按 TTL 清扫（默认只报告，--apply 才动手）· Sweep (dry-run by default)"
+    )
+    sc_sweep.add_argument("--apply", action="store_true", help="真的执行 · Apply the sweep")
+    sc_sweep.add_argument("--json", action="store_true", help="输出 JSON · Print JSON")
+
+    ws_knowledge = ws_sub.add_parser("knowledge", help="知识库 · Knowledge base")
+    knowledge_sub = ws_knowledge.add_subparsers(dest="knowledge_action")
+
+    kb_promote = knowledge_sub.add_parser(
+        "promote", help="把 scratch / handoff 文件**移动**进知识库 · Promote (move) into the KB"
+    )
+    kb_promote.add_argument("source", help="源文件（相对工作区根）· Source path")
+    kb_promote.add_argument(
+        "--to", default="", help="知识库内目标目录（缺省 inbox）· Target dir inside the KB"
+    )
+    kb_promote.add_argument(
+        "--project", default="", help="项目 id（进 projects/<id>/knowledge）· Project id"
+    )
+    kb_promote.add_argument("--task-id", default="", help="记进账本的任务 id · Task id")
+    kb_promote.add_argument("--agent", default="", help="记进账本的调用者 · Agent")
+
+    kb_discard = knowledge_sub.add_parser(
+        "discard", help="把 scratch 文件丢进隔离区（不是删除）· Discard into quarantine"
+    )
+    kb_discard.add_argument("source", help="源文件（相对工作区根）· Source path")
+    kb_discard.add_argument("--reason", default="", help="理由 · Reason")
+    kb_discard.add_argument("--agent", default="", help="记进账本的调用者 · Agent")
+
+    kb_defer = knowledge_sub.add_parser(
+        "defer", help="延后处置（必须给到期时间与理由）· Defer with expiry + reason"
+    )
+    kb_defer.add_argument("source", help="源文件（相对工作区根）· Source path")
+    kb_defer.add_argument(
+        "--expires-at", required=True, help="到期时间（ISO）· Expiry (ISO)"
+    )
+    kb_defer.add_argument("--reason", required=True, help="理由 · Reason")
+    kb_defer.add_argument("--agent", default="", help="记进账本的调用者 · Agent")
+
+    kb_dupes = knowledge_sub.add_parser(
+        "duplicates", help="找知识库已有的副本 · Find duplicates of KB files"
+    )
+    kb_dupes.add_argument(
+        "--clean", action="store_true", help="把副本移进隔离区 · Quarantine the copies"
+    )
+    kb_dupes.add_argument(
+        "--project", default="", help="项目 id（对比项目知识库）· Project id"
+    )
+
     return p.parse_args()
 
 
@@ -2094,6 +2166,141 @@ def _handle_soul(args) -> int:
     return 2
 
 
+def _handle_workspace(args) -> int:
+    """workspace 子命令 —— 落点与临时区生命周期的运维入口（人用）.
+
+    Exit codes · 退出码:
+      0 成功（``scratch check`` 时 = 没有未处置文件）
+      1 有未处置文件 / 前置条件不满足（目标不存在、知识库缺库 …）
+      2 参数非法（未给二级动作）
+
+    ⚠️ 与工具 ``workspace`` 共用 ``workspace/lifecycle.py``：CLI 不是绕行口，
+    账本、TTL、移动语义完全一致。
+    """
+    from .workspace import layout, lifecycle
+
+    base = getattr(args, "workspace_base", None)
+    area = (getattr(args, "workspace_action", None) or "").strip()
+    agent = (getattr(args, "agent", "") or os.environ.get("SHEPHERD_PROFILE", "")).strip()
+
+    if area == "scratch":
+        action = (getattr(args, "scratch_action", None) or "").strip()
+        if action == "check":
+            report = lifecycle.check(
+                task_id=getattr(args, "task_id", ""),
+                story_id=getattr(args, "story_id", ""),
+                agent=agent,
+                base=base,
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+            else:
+                print(f"工作区 · workspace root: {report['root']}")
+                print(f"检查范围 · owners: {', '.join(report['owners']) or '(none)'}")
+                for row in report["entries"]:
+                    extra = ""
+                    if row.get("state") == lifecycle.STATE_DEFERRED:
+                        extra = f"  (到期 {row.get('expires_at', '?')}：{row.get('reason', '')})"
+                    print(f"  [{row['state']}] {row['path']}{extra}")
+                if report["ok"]:
+                    print("✅ 临时区已处置干净 · scratch is settled")
+                else:
+                    print(
+                        f"⛔ 还有 {len(report['unhandled'])} 个文件未处置 · "
+                        f"{len(report['unhandled'])} file(s) unsettled"
+                    )
+            return 0 if report["ok"] else 1
+        if action == "sweep":
+            report = lifecycle.sweep(apply=bool(getattr(args, "apply", False)), base=base).as_dict()
+            if getattr(args, "json", False):
+                print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+                return 0
+            mode = "已执行 · applied" if report["applied"] else "预演 · dry-run（--apply 才会动手）"
+            print(f"清扫模式 · mode: {mode}")
+            for row in report["quarantined"]:
+                print(f"  → 隔离 · quarantine: {row.get('src', '')}  ({row.get('reason', '')})")
+            for row in report["purged"]:
+                print(f"  ✕ 删除 · purged: {row.get('path', '')}")
+            for row in report["kept_deferred"]:
+                print(f"  ⏳ 保留 · kept (deferred): {row.get('path', '')}  到期 {row.get('expires_at', '?')}")
+            if not (report["quarantined"] or report["purged"]):
+                print("✅ 没有过期文件 · nothing expired")
+            return 0
+        print("Error: 缺少二级动作（check | sweep）· missing scratch action", file=sys.stderr)
+        return 2
+
+    if area == "knowledge":
+        action = (getattr(args, "knowledge_action", None) or "").strip()
+        try:
+            if action == "promote":
+                result = lifecycle.promote(
+                    args.source,
+                    to=getattr(args, "to", ""),
+                    project_id=getattr(args, "project", ""),
+                    task_id=getattr(args, "task_id", ""),
+                    agent=getattr(args, "agent", "") or agent,
+                    base=base,
+                )
+                if result["duplicate"]:
+                    print(
+                        f"♻️ 知识库已有同内容文件，重复副本已清理 · duplicate removed: "
+                        f"{result['src']}（保留 {result['dst']}）"
+                    )
+                else:
+                    print(
+                        f"✅ 已提升 · promoted: {result['src']} → {result['dst']}"
+                        f"  sha256={result['sha256'][:12]}"
+                    )
+                return 0
+            if action == "discard":
+                result = lifecycle.discard(
+                    args.source,
+                    reason=getattr(args, "reason", ""),
+                    agent=getattr(args, "agent", "") or agent,
+                    base=base,
+                )
+                print(f"🗑️ 已进隔离区 · discarded: {result['src']} → {result['dst']}")
+                return 0
+            if action == "defer":
+                result = lifecycle.defer(
+                    args.source,
+                    expires_at=args.expires_at,
+                    reason=args.reason,
+                    agent=getattr(args, "agent", "") or agent,
+                    base=base,
+                )
+                print(
+                    f"⏳ 已延后 · deferred: {result['path']} 到期 {result['expires_at']}"
+                    f"（{result['reason']}）"
+                )
+                return 0
+            if action == "duplicates":
+                report = lifecycle.duplicates(
+                    clean=bool(getattr(args, "clean", False)),
+                    project_id=getattr(args, "project", ""),
+                    base=base,
+                )
+                print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+                if report["needs_review"]:
+                    print(
+                        "⚠️ 疑似改过的副本需人工复核（已进隔离区，未删除）· "
+                        f"edited copies need review: {', '.join(report['needs_review'])}"
+                    )
+                return 0
+        except (layout.WorkspaceError, lifecycle.LifecycleError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(
+            "Error: 缺少二级动作（promote | discard | defer | duplicates）· "
+            "missing knowledge action",
+            file=sys.stderr,
+        )
+        return 2
+
+    print("Error: 缺少工作区动作（scratch | knowledge）· missing workspace action", file=sys.stderr)
+    return 2
+
+
 def _handle_subcommand(args) -> int | None:
     """Handle subcommands that don't need the agent event loop.
 
@@ -2119,6 +2326,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_ownership(args)
     if args.command == "soul":
         return _handle_soul(args)
+    if args.command == "workspace":
+        return _handle_workspace(args)
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli

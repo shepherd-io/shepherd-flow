@@ -155,6 +155,7 @@ tool:
     declare_closure: "声明收尾"
     remember: "记住"
     session_search: "查会话"
+    workspace: "工作区"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
     story_delete: "需求"
     story_archive: "归档需求"
@@ -660,6 +661,24 @@ knowledge:
   project_md_too_large: "项目入口文件已超过硬上限（估算 {tokens} 词元 > {limit}），拒绝加载。请把长内容移到决策 / 踩坑 / 结论三个分区，入口只留指针。"
   # 没有整理者时的每日告警：只进不出是**可见的失败**，不是兜底的理由。
   no_curator_notice: "该项目还没有指定知识库整理者：候选知识只进不出，已积压 {pending} 条。请指派整理者，或在配置里指定整理者智能体。"
+
+
+# ── 工作区落点与临时区生命周期 · workspace/lifecycle.py ──────────────────────
+# 持久文档进 knowledge/inbox；scratch / handoff 是临时的，任务完成前必须逐项处置
+# （提升 / 丢弃 / 延后）。knowledge/ 永不自动清理。
+workspace:
+  write_ok: "✅ 已写入{kind}区：{path}"
+  promote_ok: "✅ 已提升进知识库（源文件已移走）：{src} → {dst}"
+  promote_duplicate: "♻️ 知识库已有同一份文件，重复副本已清理（源文件已删除）：{src}（保留 {dst}）"
+  discard_ok: "🗑️ 已丢进隔离区：{src} → {dst}（理由：{reason}）"
+  defer_ok: "⏳ 已延后：{path}，到期 {expires_at}（理由：{reason}）"
+  unknown_action: "未知动作：{action}"
+  content_required: "写入动作必须给正文"
+  kind_required: "非文档类文件必须显式给落点类别：{path}"
+  unknown_kind: "落点类别只能是知识区 / 临时区 / 交接区，收到 {kind}"
+  scratch_gate_blocked: "⛔ 临时区还没有处置干净：{root} 下还有 {count} 个文件需要处置：{paths}"
+  scratch_gate_more: "……另有 {count} 个未列出。"
+  scratch_gate_hint: "逐项处置：用工作区工具提升进知识库、丢进隔离区，或延后并给出到期时间与理由。"
 
 
 # ── 自我防护 · SelfGuard（security/self_guard.py · v4.0 code-exec 只读证明）─────

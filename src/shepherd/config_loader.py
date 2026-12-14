@@ -107,6 +107,15 @@ DEFAULT_CONFIG: dict = {
     #    （历史实例的绝对路径不进开源仓库；需要时由 shared/profile 提供）
     "workspace": {
         "mode": "team",
+        # ── 临时区生命周期 · Scratch lifecycle（docs/design/workspace-scratch-lifecycle.md）
+        # scratch 里的东西默认 24 小时过期 ⇒ 先进隔离区（不直接删）；隔离再 7 天才删。
+        # handoff 是「交给下一个智能体」的产物，给 7 天。知识库（knowledge/）永不自动清理。
+        "scratch_ttl_hours": 24,
+        "handoff_ttl_days": 7,
+        "quarantine_ttl_days": 7,
+        # 完成闸门：临时区有未处置文件时拒绝静默完成（story_flow complete / 看板完成）。
+        # 关掉 = 接受「模型可能忘记整理」这个风险（默认开）。
+        "scratch_gate": True,
     },
     # ── 运行时默认值 ──
     "runtime": {

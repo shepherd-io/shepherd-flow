@@ -136,6 +136,7 @@
 | [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/`、`src/shepherd/kanban/` |
 | [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`src/shepherd/config_schema.py`、`config_consumers.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py`、`src/shepherd/providers/model_catalog.py` |
 | [design/configuration-facts.md](design/configuration-facts.md) | `src/shepherd/config_consumers.py`、`scripts/gen-config-table.py`（生成物：键 / 类型 / 默认值 / 消费者 / 生效时机） |
+| [design/workspace-scratch-lifecycle.md](design/workspace-scratch-lifecycle.md) | `src/shepherd/workspace/`、`src/shepherd/tools/issue_flow.py`、`src/shepherd/kanban/tools.py`、`src/shepherd/kanban/worker.py`、`src/shepherd/core/loop.py`、`src/shepherd/cli.py` |
 | [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/providers/`、`src/shepherd/_lazy.py`（包级惰性再导出：`adapters` 的 httpx 依赖不得拖着轻消费者一起进内存） |
 | [design/ack-and-status.md](design/ack-and-status.md) | `src/shepherd/gateway/adapter_base.py`、`feishu_adapter.py`、`core.py`、`run_feishu.py`、`status.py` |
 | [security/self-guard.md](security/self-guard.md) | `src/shepherd/security/`、`src/shepherd/approval/` |
@@ -174,6 +175,7 @@
 | [design/kb-rollout-canary.md](design/kb-rollout-canary.md) | `src/shepherd/rollout.py`、`src/shepherd/config_loader.py`（四个开关默认值）、`src/shepherd/gateway/core.py`（项目域开关）、`src/shepherd/gateway/group_context.py`（同步指标落点） |
 | [vertical.md](vertical.md) | `src/shepherd/vertical.py` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/_feishu_bridge.py` |
+| [design/workspace-scratch-lifecycle.md](design/workspace-scratch-lifecycle.md) | `src/shepherd/workspace/`（layout / lifecycle / gate / tool） |
 | 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/registry.py` |
 | 无（原因：来源追踪（return-to-origin）是网关附属能力，暂无独立文档） | `src/shepherd/origin.py` |
 

@@ -166,6 +166,7 @@ tool:
     declare_closure: "declare_closure"
     remember: "remember"
     session_search: "session search"
+    workspace: "workspace"
   label_plain:                           # icon-free labels (approval tools) · 无图标 label（审批工具用）
     story_delete: "delete"
     story_archive: "archive"
@@ -667,6 +668,25 @@ knowledge:
   # Daily warning when no curator is assigned: only-in-never-out is a VISIBLE failure,
   # not a reason to fall back to some default agent.
   no_curator_notice: "This project has no knowledge-base curator assigned, so candidate knowledge is piling up in the inbox ({pending} pending). Assign a curator, or set the curator agent in the config."
+
+
+# ── Workspace landing zones & scratch lifecycle · workspace/lifecycle.py ────
+# Durable docs go to knowledge/inbox; scratch and handoff are ephemeral and must be
+# settled (promote / discard / defer) before a task completes. knowledge/ is never
+# auto-cleaned.
+workspace:
+  write_ok: "✅ Written to the {kind} area: {path}"
+  promote_ok: "✅ Promoted into the knowledge base (source moved away): {src} → {dst}"
+  promote_duplicate: "♻️ The knowledge base already holds this exact file; the duplicate was removed: {src} (kept {dst})"
+  discard_ok: "🗑️ Discarded into quarantine: {src} → {dst} (reason: {reason})"
+  defer_ok: "⏳ Deferred: {path} until {expires_at} (reason: {reason})"
+  unknown_action: "unknown action: {action}"
+  content_required: "the write action requires content"
+  kind_required: "non-Markdown files need an explicit landing kind (knowledge / scratch / handoff): {path}"
+  unknown_kind: "landing kind must be knowledge / scratch / handoff, got {kind}"
+  scratch_gate_blocked: "⛔ Scratch is not settled: {count} file(s) under {root} still need a disposition: {paths}"
+  scratch_gate_more: "…and {count} more not listed."
+  scratch_gate_hint: "Settle each file with the workspace tool: promote it into the knowledge base, discard it into quarantine, or defer it with an expiry time and a reason."
 
 
 # ── SelfGuard (security/self_guard.py · v4.0 code-exec read-only proof) ──────
