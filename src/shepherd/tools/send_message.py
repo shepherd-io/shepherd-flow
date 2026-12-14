@@ -32,8 +32,6 @@ from shepherd import flute_target
 from shepherd._feishu_bridge import bridge_to_feishu
 from shepherd.origin import get_origin
 
-FLUTE_ENDPOINT = "http://localhost:8765/api/v1"
-
 # ── 飞书出站统一出口（网关注入）· Injected Feishu egress sink ──────────────
 # 注入方 = 网关零层接线（``gateway/run_feishu.py``）—— 那里才有适配器、
 # 投递引擎与出站身份寄存器。工具自己**不造**第二条出站路径（否则必漏）。
@@ -1042,11 +1040,15 @@ async def _send_flute(target: str, message: str, flute_type: str, story_id: str)
             '改用 flute_type="chat"，或由发起方用 task/request 开一轮。',
         )
 
+    # 出站端点解析**只有一处**（``identity.flute_api_base``：#60 之前这里是模块顶层
+    # 写死的 ``FLUTE_ENDPOINT``，任何「牧笛不在本机」的部署出站都打回 localhost）。
+    # 🔴 必须**现读**（不是在导入期固化），否则运行时改配置 / 测试 monkeypatch 失效。
+    flute_base = _identity.flute_api_base()
     if target.startswith("dm:") or target in ("general", "bug-reports", "task-queue"):
-        url = f"{FLUTE_ENDPOINT}/channels/{target}/messages"
+        url = f"{flute_base}/channels/{target}/messages"
         body = {"sender": agent_id, "content": message, "msg_type": effective_type}
     else:
-        url = f"{FLUTE_ENDPOINT}/messages/to"
+        url = f"{flute_base}/messages/to"
         body = {"from": agent_id, "to": target, "content": message, "type": effective_type}
 
     if story_id:

@@ -14,8 +14,6 @@ import urllib.error
 import urllib.parse
 from typing import Any
 
-FLUTE_ENDPOINT = "http://localhost:8765/api/v1"
-
 
 async def _handler(name: str = "") -> str:
     """列出牧笛 Agent 目录 · List Flute agent directory.
@@ -26,7 +24,11 @@ async def _handler(name: str = "") -> str:
     Returns:
         JSON: [{agent_id, display_name, framework, online}, ...]
     """
-    url = f"{FLUTE_ENDPOINT}/agents"
+    # 出站端点解析**只有一处**（``identity.flute_api_base``）：env → profile 配置 →
+    # 默认值，且统一归一成 ``…/api/v1``。🔴 现读（导入期固化会让配置改动失效）。
+    from shepherd import identity
+
+    url = f"{identity.flute_api_base()}/agents"
     if name:
         quoted = urllib.parse.quote(name)
         url += f"?name={quoted}"
