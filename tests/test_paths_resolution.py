@@ -3,6 +3,9 @@
 半迁移是**静默**的 —— 只要有一个库自己拼 `~/.shepherd/...`，改了 `SHEPHERD_HOME`
 之后进程照跑、数据却分了家，没有任何一处会报错（只是"数据看起来不见了"）。
 设计依据：`docs/design/configuration.md` §三「路径解析」。
+
+第二节钉**工作区布局模式**（`workspace.mode`）：默认 `team` = 单团队根，
+`solo` = 按 profile 分目录；`SHEPHERD_WORKSPACE` 仍然最高优先。
 """
 
 from __future__ import annotations
@@ -11,6 +14,8 @@ import os
 import subprocess
 import sys
 import tempfile
+
+import pytest
 
 from shepherd import paths
 
@@ -79,3 +84,76 @@ def test_test_session_home_is_isolated_from_the_developer_home():
         "~/.shepherd/data/audit.db",
     ):
         assert os.path.expanduser(hardcoded).startswith(temp_home), hardcoded
+
+
+# ── 工作区布局模式 · Workspace layout mode（`workspace.mode`）─────────────
+#
+# 单团队模式（默认）：所有智能体共用**同一个**团队根 —— 团队知识库因此天然共享，
+# 不需要跨 profile 拷文件。`solo` 保留单人安装的历史布局。
+
+
+@pytest.fixture
+def team_home(monkeypatch, tmp_path):
+    """干净实例：`SHEPHERD_HOME` 指向空目录，工作区走配置解析（无 env 覆盖）。"""
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+    monkeypatch.delenv("SHEPHERD_WORKSPACE", raising=False)
+    monkeypatch.delenv("SHEPHERD_PROFILE", raising=False)
+    return tmp_path
+
+
+def test_default_mode_is_team_and_path_is_the_team_root(team_home, monkeypatch):
+    """默认 = `team`：不论什么 profile，都落在 `$SHEPHERD_HOME/workspaces/team`。"""
+    monkeypatch.setenv("SHEPHERD_PROFILE", "alice")
+
+    assert paths.get_workspace_mode() == "team"
+    assert paths.get_team_workspace_path() == str(team_home / "workspaces" / "team")
+    assert paths.get_workspace_path("alice") == str(team_home / "workspaces" / "team")
+    assert paths.get_workspace_path() == str(team_home / "workspaces" / "team")
+
+
+def test_solo_mode_keeps_one_directory_per_profile(team_home, monkeypatch):
+    """显式 `solo`：`$SHEPHERD_HOME/workspaces/<profile>`，解析顺序与历史一致。"""
+    (team_home / "shared.yaml").write_text("workspace:\n  mode: solo\n", encoding="utf-8")
+    monkeypatch.setenv("SHEPHERD_PROFILE", "bob")
+
+    assert paths.get_workspace_mode() == "solo"
+    # ① 传入的 profile 优先
+    assert paths.get_workspace_path("alice") == str(team_home / "workspaces" / "alice")
+    # ② 未传 ⇒ SHEPHERD_PROFILE
+    assert paths.get_workspace_path() == str(team_home / "workspaces" / "bob")
+    # ③ 两者都没有 ⇒ default
+    monkeypatch.delenv("SHEPHERD_PROFILE", raising=False)
+    assert paths.get_workspace_path() == str(team_home / "workspaces" / "default")
+
+
+def test_shepherd_workspace_env_wins_over_both_modes(team_home, monkeypatch):
+    """`SHEPHERD_WORKSPACE` 非空 ⇒ 原样返回（部署 / 测试覆盖的最高优先）。"""
+    explicit = str(team_home / "explicit-ws")
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", explicit)
+    assert paths.get_workspace_path("alice") == explicit
+
+    (team_home / "shared.yaml").write_text("workspace:\n  mode: solo\n", encoding="utf-8")
+    assert paths.get_workspace_path("alice") == explicit
+
+
+def test_empty_shepherd_workspace_is_treated_as_unset(team_home, monkeypatch):
+    """空串 = 未设置（env 骨架写的就是 `# SHEPHERD_WORKSPACE=` 占位）⇒ 回到模式解析。"""
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", "")
+    assert paths.get_workspace_path("alice") == str(team_home / "workspaces" / "team")
+
+
+def test_unknown_mode_fails_loudly(team_home):
+    """拼错的模式**报错**而不是静默回退 —— 否则生效的是另一套目录布局。"""
+    (team_home / "shared.yaml").write_text("workspace:\n  mode: teamwork\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="workspace.mode"):
+        paths.get_workspace_mode()
+
+
+def test_resolution_never_creates_directories(team_home):
+    """解析 ≠ 落盘：团队模式下不得凭空多出 `workspaces/`（更没有 `workspaces/<profile>`）。"""
+    paths.get_workspace_path("ghost")
+    assert not (team_home / "workspaces").exists()
+
+    (team_home / "shared.yaml").write_text("workspace:\n  mode: solo\n", encoding="utf-8")
+    paths.get_workspace_path("ghost")
+    assert not (team_home / "workspaces").exists()

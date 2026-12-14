@@ -163,7 +163,7 @@ def _shared_specs(profile: str | None, shepherd_home: str | None) -> list[KeySpe
         KeySpec(
             "SHEPHERD_WORKSPACE",
             required=False,
-            comment="默认工作区（留空 = 由 SHEPHERD_HOME/workspaces 推导）",
+            comment="默认工作区（留空 = 按 workspace.mode 推导：team/solo）",
             comment_only=True,
         )
     )

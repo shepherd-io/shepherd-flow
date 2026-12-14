@@ -768,6 +768,14 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     ),
     "model.base_url": _S("str", optional=True, writable_by="human", note="端点覆盖（缺省走 providers 注册表）"),
     "workspace.path": _S("str", optional=True, writable_by="human", note="不设内置默认（SHEPHERD_WORKSPACE 可覆盖）"),
+    "workspace.mode": _S(
+        "str", enum=("team", "solo"), writable_by="human",
+        note=(
+            "布局模式（实例级；shared.yaml 覆盖）：team=单团队共用 $SHEPHERD_HOME/workspaces/team，"
+            "solo=按 profile 分目录。paths.py::get_workspace_mode 每次调用现读；"
+            "网关在 import 期解析一次 ⇒ 改了要重启网关；非法值报错不静默回退"
+        ),
+    ),
     "language": _S("str", optional=True, enum=("zh", "en"), writable_by="human", note="缺省 zh"),
     "developer_mode": _S("bool", optional=True, writable_by="human", note="只认显式 true（SelfGuard 开发者模式）"),
     "agent.handle_suffix": _S("str", optional=True, writable_by="human", note="本机 handle 后缀（安装器写入）"),

@@ -23,6 +23,7 @@ L4 环境变量语法（设计评审 D2 · ``docs/design/configuration.md`` §2.
 - 不出现任何实例 profile 名 / 内部羊名
 - workspace.path 不设内置默认：由 shared.yaml / profile.yaml 显式提供，
   或运行时经 paths.get_workspace_path() 解析（SHEPHERD_WORKSPACE 环境变量可覆盖）
+- workspace.mode 有内置默认（team）：它是**布局模式**，不是主机路径
 
 Design: docs/architecture.md
 """
@@ -96,6 +97,16 @@ DEFAULT_CONFIG: dict = {
         "thinking_budget": None,
         # api_key_env 不设默认值，每个 Profile 必须显式配置
         "fallback": [],
+    },
+    # ── 工作区 · Workspace ──
+    # 布局模式（**实例级**：shared.yaml / defaults.yaml 覆盖，见 docs/design/configuration.md §3.1）
+    #   team（默认）—— 单团队模式：所有智能体落在同一个团队根
+    #                  $SHEPHERD_HOME/workspaces/team（团队知识库 …/team/knowledge）
+    #   solo        —— 单人安装：仍按 profile 分目录 $SHEPHERD_HOME/workspaces/<profile>
+    # 🔴 只声明 mode（默认值唯一真源）：workspace.path **不设内置默认**
+    #    （历史实例的绝对路径不进开源仓库；需要时由 shared/profile 提供）
+    "workspace": {
+        "mode": "team",
     },
     # ── 运行时默认值 ──
     "runtime": {

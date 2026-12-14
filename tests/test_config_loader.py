@@ -184,4 +184,7 @@ def test_embedded_defaults_oss_clean():
     # 内置默认不得把任何 profile 实例写死 —— 用通用示例名探测（开源友好）
     for internal in ("alice", "bob", "carol", "dave", "mallory"):
         assert internal not in blob
-    assert "workspace" not in DEFAULT_CONFIG  # workspace 由 shared/profile/SHEPHERD_WORKSPACE 提供
+    # 工作区只允许落**布局模式**（team/solo），主机路径仍不设内置默认
+    # （workspace.path 由 shared/profile/SHEPHERD_WORKSPACE 提供）
+    assert "path" not in DEFAULT_CONFIG["workspace"]
+    assert DEFAULT_CONFIG["workspace"]["mode"] == "team"

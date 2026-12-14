@@ -9,7 +9,7 @@
   SHEPHERD_DB_PATH         — 记忆库路径（默认 $SHEPHERD_HOME/data/memory.db）
   SHEPHERD_RUNTIME_DB_PATH — 运行时库路径（默认 $SHEPHERD_HOME/data/runtime.db）
   SHEPHERD_FLUTE_DB        — 牧笛数据库路径（默认 ~/.shepherd-flute/data/flute.db）
-  SHEPHERD_WORKSPACE       — 默认工作区根路径
+  SHEPHERD_WORKSPACE       — 默认工作区根（非空即覆盖；未设 / 空串 ⇒ 按 workspace.mode 解析）
 
 原则 · Principles:
   - 默认值 = 现有部署路径，未设置环境变量时行为不变
@@ -145,19 +145,88 @@ def get_flute_db_path() -> str:
     )
 
 
+#: 工作区模式 · Workspace modes（**实例级**配置 ``workspace.mode``）.
+#:
+#: - ``team``（默认）—— 单团队模式：所有智能体落在**同一个**团队根
+#:   ``$SHEPHERD_HOME/workspaces/team``（团队知识库在 ``…/team/knowledge``）
+#: - ``solo`` —— 单人安装：仍按 profile 分目录 ``$SHEPHERD_HOME/workspaces/<profile>``
+#:
+#: 🔴 单团队 = **固定一个**团队，不做自定义团队名 / ``team_id`` / 多团队注册表。
+WORKSPACE_MODE_TEAM = "team"
+WORKSPACE_MODE_SOLO = "solo"
+WORKSPACE_MODES: tuple[str, ...] = (WORKSPACE_MODE_TEAM, WORKSPACE_MODE_SOLO)
+DEFAULT_WORKSPACE_MODE = WORKSPACE_MODE_TEAM
+
+#: 单团队模式下固定的团队名（目录名，不是可配置的 team_id）· The fixed team name.
+TEAM_NAME = "team"
+
+
+def get_workspace_mode() -> str:
+    """实例级工作区模式 · Instance-level workspace mode（``workspace.mode``）.
+
+    取值见 :data:`WORKSPACE_MODES`；默认值只在
+    ``config_loader.DEFAULT_CONFIG["workspace"]["mode"]``（单一真源），本函数不另抄一份。
+
+    Raises:
+        ValueError: 值不在闭集内 —— **报错而不静默回退**：拼错的模式若被默默当成
+            ``team``，实际生效的就是**另一套目录布局**（团队根 vs 按 profile 分家），
+            那种静默正是「数据看起来不见了」的来源。
+    """
+    # 🔴 延迟导入：``config_loader`` 在 import 期就要 :func:`get_shepherd_home`
+    #    （本模块）—— 模块级互相导入会形成环。
+    from .config_loader import load_config_value
+
+    raw = load_config_value("workspace.mode")
+    mode = str(raw if raw is not None else DEFAULT_WORKSPACE_MODE).strip().lower()
+    if mode not in WORKSPACE_MODES:
+        raise ValueError(
+            f"workspace.mode must be one of {', '.join(WORKSPACE_MODES)}, got {raw!r}"
+        )
+    return mode
+
+
+def get_team_workspace_path() -> str:
+    """团队工作区根 · Team workspace root（``$SHEPHERD_HOME/workspaces/team``）.
+
+    与 :func:`get_workspace_path` 分开：需要**明确**要团队根（如知识库
+    ``…/workspaces/team/knowledge``）的调用方，不必先问模式；而模式 = ``solo``
+    时也能拿到团队根（知识库布局与工作区布局解耦）。
+    """
+    return os.path.join(get_shepherd_home(), "workspaces", TEAM_NAME)
+
+
+def resolve_workspace_profile(profile_id: str | None = None) -> str:
+    """``solo`` 模式的目录名 · Profile id for the per-profile layout.
+
+    解析顺序（保持历史行为）· Resolution order: 传入 > ``SHEPHERD_PROFILE`` > ``default``.
+    """
+    return (profile_id or os.environ.get("SHEPHERD_PROFILE") or "default").strip() or "default"
+
+
 def get_workspace_path(profile_id: str | None = None) -> str:
     """默认工作区路径 · Default workspace.
 
-    ``SHEPHERD_WORKSPACE`` 覆盖；**空串按未设置处理**（env 渲染器会写
-    ``KEY=`` 占位，``os.environ.get(k, default)`` 会把空串当成有效值，
-    导致锚点变成进程 CWD）。未指定 profile 时取 ``SHEPHERD_PROFILE``，
-    再退回 ``default``。
+    解析顺序 · Resolution order:
+
+    1. ``SHEPHERD_WORKSPACE`` **非空** ⇒ 原样返回（部署 / 测试覆盖）。
+       **空串 / 纯空白按未设置处理**（env 渲染器会写 ``KEY=`` 占位，
+       ``os.environ.get(k, default)`` 会把空串当成有效值，导致锚点变成进程 CWD）。
+    2. ``workspace.mode=team``（默认）⇒ :func:`get_team_workspace_path`
+       —— 单团队模式：团队内所有智能体共用**同一个**工作区根。
+    3. ``workspace.mode=solo`` ⇒ ``$SHEPHERD_HOME/workspaces/<profile>``
+       （profile 解析见 :func:`resolve_workspace_profile`）。
+
+    🔴 **本函数不建目录**：解析 ≠ 落盘。团队模式下也就不会凭空出现
+    ``workspaces/<profile>`` 这种按实例分家的持久目录。
     """
     raw = os.environ.get("SHEPHERD_WORKSPACE")
     if raw and raw.strip():
         return os.path.expanduser(raw)
-    profile = profile_id or os.environ.get("SHEPHERD_PROFILE") or "default"
-    return os.path.join(get_shepherd_home(), "workspaces", profile)
+    if get_workspace_mode() == WORKSPACE_MODE_TEAM:
+        return get_team_workspace_path()
+    return os.path.join(
+        get_shepherd_home(), "workspaces", resolve_workspace_profile(profile_id)
+    )
 
 
 def get_hooks_dir() -> str:
