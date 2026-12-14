@@ -95,7 +95,17 @@ DEFAULT_CONFIG: dict = {
         # 声明后受约束「思考预算 < 输出预算」—— 思考与正文共享同一个输出上限，
         # 违反会在**配置期**早响（不发请求），见 docs/contracts/adapter-contract.md §7.2 ③。
         "thinking_budget": None,
+        # ── 上游错误重试预算 · Upstream retry budget（docs/design/llm-upstream-retry.md）──
+        # 额外重试次数（不含首次尝试）：0 = 完全不重试（行为与改动前一致）。
+        "max_retries": 3,
+        # 指数退避：min(retry_max_delay, retry_base_delay * 2**attempt) + jitter。
+        "retry_base_delay": 2.0,
+        "retry_max_delay": 60.0,
+        # 单次 HTTP 请求超时秒数（超时视为可重试的上游错误）。
+        "timeout": 60.0,
         # api_key_env 不设默认值，每个 Profile 必须显式配置
+        # reserved：0.1.4 只做错误分类 + 有界重试，**不做** fallback
+        # （core/llm.py 不消费；仅 providers/model_catalog.py 当作候选来源）。
         "fallback": [],
     },
     # ── 工作区 · Workspace ──
@@ -616,6 +626,12 @@ DEFAULT_MAX_TURNS: int = DEFAULT_CONFIG["runtime"]["max_turns"]
 #: 兜底：单次调用的输出预算（配置未给 ``model.max_tokens`` 时）· Fallback output budget.
 #: 唯一真源 = :data:`DEFAULT_CONFIG`；``core/llm.py`` 从这里取，避免两处各写一个 4096。
 DEFAULT_MAX_TOKENS: int = DEFAULT_CONFIG["model"]["max_tokens"]
+
+#: 上游重试预算的兜底值（唯一真源 = ``DEFAULT_CONFIG``）· Retry defaults.
+DEFAULT_MAX_RETRIES: int = DEFAULT_CONFIG["model"]["max_retries"]
+DEFAULT_RETRY_BASE_DELAY: float = DEFAULT_CONFIG["model"]["retry_base_delay"]
+DEFAULT_RETRY_MAX_DELAY: float = DEFAULT_CONFIG["model"]["retry_max_delay"]
+DEFAULT_REQUEST_TIMEOUT: float = DEFAULT_CONFIG["model"]["timeout"]
 
 #: 兜底：输出截断后的续写次数上限 · Fallback continuation cap.
 DEFAULT_LENGTH_CONTINUATION_MAX: int = DEFAULT_CONFIG["runtime"]["length_continuation_max"]

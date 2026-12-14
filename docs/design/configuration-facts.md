@@ -7,7 +7,7 @@
 ## 摘要
 
 - 扫描文件: 302（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 114（有消费者 103 / 死键 11）
+- 登记键: 118（有消费者 107 / 死键 11）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -84,17 +84,21 @@
 | `memory.imprint.model` | str | "" | （块级变量键动态读取，无精确行号） | startup | agent | gateway/run_feishu.py 模块导入期读成 _imprint_settings |
 | `memory.imprint.skill_candidates` | bool | true | src/shepherd/gateway/imprint_async.py:123 | live | agent | gateway/imprint_async.py::imprint_exit_b_enabled 每次经 load_feature_flag 读 |
 | `memory.imprint.timeout_seconds` | float | 60.0 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
-| `model.api_key_env` | str | — | src/shepherd/config_validator.py:965, src/shepherd/core/llm.py:225, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
+| `model.api_key_env` | str | — | src/shepherd/config_validator.py:965, src/shepherd/core/llm.py:402, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
 | `model.base_url` | str | — | src/shepherd/config_validator.py:334 | startup | human | 端点覆盖（缺省走 providers 注册表） |
 | `model.compress_threshold` | float | — | src/shepherd/config_validator.py:847, src/shepherd/context/window.py:411 | startup | none | 只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set |
 | `model.context_length` | int\|null | null | src/shepherd/config_validator.py:863, src/shepherd/context/window.py:234 | startup | human | 内置默认 null（窗口是模型属性，不由框架编一个数）；消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析 |
 | `model.context_length_verified` | bool | — | src/shepherd/config_validator.py:862, src/shepherd/context/window.py:233 | startup | human | 人工核验标记；context/window.py::resolve_context_window 只认显式 true，为 true 时 validate 把窗口提示降为 info 并注明「人工声明」 |
 | `model.default` | str | — | src/shepherd/config_validator.py:283, src/shepherd/config_validator.py:883, src/shepherd/config_validator.py:895, src/shepherd/context/window.py:228（另 7 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
-| `model.fallback` | list | [] | src/shepherd/providers/model_catalog.py:697 | startup | human | core/llm.py 构造期读（模型回退链） |
-| `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:407, src/shepherd/core/llm.py:261 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
+| `model.fallback` | list | [] | src/shepherd/providers/model_catalog.py:697 | startup | human | reserved，未消费：0.1.4 只做错误分类 + 有界重试，core/llm.py 不做 provider fallback（80b 另行设计）；仅 providers/model_catalog.py 当作候选来源读取 |
+| `model.max_retries` | int | 3 | src/shepherd/core/llm.py:443 | startup | human | core/llm.py 构造期读（额外重试次数；0 = 完全不重试，行为与改动前一致） |
+| `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:407, src/shepherd/core/llm.py:438 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
 | `model.provider` | str | deepseek | src/shepherd/config_validator.py:328, src/shepherd/context/window.py:230, src/shepherd/process/execution_body.py:368, src/shepherd/providers/model_catalog.py:696 | startup | human | core/llm.py 构造期解析 provider |
 | `model.reasoning_effort` | str | medium | **—（无消费者）** | never | human | 本仓 grep 零命中（推理强度尚未接线；等消费点扫描复核） |
-| `model.thinking_budget` | int\|null | null | src/shepherd/core/llm.py:263 | startup | human | core/llm.py 构造期读（null ⇒ 请求里不出现思考参数） |
+| `model.retry_base_delay` | float | 2.0 | src/shepherd/core/llm.py:446 | startup | human | core/llm.py 构造期读（指数退避基数秒） |
+| `model.retry_max_delay` | float | 60.0 | src/shepherd/core/llm.py:449 | startup | human | core/llm.py 构造期读（指数退避上限秒） |
+| `model.thinking_budget` | int\|null | null | src/shepherd/core/llm.py:440 | startup | human | core/llm.py 构造期读（null ⇒ 请求里不出现思考参数） |
+| `model.timeout` | float | 60.0 | src/shepherd/core/llm.py:452 | startup | human | core/llm.py 构造期读（单次 HTTP 请求超时秒数） |
 | `projects.enabled` | bool | false | src/shepherd/rollout.py:155 | live | agent | rollout.py::projects_enabled 每次经 load_feature_flag 读；gateway/core.py 用它在建会话时决定是否带项目域（关 = 会话键回落 per-user，与接线前逐字一致） |
 | `providers.deepseek.api_key_env` | str | SHEPHERD_API_KEY | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.deepseek.base_url` | str | https://api.deepseek.com/anthropic | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |

@@ -10,14 +10,25 @@ Contract: docs/contracts/adapter-contract.md §7.2 —— 各厂商的**参数�
 """
 
 from __future__ import annotations
+import asyncio
 import json
 import logging
+import math
 import os
+import random
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 import httpx, yaml
 
-from ..config_loader import DEFAULT_MAX_TOKENS
+from ..config_loader import (
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_REQUEST_TIMEOUT,
+    DEFAULT_RETRY_BASE_DELAY,
+    DEFAULT_RETRY_MAX_DELAY,
+)
 from ..profiles import load_profile, list_profiles as _list_profile_names
 from ..providers import (
     FINISH_LENGTH,
@@ -72,6 +83,131 @@ def _coerce_optional_budget(raw: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return value if value > 0 else None
+
+
+def _coerce_nonneg_int(raw: Any, fallback: int) -> int:
+    """非负整数（``0`` 合法：完全不重试）· Coerce a non-negative int.
+
+    ``bool`` 不算数字（``int(True) == 1`` 会把开关误读成重试次数）。
+    """
+    if isinstance(raw, bool):
+        return fallback
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return fallback
+    return value if value >= 0 else fallback
+
+
+def _coerce_nonneg_float(raw: Any, fallback: float) -> float:
+    """非负有限浮点（退避秒数）· Coerce a non-negative finite float."""
+    if isinstance(raw, bool):
+        return fallback
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(value) or value < 0:
+        return fallback
+    return value
+
+
+def _coerce_positive_float(raw: Any, fallback: float) -> float:
+    """正有限浮点（超时秒数）· Coerce a positive finite float."""
+    if isinstance(raw, bool):
+        return fallback
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(value) or value <= 0:
+        return fallback
+    return value
+
+
+#: ``Retry-After`` 上限（秒）：服务端给再大也不等超过这个数。
+_RETRY_AFTER_CAP_SECONDS = 600.0
+#: 退避抖动比例：``jitter = uniform(0, delay * ratio)``。
+_RETRY_JITTER_RATIO = 0.5
+#: 可重试的确定性状态码（超时 / Too Early / 限流）；5xx 另行按区间判定。
+_RETRYABLE_STATUS = frozenset({408, 425, 429})
+#: 5xx 响应体里出现这些标记 ⇒ 实际是请求校验错误，不是上游抖动。
+_REQUEST_VALIDATION_MARKERS = (
+    "invalid_request_error",
+    "validation_error",
+    "context_length_exceeded",
+    "maximum context length",
+)
+
+
+def _parse_retry_after(raw: Any) -> float | None:
+    """解析 ``Retry-After``（数字秒或 HTTP-date）· Parse Retry-After.
+
+    解析失败 / 空值 ⇒ ``None``（忽略，退回指数退避）；上限 600s；
+    数字 ≤ 0 或日期已过期 ⇒ ``0.0``（不等待）。``0`` 与 ``None`` 的区别是
+    「服务端说别等」vs「服务端没说」—— 前者不再叠抖动。
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = None
+    if seconds is not None:
+        if not math.isfinite(seconds):
+            return None
+        return min(max(seconds, 0.0), _RETRY_AFTER_CAP_SECONDS)
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    delta = (when - datetime.now(timezone.utc)).total_seconds()
+    if delta <= 0:
+        return 0.0
+    return min(delta, _RETRY_AFTER_CAP_SECONDS)
+
+
+def _classify_status(status_code: int, body: str) -> bool:
+    """HTTP 状态码是否可重试 · Whether an HTTP status is retryable.
+
+    408 / 425 / 429 / 5xx 可重试；其余 4xx（400 / 401 / 403 / 404 / 422 …）
+    是确定性错误，重试只会白白再挨一次同样的拒绝。5xx 若响应体明确是请求
+    校验错误，同样直接失败（窄判据，避免把上游 5xx 文本里的普通词当判据）。
+    """
+    if status_code in _RETRYABLE_STATUS:
+        return True
+    if 500 <= status_code < 600:
+        lowered = (body or "").lower()
+        if any(marker in lowered for marker in _REQUEST_VALIDATION_MARKERS):
+            return False
+        return True
+    return False
+
+
+def _retry_delay(
+    attempt: int,
+    error: "LLMError",
+    base_delay: float,
+    max_delay: float,
+) -> float:
+    """一次重试前的等待秒数 · Delay before one retry.
+
+    ``Retry-After`` 优先（显式等待，不加抖动）；否则
+    ``min(max_delay, base * 2**attempt) + jitter``。
+    """
+    if error.retry_after is not None:
+        return max(0.0, min(error.retry_after, _RETRY_AFTER_CAP_SECONDS))
+    delay = min(max_delay, base_delay * (2 ** attempt))
+    if delay <= 0:
+        return 0.0
+    return delay + random.uniform(0, delay * _RETRY_JITTER_RATIO)
 
 
 def _first_value(node: Any, keys: tuple[str, ...]) -> Any:
@@ -132,7 +268,34 @@ def _load_config() -> dict[str, Any]:
 
 
 class LLMError(Exception):
-    """Raised when an LLM API call fails."""
+    """Raised when an LLM API call fails.
+
+    保留原有 ``str`` 文本形状（``API <code>: <body[:200]>`` / ``Timeout: <url>`` /
+    ``Network: <err>``），并携带结构化分类字段供上层判断：
+
+    - ``status_code`` —— HTTP 状态码（非 HTTP 错误为 ``None``）
+    - ``retryable``   —— 是否属于可重试的上游错误（超时 / 网络 / 408 / 425 /
+      429 / 5xx）
+    - ``retry_after`` —— 服务端 ``Retry-After`` 解析出的秒数（无 / 解析失败为 ``None``）
+    - ``kind``        —— 错误类别（``http`` / ``timeout`` / ``network`` / ``config``）
+
+    所有新参数均有默认值 ⇒ 旧的 ``LLMError("...")`` 调用保持兼容。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = False,
+        retry_after: float | None = None,
+        kind: str = "unknown",
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+        self.retry_after = retry_after
+        self.kind = kind
 
 
 class LLM:
@@ -149,11 +312,25 @@ class LLM:
         api_style: str = "anthropic",
         max_tokens: int = DEFAULT_MAX_TOKENS,
         thinking_budget: int | None = None,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY,
+        retry_max_delay: float = DEFAULT_RETRY_MAX_DELAY,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.api_style = api_style
+        #: 上游错误重试预算（docs/design/llm-upstream-retry.md）。
+        #: ``max_retries`` 是**额外**重试次数：0 = 完全不重试（行为与改动前一致）。
+        self.max_retries = _coerce_nonneg_int(max_retries, DEFAULT_MAX_RETRIES)
+        self.retry_base_delay = _coerce_nonneg_float(
+            retry_base_delay, DEFAULT_RETRY_BASE_DELAY
+        )
+        self.retry_max_delay = _coerce_nonneg_float(
+            retry_max_delay, DEFAULT_RETRY_MAX_DELAY
+        )
+        self.timeout = _coerce_positive_float(timeout, DEFAULT_REQUEST_TIMEOUT)
         #: 单次调用的输出预算 · Output budget per call.
         #: 默认值 = 历史硬编码值（4096）⇒ 未配置时行为逐字不变；
         #: profile 写 ``model.max_tokens`` 即生效（见 from_merged_config）。
@@ -261,7 +438,31 @@ class LLM:
         max_tokens = _coerce_max_tokens(model_section.get("max_tokens"))
         # 思考预算：同样只在显式声明时进入请求（未声明 ⇒ 参数片段为空）
         thinking_budget = _coerce_optional_budget(model_section.get("thinking_budget"))
-        return cls(model, base_url, api_key, api_style, max_tokens, thinking_budget)
+        # 上游错误重试预算（默认值只在 DEFAULT_CONFIG，缺省 / 非法 ⇒ 兜底）。
+        max_retries = _coerce_nonneg_int(
+            model_section.get("max_retries"), DEFAULT_MAX_RETRIES
+        )
+        retry_base_delay = _coerce_nonneg_float(
+            model_section.get("retry_base_delay"), DEFAULT_RETRY_BASE_DELAY
+        )
+        retry_max_delay = _coerce_nonneg_float(
+            model_section.get("retry_max_delay"), DEFAULT_RETRY_MAX_DELAY
+        )
+        timeout = _coerce_positive_float(
+            model_section.get("timeout"), DEFAULT_REQUEST_TIMEOUT
+        )
+        return cls(
+            model,
+            base_url,
+            api_key,
+            api_style,
+            max_tokens,
+            thinking_budget,
+            max_retries=max_retries,
+            retry_base_delay=retry_base_delay,
+            retry_max_delay=retry_max_delay,
+            timeout=timeout,
+        )
 
     @classmethod
     def list_profiles(cls):
@@ -438,18 +639,60 @@ class LLM:
         }
 
     async def _post(self, url, payload):
+        """POST with bounded retry on transient upstream errors.
+
+        分类在 :meth:`_post_once` 里做（抛带 ``retryable`` 的 :class:`LLMError`）；
+        这里只管有界预算、退避等待与逐次重试日志（不打印 key / payload）。
+        """
+        attempt = 0
+        while True:
+            try:
+                return await self._post_once(url, payload)
+            except LLMError as err:
+                if not err.retryable or attempt >= self.max_retries:
+                    raise
+                delay = _retry_delay(
+                    attempt, err, self.retry_base_delay, self.retry_max_delay
+                )
+                logger.warning(
+                    "LLM 上游错误（kind=%s, status=%s），第 %d/%d 次重试，等待 %.2fs",
+                    err.kind,
+                    err.status_code,
+                    attempt + 1,
+                    self.max_retries,
+                    delay,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                attempt += 1
+
+    async def _post_once(self, url, payload):
+        """单次 HTTP POST，异常归类为 :class:`LLMError`。"""
         h = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as c:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout)) as c:
             try:
                 r = await c.post(url, json=payload, headers=h)
                 r.raise_for_status()
                 return r.json()
             except httpx.TimeoutException:
-                raise LLMError(f"Timeout: {url}")
+                raise LLMError(
+                    f"Timeout: {url}", retryable=True, kind="timeout"
+                )
             except httpx.HTTPStatusError as e:
-                raise LLMError(f"API {e.response.status_code}: {e.response.text[:200]}")
+                status = e.response.status_code
+                body = e.response.text[:200]
+                retry_after = _parse_retry_after(
+                    e.response.headers.get("Retry-After")
+                )
+                raise LLMError(
+                    f"API {status}: {body}",
+                    status_code=status,
+                    retryable=_classify_status(status, body),
+                    retry_after=retry_after,
+                    kind="http",
+                )
             except httpx.RequestError as e:
-                raise LLMError(f"Network: {e}")
+                raise LLMError(f"Network: {e}", retryable=True, kind="network")
