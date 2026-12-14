@@ -110,6 +110,7 @@ def resolve_issue(
     conn: sqlite3.Connection | None = None,
     expected_revision: int | None = None,
     surface: str = "flow.completion.resolve_issue",
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     """把 Issue 收口到 ``resolved`` · Resolve the issue (execution complete).
 
@@ -119,6 +120,7 @@ def resolve_issue(
             不给则自己开库、成功后提交。
         expected_revision: 给了就做乐观并发校验（0 行受影响 ⇒ ``version_conflict``）。
         surface: 发起面（只进异常的 detail，不参与判定）。
+        now_ms: 同一条 UPDATE 写入 ``resolved_at_ms`` 的毫秒时间戳；不给取当前时间。
 
     Returns:
         ``{"story_id", "status", "revision", "changed", "gate_mode", "gates",
@@ -138,11 +140,11 @@ def resolve_issue(
         raise CompletionError(CODE_STORY_NOT_FOUND, "story_id 必填", surface=surface)
 
     if conn is not None:
-        return _resolve_body(conn, sid, expected_revision, surface)
+        return _resolve_body(conn, sid, expected_revision, surface, now_ms)
 
     own = _open_connection()
     try:
-        result = _resolve_body(own, sid, expected_revision, surface)
+        result = _resolve_body(own, sid, expected_revision, surface, now_ms)
         own.commit()
         return result
     except Exception:
@@ -166,6 +168,7 @@ def _resolve_body(
     sid: str,
     expected_revision: int | None,
     surface: str,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     row = _read_issue(conn, sid)
     if row is None:
@@ -219,8 +222,8 @@ def _resolve_body(
     if not gate_result.ok:
         raise _gate.GateBlocked(gate_result, surface=surface)
 
-    # ③ 唯一的状态写入。
-    new_rev = _write_resolved(conn, sid, revision, expected_revision, surface)
+    # ③ 唯一的状态写入（同一条 UPDATE 写 resolved_at_ms）。
+    new_rev = _write_resolved(conn, sid, revision, expected_revision, surface, now_ms)
 
     # ④ 凭证在写入成功之后兑现：一次性 token 不为没落地的完成记账；兑现失败必须抛错
     #    （调用方回滚），否则库里会出现「状态 resolved + 凭证未兑现」的半成品。
@@ -254,8 +257,14 @@ def _write_resolved(
     revision: int,
     expected_revision: int | None,
     surface: str,
+    now_ms: int | None = None,
 ) -> int:
-    """写 ``status='resolved'``（不提交）；返回新 revision。"""
+    """写 ``status='resolved'`` + ``resolved_at_ms``（不提交）；返回新 revision。
+
+    重复 resolve 在调用方（``_COMPLETED_STATUSES`` 幂等分支）就返回了，不会走到
+    这里 ⇒ 已有时间戳不被改写。老库缺 ``resolved_at_ms`` 列时按
+    :func:`guard.table_columns` 口径跳过该赋值（不 500）。
+    """
     cols = guard.table_columns(conn, "issues")
     has_revision = "revision" in cols
     sql = (
@@ -263,6 +272,9 @@ def _write_resolved(
         "updated_at = datetime('now', 'localtime')"
     )
     params: list[Any] = [STATUS_RESOLVED]
+    if "resolved_at_ms" in cols:
+        sql += ", resolved_at_ms = ?"
+        params.append(int(now_ms) if now_ms is not None else guard.now_ms())
     if has_revision:
         sql += ", revision = revision + 1"
     sql += " WHERE id = ?"

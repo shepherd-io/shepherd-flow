@@ -164,10 +164,12 @@
 - **`resolved -> in_progress`**（打回）：必须给原因（`reason_required`），
   `reopen_count + 1`，`resolved_at_ms` 与既有事件一行不改（历史结论）。
 - **归档 = 收纳，不代表完成**：`archive_issue` **不写** `done`，只写
-  `archived_from_status` / `archive_reason` / `archived_by`。`done` / `closed` 可自动归档；
+  `archived_from_status` / `archive_reason` / `archived_by`。`done` 可自动归档；
   其它状态（含 `resolved`）提前归档**必须人类授权**（`human_authorization_required`），
   原因可选但给了永久留痕。归档前会跑一次与完成相同的就绪判定
   （Task + 联调 Gate）并把结果如实记进事件 —— 它是**说明**，不是完成凭据。
+  `closed` 当前**不可达**（无 refuse/close 写入口），0.1.4 起不再进
+  `TERMINAL_STATUSES` / `AUTO_ARCHIVE_STATUSES`；`STATUS_CLOSED` 仅作 deprecated 常量保留一版。
 - **历史归档行**：`archived_from_status` 为空 ⇒ 读面 `legacy_archived=true`，
   状态原值保留，**不**静默算成 `done`。
 
@@ -291,7 +293,7 @@
 - `reason_required`：关闭、拒绝、打回时缺少原因。
 - `human_authorization_required`：非终态工作项（含 `resolved`）被提前归档，但没有人类授权 —— 归档是收纳，不等于完成，智能体不能自己收口。
 - `owner_unknown`：完成确认时无法解析某一方的责任主体（`owner_uid`），独立性无法证明 ⇒ 按失败**拒绝**，不退化到 `uid` 级比较。
-- `already_terminal`：对 `done` 或 `closed` 做常规状态迁移。
+- `already_terminal`：对 `done` 做常规状态迁移（`closed` 当前不可达，已从终态集合移除）。
 - `lifecycle_version_retired`：工作项绑定的生命周期版本已停用。
 - `primary_flow_required`：Issue 没有 active 主 Flow，不能进入 `assigned` / `in_progress`。
 - `primary_flow_conflict`：Issue 已有 active 主 Flow，又试图再绑一个主 Flow。
@@ -315,11 +317,11 @@
 - `creator_uid TEXT NOT NULL DEFAULT ''`
 - `assigner_uid TEXT NOT NULL DEFAULT ''`
 - `verifier_uid TEXT NOT NULL DEFAULT ''`
-- `assigned_at_ms INTEGER NOT NULL DEFAULT 0`
-- `resolved_at_ms INTEGER NOT NULL DEFAULT 0`
+- `assigned_at_ms INTEGER NOT NULL DEFAULT 0`：assign 路径写入；读面投影该列。
+- `resolved_at_ms INTEGER NOT NULL DEFAULT 0`：`in_progress -> resolved` 的写入者在状态写入的同一条 UPDATE 写当前毫秒时间戳；重复 resolve 不重写，reopen 不清除（历史是历史）。
 - `verified_at_ms INTEGER NOT NULL DEFAULT 0`
-- `refused_at_ms INTEGER NOT NULL DEFAULT 0`
-- `closed_at_ms INTEGER NOT NULL DEFAULT 0`
+- `refused_at_ms INTEGER NOT NULL DEFAULT 0`：保留列但**不写**（`refused` 状态当前不可达）。
+- `closed_at_ms INTEGER NOT NULL DEFAULT 0`：保留列但**不写**（`closed` 状态当前不可达）。
 - `reopen_count INTEGER NOT NULL DEFAULT 0`
 - `archived_from_status TEXT NOT NULL DEFAULT ''`：归档**那一刻**的原始状态。空 = 历史归档行（读面标 `legacy_archived`），不猜是 `done` 还是 `closed`。
 - `verification_evidence TEXT NOT NULL DEFAULT ''`：完成确认的**证据引用**（引用 / 摘要文本，不是附件仓库；空 = 确认时未附证据）。
@@ -356,6 +358,13 @@
 - `reason`、`created_at_ms`。
 
 状态迁移继续写 `domain_events`，`resource_type = issue`，`action` 使用 `issue.assigned`、`issue.started`、`issue.resolved`、`issue.done`、`issue.reopened`、`issue.refused`、`issue.closed` 等稳定名字。
+
+**事件名迁移（0.1.4）**：`in_progress -> resolved`（`flow.commands.complete`）的正式事件名是
+`issue.resolved`，payload 保持 `status="resolved"` + `gate_mode` / `gates`。兼容期（0.1.x）
+同一次 resolve **同时发一条** deprecated alias 事件 `story.completed`：payload 同语义并附
+`alias_of="issue.resolved"` 与 `deprecated=true`；两条事件共用同一 before/after revision
+（revision 只 +1）。**0.2 删除 alias**（常量 `ACTION_STORY_COMPLETED_DEPRECATED` 同步移除）；
+`issue.done` 不改名，`story.created` / `story.archived` 不在本次迁移范围。
 
 ### 8.4 Flow Gate
 

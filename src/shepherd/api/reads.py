@@ -166,6 +166,17 @@ _ISSUE_LIFECYCLE_COLUMNS: tuple[tuple[str, str], ...] = (
     # 037 卡 2：归档原始状态 + 完成确认证据引用（缺列给常量，不 500）
     ("archived_from_status", "'' AS archived_from_status"),
     ("verification_evidence", "'' AS verification_evidence"),
+    # 生命周期时间戳（§8.1）：读面五个整数键。缺列 / 老库给 0，不 500。
+    # 写入现状：``resolved_at_ms`` 由 completion.resolve_issue 写；
+    # ``verified_at_ms`` 由 confirm_done 写；``assigned_at_ms`` 由 assign 路径写
+    # （本卡只是给读面补上投影）；
+    # ``refused_at_ms`` / ``closed_at_ms`` 因 refused/closed 状态不可达**保留但不写**
+    # （保留 schema 列，不做迁移）—— 读到 0 是预期，不代表迁移漏了。
+    ("assigned_at_ms", "0 AS assigned_at_ms"),
+    ("resolved_at_ms", "0 AS resolved_at_ms"),
+    ("verified_at_ms", "0 AS verified_at_ms"),
+    ("refused_at_ms", "0 AS refused_at_ms"),
+    ("closed_at_ms", "0 AS closed_at_ms"),
 )
 
 
@@ -232,6 +243,14 @@ def _issue_row(
             and not _text("archived_from_status")
         ),
         "verification_evidence": _text("verification_evidence"),
+        # 生命周期时间戳（037 §8.1）：缺列 / 老库 ⇒ 0（不改变既有键）。
+        "assigned_at_ms": _int(row["assigned_at_ms"]) if "assigned_at_ms" in keys else 0,
+        "resolved_at_ms": _int(row["resolved_at_ms"]) if "resolved_at_ms" in keys else 0,
+        "verified_at_ms": _int(row["verified_at_ms"]) if "verified_at_ms" in keys else 0,
+        # refused / closed 状态当前不可达（无写入口）：这两个键保留但恒为 0，
+        # 直到状态机真正支持对应迁移。
+        "refused_at_ms": _int(row["refused_at_ms"]) if "refused_at_ms" in keys else 0,
+        "closed_at_ms": _int(row["closed_at_ms"]) if "closed_at_ms" in keys else 0,
         "flow": str(row["flow"] or ""),
         # 目标版本：关系表的 active ``target`` 投影；没有 ⇒ None（不伪造「未分配」对象）。
         # ``target_version_id`` 是扁平便捷键，详情与列表同一口径。

@@ -6088,6 +6088,15 @@ def start(
 # ⑥ complete（Story 完成判定）
 # ══════════════════════════════════════════════════════════════════════════
 
+#: resolve 的正式事件名（0.1.4 正名）：落点状态是 ``resolved``。
+ACTION_ISSUE_RESOLVED = "issue.resolved"
+#: .. deprecated:: 0.1.4
+#:     ``story.completed`` 旧名与落点状态 ``resolved`` 不一致（真正 done 的事件叫
+#:     ``issue.done``）。兼容期（0.1.x）每次 resolve 仍随发一条 alias 事件，
+#:     payload 带 ``alias_of="issue.resolved"`` + ``deprecated=True``；**0.2 删除**。
+ACTION_STORY_COMPLETED_DEPRECATED = "story.completed"
+
+
 def complete(
     credential: subjects.Credential | None,
     *,
@@ -6173,6 +6182,7 @@ def complete(
                     conn=conn,
                     expected_revision=current,
                     surface="flow.commands.complete",
+                    now_ms=now,
                 )
             except gate.GateBlocked as blocked:
                 gate_result = blocked.result
@@ -6188,9 +6198,32 @@ def complete(
                 return _fail(exc.code, str(exc), **exc.detail)
 
             new_revision = int(resolved.get("revision") or current + 1)
+            payload = {
+                "status": flow_completion.STATUS_RESOLVED,
+                "gate_mode": resolved.get("gate_mode"),
+                "gates": resolved.get("gates", []),
+            }
+            # 正名事件：落点状态是 resolved，事件名就是 `issue.resolved`。
             _emit(
                 conn,
-                "story.completed",
+                ACTION_ISSUE_RESOLVED,
+                "issue",
+                story_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=new_revision,
+                payload=payload,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            # 兼容期（0.1.x）：同一次 resolve 同时发一条 deprecated alias 事件
+            # `story.completed`，payload 同语义 + alias_of / deprecated。
+            # 两条事件共用同一 before/after revision（revision 只 bump 一次）；0.2 删除。
+            _emit(
+                conn,
+                ACTION_STORY_COMPLETED_DEPRECATED,
                 "issue",
                 story_s,
                 subject=subject,
@@ -6198,9 +6231,9 @@ def complete(
                 before_rev=current,
                 after_rev=new_revision,
                 payload={
-                    "status": flow_completion.STATUS_RESOLVED,
-                    "gate_mode": resolved.get("gate_mode"),
-                    "gates": resolved.get("gates", []),
+                    **payload,
+                    "alias_of": ACTION_ISSUE_RESOLVED,
+                    "deprecated": True,
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
@@ -6394,7 +6427,7 @@ def archive(
     本命令只负责鉴权、版本校验与审计流水。
 
     🔴 037 卡 2 起「归档 = 收纳，不代表完成」：
-    ``done`` / ``closed`` 可自动归档；**其它状态提前归档必须人类授权**
+    ``done``（唯一终态）可自动归档；**其它状态提前归档必须人类授权**
     （``human_authorization_required``；原因可选，给了就永久留痕），且归档**不写**
     ``done``，只记录 ``archived_from_status`` / ``archive_reason`` / ``archived_by``。
     没有项目归属的老 Story 只判前两级 —— 它们不在项目角色体系里，强行要求项目角色
