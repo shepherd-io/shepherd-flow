@@ -168,7 +168,7 @@ def resolve_credential(
     if record.aud != want:
         # 刻意**不回显**两个 audience 值：受众字符串本身是部署内部信息。
         raise errors.unauthorized("audience_mismatch")
-    return subjects.Credential(
+    return subjects.build_credential(
         uid=record.uid,
         key_label=record.label,
         device_label=record.label,
