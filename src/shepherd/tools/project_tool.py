@@ -332,6 +332,27 @@ async def create_handler(
     })
 
 
+def _knowledge_notice(project_id: str) -> Optional[str]:
+    """未建库提示 · "no knowledge base yet" notice for a freshly created project.
+
+    口径（设计 §26.2）：**只提示，不创建**。建目录 / ``git init`` 都是有副作用的
+    操作，必须由人确认后另行调用 ``scaffold_project_kb(confirmed=True)`` ——
+    本函数**只**返回一句话，绝不 ``mkdir`` / ``git init`` / 改 ``project_kb``。
+
+    「已建好」= ``project_kb`` 有绑定且 ``repo_path`` 指向真仓库 ⇒ ``None``。
+
+    为什么要 ``try``：提示是**附加信息**，查不到不能把「项目已建成功」的结论
+    改写成失败（那会让调用方以为项目没建）。查不出来 ⇒ ``None``（不作任何断言）。
+    """
+    try:
+        from ..knowledge.scaffold import missing_kb_notice
+
+        return missing_kb_notice(project_id)
+    except Exception as exc:  # noqa: BLE001 - 提示失败不连累「已创建」这个事实
+        logger.warning("project_create: knowledge notice failed for %s: %s", project_id, exc)
+        return None
+
+
 def _create_now(
     req, name: str, description: str, paths: list, project_key: str, workspace_mode: str
 ) -> str:
@@ -342,6 +363,10 @@ def _create_now(
 
     ``workspace_mode='none'`` ⇒ **不挂任何路径**（校验阶段已保证 ``paths`` 为空）：
     管理型项目的「没有工作区」是创建时的事实，不是事后补出来的。
+
+    返回体恒带 ``knowledge_notice``：项目**未建知识库**时是可直接回给用户的一句话
+    （``knowledge.missing_notice``），已建好时是 ``None``。**只提示，不创建** ——
+    本函数不建目录、不 ``git init``、不动 ``project_kb``。
     """
     approved_by = f"{HUMAN_PREFIX}{req.decided_by}" if req.decided_by else f"{HUMAN_PREFIX}unknown"
     try:
@@ -388,6 +413,9 @@ def _create_now(
         "approval_id": req.id,
         "primary": next((p["path"] for p in added if p["role"] == project_store.ROLE_PRIMARY), ""),
         "paths": added,
+        # 未建库提示（**只提示，不创建**）：字段恒在（字符串或 null），语义稳定 ——
+        # 调用方据此问人「要不要建知识库」，而不是自己猜或静默建目录。
+        "knowledge_notice": _knowledge_notice(project.id),
         "message": (
             (
                 f"项目已创建（管理型，无工作区）· project created without a workspace: "
@@ -483,6 +511,8 @@ PROJECT_CREATE_TOOL_DEF: dict[str, Any] = {
         "workspace_mode（默认 integrated）/ paths（integrated **必须 ≥1 条**绝对路径，"
         "**第一条 = primary**；workspace_mode=\"none\" **必须为空** —— 管理型项目"
         "（计划 / 文档 / 讨论）没有工程，不需要假路径）\\n"
+        "结果里的 `knowledge_notice`：项目还没有知识库时是一句可直接转述的提示"
+        "（**只提示、不自动创建**），已建好时为 null。\\n"
         "Requires human authorization: sends a Feishu approval card and waits; "
         "nothing is created unless approved. `project_key` is mandatory and immutable. "
         "`paths` is required for integrated projects (first one becomes primary) and "

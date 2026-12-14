@@ -1,0 +1,288 @@
+"""项目知识库只读入口 · ``knowledge`` tool — view / search.
+
+设计依据 · Design: ``docs/design/project-kb-search.md`` §十
+上游 · Upstream: ``knowledge/search.py``（入口加载 / 事实表 / ripgrep 检索）
+
+一个工具两个动作（同一对象「一个项目的知识库」、同为零副作用、动作数 ≤ 2 ——
+不再去扩 ``workspace`` 的七个动作）:
+
+  =========  ===========  =====================================================
+  action     风险          做什么
+  =========  ===========  =====================================================
+  ``view``   read_only    加载 ``PROJECT.md`` + ``facts.yaml``（入口受 2000 token 硬上限）
+  ``search`` read_only    按检索词全文检索，命中带 ``path`` / ``line`` / ``snippet``
+  =========  ===========  =====================================================
+
+三条不变量（落在代码里，不靠调用方自觉）:
+
+  * **只读** —— 不写知识库、不建目录、不碰 ``project_kb`` 绑定：本模块**只有**
+    调用 ``search`` 的三个读函数，没有任何写路径；
+  * **不猜项目** —— 没有 project id ⇒ 直接报错；没有 ``project_kb.repo_path``
+    ⇒ 走 ``search.resolve_kb_root`` 的本地化报错。**绝不**拿当前 CWD 或团队知识库
+    顶替项目知识库：猜错等于把别人的知识当本项目的答案；
+  * **不给半截** —— ``PROJECT.md`` 超硬上限 / 缺失 ⇒ 该字段 ``null`` + 原因进
+    ``warnings``（截断后的入口会缺索引条目，读它的人以为自己看全了）。
+
+形状稳定：所有返回都是 JSON 字典，``status`` ∈ ``ok`` / ``partial`` / ``error``；
+错误一律带 ``error``（机器码）+ ``message``（可读原因），调用方无需分支猜结构。
+
+边界（**不做** · Out of scope）:
+
+  * 不建库（``scaffold.scaffold_project_kb`` 仍需人显式确认）；
+  * 不写候选知识（``workspace`` 工具的 ``knowledge`` 落点 / ``knowledge/inbox.py``）；
+  * 不做语义检索（一期只有字面全文检索，见 ``search.py`` §八）。
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from ..locales import LocaleManager
+from ..tools.tool_policy import (
+    CLASS_READ,
+    RISK_READ_ONLY,
+    declare,
+)
+from . import search as kb_search
+
+#: 动作词表（与 ``input_schema`` 的 enum 同源 —— 加动作只改这一处）.
+KNOWLEDGE_ACTIONS: tuple[str, ...] = ("view", "search")
+
+#: ``status`` 取值 · The three shapes of a successful-ish answer.
+STATUS_OK = "ok"            # 全部字段加载成功
+STATUS_PARTIAL = "partial"  # 有告警，但仍有东西可读（例如入口超限、事实表正常）
+STATUS_ERROR = "error"      # 什么都没读到 / 调用非法
+
+#: 机器码 · Machine-readable error codes（调用方按它分支，不解析文案）.
+ERROR_PROJECT_REQUIRED = "project_required"
+ERROR_QUERY_REQUIRED = "query_required"
+ERROR_UNKNOWN_ACTION = "unknown_action"
+ERROR_KB_UNAVAILABLE = "knowledge_unavailable"   # 未建库 / 目录不存在 / 检索失败
+ERROR_KB_UNREADABLE = "kb_unreadable"            # 库在，但入口与事实表都读不出来
+
+
+def _json(payload: dict[str, Any]) -> str:
+    """返回体统一 JSON（中文不转义，便于模型直接引用）."""
+    return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+
+
+def _error(code: str, message: str, **extra: Any) -> str:
+    """错误回执 —— ``status=error`` + 机器码 + 可读原因（形状与成功体同族）."""
+    return _json({"status": STATUS_ERROR, "error": code, "message": message, **extra})
+
+
+async def _handler(
+    action: str = "",
+    project: str = "",
+    query: str = "",
+    glob: str = "",
+    limit: int = 0,
+    context: int = kb_search.DEFAULT_CONTEXT,
+) -> str:
+    """读一个项目的知识库 · Read one project's knowledge base.
+
+    Args:
+        action: ``view``（入口 + 事实表）/ ``search``（全文检索）。
+        project: 项目 id（**必填**；不接受项目名，也不猜当前项目）。
+        query: ``search`` 的**字面**检索词（不做正则解释）。
+        glob: ``search`` 的路径过滤（如 ``decisions/*.md``；空 = 整库）。
+        limit: ``search`` 的结果条数上限（``0`` = 默认 20）。
+        context: ``search`` 每条命中上下各带几行（``0`` = 只要匹配行）。
+
+    Returns:
+        JSON 字符串 —— ``{"status": "ok"|"partial"|"error", ...}``。
+    """
+    locales = LocaleManager()
+    name = (action or "").strip().lower()
+    if name not in KNOWLEDGE_ACTIONS:
+        return _error(
+            ERROR_UNKNOWN_ACTION,
+            locales.t("knowledge.tool_unknown_action", action=(action or "(empty)")),
+        )
+
+    pid = (project or "").strip()
+    if not pid:
+        # 🔴 不猜项目：CWD / 团队知识库都不是「这个项目的知识库」
+        return _error(
+            ERROR_PROJECT_REQUIRED,
+            locales.t("knowledge.tool_project_required"),
+            action=name,
+        )
+
+    if name == "view":
+        return _view(pid, locales)
+    return _search(pid, query, glob, limit, context, locales)
+
+
+def _view(project_id: str, locales: LocaleManager) -> str:
+    """``view`` —— 入口 MOC + 机器事实（各自失败各自进 ``warnings``）."""
+    try:
+        root = kb_search.resolve_kb_root(project_id=project_id)
+    except kb_search.KnowledgeError as exc:
+        return _error(ERROR_KB_UNAVAILABLE, str(exc), action="view", project=project_id)
+
+    warnings: list[str] = []
+    doc: kb_search.ProjectDoc | None = None
+    try:
+        doc = kb_search.load_project_md(root=root)
+    except kb_search.KnowledgeError as exc:  # ProjectMdTooLarge 也是 KnowledgeError
+        warnings.append(str(exc))
+
+    facts: dict[str, Any] | None = None
+    try:
+        facts = kb_search.load_facts(root=root)
+    except kb_search.KnowledgeError as exc:
+        warnings.append(str(exc))
+
+    loaded = doc is not None or facts is not None
+    payload: dict[str, Any] = {
+        "status": STATUS_OK if not warnings else (STATUS_PARTIAL if loaded else STATUS_ERROR),
+        "action": "view",
+        "project": project_id,
+        "root": str(root),
+        "project_md": doc.as_dict() if doc is not None else None,
+        "facts": facts,
+        "warnings": warnings,
+    }
+    if not loaded:
+        # 库在，但入口与事实表都读不出来 ⇒ 不是「空库」，是「读不了」，要说清
+        payload["error"] = ERROR_KB_UNREADABLE
+        payload["message"] = locales.t(
+            "knowledge.tool_kb_unreadable",
+            details="; ".join(warnings),
+        )
+    return _json(payload)
+
+
+def _search(
+    project_id: str,
+    query: str,
+    path_glob: str,
+    limit: int,
+    context: int,
+    locales: LocaleManager,
+) -> str:
+    """``search`` —— 全文检索（命中必须带 ``path`` + ``line`` + ``snippet``）."""
+    text = (query or "").strip()
+    if not text:
+        return _error(
+            ERROR_QUERY_REQUIRED,
+            locales.t("knowledge.tool_query_required"),
+            action="search",
+            project=project_id,
+        )
+    globs = (path_glob or "").strip() or None
+    # 模型偶尔把数字写成字符串（"5"）—— 解析不了就按缺省走，不因为一个类型偏差
+    # 让整个检索失败（缺省是安全的：默认 20 条 / 上下 2 行）。
+    try:
+        asked = int(limit or 0)
+    except (TypeError, ValueError):
+        asked = 0
+    try:
+        lines_around = int(context)
+    except (TypeError, ValueError):
+        lines_around = kb_search.DEFAULT_CONTEXT
+    cap = asked if asked > 0 else kb_search.DEFAULT_MAX_RESULTS
+    try:
+        root = kb_search.resolve_kb_root(project_id=project_id)
+        hits = kb_search.search_project(
+            text,
+            globs,
+            cap,
+            max(0, lines_around),
+            root=root,
+        )
+    except kb_search.KnowledgeError as exc:
+        return _error(ERROR_KB_UNAVAILABLE, str(exc), action="search", project=project_id)
+    return _json({
+        "status": STATUS_OK,
+        "action": "search",
+        "project": project_id,
+        "root": str(root),
+        "query": text,
+        "glob": globs or "",
+        "count": len(hits),
+        "hits": hits,
+        "warnings": [],
+    })
+
+
+knowledge: dict[str, Any] = {
+    "name": "knowledge",
+    # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）─────────
+    # 两个动作都是只读、免审批、汇总回合可用 —— 读知识库不该比读文件更难。
+    "policy": declare(
+        tool="knowledge",
+        actions={
+            "view": {"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+            "search": {"risk": RISK_READ_ONLY, "summary_turn": True, "class": CLASS_READ},
+        },
+        hint="knowledge-read",
+    ),
+    "description": (
+        "读**某个项目**已有知识库的只读入口 · Read-only entry to a project's "
+        "knowledge base (one tool, two actions).\n\n"
+        "ACTION view: 按 project id 加载入口文件 PROJECT.md 与机器事实 facts.yaml。"
+        "入口有 2000 token 硬上限：超限/缺失时对应字段为 null，原因写进 warnings"
+        "（不返回半截入口）。\n"
+        "ACTION search: 按 project id + query 做**字面**全文检索（中文两字词可命中），"
+        "可选 glob 过滤路径、limit 限条数、context 定上下文行数；每条命中都带 "
+        "path + line + snippet（引用必须能指回原文，不许说「文档里提到过」）。\n\n"
+        "🔒 只读：不写知识库、不建目录、不改 project_kb 绑定；建成知识库要人显式确认"
+        "（workspace 工具的 knowledge 落点写候选知识，见 inbox）。\n"
+        "❗ 不猜项目：没有 project id、或该项目没建知识库 ⇒ 直接报错，绝不拿当前目录"
+        "或团队知识库顶替项目知识库。\n"
+        "Read-only: never writes the KB, never creates directories, never touches the "
+        "project_kb binding. It never guesses a project: no project id, or no KB bound "
+        "to that project, is an error — the CWD and the team knowledge base are NOT "
+        "substitutes for a project KB."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": list(KNOWLEDGE_ACTIONS),
+                "description": (
+                    "操作类型 · Action: view（入口 + 事实表）/ search（全文检索）"
+                ),
+            },
+            "project": {
+                "type": "string",
+                "description": (
+                    "项目 id（必填；先用 project_list 查）· Project id (required; "
+                    "find it with project_list) —— 不接受项目名，也不猜当前项目"
+                ),
+            },
+            "query": {
+                "type": "string",
+                "description": (
+                    "search 的字面检索词 · Literal search term for search "
+                    "（不做正则解释；中文两字词照常命中）"
+                ),
+            },
+            "glob": {
+                "type": "string",
+                "description": (
+                    "search 的路径过滤 · Path filter, e.g. decisions/*.md "
+                    "（空 = 整库）"
+                ),
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "search 结果条数上限（0 = 默认 20）· Max hits",
+            },
+            "context": {
+                "type": "integer",
+                "minimum": 0,
+                "description": (
+                    "search 每条命中上下各带几行（0 = 只要匹配行）· Context lines"
+                ),
+            },
+        },
+        "required": ["action", "project"],
+    },
+    "handler": _handler,
+}

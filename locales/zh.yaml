@@ -156,6 +156,7 @@ tool:
     remember: "记住"
     session_search: "查会话"
     workspace: "工作区"
+    knowledge: "知识库"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
     story_delete: "需求"
     story_archive: "归档需求"
@@ -661,6 +662,12 @@ knowledge:
   project_md_too_large: "项目入口文件已超过硬上限（估算 {tokens} 词元 > {limit}），拒绝加载。请把长内容移到决策 / 踩坑 / 结论三个分区，入口只留指针。"
   # 没有整理者时的每日告警：只进不出是**可见的失败**，不是兜底的理由。
   no_curator_notice: "该项目还没有指定知识库整理者：候选知识只进不出，已积压 {pending} 条。请指派整理者，或在配置里指定整理者智能体。"
+  # 只读入口（knowledge/tool.py · 查看 / 检索）：两个动作都只读。错误文案直接说
+  # 该修什么；本工具不猜项目 —— 当前目录与团队知识库都**不是**项目知识库的替身。
+  tool_project_required: "必须给项目编号：本工具不猜当前项目，也不拿当前目录或团队知识库顶替项目知识库。"
+  tool_query_required: "检索动作必须给检索词，不能为空。"
+  tool_unknown_action: "未知动作：{action}。可选「查看」（加载入口文件与事实表）或「检索」（全文检索）。"
+  tool_kb_unreadable: "知识库目录在，但入口文件与事实表都读不出来：{details}"
 
 
 # ── 工作区落点与临时区生命周期 · workspace/lifecycle.py ──────────────────────

@@ -603,3 +603,87 @@ async def test_cli_list_shows_the_project_in_subprocess(tmp_path):
     assert "sub-prj" in listed.stdout and "primary=/tmp/sub-ws" in listed.stdout
     shown = _run("show", "sub-prj")
     assert "created_by   cli:" in shown.stdout
+
+
+# ══ ⑥ 未建库提示（#26 收尾）· missing-KB notice on creation ═══════════
+#
+# 口径（docs/design/project-kb-scaffold.md §六）：**只提示，不创建**。
+# ``missing_kb_notice()`` 之前零调用点 —— 建完项目没人知道该建库；现在它落在
+# ``project_create`` 的返回体里（``knowledge_notice``），**绝不自作主张建库**。
+
+class TestKnowledgeNotice:
+    @staticmethod
+    def _projects_dir() -> Path:
+        from shepherd import paths
+
+        return Path(paths.get_projects_dir())
+
+    @pytest.mark.asyncio
+    async def test_created_project_carries_the_missing_kb_notice(self, env, tmp_path):
+        from shepherd.flow import project_store
+        from shepherd.locales import LocaleManager
+
+        result, _req, ok = await _approve_flow(
+            env,
+            pt.create_handler("no-kb-prj", "", [str(tmp_path / "ws")], project_key="NOKB"),
+        )
+        assert ok is True and result["status"] == "created"
+
+        assert "knowledge_notice" in result, "字段必须恒在（字符串或 null）"
+        assert result["knowledge_notice"] == LocaleManager().t("knowledge.missing_notice")
+
+        # 提示不是一次性事件：再问一次照样给（库里仍没有库 ⇒ 仍该问）
+        assert pt._knowledge_notice(result["id"]) == result["knowledge_notice"]
+
+        # 只提示：目录与绑定都没动
+        assert project_store.get_kb(result["id"]) is None
+        assert not (self._projects_dir() / result["id"] / "knowledge").exists()
+
+    @pytest.mark.asyncio
+    async def test_management_project_gets_the_notice_without_a_project_home(
+        self, env, tmp_path
+    ):
+        """``workspace_mode=none``（管理型，无路径）同样只提示 —— 不因提示强行建库."""
+        from shepherd.flow import project_store
+
+        result, _req, ok = await _approve_flow(
+            env,
+            pt.create_handler("mgmt-prj", "", [], project_key="MGMT", workspace_mode="none"),
+        )
+        assert ok is True and result["status"] == "created"
+        assert result["paths"] == []
+        assert result["knowledge_notice"], "管理型项目也可能要知识库，提示照样给"
+        assert not (self._projects_dir() / result["id"] / "knowledge").exists()
+        assert project_store.get_kb(result["id"]) is None
+
+    def test_notice_is_null_once_the_kb_is_really_there(self, tmp_path):
+        """已建库（绑定 + 真 git 仓库）⇒ ``None``；半成品（路径没了）仍提示."""
+        from shepherd.flow import project_store
+
+        project = P.create_project(
+            name="kb-ready",
+            description="",
+            created_by="human:ou_user",
+            project_key="KBR",
+            workspace_mode="none",
+        )
+        kb_dir = tmp_path / "kb"
+        (kb_dir / ".git").mkdir(parents=True)
+
+        project_store.set_kb(project.id, repo_path=str(kb_dir), vault_name=project.id)
+        assert pt._knowledge_notice(project.id) is None
+
+        # 半成品：绑定还在，但目录/仓库没了 ⇒ 仍算「未建好」，值得再问一次
+        (kb_dir / ".git").rmdir()
+        assert pt._knowledge_notice(project.id)
+
+    def test_notice_failure_never_breaks_a_successful_creation(self, monkeypatch):
+        """提示查不出来 ⇒ ``None``（**不**把「已建成功」改写成失败）."""
+
+        def _boom(project_id):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(
+            "shepherd.knowledge.scaffold.missing_kb_notice", _boom, raising=True
+        )
+        assert pt._knowledge_notice("whatever") is None
