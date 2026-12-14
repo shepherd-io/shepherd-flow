@@ -8,6 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.1.3] - 2026-12-14
+
+Flute reliability release: stop self-echo loops and empty turns, make outbound Flute calls honour the configured endpoint, and record the deployment/onboarding contract. The full release narrative and upgrade steps are in [docs/releases/v0.1.3.md](docs/releases/v0.1.3.md).
+
+### Changed
+
+- **Flute self-echo has one decision point.** `FluteAdapter.is_self_sender()` replaces the old `sender == agent_id` comparison. A matching `sender_uid` is authoritative when both sides know their uid; otherwise the legacy `shepherd:<handle>` text is normalised and compared exactly. Drops are logged with the message id and happen before receipt, audit or dispatch. The Flute server no longer replays a device's own messages, and WS frames use the same `message_payload()` shape as HTTP responses (`conversation_id` is the unified `cv_…` id; `replayed` and `seq` are the only WS additions) (#62, Flute #11).
+- **Receipt/ACK accounting accepts `unified_conv_id`.** The compatibility fallback keeps older clients from silently losing delivery accounting after the WS payload cleanup (Flute #11).
+- **Control and acknowledgement frames no longer trigger a turn.** `pong`, `sync_complete`, `sync_error`, `receipt_ack` and `receipt` are logged once and skipped (with `sync_error` at warning). Any frame carrying an unknown `event` is ignored instead of falling into the message branch, and a message frame must carry a non-empty `id` and `sender` before it can produce a receipt, an audit row or a dispatch (#63).
+- **One outbound Flute endpoint resolver.** `identity.flute_api_base()` resolves `SHEPHERD_FLUTE_ENDPOINT` → `deployment.flute.endpoint` → `http://127.0.0.1:8765` and appends `/api/v1` once. `send_message`, `list_flute_agents` and `FluteTransport` read it at call time; the hardcoded `FLUTE_ENDPOINT` constants are removed, so deployments with a remote Flute server no longer get a one-way channel (#60).
+- **Deployment and onboarding contract.** `deploy/nginx/flute.conf.template` records both WebSocket entrances, `/api/v1`, `/adapters/`, the registration write restrictions and `/join.md`, with a 26m body ceiling for the 25 MB file API. `deploy/README.md` explains each path and gives smoke tests; CI renders the template and runs `nginx -t`. `docs/ONBOARDING.md` is the single source for `/join.md`, with publish/check scripts using sha256, `flute_token_env` + `profile.env` as the credential form, and a split between live-account and lost-key adoption (Flute #9, Flute #10).
+
+### Fixed
+
+- Flute reconnect self-wake loops caused by comparing a legacy sender handle with the local uid (#62, Flute #11).
+- Empty agent turns and audit rows caused by control, ack and unknown event frames (#63).
+- Outbound `send_message` / `list_flute_agents` calls always targeting localhost on remote Flute deployments (#60).
+
 ## [0.1.2] - 2026-12-14
 
 Patch release for the single-team workspace model, the workspace lifecycle gate, and the project knowledge-base read entry. It also closes the issue-editing and project-creation gaps queued after 0.1.1. The full release narrative and upgrade steps are in [docs/releases/v0.1.2.md](docs/releases/v0.1.2.md).
@@ -241,7 +259,8 @@ Initial release — the core framework skeleton.
 - Commit history before 0.1.0 was squashed into the initial commit `c363a4c`.
 - The project was renamed from the working directory name to `shepherd-flow` in the initial commits; the Python package name is `shepherd`.
 
-[Unreleased]: https://github.com/shepherd-io/shepherd-flow/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/shepherd-io/shepherd-flow/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v0.1.3
 [0.1.2]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v0.1.2
 [0.1.1]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v0.1.1
 [0.1.0]: https://github.com/shepherd-io/shepherd-flow/releases/tag/v0.1.0
