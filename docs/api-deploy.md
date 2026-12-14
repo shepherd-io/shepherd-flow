@@ -107,6 +107,31 @@ sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
 > 只读连接会读不动，`--check` 会把「七张表全缺」报成 `ready:false` —— 那是 §7 排障第 2 条 的
 > WAL 缺口，不是迁移问题。写侧在跑的时候做这一步。
 
+### 2.1 升级时的身份账本步骤（0.1.4 起）
+
+升级后授权层不再解析旧 profile 名（#74 定调），存量数据要按固定顺序做一次性显式清理
+（全部在**写侧**执行，先 dry-run 再 `--apply`）：
+
+```bash
+# 1) 先导入 agent 身份（存量 profiles/*/agent.json → identities + 别名，幂等）
+shepherd ownership import-agents
+shepherd ownership import-agents --profiles-dir /path/to/profiles
+
+# 2) 再迁移 project_members 里的旧 profile 名别名（缺省 dry-run）
+shepherd ownership migrate-member-aliases --by <human_uid>
+shepherd ownership migrate-member-aliases --apply --by <human_uid>
+
+# 3) 最后回填授权（既有命令，缺省 dry-run）
+shepherd ownership backfill-grants
+shepherd ownership backfill-grants --apply
+```
+
+顺序不能反：**先导入 agent 身份 → 再迁移成员别名 → 最后回填授权**。`--by` 必须用
+身份账本里的 **active human uid**（`kind=human` 且 `status=active`），`--apply` 时会校验，
+不合法直接拒绝退出非零。别名解析只认 `identity_legacy_aliases` 的唯一匹配；ambiguous /
+unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。`migrate-member-aliases`
+不动 `pending_grants`，也不新增表/列/迁移。
+
 ---
 
 ## 3. 用户、组与权限（照抄）
