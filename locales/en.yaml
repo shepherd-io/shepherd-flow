@@ -167,6 +167,7 @@ tool:
     remember: "remember"
     session_search: "session search"
     workspace: "workspace"
+    knowledge: "knowledge"
   label_plain:                           # icon-free labels (approval tools) · 无图标 label（审批工具用）
     story_delete: "delete"
     story_archive: "archive"
@@ -668,6 +669,12 @@ knowledge:
   # Daily warning when no curator is assigned: only-in-never-out is a VISIBLE failure,
   # not a reason to fall back to some default agent.
   no_curator_notice: "This project has no knowledge-base curator assigned, so candidate knowledge is piling up in the inbox ({pending} pending). Assign a curator, or set the curator agent in the config."
+  # Read-only entry (knowledge/tool.py · view / search): both actions only read.
+  # Errors name what to fix; the tool never guesses a project — the current
+  # directory and the team knowledge base are NOT substitutes for a project KB.
+  tool_project_required: "A project id is required (project=...). This tool does not guess the current project, and neither the current directory nor the team knowledge base substitutes for a project knowledge base."
+  tool_query_required: "The search action needs a search term; it cannot be empty."
+  tool_unknown_action: "Unknown action: {action}. Use view (load PROJECT.md and the fact table) or search (full-text search)."
 
 
 # ── Workspace landing zones & scratch lifecycle · workspace/lifecycle.py ────

@@ -85,6 +85,18 @@ remote，否则只存在于本机。
 调用方拿到非 `None` 后把话术回给用户，用户确认（例如回复「创建」）后再调
 `scaffold_project_kb(..., confirmed=True)`。
 
+**落在哪**（#26 收尾补齐的接线）：`project_create` 的**成功返回体**字段
+`knowledge_notice` —— 字段恒在，值是上面那句话或 `null`：
+
+- 新项目还没建库（含 `workspace_mode="none"` 的管理型项目）⇒ 一句提示，
+  智能体据此问人「要不要建知识库」；
+- 已建库 ⇒ `null`；**半成品**（绑定在、目录或 `.git` 没了）仍算未建好 ⇒ 仍提示；
+- 提示查询本身失败 ⇒ `null`（**只提示**，不能把「项目已建成功」改写成失败）。
+
+🔴 这条接线**只返回文字**：不 `mkdir`、不 `git init`、不写 `project_kb`。
+「项目目录下凭空多出 `knowledge/`」是 `tests/test_project_entry.py::TestKnowledgeNotice`
+的失败信号，不是功能。
+
 ## 七、边界
 
 - **不做检索 / 加载**：`PROJECT.md` 硬上限、`facts.yaml` 解析、ripgrep 命中在 C8

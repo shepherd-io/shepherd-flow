@@ -42,6 +42,13 @@ from ..tools.db_query import db_query_tool
 #   docs/design/workspace-scratch-lifecycle.md：知识默认进 knowledge/inbox，
 #   scratch / handoff 有 TTL，任务完成前必须逐项处置（闸门在 issue_flow 与 kanban）。
 from ..workspace.tool import workspace as WORKSPACE_TOOL
+# knowledge: 项目知识库**只读**入口（单工具两动作 —— view / search）。在此之前
+#   knowledge/search.py 只有 rollout.py 一个调用点：库建好了，运行中的智能体却
+#   没有工具能读它。这里只读：不建库、不写库、不碰 project_kb 绑定。
+# knowledge: the read-only entry to a project's knowledge base (one tool, two
+#   actions — view / search). Before this, knowledge/search.py had exactly one
+#   caller (rollout.py): the KB existed but a running agent had no way to read it.
+from ..knowledge.tool import knowledge as KNOWLEDGE_TOOL
 from ..config_loader import (
     DEFAULT_CLOSEOUT_TURNS,
     DEFAULT_LENGTH_CONTINUATION_MAX,
@@ -117,6 +124,13 @@ def _build_registry() -> ToolRegistry:
     # workspace: landing zones + scratch lifecycle (one tool, seven actions; reads
     #   declared read_only, writes safe_write — per-action policy, not per tool).
     registry.register(WORKSPACE_TOOL)
+    # knowledge: 同一个「项目知识库对象」的**读**侧（两动作 · §3.4 判据 4）。
+    #   写侧在 workspace（knowledge 落点 = inbox），读侧在这里 —— 分开是因为
+    #   风险不同：读永远放行，写要经过整理者；合并会让「读」被写的门禁连累。
+    # The read side of the same project-KB object (two actions). The write side
+    # lives in workspace (knowledge landing zone = inbox); splitting them keeps
+    # reads ungated instead of inheriting the write side's gate.
+    registry.register(KNOWLEDGE_TOOL)
     # ── Story tools ──
     # story: 需求工具（单工具六动作 · §3.4 判据 4 —— 同一对象、同风险、≤ 8 动作）
     #   create / list / view / bind / flow_bind / owner 六兄弟合并；旧名不外露。

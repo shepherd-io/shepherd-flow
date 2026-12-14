@@ -221,6 +221,9 @@ TOOL_ICONS: dict[str, str] = {
     # 工作区落点与临时区生命周期（workspace 工具）：🗂️ = 三类落点分格存放。
     # 与 story_archive 共图（归档/落点同属「收起来」），工具名仍可判别。
     "workspace": "🗂️",
+    # 项目知识库只读入口（knowledge 工具）：📔 = 翻开的项目笔记。
+    # 与 read_file 的 📖 / skill 的 📚 区分 —— 一个读文件、一个读技能、一个读项目库。
+    "knowledge": "📔",
     # 牧笛收尾**声明**（投递归属）：声明 = 交出去的那条终结答复 ⇒ 终点旗。
     "declare_closure": "🏁",
 }
@@ -256,6 +259,10 @@ TOOL_ACTION_ICONS: dict[str, dict[str, str]] = {
     "skill": {
         "view": "👀",
         "list": "📋",
+    },
+    "knowledge": {
+        # 查看类例外：读入口文件换成 👀；search 回落工具图标 📔（检索不是「查看」）。
+        "view": "👀",
     },
     "process": {
         "list": "📋",

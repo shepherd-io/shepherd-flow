@@ -1,7 +1,7 @@
 # 项目知识库检索 · Project knowledge-base search
 
-> 对应代码：`src/shepherd/knowledge/search.py`
-> 对应验收：`tests/test_kb_search.py`
+> 对应代码：`src/shepherd/knowledge/search.py`、`src/shepherd/knowledge/tool.py`（只读入口）
+> 对应验收：`tests/test_kb_search.py`、`tests/test_kb_tool.py`（工具层）
 > 上游：`knowledge/scaffold.py`（布局与文件约定）、`flow/project_store.py`（`project_kb` 绑定）
 > 阶段：项目归属 + 知识库推进序列的 C8（只做检索与入口加载，不做向量索引）
 
@@ -122,10 +122,44 @@ databases: [{engine: "sqlite", path: "data/example.db"}]
 - **不判断**「查到了就算答案」——命中是线索，回答要指回原文；
 - **不写**知识库（只读模块）。
 
-## 十、验证
+## 十、只读入口：`knowledge` 工具
+
+检索协议在库里，但**运行中的智能体需要一条工具通道**才能用它 —— 在此之前
+`search.py` 只有 `rollout.py` 一个调用点：库建好了，会话里的模型却读不到。
+
+一个工具两个动作（`docs/design/tool-system.md` §3.4 判据 4：同一对象、同风险、≤ 8 动作）：
+
+| action | 风险 | 做什么 |
+|---|---|---|
+| `view` | `read_only` | 加载 `PROJECT.md` + `facts.yaml` |
+| `search` | `read_only` | 按 `query`（可选 `glob` / `limit` / `context`）全文检索 |
+
+**为什么不并进 `workspace`**：`workspace` 已有 7 个动作且都带写面（落点 / 提升 / 丢弃 /
+延后 / 清扫）。读知识库与写候选知识是**风险不同**的两件事，合并会让「读」继承「写」的门禁。
+
+返回体 `status` 三态（形状稳定，调用方不猜结构）：
+
+- `ok` —— 全部读到了；
+- `partial` —— 有 `warnings`，但仍有东西可读（**入口超 2000 token / 缺失**就在这里：
+  `project_md=null`，事实表照常给）；
+- `error` —— 什么都没读到或调用非法，带机器码 `error` + 可读 `message`
+  （`project_required` / `query_required` / `unknown_action` / `knowledge_unavailable` /
+  `kb_unreadable`）。
+
+三条硬边界：
+
+- **只读**：模块里只有 `resolve_kb_root` / `load_project_md` / `load_facts` /
+  `search_project` 四个调用，没有任何写盘原语（`tests/test_kb_tool.py` 用 AST 守）；
+- **不猜项目**：`project` 必填；未建库 / 目录不存在 ⇒ 报错，**不回落**当前目录，
+  也不拿团队知识库顶替 —— 猜错等于把别人的知识当本项目的答案；
+- **不给半截**：超限入口整份拒绝（截断后的 MOC 会缺索引条目，读它的人以为自己看全了）。
+
+状态图标 `📔`（`tool.label.knowledge`：知识库 / knowledge）；`view` 走查看类图标例外 `👀`。
+
+## 十一、验证
 
 ```bash
-pytest tests/test_kb_search.py -q
+pytest tests/test_kb_search.py tests/test_kb_tool.py -q
 python -m shepherd.locales check
 ```
 
@@ -134,4 +168,6 @@ python -m shepherd.locales check
 - 超时 ⇒ 空列表；`rg` 缺失 ⇒ 降级扫描，与 rg 路径的 `(path, line)` 逐条一致；
 - `PROJECT.md` 超限 ⇒ 拒绝加载 + 告警，检索仍然可用；
 - `facts.yaml` 形状不对 ⇒ 明确报错；未知分区保留；
-- 按 `project_id` 能找到绑定库；未建库 ⇒ 本地化提示（不自动建库）。
+- 按 `project_id` 能找到绑定库；未建库 ⇒ 本地化提示（不自动建库）；
+- 工具层：`view` / `search` 各一条正向用例，入口超限与缺失各一条降级用例，
+  加「跑完目录树逐文件不变 + `project_kb` 绑定不变」的只读判据。
