@@ -776,6 +776,35 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
             "网关在 import 期解析一次 ⇒ 改了要重启网关；非法值报错不静默回退"
         ),
     ),
+    "workspace.scratch_ttl_hours": _S(
+        "int", min=1, writable_by="human",
+        note=(
+            "scratch 文件过期小时数（默认 24）；过期先进 "
+            "scratch/quarantine/<日期>/ 再等 quarantine_ttl_days。"
+            "workspace/lifecycle.py::ttl_settings 每次清扫现读"
+        ),
+    ),
+    "workspace.handoff_ttl_days": _S(
+        "int", min=1, writable_by="human",
+        note=(
+            "handoff 文件过期天数（默认 7）；交接产物给下一个人留出窗口。"
+            "workspace/lifecycle.py::ttl_settings 每次清扫现读"
+        ),
+    ),
+    "workspace.quarantine_ttl_days": _S(
+        "int", min=1, writable_by="human",
+        note=(
+            "隔离区存活天数（默认 7）；到期才真删 —— 知识库永不自动清理。"
+            "workspace/lifecycle.py::ttl_settings 每次清扫现读"
+        ),
+    ),
+    "workspace.scratch_gate": _S(
+        "bool", writable_by="human",
+        note=(
+            "完成闸门开关（默认 true）：scratch 有未处置文件时拒绝 story_flow complete / "
+            "看板完成。workspace/gate.py::gate_enabled 每次完成现读"
+        ),
+    ),
     "language": _S("str", optional=True, enum=("zh", "en"), writable_by="human", note="缺省 zh"),
     "developer_mode": _S("bool", optional=True, writable_by="human", note="只认显式 true（SelfGuard 开发者模式）"),
     "agent.handle_suffix": _S("str", optional=True, writable_by="human", note="本机 handle 后缀（安装器写入）"),

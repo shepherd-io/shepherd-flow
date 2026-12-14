@@ -37,6 +37,11 @@ from ..tools import (
 # the tail of `_build_registry`).
 from ..tools import tool_policy
 from ..tools.db_query import db_query_tool
+# workspace: 工作面工具（单工具七动作 —— write / promote / discard / defer /
+#   check / duplicates / sweep）。落点与临时区生命周期见
+#   docs/design/workspace-scratch-lifecycle.md：知识默认进 knowledge/inbox，
+#   scratch / handoff 有 TTL，任务完成前必须逐项处置（闸门在 issue_flow 与 kanban）。
+from ..workspace.tool import workspace as WORKSPACE_TOOL
 from ..config_loader import (
     DEFAULT_CLOSEOUT_TURNS,
     DEFAULT_LENGTH_CONTINUATION_MAX,
@@ -107,6 +112,11 @@ def _build_registry() -> ToolRegistry:
     # "same risk / no approval" criterion). Reads are ungated; publishing is
     # role-gated inside the tool (standard callers denied, no writes).
     registry.register(SKILL_TOOL_DEF)
+    # workspace: 落点 + 临时区生命周期（单工具七动作 · §3.4 判据 4：同一对象、
+    #   读动作与写动作分开声明 —— check/duplicates 是 read_only，其余 safe_write）。
+    # workspace: landing zones + scratch lifecycle (one tool, seven actions; reads
+    #   declared read_only, writes safe_write — per-action policy, not per tool).
+    registry.register(WORKSPACE_TOOL)
     # ── Story tools ──
     # story: 需求工具（单工具六动作 · §3.4 判据 4 —— 同一对象、同风险、≤ 8 动作）
     #   create / list / view / bind / flow_bind / owner 六兄弟合并；旧名不外露。

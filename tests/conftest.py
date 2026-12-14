@@ -61,6 +61,13 @@ for _env_var, _file_name in (
 os.environ.setdefault(
     "SHEPHERD_PROJECTS_DIR", os.path.join(_TEST_HOME, ".shepherd", "projects")
 )
+# 工作区根（#t/workspace 单团队）**会话级**同样钉到临时目录：完成闸门
+# （workspace/gate.py）会读 ``SHEPHERD_WORKSPACE`` / ``workspace.mode`` 推导出的
+# 团队根 —— 不隔离的话，开发者机器上**真实**的 scratch/ 会让「故事完成」类用例
+# 因为别人的临时文件而假红（也会让测试读到生产知识库）。
+os.environ.setdefault(
+    "SHEPHERD_WORKSPACE", os.path.join(_TEST_HOME, ".shepherd", "workspaces", "team")
+)
 
 
 def _temp_db_path(tmp_path, *parts: str) -> str:

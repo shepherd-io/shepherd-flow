@@ -62,17 +62,22 @@ compatibility: "Requires search/read/write/patch/terminal/todo tools"
 
 ```
 {workspace}/
-├── context/          ← 共享语言文档 (Phase 1)
-├── prd/              ← PRD 文档 (Phase 2)
-├── handoff/          ← 交接文档 (Phase 5)
-├── reviews/          ← 架构巡检报告 (Side B)
-├── proto/            ← 快速原型 (Side A)
-└── projects/{name}/  ← 项目级产出物
-    ├── context/
-    ├── prd/
-    ├── handoff/
-    └── reviews/
+├── knowledge/inbox/  ← 持久的 Markdown / 设计 / 决策文档（默认落点，整理者合并）
+├── scratch/<owner>/  ← 日志 / 下载 / 生成图片 / 一次性脚本（24h TTL，过期进隔离区）
+├── handoff/<owner>/  ← 交给下一个智能体 / 阶段的中间产物（7d TTL）
+└── projects/{name}/  ← 项目级产出物（项目知识库：projects/<id>/knowledge）
 ```
+
+落点用 `workspace` 工具显式声明，**不要靠猜**：
+
+- 文档（context / prd / 决策 / 复盘）：`workspace(action='write', kind='knowledge', path='<文件名>.md')`
+  —— Markdown 可省略 `kind`（默认就是 knowledge，落 `knowledge/inbox/`）
+- 日志、下载、生成图片、一次性脚本：`workspace(action='write', kind='scratch', path='run.log')`
+- 交接给下一个智能体：`workspace(action='write', kind='handoff', path='fix-<feature>.md')`
+
+⚠️ **`scratch/` 里的东西必须在任务完成前逐项处置**：`promote`（进知识库）/
+`discard`（进隔离区）/ `defer`（带到期时间与理由）。否则 `story_flow(action='complete')`
+会被临时区闸门拦下（`scratch_not_settled`）—— 这是机制，不是建议。
 
 项目检测规则：用户提到项目名 → 用项目子目录；否则检测 git repo 名；都没有 → 放扁平目录。
 

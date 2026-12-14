@@ -440,6 +440,35 @@ issue）时落盘，内容不一致才原子重写；落盘失败只记 warning�
   profile fallback / 非法值报错 / 不建目录）+ `tests/test_workspace_fallback.py`
   （空值语义在两种模式下的工具锚点）。
 
+#### 工作区内的三类落点（`knowledge` / `scratch` / `handoff`）
+
+根之下按**生命周期**分区，落点由调用方显式声明（不猜文件名）：
+
+| 落点 | 内容 | 生命周期 |
+|---|---|---|
+| `knowledge/inbox/` | 持久文档（设计 / 决策 / 复盘）：智能体只写收件箱 | 永不自动清理 |
+| `scratch/<owner>/` | 日志 / 下载 / 生成图片 / 一次性脚本 / 临时导出 | `workspace.scratch_ttl_hours`（默认 24h）⇒ 隔离区 |
+| `handoff/<owner>/` | 交给下一个智能体 / 阶段的中间产物 | `workspace.handoff_ttl_days`（默认 7d）⇒ 隔离区 |
+
+四个实例级键（默认值只在 `config_loader.DEFAULT_CONFIG`）：
+
+| 键 | 默认 | 语义 |
+|---|---|---|
+| `workspace.scratch_ttl_hours` | `24` | scratch 过期小时数 |
+| `workspace.handoff_ttl_days` | `7` | handoff 过期天数 |
+| `workspace.quarantine_ttl_days` | `7` | 隔离区存活天数（进隔离后满这个天数才删） |
+| `workspace.scratch_gate` | `true` | 完成闸门：scratch 未处置干净则拒绝完成（`story_flow complete` / 看板完成） |
+
+- **过期不直删**：先移到 `scratch/quarantine/<YYYYMMDD>/<owner>/` 并输出清单，隔离再过期才删；
+  `knowledge/` 永不自动清理。
+- **移动语义**：`knowledge promote` 是移动（源文件消失）；同内容重复只留知识库一份。
+- **闸门只装在智能体侧**：接口层完成（`POST …/transitions/resolve`）不读工作区 —— 远程调用方
+  没有 scratch。工作区一侧用 `shepherd workspace scratch check` 单独看。
+- 设计全文：[workspace-scratch-lifecycle.md](workspace-scratch-lifecycle.md)
+- 判据：`tests/test_workspace_lifecycle.py`（落点 / 移动 / TTL / 重复 / 账本）+
+  `tests/test_workspace_gate_wiring.py`（完成闸门接入点 + CLI 退出码）
+  （空值语义在两种模式下的工具锚点）。
+
 ---
 
 ## 四、配置校验

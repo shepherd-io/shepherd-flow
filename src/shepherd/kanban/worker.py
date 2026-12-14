@@ -73,6 +73,26 @@ class Worker:
             else:
                 summary = f"Worker executed task: {task.title}"
 
+            # ── 🧹 临时区闸门（完成前必须逐项处置 scratch）──────────────────
+            # 不静默完成：有未处置文件 ⇒ 直接 blocked（**不重试** —— 重试只会
+            # 烧掉预算再撞同一面墙），并把清单与三种处置写进 comment 让人/模型接手。
+            from ..workspace import gate as _scratch_gate
+
+            try:
+                _scratch_gate.require_settled(
+                    task_id=self.task_id, agent=task.assignee or ""
+                )
+            except _scratch_gate.ScratchGateError as scratch_blocked:
+                data.update_task_status(self.task_id, "blocked")
+                message = (
+                    f"SCRATCH_NOT_SETTLED: {len(scratch_blocked.paths)} file(s) still "
+                    f"need a disposition: {', '.join(scratch_blocked.paths[:20])}\n"
+                    f"{_scratch_gate.hint_text()}"
+                )
+                data.add_comment(self.task_id, "worker", message)
+                logger.warning("Worker blocked on scratch gate: %s", self.task_id)
+                return message
+
             # Complete the task
             data.update_task_status(
                 self.task_id, "done",

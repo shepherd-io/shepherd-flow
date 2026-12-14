@@ -37,6 +37,8 @@ from ..flow.db import (
     write_progress_log,
 )
 from ..flow.gate import GateBlocked as _GateBlocked
+# 工作区临时区闸门（完成前必须逐项处置 scratch · 设计 workspace-scratch-lifecycle）
+from ..workspace import gate as _scratch_gate
 
 logger = logging.getLogger(__name__)
 
@@ -790,6 +792,26 @@ async def complete_handler(
                 "This is a hard gate — no exceptions."
             ),
         }, ensure_ascii=False)
+
+    # ── 🧹 临时区闸门（工作区生命周期 · 设计 workspace-scratch-lifecycle §3）──────
+    # 「完成」前必须逐项处置本智能体 / 本需求单留在 scratch 里的文件；
+    # 否则拒绝**静默**完成（漏整理一次就漏一次，提示词挡不住）。
+    # 三道：promote（进知识库）/ discard（进隔离区）/ defer（带到期时间与理由）。
+    try:
+        _scratch_gate.require_settled(story_id=story_id, agent=_PROFILE)
+    except _scratch_gate.ScratchGateError as scratch_blocked:
+        return json.dumps(
+            {
+                "completed": False,
+                "blocked": True,
+                "error": _scratch_gate.CODE_SCRATCH_NOT_SETTLED,
+                "story_id": story_id,
+                "story_title": story.title,
+                "unhandled": scratch_blocked.report.get("unhandled") or [],
+                "hint": _scratch_gate.hint_text(),
+            },
+            ensure_ascii=False,
+        )
 
     try:
         resolved = _completion.resolve_issue(

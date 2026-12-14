@@ -34,6 +34,16 @@
 
 ---
 
+## 2026-12-14: 工作区落点显式化 + 临时区完成闸门
+
+- **Status**：accepted（落地 [工作区落点与临时区生命周期](design/workspace-scratch-lifecycle.md) · `src/shepherd/workspace/`（`layout` / `lifecycle` / `gate` / `tool`）、`src/shepherd/core/loop.py`、`src/shepherd/tools/issue_flow.py`、`src/shepherd/kanban/tools.py`、`src/shepherd/kanban/worker.py`、`src/shepherd/cli.py`、`tests/test_workspace_lifecycle.py`、`tests/test_workspace_gate_wiring.py`）
+- **Context**：本机制之前，「文件该落在哪」只写在文档和技能提示词里，没有任何机制回答。于是出现两类无人兜底的事故：临时日志 / 下载 / 草稿与持久文档混在一起，任务完成后没人知道哪些还有用；需要留下的文档被手工复制进知识库后两边各留一份。三条备选：(1) **继续用提示词提醒模型「记得整理」** —— 已经证明漏一次就漏一次，且没有任何东西会报错；(2) **按扩展名 / 内容语义自动分拣** —— 猜错是单向风险：持续文档被误判为临时会被清掉，临时垃圾被误判为持久会污染知识库并跟着备份；(3) **落点由调用方显式声明（`kind`）+ 临时区带 TTL + 完成前逐项处置**。
+- **Decision**：选 (3)。工作区根下分三类落点：`knowledge/inbox/`（永不自动清理）、`scratch/<owner>/`（24h）、`handoff/<owner>/`（7d），`owner` 为 `task-<id>` / `story-<id>` / `agent-<profile>`。唯一允许的缺省是「Markdown ⇒ knowledge」，其余后缀必须显式给 `kind`。`promote` 是**移动**（同 FS `os.replace`，跨 FS 复制 + fsync + sha256 校验 + 删源），同内容（比 sha256，不比文件名）已在知识库时删临时侧并记 `duplicate`。过期先进 `scratch/quarantine/<date>/`，隔离再过期才删。完成闸门只装在**智能体侧**完成入口（`story_flow(complete)` / `kanban_complete` / kanban worker），接口层完成（`POST …/transitions/resolve`）明确不接：远程调用方没有本地 scratch，把服务器目录塞进 API 完成语义会让远程调用被本地文件阻塞。
+- **Consequences**：好处是三类事都变成可检查状态 —— 落点可查（`check`）、副本可查（`duplicates`）、漏整理会被拒绝完成（`scratch_not_settled` + 逐文件清单 + 三种处置提示）。代价：(a) 非 Markdown 写入必须多说一个参数，工具调用失败会多一轮；(b) 每次完成多一次工作区扫描（按 owner 目录，通常个位数文件）；(c) `defer` 是「约定」不是免死金牌 —— 到期后重新算未处置；(d) 语义去重仍不做：改了内容又改名的副本发现不了（留给整理者）。闸门有开关 `workspace.scratch_gate`（默认 true），关掉即接受「模型可能忘记整理」。
+- **相关**：[工作区落点与临时区生命周期](design/workspace-scratch-lifecycle.md) · [配置与实例管理](design/configuration.md#工作区内的三类落点knowledgescratchhandoff) · [项目知识库收件箱](design/project-kb-inbox-curator.md) · [发布门禁](design/release-gate.md)
+
+---
+
 ## 2026-12-13: 授权级进入运行时 gate（`acting_as` + owner 天花板）
 
 - **Status**：accepted（落地 [智能体归属 · §八](design/agent-ownership.md#八运行时判定核验链从五级变六级28-p1b--51-p5a) · `src/shepherd/flow/grant_policy.py`、`src/shepherd/flow/subjects.py`（`_check_grant` / `_check_project` 的 `owner_ceiling`）、`src/shepherd/api/auth.py`（`X-Shepherd-Acting-As`）、`src/shepherd/api/errors.py`、`src/shepherd/identity_ownership.py`（`backfill_default_grants`）、`tests/test_grant_policy.py`、`tests/test_subjects_ownership_gate.py`）

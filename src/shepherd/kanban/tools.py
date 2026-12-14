@@ -172,6 +172,27 @@ async def kanban_complete(
     except KeyError as e:
         return json.dumps({"error": str(e)})
 
+    # ── 🧹 临时区闸门 · Scratch gate ──────────────────────────────────────
+    # 完成前必须逐项处置**该任务**留在 scratch 里的文件（promote / discard /
+    # defer）。拒绝静默完成：漏整理一次就漏一次，靠提示词挡不住。
+    # Design: docs/design/workspace-scratch-lifecycle.md §3
+    from ..workspace import gate as _scratch_gate
+
+    try:
+        _scratch_gate.require_settled(task_id=task_id, agent=task.assignee or "")
+    except _scratch_gate.ScratchGateError as scratch_blocked:
+        return json.dumps(
+            {
+                "completed": False,
+                "error": scratch_blocked.code,
+                "task_id": task_id,
+                "unhandled": scratch_blocked.report.get("unhandled") or [],
+                "hint": _scratch_gate.hint_text(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
     extra: dict[str, Any] = {
         "completed_at": _now(),
     }
