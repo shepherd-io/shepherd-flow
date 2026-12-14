@@ -208,6 +208,29 @@ F4 / F5 / F6）：
 `continue` 正是此前过滤失效无从发现的原因。回声在入站收据之前拦掉 —— 收据只为
 「对端到达的帧」负责。
 
+### 3.9 入站：控制帧与未知事件默认不进消息分支（#63）
+
+**事件帧和消息帧共用一条通道**，没有信封（envelope）判别字段。接线前的接收循环只有
+两条 event 白名单（`connected` / `protocol_status`），**其余帧一律掉进消息分支** ——
+而事件帧没有 `id` / `sender` / `type`，于是每条都换来：一张空收据 + 一条入站审计 +
+一次**空 turn**（prompt 组装 + 模型调用）。实测 90 分钟 14 次，全部集中在重连窗口
+（正是 `pong` / `sync_complete` / `receipt_ack` 最密的时候），成本隐形、无报错。
+
+现在的判据（`adapter.py` 的 `_CONTROL_EVENTS` / `_LOUD_CONTROL_EVENTS`）：
+
+- **带 `event` 的帧不是消息**（消息由 `id` + `sender` 定义）。
+- **已知控制帧**（`pong` / `sync_complete` / `sync_error` / `receipt_ack` / `receipt`）：
+  只留**一行**日志后 `continue`；不进 `note_inbound_receipt`、不写入站审计、不派发。
+- `sync_error` 是唯一走 **warning** 的控制帧：它意味着重连窗口内的消息**没有补发成功**，
+  静默丢掉等于「消息丢了但没人知道」。其余只在 debug 级留痕（默认不输出）。
+- **未知 event 默认忽略**（debug 一行后 `continue`）：将来服务端新增 event 不再默认变成
+  客户端事故 —— 白名单漏一个就烧一次 token 是不可接受的默认值。
+- **消息帧形状校验**：进消息分支前要求 `id` 非空且 `sender` 去空白后非空。缺任一项 ⇒
+  一行 warning（带帧自己的 `event` 键，缺失写 `event=<none>`）+ `continue`，**不留
+  收据、不写审计、不派发** —— 这条帧不是消息，派发它只会得到 `from=` 空串的入站。
+- 顺序不变：`connected` / `protocol_status` → 控制帧与未知事件 → 形状校验 →
+  `is_self_sender` → 收据 → 路由。self-echo 判据仍在收据之前、仍在合法消息上判定。
+
 ---
 
 ## 四、边界与不变量
@@ -236,6 +259,16 @@ python -m pytest tests/test_flute_self_echo.py tests/test_flute_inbound_receipt.
 
 覆盖：`sender_uid` 命中 / 不命中、legacy `sender` 命中 / 差一字符不命中、接收循环
 必须调用统一判据（spy）、以及「重连补发自己的消息 ⇒ 0 个 inbound turn」。
+
+**控制帧与未知事件（#63）**：
+
+```
+python -m pytest tests/test_flute_control_frames.py -q
+```
+
+覆盖：5 个控制帧各自 0 派发 / 0 收据 / 0 审计 / 恰好一行日志（`sync_error` 为 warning）、
+未知 event（`heartbeat_v2`）不派发、缺 `id` / 缺 `sender` 的帧一行 warning 后拒掉、
+`connected` / `protocol_status` 行为不变、混合帧序列派发次数 == 消息帧数。
 
 **新增用例**（命名随实现，落在 `tests/`）逐条对应本节的设计：
 
