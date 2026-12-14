@@ -8,6 +8,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.1.4] - 2026-12-14
+
+Permissions, audit, upstream retry and lifecycle bookkeeping release. The full release narrative and upgrade steps are in [docs/releases/v0.1.4.md](docs/releases/v0.1.4.md).
+
+### Added
+
+- **Tool-layer credentials share one builder with HTTP.** `flow/subjects.py` exposes `build_credential()` and `credential_for_profile()`; `tools/issue.py` now resolves the profile through `identity.agent_id()` and attaches `owner_uid` / `authz_revision` from the ownership ledger, so `assign` and `update` no longer fail with `agent_not_bound` (#74).
+- **Membership audit events.** Grant, role change, revoke, proposal and approval write `member.granted`, `member.role_changed`, `member.revoked`, `member.proposed` and `member.approved` in the same transaction as the membership row. Role changes carry `from_role` / `to_role`; payloads use `subject_uid` (#72).
+- **Owner handover and repair.** Maintainers may propose an `owner`, but approval requires an active human who is not the proposer (`shepherd project member propose` / `approve`). `shepherd project owner repair` replaces an unreachable `cli:` or inactive owner with an active account, gated on an active human operator (#72).
+- **Identity hygiene commands.** `shepherd ownership import-agents` imports profile identity files idempotently. `shepherd ownership migrate-member-aliases` resolves active legacy profile-name rows through `identity_legacy_aliases`; it is a dry run unless `--apply` is given, requires an active human `--by`, skips ambiguous/unresolved aliases, merges duplicate roles without losing the sole owner, and records `member.alias_migrated` (plus `member.role_changed` when a merge promotes the target role).
+- **Bounded LLM upstream retry.** New settings `model.max_retries` (default 3, `0` disables retries), `model.retry_base_delay` (2.0s), `model.retry_max_delay` (60.0s) and `model.timeout` (60.0s). `LLMError` keeps its old string shape and carries `status_code`, `retryable`, `retry_after` and `kind`; 408/425/429/5xx, timeouts and transport errors retry with jittered exponential backoff and `Retry-After`; deterministic 4xx fail fast (#80a).
+
+### Changed
+
+- **Resolve event name.** The resolve transition now emits `issue.resolved`, plus a deprecated `story.completed` alias for the 0.1.x compatibility window. Both share one before/after revision; the alias is removed in 0.2. `issue.done` stays the acceptance transition (#69).
+- **Lifecycle timestamps are written and readable.** `resolved_at_ms` is set in the same statement that writes `resolved`; the API now exposes `assigned_at_ms`, `verified_at_ms`, `resolved_at_ms`, `refused_at_ms` and `closed_at_ms`. Historical resolved rows are not backfilled (#69).
+- **`closed` is no longer terminal.** The unreachable `closed` state was removed from `TERMINAL_STATUSES` and `AUTO_ARCHIVE_STATUSES`; the constant remains for one release as a deprecated symbol. `refused_at_ms` and `closed_at_ms` remain reserved but unwritten (#69).
+- **Owner approval reads the identity ledger.** Human checks for owner approval and repair use `resolve_account` instead of depending on the legacy `accounts` table (#72).
+
+### Fixed
+
+- Issue tool `assign` / `update` failing with `403 agent_not_bound` while the same agent worked over HTTP (#74).
+- Project membership changes leaving no audit trail and unreachable owners having no supported handover/repair path (#72).
+- A transient upstream LLM 502 discarding an entire agent turn with no retry (#80a).
+- `resolved_at_ms` never being written, lifecycle timestamps missing from API reads, and `closed` being both terminal and unreachable (#69).
+
+### Upgrade notes
+
+- Run the identity sequence after updating and before serving traffic: `shepherd ownership import-agents`, then `shepherd ownership migrate-member-aliases` (review dry run), then `shepherd ownership migrate-member-aliases --apply --by <human_uid>`, then `shepherd ownership backfill-grants` and `--apply`. Details are in `docs/api-deploy.md`.
+- Restart API, MCP and gateway processes after upgrading.
+- Event consumers should filter on `issue.resolved`; `story.completed` is a deprecated alias until 0.2.
+- No schema migrations or new tables are included.
+
 ## [0.1.3] - 2026-12-14
 
 Flute reliability release: stop self-echo loops and empty turns, make outbound Flute calls honour the configured endpoint, and record the deployment/onboarding contract. The full release narrative and upgrade steps are in [docs/releases/v0.1.3.md](docs/releases/v0.1.3.md).
