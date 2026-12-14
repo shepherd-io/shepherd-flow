@@ -184,6 +184,30 @@ F4 / F5 / F6）：
 > 三条共用一句纪律：**拒绝是可发现的事实，不是可重试的参数问题**。首次文案逐字不变
 > （不回归）；只有「同因连续」才升级。
 
+### 3.8 入站：自己发的回声只有一个判据（#62）
+
+服务端会在重连时补发未读消息，其中可能包含**本方自己发出的**那些。适配器必须把它们
+当成回声丢掉，否则每一条都会产生一个完整的入站回合（自唤醒 + token 燃烧；实测
+90 分钟 5 条）。
+
+判据**只在一处**：`FluteAdapter.is_self_sender(data)`（`plugins/platforms/flute/adapter.py`）。
+接收循环以及将来任何入站入口（receipt / 事件）都调它 —— 本仓「同一条规则实现两遍然后
+发散」是复发过的病，不接受调用点自己再写一次比较。
+
+两种身份形态都认（老服务端 / 老部署只给后一种）：
+
+- **`sender_uid`**（新服务端）：与本机 uid 比。本机 uid 已知时它是**决定性**判据 ——
+  不等就是对端，legacy `sender` 文本不再参与（两套身份空间不混用）。
+- **legacy `sender`**（`shepherd:<handle>`）：归一化（去空白 / 转小写 / 去 `shepherd:`
+  前缀）后与本机 handle 集合比。集合 = 注册 handle（`identity.handle()`）＋
+  `<profile><handle_suffix>`（`identity.default_handle()`）＋ 显式 legacy `agent_id`
+  的 handle 段。**精确相等**才算自己，只差一个字符不算 —— 把对端误判成自己等于把
+  整条入站链路静音。
+
+命中必须**留痕**：`[flute] dropped self-echo id=<id> (<sender_uid|sender>=…)`。静默
+`continue` 正是此前过滤失效无从发现的原因。回声在入站收据之前拦掉 —— 收据只为
+「对端到达的帧」负责。
+
 ---
 
 ## 四、边界与不变量
@@ -203,6 +227,15 @@ F4 / F5 / F6）：
 ```
 python -m pytest tests/test_flute_closure_discipline.py tests/test_flute_story_anchor.py -q
 ```
+
+**回声判据（#62）**：
+
+```
+python -m pytest tests/test_flute_self_echo.py tests/test_flute_inbound_receipt.py -q
+```
+
+覆盖：`sender_uid` 命中 / 不命中、legacy `sender` 命中 / 差一字符不命中、接收循环
+必须调用统一判据（spy）、以及「重连补发自己的消息 ⇒ 0 个 inbound turn」。
 
 **新增用例**（命名随实现，落在 `tests/`）逐条对应本节的设计：
 

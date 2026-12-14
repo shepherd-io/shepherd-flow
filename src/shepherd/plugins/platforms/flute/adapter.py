@@ -339,6 +339,35 @@ def _json_types(types) -> str:
     return _json.dumps(sorted(str(t) for t in types), ensure_ascii=False)
 
 
+# ── 自己发的回声 · Self-echo（#62）────────────────────────────────────────
+# 入站帧里「是不是自己发的」**只有一个判据**：:meth:`FluteAdapter.is_self_sender`。
+# 接线前这里写的是 `data["sender"] == self.agent_id` —— 两侧取自**不同的身份空间**：
+# 帧里的 `sender` 是消息行的历史文本列（`shepherd:<handle>`），而 `self.agent_id`
+# 在已注册 profile 上是 **uid**（见 ``docs/design/account-identity.md``）。比较恒为假
+# ⇒ 重连后自己发的消息被当成新入站派发（自唤醒 + token 燃烧，实测 90 分钟 5 条）。
+#
+# 两种身份形态都要认（老服务端 / 老部署只给后一种）：
+#   ① ``sender_uid``（新服务端）—— 与本机 uid 比，本机 uid 已知时**决定性**；
+#   ② legacy ``sender`` = ``shepherd:<handle>``—— 归一化后与本机 handle 集合比
+#      （注册 handle ／ profile 派生 handle ／ 显式 legacy ``agent_id`` 的 handle 段）。
+# 归一化只做「去空白 + 转小写 + 去 ``shepherd:`` 前缀」，**不做模糊匹配**：
+# 只差一个字符就不是自己（把对端误判成自己，等于把整条入站链路静音）。
+def _normalize_handle(value: Any) -> str:
+    """``sender`` / handle 文本 ⇒ 可比较的 handle 键（小写、去 ``shepherd:`` 前缀）。
+
+    Args:
+        value: 帧里的 ``sender``、注册 handle、``agent_id`` 等（非字符串按字符串处理）。
+
+    Returns:
+        可比较的 handle；空入参 / 只剩前缀 ⇒ 空串。
+    """
+    text = str(value or "").strip().lower()
+    prefix = "shepherd:"
+    if text.startswith(prefix):
+        text = text[len(prefix):].strip()
+    return text
+
+
 # ── 入站收据 · Inbound receipt（2026-09-20 · docs/contracts/a2a-contract.md §四之二）──────────────
 # 铁律：**出站失败要响，入站不处理也必须响。**
 # 牧笛服务端的 `pump_messages: sent #N (qsize=0)` 只能证明「消息写进了 WS 帧」，
@@ -493,6 +522,10 @@ class FluteAdapter(PlatformAdapter):
         # 投递归属 · 未闭合可见面：已注入过的注入行（同一条只注入一次 —— 与
         # `_injected_negotiation_signature` 同手法）
         self._injected_closure_signature: str = ""
+        # ── 自己发的回声（#62）：本机身份只解析一次 ─────────────────────
+        # 值 = ``(uid, frozenset(handle))``；``None`` = 还没解析（首次入站时才读
+        # ``identity``，避免适配器构造期就去碰身份文件）。
+        self._local_identity_cache: tuple[str, frozenset[str]] | None = None
 
     # ── Story 锚点（真源在 ``tools/send_message``）· Story anchor ──────────
     # 🔴 **不在这里存第二份**：锚点的置位 / TTL / 生命周期清理只有一处真源
@@ -521,6 +554,121 @@ class FluteAdapter(PlatformAdapter):
         from shepherd.tools.send_message import story_anchor
 
         return story_anchor(sender)
+
+    # ── 自己发的回声 · Self-echo（#62 —— 入站唯一判据）─────────────────────
+    # 🔴 **只在这里比较身份**。任何入站路径（WS 接收循环，以及将来的
+    #    receipt / 事件入口）都调 :meth:`is_self_sender`，不要在调用点再写一份
+    #    `sender == agent_id` —— 本仓「同一条规则实现两遍然后发散」是复发过的病。
+    def _local_identity(self) -> tuple[str, frozenset[str]]:
+        """本机身份：``(uid, handle 集合)`` —— 首次使用时解析并缓存一次。
+
+        uid 的取法（按 ``docs/design/account-identity.md`` §七.1）：
+
+        * 显式 ``agent_id`` 本身就是 uid（已注册 profile 的正常形态）⇒ 直接用它，
+          不读文件（适配器手里的身份就是权威）；
+        * 否则读 ``identity.uid()``（身份文件 / 环境变量兜底）；读失败只**降级**
+          到 handle 比对并留一行日志 —— 回声过滤不能因为身份文件坏了就杀掉通道。
+
+        handle 集合（legacy ``sender`` = ``shepherd:<handle>`` 的可比候选）：
+
+        * 显式 ``agent_id`` 归一化后的 handle 段（存量回落 ``shepherd:<profile>``）；
+        * ``identity.handle()`` —— 注册得到的 handle（消息行 ``sender`` 的真源）；
+        * ``identity.default_handle()`` —— ``<profile><handle_suffix>``（部署可能
+          以带后缀的形态注册，两种都要认）。
+
+        🔴 集合里**只放明确属于本机的候选**：不放 display_name、不做前缀 / 模糊
+        匹配 —— 误把对端当成自己等于把整条入站链路静音。
+        """
+        if self._local_identity_cache is not None:
+            return self._local_identity_cache
+
+        from .... import identity as _identity
+
+        agent_id = str(self.agent_id or "").strip()
+        uid = ""
+        if _identity.is_uid(agent_id):
+            uid = _identity.normalize_uid(agent_id)
+        else:
+            try:
+                uid = _identity.uid()
+            except Exception as exc:  # noqa: BLE001 - 身份文件坏了只降级，不弄死通道
+                print(
+                    f"[flute] 本机 uid 解析失败（self-echo 判据退化为 handle 比对）: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+                uid = ""
+
+        handles: set[str] = set()
+
+        def _add(value: Any) -> None:
+            handle = _normalize_handle(value)
+            if handle:
+                handles.add(handle)
+
+        _add(agent_id)
+        for label, getter in (
+            ("handle", _identity.handle),
+            ("default_handle", _identity.default_handle),
+        ):
+            try:
+                _add(getter())
+            except Exception as exc:  # noqa: BLE001 - 少一路候选不致命
+                print(
+                    f"[flute] 本机 {label} 解析失败（self-echo 判据少一路候选）: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+
+        self._local_identity_cache = (uid, frozenset(handles))
+        return self._local_identity_cache
+
+    @staticmethod
+    def _log_dropped_self_echo(msg_id: Any, evidence: str) -> None:
+        """回声丢弃必须**留痕**（``[flute] dropped self-echo id=<id>``）——
+
+        静默 ``continue`` 正是让「过滤失效」无从发现的原因（#62）。
+        """
+        print(f"[flute] dropped self-echo id={msg_id} ({evidence})", flush=True)
+
+    def is_self_sender(self, data: dict) -> bool:
+        """这一帧是不是**自己发的回声**？· Is this inbound frame my own echo?
+
+        判据顺序（两种帧形态都要认，老服务端只给后一种）：
+
+        1. ``sender_uid`` 存在 ⇒ 与**本机 uid** 比。本机 uid 已知时这是**决定性**
+           判据：不等 ⇒ 是对端，不再看 legacy ``sender``（两套身份空间不混用）。
+        2. ``sender_uid`` 缺失 / 形状不合格 / 本机 uid 未知 ⇒ 退回 legacy 文本比：
+           ``sender`` 归一化后与本机 handle 集合**精确相等**才算自己。
+
+        Args:
+            data: 一帧入站 WS 消息（原始 JSON dict）。
+
+        Returns:
+            ``True`` = 自己发的回声（调用方丢弃）；``False`` = 对端，走正常入站。
+        """
+        local_uid, local_handles = self._local_identity()
+        msg_id = data.get("id", "?")
+
+        sender_uid_raw = str(data.get("sender_uid") or "").strip()
+        if sender_uid_raw:
+            from .... import identity as _identity
+
+            try:
+                sender_uid = _identity.normalize_uid(sender_uid_raw)
+            except Exception:  # noqa: BLE001 - 形状不合格 ⇒ 当 legacy 处理
+                sender_uid = ""
+            if sender_uid and local_uid:
+                if sender_uid == local_uid:
+                    self._log_dropped_self_echo(msg_id, f"sender_uid={sender_uid}")
+                    return True
+                return False  # uid 身份明确且不等 ⇒ 对端（legacy 文本不再参与）
+
+        sender = str(data.get("sender") or "").strip()
+        if sender and _normalize_handle(sender) in local_handles:
+            self._log_dropped_self_echo(msg_id, f"sender={sender}")
+            return True
+        return False
 
     # ── PlatformAdapter interface ──────────────────────
 
@@ -1279,9 +1427,10 @@ class FluteAdapter(PlatformAdapter):
                     self._handle_protocol_status(data["data"])
                     continue
 
-                # Skip own messages
+                # 自己发的回声 ⇒ 丢弃（判据唯一出处 = ``is_self_sender``；命中留痕）。
+                # 收据只为**对端到达的帧**负责 ⇒ 回声在收据之前就拦掉。
                 sender = data.get("sender", "")
-                if sender == self.agent_id:
+                if self.is_self_sender(data):
                     continue
 
                 # v2.0: White-list expanded — all types bridge to Feishu,
