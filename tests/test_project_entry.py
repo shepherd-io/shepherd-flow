@@ -632,6 +632,9 @@ class TestKnowledgeNotice:
         assert "knowledge_notice" in result, "字段必须恒在（字符串或 null）"
         assert result["knowledge_notice"] == LocaleManager().t("knowledge.missing_notice")
 
+        # 提示不是一次性事件：再问一次照样给（库里仍没有库 ⇒ 仍该问）
+        assert pt._knowledge_notice(result["id"]) == result["knowledge_notice"]
+
         # 只提示：目录与绑定都没动
         assert project_store.get_kb(result["id"]) is None
         assert not (self._projects_dir() / result["id"] / "knowledge").exists()
