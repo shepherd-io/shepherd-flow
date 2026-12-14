@@ -77,8 +77,11 @@ INVITE_FILE_NAME = "agent-invite"
 LEGACY_ID_PREFIX = "shepherd:"
 #: 注册时申报的框架名 · Framework name reported at registration.
 DEFAULT_FRAMEWORK = "shepherd"
-#: 牧笛 HTTP 接口根（配置文件里常见的写法是不带版本的服务根）。
+#: 牧笛 HTTP 接口根的后缀（配置文件里常见的写法是不带版本的服务根）。
 FLUTE_API_SUFFIX = "/api/v1"
+#: 牧笛出站接口根的**唯一默认值** —— 工具 / 通道一律经 :func:`flute_api_base` 取，
+#: 不许在别处再写一份 endpoint 字面量（写死一份 = 该部署的出站永远打到本机）。
+DEFAULT_FLUTE_ENDPOINT = "http://127.0.0.1:8765"
 #: 注册超时（秒）—— 不可达时宁可慢 5 秒也不要卡死网关启动。
 REGISTER_TIMEOUT = 5.0
 
@@ -368,6 +371,38 @@ def api_base(endpoint: str) -> str:
     """
     return _api_base(endpoint)
 
+
+def flute_api_base(profile_id: str | None = None) -> str:
+    """**出站** HTTP 接口根 —— 全仓唯一 resolver · The single outbound API base.
+
+    出站工具 / 通道（``tools.send_message`` / ``tools.list_flute_agents`` /
+    ``plugins.platforms.flute.transport``）**只认这一处**；它们各自写死
+    ``FLUTE_ENDPOINT = "http://localhost:8765/api/v1"`` 的旧形态已于 #60 删除 ——
+    那份常量让任何「牧笛不在本机」的部署变成单向通道（入站正常、出站永远打回
+    localhost）。
+
+    优先级与 :func:`flute_endpoint` 同一真源（本函数不另立一套）::
+
+        SHEPHERD_FLUTE_ENDPOINT  →  deployment.flute.endpoint  →  DEFAULT_FLUTE_ENDPOINT
+
+    归一化规则（:func:`_api_base`，全仓唯一一份）：
+
+      - 去掉尾部 ``/``；
+      - 已以 ``/api/v1`` 结尾 ⇒ 原样返回（**不**拼出 ``/api/v1/api/v1``）；
+      - **非空但无 scheme**（如 ``flute.example.com:8765``）⇒ 不做猜测，按原样
+        拼接 ``/api/v1``（补 ``http://`` 是猜测：猜错时现象是"连不上"，比留一个
+        能看见的怪地址更难查）。
+
+    🔴 调用方必须**每次调用时**取本函数，不得在模块导入期把它固化成常量 ——
+        否则 ``SHEPHERD_FLUTE_ENDPOINT`` 的运行时改动与测试 monkeypatch 都会失效。
+
+    Args:
+        profile_id: 要解析的 profile（缺省 = 本进程运行 profile）。
+
+    Returns:
+        形如 ``https://flute.example.com/api/v1`` 的接口根（**恒非空**）。
+    """
+    return _api_base(flute_endpoint(profile_id) or DEFAULT_FLUTE_ENDPOINT)
 
 
 # ── 注册口令 · Invite code ────────────────────────────────────────────

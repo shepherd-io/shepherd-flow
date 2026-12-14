@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 
@@ -53,9 +52,14 @@ class FluteTransport:
     supports_rich = False
 
     def __init__(self, endpoint: str | None = None):
-        self.endpoint = endpoint or os.environ.get(
-            "SHEPHERD_FLUTE_ENDPOINT", "http://localhost:8765/api/v1"
-        )
+        # 端点解析**只有一处**（``identity.flute_api_base``）：显式参数 → env
+        # （``SHEPHERD_FLUTE_ENDPOINT``）→ ``deployment.flute.endpoint`` → 默认值，
+        # 且统一归一成 ``…/api/v1``。此前本类只看 env ＋ 写死 localhost 默认
+        # ⇒ 「牧笛不在本机」的部署出站永远打回 localhost（#60）。
+        # 🔴 延迟导入：只在本类实例化时取，模块导入期不读配置。
+        from shepherd import identity as _identity
+
+        self.endpoint = endpoint or _identity.flute_api_base()
 
     async def send_rich(self, ident: str, form: Any = None) -> dict[str, Any]:  # pragma: no cover
         raise NotImplementedError("flute 无富形态 · no rich form on flute")
