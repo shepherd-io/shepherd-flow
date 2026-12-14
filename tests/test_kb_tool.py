@@ -1,6 +1,6 @@
 """#26 收尾验收 · 项目知识库**只读入口**（``knowledge`` 工具）.
 
-设计依据 · Design: ``docs/design/project-kb-search.md`` §十一
+设计依据 · Design: ``docs/design/project-kb-search.md`` §十
 上游 · Upstream: ``knowledge/search.py``（入口 / 事实表 / 检索）、
 ``flow/project_store.py``（``project_kb.repo_path`` 是唯一的库位置来源）
 

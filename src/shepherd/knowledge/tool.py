@@ -1,6 +1,6 @@
 """项目知识库只读入口 · ``knowledge`` tool — view / search.
 
-设计依据 · Design: ``docs/design/project-kb-search.md`` §十一
+设计依据 · Design: ``docs/design/project-kb-search.md`` §十
 上游 · Upstream: ``knowledge/search.py``（入口加载 / 事实表 / ripgrep 检索）
 
 一个工具两个动作（同一对象「一个项目的知识库」、同为零副作用、动作数 ≤ 2 ——
