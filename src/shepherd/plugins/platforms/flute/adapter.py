@@ -290,6 +290,25 @@ _STORY_CARRYING_TYPES = ("task", "request", "feedback", "reply", "deliver", "don
 # 闭合类型：清掉本目标的 Story 绑定
 _TERMINAL_TYPES = ("deliver", "done")
 
+# ── #63 · 控制帧：**已知即忽略**，未知事件同样默认忽略 ─────────────────────
+# 接线前接收循环只有两条 event 白名单（`connected` / `protocol_status`），其余帧
+# 一律掉进消息分支。可事件帧**没有** `id` / `sender` / `type`，于是每条都换来
+# 一张空收据 + 一条入站审计 + 一次**空 turn**（实测 90 分钟 14 次，全部集中在
+# 重连窗口 —— 正是 `pong` / `sync_complete` / `receipt_ack` 最密的时候）。
+#
+# 判据反转（issue #63 根因 2）：**带 `event` 的帧不是消息** —— 消息由
+# `id` + `sender` 定义。已知控制帧静默跳过；**未知** event 也跳过，将来服务端
+# 新增 event 就不会再变成客户端事故。
+_CONTROL_EVENTS = frozenset({
+    "pong",             # 心跳应答（客户端 ping → 服务端 pong）
+    "sync_complete",    # 游标补发结束
+    "sync_error",       # 补发失败 ⇒ replay 丢了，**必须看得见**
+    "receipt_ack",      # 服务端收下我们的进度回执
+    "receipt",          # 对端已送达 / 已读事件
+})
+#: 控制帧里唯一要**人看见**的一条：补发失败意味着重连窗口内的消息没到齐。
+_LOUD_CONTROL_EVENTS = frozenset({"sync_error"})
+
 # ── v4.4 协议协商（握手 / 分级 / 告警）· Protocol negotiation ──────────────
 # 真源：shepherd-flute 的 spec/protocol.yaml + docs/protocol-negotiation.md。
 # 设计要点（对齐 Hermes 侧 gateway/platforms/flute.py）：
@@ -1365,6 +1384,27 @@ class FluteAdapter(PlatformAdapter):
         except Exception:
             pass
 
+    @staticmethod
+    def _log_control_frame(event: str) -> None:
+        """已知控制帧：**只留一行日志**，不派发、不留收据、不写审计（#63）。
+
+        控制帧（pong / sync_complete / sync_error / receipt_ack / receipt）是
+        **连接层事实**，不是消息：它们没有 `id` / `sender`，交给智能体既读不懂
+        也不该读 —— 从前它们掉进消息分支，每条换一次整轮模型调用。
+
+        ``sync_error`` 走 warning 而不是 debug：它意味着**重连窗口内的消息没有
+        补发成功**（replay 失败），是唯一需要人看见的控制帧 —— 静默丢掉它，就等于
+        「消息丢了但没人知道」。其余控制帧只在 debug 级留痕（默认不输出）。
+        """
+        if event in _LOUD_CONTROL_EVENTS:
+            print(
+                f"[flute] WARN control frame: event={event} — replay failed, "
+                f"messages in the gap were not replayed",
+                flush=True,
+            )
+        else:
+            logger.debug("[flute] control frame ignored: event=%s", event)
+
     async def _connect_ws(self) -> None:
         """Connect to WebSocket endpoint and process messages.
         
@@ -1431,9 +1471,37 @@ class FluteAdapter(PlatformAdapter):
                     self._handle_protocol_status(data["data"])
                     continue
 
+                # ── #63 · 事件帧 / 未知事件：**默认不进消息分支** ──────────────
+                # 判据反转（旧逻辑是「白名单没命中就继续往下走」—— 每漏一个 event
+                # 就是一条空 turn）。带 `event` 的帧一律不是消息：已知控制帧留一行
+                # 日志跳过；未知 event 同样跳过（服务端新增 event 不再是客户端事故）。
+                if event is not None:
+                    if event in _CONTROL_EVENTS:
+                        self._log_control_frame(event)
+                    else:
+                        logger.debug(
+                            "[flute] unrecognised event ignored: event=%r", event
+                        )
+                    continue
+
+                sender = data.get("sender", "")
+                # ── #63 · 消息帧形状：消息 = 有 `id` + 有非空 `sender` ─────────
+                # 缺任一项的帧不是消息（事件帧、将来新增帧型都长这样）。旧路径
+                # 会给它派一次空 turn（prompt 组装 + 模型调用 + 空入站）。保留
+                # 「留痕」，但只留一行 warning：带上帧自己的 `event` 键（没有则
+                # `<none>`），下一次出现就能自我指认，而不是派发一个 `from=` 空串。
+                if not data.get("id") or not str(sender or "").strip():
+                    print(
+                        f"[flute] malformed message frame ignored: "
+                        f"event={event if event is not None else '<none>'} "
+                        f"id={data.get('id')!r} sender={sender!r} "
+                        f"keys={sorted(data)}",
+                        flush=True,
+                    )
+                    continue
+
                 # 自己发的回声 ⇒ 丢弃（判据唯一出处 = ``is_self_sender``；命中留痕）。
                 # 收据只为**对端到达的帧**负责 ⇒ 回声在收据之前就拦掉。
-                sender = data.get("sender", "")
                 if self.is_self_sender(data):
                     continue
 
