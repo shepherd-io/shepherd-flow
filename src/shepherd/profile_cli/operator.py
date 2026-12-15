@@ -281,15 +281,19 @@ def platform_admin_profiles(shepherd_home: str) -> list[str]:
     return admins
 
 
-def platform_admin_hint(shepherd_home: str) -> str:
+def platform_admin_hint(shepherd_home: str, *, exclude: str = "") -> str:
     """拒绝报文里的「交给谁」· Who to hand the operation to.
 
     必须点名一个**真实存在**的 admin，否则「交给管理员」是一句没人接的话。
-    一个都没声明时如实说「平台管理员」（不编一个 id 出来）。
+    多个 admin 时按名排序取第一个**不是调用者自己**的（``exclude``）——
+    让被拒的 agent 去找自己毫无意义，且加/删 profile 不会让提示随机漂移；
+    一个都没声明、或只有调用者自己声明了 ⇒ 如实说「平台管理员」（不编 id）。
     """
     admins = platform_admin_profiles(shepherd_home)
-    who = admins[0] if admins else "平台管理员"
-    return f"请让管理员 {who} 执行，或人类在终端操作"
+    eligible = [name for name in admins if name != exclude]
+    if eligible:
+        return f"请让管理员 {eligible[0]} 执行，或人类在终端操作"
+    return "请让管理员（平台管理员）执行，或人类在终端操作"
 
 
 # ── 判定 · Judge ───────────────────────────────────────────────────────

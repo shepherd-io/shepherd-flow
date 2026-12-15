@@ -140,11 +140,16 @@ def resolve_unit_candidates(profile: str, shepherd_home: str) -> tuple[list[str]
         ⇒ 除管理员外 ``restart`` 一律误报「单元不存在」。表里多列一个**已存在形态**，
         调用方就能去**探测**（``list-unit-files``），而不是拿规范名去猜。
 
-    顺序 = 偏好（探测命中即用）：生成器的规范名在前，历史 ``-gateway`` 形态其次，
-    管理员形态只在 ``platform-admin`` 时才排第一。
+    顺序 = 偏好（探测命中即用）：生成器的规范名在前，历史 ``-gateway`` 形态其次。
+    ``platform-admin`` 有两种情形 —— 实例级 ``shepherd-listener.service`` 假设
+    **只有一个**平台管理员：
 
-      - ``platform-admin`` ⇒ ``shepherd-listener.service``、``shepherd-<p>-gateway.service``、
-        ``shepherd-<p>.service``
+      - 单 admin ⇒ ``shepherd-listener.service``、``shepherd-<p>-gateway.service``、
+        ``shepherd-<p>.service``（既有 canonical 行为，部署不变形）
+      - 多 admin ⇒ ``shepherd-<p>.service``、``shepherd-<p>-gateway.service``、
+        ``shepherd-listener.service``（每个 admin 逐 profile 命名；实例级常量降为
+        **历史兼容候选**排在最后，已在 listener 上运行的那位靠探测仍能解析到自己，
+        见 issue #104）
       - 其余 / 未声明 / 读不到 ⇒ ``shepherd-<p>.service``、``shepherd-<p>-gateway.service``
 
     返回 ``(候选表, note)``：读不到 profile / role 时 ``note`` 是一行**提示**
@@ -162,8 +167,32 @@ def resolve_unit_candidates(profile: str, shepherd_home: str) -> tuple[list[str]
         # 文件在、但没有合法 role ⇒ 这是**正常**的 standard 形态，不必提示。
         return [standard, gateway], None
     if role == ROLE_PLATFORM_ADMIN:
-        return [ADMIN_UNIT_NAME, gateway, standard], None
+        if len(_declared_platform_admins(shepherd_home)) <= 1:
+            return [ADMIN_UNIT_NAME, gateway, standard], None
+        return [standard, gateway, ADMIN_UNIT_NAME], None
     return [standard, gateway], None
+
+
+def _declared_platform_admins(shepherd_home: str) -> list[str]:
+    """显式声明 ``role: platform-admin`` 的 profile（按名排序，未缓存）。
+
+    多管理员判定需要知道「这个实例有几个平台管理员」：一个时实例级规范名
+    ``shepherd-listener.service`` 仍归它；多个时那个常量无法同时是所有人的规范名，
+    :func:`resolve_unit_candidates` 退回逐 profile 命名（见 issue #104）。
+    """
+    root = os.path.join(shepherd_home, "profiles")
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError:
+        return []
+    admins: list[str] = []
+    for name in entries:
+        config_path = os.path.join(root, name, "profile.yaml")
+        if not os.path.isfile(config_path):
+            continue
+        if read_declared_role_at(config_path) == ROLE_PLATFORM_ADMIN:
+            admins.append(name)
+    return admins
 
 
 def resolve_unit_name(profile: str, shepherd_home: str) -> tuple[str, str | None]:
@@ -210,6 +239,13 @@ def check_unit_name(profile: str, shepherd_home: str, actual: str) -> tuple[str,
             f"{actual} 是该身份认得的历史形态（restart / 探测都认它）；"
             f"生成器产物是 {expected} —— 收敛见 D5c"
         )
+    if actual == ADMIN_UNIT_NAME and ADMIN_UNIT_NAME in candidates:
+        # 多个平台管理员共存时，实例级 ADMIN_UNIT_NAME 不再是规范名，但对仍在
+        # 它上面运行的那位管理员仍是**认得的既有形态**（不是角色错位）。
+        return NAME_LEGACY, (
+            f"{actual} 是该身份认得的 platform-admin 历史形态（restart / 探测都认它）；"
+            f"多管理员共存时规范名是 {expected} —— 不改名也能继续工作"
+        )
     return NAME_MISMATCH, (
         f"单元名 {actual} 与角色派生的 {expected} 不一致"
         f"（候选表：{' / '.join(candidates)}）"
@@ -223,7 +259,15 @@ def _other_unit_names(params: "UnitParams") -> list[str]:
     （不做启发式猜测）。
     """
     candidates, _note = resolve_unit_candidates(params.profile, params.shepherd_home)
-    return [name for name in candidates if name != params.unit_name]
+    others = [name for name in candidates if name != params.unit_name]
+    # ``ADMIN_UNIT_NAME`` 是实例级历史形态：若磁盘上的那份单元声明的身份是**别的**
+    # profile，它就不是「同一身份的另一种命名」—— 多个管理员共存时把别人的
+    # listener 当成本身份的改名冲突会挡住新管理员安装自己的单元（issue #104）。
+    if ADMIN_UNIT_NAME in others:
+        owner = declared_profile_in(os.path.join(params.unit_dir, ADMIN_UNIT_NAME))
+        if owner and owner != params.profile:
+            others = [name for name in others if name != ADMIN_UNIT_NAME]
+    return others
 
 
 def _unit_is_enabled_in(unit_dir: str, unit_name: str) -> bool:

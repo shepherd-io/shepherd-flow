@@ -138,7 +138,7 @@
    **没有 `--allow-self`**：自重启闸已被角色闸取代（human / admin 自重启本就放行，
    agent 有这个开关也不许），留一个永远不起作用的开关只会误导。
 2. **就绪不是 `active`** —— `systemctl is-active` 只说明进程活着。就绪判据是「单元 active **且** 该 profile 的就绪文件时间戳晚于重启时刻」，超时打印日志尾部。
-3. **一号多 profile 时拒绝盲重启** —— 单元若服务多个身份，必须显式指定单元名。
+3. **一号多 profile 时拒绝盲重启** —— 判据按**探测结果**：同一个单元若真的会被多个身份解析到（多个 profile 的候选都落到它上面），必须显式指定单元名。两个 profile 只是候选表里都含某个历史名、但各自有自己的单元 ⇒ 不算共享（issue #104）。
 
 **单元名是「候选表 + 探测」，不是「一个规范名」**（2026-12 事故后修正）：派生函数
 `resolve_unit_candidates()` 返回有序候选（`shepherd-listener` / `shepherd-<p>-gateway` /
@@ -147,6 +147,13 @@
 线上六个网关单元是历史命名 `shepherd-<p>-gateway.service`，只认规范名会让除管理员外
 全部误报「单元不存在」。**也不做「命名规则兜底」**——要么 systemd 的单元表里有这个名字，
 要么如实说没有。
+
+**多个 `platform-admin` 不再共享同一个规范名**（issue #104）：`shepherd-listener.service`
+是实例级常量，只在**只有一个**平台管理员时作为它的规范名（既有部署不变形）。有多个
+`platform-admin` 时每个 profile 的规范名退回 `shepherd-<p>.service`，`shepherd-listener.service`
+降为**历史兼容候选**排在最后（已在 listener 上运行的那位靠探测仍解析到自己；`D2` 对
+它报 `legacy` 而不是 `mismatch`）。`restart` 的共享守卫按**探测结果**判定：只有真的
+会被多个 profile 解析到同一个单元才要求显式 `--unit`。
 
 **验收口径（写面 / 部署面改动的硬要求）**：改了 `deploy/service_unit.py`、
 `profile_cli/restart.py`、`scripts/install.sh` 的服务相关段落，验收**必须**在
@@ -909,12 +916,15 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 ```
 
 - **单元名由角色派生（单一真源，不另设参数）**：读该实例 `profile.yaml` 顶层 `role`——
-  `platform-admin` ⇒ `shepherd-listener.service`（管理员一眼可辨），其余（含未声明 / 读不到）
-  ⇒ `shepherd-<profile>.service`。安装器不自己拼名字，一律向 `resolve` 取
+  `platform-admin` 且实例只有一个平台管理员 ⇒ `shepherd-listener.service`（管理员一眼可辨）；
+  `platform-admin` 有多个 ⇒ 逐 profile 命名 `shepherd-<profile>.service`（`shepherd-listener.service`
+  降为历史兼容候选，Issue #104）；其余（含未声明 / 读不到）⇒ `shepherd-<profile>.service`。
+  安装器不自己拼名字，一律向 `resolve` 取
   （否则「管理员叫什么」就有第二份真相）；`install` / `finalize` 不再接受 `--unit-name`。
   读不到实例 ⇒ 按普通命名并打一行提示（**不静默猜**）
-- **派生给的是候选表（`resolve_unit_candidates()`），不是一个名字**：管理员身份
-  `[shepherd-listener, shepherd-<p>-gateway, shepherd-<p>]`、其余身份
+- **派生给的是候选表（`resolve_unit_candidates()`），不是一个名字**：单管理员身份
+  `[shepherd-listener, shepherd-<p>-gateway, shepherd-<p>]`、多管理员身份
+  `[shepherd-<p>, shepherd-<p>-gateway, shepherd-listener]`、其余身份
   `[shepherd-<p>, shepherd-<p>-gateway]`。**生成器只产出第一个**；其余是「线上可能长成的
   样子」，`restart` 靠 `list-unit-files` 探测认领（§2.2）。2026-12 的事故就是拿规范名去
   猜线上形态 ⇒ 六个历史命名的网关单元一律被报「单元不存在」；单 profile（管理员）验收
