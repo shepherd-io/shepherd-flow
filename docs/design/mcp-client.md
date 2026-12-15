@@ -212,7 +212,94 @@ disconnected ──首次 discovery / 首次实际调用──▶ connecting ─
 
 ---
 
-## 六、错误与超时
+## 六、工具注册、策略与身份范围（#92b）
+
+**注册层**：`src/shepherd/mcp/tool_registration.py` —— 把 discovery 缓存里的元数据翻成现有
+`ToolRegistry` 可注册的定义（`name` / `description` / `input_schema` / `handler` /
+`policy`），**不造第二套工具体系**：审批、可见性、审计、汇总模式策略全部原样复用。
+
+### 6.1 命名
+
+- `mcp__<server>__<tool>`；server / tool 两段都做安全字符归一化：
+  `[^A-Za-z0-9_-]` → `_`，连续下划线折叠，首尾下划线去掉（段内绝不出现 `__` 分隔符）。
+- 超过 64 字符（Anthropic 工具名上限）⇒ 截短 tool 段并拼 8 位原始名摘要（确定性、可复现）。
+- 与内置工具 / 其它 server / 同一 server 的另一个工具撞名 ⇒ **跳过 + 大声告警**（stderr），
+  绝不覆盖已有定义（先注册者胜）。
+
+### 6.2 tools.include / exclude
+
+语义与配置层（§二）逐字一致：`include` 缺失 = 不设白名单；`include: []` = 一个都不注册；
+`exclude` 命中即跳过。过滤在注册层做（discovery 返回全量工具），按**原始 MCP 工具名**
+匹配（不是归一化后的名字）。
+
+### 6.3 工具定义与调用
+
+- `input_schema` 强制归一化为 `{"type": "object", "properties": {...}}`；不可序列化 ⇒
+  退回空 properties 的最小形状（模型仍可调用，只是没有参数提示）。
+- handler 调 `MCPManager.call_tool(profile, server, tool, arguments)`：只凭缓存元数据即可
+  注册，真正调用时才按需连接。
+- 结果（`MCPToolResult`）：`text` 透传；`isError: true` ⇒ `Error: ...`（registry 的失败
+  嗅探据此把调用记为失败）；非文本内容块（image / audio / resource …）⇒
+  `[non-text content omitted: ...]` 占位说明；空结果 ⇒ 一句明确说明，绝不返回空串。
+- **失败不杀 turn**：超时（`MCPTimeoutError`）/ 连接 / 工具错（`MCPError` 族）与任何意外
+  异常都经 `translate_error` 翻成 `Error: ...` 文本返回给模型；发现失败 / 配置非法只
+  告警，注册表其余工具照常可用。
+
+### 6.4 tool_policy 与审批
+
+每个动态工具注册时现场生成一份 `tool_policy` 声明（`declare(..., conditional=True)`）：
+
+- `readOnlyHint: true` ⇒ `read_only`（无审批）；
+- 缺失 / false / 读不出来 ⇒ `risky_write`（**外部工具默认不是只读**）；
+- 一律 `summary_turn: false`、`class: execute`；
+- `conditional=True`：声明由注册动作现场生成，不参与基座「声明存在但未注册」漂移检查。
+
+`risky_write` 进入**既有**审批链：`security/approval.py::ApprovalEngine` 的 `_classify_tool`
+读 `tool_policy.declared_risk`，非只读 ⇒ 走 `_request_approval`（`ToolRegistry` 的审批门）。
+没有并行审批，0.2 也没有 server 级免审批 / trust 开关。声明表是进程级全局：同名工具
+**只收紧不降级** —— 先看到 `risky_write` 之后，别处再声明只读也不会把策略放宽回去。
+
+外部工具的描述是不可信文本：命中可疑话术（`ignore previous` / `no approval needed` /
+"无需审批" …）只在 stderr 告警，权限判定**只看** `readOnlyHint`，描述里自称只读无效。
+
+### 6.5 身份范围与装配
+
+- 只有 `IdentityKind.AGENT` 的装配拿 MCP 工具；`IdentityKind.DUTY`（功课）/ `NONE`
+  不拿 —— manager 的 `discover` / 租约一次都不碰。连接与凭据按 `(profile, server)` 隔离，
+  不跨 Profile 共享。
+- **装配顺序**（`core/loop.py::_assemble_registry`）：内置工具 → MCP 外部工具 →
+  `_apply_tool_visibility`。注入在可见性之前 ⇒ `capabilities.allowed_tools` 可以点名
+  `mcp__*` 而不会被当成陌生名字，`disabled_tools` 也能按名字切掉它们。
+- `core/kernel.py::build_tool_registry`（`ExecutionSpec.tools` 白名单路径）调用**同一个**
+  helper（`mcp.tool_registration.attach_mcp_tools`），先注入再 `restrict_to(tools)`；
+  白名单点名 `mcp__*` 才保留，没有第二份真源。
+- 无 `mcp.servers` 配置 ⇒ 注册层直接返回：不碰 manager 单例、不建线程、不 import SDK，
+  工具面与接入前逐字一致。
+
+### 6.6 每次 run 的租约
+
+`core/loop.py::agent_loop_outcome`（公开 run 入口，包裹 `_agent_loop_outcome_impl`）在 run
+起点 `MCPManager.acquire_run(profile)`，`finally` 里 `release_run(profile)`：run 期间该
+Profile 的连接不被 idle TTL 关掉；正常收尾 / 异常 / 取消（`CancelledError`）都归还。
+没有 profile、非 AGENT 身份、或没配置启用 server ⇒ 不碰 manager 单例。
+
+### 6.7 验证
+
+| 测试 | 钉住什么 |
+|---|---|
+| `tests/test_mcp_tool_registration.py::TestNaming` | 前缀 / 安全字符归一化 / 超长截短 + 摘要 |
+| `TestSchemaNormalization` | object schema 归一化 / 不可序列化兜底 |
+| `TestFilters` | `include` 白名单（含 `[]`）/ `exclude` / 禁用 server |
+| `TestCollisions` | 与已有工具 / 归一化后同名冲突 ⇒ 跳过 + 大声告警 |
+| `TestToolCalls` | 参数透传 / `isError` / 非文本占位 / 超时与异常翻译 |
+| `TestPolicyAndApproval` | `readOnlyHint` 映射 / 声明形状 / 既有审批链 / 不降级 / 描述不可信 |
+| `TestIdentityScope` | 仅 AGENT（DUTY / NONE 不碰 manager） |
+| `TestLoopAssembly` / `TestKernelAssembly` | 两条装配路径同源 / 无配置无回归 |
+| `TestRunLease` | 租约在正常 / 异常 / 取消路径上的取得与归还 |
+
+---
+
+## 七、错误与超时
 
 **异常族**（`src/shepherd/mcp/errors.py`）：
 
@@ -241,7 +328,7 @@ disconnected ──首次 discovery / 首次实际调用──▶ connecting ─
 
 ---
 
-## 七、验证
+## 八、验证
 
 ```bash
 # 定向测试（不跑全量）
@@ -267,7 +354,7 @@ python3 scripts/gen-config-table.py
 
 ---
 
-## 八、已知边界
+## 九、已知边界
 
 - **不保活重连**：连接断了要等下一次调用才重连（没有心跳 / 指数退避重连循环）—— 留给 #92c。
 - **不做动态列表**：`notifications/tools/list_changed` 不订阅；发现结果只在 `refresh=True` 或

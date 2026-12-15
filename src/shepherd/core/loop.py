@@ -690,6 +690,55 @@ def _apply_tool_visibility(
 _apply_allowed_tools = _apply_tool_visibility
 
 
+# ── MCP 外部工具装配 · MCP tool assembly ─────────────────────────────────────
+# 外部工具（``mcp__<server>__<tool>``）走**同一个**注册表 / 策略声明 / 审批引擎，
+# 没有第二套工具体系。注册层真源在 ``mcp/tool_registration.py``，这里只负责把它
+# 接进装配顺序，并且**失败只告警不掀翻装配**（MCP 是旁路）。
+async def _attach_mcp_tools(
+    registry: ToolRegistry,
+    config: dict[str, Any],
+    *,
+    profile: str | None,
+    identity: Any = None,
+) -> None:
+    """把发现的 MCP 工具注入注册表 · Inject discovered MCP tools into a registry.
+
+    🔴 注入位置必须在 ``_apply_tool_visibility`` **之前**：
+      - ``capabilities.allowed_tools`` 可以点名 ``mcp__*`` 而不会被当成陌生名字；
+      - ``capabilities.disabled_tools`` 也能按名字切掉某个外部工具。
+    无 ``mcp.servers`` 配置时内部直接返回 ⇒ 不碰 manager、不建线程、不 import
+    MCP SDK，工具面与接入前逐字一致。
+    """
+    try:
+        from ..mcp.tool_registration import attach_mcp_tools
+
+        await attach_mcp_tools(
+            registry, config=config, profile=profile, identity=identity
+        )
+    except Exception as exc:  # noqa: BLE001 - 注册层坏掉绝不阻断装配
+        print(
+            f"[mcp-tools] ⚠️ MCP tool attachment failed (built-in tools unaffected): "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr, flush=True,
+        )
+
+
+async def _assemble_registry(
+    config: dict[str, Any],
+    *,
+    profile: str | None = None,
+    identity: Any = None,
+) -> ToolRegistry:
+    """默认装配路径（唯一真源）：内置工具 → MCP 外部工具 → 可见性收窄.
+
+    两条默认路径（``agent_loop_outcome`` / ``agent_loop_with_audit``）与内核的
+    ``core/kernel.build_tool_registry`` 都走同一条装配，避免「只修一条路」。
+    """
+    registry = _build_registry()
+    await _attach_mcp_tools(registry, config, profile=profile, identity=identity)
+    return _apply_tool_visibility(registry, config, profile=profile)
+
+
 def resolve_max_turns(config: dict[str, Any]) -> int:
     """解析生效的单会话最大轮次 · Resolve the effective max turns.
 
@@ -1369,7 +1418,7 @@ async def _execute_tool_with_hooks(
     return _HookedToolResult(text=result, elapsed_ms=elapsed_ms)
 
 
-async def agent_loop_outcome(
+async def _agent_loop_outcome_impl(
     user_message: str,
     config: dict[str, Any],
     registry: ToolRegistry | None = None,
@@ -1384,6 +1433,7 @@ async def agent_loop_outcome(
     steer_provider: Any = None,
     interrupt_provider: Any = None,
     summary_wake: dict[str, Any] | None = None,
+    identity: Any = None,
 ) -> RunOutcome:
     """Run a multi-turn agent interaction with tool calling.
 
@@ -1471,9 +1521,11 @@ async def agent_loop_outcome(
 
     # Set up tool registry
     if registry is None:
-        # 默认装配路径：构建后、用之前装配一次可见面（capabilities 三层判据）
-        # Default assembly path: apply the visibility policy right after building.
-        registry = _apply_tool_visibility(_build_registry(), config, profile=profile)
+        # 默认装配路径：内置工具 → MCP 外部工具 → 可见面（capabilities 三层判据）
+        # Default assembly path: build → inject MCP tools → apply the visibility policy.
+        registry = await _assemble_registry(
+            config, profile=profile, identity=identity
+        )
     if session_id:
         registry.set_session_id(session_id)
 
@@ -2335,6 +2387,61 @@ async def agent_loop_outcome(
     return _finish(_final_text, EXIT_MAX_TURNS_EXHAUSTED, 0)
 
 
+async def agent_loop_outcome(
+    user_message: str,
+    config: dict[str, Any],
+    registry: ToolRegistry | None = None,
+    *,
+    loader: SkillLoader | None = None,
+    profile: str | None = None,
+    session_history: list[dict[str, str]] | None = None,
+    ctx: AgentContext | None = None,
+    reporter: Any = None,
+    session_id: str = "",
+    steer_text: str | None = None,
+    steer_provider: Any = None,
+    interrupt_provider: Any = None,
+    summary_wake: dict[str, Any] | None = None,
+    identity: Any = None,
+) -> RunOutcome:
+    """跑一轮并返回结构化结局 —— 带 MCP run 租约的公开入口 · Public run entry.
+
+    行为与 :func:`_agent_loop_outcome_impl` 一致；这一层只多做一件事：**每次 run
+    持有 MCP 管理器租约**（``acquire_run`` → ``finally: release_run``），于是：
+
+      - run 期间该 Profile 的 MCP 连接不会被空闲 TTL 关掉（长任务保活）；
+      - 正常收尾 / 异常 / 取消（``CancelledError``）都归还租约；
+      - 无 ``mcp.servers`` 配置、非 AGENT 身份、或装配没有 profile ⇒ 不碰经理单例
+        （「没用 MCP = 零副作用」）。
+
+    参数语义同 :func:`_agent_loop_outcome_impl`（含 ``identity``：只有 AGENT 身份
+    的装配才拿 MCP 工具）。
+    """
+    from ..mcp.tool_registration import acquire_run_lease, release_run_lease
+
+    lease = await acquire_run_lease(profile, config=config, identity=identity)
+    try:
+        return await _agent_loop_outcome_impl(
+            user_message,
+            config,
+            registry=registry,
+            loader=loader,
+            profile=profile,
+            session_history=session_history,
+            ctx=ctx,
+            reporter=reporter,
+            session_id=session_id,
+            steer_text=steer_text,
+            steer_provider=steer_provider,
+            interrupt_provider=interrupt_provider,
+            summary_wake=summary_wake,
+            identity=identity,
+        )
+    finally:
+        # 归还路径不产生真正挂起点（见 release_run_lease 文档）⇒ 取消路径上也能还清
+        await release_run_lease(lease)
+
+
 async def agent_loop(
     user_message: str,
     config: dict[str, Any],
@@ -2350,6 +2457,7 @@ async def agent_loop(
     steer_provider: Any = None,
     interrupt_provider: Any = None,
     summary_wake: dict[str, Any] | None = None,
+    identity: Any = None,
 ) -> str:
     """跑一轮，只返回正文（旧签名 · Legacy signature）。
 
@@ -2372,6 +2480,7 @@ async def agent_loop(
         steer_provider=steer_provider,
         interrupt_provider=interrupt_provider,
         summary_wake=summary_wake,
+        identity=identity,
     )
     return outcome.text
 
@@ -2391,6 +2500,7 @@ async def agent_loop_with_audit(
     steer_provider: Any = None,
     interrupt_provider: Any = None,
     summary_wake: dict[str, Any] | None = None,
+    identity: Any = None,
 ) -> tuple[str, list[Any]]:
     """Run the agent loop and also return the tool call audit trail.
 
@@ -2414,7 +2524,9 @@ async def agent_loop_with_audit(
     if registry is None:
         # 与 ``agent_loop`` 同一真源、同一条默认装配路径（避免只修一条路径）
         # Same single source and assembly path as ``agent_loop``.
-        registry = _apply_tool_visibility(_build_registry(), config, profile=profile)
+        registry = await _assemble_registry(
+            config, profile=profile, identity=identity
+        )
     if session_id:
         registry.set_session_id(session_id)
 
@@ -2432,6 +2544,7 @@ async def agent_loop_with_audit(
         steer_provider=steer_provider,
         interrupt_provider=interrupt_provider,
         summary_wake=summary_wake,
+        identity=identity,
     )
     return content, registry.get_tool_call_records()
 
