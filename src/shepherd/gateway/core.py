@@ -4243,6 +4243,16 @@ class GatewayCore:
         except Exception as exc:  # noqa: BLE001 - 取不到 ⇒ 回落走「未配」告警分支
             logger.debug("GatewayCore: feedback profile probe failed: %s", exc)
 
+        # ── A2A 闸门（issue #108）：对端是智能体的回合默认不刻印 ─────────────
+        # 判据 = :func:`_inbound_is_a2a`（Flute 入站 / origin 命中 agent 角度
+        # —— 与 #107 同一个闸门判据，不另造）。A2A 是别的智能体的请求 / 摘要，
+        # 不是本 profile 的长期记忆 ⇒ 出口 A（事实记忆）与出口 B（技能候选）
+        # 都不跑，也不发「💾 记住 N 条」回执。开关 ``memory.imprint.on_a2a``
+        # （默认 off）；设为 on 恢复接线前行为。人类回合逐字不变。
+        skip_a2a_imprint = _inbound_is_a2a(msg) and not self._imprint_on_a2a(
+            profile_id or feedback_profile_id
+        )
+
         # ── 刻印：出口 A（事实记忆）＋ 出口 B（技能候选）────────────────────
         # 🔴 「并产出，不并判定」：一次读会话 ⇒ 两个出口 —— 出口 A 落事实记忆
         #    （既有 ``MemoryGate`` 路径），出口 B 落**技能候选队列**。
@@ -4388,7 +4398,15 @@ class GatewayCore:
         # 网关这一侧**不跑同一件事**：两处并行 = 两套排班各写一份状态
         # （docs/design/learning-loop.md §6.3「与网关解耦」）。
         # 缺省（未配 / 读不到 / 自查失败）一律 False ⇒ 既有路径逐字不变。
-        if self._imprint_handed_over(
+        if skip_a2a_imprint:
+            # ⚠️ print 级（同「职责移交」一行）：生产看 journald，logger 看不见。
+            print(
+                "[imprint] skipped — A2A angle "
+                f"(profile {(profile_id or feedback_profile_id) or '?'}, "
+                f"message {getattr(msg, 'message_id', '?')!r})",
+                flush=True,
+            )
+        elif self._imprint_handed_over(
             feedback_profile_id, fallback=feedback_profile_id
         ):
             # ⚠️ print 级而不是 ``logger.*``：本仓网关不调 ``logging.basicConfig``，
@@ -5145,6 +5163,22 @@ class GatewayCore:
             )
         except Exception as exc:  # noqa: BLE001 - 自查失败不得影响既有路径
             logger.debug("GatewayCore: imprint handover self-check failed: %s", exc)
+            return False
+
+    def _imprint_on_a2a(self, profile_id: str) -> bool:
+        """A2A 回合是否照常刻印 · Does an A2A turn imprint?（issue #108）
+
+        开关 ``memory.imprint.on_a2a``（默认 off，单一真源 ``DEFAULT_CONFIG``）。
+        每次现读（``load_feature_flag``）⇒ 改配置即时生效。
+        **读不到 / 值非法 ⇒ 取声明缺省（``False`` = 不刻印 A2A）** —— 与默认
+        同向：绝不因探针故障把对端智能体的请求 / 摘要写进长期记忆。
+        """
+        try:
+            from .imprint_async import imprint_on_a2a_enabled
+
+            return bool(imprint_on_a2a_enabled(profile_id or ""))
+        except Exception as exc:  # noqa: BLE001 - 判据故障 ⇒ 取缺省（off）
+            logger.debug("GatewayCore: imprint on_a2a flag probe failed: %s", exc)
             return False
 
 

@@ -266,6 +266,16 @@ DEFAULT_CONFIG: dict = {
             #   ＋ 出口 B **技能候选**（只入候选队列，**不建技能**）。
             # 关 ⇒ 只产出口 A；事实记忆的写入 / 去重行为与关前**逐字相同**。
             "skill_candidates": True,
+            # ── A2A 回合刻印 · Imprint on agent-to-agent turns（issue #108）──
+            # 关（默认）⇒ 牧笛入站 / 对端是智能体的回合**不刻印**（出口 A 事实
+            #   记忆 ＋ 出口 B 技能候选都不跑，也不发「💾 记住 N 条」回执）——
+            #   那是别的智能体的请求 / 摘要，不属于本 profile 的长期记忆。
+            # 开 ⇒ 恢复接线前行为（A2A 回合照常刻印，可用于灰度验证）。
+            # 人类回合（飞书等）不受本开关影响。
+            # 消费方：``gateway/core.py::_finalize_profile_session`` →
+            #   ``imprint_async.imprint_on_a2a_enabled``（每次经
+            #   ``load_feature_flag`` 读 ⇒ 改配置即时生效）。
+            "on_a2a": False,
             # ── 抽取模型 · Extraction model（可选，默认不变）──
             # 空串 = 不指定 ⇒ 与主模型同源（**默认行为保持现状**，不强制切换）。
             # 抽取是**结构化任务**（``predicate | object | category | confidence``），

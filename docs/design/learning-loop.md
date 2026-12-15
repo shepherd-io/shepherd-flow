@@ -340,6 +340,15 @@ deployment:
 ``memory.imprint.model`` 可指向更便宜的模型。缺省空串 = 与主模型同源 ——
 调用形状与接线前**逐字一致**（不多传参数）。
 
+**做法 ④：A2A 回合默认不刻印（issue #108）**
+
+牧笛（Flute）入站 / 对端是另一个智能体的回合（判据 ``_inbound_is_a2a``，见
+``gateway/core.py``）**默认不刻印**：出口 A 与出口 B 都不跑，也不发「💾 记住 N 条」
+回执 —— 对端的请求 / 子 Agent 摘要不属于本 profile 的长期记忆。跳过时留一行
+``[imprint] skipped — A2A angle``（print 级，journald 可见）。
+人类回合（飞书等）不受影响。开关 ``memory.imprint.on_a2a`` 设为 ``true`` 恢复
+旧行为。
+
 **配置（可开关 · 可摘除）**
 
 ```yaml
@@ -347,6 +356,7 @@ memory:
   imprint:
     enabled: true            # 刻印异步化（关 ⇒ 同步等待的旧路径，异常语义同前）
     skill_candidates: true   # 出口 B（关 ⇒ 只产出口 A；记忆写入/去重逐字不变）
+    on_a2a: false            # A2A 回合是否刻印（缺省关；开 ⇒ 旧行为）
     model: ""                # 抽取模型（空 = 主模型）
     min_sessions: 3          # 跨几次独立会话才算模式
     min_confidence: 0.6      # 候选阈值
@@ -355,8 +365,8 @@ memory:
     timeout_seconds: 60.0    # 后台任务的硬超时
 ```
 
-两个开关**互相独立**：关异步化不影响出口 B，关出口 B 不影响出口 A。
-缺省值单一真源 = ``config_loader.DEFAULT_CONFIG['memory']['imprint']``
+三个开关**互相独立**：关异步化不影响出口 B，关出口 B 不影响出口 A，关 A2A 刻印
+不影响人类回合。缺省值单一真源 = ``config_loader.DEFAULT_CONFIG['memory']['imprint']``
 （开关命名遵循「功能开关规范」：``<域>.<功能>.enabled`` ⇒ 也可用
 ``load_feature_flag`` 直接查）。
 
