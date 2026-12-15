@@ -175,7 +175,7 @@ $SHEPHERD_HOME/
 
 ## 十三、依赖契约（发布包到底承诺什么）
 
-**一句话**：发布包承诺的是**运行期闭包** —— `pyproject.toml` 的 7 个运行期依赖由锁定清单
+**一句话**：发布包承诺的是**运行期闭包** —— `pyproject.toml` 的 8 个运行期依赖由锁定清单
 （`requirements.lock.txt`，由 `uv export --no-dev --no-emit-project --frozen` 从 `uv.lock` 投影、
 带 hash）唯一确定，并随 bundle 的 `uv-cache/` **离线**装进实例 venv。测试与 lint 工具**不属于发行物**。
 
@@ -185,7 +185,7 @@ $SHEPHERD_HOME/
 ### 13.1 四个问题的直接答案
 
 **问 1：发布包只承诺运行期依赖吗？**
-是。运行期依赖共 7 个：`httpx`、`lark-oapi`、`pyyaml`、`requests`、`websockets`、`croniter`、`aiohttp`
+是。运行期依赖共 8 个：`httpx`、`lark-oapi`、`pyyaml`、`requests`、`websockets`、`croniter`、`aiohttp`、`mcp`
 （= `pyproject.toml [project].dependencies`）。`scripts/bundle/build.sh` 用
 `uv export --frozen --format requirements-txt --no-dev --no-emit-project` 生成锁定清单
 （`uv.lock` 是依赖集的**唯一出处**，build 只做投影、不重新解析），清单与 `uv-cache/` 一起进 bundle；
@@ -217,7 +217,7 @@ bash <检出>/scripts/install.sh doctor --deps
 它在**实例自己的 venv** 里做两件事（无网可复现、只读、不写任何文件）：
 
 1. `uv pip check --python <实例 venv>/bin/python` —— 已装包之间的版本约束互相满足吗；
-2. 逐个 `import` 7 个运行期**顶层包**：`httpx` `lark_oapi` `yaml` `requests` `websockets` `croniter` `aiohttp`
+2. 逐个 `import` 8 个运行期**顶层包**：`httpx` `lark_oapi` `yaml` `requests` `websockets` `croniter` `aiohttp` `mcp`
    （导入名表 `BUNDLE_IMPORT_NAMES` 与发行名**逐位对应**：`pyyaml`→`yaml`、`lark-oapi`→`lark_oapi`；
    测试钉住两条清单不许漂）。
 

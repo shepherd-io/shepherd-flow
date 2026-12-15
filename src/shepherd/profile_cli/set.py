@@ -282,7 +282,8 @@ def _unknown_key_message(path: str, raw: str) -> str:
     if is_exempt(path):
         return (
             f"「{path}」属豁免命名空间（``profile.*`` / ``providers.*`` / "
-            "``deployment.<platform>.*`` / ``custom.*`` / ``x-*``）——\n"
+            "``deployment.<platform>.*`` / ``custom.*`` / ``x-*`` / "
+            "``mcp.servers.*``）——\n"
             "        该命名空间为动态 / 平台所有，不支持 set；请直接编辑 profile.yaml"
         )
     suggestions = difflib.get_close_matches(path, sorted(CONFIG_SCHEMA), n=3, cutoff=0.6)

@@ -580,6 +580,24 @@ DEFAULT_CONFIG: dict = {
             "enabled": False,
         },
     },
+    # ── MCP 客户端 · MCP client（docs/design/mcp-client.md）──
+    # 智能体连接外部 MCP server 的配置（per-profile）。**按需连接**：进程启动时不连
+    # 任何 server；没有 ``mcp.servers`` 时行为与接线前逐字一致（不建子进程、不拉
+    # 后台事件循环线程、不导入 MCP SDK）。
+    # 🔴 ``servers`` 的每个 server 条目结构由 ``mcp/config.py::check_mcp_config`` 校验
+    #    （server 名是 Profile 自定的动态空间 ⇒ ``mcp.servers.`` 进 EXEMPT_PREFIXES，
+    #    UNKNOWN_KEY 那档不判它；``validate`` 走 ``_check_mcp`` 那一档）。
+    "mcp": {
+        # server 名 → 配置（空 = 不配置任何外部 server）。条目字段（语义对齐 Hermes
+        # 的 ``mcp_servers``）：transport(stdio|streamable-http) / command,args,env,cwd /
+        # url,headers / enabled / timeout / tools.include,exclude
+        "servers": {},
+        # 空闲多久后关闭连接（秒）：run 租约归零才计时；到期关闭 stdio 子进程 / HTTP
+        # 会话，下次需要时按需重连。消费方：mcp/client.py::MCPManager。
+        "idle_timeout_seconds": 300,
+        # 连接 + 握手超时（秒）。消费方：mcp/client.py::MCPManager。
+        "connect_timeout_seconds": 30,
+    },
     # ── 工具默认值 · Tool defaults ──
     # 文件读取的「三层访问分层」上界（设计文档 §11.2 访问分层 + §12.13 数据量与任务量解耦）。
     # 🔴 上界**不写死在工具代码里** —— 这里是唯一真源；实例层

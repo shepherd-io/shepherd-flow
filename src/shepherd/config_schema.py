@@ -80,6 +80,10 @@ EXEMPT_PREFIXES: tuple[str, ...] = (
     "deployment.<platform>.",
     "custom.",
     "x-",
+    # MCP server 名是 Profile 自定的动态命名空间（``mcp.servers.<name>.<field>``）：
+    # 字段结构由 ``mcp/config.py::check_mcp_config`` 校验并挂进 validate，
+    # 这里只负责「别让 UNKNOWN_KEY 把合法的 server 条目判成未知键」。
+    "mcp.servers.",
 )
 
 #: 环境变量覆盖前缀（L4）· Environment-override prefix.
@@ -749,6 +753,27 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "bool", reload="live", writable_by="agent",
         note="gateway/topic_sync.py::enabled 经 load_feature_flag 每次读"
         "（关 = 回到接线前：不拉历史、不写库、不加标注）",
+    ),
+
+    # ── MCP 客户端 · MCP client（docs/design/mcp-client.md）──
+    "mcp.servers": _S(
+        "dict", writable_by="human",
+        note=(
+            "per-profile 外部 MCP server 映射（server 名 → 配置）；条目字段由 "
+            "mcp/config.py::check_mcp_config 校验并挂进 validate 的 MCP_CONFIG_INVALID 档"
+            "（server 名动态 ⇒ mcp.servers. 属豁免命名空间，UNKNOWN_KEY 不判它）"
+        ),
+    ),
+    "mcp.idle_timeout_seconds": _S(
+        "float", min=0, reload="live", writable_by="human",
+        note=(
+            "mcp/client.py::MCPManager 每次连接/进入空闲时经 config_provider 现读；"
+            "run 租约归零才计时，超过即关闭 stdio 子进程 / HTTP 会话"
+        ),
+    ),
+    "mcp.connect_timeout_seconds": _S(
+        "float", min=0.001, reload="live", writable_by="human",
+        note="mcp/client.py::MCPManager 每次建连现读（连接 + 握手超时，默认 30 秒）",
     ),
 
     # ── 工具默认值 · Tool defaults（资源上限属部署口径 ⇒ human）──
