@@ -14,6 +14,8 @@
 | `src/shepherd/mcp/config.py` | 配置解析 / 校验 / `${VAR}` 插值 / 指纹 |
 | `src/shepherd/mcp/client.py` | `MCPManager`：按需连接、discovery、工具调用、租约、空闲关闭、优雅 shutdown |
 | `src/shepherd/mcp/errors.py` | 本层异常族 + 唯一翻译点 `translate_error` |
+| `src/shepherd/mcp/oauth.py` | HTTP OAuth：SDK `OAuthClientProvider`、令牌落盘存储（0700/0600）、交互判定 |
+| `src/shepherd/mcp/tool_registration.py` | 注册层：命名空间命名、过滤、`tool_policy` 声明、审批接线、run 租约 |
 
 与 `docs/design/mcp-access.md`（内核自带的 MCP **服务端**，`src/shepherd/mcp/{server,identity,tools}.py`）
 是两条相反方向的链路，互不依赖：那边智能体是 server，这边智能体是 client。
@@ -23,10 +25,9 @@
 **SDK 延迟导入**：`import shepherd`、`import shepherd.mcp.client`、`import shepherd.mcp.config`
 都不 import `mcp`；第一次 `require_sdk()`（真建连）才 import。
 
-**不在本层**（后续卡接）：工具注册与命名空间（`mcp__<server>__<tool>`）与审批口径由 #92b 接；
-端到端与文档收尾由 #92d 做。**#92c 已补齐**：SSE 传输 / HTTP OAuth（SDK `OAuthClientProvider` +
-落盘令牌存储）/ resources 与 prompts utility 工具面 / `notifications/*/list_changed` 动态刷新 /
-断线指数退避重连 / 租约期 keepalive ping / sampling 与 elicitation 回调注入点。
+**各卡范围**：工具注册与命名空间（`mcp__<server>__<tool>`）与审批口径由 #92b 接（§六）；
+SSE / OAuth / resources & prompts / 动态刷新 / 重连保活由 #92c 补齐（§九）；
+端到端验收与文档收尾由 #92d 完成（§八 / §十）。
 
 ---
 
@@ -336,6 +337,8 @@ Profile 的连接不被 idle TTL 关掉；正常收尾 / 异常 / 取消（`Canc
 ```bash
 # 定向测试（不跑全量）
 pytest tests/test_mcp_client.py tests/test_mcp_client_transports.py -q
+pytest tests/test_mcp_client_features.py tests/test_mcp_client_oauth.py -q
+pytest tests/test_mcp_tool_registration.py tests/test_mcp_client_e2e.py -q
 # 配置接线（schema / 死键 / 未知键 / 事实表）
 pytest tests/test_config_schema.py tests/test_config_dead_keys.py \
        tests/test_config_unknown_keys.py tests/test_config_facts_table.py -q
@@ -354,6 +357,11 @@ python3 scripts/gen-config-table.py
 | `tests/test_mcp_client.py::TestNoSideEffects::test_sdk_not_imported_by_importing_client_layer` | SDK 延迟导入（子进程实测） |
 | `tests/test_mcp_client_transports.py::TestStdioTransport` | 真子进程：discovery + 调用 + `isError` + 未知工具 + 超时 + 子进程环境白名单 + idle 关子进程 + shutdown 无孤儿 |
 | `tests/test_mcp_client_transports.py::TestStreamableHttpTransport` | 真 127.0.0.1 HTTP：discovery + 调用 |
+| `tests/test_mcp_client_e2e.py::TestStdioEndToEnd` | 真 loop + 真 stdio：配置 → 按需 discovery → 模型 schema 出现 `mcp__stub__echo` → 只读调用成功且结果回给模型；未标 `readOnlyHint` 的写工具进既有 `ApprovalEngine`（批准执行 / 拒绝不落地）；secret 不进 discovery payload / status / schema / 错误 |
+| `tests/test_mcp_client_e2e.py::TestRemoteTransports` | 真 127.0.0.1 HTTP / SSE 经注册层连接与调用；URL 不可达 / 黑洞超时 ⇒ 结构化 `MCPError`（类型 + server 名）+ `MCPDiscoveryResult` 错误，live server 与内置工具不受影响 |
+| `tests/test_mcp_client_e2e.py::TestNoConfigBehavior` | 新进程实测：无 `mcp.servers` / 全禁用 ⇒ 不 import `mcp` SDK、不建 `mcp-manager-loop` 线程、不建 manager 单例、工具面与收窄后基线逐字一致 |
+| `tests/test_mcp_client_e2e.py::TestLeaseIdleAndCacheEndToEnd` | 真 run：长任务（耗时长于 idle TTL）期间租约保持连接/子进程存活，run 结束 idle TTL 关闭，再调用按需重连；缓存命中不重连不重新 discovery，指纹（换令牌 / 换 revision）变化 ⇒ 重建连接 + 重新 discovery |
+| `tests/test_mcp_client_e2e.py::TestProfileIsolationEndToEnd` | 真 `$SHEPHERD_HOME` 两 Profile 同名 server：独立子进程（不同 pid）、各自 `${VAR}` 凭据、工具面隔离、调用路由隔离、配置失败 Profile 不建连且不影响他人；同名 server `tool_policy` 冲突只收紧不降级并告警；payload / schema / 错误无 secret |
 
 ---
 
@@ -368,6 +376,12 @@ python3 scripts/gen-config-table.py
   记录绝对 `expires_at` 供进程重启后仍能刷新；预取元数据使刷新打到正确 token endpoint。
   非交互且无缓存令牌 ⇒ 显式 `MCPOAuthError`（不挂起、日志/错误不含令牌值）。
   `MCPOAuthError` 已加入错误族，`translate_error` 会识别 SDK OAuth 异常形态。
+  **交互判定与行为开关**：`oauth.py::_is_interactive()` 先把
+  `SHEPHERD_MCP_OAUTH_INTERACTIVE=1` 当作「可交互」，否则只看 `sys.stdin.isatty()`。
+  这个环境变量是**行为开关**（不是凭据，也不改变令牌存储位置）：无 TTY 的网关 /
+  自动化里需要显式完成一次浏览器授权时设置它；未设置且非交互 ⇒ 走上面的
+  `MCPOAuthError` 显式失败路径。设了它但没有浏览器回调仍会按 `timeout` 超时失败，
+  不会挂起 run。
 - **utility 工具**：server 握手声明 `resources` / `prompts` 能力，且配置 `tools.resources: true` /
   `tools.prompts: true`（默认 true）时，注册同名空间下的四个只读工具：
   `mcp__<server>__list_resources` / `read_resource` / `list_prompts` / `get_prompt`；
@@ -388,7 +402,42 @@ python3 scripts/gen-config-table.py
 - **非文本内容块**：`MCPToolResult.content_types` 记录块类型，`format_tool_result` 给出
   `[non-text content omitted: ...]` 占位说明（不静默丢）。
 
-## 十、已知边界
+## 十、#92d 端到端验收与 issue #92 判据对照
+
+验收落在 `tests/test_mcp_client_e2e.py`（真件全链路，本地 stub，不联网），
+与 issue #92 / 设计 §十逐条对应：
+
+- **无 `mcp.servers` 时与 v0.1.4 一致、启动不连接、不提前导入 SDK** ——
+  `TestNoConfigBehavior`（新进程 assert：`mcp` 不在 `sys.modules`、无线程、无 manager、
+  工具面 == `_apply_tool_visibility` 收窄后的基线；全禁用配置同样零副作用）。
+- **stdio：按需连接 → schema 出现 → 只读调用成功** ——
+  `TestStdioEndToEnd::test_config_to_schema_to_readonly_call_through_the_loop`
+  （真 `agent_loop` + 假 LLM：模型看到的 tools 含 `mcp__stub__echo`，只读调用结果回到
+  messages，run 租约归还为 0）。
+- **未标 `readOnlyHint` 的写工具 → 既有审批链，按审批结果执行 / 拒绝** ——
+  `TestStdioEndToEnd::test_unlabeled_write_tool_triggers_existing_approval_and_obeys_decision`
+  （真 `ApprovalEngine`：批准后桩 server 收到调用；拒绝后不落地；只读工具不进审批；
+  无 server 级免审批开关）。
+- **Streamable HTTP / SSE 连接与调用** ——
+  `TestRemoteTransports::test_streamable_http_connects_and_calls_via_registry`、
+  `test_sse_connects_and_calls_via_registry`（真 127.0.0.1 SDK MCPServer 子进程）。
+- **URL 不可达 / 超时返回结构化错误且不影响其它工具** ——
+  `TestRemoteTransports::test_unreachable_and_timeout_are_structured_and_isolated`
+  （connect refused + 黑洞 server 双失败：结构化 `MCPError` 子类 + server 名；
+  `MCPDiscoveryResult` 记录错误；live server 与内置工具照常可用；只有失败 server
+  的配置注册层告警不抛）。
+- **长任务租约保持 / run 结束 idle 关闭 / 按需重连 / 缓存失效重新 discovery** ——
+  `TestLeaseIdleAndCacheEndToEnd`（两条：长任务慢 LLM 期间子进程存活、结束后被 TTL 关闭、
+  再调用新 pid；缓存命中不重连、换凭据/配置值后重建连接并重新 `tools/list`）。
+- **两 Profile 同名 server 隔离、无 secret、`tool_policy` 冲突处理** ——
+  `TestProfileIsolationEndToEnd`（独立连接/凭据/工具面/调用路由；缺失变量只失败该 Profile
+  且错误只含变量名；p1 risky + p2 readOnly ⇒ 只收紧不降级 + stderr 告警、全局策略唯一；
+  discovery/status/summary/schema/错误均不含凭据值）。
+- **配置事实表**：`docs/design/configuration-facts.md` 由 `python3 scripts/gen-config-table.py`
+  生成（`mcp.servers` / `mcp.idle_timeout_seconds` / `mcp.connect_timeout_seconds` 已被扫到）；
+  事实表测试 `tests/test_config_facts_table.py` 钉住与代码同步。
+
+## 十一、已知边界
 
 - **保活 / 重连仅在有 run 租约时后台运行**：无租约的连接不后台心跳，空闲即按 TTL 关闭。
 - **通知刷新依赖 server 主动发送**：不支持 `subscriptions/listen` 长连接的 server 不推送；
