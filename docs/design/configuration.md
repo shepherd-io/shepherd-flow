@@ -68,7 +68,7 @@
 2. **`consumers` 不进 schema**。它由 `scripts/gen-config-table.py` 扫描生成，写进 `docs/design/configuration-facts.md`；CI 跑一次 `git diff --exit-code`，表与代码不同步就红。
 3. **读入口只有两个**：`load_config_value()`（任意值）与 `load_feature_flag()`（布尔）。二者**对未在 `DEFAULT_CONFIG` 声明的路径直接 `raise`** —— 拼错的键名不会被默默当成某个默认值，实际生效的也就不会是「另一个数」。裸写 `config.get("a", {}).get("b")` 视为违规：它同时是「L4 覆盖静默失效」「死键」「改了要重启却没人知道」的共同来源。
 
-**死键与未知键**：`UNKNOWN_KEY`（配置里有、schema 没有）与 `DEAD_CONFIG`（schema 有、代码没读）默认 `warning`，`--strict` 升为 `error`。**但 `set` 遇到未知键永远是 `error`** —— 写入未知键就是亲手制造死配置。豁免命名空间集中成一个常量（`profile.*` / `providers.*` / `deployment.<platform>.*` / `custom.*` / `x-*`），不散在各处 if-else。
+**死键与未知键**：`UNKNOWN_KEY`（配置里有、schema 没有）与 `DEAD_CONFIG`（schema 有、代码没读）默认 `warning`，`--strict` 升为 `error`。**但 `set` 遇到未知键永远是 `error`** —— 写入未知键就是亲手制造死配置。豁免命名空间集中成一个常量（`profile.*` / `providers.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*` —— MCP server 名是 Profile 自定的动态空间，条目结构由 `mcp/config.py::check_mcp_config` 校验并走 `MCP_CONFIG_INVALID` 档），不散在各处 if-else。
 
 **读面：`shepherd profile get`（只读事实查询）**
 
@@ -495,7 +495,7 @@ issue）时落盘，内容不一致才原子重写；落盘失败只记 warning�
 
 - 「schema 认得吗」⇒ `CONFIG_SCHEMA`（键元数据表，唯一真源）
 - 「属不属于豁免命名空间」⇒ `is_exempt`（`profile.*` / `providers.*` /
-  `deployment.<platform>.*` / `custom.*` / `x-*` 由 Profile 与平台自管，schema
+  `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*` 由 Profile 与平台自管，schema
   没有它们不是错）
 - 「代码里有人读它吗」⇒ `config_consumers.scan_consumers()`（与 `profile get` 的
   `refs` 同一份扫描结果，不重复造扫描器）

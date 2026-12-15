@@ -85,6 +85,11 @@ TYPO_KEY_CODE = "SUSPECTED_TYPO_KEY"
 #: :func:`shepherd.config_consumers.is_dead`：一处判据、两处上屏。
 DEAD_CONFIG_CODE = "DEAD_CONFIG"
 
+#: MCP 客户端配置档 · MCP client config issues（``docs/design/mcp-client.md``）.
+#: 判据在 ``mcp/config.py::check_mcp_config``（与运行时解析共用同一份 ``_analyse``）：
+#: server 名 / transport / 字段类型 / ``${VAR}`` 引用的**字面量凭据**都在那一档报。
+MCP_CONFIG_INVALID_CODE = "MCP_CONFIG_INVALID"
+
 #: 近似键判据 · Near-miss thresholds。
 #: 先按**同父兄弟**比（``model.context_lenght`` ↔ ``model.context_length``），
 #: 0.80 就够 —— 同一层里互相像才说明是手滑；再退到**同深度**全表比，阈值抬到
@@ -145,6 +150,9 @@ def validate_config(
     # 工具可见性三键：冲突 / 别名拆半 / 弃用键（DEPRECATED）
     errors.extend(_check_tool_visibility_lists(config))
     errors.extend(_check_deprecated_keys(declared_keys))
+
+    # MCP 客户端配置（server 条目 / transport / 凭据引用）· MCP client config.
+    errors.extend(_check_mcp(config))
 
     # 模型窗口 / 压缩语义（D8·D9 + 别名降级）· Window & compression semantics.
     errors.extend(_check_window_and_compression(config, declared_keys))
@@ -539,7 +547,8 @@ def _check_unknown_keys(
 
     - 「schema 认得吗」 ⇒ :data:`CONFIG_SCHEMA` 的键集合（唯一元数据表）
     - 「属不属于豁免命名空间」 ⇒ :func:`is_exempt`（``profile.*`` / ``providers.*`` /
-      ``deployment.<platform>.*`` / ``custom.*`` / ``x-*`` 由 Profile / 平台自管）
+      ``deployment.<platform>.*`` / ``custom.*`` / ``x-*`` / ``mcp.servers.*``
+      由 Profile / 平台自管）
     - 「代码里有人读它吗」 ⇒ :func:`shepherd.config_consumers.scan_consumers`
       （与 ``profile get`` 的 ``refs`` 同一份扫描结果，不重复造扫描器）
     - 「像哪个已知键」 ⇒ :mod:`difflib` 的近似匹配
@@ -636,6 +645,29 @@ def _check_dead_config(
             severity="warning",
         ))
     return errors
+
+
+def _check_mcp(config: dict) -> list[ValidationError]:
+    """MCP 客户端配置的静态校验 · Static checks for the ``mcp`` block.
+
+    判据**只有一处**：``mcp/config.py::check_mcp_config``（与 ``parse_mcp_config`` 共用
+    ``_analyse``）。这里只负责把它的发现挂进 ``validate`` 的输出，不另抄一份规则。
+
+    为什么需要这一档：``mcp.servers.`` 是豁免命名空间（server 名由 Profile 自定），
+    UNKNOWN_KEY 那档不判它；没有本档，写错字段名 / 写错 transport / 把凭据写成
+    字面量都会**静默**通过 validate —— 然后在运行时才以「连不上」的形态出现。
+    """
+    from .mcp.config import check_mcp_config
+
+    return [
+        ValidationError(
+            path=issue.path,
+            code=MCP_CONFIG_INVALID_CODE,
+            message=issue.message,
+            severity="error",
+        )
+        for issue in check_mcp_config(config)
+    ]
 
 
 #: 可见性冲突的键路径（报错落在**加法**那一侧：人是在「要打开」时才发现两边都写了）
