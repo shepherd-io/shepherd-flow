@@ -261,6 +261,15 @@ REASON_INVALID_INCLUDE_REVOKED = "invalid_include_revoked"
 #: 主体种类不对（app / 未知）或 agent 动了别人的资源 —— 已认证，缺的是身份资格。
 CODE_FORBIDDEN = "forbidden"
 
+# #110b · owner-tier 项目动作的 API 审批请求。码分档：资源不存在（404）、
+# 过期 / 已决 / 执行失败（409）、决策人不可用 / requester 自批（403）。
+CODE_APPROVAL_NOT_FOUND = "approval_not_found"
+CODE_APPROVAL_EXPIRED = "approval_expired"
+CODE_APPROVAL_ALREADY_DECIDED = "approval_already_decided"
+CODE_APPROVAL_DECIDER_UNAVAILABLE = "approval_decider_unavailable"
+CODE_APPROVAL_EXECUTION_FAILED = "approval_execution_failed"
+CODE_SELF_APPROVAL = "self_approval"
+
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
 OWNERSHIP_CODES: frozenset[str] = frozenset(
@@ -380,6 +389,13 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_GRANT_EXCEEDS_OWNER,
         CODE_EXPECTED_REVISION_REQUIRED,
         CODE_FORBIDDEN,
+        # #110b · owner-tier 项目动作审批请求
+        CODE_APPROVAL_NOT_FOUND,
+        CODE_APPROVAL_EXPIRED,
+        CODE_APPROVAL_ALREADY_DECIDED,
+        CODE_APPROVAL_DECIDER_UNAVAILABLE,
+        CODE_APPROVAL_EXECUTION_FAILED,
+        CODE_SELF_APPROVAL,
     }
 )
 
@@ -507,6 +523,13 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     ),
     CODE_EXPECTED_REVISION_REQUIRED: "expected_revision is required and must be an integer",
     CODE_FORBIDDEN: "this credential may not perform this action",
+    # #110b · owner-tier 项目动作审批请求
+    CODE_APPROVAL_NOT_FOUND: "approval request not found",
+    CODE_APPROVAL_EXPIRED: "approval request expired; submit a new request",
+    CODE_APPROVAL_ALREADY_DECIDED: "approval request already has a conflicting decision",
+    CODE_APPROVAL_DECIDER_UNAVAILABLE: "no active human project owner is available to decide",
+    CODE_APPROVAL_EXECUTION_FAILED: "approved action failed to execute; no change was applied",
+    CODE_SELF_APPROVAL: "the requester may not decide their own approval request",
 }
 
 

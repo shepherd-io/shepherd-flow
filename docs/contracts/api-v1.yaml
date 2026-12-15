@@ -406,6 +406,14 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {$ref: "#/components/responses/Conflict"}
+        "202":
+          description: >-
+            非 owner 的 maintainer 发起 owner-tier（`project:delete`）审批请求；
+            不产生任何业务变更。响应为 pending 审批请求（含 `approval_id` /
+            `status: "pending"` / `action` / `project_id` / `expires_at`）。
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectActionApproval"}
 
   /v1/projects/{projectId}/rename:
     post:
@@ -545,6 +553,107 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/IssueBatchDeleteResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "202":
+          description: >-
+            非 owner 的 maintainer 发起 owner-tier（`issue:delete`）审批请求；
+            不产生任何业务变更。
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectActionApproval"}
+
+  /v1/projects/{projectId}/approval-requests:
+    get:
+      tags: [delivery]
+      summary: 列 owner-tier 项目动作审批请求（owner 全部；其他成员仅自己发起）
+      description: >-
+        项目作用域审批资源。项目 owner 可见全部请求；其他项目成员只可见自己发起的请求；
+        非项目成员按 404 `project_not_found` 处理（不泄露项目存在性）。
+        `status` 可取 `pending` / `approved` / `rejected` / `expired` / `failed`；
+        过期判定按服务端时间惰性投影。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, approved, rejected, expired, failed]
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectActionApprovalPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/approval-requests/{approvalId}:
+    get:
+      tags: [delivery]
+      summary: 单条 owner-tier 项目动作审批请求（owner 或 requester 可见）
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: approvalId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectActionApproval"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/approval-requests/{approvalId}/decision:
+    post:
+      tags: [delivery]
+      summary: 决定 owner-tier 项目动作审批（仅 active human 项目 owner）
+      description: >-
+        body `{decision: "approve" | "reject", reason?}`。仅 **active human 项目 owner**
+        可决定：agent / 非 owner 成员 ⇒ 403；非项目成员 ⇒ 404。没有可认证人类 owner 时
+        返回 403 `approval_decider_unavailable`，不降级为 agent / requester 自批；
+        requester 自批显式返回 403 `self_approval`。
+
+        批准时原动作**恰好执行一次**：决策与业务写入同一 `BEGIN IMMEDIATE` 事务 +
+        `WHERE id = ? AND status = 'pending'` 条件更新；并发决定由写锁串行化。
+        相同决定的重复请求幂等返回 200（不重复执行）；冲突决定 409
+        `approval_already_decided`；过期 409 `approval_expired`；原动作执行失败时
+        业务变更随 SAVEPOINT 回滚，审批记 `status: "failed"` 并返回 409
+        `approval_execution_failed`（`details.cause_code` / `details.cause_http_status`）。
+        拒绝不产生项目变更。审计：`decided_by` / `decided_by_name` / `resolved_at`；
+        原动作 domain event 记录 `requested_by` 与 `approved_by`。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: approvalId
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectActionApprovalDecisionInput"}
+      responses:
+        "200":
+          description: 已决定（批准：结果在 `result`；拒绝：无业务变更）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectActionApproval"}
         "400": {$ref: "#/components/responses/BadRequest"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
@@ -2337,6 +2446,13 @@ components:
             # expected_revision_required：缺 expected_revision 或不是整数（400，改请求即可）
             - grant_exceeds_owner
             - expected_revision_required
+            # #110b · owner-tier 项目动作审批请求
+            - approval_not_found
+            - approval_expired
+            - approval_already_decided
+            - approval_decider_unavailable
+            - approval_execution_failed
+            - self_approval
             - forbidden
             - rate_limited
             - internal_error
@@ -2344,6 +2460,60 @@ components:
         request_id: {type: string}
         retryable: {type: boolean}
         details: {type: object, additionalProperties: true}
+
+    ProjectActionApproval:
+      type: object
+      required:
+        - approval_id
+        - project_id
+        - action
+        - status
+        - requester
+        - expires_at
+        - expires_at_ms
+      description: >-
+        owner-tier 项目动作的审批请求（#110b）。`expires_at` 为 ISO8601 UTC 字符串，
+        `expires_at_ms` 为 UTC epoch 毫秒；TTL 默认 3600 秒。`payload` / `diff` 保存
+        原始请求体与 old→new 快照；批准成功后 `result` 为原动作响应投影；执行失败时
+        `execution_error` 记 `{code, http_status}`。
+      properties:
+        approval_id: {type: string}
+        project_id: {type: string}
+        action: {type: string}
+        status:
+          type: string
+          enum: [pending, approved, rejected, expired, failed]
+        target: {type: string}
+        requester: {type: string}
+        requested_by: {type: string}
+        requested_by_name: {type: string}
+        decision: {type: string}
+        decided_by: {type: string}
+        decided_by_name: {type: string}
+        decision_reason: {type: string}
+        payload: {type: object, additionalProperties: true}
+        diff: {type: object, additionalProperties: true}
+        result: {type: object, additionalProperties: true}
+        execution_error: {type: object, additionalProperties: true}
+        created_at: {type: string}
+        resolved_at: {type: string}
+        expires_at: {type: string}
+        expires_at_ms: {type: integer}
+
+    ProjectActionApprovalPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/ProjectActionApproval"}
+
+    ProjectActionApprovalDecisionInput:
+      type: object
+      required: [decision]
+      properties:
+        decision: {type: string, enum: [approve, reject]}
+        reason: {type: string}
 
     ExternalIdentityLookup:
       type: object
