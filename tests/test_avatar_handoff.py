@@ -534,7 +534,12 @@ class TestScenarioAThroughRealPipeline:
 
     @pytest.mark.asyncio
     async def test_archive_verdict_comes_from_the_memory_gate(self, feishu_harness, env):
-        """⭐ 结论④的唯一判据 = 记忆闸门跑完后的沉淀条数（交付那一刻判不出来）。"""
+        """⭐ 结论④的唯一判据 = 记忆闸门跑完后的沉淀条数（交付那一刻判不出来）。
+
+        issue #108：A2A 回合默认不刻印 ⇒ 本用例验证「闸门跑完 ⇒ 按沉淀条数判归档」，
+        需显式打开 ``memory.imprint.on_a2a`` 让闸门在牧笛回合照跑。
+        """
+        _write_yaml(env.home / "shared.yaml", {"memory": {"imprint": {"on_a2a": True}}})
         gate = MagicMock()
 
         async def _extract(**kw):
@@ -554,7 +559,11 @@ class TestScenarioAThroughRealPipeline:
 
     @pytest.mark.asyncio
     async def test_zero_stored_is_an_evidenced_negative(self, feishu_harness, env):
-        """闸门跑过且 0 沉淀 ⇒ **有证据的否定**（False）；不是「没跑」的未判。"""
+        """闸门跑过且 0 沉淀 ⇒ **有证据的否定**（False）；不是「没跑」的未判。
+
+        issue #108：同上，A2A 回合默认跳过闸门 ⇒ 本用例显式打开 ``memory.imprint.on_a2a``。
+        """
+        _write_yaml(env.home / "shared.yaml", {"memory": {"imprint": {"on_a2a": True}}})
         gate = MagicMock()
 
         async def _extract(**kw):
