@@ -505,7 +505,8 @@ class FluteAdapter(PlatformAdapter):
         self._conversation_by_target: dict[str, str] = {}
         # ── 工具进度上报的会话号 · Unified conversation for progress ─────────
         # 🔴 **与上面那张表不是一回事**：`_conversation_by_target` 记的是**状态机会话号**
-        #    （A2A 的 `conversation_id`，人发来的 chat 根本没有这一段），而进度接口
+        #    （`legacy_conversation_id` / 旧帧的 `conversation_id` = `conv-…`，人发来的
+        #    chat 根本没有这一段），而进度接口
         #    （`POST /api/v1/conversations/{id}/progress`）只认**统一会话号**（`cv_…`，
         #    见服务端 `unified_messages.require_conversation`）—— 拿状态机会话号去上报
         #    必然 404。入站每帧都带 `unified_conv_id`（P1 起），就在这里记一份，
@@ -1553,7 +1554,12 @@ class FluteAdapter(PlatformAdapter):
                 #   · 按对端（旧表）—— 会话未知时的兜底
                 # 键空间只有一处实现（``shepherd.flute_target``：``state_key`` /
                 # ``conversation_key``）—— 本适配器不另折一套（那是本仓反复出现的病）。
-                inbound_conv = str(data.get("conversation_id", "") or "")
+                # 🔴 状态机会话号取 **legacy 字段优先**（`flute_target.state_conversation_id`）：
+                #    统一 WS 帧的 `conversation_id` 是统一会话号 `cv_…`（只给进度/已读/
+                #    统一视图）；状态机 / 协议 closure 必须用 `legacy_conversation_id`
+                #    （`conv-…`），否则外发 closure 被 Flute 409 `conversation_limit`。
+                #    旧帧只有 `conversation_id`（那时它就是状态机号）⇒ helper 原样退回。
+                inbound_conv = flute_target.state_conversation_id(data)
                 peer_key = self._canonical_target(sender)
                 # 进度上报的会话号（**统一会话号** `cv_…`）：只给人看的过程面要用它，
                 # 状态机会话号（上一条）拿去做进度上报必然 404 —— 两张表分开记。

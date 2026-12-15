@@ -5802,7 +5802,11 @@ async def _finalize_flute_round(flute_adapter, inbound_msg) -> None:
     peer = str(inbound_msg.user_id or "")
     if not peer:
         return
-    conv = str(payload.get("conversation_id") or "")
+    from shepherd import flute_target as _flute_target
+
+    # 状态机会话号（legacy 字段优先）—— 统一帧的 `conversation_id` 是 `cv_…` 统一号，
+    # 拿它写 closure 会被 Flute 409 `conversation_limit`（issue #106）。
+    conv = _flute_target.state_conversation_id(payload)
     msg_type = str(payload.get("type") or payload.get("msg_type") or "")
     # 「对端欠回话」⇒ 本轮**欠一条收尾**（未闭合面的候选）。通知类（chat/answer/
     # deliver）不欠回话 ⇒ 不进面（否则可见面会被无关噪声灌满）。
@@ -5823,7 +5827,7 @@ async def _finalize_flute_round(flute_adapter, inbound_msg) -> None:
                 "msg_type": record["closure_type"],
                 "msg_id": record["msg_id"],
                 "conversation_id": record["conversation_id"],
-                "story_id": record["issue_id"],
+                "story_id": record["story_id"],
             },
         )
 
@@ -5911,16 +5915,24 @@ if _flute_enabled:
             #    本回合在答哪一路会话（Hermes v4.7 §① 的会话键维度），不再从
             #    「最后一条入站」里猜 —— 后者正是「收尾 / 回投落到最后写入者」的成因。
             _flute_inbound = inbound_msg.raw_payload or {}
+            from shepherd import flute_target as _flute_target
+
+            # 🔴 状态机会话号取 **legacy 字段优先**（`state_conversation_id`）：统一 WS 帧
+            #    （Flute 9cdb747+）的 `conversation_id` 是统一会话号 `cv_…`，状态机 /
+            #    协议 closure 的会话键是 `legacy_conversation_id`（`conv-…`）—— 拿统一号
+            #    去出站 closure 会被 Flute 409 `conversation_limit`（issue #106）。
+            #    旧帧只有 `conversation_id`（那时它就是状态机号）⇒ helper 原样退回。
             flute_closure.begin_round(
                 peer=str(inbound_msg.user_id or ""),
-                conversation_id=str(_flute_inbound.get("conversation_id") or ""),
+                conversation_id=_flute_target.state_conversation_id(_flute_inbound),
             )
             # 🔴 过程面归属（工具行去哪一路）：本回合是**牧笛**回合 ⇒ 置位
             #    「平台 ＋ 对端 ＋ 统一会话号 ＋ 角度」。工具行由状态层在**执行线程**
             #    里产出，值随 `_run_async` 的 `contextvars.copy_context()` 交接过去
             #    （与本函数上面的 `begin_round` 同一处置，回合末在 `finally` 清掉）。
-            #    · 会话号取 **`unified_conv_id`**（服务端统一模型 `cv_…`）—— 入站里
-            #      那个 `conversation_id` 是**状态机会话号**，拿它上报进度必然 404；
+            #    · 会话号取 **`unified_conv_id`**（统一会话号 `cv_…`）—— 与状态机 /
+            #      closure 用的会话键（上一条 `begin_round`，legacy `conv-…`）**不是
+            #      同一把**：进度接口只认统一会话号，拿状态机号去上报必然 404；
             #      取不到就交给适配器按对端（`chat_id`）查自己的表 —— 本层**不猜会话**。
             #    · 角度：对端是另一个**智能体**（A2A）⇒ 过程面没有人类观众，不上报
             #      （判据 `_flute_origin_is_agent` 与 `_flute_reply_disposition` ①

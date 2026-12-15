@@ -176,6 +176,30 @@ def looks_like_conversation_id(value: object) -> bool:
     return isinstance(value, str) and value.startswith(CONVERSATION_ID_PREFIXES)
 
 
+def state_conversation_id(frame: object) -> str:
+    """Frame 的**状态机会话号**（legacy 字段优先）· State-machine id from a Flute frame.
+
+    Flute 统一 WS 帧（`9cdb747` 起）把入站帧的 ``conversation_id`` 换成了**统一会话号**
+    （``cv_…``），状态机会话号（``conv-…``，Flute 状态机 / ``flute_conversations`` 的
+    主键）只出现在明确命名的 ``legacy_conversation_id`` 里：
+
+      · ``conversation_id`` / ``unified_conv_id`` —— 只给进度、已读回执、统一视图用
+      · ``legacy_conversation_id`` —— 状态机 / 协议 closure 的会话键（外发必须带它，
+        否则 Flute 409 ``conversation_limit``：它把回包当成「用非 opener 类型开了新会话」）
+
+    旧帧只有 ``conversation_id``（那时它就是状态机号）⇒ 原样退回，行为不变。
+
+    Args:
+        frame: 入站 WS 帧（或带同名字段的 dict；非 dict ⇒ 空串）。
+
+    Returns:
+        状态机会话号；两种字段都没有 ⇒ 空串。
+    """
+    if not isinstance(frame, dict):
+        return ""
+    return str(frame.get("legacy_conversation_id") or frame.get("conversation_id") or "")
+
+
 def state_key(peer: str, conversation_id: str = "", *, self_agent_id: str = "") -> tuple[str, str]:
     """状态表键 ``(规范对端键, 会话号 | "")`` · Key for the host-side state tables.
 

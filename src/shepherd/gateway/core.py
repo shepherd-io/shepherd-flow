@@ -43,6 +43,7 @@ from shepherd.gateway import chat_policy
 from shepherd.gateway import group_topic
 from shepherd.gateway import outbound_identity
 from shepherd import flute_closure
+from shepherd import flute_target
 from shepherd.gateway.status import StatusReporter, NullStatusReporter, get_reporter
 from shepherd.origin import set_origin, resolve_origin, build_origin_injection
 from shepherd import rollout as rollout_flags
@@ -350,10 +351,20 @@ def _flute_msg_type(msg) -> str:
 
 
 def _flute_conv_id(msg, orig: dict | None = None) -> str:
+    """状态机会话号（legacy 字段优先）—— 统一的 `conversation_id`（`cv_…`）不是它。
+
+    统一 WS 帧（Flute 9cdb747+）的 ``conversation_id`` 是统一会话号，状态机会话号
+    在 ``legacy_conversation_id``（`flute_target.state_conversation_id` 是唯一读口）；
+    旧帧只有 ``conversation_id`` ⇒ 原样退回。这里取的用途（Story 触发去重 / 绑定、
+    会话风暴熔断、唤醒 / 回注锚点）全部是状态机 / 协议键，统一号不适用。
+    """
     orig = orig if orig is not None else _flute_original(msg)
     raw = getattr(msg, "raw_payload", None)
     raw = raw if isinstance(raw, dict) else {}
-    return str(orig.get("conversation_id") or raw.get("conversation_id") or "")
+    return (
+        flute_target.state_conversation_id(orig)
+        or flute_target.state_conversation_id(raw)
+    )
 
 
 def _inbound_platform(msg) -> str:
@@ -4533,11 +4544,7 @@ class GatewayCore:
                 #    实测影响面：回复类类型（deliver/done/feedback/reply/answer）且载荷
                 #    无 story_id 的牧笛入站**全部崩掉**（对端收不到回应）。
                 #    静态防线：tests/tools/scan_local_shadowing.py。
-                _bound_flute_conv_id = (
-                    _flute_orig.get("conversation_id")
-                    or _raw_payload.get("conversation_id")
-                    or ""
-                )
+                _bound_flute_conv_id = _flute_conv_id(msg, _flute_orig)
                 self.session_manager.bind_story(
                     story_id=_flute_story_id,
                     session_id=session_id,
