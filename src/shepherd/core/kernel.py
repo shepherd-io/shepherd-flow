@@ -238,17 +238,34 @@ def build_skill_loader(
     return loader
 
 
-def build_tool_registry(tools: Sequence[str]) -> Any:
+async def build_tool_registry(
+    tools: Sequence[str],
+    *,
+    config: Mapping[str, Any] | None = None,
+    profile: str = "",
+    identity: Any = None,
+) -> Any:
     """按工具白名单装配工具注册表 · Assemble the tool registry.
 
-    空名单 ⇒ ``None``（调用方不传注册表 = 全量内置工具，与迁移前逐字一致）。
+    空名单 ⇒ ``None``（调用方不传注册表 = 全量内置工具，MCP 外部工具由
+    ``core/loop.py`` 的默认装配路径按同一 helper 注入，与迁移前逐字一致）。
     非空 ⇒ 先建全量再收窄：**未列名 = 不可见**，而不是「列名才加装」。
+
+    🔴 MCP 外部工具与 ``core/loop.py`` 走**同一个**注册 helper
+    （``mcp.tool_registration.attach_mcp_tools``）——不在这里另写一份真源：
+    白名单点名 ``mcp__*`` 才会保留它们；``identity=IdentityKind.DUTY`` 时该
+    helper 不注入（身份范围只认 AGENT）。
     """
     if not tools:
         return None
     from .loop import build_registry
+    from ..mcp.tool_registration import attach_mcp_tools
 
-    return build_registry().restrict_to(tools)
+    registry = build_registry()
+    await attach_mcp_tools(
+        registry, config=config, profile=profile, identity=identity
+    )
+    return registry.restrict_to(tools)
 
 
 def validate_spec(spec: ExecutionSpec) -> None:
@@ -268,11 +285,14 @@ def validate_spec(spec: ExecutionSpec) -> None:
         )
 
 
-def assemble(spec: ExecutionSpec) -> AssembledRound:
+async def assemble(spec: ExecutionSpec) -> AssembledRound:
     """**装配**：把声明变成一次模型调用的确定输入 · Turn the spec into one round's input.
 
     四件事，一件不多：人格 → 上下文、白名单 → 技能层与工具表、身份 → 配置、
     触发 → 会话标识（触发在这里**只被如实携带**，不产生分支）。
+
+    ``async`` 只为一件事：工具表白名单（``spec.tools``）要先注入 MCP 外部工具
+    再收窄，而 discovery 是异步的（与 ``core/loop.py`` 同一个 helper、同一份真源）。
     """
     validate_spec(spec)
 
@@ -296,7 +316,12 @@ def assemble(spec: ExecutionSpec) -> AssembledRound:
         session_id=spec.session_id,
         ctx=ctx,
         loader=build_skill_loader(spec.skill_dirs, spec.skill_names),
-        registry=build_tool_registry(spec.tools),
+        registry=await build_tool_registry(
+            spec.tools,
+            config=config,
+            profile=spec.profile,
+            identity=spec.identity,
+        ),
         persona=spec.persona,
     )
 
@@ -320,6 +345,7 @@ async def _agent_loop_runner(spec: ExecutionSpec, assembled: AssembledRound) -> 
         profile=assembled.profile,
         session_id=assembled.session_id,
         ctx=assembled.ctx,
+        identity=spec.identity,
         **dict(spec.round_kwargs or {}),
     )
 
@@ -437,7 +463,7 @@ async def run_execution(
     #    且**无条件**调用 —— 牧笛回合一进这里就原样返回（将来若有 A2A 入站驱动的
     #    内核回合，承担者先 ``flute_closure.begin_round`` 置位即可；判据只有一份）。
     flute_closure.begin_human_round()
-    assembled = assemble(spec)
+    assembled = await assemble(spec)
     round_runner = runner or _agent_loop_runner
 
     try:
