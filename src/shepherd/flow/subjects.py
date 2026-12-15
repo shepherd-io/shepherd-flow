@@ -189,6 +189,8 @@ class Credential:
     owner_uid: str = ""
     authz_revision: int = 0
     acting_as: str = grant_policy.ACTING_AS_SELF
+    #: 凭据自身的受众（``agent_keys.aud``）；仅通信层读得到，缺省空串。
+    aud: str = ""
 
     @property
     def normalized_uid(self) -> str:
@@ -231,6 +233,7 @@ def build_credential(
     owner_uid: str = "",
     authz_revision: int = 0,
     acting_as: str = grant_policy.ACTING_AS_SELF,
+    cred_aud: str = "",
 ) -> Credential:
     """② 构造/补全 :class:`Credential` 的**共享**函数（tool 与 API 都用）。
 
@@ -248,6 +251,7 @@ def build_credential(
         owner_uid=str(owner_uid or "").strip(),
         authz_revision=int(authz_revision or 0),
         acting_as=acting_as,
+        aud=str(cred_aud or "").strip(),
     )
 
 

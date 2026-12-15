@@ -318,6 +318,82 @@ def mint_enrollment_key(
     return token, int(expires or 0)
 
 
+def revoke_enrollment_keys(
+    conn: sqlite3.Connection,
+    uid: str,
+    *,
+    now_ms: int | None = None,
+) -> int:
+    """吊销某 uid 名下未过期的 enrollment bootstrap 凭据（#93b 撤销回收）。
+
+    归属撤销时调用：避免「撤销 → 重新绑定」后旧的 bootstrap 再次被 `POST
+    /v1/auth/agent-exchange` 兑换成业务短票。只动 ``label='enrollment'`` 且
+    ``aud='shepherd-ownership-bootstrap'`` 的行 —— 普通业务凭据不受影响
+    （它们靠 ``authz_revision`` 的单调递增在运行时被 ``authz_stale`` 拦住）。
+
+    Returns: 本次实际吊销的条数（不 commit；事务归调用方）。
+    """
+    subject = str(uid or "").strip()
+    if not subject:
+        return 0
+    ensure_schema(conn)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    cursor = conn.execute(
+        f"UPDATE {TABLE} SET status = ?, revoked_at_ms = ?"
+        f" WHERE uid = ? AND label = ? AND aud = ? AND status = ?"
+        " AND revoked_at_ms IS NULL"
+        " AND (expires_at_ms IS NULL OR expires_at_ms > ?)",
+        (
+            STATUS_REVOKED,
+            now,
+            subject,
+            ENROLLMENT_LABEL,
+            AUDIENCE_OWNERSHIP_BOOTSTRAP,
+            STATUS_ACTIVE,
+            now,
+        ),
+    )
+    return int(cursor.rowcount or 0)
+
+
+def consume_enrollment_key(
+    conn: sqlite3.Connection,
+    token_or_hash: str,
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    """**原子消费**一把 enrollment bootstrap 凭据（#93b · exchange 单次使用）。
+
+    条件更新：只有当它仍是 ``active`` 且未吊销、且确实是 enrollment bootstrap
+    时才置吊销并返回 ``True``。并发出示同一把凭据时只有一个调用者能赢。
+
+    不 commit；事务归调用方（与铸短路票在同一事务里）。
+    """
+    raw = str(token_or_hash or "").strip()
+    if not raw:
+        return False
+    digest = (
+        raw if len(raw) == 64 and all(c in "0123456789abcdef" for c in raw)
+        else hash_api_key(raw)
+    )
+    ensure_schema(conn)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    cursor = conn.execute(
+        f"UPDATE {TABLE} SET status = ?, revoked_at_ms = ?"
+        " WHERE key_hash = ? AND aud = ? AND label = ? AND status = ?"
+        " AND revoked_at_ms IS NULL",
+        (
+            STATUS_REVOKED,
+            now,
+            digest,
+            AUDIENCE_OWNERSHIP_BOOTSTRAP,
+            ENROLLMENT_LABEL,
+            STATUS_ACTIVE,
+        ),
+    )
+    return cursor.rowcount > 0
+
+
 def revoke_key(
     conn: sqlite3.Connection,
     token_or_hash: str,
@@ -726,6 +802,7 @@ __all__ = [
     "CredentialRecord",
     "build_parser",
     "connect_for_write",
+    "consume_enrollment_key",
     "ensure_schema",
     "hash_api_key",
     "list_keys",
@@ -734,6 +811,7 @@ __all__ = [
     "mint_key",
     "owner_uid_for",
     "read_credential",
+    "revoke_enrollment_keys",
     "revoke_key",
     "rotate_key",
 ]

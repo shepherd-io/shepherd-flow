@@ -96,6 +96,11 @@ class RouteSpec:
     #: 关掉它**不关**凭据级 / 账号级 / ``kind == "agent"`` / 路径 uid 与凭据 uid 一致
     #: （后两条在 handler 里判，见 :meth:`ApiApp._request_ownership`）。
     check_ownership: bool = True
+    #: 是否同时接受绑定前 bootstrap 受众（#93b）。缺省 ``False``：**只有**两个例外
+    #: 路由打开 —— ``POST /v1/agents/{agentUid}/ownership-requests`` 与
+    #: ``GET /v1/agent-ownership/requests/{requestId}``。其余端点拿到 bootstrap 凭据
+    #: 一律 401 ``audience_mismatch``。
+    accepts_bootstrap: bool = False
     pattern: re.Pattern[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -121,6 +126,12 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     #: 门户换票：门户服务端持共享密钥，为主体换一把**短票据**（不建身份、不铸号）。
     #: 公开路由（不带业务凭据），但必须出示门户密钥；未配置密钥 ⇒ 503（fail closed）。
     RouteSpec("POST", "/v1/auth/exchange", "auth_exchange", body_required=True, public=True),
+    #: 智能体绑定后换票（#93b）：接受 bootstrap 凭据（成功即消费）或当前 revision 的
+    #: 普通 agent 凭据，按现值铸一把短 TTL 内核受众票。公开路由（自己解析 bearer，
+    #: 不走普通 gate）；只认 ``kind=agent`` + active 归属绑定。
+    RouteSpec(
+        "POST", "/v1/auth/agent-exchange", "agent_exchange", body_required=True, public=True
+    ),
     #: 智能体自助注册（#93a）：可信 issuer 携带 HS256 断言自助建身份 + 映射并取
     #: bootstrap 凭据。与门户换票同形：公开路由（不走普通 bearer 鉴权），
     #: 凭断言头与 ``SHEPHERD_AGENT_ENROLLMENT_SECRETS`` 验签；未配置 ⇒ 503。
@@ -154,7 +165,17 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # 目标 owner 可读）。两者都走完整体检 —— 未绑定的 agent 在这里仍会被 gate 拒，
     # 拒绝码 ``agent_not_bound`` 按规定映射 404（这个资源确实不存在）。
     RouteSpec("GET", "/v1/agents/{agentUid}/ownership", "agent_ownership"),
-    RouteSpec("GET", "/v1/agent-ownership/requests/{requestId}", "ownership_request"),
+    #: #93b · 唯一读侧 bootstrap 例外：发起 agent 用 bootstrap 凭据读**自己的**申请
+    #: （``check_ownership=False`` 只解开归属级死锁；handler 仍按
+    #: ``who.uid == row.agent_uid`` / ``who.uid == row.target_owner_uid`` 限可见性）。
+    #: 目标 owner human 继续用普通受众读取。
+    RouteSpec(
+        "GET",
+        "/v1/agent-ownership/requests/{requestId}",
+        "ownership_request",
+        check_ownership=False,
+        accepts_bootstrap=True,
+    ),
     # #28 P2b · owner 反查：某个人名下的绑定清单。可见性只有一个人 —— 路径 uid
     # 必须与凭据 uid 逐字相等；读别人的名册不做（那不是「可见性问题」，是越权）。
     RouteSpec("GET", "/v1/owners/{ownerUid}/agents", "owner_agents"),
@@ -272,6 +293,7 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "request_ownership",
         body_required=True,
         check_ownership=False,
+        accepts_bootstrap=True,
     ),
     RouteSpec(
         "POST",
@@ -447,6 +469,8 @@ class ApiApp:
         if spec.public:
             if spec.handler == "auth_exchange":
                 return self._portal_exchange(headers, body, request_id)
+            if spec.handler == "agent_exchange":
+                return self._agent_exchange(headers, body, request_id)
             if spec.handler == "agent_enrollment":
                 return self._agent_enrollment(headers, body, request_id)
             return self._ops(path, request_id)
@@ -489,7 +513,13 @@ class ApiApp:
             if spec.handler in ("agent_ownership", "ownership_request"):
                 # #28 P2a 读侧：走完整体检，但把 ``agent_not_bound`` 对外映射成 404
                 # （这个资源确实不存在，403 会让人以为「我有权但被拒」）。
-                who = self._authenticate_agent_ownership(conn, headers)
+                # #93b：GET 申请是唯一读侧 bootstrap 例外（见路由表注释）。
+                who = self._authenticate_agent_ownership(
+                    conn,
+                    headers,
+                    check_ownership=spec.check_ownership,
+                    audiences=self._audiences(spec),
+                )
                 if spec.handler == "agent_ownership":
                     return self._agent_ownership_view(who, params.get("agentUid", ""))
                 return self._ownership_request_view(who, params.get("requestId", ""))
@@ -786,6 +816,118 @@ class ApiApp:
             },
         })
 
+    def _agent_exchange(
+        self,
+        headers: Mapping[str, str] | None,
+        body: bytes | None,
+        request_id: str,
+    ) -> Response:
+        """``POST /v1/auth/agent-exchange`` —— 绑定后的智能体换业务短票（#93b）。
+
+        输入凭据（bearer，自己解析；不走普通 gate）：
+        - ``aud=shepherd-ownership-bootstrap``（绑定前 bootstrap）：要求归属绑定已
+          active；成功后**原子消费**这次出示的那把 bootstrap 凭据；
+        - 普通内核受众的现有 agent 凭据：要求归属 active 且凭据
+          ``authz_revision == 当前 binding.revision``（旧版本的票不能换新）。
+
+        只认 ``kind=agent`` 且账号 active；按当前 revision 用普通 ``mint_key`` 铸造
+        短 TTL（缺省 900 秒，夹在 [60, 3600]）内核受众凭据。不自动授予 owner/grants，
+        不接受任何 scope 提权参数。
+        """
+        from shepherd.flow import credentials as credential_store
+        from shepherd.flow import subjects as flow_subjects
+
+        kernel_aud = self.config.resolved_audience()
+        bootstrap_aud = credential_store.AUDIENCE_OWNERSHIP_BOOTSTRAP
+
+        raw_body = body or b""
+        ttl: int | None = None
+        if raw_body:
+            if not _is_json_content_type(_header(headers, "content-type")):
+                raise errors.unsupported_media_type("content_type")
+            payload = _require_json_object(raw_body)
+            extra = sorted(set(payload) - {"ttl_seconds"})
+            if extra:
+                field_name = extra[0]
+                if field_name in FORBIDDEN_PARAMS or field_name in _ENROLLMENT_IDENTITY_FIELDS:
+                    raise errors.invalid_argument("client_supplied_identity", field=field_name)
+                raise errors.invalid_argument("unknown_body_field", field=field_name)
+            if "ttl_seconds" in payload:
+                raw_ttl = payload.get("ttl_seconds")
+                if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+                    raise errors.invalid_argument("ttl_invalid")
+                ttl = int(raw_ttl)
+
+        token = auth.bearer_token(headers)
+        now = int(self._now())
+        effective_ttl = credential_store.ENROLLMENT_DEFAULT_TTL_SECONDS if ttl is None else ttl
+        effective_ttl = max(
+            credential_store.ENROLLMENT_MIN_TTL_SECONDS,
+            min(int(effective_ttl), credential_store.ENROLLMENT_MAX_TTL_SECONDS),
+        )
+
+        conn = credential_store.connect_for_write(self.config.resolved_db_path())
+        if conn is None:
+            raise errors.internal_error("flow_db_unavailable")
+        try:
+            credential = auth.resolve_credential(
+                conn,
+                token,
+                audiences=(kernel_aud, bootstrap_aud),
+                now_ms=now,
+            )
+            uid = str(credential.uid or "").strip()
+            account = flow_subjects.resolve_account(uid, conn=conn)
+            if account is None:
+                raise errors.unauthorized("identity_not_found")
+            kind = str(account.kind or "").strip().lower()
+            if kind != "agent":
+                raise _forbidden("kind_not_agent")
+            if not account.active:
+                raise errors.account_disabled(f"identity_{account.status}")
+
+            binding = ownership.binding_of(uid)
+            if binding is None or not binding.active:
+                raise errors.ownership_denied(errors.CODE_AGENT_NOT_BOUND)
+
+            if credential.aud == bootstrap_aud:
+                if not credential_store.consume_enrollment_key(conn, token, now_ms=now):
+                    # 并发出示同一把 bootstrap：只有赢家能换到票。
+                    raise errors.unauthorized("key_revoked")
+            else:
+                if int(credential.authz_revision or 0) != int(binding.revision or 0):
+                    raise errors.ownership_denied(errors.CODE_AUTHZ_STALE)
+                registered_owner = str(credential.owner_uid or "").strip()
+                if registered_owner != str(binding.owner_uid or "").strip():
+                    raise errors.ownership_denied(errors.CODE_OWNER_MISMATCH)
+
+            try:
+                fresh = credential_store.mint_key(
+                    conn,
+                    uid,
+                    aud=kernel_aud,
+                    label="agent-exchange",
+                    ttl_seconds=effective_ttl,
+                    now_ms=now,
+                )
+            except ownership.OwnershipRequired as exc:
+                raise errors.ownership_denied(errors.CODE_AGENT_NOT_BOUND) from exc
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            guard.close_quietly(conn)
+
+        return _json(200, {
+            "token": fresh,
+            "token_type": "Bearer",
+            "uid": uid,
+            "aud": kernel_aud,
+            "ttl_seconds": effective_ttl,
+            "expires_at_ms": now + effective_ttl * 1000,
+        })
+
     def _write_operation(
         self,
         spec: RouteSpec,
@@ -807,7 +949,12 @@ class ApiApp:
         if conn is None:
             raise errors.internal_error("flow_db_unavailable")
         try:
-            who = self._authenticate(conn, headers, check_ownership=spec.check_ownership)
+            who = self._authenticate(
+                conn,
+                headers,
+                check_ownership=spec.check_ownership,
+                audiences=self._audiences(spec),
+            )
             request = build_write_request(
                 spec.method, path, headers, body, request_id=request_id
             )
@@ -824,6 +971,18 @@ class ApiApp:
             raise errors.not_implemented(request.route, operation=request.operation)
         return handler(self, request, _credential_of(who))
 
+    def _audiences(self, spec: RouteSpec) -> tuple[str, ...] | None:
+        """路由允许的受众集合：缺省 ``None``（只认服务端受众）；bootstrap 例外路由
+        额外接受 ``shepherd-ownership-bootstrap``（#93b）—— 仅这两条路由。"""
+        if not spec.accepts_bootstrap:
+            return None
+        from shepherd.flow import credentials as credential_store
+
+        return (
+            self.config.resolved_audience(),
+            credential_store.AUDIENCE_OWNERSHIP_BOOTSTRAP,
+        )
+
     def _authenticate(
         self,
         conn: sqlite3.Connection | None,
@@ -832,11 +991,13 @@ class ApiApp:
         project_id: str = "",
         action: str = "",
         check_ownership: bool = True,
+        audiences: tuple[str, ...] | None = None,
     ) -> auth.Authenticated:
         return auth.authenticate(
             conn,
             headers,
             audience=self.config.resolved_audience(),
+            audiences=audiences,
             project_id=project_id,
             action=action,
             now_ms=self._now(),
@@ -1561,6 +1722,9 @@ class ApiApp:
         self,
         conn: sqlite3.Connection | None,
         headers: Mapping[str, str] | None,
+        *,
+        check_ownership: bool = True,
+        audiences: tuple[str, ...] | None = None,
     ) -> auth.Authenticated:
         """归属端点的认证：**完整体检**，唯一差别是 ``agent_not_bound`` 对外 404。
 
@@ -1569,7 +1733,12 @@ class ApiApp:
         上的 403 口径不受影响（那一条走 ``from_subject_code``，没动）。
         """
         try:
-            return self._authenticate(conn, headers)
+            return self._authenticate(
+                conn,
+                headers,
+                check_ownership=check_ownership,
+                audiences=audiences,
+            )
         except errors.ApiError as exc:
             if exc.code != errors.CODE_AGENT_NOT_BOUND:
                 raise
@@ -1659,7 +1828,34 @@ class ApiApp:
                 )
             binding = _ownership_call(store.revoke, agent_uid, who.uid, "human", reason=reason)
             grants = store.list_grants(agent_uid)
+        # #93b · 撤销回收：吊销该 uid 名下未过期的 enrollment bootstrap 凭据，
+        # 避免「撤销 → 重新绑定」后旧 bootstrap 再次兑换成业务票。confirm 不回收
+        # （agent 需要拿 bootstrap 去换第一把业务票）。
+        self._revoke_enrollment_keys(agent_uid)
         return _json(200, _binding_payload(binding, grants))
+
+    def _revoke_enrollment_keys(self, agent_uid: str) -> int:
+        """吊销 agent 名下未过期的 enrollment bootstrap 凭据（#93b 撤销回收）。
+
+        归属撤销是幂等的，所以这里在「已是 revoked」的重复调用上也照样执行 ——
+        上一次可能在「绑定已撤销、凭据还没收」之间失败，重试必须还能收干净。
+        """
+        from shepherd.flow import credentials as credential_store
+
+        conn = credential_store.connect_for_write(self.config.resolved_db_path())
+        if conn is None:
+            raise errors.internal_error("flow_db_unavailable")
+        try:
+            revoked = credential_store.revoke_enrollment_keys(
+                conn, agent_uid, now_ms=self._now()
+            )
+            conn.commit()
+            return revoked
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            guard.close_quietly(conn)
 
     # ── 写操作 · owner 自管授权（#51 P5b）──────────────────────────────────
 

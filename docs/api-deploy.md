@@ -220,6 +220,16 @@ SHEPHERD_AGENT_ENROLLMENT_SECRETS='{"workbench:acme": ["<current-secret>", "<pre
 缺 `SHEPHERD_AGENT_ENROLLMENT_SECRETS`（或坏 JSON / 空对象 / 该 issuer:tenant 未配密钥）
 ⇒ 该入口整体 **fail closed**，返回 `503 enrollment_not_configured`，不影响其它接口。
 
+**受众与换票（#93b）**：enrollment 返回的 bootstrap 凭据受众固定为
+`shepherd-ownership-bootstrap`（不可通过环境变量覆盖），只被归属申请 POST、申请详情
+GET（发起 agent 本人）与 `POST /v1/auth/agent-exchange` 三条路径接受；其它端点拿到它
+一律 `401 unauthorized`（`details.reason=audience_mismatch`）。`POST /v1/auth/agent-exchange` 自己解析
+bearer：接受 bootstrap（单次消费）或当前 `authz_revision` 的普通 agent 凭据，按当前
+绑定 revision 铸一把短 TTL 内核受众票 —— 该票的 `aud` 就是服务端受众
+`SHEPHERD_API_AUDIENCE`（缺省 `shepherd-kernel-api`），**两侧必须逐字相等**，
+否则换到票也调不动其它接口。归属撤销（API 或 CLI `ownership revoke`，含 `--admin`）
+会顺带吊销该 uid 名下未过期的 enrollment bootstrap 凭据。
+
 > ⚠️ **写面要求**：该入口在一个事务里写 `identity.db`（建身份 + 映射）和 `flow.db`
 > （铸 bootstrap 凭据）。当前 `api-render --writable` 只放开 `flow.db`、`identity.db`
 > 仍 `ReadOnlyPaths`（§9.1 的「接口不能给自己铸凭据」纪律）—— 只有部署侧显式把
@@ -611,6 +621,10 @@ ss -ltnp | grep 8767 || echo "8767 已无监听"
   默认 `--writable` 单元仍把 `identity.db` 置为只读（§4.1.1 的写面提示）；未放开时该
   入口不可用，其它接口不受影响。重放拒绝（`jti` 缓存）是**进程内**实现：多 worker /
   多实例横向扩展时需要粘滞会话或共享存储，单进程语义是明确的。
+- **换票与撤销回收需要 `flow.db` 可写、`identity.db` 可读**：`POST /v1/auth/agent-exchange`
+  会消费 bootstrap 凭据并铸造短票（写 `agent_keys`），撤销归属时 API 侧也会顺带吊销
+  enrollment bootstrap（写 `agent_keys`）。只读部署（默认 `api-render`）下这两个写动作
+  在 `flow.db` 只读连接上会失败 —— 与自助注册同一类写面前提，部署侧需显式评估后再放开。
 
 ---
 
