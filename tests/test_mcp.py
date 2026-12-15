@@ -134,7 +134,7 @@ def test_http_conflict_maps_to_conflict_kind():
         httpd.shutdown()
 
 
-def _identity_db(path, uid="U-9", external="F-9"):
+def _identity_db(path, uid="U-9", external="F-9", status="active"):
     conn = sqlite3.connect(str(path))
     conn.execute("""CREATE TABLE identities (uid TEXT PRIMARY KEY, kind TEXT, handle TEXT,
         display_name TEXT, status TEXT, framework TEXT, created_at TEXT, updated_at TEXT)""")
@@ -142,7 +142,7 @@ def _identity_db(path, uid="U-9", external="F-9"):
         external_id TEXT, scope TEXT, label TEXT, created_at TEXT, created_by TEXT,
         revoked_at TEXT, revoked_by TEXT)""")
     conn.execute("INSERT INTO identities VALUES (?,?,?,?,?,?,?,?)",
-                 (uid, "agent", "h", "d", "active", "flute", "now", "now"))
+                 (uid, "agent", "h", "d", status, "flute", "now", "now"))
     conn.execute("INSERT INTO account_bindings (uid, channel, claim, external_id)"
                  " VALUES (?, 'flute', 'default', ?)", (uid, external))
     conn.commit()
@@ -237,3 +237,166 @@ def test_session_unknown_agent_explains_how_to_fix(tmp_path, monkeypatch):
     with pytest.raises(identity.IdentityError) as exc:
         identity.resolve_session("who-is-this")
     assert "注册" in str(exc.value)
+
+
+# ── 身份边界：非 active（含 disabled）提前拒绝 ────────────────────────
+
+
+def test_disabled_kernel_uid_is_rejected_before_session(tmp_path, monkeypatch):
+    db = _identity_db(tmp_path / "identity.db", status="disabled")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", str(tmp_path / "none.db"))
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("U-9")
+    assert "已停用" in str(exc.value)
+
+
+def test_self_check_exits_2_for_disabled_kernel_uid(tmp_path, monkeypatch, capsys):
+    db = _identity_db(tmp_path / "identity.db", status="disabled")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", str(tmp_path / "none.db"))
+    monkeypatch.setenv("SHEPHERD_MCP_AGENT", "U-9")
+    assert server.main(["--self-check"]) == 2
+    captured = capsys.readouterr()
+    assert "已停用" in captured.err
+    assert captured.out == ""
+
+
+def test_flute_uid_mapping_to_disabled_kernel_identity_is_rejected(
+    tmp_path, monkeypatch, flute_me
+):
+    db = _identity_db(tmp_path / "identity.db", status="disabled")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("F-9", flute_token="ftok")
+    assert "已停用" in str(exc.value)
+
+
+def test_flute_handle_mapping_to_disabled_kernel_identity_is_rejected(
+    tmp_path, monkeypatch, flute_me
+):
+    db = _identity_db(tmp_path / "identity.db", status="disabled")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    ledger = tmp_path / "flute.db"
+    ledger.write_text("")
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", str(ledger))
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("agent-handle", flute_token="ftok")
+    assert "已停用" in str(exc.value)
+
+
+def test_flute_mapping_to_missing_kernel_identity_is_rejected(
+    tmp_path, monkeypatch, flute_me
+):
+    """映射指向内核账本里不存在的 uid（悬挂绑定）⇒ 拒绝，不是建 session。"""
+    db = _identity_db(tmp_path / "identity.db")
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE account_bindings SET uid='U-GONE' WHERE external_id='F-9'")
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("F-9", flute_token="ftok")
+    assert "不存在" in str(exc.value)
+
+
+# ── session 生命周期：并发 session 不互踢 ────────────────────────────
+
+
+AGENT_UID = "AGENT00000000001"
+OWNER_UID = "PERSN00000000001"
+
+
+def _session_world(tmp_path, monkeypatch):
+    """一张有 active 归属绑定的身份库 + 一张 flow 库（agent_keys 就绪）。"""
+    from shepherd.flow import db as flow_db
+    from shepherd.identity_ownership import OwnershipStore
+    from shepherd.identity_store import IdentityStore
+
+    db_path = tmp_path / "identity.db"
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(db_path))
+    store = IdentityStore()
+    store.create_identity("agent", uid=AGENT_UID, handle="h")
+    store.create_identity("human", uid=OWNER_UID, handle="owner")
+    with OwnershipStore(store) as own:
+        rid, _token = own.request_binding(AGENT_UID, OWNER_UID, idempotency_key="k-1")
+        own.confirm(rid, OWNER_UID)
+    store.close()
+    flow_path = str(tmp_path / "flow.db")
+    monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", flow_path)
+    flow_db.ensure_schema(flow_path)
+    return flow_path
+
+
+def _key_row(flow_path, token):
+    from shepherd.flow.credentials import hash_api_key
+
+    conn = sqlite3.connect(flow_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return conn.execute(
+            "SELECT status, revoked_at_ms FROM agent_keys WHERE key_hash=?",
+            (hash_api_key(token),),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def _active_tokens(flow_path, uid=AGENT_UID):
+    conn = sqlite3.connect(flow_path)
+    try:
+        rows = conn.execute(
+            "SELECT key_hash FROM agent_keys WHERE uid=? AND label='mcp'"
+            " AND status='active' AND revoked_at_ms IS NULL",
+            (uid,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [r[0] for r in rows]
+
+
+def _new_session():
+    return identity.Session(uid=AGENT_UID, handle="h", api_url="http://x", token_ttl=600)
+
+
+def test_concurrent_sessions_same_uid_do_not_evict_each_other(tmp_path, monkeypatch):
+    flow_path = _session_world(tmp_path, monkeypatch)
+    a, b = _new_session(), _new_session()
+
+    a.refresh()
+    b.refresh()
+    # A 刷新不能踢掉 B（旧实现按 uid+label 全量吊销会把 B 的凭据也废掉）
+    assert _key_row(flow_path, a.token)["status"] == "active"
+    assert _key_row(flow_path, b.token)["status"] == "active"
+    assert len(_active_tokens(flow_path)) == 2
+
+    a_old = a.token
+    a.refresh()
+    assert _key_row(flow_path, a_old)["status"] == "revoked"
+    assert _key_row(flow_path, a.token)["status"] == "active"
+    assert _key_row(flow_path, b.token)["status"] == "active"
+    assert len(_active_tokens(flow_path)) == 2
+
+    b_old = b.token
+    b.refresh()
+    assert _key_row(flow_path, b_old)["status"] == "revoked"
+    assert _key_row(flow_path, b.token)["status"] == "active"
+    assert _key_row(flow_path, a.token)["status"] == "active"
+    assert len(_active_tokens(flow_path)) == 2
+
+
+def test_repeated_refresh_is_idempotent_and_first_refresh_mints_only(
+    tmp_path, monkeypatch
+):
+    flow_path = _session_world(tmp_path, monkeypatch)
+    s = _new_session()
+    s.refresh()  # 首次刷新：无旧凭据行 ⇒ 只铸
+    first = s.token
+    assert len(_active_tokens(flow_path)) == 1
+    assert _key_row(flow_path, first)["status"] == "active"
+
+    s.refresh()
+    s.refresh()
+    assert _key_row(flow_path, first)["status"] == "revoked"
+    assert _key_row(flow_path, s.token)["status"] == "active"
+    assert len(_active_tokens(flow_path)) == 1  # 不堆行
