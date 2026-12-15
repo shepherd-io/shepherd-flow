@@ -132,6 +132,38 @@ shepherd ownership backfill-grants --apply
 unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。`migrate-member-aliases`
 不动 `pending_grants`，也不新增表/列/迁移。
 
+### 2.2 升级到 0.2.0
+
+0.2.0 **没有新的数据库迁移或表**（`flow.db` / `identity.db` 的 schema 与 0.1.4 一致）。
+升级后按需做下面几件事：
+
+1. **装依赖并重启服务。** `mcp==2.0.0` 成为**核心依赖**（不是 optional extra）。源码装
+   venv 用 `pip install -e .` 或 `uv sync`；内置运行时（bundle）的依赖闭包已包含 `mcp`，
+   用 `bash scripts/install.sh doctor --deps` 确认 8 个顶层包可导入。重启 API、MCP server
+   与网关进程，新版本号在 `--check` / `/ready` 里应显示 `0.2.0`。
+2. **只读 API 服务不需要 MCP 配置。** MCP 客户端是 per-profile 能力（`mcp.servers`，
+   默认空 ⇒ 与 0.1.4 行为逐字一致）。部署细节与 OAuth 令牌落盘文件见 §11。
+3. **自助注册 / 短票换取的密钥（可选）。** 要开放 `POST /v1/agent-enrollments` 与
+   `POST /v1/auth/agent-exchange`，按 §4.1.1 配置 `SHEPHERD_IDENTITY_ISSUERS` 与
+   `SHEPHERD_AGENT_ENROLLMENT_SECRETS`（未配置 ⇒ 入口 fail closed，返回
+   `503 enrollment_not_configured`，其它接口不受影响）。该入口与撤销回收/换票需要
+   `identity.db` / `flow.db` 可写面，默认只读单元未放开（§4.1.1 的写面提示）。
+4. **统一牧笛端点环境变量。** 所有出站牧笛调用（Web 通道、MCP `/api/v1/me`、通知桥）
+   现在都在调用时走 `identity.flute_api_base()`，只认 `SHEPHERD_FLUTE_ENDPOINT`
+   （→ `deployment.flute.endpoint` → 默认）。旧名 `SHEPHERD_FLUTE_URL` / `FLUTE_URL`
+   仍被兼容读取一次并打印一次性弃用警告；请把部署环境文件与 `deploy/shepherd-web.service`
+   里的旧名改成 `SHEPHERD_FLUTE_ENDPOINT`。
+5. **MCP server（内核自带服务端）行为收紧。** 非 active（含 disabled）身份在
+   `resolve_session()` / `--self-check` 阶段就被拒绝（`--self-check` 退出码 `2`）；
+   同一 uid 的多个并发 MCP session 不再互相吊销续铸的凭据。工具契约修正：
+   `reassign_task` 发送 `to_uid` + `reason` + `Idempotency-Key`（兼容旧参数
+   `assignee_uid`）；`claim_task` 仅在显式给 `expected_revision` 时才发送 `If-Match`；
+   `list_stories` 恢复为 deprecated alias（与 `get_story` 并列，21 canonical + 2 aliases）。
+6. **验收（定向）。** 升级后跑一次：
+   `bash scripts/check-docs.sh .`、
+   `python3 scripts/gen-config-table.py --check`、
+   `python3 -m shepherd.api --check`（期望 `version: 0.2.0`）与 `shepherd doctor`。
+
 ---
 
 ## 3. 用户、组与权限（照抄）
@@ -400,7 +432,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"0.1.4"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.2.0"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo
