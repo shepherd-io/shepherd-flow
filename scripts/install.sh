@@ -729,12 +729,12 @@ BUNDLE_TARGET="linux-x64"
 BUNDLE_UPSTREAM_TARGET="x86_64-unknown-linux-gnu"
 #: 运行期依赖的**顶层**清单（与 pyproject `[project].dependencies` 同集；锁定闭包由
 #: `scripts/bundle/requirements.lock.txt` 承载）。漂移闸门：两者不一致 ⇒ 测试红。
-BUNDLE_DEPS="httpx lark-oapi pyyaml requests websockets croniter aiohttp"
+BUNDLE_DEPS="httpx lark-oapi pyyaml requests websockets croniter aiohttp mcp"
 #: 运行期依赖的**导入名**（逐个 `import` 的判据；与上一条**逐位对应**：pyyaml → yaml、
 #: lark-oapi → lark_oapi，其余同名）。doctor A11 用它；测试拿它跟 pyproject 的运行期
 #: 依赖逐条比对 —— 「清单里写了、导入名却写错」会当场红，而不是等装完才发现某个包
 #: 从没被真正 import 过（issue #16 的问题 3：缺可执行的验证入口）。
-BUNDLE_IMPORT_NAMES="httpx lark_oapi yaml requests websockets croniter aiohttp"
+BUNDLE_IMPORT_NAMES="httpx lark_oapi yaml requests websockets croniter aiohttp mcp"
 #: 发布地址上的 bundle 摘要（pin）。**空 ⇒ 不接受「发布地址」这一级下载**（拒绝未校验
 #: 产物）；由 `scripts/bundle/build.sh --pin` 在发布流程里回填。
 BUNDLE_PIN_SHA256=""
