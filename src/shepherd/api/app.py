@@ -238,7 +238,7 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
     # 拒绝指派（指派三态的第三态）：契约里 requestBody 非必填（reason 可选）
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
-    # 项目运行模式（solo 个人 / team 协作）：owner 才能改，body 只有 operating_mode
+    # 项目运行模式（solo 个人 / team 协作）：maintainer+ 可改（#110），body 只有 operating_mode
     RouteSpec("PATCH", "/v1/projects/{projectId}", "update_project", body_required=True),
     # 项目显示名（042）：改 display_name（可变 / 不唯一）；body 出现 name ⇒ 422 name_immutable
     RouteSpec(
@@ -2022,7 +2022,7 @@ class ApiApp:
 
         body **只有** ``operating_mode``（``solo`` / ``team``）：白名单之外的字段一律
         400，不做「顺手也支持 name/description」—— 那会让这条路由变成一个
-        半吊子的通用更新口。权限是 ``project:update``（owner）。
+        半吊子的通用更新口。权限是 ``project:update``（maintainer，见 #110）。
         """
         body = dict(request.body or {})
         extra = sorted(set(body) - {"operating_mode"})
@@ -2073,7 +2073,7 @@ class ApiApp:
         - ``display_name`` 缺失 ⇒ 400 ``display_name_required``（空串是合法动作，
           缺失不是）；非字符串 ⇒ 400 ``display_name_not_string``。
 
-        权限 ``project:update`` = owner；非成员 / 项目不存在 ⇒ 404（不区分）；
+        权限 ``project:update`` = maintainer（#110）；非成员 / 项目不存在 ⇒ 404（不区分）；
         成员但角色不足 ⇒ 403 ``forbidden_role``。
         """
         body = dict(request.body or {})

@@ -13,8 +13,9 @@
 1. **数据层** —— 默认 solo、显式 team、solo↔team 互改、非法值**报错不静默回落**、
    老库缺列自愈、读侧非法存量值兜底成 solo。
 2. **读 API** —— ``GET /v1/projects`` 的项目对象带 ``operating_mode``。
-3. **写 API** —— owner 200 + 真落库 + ``project.operating_mode_changed`` 事件；
-   非 owner 403 ``forbidden_role``；非成员 / 项目不存在 404（不区分）；body
+3. **写 API** —— owner / maintainer（#110）200 + 真落库 +
+   ``project.operating_mode_changed`` 事件；developer / reporter 403
+   ``forbidden_role``；非成员 / 项目不存在 404（不区分）；body
    只有 ``operating_mode``（额外字段 400）。
 """
 
@@ -37,6 +38,7 @@ OTHER_PRJ = "prj-mode-other"
 
 OWNER_UID = "uid-owner"
 MAINTAINER_UID = "uid-maint"
+DEVELOPER_UID = "uid-dev"
 OUTSIDER_UID = "uid-outsider"
 
 
@@ -243,15 +245,17 @@ def _call(
 
 
 def _seed(world: World) -> dict[str, str]:
-    """一个项目 + 三个主体：owner / maintainer（非 owner）/ 非成员。"""
+    """一个项目 + 四个主体：owner / maintainer / developer / 非成员。"""
     world.add_project(PRJ, name="模式项目", project_key="MODE")
     tokens = {
         "owner": world.mint(OWNER_UID, label="owner"),
         "maintainer": world.mint(MAINTAINER_UID, label="maint"),
+        "developer": world.mint(DEVELOPER_UID, label="dev"),
         "outsider": world.mint(OUTSIDER_UID, label="outsider"),
     }
     world.add_member(OWNER_UID, "owner", project_id=PRJ)
     world.add_member(MAINTAINER_UID, "maintainer", project_id=PRJ)
+    world.add_member(DEVELOPER_UID, "developer", project_id=PRJ)
     return tokens
 
 
@@ -394,13 +398,26 @@ def test_patch_rejects_extra_fields(world: World):
     assert _mode_in_db(world) == "solo"
 
 
-def test_patch_non_owner_is_403_forbidden_role(world: World):
+def test_patch_developer_is_403_forbidden_role(world: World):
+    """#110：`project:update` 最低角色降到 maintainer ⇒ developer 仍然 403。"""
     tokens = _seed(world)
-    response = _patch(world, tokens["maintainer"], mode="team")
+    response = _patch(world, tokens["developer"], mode="team")
     assert response.status == 403, response.payload
     assert response.payload["code"] == "forbidden_role"
     assert _mode_in_db(world) == "solo"
     assert _events(world) == []
+
+
+def test_patch_maintainer_is_allowed_after_110a(world: World):
+    """#110：maintainer 可以改 `operating_mode`，且事件/旧值留痕照旧。"""
+    tokens = _seed(world)
+    response = _patch(world, tokens["maintainer"], mode="team")
+    assert response.status == 200, response.payload
+    assert response.payload["operating_mode"] == "team"
+    assert _mode_in_db(world) == "team"
+    events = _events(world)
+    assert len(events) == 1
+    assert events[0]["action"] == "project.operating_mode_changed"
 
 
 def test_patch_non_member_and_missing_project_share_404(world: World):

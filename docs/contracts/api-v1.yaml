@@ -333,7 +333,7 @@ paths:
   /v1/projects/{projectId}:
     patch:
       tags: [delivery]
-      summary: 改项目运行模式（solo 个人 / team 协作；owner）
+      summary: 改项目运行模式（solo 个人 / team 协作；maintainer）
       description: >-
         只写 `projects.operating_mode`。本接口**不改** name / description
         （body 只允许 `operating_mode`，其他字段 400 `unknown_body_field`）。
@@ -341,7 +341,7 @@ paths:
         「team 模式的完成确认」尚未落地（见 ADR）。
 
 
-        权限：`project:update` = owner。非成员 / 项目不存在 ⇒ 404（不区分，避免探测）；
+        权限：`project:update` = maintainer（#110 起；此前为 owner）。非成员 / 项目不存在 ⇒ 404（不区分，避免探测）；
         是成员但角色不足 ⇒ 403 `forbidden_role`。
 
 
@@ -410,7 +410,7 @@ paths:
   /v1/projects/{projectId}/rename:
     post:
       tags: [delivery]
-      summary: 改项目显示名（display_name；owner。稳定键 name 不可改）
+      summary: 改项目显示名（display_name；maintainer。稳定键 name 不可改）
       description: >-
         只写 `projects.display_name`。两个名字别混：
 
@@ -433,7 +433,7 @@ paths:
           **不写库、不写事件**（幂等读回）。
 
 
-        权限：`project:update` = owner。非成员 / 项目不存在 ⇒ 404（不区分，避免探测）；
+        权限：`project:update` = maintainer（#110 起；此前为 owner）。非成员 / 项目不存在 ⇒ 404（不区分，避免探测）；
         是成员但角色不足 ⇒ 403 `forbidden_role`。
 
 
@@ -1879,8 +1879,8 @@ paths:
           领域层在事务内再做一次条件更新，读到的那一版被并发改掉同样 409。
         - **owner 天花板（设置期粗筛）**：授予某作用域的人，自己要在**与智能体共享的
           某个项目**里达到 `SCOPE_MIN_ROLE`（`issue:read` 类 reporter、`task:work` 类
-          developer、`task:manage` 类 maintainer、`project:write` / `issue:archive` 类
-          owner）。没有共享项目时只允许 `DEFAULT_SELF_GRANTS` 那七项基线。
+          developer、`task:manage` / `project:write` / `issue:archive` 类 maintainer；
+          #110 起无 owner 档作用域）。没有共享项目时只允许 `DEFAULT_SELF_GRANTS` 那七项基线。
           越权 ⇒ 403 `grant_exceeds_owner`，`details.scope` 指出是哪一项。
           真正的硬边界仍是运行时按目标项目逐条判（owner 在一个项目里够格，不代表在
           另一个项目里也够格）。

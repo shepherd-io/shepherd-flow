@@ -34,6 +34,16 @@
 
 ---
 
+## 2026-12-15: owner-tier 项目动作分档（归档 / 越闸 / 项目设置 → maintainer）
+
+- **Status**：accepted（落地 `src/shepherd/flow/authz.py`（`ACTION_MIN_ROLE`）、`src/shepherd/flow/grant_policy.py`（`ACTION_GRANT_SCOPE` / `ACTION_OWNER_GRANT_SCOPE` / `SCOPE_MIN_ROLE`）、`docs/contracts/api-v1.yaml`、`docs/api/接入指南.md`、`docs/design/api-and-state-integrity.md`、`tests/test_flow_authz.py`、`tests/test_grant_policy.py`、`tests/test_grant_ceiling.py`）
+- **Context**：维护项目的智能体只有 `maintainer`（或平台管理员）角色时，连单字段可逆的项目配置都改不了，只能升级到 `owner` —— 那会连 `project:delete` / `project:member_manage` 一起给出去。备选：(1) 保持 owner 档、仅靠审批卡（#110b）；(2) 把可逆 / 有审计的动作降到 maintainer，破坏性与授权性动作仍锁 owner。
+- **Decision**：`project:update`、`issue:archive`（含 `story:archive` 别名）、`issue:override_gate`（含 `story:override_gate` 别名）最低角色 owner → maintainer；`issue:delete`、`project:delete`、`project:member_manage` 保持 owner。同步授权映射：`issue:override_gate` 由 `None` 改为 `task:manage`（与验收 / 联调 Gate 同域），`project:write` / `issue:archive` 的 `SCOPE_MIN_ROLE` 降为 maintainer（无剩余 owner 档作用域）。本卡不做审批授权（#110b）与 platform-admin 路径（#110c）。
+- **Consequences**：maintainer 可直接改 `operating_mode` / `display_name`、归档与越闸（仍有事件留痕；未完成目标的归档仍走人类授权）；developer 及以下仍 `403 forbidden_role`。升级后此前冻结在 owner 档的写面开放给 maintainer，破坏性动作边界不变。
+- **相关**：[design/api-and-state-integrity.md](design/api-and-state-integrity.md)（§4/§5）、[contracts/api-v1.yaml](contracts/api-v1.yaml)、[api/接入指南.md](api/接入指南.md)、`src/shepherd/flow/authz.py`、`src/shepherd/flow/grant_policy.py`
+
+---
+
 ## 2026-12-14: 工作区落点显式化 + 临时区完成闸门
 
 - **Status**：accepted（落地 [工作区落点与临时区生命周期](design/workspace-scratch-lifecycle.md) · `src/shepherd/workspace/`（`layout` / `lifecycle` / `gate` / `tool`）、`src/shepherd/core/loop.py`、`src/shepherd/tools/issue_flow.py`、`src/shepherd/kanban/tools.py`、`src/shepherd/kanban/worker.py`、`src/shepherd/cli.py`、`tests/test_workspace_lifecycle.py`、`tests/test_workspace_gate_wiring.py`）
@@ -162,7 +172,7 @@
 - **Context**：`projects.name` 同时承担两件事：**引用键**（`story(action='create', ..., project="shepherd")` 按名引用，`idx_prj_name` 全局唯一）和**界面上显示的名字**。于是「把项目改个叫法」变成一个两难：让 `name` 可改 ⇒ 所有按名引用的历史（Story 创建时写的项目名、工具调用、人脑里的记忆锚点）在改名瞬间指向了另一个东西；不让改 ⇒ 命名错误（打错字、团队更名、想用中文简称）永远修不掉。备选还有两个：(a) 加一张 `project_aliases` 别名表（谁是权威名 / 别名能否重复 / 按别名能否引用，三个问题都必须回答，且必然分叉出第二套引用语义）；(b) 只加一个只读的「备注」字段，不提供修改入口（等于把问题留给下一个人）。
 - **Decision**：拆成**两列**，一条写路径：
   1. **`name` 是稳定引用键，永不改**。命令层 / API / CLI **都不提供**改它的入口：`set_project_display_name` 没有 `name` 形参；API 的 `POST /v1/projects/{projectId}/rename` 收到 `name` ⇒ **422** `invalid_argument` + `details.reason=name_immutable` + `details.use=display_name`（**不是** 400 `unknown_body_field` —— 那是「字段写错了」，而这里调用方的意图是对的，错的是「这个键不能改」）；CLI 的 `project rename --name` 在**解析期**就报未知参数，并让 argparse 打出带 `--display-name` 的 usage。数据层 `update_project(name=...)` 保留给框架内部/历史调用方，但文档明确「不是对外入口」。
-  2. **`display_name` 只管展示**：可变、**不唯一**（无唯一索引）、**不参与查找/路由**（`get_project` / `<id|name>` 解析仍只查 `name`），长度 ≤ 80（strip 后），空串 = **清除**（显示回落 `name`）。写入**只有一条路**：命令层 `set_project_display_name`（`project:update` = owner，幂等 + `project.display_name_changed` 事件带 `old_display_name` / `new_display_name` / `actor` / `reason`）。数据层 `update_project` **不**碰这一列 —— 两条写路径会让「谁改的、什么时候改的」出现两个口径。
+  2. **`display_name` 只管展示**：可变、**不唯一**（无唯一索引）、**不参与查找/路由**（`get_project` / `<id|name>` 解析仍只查 `name`），长度 ≤ 80（strip 后），空串 = **清除**（显示回落 `name`）。写入**只有一条路**：命令层 `set_project_display_name`（`project:update` = owner；#110 起为 maintainer，幂等 + `project.display_name_changed` 事件带 `old_display_name` / `new_display_name` / `actor` / `reason`）。数据层 `update_project` **不**碰这一列 —— 两条写路径会让「谁改的、什么时候改的」出现两个口径。
   3. **老库不回填**：补列默认空串只保证「列在」；显示侧回落 `name`（`Project.label` 是唯一回落口径）。空串不写回 `name` 的拷贝 —— 「从没设过」与「设成和 name 一样」必须可区分。
   4. **保留全部既有锚点**：project id / `project_key` / Issue 编号 / 成员 / 路径 / 历史一字不动（改名只写一列）。
 - **Consequences**：`GET /v1/projects`、`PATCH /v1/projects/{projectId}` 与新增的 `POST …/rename` 都多一个 `display_name` 键，旧客户端忽略即可（向后兼容）；`project list` / `show` 改为**优先显示** `display_name` 并单列稳定键 `name`（依赖旧输出格式的脚本需要注意多出来的那一行）。已知限制：显示名不唯一 ⇒ 不能靠它定位项目（这是**设计**，不是缺陷 —— 定位一律用 id / `name`）；显示名不表达权限或编号语义，改它不会触发任何迁移；`name` 永久不可改意味着「项目名打错字」只能用显示名覆盖显示，数据库里的引用键仍是原来那个拼写（本卡选择「引用稳定 > 拼写好看」）。

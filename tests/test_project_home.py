@@ -106,7 +106,7 @@ def _credential() -> subjects.Credential:
 
 
 def _owner_credential() -> subjects.Credential:
-    """人类 owner 的凭据（``project:update`` 必须是 owner，AI 只是 maintainer）。"""
+    """人类 owner 的凭据（``project:update`` 历史要求 owner；#110 起 maintainer 也可）。"""
     return subjects.Credential(OWNER_UID, key_label="k-h", authz_revision=1)
 
 

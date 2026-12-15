@@ -411,7 +411,7 @@ def test_never_grantable_action_is_grant_missing(env):
         grants=tuple(ownership.SELF_SCOPES) + ("task:manage", "version:manage"),
     )
 
-    subject = _check(_cred(), env, project_id=PRJ, action="issue:override_gate")
+    subject = _check(_cred(), env, project_id=PRJ, action="issue:delete")
 
     assert subject.failed_level == subjects.LEVEL_GRANT
     assert subject.code == subjects.CODE_GRANT_MISSING

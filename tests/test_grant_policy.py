@@ -107,13 +107,13 @@ def test_owner_variant_is_used_whenever_it_exists():
 def test_never_grantable_actions_are_explicit_none():
     """人类裁定类动作显式写 ``None`` —— 不靠「漏写」表达。
 
-    Gate 覆盖 / 销毁项目 / 管成员：这些是人的判断，给智能体一条授权就等于把自证
-    或越权合法化。验收 / 联调 Gate / 绑定 Flow 不在此列：它们由 ``task:manage``
-    这个显式管理授权覆盖，不能因为 P5a 就把既有智能体能力静默收掉。
+    删 Issue / 销毁项目 / 管成员：这些是人的判断，给智能体一条授权就等于把自证
+    或越权合法化。验收 / 联调 Gate / 绑定 Flow / 越闸（#110 起与验收同档，
+    maintainer）不在此列：它们由 ``task:manage`` 这个显式管理授权覆盖，
+    不能因为 P5a 就把既有智能体能力静默收掉，也不能留下「动作降到 maintainer
+    却永远授不出去」的漂移。
     """
     never = {
-        "issue:override_gate",
-        "story:override_gate",
         "issue:delete",
         "project:delete",
         "project:member_manage",
@@ -129,9 +129,20 @@ def test_never_grantable_actions_are_explicit_none():
         "acceptance:verdict",
         "issue:gate_decide",
         "issue:bind_flow",
+        "issue:override_gate",
+        "story:override_gate",
     ):
         assert grant_policy.scope_for_action(action) == "task:manage"
         assert grant_policy.scope_for_action(action, "owner") == "task:manage"
+
+    # #110：归档 / 项目设置降到 maintainer 档，授权映射不变（可授予）。
+    for action, scope in (
+        ("issue:archive", "issue:archive"),
+        ("story:archive", "issue:archive"),
+        ("project:update", "project:write"),
+    ):
+        assert grant_policy.scope_for_action(action) == scope
+        assert grant_policy.scope_for_action(action, "owner") == scope
 
 
 def test_never_grantable_scopes_are_never_reachable():

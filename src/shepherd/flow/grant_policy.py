@@ -72,10 +72,11 @@ SELF_OF_OWNER_VARIANT: dict[str, str] = {
 #
 # 取值只有两种：
 #   * 作用域名（必须出现在 ``ownership.SELF_SCOPES`` 里）
-#   * ``None`` —— 该动作**永不授予**智能体（人类专属的覆盖 Gate / 销毁项目 /
-#     管成员，以及其 deprecated 别名）。``None`` 是显式裁定，不是漏写。
-#     验收结论 / 联调 Gate / 绑定 Flow 走 ``task:manage``：它们是管理任务流的
-#     具体动作，不是人类身份本身。
+#   * ``None`` —— 该动作**永不授予**智能体（人类专属的销毁项目 / 删 Issue /
+#     管成员）。``None`` 是显式裁定，不是漏写。
+#     越闸（override_gate）/ 验收结论 / 联调 Gate / 绑定 Flow 走 ``task:manage``：
+#     #110 起越闸与验收同档（maintainer），它们是管理任务流的具体动作，
+#     不是人类身份本身。
 ACTION_GRANT_SCOPE: dict[str, str | None] = {
     # ── reporter 档：读 / 建 / 评论 ──
     "project:read": "project:read",
@@ -110,20 +111,21 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     "task:update_status": "task:manage",
     "delivery:reject": "task:manage",
     "version:manage": "version:manage",
-    # 验收结论 / 联调 Gate / 绑定 Flow 都属于「管理任务流」的能力；它们不是
-    # 人类专属的裁定权，而是 task:manage 这个显式授权的具体动作。把这几项
-    # 直接写死 None 会静默收掉既有智能体的能力（P5a 只做「让授权生效」，不
-    # 在这一步重新定义谁能验收）。
+    # 验收结论 / 联调 Gate / 绑定 Flow / 越闸都属于「管理任务流」的能力；
+    # 它们不是人类专属的裁定权，而是 task:manage 这个显式授权的具体动作。
+    # 把这几项直接写死 None 会静默收掉既有智能体的能力（P5a 只做「让授权生效」，
+    # 不在这一步重新定义谁能验收/越闸；#110 起越闸与验收同档 maintainer）。
     "acceptance:accept": "task:manage",
     "acceptance:verdict": "task:manage",
     "issue:gate_decide": "task:manage",
     "issue:bind_flow": "task:manage",
-    # ── owner 档：归档 / 项目设置 / 成员 ──
+    "story:override_gate": "task:manage",  # deprecated：新名 issue:override_gate
+    "issue:override_gate": "task:manage",
+    # ── maintainer 档：归档 / 项目设置 ──
     "story:archive": "issue:archive",  # deprecated：新名 issue:archive
     "issue:archive": "issue:archive",
     "project:update": "project:write",
-    "story:override_gate": None,  # deprecated：新名 issue:override_gate
-    "issue:override_gate": None,
+    # ── owner 档 / 永不授予（销毁项目 / 删 Issue / 管成员）──
     "issue:delete": None,
     # 永不授予清单（``identity_ownership.NEVER_GRANTABLE_SCOPES``）里就有这两项：
     # 销毁项目 / 管成员在数据层就写不进去，这里如实标 None。
@@ -164,12 +166,12 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     "acceptance:verdict": "task:manage",
     "issue:gate_decide": "task:manage",
     "issue:bind_flow": "task:manage",
+    "story:override_gate": "task:manage",
+    "issue:override_gate": "task:manage",
     "story:archive": "issue:archive",
     "issue:archive": "issue:archive",
     "project:update": "project:write",
     # 永不授予（与 self 表同判：换身份不能把人类裁定变成智能体授权）
-    "story:override_gate": None,
-    "issue:override_gate": None,
     "issue:delete": None,
     "project:delete": None,
     "project:member_manage": None,
@@ -192,8 +194,8 @@ SCOPE_MIN_ROLE: dict[str, str] = {
     "file:write": "developer",
     "task:manage": "maintainer",
     "version:manage": "maintainer",
-    "project:write": "owner",
-    "issue:archive": "owner",
+    "project:write": "maintainer",
+    "issue:archive": "maintainer",
     # owner 组（``ownership.OWNER_SCOPES`` 6 项）：与同名 self 作用域同档
     "issue:read:owner": "reporter",
     "issue:write:owner": "reporter",

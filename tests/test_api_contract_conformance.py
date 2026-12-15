@@ -221,16 +221,16 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "/v1/tasks/task-1/decline",
         {"reason": "not-my-area"},
     ),
-    # 项目运行模式：样例主体是 developer（非 owner）⇒ 403 forbidden_role，不是 501；
-    # 正面语义（默认 solo / solo↔team / 非法值 400 / owner 200）由
+    # 项目运行模式：样例主体是 developer（低于 maintainer）⇒ 403 forbidden_role，不是 501；
+    # 正面语义（默认 solo / solo↔team / 非法值 400 / owner 与 maintainer 200）由
     # test_api_project_operating_mode.py 覆盖
     "PATCH /v1/projects/{projectId}": (
         "PATCH",
         "/v1/projects/prj-1",
         {"operating_mode": "team"},
     ),
-    # 项目显示名（042）：样例主体是 developer（非 owner）⇒ 403 forbidden_role，不是 501；
-    # 正面语义（owner 改名 / 同值幂等 / 空串清除 / name ⇒ 422）由
+    # 项目显示名（042）：样例主体是 developer（低于 maintainer）⇒ 403 forbidden_role，不是 501；
+    # 正面语义（owner / maintainer 改名 / 同值幂等 / 空串清除 / name ⇒ 422）由
     # tests/test_project_display_name.py 覆盖
     "POST /v1/projects/{projectId}/rename": (
         "POST",
