@@ -24,6 +24,8 @@ from typing import Any
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+from shepherd import identity as _identity
+
 from .adapter import WebAdapter, WebBus
 from .auth import (
     COOKIE_CSRF,
@@ -131,8 +133,8 @@ PUBLIC_PATHS = {
     "/ui/login.js",
 }
 
-#: 牧笛地址：只读代理用；默认本机生产实例。
-FLUTE_URL = os.environ.get("FLUTE_URL", "http://127.0.0.1:8765").rstrip("/")
+#: 牧笛地址不再有模块级常量 —— 出站一律在调用时经
+#: ``identity.flute_api_base()`` / ``identity.flute_api_url()`` 解析（见 #85）。
 #: ⚠️ 历史遗留：进程级「人类令牌」。B2 起**不再使用** —— 网页消息必须以
 #: **登录者自己的** device_key 署名（``web-secrets/<username>.json``），
 #: 用全局令牌等于把所有人的消息都署成管理员。这里只读出来做「是否仍配置」
@@ -166,7 +168,7 @@ def _env_tabs() -> list[dict] | None:
 async def _flute_json(path: str, timeout: float = 3.0) -> Any:
     """读牧笛（只读）。失败抛异常，由调用方决定怎么显示。"""
     async with ClientSession(timeout=ClientTimeout(total=timeout)) as session:
-        async with session.get(f"{FLUTE_URL}{path}") as resp:
+        async with session.get(_identity.flute_api_url(path)) as resp:
             resp.raise_for_status()
             return await resp.json()
 
@@ -1040,7 +1042,7 @@ async def _flute_send(request: web.Request) -> web.Response:
     try:
         async with ClientSession(timeout=ClientTimeout(total=5)) as session:
             async with session.post(
-                f"{FLUTE_URL}/api/v1/channels/{channel}/messages",
+                _identity.flute_api_url(f"/api/v1/channels/{channel}/messages"),
                 json=payload,
                 headers={"Authorization": f"Bearer {token}"},
             ) as resp:

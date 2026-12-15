@@ -163,7 +163,7 @@ MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只
 - 返回 `uid / handle / kind / status`，MCP 用 uid 解析内核映射
 - 账号声明与令牌不符（uid/handle/display_name 都对不上）⇒ 拒绝
 
-配置：`SHEPHERD_FLUTE_URL`（默认 `http://127.0.0.1:8765`）。
+配置：`SHEPHERD_FLUTE_ENDPOINT`（默认 `http://127.0.0.1:8765`，经 `identity.flute_api_base()` 唯一解析；旧名 `SHEPHERD_FLUTE_URL` 仅兼容并已弃用）。
 
 ## 六、就绪自检错误分类
 

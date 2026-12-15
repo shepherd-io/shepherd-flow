@@ -147,7 +147,7 @@ def test_post_file_streams_multipart_verbatim_and_returns_fields(
         up = TestServer(up_app)
         proxy = TestClient(TestServer(proxy_app))
         await up.start_server()
-        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", str(up.make_url("")).rstrip("/"))
         await proxy.start_server()
         try:
             response = await proxy.post(
@@ -185,7 +185,7 @@ def test_post_file_maps_upstream_413_to_chinese(secrets, user, bound, monkeypatc
         up = TestServer(up_app)
         proxy = TestClient(TestServer(proxy_app))
         await up.start_server()
-        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", str(up.make_url("")).rstrip("/"))
         await proxy.start_server()
         try:
             body, content_type = _multipart(data=b"too big")
@@ -216,7 +216,7 @@ def test_post_file_maps_upstream_401_to_login_required(secrets, user, bound, mon
         up = TestServer(up_app)
         proxy = TestClient(TestServer(proxy_app))
         await up.start_server()
-        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", str(up.make_url("")).rstrip("/"))
         await proxy.start_server()
         try:
             body, content_type = _multipart()
@@ -311,7 +311,7 @@ def test_get_file_relays_bytes_and_headers(secrets, user, bound, monkeypatch):
         up = TestServer(up_app)
         proxy = TestClient(TestServer(proxy_app))
         await up.start_server()
-        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", str(up.make_url("")).rstrip("/"))
         await proxy.start_server()
         try:
             response = await proxy.get("/api/im/files/FILE0001")
@@ -341,7 +341,7 @@ def test_get_file_maps_upstream_403_to_chinese(secrets, user, bound, monkeypatch
         up = TestServer(up_app)
         proxy = TestClient(TestServer(proxy_app))
         await up.start_server()
-        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", str(up.make_url("")).rstrip("/"))
         await proxy.start_server()
         try:
             response = await proxy.get("/api/im/files/FILE0001")
@@ -364,7 +364,7 @@ def test_get_file_maps_upstream_404(secrets, user, bound, monkeypatch):
         up = TestServer(up_app)
         proxy = TestClient(TestServer(proxy_app))
         await up.start_server()
-        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", str(up.make_url("")).rstrip("/"))
         await proxy.start_server()
         try:
             response = await proxy.get("/api/im/files/NOPE")

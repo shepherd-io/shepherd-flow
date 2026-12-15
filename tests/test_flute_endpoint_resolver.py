@@ -56,6 +56,14 @@ def _profile_config(endpoint: str) -> dict:
     }
 
 
+@pytest.fixture(autouse=True)
+def _clear_legacy_flute_env(monkeypatch):
+    """旧名环境变量（#85 起只在 resolver 内部兼容）不得从跑测机器漏进来。"""
+    monkeypatch.delenv("SHEPHERD_FLUTE_URL", raising=False)
+    monkeypatch.delenv("FLUTE_URL", raising=False)
+    monkeypatch.setattr(identity, "_legacy_flute_env_warned", False)
+
+
 @pytest.fixture
 def no_profile_flute(monkeypatch):
     """把 profile 配置钉成「没启牧笛」——跑测机器上的真实配置不得影响断言。"""

@@ -724,7 +724,7 @@ def test_stream_relays_first_frame_verbatim(secrets, user, bound, monkeypatch):
 
         up, client = _stream_apps(user, upstream_stream)
         await up.start_server()
-        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", str(up.make_url("")).rstrip("/"))
         await client.start_server()
         try:
             resp = await client.get("/api/im/stream?conversation_id=c1&after_id=7")
@@ -754,7 +754,7 @@ def test_stream_upstream_rejection_is_json_not_a_broken_stream(secrets, user, bo
 
         up, client = _stream_apps(user, upstream_stream)
         await up.start_server()
-        monkeypatch.setattr(im, "FLUTE_URL", str(up.make_url("")).rstrip("/"))
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", str(up.make_url("")).rstrip("/"))
         await client.start_server()
         try:
             resp = await client.get("/api/im/stream?conversation_id=c1&after_id=0")
@@ -810,8 +810,8 @@ def test_stream_releases_upstream_when_browser_disconnects(secrets, user, bound,
         await up_runner.setup()
         up_site = web.TCPSite(up_runner, "127.0.0.1", 0)
         await up_site.start()
-        monkeypatch.setattr(
-            im, "FLUTE_URL", f"http://127.0.0.1:{up_runner.addresses[0][1]}"
+        monkeypatch.setenv(
+            "SHEPHERD_FLUTE_ENDPOINT", f"http://127.0.0.1:{up_runner.addresses[0][1]}"
         )
 
         proxy_app = web.Application(middlewares=[_user_mw])
@@ -895,7 +895,7 @@ def test_shutdown_releases_live_stream_instead_of_waiting_out(secrets, user, bou
         up_runner = web.AppRunner(up_app)
         await up_runner.setup()
         await web.TCPSite(up_runner, "127.0.0.1", 0).start()
-        monkeypatch.setattr(im, "FLUTE_URL", f"http://127.0.0.1:{up_runner.addresses[0][1]}")
+        monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", f"http://127.0.0.1:{up_runner.addresses[0][1]}")
 
         proxy_app = web.Application(middlewares=[_user_mw])
         im.register(proxy_app)                      # 真注册：带上 on_shutdown 的关停信号

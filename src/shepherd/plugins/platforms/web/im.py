@@ -36,6 +36,8 @@ from urllib.parse import quote
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+from shepherd import identity as _identity
+
 from .auth import load_flute_credential
 
 __all__ = [
@@ -56,8 +58,8 @@ __all__ = [
     "stream_events",
 ]
 
-#: 牧笛地址（只读/发送都走它）；默认本机生产实例。
-FLUTE_URL = os.environ.get("FLUTE_URL", "http://127.0.0.1:8765").rstrip("/")
+#: 牧笛地址不再有模块级常量 —— 出站一律在调用时经
+#: ``identity.flute_api_base()`` / ``identity.flute_api_url()`` 解析（见 #85）。
 #: 单次上游调用的超时（秒）。轮询是 3 秒一次，卡住的上游不该把页面拖死。
 UPSTREAM_TIMEOUT = 5.0
 #: 消息正文上限，与飞书侧一致（20k）。
@@ -127,7 +129,7 @@ async def flute_call(
     网络层失败 ⇒ ``(502, {"error": ...})`` —— 调用方只需要一个可判读的状态，
     不必到处写 try/except。**不打印凭据**：异常信息里只出现类型与地址。
     """
-    url = f"{FLUTE_URL}{path}"
+    url = _identity.flute_api_url(path)
     headers = {"Authorization": f"Bearer {token}"}
     try:
         async with ClientSession(timeout=ClientTimeout(total=timeout)) as session:
@@ -809,7 +811,7 @@ async def flute_upload(
     try:
         async with ClientSession(timeout=timeout) as session:
             async with session.post(
-                f"{FLUTE_URL}/api/v1/files", data=stream, headers=headers
+                _identity.flute_api_url("/api/v1/files"), data=stream, headers=headers
             ) as resp:
                 return resp.status, await _read_upstream_json(resp)
     except Exception as exc:  # noqa: BLE001 - 上游不可达要变成可判读的 502
@@ -879,7 +881,7 @@ async def get_file(request: web.Request) -> web.StreamResponse:
     session = ClientSession(timeout=timeout)
     try:
         upstream = await session.get(
-            f"{FLUTE_URL}/api/v1/files/{quote(file_id, safe='')}",
+            _identity.flute_api_url(f"/api/v1/files/{quote(file_id, safe='')}"),
             headers={"Authorization": f"Bearer {token}"},
         )
     except Exception as exc:  # noqa: BLE001 - 上游不可达要变成可判读的 502
@@ -1324,8 +1326,8 @@ async def stream_events(request: web.Request) -> web.StreamResponse:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     url = (
-        f"{FLUTE_URL}/api/v1/conversations/{quote(cid, safe='')}/stream"
-        f"?after_id={after_id}"
+        _identity.flute_api_url(f"/api/v1/conversations/{quote(cid, safe='')}/stream")
+        + f"?after_id={after_id}"
     )
     timeout = ClientTimeout(total=None, connect=STREAM_CONNECT_TIMEOUT)
     session = ClientSession(timeout=timeout)

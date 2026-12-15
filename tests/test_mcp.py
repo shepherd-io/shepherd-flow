@@ -183,7 +183,7 @@ class _FluteMe(BaseHTTPRequestHandler):
 def flute_me(monkeypatch):
     httpd = HTTPServer(("127.0.0.1", 0), _FluteMe)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    monkeypatch.setenv("SHEPHERD_FLUTE_URL", f"http://127.0.0.1:{httpd.server_port}")
+    monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", f"http://127.0.0.1:{httpd.server_port}")
     monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", "present")
     yield f"http://127.0.0.1:{httpd.server_port}"
     httpd.shutdown()
