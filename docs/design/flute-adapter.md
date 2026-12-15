@@ -141,6 +141,16 @@
 `state_key` / `conversation_key` / `looks_like_conversation_id`（适配器、工具腿、
 收尾模块**同调一份**，不各折一套）。
 
+⚠️ **统一 WS 帧的会话号读法（#106）**：Flute `9cdb747` 起，入站帧的
+`conversation_id` 是**统一会话号**（`cv_…`，只给进度 / 已读回执 / 统一视图）；
+状态机会话号（`conv-…`，Flute 状态机 / `flute_conversations` 的主键）只在
+`legacy_conversation_id` 里。所有状态机 / 协议 closure 路径（适配器会话表、
+`begin_round`、`_finalize_flute_round`、`_pending_query_reply_by_conv`、
+`_inbound_type_by_conv`、core 的 Story 绑定 / 熔断 / 唤醒锚点）统一读
+`flute_target.state_conversation_id(frame)`（legacy 优先；旧帧只有
+`conversation_id` ⇒ 原样退回，行为不变）。拿 `cv_…` 写外发 closure 会被 Flute
+409 `conversation_limit`（`flute_conversations` 没有 `cv_…` 行）。
+
 ⚠️ 会话号**只认形状**（`conv-…`）：认不出 ⇒ 视作未知 ⇒ 退回按对端的兜底槽，
 **不发明会话**（把不相干的线程标识并成同一会话，比覆盖更难查）。会话号字面量只有
 `flute_target.CONVERSATION_ID_PREFIX` 一处 —— `tests/test_flute_conversation_scope.py`
