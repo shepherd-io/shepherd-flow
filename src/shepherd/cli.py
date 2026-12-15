@@ -1918,11 +1918,25 @@ def _ownership_confirm(args) -> int:
 def _ownership_revoke(args) -> int:
     """``ownership revoke`` —— owner 本人或管理员撤销绑定。"""
     from . import identity_ownership as own
+    from .flow import _sqlite_guard as guard
+    from .flow import credentials as credential_store
 
     kind = "admin" if args.admin else "human"
     with own.OwnershipStore() as store:
         before = store.get_binding(args.agent)
         binding = store.revoke(args.agent, args.actor, kind, reason=args.reason)
+    # #93b · 撤销回收：吊销该 uid 名下未过期的 enrollment bootstrap 凭据（管理员
+    # CLI 路径同样覆盖；API 路径见 ``ApiApp._revoke_ownership``）。
+    revoked_bootstrap = 0
+    conn = credential_store.connect_for_write()
+    if conn is not None:
+        try:
+            revoked_bootstrap = credential_store.revoke_enrollment_keys(
+                conn, binding.agent_uid
+            )
+            conn.commit()
+        finally:
+            guard.close_quietly(conn)
     already = before is not None and before.status == "revoked"
     if already:
         print("绑定已是撤销状态（幂等：未写第二遍事件、未再加 revision）")
@@ -1934,6 +1948,8 @@ def _ownership_revoke(args) -> int:
     print(f"  revision   {binding.revision}")
     print(f"  revoked_at {binding.revoked_at or '—'}")
     print(f"  actor_kind {kind}")
+    if revoked_bootstrap:
+        print(f"  bootstrap  {revoked_bootstrap} 把 enrollment 凭据已吊销 · revoked")
     print()
     print("  ⇒ 授权行保留但绑定已失效（生效 = 绑定有效 ∧ 有授权 ∧ 项目 ACL 允许）")
     print(f"  ⇒ 旧 revision 的凭据下一次请求即 authz_stale；重新绑定："

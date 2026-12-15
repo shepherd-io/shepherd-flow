@@ -140,6 +140,7 @@ def resolve_credential(
     token: str,
     *,
     audience: str | None = None,
+    audiences: tuple[str, ...] | None = None,
     now_ms: int | None = None,
     acting_as: str = grant_policy.ACTING_AS_SELF,
 ) -> subjects.Credential:
@@ -164,10 +165,18 @@ def resolve_credential(
     now = int(now_ms if now_ms is not None else guard.now_ms())
     if record.expires_at_ms is not None and record.expires_at_ms <= now:
         raise errors.token_expired("expired")
-    want = str(audience if audience is not None else expected_audience()).strip()
-    if record.aud != want:
-        # 刻意**不回显**两个 audience 值：受众字符串本身是部署内部信息。
-        raise errors.unauthorized("audience_mismatch")
+    if audiences is not None:
+        # #93b · bootstrap 例外路由：接受一组受众（全局默认仍只有服务端受众）。
+        # 仍是逐字相等比较（不认前缀、不折大小写）；不在集合里 ⇒ 同一码。
+        allowed = {str(item or "").strip() for item in audiences}
+        allowed.discard("")
+        if record.aud not in allowed:
+            raise errors.unauthorized("audience_mismatch")
+    else:
+        want = str(audience if audience is not None else expected_audience()).strip()
+        if record.aud != want:
+            # 刻意**不回显**两个 audience 值：受众字符串本身是部署内部信息。
+            raise errors.unauthorized("audience_mismatch")
     return subjects.build_credential(
         uid=record.uid,
         key_label=record.label,
@@ -177,6 +186,7 @@ def resolve_credential(
         owner_uid=record.owner_uid,
         authz_revision=int(record.authz_revision or 0),
         acting_as=acting_as,
+        cred_aud=record.aud,
     )
 
 
@@ -185,6 +195,7 @@ def authenticate(
     headers: Mapping[str, str] | None,
     *,
     audience: str | None = None,
+    audiences: tuple[str, ...] | None = None,
     project_id: str = "",
     action: str = "",
     task_id: str = "",
@@ -207,7 +218,12 @@ def authenticate(
     acting_as = acting_as_header(headers)
     token = bearer_token(headers)
     credential = resolve_credential(
-        conn, token, audience=audience, now_ms=now_ms, acting_as=acting_as
+        conn,
+        token,
+        audience=audience,
+        audiences=audiences,
+        now_ms=now_ms,
+        acting_as=acting_as,
     )
     if acting_as != grant_policy.ACTING_AS_SELF:
         account = subjects.resolve_account(credential.uid, conn=conn)
@@ -233,7 +249,10 @@ def authenticate(
         uid=subject.uid,
         key_label=credential.key_label,
         device_label=credential.device_label,
-        aud=expected_audience() if audience is None else str(audience),
+        aud=(
+            credential.aud
+            or (expected_audience() if audience is None else str(audience))
+        ),
         authz_epoch=credential.authz_epoch,
         owner_uid=subject.owner_uid,
         kind=subject.kind,

@@ -87,6 +87,65 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "503": {description: 服务端未配置门户密钥（fail closed）}
 
+  /v1/auth/agent-exchange:
+    post:
+      tags: [ops]
+      security: []
+      summary: 绑定后的智能体换业务短票（bootstrap 单次消费；普通票要求 revision 匹配）
+      description: |
+        `kind=agent` 专属换票入口（自己解析 bearer，不走普通业务 gate）。输入凭据两种：
+
+        - `aud=shepherd-ownership-bootstrap` 的绑定前 bootstrap 凭据：要求归属绑定已
+          active；成功后**原子消费**本次出示的那把 bootstrap（同一凭据并发/重复出示只有
+          一个请求能换到票）；
+        - 普通内核受众的现有 agent 凭据：要求归属绑定 active，且凭据
+          `authz_revision == 当前 binding.revision`（改授权 / 撤销 / 换绑后旧版本的
+          票不能换新，返回 403 `authz_stale`）。
+
+        成功时按当前绑定 revision 用普通 `mint_key` 铸造内核受众短票（默认 900 秒，
+        夹在 [60, 3600] 秒）。不自动授予 owner / grants，不把外部声明的角色带进内核；
+        请求体只接受可选 `ttl_seconds`（不提供任何 `scope` 提权参数）。身份只来自
+        bearer 凭据，不读请求体里的 `uid` / `owner_uid` 等字段。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                ttl_seconds: {type: integer, minimum: 60, maximum: 3600}
+      responses:
+        "200":
+          description: ok（新铸的短票；明文只此一次）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, token_type, uid, aud, ttl_seconds, expires_at_ms]
+                properties:
+                  token: {type: string}
+                  token_type: {type: string}
+                  uid: {type: string}
+                  aud: {type: string}
+                  ttl_seconds: {type: integer}
+                  expires_at_ms: {type: integer}
+        "400":
+          description: 请求体形状不对 / 未知字段 / ttl 非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401":
+          description: 凭据无效 / 受众不符 / 已吊销 / 已过期 / 账号停用（unauthorized、token_expired、account_disabled）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 非 agent 凭据（forbidden）/ 无 active 归属绑定（agent_not_bound）/ 凭据版本过期（authz_stale）/ 凭据 owner 与绑定不一致（owner_mismatch）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/agent-enrollments:
     post:
       tags: [ops]
@@ -1665,16 +1724,19 @@ paths:
   #    绑定**的 agent 能发起申请（否则「先有绑定才能申请绑定」是死锁）。
   # 3. **claim token 只出现一次**：`request` 的 202 里有它，库里只有 `sha256`；
   #    同 `Idempotency-Key` 重放 ⇒ 同 `request_id` 且 `claim_token` 为空串。
-  # 4. **撤销与反查都走完整五级 gate**：`check_ownership=False` 的例外仍然只开在
-  #    「申请」这一处。撤销**不开放 admin**（API 没有 admin 凭据种类，管理员走 CLI）。
+  # 4. **撤销与反查都走完整五级 gate**：`check_ownership=False` 的例外只开在「申请」
+  #    POST 与「申请详情」GET 两处（#93b 起两者都接受 bootstrap 受众；其余端点不接受
+  #    bootstrap）。撤销**不开放 admin**（API 没有 admin 凭据种类，管理员走 CLI）。
 
   /v1/agents/{agentUid}/ownership-requests:
     post:
       tags: [ownership]
       summary: 智能体发起归属申请（bootstrap 例外：不要求已有绑定）
       description: |
-        唯一**关闭归属级判定**的端点：凭据有效 + 账号 active + `kind=agent` + 路径
-        uid 与凭据 uid 一致，这四条照旧全判；只是不再要求「已有 active 绑定」。
+        关闭归属级判定的端点（#28 P2a，`check_ownership=False`）：凭据有效 + 账号
+        active + `kind=agent` + 路径 uid 与凭据 uid 一致，这四条照旧全判；只是不再要求
+        「已有 active 绑定」。受众接受普通内核受众，也接受绑定前 bootstrap 受众
+        （`aud=shepherd-ownership-bootstrap`，#93b）；其它端点不接受 bootstrap。
 
         - 目标必须是 **active 的 `kind=human` 主体**：查不到 ⇒ 404 `invalid_target_owner`
           （`details.reason=target_owner_not_found`）；非人类 / 已停用 ⇒ 400
@@ -1885,6 +1947,11 @@ paths:
       description: |
         只有**发起申请的 agent 本人**与**请求里的目标 owner** 可读，第三方一律 403
         `not_target_owner`。响应**不含** `token_hash` —— 凭据材料不进任何读出口。
+
+        #93b：这是**第二个且仅有的** bootstrap 例外端点（`check_ownership=False`）——
+        发起 agent 本人可以用 `aud=shepherd-ownership-bootstrap` 的 bootstrap 凭据读取
+        自己刚刚提交的申请（确认前轮询）；目标 owner human 继续用普通内核受众读取。
+        可见性仍按 `who.uid == row.agent_uid` / `who.uid == row.target_owner_uid` 限定。
       parameters:
         - $ref: "#/components/parameters/OwnershipRequestId"
       responses:

@@ -1,8 +1,8 @@
 # 智能体自助注册（可信 issuer 断言 + bootstrap 凭据）
 
-> 范围：#93a —— 可信 issuer 注册入口 + 幂等原子身份/映射 + 绑定前 bootstrap 凭据。
-> #93b（bootstrap 凭据被归属申请 GET / exchange 接受、撤销回收）与 #93c（MCP 解析兼容）
-> 不在本文交付范围，见文末「与后续段的边界」。
+> 范围：#93a —— 可信 issuer 注册入口 + 幂等原子身份/映射 + 绑定前 bootstrap 凭据；
+> #93b —— bootstrap 最小权限路径 + 绑定后短票换取 + 撤销回收。
+> #93c（MCP 解析兼容）不在本文交付范围，见文末「与后续段的边界」。
 
 ## 一、为什么需要这条入口
 
@@ -120,6 +120,51 @@ SHEPHERD_AGENT_ENROLLMENT_SECRETS='{"workbench:acme": ["<new-secret>", "<old-sec
 
 明文只在本次响应出现一次：不落日志、不回显 secret / claims / 内部证明材料。
 
+### 5.1 bootstrap 最小权限路径（#93b）
+
+`aud = shepherd-ownership-bootstrap` 只在这三条路径被接受（其余端点拿到 bootstrap
+凭据一律 401 `audience_mismatch`，不依赖「恰好没关归属 gate」这种偶然安全）：
+
+1. `POST /v1/agents/{agentUid}/ownership-requests`（已有 `check_ownership=False`）；
+2. `GET /v1/agent-ownership/requests/{requestId}`（第二个且仅有的例外：
+   `check_ownership=False`，发起 agent 本人用 bootstrap 读自己的申请；目标 owner
+   human 仍用普通受众读取；可见性仍按 `who.uid == row.agent_uid` /
+   `who.uid == row.target_owner_uid` 限定）；
+3. `POST /v1/auth/agent-exchange`（见 5.2）。
+
+这三条路径仍全判：凭据有效（未吊销 / 未过期 / 受众在允许集合内）、账号 active、
+`kind=agent`、路径 uid 与凭据 uid 一致。bootstrap **不能**读 grants、不能调任务 /
+项目接口、不能 confirm / reject / 撤销 / 改授权。
+
+### 5.2 绑定后短票换取 `POST /v1/auth/agent-exchange`（#93b）
+
+按门户换票的特例路由模式接入（公开路由，自己解析 bearer）。只对 `kind=agent` 生效：
+
+- 输入凭据两种：
+  - `aud=shepherd-ownership-bootstrap` 的 bootstrap 凭据：归属绑定必须已 active；
+    成功后**原子消费**本次出示的那把 bootstrap（并发出示同一把时只有一个赢家）；
+  - 普通内核受众的现有 agent 凭据：归属必须 active，且凭据
+    `authz_revision == 当前 binding.revision`（版本不一致 ⇒ 403 `authz_stale`，
+    旧票不能换新）；owner 与绑定不一致 ⇒ 403 `owner_mismatch`。
+- 无 active 绑定 ⇒ 403 `agent_not_bound`（exchange 端点上不是 404：调用方已有凭据，
+  拒的理由是它自己的归属状态）；身份非 active ⇒ 401 `account_disabled`；非 agent
+  ⇒ 403 `forbidden`（`reason=kind_not_agent`）。
+- 按当前 revision 用普通 `mint_key` 铸造内核受众短票（默认 900 秒，夹在
+  `[60, 3600]` 秒），返回 `token` / `token_type` / `uid` / `aud` / `ttl_seconds` /
+  `expires_at_ms`。请求体只接受可选 `ttl_seconds`；**不提供**任何 `scope` 提权参数，
+  不自动授予 owner / grants，不把 Flute 声明的角色带进内核。
+- 普通 `mint_key` 的归属派生规则一字不改。
+
+### 5.3 撤销回收（#93b）
+
+归属 revoke（API `DELETE /v1/agents/{agentUid}/ownership` 与 CLI
+`shepherd ownership revoke`，含 `--admin`）时，除 `status=revoked` + `revision += 1`
+外，还吊销该 uid 名下**未过期**的 `label=enrollment` / `aud=shepherd-ownership-bootstrap`
+凭据（`flow/credentials.py::revoke_enrollment_keys`），避免「撤销 → 重新绑定」后旧
+bootstrap 再次被兑换。普通业务凭据不批量吊销（它们靠 `authz_revision` 单调递增在运行时
+判 `authz_stale` / `binding_revoked`）。**confirm 不回收 bootstrap**：agent 需要用
+bootstrap 去换第一把业务票。
+
 ## 六、错误码一览
 
 | HTTP | code | details.reason | 含义 |
@@ -139,16 +184,15 @@ SHEPHERD_AGENT_ENROLLMENT_SECRETS='{"workbench:acme": ["<new-secret>", "<old-sec
 契约：`docs/contracts/api-v1.yaml`（`/v1/agent-enrollments` + `AgentEnrollment` schema +
 上述错误码 enum）。
 
-## 七、与后续段的边界（#93b / #93c）
+## 七、与后续段的边界（#93c）
 
-本段只交付：断言验签入口、原子身份 + 映射、bootstrap 凭据铸造与响应。**不**包含：
+#93a + #93b 已交付：断言验签入口、原子身份 + 映射、bootstrap 凭据铸造与响应、
+bootstrap 最小权限路径（申请 POST / 申请 GET / exchange）、绑定后短票换取、撤销回收。
+**仍不**包含（属 #93c）：
 
-- bootstrap 受众被 `POST /v1/agents/{agentUid}/ownership-requests` /
-  `GET /v1/agent-ownership/requests/{requestId}` /
-  `POST /v1/auth/agent-exchange` 接受；
-- 归属确认 / 撤销 / 改授权时的 bootstrap 回收与旧凭据 `authz_stale` 行为；
 - `mcp/identity.py` 对新映射 `channel="<issuer>:<tenant>", claim="agent"` 的解析兼容；
-- 现有五级 gate、`mint_key` 普通路径的归属纪律。
+- disabled / 撤销负例在 MCP 侧的覆盖；
+- 现有五级 gate、`mint_key` 普通路径的归属纪律（本批一字未改，有回归用例）。
 
 ## 八、怎么验证
 
@@ -156,3 +200,10 @@ SHEPHERD_AGENT_ENROLLMENT_SECRETS='{"workbench:acme": ["<new-secret>", "<old-sec
 坏签名 / 过期 / 未知 issuer / 租户不匹配 / TTL 过长 / 形状非法 / 重放；请求体身份字段；
 disabled / 非 agent / revoked 映射；handle 冲突无孤儿；bootstrap 凭据 aud/label/owner/
 revision/TTL；普通 `mint_key` 未绑定仍拒；未配置密钥 503）。
+
+#93b 定向用例：`tests/test_agent_exchange.py`（enrollment → 申请 POST / GET（bootstrap）
+→ confirm → exchange 短票；bootstrap 兑换后消费；普通票仅 revision 匹配可换；bootstrap
+调业务端点 / grants / confirm / 绑定读出 ⇒ audience_mismatch；撤销回收 enrollment
+bootstrap（API 与 CLI admin）且旧 bootstrap 不能再兑换；改授权后旧票 `authz_stale`；
+无授权业务调用 `grant_missing`；disabled 身份拒绝；portal exchange 仍只允许 human；
+并发兑换只有一个赢家、不产生额外身份/权限）。
