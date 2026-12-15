@@ -400,3 +400,264 @@ def test_repeated_refresh_is_idempotent_and_first_refresh_mints_only(
     assert _key_row(flow_path, first)["status"] == "revoked"
     assert _key_row(flow_path, s.token)["status"] == "active"
     assert len(_active_tokens(flow_path)) == 1  # 不堆行
+
+
+# ── #93c：MCP 侧新旧映射解析（兼容自助注册映射）────────────────────────
+
+ENROLLED_CHANNEL = f"{identity.DEFAULT_FLUTE_ISSUER}:{identity.DEFAULT_FLUTE_TENANT}"
+
+
+@pytest.fixture()
+def mapping_env(monkeypatch):
+    """按缺省 issuer=flute / tenant=default 解析（部署未配时）。"""
+    monkeypatch.delenv(identity.FLUTE_ISSUER_ENV, raising=False)
+    monkeypatch.delenv(identity.FLUTE_TENANT_ENV, raising=False)
+
+
+def _mapping_db(path, bindings, *, uid="U-9", status="active", extra=()):
+    conn = sqlite3.connect(str(path))
+    conn.execute("""CREATE TABLE identities (uid TEXT PRIMARY KEY, kind TEXT, handle TEXT,
+        display_name TEXT, status TEXT, framework TEXT, created_at TEXT, updated_at TEXT)""")
+    conn.execute("""CREATE TABLE account_bindings (uid TEXT, channel TEXT, claim TEXT,
+        external_id TEXT, scope TEXT, label TEXT, created_at TEXT, created_by TEXT,
+        revoked_at TEXT, revoked_by TEXT)""")
+    for row_uid, row_status in ((uid, status), *extra):
+        conn.execute(
+            "INSERT INTO identities VALUES (?,?,?,?,?,?,?,?)",
+            (row_uid, "agent", f"h-{row_uid.lower()}", "d", row_status, "flute",
+             "now", "now"),
+        )
+    for row_uid, channel, claim, external_id, *rest in bindings:
+        conn.execute(
+            "INSERT INTO account_bindings (uid, channel, claim, external_id, revoked_at)"
+            " VALUES (?,?,?,?,?)",
+            (row_uid, channel, claim, external_id, rest[0] if rest else None),
+        )
+    conn.commit()
+    conn.close()
+    return str(path)
+
+
+def _flute_ledger(tmp_path, monkeypatch):
+    ledger = tmp_path / "flute.db"
+    ledger.write_text("")
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", str(ledger))
+
+
+def test_enrolled_mapping_resolves_via_flute_uid_and_kernel_uid(
+    tmp_path, monkeypatch, flute_me, mapping_env
+):
+    db = _mapping_db(tmp_path / "identity.db",
+                     [("U-9", ENROLLED_CHANNEL, "agent", "F-9")])
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+
+    # 牧笛 uid（sub）→ 内核 uid
+    by_flute = identity.resolve_session("F-9", flute_token="ftok")
+    assert by_flute.uid == "U-9" and by_flute.flute_uid == "F-9"
+
+    # 内核 uid → 牧笛 uid（反向解析同样认新映射）
+    by_kernel = identity.resolve_session("U-9", flute_token="ftok")
+    assert by_kernel.uid == "U-9" and by_kernel.flute_uid == "F-9"
+
+
+def test_enrolled_mapping_resolves_via_flute_handle(
+    tmp_path, monkeypatch, flute_me, mapping_env
+):
+    db = _mapping_db(tmp_path / "identity.db",
+                     [("U-9", ENROLLED_CHANNEL, "agent", "F-9")])
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    _flute_ledger(tmp_path, monkeypatch)
+
+    session = identity.resolve_session("agent-handle", flute_token="ftok")
+    assert session.uid == "U-9" and session.handle == "agent-handle"
+    assert session.flute_uid == "F-9"
+
+
+def test_legacy_mapping_still_resolves_beside_enrolled_mapping_format(
+    tmp_path, monkeypatch, flute_me, mapping_env
+):
+    """旧映射（channel='flute', claim='default'）不回归：即使库里还有新格式行也不受干扰。"""
+    db = _mapping_db(
+        tmp_path / "identity.db",
+        [
+            ("U-9", "flute", "default", "F-9"),
+            ("U-8", ENROLLED_CHANNEL, "agent", "F-8"),
+        ],
+        extra=[("U-8", "active")],
+    )
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+
+    by_flute = identity.resolve_session("F-9", flute_token="ftok")
+    assert by_flute.uid == "U-9" and by_flute.flute_uid == "F-9"
+    by_kernel = identity.resolve_session("U-9", flute_token="ftok")
+    assert by_kernel.uid == "U-9" and by_kernel.flute_uid == "F-9"
+
+
+def test_dual_mappings_same_uid_are_usable(tmp_path, monkeypatch, flute_me, mapping_env):
+    db = _mapping_db(
+        tmp_path / "identity.db",
+        [
+            ("U-9", "flute", "default", "F-9"),
+            ("U-9", ENROLLED_CHANNEL, "agent", "F-9"),
+        ],
+    )
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+
+    session = identity.resolve_session("F-9", flute_token="ftok")
+    assert session.uid == "U-9"
+    reverse = identity.resolve_session("U-9", flute_token="ftok")
+    assert reverse.uid == "U-9" and reverse.flute_uid == "F-9"
+
+
+def test_dual_mappings_conflicting_uids_are_an_explicit_error(
+    tmp_path, monkeypatch, flute_me, mapping_env
+):
+    """两条映射指向不同 uid ⇒ 显式错误，绝不选第一条。"""
+    db = _mapping_db(
+        tmp_path / "identity.db",
+        [
+            ("U-9", "flute", "default", "F-9"),
+            ("U-8", ENROLLED_CHANNEL, "agent", "F-9"),
+        ],
+        extra=[("U-8", "active")],
+    )
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("F-9", flute_token="ftok")
+    message = str(exc.value)
+    assert "不唯一" in message and "U-9" in message and "U-8" in message
+
+
+def test_reverse_mapping_conflict_is_an_explicit_error(tmp_path, monkeypatch, mapping_env):
+    """内核 uid 有两条不同外部 id 的映射 ⇒ 反向歧义，同样显式报错。"""
+    db = _mapping_db(
+        tmp_path / "identity.db",
+        [
+            ("U-9", ENROLLED_CHANNEL, "agent", "F-9"),
+            ("U-9", ENROLLED_CHANNEL, "agent", "F-10"),
+        ],
+    )
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    monkeypatch.setenv("SHEPHERD_MCP_FLUTE_DB", str(tmp_path / "none.db"))
+
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("U-9", flute_token="ftok")
+    message = str(exc.value)
+    assert "不唯一" in message and "F-9" in message and "F-10" in message
+
+
+def test_enrolled_mapping_revoked_is_rejected(tmp_path, monkeypatch, flute_me, mapping_env):
+    db = _mapping_db(
+        tmp_path / "identity.db",
+        [("U-9", ENROLLED_CHANNEL, "agent", "F-9", "2026-01-01T00:00:00Z")],
+    )
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    _flute_ledger(tmp_path, monkeypatch)
+
+    # 牧笛身份路径：撤销后等同未映射 ⇒ 拒绝
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("F-9", flute_token="ftok")
+    assert "没有映射到任何内核 uid" in str(exc.value)
+
+    # 内核 uid 路径：没有活映射且不接受未验证的本机身份 ⇒ 拒绝
+    with pytest.raises(identity.IdentityError):
+        identity.resolve_session("U-9", flute_token="ftok")
+
+
+def test_enrolled_mapping_to_disabled_identity_is_rejected(
+    tmp_path, monkeypatch, flute_me, mapping_env
+):
+    db = _mapping_db(
+        tmp_path / "identity.db",
+        [("U-9", ENROLLED_CHANNEL, "agent", "F-9")],
+        status="disabled",
+    )
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("F-9", flute_token="ftok")
+    assert "已停用" in str(exc.value)
+
+    with pytest.raises(identity.IdentityError) as rev:
+        identity.resolve_session("U-9", flute_token="ftok")
+    assert "已停用" in str(rev.value)
+
+
+def test_unmapped_agent_error_points_to_self_service_enrollment(
+    tmp_path, monkeypatch, flute_me, mapping_env
+):
+    db = _mapping_db(tmp_path / "identity.db", [])
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    _flute_ledger(tmp_path, monkeypatch)
+
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("agent-handle", flute_token="ftok")
+    message = str(exc.value)
+    assert "没有映射到任何内核 uid" in message
+    assert "agent-enrollments" in message  # 新路径：自助注册
+    assert "bind-flute" in message  # legacy 兜底仍在
+    assert ENROLLED_CHANNEL in message  # 告诉运维按哪个渠道查
+
+
+def test_enrolled_channel_follows_deployment_config(tmp_path, monkeypatch, flute_me):
+    monkeypatch.delenv(identity.FLUTE_ISSUER_ENV, raising=False)
+    monkeypatch.delenv(identity.FLUTE_TENANT_ENV, raising=False)
+    db = _mapping_db(
+        tmp_path / "identity.db",
+        [("U-9", "workbench:acme", "agent", "F-9")],
+    )
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    _flute_ledger(tmp_path, monkeypatch)
+
+    # 缺省配置（flute:default）找不到 workbench:acme 的映射 ⇒ 拒绝
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("F-9", flute_token="ftok")
+    assert "没有映射到任何内核 uid" in str(exc.value)
+
+    # 部署配置指向该渠道 ⇒ 解析成功
+    monkeypatch.setenv(identity.FLUTE_ISSUER_ENV, "workbench")
+    monkeypatch.setenv(identity.FLUTE_TENANT_ENV, "acme")
+    session = identity.resolve_session("F-9", flute_token="ftok")
+    assert session.uid == "U-9"
+
+
+def test_enrolled_channel_rejects_malformed_config(tmp_path, monkeypatch, mapping_env):
+    db = _mapping_db(tmp_path / "identity.db", [("U-9", ENROLLED_CHANNEL, "agent", "F-9")])
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+    monkeypatch.setenv(identity.FLUTE_TENANT_ENV, "bad:tenant")
+
+    with pytest.raises(identity.IdentityError) as exc:
+        identity.resolve_session("F-9", flute_token="ftok")
+    assert identity.FLUTE_TENANT_ENV in str(exc.value)
+
+
+def test_enrolled_mapping_resolution_adds_no_tables_or_columns(
+    tmp_path, monkeypatch, flute_me, mapping_env
+):
+    db = _mapping_db(tmp_path / "identity.db",
+                     [("U-9", ENROLLED_CHANNEL, "agent", "F-9")])
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", db)
+
+    def schema():
+        conn = sqlite3.connect(db)
+        try:
+            tables = [r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            )]
+            cols = [tuple(r) for r in conn.execute("PRAGMA table_info(account_bindings)")]
+            return tables, cols
+        finally:
+            conn.close()
+
+    before = schema()
+    assert identity.resolve_session("F-9", flute_token="ftok").uid == "U-9"
+    assert schema() == before  # 解析只读：不建表、不加列
+
+
+def test_flute_url_delegates_to_unified_resolver(monkeypatch):
+    from shepherd import identity as kernel_identity
+
+    monkeypatch.setattr(kernel_identity, "flute_api_base", lambda: "http://resolver/x")
+    monkeypatch.setenv("SHEPHERD_FLUTE_URL", "http://legacy-unused")
+    assert identity._flute_url() == "http://resolver/x"

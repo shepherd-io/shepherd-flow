@@ -1,8 +1,7 @@
 # 智能体自助注册（可信 issuer 断言 + bootstrap 凭据）
 
-> 范围：#93a —— 可信 issuer 注册入口 + 幂等原子身份/映射 + 绑定前 bootstrap 凭据；
-> #93b —— bootstrap 最小权限路径 + 绑定后短票换取 + 撤销回收。
-> #93c（MCP 解析兼容）不在本文交付范围，见文末「与后续段的边界」。
+> 范围：可信 issuer 注册入口 + 幂等原子身份/映射 + 绑定前 bootstrap 凭据；
+> bootstrap 最小权限路径 + 绑定后短票换取 + 撤销回收；MCP 侧对新旧映射的解析兼容。
 
 ## 一、为什么需要这条入口
 
@@ -184,17 +183,127 @@ bootstrap 去换第一把业务票。
 契约：`docs/contracts/api-v1.yaml`（`/v1/agent-enrollments` + `AgentEnrollment` schema +
 上述错误码 enum）。
 
-## 七、与后续段的边界（#93c）
+## 七、MCP 侧解析（新旧映射兼容）
 
-#93a + #93b 已交付：断言验签入口、原子身份 + 映射、bootstrap 凭据铸造与响应、
-bootstrap 最小权限路径（申请 POST / 申请 GET / exchange）、绑定后短票换取、撤销回收。
-**仍不**包含（属 #93c）：
+智能体在 MCP 边缘用牧笛身份接入时，`src/shepherd/mcp/identity.py::resolve_session`
+在 `account_bindings` 上做**双向**解析（只读，不新增表 / 列），同时认两种映射键：
 
-- `mcp/identity.py` 对新映射 `channel="<issuer>:<tenant>", claim="agent"` 的解析兼容；
-- disabled / 撤销负例在 MCP 侧的覆盖；
-- 现有五级 gate、`mint_key` 普通路径的归属纪律（本批一字未改，有回归用例）。
+- **新映射**（本入口写入）：`channel="<issuer>:<tenant>"`、`claim="agent"`、
+  `external_id=sub`。Flute 侧的 issuer / tenant 由部署配置给出：
+  `SHEPHERD_FLUTE_ISSUER`（缺省 `flute`）与 `SHEPHERD_FLUTE_TENANT`（缺省 `default`）。
+  只按配置查找，**不猜 tenant**；配置值不是小写 slug（含 `:`）⇒ 显式报错，不静默降级。
+- **旧映射**（`credentials bind-flute` 写入）：`channel="flute"`、`claim="default"`、
+  `external_id=<牧笛 uid>`，兼容既有部署。
 
-## 八、怎么验证
+判定口径：
+
+- 牧笛外部 id（牧笛 uid / 注册 `sub`）→ 内核 uid；内核 uid → 牧笛外部 id（供校验
+  牧笛令牌）；两条都只取**活行**（`revoked_at` 为空）。
+- 两条映射都活着且指向同一 uid ⇒ 可用；指向不同 uid ⇒ **显式错误**，绝不挑第一条。
+  反向同理：同一内核 uid 的两条映射给出不同外部 id ⇒ 显式错误。
+- 映射缺失 / 已撤销 ⇒ 视为未映射；目标内核身份非 `active`（含 `disabled`）⇒ 在建立
+  session 之前拒绝（详见 [mcp-access.md](mcp-access.md) §二）。
+- 已注册但未映射的牧笛账号：错误文案指向自助注册（`POST /v1/agent-enrollments`），
+  并保留手工 `credentials bind-flute` 作为兜底提示。
+
+## 八、端到端示例
+
+以受信任 issuer `workbench` / tenant `acme`（登记表与密钥见 §二）为例。示例中的令牌
+均为占位符；部署时按角色各自持有。
+
+1. **issuer 签发断言，智能体自助注册**
+
+   issuer 用共享密钥签发 HS256 断言（`iss` / `tenant` / `sub` / `iat` / `exp` / `jti`，
+   TTL ≤ 120 秒），智能体带断言调用注册入口：
+
+   ```bash
+   curl -sS -X POST http://127.0.0.1:8767/v1/agent-enrollments \
+     -H "X-Shepherd-Issuer-Assertion: <issuer-assertion-jwt>"
+   ```
+
+   响应返回内核 `uid` 与一次性 bootstrap 凭据：
+
+   ```json
+   {
+     "uid": "<agent-uid>",
+     "kind": "agent",
+     "status": "active",
+     "enrollment": {
+       "token": "<bootstrap-token>",
+       "aud": "shepherd-ownership-bootstrap",
+       "expires_at_ms": 1760000000000
+     }
+   }
+   ```
+
+   重复调用返回同一 `uid` + 新 bootstrap 凭据（幂等，不产生重复身份）；未验签的
+   断言不能注册，也不能认领既有身份。
+
+2. **智能体用 bootstrap 提交归属申请**
+
+   ```bash
+   curl -sS -X POST http://127.0.0.1:8767/v1/agents/<agent-uid>/ownership-requests \
+     -H "Authorization: Bearer <bootstrap-token>" \
+     -H "Idempotency-Key: enroll-<uuid>" \
+     -H "Content-Type: application/json" \
+     -d '{"target_owner_uid": "<owner-uid>"}'
+   ```
+
+   返回 `202 {request_id, expires_at, claim_token}`。bootstrap 只被申请 POST、
+   申请详情 GET（本人）与 exchange 三条路径接受（§5.1）；**确认前**不授予任何项目
+   访问权限。
+
+3. **指定人类在 workbench 确认（或由 owner 本人确认）**
+
+   ```bash
+   curl -sS -X POST http://127.0.0.1:8767/v1/agent-ownership/requests/<request-id>/confirm \
+     -H "Authorization: Bearer <owner-kernel-token>" \
+     -H "Content-Type: application/json" \
+     -d '{}'
+   ```
+
+   内核校验调用者就是 `target_owner_uid` 本人；确认后绑定 active、`revision=1`，
+   写入默认 self 授权。确认本身不授予项目访问 —— 项目权限由后续显式 grants 决定。
+
+4. **智能体换取短 TTL 内核业务票并调用业务接口**
+
+   ```bash
+   curl -sS -X POST http://127.0.0.1:8767/v1/auth/agent-exchange \
+     -H "Authorization: Bearer <bootstrap-token>" \
+     -H "Content-Type: application/json" \
+     -d '{"ttl_seconds": 900}'
+   ```
+
+   成功响应 `{token, token_type, uid, aud, ttl_seconds, expires_at_ms}`，本次出示的
+   bootstrap 被原子消费。之后用这把短票调用业务接口（需该项目授权）：
+
+   ```bash
+   curl -sS http://127.0.0.1:8767/v1/agents/<agent-uid>/ownership \
+     -H "Authorization: Bearer <kernel-short-ticket>"
+   ```
+
+   归属被撤销或授权漂移后，旧票的下一次受保护调用即被拒（`authz_stale` /
+   `binding_revoked`）。
+
+5. **经 MCP 接入（牧笛身份 → 内核 uid）**
+
+   智能体不持有内核令牌，向 MCP 出示牧笛身份与牧笛令牌：
+
+   ```bash
+   SHEPHERD_MCP_AGENT=<牧笛 uid 或 handle> \
+   SHEPHERD_MCP_FLUTE_TOKEN=<牧笛令牌> \
+   SHEPHERD_FLUTE_ISSUER=workbench \
+   SHEPHERD_FLUTE_TENANT=acme \
+   python -m shepherd.mcp.server --self-check
+   ```
+
+   `SHEPHERD_FLUTE_ISSUER` / `SHEPHERD_FLUTE_TENANT` 指向注册时写入的
+   `channel="<issuer>:<tenant>"`（缺省 `flute` / `default`）。
+   MCP 按 §七 的双映射解析出内核 `uid`，校验牧笛令牌与内核身份 `active`，再以该 uid
+   铸短 TTL 凭据代其调用；内核侧权限仍按该 uid 的归属绑定与项目授权判定。之后经 MCP
+   工具（如 `whoami`、`claim_task`）发起的业务调用，使用的就是解析出的内核身份。
+
+## 九、怎么验证
 
 定向用例：`tests/test_agent_enrollment.py`（有效断言建身份+映射；重复 / 并发同一 uid；
 坏签名 / 过期 / 未知 issuer / 租户不匹配 / TTL 过长 / 形状非法 / 重放；请求体身份字段；
@@ -207,3 +316,8 @@ revision/TTL；普通 `mint_key` 未绑定仍拒；未配置密钥 503）。
 bootstrap（API 与 CLI admin）且旧 bootstrap 不能再兑换；改授权后旧票 `authz_stale`；
 无授权业务调用 `grant_missing`；disabled 身份拒绝；portal exchange 仍只允许 human；
 并发兑换只有一个赢家、不产生额外身份/权限）。
+
+MCP 解析定向用例：`tests/test_mcp.py`（新映射经牧笛 uid / handle 路径解析；旧映射不
+回归；双映射同 uid 通过、指向不同 uid 显式报错；反向歧义显式报错；revoked / disabled
+拒绝；未映射错误文案指向自助注册并保留 `bind-flute` 兜底；部署配置选择渠道；解析不
+新增表 / 列；`_flute_url()` 走统一 resolver）。

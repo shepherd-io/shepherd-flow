@@ -6,16 +6,27 @@ MCP 按内核账本把这个身份解析成**内核 uid**，再为它铸一把�
 解析顺序（内核为权威，牧笛只提供映射）：
 
 1. ``SHEPHERD_MCP_AGENT`` 直接就是内核 uid（``identities`` 里有这条）→ 用
-2. 否则当作牧笛 uid，查 ``account_bindings(channel='flute')`` 拿到内核 uid
+2. 否则当作牧笛外部 id（牧笛 uid / 自助注册映射的 ``sub``），查 ``account_bindings`` 拿内核 uid
 3. 再否则当作牧笛 handle（``flute_agents.display_name``）反查 agent_id 再映射
 
-第 2/3 步就是「启用牧笛时做的一次性映射」在运行时被用上的地方。
+映射认识两种形态（双向解析都在 ``account_bindings`` 上做，只读）：
+
+- **旧映射** ``channel='flute'`` / ``claim='default'`` / ``external_id=<牧笛 uid>``
+  —— 手工 ``credentials bind-flute`` 写入，兼容既有部署；
+- **新映射** ``channel='<issuer>:<tenant>'`` / ``claim='agent'`` / ``external_id=<sub>``
+  —— 智能体自助注册（``POST /v1/agent-enrollments``）写入。Flute 侧 issuer 读
+  ``SHEPHERD_FLUTE_ISSUER``（缺省 ``flute``），tenant 读 ``SHEPHERD_FLUTE_TENANT``
+  （缺省 ``default``）—— 只按配置查找，不猜 tenant。
+
+两条映射都活着且指向同一 uid ⇒ 可用；指向不同 uid ⇒ 显式报错，绝不挑第一条。
+反向（内核 uid → 牧笛外部 id）同理：两条映射给出不同外部 id ⇒ 显式报错。
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 import urllib.error
@@ -24,6 +35,19 @@ from dataclasses import dataclass, field
 
 DEFAULT_TOKEN_TTL = 3600
 DEFAULT_API_URL = "http://127.0.0.1:8767"
+
+#: 旧映射键（`credentials bind-flute` 写入）· Legacy Flute binding key.
+LEGACY_FLUTE_CHANNEL = "flute"
+LEGACY_FLUTE_CLAIM = "default"
+#: 新映射的 claim（`POST /v1/agent-enrollments` 写入 ``channel="<issuer>:<tenant>"``）。
+ENROLLED_FLUTE_CLAIM = "agent"
+#: Flute 在自助注册映射里的 issuer / tenant：由部署配置，缺省 ``flute`` / ``default``。
+FLUTE_ISSUER_ENV = "SHEPHERD_FLUTE_ISSUER"
+FLUTE_TENANT_ENV = "SHEPHERD_FLUTE_TENANT"
+DEFAULT_FLUTE_ISSUER = "flute"
+DEFAULT_FLUTE_TENANT = "default"
+#: issuer / tenant 的形状（与 ``identity_lookup`` 同一口径的登记名 slug，不含 ``:``）。
+_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
 class IdentityError(RuntimeError):
@@ -105,18 +129,68 @@ def _ro(path: str) -> sqlite3.Connection:
     return conn
 
 
-def _kernel_uid_for(external_id: str, claim: str = "default") -> str:
-    """牧笛 uid → 内核 uid（只读 account_bindings）。"""
+def _env_slug(env: str, default: str) -> str:
+    """读一个 deployment 配置 slug（issuer / tenant）；非法取值显式拒绝，不静默降级。"""
+    raw = str(os.environ.get(env, "") or "").strip()
+    if not raw:
+        return default
+    value = raw.lower()
+    if not _NAME_PATTERN.match(value):
+        raise IdentityError(
+            f"环境变量 {env} 取值不合法：{raw!r}（需要小写 slug，不含 ':'）"
+        )
+    return value
+
+
+def _flute_mapping_keys() -> tuple[tuple[str, str], ...]:
+    """当前部署认可的牧笛映射键：旧 ``(flute, default)`` + 新 ``(<issuer>:<tenant>, agent)``。"""
+    issuer = _env_slug(FLUTE_ISSUER_ENV, DEFAULT_FLUTE_ISSUER)
+    tenant = _env_slug(FLUTE_TENANT_ENV, DEFAULT_FLUTE_TENANT)
+    return (
+        (LEGACY_FLUTE_CHANNEL, LEGACY_FLUTE_CLAIM),
+        (f"{issuer}:{tenant}", ENROLLED_FLUTE_CLAIM),
+    )
+
+
+def flute_channel_name() -> str:
+    """自助注册映射当前使用的渠道名 ``<issuer>:<tenant>``（排障 / 文案用）。"""
+    return _flute_mapping_keys()[1][0]
+
+
+def _active_mapping_rows(*, external_id: str = "", uid: str = "") -> list[sqlite3.Row]:
+    """按恰好一个方向的键，取两种映射键下**活**的行（只读 ``account_bindings``）。"""
+    if bool(external_id) == bool(uid):
+        raise ValueError("external_id / uid 必须恰好给一个")
+    keys = _flute_mapping_keys()
+    key_clause = " OR ".join("(channel=? AND claim=?)" for _ in keys)
+    params: list[str] = []
+    for channel, claim in keys:
+        params.extend((channel, claim))
+    column = "external_id" if external_id else "uid"
+    value = external_id or uid
     conn = _ro(_identity_db())
     try:
-        row = conn.execute(
-            "SELECT uid FROM account_bindings WHERE channel='flute'"
-            " AND external_id=? AND claim=? AND (revoked_at IS NULL OR revoked_at='')",
-            (external_id, claim),
-        ).fetchone()
+        return conn.execute(
+            "SELECT uid, channel, claim, external_id FROM account_bindings"
+            f" WHERE {column}=? AND ({key_clause})"
+            " AND (revoked_at IS NULL OR revoked_at='')",
+            (value, *params),
+        ).fetchall()
     finally:
         conn.close()
-    return str(row["uid"]) if row else ""
+
+
+def _kernel_uid_for(external_id: str) -> str:
+    """牧笛外部 id → 内核 uid（旧 + 新映射；两条映射指向不同 uid ⇒ 显式错误）。"""
+    uids = sorted({str(row["uid"]) for row in _active_mapping_rows(external_id=external_id)})
+    if not uids:
+        return ""
+    if len(uids) > 1:
+        raise IdentityError(
+            f"牧笛身份 {external_id} 的映射不唯一：旧映射与自助注册映射指向不同的内核 uid"
+            f"（{', '.join(uids)}）；拒绝自动选取，请先人工消除冲突"
+        )
+    return uids[0]
 
 
 def _kernel_status(uid: str) -> str | None:
@@ -151,18 +225,21 @@ def _is_kernel_uid(candidate: str) -> bool:
     return _kernel_status(candidate) is not None
 
 
-def _flute_uid_for_kernel(uid: str, claim: str = "default") -> str:
-    """内核 uid → 牧笛 uid（未解绑的映射）。没有映射说明该账号没接牧笛。"""
-    conn = _ro(_identity_db())
-    try:
-        row = conn.execute(
-            "SELECT external_id FROM account_bindings WHERE channel='flute'"
-            " AND uid=? AND claim=? AND (revoked_at IS NULL OR revoked_at='')",
-            (uid, claim),
-        ).fetchone()
-    finally:
-        conn.close()
-    return str(row["external_id"]) if row else ""
+def _flute_uid_for_kernel(uid: str) -> str:
+    """内核 uid → 牧笛外部 id（旧 + 新映射的活行）。
+
+    - 没有映射 ⇒ ``""``（该账号没接牧笛）；
+    - 两条映射给出**不同**外部 id ⇒ 显式错误（反向歧义，绝不挑第一条）。
+    """
+    ids = sorted({str(row["external_id"]) for row in _active_mapping_rows(uid=uid)})
+    if not ids:
+        return ""
+    if len(ids) > 1:
+        raise IdentityError(
+            f"内核 uid {uid} 的牧笛映射不唯一（{', '.join(ids)}）；"
+            "拒绝自动选取，请先人工消除冲突"
+        )
+    return ids[0]
 
 
 def _flute_url() -> str:
@@ -231,7 +308,10 @@ def resolve_session(
     """把「谁在调用」解析成一个可用的内核会话。
 
     身份纪律：**只要能验，就必须验**。
-    - 账号接了牧笛（有 account_bindings 映射）⇒ 必须给对牧笛令牌
+    - 账号接了牧笛（有 account_bindings 映射）⇒ 必须给对牧笛令牌；
+      旧映射（``channel='flute', claim='default'``）与自助注册新映射
+      （``channel='<issuer>:<tenant>', claim='agent'``）都认，两条都存在时
+      必须指向同一 uid（否则显式报错）
     - 账号没接牧笛（纯内核部署）⇒ 无从校验，需显式信任本机（`trust_local`
       或 `SHEPHERD_MCP_TRUST_LOCAL=1`）；集群里没有牧笛时可默认信任
     """
@@ -287,9 +367,13 @@ def resolve_session(
             )
         raise IdentityError(
             f"牧笛账号 {agent_id} 已注册，但没有映射到任何内核 uid；"
-            f"先运行 credentials bind-flute --uid <内核 uid> --flute-uid {agent_id}"
+            "请先完成自助注册（POST /v1/agent-enrollments，携带可信 issuer 断言；"
+            f"渠道 {flute_channel_name()} / claim={ENROLLED_FLUTE_CLAIM}），"
+            f"或由运维手工绑定 credentials bind-flute --uid <内核 uid> --flute-uid {agent_id}"
         )
 
     raise IdentityError(
-        f"{agent!r} 既不是内核 uid，也不在牧笛账本里；先注册再建映射"
+        f"{agent!r} 既不是内核 uid，也不在牧笛账本里；"
+        "新智能体请先自助注册（POST /v1/agent-enrollments），"
+        "或确认牧笛账号已注册后再建映射"
     )

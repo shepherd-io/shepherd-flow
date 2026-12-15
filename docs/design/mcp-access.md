@@ -19,10 +19,27 @@ MCP 不缓存任何状态：真源永远只有内核一个。
 ## 二、身份链
 
 1. 智能体在牧笛注册（`flute_agents.agent_id`）
-2. 内核侧建立一次性映射：`credentials bind-flute --uid <内核 uid> --flute-uid <牧笛 uid>`
-3. 启动 MCP 时给出牧笛身份，MCP 读 `account_bindings(channel='flute')` 解析出内核 uid
+2. 内核侧建立映射，两种形态都认（详见下「映射的两种形态」）：
+   - 旧映射：`credentials bind-flute --uid <内核 uid> --flute-uid <牧笛 uid>`；
+   - 新映射：智能体自助注册 `POST /v1/agent-enrollments`（见
+     [agent-enrollment.md](agent-enrollment.md)）
+3. 启动 MCP 时给出牧笛身份（牧笛 uid 或 handle），MCP 在 `account_bindings` 上做
+   **双向**解析（牧笛外部 id → 内核 uid；内核 uid → 牧笛外部 id）得到内核 uid
 4. MCP 为该内核 uid 铸一把短 TTL 凭据（**不是**服务账号代所有人办事）
 5. 内核鉴权、审计、权限判定全部按这个 uid 走 —— 没有「代理身份」这一层需要额外信任
+
+**映射的两种形态**（`src/shepherd/mcp/identity.py`）：
+
+- **旧映射**：`channel='flute'`、`claim='default'`、`external_id=<牧笛 uid>`。
+- **新映射**（自助注册写入）：`channel='<issuer>:<tenant>'`、`claim='agent'`、
+  `external_id=sub`。Flute 侧的 issuer / tenant 读部署配置
+  `SHEPHERD_FLUTE_ISSUER`（缺省 `flute`）与 `SHEPHERD_FLUTE_TENANT`（缺省
+  `default`）；只按配置查找，不猜 tenant（配置值不是小写 slug ⇒ 显式报错）。
+- 两条映射都只认**活行**（`revoked_at` 为空）；两条都存在且指向同一 uid ⇒ 可用，
+  指向不同 uid ⇒ 显式错误，绝不挑第一条。反向同理：同一内核 uid 的两条映射给出
+  不同外部 id ⇒ 显式错误。
+- 映射缺失 / 已撤销 ⇒ 视为未映射；未映射的已注册牧笛账号，错误文案指向自助注册
+  （`POST /v1/agent-enrollments`），并保留手工 `credentials bind-flute` 兜底提示。
 
 凭据临期（60 秒内）自动续铸：**每个 session 只替换自己上一次铸出的那把凭据**
 （按 `key_hash`），不再按 `uid + label` 全量吊销 —— 同一 uid 可以有多个并发
@@ -118,7 +135,9 @@ python -m shepherd.mcp.server --agent <uid> --self-check
 
 ## 六、验收
 
-- 单测：`tests/test_mcp.py`（工具面、幂等透传、错误映射、身份解析）
+- 单测：`tests/test_mcp.py`（工具面、幂等透传、错误映射、身份解析：旧映射 / 自助注册
+  新映射双向解析、双映射冲突显式报错、revoked / disabled 拒绝、未映射文案、部署配置
+  选择渠道、不新增表 / 列）
 - 端到端：临时库 + 真 HTTP —— `initialize` → `tools/list`（21）→ `whoami` →
   `list_projects` → `claim_task`（拿到 `claim_id` / `fence`）→ `release_claim`（`released`）→
   `get_task_context`（任务 + 故事）
