@@ -650,7 +650,7 @@ def test_command_verify_reopen_requires_reason_then_bounces(env):
 
 def test_command_archive_requires_human_authorization(env):
     iid = _team_issue(env)
-    # 智能体（owner 角色）提前归档 ⇒ 拒绝
+    # 智能体（owner 角色）提前归档 ⇒ 拒绝（未完成目标仍需人类授权；#110 起 maintainer 亦可调用归档）
     by_agent = commands.archive(
         _cred(AGENT_OWNER), story_id=iid, reason="清理", path=env.path
     )

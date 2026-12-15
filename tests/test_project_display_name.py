@@ -50,6 +50,7 @@ OTHER_PRJ = "prj-name-other"
 
 OWNER_UID = "uid-owner"
 REPORTER_UID = "uid-reporter"
+MAINTAINER_UID = "uid-maint"
 OUTSIDER_UID = "uid-outsider"
 
 EVENT = "project.display_name_changed"
@@ -263,14 +264,16 @@ def _call(
 
 
 def _seed(world: World) -> dict[str, str]:
-    """一个项目 + 三个主体：owner / reporter（角色不足）/ 非成员。"""
+    """一个项目 + 四个主体：owner / maintainer / reporter（角色不足）/ 非成员。"""
     world.add_project(PRJ, name="显示名项目", project_key="DSP")
     tokens = {
         "owner": world.mint(OWNER_UID, label="owner"),
+        "maintainer": world.mint(MAINTAINER_UID, label="maint"),
         "reporter": world.mint(REPORTER_UID, label="reporter"),
         "outsider": world.mint(OUTSIDER_UID, label="outsider"),
     }
     world.add_member(OWNER_UID, "owner", project_id=PRJ)
+    world.add_member(MAINTAINER_UID, "maintainer", project_id=PRJ)
     world.add_member(REPORTER_UID, "reporter", project_id=PRJ)
     return tokens
 
@@ -487,6 +490,17 @@ def test_reporter_is_403_forbidden_role(world: World):
     assert response.payload["code"] == "forbidden_role"
     assert _display_in_db(world) == ""
     assert _events(world) == []
+
+
+def test_maintainer_can_rename_after_110a(world: World):
+    """#110：`project:update` 降到 maintainer 档 ⇒ maintainer 可改名并留痕。"""
+    tokens = _seed(world)
+    response = _rename(world, tokens["maintainer"], display_name="维护者更名", reason="日常维护")
+    assert response.status == 200, response.payload
+    assert response.payload["changed"] is True
+    assert response.payload["display_name"] == "维护者更名"
+    assert _display_in_db(world) == "维护者更名"
+    assert len(_events(world)) == 1
 
 
 def test_non_member_and_missing_project_share_404(world: World):

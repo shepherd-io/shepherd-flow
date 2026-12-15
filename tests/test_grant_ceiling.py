@@ -124,14 +124,17 @@ def test_maintainer_owner_can_grant_a_maintainer_scope(flow_db):
     assert grant_ceiling.may_grant(OWNER, AGENT, "task:manage", conn=conn) is True
 
 
-def test_owner_level_scopes_need_the_owner_role(flow_db):
+def test_project_write_and_issue_archive_need_the_maintainer_role(flow_db):
+    """#110：`project:write` / `issue:archive` 降到 maintainer 档（owner 天花板同步下调）。"""
     conn, _path = flow_db
-    _shared(conn, owner_role="maintainer")
+    _shared(conn, owner_role="developer")
     assert grant_ceiling.may_grant(OWNER, AGENT, "project:write", conn=conn) is False
+    assert grant_ceiling.may_grant(OWNER, AGENT, "issue:archive", conn=conn) is False
 
-    _member(conn, P2, OWNER, "owner")
+    _member(conn, P2, OWNER, "maintainer")
     _member(conn, P2, AGENT, "reporter")
     assert grant_ceiling.may_grant(OWNER, AGENT, "project:write", conn=conn) is True
+    assert grant_ceiling.may_grant(OWNER, AGENT, "issue:archive", conn=conn) is True
 
 
 def test_owner_group_scopes_use_the_same_minimum_role(flow_db):
@@ -203,7 +206,7 @@ def test_enforce_raises_with_the_offending_scope(flow_db):
 
 
 def test_owner_role_in_one_project_does_not_authorize_another(flow_db):
-    """owner 在 P1 是 owner、在 P2 只是 reporter ⇒ 逐项目口径里 P2 授不出 owner 级作用域。
+    """owner 在 P1 是 owner、在 P2 只是 reporter ⇒ 逐项目口径里 P2 授不出 maintainer 级作用域。
 
     设置期用「任一共享项目够格」放行（授权是全局的），运行时再按**目标项目**折算 ——
     这条边界在这里给出可断言的形状。

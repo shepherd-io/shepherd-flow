@@ -49,8 +49,9 @@ ROLE_ORDER: dict[str, int] = {
 }
 
 #: 每 action 的**最低**角色（设计 §5 语义对齐常见代码托管模型：
-#: reporter 读/建/评论；developer 领取/交付；maintainer 派发/验收/改状态；
-#: owner 归档/项目设置/管成员）。动作名与 ``api-v1.yaml`` 的路径一一对应。
+#: reporter 读/建/评论；developer 领取/交付；maintainer 派发/验收/改状态/
+#: 归档/越闸/改项目设置；owner 删 Issue/删项目/管成员）。动作名与
+#: ``api-v1.yaml`` 的路径一一对应。分档调整见 #110 / ADR「owner-tier 分档」。
 ACTION_MIN_ROLE: dict[str, str] = {
     # reporter
     "project:read": "reporter",
@@ -90,16 +91,18 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "issue:gate_decide": "maintainer",
     # 绑定 / 停用 Flow：改的是工作结构（阶段树的来源），与派发同档。
     "issue:bind_flow": "maintainer",
+    # 归档（可 reopen，未完成目标仍需人类授权）/ 越闸（与验收同档）/ 项目设置
+    # （单字段可逆且带 old→new 审计）：#110 起与派发、验收同档（maintainer）。
+    "story:archive": "maintainer",       # deprecated：新名 issue:archive
+    "story:override_gate": "maintainer", # deprecated：新名 issue:override_gate
+    "issue:archive": "maintainer",
+    "issue:override_gate": "maintainer",
+    "project:update": "maintainer",
     # owner
-    "story:archive": "owner",           # deprecated：新名 issue:archive
-    "story:override_gate": "owner",     # deprecated：新名 issue:override_gate
-    "issue:archive": "owner",
-    # 批量删除 Issue 是项目清理动作：与归档同档（owner），且只删空项目的前置步骤。
+    # 批量删除 Issue 是项目清理动作（删数据、非可逆展示字段）：仍为 owner。
     "issue:delete": "owner",
     # 删除项目（project_key 不可改，建错只能删了重建）：owner 才能执行。
     "project:delete": "owner",
-    "issue:override_gate": "owner",
-    "project:update": "owner",
     "project:member_manage": "owner",
 }
 

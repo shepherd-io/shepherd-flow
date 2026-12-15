@@ -1070,7 +1070,7 @@ def _handle_project_rename(args) -> int:
       2 参数非法（缺项目 / 缺操作者 / 形状不合；**未落库**）
 
     为什么走**命令层**而不是 ``flow.projects.update_project``：改显示名要
-    鉴权（``project:update`` = owner）+ 幂等 + ``project.display_name_changed``
+    鉴权（``project:update`` = maintainer）+ 幂等 + ``project.display_name_changed``
     审计事件 —— 那三件事只在 ``flow.commands.set_project_display_name`` 里；
     数据层没有判据，也不能有两个写口径。
 

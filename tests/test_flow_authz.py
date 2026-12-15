@@ -35,7 +35,7 @@ def _mk(conn, uid_role: dict[str, str]) -> None:
     [
         ("reporter", "story:create", "task:claim"),
         ("developer", "task:claim", "task:dispatch"),
-        ("maintainer", "task:dispatch", "story:archive"),
+        ("maintainer", "task:dispatch", "issue:delete"),
         ("owner", "story:archive", "project:archive_forever"),
     ],
 )
@@ -48,6 +48,49 @@ def test_four_role_boundaries(db, role, allowed_action, denied_action):
         assert denied.code == authz.CODE_FORBIDDEN_ROLE
     assert ok.allowed is True, (role, allowed_action, ok)
     assert ok.role == role
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "project:update",
+        "issue:archive",
+        "issue:override_gate",
+        "story:archive",
+        "story:override_gate",
+    ],
+)
+def test_maintainer_tier_actions_after_110a(db, action):
+    """#110：归档 / 越闸 / 项目设置降到 maintainer 档（含 deprecated 别名）。"""
+    _mk(
+        db,
+        {
+            "rep-u": "reporter",
+            "dev-u": "developer",
+            "maint-u": "maintainer",
+            "owner-u": "owner",
+        },
+    )
+    for uid in ("rep-u", "dev-u"):
+        denied = authz.may(uid, "prj-1", action, conn=db)
+        assert denied.allowed is False, (uid, action, denied)
+        assert denied.code == authz.CODE_FORBIDDEN_ROLE
+    for uid in ("maint-u", "owner-u"):
+        allowed = authz.may(uid, "prj-1", action, conn=db)
+        assert allowed.allowed is True, (uid, action, allowed)
+        assert allowed.code == ""
+
+
+@pytest.mark.parametrize(
+    "action", ["issue:delete", "project:delete", "project:member_manage"]
+)
+def test_owner_only_actions_still_reject_maintainer(db, action):
+    """#110：破坏性 / 授权性动作仍锁在 owner 档。"""
+    _mk(db, {"maint-u": "maintainer", "owner-u": "owner"})
+    denied = authz.may("maint-u", "prj-1", action, conn=db)
+    assert denied.allowed is False
+    assert denied.code == authz.CODE_FORBIDDEN_ROLE
+    assert authz.may("owner-u", "prj-1", action, conn=db).allowed is True
 
 
 def test_reporter_cannot_write_at_all(db):

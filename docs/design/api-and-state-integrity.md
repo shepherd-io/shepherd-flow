@@ -106,8 +106,8 @@ Git 账号默认只发给人类。智能体在 commit 里用作者名表达「�
 
 - **reporter**：读项目、建 Story 与缺陷、评论
 - **developer**：reporter + 领取任务、提交交付、读自己被派的任务
-- **maintainer**：developer + 派发、指派、接验收任务、退回交付、改任务状态
-- **owner**：maintainer + 归档、改项目设置、管成员
+- **maintainer**：developer + 派发、指派、接验收任务、退回交付、改任务状态、归档、越闸、改项目设置（#110）
+- **owner**：maintainer + 删 Issue、删项目、管成员
 
 四条硬约束，缺一条就会被绕过：
 

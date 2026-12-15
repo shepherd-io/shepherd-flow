@@ -1213,7 +1213,7 @@ def update_project(
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """改项目运行模式（``PATCH /v1/projects/{projectId}``，``project:update`` = owner）。
+    """改项目运行模式（``PATCH /v1/projects/{projectId}``，``project:update`` = maintainer）。
 
     本命令**只写** ``projects.operating_mode`` —— 不写 name / description
     （那些仍走数据层 ``flow.projects.update_project``），也不消费模式语义：
@@ -1225,7 +1225,7 @@ def update_project(
        在鉴权**之前**做形状校验：写错的值不应该先换来一条拒绝审计。
     2. 凭据/账号不合法 ⇒ 401；项目不可见 / 不存在 / 非成员 ⇒ 404
        （``_verify`` 第 3 级 fail closed，对外统一 ``project_hidden``）。
-    3. 是成员但角色不足 owner ⇒ 403 ``forbidden_role``（不降级成 404）。
+    3. 是成员但角色不足 maintainer ⇒ 403 ``forbidden_role``（不降级成 404）。
     4. 值未变 ⇒ 200，**不写事件、不动库**（幂等读回）。
     """
     mode_s = str(operating_mode or "").strip()
@@ -1336,7 +1336,7 @@ def set_project_display_name(
     now_ms: int | None = None,
     account: subjects.Account | None = None,
 ) -> CommandResult:
-    """改项目**显示名**（``POST /v1/projects/{projectId}/rename``，``project:update`` = owner）。
+    """改项目**显示名**（``POST /v1/projects/{projectId}/rename``，``project:update`` = maintainer）。
 
     🔴 **改的是 ``display_name``，不是 ``name``**（042 · ADR「项目显示名与稳定键分离」）:
 
@@ -1355,7 +1355,7 @@ def set_project_display_name(
        一条拒绝审计。
     2. 凭据/账号不合法 ⇒ 401；项目不可见 / 不存在 / 非成员 ⇒ 404
        （``_verify`` 第 3 级 fail closed，对外统一 ``project_hidden``）。
-    3. 是成员但角色不足 owner ⇒ 403 ``forbidden_role``（不降级成 404）。
+    3. 是成员但角色不足 maintainer ⇒ 403 ``forbidden_role``（不降级成 404）。
     4. 值未变（含「本来就是空串、又传空串」）⇒ 200 ``changed=false``，
        **不写库、不写事件**（幂等读回）。
     5. 真变了 ⇒ UPDATE + ``project.display_name_changed`` 事件
@@ -6420,7 +6420,7 @@ def archive(
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """归档 Story（有项目 ⇒ ``story:archive`` = owner）。
+    """归档 Story（有项目 ⇒ ``story:archive`` = maintainer，见 #110）。
 
     写实现走 :func:`shepherd.flow.lifecycle_actions.archive_issue`（它再落到
     ``flow.db.archive_story`` —— **唯一公开归档写入者**，旧发布门禁在那里问一次），

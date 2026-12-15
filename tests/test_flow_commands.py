@@ -21,6 +21,7 @@ import _flow_foundation_db as fx
 import pytest
 
 from shepherd.flow import commands, db as flow_db, events, gate_results, subjects
+from shepherd.flow import lifecycle_actions as la
 
 PRJ = "prj-1"
 OWNER = "human-h1"
@@ -530,11 +531,16 @@ def test_complete_unfinished_task_comes_before_gate(world):
 # ── 归档权限 ────────────────────────────────────────────────────────────
 
 
-def test_archive_requires_project_owner(world):
+def test_archive_requires_maintainer_and_human_authorization(world):
     story_id = world.story("归档权限")
-    denied = commands.archive(world.cred["agent-b"], story_id=story_id)
+    # #110 起 story:archive 最低角色是 maintainer：developer（agent-a）仍 403。
+    denied = commands.archive(world.cred["agent-a"], story_id=story_id)
     assert denied.code == subjects.CODE_FORBIDDEN_ROLE
     assert denied.http_status == 403
+    assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "open"
+    # 角色门过了之后，非终态提前归档仍必须由人类发起（agent-b 是 maintainer）。
+    by_agent = commands.archive(world.cred["agent-b"], story_id=story_id)
+    assert by_agent.code == la.CODE_HUMAN_AUTHORIZATION_REQUIRED
     assert world.one("SELECT status FROM issues WHERE id = ?", (story_id,))["status"] == "open"
     # 037 卡 2：归档 = 收纳，不代表完成 —— 非终态提前归档必须由人类发起；
     # 归档后 status 仍是 archived，archived_from_status 如实记录原状态。
