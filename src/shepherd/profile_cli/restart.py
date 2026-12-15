@@ -87,7 +87,7 @@ def run(args) -> int:
         action="restart",
         allow_other=bool(getattr(args, "allow_other", False)),
         reason=(getattr(args, "reason", "") or "").strip(),
-        admin_hint=platform_admin_hint(base_dir),
+        admin_hint=platform_admin_hint(base_dir, exclude=operator.profile),
     )
     if not decision.allowed:
         return _refuse(decision.reason, code=decision.exit_code)
@@ -323,12 +323,20 @@ def _print_journal(unit: str) -> None:
 
 
 def _profiles_sharing_unit(base_dir: str, unit: str) -> list[str]:
-    """候选表里含该单元的 profile 全部列出（>1 ⇒ 一号多身份）.
+    """哪些 profile 的**实际单元**会是这个单元（>1 ⇒ 一号多身份）.
 
-    按**候选表**比而不是按规范名比：一个身份可能有多个线上形态
-    （``shepherd-<p>.service`` / ``shepherd-<p>-gateway.service`` / 管理员的
-    ``shepherd-listener.service``），只比规范名会漏掉「两个 profile 落在同一个
-    历史命名单元上」这种双连。
+    判据按**探测结果**而不是「候选表里有没有这个名字」：多个 ``platform-admin``
+    会共享实例级历史候选 ``shepherd-listener.service``，但各自跑在自己的单元上
+    （``shepherd-<p>.service``）时，它们并不共享这个单元 —— 旧判据把这种情况误判成
+    「一个单元服务两个身份」并拒绝盲重启（issue #104）。
+
+    对每个候选表里含该单元的 profile：
+      - 更靠前的候选若在 systemd 单元表里**存在** ⇒ 该 profile 会解析到那个更早的候选，
+        不算共享（例如第二个管理员已有自己的 ``shepherd-<p>.service``）；
+      - 没有更早候选可用 ⇒ 它真的会落到这个单元上，算共享。
+
+    真正的共享（两个 profile 都会解析到同一个单元，例如都只剩 listener 可用）仍
+    返回 >1，调用方继续要求显式 ``--unit``。
     """
     root = fs.profiles_root(base_dir)
     if not root.is_dir():
@@ -340,7 +348,11 @@ def _profiles_sharing_unit(base_dir: str, unit: str) -> list[str]:
         if not (entry / fs.PROFILE_CONFIG_NAME).is_file():
             continue
         candidates, _note = resolve_unit_candidates(entry.name, base_dir)
-        if unit in candidates:
+        if unit not in candidates:
+            continue
+        present = [name for name in candidates if _unit_in_unit_files(name) is True]
+        resolves_to = present[0] if present else candidates[0]
+        if resolves_to == unit:
             sharing.append(entry.name)
     return sharing
 

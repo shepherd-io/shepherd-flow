@@ -1838,7 +1838,7 @@ else:
       if lang_is_en; then
         case "$d2_state" in
           ok)       d2_msg="$actual_name matches the name derived from the role" ;;
-          legacy)   d2_msg="$actual_name is the legacy -gateway name (recognised, not a generator artifact)" ;;
+          legacy)   d2_msg="$actual_name is a legacy unit name for this role (recognised, not a generator artifact)" ;;
           mismatch) d2_msg="$actual_name does not match the name derived from the role" ;;
           *)        d2_msg="no verdict (state=${d2_state:-no output}; actual: $actual_name)" ;;
         esac

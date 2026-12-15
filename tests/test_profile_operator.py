@@ -135,6 +135,24 @@ def test_platform_admin_hint_names_a_real_admin(home):
     assert "admin" in operator_mod.platform_admin_hint(str(home))
 
 
+def test_platform_admin_hint_excludes_caller_and_is_stable(tmp_path):
+    """多个 admin：排序稳定，且绝不点名调用者自己（issue #104）."""
+    base = tmp_path / "multi"
+    for name in ("jovi", "muyangren"):
+        _write(base / "profiles" / name / "profile.yaml", ADMIN_YAML.format(name=name))
+    hint_a = operator_mod.platform_admin_hint(str(base))
+    hint_b = operator_mod.platform_admin_hint(str(base))
+    assert hint_a == hint_b
+    assert "jovi" in hint_a
+    excluded = operator_mod.platform_admin_hint(str(base), exclude="jovi")
+    assert "muyangren" in excluded and "jovi" not in excluded
+    # 唯一 admin 就是调用者自己 ⇒ 不点名它（不编 id）
+    home = tmp_path / "single"
+    _write(home / "profiles" / "admin" / "profile.yaml", ADMIN_YAML.format(name="admin"))
+    sole = operator_mod.platform_admin_hint(str(home), exclude="admin")
+    assert "admin" not in sole and "平台管理员" in sole
+
+
 def test_platform_admin_hint_when_none_declared(home):
     (home / "profiles" / "admin" / "profile.yaml").unlink()
     hint = operator_mod.platform_admin_hint(str(home))

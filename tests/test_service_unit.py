@@ -810,6 +810,60 @@ def test_candidates_for_admin_start_with_listener(tmp_path):
     ]
 
 
+def test_candidates_for_multiple_admins_are_per_profile(tmp_path):
+    """多个 platform-admin ⇒ 逐 profile 命名在前，listener 降为历史兼容候选（#104）."""
+    params = _make_params(tmp_path)
+    _declare_role(params, su.ROLE_PLATFORM_ADMIN)
+    other_dir = Path(params.shepherd_home) / "profiles" / "second"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    (other_dir / "profile.yaml").write_text("profile:\n  id: second\nrole: platform-admin\n")
+
+    for profile in ("demo", "second"):
+        candidates, _note = su.resolve_unit_candidates(profile, params.shepherd_home)
+        assert candidates == [
+            f"shepherd-{profile}.service",
+            f"shepherd-{profile}-gateway.service",
+            su.ADMIN_UNIT_NAME,
+        ]
+        assert su.resolve_unit_name(profile, params.shepherd_home)[0] == candidates[0]
+
+    # doctor D2：第二个管理员跑在自己的单元 ⇒ ok；仍跑在 listener 的那位 ⇒ legacy（不是 mismatch）
+    assert su.check_unit_name("second", params.shepherd_home, "shepherd-second.service")[0] == su.NAME_OK
+    assert su.check_unit_name("demo", params.shepherd_home, "shepherd-listener.service")[0] == su.NAME_LEGACY
+    # 普通 profile 不受影响
+    std_dir = Path(params.shepherd_home) / "profiles" / "plain"
+    std_dir.mkdir(parents=True, exist_ok=True)
+    (std_dir / "profile.yaml").write_text("profile:\n  id: plain\n")
+    assert su.resolve_unit_candidates("plain", params.shepherd_home)[0] == [
+        "shepherd-plain.service", "shepherd-plain-gateway.service",
+    ]
+    assert su.check_unit_name("plain", params.shepherd_home, "shepherd-plain.service")[0] == su.NAME_OK
+
+
+def test_second_admin_install_ignores_other_admins_listener(tmp_path):
+    """别人（另一个 admin）的 listener 不算本身份的「改名冲突」（#104）."""
+    params = _make_params(tmp_path)
+    _declare_role(params, su.ROLE_PLATFORM_ADMIN)
+    second_dir = Path(params.shepherd_home) / "profiles" / "second"
+    second_dir.mkdir(parents=True, exist_ok=True)
+    (second_dir / "profile.yaml").write_text("profile:\n  id: second\nrole: platform-admin\n")
+    (second_dir / "profile.env").write_text("FEISHU_APP_ID=\n")
+
+    _enable_in_dir(params.unit_dir, su.ADMIN_UNIT_NAME)
+    _install_unit_file(params, su.ADMIN_UNIT_NAME)  # 声明的身份是 demo
+
+    other = replace(
+        params,
+        profile="second",
+        unit_name="shepherd-second.service",
+        display_name=None,
+    )
+    assert su._other_unit_names(other) == ["shepherd-second-gateway.service"]
+    assert su._rename_conflict(other) is None
+    assert su.main(_cli(other, "install")) == su.EXIT_OK
+    assert (Path(params.unit_dir) / "shepherd-second.service").is_file()
+
+
 def _install_unit_file(params: su.UnitParams, name: str, *, profile: str | None = None) -> Path:
     """在 unit_dir 造一份「线上产物」（内容按生成器渲染，身份默认本 profile）。"""
     path = Path(params.unit_dir) / name

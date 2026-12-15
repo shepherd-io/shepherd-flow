@@ -139,7 +139,7 @@ def run(args) -> int:
         action="set",
         allow_other=bool(getattr(args, "allow_other", False)),
         reason=(getattr(args, "reason", "") or "").strip(),
-        admin_hint=platform_admin_hint(base_dir),
+        admin_hint=platform_admin_hint(base_dir, exclude=operator.profile),
     )
     if not decision.allowed:
         return _refuse(decision.reason, code=decision.exit_code)

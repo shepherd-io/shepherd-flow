@@ -383,11 +383,14 @@ def test_admin_role_derives_listener_unit(home, fake):
 
 
 def test_unit_serving_many_profiles_requires_explicit_unit(home, fake, capsys):
+    """真正的「一号多身份」：两个管理员都会解析到同一个 listener ⇒ 仍拒绝盲重启."""
     for profile in ("admin", "admin2"):
         _write(
             home / "profiles" / profile / "profile.yaml", ADMIN.format(name=profile)
         )
-    system = fake()
+    # 线上只有实例级 listener（两位管理员都没有自己的 shepherd-<p>.service）⇒
+    # 探测结果确实都落在同一个单元上 —— 这才是旧的「一号多 profile」场景。
+    system = fake(unit_files={"shepherd-listener.service"})
     assert _restart(home, id="admin") == 2
     err = capsys.readouterr().err
     assert "拒绝盲重启" in err
@@ -397,6 +400,31 @@ def test_unit_serving_many_profiles_requires_explicit_unit(home, fake, capsys):
     _marker(home, "admin", updated_at=time.time() + 5)
     assert _restart(home, id="admin", unit="shepherd-listener.service") == 0
     assert system.restarted_units() == ["shepherd-listener.service"]
+
+
+def test_two_admins_each_resolve_their_own_unit(home, fake, capsys):
+    """多个 platform-admin + 各自单元不同 ⇒ 不再共享候选误判（issue #104）.
+
+    muyangren 仍跑在既有 ``shepherd-listener.service``（canonical 兼容），jovi 跑在
+    自己的 ``shepherd-jovi.service``。两者都能不带 ``--unit`` 重启；原来的候选顺序
+    与 sharing guard 会把它们都当成「共用 listener」而拒绝。
+    """
+    for profile in ("jovi", "muyangren"):
+        _write(
+            home / "profiles" / profile / "profile.yaml", ADMIN.format(name=profile)
+        )
+    system = fake(unit_files={
+        "shepherd-listener.service", "shepherd-jovi.service",
+    })
+    _marker(home, "jovi", updated_at=time.time() + 5)
+    assert _restart(home, id="jovi") == 0
+    assert system.restarted_units() == ["shepherd-jovi.service"]
+
+    _marker(home, "muyangren", updated_at=time.time() + 5)
+    assert _restart(home, id="muyangren") == 0
+    assert system.restarted_units() == [
+        "shepherd-jovi.service", "shepherd-listener.service",
+    ]
 
 
 # ── 4. 配置错（不重试）── 退出码 2 ─────────────────────────────────
