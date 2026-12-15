@@ -8,11 +8,15 @@
 ``agent_id`` ⇒ 可能出现「注册成 A、发消息自称 B」。本模块把身份收成**一个出口**：
 
 ===============  ==========================================================
-:func:`uid`      本 profile 的 16 位 uid（唯一地址；**不做任何解析**）
-:func:`handle`   人类可读短名（全局唯一，可改）
-:func:`agent_key` 出站凭据（明文只落 ``agent.json``）
-:func:`agent_id` **出站身份唯一出口**：有身份 ⇒ uid；没有 ⇒ 存量兼容回落
-                 ``shepherd:<profile>``（回落**只在本文件出现**，别处一律调它）
+|:func:`uid`      本 profile 的 16 位 uid（唯一地址；**不做任何解析**）
+|:func:`handle`   人类可读短名（全局唯一，可改）
+|:func:`agent_key` 出站凭据（明文只落 ``agent.json``）
+|:func:`agent_id` **出站身份唯一出口**：有身份 ⇒ uid；没有 ⇒ 调用方 ``explicit``
+|                / ``deployment.flute.agent_id``；都没有 ⇒ 存量兼容回落
+|                ``shepherd:<profile>``（回落**只在本文件出现**，别处一律调它）
+|:func:`authz_uid` **鉴权用 uid**：``agent.json`` 的 uid，或把配置的
+|                ``deployment.flute.agent_id`` 按身份账本解析成 uid；解析不到 ⇒ ``""``
+|                （存量回落串不参与鉴权）
 ===============  ==========================================================
 
 数据源 · Source
@@ -252,18 +256,113 @@ def profile_display_name(profile_id: str | None = None) -> str:
     return pid
 
 
+def configured_agent_id(profile_id: str | None = None) -> str:
+    """profile 配置里的出站身份（``deployment.flute.agent_id``）· Configured agent id.
+
+    只读 ``profile.yaml`` 的 ``deployment.flute.agent_id`` 键（不新增配置项）。
+    未配 / 读不到配置 ⇒ ``""`` —— 与 :func:`profile_display_name` 同口径：
+    配置读取失败只降级成「未配」，不让身份解析整体抛错。
+    """
+    pid = profile_id or current_profile()
+    try:
+        from .config_loader import load_profile_config
+
+        deployment = (load_profile_config(pid) or {}).get("deployment") or {}
+        flute = deployment.get("flute") or {}
+        return str(flute.get("agent_id") or "").strip()
+    except Exception as exc:  # noqa: BLE001 - 配置读不到按「未配」处理
+        logger.debug("identity: 读不到 profile %s 的 deployment.flute.agent_id：%s", pid, exc)
+        return ""
+
+
+#: 已经提示过「配置了 agent_id 但没有 agent.json」的 profile + 配置值（只提示一次）。
+_configured_identity_warned: set[str] = set()
+
+
+def _warn_configured_without_identity(pid: str, configured: str) -> None:
+    """配置了 ``deployment.flute.agent_id`` 却没有 ``agent.json`` ⇒ WARN 一次并点名两值。"""
+    key = f"{pid}\x00{configured}"
+    if key in _configured_identity_warned:
+        return
+    _configured_identity_warned.add(key)
+    logger.warning(
+        "[identity][WARN] ⚠️ profile「%s」没有 agent.json（无 uid），出站身份按 "
+        "deployment.flute.agent_id=%s 解析（不再是存量回落 %s）——"
+        " 建议完成注册写 agent.json，否则依赖 uid 的归属绑定 / 项目成员判定查不到该 profile",
+        pid,
+        configured,
+        LEGACY_ID_PREFIX + pid,
+    )
+
+
+def _ledger_uid(candidate: str) -> str:
+    """把配置的身份串按**身份账本**只读解析成 uid · Resolve configured identity to uid.
+
+    顺序与 :func:`shepherd.uid_res.UIDRes.resolve` 的全局命名空间一致：
+
+    1. 输入本身就是合法 uid 形状 ⇒ 直接归一化返回；
+    2. ``identities.handle``（大小写不敏感）；
+    3. ``identity_legacy_aliases`` 的 ``<framework>:<profile>`` 存量别名
+       （如迁移前已有的 ``hermes:jovi``）。
+
+    只读（账本不存在 / 表缺失 / 读不动 ⇒ ``""``），不建库、不写未识别审计行、不猜。
+    """
+    value = str(candidate or "").strip()
+    if not value:
+        return ""
+    if is_uid(value):
+        return normalize_uid(value)
+    try:
+        from . import identity_ownership as _ownership
+        from .flow import _sqlite_guard as _guard
+
+        conn = _ownership.open_identity_db()
+        if conn is None:
+            return ""
+        try:
+            if _guard.has_table(conn, "identities"):
+                row = conn.execute(
+                    "SELECT uid FROM identities WHERE lower(handle) = ?",
+                    (value.lower(),),
+                ).fetchone()
+                if row is not None:
+                    resolved = str(row[0] or "").strip()
+                    if resolved:
+                        return resolved
+            if _guard.has_table(conn, "identity_legacy_aliases"):
+                framework, sep, profile = value.partition(":")
+                if sep and framework.strip() and profile.strip():
+                    row = conn.execute(
+                        "SELECT uid FROM identity_legacy_aliases"
+                        " WHERE framework = ? AND profile = ?",
+                        (framework.strip(), profile.strip()),
+                    ).fetchone()
+                    if row is not None:
+                        resolved = str(row[0] or "").strip()
+                        if resolved:
+                            return resolved
+        finally:
+            _guard.close_quietly(conn)
+    except Exception as exc:  # noqa: BLE001 - 账本读不动按「查不到」处理（鉴权 fail closed）
+        logger.debug("identity: 账本解析配置身份 %r 失败：%s", value, exc)
+    return ""
+
+
 def agent_id(profile_id: str | None = None, *, explicit: str = "") -> str:
     """**出站身份唯一出口** · The single outbound identity entry point.
 
-    取值顺序（三档，前两档是身份，第三档是存量兼容）：
+    取值顺序（四档，前三档是身份，最后一档是存量兼容）：
 
     1. 有身份（``agent.json`` / ``SHEPHERD_AGENT_UID``）⇒ **uid**
-    2. 没身份但调用方给了 ``explicit``（如插件配置的 ``agent_id``）⇒ 用它
-    3. 都没有 ⇒ ``shepherd:<profile>`` —— 🔴 本仓**唯一一处** legacy 回落
+    2. 调用方给了 ``explicit``（如插件配置的 ``agent_id``）⇒ 用它
+    3. profile 配置了 ``deployment.flute.agent_id`` ⇒ 用它（**单点解析**：
+       所有不传 ``explicit`` 的调用点 —— send_message / transport / closure /
+       web / 回显过滤 —— 都经本函数，同一个 profile 只有一个出站身份）
+    4. 都没有 ⇒ ``shepherd:<profile>`` —— 🔴 本仓**唯一一处** legacy 回落
 
     Args:
         profile_id: 要取身份的 profile（缺省 = 本进程运行 profile）。
-        explicit: 调用方显式给的身份（``deployment.flute.agent_id``）。
+        explicit: 调用方显式给的身份（``deployment.flute.agent_id``；显式参数优先）。
 
     Raises:
         IdentityError: 身份文件里 uid 形状不合格（不静默降级）。
@@ -275,8 +374,35 @@ def agent_id(profile_id: str | None = None, *, explicit: str = "") -> str:
     explicit = (explicit or "").strip()
     if explicit:
         return explicit
+    configured = configured_agent_id(pid)
+    if configured:
+        _warn_configured_without_identity(pid, configured)
+        return configured
     # 🔴 存量兼容回落：只允许出现在这里（改完仓库里不该有第二处 ``shepherd:<profile>``）。
     return LEGACY_ID_PREFIX + pid
+
+
+def authz_uid(profile_id: str | None = None) -> str:
+    """**鉴权用**的 uid（无可用 uid ⇒ ``""``）· Ledger uid for authorization paths.
+
+    与 :func:`agent_id` 的区别：``agent_id`` 返回**出站身份**（可能是配置的
+    handle / legacy 串，用于消息 ``sender``），而鉴权的 ``Credential.uid`` / 归属
+    绑定只认 **16 位 uid**。没有 ``agent.json`` 时不再把回落字符串
+    ``shepherd:<profile>`` 当 uid 塞给 ``ownership.binding_of()``（那必然查不到，
+    owner / ``authz_revision`` / 项目成员全丢）；而是把 ``deployment.flute.agent_id``
+    按账本解析成 uid（uid 形状直通 / handle / ``<framework>:<profile>`` 存量别名）。
+
+    Returns:
+        合法账本 uid；未注册且配置身份无法解析 ⇒ ``""``（调用方 fail closed）。
+    """
+    pid = profile_id or current_profile()
+    resolved = uid(pid)
+    if resolved:
+        return resolved
+    configured = configured_agent_id(pid)
+    if not configured:
+        return ""
+    return _ledger_uid(configured)
 
 
 def auth_headers(profile_id: str | None = None) -> dict[str, str]:

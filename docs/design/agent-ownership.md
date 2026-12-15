@@ -376,9 +376,12 @@ authenticated → account_active → ownership → grant → project_authorized 
   API（`api/auth.py::resolve_credential` 从 `CredentialRecord` 传 uid / owner_uid /
   authz_revision）与工具层都走它。token 记录路径**不**解析 profile。
 - `profile_binding_facts(profile_id)` / `credential_for_profile(profile_id)` —— 工具层
-  专用：`uid` 通过 `identity.agent_id(profile)` 解析，`owner_uid` / `authz_revision`
+  专用：`uid` 通过 `identity.authz_uid(profile)` 解析（`agent.json` / `SHEPHERD_AGENT_UID`
+  的 uid；没有 `agent.json` 时把 `deployment.flute.agent_id` 按身份账本只读解析成 uid，
+  见 `docs/design/account-identity.md` §七.1），`owner_uid` / `authz_revision`
   取自 `identity_ownership.binding_of(uid)`；无绑定 ⇒ 空 / 0（调用方按 fail closed
-  判 `agent_not_bound`）。`_create_caller()` 的 profile 名只作审计字符串，不再当 uid。
+  判 `agent_not_bound`）。存量回落串 `shepherd:<profile>` **不**当 uid 参与鉴权（查不到
+  绑定即返回空 uid）。`_create_caller()` 的 profile 名只作审计字符串，不再当 uid。
 - 工具层 `issue` 的 `assign` / `update` 因此与 HTTP 同一条构造口径：同一 agent
   在两边得到等价的 `Credential`（active 绑定通过；legacy 无绑定但有 `owner_uid`、
   `authz_revision=0` 仍放行；无绑定且无 `owner_uid` 仍 `agent_not_bound`）。

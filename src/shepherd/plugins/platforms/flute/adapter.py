@@ -590,8 +590,10 @@ class FluteAdapter(PlatformAdapter):
 
         * 显式 ``agent_id`` 本身就是 uid（已注册 profile 的正常形态）⇒ 直接用它，
           不读文件（适配器手里的身份就是权威）；
-        * 否则读 ``identity.uid()``（身份文件 / 环境变量兜底）；读失败只**降级**
-          到 handle 比对并留一行日志 —— 回声过滤不能因为身份文件坏了就杀掉通道。
+        * 否则读 ``identity.authz_uid()``（身份文件 / 环境变量兜底的 uid；没有
+          ``agent.json`` 时按 ``deployment.flute.agent_id`` 查身份账本解析成 uid）；
+          读失败只**降级**到 handle 比对并留一行日志 —— 回声过滤不能因为身份文件坏了
+          就杀掉通道。
 
         handle 集合（legacy ``sender`` = ``shepherd:<handle>`` 的可比候选）：
 
@@ -614,7 +616,7 @@ class FluteAdapter(PlatformAdapter):
             uid = _identity.normalize_uid(agent_id)
         else:
             try:
-                uid = _identity.uid()
+                uid = _identity.authz_uid()
             except Exception as exc:  # noqa: BLE001 - 身份文件坏了只降级，不弄死通道
                 print(
                     f"[flute] 本机 uid 解析失败（self-echo 判据退化为 handle 比对）: "

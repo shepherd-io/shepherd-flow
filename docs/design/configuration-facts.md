@@ -14,7 +14,7 @@
 
 | 键 | 类型 | 默认值 | 消费者（文件:行） | 生效时机 | writable_by | 备注 |
 |---|---|---|---|---|---|---|
-| `agent.handle_suffix` | str | — | src/shepherd/identity.py:308 | startup | human | 本机 handle 后缀（安装器写入） |
+| `agent.handle_suffix` | str | — | src/shepherd/identity.py:434 | startup | human | 本机 handle 后缀（安装器写入） |
 | `agent.tool_use_enforcement` | str | auto | src/shepherd/gateway/tool_use_enforcer.py:54 | startup | agent | gateway/tool_use_enforcer.py 会话构造期读 |
 | `business_line.analyzer.agent` | str | muyangren | src/shepherd/learning/business_line_analyzer.py:130 | live | agent | learning/business_line_analyzer.py:130 每次经 load_config_value 读 |
 | `business_line.analyzer.enabled` | bool | true | src/shepherd/learning/business_line_analyzer.py:135 | live | agent | learning/business_line_analyzer.py 每次经 load_feature_flag 读 |
@@ -39,7 +39,7 @@
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
 | `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:476, src/shepherd/config_validator.py:517 | startup | human | 启动期读（决定部署形态） |
-| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:518, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5588, src/shepherd/identity.py:377 | startup | human | 启动期读（平台装配） |
+| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:518, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5588, src/shepherd/identity.py:503 | startup | human | 启动期读（平台装配） |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:216 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
 | `flow.avatar.enabled` | bool | true | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py:870 经 load_feature_flag 每次读 |
 | `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6208 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
