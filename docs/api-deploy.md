@@ -204,6 +204,28 @@ sudo chown root:shepherd-api /etc/shepherd/api.env
 sudo chmod 0640 /etc/shepherd/api.env
 ```
 
+### 4.1.1 智能体自助注册（issuer 断言）密钥
+
+`POST /v1/agent-enrollments`（见 [design/agent-enrollment.md](design/agent-enrollment.md)）
+由受信任 issuer 用共享密钥签发短 TTL HS256 JWT 注册智能体。需要两个环境变量
+（同一个 `api.env` 文件，权限同上；**密钥只在这里，不进日志/库/仓库**）：
+
+```bash
+# issuer → 允许的租户清单（与只读身份解析共用同一份；未配置 ⇒ 未知 issuer 一律 403）
+SHEPHERD_IDENTITY_ISSUERS='{"workbench": ["acme"]}'
+# "<issuer>:<tenant>" → secret 或 [新 secret, 旧 secret]（列表用于轮换）
+SHEPHERD_AGENT_ENROLLMENT_SECRETS='{"workbench:acme": ["<current-secret>", "<previous-secret>"]}'
+```
+
+缺 `SHEPHERD_AGENT_ENROLLMENT_SECRETS`（或坏 JSON / 空对象 / 该 issuer:tenant 未配密钥）
+⇒ 该入口整体 **fail closed**，返回 `503 enrollment_not_configured`，不影响其它接口。
+
+> ⚠️ **写面要求**：该入口在一个事务里写 `identity.db`（建身份 + 映射）和 `flow.db`
+> （铸 bootstrap 凭据）。当前 `api-render --writable` 只放开 `flow.db`、`identity.db`
+> 仍 `ReadOnlyPaths`（§9.1 的「接口不能给自己铸凭据」纪律）—— 只有部署侧显式把
+> `identity.db`（及其 `-wal`/`-shm`）纳入写面后，自助注册才可用；否则该入口会因只读
+> 打开而失败。本仓库的默认单元渲染**未**放开这一项，部署者需自行评估后再改。
+
 ### 4.2 单元（**由生成器渲染**，不要手写）
 
 单元与网关单元**同一个生成器**（`shepherd/deploy/service_unit.py`）。为什么不是仓库里
@@ -585,6 +607,10 @@ ss -ltnp | grep 8767 || echo "8767 已无监听"
 - **游标密钥只在环境文件里**：换密钥 ⇒ 所有客户端游标失效（静默从头取）。
 - **没有 `local_ms` 之外的时间兜底**：库里的 `*_at` 文本按本地时区解析（`db.py` 的
   `local_ms`）；机器时区变了，`*_at_ms` 的绝对值会跟着变。
+- **自助注册入口需要 `identity.db` 可写**：`POST /v1/agent-enrollments` 写身份账本，
+  默认 `--writable` 单元仍把 `identity.db` 置为只读（§4.1.1 的写面提示）；未放开时该
+  入口不可用，其它接口不受影响。重放拒绝（`jti` 缓存）是**进程内**实现：多 worker /
+  多实例横向扩展时需要粘滞会话或共享存储，单进程语义是明确的。
 
 ---
 

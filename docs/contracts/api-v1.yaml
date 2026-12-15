@@ -87,6 +87,78 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "503": {description: 服务端未配置门户密钥（fail closed）}
 
+  /v1/agent-enrollments:
+    post:
+      tags: [ops]
+      security: []
+      summary: 可信 issuer 断言注册智能体（原子建身份+映射，返回绑定前 bootstrap 凭据）
+      description: |
+        新牧笛 / 外部智能体在**没有内核身份、也没有归属绑定**时的自助注册入口。
+        调用方是受信任的 issuer / integration service（不走普通 bearer 鉴权）：
+        请求头 `X-Shepherd-Issuer-Assertion` 携带 **HS256 compact JWT**。
+
+        - claims：至少 `iss`、`tenant`、`sub`、`iat`、`exp`、`jti`；可选
+          `display_name`、`handle`。`jti` 必填，进程内有界 TTL 防重放
+          （同一 `(iss, tenant, jti)` 在有效窗口内二次使用 ⇒ 409 `assertion_replayed`）。
+        - `exp - iat` ≤ 120 秒（允许小 skew）；错误签名 / 过期 ⇒ 401；
+          `iss` + `tenant` 必须同时在 `SHEPHERD_IDENTITY_ISSUERS` 白名单中，否则
+          403 `unknown_issuer` / `tenant_not_allowed`。
+        - 密钥来自 `SHEPHERD_AGENT_ENROLLMENT_SECRETS`（`"issuer:tenant"` → secret
+          或 secret 列表，支持轮换）；未配置整体 fail closed ⇒ 503
+          `enrollment_not_configured`。
+        - 身份字段只从已验签断言取：请求体不接受 `uid` / `kind` / `owner_uid` /
+          `status` / `grants` 等字段（任何未知字段 400）。
+        - 幂等：同一 `(issuer, tenant, sub)` 重复 enrollment 返回同一 `uid`；
+          并发只创建一个身份和一条映射。映射已撤销 / 指向非 agent / 身份 disabled
+          ⇒ 显式拒绝（不复活、不改绑、不按 handle 或显示名合并）。
+        - 返回一次性 bootstrap 凭据（`aud = shepherd-ownership-bootstrap`，
+          只用于绑定前申请归属等 bootstrap 专用路径）；明文只在本次响应出现一次。
+      parameters:
+        - name: X-Shepherd-Issuer-Assertion
+          in: header
+          required: true
+          schema: {type: string}
+          description: HS256 compact JWT（`iss` / `tenant` / `sub` / `iat` / `exp` / `jti` 必填）
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              description: 空对象或不传；身份字段只从已验签断言取
+      responses:
+        "200":
+          description: 注册成功（新建或复用同一 uid）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentEnrollment"}
+        "400":
+          description: 断言形状 / claims / TTL 非法（`invalid_assertion`），或请求体带字段（`invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401":
+          description: 缺少断言 / 签名错误 / 过期 / 尚未生效（`unauthorized`，`details.reason` 区分）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 未知 issuer / 租户不匹配 / 映射已撤销 / 指向非 agent / 身份已停用
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: jti 重放（`assertion_replayed`）或 handle 被占用（`enrollment_handle_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "503":
+          description: 未配置 enrollment 密钥（`enrollment_not_configured`，fail closed）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/identities/lookup:
     get:
       tags: [read]
@@ -2122,6 +2194,13 @@ components:
             - ambiguous_binding
             - identity_binding_dangling
             - identity_ledger_unavailable
+            # #93a · 智能体自助注册（issuer 断言 → 原子 identity/mapping + bootstrap）
+            - enrollment_not_configured
+            - invalid_assertion
+            - assertion_replayed
+            - enrollment_mapping_revoked
+            - enrollment_not_agent
+            - enrollment_handle_conflict
             - delivery_not_found
             - acceptance_not_found
             - operation_not_found
@@ -2218,6 +2297,26 @@ components:
           enum: [active, never_provisioned]
         handle: {type: string}
         display_name: {type: string}
+
+    AgentEnrollment:
+      type: object
+      required: [uid, kind, status, enrollment]
+      description: |
+        智能体自助注册结果（新建或复用同一 uid）。`enrollment.token` 是绑定前
+        bootstrap 凭据明文，**只在本次响应出现一次**；不记录、不回显任何 secret。
+      properties:
+        uid: {type: string}
+        kind: {type: string, enum: [agent]}
+        status: {type: string, enum: [active]}
+        enrollment:
+          type: object
+          required: [token, aud, expires_at_ms]
+          properties:
+            token:
+              type: string
+              description: bootstrap 凭据明文（`shepk_` 前缀；只此一次）
+            aud: {type: string, enum: [shepherd-ownership-bootstrap]}
+            expires_at_ms: {type: integer}
 
     Project:
       type: object

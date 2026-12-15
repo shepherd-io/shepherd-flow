@@ -104,6 +104,18 @@ class BindingConflict(IdentityStoreError):
     """同一 ``(channel, claim, external_id)`` 已指向另一个 uid（默认拒绝改绑）。"""
 
 
+class EnrollmentRejected(IdentityStoreError):
+    """外部 issuer 注册被显式拒绝（``code`` 是稳定理由，不复活、不改绑、不合并）。
+
+    ``code`` 取值：``mapping_revoked`` / ``not_agent`` / ``disabled`` /
+    ``handle_conflict`` / ``binding_dangling``。
+    """
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = str(code or "")
+
+
 def _now() -> str:
     """时间戳（与 flow 层同一口径）· Timestamp, local time."""
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -170,6 +182,14 @@ class Binding:
     @property
     def revoked(self) -> bool:
         return bool(self.revoked_at)
+
+
+@dataclass(frozen=True)
+class EnrollmentResult:
+    """一次外部 issuer 注册的结果：身份（新建或复用）+ 是否本次新建。"""
+
+    identity: Identity
+    created: bool
 
 
 def _identity_from_row(row: sqlite3.Row) -> Identity:
@@ -931,6 +951,99 @@ class IdentityStore:
                     )
         return self.lookup_binding(channel_value, claim_value, external_value, include_revoked=True)  # type: ignore[return-value]
 
+    def enroll_external_agent(
+        self,
+        *,
+        issuer: str,
+        tenant: str,
+        sub: str,
+        handle: str | None = None,
+        display_name: str = "",
+        framework: str = "",
+        label: str = "agent enrollment",
+        created_by: str = "agent-enrollment",
+    ) -> EnrollmentResult:
+        """外部 issuer 断言注册智能体：同一 ``BEGIN IMMEDIATE`` 事务完成「查映射 → 建身份 → 建映射」。
+
+        键固定 ``channel = "<issuer>:<tenant>"`` / ``claim = "agent"`` /
+        ``external_id = sub`` / ``scope = "tenant"``。
+
+        - 命中 active 映射且指向 active 的 ``kind=agent`` 身份 ⇒ 复用同一 uid
+          （不新建身份、不改绑、不动绑定元数据）。
+        - 命中映射但映射已撤销 / 指向非 agent / 身份已停用 / 目标不存在 ⇒
+          :class:`EnrollmentRejected`（不复活、不改绑、不按 handle / 显示名合并）。
+        - 无映射 ⇒ 新建 ``kind=agent`` 身份 + 绑定同一事务；失败整笔回滚，
+          不留下没有映射的孤儿身份。
+        - handle 被其他身份占用 ⇒ ``EnrollmentRejected("handle_conflict")``。
+
+        Raises:
+            EnrollmentRejected: 显式拒绝（``code`` 见类文档）。
+            IdentityStoreError: 参数形状等非注册语义的错误。
+            identity.IdentityError: uid 生成异常（极少见）。
+        """
+        from . import identity_lookup
+
+        key = identity_lookup.normalize_key(issuer, tenant, sub)
+        handle_value = str(handle or "").strip().lower() or None
+        display_value = str(display_name or "").strip()
+        framework_value = str(framework or "").strip()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM account_bindings"
+                " WHERE channel = ? AND claim = 'agent' AND external_id = ?",
+                (key.channel, key.sub),
+            ).fetchone()
+            if row is not None:
+                binding = _binding_from_row(row)
+                if binding.revoked:
+                    raise EnrollmentRejected(
+                        "mapping_revoked", f"映射已撤销：{key.channel}/{key.sub}"
+                    )
+                existing = self.get_identity(binding.uid)
+                if existing is None:
+                    raise EnrollmentRejected(
+                        "binding_dangling", f"映射指向不存在的 uid：{binding.uid}"
+                    )
+                if str(existing.kind or "").strip().lower() != "agent":
+                    raise EnrollmentRejected(
+                        "not_agent", f"映射指向非 agent 身份：{existing.uid}"
+                    )
+                if str(existing.status or "").strip().lower() != "active":
+                    raise EnrollmentRejected(
+                        "disabled", f"智能体身份已停用：{existing.uid}"
+                    )
+                return EnrollmentResult(identity=existing, created=False)
+
+            try:
+                created = self.create_identity(
+                    "agent",
+                    handle=handle_value,
+                    display_name=display_value,
+                    framework=framework_value,
+                )
+            except IdentityStoreError as exc:
+                if "handle 已被占用" in str(exc):
+                    raise EnrollmentRejected(
+                        "handle_conflict", f"handle 已被占用：{handle_value!r}"
+                    ) from exc
+                raise
+            self.bind(
+                key.channel,
+                "agent",
+                key.sub,
+                created.uid,
+                scope="tenant",
+                label=label,
+                created_by=created_by,
+            )
+        logger.debug(
+            "[identity] 外部注册智能体 channel=%s uid=%s created=%s",
+            key.channel,
+            created.uid,
+            True,
+        )
+        return EnrollmentResult(identity=created, created=True)
+
     def unbind(self, channel: str, claim: str, external_id: str) -> bool:
         """解绑（**软删**：写 ``revoked_at``，不删行）· Revoke a binding.
 
@@ -1168,6 +1281,8 @@ __all__ = [
     "SCOPE_BY_CLAIM",
     "Binding",
     "BindingConflict",
+    "EnrollmentRejected",
+    "EnrollmentResult",
     "Identity",
     "IdentityStore",
     "IdentityStoreError",
