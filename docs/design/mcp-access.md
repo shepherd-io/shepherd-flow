@@ -10,7 +10,7 @@
 - **身份不发散**：令牌不再分发到每个智能体，撤销一处（牧笛停用 → 解绑 + 吊销）即全员生效
 - **能力在服务端裁剪**：工具是一个个具名操作，不存在「万能 HTTP 转发」把整面接口暴露给模型
 - **少往返**：`get_task_context` 一次拿到任务 + 故事 + 依赖 + 租约状态
-- **重试安全**：写工具强制幂等键与 `If-Match`，抢单失败变成可判定的 `conflict` 而不是静默覆盖
+- **重试安全**：写工具强制生成/透传幂等键；需要版本前提的工具显式传 `If-Match`，抢单失败变成可判定的 `conflict` 而不是静默覆盖
 
 MCP 不缓存任何状态：真源永远只有内核一个。
 
@@ -104,19 +104,30 @@ python -m shepherd.mcp.server --agent <uid> --self-check
 
 ---
 
-## 四、工具面（21 个）
+## 四、工具面（21 个 canonical + 2 个 deprecated aliases = 23 条目）
 
-**读**：`whoami`、`list_projects`、`list_stories`、`get_story`、`get_story_flow`、
+**读（9）**：`whoami`、`list_projects`、`list_issues`、`get_issue`、`get_story_flow`、
 `get_story_events`、`get_task_context`、`get_operation`、`status_semantics`
 
-**写**：`claim_task`、`release_claim`、`start_run`、`heartbeat_run`、`block_run`、
+**写（12）**：`claim_task`、`release_claim`、`start_run`、`heartbeat_run`、`block_run`、
 `stop_request_run`、`stop_confirm_run`、`submit_delivery`、`create_acceptance`、
 `record_verdict`、`reassign_task`、`decline_task`
 
+**deprecated aliases（2）**：`get_story`（→ `get_issue`）、`list_stories`（→ `list_issues`）——
+与 canonical 工具同等行为，只为旧客户端不撞 `unknown tool`；下个大版本删除。
+
 约定：
 
-- 写工具都接受 `idempotency_key`（不给则 MCP 生成）；重试前可先 `get_operation` 查结果
-- 需要版本比对的工具接受 `expected_revision`，透传为 `If-Match`
+- **所有写工具**都接受 `idempotency_key`（不给则 MCP 生成一个非空键），统一透传为
+  `Idempotency-Key` 头；重试前可先 `get_operation` 查结果
+- `claim_task`、`submit_delivery`、`record_verdict` 接受 `expected_revision`；**只有显式
+  提供**时才发送 `If-Match`（形状 `"rev=N"`）。缺省不发版本头 —— 不能默认成 `rev=0`，
+  否则任何 `revision > 0` 的任务都会被判 `conflict`
+- `release_claim` 与 `start_run` 用 body 里的 `fence` 做栅栏，不发 `If-Match`
+- `reassign_task` 规范参数为 `to_uid`（必填，空串 = 撤回成无主）与 `reason`（必填）；
+  旧参数 `assignee_uid` 仍兼容并映射到 `to_uid`，但发往内核的 body 只含 `to_uid` + `reason`
+- `record_verdict` 的 `verdict` 是契约枚举 `pass` / `reject` / `undecidable`；说明字段是
+  `note`（旧参数 `reason` 兼容映射到 `note`）
 - 失败按语义返回：`denied` / `conflict` / `invalid` / `not_found` / `unavailable` / `internal`，
   附内核原始 `error` 信封（含 `request_id`，排障时直接给运维）
 
@@ -138,7 +149,7 @@ python -m shepherd.mcp.server --agent <uid> --self-check
 - 单测：`tests/test_mcp.py`（工具面、幂等透传、错误映射、身份解析：旧映射 / 自助注册
   新映射双向解析、双映射冲突显式报错、revoked / disabled 拒绝、未映射文案、部署配置
   选择渠道、不新增表 / 列）
-- 端到端：临时库 + 真 HTTP —— `initialize` → `tools/list`（21）→ `whoami` →
-  `list_projects` → `claim_task`（拿到 `claim_id` / `fence`）→ `release_claim`（`released`）→
-  `get_task_context`（任务 + 故事）
+- 端到端：临时库 + 真 HTTP —— `initialize` → `tools/list`（23 条目 = 21 canonical + 2
+  deprecated aliases）→ `whoami` → `list_projects` → `claim_task`（拿到 `claim_id` /
+  `fence`）→ `release_claim`（`released`）→ `get_task_context`（任务 + 故事）
 - 身份链路：`--self-check` 应打印解析出的内核 uid

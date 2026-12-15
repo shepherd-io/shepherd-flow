@@ -38,12 +38,91 @@ class FakeClient:
         return self.responses.get(path, {"ok": True})
 
 
+# ── #90：MCP 工具层 ↔ 内核契约（名称 / payload / header 规则）──────────
+
+CANONICAL_TOOL_NAMES = frozenset(
+    {
+        "whoami",
+        "list_projects",
+        "list_issues",
+        "get_issue",
+        "get_story_flow",
+        "get_story_events",
+        "get_task_context",
+        "get_operation",
+        "status_semantics",
+        "claim_task",
+        "release_claim",
+        "start_run",
+        "heartbeat_run",
+        "block_run",
+        "stop_request_run",
+        "stop_confirm_run",
+        "submit_delivery",
+        "create_acceptance",
+        "record_verdict",
+        "reassign_task",
+        "decline_task",
+    }
+)
+DEPRECATED_ALIASES = {"get_story": "get_issue", "list_stories": "list_issues"}
+
+#: 每个写工具的最小合法参数（用于统一校验幂等键与缺省 If-Match 规则）。
+WRITE_TOOL_ARGS = {
+    "claim_task": {"task_id": "T-1"},
+    "release_claim": {"claim_id": "C-1"},
+    "start_run": {"claim_id": "C-1"},
+    "heartbeat_run": {"run_id": "R-1"},
+    "block_run": {"run_id": "R-1"},
+    "stop_request_run": {"run_id": "R-1"},
+    "stop_confirm_run": {"run_id": "R-1"},
+    "submit_delivery": {"task_id": "T-1"},
+    "create_acceptance": {"delivery_id": "D-1"},
+    "record_verdict": {"acceptance_id": "A-1", "verdict": "pass"},
+    "reassign_task": {"task_id": "T-1", "to_uid": "U-2", "reason": "handoff"},
+    "decline_task": {"task_id": "T-1"},
+}
+
+
 def test_tool_specs_cover_reads_and_writes():
     names = {t["name"] for t in tools.tool_specs()}
     assert {"whoami", "list_projects", "get_task_context", "get_story"} <= names
     assert {"claim_task", "release_claim", "submit_delivery", "record_verdict",
             "reassign_task", "decline_task"} <= names
     assert len(names) == len(tools.TOOLS)  # 无重名
+
+
+def test_tool_name_contract_locks_canonical_and_aliases():
+    specs = tools.tool_specs()
+    names = [t["name"] for t in specs]
+    assert len(names) == len(set(names))
+    assert len(CANONICAL_TOOL_NAMES) == 21
+    assert set(DEPRECATED_ALIASES) == {"get_story", "list_stories"}
+    assert set(names) == set(CANONICAL_TOOL_NAMES) | set(DEPRECATED_ALIASES)
+    assert len(names) == 23
+
+    by_name = {t["name"]: t for t in specs}
+    for alias, canonical in DEPRECATED_ALIASES.items():
+        assert by_name[alias]["inputSchema"] == by_name[canonical]["inputSchema"]
+        assert "已废弃" in by_name[alias]["description"]
+    # 写工具 schema 都声明 idempotency_key
+    for name in WRITE_TOOL_ARGS:
+        assert "idempotency_key" in by_name[name]["inputSchema"]["properties"]
+
+
+@pytest.mark.parametrize(
+    "alias,canonical,args,path",
+    [
+        ("get_story", "get_issue", {"story_id": "S-1"}, "/v1/stories/S-1"),
+        ("list_stories", "list_issues", {"project_id": "P-1"}, "/v1/projects/P-1/stories"),
+    ],
+)
+def test_deprecated_aliases_hit_the_same_kernel_path(alias, canonical, args, path):
+    alias_client, canonical_client = FakeClient(), FakeClient()
+    tools.call_tool(alias_client, alias, args)
+    tools.call_tool(canonical_client, canonical, args)
+    assert alias_client.calls == canonical_client.calls
+    assert alias_client.calls[0][:2] == ("GET", path)
 
 
 def test_claim_carries_if_match_and_idempotency():
@@ -53,13 +132,178 @@ def test_claim_carries_if_match_and_idempotency():
     method, path, body, kw = client.calls[0]
     assert (method, path) == ("POST", "/v1/tasks/T-1/claims")
     assert body == {"lease_seconds": 60}
-    assert kw["if_match"] == "3" and kw["idempotency_key"] == "k-1"
+    assert kw["if_match"] == "rev=3" and kw["idempotency_key"] == "k-1"
+
+
+def test_claim_without_expected_revision_sends_no_if_match():
+    client = FakeClient()
+    tools.call_tool(client, "claim_task", {"task_id": "T-1", "lease_seconds": 60})
+    method, path, body, kw = client.calls[0]
+    assert (method, path) == ("POST", "/v1/tasks/T-1/claims")
+    assert body == {"lease_seconds": 60}
+    assert kw.get("if_match") is None, "缺省 expected_revision 不能默认发 If-Match: 0"
+    assert kw["idempotency_key"].startswith("mcp-")
+
+
+def test_claim_body_has_no_assignee_uid():
+    client = FakeClient()
+    tools.call_tool(client, "claim_task", {"task_id": "T-1", "assignee_uid": "U-2"})
+    body = client.calls[0][2]
+    assert "assignee_uid" not in body
+    props = {t["name"]: t for t in tools.tool_specs()}["claim_task"]["inputSchema"]["properties"]
+    assert "assignee_uid" not in props
+
+
+@pytest.mark.parametrize(
+    "name,args,method",
+    sorted((name, args, "DELETE" if name == "release_claim" else "POST")
+           for name, args in WRITE_TOOL_ARGS.items()),
+)
+def test_write_tools_generate_and_forward_idempotency_without_default_if_match(name, args, method):
+    generated = FakeClient()
+    tools.call_tool(generated, name, dict(args))
+    call = generated.calls[0]
+    assert call[0] == method
+    kw = call[3]
+    assert kw.get("if_match") is None, f"{name} 不应发送默认 If-Match"
+    assert kw["idempotency_key"].startswith("mcp-")
+
+    forwarded = FakeClient()
+    tools.call_tool(forwarded, name, {**args, "idempotency_key": "caller-key"})
+    assert forwarded.calls[0][3]["idempotency_key"] == "caller-key"
 
 
 def test_release_uses_contract_reason():
     client = FakeClient()
     tools.call_tool(client, "release_claim", {"claim_id": "C-1", "reason": "reassigned"})
     assert client.calls[0][2] == {"reason": "reassigned"}
+
+
+def test_release_carries_fence_note_and_idempotency():
+    client = FakeClient()
+    tools.call_tool(client, "release_claim", {
+        "claim_id": "C-1", "reason": "released", "note": "handoff",
+        "fence": 7, "idempotency_key": "rk-1",
+    })
+    method, path, body, kw = client.calls[0]
+    assert (method, path) == ("DELETE", "/v1/claims/C-1")
+    assert body == {"reason": "released", "note": "handoff", "fence": 7}
+    assert kw.get("if_match") is None and kw["idempotency_key"] == "rk-1"
+
+
+def test_start_run_uses_body_fence_and_no_if_match():
+    client = FakeClient()
+    body = {"fence": 2, "branch": "task/t/r-1"}
+    tools.call_tool(client, "start_run", {"claim_id": "C-1", "body": body,
+                                          "idempotency_key": "sk-1"})
+    method, path, sent, kw = client.calls[0]
+    assert (method, path) == ("POST", "/v1/claims/C-1/runs")
+    assert sent == body
+    assert kw.get("if_match") is None and kw["idempotency_key"] == "sk-1"
+
+
+def test_reassign_sends_canonical_to_uid_reason_and_idempotency():
+    client = FakeClient()
+    tools.call_tool(client, "reassign_task", {
+        "task_id": "T-1", "to_uid": "U-2", "reason": "handoff", "idempotency_key": "rk-1",
+    })
+    method, path, body, kw = client.calls[0]
+    assert (method, path) == ("POST", "/v1/tasks/T-1/reassign")
+    assert body == {"to_uid": "U-2", "reason": "handoff"}
+    assert "assignee_uid" not in body
+    assert kw["idempotency_key"] == "rk-1"
+
+
+def test_reassign_maps_legacy_assignee_uid_to_to_uid():
+    client = FakeClient()
+    tools.call_tool(client, "reassign_task", {
+        "task_id": "T-1", "assignee_uid": "U-2", "reason": "legacy client",
+    })
+    body = client.calls[0][2]
+    assert body == {"to_uid": "U-2", "reason": "legacy client"}
+    assert "assignee_uid" not in body
+
+
+def test_reassign_empty_to_uid_is_withdrawal():
+    client = FakeClient()
+    tools.call_tool(client, "reassign_task", {"task_id": "T-1", "to_uid": "", "reason": "revoked"})
+    assert client.calls[0][2] == {"to_uid": "", "reason": "revoked"}
+
+
+def test_reassign_requires_target_and_reason():
+    with pytest.raises(kernel.ToolError) as no_target:
+        tools.call_tool(FakeClient(), "reassign_task", {"task_id": "T-1", "reason": "x"})
+    assert no_target.value.kind == "invalid"
+    with pytest.raises(kernel.ToolError) as no_reason:
+        tools.call_tool(FakeClient(), "reassign_task", {"task_id": "T-1", "to_uid": "U-2"})
+    assert no_reason.value.kind == "invalid"
+    schema = {t["name"]: t for t in tools.tool_specs()}["reassign_task"]["inputSchema"]
+    assert schema["required"] == ["task_id", "to_uid", "reason"]
+
+
+def test_verdict_sends_contract_note_and_validates_enum():
+    client = FakeClient()
+    tools.call_tool(client, "record_verdict", {
+        "acceptance_id": "A-1", "verdict": "reject", "reason": "missing tests",
+        "expected_revision": "4",
+    })
+    body = client.calls[0][2]
+    assert body == {"verdict": "reject", "note": "missing tests"}
+    assert client.calls[0][3]["if_match"] == "rev=4"
+    with pytest.raises(kernel.ToolError) as exc:
+        tools.call_tool(FakeClient(), "record_verdict", {"acceptance_id": "A-1", "verdict": "fail"})
+    assert exc.value.kind == "invalid"
+
+
+def test_expected_revision_validation_rejects_non_integer():
+    with pytest.raises(kernel.ToolError) as exc:
+        tools.call_tool(FakeClient(), "claim_task", {"task_id": "T-1", "expected_revision": "abc"})
+    assert exc.value.kind == "invalid"
+
+
+class _HeaderCapture(BaseHTTPRequestHandler):
+    captured: dict = {}
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode()
+        type(self).captured = {
+            "path": self.path,
+            "headers": {k.lower(): v for k, v in self.headers.items()},
+            "body": json.loads(raw) if raw else None,
+        }
+        payload = b"{}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        return
+
+
+def test_kernel_client_sends_contract_if_match_shape_only_when_given():
+    httpd = HTTPServer(("127.0.0.1", 0), _HeaderCapture)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        session = type("S", (), {
+            "api_url": f"http://127.0.0.1:{httpd.server_port}",
+            "uid": "U-1", "handle": "h", "flute_uid": "", "token": "t",
+            "expires_at": 9e18,
+            "fresh_token": lambda self: "t",
+        })()
+        client = kernel.KernelClient(session)
+        tools.call_tool(client, "claim_task", {"task_id": "T-1", "expected_revision": "3",
+                                               "idempotency_key": "ck-1"})
+        assert _HeaderCapture.captured["headers"]["if-match"] == '"rev=3"'
+        assert _HeaderCapture.captured["headers"]["idempotency-key"] == "ck-1"
+        assert _HeaderCapture.captured["body"] == {"lease_seconds": 3600}
+
+        tools.call_tool(client, "claim_task", {"task_id": "T-1", "idempotency_key": "ck-2"})
+        assert "if-match" not in _HeaderCapture.captured["headers"]
+    finally:
+        httpd.shutdown()
 
 
 def test_get_task_context_finds_nested_task():

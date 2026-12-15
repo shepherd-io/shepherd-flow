@@ -39,6 +39,25 @@ def _idempotency(args: dict) -> str:
     return str(args.get("idempotency_key") or f"mcp-{uuid.uuid4().hex}")
 
 
+def _if_match(args: dict) -> str | None:
+    """``expected_revision`` ⇒ ``If-Match`` 头值；未显式提供 ⇒ 不发该头。
+
+    契约形状是 ``rev=N``（内核 ``_expected_revision`` 只认 ``rev=`` 前缀）；
+    客户端没有表达版本意图时**不**发送版本头，否则默认的 0 会把任何
+    ``revision > 0`` 的任务判成 409。
+    """
+    value = args.get("expected_revision")
+    if value is None or value == "":
+        return None
+    try:
+        rev = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ToolError("invalid", f"expected_revision 必须是非负整数：{value!r}") from exc
+    if rev < 0:
+        raise ToolError("invalid", f"expected_revision 必须是非负整数：{value!r}")
+    return f"rev={rev}"
+
+
 def _find_task(node: Any, task_id: str, depth: int = 0) -> dict | None:
     """在 story 详情里定位任务（结构可能嵌套，按 id 深搜更稳）。"""
     if depth > 6:
@@ -111,23 +130,27 @@ def _get_task_context(client: KernelClient, args: dict) -> dict:
 
 # ── 写 ───────────────────────────────────────────────────────────────
 def _claim(client: KernelClient, args: dict) -> dict:
-    body = {"lease_seconds": int(args.get("lease_seconds", 3600))}
-    if args.get("assignee_uid"):
-        body["assignee_uid"] = args["assignee_uid"]
+    body: dict = {"lease_seconds": int(args.get("lease_seconds", 3600))}
+    if args.get("device_label"):
+        body["device_label"] = str(args["device_label"])
     return client.post(
         f"/v1/tasks/{args['task_id']}/claims",
         body,
-        if_match=str(args.get("expected_revision", "0")),
+        if_match=_if_match(args),
         idempotency_key=_idempotency(args),
     )
 
 
 def _release(client: KernelClient, args: dict) -> dict:
-    body = {"reason": args.get("reason", "released")}
+    body: dict = {"reason": args.get("reason", "released")}
+    if args.get("note"):
+        body["note"] = args["note"]
+    if args.get("fence") is not None:
+        body["fence"] = int(args["fence"])
     return client.delete(
         f"/v1/claims/{args['claim_id']}",
         body,
-        if_match=str(args.get("expected_revision", "0")),
+        idempotency_key=_idempotency(args),
     )
 
 
@@ -135,25 +158,39 @@ def _start_run(client: KernelClient, args: dict) -> dict:
     return client.post(
         f"/v1/claims/{args['claim_id']}/runs",
         args.get("body") or {},
-        if_match=str(args.get("expected_revision", "0")),
         idempotency_key=_idempotency(args),
     )
 
 
 def _heartbeat(client: KernelClient, args: dict) -> dict:
-    return client.post(f"/v1/runs/{args['run_id']}/heartbeat", args.get("body") or {})
+    return client.post(
+        f"/v1/runs/{args['run_id']}/heartbeat",
+        args.get("body") or {},
+        idempotency_key=_idempotency(args),
+    )
 
 
 def _block(client: KernelClient, args: dict) -> dict:
-    return client.post(f"/v1/runs/{args['run_id']}/block", args.get("body") or {})
+    return client.post(
+        f"/v1/runs/{args['run_id']}/block",
+        args.get("body") or {},
+        idempotency_key=_idempotency(args),
+    )
 
 
 def _stop_request(client: KernelClient, args: dict) -> dict:
-    return client.post(f"/v1/runs/{args['run_id']}/stop-request")
+    return client.post(
+        f"/v1/runs/{args['run_id']}/stop-request",
+        idempotency_key=_idempotency(args),
+    )
 
 
 def _stop_confirm(client: KernelClient, args: dict) -> dict:
-    return client.post(f"/v1/runs/{args['run_id']}/stop-confirm", args.get("body") or {})
+    return client.post(
+        f"/v1/runs/{args['run_id']}/stop-confirm",
+        args.get("body") or {},
+        idempotency_key=_idempotency(args),
+    )
 
 
 def _deliver(client: KernelClient, args: dict) -> dict:
@@ -161,7 +198,7 @@ def _deliver(client: KernelClient, args: dict) -> dict:
     return client.post(
         f"/v1/tasks/{args['task_id']}/deliveries",
         body,
-        if_match=str(args["expected_revision"]) if args.get("expected_revision") is not None else None,
+        if_match=_if_match(args),
         idempotency_key=_idempotency(args),
     )
 
@@ -175,26 +212,49 @@ def _create_acceptance(client: KernelClient, args: dict) -> dict:
 
 
 def _verdict(client: KernelClient, args: dict) -> dict:
-    body: dict = {"verdict": args["verdict"]}
-    if args.get("reason"):
-        body["reason"] = args["reason"]
+    verdict = str(args.get("verdict") or "").strip().lower()
+    if verdict not in ("pass", "reject", "undecidable"):
+        raise ToolError("invalid", f"verdict 必须是 pass / reject / undecidable：{verdict!r}")
+    body: dict = {"verdict": verdict}
+    note = args.get("note")
+    if note is None:
+        note = args.get("reason")  # 旧参数兼容：内核契约字段是 note
+    if note:
+        body["note"] = note
+    if args.get("evidence") is not None:
+        body["evidence"] = args["evidence"]
     return client.post(
         f"/v1/acceptances/{args['acceptance_id']}/verdict",
         body,
-        if_match=str(args["expected_revision"]) if args.get("expected_revision") is not None else None,
+        if_match=_if_match(args),
         idempotency_key=_idempotency(args),
     )
 
 
 def _reassign(client: KernelClient, args: dict) -> dict:
-    body = {"assignee_uid": args["assignee_uid"]}
-    if args.get("reason"):
-        body["reason"] = args["reason"]
-    return client.post(f"/v1/tasks/{args['task_id']}/reassign", body)
+    """改派：契约参数 ``to_uid`` + ``reason``；旧参数 ``assignee_uid`` 映射到 ``to_uid``。"""
+    if "to_uid" in args:
+        to_uid = args["to_uid"]
+    else:
+        to_uid = args.get("assignee_uid")  # 旧客户端兼容
+    if not isinstance(to_uid, str):
+        raise ToolError("invalid", "reassign_task 需要 to_uid（旧参数 assignee_uid 仍兼容）")
+    reason = args.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ToolError("invalid", "reassign_task 需要 reason（契约 required）")
+    return client.post(
+        f"/v1/tasks/{args['task_id']}/reassign",
+        {"to_uid": to_uid, "reason": reason},
+        idempotency_key=_idempotency(args),
+    )
 
 
 def _decline(client: KernelClient, args: dict) -> dict:
-    return client.post(f"/v1/tasks/{args['task_id']}/decline", {"reason": args.get("reason", "")})
+    return client.post(
+        f"/v1/tasks/{args['task_id']}/decline",
+        {"reason": args.get("reason", "")},
+        idempotency_key=_idempotency(args),
+    )
 
 
 TOOLS: tuple[Tool, ...] = (
@@ -203,6 +263,9 @@ TOOLS: tuple[Tool, ...] = (
     Tool("list_projects", "列出我能看到的项目。", _obj({}), _list_projects),
     Tool("list_issues", "列出一个项目下的故事。", _obj({"project_id": _STR}, ["project_id"]),
          _list_stories),
+    # deprecated 别名：老客户端仍叫 list_stories；下个大版本删
+    Tool("list_stories", "（已废弃，用 list_issues）列出一个项目下的故事。",
+         _obj({"project_id": _STR}, ["project_id"]), _list_stories),
     Tool("get_issue", "取工作项详情（含任务、验收标准、状态）。", _obj({"story_id": _STR}, ["story_id"]),
          _get_story),
     # deprecated 别名：老客户端仍叫 get_story；下个大版本删
@@ -217,37 +280,43 @@ TOOLS: tuple[Tool, ...] = (
     Tool("get_operation", "按幂等键查一次写操作的结果（重试前先查，别重复写）。",
          _obj({"key": _STR}, ["key"]), _get_operation),
     Tool("status_semantics", "取状态语义表（状态与原因的对应关系）。", _obj({}), _status_semantics),
-    Tool("claim_task", "领取任务。expected_revision 用来让「有人先到」成为可判定的冲突。",
-         _obj({"task_id": _STR, "lease_seconds": _INT, "expected_revision": _STR,
-               "assignee_uid": _STR, "idempotency_key": _STR}, ["task_id"]), _claim),
-    Tool("release_claim", "释放领取（reason 是契约语义，不只是备注）。",
-         _obj({"claim_id": _STR, "reason": _STR, "expected_revision": _STR}, ["claim_id"]), _release),
-    Tool("start_run", "在领取下开一次执行。",
-         _obj({"claim_id": _STR, "body": {"type": "object"}, "expected_revision": _STR,
-               "idempotency_key": _STR}, ["claim_id"]), _start_run),
+    Tool("claim_task", "领取任务。expected_revision 显式提供时才发 If-Match（rev=N），用它让「有人先到」成为可判定的冲突。",
+         _obj({"task_id": _STR, "lease_seconds": _INT, "device_label": _STR,
+               "expected_revision": _STR, "idempotency_key": _STR}, ["task_id"]), _claim),
+    Tool("release_claim", "释放领取（reason 是契约语义，不只是备注；fence 不符会得到 409）。",
+         _obj({"claim_id": _STR, "reason": {**_STR, "enum": ["released", "revoked", "expired", "reassigned"]},
+               "note": _STR, "fence": _INT, "idempotency_key": _STR}, ["claim_id"]), _release),
+    Tool("start_run", "在领取下开一次执行（body 传 fence + branch）。",
+         _obj({"claim_id": _STR, "body": {"type": "object"}, "idempotency_key": _STR},
+              ["claim_id"]), _start_run),
     Tool("heartbeat_run", "续租（长任务必须定期调用，否则租约到期）。",
-         _obj({"run_id": _STR, "body": {"type": "object"}}, ["run_id"]), _heartbeat),
+         _obj({"run_id": _STR, "body": {"type": "object"}, "idempotency_key": _STR},
+              ["run_id"]), _heartbeat),
     Tool("block_run", "把执行置为阻塞并说明原因。",
-         _obj({"run_id": _STR, "body": {"type": "object"}}, ["run_id"]), _block),
-    Tool("stop_request_run", "请求停止（通知，不改状态）。", _obj({"run_id": _STR}, ["run_id"]),
-         _stop_request),
-    Tool("stop_confirm_run", "确认停止。", _obj({"run_id": _STR, "body": {"type": "object"}}, ["run_id"]),
-         _stop_confirm),
+         _obj({"run_id": _STR, "body": {"type": "object"}, "idempotency_key": _STR},
+              ["run_id"]), _block),
+    Tool("stop_request_run", "请求停止（通知，不改状态）。",
+         _obj({"run_id": _STR, "idempotency_key": _STR}, ["run_id"]), _stop_request),
+    Tool("stop_confirm_run", "确认停止。",
+         _obj({"run_id": _STR, "body": {"type": "object"}, "idempotency_key": _STR},
+              ["run_id"]), _stop_confirm),
     Tool("submit_delivery", "提交交付物。body 按契约传（产物清单、说明等）。",
          _obj({"task_id": _STR, "body": {"type": "object"}, "expected_revision": _STR,
                "idempotency_key": _STR}, ["task_id"]), _deliver),
     Tool("create_acceptance", "为一次交付建独立验收（验收人不能是交付人）。",
          _obj({"delivery_id": _STR, "body": {"type": "object"}, "idempotency_key": _STR},
               ["delivery_id"]), _create_acceptance),
-    Tool("record_verdict", "落验收结论：pass / fail。",
-         _obj({"acceptance_id": _STR, "verdict": _STR, "reason": _STR,
+    Tool("record_verdict", "落验收结论：pass / reject / undecidable。",
+         _obj({"acceptance_id": _STR, "verdict": {**_STR, "enum": ["pass", "reject", "undecidable"]},
+               "note": _STR, "reason": _STR, "evidence": {"type": "object"},
                "expected_revision": _STR, "idempotency_key": _STR},
               ["acceptance_id", "verdict"]), _verdict),
-    Tool("reassign_task", "把任务改派给另一个内核 uid。",
-         _obj({"task_id": _STR, "assignee_uid": _STR, "reason": _STR},
-              ["task_id", "assignee_uid"]), _reassign),
+    Tool("reassign_task", "把任务改派给另一个内核 uid（旧参数 assignee_uid 仍兼容，to_uid 空串 = 撤回成无主）。",
+         _obj({"task_id": _STR, "to_uid": _STR, "assignee_uid": _STR, "reason": _STR,
+               "idempotency_key": _STR}, ["task_id", "to_uid", "reason"]), _reassign),
     Tool("decline_task", "拒绝指派（指派三态的第三态）。",
-         _obj({"task_id": _STR, "reason": _STR}, ["task_id"]), _decline),
+         _obj({"task_id": _STR, "reason": _STR, "idempotency_key": _STR}, ["task_id"]),
+         _decline),
 )
 
 _BY_NAME = {tool.name: tool for tool in TOOLS}
