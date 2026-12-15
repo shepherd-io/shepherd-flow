@@ -52,9 +52,6 @@ PYPROJECT = REPO_ROOT / "pyproject.toml"
 #: 行首标记（D12 的机器可读契约）
 LINE_MARK = ("[OK]", "[WARN]", "[FAIL]")
 
-#: 运行期依赖的**导入名**（与 pyproject 的发行名逐位对应：pyyaml → yaml、lark-oapi → lark_oapi）
-IMPORT_NAMES = ("httpx", "lark_oapi", "yaml", "requests", "websockets", "croniter", "aiohttp")
-
 LABEL_CACHE = "A10 离线依赖"
 LABEL_IMPORTS = "A11 依赖闭包"
 LABEL_PIPCHECK = "A11b 依赖一致性"
@@ -138,7 +135,7 @@ def _verdict(proc: subprocess.CompletedProcess, label: str) -> str:
 
 
 def _stub_env(root: Path, blocked: tuple[str, ...]) -> Path:
-    """7 个运行期顶层包的**替身**。
+    """运行期顶层包的**替身**（名单取自 install.sh 的 BUNDLE_IMPORT_NAMES）。
 
     为什么要替身而不是用本机真包：本机 / CI 的解释器里装没装齐由环境决定，用例要么
     依赖环境（红得莫名其妙），要么只断言字符串（判据空转）。替身让「导入成不成」变成
@@ -275,7 +272,7 @@ def _world(
 
 
 def test_deps_all_green_when_closure_is_complete(tmp_path):
-    """cache 在 + 7 个包都能导入 + pip check 通过 ⇒ 三条全 OK，退出码 0。"""
+    """cache 在 + 全部运行期包都能导入 + pip check 通过 ⇒ 三条全 OK，退出码 0。"""
     root, home, checkout = _world(tmp_path)
     proc = _run_deps(root, checkout, home=home)
     out = _out(proc)
@@ -286,7 +283,7 @@ def test_deps_all_green_when_closure_is_complete(tmp_path):
     assert "[FAIL]" not in out and "[WARN]" not in out, out
     assert "退出码 0" in out, out
     # 全绿也要说清判了什么（否则「全绿」可能只是判据空转）
-    assert "7 个运行期顶层包" in _line(proc, LABEL_IMPORTS), out
+    assert f"{len(_declared_import_names())} 个运行期顶层包" in _line(proc, LABEL_IMPORTS), out
 
 
 @pytest.mark.parametrize("missing", ["aiohttp", "yaml", "lark_oapi"])
