@@ -294,9 +294,21 @@ class TestCreateTypeParam:
 class TestUpdateAction:
     @pytest.fixture(autouse=True)
     def _isolated_identity(self, tmp_path, monkeypatch):
-        """别读到真实 ``$SHEPHERD_HOME``：临时 profile 目录 + 空身份账本。"""
-        monkeypatch.setenv("SHEPHERD_PROFILES_DIR", str(tmp_path / "profiles"))
+        """别读到真实 ``$SHEPHERD_HOME``：临时 profile 目录 + 空身份账本。
+
+        鉴权只认 uid（#103）：``agent-x`` 放一份 ``agent.json``，否则
+        ``credential.normalized_uid`` 为空 ⇒ 工具按 fail closed 返回
+        ``caller_unknown``（不再拿存量回落串 ``shepherd:<profile>`` 当 uid）。
+        """
+        profiles = tmp_path / "profiles"
+        monkeypatch.setenv("SHEPHERD_PROFILES_DIR", str(profiles))
         monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "identity.db"))
+        profile_dir = profiles / "agent-x"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        (profile_dir / "agent.json").write_text(
+            json.dumps({"uid": "AGENTX0000000001", "handle": "agent-x"}),
+            encoding="utf-8",
+        )
 
     def test_schema_declares_expected_revision(self):
         props = STORY_TOOL_DEF["input_schema"]["properties"]
@@ -336,8 +348,8 @@ class TestUpdateAction:
         assert captured["type"] == "bug"
         assert captured["reason"] == "其实写错了"
         assert captured["expected_revision"] == 3
-        # profile id 不是 uid：无 agent.json ⇒ identity.agent_id 的存量回落口径（#74）
-        assert captured["credential"].uid == "shepherd:agent-x"
+        # profile id 不是 uid：uid 取自 agent.json（#103 —— 回落串不当鉴权 uid）
+        assert captured["credential"].uid == "AGENTX0000000001"
 
     @pytest.mark.asyncio
     async def test_update_without_fields_passes_none(self, monkeypatch):

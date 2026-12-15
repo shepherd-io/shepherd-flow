@@ -213,6 +213,14 @@ POST /api/v1/messages/to          Authorization: Bearer <发送方 agent_key>
 
 现有三处拼装（适配器工厂、出站通道、消息工具）全部改为调用它，并加一条断言守住：仓库内不再出现第二处 `f"shepherd:{...}"` 形式的身份拼接。
 
+**出站身份的解析顺序**（`identity.agent_id()`，全仓唯一出口）：
+
+1. `agent.json` / `SHEPHERD_AGENT_UID` 的 uid > 2. 调用方显式传入的 `explicit`（Flute adapter 的显式配置）> 3. `profile.yaml → deployment.flute.agent_id`（单点解析，不传 `explicit` 的调用点——`send_message` / Flute `transport` / `flute_closure` / Web `convapi` / 回显过滤——都自动拿到同一个值）> 4. 存量回落 `shepherd:<profile>`。
+
+配置了 `deployment.flute.agent_id` 却没有 `agent.json` 时，首次解析会打印一次 WARN 并同时点名配置值与回落值，避免不一致只在第一次出站 401 时才暴露。**Flute adapter 的显式配置仍以显式参数为准**。
+
+**鉴权只认 uid**（`identity.authz_uid()`）：`agent.json` / `SHEPHERD_AGENT_UID` 的 uid 优先；没有 `agent.json` 时把 `deployment.flute.agent_id` 按身份账本只读解析成 uid（uid 形状直通 → `identities.handle` → `<framework>:<profile>` 存量别名）。存量回落串 `shepherd:<profile>` **不**当 uid 参与鉴权（否则 `ownership.binding_of()` 永远查不到，owner / `authz_revision` / 项目成员全丢）；解析不到时返回空串并按 fail closed 处理。
+
 **首启注册申报存量身份**：`identity.ensure_registered()` 的请求体带 `legacy_id = shepherd:<profile>`。牧笛侧若已回填出该账号（handle `shepherd-<profile>`、无凭据），服务端就**接管**它（复用 uid、轮换凭据、不新建）；响应 `adopted: true` 时客户端照常原子写 `agent.json`（0600），日志标注「接管既有身份」。这样「回填 → 首启注册」是幂等的，不会出现一个智能体两套身份。
 
 ### 7.2 出站必须带凭据

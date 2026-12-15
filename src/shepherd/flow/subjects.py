@@ -258,8 +258,10 @@ def build_credential(
 def profile_binding_facts(profile_id: str | None = None) -> tuple[str, str, int]:
     """① profile id → ``(uid, owner_uid, authz_revision)``（工具层专用）。
 
-    - ``uid``：走 :func:`shepherd.identity.agent_id`（身份唯一出口；有 ``agent.json``
-      取 16 位 uid，无则存量回落 ``shepherd:<profile>``）。**不**把 profile 名当 uid。
+    - ``uid``：走 :func:`shepherd.identity.authz_uid`（**只认 uid**：``agent.json``
+      / ``SHEPHERD_AGENT_UID`` 的 uid；没有 agent.json 时把 ``deployment.flute.agent_id``
+      按身份账本解析成 uid）。**不**把 profile 名或存量回落 ``shepherd:<profile>``
+      当 uid —— 回落串查不到任何归属绑定。
     - ``owner_uid`` / ``authz_revision``：从 ``identity_ownership.binding_of(uid)``
       取账本事实；没有可用绑定时如实给空串 / 0（调用方按 fail closed 判定，
       这里不猜 owner、不回填版本）。
@@ -269,7 +271,9 @@ def profile_binding_facts(profile_id: str | None = None) -> tuple[str, str, int]
     from shepherd import identity
 
     pid = str(profile_id or "").strip() or identity.current_profile()
-    uid = identity.agent_id(pid)
+    uid = identity.authz_uid(pid)
+    if not uid:
+        return "", "", 0
     binding = ownership.binding_of(uid)
     if binding is None:
         return uid, "", 0
