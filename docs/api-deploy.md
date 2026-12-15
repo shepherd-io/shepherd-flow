@@ -164,6 +164,37 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    `python3 scripts/gen-config-table.py --check`、
    `python3 -m shepherd.api --check`（期望 `version: 0.2.0`）与 `shepherd doctor`。
 
+### 2.3 升级到 0.2.1
+
+0.2.1 **没有新的数据库迁移或表**（项目作用域审批复用既有 `approval_requests` 表，
+`flow.db` / `identity.db` 的 schema 与 0.2.0 一致）。升级后按需做下面几件事：
+
+1. **重启服务。** 重启 API、MCP server 与网关进程，新版本号在 `--check` / `/ready`
+   里应显示 `0.2.1`。
+2. **复核 maintainer 权限与客户端预期（#110）。** `project:update` / `issue:archive` /
+   `issue:override_gate` 现在只需 `maintainer`；`issue:delete` / `project:delete` /
+   `project:member_manage` 仍只给 `owner`。非 owner 的 maintainer 调 owner-tier 端点
+   （`DELETE /v1/projects/{projectId}`、`POST /v1/projects/{projectId}/issues/batch-delete`）
+   现在返回 **`202`** + 一条 pending 审批请求（无业务副作用），不再是 `403`。
+   审批由 **active human 项目 owner** 通过 `GET/POST /v1/projects/{projectId}/approval-requests…`
+   决定；没有可认证人类 owner 的项目会得到 `403 approval_decider_unavailable`（先用既有
+   owner 修复流程 `shepherd project owner repair`）。审批默认 TTL 3600s（`APPROVAL_TTL_SECONDS`）。
+   platform-admin 路径（#110c）留后续。
+3. **A2A 回合行为变化（#107 / #108）。** 牧笛入站 / 对端是智能体的回合不再改道 human
+   home channel、飞书过程面零输出；默认也不再刻印记忆（`memory.imprint.on_a2a` 缺省
+   `false`）。依赖 A2A 回合写记忆的 profile 显式设 `memory.imprint.on_a2a: true`。
+4. **身份解析（#103）。** 只配了 `deployment.flute.agent_id`、没有 `agent.json` 的
+   部署：首启会打一次 WARN 同时点名配置值与回落值；确认该值能在身份账本里解析到
+   （否则出站 / 鉴权 fail closed）。
+5. **多平台管理员的单元名（#104）。** 实例里有多个 `role: platform-admin` profile 时，
+   各 profile 规范名改为 `shepherd-<profile>.service`，`shepherd-listener.service` 降为
+   历史兼容候选。升级后跑一次 `shepherd doctor` 确认 `D2` 报的是 `legacy` 而不是
+   `mismatch`；已在 listener 单元上运行的实例靠探测仍能解析到自己。
+6. **验收（定向）。** 升级后跑一次：
+   `bash scripts/check-docs.sh .`、
+   `python3 scripts/gen-config-table.py --check`、
+   `python3 -m shepherd.api --check`（期望 `version: 0.2.1`）与 `shepherd doctor`。
+
 ---
 
 ## 3. 用户、组与权限（照抄）
@@ -432,7 +463,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"0.2.0"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.2.1"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo

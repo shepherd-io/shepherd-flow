@@ -8,6 +8,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.2.1] - 2026-12-16
+
+Governance and agent-to-agent hygiene release: owner-tier project actions can be raised as project-scoped approval requests (#110), reversible project settings move to the maintainer tier (#110), A2A turns stop leaking into the human home channel (#107) and skip memory imprint by default (#108). The full release narrative and upgrade steps are in [docs/releases/v0.2.1.md](docs/releases/v0.2.1.md).
+
+### Added
+
+- **Project-scoped approvals for owner-tier actions (#110b).** Maintainer+ callers of `DELETE /v1/projects/{projectId}` (`project:delete`) or `POST /v1/projects/{projectId}/issues/batch-delete` (`issue:delete`) now receive `202` with a pending approval request and no business side effects. New endpoints `GET /v1/projects/{projectId}/approval-requests`, `GET …/approval-requests/{approvalId}` and `POST …/approval-requests/{approvalId}/decision` (`{decision: "approve" | "reject", reason?}`). Only an active human project owner can decide; approval executes the original action exactly once in a single transaction with savepoint rollback on failure, idempotent replay, `409 approval_already_decided` / `approval_expired` / `approval_execution_failed`, and `403 self_approval` / `approval_decider_unavailable`. Reuses `approval_requests`, no new table. Design: `docs/design/agent-ownership.md` §九 (#110).
+- **`memory.imprint.on_a2a` (default `false`).** A2A turns (Flute inbound / peer is an agent, gated by `core._inbound_is_a2a`) skip both memory-imprint exits and emit no memory-gate feedback, leaving an `[imprint] skipped — A2A angle` trace; set `true` to restore the old behavior (#108).
+
+### Changed
+
+- **Authorization tiers (#110a).** `project:update`, `issue:archive` (`story:archive`) and `issue:override_gate` (`story:override_gate`) require `maintainer` instead of `owner`; `issue:delete`, `project:delete` and `project:member_manage` stay owner-only. `issue:override_gate` maps to the `task:manage` grant scope; `SCOPE_MIN_ROLE` for `project:write` / `issue:archive` is `maintainer`.
+- **A2A turns never reroute to the human home channel (#107).** `core._inbound_is_a2a` is the single gate (Flute inbound platform or `origin_is_agent`); A2A responses, framework events, receipts and Feishu process surface (CoT cards, tool groups) are suppressed with a per-item log line. True cross-platform inbound still falls back to `deployment.home_channel.feishu_chat_id`. `sessions.platform` records the real inbound platform.
+- **Flute state-machine conversation key (#106).** New `flute_target.state_conversation_id(frame)` prefers `legacy_conversation_id` and falls back to `conversation_id` for legacy frames; all state-machine/closure paths use it while unified `conversation_id` is kept for progress and read receipts only.
+- **Outbound/authz identity honours `deployment.flute.agent_id` (#103).** `identity.agent_id()` resolves `agent.json` / `SHEPHERD_AGENT_UID` > explicit > `deployment.flute.agent_id` > legacy `shepherd:<profile>`; `identity.authz_uid()` resolves the configured value read-only against the identity ledger and fails closed instead of treating the legacy fallback string as a uid.
+- **Multiple platform admins derive per-profile unit names (#104).** `shepherd-listener.service` is canonical only for a single platform admin; with more, each profile derives `shepherd-<profile>.service` first and keeps `shepherd-listener.service` as a trailing legacy candidate. Doctor D2 reports `legacy`, the restart sharing guard judges by probe result, and `platform_admin_hint` excludes the caller.
+
+### Fixed
+
+- Flute answer closures sent with the unified `cv_…` id being rejected with `409 conversation_limit`; `_finalize_flute_round` reading `issue_id` instead of the closure record's `story_id` (#106).
+- Flute agents configured via `deployment.flute.agent_id` without `agent.json` using the wrong identity on outbound calls and authorization (#103).
+- A2A turns delivering responses, receipts or CoT/tool surfaces into the human Feishu home channel (#107).
+
+### Upgrade notes
+
+- No database migrations or new tables are included.
+- Review maintainer powers and client expectations: owner-tier endpoints now return `202` with a pending approval request for maintainer callers instead of `403`; approvals need an active human project owner.
+- A2A turns no longer imprint memory or touch the human home channel; opt in with `memory.imprint.on_a2a: true` if needed.
+- Restart API, MCP server and gateway processes; verify with `python3 -m shepherd.api --check` (expects `version: 0.2.1`), `shepherd doctor` and `scripts/check-docs.sh .`.
+- The platform-admin path for project-scoped approvals (#110c) is deferred.
+
 ## [0.2.0] - 2026-12-15
 
 MCP release: agents can connect to external MCP servers as a client, new agents can self-enroll from an issuer assertion, and the kernel MCP server edge is aligned with the API contract and identity ledger. The full release narrative and upgrade steps are in [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
