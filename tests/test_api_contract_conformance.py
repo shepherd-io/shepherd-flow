@@ -94,6 +94,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "DELETE /v1/agents/{agentUid}/ownership",
         # #51 P5b · owner 自管授权（PUT 完整替换）
         "PUT /v1/agents/{agentUid}/ownership/grants",
+        # #110b · owner-tier 项目动作审批决定
+        "POST /v1/projects/{projectId}/approval-requests/{approvalId}/decision",
     }
 )
 
@@ -313,6 +315,14 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PUT",
         "/v1/agents/agent-missing/ownership/grants",
         {"grants": ["issue:read"], "expected_revision": 1},
+    ),
+    # #110b · owner-tier 项目动作审批决定：审批 id 不存在 ⇒ 404 approval_not_found；
+    # 正面语义（批准恰好执行一次 / 拒绝不执行 / 幂等 / 409 / 过期 / human-only）
+    # 由 tests/test_api_owner_action_approvals.py 覆盖。
+    "POST /v1/projects/{projectId}/approval-requests/{approvalId}/decision": (
+        "POST",
+        "/v1/projects/prj-1/approval-requests/apv-missing/decision",
+        {"decision": "approve"},
     ),
 }
 

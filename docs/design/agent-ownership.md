@@ -490,7 +490,69 @@ shepherd ownership migrate-member-aliases --apply --by <human_uid>
 
 ---
 
-## 九、快照边界（导出 / 导入）
+## 九、owner-tier 项目动作审批（#110b）
+
+项目作用域的破坏性动作从「非 owner 直接 403」升级为「可发起审批 → active human
+项目 owner 决定 → 批准后原动作恰好执行一次」。复用现有 `approval_requests` 表
+（**不新增表 / 不新增迁移**）；工具审批语义不变，两条路径只共享表结构。
+
+### 9.1 端点
+
+- `GET /v1/projects/{projectId}/approval-requests[?status=…]`：项目 owner 可见全部；
+  其他项目成员只看到自己发起的；非成员 404 `project_not_found`（不泄露存在性）。
+- `GET /v1/projects/{projectId}/approval-requests/{approvalId}`：仅 owner 或
+  requester 可见（其他成员 403 `forbidden_role`）；不存在 / 跨项目 404
+  `approval_not_found`。
+- `POST /v1/projects/{projectId}/approval-requests/{approvalId}/decision`：
+  body `{decision: "approve" | "reject", reason?}`。
+
+### 9.2 发起（202，零业务副作用）
+
+- owner-tier 动作：`project:delete`（`DELETE /v1/projects/{projectId}`）与
+  `issue:delete`（`POST /v1/projects/{projectId}/issues/batch-delete`）。
+- owner 直接走原路径（200）；角色低于 maintainer 仍 403 `forbidden_role`；
+  maintainer+ 发起时只写一行 `status=pending` 的审批请求，返回 202，**不产生任何
+  业务变更 / 领域事件**。参数校验（缺 reason、未知字段、`all` 与 `issue_ids` 冲突等）
+  在发起前完成。
+- 项目没有 active human owner 时返回 403 `approval_decider_unavailable`，不创建
+  请求，也不降级为 agent / requester 自批。
+
+### 9.3 决定（仅 active human 项目 owner）
+
+- 非项目成员 ⇒ 404 `project_not_found`；requester 自批 ⇒ 403 `self_approval`；
+  agent 身份或非 owner 成员 ⇒ 403 `forbidden_role`；无 active human owner ⇒
+  403 `approval_decider_unavailable`。
+- approve：在单个 `BEGIN IMMEDIATE` 事务里用
+  `UPDATE … WHERE id = ? AND status = 'pending'` 条件更新 + `SAVEPOINT approval_exec`
+  执行原动作。原动作成功则审批行落 `approved`（`result` 存响应投影）；执行失败则
+  `ROLLBACK TO SAVEPOINT` 丢弃全部业务写入，审批行落 `failed` +
+  `context.execution_error`，返回 409 `approval_execution_failed`。
+- reject：仅落 `rejected`（含 `decision_reason`），不执行原动作。
+- 已完成决定的回放：相同 decision ⇒ 幂等 200（不重复执行）；冲突 decision ⇒
+  409 `approval_already_decided`；过期 ⇒ 409 `approval_expired`（状态落
+  `expired`）。TTL 默认 3600 秒（`APPROVAL_TTL_SECONDS`），按服务端时间惰性投影。
+- 并发决定由写锁串行化，只会有一次真实执行。
+- 审计：`decided_by` / `decided_by_name` / `resolved_at`；批准后原动作的领域事件
+  payload 追加 `requested_by` / `approved_by` / `approval_id`。凭据本身不写入审批
+  记录、响应或事件。
+
+### 9.4 验证
+
+```bash
+PYTHONPATH=$PWD/src python -m pytest tests/test_api_owner_action_approvals.py -q
+```
+
+测试覆盖：202 无副作用（项目 Issue 原样、无事件、审批行字段与快照）、owner 原路径
+直通、developer 403 / 非成员 404、参数校验先于审批；list/detail 可见性与 status
+过滤；approve 恰好一次 + 幂等 + 冲突 409、reject 不执行 + 幂等、project:delete
+与 issue:delete 两条链路；非成员 / developer / agent owner / requester 自批 /
+无 active human owner（发起与决定两侧）；过期不可决定；并发 approve 只执行一次；
+执行失败（项目非空、expected_count 失配）无半截业务变更且记 `failed`；审计字段与
+无凭据泄露。
+
+---
+
+## 十、快照边界（导出 / 导入）
 
 归属是**活事实**，不是可搬运的属性。任何把 `agent_ownership` 导出去的东西
 （备份快照、集群迁移清单、外部系统的 agent 名册、缓存里的「我的智能体」列表）
@@ -523,7 +585,7 @@ shepherd ownership migrate-member-aliases --apply --by <human_uid>
 
 ---
 
-## 十、验证方式
+## 十一、验证方式
 
 ```bash
 PYTHONPATH=$PWD/src python -m pytest tests/test_identity_ownership.py tests/test_identity_store.py -q

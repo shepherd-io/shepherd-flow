@@ -2385,6 +2385,7 @@ def batch_delete_issues(
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
+    approval_meta: dict[str, Any] | None = None,
 ) -> CommandResult:
     """批量删除项目内 Issue（``POST /v1/projects/{projectId}/issues/batch-delete``）。
 
@@ -2462,7 +2463,8 @@ def batch_delete_issues(
         "reason": reason_s,
     }
     try:
-        flow_db.ensure_schema(path)
+        if conn is None:
+            flow_db.ensure_schema(path)
         with _transaction(conn, path=path) as work:
             broken = _precondition(work, "batch_delete_issues")
             if broken is not None:
@@ -2566,6 +2568,18 @@ def batch_delete_issues(
                     )
 
             remaining = _issue_active_count(work, project_s)
+            event_payload = {
+                "issue_ids": selected,
+                "deleted_count": len(selected),
+                "skipped": skipped,
+                "all_issues": all_flag,
+                "expected_count": expected_count,
+                "remaining_count": remaining,
+                "purged": not gated,
+                "reason": reason_s,
+            }
+            if approval_meta:
+                event_payload.update(approval_meta)
             _emit(
                 work,
                 "issue.batch_deleted",
@@ -2573,16 +2587,7 @@ def batch_delete_issues(
                 project_s,
                 subject=subject,
                 project_id=project_s,
-                payload={
-                    "issue_ids": selected,
-                    "deleted_count": len(selected),
-                    "skipped": skipped,
-                    "all_issues": all_flag,
-                    "expected_count": expected_count,
-                    "remaining_count": remaining,
-                    "purged": not gated,
-                    "reason": reason_s,
-                },
+                payload=event_payload,
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 now_ms=now,
@@ -2615,6 +2620,7 @@ def delete_project(
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
+    approval_meta: dict[str, Any] | None = None,
 ) -> CommandResult:
     """删除项目（``DELETE /v1/projects/{projectId}``，owner）。
 
@@ -2639,7 +2645,8 @@ def delete_project(
     now = _now(now_ms)
     body = {"project_id": project_s, "reason": reason_s}
     try:
-        flow_db.ensure_schema(path)
+        if conn is None:
+            flow_db.ensure_schema(path)
         with _transaction(conn, path=path) as work:
             broken = _precondition(work, "delete_project")
             if broken is not None:
@@ -2715,6 +2722,16 @@ def delete_project(
                     work.execute(f"DELETE FROM {table} WHERE project_id = ?", (project_s,))
             work.execute("DELETE FROM projects WHERE id = ?", (project_s,))
 
+            delete_payload = {
+                "name": str(row["name"] or ""),
+                "project_key": str(row["project_key"] or ""),
+                "deleted_issue_count": total_issues,
+                "deleted_version_count": version_count,
+                "deleted_member_count": member_count,
+                "reason": reason_s,
+            }
+            if approval_meta:
+                delete_payload.update(approval_meta)
             _emit(
                 work,
                 "project.deleted",
@@ -2722,14 +2739,7 @@ def delete_project(
                 project_s,
                 subject=subject,
                 project_id=project_s,
-                payload={
-                    "name": str(row["name"] or ""),
-                    "project_key": str(row["project_key"] or ""),
-                    "deleted_issue_count": total_issues,
-                    "deleted_version_count": version_count,
-                    "deleted_member_count": member_count,
-                    "reason": reason_s,
-                },
+                payload=delete_payload,
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 now_ms=now,

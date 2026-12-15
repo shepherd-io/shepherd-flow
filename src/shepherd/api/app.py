@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, urlsplit
 from shepherd import identity_ownership as ownership
 from shepherd.api import audit as audit_sink
 from shepherd.api import auth, db as db_access, errors, reads, status_semantics
+from shepherd.approval import project_actions as approval_actions
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import commands as flow_commands
 from shepherd.flow import lifecycle_actions as flow_lifecycle
@@ -179,6 +180,18 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # #28 P2b · owner 反查：某个人名下的绑定清单。可见性只有一个人 —— 路径 uid
     # 必须与凭据 uid 逐字相等；读别人的名册不做（那不是「可见性问题」，是越权）。
     RouteSpec("GET", "/v1/owners/{ownerUid}/agents", "owner_agents"),
+    # #110b · owner-tier 项目动作审批请求（项目作用域）：owner 可见全部，
+    # 其他项目成员只可见自己发起的；详情 owner 或 requester 可见。
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/approval-requests",
+        "project_approval_requests",
+    ),
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/approval-requests/{approvalId}",
+        "project_approval_request_detail",
+    ),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -251,6 +264,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "POST",
         "/v1/projects/{projectId}/issues/batch-delete",
         "batch_delete_issues",
+        body_required=True,
+    ),
+    # #110b · owner-tier 项目动作审批请求：仅 active human 项目 owner 可决定
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/approval-requests/{approvalId}/decision",
+        "decide_project_action_approval",
         body_required=True,
     ),
     # 项目版本（target version）：项目级实体 + Issue 目标关系
@@ -529,6 +549,17 @@ class ApiApp:
                 # （人类主体本来就不在归属级里）。
                 who = self._authenticate(conn, headers)
                 return self._owner_agents_view(who, params.get("ownerUid", ""), query)
+            if spec.handler in ("project_approval_requests", "project_approval_request_detail"):
+                who = self._authenticate(conn, headers)
+                return self._approval_requests_view(
+                    conn,
+                    who,
+                    spec.handler,
+                    params,
+                    query,
+                    path=path,
+                    request_id=request_id,
+                )
             if spec.handler in ("project_versions", "project_version_detail"):
                 self._authenticate_project(
                     conn,
@@ -967,6 +998,9 @@ class ApiApp:
             ownership_handler = _OWNERSHIP_WRITE_HANDLERS.get(request.operation)
             if ownership_handler is not None:
                 return ownership_handler(self, request, who)
+            approval_handler = _APPROVAL_WRITE_HANDLERS.get(request.operation)
+            if approval_handler is not None:
+                return approval_handler(self, request, who)
             # 批次 A 的占位：路由在、动作未落地（501，不是 404）
             raise errors.not_implemented(request.route, operation=request.operation)
         return handler(self, request, _credential_of(who))
@@ -2108,6 +2142,261 @@ class ApiApp:
             },
         )
 
+    # ── #110b · owner-tier 项目动作审批请求 ──────────────────────────────
+
+    def _approval_requests_view(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        handler: str,
+        params: dict[str, str],
+        query: dict[str, list[str]],
+        *,
+        path: str,
+        request_id: str,
+    ) -> Response:
+        """``GET /v1/projects/{projectId}/approval-requests[/{approvalId}]``。
+
+        可见性：非成员 ⇒ 404（``_ensure_project_visible``，记拒绝审计）；owner 看
+        全部请求；其他项目成员只看到自己发起的请求；详情仅 owner 或 requester 可见。
+        """
+        project_id = params.get("projectId", "")
+        self._ensure_project_visible(conn, project_id, who, path, request_id)
+        role = reads.role_in_project(conn, who.uid, project_id)
+        if handler == "project_approval_request_detail":
+            _reject_unknown(query, ())
+            view = approval_actions.get_request(
+                conn,
+                project_id=project_id,
+                approval_id=params.get("approvalId", ""),
+                now_ms=self._now(),
+            )
+            if view is None:
+                raise errors.ApiError(
+                    code=errors.CODE_APPROVAL_NOT_FOUND,
+                    http_status=404,
+                    details={"reason": "approval_not_found"},
+                )
+            if role != "owner" and who.uid != str(view.get("requester") or ""):
+                raise errors.forbidden_role(
+                    level="project_authorized", project_id=project_id
+                )
+            return _json(200, view)
+        _reject_unknown(query, ("status",))
+        status_filter = _single(query, "status")
+        if status_filter and status_filter not in approval_actions.VALID_STATUSES:
+            raise errors.invalid_argument("invalid_status", param="status")
+        items = approval_actions.list_requests(
+            conn,
+            project_id=project_id,
+            viewer_uid=who.uid,
+            is_owner=(role == "owner"),
+            status=status_filter,
+            now_ms=self._now(),
+        )
+        return _json(200, {"items": items})
+
+    def _maybe_owner_action_approval(
+        self,
+        request: WriteRequest,
+        credential: flow_subjects.Credential,
+        result: flow_commands.CommandResult,
+        *,
+        action: str,
+        project_id: str,
+        payload: dict[str, Any],
+    ) -> Response | None:
+        """owner-tier 写接口上的审批发起拦截（#110b）。
+
+        - 只有「成员但角色不足」的 ``forbidden_role`` 才考虑 202；非成员 / 项目不存在
+          仍走原 404 路径（response body 不泄露存在性）。
+        - 角色 < maintainer ⇒ 原 403 ``forbidden_role``；owner ⇒ 原路径成功。
+        - 调用者是 maintainer（或更高）但低于该 owner 动作时：不产生业务变更，
+          创建 pending 审批请求，返回 202；若项目没有 active human owner，返回稳定
+          错误 ``approval_decider_unavailable``。
+        """
+        del request  # 拒绝审计已在 command 路径发生；这里不重复记账
+        if result.ok or str(result.code or "") != errors.CODE_FORBIDDEN_ROLE:
+            return None
+        if not approval_actions.requires_owner_approval(action):
+            return None
+        uid = credential.normalized_uid
+        conn, _readonly = db_access.connect_readonly(self.config.resolved_db_path())
+        if conn is None:
+            raise errors.internal_error("flow_db_unavailable")
+        try:
+            role = approval_actions.requester_status(
+                conn, project_id=project_id, uid=uid
+            )
+            if not role:
+                return None
+            if not approval_actions.has_active_human_owner(conn, project_id):
+                raise errors.ApiError(
+                    code=errors.CODE_APPROVAL_DECIDER_UNAVAILABLE,
+                    http_status=403,
+                    details={
+                        "reason": "no_active_human_owner",
+                        "project_id": project_id,
+                    },
+                )
+            target, diff = approval_actions.build_snapshot(
+                conn, action=action, project_id=project_id, payload=payload
+            )
+            requester_name = approval_actions.account_name(conn, uid)
+        finally:
+            db_access.close_quietly(conn)
+        view = approval_actions.create_request(
+            db_path=str(self.config.resolved_db_path() or ""),
+            project_id=project_id,
+            action=action,
+            requester_uid=uid,
+            requester_name=requester_name,
+            payload=payload,
+            target=target,
+            diff=diff,
+            now_ms=self._now(),
+        )
+        return _json(202, view)
+
+    def _decide_project_action_approval(
+        self, request: WriteRequest, who: auth.Authenticated
+    ) -> Response:
+        """``POST /v1/projects/{projectId}/approval-requests/{approvalId}/decision``。
+
+        判定顺序：非项目成员 ⇒ 404；审批不存在 ⇒ 404；requester 自批 ⇒ 403
+        ``self_approval``；无 active human owner ⇒ 403 ``approval_decider_unavailable``；
+        非 human owner ⇒ 403 ``forbidden_role``；批准执行原动作恰好一次 / 拒绝不执行。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"decision", "reason"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        decision = body.get("decision")
+        if decision not in approval_actions.VALID_DECISIONS:
+            raise errors.invalid_argument("decision_invalid", field="decision")
+        reason = body.get("reason", "")
+        if reason is None:
+            reason = ""
+        if not isinstance(reason, str):
+            raise errors.invalid_argument("reason_not_string", field="reason")
+        project_id = request.path_params.get("projectId", "")
+        approval_id = request.path_params.get("approvalId", "")
+        now = self._now()
+        conn, _readonly = db_access.connect_readonly(self.config.resolved_db_path())
+        if conn is None:
+            raise errors.internal_error("flow_db_unavailable")
+        try:
+            role = reads.role_in_project(conn, who.uid, project_id)
+            view = approval_actions.get_request(
+                conn, project_id=project_id, approval_id=approval_id, now_ms=now
+            )
+            if not role:
+                # 非当前成员：仅允许审批的参与方（requester / 已决定人）回放同一
+                # 决策——典型是 project:delete 批准后项目成员关系随项目一起消失，
+                # 重复 approve 仍须幂等 200（而不是 404）。其他主体一律 404，
+                # 不泄露审批 / 项目是否存在。
+                replay_ok = view is not None and who.uid in {
+                    str(view.get("decided_by") or ""),
+                    str(view.get("requester") or ""),
+                }
+                if not replay_ok:
+                    error = errors.project_hidden(
+                        "forbidden_project",
+                        level="project_authorized",
+                        project_id=project_id,
+                    )
+                    _record_write_denial(
+                        error,
+                        request,
+                        actor_uid=who.uid,
+                        audit_path=self.config.resolved_audit_path(),
+                    )
+                    raise error
+            if view is None:
+                raise errors.ApiError(
+                    code=errors.CODE_APPROVAL_NOT_FOUND,
+                    http_status=404,
+                    details={"reason": "approval_not_found"},
+                )
+            check: dict[str, Any] | None
+            if not role:
+                if str(view.get("requester") or "") == who.uid:
+                    check = {"verdict": "self_approval", "reason": "self_approval"}
+                else:
+                    # 已决定人的回放：成员关系可能已随项目删除消失；只允许
+                    # 对既有终态做幂等/冲突判定（decide_request 内部会拦 pending）。
+                    check = None
+            else:
+                check = approval_actions.decider_check(
+                    conn,
+                    project_id=project_id,
+                    actor_uid=who.uid,
+                    requester_uid=str(view.get("requester") or ""),
+                )
+        finally:
+            db_access.close_quietly(conn)
+        verdict = str((check or {}).get("verdict") or "")
+        if check is None:
+            # 破坏性项目动作批准后成员关系消失，已决定人回放：交给 decide_request
+            # 对终态做幂等/冲突判定。
+            verdict = "replay"
+        if verdict == "self_approval":
+            raise errors.ApiError(
+                code=errors.CODE_SELF_APPROVAL,
+                http_status=403,
+                details={"reason": "self_approval", "approval_id": approval_id},
+            )
+        if verdict == "approval_decider_unavailable":
+            raise errors.ApiError(
+                code=errors.CODE_APPROVAL_DECIDER_UNAVAILABLE,
+                http_status=403,
+                details={
+                    "reason": str(check.get("reason") or "no_active_human_owner"),
+                    "approval_id": approval_id,
+                },
+            )
+        if verdict == "forbidden_role":
+            error = errors.forbidden_role(
+                "forbidden_role",
+                level="project_authorized",
+                project_id=project_id,
+                details={
+                    "reason": str(check.get("reason") or "not_project_owner"),
+                    "failed_level": "project_authorized",
+                },
+            )
+            _record_write_denial(
+                error,
+                request,
+                actor_uid=who.uid,
+                audit_path=self.config.resolved_audit_path(),
+            )
+            raise error
+        if verdict not in ("ok", "replay"):
+            raise errors.internal_error(f"unexpected_decider_verdict:{verdict or 'empty'}")
+        actor_name = str((check or {}).get("name") or who.uid)
+        credential = _credential_of(who)
+        try:
+            result_view = approval_actions.decide_request(
+                credential,
+                db_path=str(self.config.resolved_db_path() or ""),
+                project_id=project_id,
+                approval_id=approval_id,
+                decision=str(decision),
+                reason=reason,
+                actor_uid=who.uid,
+                actor_name=actor_name,
+                request_id=request.request_id,
+                now_ms=now,
+            )
+        except approval_actions.ApprovalError as exc:
+            raise errors.ApiError(
+                code=exc.code,
+                http_status=exc.http_status,
+                details=dict(exc.details),
+            ) from exc
+        return _json(200, result_view)
+
     # ── 写操作（删除项目）──────────────────────────────────────────────
 
     def _delete_project(
@@ -2122,14 +2411,26 @@ class ApiApp:
         extra = sorted(set(body) - {"reason"})
         if extra:
             raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        reason_text = _require_text(body, "reason")
         result = flow_commands.delete_project(
             credential,
             project_id=request.path_params.get("projectId", ""),
-            reason=_require_text(body, "reason"),
+            reason=reason_text,
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
+        if not result.ok:
+            approval_response = self._maybe_owner_action_approval(
+                request,
+                credential,
+                result,
+                action="project:delete",
+                project_id=request.path_params.get("projectId", ""),
+                payload={"reason": reason_text},
+            )
+            if approval_response is not None:
+                return approval_response
         return self._command_result(
             request,
             credential,
@@ -2169,17 +2470,36 @@ class ApiApp:
             if not isinstance(item, str):
                 raise errors.invalid_argument("issue_ids_not_string", field="issue_ids")
             issue_ids.append(item)
+        all_issues = _optional_bool(body, "all")
+        expected_count = _optional_int(body, "expected_count")
+        reason_text = _require_text(body, "reason")
         result = flow_commands.batch_delete_issues(
             credential,
             project_id=request.path_params.get("projectId", ""),
             issue_ids=issue_ids,
-            all_issues=_optional_bool(body, "all"),
-            expected_count=_optional_int(body, "expected_count"),
-            reason=_require_text(body, "reason"),
+            all_issues=all_issues,
+            expected_count=expected_count,
+            reason=reason_text,
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
+        if not result.ok:
+            approval_response = self._maybe_owner_action_approval(
+                request,
+                credential,
+                result,
+                action="issue:delete",
+                project_id=request.path_params.get("projectId", ""),
+                payload={
+                    "issue_ids": issue_ids,
+                    "all": bool(all_issues),
+                    "expected_count": expected_count,
+                    "reason": reason_text,
+                },
+            )
+            if approval_response is not None:
+                return approval_response
         return self._command_result(
             request,
             credential,
@@ -3449,6 +3769,12 @@ _OWNERSHIP_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "revoke_ownership": ApiApp._revoke_ownership,
     # #51 P5b · owner 自管授权（``PUT /v1/agents/{agentUid}/ownership/grants``）
     "set_ownership_grants": ApiApp._set_ownership_grants,
+}
+
+#: #110b · owner-tier 项目动作审批的决策端点（写侧直接拿 ``Authenticated``，
+#: 需要 ``who.kind`` / 账户事实判定「是否 active human owner」，不经过命令服务）。
+_APPROVAL_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
+    "decide_project_action_approval": ApiApp._decide_project_action_approval,
 }
 
 
