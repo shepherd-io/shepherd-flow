@@ -163,6 +163,19 @@ CODE_IDENTITY_NOT_HUMAN = "identity_not_human"
 CODE_AMBIGUOUS_BINDING = "ambiguous_binding"
 CODE_IDENTITY_BINDING_DANGLING = "identity_binding_dangling"
 CODE_IDENTITY_LEDGER_UNAVAILABLE = "identity_ledger_unavailable"
+#: #93a · 智能体自助注册（``POST /v1/agent-enrollments``）的拒绝码。
+#: - ``enrollment_not_configured``（503）：未配置 ``SHEPHERD_AGENT_ENROLLMENT_SECRETS``（fail closed）
+#: - ``invalid_assertion``（400）：断言形状 / claims / TTL 不合格（``details.reason`` 区分）
+#: - ``assertion_replayed``（409）：同一 jti 在有效窗口内重复使用
+#: - ``enrollment_mapping_revoked``（403）：既有映射已撤销（不复活、不改绑）
+#: - ``enrollment_not_agent``（403）：既有映射指向的不是 agent 身份
+#: - ``enrollment_handle_conflict``（409）：断言里的 handle 已被其他身份占用
+CODE_ENROLLMENT_NOT_CONFIGURED = "enrollment_not_configured"
+CODE_INVALID_ASSERTION = "invalid_assertion"
+CODE_ASSERTION_REPLAYED = "assertion_replayed"
+CODE_ENROLLMENT_MAPPING_REVOKED = "enrollment_mapping_revoked"
+CODE_ENROLLMENT_NOT_AGENT = "enrollment_not_agent"
+CODE_ENROLLMENT_HANDLE_CONFLICT = "enrollment_handle_conflict"
 #: #28 P1b · 归属运行时 gate 的五个码（真源 ``shepherd.identity_ownership``，
 #: ``flow/subjects`` 直接引用）。**全部 403**：调用方已经通过认证、知道自己是谁 ——
 #: 拒的是「你归谁 / 这个归属还成不成立 / 你的凭据是不是当前那一版」，
@@ -337,6 +350,13 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_AMBIGUOUS_BINDING,
         CODE_IDENTITY_BINDING_DANGLING,
         CODE_IDENTITY_LEDGER_UNAVAILABLE,
+        # #93a · 智能体自助注册（issuer 断言 → 原子 identity/mapping + bootstrap）
+        CODE_ENROLLMENT_NOT_CONFIGURED,
+        CODE_INVALID_ASSERTION,
+        CODE_ASSERTION_REPLAYED,
+        CODE_ENROLLMENT_MAPPING_REVOKED,
+        CODE_ENROLLMENT_NOT_AGENT,
+        CODE_ENROLLMENT_HANDLE_CONFLICT,
         # #28 P1b · 归属运行时 gate（403 一档）
         *OWNERSHIP_CODES,
         CODE_PERMISSION_DENIED,
@@ -457,6 +477,13 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_AMBIGUOUS_BINDING: "this external identity is claimed by more than one uid",
     CODE_IDENTITY_BINDING_DANGLING: "a binding points at an unknown uid",
     CODE_IDENTITY_LEDGER_UNAVAILABLE: "identity ledger is unreadable",
+    # #93a · 智能体自助注册
+    CODE_ENROLLMENT_NOT_CONFIGURED: "agent enrollment is not configured on this server",
+    CODE_INVALID_ASSERTION: "issuer assertion is malformed or its claims are invalid",
+    CODE_ASSERTION_REPLAYED: "issuer assertion was already used",
+    CODE_ENROLLMENT_MAPPING_REVOKED: "this enrollment mapping was revoked; do not revive it",
+    CODE_ENROLLMENT_NOT_AGENT: "this enrollment mapping does not point at an agent identity",
+    CODE_ENROLLMENT_HANDLE_CONFLICT: "the requested handle is already taken",
     # #28 P1b · 归属运行时 gate
     CODE_AGENT_NOT_BOUND: "agent has no ownership binding; ask the owner to confirm one",
     CODE_BINDING_REVOKED: "agent ownership was revoked; re-confirm the binding",
@@ -910,6 +937,12 @@ __all__ = [
     "CODE_DELIVERY_NOT_FOUND",
     "CODE_DELIVERY_SUPERSEDED",
     "CODE_DEPENDENCY_UNMET",
+    "CODE_ENROLLMENT_HANDLE_CONFLICT",
+    "CODE_ENROLLMENT_MAPPING_REVOKED",
+    "CODE_ENROLLMENT_NOT_AGENT",
+    "CODE_ENROLLMENT_NOT_CONFIGURED",
+    "CODE_ASSERTION_REPLAYED",
+    "CODE_INVALID_ASSERTION",
     "CODE_FORBIDDEN_PROJECT",
     "CODE_FORBIDDEN_ROLE",
     "CODE_FLOW_GATE_INVALID",

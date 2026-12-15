@@ -53,6 +53,11 @@ FORBIDDEN_PARAMS: tuple[str, ...] = (
     "project_ids",
 )
 
+#: 智能体注册请求体里**绝不接受**的身份自述字段（#93a：身份只从已验签断言取）。
+_ENROLLMENT_IDENTITY_FIELDS: frozenset[str] = frozenset(
+    {"uid", "kind", "owner_uid", "status", "grants", "handle", "display_name", "sub"}
+)
+
 _TEMPLATE_PARAM = re.compile(r"\{([^/}]+)\}")
 
 #: OpenAPI ``paths`` 下允许出现的方法键（用来从契约里枚举操作）。
@@ -116,6 +121,10 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     #: 门户换票：门户服务端持共享密钥，为主体换一把**短票据**（不建身份、不铸号）。
     #: 公开路由（不带业务凭据），但必须出示门户密钥；未配置密钥 ⇒ 503（fail closed）。
     RouteSpec("POST", "/v1/auth/exchange", "auth_exchange", body_required=True, public=True),
+    #: 智能体自助注册（#93a）：可信 issuer 携带 HS256 断言自助建身份 + 映射并取
+    #: bootstrap 凭据。与门户换票同形：公开路由（不走普通 bearer 鉴权），
+    #: 凭断言头与 ``SHEPHERD_AGENT_ENROLLMENT_SECRETS`` 验签；未配置 ⇒ 503。
+    RouteSpec("POST", "/v1/agent-enrollments", "agent_enrollment", public=True),
     RouteSpec("GET", "/v1/projects", "projects"),
     #: 外部身份只读解析（issuer/tenant/sub → uid）：门户在**没有 uid** 时问
     #: 「这个人开通了没有」。排在 ``/v1/identities/{uid}`` 之前 —— 后者是单段通配，
@@ -438,6 +447,8 @@ class ApiApp:
         if spec.public:
             if spec.handler == "auth_exchange":
                 return self._portal_exchange(headers, body, request_id)
+            if spec.handler == "agent_enrollment":
+                return self._agent_enrollment(headers, body, request_id)
             return self._ops(path, request_id)
 
         conn, _readonly = db_access.connect_readonly(self.config.resolved_db_path())
@@ -665,6 +676,114 @@ class ApiApp:
             "audience": self.config.resolved_audience(),
             "ttl_seconds": ttl,
             "expires_at_ms": self._now() + ttl * 1000,
+        })
+
+    def _agent_enrollment(
+        self,
+        headers: Mapping[str, str] | None,
+        body: bytes | None,
+        request_id: str,
+    ) -> Response:
+        """``POST /v1/agent-enrollments`` —— 可信 issuer 断言注册智能体（#93a）。
+
+        纪律：不走普通 bearer 鉴权（与门户换票同级公开路由，凭断言头证明）；
+        身份字段只从已验签断言取，请求体不接受任何字段；身份 + 映射在同一事务
+        原子创建/复用；返回一次性 bootstrap 凭据（明文只在响应里出现一次）。
+        """
+        from shepherd import agent_enrollment as enrollment
+        from shepherd import identity_lookup
+        from shepherd.flow import credentials as credential_store
+        from shepherd.identity_store import EnrollmentRejected, IdentityStore, get_identity_db_path
+
+        if not enrollment.enrollment_configured():
+            raise errors.ApiError(
+                code=errors.CODE_ENROLLMENT_NOT_CONFIGURED,
+                http_status=503,
+                details={"reason": "enrollment_not_configured"},
+            )
+
+        raw_body = body or b""
+        if raw_body:
+            if not _is_json_content_type(_header(headers, "content-type")):
+                raise errors.unsupported_media_type("content_type")
+            payload = _require_json_object(raw_body)
+            if payload:
+                field_name = sorted(payload)[0]
+                if field_name in FORBIDDEN_PARAMS or field_name in _ENROLLMENT_IDENTITY_FIELDS:
+                    raise errors.invalid_argument("client_supplied_identity", field=field_name)
+                raise errors.invalid_argument("unknown_body_field", field=field_name)
+
+        assertion_token = _header(headers, enrollment.ASSERTION_HEADER)
+        if not assertion_token:
+            raise errors.unauthorized("assertion_missing")
+
+        try:
+            assertion = enrollment.verify_assertion(assertion_token, now_ms=self._now())
+        except enrollment.EnrollmentNotConfigured as exc:
+            raise errors.ApiError(
+                code=errors.CODE_ENROLLMENT_NOT_CONFIGURED,
+                http_status=503,
+                details={"reason": "enrollment_not_configured"},
+            ) from exc
+        except enrollment.InvalidAssertion as exc:
+            raise errors.ApiError(
+                code=errors.CODE_INVALID_ASSERTION,
+                http_status=400,
+                details={"reason": exc.reason, **exc.details},
+            ) from exc
+        except enrollment.AssertionUnauthorized as exc:
+            raise errors.unauthorized(exc.reason) from exc
+        except enrollment.AssertionReplayed as exc:
+            raise errors.ApiError(
+                code=errors.CODE_ASSERTION_REPLAYED,
+                http_status=409,
+                details={"reason": "assertion_replayed"},
+            ) from exc
+        except identity_lookup.UnknownIssuer as exc:
+            raise errors.identity_lookup_error(errors.CODE_UNKNOWN_ISSUER, status=403) from exc
+        except identity_lookup.TenantNotAllowed as exc:
+            raise errors.identity_lookup_error(
+                errors.CODE_TENANT_NOT_ALLOWED, status=403
+            ) from exc
+
+        store = IdentityStore(get_identity_db_path())
+        try:
+            result = store.enroll_external_agent(
+                issuer=assertion.issuer,
+                tenant=assertion.tenant,
+                sub=assertion.sub,
+                handle=assertion.handle or None,
+                display_name=assertion.display_name,
+                framework=assertion.issuer,
+            )
+        except EnrollmentRejected as exc:
+            raise _enrollment_rejected(exc) from exc
+        except identity_lookup.InvalidExternalKey as exc:
+            raise errors.invalid_argument(f"{exc.field}_{exc.reason}", param=exc.field) from exc
+        finally:
+            store.close()
+
+        conn = credential_store.connect_for_write()
+        if conn is None:
+            raise errors.internal_error("flow_db_unavailable")
+        try:
+            token, expires_at_ms = credential_store.mint_enrollment_key(
+                conn, result.identity.uid, now_ms=self._now()
+            )
+            conn.commit()
+        finally:
+            guard.close_quietly(conn)
+
+        ident = result.identity
+        return _json(200, {
+            "uid": ident.uid,
+            "kind": ident.kind,
+            "status": ident.status,
+            "enrollment": {
+                "token": token,
+                "aud": credential_store.AUDIENCE_OWNERSHIP_BOOTSTRAP,
+                "expires_at_ms": expires_at_ms,
+            },
         })
 
     def _write_operation(
@@ -2273,6 +2392,25 @@ def _require_json_object(body: bytes) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise errors.invalid_argument("json_body_not_object")
     return parsed
+
+
+def _enrollment_rejected(exc: Exception) -> errors.ApiError:
+    """``identity_store.EnrollmentRejected`` ⇒ API 信封（稳定 code，不搬运领域文案）。"""
+    code = str(getattr(exc, "code", "") or "")
+    mapping: dict[str, tuple[str, int]] = {
+        "mapping_revoked": (errors.CODE_ENROLLMENT_MAPPING_REVOKED, 403),
+        "not_agent": (errors.CODE_ENROLLMENT_NOT_AGENT, 403),
+        "disabled": (errors.CODE_IDENTITY_DISABLED, 403),
+        "handle_conflict": (errors.CODE_ENROLLMENT_HANDLE_CONFLICT, 409),
+        "binding_dangling": (errors.CODE_IDENTITY_BINDING_DANGLING, 409),
+    }
+    entry = mapping.get(code)
+    if entry is None:
+        return errors.internal_error(f"unmapped_enrollment_code:{code or 'empty'}")
+    envelope_code, status = entry
+    return errors.ApiError(
+        code=envelope_code, http_status=status, details={"reason": code}
+    )
 
 
 def _expected_revision(if_match: str) -> int | None:

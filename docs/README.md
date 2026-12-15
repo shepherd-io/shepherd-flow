@@ -62,6 +62,7 @@
 - [design/db-issue-refactor.md](design/db-issue-refactor.md) — Issue 数据模型三步整改（project 列 / 组件改名 / 表改名）
 - [design/glossary.md](design/glossary.md) — 术语唯一真源：Issue / type=story|bug / Task / Phase，旧名映射与禁用词
 - [design/access-and-membership.md](design/access-and-membership.md) — 接入补口：成员与首 owner 初始化、门户短票交换、身份只读查询、外部身份只读解析、交付提交即冻结
+- [design/agent-enrollment.md](design/agent-enrollment.md) — 智能体自助注册：可信 issuer 断言（HS256 compact JWT、TTL ≤120s、进程内 jti 防重放）→ 同一事务建身份+映射（幂等、不合并、不复活）→ 绑定前 bootstrap 凭据
 - [design/email-invitations.md](design/email-invitations.md) — 邮箱预置与首次登录认领：邀请表（pending → claimed）、CLI 导入/撤销/补偿、嵌入令牌的 email / email_verified claim、跨库 saga 与 reconcile
 - [design/agent-ownership.md](design/agent-ownership.md) — 智能体归属绑定（P0 + P1a/P1b/P1c + P2a/P2b/P3 + P5a 已实现；P4 门户与 P5b 授权管理入口不在内核交付范围，集成方基于 API 自建）：`agent_ownership` / 请求 / 审计 / 授权四张表、request → confirm → revoke 状态机与 revision 版本线、17 项授权清单与「写隐含读」、领域层幂等与失败码、六级核验链的归属级与授权级（`X-Shepherd-Acting-As` + owner 天花板）、运维 CLI（含默认授权回填）、申请 / 查询 / 确认 / 拒绝 / 撤销 / owner 反查七个 HTTP 端点与「只给申请开 bootstrap 例外」的裁定、写路径的条件更新（`revision_conflict`）与快照导入边界
 - [design/mcp-access.md](design/mcp-access.md) — MCP 接入层：牧笛身份 → 内核 uid 映射、21 个工具、幂等与错误语义
@@ -115,6 +116,7 @@
 | [design/custom-fields.md](design/custom-fields.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/hooks.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/audit.py`、`src/shepherd/paths.py` |
 | [design/access-and-membership.md](design/access-and-membership.md) | `src/shepherd/flow/authz.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/identity_lookup.py` |
+| [design/agent-enrollment.md](design/agent-enrollment.md) | `src/shepherd/agent_enrollment.py`、`src/shepherd/identity_store.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py` |
 | [design/email-invitations.md](design/email-invitations.md) | `src/shepherd/identity_invitations.py`、`src/shepherd/identity_store.py`、`src/shepherd/uid_res.py`、`src/shepherd/cli.py`、`src/shepherd/plugins/platforms/web/embed.py` |
 | [design/agent-ownership.md](design/agent-ownership.md) | `src/shepherd/identity_ownership.py`、`src/shepherd/identity_store.py`、`src/shepherd/identity_migration.py` |
 | [design/mcp-access.md](design/mcp-access.md) | `src/shepherd/mcp/` |

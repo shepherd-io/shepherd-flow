@@ -59,6 +59,14 @@ API_KEY_PREFIX = "shepk_"
 
 #: 默认受众：内核只读接口。服务端用 ``SHEPHERD_API_AUDIENCE`` 覆盖，两侧必须逐字相等。
 AUDIENCE_KERNEL_API = "shepherd-kernel-api"
+#: 专用受众：归属绑定完成前的 bootstrap 凭据（#93a）。只允许 enrollment 路径铸造；
+#: 该受众只在归属申请 / exchange 等 bootstrap 例外路径被接受（见设计文档 §3.3）。
+AUDIENCE_OWNERSHIP_BOOTSTRAP = "shepherd-ownership-bootstrap"
+#: enrollment bootstrap 凭据的固定 label / TTL（秒，夹在 [60, 3600]）。
+ENROLLMENT_LABEL = "enrollment"
+ENROLLMENT_DEFAULT_TTL_SECONDS = 900
+ENROLLMENT_MIN_TTL_SECONDS = 60
+ENROLLMENT_MAX_TTL_SECONDS = 3600
 
 TABLE = "agent_keys"
 STATUS_ACTIVE = "active"
@@ -223,7 +231,33 @@ def mint_key(
 
     kind, _status = ownership.subject_facts(subject, conn=conn)
     resolved_owner, revision = _derive_owner(subject, kind, owner_uid)
+    token, _expires = _insert_key(
+        conn,
+        subject,
+        aud=audience,
+        label=label,
+        owner_uid=resolved_owner,
+        authz_epoch=authz_epoch,
+        revision=revision,
+        ttl_seconds=ttl_seconds,
+        now_ms=now_ms,
+    )
+    return token
 
+
+def _insert_key(
+    conn: sqlite3.Connection,
+    subject: str,
+    *,
+    aud: str,
+    label: str,
+    owner_uid: str,
+    authz_epoch: int,
+    revision: int,
+    ttl_seconds: int | None,
+    now_ms: int | None = None,
+) -> tuple[str, int | None]:
+    """写入一把凭据行，返回 ``(明文, expires_at_ms)``（**不 commit**，事务归调用方）。"""
     token = API_KEY_PREFIX + secrets.token_urlsafe(32)
     created = int(now_ms if now_ms is not None else time.time() * 1000)
     expires = None if ttl_seconds is None else created + int(ttl_seconds) * 1000
@@ -235,8 +269,8 @@ def mint_key(
             hash_api_key(token),
             subject,
             str(label or "").strip(),
-            resolved_owner,
-            audience,
+            owner_uid,
+            aud,
             STATUS_ACTIVE,
             int(authz_epoch or 0),
             created,
@@ -244,7 +278,44 @@ def mint_key(
             int(revision),
         ),
     )
-    return token
+    return token, expires
+
+
+def mint_enrollment_key(
+    conn: sqlite3.Connection,
+    uid: str,
+    *,
+    ttl_seconds: int | None = None,
+    now_ms: int | None = None,
+) -> tuple[str, int]:
+    """铸一把**绑定前 bootstrap 凭据**（#93a · 专用受众 ``shepherd-ownership-bootstrap``）。
+
+    🔴 只允许 enrollment 路径调用：它显式写 ``label='enrollment'`` /
+    ``owner_uid=''`` / ``authz_revision=0`` / ``authz_epoch=0``，**绕过**普通
+    :func:`mint_key` 的归属派生（未绑定 agent 在 ``mint_key`` 上仍抛
+    ``OwnershipRequired``，行为一字不改）。
+
+    有效期：``ttl_seconds`` 缺省 900，夹在 ``[60, 3600]`` 秒。
+    Returns: ``(明文, expires_at_ms)``；明文只出现这一次，不落库、不写日志。
+    """
+    subject = str(uid or "").strip()
+    if not subject:
+        raise ValueError("uid 不能为空（凭据必须指向一个主体）")
+    requested = ENROLLMENT_DEFAULT_TTL_SECONDS if ttl_seconds is None else int(ttl_seconds)
+    ttl = max(ENROLLMENT_MIN_TTL_SECONDS, min(requested, ENROLLMENT_MAX_TTL_SECONDS))
+    ensure_schema(conn)
+    token, expires = _insert_key(
+        conn,
+        subject,
+        aud=AUDIENCE_OWNERSHIP_BOOTSTRAP,
+        label=ENROLLMENT_LABEL,
+        owner_uid="",
+        authz_epoch=0,
+        revision=0,
+        ttl_seconds=ttl,
+        now_ms=now_ms,
+    )
+    return token, int(expires or 0)
 
 
 def revoke_key(
@@ -642,6 +713,11 @@ if __name__ == "__main__":  # pragma: no cover - CLI 直跑
 __all__ = [
     "API_KEY_PREFIX",
     "AUDIENCE_KERNEL_API",
+    "AUDIENCE_OWNERSHIP_BOOTSTRAP",
+    "ENROLLMENT_DEFAULT_TTL_SECONDS",
+    "ENROLLMENT_LABEL",
+    "ENROLLMENT_MAX_TTL_SECONDS",
+    "ENROLLMENT_MIN_TTL_SECONDS",
     "OWNER_COLUMN",
     "REVISION_COLUMN",
     "STATUS_ACTIVE",
@@ -654,6 +730,7 @@ __all__ = [
     "hash_api_key",
     "list_keys",
     "main",
+    "mint_enrollment_key",
     "mint_key",
     "owner_uid_for",
     "read_credential",
