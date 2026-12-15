@@ -542,6 +542,10 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "bool", reload="live", writable_by="agent",
         note="gateway/imprint_async.py::imprint_exit_b_enabled 每次经 load_feature_flag 读",
     ),
+    "memory.imprint.on_a2a": _S(
+        "bool", reload="live", writable_by="agent",
+        note="gateway/core.py::_finalize_profile_session 经 imprint_async.imprint_on_a2a_enabled 每次读（A2A 回合是否刻印，默认关）",
+    ),
     "memory.imprint.model": _S(
         "str", writable_by="agent", note="gateway/run_feishu.py 模块导入期读成 _imprint_settings"
     ),

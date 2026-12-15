@@ -58,6 +58,8 @@ logger = logging.getLogger(__name__)
 IMPRINT_CONFIG_SECTION = ("memory", "imprint")
 IMPRINT_ASYNC_FLAG = "memory.imprint.enabled"
 IMPRINT_EXIT_B_FLAG = "memory.imprint.skill_candidates"
+#: A2A（Flute 入站 / 对端是智能体）回合是否照常刻印（issue #108 · 默认 off）
+IMPRINT_ON_A2A_FLAG = "memory.imprint.on_a2a"
 
 
 def imprint_defaults() -> dict[str, Any]:
@@ -105,6 +107,7 @@ def imprint_config(config: dict | None = None) -> dict[str, Any]:
         "enabled": bool(pick("enabled")),
         "model": str(pick("model") or ""),
         "skill_candidates": bool(pick("skill_candidates")),
+        "on_a2a": bool(pick("on_a2a")),
         "min_sessions": int(pick("min_sessions")),
         "min_confidence": float(pick("min_confidence")),
         "max_candidates": int(pick("max_candidates")),
@@ -121,6 +124,11 @@ def imprint_async_enabled(agent: str = "") -> bool:
 def imprint_exit_b_enabled(agent: str = "") -> bool:
     """开关：刻印出口 B（技能候选）· Is imprint exit B on?（走统一入口）"""
     return _load_flag(IMPRINT_EXIT_B_FLAG, agent)
+
+
+def imprint_on_a2a_enabled(agent: str = "") -> bool:
+    """开关：A2A 回合照常刻印（默认关）· Does an A2A turn imprint?（走统一入口）"""
+    return _load_flag(IMPRINT_ON_A2A_FLAG, agent)
 
 
 def _load_flag(path: str, agent: str = "") -> bool:

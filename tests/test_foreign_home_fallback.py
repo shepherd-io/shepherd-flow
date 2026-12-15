@@ -880,10 +880,24 @@ async def test_a2a_turn_never_reroutes_to_home(
 
 
 async def test_a2a_pipeline_feedback_never_reaches_home(feishu_egress, capsys):
-    """A2A 回合的记忆闸门/审查回执同样零投递；会话行 platform 记 flute（④）。"""
+    """A2A 回合：刻印默认跳过（issue #108），审查回执零投递；会话行 platform 记 flute（④）。"""
     adapter, captured = feishu_egress
     core = _core(adapter)
-    core._memory_gate = _gate_stub()
+    extracted: list = []
+
+    gate = MagicMock()
+
+    async def _extract(**kw):
+        extracted.append(kw)
+        return SimpleNamespace(
+            stored=2,
+            duplicates=1,
+            filtered=0,
+            candidates=[SimpleNamespace(predicate="p", object="o")],
+        )
+
+    gate.extract = _extract
+    core._memory_gate = gate
     core._review_agent = _review_stub()
     _pipeline_stubs(core)
 
@@ -892,8 +906,12 @@ async def test_a2a_pipeline_feedback_never_reaches_home(feishu_egress, capsys):
 
     assert len(results) == 1
     assert captured == [], f"A2A 回执漏进人类 home channel：{captured}"
-    assert out.count("A2A turn — no home-channel reroute") == 2
-    assert "fallback" not in out and "skip" not in out
+    # issue #108：A2A 回合的刻印（出口 A）被闸门直接跳过 —— 根本没跑，不是跑了再拦回执
+    assert extracted == [], "A2A 回合不得跑记忆闸门"
+    assert "[imprint] skipped — A2A angle" in out
+    # 仍跑了的那一条（审查回执）走 A2A 闸门拦截 + 留痕
+    assert out.count("A2A turn — no home-channel reroute") == 1
+    assert "fallback" not in out and "belongs to platform" not in out
     # 会话行的 platform = 入站真实平台（flute），不是写死的 feishu
     assert core.session_manager.get_or_create.call_args.kwargs["platform"] == "flute"
 

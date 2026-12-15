@@ -376,7 +376,9 @@ async def test_gate_and_review_feedback_respect_channel_ownership(
         assert "skip memory-gate feedback delivery" not in out
     else:
         assert adapter.sends == [], f"牧笛通道 id 被送进了飞书适配器：{adapter.sends}"
-        assert "A2A turn — no home-channel reroute for memory-gate feedback" in out
+        # issue #108：A2A 回合刻印（出口 A）直接跳过 ⇒ 走不到 memory-gate 回执投递
+        assert "[imprint] skipped — A2A angle" in out
+        assert "memory-gate feedback" not in out
         assert "A2A turn — no home-channel reroute for review-agent feedback" in out
 
 
@@ -400,6 +402,9 @@ async def test_bridged_flute_receipts_never_touch_feishu_adapter(capsys):
 
     assert len(results) == 1
     assert adapter.sends == [], f"牧笛通道 id 被送进了飞书适配器：{adapter.sends}"
-    assert "A2A turn — no home-channel reroute for memory-gate feedback" in out
+    # issue #108：A2A 回合刻印（出口 A）直接跳过 ⇒ 没有 memory-gate 回执可投；
+    # 审查回执仍经 A2A 闸门拦截 + 留痕
+    assert "[imprint] skipped — A2A angle" in out
+    assert "memory-gate feedback" not in out
     assert "A2A turn — no home-channel reroute for review-agent feedback" in out
     assert BRIDGED_FLUTE_CHAT in out

@@ -50,11 +50,13 @@ from shepherd.gateway.imprint_async import (  # noqa: E402
     DEFAULT_TIMEOUT_SECONDS,
     IMPRINT_ASYNC_FLAG,
     IMPRINT_EXIT_B_FLAG,
+    IMPRINT_ON_A2A_FLAG,
     ImprintDispatcher,
     drain_imprint_jobs,
     imprint_async_enabled,
     imprint_config,
     imprint_defaults,
+    imprint_on_a2a_enabled,
     pending_imprint_jobs,
 )
 from shepherd.gateway.markdown_compat import MarkdownCompat  # noqa: E402
@@ -85,6 +87,7 @@ class TestConfigSingleSource:
             "enabled": IMPRINT_BLOCK["enabled"],
             "model": IMPRINT_BLOCK["model"],
             "skill_candidates": IMPRINT_BLOCK["skill_candidates"],
+            "on_a2a": IMPRINT_BLOCK["on_a2a"],
             "min_sessions": IMPRINT_BLOCK["min_sessions"],
             "min_confidence": IMPRINT_BLOCK["min_confidence"],
             "max_candidates": IMPRINT_BLOCK["max_candidates"],
@@ -96,11 +99,32 @@ class TestConfigSingleSource:
         """开关遵循「功能开关规范」：``<域>.<功能>.enabled`` + 走统一入口."""
         assert IMPRINT_ASYNC_FLAG == "memory.imprint.enabled"
         assert IMPRINT_EXIT_B_FLAG == "memory.imprint.skill_candidates"
+        assert IMPRINT_ON_A2A_FLAG == "memory.imprint.on_a2a"
         assert IMPRINT_BLOCK["enabled"] is True, "默认必须是布尔（读开关会校验类型）"
         assert IMPRINT_BLOCK["skill_candidates"] is True
+        assert IMPRINT_BLOCK["on_a2a"] is False, "A2A 回合默认不刻印（issue #108）"
         # 统一入口查得到，且与模块封装口径一致
         assert load_feature_flag(IMPRINT_ASYNC_FLAG) is True
         assert imprint_async_enabled() is True
+        assert load_feature_flag(IMPRINT_ON_A2A_FLAG) is False
+        assert imprint_on_a2a_enabled() is False
+
+    def test_on_a2a_switch_follows_config_layers(self, tmp_path, monkeypatch):
+        """``memory.imprint.on_a2a`` 缺省关；实例层可开；Profile 层可覆盖（灰度）."""
+        home = tmp_path / "home"
+        (home / "profiles" / "agent-a").mkdir(parents=True)
+        (home / "shared.yaml").write_text(
+            yaml.safe_dump({"memory": {"imprint": {"on_a2a": True}}}), encoding="utf-8"
+        )
+        monkeypatch.setenv("SHEPHERD_HOME", str(home))
+        assert imprint_on_a2a_enabled() is True
+        assert imprint_on_a2a_enabled("agent-a") is True
+
+        (home / "profiles" / "agent-a" / "profile.yaml").write_text(
+            yaml.safe_dump({"memory": {"imprint": {"on_a2a": False}}}),
+            encoding="utf-8",
+        )
+        assert imprint_on_a2a_enabled("agent-a") is False, "Profile 层覆盖应生效"
 
     def test_switch_follows_config_layers(self, tmp_path):
         """实例层改 ⇒ 立刻变了；Profile 层可覆盖（灰度）."""
@@ -795,6 +819,107 @@ class TestNoRegressionOnWiring:
         await core._run_processing_pipeline(_msg(), _user())
         body = "\n".join(c for _t, c, _m in adapter.sends)
         assert "💾 记住 1 条 · Stored 1" in body and "🔄 重复 1 · Duplicates 1" in body
+
+
+# ══════════════════════════════════════════════════════════════════════
+# issue #108 · A2A 回合默认不刻印（含出口 B）＋ 无 memory-gate 回执
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _flute_msg(content: str = "子 Agent 摘要：已完成第 3 步") -> InboundMessage:
+    """牧笛（Flute）入站 —— 对端是另一个智能体（A2A 角度）."""
+    return InboundMessage(
+        platform="flute",
+        message_id="flute-m1",
+        user_id="shepherd:peer",
+        chat_id="flute:dm:shepherd:peer:shepherd:agent-a",
+        chat_type="dm",
+        content=content,
+        raw_payload={"type": "chat"},
+    )
+
+
+def _agent_origin_msg() -> InboundMessage:
+    """origin 命中 A2A 角度（``flute:`` 前缀）但平台写着飞书 —— 仍按 A2A 处理."""
+    return InboundMessage(
+        platform="feishu",
+        message_id="m-origin",
+        user_id="u1",
+        chat_id=FEISHU_CHAT,
+        chat_type="direct",
+        content="peer request",
+        raw_payload={"type": "chat", "origin": "flute:shepherd:peer"},
+    )
+
+
+class TestA2AImprintGate:
+    """同一 profile 下：Flute A2A 回合 0 memories / 0 skill candidates / 无反馈."""
+
+    async def test_flute_a2a_turn_writes_nothing_and_emits_no_feedback(self, capsys):
+        adapter = _SpyFeishuAdapter()
+        gate = _gate_stub(stored=2, duplicates=0)
+        exit_b = _ExitBSpy()
+        core = _core(adapter, memory_gate=gate, skill_candidates=exit_b)
+        _pipeline_stubs(core)
+
+        results = await core._run_processing_pipeline(_flute_msg(), _user())
+
+        assert len(results) == 1, "会话本身照常完成"
+        assert gate.calls == [], "A2A 回合不得跑记忆闸门（出口 A）"
+        assert exit_b.calls == 0, "A2A 回合不得产技能候选（出口 B）"
+        assert not any("记住" in c for _t, c, _m in adapter.sends), "A2A 回合不得发 memory-gate 回执"
+        assert "[imprint] skipped — A2A angle" in capsys.readouterr().out
+
+    async def test_agent_origin_turn_is_gated_too(self, capsys):
+        """``_inbound_is_a2a`` 的另一支：origin 命中 agent 角度（非 flute chat）."""
+        adapter = _SpyFeishuAdapter()
+        gate = _gate_stub(stored=1, duplicates=0)
+        exit_b = _ExitBSpy()
+        core = _core(adapter, memory_gate=gate, skill_candidates=exit_b)
+        _pipeline_stubs(core)
+
+        await core._run_processing_pipeline(_agent_origin_msg(), _user())
+
+        assert gate.calls == []
+        assert exit_b.calls == 0
+        assert not any("记住" in c for _t, c, _m in adapter.sends)
+        assert "[imprint] skipped — A2A angle" in capsys.readouterr().out
+
+    async def test_human_feishu_turn_is_unchanged(self, capsys):
+        """对偶：飞书人类回合照旧刻印（出口 A + 出口 B + 回执）—— 闸门不误伤."""
+        adapter = _SpyFeishuAdapter()
+        gate = _gate_stub(stored=2, duplicates=1)
+        exit_b = _ExitBSpy()
+        core = _core(adapter, memory_gate=gate, skill_candidates=exit_b)
+        _pipeline_stubs(core)
+
+        await core._run_processing_pipeline(_msg(), _user())
+
+        assert gate.calls, "人类回合的出口 A 必须照跑"
+        assert exit_b.calls == 1, "人类回合的出口 B 必须照跑"
+        body = "\n".join(c for _t, c, _m in adapter.sends)
+        assert "💾 记住 2 条 · Stored 2" in body
+        assert "[imprint] skipped" not in capsys.readouterr().out
+
+    async def test_on_a2a_on_restores_old_behaviour(self, tmp_path, monkeypatch):
+        """``memory.imprint.on_a2a: true`` ⇒ A2A 回合恢复刻印（开关有效）."""
+        home = tmp_path / "home"
+        (home / "profiles" / "agent-a").mkdir(parents=True)
+        (home / "shared.yaml").write_text(
+            yaml.safe_dump({"memory": {"imprint": {"on_a2a": True}}}), encoding="utf-8"
+        )
+        monkeypatch.setenv("SHEPHERD_HOME", str(home))
+
+        adapter = _SpyFeishuAdapter()
+        gate = _gate_stub(stored=2, duplicates=0)
+        exit_b = _ExitBSpy()
+        core = _core(adapter, memory_gate=gate, skill_candidates=exit_b)
+        _pipeline_stubs(core)
+
+        await core._run_processing_pipeline(_flute_msg(), _user())
+
+        assert gate.calls, "on_a2a=on ⇒ 出口 A 照跑（旧行为恢复）"
+        assert exit_b.calls == 1, "on_a2a=on ⇒ 出口 B 照跑（旧行为恢复）"
 
 
 # ══════════════════════════════════════════════════════════════════════
