@@ -45,6 +45,7 @@ from typing import Any, Self
 
 from .config import (
     DEFAULT_CALL_TIMEOUT_SECONDS,
+    TRANSPORT_SSE,
     TRANSPORT_STDIO,
     TRANSPORT_STREAMABLE_HTTP,
     MCPServerSpec,
@@ -56,6 +57,7 @@ from .errors import (
     MCPConfigError,
     MCPConnectionError,
     MCPError,
+    MCPOAuthError,
     MCPTimeoutError,
     MCPToolError,
     MCPUnavailableError,
@@ -90,6 +92,26 @@ _CLOSE_TIMEOUT_SECONDS = 10.0
 
 #: discovery 翻页上限（防御性：cursor 原地打转 / 恶意 server 无限翻页）。
 _DISCOVERY_PAGE_LIMIT = 20
+
+#: SSE 事件间隔读超时（秒）—— SSE server 可能静默数分钟；Hermes 同值。
+_SSE_READ_TIMEOUT_SECONDS = 300.0
+#: keepalive 探活 RPC 的超时（秒）· Timeout for the keepalive probe RPC.
+_KEEPALIVE_RPC_TIMEOUT_SECONDS = 30.0
+#: keepalive 默认间隔（秒；仅 HTTP 家族默认开启）· Default keepalive interval.
+DEFAULT_KEEPALIVE_INTERVAL_SECONDS = 180.0
+#: 断线重连的指数退避参数 · Reconnect exponential backoff defaults.
+DEFAULT_RECONNECT_INITIAL_BACKOFF_SECONDS = 0.5
+DEFAULT_RECONNECT_MAX_BACKOFF_SECONDS = 30.0
+DEFAULT_RECONNECT_MAX_ATTEMPTS = 5
+
+#: 列表变化通知的方法名 · list_changed notification methods.
+_LIST_CHANGED_METHODS = frozenset(
+    {
+        "notifications/tools/list_changed",
+        "notifications/prompts/list_changed",
+        "notifications/resources/list_changed",
+    }
+)
 
 
 # ── SDK 可用性与传输构造 · SDK availability & transport builders ──
@@ -150,16 +172,18 @@ def build_stdio_params(spec: MCPServerSpec) -> Any:
     )
 
 
-def build_http_client(spec: MCPServerSpec) -> Any:
-    """Streamable HTTP 的 ``httpx2`` 客户端（带超时）· HTTP client for the transport.
+def build_http_client(spec: MCPServerSpec, *, auth: Any = None) -> Any:
+    """HTTP 家族的 ``httpx2`` 客户端（带超时）· HTTP client for the transport.
 
     超时分配：``connect`` = 连接超时；``read`` / ``write`` = 单次调用超时；``pool``
-    = 连接超时。headers 只来自 ``spec.headers``（``${VAR}`` 已插值）。
+    = 连接超时。headers 只来自 ``spec.headers``（``${VAR}`` 已插值）；``auth`` 是
+    OAuth provider（``auth: oauth`` 时由 :mod:`shepherd.mcp.oauth` 构造）。
     """
     import httpx2
 
     return httpx2.AsyncClient(
         headers=dict(spec.headers),
+        auth=auth,
         follow_redirects=True,
         timeout=httpx2.Timeout(
             connect=spec.connect_timeout,
@@ -171,7 +195,7 @@ def build_http_client(spec: MCPServerSpec) -> Any:
 
 
 @asynccontextmanager
-async def _open_transport(spec: MCPServerSpec) -> AsyncIterator[Any]:
+async def _open_transport(spec: MCPServerSpec, *, oauth_auth: Any = None) -> AsyncIterator[Any]:
     """按 spec 打开传输并 yield ``TransportStreams`` · Transport context manager."""
     require_sdk()
     if spec.transport == TRANSPORT_STDIO:
@@ -184,11 +208,24 @@ async def _open_transport(spec: MCPServerSpec) -> AsyncIterator[Any]:
     if spec.transport == TRANSPORT_STREAMABLE_HTTP:
         from mcp.client.streamable_http import streamable_http_client
 
-        http_client = build_http_client(spec)
+        http_client = build_http_client(spec, auth=oauth_auth)
         async with (
             http_client,
             streamable_http_client(spec.url, http_client=http_client) as streams,
         ):
+            yield streams
+        return
+
+    if spec.transport == TRANSPORT_SSE:
+        from mcp.client.sse import sse_client
+
+        async with sse_client(
+            spec.url,
+            headers=dict(spec.headers) or None,
+            timeout=spec.connect_timeout,
+            sse_read_timeout=_SSE_READ_TIMEOUT_SECONDS,
+            auth=oauth_auth,
+        ) as streams:
             yield streams
         return
 
@@ -197,16 +234,88 @@ async def _open_transport(spec: MCPServerSpec) -> AsyncIterator[Any]:
     )
 
 
-def create_client(spec: MCPServerSpec) -> Any:
+async def _unsupported_sampling_callback(context: Any, params: Any) -> Any:
+    """无 sampling 回调时的明确错误（不挂起 agent）· Explicit sampling refusal."""
+    from mcp_types import ErrorData, INVALID_REQUEST
+
+    return ErrorData(
+        code=INVALID_REQUEST,
+        message=(
+            "Sampling is not available in this Shepherd runtime: no sampling callback "
+            "is configured for this MCP connection"
+        ),
+    )
+
+
+async def _unsupported_elicitation_callback(context: Any, params: Any) -> Any:
+    """无 UI / 无 elicitation 回调时的明确错误（不挂起 agent）· Explicit refusal."""
+    from mcp_types import ErrorData, INVALID_REQUEST
+
+    return ErrorData(
+        code=INVALID_REQUEST,
+        message=(
+            "Elicitation is not available in this Shepherd runtime: no UI or "
+            "elicitation callback is configured for this MCP connection"
+        ),
+    )
+
+
+def client_callbacks(
+    *,
+    sampling_handler: Callable[..., Awaitable[Any]] | None = None,
+    elicitation_handler: Callable[..., Awaitable[Any]] | None = None,
+) -> tuple[Callable[..., Awaitable[Any]], Callable[..., Awaitable[Any]]]:
+    """采样 / 征询回调：沿用 SDK 回调机制；缺省返回明确错误（不挂起）.
+
+    Hermes 用 ``SamplingHandler`` / ``ElicitationHandler`` 把这两个 SDK 回调接到自己的
+    LLM 与审批 UI；Shepherd 这层**不造第二套协议实现**，只暴露同一对 SDK 回调注入点：
+    调用方给了 handler 就原样传给 SDK，没给则返回 ``ErrorData``（模型可见的明确错误）。
+    """
+    return (
+        sampling_handler or _unsupported_sampling_callback,
+        elicitation_handler or _unsupported_elicitation_callback,
+    )
+
+
+def create_client(
+    spec: MCPServerSpec,
+    *,
+    profile: str = "",
+    home: str | None = None,
+    oauth_handlers: Callable[..., Any] | None = None,
+    sampling_handler: Callable[..., Awaitable[Any]] | None = None,
+    elicitation_handler: Callable[..., Awaitable[Any]] | None = None,
+    message_handler: Callable[[Any], Awaitable[None]] | None = None,
+) -> Any:
     """造 SDK ``Client``（**延迟导入**：只有真建连才 import mcp）· Build the client.
 
     返回 async context manager：``async with client:`` 建连 + 握手 + 后台接收循环，
     退出时关连接（stdio 子进程随之收掉）。
+
+    ``auth: oauth`` 的 HTTP server 连接时构造 SDK ``OAuthClientProvider`` 并作为
+    ``auth`` 传给传输层（令牌缺失 / 非交互且无缓存 ⇒ 显式 ``MCPOAuthError``）。
     """
     require_sdk()
     from mcp.client import Client
 
-    return Client(_open_transport(spec))
+    oauth_auth: Any = None
+    if spec.auth == "oauth":
+        from .oauth import build_oauth_provider
+
+        oauth_auth = build_oauth_provider(
+            spec, profile=profile, home=home, handlers=oauth_handlers
+        )
+
+    # 只有提供了 handler 才挂 SDK 回调（否则 SDK 用默认回调明确拒绝，且不会在
+    # initialize 握手时向 server 宣称支持 sampling/elicitation 能力）。
+    sampling_callback = sampling_handler if sampling_handler is not None else None
+    elicitation_callback = elicitation_handler if elicitation_handler is not None else None
+    return Client(
+        _open_transport(spec, oauth_auth=oauth_auth),
+        sampling_callback=sampling_callback,
+        elicitation_callback=elicitation_callback,
+        message_handler=message_handler,
+    )
 
 
 # ── 结果数据结构 · Result dataclasses ─────────────────────────────
@@ -235,11 +344,18 @@ class MCPToolResult:
 
 @dataclass(frozen=True)
 class MCPServerMetadata:
-    """一个 server 的 discovery 元数据（缓存对象）· Cached discovery metadata."""
+    """一个 server 的 discovery 元数据（缓存对象）· Cached discovery metadata.
+
+    ``resources_supported`` / ``prompts_supported`` 来自 initialize 握手的
+    ``server_capabilities``：只有 server 声明了该家族才生成对应 utility tools
+    （工具型 server 不该拿到四个只会 -32601 的桩 —— 对齐 Hermes 的能力门控）。
+    """
 
     tools: tuple[dict[str, Any], ...] = ()
     resources: tuple[dict[str, Any], ...] = ()
     prompts: tuple[dict[str, Any], ...] = ()
+    resources_supported: bool = False
+    prompts_supported: bool = False
 
     def tool_names(self) -> tuple[str, ...]:
         """按发现顺序的工具名 · Tool names in discovery order."""
@@ -251,6 +367,8 @@ class MCPServerMetadata:
             "tools": [dict(tool) for tool in self.tools],
             "resources": [dict(item) for item in self.resources],
             "prompts": [dict(item) for item in self.prompts],
+            "resources_supported": self.resources_supported,
+            "prompts_supported": self.prompts_supported,
         }
 
 
@@ -407,6 +525,13 @@ class _ServerRuntime:
     idle_timeout: float = 0.0
     idle_timer: asyncio.TimerHandle | None = None
     last_error: str | None = None
+    # #92c：断线重连 / 保活 / 列表变化 / 配置快照
+    spec: MCPServerSpec | None = None
+    closing: bool = False
+    reconnect_attempts: int = 0
+    reconnect_task: asyncio.Task | None = None
+    keepalive_task: asyncio.Task | None = None
+    refresh_task: asyncio.Task | None = None
 
 
 def _consume_future(future: asyncio.Future) -> None:
@@ -483,6 +608,88 @@ def _normalize_call_result(result: Any) -> MCPToolResult:
     )
 
 
+def _render_resource_list(resources: Any) -> dict[str, Any]:
+    """``resources/list`` 结果 → 工具可见 JSON 形状（对齐 Hermes）."""
+    out: list[dict[str, Any]] = []
+    for resource in resources or []:
+        entry: dict[str, Any] = {
+            "uri": str(getattr(resource, "uri", "") or ""),
+            "name": str(getattr(resource, "name", "") or ""),
+        }
+        description = getattr(resource, "description", None)
+        if description:
+            entry["description"] = str(description)
+        mime = getattr(resource, "mime_type", None) or getattr(resource, "mimeType", None)
+        if mime:
+            entry["mimeType"] = str(mime)
+        out.append(entry)
+    return {"resources": out}
+
+
+def _render_read_resource(result: Any) -> dict[str, Any]:
+    """``resources/read`` 结果 → ``{"result": 文本}``（二进制给明确占位）."""
+    parts: list[str] = []
+    for block in getattr(result, "contents", None) or []:
+        text = getattr(block, "text", None)
+        if text is not None:
+            parts.append(str(text))
+            continue
+        blob = getattr(block, "blob", None)
+        if blob is not None:
+            mime = str(getattr(block, "mime_type", None) or getattr(block, "mimeType", None) or "unknown")
+            size = len(blob) if isinstance(blob, (bytes, bytearray)) else len(str(blob))
+            parts.append(f"[binary resource omitted: {mime}, {size} bytes]")
+    return {"result": "\n".join(parts)}
+
+
+def _render_prompt_list(prompts: Any) -> dict[str, Any]:
+    """``prompts/list`` 结果 → 工具可见 JSON 形状（对齐 Hermes）."""
+    out: list[dict[str, Any]] = []
+    for prompt in prompts or []:
+        entry: dict[str, Any] = {"name": str(getattr(prompt, "name", "") or "")}
+        description = getattr(prompt, "description", None)
+        if description:
+            entry["description"] = str(description)
+        arguments = getattr(prompt, "arguments", None)
+        if arguments:
+            entry["arguments"] = [
+                {
+                    "name": str(getattr(argument, "name", "") or ""),
+                    **(
+                        {"description": str(getattr(argument, "description", ""))}
+                        if getattr(argument, "description", None)
+                        else {}
+                    ),
+                    "required": bool(getattr(argument, "required", False)),
+                }
+                for argument in arguments
+            ]
+        out.append(entry)
+    return {"prompts": out}
+
+
+def _render_get_prompt(result: Any) -> dict[str, Any]:
+    """``prompts/get`` 结果 → ``{"messages": [...], "description"?: ...}``."""
+    messages: list[dict[str, Any]] = []
+    for message in getattr(result, "messages", None) or []:
+        content = getattr(message, "content", None)
+        if hasattr(content, "text"):
+            text = str(getattr(content, "text", "") or "")
+        else:
+            text = str(content) if content is not None else ""
+        messages.append(
+            {
+                "role": str(getattr(message, "role", "") or ""),
+                "content": text,
+            }
+        )
+    payload: dict[str, Any] = {"messages": messages}
+    description = getattr(result, "description", None)
+    if description:
+        payload["description"] = str(description)
+    return payload
+
+
 # ── 管理器 · The manager ──────────────────────────────────────────
 
 
@@ -505,16 +712,31 @@ class MCPManager:
         env_provider: Callable[[str], Mapping[str, str]] | None = None,
         client_factory: Callable[[MCPServerSpec], Any] | None = None,
         home: str | None = None,
+        sampling_handler: Callable[..., Awaitable[Any]] | None = None,
+        elicitation_handler: Callable[..., Awaitable[Any]] | None = None,
+        oauth_handlers: Callable[..., Any] | None = None,
+        keepalive_interval_seconds: float = DEFAULT_KEEPALIVE_INTERVAL_SECONDS,
+        reconnect_initial_backoff: float = DEFAULT_RECONNECT_INITIAL_BACKOFF_SECONDS,
+        reconnect_max_backoff: float = DEFAULT_RECONNECT_MAX_BACKOFF_SECONDS,
+        reconnect_max_attempts: int = DEFAULT_RECONNECT_MAX_ATTEMPTS,
     ) -> None:
         self._config_provider = config_provider
         self._env_provider = env_provider
-        self._client_factory = client_factory or create_client
+        self._client_factory = client_factory
         self._home = home
+        self._sampling_handler = sampling_handler
+        self._elicitation_handler = elicitation_handler
+        self._oauth_handlers = oauth_handlers
+        self._keepalive_interval_seconds = float(keepalive_interval_seconds)
+        self._reconnect_initial_backoff = max(float(reconnect_initial_backoff), 0.0)
+        self._reconnect_max_backoff = max(float(reconnect_max_backoff), 0.0)
+        self._reconnect_max_attempts = max(int(reconnect_max_attempts), 0)
         self._lock = threading.RLock()
         self._leases: dict[str, int] = {}
         self._runtimes: dict[tuple[str, str], _ServerRuntime] = {}
         self._cache: dict[tuple[str, str], _CacheEntry] = {}
         self._profile_errors: dict[str, str] = {}
+        self._change_listeners: dict[Any, Callable[[str, str, MCPServerMetadata], None]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
         self._closed = False
@@ -712,6 +934,181 @@ class MCPManager:
         with self._lock:
             return self._profile_errors.get(str(profile or "").strip())
 
+    # ── 列表变化监听 · Change listeners（动态注册更新）──────────
+
+    def add_change_listener(
+        self, key: Any, callback: Callable[[str, str, MCPServerMetadata], None]
+    ) -> None:
+        """注册一个元数据变化回调（同 key 覆盖）· Register a metadata change listener.
+
+        回调在后台循环线程里被调用（列表刷新 / 重连重新发现之后）；注册层据此把新
+        工具注册表刷新（增 / 改 / 删）。判错只记日志，不影响连接。
+        """
+        with self._lock:
+            self._change_listeners[key] = callback
+
+    def remove_change_listener(self, key: Any) -> None:
+        """移除一个变化回调 · Remove a change listener."""
+        with self._lock:
+            self._change_listeners.pop(key, None)
+
+    def _notify_change(self, profile: str, server: str, metadata: MCPServerMetadata) -> None:
+        """通知所有变化回调（隔离异常）· Notify listeners (isolated)."""
+        with self._lock:
+            listeners = list(self._change_listeners.values())
+        for callback in listeners:
+            try:
+                callback(profile, server, metadata)
+            except Exception:  # noqa: BLE001 - 监听方异常不能影响连接
+                logger.warning(
+                    "MCP 变化回调失败 · profile=%s server=%s", profile, server, exc_info=True
+                )
+
+    # ── resources / prompts utility · 只读能力面 ──────────────────
+
+    async def list_resources(self, profile: str, server: str) -> dict[str, Any]:
+        """列出一个 server 的资源（``resources/list``）· List resources."""
+        return await self._dispatch(
+            self._utility_on_loop,
+            str(profile or "").strip(),
+            str(server or "").strip(),
+            "list_resources",
+            self._do_list_resources,
+        )
+
+    async def read_resource(self, profile: str, server: str, uri: str) -> dict[str, Any]:
+        """读取一个资源（``resources/read``）· Read one resource."""
+        if not str(uri or "").strip():
+            raise MCPToolError(
+                "read_resource 需要 uri", profile=profile, server=server, tool="read_resource"
+            )
+        return await self._dispatch(
+            self._utility_on_loop,
+            str(profile or "").strip(),
+            str(server or "").strip(),
+            "read_resource",
+            lambda client, timeout: self._do_read_resource(client, timeout, str(uri)),
+        )
+
+    async def list_prompts(self, profile: str, server: str) -> dict[str, Any]:
+        """列出一个 server 的提示词（``prompts/list``）· List prompts."""
+        return await self._dispatch(
+            self._utility_on_loop,
+            str(profile or "").strip(),
+            str(server or "").strip(),
+            "list_prompts",
+            self._do_list_prompts,
+        )
+
+    async def get_prompt(
+        self,
+        profile: str,
+        server: str,
+        name: str,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """取一个提示词（``prompts/get``）· Get one prompt."""
+        if not str(name or "").strip():
+            raise MCPToolError(
+                "get_prompt 需要 name", profile=profile, server=server, tool="get_prompt"
+            )
+        args = {str(k): str(v) for k, v in dict(arguments or {}).items()}
+        return await self._dispatch(
+            self._utility_on_loop,
+            str(profile or "").strip(),
+            str(server or "").strip(),
+            "get_prompt",
+            lambda client, timeout: self._do_get_prompt(client, timeout, str(name), args),
+        )
+
+    async def _utility_on_loop(
+        self,
+        profile: str,
+        server: str,
+        op: str,
+        func: Callable[[Any, float], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """utility 调用的循环线程路径（配置 / 建连 / 错误语义与 call_tool 一致）."""
+        if not profile:
+            raise MCPToolError(f"{op}: profile 不能为空", profile=profile, server=server, tool=op)
+        try:
+            settings = self._load_settings(profile)
+        except MCPConfigError as exc:
+            with self._lock:
+                self._profile_errors[profile] = str(exc)
+            raise
+        spec = settings.servers.get(server)
+        if spec is None or not spec.enabled:
+            raise MCPToolError(
+                f"MCP server {server!r} 未配置或已禁用（profile={profile!r}）",
+                profile=profile,
+                server=server,
+                tool=op,
+            )
+        key = (profile, server)
+        runtime = self._runtime_for(profile, spec)
+        runtime.idle_timeout = settings.idle_timeout_seconds
+        runtime.transport = spec.transport
+        try:
+            connection = await self._connect(profile, spec, settings)
+        except MCPError as exc:
+            self._record_failure(key, runtime, exc)
+            raise
+        try:
+            payload = await self._submit(
+                connection,
+                lambda client: func(client, spec.timeout),
+                timeout=spec.timeout,
+                profile=profile,
+                server=server,
+                tool=op,
+            )
+        except MCPTimeoutError as exc:
+            self._record_failure(key, runtime, exc)
+            raise
+        except MCPConnectionError as exc:
+            self._record_failure(key, runtime, exc)
+            await self._close_connection(key, reason="connection-error")
+            raise
+        except MCPError:
+            raise
+        self._maybe_idle(key)
+        return payload
+
+    async def _do_list_resources(self, client: Any, timeout: float) -> dict[str, Any]:
+        resources: list[Any] = []
+        cursor: str | None = None
+        for _page in range(_DISCOVERY_PAGE_LIMIT):
+            result = await asyncio.wait_for(client.list_resources(cursor=cursor), timeout)
+            resources.extend(getattr(result, "resources", None) or [])
+            cursor = getattr(result, "next_cursor", None)
+            if not cursor:
+                break
+        return _render_resource_list(resources)
+
+    async def _do_read_resource(self, client: Any, timeout: float, uri: str) -> dict[str, Any]:
+        result = await asyncio.wait_for(client.read_resource(uri), timeout)
+        return _render_read_resource(result)
+
+    async def _do_list_prompts(self, client: Any, timeout: float) -> dict[str, Any]:
+        prompts: list[Any] = []
+        cursor: str | None = None
+        for _page in range(_DISCOVERY_PAGE_LIMIT):
+            result = await asyncio.wait_for(client.list_prompts(cursor=cursor), timeout)
+            prompts.extend(getattr(result, "prompts", None) or [])
+            cursor = getattr(result, "next_cursor", None)
+            if not cursor:
+                break
+        return _render_prompt_list(prompts)
+
+    async def _do_get_prompt(
+        self, client: Any, timeout: float, name: str, arguments: dict[str, str]
+    ) -> dict[str, Any]:
+        result = await asyncio.wait_for(
+            client.get_prompt(name, arguments=arguments or None), timeout
+        )
+        return _render_get_prompt(result)
+
     # ── discovery（循环线程内）· Discovery on the manager loop ──
 
     def _load_settings(self, profile: str) -> MCPSettings:
@@ -828,16 +1225,22 @@ class MCPManager:
         resources: list[dict[str, Any]] = []
         prompts: list[dict[str, Any]] = []
         capabilities = getattr(client, "server_capabilities", None)
-        if getattr(capabilities, "resources", None) is not None:
+        resources_supported = getattr(capabilities, "resources", None) is not None
+        prompts_supported = getattr(capabilities, "prompts", None) is not None
+        if resources_supported:
             resources = await self._listing(
                 "resources", self._collect_resources(client, timeout, None), spec
             )
-        if getattr(capabilities, "prompts", None) is not None:
+        if prompts_supported:
             prompts = await self._listing(
                 "prompts", self._collect_prompts(client, timeout, None), spec
             )
         return MCPServerMetadata(
-            tools=tuple(tools), resources=tuple(resources), prompts=tuple(prompts)
+            tools=tuple(tools),
+            resources=tuple(resources),
+            prompts=tuple(prompts),
+            resources_supported=resources_supported,
+            prompts_supported=prompts_supported,
         )
 
     async def _listing(
@@ -1006,6 +1409,7 @@ class MCPManager:
         fingerprint = spec.fingerprint()
         runtime.idle_timeout = settings.idle_timeout_seconds
         runtime.transport = spec.transport
+        runtime.spec = spec
 
         connection = runtime.connection
         if connection is not None and not connection.closed and runtime.fingerprint == fingerprint:
@@ -1024,6 +1428,16 @@ class MCPManager:
             # 同指纹的建连正在进行：单飞（single-flight），等它
             return await asyncio.shield(ready_in_flight)
 
+        # 按需调用会打断正在等待退避的重连循环，立即尝试连接（退避只约束后台重连）。
+        pending_reconnect = runtime.reconnect_task
+        if (
+            pending_reconnect is not None
+            and not pending_reconnect.done()
+            and pending_reconnect is not asyncio.current_task()
+        ):
+            pending_reconnect.cancel()
+            runtime.reconnect_task = None
+
         if runtime.connection is not None or runtime.owner_task is not None:
             await self._close_connection(
                 key,
@@ -1038,6 +1452,7 @@ class MCPManager:
             runtime.fingerprint = fingerprint
             runtime.last_error = None
             runtime.ready_future = ready
+            runtime.closing = False
             runtime.state = STATE_CONNECTING
         owner = loop.create_task(self._serve(profile, spec, ready))
         runtime.owner_task = owner
@@ -1053,6 +1468,7 @@ class MCPManager:
             )
             with self._lock:
                 runtime.last_error = str(error)
+            runtime.closing = True
             owner.cancel()
             await asyncio.gather(owner, return_exceptions=True)
             with self._lock:
@@ -1068,6 +1484,7 @@ class MCPManager:
 
         with self._lock:
             runtime.state = STATE_READY
+        self._start_keepalive(key)
         return connection
 
     async def _serve(self, profile: str, spec: MCPServerSpec, ready: asyncio.Future) -> None:
@@ -1080,8 +1497,9 @@ class MCPManager:
         queue: asyncio.Queue = asyncio.Queue()
         jobs: set[asyncio.Task] = set()
         connection: _Connection | None = None
+        unexpected_drop = False
         try:
-            client = self._client_factory(spec)
+            client = self._build_client(profile, spec)
             async with client:
                 connection = _Connection(
                     client=client, queue=queue, spec=spec, fingerprint=fingerprint
@@ -1117,6 +1535,12 @@ class MCPManager:
             if not ready.done():
                 ready.set_exception(error)
         finally:
+            unexpected_drop = bool(
+                connection is not None
+                and runtime.connection is connection
+                and not runtime.closing
+                and not self._closed
+            )
             for task in list(jobs):
                 task.cancel()
             if jobs:
@@ -1124,11 +1548,37 @@ class MCPManager:
             self._fail_pending(queue, profile=profile, server=spec.name)
             if connection is not None:
                 connection.closed = True
+            self._cancel_keepalive(key)
             with self._lock:
                 if runtime.connection is connection:
                     runtime.connection = None
                 runtime.state = STATE_CLOSED
                 runtime.owner_task = None
+            if unexpected_drop:
+                logger.warning(
+                    "MCP 连接意外断开 · profile=%s server=%s（按租约决定是否重连）",
+                    profile,
+                    spec.name,
+                )
+                self._schedule_reconnect(key)
+
+    def _build_client(self, profile: str, spec: MCPServerSpec) -> Any:
+        """造这条连接用的 client（默认走 SDK，测试可注入 ``client_factory``）."""
+        if self._client_factory is not None:
+            return self._client_factory(spec)
+
+        async def _message_handler(message: Any) -> None:
+            await self._handle_message(profile, spec.name, message)
+
+        return create_client(
+            spec,
+            profile=profile,
+            home=self._home,
+            oauth_handlers=self._oauth_handlers,
+            sampling_handler=self._sampling_handler,
+            elicitation_handler=self._elicitation_handler,
+            message_handler=_message_handler,
+        )
 
     async def _run_job(self, client: Any, job: _Job) -> None:
         """执行一个投递来的调用并回填 future（错误已翻译）· Execute one job."""
@@ -1177,6 +1627,16 @@ class MCPManager:
         if runtime is None:
             return
         self._cancel_idle_timer(key)
+        self._cancel_keepalive(key)
+        pending_reconnect = runtime.reconnect_task
+        if (
+            pending_reconnect is not None
+            and not pending_reconnect.done()
+            and pending_reconnect is not asyncio.current_task()
+        ):
+            pending_reconnect.cancel()
+            runtime.reconnect_task = None
+        runtime.closing = True
         connection = runtime.connection
         owner = runtime.owner_task
         if connection is not None and owner is not None and not owner.done():
@@ -1229,7 +1689,9 @@ class MCPManager:
             if runtime.state == STATE_IDLE:
                 with self._lock:
                     runtime.state = STATE_READY
+            self._start_keepalive(key)
             return
+        self._cancel_keepalive(key)
         if runtime.state != STATE_READY:
             return
         with self._lock:
@@ -1274,6 +1736,8 @@ class MCPManager:
             if runtime.state == STATE_IDLE and runtime.connection is not None:
                 with self._lock:
                     runtime.state = STATE_READY
+            if runtime.connection is not None:
+                self._start_keepalive(key)
 
     def _schedule_idle_for_profile(self, profile: str) -> None:
         """租约归零：该 Profile 的活连接开始计空闲 TTL · Lease released."""
@@ -1282,11 +1746,252 @@ class MCPManager:
         for key, runtime in list(self._runtimes.items()):
             if key[0] != profile:
                 continue
+            self._cancel_keepalive(key)
             if runtime.connection is None or runtime.state != STATE_READY:
                 continue
             with self._lock:
                 runtime.state = STATE_IDLE
             self._arm_idle_timer(key)
+
+    # ── 断线重连 · Reconnect with exponential backoff (#92c) ─────
+
+    def _schedule_reconnect(self, key: tuple[str, str]) -> None:
+        """安排一次后台重连（只在有 run 租约时；错误只隔离该 server）."""
+        runtime = self._runtimes.get(key)
+        loop = self._loop
+        if runtime is None or self._closed or loop is None or loop.is_closed():
+            return
+        if threading.current_thread() is not self._loop_thread:
+            loop.call_soon_threadsafe(self._schedule_reconnect, key)
+            return
+        if self.lease_count(key[0]) <= 0:
+            return  # 无租约：下次调用按需重连（不做后台轮询）
+        if runtime.reconnect_task is not None and not runtime.reconnect_task.done():
+            return
+        runtime.reconnect_task = loop.create_task(self._reconnect_loop(key))
+
+    async def _reconnect_loop(self, key: tuple[str, str]) -> None:
+        """指数退避重连；成功后刷新缓存并通知注册层 · Backoff reconnect loop."""
+        runtime = self._runtimes.get(key)
+        if runtime is None:
+            return
+        profile, server = key
+        try:
+            while not self._closed and self.lease_count(profile) > 0:
+                attempts = runtime.reconnect_attempts
+                if attempts >= self._reconnect_max_attempts:
+                    logger.warning(
+                        "MCP 重连放弃（已达上限 %d）· profile=%s server=%s",
+                        self._reconnect_max_attempts,
+                        profile,
+                        server,
+                    )
+                    return
+                delay = min(
+                    self._reconnect_initial_backoff * (2 ** attempts),
+                    self._reconnect_max_backoff,
+                )
+                await asyncio.sleep(delay)
+                if self._closed or self.lease_count(profile) <= 0:
+                    return
+                try:
+                    settings, error = self._load_settings_safe(profile)
+                    if error is not None or settings is None:
+                        return
+                    spec = settings.servers.get(server)
+                    if spec is None or not spec.enabled:
+                        return
+                    connection = await self._connect(profile, spec, settings)
+                    metadata = await self._fetch_metadata(connection, spec)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 失败退避重试，不崩
+                    runtime.reconnect_attempts = attempts + 1
+                    translated = (
+                        exc
+                        if isinstance(exc, MCPError)
+                        else translate_error(exc, profile=profile, server=server)
+                    )
+                    runtime.last_error = str(translated)
+                    logger.warning(
+                        "MCP 重连失败（第 %d 次，backoff=%.3fs）· profile=%s server=%s: %s",
+                        attempts + 1,
+                        delay,
+                        profile,
+                        server,
+                        translated,
+                    )
+                    if runtime.connection is not None:
+                        await self._close_connection(key, reason="reconnect-failed")
+                    continue
+                fingerprint = spec.fingerprint()
+                self._cache[key] = _CacheEntry(fingerprint=fingerprint, metadata=metadata)
+                runtime.reconnect_attempts = 0
+                runtime.last_error = None
+                logger.info(
+                    "MCP 重连成功 · profile=%s server=%s", profile, server
+                )
+                self._notify_change(profile, server, metadata)
+                return
+        finally:
+            if runtime.reconnect_task is asyncio.current_task():
+                runtime.reconnect_task = None
+
+    # ── 保活 · Keepalive（租约期间保持连接）──────────────────────
+
+    def _keepalive_interval_for(self, spec: MCPServerSpec) -> float | None:
+        """该 server 的保活间隔：显式配置优先；HTTP 家族默认开启，stdio 默认关闭."""
+        if spec.keepalive_interval is not None:
+            return float(spec.keepalive_interval)
+        if spec.transport == TRANSPORT_STDIO:
+            return None
+        interval = float(self._keepalive_interval_seconds)
+        return interval if interval > 0 else None
+
+    def _start_keepalive(self, key: tuple[str, str]) -> None:
+        """租约有余额且有活连接时启动保活循环 · Start keepalive loop."""
+        runtime = self._runtimes.get(key)
+        loop = self._loop
+        if runtime is None or loop is None or loop.is_closed():
+            return
+        if runtime.connection is None or runtime.spec is None:
+            return
+        if self.lease_count(key[0]) <= 0:
+            return
+        interval = self._keepalive_interval_for(runtime.spec)
+        if interval is None or interval <= 0:
+            return
+        if runtime.keepalive_task is not None and not runtime.keepalive_task.done():
+            return
+        runtime.keepalive_task = loop.create_task(self._keepalive_loop(key, interval))
+
+    def _cancel_keepalive(self, key: tuple[str, str]) -> None:
+        """停止保活循环 · Cancel keepalive loop."""
+        runtime = self._runtimes.get(key)
+        if runtime is None:
+            return
+        task = runtime.keepalive_task
+        runtime.keepalive_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _keepalive_loop(self, key: tuple[str, str], interval: float) -> None:
+        """周期 ping（不支持则退回 list_tools）；失败关闭连接并按租约重连."""
+        profile, server = key
+        runtime = self._runtimes.get(key)
+        if runtime is None:
+            return
+        try:
+            while not self._closed and self.lease_count(profile) > 0:
+                await asyncio.sleep(interval)
+                if self._closed or self.lease_count(profile) <= 0:
+                    return
+                connection = runtime.connection
+                if connection is None or connection.closed:
+                    return
+                spec = runtime.spec
+                if spec is None:
+                    return
+                probe_timeout = min(_KEEPALIVE_RPC_TIMEOUT_SECONDS, max(spec.timeout, 1.0))
+                try:
+                    await self._submit(
+                        connection,
+                        lambda client: self._keepalive_probe(client),
+                        timeout=probe_timeout,
+                        profile=profile,
+                        server=server,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except MCPError as exc:
+                    if self._closed:
+                        return
+                    runtime.last_error = str(exc)
+                    logger.warning(
+                        "MCP keepalive 失败，将关闭并按租约重连 · profile=%s server=%s: %s",
+                        profile,
+                        server,
+                        exc,
+                    )
+                    await self._close_connection(key, reason="keepalive-failed")
+                    self._schedule_reconnect(key)
+                    return
+        finally:
+            if runtime.keepalive_task is asyncio.current_task():
+                runtime.keepalive_task = None
+
+    @staticmethod
+    async def _keepalive_probe(client: Any) -> Any:
+        """``ping`` 优先；server 不支持（-32601）时退回 ``list_tools``."""
+        try:
+            return await client.send_ping()
+        except Exception as exc:  # noqa: BLE001 - 只对「方法不存在」退回
+            detail = str(exc).casefold()
+            code = getattr(exc, "code", None)
+            if code == -32601 or "method not found" in detail or "-32601" in detail:
+                return await client.list_tools()
+            raise
+
+    # ── 列表变化通知 · list_changed handling (#92c) ────────────────
+
+    async def _handle_message(self, profile: str, server: str, message: Any) -> None:
+        """SDK ``message_handler``：识别 list_changed 并安排元数据刷新."""
+        if isinstance(message, Exception):
+            return
+        method = getattr(message, "method", None)
+        if method is None:
+            root = getattr(message, "root", None)
+            method = getattr(root, "method", None)
+        if method in _LIST_CHANGED_METHODS:
+            logger.info(
+                "MCP 列表变化通知 · profile=%s server=%s method=%s",
+                profile,
+                server,
+                method,
+            )
+            self._schedule_metadata_refresh(profile, server)
+
+    def _schedule_metadata_refresh(self, profile: str, server: str) -> None:
+        """安排一次列表刷新（同一 server 单飞）· Schedule metadata refresh."""
+        key = (profile, server)
+        runtime = self._runtimes.get(key)
+        loop = self._loop
+        if runtime is None or loop is None or loop.is_closed() or self._closed:
+            return
+        if threading.current_thread() is not self._loop_thread:
+            loop.call_soon_threadsafe(self._schedule_metadata_refresh, profile, server)
+            return
+        if runtime.refresh_task is not None and not runtime.refresh_task.done():
+            return
+        runtime.refresh_task = loop.create_task(self._refresh_metadata(key))
+
+    async def _refresh_metadata(self, key: tuple[str, str]) -> None:
+        """重拉元数据 → 更新缓存 → 通知注册层（失败保留旧缓存）."""
+        profile, server = key
+        runtime = self._runtimes.get(key)
+        try:
+            if runtime is None or runtime.connection is None or runtime.spec is None:
+                return
+            spec = runtime.spec
+            try:
+                metadata = await self._fetch_metadata(runtime.connection, spec)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 列表刷新失败保留旧缓存
+                logger.warning(
+                    "MCP 列表刷新失败（保留旧缓存）· profile=%s server=%s: %s",
+                    profile,
+                    server,
+                    translate_error(exc, profile=profile, server=server),
+                )
+                return
+            if runtime.connection is None or runtime.spec is not spec:
+                return
+            self._cache[key] = _CacheEntry(fingerprint=spec.fingerprint(), metadata=metadata)
+            self._notify_change(profile, server, metadata)
+        finally:
+            if runtime is not None and runtime.refresh_task is asyncio.current_task():
+                runtime.refresh_task = None
 
 
 # ── 进程内单例 · Process-wide default manager ─────────────────────

@@ -198,6 +198,10 @@ class ToolRegistry:
             )
         self._tools[name] = tool
 
+    def unregister(self, name: str) -> None:
+        """移除一个动态注册的工具（list_changed 后清理消失的工具）."""
+        self._tools.pop(str(name), None)
+
     def set_approval_engine(self, engine: Any, *, audit_logger: Any = None) -> None:
         """Inject an ApprovalEngine for security gating.
 

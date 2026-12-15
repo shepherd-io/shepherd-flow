@@ -48,6 +48,13 @@ class MCPConnectionError(MCPError):
     """连不上 / 连接中途断开 / 子进程起不来 · Connection-level failure."""
 
 
+class MCPOAuthError(MCPError):
+    """HTTP OAuth 认证失败（缺令牌 / 授权被拒 / 注册或刷新失败）· OAuth failure.
+
+    文案里**不出现**令牌 / 请求头值；只报 server、阶段与异常类型。
+    """
+
+
 class MCPTimeoutError(MCPError):
     """连接或工具调用超时 · Connect / call timed out."""
 
@@ -101,6 +108,18 @@ def _sdk_error_type() -> type[BaseException] | None:
     except Exception:  # noqa: BLE001 - SDK 缺失由 require_sdk 显式报，这里只做翻译
         return None
     return SDKError
+
+
+def _is_oauth_shaped(exc: BaseException) -> bool:
+    """SDK OAuth 流程异常形态（授权 / 注册 / 令牌刷新失败）· OAuth flow exception?"""
+    module = type(exc).__module__ or ""
+    if module.startswith("mcp.client.auth"):
+        return True
+    return type(exc).__name__ in (
+        "OAuthFlowError",
+        "OAuthTokenError",
+        "OAuthRegistrationError",
+    )
 
 
 def _is_connection_shaped(exc: BaseException) -> bool:
@@ -158,6 +177,14 @@ def translate_error(
                 profile=profile,
                 server=server,
                 tool=tool,
+            )
+
+    for leaf in leaves:
+        if _is_oauth_shaped(leaf):
+            return MCPOAuthError(
+                f"MCP server {server!r} OAuth 认证失败：{type(leaf).__name__}: {leaf}",
+                profile=profile,
+                server=server,
             )
 
     for leaf in leaves:

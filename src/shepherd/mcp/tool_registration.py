@@ -356,6 +356,121 @@ def _make_handler(
     return handler
 
 
+#: resources / prompts utility 工具规格（对齐 Hermes ``_UTILITY_TOOL_SPECS``）.
+#: (handler_key, 描述模板, properties, required, capability family)
+_UTILITY_TOOL_SPECS: tuple[tuple[str, str, dict[str, Any], list[str] | None, str], ...] = (
+    (
+        "list_resources",
+        "List available resources from MCP server '{server}'",
+        {},
+        None,
+        "resources",
+    ),
+    (
+        "read_resource",
+        "Read a resource by URI from MCP server '{server}'",
+        {"uri": {"type": "string", "description": "URI of the resource to read"}},
+        ["uri"],
+        "resources",
+    ),
+    (
+        "list_prompts",
+        "List available prompts from MCP server '{server}'",
+        {},
+        None,
+        "prompts",
+    ),
+    (
+        "get_prompt",
+        "Get a prompt by name from MCP server '{server}'",
+        {
+            "name": {"type": "string", "description": "Name of the prompt to retrieve"},
+            "arguments": {
+                "type": "object",
+                "description": "Optional arguments to pass to the prompt",
+                "properties": {},
+                "additionalProperties": True,
+            },
+        },
+        ["name"],
+        "prompts",
+    ),
+)
+
+
+def _utility_schema(server: str, handler_key: str, description: str, properties: Mapping[str, Any], required: list[str] | None) -> dict[str, Any]:
+    """一个 utility 工具的 input_schema（``type: object`` 形状）."""
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {key: dict(value) for key, value in properties.items()},
+    }
+    if required is not None:
+        schema["required"] = list(required)
+    return schema
+
+
+def _make_utility_handler(manager: MCPManager, profile: str, server: str, handler_key: str) -> Any:
+    """造一个调 manager 的 resources/prompts utility 异步 handler."""
+    import json as _json
+
+    async def handler(**arguments: Any) -> str:
+        try:
+            if handler_key == "list_resources":
+                payload = await manager.list_resources(profile, server)
+            elif handler_key == "read_resource":
+                payload = await manager.read_resource(
+                    profile, server, str(arguments.get("uri") or "")
+                )
+            elif handler_key == "list_prompts":
+                payload = await manager.list_prompts(profile, server)
+            elif handler_key == "get_prompt":
+                raw_args = arguments.get("arguments")
+                prompt_args = raw_args if isinstance(raw_args, Mapping) else None
+                payload = await manager.get_prompt(
+                    profile,
+                    server,
+                    str(arguments.get("name") or ""),
+                    prompt_args,
+                )
+            else:  # pragma: no cover - 内部错误
+                return f"Error: unknown MCP utility {handler_key!r}"
+        except MCPError as exc:
+            return f"Error: {exc}"
+        except Exception as exc:  # noqa: BLE001 - 任何意外都翻译成模型可见错误
+            translated = translate_error(
+                exc, profile=profile, server=server, tool=handler_key
+            )
+            return f"Error: {translated}"
+        try:
+            return _json.dumps(payload, ensure_ascii=False, sort_keys=False)
+        except (TypeError, ValueError):
+            return str(payload)
+
+    handler.__name__ = "mcp_utility_handler"
+    return handler
+
+
+def _utility_enabled_families(raw_entry: Any) -> dict[str, bool]:
+    """从原始 server 配置读 ``tools.resources`` / ``tools.prompts``（缺省 True）."""
+    enabled = {"resources": True, "prompts": True}
+    if isinstance(raw_entry, Mapping):
+        tools = raw_entry.get("tools")
+        if isinstance(tools, Mapping):
+            for family in ("resources", "prompts"):
+                if family in tools:
+                    value = tools.get(family)
+                    if isinstance(value, bool):
+                        enabled[family] = value
+                    elif isinstance(value, str):
+                        enabled[family] = value.strip().lower() not in (
+                            "0",
+                            "false",
+                            "no",
+                            "off",
+                        )
+    return enabled
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 七、注册结果与注册入口 · Result + attach entry point
 # ══════════════════════════════════════════════════════════════════════
@@ -443,10 +558,104 @@ async def _attach(
     skipped: list[MCPSkippedTool] = []
     taken = {str(t.get("name")) for t in registry.tool_defs()}
 
+    def _build_definitions(
+        server: str,
+        metadata: Any,
+        flt: ServerToolFilter,
+        raw_entry: Any,
+    ) -> tuple[list[dict[str, Any]], list[MCPSkippedTool]]:
+        defs: list[dict[str, Any]] = []
+        local_skipped: list[MCPSkippedTool] = []
+        for raw_tool in metadata.tools:
+            tool_name = str(raw_tool.get("name") or "").strip()
+            if not tool_name:
+                _warn(
+                    f"MCP server {server!r} returned a tool without a name "
+                    "— skipped"
+                )
+                local_skipped.append(
+                    MCPSkippedTool(server=server, tool="", reason="empty-name")
+                )
+                continue
+            if not flt.allows(tool_name):
+                local_skipped.append(
+                    MCPSkippedTool(server=server, tool=tool_name, reason="filtered")
+                )
+                continue
+
+            full_name = build_tool_name(server, tool_name)
+            if not full_name:
+                _warn(
+                    f"MCP tool {tool_name!r} from server {server!r} has an empty "
+                    "normalized name — skipped"
+                )
+                local_skipped.append(
+                    MCPSkippedTool(server=server, tool=tool_name, reason="invalid-name")
+                )
+                continue
+
+            read_only = raw_tool.get("read_only_hint") is True
+            description = str(raw_tool.get("description") or raw_tool.get("title") or "")
+            _warn_if_untrusted_description(full_name, description)
+            defs.append(
+                {
+                    "name": full_name,
+                    "description": description,
+                    "input_schema": normalize_input_schema(raw_tool.get("input_schema")),
+                    "handler": _make_handler(mgr, profile, server, tool_name),
+                    "policy": declare_tool_policy(full_name, read_only=read_only),
+                }
+            )
+
+        # resources / prompts utility 工具：配置开关 + server 能力声明 双门控
+        enabled_families = _utility_enabled_families(raw_entry)
+        supported = {
+            "resources": bool(getattr(metadata, "resources_supported", False)),
+            "prompts": bool(getattr(metadata, "prompts_supported", False)),
+        }
+        for handler_key, description, properties, required, family in _UTILITY_TOOL_SPECS:
+            if not enabled_families.get(family, True):
+                _warn(
+                    f"MCP server {server!r}: utility {handler_key!r} skipped "
+                    f"({family} disabled by config)"
+                )
+                local_skipped.append(
+                    MCPSkippedTool(
+                        server=server, tool=handler_key, reason=f"{family}-disabled"
+                    )
+                )
+                continue
+            if not supported.get(family, False):
+                logger.debug(
+                    "MCP server %r: utility %r skipped (server does not advertise %r)",
+                    server,
+                    handler_key,
+                    family,
+                )
+                continue
+            full_name = build_tool_name(server, handler_key)
+            if not full_name:
+                continue
+            desc = description.format(server=server)
+            _warn_if_untrusted_description(full_name, desc)
+            defs.append(
+                {
+                    "name": full_name,
+                    "description": desc,
+                    "input_schema": _utility_schema(
+                        server, handler_key, description, properties, required
+                    ),
+                    "handler": _make_utility_handler(mgr, profile, server, handler_key),
+                    "policy": declare_tool_policy(full_name, read_only=True),
+                }
+            )
+        return defs, local_skipped
+
     for item in discovery.servers:
         server = str(item.server or "").strip()
+        raw_entry = raw_servers.get(server)
         flt = (
-            _tool_filter(raw_servers.get(server))
+            _tool_filter(raw_entry)
             if server in raw_servers
             else ServerToolFilter()
         )
@@ -461,63 +670,81 @@ async def _attach(
             errors.append(f"{server}: {reason}")
             continue
 
-        for raw_tool in item.metadata.tools:
-            tool_name = str(raw_tool.get("name") or "").strip()
-            if not tool_name:
-                _warn(
-                    f"MCP server {server!r} returned a tool without a name "
-                    "— skipped"
-                )
-                skipped.append(MCPSkippedTool(server=server, tool="", reason="empty-name"))
-                continue
-            if not flt.allows(tool_name):
-                skipped.append(
-                    MCPSkippedTool(server=server, tool=tool_name, reason="filtered")
-                )
-                continue
-
-            full_name = build_tool_name(server, tool_name)
-            if not full_name:
-                _warn(
-                    f"MCP tool {tool_name!r} from server {server!r} has an empty "
-                    "normalized name — skipped"
-                )
-                skipped.append(
-                    MCPSkippedTool(server=server, tool=tool_name, reason="invalid-name")
-                )
-                continue
+        owned: set[str] = set()
+        defs, local_skipped = _build_definitions(server, item.metadata, flt, raw_entry)
+        skipped.extend(local_skipped)
+        for definition in defs:
+            full_name = definition["name"]
             if full_name in taken:
                 _warn(
                     f"MCP tool name collision: {full_name!r} "
-                    f"(server={server!r}, tool={tool_name!r}) — already registered, skipped"
+                    f"(server={server!r}) — already registered, skipped"
                 )
                 skipped.append(
-                    MCPSkippedTool(server=server, tool=tool_name, reason="name-conflict")
+                    MCPSkippedTool(
+                        server=server,
+                        tool=full_name.split(MCP_TOOL_SEPARATOR, 2)[-1],
+                        reason="name-conflict",
+                    )
                 )
                 continue
-
-            read_only = raw_tool.get("read_only_hint") is True
-            description = str(raw_tool.get("description") or raw_tool.get("title") or "")
-            _warn_if_untrusted_description(full_name, description)
-
-            definition = {
-                "name": full_name,
-                "description": description,
-                "input_schema": normalize_input_schema(raw_tool.get("input_schema")),
-                "handler": _make_handler(mgr, profile, server, tool_name),
-                "policy": declare_tool_policy(full_name, read_only=read_only),
-            }
             try:
                 registry.register(definition)
             except Exception as exc:  # noqa: BLE001 - 注册被拒 ⇒ 跳过这一个，不影响其它
                 _warn(f"MCP tool {full_name!r} was refused by the registry: {exc}")
                 skipped.append(
-                    MCPSkippedTool(server=server, tool=tool_name, reason="register-refused")
+                    MCPSkippedTool(
+                        server=server,
+                        tool=full_name.split(MCP_TOOL_SEPARATOR, 2)[-1],
+                        reason="register-refused",
+                    )
                 )
                 continue
-
             taken.add(full_name)
+            owned.add(full_name)
             registered.append(full_name)
+
+        # 列表变化通知 ⇒ 动态刷新该 server 的注册（新增 / 改 schema / 消失清理）
+        def _on_change(
+            changed_profile: str,
+            changed_server: str,
+            metadata: Any,
+            *,
+            _server: str = server,
+            _raw_entry: Any = raw_entry,
+            _flt: ServerToolFilter = flt,
+            _owned: set[str] = owned,
+        ) -> None:
+            if changed_server != _server:
+                return
+            new_defs, _new_skipped = _build_definitions(
+                _server, metadata, _flt, _raw_entry
+            )
+            new_names = {definition["name"] for definition in new_defs}
+            # 清理消失的工具（仅限本 server 拥有的）
+            for old_name in list(_owned):
+                if old_name not in new_names:
+                    try:
+                        registry.unregister(old_name)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _owned.discard(old_name)
+            for definition in new_defs:
+                full_name = definition["name"]
+                if full_name in _owned or full_name not in taken:
+                    try:
+                        registry.register(definition)
+                        _owned.add(full_name)
+                        taken.add(full_name)
+                    except Exception as exc:  # noqa: BLE001
+                        _warn(
+                            f"MCP tool {full_name!r} was refused by the registry "
+                            f"on change refresh: {exc}"
+                        )
+
+        add_listener = getattr(mgr, "add_change_listener", None)
+        if callable(add_listener):
+            add_listener(("attach", profile, server), _on_change)
 
     return MCPRegistrationResult(
         profile=profile,

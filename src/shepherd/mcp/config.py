@@ -59,8 +59,13 @@ from .errors import MCPConfigError
 
 TRANSPORT_STDIO = "stdio"
 TRANSPORT_STREAMABLE_HTTP = "streamable-http"
-#: 本任务支持的传输。SSE 由后续任务（#92c）补齐。
-TRANSPORTS: tuple[str, ...] = (TRANSPORT_STDIO, TRANSPORT_STREAMABLE_HTTP)
+TRANSPORT_SSE = "sse"
+#: 本层支持的传输（#92a 的 stdio / streamable-http + #92c 的 SSE）。
+TRANSPORTS: tuple[str, ...] = (
+    TRANSPORT_STDIO,
+    TRANSPORT_STREAMABLE_HTTP,
+    TRANSPORT_SSE,
+)
 
 #: profile 级默认值的唯一真源是 ``DEFAULT_CONFIG["mcp"]``（本模块不另抄数字）。
 DEFAULT_IDLE_TIMEOUT_SECONDS: float = float(
@@ -81,9 +86,36 @@ SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _INTERPOLATION_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 _ALLOWED_SERVER_KEYS = frozenset(
-    {"transport", "command", "args", "env", "cwd", "url", "headers", "enabled", "timeout", "tools"}
+    {
+        "transport",
+        "command",
+        "args",
+        "env",
+        "cwd",
+        "url",
+        "headers",
+        "enabled",
+        "timeout",
+        "tools",
+        "auth",
+        "oauth",
+        "keepalive_interval",
+    }
 )
-_ALLOWED_TOOLS_KEYS = frozenset({"include", "exclude"})
+_ALLOWED_TOOLS_KEYS = frozenset({"include", "exclude", "resources", "prompts"})
+_ALLOWED_OAUTH_KEYS = frozenset(
+    {
+        "client_id",
+        "client_secret",
+        "scopes",
+        "redirect_uri",
+        "redirect_host",
+        "redirect_port",
+        "timeout",
+    }
+)
+#: HTTP 传输的认证方式（缺省 / ``oauth``）· Supported HTTP auth modes.
+_AUTH_MODES = ("", "oauth")
 _ALLOWED_BLOCK_KEYS = frozenset({"servers", "idle_timeout_seconds", "connect_timeout_seconds"})
 
 #: 凭据型名字的词表（env 键 / header 名）· Credential-name words.
@@ -129,14 +161,19 @@ class MCPServerSpec:
     args: tuple[str, ...] = ()
     env: Mapping[str, str] = field(default_factory=dict)
     cwd: str = ""
-    # streamable-http
+    # streamable-http / sse
     url: str = ""
     headers: Mapping[str, str] = field(default_factory=dict)
+    auth: str = ""
+    oauth: Mapping[str, Any] = field(default_factory=dict)
     # 通用
     timeout: float = DEFAULT_CALL_TIMEOUT_SECONDS
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS
+    keepalive_interval: float | None = None
     tools_include: tuple[str, ...] | None = None
     tools_exclude: tuple[str, ...] = ()
+    tools_resources: bool = True
+    tools_prompts: bool = True
 
     def fingerprint(self) -> str:
         """配置指纹（含已插值的凭据 —— 换令牌即换指纹 ⇒ 缓存失效、连接重建）.
@@ -153,16 +190,21 @@ class MCPServerSpec:
             "cwd": self.cwd,
             "url": self.url,
             "headers": dict(self.headers),
+            "auth": self.auth,
+            "oauth": dict(self.oauth),
             "timeout": self.timeout,
             "connect_timeout": self.connect_timeout,
+            "keepalive_interval": self.keepalive_interval,
             "tools_include": None if self.tools_include is None else list(self.tools_include),
             "tools_exclude": list(self.tools_exclude),
+            "tools_resources": self.tools_resources,
+            "tools_prompts": self.tools_prompts,
         }
         blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
     def summary(self) -> dict[str, Any]:
-        """可安全打印的摘要（**不含任何 env / header 值**）· Log-safe summary."""
+        """可安全打印的摘要（**不含任何 env / header / oauth 值**）· Log-safe summary."""
         if self.transport == TRANSPORT_STDIO:
             target: dict[str, Any] = {"command": self.command, "args": list(self.args)}
         else:
@@ -174,6 +216,8 @@ class MCPServerSpec:
             "target": target,
             "env_keys": sorted(self.env),
             "header_names": sorted(self.headers),
+            "auth": self.auth,
+            "oauth_keys": sorted(self.oauth),
         }
 
 
@@ -320,26 +364,85 @@ def _check_stdio_fields(path: str, entry: Mapping[str, Any], issues: list[Config
         issues.append(ConfigIssue(f"{path}.cwd", "必须是字符串路径"))
     if "env" in entry:
         _check_str_mapping(entry.get("env"), f"{path}.env", issues, env_keys=True)
-    for forbidden in ("url", "headers"):
+    for forbidden in ("url", "headers", "auth", "oauth"):
         if forbidden in entry:
             issues.append(ConfigIssue(f"{path}.{forbidden}", "stdio server 不使用该字段"))
 
 
 def _check_http_fields(path: str, entry: Mapping[str, Any], issues: list[ConfigIssue]) -> None:
-    """Streamable HTTP 专属字段 · streamable-http-only fields."""
+    """Streamable HTTP / SSE 专属字段 · HTTP-family-only fields."""
+    transport_name = _infer_transport(entry) or "streamable-http"
     url = entry.get("url")
     if not isinstance(url, str) or not url.strip():
         issues.append(
-            ConfigIssue(f"{path}.url", "streamable-http server 必须写 url（http(s) 端点）")
+            ConfigIssue(f"{path}.url", f"{transport_name} server 必须写 url（http(s) 端点）")
         )
-    elif "${" not in url:
+    elif "$" not in url:
         # 含 ${VAR} 的 url 要等插值后才能判结构（在 _resolve_server 里再验一次）
         _check_resolved_url(url, f"{path}.url", issues)
     if "headers" in entry:
         _check_str_mapping(entry.get("headers"), f"{path}.headers", issues, env_keys=False)
     for forbidden in ("command", "args", "env", "cwd"):
         if forbidden in entry:
-            issues.append(ConfigIssue(f"{path}.{forbidden}", "streamable-http server 不使用该字段"))
+            issues.append(ConfigIssue(f"{path}.{forbidden}", f"{transport_name} server 不使用该字段"))
+    _check_auth_fields(path, entry, issues)
+
+
+def _check_auth_fields(path: str, entry: Mapping[str, Any], issues: list[ConfigIssue]) -> None:
+    """HTTP 认证方式（缺省 / ``oauth``）与 ``oauth`` 块 · HTTP auth validation."""
+    if "auth" in entry:
+        auth = entry.get("auth")
+        if not isinstance(auth, str) or auth.strip().lower() not in _AUTH_MODES:
+            issues.append(
+                ConfigIssue(
+                    f"{path}.auth",
+                    f"不支持的 auth {auth!r}（允许：{', '.join(repr(mode) for mode in _AUTH_MODES if mode)}）",
+                )
+            )
+    if "oauth" not in entry:
+        return
+    oauth = entry.get("oauth")
+    auth_mode = str(entry.get("auth") or "").strip().lower()
+    if auth_mode != "oauth":
+        issues.append(ConfigIssue(f"{path}.oauth", "oauth 配置需要同时写 auth: oauth"))
+    if not isinstance(oauth, Mapping):
+        issues.append(ConfigIssue(f"{path}.oauth", "必须是对象"))
+        return
+    for raw_key in oauth:
+        key = str(raw_key)
+        if key not in _ALLOWED_OAUTH_KEYS:
+            issues.append(
+                ConfigIssue(
+                    f"{path}.oauth.{key}",
+                    f"未知字段 {key!r}（允许：{', '.join(sorted(_ALLOWED_OAUTH_KEYS))}）",
+                )
+            )
+    for key in ("client_id", "client_secret", "redirect_uri", "redirect_host"):
+        if key in oauth and not isinstance(oauth.get(key), str):
+            issues.append(ConfigIssue(f"{path}.oauth.{key}", "必须是字符串"))
+    secret = oauth.get("client_secret")
+    if isinstance(secret, str) and "client_secret" in oauth and "${" not in secret:
+        issues.append(
+            ConfigIssue(
+                f"{path}.oauth.client_secret",
+                "oauth 里的 client_secret 只许写 ${VAR} 引用（值放 profile.env / shared.env），拒绝字面量凭据",
+            )
+        )
+    scopes = oauth.get("scopes")
+    if "scopes" in oauth and not (
+        isinstance(scopes, str)
+        or (isinstance(scopes, list) and all(isinstance(item, str) and item.strip() for item in scopes))
+    ):
+        issues.append(ConfigIssue(f"{path}.oauth.scopes", "必须是字符串或非空字符串列表"))
+    if "redirect_uri" in oauth and isinstance(oauth.get("redirect_uri"), str) and "$" not in oauth["redirect_uri"]:
+        _check_resolved_url(oauth["redirect_uri"], f"{path}.oauth.redirect_uri", issues)
+    port = oauth.get("redirect_port")
+    if "redirect_port" in oauth and (
+        not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535)
+    ):
+        issues.append(ConfigIssue(f"{path}.oauth.redirect_port", "必须是 1..65535 的整数"))
+    if "timeout" in oauth:
+        _check_seconds(oauth.get("timeout"), f"{path}.oauth.timeout", issues, minimum=0.001)
 
 
 def _check_resolved_url(url: str, path: str, issues: list[ConfigIssue]) -> None:
@@ -370,6 +473,9 @@ def _check_tools_field(path: str, entry: Mapping[str, Any], issues: list[ConfigI
     for key in ("include", "exclude"):
         if key in tools:
             _check_str_list(tools.get(key), f"{path}.tools.{key}", issues)
+    for key in ("resources", "prompts"):
+        if key in tools and not isinstance(tools.get(key), bool):
+            issues.append(ConfigIssue(f"{path}.tools.{key}", "必须是布尔值（true / false）"))
 
 
 def _check_server_entry(path: str, entry: Mapping[str, Any]) -> list[ConfigIssue]:
@@ -414,6 +520,13 @@ def _check_server_entry(path: str, entry: Mapping[str, Any]) -> list[ConfigIssue
         issues.append(ConfigIssue(f"{path}.enabled", "必须是布尔值"))
     if "timeout" in entry:
         _check_seconds(entry.get("timeout"), f"{path}.timeout", issues, minimum=0.001)
+    if "keepalive_interval" in entry:
+        _check_seconds(
+            entry.get("keepalive_interval"),
+            f"{path}.keepalive_interval",
+            issues,
+            minimum=0.001,
+        )
     _check_tools_field(path, entry, issues)
     return issues
 
@@ -571,17 +684,49 @@ def _resolve_server(
 
     tools_include: tuple[str, ...] | None = None
     tools_exclude: tuple[str, ...] = ()
+    tools_resources = True
+    tools_prompts = True
     tools = entry.get("tools")
     if isinstance(tools, Mapping):
         if "include" in tools:
             tools_include = _string_tuple(tools.get("include"))
         tools_exclude = _string_tuple(tools.get("exclude"))
+        tools_resources = bool(tools.get("resources", True))
+        tools_prompts = bool(tools.get("prompts", True))
+
+    keepalive_raw = entry.get("keepalive_interval")
+    keepalive_interval = (
+        float(keepalive_raw)
+        if isinstance(keepalive_raw, (int, float))
+        and not isinstance(keepalive_raw, bool)
+        and float(keepalive_raw) > 0
+        else None
+    )
+    auth_mode = str(entry.get("auth") or "").strip().lower()
 
     def interp(text: str, sub_path: str) -> str:
         if not enabled:
             # 已禁用的 server 不连接、不注册 —— 不做插值（避免为一个不用的 server 报缺变量）
             return text
         return _interpolate_text(text, path=sub_path, env=env, issues=issues)
+
+    oauth_map: dict[str, Any] = {}
+    raw_oauth = entry.get("oauth")
+    if isinstance(raw_oauth, Mapping) and enabled:
+        for raw_key, raw_value in raw_oauth.items():
+            key = str(raw_key)
+            sub_path = f"{path}.oauth.{key}"
+            if isinstance(raw_value, str):
+                oauth_map[key] = interp(raw_value, sub_path)
+            elif isinstance(raw_value, list):
+                oauth_map[key] = [
+                    interp(str(item), f"{sub_path}[{index}]")
+                    for index, item in enumerate(raw_value)
+                ]
+            else:
+                oauth_map[key] = raw_value
+    elif isinstance(raw_oauth, Mapping):
+        oauth_map = {str(k): v for k, v in raw_oauth.items()}
 
     if transport == TRANSPORT_STDIO:
         command = interp(str(entry.get("command") or ""), f"{path}.command")
@@ -605,11 +750,14 @@ def _resolve_server(
             cwd=cwd,
             timeout=timeout,
             connect_timeout=connect_timeout,
+            keepalive_interval=keepalive_interval,
             tools_include=tools_include,
             tools_exclude=tools_exclude,
+            tools_resources=tools_resources,
+            tools_prompts=tools_prompts,
         )
 
-    if transport == TRANSPORT_STREAMABLE_HTTP:
+    if transport in (TRANSPORT_STREAMABLE_HTTP, TRANSPORT_SSE):
         url = interp(str(entry.get("url") or ""), f"{path}.url")
         if enabled and url:
             _check_resolved_url(url, f"{path}.url", issues)
@@ -626,10 +774,15 @@ def _resolve_server(
             enabled=enabled,
             url=url,
             headers=headers,
+            auth=auth_mode,
+            oauth=oauth_map,
             timeout=timeout,
             connect_timeout=connect_timeout,
+            keepalive_interval=keepalive_interval,
             tools_include=tools_include,
             tools_exclude=tools_exclude,
+            tools_resources=tools_resources,
+            tools_prompts=tools_prompts,
         )
 
     # 传输推断不出来（静态检查已报过 issue）：占位 spec，调用方会因 issues 抛错
@@ -639,8 +792,11 @@ def _resolve_server(
         enabled=enabled,
         timeout=timeout,
         connect_timeout=connect_timeout,
+        keepalive_interval=keepalive_interval,
         tools_include=tools_include,
         tools_exclude=tools_exclude,
+        tools_resources=tools_resources,
+        tools_prompts=tools_prompts,
     )
 
 
