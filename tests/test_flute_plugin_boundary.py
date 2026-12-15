@@ -233,7 +233,11 @@ def _flute_handler_namespace(deliver_results, process_results):
     # 过程面归属（工具行分流）：`_on_flute_message` 在回合开始 `note_turn_origin(...)`、
     # 回合末 `clear_turn_origin(...)` —— 用**真函数**（只动 contextvars，无进程级副作用；
     # 替身反而会掩盖「置位/清理没成对」这类接线错误）。
-    from shepherd.gateway.status import clear_turn_origin, note_turn_origin
+    from shepherd.gateway.status import (
+        clear_turn_origin,
+        note_turn_origin,
+        origin_is_agent,
+    )
 
     ns: dict = {
         "time": time,
@@ -246,6 +250,7 @@ def _flute_handler_namespace(deliver_results, process_results):
         # 过程面归属：回合上下文（contextvars）置位 / 清理 —— 真函数，见上。
         "note_turn_origin": note_turn_origin,
         "clear_turn_origin": clear_turn_origin,
+        "origin_is_agent": origin_is_agent,
     }
 
     class _Gateway:

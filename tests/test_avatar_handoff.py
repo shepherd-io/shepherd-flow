@@ -481,8 +481,9 @@ class TestScenarioAThroughRealPipeline:
     async def test_avatar_wake_records_handoff_for_the_host(self, feishu_harness, env, capsys):
         """⭐ 场景 A：牧笛入站 → 唤醒分身（真号数 1）→ 结束 ⇒ **本体收到结论**。
 
-        同时验证 ③ 的前半：达那条牧笛回包**落到了本体的飞书 home channel**
-        （`docs/design/gateway.md §8.2` 的回落）且署名在前、正文逐字不变。
+        **A2A 契约（issue #107）**：牧笛回包是 A2A 回合 ⇒ **不得**改道进本体飞书
+        home channel（隐式回落对人不可见）—— 结论经回注收件箱交给本体，人类可见
+        路径只走显式协议 closure。证据：飞书**零请求** + 回注 1 条。
         """
         # 脉络锚点：真绑一条 Story 到本会话（生产里由桥接层的 _ensure_story 绑定 ——
         # 唤醒时 ``session_story_id`` 就是这么拿到脉络的）
@@ -513,16 +514,10 @@ class TestScenarioAThroughRealPipeline:
         # 记忆闸门没跑 ⇒ 未判（**不是**「不用归档」）
         assert rec["needs_archive"] is None
 
-        # ── 飞书请求体：署名（给人看）＋ 来源标记 ＋ 正文逐字不变 ──
+        # ── A2A 契约（issue #107）：牧笛回包**不得**改道进本体 home channel ──
         sends = _message_sends(feishu_harness.captured)
-        assert len(sends) == 1, f"应恰好回落一条：{sends}"
-        payload = sends[0]["json"]
-        assert payload["receive_id"] == HOME, "回包没落到本体的 home channel"
-        text = _visible_text(payload)
-        lines = text.splitlines()
-        assert lines[0] == BYLINE, f"缺署名前导行：{lines[0]!r}"
+        assert sends == [], f"A2A 回包漏进了人类 home channel：{sends}"
         print(f"\n[实测] 分身（{BYLINE}）结束 ⇒ 本体收到的结论：\n{rec['summary']}")
-        print(f"\n[实测] 同时人类在 home channel 看到：\n  {text.replace(chr(10), chr(10) + '  ')}")
 
         # ── 出站登记：署名给人看、归属给路由 ⇒ 回复回到本体，不悬空 ──
         from shepherd.gateway.adapter_base import SendResult as _SR
@@ -893,15 +888,9 @@ class TestHandoffLayerIsToggleable:
         assert results[0]["outbound_identity"] == BYLINE
         assert results[0]["outbound_owner"] == HOST, "归属绑定不该被开关影响（它是路由事实）"
 
-        # ③ 人类看到的正文：署名前导行 + 正文 + 恰好一条回落 home channel
+        # ③ A2A 回包不改道人类 home channel（issue #107；开关只控回注层，不影响闸门）
         sends = _message_sends(feishu_harness.captured)
-        assert len(sends) == 1, f"关掉后投递次数变了：{sends}"
-        payload = sends[0]["json"]
-        assert payload["receive_id"] == HOME
-        text = _visible_text(payload)
-        assert text.splitlines()[0] == BYLINE, "关掉后署名前导行消失 ⇒ 动了既有流程"
-        assert BODY in text
-        print(f"\n[实测] 开关关闭时的出站正文（既有流程逐字保持）：\n{text}")
+        assert sends == [], f"关掉后 A2A 回包仍漏进人类 home channel：{sends}"
 
 
 # ══════════════════════════════════════════════════════════════════════

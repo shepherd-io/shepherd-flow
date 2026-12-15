@@ -110,6 +110,7 @@ from shepherd.gateway.core import (
     END_REASON_STORY_SWITCH,
 )
 from shepherd.gateway.status import StatusReporter
+from shepherd.gateway.status import origin_is_agent
 from shepherd.gateway.status import clear_turn_origin, note_turn_origin, route_tool_lines_to
 from shepherd.gateway.people_lookup import (
     decided_by_display,
@@ -5773,14 +5774,13 @@ def _flute_reply_disposition(
 def _flute_origin_is_agent(origin: str) -> bool:
     """``origin`` 是否指向**另一个智能体**（A2A 角度）· Is the peer an agent?
 
-    判据与 :func:`_flute_reply_disposition` ① **同一个轴**（`origin` 前缀），但那个
-    判据函数因测试要 AST 单独提取而**必须自含**（它的 ① 分支仍写字面量）；
-    本函数给**其它读方**用 —— 目前是状态层的「过程面归属」（工具行要不要上报）：
-    A2A 没有人类观众，过程面不上报。
+    **委托给唯一定义** :func:`shepherd.gateway.status.origin_is_agent`（与
+    ``_flute_reply_disposition`` ① 同一个轴，也与跨平台回落闸门
+    ``core._inbound_is_a2a`` 同一个实现 —— 角度判据只有一份）。
 
     归属未知（空串 / 其它前缀）⇒ ``False``（**不发明角度**，与判据函数同一条纪律）。
     """
-    return str(origin or "").startswith("flute:")
+    return origin_is_agent(origin)
 
 
 async def _finalize_flute_round(flute_adapter, inbound_msg) -> None:

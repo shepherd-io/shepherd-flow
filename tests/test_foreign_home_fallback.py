@@ -26,6 +26,14 @@
 （只桩掉 HTTP 出口与 token）—— 证据落在 **飞书请求体**（``receive_id`` +
 人类真正看到的那段字）上，不是模块内部变量。判据本体（``_adapter_owns_channel``）
 的完整矩阵仍在 ``tests/test_channel_scoped_delivery.py``。
+
+**🔴 A2A 闸门（issue #107）**：回落只对**真正的跨平台入站**（微信等非牧笛、非本层
+适配器的平台）成立。牧笛总线来的消息是 **A2A 回合**（对端是另一个智能体）—— A2A
+的产出只以显式协议 closure 返回给对端，**绝不改道 human home channel**（含
+agent 正文 / CoT / memory-gate feedback / review 回执，所有 kind 一律不投）。
+验收 ③：即使帧里的 ``origin`` 不以 ``flute:`` 开头，也不得改道 —— 角度取
+轴于入站平台/对端（``_inbound_is_a2a`` 复用 ``status.origin_is_agent``）。
+本文件同时钉住：A2A 闸门（零飞书请求 + 留痕）与真实跨平台回落（逐字不变）。
 """
 
 from __future__ import annotations
@@ -49,8 +57,10 @@ from shepherd.gateway.adapter_base import (  # noqa: E402
 )
 from shepherd.gateway.core import (  # noqa: E402
     GatewayCore,
+    SessionManager,
     _fallback_source_mark,
     _flute_peer,
+    _inbound_is_a2a,
 )
 from shepherd.gateway.delivery import (  # noqa: E402
     KIND_FRAMEWORK_EVENT,
@@ -161,7 +171,7 @@ class _SpyFluteAdapter(PlatformAdapter):
 # ══════════════════════════════════════════════════════════════════════
 
 
-def _bridged_flute_payload(msg_type: str = "query") -> dict:
+def _bridged_flute_payload(msg_type: str = "query", origin: str | None = None) -> dict:
     """牧笛帧桥成**飞书形态**后的 ``raw_payload``（与 run_feishu 组装同形）。"""
     return {
         "event": {
@@ -183,12 +193,14 @@ def _bridged_flute_payload(msg_type: str = "query") -> dict:
             "sender": PEER,
             "channel_id": FLUTE_CHAT,
             "conversation_id": "conv-c45e72d64142414d",
-            "origin": f"feishu:{FEISHU_HUMAN_CHAT}",
+            "origin": (
+                f"feishu:{FEISHU_HUMAN_CHAT}" if origin is None else origin
+            ),
         },
     }
 
 
-def _bridged_flute_msg(msg_type: str = "query") -> InboundMessage:
+def _bridged_flute_msg(msg_type: str = "query", origin: str | None = None) -> InboundMessage:
     return InboundMessage(
         platform="feishu",  # ← 解析它的适配器自报（真源在载荷里）
         message_id=MESSAGE_ID,
@@ -196,7 +208,32 @@ def _bridged_flute_msg(msg_type: str = "query") -> InboundMessage:
         chat_id=BRIDGED_FLUTE_CHAT,
         chat_type="dm",
         content=BODY,
-        raw_payload=_bridged_flute_payload(msg_type),
+        raw_payload=_bridged_flute_payload(msg_type, origin),
+    )
+
+
+#: 真正的跨平台入站（非牧笛 A2A、非本层飞书适配器）—— 回落机制的验收对象
+FOREIGN_CHAT = "wechat:wx_human_1"
+FOREIGN_PEER = "wx_peer_1"
+FOREIGN_MESSAGE_ID = "wx-1"
+
+
+def _foreign_msg() -> InboundMessage:
+    """跨平台入站（微信）⇒ 仍走 home-channel 回落（docs/design/gateway.md §8.2）。"""
+    return InboundMessage(
+        platform="wechat",
+        message_id=FOREIGN_MESSAGE_ID,
+        user_id=FOREIGN_PEER,
+        chat_id=FOREIGN_CHAT,
+        chat_type="dm",
+        content=BODY,
+        raw_payload={"type": "chat"},
+    )
+
+
+def _foreign_user() -> PlatformUser:
+    return PlatformUser(
+        user_id=FOREIGN_PEER, display_name=FOREIGN_PEER, platform="wechat", raw={}
     )
 
 
@@ -245,7 +282,7 @@ def _core(adapter, *, home: str = PEER_HOME, profile_id: str = PROFILE) -> Gatew
     return core
 
 
-async def _run_step6(core, msg, *, identity=AVATAR) -> dict:
+async def _run_step6(core, msg, *, identity=AVATAR, user=None) -> dict:
     """真跑步骤⑥（``_process_for_profile``）：只桩掉 Agent 推理与 DB。"""
     sm = MagicMock()
     sm.load_messages.return_value = []
@@ -265,7 +302,7 @@ async def _run_step6(core, msg, *, identity=AVATAR) -> dict:
     else:
         OI.clear()
     try:
-        return await core._process_for_profile(msg, _user(), "sess-1", PROFILE)
+        return await core._process_for_profile(msg, user or _user(), "sess-1", PROFILE)
     finally:
         OI.clear()
 
@@ -288,7 +325,7 @@ async def test_acceptance1_flute_reply_lands_on_feishu_home_channel(
     adapter, captured = feishu_egress
     core = _core(adapter)
 
-    result = await _run_step6(core, _bridged_flute_msg())
+    result = await _run_step6(core, _foreign_msg(), user=_foreign_user())
     out = capsys.readouterr().out
 
     assert result["response"] == f"✅ {BODY}"
@@ -300,23 +337,23 @@ async def test_acceptance1_flute_reply_lands_on_feishu_home_channel(
     assert call["url"].startswith("https://open.feishu.cn/open-apis/im/v1/messages")
     assert payload["receive_id"] == PEER_HOME, "没落到某智能体 B 的 home channel"
     assert payload["receive_id"] != MUYANGREN_HOME, "落到了别人的 home channel"
-    assert FLUTE_CHAT not in json.dumps(payload), "牧笛通道 id 又进了飞书 API（=400）"
+    assert FOREIGN_CHAT not in json.dumps(payload), "跨平台通道 id 进了飞书 API（=400）"
 
     text = _visible_text(payload)
     lines = text.splitlines()
-    print("\n[实测] 真 FeishuAdapter → 飞书请求体（牧笛 → 某智能体 B home channel）：")
+    print("\n[实测] 真 FeishuAdapter → 飞书请求体（跨平台（微信）→ 某智能体 B home channel）：")
     print(f"  receive_id = {payload['receive_id']}   msg_type = {payload['msg_type']}")
     print("  " + text.replace("\n", "\n  "))
     # ② 两者都要有：身份前缀（哪一号在说）+ 来源标记（这条从哪儿来）
     assert lines[0] == "agent-b·3号", f"缺出站身份前缀：{lines[0]!r}"
-    assert lines[1] == f"📨 来自牧笛（来自 {PEER}）", f"缺来源标记：{lines[1]!r}"
+    assert lines[1] == f"📨 来自微信（来自 {FOREIGN_PEER}）", f"缺来源标记：{lines[1]!r}"
     # 正文逐字不变（与人类通道发出去的是同一份：✅ 完成前缀 + 原文）
     assert text.split("\n", 2)[2] == f"✅ {BODY}"
 
     # ③ 留痕：哪条消息 / 原目标是什么 / 回落到哪
     assert "fallback agent response delivery" in out
-    assert MESSAGE_ID in out
-    assert BRIDGED_FLUTE_CHAT in out
+    assert FOREIGN_MESSAGE_ID in out
+    assert FOREIGN_CHAT in out
     assert PEER_HOME in out
     assert "skip agent response delivery" not in out
 
@@ -325,7 +362,7 @@ async def test_acceptance1_was_a_skip_before_now_delivers(feishu_egress, capsys)
     """对偶：修复前的行为是「只留一行 skip、飞书零请求」——如今必须有请求。"""
     adapter, captured = feishu_egress
     core = _core(adapter)
-    await _run_step6(core, _bridged_flute_msg("answer"))
+    await _run_step6(core, _foreign_msg(), user=_foreign_user())
     capsys.readouterr()
     assert captured, "跨平台入站又被静默丢弃了（本卡回归）"
 
@@ -340,7 +377,7 @@ async def test_acceptance2_unconfigured_home_channel_warns(feishu_egress, capsys
     adapter, captured = feishu_egress
     core = _core(adapter, home="")
 
-    await _run_step6(core, _bridged_flute_msg())
+    await _run_step6(core, _foreign_msg(), user=_foreign_user())
     out = capsys.readouterr().out
 
     assert captured == [], "没配 home channel 却投出去了一条（会 400 / 发错人）"
@@ -348,7 +385,7 @@ async def test_acceptance2_unconfigured_home_channel_warns(feishu_egress, capsys
     assert "⚠️ no home_channel fallback for agent response" in out
     assert "deployment.home_channel.feishu_chat_id" in out
     # 告警必须能定位「哪条消息没送到人眼前」
-    assert MESSAGE_ID in out and BRIDGED_FLUTE_CHAT in out
+    assert FOREIGN_MESSAGE_ID in out and FOREIGN_CHAT in out
     assert f"profile {PROFILE!r}" in out
 
 
@@ -382,7 +419,7 @@ async def test_acceptance2_probe_failure_is_swallowed(feishu_egress, capsys):
 
     # 「未配」⇒ 跳过分支：不投 + 告警（用空 home 的等价形态验证）
     core._load_config = _cfg_empty
-    await _run_step6(core, _bridged_flute_msg())
+    await _run_step6(core, _foreign_msg(), user=_foreign_user())
     out = capsys.readouterr().out
     assert captured == []
     assert "⚠️ no home_channel fallback for agent response" in out
@@ -527,7 +564,7 @@ async def test_gate_and_review_receipts_fall_back_too(feishu_egress, capsys):
     core._review_agent = _review_stub()
     _pipeline_stubs(core)
 
-    results = await core._run_processing_pipeline(_bridged_flute_msg(), _user())
+    results = await core._run_processing_pipeline(_foreign_msg(), _foreign_user())
     out = capsys.readouterr().out
 
     assert len(results) == 1
@@ -535,7 +572,7 @@ async def test_gate_and_review_receipts_fall_back_too(feishu_egress, capsys):
     for call in captured:
         assert call["json"]["receive_id"] == PEER_HOME
         text = _visible_text(call["json"])
-        assert text.startswith("📨 来自牧笛（来自 shepherd:muyangren）")
+        assert text.startswith(f"📨 来自微信（来自 {FOREIGN_PEER}）")
     texts = " ".join(_visible_text(c["json"]) for c in captured)
     assert "记住 2 条" in texts and "reviewed" in texts
     assert "skip memory-gate feedback delivery" not in out
@@ -551,7 +588,7 @@ async def test_gate_receipts_warn_when_home_channel_missing(feishu_egress, capsy
     core._review_agent = _review_stub()
     _pipeline_stubs(core)
 
-    await core._run_processing_pipeline(_bridged_flute_msg(), _user())
+    await core._run_processing_pipeline(_foreign_msg(), _foreign_user())
     out = capsys.readouterr().out
 
     assert captured == []
@@ -689,7 +726,7 @@ async def test_acceptance3_no_reroute_to_home_during_the_summarise_turn(
     try:
         assert SM.reroute_blocked(PROFILE) is True, "回合内应判为「不许改道」"
         delivered = await core._deliver_foreign_channel_to_home(
-            _bridged_flute_msg(),
+            _foreign_msg(),
             PROFILE,
             BODY,
             what="agent response",
@@ -702,7 +739,7 @@ async def test_acceptance3_no_reroute_to_home_during_the_summarise_turn(
     assert delivered is False, "改道被拦时不得报「已投递」"
     assert captured == [], "汇报回合内又把对端消息改道给人类了（污染人类视图）"
     assert "refused home-channel reroute" in out, "不改道必须留痕（不得静默）"
-    assert MESSAGE_ID in out or BRIDGED_FLUTE_CHAT in out, "留痕必须能定位是哪一条"
+    assert FOREIGN_MESSAGE_ID in out or FOREIGN_CHAT in out, "留痕必须能定位是哪一条"
     assert "fallback agent response delivery" not in out, "拦住了却还打了回落成功行"
 
 
@@ -715,7 +752,7 @@ async def test_acceptance3_receipts_and_plain_runs_still_fall_back(feishu_egress
     assert _open_summarise_turn()
     try:
         assert await core._deliver_foreign_channel_to_home(
-            _bridged_flute_msg(),
+            _foreign_msg(),
             PROFILE,
             BODY,
             what="memory-gate feedback",
@@ -729,7 +766,7 @@ async def test_acceptance3_receipts_and_plain_runs_still_fall_back(feishu_egress
     # ② 无回合（常规态）＋ 回复正文 ⇒ 照旧回落（接线前行为逐字不变）
     assert SM.active_turn(agent=PROFILE) is None
     assert await core._deliver_foreign_channel_to_home(
-        _bridged_flute_msg(), PROFILE, BODY, what="agent response", kind=KIND_RESPONSE,
+        _foreign_msg(), PROFILE, BODY, what="agent response", kind=KIND_RESPONSE,
     ) is True, "非汇报回合的回落被误拦了（回归）"
     assert len(captured) == 2
 
@@ -754,7 +791,7 @@ async def test_acceptance3_the_switch_can_be_removed(feishu_egress, capsys, monk
     try:
         assert SM.reroute_blocked(PROFILE) is False, "开关关掉后不该再拦"
         assert await core._deliver_foreign_channel_to_home(
-            _bridged_flute_msg(), PROFILE, BODY, what="agent response", kind=KIND_RESPONSE,
+            _foreign_msg(), PROFILE, BODY, what="agent response", kind=KIND_RESPONSE,
         ) is True
     finally:
         SM.reset_turns()
@@ -778,3 +815,109 @@ def test_acceptance3_reroute_judgement_is_fail_closed(monkeypatch):
         assert SM.reroute_blocked(PROFILE) is True
     finally:
         SM.reset_turns()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 🔴 A2A 闸门（issue #107）：牧笛/智能体回合 ⇒ 绝不改道 human home channel
+# ══════════════════════════════════════════════════════════════════════
+#
+# 契约：A2A 的产出只以**显式协议 closure**（declare_closure → deliver/answer）返回
+# 给对端；answer 正文 / CoT / memory-gate feedback / review 回执都不该落进人类
+# home channel —— 这一轮没有人类在等。判据是**唯一**的 ``_inbound_is_a2a``
+# （入站真实平台 = flute 或 origin 命中 A2A 角度 ``status.origin_is_agent``）。
+
+
+def test_inbound_is_a2a_matrix():
+    """唯一闸门判据矩阵：牧笛平台或 A2A origin ⇒ True；人类飞书/微信 ⇒ False。"""
+    assert _inbound_is_a2a(_bridged_flute_msg()) is True
+    # 验收③：即使 origin 不以 flute: 开头（飞书人类会话 / 空 / cron），仍判 A2A
+    assert _inbound_is_a2a(_bridged_flute_msg(origin="")) is True
+    assert _inbound_is_a2a(_bridged_flute_msg(origin="cron")) is True
+    assert _inbound_is_a2a(
+        _bridged_flute_msg(origin=f"feishu:{FEISHU_HUMAN_CHAT}")
+    ) is True
+    # 其它平台 + origin 指向智能体 ⇒ A2A（同一个轴 origin_is_agent）
+    foreign_agent_origin = InboundMessage(
+        platform="wechat",
+        message_id="wx-2",
+        user_id="u",
+        chat_id=FOREIGN_CHAT,
+        chat_type="dm",
+        content=BODY,
+        raw_payload={"origin": "flute:shepherd:peer"},
+    )
+    assert _inbound_is_a2a(foreign_agent_origin) is True
+    # 真正的跨平台入站 / 人类飞书 ⇒ 不是 A2A（回落仍成立）
+    assert _inbound_is_a2a(_foreign_msg()) is False
+    assert _inbound_is_a2a(_feishu_msg()) is False
+
+
+@pytest.mark.parametrize("kind", [KIND_RESPONSE, KIND_FRAMEWORK_EVENT])
+@pytest.mark.parametrize(
+    "origin", [f"feishu:{FEISHU_HUMAN_CHAT}", "flute:shepherd:peer-a", "", "cron"]
+)
+async def test_a2a_turn_never_reroutes_to_home(
+    feishu_egress, capsys, kind, origin
+):
+    """⭐ A2A 回合：所有 kind、所有 origin ⇒ 飞书零请求 + 一行留痕 + 不报已回落。"""
+    adapter, captured = feishu_egress
+    core = _core(adapter)
+
+    delivered = await core._deliver_foreign_channel_to_home(
+        _bridged_flute_msg(origin=origin),
+        PROFILE,
+        BODY,
+        what="agent response",
+        kind=kind,
+    )
+    out = capsys.readouterr().out
+
+    assert delivered is False
+    assert captured == [], f"A2A 回合改道进了人类 home channel：{captured}"
+    assert "A2A turn — no home-channel reroute" in out
+    assert MESSAGE_ID in out and BRIDGED_FLUTE_CHAT in out
+    assert "fallback" not in out, "拦住了却还打了回落成功行"
+
+
+async def test_a2a_pipeline_feedback_never_reaches_home(feishu_egress, capsys):
+    """A2A 回合的记忆闸门/审查回执同样零投递；会话行 platform 记 flute（④）。"""
+    adapter, captured = feishu_egress
+    core = _core(adapter)
+    core._memory_gate = _gate_stub()
+    core._review_agent = _review_stub()
+    _pipeline_stubs(core)
+
+    results = await core._run_processing_pipeline(_bridged_flute_msg(), _user())
+    out = capsys.readouterr().out
+
+    assert len(results) == 1
+    assert captured == [], f"A2A 回执漏进人类 home channel：{captured}"
+    assert out.count("A2A turn — no home-channel reroute") == 2
+    assert "fallback" not in out and "skip" not in out
+    # 会话行的 platform = 入站真实平台（flute），不是写死的 feishu
+    assert core.session_manager.get_or_create.call_args.kwargs["platform"] == "flute"
+
+
+async def test_feishu_pipeline_records_feishu_platform(feishu_egress):
+    """回归：人类飞书入站 ⇒ 会话行 platform 仍是 feishu。"""
+    adapter, _ = feishu_egress
+    core = _core(adapter)
+    _pipeline_stubs(core)
+
+    await core._run_processing_pipeline(_feishu_msg(), _user())
+    assert core.session_manager.get_or_create.call_args.kwargs["platform"] == "feishu"
+
+
+def test_session_row_persists_inbound_platform(tmp_path):
+    """真 SessionManager：platform 参数写进 sessions.platform（缺省仍是 feishu）。"""
+    import sqlite3
+
+    db = str(tmp_path / "runtime.db")
+    sm = SessionManager(db_path=db, ttl=3600)
+    sm.ensure_schema()
+    sid_flute = sm.get_or_create("u1", "dm:x:y", "dm", "agent-b", platform="flute")
+    sid_feishu = sm.get_or_create("u2", "oc_host", "dm", "agent-b")
+    with sqlite3.connect(db) as conn:
+        rows = dict(conn.execute("SELECT id, platform FROM sessions").fetchall())
+    assert rows[sid_flute] == "flute"
+    assert rows[sid_feishu] == "feishu"

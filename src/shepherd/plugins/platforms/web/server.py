@@ -768,8 +768,8 @@ async def _healthz(request: web.Request) -> web.Response:
 def _latest_web_session_id(user: str) -> str:
     """读内核 runtime.db，找这个用户最近的会话（只读，失败就返回空）。
 
-    注意：sessions.platform 由 profile 配置写死，别拿它区分通道 —— 这里按
-    用户 + 更新时间取，真正的「哪次是网页」由 web_session_map 记录。
+    注意：sessions.platform 只记入站平台（历史行恒为 feishu），别拿它区分具体通道
+    —— 这里按用户 + 更新时间取，真正的「哪次是网页」由 web_session_map 记录。
     """
     from shepherd.paths import get_runtime_db_path
 

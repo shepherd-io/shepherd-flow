@@ -553,6 +553,7 @@ class TestGatewayWiring:
     def test_agent_predicate_agrees_with_disposition(self):
         """`_flute_origin_is_agent` 与判据函数的 ① **同一个轴**（防漂移）."""
         ns: dict = {}
+        from shepherd.gateway.status import origin_is_agent as _origin_is_agent
         tree = ast.parse(RUN_FEISHU_SRC.read_text(encoding="utf-8"))
         wanted = {"_flute_origin_is_agent", "_flute_reply_disposition"}
         body = [
@@ -562,9 +563,79 @@ class TestGatewayWiring:
             and node.name in wanted
         ]
         assert {node.name for node in body} == wanted
+        # `_flute_origin_is_agent` 委托给唯一定义（status.origin_is_agent）
+        ns["origin_is_agent"] = _origin_is_agent
         exec(compile(ast.Module(body=body, type_ignores=[]), "<rf:a2a>", "exec"), ns)
         is_agent, disposition = ns["_flute_origin_is_agent"], ns["_flute_reply_disposition"]
         for origin in ("flute:shepherd:muyangren", "flute:", "feishu:oc_x", "", "cron"):
             assert is_agent(origin) == (
                 disposition("deliver", origin, False)[1] == "no-a2a-auto-return"
             ), f"角度判据漂移：origin={origin!r}"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# A2A 闸门（issue #107）：对端是智能体 ⇒ 过程面零输出到飞书人类会话
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestA2AGate:
+    """A2A 回合（``peer_is_agent=True``）⇒ CoT 思考卡 / 文本工具行 / 框架事件全零输出.
+
+    判据复用回合归属（``current_turn_origin().peer_is_agent``）—— 与
+    ``_flute_origin_is_agent`` 同一个轴；**不**在报告器里另判 origin 字符串。
+    """
+
+    def _reporter(self):
+        feishu_adapter = _FeishuStub()
+        r = FeishuStatusReporter(
+            "zh", adapter=feishu_adapter, chat_id="oc_human", throttle_sec=0
+        )
+        return r, feishu_adapter
+
+    def test_a2a_turn_sends_no_tool_line_or_cot(self, monkeypatch, capsys):
+        from shepherd.gateway import feishu_cot
+
+        monkeypatch.setattr(feishu_cot, "mode", lambda *a, **k: feishu_cot.MODE_COT)
+        cot_calls: list[str] = []
+        monkeypatch.setattr(
+            feishu_cot,
+            "tool_start",
+            lambda *a, **k: (cot_calls.append("start"), True)[1],
+        )
+        monkeypatch.setattr(
+            feishu_cot, "tool_end", lambda *a, **k: cot_calls.append("end")
+        )
+        r, adapter = self._reporter()
+        token = note_turn_origin(
+            "flute", chat_id="oc_human", conversation_id=CV, peer_is_agent=True
+        )
+        try:
+            r.tool_called("terminal", {"command": "ls"})
+            r.tool_done("terminal", {"command": "ls"}, result="ok", force=True)
+            r.emit("error", "boom")
+            r.framework_tool_event(
+                "story",
+                {"title": "t", "id": "st_1"},
+                result='{"status": "created", "id": "st_1", "title": "t"}',
+            )
+        finally:
+            clear_turn_origin(token)
+        out = capsys.readouterr().out
+
+        assert adapter.sent == [], "A2A 回合的过程面漏进了飞书人类会话"
+        assert cot_calls == [], "A2A 回合还在往飞书写 CoT 思考卡"
+        assert "⛔ A2A turn — no CoT/tool output to Feishu" in out
+        assert out.count("⛔ A2A turn") == 1, "每回合只留一行痕"
+
+    def test_non_agent_flute_turn_is_not_gated(self, capsys):
+        """对偶：``peer_is_agent=False``（牧笛通道但不是 A2A）⇒ 报告器本体照旧发送."""
+        r, adapter = self._reporter()
+        token = note_turn_origin(
+            "flute", chat_id="oc_human", conversation_id=CV, peer_is_agent=False
+        )
+        try:
+            r.tool_called("terminal", {"command": "ls"})
+        finally:
+            clear_turn_origin(token)
+        capsys.readouterr()
+        assert adapter.sent == [("oc_human", "💻 终端: ls")]

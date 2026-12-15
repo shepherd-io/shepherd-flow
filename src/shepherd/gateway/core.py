@@ -44,7 +44,12 @@ from shepherd.gateway import group_topic
 from shepherd.gateway import outbound_identity
 from shepherd import flute_closure
 from shepherd import flute_target
-from shepherd.gateway.status import StatusReporter, NullStatusReporter, get_reporter
+from shepherd.gateway.status import (
+    StatusReporter,
+    NullStatusReporter,
+    get_reporter,
+    origin_is_agent,
+)
 from shepherd.origin import set_origin, resolve_origin, build_origin_injection
 from shepherd import rollout as rollout_flags
 
@@ -391,6 +396,34 @@ def _inbound_platform(msg) -> str:
         return "flute"
     platform = getattr(msg, "platform", "") or ""
     return platform if isinstance(platform, str) else ""
+
+
+def _inbound_is_a2a(msg) -> bool:
+    """这条入站是不是 **A2A 回合**（对端是另一个智能体）· Is this inbound A2A?
+
+    issue #107 的**唯一**闸门判据（跨平台回落 / CoT / memory-gate feedback 共用；
+    不按调用点各写一套）：
+
+    - 入站**真实平台** :func:`_inbound_platform` 为 ``"flute"`` ⇒ 牧笛总线
+      （agent-to-agent）来的消息。验收 ③：即使帧里的 ``origin`` 不以 ``flute:``
+      开头，也不得把 agent-response 改道给人类（角度取自入站平台/对端，不只靠
+      ``origin`` 字符串）；
+    - 或 ``origin`` 命中 A2A 角度 :func:`shepherd.gateway.status.origin_is_agent`
+      （与 ``run_feishu._flute_origin_is_agent`` 同一个轴 / 同一个实现）。
+
+    判据故障 ⇒ ``False``（保持接线前行为：绝不因探针故障拦掉人类入站）。
+    """
+    try:
+        if _inbound_platform(msg) == "flute":
+            return True
+        origin = _flute_original(msg).get("origin", "")
+        if not origin:
+            raw = getattr(msg, "raw_payload", None)
+            if isinstance(raw, dict):
+                origin = raw.get("origin", "")
+        return origin_is_agent(str(origin or ""))
+    except Exception:  # noqa: BLE001 - 判据故障按非 A2A 处理
+        return False
 
 
 # ── 跨平台回落：来源标记 · Cross-platform fallback: source mark ─────────────
@@ -1713,6 +1746,7 @@ class SessionManager:
         legacy_user_ids: tuple[str, ...] = (),
         topic_id: str = "",
         project_id: str = "",
+        platform: str = "",
     ) -> str:
         """Return an existing session id or create a new one.
 
@@ -1796,6 +1830,7 @@ class SessionManager:
                 key=key,
                 user_id=user_id,
                 now=now,
+                platform=platform,
             )
 
         # 0.5 Identity-sticky session: 同一个人 → 同一段对话（跨通道：飞书 / 网页）。
@@ -1962,6 +1997,7 @@ class SessionManager:
                 session_id, user_id, chat_id, chat_type, profile_id,
                 root_session_id=root_id, parent_session_id=parent_id,
                 topic_id=topic_id,
+                platform=platform,
             )
             self._write_binding(profile_id, user_id, session_id, chat_type, topic_id)
 
@@ -2094,6 +2130,7 @@ class SessionManager:
         key: str,
         user_id: str,
         now: float,
+        platform: str = "",
     ) -> str:
         """开一段新的共享会话（新世代）· Open a new generation of the shared session.
 
@@ -2134,6 +2171,7 @@ class SessionManager:
                 topic_id=topic_id,
                 project_id=project_id,
                 generation=generation,
+                platform=platform,
             )
             self._bind_shared_session(profile_id, project_id, chat_id, topic_id, session_id)
         logger.info(
@@ -2903,9 +2941,15 @@ class SessionManager:
         topic_id: str = "",
         project_id: str = "",
         generation: int = 1,
+        platform: str = "",
     ) -> None:
-        """INSERT a new session row."""
-        platform = "feishu"  # Default; could be parameterized
+        """INSERT a new session row.
+
+        ``platform`` = **入站真实平台**（:func:`_inbound_platform`）—— 牧笛入站建出来的
+        会话行必须记 ``flute``（issue #107 验收 ④；此前写死 ``feishu``）。缺省 /
+        空串 ⇒ ``feishu``（保持既有行口径）。
+        """
+        platform = (platform or "").strip() or "feishu"
         mode = "daily" if chat_type == "dm" else "group"
         root = root_session_id or session_id
         with self._db_connect() as conn:
@@ -3472,6 +3516,20 @@ class GatewayCore:
         """
         if not content:
             return False
+        # ── 🔴 A2A 回合：绝不改道给人类（issue #107）────────────────────────
+        # A2A 的产出只以**显式协议 closure**（``declare_closure`` → deliver/answer）
+        # 返回给对端；answer 正文 / CoT / memory-gate feedback 都不该落进人类
+        # home channel —— 这一轮没有人类在等。判据 = :func:`_inbound_is_a2a`
+        # （复用 A2A 角度，不另造一套）；**所有 kind 一律不投**（回执也一样）。
+        if _inbound_is_a2a(msg):
+            print(
+                f"[gateway] ⛔ A2A turn — no home-channel reroute for {what}: "
+                f"message {getattr(msg, 'message_id', '?')!r} → {msg.chat_id!r} "
+                f"(platform {_inbound_platform(msg) or '?'}, profile {profile_id!r}) "
+                f"— A2A output is returned only via explicit protocol closure",
+                flush=True,
+            )
+            return False
         # ── 🔴 被拒不得改道（Flute-4 · 设计 §「对外发送的边界」）──────────
         # 汇报回合内，本体的**回复正文**只面向人类；绑在**对端通道**上的这一条
         # **不得**因为「本层投不出去」就改道给人类 —— 那会把「给其他智能体的消息」
@@ -4012,6 +4070,8 @@ class GatewayCore:
         #    ``_project_for_session``：一条入站可能路由给多个智能体，灰度维度就是
         #    「哪只羊」，提前算会把所有人的项目域一起关掉。关 ⇒ 会话键回落 per-user。
         _project_for_session = self._project_for_session(msg, _topic_for_session)
+        # 入站真实平台（牧笛帧桥成飞书形态后 ``msg.platform`` 仍是 feishu ⇒ 不能直接用它）
+        _session_platform = _inbound_platform(msg) or "feishu"
         try:
             for profile_id in profiles:
                 # ── ⓪ 兜底闸：跨会话风暴熔断（P0 · 设计 §L2.5）─────────────
@@ -4044,6 +4104,8 @@ class GatewayCore:
                     project_id=rollout_flags.project_domain(
                         _project_for_session, agent=profile_id
                     ),
+                    # 会话行记录**入站真实平台**（牧笛 ⇒ ``flute``，issue #107 ④）
+                    platform=_session_platform,
                 )
                 current_session_id = session_id
 
