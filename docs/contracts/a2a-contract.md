@@ -139,6 +139,20 @@ chat ──► 不参与校验
 
 协议层的事实与约束写在牧笛协议规范（`origin` 字段语义 + 「回投的适用面」）。
 
+**同一判据同时是本仓库的「A2A 闸门」（issue #107）**：`core._inbound_is_a2a(msg)`
+= 入站真实平台为 `flute` **或** `origin` 命中 A2A 角度（`status.origin_is_agent`，
+与 `_flute_reply_disposition` ① 同一个实现）—— **不只看** `origin` 前缀是否以
+`flute:` 开头（`origin` 为 `feishu:*` / 空 / `cron` 的牧笛帧同样按 A2A 处理）。
+判 A2A 的回合：
+
+- 产出**绝不改道 human home channel**（answer 正文 / memory-gate feedback /
+  review 回执，所有 `kind` 一律不投，逐条留痕）；
+- 飞书过程面（CoT 思考卡 / 文本工具组 / 框架事件）零输出；
+- 会话行 `sessions.platform` 记真实入站平台（牧笛 ⇒ `flute`）。
+
+依据：A2A 的产出物只以**显式协议消息**（`deliver` / `answer` / …）返回给对端，
+没有人类在等这一轮。验证：`tests/test_foreign_home_fallback.py::test_a2a_*`。
+
 ---
 
 ## 五、反馈上限（防死循环）

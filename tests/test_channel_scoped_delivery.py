@@ -272,11 +272,11 @@ async def _run_step6(platform: str, chat_id: str, capsys):
 
 
 async def test_flute_response_is_not_sent_through_feishu(capsys):
-    """牧笛会话的回复 ⇒ 飞书适配器零调用（修复前：一次调用 + 400）。"""
+    """牧笛（A2A）会话的回复 ⇒ 飞书适配器零调用 + 留痕（绝不改道 home 通道，issue #107）。"""
     adapter, result, out = await _run_step6("flute", FLUTE_CHAT, capsys)
     assert RESPONSE in result["response"] and result["warnings"] == []
     assert adapter.sends == [], f"牧笛通道 id 被送进了飞书适配器：{adapter.sends}"
-    assert "skip agent response delivery" in out
+    assert "A2A turn — no home-channel reroute" in out
     assert FLUTE_CHAT in out
 
 
@@ -298,7 +298,7 @@ async def test_bridged_flute_step6_never_touches_feishu_adapter(capsys):
     adapter, result, out = await _run_step6_msg(_bridged_flute_msg("query"), capsys)
     assert RESPONSE in result["response"]
     assert adapter.sends == [], f"牧笛通道 id 被送进了飞书适配器：{adapter.sends}"
-    assert "skip agent response delivery" in out
+    assert "A2A turn — no home-channel reroute" in out
     assert BRIDGED_FLUTE_CHAT in out
 
 
@@ -376,8 +376,8 @@ async def test_gate_and_review_feedback_respect_channel_ownership(
         assert "skip memory-gate feedback delivery" not in out
     else:
         assert adapter.sends == [], f"牧笛通道 id 被送进了飞书适配器：{adapter.sends}"
-        assert "skip memory-gate feedback delivery" in out
-        assert "skip review-agent feedback delivery" in out
+        assert "A2A turn — no home-channel reroute for memory-gate feedback" in out
+        assert "A2A turn — no home-channel reroute for review-agent feedback" in out
 
 
 async def test_bridged_flute_receipts_never_touch_feishu_adapter(capsys):
@@ -400,6 +400,6 @@ async def test_bridged_flute_receipts_never_touch_feishu_adapter(capsys):
 
     assert len(results) == 1
     assert adapter.sends == [], f"牧笛通道 id 被送进了飞书适配器：{adapter.sends}"
-    assert "skip memory-gate feedback delivery" in out
-    assert "skip review-agent feedback delivery" in out
+    assert "A2A turn — no home-channel reroute for memory-gate feedback" in out
+    assert "A2A turn — no home-channel reroute for review-agent feedback" in out
     assert BRIDGED_FLUTE_CHAT in out

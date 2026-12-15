@@ -448,7 +448,11 @@ A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适�
   `copy_context()` 跨线程交接）。
 - **分流层只换出口**（`status.route_tool_lines_to`）：工具行仍只从报告器出去，
   出口前先问一句「这一路归谁」—— 牧笛回合交给 `FluteStatusReporter`，其余回合
-  逐字走原报告器。**`FeishuStatusReporter` 一个字不改**（飞书回合行为逐字不变）。
+  逐字走原报告器。
+- **A2A 闸门（issue #107）**：对端是另一个智能体（`peer_is_agent=True`）⇒
+  `FeishuStatusReporter._a2a_gate` 让 CoT 思考卡 / 文本工具组 / 框架事件在飞书侧
+  **零输出**（每回合留一行 `[feishu-cot] ⛔ A2A turn — no CoT/tool output to Feishu …`），
+  判据复用回合归属（与 `_flute_origin_is_agent` 同一个轴）。非 A2A 回合行为逐字不变。
 - **一行一事件**：牧笛没有可编辑消息 ⇒ **不做工具组**（`break_tool_group` 保持基类
   no-op），一条事件一行；`tool_called` 报一行、非 `force` 的 `tool_done` **不发**
   （与 §2.8.2 方案 B 同一条纪律：同一次调用恒 1 行），`force=True`（审批类）照发。

@@ -506,6 +506,35 @@ DM 与升级前的群聊会话照旧命中）；话题绑定**另起一张表** 
 
 ---
 
+### 8.5 跨平台回落与 A2A 闸门（issue #107）
+
+**跨平台回落**（`_deliver_foreign_channel_to_home`）只对**真正的跨平台入站**
+（非牧笛、非本层适配器的平台，如微信）成立：正文带来源标记 + 身份前缀，投到本
+profile 的 `deployment.home_channel.feishu_chat_id`，并留痕。
+
+**A2A 回合绝不改道 human home channel**：牧笛（agent-to-agent）入站的产出只以
+**显式协议 closure**（`declare_closure` → `deliver` / `answer`）返回给对端 ——
+answer 正文、memory-gate / review 回执、工具进度、CoT 思考卡**一律不得**出现在
+人类飞书会话里（这一轮没有人类在等）。
+
+- **唯一闸门判据** `core._inbound_is_a2a(msg)`：`_inbound_platform(msg) == "flute"`
+  **或** `origin` 命中 A2A 角度 `status.origin_is_agent(origin)`（与
+  `run_feishu._flute_origin_is_agent` / `_flute_reply_disposition` ① **同一个实现**）。
+  角度取自**入站平台 / 对端**，**不只看** `origin` 前缀是否以 `flute:` 开头 ——
+  `origin` 为 `feishu:*` / 空 / `cron` 的牧笛帧同样按 A2A 处理（有验收用例覆盖）。
+  判据故障 ⇒ 按非 A2A（fail-open，绝不因探针故障拦人类入站）。
+- **所有 kind 一律不投**（`response` / `framework_event` / 回执）：逐条留一行
+  `[gateway] ⛔ A2A turn — no home-channel reroute for …`（不静默）。
+- **过程面在报告器层同步静默**：`FeishuStatusReporter` 的 `_a2a_gate`（判据 =
+  `current_turn_origin().peer_is_agent`）让 CoT 思考卡 / 文本工具组 / 框架事件零输出，
+  每回合留一行 `[feishu-cot] ⛔ A2A turn — no CoT/tool output to Feishu …`。
+- **会话行记真实入站平台**：`sessions.platform` 由 `_inbound_platform(msg)` 写入
+  （牧笛 ⇒ `flute`；此前写死 `feishu`）。
+
+**验证**：`pytest tests/test_foreign_home_fallback.py tests/test_channel_scoped_delivery.py tests/test_flute_status_reporter.py -q`。
+
+---
+
 ## 九、代码位置
 
 - `src/shepherd/gateway/adapter_base.py` — 统一数据结构与适配器契约（含状态钩子、生命周期 `run()/stop()/stats()` 与宿主侧驱动 `run_adapter_in_thread`）
@@ -562,6 +591,9 @@ python3 -m pytest tests/test_readiness.py tests/test_startup_notify.py -q
 
 # 审批卡三段式（主体逐字留存 / 缓存与重建 / 底部审批人 · 回调时刻）
 python3 -m pytest tests/test_approval_card_three_section.py -q
+
+# 跨平台回落 / A2A 闸门（§8.5：真实跨平台入站仍回落；A2A 回合零改道 + 零过程面）
+python3 -m pytest tests/test_foreign_home_fallback.py -q
 
 # 全量
 python3 -m pytest tests/ -q

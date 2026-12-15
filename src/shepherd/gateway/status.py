@@ -502,6 +502,17 @@ def notify_tool_group_break(kind: str = "", target: str = "") -> None:
 # 🔴 报告器实例上**不存可变状态**：它是共享单例，存了就等于把并发隔离拆掉。
 
 
+def origin_is_agent(origin: str) -> bool:
+    """``origin`` 是否指向**另一个智能体**（A2A 角度）· Is the peer an agent?
+
+    **唯一定义（A2A 角度只此一处）**：``run_feishu._flute_origin_is_agent`` /
+    ``run_feishu._flute_reply_disposition`` ① / ``TurnOrigin.peer_is_agent`` /
+    跨平台回落闸门 ``core._inbound_is_a2a`` 全部走这同一个轴（``origin`` 以
+    ``flute:`` 开头）。归属未知（空串 / 其它前缀）⇒ ``False``（**不发明角度**）。
+    """
+    return str(origin or "").startswith("flute:")
+
+
 @dataclass(frozen=True)
 class TurnOrigin:
     """本回合的入站归属（过程面选路用）· Where this turn came from.
@@ -1416,6 +1427,39 @@ class FeishuStatusReporter(StatusReporter):
         """当前回合的目标会话（ContextVar 优先，兼容构造参数/测试）."""
         return _CURRENT_CHAT.get() or (self.chat_id or "")
 
+    # ── A2A 回合闸门（issue #107）：对端是智能体 ⇒ 过程面零输出 ──────────
+    def _a2a_turn(self) -> bool:
+        """本回合是不是 A2A（对端是另一个智能体）· Is this an A2A turn?
+
+        判据 = 回合归属 :func:`current_turn_origin` 的 ``peer_is_agent``（入站时由
+        ``run_feishu._on_flute_message`` 用 :func:`origin_is_agent` 置位 —— 同一个轴，
+        这里不另判 ``origin`` 字符串）。A2A 回合**没有人类观众**：过程面（CoT 思考卡 /
+        文本工具组 / 框架事件）一条都不该投进飞书人类会话（issue #107）。
+        """
+        return bool(current_turn_origin().peer_is_agent)
+
+    def _a2a_gate(self, what: str) -> bool:
+        """A2A 闸门 · A2A gate —— ``True`` 表示本回合过程面零输出（留一行痕）。
+
+        每个回合只留一行（``_a2a_noted`` 随 ``set_chat_id`` 清空）—— 「不输出」
+        不等于「静默」：排查时能看出这一轮为什么没卡片。
+        """
+        if not self._a2a_turn():
+            return False
+        chat = self._current_chat_id()
+        noted = getattr(self, "_a2a_noted", None)
+        if noted is None:
+            noted = set()
+            self._a2a_noted = noted
+        if chat not in noted:
+            noted.add(chat)
+            print(
+                f"[feishu-cot] ⛔ A2A turn — no CoT/tool output to Feishu "
+                f"(peer is another agent) chat={chat or '-'} what={what}",
+                flush=True,
+            )
+        return True
+
     # ── 框架事件：创建 / 归档 / 恢复走**卡片**（设计 §5.3）· Story cards ──────
     # 只覆写飞书：其他平台没有「卡片」这个概念（形态由各自适配器决定），
     # 基类的文本事件路径**逐字不动**。
@@ -1433,6 +1477,8 @@ class FeishuStatusReporter(StatusReporter):
         其余（``story_delete`` / ``story_flow``）与**卡片发不出去**的情形 ⇒
         基类文本事件（``super().framework_tool_event``）。
         """
+        if self._a2a_gate("framework_tool_event"):
+            return True
         if tool_name in FRAMEWORK_EVENT_TOOLS and tool_name not in FRAMEWORK_EVENT_CALLBACK_TOOLS:
             data = parse_tool_json(result)
             if is_persistent_change(tool_name, data):
@@ -1620,6 +1666,10 @@ class FeishuStatusReporter(StatusReporter):
         # 新一轮 ⇒ 上一轮「CoT 建不起来」的判定作废（新回合值得再试一次：
         # 上次可能是网络抖动）。不清的话，一次失败会让这条会话**永久**回落 txt。
         self._cot_failed().clear()
+        # A2A 闸门的「本轮已留痕」同样按回合重置
+        noted = getattr(self, "_a2a_noted", None)
+        if noted is not None:
+            noted.clear()
 
     # ── 工具组：一条消息、内容演进 · Tool group（设计 §2.8.2 ②③④）──────────
 
@@ -1921,6 +1971,10 @@ class FeishuStatusReporter(StatusReporter):
             （创建失败 / 适配器不支持）⇒ 调用方按会话类型回落。
         """
         chat = self._current_chat_id()
+        if self._a2a_gate("cot"):
+            if chat:
+                self._cot_failed().add(chat)
+            return False
         if not chat or chat in self._cot_failed():
             return False
         # 折叠标题 = {emoji} 工具名: 参数（人读一行）：
@@ -1981,6 +2035,8 @@ class FeishuStatusReporter(StatusReporter):
           行照旧发文本；有话题锚点 ⇒ 文本组零输出（CoT 也不建）；
           CoT 创建失败 ⇒ 回落 ``txt`` 路径（私聊文本组、群聊按门禁静默）。
         """
+        if self._a2a_gate("tool_called"):
+            return
         if self._display_mode() == feishu_cot.MODE_COT:
             if self._topic_anchor():
                 # 有话题锚点 ⇒ 文本组零输出（§2.13「有话题锚点不输出」）。
@@ -2034,6 +2090,8 @@ class FeishuStatusReporter(StatusReporter):
         ＋私聊的 ``TOOL_CALL_RESULT``），**再**走 ①③ —— ② 那条「非 force 的
         完成行不发」只针对文本工具组（cot 下没有组，也没有那条行）。
         """
+        if self._a2a_gate("tool_done"):
+            return
         if self._display_mode() == feishu_cot.MODE_COT and not self._topic_anchor():
             self._cot_write_done(tool_name, result, call_id)
         # ① 框架事件优先（非 force 也要发）· framework events first
@@ -2085,6 +2143,8 @@ class FeishuStatusReporter(StatusReporter):
             pass  # Don't crash the gateway just because status reporting fails
 
     def emit(self, level: str, message: str, **kwargs: Any) -> None:
+        if self._a2a_gate(level or "emit"):
+            return
         # 框架事件（模型主动调用的持久化工具）⇒ 投递层 + 不受节流（先于 allowed 判定）
         # 框架事件同时是**封组事件**（设计 §2.8.2 ③）：先把工具组刷完再发事件，
         # 时间线才不交错（组内演进、组间分隔）。

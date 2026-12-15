@@ -30,6 +30,7 @@ from shepherd.gateway.adapter_base import PlatformUser  # noqa: E402
 from shepherd.gateway.status import (  # noqa: E402
     clear_turn_origin,
     note_turn_origin,
+    origin_is_agent,
 )
 from shepherd.plugins.platforms.flute import adapter as fa  # noqa: E402
 
@@ -299,6 +300,7 @@ def _load_run_feishu_flute_handlers():
         "flute_closure": fc,
         "note_turn_origin": note_turn_origin,
         "clear_turn_origin": clear_turn_origin,
+        "origin_is_agent": origin_is_agent,
     }
 
     class _Gateway:
