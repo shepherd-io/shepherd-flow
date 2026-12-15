@@ -41,6 +41,7 @@ class Session:
     flute_uid: str = ""
     token: str = field(default="", repr=False)
     expires_at: float = 0.0
+    key_hash: str = field(default="", repr=False)
 
     def fresh_token(self) -> str:
         """返回可用凭据；临期（60 秒内）自动续铸。"""
@@ -50,25 +51,36 @@ class Session:
         return self.token
 
     def refresh(self) -> None:
-        from shepherd.flow.credentials import mint_key
+        """续铸：**只替换本会话上一次铸出的那把凭据**。
+
+        同一 uid 可以有多个并发 MCP session（一个进程一个会话）。续铸不能
+        按 ``uid + label`` 全量吊销 —— 那会把别的会话的可用凭据一起踢掉。
+        本会话记录自己上一次铸出的 ``key_hash``，同事务里铸新 + 吊销旧；
+        首次续铸没有旧行 ⇒ 只铸不吊销。
+        """
+        from shepherd.flow.credentials import hash_api_key, mint_key
         from shepherd.flow.db import get_flow_db_path
 
         conn = sqlite3.connect(str(get_flow_db_path()), timeout=10.0)
+        previous_hash = self.key_hash
         try:
-            conn.execute(
-                "UPDATE agent_keys SET status='revoked', revoked_at_ms=?"
-                " WHERE uid=? AND label='mcp' AND revoked_at_ms IS NULL",
-                (int(time.time() * 1000), self.uid),
-            )
-            self.token = mint_key(
+            token = mint_key(
                 conn,
                 self.uid,
                 label="mcp",
                 ttl_seconds=self.token_ttl,
             )
+            if previous_hash:
+                conn.execute(
+                    "UPDATE agent_keys SET status='revoked', revoked_at_ms=?"
+                    " WHERE key_hash=? AND uid=? AND revoked_at_ms IS NULL",
+                    (int(time.time() * 1000), previous_hash, self.uid),
+                )
             conn.commit()
         finally:
             conn.close()
+        self.token = token
+        self.key_hash = hash_api_key(token)
         self.expires_at = time.time() + self.token_ttl
 
 
@@ -107,19 +119,36 @@ def _kernel_uid_for(external_id: str, claim: str = "default") -> str:
     return str(row["uid"]) if row else ""
 
 
-def _is_kernel_uid(candidate: str) -> bool:
+def _kernel_status(uid: str) -> str | None:
+    """内核身份状态；账本里没有这条 ⇒ ``None``。"""
     conn = _ro(_identity_db())
     try:
         row = conn.execute(
-            "SELECT uid, status FROM identities WHERE uid=?", (candidate,)
+            "SELECT status FROM identities WHERE uid=?", (uid,)
         ).fetchone()
     finally:
         conn.close()
     if not row:
-        return False
-    if str(row["status"] or "").lower() == "suspended":
-        raise IdentityError(f"内核账号 {candidate} 已停用")
-    return True
+        return None
+    return (str(row["status"] or "").strip().lower()) or "active"
+
+
+def _assert_kernel_active(uid: str) -> None:
+    """边界统一判定：目标内核身份必须存在且 ``status == active``。
+
+    账本里合法的状态只有 ``active`` / ``disabled``（历史遗留的 ``suspended``
+    同样算非 active）。非 active 一律在建立 session **之前**拒，而不是等业务
+    调用时再 403；错误文案必须明确包含「已停用」。
+    """
+    status = _kernel_status(uid)
+    if status is None:
+        raise IdentityError(f"目标内核身份 {uid} 不存在")
+    if status != "active":
+        raise IdentityError(f"内核账号 {uid} 已停用（status={status}）")
+
+
+def _is_kernel_uid(candidate: str) -> bool:
+    return _kernel_status(candidate) is not None
 
 
 def _flute_uid_for_kernel(uid: str, claim: str = "default") -> str:
@@ -182,7 +211,7 @@ def _verify_flute_agent(agent: str, token: str) -> tuple[str, str]:
     handle = str(me.get("handle") or me.get("display_name") or uid)
     status = str(me.get("status") or "active").lower()
     if status != "active":
-        raise IdentityError(f"牧笛账号 {uid} 状态为 {status}")
+        raise IdentityError(f"牧笛账号 {uid} 已停用（status={status}）")
     wanted = str(agent or "").strip()
     if wanted and wanted not in (uid, handle, str(me.get("display_name") or "")):
         raise IdentityError(
@@ -221,6 +250,7 @@ def resolve_session(
 
     # 1) 已经是内核 uid
     if _is_kernel_uid(agent):
+        _assert_kernel_active(agent)
         bound = _flute_uid_for_kernel(agent)
         if bound:
             _verify_flute_agent(bound, flute_token)  # 令牌必须对得上，否则拒
@@ -237,6 +267,7 @@ def resolve_session(
     uid = _kernel_uid_for(agent)
     if uid:
         _verify_flute_agent(agent, flute_token)
+        _assert_kernel_active(uid)
         return Session(
             uid=uid, handle=agent, api_url=api_url, token_ttl=token_ttl, flute_uid=agent
         )
@@ -246,6 +277,7 @@ def resolve_session(
         agent_id, handle = _verify_flute_agent(agent, flute_token)
         uid = _kernel_uid_for(agent_id)
         if uid:
+            _assert_kernel_active(uid)
             return Session(
                 uid=uid,
                 handle=handle,
