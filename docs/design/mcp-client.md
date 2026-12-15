@@ -24,9 +24,9 @@
 都不 import `mcp`；第一次 `require_sdk()`（真建连）才 import。
 
 **不在本层**（后续卡接）：工具注册与命名空间（`mcp__<server>__<tool>`）与审批口径由 #92b 接；
-SSE / OAuth / sampling / elicitation / 动态列表 / 重连保活 / 图片音频内容块由 #92c 补；
-端到端与文档收尾由 #92d 做。本层已经 discovery 并缓存 resources / prompts 的元数据（只读元数据），
-但**不**提供读资源 / 取提示词的工具面。
+端到端与文档收尾由 #92d 做。**#92c 已补齐**：SSE 传输 / HTTP OAuth（SDK `OAuthClientProvider` +
+落盘令牌存储）/ resources 与 prompts utility 工具面 / `notifications/*/list_changed` 动态刷新 /
+断线指数退避重连 / 租约期 keepalive ping / sampling 与 elicitation 回调注入点。
 
 ---
 
@@ -62,16 +62,19 @@ mcp:
 
 | 字段 | 适用 | 说明 |
 |---|---|---|
-| `transport` | 通用 | `stdio` / `streamable-http`（SSE 留给 #92c）。缺省按 `command` / `url` 推断；两者并存 ⇒ 显式报错（推不出就报，不猜） |
+| `transport` | 通用 | `stdio` / `streamable-http` / `sse`。缺省按 `command` / `url` 推断；两者并存 ⇒ 显式报错（推不出就报，不猜） |
 | `command` / `args` / `cwd` | stdio | 可执行文件 / 参数 / 工作目录 |
 | `env` | stdio | 子进程额外环境变量（**不透传**智能体的整个 `os.environ`） |
-| `url` / `headers` | streamable-http | 端点（http/s，不得内嵌凭据）/ 请求头 |
+| `url` / `headers` | streamable-http / sse | 端点（http/s，不得内嵌凭据）/ 请求头 |
+| `auth` / `oauth` | streamable-http / sse | 认证方式（缺省 / `oauth`）；`oauth` 块支持 `client_id` / `client_secret`（必须 `${VAR}`）/ `scopes` / `redirect_uri` / `redirect_host` / `redirect_port` / `timeout` |
 | `enabled` | 通用 | `false` = 不连接、不发现、不注册（默认 `true`） |
 | `timeout` | 通用 | 单次工具调用超时（秒），默认 60 |
+| `keepalive_interval` | 通用 | 保活 ping 间隔（秒）；不写时 HTTP 家族默认 180s、stdio 关闭 |
 | `tools.include` / `tools.exclude` | 通用 | 工具名过滤表（供 #92b 注册层消费）：**没写** ⇒ 不过滤；`include: []` ⇒ 一个都不注册 |
+| `tools.resources` / `tools.prompts` | 通用 | 是否注册 resources / prompts utility 工具（默认 `true`；还要 server 握手声明相应能力） |
 
 **建连推不出的不猜**：没有 `transport` 且既无 `command` 又无 `url` ⇒ 报错；不支持的 transport 名
-（如 `sse`）⇒ 报错并列出允许值。
+（如 `grpc`）⇒ 报错并列出允许值。
 
 **服务器名**：以字母/数字开头，仅含字母、数字、下划线、连字符，**不含 `__`**（与
 `mcp__<server>__<tool>` 的段分隔符冲突）。
@@ -354,14 +357,47 @@ python3 scripts/gen-config-table.py
 
 ---
 
-## 九、已知边界
+## 九、#92c 能力（SSE · OAuth · utility · 动态列表 · 重连保活）
 
-- **不保活重连**：连接断了要等下一次调用才重连（没有心跳 / 指数退避重连循环）—— 留给 #92c。
-- **不做动态列表**：`notifications/tools/list_changed` 不订阅；发现结果只在 `refresh=True` 或
-  指纹变化时更新 —— 留给 #92c。
+- **SSE 传输**：`transport: sse` 走 SDK `sse_client`（`sse_read_timeout=300s`，headers 已插值，
+  OAuth 认证可作为 `auth` 传入）。
+- **HTTP OAuth**（`auth: oauth`）：`src/shepherd/mcp/oauth.py` 构造 SDK
+  `OAuthClientProvider`（受保护资源 / 授权服务器元数据发现 → 动态注册或预注册 `client_id` →
+  PKCE 授权码 → 令牌刷新）。令牌与客户端信息落盘在
+  `$SHEPHERD_HOME/mcp-oauth/<profile>/<server>.json`（目录 0700 / 文件 0600，原子写），
+  记录绝对 `expires_at` 供进程重启后仍能刷新；预取元数据使刷新打到正确 token endpoint。
+  非交互且无缓存令牌 ⇒ 显式 `MCPOAuthError`（不挂起、日志/错误不含令牌值）。
+  `MCPOAuthError` 已加入错误族，`translate_error` 会识别 SDK OAuth 异常形态。
+- **utility 工具**：server 握手声明 `resources` / `prompts` 能力，且配置 `tools.resources: true` /
+  `tools.prompts: true`（默认 true）时，注册同名空间下的四个只读工具：
+  `mcp__<server>__list_resources` / `read_resource` / `list_prompts` / `get_prompt`；
+  对应 `MCPManager.list_resources/read_resource/list_prompts/get_prompt`。utility 的
+  `tool_policy` 声明为 `read_only`。能力未声明时不注册（不生成只会 -32601 的桩）。
+- **列表变化通知**：SDK `message_handler` 识别 `notifications/tools|prompts|resources/list_changed`
+  ⇒ 安排元数据刷新（同一 server 单飞），更新缓存并通知 change listeners；注册层监听并按新
+  元数据增删/更新注册（`ToolRegistry.unregister` 清理消失工具）。刷新失败保留旧缓存。
+- **断线重连**：连接意外断开且 Profile 持有 run 租约 ⇒ 指数退避重连（初始 0.5s、上限 30s、
+  最多 5 次，可构造参数覆盖）；成功重连后重新 discovery 并通知注册层；无租约则不后台轮询
+  （下次调用按需重连）。按需调用会打断等待中的退避立即重连。
+- **保活**：租约期间周期探活（`ping`；server 不支持 -32601 时退回 `list_tools`），间隔由
+  `keepalive_interval` 显式配置或默认值决定（HTTP 家族 180s、stdio 关闭）；失败关闭连接并按
+  租约重连。租约归零即停止保活并进入 idle。
+- **sampling / elicitation**：`MCPManager` / `create_client` 暴露 SDK 回调注入点
+  （`sampling_handler` / `elicitation_handler`）；未提供时不注册回调（SDK 默认明确拒绝，
+  且不会在 initialize 握手宣称支持这些能力）。
+- **非文本内容块**：`MCPToolResult.content_types` 记录块类型，`format_tool_result` 给出
+  `[non-text content omitted: ...]` 占位说明（不静默丢）。
+
+## 十、已知边界
+
+- **保活 / 重连仅在有 run 租约时后台运行**：无租约的连接不后台心跳，空闲即按 TTL 关闭。
+- **通知刷新依赖 server 主动发送**：不支持 `subscriptions/listen` 长连接的 server 不推送；
+  仍可用 `discover(refresh=True)` 显式刷新。
 - **只归一文本块**：`MCPToolResult.text` 只拼 `text` 块；图片 / 音频 / 嵌入资源只记类型
-  （`content_types`）—— 留给 #92c。
+  （`content_types`）并输出占位说明。
 - **`timeout=0` 的连接超时**：`connect_timeout_seconds` 下界 0.001；`idle_timeout_seconds`
   可以是 0（立即关闭）。
 - **stdio 子进程的 stderr / 退出码** 由 SDK 处理；本层只把失败翻译成
   `MCPConnectionError`（含异常类型与文案）。
+- **OAuth token 文件**：`$SHEPHERD_HOME/mcp-oauth/` 下的文件是敏感凭据，不应写入日志；
+  诊断只报路径，不读值。

@@ -433,3 +433,74 @@ class TestStreamableHttpTransport:
             except subprocess.TimeoutExpired:  # pragma: no cover - 兜底
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+SSE_STUB = r'''
+import asyncio
+import sys
+
+from mcp.server.mcpserver import MCPServer
+from mcp_types import ToolAnnotations
+
+port = int(sys.argv[1])
+server = MCPServer("stub-sse")
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=True))
+def echo(text: str) -> str:
+    """Echo text over SSE."""
+    return "sse:" + text
+
+
+asyncio.run(server.run_sse_async(port=port, host="127.0.0.1"))
+'''
+
+
+class TestSseTransport:
+    """真起 127.0.0.1 的 SSE server，验 discovery + 调用."""
+
+    async def test_discover_and_call_over_sse(self, tmp_path: Path) -> None:
+        stub = tmp_path / "stub_sse.py"
+        stub.write_text(SSE_STUB, encoding="utf-8")
+        port = _free_port()
+        proc = subprocess.Popen(  # noqa: ASYNC220 - 短命桩进程
+            [sys.executable, str(stub), str(port)]
+        )
+        try:
+            assert _wait_port(port), "SSE 桩 server 没起来"
+            config: dict[str, Any] = {
+                "mcp": {
+                    "idle_timeout_seconds": 300,
+                    "connect_timeout_seconds": 10,
+                    "servers": {
+                        "sse-srv": {
+                            "transport": "sse",
+                            "url": f"http://127.0.0.1:{port}/sse",
+                            "timeout": 5,
+                        }
+                    },
+                }
+            }
+            manager = MCPManager(
+                config_provider=lambda _profile: config,
+                env_provider=lambda _profile: {},
+                keepalive_interval_seconds=0,
+            )
+            try:
+                result = await manager.discover("p")
+                server = result.server("sse-srv")
+                assert server is not None and server.ok, server
+                assert server.metadata.tool_names() == ("echo",)
+                echoed = await manager.call_tool("p", "sse-srv", "echo", {"text": "hi"})
+                assert echoed.is_error is False
+                assert echoed.text == "sse:hi"
+                assert manager.status("p")[0].transport == "sse"
+            finally:
+                await manager.shutdown()
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:  # pragma: no cover
+                proc.kill()
+                proc.wait(timeout=5)

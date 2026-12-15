@@ -316,9 +316,14 @@ class TestConfigParse:
         assert len(exc_info.value.issues) >= 1
 
     def test_unsupported_transport_reported(self) -> None:
+        config = _config({"bad-srv": {"transport": "grpc", "url": "https://h.test/sse"}})
+        issues = check_mcp_config(config)
+        assert any(i.path.endswith(".transport") and "grpc" in i.message for i in issues)
+
+    def test_sse_transport_accepted(self) -> None:
         config = _config({"sse-srv": {"transport": "sse", "url": "https://h.test/sse"}})
         issues = check_mcp_config(config)
-        assert any(i.path.endswith(".transport") and "sse" in i.message for i in issues)
+        assert not issues
 
     def test_server_name_validation(self) -> None:
         bad = _config({"bad__name": _stdio_entry(), "has space": _stdio_entry()})
