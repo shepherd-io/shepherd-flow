@@ -742,3 +742,53 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8767/ready     # 期�
 2. **单元换参数后必须确认真的换了进程**：`systemctl restart` 失败会被 StartLimit 挡住，
    老进程继续在跑，于是「改了没生效」。判定方法是 `systemctl show -p MainPID -p
    ExecMainStartTimestamp`，时间戳必须是刚才。
+
+---
+
+## 11. MCP 客户端（0.2）：新增依赖、配置与凭据
+
+0.2 起智能体可作为 MCP Client 连接外部 MCP Server（设计见 [design/mcp-client.md](design/mcp-client.md)）。
+本节只讲部署面要跟着做/注意的事，**只读 API 服务本身不需要配置 MCP**（`shepherd-api` 不装配工具面）。
+
+### 11.1 新增核心依赖
+
+- `pyproject.toml` 的依赖里新增了 `mcp==2.0.0`（**核心依赖**，不是 optional extra）。
+  从源码装 venv（`pip install -e .`）会自动装上；**打包 / 内置运行时（bundled runtime）
+  必须把 `mcp` 发行版及其依赖闭包一起带上** —— 漏带时配了 `mcp.servers` 的 Profile 会拿到
+  显式 `MCPUnavailableError`（不静默降级，也不会崩 agent turn）。
+- SDK 是**延迟导入**：进程启动、无 MCP 配置的 Profile、只读 API 进程都不 import `mcp`；
+  第一次真正建连才 import。
+
+### 11.2 新增配置（per-profile，全缺省关闭）
+
+- `profile.yaml` 的 `mcp` 块：`servers.<name>`（stdio 的 `command`/`args`/`env`/`cwd`，
+  或 HTTP 的 `url`/`headers`；`transport` 缺省按 command/url 推断）、
+  `mcp.idle_timeout_seconds`（缺省 300）、`mcp.connect_timeout_seconds`（缺省 30）。
+- 字段清单与缺省值以生成物 [design/configuration-facts.md](design/configuration-facts.md) 为准
+  （`python3 scripts/gen-config-table.py` 重新生成；`tests/test_config_facts_table.py` 钉同步）。
+- **凭据只写 `${VAR}` 引用**，值放 `shared.env` → `profiles/<id>/profile.env` → 进程环境
+  （与 systemd `EnvironmentFile=` 同序，后者覆盖前者）；`env`/`headers` 里的凭据型键写
+  字面量会被 `profile validate` 以 `MCP_CONFIG_INVALID` 拒绝。
+- `enabled: false` 的 server 不连接、不插值、不注册；`mcp.servers` 为空 ⇒ 与 v0.1.4 行为逐字一致。
+- 启动不建连接：只有智能体首次需要 MCP 工具、或调用已缓存的 MCP 工具时才建连；run 期间
+  持有租约保活，run 结束且无租约时按 `idle_timeout_seconds` 关闭（长任务不会被 idle 关掉）。
+- **出网面**：HTTP/SSE 型 server 需要运行进程能访问配置的端点；stdio 型 server 以智能体
+  用户身份起子进程，子进程环境只含 SDK 白名单继承变量 + 配置的 `env`（不透传整个环境）。
+
+### 11.3 OAuth 与敏感落盘文件
+
+- `auth: oauth` 的 HTTP server 把令牌与客户端注册信息存在
+  `$SHEPHERD_HOME/mcp-oauth/<profile>/<server>.json`（目录 `0700` / 文件 `0600`，原子写）。
+  这是**敏感凭据文件**：与 `.env` 同级对待（备份访问控制、轮换时删旧文件）。
+- 非交互环境（无 TTY 的 systemd 服务）且无缓存令牌 ⇒ 显式 `MCPOAuthError` 失败，不挂起；
+  需要无 TTY 完成一次授权时用行为开关 `SHEPHERD_MCP_OAUTH_INTERACTIVE=1`
+  （放 systemd `Environment=` 或手工运行一次授权后令牌即落盘，之后可无交互刷新）。
+
+### 11.4 部署后验证（定向，不跑全量）
+
+```bash
+python -m compileall -q src
+pytest tests/test_mcp_client_e2e.py tests/test_mcp_client_transports.py \
+       tests/test_mcp_client_oauth.py tests/test_config_facts_table.py -q
+bash scripts/check-docs.sh .
+```

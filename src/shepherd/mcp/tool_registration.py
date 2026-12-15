@@ -284,6 +284,14 @@ def declare_tool_policy(full_name: str, *, read_only: bool) -> dict[str, Any]:
             return dict(existing)
         if risks == {risk}:
             return dict(existing)
+        if risk in tightened:
+            # 同名 server 在不同 Profile 声明了不同的风险策略（声明表是进程级全局的）：
+            # 只允许收紧，不许降级；收紧要留下告警，避免「谁先连决定别人的策略」静默发生。
+            _warn(
+                f"MCP tool {full_name!r} conflicts with an existing process-wide "
+                f"declaration ({sorted(risks) or 'unknown'} -> {risk}); tightening the "
+                "shared policy (never relaxed back)"
+            )
     return tool_policy.declare(
         tool=full_name,
         sole={
