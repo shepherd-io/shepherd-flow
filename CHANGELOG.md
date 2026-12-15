@@ -8,6 +8,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.2.0] - 2026-12-15
+
+MCP release: agents can connect to external MCP servers as a client, new agents can self-enroll from an issuer assertion, and the kernel MCP server edge is aligned with the API contract and identity ledger. The full release narrative and upgrade steps are in [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
+
+### Added
+
+- **MCP client (per-profile).** New `mcp.servers` configuration (stdio `command`/`args`/`env`/`cwd`, Streamable HTTP / SSE `url`/`headers`/`auth`, `enabled`, `timeout`, `tools.include`/`exclude`, `keepalive_interval`) with `${VAR}` interpolation and credential-literal rejection; `mcp.idle_timeout_seconds` (300) and `mcp.connect_timeout_seconds` (30). `MCPManager` connects on demand with run leases, idle close, config-fingerprint cache and reconnect. Tools register as `mcp__<server>__<tool>` in the existing `ToolRegistry`, only for AGENT identities, with `readOnlyHint: true` → `read_only` and everything else → `risky_write` through the existing approval chain. SSE, HTTP OAuth (token file `0600` under `$SHEPHERD_HOME/mcp-oauth/`), resources/prompts utility tools, list-change refresh and keepalive included. `mcp==2.0.0` is a core dependency, imported lazily. Design: `docs/design/mcp-client.md` (#92).
+- **Agent self-enrollment and scoped exchange.** `POST /v1/agent-enrollments` verifies an HS256 issuer assertion (`X-Shepherd-Issuer-Assertion`, TTL ≤ 120s, per-process `jti` replay cache), atomically creates or reuses the agent identity and its `account_bindings` mapping, and returns a short-lived `shepherd-ownership-bootstrap` credential accepted only on the ownership-request paths and `POST /v1/auth/agent-exchange`. `SHEPHERD_IDENTITY_ISSUERS` and `SHEPHERD_AGENT_ENROLLMENT_SECRETS` configure the allow-list and secrets (fail closed `503`). Ownership revoke also revokes unexpired enrollment bootstrap credentials. The MCP edge resolves both legacy and enrollment mappings (`SHEPHERD_FLUTE_ISSUER` / `SHEPHERD_FLUTE_TENANT`). Design: `docs/design/agent-enrollment.md` (#93).
+
+### Changed
+
+- **One outbound Flute endpoint resolver for every caller.** The web server/IM modules, the MCP `/api/v1/me` check and the notify bridge/provision path read `identity.flute_api_base()` at call time; legacy `FLUTE_URL` / `SHEPHERD_FLUTE_URL` are honored only inside the resolver with a one-time deprecation warning. `deploy/shepherd-web.service` and `scripts/install.sh` use `SHEPHERD_FLUTE_ENDPOINT` (#85).
+- **MCP server tool contract aligned with the kernel API.** `reassign_task` sends `to_uid` + `reason` + `Idempotency-Key` (legacy `assignee_uid` maps); `claim_task` omits `If-Match` unless `expected_revision` is supplied; all write tools generate/forward `idempotency_key`; `release_claim` and `start_run` drop the default version header; `record_verdict` uses the contract enum with `note`; `list_stories` is restored as a deprecated alias (21 canonical + 2 aliases) (#90).
+- **MCP server identity boundary.** Non-active kernel identities (including `disabled`) are rejected before a session or token is created, including through Flute mappings and dangling bindings; `--self-check` exits `2` with an explicit message. Session refresh now revokes only its own previous credential, so concurrent sessions for one uid no longer evict each other (#91).
+
+### Fixed
+
+- MCP `reassign_task` returning `400 invalid_argument` and `claim_task` returning `409 version_conflict` on tasks with a nonzero revision (#90).
+- Disabled agents passing MCP session resolution while all later calls failed with `account_disabled`, and concurrent MCP sessions revoking each other's tokens (#91).
+- Remote-Flute deployments where the web channel, MCP server or notify bridge kept calling `127.0.0.1:8765` unless a legacy per-module variable was set (#85).
+
+### Upgrade notes
+
+- No database migrations or new tables are included.
+- Install the new core dependency `mcp==2.0.0` (`uv sync` / `pip install -e .`; bundled runtimes already include it — verify with `scripts/install.sh doctor --deps`), then restart API, MCP server and gateway processes.
+- MCP client configuration is opt-in; keep `mcp.servers` empty for v0.1.4 behavior. Put credentials in `profile.env`/`shared.env` as `${VAR}` references and run `shepherd profile validate`.
+- Replace `FLUTE_URL` / `SHEPHERD_FLUTE_URL` with `SHEPHERD_FLUTE_ENDPOINT`; old names are deprecated but still read with a warning.
+- Enable enrollment only after configuring `SHEPHERD_IDENTITY_ISSUERS` and `SHEPHERD_AGENT_ENROLLMENT_SECRETS` and reviewing the writable `identity.db` / `flow.db` surface required by the enrollment and exchange paths.
+
 ## [0.1.4] - 2026-12-14
 
 Permissions, audit, upstream retry and lifecycle bookkeeping release. The full release narrative and upgrade steps are in [docs/releases/v0.1.4.md](docs/releases/v0.1.4.md).
