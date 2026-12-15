@@ -312,6 +312,54 @@ def _extract_text_from_content(content_str: str, msg_type: str,
     return parsed.get("text", "") or parsed.get("title", "") or ""
 
 
+# ── post element rendering (inbound) ────────────────────
+
+# Static post tags → their textual rendering (must not be silently dropped).
+_STATIC_POST_TAGS = {
+    "br": "\n",
+    "hr": "\n\n---\n\n",
+    "divider": "\n\n---\n\n",
+}
+
+# Tags whose body is a code block rendered as a Markdown fenced block.
+_CODE_BLOCK_TAGS = {"code_block", "pre"}
+
+# Characters allowed in a fence info string (language token).
+_CODE_LANG_DISALLOWED_RE = _re.compile(r"[^A-Za-z0-9_+#.\-]")
+
+
+def _sanitize_code_language(raw: Any) -> str:
+    """Sanitize a post code block's ``language`` for a Markdown fence.
+
+    The language is never guessed: missing / empty / non-string stays empty
+    (bare ```` ``` ````). Backticks, whitespace and control characters that
+    would break the fence info string are dropped.
+    """
+    if not isinstance(raw, str):
+        return ""
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+    token = stripped.split()[0]
+    token = _CODE_LANG_DISALLOWED_RE.sub("", token)
+    return token[:32]
+
+
+def _render_post_code_block(elem: dict) -> str:
+    """Render a ``code_block`` / ``pre`` element as a fenced code block.
+
+    Body comes from ``text`` with ``content`` as fallback; ``\\r\\n`` (and
+    lone ``\\r``) are normalised to ``\\n`` before fencing.
+    """
+    code = elem.get("text")
+    if not isinstance(code, str) or code == "":
+        fallback = elem.get("content")
+        code = fallback if isinstance(fallback, str) else ""
+    code = code.replace("\r\n", "\n").replace("\r", "\n").rstrip()
+    language = _sanitize_code_language(elem.get("language"))
+    return f"```{language}\n{code}\n```"
+
+
 def _extract_post_text(parsed: dict) -> str:
     """Extract plain text from a Feishu post-format content block.
 
@@ -325,10 +373,21 @@ def _extract_post_text(parsed: dict) -> str:
               {"tag":"a","text":"example.com","href":"https://example.com"},
               {"tag":"text","text":" 申请成功！"},
               {"tag":"at","user_id":"ou_xxx","user_name":"user"},
+              {"tag":"code_block","language":"json","text":"{}"},
             ],
             [...]  # more paragraphs
           ]
         }
+
+    Element rendering:
+
+    - ``text`` / ``a`` / ``at`` / ``img`` / ``media`` / ``emotion`` — inline
+      text as before.
+    - ``code_block`` / ``pre`` — Markdown fenced block (``text`` fallback
+      ``content``, ``\\r\\n`` normalised, sanitised language, fence kept).
+    - ``br`` → newline; ``hr`` / ``divider`` → horizontal rule.
+    - Any other non-empty tag emits a ``[未支持的块: <tag>]`` marker so
+      content loss is never silent.
 
     Also handles i18n-nested payloads via ``_resolve_post_payload``
     (zh_cn / en_us / post-wrapped formats).
@@ -371,7 +430,13 @@ def _extract_post_text(parsed: dict) -> str:
                 parts.append("[媒体]")
             elif tag == "emotion":
                 parts.append("[表情]")
-            # ignore other tags
+            elif tag in _CODE_BLOCK_TAGS:
+                parts.append(_render_post_code_block(elem))
+            elif tag in _STATIC_POST_TAGS:
+                parts.append(_STATIC_POST_TAGS[tag])
+            elif tag:
+                # Unknown tag — surface it instead of silently dropping content.
+                parts.append(f"[未支持的块: {tag}]")
 
     return "".join(parts)
 
