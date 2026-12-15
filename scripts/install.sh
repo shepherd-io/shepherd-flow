@@ -2797,8 +2797,12 @@ notify_auto_provision() {
     printf '   ℹ️  [dry-run] 将开通通知桥（显示名: %s）\n' "$display"
     return 0
   fi
+  local flute_url_args=()
+  if [ -n "${SHEPHERD_FLUTE_ENDPOINT:-}" ]; then
+    flute_url_args=(--flute-url "$SHEPHERD_FLUTE_ENDPOINT")
+  fi
   if "$py" -m shepherd.notify provision \
-      --flute-url "${SHEPHERD_FLUTE_URL:-http://127.0.0.1:8765}" \
+      "${flute_url_args[@]}" \
       --admin-token "$SHEPHERD_FLUTE_ADMIN_TOKEN" \
       --owner "$SHEPHERD_NOTIFY_OWNER" \
       --display "$display" >/dev/null 2>&1; then

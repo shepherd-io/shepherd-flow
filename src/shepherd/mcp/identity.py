@@ -137,7 +137,15 @@ def _flute_uid_for_kernel(uid: str, claim: str = "default") -> str:
 
 
 def _flute_url() -> str:
-    return (os.environ.get("SHEPHERD_FLUTE_URL", "").strip() or "http://127.0.0.1:8765").rstrip("/")
+    """牧笛上游接口根：**调用时**走唯一 resolver ``identity.flute_api_base()``。
+
+    #85 之前这里直接读旧变量 ``SHEPHERD_FLUTE_URL`` 并回落到本机常量 ——
+    远程部署下 MCP 的 ``/api/v1/me`` 校验会打回 localhost（和出站工具不同源）。
+    旧名兼容只允许留在 resolver 内部。
+    """
+    from shepherd import identity as _kernel_identity
+
+    return _kernel_identity.flute_api_base()
 
 
 def _flute_me(token: str) -> dict:
@@ -149,7 +157,7 @@ def _flute_me(token: str) -> dict:
     if not token:
         raise IdentityError("缺少牧笛令牌：接了牧笛的账号必须验令牌（SHEPHERD_MCP_FLUTE_TOKEN）")
     req = urllib.request.Request(
-        f"{_flute_url()}/api/v1/me",
+        f"{_flute_url()}/me",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         method="GET",
     )

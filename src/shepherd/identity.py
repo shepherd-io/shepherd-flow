@@ -82,6 +82,10 @@ FLUTE_API_SUFFIX = "/api/v1"
 #: 牧笛出站接口根的**唯一默认值** —— 工具 / 通道一律经 :func:`flute_api_base` 取，
 #: 不许在别处再写一份 endpoint 字面量（写死一份 = 该部署的出站永远打到本机）。
 DEFAULT_FLUTE_ENDPOINT = "http://127.0.0.1:8765"
+#: 旧环境变量名 —— 只为兼容存量部署，**只在本模块**读（一次性 deprecation 警告）。
+#: 其它模块不得再读它们；新部署一律用 ``SHEPHERD_FLUTE_ENDPOINT``。
+LEGACY_FLUTE_ENV_KEYS = ("SHEPHERD_FLUTE_URL", "FLUTE_URL")
+_legacy_flute_env_warned = False
 #: 注册超时（秒）—— 不可达时宁可慢 5 秒也不要卡死网关启动。
 REGISTER_TIMEOUT = 5.0
 
@@ -328,8 +332,32 @@ def default_handle(profile_id: str | None = None) -> str:
 # ── 牧笛端点 · Flute endpoint ─────────────────────────────────────────
 
 
+def _legacy_flute_env() -> str:
+    """读旧名端点（``SHEPHERD_FLUTE_URL`` / ``FLUTE_URL``），**只在这里读**。
+
+    兼容期读旧名并一次性 WARN 指明 canonical 名 ``SHEPHERD_FLUTE_ENDPOINT``。
+    没有任何旧名 ⇒ ``""``（不警告）。
+    """
+    global _legacy_flute_env_warned
+    for key in LEGACY_FLUTE_ENV_KEYS:
+        value = str(os.environ.get(key) or "").strip()
+        if not value:
+            continue
+        if not _legacy_flute_env_warned:
+            logger.warning(
+                "[identity][WARN] ⚠️ 环境变量 %s 已弃用，请改用 SHEPHERD_FLUTE_ENDPOINT"
+                "（当前仍按 %s 生效）",
+                key,
+                value,
+            )
+            _legacy_flute_env_warned = True
+        return value
+    return ""
+
+
 def flute_endpoint(profile_id: str | None = None) -> str:
-    """注册用的牧笛端点：``SHEPHERD_FLUTE_ENDPOINT`` 优先，其次 profile 配置。
+    """注册用的牧笛端点：``SHEPHERD_FLUTE_ENDPOINT`` 优先，其次（弃用兼容）旧名
+    ``SHEPHERD_FLUTE_URL`` / ``FLUTE_URL``，其次 profile 配置。
 
     配置侧只有**启用了牧笛**（``deployment.platforms`` 含 ``flute``）才算「已配」——
     没启用牧笛的 profile 不该因为共享配置里有个 endpoint 就去注册。
@@ -338,6 +366,9 @@ def flute_endpoint(profile_id: str | None = None) -> str:
     env = str(os.environ.get("SHEPHERD_FLUTE_ENDPOINT") or "").strip()
     if env:
         return env
+    legacy = _legacy_flute_env()
+    if legacy:
+        return legacy
     pid = profile_id or current_profile()
     try:
         from .config_loader import load_profile_config
@@ -383,7 +414,8 @@ def flute_api_base(profile_id: str | None = None) -> str:
 
     优先级与 :func:`flute_endpoint` 同一真源（本函数不另立一套）::
 
-        SHEPHERD_FLUTE_ENDPOINT  →  deployment.flute.endpoint  →  DEFAULT_FLUTE_ENDPOINT
+        SHEPHERD_FLUTE_ENDPOINT  →  （弃用兼容：SHEPHERD_FLUTE_URL / FLUTE_URL）
+        →  deployment.flute.endpoint  →  DEFAULT_FLUTE_ENDPOINT
 
     归一化规则（:func:`_api_base`，全仓唯一一份）：
 
@@ -403,6 +435,23 @@ def flute_api_base(profile_id: str | None = None) -> str:
         形如 ``https://flute.example.com/api/v1`` 的接口根（**恒非空**）。
     """
     return _api_base(flute_endpoint(profile_id) or DEFAULT_FLUTE_ENDPOINT)
+
+
+def flute_api_url(path: str) -> str:
+    """把上游 API 路径接到 :func:`flute_api_base` 上（**调用时**解析，不冻结）。
+
+    ``path`` 允许写成 ``/api/v1/agents`` 或 ``/agents`` —— 与接口根重复的
+    ``/api/v1`` 前缀只保留一份（归一规则仍是 :func:`_api_base` 这一份）。
+    返回 ``<接口根><路径>``。
+    """
+    base = flute_api_base()
+    suffix = FLUTE_API_SUFFIX
+    rel = path
+    if rel == suffix or rel.startswith(suffix + "/"):
+        rel = rel[len(suffix):]
+    if not rel.startswith("/"):
+        rel = "/" + rel
+    return f"{base}{rel}"
 
 
 # ── 注册口令 · Invite code ────────────────────────────────────────────

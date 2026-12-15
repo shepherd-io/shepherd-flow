@@ -63,6 +63,7 @@
 
 ```bash
 # 一次性开通：牧笛建号 → 内核落 app → 写配置（0600）
+# --flute-url 可省略：缺省走 SHEPHERD_FLUTE_ENDPOINT → deployment → 默认
 python -m shepherd.notify provision \
   --flute-url http://127.0.0.1:8765 \
   --admin-token "$FLUTE_ADMIN_TOKEN" \
@@ -119,7 +120,7 @@ python -m shepherd.notify status           # 游标 / 已发 / 失败
 - `SHEPHERD_FLUTE_ADMIN_TOKEN` — 牧笛管理员凭据（只在开通时用一次，不落盘）
 - `SHEPHERD_NOTIFY_OWNER` — 应用的人类 owner（内核 uid）
 - `SHEPHERD_NOTIFY_DISPLAY` — 显示名（默认「内核通知」）
-- `SHEPHERD_FLUTE_URL` — 牧笛地址（默认 `http://127.0.0.1:8765`）
+- `SHEPHERD_FLUTE_ENDPOINT` — 牧笛地址（默认 `http://127.0.0.1:8765`；唯一 resolver，旧名 `SHEPHERD_FLUTE_URL` 仅兼容并已弃用）
 
 ## 八、安装与开关
 

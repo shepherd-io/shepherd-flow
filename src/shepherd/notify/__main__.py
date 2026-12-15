@@ -39,13 +39,20 @@ def _load_config(path: str) -> dict:
 
 
 def _bridge_config(args, file_cfg: dict) -> BridgeConfig:
+    from shepherd import identity as _kernel_identity
     from shepherd.flow.db import get_flow_db_path
     from shepherd.identity_store import get_identity_db_path
 
+    # 默认走唯一 resolver（调用时解析）；显式 --flute-url 优先，其次配置文件。
+    flute_url = (
+        args.flute_url
+        or file_cfg.get("flute_url", "")
+        or _kernel_identity.flute_api_base()
+    )
     return BridgeConfig(
         flow_db=str(get_flow_db_path()),
         identity_db=str(get_identity_db_path()),
-        flute_url=args.flute_url or file_cfg.get("flute_url", "http://127.0.0.1:8765"),
+        flute_url=flute_url,
         flute_token=args.flute_token or file_cfg.get("flute_token", ""),
         sender_label=file_cfg.get("sender_label", "内核通知"),
         state_db=file_cfg.get("state_db", ""),
@@ -56,13 +63,19 @@ def _bridge_config(args, file_cfg: dict) -> BridgeConfig:
 
 
 def _provision(args) -> int:
+    from shepherd import identity as _kernel_identity
     from shepherd.identity_store import IdentityStore, get_identity_db_path
 
-    base = args.flute_url.rstrip("/")
+    # 显式 --flute-url 覆盖；缺省在调用时走唯一 resolver（接受带/不带 /api/v1）。
+    base = (
+        _kernel_identity.api_base(args.flute_url)
+        if args.flute_url
+        else _kernel_identity.flute_api_base()
+    )
     body = {"handle": args.handle, "display_name": args.display, "framework": "shepherd",
             "kind": APP_KIND, "owner_uid": args.owner}
     req = urllib.request.Request(
-        f"{base}/api/v1/agents",
+        f"{base}/agents",
         data=json.dumps(body, ensure_ascii=False).encode(),
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {args.admin_token}"},
@@ -146,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     common(sub.add_parser("status", help="看游标与计数"))
 
     prov = sub.add_parser("provision", help="注册「内核通知」应用并写配置")
-    prov.add_argument("--flute-url", default="http://127.0.0.1:8765")
+    prov.add_argument("--flute-url", default="")
     prov.add_argument("--admin-token", required=True, help="牧笛管理员凭据（只在内存里用）")
     prov.add_argument("--handle", default="shepherd-notify")
     prov.add_argument("--display", default=os.environ.get("SHEPHERD_NOTIFY_DISPLAY", "内核通知"),

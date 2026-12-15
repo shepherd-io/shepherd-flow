@@ -212,8 +212,10 @@ def _send(cfg: BridgeConfig, to_uid: str, content: str, *, msg_id: str,
     body = {"msg_id": msg_id, "to": to_uid, "content": content, "type": "chat"}
     if story_id:
         body["story_id"] = story_id
+    from shepherd import identity as _kernel_identity
+
     req = urllib.request.Request(
-        f"{cfg.flute_url.rstrip('/')}/api/v1/messages",
+        f"{_kernel_identity.api_base(cfg.flute_url)}/messages",
         data=json.dumps(body, ensure_ascii=False).encode(),
         headers={
             "Content-Type": "application/json",
