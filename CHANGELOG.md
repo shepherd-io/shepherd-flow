@@ -8,6 +8,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.2.2] - 2026-12-16
+
+Identity and memory consistency release: issue assignment and project membership resolve profile IDs, legacy aliases and bound human identities to canonical UIDs on read and write paths (#141, #149), with an explicit legacy-member migration; memory injection limits become configurable with an exact truncation signal (#139); Feishu `p2p` chats are normalized to `dm` (#137); `profile create` selects its provider and API-key environment (#138); and the installer no longer generates a persona skeleton for the default administrator (#140). The full release narrative and upgrade steps are in [docs/releases/v0.2.2.md](docs/releases/v0.2.2.md).
+
+### Added
+
+- **Canonical UID resolver and member write boundaries (#141, #149).** `flow.subjects.resolve_identity` resolves canonical UIDs, `human:<external_id>` bindings, profile IDs and unique handles with distinct unknown/ambiguous/disabled/failed codes. Issue assignment and all project-member write paths (HTTP, CLI, tool, `authz.grant`/`propose_grant`/`approve_grant`/`bootstrap_members`/`revoke_member`, project creation) persist canonical UIDs. Legacy active rows are canonicalized in place and remain readable; audit fields are unchanged. New writes reject unbound `human:<external_id>` values as `identity_unknown`. Member errors `identity_unknown`, `identity_ambiguous`, `identity_disabled` and `identity_resolution_failed` join the API error envelope and contract. Design: `docs/design/unified-uid.md`, `docs/design/access-and-membership.md`.
+- **Member migration for active human bindings (#149).** `shepherd ownership migrate-member-aliases` resolves legacy `human:<external_id>` rows through active `account_bindings` (rename/merge on one uid; ambiguous/unresolved skipped and never guessed) in addition to profile aliases. Dry run by default; `--apply` requires an active human `--by` and is idempotent.
+- **Configurable memory injection limits and truncation signal (#139).** `memory.injection.{short_term,decay,shared_long_term,own_long_term,group_user,group_agent}` (defaults 3/3/5/8/3/3) resolved from merged config; invalid values report `MEMORY_INJECTION_INVALID`; truncated tier blocks end with the exact `另有 N 条未注入` line. Design: `docs/design/memory-write-channel.md` §5.1.
+- **`profile create --provider` / `--api-key-env` (#138).** Provider is validated against the merged registry before files are written; omitted flags keep `deepseek` / `SHEPHERD_API_KEY`. Validation warns `API_KEY_ENV_UNSET` when the referenced variable is missing or empty.
+
+### Changed
+
+- **Feishu inbound `chat_type` vocabulary (#137).** `p2p`, `topic_group`, missing or unknown values normalize to `dm`; `group` stays `group`; the raw payload is unchanged and downstream sessions/bindings see only `dm`/`group`.
+- **Installer persona skeleton (#140).** `stage_profile()` skips SOUL generation for the framework default administrator, writes operator profiles to canonical `SOUL.md` (localized zh/en), and leaves an existing lowercase `soul.md` untouched.
+- **Profile creation defaults (#138).** Explicit `--provider` derives the API-key environment from that provider's registry entry; existing profile customisation is no longer overwritten implicitly by either flag combination.
+
+### Fixed
+
+- Issue assignment rejecting active members when the tool supplied a profile ID; assignment now normalizes the assignee and caller and stores the canonical UID (#141).
+- Project-member writes persisting raw profile IDs, legacy aliases or `human:<external_id>` keys; legacy rows now upgrade in place without duplicate active rows (#149).
+- Memory injection hard-coded top-3/5 counts hiding most long-term memories; limits follow configuration and expose the exact truncated count (#139).
+- Feishu DM sessions recorded as `mode='group'` and split sticky bindings when the adapter saw raw `chat_type: p2p` (#137).
+- `validate` staying green while `model.api_key_env` named an unset variable; now reports `API_KEY_ENV_UNSET` (#138).
+
+### Upgrade notes
+
+- **No schema migration or new tables.** Restart API, MCP server and gateway processes; the version reports `0.2.2`.
+- **Backfill member identities.** Run `shepherd ownership migrate-member-aliases` (dry run), then `--apply --by <active human uid>`; for legacy unbound project owners use `shepherd project owner repair <project> --from <stale uid> --to <active human uid> --by <active human uid>` with an explicit mapping. Run `shepherd ownership backfill-grants` (dry run) and `--apply` when the report lists active-bound agents with zero grants.
+- **Memory limits.** Defaults are 3/3/5/8/3/3; override `memory.injection.*` in `shared.yaml` or `profile.yaml` and restart gateway/web processes (limits are snapshotted at context-builder construction).
+- **Verification.** `bash scripts/check-docs.sh .`, `python3 scripts/gen-config-table.py --check`, `python3 -m shepherd.api --check` (expects `version: 0.2.2`) and `shepherd doctor`.
+
 ## [0.2.1] - 2026-12-16
 
 Governance and agent-to-agent hygiene release: owner-tier project actions can be raised as project-scoped approval requests (#110), reversible project settings move to the maintainer tier (#110), A2A turns stop leaking into the human home channel (#107) and skip memory imprint by default (#108); projects gain an HTTP membership API (#128) and inbound Feishu post code blocks are preserved (#119). The full release narrative and upgrade steps are in [docs/releases/v0.2.1.md](docs/releases/v0.2.1.md).
