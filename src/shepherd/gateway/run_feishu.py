@@ -123,6 +123,7 @@ from shepherd.gateway.status import notify_tool_group_break, set_tool_group_brea
 from shepherd.gateway import feishu_cot
 from shepherd.memory_backend import ImprintBackend
 from shepherd.context.builder import ContextBuilder
+from shepherd.context.injection_config import resolve_injection_limits
 from shepherd.context.window import (
     compression_policy,
     declared_config_paths,
@@ -1246,6 +1247,7 @@ context_builder = ContextBuilder(
     ],
     compression=_compression,
     tool_use_enforcer=_tool_use_enforcer,
+    injection_limits=resolve_injection_limits(_profile_config),
 )
 memory_gate = MemoryGate.from_profile_config(_gate_llm, backend, _profile_config)
 capacity_manager = CapacityManager(backend)

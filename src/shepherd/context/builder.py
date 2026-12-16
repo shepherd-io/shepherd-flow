@@ -29,6 +29,7 @@ from ..memory_backend import MemoryBackend
 from .budget import BudgetSnapshot, TokenBudget
 from .compressor import _is_tool_result_msg
 from .group_aware import GroupAwareInjector
+from .injection_config import MemoryInjectionLimits, resolve_injection_limits
 from .injector import MemoryInjector
 from .skill_index import SkillIndexBuilder
 from .window import CompressionPolicy, compression_policy
@@ -205,6 +206,7 @@ class ContextBuilder:
         compress_threshold: float | None = None,
         compression: "CompressionPolicy | None" = None,
         tool_use_enforcer: Optional["ToolUseEnforcer"] = None,
+        injection_limits: MemoryInjectionLimits | None = None,
     ):
         import os
 
@@ -236,8 +238,15 @@ class ContextBuilder:
             threshold_tokens=compression.threshold_tokens,
             compression_enabled=compression.enabled,
         )
-        self.injector = MemoryInjector(backend)
-        self.group_injector = GroupAwareInjector(backend)
+        # ── 记忆注入上限 · Memory injection limits ──
+        # 🔴 数量上限的唯一真源 = ``config_loader.DEFAULT_CONFIG["memory"]["injection"]``；
+        #    三个构造点把**已合并的配置**（L0–L4，含 shared.yaml / profile 覆盖）
+        #    解析成一份 limits 交给这里。未给 ⇒ 用默认配置解析（同样不硬编码数字）。
+        if injection_limits is None:
+            injection_limits = resolve_injection_limits()
+        self.injection_limits = injection_limits
+        self.injector = MemoryInjector(backend, limits=injection_limits)
+        self.group_injector = GroupAwareInjector(backend, limits=injection_limits)
 
         # ── Perception signals (set by Gateway before each build) ──
         self._perceived_signals_text: str = ""

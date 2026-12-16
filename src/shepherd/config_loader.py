@@ -295,6 +295,23 @@ DEFAULT_CONFIG: dict = {
             "grace_seconds": 0.25,
             "timeout_seconds": 60.0,
         },
+        # ── 记忆注入数量 · Memory injection limits ──
+        # 注入块四段 + 群聊感知两段的条数上限（docs/design/memory-write-channel.md §5.1）。
+        # 🔴 默认值**只写在这里**（单一真源）—— 注入器（context/injector.py、
+        #    context/group_aware.py）经 context/injection_config.py 读取，
+        #    代码里不另抄一份数字；``own_long_term`` = 8 与设计文档 §5.1 一致。
+        # 覆盖层级：实例层（~/.shepherd/shared.yaml 的 memory.injection.*）→
+        #    Profile 层（profile.yaml 同路径）→ L4 环境变量。
+        # 消费方：context/injection_config.py::resolve_injection_limits（三个构造点
+        #    在进程启动期解析一次后交给 ContextBuilder）。
+        "injection": {
+            "short_term": 3,
+            "decay": 3,
+            "shared_long_term": 5,
+            "own_long_term": 8,
+            "group_user": 3,
+            "group_agent": 3,
+        },
     },
     # ── 业务线成长闭环 · Business-line growth loop ──
     # 归因分析器（采集 → 归因 → 建议 → 人工确认 → 回写 → 验证 的第 ②③⑥ 步）。

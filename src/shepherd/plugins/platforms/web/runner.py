@@ -19,6 +19,7 @@ from aiohttp import web
 from shepherd.config_loader import load_profile_config, load_profile_config_with_origin
 from shepherd.vertical import load as load_vertical
 from shepherd.context.builder import ContextBuilder
+from shepherd.context.injection_config import resolve_injection_limits
 from shepherd.context.window import (
     compression_policy,
     declared_config_paths,
@@ -95,6 +96,7 @@ def build_gateway(adapter: WebAdapter, *, echo: bool = False, vertical=None):
         ]
         + ([str(vertical.resolve(vertical.skills_dir))] if vertical and vertical.skills_dir else []),
         compression=compression,
+        injection_limits=resolve_injection_limits(config),
     )
     return create_gateway(adapter, context_builder=builder, **common)
 

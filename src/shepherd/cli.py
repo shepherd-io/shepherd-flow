@@ -21,6 +21,7 @@ import yaml
 
 from .profile_cli import handle_command as profile_handle, register_subparser as profile_register
 from .context.builder import ContextBuilder, AgentContext
+from .context.injection_config import resolve_injection_limits
 from .context.window import compression_policy, declared_config_paths, resolve_context_window
 from .memory_backend import ImprintBackend
 from .core.loop import agent_loop
@@ -61,6 +62,7 @@ async def _build_context(
             compression=compression_policy(
                 config, window=window, declared_paths=declared_config_paths(origins)
             ),
+            injection_limits=resolve_injection_limits(config),
         )
         ctx = await builder.build(
             soul_md=soul_md,

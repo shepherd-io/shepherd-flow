@@ -565,6 +565,45 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "float", min=0.0, writable_by="agent", note="同上（_imprint_settings 构造期快照）"
     ),
 
+    # ── 记忆注入数量 · Memory injection limits（docs/design/memory-write-channel.md §5.1）──
+    # 正整数（min=1）；非法值由 config_validator::_check_memory_injection 报
+    # MEMORY_INJECTION_INVALID，解析方 context/injection_config.py 也 raise ValueError。
+    # reload=startup：注入器在 ContextBuilder 构造期（网关/网页端导入期、CLI 每次构建）
+    # 拿一份已解析的 limits，改完要重启网关/网页端。
+    "memory.injection.short_term": _S(
+        "int", min=1, writable_by="agent",
+        note=(
+            "短期记忆段条数上限（默认 3）；context/injection_config.py::resolve_injection_limits "
+            "在构造期解析，ContextBuilder 交给 MemoryInjector；超限时块尾追加「另有 N 条未注入」"
+        ),
+    ),
+    "memory.injection.decay": _S(
+        "int", min=1, writable_by="agent",
+        note="衰减记忆段条数上限（默认 3）；同上（构造期解析成 MemoryInjectionLimits）",
+    ),
+    "memory.injection.shared_long_term": _S(
+        "int", min=1, writable_by="agent",
+        note="共享长期记忆段条数上限（默认 5，is_shared=1）；同上下限解析，超限块尾带截断信号",
+    ),
+    "memory.injection.own_long_term": _S(
+        "int", min=1, writable_by="agent",
+        note=(
+            "自有长期记忆段条数上限（默认 8，与 docs/design/memory-write-channel.md §5.1 一致）；"
+            "同上（构造期解析成 MemoryInjectionLimits）"
+        ),
+    ),
+    "memory.injection.group_user": _S(
+        "int", min=1, writable_by="agent",
+        note=(
+            "GroupAwareInjector 每个被 @ 用户的记忆条数上限（默认 3）；"
+            "构造期解析成 MemoryInjectionLimits 后注入"
+        ),
+    ),
+    "memory.injection.group_agent": _S(
+        "int", min=1, writable_by="agent",
+        note="GroupAwareInjector Agent 本体记忆条数上限（默认 3）；同上",
+    ),
+
     # ── 业务线成长闭环 · Business-line analyzer ──
     "business_line.analyzer.enabled": _S(
         "bool", reload="live", writable_by="agent",

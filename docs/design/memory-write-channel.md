@@ -145,7 +145,9 @@
 
 ## 五、注入：自有长期记忆块
 
-记忆注入分四段（`src/shepherd/context/injector.py`）：短期 top-3 → 衰减 top-3 → 共享长期 top-5 → **自有长期 top-N**。`remember` 写下的条目出现在最后一段「💎 自有长期记忆」。
+记忆注入分四段（`src/shepherd/context/injector.py`）：短期 → 衰减 → 共享长期 → **自有长期**，各段条数上限默认 **3 / 3 / 5 / 8**。`remember` 写下的条目出现在最后一段「💎 自有长期记忆」。
+
+各段上限的唯一真源是 `config_loader.DEFAULT_CONFIG["memory"]["injection"]`（见 §5.1）；`MemoryInjector` 与 `GroupAwareInjector` 里不写任何数量字面量。
 
 该段的过滤键是 `agent_profile`（当前运行的实例），**不按对话用户区分** —— 这是「自有」的语义选择：Agent 的经验不随对话对象变化。
 
@@ -153,11 +155,30 @@
 
 ### 5.1 上限与截断信号
 
-- 上限默认 **8** 条（本机制引入前为 3），按 `confidence DESC, evidence_count DESC, updated_at DESC` 取
-- 超过上限时，块尾追加一行「另有 N 条未注入」——**截断可见**
-- 上限可配置：允许先对单个实例抬高、确认 token 曲线与命中率后再全量
+配置键（`memory.injection.*`，正整数，改完需重启网关 / 网页端；CLI 每次构建时读取）：
+
+- `memory.injection.short_term`（默认 3）— 短期记忆段
+- `memory.injection.decay`（默认 3）— 衰减记忆段
+- `memory.injection.shared_long_term`（默认 5）— 共享长期记忆段（`is_shared=1`）
+- `memory.injection.own_long_term`（默认 8；本机制引入前为 3）— 自有长期记忆段
+- `memory.injection.group_user`（默认 3）— GroupAware：每个被 @ 用户的记忆条数
+- `memory.injection.group_agent`（默认 3）— GroupAware：Agent 本体记忆条数
+
+每条按 `confidence DESC, evidence_count DESC, updated_at DESC` 取。上限走现有五层配置（L0 代码默认 → L1 `defaults.yaml` → L2 `shared.yaml` → L3 `profile.yaml` → L4 `SHEPHERD_OVERRIDE_*` 环境变量）。实例层用法示例（`~/.shepherd/shared.yaml`）：
+
+```yaml
+memory:
+  injection:
+    own_long_term: 12   # 实例内所有智能体默认抬高自有长期记忆段上限
+```
+
+只给单个实例抬高时写在 `~/.shepherd/profiles/<id>/profile.yaml` 的同名路径（profile 覆盖实例层）；临时调试可用 `SHEPHERD_OVERRIDE_MEMORY__INJECTION__OWN_LONG_TERM=12`。非法值（0 / 负数 / 非整数 / bool）由 `config_validator` 报 `MEMORY_INJECTION_INVALID`（error），解析方 `context/injection_config.py::resolve_injection_limits` 也直接 `raise ValueError`，不静默回退。
+
+**截断信号**：每个 tier 查询时同时取总量（与检索**复用同一过滤条件**：scope / tier / is_shared / user_id / agent_profile / status）；当实际可注入条数 < 总量时，在该段块尾追加一行 `另有 N 条未注入`，N 是**精确剩余条数**（总量 − 已注入）。条数未超过上限时不出现该行。
 
 **为什么必须带截断信号**：注入是框架对「模型能看见什么」的唯一控制面。静默截断会让 Agent 以为「没记住」，于是重复写入 —— 一个空间问题被放大成行为问题，而两次写入都会被计入容量。
+
+验证：`tests/test_injector_truncation.py`（上限 / 精确 N / 恰好等于上限无提示 / 四段 / 配置抬高上限）与 `tests/test_memory_injection_config.py`（默认值 / shared.yaml 覆盖 / profile 覆盖 / 非法值 / 构造点接线）。
 
 ---
 

@@ -32,6 +32,19 @@
 
 **合并语义**：逐层深合并，高层覆盖低层；未出现的键保持下层值（而不是整块替换）。
 
+**实例层覆盖示例（L2）**——`~/.shepherd/shared.yaml` 写 `memory.injection.*` 即可调整该实例下所有智能体的记忆注入条数（默认 3 / 3 / 5 / 8）：
+
+```yaml
+memory:
+  injection:
+    short_term: 3
+    decay: 3
+    shared_long_term: 5
+    own_long_term: 12   # 本实例抬高自有长期记忆段上限
+```
+
+单实例覆盖写在 `~/.shepherd/profiles/<id>/profile.yaml` 的同名路径；键语义与校验见 [memory-write-channel.md](memory-write-channel.md) §5.1。
+
 **为什么删掉「实例默认文件」这一层**：早期设计里有一份实例级 `defaults.yaml`，后来把它**收敛进代码**（L0）。原因是它与代码默认值构成双份真相——两者都"算默认"，改一处忘一处就会漂移，而漂移的后果是**不同机器的行为不一致**。现在默认值只有一个来源：代码。
 
 ### 2.1 配置键的事实模型

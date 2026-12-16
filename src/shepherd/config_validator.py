@@ -90,6 +90,11 @@ DEAD_CONFIG_CODE = "DEAD_CONFIG"
 #: server 名 / transport / 字段类型 / ``${VAR}`` 引用的**字面量凭据**都在那一档报。
 MCP_CONFIG_INVALID_CODE = "MCP_CONFIG_INVALID"
 
+#: 记忆注入数量档 · Memory injection limits（``memory.injection.*``）.
+#: 值必须是正整数（``bool`` 不算整数）；非法值在这里报 error，解析方
+#: （``context/injection_config.py``）也会 raise ValueError —— 不静默吞。
+MEMORY_INJECTION_INVALID_CODE = "MEMORY_INJECTION_INVALID"
+
 #: 近似键判据 · Near-miss thresholds。
 #: 先按**同父兄弟**比（``model.context_lenght`` ↔ ``model.context_length``），
 #: 0.80 就够 —— 同一层里互相像才说明是手滑；再退到**同深度**全表比，阈值抬到
@@ -153,6 +158,9 @@ def validate_config(
 
     # MCP 客户端配置（server 条目 / transport / 凭据引用）· MCP client config.
     errors.extend(_check_mcp(config))
+
+    # 记忆注入数量（正整数；非法值明确报错）· Memory injection limits.
+    errors.extend(_check_memory_injection(config))
 
     # 模型窗口 / 压缩语义（D8·D9 + 别名降级）· Window & compression semantics.
     errors.extend(_check_window_and_compression(config, declared_keys))
@@ -644,6 +652,51 @@ def _check_dead_config(
             ),
             severity="warning",
         ))
+    return errors
+
+
+def _check_memory_injection(config: dict) -> list[ValidationError]:
+    """``memory.injection.*``：每个数量必须是正整数（``bool`` 不算整数）。
+
+    默认值来自 ``DEFAULT_CONFIG``；这里只判「人写进来的值合不合法」。
+    只校验**存在**的键 —— 缺键由合并视图（L0 默认）补齐。
+    """
+    from .context.injection_config import INJECTION_KEYS
+
+    errors: list[ValidationError] = []
+    memory = config.get("memory")
+    if memory is None:
+        return errors
+    if not isinstance(memory, Mapping):
+        errors.append(ValidationError(
+            path="memory",
+            code=MEMORY_INJECTION_INVALID_CODE,
+            message=f"memory 必须是对象（map），当前值: {memory!r}",
+            severity="error",
+        ))
+        return errors
+    injection = memory.get("injection")
+    if injection is None:
+        return errors
+    if not isinstance(injection, Mapping):
+        errors.append(ValidationError(
+            path="memory.injection",
+            code=MEMORY_INJECTION_INVALID_CODE,
+            message=f"memory.injection 必须是对象（map），当前值: {injection!r}",
+            severity="error",
+        ))
+        return errors
+    for key in INJECTION_KEYS:
+        if key not in injection:
+            continue
+        value = injection[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            errors.append(ValidationError(
+                path=f"memory.injection.{key}",
+                code=MEMORY_INJECTION_INVALID_CODE,
+                message=f"必须是正整数（≥ 1），当前值: {value!r}",
+                severity="error",
+            ))
     return errors
 
 
