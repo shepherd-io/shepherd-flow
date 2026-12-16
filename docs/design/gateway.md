@@ -236,6 +236,32 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
 
 `tool_use_enforcer.py` 提供工具调用的强制与提醒模式，用于关键场景下确保 Agent 真的调用工具而非直接作答。
 
+**分层结构**（`build_injection` 拼接顺序）：
+
+1. `FRAMEWORK_BOUNDARY` — 框架强制边界标记（不可被 SOUL 覆盖）
+2. `ENFORCEMENT_BASE` — 通用禁令 + 流程执行协议（`inject_base` 控制）
+3. `ENFORCEMENT_SELF_AUDIT` — 自我审查协议块（`inject_base` 控制），**仅非推理族追加**
+4. 模型专用层 — 按 family / 子族 pack 选择
+
+**模型族与 prompt pack 选择**（`detect_prompt_pack` 为唯一真源，按边界匹配，非裸子串）：
+
+| 模型名（小写后） | family | pack | 注入的模型层 | Self-Audit |
+|---|---|---|---|---|
+| `gpt-4o`、`gpt-5*`、`o1/o3/o4`、`codex` | `openai` | — | `ENFORCEMENT_OPENAI`（旧 GPT 4 条） | ✅ |
+| `gpt-6*`（如 `gpt-6.3-astra`，`gpt-60` 不命中） | `openai` | `openai_gpt6` | `ENFORCEMENT_OPENAI_GPT6` | ❌ |
+| `deepseek-flash`、`deepseek-v4.1*`（`v4.10` 不命中） | `deepseek` | `deepseek_v41` | `ENFORCEMENT_DEEPSEEK_V41` | ❌ |
+| 其它 `deepseek-*`（如 `deepseek-chat`） | `deepseek` | — | 无（仅通用层） | ✅ |
+| `gemini*`、`gemma*` | `google` | — | `ENFORCEMENT_GOOGLE` | ✅ |
+| `claude*` | `anthropic` | — | 无（AUTO 不注入） | — |
+
+- `_detect_family` 的返回值保持 `openai / deepseek / google / anthropic / qwen / unknown`，子族仅在
+  `build_injection` 内选文案，不改 `NEEDS_ENFORCEMENT` 与模式判断。
+- 开关语义不变：`inject_base=false` 时不注入 base + self-audit，但模型层仍按 family 注入；
+  `inject_openai=false` 时 GPT/Codex 层（含 GPT-6.x pack）不注入；`mode=never/always/custom` 语义照旧。
+- 推理族（GPT-6.x / DeepSeek V4.1）不追加 Self-Audit 块：思维链自查会重复消耗推理预算。
+- GPT-6.x pack 写 done definitions / decision boundaries / partial-blocker handling 与反幻觉底线，
+  不含「停下等用户」式措辞与空泛风格规则。
+
 ---
 
 ## 六、幂等、并发与容错

@@ -15,7 +15,7 @@
 | 键 | 类型 | 默认值 | 消费者（文件:行） | 生效时机 | writable_by | 备注 |
 |---|---|---|---|---|---|---|
 | `agent.handle_suffix` | str | — | src/shepherd/identity.py:455 | startup | human | 本机 handle 后缀（安装器写入） |
-| `agent.tool_use_enforcement` | str | auto | src/shepherd/gateway/tool_use_enforcer.py:54 | startup | agent | gateway/tool_use_enforcer.py 会话构造期读 |
+| `agent.tool_use_enforcement` | str | auto | src/shepherd/gateway/tool_use_enforcer.py:55 | startup | agent | gateway/tool_use_enforcer.py 会话构造期读 |
 | `business_line.analyzer.agent` | str | muyangren | src/shepherd/learning/business_line_analyzer.py:130 | live | agent | learning/business_line_analyzer.py:130 每次经 load_config_value 读 |
 | `business_line.analyzer.enabled` | bool | true | src/shepherd/learning/business_line_analyzer.py:135 | live | agent | learning/business_line_analyzer.py 每次经 load_feature_flag 读 |
 | `business_line.analyzer.min_samples` | int | 3 | src/shepherd/learning/business_line_analyzer.py:152 | live | agent | learning/business_line_analyzer.py:152 每次经 load_config_value 读 |
