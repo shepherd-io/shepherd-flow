@@ -659,6 +659,193 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {$ref: "#/components/responses/Conflict"}
 
+  /v1/projects/{projectId}/members:
+    get:
+      tags: [delivery]
+      summary: 项目当前有效成员（分页；角色 / 版本 / 可执行动作）
+      description: >-
+        列出当前有效成员（撤销历史不返回）。排序键 (granted_at_ms, id)，keyset
+        游标绑定项目（跨项目 / 跨主体复用游标 ⇒ 400 invalid_cursor）。
+        可见性与项目读一致：非成员 / 项目不存在 ⇒ 404（不区分，避免探测，不泄露
+        其他项目的成员关系）。每个成员返回 uid / role / status / revision
+        （= 活跃成员行 granted_at_ms）/ permitted_actions（从 ACTION_MIN_ROLE 推导）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectMemberPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/members/events:
+    get:
+      tags: [delivery]
+      summary: 项目成员变更事件读回（member.*；#72 授权事件流）
+      description: >-
+        增量读回本项目的成员变更审计事件（member.granted / member.role_changed
+        / member.revoked / member.proposed / member.approved），按事件 id
+        升序（id > after）。走审批时事件 payload 记录 requested_by /
+        approved_by / approval_id。可见性同项目读：非成员 ⇒ 404。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/After"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EventPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/members/{subjectUid}:
+    get:
+      tags: [delivery]
+      summary: 单成员投影（uid / role / status / revision / permitted_actions）
+      description: >-
+        当前有效成员投影；非成员 / 已撤销 / 不存在 ⇒ 404 member_not_found。
+        非项目成员调用仍按项目可见性返回 404（不泄露项目是否存在）。
+        响应带 ETag: "rev=<revision>"（revision 即活跃成员行 granted_at_ms）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: subjectUid
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectMember"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    put:
+      tags: [delivery]
+      summary: 添加项目成员或变更角色（owner；maintainer+ 非 owner 走 202 审批）
+      description: >-
+        body {role: "reporter" | "developer" | "maintainer" | "owner", reason?}。
+        动作一律走 project:member_manage：项目 owner 直接执行；maintainer+ 但非
+        owner 返回 202 pending 审批请求（不产生业务变更）；低于 maintainer ⇒ 403
+        forbidden_role；非成员 / 项目不存在 ⇒ 404。owner 角色授予必须走
+        authz.propose_grant + 人类 approve_grant（owner 自己调用也会返回 202
+        审批请求，不静默提权）；不可授给自己的子 agent（403 grant_to_sub_agent）、
+        不可自改角色（403 self_escalation）。
+
+        Idempotency-Key 必填；条件版本由 If-Match: "rev=N" 或 body
+        expected_revision 提供（至少一个，二者都给必须一致）。新成员
+        expected_revision=0；与当前 revision 不一致 ⇒ 409 revision_conflict。
+        同角色重复设置 = 200 no-op（不写事件）。成功 201（新增）/ 200（变更或
+        no-op），响应带 ETag。同 key 重试回放上次结果，不重复变更 / 事件。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: subjectUid
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: If-Match
+          in: header
+          required: false
+          description: '条件版本形如 "rev=N"；与 body expected_revision 至少给一个'
+          schema: {type: string, pattern: '^"rev=[0-9]+"$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectMemberGrantInput"}
+      responses:
+        "200":
+          description: 角色已变更 / 同角色 no-op
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectMember"}
+        "201":
+          description: 成员已添加
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectMember"}
+        "202":
+          description: >-
+            maintainer+ 非 owner 发起 project:member_manage 审批请求（无业务
+            变更）；或 owner 发起 owner 角色授予时的待人类审批请求。
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectActionApproval"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+    delete:
+      tags: [delivery]
+      summary: 撤销项目成员资格（owner；maintainer+ 非 owner 走 202 审批）
+      description: >-
+        body {reason, expected_revision?}（reason 必填，与现有删除契约一致；
+        条件版本由 If-Match 或 body expected_revision 提供）。撤销后旧凭据对该
+        项目的受保护调用在主体核验里因不再是成员而被拒（其他项目成员资格不受影响）；
+        不能撤销最后一个 owner（409 last_owner）。目标不是当前成员 ⇒ 404
+        member_not_found。权限 / 审批语义与 PUT 一致；成功 200，同 key 重试回放。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: subjectUid
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: If-Match
+          in: header
+          required: false
+          description: '条件版本形如 "rev=N"；与 body expected_revision 至少给一个'
+          schema: {type: string, pattern: '^"rev=[0-9]+"$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectMemberRevokeInput"}
+      responses:
+        "200":
+          description: 已撤销
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectMemberRevokeResult"}
+        "202":
+          description: >-
+            maintainer+ 非 owner 发起 project:member_manage 审批请求（无业务
+            变更）。
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectActionApproval"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
   /v1/projects/{projectId}/versions:
     get:
       tags: [read]
@@ -2453,6 +2640,13 @@ components:
             - approval_decider_unavailable
             - approval_execution_failed
             - self_approval
+            # #128 项目成员管理
+            - member_not_found
+            - invalid_role
+            - last_owner
+            - self_escalation
+            - grant_to_sub_agent
+            - pending_human_approval
             - forbidden
             - rate_limited
             - internal_error
@@ -2460,6 +2654,66 @@ components:
         request_id: {type: string}
         retryable: {type: boolean}
         details: {type: object, additionalProperties: true}
+
+    ProjectMember:
+      type: object
+      required:
+        - project_id
+        - uid
+        - role
+        - status
+        - revision
+        - permitted_actions
+      properties:
+        project_id: {type: string}
+        uid: {type: string}
+        role: {type: string, enum: [reporter, developer, maintainer, owner]}
+        status: {type: string, enum: [active]}
+        revision:
+          type: integer
+          description: 活跃成员行 granted_at_ms（条件写入的比对版本）
+        granted_by: {type: string}
+        granted_at_ms: {type: integer}
+        permitted_actions:
+          type: array
+          items: {type: string}
+          description: 该角色允许的动作名（从 ACTION_MIN_ROLE 推导）
+
+    ProjectMemberPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/ProjectMember"}
+        next_cursor: {type: [string, "null"]}
+
+    ProjectMemberGrantInput:
+      type: object
+      required: [role]
+      properties:
+        role: {type: string, enum: [reporter, developer, maintainer, owner]}
+        reason: {type: string}
+        expected_revision: {type: integer, minimum: 0}
+
+    ProjectMemberRevokeInput:
+      type: object
+      required: [reason]
+      properties:
+        reason: {type: string, minLength: 1}
+        expected_revision: {type: integer, minimum: 0}
+
+    ProjectMemberRevokeResult:
+      type: object
+      required: [project_id, uid, role, status, deleted, revision]
+      properties:
+        project_id: {type: string}
+        uid: {type: string}
+        role: {type: string}
+        status: {type: string, enum: [revoked]}
+        deleted: {type: boolean}
+        revision: {type: integer}
+        revoked_by: {type: string}
+        reason: {type: string}
 
     ProjectActionApproval:
       type: object

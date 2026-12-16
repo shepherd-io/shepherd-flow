@@ -263,6 +263,37 @@ def list_after(
             guard.close_quietly(conn)
 
 
+def list_member_events(
+    project_id: str,
+    *,
+    after_id: int = 0,
+    limit: Any = LIMIT_DEFAULT,
+    conn: sqlite3.Connection | None = None,
+) -> list[DomainEvent]:
+    """项目成员变更事件的增量读回（``member.*``，按项目作用域）。
+
+    #72 的授权事件读取能力的成员侧读回：成员变更事件以
+    ``resource_type='project' / resource_id=<project_id>`` 写入，这里按
+    ``member.%`` 前缀过滤，避免把项目上的其他事件（``project.*``）混进来，
+    也避免给成员事件另建一套账本。表不存在 ⇒ ``[]``（降级不抛）。
+    """
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, TABLE):
+            return []
+        rows = conn.execute(
+            f"SELECT * FROM {TABLE} WHERE id > ? AND resource_type = 'project'"
+            " AND resource_id = ? AND action LIKE 'member.%' ORDER BY id ASC LIMIT ?",
+            (int(after_id or 0), str(project_id), _clamp(limit)),
+        ).fetchall()
+        return [_row_to_event(row) for row in rows]
+    except Exception:
+        return []
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
 def list_for_resources(
     resource_ids: Sequence[str],
     *,

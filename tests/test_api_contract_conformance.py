@@ -96,6 +96,9 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "PUT /v1/agents/{agentUid}/ownership/grants",
         # #110b · owner-tier 项目动作审批决定
         "POST /v1/projects/{projectId}/approval-requests/{approvalId}/decision",
+        # #128 · 项目成员管理（PUT 添加/改角色、DELETE 撤销）
+        "PUT /v1/projects/{projectId}/members/{subjectUid}",
+        "DELETE /v1/projects/{projectId}/members/{subjectUid}",
     }
 )
 
@@ -323,6 +326,19 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/projects/prj-1/approval-requests/apv-missing/decision",
         {"decision": "approve"},
+    ),
+    # #128 · 项目成员管理：样例给齐 Idempotency-Key + expected_revision，
+    # 结果落到业务判定（403 角色/授权不足，不是 501）；正面语义由
+    # tests/test_api_project_members.py 覆盖。
+    "PUT /v1/projects/{projectId}/members/{subjectUid}": (
+        "PUT",
+        "/v1/projects/prj-1/members/uid-2",
+        {"role": "reporter", "reason": "sample", "expected_revision": 0},
+    ),
+    "DELETE /v1/projects/{projectId}/members/{subjectUid}": (
+        "DELETE",
+        "/v1/projects/prj-1/members/uid-2",
+        {"reason": "sample", "expected_revision": 0},
     ),
 }
 

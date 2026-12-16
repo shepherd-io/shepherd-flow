@@ -612,12 +612,24 @@ def _guarded_upsert_membership(
     """有效成员记录存在则改角色，否则插新行（撤权的旧行保留，作为历史）。"""
     row = _query_one(
         conn,
-        "SELECT id FROM project_members "
+        "SELECT id, granted_at_ms FROM project_members "
         "WHERE project_id = ? AND uid = ? AND revoked_at_ms IS NULL "
         "ORDER BY granted_at_ms DESC LIMIT 1",
         (project_id, subject_uid),
     )
-    ts = guard.now_ms()
+    # 版本单调：``granted_at_ms`` 是对外成员投影的 ``revision``（条件写入 /
+    # If-Match 的比对值）。同毫秒内连续两次变更若共用同一个时间戳，客户端拿
+    # 上一次的 revision 就会误判为「没过期」。因此新值至少比历史最大值大 1。
+    hist = _query_one(
+        conn,
+        "SELECT MAX(granted_at_ms) FROM project_members "
+        "WHERE project_id = ? AND uid = ?",
+        (project_id, subject_uid),
+    )
+    prev_max = int(hist[0]) if hist is not None and hist[0] is not None else 0
+    if row is not None:
+        prev_max = max(prev_max, int(row[1] or 0))
+    ts = max(guard.now_ms(), prev_max + 1)
     if row is not None:
         conn.execute(
             "UPDATE project_members SET role = ?, granted_by = ?, granted_at_ms = ? WHERE id = ?",
@@ -628,6 +640,18 @@ def _guarded_upsert_membership(
         "INSERT INTO project_members (project_id, uid, role, granted_by, granted_at_ms, "
         "revoked_at_ms, revoked_by) VALUES (?, ?, ?, ?, ?, NULL, '')",
         (project_id, subject_uid, role, granted_by, ts),
+    )
+
+
+def permitted_actions_for_role(role: str) -> list[str]:
+    """该角色当前允许的动作名（从 ``ACTION_MIN_ROLE`` 推导，供成员投影使用）。"""
+    rank = ROLE_ORDER.get(str(role or "").strip().lower())
+    if rank is None:
+        return []
+    return sorted(
+        action
+        for action, need in ACTION_MIN_ROLE.items()
+        if ROLE_ORDER.get(str(need), 999) <= rank
     )
 
 
@@ -655,6 +679,7 @@ def list_members(project_id: str, *, conn: sqlite3.Connection | None = None) -> 
 def revoke_member(
     project_id: str, subject_uid: str, *, revoked_by: str,
     conn: sqlite3.Connection | None = None,
+    event_extra: dict[str, Any] | None = None,
 ) -> bool:
     """撤销成员资格（保留历史行）。最后一个 owner 不许撤 —— 否则项目再也没人能授权。"""
     if not project_id or not subject_uid or not revoked_by:
@@ -683,17 +708,20 @@ def revoke_member(
             "UPDATE project_members SET revoked_at_ms = ?, revoked_by = ? WHERE id = ?",
             (guard.now_ms(), str(revoked_by), int(row[0])),
         )
+        revoked_payload: dict[str, Any] = {
+            "subject_uid": str(subject_uid),
+            "uid": str(subject_uid),
+            "role": old_role,
+            "revoked_by": str(revoked_by),
+        }
+        if event_extra:
+            revoked_payload.update(event_extra)
         _emit_member_event(
             conn,
             EVENT_MEMBER_REVOKED,
             project_id,
             actor=str(revoked_by),
-            payload={
-                "subject_uid": str(subject_uid),
-                "uid": str(subject_uid),
-                "role": old_role,
-                "revoked_by": str(revoked_by),
-            },
+            payload=revoked_payload,
         )
         if owned:
             conn.commit()
@@ -929,7 +957,11 @@ def propose_grant(
 
 
 def approve_grant(
-    grant_id: str, *, approved_by: str, conn: sqlite3.Connection | None = None
+    grant_id: str,
+    *,
+    approved_by: str,
+    conn: sqlite3.Connection | None = None,
+    event_extra: dict[str, Any] | None = None,
 ) -> None:
     """人类批准一条 pending 授予并落地为成员角色。
 
@@ -978,6 +1010,13 @@ def approve_grant(
             )
             # owner 分支不走 grant()：这里补成员变更事件（带 grant_id），
             # 只订阅 member.granted / member.role_changed 的消费者不会漏掉 owner 批准。
+            owner_extra = {
+                "grant_id": str(grant_id),
+                "proposed_by": proposed_by,
+                "approved_by": str(approved_by),
+            }
+            if event_extra:
+                owner_extra.update(event_extra)
             _emit_membership_change(
                 conn,
                 project_id,
@@ -985,25 +1024,24 @@ def approve_grant(
                 old_role,
                 target_role,
                 actor=str(approved_by),
-                extra={
-                    "grant_id": str(grant_id),
-                    "proposed_by": proposed_by,
-                    "approved_by": str(approved_by),
-                },
+                extra=owner_extra,
             )
         else:
             # 非 owner：按常规四条约束落地（grant 自己发成员变更事件，不重复发）
+            grant_extra = {
+                "grant_id": str(grant_id),
+                "proposed_by": proposed_by,
+                "approved_by": str(approved_by),
+            }
+            if event_extra:
+                grant_extra.update(event_extra)
             grant(
                 project_id,
                 subject_uid,
                 target_role,
                 granted_by=str(approved_by),
                 conn=conn,
-                event_extra={
-                    "grant_id": str(grant_id),
-                    "proposed_by": proposed_by,
-                    "approved_by": str(approved_by),
-                },
+                event_extra=grant_extra,
             )
 
         conn.execute(  # type: ignore[union-attr]

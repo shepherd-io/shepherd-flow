@@ -137,6 +137,14 @@ CODE_FLOW_TEMPLATE_NOT_FOUND = "flow_template_not_found"
 #: 调用方指定要固定的版本与当前模板不一致（版本已过期）⇒ 409，不偷偷换版本。
 CODE_FLOW_VERSION_MISMATCH = "flow_version_mismatch"
 CODE_INTERNAL_ERROR = "internal_error"
+# #128 · 项目成员管理（角色变更 / 撤销 / 查询）
+CODE_MEMBER_NOT_FOUND = "member_not_found"
+CODE_INVALID_ROLE = authz.CODE_INVALID_ROLE
+CODE_LAST_OWNER = authz.CODE_LAST_OWNER
+CODE_SELF_ESCALATION = authz.CODE_SELF_ESCALATION
+CODE_GRANT_TO_SUB_AGENT = authz.CODE_GRANT_TO_SUB_AGENT
+CODE_PENDING_HUMAN_APPROVAL = authz.CODE_PENDING_HUMAN_APPROVAL
+CODE_SELF_APPROVAL = "self_approval"
 
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
 _IDEM_PATH = {
@@ -154,6 +162,9 @@ _IDEM_PATH = {
     "clear_target_version": "flow.commands.clear_target_version",
     "batch_delete_issues": "flow.commands.batch_delete_issues",
     "delete_project": "flow.commands.delete_project",
+    # #128：项目成员（PUT 添加/改角色、DELETE 撤销）
+    "put_project_member": "flow.commands.put_project_member",
+    "delete_project_member": "flow.commands.delete_project_member",
     "dispatch": "flow.commands.dispatch",
     "assign_issue": "flow.commands.assign_issue",
     "reassign": "flow.commands.reassign",
@@ -203,6 +214,13 @@ _REQUIRED_TABLES = {
     ),
     "batch_delete_issues": ("projects", "project_members", "issues", "domain_events"),
     "delete_project": ("projects", "project_members", "issues", "domain_events"),
+    "put_project_member": (
+        "projects",
+        "project_members",
+        "pending_grants",
+        "domain_events",
+    ),
+    "delete_project_member": ("projects", "project_members", "domain_events"),
     "dispatch": ("project_members", "domain_events"),
     "assign_issue": ("issues", "project_members", "domain_events"),
     "reassign": ("project_members", "task_claims", "domain_events"),
@@ -282,6 +300,13 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_ISSUE_BATCH_COUNT_MISMATCH: 409,
     CODE_TASK_HAS_DELIVERY: 409,
     CODE_PROJECT_NOT_EMPTY: 409,
+    CODE_MEMBER_NOT_FOUND: 404,
+    CODE_INVALID_ROLE: 400,
+    CODE_LAST_OWNER: 409,
+    CODE_SELF_ESCALATION: 403,
+    CODE_GRANT_TO_SUB_AGENT: 403,
+    CODE_PENDING_HUMAN_APPROVAL: 409,
+    CODE_SELF_APPROVAL: 403,
     CODE_ALREADY_CLAIMED: 409,
     CODE_NO_ACTIVE_CLAIM: 409,
     CODE_STALE_FENCE: 409,
@@ -2757,6 +2782,375 @@ def delete_project(
                     "remaining_issue_count": 0,
                 },
             )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# #128 · 项目成员管理（PUT / DELETE /v1/projects/{projectId}/members/{subjectUid}）
+# ══════════════════════════════════════════════════════════════════════════
+
+_MEMBER_PROJECTION_FIELDS = (
+    "project_id",
+    "uid",
+    "role",
+    "status",
+    "revision",
+    "granted_by",
+    "granted_at_ms",
+    "permitted_actions",
+)
+
+_AUTHZ_MEMBER_ERRORS: dict[str, str] = {
+    authz.CODE_INVALID_ROLE: CODE_INVALID_ROLE,
+    authz.CODE_SELF_ESCALATION: CODE_SELF_ESCALATION,
+    authz.CODE_GRANT_TO_SUB_AGENT: CODE_GRANT_TO_SUB_AGENT,
+    authz.CODE_PENDING_HUMAN_APPROVAL: CODE_PENDING_HUMAN_APPROVAL,
+    authz.CODE_LAST_OWNER: CODE_LAST_OWNER,
+    authz.CODE_FORBIDDEN_ROLE: subjects.CODE_FORBIDDEN_ROLE,
+    authz.CODE_FORBIDDEN_PROJECT: subjects.CODE_FORBIDDEN_PROJECT,
+    authz.CODE_SELF_APPROVAL: CODE_SELF_APPROVAL,
+    authz.CODE_INVALID_ARGUMENT: CODE_INVALID_ARGUMENT,
+    authz.CODE_GRANT_NOT_FOUND: CODE_INVALID_ARGUMENT,
+    authz.CODE_GRANT_CLOSED: CODE_INVALID_ARGUMENT,
+    authz.CODE_AUTHZ_UNAVAILABLE: CODE_INTERNAL_ERROR,
+}
+
+_MEMBER_SELECT = "SELECT id, uid, role, granted_by, granted_at_ms FROM project_members"
+
+
+def _active_member_row(
+    conn: sqlite3.Connection, project_id: str, subject_uid: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        _MEMBER_SELECT
+        + " WHERE project_id = ? AND uid = ? AND revoked_at_ms IS NULL"
+        " ORDER BY granted_at_ms DESC, id DESC LIMIT 1",
+        (str(project_id), str(subject_uid)),
+    ).fetchone()
+
+
+def _member_projection(project_id: str, row: sqlite3.Row) -> dict[str, Any]:
+    role = str(row["role"] or "")
+    revision = int(row["granted_at_ms"] or 0)
+    return {
+        "project_id": str(project_id),
+        "uid": str(row["uid"] or ""),
+        "role": role,
+        "status": "active",
+        "revision": revision,
+        "granted_by": str(row["granted_by"] or ""),
+        "granted_at_ms": revision,
+        "permitted_actions": authz.permitted_actions_for_role(role),
+    }
+
+
+def _authz_error_result(exc: authz.AuthzError) -> CommandResult:
+    code = _AUTHZ_MEMBER_ERRORS.get(str(exc.code or ""), CODE_INTERNAL_ERROR)
+    if code == CODE_INTERNAL_ERROR:
+        return _fail(code, f"authz:{exc.code}:{exc.message}")
+    return _fail(code, exc.message, authz_code=str(exc.code or ""))
+
+
+def _idem_abort(
+    conn: sqlite3.Connection,
+    credential: subjects.Credential | None,
+    key: str,
+) -> None:
+    """撤销一次刚登记的幂等占位（校验失败 / 无业务变更时）。
+
+    ``_idem_begin`` 已把 ``status_code=0`` 的占位写进同一事务；若不删掉，失败后
+    事务照常提交，客户端用同一个 key 重试会看到 ``idempotency_in_progress`` 而不是
+    重新得到同样的判定。只在占位行存在且尚未完成时删除。
+    """
+    if not key:
+        return
+    uid = credential.normalized_uid if isinstance(credential, subjects.Credential) else ""
+    try:
+        conn.execute(
+            "DELETE FROM idempotency_keys WHERE key = ? AND subject_uid = ? AND status_code = 0",
+            (str(key), uid),
+        )
+    except sqlite3.Error:
+        pass
+
+
+def _member_expected_revision(value: Any) -> int | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def put_project_member(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    subject_uid: str,
+    role: str,
+    reason: str = "",
+    expected_revision: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    approval_meta: dict[str, Any] | None = None,
+) -> CommandResult:
+    """添加项目成员或变更角色（``PUT /v1/projects/{projectId}/members/{subjectUid}``）。
+
+    - 权限：``project:member_manage``（owner 档）。owner 直接执行；低于 owner 的
+      成员由接口层映射成 202 审批（#110b）；非成员由主体核验返回 404。
+    - 并发：``expected_revision`` 必须等于当前有效成员行的 ``revision``
+      （= ``granted_at_ms``）；新成员为 0。不一致 ⇒ 409 ``revision_conflict``。
+    - 同角色重复设置是幂等 no-op（200，不写事件）。
+    - ``owner`` 角色**不**走 :func:`authz.grant`（它固定拒绝）而是必须带
+      ``approval_meta``（人类审批已发生）时走 :func:`authz.propose_grant` +
+      :func:`authz.approve_grant` —— 不静默绕过 owner 授予规则。
+    - 审计：成员变更事件写 ``member.granted`` / ``member.role_changed``；
+      带 reason 与审批字段（requested_by / approved_by / approval_id）。
+    """
+    project_s = str(project_id or "").strip()
+    subject_s = str(subject_uid or "").strip()
+    role_s = str(role or "").strip().lower()
+    reason_s = str(reason or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    if not subject_s:
+        return _fail(CODE_INVALID_ARGUMENT, "subject_uid 必填", reason="subject_uid_required")
+    if role_s not in authz.ROLE_ORDER:
+        return _fail(CODE_INVALID_ROLE, f"unknown role={role!r}", role=str(role or ""))
+    expected = _member_expected_revision(expected_revision)
+    if expected is None:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "expected_revision 必填且必须是非负整数",
+            reason="expected_revision_required",
+        )
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "subject_uid": subject_s,
+        "role": role_s,
+        "reason": reason_s,
+        "expected_revision": expected,
+    }
+    try:
+        if conn is None:
+            flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "put_project_member")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="project:member_manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(work, credential, "put_project_member", body, idempotency_key)
+            if early is not None:
+                return early
+
+            def fail(result: CommandResult) -> CommandResult:
+                _idem_abort(work, credential, key)
+                return result
+
+            row = _active_member_row(work, project_s, subject_s)
+            current_rev = int(row["granted_at_ms"] or 0) if row is not None else 0
+            if expected != current_rev:
+                return fail(
+                    _fail(
+                        ownership.CODE_REVISION_CONFLICT,
+                        f"成员版本已变化：expected={expected} current={current_rev}",
+                        current_revision=current_rev,
+                        expected_revision=expected,
+                    )
+                )
+            if row is not None and str(row["role"] or "") == role_s:
+                data = _member_projection(project_s, row)
+                result = CommandResult(True, "", 200, data, revision=current_rev)
+                _idem_finish(work, credential, key, result)
+                return result
+
+            actor_uid = credential.normalized_uid if isinstance(credential, subjects.Credential) else ""
+            meta = dict(approval_meta or {})
+            event_extra: dict[str, Any] = {"reason": reason_s}
+            if meta:
+                for name in ("approval_id", "requested_by", "approved_by"):
+                    if meta.get(name):
+                        event_extra[name] = str(meta[name])
+            try:
+                if role_s == "owner":
+                    if not meta:
+                        return fail(
+                            _fail(
+                                CODE_PENDING_HUMAN_APPROVAL,
+                                "owner 授予需人类审批（propose_grant + approve_grant）",
+                                subject_uid=subject_s,
+                                role="owner",
+                            )
+                        )
+                    requested_by = str(meta.get("requested_by") or actor_uid)
+                    approved_by = str(meta.get("approved_by") or actor_uid)
+                    grant_id = authz.propose_grant(
+                        project_s,
+                        subject_s,
+                        "owner",
+                        proposed_by=requested_by,
+                        reason=reason_s,
+                        conn=work,
+                    )
+                    authz.approve_grant(
+                        grant_id,
+                        approved_by=approved_by,
+                        conn=work,
+                        event_extra=event_extra,
+                    )
+                else:
+                    authz.grant(
+                        project_s,
+                        subject_s,
+                        role_s,
+                        granted_by=actor_uid,
+                        conn=work,
+                        event_extra=event_extra,
+                    )
+            except authz.AuthzError as exc:
+                return fail(_authz_error_result(exc))
+
+            new_row = _active_member_row(work, project_s, subject_s)
+            if new_row is None:  # 理论上不会发生：写成功却读不到
+                return fail(_fail(CODE_INTERNAL_ERROR, "member write not visible"))
+            data = _member_projection(project_s, new_row)
+            revision = int(data["revision"])
+            created = row is None
+            result = CommandResult(True, "", 201 if created else 200, data, revision=revision)
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def delete_project_member(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    subject_uid: str,
+    reason: str = "",
+    expected_revision: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    approval_meta: dict[str, Any] | None = None,
+) -> CommandResult:
+    """撤销项目成员资格（``DELETE /v1/projects/{projectId}/members/{subjectUid}``）。
+
+    - 不能撤销最后一个 owner（``last_owner`` 409）。
+    - 条件版本：``expected_revision`` 必须等于当前有效成员行的 revision；
+      不存在 ⇒ 404 ``member_not_found``。
+    - 撤销后旧凭据的项目级调用在主体核验里因不再是成员而被拒（无需额外黑名单）。
+    """
+    project_s = str(project_id or "").strip()
+    subject_s = str(subject_uid or "").strip()
+    reason_s = str(reason or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    if not subject_s:
+        return _fail(CODE_INVALID_ARGUMENT, "subject_uid 必填", reason="subject_uid_required")
+    if not reason_s:
+        return _fail(CODE_INVALID_ARGUMENT, "reason 必填", reason="reason_required")
+    expected = _member_expected_revision(expected_revision)
+    if expected is None:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "expected_revision 必填且必须是非负整数",
+            reason="expected_revision_required",
+        )
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "subject_uid": subject_s,
+        "reason": reason_s,
+        "expected_revision": expected,
+    }
+    try:
+        if conn is None:
+            flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "delete_project_member")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="project:member_manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                work, credential, "delete_project_member", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            def fail(result: CommandResult) -> CommandResult:
+                _idem_abort(work, credential, key)
+                return result
+
+            row = _active_member_row(work, project_s, subject_s)
+            if row is None:
+                return fail(_fail(CODE_MEMBER_NOT_FOUND, f"uid={subject_s} 不是当前成员"))
+            current_rev = int(row["granted_at_ms"] or 0)
+            if expected != current_rev:
+                return fail(
+                    _fail(
+                        ownership.CODE_REVISION_CONFLICT,
+                        f"成员版本已变化：expected={expected} current={current_rev}",
+                        current_revision=current_rev,
+                        expected_revision=expected,
+                    )
+                )
+            actor_uid = credential.normalized_uid if isinstance(credential, subjects.Credential) else ""
+            meta = dict(approval_meta or {})
+            event_extra: dict[str, Any] = {"reason": reason_s}
+            if meta:
+                for name in ("approval_id", "requested_by", "approved_by"):
+                    if meta.get(name):
+                        event_extra[name] = str(meta[name])
+            try:
+                revoked = authz.revoke_member(
+                    project_s,
+                    subject_s,
+                    revoked_by=actor_uid,
+                    conn=work,
+                    event_extra=event_extra,
+                )
+            except authz.AuthzError as exc:
+                return fail(_authz_error_result(exc))
+            if not revoked:
+                return fail(_fail(CODE_MEMBER_NOT_FOUND, f"uid={subject_s} 不是当前成员"))
+            data = {
+                "project_id": project_s,
+                "uid": subject_s,
+                "role": str(row["role"] or ""),
+                "status": "revoked",
+                "deleted": True,
+                "revision": current_rev,
+                "revoked_by": actor_uid,
+                "reason": reason_s,
+            }
+            result = CommandResult(True, "", 200, data, revision=current_rev)
             _idem_finish(work, credential, key, result)
             return result
     except _Unavailable as exc:

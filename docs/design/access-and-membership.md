@@ -207,3 +207,88 @@ MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只
 
 - bug 的严重级别、复现步骤等元数据（现在放在 `content` 里）
 - bug story 与父需求的显式关联（`source_ref` 可先承载，但没有约束）
+
+## 八、项目成员管理 HTTP API（#128）
+
+门户通过 HTTP 管理项目成员，不需要数据库、CLI 或共享管理员凭据。
+契约真源：`docs/contracts/api-v1.yaml`；实现：`api/app.py`（路由/鉴权/信封）+
+`flow/commands.py`（事务命令）+ `flow/authz.py`（角色与授予约束）。
+
+| 方法 | 路径 | 语义 |
+|---|---|---|
+| GET | `/v1/projects/{projectId}/members?limit=&cursor=` | 当前有效成员（keyset 分页） |
+| GET | `/v1/projects/{projectId}/members/{subjectUid}` | 单成员投影 |
+| PUT | `/v1/projects/{projectId}/members/{subjectUid}` | 添加成员或改角色 |
+| DELETE | `/v1/projects/{projectId}/members/{subjectUid}` | 撤销成员资格 |
+| GET | `/v1/projects/{projectId}/members/events?after=&limit=` | 成员变更事件读回（`member.*`） |
+
+### 8.1 投影与版本
+
+- 成员投影：`project_id / uid / role / status(active) / revision / granted_by /
+  granted_at_ms / permitted_actions`。`permitted_actions` 从 `authz.ACTION_MIN_ROLE`
+  推导（该角色允许的动作名，排序稳定）。
+- **`revision` 复用活跃成员行的 `granted_at_ms`，不新增列/表/迁移**；
+  `authz._guarded_upsert_membership` 保证它按 `(project_id, uid)` 单调递增
+  （同毫秒连续变更也 +1），因此每次角色变更都会产生新的 revision。
+- 条件版本：`If-Match: "rev=N"` 或 body `expected_revision` 至少给一个，二者都给必须
+  一致。新成员 `expected_revision=0`；与当前版本不一致 ⇒ 409 `revision_conflict`
+  （details 带 `current_revision` / `expected_revision`）。
+- 写接口 `Idempotency-Key` 必填（缺失 ⇒ 400 `idempotency_key_required`）。同 key 同 body
+  重试回放上次结果（含 201/200 状态码与版本），不重复变更、不重复写事件；同 key 不同
+  body ⇒ 409 `idempotency_mismatch`。同角色重复设置是 200 no-op（不写事件）。
+- 单成员 GET 返回 `ETag: "rev=<revision>"`；PUT 成功（201 新增 / 200 变更或 no-op）同样
+  返回 `ETag`。
+
+### 8.2 权限：一律 `project:member_manage`（owner 档）
+
+- **owner 直通**：项目 owner 直接执行。
+- **maintainer+ 非 owner → 202 审批**：沿用 #110b 的项目级审批请求（`approval_requests`，
+  `action: "project:member_manage"`，payload 带 `operation: "put"|"delete"`、
+  `subject_uid`、`role`、`reason`、`expected_revision`），响应为 pending 审批请求且
+  **无任何业务副作用**；仅 active human 项目 owner 可批准（`self_approval` /
+  `approval_decider_unavailable` / `forbidden_role` 语义与 #110b 相同）。
+  批准时审批执行器调用同一个成员命令并传入 `approval_id / requested_by / approved_by`，
+  业务写入与审批状态在同一事务内，**恰好执行一次**；若版本线在审批期间前进，命令返回
+  `revision_conflict`，SAVEPOINT 回滚 → 409 `approval_execution_failed`，成员不变。
+- **低于 maintainer ⇒ 403 `forbidden_role`；非成员 / 项目不存在 ⇒ 404**（不泄露项目
+  存在性与成员关系）。
+- **owner 角色授予不静默提权**：`authz.grant` 对 `owner` 固定拒绝；PUT `role=owner`
+  的命令必须带人类审批上下文（经 #110b 审批产生），内部按既有 `propose_grant` +
+  `approve_grant` 落地（人类审批、提议者不得自批、`approved_by != proposed_by`）。
+  即使调用者是 owner，直接授予 owner 也返回 202 待人类审批请求。
+- `authz.grant` 的四条约束原样生效：不可自我提权（403 `self_escalation`）、不可授给
+  自己的子 agent（403 `grant_to_sub_agent`）、角色不超过自身、不可绕过 owner 二次确认。
+
+### 8.3 撤销与生效边界
+
+- 撤销 = 标 `revoked_at_ms`（保留历史行）；不能撤销最后一个 owner（409 `last_owner`）。
+  目标不是当前有效成员 ⇒ 404 `member_not_found`。
+- 撤销后旧凭据的下一次受保护调用在主体核验的**项目级**因不再是成员而被拒（对外 404，
+  审计记拒绝）；**其他项目成员资格不受影响**。不需要额外黑名单，成员表本身是唯一真源。
+- 写路径无共享管理员凭据、无 DB/CLI 依赖：门户凭 `POST /v1/auth/exchange` 换出的短票据
+  调本组接口即可完成全流程。
+
+### 8.4 审计与事件读回（#72）
+
+- 成员写路径在同一事务追加 `domain_events`（`resource_type="project"`，
+  `resource_id=<project_id>`，`action` 为 `member.*`）：直接写含 `reason`；
+  走审批时另带 `approval_id` / `requested_by` / `approved_by`（owner 角色授予还会经
+  `member.proposed` + `member.approved` 记录 `grant_id` / `proposed_by` / `approved_by`）。
+- 读取：`GET /v1/projects/{projectId}/members/events?after=&limit=`（返回 `EventPage`：
+  `items` + `next_after`），只回本项目 `member.*` 事件，按事件 `id` 升序；非成员 ⇒ 404。
+- 与 `idempotency` 的关系：同 key 重试不产生新事件；同角色 no-op 不写事件。
+
+### 8.5 与归属绑定、授权作用域、API/MCP 有效权限的关系
+
+- **归属绑定 ≠ 项目访问**：`agent_ownership` / `agent_keys` 只回答「这个智能体归谁」；
+  项目访问由 `project_members` 决定。绑定本身不给项目角色，也不给管理权。
+- **有效权限 = 凭据链各级全过**：归属级 →（智能体）授权作用域 ceilings →
+  项目角色档位。成员写入只改 `project_members`（及事件），**不会**自动改写
+  智能体的授权作用域（`agent_permission_grants`）；新加入的绑定 agent 是否可建
+  issue 取决于它本来的 scope（`issue:write` 等）是否覆盖该动作。
+- `project:member_manage` 在授权策略中显式为 `None`（永不授予智能体）：智能体凭据
+  无论项目角色如何都不能直接执行成员写操作；人类 owner 凭据直接执行，或由
+  maintainer+ 人类发起经人类 owner 批准（审批执行时用的是批准人的人类凭据）。
+- **API 与 MCP**：两条入口共用同一套主体核验与项目角色判定；成员变更没有新增 MCP
+  工具，MCP 客户端沿用既有的项目角色判定（被撤销成员后的下一次调用同样被拒）。
+  集成方通过上述 HTTP 接口完成成员管理，再通过既有 API/MCP 调用工作项接口。

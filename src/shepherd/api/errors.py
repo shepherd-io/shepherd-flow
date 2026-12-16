@@ -270,6 +270,14 @@ CODE_APPROVAL_DECIDER_UNAVAILABLE = "approval_decider_unavailable"
 CODE_APPROVAL_EXECUTION_FAILED = "approval_execution_failed"
 CODE_SELF_APPROVAL = "self_approval"
 
+# #128 · 项目成员管理（角色变更 / 撤销 / 查询）
+CODE_MEMBER_NOT_FOUND = "member_not_found"
+CODE_INVALID_ROLE = "invalid_role"
+CODE_LAST_OWNER = "last_owner"
+CODE_SELF_ESCALATION = "self_escalation"
+CODE_GRANT_TO_SUB_AGENT = "grant_to_sub_agent"
+CODE_PENDING_HUMAN_APPROVAL = "pending_human_approval"
+
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
 OWNERSHIP_CODES: frozenset[str] = frozenset(
@@ -396,6 +404,13 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_APPROVAL_DECIDER_UNAVAILABLE,
         CODE_APPROVAL_EXECUTION_FAILED,
         CODE_SELF_APPROVAL,
+        # #128 · 项目成员管理
+        CODE_MEMBER_NOT_FOUND,
+        CODE_INVALID_ROLE,
+        CODE_LAST_OWNER,
+        CODE_SELF_ESCALATION,
+        CODE_GRANT_TO_SUB_AGENT,
+        CODE_PENDING_HUMAN_APPROVAL,
     }
 )
 
