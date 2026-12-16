@@ -7,6 +7,7 @@ Design: docs/design/tool-system.md
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from contextvars import ContextVar
@@ -1107,6 +1108,12 @@ EXIT_EMPTY_CONTENT = "empty_content"
 #: 参数一改就重新计数 —— 正常的分页 / 重试不会误伤。
 EXIT_TOOL_LOOP_REPEATED = "tool_loop_repeated"
 
+#: 退出原因：**LLM 调用前的上下文预算闸**判定 overflow —— 这次请求**没有发给
+#: provider**（估算输入 + 输出预算 > 解析出的上下文窗口）。与 provider HTTP 400
+#: 刻意分开：那会把 session 毒掉，而且错误发生在「已经花了钱之后」。
+#: 判据是**上界估算**（serialize 后 len/4），宁可早拒绝也不静默放过。
+EXIT_CONTEXT_OVERFLOW = "context_overflow"
+
 #: 最近一次空返回的 finish reason（``""`` = 未知 / 真·空）。
 #: 给 :func:`empty_response_explanation` 区分两种病因 —— 与 ``_last_exit_reason``
 #: 同层（模块级 / run 起点重置），依赖「单 worker 串行」这一网关前提。
@@ -1187,6 +1194,8 @@ class RunOutcome:
         finish_reason: **最后一轮**的 ``finish_reason``（空返回归因用：
             ``length`` ⇒ 输出预算被思考吃满，其余 ⇒ 真·空）。
         interrupted_reason: 显式中断的原因（未中断 ⇒ ``None``）。
+        context_budget: 上下文预算闸的结构化记录（``estimated_tokens`` /
+            ``max_tokens`` / ``context_length`` / ``window_source`` 等）；未触闸 ⇒ ``None``。
     """
 
     text: str = ""
@@ -1196,6 +1205,7 @@ class RunOutcome:
     max_turns: int = 0
     finish_reason: str = ""
     interrupted_reason: str | None = None
+    context_budget: dict[str, Any] | None = None
 
     @property
     def is_abnormal(self) -> bool:
@@ -1215,6 +1225,205 @@ def tool_summary_text(tool_counts: dict[str, int] | None) -> str:
     if not tool_counts:
         return ""
     return ", ".join(f"{name}×{n}" for name, n in sorted(tool_counts.items()))
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 上下文预算闸 · Pre-call context budget gate（GitHub #148b）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 每次 ``llm.chat()`` 前估算 model-visible 载荷；``estimate + max_tokens >
+# context_length`` ⇒ **不调用 provider**，以结构化异常出口退出并说明数字与来源。
+#
+# 为什么是「结构化拒绝」而不是就地压缩：现有 ContextCompressor 会摘掉中段并
+# splice summary，对 reasoning replay / prompt cache 不友好（#151 正在评估）。
+# 压缩后续另开单；本闸只保证「不把注定 400 的请求发出去」。
+#
+# 估算口径：``TokenBudget.estimate_tokens``（len/4），对 system prompt + 整份
+# messages（含 tool_result / tool_calls 等嵌套 block）+ tool schemas **serialize**
+# 后取字符数 —— 是**上界近似**（JSON 键名/转义都计入，不会漏算嵌套字段），
+# 不是精确 tokenizer。宁可早拒绝，不静默放过（窗口解析失败也 fail closed）。
+
+
+@dataclass(frozen=True)
+class ContextBudgetCheck:
+    """一次调用前估算的结论 · Result of one pre-call budget estimate.
+
+    Attributes:
+        estimated_tokens: model-visible 输入估算（system + messages + tools）。
+        max_tokens: 输出预算（先从窗口里扣掉的那部分）。
+        context_length: 解析出的上下文窗口。
+        overflow: ``estimated_tokens + max_tokens > context_length``。
+        window_source: 窗口来源（``explicit`` / ``catalog`` / ``family`` / ``fallback``）。
+        system_tokens: system prompt 部分估算。
+        messages_tokens: 全部 messages（serialize 后）估算。
+        tool_schemas_tokens: tool schemas（serialize 后）估算。
+    """
+
+    estimated_tokens: int
+    max_tokens: int
+    context_length: int
+    overflow: bool
+    window_source: str = ""
+    system_tokens: int = 0
+    messages_tokens: int = 0
+    tool_schemas_tokens: int = 0
+
+    def to_json(self) -> dict[str, Any]:
+        """结构化记录（进 ``RunOutcome.context_budget`` / 审计摘要）."""
+        return {
+            "estimated_tokens": self.estimated_tokens,
+            "max_tokens": self.max_tokens,
+            "context_length": self.context_length,
+            "overflow": self.overflow,
+            "window_source": self.window_source,
+            "system_tokens": self.system_tokens,
+            "messages_tokens": self.messages_tokens,
+            "tool_schemas_tokens": self.tool_schemas_tokens,
+        }
+
+
+@dataclass(frozen=True)
+class RunContextBudget:
+    """run 级一次性解析的窗口/输出预算 · Per-run resolved window + output budget.
+
+    Attributes:
+        ok: 解析是否成功；``False`` ⇒ 闸门 fail closed（拒绝调用并说明）。
+        context_length: 生效窗口（解析失败时 0）。
+        max_tokens: 输出预算（解析失败时 0）。
+        window_source: 窗口来源（``explicit`` / ``catalog`` / ``family`` /
+            ``fallback``；失败 ⇒ ``unresolved``）。
+        window_detail: 来源的人话说明（诊断文案用）。
+        error: 解析失败原因（``ok=False`` 时非空）。
+    """
+
+    ok: bool
+    context_length: int
+    max_tokens: int
+    window_source: str = ""
+    window_detail: str = ""
+    error: str = ""
+
+
+def _estimate_serialized_tokens(value: Any) -> int:
+    """serialize 后用既有 estimator 估算（上界近似）· Serialize then len/4."""
+    if value is None or value == "" or value == [] or value == {}:
+        return 0
+    from ..context.budget import TokenBudget
+
+    try:
+        serialized = json.dumps(
+            value,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+    except (TypeError, ValueError):
+        serialized = str(value)
+    return TokenBudget.estimate_tokens(serialized)
+
+
+def check_context_budget(
+    messages: list[dict[str, Any]] | None,
+    system_prompt: str | None,
+    tool_schemas: list[dict[str, Any]] | None,
+    *,
+    context_length: int,
+    max_tokens: int,
+    window_source: str = "",
+) -> ContextBudgetCheck:
+    """估算 model-visible 载荷是否超出窗口 · Estimate load vs. window.
+
+    Args:
+        messages: 即将发给模型的完整 messages（含所有 block）。
+        system_prompt: system prompt 文本（可为 ``None`` / 空串）。
+        tool_schemas: 本次请求携带的 tool schemas（收尾轮省略工具 ⇒ ``None``）。
+        context_length: 已解析出的上下文窗口。
+        max_tokens: 输出预算（先占用窗口的那部分）。
+        window_source: 窗口来源标签（写进诊断与结构化记录）。
+
+    Returns:
+        :class:`ContextBudgetCheck`；``overflow = estimated + max_tokens > context_length``。
+    """
+    system_tokens = (
+        _estimate_serialized_tokens(system_prompt) if system_prompt else 0
+    )
+    messages_tokens = _estimate_serialized_tokens(messages)
+    tool_schemas_tokens = _estimate_serialized_tokens(tool_schemas)
+    estimated = system_tokens + messages_tokens + tool_schemas_tokens
+    limit = int(context_length or 0)
+    output_budget = int(max_tokens or 0)
+    overflow = bool(limit > 0) and (estimated + output_budget > limit)
+    return ContextBudgetCheck(
+        estimated_tokens=estimated,
+        max_tokens=output_budget,
+        context_length=limit,
+        overflow=overflow,
+        window_source=window_source,
+        system_tokens=system_tokens,
+        messages_tokens=messages_tokens,
+        tool_schemas_tokens=tool_schemas_tokens,
+    )
+
+
+def resolve_run_context_budget(config: dict[str, Any] | None) -> RunContextBudget:
+    """每个 run 只解析一次窗口与输出预算 · Resolve window once per run.
+
+    复用 :func:`shepherd.context.window.compression_policy`（唯一解析顺序：
+    ``model.context_length`` → catalog → family → fallback 256k 带 source）。
+
+    🔴 解析失败不吞掉：返回 ``ok=False``，调用方据此 fail closed（拒绝调用模型）。
+    """
+    raw: Any = config if isinstance(config, dict) else {}
+    try:
+        from ..context.window import compression_policy
+
+        cfg: dict[str, Any] = raw
+        model_cfg = raw.get("model")
+        if isinstance(model_cfg, str) or (model_cfg is None and "model" in raw):
+            # 手工构造 config（测试夹具）里 model 可能是裸字符串 —— 归一成模型块，
+            # 让统一解析器能读到（不改变显式声明的解析顺序）。
+            cfg = dict(raw)
+            cfg["model"] = (
+                {"default": model_cfg} if isinstance(model_cfg, str) else {}
+            )
+        policy = compression_policy(cfg)
+        window = policy.window
+        return RunContextBudget(
+            ok=True,
+            context_length=int(policy.context_length),
+            max_tokens=int(policy.max_tokens),
+            window_source=str(window.source),
+            window_detail=str(window.describe()),
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed：解析失败 ⇒ 拒绝并说明
+        return RunContextBudget(
+            ok=False,
+            context_length=0,
+            max_tokens=0,
+            window_source="unresolved",
+            window_detail="",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+
+def context_overflow_text(check: ContextBudgetCheck) -> str:
+    """上下文预算超限的用户可见拒绝说明 · Rejection notice for overflow."""
+    return _locales.t(
+        "loop.context_overflow_notice",
+        estimated=str(check.estimated_tokens),
+        max_tokens=str(check.max_tokens),
+        context_length=str(check.context_length),
+        window_source=check.window_source or "unknown",
+    )
+
+
+def context_budget_unresolved_text(budget: RunContextBudget) -> str:
+    """窗口解析失败时的 fail-closed 说明 · Fail-closed notice."""
+    return _locales.t(
+        "loop.context_budget_unresolved",
+        error=budget.error or "unknown",
+    )
 
 
 def empty_reply_text(exit_reason: str | None, finish_reason: str = "") -> str:
@@ -1286,6 +1495,8 @@ def abnormal_exit_envelope(
         ]
     elif exit_reason == EXIT_INTERRUPTED:
         header_lines = [_locales.t("loop.exit_interrupted_notice")]
+    elif exit_reason == EXIT_CONTEXT_OVERFLOW:
+        header_lines = [_locales.t("loop.exit_context_overflow_notice")]
     else:
         return ""
 
@@ -1731,6 +1942,8 @@ async def _agent_loop_outcome_impl(
                 file=sys.stderr, flush=True,
             )
     _tool_schemas = registry.get_schemas()
+    # ── 上下文预算闸：每个 run 只解析一次窗口/输出预算（不每 turn 查 catalog）──
+    _run_budget = resolve_run_context_budget(config)
 
     # ── steering 状态（本次 run 内）─────────────────────────────────
     # 一次性参数 `steer_text`（设计文档 §4.6 形参）＋ 每轮轮询的
@@ -1757,7 +1970,12 @@ async def _agent_loop_outcome_impl(
     # ── 结局构造器 · Outcome builder ─────────────────────────────────────────
     # 每个出口都从这里出：一次填齐 RunOutcome（返回值）+ 模块级全局量（旧签名兜底），
     # 避免「改了返回值忘了全局量」或反过来的双份真相漂移。
-    def _finish(_text: str, _reason: str, _remaining: int) -> RunOutcome:
+    def _finish(
+        _text: str,
+        _reason: str,
+        _remaining: int,
+        _context_budget: dict[str, Any] | None = None,
+    ) -> RunOutcome:
         global _last_exit_reason
         _last_exit_reason = _reason
         _outcome = RunOutcome(
@@ -1768,6 +1986,7 @@ async def _agent_loop_outcome_impl(
             max_turns=max_turns,
             finish_reason=_last_finish_reason,
             interrupted_reason=_interrupt_reason,
+            context_budget=_context_budget,
         )
         # 并发安全的那一份：按上下文（线程 / 任务）存放，供「只看得到字符串」的
         # 调用方（审计路径）跑完再问一句 —— 不读模块级量，就不会串台。
@@ -1876,10 +2095,88 @@ async def _agent_loop_outcome_impl(
                     model_name=model_name,
                 )
 
+        # ── 上下文预算闸（llm.chat() 前，所有 turn 含 closeout 都查）──────────
+        # 估算覆盖 system prompt + 整份 messages（含 tool_result / tool_calls）
+        # + 本次请求实际携带的 tool schemas。超限 ⇒ 不调用 provider，
+        # 结构化异常出口（EXIT_CONTEXT_OVERFLOW）并说明数字与窗口来源。
+        _turn_tools = None if _is_closeout else _tool_schemas
+        if not _run_budget.ok:
+            _unresolved_meta: dict[str, Any] = {
+                "estimated_tokens": 0,
+                "max_tokens": 0,
+                "context_length": 0,
+                "overflow": True,
+                "window_source": _run_budget.window_source,
+                "error": _run_budget.error,
+            }
+            print(
+                f"[loop] ⛔ context overflow at turn {_turn + 1}: "
+                f"context window unresolved ({_run_budget.error}) — "
+                f"llm.chat not called (fail-closed)",
+                flush=True,
+            )
+            if audit:
+                audit.log_decision(
+                    session_id=session_id,
+                    turn_number=_turn + 1,
+                    decision_type="context_overflow",
+                    summary=(
+                        f"Turn {_turn + 1}: context window unresolved "
+                        f"({_run_budget.error}) — provider not called (fail-closed)"
+                    ),
+                    context_snapshot=json.dumps(_unresolved_meta, ensure_ascii=True),
+                    model_name=model_name,
+                )
+            return _finish(
+                context_budget_unresolved_text(_run_budget),
+                EXIT_CONTEXT_OVERFLOW,
+                max_turns - (_turn + 1),
+                _unresolved_meta,
+            )
+        _budget_check = check_context_budget(
+            messages,
+            system_prompt,
+            _turn_tools,
+            context_length=_run_budget.context_length,
+            max_tokens=_run_budget.max_tokens,
+            window_source=_run_budget.window_source,
+        )
+        if _budget_check.overflow:
+            _budget_meta = _budget_check.to_json()
+            print(
+                f"[loop] ⛔ context overflow at turn {_turn + 1}: "
+                f"estimated={_budget_check.estimated_tokens} + "
+                f"max_tokens={_budget_check.max_tokens} > "
+                f"window={_budget_check.context_length} "
+                f"(source={_budget_check.window_source}) — llm.chat not called",
+                flush=True,
+            )
+            if audit:
+                audit.log_decision(
+                    session_id=session_id,
+                    turn_number=_turn + 1,
+                    decision_type="context_overflow",
+                    summary=(
+                        f"Turn {_turn + 1}: context overflow — estimated="
+                        f"{_budget_check.estimated_tokens} + max_tokens="
+                        f"{_budget_check.max_tokens} > window="
+                        f"{_budget_check.context_length} "
+                        f"(source={_budget_check.window_source}); provider not called"
+                    ),
+                    context_snapshot=json.dumps(_budget_meta, ensure_ascii=True),
+                    model_name=model_name,
+                )
+            return _finish(
+                context_overflow_text(_budget_check),
+                EXIT_CONTEXT_OVERFLOW,
+                max_turns - (_turn + 1),
+                _budget_meta,
+            )
+
         result = await llm.chat(
             messages,
             # 收尾轮省略 tools（不是传 `[]`）：provider 兼容面最宽。
-            tools=None if _is_closeout else _tool_schemas,
+            tools=_turn_tools,
             system=system_prompt,
         )
         turn_latency_ms = (time.time() - turn_start) * 1000

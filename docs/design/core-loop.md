@@ -204,6 +204,7 @@ runtime:
 | `interrupted` | 用户 `/stop` 或检查点命中 | ⏹ 信封 + 已完成的进度，**无 ✅** |
 | `empty_content` | 返回空文本（区分输出预算 `length` / 真·空） | 病因文案，**无 ✅** |
 | `tool_loop_repeated` | 空转熔断（见 §十） | 熔断说明，**无 ✅** |
+| `context_overflow` | 调用前预算闸拒绝（估算 + 输出预算 > 窗口，见 ③之二） | ⛔ 信封 + 诊断（估算/窗口/来源），**无 ✅** |
 
 判据只有一条铁律：**只有 `completed` 是完成**。异常信封里不出现任何完成标识
 （`⏸` / `⏹` 本身是符号类，`_ensure_done_prefix` 对其幂等，不会再叠一个 ✅）。
@@ -232,6 +233,31 @@ runtime:
 - **`reserve` 必须 `< max_turns`**：等于 `max_turns` 就是整轮不给工具（配置错误），
   由 `config_validator` 报 `VALUE_INVALID`。
 
+### ③之二 调用前上下文预算闸（GitHub #148b）
+
+每次 `llm.chat()` 前（含收尾轮、在 nudge 注入之后）估算 model-visible 载荷：
+
+- **口径**：`check_context_budget()` = system prompt + 整份 messages（含
+  `tool_result` / `tool_calls` 等嵌套 block）+ 本次实际携带的 tool schemas，
+  `json.dumps` serialize 后用 `TokenBudget.estimate_tokens`（len/4）—— **上界近似**，
+  不是精确 tokenizer（`ensure_ascii=True`，非 ASCII 按转义计更保守）。
+- **判据**：`estimated_tokens + max_tokens > context_length` 即 overflow（输出预算先
+  从窗口里扣；`.threshold_tokens` 是压缩触发点，**不是**硬闸）。
+- **窗口来源**：`resolve_run_context_budget()` 每个 run 只调一次
+  `compression_policy()`（唯一解析顺序：`model.context_length` → catalog →
+  family → fallback 256k 带 source）。解析失败 ⇒ fail closed（同样
+  `context_overflow` 退出，说明里带原因），不静默放过。
+- **出口**：**不调用 provider**，`RunOutcome.exit_reason = context_overflow`，
+  `RunOutcome.context_budget` 落结构化数字（`estimated_tokens` / `max_tokens` /
+  `context_length` / `window_source` / 分项估算）；文案含数字、来源与「缩小工具
+  输出 / 清理历史后重试」的下一步，**不回 dump messages**；审计记
+  `decision_type="context_overflow"`，日志一行 `[loop] ⛔ context overflow ...`。
+- **为什么是拒绝而不是就地压缩**：现有 `ContextCompressor` 摘中段 + splice summary
+  对 reasoning replay / prompt cache 不友好（#151 评估中）—— 压缩另开单。
+
+测试：`tests/test_context_budget_gate.py`（边界恰好等于/高 1 token、超大 tool
+schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail closed、旧签名包装）。
+
 ### ④ 空回复只有一个真源
 
 `empty_reply_text(exit_reason, finish_reason)` 是**唯一**真源，三种病因三种文案：
@@ -259,7 +285,8 @@ runtime:
 ### ⑥ 代码位置与验证
 
 - `src/shepherd/core/loop.py` — `RunOutcome` / `resolve_closeout_turns` /
-  `agent_loop_outcome` / 收尾轮 / 各出口 / `empty_reply_text`
+  `agent_loop_outcome` / 收尾轮 / 各出口 / `empty_reply_text` /
+  `check_context_budget` / `resolve_run_context_budget`
 - `src/shepherd/gateway/core.py` — `_coerce_outcome` / `process()` 结局发布 / 信封
 - `src/shepherd/gateway/run_feishu.py` — 空回复兜底改用同一真源
 - `src/shepherd/config_loader.py` / `config_validator.py` / `config_schema.py` — 默认值与校验

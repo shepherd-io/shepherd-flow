@@ -233,6 +233,7 @@ def _coerce_outcome(value: Any, *, from_loop: bool = False) -> Any:
     """
     from shepherd.core.loop import (
         EXIT_COMPLETED,
+        EXIT_CONTEXT_OVERFLOW,
         EXIT_EMPTY_CONTENT,
         EXIT_INTERRUPTED,
         EXIT_MAX_TURNS_EXHAUSTED,
@@ -257,6 +258,7 @@ def _coerce_outcome(value: Any, *, from_loop: bool = False) -> Any:
         )
     _known = {
         EXIT_COMPLETED,
+        EXIT_CONTEXT_OVERFLOW,
         EXIT_EMPTY_CONTENT,
         EXIT_INTERRUPTED,
         EXIT_MAX_TURNS_EXHAUSTED,
