@@ -316,7 +316,7 @@ def _responses_input_items(
         role = str(message.get("role", "user"))
         content = message.get("content", "")
         if role == "system":
-            text = _plain_text_of(content)
+            text = _message_text(content)
             if text:
                 instructions.append(text)
             continue
@@ -369,7 +369,7 @@ def _responses_input_items(
                     "content": _responses_text_content("input_text", text),
                 })
             continue
-        text = _plain_text_of(content)
+        text = _message_text(content)
         if not text:
             continue
         if role == "assistant":
@@ -385,7 +385,7 @@ def _responses_input_items(
     return instructions, items
 
 
-def _plain_text_of(content: Any) -> str:
+def _message_text(content: Any) -> str:
     """文本化一条消息的 content（字符串 / 块数组）· Plain text of content."""
     if isinstance(content, list):
         return "\n".join(
