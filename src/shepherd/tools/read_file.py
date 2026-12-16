@@ -393,6 +393,15 @@ def _refuse_oversized(
     ])
 
 
+def _resolve_read_path(path: str, workspace: str):
+    """线程池 wrapper：直接调用统一入口 ``project_context.resolve_paths``.
+
+    保留 asyncio.to_thread 的 offload，同时让 AST 结构断言能看到调用点
+    （tests/test_project_tools.py::test_all_path_tools_call_the_single_entry）。
+    """
+    return project_context.resolve_paths(path, tool="read_file", anchor=workspace)
+
+
 async def _handler(
     path: str = "",
     offset: int | None = None,
@@ -409,9 +418,7 @@ async def _handler(
     # ``is_concurrency_safe``，并行组里必须真的重叠 —— 在事件循环里同步读文件是
     # 「假并发」（docs/design/tool-call-scheduling.md）。
     ws = await asyncio.to_thread(_workspace_dir)
-    res = await asyncio.to_thread(
-        project_context.resolve_paths, path, tool="read_file", anchor=str(ws)
-    )
+    res = await asyncio.to_thread(_resolve_read_path, path, str(ws))
     # §十三 作用域统一（裁定 2026-09-17）：**调用层不再有任何硬拒**。
     # 越界（有 Project：不在项目路径集合内；无 Project：在 workspace 之外）一律
     # 「允许 + 标注 + 审计」—— 标注由下面**每个出口**的 annotate() 追加（失败路径同样带）。
