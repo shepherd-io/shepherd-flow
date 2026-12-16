@@ -120,6 +120,14 @@ Git 账号默认只发给人类。智能体在 commit 里用作者名表达「�
 
 任务级 `assignee` 独立判定，不折进角色。
 
+成员管理的 HTTP 入口（#128）：`GET/PUT/DELETE /v1/projects/{projectId}/members[/{subjectUid}]`
+与 `GET /v1/projects/{projectId}/members/events`。写路径统一 `project:member_manage`
+（owner 直通；maintainer+ 非 owner 返回 202 项目级审批，见
+[access-and-membership](access-and-membership.md) §八）。成员投影的 `revision` 直接取
+活跃成员行 `granted_at_ms`（单调递增，不新增列/表）；撤销 = 标 `revoked_at_ms`，下一次
+受保护调用因不再是成员被项目级拒绝。归属绑定本身不带来项目访问；智能体的授权作用域
+与项目角色是两套坐标（成员管理不自动补授权作用域）。
+
 **项目角色不是工作项角色。** 工作项上还有报告人、创建人、分配人、经办人、完成确认人五类角色，以及由状态派生的「当前负责人」。项目 `maintainer` 有完成确认能力，但仍然是经办人本人或同一 owner 时不能最终完成确认。需求、Bug 是两个生命周期家族；状态、迁移和完成守则从生命周期版本读取，执行步骤从 Flow 版本读取。完整模型见 [工作项状态与角色](work-item-status-and-roles.md) 与 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。
 
 ---
@@ -381,6 +389,9 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
   他本来就知道项目存在，没有信息可保护，见 `errors.forbidden_role`）
 - 分页用 keyset 游标（HMAC 防篡改），禁止 offset
 - 状态原值透传，语义字典单独提供，接口层不做映射
+- 成员写操作（#128）条件版本：`If-Match` 或 body `expected_revision` 至少一个；成员
+  `revision` = 活跃成员行 `granted_at_ms`（单调）。变更审计写 `domain_events` 的
+  `member.*` 事件，读回 `GET /v1/projects/{projectId}/members/events`
 
 ---
 

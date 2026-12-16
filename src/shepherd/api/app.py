@@ -192,6 +192,18 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/projects/{projectId}/approval-requests/{approvalId}",
         "project_approval_request_detail",
     ),
+    # #128 项目成员查询（可见性同项目读：非成员 404，不泄露其他项目成员）
+    RouteSpec("GET", "/v1/projects/{projectId}/members", "project_members"),
+    # 成员变更事件读回：必须排在 /members/{subjectUid} 之前，
+    # 否则 events 会被当成一个成员 uid。
+    RouteSpec(
+        "GET", "/v1/projects/{projectId}/members/events", "project_member_events"
+    ),
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/members/{subjectUid}",
+        "project_member_detail",
+    ),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -338,6 +350,19 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "PUT",
         "/v1/agents/{agentUid}/ownership/grants",
         "set_ownership_grants",
+        body_required=True,
+    ),
+    # #128 项目成员管理（owner 直通；maintainer+ 非 owner 走 202 审批）
+    RouteSpec(
+        "PUT",
+        "/v1/projects/{projectId}/members/{subjectUid}",
+        "put_project_member",
+        body_required=True,
+    ),
+    RouteSpec(
+        "DELETE",
+        "/v1/projects/{projectId}/members/{subjectUid}",
+        "delete_project_member",
         body_required=True,
     ),
 )
@@ -552,6 +577,28 @@ class ApiApp:
             if spec.handler in ("project_approval_requests", "project_approval_request_detail"):
                 who = self._authenticate(conn, headers)
                 return self._approval_requests_view(
+                    conn,
+                    who,
+                    spec.handler,
+                    params,
+                    query,
+                    path=path,
+                    request_id=request_id,
+                )
+            if spec.handler in (
+                "project_members",
+                "project_member_detail",
+                "project_member_events",
+            ):
+                who = self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_PROJECT_READ,
+                )
+                return self._project_members_route(
                     conn,
                     who,
                     spec.handler,
@@ -2216,7 +2263,10 @@ class ApiApp:
           错误 ``approval_decider_unavailable``。
         """
         del request  # 拒绝审计已在 command 路径发生；这里不重复记账
-        if result.ok or str(result.code or "") != errors.CODE_FORBIDDEN_ROLE:
+        if result.ok or str(result.code or "") not in (
+            errors.CODE_FORBIDDEN_ROLE,
+            errors.CODE_PENDING_HUMAN_APPROVAL,
+        ):
             return None
         if not approval_actions.requires_owner_approval(action):
             return None
@@ -2396,6 +2446,192 @@ class ApiApp:
                 details=dict(exc.details),
             ) from exc
         return _json(200, result_view)
+
+    # ── #128 项目成员查询 ───────────────────────────────────────────────
+
+    def _project_members_route(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        handler: str,
+        params: dict[str, str],
+        query: dict[str, list[str]],
+        *,
+        path: str,
+        request_id: str,
+    ) -> Response:
+        del path, request_id
+        project_id = params.get("projectId", "")
+        if handler == "project_members":
+            limit, cursor = _paging_params(query)
+            payload = reads.list_members(
+                conn,
+                project_id,
+                viewer_uid=who.uid,
+                cursor=cursor,
+                limit=limit,
+                secret=self.config.cursor_secret,
+            )
+            return _json(200, payload)
+        if handler == "project_member_detail":
+            _reject_unknown(query, ())
+            member = reads.get_member(conn, project_id, params.get("subjectUid", ""))
+            if member is None:
+                raise errors.ApiError(
+                    code=errors.CODE_MEMBER_NOT_FOUND,
+                    http_status=404,
+                    details={"reason": "member_not_found"},
+                )
+            etag = '"rev=' + str(member["revision"]) + '"'
+            return _json(200, member, headers={"ETag": etag})
+        _reject_unknown(query, ("after", "limit"))
+        limit = pagination.clamp_limit(_single(query, "limit") or pagination.LIMIT_DEFAULT)
+        payload = reads.member_events(
+            conn,
+            project_id,
+            after=_single(query, "after") or 0,
+            limit=limit,
+        )
+        return _json(200, payload)
+
+    # ── #128 项目成员写操作（PUT / DELETE）─────────────────────────────
+
+    def _member_expected_revision(
+        self, request: WriteRequest, body: dict[str, Any]
+    ) -> int:
+        """解析条件版本：If-Match 或 body expected_revision（至少一个）。"""
+        if request.if_match and request.expected_revision is None:
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+        header_rev = request.expected_revision if request.if_match else None
+        if header_rev is not None and header_rev < 0:
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+        body_rev = (
+            _optional_int(body, "expected_revision")
+            if "expected_revision" in body
+            else None
+        )
+        if body_rev is not None and body_rev < 0:
+            raise errors.invalid_argument(
+                "expected_revision_invalid", field="expected_revision"
+            )
+        if body_rev is not None and header_rev is not None and body_rev != header_rev:
+            raise errors.invalid_argument(
+                "expected_revision_mismatch", field="expected_revision"
+            )
+        expected = body_rev if body_rev is not None else header_rev
+        if expected is None:
+            raise errors.invalid_argument("expected_revision_required")
+        return expected
+
+    def _put_project_member(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """PUT /v1/projects/{projectId}/members/{subjectUid}。"""
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"role", "reason", "expected_revision"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        for name in ("role", "reason", "expected_revision"):
+            if name in body and body[name] is None:
+                raise errors.invalid_argument("null_not_allowed", field=name)
+        if not request.idempotency_key:
+            raise errors.ApiError(
+                code=errors.CODE_IDEMPOTENCY_KEY_REQUIRED,
+                http_status=400,
+                details={"reason": "idempotency_key_required"},
+            )
+        role_text = _require_text(body, "role").lower()
+        reason_text = _optional_text(body, "reason")
+        expected = self._member_expected_revision(request, body)
+        project_id = request.path_params.get("projectId", "")
+        subject_uid = request.path_params.get("subjectUid", "")
+        result = flow_commands.put_project_member(
+            credential,
+            project_id=project_id,
+            subject_uid=subject_uid,
+            role=role_text,
+            reason=reason_text,
+            expected_revision=expected,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        if not result.ok:
+            approval_response = self._maybe_owner_action_approval(
+                request,
+                credential,
+                result,
+                action="project:member_manage",
+                project_id=project_id,
+                payload={
+                    "operation": "put",
+                    "subject_uid": subject_uid,
+                    "role": role_text,
+                    "reason": reason_text,
+                    "expected_revision": expected,
+                },
+            )
+            if approval_response is not None:
+                return approval_response
+            return self._command_result(request, credential, result, ())
+        data = dict(result.data)
+        payload = {name: data[name] for name in _MEMBER_FIELDS if name in data}
+        headers = {}
+        if data.get("revision") is not None:
+            headers["ETag"] = '"rev=' + str(data["revision"]) + '"'
+        return _json(int(result.http_status or 200), payload, headers=headers)
+
+    def _delete_project_member(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """DELETE /v1/projects/{projectId}/members/{subjectUid}。"""
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"reason", "expected_revision"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        for name in ("reason", "expected_revision"):
+            if name in body and body[name] is None:
+                raise errors.invalid_argument("null_not_allowed", field=name)
+        if not request.idempotency_key:
+            raise errors.ApiError(
+                code=errors.CODE_IDEMPOTENCY_KEY_REQUIRED,
+                http_status=400,
+                details={"reason": "idempotency_key_required"},
+            )
+        reason_text = _require_text(body, "reason")
+        expected = self._member_expected_revision(request, body)
+        project_id = request.path_params.get("projectId", "")
+        subject_uid = request.path_params.get("subjectUid", "")
+        result = flow_commands.delete_project_member(
+            credential,
+            project_id=project_id,
+            subject_uid=subject_uid,
+            reason=reason_text,
+            expected_revision=expected,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        if not result.ok:
+            approval_response = self._maybe_owner_action_approval(
+                request,
+                credential,
+                result,
+                action="project:member_manage",
+                project_id=project_id,
+                payload={
+                    "operation": "delete",
+                    "subject_uid": subject_uid,
+                    "reason": reason_text,
+                    "expected_revision": expected,
+                },
+            )
+            if approval_response is not None:
+                return approval_response
+            return self._command_result(request, credential, result, ())
+        data = dict(result.data)
+        payload = {name: data[name] for name in _MEMBER_REVOKE_FIELDS if name in data}
+        return _json(int(result.http_status or 200), payload)
 
     # ── 写操作（删除项目）──────────────────────────────────────────────
 
@@ -2991,6 +3227,28 @@ def build_write_request(
 
 # ── 写操作：入参校验 / 响应投影 / 命令结果翻译 ──────────────────────────
 
+#: #128 成员投影的响应字段（GET / PUT 共用同一形状）
+_MEMBER_FIELDS: tuple[str, ...] = (
+    "project_id",
+    "uid",
+    "role",
+    "status",
+    "revision",
+    "granted_by",
+    "granted_at_ms",
+    "permitted_actions",
+)
+_MEMBER_REVOKE_FIELDS: tuple[str, ...] = (
+    "project_id",
+    "uid",
+    "role",
+    "status",
+    "deleted",
+    "revision",
+    "revoked_by",
+    "reason",
+)
+
 #: ``PATCH /v1/issues/{issueId}`` 的 200 schema（``IssueUpdateResult``）：编辑后的四格事实
 #: + 版本 + 是否真变了。``changed=false`` 是同值 no-op（revision 不涨、不写事件）。
 _ISSUE_UPDATE_FIELDS: tuple[str, ...] = (
@@ -3446,6 +3704,7 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         errors.CODE_PROJECT_NOT_EMPTY,
         errors.CODE_IDEMPOTENCY_MISMATCH,
         errors.CODE_IDEMPOTENCY_IN_PROGRESS,
+        errors.CODE_REVISION_CONFLICT,
         errors.CODE_TAKEOVER_UNCONFIRMED,
         # 验收还开着、但它挂着的交付已被新版本取代 ⇒ 409（不是 403：人没问题，
         # 这张验收的前提没了；客户端要换最新交付而不是换人）
@@ -3587,6 +3846,28 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         flow_subjects.CODE_ACCOUNT_DISABLED,
     ):
         return errors.from_subject_code(code, level="authenticated")
+    if code == flow_commands.CODE_MEMBER_NOT_FOUND:
+        return errors.ApiError(
+            code=errors.CODE_MEMBER_NOT_FOUND, http_status=404, details=details
+        )
+    if code == flow_commands.CODE_INVALID_ROLE:
+        return errors.ApiError(
+            code=errors.CODE_INVALID_ROLE, http_status=400, details=details
+        )
+    if code == flow_commands.CODE_LAST_OWNER:
+        return errors.ApiError(
+            code=errors.CODE_LAST_OWNER, http_status=409, details=details
+        )
+    if code in (
+        flow_commands.CODE_SELF_ESCALATION,
+        flow_commands.CODE_GRANT_TO_SUB_AGENT,
+        flow_commands.CODE_SELF_APPROVAL,
+    ):
+        return errors.ApiError(code=code, http_status=403, details=details)
+    if code == flow_commands.CODE_PENDING_HUMAN_APPROVAL:
+        return errors.ApiError(
+            code=errors.CODE_PENDING_HUMAN_APPROVAL, http_status=409, details=details
+        )
     if code == flow_commands.CODE_TASK_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_TASK_NOT_FOUND, http_status=404)
     if code == flow_commands.CODE_STORY_NOT_FOUND:
@@ -3754,6 +4035,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "archive_version": ApiApp._archive_version,
     "set_target_version": ApiApp._set_target_version,
     "clear_target_version": ApiApp._clear_target_version,
+    # #128 项目成员管理
+    "put_project_member": ApiApp._put_project_member,
+    "delete_project_member": ApiApp._delete_project_member,
 }
 
 #: 归属类写操作的 handler 表（#28 P2a）。与 :data:`_WRITE_HANDLERS` 分开的**理由**：

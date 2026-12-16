@@ -582,6 +582,103 @@ def list_projects(
     )
 
 
+# ── /v1/projects/{id}/members ───────────────────────────────────────────
+
+
+def _member_view(row: sqlite3.Row, project_id: str) -> dict[str, Any]:
+    """成员行 → 契约 ``ProjectMember`` 投影（与写命令返回同一形状）。"""
+    role = str(row["role"] or "")
+    revision = _int(row["granted_at_ms"])
+    return {
+        "project_id": str(project_id),
+        "uid": str(row["uid"] or ""),
+        "role": role,
+        "status": "active",
+        "revision": revision,
+        "granted_by": str(row["granted_by"] or ""),
+        "granted_at_ms": revision,
+        "permitted_actions": authz.permitted_actions_for_role(role),
+    }
+
+
+def list_members(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    viewer_uid: str,
+    cursor: str | None = None,
+    limit: Any = pagination.LIMIT_DEFAULT,
+    secret: str | bytes | None = None,
+) -> dict[str, Any]:
+    """项目当前有效成员（keyset 分页；撤销历史不返回）。
+
+    游标作用域绑定 ``(project_id, viewer_uid)``：跨项目 / 跨主体复用游标一律
+    400 ``invalid_cursor``，避免借游标推断另一个项目的成员规模。
+    """
+    scope = f"members:{project_id}:{viewer_uid}"
+    keys = decode_keyset(cursor, scope=scope, secret=secret)
+    after_ms = _int(keys[0]) if keys else 0
+    after_id = _int(keys[1]) if keys else 0
+    page_size = pagination.clamp_limit(limit)
+    rows = conn.execute(
+        "SELECT id, uid, role, granted_by, granted_at_ms FROM project_members"
+        " WHERE project_id = ? AND revoked_at_ms IS NULL"
+        "   AND (granted_at_ms > ? OR (granted_at_ms = ? AND id > ?))"
+        " ORDER BY granted_at_ms, id LIMIT ?",
+        (str(project_id), after_ms, after_ms, after_id, page_size + 1),
+    ).fetchall()
+    return _paginate(
+        rows,
+        limit=page_size,
+        item_fn=lambda row: _member_view(row, project_id),
+        key_fn=lambda row: (row["granted_at_ms"], row["id"]),
+        scope=scope,
+        secret=secret,
+    )
+
+
+def get_member(
+    conn: sqlite3.Connection,
+    project_id: str,
+    subject_uid: str,
+) -> dict[str, Any] | None:
+    """单个当前有效成员的投影；不存在 / 已撤销 ⇒ ``None``（接口层回 404）。"""
+    row = conn.execute(
+        "SELECT id, uid, role, granted_by, granted_at_ms FROM project_members"
+        " WHERE project_id = ? AND uid = ? AND revoked_at_ms IS NULL"
+        " ORDER BY granted_at_ms DESC, id DESC LIMIT 1",
+        (str(project_id), str(subject_uid)),
+    ).fetchone()
+    if row is None:
+        return None
+    return _member_view(row, project_id)
+
+
+def member_events(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    after: Any = 0,
+    limit: Any = event_store.LIMIT_DEFAULT,
+) -> dict[str, Any]:
+    """项目成员变更事件读回（``member.*``，``id > after`` 升序）。"""
+    try:
+        after_id = int(after or 0)
+    except (TypeError, ValueError):
+        raise errors.invalid_argument("after_must_be_integer")
+    if after_id < 0:
+        raise errors.invalid_argument("after_must_be_non_negative")
+    page_size = min(
+        pagination.clamp_limit(limit, default=event_store.LIMIT_DEFAULT), 200
+    )
+    found = event_store.list_member_events(
+        project_id, after_id=after_id, limit=page_size, conn=conn
+    )
+    items = [item.to_dict() for item in found[:page_size]]
+    next_after = int(items[-1]["id"]) if items else after_id
+    return {"items": items, "next_after": next_after}
+
+
 # ── /v1/projects/{id}/versions ───────────────────────────────────────────
 
 def list_versions(

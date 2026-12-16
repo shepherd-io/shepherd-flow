@@ -60,7 +60,7 @@ OWNER_TIER_ACTIONS: frozenset[str] = frozenset(
 
 #: 当前 API 上已接线的 owner-tier 动作（执行分派表）。
 _EXECUTABLE_ACTIONS: frozenset[str] = frozenset(
-    {"project:delete", "issue:delete"}
+    {"project:delete", "issue:delete", "project:member_manage"}
 )
 
 
@@ -367,6 +367,8 @@ def build_snapshot(
         return _snapshot_project_delete(conn, project_id)
     if action == "issue:delete":
         return _snapshot_issue_delete(conn, project_id, payload)
+    if action == "project:member_manage":
+        return _snapshot_member_manage(conn, project_id, payload)
     return f"project:{project_id}", {}
 
 
@@ -440,6 +442,42 @@ def _snapshot_issue_delete(
         "issues": {"before": selected, "after": []},
         "active_issue_count_before": len(active_ids),
     }
+    return target, diff
+
+
+def _snapshot_member_manage(
+    conn: sqlite3.Connection, project_id: str, payload: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """成员变更快照：目标成员 + 变更前角色 → 变更后角色。"""
+    subject_uid = str(payload.get("subject_uid") or "")
+    operation = str(payload.get("operation") or "put").strip().lower()
+    before: dict[str, Any] | None = None
+    if guard.has_table(conn, "project_members"):
+        try:
+            row = conn.execute(
+                "SELECT uid, role, granted_at_ms FROM project_members"
+                " WHERE project_id = ? AND uid = ? AND revoked_at_ms IS NULL"
+                " ORDER BY granted_at_ms DESC, id DESC LIMIT 1",
+                (project_id, subject_uid),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is not None:
+            before = {
+                "uid": str(row["uid"] or ""),
+                "role": str(row["role"] or ""),
+                "revision": int(row["granted_at_ms"] or 0),
+            }
+    if operation == "delete":
+        after: dict[str, Any] | None = None
+        target = f"project:{project_id}/members/{subject_uid} (revoke)"
+    else:
+        after = {"uid": subject_uid, "role": str(payload.get("role") or "")}
+        target = (
+            f"project:{project_id}/members/{subject_uid}"
+            f" -> {str(payload.get('role') or '')}"
+        )
+    diff = {"member": {"subject_uid": subject_uid, "before": before, "after": after}}
     return target, diff
 
 
@@ -574,6 +612,36 @@ def _execute_action(
             credential,
             project_id=project_id,
             reason=str(payload.get("reason") or ""),
+            request_id=request_id,
+            idempotency_key="",
+            conn=conn,
+            path=db_path,
+            now_ms=now_ms,
+            approval_meta=meta,
+        )
+    if action == "project:member_manage":
+        operation = str(payload.get("operation") or "put").strip().lower()
+        if operation == "delete":
+            return flow_commands.delete_project_member(
+                credential,
+                project_id=project_id,
+                subject_uid=str(payload.get("subject_uid") or ""),
+                reason=str(payload.get("reason") or ""),
+                expected_revision=payload.get("expected_revision"),
+                request_id=request_id,
+                idempotency_key="",
+                conn=conn,
+                path=db_path,
+                now_ms=now_ms,
+                approval_meta=meta,
+            )
+        return flow_commands.put_project_member(
+            credential,
+            project_id=project_id,
+            subject_uid=str(payload.get("subject_uid") or ""),
+            role=str(payload.get("role") or ""),
+            reason=str(payload.get("reason") or ""),
+            expected_revision=payload.get("expected_revision"),
             request_id=request_id,
             idempotency_key="",
             conn=conn,
