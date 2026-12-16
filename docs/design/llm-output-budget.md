@@ -100,7 +100,33 @@ DeepSeek V4.1（`deepseek-flash` / `deepseek-v4.1*`）在**请求携带 `tools`*
   不改用户可见正文或工具结果。
 
 已知边界：这不是「思考内容必须常驻历史」的通用机制——只处理现有工具调用流程；历史压缩
-策略与 `openai_responses` 路径不在本条范围内。
+策略不在本条范围内。`openai_responses` 路径（§3.1）回放的是 Responses 的 `reasoning`
+项原样回传，不走 chat 的 `reasoning_content` 规则。
+
+### 3.1 OpenAI Responses 方言（`openai_responses`）
+
+`api_style: openai_responses` 时请求走 `POST {base_url}/responses`、系统提示放
+`instructions`、消息转 `input` 项（`input_text` / `output_text` / 顶层
+`function_call` / `function_call_output`）、工具定义无 `function` 外壳。
+预算与思考字段由 `OPENAI_RESPONSES_DIALECT` 声明：
+
+- 输出预算：`max_output_tokens`（不发 `max_completion_tokens`）
+- 思考强度：`reasoning: {"effort": ...}`（**不发**顶层 `reasoning_effort` —— 那是
+  chat-only，在 Responses 下会 400）；映射与 chat 共用同一份家族映射；
+  DeepSeek `none` 在 Responses 下不发顶层 `thinking` 字段
+- 响应：`output[].type == "message"` 的 `output_text` 收正文；`function_call` 转 loop 的
+  `tool_calls`（`id` 取 `call_id`）；`reasoning` 项计入 `reasoning_len` 并原样进
+  `thinking_blocks`，下一轮原样回传（stateless 最小 replay，不做 chat 的
+  `reasoning_content` 拼接）
+- 截断：`status: "incomplete"` + `incomplete_details.reason: "max_output_tokens"`
+  归一化为 `length`（`completed` ⇒ `stop`）；用量 `input_tokens` / `output_tokens`
+- 显式思考预算 `thinking_budget` 在 Responses 方言不支持（配置期 `DialectError`），
+  用 `reasoning_effort` 表达
+- 配置期 fail-fast：GPT-6.x + 官方 `api.openai.com` + `openai_chat` ⇒ `DialectError`
+  （要求 `openai_responses`；relay host 不受影响）
+
+完整差异表与限制见 [provider-endpoint.md](provider-endpoint.md) §十一；
+验证：`pytest tests/test_openai_responses.py -q`。
 
 ### 4. 截断与真·空必须分流
 

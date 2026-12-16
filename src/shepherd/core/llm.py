@@ -43,6 +43,7 @@ from ..providers import (
     resolve_api_style,
     resolve_base_url,
     resolve_dialect,
+    validate_api_style_for_model,
 )
 from ..providers.endpoint_checks import endpoint_warnings
 
@@ -253,6 +254,148 @@ def _reasoning_len_anthropic(blocks: Any) -> int:
     return total
 
 
+def _reasoning_len_responses_item(item: dict[str, Any]) -> int:
+    """Responses ``reasoning`` 项的可计数正文长度 · Countable reasoning text.
+
+    Responses 把推理放在 ``summary`` / ``content`` 数组（块内有 ``text``），
+    没有 chat 那种顶层字段。两者都算 —— 至少能看出「预算被思考吃了」。
+    """
+    total = 0
+    for key in ("summary", "content"):
+        parts = item.get(key)
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if isinstance(part, dict):
+                total += len(str(part.get("text") or ""))
+    return total
+
+
+def _responses_text_content(kind: str, text: str) -> list[dict[str, Any]]:
+    """Responses 消息的内容块 · One Responses content block."""
+    return [{"type": kind, "text": text}]
+
+
+def _responses_finish_reason(data: dict[str, Any], has_tool_calls: bool) -> str:
+    """Responses ``status`` / ``incomplete_details.reason`` → 统一枚举。
+
+    ``completed`` ⇒ ``stop``；``incomplete`` + ``max_output_tokens`` ⇒ ``length``；
+    其余取值经 :func:`normalise_finish_reason` 保留原词（不编造），都缺失时
+    有工具调用记 ``tool_calls``。
+    """
+    incomplete = data.get("incomplete_details")
+    reason = ""
+    if isinstance(incomplete, dict):
+        reason = str(incomplete.get("reason") or "").strip()
+    if reason:
+        return normalise_finish_reason(reason)
+    status = str(data.get("status") or "").strip()
+    if status:
+        return normalise_finish_reason(status)
+    return "tool_calls" if has_tool_calls else ""
+
+
+def _responses_input_items(
+    messages: list[dict[str, Any]], system: Any = None
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """loop 消息（Anthropic 形）→ Responses ``instructions`` + ``input`` 项。
+
+    - ``system`` 参数与 role=system 的消息统一进 ``instructions``（不重复进 input）
+    - user 文本 → ``input_text``；assistant 文本 → ``output_text``
+    - assistant 的 ``tool_use`` → 顶层 ``function_call``（``call_id`` 与下一轮配对）
+    - ``tool_result`` → 顶层 ``function_call_output``（``output`` 为文本）
+    - ``reasoning`` 项原样回传（stateless replay；无 id 的跳过）
+    """
+    instructions: list[str] = []
+    if system:
+        instructions.append(str(system))
+    items: list[dict[str, Any]] = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role", "user"))
+        content = message.get("content", "")
+        if role == "system":
+            text = _plain_text_of(content)
+            if text:
+                instructions.append(text)
+            continue
+        if isinstance(content, list):
+            blocks = [b for b in content if isinstance(b, dict)]
+            if role == "assistant":
+                text = "\n".join(
+                    str(b.get("text") or "")
+                    for b in blocks
+                    if b.get("type") == "text" and b.get("text")
+                )
+                for b in blocks:
+                    if b.get("type") == "reasoning" and (
+                        b.get("id") or b.get("encrypted_content")
+                    ):
+                        items.append(dict(b))
+                if text:
+                    items.append({
+                        "role": "assistant",
+                        "content": _responses_text_content("output_text", text),
+                    })
+                for b in blocks:
+                    if b.get("type") != "tool_use":
+                        continue
+                    items.append({
+                        "type": "function_call",
+                        "call_id": str(b.get("id") or ""),
+                        "name": str(b.get("name") or ""),
+                        "arguments": json.dumps(
+                            b.get("input") or {}, ensure_ascii=False
+                        ),
+                    })
+                continue
+            for b in blocks:
+                if b.get("type") != "tool_result":
+                    continue
+                items.append({
+                    "type": "function_call_output",
+                    "call_id": str(b.get("tool_use_id") or ""),
+                    "output": str(b.get("content") or ""),
+                })
+            text = "\n".join(
+                str(b.get("text") or "")
+                for b in blocks
+                if b.get("type") == "text" and b.get("text")
+            )
+            if text:
+                items.append({
+                    "role": "user",
+                    "content": _responses_text_content("input_text", text),
+                })
+            continue
+        text = _plain_text_of(content)
+        if not text:
+            continue
+        if role == "assistant":
+            items.append({
+                "role": "assistant",
+                "content": _responses_text_content("output_text", text),
+            })
+        else:
+            items.append({
+                "role": "user",
+                "content": _responses_text_content("input_text", text),
+            })
+    return instructions, items
+
+
+def _plain_text_of(content: Any) -> str:
+    """文本化一条消息的 content（字符串 / 块数组）· Plain text of content."""
+    if isinstance(content, list):
+        return "\n".join(
+            str(b.get("text") or "")
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+        )
+    return str(content) if content is not None else ""
+
+
 #: 已打过的端点判据 —— 同一进程内同一 ``(端点, 方言, 码)`` **只打一次**。
 #: ``from_merged_config`` 每次构造客户端都会走一遍；没有这层去重，网关每次重连
 #: 就把同一条警告再刷一行，警告会退化成噪音（进而被忽略）。
@@ -456,6 +599,8 @@ class LLM:
         # 生效方言：显式 > 端点启发 > providers.<p>.type > anthropic。
         # 非法显式值 ⇒ DialectError（配置期失败，列出合法值；不静默退回）。
         api_style = resolve_api_style(model_section, providers_section, base_url)
+        # 官方 host 的 GPT-6.x 配 openai_chat ⇒ 配置期 fail-fast（relay 不受影响）。
+        validate_api_style_for_model(model, base_url, api_style)
         # 端点形态兜底（明文过公网 / openai_chat 缺版本段 / Azure）：只记日志。
         _emit_endpoint_warnings(base_url, api_style)
         # 输出预算：配置优先（``model.max_tokens``），未配置 ⇒ 兜底 4096
@@ -506,6 +651,8 @@ class LLM:
         """
         if self.api_style == "openai_chat":
             return await self._chat_openai(messages, tools, system, model)
+        if self.api_style == "openai_responses":
+            return await self._chat_openai_responses(messages, tools, system, model)
         return await self._chat_anthropic(messages, tools, system, model)
 
     async def _chat_anthropic(self, messages, tools, system, model=None):
@@ -695,6 +842,94 @@ class LLM:
             "finish_reason": normalise_finish_reason(choice.get("finish_reason")),
             # ``reasoning_len`` 始终是完整 reasoning 长度（含非 V4.1 模型）。
             "reasoning_len": len(reasoning_text),
+            "thinking_blocks": thinking_blocks,
+        }
+
+    async def _chat_openai_responses(self, messages, tools, system, model=None):
+        """OpenAI Responses API（``POST {base_url}/responses``）· Responses dialect.
+
+        与 Chat Completions 的差异（见 ``docs/design/provider-endpoint.md``）：
+        ``instructions`` + ``input`` 项、``max_output_tokens``、
+        ``reasoning.effort``（不是顶层 ``reasoning_effort``）、顶层
+        ``function_call`` / ``function_call_output`` 项。
+        """
+        url = f"{self.base_url}/responses"
+        effective_model = model or self.model
+        instruction_parts, input_items = _responses_input_items(messages, system)
+        payload: dict[str, Any] = {
+            "model": effective_model,
+            "input": input_items,
+        }
+        instructions = "\n\n".join(part for part in instruction_parts if part)
+        if instructions:
+            payload["instructions"] = instructions
+        # 预算与 effort 都由方言声明（``max_output_tokens`` / ``reasoning.effort``）；
+        # 不出现 chat-only 的 ``max_completion_tokens`` / 顶层 ``reasoning_effort``。
+        payload.update(self.dialect.budget_fields(self.max_tokens))
+        payload.update(self._thinking_fields)
+        payload.update(self._reasoning_fields)
+        if tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema", {}),
+                }
+                for t in tools
+            ]
+        data = await self._post(url, payload)
+        text_parts: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
+        thinking_blocks: list[dict[str, Any]] = []
+        reasoning_len = 0
+        for item in data.get("output") or []:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type == "message":
+                for part in item.get("content") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "output_text":
+                        text_parts.append(str(part.get("text") or ""))
+                    elif part.get("type") == "refusal":
+                        text_parts.append(str(part.get("refusal") or ""))
+            elif item_type == "function_call":
+                raw_args = item.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        args: Any = json.loads(raw_args or "{}")
+                    except Exception:
+                        args = {}
+                elif isinstance(raw_args, dict):
+                    args = raw_args
+                else:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                tool_calls.append({
+                    "id": str(item.get("call_id") or item.get("id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "input": args,
+                })
+            elif item_type == "reasoning":
+                # 原样保留（含 id / encrypted_content）：下一轮按 Responses 规则原样
+                # 回传即可；本卡不做 chat 那套 reasoning_content 拼装。
+                thinking_blocks.append(dict(item))
+                reasoning_len += _reasoning_len_responses_item(item)
+        if not text_parts and isinstance(data.get("output_text"), str):
+            text_parts.append(data["output_text"])
+        usage = data.get("usage") or {}
+        return {
+            "content": "\n".join(text_parts),
+            "tool_calls": tool_calls,
+            "usage": {
+                "input_tokens": usage.get("input_tokens", 0),
+                "output_tokens": usage.get("output_tokens", 0),
+            },
+            "finish_reason": _responses_finish_reason(data, bool(tool_calls)),
+            "reasoning_len": reasoning_len,
             "thinking_blocks": thinking_blocks,
         }
 

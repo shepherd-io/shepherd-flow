@@ -330,7 +330,9 @@ class TestMergedConfigWiring:
         config = load_profile_config("probe", base_dir=base)
         config.setdefault("providers", {})["openai"] = {
             "type": "openai_chat",
-            "base_url": "https://api.openai.com/v1",
+            # 第三方 relay：官方 api.openai.com 上的 GPT-6.x + openai_chat 会配置期
+            # fail-fast（要求 Responses），relay host 不受影响。
+            "base_url": "https://relay.example.com/v1",
             "api_key_env": "PROBE_KEY",
         }
         client = LLM.from_merged_config(config, "probe")

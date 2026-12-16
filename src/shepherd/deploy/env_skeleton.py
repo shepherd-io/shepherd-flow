@@ -201,7 +201,7 @@ def _profile_specs(profile: str | None, shepherd_home: str | None) -> list[KeySp
         KeySpec(
             API_STYLE_ENV,
             required=False,
-            comment="接口风格：anthropic | openai_chat（留空 = 按端点自动判断）",
+            comment="接口风格：anthropic | openai_chat | openai_responses（留空 = 按端点自动判断）",
         )
     )
     return specs

@@ -137,6 +137,8 @@ await adapter.stop()                                          # 停机只表达�
 **① 截断的信号词汇**
 
 - OpenAI 兼容风格（含 DeepSeek / Kimi / GLM / Qwen 等）：`finish_reason: "length"`
+- OpenAI Responses：`status: "incomplete"` + `incomplete_details.reason: "max_output_tokens"` ——
+  **不是 `length`**；`status: "completed"` ⇒ `stop`
 - Anthropic Messages：`stop_reason: "max_tokens"` —— **不是 `length`**
 - Gemini 风格：`finishReason: "MAX_TOKENS"`；Bedrock Converse：`stopReason: "max_tokens"`
 
@@ -145,6 +147,7 @@ await adapter.stop()                                          # 停机只表达�
 **② 输出预算的参数名**
 
 - OpenAI 兼容：`max_tokens`；**部分新模型改用 `max_completion_tokens`**（传旧名会被拒）
+- OpenAI Responses：`max_output_tokens`（不发 chat 的 `max_completion_tokens` / `max_tokens`）
 - Anthropic Messages：`max_tokens`（必填）
 - Gemini 风格：嵌套的 `maxOutputTokens`
 
@@ -153,6 +156,8 @@ await adapter.stop()                                          # 停机只表达�
 **③ 思考字段与「思考预算」**
 
 - DeepSeek：顶层 `reasoning_content`（部分网关叫 `reasoning`）
+- OpenAI Responses：`output` 里的 `reasoning` 项（`summary` / `content` 数组）；
+  思考强度在 `reasoning.effort`（**不是**顶层 `reasoning_effort`，后者是 chat-only）
 - Anthropic Messages：`content` 中的 `thinking` / `redacted_thinking` **块**；且**思考预算需显式声明**，并受「必须小于输出预算」约束
 - 思考不可见的厂商：正文无思考字段，只有用量里的推理明细
 - 思考强度（仅 OpenAI 兼容 Chat Completions 的 GPT-6.x / DeepSeek V4.1）：顶层 `reasoning_effort`；
@@ -170,7 +175,8 @@ await adapter.stop()                                          # 停机只表达�
 
 **⑤ 用量字段名**
 
-- `completion_tokens` / `prompt_tokens` ↔ `output_tokens` / `input_tokens`；思考 token 的明细字段位置各家也不同
+- `completion_tokens` / `prompt_tokens` ↔ `output_tokens` / `input_tokens`（Responses 同 Anthropic 口径）；
+  思考 token 的明细字段位置各家也不同
 
 ⇒ 由适配器归一化为统一结构（缓存监控与输出预算判据都依赖它）。
 

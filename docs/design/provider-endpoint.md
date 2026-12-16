@@ -51,17 +51,21 @@ SHEPHERD_API_STYLE / model.api_style（显式）
     > anthropic
 ```
 
+``openai_responses`` 不由端点启发推断（`infer_api_style()` 只给 `anthropic` / `openai_chat`）——
+它必须**显式选择**（`model.api_style: openai_responses` 或
+`SHEPHERD_API_STYLE=openai_responses`）。
+
 方言跟着**端点**走，而不是跟着 provider 名走：同一个 `deepseek` 名字下可以是官方 Anthropic 通道，也可以是自建 OpenAI 兼容服务。启发式只用在「人没明说」的时候，显式配置永远优先。
 
 **D4 · 取值收敛**
-只认 `anthropic` / `openai_chat`。其它值在配置期直接失败并列出合法值——不静默退回默认（静默退回的后果是请求打到错误路径，比启动失败难查得多）。
+只认 `anthropic` / `openai_chat` / `openai_responses`。其它值在配置期直接失败并列出合法值——不静默退回默认（静默退回的后果是请求打到错误路径，比启动失败难查得多）。
 
 **D5 · URL 校验（加载期与 doctor 共用同一函数）**
 
 - 只接受 `http` / `https`，必须带 host
 - 禁止 URL 内嵌凭据（`user:pass@host`）、禁止 query、禁止 fragment
 - 去掉尾部 `/`
-- 以 `/chat/completions`、`/v1/chat/completions`、`/v1/messages` 结尾 ⇒ 报错并点明「这里填**前缀**，不是完整端点」
+- 以 `/chat/completions`、`/v1/chat/completions`、`/v1/messages`、`/responses`、`/v1/responses` 结尾 ⇒ 报错并点明「这里填**前缀**，不是完整端点」
 
 **D6 · 安全**
 `http` + 非环回且非私网地址 ⇒ 警告（API Key 会明文过网），不阻断。日志与 doctor 只显示 `host:port`，不打印完整路径（路径可能暴露内网拓扑）。
@@ -77,7 +81,7 @@ SHEPHERD_API_STYLE / model.api_style（显式）
 ```
 # 自定义模型端点（留空 = 用 provider 内置官方端点；填前缀，如 http://127.0.0.1:8000/v1）
 SHEPHERD_BASE_URL=
-# 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）
+# 接口风格：anthropic | openai_chat | openai_responses（留空 = 按端点自动判断）
 SHEPHERD_API_STYLE=
 ```
 
@@ -107,9 +111,13 @@ SHEPHERD_API_STYLE=
 5. `model.base_url` 与 env 同时存在 ⇒ env 胜；doctor 与运行时给出同一个主机（同一解析函数）
 6. 填成完整端点 `.../v1/chat/completions` ⇒ 校验失败，文案指出「填前缀」
 7. `model.provider: local-vllm` + `base_url` ⇒ 校验通过（不再因名字被拒）
-8. `SHEPHERD_API_STYLE=openai`（非法值）⇒ 启动失败，错误列出 `anthropic | openai_chat`
+8. `SHEPHERD_API_STYLE=openai`（非法值）⇒ 启动失败，错误列出 `anthropic | openai_chat | openai_responses`
 9. `doctor` 对 `http://10.0.0.5:8000/v1` ⇒ 探 8000 端口、不做 TLS、输出「自定义端点 10.0.0.5:8000」
 10. 安装产物 `profile.env` 含两行注释占位，权限仍为 600
+11. `SHEPHERD_API_STYLE=openai_responses` + `base_url=https://api.openai.com/v1` ⇒ 请求打到
+    `https://api.openai.com/v1/responses`（文本 + function_call 工具链可用）
+12. `gpt-6.3-astra` + `https://api.openai.com/v1` + `openai_chat` ⇒ 配置期 `DialectError`（列出改法）；
+    relay host 与 `openai_responses` 不受影响（见 §十一）
 
 ## 六、风险与取舍
 
@@ -210,4 +218,72 @@ bash scripts/install.sh --dry-run --admin --model <模型> --dir <落点>   # �
   （正例三条 + 噪点检查两条 + 取不到端点一条）。
 - 验证：`pytest tests/test_endpoint_checks.py -q`（配置期 7 条 + 运行时 3 条）、
   `pytest tests/test_model_endpoint.py -q`（既有验收 1–8 保持全绿）。
+
+## 十一、OpenAI Responses 方言（`openai_responses`）
+
+`openai_responses` 是第三种显式 API 风格（`model.api_style: openai_responses` 或
+`SHEPHERD_API_STYLE=openai_responses`），请求打到 `{base_url}/responses`。它的 base_url
+前缀约定与 `openai_chat` 相同：**前缀自带版本段**（`https://api.openai.com/v1` ⇒
+`https://api.openai.com/v1/responses`；`/responses` 与 `/v1/responses` 被 D5 拦截）。
+端点启发**不推断**它（见 D3）—— 只有显式选择才走 Responses。
+
+配置示例：
+
+```yaml
+# profile.yaml
+model:
+  default: gpt-6.3-astra
+  provider: openai
+  api_style: openai_responses
+  max_tokens: 4096
+  reasoning_effort: xhigh
+providers:
+  openai:
+    type: openai_responses      # 或 type: openai_chat + model.api_style: openai_responses
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+```
+
+与 Chat Completions 的已知差异（均在 `src/shepherd/core/llm.py::_chat_openai_responses`
+与 `providers/provider_dialect.py::OPENAI_RESPONSES_DIALECT` 声明）：
+
+| 项 | Chat Completions | Responses |
+|---|---|---|
+| 路径 | `{base}/chat/completions` | `{base}/responses` |
+| 系统提示 | `messages` 里的 `system` 消息 | 顶层 `instructions`（`system` 参数 + `role: system` 消息，不进 `input`） |
+| 消息 | `role` + 字符串/块数组 | `input` 项：user ⇒ `{"role":"user","content":[{"type":"input_text",...}]}`；assistant 文本 ⇒ `output_text` |
+| 工具定义 | `{"type":"function","function":{name,description,parameters}}` | `{"type":"function","name":...,"description":...,"parameters":...}`（无 `function` 外壳） |
+| 工具调用（assistant 回传） | `tool_calls` + `role: tool` | 顶层 `{"type":"function_call","call_id":...,"name":...,"arguments":"<json>"}` 与 `{"type":"function_call_output","call_id":...,"output":"<文本>"}`（`call_id` 必须配对） |
+| 输出预算 | `max_tokens` / `max_completion_tokens` | `max_output_tokens`（不发 `max_completion_tokens`） |
+| 思考强度 | 顶层 `reasoning_effort` | `reasoning: {"effort": ...}`（映射复用 `#151` 家族映射） |
+| 文本响应 | `choices[0].message.content` | `output[].type == "message"` 里 `content[].type == "output_text"` |
+| 工具调用响应 | `choices[0].message.tool_calls` | `output[].type == "function_call"`（`id` 取 `call_id`，`input` 为 `arguments` JSON 解析结果） |
+| 思考 | `reasoning_content` / `reasoning` 顶层字段 | `output[].type == "reasoning"` 项（计入 `reasoning_len`，并原样进 `thinking_blocks`） |
+| 截断 | `finish_reason: "length"` | `status: "incomplete"` + `incomplete_details.reason: "max_output_tokens"` ⇒ 归一化为 `length`；`completed` ⇒ `stop` |
+| 用量 | `prompt_tokens` / `completion_tokens` | `input_tokens` / `output_tokens` |
+
+**配置期 fail-fast（官方 host）**：当模型族是 GPT-6.x（`detect_model_family == "gpt6"`）、
+`base_url` 主机**精确等于** `api.openai.com`、且生效 `api_style` 是 `openai_chat` 时，
+`LLM.from_merged_config` 抛 `DialectError`（`profile validate` 同时报
+`model.api_style` / `API_STYLE_REQUIRES_RESPONSES` error）：官方 GPT-6.x 工具调用要求
+Responses API，请设 `model.api_style: openai_responses`（或
+`SHEPHERD_API_STYLE=openai_responses`）。第三方 relay host（哪怕模型同名）不受影响，
+仍可用 `openai_chat`；其它模型（如 `gpt-4o`）不受影响。
+
+**限制与未覆盖面**（`#151c` 范围）：
+
+- 思考回放在 Responses 下走「原样回传 `reasoning` 项」的最小实现（`thinking_blocks`
+  持有响应里的原始项，下一轮 `input` 原样带回）；不做 chat 那套 `reasoning_content`
+  拼接，也不改 `#151d` 的 OpenAI-chat replay。
+- 不使用 `previous_response_id` / `store`：每轮都是完整无状态请求，依赖 `call_id` 配对。
+- 非目标模型（如 `gpt-4o`）在 Responses 下不发 `reasoning`。
+- `thinking_budget`（显式思考预算）在 Responses 方言不支持（`supports_thinking=False`，
+  配置即 `DialectError`）；用 `reasoning_effort` 表达。
+- 不覆盖 Responses 内置 `web_search` / `file_search` 等 **hosted tools**、流式事件、
+  `include` / `store` 等选项；工具链只覆盖 function tools。
+
+验证：`pytest tests/test_openai_responses.py -q`（风格与端点 / 文本 / 工具调用配对 /
+混合消息 / fail-fast / effort 映射 / loop 端到端）、`pytest tests/test_reasoning_effort.py -q`、
+`pytest tests/test_deepseek_reasoning_replay.py -q`、`pytest tests/test_provider_dialect.py -q`、
+`pytest tests/test_model_endpoint.py -q`。
 

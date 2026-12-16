@@ -13,7 +13,7 @@
   6. 填成完整端点 ``.../v1/chat/completions`` ⇒ 校验失败，文案指出「前缀」
   7. ``model.provider: local-vllm`` + ``base_url`` ⇒ 校验通过（不再因名字被拒）
   8. ``SHEPHERD_API_STYLE=openai``（非法值）⇒ 起不来，错误列出
-     ``anthropic | openai_chat``
+     ``anthropic | openai_chat | openai_responses``
 
 判据只落在两处：**请求真实发出的 URL**（用假 httpx 捕获，不发真请求）与
 **校验器输出**（``validate_config``）。不写任何真实端点值进仓库：示例一律用
