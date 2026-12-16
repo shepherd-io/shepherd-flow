@@ -418,3 +418,137 @@ def test_ledger_is_append_only_and_records_everything(ws):
     rows = [json.loads(line) for line in second.splitlines()]
     assert rows[-1]["path"] == "scratch/task-t13/b.log"
     assert all("at" in row and "action" in row for row in rows)
+
+
+# ── 八、有界视图 · Bounded check / gate payloads (#148) ──────────
+
+def _seed_scratch(ws, owner: str, count: int) -> None:
+    """直接落文件（不写账本 ⇒ 都是 unsettled）：造大片 scratch 用."""
+    base = ws / "scratch" / owner
+    base.mkdir(parents=True, exist_ok=True)
+    for index in range(count):
+        (base / f"f{index:03d}.log").write_text("x", encoding="utf-8")
+
+
+def test_tool_check_response_is_bounded_with_exact_totals(ws):
+    _seed_scratch(ws, "task-t20", 75)
+
+    raw = asyncio.run(_handler("check", task_id="t20"))
+    view = json.loads(raw)
+
+    assert view["ok"] is False
+    assert view["entries_total"] == 75
+    assert view["unhandled_total"] == 75
+    assert view["deferred_total"] == 0
+    assert view["settled_total"] == 0
+    assert len(view["unhandled"]) == gate.MAX_LISTED == view["max_listed"]
+    assert view["truncated"] is True
+    assert view["by_dir"] == {"scratch/task-t20": 75}
+    assert "entries" not in view and "settled" not in view
+    assert len(raw) < 20_000, f"工具响应必须有界，实际 {len(raw)} 字节"
+
+
+def test_tool_check_bounded_view_reports_all_owner_dirs(ws):
+    _seed_scratch(ws, "task-t21", 33)
+    _seed_scratch(ws, "agent-a21", 4)
+
+    view = json.loads(asyncio.run(_handler("check", task_id="t21", agent="a21")))
+
+    assert view["unhandled_total"] == 37
+    assert view["entries_total"] == 37
+    assert len(view["unhandled"]) == gate.MAX_LISTED
+    assert view["truncated"] is True
+    assert view["by_dir"] == {"scratch/task-t21": 33, "scratch/agent-a21": 4}
+
+
+def test_tool_check_small_result_is_complete_and_not_flagged(ws):
+    lifecycle.write(layout.KIND_SCRATCH, "a.log", "a", task_id="t22")
+    lifecycle.write(layout.KIND_SCRATCH, "b.md", "# b\n", task_id="t22")
+
+    view = json.loads(asyncio.run(_handler("check", task_id="t22")))
+
+    assert view["ok"] is False
+    assert view["truncated"] is False
+    assert view["unhandled_total"] == len(view["unhandled"]) == 2
+    assert view["entries_total"] == 2
+    assert sorted(row["path"] for row in view["unhandled"]) == [
+        "scratch/task-t22/a.log",
+        "scratch/task-t22/b.md",
+    ]
+    assert view["by_dir"] == {"scratch/task-t22": 2}
+
+
+def test_tool_check_empty_scratch_is_complete_and_not_flagged(ws):
+    view = json.loads(asyncio.run(_handler("check", task_id="t-none")))
+
+    assert view["ok"] is True
+    assert view["entries_total"] == 0
+    assert view["unhandled_total"] == 0
+    assert view["deferred_total"] == 0
+    assert view["settled_total"] == 0
+    assert view["unhandled"] == [] and view["deferred"] == []
+    assert view["truncated"] is False
+    assert view["by_dir"] == {}
+
+
+def test_tool_check_deferred_list_is_bounded_too(ws):
+    expires = (dt.datetime.now().astimezone() + dt.timedelta(days=1)).isoformat()
+    for index in range(gate.MAX_LISTED + 5):
+        name = f"d{index:02d}.log"
+        lifecycle.write(layout.KIND_SCRATCH, name, "x", task_id="t25")
+        lifecycle.defer(f"scratch/task-t25/{name}", expires_at=expires, reason="later", task_id="t25")
+
+    view = json.loads(asyncio.run(_handler("check", task_id="t25")))
+
+    assert view["ok"] is True
+    assert view["unhandled_total"] == 0
+    assert view["deferred_total"] == gate.MAX_LISTED + 5
+    assert len(view["deferred"]) == gate.MAX_LISTED
+    assert view["settled_total"] == 0
+    assert view["truncated"] is True
+
+
+def test_gate_error_payload_is_bounded_with_exact_total(ws):
+    _seed_scratch(ws, "task-t23", 55)
+
+    with pytest.raises(gate.ScratchGateError) as blocked:
+        gate.require_settled(task_id="t23")
+
+    err = blocked.value
+    payload = err.as_dict()
+    assert len(payload["unhandled"]) == gate.MAX_LISTED
+    assert payload["unhandled_total"] == 55
+    assert payload["truncated"] is True
+    assert payload["max_listed"] == gate.MAX_LISTED
+    assert len(err.paths) == gate.MAX_LISTED
+    assert err.unhandled_total == 55
+    assert len(err.report["unhandled"]) == gate.MAX_LISTED
+    assert "55" in str(err)
+
+
+def test_gate_message_keeps_existing_readable_format(ws):
+    from shepherd.locales import LocaleManager
+
+    lifecycle.write(layout.KIND_SCRATCH, "only.log", "x", task_id="t24")
+
+    with pytest.raises(gate.ScratchGateError) as blocked:
+        gate.require_settled(task_id="t24")
+
+    expected = LocaleManager().t(
+        "workspace.scratch_gate_blocked",
+        count=1,
+        paths="scratch/task-t24/only.log",
+        root=str(layout.workspace_root()),
+    )
+    assert str(blocked.value) == expected
+
+
+def test_lifecycle_check_keeps_full_raw_report_for_internal_callers(ws):
+    _seed_scratch(ws, "task-t26", 30)
+
+    report = lifecycle.check(task_id="t26")
+
+    assert len(report["entries"]) == 30
+    assert len(report["unhandled"]) == 30
+    bounded = gate.bounded_report(report)
+    assert bounded["unhandled_total"] == 30 and len(bounded["unhandled"]) == gate.MAX_LISTED

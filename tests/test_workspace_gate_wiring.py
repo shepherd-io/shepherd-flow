@@ -270,3 +270,73 @@ def test_cli_rejects_missing_action(ws, capsys):
     assert cli._handle_workspace(_ns(workspace_action="")) == 2
     assert cli._handle_workspace(_ns(workspace_action="knowledge", knowledge_action="")) == 2
     assert cli._handle_workspace(_ns(scratch_action="")) == 2
+
+
+# ── 有界拒绝载荷 · Bounded gate payloads (#148) ──────────────────
+
+def _seed_unsettled(ws, owner: str, count: int) -> None:
+    base = ws / "scratch" / owner
+    base.mkdir(parents=True, exist_ok=True)
+    for index in range(count):
+        (base / f"f{index:03d}.log").write_text("x", encoding="utf-8")
+
+
+def test_story_completion_blocked_payload_is_bounded(ws, monkeypatch):
+    calls = _stub_completion(monkeypatch)
+    _seed_unsettled(ws, f"story-{STORY}", 45)
+
+    payload = json.loads(asyncio.run(issue_flow.complete_handler(STORY)))
+
+    assert payload["error"] == "scratch_not_settled"
+    assert len(payload["unhandled"]) == 20
+    assert payload["unhandled_total"] == 45
+    assert payload["truncated"] is True
+    assert payload["max_listed"] == 20
+    assert "resolved" not in calls
+
+
+def test_kanban_complete_blocked_payload_is_bounded(ws, monkeypatch):
+    task = _fake_task(task_id="t-9")
+    monkeypatch.setattr(kanban_data, "get_task", lambda tid: task, raising=False)
+    written: dict = {}
+    monkeypatch.setattr(
+        kanban_data, "update_task_status",
+        lambda tid, status, **kw: written.update({"status": status}), raising=False,
+    )
+    monkeypatch.setattr(
+        kanban_data, "check_and_promote_children", lambda tid: [], raising=False
+    )
+    _seed_unsettled(ws, "task-t-9", 45)
+
+    payload = json.loads(asyncio.run(kanban_tools.kanban_complete(task.id)))
+
+    assert payload["completed"] is False
+    assert payload["error"] == "scratch_not_settled"
+    assert len(payload["unhandled"]) == 20
+    assert payload["unhandled_total"] == 45
+    assert payload["truncated"] is True
+    assert "status" not in written
+
+
+def test_worker_comment_is_bounded_with_exact_total(ws, monkeypatch):
+    from shepherd.kanban import worker as kanban_worker
+
+    task = _fake_task(task_id="t-w2", assignee="tester")
+    task.status = "running"
+    monkeypatch.setattr(kanban_data, "get_task", lambda tid: task, raising=False)
+    monkeypatch.setattr(kanban_data, "update_task_status", lambda *a, **kw: None, raising=False)
+    comments: list[str] = []
+    monkeypatch.setattr(
+        kanban_data, "add_comment",
+        lambda tid, author, body: comments.append(body), raising=False,
+    )
+    _seed_unsettled(ws, "task-t-w2", 45)
+
+    async def fake_loop(prompt: str, profile: str) -> str:
+        return "done"
+
+    asyncio.run(kanban_worker.Worker(task.id).run(fake_loop))
+
+    assert comments and "45 file(s)" in comments[-1]
+    assert "…and 25 more." in comments[-1]
+    assert comments[-1].count("scratch/task-t-w2/") == 20
