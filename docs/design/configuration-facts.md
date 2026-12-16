@@ -141,7 +141,7 @@
 | `workspace.mode` | str | team | src/shepherd/paths.py:179 | startup | human | 布局模式（实例级；shared.yaml 覆盖）：team=单团队共用 $SHEPHERD_HOME/workspaces/team，solo=按 profile 分目录。paths.py::get_workspace_mode 每次调用现读；网关在 import 期解析一次 ⇒ 改了要重启网关；非法值报错不静默回退 |
 | `workspace.path` | str | — | src/shepherd/core/hooks.py:1113 | startup | human | 不设内置默认（SHEPHERD_WORKSPACE 可覆盖） |
 | `workspace.quarantine_ttl_days` | int | 7 | src/shepherd/workspace/lifecycle.py:985 | startup | human | 隔离区存活天数（默认 7）；到期才真删 —— 知识库永不自动清理。workspace/lifecycle.py::ttl_settings 每次清扫现读 |
-| `workspace.scratch_gate` | bool | true | src/shepherd/workspace/gate.py:76 | startup | human | 完成闸门开关（默认 true）：scratch 有未处置文件时拒绝 story_flow complete / 看板完成。workspace/gate.py::gate_enabled 每次完成现读 |
+| `workspace.scratch_gate` | bool | true | src/shepherd/workspace/gate.py:152 | startup | human | 完成闸门开关（默认 true）：scratch 有未处置文件时拒绝 story_flow complete / 看板完成。workspace/gate.py::gate_enabled 每次完成现读 |
 | `workspace.scratch_ttl_hours` | int | 24 | src/shepherd/workspace/lifecycle.py:983 | startup | human | scratch 文件过期小时数（默认 24）；过期先进 scratch/quarantine/<日期>/ 再等 quarantine_ttl_days。workspace/lifecycle.py::ttl_settings 每次清扫现读 |
 
 ## 死键（无消费者，改了不生效）
