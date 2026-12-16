@@ -2262,7 +2262,6 @@ class ApiApp:
           创建 pending 审批请求，返回 202；若项目没有 active human owner，返回稳定
           错误 ``approval_decider_unavailable``。
         """
-        del request  # 拒绝审计已在 command 路径发生；这里不重复记账
         if result.ok or str(result.code or "") not in (
             errors.CODE_FORBIDDEN_ROLE,
             errors.CODE_PENDING_HUMAN_APPROVAL,
@@ -2295,17 +2294,25 @@ class ApiApp:
             requester_name = approval_actions.account_name(conn, uid)
         finally:
             db_access.close_quietly(conn)
-        view = approval_actions.create_request(
-            db_path=str(self.config.resolved_db_path() or ""),
-            project_id=project_id,
-            action=action,
-            requester_uid=uid,
-            requester_name=requester_name,
-            payload=payload,
-            target=target,
-            diff=diff,
-            now_ms=self._now(),
-        )
+        try:
+            view = approval_actions.create_request(
+                db_path=str(self.config.resolved_db_path() or ""),
+                project_id=project_id,
+                action=action,
+                requester_uid=uid,
+                requester_name=requester_name,
+                payload=payload,
+                target=target,
+                diff=diff,
+                now_ms=self._now(),
+                idempotency_key=str(request.idempotency_key or ""),
+            )
+        except approval_actions.ApprovalError as exc:
+            raise errors.ApiError(
+                code=exc.code,
+                http_status=exc.http_status,
+                details=dict(exc.details),
+            ) from exc
         return _json(202, view)
 
     def _decide_project_action_approval(

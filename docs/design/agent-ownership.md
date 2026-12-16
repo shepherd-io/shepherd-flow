@@ -519,6 +519,10 @@ shepherd ownership migrate-member-aliases --apply --by <human_uid>
   在发起前完成。
 - 项目没有 active human owner 时返回 403 `approval_decider_unavailable`，不创建
   请求，也不降级为 agent / requester 自批。
+- 审批请求创建遵守请求的 `Idempotency-Key`：同一项目 / 动作 / 发起人 / key 的重试
+  返回同一审批视图，不新增 `approval_requests` 行；同 key 不同请求体返回
+  `409 idempotency_mismatch`。该约束同时覆盖 `project:delete`、`issue:delete` 与
+  `project:member_manage`。
 
 ### 9.3 决定（仅 active human 项目 owner）
 

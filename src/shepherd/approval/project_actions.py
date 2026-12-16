@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -484,6 +485,47 @@ def _snapshot_member_manage(
 # ── 创建请求 ────────────────────────────────────────────────────────────
 
 
+def _idempotency_fingerprint(project_id: str, action: str, payload: dict[str, Any]) -> str:
+    """同一幂等键的请求体指纹：同键不同体必须 409，不能静默复用旧请求。"""
+    canonical = json.dumps(
+        {
+            "project_id": str(project_id),
+            "action": str(action),
+            "payload": dict(payload or {}),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _request_by_idempotency(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    action: str,
+    requester_uid: str,
+    idempotency_key: str,
+) -> tuple[sqlite3.Row, dict[str, Any]] | None:
+    """按 ``(project, action, requester, key)`` 找已有审批请求（含终态）。"""
+    try:
+        rows = conn.execute(
+            "SELECT * FROM approval_requests WHERE action = ? AND requester = ?"
+            " ORDER BY created_at DESC, id DESC",
+            (str(action), str(requester_uid)),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        ctx = _parse_context(row)
+        if str(ctx.get("project_id") or "") != str(project_id):
+            continue
+        if str(ctx.get("idempotency_key") or "") == str(idempotency_key):
+            return row, ctx
+    return None
+
+
 def create_request(
     *,
     db_path: str,
@@ -496,8 +538,13 @@ def create_request(
     diff: dict[str, Any],
     now_ms: int | None = None,
     ttl_seconds: int = APPROVAL_TTL_SECONDS,
+    idempotency_key: str = "",
 ) -> dict[str, Any]:
-    """落一条 pending 审批请求（**只写 approval_requests 一行**）。"""
+    """落一条 pending 审批请求（**只写 approval_requests 一行**）。
+
+    带 ``idempotency_key`` 时按 ``(project_id, action, requester, key)`` 幂等：
+    重试返回同一审批视图，不新增行；同键不同请求体返回 409 ``idempotency_mismatch``。
+    """
     if action not in OWNER_TIER_ACTIONS:
         raise ApprovalError(
             "invalid_argument",
@@ -511,6 +558,8 @@ def create_request(
     ttl = int(ttl_seconds)
     if ttl <= 0:
         raise ApprovalError("invalid_argument", 400, {"reason": "invalid_ttl"})
+    key = str(idempotency_key or "").strip()
+    fingerprint = _idempotency_fingerprint(project_id, action, payload) if key else ""
     now = _now_ms(now_ms)
     expires_at_ms = now + ttl * 1000
     approval_id = f"apv-{uuid.uuid4().hex[:12]}"
@@ -525,24 +574,58 @@ def create_request(
         "expires_at_ms": expires_at_ms,
         "expires_at": _iso_utc(expires_at_ms),
     }
+    if key:
+        ctx["idempotency_key"] = key
+        ctx["idempotency_fingerprint"] = fingerprint
     conn = approval_engine._connect(db_path)
     try:
         approval_engine.ensure_schema_on(conn)
-        conn.execute(
-            "INSERT INTO approval_requests"
-            " (id, action, target, risk_level, requester, chat_id, status, decision,"
-            "  decided_by, decided_by_name, context, created_at)"
-            " VALUES (?, ?, ?, 'P0', ?, '', 'pending', '', '', '', ?, ?)",
-            (
-                approval_id,
-                str(action),
-                str(target or ""),
-                str(requester_uid),
-                json.dumps(ctx, ensure_ascii=False),
-                approval_engine._now(),
-            ),
-        )
-        conn.commit()
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            if key:
+                existing = _request_by_idempotency(
+                    conn,
+                    project_id=str(project_id),
+                    action=str(action),
+                    requester_uid=str(requester_uid),
+                    idempotency_key=key,
+                )
+                if existing is not None:
+                    row, existing_ctx = existing
+                    stored = str(existing_ctx.get("idempotency_fingerprint") or "")
+                    if stored and stored != fingerprint:
+                        conn.rollback()
+                        raise ApprovalError(
+                            "idempotency_mismatch",
+                            409,
+                            {
+                                "reason": "idempotency_mismatch",
+                                "approval_id": str(row["id"]),
+                            },
+                        )
+                    view = _view(row, existing_ctx, now)
+                    conn.commit()
+                    return view
+            conn.execute(
+                "INSERT INTO approval_requests"
+                " (id, action, target, risk_level, requester, chat_id, status, decision,"
+                "  decided_by, decided_by_name, context, created_at)"
+                " VALUES (?, ?, ?, 'P0', ?, '', 'pending', '', '', '', ?, ?)",
+                (
+                    approval_id,
+                    str(action),
+                    str(target or ""),
+                    str(requester_uid),
+                    json.dumps(ctx, ensure_ascii=False),
+                    approval_engine._now(),
+                ),
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
     finally:
         guard.close_quietly(conn)
 
