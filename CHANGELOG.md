@@ -28,6 +28,7 @@ Governance and agent-to-agent hygiene release: owner-tier project actions can be
 
 ### Fixed
 
+- Owner-tier approval requests now honour the endpoint's `Idempotency-Key`: retrying the same request returns the same pending approval instead of creating a duplicate, and the same key with a different body returns `409 idempotency_mismatch` (covers `project:delete`, `issue:delete` and `project:member_manage`).
 - Inbound Feishu `post` messages silently dropping `code_block` / `pre` bodies and block elements; they now render as Markdown fenced blocks (sanitised language, CRLF normalised) with `br` → newline, `hr`/`divider` → horizontal rule and an `[未支持的块: <tag>]` marker for unknown tags (#119).
 - Flute answer closures sent with the unified `cv_…` id being rejected with `409 conversation_limit`; `_finalize_flute_round` reading `issue_id` instead of the closure record's `story_id` (#106).
 - Flute agents configured via `deployment.flute.agent_id` without `agent.json` using the wrong identity on outbound calls and authorization (#103).

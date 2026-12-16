@@ -210,6 +210,48 @@ def test_maintainer_batch_delete_returns_202_without_side_effects(world: World):
     assert ctx["diff"]["issues"]["after"] == []
 
 
+def test_idempotency_key_reuses_pending_approval_and_rejects_different_payload(world: World):
+    token = _token(world, MAINTAINER)
+    body = {"all": True, "expected_count": 2, "reason": "清理项目"}
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Idempotency-Key": "batch-delete-same-key",
+    }
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+    first = world.app.handle(
+        "POST", f"/v1/projects/{PRJ}/issues/batch-delete", headers, payload
+    )
+    second = world.app.handle(
+        "POST", f"/v1/projects/{PRJ}/issues/batch-delete", headers, payload
+    )
+
+    assert first.status == 202, first.payload
+    assert second.status == 202, second.payload
+    assert first.payload["approval_id"] == second.payload["approval_id"]
+    rows = _approvals(world, action="issue:delete")
+    assert len(rows) == 1
+    assert rows[0]["id"] == first.payload["approval_id"]
+
+    # 同一幂等键不允许悄悄换请求体
+    changed_headers = dict(headers)
+    changed_headers["Idempotency-Key"] = "batch-delete-same-key"
+    changed_payload = json.dumps(
+        {"all": True, "expected_count": 2, "reason": "另一个理由"},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    conflict = world.app.handle(
+        "POST",
+        f"/v1/projects/{PRJ}/issues/batch-delete",
+        changed_headers,
+        changed_payload,
+    )
+    assert conflict.status == 409, conflict.payload
+    assert (conflict.payload or {})["code"] == "idempotency_mismatch"
+    assert len(_approvals(world, action="issue:delete")) == 1
+
+
 def test_owner_direct_path_is_unchanged(world: World):
     owner_token = _token(world, OWNER)
     batch = _request_batch_delete(world, token=owner_token)
