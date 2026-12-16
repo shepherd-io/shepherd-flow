@@ -53,6 +53,9 @@ FINISH_VOCABULARY: dict[str, str] = {
     "length": FINISH_LENGTH,
     "tool_calls": FINISH_TOOL_CALLS,
     "function_call": FINISH_TOOL_CALLS,          # 旧版 function calling
+    # ── OpenAI Responses ``status`` / ``incomplete_details.reason``
+    "completed": FINISH_STOP,
+    "max_output_tokens": FINISH_LENGTH,          # ⚠️ 不是 ``max_tokens``
     # ── Anthropic Messages ``stop_reason``
     "end_turn": FINISH_STOP,
     "stop_sequence": FINISH_STOP,
@@ -203,10 +206,27 @@ class ProviderDialect:
     #: 输出预算上限（``None`` = 未声明 —— 不编造数字，由厂商校验兜底）
     #: · Declared output-budget ceiling.
     max_output_tokens: int | None = None
-    #: 参数侧是否接受顶层 ``reasoning_effort`` · Accepts reasoning_effort.
+    #: 参数侧是否支持思考强度 · Accepts a reasoning-effort knob.
     supports_reasoning_effort: bool = False
+    #: 思考强度的嵌套路径（空 = 顶层 ``reasoning_effort``；Responses 放在
+    #: ``reasoning.effort``）· Nesting path for the effort key.
+    reasoning_effort_nesting: tuple[str, ...] = ()
+    #: 思考强度在嵌套块里的键名 · Key holding effort inside the nesting block.
+    reasoning_effort_param: str = "reasoning_effort"
     #: 备注（为何这样声明）· Why it is declared this way.
     note: str = ""
+
+    def _nest(self, nesting: tuple[str, ...], key: str, value: Any) -> dict[str, Any]:
+        """把 ``key: value`` 按嵌套路径展开 · Expand one key along *nesting*."""
+        if not nesting:
+            return {key: value}
+        node: dict[str, Any] = {}
+        cursor = node
+        for part in nesting:
+            cursor[part] = {}
+            cursor = cursor[part]
+        cursor[key] = value
+        return node
 
     def budget_fields(self, budget: int) -> dict[str, Any]:
         """把「预算多大」组成本方言的参数片段 · Budget → payload fragment.
@@ -214,15 +234,13 @@ class ProviderDialect:
         调用点只说「预算多大」，参数名（含嵌套位置）由方言决定 ——
         ``max_tokens`` ↔ ``max_completion_tokens`` ↔ ``maxOutputTokens``。
         """
-        if not self.budget_nesting:
-            return {self.budget_param: budget}
-        node: dict[str, Any] = {}
-        cursor = node
-        for part in self.budget_nesting:
-            cursor[part] = {}
-            cursor = cursor[part]
-        cursor[self.budget_param] = budget
-        return node
+        return self._nest(self.budget_nesting, self.budget_param, budget)
+
+    def _effort_fields(self, mapped: str) -> dict[str, Any]:
+        """把映射后的 effort 组成本方言的参数片段 · Effort → payload fragment."""
+        return self._nest(
+            self.reasoning_effort_nesting, self.reasoning_effort_param, mapped
+        )
 
     def thinking_fields(self, budget: int | None, max_tokens: int) -> dict[str, Any]:
         """思考预算 → 本方言的参数片段（含约束校验）· Thinking budget → payload.
@@ -278,7 +296,7 @@ class ProviderDialect:
                     f"合法值 low | medium | high | xhigh | max"
                     f"（minimal 映射 low；GPT-6.x 拒绝 none）"
                 )
-            return {"reasoning_effort": mapped}
+            return self._effort_fields(mapped)
         if family == MODEL_FAMILY_DEEPSEEK_V41:
             mapped = _DEEPSEEK_V41_EFFORT_MAP.get(raw)
             if mapped is None:
@@ -286,9 +304,10 @@ class ProviderDialect:
                     f"DeepSeek V4.1 不接受 model.reasoning_effort={reasoning_effort!r}："
                     f"合法值 none | minimal | low | medium | high | xhigh | max | ultra"
                 )
-            fields: dict[str, Any] = {"reasoning_effort": mapped}
-            if mapped == "none":
+            fields: dict[str, Any] = self._effort_fields(mapped)
+            if mapped == "none" and not self.reasoning_effort_nesting:
                 # 显式 thinking 优先于 reasoning_effort；两者同时给，语义更明确。
+                # Responses 方言没有顶层 ``thinking`` 字段（会 400），effort 本身已表达。
                 fields["thinking"] = {"type": "disabled"}
             return fields
         return {}
@@ -319,6 +338,18 @@ OPENAI_COMPLETION_DIALECT = ProviderDialect(
     note="新模型（o1/o3/o4/gpt-5/gpt-6 系）改用 max_completion_tokens，传旧名会被拒",
 )
 
+#: OpenAI Responses 方言（``POST {base_url}/responses``；``max_output_tokens``；
+#: effort 在 ``reasoning.effort``，顶层 ``reasoning_effort`` 是 chat-only）
+OPENAI_RESPONSES_DIALECT = ProviderDialect(
+    name="openai_responses",
+    budget_param="max_output_tokens",
+    supports_reasoning_effort=True,
+    reasoning_effort_nesting=("reasoning",),
+    reasoning_effort_param="effort",
+    note="Responses API：预算用 max_output_tokens；effort 走 reasoning.effort；"
+    "system 放 instructions，工具调用是顶层 function_call / function_call_output 项",
+)
+
 #: Gemini 原生方言（``finishReason`` / 嵌套 ``maxOutputTokens``）
 #: ⚠️ 适配器层尚未接入 Gemini 原生传输 —— 本方言只声明**词汇与参数名**，
 #: 不参与自动判定（避免把 Gemini 的 OpenAI 兼容端点误判成原生端点）。
@@ -335,6 +366,7 @@ DIALECTS: dict[str, ProviderDialect] = {
         ANTHROPIC_DIALECT,
         OPENAI_CHAT_DIALECT,
         OPENAI_COMPLETION_DIALECT,
+        OPENAI_RESPONSES_DIALECT,
         GEMINI_DIALECT,
     )
 }
@@ -371,15 +403,39 @@ def uses_max_completion_tokens(model: str, base_url: str = "") -> bool:
 def resolve_dialect(api_style: str, model: str = "", base_url: str = "") -> ProviderDialect:
     """按 API 风格 + 模型名 / 主机名选方言 · Resolve the dialect in use.
 
+    - ``openai_responses`` ⇒ Responses 方言
     - ``openai_chat`` 且模型属新模型族（或直连官方端点）⇒ 新模型方言
     - ``openai_chat`` 其余 ⇒ OpenAI 兼容方言
     - 其余风格（含未知 / 空）⇒ Anthropic Messages 方言（历史默认）
     """
-    if str(api_style or "").strip().lower() == "openai_chat":
+    style = str(api_style or "").strip().lower()
+    if style == OPENAI_RESPONSES_DIALECT.name:
+        return OPENAI_RESPONSES_DIALECT
+    if style == "openai_chat":
         if uses_max_completion_tokens(model, base_url):
             return OPENAI_COMPLETION_DIALECT
         return OPENAI_CHAT_DIALECT
     return ANTHROPIC_DIALECT
+
+
+def validate_api_style_for_model(model: str, base_url: str, api_style: str) -> None:
+    """配置期 fail-fast：官方 host 上的 GPT-6.x 配 ``openai_chat`` ⇒ DialectError。
+
+    官方 GPT-6.x 的工具调用要求 Responses API；只在**精确匹配**官方主机
+    （``api.openai.com``）时拦截 —— 第三方 relay 同名模型仍可用 ``openai_chat``。
+    显式选了 ``openai_responses`` 或模型不属 GPT-6.x 时不抛。
+    """
+    if (
+        str(api_style or "").strip().lower() == OPENAI_CHAT_DIALECT.name
+        and detect_model_family(model) == MODEL_FAMILY_GPT6
+        and _host_of(base_url) in _OPENAI_HOSTS
+    ):
+        raise DialectError(
+            f"模型 {model!r} 直连 OpenAI 官方端点（{_host_of(base_url)}）时"
+            f"不能用 api_style=openai_chat：官方 GPT-6.x 的工具调用要求 Responses API。"
+            f"请设 model.api_style: openai_responses 或 "
+            f"{API_STYLE_ENV_VAR}=openai_responses；第三方 relay 仍可继续用 openai_chat"
+        )
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -397,9 +453,11 @@ BASE_URL_ENV_VAR = "SHEPHERD_BASE_URL"
 #: 显式接口风格的环境变量名 · Env var holding an explicit API style.
 API_STYLE_ENV_VAR = "SHEPHERD_API_STYLE"
 
-#: 仅有的两种合法方言取值 · The only two accepted API styles.
+#: 可选的合法方言取值 · Accepted API styles.
 #: （不静默接受 ``openai`` 之类的近义写法 —— 请求路径只差一个词，错了极难查。）
-API_STYLES: tuple[str, ...] = ("anthropic", "openai_chat")
+#: ``openai_responses`` 不由端点启发推断（``infer_api_style`` 仍只给
+#: ``anthropic`` / ``openai_chat``）—— 必须显式选择。
+API_STYLES: tuple[str, ...] = ("anthropic", "openai_chat", "openai_responses")
 
 #: 误填成「完整端点」的结尾判据 · Full-endpoint suffixes.
 #: 端点要填的是**前缀**（客户端自己拼 ``/v1/messages`` 或 ``/chat/completions``），
@@ -408,6 +466,8 @@ FULL_ENDPOINT_SUFFIXES: tuple[str, ...] = (
     "/chat/completions",
     "/v1/chat/completions",
     "/v1/messages",
+    "/responses",
+    "/v1/responses",
 )
 
 #: 官方 Anthropic 端点主机 · Official Anthropic hosts.

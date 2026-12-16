@@ -201,7 +201,7 @@ def test_end_to_end_admin_instance_materializes_framework_default_identity(tmp_p
     assert "\nSHEPHERD_BASE_URL=\n" in skeleton
     assert "\nSHEPHERD_API_STYLE=\n" in skeleton
     assert "# 自定义模型端点（留空 = 用 provider 内置官方端点；填前缀，如 http://127.0.0.1:8000/v1）\n" in skeleton
-    assert "# 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）\n" in skeleton
+    assert "# 接口风格：anthropic | openai_chat | openai_responses（留空 = 按端点自动判断）\n" in skeleton
     # 模型 key **不**进 profile.env：它是后加载的那份，空赋值会把 shared.env 的真 key 清掉
     assert "\nSHEPHERD_API_KEY=\n" not in skeleton
     assert (profile_env.stat().st_mode & 0o777) == 0o600

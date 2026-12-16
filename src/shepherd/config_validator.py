@@ -37,6 +37,7 @@ from .providers.provider_dialect import (
     normalize_base_url,
     resolve_api_style,
     resolve_base_url,
+    validate_api_style_for_model,
 )
 
 
@@ -265,6 +266,20 @@ def _check_model_endpoint(
         api_style = resolve_api_style(model, providers, normalised, env)
     except DialectError:
         api_style = infer_api_style(normalised)
+
+    # 官方 host 上的 GPT-6.x 配 openai_chat ⇒ 配置期明确报错（Responses 才支持
+    # 工具调用）；第三方 relay 不受影响。级别 = error。
+    try:
+        validate_api_style_for_model(
+            str(model.get("default") or ""), normalised, api_style
+        )
+    except DialectError as exc:
+        errors.append(ValidationError(
+            path="model.api_style",
+            code="API_STYLE_REQUIRES_RESPONSES",
+            message=str(exc),
+            severity="error",
+        ))
 
     for code, message in endpoint_warnings(normalised, api_style):
         errors.append(ValidationError(

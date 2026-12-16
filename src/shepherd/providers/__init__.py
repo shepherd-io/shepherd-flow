@@ -51,6 +51,7 @@ _register(
     "ANTHROPIC_DIALECT",
     "OPENAI_CHAT_DIALECT",
     "OPENAI_COMPLETION_DIALECT",
+    "OPENAI_RESPONSES_DIALECT",
     "GEMINI_DIALECT",
     "FINISH_LENGTH",
     "FINISH_STOP",
@@ -62,6 +63,7 @@ _register(
     "normalise_finish_reason",
     "resolve_dialect",
     "uses_max_completion_tokens",
+    "validate_api_style_for_model",
     # 思考强度（reasoning_effort · 模型族判定与厂商映射唯一真源）
     "REASONING_EFFORT_VALUES",
     "MODEL_FAMILY_GPT6",
@@ -105,6 +107,7 @@ __all__ = [
     "ANTHROPIC_DIALECT",
     "OPENAI_CHAT_DIALECT",
     "OPENAI_COMPLETION_DIALECT",
+    "OPENAI_RESPONSES_DIALECT",
     "GEMINI_DIALECT",
     "FINISH_LENGTH",
     "FINISH_STOP",
@@ -116,6 +119,7 @@ __all__ = [
     "normalise_finish_reason",
     "resolve_dialect",
     "uses_max_completion_tokens",
+    "validate_api_style_for_model",
     # 思考强度（reasoning_effort · 模型族判定与厂商映射唯一真源）
     "REASONING_EFFORT_VALUES",
     "MODEL_FAMILY_GPT6",
@@ -159,6 +163,7 @@ if TYPE_CHECKING:  # pragma: no cover - 只给类型检查器 / IDE，运行期�
         MODEL_FAMILY_GPT6,
         OPENAI_CHAT_DIALECT,
         OPENAI_COMPLETION_DIALECT,
+        OPENAI_RESPONSES_DIALECT,
         REASONING_BLOCK_KEYS,
         REASONING_BLOCK_TYPES,
         REASONING_EFFORT_VALUES,
@@ -173,4 +178,5 @@ if TYPE_CHECKING:  # pragma: no cover - 只给类型检查器 / IDE，运行期�
         resolve_base_url,
         resolve_dialect,
         uses_max_completion_tokens,
+        validate_api_style_for_model,
     )

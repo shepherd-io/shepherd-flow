@@ -5902,7 +5902,7 @@ stage_profile() {
         printf 'FEISHU_BASE_URL=\n'
         printf '\n# 自定义模型端点（留空 = 用 provider 内置官方端点；填前缀，如 http://127.0.0.1:8000/v1）\n'
         printf 'SHEPHERD_BASE_URL=\n'
-        printf '# 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）\n'
+        printf '# 接口风格：anthropic | openai_chat | openai_responses（留空 = 按端点自动判断）\n'
         printf 'SHEPHERD_API_STYLE=\n'
       } >"$pf"
     )

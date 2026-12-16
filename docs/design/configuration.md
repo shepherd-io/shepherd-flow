@@ -715,7 +715,7 @@ curl -fsSL <分发点>/install.sh | bash      # 零参数
 ```sh
 # 自定义模型端点（留空 = 用 provider 内置官方端点；填前缀，如 http://127.0.0.1:8000/v1）
 SHEPHERD_BASE_URL=
-# 接口风格：anthropic | openai_chat（留空 = 按端点自动判断）
+# 接口风格：anthropic | openai_chat | openai_responses（留空 = 按端点自动判断）
 SHEPHERD_API_STYLE=
 ```
 
@@ -728,15 +728,20 @@ SHEPHERD_API_STYLE=
   `/chat/completions`）。生效优先级：
   `SHEPHERD_BASE_URL` > `model.base_url`（profile.yaml）> `providers.<provider>.base_url`
   > 空（**硬失败**：不猜、不静默用一个「看起来像默认」的端点）
-- **`SHEPHERD_API_STYLE`** —— 只收 `anthropic` / `openai_chat`。生效优先级：
+- **`SHEPHERD_API_STYLE`** —— 只收 `anthropic` / `openai_chat` / `openai_responses`。生效优先级：
   `SHEPHERD_API_STYLE` / `model.api_style`（显式，永远优先）> 端点推断
   （路径含 `/anthropic`，或主机是 `api.anthropic.com`）> `providers.<provider>.type` >
   `anthropic`（历史默认）。**其它取值 ⇒ 配置期失败并列出合法值**，不静默退回
-  —— 静默退回的后果是请求打到错误路径（404 / 解析失败），比启动失败难查得多
+  —— 静默退回的后果是请求打到错误路径（404 / 解析失败），比启动失败难查得多。
+  `openai_responses` **不由端点推断**，必须显式选择：请求打到 `{base_url}/responses`
+  （`base_url` 前缀约定同 `openai_chat`，自带 `/v1` ⇒ `/v1/responses`）；
+  与 Chat 的差异、限制见 [provider-endpoint.md](provider-endpoint.md) §十一。
+  另：GPT-6.x + 官方 `api.openai.com` + `openai_chat` ⇒ 配置期 `DialectError`
+  （要求 `openai_responses`；第三方 relay 不受影响）
 - **端点格式（加载期与 doctor 共用同一个校验函数）**：只收 `http` / `https`、必须有主机名、
   禁止 URL 内嵌凭据（`user:pass@host`）/ query（`?`）/ fragment（`#`）、去掉尾部 `/`；
-  以 `/chat/completions`、`/v1/chat/completions`、`/v1/messages` **结尾 ⇒ 报错**并点明
-  「这里填**前缀**，不是完整端点」
+  以 `/chat/completions`、`/v1/chat/completions`、`/v1/messages`、`/responses`、
+  `/v1/responses` **结尾 ⇒ 报错**并点明「这里填**前缀**，不是完整端点」
 - **明文 http 的边界**：`http` + 非环回且非私网地址 ⇒ **告警**（API Key 会明文过网），
   **不阻断**（内网部署是合法形态，阻断只会逼人关掉检查）；内网 / 环回不提示
 - **安全**：日志与 doctor 只显示 `host:port`，不打印完整路径（路径可能暴露内网拓扑）
@@ -765,6 +770,9 @@ SHEPHERD_API_STYLE=
   漏掉版本段（`http://127.0.0.1:8000`）⇒ 拼出 `/chat/completions`，
   多数自建 OpenAI 兼容服务在这一路径上直接 404。
   即：**填 `openai_chat` 时把 `/v1`（或 `/api/v3` 这类等价版本段）写进 `base_url`。**
+- `openai_responses` —— 同样**前缀自带版本段**，代码只拼 `/responses`：
+  `https://api.openai.com/v1` ⇒ `https://api.openai.com/v1/responses`。
+  不推断，必须显式设 `api_style: openai_responses` / `SHEPHERD_API_STYLE=openai_responses`。
 
 **什么时机会告警**（`profile validate` 与运行时共用同一份判据
 `src/shepherd/providers/endpoint_checks.py`；判的是**生效端点** = `SHEPHERD_BASE_URL` >
