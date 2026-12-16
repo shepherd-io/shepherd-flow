@@ -475,6 +475,15 @@ shepherd ownership migrate-member-aliases --by <human_uid>        # 缺省 dry-r
 shepherd ownership migrate-member-aliases --apply --by <human_uid>
 ```
 
+**#141 起读侧兼容（不写库）**：Issue 指派与项目授权读路径（`authz.role_of` / `may`、
+`issue:assign` 的目标成员校验）会把成员行与目标都归一到 canonical UID 再比较：合法 uid
+直通、profile ID 走 `agent.json` uid / `shepherd:<profile>` legacy 别名 /
+`deployment.flute.agent_id` 账本解析、`human:<external_id>` 走 `account_bindings`。
+多来源冲突、停用账号、未知标识各自报解析错误，不猜、不放宽成字符串相等；已撤销成员仍拒绝。
+**这只限读取侧**：不写成员行、不自动补 grant、不偷偷迁移存储；Issue 写入的
+`assignee` / `assigner_uid` 始终是 canonical UID（`assigner_uid` 由调用者凭据 uid 落库）。
+存量别名仍应由上面的显式迁移收敛，以保持存储与读路径一致。
+
 - **别名来源**：只查 `identity_legacy_aliases`（`profile` 列跨 framework 取 distinct uid）。
   唯一 uid ⇒ candidate；多个不同 uid ⇒ `ambiguous` 跳过；没有匹配 ⇒ `unresolved` 跳过。
   `uid` 已在 `identities` 里、或以 `cli:` 开头、或无 profile 匹配的行一律跳过。**绝不猜**。

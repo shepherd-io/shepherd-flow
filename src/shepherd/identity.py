@@ -213,6 +213,22 @@ def uid(profile_id: str | None = None) -> str:
     )
 
 
+def stored_uid(profile_id: str | None = None) -> str:
+    """``agent.json`` 里登记的 uid（只读该 profile 的文件，不读进程环境变量兜底）.
+
+    用于按 profile id 解析**任意** profile 的身份：``SHEPHERD_AGENT_UID`` 属于当前
+    进程，拿它给别的 profile 兜底会把别人的目标解析成自己。
+
+    Raises:
+        IdentityError: 文件在但 JSON 坏 / uid 形状不合格。
+    """
+    data = _load_agent_file(profile_id)
+    raw = str(data.get("uid") or "").strip()
+    if not raw:
+        return ""
+    return normalize_uid(raw, source=agent_json_path(profile_id))
+
+
 def handle(profile_id: str | None = None) -> str:
     """本 profile 的 handle（未注册 / 文件无该字段 ⇒ ``""``）· Registered handle."""
     value = str(_load_agent_file(profile_id).get("handle") or "").strip()
@@ -346,6 +362,11 @@ def _ledger_uid(candidate: str) -> str:
     except Exception as exc:  # noqa: BLE001 - 账本读不动按「查不到」处理（鉴权 fail closed）
         logger.debug("identity: 账本解析配置身份 %r 失败：%s", value, exc)
     return ""
+
+
+def ledger_uid(candidate: str) -> str:
+    """公开的只读账本解析入口 —— 与 :func:`authz_uid` 后两档同一口径。"""
+    return _ledger_uid(candidate)
 
 
 def agent_id(profile_id: str | None = None, *, explicit: str = "") -> str:
