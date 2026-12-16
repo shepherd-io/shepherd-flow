@@ -156,6 +156,29 @@ _ACTIVE_STATUSES = frozenset({"active", "enabled", "ok", ""})
 #: 账号表可能落在两个地方，按顺序探测（都只读）。
 _ACCOUNT_TABLES = ("accounts", "identities")
 
+# ── 身份归一（#141）· 指派 / 成员校验与调用者共用同一套 canonical uid 解析 ──
+#: 解析成功：``uid`` 是 canonical UID。
+RESOLUTION_OK = "ok"
+#: 解析不到任何权威映射 ⇒ 不能当成项目成员，更不能随便字符串相等。
+RESOLUTION_UNKNOWN = "unknown"
+#: 多个权威映射指向不同 uid ⇒ fail closed，不猜。
+RESOLUTION_AMBIGUOUS = "ambiguous"
+#: 映射到账号但账号已停用/撤销。
+RESOLUTION_DISABLED = "disabled"
+#: 映射来源本身读不动（corrupt agent.json / 账本读报错）。
+RESOLUTION_FAILED = "failed"
+
+CODE_IDENTITY_UNKNOWN = "identity_unknown"
+CODE_IDENTITY_AMBIGUOUS = "identity_ambiguous"
+CODE_IDENTITY_DISABLED = "identity_disabled"
+CODE_IDENTITY_RESOLUTION_FAILED = "identity_resolution_failed"
+_CODE_BY_STATUS = {
+    RESOLUTION_UNKNOWN: CODE_IDENTITY_UNKNOWN,
+    RESOLUTION_AMBIGUOUS: CODE_IDENTITY_AMBIGUOUS,
+    RESOLUTION_DISABLED: CODE_IDENTITY_DISABLED,
+    RESOLUTION_FAILED: CODE_IDENTITY_RESOLUTION_FAILED,
+}
+
 
 @dataclass(frozen=True)
 class Credential:
@@ -271,9 +294,10 @@ def profile_binding_facts(profile_id: str | None = None) -> tuple[str, str, int]
     from shepherd import identity
 
     pid = str(profile_id or "").strip() or identity.current_profile()
-    uid = identity.authz_uid(pid)
-    if not uid:
+    resolution = resolve_identity(pid)
+    if not resolution.ok:
         return "", "", 0
+    uid = resolution.uid
     binding = ownership.binding_of(uid)
     if binding is None:
         return uid, "", 0
@@ -504,6 +528,315 @@ def resolve_account(uid: str, *, conn: sqlite3.Connection | None = None) -> Acco
         return None
     finally:
         guard.close_quietly(ledger)
+
+
+@dataclass(frozen=True)
+class IdentityResolution:
+    """一个标识串 → canonical UID（只读，绝不写库/补 grant）· #141。"""
+
+    identifier: str
+    uid: str = ""
+    status: str = RESOLUTION_UNKNOWN
+    code: str = CODE_IDENTITY_UNKNOWN
+    detail: str = ""
+    via: str = ""
+    candidates: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return self.status == RESOLUTION_OK and bool(self.uid)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "identifier": self.identifier,
+            "uid": self.uid,
+            "status": self.status,
+            "code": self.code,
+            "via": self.via,
+            "detail": self.detail,
+        }
+
+
+def _resolution(
+    identifier: str,
+    *,
+    uid: str = "",
+    status: str = RESOLUTION_UNKNOWN,
+    detail: str = "",
+    via: str = "",
+    candidates: tuple[str, ...] = (),
+) -> IdentityResolution:
+    code = _CODE_BY_STATUS.get(status, CODE_IDENTITY_UNKNOWN)
+    return IdentityResolution(
+        identifier=identifier,
+        uid=uid if status == RESOLUTION_OK else "",
+        status=status,
+        code=code,
+        detail=detail,
+        via=via,
+        candidates=tuple(sorted(candidates)),
+    )
+
+
+def _ledger_conns(conn: sqlite3.Connection | None) -> list[sqlite3.Connection]:
+    """读身份表时要看的连接（调用方 conn + 内核身份账本，只读）。"""
+    conns: list[sqlite3.Connection] = []
+    if conn is not None:
+        conns.append(conn)
+    ledger = _identity_ledger_conn()
+    if ledger is not None:
+        conns.append(ledger)
+    return conns
+
+
+def _close_conns(conns: list[sqlite3.Connection], primary: sqlite3.Connection | None) -> None:
+    for item in conns:
+        if item is not primary:
+            guard.close_quietly(item)
+
+
+def _active_status_for(uid: str, conn: sqlite3.Connection | None) -> str:
+    """账号事实：查不到 ⇒ 视为可解析（映射来源已有权威性）；停用 ⇒ disabled。"""
+    try:
+        account = resolve_account(uid, conn=conn)
+    except Exception:  # noqa: BLE001 - 取数异常按解析失败处理（fail closed）
+        return RESOLUTION_FAILED
+    if account is not None and account.status_known and not account.active:
+        return RESOLUTION_DISABLED
+    return RESOLUTION_OK
+
+
+def _alias_uids(conns: list[sqlite3.Connection], framework: str, profile: str) -> set[str]:
+    uids: set[str] = set()
+    for c in conns:
+        if not guard.has_table(c, "identity_legacy_aliases"):
+            continue
+        try:
+            rows = c.execute(
+                "SELECT uid FROM identity_legacy_aliases"
+                " WHERE framework = ? AND profile = ?",
+                (framework, profile),
+            ).fetchall()
+        except Exception as exc:  # 读不动 = 解析失败（不是「查不到」）
+            raise RuntimeError(f"identity_legacy_aliases 读取失败：{exc}") from exc
+        for row in rows:
+            value = str(row[0] or "").strip()
+            if value:
+                uids.add(value)
+    return uids
+
+
+def _handle_uids(conns: list[sqlite3.Connection], handle: str) -> set[str]:
+    uids: set[str] = set()
+    target = str(handle or "").strip().lower()
+    if not target:
+        return uids
+    for c in conns:
+        if not guard.has_table(c, "identities"):
+            continue
+        try:
+            rows = c.execute(
+                "SELECT uid FROM identities WHERE lower(handle) = ?", (target,)
+            ).fetchall()
+        except Exception as exc:
+            raise RuntimeError(f"identities 读取失败：{exc}") from exc
+        for row in rows:
+            value = str(row[0] or "").strip()
+            if value:
+                uids.add(value)
+    return uids
+
+
+def _binding_uids_by_external(
+    conns: list[sqlite3.Connection], external_id: str
+) -> set[str]:
+    uids: set[str] = set()
+    target = str(external_id or "").strip()
+    if not target:
+        return uids
+    for c in conns:
+        if not guard.has_table(c, "account_bindings"):
+            continue
+        try:
+            rows = c.execute(
+                "SELECT uid FROM account_bindings WHERE external_id = ?"
+                " AND (revoked_at IS NULL OR revoked_at = '')",
+                (target,),
+            ).fetchall()
+        except Exception as exc:
+            raise RuntimeError(f"account_bindings 读取失败：{exc}") from exc
+        for row in rows:
+            value = str(row[0] or "").strip()
+            if value:
+                uids.add(value)
+    return uids
+
+
+def resolve_identity(
+    identifier: str, *, conn: sqlite3.Connection | None = None
+) -> IdentityResolution:
+    """把任意身份标识解析成 canonical UID（#141 唯一出口，只读）。
+
+    顺序（每一步都只认权威映射，**不做任意字符串相等**）：
+
+    1. 16 位 Crockford uid ⇒ 归一化直通；
+    2. ``human:<external_id>`` legacy 形式 ⇒ 查 ``account_bindings`` 归到 uid；
+       没有绑定时保留为 legacy canonical 形式（供同形 legacy 行比较）；
+    3. profile ID ⇒ ``agent.json`` uid / ``identity_legacy_aliases`` 的
+       ``shepherd:<profile>`` 别名 / ``deployment.flute.agent_id`` 经账本解析；
+       多个来源指向不同 uid ⇒ ``ambiguous``；
+    4. 兜底：账号表里精确存在的 legacy uid、或 ``identities.handle`` 唯一命中。
+
+    账号停用 ⇒ ``disabled``；来源坏掉 ⇒ ``failed``。**绝不写库**，也不自动 grant。
+    """
+    from shepherd import identity
+    from shepherd.config_validator import ID_PATTERN as PROFILE_ID_PATTERN
+
+    raw = str(identifier or "").strip()
+    if not raw:
+        return _resolution(raw, detail="身份标识为空")
+
+    conns: list[sqlite3.Connection] = []
+    try:
+        # ① 本身就是合法 uid
+        if identity.is_uid(raw):
+            uid_norm = identity.normalize_uid(raw)
+            status = _active_status_for(uid_norm, conn)
+            if status != RESOLUTION_OK:
+                return _resolution(raw, status=status, via="uid", detail=f"uid={uid_norm}")
+            return _resolution(raw, uid=uid_norm, status=RESOLUTION_OK, via="uid")
+
+        conns = _ledger_conns(conn)
+
+        # ② human:<external_id> 存量形式
+        if raw.lower().startswith("human:"):
+            external = raw.split(":", 1)[1].strip()
+            if not external:
+                return _resolution(raw, detail="human: 后缺少 external_id")
+            bound = _binding_uids_by_external(conns, external)
+            if len(bound) > 1:
+                return _resolution(
+                    raw,
+                    status=RESOLUTION_AMBIGUOUS,
+                    via="account_bindings",
+                    detail=f"external_id={external} 绑定到多个 uid",
+                    candidates=tuple(bound),
+                )
+            if len(bound) == 1:
+                uid_found = next(iter(bound))
+                status = _active_status_for(uid_found, conn)
+                if status != RESOLUTION_OK:
+                    return _resolution(
+                        raw, status=status, via="account_bindings", detail=f"uid={uid_found}"
+                    )
+                return _resolution(
+                    raw, uid=uid_found, status=RESOLUTION_OK, via="account_bindings"
+                )
+            # 没有任何绑定时只保留 legacy canonical 形式 —— 不能把它猜成某个 uid。
+            return _resolution(
+                raw,
+                uid=f"human:{external}",
+                status=RESOLUTION_OK,
+                via="legacy_human",
+            )
+
+        # ③ profile ID → uid（agent.json / legacy alias / configured agent_id）
+        # profile ID 形状先校验：``../x`` / ``a/b`` / ``a:b`` 之类不进文件系统，
+        # 按未知身份处理（不是解析失败）。
+        legacy_prefixed = raw.startswith(identity.LEGACY_ID_PREFIX)
+        profile_id = (
+            raw[len(identity.LEGACY_ID_PREFIX):].strip() if legacy_prefixed else raw
+        )
+        profile_valid = bool(PROFILE_ID_PATTERN.match(profile_id))
+        if legacy_prefixed and not profile_valid:
+            return _resolution(
+                raw, detail=f"legacy 别名的 profile 不合法：{raw!r}"
+            )
+        candidates: dict[str, list[str]] = {}
+        pid_for_file = profile_id if profile_valid and not legacy_prefixed else ""
+        try:
+            if pid_for_file:
+                file_uid = identity.stored_uid(pid_for_file)
+                if (
+                    not file_uid
+                    and pid_for_file == identity.current_profile()
+                ):
+                    # 当前进程环境变量里的 uid 只对本 profile 生效（存量部署路径）
+                    file_uid = identity.uid(pid_for_file)
+                if file_uid:
+                    candidates.setdefault(file_uid, []).append("agent_json")
+        except Exception as exc:  # noqa: BLE001 - 身份文件在但读不懂 ⇒ 解析失败
+            return _resolution(
+                raw, status=RESOLUTION_FAILED, via="agent_json", detail=str(exc)
+            )
+
+        alias_profile = profile_id if profile_valid else ""
+        try:
+            if alias_profile:
+                for alias_uid in _alias_uids(conns, "shepherd", alias_profile):
+                    candidates.setdefault(alias_uid, []).append("identity_legacy_aliases")
+                if pid_for_file:
+                    configured = identity.configured_agent_id(pid_for_file)
+                    if configured:
+                        resolved = identity.ledger_uid(configured)
+                        if resolved:
+                            candidates.setdefault(resolved, []).append("configured_agent_id")
+        except Exception as exc:  # noqa: BLE001
+            return _resolution(
+                raw, status=RESOLUTION_FAILED, via="identity_ledger", detail=str(exc)
+            )
+
+        if len(candidates) > 1:
+            return _resolution(
+                raw,
+                status=RESOLUTION_AMBIGUOUS,
+                via="profile",
+                detail="profile 的多个身份来源指向不同 uid",
+                candidates=tuple(candidates.keys()),
+            )
+        if len(candidates) == 1:
+            uid_found, sources = next(iter(candidates.items()))
+            via = "+".join(dict.fromkeys(sources))
+            status = _active_status_for(uid_found, conn)
+            if status != RESOLUTION_OK:
+                return _resolution(raw, status=status, via=via, detail=f"uid={uid_found}")
+            return _resolution(raw, uid=uid_found, status=RESOLUTION_OK, via=via)
+
+        # ④ 兜底：账号表里精确存在的 legacy uid（短测试 id / 历史行）
+        account = resolve_account(raw, conn=conn)
+        if account is not None:
+            if account.status_known and not account.active:
+                return _resolution(raw, status=RESOLUTION_DISABLED, via="account")
+            return _resolution(raw, uid=raw, status=RESOLUTION_OK, via="account")
+
+        # ⑤ 兜底：identities.handle 唯一命中（设计里的可寻址别名）
+        handles = _handle_uids(conns, raw)
+        if len(handles) > 1:
+            return _resolution(
+                raw,
+                status=RESOLUTION_AMBIGUOUS,
+                via="handle",
+                detail=f"handle={raw} 命中多个 uid",
+                candidates=tuple(handles),
+            )
+        if len(handles) == 1:
+            uid_found = next(iter(handles))
+            status = _active_status_for(uid_found, conn)
+            if status != RESOLUTION_OK:
+                return _resolution(raw, status=status, via="handle", detail=f"uid={uid_found}")
+            return _resolution(raw, uid=uid_found, status=RESOLUTION_OK, via="handle")
+
+        return _resolution(raw, detail=f"找不到权威身份映射：{raw}（不是 profile / 别名 / 账号）")
+    except Exception as exc:  # noqa: BLE001 - 解析过程任何异常都单独成码，不降级成非成员
+        return _resolution(raw, status=RESOLUTION_FAILED, detail=str(exc))
+    finally:
+        _close_conns(conns, conn)
+
+
+def canonical_uid(identifier: str, *, conn: sqlite3.Connection | None = None) -> str:
+    """解析成功返回 canonical UID，否则空串（读路径用的安静包装）。"""
+    resolution = resolve_identity(identifier, conn=conn)
+    return resolution.uid if resolution.ok else ""
 
 
 def _owner_from_relations(conn: sqlite3.Connection, uid: str) -> str:

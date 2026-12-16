@@ -278,6 +278,63 @@ def _active_role(
     return role, True
 
 
+def _canonical_member_uid(value: str, conn: sqlite3.Connection | None) -> str:
+    """成员行 / 目标标识 → canonical UID；解析不了 ⇒ 空串（只读、不写库）。"""
+    from . import subjects as _subjects
+
+    try:
+        return _subjects.canonical_uid(str(value or ""), conn=conn)
+    except Exception:  # noqa: BLE001 - 读路径 fail closed
+        return ""
+
+
+def _active_role_resolved(
+    conn: sqlite3.Connection | None, project_id: str, uid: str
+) -> tuple[str | None, bool]:
+    """读有效成员角色，成员行与目标按 canonical UID 等价比较（#141 读侧兼容）。
+
+    先走精确 uid 查询（快路径，行为不变）；未命中时扫描本项目有效成员行，
+    把两边都归一到 canonical UID 再比。只认权威映射（agent.json / legacy
+    别名 / account_bindings / 账本 handle），**不做**随意字符串相等；
+    已撤销行（``revoked_at_ms IS NOT NULL``）不参与，非成员仍返回 ``None``。
+    **纯读**：不写成员行、不补 grant。
+    """
+    role, present = _active_role(conn, project_id, uid)
+    if role is not None or not present or conn is None:
+        return role, present
+    target = _canonical_member_uid(uid, conn)
+    if not target:
+        return None, present
+    try:
+        rows = conn.execute(
+            "SELECT uid, role, granted_at_ms FROM project_members "
+            "WHERE project_id = ? AND revoked_at_ms IS NULL",
+            (project_id,),
+        ).fetchall()
+    except Exception:  # noqa: BLE001 - 脏表按无成员（fail closed）
+        return None, present
+    best_role: str | None = None
+    best_rank = -1
+    best_ts = -1
+    for row in rows:
+        row_uid = str(row[0] or "").strip()
+        if not row_uid or row_uid == str(uid):
+            continue
+        if _canonical_member_uid(row_uid, conn) != target:
+            continue
+        row_role = str(row[1] or "").strip().lower()
+        if row_role not in ROLE_ORDER:
+            continue
+        rank = ROLE_ORDER[row_role]
+        try:
+            granted = int(row[2] or 0)
+        except (TypeError, ValueError):
+            granted = 0
+        if rank > best_rank or (rank == best_rank and granted > best_ts):
+            best_role, best_rank, best_ts = row_role, rank, granted
+    return best_role, present
+
+
 def _owner_uid(conn: sqlite3.Connection | None, uid: str) -> str | None:
     """``accounts.owner_uid``（归属关系，**不参与鉴权**）。表缺失 ⇒ ``None``。"""
     cols = guard.table_columns(conn, "accounts")
@@ -341,7 +398,7 @@ def role_of(
         return None
     conn, owned = _conn_or_none(conn)
     try:
-        role, _ = _active_role(conn, project_id, str(uid))
+        role, _ = _active_role_resolved(conn, project_id, str(uid))
         return role
     finally:
         if owned:
@@ -391,7 +448,7 @@ def may(
 
     conn, owned = _conn_or_none(conn)
     try:
-        role, present = _active_role(conn, str(project_id), str(uid))
+        role, present = _active_role_resolved(conn, str(project_id), str(uid))
         if not present:
             return Decision(False, CODE_AUTHZ_UNAVAILABLE, "", f"action={act}")
         if role is None:

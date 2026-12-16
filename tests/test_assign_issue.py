@@ -124,11 +124,12 @@ def test_developer_cannot_assign(world):
     assert world.row(issue_id)["assignee"] == ""
 
 
-def test_unknown_target_is_invalid_argument(world):
+def test_unknown_target_is_resolution_error(world):
+    """未知目标 ⇒ 单独的身份解析错误码（不能和「不是项目成员」混成同一个）。"""
     issue_id = world.issue()
     result = world.assign("agent-a2", issue_id, "agent-ghost")
     assert not result.ok
-    assert result.code == "invalid_argument"
+    assert result.code == "identity_unknown"
     assert world.row(issue_id)["assignee"] == ""
 
 

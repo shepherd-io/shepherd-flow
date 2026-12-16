@@ -3325,6 +3325,20 @@ def assign_issue(
             if not subject.verified:
                 return _from_subject(subject)
             # 撤回不指定新人 ⇒ 不校验目标；换人才校验目标。
+            # #141：目标是「身份标识」（profile id / legacy human: / 别名 / uid）
+            # ⇒ 先解析成 canonical UID 再落库、再比成员；解析不了单独成码，
+            #   与「解析到了但不是本项目成员」可区分。
+            if target:
+                resolution = subjects.resolve_identity(target, conn=conn)
+                if not resolution.ok:
+                    return _fail(
+                        resolution.code,
+                        resolution.detail or f"无法解析负责人身份：{target}",
+                        project_id=project,
+                        assignee_input=target,
+                        resolution_status=resolution.status,
+                    )
+                target = resolution.uid
             # 判据 = **本项目成员**（项目角色是唯一控制面）：不在成员表上的 uid
             # 拿不到项目上下文，指派过去等于制造「看不见这条单的人」。
             if target and authz.role_of(target, project, conn=conn) is None:
