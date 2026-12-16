@@ -85,6 +85,19 @@ def _coerce_optional_budget(raw: Any) -> int | None:
     return value if value > 0 else None
 
 
+def _coerce_reasoning_effort(raw: Any) -> str | None:
+    """把配置里的 ``reasoning_effort`` 收敛成小写字符串或 ``None``。
+
+    ``None`` / 空串 = 未声明（请求里不出现 effort 参数）。非法取值不在这里
+    吞掉 —— 支持该参数的模型族由方言层抛 :class:`DialectError`（早响）；
+    不支持的模型族由方言层静默忽略（请求体逐字兼容）。
+    """
+    if raw is None:
+        return None
+    value = str(raw).strip().lower()
+    return value or None
+
+
 def _coerce_nonneg_int(raw: Any, fallback: int) -> int:
     """非负整数（``0`` 合法：完全不重试）· Coerce a non-negative int.
 
@@ -312,6 +325,7 @@ class LLM:
         api_style: str = "anthropic",
         max_tokens: int = DEFAULT_MAX_TOKENS,
         thinking_budget: int | None = None,
+        reasoning_effort: str | None = None,
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY,
         retry_max_delay: float = DEFAULT_RETRY_MAX_DELAY,
@@ -345,6 +359,15 @@ class LLM:
         #: 配置期就报错，不必等请求被厂商拒绝（契约 §7.2 ③「违反即早响」）。
         self._thinking_fields = self.dialect.thinking_fields(
             self.thinking_budget, self.max_tokens
+        )
+        #: 思考强度（``model.reasoning_effort``；``None`` = 不声明）
+        #: · Reasoning effort knob.
+        self.reasoning_effort = _coerce_reasoning_effort(reasoning_effort)
+        #: effort 参数片段 —— 同样在构造期组装：只有目标模型族
+        #: （GPT-6.x / DeepSeek V4.1）才会出现，取值非法在配置期早响
+        #: （:class:`DialectError`，不发请求）。
+        self._reasoning_fields = self.dialect.reasoning_fields(
+            self.reasoning_effort, self.model
         )
 
     @classmethod
@@ -438,6 +461,8 @@ class LLM:
         max_tokens = _coerce_max_tokens(model_section.get("max_tokens"))
         # 思考预算：同样只在显式声明时进入请求（未声明 ⇒ 参数片段为空）
         thinking_budget = _coerce_optional_budget(model_section.get("thinking_budget"))
+        # 思考强度：只在显式声明时进入请求；目标模型族按厂商映射，其它忽略。
+        reasoning_effort = model_section.get("reasoning_effort")
         # 上游错误重试预算（默认值只在 DEFAULT_CONFIG，缺省 / 非法 ⇒ 兜底）。
         max_retries = _coerce_nonneg_int(
             model_section.get("max_retries"), DEFAULT_MAX_RETRIES
@@ -458,6 +483,7 @@ class LLM:
             api_style,
             max_tokens,
             thinking_budget,
+            reasoning_effort=reasoning_effort,
             max_retries=max_retries,
             retry_base_delay=retry_base_delay,
             retry_max_delay=retry_max_delay,
@@ -595,6 +621,7 @@ class LLM:
         # 其余兼容实现走 ``max_tokens`` —— 差异在方言层，不在这里判断。
         payload.update(self.dialect.budget_fields(self.max_tokens))
         payload.update(self._thinking_fields)
+        payload.update(self._reasoning_fields)
         if tools:
             payload["tools"] = [
                 {

@@ -12,10 +12,15 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Optional
+
+from shepherd.providers import (
+    MODEL_FAMILY_DEEPSEEK_V41,
+    MODEL_FAMILY_GPT6,
+    detect_model_family,
+)
 
 
 # ═══════════════════════════════════════════════════════
@@ -274,12 +279,12 @@ NEEDS_ENFORCEMENT = {"openai", "google", "deepseek"}
 PACK_OPENAI_GPT6 = "openai_gpt6"
 PACK_DEEPSEEK_V41 = "deepseek_v41"
 
-# GPT-6.x：`gpt-6` 前缀后不能紧跟数字（`gpt-60` 不算），前导不能是字母数字
-_GPT6_RE = re.compile(r"(?<![a-z0-9])gpt-6(?!\d)")
-# DeepSeek V4.1：生产名 `deepseek-flash` 与 `deepseek-v4.1*` 命名
-_DEEPSEEK_V41_RE = re.compile(
-    r"(?<![a-z0-9])(?:deepseek-v4\.1(?!\d)|deepseek-flash(?!\w))"
-)
+# 模型族判据的唯一真源在 providers/provider_dialect.py（与 reasoning_effort
+# 映射共用同一份正则，避免两处漂移）。
+_PACK_BY_FAMILY = {
+    MODEL_FAMILY_GPT6: PACK_OPENAI_GPT6,
+    MODEL_FAMILY_DEEPSEEK_V41: PACK_DEEPSEEK_V41,
+}
 
 
 def detect_prompt_pack(model_name: str) -> Optional[str]:
@@ -288,12 +293,8 @@ def detect_prompt_pack(model_name: str) -> Optional[str]:
     返回 ``PACK_OPENAI_GPT6`` / ``PACK_DEEPSEEK_V41`` 或 ``None``（走 family 默认文案）。
     按边界匹配而非裸子串：``gpt-60`` 不命中 GPT-6.x，``deepseek-v4.10`` 不命中 V4.1。
     """
-    name = (model_name or "").lower()
-    if _GPT6_RE.search(name):
-        return PACK_OPENAI_GPT6
-    if _DEEPSEEK_V41_RE.search(name):
-        return PACK_DEEPSEEK_V41
-    return None
+    family = detect_model_family(model_name)
+    return _PACK_BY_FAMILY.get(family) if family else None
 
 
 # ═══════════════════════════════════════════════════════

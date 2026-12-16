@@ -128,7 +128,7 @@
 | [design/business-line.md](design/business-line.md) | `src/shepherd/flow/business_line.py`、`business_line_store.py`、`business_line_events.py`、`src/shepherd/gateway/business_line_injector.py`、`src/shepherd/gateway/business_line_task.py`、`src/shepherd/learning/business_line_analyzer.py`、`src/shepherd/gateway/flow_enforcer.py`、`src/shepherd/flow/db.py`、`src/shepherd/skills/usage_tracker.py`、`src/shepherd/process/confirmation.py` |
 | [design/tool-system.md](design/tool-system.md) | `src/shepherd/tools/`、`src/shepherd/core/loop.py` |
 | [design/core-loop.md](design/core-loop.md) | `src/shepherd/core/`、`src/shepherd/context/comparator.py`、`checker.py` |
-| [design/llm-output-budget.md](design/llm-output-budget.md) | `src/shepherd/core/llm.py`、`src/shepherd/core/loop.py`、`src/shepherd/providers/adapters.py`、`src/shepherd/config_loader.py` |
+| [design/llm-output-budget.md](design/llm-output-budget.md) | `src/shepherd/core/llm.py`、`src/shepherd/core/loop.py`、`src/shepherd/providers/adapters.py`、`src/shepherd/providers/provider_dialect.py`、`src/shepherd/config_loader.py` |
 | [design/llm-upstream-retry.md](design/llm-upstream-retry.md) | `src/shepherd/core/llm.py`、`src/shepherd/config_loader.py`、`src/shepherd/config_schema.py` |
 | [design/coding-flow.md](design/coding-flow.md) | `src/shepherd/skills/coding-flow/`、`coding-philosophy/`、`code-review-flow/`、`src/shepherd/gateway/flow_enforcer.py` |
 | [design/i18n.md](design/i18n.md) | `src/shepherd/locales.py`、`locales/` |

@@ -57,6 +57,25 @@ tool_calls == []                         （也没有工具调用）
 且必须**小于**输出预算（思考与正文共享同一个输出上限）——违反该约束在**配置期**报错，不发请求。
 参数名与约束由适配器层负责（`src/shepherd/providers/provider_dialect.py`）。
 
+**思考强度**（`model.reasoning_effort`，默认 `medium`）通过 OpenAI 兼容 Chat Completions
+顶层字段 `reasoning_effort` 透传到请求体（映射与判据同样在 `provider_dialect.py`，
+`ProviderDialect.reasoning_fields`），**只对目标模型族发送**（出处：官方 docs 2026-12-16）：
+
+- **DeepSeek V4.1**（`deepseek-flash` / `deepseek-v4.1*`）：`none` → `none`（关闭 thinking，
+  同时发 `thinking: {"type": "disabled"}`，显式 `thinking` 优先于 `reasoning_effort`）；
+  `minimal`/`low` → `low`；`medium`/`high`/`xhigh` → `high`；`max`/`ultra` → `max`。
+- **GPT-6.x**（`gpt-6` 前缀）：`low`/`medium`/`high`/`xhigh`/`max` 原样发送，`minimal` → `low`；
+  **拒绝 `none`** 与未知值 ⇒ 配置期抛 `DialectError`（文案列出合法值）。
+- **其它 `openai_chat` 模型**（`gpt-4o` / `kimi` / `qwen` / `deepseek-chat` 等）**不发**该字段，
+  保持请求体逐字兼容；**Anthropic 路径不发**（已有 `thinking_budget`，不混用）。
+- 模型族判据与网关 prompt pack 选择（`src/shepherd/gateway/tool_use_enforcer.py` 的
+  `detect_prompt_pack`）**共用同一份正则**（`detect_model_family`）—— 边界匹配：
+  `gpt-60` 不命中 GPT-6.x，`deepseek-v4.10` 不命中 V4.1。
+
+`model.reasoning_effort` 的 `from_config` 路径不传 ⇒ 视为未声明（旧行为不变）；
+`from_merged_config` 读合并后的 `model.reasoning_effort`（默认值唯一真源在
+`config_loader.DEFAULT_CONFIG`）。
+
 ### 3. 截断与真·空必须分流
 
 两者病因不同，处置也必须不同：
@@ -80,7 +99,7 @@ tool_calls == []                         （也没有工具调用）
 - 请求与解析：`src/shepherd/core/llm.py`（payload 构造 / 响应字段提取）
 - 逐轮日志与退出原因：`src/shepherd/core/loop.py`（逐轮日志、空返回分支、`EXIT_*` 常量）
 - 请求默认值：`src/shepherd/providers/adapters.py`
-- **厂商方言（声明侧）**：`src/shepherd/providers/provider_dialect.py`（预算参数名 / 截断词汇 / 思考形态 + 约束校验）
+- **厂商方言（声明侧）**：`src/shepherd/providers/provider_dialect.py`（预算参数名 / 截断词汇 / 思考形态 / 思考强度映射 + 约束校验）
 - 配置默认与注入：`src/shepherd/config_loader.py`、`src/shepherd/gateway/run_feishu.py`
 - **跨厂商差异的归一化契约**（预算参数名 / 截断信号 / 思考字段）：`docs/contracts/adapter-contract.md` §7.2
   —— 本文只定义判据与处置；**厂商差异一律在适配器层归一化**，调用点不感知厂商
