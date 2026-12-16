@@ -540,6 +540,10 @@ loop:
   # 异常出口信封（⏸ / ⏹）· abnormal-exit envelope（**绝不含完成标识**）
   exit_max_turns_notice: "⏸ 轮次预算耗尽（已用满 {max_turns} 轮）—— 以下是进度，不是最终结论。"
   exit_interrupted_notice: "⏹ 已停止 —— 以下是进度，不是最终结论。"
+  # 上下文预算闸（#148b）：请求没有发给 provider。
+  exit_context_overflow_notice: "⛔ 上下文预算超限 —— 请求未发给模型。以下是诊断信息，不是最终结论。"
+  context_overflow_notice: "⛔ 上下文预算闸：请求未发送 —— 估算输入 {estimated} tokens + 输出预算 {max_tokens} 超过上下文窗口 {context_length}（来源：{window_source}）。下一步：缩小工具输出或清理部分历史后重试。"
+  context_budget_unresolved: "⛔ 上下文预算闸：无法解析模型上下文窗口（{error}），为保证安全拒绝调用模型。请检查配置中的上下文窗口声明后重试。"
   tool_summary_line: "已完成工具：{tools}"
   exit_continue_hint: "回复「继续」，我会用新预算接着跑；已经完成的部分不会重做。"
   # 中途注入（steering）的通道说明 —— 进系统提示，教模型只信这对标记

@@ -546,6 +546,10 @@ loop:
   # 异常出口信封（⏸ / ⏹）· abnormal-exit envelope（**绝不含完成标识**）
   exit_max_turns_notice: "⏸ Turn budget exhausted ({max_turns} turns used) — what follows is progress, not a final answer."
   exit_interrupted_notice: "⏹ Stopped — what follows is progress, not a final answer."
+  # Context budget gate (#148b): request was NOT sent to the provider.
+  exit_context_overflow_notice: "⛔ Context budget exceeded — the request was NOT sent to the model. What follows is the diagnostic, not an answer."
+  context_overflow_notice: "⛔ Context budget gate: request not sent — estimated input {estimated} tokens + output budget {max_tokens} exceeds the context window {context_length} (source: {window_source}). Next step: shrink tool output or clear part of the history, then retry."
+  context_budget_unresolved: "⛔ Context budget gate: could not resolve the model context window ({error}); refusing to call the model (fail-closed). Check model.context_length and retry."
   tool_summary_line: "Tools completed: {tools}"
   exit_continue_hint: "Reply continue and I will carry on with a fresh budget; completed work will not be redone."
   # Mid-turn steering channel note (system prompt) — teaches the model to trust
