@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Optional
@@ -114,18 +115,9 @@ ENFORCEMENT_BASE = """
 当系统注入流程指令（以 【xxx流程 — 必须遵守】 开头）时：
 - 每个步骤的工具调用是**强制性的**，不是建议
 - 每步的检查点（✅ 标记）必须在进入下一步之前验证通过
-- 如果工具调用失败：**停止当前流程**，报告失败原因，等待用户指示
+- 如果工具调用失败：如实报告失败原因（含错误原文），不要用文字总结替代该步骤，也不要继续声称后续步骤已完成
 - **不要降级**：不能说"write_signal 失败了，但我在回复中总结了内容，效果一样"
 - **不要跳过**：不能说"Step 3 的检查和 Step 2 类似，我直接做 Step 3"
-
-### 自我审查协议 · Self-Audit Protocol
-
-在生成最终回复之前，执行以下自查（在思维链中完成）：
-
-1. 我刚才**声称**做了什么？（列出你计划说的每一句关于操作结果的陈述）
-2. 我实际**调用**了哪些工具？（对照工具调用记录）
-3. 工具的**实际输出**是什么？（不是你以为的输出，是系统返回的真实结果）
-4. 是否存在不一致？（如果 1 和 2/3 不匹配 → 修正回复后再输出）
 
 ### 违规后果 · Violation Consequences
 
@@ -137,7 +129,22 @@ ENFORCEMENT_BASE = """
 ---
 """
 
-# ── OpenAI 模型专用层：GPT/Codex · OpenAI-Specific Layer ──
+# ── 自我审查块：仅非推理族追加 · Self-Audit Block (non-reasoning families) ──
+# 推理模型（GPT-6.x / DeepSeek V4.1）不追加：思维链里的自查是重复消耗推理预算。
+ENFORCEMENT_SELF_AUDIT = """
+### 自我审查协议 · Self-Audit Protocol
+
+在生成最终回复之前，执行以下自查（在思维链中完成）：
+
+1. 我刚才**声称**做了什么？（列出你计划说的每一句关于操作结果的陈述）
+2. 我实际**调用**了哪些工具？（对照工具调用记录）
+3. 工具的**实际输出**是什么？（不是你以为的输出，是系统返回的真实结果）
+4. 是否存在不一致？（如果 1 和 2/3 不匹配 → 修正回复后再输出）
+
+---
+"""
+
+# ── OpenAI 模型专用层：旧 GPT/Codex · OpenAI-Specific Layer ──
 ENFORCEMENT_OPENAI = """
 ## 🔒 OpenAI 执行纪律 · GPT-Specific Execution Discipline
 
@@ -165,6 +172,57 @@ GPT 倾向于在未验证工具输出的情况下说"已完成"
 
 ---
 """
+
+# ── OpenAI GPT-6.x 专用层：done/decision/blocker · GPT-6.x Pack ──
+ENFORCEMENT_OPENAI_GPT6 = """
+## 🔒 GPT-6.x 执行纪律 · GPT-6.x Execution Discipline
+
+### 完成定义 · Done Definition
+- 「完成」= 任务要求的每一项都已执行，且每一项都有工具返回的真实结果作证。
+- 汇报时说明：做了哪些步骤、各自的实际结果是什么。只给结论不算交差。
+- 没有调用工具、没有看到工具返回的步骤，不得声称完成；失败或部分成功如实写出。
+
+### 决策边界 · Decision Boundaries
+- 可以自行判断的细节（命名、顺序、等价实现）直接决定并继续，不要为此提问。
+- 以下情况才算 blocker：缺少只有用户能提供的输入或凭据；需求相互冲突且无法从上下文取舍；操作不可逆且超出任务描述的范围。
+- 遇到 blocker：把阻塞点、已尝试的路径、需要用户提供什么写清楚，同时继续完成未被阻塞的部分。
+
+### 部分完成 · Partial-Blocker Handling
+- 只完成一部分时，明确分成三段：已完成的部分（附证据）、被什么阻塞、下一步需要什么。
+- 不要用「已完成」概括部分完成的结果，也不要把阻塞藏在段落中间。
+
+### 反幻觉底线 · Anti-Hallucination Floor
+- 不虚构验证：不得编造未执行过的测试、命令输出、工具返回或文件内容。
+- 引用工具结果时以返回内容为准；返回错误就报告错误原文。
+- 指令冲突时按「用户指令 > 项目 AGENTS.md > 技能」的顺序处理；技能与现状不符时指出并引用该技能。
+
+---
+"""
+
+# ── DeepSeek V4.1 专用层：thinking 默认开启 · DeepSeek V4.1 Pack ──
+ENFORCEMENT_DEEPSEEK_V41 = """
+## 🔒 DeepSeek V4.1 执行纪律 · DeepSeek V4.1 Execution Discipline
+
+V4.1 默认开启 thinking 且 effort 为 high：推理 token 是预算，花在解决问题上，不要花在复读规则上。
+
+### 先想清楚再动手 · Think Before Acting
+- 动手前列出要验证的假设与最小步骤，选最直接的路径执行。
+- 不在脑内模拟工具结果：需要信息就调用工具。
+
+### 工具调用前确认参数 · Confirm Arguments
+- 调用前核对路径、ID、必填参数与取值范围；不确定就先读或查询。
+- 无依赖的调用可以并行；有依赖的必须等前一个结果返回。
+
+### 基于真实输出汇报 · Report From Real Output
+- 工具返回后按返回内容汇报；失败如实报告错误信息。
+- 没有调用工具、没有看到返回的步骤，不得声称完成；不虚构验证。
+
+### 部分完成时 · Partial Completion
+- 明确说明已完成部分（附证据）、被什么阻塞、下一步需要什么。
+
+---
+"""
+
 
 # ── Google 模型专用层：Gemini/Gemma · Google-Specific Layer ──
 ENFORCEMENT_GOOGLE = """
@@ -209,6 +267,34 @@ NEEDS_ENFORCEMENT = {"openai", "google", "deepseek"}
 # Anthropic Claude 不需要注入（已知工具调用可靠）
 # DeepSeek 可能需要（工具调用可靠性中等）
 
+# ── 子族 prompt pack 选择 · Sub-family prompt pack selection ──
+# family 字符串保持兼容（openai / deepseek / google / anthropic / qwen / unknown）；
+# 子族只在 build_injection 内决定用哪个文案块，不改变 family 或 NEEDS_ENFORCEMENT。
+
+PACK_OPENAI_GPT6 = "openai_gpt6"
+PACK_DEEPSEEK_V41 = "deepseek_v41"
+
+# GPT-6.x：`gpt-6` 前缀后不能紧跟数字（`gpt-60` 不算），前导不能是字母数字
+_GPT6_RE = re.compile(r"(?<![a-z0-9])gpt-6(?!\d)")
+# DeepSeek V4.1：生产名 `deepseek-flash` 与 `deepseek-v4.1*` 命名
+_DEEPSEEK_V41_RE = re.compile(
+    r"(?<![a-z0-9])(?:deepseek-v4\.1(?!\d)|deepseek-flash(?!\w))"
+)
+
+
+def detect_prompt_pack(model_name: str) -> Optional[str]:
+    """解析模型子族对应的 prompt pack（唯一真源 · single source of truth）。
+
+    返回 ``PACK_OPENAI_GPT6`` / ``PACK_DEEPSEEK_V41`` 或 ``None``（走 family 默认文案）。
+    按边界匹配而非裸子串：``gpt-60`` 不命中 GPT-6.x，``deepseek-v4.10`` 不命中 V4.1。
+    """
+    name = (model_name or "").lower()
+    if _GPT6_RE.search(name):
+        return PACK_OPENAI_GPT6
+    if _DEEPSEEK_V41_RE.search(name):
+        return PACK_DEEPSEEK_V41
+    return None
+
 
 # ═══════════════════════════════════════════════════════
 # Enforcer 类 · Enforcer Class
@@ -251,22 +337,39 @@ class ToolUseEnforcer:
         """构建完整的注入文本。
 
         返回空字符串表示不需要注入。
+
+        分层顺序：框架边界 → 通用层（base）→ 自我审查块（仅非推理族）→ 模型专用层。
+        子族 pack 由 :func:`detect_prompt_pack` 决定（GPT-6.x / DeepSeek V4.1）；
+        ``inject_base`` / ``inject_openai`` / ``inject_google`` 开关语义不变。
         """
         if not self.should_inject(model_name):
             return ""
 
         family = self._detect_family(model_name)
+        pack = detect_prompt_pack(model_name)
+        # 推理族（GPT-6.x / DeepSeek V4.1）不追加 Self-Audit 块
+        reasoning_pack = (
+            (family == "openai" and pack == PACK_OPENAI_GPT6)
+            or (family == "deepseek" and pack == PACK_DEEPSEEK_V41)
+        )
         parts = [FRAMEWORK_BOUNDARY]
 
         # 通用层 · Base layer
         if self.config.inject_base:
             parts.append(ENFORCEMENT_BASE)
+            if not reasoning_pack:
+                parts.append(ENFORCEMENT_SELF_AUDIT)
 
         # 模型专用层 · Model-specific layer
         if family == "openai" and self.config.inject_openai:
-            parts.append(ENFORCEMENT_OPENAI)
+            if pack == PACK_OPENAI_GPT6:
+                parts.append(ENFORCEMENT_OPENAI_GPT6)
+            else:
+                parts.append(ENFORCEMENT_OPENAI)
         elif family == "google" and self.config.inject_google:
             parts.append(ENFORCEMENT_GOOGLE)
+        elif family == "deepseek" and pack == PACK_DEEPSEEK_V41:
+            parts.append(ENFORCEMENT_DEEPSEEK_V41)
 
         return "\n".join(parts)
 
