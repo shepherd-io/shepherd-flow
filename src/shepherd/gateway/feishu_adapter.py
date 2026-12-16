@@ -165,6 +165,18 @@ def _normalize_message(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def normalize_chat_type(raw: Any) -> str:
+    """飞书 ``chat_type`` ⇒ 框架统一词汇（``dm`` / ``group``）· Inbound vocabulary.
+
+    飞书原始载荷把一对一叫 ``p2p``（还有未专门支持的 ``topic_group``），
+    而下层（``sessions.mode``、``session_bindings.chat_type``、CLI / Web / Flute
+    适配器）只认 ``dm`` / ``group``。归一化只做在**入站边界**（本适配器）：
+    ``group`` 保持 ``group``，其余（``p2p`` / ``topic_group`` / 缺失 / 未知）
+    一律 ``dm`` —— 非群聊没有群语义（与 :func:`chat_policy.for_chat` 同口径）。
+    """
+    return "group" if str(raw or "").strip().lower() == "group" else "dm"
+
+
 #: 权限/可见性问题：把话说到"该去开哪个权限"，别只丢一个数字码。
 #: ``230027`` 是**群历史**的实测错误码（``Lack of necessary permissions``）：
 #: 私聊 ``im:message:readonly`` 够用，群聊另需 ``im:message.group_msg``。
@@ -964,7 +976,8 @@ class FeishuAdapter(PlatformAdapter):
 
         message_id = msg.get("message_id", "")
         chat_id = msg.get("chat_id", "")
-        chat_type = msg.get("chat_type", "dm")
+        # 边界归一：飞书原始 ``p2p`` ⇒ ``dm``（下层只认 dm / group，见 normalize_chat_type）
+        chat_type = normalize_chat_type(msg.get("chat_type"))
         # 身份 = uid（union_id 强 claim 解析）；open_id 只做路由（docs/design/unified-uid.md §六）
         identity = feishu_identity.resolve_sender(sender)
         user_id = identity.user_id

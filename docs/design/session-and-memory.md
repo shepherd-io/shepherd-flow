@@ -61,6 +61,7 @@
 - **路由在会话之前**（`gateway/core.py::_run_processing_pipeline`：③ Route → 按 profile 循环建会话）：归属只有路由回答得了。一条入站路由给 N 个智能体 ⇒ **N 段独立会话**（收尾也按段跑：落库 / 封存 / 刻印 / 审查都带**本段**的 `session_id`）；路由没有结果（就绪通知 / 系统消息）⇒ **不建任何会话**
 - `session_bindings` 主键 = `(profile_id, user_id, chat_type)`（迁移 `migrations-runtime/028_binding_chat_type.sql` + 网关自愈换表）；**存量绑定一律作废**（旧行写的时候没有智能体 / 语境维度，回填默认值等于把「串号」固化成「合法的串号」），作废条数记在自愈路径日志里
 - `_bound_session` / `_bind_session` 带 `chat_type`；`bound_session(user, profile_id="")` 仍可只按身份查（网页聊天历史不知道 profile），同一个人有多个语境时取最近更新的一条
+- `chat_type` 词汇统一为 `dm` / `group`：平台原始值在适配器入站边界归一（飞书 `p2p` 及任何非 `group` 值 ⇒ `dm`，`group` 保持），下游 `sessions.mode` 与 `session_bindings.chat_type` 只见到这两个值
 
 **绑定为什么按 `chat_type` 而不是 `chat_id`**：绑定的目的只有一条 —— **跨通道**连续（飞书 ↔ 网页 ↔ 桌面），不是跨**语境**连续。私聊和群聊是不同受众：把群聊上下文粘进一对一私聊是隐私问题，比丢粘性严重得多。`chat_type` 恰好是「跨通道稳定、跨语境不同」的那一维；`chat_id` 不能进主键 —— 同一个人的飞书 DM 与网页会话 `chat_id` 不同，进主键就杀掉跨通道连续性。
 
