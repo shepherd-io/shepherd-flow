@@ -3861,6 +3861,14 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(
             code=errors.CODE_INVALID_ROLE, http_status=400, details=details
         )
+    if code in (
+        errors.CODE_IDENTITY_UNKNOWN,
+        errors.CODE_IDENTITY_AMBIGUOUS,
+        errors.CODE_IDENTITY_DISABLED,
+        errors.CODE_IDENTITY_RESOLUTION_FAILED,
+    ):
+        # #149 · 成员标识解析不了 ⇒ 400 + resolver 的 distinct code（不是 404）
+        return errors.ApiError(code=code, http_status=400, details=details)
     if code == flow_commands.CODE_LAST_OWNER:
         return errors.ApiError(
             code=errors.CODE_LAST_OWNER, http_status=409, details=details

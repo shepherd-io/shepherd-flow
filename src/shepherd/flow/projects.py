@@ -422,12 +422,38 @@ def _fetch_path(path_id: int) -> ProjectPath:
 
 # ── 项目 · Projects ─────────────────────────────────────────────────
 
-def _require_active_account(uid: str) -> None:
+def _resolve_create_member(
+    identifier: str, conn: sqlite3.Connection, *, field: str, error_cls
+) -> str:
+    """建项目时 owner/agent 成员标识 → canonical UID（#149，走 #141 resolver）。
+
+    解析失败 ⇒ 指定错误类型（``owner`` 用 ProjectOwnerUnknown，``agent`` 用
+    ProjectError），不静默写 legacy。
+    """
+    from . import subjects as _subjects
+
+    raw = str(identifier or "").strip()
+    if not raw:
+        return ""
+    try:
+        resolution = _subjects.resolve_member_identity(raw, conn=conn)
+    except Exception as exc:  # noqa: BLE001 - 解析异常不降级
+        raise error_cls(f"{field} 身份解析失败: {raw}") from exc
+    if not resolution.ok:
+        raise error_cls(
+            f"{field} 无法解析成成员身份: {raw}（{resolution.code}）"
+        )
+    return resolution.uid
+
+
+def _require_active_account(
+    uid: str, conn: sqlite3.Connection | None = None
+) -> None:
     """owner 必须在身份账本里且是 active 账号；否则建项目回滚."""
     from .subjects import resolve_account
 
     try:
-        account = resolve_account(uid)
+        account = resolve_account(uid, conn=conn)
     except Exception as exc:  # noqa: BLE001 - 账本读不动按 fail closed
         raise ProjectOwnerUnknown(f"owner 身份账本不可读: {uid}") from exc
     if account is None or not account.status_known or not account.active:
@@ -495,9 +521,7 @@ def create_project(
         raise ProjectOwnerUnknown(
             "CLI 建项目必须显式给 --owner <uid>；cli:<OS user> 不是可认证主体"
         )
-    if owner:
-        _require_active_account(owner)
-    elif creator.startswith("cli:"):
+    if not owner and creator.startswith("cli:"):
         raise ProjectOwnerUnknown(
             "CLI 建项目不能把 cli:<OS user> 当 owner；请给 --owner <uid>"
         )
@@ -505,6 +529,21 @@ def create_project(
     pid = _ID_PREFIX + uuid.uuid4().hex[:8]
     conn = _connect()
     try:
+        # #149：owner / 代建 AI 都是 project_members 的 subject ⇒ 写入前归一到
+        # canonical UID（profile ID / human:<external_id> 绑定 / 别名 / uid）。
+        if owner:
+            owner = _resolve_create_member(
+                owner, conn, field="owner_uid", error_cls=ProjectOwnerUnknown
+            )
+            _require_active_account(owner, conn=conn)
+        agent = _resolve_create_member(
+            agent, conn, field="agent_uid", error_cls=ProjectError
+        )
+        if not owner and creator:
+            # created_by 回落 owner：同一条解析路（历史 legacy human: 无绑定保留原形）
+            owner = _resolve_create_member(
+                creator, conn, field="created_by", error_cls=ProjectOwnerUnknown
+            )
         conn.execute(
             "INSERT INTO projects"
             " (id, name, description, created_by, project_key, operating_mode, workspace_mode)"
@@ -519,7 +558,7 @@ def create_project(
                 workspace,
             ),
         )
-        effective_owner = owner or creator
+        effective_owner = owner
         if effective_owner:
             # 同一事务：项目与首个 owner 一起成立（此后再加人必须走 grant）
             from . import authz as _authz

@@ -288,6 +288,74 @@ def _canonical_member_uid(value: str, conn: sqlite3.Connection | None) -> str:
         return ""
 
 
+def _canonical_or_raw(value: str, conn: sqlite3.Connection | None) -> str:
+    """比对用的 canonical（解析不了就退回原串，仅供 actor 比较，不写库）。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return _canonical_member_uid(text, conn) or text
+
+
+def _resolve_member_subject(
+    value: str, conn: sqlite3.Connection | None, *, field: str = "subject_uid"
+) -> str:
+    """成员写路径唯一解析入口（#149）：标识 → canonical UID。
+
+    走 :func:`shepherd.flow.subjects.resolve_identity`（不另起解析器）：
+    profile ID / ``human:<external_id>`` / legacy 别名 / uid 都归一到 canonical UID；
+    未知 / 歧义 / 停用 / 解析失败分别抛 :class:`AuthzError` 的稳定解析码，
+    绝不当成「查无成员」或静默写 legacy。
+    """
+    from . import subjects as _subjects
+
+    raw = str(value or "").strip()
+    if not raw:
+        raise AuthzError(CODE_INVALID_ARGUMENT, f"{field} 必填")
+    try:
+        resolution = _subjects.resolve_member_identity(raw, conn=conn)
+    except Exception as exc:  # noqa: BLE001 - 解析异常单独成码，不降级
+        raise AuthzError(
+            _subjects.CODE_IDENTITY_RESOLUTION_FAILED, str(exc)
+        ) from exc
+    if not resolution.ok:
+        raise AuthzError(
+            resolution.code, resolution.detail or f"无法解析成员身份：{raw}"
+        )
+    return resolution.uid
+
+
+def _active_member_rows_for(
+    conn: sqlite3.Connection | None, project_id: str, target_uid: str
+) -> list[sqlite3.Row]:
+    """本项目 active 成员行里 canonical UID ≡ ``target_uid`` 的行（exact 优先）。
+
+    第 0 列 ``id``、第 1 列 ``uid``（行上存储的原串）、第 2 列 ``role``、
+    第 3 列 ``granted_by``、第 4 列 ``granted_at_ms``。
+    """
+    if conn is None or not target_uid:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT id, uid, role, granted_by, granted_at_ms FROM project_members"
+            " WHERE project_id = ? AND revoked_at_ms IS NULL"
+            " ORDER BY granted_at_ms DESC, id DESC",
+            (str(project_id),),
+        ).fetchall()
+    except Exception:  # noqa: BLE001 - 脏表按无成员（fail closed）
+        return []
+    exact: list[sqlite3.Row] = []
+    legacy: list[sqlite3.Row] = []
+    for row in rows:
+        row_uid = str(row[1] or "").strip()
+        if not row_uid:
+            continue
+        if row_uid == target_uid:
+            exact.append(row)
+        elif _canonical_member_uid(row_uid, conn) == target_uid:
+            legacy.append(row)
+    return exact + legacy
+
+
 def _active_role_resolved(
     conn: sqlite3.Connection | None, project_id: str, uid: str
 ) -> tuple[str | None, bool]:
@@ -666,14 +734,20 @@ def _require_params(project_id: str, subject_uid: str, role: str, actor: str) ->
 def _guarded_upsert_membership(
     conn: sqlite3.Connection, project_id: str, subject_uid: str, role: str, granted_by: str
 ) -> None:
-    """有效成员记录存在则改角色，否则插新行（撤权的旧行保留，作为历史）。"""
-    row = _query_one(
-        conn,
-        "SELECT id, granted_at_ms FROM project_members "
-        "WHERE project_id = ? AND uid = ? AND revoked_at_ms IS NULL "
-        "ORDER BY granted_at_ms DESC LIMIT 1",
-        (project_id, subject_uid),
+    """有效成员记录存在则改角色，否则插新行（撤权的旧行保留，作为历史）。
+
+    #149：``subject_uid`` 已由调用方归一到 canonical UID。命中 legacy active 行
+    （行上存的是旧标识、canonical 归一到同一 uid）时**原地 canonical 化**：
+    保留 member id（不另插一条 canonical 行、也不留下 active legacy 行）；
+    若 canonical 行已存在，则更新它并把 legacy 副本撤销（合并，避免重复 active 行）。
+    """
+    rows = _active_member_rows_for(conn, str(project_id), str(subject_uid))
+    exact = next(
+        (r for r in rows if str(r[1] or "").strip() == str(subject_uid)), None
     )
+    legacy = [
+        r for r in rows if str(r[1] or "").strip() != str(subject_uid)
+    ]
     # 版本单调：``granted_at_ms`` 是对外成员投影的 ``revision``（条件写入 /
     # If-Match 的比对值）。同毫秒内连续两次变更若共用同一个时间戳，客户端拿
     # 上一次的 revision 就会误判为「没过期」。因此新值至少比历史最大值大 1。
@@ -681,22 +755,49 @@ def _guarded_upsert_membership(
         conn,
         "SELECT MAX(granted_at_ms) FROM project_members "
         "WHERE project_id = ? AND uid = ?",
-        (project_id, subject_uid),
+        (str(project_id), str(subject_uid)),
     )
     prev_max = int(hist[0]) if hist is not None and hist[0] is not None else 0
-    if row is not None:
-        prev_max = max(prev_max, int(row[1] or 0))
+    for item in rows:
+        prev_max = max(prev_max, int(item[4] or 0))
     ts = max(guard.now_ms(), prev_max + 1)
-    if row is not None:
+    if exact is not None:
         conn.execute(
             "UPDATE project_members SET role = ?, granted_by = ?, granted_at_ms = ? WHERE id = ?",
-            (role, granted_by, ts, row[0]),
+            (role, granted_by, ts, int(exact[0])),
         )
+        for item in legacy:
+            conn.execute(
+                "UPDATE project_members SET revoked_at_ms = ?, revoked_by = ? WHERE id = ?",
+                (ts, granted_by, int(item[0])),
+            )
+        return
+    if legacy:
+        # 多条 legacy 副本归一后指向同一个人：保留角色最高（并列取最近授予）的一条原地升级
+        keep = max(
+            legacy,
+            key=lambda r: (
+                ROLE_ORDER.get(str(r[2] or "").strip().lower(), 0),
+                int(r[4] or 0),
+            ),
+        )
+        conn.execute(
+            "UPDATE project_members SET uid = ?, role = ?, granted_by = ?, "
+            "granted_at_ms = ? WHERE id = ?",
+            (str(subject_uid), role, granted_by, ts, int(keep[0])),
+        )
+        for item in legacy:
+            if int(item[0]) == int(keep[0]):
+                continue
+            conn.execute(
+                "UPDATE project_members SET revoked_at_ms = ?, revoked_by = ? WHERE id = ?",
+                (ts, granted_by, int(item[0])),
+            )
         return
     conn.execute(
         "INSERT INTO project_members (project_id, uid, role, granted_by, granted_at_ms, "
         "revoked_at_ms, revoked_by) VALUES (?, ?, ?, ?, ?, NULL, '')",
-        (project_id, subject_uid, role, granted_by, ts),
+        (str(project_id), str(subject_uid), role, granted_by, ts),
     )
 
 
@@ -745,29 +846,34 @@ def revoke_member(
     try:
         if conn is None or not guard.has_table(conn, "project_members"):
             raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
-        row = conn.execute(
-            "SELECT id, role FROM project_members WHERE project_id = ? AND uid = ?"
-            " AND revoked_at_ms IS NULL ORDER BY granted_at_ms DESC LIMIT 1",
-            (str(project_id), str(subject_uid)),
-        ).fetchone()
+        target = _resolve_member_subject(subject_uid, conn)
+        rows = _active_member_rows_for(conn, str(project_id), target)
+        row = rows[0] if rows else None
         if row is None:
             return False
-        if str(row[1]) == "owner":
-            others = conn.execute(
-                "SELECT COUNT(*) FROM project_members WHERE project_id = ? AND role = 'owner'"
-                " AND revoked_at_ms IS NULL AND uid != ?",
-                (str(project_id), str(subject_uid)),
-            ).fetchone()[0]
-            if int(others) == 0:
+        old_role = str(row[2] or "")
+        if old_role == "owner":
+            # 同一 canonical 目标的 legacy 副本不算「另一个人」——按 canonical 排除
+            other_owners = conn.execute(
+                "SELECT id, uid FROM project_members WHERE project_id = ?"
+                " AND role = 'owner' AND revoked_at_ms IS NULL",
+                (str(project_id),),
+            ).fetchall()
+            others = [
+                r
+                for r in other_owners
+                if int(r[0]) != int(row[0])
+                and _canonical_member_uid(str(r[1] or ""), conn) != target
+            ]
+            if not others:
                 raise AuthzError(CODE_LAST_OWNER, "不能撤销最后一个 owner（项目会失去授权能力）")
-        old_role = str(row[1])
         conn.execute(
             "UPDATE project_members SET revoked_at_ms = ?, revoked_by = ? WHERE id = ?",
             (guard.now_ms(), str(revoked_by), int(row[0])),
         )
         revoked_payload: dict[str, Any] = {
-            "subject_uid": str(subject_uid),
-            "uid": str(subject_uid),
+            "subject_uid": str(target),
+            "uid": str(target),
             "role": old_role,
             "revoked_by": str(revoked_by),
         }
@@ -826,12 +932,21 @@ def bootstrap_members(
                 CODE_ALREADY_INITIALIZED,
                 "项目已有成员，不能再走初始化；请用 grant",
             )
-        ts = guard.now_ms()
-        seen: set[str] = set()
-        for uid, role in rows:
-            if uid in seen:
+        # #149：成员标识先归一到 canonical UID（owner / 代建 AI 同一条路）。
+        # 归一后撞到同一个人的，合并成一行（保留较高角色），不留重复 active 行。
+        merged: dict[str, str] = {}
+        order: list[str] = []
+        for raw_uid, role in rows:
+            canonical = _resolve_member_subject(raw_uid, conn)
+            if canonical not in merged:
+                merged[canonical] = role
+                order.append(canonical)
                 continue
-            seen.add(uid)
+            if ROLE_ORDER[role] > ROLE_ORDER[merged[canonical]]:
+                merged[canonical] = role
+        ts = guard.now_ms()
+        for uid in order:
+            role = merged[uid]
             conn.execute(
                 "INSERT INTO project_members (project_id, uid, role, granted_by, granted_at_ms,"
                 " revoked_at_ms, revoked_by) VALUES (?, ?, ?, ?, ?, NULL, '')",
@@ -903,10 +1018,13 @@ def grant(
     try:
         if conn is None or not guard.has_table(conn, "project_members"):
             raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
-        if str(subject_uid) == str(granted_by):
+        target = _resolve_member_subject(subject_uid, conn)
+        actor = str(granted_by)
+        actor_canonical = _canonical_or_raw(actor, conn)
+        if target == actor_canonical:
             raise AuthzError(CODE_SELF_ESCALATION, "不可自我提权")
 
-        granter_role, _ = _active_role(conn, str(project_id), str(granted_by))
+        granter_role, _ = _active_role_resolved(conn, str(project_id), actor)
         if granter_role is None:
             raise AuthzError(CODE_FORBIDDEN_PROJECT, "授予者不是该项目成员")
         if ROLE_ORDER[granter_role] < ROLE_ORDER[target_role]:
@@ -914,20 +1032,20 @@ def grant(
                 CODE_FORBIDDEN_ROLE,
                 f"授予角色 {target_role} 高于自己的角色 {granter_role}",
             )
-        if is_sub_agent(str(granted_by), str(subject_uid), conn=conn):
+        if is_sub_agent(actor_canonical, target, conn=conn):
             raise AuthzError(CODE_GRANT_TO_SUB_AGENT, "不可授给自己的子 agent")
 
-        old_role, _ = _active_role(conn, str(project_id), str(subject_uid))
+        old_role, _ = _active_role_resolved(conn, str(project_id), target)
         _guarded_upsert_membership(
-            conn, str(project_id), str(subject_uid), target_role, str(granted_by)
+            conn, str(project_id), target, target_role, actor
         )
         _emit_membership_change(
             conn,
             str(project_id),
-            str(subject_uid),
+            target,
             old_role,
             target_role,
-            actor=str(granted_by),
+            actor=actor,
             extra=event_extra,
         )
         if owned:
@@ -957,10 +1075,14 @@ def propose_grant(
     try:
         if conn is None or not guard.has_table(conn, "pending_grants"):
             raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "pending_grants 表不存在")
-        if str(subject_uid) == str(proposed_by):
+        target = _resolve_member_subject(subject_uid, conn)
+        proposer_canonical = _canonical_or_raw(str(proposed_by), conn)
+        if target == proposer_canonical:
             raise AuthzError(CODE_SELF_ESCALATION, "不可自我提权")
 
-        proposer_role, present = _active_role(conn, str(project_id), str(proposed_by))
+        proposer_role, present = _active_role_resolved(
+            conn, str(project_id), str(proposed_by)
+        )
         if not present:
             raise AuthzError(CODE_AUTHZ_UNAVAILABLE, "project_members 表不存在")
         if proposer_role is None:
@@ -973,7 +1095,7 @@ def propose_grant(
                 CODE_FORBIDDEN_ROLE,
                 f"提议角色 {target_role} 高于自己的角色 {proposer_role}",
             )
-        if is_sub_agent(str(proposed_by), str(subject_uid), conn=conn):
+        if is_sub_agent(proposer_canonical, target, conn=conn):
             raise AuthzError(CODE_GRANT_TO_SUB_AGENT, "不可提议授予自己的子 agent")
 
         grant_id = uuid.uuid4().hex
@@ -984,7 +1106,7 @@ def propose_grant(
             (
                 grant_id,
                 str(project_id),
-                str(subject_uid),
+                target,
                 target_role,
                 str(proposed_by),
                 str(reason or ""),
@@ -998,8 +1120,8 @@ def propose_grant(
             actor=str(proposed_by),
             payload={
                 "grant_id": grant_id,
-                "subject_uid": str(subject_uid),
-                "uid": str(subject_uid),
+                "subject_uid": target,
+                "uid": target,
                 "role": target_role,
                 "proposed_by": str(proposed_by),
                 "reason": str(reason or ""),
@@ -1052,18 +1174,21 @@ def approve_grant(
         )
         if state != "pending":
             raise AuthzError(CODE_GRANT_CLOSED, f"state={state}")
-        if str(approved_by) == proposed_by:
+        approver_canonical = _canonical_or_raw(str(approved_by), conn)
+        proposer_canonical = _canonical_or_raw(proposed_by, conn)
+        if str(approved_by) == proposed_by or approver_canonical == proposer_canonical:
             raise AuthzError(CODE_SELF_APPROVAL, "提议者不得自批")
 
-        old_role, _ = _active_role(conn, project_id, subject_uid)
+        target = _resolve_member_subject(subject_uid, conn)
+        old_role, _ = _active_role_resolved(conn, project_id, target)
         if target_role == "owner":
-            if not _is_human(conn, str(approved_by)):
+            if not _is_human(conn, approver_canonical):
                 raise AuthzError(
                     CODE_PENDING_HUMAN_APPROVAL,
                     "owner 授予必须由人类账号批准（身份不可知时 fail closed）",
                 )
             _guarded_upsert_membership(
-                conn, project_id, subject_uid, target_role, str(approved_by)
+                conn, project_id, target, target_role, str(approved_by)
             )
             # owner 分支不走 grant()：这里补成员变更事件（带 grant_id），
             # 只订阅 member.granted / member.role_changed 的消费者不会漏掉 owner 批准。
@@ -1077,7 +1202,7 @@ def approve_grant(
             _emit_membership_change(
                 conn,
                 project_id,
-                subject_uid,
+                target,
                 old_role,
                 target_role,
                 actor=str(approved_by),
@@ -1094,7 +1219,7 @@ def approve_grant(
                 grant_extra.update(event_extra)
             grant(
                 project_id,
-                subject_uid,
+                target,
                 target_role,
                 granted_by=str(approved_by),
                 conn=conn,
@@ -1113,8 +1238,8 @@ def approve_grant(
             actor=str(approved_by),
             payload={
                 "grant_id": str(grant_id),
-                "subject_uid": str(subject_uid),
-                "uid": str(subject_uid),
+                "subject_uid": target,
+                "uid": target,
                 "role": target_role,
                 "from_role": str(old_role or ""),
                 "to_role": target_role,
@@ -1235,7 +1360,7 @@ def repair_owner(
                 f"{stale} 是正常可认证 owner，不得被 repair 覆盖",
             )
 
-        old_target_role, _ = _active_role(conn, str(project_id), new)
+        old_target_role, _ = _active_role_resolved(conn, str(project_id), new)
         now = guard.now_ms()
         conn.execute(
             "UPDATE project_members SET revoked_at_ms = ?, revoked_by = ? WHERE id = ?",

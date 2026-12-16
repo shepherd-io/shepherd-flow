@@ -2647,6 +2647,10 @@ components:
             - self_escalation
             - grant_to_sub_agent
             - pending_human_approval
+            # #149 成员写路径身份标识解析（400 一档，不伪装成 member_not_found）
+            - identity_unknown
+            - identity_ambiguous
+            - identity_resolution_failed
             - forbidden
             - rate_limited
             - internal_error

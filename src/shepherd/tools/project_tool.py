@@ -368,7 +368,61 @@ def _create_now(
     （``knowledge.missing_notice``），已建好时是 ``None``。**只提示，不创建** ——
     本函数不建目录、不 ``git init``、不动 ``project_kb``。
     """
-    approved_by = f"{HUMAN_PREFIX}{req.decided_by}" if req.decided_by else f"{HUMAN_PREFIX}unknown"
+    raw_approved_by = (
+        f"{HUMAN_PREFIX}{req.decided_by}" if req.decided_by else f"{HUMAN_PREFIX}unknown"
+    )
+
+    def _fail_create(message: str, code: str = "") -> str:
+        payload_fail: dict[str, Any] = {
+            "status": "create_failed",
+            "error": "create_failed",
+            "name": name,
+            "project_key": project_key,
+            "workspace_mode": workspace_mode,
+            "approval_id": req.id,
+            "message": message,
+        }
+        if code:
+            payload_fail["code"] = code
+        return _dumps(payload_fail)
+
+    # #149：成员写边界统一解析（走 #141 resolver）—— 授权人 human:<id> 与调用方
+    # profile id 都先归一到 canonical UID 再落库；解析失败显式 create_failed，不静默写 legacy。
+    from ..flow import subjects as _subjects
+
+    try:
+        approved_res = _subjects.resolve_member_identity(raw_approved_by)
+    except Exception as exc:  # noqa: BLE001 - resolver 异常单独成码
+        return _fail_create(
+            f"授权人身份解析异常 · approver resolution failed: {exc}",
+            _subjects.CODE_IDENTITY_RESOLUTION_FAILED,
+        )
+    if not approved_res.ok:
+        return _fail_create(
+            f"授权人身份无法解析 · approver identity unresolvable: "
+            f"{raw_approved_by} ({approved_res.code}) {approved_res.detail}".strip(),
+            approved_res.code,
+        )
+    approved_by = approved_res.uid
+
+    caller = _caller()
+    agent_uid = ""
+    if caller:
+        try:
+            caller_res = _subjects.resolve_member_identity(caller)
+        except Exception as exc:  # noqa: BLE001
+            return _fail_create(
+                f"调用方身份解析异常 · caller resolution failed: {exc}",
+                _subjects.CODE_IDENTITY_RESOLUTION_FAILED,
+            )
+        if not caller_res.ok:
+            return _fail_create(
+                f"调用方身份无法解析 · caller identity unresolvable: "
+                f"{caller} ({caller_res.code}) {caller_res.detail}".strip(),
+                caller_res.code,
+            )
+        agent_uid = caller_res.uid
+
     try:
         project = project_store.create_project(
             name=name,
@@ -377,7 +431,7 @@ def _create_now(
             project_key=project_key,
             workspace_mode=workspace_mode,
             # 项目一出生就「一个人 + 一个 AI」：人是 owner（批准者），AI 是 maintainer
-            agent_uid=_caller(),
+            agent_uid=agent_uid,
         )
     except Exception as exc:  # noqa: BLE001 - 冲突 / 库错都要可见，不吞
         return _dumps({

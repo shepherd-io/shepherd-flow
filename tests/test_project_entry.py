@@ -93,6 +93,8 @@ def cli_identity_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", path)
     with IdentityStore(path) as store:
         store.create_identity("human", uid="0000000000000001", handle="cli-test")
+        # #149：工具 _create_now 的授权人 human:<open_id> 写边界归一到 canonical UID
+        store.bind("feishu", "open_id", "ou_user", "0000000000000001")
 
 
 def _project_rows() -> list:
@@ -233,8 +235,8 @@ class TestAuthorizedCreation:
         assert result["status"] == "created"
         assert result["name"] == "shepherd"
         assert result["project_key"] == "SHPR"
-        assert result["created_by"] == "human:ou_user"      # ← 授权人
-        assert result["approved_by"] == "human:ou_user"
+        assert result["created_by"] == "0000000000000001"      # ← 授权人
+        assert result["approved_by"] == "0000000000000001"
         assert result["primary"] == str(primary)   # 第一条 = primary
         assert [p["role"] for p in result["paths"]] == ["primary", "secondary"]
 
@@ -253,7 +255,7 @@ class TestAuthorizedCreation:
         assert stored.context_dict()["project_key"] == "SHPR"
 
         # 落库侧：projects.created_by 就是授权人（审计「谁授权的」）
-        assert _project_rows() == [(result["id"], "shepherd", "human:ou_user")]
+        assert _project_rows() == [(result["id"], "shepherd", "0000000000000001")]
         assert _path_roles("shepherd") == [
             (str(primary), "primary"),
             (str(secondary), "secondary"),
@@ -387,7 +389,7 @@ class TestReadOnlyList:
         project = result["projects"][0]
         assert project["primary"] == "/tmp/l1"
         assert [p["role"] for p in project["paths"]] == ["primary", "secondary"]
-        assert project["created_by"] == "human:ou_user"
+        assert project["created_by"] == "0000000000000001"
 
 
 # ══ 接线 · Wiring ════════════════════════════════════════════════════
@@ -663,7 +665,7 @@ class TestKnowledgeNotice:
         project = P.create_project(
             name="kb-ready",
             description="",
-            created_by="human:ou_user",
+            created_by="0000000000000001",
             project_key="KBR",
             workspace_mode="none",
         )

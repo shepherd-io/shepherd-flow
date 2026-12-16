@@ -292,3 +292,23 @@ MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只
 - **API 与 MCP**：两条入口共用同一套主体核验与项目角色判定；成员变更没有新增 MCP
   工具，MCP 客户端沿用既有的项目角色判定（被撤销成员后的下一次调用同样被拒）。
   集成方通过上述 HTTP 接口完成成员管理，再通过既有 API/MCP 调用工作项接口。
+
+## 成员写路径 canonical UID（#149）
+
+- 写边界（`authz.grant` / `propose_grant` / `approve_grant` / `bootstrap_members` /
+  `revoke_member`、`put_project_member` / `delete_project_member`、`create_project`
+  的 owner/agent、`project_tool._create_now` 的授权人与调用方）统一走
+  `flow.subjects.resolve_member_identity`（`resolve_identity` + 写边界拒绝
+  未绑定 `human:<external_id>`，不另起解析器）；profile ID / 绑定后的
+  `human:<external_id>` / 别名 / uid 落库均为 canonical UID。
+- 解析失败按 resolver 的 distinct code 返回（`identity_unknown` /
+  `identity_ambiguous` / `identity_disabled` / `identity_resolution_failed`），
+  API 400 一档，不伪装成 `member_not_found`，失败时不落库。
+- 存量行兼容：管理 / 撤销 / 改角色可通过 canonical 目标命中 legacy active 行；
+  `grant` / `put_project_member` 命中 legacy 行时原地 canonical 化（保留 member id /
+  `granted_at_ms` / 角色）；已有 canonical active 行时按合并语义撤销 legacy 副本，
+  不产生重复 active 行。`repair_owner` 的 `stale_owner_uid` 仍按原串定位不可认证行。
+- `identity_migration.migrate_member_aliases` 读取 active `account_bindings`：
+  `human:<external_id>` 按绑定解析（多个 → ambiguous、零个 → unresolved 跳过），
+  其余仍按 `identity_legacy_aliases`；rename / merge（保留高角色）/ 事件 / dry-run /
+  幂等语义不变。
