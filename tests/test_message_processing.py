@@ -259,6 +259,41 @@ class TestContextBuilder:
         assert tokens > 0
         assert tokens >= 100
 
+    @pytest.mark.asyncio
+    async def test_reasoning_policy_disabled_skips_compressor_and_rewrite(self, backend):
+        """policy.enabled=False ⇒ 不调用 compressor、不改写 history（reasoning replay 保护）。"""
+        from src.shepherd.context.window import compression_policy
+
+        policy = compression_policy(
+            {"model": {"default": "deepseek-flash"}},
+            declared_paths=None,
+        )
+        assert policy.enabled is False
+
+        async def _fake_llm(*_a, **_kw):  # pragma: no cover - 不应被调用
+            raise AssertionError("compressor invoked while policy disabled")
+
+        builder = ContextBuilder(backend, llm_callable=_fake_llm, compression=policy)
+        calls = []
+
+        class _ProbeCompressor:
+            async def compress_with_relevance(self, messages, latest_message=""):
+                calls.append(messages)
+                raise AssertionError("compressor called")
+
+        builder._compressor = _ProbeCompressor()
+        history = [
+            {"role": "user", "content": "x" * 4000},
+            {"role": "assistant", "content": "y" * 4000},
+        ] * 80
+        ctx = await builder.build(
+            soul_md="soul",
+            history=history,
+            agent_profile="test",
+        )
+        assert calls == []
+        assert len(ctx.messages) == len(history)
+
 
 # ═══════════════════════════════════════════════
 # MemoryGate

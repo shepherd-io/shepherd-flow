@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..providers.model_catalog import catalog_window, family_window
+from ..providers.provider_dialect import requires_reasoning_history_preserved
 
 # ── 常量 · Constants ─────────────────────────────────────────
 
@@ -73,6 +74,12 @@ COMPRESSION_TUNING_KEYS: tuple[str, ...] = (
 
 #: 已弃用的旧键 · The deprecated alias for the compression threshold.
 DEPRECATED_THRESHOLD_KEY = "model.compress_threshold"
+
+#: ``context.compression.enabled`` 的点分键（显式声明判据）· The enabled key path.
+COMPRESSION_ENABLED_KEY = "context.compression.enabled"
+
+#: 压缩因「reasoning replay 保护」被跳过的原因码 · Disabled reason code.
+DISABLED_REASON_REASONING_REPLAY = "reasoning_replay"
 
 
 # ── 小工具 · Helpers ─────────────────────────────────────────
@@ -131,10 +138,14 @@ def _budget_tokens(context_length: int, max_tokens: int, ratio: float) -> int:
 #: 一次性告警的去重集合（``(model, provider)``）· One-shot warning de-dupe.
 _WARNED: set[tuple[str, str]] = set()
 
+#: 「reasoning replay 保护 ⇒ 压缩关闭」的一次性日志去重（按模型名）· One-shot log de-dupe.
+_REASONING_SKIP_LOGGED: set[str] = set()
+
 
 def reset_window_warnings() -> None:
     """清空「一次性告警」的去重状态（测试与长驻进程重载用）· Reset warning de-dupe."""
     _WARNED.clear()
+    _REASONING_SKIP_LOGGED.clear()
 
 
 @dataclass(frozen=True)
@@ -311,6 +322,10 @@ class CompressionPolicy:
         window: 窗口解析结论（来源 / 是否核验）。
         conservative: ``enabled: false`` 但声明了调参键 ⇒ 运行时**保守地保持开**，
             ``validate`` 报 ``COMPRESSION_CONFLICT`` 等人拍（改了不生效比改了生效更安全）。
+        reasoning_history_preserved: 当前策略为了保护 reasoning replay（reasoning 项 /
+            prefix cache）而**保持压缩关闭**。
+        disabled_reason: 关闭原因码（目前仅 ``reasoning_replay``；用户显式关闭 / 未关 ⇒
+            ``None``）。
     """
 
     enabled: bool
@@ -323,6 +338,8 @@ class CompressionPolicy:
     context_length: int
     window: WindowResolution
     conservative: bool = False
+    reasoning_history_preserved: bool = False
+    disabled_reason: str | None = None
 
     @property
     def declared_threshold(self) -> float:
@@ -334,6 +351,11 @@ class CompressionPolicy:
         state = "开" if self.enabled else "关"
         if self.conservative:
             state += "（enabled:false 与调参键并存 ⇒ 保守保持开，等人工裁定）"
+        elif self.disabled_reason == DISABLED_REASON_REASONING_REPLAY:
+            state += (
+                "（reasoning replay 模型默认跳过历史重写，保护 reasoning 项 / "
+                "prefix cache；显式 context.compression.enabled: true 可启用）"
+            )
         return (
             f"压缩 {state} · 阈值 声明 {self.threshold:.2f} / 生效 "
             f"{self.effective_threshold:.2f} · 触发点 {self.threshold_tokens:,} tokens"
@@ -351,6 +373,8 @@ class CompressionPolicy:
             "max_tokens": self.max_tokens,
             "context_length": self.context_length,
             "conservative": self.conservative,
+            "reasoning_history_preserved": self.reasoning_history_preserved,
+            "disabled_reason": self.disabled_reason,
         }
 
 
@@ -416,6 +440,44 @@ def compression_policy(
     conservative = (not enabled_raw) and bool(tuning_declared)
     enabled = True if conservative else enabled_raw
 
+    # ── reasoning replay 保护（#151e）────────────────────────────────
+    # 需要回放 reasoning 项的模型族（DeepSeek V4.1 / GPT-6.x）默认**不做破坏性
+    # 历史重写**：摘掉中段会丢 reasoning 项并打破 prefix cache（issue §5）。
+    # 判据：``context.compression.enabled`` 是否被**显式声明**（配置里真写了）。
+    # - 未声明（含 ``declared_paths=None`` ⇒ 按未显式处理）⇒ 强制关闭；
+    # - 显式 ``true`` ⇒ 尊重用户 opt-in，保持开；
+    # - 显式 ``false`` ⇒ 自然也是关（用户自己关的，原因不算 reasoning_replay）；
+    # - 其它模型族 ⇒ 完全沿用上面的现有逻辑。
+    model_raw = config.get("model")
+    model_name = (
+        model_raw.strip()
+        if isinstance(model_raw, str)
+        else str(model_block.get("default") or "").strip()
+    )
+    reasoning_family = requires_reasoning_history_preserved(model_name)
+    enabled_declared = COMPRESSION_ENABLED_KEY in declared
+    disabled_reason: str | None = None
+    if reasoning_family and not enabled_declared:
+        # 未显式声明 ⇒ 强制关闭（连带压掉「保守保持开」，否则等于偷偷重写历史）。
+        enabled = False
+        conservative = False
+        disabled_reason = DISABLED_REASON_REASONING_REPLAY
+        if model_name not in _REASONING_SKIP_LOGGED:
+            _REASONING_SKIP_LOGGED.add(model_name)
+            import logging
+
+            logging.getLogger("shepherd.context.window").info(
+                "模型 %s 需要 reasoning replay ⇒ 默认跳过破坏性历史压缩"
+                "（保护 reasoning 项 / prefix cache）；要启用请显式设置 "
+                "context.compression.enabled: true",
+                model_name or "(未声明)",
+            )
+    elif reasoning_family and enabled_declared and enabled_raw is False:
+        # 用户显式写 false：即使并存调参键也保持关（保护 reasoning replay 优先）。
+        enabled = False
+        conservative = False
+    reasoning_history_preserved = reasoning_family and not enabled
+
     effective = effective_threshold(threshold, resolved.context_length)
     return CompressionPolicy(
         enabled=enabled,
@@ -428,6 +490,8 @@ def compression_policy(
         context_length=resolved.context_length,
         window=resolved,
         conservative=conservative,
+        reasoning_history_preserved=reasoning_history_preserved,
+        disabled_reason=disabled_reason,
     )
 
 
@@ -450,8 +514,10 @@ def declared_config_paths(origins: Mapping[str, Any] | None) -> set[str]:
 
 
 __all__ = [
+    "COMPRESSION_ENABLED_KEY",
     "COMPRESSION_TUNING_KEYS",
     "DEPRECATED_THRESHOLD_KEY",
+    "DISABLED_REASON_REASONING_REPLAY",
     "LARGE_WINDOW",
     "SMALL_WINDOW_THRESHOLD",
     "SOURCE_CATALOG",

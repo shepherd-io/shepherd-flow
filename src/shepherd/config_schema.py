@@ -519,8 +519,10 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "bool", writable_by="agent",
         note=(
             "context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；"
-            "false ⇒ 完全不压缩（不是换阈值）；与 threshold/target_ratio/protect_last_n "
-            "并存 ⇒ COMPRESSION_CONFLICT，运行时保守保持开"
+            "false ⇒ 完全不压缩（不是换阈值）；reasoning-replay 模型族（DeepSeek V4.1 / "
+            "GPT-6.x）未显式声明时默认关闭（保护 reasoning 项 / prefix cache），显式 true "
+            "才启用；与 threshold/target_ratio/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，"
+            "运行时保守保持开（reasoning-replay 模型族显式 false 除外）"
         ),
     ),
     "context.compression.threshold": _S(
