@@ -25,6 +25,7 @@ from shepherd.api import errors
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz
 from shepherd.flow import events as event_store
+from shepherd.flow import grant_policy
 from shepherd.flow import gate_results as gate_store
 from shepherd.flow import idempotency
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
@@ -585,11 +586,13 @@ def list_projects(
 # ── /v1/projects/{id}/members ───────────────────────────────────────────
 
 
-def _member_view(row: sqlite3.Row, project_id: str) -> dict[str, Any]:
-    """成员行 → 契约 ``ProjectMember`` 投影（与写命令返回同一形状）。"""
+def _member_view(
+    row: sqlite3.Row, project_id: str, *, conn: sqlite3.Connection | None = None
+) -> dict[str, Any]:
+    """成员行 → 契约 ``ProjectMember`` 投影（与写命令返回同一形状；#147 含 scope 提示）。"""
     role = str(row["role"] or "")
     revision = _int(row["granted_at_ms"])
-    return {
+    payload: dict[str, Any] = {
         "project_id": str(project_id),
         "uid": str(row["uid"] or ""),
         "role": role,
@@ -599,6 +602,10 @@ def _member_view(row: sqlite3.Row, project_id: str) -> dict[str, Any]:
         "granted_at_ms": revision,
         "permitted_actions": authz.permitted_actions_for_role(role),
     }
+    payload.update(
+        grant_policy.role_scope_hint(str(row["uid"] or ""), role, conn=conn).to_projection()
+    )
+    return payload
 
 
 def list_members(
@@ -630,7 +637,7 @@ def list_members(
     return _paginate(
         rows,
         limit=page_size,
-        item_fn=lambda row: _member_view(row, project_id),
+        item_fn=lambda row: _member_view(row, project_id, conn=conn),
         key_fn=lambda row: (row["granted_at_ms"], row["id"]),
         scope=scope,
         secret=secret,
@@ -651,7 +658,7 @@ def get_member(
     ).fetchone()
     if row is None:
         return None
-    return _member_view(row, project_id)
+    return _member_view(row, project_id, conn=conn)
 
 
 def member_events(

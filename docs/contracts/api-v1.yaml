@@ -2668,6 +2668,9 @@ components:
         - status
         - revision
         - permitted_actions
+        - required_scopes
+        - missing_scopes
+        - permission_hint
       properties:
         project_id: {type: string}
         uid: {type: string}
@@ -2682,6 +2685,43 @@ components:
           type: array
           items: {type: string}
           description: 该角色允许的动作名（从 ACTION_MIN_ROLE 推导）
+        required_scopes:
+          type: array
+          items: {type: string}
+          description: >-
+            #147 · 该角色档位需要的全部 self grant scopes（从 SCOPE_MIN_ROLE 推导，
+            唯一推导源 required_scopes_for_role；owner / 非 agent 目标为空列表）
+        missing_scopes:
+          type: [array, "null"]
+          items: {type: string}
+          description: >-
+            #147 · 现有 grants 未覆盖的 required_scopes；null = 现有授权读取失败
+            （fail closed，不声称 all held）；非 agent / owner 目标为空列表
+        permission_hint:
+          $ref: "#/components/schemas/ProjectMemberPermissionHint"
+
+    ProjectMemberPermissionHint:
+      type: object
+      required: [applicable, all_held, grants_status, next_step]
+      properties:
+        applicable:
+          type: boolean
+          description: 目标为 agent 且角色属于 reporter/developer/maintainer 时为 true
+        all_held:
+          type: boolean
+          description: 仅在 grants_status=ok 且 missing_scopes 为空时为 true（绝不自动授予）
+        grants_status:
+          type: string
+          enum: [ok, unavailable, not_applicable]
+          description: 现有授权读取状态；unavailable 表示无法判定（fail closed）
+        next_step:
+          type: string
+          description: >-
+            缺项时给出可执行命令 shepherd ownership grants set --agent <uid>
+            --actor <owner> --grant <scope> ...（完整替换，含现有授权并集）；其余为空串
+        detail:
+          type: string
+          description: 人类可读补充（不可判定 / 不适用的原因）
 
     ProjectMemberPage:
       type: object

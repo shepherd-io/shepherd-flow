@@ -368,7 +368,13 @@ def _parse_args():
     m_list = member_sub.add_parser("list", help="List active members")
     m_list.add_argument("name", help="项目名或 id · Project name or id")
     m_add = member_sub.add_parser(
-        "add", help="Grant a role to a member (owner needs propose + approve)"
+        "add",
+        help="Grant a role to a member (owner needs propose + approve)",
+        description=(
+            "Grant a role to a member. 角色 → 所需 self grant scopes 表见 "
+            "docs/design/agent-ownership.md §四；scope 是全局授权（作用于所有项目），"
+            "角色提升只提示缺项，绝不自动授予。"
+        ),
     )
     m_add.add_argument("name", help="项目名或 id")
     m_add.add_argument("--uid", required=True, help="成员的内核 uid")
@@ -581,7 +587,13 @@ def _parse_args():
     )
     grants_sub = own_grants.add_subparsers(dest="grants_action")
     grants_set = grants_sub.add_parser(
-        "set", help="**完整替换**某 agent 的授权集合 · Replace the whole grant set"
+        "set",
+        help="**完整替换**某 agent 的授权集合 · Replace the whole grant set",
+        description=(
+            "Replace the whole self/owner grant set for an agent. 角色 → 所需 self "
+            "scopes 表见 docs/design/agent-ownership.md §四；scope 是全局授权，"
+            "完整替换必须带上要保留的全部 --grant。"
+        ),
     )
     grants_set.add_argument("--agent", required=True, help="智能体 uid · Agent uid")
     grants_set.add_argument(
@@ -1330,6 +1342,35 @@ def _handle_project_invite(args) -> int:
     return 2
 
 
+def _print_member_scope_hint(uid: str, role: str) -> None:
+    """#147 · 角色提升后的 grant scope 提示（只读；绝不自动授予）。
+
+    角色 → 所需 self scopes 表见 ``docs/design/agent-ownership.md`` §四。非智能体
+    目标（human / app）不打印（避免误导）；现有授权读不到时明说不可判定而不是
+    ``all held``。
+    """
+    from .flow import grant_policy
+
+    try:
+        hint = grant_policy.role_scope_hint(uid, role)
+    except Exception:  # noqa: BLE001 - 提示是附加信息，读不到不影响已成功的成员写入
+        return
+    if not hint.applicable:
+        return
+    print(f"  required_scopes  {' '.join(hint.required_scopes)}")
+    if hint.grants_status != grant_policy.GRANTS_STATUS_OK:
+        print("  missing_scopes   (unavailable) 现有授权读取失败，不声称 all held")
+        print(f"  next_step        shepherd ownership show --agent {uid}")
+    elif hint.all_held:
+        print(
+            f"  missing_scopes   (all held) 所需 {len(hint.required_scopes)} 项 scope 均已持有"
+        )
+    else:
+        print(f"  missing_scopes   {' '.join(hint.missing_scopes or ())}")
+        print(f"  next_step        {hint.next_step}")
+    print("  note             scope 是全局授权：其他项目同样生效（见 docs/design/agent-ownership.md）")
+
+
 def _handle_project(args) -> int:
     """project 子命令 —— 建 / 列 / 看 / 加路径（**人用**，复用 ``flow/projects.py``）。
 
@@ -1440,8 +1481,10 @@ def _handle_project(args) -> int:
             return 2
         try:
             if member_action == "add":
-                authz_mod.grant(project.id, args.uid.strip(), args.role, granted_by=by)
-                print(f"ok {args.uid.strip()} role={args.role} project={project.id}")
+                uid_text = args.uid.strip()
+                authz_mod.grant(project.id, uid_text, args.role, granted_by=by)
+                print(f"ok {uid_text} role={args.role} project={project.id}")
+                _print_member_scope_hint(uid_text, args.role)
             elif member_action == "remove":
                 if not authz_mod.revoke_member(project.id, args.uid.strip(), revoked_by=by):
                     print(f"Error: {args.uid.strip()} 不是该项目有效成员", file=sys.stderr)

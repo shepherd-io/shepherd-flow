@@ -67,6 +67,7 @@ from typing import Any, Iterator
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
+from shepherd.flow import grant_policy
 from shepherd.flow import completion as flow_completion
 from shepherd.flow import db as flow_db
 from shepherd.flow import issues as issue_store
@@ -2881,10 +2882,12 @@ def _canonicalize_member_row(
     return reloaded if reloaded is not None else row
 
 
-def _member_projection(project_id: str, row: sqlite3.Row) -> dict[str, Any]:
+def _member_projection(
+    project_id: str, row: sqlite3.Row, *, conn: sqlite3.Connection | None = None
+) -> dict[str, Any]:
     role = str(row["role"] or "")
     revision = int(row["granted_at_ms"] or 0)
-    return {
+    payload: dict[str, Any] = {
         "project_id": str(project_id),
         "uid": str(row["uid"] or ""),
         "role": role,
@@ -2894,6 +2897,11 @@ def _member_projection(project_id: str, row: sqlite3.Row) -> dict[str, Any]:
         "granted_at_ms": revision,
         "permitted_actions": authz.permitted_actions_for_role(role),
     }
+    # #147 · 角色提升时提示所需 / 缺失的全局 self grant scopes（只读，不自动授予）
+    payload.update(
+        grant_policy.role_scope_hint(str(row["uid"] or ""), role, conn=conn).to_projection()
+    )
+    return payload
 
 
 def _authz_error_result(exc: authz.AuthzError) -> CommandResult:
@@ -3037,7 +3045,7 @@ def put_project_member(
                 # legacy active 行命中同一角色：原地 canonical 化（保留 id / 时间戳），
                 # 语义上是幂等 no-op（不抬 revision、不写事件）。
                 row = _canonicalize_member_row(work, row, subject_s)
-                data = _member_projection(project_s, row)
+                data = _member_projection(project_s, row, conn=work)
                 result = CommandResult(True, "", 200, data, revision=current_rev)
                 _idem_finish(work, credential, key, result)
                 return result
@@ -3091,7 +3099,7 @@ def put_project_member(
             new_row = _active_member_row(work, project_s, subject_s)
             if new_row is None:  # 理论上不会发生：写成功却读不到
                 return fail(_fail(CODE_INTERNAL_ERROR, "member write not visible"))
-            data = _member_projection(project_s, new_row)
+            data = _member_projection(project_s, new_row, conn=work)
             revision = int(data["revision"])
             created = row is None
             result = CommandResult(True, "", 201 if created else 200, data, revision=revision)

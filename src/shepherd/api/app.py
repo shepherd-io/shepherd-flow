@@ -3244,6 +3244,9 @@ _MEMBER_FIELDS: tuple[str, ...] = (
     "granted_by",
     "granted_at_ms",
     "permitted_actions",
+    "required_scopes",
+    "missing_scopes",
+    "permission_hint",
 )
 _MEMBER_REVOKE_FIELDS: tuple[str, ...] = (
     "project_id",

@@ -24,6 +24,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
 from shepherd import identity_ownership as ownership
 
 # ── 稳定错误码（真源在本模块；``flow/subjects`` 与 ``api/errors`` 都引它）──────
@@ -312,6 +316,253 @@ def has_action_grant(
     return has_scope(agent_uid, scope, lookup_dimension(scope, acting_as), grants=grants)
 
 
+# ── 角色 → 所需 self 作用域（#147）────────────────────────────────────────
+#
+# 唯一推导源：:data:`SCOPE_MIN_ROLE` 里 self 组（``ownership.SELF_SCOPES`` 11 项）
+# 按角色档位取「最低角色 ≤ 当前角色」的全部作用域。**不手抄**任何 scope 名单 ——
+# 改 ``SCOPE_MIN_ROLE`` 就能让提醒跟着变。
+#
+# 三条裁定（#147 卡片）：
+#   * maintainer 档比默认 7 项多出的 4 项（``task:manage`` / ``version:manage`` /
+#     ``project:write`` / ``issue:archive``）是 opt-in：提醒里点出来，**绝不自动授予**；
+#   * reporter / developer 档的 required 是默认 7 项的子集（developer = 7 项整）——
+#     默认凭据不产生噪音；
+#   * owner 档不产生建议：owner 的能力来自项目角色本身，不靠自动授 self scope；
+#     ``:owner`` 组永不混进 self 建议（只遍历 ``ownership.SELF_SCOPES``）。
+
+#: 参与提醒推导的角色档位（低 → 高；owner 不在内：永不自动授予）
+ROLE_SCOPE_HINT_TIERS: tuple[str, ...] = ("reporter", "developer", "maintainer")
+
+#: 权限提示的四态口径（稳定字符串）
+GRANTS_STATUS_OK = "ok"
+GRANTS_STATUS_UNAVAILABLE = "unavailable"
+GRANTS_STATUS_NOT_APPLICABLE = "not_applicable"
+
+
+def _role_rank(role: str) -> int | None:
+    """角色排序取 ``authz.ROLE_ORDER``（唯一排序真源；延迟导入避免环）。"""
+    from shepherd.flow import authz
+
+    return authz.ROLE_ORDER.get(str(role or "").strip().lower())
+
+
+def role_meets_action(role: str, action: str) -> bool:
+    """这个项目角色是否已达到该动作的最低要求（``authz.ACTION_MIN_ROLE``）。"""
+    from shepherd.flow import authz
+
+    need = authz.ACTION_MIN_ROLE.get(str(action or "").strip())
+    if not need:
+        return False
+    have = _role_rank(role)
+    if have is None:
+        return False
+    return have >= int(authz.ROLE_ORDER.get(str(need).strip().lower(), 999))
+
+
+def required_scopes_for_role(role: str) -> tuple[str, ...]:
+    """项目角色 → 该档位需要的**全部** self 作用域（排序去重；唯一推导源）。
+
+    ``owner`` / 未知角色 ⇒ ``()``（不产出 grants 建议）。结果只含
+    ``ownership.SELF_SCOPES``，永不包含 ``:owner`` 组。
+    """
+    normalized = str(role or "").strip().lower()
+    if normalized not in ROLE_SCOPE_HINT_TIERS:
+        return ()
+    rank = _role_rank(normalized)
+    if rank is None:
+        return ()
+    derived: list[str] = []
+    for scope in ownership.SELF_SCOPES:
+        min_role = SCOPE_MIN_ROLE.get(scope)
+        if min_role is None:
+            continue
+        min_rank = _role_rank(min_role)
+        if min_rank is None or min_rank > rank:
+            continue
+        derived.append(scope)
+    return tuple(sorted(set(derived)))
+
+
+def grants_set_command(agent_uid: str, actor_uid: str, scopes: Iterable[str]) -> str:
+    """拼出可直接执行的 ``shepherd ownership grants set`` 命令（完整替换语义）。
+
+    ``grants set`` 是**完整替换**（见 ``cli.py``）：所以命令里必须给出「现有全部 +
+    要补的」并集，只写缺项会把默认 7 项一起清掉。``--actor`` 是目标 agent 的 owner
+    （owner 天花板检查用），拿不到时留 ``<owner-uid>`` 占位。
+    """
+    scopes_s = sorted({str(scope).strip() for scope in scopes if str(scope or "").strip()})
+    parts = [
+        "shepherd ownership grants set",
+        f"--agent {str(agent_uid or '').strip() or '<agent-uid>'}",
+        f"--actor {str(actor_uid or '').strip() or '<owner-uid>'}",
+    ]
+    parts.extend(f"--grant {scope}" for scope in scopes_s)
+    return " ".join(parts)
+
+
+@dataclass(frozen=True)
+class RoleScopeHint:
+    """角色提升后的 grant scope 提示（只读；绝不写授权行）。
+
+    ``missing_scopes is None`` 是 fail closed 的第三态：现有授权读不到时**不声称**
+    ``all held``，也**不猜**缺哪些（``grants_status="unavailable"``）。
+    """
+
+    uid: str
+    role: str
+    applicable: bool = False
+    required_scopes: tuple[str, ...] = ()
+    missing_scopes: tuple[str, ...] | None = None
+    all_held: bool = False
+    next_step: str = ""
+    grants_status: str = GRANTS_STATUS_NOT_APPLICABLE
+    detail: str = ""
+
+    def to_projection(self) -> dict[str, Any]:
+        """HTTP / CLI 共用的稳定字段形状。"""
+        return {
+            "required_scopes": list(self.required_scopes),
+            "missing_scopes": (
+                None if self.missing_scopes is None else list(self.missing_scopes)
+            ),
+            "permission_hint": {
+                "applicable": self.applicable,
+                "all_held": self.all_held,
+                "grants_status": self.grants_status,
+                "next_step": self.next_step,
+                "detail": self.detail,
+            },
+        }
+
+
+def _grants_available_rows(uid: str) -> tuple[list[ownership.Grant] | None, str]:
+    """读目标现有授权；账本 / 表读不到 ⇒ ``(None, "unavailable")``（fail closed）。"""
+    from shepherd.flow import _sqlite_guard as guard
+
+    conn = ownership.open_identity_db()
+    if conn is None:
+        return None, GRANTS_STATUS_UNAVAILABLE
+    try:
+        if not guard.has_table(conn, "agent_permission_grants"):
+            return None, GRANTS_STATUS_UNAVAILABLE
+        return ownership.load_grants(conn, str(uid or "").strip()), GRANTS_STATUS_OK
+    except Exception:  # noqa: BLE001 - 读不到授权按 unavailable，不假装 all held
+        return None, GRANTS_STATUS_UNAVAILABLE
+    finally:
+        guard.close_quietly(conn)
+
+
+def role_scope_hint(
+    uid: str,
+    role: str,
+    *,
+    conn: Any = None,
+    owner_uid: str = "",
+    grants: list[ownership.Grant] | None = None,
+    grants_status: str | None = None,
+) -> RoleScopeHint:
+    """角色提升后该提示什么（只读，不写授权行）· #147。
+
+    - 非智能体目标（human / app / 查不到 kind）⇒ 不适用：空列表、无 ``next_step``；
+    - 角色不属于 reporter/developer/maintainer（含 owner）⇒ 不适用；
+    - 现有授权读不到 ⇒ ``grants_status="unavailable"`` / ``missing_scopes=None``；
+    - 否则按 ``required_scopes_for_role`` 与（写隐含读生效后的）现有授权算缺项。
+    """
+    uid_s = str(uid or "").strip()
+    role_s = str(role or "").strip().lower()
+    required = required_scopes_for_role(role_s)
+    if not required:
+        return RoleScopeHint(
+            uid_s,
+            role_s,
+            applicable=False,
+            required_scopes=(),
+            missing_scopes=(),
+            detail=f"role={role_s or '-'} 不产出 self scope 建议（owner/未知角色不自动授权）",
+        )
+    try:
+        kind = ownership.subject_facts(uid_s, conn=conn)[0]
+    except Exception:  # noqa: BLE001 - 查不到 kind 按非智能体处理，不给误导建议
+        kind = ""
+    if kind != "agent":
+        return RoleScopeHint(
+            uid_s,
+            role_s,
+            applicable=False,
+            required_scopes=(),
+            missing_scopes=(),
+            detail=f"目标 kind={kind or '-'} 非智能体：不输出 grants 建议",
+        )
+    if grants is None:
+        rows, status = _grants_available_rows(uid_s)
+    else:
+        rows, status = grants, (grants_status or GRANTS_STATUS_OK)
+    if rows is None or status != GRANTS_STATUS_OK:
+        return RoleScopeHint(
+            uid_s,
+            role_s,
+            applicable=True,
+            required_scopes=required,
+            missing_scopes=None,
+            all_held=False,
+            grants_status=GRANTS_STATUS_UNAVAILABLE,
+            detail="现有授权读取失败（fail closed）：不声称 all held，请用 ownership show 复核",
+        )
+    missing = tuple(
+        scope
+        for scope in required
+        if not has_scope(uid_s, scope, ACTING_AS_SELF, grants=rows)
+    )
+    if not missing:
+        return RoleScopeHint(
+            uid_s,
+            role_s,
+            applicable=True,
+            required_scopes=required,
+            missing_scopes=(),
+            all_held=True,
+            grants_status=GRANTS_STATUS_OK,
+        )
+    actor = str(owner_uid or "").strip()
+    if not actor:
+        try:
+            binding = ownership.binding_of(uid_s)
+            actor = str(binding.owner_uid or "") if binding is not None else ""
+        except Exception:  # noqa: BLE001 - 拿不到 owner 留占位，不猜
+            actor = ""
+    next_step = grants_set_command(
+        uid_s,
+        actor,
+        [str(g.scope) for g in rows] + list(required),
+    )
+    return RoleScopeHint(
+        uid_s,
+        role_s,
+        applicable=True,
+        required_scopes=required,
+        missing_scopes=missing,
+        all_held=False,
+        next_step=next_step,
+        grants_status=GRANTS_STATUS_OK,
+    )
+
+
+def missing_scopes_for_role(
+    uid: str,
+    role: str,
+    *,
+    conn: Any = None,
+    owner_uid: str = "",
+) -> tuple[str, ...]:
+    """该 uid 在 ``role`` 档位缺哪些 self 作用域。
+
+    不适用（非 agent / owner / 未知角色）或现有授权读不到时返回 ``()``；
+    需要区分「都持有」与「读不到」时直接用 :func:`role_scope_hint`。
+    """
+    hint = role_scope_hint(uid, role, conn=conn, owner_uid=owner_uid)
+    return tuple(hint.missing_scopes or ())
+
+
 __all__ = [
     "ACTING_AS_OWNER",
     "ACTING_AS_SELF",
@@ -320,15 +571,25 @@ __all__ = [
     "ACTION_OWNER_GRANT_SCOPE",
     "CODE_GRANT_MISSING",
     "CODE_OWNER_FORBIDDEN_ROLE",
+    "GRANTS_STATUS_NOT_APPLICABLE",
+    "GRANTS_STATUS_OK",
+    "GRANTS_STATUS_UNAVAILABLE",
     "OWNER_SUFFIX",
     "OWNER_VARIANT_OF",
+    "ROLE_SCOPE_HINT_TIERS",
+    "RoleScopeHint",
     "SCOPE_MIN_ROLE",
     "SELF_OF_OWNER_VARIANT",
+    "grants_set_command",
     "has_action_grant",
     "has_scope",
     "implied_probes",
     "lookup_dimension",
     "min_role_for_scope",
+    "missing_scopes_for_role",
     "normalize_acting_as",
+    "required_scopes_for_role",
+    "role_meets_action",
+    "role_scope_hint",
     "scope_for_action",
 ]
