@@ -103,6 +103,10 @@ def home(tmp_path, monkeypatch) -> Path:
     _write(base / "profiles" / "gamma" / "profile.yaml", CLEAN.format(name="伽马"))
     _write(base / "profiles" / DEVICE_ONLY / "device_id", "dev-1\n")
     _seed_registry(base, [ProfileRecord(id="chuyang", name="初阳", status="draft")])
+    # 夹具里的 profile 声明 api_key_env: SHEPHERD_API_KEY —— 注入一个值，
+    # 免得「变量未设置」的 warning 干扰配置面结论（该 warning 的用例见
+    # tests/test_profile_create_model_config.py）。
+    monkeypatch.setenv("SHEPHERD_API_KEY", "test-key")
     # 与调用者的 shell 环境解耦：L4 覆盖诊断读 os.environ
     for name in list(os.environ):
         if name.startswith("SHEPHERD_OVERRIDE_"):
@@ -309,8 +313,9 @@ def test_strict_does_not_upgrade_hygiene(home, capsys):
 # ── 5. registry 坏掉不阻塞配置校验 ───────────────────────────────────
 
 
-def test_unreadable_registry_does_not_block_validation(tmp_path, capsys):
+def test_unreadable_registry_does_not_block_validation(tmp_path, capsys, monkeypatch):
     """registry 读不了 ⇒ 卫生段如实说「跳过比对」，配置校验结论照旧."""
+    monkeypatch.setenv("SHEPHERD_API_KEY", "test-key")
     base = tmp_path / "data"
     _write(base / "profiles" / "alpha" / "profile.yaml", CLEAN.format(name="阿尔法"))
     # registry.db 存在但不是 SQLite 库

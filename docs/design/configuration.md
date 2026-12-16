@@ -115,6 +115,8 @@ memory:
 
 实现落在 `profile_cli/validate.py`（`profile.py` 只做子命令注册与分发）：`validate_profile()` 逐份收集（**不首错即停** —— 一份坏配置不该让其余 profile 失去被校的机会），`registry_hygiene()` 只读比对（`mode=ro`，不建库、不补表、不写行）。
 
+**环境变量引用可见**：`model.api_key_env` 非空、但该变量在当前环境未设置或值为空 ⇒ `API_KEY_ENV_UNSET` warning（普通模式不阻断，文案点名缺的是哪个环境变量；`--strict` 下按配置面 warning 升级为失败）。`environ` 与端点判据共用同一注入入口，用例不依赖 shell 环境。
+
 **事实表的生成**：`python3 scripts/gen-config-table.py` 写 `docs/design/configuration-facts.md`（[表](configuration-facts.md)）；`--check` 在 CI 里比对，表与代码不同步即红。表是构建产物，不手改。
 
 ### 2.2 改动生效语义
@@ -626,6 +628,8 @@ L0 的默认配置**随仓库分发**，因此有一条硬约束：
 | 服务定义 | 由生成器产出并安装（见 7.2） |
 
 **判据：新增实例不得要求人编辑任何框架文件。** 需要调整的不是实例，而是生成器的参数。
+
+**模型 provider 与 API Key 引用可选**：`shepherd profile create` 支持 `--provider <name>`（写入 `model.provider`，名字必须存在于合并后的 `providers` 注册表，否则明确报错且不落盘）与 `--api-key-env <ENV_NAME>`（写入 `model.api_key_env`；缺省按所选 provider 注册表的 `api_key_env` 推导：`deepseek → SHEPHERD_API_KEY`、`doubao → DOUBAO_API_KEY`）。两个参数都不传时保持既有默认（`deepseek` / `SHEPHERD_API_KEY`）。
 
 **管理员实例（`--admin` 一条命令建成）**：管理员（`platform-admin`）与普通实例不同——它承担 Agent 注册、身份管理、框架级配置。安装器在建身份时写 `profile.yaml` **顶层** `role: platform-admin`：
 

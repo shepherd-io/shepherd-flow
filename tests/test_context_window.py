@@ -165,7 +165,12 @@ def _minimal(**model):
 
 
 def _codes(config, declared=None):
-    return {item.code for item in validate_config(config, declared_keys=declared)}
+    # 夹具用 api_key_env: K ⇒ 注入一份值，与调用者 shell 解耦（缺值 warning
+    # 由 tests/test_profile_create_model_config.py 单独覆盖）。
+    return {
+        item.code
+        for item in validate_config(config, declared_keys=declared, environ={"K": "test"})
+    }
 
 
 def test_valid_window_passes():
