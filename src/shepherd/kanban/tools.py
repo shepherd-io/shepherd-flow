@@ -181,12 +181,16 @@ async def kanban_complete(
     try:
         _scratch_gate.require_settled(task_id=task_id, agent=task.assignee or "")
     except _scratch_gate.ScratchGateError as scratch_blocked:
+        _bounded = scratch_blocked.report
         return json.dumps(
             {
                 "completed": False,
                 "error": scratch_blocked.code,
                 "task_id": task_id,
-                "unhandled": scratch_blocked.report.get("unhandled") or [],
+                "unhandled": _bounded.get("unhandled") or [],
+                "unhandled_total": scratch_blocked.unhandled_total,
+                "truncated": bool(_bounded.get("truncated")),
+                "max_listed": _bounded.get("max_listed", _scratch_gate.MAX_LISTED),
                 "hint": _scratch_gate.hint_text(),
             },
             ensure_ascii=False,

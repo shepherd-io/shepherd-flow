@@ -84,10 +84,13 @@ class Worker:
                 )
             except _scratch_gate.ScratchGateError as scratch_blocked:
                 data.update_task_status(self.task_id, "blocked")
+                paths = scratch_blocked.paths[:20]
+                more = scratch_blocked.unhandled_total - len(paths)
                 message = (
-                    f"SCRATCH_NOT_SETTLED: {len(scratch_blocked.paths)} file(s) still "
-                    f"need a disposition: {', '.join(scratch_blocked.paths[:20])}\n"
-                    f"{_scratch_gate.hint_text()}"
+                    f"SCRATCH_NOT_SETTLED: {scratch_blocked.unhandled_total} file(s) still "
+                    f"need a disposition: {', '.join(paths)}"
+                    + (f" …and {more} more." if more > 0 else "")
+                    + f"\n{_scratch_gate.hint_text()}"
                 )
                 data.add_comment(self.task_id, "worker", message)
                 logger.warning("Worker blocked on scratch gate: %s", self.task_id)

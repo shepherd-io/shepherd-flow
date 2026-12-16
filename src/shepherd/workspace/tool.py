@@ -38,7 +38,7 @@ from ..tools.tool_policy import (
 )
 
 from ..locales import LocaleManager
-from . import layout, lifecycle
+from . import gate, layout, lifecycle
 
 #: 动作词表（与 ``input_schema`` 的 enum 同源 —— 加动作只改这一处）.
 WORKSPACE_ACTIONS: tuple[str, ...] = (
@@ -151,7 +151,8 @@ async def _handler(
             report = lifecycle.check(
                 task_id=task_id, story_id=story_id, agent=who
             )
-            return _json(report)
+            # 有界视图：精确计数 + 前 MAX_LISTED 条，不把全量清单塞进工具响应。
+            return _json(gate.bounded_report(report))
         if name == "duplicates":
             report = lifecycle.duplicates(clean=clean, project_id=project)
             return _json(report)
@@ -223,7 +224,8 @@ workspace: dict[str, Any] = {
         "（源文件随之消失；同内容已存在时源文件被清理并记 duplicate）。\n"
         "ACTION discard: 把 scratch 文件移进隔离区（不是删除）。\n"
         "ACTION defer: 延后处置 —— 必须给 expires_at 与 reason；到期后重新算未处置。\n"
-        "ACTION check: 查 task / story / agent 在 scratch 里是否还有未处置的文件。\n"
+        "ACTION check: 查 task / story / agent 在 scratch 里是否还有未处置的文件"
+        "（返回有界摘要：前 20 条 + 精确总数 unhandled_total/entries_total 等）。\n"
         "ACTION duplicates: 找 scratch / handoff 里知识库已有的副本"
         "（同内容 = 确定重复；同名不同内容 = 疑似改过，需人复核）。\n"
         "ACTION sweep: 按 TTL 清扫（scratch 24h / handoff 7d 过期先进隔离区，"

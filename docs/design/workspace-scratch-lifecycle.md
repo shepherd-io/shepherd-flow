@@ -90,7 +90,25 @@
 
 `workspace/gate.py::require_settled(task_id / story_id / agent)`：检查这些 owner 目录下的
 `scratch/` 文件，只要还有 `unsettled` 或 `expired`，抛 `ScratchGateError`
-（错误码 `scratch_not_settled`），报告里带**逐文件清单**与三种处置的调用方式。
+（错误码 `scratch_not_settled`），报告里带**处置清单（有界）**与三种处置的调用方式。
+
+### 有界视图（#148）
+
+`lifecycle.check` 的原始报告保留四份全量清单（`entries` / `unhandled` / `deferred` /
+`settled`），仅给内部调用方与 CLI `--json` 使用。**工具响应与闸门拒绝载荷一律走
+`gate.bounded_report`**，字段固定为：
+
+- 身份：`ok` / `root` / `owners`
+- 精确计数：`entries_total` / `unhandled_total` / `deferred_total` / `settled_total`
+- 有界清单：`unhandled` / `deferred` 各前 `MAX_LISTED`（20）条
+- 按目录汇总：`by_dir`（目录 → 未处置计数，最多 20 个目录；`by_dir_total` 是目录总数）
+- 截断标记：`max_listed` / `truncated` —— 只要任何清单被截断，`truncated` 即 `true`，
+  且**始终伴随精确总数**（禁止「截断了却不知道总数」）
+
+`ScratchGateError.report` / `as_dict()`、`tools/issue_flow.py`（`story_flow complete`）、
+`kanban/tools.py`（`kanban_complete`）与 `kanban/worker.py` 的阻塞 comment 共用同一
+有界视图（`unhandled[:20]` + `unhandled_total` + `truncated`）。拒绝文案
+`_blocked_message` 的格式不变（仍列前 20 + 其余计数）。
 
 接入点（都是**智能体侧**的完成入口）：
 

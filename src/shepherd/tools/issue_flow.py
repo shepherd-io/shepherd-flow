@@ -800,6 +800,7 @@ async def complete_handler(
     try:
         _scratch_gate.require_settled(story_id=story_id, agent=_PROFILE)
     except _scratch_gate.ScratchGateError as scratch_blocked:
+        _bounded = scratch_blocked.report
         return json.dumps(
             {
                 "completed": False,
@@ -807,7 +808,10 @@ async def complete_handler(
                 "error": _scratch_gate.CODE_SCRATCH_NOT_SETTLED,
                 "story_id": story_id,
                 "story_title": story.title,
-                "unhandled": scratch_blocked.report.get("unhandled") or [],
+                "unhandled": _bounded.get("unhandled") or [],
+                "unhandled_total": scratch_blocked.unhandled_total,
+                "truncated": bool(_bounded.get("truncated")),
+                "max_listed": _bounded.get("max_listed", _scratch_gate.MAX_LISTED),
                 "hint": _scratch_gate.hint_text(),
             },
             ensure_ascii=False,
