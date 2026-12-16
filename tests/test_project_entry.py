@@ -86,15 +86,27 @@ def env(engine, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def cli_identity_ledger(tmp_path, monkeypatch):
-    """CLI 建项目现在要求 owner 在身份账本里；测试给一个固定 human."""
+    """CLI 建项目现在要求 owner 在身份账本里；测试给一个固定 human.
+
+    #149：调用方 profile（``_caller() == "muyangren"``）同样要能解析成 canonical
+    UID —— 用 ``shepherd:muyangren`` 存量别名在**这个临时账本**里扎根，并摘掉
+    宿主 ``agent.json`` / profile 配置两个来源：否则测试结果取决于开发机的
+    ``$SHEPHERD_HOME``（CI 无该文件 ⇒ 解析失败，本机有 ⇒ 假绿）。
+    """
+    from shepherd import identity
     from shepherd.identity_store import IdentityStore
 
     path = str(tmp_path / "cli-identity.db")
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", path)
+    # 宿主 profile 文件（agent.json / profile.yaml）不是权威账本 ⇒ 一律不读
+    monkeypatch.setattr(identity, "_load_agent_file", lambda *a, **k: {})
+    monkeypatch.setattr(identity, "configured_agent_id", lambda *a, **k: "")
+    monkeypatch.delenv("SHEPHERD_AGENT_UID", raising=False)
     with IdentityStore(path) as store:
         store.create_identity("human", uid="0000000000000001", handle="cli-test")
         # #149：工具 _create_now 的授权人 human:<open_id> 写边界归一到 canonical UID
         store.bind("feishu", "open_id", "ou_user", "0000000000000001")
+        store.set_legacy_alias("shepherd", "muyangren", "0000000000000001")
 
 
 def _project_rows() -> list:

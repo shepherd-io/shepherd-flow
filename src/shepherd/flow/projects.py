@@ -540,7 +540,8 @@ def create_project(
             agent, conn, field="agent_uid", error_cls=ProjectError
         )
         if not owner and creator:
-            # created_by 回落 owner：同一条解析路（历史 legacy human: 无绑定保留原形）
+            # created_by 回落 owner：同一条写边界解析 —— 未绑定 human 一律拒绝
+            # （不落 legacy 原形；存量 legacy UID 由 owner repair 处置）
             owner = _resolve_create_member(
                 creator, conn, field="created_by", error_cls=ProjectOwnerUnknown
             )
