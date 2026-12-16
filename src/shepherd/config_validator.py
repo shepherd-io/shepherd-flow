@@ -13,7 +13,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 # 私名导入的理由：``_iter_leaves`` 是「dict 叶子遍历」的唯一实现，另抄一份就是下一次漂移
-from .config_loader import DEFAULT_MAX_TURNS, _iter_leaves
+from .config_loader import (
+    DEFAULT_MAX_TURNS,
+    TOOL_RESULT_MAX_CHARS_MIN,
+    _iter_leaves,
+)
 from .config_schema import CONFIG_SCHEMA, is_exempt
 from .context.window import (
     COMPRESSION_TUNING_KEYS,
@@ -398,6 +402,25 @@ def _check_format(config: dict) -> list[ValidationError]:
                 message=(
                     f"必须是非负整数且小于 runtime.max_turns（当前 max_turns: {_turns}），"
                     f"当前值: {closeout_turns}"
+                ),
+                severity="error",
+            ))
+
+    # runtime.tool_result_max_chars（单个 tool_result 进入 messages 的字符上限）
+    trmc = runtime.get("tool_result_max_chars")
+    if trmc is not None:
+        _bad_trmc = (
+            not isinstance(trmc, int)
+            or isinstance(trmc, bool)
+            or trmc < TOOL_RESULT_MAX_CHARS_MIN
+        )
+        if _bad_trmc:
+            errors.append(ValidationError(
+                path="runtime.tool_result_max_chars",
+                code="VALUE_INVALID",
+                message=(
+                    f"必须是不小于 {TOOL_RESULT_MAX_CHARS_MIN} 的整数，"
+                    f"当前值: {trmc}"
                 ),
                 severity="error",
             ))
