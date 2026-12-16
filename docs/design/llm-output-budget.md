@@ -100,7 +100,7 @@ DeepSeek V4.1（`deepseek-flash` / `deepseek-v4.1*`）在**请求携带 `tools`*
   不改用户可见正文或工具结果。
 
 已知边界：这不是「思考内容必须常驻历史」的通用机制——只处理现有工具调用流程；历史压缩
-策略不在本条范围内。`openai_responses` 路径（§3.1）回放的是 Responses 的 `reasoning`
+策略由下一条 §3.2 保护。`openai_responses` 路径（§3.1）回放的是 Responses 的 `reasoning`
 项原样回传，不走 chat 的 `reasoning_content` 规则。
 
 ### 3.1 OpenAI Responses 方言（`openai_responses`）
@@ -127,6 +127,29 @@ DeepSeek V4.1（`deepseek-flash` / `deepseek-v4.1*`）在**请求携带 `tools`*
 
 完整差异表与限制见 [provider-endpoint.md](provider-endpoint.md) §十一；
 验证：`pytest tests/test_openai_responses.py -q`。
+
+#### 3.2 reasoning-replay 模型默认不做破坏性历史压缩（#151e）
+
+需要 reasoning replay 的模型族（DeepSeek V4.1：`deepseek-flash` / `deepseek-v4.1*`；
+GPT-6.x：`gpt-6*`）在 `ContextBuilder` 压缩时会走 `_keep_head_tail_turns` 摘掉中段并
+splice 摘要 —— 丢 reasoning 项、破坏 DeepSeek prefix cache。因此：
+
+- 判据真源：`providers/provider_dialect.py::requires_reasoning_history_preserved(model)`
+  （复用 `detect_model_family`；`gpt-60` / `deepseek-v4.10` 不命中），
+  `context/window.py::compression_policy` 模型感知。
+- `context.compression.enabled` **未显式声明**（`declared_paths` 不含该键；`None` 视为未显式）
+  ⇒ `enabled=False`，策略暴露 `reasoning_history_preserved=True` /
+  `disabled_reason="reasoning_replay"`，`describe()` / `to_json()` / `profile get` 派生事实与
+  一次性日志（按模型去重，不每轮刷）都说明原因；`ContextBuilder` 在 `enabled=False` 时
+  `should_compress()` 恒假，不调用 compressor、不改写 messages。
+- 显式 `context.compression.enabled: true` ⇒ **opt-in**，保持开启（用户承担 reasoning 丢失 /
+  cache 失效风险）；显式 `false` 自然是关。其它模型族行为逐字不变。
+- 与调用前预算闸（#148b）的关系：不压缩时如果仍然超窗（`估算 + 输出预算 > 窗口`），
+  `core/loop.py` 在调用前结构化拒绝（`exit_reason=context_overflow` 带诊断数字），
+  而不是发出请求换回 400。
+- 测试：`tests/test_context_window.py`（默认跳过 / 显式 true opt-in / 显式 false / `None`
+  declared_paths / 普通模型不变 / helper 边界 / 日志一次）与
+  `tests/test_message_processing.py`（`enabled=False` 时 compressor 不被调用、messages 不被改写）。
 
 ### 4. 截断与真·空必须分流
 

@@ -18,7 +18,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ..context.window import compression_policy, resolve_context_window
+from ..context.window import (
+    DISABLED_REASON_REASONING_REPLAY,
+    compression_policy,
+    resolve_context_window,
+)
 
 
 @dataclass(frozen=True)
@@ -101,9 +105,14 @@ def derived_facts(
         )
     )
     if not policy.enabled:
-        rows.append(
-            DerivedFact("context.compression.enabled", False, "完全不压缩（任何用量都不触发）")
-        )
+        if policy.disabled_reason == DISABLED_REASON_REASONING_REPLAY:
+            note = (
+                "reasoning replay 模型默认跳过历史重写（保护 reasoning 项 / prefix cache）；"
+                "显式声明 context.compression.enabled: true 可启用"
+            )
+        else:
+            note = "完全不压缩（任何用量都不触发）"
+        rows.append(DerivedFact("context.compression.enabled", False, note))
     elif policy.conservative:
         rows.append(
             DerivedFact(

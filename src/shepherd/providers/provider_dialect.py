@@ -150,6 +150,24 @@ def detect_model_family(model: str) -> str | None:
     return None
 
 
+#: 需要 reasoning replay 的模型族 · Families whose history carries replay state.
+#: 这些族要求上一轮 assistant 的 reasoning 项原样回传；任何破坏性的历史
+#: 重写（摘掉中段 / splice 摘要）都会丢 reasoning 项并打破 prefix cache。
+REASONING_REPLAY_FAMILIES: tuple[str, ...] = (
+    MODEL_FAMILY_DEEPSEEK_V41,
+    MODEL_FAMILY_GPT6,
+)
+
+
+def requires_reasoning_history_preserved(model: str) -> bool:
+    """该模型是否要求历史中的 reasoning 项原样保留 · Needs reasoning history preserved.
+
+    复用 :func:`detect_model_family` 的唯一判据（不新写 regex）：
+    DeepSeek V4.1 / GPT-6.x ⇒ ``True``，其它模型族 ⇒ ``False``。
+    """
+    return detect_model_family(model) in REASONING_REPLAY_FAMILIES
+
+
 #: GPT-6.x 可发送的取值与映射（拒绝 ``none``）· GPT-6.x effort mapping.
 _GPT6_EFFORT_MAP: dict[str, str] = {
     "minimal": "low",

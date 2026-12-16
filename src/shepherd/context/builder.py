@@ -32,7 +32,11 @@ from .group_aware import GroupAwareInjector
 from .injection_config import MemoryInjectionLimits, resolve_injection_limits
 from .injector import MemoryInjector
 from .skill_index import SkillIndexBuilder
-from .window import CompressionPolicy, compression_policy
+from .window import (
+    DISABLED_REASON_REASONING_REPLAY,
+    CompressionPolicy,
+    compression_policy,
+)
 
 if TYPE_CHECKING:
     from ..gateway.tool_use_enforcer import ToolUseEnforcer
@@ -731,11 +735,19 @@ class ContextBuilder:
         print(
             f"[context] 📐 上下文: {tokens:,} tokens ({pct:.1f}% 预算)"
             f" · 压缩触发 {self.compression.threshold_tokens:,}"
-            f"{'' if self.compression.enabled else ' · 压缩已关'}",
+            f"{self._compression_state_suffix()}",
             file=sys.stderr, flush=True,
         )
 
         return ctx
+
+    def _compression_state_suffix(self) -> str:
+        """压缩状态后缀：关时带原因（reasoning replay 保护 / 显式关闭）· State suffix."""
+        if self.compression.enabled:
+            return ""
+        if self.compression.disabled_reason == DISABLED_REASON_REASONING_REPLAY:
+            return " · 压缩已关（reasoning replay 保护，跳过历史重写）"
+        return " · 压缩已关"
 
     def estimate_system_tokens(self, ctx: AgentContext) -> int:
         """估算 system prompt 部分的 token 数。"""

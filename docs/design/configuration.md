@@ -217,6 +217,15 @@ memory:
 
 **意图冲突不猜**：`enabled: false` 与 `threshold` / `target_ratio` / `protect_last_n` **并存**（只算配置文件里真写了的键）⇒ `validate` 报 `COMPRESSION_CONFLICT`（warning），运行时**保守地保持压缩开** —— 改了不生效比改了生效更安全，等人拍。
 
+**reasoning replay 模型默认跳过破坏性历史压缩（#151e）**：需要回放 reasoning 项的模型族（DeepSeek V4.1：`deepseek-flash` / `deepseek-v4.1*`；GPT-6.x：`gpt-6*`）在压缩时会由 `_keep_head_tail_turns` 摘掉中段并 splice 摘要 —— 这会丢 reasoning 项、破坏 DeepSeek prefix cache（issue §5）。判据唯一真源在 `providers/provider_dialect.py::requires_reasoning_history_preserved(model)`（复用 `detect_model_family`，不新增正则），`compression_policy` 模型感知：
+
+- 配置里**未显式声明** `context.compression.enabled`（`declared_paths` 不含该键；`declared_paths=None` 视为未显式）⇒ 强制 `enabled=False`，策略上暴露 `reasoning_history_preserved=True` / `disabled_reason="reasoning_replay"`，`describe()` / `to_json()` / `profile get` 派生事实都带原因；网关/CLI 日志一次性（按模型去重）说明原因。
+- 用户**显式写入** `context.compression.enabled: true` ⇒ 尊重 opt-in，保持 `enabled=True`（明确承担 reasoning 项丢失 / cache 失效的风险）。
+- 显式 `false` 自然是关（且压掉调参键并存时的「保守保持开」——保护优先；`validate` 仍报 `COMPRESSION_CONFLICT` 但文案说明运行时保持关）。
+- 其它模型族完全沿用现有逻辑（默认 `enabled=true`）。
+- 调用点：`gateway/run_feishu.py`、`cli.py`、`plugins/platforms/web/runner.py`、`profile_cli/derived.py` 均传 `declared_paths=declared_config_paths(origins)`；`core/loop.py::resolve_run_context_budget` 只用窗口/输出预算（不读 `enabled`），不传 `declared_paths`。
+- 与调用前预算闸（#148b）的关系：不压缩不等于永不超窗 —— 估算 + 输出预算 > 窗口时 loop 会在调用前**结构化拒绝**（`exit_reason=context_overflow` 的说明与诊断数字），而不是把超窗请求发给厂商换回 400。
+
 **旧键降级**：`model.compress_threshold` 是只读别名（`writable_by = none`，`set` 拒绝、谁都不许写），读取只在新键**未被显式声明**时回看它；`validate` 报 `DEPRECATED_KEY` 并给出替换命令，`scripts/migrate-config-v2.py --dry-run | --apply` 按 profile 做同值搬迁（文本级最小 diff、写前备份、冲突跳过，**不动任何现有 `context_length`**）。读面（`profile get`）**必须复述同一条优先级**：只写旧键时，新键那一行报旧键的值与来源层（`deprecated_alias` 指出是谁），不报新键自己的 L0 默认值 —— 详见 §2.1 的「旧键别名与运行时同口径」。
 
 示例（`max_tokens = 4096`）：
