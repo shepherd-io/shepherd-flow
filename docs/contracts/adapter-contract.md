@@ -38,7 +38,7 @@
 
 ## 三、统一数据结构
 
-- **`InboundMessage`** — 入站消息：`platform`、`message_id`、`user_id`、`chat_id`、`chat_type`、`content`、`content_type`、`mentions`、`reply_to`、`raw_payload`、`suppress_reply`、`timestamp`
+- **`InboundMessage`** — 入站消息：`platform`、`message_id`、`user_id`、`chat_id`、`chat_type`、`content`、`content_type`、`mentions`、`reply_to`、`raw_payload`、`suppress_reply`、`timestamp`（`chat_type` 取框架统一词汇 `dm` / `group`；平台原始值如飞书 `p2p` 在适配器入站边界归一）
 - **`PlatformUser`** — 平台用户标识（映射到统一 `user_id` 用）
 - **`SendResult`** — 发送结果：`success`、`message_id`（平台返回的消息/反应 ID）、`error`、`raw`
 
