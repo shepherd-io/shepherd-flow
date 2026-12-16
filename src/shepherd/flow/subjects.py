@@ -690,6 +690,7 @@ def resolve_identity(
     账号停用 ⇒ ``disabled``；来源坏掉 ⇒ ``failed``。**绝不写库**，也不自动 grant。
     """
     from shepherd import identity
+    from shepherd.config_validator import ID_PATTERN as PROFILE_ID_PATTERN
 
     raw = str(identifier or "").strip()
     if not raw:
@@ -740,8 +741,19 @@ def resolve_identity(
             )
 
         # ③ profile ID → uid（agent.json / legacy alias / configured agent_id）
+        # profile ID 形状先校验：``../x`` / ``a/b`` / ``a:b`` 之类不进文件系统，
+        # 按未知身份处理（不是解析失败）。
+        legacy_prefixed = raw.startswith(identity.LEGACY_ID_PREFIX)
+        profile_id = (
+            raw[len(identity.LEGACY_ID_PREFIX):].strip() if legacy_prefixed else raw
+        )
+        profile_valid = bool(PROFILE_ID_PATTERN.match(profile_id))
+        if legacy_prefixed and not profile_valid:
+            return _resolution(
+                raw, detail=f"legacy 别名的 profile 不合法：{raw!r}"
+            )
         candidates: dict[str, list[str]] = {}
-        pid_for_file = "" if raw.startswith("shepherd:") else raw
+        pid_for_file = profile_id if profile_valid and not legacy_prefixed else ""
         try:
             if pid_for_file:
                 file_uid = identity.stored_uid(pid_for_file)
@@ -758,11 +770,7 @@ def resolve_identity(
                 raw, status=RESOLUTION_FAILED, via="agent_json", detail=str(exc)
             )
 
-        alias_profile = ""
-        if raw.startswith("shepherd:"):
-            alias_profile = raw.split(":", 1)[1].strip()
-        elif ":" not in raw and "/" not in raw and "\\" not in raw:
-            alias_profile = raw
+        alias_profile = profile_id if profile_valid else ""
         try:
             if alias_profile:
                 for alias_uid in _alias_uids(conns, "shepherd", alias_profile):

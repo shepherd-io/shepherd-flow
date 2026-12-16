@@ -153,6 +153,49 @@ def test_profile_and_uid_inputs_are_equivalent_and_idempotent(world):
     assert events_after == events_before
 
 
+def test_legacy_shepherd_alias_still_resolves_to_canonical_uid(world):
+    with IdentityStore() as store:
+        store.upsert_identity(TARGET_UID, kind="agent", handle="alias-141")
+        store.set_legacy_alias("shepherd", "demo-agent", TARGET_UID)
+    resolved = subjects.resolve_identity("shepherd:demo-agent", conn=world["conn"])
+    assert resolved.ok, resolved.to_dict()
+    assert resolved.uid == TARGET_UID
+    result = _assign(world, "shepherd:demo-agent")
+    assert result.ok, result.to_dict()
+    assert result.data["assignee"] == TARGET_UID
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["../escape", "a/b", "a:b", "a\\b", "shepherd:../escape", "shepherd:a/b"],
+)
+def test_invalid_profile_id_is_unknown_and_never_reads_profile_files(
+    world, monkeypatch, bad
+):
+    from shepherd import identity
+
+    # 逃逸目标处放一个会被读到的 agent.json；若命中说明触达了 profile 目录外
+    escape = world["profiles"].parent / "escape" / "agent.json"
+    escape.parent.mkdir(parents=True, exist_ok=True)
+    escape.write_text(json.dumps({"uid": TARGET_UID}), encoding="utf-8")
+
+    def _must_not_read(*args, **kwargs):
+        raise AssertionError(f"不合法 profile ID 不应读 profile 文件：{bad!r}")
+
+    monkeypatch.setattr(identity, "stored_uid", _must_not_read)
+    monkeypatch.setattr(identity, "configured_agent_id", _must_not_read)
+
+    resolved = subjects.resolve_identity(bad, conn=world["conn"])
+    assert not resolved.ok
+    assert resolved.code == "identity_unknown"
+    assert resolved.status == "unknown"
+
+    result = _assign(world, bad)
+    assert not result.ok
+    assert result.code == "identity_unknown"
+    assert _row(world)["assignee"] == ""
+
+
 def test_unassignment_by_empty_string_skips_target_resolution(world):
     assert _assign(world, "demo-agent").ok
     result = _assign(world, "")
