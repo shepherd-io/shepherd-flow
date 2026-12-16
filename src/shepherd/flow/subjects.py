@@ -346,6 +346,9 @@ class Check:
     ok: bool
     code: str = ""
     detail: str = ""
+    #: 机器可读的附加事实（#147：如 ``role_satisfied`` / ``missing_scope`` /
+    #: ``next_action``）。空 dict 表示没有附加事实；不参与 ``ok`` 判定。
+    details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -353,6 +356,7 @@ class Check:
             "ok": self.ok,
             "code": self.code,
             "detail": self.detail,
+            "details": dict(self.details),
         }
 
 
@@ -1161,6 +1165,9 @@ def _check_grant(
     *,
     acting_as: str,
     action: str,
+    project_id: str = "",
+    owner_uid: str = "",
+    conn: sqlite3.Connection | None = None,
 ) -> Check:
     """第四级 · 授权（#51 P5a）—— 只对 ``kind=agent`` 生效。
 
@@ -1204,12 +1211,54 @@ def _check_grant(
     # 否则「退回」等于「永远查不到」。
     dimension = grant_policy.lookup_dimension(scope, acting_as)
     if not grant_policy.has_scope(uid, scope, dimension, grants=grants):
+        detail = (
+            f"action={act} 需要 scope={scope} acting_as={acting_as}："
+            f"现有授权 {len(grants)} 项未覆盖（fail closed）"
+        )
+        # #147 · 诊断：角色已经够做这个 action 时，明确说出「缺的只是全局 grant scope」，
+        # 并给一条可执行的下一次命令。只读角色 / 只加 detail 与 details，**不改**判定
+        # 结果、level/code，也不改变检查顺序（授权级仍先于项目级）。
+        details: dict[str, Any] = {}
+        role_uid = (
+            str(owner_uid or "").strip()
+            if grant_policy.normalize_acting_as(acting_as) == grant_policy.ACTING_AS_OWNER
+            else uid
+        )
+        project_role = ""
+        if project_id and role_uid:
+            try:
+                project_role = str(authz.role_of(role_uid, project_id, conn=conn) or "")
+            except Exception:  # noqa: BLE001 - 无法查角色 ⇒ 保持原错误语义，不误报
+                project_role = ""
+        if project_role and project_role in authz.ROLE_ORDER:
+            satisfied = grant_policy.role_meets_action(project_role, act)
+            details["role_satisfied"] = satisfied
+            details["missing_scope"] = scope
+            details["project_role"] = project_role
+            if satisfied:
+                cmd_actor = str(
+                    owner_uid
+                    or (credential.owner_uid if credential is not None else "")
+                    or ""
+                ).strip()
+                next_action = grant_policy.grants_set_command(
+                    uid,
+                    cmd_actor,
+                    [str(g.scope) for g in grants] + [scope],
+                )
+                details["next_action"] = next_action
+                detail = (
+                    f"action={act} 需要 scope={scope} acting_as={acting_as}："
+                    f"现有授权 {len(grants)} 项未覆盖；role_satisfied=true"
+                    f"（project_role={project_role}，缺的是全局 grant scope）；"
+                    f"next_action={next_action}（fail closed）"
+                )
         return Check(
             LEVEL_GRANT,
             False,
             CODE_GRANT_MISSING,
-            f"action={act} 需要 scope={scope} acting_as={acting_as}："
-            f"现有授权 {len(grants)} 项未覆盖（fail closed）",
+            detail,
+            details,
         )
     return Check(
         LEVEL_GRANT, True, "", f"action={act} scope={scope} acting_as={acting_as}"
@@ -1560,7 +1609,12 @@ def _evaluate(
         and str(action or "").strip()
     ):
         grant_check = _check_grant(
-            credential, acting_as=acting_as, action=str(action).strip()
+            credential,
+            acting_as=acting_as,
+            action=str(action).strip(),
+            project_id=project_id,
+            owner_uid=owner_uid,
+            conn=conn,
         )
         checks.append(grant_check)
         if not grant_check.ok:

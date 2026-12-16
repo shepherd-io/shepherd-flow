@@ -135,6 +135,31 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 - **写隐含读**：持有 `issue:write` 即视为可读 `issue:read`（同资源域，含 `:owner` 变体）。存储仍分开 —— 查 `read` 时也接受同域的 `write`，查 `write` 只认 `write`。
 - **作用域自带身份维度**：`:owner` 后缀的作用域只能以 `owner` 身份授予；把 self 作用域标成 `owner` 会被拒绝（否则「以 owner 身份读 issue」就能靠一个 self 授权伪装出来）。
 
+### 角色 → 所需 self scopes（`SCOPE_MIN_ROLE` 的逆表，#147）
+
+`flow/grant_policy.required_scopes_for_role(role)` 从 `SCOPE_MIN_ROLE` 的 self 组推导
+（唯一推导源，不手抄名单）：某档位需要「最低角色 ≤ 该档位」的全部 self 作用域。
+
+| 项目角色 | 所需 self scopes（累计） | 与默认授权的关系 |
+|---|---|---|
+| `reporter` | `issue:read`, `issue:write`, `project:read`, `file:read` | 默认 7 项的子集 |
+| `developer` | 上一档 + `task:read_own`, `task:work`, `file:write` | **= 默认 7 项**（`DEFAULT_SELF_GRANTS`），不产生噪音 |
+| `maintainer` | 上一档 + `task:manage`, `version:manage`, `project:write`, `issue:archive` | 额外 4 项是 opt-in |
+| `owner` | —（不产出 self 建议） | owner 的能力来自项目角色本身；永不自动授予 |
+
+两条必须记住的语义：
+
+- **scope 是全局的**：授权行挂在 agent 上，不按项目分。提升某项目角色后提示要补的
+  scope（如 `task:manage`），补上之后它在**其他项目**同样生效 —— 提示帮你看清「缺哪
+  几项」，不是「只在这个项目授予」。反过来，授予前也要想到它对所有项目生效。
+- **只提示，绝不自动授予**：`project member add`（CLI）与 `PUT /v1/projects/{projectId}/members/{subjectUid}`
+  成功后只回显 `required_scopes` / `missing_scopes` / `permission_hint`（含 `all_held`
+  与 `next_step`）；`DEFAULT_SELF_GRANTS` 仍是 7 项不变，补授权必须显式走
+  `shepherd ownership grants set --agent <uid> --actor <owner> --grant <scope> ...`
+  （**完整替换**：命令里要带上要保留的全部 scope，由 owner 天花板把关）。human /
+  非 agent 目标不输出 grants 建议。现有授权读不到时显式报 `grants_status=unavailable`
+  且 `missing_scopes=null`（fail closed，不声称 `all held`）。
+
 ---
 
 ## 五、领域层入口（`src/shepherd/identity_ownership.py`）
@@ -423,6 +448,16 @@ authenticated → account_active → ownership → grant → project_authorized 
 拒绝码两档，互不替代（都 403）：`grant_missing`（作用域没授 / 该动作永不授予智能体，
 下一步找 owner 授权）、`owner_forbidden_role`（授权有但 owner 在目标项目角色不够，下一
 步找 owner 提角色）。合并成一个 `forbidden_role` 会把责任指错人。
+
+**`grant_missing` 诊断（#147）**：`has_scope` 失败、但该身份在目标项目的角色已经达到
+`ACTION_MIN_ROLE[action]` 时，`_check_grant` 的 `Check.details` 带上机器可读字段
+`role_satisfied=true`、`missing_scope=<scope>`、`project_role`、`next_action`
+（`shepherd ownership grants set ...`，含现有授权与缺项的并集 —— 该命令是完整替换）；
+`detail` 文本也写明「角色已满足，缺的是全局 grant scope」。角色不满足时只带
+`role_satisfied=false` + `missing_scope`，不建议 `grants set`；无法查角色时保持原
+错误语义（无附加字段）。永不授予（`scope=None`）分支保持原语义，不建议 `grants set`。
+这只是诊断：**不改变**六级 gate 的判定顺序（授权级仍先于项目级）、不放行、不改
+`level`/`code`。
 
 两个**不评估**的口径（不评估 ≠ 通过）：
 
