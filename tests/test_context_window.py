@@ -349,7 +349,7 @@ def test_runtime_policy_honours_plain_disabled(tmp_path):
     assert policy.enabled is False
 
 
-# ── 6. reasoning replay 模型默认跳过破坏性历史压缩（#151e）─────────────
+# ── 6. reasoning replay 跳过压缩改为显式 opt-in（#151e / #167）─────────
 
 
 def _model_cfg(model: str, **compression) -> dict:
@@ -362,12 +362,26 @@ def _model_cfg(model: str, **compression) -> dict:
 @pytest.mark.parametrize(
     "model", ["deepseek-flash", "deepseek-v4.1", "gpt-6.3-astra", "gpt-6"]
 )
-def test_reasoning_replay_models_skip_compression_by_default(model):
+def test_reasoning_models_compress_by_default(model):
+    """压缩是默认标配：flag 缺省 ⇒ reasoning 模型族同样默认 enabled=True（#167）。"""
     policy = compression_policy(_model_cfg(model))
+    assert policy.enabled is True
+    assert policy.reasoning_history_preserved is False
+    assert policy.disabled_reason is None
+    assert "reasoning replay" not in policy.describe()
+
+
+@pytest.mark.parametrize("model", ["deepseek-flash", "gpt-6.3-astra"])
+def test_preserve_reasoning_flag_skips_compression(model):
+    """显式 opt-in：preserve_reasoning_history: true ⇒ 跳过压缩 + 标记原因。"""
+    policy = compression_policy(
+        _model_cfg(model, preserve_reasoning_history=True)
+    )
     assert policy.enabled is False
     assert policy.reasoning_history_preserved is True
     assert policy.disabled_reason == "reasoning_replay"
     assert "reasoning replay" in policy.describe()
+    assert "preserve_reasoning_history" in policy.describe()
     payload = policy.to_json()
     assert payload["enabled"] is False
     assert payload["reasoning_history_preserved"] is True
@@ -375,11 +389,16 @@ def test_reasoning_replay_models_skip_compression_by_default(model):
 
 
 @pytest.mark.parametrize("model", ["deepseek-flash", "gpt-6.3-astra"])
-def test_reasoning_replay_opt_in_by_explicit_declared_true(model):
-    """用户显式把 enabled: true 写进配置 ⇒ 尊重 opt-in，保持 enabled=True。"""
+def test_preserve_reasoning_flag_explicit_enabled_true_wins(model):
+    """flag true + 显式声明 enabled: true ⇒ 用户明确要压缩，优先于 flag。"""
     policy = compression_policy(
-        _model_cfg(model, enabled=True),
-        declared_paths={"context.compression.enabled"},
+        _model_cfg(
+            model, enabled=True, preserve_reasoning_history=True
+        ),
+        declared_paths={
+            "context.compression.enabled",
+            "context.compression.preserve_reasoning_history",
+        },
     )
     assert policy.enabled is True
     assert policy.reasoning_history_preserved is False
@@ -387,31 +406,97 @@ def test_reasoning_replay_opt_in_by_explicit_declared_true(model):
 
 
 @pytest.mark.parametrize("model", ["deepseek-flash", "gpt-6.3-astra"])
-def test_reasoning_replay_explicit_false_is_respected(model):
+def test_flag_false_explicit_false_is_disabled_plainly(model):
     policy = compression_policy(
-        _model_cfg(model, enabled=False),
-        declared_paths={"context.compression.enabled"},
+        _model_cfg(
+            model, enabled=False, preserve_reasoning_history=False
+        ),
+        declared_paths={
+            "context.compression.enabled",
+            "context.compression.preserve_reasoning_history",
+        },
     )
     assert policy.enabled is False
     assert policy.disabled_reason is None
     assert policy.reasoning_history_preserved is True
 
 
-def test_reasoning_replay_declared_paths_none_treated_as_undeclared():
-    policy = compression_policy(_model_cfg("deepseek-flash"), declared_paths=None)
+@pytest.mark.parametrize("model", ["deepseek-flash", "gpt-6.3-astra"])
+def test_flag_true_explicit_false_is_disabled_without_replay_reason(model):
+    """flag true + 显式 enabled: false ⇒ 照旧关（用户自己关的），不标 reasoning_replay。"""
+    policy = compression_policy(
+        _model_cfg(
+            model, enabled=False, preserve_reasoning_history=True
+        ),
+        declared_paths={
+            "context.compression.enabled",
+            "context.compression.preserve_reasoning_history",
+        },
+    )
+    assert policy.enabled is False
+    assert policy.disabled_reason is None
+    assert policy.reasoning_history_preserved is True
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "claude-3-5-sonnet", "deepseek-chat"])
+def test_non_reasoning_model_ignores_preserve_flag(model):
+    """非 reasoning 模型族 + flag true ⇒ 该 flag 不适用，保持默认压缩开、不报错。"""
+    policy = compression_policy(
+        _model_cfg(model, preserve_reasoning_history=True)
+    )
+    assert policy.enabled is True
+    assert policy.reasoning_history_preserved is False
+    assert policy.disabled_reason is None
+
+
+def test_preserve_flag_with_declared_paths_none_disables():
+    """declared_paths=None + flag true + reasoning ⇒ opt-in 已明确，无需 declared。"""
+    policy = compression_policy(
+        _model_cfg("deepseek-flash", preserve_reasoning_history=True),
+        declared_paths=None,
+    )
     assert policy.enabled is False
     assert policy.disabled_reason == "reasoning_replay"
 
 
-@pytest.mark.parametrize(
-    "model", ["gpt-4o", "claude-3-5-sonnet", "deepseek-chat"]
-)
-def test_normal_models_keep_existing_default(model):
-    policy = compression_policy(_model_cfg(model))
+def test_default_flag_with_declared_paths_none_stays_enabled():
+    policy = compression_policy(_model_cfg("deepseek-flash"), declared_paths=None)
     assert policy.enabled is True
-    assert policy.reasoning_history_preserved is False
     assert policy.disabled_reason is None
-    assert "reasoning replay" not in policy.describe()
+
+
+def test_flag_true_with_explicit_false_and_tuning_keys_skips_compression():
+    """flag true + 显式 false + 调参键：v0.2.2 会保守保持开，opt-in 压过它。"""
+    policy = compression_policy(
+        _model_cfg(
+            "deepseek-flash",
+            enabled=False,
+            threshold=0.6,
+            preserve_reasoning_history=True,
+        ),
+        declared_paths={
+            "context.compression.enabled",
+            "context.compression.threshold",
+            "context.compression.preserve_reasoning_history",
+        },
+    )
+    assert policy.enabled is False
+    assert policy.conservative is False
+    assert policy.disabled_reason == "reasoning_replay"
+
+
+def test_flag_false_with_explicit_false_and_tuning_keys_conservatively_enabled():
+    """flag 缺省：conservative 规则恢复 v0.2.2（reasoning 模型族也保守保持开）。"""
+    policy = compression_policy(
+        _model_cfg("deepseek-flash", enabled=False, threshold=0.6),
+        declared_paths={
+            "context.compression.enabled",
+            "context.compression.threshold",
+        },
+    )
+    assert policy.enabled is True
+    assert policy.conservative is True
+    assert policy.disabled_reason is None
 
 
 @pytest.mark.parametrize(
@@ -441,19 +526,36 @@ def test_reasoning_skip_logged_once_per_model(caplog):
 
     reset_window_warnings()
     with caplog.at_level(logging.INFO, logger="shepherd.context.window"):
-        compression_policy(_model_cfg("deepseek-flash"))
-        compression_policy(_model_cfg("deepseek-flash"))
+        compression_policy(_model_cfg("deepseek-flash", preserve_reasoning_history=True))
+        compression_policy(_model_cfg("deepseek-flash", preserve_reasoning_history=True))
     hits = [r for r in caplog.records if "reasoning replay" in r.getMessage()]
     assert len(hits) == 1
 
 
-def test_runtime_reasoning_profile_from_origins(tmp_path):
-    """真实配置文件面：未写 enabled 的 deepseek-flash ⇒ 默认关闭 + 标记。"""
+def test_runtime_reasoning_profile_from_origins_default_enabled(tmp_path):
+    """真实配置文件面：未写 enabled / flag 的 deepseek-flash ⇒ 默认压缩开（#167）。"""
     from shepherd.config_loader import load_profile_config_with_origin
 
     home = _profile_home(
         tmp_path,
         "model:\n  default: deepseek-flash\ncontext:\n  compression:\n    threshold: 0.6\n",
+    )
+    config, origins = load_profile_config_with_origin("alpha", str(home))
+    policy = compression_policy(
+        config, declared_paths=declared_config_paths(origins)
+    )
+    assert policy.enabled is True
+    assert policy.disabled_reason is None
+
+
+def test_runtime_reasoning_profile_from_origins_opt_in(tmp_path):
+    """真实配置文件面：显式 preserve_reasoning_history: true ⇒ 关闭 + 标记。"""
+    from shepherd.config_loader import load_profile_config_with_origin
+
+    home = _profile_home(
+        tmp_path,
+        "model:\n  default: deepseek-flash\ncontext:\n  compression:\n"
+        "    preserve_reasoning_history: true\n",
     )
     config, origins = load_profile_config_with_origin("alpha", str(home))
     policy = compression_policy(

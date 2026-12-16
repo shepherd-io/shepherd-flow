@@ -128,28 +128,34 @@ DeepSeek V4.1（`deepseek-flash` / `deepseek-v4.1*`）在**请求携带 `tools`*
 完整差异表与限制见 [provider-endpoint.md](provider-endpoint.md) §十一；
 验证：`pytest tests/test_openai_responses.py -q`。
 
-#### 3.2 reasoning-replay 模型默认不做破坏性历史压缩（#151e）
+#### 3.2 reasoning-replay 保护是显式 opt-in（#151e / #167）
 
 需要 reasoning replay 的模型族（DeepSeek V4.1：`deepseek-flash` / `deepseek-v4.1*`；
 GPT-6.x：`gpt-6*`）在 `ContextBuilder` 压缩时会走 `_keep_head_tail_turns` 摘掉中段并
-splice 摘要 —— 丢 reasoning 项、破坏 DeepSeek prefix cache。因此：
+splice 摘要 —— 丢 reasoning 项、破坏 DeepSeek prefix cache。但**压缩是默认标配**：
+模型族不能改变默认行为，只有用户显式 opt-in 才跳过（0.2.3 / #167 修正 #165 的默认关闭）。
 
 - 判据真源：`providers/provider_dialect.py::requires_reasoning_history_preserved(model)`
   （复用 `detect_model_family`；`gpt-60` / `deepseek-v4.10` 不命中），
   `context/window.py::compression_policy` 模型感知。
-- `context.compression.enabled` **未显式声明**（`declared_paths` 不含该键；`None` 视为未显式）
-  ⇒ `enabled=False`，策略暴露 `reasoning_history_preserved=True` /
-  `disabled_reason="reasoning_replay"`，`describe()` / `to_json()` / `profile get` 派生事实与
-  一次性日志（按模型去重，不每轮刷）都说明原因；`ContextBuilder` 在 `enabled=False` 时
-  `should_compress()` 恒假，不调用 compressor、不改写 messages。
-- 显式 `context.compression.enabled: true` ⇒ **opt-in**，保持开启（用户承担 reasoning 丢失 /
-  cache 失效风险）；显式 `false` 自然是关。其它模型族行为逐字不变。
+- **默认（`context.compression.preserve_reasoning_history` 缺省或 `false`）** ⇒ 完全沿用
+  v0.2.2：reasoning 模型族同样 `enabled=True`（`conservative` 规则也照 v0.2.2）。
+- **显式 opt-in `preserve_reasoning_history: true`** 且 reasoning 模型族、且
+  `context.compression.enabled` 未显式声明 `true`、且当前原本会启用 ⇒ `enabled=False`，
+  策略暴露 `reasoning_history_preserved=True` / `disabled_reason="reasoning_replay"`，
+  `describe()` / `to_json()` / `profile get` 派生事实与一次性日志（按模型去重，不每轮刷）
+  都说明原因；`ContextBuilder` 在 `enabled=False` 时 `should_compress()` 恒假，不调用
+  compressor、不改写 messages。
+- 显式 `context.compression.enabled: true` ⇒ 优先于该 flag，保持开启（用户承担 reasoning
+  丢失 / cache 失效风险）；显式 `false` ⇒ 照旧关且 `disabled_reason=None`（用户自己关的）。
+- 非 reasoning 模型族设 flag ⇒ 不适用，保持默认压缩开，不报错。
 - 与调用前预算闸（#148b）的关系：不压缩时如果仍然超窗（`估算 + 输出预算 > 窗口`），
   `core/loop.py` 在调用前结构化拒绝（`exit_reason=context_overflow` 带诊断数字），
   而不是发出请求换回 400。
-- 测试：`tests/test_context_window.py`（默认跳过 / 显式 true opt-in / 显式 false / `None`
-  declared_paths / 普通模型不变 / helper 边界 / 日志一次）与
-  `tests/test_message_processing.py`（`enabled=False` 时 compressor 不被调用、messages 不被改写）。
+- 测试：`tests/test_context_window.py`（默认开 / flag true 跳过 / 显式 true 优先 /
+  显式 false / 非 reasoning 族不适用 / `declared_paths=None` / 保守规则回归 / helper 边界 /
+  日志一次 / 真实配置 origin 面）与 `tests/test_message_processing.py`（`enabled=False` 时
+  compressor 不被调用、messages 不被改写）。
 
 ### 4. 截断与真·空必须分流
 

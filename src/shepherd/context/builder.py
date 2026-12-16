@@ -746,7 +746,10 @@ class ContextBuilder:
         if self.compression.enabled:
             return ""
         if self.compression.disabled_reason == DISABLED_REASON_REASONING_REPLAY:
-            return " · 压缩已关（reasoning replay 保护，跳过历史重写）"
+            return (
+                " · 压缩已关（preserve_reasoning_history 显式 opt-in："
+                "reasoning replay 保护，跳过历史重写）"
+            )
         return " · 压缩已关"
 
     def estimate_system_tokens(self, ctx: AgentContext) -> int:

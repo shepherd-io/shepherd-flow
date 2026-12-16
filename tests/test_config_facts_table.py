@@ -77,6 +77,7 @@ def test_compression_keys_left_the_dead_section(generator):
     dead_section = text.split("## 死键（无消费者，改了不生效）", 1)[1].split("## 进程矩阵", 1)[0]
     for key in (
         "context.compression.enabled",
+        "context.compression.preserve_reasoning_history",
         "context.compression.threshold",
         "context.compression.target_ratio",
         "context.compression.protect_last_n",

@@ -249,6 +249,10 @@ DEFAULT_CONFIG: dict = {
             # 压缩后保留的近期尾部比例 / 至少保留的近期消息条数
             "target_ratio": 0.20,
             "protect_last_n": 20,
+            # 显式 opt-in：true ⇒ 需要 reasoning replay 的模型族（DeepSeek V4.1 /
+            # GPT-6.x）跳过破坏性历史压缩（保护 reasoning 项 / prefix cache）。
+            # 默认 false = 压缩是标配，模型族不改变默认；显式 enabled: true 优先。
+            "preserve_reasoning_history": False,
         },
         "prompt_caching": {
             "enabled": True,
