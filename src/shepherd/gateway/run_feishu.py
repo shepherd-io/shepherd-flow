@@ -1842,18 +1842,44 @@ def _bl_lines_on_host(host: str, definitions: dict) -> list[tuple[str, str, str]
     return out
 
 
+# 回顾 / 状态 / 解释 / 续接 —— 这些消息**不是**新工作流请求（issue #136）。
+# 动机：漏命中反问曾经对「动作动词开头」一律放行，且反问块要求模型「本轮只做澄清」，
+# 结果把「为什么停了 / 刚才结果如何 / 继续之前那个」这类回看消息也拦下反问。
+# 命中这里 ⇒ 直接判非弱信号（即使字面碰巧带创建词，如「为什么需要重新设计」）。
+_BL_RETROSPECTIVE_RE = re.compile(
+    r"为什么|为啥|怎么(?:回事|停了|没有|还没|样了)|什么情况|"
+    r"刚才|刚刚|之前|前面|上一个|上次|那个|"
+    r"结果如何|结果怎么样|结果怎样|什么结果|怎么样了|"
+    r"进度|到哪(?:里|儿|了)?|哪里(?:失败|报错|出错)|哪儿(?:失败|报错)|"
+    r"失败|报错|错误|问题在哪|"
+    r"还在跑|还在吗|完成了?吗|好了吗|结束了吗|成功了吗|"
+    r"继续|接着|然后呢|"
+    r"解释|说明|回顾|总结|状态",
+    re.IGNORECASE,
+)
+
+
 def _bl_miss_is_weak(text: str) -> bool:
-    """漏命中是否**值得反问**（弱信号判据 · 设计 §5.6）。
+    """漏命中是否**值得反问**（弱信号判据 · 设计 §5.6 / issue #136）。
 
     「未命中」绝大多数本来就不该命中 ⇒ 不能把 ``candidates == []`` 一律当漏命中。
-    判据与流程侧**同一套**（复用本文件既有语义正则，不另起一套）：消息看起来
-    **是在要求做一件事**（提需求 / 显式点名流程 / 动作指令）才算弱信号。
+    判据与流程侧**同一套**（复用本文件既有语义正则，不另起一套）：
+
+    - **只是**显式的新工作流请求才算弱信号 —— 提需求 / 创建语义
+      （``_CREATE_SEMANTIC_RE``）或显式点名流程（``_EXPLICIT_FLOW_REQUEST_RE``）；
+    - 单独的「动作动词前缀」（检查一下 / 看看 / 清理 …）**不再**构成弱信号：
+      动作指令是执行动作，不是要开新流程；
+    - 回顾 / 状态 / 解释 / 续接类消息（为什么停了、刚才结果如何、继续之前那个、
+      进度、哪里失败）一律 False —— 它们在追问既有工作，不该被打断反问。
     """
     body = text or ""
+    if not body.strip():
+        return False
+    if _BL_RETROSPECTIVE_RE.search(body):
+        return False
     return bool(
         _CREATE_SEMANTIC_RE.search(body)
         or _EXPLICIT_FLOW_REQUEST_RE.search(body)
-        or _ACTION_VERB_PREFIX_RE.match(body)
     )
 
 
@@ -1977,19 +2003,33 @@ def _business_line_path(
         )
         ask_part = "" if flow_asking else plan.text
     elif hit.decision == "none":
+        # 漏命中路由（issue #136）：**只有**「显式新工作流请求 ∧ 候选不唯一 ∧ 无既有
+        # 容器 ∧ flow 没在反问」才反问。其余情况照常处理并在事件里记下 reason，
+        # 绝不因一个动作动词 / 唯一候选 / 已有 story 打断用户。
         options = _bl_lines_on_host(host, definitions)
-        if options and not flow_asking and _bl_miss_is_weak(text):
-            # 漏命中 + 弱信号 ⇒ 反问（§5.6）。**不自动建裸容器**：
+        if flow_asking:
+            hit.reason = "flow_asking"
+        elif story_id:
+            hit.reason = "existing_story"
+        elif len(options) < 2:
+            hit.reason = "single_option"
+        elif not _bl_miss_is_weak(text):
+            hit.reason = "not_weak_retrospective"
+        else:
+            # 真·模糊的新请求（≥2 个候选）⇒ 反问（§5.6）。**不自动建裸容器**：
             # 与 flow 侧一致，关键词只是线索，建单由模型确认后执行。
-            container = story_id
-            hit.decision = "asked"
-            ask_part = _build_business_line_miss_prompt(host, options, container or "")
-            _pending_business_line[(chat_id, user_id)] = (
-                frozenset(key for key, _, _ in options),
-                [],
-                _BL_ASK_MISS,
-                time.time(),
-            )
+            prompt = _build_business_line_miss_prompt(host, options, story_id or "")
+            if prompt:
+                hit.decision = "asked"
+                hit.reason = "weak_signal"
+                ask_part = prompt
+                # 只有真的发出了反问才写 pending（下一条无关消息不会被误消费）。
+                _pending_business_line[(chat_id, user_id)] = (
+                    frozenset(key for key, _, _ in options),
+                    [],
+                    _BL_ASK_MISS,
+                    time.time(),
+                )
 
     # ── 采集：任何一次判定都落一条事件（append-only；失败静默，绝不阻塞主流程）──
     try:
