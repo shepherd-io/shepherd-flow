@@ -32,10 +32,12 @@ from ..config_loader import (
 from ..profiles import load_profile, list_profiles as _list_profile_names
 from ..providers import (
     FINISH_LENGTH,
+    MODEL_FAMILY_DEEPSEEK_V41,
     REASONING_BLOCK_KEYS,
     REASONING_BLOCK_TYPES,
     REASONING_FIELDS,
     ProviderRegistry,
+    detect_model_family,
     normalise_finish_reason,
     normalize_base_url,
     resolve_api_style,
@@ -559,6 +561,13 @@ class LLM:
 
     async def _chat_openai(self, messages, tools, system, model=None):
         url = f"{self.base_url}/chat/completions"
+        effective_model = model or self.model
+        # DeepSeek V4.1 在**带 tools 的请求**里要求把上一轮 assistant 的
+        # reasoning_content 原样回传（否则 400 或推理链断裂）；其它模型既不发
+        # 响应里的 reasoning（保持旧行为），也不接收入参（逐字兼容）。
+        replay_reasoning = bool(tools) and (
+            detect_model_family(effective_model) == MODEL_FAMILY_DEEPSEEK_V41
+        )
         msgs = []
         if system:
             msgs.append({"role": "system", "content": system})
@@ -573,13 +582,23 @@ class LLM:
                 )
                 _tool_uses = [b for b in _parts if b.get("type") == "tool_use"]
                 _tool_results = [b for b in _parts if b.get("type") == "tool_result"]
-                # 思考块（Anthropic 协议专有）：OpenAI 协议侧**不回传**
-                # （DeepSeek 等会直接 400：不接受 reasoning_content 入参）。
+                # 思考块 → OpenAI 侧 ``reasoning_content``（仅 DeepSeek V4.1 且
+                # 本次请求带 tools）：多个 thinking 块按出现顺序用换行拼接，
+                # 保留原文。其它模型忽略思考块（旧行为：不回传）。
+                _reasoning_text = ""
+                if role == "assistant" and replay_reasoning:
+                    _reasoning_text = "\n".join(
+                        body for body in (
+                            str(b.get("thinking") or "")
+                            for b in _parts
+                            if b.get("type") in REASONING_BLOCK_TYPES
+                        ) if body
+                    )
                 if role == "assistant" and _tool_uses:
                     # 🔴 模型自己的工具调用必须原样回传：丢了这一段，模型下一轮
                     # 只看到「空 assistant + 空 user」，会以为工具没调过 ⇒ 同一
                     # 个工具同样的参数再调一次，直到 max_turns（实测循环 60 轮）。
-                    msgs.append({
+                    assistant_msg: dict[str, Any] = {
                         "role": "assistant",
                         "content": text or None,
                         "tool_calls": [
@@ -595,7 +614,10 @@ class LLM:
                             }
                             for b in _tool_uses
                         ],
-                    })
+                    }
+                    if _reasoning_text:
+                        assistant_msg["reasoning_content"] = _reasoning_text
+                    msgs.append(assistant_msg)
                     continue
                 if _tool_results:
                     # 工具结果在 OpenAI 协议里是独立的 ``tool`` 消息，靠
@@ -610,11 +632,14 @@ class LLM:
                     if text:
                         msgs.append({"role": role, "content": text})
                     continue
-                msgs.append({"role": role, "content": text})
+                plain_msg: dict[str, Any] = {"role": role, "content": text}
+                if _reasoning_text:
+                    plain_msg["reasoning_content"] = _reasoning_text
+                msgs.append(plain_msg)
             else:
                 msgs.append({"role": role, "content": str(content)})
         payload: dict[str, Any] = {
-            "model": model or self.model,
+            "model": effective_model,
             "messages": msgs,
         }
         # 同上：新模型族（o 系 / gpt-5）走 ``max_completion_tokens``，
@@ -649,6 +674,16 @@ class LLM:
                 {"id": tc.get("id", ""), "name": f.get("name", ""), "input": args}
             )
         usage = data.get("usage", {})
+        # 思考字段名由方言声明（DeepSeek 走 OpenAI 协议时在 ``reasoning_content``，
+        # 有的网关叫 ``reasoning``）；取到哪个算哪个，取不到就是空。
+        reasoning_text = str(_first_value(msg, REASONING_FIELDS) or "")
+        # 仅 DeepSeek V4.1 把 reasoning 保留为 thinking 块（供下一轮带 tools
+        # 的请求回传 reasoning_content）；其它模型仍丢弃，保持旧行为。
+        thinking_blocks: list[dict[str, Any]] = []
+        if reasoning_text and (
+            detect_model_family(effective_model) == MODEL_FAMILY_DEEPSEEK_V41
+        ):
+            thinking_blocks.append({"type": "thinking", "thinking": reasoning_text})
         return {
             "content": content,
             "tool_calls": tool_calls,
@@ -658,11 +693,9 @@ class LLM:
             },
             # 可观测性字段（缺省 "" / 0）· Observability fields.
             "finish_reason": normalise_finish_reason(choice.get("finish_reason")),
-            # 思考字段名由方言声明（DeepSeek 走 OpenAI 协议时在 ``reasoning_content``，
-            # 有的网关叫 ``reasoning``）；取到哪个算哪个，取不到就是 0。
-            "reasoning_len": len(
-                str(_first_value(msg, REASONING_FIELDS) or "")
-            ),
+            # ``reasoning_len`` 始终是完整 reasoning 长度（含非 V4.1 模型）。
+            "reasoning_len": len(reasoning_text),
+            "thinking_blocks": thinking_blocks,
         }
 
     async def _post(self, url, payload):

@@ -76,7 +76,33 @@ tool_calls == []                         （也没有工具调用）
 `from_merged_config` 读合并后的 `model.reasoning_effort`（默认值唯一真源在
 `config_loader.DEFAULT_CONFIG`）。
 
-### 3. 截断与真·空必须分流
+### 3. DeepSeek V4.1 reasoning_content 回放
+
+DeepSeek V4.1（`deepseek-flash` / `deepseek-v4.1*`）在**请求携带 `tools`** 时，要求把
+上一轮 assistant 的 `reasoning_content` 完整回传，否则直接 400 或丢失推理链。规则
+（出处：官方 docs 2026-12-16）：
+
+- **响应解析**：`src/shepherd/core/llm.py::_chat_openai` 取出思考文本（`REASONING_FIELDS`
+  声明的 `reasoning_content` / `reasoning`），**仅当**模型族为 `deepseek_v4.1`
+  （`detect_model_family`）且文本非空时，返回 `thinking_blocks=[{"type": "thinking",
+  "thinking": <text>}]`（OpenAI 格式，不伪造 `signature`）；`reasoning_len` 仍记录完整
+  长度（所有模型）。`content` 只放最终正文，思考文本不混入用户可见内容。
+- **请求转换**：assistant 消息的 content blocks 里含思考块（`REASONING_BLOCK_TYPES`：
+  `thinking` / `redacted_thinking`）时，**仅当本次请求带 `tools` 且模型族为
+  `deepseek_v4.1`**，在生成的 assistant message 上加 `reasoning_content`；多个思考块
+  按出现顺序用 `"\n"` 拼接、保留原文；`tool_calls` / `content` 结构不变。
+- **`tools` 为空/None（如 closeout 轮）不回传**：按「requests carrying tools」条件。
+- **其它模型逐字兼容**：`gpt-4o` / GPT-6.x / 其它 `openai_chat` 模型忽略思考块、
+  不回传 `reasoning_content`，请求体与改动前一致；`_chat_anthropic` 行为不变
+  （它走自己的 `thinking` 块 + `signature` 回传）。
+- **跨轮**：`src/shepherd/core/loop.py` 把 `result["thinking_blocks"]` 放在 assistant
+  消息最前面回传，下一轮 `_chat_openai` 据此取回思考文本；thinking 块本身已进 assistant 消息，
+  不改用户可见正文或工具结果。
+
+已知边界：这不是「思考内容必须常驻历史」的通用机制——只处理现有工具调用流程；历史压缩
+策略与 `openai_responses` 路径不在本条范围内。
+
+### 4. 截断与真·空必须分流
 
 两者病因不同，处置也必须不同：
 
@@ -86,7 +112,7 @@ tool_calls == []                         （也没有工具调用）
 
 条件必须显式：**仅 `length` 触发续写**，且有次数上限，避免变成无限循环。
 
-### 4. 退出原因与用户可见反馈
+### 5. 退出原因与用户可见反馈
 
 空返回**不得**被上报为"正常完成"——否则消费方（总结、状态播报）无从解释，用户只看到空白。
 
@@ -111,7 +137,10 @@ tool_calls == []                         （也没有工具调用）
    - **不再**出现 `exit=empty_content`（应由续写路径接管）
 2. **正向对照**：正常文本回复（`completion_tokens < max_tokens`）行为逐字不变
 3. **参数化**：配置显式声明输出预算 ⇒ payload 实测生效；不声明 ⇒ 沿用默认值
-4. **全量回归**：`pytest` 全绿 + 文档门禁（`scripts/check-docs.sh`）与内容合规检查通过
+4. **reasoning_content 回放**：`tests/test_deepseek_reasoning_replay.py` —— V4.1 带 tools 回传
+   / 无 tools 不回传 / 非 V4.1（gpt-4o、GPT-6.x）请求体不出现 `reasoning_content` /
+   多 thinking 块按序拼接 / loop 端到端第二轮 payload 带 `reasoning_content`
+5. **全量回归**：`pytest` 全绿 + 文档门禁（`scripts/check-docs.sh`）与内容合规检查通过
 
 ## 六、已知限制
 
