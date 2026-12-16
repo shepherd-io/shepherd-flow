@@ -277,6 +277,11 @@ CODE_LAST_OWNER = "last_owner"
 CODE_SELF_ESCALATION = "self_escalation"
 CODE_GRANT_TO_SUB_AGENT = "grant_to_sub_agent"
 CODE_PENDING_HUMAN_APPROVAL = "pending_human_approval"
+# #149 · 项目成员写路径的身份标识解析拒绝码（真源 ``flow/subjects``，400 一档）。
+# 解析不了就是解析不了 —— 不伪装成 member_not_found（那是「查无此成员」的语义）。
+CODE_IDENTITY_UNKNOWN = "identity_unknown"
+CODE_IDENTITY_AMBIGUOUS = "identity_ambiguous"
+CODE_IDENTITY_RESOLUTION_FAILED = "identity_resolution_failed"
 
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
@@ -407,6 +412,10 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         # #128 · 项目成员管理
         CODE_MEMBER_NOT_FOUND,
         CODE_INVALID_ROLE,
+        # #149 · 成员写路径身份标识解析（400 一档；identity_disabled 复用外部身份解析码）
+        CODE_IDENTITY_UNKNOWN,
+        CODE_IDENTITY_AMBIGUOUS,
+        CODE_IDENTITY_RESOLUTION_FAILED,
         CODE_LAST_OWNER,
         CODE_SELF_ESCALATION,
         CODE_GRANT_TO_SUB_AGENT,
@@ -508,6 +517,10 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_AMBIGUOUS_BINDING: "this external identity is claimed by more than one uid",
     CODE_IDENTITY_BINDING_DANGLING: "a binding points at an unknown uid",
     CODE_IDENTITY_LEDGER_UNAVAILABLE: "identity ledger is unreadable",
+    # #149 · 成员写路径身份标识解析（绝不伪装成 member_not_found）
+    CODE_IDENTITY_UNKNOWN: "this identity identifier does not resolve to any known account",
+    CODE_IDENTITY_AMBIGUOUS: "this identity identifier resolves to more than one uid",
+    CODE_IDENTITY_RESOLUTION_FAILED: "identity resolution failed; retry or repair the ledger",
     # #93a · 智能体自助注册
     CODE_ENROLLMENT_NOT_CONFIGURED: "agent enrollment is not configured on this server",
     CODE_INVALID_ASSERTION: "issuer assertion is malformed or its claims are invalid",
@@ -998,8 +1011,11 @@ __all__ = [
     "CODE_HUMAN_AUTHORIZATION_REQUIRED",
     "CODE_IDENTITY_BINDING_DANGLING",
     "CODE_IDENTITY_DISABLED",
+    "CODE_IDENTITY_AMBIGUOUS",
     "CODE_IDENTITY_LEDGER_UNAVAILABLE",
     "CODE_IDENTITY_NOT_HUMAN",
+    "CODE_IDENTITY_RESOLUTION_FAILED",
+    "CODE_IDENTITY_UNKNOWN",
     "CODE_TENANT_NOT_ALLOWED",
     "CODE_UNKNOWN_ISSUER",
     "CODE_IDEMPOTENCY_IN_PROGRESS",

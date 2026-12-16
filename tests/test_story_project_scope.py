@@ -78,6 +78,20 @@ def env(tmp_path, monkeypatch):
 @pytest.fixture
 def project(env):
     """一个**双路径**项目：primary + secondary（含别名）."""
+    # #149：成员写路径走 canonical 解析 ⇒ 测试占位 created_by="human" 需可解析
+    _c = sqlite3.connect(flow_db.DB_PATH)
+    try:
+        _c.execute(
+            "CREATE TABLE IF NOT EXISTS accounts (uid TEXT PRIMARY KEY,"
+            " kind TEXT NOT NULL DEFAULT 'human',"
+            " status TEXT NOT NULL DEFAULT 'active',"
+            " owner_uid TEXT NOT NULL DEFAULT '',"
+            " authz_epoch INTEGER NOT NULL DEFAULT 0)"
+        )
+        _c.execute("INSERT OR REPLACE INTO accounts (uid, kind) VALUES ('human', 'human')")
+        _c.commit()
+    finally:
+        _c.close()
     P.create_project("shepherd", description="框架本体", created_by="human", project_key="SHPR")
     P.add_path("shepherd", FLOW_PATH, name="flow", role="primary")
     P.add_path("shepherd", FLUTE_PATH, name="flute", role="secondary")

@@ -833,6 +833,25 @@ def resolve_identity(
         _close_conns(conns, conn)
 
 
+def resolve_member_identity(
+    identifier: str, *, conn: sqlite3.Connection | None = None
+) -> IdentityResolution:
+    """成员写边界解析（#149）：:func:`resolve_identity` 的写路径严版。
+
+    未绑定的 ``human:<external_id>`` 在 #141 里保留为 legacy canonical 形（供存量
+    行等价比较）；但**新写入**该形态等于制造 legacy UID ⇒ 写边界按 ``unknown`` 拒。
+    其余语义完全继承 ``resolve_identity``（同一解析器，不另起一套）。
+    """
+    resolution = resolve_identity(identifier, conn=conn)
+    if resolution.ok and resolution.via == "legacy_human":
+        return _resolution(
+            resolution.identifier,
+            via="legacy_human",
+            detail=f"human:<external_id> 尚未绑定到任何账号：{identifier}",
+        )
+    return resolution
+
+
 def canonical_uid(identifier: str, *, conn: sqlite3.Connection | None = None) -> str:
     """解析成功返回 canonical UID，否则空串（读路径用的安静包装）。"""
     resolution = resolve_identity(identifier, conn=conn)

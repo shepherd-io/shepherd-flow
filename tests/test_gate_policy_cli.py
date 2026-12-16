@@ -35,10 +35,22 @@ import shepherd.cli as cli
 
 @pytest.fixture()
 def world(tmp_path, monkeypatch):
-    """隔离的 flow.db（跑过 ``ensure_schema``）+ 一个真实项目。"""
+    """隔离的 flow.db（跑过 ``ensure_schema``）+ 一个真实项目。
+
+    #149：``create_project`` 的 ``created_by`` 走写边界解析 —— ``human:tester``
+    必须绑定到账本里的 active human 才能解析成 canonical UID。身份账本同样
+    落在 ``tmp_path``（``SHEPHERD_IDENTITY_DB``），不碰生产身份库。
+    """
+    from shepherd.identity_store import IdentityStore
+
     db_path = tmp_path / "flow.db"
     monkeypatch.setattr(flow_db, "DB_PATH", str(db_path), raising=False)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", str(db_path), raising=False)
+    identity_path = tmp_path / "identity.db"
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(identity_path))
+    with IdentityStore(str(identity_path)) as store:
+        store.create_identity("human", uid="0000000000000002", handle="gate-tester")
+        store.bind("feishu", "open_id", "tester", "0000000000000002")
     flow_db.ensure_schema()
     project = P.create_project("gate-demo", created_by="human:tester", project_key="GATE")
     return {"path": db_path, "project": project}

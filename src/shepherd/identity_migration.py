@@ -82,8 +82,13 @@ def _connect_existing(path: str) -> sqlite3.Connection | None:
 
 def _load_identity_facts(
     conn: sqlite3.Connection,
-) -> tuple[set[str], dict[str, set[str]]]:
-    """读 (identities uid 集合, profile → distinct uid 集合)。"""
+) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]]]:
+    """读 (identities uid 集合, profile → distinct uid 集合, external_id → uid 集合)。
+
+    ``bindings`` 来自 active ``account_bindings``（``revoked_at`` 空 / NULL 才是活行）：
+    legacy ``human:<external_id>`` 成员行按它解析成 canonical UID（#149）。
+    只用传入的 ``conn``，不碰全局路径。
+    """
     identity_uids: set[str] = set()
     if guard.has_table(conn, "identities"):
         for row in conn.execute("SELECT uid FROM identities"):
@@ -97,7 +102,18 @@ def _load_identity_facts(
             uid = str(row[1] or "").strip()
             if profile and uid:
                 aliases.setdefault(profile, set()).add(uid)
-    return identity_uids, aliases
+    bindings: dict[str, set[str]] = {}
+    if guard.has_table(conn, "account_bindings"):
+        columns = guard.table_columns(conn, "account_bindings")
+        sql = "SELECT external_id, uid FROM account_bindings"
+        if "revoked_at" in columns:
+            sql += " WHERE revoked_at IS NULL OR revoked_at = ''"
+        for row in conn.execute(sql):
+            external = str(row[0] or "").strip()
+            uid = str(row[1] or "").strip()
+            if external and uid:
+                bindings.setdefault(external, set()).add(uid)
+    return identity_uids, aliases, bindings
 
 
 def _validate_active_human(conn: sqlite3.Connection, by: str) -> None:
@@ -150,8 +166,10 @@ def _scan(
     flow_conn: sqlite3.Connection,
     identity_uids: set[str],
     aliases: dict[str, set[str]],
+    bindings: dict[str, set[str]] | None = None,
 ) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
     """扫描 active 成员行并分类（不改库）。"""
+    bindings = bindings or {}
     rows = flow_conn.execute(
         "SELECT id, project_id, uid, role FROM project_members"
         " WHERE revoked_at_ms IS NULL ORDER BY project_id, id"
@@ -176,7 +194,13 @@ def _scan(
         if uid.startswith("cli:"):
             skipped.append({**base, "reason": SKIP_CLI})
             continue
-        matched = sorted(aliases.get(uid, set()))
+        if uid.lower().startswith("human:"):
+            # #149：legacy ``human:<external_id>`` 按 active account_bindings 解析
+            # （1 个 → 候选；多个 → ambiguous；0 个 → unresolved，绝不猜）
+            external = uid.split(":", 1)[1].strip()
+            matched = sorted(bindings.get(external, set())) if external else []
+        else:
+            matched = sorted(aliases.get(uid, set()))
         if not matched:
             skipped.append({**base, "reason": SKIP_UNRESOLVED})
             continue
@@ -356,8 +380,10 @@ def migrate_member_aliases(
             flow_conn.execute("BEGIN IMMEDIATE")
             in_tx = True
 
-        identity_uids, aliases = _load_identity_facts(id_conn)
-        scanned, skipped, candidates = _scan(flow_conn, identity_uids, aliases)
+        identity_uids, aliases, bindings = _load_identity_facts(id_conn)
+        scanned, skipped, candidates = _scan(
+            flow_conn, identity_uids, aliases, bindings
+        )
         skipped_counts = {reason: 0 for reason in SKIP_REASONS}
         for item in skipped:
             skipped_counts[item["reason"]] = skipped_counts.get(item["reason"], 0) + 1

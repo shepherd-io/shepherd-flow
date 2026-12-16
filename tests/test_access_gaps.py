@@ -27,9 +27,15 @@ def _flow_db(path):
                 CHECK (status IN ('active','revoked')),
             authz_epoch INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL,
             expires_at_ms INTEGER, revoked_at_ms INTEGER);
+        CREATE TABLE accounts (uid TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'human',
+            status TEXT NOT NULL DEFAULT 'active', owner_uid TEXT NOT NULL DEFAULT '',
+            authz_epoch INTEGER NOT NULL DEFAULT 0);
         """
     )
     conn.execute("INSERT INTO projects (id, name) VALUES ('P-1', 'p1')")
+    # #149：成员写路径走 canonical 解析 ⇒ 测试里的 uid 需在账号表可解析
+    for uid in ("U-OWNER", "U-OTHER", "U-DEV", "U-OUTSIDER"):
+        conn.execute("INSERT INTO accounts (uid, kind) VALUES (?, 'human')", (uid,))
     conn.commit()
     conn.close()
     return str(path)
@@ -38,6 +44,7 @@ def _flow_db(path):
 def test_first_owner_bootstraps_only_when_empty(tmp_path):
     db = _flow_db(tmp_path / "flow.db")
     with sqlite3.connect(db) as conn:
+        conn.row_factory = sqlite3.Row
         authz.bootstrap_owner("P-1", "U-OWNER", conn=conn)
         conn.commit()
         assert [m["uid"] for m in authz.list_members("P-1", conn=conn)] == ["U-OWNER"]
@@ -49,6 +56,7 @@ def test_first_owner_bootstraps_only_when_empty(tmp_path):
 def test_member_grant_and_last_owner_protection(tmp_path):
     db = _flow_db(tmp_path / "flow.db")
     with sqlite3.connect(db) as conn:
+        conn.row_factory = sqlite3.Row
         authz.bootstrap_owner("P-1", "U-OWNER", conn=conn)
         authz.grant("P-1", "U-DEV", "developer", granted_by="U-OWNER", conn=conn)
         assert {m["uid"] for m in authz.list_members("P-1", conn=conn)} == {"U-OWNER", "U-DEV"}
@@ -63,6 +71,7 @@ def test_member_grant_and_last_owner_protection(tmp_path):
 def test_member_grant_requires_member_granter(tmp_path):
     db = _flow_db(tmp_path / "flow.db")
     with sqlite3.connect(db) as conn:
+        conn.row_factory = sqlite3.Row
         authz.bootstrap_owner("P-1", "U-OWNER", conn=conn)
         with pytest.raises(authz.AuthzError) as exc:
             authz.grant("P-1", "U-DEV", "developer", granted_by="U-OUTSIDER", conn=conn)

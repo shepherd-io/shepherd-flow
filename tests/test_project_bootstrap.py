@@ -19,6 +19,8 @@ from shepherd.flow import authz
 from shepherd.flow import db as flow_db
 from shepherd.flow import projects as P
 
+OU1_UID = "0000000000000002"
+
 
 @pytest.fixture()
 def flow_env(tmp_path, monkeypatch):
@@ -29,6 +31,33 @@ def flow_env(tmp_path, monkeypatch):
             monkeypatch.setattr(mod, "DB_PATH", flow_path)
             monkeypatch.setattr(mod, "FLOW_DB_PATH", flow_path)
     flow_db.ensure_schema()
+    # #149：建项目 owner 成员走 canonical 解析 ⇒ ou_1 绑定到身份账本里的 active human
+    from shepherd.identity_store import IdentityStore
+
+    from shepherd.identity_store import IdentityStoreError
+
+    with IdentityStore() as store:
+        try:
+            store.create_identity("human", uid=OU1_UID, handle="boot-ou1")
+        except IdentityStoreError:
+            pass  # 同进程其它用例已建过（身份账本跨用例共享）
+        store.bind("feishu", "open_id", "ou_1", OU1_UID)
+    # #149：建项目 agent 成员走 canonical 解析 ⇒ 测试用 agent-x 需在账号表可解析
+    conn = sqlite3.connect(flow_path)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS accounts (uid TEXT PRIMARY KEY,"
+            " kind TEXT NOT NULL DEFAULT 'agent',"
+            " status TEXT NOT NULL DEFAULT 'active',"
+            " owner_uid TEXT NOT NULL DEFAULT '',"
+            " authz_epoch INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO accounts (uid, kind) VALUES ('agent-x', 'agent')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return flow_path
 
 
@@ -48,7 +77,7 @@ def _members(path: str, project_id: str) -> dict[str, str]:
 
 def test_creator_becomes_owner(flow_env):
     project = P.create_project("甲项目", created_by="human:ou_1", project_key="AAA")
-    assert _members(flow_env, project.id) == {"human:ou_1": "owner"}
+    assert _members(flow_env, project.id) == {OU1_UID: "owner"}
 
 
 def test_ai_creator_gets_maintainer_next_to_human_owner(flow_env):
@@ -56,7 +85,7 @@ def test_ai_creator_gets_maintainer_next_to_human_owner(flow_env):
         "乙项目", created_by="human:ou_1", agent_uid="agent-x", project_key="BBB"
     )
     assert _members(flow_env, project.id) == {
-        "human:ou_1": "owner",
+        OU1_UID: "owner",
         "agent-x": "maintainer",
     }
 

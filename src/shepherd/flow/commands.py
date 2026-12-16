@@ -307,6 +307,11 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_GRANT_TO_SUB_AGENT: 403,
     CODE_PENDING_HUMAN_APPROVAL: 409,
     CODE_SELF_APPROVAL: 403,
+    # #149 · 成员/身份标识解析失败：#141 的 resolver 码（400 一档 —— 标识本身解析不了）
+    subjects.CODE_IDENTITY_UNKNOWN: 400,
+    subjects.CODE_IDENTITY_AMBIGUOUS: 400,
+    subjects.CODE_IDENTITY_DISABLED: 400,
+    subjects.CODE_IDENTITY_RESOLUTION_FAILED: 400,
     CODE_ALREADY_CLAIMED: 409,
     CODE_NO_ACTIVE_CLAIM: 409,
     CODE_STALE_FENCE: 409,
@@ -2816,6 +2821,11 @@ _AUTHZ_MEMBER_ERRORS: dict[str, str] = {
     authz.CODE_GRANT_NOT_FOUND: CODE_INVALID_ARGUMENT,
     authz.CODE_GRANT_CLOSED: CODE_INVALID_ARGUMENT,
     authz.CODE_AUTHZ_UNAVAILABLE: CODE_INTERNAL_ERROR,
+    # #149 · 成员标识解析失败：原样透出 resolver 的 distinct 码，不伪装成 member_not_found
+    subjects.CODE_IDENTITY_UNKNOWN: subjects.CODE_IDENTITY_UNKNOWN,
+    subjects.CODE_IDENTITY_AMBIGUOUS: subjects.CODE_IDENTITY_AMBIGUOUS,
+    subjects.CODE_IDENTITY_DISABLED: subjects.CODE_IDENTITY_DISABLED,
+    subjects.CODE_IDENTITY_RESOLUTION_FAILED: subjects.CODE_IDENTITY_RESOLUTION_FAILED,
 }
 
 _MEMBER_SELECT = "SELECT id, uid, role, granted_by, granted_at_ms FROM project_members"
@@ -2824,12 +2834,51 @@ _MEMBER_SELECT = "SELECT id, uid, role, granted_by, granted_at_ms FROM project_m
 def _active_member_row(
     conn: sqlite3.Connection, project_id: str, subject_uid: str
 ) -> sqlite3.Row | None:
-    return conn.execute(
+    """有效成员行：先精确 uid（快路径），未命中按 canonical UID 回退找 legacy 行。"""
+    row = conn.execute(
         _MEMBER_SELECT
         + " WHERE project_id = ? AND uid = ? AND revoked_at_ms IS NULL"
         " ORDER BY granted_at_ms DESC, id DESC LIMIT 1",
         (str(project_id), str(subject_uid)),
     ).fetchone()
+    if row is not None:
+        return row
+    target = authz._canonical_member_uid(str(subject_uid), conn)
+    if not target:
+        return None
+    try:
+        rows = conn.execute(
+            _MEMBER_SELECT
+            + " WHERE project_id = ? AND revoked_at_ms IS NULL"
+            " ORDER BY granted_at_ms DESC, id DESC",
+            (str(project_id),),
+        ).fetchall()
+    except Exception:  # noqa: BLE001 - 脏表按无成员（fail closed）
+        return None
+    for item in rows:
+        uid = str(item["uid"] or "").strip()
+        if not uid or uid == str(subject_uid):
+            continue
+        if authz._canonical_member_uid(uid, conn) == target:
+            return item
+    return None
+
+
+def _canonicalize_member_row(
+    conn: sqlite3.Connection, row: sqlite3.Row, canonical_uid: str
+) -> sqlite3.Row:
+    """把命中的 legacy active 行原地改成 canonical UID（保留 id / 角色 / 时间戳）。"""
+    old_uid = str(row["uid"] or "").strip()
+    if not canonical_uid or old_uid == canonical_uid:
+        return row
+    conn.execute(
+        "UPDATE project_members SET uid = ? WHERE id = ?",
+        (str(canonical_uid), int(row["id"])),
+    )
+    reloaded = conn.execute(
+        _MEMBER_SELECT + " WHERE id = ?", (int(row["id"]),)
+    ).fetchone()
+    return reloaded if reloaded is not None else row
 
 
 def _member_projection(project_id: str, row: sqlite3.Row) -> dict[str, Any]:
@@ -2931,13 +2980,6 @@ def put_project_member(
             reason="expected_revision_required",
         )
     now = _now(now_ms)
-    body = {
-        "project_id": project_s,
-        "subject_uid": subject_s,
-        "role": role_s,
-        "reason": reason_s,
-        "expected_revision": expected,
-    }
     try:
         if conn is None:
             flow_db.ensure_schema(path)
@@ -2954,6 +2996,24 @@ def put_project_member(
             )
             if not subject.verified:
                 return _from_subject(subject)
+            # #149：目标是「身份标识」（profile id / legacy human: / 别名 / uid）
+            # ⇒ 在校验、幂等 body、成员查找、事件之前归一到 canonical UID。
+            resolution = subjects.resolve_member_identity(subject_s, conn=work)
+            if not resolution.ok:
+                return _fail(
+                    resolution.code,
+                    resolution.detail or f"无法解析成员身份：{subject_s}",
+                    subject_uid_input=subject_s,
+                    resolution_status=resolution.status,
+                )
+            subject_s = resolution.uid
+            body = {
+                "project_id": project_s,
+                "subject_uid": subject_s,
+                "role": role_s,
+                "reason": reason_s,
+                "expected_revision": expected,
+            }
             key, early = _idem_begin(work, credential, "put_project_member", body, idempotency_key)
             if early is not None:
                 return early
@@ -2974,6 +3034,9 @@ def put_project_member(
                     )
                 )
             if row is not None and str(row["role"] or "") == role_s:
+                # legacy active 行命中同一角色：原地 canonical 化（保留 id / 时间戳），
+                # 语义上是幂等 no-op（不抬 revision、不写事件）。
+                row = _canonicalize_member_row(work, row, subject_s)
                 data = _member_projection(project_s, row)
                 result = CommandResult(True, "", 200, data, revision=current_rev)
                 _idem_finish(work, credential, key, result)
@@ -3076,12 +3139,6 @@ def delete_project_member(
             reason="expected_revision_required",
         )
     now = _now(now_ms)
-    body = {
-        "project_id": project_s,
-        "subject_uid": subject_s,
-        "reason": reason_s,
-        "expected_revision": expected,
-    }
     try:
         if conn is None:
             flow_db.ensure_schema(path)
@@ -3098,6 +3155,22 @@ def delete_project_member(
             )
             if not subject.verified:
                 return _from_subject(subject)
+            # #149：目标先归一到 canonical UID（在校验、幂等 body、成员查找、事件之前）
+            resolution = subjects.resolve_member_identity(subject_s, conn=work)
+            if not resolution.ok:
+                return _fail(
+                    resolution.code,
+                    resolution.detail or f"无法解析成员身份：{subject_s}",
+                    subject_uid_input=subject_s,
+                    resolution_status=resolution.status,
+                )
+            subject_s = resolution.uid
+            body = {
+                "project_id": project_s,
+                "subject_uid": subject_s,
+                "reason": reason_s,
+                "expected_revision": expected,
+            }
             key, early = _idem_begin(
                 work, credential, "delete_project_member", body, idempotency_key
             )

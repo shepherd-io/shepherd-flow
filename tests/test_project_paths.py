@@ -161,6 +161,21 @@ def env(tmp_path, monkeypatch):
             monkeypatch.setattr(mod, "DB_PATH", flow_path)
             monkeypatch.setattr(mod, "FLOW_DB_PATH", flow_path)
     flow_db.ensure_schema()
+
+    # #149：成员写路径走 canonical 解析 ⇒ 测试占位 created_by="human" 需可解析
+    _c = sqlite3.connect(flow_path)
+    try:
+        _c.execute(
+            "CREATE TABLE IF NOT EXISTS accounts (uid TEXT PRIMARY KEY,"
+            " kind TEXT NOT NULL DEFAULT 'human',"
+            " status TEXT NOT NULL DEFAULT 'active',"
+            " owner_uid TEXT NOT NULL DEFAULT '',"
+            " authz_epoch INTEGER NOT NULL DEFAULT 0)"
+        )
+        _c.execute("INSERT OR REPLACE INTO accounts (uid, kind) VALUES ('human', 'human')")
+        _c.commit()
+    finally:
+        _c.close()
     return SimpleNamespace(db=flow_path, tmp=tmp_path)
 
 

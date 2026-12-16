@@ -72,6 +72,10 @@ def cli_identity_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", path)
     with IdentityStore(path) as store:
         store.create_identity("human", uid="0000000000000001", handle="cli-test")
+        # #149：工具 _create_now 的调用方 agent 成员也走 canonical 解析（账本）
+        store.create_identity("agent", uid="0000000000000009", handle="tool-caller")
+        # #149：授权人 human:<open_id> 写边界归一到 canonical UID
+        store.bind("feishu", "open_id", "ou_user", "0000000000000001")
 
 
 def _connect(path: str) -> sqlite3.Connection:
@@ -456,7 +460,7 @@ def approval_env(tmp_path, monkeypatch):
     monkeypatch.setattr(pt, "_adapter", channel)
     monkeypatch.setattr(pt, "_chat_id", "oc_ws")
     monkeypatch.setattr(pt, "_agent_profile", "agent-0001")
-    monkeypatch.setattr(pt, "_caller", lambda: "agent-0001")
+    monkeypatch.setattr(pt, "_caller", lambda: "0000000000000009")
     channel.engine = engine  # type: ignore[attr-defined]
     return channel
 
@@ -523,7 +527,7 @@ async def test_tool_approved_none_creates_project_without_paths(approval_env):
         approval_env,
         pt.create_handler("授权创建", "无工程", None, project_key="APRV", workspace_mode="none"),
     )
-    assert result["status"] == "created"
+    assert result["status"] == "created", result.get("message") or result
     assert result["workspace_mode"] == "none"
     assert result["paths"] == []
     assert "无工作区" in result["message"]
@@ -543,7 +547,7 @@ async def test_tool_approved_integrated_still_attaches_paths(approval_env):
         approval_env,
         pt.create_handler("授权有工程", "", ["/tmp/ap1", "/tmp/ap2"], project_key="APRI"),
     )
-    assert result["status"] == "created"
+    assert result["status"] == "created", result.get("message") or result
     assert result["workspace_mode"] == "integrated"
     assert [p["role"] for p in result["paths"]] == ["primary", "secondary"]
     assert req.context_dict()["workspace_mode"] == "integrated"

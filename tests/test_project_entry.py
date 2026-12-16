@@ -86,13 +86,27 @@ def env(engine, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def cli_identity_ledger(tmp_path, monkeypatch):
-    """CLI 建项目现在要求 owner 在身份账本里；测试给一个固定 human."""
+    """CLI 建项目现在要求 owner 在身份账本里；测试给一个固定 human.
+
+    #149：调用方 profile（``_caller() == "muyangren"``）同样要能解析成 canonical
+    UID —— 用 ``shepherd:muyangren`` 存量别名在**这个临时账本**里扎根，并摘掉
+    宿主 ``agent.json`` / profile 配置两个来源：否则测试结果取决于开发机的
+    ``$SHEPHERD_HOME``（CI 无该文件 ⇒ 解析失败，本机有 ⇒ 假绿）。
+    """
+    from shepherd import identity
     from shepherd.identity_store import IdentityStore
 
     path = str(tmp_path / "cli-identity.db")
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", path)
+    # 宿主 profile 文件（agent.json / profile.yaml）不是权威账本 ⇒ 一律不读
+    monkeypatch.setattr(identity, "_load_agent_file", lambda *a, **k: {})
+    monkeypatch.setattr(identity, "configured_agent_id", lambda *a, **k: "")
+    monkeypatch.delenv("SHEPHERD_AGENT_UID", raising=False)
     with IdentityStore(path) as store:
         store.create_identity("human", uid="0000000000000001", handle="cli-test")
+        # #149：工具 _create_now 的授权人 human:<open_id> 写边界归一到 canonical UID
+        store.bind("feishu", "open_id", "ou_user", "0000000000000001")
+        store.set_legacy_alias("shepherd", "muyangren", "0000000000000001")
 
 
 def _project_rows() -> list:
@@ -233,8 +247,8 @@ class TestAuthorizedCreation:
         assert result["status"] == "created"
         assert result["name"] == "shepherd"
         assert result["project_key"] == "SHPR"
-        assert result["created_by"] == "human:ou_user"      # ← 授权人
-        assert result["approved_by"] == "human:ou_user"
+        assert result["created_by"] == "0000000000000001"      # ← 授权人
+        assert result["approved_by"] == "0000000000000001"
         assert result["primary"] == str(primary)   # 第一条 = primary
         assert [p["role"] for p in result["paths"]] == ["primary", "secondary"]
 
@@ -253,7 +267,7 @@ class TestAuthorizedCreation:
         assert stored.context_dict()["project_key"] == "SHPR"
 
         # 落库侧：projects.created_by 就是授权人（审计「谁授权的」）
-        assert _project_rows() == [(result["id"], "shepherd", "human:ou_user")]
+        assert _project_rows() == [(result["id"], "shepherd", "0000000000000001")]
         assert _path_roles("shepherd") == [
             (str(primary), "primary"),
             (str(secondary), "secondary"),
@@ -387,7 +401,7 @@ class TestReadOnlyList:
         project = result["projects"][0]
         assert project["primary"] == "/tmp/l1"
         assert [p["role"] for p in project["paths"]] == ["primary", "secondary"]
-        assert project["created_by"] == "human:ou_user"
+        assert project["created_by"] == "0000000000000001"
 
 
 # ══ 接线 · Wiring ════════════════════════════════════════════════════
@@ -663,7 +677,7 @@ class TestKnowledgeNotice:
         project = P.create_project(
             name="kb-ready",
             description="",
-            created_by="human:ou_user",
+            created_by="0000000000000001",
             project_key="KBR",
             workspace_mode="none",
         )

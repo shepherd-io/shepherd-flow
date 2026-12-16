@@ -26,6 +26,8 @@ def db(tmp_path):
 def _mk(conn, uid_role: dict[str, str]) -> None:
     for uid, role in uid_role.items():
         fx.add_member(conn, uid, role)
+        # #149：成员写路径走 canonical 解析 ⇒ 测试成员 id 需在账号表里可解析
+        fx.add_account(conn, uid, kind="human")
 
 
 # ── 四角色 × action 矩阵（越权即拒）──
@@ -155,6 +157,7 @@ def test_missing_table_degrades_without_raising(tmp_path):
 
 def test_grant_cannot_exceed_own_role(db):
     _mk(db, {"dev-u": "developer"})
+    fx.add_account(db, "other-u", kind="human")
     with pytest.raises(authz.AuthzError) as exc:
         authz.grant("prj-1", "other-u", "maintainer", granted_by="dev-u", conn=db)
     assert exc.value.code == authz.CODE_FORBIDDEN_ROLE
@@ -162,6 +165,7 @@ def test_grant_cannot_exceed_own_role(db):
 
 def test_grant_same_level_is_allowed_and_upserts(db):
     _mk(db, {"maint-u": "maintainer"})
+    fx.add_account(db, "new-u", kind="human")
     authz.grant("prj-1", "new-u", "reporter", granted_by="maint-u", conn=db)
     assert authz.role_of("new-u", "prj-1", conn=db) == "reporter"
 
@@ -191,6 +195,8 @@ def test_grant_to_direct_sub_agent_is_rejected(db):
 def test_grant_to_grandchild_is_rejected(db):
     """子 agent 判定要走到传递闭包，不能只看一层边。"""
     _mk(db, {"owner-u": "owner"})
+    fx.add_account(db, "child", kind="agent")
+    fx.add_account(db, "grandchild", kind="agent")
     fx.add_relation(db, "owner-u", "child")
     fx.add_relation(db, "child", "grandchild")
     with pytest.raises(authz.AuthzError) as exc:
@@ -209,6 +215,7 @@ def test_grant_to_owned_subject_is_rejected_via_accounts(db):
 
 def test_grant_not_from_member_is_rejected(db):
     _mk(db, {"owner-u": "owner"})
+    fx.add_account(db, "x-u", kind="human")
     with pytest.raises(authz.AuthzError) as exc:
         authz.grant("prj-1", "x-u", "reporter", granted_by="outsider", conn=db)
     assert exc.value.code == authz.CODE_FORBIDDEN_PROJECT
@@ -221,6 +228,7 @@ def test_owner_grant_needs_human_approval(db):
     fx.add_account(db, "owner-u", kind="agent", owner_uid="human-1")
     fx.add_account(db, "ai-reviewer", kind="agent", owner_uid="human-1")
     fx.add_account(db, "human-1", kind="human", owner_uid="")
+    fx.add_account(db, "new-owner", kind="human", owner_uid="")
 
     with pytest.raises(authz.AuthzError) as exc:
         authz.grant("prj-1", "new-owner", "owner", granted_by="owner-u", conn=db)
@@ -251,6 +259,7 @@ def test_owner_grant_needs_human_approval(db):
 def test_proposer_cannot_self_approve(db):
     _mk(db, {"owner-u": "owner"})
     fx.add_account(db, "owner-u", kind="human", owner_uid="")
+    fx.add_account(db, "new-owner", kind="human", owner_uid="")
     grant_id = authz.propose_grant(
         "prj-1", "new-owner", "owner", proposed_by="owner-u", conn=db
     )
@@ -261,6 +270,7 @@ def test_proposer_cannot_self_approve(db):
 
 def test_propose_grant_is_also_bound_by_role_ceiling(db):
     _mk(db, {"dev-u": "developer"})
+    fx.add_account(db, "x", kind="human")
     with pytest.raises(authz.AuthzError) as exc:
         authz.propose_grant("prj-1", "x", "owner", proposed_by="dev-u", conn=db)
     assert exc.value.code == authz.CODE_FORBIDDEN_ROLE

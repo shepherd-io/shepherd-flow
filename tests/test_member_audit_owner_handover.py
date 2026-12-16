@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 
 import _flow_foundation_db as fx
@@ -37,6 +38,20 @@ A_AGENT = "AGENT00000000002"
 def db(tmp_path):
     conn = fx.make_db(tmp_path / "flow-audit.db")
     fx.add_project(conn)
+    # #149：成员写路径走 canonical 解析 ⇒ 测试里的短 uid 需在账号表可解析
+    for uid in (
+        "owner-u",
+        "new-u",
+        "dev-u",
+        "maint-u",
+        "new-owner",
+        "approver-u",
+        "human-admin",
+        "agent-x",
+        "human-approver",
+        "ai-approver",
+    ):
+        fx.add_account(conn, uid, kind="human")
     yield conn
     conn.close()
 
@@ -238,11 +253,15 @@ def test_event_failure_does_not_break_member_write(tmp_path):
         CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL,
             description TEXT DEFAULT '', created_by TEXT DEFAULT '',
             created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '');
+        CREATE TABLE accounts (uid TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'agent',
+            owner_uid TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active');
         CREATE TABLE project_members (id INTEGER PRIMARY KEY AUTOINCREMENT,
             project_id TEXT NOT NULL, uid TEXT NOT NULL, role TEXT NOT NULL,
             granted_by TEXT NOT NULL, granted_at_ms INTEGER NOT NULL,
             revoked_at_ms INTEGER, revoked_by TEXT NOT NULL DEFAULT '');
         INSERT INTO projects (id, name) VALUES ('P-1', 'p1');
+        INSERT INTO accounts (uid, kind) VALUES ('owner-u', 'human');
+        INSERT INTO accounts (uid, kind) VALUES ('dev-u', 'human');
         """
     )
     try:
@@ -399,8 +418,24 @@ def _run_cli(monkeypatch, *argv: str) -> int:
 
 def _make_project(name: str, key: str, *, members: list[tuple[str, str]] | None = None):
     project = P.create_project(name, project_key=key, workspace_mode="none")
-    if members:
-        authz.bootstrap_members(project.id, members, granted_by="human-admin")
+    resolvable = [m for m in (members or []) if not m[0].startswith("cli:")]
+    if resolvable:
+        authz.bootstrap_members(project.id, resolvable, granted_by="human-admin")
+    # 历史的 cli:<osuser> 不可认证 owner 行（bootstrap 写路径已拒收该 subject）
+    # —— 测试夹具直接落表来模拟存量脏数据。
+    for uid, role in (members or []):
+        if uid.startswith("cli:"):
+            conn = sqlite3.connect(str(flow_db.DB_PATH))
+            try:
+                conn.execute(
+                    "INSERT INTO project_members (project_id, uid, role, granted_by,"
+                    " granted_at_ms, revoked_at_ms, revoked_by)"
+                    " VALUES (?, ?, ?, 'legacy', 1, NULL, '')",
+                    (project.id, uid, role),
+                )
+                conn.commit()
+            finally:
+                conn.close()
     return project
 
 
