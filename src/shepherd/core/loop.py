@@ -53,6 +53,8 @@ from ..config_loader import (
     DEFAULT_CLOSEOUT_TURNS,
     DEFAULT_LENGTH_CONTINUATION_MAX,
     DEFAULT_MAX_TURNS,
+    DEFAULT_TOOL_RESULT_MAX_CHARS,
+    TOOL_RESULT_MAX_CHARS_MIN,
 )
 from .tool_loop_guard import ToolLoopGuard, canonical_args
 from .hooks import HookRunner
@@ -816,6 +818,80 @@ def resolve_closeout_turns(config: dict[str, Any]) -> int:
     except (TypeError, ValueError):
         return DEFAULT_CLOSEOUT_TURNS
     return value if value > 0 else 0
+
+
+def resolve_tool_result_max_chars(config: dict[str, Any]) -> int:
+    """解析单个 tool_result 进入 messages 的字符上限 · Resolve the tool_result cap.
+
+    优先级（与 :func:`resolve_length_continuation_max` 同形）:
+      1. ``config["runtime"]["tool_result_max_chars"]`` —— 三层合并后的正式位置；
+      2. ``config["tool_result_max_chars"]`` —— 手工构造 config（测试夹具）的顶层写法；
+      3. :data:`DEFAULT_TOOL_RESULT_MAX_CHARS` —— 兜底 = config_loader 内置默认。
+
+    非法 / 非正 / 低于下限的取值**回落到内置默认**，绝不静默变成 0（0 会把
+    所有工具输出都截空）。落盘的非法配置由 ``validate_config`` 报 ``VALUE_INVALID``。
+    """
+    runtime = config.get("runtime")
+    raw: Any = (
+        runtime.get("tool_result_max_chars")
+        if isinstance(runtime, dict)
+        else None
+    )
+    if raw is None:
+        raw = config.get("tool_result_max_chars")
+    if raw is None:
+        return DEFAULT_TOOL_RESULT_MAX_CHARS
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return DEFAULT_TOOL_RESULT_MAX_CHARS
+    if raw < TOOL_RESULT_MAX_CHARS_MIN:
+        return DEFAULT_TOOL_RESULT_MAX_CHARS
+    return raw
+
+
+#: 截断标记的机读标签 · Machine-readable tag for a truncated tool_result.
+TOOL_RESULT_TRUNCATED_TAG = "TOOL_RESULT_TRUNCATED"
+
+
+def _tool_result_truncation_marker(
+    original: int, head: int, tail: int, limit: int
+) -> str:
+    """构造截断标记（含原始计数 / 实际保留的 head、tail 字符数 / 上限）. """
+    return (
+        f"\n\n[{TOOL_RESULT_TRUNCATED_TAG} original_chars={original} "
+        f"head_chars={head} tail_chars={tail} max_chars={limit}] "
+        f"输出已截断，请缩小查询范围/分段读取。\n\n"
+    )
+
+
+def cap_tool_result_content(content: str, max_chars: int) -> str:
+    """对进入 messages 的 tool_result 文本施加上限 · Cap one tool_result text.
+
+    ``<= max_chars`` 逐字不变。超限时保头 + 保尾（head 约占 2/3、tail 约占
+    1/3，两部分都非空），中间插入可机读的 :data:`TOOL_RESULT_TRUNCATED_TAG`
+    标记，写明原始字符数与实际保留的 head/tail 数。返回值（含标记）的总
+    字符数**严格 <= max_chars**。
+    """
+    text = content if isinstance(content, str) else str(content)
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    original = len(text)
+    # 用最大可能位宽预留标记长度（head/tail 不超过 max_chars 的位数），
+    # 保证实际标记只会更短 ⇒ 最终长度恒 <= max_chars。
+    marker_width = len(
+        _tool_result_truncation_marker(original, max_chars, max_chars, max_chars)
+    )
+    budget = max_chars - marker_width
+    if budget < 2:
+        # 退化上限：连 head/tail + 标记都放不下（配置校验的 min=256 不会走到）。
+        return _tool_result_truncation_marker(original, 0, 0, max_chars)[:max_chars]
+    head = (budget * 2) // 3
+    tail = budget - head
+    if head < 1:
+        head = 1
+    if tail < 1:
+        tail = 1
+    marker = _tool_result_truncation_marker(original, head, tail, max_chars)
+    return text[:head] + marker + text[original - tail:]
 
 
 # ── 末段提醒 · end-of-budget reminders ────────────────────────────────
@@ -1609,6 +1685,8 @@ async def _agent_loop_outcome_impl(
     )
 
     max_turns: int = resolve_max_turns(config)
+    #: 单个 tool_result 进入 next-turn messages 的字符上限（框架级兜底）.
+    _tool_result_max_chars: int = resolve_tool_result_max_chars(config)
     #: 输出截断（``finish_reason=length``）后的续写次数上限 · Continuation cap.
     max_continuations: int = resolve_length_continuation_max(config)
     #: 预留收尾轮 · Reserved close-out turns —— 夹一次（必须 < 预算，否则「一次工具都不给」）
@@ -2002,7 +2080,9 @@ async def _agent_loop_outcome_impl(
                     tool_result_blocks.append({
                         "type": "tool_result",
                         "tool_use_id": tc["id"],
-                        "content": _verdict.reminder,
+                        "content": cap_tool_result_content(
+                            _verdict.reminder, _tool_result_max_chars
+                        ),
                     })
                     continue
                 # 进度上报：当前正在执行的工具（忙碌回执的 `running: {tool}` 用）
@@ -2115,7 +2195,9 @@ async def _agent_loop_outcome_impl(
                 tool_result_blocks.append({
                     "type": "tool_result",
                     "tool_use_id": tc["id"],
-                    "content": tool_output,
+                    "content": cap_tool_result_content(
+                        tool_output, _tool_result_max_chars
+                    ),
                 })
 
             if _tool_loop_notice:
@@ -2149,11 +2231,24 @@ async def _agent_loop_outcome_impl(
             if not _steer_now and _steer_one_shot:
                 _steer_now, _steer_one_shot = _steer_one_shot, None
             if _steer_now and tool_result_blocks:
-                tool_result_blocks[-1]["content"] = (
-                    str(tool_result_blocks[-1].get("content", ""))
-                    + "\n\n"
-                    + format_steer(_steer_now)
-                )
+                _steer_suffix = "\n\n" + format_steer(_steer_now)
+                _prev_content = str(tool_result_blocks[-1].get("content", ""))
+                if len(_prev_content) + len(_steer_suffix) > _tool_result_max_chars:
+                    # 给 steer 标记预留完整空间，先把前面的工具内容重新夹到余量里
+                    # （标记块自身必须完整，否则模型不认这对边界）。
+                    _room = _tool_result_max_chars - len(_steer_suffix)
+                    _prev_content = (
+                        cap_tool_result_content(_prev_content, _room)
+                        if _room > 0
+                        else ""
+                    )
+                _final_content = _prev_content + _steer_suffix
+                if len(_final_content) > _tool_result_max_chars:
+                    # 兜底：steer 文本本身超过上限时仍保证写入 messages 的字段受限。
+                    _final_content = cap_tool_result_content(
+                        _final_content, _tool_result_max_chars
+                    )
+                tool_result_blocks[-1]["content"] = _final_content
                 # channel note 懒注入：与标记**同一轮**生效（下一次 llm.chat()
                 # 就能看到「只信这对标记」的教学），没 steer 的会话提示不动。
                 if not _steer_note_applied:

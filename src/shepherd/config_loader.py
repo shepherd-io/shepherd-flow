@@ -152,6 +152,12 @@ DEFAULT_CONFIG: dict = {
         # `0` = 关闭预留（行为与改动前逐字一致）。
         # 设计：docs/design/core-loop.md §十一「轮次预算与异常出口」
         "closeout_turns": 1,
+        # ── 单条工具结果进入 messages 的字符上限 · Per-tool_result char cap ──
+        # 任何工具返回超大文本时，agent loop 在把结果拼进下一轮 LLM messages
+        # 之前施加的框架级兜底上限：保头 + 保尾，中间插入可机读的截断标记。
+        # 默认 65536 字符（约 16K token），防止单个 tool_result（例如超大的
+        # workspace check 输出）把下一轮 LLM 调用打成 API 400。
+        "tool_result_max_chars": 65536,
         "gateway_timeout": 600,
         "streaming": True,
         "clarify_timeout": 300,
@@ -685,6 +691,15 @@ DEFAULT_LENGTH_CONTINUATION_MAX: int = DEFAULT_CONFIG["runtime"]["length_continu
 #: 唯一真源 = :data:`DEFAULT_CONFIG`；``core/loop.py`` 从 :func:`core.loop.resolve_closeout_turns`
 #: 读取（三层合并 → 本常量），避免两处各写一个数字。
 DEFAULT_CLOSEOUT_TURNS: int = DEFAULT_CONFIG["runtime"]["closeout_turns"]
+
+#: 兜底：单个 tool_result 进入 messages 的字符上限 · Fallback tool_result char cap.
+#: 唯一真源 = :data:`DEFAULT_CONFIG`；``core/loop.py`` 从这里取，
+#: 避免 loop 里再写一个魔法数字。
+DEFAULT_TOOL_RESULT_MAX_CHARS: int = DEFAULT_CONFIG["runtime"]["tool_result_max_chars"]
+
+#: 下限：单个 tool_result 字符上限（过小会把正常输出都截成标记）.
+#: 与 ``CONFIG_SCHEMA["runtime.tool_result_max_chars"].min`` 同值。
+TOOL_RESULT_MAX_CHARS_MIN: int = 256
 
 
 def _resolve_base_dir(base_dir: str | None) -> str:

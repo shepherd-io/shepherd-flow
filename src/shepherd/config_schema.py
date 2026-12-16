@@ -387,6 +387,10 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     "runtime.length_continuation_max": _S(
         "int", min=0, writable_by="agent", note="core/loop.py 每会话读"
     ),
+    "runtime.tool_result_max_chars": _S(
+        "int", min=256, writable_by="agent",
+        note="core/loop.py 每会话读（单个 tool_result 进入 messages 前的字符上限）",
+    ),
     "runtime.gateway_timeout": _S(
         "int", min=30, max=3600, writable_by="agent", note="gateway 启动期读"
     ),
