@@ -95,6 +95,9 @@ MCP_CONFIG_INVALID_CODE = "MCP_CONFIG_INVALID"
 #: （``context/injection_config.py``）也会 raise ValueError —— 不静默吞。
 MEMORY_INJECTION_INVALID_CODE = "MEMORY_INJECTION_INVALID"
 
+#: 模型 API Key 的环境变量引用未设置 / 为空（warning，不阻断）· Unset API-key env.
+API_KEY_ENV_UNSET_CODE = "API_KEY_ENV_UNSET"
+
 #: 近似键判据 · Near-miss thresholds。
 #: 先按**同父兄弟**比（``model.context_lenght`` ↔ ``model.context_length``），
 #: 0.80 就够 —— 同一层里互相像才说明是手滑；再退到**同深度**全表比，阈值抬到
@@ -169,7 +172,7 @@ def validate_config(
     errors.extend(_check_model_endpoint(config, environ))
 
     # 安全警告
-    errors.extend(_check_security_warnings(config))
+    errors.extend(_check_security_warnings(config, environ))
 
     # L4 环境变量覆盖（未命中 / 类型不符 / 别名碰撞）· Env overrides (D2)
     errors.extend(_check_env_overrides(environ))
@@ -1017,7 +1020,10 @@ def _check_window_and_compression(
 
 # ── 安全警告 ──
 
-def _check_security_warnings(config: dict) -> list[ValidationError]:
+def _check_security_warnings(
+    config: dict,
+    environ: Mapping[str, str] | None = None,
+) -> list[ValidationError]:
     errors: list[ValidationError] = []
 
     security = config.get("security", {})
@@ -1047,13 +1053,30 @@ def _check_security_warnings(config: dict) -> list[ValidationError]:
         ))
 
     # 未配置 api_key_env 警告
-    if not model.get("api_key_env"):
+    key_env = str(model.get("api_key_env") or "").strip()
+    if not key_env:
         errors.append(ValidationError(
             path="model.api_key_env",
             code="MISSING_RECOMMENDED",
             message="未配置 API Key 环境变量引用，模型调用将失败",
             severity="warning",
         ))
+    else:
+        # 引用存在但解析后的环境里没有值（未设置 / 空串）⇒ warning，不阻断：
+        # 「引用了哪个变量」和「这个变量当前有没有值」是两件事，缺值只在运行期
+        # 调模型时才炸，配置校验期先把缺的变量名说清。
+        env = os.environ if environ is None else environ
+        if not str(env.get(key_env) or "").strip():
+            errors.append(ValidationError(
+                path="model.api_key_env",
+                code=API_KEY_ENV_UNSET_CODE,
+                message=(
+                    f"model.api_key_env 指向的环境变量 {key_env} 未设置或为空 —— "
+                    f"请在 shared.env / profile.env 或进程环境中设置 {key_env}，"
+                    "否则模型调用会失败"
+                ),
+                severity="warning",
+            ))
 
     return errors
 

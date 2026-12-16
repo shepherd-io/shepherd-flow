@@ -63,6 +63,12 @@ def register_subparser(subparsers) -> None:
     create_p.add_argument("--description", default="", help="One-line description")
     create_p.add_argument("--inherits", default="default", help="Inherit from profile (default: default)")
     create_p.add_argument("--model", required=True, help="Default model name")
+    create_p.add_argument("--provider", default=None,
+                         help="Provider name from the merged providers registry "
+                              "(default: config default, e.g. deepseek)")
+    create_p.add_argument("--api-key-env", dest="api_key_env", default=None,
+                         help="Env var holding the model API key "
+                              "(default: derived from the selected provider)")
     create_p.add_argument("--gateway-mode", default="shared",
                          choices=["shared", "standalone"], help="Gateway mode (default: shared)")
     _add_base_dir(create_p)
@@ -206,6 +212,8 @@ def _cmd_create(args) -> int:
     description: str = args.description
     inherits: str = args.inherits
     model: str = args.model
+    provider_arg = getattr(args, "provider", None)
+    api_key_env_arg = getattr(args, "api_key_env", None)
     gateway_mode: str = args.gateway_mode
     base_dir = str(fs.resolve_home(getattr(args, "base_dir", None)))
 
@@ -245,16 +253,42 @@ def _cmd_create(args) -> int:
     merged.setdefault("model", {})
     merged["model"]["default"] = model
 
+    # Provider：显式给 --provider 时只认合并后的 providers 注册表里的名字（写错
+    # 名字不静默落盘）；不给则保留默认配置里的 provider（默认 deepseek）。
+    providers = merged.get("providers") or {}
+    if provider_arg is not None:
+        provider = str(provider_arg).strip()
+        if provider not in providers:
+            available = ", ".join(sorted(providers)) or "(none)"
+            print(
+                f"Error: Unknown provider '{provider}'. Available providers: {available}",
+                file=sys.stderr,
+            )
+            return 1
+        merged["model"]["provider"] = provider
+
     # API Key 的**环境变量引用**（只写名字，不写值）。显式写入，让「安装器往
     # shared.env 写的占位键名」与「profile 声明的引用」**同源** —— 用户填完值即可
     # 用，不会出现「装完模型调用失败却不知缺什么」：
-    #   · 运行期兜底就是 SHEPHERD_API_KEY（src/shepherd/core/llm.py：
-    #     `os.environ.get(api_key_env, "SHEPHERD_API_KEY")`）
-    #   · 安装器 config 阶段往 shared.env 写的键名**也正是** SHEPHERD_API_KEY
-    #     （scripts/install.sh，键名从内置 provider 注册表推导）
-    # 不做「--model → provider → 键名」的映射表：P0 只要这一个同名默认（见
-    # docs/design/configuration.md §7.1「一条命令产出全套材料」）。
-    merged["model"].setdefault("api_key_env", "SHEPHERD_API_KEY")
+    #   · 未给 --api-key-env 时按所选 provider 注册表的 api_key_env 推导
+    #     （deepseek → SHEPHERD_API_KEY，doubao → DOUBAO_API_KEY）
+    #   · 注册表没声明键名时回退 SHEPHERD_API_KEY（运行期兜底同名，见
+    #     src/shepherd/core/llm.py / scripts/install.sh）
+    # 见 docs/design/configuration.md §7.1「一条命令产出全套材料」。
+    effective_provider = str(merged["model"].get("provider") or "")
+    provider_spec = providers.get(effective_provider) or {}
+    derived_key_env = str(provider_spec.get("api_key_env") or "").strip() or "SHEPHERD_API_KEY"
+    if api_key_env_arg is not None:
+        key_env = str(api_key_env_arg).strip()
+        if not key_env:
+            print("Error: --api-key-env must not be empty.", file=sys.stderr)
+            return 1
+        merged["model"]["api_key_env"] = key_env
+    elif provider_arg is not None:
+        # 显式选 provider ⇒ 推导值跟随所选 provider（不沿用默认层里的旧引用）
+        merged["model"]["api_key_env"] = derived_key_env
+    else:
+        merged["model"].setdefault("api_key_env", derived_key_env)
 
     merged.setdefault("deployment", {})
     merged["deployment"]["gateway_mode"] = gateway_mode
