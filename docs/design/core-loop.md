@@ -196,6 +196,8 @@ runtime:
 | `tool_counts` | 本次 run 各工具实际执行次数（事实，不是模型自述） |
 | `remaining` | 剩余轮次（>0 说明是主动收手，=0 说明撞墙） |
 | `max_turns` / `finish_reason` / `interrupted_reason` | 归因细节 |
+| `stop_reason` | **谁让它停的**（见下，不改 `exit_reason` 语义，GitHub #135） |
+| `tool_failures` / `last_tool_error` | 框架判定为执行失败的工具调用次数 + 最后一次的一行截断摘要（≤ 200 字符，不写完整 stderr） |
 
 | `exit_reason` | 何时 | 投递层行为 |
 |---|---|---|
@@ -208,6 +210,24 @@ runtime:
 
 判据只有一条铁律：**只有 `completed` 是完成**。异常信封里不出现任何完成标识
 （`⏸` / `⏹` 本身是符号类，`_ensure_done_prefix` 对其幂等，不会再叠一个 ✅）。
+
+**`stop_reason`（GitHub #135）**——review 用它区分「强制边界拦截 / 模型选择 / 预算耗尽」，
+不改上面 `exit_reason` 的取值与投递分流：
+
+| `stop_reason` | 何时 |
+|---|---|
+| `model_stop` | 模型自己给出最终文本收尾（上一批工具无错，或遇错后先调过诊断工具再收尾） |
+| `model_stop_after_tool_error` | 上一批工具调用有执行失败（`Error executing tool` 前缀）且模型**未再调工具**就收尾 |
+| `max_turns_exhausted` | 轮次预算用满 |
+| `context_budget` | 调用前上下文预算闸拒绝（`exit_reason=context_overflow`） |
+| `interrupted` | 用户 `/stop` 或检查点命中 |
+| `other` | 空返回 / 空转熔断（细分看 `exit_reason`） |
+
+- **计数口径**：只认框架合成的执行失败（`_tool_result_status` 同一判据）；在**模型顺序
+  提交**阶段累加 ⇒ 并行工具组（#159）完成顺序不定时计数仍确定、不串轮。
+- **不做自动重试 / 自动对账**：恢复由模型按提示词驱动；runtime 只做观测。
+- 网关 `result` dict 带 `stop_reason` / `tool_failures` / `last_tool_error`，并打一行
+  日志（stop_reason + 计数，不记会话内容）。
 
 ### ② 预算：默认 120，硬上限 200
 
@@ -295,6 +315,7 @@ schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail c
 ```bash
 python -m pytest tests/test_loop_closeout.py tests/test_empty_reply_causes.py \
                  tests/test_gateway_abnormal_exit.py -q   # 本节专项
+python -m pytest tests/test_tool_failure_scope.py -q       # #135 停止原因与失败范围
 python -m pytest tests/ -q                                # 全量
 ```
 

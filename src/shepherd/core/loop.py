@@ -1155,6 +1155,76 @@ EXIT_TOOL_LOOP_REPEATED = "tool_loop_repeated"
 #: 判据是**上界估算**（serialize 后 len/4），宁可早拒绝也不静默放过。
 EXIT_CONTEXT_OVERFLOW = "context_overflow"
 
+
+# ═══════════════════════════════════════════════════════
+# 停止原因 · Stop reasons（GitHub #135）
+# ═══════════════════════════════════════════════════════
+# ``exit_reason`` 回答「这一轮怎么结束的」（投递层按它分流，**语义不动**）；
+# ``stop_reason`` 回答「谁让它停的」—— 让 review 能区分：
+#   · 模型自己结束（``model_stop``）
+#   · **工具出错之后**模型就收了（``model_stop_after_tool_error``）⇒ 疑似失败即全停
+#   · 预算 / 上下文 / 中断（各自的既有出口）
+#   · 其余（空返回 / 空转熔断）⇒ ``other``
+# 不改 ``exit_reason`` 的既有取值与分流。
+
+STOP_MODEL_STOP = "model_stop"
+STOP_MODEL_STOP_AFTER_TOOL_ERROR = "model_stop_after_tool_error"
+STOP_MAX_TURNS_EXHAUSTED = "max_turns_exhausted"
+STOP_CONTEXT_BUDGET = "context_budget"
+STOP_INTERRUPTED = "interrupted"
+STOP_OTHER = "other"
+
+#: ``exit_reason`` → 默认 ``stop_reason``（正常收尾由出口显式传更精确的取值）。
+_STOP_REASON_BY_EXIT: dict[str, str] = {
+    EXIT_COMPLETED: STOP_MODEL_STOP,
+    EXIT_MAX_TURNS_EXHAUSTED: STOP_MAX_TURNS_EXHAUSTED,
+    EXIT_CONTEXT_OVERFLOW: STOP_CONTEXT_BUDGET,
+    EXIT_INTERRUPTED: STOP_INTERRUPTED,
+    EXIT_EMPTY_CONTENT: STOP_OTHER,
+    EXIT_TOOL_LOOP_REPEATED: STOP_OTHER,
+}
+
+#: ``last_tool_error`` 的总字符上限（工具名 + 摘要）。
+#: 只留一行**截断**摘要 —— 完整 stderr 可能含密钥 / 环境变量，绝不进结构化字段。
+TOOL_ERROR_SUMMARY_MAX_CHARS = 200
+
+
+def stop_reason_for_exit_reason(exit_reason: str) -> str:
+    """按 ``exit_reason`` 给出默认 ``stop_reason`` · Default stop reason for an exit.
+
+    未知取值 ⇒ ``other``。``completed`` 只映射到 ``model_stop``；「工具出错后
+    模型就收了」由出口显式覆盖成 ``model_stop_after_tool_error``。
+    """
+    return _STOP_REASON_BY_EXIT.get(exit_reason, STOP_OTHER)
+
+
+def _summarize_tool_error(tool_name: str, result: Any) -> str:
+    """一行工具错误摘要（工具名 + 截断原文）· One-line, bounded error summary.
+
+    只取第一行、压平空白、剥掉框架统一前缀（避免工具名重复）；总长 ≤
+    :data:`TOOL_ERROR_SUMMARY_MAX_CHARS`。不保留多行原文（可能含密钥）。
+    """
+    raw = result if isinstance(result, str) else str(result or "")
+    line = ""
+    for candidate in raw.splitlines():
+        stripped = candidate.strip()
+        if stripped:
+            line = stripped
+            break
+    line = " ".join(line.split())
+    prefix = f"Error executing tool '{tool_name}':"
+    if line.startswith(prefix):
+        line = line[len(prefix):].strip()
+    elif line.startswith("Error executing tool "):
+        idx = line.find(": ")
+        if idx != -1:
+            line = line[idx + 2:].strip()
+    budget = max(0, TOOL_ERROR_SUMMARY_MAX_CHARS - len(tool_name) - 2)
+    if len(line) > budget:
+        line = (line[:budget - 1].rstrip() + "…") if budget > 1 else line[:budget]
+    return f"{tool_name}: {line}" if line else tool_name
+
+
 #: 最近一次空返回的 finish reason（``""`` = 未知 / 真·空）。
 #: 给 :func:`empty_response_explanation` 区分两种病因 —— 与 ``_last_exit_reason``
 #: 同层（模块级 / run 起点重置），依赖「单 worker 串行」这一网关前提。
@@ -1237,6 +1307,14 @@ class RunOutcome:
         interrupted_reason: 显式中断的原因（未中断 ⇒ ``None``）。
         context_budget: 上下文预算闸的结构化记录（``estimated_tokens`` /
             ``max_tokens`` / ``context_length`` / ``window_source`` 等）；未触闸 ⇒ ``None``。
+        stop_reason: ``STOP_*`` 之一 —— **谁让它停的**（不改 ``exit_reason`` 语义）：
+            ``model_stop``（模型自己收尾）/ ``model_stop_after_tool_error``（上一批
+            工具出错后模型就收了）/ ``max_turns_exhausted`` / ``context_budget`` /
+            ``interrupted`` / ``other``。
+        tool_failures: 本轮框架判定为**执行失败**（``Error executing tool`` 前缀）的
+            工具调用次数（按模型顺序提交时计数，不受并行组完成次序影响）。
+        last_tool_error: 最后一次失败的一行摘要（``工具名: 错误``，≤
+            :data:`TOOL_ERROR_SUMMARY_MAX_CHARS` 字符）；未失败 ⇒ ``""``。
     """
 
     text: str = ""
@@ -1247,6 +1325,9 @@ class RunOutcome:
     finish_reason: str = ""
     interrupted_reason: str | None = None
     context_budget: dict[str, Any] | None = None
+    stop_reason: str = STOP_MODEL_STOP
+    tool_failures: int = 0
+    last_tool_error: str = ""
 
     @property
     def is_abnormal(self) -> bool:
@@ -1677,6 +1758,10 @@ class _ToolCallOutcome:
     blocked: bool = False
     report_tool: bool = False
     note_guard: bool = True
+    #: 框架判定为执行失败（与 :func:`_tool_result_status` 同一判据）。
+    failed: bool = False
+    #: 失败时的一行截断摘要（工具名 + 错误；成功为空串）。
+    error_summary: str = ""
 
 
 def _tool_result_status(result: Any) -> tuple[str, str]:
@@ -1988,6 +2073,15 @@ async def _agent_loop_outcome_impl(
     #: 主循环实际可用的轮数（预留收尾轮之前的部分）· Turns usable for real work.
     _main_turns: int = max(1, max_turns - _closeout_turns)
     tool_counts: dict[str, int] = {}
+    # ── 工具失败与停止原因（GitHub #135）──────────────────────────────
+    #: 框架判定为执行失败的调用次数（在**模型顺序提交**阶段计数 ⇒ 并行组下确定、不串轮）。
+    _tool_failures: int = 0
+    #: 最后一次失败的一行截断摘要（工具名 + 错误；不落完整 stderr）。
+    _last_tool_error: str = ""
+    #: 最近一个带工具调用的 turn 里是否出现过失败。
+    #: 模型紧接着自己收尾（无 tool_calls）⇒ ``model_stop_after_tool_error``；
+    #: 若模型先调了诊断工具再收尾 ⇒ 那个 turn 无错 ⇒ 正常 ``model_stop``。
+    _last_tool_turn_had_error: bool = False
     empty_input_strikes: dict[str, int] = {}  # 退避：连续空 input 计数
     empty_retry_used: bool = False  # 空返回一次性重试标记：一轮对话只重试一次
     _continuation_used: int = 0  # 截断续写已用次数（上限 max_continuations）
@@ -2058,9 +2152,11 @@ async def _agent_loop_outcome_impl(
         _reason: str,
         _remaining: int,
         _context_budget: dict[str, Any] | None = None,
+        _stop_reason: str | None = None,
     ) -> RunOutcome:
         global _last_exit_reason
         _last_exit_reason = _reason
+        _stop = _stop_reason or stop_reason_for_exit_reason(_reason)
         _outcome = RunOutcome(
             text=_text or "",
             exit_reason=_reason,
@@ -2070,13 +2166,18 @@ async def _agent_loop_outcome_impl(
             finish_reason=_last_finish_reason,
             interrupted_reason=_interrupt_reason,
             context_budget=_context_budget,
+            stop_reason=_stop,
+            tool_failures=_tool_failures,
+            last_tool_error=_last_tool_error,
         )
         # 并发安全的那一份：按上下文（线程 / 任务）存放，供「只看得到字符串」的
         # 调用方（审计路径）跑完再问一句 —— 不读模块级量，就不会串台。
         _current_outcome.set(_outcome)
         print(
-            f"[loop] outcome: exit={_reason}, text_len={len(_outcome.text)}, "
-            f"tools={sum(tool_counts.values())}, remaining={_outcome.remaining}"
+            f"[loop] outcome: exit={_reason}, stop={_stop}, "
+            f"text_len={len(_outcome.text)}, "
+            f"tools={sum(tool_counts.values())}, tool_failures={_tool_failures}, "
+            f"remaining={_outcome.remaining}"
             f"/{max_turns}, closeout_reserved={_closeout_turns}",
             flush=True,
         )
@@ -2404,6 +2505,29 @@ async def _agent_loop_outcome_impl(
                 ),
             )
 
+            def _hooked_outcome(
+                _hooked: _HookedToolResult,
+                _tc_name: str,
+                _report_tool: bool,
+            ) -> _ToolCallOutcome:
+                """把 ``_execute_tool_with_hooks`` 的返回包成提交负载（含失败标记）。
+
+                失败判据与 post hook / :func:`_tool_result_status` 同一真源
+                （``Error executing tool `` 前缀）—— 不替工具猜它内部发生了什么。
+                """
+                _failed = _tool_result_status(_hooked.text)[0] == "error"
+                return _ToolCallOutcome(
+                    text=_hooked.text,
+                    elapsed_ms=_hooked.elapsed_ms,
+                    blocked=_hooked.blocked,
+                    report_tool=_report_tool,
+                    failed=_failed,
+                    error_summary=(
+                        _summarize_tool_error(_tc_name, _hooked.text)
+                        if _failed else ""
+                    ),
+                )
+
             async def _run_call(
                 _call_idx: int,
                 _call_order: int,
@@ -2492,12 +2616,7 @@ async def _agent_loop_outcome_impl(
                         sequencer=_call_seq,
                         order_index=_call_order,
                     )
-                    return _ToolCallOutcome(
-                        text=_hooked.text,
-                        elapsed_ms=_hooked.elapsed_ms,
-                        blocked=_hooked.blocked,
-                        report_tool=_report_tool,
-                    )
+                    return _hooked_outcome(_hooked, tc_name, _report_tool)
                 empty_input_strikes[tc_name] = 0  # 成功则重置
                 # 未注册（被白名单收窄 / 模型幻觉）= 没有可执行体 ⇒ 不计数、不播报
                 _report_tool = registry.allows(tc_name) and tc_name in registry._tools
@@ -2517,13 +2636,10 @@ async def _agent_loop_outcome_impl(
                     sequencer=_call_seq,
                     order_index=_call_order,
                 )
-                return _ToolCallOutcome(
-                    text=_hooked.text,
-                    elapsed_ms=_hooked.elapsed_ms,
-                    blocked=_hooked.blocked,
-                    report_tool=_report_tool,
-                )
+                return _hooked_outcome(_hooked, tc_name, _report_tool)
 
+            #: 本次工具批次里是否出现过执行失败（模型顺序提交时累加）。
+            _turn_had_tool_error = False
             for _group in _groups:
                 if _tool_loop_notice or _tool_interrupted:
                     break
@@ -2652,6 +2768,13 @@ async def _agent_loop_outcome_impl(
                                 call_id=tc["id"],
                             )
                         tool_output = _outcome.text
+                        # ── 工具失败计数（#135）：只在**模型顺序提交**处累加 ──────
+                        # 并行组（#159）完成顺序不定，但提交严格按模型顺序 ⇒
+                        # 计数 / 最后一个错误摘要都是确定的、不串轮。
+                        if _outcome.failed:
+                            _turn_had_tool_error = True
+                            _tool_failures += 1
+                            _last_tool_error = _outcome.error_summary
                         # 结果回传守卫：结果变了 ⇒ 拿到了新信息，累计计数清零；
                         # 连续第 3/5 次则把提醒**追加**在结果之后（不替换真实输出）。
                         if _outcome.note_guard:
@@ -2706,6 +2829,11 @@ async def _agent_loop_outcome_impl(
                     flush=True,
                 )
                 break
+
+            # 本批工具**全部按模型顺序提交完毕** ⇒ 记住这一轮有没有工具失败：
+            # 下一轮模型若不调工具直接收尾 ⇒ stop_reason=model_stop_after_tool_error；
+            # 若先调诊断工具再收尾 ⇒ 新的工具批次无错 ⇒ model_stop。
+            _last_tool_turn_had_error = _turn_had_tool_error
 
             # 工具批次跑完 → 当前无工具在跑（忙碌回执的 `running:` 归位）
             _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool="")
@@ -2892,13 +3020,26 @@ async def _agent_loop_outcome_impl(
             )
             return _finish(content, EXIT_EMPTY_CONTENT, max_turns - (_turn + 1))
         # 正常收尾：模型给出了最终文本回复（只有这一条出口算「这一轮结束了」）
+        # 停止原因（#135）：上一批工具失败之后模型**没做任何诊断**就直接收了
+        # ⇒ ``model_stop_after_tool_error``（review 可据此区分「模型失败即全停」与
+        # 正常结束）；先调过诊断工具再收尾 ⇒ 上面已把标记清零 ⇒ ``model_stop``。
+        _stop_reason = (
+            STOP_MODEL_STOP_AFTER_TOOL_ERROR
+            if _last_tool_turn_had_error
+            else STOP_MODEL_STOP
+        )
         if _is_closeout:
             print(
                 f"[loop] ✅ close-out turn produced the final text "
                 f"({len(content)} chars) — run completed inside the reserved turn",
                 flush=True,
             )
-        return _finish(content, EXIT_COMPLETED, max_turns - (_turn + 1))
+        return _finish(
+            content,
+            EXIT_COMPLETED,
+            max_turns - (_turn + 1),
+            _stop_reason=_stop_reason,
+        )
 
     # ── 空转熔断出口 · Tool-loop breaker exit ─────────────────────────────
     # 不给「最后一段文本」：那会让用户误以为这一轮正常结束。直接给停下来的理由
