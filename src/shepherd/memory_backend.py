@@ -224,6 +224,13 @@ class MemoryBackend(ABC):
         """
         ...
 
+    async def count_by_tier(
+        self, user_id: Optional[str], tier: str,
+        agent_profile: Optional[str] = None,
+    ) -> int:
+        """按 tier 统计 active 总数 —— 过滤条件与 ``retrieve_by_tier`` 必须逐字相同。"""
+        raise NotImplementedError
+
     @abstractmethod
     async def get_decay_candidates(
         self, days_since: int = 7, limit: int = 100,
@@ -987,40 +994,55 @@ class ImprintBackend(MemoryBackend):
     # 三层记忆操作
     # ═══════════════════════════════════════════════
 
+    @staticmethod
+    def _tier_filter(
+        tier: str, user_id: Optional[str], agent_profile: Optional[str],
+    ) -> tuple[str, tuple]:
+        """tier 检索 / 计数的**唯一**过滤条件（scope / tier / user_id / agent_profile / status）.
+
+        检索与计数共用它：两处各抄一份 WHERE 就是下一次「显示 3 条、实有 10 条」
+        漂移的种子。
+        """
+        if agent_profile:
+            return (
+                "WHERE tier = ? AND status = 'active' AND agent_profile = ?",
+                (tier, agent_profile),
+            )
+        if user_id:
+            return (
+                "WHERE tier = ? AND status = 'active' AND (user_id = ? OR scope = 'agent')",
+                (tier, user_id),
+            )
+        return ("WHERE tier = ? AND status = 'active'", (tier,))
+
     async def retrieve_by_tier(
         self, user_id: Optional[str], tier: str,
         agent_profile: Optional[str] = None,
         limit: int = 5,
     ) -> list[MemoryRecord]:
         """按 tier 取出 top-N 记忆，按置信度+证据数+时间排序。"""
+        where, params = self._tier_filter(tier, user_id, agent_profile)
         with self._connect() as conn:
-            if agent_profile:
-                rows = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE tier = ? AND status = 'active'
-                         AND agent_profile = ?
-                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
-                       LIMIT ?""",
-                    (tier, agent_profile, limit),
-                ).fetchall()
-            elif user_id:
-                rows = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE tier = ? AND status = 'active'
-                         AND (user_id = ? OR scope = 'agent')
-                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
-                       LIMIT ?""",
-                    (tier, user_id, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE tier = ? AND status = 'active'
-                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
-                       LIMIT ?""",
-                    (tier, limit),
-                ).fetchall()
+            rows = conn.execute(
+                f"""SELECT * FROM memories
+                    {where}
+                    ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                    LIMIT ?""",
+                (*params, limit),
+            ).fetchall()
         return self._rows_to_records(rows)
+
+    async def count_by_tier(
+        self, user_id: Optional[str], tier: str,
+        agent_profile: Optional[str] = None,
+    ) -> int:
+        """按 tier 统计 active 总数（与 ``retrieve_by_tier`` 同一过滤条件）。"""
+        where, params = self._tier_filter(tier, user_id, agent_profile)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS n FROM memories {where}", params,
+            ).fetchone()
+        return int(row["n"]) if row else 0
 
     async def get_decay_candidates(
         self, days_since: int = 7, limit: int = 100,

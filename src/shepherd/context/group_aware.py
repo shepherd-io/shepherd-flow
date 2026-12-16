@@ -20,6 +20,11 @@ from __future__ import annotations
 from typing import Optional
 
 from ..memory_backend import MemoryBackend, MemoryRecord
+from .injection_config import (
+    MemoryInjectionLimits,
+    require_positive_int,
+    resolve_injection_limits,
+)
 
 
 class GroupAwareInjector:
@@ -37,12 +42,25 @@ class GroupAwareInjector:
     def __init__(
         self,
         backend: MemoryBackend,
-        user_memory_limit: int = 3,
-        agent_memory_limit: int = 3,
+        user_memory_limit: int | None = None,
+        agent_memory_limit: int | None = None,
+        limits: MemoryInjectionLimits | None = None,
     ):
+        """数量上限来自配置（``memory.injection.group_user`` / ``group_agent``）。
+
+        显式参数（``user_memory_limit`` / ``agent_memory_limit``）优先；
+        都没有时用 ``limits``（已解析的注入配置）；``limits is None`` ⇒ 默认配置。
+        """
+        resolved = limits if limits is not None else resolve_injection_limits()
         self.backend = backend
-        self.user_memory_limit = user_memory_limit
-        self.agent_memory_limit = agent_memory_limit
+        self.user_memory_limit = require_positive_int(
+            "group_user",
+            user_memory_limit if user_memory_limit is not None else resolved.group_user,
+        )
+        self.agent_memory_limit = require_positive_int(
+            "group_agent",
+            agent_memory_limit if agent_memory_limit is not None else resolved.group_agent,
+        )
 
     async def inject_for_mentions(
         self,
