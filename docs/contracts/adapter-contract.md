@@ -155,8 +155,13 @@ await adapter.stop()                                          # 停机只表达�
 - DeepSeek：顶层 `reasoning_content`（部分网关叫 `reasoning`）
 - Anthropic Messages：`content` 中的 `thinking` / `redacted_thinking` **块**；且**思考预算需显式声明**，并受「必须小于输出预算」约束
 - 思考不可见的厂商：正文无思考字段，只有用量里的推理明细
+- 思考强度（仅 OpenAI 兼容 Chat Completions 的 GPT-6.x / DeepSeek V4.1）：顶层 `reasoning_effort`；
+  DeepSeek V4.1 支持 `none`（关闭 thinking，可同发 `thinking: {"type": "disabled"}`），
+  GPT-6.x 拒绝 `none`。映射与取值校验在方言层（`ProviderDialect.reasoning_fields`），
+  其它模型与 Anthropic 路径**不发**该字段（出处：官方 docs 2026-12-16）
 
-⇒ 适配器负责「提取思考长度」，也负责「思考预算与输出预算的约束校验」（违反即早响，别等到请求被拒）。
+⇒ 适配器负责「提取思考长度」，也负责「思考预算与输出预算的约束校验」（违反即早响，别等到请求被拒）；
+也负责「把思考强度映射成厂商可接受的取值」（未知值 / GPT-6.x 的 `none` 在配置期抛 `DialectError`）。
 
 **④ 思考是否占用输出预算**
 
@@ -171,7 +176,7 @@ await adapter.stop()                                          # 停机只表达�
 
 **实现形态**：差异**收敛在适配器层**，不散在调用点。适配器至少提供四件事 ——
 
-1. **请求参数组装**：预算参数名、思考开关与思考预算
+1. **请求参数组装**：预算参数名、思考开关与思考预算、思考强度映射
 2. **响应归一化**：截断信号、思考长度、用量字段
 3. **能力声明**：是否支持思考、是否必须声明思考预算、输出预算上限
 4. **约束校验**：参数间的依赖关系（如思考预算 < 输出预算）

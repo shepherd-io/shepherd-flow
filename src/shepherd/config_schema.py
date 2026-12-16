@@ -30,6 +30,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from .providers.provider_dialect import REASONING_EFFORT_VALUES
+
 # ── 枚举 · Enumerations ───────────────────────────────────────
 
 #: 生效语义四态 · The four reload states (``docs/design/configuration.md`` §2.2).
@@ -340,8 +342,12 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         ),
     ),
     "model.reasoning_effort": _S(
-        "str", reload="never", writable_by="human",
-        note="本仓 grep 零命中（推理强度尚未接线；等消费点扫描复核）",
+        "str", enum=REASONING_EFFORT_VALUES, reload="startup", writable_by="human",
+        note=(
+            "core/llm.py 构造期读；只有 GPT-6.x / DeepSeek V4.1 发送 "
+            "reasoning_effort（DeepSeek none = 关闭 thinking），映射在 "
+            "providers/provider_dialect.py；其余模型忽略"
+        ),
     ),
     "model.max_tokens": _S(
         "int", min=1, writable_by="human",

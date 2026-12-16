@@ -7,7 +7,7 @@
 ## 摘要
 
 - 扫描文件: 311（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 129（有消费者 118 / 死键 11）
+- 登记键: 129（有消费者 119 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -15,7 +15,7 @@
 | 键 | 类型 | 默认值 | 消费者（文件:行） | 生效时机 | writable_by | 备注 |
 |---|---|---|---|---|---|---|
 | `agent.handle_suffix` | str | — | src/shepherd/identity.py:455 | startup | human | 本机 handle 后缀（安装器写入） |
-| `agent.tool_use_enforcement` | str | auto | src/shepherd/gateway/tool_use_enforcer.py:55 | startup | agent | gateway/tool_use_enforcer.py 会话构造期读 |
+| `agent.tool_use_enforcement` | str | auto | src/shepherd/gateway/tool_use_enforcer.py:60 | startup | agent | gateway/tool_use_enforcer.py 会话构造期读 |
 | `business_line.analyzer.agent` | str | muyangren | src/shepherd/learning/business_line_analyzer.py:130 | live | agent | learning/business_line_analyzer.py:130 每次经 load_config_value 读 |
 | `business_line.analyzer.enabled` | bool | true | src/shepherd/learning/business_line_analyzer.py:135 | live | agent | learning/business_line_analyzer.py 每次经 load_feature_flag 读 |
 | `business_line.analyzer.min_samples` | int | 3 | src/shepherd/learning/business_line_analyzer.py:152 | live | agent | learning/business_line_analyzer.py:152 每次经 load_config_value 读 |
@@ -94,21 +94,21 @@
 | `memory.injection.own_long_term` | int | 8 | src/shepherd/context/injection_config.py:86 | startup | agent | 自有长期记忆段条数上限（默认 8，与 docs/design/memory-write-channel.md §5.1 一致）；同上（构造期解析成 MemoryInjectionLimits） |
 | `memory.injection.shared_long_term` | int | 5 | src/shepherd/context/injection_config.py:84 | startup | agent | 共享长期记忆段条数上限（默认 5，is_shared=1）；同上下限解析，超限块尾带截断信号 |
 | `memory.injection.short_term` | int | 3 | src/shepherd/context/injection_config.py:81 | startup | agent | 短期记忆段条数上限（默认 3）；context/injection_config.py::resolve_injection_limits 在构造期解析，ContextBuilder 交给 MemoryInjector；超限时块尾追加「另有 N 条未注入」 |
-| `model.api_key_env` | str | — | src/shepherd/config_validator.py:1079, src/shepherd/core/llm.py:402, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
+| `model.api_key_env` | str | — | src/shepherd/config_validator.py:1079, src/shepherd/core/llm.py:425, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
 | `model.base_url` | str | — | src/shepherd/config_validator.py:357 | startup | human | 端点覆盖（缺省走 providers 注册表） |
 | `model.compress_threshold` | float | — | src/shepherd/config_validator.py:958, src/shepherd/context/window.py:411 | startup | none | 只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set |
 | `model.context_length` | int\|null | null | src/shepherd/config_validator.py:974, src/shepherd/context/window.py:234 | startup | human | 内置默认 null（窗口是模型属性，不由框架编一个数）；消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析 |
 | `model.context_length_verified` | bool | — | src/shepherd/config_validator.py:973, src/shepherd/context/window.py:233 | startup | human | 人工核验标记；context/window.py::resolve_context_window 只认显式 true，为 true 时 validate 把窗口提示降为 info 并注明「人工声明」 |
 | `model.default` | str | — | src/shepherd/config_validator.py:1006, src/shepherd/config_validator.py:306, src/shepherd/config_validator.py:994, src/shepherd/context/window.py:228（另 7 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
 | `model.fallback` | list | [] | src/shepherd/providers/model_catalog.py:697 | startup | human | reserved，未消费：0.1.4 只做错误分类 + 有界重试，core/llm.py 不做 provider fallback（80b 另行设计）；仅 providers/model_catalog.py 当作候选来源读取 |
-| `model.max_retries` | int | 3 | src/shepherd/core/llm.py:443 | startup | human | core/llm.py 构造期读（额外重试次数；0 = 完全不重试，行为与改动前一致） |
-| `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:407, src/shepherd/core/llm.py:438 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
+| `model.max_retries` | int | 3 | src/shepherd/core/llm.py:468 | startup | human | core/llm.py 构造期读（额外重试次数；0 = 完全不重试，行为与改动前一致） |
+| `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:407, src/shepherd/core/llm.py:461 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
 | `model.provider` | str | deepseek | src/shepherd/config_validator.py:351, src/shepherd/context/window.py:230, src/shepherd/process/execution_body.py:368, src/shepherd/providers/model_catalog.py:696 | startup | human | core/llm.py 构造期解析 provider |
-| `model.reasoning_effort` | str | medium | **—（无消费者）** | never | human | 本仓 grep 零命中（推理强度尚未接线；等消费点扫描复核） |
-| `model.retry_base_delay` | float | 2.0 | src/shepherd/core/llm.py:446 | startup | human | core/llm.py 构造期读（指数退避基数秒） |
-| `model.retry_max_delay` | float | 60.0 | src/shepherd/core/llm.py:449 | startup | human | core/llm.py 构造期读（指数退避上限秒） |
-| `model.thinking_budget` | int\|null | null | src/shepherd/core/llm.py:440 | startup | human | core/llm.py 构造期读（null ⇒ 请求里不出现思考参数） |
-| `model.timeout` | float | 60.0 | src/shepherd/core/llm.py:452 | startup | human | core/llm.py 构造期读（单次 HTTP 请求超时秒数） |
+| `model.reasoning_effort` | str | medium | src/shepherd/core/llm.py:465 | startup | human | core/llm.py 构造期读；只有 GPT-6.x / DeepSeek V4.1 发送 reasoning_effort（DeepSeek none = 关闭 thinking），映射在 providers/provider_dialect.py；其余模型忽略 |
+| `model.retry_base_delay` | float | 2.0 | src/shepherd/core/llm.py:471 | startup | human | core/llm.py 构造期读（指数退避基数秒） |
+| `model.retry_max_delay` | float | 60.0 | src/shepherd/core/llm.py:474 | startup | human | core/llm.py 构造期读（指数退避上限秒） |
+| `model.thinking_budget` | int\|null | null | src/shepherd/core/llm.py:463 | startup | human | core/llm.py 构造期读（null ⇒ 请求里不出现思考参数） |
+| `model.timeout` | float | 60.0 | src/shepherd/core/llm.py:477 | startup | human | core/llm.py 构造期读（单次 HTTP 请求超时秒数） |
 | `projects.enabled` | bool | false | src/shepherd/rollout.py:155 | live | agent | rollout.py::projects_enabled 每次经 load_feature_flag 读；gateway/core.py 用它在建会话时决定是否带项目域（关 = 会话键回落 per-user，与接线前逐字一致） |
 | `providers.deepseek.api_key_env` | str | SHEPHERD_API_KEY | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.deepseek.base_url` | str | https://api.deepseek.com/anthropic | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
@@ -152,7 +152,6 @@
 | `capabilities.toolsets` | ["file", "terminal", "web", "messaging"] | never | 本仓 grep 零命中（历史形状声明；工具面由 disabled_tools / enabled_tools 决定） |
 | `context.prompt_caching.cache_ttl` | 5m | never | 同上：本仓 grep 零命中 |
 | `context.prompt_caching.enabled` | true | never | context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
-| `model.reasoning_effort` | medium | never | 本仓 grep 零命中（推理强度尚未接线；等消费点扫描复核） |
 | `runtime.clarify_timeout` | 300 | never | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |
 | `runtime.streaming` | true | never | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `runtime.temperature` | null | never | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |

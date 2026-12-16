@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -101,6 +102,73 @@ REASONING_BLOCK_TYPES: tuple[str, ...] = ("thinking", "redacted_thinking")
 #: · Body keys inside a thinking block.
 REASONING_BLOCK_KEYS: tuple[str, ...] = ("thinking", "data")
 
+# ══════════════════════════════════════════════════════════════════════
+# 思考强度（``model.reasoning_effort``）—— 模型族判定与厂商映射唯一真源
+# ══════════════════════════════════════════════════════════════════════
+
+#: ``model.reasoning_effort`` 的合法取值集合（配置面枚举的单一真源）
+#: · Accepted values for ``model.reasoning_effort``.
+REASONING_EFFORT_VALUES: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
+
+#: 支持 ``reasoning_effort`` 参数的模型族标识 · Model families with effort knobs.
+MODEL_FAMILY_GPT6 = "gpt6"
+MODEL_FAMILY_DEEPSEEK_V41 = "deepseek_v4.1"
+
+#: GPT-6.x：``gpt-6`` 前缀后不能紧跟数字（``gpt-60`` 不算），前导不能是字母数字。
+#: 与 gateway/tool_use_enforcer.py 的 prompt pack 选择共用同一份判据（防漂移）。
+_GPT6_MODEL_RE = re.compile(r"(?<![a-z0-9])gpt-6(?!\d)")
+#: DeepSeek V4.1：生产名 ``deepseek-flash`` 与 ``deepseek-v4.1*`` 命名。
+_DEEPSEEK_V41_MODEL_RE = re.compile(
+    r"(?<![a-z0-9])(?:deepseek-v4\.1(?!\d)|deepseek-flash(?!\w))"
+)
+
+
+def detect_model_family(model: str) -> str | None:
+    """解析模型名属不属于支持 ``reasoning_effort`` 的厂商子族。
+
+    返回 :data:`MODEL_FAMILY_GPT6` / :data:`MODEL_FAMILY_DEEPSEEK_V41`，
+    其它一律 ``None``。按边界匹配而非裸子串：``gpt-60`` 不命中 GPT-6.x，
+    ``deepseek-v4.10`` 不命中 V4.1。
+    """
+    name = str(model or "").lower()
+    if _GPT6_MODEL_RE.search(name):
+        return MODEL_FAMILY_GPT6
+    if _DEEPSEEK_V41_MODEL_RE.search(name):
+        return MODEL_FAMILY_DEEPSEEK_V41
+    return None
+
+
+#: GPT-6.x 可发送的取值与映射（拒绝 ``none``）· GPT-6.x effort mapping.
+_GPT6_EFFORT_MAP: dict[str, str] = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max",
+}
+
+#: DeepSeek V4.1 可发送的取值与映射（``none`` = 关闭 thinking）· DeepSeek mapping.
+_DEEPSEEK_V41_EFFORT_MAP: dict[str, str] = {
+    "none": "none",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "high",
+    "max": "max",
+    "ultra": "max",
+}
+
 
 # ══════════════════════════════════════════════════════════════════════
 # 方言声明
@@ -135,6 +203,8 @@ class ProviderDialect:
     #: 输出预算上限（``None`` = 未声明 —— 不编造数字，由厂商校验兜底）
     #: · Declared output-budget ceiling.
     max_output_tokens: int | None = None
+    #: 参数侧是否接受顶层 ``reasoning_effort`` · Accepts reasoning_effort.
+    supports_reasoning_effort: bool = False
     #: 备注（为何这样声明）· Why it is declared this way.
     note: str = ""
 
@@ -179,6 +249,50 @@ class ProviderDialect:
             )
         return {self.thinking_param: {"type": "enabled", self.thinking_budget_field: budget}}
 
+    def reasoning_fields(self, reasoning_effort: str | None, model: str = "") -> dict[str, Any]:
+        """思考强度 → 本方言的参数片段（含厂商映射与取值校验）· Effort → payload.
+
+        - ``None`` / 空串 ⇒ 返回空（请求里不出现 effort 参数，行为不变）。
+        - 方言不接受 ``reasoning_effort``（Anthropic / Gemini）⇒ 返回空：
+          不回退到别的参数，也不报错（Anthropic 已有 thinking_budget，不混用）。
+        - 模型不属于目标族（GPT-6.x / DeepSeek V4.1）⇒ 静默返回空，
+          保持请求体逐字兼容（gpt-4o / kimi / qwen / deepseek-chat 等）。
+        - 目标族 ⇒ 按厂商映射；未知取值 / GPT-6.x 的 ``none`` ⇒
+          :class:`DialectError`（配置期早响）。
+
+        出处：官方 docs 2026-12-16（DeepSeek V4.1 Chat Completion 顶层
+        ``reasoning_effort``：none/low/high/max，兼容映射 minimal→low、
+        medium/xhigh→high；GPT-6.x：low/medium/high/xhigh/max，拒绝 none）。
+        """
+        if reasoning_effort is None or not self.supports_reasoning_effort:
+            return {}
+        raw = str(reasoning_effort).strip().lower()
+        if not raw:
+            return {}
+        family = detect_model_family(model)
+        if family == MODEL_FAMILY_GPT6:
+            mapped = _GPT6_EFFORT_MAP.get(raw)
+            if mapped is None:
+                raise DialectError(
+                    f"GPT-6.x 不接受 model.reasoning_effort={reasoning_effort!r}："
+                    f"合法值 low | medium | high | xhigh | max"
+                    f"（minimal 映射 low；GPT-6.x 拒绝 none）"
+                )
+            return {"reasoning_effort": mapped}
+        if family == MODEL_FAMILY_DEEPSEEK_V41:
+            mapped = _DEEPSEEK_V41_EFFORT_MAP.get(raw)
+            if mapped is None:
+                raise DialectError(
+                    f"DeepSeek V4.1 不接受 model.reasoning_effort={reasoning_effort!r}："
+                    f"合法值 none | minimal | low | medium | high | xhigh | max | ultra"
+                )
+            fields: dict[str, Any] = {"reasoning_effort": mapped}
+            if mapped == "none":
+                # 显式 thinking 优先于 reasoning_effort；两者同时给，语义更明确。
+                fields["thinking"] = {"type": "disabled"}
+            return fields
+        return {}
+
 
 #: Anthropic Messages 方言（``stop_reason`` / ``max_tokens`` 必填 / 思考块）
 ANTHROPIC_DIALECT = ProviderDialect(
@@ -192,14 +306,17 @@ ANTHROPIC_DIALECT = ProviderDialect(
 OPENAI_CHAT_DIALECT = ProviderDialect(
     name="openai_chat",
     budget_param="max_tokens",
-    note="Chat Completions 兼容（DeepSeek / Kimi / GLM / Qwen / 豆包 …）",
+    supports_reasoning_effort=True,
+    note="Chat Completions 兼容（DeepSeek / Kimi / GLM / Qwen / 豆包 …）；"
+    "reasoning_effort 只对目标模型族（GPT-6.x / DeepSeek V4.1）发送",
 )
 
-#: OpenAI 新模型方言（``o`` 系 / gpt-5 ⇒ 拒收 ``max_tokens``）
+#: OpenAI 新模型方言（``o`` 系 / gpt-5 / gpt-6 ⇒ 拒收 ``max_tokens``）
 OPENAI_COMPLETION_DIALECT = ProviderDialect(
     name="openai_chat_new_model",
     budget_param="max_completion_tokens",
-    note="新模型（o1/o3/o4/gpt-5 系）改用 max_completion_tokens，传旧名会被拒",
+    supports_reasoning_effort=True,
+    note="新模型（o1/o3/o4/gpt-5/gpt-6 系）改用 max_completion_tokens，传旧名会被拒",
 )
 
 #: Gemini 原生方言（``finishReason`` / 嵌套 ``maxOutputTokens``）
@@ -225,7 +342,7 @@ DIALECTS: dict[str, ProviderDialect] = {
 # ── 能力判定：按**模型名 / 主机名**，不把厂商名硬编码进调用点 ──────────
 
 #: OpenAI 新模型族前缀（拒收 ``max_tokens``）· New-model prefixes.
-NEW_OPENAI_MODEL_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5")
+NEW_OPENAI_MODEL_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5", "gpt-6")
 
 #: OpenAI 官方端点主机 · OpenAI's own host.
 _OPENAI_HOSTS: frozenset[str] = frozenset({"api.openai.com"})
