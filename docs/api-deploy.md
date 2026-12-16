@@ -195,6 +195,43 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    `python3 scripts/gen-config-table.py --check`、
    `python3 -m shepherd.api --check`（期望 `version: 0.2.1`）与 `shepherd doctor`。
 
+### 2.4 升级到 0.2.2
+
+0.2.2 **没有新的数据库迁移或表**（身份与成员改动复用既有 `project_members` /
+`account_bindings` / `identity_legacy_aliases` 表）。升级后按需做下面几件事：
+
+1. **重启服务。** 重启 API、MCP server 与网关进程，新版本号在 `--check` / `/ready`
+   里应显示 `0.2.2`。
+2. **回填成员身份（#141 / #149）。** 先跑只读计划
+   `shepherd ownership migrate-member-aliases`，确认候选后执行
+   `shepherd ownership migrate-member-aliases --apply --by <active human uid>`：
+   它会迁移 legacy profile 别名行，以及能通过 active `account_bindings` 解析的
+   legacy `human:<external_id>` 行；歧义 / 未绑定的行会跳过且不猜。若项目当前
+   active owner 仍是未绑定的 legacy 值（如 `human:<external_id>`），用显式映射执行
+   `shepherd project owner repair <project> --from <stale uid> --to <active human uid> --by <active human uid>`。
+   另外按需跑 `shepherd ownership backfill-grants`（先 dry run）并在报告有
+   「active 绑定但零授权」的智能体时加 `--apply`。新成员写入会拒绝未绑定的
+   `human:<external_id>`（返回 `identity_unknown`）；存量未绑定行仍可读、可由
+   owner repair 处理；历史审计字段（`granted_by` / `created_by`）不会被改写。
+3. **记忆注入数量（#139）。** 默认值改为 `short_term=3`、`decay=3`、
+   `shared_long_term=5`、`own_long_term=8`、`group_user=3`、`group_agent=3`；
+   需要改就在实例 `shared.yaml` 或 profile 的 `profile.yaml` 写 `memory.injection.*`
+   并重启网关/网页端（构造期快照）。超出上限的记忆块末尾会带精确的
+   `另有 N 条未注入`。
+4. **Feishu 私聊类型（#137）。** 入站 `chat_type` 在适配器边界归一：`group` 保持，
+   `p2p` / `topic_group` / 缺失 / 未知统一为 `dm`；原始载荷不改，无需配置。
+   已有旧 session 不做数据改写。
+5. **Profile 创建与校验（#138）。** `shepherd profile create` 新增 `--provider`
+   与 `--api-key-env`；不给时仍是 `deepseek` / `SHEPHERD_API_KEY`。`validate`
+   在引用的环境变量未设置或为空时给 `API_KEY_ENV_UNSET` warning（不阻断）。
+6. **安装器人格骨架（#140）。** 框架默认管理员不再生成 `SOUL.md`；操作者声明的
+   profile 使用规范大写 `SOUL.md` 并按安装语言生成本地化骨架，已有小写 `soul.md`
+   视为已存在，不覆盖。
+7. **验收（定向）。** 升级后跑一次：
+   `bash scripts/check-docs.sh .`、
+   `python3 scripts/gen-config-table.py --check`、
+   `python3 -m shepherd.api --check`（期望 `version: 0.2.2`）与 `shepherd doctor`。
+
 ---
 
 ## 3. 用户、组与权限（照抄）
@@ -463,7 +500,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"0.2.1"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.2.2"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo
