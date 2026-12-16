@@ -4519,6 +4519,10 @@ class GatewayCore:
             "exit_reason": "",
             "tool_counts": {},
             "remaining": 0,
+            # 停止原因与工具失败观测（GitHub #135）：不改 ``exit_reason`` 语义。
+            "stop_reason": "",
+            "tool_failures": 0,
+            "last_tool_error": "",
         }
 
         # Build context — load session history from DB
@@ -4937,6 +4941,20 @@ class GatewayCore:
         result["exit_reason"] = _exit_reason
         result["tool_counts"] = _tool_counts
         result["remaining"] = int(getattr(_outcome, "remaining", 0) or 0)
+        # 停止原因 + 工具失败计数（GitHub #135）：review 据此区分「模型选择收尾 /
+        # 工具出错后立刻收尾 / 预算耗尽 / 强制边界拦截」。``last_tool_error`` 已由
+        # loop 截成一行摘要；这里只记一行日志（stop_reason + 计数，不记会话内容）。
+        result["stop_reason"] = getattr(_outcome, "stop_reason", "") or ""
+        result["tool_failures"] = int(getattr(_outcome, "tool_failures", 0) or 0)
+        result["last_tool_error"] = getattr(_outcome, "last_tool_error", "") or ""
+        logger.info(
+            "GatewayCore: run ended stop_reason=%s exit=%s tool_failures=%d "
+            "(profile=%s)",
+            result["stop_reason"] or "unknown",
+            _exit_reason or "unknown",
+            result["tool_failures"],
+            profile_id,
+        )
 
         # ── 空返回解释句 · Explanation instead of a blank reply ──────────────
         # 「这一轮什么都没有」在用户侧不能是**空白**：空白既说不出病因，也让人没法
