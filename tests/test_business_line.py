@@ -285,6 +285,7 @@ class TestMatchAndHit:
         assert set(hit.to_dict()) == {
             "ts", "profile", "chat_id", "msg", "host",
             "candidates", "decision", "chosen", "rejected", "outcome", "rule_version",
+            "reason",
         }
         assert set(hit.candidates[0]) == {"line", "matched_by", "span", "confidence"}
         assert hit.ts == "T" and hit.profile == "p" and hit.chat_id == "c"
@@ -317,11 +318,12 @@ class TestOutcomeIsFillable:
             "运维检查", "linux", profile="p", chat_id="c", ts="T", outcome="corrected"
         )
         assert filled.outcome == "corrected"
-        # 键集与**键序**一字不动（11 键 = 跨批硬接口）
+        # 键集与**键序**一字不动（12 键 = 跨批硬接口；reason 为 issue #136 追加）
         assert list(filled.to_dict()) == list(base.to_dict())
         assert set(filled.to_dict()) == {
             "ts", "profile", "chat_id", "msg", "host",
             "candidates", "decision", "chosen", "rejected", "outcome", "rule_version",
+            "reason",
         }
         # 除 outcome 外**逐字段相同** ⇒ 判定行为未被结局影响
         assert {

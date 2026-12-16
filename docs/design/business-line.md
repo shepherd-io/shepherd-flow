@@ -235,15 +235,22 @@
 
 **原则**：宁可漏、不可错 —— 漏了走「反问」，错了会带着错的清单执行。
 
-**弱信号判据（落地口径 · 批次 2）**：反问**不与「未命中」等价** —— 未命中仍照记
-`decision = none`（采集不丢），只有过闸的弱信号才反问。四条同时成立：
+**弱信号判据（落地口径 · 批次 2 / issue #136 收紧）**：反问**不与「未命中」等价** —— 未命中仍照记
+`decision = none`（采集不丢），只有过闸的弱信号才反问。条件：
 
 | 条件 | 落点 |
 |---|---|
 | 业务线零候选（`decision = none`） | `build_hit` |
-| 环境画像**已判定**，且该 host 上**存在**业务线（有可反问的对象） | `_bl_lines_on_host` |
+| 环境画像**已判定**，且该 host 上**存在 ≥ 2 条**可反问的业务线 | `_bl_lines_on_host` |
 | 入站是**人类的新需求**（非分身唤醒 / 非对端消息） | 复用来源闸 `_inbound_skips_flow_matching` |
-| 消息含**请求语义**（提需求 / 显式点名流程 / 动作指令前缀） | 复用流程侧同一套语义正则，**不另起一套** |
+| 无既有 `story_id` 容器（续接消息不反问） | `_business_line_path` |
+| 本轮 flow **没在反问**（互斥） | `flow_asking` |
+| 消息是**显式新工作流请求**（创建语义 / 显式点名流程）且**不是**回顾 / 状态 / 解释 / 续接 | `_bl_miss_is_weak`（复用 `_CREATE_SEMANTIC_RE` / `_EXPLICIT_FLOW_REQUEST_RE`，并加回顾判据） |
+
+- 单独的**动作动词前缀**（检查一下 / 看看 / 清理 …）**不再**构成弱信号 —— 动作指令是执行动作，不是要开新流程。
+- 只有一条可用业务线时**不反问**（`single_option`），已有 story 时**不反问**（`existing_story`），
+  回顾 / 状态 / 解释 / 续接类消息判非弱信号（`not_weak_retrospective`）。
+- 上述路由结果写进事件字段 `reason`（见 §6.2）；**只有真的发出反问**才写 `_pending_business_line`。
 
 反问过闸即 `decision = asked`（反问这一事实本身可统计）；反问当轮**不建容器**，
 由模型确认后自行 `story(action='create')`。反问与流程侧的反问
@@ -278,6 +285,7 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 | `chosen` / `rejected[]` | 最终归属 / 落选项 |
 | `outcome` | `executed` / `corrected` / `abandoned` / `unknown` |
 | `rule_version` | 当时生效的业务线定义版本（验证期比对用） |
+| `reason` | 漏命中路由原因：`weak_signal` / `not_weak_retrospective` / `single_option` / `existing_story` / `flow_asking`（默认 `""`；只记枚举 token，不记原文） |
 
 **两条字段纪律**：
 
@@ -299,8 +307,8 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 （见 §十 最后一条），所以生产语料里恒为 `unknown`；将来接线时**只能追加**：
 
 ```
-一行命中（11 键）            ← 永不改写
-一行结局（原 11 键 + for_row）← 追加在命中行之后，for_row = 原行的行号
+一行命中（12 键）            ← 永不改写
+一行结局（原 12 键 + for_row）← 追加在命中行之后，for_row = 原行的行号
 ```
 
 - **只追加**：命中行是历史，**不改写**（`O_APPEND` + `flock`，见 `flow/business_line_events.py`）。

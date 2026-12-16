@@ -75,6 +75,20 @@ KNOWN_OUTCOMES = frozenset(OUTCOMES - {OUTCOME_UNKNOWN})
 #: **被否定**的结局（被纠正 / 被放弃）—— 误命中与纠正率的唯一取值来源（设计 §6.3 / §6.4）。
 NEGATIVE_OUTCOMES = frozenset({"corrected", "abandoned"})
 
+#: 漏命中的**路由原因**（issue #136）—— 只有 ``weak_signal`` 才是真的发出了反问。
+#: ``""`` = 非漏命中决策（auto / 多命中 asked / selected），或没走到漏命中路由。
+#: 只记枚举 token，绝不写入消息原文。
+REASONS = frozenset(
+    {
+        "",
+        "weak_signal",
+        "not_weak_retrospective",
+        "single_option",
+        "existing_story",
+        "flow_asking",
+    }
+)
+
 # 候选置信：强触发词 = high；别名 = low（别名由统计生长，可靠性低于声明触发词）。
 CONFIDENCE_HIGH = "high"
 CONFIDENCE_LOW = "low"
@@ -685,6 +699,7 @@ class BusinessLineHit:
     - ``chosen`` / ``rejected``：最终归属 / 落选项
     - ``outcome``：``executed`` / ``corrected`` / ``abandoned`` / ``unknown``
     - ``rule_version``：当时生效的业务线定义版本（验证期比对用）
+    - ``reason``：漏命中路由原因（``REASONS`` 枚举；默认 ``""``，只记 token 不记原文）
     """
 
     ts: str = ""
@@ -698,6 +713,7 @@ class BusinessLineHit:
     rejected: list[str] = field(default_factory=list)
     outcome: str = OUTCOME_UNKNOWN
     rule_version: str = ""
+    reason: str = ""
 
     def candidate_dicts(self) -> list[dict[str, Any]]:
         return [dict(c) for c in self.candidates]
@@ -716,6 +732,7 @@ class BusinessLineHit:
             "rejected": list(self.rejected),
             "outcome": self.outcome,
             "rule_version": self.rule_version,
+            "reason": self.reason,
         }
 
 

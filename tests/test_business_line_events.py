@@ -264,6 +264,7 @@ def bl_path(tmp_path):
         "_CREATE_SEMANTIC_RE": _assignment("_CREATE_SEMANTIC_RE"),
         "_EXPLICIT_FLOW_REQUEST_RE": _assignment("_EXPLICIT_FLOW_REQUEST_RE"),
         "_ACTION_VERB_PREFIX_RE": _assignment("_ACTION_VERB_PREFIX_RE"),
+        "_BL_RETROSPECTIVE_RE": _assignment("_BL_RETROSPECTIVE_RE"),
     }
     ns: dict = {
         **regexes,
@@ -368,49 +369,130 @@ class TestBusinessLinePath:
         assert len(last["candidates"]) == 2          # 上轮候选集随答案一起落盘
         assert bl_path.usage.adoptions == [("line-a", ["line-b"], "business-line")]
 
-    def test_miss_hit_with_weak_signal_asks_without_container(self, bl_path, single_defs):
-        """漏命中 + 弱信号 ⇒ 反问；**不自动建裸容器**。"""
-        bl_path.set_defs(single_defs)
+    def test_miss_hit_with_weak_signal_asks_without_container(self, bl_path, multi_defs):
+        """漏命中 + 弱信号 + ≥2 候选 ⇒ 反问；**不自动建裸容器**。"""
+        bl_path.set_defs(multi_defs)
         zone2, ask = bl_path.call("需要做一次日常维护")   # 未命中任何触发词/别名
 
         assert zone2 == ""
         assert "业务线漏命中" in ask
-        assert "运维检查" in ask                    # 反问对象（该 host 上可用的业务线）
+        assert "甲线" in ask and "乙线" in ask      # 反问对象（该 host 上可用的业务线）
         assert "host=linux" in ask
         assert "系统**没有创建**任何需求" in ask
         assert "story-1" not in ask                # 不再自动建容器
         assert bl_path.created == []               # 未调用 _ensure_story
         assert bl_path.events[-1]["decision"] == "asked"
         assert bl_path.events[-1]["candidates"] == []
+        assert bl_path.events[-1]["reason"] == "weak_signal"
         assert bl_path.pending[("oc_1", "ou_1")][2] == "miss"
 
-    def test_miss_ask_confirmed_records_missed(self, bl_path, single_defs):
+    def test_miss_ask_confirmed_records_missed(self, bl_path, multi_defs):
         """反问当轮即补上 ⇒ 记漏命中（别名生长的直接燃料）。"""
-        bl_path.set_defs(single_defs)
+        bl_path.set_defs(multi_defs)
         bl_path.call("需要做一次日常维护")             # ① 漏命中反问
-        bl_path.call("运维检查")                       # ② 用户确认
+        bl_path.call("甲检查")                         # ② 用户确认
 
-        assert bl_path.usage.missed == [["ops-check"]]
+        assert bl_path.usage.missed == [["line-a"]]
         last = bl_path.events[-1]
         assert last["decision"] == "selected"
-        assert last["chosen"] == "ops-check"
+        assert last["chosen"] == "line-a"
+        assert bl_path.pending == {}
 
-    def test_miss_without_weak_signal_is_recorded_only(self, bl_path, single_defs):
+    def test_miss_without_weak_signal_is_recorded_only(self, bl_path, multi_defs):
         """闲聊/提问 ⇒ 只记 none（**不反问**：未命中本身极常见，一律反问即噪音）。"""
-        bl_path.set_defs(single_defs)
+        bl_path.set_defs(multi_defs)
         zone2, ask = bl_path.call("今天天气不错")
 
         assert (zone2, ask) == ("", "")
         assert bl_path.events[-1]["decision"] == "none"
         assert bl_path.events[-1]["candidates"] == []
+        assert bl_path.events[-1]["reason"] == "not_weak_retrospective"
         assert bl_path.created == []
         assert bl_path.pending == {}
 
-    def test_action_verb_prefix_is_weak_too(self, bl_path, single_defs):
-        """动作指令前缀（检查/排查/清理…）同样算弱信号（复用流程侧同一判据族）。"""
+    def test_action_verb_prefix_alone_is_not_weak(self, bl_path, multi_defs):
+        """单独的动作动词前缀（检查一下/看看…）**不再**构成弱信号（issue #136）。"""
+        bl_path.set_defs(multi_defs)
+        for text in ("检查一下这台机器", "看看网盘", "清理一下缓存"):
+            zone2, ask = bl_path.call(text)
+            assert (zone2, ask) == ("", "")
+            assert bl_path.events[-1]["decision"] == "none"
+            assert bl_path.events[-1]["reason"] == "not_weak_retrospective"
+        assert bl_path.pending == {}
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "为什么停了",
+            "刚才结果如何",
+            "继续之前那个",
+            "进度到哪了",
+            "哪里失败了",
+            "解释一下这个设计",
+        ],
+    )
+    def test_retrospective_status_messages_never_ask(self, bl_path, multi_defs, text):
+        """回顾 / 状态 / 解释 / 续接类消息不触发 miss-ask、不设 pending。"""
+        bl_path.set_defs(multi_defs)
+        zone2, ask = bl_path.call(text)
+
+        assert (zone2, ask) == ("", "")
+        assert bl_path.events[-1]["decision"] == "none"
+        assert bl_path.events[-1]["reason"] == "not_weak_retrospective"
+        assert bl_path.pending == {}
+
+    def test_single_option_never_asks(self, bl_path, single_defs):
+        """只有一个可用业务线 ⇒ 不要反问（照常返回无 ask）。"""
         bl_path.set_defs(single_defs)
-        _, ask = bl_path.call("检查一下这台机器")
-        assert "业务线漏命中" in ask
+        zone2, ask = bl_path.call("需要做一次日常维护")
+
+        assert (zone2, ask) == ("", "")
+        assert bl_path.events[-1]["decision"] == "none"
+        assert bl_path.events[-1]["reason"] == "single_option"
+        assert bl_path.pending == {}
+
+    def test_existing_story_skips_miss_ask(self, bl_path, multi_defs):
+        """已有 story_id 容器（续接）⇒ 不因 miss 反问、不新建重复 story。"""
+        bl_path.set_defs(multi_defs)
+        zone2, ask = bl_path.call("需要做一次日常维护", story_id="story-9")
+
+        assert (zone2, ask) == ("", "")
+        assert bl_path.events[-1]["decision"] == "none"
+        assert bl_path.events[-1]["reason"] == "existing_story"
+        assert bl_path.created == []
+        assert bl_path.pending == {}
+
+    def test_flow_asking_miss_does_not_ask_or_set_pending(self, bl_path, multi_defs):
+        """flow_asking=True ⇒ 漏命中也只采集不反问、不设 pending。"""
+        bl_path.set_defs(multi_defs)
+        zone2, ask = bl_path.call("需要做一次日常维护", flow_asking=True)
+
+        assert (zone2, ask) == ("", "")
+        assert bl_path.events[-1]["decision"] == "none"
+        assert bl_path.events[-1]["reason"] == "flow_asking"
+        assert bl_path.pending == {}
+
+    def test_pending_only_when_really_asked_and_unrelated_next_not_consumed(
+        self, bl_path, multi_defs
+    ):
+        """只有真发了问才设 pending；下一条无关消息不会被错误消费成确认。"""
+        bl_path.set_defs(multi_defs)
+        bl_path.call("需要做一次日常维护")             # 真反问 → pending
+        assert ("oc_1", "ou_1") in bl_path.pending
+        bl_path.call("今天天气不错")                   # 无关消息
+        assert bl_path.usage.missed == []             # 没被消费成漏命中
+        assert bl_path.usage.adoptions == []
+        assert bl_path.events[-1]["decision"] == "none"
+
+    def test_reason_event_never_contains_message_text(self, bl_path, multi_defs):
+        """事件 reason 是枚举 token，不代表消息原文。"""
+        bl_path.set_defs(multi_defs)
+        text = "需要做一次日常维护"
+        bl_path.call(text)
+        row = bl_path.events[-1]
+
+        assert row["reason"] in BL.REASONS and row["reason"] != text
+        assert text not in row["reason"]
 
     def test_flow_already_asking_suppresses_business_line_ask(self, bl_path, multi_defs):
         """与 flow 的反问互斥：本轮 flow 已在问 ⇒ 业务线**只采集不反问**。"""
@@ -436,7 +518,11 @@ class TestBusinessLinePath:
 
     def test_light_tracking_does_not_open_container(self, bl_path, tmp_path):
         """``tracking: light`` = 注入即止、不开单 ⇒ 反问照发，但**不建容器**。"""
-        defs = _write_defs(tmp_path, [("ops-light", "轻量检查", ["轻量检查"], "light")])
+        defs = _write_defs(
+            tmp_path,
+            [("ops-light", "轻量检查", ["轻量检查"], "light"),
+             ("ops-light-b", "轻量巡检", ["轻量巡检"], "light")],
+        )
         bl_path.set_defs(defs)
         _, ask = bl_path.call("需要做一次常规维护")
 
