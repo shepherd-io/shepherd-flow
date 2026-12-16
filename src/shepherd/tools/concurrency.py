@@ -1,0 +1,156 @@
+"""并发安全分类器 · Per-call concurrency classifiers for tool declarations.
+
+设计 · Design: docs/design/tool-call-scheduling.md
+
+## 契约（一元分类器）
+
+每个工具可以在自己的声明 dict 里带一个可选的 ``is_concurrency_safe(args) -> bool``：
+
+- 必须是**同步纯函数**：只看本次调用已解析的参数，不做 I/O、不改任何状态；
+- ``True`` = 工具承诺「**本次调用**可与任何同样返回 ``True`` 的并列调用任意重叠」；
+  调度器不比较两个调用、不证明资源相容 —— 工具自己保证（不直接改父会话状态、
+  共享状态自己支持并发）；
+- 缺省 / 参数非法 / 抛异常 / 未知工具 ⇒ 一律**独占**（fail-closed）。
+
+## Phase 1 的 opt-in 清单
+
+只读且真正可并发（或已把阻塞段 offload 到线程）的四个工具：
+
+  - ``read_file``       —— 阻塞文件 IO 在 handler 内走 ``asyncio.to_thread``
+  - ``search_files``    —— 阻塞子进程在 handler 内走 ``asyncio.to_thread``
+  - ``web_search``      —— 真 async httpx（页面抓取工具，历史上的名字）
+  - ``session_search``  —— 查询已在专用线程池里执行
+
+**不做 opt-in**（无 classifier ⇒ 独占屏障）：``terminal``（命令可写可读，不做
+命令启发式）、``write_file``、``write_signal``、``write_doc``、PTC / ``run_code``、
+MCP 工具（``mcp__*``）。写类工具一律独占 —— 没有路径级冲突检测（不在本阶段范围）。
+
+## 为什么在 classifier 里校验参数形状
+
+调度器在**执行之前**就要决定调用属于并发组还是独占组。参数形状不对（未知键 /
+类型错 / 非法枚举）时，不能乐观地把它放进并行组 —— 非法调用由 ``registry.execute``
+按原样拒绝，但它的「拒绝」也要占模型顺序位，独占即可保证顺序语义最简单。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+__all__ = [
+    "read_file_is_concurrency_safe",
+    "search_files_is_concurrency_safe",
+    "web_search_is_concurrency_safe",
+    "session_search_is_concurrency_safe",
+]
+
+
+def _is_int(value: Any) -> bool:
+    """严格整数（排除 bool —— ``bool`` 是 ``int`` 的子类）· Strict int, no bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _only_known_keys(args: dict[str, Any], allowed: frozenset[str]) -> bool:
+    """未知参数名 ⇒ 分类器判 False（参数非法视同独占）· Unknown keys ⇒ unsafe."""
+    return all(key in allowed for key in args)
+
+
+# ── read_file ────────────────────────────────────────────────────────────
+
+_READ_FILE_KEYS: frozenset[str] = frozenset({"path", "offset", "limit"})
+
+
+def read_file_is_concurrency_safe(args: Any) -> bool:
+    """``read_file``：纯只读；三类参数类型合法即安全。"""
+    if not isinstance(args, dict) or not _only_known_keys(args, _READ_FILE_KEYS):
+        return False
+    path = args.get("path")
+    if path is not None and not isinstance(path, str):
+        return False
+    offset = args.get("offset")
+    if offset is not None and (not _is_int(offset) or offset < 1):
+        return False
+    limit = args.get("limit")
+    if limit is not None and (not _is_int(limit) or limit < 1):
+        return False
+    return True
+
+
+# ── search_files ─────────────────────────────────────────────────────────
+
+_SEARCH_FILES_KEYS: frozenset[str] = frozenset(
+    {"pattern", "path", "target", "file_glob", "output_mode", "limit", "offset", "timeout"}
+)
+
+
+def search_files_is_concurrency_safe(args: Any) -> bool:
+    """``search_files``：只读、进程外子进程执行；参数形状合法即安全。"""
+    if not isinstance(args, dict) or not _only_known_keys(args, _SEARCH_FILES_KEYS):
+        return False
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        return False
+    path = args.get("path")
+    if path is not None and not isinstance(path, str):
+        return False
+    target = args.get("target", "content")
+    if target not in ("content", "files"):
+        return False
+    file_glob = args.get("file_glob")
+    if file_glob is not None and not isinstance(file_glob, str):
+        return False
+    output_mode = args.get("output_mode", "content")
+    if output_mode not in ("content", "files_only", "count"):
+        return False
+    limit = args.get("limit")
+    if limit is not None and (not _is_int(limit) or limit < 1):
+        return False
+    offset = args.get("offset")
+    if offset is not None and (not _is_int(offset) or offset < 0):
+        return False
+    timeout = args.get("timeout")
+    if timeout is not None and (not _is_int(timeout) or timeout < 1):
+        return False
+    return True
+
+
+# ── web_search（页面抓取，历史名）─────────────────────────────────────────
+
+_WEB_SEARCH_KEYS: frozenset[str] = frozenset({"url", "timeout"})
+
+
+def web_search_is_concurrency_safe(args: Any) -> bool:
+    """``web_search``：纯网络读（真 async httpx）；url 非空、timeout 正整数。"""
+    if not isinstance(args, dict) or not _only_known_keys(args, _WEB_SEARCH_KEYS):
+        return False
+    url = args.get("url")
+    if not isinstance(url, str) or not url.strip():
+        return False
+    timeout = args.get("timeout")
+    if timeout is not None and (not _is_int(timeout) or timeout < 1):
+        return False
+    return True
+
+
+# ── session_search ───────────────────────────────────────────────────────
+
+_SESSION_SEARCH_KEYS: frozenset[str] = frozenset(
+    {"query", "profile", "role", "since", "until", "limit"}
+)
+_SESSION_ROLES: frozenset[str] = frozenset({"user", "assistant", "tool", "system"})
+
+
+def session_search_is_concurrency_safe(args: Any) -> bool:
+    """``session_search``：只读会话检索（查询在线程池执行）；参数形状合法即安全。"""
+    if not isinstance(args, dict) or not _only_known_keys(args, _SESSION_SEARCH_KEYS):
+        return False
+    for key in ("query", "profile", "role", "since", "until"):
+        value = args.get(key)
+        if value is not None and not isinstance(value, str):
+            return False
+    role = args.get("role")
+    if isinstance(role, str) and role.strip() and role.strip().lower() not in _SESSION_ROLES:
+        return False
+    limit = args.get("limit")
+    if limit is not None and (not _is_int(limit) or limit < 1):
+        return False
+    return True

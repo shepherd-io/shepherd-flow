@@ -158,6 +158,12 @@ DEFAULT_CONFIG: dict = {
         # 默认 65536 字符（约 16K token），防止单个 tool_result（例如超大的
         # workspace check 输出）把下一轮 LLM 调用打成 API 400。
         "tool_result_max_chars": 65536,
+        # ── 并行工具组滚动池上限 · Rolling pool cap for a parallel tool group ──
+        # 同一 assistant 消息里**连续的**并发安全调用组成并行组（见
+        # docs/design/tool-call-scheduling.md）；本值是组内同时在途调用数上限。
+        # `1` = 全部串行（与调度器落地前的行为逐字一致）。独占调用永远是
+        # 单例组/顺序屏障，不受本值影响。
+        "max_parallel_tool_calls": 4,
         "gateway_timeout": 600,
         "streaming": True,
         "clarify_timeout": 300,
@@ -700,6 +706,15 @@ DEFAULT_TOOL_RESULT_MAX_CHARS: int = DEFAULT_CONFIG["runtime"]["tool_result_max_
 #: 下限：单个 tool_result 字符上限（过小会把正常输出都截成标记）.
 #: 与 ``CONFIG_SCHEMA["runtime.tool_result_max_chars"].min`` 同值。
 TOOL_RESULT_MAX_CHARS_MIN: int = 256
+
+#: 兜底：并行工具组滚动池上限 · Fallback parallel tool-call pool cap.
+#: 唯一真源 = :data:`DEFAULT_CONFIG`；``core/loop.py`` 从
+#: :func:`core.loop.resolve_max_parallel_tool_calls` 读取，1 = 串行。
+DEFAULT_MAX_PARALLEL_TOOL_CALLS: int = DEFAULT_CONFIG["runtime"]["max_parallel_tool_calls"]
+
+#: 上下限：``runtime.max_parallel_tool_calls``（与 CONFIG_SCHEMA 同值）.
+MAX_PARALLEL_TOOL_CALLS_MIN: int = 1
+MAX_PARALLEL_TOOL_CALLS_MAX: int = 32
 
 
 def _resolve_base_dir(base_dir: str | None) -> str:

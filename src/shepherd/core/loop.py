@@ -7,6 +7,7 @@ Design: docs/design/tool-system.md
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import time
@@ -53,11 +54,20 @@ from ..knowledge.tool import knowledge as KNOWLEDGE_TOOL
 from ..config_loader import (
     DEFAULT_CLOSEOUT_TURNS,
     DEFAULT_LENGTH_CONTINUATION_MAX,
+    DEFAULT_MAX_PARALLEL_TOOL_CALLS,
     DEFAULT_MAX_TURNS,
     DEFAULT_TOOL_RESULT_MAX_CHARS,
+    MAX_PARALLEL_TOOL_CALLS_MAX,
     TOOL_RESULT_MAX_CHARS_MIN,
 )
 from .tool_loop_guard import ToolLoopGuard, canonical_args
+from .tool_scheduler import (
+    STAGE_POST_HOOK,
+    STAGE_PRE_HOOK,
+    RegistryOrderFence,
+    ToolCallSequencer,
+    plan_tool_groups,
+)
 from .hooks import HookRunner
 from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
 from ..locales import LocaleManager
@@ -853,6 +863,37 @@ def resolve_tool_result_max_chars(config: dict[str, Any]) -> int:
 TOOL_RESULT_TRUNCATED_TAG = "TOOL_RESULT_TRUNCATED"
 
 
+def resolve_max_parallel_tool_calls(config: dict[str, Any]) -> int:
+    """解析并行工具组滚动池上限 · Resolve the parallel tool-call pool cap.
+
+    设计：docs/design/tool-call-scheduling.md
+
+    优先级（与 :func:`resolve_tool_result_max_chars` 同形）：
+      1. ``config["runtime"]["max_parallel_tool_calls"]`` —— 三层合并后的正式位置；
+      2. ``config["max_parallel_tool_calls"]`` —— 手工构造 config（测试夹具）的顶层写法；
+      3. :data:`DEFAULT_MAX_PARALLEL_TOOL_CALLS` —— 兜底 = config_loader 内置默认。
+
+    取值含义：``1`` = 全部串行（与调度器落地前逐字一致）；``>1`` = 并行组内同时
+    在途调用上限。非法 / 非正 / 非整数的取值**回落到内置默认**（落盘的非法配置
+    由 ``validate_config`` 报 ``VALUE_INVALID``）；超过上限则夹到上限。
+    """
+    runtime = config.get("runtime")
+    raw: Any = (
+        runtime.get("max_parallel_tool_calls")
+        if isinstance(runtime, dict)
+        else None
+    )
+    if raw is None:
+        raw = config.get("max_parallel_tool_calls")
+    if raw is None:
+        return DEFAULT_MAX_PARALLEL_TOOL_CALLS
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return DEFAULT_MAX_PARALLEL_TOOL_CALLS
+    if raw < 1:
+        return DEFAULT_MAX_PARALLEL_TOOL_CALLS
+    return min(raw, MAX_PARALLEL_TOOL_CALLS_MAX)
+
+
 def _tool_result_truncation_marker(
     original: int, head: int, tail: int, limit: int
 ) -> str:
@@ -1627,6 +1668,17 @@ class _HookedToolResult:
     elapsed_ms: float = 0.0
 
 
+@dataclass
+class _ToolCallOutcome:
+    """一次工具调用在模型顺序提交阶段需要的一切 · Per-call commit payload."""
+
+    text: str
+    elapsed_ms: float = 0.0
+    blocked: bool = False
+    report_tool: bool = False
+    note_guard: bool = True
+
+
 def _tool_result_status(result: Any) -> tuple[str, str]:
     """工具结果的状态归类（给 post hook 载荷用）· Status/error_type for post hooks.
 
@@ -1647,6 +1699,8 @@ async def _execute_tool_with_hooks(
     turn: int,
     call_id: str = "",
     on_start: Any = None,
+    sequencer: ToolCallSequencer | None = None,
+    order_index: int = 0,
 ) -> _HookedToolResult:
     """**唯一**工具执行入口 —— pre 守卫 → 执行 → post 审计 · Sole hook-aware entry.
 
@@ -1655,54 +1709,83 @@ async def _execute_tool_with_hooks(
     ① ``pre_tool_call`` 返回 ``block`` ⇒ **不执行**工具，返回明确阻断文本；
        ``on_start``（人类可见的「正在执行 X」播报）也**不调用** —— 被阻断的
        调用没有发生，播报它就是不实播报。
-    ② 执行 ``registry.execute``（计时只算工具本体，不含 Hook 开销）。
+    ② 执行工具（计时只算工具本体，不含 Hook 开销）。
     ③ ``post_tool_call`` 只做观测：**永远不改变**工具结果。
 
     Hook 关闭时（``enabled: false`` / 未配置）``HookRunner`` 是 no-op，
     本函数行为与接入前逐字一致。
-    """
-    decision = await hook_runner.pre_tool_call(
-        tool_name=name, tool_input=params, turn=turn, call_id=call_id
-    )
-    if decision.action == "block":
-        text = f"Hook {decision.hook_id or '?'} blocked tool {name}: {decision.message}".strip()
-        print(f"[hooks] ⛔ {text}", file=sys.stderr, flush=True)
-        return _HookedToolResult(text=text, blocked=True, elapsed_ms=0.0)
 
-    if on_start is not None:
+    并行组（``sequencer`` 非 ``None``，docs/design/tool-call-scheduling.md）：
+    pre hook / on_start 在 STAGE_PRE_HOOK 内按模型顺序串行；registry 的前置
+    门禁与审计落痕分别在 STAGE_PRE_EXEC / STAGE_POST_EXEC 串行（由
+    :class:`RegistryOrderFence` 驱动）；post hook 在 STAGE_POST_HOOK 串行。
+    **只有工具主体（dispatch + handler）在阶段之间真正重叠**。
+    """
+    if sequencer is not None:
+        await sequencer.wait(STAGE_PRE_HOOK, order_index)
+    try:
         try:
-            on_start()
-        except Exception as exc:  # noqa: BLE001 - 播报层坏掉不得挡住工具执行
+            decision = await hook_runner.pre_tool_call(
+                tool_name=name, tool_input=params, turn=turn, call_id=call_id
+            )
+            if decision.action == "block":
+                text = f"Hook {decision.hook_id or '?'} blocked tool {name}: {decision.message}".strip()
+                print(f"[hooks] ⛔ {text}", file=sys.stderr, flush=True)
+                if sequencer is not None:
+                    # 阻断调用不会经过 execute / post hook：解开它占的顺序位。
+                    await sequencer.abort(order_index)
+                return _HookedToolResult(text=text, blocked=True, elapsed_ms=0.0)
+
+            if on_start is not None:
+                try:
+                    on_start()
+                except Exception as exc:  # noqa: BLE001 - 播报层坏掉不得挡住工具执行
+                    print(
+                        f"[hooks] ⚠️ tool-start callback failed (ignored): {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        finally:
+            if sequencer is not None:
+                await sequencer.done(STAGE_PRE_HOOK, order_index)
+
+        started = time.time()
+        _exec_kwargs: dict[str, Any] = {}
+        if sequencer is not None:
+            _exec_kwargs["order_fence"] = RegistryOrderFence(sequencer, order_index)
+        result = await registry.execute(name, params, **_exec_kwargs)
+        elapsed_ms = (time.time() - started) * 1000
+
+        if sequencer is not None:
+            await sequencer.wait(STAGE_POST_HOOK, order_index)
+        try:
+            status, error_type = _tool_result_status(result)
+            await hook_runner.post_tool_call(
+                tool_name=name,
+                tool_input=params,
+                result=result,
+                duration_ms=elapsed_ms,
+                status=status,
+                error_type=error_type,
+                turn=turn,
+                call_id=call_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - 审计层永不影响工具结果
             print(
-                f"[hooks] ⚠️ tool-start callback failed (ignored): {exc}",
+                f"[hooks] ⚠️ post hook dispatch failed (ignored): {exc}",
                 file=sys.stderr,
                 flush=True,
             )
+        finally:
+            if sequencer is not None:
+                await sequencer.done(STAGE_POST_HOOK, order_index)
 
-    started = time.time()
-    result = await registry.execute(name, params)
-    elapsed_ms = (time.time() - started) * 1000
-
-    try:
-        status, error_type = _tool_result_status(result)
-        await hook_runner.post_tool_call(
-            tool_name=name,
-            tool_input=params,
-            result=result,
-            duration_ms=elapsed_ms,
-            status=status,
-            error_type=error_type,
-            turn=turn,
-            call_id=call_id,
-        )
-    except Exception as exc:  # noqa: BLE001 - 审计层永不影响工具结果
-        print(
-            f"[hooks] ⚠️ post hook dispatch failed (ignored): {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
-
-    return _HookedToolResult(text=result, elapsed_ms=elapsed_ms)
+        return _HookedToolResult(text=result, elapsed_ms=elapsed_ms)
+    except BaseException:
+        # 异常路径必须解开本调用占的所有顺序位，否则后面排队的调用会永久等待。
+        if sequencer is not None:
+            await sequencer.abort(order_index)
+        raise
 
 
 async def _agent_loop_outcome_impl(
@@ -2304,87 +2387,35 @@ async def _agent_loop_outcome_impl(
                 })
             messages.append({"role": "assistant", "content": assistant_blocks})
 
-            # Execute each tool and collect results
+            # ── 分段调度 · Grouped tool-call scheduling ────────────────────
+            # 设计：docs/design/tool-call-scheduling.md
+            # 按模型顺序切段：连续「并发安全」调用 = parallel 组；其余 = single
+            # 组（单例 + 顺序屏障）；组之间严格串行。parallel 组用滚动池
+            # （runtime.max_parallel_tool_calls，默认 4，1 = 串行）。结果严格按
+            # 模型原顺序提交；interrupt / 空转守卫 / 审批 / 审计 / hooks 仍在
+            # 模型顺序上串行，只有 dispatch + 工具主体真正重叠。
             tool_result_blocks: list[dict[str, Any]] = []
             _tool_interrupted = False
-            for tc in tool_calls:
-                # ── 中断检查点 2/2：每个工具执行前 ──
-                # 请求已生效 ⇒ 不再启动新的副作用操作（写文件 / 发消息 / 改数据）；
-                # 剩余工具**不执行**（没执行就没有半截结果），已完成的工具结果保留。
-                _interrupt_reason = _poll_interrupt(interrupt_provider)
-                if _interrupt_reason is not None:
-                    _interrupt_turn = _turn + 1
-                    _tool_interrupted = True
-                    break
+            _max_parallel = resolve_max_parallel_tool_calls(config)
+            _groups = plan_tool_groups(
+                tool_calls,
+                lambda _tc: registry.is_concurrency_safe(
+                    str(_tc.get("name", "")), _tc.get("input", {})
+                ),
+            )
 
+            async def _run_call(
+                _call_idx: int,
+                _call_order: int,
+                _call_seq: ToolCallSequencer | None,
+            ) -> _ToolCallOutcome:
+                """执行一个 tool_call（并发任务体）：进度 → 输入校验 → hooks/执行。"""
+                tc = tool_calls[_call_idx]
                 tc_input = tc.get("input", {})
                 tc_name = tc["name"]
-                # ── 空转守卫（分级 · 见 core/tool_loop_guard.py）───────────
-                # 现场：模型拿不到工具结果（协议层丢消息）时会**原样再调一次**，
-                # 一路跑到 max_turns。守卫按「工具 + 规范化参数」双计数：
-                # 连续 3/5 次只提醒；连续 8 次或累计 10 次不执行（回合成结果）；
-                # 连续 12 次或累计 14 次才真的收手。
-                _verdict = _tool_loop_guard.observe(tc_name, tc_input)
-                if _verdict.halted:
-                    _tool_loop_notice = (
-                        f"已自动停止：工具 `{tc_name}` 用相同参数已经调用 "
-                        f"{_verdict.count} 次（本次 run 内累计 {_verdict.total} 次），"
-                        f"没有任何新信息。\n"
-                        f"参数：`{canonical_args(tc_input)[:300]}`\n"
-                        f"这通常意味着工具返回值没有让模型拿到有效信息（或工具本身"
-                        f"在空转）。请换一种做法，或把工具输出贴给用户确认。"
-                    )
-                    print(
-                        f"[loop] 🛑 tool loop halt ×{_verdict.count} "
-                        f"(total={_verdict.total}, {tc_name}, same args) "
-                        f"at turn {_turn + 1}",
-                        flush=True,
-                    )
-                    if audit:
-                        audit.log_decision(
-                            session_id=session_id,
-                            turn_number=_turn + 1,
-                            decision_type="tool_loop_breaker",
-                            summary=(
-                                f"Turn {_turn + 1}: {tc_name} called "
-                                f"{_verdict.count}× identical (total "
-                                f"{_verdict.total}); run halted"
-                            ),
-                            context_snapshot=canonical_args(tc_input)[:STEER_MAX_CHARS],
-                            model_name=model_name,
-                        )
-                    break
-                if _verdict.denied:
-                    # 不执行，但**不杀 run**：回一条合成结果，让模型自己改路。
-                    print(
-                        f"[loop] ⛔ tool loop blocked ×{_verdict.count} "
-                        f"(total={_verdict.total}, {tc_name}, same args) "
-                        f"at turn {_turn + 1}",
-                        flush=True,
-                    )
-                    if audit:
-                        audit.log_decision(
-                            session_id=session_id,
-                            turn_number=_turn + 1,
-                            decision_type="tool_loop_blocked",
-                            summary=(
-                                f"Turn {_turn + 1}: {tc_name} blocked after "
-                                f"{_verdict.count}× identical (total {_verdict.total})"
-                            ),
-                            context_snapshot=canonical_args(tc_input)[:STEER_MAX_CHARS],
-                            model_name=model_name,
-                        )
-                    tool_result_blocks.append({
-                        "type": "tool_result",
-                        "tool_use_id": tc["id"],
-                        "content": cap_tool_result_content(
-                            _verdict.reminder, _tool_result_max_chars
-                        ),
-                    })
-                    continue
                 # 进度上报：当前正在执行的工具（忙碌回执的 `running: {tool}` 用）
                 _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool=tc_name)
-                
+
                 # Guard: DeepSeek 间歇性返回空 input → 退避重试
                 # 但全可选参数的工具（如 story(action='list')）允许 input={}
                 # 只拦截有 required 参数但 input 为空/缺失的情况
@@ -2404,7 +2435,10 @@ async def _agent_loop_outcome_impl(
                             f"Please retry with proper parameters."
                         )
                         print(f"[tool] ⚠️ '{tc_name}' invalid input type — asking LLM to retry", flush=True)
-                elif not tc_input:
+                    if _call_seq is not None:
+                        await _call_seq.abort(_call_order)
+                    return _ToolCallOutcome(text=tool_output)
+                if not tc_input:
                     # input 是空 dict {}：检查工具是否有 required 参数
                     tool_def = registry._tools.get(tc_name, {})
                     required_params = tool_def.get("input_schema", {}).get("required", [])
@@ -2431,71 +2465,233 @@ async def _agent_loop_outcome_impl(
                                 f"Required parameters: {', '.join(required_params)}. Please retry with proper parameters."
                             )
                             print(f"[tool] ⚠️ '{tc_name}' called with empty input — asking LLM to retry", flush=True)
-                    else:
-                        # 全可选参数工具，{} 是合法调用 → 正常执行
-                        empty_input_strikes[tc_name] = 0
-                        # 🔴 收窄的工具**不上报**（docs/design/story-authority.md §6.2）：``tool_called`` 会向
-                        #    人类播报「正在执行 X」，而 X 不会执行 —— 那是不实播报。
-                        #    无策略时 ``allows`` 恒 True ⇒ 行为逐字不变。
-                        # 🔴 **未注册**的名字同理（白名单收窄后 / 模型幻觉）：它根本没有可执行体，
-                        #    报成「✅ 已执行」同样是不实播报 ⇒ 只有**注册表里真有**才算一次工具调用。
-                        _report_tool = registry.allows(tc_name) and tc_name in registry._tools
-                        _hooked = await _execute_tool_with_hooks(
-                            hook_runner,
-                            registry,
-                            tc_name,
-                            {},
-                            turn=_turn + 1,
-                            call_id=tc["id"],
-                            on_start=(
-                                lambda: _reporter.tool_called(
-                                    tc_name, {}, force=tc_name in APPROVAL_TOOLS,
-                                    call_id=tc["id"],
-                                )
-                            ) if _report_tool else None,
-                        )
-                        tool_output = _hooked.text
-                        tool_elapsed = _hooked.elapsed_ms
-                        # 🔴 被 Hook 阻断的调用 = **没有执行** ⇒ 不计数、不播报 tool_done
-                        #    （与「收窄」同一条纪律：过程事实不替模型遮掩，也不虚报）。
-                        if _report_tool and not _hooked.blocked:
-                            tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
-                            _reporter.tool_done(tc_name, {}, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS, call_id=tc["id"])
-                else:
-                    empty_input_strikes[tc_name] = 0  # 成功则重置
-                    # 未注册（被白名单收窄 / 模型幻觉）= 没有可执行体 ⇒ 不计数、不播报
+                        if _call_seq is not None:
+                            await _call_seq.abort(_call_order)
+                        return _ToolCallOutcome(text=tool_output)
+                    # 全可选参数工具，{} 是合法调用 → 正常执行
+                    empty_input_strikes[tc_name] = 0
+                    # 🔴 收窄的工具**不上报**（docs/design/story-authority.md §6.2）：``tool_called`` 会向
+                    #    人类播报「正在执行 X」，而 X 不会执行 —— 那是不实播报。
+                    #    无策略时 ``allows`` 恒 True ⇒ 行为逐字不变。
+                    # 🔴 **未注册**的名字同理（白名单收窄后 / 模型幻觉）：它根本没有可执行体，
+                    #    报成「✅ 已执行」同样是不实播报 ⇒ 只有**注册表里真有**才算一次工具调用。
                     _report_tool = registry.allows(tc_name) and tc_name in registry._tools
                     _hooked = await _execute_tool_with_hooks(
                         hook_runner,
                         registry,
                         tc_name,
-                        tc_input,
+                        {},
                         turn=_turn + 1,
                         call_id=tc["id"],
                         on_start=(
                             lambda: _reporter.tool_called(
-                                tc_name, tc_input, force=tc_name in APPROVAL_TOOLS,
+                                tc_name, {}, force=tc_name in APPROVAL_TOOLS,
                                 call_id=tc["id"],
                             )
                         ) if _report_tool else None,
+                        sequencer=_call_seq,
+                        order_index=_call_order,
                     )
-                    tool_output = _hooked.text
-                    tool_elapsed = _hooked.elapsed_ms
-                    if _report_tool and not _hooked.blocked:
-                        tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
-                        _reporter.tool_done(tc_name, tc_input, elapsed_ms=tool_elapsed, result=tool_output, force=tc_name in APPROVAL_TOOLS, call_id=tc["id"])
-                # 结果回传守卫：结果变了 ⇒ 拿到了新信息，累计计数清零；
-                # 连续第 3/5 次则把提醒**追加**在结果之后（不替换真实输出）。
-                _tool_loop_guard.note_result(tc_name, tc_input, tool_output)
-                if _verdict.reminder:
-                    tool_output = f"{tool_output}\n\n{_verdict.reminder}"
-                tool_result_blocks.append({
-                    "type": "tool_result",
-                    "tool_use_id": tc["id"],
-                    "content": cap_tool_result_content(
-                        tool_output, _tool_result_max_chars
-                    ),
-                })
+                    return _ToolCallOutcome(
+                        text=_hooked.text,
+                        elapsed_ms=_hooked.elapsed_ms,
+                        blocked=_hooked.blocked,
+                        report_tool=_report_tool,
+                    )
+                empty_input_strikes[tc_name] = 0  # 成功则重置
+                # 未注册（被白名单收窄 / 模型幻觉）= 没有可执行体 ⇒ 不计数、不播报
+                _report_tool = registry.allows(tc_name) and tc_name in registry._tools
+                _hooked = await _execute_tool_with_hooks(
+                    hook_runner,
+                    registry,
+                    tc_name,
+                    tc_input,
+                    turn=_turn + 1,
+                    call_id=tc["id"],
+                    on_start=(
+                        lambda: _reporter.tool_called(
+                            tc_name, tc_input, force=tc_name in APPROVAL_TOOLS,
+                            call_id=tc["id"],
+                        )
+                    ) if _report_tool else None,
+                    sequencer=_call_seq,
+                    order_index=_call_order,
+                )
+                return _ToolCallOutcome(
+                    text=_hooked.text,
+                    elapsed_ms=_hooked.elapsed_ms,
+                    blocked=_hooked.blocked,
+                    report_tool=_report_tool,
+                )
+
+            for _group in _groups:
+                if _tool_loop_notice or _tool_interrupted:
+                    break
+                _size = len(_group.indices)
+                _cap = _max_parallel if _group.kind == "parallel" else 1
+                _cap = max(1, min(int(_cap), _size)) if _size else 1
+                # 只有真的可能重叠（parallel 组 且 size>1 且 cap>1）才上顺序围栏；
+                # 其余情况 _seq=None ⇒ 与调度器落地前的老路径逐字一致。
+                _seq: ToolCallSequencer | None = (
+                    ToolCallSequencer(_size)
+                    if (_group.kind == "parallel" and _size > 1 and _cap > 1)
+                    else None
+                )
+                _outcomes: dict[int, _ToolCallOutcome] = {}
+                _reminders: dict[int, str] = {}
+                _inflight: dict[asyncio.Task[Any], int] = {}
+                _next_launch = 0
+                _next_commit = 0
+
+                while True:
+                    # ① 补池：按模型顺序启动调用（池满 / 中断 / 熔断即停）
+                    while (
+                        _next_launch < _size
+                        and len(_inflight) < _cap
+                        and not _tool_interrupted
+                        and not _tool_loop_notice
+                    ):
+                        _order = _next_launch
+                        _idx = _group.indices[_order]
+                        tc = tool_calls[_idx]
+                        tc_input = tc.get("input", {})
+                        tc_name = tc["name"]
+                        # ── 中断检查点 2/2：每个工具执行前 ──
+                        # 请求已生效 ⇒ 不再启动新的副作用操作（写文件 / 发消息 / 改数据）；
+                        # 剩余工具**不执行**（没执行就没有半截结果），已完成的工具结果保留。
+                        _interrupt_reason = _poll_interrupt(interrupt_provider)
+                        if _interrupt_reason is not None:
+                            _interrupt_turn = _turn + 1
+                            _tool_interrupted = True
+                            break
+                        # ── 空转守卫（分级 · 见 core/tool_loop_guard.py）───────────
+                        # 现场：模型拿不到工具结果（协议层丢消息）时会**原样再调一次**，
+                        # 一路跑到 max_turns。守卫按「工具 + 规范化参数」双计数：
+                        # 连续 3/5 次只提醒；连续 8 次或累计 10 次不执行（回合成结果）；
+                        # 连续 12 次或累计 14 次才真的收手。
+                        _verdict = _tool_loop_guard.observe(tc_name, tc_input)
+                        if _verdict.halted:
+                            _tool_loop_notice = (
+                                f"已自动停止：工具 `{tc_name}` 用相同参数已经调用 "
+                                f"{_verdict.count} 次（本次 run 内累计 {_verdict.total} 次），"
+                                f"没有任何新信息。\n"
+                                f"参数：`{canonical_args(tc_input)[:300]}`\n"
+                                f"这通常意味着工具返回值没有让模型拿到有效信息（或工具本身"
+                                f"在空转）。请换一种做法，或把工具输出贴给用户确认。"
+                            )
+                            print(
+                                f"[loop] 🛑 tool loop halt ×{_verdict.count} "
+                                f"(total={_verdict.total}, {tc_name}, same args) "
+                                f"at turn {_turn + 1}",
+                                flush=True,
+                            )
+                            if audit:
+                                audit.log_decision(
+                                    session_id=session_id,
+                                    turn_number=_turn + 1,
+                                    decision_type="tool_loop_breaker",
+                                    summary=(
+                                        f"Turn {_turn + 1}: {tc_name} called "
+                                        f"{_verdict.count}× identical (total "
+                                        f"{_verdict.total}); run halted"
+                                    ),
+                                    context_snapshot=canonical_args(tc_input)[:STEER_MAX_CHARS],
+                                    model_name=model_name,
+                                )
+                            break
+                        if _verdict.denied:
+                            # 不执行，但**不杀 run**：回一条合成结果，让模型自己改路。
+                            print(
+                                f"[loop] ⛔ tool loop blocked ×{_verdict.count} "
+                                f"(total={_verdict.total}, {tc_name}, same args) "
+                                f"at turn {_turn + 1}",
+                                flush=True,
+                            )
+                            if audit:
+                                audit.log_decision(
+                                    session_id=session_id,
+                                    turn_number=_turn + 1,
+                                    decision_type="tool_loop_blocked",
+                                    summary=(
+                                        f"Turn {_turn + 1}: {tc_name} blocked after "
+                                        f"{_verdict.count}× identical (total {_verdict.total})"
+                                    ),
+                                    context_snapshot=canonical_args(tc_input)[:STEER_MAX_CHARS],
+                                    model_name=model_name,
+                                )
+                            _outcomes[_order] = _ToolCallOutcome(
+                                text=_verdict.reminder, note_guard=False
+                            )
+                            if _seq is not None:
+                                await _seq.abort(_order)
+                            _next_launch += 1
+                            continue
+                        if _verdict.reminder:
+                            _reminders[_order] = _verdict.reminder
+                        _next_launch += 1
+                        _task = asyncio.create_task(_run_call(_idx, _order, _seq))
+                        _inflight[_task] = _order
+
+                    # ② 顺序提交：只提交模型顺序上已就绪的前缀（tool_call_id 配对）
+                    while _next_commit < _size and _next_commit in _outcomes:
+                        _order = _next_commit
+                        _idx = _group.indices[_order]
+                        tc = tool_calls[_idx]
+                        tc_input = tc.get("input", {})
+                        tc_name = tc["name"]
+                        _outcome = _outcomes[_order]
+                        # 🔴 被 Hook 阻断的调用 = **没有执行** ⇒ 不计数、不播报 tool_done
+                        #    （与「收窄」同一条纪律：过程事实不替模型遮掩，也不虚报）。
+                        if _outcome.report_tool and not _outcome.blocked:
+                            tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
+                            _reporter.tool_done(
+                                tc_name, tc_input,
+                                elapsed_ms=_outcome.elapsed_ms,
+                                result=_outcome.text,
+                                force=tc_name in APPROVAL_TOOLS,
+                                call_id=tc["id"],
+                            )
+                        tool_output = _outcome.text
+                        # 结果回传守卫：结果变了 ⇒ 拿到了新信息，累计计数清零；
+                        # 连续第 3/5 次则把提醒**追加**在结果之后（不替换真实输出）。
+                        if _outcome.note_guard:
+                            _tool_loop_guard.note_result(tc_name, tc_input, tool_output)
+                            _reminder = _reminders.get(_order)
+                            if _reminder:
+                                tool_output = f"{tool_output}\n\n{_reminder}"
+                        tool_result_blocks.append({
+                            "type": "tool_result",
+                            "tool_use_id": tc["id"],
+                            "content": cap_tool_result_content(
+                                tool_output, _tool_result_max_chars
+                            ),
+                        })
+                        _next_commit += 1
+
+                    # ③ 等在途调用：完成一个收一个（下一轮再补池 / 再提交）
+                    if not _inflight:
+                        break
+                    _done, _ = await asyncio.wait(
+                        list(_inflight.keys()),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    _first_error: BaseException | None = None
+                    for _done_task in _done:
+                        _order = _inflight.pop(_done_task)
+                        try:
+                            _outcomes[_order] = _done_task.result()
+                        except BaseException as _exc:  # noqa: BLE001
+                            if _first_error is None:
+                                _first_error = _exc
+                    if _first_error is not None:
+                        # 调度器异常语义：停止新派发、等已启动、重抛第一个错误。
+                        for _pending_task in list(_inflight):
+                            _pending_task.cancel()
+                        if _inflight:
+                            await asyncio.gather(
+                                *_inflight.keys(), return_exceptions=True
+                            )
+                        raise _first_error
 
             if _tool_loop_notice:
                 # 熔断：这一批工具不再执行，跳出主循环统一收尾

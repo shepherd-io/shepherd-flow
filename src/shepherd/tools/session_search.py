@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
+from .concurrency import session_search_is_concurrency_safe
 
 # ── 裁剪常量 · Clip constants ────────────────────────────────────────────
 
@@ -540,4 +541,6 @@ SESSION_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
         },
         "required": [],
     },
+    # 并发安全分类器（可选声明 · docs/design/tool-call-scheduling.md）
+    "is_concurrency_safe": session_search_is_concurrency_safe,
 }

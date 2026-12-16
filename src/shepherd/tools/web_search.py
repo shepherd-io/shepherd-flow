@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from .concurrency import web_search_is_concurrency_safe
+
 
 async def _handler(url: str, timeout: int = 15) -> str:
     """Fetch the content of *url* as plain text with a configurable timeout.
@@ -81,4 +83,6 @@ web_search: dict[str, Any] = {
         "required": ["url"],
     },
     "handler": _handler,
+    # 并发安全分类器（可选声明 · docs/design/tool-call-scheduling.md）
+    "is_concurrency_safe": web_search_is_concurrency_safe,
 }

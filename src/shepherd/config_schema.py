@@ -397,6 +397,10 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "int", min=256, writable_by="agent",
         note="core/loop.py 每会话读（单个 tool_result 进入 messages 前的字符上限）",
     ),
+    "runtime.max_parallel_tool_calls": _S(
+        "int", min=1, max=32, writable_by="agent",
+        note="core/loop.py 每轮调度读（并行工具组滚动池上限；1 = 串行）",
+    ),
     "runtime.gateway_timeout": _S(
         "int", min=30, max=3600, writable_by="agent", note="gateway 启动期读"
     ),
