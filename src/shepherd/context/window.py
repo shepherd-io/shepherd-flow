@@ -325,7 +325,9 @@ class CompressionPolicy:
         reasoning_history_preserved: 当前策略为了保护 reasoning replay（reasoning 项 /
             prefix cache）而**保持压缩关闭**。
         disabled_reason: 关闭原因码（目前仅 ``reasoning_replay``；用户显式关闭 / 未关 ⇒
-            ``None``）。
+            ``None``）。只有显式 opt-in
+            ``context.compression.preserve_reasoning_history: true`` 才会产生
+            ``reasoning_replay``。
     """
 
     enabled: bool
@@ -353,7 +355,8 @@ class CompressionPolicy:
             state += "（enabled:false 与调参键并存 ⇒ 保守保持开，等人工裁定）"
         elif self.disabled_reason == DISABLED_REASON_REASONING_REPLAY:
             state += (
-                "（reasoning replay 模型默认跳过历史重写，保护 reasoning 项 / "
+                "（已显式开启 context.compression.preserve_reasoning_history："
+                "reasoning replay 模型跳过历史重写，保护 reasoning 项 / "
                 "prefix cache；显式 context.compression.enabled: true 可启用）"
             )
         return (
@@ -440,14 +443,20 @@ def compression_policy(
     conservative = (not enabled_raw) and bool(tuning_declared)
     enabled = True if conservative else enabled_raw
 
-    # ── reasoning replay 保护（#151e）────────────────────────────────
-    # 需要回放 reasoning 项的模型族（DeepSeek V4.1 / GPT-6.x）默认**不做破坏性
-    # 历史重写**：摘掉中段会丢 reasoning 项并打破 prefix cache（issue §5）。
-    # 判据：``context.compression.enabled`` 是否被**显式声明**（配置里真写了）。
-    # - 未声明（含 ``declared_paths=None`` ⇒ 按未显式处理）⇒ 强制关闭；
-    # - 显式 ``true`` ⇒ 尊重用户 opt-in，保持开；
-    # - 显式 ``false`` ⇒ 自然也是关（用户自己关的，原因不算 reasoning_replay）；
-    # - 其它模型族 ⇒ 完全沿用上面的现有逻辑。
+    # ── reasoning replay 保护（#151e · 0.2.3 改为显式 opt-in，#167）────────
+    # 需要回放 reasoning 项的模型族（DeepSeek V4.1 / GPT-6.x）在破坏性历史重写时
+    # 会丢 reasoning 项并打破 prefix cache（issue §5）。但**压缩是默认标配** ——
+    # 不能因为模型族就悄悄关掉默认行为：只有用户显式设置
+    # ``context.compression.preserve_reasoning_history: true`` 才跳过。
+    # - flag 缺省 / false ⇒ 完全沿用 v0.2.2 逻辑（含 conservative，默认 enabled=True）；
+    # - flag true + reasoning 模型族 + 未显式声明 ``enabled: true``：
+    #   - 当前原本会启用（含「enabled: false 与调参键并存 ⇒ 保守保持开」）⇒ 关闭，
+    #     ``disabled_reason="reasoning_replay"`` + 一次性日志；
+    #   - 显式 ``enabled: false`` 已是关 ⇒ 照旧关，``disabled_reason=None``
+    #     （是用户自己关的，不是 replay 保护压掉的）；
+    # - flag true + 显式 ``enabled: true`` ⇒ 用户明确要压缩，优先于 flag；
+    # - flag true + 非 reasoning 模型族 ⇒ 该 flag 不适用，保持默认压缩开。
+    preserve_reasoning = _flag(compression_block.get("preserve_reasoning_history"))
     model_raw = config.get("model")
     model_name = (
         model_raw.strip()
@@ -455,10 +464,18 @@ def compression_policy(
         else str(model_block.get("default") or "").strip()
     )
     reasoning_family = requires_reasoning_history_preserved(model_name)
-    enabled_declared = COMPRESSION_ENABLED_KEY in declared
+    enabled_declared_true = (
+        COMPRESSION_ENABLED_KEY in declared and compression_block.get("enabled") is True
+    )
     disabled_reason: str | None = None
-    if reasoning_family and not enabled_declared:
-        # 未显式声明 ⇒ 强制关闭（连带压掉「保守保持开」，否则等于偷偷重写历史）。
+    if (
+        preserve_reasoning
+        and reasoning_family
+        and not enabled_declared_true
+        and enabled
+    ):
+        # opt-in 已明确要求保护 reasoning 历史 ⇒ 跳过破坏性压缩
+        # （连带压掉「保守保持开」，否则等于偷偷重写历史）。
         enabled = False
         conservative = False
         disabled_reason = DISABLED_REASON_REASONING_REPLAY
@@ -467,15 +484,13 @@ def compression_policy(
             import logging
 
             logging.getLogger("shepherd.context.window").info(
-                "模型 %s 需要 reasoning replay ⇒ 默认跳过破坏性历史压缩"
-                "（保护 reasoning 项 / prefix cache）；要启用请显式设置 "
+                "模型 %s 需要 reasoning replay，且已显式设置 "
+                "context.compression.preserve_reasoning_history: true ⇒ "
+                "跳过破坏性历史压缩（保护 reasoning 项 / prefix cache）；"
+                "要恢复压缩请移除该 flag 或显式设置 "
                 "context.compression.enabled: true",
                 model_name or "(未声明)",
             )
-    elif reasoning_family and enabled_declared and enabled_raw is False:
-        # 用户显式写 false：即使并存调参键也保持关（保护 reasoning replay 优先）。
-        enabled = False
-        conservative = False
     reasoning_history_preserved = reasoning_family and not enabled
 
     effective = effective_threshold(threshold, resolved.context_length)

@@ -519,10 +519,21 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "bool", writable_by="agent",
         note=(
             "context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；"
-            "false ⇒ 完全不压缩（不是换阈值）；reasoning-replay 模型族（DeepSeek V4.1 / "
-            "GPT-6.x）未显式声明时默认关闭（保护 reasoning 项 / prefix cache），显式 true "
-            "才启用；与 threshold/target_ratio/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，"
-            "运行时保守保持开（reasoning-replay 模型族显式 false 除外）"
+            "false ⇒ 完全不压缩（不是换阈值）；默认 true（reasoning-replay 模型族默认同样开，"
+            "只有显式 context.compression.preserve_reasoning_history: true 才跳过压缩）；"
+            "与 threshold/target_ratio/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，"
+            "运行时保守保持开（preserve_reasoning_history: true + reasoning 模型族会跳过压缩）；"
+            "preserve_reasoning_history: true 时显式 true 仍优先"
+        ),
+    ),
+    "context.compression.preserve_reasoning_history": _S(
+        "bool", writable_by="agent",
+        note=(
+            "显式 opt-in（默认 false）：true ⇒ 需要 reasoning replay 的模型族（DeepSeek V4.1 / "
+            "GPT-6.x，判据 providers/provider_dialect.py::requires_reasoning_history_preserved）"
+            "在未显式声明 enabled: true 时跳过破坏性历史压缩，策略暴露 "
+            "reasoning_history_preserved=True / disabled_reason=\"reasoning_replay\"；"
+            "显式 enabled: true 优先；非 reasoning 模型族不受影响（不报错）"
         ),
     ),
     "context.compression.threshold": _S(

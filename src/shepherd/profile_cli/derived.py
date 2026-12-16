@@ -107,8 +107,9 @@ def derived_facts(
     if not policy.enabled:
         if policy.disabled_reason == DISABLED_REASON_REASONING_REPLAY:
             note = (
-                "reasoning replay 模型默认跳过历史重写（保护 reasoning 项 / prefix cache）；"
-                "显式声明 context.compression.enabled: true 可启用"
+                "已显式开启 context.compression.preserve_reasoning_history："
+                "reasoning replay 模型跳过历史重写（保护 reasoning 项 / prefix cache）；"
+                "移除该 flag 或显式声明 context.compression.enabled: true 可启用"
             )
         else:
             note = "完全不压缩（任何用量都不触发）"

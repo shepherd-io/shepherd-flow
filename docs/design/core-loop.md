@@ -273,9 +273,10 @@ runtime:
   输出 / 清理历史后重试」的下一步，**不回 dump messages**；审计记
   `decision_type="context_overflow"`，日志一行 `[loop] ⛔ context overflow ...`。
 - **为什么是拒绝而不是就地压缩**：现有 `ContextCompressor` 摘中段 + splice summary
-  对 reasoning replay / prompt cache 不友好 —— #151e 已让 reasoning-replay 模型族默认
-  跳过该压缩（见 `docs/design/configuration.md` §2.3）；超窗时不压缩、直接结构化拒绝，
-  而不是发请求换 400。
+  对 reasoning replay / prompt cache 不友好 —— #151e 给了显式 opt-in
+  `context.compression.preserve_reasoning_history: true` 让 reasoning-replay 模型族
+  跳过该压缩（默认仍压缩，#167；见 `docs/design/configuration.md` §2.3）；超窗时不压缩、
+  直接结构化拒绝，而不是发请求换 400。
 
 测试：`tests/test_context_budget_gate.py`（边界恰好等于/高 1 token、超大 tool
 schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail closed、旧签名包装）。

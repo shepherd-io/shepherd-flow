@@ -265,7 +265,10 @@ class TestContextBuilder:
         from src.shepherd.context.window import compression_policy
 
         policy = compression_policy(
-            {"model": {"default": "deepseek-flash"}},
+            {
+                "model": {"default": "deepseek-flash"},
+                "context": {"compression": {"preserve_reasoning_history": True}},
+            },
             declared_paths=None,
         )
         assert policy.enabled is False

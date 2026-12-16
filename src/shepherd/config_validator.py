@@ -1063,26 +1063,21 @@ def _check_window_and_compression(
     if declared and compression.get("enabled") is False:
         tuning = [key for key in COMPRESSION_TUNING_KEYS if key in declared]
         if tuning:
-            from .providers.provider_dialect import requires_reasoning_history_preserved
-
-            reasoning_model = requires_reasoning_history_preserved(
-                str(model.get("default") or "")
+            message = (
+                "enabled: false 与调参键并存（"
+                + ", ".join(tuning)
+                + "）：运行时**保守地保持压缩开**（否则关掉压缩会静默放大溢出风险），"
+                "请二选一 —— 要关就删掉调参键，要调就把 enabled 改成 true"
             )
-            if reasoning_model:
-                message = (
-                    "enabled: false 与调参键并存（"
-                    + ", ".join(tuning)
-                    + "）：该模型族需要 reasoning replay ⇒ 运行时保持压缩关"
-                    "（显式 false 优先，不保守保持开）；请删掉无效的调参键，"
-                    "或把 enabled 改成 true 再调"
-                )
-            else:
-                message = (
-                    "enabled: false 与调参键并存（"
-                    + ", ".join(tuning)
-                    + "）：运行时**保守地保持压缩开**（否则关掉压缩会静默放大溢出风险），"
-                    "请二选一 —— 要关就删掉调参键，要调就把 enabled 改成 true"
-                )
+            if compression.get("preserve_reasoning_history") is True:
+                from .providers.provider_dialect import requires_reasoning_history_preserved
+
+                if requires_reasoning_history_preserved(str(model.get("default") or "")):
+                    message += (
+                        "；但本模型族需要 reasoning replay 且已设 "
+                        "context.compression.preserve_reasoning_history: true ⇒ "
+                        "运行时仍跳过压缩"
+                    )
             errors.append(ValidationError(
                 path="context.compression.enabled",
                 code="COMPRESSION_CONFLICT",

@@ -6,7 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-_Nothing yet._
+### Changed
+
+- **Compression stays on by default for reasoning-replay models; preserving their history is explicit opt-in (#167).** Follow-up to #165 (0.2.3): DeepSeek V4.1 (`deepseek-flash` / `deepseek-v4.1*`) and GPT-6.x (`gpt-6*`) models keep the v0.2.2 default (`context.compression.enabled: true`, and the v0.2.2 conservative-conflict rule). To skip destructive history compaction for those families — protecting reasoning items and the prefix cache — set `context.compression.preserve_reasoning_history: true`; the policy then reports `reasoning_history_preserved: true` and `disabled_reason: "reasoning_replay"`. An explicit `context.compression.enabled: true` still wins over the flag, an explicit `false` stays disabled without the `reasoning_replay` reason, and non-reasoning model families ignore the flag without error.
+
+### Upgrade notes
+
+- **Defaults unchanged.** If you are on 0.2.2 there is nothing to do. The 0.2.3 pre-release behavior that silently disabled compression for reasoning-replay models is removed; opt in with `context.compression.preserve_reasoning_history: true`, then restart gateway/web processes.
 
 ## [0.2.2] - 2026-12-16
 

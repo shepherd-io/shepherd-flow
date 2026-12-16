@@ -198,7 +198,7 @@ memory:
 
 `model_catalog.ModelEntry` 因此带三个字段：`context_window` / `source` / `verified_at`。数据维护沿用既有惯例：条目上方写**出处与核验日期**，加载期只校结构、不做硬校验（硬报错会卡住「来补名单的人」，名单只会更补不全）。
 
-**压缩的四个键**统一在 `context.compression.*`：
+**压缩的五个键**统一在 `context.compression.*`：
 
 | 键 | 默认 | 语义 |
 |---|---|---|
@@ -206,6 +206,7 @@ memory:
 | `threshold` | `0.50` | 声明阈值；**有效阈值**见下 |
 | `target_ratio` | `0.20` | 压缩后保留的近期尾部比例 |
 | `protect_last_n` | `20` | 至少保留的近期消息条数 |
+| `preserve_reasoning_history` | `false` | 显式 opt-in：true ⇒ reasoning-replay 模型族跳过破坏性历史压缩（见下） |
 
 **有效阈值 ≠ 声明阈值**（这一条必须显式建模，否则又是一个双份真相）：
 
@@ -217,12 +218,13 @@ memory:
 
 **意图冲突不猜**：`enabled: false` 与 `threshold` / `target_ratio` / `protect_last_n` **并存**（只算配置文件里真写了的键）⇒ `validate` 报 `COMPRESSION_CONFLICT`（warning），运行时**保守地保持压缩开** —— 改了不生效比改了生效更安全，等人拍。
 
-**reasoning replay 模型默认跳过破坏性历史压缩（#151e）**：需要回放 reasoning 项的模型族（DeepSeek V4.1：`deepseek-flash` / `deepseek-v4.1*`；GPT-6.x：`gpt-6*`）在压缩时会由 `_keep_head_tail_turns` 摘掉中段并 splice 摘要 —— 这会丢 reasoning 项、破坏 DeepSeek prefix cache（issue §5）。判据唯一真源在 `providers/provider_dialect.py::requires_reasoning_history_preserved(model)`（复用 `detect_model_family`，不新增正则），`compression_policy` 模型感知：
+**reasoning replay 保护是显式 opt-in，压缩默认不变（#151e / #167）**：需要回放 reasoning 项的模型族（DeepSeek V4.1：`deepseek-flash` / `deepseek-v4.1*`；GPT-6.x：`gpt-6*`）在压缩时会由 `_keep_head_tail_turns` 摘掉中段并 splice 摘要 —— 这会丢 reasoning 项、破坏 DeepSeek prefix cache（issue §5）。**但压缩是默认标配，不能因为模型族就悄悄关掉**（0.2.3 / #167 修正 #165 的错误默认）：判据唯一真源在 `providers/provider_dialect.py::requires_reasoning_history_preserved(model)`（复用 `detect_model_family`，不新增正则），`compression_policy` 只在用户显式选择时跳过：
 
-- 配置里**未显式声明** `context.compression.enabled`（`declared_paths` 不含该键；`declared_paths=None` 视为未显式）⇒ 强制 `enabled=False`，策略上暴露 `reasoning_history_preserved=True` / `disabled_reason="reasoning_replay"`，`describe()` / `to_json()` / `profile get` 派生事实都带原因；网关/CLI 日志一次性（按模型去重）说明原因。
-- 用户**显式写入** `context.compression.enabled: true` ⇒ 尊重 opt-in，保持 `enabled=True`（明确承担 reasoning 项丢失 / cache 失效的风险）。
-- 显式 `false` 自然是关（且压掉调参键并存时的「保守保持开」——保护优先；`validate` 仍报 `COMPRESSION_CONFLICT` 但文案说明运行时保持关）。
-- 其它模型族完全沿用现有逻辑（默认 `enabled=true`）。
+- **默认（`preserve_reasoning_history` 缺省或 `false`）** ⇒ 完全沿用 v0.2.2 逻辑：reasoning 模型族同样默认 `enabled=true`，没有 `reasoning_replay` 强制关闭（`conservative` 规则也照 v0.2.2：仅当显式 `enabled: false` 与调参键并存时保守保持开）。
+- **显式 opt-in `context.compression.preserve_reasoning_history: true`** 且模型属 reasoning-replay 族、且未显式声明 `context.compression.enabled: true`、且当前原本会启用（含「显式 false + 调参键 ⇒ 保守保持开」）⇒ 关闭压缩，`reasoning_history_preserved=True` / `disabled_reason="reasoning_replay"`，`describe()` / `to_json()` / `profile get` 派生事实都带原因；网关/CLI 日志一次性（按模型去重）说明原因。`declared_paths=None` 也不影响该 opt-in 生效（flag 已明确）。
+- 同时**显式** `context.compression.enabled: false` ⇒ 照旧关；这是用户自己关的，`disabled_reason` 保持 `None`（不冒充 `reasoning_replay`）。
+- 用户**显式写入** `context.compression.enabled: true` ⇒ 优先于该 flag，保持 `enabled=True`（明确承担 reasoning 项丢失 / cache 失效的风险）。
+- 非 reasoning 模型族设该 flag ⇒ 不适用，保持默认压缩开；`validate` 不报错。
 - 调用点：`gateway/run_feishu.py`、`cli.py`、`plugins/platforms/web/runner.py`、`profile_cli/derived.py` 均传 `declared_paths=declared_config_paths(origins)`；`core/loop.py::resolve_run_context_budget` 只用窗口/输出预算（不读 `enabled`），不传 `declared_paths`。
 - 与调用前预算闸（#148b）的关系：不压缩不等于永不超窗 —— 估算 + 输出预算 > 窗口时 loop 会在调用前**结构化拒绝**（`exit_reason=context_overflow` 的说明与诊断数字），而不是把超窗请求发给厂商换回 400。
 
