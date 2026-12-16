@@ -56,6 +56,7 @@ from __future__ import annotations
 from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
 
 import io
+import asyncio
 import logging
 import re
 import selectors
@@ -69,6 +70,7 @@ from typing import Any
 
 from ..flow import project_context
 from . import tool_limits
+from .concurrency import search_files_is_concurrency_safe
 
 logger = logging.getLogger(__name__)
 
@@ -1098,7 +1100,7 @@ def _finalize(text: str, res) -> str:
 # ── main handler ─────────────────────────────────────────────
 
 
-async def search_files(
+def _search_files_sync(
     pattern: str,
     path: str | None = None,
     target: str = "content",
@@ -1108,29 +1110,11 @@ async def search_files(
     offset: int = 0,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
-    """搜索文件内容或文件名 · Search file contents or filenames.
+    """``search_files`` 的同步主体（在 ``asyncio.to_thread`` 里跑）。
 
-    执行位置 · Where it runs：**进程外**（rg / grep / find 子进程）。agent 进程
-    永不读取被搜索文件的内容 —— 见模块 docstring 的架构铁律。
-
-    P-Tools · 路径解析**统一走** ``project_context.resolve_paths``（唯一入口）：
-    当前 Story 绑定了 Project ⇒ ``path`` 省略时**搜全部项目路径**（多次子进程 + 合并），
-    ``@别名`` 可用，越界路径照常搜 + 结果标注 + 审计；未绑定 ⇒ 行为与改动前逐字一致。
-
-    Args:
-        pattern: 搜索模式（内容搜索用正则，文件搜索用 glob）
-                 Search pattern (regex for content, glob for files).
-        path: 搜索目录 · Search directory（省略 ⇒ 项目全部路径；无 Project ⇒ 进程 cwd）.
-        target: 'content'（搜索文件内容）| 'files'（搜索文件名）.
-        file_glob: 内容搜索时的文件名过滤 · Filter by filename glob.
-        output_mode: 'content'（全文+行号）| 'files_only'（仅路径）| 'count'（计数）.
-        limit: 最大结果数 · Max results (default: 50).
-        offset: 分页偏移 · Pagination offset (default: 0).
-        timeout: 子进程超时（秒）· Subprocess timeout in seconds (default: 30).
-
-    Returns:
-        Bilingual search results，末尾附「实际引擎 / 跳过了什么 / 是否超时截断」。
-        未绑定 + 大范围（距 ``/`` 深度 ≤ 2）⇒ 末尾再附一条**提示**（不阻断 · advisory）。
+    本工具声明了 ``is_concurrency_safe`` ⇒ 并行组里必须真的重叠；子进程
+    ``subprocess.Popen`` 与产物解析都是阻塞调用，留在事件循环上会「假并发」
+    （docs/design/tool-call-scheduling.md）。
     """
     # ── 唯一入口：项目上下文解析（省略 ⇒ 全部项目路径）· The single resolution entry ──
     res = project_context.resolve_paths(path, tool="search_files", multiple=True)
@@ -1173,6 +1157,54 @@ async def search_files(
             norm_limit, norm_offset, timeout_s,
         ),
         res,
+    )
+
+
+async def search_files(
+    pattern: str,
+    path: str | None = None,
+    target: str = "content",
+    file_glob: str | None = None,
+    output_mode: str = "content",
+    limit: int = DEFAULT_LIMIT,
+    offset: int = 0,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+) -> str:
+    """搜索文件内容或文件名 · Search file contents or filenames.
+
+    执行位置 · Where it runs：**进程外**（rg / grep / find 子进程）。agent 进程
+    永不读取被搜索文件的内容 —— 见模块 docstring 的架构铁律。
+    阻塞主体经 ``asyncio.to_thread`` 执行（并发安全声明 ⇒ 不能阻塞事件循环）。
+
+    P-Tools · 路径解析**统一走** ``project_context.resolve_paths``（唯一入口）：
+    当前 Story 绑定了 Project ⇒ ``path`` 省略时**搜全部项目路径**（多次子进程 + 合并），
+    ``@别名`` 可用，越界路径照常搜 + 结果标注 + 审计；未绑定 ⇒ 行为与改动前逐字一致。
+
+    Args:
+        pattern: 搜索模式（内容搜索用正则，文件搜索用 glob）
+                 Search pattern (regex for content, glob for files).
+        path: 搜索目录 · Search directory（省略 ⇒ 项目全部路径；无 Project ⇒ 进程 cwd）.
+        target: 'content'（搜索文件内容）| 'files'（搜索文件名）.
+        file_glob: 内容搜索时的文件名过滤 · Filter by filename glob.
+        output_mode: 'content'（全文+行号）| 'files_only'（仅路径）| 'count'（计数）.
+        limit: 最大结果数 · Max results (default: 50).
+        offset: 分页偏移 · Pagination offset (default: 0).
+        timeout: 子进程超时（秒）· Subprocess timeout in seconds (default: 30).
+
+    Returns:
+        Bilingual search results，末尾附「实际引擎 / 跳过了什么 / 是否超时截断」。
+        未绑定 + 大范围（距 ``/`` 深度 ≤ 2）⇒ 末尾再附一条**提示**（不阻断 · advisory）。
+    """
+    return await asyncio.to_thread(
+        _search_files_sync,
+        pattern,
+        path,
+        target,
+        file_glob,
+        output_mode,
+        limit,
+        offset,
+        timeout,
     )
 
 
@@ -1271,4 +1303,6 @@ search_files_tool: dict[str, Any] = {
         "required": ["pattern"],
     },
     "handler": search_files,
+    # 并发安全分类器（可选声明 · docs/design/tool-call-scheduling.md）
+    "is_concurrency_safe": search_files_is_concurrency_safe,
 }

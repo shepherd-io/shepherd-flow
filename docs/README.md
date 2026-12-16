@@ -21,7 +21,7 @@
 4. [design/flow-engine.md](design/flow-engine.md) — 任务如何被定义、分配、追踪
 5. [design/skills.md](design/skills.md) — 能力如何被组织与注入
 6. [design/business-line.md](design/business-line.md) — 业务线：类型与实例的分层、装配解析、命中消歧与统计成长闭环
-7. [design/tool-system.md](design/tool-system.md) — 工具如何定义、授权、执行与追溯
+7. [design/tool-system.md](design/tool-system.md) — 工具如何定义、授权、执行与追溯（并发分组见 [design/tool-call-scheduling.md](design/tool-call-scheduling.md)）
 8. [design/core-loop.md](design/core-loop.md) — 核心循环与上下文完整性（配对不变量）
 9. [design/coding-flow.md](design/coding-flow.md) — 编码流程与写码哲学
 10. [design/ack-and-status.md](design/ack-and-status.md) — 消息回执与状态表达
@@ -127,6 +127,7 @@
 | [design/skills.md](design/skills.md) | `src/shepherd/skills/`、`src/shepherd/tools/` |
 | [design/business-line.md](design/business-line.md) | `src/shepherd/flow/business_line.py`、`business_line_store.py`、`business_line_events.py`、`src/shepherd/gateway/business_line_injector.py`、`src/shepherd/gateway/business_line_task.py`、`src/shepherd/learning/business_line_analyzer.py`、`src/shepherd/gateway/flow_enforcer.py`、`src/shepherd/flow/db.py`、`src/shepherd/skills/usage_tracker.py`、`src/shepherd/process/confirmation.py` |
 | [design/tool-system.md](design/tool-system.md) | `src/shepherd/tools/`、`src/shepherd/core/loop.py` |
+| [design/tool-call-scheduling.md](design/tool-call-scheduling.md) | `src/shepherd/core/tool_scheduler.py`、`src/shepherd/tools/concurrency.py`、`src/shepherd/core/loop.py`、`src/shepherd/tools/registry.py` |
 | [design/core-loop.md](design/core-loop.md) | `src/shepherd/core/`、`src/shepherd/context/comparator.py`、`checker.py` |
 | [design/llm-output-budget.md](design/llm-output-budget.md) | `src/shepherd/core/llm.py`、`src/shepherd/core/loop.py`、`src/shepherd/providers/adapters.py`、`src/shepherd/providers/provider_dialect.py`、`src/shepherd/config_loader.py` |
 | [design/llm-upstream-retry.md](design/llm-upstream-retry.md) | `src/shepherd/core/llm.py`、`src/shepherd/config_loader.py`、`src/shepherd/config_schema.py` |

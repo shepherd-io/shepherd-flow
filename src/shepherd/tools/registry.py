@@ -254,6 +254,34 @@ class ToolRegistry:
         """
         return self._policy_allows(name)
 
+    def is_concurrency_safe(self, name: str, params: Any) -> bool:
+        """本次调用是否声明为并发安全（一元分类器 · fail-closed）。
+
+        读工具定义里的可选 ``is_concurrency_safe(args) -> bool``（同步纯函数；
+        docs/design/tool-call-scheduling.md）：
+          - 未知工具 / 无 classifier / 参数不是 dict ⇒ ``False``（独占）；
+          - 分类器抛异常 / 返回值不是真布尔 ``True`` ⇒ ``False``（独占）；
+          - ``True`` = 工具承诺「本次调用可与任何同样返回 ``True`` 的并列调用任意重叠」。
+        """
+        tool = self._tools.get(str(name))
+        if not isinstance(tool, dict):
+            return False
+        classifier = tool.get("is_concurrency_safe")
+        if not callable(classifier):
+            return False
+        if not isinstance(params, dict):
+            return False
+        try:
+            verdict = classifier(params)
+        except Exception as exc:  # noqa: BLE001 - 分类器坏了 ⇒ 独占 + 告警
+            print(
+                f"[tool] ⚠️ is_concurrency_safe failed for '{name}' — "
+                f"treating as exclusive: {exc}",
+                file=sys.stderr, flush=True,
+            )
+            return False
+        return verdict is True
+
     def _policy_allows(self, name: str) -> bool:
         """策略判定（**fail-closed**：策略自身坏掉 ⇒ 判「不可用」）.
 
@@ -481,7 +509,13 @@ class ToolRegistry:
         self._tools = {k: v for k, v in self._tools.items() if k in keep}
         return self
 
-    async def execute(self, name: str, params: dict[str, Any]) -> str:
+    async def execute(
+        self,
+        name: str,
+        params: dict[str, Any],
+        *,
+        order_fence: Any = None,
+    ) -> str:
         """Run a tool's handler and return its result string.
 
         If an ApprovalEngine is set, the tool call is gated by security approval.
@@ -496,6 +530,16 @@ class ToolRegistry:
             name: The requested tool name (may be unregistered).
             params: Keyword arguments forwarded to the handler.
 
+        Keyword Args:
+            order_fence: 可选的模型顺序围栏对象（由核心调度器对并行组传入；
+                独占调用 / 单调用 / 串行路径为 ``None`` ⇒ 老路径逐字不变）。
+                协议（全部可 await）：``wait_pre()`` → ``finish_pre()`` →
+                ``wait_post()`` → ``finish_post()`` / ``skip_post()``。
+                **只有 handler 本体（dispatch + 工具主体）落在围栏之外**：
+                前置门禁（未知工具/未知参数/策略/审批及其落痕）在 pre 段按模型
+                顺序串行，post 段（审计 + 记录落痕）按模型顺序串行。
+                见 docs/design/tool-call-scheduling.md。
+
         Returns:
             The string result from the tool's handler, an approval rejection
             message, or a "not registered" message listing the available tools.
@@ -503,6 +547,39 @@ class ToolRegistry:
         Raises:
             Nothing. Handler failures and unknown tool names are both reported
             as strings; this method never raises.
+        """
+        if order_fence is not None:
+            await order_fence.wait_pre()
+        try:
+            resolved = await self._execute_pre(name, params)
+        finally:
+            if order_fence is not None:
+                await order_fence.finish_pre()
+        if resolved is not None:
+            if order_fence is not None:
+                await order_fence.skip_post()
+            return resolved
+
+        tool = self._tools[name]
+        result, error_msg, duration_ms = await self._invoke_handler(name, tool, params)
+
+        if order_fence is not None:
+            await order_fence.wait_post()
+        try:
+            self._record_result(name, params, result, error_msg, duration_ms)
+        finally:
+            if order_fence is not None:
+                await order_fence.finish_post()
+        return result
+
+    async def _execute_pre(self, name: str, params: dict[str, Any]) -> str | None:
+        """前置门禁段（未知工具/未知参数/策略/审批）· Pre-handler gate.
+
+        返回非 ``None`` 字符串 = 本调用在门禁段已有终态答复（未进入 handler）；
+        返回 ``None`` = 放行，由 :meth:`_invoke_handler` 执行工具主体。
+
+        从 :meth:`execute` 原样拆出（逐行保留顺序与文案）—— 拆出的目的只是让
+        并行组调度器能在「门禁」与「工具主体」之间插顺序围栏。
         """
         if name not in self._tools:
             message = self.unknown_tool_message(name)
@@ -590,6 +667,18 @@ class ToolRegistry:
                         result_preview=msg,
                     )
                 return msg
+        return None
+
+    async def _invoke_handler(
+        self, name: str, tool: dict[str, Any], params: dict[str, Any]
+    ) -> tuple[str, str, float]:
+        """执行 handler 本体（审批/审计之外的核心段）· Handler invocation.
+
+        Returns:
+            ``(result, error_msg, duration_ms)`` —— 异常与「返回值里带失败」都
+            在这里归一成 ``error_msg``，与拆分前逐字一致。
+        """
+        handler = tool["handler"]
 
         # Execute the tool
         start = time.time()
@@ -619,7 +708,21 @@ class ToolRegistry:
                 )
 
         duration_ms = (time.time() - start) * 1000
+        return result, error_msg, duration_ms
 
+    def _record_result(
+        self,
+        name: str,
+        params: dict[str, Any],
+        result: str,
+        error_msg: str,
+        duration_ms: float,
+    ) -> None:
+        """审计 + 记录落痕（post 段）· Audit trail + ToolCallRecord.
+
+        从 :meth:`execute` 原样拆出：并行组里这一段在 ``wait_post`` 围栏内
+        按模型顺序串行执行（审计行顺序 = 模型顺序）。
+        """
         # Audit logging
         if self._audit_logger:
             # 🔴 **风险等级 = 声明驱动**（工具 × 动作 · docs/design/tool-system.md §5.2）：
@@ -658,4 +761,3 @@ class ToolRegistry:
             outcome=_OUTCOME_OK if not error_msg else _OUTCOME_FAILED,
         )
 
-        return result

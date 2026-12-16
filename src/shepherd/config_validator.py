@@ -15,6 +15,8 @@ from dataclasses import dataclass
 # 私名导入的理由：``_iter_leaves`` 是「dict 叶子遍历」的唯一实现，另抄一份就是下一次漂移
 from .config_loader import (
     DEFAULT_MAX_TURNS,
+    MAX_PARALLEL_TOOL_CALLS_MAX,
+    MAX_PARALLEL_TOOL_CALLS_MIN,
     TOOL_RESULT_MAX_CHARS_MIN,
     _iter_leaves,
 )
@@ -421,6 +423,26 @@ def _check_format(config: dict) -> list[ValidationError]:
                 message=(
                     f"必须是不小于 {TOOL_RESULT_MAX_CHARS_MIN} 的整数，"
                     f"当前值: {trmc}"
+                ),
+                severity="error",
+            ))
+
+    # runtime.max_parallel_tool_calls（并行工具组滚动池上限；1 = 串行）
+    mptc = runtime.get("max_parallel_tool_calls")
+    if mptc is not None:
+        _bad_mptc = (
+            not isinstance(mptc, int)
+            or isinstance(mptc, bool)
+            or mptc < MAX_PARALLEL_TOOL_CALLS_MIN
+            or mptc > MAX_PARALLEL_TOOL_CALLS_MAX
+        )
+        if _bad_mptc:
+            errors.append(ValidationError(
+                path="runtime.max_parallel_tool_calls",
+                code="VALUE_INVALID",
+                message=(
+                    f"必须在 {MAX_PARALLEL_TOOL_CALLS_MIN}-{MAX_PARALLEL_TOOL_CALLS_MAX} 之间，"
+                    f"当前值: {mptc}"
                 ),
                 severity="error",
             ))

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
 
+import asyncio
 import logging
 import os
 import stat as stat_module
@@ -46,6 +47,7 @@ from typing import Any
 from .. import config_loader as _config_loader
 from ..flow import project_context
 from ..paths import get_workspace_path
+from .concurrency import read_file_is_concurrency_safe
 
 logger = logging.getLogger(__name__)
 
@@ -403,8 +405,13 @@ async def _handler(
         offset: 起始行（1 起，省略 ⇒ 1）· 1-indexed first line.
         limit: 读取行数（省略 ⇒ ``range_default_limit``）· Lines to read.
     """
-    ws = _workspace_dir()
-    res = project_context.resolve_paths(path, tool="read_file", anchor=str(ws))
+    # 阻塞段（配置/路径解析/文件 IO）走 asyncio.to_thread：本工具声明了
+    # ``is_concurrency_safe``，并行组里必须真的重叠 —— 在事件循环里同步读文件是
+    # 「假并发」（docs/design/tool-call-scheduling.md）。
+    ws = await asyncio.to_thread(_workspace_dir)
+    res = await asyncio.to_thread(
+        project_context.resolve_paths, path, tool="read_file", anchor=str(ws)
+    )
     # §十三 作用域统一（裁定 2026-09-17）：**调用层不再有任何硬拒**。
     # 越界（有 Project：不在项目路径集合内；无 Project：在 workspace 之外）一律
     # 「允许 + 标注 + 审计」—— 标注由下面**每个出口**的 annotate() 追加（失败路径同样带）。
@@ -415,7 +422,7 @@ async def _handler(
     # 而「未知别名 / 越界」的**引导**必须能到达模型 —— 失败路径尤其需要。
     # ① 先取元数据（stat）—— 判定属于哪一层，**本身不打开文件**
     try:
-        stat_result = resolved.stat()
+        stat_result = await asyncio.to_thread(lambda: resolved.stat())
     except FileNotFoundError:
         return project_context.annotate(f"Error: file not found: {path}", res)
     except PermissionError:
@@ -426,25 +433,29 @@ async def _handler(
         return project_context.annotate(f"Error: path is a directory: {path}", res)
 
     # ② 按大小分派（上界来自配置，不写死）
-    limits = _read_limits()
+    limits = await asyncio.to_thread(_read_limits)
     tier = limits.tier(stat_result.st_size)
     explicit_range = offset is not None or limit is not None
     if tier == "refuse":
         # 🔴 第 3 层：绝不打开文件
         content = _refuse_oversized(resolved, stat_result, limits, path)
     elif tier == "direct" and not explicit_range:
-        text, err = _read_direct(resolved, path)
+        text, err = await asyncio.to_thread(lambda: _read_direct(resolved, path))
         if err is not None:
             content = err
         elif text is not None and len(text) <= limits.direct_max_chars:
             content = text                     # ← 与改动前**逐字一致**（正向对照）
         else:
             # 字节在上限内、字符超限（长行 / 多字节）⇒ 退到第 2 层区间读
-            content = _read_range(
-                resolved, path, stat_result.st_size, limits, offset, limit
+            content = await asyncio.to_thread(
+                lambda: _read_range(
+                    resolved, path, stat_result.st_size, limits, offset, limit
+                )
             )
     else:
-        content = _read_range(resolved, path, stat_result.st_size, limits, offset, limit)
+        content = await asyncio.to_thread(
+            lambda: _read_range(resolved, path, stat_result.st_size, limits, offset, limit)
+        )
     return project_context.annotate(content, res)
 
 
@@ -503,4 +514,6 @@ read_file: dict[str, Any] = {
         },
     },
     "handler": _handler,
+    # 并发安全分类器（可选声明 · docs/design/tool-call-scheduling.md）
+    "is_concurrency_safe": read_file_is_concurrency_safe,
 }
