@@ -3829,6 +3829,89 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/agent-runs/{runId}/handoff:
+    get:
+      tags: [read]
+      summary: run 的最新结构化 handoff manifest 元数据与 digest
+      description: |
+        owner 隔离：run 不存在 / 不可见 ⇒ 404 `agent_run_not_found`（不泄露存在性）。
+        可见但尚未提交 handoff ⇒ 200 `{run_id, handoff: null, manifest_digest: ""}`。
+        返回最新一条 `source_kind=agent_run` 的 `AgentHandoff`（含规范化 `manifest`）
+        与 `manifest_digest`。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunHandoffView"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    post:
+      tags: [run]
+      summary: 提交结构化 handoff manifest（fail closed 校验 + 幂等）
+      description: |
+        manifest 必须是版本化 JSON 对象（不接受 Markdown 文本 / 完整对话字段 / 密钥或
+        凭据模式）。请求体可直接是 manifest 本体，也接受单键包装 `{"manifest": {...}}`。
+
+        校验（全部不通过则不写库、不改 branch state）：
+        - schema 必填 / 类型 / 长度 / 条目数上限；`changed_files` 必须为仓库内相对路径；
+        - 工程分支：`base_commit` / `snapshot_commit` 必须等于 branch 冻结值；
+          `head_commit` 必须是 worktree 当前真实提交；`patch_digest` 必须等于
+          `snapshot_commit..head_commit` 的 git diff 摘要（不夹带源工作区未提交改动）；
+          `env_fingerprint` 必须匹配 branch 当前指纹（不一致 ⇒ 409 `env_drift`）；
+          存在 `unknown` effect ⇒ 409 `unknown_effect`；
+        - run 必须 `succeeded`（否则 409 `handoff_run_not_succeeded`），且必须是该 branch
+          当前 run（否则 409 `handoff_not_current_run`）；
+        - 非工程 run：`branch_id=null`、无 git 字段，仍必须有结构化 handoff 且
+          `acceptance_state=not_required`。
+
+        只有有效 handoff 才把工程 branch 从 `open` 置为 `submitted`；写入
+        `delivery_manifests`（`source_kind=agent_run`）并追加 `agent_events`
+        （`handoff.submitted`）。同 `(agent_run_id, manifest_digest)` 重复提交幂等
+        （200 `created=false`，返回原 delivery）。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AgentRunHandoffManifest"}
+      responses:
+        "200":
+          description: 幂等重放（原行；created=false）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunHandoffSubmitResult"}
+        "201":
+          description: 已提交（created=true）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunHandoffSubmitResult"}
+        "400":
+          description: manifest 非法 / Markdown-only / 完整对话 / 命中密钥模式（handoff_manifest_invalid / handoff_secret_detected）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run / branch 不存在或不可见（agent_run_not_found / agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: |
+            run 未成功 / 非当前 run / commit 不一致 / head 不一致 / patch_digest 不一致 /
+            env_drift / unknown_effect / branch_not_active
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/agent-branches/{branchId}/pause:
     post:
       tags: [run]
@@ -4257,6 +4340,14 @@ components:
             - message_not_delivered
             - branch_not_active
             - branch_no_active_run
+            # 0.3.0 · S2d1 · 结构化 handoff manifest
+            - handoff_manifest_invalid
+            - handoff_secret_detected
+            - handoff_run_not_succeeded
+            - handoff_not_current_run
+            - handoff_commit_mismatch
+            - handoff_head_commit_mismatch
+            - handoff_patch_digest_mismatch
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
@@ -6063,6 +6154,77 @@ components:
         patch_digest: {type: string}
         env_fingerprint: {type: object}
         context_delta_ref: {type: string}
+        manifest:
+          type: object
+          description: 规范化后的结构化 handoff manifest 正文（`manifest_json`）
+
+    AgentRunHandoffManifest:
+      type: object
+      description: |
+        结构化 handoff manifest（版本化 JSON，不是一段 Markdown）。工程 run 必填
+        `branch_id` + git 字段；非工程 run 的 `branch_id` 为 null 且不得携带 git 字段。
+      required: [version, run_id, summary, changed_files, commands, tests, blockers]
+      properties:
+        version: {type: integer, enum: [1]}
+        run_id: {type: string}
+        branch_id: {type: [string, "null"]}
+        base_commit: {type: string}
+        snapshot_commit: {type: string}
+        head_commit: {type: string}
+        patch_digest: {type: string}
+        env_fingerprint: {type: object}
+        changed_files:
+          type: array
+          items: {type: string}
+        commands:
+          type: array
+          items:
+            oneOf:
+              - type: string
+              - type: object
+                required: [command]
+                properties:
+                  command: {type: string}
+                  exit_code: {type: [integer, "null"]}
+                  summary: {type: string}
+        tests:
+          type: array
+          items:
+            type: object
+            required: [command]
+            properties:
+              command: {type: string}
+              result: {type: string}
+              summary: {type: string}
+              exit_code: {type: [integer, "null"]}
+              passed: {type: [boolean, "null"]}
+        blockers:
+          type: array
+          items: {type: string}
+        summary: {type: string}
+        context_delta_ref: {type: string}
+
+    AgentRunHandoffSubmitResult:
+      type: object
+      required: [run_id, handoff, manifest_digest, created, branch_state, acceptance_state]
+      properties:
+        run_id: {type: string}
+        handoff: {$ref: "#/components/schemas/AgentHandoff"}
+        manifest_digest: {type: string}
+        created: {type: boolean}
+        branch_state: {type: [string, "null"]}
+        acceptance_state: {type: string}
+
+    AgentRunHandoffView:
+      type: object
+      required: [run_id, handoff, manifest_digest]
+      properties:
+        run_id: {type: string}
+        handoff:
+          oneOf:
+            - {$ref: "#/components/schemas/AgentHandoff"}
+            - {type: "null"}
+        manifest_digest: {type: string}
 
     AgentAcceptance:
       type: object

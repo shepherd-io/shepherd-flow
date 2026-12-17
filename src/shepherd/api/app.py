@@ -204,6 +204,8 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/agent-runs/{runId}/wake-inbox", "agent_run_wake_inbox"),
     # 0.3.0 · S2c2 · run 指令消息（默认 queued + delivered；owner 可读）
     RouteSpec("GET", "/v1/agent-runs/{runId}/messages", "agent_run_messages"),
+    # 0.3.0 · S2d1 · 结构化 handoff manifest（owner 隔离；返回 manifest 元数据与 digest）
+    RouteSpec("GET", "/v1/agent-runs/{runId}/handoff", "agent_run_handoff"),
     RouteSpec("GET", "/v1/agent-runs/{runId}", "agent_run_detail"),
     # 0.3.0 · S2a：route 目录只读视图（只暴露名字 + 一行描述；owner / profile 隔离）
     RouteSpec("GET", "/v1/agent-run-routes", "agent_run_routes"),
@@ -482,6 +484,8 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     # 0.3.0 · S2c2 · run 指令消息入队 / ack（checkpoint 边界投递）
     RouteSpec("POST", "/v1/agent-runs/{runId}/messages", "agent_run_message_create", body_required=True),
     RouteSpec("POST", "/v1/agent-runs/{runId}/messages:ack", "agent_run_messages_ack"),
+    # 0.3.0 · S2d1 · 结构化 handoff manifest 提交（fail closed 校验 + 幂等）
+    RouteSpec("POST", "/v1/agent-runs/{runId}/handoff", "agent_run_handoff", body_required=True),
     # 0.3.0 · S2c2 · 分支干预：pause / resume / cancel / messages（默认不级联）
     RouteSpec("POST", "/v1/agent-branches/{branchId}/pause", "agent_branch_pause"),
     RouteSpec("POST", "/v1/agent-branches/{branchId}/resume", "agent_branch_resume"),
@@ -741,6 +745,7 @@ class ApiApp:
                 "agent_run_wait",
                 "agent_run_wake_inbox",
                 "agent_run_messages",
+                "agent_run_handoff",
             ):
                 who = self._authenticate(conn, headers)
                 return self._agent_run_route(conn, who, spec.handler, params, query)
@@ -1504,6 +1509,14 @@ class ApiApp:
                     details=dict(exc.details or {}),
                 ) from exc
             return _json(200, payload)
+        if route == "agent_run_handoff":
+            _reject_unknown(query, ())
+            payload = reads.get_agent_run_handoff(conn, run_id, who.uid)
+            if payload is None:
+                raise errors.ApiError(
+                    code=errors.CODE_AGENT_RUN_NOT_FOUND, http_status=404
+                )
+            return _json(200, payload)
         if route == "agent_run_wait":
             _reject_unknown(query, ("timeout_ms", "poll_ms"))
             timeout_ms = _query_int(query, "timeout_ms", 30000, low=0, high=120000)
@@ -2072,6 +2085,32 @@ class ApiApp:
             now_ms=self._now(),
         )
         return self._command_result(request, credential, result, _AGENT_MESSAGES_ACK_FIELDS)
+
+    def _agent_run_handoff(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/handoff`` —— 提交结构化 handoff manifest。
+
+        0.3.0 · S2d1：schema 校验（非 Markdown / 非完整对话 / 无密钥模式）→ 工程分支
+        commit / head / patch_digest / env_fingerprint / unknown effect 核对 → 写入
+        ``delivery_manifests``（``source_kind=agent_run``）并把 branch 从 ``open`` 置
+        ``submitted``；同 ``(agent_run_id, manifest_digest)`` 幂等（200 created=false）。
+        请求体既接受 manifest 本体，也接受单键包装 ``{"manifest": {...}}``。
+        """
+        body = dict(request.body or {})
+        raw: Any = body
+        if len(body) == 1 and "manifest" in body:
+            raw = body["manifest"]
+        result = flow_commands.submit_agent_handoff(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            manifest=raw,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_HANDOFF_FIELDS)
 
     def _agent_branch_pause(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -4567,6 +4606,15 @@ _AGENT_MESSAGES_ACK_FIELDS: tuple[str, ...] = (
     "counts",
     "pending_count",
 )
+#: 0.3.0 · S2d1 · 结构化 handoff 提交回执投影（契约 AgentRunHandoffSubmitResult）。
+_AGENT_RUN_HANDOFF_FIELDS: tuple[str, ...] = (
+    "run_id",
+    "handoff",
+    "manifest_digest",
+    "created",
+    "branch_state",
+    "acceptance_state",
+)
 #: 0.3.0 · S2c2 · 分支干预回执投影（pause / resume / cancel / messages）。
 _AGENT_BRANCH_PAUSE_FIELDS: tuple[str, ...] = (
     "branch_id",
@@ -5094,6 +5142,14 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_RUN_NOT_ACTIVE,
         errors.CODE_MESSAGE_SECRET_DETECTED,
         errors.CODE_MESSAGE_NOT_DELIVERED,
+        # 0.3.0 · S2d1 · 结构化 handoff manifest
+        errors.CODE_HANDOFF_MANIFEST_INVALID,
+        errors.CODE_HANDOFF_SECRET_DETECTED,
+        errors.CODE_HANDOFF_RUN_NOT_SUCCEEDED,
+        errors.CODE_HANDOFF_NOT_CURRENT_RUN,
+        errors.CODE_HANDOFF_COMMIT_MISMATCH,
+        errors.CODE_HANDOFF_HEAD_COMMIT_MISMATCH,
+        errors.CODE_HANDOFF_PATCH_DIGEST_MISMATCH,
         errors.CODE_BRANCH_NOT_ACTIVE,
         errors.CODE_BRANCH_NO_ACTIVE_RUN,
         # 0.3.0 · S2b2 · branch + worktree + file_scope
@@ -5448,6 +5504,8 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     # 0.3.0 · S2c2 · run 指令消息 + 分支干预
     "agent_run_message_create": ApiApp._agent_run_message_create,
     "agent_run_messages_ack": ApiApp._agent_run_messages_ack,
+    # 0.3.0 · S2d1 · 结构化 handoff manifest
+    "agent_run_handoff": ApiApp._agent_run_handoff,
     "agent_branch_pause": ApiApp._agent_branch_pause,
     "agent_branch_resume": ApiApp._agent_branch_resume,
     "agent_branch_cancel": ApiApp._agent_branch_cancel,

@@ -68,7 +68,7 @@ from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_env, agent_branch_lifecycle, agent_branch_workspace
 from shepherd.flow import agent_branch_intervention
-from shepherd.flow import agent_run_context, agent_run_lifecycle, agent_run_messages, agent_run_routes
+from shepherd.flow import agent_run_context, agent_run_handoff, agent_run_lifecycle, agent_run_messages, agent_run_routes
 from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import grant_policy
@@ -220,6 +220,8 @@ _IDEM_PATH = {
     "pause_agent_branch": "flow.commands.pause_agent_branch",
     "resume_agent_branch": "flow.commands.resume_agent_branch",
     "cancel_agent_branch": "flow.commands.cancel_agent_branch",
+    # 0.3.0 · S2d1 · 结构化 handoff manifest 提交
+    "submit_agent_handoff": "flow.commands.submit_agent_handoff",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -351,6 +353,13 @@ _REQUIRED_TABLES = {
     "create_agent_message": (
         "agent_runs",
         "agent_run_messages",
+        "agent_events",
+        "domain_events",
+    ),
+    # 0.3.0 · S2d1 · 结构化 handoff manifest
+    "submit_agent_handoff": (
+        "agent_runs",
+        "delivery_manifests",
         "agent_events",
         "domain_events",
     ),
@@ -548,6 +557,14 @@ _HTTP_STATUS: dict[str, int] = {
     agent_run_messages.CODE_MESSAGE_NOT_DELIVERED: 409,
     agent_branch_intervention.CODE_BRANCH_NOT_ACTIVE: 409,
     agent_branch_intervention.CODE_BRANCH_NO_ACTIVE_RUN: 409,
+    # 0.3.0 · S2d1 · 结构化 handoff manifest
+    agent_run_handoff.CODE_MANIFEST_INVALID: 400,
+    agent_run_handoff.CODE_SECRET_DETECTED: 400,
+    agent_run_handoff.CODE_RUN_NOT_SUCCEEDED: 409,
+    agent_run_handoff.CODE_NOT_CURRENT_RUN: 409,
+    agent_run_handoff.CODE_COMMIT_MISMATCH: 409,
+    agent_run_handoff.CODE_HEAD_COMMIT_MISMATCH: 409,
+    agent_run_handoff.CODE_PATCH_DIGEST_MISMATCH: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -9872,6 +9889,98 @@ def ack_agent_messages(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+def submit_agent_handoff(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    manifest: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """提交结构化 handoff manifest（``POST /v1/agent-runs/{runId}/handoff``）。
+
+    0.3.0 · S2d1：manifest schema 校验（非 Markdown / 非完整对话 / 无密钥模式）、
+    工程分支 commit / patch_digest / env_fingerprint / unknown effect 核对；
+    仅有效 handoff 把 branch ``open`` 置 ``submitted``；按
+    ``(agent_run_id, manifest_digest)`` 幂等（重放返回原行 ``created=false``）。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required", field="run_id")
+    raw_manifest = manifest if isinstance(
+        manifest, (dict, list, str, int, float, bool, type(None))
+    ) else str(manifest)
+    now = _now(now_ms)
+    idem_body = {"run_id": run_s, "manifest": raw_manifest}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "submit_agent_handoff")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "submit_agent_handoff", idem_body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_handoff.submit_handoff(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    manifest=manifest,
+                    now_ms=now,
+                )
+            except agent_run_handoff.HandoffError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            handoff = dict(outcome["handoff"])
+            run = dict(outcome["run"])
+            created = bool(outcome["created"])
+            if created:
+                _emit(
+                    conn,
+                    "agent_run.handoff_submitted",
+                    "agent_run",
+                    run_s,
+                    subject=subject,
+                    project_id=str(run.get("project_id") or ""),
+                    payload={
+                        "delivery_id": handoff.get("delivery_id", ""),
+                        "manifest_digest": outcome["manifest_digest"],
+                        "branch_id": handoff.get("branch_id"),
+                        "branch_state": outcome.get("branch_state"),
+                        "acceptance_state": outcome.get("acceptance_state"),
+                        "head_commit": handoff.get("head_commit", ""),
+                        "patch_digest": handoff.get("patch_digest", ""),
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                201 if created else 200,
+                {
+                    "run_id": run_s,
+                    "handoff": handoff,
+                    "manifest_digest": outcome["manifest_digest"],
+                    "created": created,
+                    "branch_state": outcome.get("branch_state"),
+                    "acceptance_state": outcome.get("acceptance_state"),
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
 def send_agent_branch_message(
     credential: subjects.Credential | None,
     *,
@@ -10303,6 +10412,7 @@ __all__ = [
     "revoke_claims",
     "start",
     "start_run",
+    "submit_agent_handoff",
     "submit_delivery",
     "supersede_binding",
     "transition_issue",

@@ -299,6 +299,14 @@ CODE_MESSAGE_SECRET_DETECTED = "message_secret_detected"
 CODE_MESSAGE_NOT_DELIVERED = "message_not_delivered"
 CODE_BRANCH_NOT_ACTIVE = "branch_not_active"
 CODE_BRANCH_NO_ACTIVE_RUN = "branch_no_active_run"
+# 0.3.0 · S2d1 · 结构化 handoff manifest 校验 / 提交拒绝码
+CODE_HANDOFF_MANIFEST_INVALID = "handoff_manifest_invalid"
+CODE_HANDOFF_SECRET_DETECTED = "handoff_secret_detected"
+CODE_HANDOFF_RUN_NOT_SUCCEEDED = "handoff_run_not_succeeded"
+CODE_HANDOFF_NOT_CURRENT_RUN = "handoff_not_current_run"
+CODE_HANDOFF_COMMIT_MISMATCH = "handoff_commit_mismatch"
+CODE_HANDOFF_HEAD_COMMIT_MISMATCH = "handoff_head_commit_mismatch"
+CODE_HANDOFF_PATCH_DIGEST_MISMATCH = "handoff_patch_digest_mismatch"
 
 # 0.3.0 · S1b · checkpoint / effect / resume 拒绝码（与契约 Error.code enum 一一对应）
 CODE_CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
@@ -404,6 +412,13 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_MESSAGE_NOT_DELIVERED,
         CODE_BRANCH_NOT_ACTIVE,
         CODE_BRANCH_NO_ACTIVE_RUN,
+        CODE_HANDOFF_MANIFEST_INVALID,
+        CODE_HANDOFF_SECRET_DETECTED,
+        CODE_HANDOFF_RUN_NOT_SUCCEEDED,
+        CODE_HANDOFF_NOT_CURRENT_RUN,
+        CODE_HANDOFF_COMMIT_MISMATCH,
+        CODE_HANDOFF_HEAD_COMMIT_MISMATCH,
+        CODE_HANDOFF_PATCH_DIGEST_MISMATCH,
         CODE_CHECKPOINT_NOT_FOUND,
         CODE_CHECKPOINT_NOT_VERIFIED,
         CODE_NO_VERIFIED_CHECKPOINT,
@@ -617,6 +632,14 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_MESSAGE_NOT_DELIVERED: "only delivered messages may be acknowledged",
     CODE_BRANCH_NOT_ACTIVE: "agent branch is terminal; no further intervention is possible",
     CODE_BRANCH_NO_ACTIVE_RUN: "agent branch has no operable run",
+    # 0.3.0 · S2d1 · 结构化 handoff manifest
+    CODE_HANDOFF_MANIFEST_INVALID: "handoff manifest is missing required fields or malformed",
+    CODE_HANDOFF_SECRET_DETECTED: "handoff manifest matches a secret / credential pattern",
+    CODE_HANDOFF_RUN_NOT_SUCCEEDED: "run has not succeeded; a handoff requires a successful execution",
+    CODE_HANDOFF_NOT_CURRENT_RUN: "run is not the branch current run",
+    CODE_HANDOFF_COMMIT_MISMATCH: "base_commit or snapshot_commit does not match the branch frozen value",
+    CODE_HANDOFF_HEAD_COMMIT_MISMATCH: "head_commit is not the worktree current commit",
+    CODE_HANDOFF_PATCH_DIGEST_MISMATCH: "patch_digest does not match snapshot_commit..head_commit",
     CODE_FILE_SCOPE_INVALID: "file_scope is malformed",
     CODE_FILE_SCOPE_ABSOLUTE_PATH: "file_scope accepts POSIX relative paths only",
     CODE_FILE_SCOPE_TRAVERSAL: "file_scope must not contain .. segments",

@@ -499,6 +499,8 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("agent_branches", "env_state", "TEXT NOT NULL DEFAULT 'baseline'"),
     ("agent_branches", "env_fingerprint_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("agent_branches", "env_verified_at_ms", "INTEGER"),
+    # 048（handoff manifest 结构化正文；存量行默认空对象 = 048 之前未存结构化 manifest）
+    ("delivery_manifests", "manifest_json", "TEXT NOT NULL DEFAULT '{}'"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -1881,6 +1883,7 @@ _AGENT_BRANCH_DELIVERY_REBUILD_COLUMNS: tuple[str, ...] = (
     "submitted_by_uid", "submitted_at_ms", "state",
     "source_kind", "agent_run_id", "branch_id", "base_commit", "snapshot_commit",
     "head_commit", "patch_digest", "env_fingerprint_json", "context_delta_ref",
+    "manifest_json",
 )
 
 _AGENT_BRANCH_ACCEPTANCE_REBUILD_COLUMNS: tuple[str, ...] = (
@@ -1916,6 +1919,7 @@ _DELIVERY_MANIFESTS_CREATE_SQL: str = """
       patch_digest     TEXT NOT NULL DEFAULT '',
       env_fingerprint_json TEXT NOT NULL DEFAULT '{}',
       context_delta_ref    TEXT NOT NULL DEFAULT '',
+      manifest_json        TEXT NOT NULL DEFAULT '{}',
       FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE,
       FOREIGN KEY (agent_run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
     )
@@ -2632,6 +2636,7 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           patch_digest     TEXT NOT NULL DEFAULT '',
           env_fingerprint_json TEXT NOT NULL DEFAULT '{}',
           context_delta_ref    TEXT NOT NULL DEFAULT '',
+          manifest_json        TEXT NOT NULL DEFAULT '{}',
           FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE,
           FOREIGN KEY (agent_run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
         );
