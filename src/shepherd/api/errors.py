@@ -307,6 +307,13 @@ CODE_HANDOFF_NOT_CURRENT_RUN = "handoff_not_current_run"
 CODE_HANDOFF_COMMIT_MISMATCH = "handoff_commit_mismatch"
 CODE_HANDOFF_HEAD_COMMIT_MISMATCH = "handoff_head_commit_mismatch"
 CODE_HANDOFF_PATCH_DIGEST_MISMATCH = "handoff_patch_digest_mismatch"
+# 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工拒绝码
+CODE_ACCEPTANCE_ALREADY_OPEN = "acceptance_already_open"
+CODE_ACCEPTANCE_STALE = "acceptance_stale"
+CODE_SELF_ACCEPTANCE_FORBIDDEN = "self_acceptance_forbidden"
+CODE_NOT_ACCEPTANCE_ASSIGNEE = "not_acceptance_assignee"
+CODE_HANDOFF_MISSING = "handoff_missing"
+CODE_REWORK_NOT_ALLOWED = "rework_not_allowed"
 
 # 0.3.0 · S1b · checkpoint / effect / resume 拒绝码（与契约 Error.code enum 一一对应）
 CODE_CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
@@ -419,6 +426,13 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_HANDOFF_COMMIT_MISMATCH,
         CODE_HANDOFF_HEAD_COMMIT_MISMATCH,
         CODE_HANDOFF_PATCH_DIGEST_MISMATCH,
+        # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工
+        CODE_ACCEPTANCE_ALREADY_OPEN,
+        CODE_ACCEPTANCE_STALE,
+        CODE_SELF_ACCEPTANCE_FORBIDDEN,
+        CODE_NOT_ACCEPTANCE_ASSIGNEE,
+        CODE_HANDOFF_MISSING,
+        CODE_REWORK_NOT_ALLOWED,
         CODE_CHECKPOINT_NOT_FOUND,
         CODE_CHECKPOINT_NOT_VERIFIED,
         CODE_NO_VERIFIED_CHECKPOINT,
@@ -640,6 +654,13 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_HANDOFF_COMMIT_MISMATCH: "base_commit or snapshot_commit does not match the branch frozen value",
     CODE_HANDOFF_HEAD_COMMIT_MISMATCH: "head_commit is not the worktree current commit",
     CODE_HANDOFF_PATCH_DIGEST_MISMATCH: "patch_digest does not match snapshot_commit..head_commit",
+    # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工
+    CODE_ACCEPTANCE_ALREADY_OPEN: "this delivery already has an open acceptance task",
+    CODE_ACCEPTANCE_STALE: "handoff head or patch_digest changed; the acceptance is stale",
+    CODE_SELF_ACCEPTANCE_FORBIDDEN: "the producer run cannot be the acceptance assignee or reviewer",
+    CODE_NOT_ACCEPTANCE_ASSIGNEE: "only the acceptance assignee or a solo branch owner may review",
+    CODE_HANDOFF_MISSING: "the branch has no valid handoff to accept",
+    CODE_REWORK_NOT_ALLOWED: "rework is only allowed after a rejection (changes_requested)",
     CODE_FILE_SCOPE_INVALID: "file_scope is malformed",
     CODE_FILE_SCOPE_ABSOLUTE_PATH: "file_scope accepts POSIX relative paths only",
     CODE_FILE_SCOPE_TRAVERSAL: "file_scope must not contain .. segments",

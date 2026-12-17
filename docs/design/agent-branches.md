@@ -692,3 +692,94 @@ manifest（用于计算 digest 与入库）字段：
 - `tests/test_migration_column_parity_guard.py` —— 048 列与运行时 DDL 奇偶性守卫。
 - `tests/test_api_contract_conformance.py` —— 新写端点已登记并满足契约样本。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析。
+
+## 15. 验收任务 / 复核结论 / 返工（0.3.0 · S2d2）
+
+### 15.1 分层
+
+- `flow/agent_branch_acceptance.py` —— 领域判定（本层唯一写入口）：
+  `create_acceptance_task` / `record_review` / `request_rework` / `list_acceptance_tasks`；
+  失败抛 `AcceptanceError(code, message, details)`（稳定错误码）。
+- `flow/agent_branch_store.py` —— 持久化原语：`create_acceptance` /
+  `get_acceptance` / `list_acceptances` / `decide_acceptance` /
+  `update_handoff_state`，ID 前缀 `acc-`（`acceptance_tasks` 表沿用 044 DDL，
+  不新建迁移）。
+- `flow/commands.py` —— 命令壳：`create_agent_branch_acceptance` /
+  `review_agent_branch` / `rework_agent_branch`（事务边界 + 幂等 + 审计事件）。
+- `api/app.py` —— 路由与回执投影；`api/reads.py` —— owner 隔离只读视图。
+
+### 15.2 验收任务（acceptance-tasks）
+
+- 仅 branch `state=submitted` 且存在有效 handoff（`delivery_id` / `head_commit` /
+  `patch_digest` 非空）可创建；无 handoff ⇒ 409 `handoff_missing`。
+- 禁止自验收：producer run 集合（分支上的非 reviewer/merger 执行 run + 提交过
+  handoff 的 run + `current_run_id`）不能作为 `assignee_ref`（agent 验收）⇒ 403
+  `self_acceptance_forbidden`。
+- 同一 `delivery_id` 只允许一个当前 `open` / `in_review` 任务 ⇒ 409
+  `acceptance_already_open`；branch 的 `acceptance_state` 同步置 `pending`。
+- 落库复用 044 的 `acceptance_tasks`（`assignee_kind` / `assignee_ref` /
+  `assignee_uid` / `grant_json` / `criteria_version` / `state` / `verdict` /
+  `evidence_json`）；并写 `agent_events`（`acceptance.created`，挂 producer run）。
+
+### 15.3 复核结论（review）
+
+- 主体判定：**producer run 永远拒绝**（`self_acceptance_forbidden`，即使分支 owner
+  也不行）；`human` assignee 匹配 `viewer_uid`，`agent` assignee 匹配
+  `reviewer_run_id == assignee_ref` 或 run 的 owner / profile；`coordination_mode=solo`
+  时分支 owner 亦可（team 模式不放宽）。其余 ⇒ 403 `not_acceptance_assignee`。
+- 复核时校验 handoff 仍是当前交付：`snapshot_commit` 完整、handoff 属于
+  `current_run_id`、branch `head_commit` 与 worktree `current_head` 仍等于
+  `handoff.head_commit`、重算 `patch_digest` 仍一致；任一不符 ⇒ 409
+  `acceptance_stale`（不落结论）。
+- 结论不可覆盖：`state=done` 且同 verdict ⇒ 200 `deduplicated=true`（不写事件）；
+  不同 verdict ⇒ 409 `acceptance_closed`；`cancelled` / `superseded` ⇒ 409
+  `acceptance_closed`。CAS（`decide_acceptance` 仅 `verdict IS NULL`）防并发双落。
+- 状态联动：
+  - `pass` ⇒ acceptance `done` + `verdict=pass`；branch `state=accepted`、
+    `acceptance_state=accepted`，固化 `accepted_head_commit` /
+    `accepted_patch_digest`；handoff `state=accepted`。
+  - `reject` ⇒ acceptance `done` + `verdict=reject`；branch
+    `state=changes_requested`、`acceptance_state=rejected`；handoff `state=rejected`。
+  - `undecidable` ⇒ acceptance `done` + `verdict=undecidable`；branch 保持
+    `submitted`、`acceptance_state=pending`（可新建验收任务重新复核，不得合入）；
+    handoff `state=undecidable`。
+- `reasons` 为必填的字符串或字符串数组（1..50 条，单条 ≤2000 字符）；`evidence_json`
+  为可选对象（≤32KB）；拒绝时整条拒绝不截断。
+
+### 15.4 返工（rework）
+
+- 仅 `state=changes_requested` 可返工，否则 409 `rework_not_allowed`。
+- 复用 `agent_run_lifecycle.create_run` 语义：同一 branch 起新 `role=executor` run
+  （`branch_id` 不变，`parent_run_id` 指向 branch 当前 / 上一次 run），不新建
+  branch；branch 回到 `open`；旧 run / handoff / acceptance 全部保留。
+- 幂等：`request_id` 重复（先于状态判定命中已有 run）⇒ 200 `created=false` 返回
+  同一 run；不重复写 `branch.rework_requested` 事件。
+
+### 15.5 API 与拒绝码
+
+- `POST /v1/agent-branches/{branchId}/acceptance-tasks`：201 新建；回执
+  `{branch_id, acceptance, branch_state, acceptance_state}`。
+- `GET /v1/agent-branches/{branchId}/acceptance-tasks`：owner 隔离；
+  `{branch_id, items[]}`（含历史 decided）；不可见 ⇒ 404。
+- `POST /v1/agent-branches/{branchId}/review`：200 落结论 / 幂等重放；回执
+  `{branch_id, acceptance_id, acceptance, verdict, deduplicated, branch_state,
+  acceptance_state, accepted_head_commit, accepted_patch_digest}`。
+- `POST /v1/agent-branches/{branchId}/rework`：201 新建 run / 200 幂等重放；回执
+  `{branch_id, run_id, run, created, parent_run_id, branch_state}`。
+- 拒绝码：`acceptance_not_found`（404）、`agent_branch_not_found`（404）、
+  `agent_run_not_found`（404）、`acceptance_closed`（409）、
+  `acceptance_already_open`（409）、`acceptance_stale`（409）、`handoff_missing`
+  （409）、`rework_not_allowed`（409）、`branch_not_active`（409）、
+  `self_acceptance_forbidden`（403）、`not_acceptance_assignee`（403）、
+  `version_conflict`（409）、`invalid_argument`（400）。
+
+### 15.6 验证
+
+- `tests/test_api_agent_branch_acceptance.py` —— 创建 / 列表 / owner 隔离 /
+  重复 open 拒绝 / producer 自验收拒绝；pass 接受并固化 head / patch_digest、
+  同 verdict 幂等与不同 verdict 409；reject → changes_requested → 返工新 run
+  （同 branch、旧记录保留、request_id 幂等、非 changes_requested 409）；
+  undecidable 保持 submitted 可重新验收；team 模式非 assignee 403；
+  worktree 头移动后复核 409 `acceptance_stale`。
+- `tests/test_api_contract_conformance.py` —— 三个新写端点已销账并满足契约样本，
+  读端点进 served 账本。

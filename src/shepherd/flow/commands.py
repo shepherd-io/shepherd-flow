@@ -68,6 +68,7 @@ from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_env, agent_branch_lifecycle, agent_branch_workspace
 from shepherd.flow import agent_branch_intervention
+from shepherd.flow import agent_branch_acceptance
 from shepherd.flow import agent_run_context, agent_run_handoff, agent_run_lifecycle, agent_run_messages, agent_run_routes
 from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
@@ -222,6 +223,10 @@ _IDEM_PATH = {
     "cancel_agent_branch": "flow.commands.cancel_agent_branch",
     # 0.3.0 · S2d1 · 结构化 handoff manifest 提交
     "submit_agent_handoff": "flow.commands.submit_agent_handoff",
+    # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工
+    "create_agent_branch_acceptance": "flow.commands.create_agent_branch_acceptance",
+    "review_agent_branch": "flow.commands.review_agent_branch",
+    "rework_agent_branch": "flow.commands.rework_agent_branch",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -360,6 +365,29 @@ _REQUIRED_TABLES = {
     "submit_agent_handoff": (
         "agent_runs",
         "delivery_manifests",
+        "agent_events",
+        "domain_events",
+    ),
+    # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工
+    "create_agent_branch_acceptance": (
+        "agent_branches",
+        "agent_runs",
+        "delivery_manifests",
+        "acceptance_tasks",
+        "agent_events",
+        "domain_events",
+    ),
+    "review_agent_branch": (
+        "agent_branches",
+        "agent_runs",
+        "delivery_manifests",
+        "acceptance_tasks",
+        "agent_events",
+        "domain_events",
+    ),
+    "rework_agent_branch": (
+        "agent_branches",
+        "agent_runs",
         "agent_events",
         "domain_events",
     ),
@@ -565,6 +593,16 @@ _HTTP_STATUS: dict[str, int] = {
     agent_run_handoff.CODE_COMMIT_MISMATCH: 409,
     agent_run_handoff.CODE_HEAD_COMMIT_MISMATCH: 409,
     agent_run_handoff.CODE_PATCH_DIGEST_MISMATCH: 409,
+    # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工
+    agent_branch_acceptance.CODE_ACCEPTANCE_NOT_FOUND: 404,
+    agent_branch_acceptance.CODE_ACCEPTANCE_CLOSED: 409,
+    agent_branch_acceptance.CODE_ACCEPTANCE_ALREADY_OPEN: 409,
+    agent_branch_acceptance.CODE_ACCEPTANCE_STALE: 409,
+    agent_branch_acceptance.CODE_SELF_ACCEPTANCE_FORBIDDEN: 403,
+    agent_branch_acceptance.CODE_NOT_ACCEPTANCE_ASSIGNEE: 403,
+    agent_branch_acceptance.CODE_HANDOFF_MISSING: 409,
+    agent_branch_acceptance.CODE_REWORK_NOT_ALLOWED: 409,
+    agent_branch_acceptance.CODE_BRANCH_NOT_ACTIVE: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -9981,6 +10019,303 @@ def submit_agent_handoff(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+def create_agent_branch_acceptance(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    assignee_kind: str = "",
+    assignee_ref: str = "",
+    criteria_version: str = "",
+    grant: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """新建验收任务（``POST /v1/agent-branches/{branchId}/acceptance-tasks``）。
+
+    0.3.0 · S2d2：branch 必须 ``submitted`` 且存在有效 handoff；owner 隔离；禁止把
+    producer run 设为 assignee（``self_acceptance_forbidden``）；同一 delivery 只允许
+    一个 ``open`` / ``in_review`` 任务。写 ``acceptance_tasks`` + ``agent_events``
+    （``acceptance.created``）。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    body = {
+        "branch_id": branch_s,
+        "assignee_kind": str(assignee_kind or ""),
+        "assignee_ref": str(assignee_ref or ""),
+        "criteria_version": str(criteria_version or ""),
+        "grant_json": dict(grant) if isinstance(grant, dict) else {},
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "create_agent_branch_acceptance")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "create_agent_branch_acceptance", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_branch_acceptance.create_acceptance_task(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    assignee_kind=body["assignee_kind"],
+                    assignee_ref=body["assignee_ref"],
+                    criteria_version=body["criteria_version"],
+                    grant=grant,
+                    now_ms=now,
+                )
+            except agent_branch_acceptance.AcceptanceError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            branch = dict(outcome["branch"])
+            acceptance = dict(outcome["acceptance"])
+            _emit(
+                conn,
+                "agent_branch.acceptance_task_created",
+                "agent_branch",
+                branch_s,
+                subject=subject,
+                project_id=str(branch.get("project_id") or ""),
+                payload={
+                    "branch_id": branch_s,
+                    "acceptance_id": acceptance.get("acceptance_id", ""),
+                    "delivery_id": acceptance.get("delivery_id", ""),
+                    "assignee_kind": acceptance.get("assignee_kind", ""),
+                    "assignee_ref": acceptance.get("assignee_ref", ""),
+                    "criteria_version": acceptance.get("criteria_version", ""),
+                    "branch_state": branch.get("state", ""),
+                    "acceptance_state": branch.get("acceptance_state", ""),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "branch_id": branch_s,
+                    "acceptance": acceptance,
+                    "branch_state": branch.get("state", ""),
+                    "acceptance_state": branch.get("acceptance_state", ""),
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def review_agent_branch(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    acceptance_id: str = "",
+    verdict: str = "",
+    reasons: Any = None,
+    evidence: Any = None,
+    reviewer_run_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """提交复核结论（``POST /v1/agent-branches/{branchId}/review``）。
+
+    0.3.0 · S2d2：仅 acceptance assignee 或 solo 分支 owner 可提交；producer run 永远
+    拒绝 ``self_acceptance_forbidden``；复核时校验 handoff head / patch_digest 仍是
+    当前值（否则 ``acceptance_stale``）；已 decided 同 verdict 幂等返回，不同 verdict
+    409 ``acceptance_closed``。pass / reject / undecidable 分别推进分支与任务状态。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    body = {
+        "branch_id": branch_s,
+        "acceptance_id": str(acceptance_id or ""),
+        "verdict": str(verdict or ""),
+        "reasons": reasons if isinstance(reasons, (str, list)) else None,
+        "evidence_json": dict(evidence) if isinstance(evidence, dict) else {},
+        "reviewer_run_id": str(reviewer_run_id or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "review_agent_branch")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "review_agent_branch", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_branch_acceptance.record_review(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    acceptance_id=body["acceptance_id"],
+                    verdict=body["verdict"],
+                    reasons=reasons,
+                    evidence=evidence,
+                    reviewer_run_id=body["reviewer_run_id"],
+                    now_ms=now,
+                )
+            except agent_branch_acceptance.AcceptanceError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            branch = dict(outcome["branch"])
+            acceptance = dict(outcome["acceptance"])
+            deduplicated = bool(outcome.get("deduplicated"))
+            if not deduplicated:
+                _emit(
+                    conn,
+                    "agent_branch.review_decided",
+                    "agent_branch",
+                    branch_s,
+                    subject=subject,
+                    project_id=str(branch.get("project_id") or ""),
+                    payload={
+                        "branch_id": branch_s,
+                        "acceptance_id": acceptance.get("acceptance_id", ""),
+                        "delivery_id": acceptance.get("delivery_id", ""),
+                        "verdict": body["verdict"],
+                        "reviewer_run_id": body["reviewer_run_id"],
+                        "branch_state": branch.get("state", ""),
+                        "acceptance_state": branch.get("acceptance_state", ""),
+                        "accepted_head_commit": branch.get("accepted_head_commit", ""),
+                        "accepted_patch_digest": branch.get("accepted_patch_digest", ""),
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "branch_id": branch_s,
+                    "acceptance_id": acceptance.get("acceptance_id", body["acceptance_id"]),
+                    "acceptance": acceptance,
+                    "verdict": acceptance.get("verdict"),
+                    "deduplicated": deduplicated,
+                    "branch_state": branch.get("state", ""),
+                    "acceptance_state": branch.get("acceptance_state", ""),
+                    "accepted_head_commit": branch.get("accepted_head_commit", ""),
+                    "accepted_patch_digest": branch.get("accepted_patch_digest", ""),
+                },
+                replayed=deduplicated,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def rework_agent_branch(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    reason: str = "",
+    rework_request_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """返工：同一 branch 起新 executor run（``POST /v1/agent-branches/{branchId}/rework``）。
+
+    0.3.0 · S2d2：仅 ``changes_requested`` 可返工；复用 run 创建语义（``branch_id``
+    不变，``parent_run_id`` 指向上一次 run / branch 当前 run；旧 run / handoff /
+    acceptance 保留）；重复 ``request_id`` 幂等返回同一 run。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    body = {
+        "branch_id": branch_s,
+        "reason": str(reason or ""),
+        "request_id": str(rework_request_id or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "rework_agent_branch")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "rework_agent_branch", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_branch_acceptance.request_rework(
+                    conn,
+                    viewer_uid=subject.uid,
+                    viewer_owner_uid=subject.owner_uid,
+                    branch_id=branch_s,
+                    reason=body["reason"],
+                    rework_request_id=body["request_id"] or request_id,
+                    now_ms=now,
+                )
+            except agent_branch_acceptance.AcceptanceError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            branch = dict(outcome["branch"])
+            run = dict(outcome["run"])
+            created = bool(outcome["created"])
+            if created:
+                _emit(
+                    conn,
+                    "agent_branch.rework_requested",
+                    "agent_branch",
+                    branch_s,
+                    subject=subject,
+                    project_id=str(branch.get("project_id") or ""),
+                    payload={
+                        "branch_id": branch_s,
+                        "run_id": run.get("run_id", ""),
+                        "parent_run_id": run.get("parent_run_id"),
+                        "reason": body["reason"],
+                        "request_id": body["request_id"],
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                201 if created else 200,
+                {
+                    "branch_id": branch_s,
+                    "run_id": run.get("run_id", ""),
+                    "run": run,
+                    "created": created,
+                    "parent_run_id": run.get("parent_run_id"),
+                    "branch_state": branch.get("state", ""),
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
 def send_agent_branch_message(
     credential: subjects.Credential | None,
     *,
@@ -10413,6 +10748,9 @@ __all__ = [
     "start",
     "start_run",
     "submit_agent_handoff",
+    "create_agent_branch_acceptance",
+    "review_agent_branch",
+    "rework_agent_branch",
     "submit_delivery",
     "supersede_binding",
     "transition_issue",
