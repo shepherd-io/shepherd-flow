@@ -135,6 +135,10 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/agent-branches/{branchId}/pause",
         "POST /v1/agent-branches/{branchId}/resume",
         "POST /v1/agent-branches/{branchId}/cancel",
+        # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工
+        "POST /v1/agent-branches/{branchId}/acceptance-tasks",
+        "POST /v1/agent-branches/{branchId}/review",
+        "POST /v1/agent-branches/{branchId}/rework",
         "POST /v1/agent-branches/{branchId}/messages",
     }
 )
@@ -538,6 +542,30 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-branches/ab-missing/cancel",
         None,
+    ),
+    # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工（分支不存在 ⇒ 404）
+    "POST /v1/agent-branches/{branchId}/acceptance-tasks": (
+        "POST",
+        "/v1/agent-branches/ab-missing/acceptance-tasks",
+        {
+            "assignee_kind": "human",
+            "assignee_ref": "uid-sample",
+            "criteria_version": "v1",
+        },
+    ),
+    "POST /v1/agent-branches/{branchId}/review": (
+        "POST",
+        "/v1/agent-branches/ab-missing/review",
+        {
+            "acceptance_id": "acc-missing",
+            "verdict": "pass",
+            "reasons": ["sample"],
+        },
+    ),
+    "POST /v1/agent-branches/{branchId}/rework": (
+        "POST",
+        "/v1/agent-branches/ab-missing/rework",
+        {"reason": "sample rework", "request_id": "rework-sample"},
     ),
     "POST /v1/agent-branches/{branchId}/messages": (
         "POST",

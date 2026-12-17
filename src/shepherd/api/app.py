@@ -193,6 +193,12 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # 0.3.0 · S2c1 · 分支树的只读投影（branch + 挂在分支上的 runs 森林）
     RouteSpec("GET", "/v1/agent-branches/{branchId}/tree", "agent_branch_tree"),
     RouteSpec("GET", "/v1/agent-branches/{branchId}/audit", "agent_branch_audit"),
+    # 0.3.0 · S2d2 · 分支验收任务列表（owner 隔离；含历史 decided）
+    RouteSpec(
+        "GET",
+        "/v1/agent-branches/{branchId}/acceptance-tasks",
+        "agent_branch_acceptance_tasks",
+    ),
     RouteSpec("GET", "/v1/agent-branches/{branchId}", "agent_branch_detail"),
     # 0.3.0 · S1a：agent run 生命周期只读视图（owner 隔离；不可见 ≡ 404
     # ``agent_run_not_found``，不泄露存在性）。
@@ -486,6 +492,25 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/agent-runs/{runId}/messages:ack", "agent_run_messages_ack"),
     # 0.3.0 · S2d1 · 结构化 handoff manifest 提交（fail closed 校验 + 幂等）
     RouteSpec("POST", "/v1/agent-runs/{runId}/handoff", "agent_run_handoff", body_required=True),
+    # 0.3.0 · S2d2 · 分支验收任务 / 复核结论 / 返工（acceptance + review + rework）
+    RouteSpec(
+        "POST",
+        "/v1/agent-branches/{branchId}/acceptance-tasks",
+        "agent_branch_acceptance_task_create",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-branches/{branchId}/review",
+        "agent_branch_review",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-branches/{branchId}/rework",
+        "agent_branch_rework",
+        body_required=True,
+    ),
     # 0.3.0 · S2c2 · 分支干预：pause / resume / cancel / messages（默认不级联）
     RouteSpec("POST", "/v1/agent-branches/{branchId}/pause", "agent_branch_pause"),
     RouteSpec("POST", "/v1/agent-branches/{branchId}/resume", "agent_branch_resume"),
@@ -732,6 +757,7 @@ class ApiApp:
                 "agent_branch_detail",
                 "agent_branch_audit",
                 "agent_branch_tree",
+                "agent_branch_acceptance_tasks",
             ):
                 who = self._authenticate(conn, headers)
                 return self._agent_branch_route(
@@ -1392,6 +1418,13 @@ class ApiApp:
             return _json(200, payload)
         _reject_unknown(query, ())
         branch_id = params.get("branchId", "")
+        if route == "agent_branch_acceptance_tasks":
+            payload = reads.list_agent_branch_acceptances(conn, branch_id, who.uid)
+            if payload is None:
+                raise errors.ApiError(
+                    code=errors.CODE_AGENT_BRANCH_NOT_FOUND, http_status=404
+                )
+            return _json(200, payload)
         if route == "agent_branch_tree":
             tree = reads.get_agent_branch_tree(conn, branch_id, who.uid)
             if tree is None:
@@ -2111,6 +2144,93 @@ class ApiApp:
             now_ms=self._now(),
         )
         return self._command_result(request, credential, result, _AGENT_RUN_HANDOFF_FIELDS)
+
+    def _agent_branch_acceptance_task_create(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/acceptance-tasks`` —— 新建验收任务。"""
+        body = dict(request.body or {})
+        allowed = ("assignee_kind", "assignee_ref", "criteria_version", "grant_json", "grant")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        grant = body.get("grant_json", body.get("grant"))
+        if grant is not None and not isinstance(grant, dict):
+            raise errors.invalid_argument("grant_not_object", field="grant_json")
+        result = flow_commands.create_agent_branch_acceptance(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            assignee_kind=_optional_text(body, "assignee_kind"),
+            assignee_ref=_optional_text(body, "assignee_ref"),
+            criteria_version=_optional_text(body, "criteria_version"),
+            grant=grant,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_BRANCH_ACCEPTANCE_CREATE_FIELDS
+        )
+
+    def _agent_branch_review(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/review`` —— 落验收结论。"""
+        body = dict(request.body or {})
+        allowed = (
+            "acceptance_id",
+            "verdict",
+            "reasons",
+            "evidence_json",
+            "evidence",
+            "reviewer_run_id",
+        )
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        evidence = body.get("evidence_json", body.get("evidence"))
+        if evidence is not None and not isinstance(evidence, dict):
+            raise errors.invalid_argument("evidence_not_object", field="evidence_json")
+        result = flow_commands.review_agent_branch(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            acceptance_id=_optional_text(body, "acceptance_id"),
+            verdict=_optional_text(body, "verdict"),
+            reasons=body.get("reasons"),
+            evidence=evidence,
+            reviewer_run_id=_optional_text(body, "reviewer_run_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_BRANCH_REVIEW_FIELDS
+        )
+
+    def _agent_branch_rework(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/rework`` —— 同分支起新 executor run。"""
+        body = dict(request.body or {})
+        allowed = ("reason", "request_id")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        result = flow_commands.rework_agent_branch(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            reason=_optional_text(body, "reason"),
+            rework_request_id=_optional_text(body, "request_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_BRANCH_REWORK_FIELDS
+        )
 
     def _agent_branch_pause(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -4615,6 +4735,32 @@ _AGENT_RUN_HANDOFF_FIELDS: tuple[str, ...] = (
     "branch_state",
     "acceptance_state",
 )
+#: 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工回执投影。
+_AGENT_BRANCH_ACCEPTANCE_CREATE_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "acceptance",
+    "branch_state",
+    "acceptance_state",
+)
+_AGENT_BRANCH_REVIEW_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "acceptance_id",
+    "acceptance",
+    "verdict",
+    "deduplicated",
+    "branch_state",
+    "acceptance_state",
+    "accepted_head_commit",
+    "accepted_patch_digest",
+)
+_AGENT_BRANCH_REWORK_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "run_id",
+    "run",
+    "created",
+    "parent_run_id",
+    "branch_state",
+)
 #: 0.3.0 · S2c2 · 分支干预回执投影（pause / resume / cancel / messages）。
 _AGENT_BRANCH_PAUSE_FIELDS: tuple[str, ...] = (
     "branch_id",
@@ -5150,6 +5296,13 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_HANDOFF_COMMIT_MISMATCH,
         errors.CODE_HANDOFF_HEAD_COMMIT_MISMATCH,
         errors.CODE_HANDOFF_PATCH_DIGEST_MISMATCH,
+        # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工
+        errors.CODE_ACCEPTANCE_ALREADY_OPEN,
+        errors.CODE_ACCEPTANCE_STALE,
+        errors.CODE_SELF_ACCEPTANCE_FORBIDDEN,
+        errors.CODE_NOT_ACCEPTANCE_ASSIGNEE,
+        errors.CODE_HANDOFF_MISSING,
+        errors.CODE_REWORK_NOT_ALLOWED,
         errors.CODE_BRANCH_NOT_ACTIVE,
         errors.CODE_BRANCH_NO_ACTIVE_RUN,
         # 0.3.0 · S2b2 · branch + worktree + file_scope
@@ -5506,6 +5659,10 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "agent_run_messages_ack": ApiApp._agent_run_messages_ack,
     # 0.3.0 · S2d1 · 结构化 handoff manifest
     "agent_run_handoff": ApiApp._agent_run_handoff,
+    # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工
+    "agent_branch_acceptance_task_create": ApiApp._agent_branch_acceptance_task_create,
+    "agent_branch_review": ApiApp._agent_branch_review,
+    "agent_branch_rework": ApiApp._agent_branch_rework,
     "agent_branch_pause": ApiApp._agent_branch_pause,
     "agent_branch_resume": ApiApp._agent_branch_resume,
     "agent_branch_cancel": ApiApp._agent_branch_cancel,
