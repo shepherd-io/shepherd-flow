@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -158,13 +159,26 @@ def applied_versions(conn: sqlite3.Connection | None) -> set[int] | None:
     return applied
 
 
-def agent_key_owner_report(conn: sqlite3.Connection | None) -> dict[str, Any]:
+def agent_key_owner_report(
+    conn: sqlite3.Connection | None, *, now_ms: int | None = None
+) -> dict[str, Any]:
     """``agent_keys`` 的归属体检（**只读**，不打印哈希）。
 
     为什么放在就绪报告里：生产 ``flow.db`` 没有 ``accounts`` 表，责任主体只记在
     凭据行（``agent_keys.owner_uid``，030 起）。owner 为空的 active 行**仍然能认证**，
     但需要归属的判定（验收独立性）会按 ``owner_unknown`` fail closed —— 这是
     「服务能起但业务走不通」的形态，必须让人在启动前看得见，所以是 WARN。
+
+    「缺失」的判定口径（#162，与 :func:`shepherd.flow.credentials.owner_uid_for`
+    对齐 —— 归属取「同 uid 最新一条 active 且非空的凭据行」）：
+
+    - 只算 ``status='active'`` 且**未过期**的行（``expires_at_ms IS NULL OR > now_ms``；
+      过期是认证时惰性判定的，过期的门户短票行已无危害，不该永久告警）；
+    - 同 uid 只要**存在**任何 active 且 owner 非空的行，就不算缺失
+      （``owner_uid_for`` 已经能找到归属；新铸的空行不会毒化判定）。
+
+    ``active_keys`` 仍是 ``status='active'`` 的行数（含已过期 —— 清理/计数口径
+    另开 issue，不在这里改）。
 
     Returns:
         ``{"checked", "column_present", "active_keys", "missing_owner_uids", "error"}``。
@@ -181,20 +195,32 @@ def agent_key_owner_report(conn: sqlite3.Connection | None) -> dict[str, Any]:
         return report
     report["checked"] = True
     report["column_present"] = "owner_uid" in guard.table_columns(conn, "agent_keys")
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
     try:
         report["active_keys"] = int(
             conn.execute("SELECT COUNT(*) FROM agent_keys WHERE status = 'active'").fetchone()[0]
         )
         if report["column_present"]:
             rows = conn.execute(
-                "SELECT DISTINCT uid FROM agent_keys"
-                " WHERE status = 'active' AND (owner_uid IS NULL OR owner_uid = '')"
-                " ORDER BY uid"
+                "SELECT DISTINCT k.uid FROM agent_keys k"
+                " WHERE k.status = 'active'"
+                " AND (k.owner_uid IS NULL OR k.owner_uid = '')"
+                " AND (k.expires_at_ms IS NULL OR k.expires_at_ms > ?)"
+                " AND NOT EXISTS ("
+                "   SELECT 1 FROM agent_keys o"
+                "    WHERE o.uid = k.uid AND o.status = 'active' AND o.owner_uid != ''"
+                " )"
+                " ORDER BY k.uid",
+                (now,),
             ).fetchall()
         else:
-            # 列还没补（老库 + 没跑过 ensure_schema）⇒ 所有 active 行都「归属不可得」。
+            # 列还没补（老库 + 没跑过 ensure_schema）⇒ 所有未过期的 active 行都「归属不可得」。
             rows = conn.execute(
-                "SELECT DISTINCT uid FROM agent_keys WHERE status = 'active' ORDER BY uid"
+                "SELECT DISTINCT uid FROM agent_keys"
+                " WHERE status = 'active'"
+                " AND (expires_at_ms IS NULL OR expires_at_ms > ?)"
+                " ORDER BY uid",
+                (now,),
             ).fetchall()
     except sqlite3.Error as exc:  # 脏表不打断就绪探针，如实报错误
         report["error"] = str(exc)
@@ -216,9 +242,9 @@ def _owner_warnings(owner_report: dict[str, Any]) -> list[str]:
     if uids:
         warnings.append(
             "agent_keys_owner_missing: "
-            f"{len(uids)} 个 active 凭据的 owner_uid 为空（验收会 403 owner_unknown）："
+            f"{len(uids)} 个 active uid 的凭据未登记归属（验收会 403 owner_unknown）："
             + ", ".join(uids)
-            + "  ⇒ 用 `key mint/rotate --owner-uid` 补登记"
+            + "  ⇒ 用 `python -m shepherd.flow.credentials mint/rotate --owner-uid` 补登记"
         )
     return warnings
 

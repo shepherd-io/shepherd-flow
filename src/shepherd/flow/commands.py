@@ -5732,7 +5732,8 @@ def _open_acceptance(
             return (
                 _fail(
                     CODE_OWNER_UNKNOWN,
-                    "令牌未登记归属（owner_uid 不可得）：请先用 `key mint --owner-uid` "
+                    "令牌未登记归属（owner_uid 不可得）：请先用 "
+                    "`python -m shepherd.flow.credentials mint/rotate --owner-uid` "
                     "登记交付人与验收人的责任主体",
                 ),
                 "",

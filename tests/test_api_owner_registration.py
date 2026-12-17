@@ -442,6 +442,72 @@ def test_readiness_warns_about_keys_without_owner(world: World) -> None:
     assert any("agent_keys_owner_missing" in item for item in cli_report["warnings"])
 
 
+# ── ⑥b 归属体检语义（#162）：过期空行 / 已登记 uid 的新空行都不报缺 ────────
+
+
+def _owner_check_conn(tmp_path, rows: list[tuple[str, str, int | None]]):
+    """最小 ``agent_keys`` 假库：``rows`` = ``[(uid, owner_uid, expires_at_ms)]``。"""
+    conn = sqlite3.connect(str(tmp_path / "owner-check.db"))
+    conn.executescript(
+        "CREATE TABLE agent_keys (key_hash TEXT PRIMARY KEY, uid TEXT NOT NULL,"
+        " label TEXT NOT NULL DEFAULT '', owner_uid TEXT NOT NULL DEFAULT '',"
+        " aud TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',"
+        " authz_epoch INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL,"
+        " expires_at_ms INTEGER, revoked_at_ms INTEGER);"
+    )
+    for index, (uid, owner, expires) in enumerate(rows):
+        conn.execute(
+            "INSERT INTO agent_keys (key_hash, uid, owner_uid, aud, status,"
+            " created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, 'active', ?, ?)",
+            (f"hash-{index}", uid, owner, AUDIENCE, index, expires),
+        )
+    conn.commit()
+    return conn
+
+
+def test_owner_report_ignores_expired_empty_rows_and_registered_uids(tmp_path) -> None:
+    now = 10_000
+    conn = _owner_check_conn(
+        tmp_path,
+        [
+            ("u-expired-empty", "", now - 1),   # 过期空行：惰性过期的门户短票
+            ("u-registered", "u-registered", None),  # 已登记的非空 owner 行
+            ("u-registered", "", None),         # 后来新铸的空行：不毒化判定
+            ("u-bare", "", None),               # 真缺口
+            ("u-forever", "", None),            # 不过期的空行：真缺口
+        ],
+    )
+    try:
+        report = api_db.agent_key_owner_report(conn, now_ms=now)
+        assert report["missing_owner_uids"] == ["u-bare", "u-forever"]
+        warnings = api_db._owner_warnings(report)
+        joined = " ".join(warnings)
+        assert "2 个 active uid" in joined
+        assert "python -m shepherd.flow.credentials mint/rotate --owner-uid" in joined
+        assert "u-expired-empty" not in joined
+        assert "u-registered" not in joined
+    finally:
+        conn.close()
+
+
+def test_owner_report_all_clear_after_portal_style_rows(tmp_path) -> None:
+    now = 10_000
+    conn = _owner_check_conn(
+        tmp_path,
+        [
+            ("u-human", "", None),          # 历史空行（无过期）——已登记 uid 不报缺
+            ("u-human", "u-human", now + 60_000),  # 门户换票写入的自身归属
+            ("u-old", "", now - 1),         # 过期的空行
+        ],
+    )
+    try:
+        report = api_db.agent_key_owner_report(conn, now_ms=now)
+        assert report["missing_owner_uids"] == []
+        assert api_db._owner_warnings(report) == []
+    finally:
+        conn.close()
+
+
 # ── ⑦ CLI rotate / revoke：轮换 = 铸新 + 吊销旧（归属继承）────────────────
 
 

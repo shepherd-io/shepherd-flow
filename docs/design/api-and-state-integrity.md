@@ -234,8 +234,13 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 `agent_keys.owner_uid`（迁移 030）。铸令牌时 `mint --owner-uid` 登记；认证链
 （`api/auth.py::_row_to_facts` → `subjects.Credential.owner_uid` → `resolve_owner`）把它
 带到判定处。老令牌没登记归属 ⇒ 空串 ⇒ `owner_unknown`（fail closed），
-**不允许**退化成 uid 级比较；补登记用 `key rotate --key <旧> --owner-uid <主体>`。
-`python -m shepherd.api --check` 会把 owner 为空的 active 凭据列成 WARN（只列 uid）。
+**不允许**退化成 uid 级比较；补登记用
+`python -m shepherd.flow.credentials rotate --key <旧> --owner-uid <主体>`。
+**门户换票**（`POST /v1/auth/exchange` → `credentials.mint_for_portal`）例外：
+人类凭据显式写归属 —— 已登记非空归属则沿用（不覆盖组织代管），未登记则自承担
+（`owner_uid = uid`），否则新装实例（唯一人类凭据来自门户）开箱即 `owner_unknown`。
+`python -m shepherd.api --check` 会把 owner 为空的 active 凭据列成 WARN（只列 uid；
+体检只算**未过期**的行，且同 uid 存在非空 owner 行即不报缺）。
 
 副作用要说清：`team` 模式下，一个人加一个智能体的团队无法满足独立完成确认。同一 owner 下的结论只能标 `self_review`，不推进状态，只能作预检。`solo` 模式不需要独立完成确认人，由人类 Issue owner 确认；智能体不能代确认。
 

@@ -87,6 +87,37 @@ def test_portal_mint_is_short_lived_and_clamped(tmp_path, monkeypatch):
     assert ttl == credentials.PORTAL_MAX_TTL_SECONDS
     token2, ttl2 = credentials.mint_for_portal("U-HUMAN", ttl_seconds=5)
     assert ttl2 == 60 and token2 != token
+    # #162：门户换票的人类凭据自带归属（未登记 ⇒ 自承担），否则验收一律 owner_unknown
+    conn = sqlite3.connect(db)
+    try:
+        assert credentials.owner_uid_for(conn, "U-HUMAN") == "U-HUMAN"
+    finally:
+        conn.close()
+
+
+def test_portal_mint_keeps_existing_registered_owner(tmp_path, monkeypatch):
+    """#162 选项 B：已登记非空归属（如组织代管）不被门户登录悄悄覆盖。"""
+    db = _flow_db(tmp_path / "flow.db")
+    conn = sqlite3.connect(db)
+    try:
+        credentials.ensure_schema(conn)
+        credentials.mint_key(
+            conn,
+            "U-HUMAN",
+            aud=credentials.AUDIENCE_KERNEL_API,
+            label="ops-registered",
+            owner_uid="ORG-X",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setattr(credentials, "connect_for_write", lambda path=None: sqlite3.connect(db))
+    credentials.mint_for_portal("U-HUMAN", ttl_seconds=120)
+    conn = sqlite3.connect(db)
+    try:
+        assert credentials.owner_uid_for(conn, "U-HUMAN") == "ORG-X"
+    finally:
+        conn.close()
 
 
 def test_readiness_distinguishes_io_error_from_missing_schema():
