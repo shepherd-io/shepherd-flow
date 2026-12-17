@@ -1,0 +1,130 @@
+# 子智能体分支与可恢复运行
+
+> 面向读者：维护 API / Flow 运行时的贡献者 · 前置阅读：[api-and-state-integrity.md](api-and-state-integrity.md)、[lifecycle-and-execution-flow.md](lifecycle-and-execution-flow.md)、[takeover.md](takeover.md)
+
+智能体的子运行（subagent）与可恢复的长跑需要一套独立于「Task → run」短生命周期的持久层：以**分支**（branch）为隔离单位记录基线 / 头部提交与验收状态，以**运行**（run）为执行单位记录尝试（attempt）、检查点（checkpoint）、副作用（effect）与事件流（event），并把交付物写进已有的交付 / 验收表（泛化而非另起一套）。
+
+本文描述 **0.3.0 · S0 切片**已落地的部分：增量 schema、repository 层与只读 HTTP 视图。生命周期引擎（claim / lease / resume、状态机推进）与创建 / 验收 / 合并 / 丢弃写路径属后续切片，本切片只提供它们依赖的持久化与只读基础。
+
+---
+
+## 1. 为什么需要分支与可恢复运行
+
+现有 ``runs`` 表绑定 Task 的一次领取（``claim_id`` + ``fence``），生命随 Task 交付结束；语义是「一个 Task 的一次尝试」。子智能体运行需要三件它没有的东西：
+
+- **可恢复**：运行在租约过期 / 进程退出后可被重新领取，从**已验证**的检查点继续；attempt 是追加的历史，不是覆盖写；
+- **可审计**：事件流、副作用对账状态（已发生 / 未发生 / 不确定）、检查点摘要都能事后还原；
+- **分支隔离**：一次运行的工作基于确定的基线（commit / 快照 / 检查点 / 上下文摘要 / 配置预设代次），头部提交与验收结果独立记录，合回走 rebase + 复验，不直接推主干。
+
+三者都不改变既有 Task 交付语义：``delivery_manifests`` / ``acceptance_tasks`` 泛化后照旧承接 Task 交付（``source_kind = 'task_delivery'``），子运行交付并排落在同一张表（``source_kind = 'agent_run'``），共享同一套验收与幂等规则。
+
+---
+
+## 2. 数据模型
+
+七张新表 + 两张泛化表。表名、列名与约束的权威定义见 `src/shepherd/migrations/044_agent_branches.sql`，运行时 DDL 同列同约束地写在 `src/shepherd/flow/db.py::_ensure_agent_branch_schema()`。
+
+### 2.1 标识与枚举约定
+
+- **ID 一律前缀 + ULID**，前缀即种类：分支 `ab_`、运行 `ar_`、尝试 `ara_`、检查点 `acp_`、副作用 `aef_`、事件 `aev_`、合并 `abm_`；交付沿用 `dlv_`、验收沿用 `acc_`（或调用方传入的既有格式）。ULID 字典序等于时间序，可直接做二级排序键。
+- **时间一律毫秒**（`*_at_ms`）；持久层不读时钟默认值以外的环境信息，测试可注入 `now_ms`。
+- **分支状态**：`open` / `submitted` / `changes_requested` / `accepted` / `conflicted` / `merged` / `discarded`。
+- **运行状态**：`queued` / `running` / `waiting` / `interrupted` / `succeeded` / `failed` / `cancelled`；`waiting` 必须带合法 `waiting_reason`。
+- **尝试状态**：`active` / `succeeded` / `failed` / `interrupted` / `stale` / `cancelled`；触发来源 `start` / `resume` / `reclaim`。
+- **检查点状态**：`prepared` → `verified`；只有 `verified` 才可作为恢复依据（`invalid` 仅供审计）。
+- **副作用状态**：`intent` → `confirmed` / `not_applied` / `unknown`；`unknown` 由 `has_unknown_effect()` 暴露，恢复前必须先对账。
+
+### 2.2 表职责
+
+- **`agent_branches`** —— 分支：基线四元组（`base_commit` / `base_snapshot_commit` / `base_checkpoint_id` / `base_context_digest`）、配置预设（`base_preset_id` + `preset_generation`）、`file_scope_json`、`workspace_ref`、`coordination_mode`（`solo` / `team`）、`state`、`current_run_id`、`head_commit`、验收与合并快照（`acceptance_state` / `accepted_head_commit` / `accepted_patch_digest` / `merged_head_commit` / `merge_target_ref`）、`version`（CAS）。
+- **`agent_runs`** —— 运行：`kind`（`cron` / `subagent` / `manual`）、`trigger_kind`（`scheduled` / `manual` / `subagent` / `retry` / `resume`）、`mode`（`live` / `dry_run`）、树形关系（`parent_run_id` / `root_run_id` / `depth` / `spawn_key`）、归属（`owner_uid` / `owner_profile`）、路由快照（`route_id` / `route_kind` / `route_snapshot_json` / `overrides_json`）、上下文来源（`context_mode` / `context_manifest_json`）、`status`、`version`、`budget_json` / `used_json`、`acceptance_state`、`escalation_state`、`branch_id`、`role`（`executor` / `reviewer`）、`review_of_branch_id`。
+  - 同父同 `spawn_key` 只允许一条：部分唯一索引 `idx_ar_spawn_key`（父/键为空或空串不参与）。
+- **`agent_attempts`** —— 尝试历史：`(run_id, attempt_no)` 唯一且只增不改；**每个 run 同时至多一条 `active`**（部分唯一索引 `idx_aa_active`）；记录 `worker_id`、`lease_expires_at_ms`、`heartbeat_at_ms`、`resume_from_checkpoint_id`、`resume_request_id`、错误码与摘要。
+- **`agent_checkpoints`** —— 检查点：`(run_id, seq)` 唯一；`(run_id, idempotency_key)` 在非空键上唯一（重放幂等）；`state_json` 为正文，`state_ref` / `state_digest` 供审计与外部存储引用；`verified_by_uid` / `verified_at_ms` 记录验证。
+- **`agent_effects`** —— 副作用登记：`(run_id, effect_key)` 唯一（intent 幂等）；`kind` / `target_ref` / `idempotency_key` / `evidence_ref` / `reconciled_by_uid` / `reconciled_at_ms`。
+- **`agent_events`** —— 事件流：`(run_id, seq)` 唯一；**append-only**，由 `trg_agent_events_no_update` / `trg_agent_events_no_delete` 触发器拒绝 UPDATE / DELETE（触发器的 `WHEN` 容许级联删除通路：`agent_runs` 删除时子行一起走）。
+- **`agent_branch_merges`** —— 合回记录：策略只允许 `rebase`；状态 `applied` / `conflict` / `failed` / `revalidation_required`；记录目标移动前后提交（`target_old_commit` / `target_new_commit`）、`pre_rebase_head` / `rebased_head`、`conflict_files_json`、`post_rebase_verify_ref`、所依据的 `acceptance_id`、`actor_uid`、`request_id`。
+
+### 2.3 两张泛化表
+
+- **`delivery_manifests`**：
+  - 新增 `source_kind`（`task_delivery` / `agent_run`，**默认 `task_delivery`**）与 8 个来源 / 代码列：`agent_run_id`、`branch_id`、`base_commit`、`snapshot_commit`、`head_commit`、`patch_digest`、`env_fingerprint_json`、`context_delta_ref`；
+  - `task_id` 改为**可空**（子运行交付不挂 Task）；原 `FOREIGN KEY (task_id) → flow_tasks(id)` 保留，空值不触发外键；
+  - 新增 `agent_run_id → agent_runs(run_id)` 外键；
+  - 唯一性分两条部分唯一索引：Task 交付仍是 `(task_id, manifest_digest)`（`state != 'superseded'`，语义逐字不变）；子运行交付是 `(agent_run_id, manifest_digest)`（`agent_run_id` 非空且 `state != 'superseded'`）—— 同一份 manifest 重复提交幂等读回原行，不撞索引；
+  - `run_id` / `claim_id` 的 `NOT NULL` 改为 `DEFAULT ''` / `DEFAULT 0`，子运行交付不伪造领取信息。
+- **`acceptance_tasks`**：
+  - 新增 `assignee_kind`（`''` / `human` / `agent`，默认 `''`）、`assignee_ref`、`grant_json`；`assignee_uid` 默认 `''`（智能体受理时可为空）；
+  - `state` 的 CHECK 补齐 `'superseded'`（与 029 迁移口径对齐），并新增索引 `idx_at_assignee_ref(assignee_kind, assignee_ref, state)`。
+
+### 2.4 为什么整表重建而不是 ALTER
+
+两处改动不是加列能完成的：`delivery_manifests` 要**去掉** `task_id` / `run_id` / `claim_id` / `fence` 的 `NOT NULL` 并新增外键；`acceptance_tasks` 要改 `state` 的表级 CHECK（SQLite 不支持 `ALTER TABLE ... DROP CHECK`）。因此 044 采用「卸触发器 → 建新表 → 按列交集搬数据 → DROP 旧表 → RENAME → 重装触发器与索引」的整表重建：
+
+- 旧行按列名交集搬迁，新列取 DDL 默认值（`source_kind` 回填 `task_delivery`、`assignee_kind` 回填 `''`），**不猜测语义**；
+- 重装 `trg_task_no_delete_with_delivery`（有未 supersede 交付的 Task 禁物理删除）——SQLite 不允许 DROP 被触发器体引用的表，必须先卸后装；
+- 依赖新列的索引（`idx_dm_agent_run_digest` / `idx_dm_agent_run` / `idx_at_assignee_ref`）放在重建**之后**创建：旧库上先建会因列不存在把整个 `ensure_schema` 打挂。
+
+---
+
+## 3. DDL 双写与老库自愈
+
+生产 `flow.db` 不跑 `MigrationRunner`：表结构由 `ensure_schema()` 幂等落地。因此同一套 DDL **写两处且必须逐列一致**：
+
+- `src/shepherd/migrations/044_agent_branches.sql` —— 版本化迁移（文件头声明 `-- requires-table: flow_tasks, delivery_manifests, acceptance_tasks`，库上缺表则整文件跳过）；
+- `src/shepherd/flow/db.py` —— 必需表清单、`_GENERALIZED_SCHEMA_COLUMNS`（泛化列的运行时 parity 清单）与 `_ensure_agent_branch_schema()`。
+
+`_ensure_agent_branch_schema()` 的自愈路径：
+
+1. 快路径：两张泛化表列齐全、七张新表存在、关键索引齐全 ⇒ 直接返回（健康库零成本）；
+2. 慢路径：`PRAGMA foreign_keys=OFF` → `BEGIN IMMEDIATE` 拿写锁 → **拿锁后重查**是否需要重建（双检，防并发两个进程同时重建）→ 重建两表并搬数据 → 补建新表与缺失索引 → 提交并恢复 `foreign_keys`。
+
+守卫测试：`tests/test_flow_runtime_schema.py`（运行时 schema 清单）、`tests/test_migration_column_parity_guard.py`（迁移与运行时列 parity）、`tests/test_legacy_db_shape_migration.py`（旧库形态迁移）。
+
+---
+
+## 4. Repository 层
+
+`src/shepherd/flow/agent_branch_store.py` 只做**持久化**：不判业务状态机，不读时钟以外环境，不加隐式事务（写函数默认 `commit=True` 自提交，可显式关掉并入调用方事务）。
+
+- **CAS 写**：`update_branch()` / `update_run()` 必须给 `expected_version`，成功后 `version + 1`；版本不符抛 `VersionConflict`，不静默覆盖。可写列白名单 + 枚举校验在写前做完（`StoreError`）。
+- **尝试**：`create_attempt()` 自动分配 `attempt_no`，`update_attempt()` 以 `expected_status` 做 CAS；同 run 第二个 `active` 由部分唯一索引拒绝（`IntegrityError`）。
+- **检查点**：`create_checkpoint()` 自动分配 `seq`；`mark_checkpoint_verified()` 幂等设置 `verified_at_ms` / `verified_by_uid`。
+- **副作用**：`record_effect_intent()` 按 `(run_id, effect_key)` 幂等（第二个返回值表示命中去重）；`resolve_effect()` 只接受 `confirmed` / `not_applied` / `unknown`；`has_unknown_effect()` 是恢复前置闸门。
+- **事件**：`append_event()` 自动分配 `seq`（同 run 递增）；表上触发器挡 UPDATE / DELETE。
+- **交付 / 验收读取**：`submit_handoff()` 写 `delivery_manifests`（`source_kind='agent_run'`，`task_id` 为空），唯一性按 `(agent_run_id, manifest_digest)`，命中即幂等返回；`list_handoffs()` / `get_handoff()` 只读 `agent_run` 行，不干扰旧 Task 交付。`list_acceptances()` 透传 `assignee_kind` / `assignee_ref` / `grant_json`。
+- **合并记录**：`record_merge()` 只落 `rebase` 策略行（`applied` / `conflict` / `failed` / `revalidation_required`），记录冲突文件与目标移动前后提交。
+- **可见性 SQL 片段**：`branch_visibility_clause()` 返回「`created_by_uid = ?` 或该分支存在 `owner_uid = ?` / `created_by_uid = ?` 的 run」的片段与参数占位，repository 与 HTTP 读路径共用同一判据。
+- **旧库礼貌**：读函数在缺表 / 缺列时返回空列表或 `None`；写函数先 `_require_table()`，缺表抛 `StoreError`（显式失败，不静默丢数据）。
+
+---
+
+## 5. 只读 HTTP 视图
+
+契约见 `docs/contracts/api-v1.yaml`（`/v1/agent-branches` 三条路径 + `AgentBranch` / `AgentRun` / `AgentBranchPage` 等 schema），路由注册在 `src/shepherd/api/app.py`（`RouteSpec`），读实现在 `src/shepherd/api/reads.py`（`list_agent_branches` / `get_agent_branch` / `get_agent_branch_audit`）。
+
+- **列表** `GET /v1/agent-branches` —— 当前主体可见的分支，**新 → 旧**（排序键 `(created_at_ms, branch_id)` 降序）；过滤 `state` / `project_id`；keyset 游标 `cursor` + `limit`（上限收敛）；响应 `{items, next_cursor}`。
+  - 降序游标**不能缺省用 0 当哨兵**（会滤掉全部正时间戳）：无游标时不加比较条件，有游标时按 `(created_at_ms < ? OR (created_at_ms = ? AND branch_id < ?))` 续页。
+- **详情** `GET /v1/agent-branches/{branchId}` —— `{branch, runs, current_run}`；`runs` 升序（首条是建支那条 run）；`current_run_id` 悬空时 `current_run` 为 `null`。
+- **审计** `GET /v1/agent-branches/{branchId}/audit` —— `{branch, runs, merges, acceptances, budget_usage}`；每条 run 带 `attempts` / `checkpoints` / `effects` / `events` / `handoffs`；**checkpoint 去掉 `state` 正文**（只留 digest 与 `state_ref`）。
+  - `/audit` 路由排在 `{branchId}` 之前（多段路径先匹配）。
+- **owner 隔离**：可见 ⇔ 分支创建者是当前主体，或分支上挂着当前主体 `owner_uid` / `created_by_uid` 的 run。**不可见与不存在走同一条路径**：同码 404 `agent_branch_not_found`（响应体除 `request_id` 外逐字一致，不泄露存在性）。
+- **参数校验**：三条路径不认识的查询参数一律 400；`state` 不在枚举 ⇒ 400（`param=state`）；篡改游标 ⇒ 400 `invalid_cursor`。
+- **老库降级**：缺 `agent_*` 表时列表 200 `{"items": [], "next_cursor": null}`，详情 / 审计 404，绝不 500。
+
+本切片**不提供**创建 / 提交 / 验收 / 合并 / 丢弃写路径与任何生命周期操作（claim / heartbeat / resume / cancel）：这些属后续切片，届时在同一契约文件与路由表上增量追加。
+
+---
+
+## 6. 验证方式
+
+每条判据都有对应测试（真 schema + 真凭据 + 真 app，不手抄 DDL）：
+
+- `tests/test_migration_044_agent_branches.py` —— 旧库上应用 044、旧 Task 交付 / 验收行与唯一性语义不变、重复执行幂等、缺依赖表整文件跳过、`ensure_schema()` 自愈旧形态库。
+- `tests/test_agent_branch_store.py` —— ID 前缀与时间序、分支 / 运行 CAS、attempt 单 active 与追加历史、checkpoint `prepared → verified`、effect 幂等与 `unknown` 可见性、events append-only 与 `seq`、handoff 进泛化表并去重、验收列透传、merge 只 `rebase`、owner 隔离、旧库读空写失败。
+- `tests/test_api_agent_branches.py` —— owner 隔离、不可见 ≡ 同信封 404、老库 200 空 / 404、过滤与参数校验、降序 keyset 无重无漏、详情 `current_run` 悬空兜底、审计全链路还原（且 checkpoint 不吐正文）。
+- `tests/test_flow_runtime_schema.py`、`tests/test_migration_column_parity_guard.py` —— 运行时 schema 清单与迁移 / 运行时列 parity。
+- `tests/test_api_contract_conformance.py` —— 路由表与 `docs/contracts/api-v1.yaml` 集合差为零。
+- `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。
+
+运行示例：`python -m pytest tests/test_migration_044_agent_branches.py tests/test_agent_branch_store.py tests/test_api_agent_branches.py -q`。

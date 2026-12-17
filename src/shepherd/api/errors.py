@@ -283,6 +283,9 @@ CODE_IDENTITY_UNKNOWN = "identity_unknown"
 CODE_IDENTITY_AMBIGUOUS = "identity_ambiguous"
 CODE_IDENTITY_RESOLUTION_FAILED = "identity_resolution_failed"
 
+# 044 · 子智能体分支（0.3.0 S0 只读 API）：分支不存在**或不可见**同一个码（不泄露存在性）。
+CODE_AGENT_BRANCH_NOT_FOUND = "agent_branch_not_found"
+
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
 OWNERSHIP_CODES: frozenset[str] = frozenset(
@@ -330,6 +333,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_NOT_TASK_ASSIGNEE,
         CODE_DELIVERY_NOT_FOUND,
         CODE_ACCEPTANCE_NOT_FOUND,
+        CODE_AGENT_BRANCH_NOT_FOUND,
         CODE_SELF_ACCEPTANCE_DENIED,
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,

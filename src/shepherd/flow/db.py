@@ -378,6 +378,14 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     # 缺了它「必需列全部就位」判据会在全新库上永远差一列（假红），而不列就会让
     # 老库（表在、列缺）的缺口看不见（假绿）。
     "approval_requests",
+    # 044 · 子智能体分支与可恢复运行（docs/design/agent-branches.md）
+    "agent_branches",
+    "agent_runs",
+    "agent_branch_merges",
+    "agent_attempts",
+    "agent_checkpoints",
+    "agent_effects",
+    "agent_events",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -480,10 +488,28 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("issues", "verification_evidence", "TEXT NOT NULL DEFAULT ''"),
 )
 
-#: 本版本**运行时必需**的列（由 :data:`_RUNTIME_COLUMN_DDL` 派生，不另写一份）。
+#: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
+#: 这两张表由 ``_ensure_agent_branch_schema()`` 整表重建带出（改表级 CHECK / 可空性
+#: 只能重建）。这里只把它们登记进「必需列」清单，供 doctor / ``--check`` 盘缺口。
+_GENERALIZED_SCHEMA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("delivery_manifests", "source_kind"),
+    ("delivery_manifests", "agent_run_id"),
+    ("delivery_manifests", "branch_id"),
+    ("delivery_manifests", "base_commit"),
+    ("delivery_manifests", "snapshot_commit"),
+    ("delivery_manifests", "head_commit"),
+    ("delivery_manifests", "patch_digest"),
+    ("delivery_manifests", "env_fingerprint_json"),
+    ("delivery_manifests", "context_delta_ref"),
+    ("acceptance_tasks", "assignee_kind"),
+    ("acceptance_tasks", "assignee_ref"),
+    ("acceptance_tasks", "grant_json"),
+)
+
+#: 本版本**运行时必需**的列（由 :data:`_RUNTIME_COLUMN_DDL` 派生 + 044 泛化列）。
 RUNTIME_REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = tuple(
     (table, column) for table, column, _ in _RUNTIME_COLUMN_DDL
-)
+) + _GENERALIZED_SCHEMA_COLUMNS
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -1208,6 +1234,9 @@ def ensure_schema(path: str | None = None) -> None:
     _ensure_approval_schema(conn)
     if any(_missing_runtime_schema(conn).values()):
         _ensure_state_integrity_schema(conn)
+    # 044：新表/索引在上一段已落地；这里只在**旧形态**的 delivery_manifests /
+    # acceptance_tasks 上做整表重建（健康库零写、只读 sqlite_master/PRAGMA）。
+    _ensure_agent_branch_schema(conn)
     # 036：把「无主次」的老绑定行分类（primary/issue/active/legacy）。
     # 只在真有未分类行时才写；有歧义的 Issue **不自动选一条**（留作未分类并告警）。
     _migrate_flow_binding_roles(conn)
@@ -1833,6 +1862,231 @@ def _ensure_acceptance_state_superseded(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA foreign_keys=ON")
 
 
+_AGENT_BRANCH_DELIVERY_REBUILD_COLUMNS: tuple[str, ...] = (
+    "delivery_id", "task_id", "run_id", "claim_id", "fence", "artifacts_json",
+    "env_json", "commands_json", "manifest_digest", "evidence_level",
+    "submitted_by_uid", "submitted_at_ms", "state",
+    "source_kind", "agent_run_id", "branch_id", "base_commit", "snapshot_commit",
+    "head_commit", "patch_digest", "env_fingerprint_json", "context_delta_ref",
+)
+
+_AGENT_BRANCH_ACCEPTANCE_REBUILD_COLUMNS: tuple[str, ...] = (
+    "acceptance_id", "delivery_id", "criteria_version", "assignee_uid", "state",
+    "verdict", "self_review", "evidence_json", "created_at_ms", "decided_at_ms",
+    "assignee_kind", "assignee_ref", "grant_json",
+)
+
+_DELIVERY_MANIFESTS_CREATE_SQL: str = """
+    CREATE TABLE delivery_manifests__new (
+      delivery_id      TEXT PRIMARY KEY,
+      source_kind      TEXT NOT NULL DEFAULT 'task_delivery'
+                       CHECK (source_kind IN ('task_delivery','agent_run')),
+      task_id          TEXT,
+      run_id           TEXT NOT NULL DEFAULT '',
+      claim_id         TEXT NOT NULL DEFAULT '',
+      fence            INTEGER NOT NULL DEFAULT 0,
+      artifacts_json   TEXT NOT NULL,
+      env_json         TEXT NOT NULL DEFAULT '{}',
+      commands_json    TEXT NOT NULL DEFAULT '[]',
+      manifest_digest  TEXT NOT NULL,
+      evidence_level   TEXT NOT NULL DEFAULT 'verified'
+                       CHECK (evidence_level IN ('verified','declared')),
+      submitted_by_uid TEXT NOT NULL,
+      submitted_at_ms  INTEGER NOT NULL,
+      state            TEXT NOT NULL DEFAULT 'submitted'
+                       CHECK (state IN ('submitted','accepted','rejected','undecidable','superseded')),
+      agent_run_id     TEXT,
+      branch_id        TEXT,
+      base_commit      TEXT NOT NULL DEFAULT '',
+      snapshot_commit  TEXT NOT NULL DEFAULT '',
+      head_commit      TEXT NOT NULL DEFAULT '',
+      patch_digest     TEXT NOT NULL DEFAULT '',
+      env_fingerprint_json TEXT NOT NULL DEFAULT '{}',
+      context_delta_ref    TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE,
+      FOREIGN KEY (agent_run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
+    )
+"""
+
+#: 044 泛化键的索引（表形态到位之后才能建；旧形态上 CREATE INDEX 会 no such column）。
+_AGENT_BRANCH_GENERALIZED_INDEXES: tuple[tuple[str, str], ...] = (
+    (
+        "idx_dm_digest",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_digest"
+        " ON delivery_manifests(task_id, manifest_digest)"
+        " WHERE state NOT IN ('superseded')",
+    ),
+    (
+        "idx_dm_agent_run_digest",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_agent_run_digest"
+        " ON delivery_manifests(agent_run_id, manifest_digest)"
+        " WHERE agent_run_id IS NOT NULL AND agent_run_id != ''"
+        " AND state NOT IN ('superseded')",
+    ),
+    (
+        "idx_dm_task",
+        "CREATE INDEX IF NOT EXISTS idx_dm_task"
+        " ON delivery_manifests(task_id, submitted_at_ms)",
+    ),
+    (
+        "idx_dm_agent_run",
+        "CREATE INDEX IF NOT EXISTS idx_dm_agent_run"
+        " ON delivery_manifests(agent_run_id, submitted_at_ms)",
+    ),
+    (
+        "idx_at_open",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_at_open"
+        " ON acceptance_tasks(delivery_id) WHERE state IN ('open','in_review')",
+    ),
+    (
+        "idx_at_assignee",
+        "CREATE INDEX IF NOT EXISTS idx_at_assignee ON acceptance_tasks(assignee_uid, state)",
+    ),
+    (
+        "idx_at_assignee_ref",
+        "CREATE INDEX IF NOT EXISTS idx_at_assignee_ref"
+        " ON acceptance_tasks(assignee_kind, assignee_ref, state)",
+    ),
+)
+
+_ACCEPTANCE_TASKS_CREATE_SQL: str = """
+    CREATE TABLE acceptance_tasks__new (
+      acceptance_id    TEXT PRIMARY KEY,
+      delivery_id      TEXT NOT NULL,
+      criteria_version TEXT NOT NULL,
+      assignee_uid     TEXT NOT NULL DEFAULT '',
+      assignee_kind    TEXT NOT NULL DEFAULT ''
+                       CHECK (assignee_kind IN ('','human','agent')),
+      assignee_ref     TEXT NOT NULL DEFAULT '',
+      grant_json       TEXT NOT NULL DEFAULT '{}',
+      state            TEXT NOT NULL DEFAULT 'open'
+                       CHECK (state IN ('open','in_review','done','cancelled','superseded')),
+      verdict          TEXT CHECK (verdict IN ('pass','reject','undecidable')),
+      self_review      INTEGER NOT NULL DEFAULT 0,
+      evidence_json    TEXT NOT NULL DEFAULT '{}',
+      created_at_ms    INTEGER NOT NULL,
+      decided_at_ms    INTEGER,
+      FOREIGN KEY (delivery_id) REFERENCES delivery_manifests(delivery_id) ON DELETE CASCADE
+    )
+"""
+
+
+def _agent_branch_rebuild_needed(conn: sqlite3.Connection) -> list[str]:
+    """返回需要按 044 形态整表重建的表名（空列表 = 健康库，只读两条查询）。"""
+    needed: list[str] = []
+    dm = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'delivery_manifests'"
+    ).fetchone()
+    if dm is not None:
+        cols = {row["name"]: row for row in conn.execute("PRAGMA table_info(delivery_manifests)")}
+        if "source_kind" not in cols or int(cols["task_id"]["notnull"]) == 1:
+            needed.append("delivery_manifests")
+    at = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'acceptance_tasks'"
+    ).fetchone()
+    if at is not None:
+        cols_at = {row["name"] for row in conn.execute("PRAGMA table_info(acceptance_tasks)")}
+        if "assignee_kind" not in cols_at or "'superseded'" not in str(at[0] or ""):
+            needed.append("acceptance_tasks")
+    return needed
+
+
+def _ensure_agent_branch_schema(conn: sqlite3.Connection) -> None:
+    """幂等迁移 · 044：子智能体分支 / 可恢复运行表 + 交付与验收两表泛化。
+
+    **新表**（agent_branches / agent_runs / agent_branch_merges / agent_attempts /
+    agent_checkpoints / agent_effects / agent_events）由
+    :func:`_ensure_state_integrity_schema` 的 ``CREATE TABLE IF NOT EXISTS`` 落地，
+    这里只负责**整表重建** ``delivery_manifests`` 与 ``acceptance_tasks``：
+
+    - ``delivery_manifests.task_id`` 从 ``NOT NULL`` 改为可空（agent run handoff 没有
+      task）+ 新增 ``source_kind`` / ``agent_run_id`` / 分支提交字段；
+    - ``acceptance_tasks`` 新增 ``assignee_kind`` / ``assignee_ref`` / ``grant_json``
+      （并顺带补齐 029 的 ``'superseded'``）。
+    SQLite 改不了列可空性与表级 CHECK ⇒ 只能「建新表 → 按列名搬 → 删旧表 → 改名 →
+    重建索引/触发器」。``migrations/044_agent_branches.sql`` 是同一件事的可审阅副本
+    —— **改一处要改两处**。
+
+    ``ensure_schema()`` 被每次读写调用 ⇒ 健康库上只多两次 ``sqlite_master`` /
+    ``PRAGMA`` 查询，不拿写锁；重建只在「真的还是旧形态」时发生一次。
+    """
+    def _missing_indexes() -> list[str]:
+        present = {
+            str(row[0] or "")
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        return [name for name, _ in _AGENT_BRANCH_GENERALIZED_INDEXES if name not in present]
+
+    if not _agent_branch_rebuild_needed(conn) and not _missing_indexes():
+        return
+
+    # 先把前面几步已补的 DDL 落地，再显式拿写锁；拿到锁后**重查一次**，
+    # 避免两个进程同时自愈时后者按过期快照再重建一遍（重建本身也无损，但没必要）。
+    conn.commit()
+    # 重建期间关掉 FK 校验（SQLite 官方建议）：这里**只搬不改**，不该因为存量孤儿行
+    # 让自愈失败。PRAGMA 在事务内是空操作 ⇒ 必须在 BEGIN 之前发。
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        needed = _agent_branch_rebuild_needed(conn)
+        if "delivery_manifests" in needed:
+            conn.execute("DROP TABLE IF EXISTS delivery_manifests__new")
+            conn.execute(_DELIVERY_MANIFESTS_CREATE_SQL)
+            old_cols = {row["name"] for row in conn.execute("PRAGMA table_info(delivery_manifests)")}
+            common = [c for c in _AGENT_BRANCH_DELIVERY_REBUILD_COLUMNS if c in old_cols]
+            names = ", ".join(common)
+            conn.execute(
+                f"INSERT INTO delivery_manifests__new ({names}) SELECT {names} FROM delivery_manifests"
+            )
+            # SQLite 不允许 DROP 被别的表触发器体引用着的表（flow_tasks 上的
+            # trg_task_no_delete_with_delivery 会读 delivery_manifests）⇒ 先卸下再装回。
+            conn.execute("DROP TRIGGER IF EXISTS trg_task_no_delete_with_delivery")
+            conn.execute("DROP TABLE delivery_manifests")  # 连带丢掉旧索引
+            conn.execute("ALTER TABLE delivery_manifests__new RENAME TO delivery_manifests")
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_task_no_delete_with_delivery
+                BEFORE DELETE ON flow_tasks
+                WHEN EXISTS (
+                  SELECT 1 FROM delivery_manifests d
+                   WHERE d.task_id = OLD.id AND d.state != 'superseded'
+                )
+                BEGIN
+                  SELECT RAISE(ABORT, 'task_has_delivery: archive instead of delete');
+                END
+                """
+            )
+        if "acceptance_tasks" in needed:
+            conn.execute("DROP TABLE IF EXISTS acceptance_tasks__new")
+            conn.execute(_ACCEPTANCE_TASKS_CREATE_SQL)
+            old_cols = {row["name"] for row in conn.execute("PRAGMA table_info(acceptance_tasks)")}
+            common = [c for c in _AGENT_BRANCH_ACCEPTANCE_REBUILD_COLUMNS if c in old_cols]
+            names = ", ".join(common)
+            conn.execute(
+                f"INSERT INTO acceptance_tasks__new ({names}) SELECT {names} FROM acceptance_tasks"
+            )
+            conn.execute("DROP TABLE acceptance_tasks")  # 连带丢掉旧索引与触发器（下面重建）
+            conn.execute("ALTER TABLE acceptance_tasks__new RENAME TO acceptance_tasks")
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_verdict_immutable
+                BEFORE UPDATE OF verdict ON acceptance_tasks
+                WHEN OLD.verdict IS NOT NULL AND NEW.verdict IS NOT NULL AND NEW.verdict != OLD.verdict
+                BEGIN SELECT RAISE(ABORT, 'verdict is immutable; create a new acceptance attempt'); END
+                """
+            )
+        # 泛化键索引统一补齐：重建后两表已是新形态；新形态缺索引（只补过表没补索引）
+        # 也在这里补。IF NOT EXISTS 幂等。
+        for _, ddl in _AGENT_BRANCH_GENERALIZED_INDEXES:
+            conn.execute(ddl)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
 def _ensure_approval_schema(conn: sqlite3.Connection) -> None:
     """审批表 + 043 增量列 · Let the approval engine land its own schema.
 
@@ -2064,13 +2318,240 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         CREATE UNIQUE INDEX IF NOT EXISTS idx_pc_run_sha ON pushed_commits(run_id, commit_sha);
         CREATE INDEX IF NOT EXISTS idx_pc_task ON pushed_commits(task_id, accepted_at_ms);
 
-        -- 六、交付与独立验收
+        -- 五、交付与独立验收（044 泛化：task 交付 + agent run handoff 共用本表）
+
+        -- ═════ 044_agent_branches.sql · 新表（分支 / run / 尝试 / 检查点 / 副作用 / 事件）═════
+        -- 🔴 与 migrations/044_agent_branches.sql 逐列一致（改一处要改两处）。
+        CREATE TABLE IF NOT EXISTS agent_branches (
+          branch_id              TEXT PRIMARY KEY,
+          name                   TEXT NOT NULL DEFAULT '',
+          project_id             TEXT,
+          base_branch_id         TEXT,
+          base_commit            TEXT NOT NULL DEFAULT '',
+          base_snapshot_commit   TEXT NOT NULL DEFAULT '',
+          base_checkpoint_id     TEXT,
+          base_context_digest    TEXT NOT NULL DEFAULT '',
+          base_preset_id         TEXT NOT NULL DEFAULT '',
+          preset_generation      INTEGER NOT NULL DEFAULT 0,
+          profile_id             TEXT,
+          file_scope_json        TEXT NOT NULL DEFAULT '[]',
+          workspace_ref          TEXT NOT NULL DEFAULT '',
+          state                  TEXT NOT NULL DEFAULT 'open'
+                                 CHECK (state IN ('open','submitted','changes_requested','accepted',
+                                                  'conflicted','merged','discarded')),
+          current_run_id         TEXT,
+          head_commit            TEXT NOT NULL DEFAULT '',
+          acceptance_state       TEXT NOT NULL DEFAULT 'not_required'
+                                 CHECK (acceptance_state IN ('not_required','pending','accepted',
+                                                             'rejected','superseded')),
+          accepted_head_commit   TEXT NOT NULL DEFAULT '',
+          accepted_patch_digest  TEXT NOT NULL DEFAULT '',
+          merged_head_commit     TEXT NOT NULL DEFAULT '',
+          merge_target_ref       TEXT NOT NULL DEFAULT '',
+          coordination_mode      TEXT NOT NULL DEFAULT 'solo'
+                                 CHECK (coordination_mode IN ('solo','team')),
+          issue_id               TEXT,
+          task_id                TEXT,
+          env_recipe_ref         TEXT NOT NULL DEFAULT '',
+          created_by_uid         TEXT NOT NULL DEFAULT '',
+          created_by_run_id      TEXT,
+          created_at_ms          INTEGER NOT NULL,
+          updated_at_ms          INTEGER NOT NULL,
+          version                INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_ab_state_project ON agent_branches(state, project_id);
+        CREATE INDEX IF NOT EXISTS idx_ab_created_page ON agent_branches(created_at_ms, branch_id);
+        CREATE INDEX IF NOT EXISTS idx_ab_creator ON agent_branches(created_by_uid, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_ab_base ON agent_branches(base_branch_id);
+
+        CREATE TABLE IF NOT EXISTS agent_runs (
+          run_id                 TEXT PRIMARY KEY,
+          kind                   TEXT NOT NULL
+                                 CHECK (kind IN ('cron','subagent','manual')),
+          trigger_kind           TEXT NOT NULL
+                                 CHECK (trigger_kind IN ('scheduled','manual','subagent','retry','resume')),
+          mode                   TEXT NOT NULL DEFAULT 'live'
+                                 CHECK (mode IN ('live','dry_run')),
+          parent_run_id          TEXT,
+          root_run_id            TEXT NOT NULL,
+          depth                  INTEGER NOT NULL DEFAULT 0,
+          spawn_key              TEXT,
+          owner_profile          TEXT NOT NULL DEFAULT '',
+          owner_uid              TEXT NOT NULL DEFAULT '',
+          project_id             TEXT,
+          source_job_id          TEXT,
+          source_task_id         TEXT,
+          source_run_id          TEXT,
+          status                 TEXT NOT NULL DEFAULT 'queued'
+                                 CHECK (status IN ('queued','running','waiting','interrupted',
+                                                   'succeeded','failed','cancelled')),
+          version                INTEGER NOT NULL DEFAULT 1,
+          active_attempt_id      TEXT,
+          current_checkpoint_id  TEXT,
+          definition_digest      TEXT NOT NULL DEFAULT '',
+          budget_json            TEXT NOT NULL DEFAULT '{}',
+          used_json              TEXT NOT NULL DEFAULT '{}',
+          acceptance_state       TEXT NOT NULL DEFAULT 'not_required'
+                                 CHECK (acceptance_state IN ('not_required','pending','accepted',
+                                                             'rejected','superseded')),
+          acceptance_ref         TEXT NOT NULL DEFAULT '',
+          escalation_state       TEXT NOT NULL DEFAULT 'off'
+                                 CHECK (escalation_state IN ('off','open','resolved','suppressed')),
+          escalation_issue_id    TEXT NOT NULL DEFAULT '',
+          cancel_requested_at_ms INTEGER,
+          paused_at_ms           INTEGER,
+          waiting_reason         TEXT NOT NULL DEFAULT ''
+                                 CHECK (waiting_reason IN ('','needs_input','approval','budget_exhausted')),
+          last_heartbeat_at_ms   INTEGER,
+          error_code             TEXT NOT NULL DEFAULT '',
+          error_summary          TEXT NOT NULL DEFAULT '',
+          created_at_ms          INTEGER NOT NULL,
+          started_at_ms          INTEGER,
+          ended_at_ms            INTEGER,
+          created_by_uid         TEXT NOT NULL DEFAULT '',
+          request_id             TEXT NOT NULL DEFAULT '',
+          branch_id              TEXT,
+          role                   TEXT NOT NULL DEFAULT 'executor',
+          review_of_branch_id    TEXT,
+          route_id               TEXT NOT NULL DEFAULT '',
+          route_kind             TEXT NOT NULL DEFAULT ''
+                                 CHECK (route_kind IN ('','builtin','profile','adhoc')),
+          route_snapshot_json    TEXT NOT NULL DEFAULT '{}',
+          overrides_json         TEXT NOT NULL DEFAULT '{}',
+          llm_provider           TEXT NOT NULL DEFAULT '',
+          llm_model              TEXT NOT NULL DEFAULT '',
+          context_mode           TEXT NOT NULL DEFAULT ''
+                                 CHECK (context_mode IN ('','spawn','fork')),
+          context_manifest_json  TEXT NOT NULL DEFAULT '{}',
+          FOREIGN KEY (branch_id) REFERENCES agent_branches(branch_id) ON DELETE SET NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ar_spawn_key
+          ON agent_runs(parent_run_id, spawn_key)
+          WHERE parent_run_id IS NOT NULL AND spawn_key IS NOT NULL AND spawn_key != '';
+        CREATE INDEX IF NOT EXISTS idx_ar_parent ON agent_runs(parent_run_id, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_ar_branch ON agent_runs(branch_id, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_ar_owner ON agent_runs(owner_uid, created_at_ms);
+
+        CREATE TABLE IF NOT EXISTS agent_branch_merges (
+          merge_id               TEXT PRIMARY KEY,
+          branch_id              TEXT NOT NULL,
+          target_ref             TEXT NOT NULL DEFAULT '',
+          target_old_commit      TEXT NOT NULL DEFAULT '',
+          target_new_commit      TEXT NOT NULL DEFAULT '',
+          base_commit            TEXT NOT NULL DEFAULT '',
+          pre_rebase_head        TEXT NOT NULL DEFAULT '',
+          rebased_head           TEXT NOT NULL DEFAULT '',
+          strategy               TEXT NOT NULL DEFAULT 'rebase' CHECK (strategy IN ('rebase')),
+          status                 TEXT NOT NULL
+                                 CHECK (status IN ('applied','conflict','failed','revalidation_required')),
+          conflict_files_json    TEXT NOT NULL DEFAULT '[]',
+          post_rebase_verify_ref TEXT NOT NULL DEFAULT '',
+          acceptance_id          TEXT NOT NULL DEFAULT '',
+          actor_uid              TEXT NOT NULL DEFAULT '',
+          request_id             TEXT NOT NULL DEFAULT '',
+          created_at_ms          INTEGER NOT NULL,
+          FOREIGN KEY (branch_id) REFERENCES agent_branches(branch_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_abm_branch ON agent_branch_merges(branch_id, created_at_ms);
+
+        CREATE TABLE IF NOT EXISTS agent_attempts (
+          attempt_id             TEXT PRIMARY KEY,
+          run_id                 TEXT NOT NULL,
+          attempt_no             INTEGER NOT NULL,
+          status                 TEXT NOT NULL DEFAULT 'active'
+                                 CHECK (status IN ('active','succeeded','failed','interrupted',
+                                                   'stale','cancelled')),
+          trigger_kind           TEXT NOT NULL DEFAULT 'start'
+                                 CHECK (trigger_kind IN ('start','resume','reclaim')),
+          worker_id              TEXT NOT NULL DEFAULT '',
+          lease_expires_at_ms    INTEGER,
+          heartbeat_at_ms        INTEGER,
+          started_at_ms          INTEGER NOT NULL,
+          ended_at_ms            INTEGER,
+          resume_from_checkpoint_id TEXT,
+          resume_request_id      TEXT,
+          error_code             TEXT NOT NULL DEFAULT '',
+          error_summary          TEXT NOT NULL DEFAULT '',
+          UNIQUE (run_id, attempt_no),
+          FOREIGN KEY (run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_aa_active
+          ON agent_attempts(run_id) WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS idx_aa_run_status ON agent_attempts(run_id, status);
+        CREATE INDEX IF NOT EXISTS idx_aa_lease ON agent_attempts(status, lease_expires_at_ms);
+
+        CREATE TABLE IF NOT EXISTS agent_checkpoints (
+          checkpoint_id          TEXT PRIMARY KEY,
+          run_id                 TEXT NOT NULL,
+          attempt_id             TEXT NOT NULL DEFAULT '',
+          seq                    INTEGER NOT NULL,
+          step_key               TEXT NOT NULL DEFAULT '',
+          kind                   TEXT NOT NULL CHECK (kind IN ('step','effect','manual','dry_run')),
+          status                 TEXT NOT NULL DEFAULT 'prepared'
+                                 CHECK (status IN ('prepared','verified','invalid')),
+          state_json             TEXT NOT NULL DEFAULT '{}',
+          state_ref              TEXT NOT NULL DEFAULT '',
+          state_digest           TEXT NOT NULL DEFAULT '',
+          definition_digest      TEXT NOT NULL DEFAULT '',
+          idempotency_key        TEXT NOT NULL DEFAULT '',
+          created_at_ms          INTEGER NOT NULL,
+          verified_at_ms         INTEGER,
+          verified_by_uid        TEXT NOT NULL DEFAULT '',
+          UNIQUE (run_id, seq),
+          FOREIGN KEY (run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_acp_run_idem
+          ON agent_checkpoints(run_id, idempotency_key) WHERE idempotency_key != '';
+        CREATE INDEX IF NOT EXISTS idx_acp_run_status ON agent_checkpoints(run_id, status, seq);
+
+        CREATE TABLE IF NOT EXISTS agent_effects (
+          effect_id              TEXT PRIMARY KEY,
+          run_id                 TEXT NOT NULL,
+          checkpoint_id          TEXT,
+          step_key               TEXT NOT NULL DEFAULT '',
+          effect_key             TEXT NOT NULL,
+          kind                   TEXT NOT NULL DEFAULT '',
+          target_ref             TEXT NOT NULL DEFAULT '',
+          status                 TEXT NOT NULL DEFAULT 'intent'
+                                 CHECK (status IN ('intent','confirmed','not_applied','unknown')),
+          idempotency_key        TEXT NOT NULL DEFAULT '',
+          evidence_ref           TEXT NOT NULL DEFAULT '',
+          reconciled_by_uid      TEXT NOT NULL DEFAULT '',
+          reconciled_at_ms       INTEGER,
+          created_at_ms          INTEGER NOT NULL,
+          updated_at_ms          INTEGER NOT NULL,
+          UNIQUE (run_id, effect_key),
+          FOREIGN KEY (run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_aef_run_state ON agent_effects(run_id, status);
+
+        CREATE TABLE IF NOT EXISTS agent_events (
+          event_id               TEXT PRIMARY KEY,
+          run_id                 TEXT NOT NULL,
+          seq                    INTEGER NOT NULL,
+          event_type             TEXT NOT NULL,
+          actor_uid              TEXT NOT NULL DEFAULT '',
+          payload_json           TEXT NOT NULL DEFAULT '{}',
+          created_at_ms          INTEGER NOT NULL,
+          UNIQUE (run_id, seq),
+          FOREIGN KEY (run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_aev_run ON agent_events(run_id, seq);
+        CREATE TRIGGER IF NOT EXISTS trg_agent_events_no_update
+        BEFORE UPDATE ON agent_events
+        BEGIN SELECT RAISE(ABORT, 'agent_events is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS trg_agent_events_no_delete
+        BEFORE DELETE ON agent_events
+        BEGIN SELECT RAISE(ABORT, 'agent_events is append-only'); END;
+
         CREATE TABLE IF NOT EXISTS delivery_manifests (
           delivery_id      TEXT PRIMARY KEY,
-          task_id          TEXT NOT NULL,
-          run_id           TEXT NOT NULL,
-          claim_id         TEXT NOT NULL,
-          fence            INTEGER NOT NULL,
+          source_kind      TEXT NOT NULL DEFAULT 'task_delivery'
+                           CHECK (source_kind IN ('task_delivery','agent_run')),
+          task_id          TEXT,
+          run_id           TEXT NOT NULL DEFAULT '',
+          claim_id         TEXT NOT NULL DEFAULT '',
+          fence            INTEGER NOT NULL DEFAULT 0,
           artifacts_json   TEXT NOT NULL,
           env_json         TEXT NOT NULL DEFAULT '{}',
           commands_json    TEXT NOT NULL DEFAULT '[]',
@@ -2081,17 +2562,34 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           submitted_at_ms  INTEGER NOT NULL,
           state            TEXT NOT NULL DEFAULT 'submitted'
                            CHECK (state IN ('submitted','accepted','rejected','undecidable','superseded')),
-          FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE
+          agent_run_id     TEXT,
+          branch_id        TEXT,
+          base_commit      TEXT NOT NULL DEFAULT '',
+          snapshot_commit  TEXT NOT NULL DEFAULT '',
+          head_commit      TEXT NOT NULL DEFAULT '',
+          patch_digest     TEXT NOT NULL DEFAULT '',
+          env_fingerprint_json TEXT NOT NULL DEFAULT '{}',
+          context_delta_ref    TEXT NOT NULL DEFAULT '',
+          FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY (agent_run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_digest
           ON delivery_manifests(task_id, manifest_digest) WHERE state NOT IN ('superseded');
         CREATE INDEX IF NOT EXISTS idx_dm_task ON delivery_manifests(task_id, submitted_at_ms);
+        -- 🔴 只索引**泛化列**的两条（idx_dm_agent_run_digest / idx_dm_agent_run）
+        -- 不在这里：旧库上这两张表还是老形态（没有 agent_run_id 列），CREATE INDEX
+        -- 会 "no such column" 把 ensure_schema 整段打挂。它们由
+        -- `_ensure_agent_branch_schema()` 在重建之后（或新形态确认后）补齐。
 
         CREATE TABLE IF NOT EXISTS acceptance_tasks (
           acceptance_id    TEXT PRIMARY KEY,
           delivery_id      TEXT NOT NULL,
           criteria_version TEXT NOT NULL,
-          assignee_uid     TEXT NOT NULL,
+          assignee_uid     TEXT NOT NULL DEFAULT '',
+          assignee_kind    TEXT NOT NULL DEFAULT ''
+                           CHECK (assignee_kind IN ('','human','agent')),
+          assignee_ref     TEXT NOT NULL DEFAULT '',
+          grant_json       TEXT NOT NULL DEFAULT '{}',
           state            TEXT NOT NULL DEFAULT 'open'
                            CHECK (state IN ('open','in_review','done','cancelled','superseded')),
           verdict          TEXT CHECK (verdict IN ('pass','reject','undecidable')),
@@ -2104,6 +2602,8 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         CREATE UNIQUE INDEX IF NOT EXISTS idx_at_open
           ON acceptance_tasks(delivery_id) WHERE state IN ('open','in_review');
         CREATE INDEX IF NOT EXISTS idx_at_assignee ON acceptance_tasks(assignee_uid, state);
+        -- idx_at_assignee_ref（assignee_kind）同理由 `_ensure_agent_branch_schema()` 补：
+        -- 旧库这张表还没有 assignee_kind 列。
 
         -- 七、审计与幂等
         CREATE TABLE IF NOT EXISTS domain_events (
