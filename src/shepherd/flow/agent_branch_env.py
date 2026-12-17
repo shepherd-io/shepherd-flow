@@ -1109,6 +1109,33 @@ def _rebaseline_run_visible(
     return str(run.get("branch_id") or "") == str(branch_id)
 
 
+def parent_run_ids(conn: Any, branch: Mapping[str, Any]) -> set[str]:
+    """父 run 集合：``created_by_run_id`` + 分支各 run 的 ``parent_run_id``。
+
+    ``agent_branch_discard`` 与 rebaseline 共用同一判定（避免两处复制漂移）。
+    """
+    parent_ids: set[str] = set()
+    created_by = str(branch.get("created_by_run_id") or "").strip()
+    if created_by:
+        parent_ids.add(created_by)
+    branch_id_s = str(branch.get("branch_id") or "")
+    candidates = [str(branch.get("current_run_id") or "").strip()]
+    candidates.extend(
+        str(item.get("run_id") or "").strip()
+        for item in store.list_runs(conn, branch_id=branch_id_s, limit=200)
+    )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        candidate_run = store.get_run(conn, candidate)
+        if candidate_run is None:
+            continue
+        parent = str(candidate_run.get("parent_run_id") or "").strip()
+        if parent:
+            parent_ids.add(parent)
+    return parent_ids
+
+
 def authorize_rebaseline(
     conn: Any,
     *,
@@ -1147,26 +1174,7 @@ def authorize_rebaseline(
             actor_run_id=actor,
             reason="producer_run",
         )
-    parent_ids: set[str] = set()
-    created_by = str(branch.get("created_by_run_id") or "").strip()
-    if created_by:
-        parent_ids.add(created_by)
-    for candidate in (
-        str(branch.get("current_run_id") or "").strip(),
-        *(
-            str(item.get("run_id") or "").strip()
-            for item in store.list_runs(conn, branch_id=branch_id_s, limit=200)
-        ),
-    ):
-        if not candidate:
-            continue
-        candidate_run = store.get_run(conn, candidate)
-        if candidate_run is None:
-            continue
-        parent = str(candidate_run.get("parent_run_id") or "").strip()
-        if parent:
-            parent_ids.add(parent)
-    if actor in parent_ids:
+    if actor in parent_run_ids(conn, branch):
         return run
     acceptances = store.list_acceptances(conn, branch_id=branch_id_s)
     any_grant = any(

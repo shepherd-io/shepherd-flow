@@ -190,23 +190,7 @@ def authorize_discard(
             )
         return run
     # 父 run：created_by_run_id，或 producer 当前 run 的 parent_run_id
-    parent_ids: set[str] = set()
-    created_by = str(branch.get("created_by_run_id") or "").strip()
-    if created_by:
-        parent_ids.add(created_by)
-    for candidate in (
-        str(branch.get("current_run_id") or "").strip(),
-        *(str(item.get("run_id") or "").strip() for item in store.list_runs(conn, branch_id=branch_id_s, limit=200)),
-    ):
-        if not candidate:
-            continue
-        candidate_run = store.get_run(conn, candidate)
-        if candidate_run is None:
-            continue
-        parent = str(candidate_run.get("parent_run_id") or "").strip()
-        if parent:
-            parent_ids.add(parent)
-    if actor in parent_ids:
+    if actor in branch_env.parent_run_ids(conn, branch):
         return run
     # 授权控制器：role=merger/controller 且 grant 授予 discard（或 agent acceptance assignee）
     acceptances = _grant_controllers(conn, branch_id_s)
