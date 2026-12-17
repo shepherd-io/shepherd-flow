@@ -69,6 +69,7 @@ from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_env, agent_branch_lifecycle, agent_branch_workspace
 from shepherd.flow import agent_branch_intervention
 from shepherd.flow import agent_branch_acceptance
+from shepherd.flow import agent_branch_merge
 from shepherd.flow import agent_run_context, agent_run_handoff, agent_run_lifecycle, agent_run_messages, agent_run_routes
 from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
@@ -227,6 +228,8 @@ _IDEM_PATH = {
     "create_agent_branch_acceptance": "flow.commands.create_agent_branch_acceptance",
     "review_agent_branch": "flow.commands.review_agent_branch",
     "rework_agent_branch": "flow.commands.rework_agent_branch",
+    # 0.3.0 · S2e1 · rebase 合回
+    "merge_agent_branch": "flow.commands.merge_agent_branch",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -388,6 +391,16 @@ _REQUIRED_TABLES = {
     "rework_agent_branch": (
         "agent_branches",
         "agent_runs",
+        "agent_events",
+        "domain_events",
+    ),
+    # 0.3.0 · S2e1 · rebase 合回（merge record + 验收绑定 + 分支终态）
+    "merge_agent_branch": (
+        "agent_branches",
+        "agent_runs",
+        "delivery_manifests",
+        "acceptance_tasks",
+        "agent_branch_merges",
         "agent_events",
         "domain_events",
     ),
@@ -603,6 +616,12 @@ _HTTP_STATUS: dict[str, int] = {
     agent_branch_acceptance.CODE_HANDOFF_MISSING: 409,
     agent_branch_acceptance.CODE_REWORK_NOT_ALLOWED: 409,
     agent_branch_acceptance.CODE_BRANCH_NOT_ACTIVE: 409,
+    # 0.3.0 · S2e1 · rebase 合回
+    agent_branch_merge.CODE_ACCEPTANCE_REQUIRED: 409,
+    agent_branch_merge.CODE_MERGE_NOT_ALLOWED: 403,
+    agent_branch_merge.CODE_MERGE_CONFLICT: 409,
+    agent_branch_merge.CODE_MERGE_FAILED: 409,
+    agent_branch_merge.CODE_REVALIDATION_REQUIRED: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -10309,6 +10328,131 @@ def rework_agent_branch(
                     "parent_run_id": run.get("parent_run_id"),
                     "branch_state": branch.get("state", ""),
                 },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def merge_agent_branch(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    acceptance_id: str = "",
+    merge_request_id: str = "",
+    actor_run_id: str = "",
+    verify_commands: Any = None,
+    verify_evidence: Any = None,
+    verify_timeout_seconds: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    workspace_root: str | None = None,
+    recipes_path: str | None = None,
+) -> CommandResult:
+    """rebase 合回（``POST /v1/agent-branches/{branchId}/merge``）。
+
+    0.3.0 · S2e1：分支必须 ``accepted`` + acceptance task ``pass`` +
+    ``accepted_head_commit`` / ``accepted_patch_digest`` 与当前 handoff 一致
+    （否则 ``acceptance_required`` / ``acceptance_stale``）；producer run 一律 403
+    ``merge_not_allowed``（父 run / 被授权 merger run / 分支 owner 可合并）；固定
+    ``snapshot_commit..head_commit`` 范围在 integration worktree 里 rebase（无 merge
+    commit）；目标分支 fast-forward；冲突 / 失败 / 复核未通过一律中止且目标 SHA 不变，
+    写 ``agent_branch_merges`` + ``agent_events``。同一 request_id / 重复 merge 幂等。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    commands_raw = verify_commands if isinstance(verify_commands, (list, tuple)) else verify_commands
+    body: dict[str, Any] = {
+        "branch_id": branch_s,
+        "acceptance_id": str(acceptance_id or ""),
+        "request_id": str(merge_request_id or ""),
+        "actor_run_id": str(actor_run_id or ""),
+        "verify_commands": commands_raw if isinstance(commands_raw, (list, tuple)) else None,
+        "verify_evidence": dict(verify_evidence) if isinstance(verify_evidence, dict) else {},
+        "verify_timeout_seconds": verify_timeout_seconds,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "merge_agent_branch")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "merge_agent_branch", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_branch_merge.merge_branch(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    acceptance_id=str(acceptance_id or ""),
+                    request_id=str(merge_request_id or ""),
+                    actor_run_id=str(actor_run_id or ""),
+                    verify_commands=verify_commands,
+                    verify_evidence=verify_evidence,
+                    verify_timeout_seconds=verify_timeout_seconds,
+                    workspace_root=workspace_root,
+                    recipes_path=recipes_path,
+                    now_ms=now,
+                )
+            except agent_branch_merge.MergeError as exc:
+                return _fail(exc.code, exc.message, **dict(exc.details or {}))
+            branch = dict(outcome["branch"])
+            merge = dict(outcome["merge"])
+            deduplicated = bool(outcome.get("deduplicated"))
+            if not deduplicated:
+                _emit(
+                    conn,
+                    "agent_branch.merged",
+                    "agent_branch",
+                    branch_s,
+                    subject=subject,
+                    project_id=str(branch.get("project_id") or ""),
+                    payload={
+                        "branch_id": branch_s,
+                        "merge_id": merge.get("merge_id", ""),
+                        "status": merge.get("status", ""),
+                        "target_ref": merge.get("target_ref", ""),
+                        "target_old_commit": merge.get("target_old_commit", ""),
+                        "target_new_commit": merge.get("target_new_commit", ""),
+                        "pre_rebase_head": merge.get("pre_rebase_head", ""),
+                        "rebased_head": merge.get("rebased_head", ""),
+                        "post_rebase_verify_ref": merge.get("post_rebase_verify_ref", ""),
+                        "acceptance_id": merge.get("acceptance_id", ""),
+                        "actor_run_id": str(actor_run_id or ""),
+                        "request_id": str(merge_request_id or ""),
+                        "branch_state": branch.get("state", ""),
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "branch_id": branch_s,
+                    "merge_id": merge.get("merge_id", ""),
+                    "status": merge.get("status", ""),
+                    "merge": merge,
+                    "deduplicated": deduplicated,
+                    "branch_state": branch.get("state", ""),
+                    "target_ref": merge.get("target_ref", ""),
+                    "target_old_commit": merge.get("target_old_commit", ""),
+                    "target_new_commit": merge.get("target_new_commit", ""),
+                    "rebased_head": merge.get("rebased_head", ""),
+                    "post_rebase_verify_ref": merge.get("post_rebase_verify_ref", ""),
+                },
+                replayed=deduplicated,
             )
             _idem_finish(conn, credential, key, result)
             return result

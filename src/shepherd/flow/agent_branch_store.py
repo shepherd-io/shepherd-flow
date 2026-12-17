@@ -1906,6 +1906,21 @@ def list_merges(conn: sqlite3.Connection, branch_id: str) -> list[dict[str, Any]
     return [merge_to_dict(row) for row in rows]
 
 
+def find_merge_by_request_id(
+    conn: sqlite3.Connection, branch_id: str, request_id: str
+) -> dict[str, Any] | None:
+    """按 ``request_id`` 找该分支已有的合回记录（0.3.0 · S2e1 幂等重放）。"""
+    rid = str(request_id or "").strip()
+    if not rid or not guard.has_table(conn, "agent_branch_merges"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_branch_merges WHERE branch_id = ? AND request_id = ?"
+        " ORDER BY created_at_ms, merge_id LIMIT 1",
+        (str(branch_id), rid),
+    ).fetchone()
+    return merge_to_dict(row) if row is not None else None
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # Wake inbox（agent_wake_inbox · 0.3.0 S2c）
 # ═══════════════════════════════════════════════════════════════════════

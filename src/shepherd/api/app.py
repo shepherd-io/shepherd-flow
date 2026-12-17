@@ -199,6 +199,12 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/agent-branches/{branchId}/acceptance-tasks",
         "agent_branch_acceptance_tasks",
     ),
+    # 0.3.0 · S2e1 · 分支合回记录列表（owner 隔离；含失败/冲突记录）
+    RouteSpec(
+        "GET",
+        "/v1/agent-branches/{branchId}/merges",
+        "agent_branch_merges",
+    ),
     RouteSpec("GET", "/v1/agent-branches/{branchId}", "agent_branch_detail"),
     # 0.3.0 · S1a：agent run 生命周期只读视图（owner 隔离；不可见 ≡ 404
     # ``agent_run_not_found``，不泄露存在性）。
@@ -511,6 +517,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "agent_branch_rework",
         body_required=True,
     ),
+    # 0.3.0 · S2e1 · rebase 合回（accepted 前置 + 合并权限 + post-rebase 复核 + 幂等）
+    RouteSpec(
+        "POST",
+        "/v1/agent-branches/{branchId}/merge",
+        "agent_branch_merge",
+        body_required=True,
+    ),
     # 0.3.0 · S2c2 · 分支干预：pause / resume / cancel / messages（默认不级联）
     RouteSpec("POST", "/v1/agent-branches/{branchId}/pause", "agent_branch_pause"),
     RouteSpec("POST", "/v1/agent-branches/{branchId}/resume", "agent_branch_resume"),
@@ -758,6 +771,7 @@ class ApiApp:
                 "agent_branch_audit",
                 "agent_branch_tree",
                 "agent_branch_acceptance_tasks",
+                "agent_branch_merges",
             ):
                 who = self._authenticate(conn, headers)
                 return self._agent_branch_route(
@@ -1420,6 +1434,13 @@ class ApiApp:
         branch_id = params.get("branchId", "")
         if route == "agent_branch_acceptance_tasks":
             payload = reads.list_agent_branch_acceptances(conn, branch_id, who.uid)
+            if payload is None:
+                raise errors.ApiError(
+                    code=errors.CODE_AGENT_BRANCH_NOT_FOUND, http_status=404
+                )
+            return _json(200, payload)
+        if route == "agent_branch_merges":
+            payload = reads.list_agent_branch_merges(conn, branch_id, who.uid)
             if payload is None:
                 raise errors.ApiError(
                     code=errors.CODE_AGENT_BRANCH_NOT_FOUND, http_status=404
@@ -2231,6 +2252,56 @@ class ApiApp:
         return self._command_result(
             request, credential, result, _AGENT_BRANCH_REWORK_FIELDS
         )
+
+    def _agent_branch_merge(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/merge`` —— rebase 合回。
+
+        0.3.0 · S2e1：accepted 前置（acceptance task pass + accepted head/patch 与
+        handoff 一致）、合并权限（producer run 一律 403 ``merge_not_allowed``）、
+        固定 ``snapshot..head`` 范围 rebase（无 merge commit）、目标移动时
+        post-rebase 复核、幂等（同一 ``request_id`` / 重复 merge）。
+        """
+        body = dict(request.body or {})
+        allowed = (
+            "acceptance_id",
+            "request_id",
+            "actor_run_id",
+            "verify_commands",
+            "verify_command",
+            "verify_evidence",
+            "verify_timeout_seconds",
+        )
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        commands = body.get("verify_commands", body.get("verify_command"))
+        if commands is not None and not isinstance(commands, (list, tuple)):
+            raise errors.invalid_argument(
+                "verify_commands_not_array", field="verify_commands"
+            )
+        evidence = body.get("verify_evidence")
+        if evidence is not None and not isinstance(evidence, dict):
+            raise errors.invalid_argument(
+                "verify_evidence_not_object", field="verify_evidence"
+            )
+        result = flow_commands.merge_agent_branch(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            acceptance_id=_optional_text(body, "acceptance_id"),
+            merge_request_id=_optional_text(body, "request_id"),
+            actor_run_id=_optional_text(body, "actor_run_id"),
+            verify_commands=commands,
+            verify_evidence=evidence,
+            verify_timeout_seconds=body.get("verify_timeout_seconds"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
+        )
+        return self._command_result(request, credential, result, _AGENT_BRANCH_MERGE_FIELDS)
 
     def _agent_branch_pause(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -4761,6 +4832,20 @@ _AGENT_BRANCH_REWORK_FIELDS: tuple[str, ...] = (
     "parent_run_id",
     "branch_state",
 )
+#: 0.3.0 · S2e1 · rebase 合回回执投影（契约 AgentBranchMergeResult）。
+_AGENT_BRANCH_MERGE_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "merge_id",
+    "status",
+    "merge",
+    "deduplicated",
+    "branch_state",
+    "target_ref",
+    "target_old_commit",
+    "target_new_commit",
+    "rebased_head",
+    "post_rebase_verify_ref",
+)
 #: 0.3.0 · S2c2 · 分支干预回执投影（pause / resume / cancel / messages）。
 _AGENT_BRANCH_PAUSE_FIELDS: tuple[str, ...] = (
     "branch_id",
@@ -5303,6 +5388,12 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_NOT_ACCEPTANCE_ASSIGNEE,
         errors.CODE_HANDOFF_MISSING,
         errors.CODE_REWORK_NOT_ALLOWED,
+        # 0.3.0 · S2e1 · rebase 合回
+        errors.CODE_ACCEPTANCE_REQUIRED,
+        errors.CODE_MERGE_NOT_ALLOWED,
+        errors.CODE_MERGE_CONFLICT,
+        errors.CODE_MERGE_FAILED,
+        errors.CODE_REVALIDATION_REQUIRED,
         errors.CODE_BRANCH_NOT_ACTIVE,
         errors.CODE_BRANCH_NO_ACTIVE_RUN,
         # 0.3.0 · S2b2 · branch + worktree + file_scope
@@ -5663,6 +5754,8 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "agent_branch_acceptance_task_create": ApiApp._agent_branch_acceptance_task_create,
     "agent_branch_review": ApiApp._agent_branch_review,
     "agent_branch_rework": ApiApp._agent_branch_rework,
+    # 0.3.0 · S2e1 · rebase 合回
+    "agent_branch_merge": ApiApp._agent_branch_merge,
     "agent_branch_pause": ApiApp._agent_branch_pause,
     "agent_branch_resume": ApiApp._agent_branch_resume,
     "agent_branch_cancel": ApiApp._agent_branch_cancel,

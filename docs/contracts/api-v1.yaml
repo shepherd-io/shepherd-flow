@@ -4082,6 +4082,113 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/agent-branches/{branchId}/merges:
+    get:
+      tags: [read]
+      summary: 分支的合回记录列表（owner 隔离；含失败 / 冲突 / 需复核记录）
+      description: |
+        分支不存在 / 不可见 ⇒ 404 `agent_branch_not_found`。返回该分支全部
+        `agent_branch_merges` 记录（按 created_at_ms 升序），含 `applied` /
+        `conflict` / `failed` / `revalidation_required`。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchMergeList"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-branches/{branchId}/merge:
+    post:
+      tags: [run]
+      summary: rebase 合回已验收分支（线性历史；无 merge commit）
+      description: |
+        0.3.0 · S2e1：把已验收分支的 `snapshot_commit..head_commit` 在独立
+        integration worktree 里 `git rebase --onto <target_head> <snapshot> <head>`，
+        然后 fast-forward 目标分支（项目主干，或分支 `merge_target_ref` 解析结果）。
+        不使用 merge commit；只用已提交对象，源工作区未提交改动不会进入目标分支。
+
+        前置与权限：
+        - 分支不存在 / 不可见 ⇒ 404 `agent_branch_not_found`；验收任务不存在或不属于
+          该分支 ⇒ 404 `acceptance_not_found`；`actor_run_id` 不存在 / 不可见 ⇒ 404
+          `agent_run_not_found`；
+        - 分支必须 `accepted`、`acceptance_state=accepted`、验收任务 `verdict=pass`，
+          且 `accepted_head_commit` / `accepted_patch_digest` 与当前 handoff 一致；
+          否则 409 `acceptance_required` / `acceptance_stale`；
+        - **合并权限**：producer run（branch 当前 run / handoff 来源 run）调用一律 403
+          `merge_not_allowed`；允许分支 owner（人类）、父 run、或 `role=merger` 且被
+          验收任务 `grant_json` 授予 merge 权限（`{"merge": true}` 或
+          `permissions`/`scopes` 含 `merge`）的合并 run。
+
+        目标移动时的 post-rebase 复核（项目配置 `rebase_revalidation`，默认 `required`）：
+        - 目标分支在验收后未移动（`target_head == base_commit`）⇒ 沿用原验收；
+        - 目标分支已移动 ⇒ 依次尝试：请求里的 `verify_commands`（argv 数组，
+          shell=False，在 rebased worktree 里运行）→ 分支 `env_recipe` 的 `verify` 步骤
+          → `verify_evidence`（必须显式 `passed=true` 或 `status=passed`）；
+          未提供或无法证明通过 ⇒ 409 `revalidation_required`，目标 SHA 不变，
+          分支转 `changes_requested`；
+        - 项目配置 `rebase_revalidation=off` ⇒ 跳过复核并在 merge record / 事件记
+          `waived`。
+
+        失败语义（目标旧 SHA 不变；写 `agent_branch_merges` + `agent_events`；不留
+        半成品 integration worktree）：
+        - rebase 冲突 ⇒ 409 `merge_conflict`（details.conflict_files），分支转
+          `conflicted`（可 `/rework` 后重试）；
+        - rebase 失败 / 目标 ref CAS 失败 ⇒ 409 `merge_failed`（分支保持 `accepted`，
+          可重试）；
+        - 复核未通过 ⇒ 409 `revalidation_required`。
+
+        成功：目标分支 fast-forward 到 rebased head；分支 `state=merged`、
+        `merged_head_commit=rebased_head`、`merge_target_ref=target_ref`；merge record
+        记 `target_old_commit` / `target_new_commit` / `pre_rebase_head` /
+        `rebased_head` / `strategy=rebase` / `status=applied` / `acceptance_id` /
+        `actor_uid` / `request_id` / `post_rebase_verify_ref`。
+
+        幂等：同一 `request_id` 返回同一 merge record；已 `merged` 分支的重复 merge 返回
+        最近一条 `applied` record（200，`deduplicated=true`），不产生第二个提交；目标
+        已包含分支 head 时同样幂等。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AgentBranchMergeRequest"}
+      responses:
+        "200":
+          description: 已合回 / 幂等重放（deduplicated=true）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchMergeResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: producer run 自合并 / 无合并权限（merge_not_allowed）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 分支 / 验收任务 / run 不存在或不可见（agent_branch_not_found / acceptance_not_found / agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 验收前置不满足 / 验收陈旧 / 冲突 / 失败 / 需要复核（acceptance_required / acceptance_stale / merge_conflict / merge_failed / revalidation_required / version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/agent-branches/{branchId}/pause:
     post:
       tags: [run]
@@ -4526,6 +4633,12 @@ components:
             - handoff_missing
             - rework_not_allowed
             - acceptance_not_found
+            # 0.3.0 · S2e1 · rebase 合回
+            - acceptance_required
+            - merge_not_allowed
+            - merge_conflict
+            - merge_failed
+            - revalidation_required
             - operation_not_found
             - author_mismatch
             - unbound_git_identity
@@ -6502,6 +6615,58 @@ components:
         created: {type: boolean}
         parent_run_id: {type: [string, "null"]}
         branch_state: {type: string}
+
+    AgentBranchMergeList:
+      type: object
+      description: 分支合回记录列表（owner 隔离；含失败 / 冲突 / 需复核记录）。
+      required: [branch_id, items]
+      properties:
+        branch_id: {type: string}
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/AgentBranchMerge"}
+
+    AgentBranchMergeRequest:
+      type: object
+      required: [acceptance_id]
+      properties:
+        acceptance_id:
+          type: string
+          description: 已通过（verdict=pass）的验收任务 id；与当前 handoff 的 head / patch_digest 绑定
+        request_id:
+          type: string
+          description: 幂等键：重复 request_id 返回同一 merge record
+        actor_run_id:
+          type: string
+          description: 发起合并的 run（禁止 producer run；允许父 run 或 role=merger 且被 grant 授权的 run；缺省视为人类 owner 动作）
+        verify_commands:
+          type: array
+          description: "post-rebase 复核命令（argv 数组的数组，shell=False；单项字符串数组视为一条命令）；仅在目标分支已移动且需要复核时，于 rebased 集成 worktree 内依次执行；任一非零即复核失败。"
+          items:
+            type: array
+            items: {type: string}
+        verify_evidence:
+          type: object
+          description: "外部 post-rebase 复核证据；必须显式 `passed: true`（或 `status: passed`）才算证明通过"
+        verify_timeout_seconds:
+          type: number
+          description: 单条 verify 命令超时（秒，默认 60，上限 600）
+
+    AgentBranchMergeResult:
+      type: object
+      required: [branch_id, merge_id, status, merge, deduplicated, branch_state]
+      properties:
+        branch_id: {type: string}
+        merge_id: {type: string}
+        status: {type: string, enum: [applied, conflict, failed, revalidation_required]}
+        merge: {$ref: "#/components/schemas/AgentBranchMerge"}
+        deduplicated: {type: boolean}
+        branch_state: {type: string}
+        target_ref: {type: string}
+        target_old_commit: {type: string}
+        target_new_commit: {type: string}
+        rebased_head: {type: string}
+        post_rebase_verify_ref: {type: string}
 
     AgentBranchMerge:
       type: object

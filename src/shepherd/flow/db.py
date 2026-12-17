@@ -450,6 +450,11 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 空串 = 没设显示名 ⇒ 显示侧回落到 name（读侧兜底，不写回填值）。
     # 🔴 不给唯一索引：显示名允许重复（它不是引用键，不参与查找/路由）。
     ("projects", "display_name", "TEXT NOT NULL DEFAULT ''"),
+    # 049（0.3.0 · S2e1 · 项目级 post-rebase 复核策略：目标分支在验收后移动过时
+    # 是否要求跑 post-rebase 验证）。默认 required（fail closed）。
+    # 🔴 同样**不带 CHECK**（理由同 operating_mode / workspace_mode）：合法值由
+    #    projects.py 写入时校验、读侧兜底（非法/缺失 ⇒ required）。
+    ("projects", "rebase_revalidation", "TEXT NOT NULL DEFAULT 'required'"),
     # 043（审批人显示名：机器键 decided_by 之外的第二列「名字快照」）。
     # 空串 = 本列存在之前的老行 ⇒ 渲染侧按 decided_by 实时解析，不假装知道。
     # 🔴 表由 ``approval/engine.py`` 的 ``CREATE TABLE`` 建；这里只在**表已存在**
@@ -901,7 +906,9 @@ def ensure_schema(path: str | None = None) -> None:
             -- 空串 = 没设显示名 ⇒ 显示侧回落到 ``name``（读侧兜底，不写回填值）；
             -- 老库走 ALTER TABLE 补列（同 operating_mode 的理由：ADD COLUMN 不重跑
             -- 表级约束，所以这里刻意不给 CHECK —— 长度/形状由命令层校验）。
-            display_name TEXT NOT NULL DEFAULT ''
+            display_name TEXT NOT NULL DEFAULT '',
+            -- post-rebase 复核策略（049）：required（默认，fail closed）| off
+            rebase_revalidation TEXT NOT NULL DEFAULT 'required'
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_prj_name ON projects(name);
         -- idx_prj_key 必须在 project_key 补列之后建（老库没有该列），见 034 块

@@ -1252,6 +1252,25 @@ def list_agent_branch_acceptances(
     }
 
 
+def list_agent_branch_merges(
+    conn: sqlite3.Connection, branch_id: str, uid: str
+) -> dict[str, Any] | None:
+    """``GET /v1/agent-branches/{branchId}/merges``（owner 隔离读）。
+
+    不可见 / 不存在 ⇒ ``None``（调用方回 404 ``agent_branch_not_found``）。
+    返回该分支全部合回记录（含 conflict / failed / revalidation_required）。
+    """
+    row = _agent_branch_row(conn, branch_id, uid)
+    if row is None:
+        return None
+    branch = branch_store.branch_to_dict(row)
+    branch_id_s = str(branch["branch_id"])
+    return {
+        "branch_id": branch_id_s,
+        "items": branch_store.list_merges(conn, branch_id_s),
+    }
+
+
 def get_agent_branch_audit(
     conn: sqlite3.Connection, branch_id: str, uid: str
 ) -> dict[str, Any] | None:

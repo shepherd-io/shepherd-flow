@@ -16,10 +16,11 @@ Contract: docs/contracts/api-v1.yaml（``/v1/agent-branches/{branchId}/acceptanc
   ``head_commit`` / ``patch_digest`` 仍是当前值（不一致 ⇒ ``acceptance_stale``）；
   已 decided 的任务不可重复决定（同 verdict 幂等返回原结论，不同 verdict ⇒ 409
   ``acceptance_closed``）。
-- **返工**：仅在 ``changes_requested`` 后、同一 branch 起新 executor run
+- **返工**：仅在 ``changes_requested`` / ``conflicted`` 后、同一 branch 起新 executor run
   （复用 ``agent_run_lifecycle.create_run`` 语义；不新建 branch、保留旧 run / handoff /
   acceptance）；重复 ``request_id`` 幂等；新 run 成功后需重新 handoff / 验收。
-- **不做**：merge / rebase / discard（S2e）、audit 视图、MCP 工具注册。
+  ``conflicted`` 来自 rebase 合回冲突（S2e1），返工后可继续重试合并。
+- **不做**：merge / rebase / discard（S2e1/S2e2）、audit 视图、MCP 工具注册。
 """
 
 from __future__ import annotations
@@ -851,10 +852,10 @@ def request_rework(
                 "created": False,
                 "parent_run_id": item.get("parent_run_id"),
             }
-    if state != "changes_requested":
+    if state not in ("changes_requested", "conflicted"):
         _raise(
             CODE_REWORK_NOT_ALLOWED,
-            f"branch={branch_id_s} 状态为 {state}，只有 changes_requested 才能返工",
+            f"branch={branch_id_s} 状态为 {state}，只有 changes_requested / conflicted 才能返工",
             branch_id=branch_id_s,
             state=state,
         )

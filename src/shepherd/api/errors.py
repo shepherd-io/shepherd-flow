@@ -314,6 +314,12 @@ CODE_SELF_ACCEPTANCE_FORBIDDEN = "self_acceptance_forbidden"
 CODE_NOT_ACCEPTANCE_ASSIGNEE = "not_acceptance_assignee"
 CODE_HANDOFF_MISSING = "handoff_missing"
 CODE_REWORK_NOT_ALLOWED = "rework_not_allowed"
+# 0.3.0 · S2e1 · rebase 合回拒绝码
+CODE_ACCEPTANCE_REQUIRED = "acceptance_required"
+CODE_MERGE_NOT_ALLOWED = "merge_not_allowed"
+CODE_MERGE_CONFLICT = "merge_conflict"
+CODE_MERGE_FAILED = "merge_failed"
+CODE_REVALIDATION_REQUIRED = "revalidation_required"
 
 # 0.3.0 · S1b · checkpoint / effect / resume 拒绝码（与契约 Error.code enum 一一对应）
 CODE_CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
@@ -433,6 +439,12 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_NOT_ACCEPTANCE_ASSIGNEE,
         CODE_HANDOFF_MISSING,
         CODE_REWORK_NOT_ALLOWED,
+        # 0.3.0 · S2e1 · rebase 合回
+        CODE_ACCEPTANCE_REQUIRED,
+        CODE_MERGE_NOT_ALLOWED,
+        CODE_MERGE_CONFLICT,
+        CODE_MERGE_FAILED,
+        CODE_REVALIDATION_REQUIRED,
         CODE_CHECKPOINT_NOT_FOUND,
         CODE_CHECKPOINT_NOT_VERIFIED,
         CODE_NO_VERIFIED_CHECKPOINT,
@@ -661,6 +673,12 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_NOT_ACCEPTANCE_ASSIGNEE: "only the acceptance assignee or a solo branch owner may review",
     CODE_HANDOFF_MISSING: "the branch has no valid handoff to accept",
     CODE_REWORK_NOT_ALLOWED: "rework is only allowed after a rejection (changes_requested)",
+    # 0.3.0 · S2e1 · rebase 合回
+    CODE_ACCEPTANCE_REQUIRED: "the branch requires a passing acceptance before it can be merged",
+    CODE_MERGE_NOT_ALLOWED: "only the branch owner, its parent run, or an authorized merger run may merge",
+    CODE_MERGE_CONFLICT: "the rebase conflicts with the target branch; resolve and retry",
+    CODE_MERGE_FAILED: "the rebase merge failed; the target branch is unchanged",
+    CODE_REVALIDATION_REQUIRED: "the target branch moved after acceptance; post-rebase verification is required",
     CODE_FILE_SCOPE_INVALID: "file_scope is malformed",
     CODE_FILE_SCOPE_ABSOLUTE_PATH: "file_scope accepts POSIX relative paths only",
     CODE_FILE_SCOPE_TRAVERSAL: "file_scope must not contain .. segments",

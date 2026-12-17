@@ -748,7 +748,8 @@ manifest（用于计算 digest 与入库）字段：
 
 ### 15.4 返工（rework）
 
-- 仅 `state=changes_requested` 可返工，否则 409 `rework_not_allowed`。
+- 仅 `state=changes_requested` / `conflicted` 可返工，否则 409 `rework_not_allowed`
+  （`conflicted` 来自 rebase 合回冲突，§16）。
 - 复用 `agent_run_lifecycle.create_run` 语义：同一 branch 起新 `role=executor` run
   （`branch_id` 不变，`parent_run_id` 指向 branch 当前 / 上一次 run），不新建
   branch；branch 回到 `open`；旧 run / handoff / acceptance 全部保留。
@@ -783,3 +784,121 @@ manifest（用于计算 digest 与入库）字段：
   worktree 头移动后复核 409 `acceptance_stale`。
 - `tests/test_api_contract_conformance.py` —— 三个新写端点已销账并满足契约样本，
   读端点进 served 账本。
+
+---
+
+## 16. rebase 合回（0.3.0 · S2e1）
+
+### 16.1 分层
+
+- `flow/agent_branch_merge.py` —— 领域判定（本层唯一写入口）：`merge_branch`；
+  失败抛 `MergeError(code, message, details)`（稳定错误码）。
+- `flow/agent_branch_store.py` —— 持久化原语：`record_merge` / `list_merges` /
+  `find_merge_by_request_id`（`agent_branch_merges` 表来自 044，不新建迁移）。
+- `flow/projects.py` + 迁移 `049_project_rebase_revalidation.sql` —— 项目级
+  post-rebase 复核策略 `projects.rebase_revalidation`（`required` 默认 / `off`）；
+  写侧 `normalize_rebase_revalidation` 校验、读侧 `rebase_revalidation_of` 兜底
+  （缺失 / 非法 ⇒ `required`，fail closed）。同一 DDL 在 `flow/db.py` 的
+  `_RUNTIME_COLUMN_DDL` 有运行时自愈副本（改一处要改两处）。
+- `flow/commands.py` —— 命令壳：`merge_agent_branch`（事务边界 + 幂等 + 审计事件）。
+- `api/app.py` —— 路由与回执投影；`api/reads.py` —— owner 隔离只读视图
+  `list_agent_branch_merges`。
+
+### 16.2 合并前置（accepted 绑定）
+
+- 分支不存在 / 不可见 ⇒ 404 `agent_branch_not_found`；验收任务不存在或不属于该分支
+  ⇒ 404 `acceptance_not_found`。
+- 分支必须 `state=accepted`、`acceptance_state=accepted`，验收任务
+  `state=done` 且 `verdict=pass`，否则 409 `acceptance_required`。
+- 验收绑定必须仍然成立：`accepted_head_commit` / `accepted_patch_digest` 与当前
+  handoff 的 `head_commit` / `patch_digest` 一致；branch `head_commit` 与 worktree
+  `current_head` 等于 `handoff.head_commit`；`snapshot_commit` 是 `head_commit` 的
+  祖先且重算 `patch_digest` 一致。任一不符 ⇒ 409 `acceptance_stale`（不合并）。
+
+### 16.3 合并权限
+
+- **producer run 永远拒绝**（`self_acceptance_forbidden` 的对称规则）：`actor_run_id`
+  落在 producer 集合（branch 当前 run / handoff 来源 run / branch 上非
+  reviewer/merger 的执行 run）⇒ 403 `merge_not_allowed`，即使分支 owner 也不行。
+- 放行：分支 owner（人类，`actor_run_id` 缺省）、producer 的父 run（`parent_run_id`
+  链）、`role=merger` 且 acceptance `grant_json` 授予 merge 权限
+  （`{"merge": true}` 或 `permissions`/`scopes`/`grants` 含 `merge` / `*`）的 run、
+  以及被 grant 授权的 agent acceptance assignee。其余 run ⇒ 403 `merge_not_allowed`。
+- 不修改 producer 的代码或 worktree。
+
+### 16.4 合回算法（固定范围，无 merge commit）
+
+- 范围固定为 `snapshot_commit..head_commit`（只用对象库里的提交；源 worktree 的
+  未提交改动天然不进目标分支），**不读** producer worktree 的工作区状态。
+- 目标分支：`branch.merge_target_ref`（解析为 `refs/heads/<name>`，拒绝 `-` 前缀 /
+  空白 / 非分支 ref）或默认项目主干（`main` / `master`，再退仓库当前分支）；解析
+  失败 ⇒ 409 `merge_failed`。
+- 在独立 integration worktree（`<workspace_root>/.integration/merge-<branchId>-<rand>`，
+  `git worktree add --detach <target_head>`）里执行
+  `git rebase --onto <target_head> <snapshot_commit> <head_commit>`（固定
+  author/committer 身份）；成功后只做 fast-forward：`git update-ref refs/heads/<target>
+  <rebased_head> <target_old>`（CAS，失败 ⇒ 409 `merge_failed`）。
+- 成功落库：`agent_branch_merges` 一行（`merge_id` / `strategy=rebase` /
+  `status=applied` / `target_ref` / `target_old_commit` / `target_new_commit` /
+  `base_commit` / `pre_rebase_head` / `rebased_head` / `post_rebase_verify_ref` /
+  `acceptance_id` / `actor_uid` / `request_id`）；branch `state=merged`（终态）+
+  `merged_head_commit=rebased_head` + `merge_target_ref=target_ref`；写
+  `agent_events` `branch.merged`（挂 branch 当前 run）。
+- 失败一律清理 integration worktree（`worktree remove --force` + `rmtree` +
+  `worktree prune`），目标旧 SHA 不变，旧分支 / 验收记录保留。
+
+### 16.5 冲突 / 失败 / post-rebase 复核
+
+- rebase 冲突 ⇒ `git rebase --abort`；写 merge record `status=conflict` +
+  `conflict_files`（`git diff --name-only --diff-filter=U`）；branch 转
+  `conflicted`（可 `/rework` 后继续重试，§15.4）；409 `merge_conflict`。
+- 其它 rebase 失败（git 错误 / 目标 CAS 失败）⇒ merge record `status=failed`；
+  branch 保持 `accepted`；409 `merge_failed`。
+- **目标移动 ⇒ post-rebase 验证**：`target_old != branch.base_commit` 时按
+  `projects.rebase_revalidation` 处理：
+  - `required`（默认）：优先请求的 `verify_commands`（argv 数组、`shell=False`、
+    在 rebased integration worktree 里执行，任一非零/超时即失败）→ 分支
+    `env_recipe` 的 `verify` 步骤 → `verify_evidence`（必须显式 `passed=true` 或
+    `status=passed`）。未提供或无法证明通过 ⇒ merge record
+    `status=revalidation_required`（记 `rebased_head` 供复核），branch 转
+    `changes_requested`（重新验收），409 `revalidation_required`，目标不动。
+  - `off`：跳过复核，`post_rebase_verify_ref=waived:rebase_revalidation=off`（仍记
+    merge record / 事件）。
+  - 通过时 `post_rebase_verify_ref` 记命令摘要（`commands:sha256:…` /
+    `recipe:<ref>:sha256:…`）或 evidence 的 `ref`。
+- 目标已包含分支 head（`head_commit` 已可达）⇒ 幂等：不再产生第二个提交，写
+  `applied` record（`post_rebase_verify_ref=already_contained`，`deduplicated=true`）。
+
+### 16.6 幂等
+
+- 同一 `request_id`：已 `applied` ⇒ 200 返回同一 merge record
+  （`deduplicated=true`）；失败的 record ⇒ 原样返回同一失败码与 record（不重跑）。
+- 分支 `state=merged` 的重复 merge（无论有无 `request_id`）⇒ 200 返回最近一条
+  `applied` record，不再产生提交。
+
+### 16.7 API 与拒绝码
+
+- `POST /v1/agent-branches/{branchId}/merge`：200 合回 / 幂等重放；回执
+  `{branch_id, merge_id, status, merge, deduplicated, branch_state, target_ref,
+  target_old_commit, target_new_commit, rebased_head, post_rebase_verify_ref}`。
+  请求体：`acceptance_id`（必填）、`request_id`、`actor_run_id`、`verify_commands`、
+  `verify_evidence`、`verify_timeout_seconds`；未知字段 / 类型不符 ⇒ 400
+  `invalid_argument`。
+- `GET /v1/agent-branches/{branchId}/merges`：owner 隔离读；`{branch_id, items[]}`
+  （含 conflict / failed / revalidation_required）；不可见 ⇒ 404。
+- 拒绝码：`acceptance_required`（409）、`acceptance_stale`（409）、
+  `merge_not_allowed`（403）、`merge_conflict`（409）、`merge_failed`（409）、
+  `revalidation_required`（409）、`acceptance_not_found`（404）、
+  `agent_branch_not_found`（404）、`agent_run_not_found`（404）、
+  `version_conflict`（409）、`invalid_argument`（400）。
+
+### 16.8 验证
+
+- `tests/test_api_agent_branch_merge.py` —— 成功合回（线性历史无 merge commit、只含
+  `snapshot..head`、源 worktree 未提交改动不进目标、branch 终态与 merge record /
+  事件落库、重复 merge 与同 `request_id` 幂等）；非 accepted / accept 后头移动
+  `acceptance_required` / `acceptance_stale`；owner 隔离与未知字段；producer run
+  403 与父 run / 授权 merger run 放行 / 无 grant merger 拒绝；冲突中止（目标不变、
+  `conflicted`、无 worktree 残留、`/rework` 后重试成功）；目标移动时复核缺失 / 失败
+  / 弱 evidence 409 与 `verify_commands` / `verify_evidence` / `off` 豁免通过；
+  `merge_target_ref` 解析到非主干分支。

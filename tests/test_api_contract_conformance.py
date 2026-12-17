@@ -139,6 +139,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/agent-branches/{branchId}/acceptance-tasks",
         "POST /v1/agent-branches/{branchId}/review",
         "POST /v1/agent-branches/{branchId}/rework",
+        # 0.3.0 · S2e1 · rebase 合回
+        "POST /v1/agent-branches/{branchId}/merge",
         "POST /v1/agent-branches/{branchId}/messages",
     }
 )
@@ -566,6 +568,12 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-branches/ab-missing/rework",
         {"reason": "sample rework", "request_id": "rework-sample"},
+    ),
+    # 0.3.0 · S2e1 · rebase 合回（分支不存在 ⇒ 404）
+    "POST /v1/agent-branches/{branchId}/merge": (
+        "POST",
+        "/v1/agent-branches/ab-missing/merge",
+        {"acceptance_id": "acc-missing"},
     ),
     "POST /v1/agent-branches/{branchId}/messages": (
         "POST",
