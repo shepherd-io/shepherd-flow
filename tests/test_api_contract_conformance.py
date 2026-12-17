@@ -127,6 +127,13 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         # 0.3.0 · S2c1 · progress 事件 + wake inbox ack
         "POST /v1/agent-runs/{runId}/progress",
         "POST /v1/agent-runs/{runId}/wake-inbox:ack",
+        # 0.3.0 · S2c2 · run 指令消息 + 分支干预
+        "POST /v1/agent-runs/{runId}/messages",
+        "POST /v1/agent-runs/{runId}/messages:ack",
+        "POST /v1/agent-branches/{branchId}/pause",
+        "POST /v1/agent-branches/{branchId}/resume",
+        "POST /v1/agent-branches/{branchId}/cancel",
+        "POST /v1/agent-branches/{branchId}/messages",
     }
 )
 
@@ -489,6 +496,37 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-runs/ar-missing/wake-inbox:ack",
         {"all": True},
+    ),
+    # 0.3.0 · S2c2 · run 指令消息 + 分支干预（run / 分支不存在 ⇒ 404）
+    "POST /v1/agent-runs/{runId}/messages": (
+        "POST",
+        "/v1/agent-runs/ar-missing/messages",
+        {"body": "sample instruction"},
+    ),
+    "POST /v1/agent-runs/{runId}/messages:ack": (
+        "POST",
+        "/v1/agent-runs/ar-missing/messages:ack",
+        {"attempt_id": "ara-missing", "all": True},
+    ),
+    "POST /v1/agent-branches/{branchId}/pause": (
+        "POST",
+        "/v1/agent-branches/ab-missing/pause",
+        None,
+    ),
+    "POST /v1/agent-branches/{branchId}/resume": (
+        "POST",
+        "/v1/agent-branches/ab-missing/resume",
+        None,
+    ),
+    "POST /v1/agent-branches/{branchId}/cancel": (
+        "POST",
+        "/v1/agent-branches/ab-missing/cancel",
+        None,
+    ),
+    "POST /v1/agent-branches/{branchId}/messages": (
+        "POST",
+        "/v1/agent-branches/ab-missing/messages",
+        {"body": "sample branch message"},
     ),
 }
 

@@ -388,6 +388,8 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "agent_events",
     # 046 · 子 run 终态 / waiting 的父 run 唤醒收件箱（0.3.0 S2c）
     "agent_wake_inbox",
+    # 047 · run 指令消息（checkpoint 边界投递 + worker ack）（0.3.0 S2c2）
+    "agent_run_messages",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -2580,6 +2582,29 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           ON agent_wake_inbox(run_id, acked_at_ms);
         CREATE INDEX IF NOT EXISTS idx_awi_source
           ON agent_wake_inbox(source_run_id);
+
+        -- ═════ 047_agent_run_messages.sql · run 指令消息（checkpoint 边界投递 + worker ack）═════
+        -- 🔴 与 migrations/047_agent_run_messages.sql 逐列一致（改一处要改两处）。
+        CREATE TABLE IF NOT EXISTS agent_run_messages (
+          message_id              TEXT PRIMARY KEY,
+          run_id                  TEXT NOT NULL,
+          sender_uid              TEXT NOT NULL DEFAULT '',
+          kind                    TEXT NOT NULL DEFAULT 'instruction'
+                                  CHECK (kind IN ('instruction', 'note')),
+          body                    TEXT NOT NULL,
+          status                  TEXT NOT NULL DEFAULT 'queued'
+                                  CHECK (status IN ('queued', 'delivered', 'acked')),
+          request_id              TEXT NOT NULL DEFAULT '',
+          created_at_ms           INTEGER NOT NULL,
+          delivered_at_ms         INTEGER,
+          delivered_checkpoint_id TEXT,
+          acked_at_ms             INTEGER,
+          FOREIGN KEY (run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_arm_run_request
+          ON agent_run_messages(run_id, request_id) WHERE request_id != '';
+        CREATE INDEX IF NOT EXISTS idx_arm_run_status
+          ON agent_run_messages(run_id, status, created_at_ms);
 
         CREATE TABLE IF NOT EXISTS delivery_manifests (
           delivery_id      TEXT PRIMARY KEY,

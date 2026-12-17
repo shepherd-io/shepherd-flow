@@ -3698,6 +3698,316 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  # ── 0.3.0 · S2c2 · run 指令消息（checkpoint 边界投递）与分支干预 ──────────
+
+  /v1/agent-runs/{runId}/messages:
+    get:
+      tags: [read]
+      summary: run 的指令消息（默认 queued + delivered）
+      description: |
+        owner 隔离：不可见与不存在同码 404 `agent_run_not_found`。默认只返回
+        `queued` + `delivered`（未 ack 的消息）；`status` 可显式过滤
+        （queued / delivered / acked）。按 (created_at_ms, message_id) 升序；
+        不返回其他 run 的消息。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+        - name: status
+          in: query
+          schema: {type: string, enum: [queued, delivered, acked]}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 500, default: 200}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunMessageList"}
+        "400":
+          description: 未知参数 / 非法 status 或 limit（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    post:
+      tags: [run]
+      summary: 入队一条指令消息（queued；checkpoint 边界投递）
+      description: |
+        只入队，**不**即时投递：消息在下一个 checkpoint 创建成功（step / effect /
+        manual；dry_run 不投递）或 resume 响应里交给 worker。仅 run owner / 父 run
+        owner 可发（其余 404 `agent_run_not_found`）；终态 run ⇒ 409 `run_not_active`；
+        `kind` ∈ instruction | note；body 空白 / 超长（> 4000 字符）/ 命中密钥模式 ⇒ 400
+        （不落库）；同 run 非空 `request_id` 幂等（重复返回原行 + created=false）。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: {type: string}
+                kind: {type: string, enum: [instruction, note], default: instruction}
+                request_id: {type: string}
+      responses:
+        "200":
+          description: 幂等重放（原行；created=false）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunMessageCreateResult"}
+        "201":
+          description: 已入队（created=true）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunMessageCreateResult"}
+        "400":
+          description: 参数非法 / 命中密钥模式（invalid_argument / message_secret_detected）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: run 已终态（run_not_active）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/messages:ack:
+    post:
+      tags: [run]
+      summary: 当前 active attempt ack 已投递的消息（按 message_id / message_ids 或 all=true）
+      description: |
+        attempt 必须是 run 当前 active 且未过期（否则 409 `stale_attempt`）；只能 ack
+        `delivered` 的消息（`queued` ⇒ 409 `message_not_delivered`）；重复 ack 幂等
+        （保留首次 `acked_at_ms`，进 already_acked_message_ids）；跨 run 的 id 进
+        missing_message_ids。owner 隔离：不可见 ⇒ 404 `agent_run_not_found`。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                attempt_id: {type: string}
+                message_id: {type: string}
+                message_ids: {type: array, items: {type: string}}
+                all: {type: boolean, default: false}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunMessagesAckResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: attempt 非当前 active / 租约过期（stale_attempt）或消息未投递（message_not_delivered）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-branches/{branchId}/pause:
+    post:
+      tags: [run]
+      summary: 对分支当前 run 请求暂停（checkpoint 边界生效 · 不级联）
+      description: |
+        解析分支当前可操作 run（`current_run_id`，或该分支最新一条非终态 run）后复用
+        run pause 语义。分支不可见 ⇒ 404 `agent_branch_not_found`；分支已终态
+        （merged / discarded）⇒ 409 `branch_not_active`；没有可操作 run ⇒ 409
+        `branch_no_active_run`；run 层拒绝沿用 already_terminal / invalid_transition。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchPauseResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 分支终态 / 无活动 run / run 不可 pause（branch_not_active / branch_no_active_run / already_terminal / invalid_transition）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-branches/{branchId}/resume:
+    post:
+      tags: [run]
+      summary: 从分支当前 run 的 verified checkpoint 起新 attempt（不级联）
+      description: |
+        解析分支当前可操作 run 后复用 run resume 语义（checkpoint 必须 verified、
+        unknown effect / env drift 拒绝、waiting(budget_exhausted) 需 authorization_ref）；
+        响应里的 `messages` 是该 run 待投递的指令消息（已标记 delivered）。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                checkpoint_id: {type: string}
+                worker_id: {type: string}
+                resume_request_id: {type: string}
+                authorization_ref: {type: string}
+                provider: {type: string, enum: [native], default: native}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchResumeResult"}
+        "400":
+          description: 参数非法 / provider 不支持 / 缺授权（invalid_argument / provider_unsupported）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: 分支 / run / checkpoint 不存在或不可见（agent_branch_not_found / agent_run_not_found / checkpoint_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 分支终态 / 无活动 run / 恢复前置不满足（branch_not_active / branch_no_active_run / no_verified_checkpoint / checkpoint_not_verified / unknown_effect / already_claimed / invalid_transition）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-branches/{branchId}/cancel:
+    post:
+      tags: [run]
+      summary: 取消分支当前 run（默认级联子树 · 返回 run 状态与影响范围）
+      description: |
+        解析分支当前可操作 run 后复用 run cancel 语义：默认级联 `parent_run_id` 子树
+        （`cascade=false` 只管 root）；返回 `cancelled_run_ids` / `unchanged_run_ids`
+        作为影响范围。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cascade: {type: boolean, default: true}
+                reason: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchCancelResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 分支终态 / 无活动 run（branch_not_active / branch_no_active_run）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-branches/{branchId}/messages:
+    post:
+      tags: [run]
+      summary: 分支指令消息（转投分支当前 run 的消息队列）
+      description: |
+        把 body 转投到分支当前可操作 run 的队列（入队语义与
+        `POST /v1/agent-runs/{runId}/messages` 完全一致：body 校验 / 密钥拒绝 /
+        request_id 幂等）。分支 owner 也可作为发送方。分支不可见 ⇒ 404；分支已终态
+        ⇒ 409 `branch_not_active`；没有可操作 run ⇒ 409 `branch_no_active_run`。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: {type: string}
+                kind: {type: string, enum: [instruction, note], default: instruction}
+                request_id: {type: string}
+      responses:
+        "200":
+          description: 幂等重放（created=false）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchMessageCreateResult"}
+        "201":
+          description: 已入队（created=true）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchMessageCreateResult"}
+        "400":
+          description: 参数非法 / 命中密钥模式（invalid_argument / message_secret_detected）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 分支终态 / 无活动 run / run 已终态（branch_not_active / branch_no_active_run / run_not_active）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
 components:
   securitySchemes:
     bearerAuth:
@@ -3941,6 +4251,12 @@ components:
             - env_fingerprint_failed
             # 0.3.0 · S2c1 · progress 摘要命中密钥 / 凭据模式
             - progress_secret_detected
+            # 0.3.0 · S2c2 · run 指令消息 / 分支干预
+            - run_not_active
+            - message_secret_detected
+            - message_not_delivered
+            - branch_not_active
+            - branch_no_active_run
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
@@ -5658,6 +5974,10 @@ components:
         run: {$ref: "#/components/schemas/AgentRun"}
         created: {type: boolean}
         paused: {type: boolean}
+        messages:
+          type: array
+          description: 本 checkpoint 边界投递的指令消息（已标 delivered；dry_run 恒为空）
+          items: {$ref: "#/components/schemas/AgentRunMessage"}
 
     AgentCheckpointVerifyResult:
       type: object
@@ -5708,6 +6028,10 @@ components:
         run: {$ref: "#/components/schemas/AgentRun"}
         attempt: {$ref: "#/components/schemas/AgentAttempt"}
         checkpoint: {$ref: "#/components/schemas/AgentCheckpoint"}
+        messages:
+          type: array
+          description: resume 时一并投递的待投递指令消息（已标 delivered）
+          items: {$ref: "#/components/schemas/AgentRunMessage"}
 
     AgentHandoff:
       type: object
@@ -5958,3 +6282,117 @@ components:
         percent: {type: [number, "null"]}
         summary: {type: string}
         truncated: {type: boolean}
+
+    # ── 0.3.0 · S2c2 · run 指令消息（checkpoint 边界投递）与分支干预 ──────────
+
+    AgentRunMessage:
+      type: object
+      description: 一条 run 指令消息（body 原文，上限 4000 字符；不存 CoT / 完整对话）。
+      required:
+        - message_id
+        - run_id
+        - sender_uid
+        - kind
+        - body
+        - status
+        - created_at_ms
+      properties:
+        message_id: {type: string}
+        run_id: {type: string}
+        sender_uid: {type: string}
+        kind: {type: string, enum: [instruction, note]}
+        body: {type: string}
+        status: {type: string, enum: [queued, delivered, acked]}
+        request_id: {type: string}
+        created_at_ms: {type: integer}
+        delivered_at_ms: {type: [integer, "null"]}
+        delivered_checkpoint_id: {type: [string, "null"]}
+        acked_at_ms: {type: [integer, "null"]}
+
+    AgentRunMessageCounts:
+      type: object
+      required: [queued, delivered, acked]
+      properties:
+        queued: {type: integer}
+        delivered: {type: integer}
+        acked: {type: integer}
+
+    AgentRunMessageList:
+      type: object
+      required: [run_id, items, counts, pending_count]
+      properties:
+        run_id: {type: string}
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/AgentRunMessage"}
+        counts: {$ref: "#/components/schemas/AgentRunMessageCounts"}
+        pending_count: {type: integer}
+
+    AgentRunMessageCreateResult:
+      type: object
+      required: [message, message_id, status, created]
+      properties:
+        message: {$ref: "#/components/schemas/AgentRunMessage"}
+        message_id: {type: string}
+        status: {type: string, enum: [queued, delivered, acked]}
+        created: {type: boolean}
+
+    AgentRunMessagesAckResult:
+      type: object
+      required: [run_id, acked_message_ids, already_acked_message_ids, missing_message_ids, counts, pending_count]
+      properties:
+        run_id: {type: string}
+        acked_message_ids: {type: array, items: {type: string}}
+        already_acked_message_ids: {type: array, items: {type: string}}
+        missing_message_ids: {type: array, items: {type: string}}
+        counts: {$ref: "#/components/schemas/AgentRunMessageCounts"}
+        pending_count: {type: integer}
+
+    AgentBranchPauseResult:
+      type: object
+      description: 分支 pause 回执（对当前 run 生效；不级联）。
+      required: [branch_id, run, newly_paused, affected_run_ids]
+      properties:
+        branch_id: {type: string}
+        run: {$ref: "#/components/schemas/AgentRun"}
+        newly_paused: {type: boolean}
+        affected_run_ids: {type: array, items: {type: string}}
+
+    AgentBranchResumeResult:
+      type: object
+      description: 分支 resume 回执（当前 run 起新 attempt；messages 为本轮投递的待投递消息）。
+      required: [branch_id, run, attempt, checkpoint, messages]
+      properties:
+        branch_id: {type: string}
+        run: {$ref: "#/components/schemas/AgentRun"}
+        attempt: {$ref: "#/components/schemas/AgentAttempt"}
+        checkpoint: {$ref: "#/components/schemas/AgentCheckpoint"}
+        messages:
+          type: array
+          items: {$ref: "#/components/schemas/AgentRunMessage"}
+
+    AgentBranchCancelResult:
+      type: object
+      description: 分支 cancel 回执（run 状态 + 影响范围；默认级联子树）。
+      required: [branch_id, run, run_id, status, cancelled_run_ids, unchanged_run_ids]
+      properties:
+        branch_id: {type: string}
+        run: {$ref: "#/components/schemas/AgentRun"}
+        run_id: {type: string}
+        status:
+          type: string
+          enum: [queued, running, waiting, interrupted, succeeded, failed, cancelled]
+        cancelled_run_ids: {type: array, items: {type: string}}
+        unchanged_run_ids: {type: array, items: {type: string}}
+
+    AgentBranchMessageCreateResult:
+      type: object
+      description: 分支消息入队回执（转投到当前 run 的消息队列）。
+      required: [branch_id, run_id, message, message_id, status, created]
+      properties:
+        branch_id: {type: string}
+        run_id: {type: string}
+        message: {$ref: "#/components/schemas/AgentRunMessage"}
+        message_id: {type: string}
+        status: {type: string, enum: [queued, delivered, acked]}
+        created: {type: boolean}
