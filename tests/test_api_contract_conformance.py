@@ -144,6 +144,9 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         # 0.3.0 · S2e2 · 分支放弃
         "POST /v1/agent-branches/{branchId}/discard",
         "POST /v1/agent-branches/{branchId}/messages",
+        # 0.3.0 · S2f · Story 解绑 / 归档切换守卫
+        "POST /v1/stories/{storyId}/switch-request",
+        "POST /v1/stories/{storyId}/switch-decision",
     }
 )
 
@@ -587,6 +590,16 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-branches/ab-missing/messages",
         {"body": "sample branch message"},
+    ),
+    "POST /v1/stories/{storyId}/switch-request": (
+        "POST",
+        "/v1/stories/story-missing/switch-request",
+        {"session_id": "sess-1"},
+    ),
+    "POST /v1/stories/{storyId}/switch-decision": (
+        "POST",
+        "/v1/stories/story-missing/switch-decision",
+        {"session_id": "sess-1", "choice": "unbind_only"},
     ),
 }
 

@@ -82,6 +82,7 @@ from shepherd.flow import lifecycle_policy
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import projects as project_store
+from shepherd.flow import story_switch
 from shepherd.flow import versions as version_store
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
@@ -145,6 +146,12 @@ CODE_FLOW_TEMPLATE_NOT_FOUND = "flow_template_not_found"
 #: 调用方指定要固定的版本与当前模板不一致（版本已过期）⇒ 409，不偷偷换版本。
 CODE_FLOW_VERSION_MISMATCH = "flow_version_mismatch"
 CODE_INTERNAL_ERROR = "internal_error"
+
+# 0.3.0 · S2f · Story 解绑 / 归档切换守卫（码取自 ``flow.story_switch``）
+CODE_STORY_BINDING_OWNED_BY_SESSION = story_switch.CODE_STORY_BINDING_OWNED_BY_SESSION
+CODE_STORY_NOT_RESOLVED = story_switch.CODE_STORY_NOT_RESOLVED
+CODE_STORY_BINDING_NOT_FOUND = story_switch.CODE_STORY_BINDING_NOT_FOUND
+CODE_CONFIRM_ARCHIVE_REQUIRED = story_switch.CODE_CONFIRM_ARCHIVE_REQUIRED
 # #128 · 项目成员管理（角色变更 / 撤销 / 查询）
 CODE_MEMBER_NOT_FOUND = "member_not_found"
 CODE_INVALID_ROLE = authz.CODE_INVALID_ROLE
@@ -233,6 +240,9 @@ _IDEM_PATH = {
     "merge_agent_branch": "flow.commands.merge_agent_branch",
     # 0.3.0 · S2e2 · 分支放弃 + worktree / integration 清理
     "discard_agent_branch": "flow.commands.discard_agent_branch",
+    # 0.3.0 · S2f · Story 解绑 / 归档切换守卫
+    "request_story_switch": "flow.commands.request_story_switch",
+    "decide_story_switch": "flow.commands.decide_story_switch",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -293,6 +303,8 @@ _REQUIRED_TABLES = {
     "complete": ("project_members", "domain_events"),
     "verify": ("project_members", "domain_events"),
     "archive": ("project_members", "domain_events"),
+    # 0.3.0 · S2f · Story 解绑 / 归档切换守卫
+    "story_switch": ("project_members", "issues", "flow_tasks", "domain_events"),
     "release_claim": ("project_members", "task_claims", "domain_events"),
     "start_run": ("project_members", "task_claims", "runs", "domain_events"),
     "heartbeat": ("project_members", "task_claims", "runs", "domain_events"),
@@ -637,6 +649,11 @@ _HTTP_STATUS: dict[str, int] = {
     agent_branch_discard.CODE_BRANCH_ALREADY_MERGED: 409,
     agent_branch_discard.CODE_DISCARD_NOT_ALLOWED: 403,
     agent_branch_discard.CODE_WORKTREE_CLEANUP_FAILED: 409,
+    # 0.3.0 · S2f · Story 解绑 / 归档切换守卫
+    story_switch.CODE_STORY_BINDING_OWNED_BY_SESSION: 403,
+    story_switch.CODE_STORY_NOT_RESOLVED: 409,
+    story_switch.CODE_STORY_BINDING_NOT_FOUND: 404,
+    story_switch.CODE_CONFIRM_ARCHIVE_REQUIRED: 400,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -7196,6 +7213,8 @@ def archive(
     expected_revision: int | None = None,
     request_id: str = "",
     idempotency_key: str = "",
+    actor_run_id: str = "",
+    branch_id: str = "",
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
@@ -7226,15 +7245,26 @@ def archive(
             if story is None:
                 return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
             project = subjects.project_of_story(conn, story_s)
-            subject = _verify(
-                credential,
-                conn,
-                now_ms=now,
-                project_id=project,
-                action="story:archive" if project else "",
-            )
+            subject = _verify(credential, conn, now_ms=now)
             if not subject.verified:
                 return _from_subject(subject)
+            # 0.3.0 · S2f：子 run / 分支上下文禁止 session 级归档
+            try:
+                story_switch.assert_session_level_context(
+                    conn, actor_run_id=actor_run_id, branch_id=branch_id
+                )
+            except story_switch.StorySwitchError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            if project:
+                subject = _verify(
+                    credential,
+                    conn,
+                    now_ms=now,
+                    project_id=project,
+                    action="story:archive",
+                )
+                if not subject.verified:
+                    return _from_subject(subject)
 
             key, early = _idem_begin(
                 conn, credential, "archive", {"story_id": story_s, "reason": reason}, idempotency_key
@@ -10976,6 +11006,626 @@ def cancel_agent_branch(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# 0.3.0 · S2f · Story 解绑 / 归档切换守卫
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def _story_switch_subject(
+    credential: subjects.Credential | None,
+    conn: sqlite3.Connection,
+    *,
+    now: int,
+    project_id: str,
+    action: str,
+    actor_run_id: str,
+    branch_id: str,
+) -> tuple[subjects.Subject | None, CommandResult | None]:
+    """身份核验 → 子 run/分支上下文守卫 → 项目角色核验（顺序是判据）。"""
+    subject = _verify(credential, conn, now_ms=now)
+    if not subject.verified:
+        return None, _from_subject(subject)
+    try:
+        story_switch.assert_session_level_context(
+            conn, actor_run_id=actor_run_id, branch_id=branch_id
+        )
+    except story_switch.StorySwitchError as exc:
+        return None, _fail(exc.code, exc.message, **exc.details)
+    if project_id:
+        subject = _verify(
+            credential,
+            conn,
+            now_ms=now,
+            project_id=project_id,
+            action=action,
+        )
+        if not subject.verified:
+            return None, _from_subject(subject)
+    return subject, None
+
+
+def _story_switch_binding_state(
+    store: story_switch.BindingStore, story_id: str, session_id: str
+) -> tuple[list[dict[str, Any]], bool, str]:
+    rows = store.list_bindings(story_id, session_id) if store.table_present else []
+    active = [row for row in rows if not row.get("unbound_at")]
+    unbound_at = store.latest_unbound_at(story_id, session_id) if store.table_present else ""
+    return rows, bool(active), unbound_at
+
+
+def request_story_switch(
+    credential: subjects.Credential | None,
+    *,
+    story_id: str,
+    session_id: str,
+    reason: str = "",
+    actor_run_id: str = "",
+    branch_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    runtime_path: str | None = None,
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``story.request_switch(session_id, story_id)`` —— 切换守卫（0.3.0 S2f）。
+
+    - 解析 Story/Session（沿用 ``story_session_bindings`` 与 ``issue_id ↔ story_id``
+      映射；``agent_branches.issue_id`` 只是来源引用，不拥有 binding）；
+    - **resolved 判定 fail safe**：返回 ``resolved`` / ``blockers`` / ``options``；
+    - ``coordination_mode=team``：直接解绑（写 ``unbound_at``）+ ``story.unbound``
+      事件（actor / reason / mode），**不归档**；有活跃分支也允许；
+    - ``coordination_mode=solo``：**不写业务库**，只返回给 UI：
+      未解决 ``options = [continue, unbind_only]``；
+      已解决 ``options = [archive_and_unbind, reject, unbind_only]``。
+    """
+    story_s = str(story_id or "").strip()
+    session_s = str(session_id or "").strip()
+    reason_s = str(reason or "").strip()
+    if not story_s:
+        return _fail(CODE_INVALID_ARGUMENT, "story_id 必填", field="story_id")
+    if not session_s:
+        return _fail(CODE_INVALID_ARGUMENT, "session_id 必填", field="session_id")
+    now = _now(now_ms)
+    store: story_switch.BindingStore | None = None
+    pending: CommandResult | None = None
+    try:
+        with _transaction(conn, path=path) as c:
+            broken = _precondition(c, "story_switch")
+            if broken is not None:
+                return broken
+            story_s = _resolve_issue_ref(c, story_s)
+            story = _read_story(c, story_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}", story_id=story_s)
+            project = subjects.project_of_story(c, story_s)
+            subject, failure = _story_switch_subject(
+                credential,
+                c,
+                now=now,
+                project_id=project,
+                action="issue:read",
+                actor_run_id=actor_run_id,
+                branch_id=branch_id,
+            )
+            if failure is not None:
+                return failure
+            assert subject is not None  # noqa: S101 - failure 已覆盖
+            key, early = _idem_begin(
+                c,
+                credential,
+                "request_story_switch",
+                {
+                    "story_id": story_s,
+                    "session_id": session_s,
+                    "reason": reason_s,
+                    "actor_run_id": str(actor_run_id or ""),
+                    "branch_id": str(branch_id or ""),
+                },
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+
+            store = story_switch.BindingStore.open(c, runtime_path)
+            rows, binding_active, unbound_at = _story_switch_binding_state(
+                store, story_s, session_s
+            )
+            if not rows:
+                return _fail(
+                    story_switch.CODE_STORY_BINDING_NOT_FOUND,
+                    "story / session 绑定不存在",
+                    story_id=story_s,
+                    session_id=session_s,
+                )
+
+            mode = story_switch.coordination_mode(c, project)
+            resolved, blockers = story_switch.evaluate_resolved(c, story_s, now_ms=now)
+            options = story_switch.options_for(resolved)
+            default_option = story_switch.default_option_for(resolved)
+
+            if mode == "team":
+                changed = False
+                deduplicated = not binding_active
+                if binding_active:
+                    updated = store.unbind_active(story_s, session_s)
+                    changed = updated > 0
+                    deduplicated = not changed
+                rows_after, active_after, unbound_at = _story_switch_binding_state(
+                    store, story_s, session_s
+                )
+                if changed:
+                    _emit(
+                        c,
+                        "story.unbound",
+                        "issue",
+                        story_s,
+                        subject=subject,
+                        project_id=project,
+                        before_rev=None,
+                        after_rev=None,
+                        payload={
+                            "story_id": story_s,
+                            "session_id": session_s,
+                            "actor_uid": subject.uid,
+                            "actor_kind": subject.kind,
+                            "reason": reason_s or "story_switch",
+                            "coordination_mode": mode,
+                            "mode": mode,
+                            "choice": "switch",
+                            "human_authorized": str(subject.kind or "").lower() == "human"
+                            or flow_lifecycle.is_human_uid(subject.uid, conn=c),
+                            "unbound_at": unbound_at,
+                        },
+                        request_id=request_id,
+                        idempotency_key=idempotency_key,
+                        now_ms=now,
+                    )
+                pending = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "story_id": story_s,
+                        "session_id": session_s,
+                        "coordination_mode": mode,
+                        "resolved": resolved,
+                        "blockers": blockers,
+                        "options": [],
+                        "default_option": "",
+                        "changed": changed,
+                        "unbound": not active_after,
+                        "deduplicated": deduplicated,
+                        "binding_active": active_after,
+                        "unbound_at": unbound_at,
+                        "reason": reason_s,
+                        "actor_uid": subject.uid,
+                        "actor_kind": subject.kind,
+                    },
+                    revision=_revision_of(story),
+                )
+                _idem_finish(c, credential, key, pending)
+            else:
+                # solo：不写业务库，返回给 UI 让人类显式决策
+                pending = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "story_id": story_s,
+                        "session_id": session_s,
+                        "coordination_mode": mode,
+                        "resolved": resolved,
+                        "blockers": blockers,
+                        "options": options,
+                        "default_option": default_option,
+                        "changed": False,
+                        "unbound": not binding_active,
+                        "deduplicated": False,
+                        "binding_active": binding_active,
+                        "unbound_at": unbound_at,
+                        "reason": reason_s,
+                        "actor_uid": subject.uid,
+                        "actor_kind": subject.kind,
+                    },
+                    revision=_revision_of(story),
+                )
+                _idem_finish(c, credential, key, pending)
+        if store is not None:
+            store.commit()
+        assert pending is not None  # noqa: S101
+        return pending
+    except _Unavailable as exc:
+        if store is not None:
+            store.rollback()
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.Error as exc:
+        if store is not None:
+            store.rollback()
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    finally:
+        if store is not None:
+            if pending is None:
+                store.rollback()
+            store.close()
+
+
+def decide_story_switch(
+    credential: subjects.Credential | None,
+    *,
+    story_id: str,
+    session_id: str,
+    choice: str,
+    reason: str = "",
+    confirm_archive: bool = False,
+    actor_run_id: str = "",
+    branch_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    runtime_path: str | None = None,
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """Solo 切换决策（``POST /v1/stories/{storyId}/switch-decision``）。
+
+    - ``archive_and_unbind``：仅已解决可用；归档走既有 ``archive_issue`` 语义
+      （**不写 done**）；非 ``done``/``closed`` 必须人类授权 + reason + 二次确认；
+      同时写 ``unbound_at`` 与 ``story.archived`` / ``story.unbound`` 事件；
+    - ``unbind_only``：只写 ``unbound_at`` + ``story.unbound``，Story 状态不变、
+      不取消任何子分支/子 run；
+    - ``reject`` / ``continue``：不变更；重复决策幂等（``deduplicated=true``）。
+    """
+    story_s = str(story_id or "").strip()
+    session_s = str(session_id or "").strip()
+    choice_s = str(choice or "").strip().lower()
+    reason_s = str(reason or "").strip()
+    if not story_s:
+        return _fail(CODE_INVALID_ARGUMENT, "story_id 必填", field="story_id")
+    if not session_s:
+        return _fail(CODE_INVALID_ARGUMENT, "session_id 必填", field="session_id")
+    if choice_s not in story_switch.ALL_OPTIONS:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "choice 不合法",
+            field="choice",
+            allowed_options=list(story_switch.ALL_OPTIONS),
+        )
+    now = _now(now_ms)
+    store: story_switch.BindingStore | None = None
+    pending: CommandResult | None = None
+    try:
+        with _transaction(conn, path=path) as c:
+            broken = _precondition(c, "story_switch")
+            if broken is not None:
+                return broken
+            story_s = _resolve_issue_ref(c, story_s)
+            story = _read_story(c, story_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}", story_id=story_s)
+            project = subjects.project_of_story(c, story_s)
+            action = (
+                "issue:archive"
+                if choice_s == story_switch.OPT_ARCHIVE_AND_UNBIND
+                else "issue:read"
+            )
+            subject, failure = _story_switch_subject(
+                credential,
+                c,
+                now=now,
+                project_id=project,
+                action=action,
+                actor_run_id=actor_run_id,
+                branch_id=branch_id,
+            )
+            if failure is not None:
+                return failure
+            assert subject is not None  # noqa: S101
+
+            mode = story_switch.coordination_mode(c, project)
+            if mode != "solo":
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "team 模式切换直接解绑，不使用 switch-decision",
+                    reason="team_mode_no_decision",
+                    coordination_mode=mode,
+                )
+
+            store = story_switch.BindingStore.open(c, runtime_path)
+            rows, binding_active, unbound_at = _story_switch_binding_state(
+                store, story_s, session_s
+            )
+            if not rows:
+                return _fail(
+                    story_switch.CODE_STORY_BINDING_NOT_FOUND,
+                    "story / session 绑定不存在",
+                    story_id=story_s,
+                    session_id=session_s,
+                )
+
+            resolved, blockers = story_switch.evaluate_resolved(c, story_s, now_ms=now)
+            options = story_switch.options_for(resolved)
+            if choice_s == story_switch.OPT_ARCHIVE_AND_UNBIND and not resolved:
+                return _fail(
+                    story_switch.CODE_STORY_NOT_RESOLVED,
+                    "Story 尚未解决，不能归档",
+                    story_id=story_s,
+                    session_id=session_s,
+                    blockers=blockers,
+                    options=options,
+                )
+            if choice_s not in options:
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "choice 不在当前可选项中",
+                    field="choice",
+                    reason="option_not_allowed",
+                    options=options,
+                    blockers=blockers,
+                )
+
+            status0 = str(story["status"] or "").strip().lower()
+            actor_is_human = (
+                str(subject.kind or "").strip().lower() == "human"
+                or flow_lifecycle.is_human_uid(subject.uid, conn=c)
+            )
+            needs_human = status0 not in story_switch.DONE_STATUSES
+            if choice_s == story_switch.OPT_ARCHIVE_AND_UNBIND and status0 != "archived":
+                if needs_human:
+                    if not actor_is_human:
+                        return _fail(
+                            flow_lifecycle.CODE_HUMAN_AUTHORIZATION_REQUIRED,
+                            "非终态归档需要人类显式授权（智能体不能自己收口）",
+                            status=status0,
+                        )
+                    if not reason_s:
+                        return _fail(
+                            flow_lifecycle.CODE_REASON_REQUIRED,
+                            "归档原因必填",
+                            field="reason",
+                        )
+                    if confirm_archive is not True:
+                        return _fail(
+                            story_switch.CODE_CONFIRM_ARCHIVE_REQUIRED,
+                            "归档需要二次确认（confirm_archive=true）",
+                            field="confirm_archive",
+                        )
+
+            key, early = _idem_begin(
+                c,
+                credential,
+                "decide_story_switch",
+                {
+                    "story_id": story_s,
+                    "session_id": session_s,
+                    "choice": choice_s,
+                    "reason": reason_s,
+                    "confirm_archive": bool(confirm_archive),
+                },
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(story)
+            final_rev = current
+            final_status = str(story["status"] or "")
+            changed = False
+            archived_changed = False
+            unbound_changed = False
+            archived_info: dict[str, Any] = {}
+
+            if choice_s == story_switch.OPT_ARCHIVE_AND_UNBIND:
+                if status0 == "archived":
+                    archived_info = {
+                        "archived_from_status": str(story["archived_from_status"] or "")
+                        if "archived_from_status" in story.keys()
+                        else "",
+                        "archive_reason": str(story["archive_reason"] or "")
+                        if "archive_reason" in story.keys()
+                        else "",
+                        "archived_by": str(story["archived_by"] or "")
+                        if "archived_by" in story.keys()
+                        else "",
+                        "legacy_archived": False,
+                        "auto": False,
+                        "completion_ready": False,
+                    }
+                else:
+                    try:
+                        archived = flow_lifecycle.archive_issue(
+                            story_s,
+                            conn=c,
+                            actor_uid=subject.uid,
+                            actor_kind=subject.kind,
+                            reason=reason_s,
+                            human_authorized=actor_is_human,
+                            emit_event=False,
+                            surface="flow.commands.story_switch_decision",
+                            now_ms=now,
+                        )
+                    except flow_lifecycle.LifecycleError as exc:
+                        return _fail(exc.code, str(exc), **exc.detail)
+                    except gate.GateBlocked as blocked:
+                        return _fail(
+                            CODE_GATE_BLOCKED,
+                            "归档被门禁拦下",
+                            blockers=[b.to_dict() for b in blocked.result.blockers],
+                            blocker_codes=list(blocked.result.codes),
+                        )
+                    archived_info = archived
+                    archived_changed = bool(archived.get("changed"))
+                    if archived_changed:
+                        c.execute(
+                            "UPDATE issues SET revision = revision + 1 WHERE id = ?",
+                            (story_s,),
+                        )
+                        final_rev = current + 1
+                        final_status = "archived"
+                        from_status = str(archived.get("archived_from_status") or "")
+                        _emit(
+                            c,
+                            "story.archived",
+                            "issue",
+                            story_s,
+                            subject=subject,
+                            project_id=project,
+                            before_rev=current,
+                            after_rev=current + 1,
+                            payload={
+                                "reason": reason_s,
+                                "already_archived": False,
+                                "archived_from_status": from_status,
+                                "auto": bool(archived.get("auto")),
+                                "human_authorized": actor_is_human,
+                                "completion_ready": bool(
+                                    archived.get("completion_ready")
+                                ),
+                                "coordination_mode": mode,
+                                "mode": mode,
+                                "session_id": session_s,
+                                "choice": choice_s,
+                                "confirm_archive": bool(confirm_archive),
+                                "actor_uid": subject.uid,
+                                "actor_kind": subject.kind,
+                            },
+                            request_id=request_id,
+                            idempotency_key=idempotency_key,
+                            now_ms=now,
+                        )
+                if binding_active:
+                    updated = store.unbind_active(story_s, session_s)
+                    unbound_changed = updated > 0
+                if unbound_changed:
+                    _, _, unbound_at = _story_switch_binding_state(
+                        store, story_s, session_s
+                    )
+                    _emit(
+                        c,
+                        "story.unbound",
+                        "issue",
+                        story_s,
+                        subject=subject,
+                        project_id=project,
+                        before_rev=current,
+                        after_rev=final_rev,
+                        payload={
+                            "story_id": story_s,
+                            "session_id": session_s,
+                            "actor_uid": subject.uid,
+                            "actor_kind": subject.kind,
+                            "reason": reason_s or "archive_and_unbind",
+                            "coordination_mode": mode,
+                            "mode": mode,
+                            "choice": choice_s,
+                            "human_authorized": actor_is_human,
+                            "unbound_at": unbound_at,
+                        },
+                        request_id=request_id,
+                        idempotency_key=idempotency_key,
+                        now_ms=now,
+                    )
+                changed = archived_changed or unbound_changed
+
+            elif choice_s == story_switch.OPT_UNBIND_ONLY:
+                if binding_active:
+                    updated = store.unbind_active(story_s, session_s)
+                    unbound_changed = updated > 0
+                    if unbound_changed:
+                        _, _, unbound_at = _story_switch_binding_state(
+                            store, story_s, session_s
+                        )
+                        _emit(
+                            c,
+                            "story.unbound",
+                            "issue",
+                            story_s,
+                            subject=subject,
+                            project_id=project,
+                            before_rev=current,
+                            after_rev=current,
+                            payload={
+                                "story_id": story_s,
+                                "session_id": session_s,
+                                "actor_uid": subject.uid,
+                                "actor_kind": subject.kind,
+                                "reason": reason_s or "unbind_only",
+                                "coordination_mode": mode,
+                                "mode": mode,
+                                "choice": choice_s,
+                                "human_authorized": actor_is_human,
+                                "unbound_at": unbound_at,
+                            },
+                            request_id=request_id,
+                            idempotency_key=idempotency_key,
+                            now_ms=now,
+                        )
+                changed = unbound_changed
+
+            # reject / continue：不变更任何状态
+            _, active_after, unbound_at = _story_switch_binding_state(
+                store, story_s, session_s
+            )
+            archived_flag = final_status.strip().lower() == "archived"
+            deduplicated = not changed
+            pending = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "story_id": story_s,
+                    "session_id": session_s,
+                    "coordination_mode": mode,
+                    "choice": choice_s,
+                    "resolved": resolved,
+                    "blockers": blockers,
+                    "options": options,
+                    "changed": changed,
+                    "unbound": not active_after,
+                    "archived": archived_flag,
+                    "deduplicated": deduplicated,
+                    "binding_active": active_after,
+                    "unbound_at": unbound_at,
+                    "reason": reason_s,
+                    "actor_uid": subject.uid,
+                    "actor_kind": subject.kind,
+                    "human_authorized": actor_is_human,
+                    "story_status": final_status,
+                    "status": final_status,
+                    "archived_from_status": str(
+                        archived_info.get("archived_from_status") or ""
+                    ),
+                    "archive_reason": str(
+                        archived_info.get("archive_reason") or ""
+                    ),
+                    "archived_by": str(archived_info.get("archived_by") or ""),
+                    "legacy_archived": bool(archived_info.get("legacy_archived")),
+                    "auto": bool(archived_info.get("auto")),
+                    "completion_ready": bool(
+                        archived_info.get("completion_ready")
+                    ),
+                    "revision": final_rev,
+                },
+                revision=final_rev,
+            )
+            _idem_finish(c, credential, key, pending)
+        if store is not None:
+            store.commit()
+        assert pending is not None  # noqa: S101
+        return pending
+    except (_Unavailable, sqlite3.Error) as exc:
+        if store is not None:
+            store.rollback()
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    finally:
+        if store is not None:
+            try:
+                if pending is None:
+                    store.rollback()
+            finally:
+                store.close()
+
+
 __all__ = [
     "CODE_ACCEPTANCE_CLOSED",
     "CODE_ACCEPTANCE_NOT_FOUND",
@@ -10998,6 +11648,10 @@ __all__ = [
     "CODE_SELF_ACCEPTANCE_DENIED",
     "CODE_STALE_FENCE",
     "CODE_STORY_NOT_FOUND",
+    "CODE_STORY_BINDING_NOT_FOUND",
+    "CODE_STORY_BINDING_OWNED_BY_SESSION",
+    "CODE_STORY_NOT_RESOLVED",
+    "CODE_CONFIRM_ARCHIVE_REQUIRED",
     "CODE_TASK_NOT_FOUND",
     "CODE_VERSION_CONFLICT",
     "CommandResult",
@@ -11010,6 +11664,7 @@ __all__ = [
     "complete",
     "create_acceptance",
     "create_issue",
+    "decide_story_switch",
     "decline",
     "dispatch",
     "http_status_for",
@@ -11018,6 +11673,7 @@ __all__ = [
     "record_gate_decision",
     "record_verdict",
     "release_claim",
+    "request_story_switch",
     "revoke_claims",
     "start",
     "start_run",

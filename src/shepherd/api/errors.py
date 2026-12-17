@@ -324,6 +324,11 @@ CODE_REVALIDATION_REQUIRED = "revalidation_required"
 CODE_BRANCH_ALREADY_MERGED = "branch_already_merged"
 CODE_DISCARD_NOT_ALLOWED = "discard_not_allowed"
 CODE_WORKTREE_CLEANUP_FAILED = "worktree_cleanup_failed"
+# 0.3.0 · S2f · Story 解绑 / 归档切换守卫拒绝码
+CODE_STORY_BINDING_OWNED_BY_SESSION = "story_binding_owned_by_session"
+CODE_STORY_NOT_RESOLVED = "story_not_resolved"
+CODE_STORY_BINDING_NOT_FOUND = "story_binding_not_found"
+CODE_CONFIRM_ARCHIVE_REQUIRED = "confirm_archive_required"
 
 # 0.3.0 · S1b · checkpoint / effect / resume 拒绝码（与契约 Error.code enum 一一对应）
 CODE_CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
@@ -452,6 +457,10 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_BRANCH_ALREADY_MERGED,
         CODE_DISCARD_NOT_ALLOWED,
         CODE_WORKTREE_CLEANUP_FAILED,
+        CODE_STORY_BINDING_OWNED_BY_SESSION,
+        CODE_STORY_NOT_RESOLVED,
+        CODE_STORY_BINDING_NOT_FOUND,
+        CODE_CONFIRM_ARCHIVE_REQUIRED,
         CODE_CHECKPOINT_NOT_FOUND,
         CODE_CHECKPOINT_NOT_VERIFIED,
         CODE_NO_VERIFIED_CHECKPOINT,
@@ -707,6 +716,11 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_DELIVERY_SUPERSEDED: "this delivery has been superseded by a newer delivery",
     CODE_DELIVERY_FROZEN: "delivery is awaiting acceptance; its write is frozen",
     CODE_NO_CHANGE_SINCE_REJECTION: "content unchanged since it was rejected",
+    # 0.3.0 · S2f · Story 解绑 / 归档切换守卫
+    CODE_STORY_BINDING_OWNED_BY_SESSION: "child runs and branches cannot unbind or archive a session-owned story binding",
+    CODE_STORY_NOT_RESOLVED: "the story is not resolved yet; archiving requires a resolved story",
+    CODE_STORY_BINDING_NOT_FOUND: "story / session binding not found",
+    CODE_CONFIRM_ARCHIVE_REQUIRED: "archiving a non-done story requires confirm_archive=true",
     CODE_OPERATION_NOT_FOUND: "no completed operation for this key",
     # 外部身份只读解析（未开通不是错误：它在 200 的 status=never_provisioned 里）
     CODE_UNKNOWN_ISSUER: "issuer is not registered for identity lookup",

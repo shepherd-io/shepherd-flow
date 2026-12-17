@@ -531,6 +531,19 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "agent_branch_discard",
         body_required=True,
     ),
+    # 0.3.0 · S2f · Story 解绑 / 归档切换守卫
+    RouteSpec(
+        "POST",
+        "/v1/stories/{storyId}/switch-request",
+        "story_switch_request",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/stories/{storyId}/switch-decision",
+        "story_switch_decision",
+        body_required=True,
+    ),
     # 0.3.0 · S2c2 · 分支干预：pause / resume / cancel / messages（默认不级联）
     RouteSpec("POST", "/v1/agent-branches/{branchId}/pause", "agent_branch_pause"),
     RouteSpec("POST", "/v1/agent-branches/{branchId}/resume", "agent_branch_resume"),
@@ -614,6 +627,9 @@ class Config:
     #: 0.3.0 · S2b3 · env recipe 服务端声明目录（缺省走
     #: :func:`shepherd.flow.agent_branch_env.default_recipes_path`）。
     env_recipes_path: str | None = None
+    #: 0.3.0 · S2f · 运行时库路径（``story_session_bindings`` 真源；缺省走
+    #: :func:`shepherd.paths.get_runtime_db_path`）。
+    runtime_db_path: str | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -644,6 +660,13 @@ class Config:
         if self.env_recipes_path:
             return str(self.env_recipes_path)
         return branch_env.default_recipes_path()
+
+    def resolved_runtime_db_path(self) -> str:
+        if self.runtime_db_path:
+            return str(self.runtime_db_path)
+        from shepherd import paths
+
+        return str(paths.get_runtime_db_path())
 
     def route_catalog(self) -> agent_run_routes.RouteCatalog:
         """route 目录（builtin 预设 + 已 opt-in 导出的 profile route；读配置，不碰库）。"""
@@ -4181,6 +4204,69 @@ class ApiApp:
 
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
 
+    # ── 0.3.0 · S2f · Story 解绑 / 归档切换守卫 ───────────────────────────
+
+    def _story_switch_request(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/stories/{storyId}/switch-request`` —— 切换守卫入口。"""
+        body = dict(request.body or {})
+        allowed = ("session_id", "reason", "actor_run_id", "branch_id")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_body_field", field=unknown[0])
+        result = flow_commands.request_story_switch(
+            credential,
+            story_id=request.path_params.get("storyId", ""),
+            session_id=_require_text(body, "session_id"),
+            reason=_optional_text(body, "reason"),
+            actor_run_id=_optional_text(body, "actor_run_id"),
+            branch_id=_optional_text(body, "branch_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            runtime_path=self.config.resolved_runtime_db_path(),
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _STORY_SWITCH_REQUEST_FIELDS
+        )
+
+    def _story_switch_decision(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/stories/{storyId}/switch-decision`` —— Solo 切换决策。"""
+        body = dict(request.body or {})
+        allowed = (
+            "session_id",
+            "choice",
+            "reason",
+            "confirm_archive",
+            "actor_run_id",
+            "branch_id",
+        )
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_body_field", field=unknown[0])
+        result = flow_commands.decide_story_switch(
+            credential,
+            story_id=request.path_params.get("storyId", ""),
+            session_id=_require_text(body, "session_id"),
+            choice=_require_text(body, "choice"),
+            reason=_optional_text(body, "reason"),
+            confirm_archive=_optional_bool(body, "confirm_archive"),
+            actor_run_id=_optional_text(body, "actor_run_id"),
+            branch_id=_optional_text(body, "branch_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            runtime_path=self.config.resolved_runtime_db_path(),
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _STORY_SWITCH_DECISION_FIELDS
+        )
+
     def _command_result(
         self,
         request: WriteRequest,
@@ -4905,6 +4991,53 @@ _AGENT_BRANCH_MERGE_FIELDS: tuple[str, ...] = (
     "rebased_head",
     "post_rebase_verify_ref",
 )
+#: 0.3.0 · S2f · 切换守卫（request）响应字段。
+_STORY_SWITCH_REQUEST_FIELDS: tuple[str, ...] = (
+    "story_id",
+    "session_id",
+    "coordination_mode",
+    "resolved",
+    "blockers",
+    "options",
+    "default_option",
+    "changed",
+    "unbound",
+    "deduplicated",
+    "binding_active",
+    "unbound_at",
+    "reason",
+    "actor_uid",
+    "actor_kind",
+)
+#: 0.3.0 · S2f · Solo 决策（decision）响应字段。
+_STORY_SWITCH_DECISION_FIELDS: tuple[str, ...] = (
+    "story_id",
+    "session_id",
+    "coordination_mode",
+    "choice",
+    "resolved",
+    "blockers",
+    "options",
+    "changed",
+    "unbound",
+    "archived",
+    "deduplicated",
+    "binding_active",
+    "unbound_at",
+    "reason",
+    "actor_uid",
+    "actor_kind",
+    "human_authorized",
+    "story_status",
+    "status",
+    "archived_from_status",
+    "archive_reason",
+    "archived_by",
+    "legacy_archived",
+    "auto",
+    "completion_ready",
+    "revision",
+)
 #: 0.3.0 · S2e2 · 分支放弃回执投影（契约 AgentBranchDiscardResult）。
 _AGENT_BRANCH_DISCARD_FIELDS: tuple[str, ...] = (
     "branch_id",
@@ -5493,6 +5626,16 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
     }
 )
 
+#: 0.3.0 · S2f · Story 解绑 / 归档切换守卫拒绝码（状态码取 ``commands._HTTP_STATUS``）。
+_STORY_SWITCH_CODES: frozenset[str] = frozenset(
+    {
+        errors.CODE_STORY_BINDING_OWNED_BY_SESSION,
+        errors.CODE_STORY_NOT_RESOLVED,
+        errors.CODE_STORY_BINDING_NOT_FOUND,
+        errors.CODE_CONFIRM_ARCHIVE_REQUIRED,
+    }
+)
+
 _SUBJECT_FORBIDDEN_CODES: frozenset[str] = frozenset(
     {
         flow_subjects.CODE_FORBIDDEN_PROJECT,
@@ -5648,6 +5791,10 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
             code=code, http_status=flow_commands.http_status_for(code), details=details
         )
     if code in _AGENT_RUN_CODES:
+        return errors.ApiError(
+            code=code, http_status=flow_commands.http_status_for(code), details=details
+        )
+    if code in _STORY_SWITCH_CODES:
         return errors.ApiError(
             code=code, http_status=flow_commands.http_status_for(code), details=details
         )
@@ -5839,6 +5986,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "agent_branch_merge": ApiApp._agent_branch_merge,
     # 0.3.0 · S2e2 · 分支放弃
     "agent_branch_discard": ApiApp._agent_branch_discard,
+    # 0.3.0 · S2f · Story 解绑 / 归档切换守卫
+    "story_switch_request": ApiApp._story_switch_request,
+    "story_switch_decision": ApiApp._story_switch_decision,
     "agent_branch_pause": ApiApp._agent_branch_pause,
     "agent_branch_resume": ApiApp._agent_branch_resume,
     "agent_branch_cancel": ApiApp._agent_branch_cancel,

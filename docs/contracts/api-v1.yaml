@@ -1271,6 +1271,82 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/EventPage"}
 
+  /v1/stories/{storyId}/switch-request:
+    post:
+      tags: [lifecycle]
+      summary: Story 切换守卫（解绑 / 归档前检查）
+      description: |
+        0.3.0 · S2f。在会话切换 Story 前查询该 Story 是否已解决（resolved / done / closed）。
+        - team 模式：已解决 ⇒ 直接解绑当前会话的绑定并广播 `story.unbound`；
+          未解决 ⇒ 200 返回 blockers，不自动归档。
+        - solo 模式：只返回检查结果与选项，不做任何写入。
+        - 携带子 run / 分支上下文（actor_run_id / branch_id）时拒绝 403
+          `story_binding_owned_by_session`：绑定归会话所有，子上下文不拥有它。
+        幂等：同 `Idempotency-Key` 重放返回原回执。
+      parameters:
+        - $ref: "#/components/parameters/StoryId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id]
+              properties:
+                session_id: {type: string}
+                reason: {type: string}
+                actor_run_id: {type: string}
+                branch_id: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StorySwitchRequestResult"}
+        "400": {description: invalid_argument}
+        "403": {description: forbidden}
+        "404": {description: story_not_found}
+        "409": {description: story_not_resolved}
+
+  /v1/stories/{storyId}/switch-decision:
+    post:
+      tags: [lifecycle]
+      summary: Story 切换决策（solo 显式裁决 / team 复检）
+      description: |
+        0.3.0 · S2f。choice 只允许 `unbind_only` / `archive_and_unbind`。
+        - 仅 solo 模式可非 no-op 裁决；team 模式返回 200 检查结果且不写入。
+        - `archive_and_unbind` 仅在 Story 已解决时允许，否则 409 `story_not_resolved`。
+        - Story 不处于 done/closed 时归档需要 `confirm_archive=true`，否则 400
+          `confirm_archive_required`；归档不是 done 的替代，必须带 reason 与人类授权。
+      parameters:
+        - $ref: "#/components/parameters/StoryId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, choice]
+              properties:
+                session_id: {type: string}
+                choice: {type: string, enum: [continue, unbind_only, archive_and_unbind, reject]}
+                reason: {type: string}
+                confirm_archive: {type: boolean, default: false}
+                actor_run_id: {type: string}
+                branch_id: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StorySwitchDecisionResult"}
+        "400": {description: confirm_archive_required / invalid_argument}
+        "403": {description: forbidden}
+        "404": {description: story_binding_not_found}
+        "409": {description: story_not_resolved}
+
   /v1/tasks/{taskId}/claims:
     post:
       tags: [claim]
@@ -4735,6 +4811,11 @@ components:
             - branch_already_merged
             - discard_not_allowed
             - worktree_cleanup_failed
+            # 0.3.0 · S2f · Story 解绑 / 归档切换守卫
+            - story_binding_owned_by_session
+            - story_not_resolved
+            - story_binding_not_found
+            - confirm_archive_required
             - operation_not_found
             - author_mismatch
             - unbound_git_identity
@@ -6864,6 +6945,78 @@ components:
         unchanged_run_ids:
           type: array
           items: {type: string}
+
+    StorySwitchBlocker:
+      type: object
+      required: [code, detail, items, refs]
+      properties:
+        code: {type: string}
+        detail: {type: string}
+        items:
+          type: array
+          items: {type: string}
+        refs:
+          type: array
+          items: {type: string}
+
+    StorySwitchRequestResult:
+      type: object
+      required: [story_id, session_id, coordination_mode, resolved, blockers, options, changed, unbound, deduplicated]
+      properties:
+        story_id: {type: string}
+        session_id: {type: string}
+        coordination_mode: {type: string}
+        resolved: {type: boolean}
+        blockers:
+          type: array
+          items: {$ref: "#/components/schemas/StorySwitchBlocker"}
+        options:
+          type: array
+          items: {type: string}
+        default_option: {type: string}
+        changed: {type: boolean}
+        unbound: {type: boolean}
+        deduplicated: {type: boolean}
+        binding_active: {type: boolean}
+        unbound_at: {type: string}
+        reason: {type: string}
+        actor_uid: {type: string}
+        actor_kind: {type: string}
+
+    StorySwitchDecisionResult:
+      type: object
+      required: [story_id, session_id, coordination_mode, choice, resolved, blockers, options, changed, unbound, archived, deduplicated]
+      properties:
+        story_id: {type: string}
+        session_id: {type: string}
+        coordination_mode: {type: string}
+        choice: {type: string}
+        resolved: {type: boolean}
+        blockers:
+          type: array
+          items: {$ref: "#/components/schemas/StorySwitchBlocker"}
+        options:
+          type: array
+          items: {type: string}
+        changed: {type: boolean}
+        unbound: {type: boolean}
+        archived: {type: boolean}
+        deduplicated: {type: boolean}
+        binding_active: {type: boolean}
+        unbound_at: {type: string}
+        reason: {type: string}
+        actor_uid: {type: string}
+        actor_kind: {type: string}
+        human_authorized: {type: boolean}
+        story_status: {type: string}
+        status: {type: string}
+        archived_from_status: {type: string}
+        archive_reason: {type: string}
+        archived_by: {type: string}
+        legacy_archived: {type: boolean}
+        auto: {type: boolean}
+        completion_ready: {type: boolean}
+        revision: {type: integer}
 
     AgentBranchDiscardResult:
       type: object
