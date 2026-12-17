@@ -58,6 +58,7 @@ from typing import Any, NoReturn
 
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_store as store
+from shepherd.flow import agent_branch_workspace as workspace
 from shepherd.flow import agent_run_context as context_sel
 from shepherd.flow import agent_run_routes as route_sel
 
@@ -94,6 +95,10 @@ CODE_CONTEXT_SECRET_DETECTED = context_sel.CODE_SECRET_DETECTED
 CODE_CONTEXT_PATH_TRAVERSAL = context_sel.CODE_PATH_TRAVERSAL
 CODE_CONTEXT_MANIFEST_TAMPERED = context_sel.CODE_MANIFEST_TAMPERED
 CODE_CONTEXT_MANIFEST_IMMUTABLE = context_sel.CODE_MANIFEST_IMMUTABLE
+#: S2b2 · 分支 / file_scope 拒绝码（真源在 ``flow.agent_branch_workspace``）。
+CODE_AGENT_BRANCH_NOT_FOUND = "agent_branch_not_found"
+CODE_FILE_SCOPE_CONFLICT = workspace.CODE_FILE_SCOPE_CONFLICT
+CODE_FILE_SCOPE_INVALID = workspace.CODE_FILE_SCOPE_INVALID
 
 # ── 租约 / capability 策略常量 ─────────────────────────────────────────────
 
@@ -139,6 +144,8 @@ EVENT_RUN_PAUSE_REQUESTED = "run.pause_requested"
 EVENT_RUN_PAUSED = "run.paused"
 EVENT_RUN_RESUMED = "run.resumed"
 EVENT_CONTEXT_MANIFEST_CREATED = "context.manifest_created"
+#: S2b2：run 挂到分支时写的事件（携带 branch_id / workspace_ref / head_commit）。
+EVENT_BRANCH_LINKED = "branch.linked"
 
 
 @dataclass(frozen=True)
@@ -420,6 +427,68 @@ def _require_context_valid(run: Mapping[str, Any]) -> None:
 # ── 公开入口（全部在调用方事务内运行，不 commit）────────────────────────────
 
 
+def _require_branch_for_run(
+    conn: sqlite3.Connection,
+    branch_id: str,
+    viewer_uid: str,
+    project_id: str | None,
+) -> tuple[dict[str, Any], str | None]:
+    """解析 run 要挂的分支（owner 隔离）；项目不一致 ⇒ 400，空项目继承分支项目。"""
+    resolved_project = project_id
+    branch = store.get_visible_branch(conn, branch_id, viewer_uid)
+    if branch is None:
+        _raise(
+            CODE_AGENT_BRANCH_NOT_FOUND,
+            f"branch={branch_id} 不存在或不可见",
+            branch_id=branch_id,
+        )
+    branch_project = branch.get("project_id")
+    if project_id and branch_project and str(project_id) != str(branch_project):
+        _raise(
+            CODE_INVALID_ARGUMENT,
+            "branch_id 与 project_id 不一致",
+            field="branch_id",
+            reason="branch_project_mismatch",
+            branch_id=branch_id,
+        )
+    if not resolved_project and branch_project:
+        resolved_project = str(branch_project)
+    return branch, resolved_project
+
+
+def _enforce_claim_file_scope(conn: sqlite3.Connection, run: Mapping[str, Any]) -> None:
+    """claim 时校验写 scope 冲突：重叠的活动分支 ⇒ 409 ``file_scope_conflict``。
+
+    - 无 ``branch_id``（非工程 run）⇒ 不检查；
+    - 只读角色（reviewer / merger / researcher）⇒ 不占写 scope（不检查也不阻塞）；
+    - 空 scope = 独占整个项目（与任何活动分支重叠）；
+    - ``merged`` / ``discarded`` 分支已释放 scope，不参与冲突。
+    """
+    branch_id = str(run.get("branch_id") or "").strip()
+    if not branch_id:
+        return
+    if not workspace.run_occupies_write_scope(run.get("role")):
+        return
+    branch = store.get_branch(conn, branch_id)
+    if branch is None:
+        return
+    conflicts = workspace.find_scope_conflicts(
+        conn,
+        project_id=str(branch.get("project_id") or ""),
+        file_scope=branch.get("file_scope") or [],
+        exclude_branch_id=branch_id,
+    )
+    if conflicts:
+        _raise(
+            CODE_FILE_SCOPE_CONFLICT,
+            f"branch={branch_id} 的写 scope 与活动分支重叠",
+            branch_id=branch_id,
+            project_id=str(branch.get("project_id") or ""),
+            file_scope=list(branch.get("file_scope") or []),
+            conflicting_branch_ids=[item["branch_id"] for item in conflicts],
+        )
+
+
 def create_run(
     conn: sqlite3.Connection,
     *,
@@ -433,6 +502,7 @@ def create_run(
     route_id: str = "",
     overrides: Mapping[str, Any] | None = None,
     context: Mapping[str, Any] | None = None,
+    branch_id: str = "",
     catalog: route_sel.RouteCatalog | None = None,
     viewer_owner_uid: str = "",
     now_ms: int,
@@ -464,6 +534,14 @@ def create_run(
     parent_run: dict[str, Any] | None = None
     if parent_id is not None:
         parent_run = _require_run(conn, parent_id, uid)
+    # S2b2：可选 branch_id —— 分支必须存在且可见（owner 隔离）；项目可继承 / 必须一致。
+    bid = str(branch_id or "").strip()
+    branch: dict[str, Any] | None = None
+    effective_project = str(project_id or "").strip() or None
+    if bid:
+        branch, effective_project = _require_branch_for_run(
+            conn, bid, uid, effective_project
+        )
     try:
         resolution = route_sel.resolve_route(
             catalog,
@@ -488,15 +566,36 @@ def create_run(
         )
     except context_sel.ContextError as exc:
         _raise(exc.code, exc.message, **dict(exc.details or {}))
+    run_id = store.new_run_id(int(now_ms))
+    if branch is not None:
+        # 分支保存 current_run_id（CAS）；在插入 run 之前更新：失败时还没写 run 行。
+        try:
+            store.update_branch(
+                conn,
+                bid,
+                expected_version=int(branch["version"]),
+                current_run_id=run_id,
+                now_ms=int(now_ms),
+                commit=False,
+            )
+        except store.VersionConflict:
+            _raise(
+                CODE_INVALID_TRANSITION,
+                "branch_version_conflict",
+                branch_id=bid,
+                reason="branch_version_conflict",
+            )
     run = store.create_run(
         conn,
+        run_id=run_id,
         kind="manual",
         trigger_kind="manual",
         parent_run_id=parent_id,
         owner_profile=str(owner_profile or "").strip(),
         owner_uid=uid,
-        project_id=(str(project_id or "").strip() or None),
+        project_id=effective_project,
         role=str(role or "executor").strip() or "executor",
+        branch_id=bid or None,
         route_id=resolution.route_id,
         route_kind=resolution.route_kind,
         route_snapshot=resolution.snapshot,
@@ -521,6 +620,7 @@ def create_run(
             "project_id": run.get("project_id"),
             "request_id": req,
             "owner_uid": uid,
+            "branch_id": bid or None,
             "route_id": resolution.route_id,
             "route_kind": resolution.route_kind,
             "llm_provider": resolution.llm_provider,
@@ -539,6 +639,22 @@ def create_run(
         actor_uid=uid,
         now_ms=int(now_ms),
     )
+    if branch is not None:
+        _child_append(
+            conn,
+            run["run_id"],
+            EVENT_BRANCH_LINKED,
+            {
+                "branch_id": bid,
+                "project_id": branch.get("project_id"),
+                "head_commit": branch.get("head_commit") or "",
+                "base_snapshot_commit": branch.get("base_snapshot_commit") or "",
+                "workspace_ref": branch.get("workspace_ref") or "",
+                "file_scope": list(branch.get("file_scope") or []),
+            },
+            actor_uid=uid,
+            now_ms=int(now_ms),
+        )
     return {"run": run, "created": True}
 
 
@@ -700,6 +816,9 @@ def claim_run(
             run_id=run["run_id"],
             status=str(run.get("status") or ""),
         )
+    # S2b2：写角色的 run 在 claim 时判 file_scope 冲突（重叠活动分支 ⇒ file_scope_conflict）；
+    # 在任何状态写之前拒绝（不建 attempt、不改 run）。
+    _enforce_claim_file_scope(conn, run)
     expired = _expire_if_due(conn, run, now_ms=stamp)
     if expired is not None:
         run = expired

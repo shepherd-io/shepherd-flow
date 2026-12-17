@@ -66,6 +66,7 @@ from typing import Any, Iterator
 
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import agent_branch_lifecycle, agent_branch_workspace
 from shepherd.flow import agent_run_context, agent_run_lifecycle, agent_run_routes
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import grant_policy
@@ -205,6 +206,8 @@ _IDEM_PATH = {
     "resume_agent_run": "flow.commands.resume_agent_run",
     # 0.3.0 · S2b1 · context manifest（write-once attach）
     "attach_agent_run_context": "flow.commands.attach_agent_run_context",
+    # 0.3.0 · S2b2 · branch + worktree + file_scope
+    "create_agent_branch": "flow.commands.create_agent_branch",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -272,6 +275,15 @@ _REQUIRED_TABLES = {
     "request_stop": ("project_members", "task_claims", "runs", "domain_events"),
     "confirm_stop": ("project_members", "task_claims", "runs", "domain_events"),
     # 0.3.0 · S1a · agent run 生命周期（044 表）
+    # 0.3.0 · S2b2 · branch + worktree + file_scope
+    "create_agent_branch": (
+        "projects",
+        "project_paths",
+        "project_members",
+        "agent_branches",
+        "agent_events",
+        "domain_events",
+    ),
     "create_agent_run": ("agent_runs", "agent_events", "domain_events"),
     "preview_agent_run": ("agent_runs",),
     "claim_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
@@ -446,6 +458,19 @@ _HTTP_STATUS: dict[str, int] = {
     agent_run_lifecycle.CODE_CONTEXT_PATH_TRAVERSAL: 400,
     agent_run_lifecycle.CODE_CONTEXT_MANIFEST_TAMPERED: 409,
     agent_run_lifecycle.CODE_CONTEXT_MANIFEST_IMMUTABLE: 409,
+    # 0.3.0 · S2b2 · branch + worktree + file_scope（码取自 ``flow.agent_branch_workspace``）
+    agent_branch_lifecycle.CODE_AGENT_BRANCH_NOT_FOUND: 404,
+    agent_branch_workspace.CODE_FILE_SCOPE_INVALID: 400,
+    agent_branch_workspace.CODE_FILE_SCOPE_ABSOLUTE_PATH: 400,
+    agent_branch_workspace.CODE_FILE_SCOPE_TRAVERSAL: 400,
+    agent_branch_workspace.CODE_FILE_SCOPE_SYMLINK_ESCAPE: 400,
+    agent_branch_workspace.CODE_FILE_SCOPE_CONFLICT: 409,
+    agent_branch_workspace.CODE_GIT_WORKTREE_UNSUPPORTED: 409,
+    agent_branch_workspace.CODE_WORKSPACE_MODE_NOT_ENGINEERING: 400,
+    agent_branch_workspace.CODE_NOT_GIT_REPOSITORY: 400,
+    agent_branch_workspace.CODE_BASE_COMMIT_INVALID: 400,
+    agent_branch_workspace.CODE_SNAPSHOT_FAILED: 409,
+    agent_branch_workspace.CODE_WORKSPACE_FAILED: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -7767,6 +7792,7 @@ def create_agent_run(
     route_id: str = "",
     overrides: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
+    branch_id: str = "",
     catalog: agent_run_routes.RouteCatalog | None = None,
     request_id: str = "",
     idempotency_key: str = "",
@@ -7800,6 +7826,7 @@ def create_agent_run(
         "route_id": str(route_id or ""),
         "overrides": dict(overrides or {}),
         "context": dict(context or {}),
+        "branch_id": str(branch_id or ""),
     }
     try:
         with _transaction(conn, path=path) as conn:
@@ -7826,6 +7853,7 @@ def create_agent_run(
                     route_id=body["route_id"],
                     overrides=body["overrides"],
                     context=body["context"],
+                    branch_id=body["branch_id"],
                     catalog=catalog,
                     now_ms=now,
                 )
@@ -7846,6 +7874,7 @@ def create_agent_run(
                         "trigger_kind": run["trigger_kind"],
                         "parent_run_id": run.get("parent_run_id"),
                         "request_id": body["request_id"],
+                        "branch_id": run.get("branch_id"),
                         "route_id": run.get("route_id", ""),
                         "route_kind": run.get("route_kind", ""),
                         "llm_model": run.get("llm_model", ""),
@@ -7859,6 +7888,125 @@ def create_agent_run(
                     now_ms=now,
                 )
             result = CommandResult(True, "", 201 if created else 200, run)
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def create_agent_branch(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str = "",
+    name: str = "",
+    file_scope: Any = None,
+    base_commit: str = "",
+    base_checkpoint_id: str = "",
+    base_context_digest: str = "",
+    base_preset_id: str = "",
+    preset_generation: int = 0,
+    coordination_mode: str = "",
+    profile_id: str = "",
+    created_by_run_id: str = "",
+    issue_id: str = "",
+    task_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """创建工程分支（``POST /v1/agent-branches``）。
+
+    0.3.0 · S2b2：解析项目工程仓库 → 探测 worktree 能力（不支持 fail closed：
+    ``git_worktree_unsupported``）→ 归一化 ``file_scope`` → 临时 index 生成
+    ``snapshot_commit``（不改源 index / 工作区）→ 建独立 worktree → 落分支行。
+    任何拒绝都在写库之前（不留下半条分支 / 悬空 worktree）。
+    """
+    now = _now(now_ms)
+    if file_scope is not None and not isinstance(file_scope, (list, tuple)):
+        return _fail(CODE_INVALID_ARGUMENT, "file_scope_not_array", field="file_scope")
+    body = {
+        "project_id": str(project_id or ""),
+        "name": str(name or ""),
+        "file_scope": [str(item) for item in (file_scope or [])],
+        "base_commit": str(base_commit or ""),
+        "base_checkpoint_id": str(base_checkpoint_id or ""),
+        "base_context_digest": str(base_context_digest or ""),
+        "base_preset_id": str(base_preset_id or ""),
+        "preset_generation": int(preset_generation or 0),
+        "coordination_mode": str(coordination_mode or ""),
+        "profile_id": str(profile_id or ""),
+        "created_by_run_id": str(created_by_run_id or ""),
+        "issue_id": str(issue_id or ""),
+        "task_id": str(task_id or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "create_agent_branch")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                conn,
+                now_ms=now,
+                project_id=body["project_id"],
+                action="agent_branch:create",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "create_agent_branch", body, idempotency_key
+            )
+            if early is not None:
+                if early.ok and early.replayed and early.http_status == 201:
+                    return CommandResult(
+                        True, "", 200, early.data, revision=early.revision, replayed=True
+                    )
+                return early
+            try:
+                branch = agent_branch_lifecycle.create_branch(
+                    conn,
+                    viewer_uid=subject.uid,
+                    project_id=body["project_id"],
+                    name=body["name"],
+                    file_scope=file_scope,
+                    base_commit=body["base_commit"],
+                    base_checkpoint_id=body["base_checkpoint_id"],
+                    base_context_digest=body["base_context_digest"],
+                    base_preset_id=body["base_preset_id"],
+                    preset_generation=body["preset_generation"],
+                    coordination_mode=body["coordination_mode"],
+                    profile_id=body["profile_id"],
+                    created_by_run_id=body["created_by_run_id"],
+                    issue_id=body["issue_id"],
+                    task_id=body["task_id"],
+                    now_ms=now,
+                )
+            except agent_branch_lifecycle.BranchError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            _emit(
+                conn,
+                "agent_branch.created",
+                "agent_branch",
+                str(branch["branch_id"]),
+                subject=subject,
+                project_id=body["project_id"],
+                payload={
+                    "branch_id": branch["branch_id"],
+                    "project_id": branch.get("project_id"),
+                    "base_commit": branch.get("base_commit", ""),
+                    "base_snapshot_commit": branch.get("base_snapshot_commit", ""),
+                    "head_commit": branch.get("head_commit", ""),
+                    "file_scope": list(branch.get("file_scope") or []),
+                    "workspace_ref": branch.get("workspace_ref", ""),
+                    "acceptance_state": branch.get("acceptance_state", ""),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(True, "", 201, dict(branch))
             _idem_finish(conn, credential, key, result)
             return result
     except _Unavailable as exc:

@@ -531,6 +531,7 @@ def create_branch(
     created_by_run_id: str | None = None,
     state: str = "open",
     acceptance_state: str = "not_required",
+    head_commit: str = "",
     branch_id: str | None = None,
     now_ms: int | None = None,
     commit: bool = True,
@@ -563,7 +564,7 @@ def create_branch(
             "file_scope_json": guard.dumps(scope),
             "workspace_ref": workspace_ref,
             "state": state_value,
-            "head_commit": "",
+            "head_commit": head_commit,
             "acceptance_state": acceptance,
             "accepted_head_commit": "",
             "accepted_patch_digest": "",
@@ -591,6 +592,20 @@ def get_branch(conn: sqlite3.Connection, branch_id: str) -> dict[str, Any] | Non
         return None
     row = conn.execute(
         "SELECT * FROM agent_branches WHERE branch_id = ?", (str(branch_id or ""),)
+    ).fetchone()
+    return branch_to_dict(row) if row is not None else None
+
+
+def get_visible_branch(
+    conn: sqlite3.Connection, branch_id: str, viewer_uid: str
+) -> dict[str, Any] | None:
+    """按 owner 可见性取分支（不可见与不存在同路 ⇒ ``None``）。"""
+    if not guard.has_table(conn, "agent_branches"):
+        return None
+    visibility, _ = branch_visibility_clause("b")
+    row = conn.execute(
+        f"SELECT b.* FROM agent_branches b WHERE b.branch_id = ? AND {visibility} LIMIT 1",
+        (str(branch_id or ""), str(viewer_uid or ""), str(viewer_uid or ""), str(viewer_uid or "")),
     ).fetchone()
     return branch_to_dict(row) if row is not None else None
 

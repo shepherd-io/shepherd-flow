@@ -99,6 +99,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         # #128 · 项目成员管理（PUT 添加/改角色、DELETE 撤销）
         "PUT /v1/projects/{projectId}/members/{subjectUid}",
         "DELETE /v1/projects/{projectId}/members/{subjectUid}",
+        # 0.3.0 · S2b2 · branch + worktree + file_scope
+        "POST /v1/agent-branches",
         # 0.3.0 · S1a · agent run 生命周期（create / claim / heartbeat / finish / cancel）
         "POST /v1/agent-runs",
         # 0.3.0 · S2a · route 解析预览（只解析不落库）
@@ -359,6 +361,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "DELETE",
         "/v1/projects/prj-1/members/uid-2",
         {"reason": "sample", "expected_revision": 0},
+    ),
+    # 0.3.0 · S2b2：POST /v1/agent-branches 样例给不存在的项目 ⇒ 404 project_not_found
+    # （证明已进业务判定，不是 501）；正面语义由 tests/test_api_agent_branch_workspace.py 覆盖。
+    "POST /v1/agent-branches": (
+        "POST",
+        "/v1/agent-branches",
+        {"project_id": "prj-missing", "file_scope": ["src/app.py"]},
     ),
     # 0.3.0 · S1a · agent run 生命周期：create 样例用不支持的 provider ⇒ 400
     # provider_unsupported（证明已进业务判定）；其余四件对不存在的 run ⇒ 404
