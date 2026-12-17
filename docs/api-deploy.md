@@ -486,6 +486,12 @@ PY
 不给的话令牌能过认证，但建验收 / 落结论会 `403 owner_unknown`（
 `python -m shepherd.api --check` 的 `warnings` 会点名这些 uid）。
 
+**门户换票例外（自动记归属）**：`POST /v1/auth/exchange` 铸出的人类短票会显式写
+`owner_uid` —— 已登记非空归属（如运营手工登记的组织代管）则**沿用**，未登记则记
+**自身**（`owner_uid = uid`，人 = 自承担）。手工 `mint` 的人类/app 凭据仍然
+「不猜归属、空就是空」（fail closed），只有门户换票走这条缺省；
+`--check` 的归属体检只对「active 且未过期、且同 uid 没有非空 owner 行」的凭据报缺。
+
 **认证的三级判定会查账号**（`identities` → `accounts` → 内核身份账本）。三处都查不到
 ⇒ `unauthorized`（fail closed，理由 `账号不在账上`）；查到了但 `status` 不是 active
 ⇒ `account_disabled`。所以两件事必须同时成立，缺一就是 401：

@@ -630,13 +630,23 @@ def mint_for_portal(
 
     身份是否存在由调用方先验（API 层只读身份账本）；这里只负责铸凭据，
     并把有效期夹在 ``[60, PORTAL_MAX_TTL_SECONDS]``。
+
+    ``owner_uid``（#162）：**已登记则沿用，未登记则自承担** ——
+    ``owner_uid_for(conn, uid) or uid``。门户换票的人类缺省就是自己负责
+    （否则验收一律 ``403 owner_unknown``，新装实例开箱不可用）；但运营
+    手工登记过的非空归属（例如组织代管）不会被每次登录悄悄覆盖。
+    这条规则只在门户路径显式给值，``mint_key`` / ``_derive_owner`` 对
+    人类「不猜、空就是空」的签发纪律不变。
     """
     ttl = max(60, min(int(ttl_seconds or PORTAL_DEFAULT_TTL_SECONDS), PORTAL_MAX_TTL_SECONDS))
     conn = connect_for_write()
     if conn is None:
         raise RuntimeError("flow_db_unavailable")
     try:
-        token = mint_key(conn, uid, aud=aud, label=label, ttl_seconds=ttl)
+        owner_uid = owner_uid_for(conn, uid) or str(uid or "").strip()
+        token = mint_key(
+            conn, uid, aud=aud, label=label, owner_uid=owner_uid, ttl_seconds=ttl
+        )
         conn.commit()
         return token, ttl
     finally:

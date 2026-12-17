@@ -30,6 +30,7 @@ import pytest
 from _api_world import AUDIENCE, World
 
 from shepherd import agent_enrollment, identity_lookup
+from shepherd.api import db as api_db
 from shepherd.flow import credentials
 from shepherd.identity_store import IdentityStore
 
@@ -514,6 +515,14 @@ def test_portal_exchange_still_human_only(world, env, monkeypatch):
     assert human_attempt.status == 200, human_attempt.payload
     assert human_attempt.payload["uid"] == owner_uid
     assert human_attempt.payload["audience"] == AUDIENCE
+    # #162：门户换票写归属 ⇒ 人类 uid 不再被体检报「未登记」（此前 make_owner 的
+    # 旧空行也会让 owner_unknown 一直挂着）
+    conn = sqlite3.connect(world.db_path)
+    try:
+        assert credentials.owner_uid_for(conn, owner_uid) == owner_uid
+        assert owner_uid not in api_db.agent_key_owner_report(conn)["missing_owner_uids"]
+    finally:
+        conn.close()
 
 
 def test_portal_exchange_does_not_accept_bootstrap_token(world, env, monkeypatch):
