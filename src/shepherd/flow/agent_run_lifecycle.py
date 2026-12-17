@@ -1,4 +1,4 @@
-"""子智能体 run 生命周期引擎（0.3.0 · S1a：create / claim / lease / heartbeat / cancel）。
+"""子智能体 run 生命周期引擎（0.3.0 · S1a 生命周期 + S1b 恢复语义）。
 
 Design: docs/design/agent-branches.md
 Contract: docs/contracts/api-v1.yaml（``/v1/agent-runs`` 资源与 attempt 生命周期）
@@ -28,12 +28,29 @@ Contract: docs/contracts/api-v1.yaml（``/v1/agent-runs`` 资源与 attempt 生�
   capability 闸门，非 ``native`` 一律 fail closed（``provider_unsupported``），
   **在 claim 之前**拒绝、不建 attempt。
 
-不做的（切片边界）：checkpoint / effect / reconcile / pause / resume（S1b）；
-branch / worktree / route / context（S2）；cron（S3）。
+不做的（切片边界）：branch / worktree / route / context（S2）；cron（S3）。
+
+S1b 恢复语义（checkpoint / effect / pause / resume）：
+
+- **checkpoint**：``step`` / ``effect`` / ``manual`` 边界落盘（``prepared``），verify 后才
+  是 ``verified``；只有 ``verified`` 可 resume，``prepared`` / ``invalid`` 一律拒绝。
+  ``(run_id, idempotency_key)`` 幂等；存 ``state_json`` / ``state_ref`` /
+  ``state_digest`` / ``step_key``（current_step），**不存 CoT**。
+- **effect**：先写 ``intent`` → 执行 → ``confirmed`` / ``not_applied`` / ``unknown``；
+  ``effect_key`` 幂等；``confirmed`` 不重放；``not_applied`` 可重试；``unknown`` 必须先
+  显式 reconcile，否则阻塞 resume / 完成（:func:`has_unknown_effect`）。
+- **pause / resume**：``pause`` 只记请求（``paused_at_ms``），在下一个 checkpoint 边界
+  生效（active attempt → ``interrupted``、run → ``interrupted``）；``resume`` 只能从
+  ``verified`` checkpoint 起新 attempt（``trigger_kind=resume``，记录
+  ``resume_from_checkpoint_id`` / ``resume_request_id``）；pause / resume 不级联；
+  ``waiting`` + ``budget_exhausted`` 不判失败，resume 需显式授权。
+- **恢复入口拒绝**：无 verified checkpoint、存在 unknown effect、run 已终态。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
@@ -51,6 +68,14 @@ CODE_ALREADY_TERMINAL = "already_terminal"
 #: 与 ``flow/lifecycle_actions.py::CODE_INVALID_TRANSITION`` 同字面量。
 CODE_INVALID_TRANSITION = "invalid_transition"
 CODE_INVALID_ARGUMENT = "invalid_argument"
+#: S1b · checkpoint / effect / resume 拒绝码。
+CODE_CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
+CODE_CHECKPOINT_NOT_VERIFIED = "checkpoint_not_verified"
+CODE_NO_VERIFIED_CHECKPOINT = "no_verified_checkpoint"
+CODE_EFFECT_NOT_FOUND = "effect_not_found"
+CODE_EFFECT_ALREADY_CONFIRMED = "effect_already_confirmed"
+CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE = "effect_unknown_requires_reconcile"
+CODE_UNKNOWN_EFFECT = "unknown_effect"
 
 # ── 租约 / capability 策略常量 ─────────────────────────────────────────────
 
@@ -86,6 +111,15 @@ EVENT_RUN_WAITING = "run.waiting"
 EVENT_RUN_CANCELLED = "run.cancelled"
 EVENT_RUN_CANCEL_IGNORED = "run.cancel_ignored"
 EVENT_ATTEMPT_STALE = "attempt.stale"
+EVENT_CHECKPOINT_CREATED = "checkpoint.created"
+EVENT_CHECKPOINT_VERIFIED = "checkpoint.verified"
+EVENT_CHECKPOINT_INVALIDATED = "checkpoint.invalidated"
+EVENT_EFFECT_INTENT = "effect.intent"
+EVENT_EFFECT_RESOLVED = "effect.resolved"
+EVENT_EFFECT_RECONCILED = "effect.reconciled"
+EVENT_RUN_PAUSE_REQUESTED = "run.pause_requested"
+EVENT_RUN_PAUSED = "run.paused"
+EVENT_RUN_RESUMED = "run.resumed"
 
 
 @dataclass(frozen=True)
@@ -453,6 +487,17 @@ def claim_run(
             previous_status=previous,
             status="running",
         )
+    if previous == "interrupted" and run.get("paused_at_ms") is not None:
+        # 暂停边界后必须走 resume（从 verified checkpoint 起 resume attempt），
+        # 不能拿 claim 绕过 checkpoint / effect 闸门。
+        _raise(
+            CODE_INVALID_TRANSITION,
+            f"run={run['run_id']} 已暂停，请用 resume",
+            run_id=run["run_id"],
+            previous_status=previous,
+            status="running",
+            reason="paused_use_resume",
+        )
     trigger = "start" if previous == "queued" else "reclaim"
     lease_expires = stamp + LEASE_MS
     attempt_id = store.new_attempt_id(stamp)
@@ -595,6 +640,14 @@ def finish_attempt(
     stamp = int(now_ms)
     run = _require_run(conn, run_id, viewer_uid)
     attempt = _require_live_attempt(conn, run, attempt_id, now_ms=stamp)
+    if target in ("succeeded", "failed") and has_unknown_effect(conn, run["run_id"]):
+        # unknown effect 必须先显式 reconcile 才能完成（设计 §18.2）。
+        _raise(
+            CODE_UNKNOWN_EFFECT,
+            f"run={run['run_id']} 存在 unknown effect，需先 reconcile",
+            run_id=run["run_id"],
+            reason="unknown_effect",
+        )
     attempt_id_s = str(attempt["attempt_id"])
     attempt_status = ATTEMPT_FINISH_STATUS[target]
     terminal = target in RUN_TERMINAL_STATUSES
@@ -742,15 +795,773 @@ def cancel_run(
     }
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# S1b · 恢复语义：checkpoint / effect / reconcile / pause / resume
+# ══════════════════════════════════════════════════════════════════════════
+
+CHECKPOINT_KINDS_ALLOWED: tuple[str, ...] = tuple(store.CHECKPOINT_KINDS)
+EFFECT_RESOLVE_STATUSES: tuple[str, ...] = ("confirmed", "not_applied", "unknown")
+EFFECT_RECONCILE_STATUSES: tuple[str, ...] = ("confirmed", "not_applied")
+RUN_RESUMABLE_STATUSES: tuple[str, ...] = ("interrupted", "waiting")
+
+
+def _state_digest(state: dict[str, Any]) -> str:
+    """``state`` 的稳定摘要（排序键 + SHA-256）；用于审计与 resume 依据。"""
+    blob = json.dumps(
+        state, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def has_unknown_effect(conn: sqlite3.Connection, run_id: str) -> bool:
+    """该 run 是否存在未对账的 ``unknown`` effect（恢复入口的拒绝依据）。"""
+    return store.has_unknown_effect(conn, str(run_id))
+
+
+def _require_checkpoint(
+    conn: sqlite3.Connection, run_id: str, checkpoint_id: str
+) -> dict[str, Any]:
+    cp = store.get_checkpoint(conn, str(checkpoint_id or ""))
+    if cp is None or str(cp.get("run_id") or "") != str(run_id):
+        _raise(
+            CODE_CHECKPOINT_NOT_FOUND,
+            f"checkpoint_not_found:{checkpoint_id}",
+            checkpoint_id=str(checkpoint_id or ""),
+            run_id=str(run_id),
+        )
+    assert cp is not None  # noqa: S101
+    return cp
+
+
+def create_checkpoint(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    kind: str = "step",
+    step_key: str = "",
+    state: dict[str, Any] | None = None,
+    state_ref: str = "",
+    state_digest: str = "",
+    definition_digest: str = "",
+    idempotency_key: str = "",
+    attempt_id: str = "",
+    now_ms: int,
+) -> dict[str, Any]:
+    """落一个恢复边界（``prepared``）。``(run_id, idempotency_key)`` 幂等。
+
+    - ``kind`` ∈ ``step`` / ``effect`` / ``manual`` / ``dry_run``；
+    - 只存显式 ``state``（不抓 CoT）；缺 ``state_digest`` 时按规范 JSON 计算 SHA-256；
+    - 若 run 已有 ``paused_at_ms``（pause 请求），**在本 checkpoint 边界生效**：
+      active attempt → ``interrupted``、run → ``interrupted``（事件 ``run.paused``）。
+    """
+    stamp = int(now_ms)
+    kind_s = str(kind or "step").strip() or "step"
+    if kind_s not in CHECKPOINT_KINDS_ALLOWED:
+        _raise(
+            CODE_INVALID_ARGUMENT,
+            f"invalid_kind:{kind_s}",
+            field="kind",
+            allowed=list(CHECKPOINT_KINDS_ALLOWED),
+        )
+    if state is not None and not isinstance(state, dict):
+        _raise(CODE_INVALID_ARGUMENT, "state_not_object", field="state")
+    run = _require_run(conn, run_id, viewer_uid)
+    run_id_s = str(run["run_id"])
+    key = str(idempotency_key or "").strip()
+    if key:
+        existing = store.get_checkpoint_by_idempotency_key(conn, run_id_s, key)
+        if existing is not None:
+            return {
+                "checkpoint": existing,
+                "run": run,
+                "created": False,
+                "paused": False,
+            }
+    if str(run.get("status") or "") in RUN_TERMINAL_STATUSES:
+        _raise(
+            CODE_ALREADY_TERMINAL,
+            f"run={run_id_s} 已终态（{run.get('status')}）",
+            run_id=run_id_s,
+            status=str(run.get("status") or ""),
+        )
+    run = _expire_if_due(conn, run, now_ms=stamp) or run
+    previous = str(run.get("status") or "")
+    if previous == "running" and run.get("paused_at_ms") is not None:
+        pass  # 本 checkpoint 就是暂停边界
+    elif previous != "running":
+        _raise(
+            CODE_INVALID_TRANSITION,
+            f"run={run_id_s} 状态 {previous} 不可落 checkpoint",
+            run_id=run_id_s,
+            previous_status=previous,
+            status="running",
+        )
+    attempt_s = str(attempt_id or run.get("active_attempt_id") or "").strip()
+    if attempt_s:
+        attempt = store.get_attempt(conn, attempt_s)
+        if (
+            attempt is None
+            or str(attempt.get("run_id") or "") != run_id_s
+            or attempt.get("status") != "active"
+        ):
+            _raise(
+                CODE_STALE_ATTEMPT,
+                f"attempt={attempt_s} 不是 run={run_id_s} 的 active attempt",
+                attempt_id=attempt_s,
+                run_id=run_id_s,
+            )
+        assert attempt is not None  # noqa: S101
+        if _lease_expired(attempt, stamp):
+            _mark_stale(conn, run, attempt, now_ms=stamp)
+            _raise(
+                CODE_STALE_ATTEMPT,
+                f"attempt={attempt_s} 租约已过期",
+                attempt_id=attempt_s,
+                lease_expires_at_ms=attempt.get("lease_expires_at_ms"),
+            )
+    payload_state = dict(state or {})
+    digest = str(state_digest or "").strip() or (
+        _state_digest(payload_state) if payload_state else ""
+    )
+    cp = store.create_checkpoint(
+        conn,
+        run_id_s,
+        attempt_id=attempt_s,
+        kind=kind_s,
+        status="prepared",
+        step_key=str(step_key or "").strip(),
+        state=payload_state,
+        state_ref=str(state_ref or ""),
+        state_digest=digest,
+        definition_digest=str(definition_digest or ""),
+        idempotency_key=key,
+        now_ms=stamp,
+        commit=False,
+    )
+    _child_append(
+        conn,
+        run_id_s,
+        EVENT_CHECKPOINT_CREATED,
+        {
+            "checkpoint_id": cp["checkpoint_id"],
+            "seq": cp["seq"],
+            "kind": cp["kind"],
+            "step_key": cp["step_key"],
+            "idempotency_key": key,
+            "state_digest": cp["state_digest"],
+            "attempt_id": attempt_s or None,
+        },
+        actor_uid=str(viewer_uid),
+        now_ms=stamp,
+    )
+    paused = False
+    run_after = run
+    if run.get("paused_at_ms") is not None:
+        active = store.get_active_attempt(conn, run_id_s)
+        active_id = str(active["attempt_id"]) if active is not None else None
+        if active is not None:
+            store.update_attempt(
+                conn,
+                str(active["attempt_id"]),
+                expected_status="active",
+                status="interrupted",
+                ended_at_ms=stamp,
+                error_code="paused",
+                error_summary="paused at checkpoint boundary",
+                commit=False,
+            )
+        run_after = store.update_run(
+            conn,
+            run_id_s,
+            expected_version=int(run["version"]),
+            status="interrupted",
+            active_attempt_id=None,
+            last_heartbeat_at_ms=stamp,
+            commit=False,
+        )
+        _child_append(
+            conn,
+            run_id_s,
+            EVENT_RUN_PAUSED,
+            {
+                "previous_status": "running",
+                "status": "interrupted",
+                "checkpoint_id": cp["checkpoint_id"],
+                "attempt_id": active_id,
+                "paused_at_ms": run.get("paused_at_ms"),
+                "effective_at_ms": stamp,
+            },
+            actor_uid=str(viewer_uid),
+            now_ms=stamp,
+        )
+        paused = True
+    return {"checkpoint": cp, "run": run_after, "created": True, "paused": paused}
+
+
+def verify_checkpoint(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    checkpoint_id: str,
+    now_ms: int,
+) -> dict[str, Any]:
+    """``prepared → verified``（只有 verified 可 resume；重复 verify 幂等）。"""
+    stamp = int(now_ms)
+    run = _require_run(conn, run_id, viewer_uid)
+    run_id_s = str(run["run_id"])
+    cp = _require_checkpoint(conn, run_id_s, checkpoint_id)
+    if cp["status"] == "verified":
+        return {"checkpoint": cp, "run": run, "verified": False}
+    if cp["status"] != "prepared":
+        _raise(
+            CODE_INVALID_TRANSITION,
+            f"checkpoint={cp['checkpoint_id']} 状态 {cp['status']} 不可 verify",
+            checkpoint_id=cp["checkpoint_id"],
+            checkpoint_status=str(cp["status"]),
+        )
+    cp_after = store.mark_checkpoint_verified(
+        conn,
+        cp["checkpoint_id"],
+        verified_by_uid=str(viewer_uid),
+        now_ms=stamp,
+        commit=False,
+    )
+    run_after = run
+    if str(run.get("status") or "") not in RUN_TERMINAL_STATUSES:
+        run_after = store.update_run(
+            conn,
+            run_id_s,
+            expected_version=int(run["version"]),
+            current_checkpoint_id=cp["checkpoint_id"],
+            commit=False,
+        )
+    _child_append(
+        conn,
+        run_id_s,
+        EVENT_CHECKPOINT_VERIFIED,
+        {
+            "checkpoint_id": cp["checkpoint_id"],
+            "seq": cp["seq"],
+            "step_key": cp["step_key"],
+            "state_digest": cp["state_digest"],
+        },
+        actor_uid=str(viewer_uid),
+        now_ms=stamp,
+    )
+    return {"checkpoint": cp_after, "run": run_after, "verified": True}
+
+
+def invalidate_checkpoint(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    checkpoint_id: str,
+    reason: str = "",
+    now_ms: int,
+) -> dict[str, Any]:
+    """``prepared → invalid``（仅审计；已 verified 不可再改）。"""
+    stamp = int(now_ms)
+    run = _require_run(conn, run_id, viewer_uid)
+    run_id_s = str(run["run_id"])
+    cp = _require_checkpoint(conn, run_id_s, checkpoint_id)
+    if cp["status"] == "invalid":
+        return {"checkpoint": cp, "run": run}
+    if cp["status"] != "prepared":
+        _raise(
+            CODE_INVALID_TRANSITION,
+            f"checkpoint={cp['checkpoint_id']} 状态 {cp['status']} 不可 invalidate",
+            checkpoint_id=cp["checkpoint_id"],
+            checkpoint_status=str(cp["status"]),
+        )
+    cp_after = store.mark_checkpoint_invalid(
+        conn, cp["checkpoint_id"], now_ms=stamp, commit=False
+    )
+    run_after = run
+    if str(run.get("current_checkpoint_id") or "") == str(cp["checkpoint_id"]) and str(
+        run.get("status") or ""
+    ) not in RUN_TERMINAL_STATUSES:
+        run_after = store.update_run(
+            conn,
+            run_id_s,
+            expected_version=int(run["version"]),
+            current_checkpoint_id=None,
+            commit=False,
+        )
+    _child_append(
+        conn,
+        run_id_s,
+        EVENT_CHECKPOINT_INVALIDATED,
+        {
+            "checkpoint_id": cp["checkpoint_id"],
+            "seq": cp["seq"],
+            "reason": str(reason or ""),
+        },
+        actor_uid=str(viewer_uid),
+        now_ms=stamp,
+    )
+    return {"checkpoint": cp_after, "run": run_after}
+
+
+def record_effect_intent(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    effect_key: str,
+    kind: str = "",
+    target_ref: str = "",
+    checkpoint_id: str | None = None,
+    step_key: str = "",
+    idempotency_key: str = "",
+    now_ms: int,
+) -> dict[str, Any]:
+    """登记外部副作用意图（``intent``）；``(run_id, effect_key)`` 幂等。
+
+    返回 ``{"effect", "created", "retryable", "requires_reconcile"}``：
+    - 重复 ``effect_key`` ⇒ ``created=False`` 返回原行（不覆盖状态）；
+    - ``confirmed`` 不重放（``retryable=False``）；
+    - ``not_applied`` 才允许重试（``retryable=True``）；
+    - ``unknown`` 必须显式 reconcile（``requires_reconcile=True``）。
+    """
+    stamp = int(now_ms)
+    key = str(effect_key or "").strip()
+    if not key:
+        _raise(CODE_INVALID_ARGUMENT, "effect_key_required", field="effect_key")
+    run = _require_run(conn, run_id, viewer_uid)
+    run_id_s = str(run["run_id"])
+    if str(run.get("status") or "") in RUN_TERMINAL_STATUSES:
+        _raise(
+            CODE_ALREADY_TERMINAL,
+            f"run={run_id_s} 已终态（{run.get('status')}）",
+            run_id=run_id_s,
+            status=str(run.get("status") or ""),
+        )
+    existing = store.get_effect(conn, run_id_s, key)
+    if existing is not None:
+        status = str(existing.get("status") or "")
+        return {
+            "effect": existing,
+            "created": False,
+            "retryable": status == "not_applied",
+            "requires_reconcile": status == "unknown",
+        }
+    effect, created = store.record_effect_intent(
+        conn,
+        run_id_s,
+        key,
+        kind=str(kind or ""),
+        target_ref=str(target_ref or ""),
+        checkpoint_id=(str(checkpoint_id).strip() or None) if checkpoint_id else None,
+        step_key=str(step_key or ""),
+        idempotency_key=str(idempotency_key or ""),
+        now_ms=stamp,
+        commit=False,
+    )
+    if created:
+        _child_append(
+            conn,
+            run_id_s,
+            EVENT_EFFECT_INTENT,
+            {
+                "effect_id": effect["effect_id"],
+                "effect_key": key,
+                "kind": effect.get("kind", ""),
+                "target_ref": effect.get("target_ref", ""),
+                "checkpoint_id": effect.get("checkpoint_id"),
+                "step_key": effect.get("step_key", ""),
+            },
+            actor_uid=str(viewer_uid),
+            now_ms=stamp,
+        )
+    return {
+        "effect": effect,
+        "created": created,
+        "retryable": False,
+        "requires_reconcile": False,
+    }
+
+
+def resolve_effect(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    effect_key: str,
+    status: str,
+    evidence_ref: str = "",
+    checkpoint_id: str | None = None,
+    now_ms: int,
+) -> dict[str, Any]:
+    """落 effect 结果（``confirmed`` / ``not_applied`` / ``unknown``）。
+
+    ``confirmed`` 终态不可再改（不重放）；``unknown`` 只能走
+    :func:`reconcile_effect`；``not_applied`` 可重试后再 resolve。
+    """
+    stamp = int(now_ms)
+    value = str(status or "").strip()
+    if value not in EFFECT_RESOLVE_STATUSES:
+        _raise(
+            CODE_INVALID_ARGUMENT,
+            f"invalid_effect_status:{value}",
+            field="status",
+            allowed=list(EFFECT_RESOLVE_STATUSES),
+        )
+    run = _require_run(conn, run_id, viewer_uid)
+    run_id_s = str(run["run_id"])
+    key = str(effect_key or "").strip()
+    existing = store.get_effect(conn, run_id_s, key)
+    if existing is None:
+        _raise(
+            CODE_EFFECT_NOT_FOUND,
+            f"effect_not_found:{run_id_s}:{key}",
+            run_id=run_id_s,
+            effect_key=key,
+        )
+    assert existing is not None  # noqa: S101
+    previous = str(existing.get("status") or "")
+    if previous == "confirmed":
+        _raise(
+            CODE_EFFECT_ALREADY_CONFIRMED,
+            f"effect={key} 已 confirmed，不重放",
+            run_id=run_id_s,
+            effect_key=key,
+            status=previous,
+        )
+    if previous == "unknown":
+        _raise(
+            CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE,
+            f"effect={key} 处于 unknown，需显式 reconcile",
+            run_id=run_id_s,
+            effect_key=key,
+            status=previous,
+        )
+    effect = store.resolve_effect(
+        conn,
+        run_id_s,
+        key,
+        status=value,
+        evidence_ref=str(evidence_ref or ""),
+        reconciled_by_uid=str(viewer_uid),
+        checkpoint_id=(str(checkpoint_id).strip() or None) if checkpoint_id else None,
+        now_ms=stamp,
+        commit=False,
+    )
+    _child_append(
+        conn,
+        run_id_s,
+        EVENT_EFFECT_RESOLVED,
+        {
+            "effect_id": effect["effect_id"],
+            "effect_key": key,
+            "previous_status": previous,
+            "status": value,
+            "evidence_ref": str(evidence_ref or ""),
+        },
+        actor_uid=str(viewer_uid),
+        now_ms=stamp,
+    )
+    return {"effect": effect, "previous_status": previous}
+
+
+def reconcile_effect(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    effect_key: str,
+    status: str,
+    evidence_ref: str = "",
+    checkpoint_id: str | None = None,
+    now_ms: int,
+) -> dict[str, Any]:
+    """显式对账 ``unknown`` effect → ``confirmed`` / ``not_applied``。"""
+    stamp = int(now_ms)
+    value = str(status or "").strip()
+    if value not in EFFECT_RECONCILE_STATUSES:
+        _raise(
+            CODE_INVALID_ARGUMENT,
+            f"invalid_reconcile_status:{value}",
+            field="status",
+            allowed=list(EFFECT_RECONCILE_STATUSES),
+        )
+    run = _require_run(conn, run_id, viewer_uid)
+    run_id_s = str(run["run_id"])
+    key = str(effect_key or "").strip()
+    existing = store.get_effect(conn, run_id_s, key)
+    if existing is None:
+        _raise(
+            CODE_EFFECT_NOT_FOUND,
+            f"effect_not_found:{run_id_s}:{key}",
+            run_id=run_id_s,
+            effect_key=key,
+        )
+    assert existing is not None  # noqa: S101
+    previous = str(existing.get("status") or "")
+    if previous != "unknown":
+        _raise(
+            CODE_INVALID_TRANSITION,
+            f"effect={key} 状态 {previous} 不是 unknown，无需 reconcile",
+            run_id=run_id_s,
+            effect_key=key,
+            previous_status=previous,
+            reason="effect_not_unknown",
+        )
+    effect = store.resolve_effect(
+        conn,
+        run_id_s,
+        key,
+        status=value,
+        evidence_ref=str(evidence_ref or ""),
+        reconciled_by_uid=str(viewer_uid),
+        checkpoint_id=(str(checkpoint_id).strip() or None) if checkpoint_id else None,
+        now_ms=stamp,
+        commit=False,
+    )
+    _child_append(
+        conn,
+        run_id_s,
+        EVENT_EFFECT_RECONCILED,
+        {
+            "effect_id": effect["effect_id"],
+            "effect_key": key,
+            "previous_status": "unknown",
+            "status": value,
+            "evidence_ref": str(evidence_ref or ""),
+        },
+        actor_uid=str(viewer_uid),
+        now_ms=stamp,
+    )
+    return {"effect": effect, "previous_status": "unknown"}
+
+
+def pause_run(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    reason: str = "",
+    now_ms: int,
+) -> dict[str, Any]:
+    """请求暂停：只记 ``paused_at_ms``，在下一个 checkpoint 边界生效（不级联）。"""
+    stamp = int(now_ms)
+    run = _require_run(conn, run_id, viewer_uid)
+    run_id_s = str(run["run_id"])
+    if str(run.get("status") or "") in RUN_TERMINAL_STATUSES:
+        _raise(
+            CODE_ALREADY_TERMINAL,
+            f"run={run_id_s} 已终态（{run.get('status')}）",
+            run_id=run_id_s,
+            status=str(run.get("status") or ""),
+        )
+    if run.get("paused_at_ms") is not None:
+        return {"run": run, "newly_paused": False}
+    run = _expire_if_due(conn, run, now_ms=stamp) or run
+    previous = str(run.get("status") or "")
+    if previous not in ("queued", "running", "waiting"):
+        _raise(
+            CODE_INVALID_TRANSITION,
+            f"run={run_id_s} 状态 {previous} 不可 pause",
+            run_id=run_id_s,
+            previous_status=previous,
+            reason="not_pauseable",
+        )
+    run_after = store.update_run(
+        conn,
+        run_id_s,
+        expected_version=int(run["version"]),
+        paused_at_ms=stamp,
+        commit=False,
+    )
+    _child_append(
+        conn,
+        run_id_s,
+        EVENT_RUN_PAUSE_REQUESTED,
+        {
+            "previous_status": previous,
+            "status": previous,
+            "paused_at_ms": stamp,
+            "reason": str(reason or ""),
+            "effective": "next_checkpoint_boundary",
+        },
+        actor_uid=str(viewer_uid),
+        now_ms=stamp,
+    )
+    return {"run": run_after, "newly_paused": True}
+
+
+def resume_run(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    checkpoint_id: str = "",
+    worker_id: str = "",
+    resume_request_id: str = "",
+    authorization_ref: str = "",
+    provider: str = "native",
+    now_ms: int,
+) -> dict[str, Any]:
+    """从 verified checkpoint 起新 attempt（``trigger_kind=resume``）。
+
+    拒绝：run 已终态、无 verified checkpoint（``prepared`` / ``invalid`` 同样拒绝）、
+    存在 unknown effect、run 仍在 running；``waiting(budget_exhausted)`` 需
+    ``authorization_ref``（预算耗尽转 waiting，不判 failed）。不级联子 run。
+    """
+    require_provider(provider)
+    stamp = int(now_ms)
+    run = _require_run(conn, run_id, viewer_uid)
+    run_id_s = str(run["run_id"])
+    status = str(run.get("status") or "")
+    if status in RUN_TERMINAL_STATUSES:
+        _raise(
+            CODE_ALREADY_TERMINAL,
+            f"run={run_id_s} 已终态（{status}）",
+            run_id=run_id_s,
+            status=status,
+        )
+    expired = _expire_if_due(conn, run, now_ms=stamp)
+    if expired is not None:
+        run = expired
+        status = str(run.get("status") or "")
+    if status == "running":
+        _raise(
+            CODE_ALREADY_CLAIMED,
+            f"run={run_id_s} 仍在运行",
+            run_id=run_id_s,
+            active_attempt_id=run.get("active_attempt_id"),
+            status=status,
+        )
+    if status not in RUN_RESUMABLE_STATUSES:
+        _raise(
+            CODE_INVALID_TRANSITION,
+            f"run={run_id_s} 状态 {status} 不可 resume",
+            run_id=run_id_s,
+            previous_status=status,
+            status="running",
+        )
+    waiting_reason = str(run.get("waiting_reason") or "")
+    auth_ref = str(authorization_ref or "").strip()
+    if status == "waiting" and waiting_reason == "budget_exhausted" and not auth_ref:
+        _raise(
+            CODE_INVALID_ARGUMENT,
+            "authorization_ref_required",
+            field="authorization_ref",
+            reason="budget_exhausted_requires_authorization",
+        )
+    cp_id = str(checkpoint_id or run.get("current_checkpoint_id") or "").strip()
+    if not cp_id:
+        _raise(
+            CODE_NO_VERIFIED_CHECKPOINT,
+            f"run={run_id_s} 没有可用的 verified checkpoint",
+            run_id=run_id_s,
+            reason="no_verified_checkpoint",
+        )
+    cp = _require_checkpoint(conn, run_id_s, cp_id)
+    if cp["status"] != "verified":
+        _raise(
+            CODE_CHECKPOINT_NOT_VERIFIED,
+            f"checkpoint={cp_id} 状态 {cp['status']} 不可作为恢复点",
+            run_id=run_id_s,
+            checkpoint_id=cp_id,
+            checkpoint_status=str(cp["status"]),
+            reason="checkpoint_not_verified",
+        )
+    if has_unknown_effect(conn, run_id_s):
+        _raise(
+            CODE_UNKNOWN_EFFECT,
+            f"run={run_id_s} 存在 unknown effect，需先 reconcile",
+            run_id=run_id_s,
+            reason="unknown_effect",
+        )
+    worker = str(worker_id or "").strip()
+    attempt_id = store.new_attempt_id(stamp)
+    lease_expires = stamp + LEASE_MS
+    conn.execute("SAVEPOINT agent_run_resume")
+    try:
+        run_after = store.update_run(
+            conn,
+            run_id_s,
+            expected_version=int(run["version"]),
+            status="running",
+            active_attempt_id=attempt_id,
+            paused_at_ms=None,
+            waiting_reason="",
+            error_code="",
+            error_summary="",
+            current_checkpoint_id=cp_id,
+            last_heartbeat_at_ms=stamp,
+            started_at_ms=(
+                int(run["started_at_ms"]) if run.get("started_at_ms") is not None else stamp
+            ),
+            commit=False,
+        )
+        attempt = store.create_attempt(
+            conn,
+            run_id_s,
+            attempt_id=attempt_id,
+            status="active",
+            trigger_kind="resume",
+            worker_id=worker,
+            lease_expires_at_ms=lease_expires,
+            heartbeat_at_ms=stamp,
+            started_at_ms=stamp,
+            resume_from_checkpoint_id=cp_id,
+            resume_request_id=str(resume_request_id or ""),
+            commit=False,
+        )
+    except (store.VersionConflict, sqlite3.IntegrityError) as exc:
+        conn.execute("ROLLBACK TO SAVEPOINT agent_run_resume")
+        conn.execute("RELEASE SAVEPOINT agent_run_resume")
+        _raise(
+            CODE_ALREADY_CLAIMED,
+            f"run={run_id_s} 已被领取（CAS / 唯一 active 约束）",
+            run_id=run_id_s,
+            reason=type(exc).__name__,
+        )
+    conn.execute("RELEASE SAVEPOINT agent_run_resume")
+    _child_append(
+        conn,
+        run_id_s,
+        EVENT_RUN_RESUMED,
+        {
+            "previous_status": status,
+            "status": "running",
+            "attempt_id": attempt_id,
+            "attempt_no": attempt["attempt_no"],
+            "checkpoint_id": cp_id,
+            "worker_id": worker,
+            "resume_request_id": str(resume_request_id or ""),
+            "waiting_reason": waiting_reason,
+            "authorization_ref": auth_ref,
+        },
+        actor_uid=str(viewer_uid),
+        now_ms=stamp,
+    )
+    return {"run": run_after, "attempt": attempt, "checkpoint": cp}
+
+
 __all__ = [
     "ATTEMPT_FINISH_STATUS",
+    "CHECKPOINT_KINDS_ALLOWED",
     "EVENT_ATTEMPT_STALE",
+    "EVENT_CHECKPOINT_CREATED",
+    "EVENT_CHECKPOINT_INVALIDATED",
+    "EVENT_CHECKPOINT_VERIFIED",
+    "EVENT_EFFECT_INTENT",
+    "EVENT_EFFECT_RECONCILED",
+    "EVENT_EFFECT_RESOLVED",
     "EVENT_RUN_CANCEL_IGNORED",
     "EVENT_RUN_CANCELLED",
     "EVENT_RUN_CLAIMED",
     "EVENT_RUN_CREATED",
     "EVENT_RUN_FAILED",
     "EVENT_RUN_INTERRUPTED",
+    "EVENT_RUN_PAUSED",
+    "EVENT_RUN_PAUSE_REQUESTED",
+    "EVENT_RUN_RESUMED",
     "EVENT_RUN_SUCCEEDED",
     "EVENT_RUN_WAITING",
     "FINISH_STATUSES",
@@ -759,12 +1570,22 @@ __all__ = [
     "LifecycleError",
     "PROVIDERS_SUPPORTED",
     "RUN_CLAIMABLE_STATUSES",
+    "RUN_RESUMABLE_STATUSES",
     "RUN_TERMINAL_STATUSES",
     "WAITING_REASONS_REQUIRED",
     "cancel_run",
     "claim_run",
+    "create_checkpoint",
     "create_run",
     "finish_attempt",
+    "has_unknown_effect",
     "heartbeat_run",
+    "invalidate_checkpoint",
+    "pause_run",
+    "reconcile_effect",
+    "record_effect_intent",
     "require_provider",
+    "resolve_effect",
+    "resume_run",
+    "verify_checkpoint",
 ]

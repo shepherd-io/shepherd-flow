@@ -1363,7 +1363,10 @@ def list_agent_runs(
 def get_agent_run(
     conn: sqlite3.Connection, run_id: str, uid: str
 ) -> dict[str, Any] | None:
-    """run 详情：run + attempts（升序）+ events（seq 升序）；不可见 ⇒ ``None``。"""
+    """run 详情：run + attempts（升序）+ events（seq 升序）+ checkpoints + effects。
+
+    0.3.0 S1b 起详情带 ``checkpoints``（含 state 正文）与 ``effects``（对账状态）。
+    """
     row = _agent_run_row(conn, run_id, uid)
     if row is None:
         return None
@@ -1373,6 +1376,8 @@ def get_agent_run(
         "run": run,
         "attempts": branch_store.list_attempts(conn, run_id_s),
         "events": branch_store.list_events(conn, run_id_s),
+        "checkpoints": branch_store.list_checkpoints(conn, run_id_s),
+        "effects": branch_store.list_effects(conn, run_id_s),
     }
 
 

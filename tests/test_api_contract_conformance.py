@@ -105,6 +105,15 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/agent-runs/{runId}/heartbeat",
         "POST /v1/agent-runs/{runId}/attempts/{attemptId}/finish",
         "POST /v1/agent-runs/{runId}/cancel",
+        # 0.3.0 · S1b · checkpoint / effect / reconcile / pause / resume
+        "POST /v1/agent-runs/{runId}/checkpoints",
+        "POST /v1/agent-runs/{runId}/checkpoints/{checkpointId}/verify",
+        "POST /v1/agent-runs/{runId}/checkpoints/{checkpointId}/invalidate",
+        "POST /v1/agent-runs/{runId}/effects",
+        "POST /v1/agent-runs/{runId}/effects/{effectKey}/resolve",
+        "POST /v1/agent-runs/{runId}/effects/{effectKey}/reconcile",
+        "POST /v1/agent-runs/{runId}/pause",
+        "POST /v1/agent-runs/{runId}/resume",
     }
 )
 
@@ -373,6 +382,49 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-runs/ar-missing/cancel",
         {"cascade": True, "reason": "sample"},
+    ),
+    # 0.3.0 · S1b · checkpoint / effect / reconcile / pause / resume：样例对不存在的
+    # run / checkpoint 调用 ⇒ 404（证明已进业务判定）；正面语义由
+    # tests/test_api_agent_recovery.py 覆盖。
+    "POST /v1/agent-runs/{runId}/checkpoints": (
+        "POST",
+        "/v1/agent-runs/ar-missing/checkpoints",
+        {"kind": "step", "step_key": "s1", "state": {"cursor": 1}},
+    ),
+    "POST /v1/agent-runs/{runId}/checkpoints/{checkpointId}/verify": (
+        "POST",
+        "/v1/agent-runs/ar-missing/checkpoints/acp-missing/verify",
+        None,
+    ),
+    "POST /v1/agent-runs/{runId}/checkpoints/{checkpointId}/invalidate": (
+        "POST",
+        "/v1/agent-runs/ar-missing/checkpoints/acp-missing/invalidate",
+        {"reason": "sample"},
+    ),
+    "POST /v1/agent-runs/{runId}/effects": (
+        "POST",
+        "/v1/agent-runs/ar-missing/effects",
+        {"effect_key": "eff-sample-1"},
+    ),
+    "POST /v1/agent-runs/{runId}/effects/{effectKey}/resolve": (
+        "POST",
+        "/v1/agent-runs/ar-missing/effects/eff-sample-1/resolve",
+        {"status": "confirmed"},
+    ),
+    "POST /v1/agent-runs/{runId}/effects/{effectKey}/reconcile": (
+        "POST",
+        "/v1/agent-runs/ar-missing/effects/eff-sample-1/reconcile",
+        {"status": "confirmed"},
+    ),
+    "POST /v1/agent-runs/{runId}/pause": (
+        "POST",
+        "/v1/agent-runs/ar-missing/pause",
+        None,
+    ),
+    "POST /v1/agent-runs/{runId}/resume": (
+        "POST",
+        "/v1/agent-runs/ar-missing/resume",
+        None,
     ),
 }
 

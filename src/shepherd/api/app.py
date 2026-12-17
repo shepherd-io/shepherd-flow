@@ -393,6 +393,40 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         body_required=True,
     ),
     RouteSpec("POST", "/v1/agent-runs/{runId}/cancel", "agent_run_cancel"),
+    # 0.3.0 · S1b · checkpoint / effect / reconcile / pause / resume
+    RouteSpec(
+        "POST",
+        "/v1/agent-runs/{runId}/checkpoints",
+        "agent_checkpoint_create",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-runs/{runId}/checkpoints/{checkpointId}/verify",
+        "agent_checkpoint_verify",
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-runs/{runId}/checkpoints/{checkpointId}/invalidate",
+        "agent_checkpoint_invalidate",
+    ),
+    RouteSpec(
+        "POST", "/v1/agent-runs/{runId}/effects", "agent_effect_intent", body_required=True
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-runs/{runId}/effects/{effectKey}/resolve",
+        "agent_effect_resolve",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-runs/{runId}/effects/{effectKey}/reconcile",
+        "agent_effect_reconcile",
+        body_required=True,
+    ),
+    RouteSpec("POST", "/v1/agent-runs/{runId}/pause", "agent_run_pause"),
+    RouteSpec("POST", "/v1/agent-runs/{runId}/resume", "agent_run_resume"),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -1405,6 +1439,172 @@ class ApiApp:
             now_ms=self._now(),
         )
         return self._command_result(request, credential, result, _AGENT_RUN_CANCEL_FIELDS)
+
+    # ── agent run 恢复语义（0.3.0 · S1b）─────────────────────────────────
+
+    def _agent_checkpoint_create(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/checkpoints`` —— 落恢复边界（prepared）。"""
+        body = dict(request.body or {})
+        raw_state = body.get("state", {})
+        if raw_state is None:
+            raw_state = {}
+        if not isinstance(raw_state, dict):
+            raise errors.invalid_argument("state_not_object", field="state")
+        step_key = _optional_text(body, "step_key") or _optional_text(body, "current_step")
+        result = flow_commands.create_agent_checkpoint(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            kind=_optional_text(body, "kind") or "step",
+            step_key=step_key,
+            state=raw_state,
+            state_ref=_optional_text(body, "state_ref"),
+            state_digest=_optional_text(body, "state_digest"),
+            definition_digest=_optional_text(body, "definition_digest"),
+            checkpoint_idempotency_key=_optional_text(body, "idempotency_key"),
+            attempt_id=_optional_text(body, "attempt_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_CHECKPOINT_CREATE_FIELDS
+        )
+
+    def _agent_checkpoint_verify(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../checkpoints/{checkpointId}/verify`` —— prepared → verified。"""
+        result = flow_commands.verify_agent_checkpoint(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            checkpoint_id=request.path_params.get("checkpointId", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_CHECKPOINT_VERIFY_FIELDS
+        )
+
+    def _agent_checkpoint_invalidate(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../checkpoints/{checkpointId}/invalidate`` —— prepared → invalid。"""
+        body = dict(request.body or {})
+        result = flow_commands.invalidate_agent_checkpoint(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            checkpoint_id=request.path_params.get("checkpointId", ""),
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_CHECKPOINT_INVALIDATE_FIELDS
+        )
+
+    def _agent_effect_intent(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/effects`` —— 登记 effect intent。"""
+        body = dict(request.body or {})
+        result = flow_commands.record_agent_effect(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            effect_key=_require_text(body, "effect_key"),
+            kind=_optional_text(body, "kind"),
+            target_ref=_optional_text(body, "target_ref"),
+            checkpoint_id=_optional_text(body, "checkpoint_id"),
+            step_key=_optional_text(body, "step_key"),
+            effect_idempotency_key=_optional_text(body, "idempotency_key"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_EFFECT_INTENT_FIELDS)
+
+    def _agent_effect_resolve(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../effects/{effectKey}/resolve`` —— 落 effect 结果。"""
+        body = dict(request.body or {})
+        result = flow_commands.resolve_agent_effect(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            effect_key=request.path_params.get("effectKey", ""),
+            status=_require_text(body, "status"),
+            evidence_ref=_optional_text(body, "evidence_ref"),
+            checkpoint_id=_optional_text(body, "checkpoint_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_EFFECT_RESOLVE_FIELDS)
+
+    def _agent_effect_reconcile(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../effects/{effectKey}/reconcile`` —— 显式对账 unknown。"""
+        body = dict(request.body or {})
+        result = flow_commands.reconcile_agent_effect(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            effect_key=request.path_params.get("effectKey", ""),
+            status=_require_text(body, "status"),
+            evidence_ref=_optional_text(body, "evidence_ref"),
+            checkpoint_id=_optional_text(body, "checkpoint_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_EFFECT_RECONCILE_FIELDS
+        )
+
+    def _agent_run_pause(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/pause`` —— 请求暂停（checkpoint 边界生效）。"""
+        body = dict(request.body or {})
+        result = flow_commands.pause_agent_run(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_PAUSE_FIELDS)
+
+    def _agent_run_resume(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/resume`` —— 从 verified checkpoint 起新 attempt。"""
+        body = dict(request.body or {})
+        result = flow_commands.resume_agent_run(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            checkpoint_id=_optional_text(body, "checkpoint_id"),
+            worker_id=_optional_text(body, "worker_id"),
+            resume_request_id=_optional_text(body, "resume_request_id"),
+            authorization_ref=_optional_text(body, "authorization_ref"),
+            provider=_optional_text(body, "provider") or "native",
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_RESUME_FIELDS)
 
     def _story_route(
         self,
@@ -3595,6 +3795,20 @@ _AGENT_RUN_CANCEL_FIELDS: tuple[str, ...] = (
     "cancelled_run_ids",
     "unchanged_run_ids",
 )
+#: 0.3.0 · S1b · checkpoint / effect / pause / resume 回执投影。
+_AGENT_CHECKPOINT_CREATE_FIELDS: tuple[str, ...] = ("checkpoint", "run", "created", "paused")
+_AGENT_CHECKPOINT_VERIFY_FIELDS: tuple[str, ...] = ("checkpoint", "run", "verified")
+_AGENT_CHECKPOINT_INVALIDATE_FIELDS: tuple[str, ...] = ("checkpoint", "run")
+_AGENT_EFFECT_INTENT_FIELDS: tuple[str, ...] = (
+    "effect",
+    "created",
+    "retryable",
+    "requires_reconcile",
+)
+_AGENT_EFFECT_RESOLVE_FIELDS: tuple[str, ...] = ("effect", "previous_status")
+_AGENT_EFFECT_RECONCILE_FIELDS: tuple[str, ...] = ("effect", "previous_status")
+_AGENT_RUN_PAUSE_FIELDS: tuple[str, ...] = ("run", "newly_paused")
+_AGENT_RUN_RESUME_FIELDS: tuple[str, ...] = ("run", "attempt", "checkpoint")
 #: 契约 ``components.schemas.Delivery`` 的字段（批次 D）。命令层多给的
 #: ``fence`` / ``evidence_level`` / ``revision`` 是内部事实，**不进**响应 ——
 #: 按 schema 解析的客户端不该见到「实现自己的形状」。
@@ -4047,6 +4261,13 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_AGENT_RUN_NOT_FOUND,
         errors.CODE_STALE_ATTEMPT,
         errors.CODE_PROVIDER_UNSUPPORTED,
+        errors.CODE_CHECKPOINT_NOT_FOUND,
+        errors.CODE_CHECKPOINT_NOT_VERIFIED,
+        errors.CODE_NO_VERIFIED_CHECKPOINT,
+        errors.CODE_EFFECT_NOT_FOUND,
+        errors.CODE_EFFECT_ALREADY_CONFIRMED,
+        errors.CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE,
+        errors.CODE_UNKNOWN_EFFECT,
     }
 )
 
@@ -4361,6 +4582,15 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "agent_run_heartbeat": ApiApp._agent_run_heartbeat,
     "agent_run_finish": ApiApp._agent_run_finish,
     "agent_run_cancel": ApiApp._agent_run_cancel,
+    # 0.3.0 · S1b · checkpoint / effect / reconcile / pause / resume
+    "agent_checkpoint_create": ApiApp._agent_checkpoint_create,
+    "agent_checkpoint_verify": ApiApp._agent_checkpoint_verify,
+    "agent_checkpoint_invalidate": ApiApp._agent_checkpoint_invalidate,
+    "agent_effect_intent": ApiApp._agent_effect_intent,
+    "agent_effect_resolve": ApiApp._agent_effect_resolve,
+    "agent_effect_reconcile": ApiApp._agent_effect_reconcile,
+    "agent_run_pause": ApiApp._agent_run_pause,
+    "agent_run_resume": ApiApp._agent_run_resume,
 }
 
 #: 归属类写操作的 handler 表（#28 P2a）。与 :data:`_WRITE_HANDLERS` 分开的**理由**：

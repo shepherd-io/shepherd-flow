@@ -2768,6 +2768,358 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  # ── 0.3.0 · S1b · checkpoint / effect / reconcile / pause / resume ───────
+  # 只有 status=verified 的 checkpoint 可 resume；prepared / invalid 拒绝。
+  # effect 顺序：intent → confirmed | not_applied | unknown；unknown 必须显式
+  # reconcile 才能 resume / 完成；confirmed 不重放；not_applied 可重试。
+  # pause 在下一个 checkpoint 边界生效（paused_at_ms）；resume 起新 attempt
+  # （trigger_kind=resume，记录 resume_from_checkpoint_id / resume_request_id）。
+
+  /v1/agent-runs/{runId}/checkpoints:
+    post:
+      tags: [run]
+      summary: 落 checkpoint（恢复边界 · prepared）
+      description: |
+        kind ∈ step / effect / manual / dry_run；初始 status=prepared，verify 后才可
+        resume。同 run 同 `idempotency_key` 重复提交返回同一 checkpoint（200；首次 201）。
+        只存显式 `state`（不存 CoT）；缺 `state_digest` 时服务端按规范 JSON 计算
+        SHA-256。若 run 已请求 pause（paused_at_ms 非空），本 checkpoint 边界使暂停
+        生效：active attempt → interrupted、run → interrupted（paused=true）。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                kind: {type: string, enum: [step, effect, manual, dry_run], default: step}
+                step_key: {type: string, description: 当前步骤（current_step）}
+                current_step: {type: string, description: step_key 的别名}
+                state: {type: object, description: 显式恢复状态（不存 CoT）}
+                state_ref: {type: string}
+                state_digest: {type: string}
+                definition_digest: {type: string}
+                idempotency_key: {type: string, description: 同 run 内幂等键}
+                attempt_id: {type: string}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentCheckpointCreateResult"}
+        "200":
+          description: idempotency_key 幂等命中（返回同一 checkpoint）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentCheckpointCreateResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 终态 / 状态不可落 checkpoint / 旧 attempt（already_terminal / invalid_transition / stale_attempt）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/checkpoints/{checkpointId}/verify:
+    post:
+      tags: [run]
+      summary: 校验 checkpoint（prepared → verified）
+      description: |
+        只有 verified checkpoint 可作为 resume 起点；重复 verify 幂等（verified=false）。
+        invalid checkpoint 不可 verify（409 invalid_transition）。校验成功后写入
+        run.current_checkpoint_id。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+        - $ref: "#/components/parameters/CheckpointId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentCheckpointVerifyResult"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run / checkpoint 不存在或不可见（agent_run_not_found / checkpoint_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: invalid checkpoint 不可 verify（invalid_transition）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/checkpoints/{checkpointId}/invalidate:
+    post:
+      tags: [run]
+      summary: 标记 checkpoint 无效（prepared → invalid · 仅审计）
+      description: |
+        已 verified 的 checkpoint 不可 invalidate（409 invalid_transition）。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+        - $ref: "#/components/parameters/CheckpointId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentCheckpointInvalidateResult"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run / checkpoint 不存在或不可见（agent_run_not_found / checkpoint_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 已 verified 不可 invalidate（invalid_transition）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/effects:
+    post:
+      tags: [run]
+      summary: 登记 effect intent（effect_key 幂等）
+      description: |
+        先写 intent 再执行。同 (run_id, effect_key) 重复提交返回原行（created=false），
+        不覆盖状态；`retryable=true` 仅当当前状态为 not_applied；`requires_reconcile=true`
+        仅当当前状态为 unknown；confirmed 不重放。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [effect_key]
+              properties:
+                effect_key: {type: string}
+                kind: {type: string}
+                target_ref: {type: string}
+                checkpoint_id: {type: string}
+                step_key: {type: string}
+                idempotency_key: {type: string}
+      responses:
+        "201":
+          description: 已登记 intent
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentEffectIntentResult"}
+        "200":
+          description: effect_key 幂等命中（返回原行）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentEffectIntentResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: run 已终态（already_terminal）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/effects/{effectKey}/resolve:
+    post:
+      tags: [run]
+      summary: 落 effect 结果（confirmed / not_applied / unknown）
+      description: |
+        intent 或 not_applied 可写结果；confirmed 终态不可再改（409
+        effect_already_confirmed，不重放）；unknown 只能走 reconcile
+        （409 effect_unknown_requires_reconcile）。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+        - $ref: "#/components/parameters/EffectKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: {type: string, enum: [confirmed, not_applied, unknown]}
+                evidence_ref: {type: string}
+                checkpoint_id: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentEffectResolveResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run / effect 不存在或不可见（agent_run_not_found / effect_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 已 confirmed / unknown 需 reconcile（effect_already_confirmed / effect_unknown_requires_reconcile）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/effects/{effectKey}/reconcile:
+    post:
+      tags: [run]
+      summary: 显式对账 unknown effect（→ confirmed / not_applied）
+      description: |
+        只有 unknown effect 可 reconcile；非 unknown ⇒ 409 invalid_transition。
+        对账写入 reconciled_by_uid / reconciled_at_ms / evidence_ref，解除 resume 阻塞。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+        - $ref: "#/components/parameters/EffectKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: {type: string, enum: [confirmed, not_applied]}
+                evidence_ref: {type: string}
+                checkpoint_id: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentEffectResolveResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run / effect 不存在或不可见（agent_run_not_found / effect_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 非 unknown effect（invalid_transition）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/pause:
+    post:
+      tags: [run]
+      summary: 请求暂停（在下一个 checkpoint 边界生效 · 不级联）
+      description: |
+        记录 paused_at_ms 并追加 run.pause_requested 事件；真正生效在下一个
+        checkpoint 边界（active attempt → interrupted、run → interrupted）。重复 pause 幂等
+        （newly_paused=false）。终态 run ⇒ 409 already_terminal。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunPauseResult"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 终态 / 状态不可 pause（already_terminal / invalid_transition）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/resume:
+    post:
+      tags: [run]
+      summary: 从 verified checkpoint 起新 attempt（不级联）
+      description: |
+        只允许 interrupted / waiting 的 run；无 checkpoint / 非 verified ⇒ 409
+        （no_verified_checkpoint / checkpoint_not_verified）；存在 unknown effect ⇒ 409
+        unknown_effect；终态 ⇒ 409 already_terminal。waiting(budget_exhausted) 不判
+        failed，但 resume 需显式 `authorization_ref`（400 invalid_argument）。
+        新 attempt 的 trigger_kind=resume，attempt_no 递增，记录
+        resume_from_checkpoint_id / resume_request_id。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                checkpoint_id: {type: string, description: 缺省用 run.current_checkpoint_id}
+                worker_id: {type: string}
+                resume_request_id: {type: string}
+                authorization_ref: {type: string}
+                provider: {type: string, enum: [native], default: native}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunResumeResult"}
+        "400":
+          description: 参数非法 / provider 不支持 / 缺授权（invalid_argument / provider_unsupported）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run / checkpoint 不存在或不可见（agent_run_not_found / checkpoint_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 终态 / 无 verified checkpoint / unknown effect / 仍在运行（already_terminal / no_verified_checkpoint / checkpoint_not_verified / unknown_effect / already_claimed / invalid_transition）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
 components:
   securitySchemes:
     bearerAuth:
@@ -2846,6 +3198,18 @@ components:
       in: path
       required: true
       description: attempt id（`ara_` + ULID）
+      schema: {type: string}
+    CheckpointId:
+      name: checkpointId
+      in: path
+      required: true
+      description: checkpoint id（`acp_` + ULID）
+      schema: {type: string}
+    EffectKey:
+      name: effectKey
+      in: path
+      required: true
+      description: effect 幂等键（同 run 内唯一）
       schema: {type: string}
     IncludeRevoked:
       name: include_revoked
@@ -2958,6 +3322,13 @@ components:
             - agent_run_not_found
             - stale_attempt
             - provider_unsupported
+            - checkpoint_not_found
+            - checkpoint_not_verified
+            - no_verified_checkpoint
+            - effect_not_found
+            - effect_already_confirmed
+            - effect_unknown_requires_reconcile
+            - unknown_effect
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
@@ -4493,6 +4864,12 @@ components:
         events:
           type: array
           items: {$ref: "#/components/schemas/AgentEvent"}
+        checkpoints:
+          type: array
+          items: {$ref: "#/components/schemas/AgentCheckpoint"}
+        effects:
+          type: array
+          items: {$ref: "#/components/schemas/AgentEffect"}
 
     AgentRunClaim:
       type: object
@@ -4536,6 +4913,66 @@ components:
         unchanged_run_ids:
           type: array
           items: {type: string}
+
+    AgentCheckpointCreateResult:
+      type: object
+      description: checkpoint 创建回执（paused=true 表示本边界使 pause 生效）。
+      required: [checkpoint, run, created, paused]
+      properties:
+        checkpoint: {$ref: "#/components/schemas/AgentCheckpoint"}
+        run: {$ref: "#/components/schemas/AgentRun"}
+        created: {type: boolean}
+        paused: {type: boolean}
+
+    AgentCheckpointVerifyResult:
+      type: object
+      description: checkpoint verify 回执（重复 verify ⇒ verified=false）。
+      required: [checkpoint, run, verified]
+      properties:
+        checkpoint: {$ref: "#/components/schemas/AgentCheckpoint"}
+        run: {$ref: "#/components/schemas/AgentRun"}
+        verified: {type: boolean}
+
+    AgentCheckpointInvalidateResult:
+      type: object
+      required: [checkpoint, run]
+      properties:
+        checkpoint: {$ref: "#/components/schemas/AgentCheckpoint"}
+        run: {$ref: "#/components/schemas/AgentRun"}
+
+    AgentEffectIntentResult:
+      type: object
+      description: |
+        effect intent 回执。重复 effect_key ⇒ created=false 返回原行：
+        retryable 仅 not_applied 为 true；requires_reconcile 仅 unknown 为 true。
+      required: [effect, created, retryable, requires_reconcile]
+      properties:
+        effect: {$ref: "#/components/schemas/AgentEffect"}
+        created: {type: boolean}
+        retryable: {type: boolean}
+        requires_reconcile: {type: boolean}
+
+    AgentEffectResolveResult:
+      type: object
+      required: [effect, previous_status]
+      properties:
+        effect: {$ref: "#/components/schemas/AgentEffect"}
+        previous_status: {type: string}
+
+    AgentRunPauseResult:
+      type: object
+      required: [run, newly_paused]
+      properties:
+        run: {$ref: "#/components/schemas/AgentRun"}
+        newly_paused: {type: boolean}
+
+    AgentRunResumeResult:
+      type: object
+      required: [run, attempt, checkpoint]
+      properties:
+        run: {$ref: "#/components/schemas/AgentRun"}
+        attempt: {$ref: "#/components/schemas/AgentAttempt"}
+        checkpoint: {$ref: "#/components/schemas/AgentCheckpoint"}
 
     AgentHandoff:
       type: object

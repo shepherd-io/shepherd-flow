@@ -4,7 +4,7 @@
 
 智能体的子运行（subagent）与可恢复的长跑需要一套独立于「Task → run」短生命周期的持久层：以**分支**（branch）为隔离单位记录基线 / 头部提交与验收状态，以**运行**（run）为执行单位记录尝试（attempt）、检查点（checkpoint）、副作用（effect）与事件流（event），并把交付物写进已有的交付 / 验收表（泛化而非另起一套）。
 
-本文描述 **0.3.0** 已落地的切片：S0（增量 schema、repository 层与只读 HTTP 视图）与 **S1a（agent run 生命周期：创建 / 认领 / 租约心跳 / 收尾 / 取消）**。检查点 / 恢复（resume）、验收 / 合回 / 丢弃写路径与 spawn 编排属后续切片。
+本文描述 **0.3.0** 已落地的切片：S0（增量 schema、repository 层与只读 HTTP 视图）、**S1a（agent run 生命周期：创建 / 认领 / 租约心跳 / 收尾 / 取消）**与 **S1b（恢复语义：checkpoint / effect / reconcile / pause / resume）**。验收 / 合回 / 丢弃写路径与 spawn 编排属后续切片。
 
 ---
 
@@ -116,7 +116,7 @@
 
 ---
 
-## 6. 生命周期写面（0.3.0 · S1a）
+## 6. 生命周期写面（0.3.0 · S1a + S1b）
 
 状态机判定与编排在 `src/shepherd/flow/agent_run_lifecycle.py`（repository 之上的一层，只做判定与编排，全部行读写委托 `agent_branch_store`）；事务边界留在 `src/shepherd/flow/commands.py`（每条命令一个 `BEGIN IMMEDIATE`），HTTP 处理器在 `src/shepherd/api/app.py`。
 
@@ -147,6 +147,26 @@
 
 `agent_runs.request_id` 是**创建幂等键**（body 的 `request_id`），与响应信封的 `request_id`（HTTP 请求 id）同名但不同物。
 
+### 6.4 恢复语义（0.3.0 · S1b）
+
+checkpoint / effect / pause / resume 的判定与编排同在 `flow/agent_run_lifecycle.py`（事务仍由 `commands.py` 的 `BEGIN IMMEDIATE` 统一提交）。S1b 只做恢复语义，不做 branch / worktree / route / context（S2）。
+
+- **checkpoint**
+  - `POST /v1/agent-runs/{runId}/checkpoints` —— 落恢复边界（`prepared`）：`kind` ∈ `step` / `effect` / `manual` / `dry_run`；存 `state_json`（只存显式 `state`，**不存 CoT**）、`state_ref`、`state_digest`（缺省按规范 JSON 的 SHA-256）、`step_key`（对外也叫 `current_step`，body 接受 `current_step` 别名）。`(run_id, idempotency_key)` 幂等（首次 201，重放 200 返回同一 checkpoint、不重复写事件）；仅 `running` run 可落，旧 / 过期 attempt ⇒ 409 `stale_attempt`。
+  - `POST .../checkpoints/{checkpointId}/verify` —— `prepared → verified`（幂等）；verify 成功后写 `run.current_checkpoint_id`。只有 `verified` 可 resume，`prepared` / `invalid` 一律拒绝（409 `checkpoint_not_verified`）。
+  - `POST .../checkpoints/{checkpointId}/invalidate` —— `prepared → invalid`（仅审计）；已 `verified` 不可 invalidate（409 `invalid_transition`）。
+- **effect**
+  - `POST /v1/agent-runs/{runId}/effects` —— 先登记 `intent`，再执行；`(run_id, effect_key)` 幂等。重复提交返回原行（`created=false`）：`retryable` 仅 `not_applied` 为 true，`requires_reconcile` 仅 `unknown` 为 true；`confirmed` 不重放。
+  - `POST .../effects/{effectKey}/resolve` —— 落 `confirmed` / `not_applied` / `unknown`；`confirmed` 终态不可再改（409 `effect_already_confirmed`），`unknown` 只能走 reconcile（409 `effect_unknown_requires_reconcile`），`not_applied` 允许重试后再 resolve。
+  - `POST .../effects/{effectKey}/reconcile` —— 显式对账 `unknown → confirmed` / `not_applied`（写 `reconciled_by_uid` / `reconciled_at_ms` / `evidence_ref`）；非 `unknown` ⇒ 409 `invalid_transition`。
+  - **unknown 阻塞**：`has_unknown_effect()` 是恢复入口与完成（`finish` 的 `succeeded` / `failed`）的前置闸门，存在 `unknown` ⇒ 409 `unknown_effect`，reconcile 之后放行。
+- **pause / resume**
+  - `POST /v1/agent-runs/{runId}/pause` —— 只记 `paused_at_ms` 与 `run.pause_requested` 事件；**在下一个 checkpoint 边界生效**：`create_checkpoint` 检测到 `paused_at_ms` 非空时把当前 active attempt → `interrupted`、run → `interrupted`（事件 `run.paused`，回执 `paused=true`）。pause 不级联；重复 pause 幂等（`newly_paused=false`）；终态 ⇒ 409 `already_terminal`。
+  - `POST /v1/agent-runs/{runId}/resume` —— 只能从 `verified` checkpoint 起新 attempt（`trigger_kind=resume`、`attempt_no` 递增，记录 `resume_from_checkpoint_id` / `resume_request_id`），run → `running` 并清 `paused_at_ms`；不级联子 run。缺省用 `run.current_checkpoint_id`。
+  - **恢复入口拒绝**：run 已终态（409 `already_terminal`）、无 verified checkpoint（409 `no_verified_checkpoint` / `checkpoint_not_verified`）、存在 unknown effect（409 `unknown_effect`）、仍在 `.running`（409 `already_claimed`）；暂停边界后的 `interrupted` run 不可用 `claim` 绕过（409 `invalid_transition`，`reason=paused_use_resume`）。
+  - **`budget_exhausted`**：`finish(status=waiting, waiting_reason=budget_exhausted)` 转 `waiting`（不判 `failed`）；resume 需显式 `authorization_ref`（缺失 ⇒ 400 `invalid_argument`）。
+- **读侧**：`GET /v1/agent-runs/{runId}` 详情增加 `checkpoints`（含 `state` 正文）与 `effects`（对账状态）。
+
 ---
 
 ## 7. 验证方式
@@ -157,8 +177,10 @@
 - `tests/test_agent_branch_store.py` —— ID 前缀与时间序、分支 / 运行 CAS、attempt 单 active 与追加历史、checkpoint `prepared → verified`、effect 幂等与 `unknown` 可见性、events append-only 与 `seq`、handoff 进泛化表并去重、验收列透传、merge 只 `rebase`、owner 隔离、旧库读空写失败。
 - `tests/test_api_agent_branches.py` —— owner 隔离、不可见 ≡ 同信封 404、老库 200 空 / 404、过滤与参数校验、降序 keyset 无重无漏、详情 `current_run` 悬空兜底、审计全链路还原（且 checkpoint 不吐正文）。
 - `tests/test_api_agent_runs.py` —— S1a 生命周期：create 幂等与 `provider_unsupported`、claim CAS 与唯一 active、心跳续租、惰性过期 + reclaim（`attempt_no + 1`）、finish 终态保护与 `waiting_reason`、cancel 级联与终态 `run.cancel_ignored`、owner 隔离 / 过滤 / 游标、老库降级、幂等键重放。
+- `tests/test_api_agent_recovery.py` —— S1b 恢复语义：checkpoint 幂等 / verify / invalidate 与 prepared / invalid 拒绝 resume、effect 三终态（confirmed 不重放 / not_applied 可重试 / unknown 阻塞并 reconcile 放行）、effect_key 幂等、pause 在 checkpoint 边界生效与旧 worker `stale_attempt`、resume 新 attempt（`attempt_no` 递增 / `resume_from_checkpoint_id` / `resume_request_id`）、无 verified checkpoint / 终态 / unknown 拒绝、不级联、`budget_exhausted` 转 waiting 与授权门。
+- `tests/test_agent_run_lifecycle_s1b.py` —— 引擎层单测：checkpoint state_digest 与幂等、effect 状态机、`has_unknown_effect` 闸门、invalid checkpoint、resume 新 attempt（直接驱动 `agent_run_lifecycle`）。
 - `tests/test_flow_runtime_schema.py`、`tests/test_migration_column_parity_guard.py` —— 运行时 schema 清单与迁移 / 运行时列 parity。
 - `tests/test_api_contract_conformance.py` —— 路由表与 `docs/contracts/api-v1.yaml` 集合差为零。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。
 
-运行示例：`python -m pytest tests/test_migration_044_agent_branches.py tests/test_agent_branch_store.py tests/test_api_agent_branches.py tests/test_api_agent_runs.py -q`。
+运行示例：`python -m pytest tests/test_migration_044_agent_branches.py tests/test_agent_branch_store.py tests/test_api_agent_branches.py tests/test_api_agent_runs.py tests/test_api_agent_recovery.py tests/test_agent_run_lifecycle_s1b.py -q`。

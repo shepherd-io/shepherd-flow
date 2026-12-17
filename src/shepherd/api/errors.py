@@ -292,6 +292,15 @@ CODE_AGENT_RUN_NOT_FOUND = "agent_run_not_found"
 CODE_STALE_ATTEMPT = "stale_attempt"
 CODE_PROVIDER_UNSUPPORTED = "provider_unsupported"
 
+# 0.3.0 · S1b · checkpoint / effect / resume 拒绝码（与契约 Error.code enum 一一对应）
+CODE_CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
+CODE_CHECKPOINT_NOT_VERIFIED = "checkpoint_not_verified"
+CODE_NO_VERIFIED_CHECKPOINT = "no_verified_checkpoint"
+CODE_EFFECT_NOT_FOUND = "effect_not_found"
+CODE_EFFECT_ALREADY_CONFIRMED = "effect_already_confirmed"
+CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE = "effect_unknown_requires_reconcile"
+CODE_UNKNOWN_EFFECT = "unknown_effect"
+
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
 OWNERSHIP_CODES: frozenset[str] = frozenset(
@@ -343,6 +352,13 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_AGENT_RUN_NOT_FOUND,
         CODE_STALE_ATTEMPT,
         CODE_PROVIDER_UNSUPPORTED,
+        CODE_CHECKPOINT_NOT_FOUND,
+        CODE_CHECKPOINT_NOT_VERIFIED,
+        CODE_NO_VERIFIED_CHECKPOINT,
+        CODE_EFFECT_NOT_FOUND,
+        CODE_EFFECT_ALREADY_CONFIRMED,
+        CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE,
+        CODE_UNKNOWN_EFFECT,
         CODE_SELF_ACCEPTANCE_DENIED,
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,
