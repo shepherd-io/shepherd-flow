@@ -486,6 +486,15 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #    以及「确认时没有附证据」——两者都不伪造。
     ("issues", "archived_from_status", "TEXT NOT NULL DEFAULT ''"),
     ("issues", "verification_evidence", "TEXT NOT NULL DEFAULT ''"),
+    # 045（分支环境配方与指纹：``baseline`` / ``pending`` / ``verified`` /
+    # ``failed`` / ``drift``）。存量行默认 ``baseline`` = 无 recipe（可 claim），
+    # 与「045 之前没有 recipe 声明」的事实一致；指纹列为空对象，首次 claim /
+    # env:verify 时按 baseline 回填（只读语义：回填后不再改写）。
+    # 🔴 不给 CHECK：ALTER TABLE ADD COLUMN 只补列、不重跑表级约束 ⇒ 老库拿不到
+    #    CHECK；合法值由 ``flow/agent_branch_env.py`` 写入前校验、读侧兜底。
+    ("agent_branches", "env_state", "TEXT NOT NULL DEFAULT 'baseline'"),
+    ("agent_branches", "env_fingerprint_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("agent_branches", "env_verified_at_ms", "INTEGER"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -2353,6 +2362,10 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           issue_id               TEXT,
           task_id                TEXT,
           env_recipe_ref         TEXT NOT NULL DEFAULT '',
+          env_state              TEXT NOT NULL DEFAULT 'baseline'
+                                 CHECK (env_state IN ('baseline','pending','verified','failed','drift')),
+          env_fingerprint_json   TEXT NOT NULL DEFAULT '{}',
+          env_verified_at_ms     INTEGER,
           created_by_uid         TEXT NOT NULL DEFAULT '',
           created_by_run_id      TEXT,
           created_at_ms          INTEGER NOT NULL,

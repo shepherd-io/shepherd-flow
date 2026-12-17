@@ -13,8 +13,10 @@ Contract: docs/contracts/api-v1.yaml（``POST /v1/agent-branches``）
   → 挂着的 run 写 ``agent_events`` ``branch.created``。
 - **不开事务、不 commit**：调用方 ``flow/commands.py`` 持 ``BEGIN IMMEDIATE``；
   本模块内用 SAVEPOINT 保证「DB 写失败则回滚该分支行并清理 worktree」。
-- 不做：env recipe / env_fingerprint（S2b3）、handoff、rebase 合并、discard 终态
-  （S2e）、分支状态机迁移（后续卡）。
+- 不做：handoff、rebase 合并、discard 终态（S2e）、分支状态机迁移（后续卡）。
+  S2b3 已接上：分支创建时解析 **env_recipe**（服务端声明，未知 ref / 非法结构
+  fail closed）→ 冻结 env 指纹 → ``env_state`` 初始为 ``pending``（有 recipe）或
+  ``baseline``（无 recipe）。
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
+from shepherd.flow import agent_branch_env as branch_env
 from shepherd.flow import agent_branch_store as store
 from shepherd.flow import agent_branch_workspace as workspace
 
@@ -30,6 +33,9 @@ from shepherd.flow import agent_branch_workspace as workspace
 CODE_AGENT_BRANCH_NOT_FOUND = "agent_branch_not_found"
 CODE_AGENT_RUN_NOT_FOUND = "agent_run_not_found"
 CODE_INVALID_ARGUMENT = "invalid_argument"
+CODE_ENV_RECIPE_NOT_FOUND = branch_env.CODE_ENV_RECIPE_NOT_FOUND
+CODE_ENV_RECIPE_INVALID = branch_env.CODE_ENV_RECIPE_INVALID
+CODE_ENV_FINGERPRINT_FAILED = branch_env.CODE_ENV_FINGERPRINT_FAILED
 CODE_FILE_SCOPE_CONFLICT = workspace.CODE_FILE_SCOPE_CONFLICT
 CODE_GIT_WORKTREE_UNSUPPORTED = workspace.CODE_GIT_WORKTREE_UNSUPPORTED
 CODE_WORKSPACE_MODE_NOT_ENGINEERING = workspace.CODE_WORKSPACE_MODE_NOT_ENGINEERING
@@ -94,10 +100,12 @@ def create_branch(
     created_by_run_id: str = "",
     issue_id: str = "",
     task_id: str = "",
+    env_recipe_ref: str = "",
     workspace_root: str | None = None,
+    recipes_path: str | None = None,
     now_ms: int,
 ) -> dict[str, Any]:
-    """创建一个工程分支（快照 + worktree + 冻结 base / file_scope）。"""
+    """创建一个工程分支（快照 + worktree + 冻结 base / file_scope / env 指纹）。"""
     uid = str(viewer_uid or "").strip()
     if not uid:
         _fail(CODE_INVALID_ARGUMENT, "owner_uid_required", field="owner_uid")
@@ -117,6 +125,9 @@ def create_branch(
         _fail(CODE_INVALID_ARGUMENT, "preset_generation 必须是整数", field="preset_generation")
     if generation < 0:
         _fail(CODE_INVALID_ARGUMENT, "preset_generation 不能为负", field="preset_generation")
+    recipe_ref_text = str(env_recipe_ref or "").strip()
+    if "\x00" in recipe_ref_text:
+        _fail(CODE_INVALID_ARGUMENT, "env_recipe_ref 含 NUL", field="env_recipe_ref")
 
     created_run: dict[str, Any] | None = None
     run_id_text = str(created_by_run_id or "").strip()
@@ -130,6 +141,12 @@ def create_branch(
                 field="created_by_run_id",
                 reason="branch_project_mismatch",
             )
+
+    # ── env recipe：服务端声明目录（未知 ref / 非法结构 fail closed，写库之前）──
+    try:
+        recipe = branch_env.resolve_recipe(pid, recipe_ref_text, recipes_path=recipes_path)
+    except branch_env.EnvError as exc:
+        raise BranchError(exc.code, exc.message, dict(exc.details)) from exc
 
     # ── 所有校验与 Git 操作在写库之前（失败不落半条分支）────────────────────
     try:
@@ -159,6 +176,21 @@ def create_branch(
     except workspace.WorkspaceError as exc:
         raise BranchError(exc.code, exc.message, dict(exc.details)) from exc
 
+    # ── env 指纹：分支创建时写入并只读（无 recipe 也要算 baseline，不静默跳过）──
+    try:
+        fingerprint = branch_env.compute_fingerprint(
+            base_commit=base,
+            snapshot_commit=snapshot,
+            worktree=worktree_path,
+            recipe=recipe,
+        )
+    except branch_env.EnvError as exc:
+        workspace.remove_worktree(repo_root, worktree_path, branch_id=branch_id)
+        raise BranchError(exc.code, exc.message, dict(exc.details)) from exc
+    env_state = (
+        branch_env.ENV_STATE_PENDING if recipe is not None else branch_env.ENV_STATE_BASELINE
+    )
+
     event_payload = {
         "branch_id": branch_id,
         "project_id": pid,
@@ -168,6 +200,9 @@ def create_branch(
         "workspace_ref": worktree_path,
         "file_scope": list(scope),
         "acceptance_state": BRANCH_INITIAL_ACCEPTANCE_STATE,
+        "env_recipe_ref": recipe_ref_text,
+        "env_state": env_state,
+        "env_fingerprint_digest": str(fingerprint.get("digest") or ""),
     }
     conn.execute("SAVEPOINT agent_branch_create")
     try:
@@ -187,6 +222,10 @@ def create_branch(
             coordination_mode=mode,
             issue_id=(str(issue_id or "").strip() or None),
             task_id=(str(task_id or "").strip() or None),
+            env_recipe_ref=recipe_ref_text,
+            env_fingerprint=fingerprint,
+            env_state=env_state,
+            env_verified_at_ms=None,
             created_by_uid=uid,
             created_by_run_id=(run_id_text or None),
             state="open",

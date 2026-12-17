@@ -85,6 +85,8 @@ HANDOFF_STATES: tuple[str, ...] = (
     "superseded",
 )
 ASSIGNEE_KINDS: tuple[str, ...] = ("", "human", "agent")
+#: 045 · 分支环境状态（``baseline`` / ``pending`` / ``verified`` / ``failed`` / ``drift``）。
+ENV_STATES: tuple[str, ...] = ("baseline", "pending", "verified", "failed", "drift")
 
 
 class StoreError(ValueError):
@@ -253,6 +255,9 @@ def branch_to_dict(row: Any) -> dict[str, Any]:
         "issue_id": _opt_text(row, "issue_id"),
         "task_id": _opt_text(row, "task_id"),
         "env_recipe_ref": _text(row, "env_recipe_ref"),
+        "env_fingerprint": _json(row, "env_fingerprint", {}),
+        "env_state": _text(row, "env_state", "baseline"),
+        "env_verified_at_ms": _opt_int(row, "env_verified_at_ms"),
         "created_by_uid": _text(row, "created_by_uid"),
         "created_by_run_id": _opt_text(row, "created_by_run_id"),
         "created_at_ms": _int(row, "created_at_ms"),
@@ -527,6 +532,9 @@ def create_branch(
     issue_id: str | None = None,
     task_id: str | None = None,
     env_recipe_ref: str = "",
+    env_fingerprint: Mapping[str, Any] | None = None,
+    env_state: str = "baseline",
+    env_verified_at_ms: int | None = None,
     created_by_uid: str = "",
     created_by_run_id: str | None = None,
     state: str = "open",
@@ -543,6 +551,7 @@ def create_branch(
     acceptance = _check_choice(
         "acceptance_state", acceptance_state or "not_required", ACCEPTANCE_STATES
     )
+    env_state_value = _check_choice("env_state", env_state or "baseline", ENV_STATES)
     stamp = int(now_ms if now_ms is not None else guard.now_ms())
     bid = branch_id or _new_id("branch", stamp)
     scope = [str(item) for item in (file_scope or [])]
@@ -574,6 +583,9 @@ def create_branch(
             "issue_id": issue_id or None,
             "task_id": task_id or None,
             "env_recipe_ref": env_recipe_ref,
+            "env_fingerprint_json": guard.dumps(dict(env_fingerprint or {})),
+            "env_state": env_state_value,
+            "env_verified_at_ms": env_verified_at_ms,
             "created_by_uid": created_by_uid,
             "created_by_run_id": created_by_run_id or None,
             "created_at_ms": stamp,
@@ -662,13 +674,18 @@ _BRANCH_UPDATABLE: frozenset[str] = frozenset(
         "merge_target_ref",
         "coordination_mode",
         "env_recipe_ref",
+        "env_fingerprint",
+        "env_state",
+        "env_verified_at_ms",
     }
 )
-_BRANCH_JSON_COLUMNS: frozenset[str] = frozenset({"file_scope"})
+#: JSON 列编码：``file_scope`` 是字符串数组；``env_fingerprint`` 是对象。
+_BRANCH_JSON_COLUMNS: frozenset[str] = frozenset({"file_scope", "env_fingerprint"})
 _BRANCH_CHOICES: dict[str, tuple[tuple[str, ...], bool]] = {
     "state": (BRANCH_STATES, False),
     "acceptance_state": (ACCEPTANCE_STATES, False),
     "coordination_mode": (COORDINATION_MODES, False),
+    "env_state": (ENV_STATES, False),
 }
 
 
@@ -695,7 +712,12 @@ def update_branch(
     for key, value in fields.items():
         if key in _BRANCH_JSON_COLUMNS:
             sets.append(f"{key}_json = ?")
-            params.append(guard.dumps([str(item) for item in (value or [])]))
+            if key == "env_fingerprint":
+                if value is not None and not isinstance(value, Mapping):
+                    raise StoreError("invalid_env_fingerprint:object_required")
+                params.append(guard.dumps(dict(value or {})))
+            else:
+                params.append(guard.dumps([str(item) for item in (value or [])]))
             continue
         if key not in _BRANCH_UPDATABLE:
             raise StoreError(f"unknown_branch_field:{key}")

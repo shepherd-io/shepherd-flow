@@ -2452,6 +2452,13 @@ paths:
                 created_by_run_id: {type: string, description: 挂事件到该 run（须存在且可见，同项目）}
                 issue_id: {type: string}
                 task_id: {type: string}
+                env_recipe_ref:
+                  type: string
+                  description: |
+                    服务端 env recipe 目录里的不透明引用（按项目分区）。
+                    **不接受客户端传入的命令串**；未知 ref ⇒ 400 env_recipe_not_found，
+                    结构非法 ⇒ 400 env_recipe_invalid。有 recipe ⇒ env_state=pending，
+                    无 ⇒ baseline。分支创建时冻结 env 指纹（只读）。
       responses:
         "201":
           description: created
@@ -2525,6 +2532,92 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
         "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /v1/agent-branches/{branchId}/env:verify:
+    post:
+      tags: [run]
+      summary: 分支环境验证（重算 env 指纹 + 跑 recipe 的 prepare / verify）
+      description: |
+        0.3.0 S2b3：
+        - 重算指纹（base_commit / base_snapshot_commit / 锁定文件 / 运行版本 /
+          白名单变量的**存在性**）——不一致 ⇒ `env_state=drift`（200 返回 drift 状态）；
+        - 无 recipe ⇒ 确认 `baseline`（045 之前的老分支首次 verify 时回填 baseline 指纹）；
+        - 有 recipe ⇒ 以 argv 数组、`shell=False` 在分支 worktree 内执行
+          `prepare` + `verify`；成功 ⇒ `verified`，非零退出 / 超时 ⇒ `failed`。
+        响应只给状态、指纹摘要与**脱敏**步骤摘要（不含 argv / 子进程环境 / 原始输出）。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchEnvVerify"}
+        "400":
+          description: 未知字段（invalid_argument）/ recipe 不可用（env_recipe_invalid）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 项目角色 / 授权不足（forbidden_project / forbidden_role）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 并发版本冲突（version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-branches/{branchId}/env:cleanup:
+    post:
+      tags: [run]
+      summary: 分支环境清理（跑 recipe 的 cleanup；不删 worktree）
+      description: |
+        0.3.0 S2b3：以 argv 数组、`shell=False` 在分支 worktree 内执行 recipe 的
+        `cleanup`。**绝不删除 worktree**（worktree 由后续 discard 流程处理）。
+        成功 ⇒ `env_state=pending`（需重新 verify）；失败 / 超时 ⇒ `failed`；
+        无 recipe 或无 cleanup ⇒ `cleanup_status=skipped`。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchEnvCleanup"}
+        "400":
+          description: 未知字段（invalid_argument）/ recipe 不可用（env_recipe_invalid）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 项目角色 / 授权不足（forbidden_project / forbidden_role）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
 
   /v1/agent-branches/{branchId}:
     get:
@@ -3638,6 +3731,12 @@ components:
             - agent_branch_base_commit_invalid
             - agent_branch_snapshot_failed
             - agent_branch_workspace_failed
+            - env_recipe_not_found
+            - env_recipe_invalid
+            - env_not_verified
+            - env_failed
+            - env_drift
+            - env_fingerprint_failed
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
@@ -5000,11 +5099,66 @@ components:
         issue_id: {type: [string, "null"], description: 来源引用（不拥有绑定）}
         task_id: {type: [string, "null"], description: 来源引用（不拥有绑定）}
         env_recipe_ref: {type: string}
+        env_state:
+          type: string
+          enum: [baseline, pending, verified, failed, drift]
+          description: |
+            分支环境状态。baseline = 无 recipe（可 claim）；pending = 有 recipe 未
+            验证；verified = 可 claim；failed / drift = 拒绝 claim（env_failed / env_drift）。
+        env_fingerprint:
+          type: object
+          description: 冻结的环境指纹（创建时写入、只读；探测变量是否存在，不存值）。
+        env_verified_at_ms: {type: [integer, "null"]}
         created_by_uid: {type: string}
         created_by_run_id: {type: [string, "null"]}
         created_at_ms: {type: integer}
         updated_at_ms: {type: integer}
         version: {type: integer, description: 乐观并发版本（CAS）}
+
+    AgentBranchEnvStep:
+      type: object
+      description: 单步执行摘要（**不含** argv / 子进程环境 / 原始输出）。
+      properties:
+        step: {type: string, enum: [prepare, verify, cleanup]}
+        status: {type: string, enum: [ok, failed, timeout, error, skipped]}
+        exit_code: {type: [integer, "null"]}
+        timed_out: {type: boolean}
+        duration_ms: {type: integer}
+        output_bytes: {type: integer}
+        output_truncated: {type: boolean}
+
+    AgentBranchEnvVerify:
+      type: object
+      required: [branch_id, env_state, env_recipe_ref, fingerprint_digest, fingerprint_matches]
+      properties:
+        branch_id: {type: string}
+        env_state:
+          type: string
+          enum: [baseline, pending, verified, failed, drift]
+        env_verified_at_ms: {type: [integer, "null"]}
+        env_recipe_ref: {type: string}
+        fingerprint_digest: {type: string}
+        fingerprint_matches: {type: boolean}
+        steps:
+          type: array
+          items: {$ref: "#/components/schemas/AgentBranchEnvStep"}
+        summary: {type: string}
+
+    AgentBranchEnvCleanup:
+      type: object
+      required: [branch_id, env_state, env_recipe_ref, cleanup_status]
+      properties:
+        branch_id: {type: string}
+        env_state:
+          type: string
+          enum: [baseline, pending, verified, failed, drift]
+        env_verified_at_ms: {type: [integer, "null"]}
+        env_recipe_ref: {type: string}
+        cleanup_status: {type: string, enum: [ok, failed, timeout, error, skipped]}
+        steps:
+          type: array
+          items: {$ref: "#/components/schemas/AgentBranchEnvStep"}
+        summary: {type: string}
 
     AgentBranchPage:
       type: object

@@ -409,3 +409,79 @@ acceptance（checkpoint 只由服务端在 fork 生成；不允许 conversation 
   冲突 / 空 scope 独占 / 不重叠并行 / 只读角色豁免 / 终态释放、owner 隔离、
   非工程 run 无分支且 acceptance `not_required`。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。
+
+## 11. Env recipe 与指纹（0.3.0 · S2b3）
+
+分支的 worktree 只管文件；环境（依赖、运行时、变量）由**服务端声明的 env recipe**
+与**创建时冻结的 env 指纹**共同约束。API 只接受不透明的 `env_recipe_ref`，
+**永不接受客户端传入的命令字符串**。
+
+### 11.1 分层与落点
+
+- **目录**（`shepherd.flow.agent_branch_env`）：服务端 JSON，按项目分区
+  `{"projects": {"<project_id>": {"recipes": {"<ref>": {...}}}}}`；路径取值
+  `SHEPHERD_ENV_RECIPES_PATH` > `$SHEPHERD_HOME/env-recipes.json`；
+  `Config.env_recipes_path` 可显式覆盖。文件不存在 = 空目录；存在但无法解析 /
+  任一条 recipe 非法 = fail closed（`env_recipe_invalid`，不静默跳过坏配置）。
+- **校验**：`parse_recipe` 只认 `version`（=1）、`prepare` / `verify` / `cleanup`
+  （**argv 字符串数组**，禁止字符串命令行）、`timeout_seconds`（>0，≤600）、
+  `env_allowlist`（合法变量名、禁止敏感名与框架前缀）；未知键一律
+  `env_recipe_invalid`。未知 ref / 非本项目声明 ⇒ `env_recipe_not_found`。
+- **存储**：迁移 `045_agent_branch_env.sql` 给 `agent_branches` 增 3 列
+  （`env_state` / `env_fingerprint_json` / `env_verified_at_ms`）；
+  `flow/db.py::_RUNTIME_COLUMN_DDL` 是同一 DDL 的运行时自愈副本（改一处要改两处）。
+  存量行默认 `baseline` + 空指纹。
+- **执行**：`run_step` / `run_recipe_steps` —— `shell=False`，`cwd` 固定为分支
+  worktree；子进程环境只含 `PATH` / `HOME` + allowlist 中父进程存在项
+  （密钥既不进子进程也不进日志 / 指纹）；输出只保留 8 KiB 截断摘要；
+  首个非 ok（failed / timeout / error）即停。
+
+### 11.2 状态机
+
+`env_state` 五态：`baseline`（无 recipe，可 claim）/ `pending`（有 recipe 未
+verify，不可 claim）/ `verified`（可 claim）/ `failed` / `drift`。
+
+- 创建分支：有 recipe ⇒ 校验 recipe → 建 worktree → 冻结指纹 → `pending`；
+  无 recipe ⇒ 同样算 baseline 指纹（不静默跳过）→ `baseline`。
+- `POST /v1/agent-branches/{branchId}/env:verify`：重算指纹（不一致 ⇒ `drift`）；
+  无 recipe ⇒ 确认 `baseline`；有 recipe ⇒ `prepare` + `verify`；成功 ⇒
+  `verified` + `env_verified_at_ms`，非零 / 超时 ⇒ `failed`。
+- `POST /v1/agent-branches/{branchId}/env:cleanup`：只跑 recipe `cleanup`，
+  **不删 worktree**（由后续 discard 流程处理）；成功 ⇒ `pending`，失败 ⇒ `failed`，
+  无 recipe / 无 cleanup ⇒ `cleanup_status=skipped`。
+- 响应只给状态、指纹摘要与脱敏步骤摘要（不含 argv / 子进程环境 / 原始输出）。
+
+### 11.3 指纹
+
+`compute_fingerprint`：规范 JSON（键排序 + 紧凑分隔 + sha256）含
+`base_commit` / `snapshot_commit` / worktree `head_commit`、`recipe_ref` /
+`recipe_version`、平台、运行时版本（python / node）、worktree 根下存在的
+lockfile 摘要、`env_present`（**只记变量是否存在**的 bool，不记值）。
+分支创建时写入并只读；claim / resume 前重算。
+
+### 11.4 闸门（claim / resume）
+
+`ensure_claimable` 在 claim / resume 的同一事务内执行：无 `branch_id` 不检查；
+`env_state` 非 `baseline` / `verified` ⇒ 拒绝（`env_not_verified` / `env_failed` /
+`env_drift`）；重算指纹不一致 ⇒ 标 `drift` 并拒绝 `env_drift`；045 之前创建的老
+分支（无指纹）且无 recipe ⇒ 首次回填 baseline 指纹。
+
+### 11.5 HTTP 面与拒绝码
+
+- `POST /v1/agent-branches` 请求体新增 `env_recipe_ref`；`AgentBranch` 新增
+  `env_state` / `env_fingerprint` / `env_verified_at_ms`。
+- 拒绝码：`env_recipe_not_found`（400）、`env_recipe_invalid`（400）、
+  `env_not_verified`（409）、`env_failed`（409）、`env_drift`（409）、
+  `env_fingerprint_failed`（409）。
+- 授权：`agent_branch:env`（与 `agent_branch:create` 同档 developer / `task:work`），
+  owner / project 隔离（他人分支 404 `agent_branch_not_found`）。
+
+### 11.6 验证
+
+- `tests/test_agent_branch_env.py` —— recipe 结构 fail closed、目录解析、子进程环境
+  白名单、argv 不经 shell、超时 / 输出截断、指纹确定性与 lockfile / 变量存在性。
+- `tests/test_api_agent_branch_env.py` —— 创建冻结（baseline / pending / 未知 ref）、
+  verify 成功 / 失败 / 超时、claim 闸门、drift、cleanup 不删 worktree、owner 隔离。
+- `tests/test_migration_045_agent_branch_env.py` —— 045 补列、默认值、可重放、
+  运行时自愈。
+- `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。

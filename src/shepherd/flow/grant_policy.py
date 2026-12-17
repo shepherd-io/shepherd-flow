@@ -101,6 +101,8 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     "delivery:submit": "task:work",
     # 分支创建是干活前的准备动作，与领活同一授权域
     "agent_branch:create": "task:work",
+    # 0.3.0 S2b3：分支环境 verify / cleanup 同样是干活前的准备动作，同一授权域
+    "agent_branch:env": "task:work",
     # 改的是 Issue 的计划归属（内容字段），与写 Issue 同域
     "issue:set_target_version": "issue:write",
     # 编辑 Issue 的 title / content / type（#43 + #47）—— 改的是 Issue 自己写下的
@@ -156,6 +158,8 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     "task:claim": "task:work:owner",
     "delivery:submit": "task:work:owner",
     "agent_branch:create": "task:work:owner",
+    # 0.3.0 S2b3：分支环境 verify / cleanup 与创建同域（有 owner 变体）
+    "agent_branch:env": "task:work:owner",
     "issue:set_target_version": "issue:write:owner",
     # 编辑 Issue 内容：owner 变体与 self 同域（有 ``issue:write:owner`` 就够）
     "issue:update": "issue:write:owner",

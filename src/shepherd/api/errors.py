@@ -331,6 +331,13 @@ CODE_AGENT_BRANCH_NOT_GIT_REPOSITORY = "agent_branch_not_git_repository"
 CODE_AGENT_BRANCH_BASE_COMMIT_INVALID = "agent_branch_base_commit_invalid"
 CODE_AGENT_BRANCH_SNAPSHOT_FAILED = "agent_branch_snapshot_failed"
 CODE_AGENT_BRANCH_WORKSPACE_FAILED = "agent_branch_workspace_failed"
+# 0.3.0 · S2b3 · 分支环境配方 / 指纹拒绝码（与契约 Error.code enum 一一对应）
+CODE_ENV_RECIPE_NOT_FOUND = "env_recipe_not_found"
+CODE_ENV_RECIPE_INVALID = "env_recipe_invalid"
+CODE_ENV_NOT_VERIFIED = "env_not_verified"
+CODE_ENV_FAILED = "env_failed"
+CODE_ENV_DRIFT = "env_drift"
+CODE_ENV_FINGERPRINT_FAILED = "env_fingerprint_failed"
 
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
@@ -414,6 +421,12 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_AGENT_BRANCH_BASE_COMMIT_INVALID,
         CODE_AGENT_BRANCH_SNAPSHOT_FAILED,
         CODE_AGENT_BRANCH_WORKSPACE_FAILED,
+        CODE_ENV_RECIPE_NOT_FOUND,
+        CODE_ENV_RECIPE_INVALID,
+        CODE_ENV_NOT_VERIFIED,
+        CODE_ENV_FAILED,
+        CODE_ENV_DRIFT,
+        CODE_ENV_FINGERPRINT_FAILED,
         CODE_SELF_ACCEPTANCE_DENIED,
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,
