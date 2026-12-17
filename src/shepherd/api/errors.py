@@ -293,6 +293,12 @@ CODE_STALE_ATTEMPT = "stale_attempt"
 CODE_PROVIDER_UNSUPPORTED = "provider_unsupported"
 # 0.3.0 · S2c1 · progress 摘要命中密钥 / 凭据模式 ⇒ 400（不落库）。
 CODE_PROGRESS_SECRET_DETECTED = "progress_secret_detected"
+# 0.3.0 · S2c2 · run 指令消息 + 分支干预
+CODE_RUN_NOT_ACTIVE = "run_not_active"
+CODE_MESSAGE_SECRET_DETECTED = "message_secret_detected"
+CODE_MESSAGE_NOT_DELIVERED = "message_not_delivered"
+CODE_BRANCH_NOT_ACTIVE = "branch_not_active"
+CODE_BRANCH_NO_ACTIVE_RUN = "branch_no_active_run"
 
 # 0.3.0 · S1b · checkpoint / effect / resume 拒绝码（与契约 Error.code enum 一一对应）
 CODE_CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
@@ -393,6 +399,11 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_STALE_ATTEMPT,
         CODE_PROVIDER_UNSUPPORTED,
         CODE_PROGRESS_SECRET_DETECTED,
+        CODE_RUN_NOT_ACTIVE,
+        CODE_MESSAGE_SECRET_DETECTED,
+        CODE_MESSAGE_NOT_DELIVERED,
+        CODE_BRANCH_NOT_ACTIVE,
+        CODE_BRANCH_NO_ACTIVE_RUN,
         CODE_CHECKPOINT_NOT_FOUND,
         CODE_CHECKPOINT_NOT_VERIFIED,
         CODE_NO_VERIFIED_CHECKPOINT,
@@ -600,6 +611,12 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_INVALID_ARGUMENT: "invalid argument",
     # 0.3.0 · S2b2 · branch + worktree + file_scope
     CODE_AGENT_BRANCH_NOT_FOUND: "agent branch not found",
+    # 0.3.0 · S2c2 · run 指令消息 + 分支干预
+    CODE_RUN_NOT_ACTIVE: "run is terminal; it no longer accepts instruction messages",
+    CODE_MESSAGE_SECRET_DETECTED: "message body matches a secret / credential pattern",
+    CODE_MESSAGE_NOT_DELIVERED: "only delivered messages may be acknowledged",
+    CODE_BRANCH_NOT_ACTIVE: "agent branch is terminal; no further intervention is possible",
+    CODE_BRANCH_NO_ACTIVE_RUN: "agent branch has no operable run",
     CODE_FILE_SCOPE_INVALID: "file_scope is malformed",
     CODE_FILE_SCOPE_ABSOLUTE_PATH: "file_scope accepts POSIX relative paths only",
     CODE_FILE_SCOPE_TRAVERSAL: "file_scope must not contain .. segments",

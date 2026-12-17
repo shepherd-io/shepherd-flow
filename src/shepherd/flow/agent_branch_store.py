@@ -75,6 +75,9 @@ ATTEMPT_TRIGGER_KINDS: tuple[str, ...] = ("start", "resume", "reclaim")
 CHECKPOINT_KINDS: tuple[str, ...] = ("step", "effect", "manual", "dry_run")
 CHECKPOINT_STATUSES: tuple[str, ...] = ("prepared", "verified", "invalid")
 EFFECT_STATUSES: tuple[str, ...] = ("intent", "confirmed", "not_applied", "unknown")
+#: 0.3.0 · S2c2 · run 指令消息的 kind / status（与迁移 047 的 CHECK 一致）。
+MESSAGE_KINDS: tuple[str, ...] = ("instruction", "note")
+MESSAGE_STATUSES: tuple[str, ...] = ("queued", "delivered", "acked")
 MERGE_STATUSES: tuple[str, ...] = ("applied", "conflict", "failed", "revalidation_required")
 HANDOFF_EVIDENCE_LEVELS: tuple[str, ...] = ("verified", "declared")
 HANDOFF_STATES: tuple[str, ...] = (
@@ -113,6 +116,7 @@ _ID_PREFIXES: dict[str, str] = {
     "event": "aev_",
     "merge": "abm_",
     "wake": "awi_",
+    "message": "arm_",
 }
 
 
@@ -165,6 +169,10 @@ def new_merge_id(now_ms: int | None = None) -> str:
 
 def new_wake_id(now_ms: int | None = None) -> str:
     return _new_id("wake", int(now_ms if now_ms is not None else guard.now_ms()))
+
+
+def new_message_id(now_ms: int | None = None) -> str:
+    return _new_id("message", int(now_ms if now_ms is not None else guard.now_ms()))
 
 
 # ── 行 → 对外投影（键名去 ``_json``、值解码；缺列 ⇒ 默认值） ─────────────
@@ -404,6 +412,22 @@ def wake_to_dict(row: Any) -> dict[str, Any]:
         "payload": _json(row, "payload", {}),
         "created_at_ms": _int(row, "created_at_ms"),
         "consumed_at_ms": _opt_int(row, "consumed_at_ms"),
+        "acked_at_ms": _opt_int(row, "acked_at_ms"),
+    }
+
+
+def message_to_dict(row: Any) -> dict[str, Any]:
+    return {
+        "message_id": _text(row, "message_id"),
+        "run_id": _text(row, "run_id"),
+        "sender_uid": _text(row, "sender_uid"),
+        "kind": _text(row, "kind", "instruction"),
+        "body": _text(row, "body"),
+        "status": _text(row, "status", "queued"),
+        "request_id": _text(row, "request_id"),
+        "created_at_ms": _int(row, "created_at_ms"),
+        "delivered_at_ms": _opt_int(row, "delivered_at_ms"),
+        "delivered_checkpoint_id": _opt_text(row, "delivered_checkpoint_id"),
         "acked_at_ms": _opt_int(row, "acked_at_ms"),
     }
 
@@ -1912,6 +1936,219 @@ def ack_wake_inbox(
     }
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Run messages（agent_run_messages · 0.3.0 S2c2）
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def insert_message(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    sender_uid: str,
+    kind: str,
+    body: str,
+    request_id: str = "",
+    now_ms: int | None = None,
+    commit: bool = True,
+) -> dict[str, Any] | None:
+    """入队一条消息（``status=queued``）。同 run 非空 ``request_id`` 重复 ⇒ ``None``（幂等）。"""
+    _require_table(conn, "agent_run_messages")
+    stamp = int(now_ms if now_ms is not None else guard.now_ms())
+    kind_s = _check_choice("kind", kind or "instruction", MESSAGE_KINDS)
+    message_id = new_message_id(stamp)
+    cursor = conn.execute(
+        "INSERT OR IGNORE INTO agent_run_messages"
+        " (message_id, run_id, sender_uid, kind, body, status, request_id,"
+        "  created_at_ms, delivered_at_ms, delivered_checkpoint_id, acked_at_ms)"
+        " VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, NULL, NULL, NULL)",
+        (
+            message_id,
+            str(run_id),
+            str(sender_uid or ""),
+            kind_s,
+            str(body),
+            str(request_id or ""),
+            stamp,
+        ),
+    )
+    inserted = int(cursor.rowcount or 0) > 0
+    _commit(conn, commit)
+    if not inserted:
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_run_messages WHERE message_id = ?", (message_id,)
+    ).fetchone()
+    return message_to_dict(row) if row is not None else None
+
+
+def get_message(conn: sqlite3.Connection, message_id: str) -> dict[str, Any] | None:
+    if not guard.has_table(conn, "agent_run_messages"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_run_messages WHERE message_id = ?", (str(message_id or ""),)
+    ).fetchone()
+    return message_to_dict(row) if row is not None else None
+
+
+def get_message_by_request_id(
+    conn: sqlite3.Connection, run_id: str, request_id: str
+) -> dict[str, Any] | None:
+    if not guard.has_table(conn, "agent_run_messages"):
+        return None
+    rid = str(request_id or "").strip()
+    if not rid:
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_run_messages WHERE run_id = ? AND request_id = ?"
+        " ORDER BY created_at_ms ASC, message_id ASC LIMIT 1",
+        (str(run_id), rid),
+    ).fetchone()
+    return message_to_dict(row) if row is not None else None
+
+
+def list_messages(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    statuses: Iterable[str] | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """列出 run 的消息（按 ``(created_at_ms, message_id)`` 升序）。``statuses`` 空 ⇒ 全部。"""
+    if not guard.has_table(conn, "agent_run_messages"):
+        return []
+    options = [str(item) for item in (statuses or []) if str(item)]
+    clause = ""
+    params: list[Any] = [str(run_id)]
+    if options:
+        clause = f" AND status IN ({', '.join('?' for _ in options)})"
+        params.extend(options)
+    rows = conn.execute(
+        "SELECT * FROM agent_run_messages WHERE run_id = ?"
+        + clause
+        + " ORDER BY created_at_ms ASC, message_id ASC LIMIT ?",
+        (*params, max(1, int(limit))),
+    ).fetchall()
+    return [message_to_dict(row) for row in rows]
+
+
+def count_messages_by_status(conn: sqlite3.Connection, run_id: str) -> dict[str, int]:
+    counts = {"queued": 0, "delivered": 0, "acked": 0}
+    if not guard.has_table(conn, "agent_run_messages"):
+        return counts
+    rows = conn.execute(
+        "SELECT status, COUNT(*) AS n FROM agent_run_messages WHERE run_id = ? GROUP BY status",
+        (str(run_id),),
+    ).fetchall()
+    for row in rows:
+        key = str(row["status"] or "")
+        if key in counts:
+            counts[key] = int(row["n"] or 0)
+    return counts
+
+
+def mark_messages_delivered(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    checkpoint_id: str,
+    now_ms: int,
+    commit: bool = True,
+) -> list[dict[str, Any]]:
+    """把该 run 全部 ``queued`` 标记为 ``delivered``（绑定到本次 checkpoint 边界）。
+
+    只更新 ``status='queued'`` 的行：同一 checkpoint 重复调用幂等（第二次无行可更新 ⇒ 空列表），
+    已 delivered / acked 的行保持原状（不覆盖 ``delivered_checkpoint_id``）。
+    """
+    _require_table(conn, "agent_run_messages")
+    stamp = int(now_ms)
+    cp_id = str(checkpoint_id or "")
+    rows = conn.execute(
+        "SELECT message_id FROM agent_run_messages"
+        " WHERE run_id = ? AND status = 'queued'"
+        " ORDER BY created_at_ms ASC, message_id ASC",
+        (str(run_id),),
+    ).fetchall()
+    ids = [str(row["message_id"]) for row in rows]
+    for message_id in ids:
+        conn.execute(
+            "UPDATE agent_run_messages"
+            " SET status = 'delivered', delivered_at_ms = ?, delivered_checkpoint_id = ?"
+            " WHERE message_id = ? AND run_id = ? AND status = 'queued'",
+            (stamp, cp_id, message_id, str(run_id)),
+        )
+    _commit(conn, commit)
+    if not ids:
+        return []
+    marks = ", ".join("?" for _ in ids)
+    updated = conn.execute(
+        "SELECT * FROM agent_run_messages WHERE message_id IN (" + marks + ")"
+        " ORDER BY created_at_ms ASC, message_id ASC",
+        tuple(ids),
+    ).fetchall()
+    return [message_to_dict(row) for row in updated]
+
+
+def ack_messages(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    message_ids: Iterable[str] | None = None,
+    now_ms: int,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """ack 一批已投递（``delivered``）的消息（只作用于 ``run_id`` 名下的行）。
+
+    幂等：已 acked 的保留首次 ``acked_at_ms`` ⇒ 回报 ``already_acked_message_ids``；
+    不属于本 run 的 id ⇒ ``missing_message_ids``；仍是 ``queued`` 的 id ⇒
+    ``not_delivered_message_ids``（不改任何行，由调用方决定拒绝）。
+    """
+    _require_table(conn, "agent_run_messages")
+    stamp = int(now_ms)
+    rows = conn.execute(
+        "SELECT message_id, status, acked_at_ms FROM agent_run_messages"
+        " WHERE run_id = ? ORDER BY created_at_ms ASC, message_id ASC",
+        (str(run_id),),
+    ).fetchall()
+    state = {
+        str(row["message_id"]): (str(row["status"] or ""), row["acked_at_ms"]) for row in rows
+    }
+    targets = [str(item).strip() for item in (message_ids or []) if str(item).strip()]
+    acked: list[str] = []
+    already: list[str] = []
+    missing: list[str] = []
+    not_delivered: list[str] = []
+    seen: set[str] = set()
+    for message_id in targets:
+        if message_id in seen:
+            continue
+        seen.add(message_id)
+        if message_id not in state:
+            missing.append(message_id)
+            continue
+        status, acked_at = state[message_id]
+        if status == "acked" or acked_at is not None:
+            already.append(message_id)
+            continue
+        if status != "delivered":
+            not_delivered.append(message_id)
+            continue
+        conn.execute(
+            "UPDATE agent_run_messages SET status = 'acked', acked_at_ms = ?"
+            " WHERE message_id = ? AND run_id = ? AND status = 'delivered'",
+            (stamp, message_id, str(run_id)),
+        )
+        acked.append(message_id)
+    _commit(conn, commit)
+    return {
+        "acked_message_ids": acked,
+        "already_acked_message_ids": already,
+        "missing_message_ids": missing,
+        "not_delivered_message_ids": not_delivered,
+        "counts": count_messages_by_status(conn, run_id),
+    }
+
+
 __all__ = [
     "ACCEPTANCE_STATES",
     "ASSIGNEE_KINDS",
@@ -1927,6 +2164,8 @@ __all__ = [
     "HANDOFF_EVIDENCE_LEVELS",
     "HANDOFF_STATES",
     "MERGE_STATUSES",
+    "MESSAGE_KINDS",
+    "MESSAGE_STATUSES",
     "NotFound",
     "ROUTE_KINDS",
     "RUN_KINDS",
@@ -1938,12 +2177,14 @@ __all__ = [
     "VersionConflict",
     "WAITING_REASONS",
     "acceptance_to_dict",
+    "ack_messages",
     "ack_wake_inbox",
     "append_event",
     "attempt_to_dict",
     "branch_to_dict",
     "branch_visibility_clause",
     "checkpoint_to_dict",
+    "count_messages_by_status",
     "count_pending_wake",
     "create_attempt",
     "create_branch",
@@ -1957,9 +2198,12 @@ __all__ = [
     "get_checkpoint_by_idempotency_key",
     "get_effect",
     "get_handoff",
+    "get_message",
+    "get_message_by_request_id",
     "get_run",
     "handoff_to_dict",
     "has_unknown_effect",
+    "insert_message",
     "insert_wake",
     "list_acceptances",
     "list_attempts",
@@ -1968,19 +2212,23 @@ __all__ = [
     "list_effects",
     "list_events",
     "list_handoffs",
+    "list_messages",
     "list_merges",
     "list_runs",
     "list_wake_inbox",
     "mark_checkpoint_invalid",
     "mark_checkpoint_verified",
+    "mark_messages_delivered",
     "mark_wake_consumed",
     "merge_to_dict",
+    "message_to_dict",
     "new_attempt_id",
     "new_branch_id",
     "new_checkpoint_id",
     "new_effect_id",
     "new_event_id",
     "new_merge_id",
+    "new_message_id",
     "new_run_id",
     "new_wake_id",
     "record_effect_intent",

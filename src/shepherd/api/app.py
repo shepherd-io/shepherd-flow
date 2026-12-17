@@ -38,6 +38,7 @@ from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_env as branch_env
 from shepherd.flow import agent_branch_store as branch_store
 from shepherd.flow import agent_run_context
+from shepherd.flow import agent_run_messages as run_messages
 from shepherd.flow import agent_run_routes
 from shepherd.flow import agent_wake_inbox as wake_inbox
 from shepherd.flow import commands as flow_commands
@@ -201,6 +202,8 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/agent-runs/{runId}/tree", "agent_run_tree"),
     RouteSpec("GET", "/v1/agent-runs/{runId}/wait", "agent_run_wait"),
     RouteSpec("GET", "/v1/agent-runs/{runId}/wake-inbox", "agent_run_wake_inbox"),
+    # 0.3.0 · S2c2 · run 指令消息（默认 queued + delivered；owner 可读）
+    RouteSpec("GET", "/v1/agent-runs/{runId}/messages", "agent_run_messages"),
     RouteSpec("GET", "/v1/agent-runs/{runId}", "agent_run_detail"),
     # 0.3.0 · S2a：route 目录只读视图（只暴露名字 + 一行描述；owner / profile 隔离）
     RouteSpec("GET", "/v1/agent-run-routes", "agent_run_routes"),
@@ -476,6 +479,19 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/agent-runs/{runId}/progress", "agent_run_progress", body_required=True),
     # 0.3.0 · S2c1 · 父 run 唤醒收件箱 ack（按 wake_id / wake_ids 或 all=true）
     RouteSpec("POST", "/v1/agent-runs/{runId}/wake-inbox:ack", "agent_run_wake_ack"),
+    # 0.3.0 · S2c2 · run 指令消息入队 / ack（checkpoint 边界投递）
+    RouteSpec("POST", "/v1/agent-runs/{runId}/messages", "agent_run_message_create", body_required=True),
+    RouteSpec("POST", "/v1/agent-runs/{runId}/messages:ack", "agent_run_messages_ack"),
+    # 0.3.0 · S2c2 · 分支干预：pause / resume / cancel / messages（默认不级联）
+    RouteSpec("POST", "/v1/agent-branches/{branchId}/pause", "agent_branch_pause"),
+    RouteSpec("POST", "/v1/agent-branches/{branchId}/resume", "agent_branch_resume"),
+    RouteSpec("POST", "/v1/agent-branches/{branchId}/cancel", "agent_branch_cancel"),
+    RouteSpec(
+        "POST",
+        "/v1/agent-branches/{branchId}/messages",
+        "agent_branch_message_create",
+        body_required=True,
+    ),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -724,6 +740,7 @@ class ApiApp:
                 "agent_run_tree",
                 "agent_run_wait",
                 "agent_run_wake_inbox",
+                "agent_run_messages",
             ):
                 who = self._authenticate(conn, headers)
                 return self._agent_run_route(conn, who, spec.handler, params, query)
@@ -1465,6 +1482,28 @@ class ApiApp:
                     conn, run_id, include_consumed=include_consumed, limit=limit
                 ),
             )
+        if route == "agent_run_messages":
+            _reject_unknown(query, ("status", "limit"))
+            status_q = _single(query, "status").strip()
+            limit_raw = _single(query, "limit").strip()
+            limit = 200
+            if limit_raw:
+                try:
+                    limit = int(limit_raw)
+                except ValueError as exc:
+                    raise errors.invalid_argument("invalid_limit", param="limit") from exc
+            try:
+                payload = run_messages.list_messages(
+                    conn, viewer_uid=who.uid, run_id=run_id, status=status_q, limit=limit
+                )
+            except run_messages.MessageError as exc:
+                raise errors.ApiError(
+                    code=exc.code,
+                    message=exc.message,
+                    http_status=flow_commands.http_status_for(exc.code),
+                    details=dict(exc.details or {}),
+                ) from exc
+            return _json(200, payload)
         if route == "agent_run_wait":
             _reject_unknown(query, ("timeout_ms", "poll_ms"))
             timeout_ms = _query_int(query, "timeout_ms", 30000, low=0, high=120000)
@@ -1977,6 +2016,158 @@ class ApiApp:
             now_ms=self._now(),
         )
         return self._command_result(request, credential, result, _AGENT_WAKE_ACK_FIELDS)
+
+    def _agent_run_message_create(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/messages`` —— 入队一条指令消息（queued）。
+
+        0.3.0 · S2c2：只入队，不即时投递（checkpoint 边界 / resume 响应交给 worker）；
+        仅 run owner / 父 run owner 可发；终态 run ⇒ 409 ``run_not_active``；
+        body 空白 / 超长 / 命中密钥模式 ⇒ 400（不落库）；``request_id`` 同 run 幂等。
+        """
+        body = dict(request.body or {})
+        allowed = ("body", "kind", "request_id")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        raw_body = body.get("body")
+        if not isinstance(raw_body, str):
+            raise errors.invalid_argument("message_body_not_string", field="body")
+        result = flow_commands.create_agent_message(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            body=raw_body,
+            kind=_optional_text(body, "kind") or "instruction",
+            message_request_id=_optional_text(body, "request_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_MESSAGE_CREATE_FIELDS)
+
+    def _agent_run_messages_ack(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/messages:ack`` —— active attempt ack 已投递消息。"""
+        body = dict(request.body or {})
+        allowed = ("attempt_id", "message_id", "message_ids", "all")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        ack_all_raw = body.get("all", False)
+        if ack_all_raw is not None and not isinstance(ack_all_raw, bool):
+            raise errors.invalid_argument("all_not_boolean", field="all")
+        result = flow_commands.ack_agent_messages(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            attempt_id=_optional_text(body, "attempt_id"),
+            message_id=_optional_text(body, "message_id"),
+            message_ids=body.get("message_ids"),
+            ack_all=bool(ack_all_raw),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_MESSAGES_ACK_FIELDS)
+
+    def _agent_branch_pause(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/pause`` —— 对分支当前 run 请求暂停。"""
+        body = dict(request.body or {})
+        allowed = ("reason",)
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        result = flow_commands.pause_agent_branch(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_BRANCH_PAUSE_FIELDS)
+
+    def _agent_branch_resume(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/resume`` —— 分支当前 run 起新 attempt。"""
+        body = dict(request.body or {})
+        allowed = ("checkpoint_id", "worker_id", "resume_request_id", "authorization_ref", "provider")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        result = flow_commands.resume_agent_branch(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            checkpoint_id=_optional_text(body, "checkpoint_id"),
+            worker_id=_optional_text(body, "worker_id"),
+            resume_request_id=_optional_text(body, "resume_request_id"),
+            authorization_ref=_optional_text(body, "authorization_ref"),
+            provider=_optional_text(body, "provider") or "native",
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
+        )
+        return self._command_result(request, credential, result, _AGENT_BRANCH_RESUME_FIELDS)
+
+    def _agent_branch_cancel(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/cancel`` —— 取消分支当前 run（默认级联子树）。"""
+        body = dict(request.body or {})
+        allowed = ("cascade", "reason")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        cascade_raw = body.get("cascade", True)
+        if cascade_raw is not None and not isinstance(cascade_raw, bool):
+            raise errors.invalid_argument("cascade_not_boolean", field="cascade")
+        result = flow_commands.cancel_agent_branch(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            cascade=bool(cascade_raw) if cascade_raw is not None else True,
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_BRANCH_CANCEL_FIELDS)
+
+    def _agent_branch_message_create(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/messages`` —— 转投当前 run 的消息队列。"""
+        body = dict(request.body or {})
+        allowed = ("body", "kind", "request_id")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        raw_body = body.get("body")
+        if not isinstance(raw_body, str):
+            raise errors.invalid_argument("message_body_not_string", field="body")
+        result = flow_commands.send_agent_branch_message(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            body=raw_body,
+            kind=_optional_text(body, "kind") or "instruction",
+            message_request_id=_optional_text(body, "request_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_BRANCH_MESSAGE_FIELDS
+        )
 
     def _story_route(
         self,
@@ -4330,7 +4521,13 @@ _AGENT_RUN_CANCEL_FIELDS: tuple[str, ...] = (
     "unchanged_run_ids",
 )
 #: 0.3.0 · S1b · checkpoint / effect / pause / resume 回执投影。
-_AGENT_CHECKPOINT_CREATE_FIELDS: tuple[str, ...] = ("checkpoint", "run", "created", "paused")
+_AGENT_CHECKPOINT_CREATE_FIELDS: tuple[str, ...] = (
+    "checkpoint",
+    "run",
+    "created",
+    "paused",
+    "messages",
+)
 _AGENT_CHECKPOINT_VERIFY_FIELDS: tuple[str, ...] = ("checkpoint", "run", "verified")
 _AGENT_CHECKPOINT_INVALIDATE_FIELDS: tuple[str, ...] = ("checkpoint", "run")
 _AGENT_EFFECT_INTENT_FIELDS: tuple[str, ...] = (
@@ -4342,7 +4539,7 @@ _AGENT_EFFECT_INTENT_FIELDS: tuple[str, ...] = (
 _AGENT_EFFECT_RESOLVE_FIELDS: tuple[str, ...] = ("effect", "previous_status")
 _AGENT_EFFECT_RECONCILE_FIELDS: tuple[str, ...] = ("effect", "previous_status")
 _AGENT_RUN_PAUSE_FIELDS: tuple[str, ...] = ("run", "newly_paused")
-_AGENT_RUN_RESUME_FIELDS: tuple[str, ...] = ("run", "attempt", "checkpoint")
+_AGENT_RUN_RESUME_FIELDS: tuple[str, ...] = ("run", "attempt", "checkpoint", "messages")
 #: 0.3.0 · S2c1 · progress 回执（事件 + 截断后的摘要事实）。
 _AGENT_RUN_PROGRESS_FIELDS: tuple[str, ...] = (
     "event",
@@ -4359,6 +4556,46 @@ _AGENT_WAKE_ACK_FIELDS: tuple[str, ...] = (
     "already_acked_wake_ids",
     "missing_wake_ids",
     "pending_count",
+)
+#: 0.3.0 · S2c2 · run 指令消息入队 / ack 回执投影（契约 AgentRunMessage*Result）。
+_AGENT_MESSAGE_CREATE_FIELDS: tuple[str, ...] = ("message", "message_id", "status", "created")
+_AGENT_MESSAGES_ACK_FIELDS: tuple[str, ...] = (
+    "run_id",
+    "acked_message_ids",
+    "already_acked_message_ids",
+    "missing_message_ids",
+    "counts",
+    "pending_count",
+)
+#: 0.3.0 · S2c2 · 分支干预回执投影（pause / resume / cancel / messages）。
+_AGENT_BRANCH_PAUSE_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "run",
+    "newly_paused",
+    "affected_run_ids",
+)
+_AGENT_BRANCH_RESUME_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "run",
+    "attempt",
+    "checkpoint",
+    "messages",
+)
+_AGENT_BRANCH_CANCEL_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "run",
+    "run_id",
+    "status",
+    "cancelled_run_ids",
+    "unchanged_run_ids",
+)
+_AGENT_BRANCH_MESSAGE_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "run_id",
+    "message",
+    "message_id",
+    "status",
+    "created",
 )
 #: 契约 ``components.schemas.Delivery`` 的字段（批次 D）。命令层多给的
 #: ``fence`` / ``evidence_level`` / ``revision`` 是内部事实，**不进**响应 ——
@@ -4853,6 +5090,12 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_ENV_FINGERPRINT_FAILED,
         # 0.3.0 · S2c1 · progress 摘要命中的密钥模式
         errors.CODE_PROGRESS_SECRET_DETECTED,
+        # 0.3.0 · S2c2 · run 指令消息 + 分支干预
+        errors.CODE_RUN_NOT_ACTIVE,
+        errors.CODE_MESSAGE_SECRET_DETECTED,
+        errors.CODE_MESSAGE_NOT_DELIVERED,
+        errors.CODE_BRANCH_NOT_ACTIVE,
+        errors.CODE_BRANCH_NO_ACTIVE_RUN,
         # 0.3.0 · S2b2 · branch + worktree + file_scope
         errors.CODE_FILE_SCOPE_INVALID,
         errors.CODE_FILE_SCOPE_ABSOLUTE_PATH,
@@ -5202,6 +5445,13 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     # 0.3.0 · S2c1 · progress + wake inbox ack
     "agent_run_progress": ApiApp._agent_run_progress,
     "agent_run_wake_ack": ApiApp._agent_run_wake_ack,
+    # 0.3.0 · S2c2 · run 指令消息 + 分支干预
+    "agent_run_message_create": ApiApp._agent_run_message_create,
+    "agent_run_messages_ack": ApiApp._agent_run_messages_ack,
+    "agent_branch_pause": ApiApp._agent_branch_pause,
+    "agent_branch_resume": ApiApp._agent_branch_resume,
+    "agent_branch_cancel": ApiApp._agent_branch_cancel,
+    "agent_branch_message_create": ApiApp._agent_branch_message_create,
 }
 
 #: 归属类写操作的 handler 表（#28 P2a）。与 :data:`_WRITE_HANDLERS` 分开的**理由**：

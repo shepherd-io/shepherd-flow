@@ -485,3 +485,105 @@ lockfile 摘要、`env_present`（**只记变量是否存在**的 bool，不记�
 - `tests/test_migration_045_agent_branch_env.py` —— 045 补列、默认值、可重放、
   运行时自愈。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。
+
+---
+
+## 12. 观测与干预面（0.3.0 · S2c1）
+
+- **进度**：`POST /v1/agent-runs/{runId}/progress` 由当前 active attempt 写一条
+  `agent_events`（`progress`）+ run 摘要；截断超长摘要，命中密钥模式 ⇒ 400
+  `progress_secret_detected`。
+- **run 树 / 等待**：`GET /v1/agent-runs/{runId}/tree`（按 `parent_run_id` 展开，带
+  每节点最新 progress 投影）与 `GET /v1/agent-runs/{runId}/wait`（长轮询子 run /
+  唤醒事件）。
+- **唤醒收件箱**（迁移 `046_agent_wake_inbox.sql`，表 `agent_wake_inbox`）：
+  - 子 run 收尾（`succeeded` / `failed` / `cancelled`）时向父 run 回填一条 wake；
+  - `GET /v1/agent-runs/{runId}/wake-inbox` 默认只看未消费项；
+  - `POST /v1/agent-runs/{runId}/wake-inbox:ack` 只允许当前 active attempt 消费
+    （幂等，返回 `acked_wake_ids` / `already_acked_wake_ids` / `missing_wake_ids` /
+    `pending_count`）。
+- 验证：`tests/test_api_agent_wake_inbox.py`、`tests/test_agent_wake_inbox.py`、
+  `tests/test_migration_046_agent_wake_inbox.py`。
+
+---
+
+## 13. Run 指令消息与分支干预（0.3.0 · S2c2）
+
+### 13.1 指令消息（checkpoint 边界投递）
+
+设计铁律：**指令只在 checkpoint 边界投递，绝不并发推送** —— worker 只在拿到
+checkpoint / resume 回执时收到新指令，避免两个写者同时切上下文。
+
+- **落点**：迁移 `047_agent_run_messages.sql` + `flow/db.py` 双真源，表
+  `agent_run_messages`（`message_id` 前缀 `arm_`）：`run_id`、`sender_uid`、`kind`
+  ∈ `instruction` | `note`、`body`（原文，上限 4000 字符，**不存 CoT / 完整对话**）、
+  `status` ∈ `queued` → `delivered` → `acked`、`request_id`（同 run 非空唯一，幂等）、
+  `created_at_ms` / `delivered_at_ms` / `delivered_checkpoint_id` / `acked_at_ms`。
+- **分层**：`flow/agent_branch_store.py`（`insert_message` / `list_messages` /
+  `mark_messages_delivered` / `ack_messages` / `count_messages_by_status`）→
+  `flow/agent_run_messages.py`（领域判定 + 事件 `message.queued` /
+  `message.delivered` / `message.acked`）→ `flow/commands.py`
+  （`create_agent_message` / `ack_agent_messages` / `send_agent_branch_message`）→
+  `api/app.py` 路由与投影。
+- **入队** `POST /v1/agent-runs/{runId}/messages`（201 新建 / 200 `request_id`
+  幂等重放，`created=false`）：
+  - 发送方：run owner / creator、父 run owner / creator、分支 owner；其余（含不可见）
+    404 `agent_run_not_found`（不泄露存在性）；
+  - 校验（不落库）：空白 / 非字符串 / 超长 ⇒ 400 `invalid_argument`（超长 details
+    `reason=message_body_too_long`）；命中密钥 / 凭据模式 ⇒ 400
+    `message_secret_detected`；非法 `kind` ⇒ 400；
+  - 终态 run（`succeeded` / `failed` / `cancelled`）⇒ 409 `run_not_active`。
+- **读取** `GET /v1/agent-runs/{runId}/messages`：owner 隔离（他人 404
+  `agent_run_not_found`）；默认返回 `queued` + `delivered`，`status` 可显式过滤；
+  按 `(created_at_ms, message_id)` 升序，`limit` 1–500 默认 200；回执
+  `{run_id, items, counts{queued,delivered,acked}, pending_count}`。
+- **边界投递**（`deliver_pending`）：
+  - `create_checkpoint` 成功后（`kind != dry_run`）把该 run 所有 `queued` 标
+    `delivered`，写 `delivered_checkpoint_id` / `delivered_at_ms`，并在回执的
+    `messages` 返回；`dry_run` 不投递（`messages=[]`）；
+  - `resume` 成功后同样投递并在 `resume` 回执的 `messages` 返回；
+  - checkpoint `idempotency_key` 重放（`created=false`）不重复投递（`messages=[]`）；
+  - 同一事务内执行（`commit=False`，由 `commands.py` 的 `BEGIN IMMEDIATE` 统一提交）。
+- **ack** `POST /v1/agent-runs/{runId}/messages:ack`（`message_ids` 或 `all=true`）：
+  - 仅当前 active 且未过期的 attempt（否则 409 `stale_attempt`；owner 隔离 404）；
+  - 只能 ack 已 `delivered` 的消息，目标里混有 `queued` ⇒ 409
+    `message_not_delivered`（不部分生效）；
+  - 幂等：已 acked 进 `already_acked_message_ids` 并保留首次 `acked_at_ms`；
+    跨 run / 不存在的 id 进 `missing_message_ids`；`all=true` 只消费 `delivered`；
+  - 回执 `{run_id, acked_message_ids, already_acked_message_ids,
+    missing_message_ids, counts, pending_count}`。
+
+### 13.2 分支级干预
+
+- **落点**：`flow/agent_branch_intervention.py`（`resolve_operable_run` /
+  `pause_branch` / `resume_branch` / `cancel_branch`）+ `flow/commands.py`
+  （`pause_agent_branch` / `resume_agent_branch` / `cancel_agent_branch`）。
+- **目标 run 解析**：分支不存在 / 不可见 ⇒ 404 `agent_branch_not_found`；分支终态
+  （`merged` / `discarded`）⇒ 409 `branch_not_active`；优先 `branch.current_run_id`，
+  否则取分支下最新一条非终态 run（`queued` / `running` / `waiting` / `interrupted`）；
+  都没有 ⇒ 409 `branch_no_active_run`。
+- **`POST /v1/agent-branches/{branchId}/pause`**：对当前 run 记 pause（不级联；
+  checkpoint 边界生效）；回执 `{branch_id, run, newly_paused, affected_run_ids}`，
+  重复 pause 幂等（`newly_paused=false`）。
+- **`POST /v1/agent-branches/{branchId}/resume`**：沿用 run resume 的 checkpoint /
+  effect / env / 授权闸门（从当前 run 的 verified checkpoint 起新 attempt，不级联），
+  并返回本次投递的待投递消息 `messages`；回执
+  `{branch_id, run, attempt, checkpoint, messages}`。
+- **`POST /v1/agent-branches/{branchId}/cancel`**：默认级联 `parent_run_id` 子树
+  （`cascade=false` 可关）；回执
+  `{branch_id, run, run_id, status, cancelled_run_ids, unchanged_run_ids}`。
+- **`POST /v1/agent-branches/{branchId}/messages`**：分支 owner 发消息，转投到
+  当前可操作 run 的消息队列（同为 `queued`，同样只在 checkpoint / resume 边界投递）；
+  回执 `{branch_id, run_id, message, message_id, status, created}`。
+- **拒绝码**：`branch_not_active`（409）、`branch_no_active_run`（409）、
+  `agent_branch_not_found`（404）、`run_not_active`（409）、
+  `message_secret_detected`（400）、`message_not_delivered`（409）。
+
+### 13.3 验证
+
+- `tests/test_api_agent_run_messages.py` —— 入队 / 幂等 / 校验（空白、超长、密钥、
+  非法 kind）/ 终态拒绝 / owner 隔离 / 父子 run 发送权限；checkpoint 边界投递 +
+  幂等重放 + `dry_run` 不投递 + pause 边界投递 + resume 投递；ack（未投递 409、
+  stale attempt、重复幂等、missing）；分支 pause / resume / cancel 级联 / 终态 /
+  无活动 run / owner 隔离；迁移 047 双真源。
+- `tests/test_api_contract_conformance.py` —— 新增写端点已登记并满足契约样本。

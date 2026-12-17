@@ -61,6 +61,7 @@ from shepherd.flow import agent_branch_env as branch_env
 from shepherd.flow import agent_branch_store as store
 from shepherd.flow import agent_branch_workspace as workspace
 from shepherd.flow import agent_run_context as context_sel
+from shepherd.flow import agent_run_messages as run_messages
 from shepherd.flow import agent_run_routes as route_sel
 from shepherd.flow import agent_wake_inbox as wake_inbox
 
@@ -406,6 +407,17 @@ def _require_live_attempt(
             status=str(run.get("status") or ""),
         )
     return attempt
+
+
+def require_live_attempt(
+    conn: sqlite3.Connection,
+    run: dict[str, Any],
+    attempt_id: str,
+    *,
+    now_ms: int,
+) -> dict[str, Any]:
+    """公开的 active-attempt 闸门（:mod:`agent_run_messages` ack 复用同一判据）。"""
+    return _require_live_attempt(conn, run, attempt_id, now_ms=now_ms)
 
 
 def _child_append(conn: sqlite3.Connection, run_id: str, event_type: str, payload: dict[str, Any],
@@ -1308,6 +1320,7 @@ def create_checkpoint(
                 "run": run,
                 "created": False,
                 "paused": False,
+                "messages": [],
             }
     if str(run.get("status") or "") in RUN_TERMINAL_STATUSES:
         _raise(
@@ -1427,7 +1440,22 @@ def create_checkpoint(
             now_ms=stamp,
         )
         paused = True
-    return {"checkpoint": cp, "run": run_after, "created": True, "paused": paused}
+    # S2c2：指令消息只在 checkpoint 边界投递（step / effect / manual；dry_run 不投递）。
+    delivered: list[dict[str, Any]] = []
+    if kind_s != "dry_run":
+        delivered = run_messages.deliver_pending(
+            conn,
+            run_id_s,
+            checkpoint_id=str(cp["checkpoint_id"]),
+            now_ms=stamp,
+        )
+    return {
+        "checkpoint": cp,
+        "run": run_after,
+        "created": True,
+        "paused": paused,
+        "messages": delivered,
+    }
 
 
 def verify_checkpoint(
@@ -1990,7 +2018,16 @@ def resume_run(
     # S2c1：父崩溃恢复（resume）时按 parent 扫子 run 补齐缺失 wake 行，并消费本 run 的收件箱。
     wake_inbox.backfill_for_parent(conn, run_id_s, now_ms=stamp, commit=False)
     wake_inbox.mark_consumed(conn, run_id_s, now_ms=stamp, commit=False)
-    return {"run": run_after, "attempt": attempt, "checkpoint": cp}
+    # S2c2：resume 响应里一并返回待投递指令消息，并标记 delivered（绑恢复 checkpoint）。
+    delivered = run_messages.deliver_pending(
+        conn, run_id_s, checkpoint_id=cp_id, now_ms=stamp
+    )
+    return {
+        "run": run_after,
+        "attempt": attempt,
+        "checkpoint": cp,
+        "messages": delivered,
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════

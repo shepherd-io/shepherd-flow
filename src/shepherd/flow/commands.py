@@ -67,7 +67,8 @@ from typing import Any, Iterator
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_env, agent_branch_lifecycle, agent_branch_workspace
-from shepherd.flow import agent_run_context, agent_run_lifecycle, agent_run_routes
+from shepherd.flow import agent_branch_intervention
+from shepherd.flow import agent_run_context, agent_run_lifecycle, agent_run_messages, agent_run_routes
 from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import grant_policy
@@ -212,6 +213,13 @@ _IDEM_PATH = {
     # 0.3.0 · S2b3 · env recipe verify / cleanup
     "verify_agent_branch_env": "flow.commands.verify_agent_branch_env",
     "cleanup_agent_branch_env": "flow.commands.cleanup_agent_branch_env",
+    # 0.3.0 · S2c2 · run 指令消息 + 分支干预
+    "create_agent_message": "flow.commands.create_agent_message",
+    "ack_agent_messages": "flow.commands.ack_agent_messages",
+    "send_agent_branch_message": "flow.commands.send_agent_branch_message",
+    "pause_agent_branch": "flow.commands.pause_agent_branch",
+    "resume_agent_branch": "flow.commands.resume_agent_branch",
+    "cancel_agent_branch": "flow.commands.cancel_agent_branch",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -339,6 +347,50 @@ _REQUIRED_TABLES = {
     # 0.3.0 · S2c1 · progress / wake inbox
     "record_agent_progress": ("agent_runs", "agent_attempts", "agent_events"),
     "ack_agent_wake_inbox": ("agent_runs", "agent_wake_inbox"),
+    # 0.3.0 · S2c2 · run 指令消息 / 分支干预
+    "create_agent_message": (
+        "agent_runs",
+        "agent_run_messages",
+        "agent_events",
+        "domain_events",
+    ),
+    "ack_agent_messages": (
+        "agent_runs",
+        "agent_run_messages",
+        "agent_attempts",
+        "agent_events",
+        "domain_events",
+    ),
+    "send_agent_branch_message": (
+        "agent_branches",
+        "agent_runs",
+        "agent_run_messages",
+        "agent_events",
+        "domain_events",
+    ),
+    "pause_agent_branch": (
+        "agent_branches",
+        "agent_runs",
+        "agent_events",
+        "domain_events",
+    ),
+    "resume_agent_branch": (
+        "agent_branches",
+        "agent_runs",
+        "agent_attempts",
+        "agent_checkpoints",
+        "agent_effects",
+        "agent_events",
+        "agent_run_messages",
+        "domain_events",
+    ),
+    "cancel_agent_branch": (
+        "agent_branches",
+        "agent_runs",
+        "agent_attempts",
+        "agent_events",
+        "domain_events",
+    ),
 }
 
 #: 交付物至少要有一种可复核的内容哈希（设计 §8.1）
@@ -490,6 +542,12 @@ _HTTP_STATUS: dict[str, int] = {
     agent_branch_env.CODE_ENV_FINGERPRINT_FAILED: 409,
     # 0.3.0 · S2c1 · progress 摘要命中密钥模式
     agent_run_lifecycle.CODE_PROGRESS_SECRET_DETECTED: 400,
+    # 0.3.0 · S2c2 · 消息队列 + 分支干预（404 码复用 agent_run_not_found / agent_branch_not_found）
+    agent_run_messages.CODE_RUN_NOT_ACTIVE: 409,
+    agent_run_messages.CODE_MESSAGE_SECRET_DETECTED: 400,
+    agent_run_messages.CODE_MESSAGE_NOT_DELIVERED: 409,
+    agent_branch_intervention.CODE_BRANCH_NOT_ACTIVE: 409,
+    agent_branch_intervention.CODE_BRANCH_NO_ACTIVE_RUN: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -8860,6 +8918,7 @@ def create_agent_checkpoint(
                     "run": run,
                     "created": created,
                     "paused": bool(outcome["paused"]),
+                    "messages": list(outcome.get("messages") or []),
                 },
             )
             _idem_finish(conn, credential, key, result)
@@ -9400,7 +9459,12 @@ def resume_agent_run(
                 True,
                 "",
                 200,
-                {"run": run, "attempt": attempt, "checkpoint": checkpoint},
+                {
+                    "run": run,
+                    "attempt": attempt,
+                    "checkpoint": checkpoint,
+                    "messages": list(outcome.get("messages") or []),
+                },
             )
             _idem_finish(conn, credential, key, result)
             return result
@@ -9597,6 +9661,595 @@ def ack_agent_wake_inbox(
                     "already_acked_wake_ids": outcome["already_acked_wake_ids"],
                     "missing_wake_ids": outcome["missing_wake_ids"],
                     "pending_count": outcome["pending_count"],
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def create_agent_message(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    body: Any = "",
+    kind: str = "instruction",
+    message_request_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """给 run 入队一条指令消息（``POST /v1/agent-runs/{runId}/messages``）。
+
+    0.3.0 · S2c2：只入队（``status=queued``），**不**即时投递 —— 由 checkpoint 边界或
+    resume 响应交给 worker。仅 run owner / 父 run owner 可发（其余 404
+    ``agent_run_not_found``）；终态 run ⇒ 409 ``run_not_active``；空白 / 超长 / 命中密钥
+    模式的 body ⇒ 400（不落库）；``request_id`` 同 run 幂等（``created=false`` 原行）。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required", field="run_id")
+    if not isinstance(body, str):
+        return _fail(CODE_INVALID_ARGUMENT, "message_body_not_string", field="body")
+    kind_s = str(kind or "instruction").strip() or "instruction"
+    msg_rid = str(message_request_id or "").strip()
+    now = _now(now_ms)
+    idem_body = {
+        "run_id": run_s,
+        "body": body,
+        "kind": kind_s,
+        "message_request_id": msg_rid,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "create_agent_message")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "create_agent_message", idem_body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_messages.create_message(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    body=body,
+                    kind=kind_s,
+                    request_id=msg_rid,
+                    now_ms=now,
+                )
+            except agent_run_messages.MessageError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            message = dict(outcome["message"])
+            created = bool(outcome["created"])
+            if created:
+                run = agent_run_messages.require_visible_run(conn, run_s, subject.uid)
+                _emit(
+                    conn,
+                    "agent_run.message_queued",
+                    "agent_run",
+                    run_s,
+                    subject=subject,
+                    project_id=str(run.get("project_id") or ""),
+                    payload={
+                        "message_id": message["message_id"],
+                        "kind": message["kind"],
+                        "request_id": msg_rid,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                201 if created else 200,
+                {
+                    "message": message,
+                    "message_id": message["message_id"],
+                    "status": message["status"],
+                    "created": created,
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def ack_agent_messages(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    attempt_id: str = "",
+    message_id: str = "",
+    message_ids: Any = None,
+    ack_all: bool = False,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """当前 active attempt ack 已投递消息（``POST /v1/agent-runs/{runId}/messages:ack``）。
+
+    0.3.0 · S2c2：attempt 必须是 run 当前 active 且未过期（否则 409 ``stale_attempt``）；
+    只能 ack ``delivered`` 的消息（``queued`` ⇒ 409 ``message_not_delivered``）；重复 ack
+    幂等（保留首次 ``acked_at_ms``）；跨 run id 回报 ``missing_message_ids``。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required", field="run_id")
+    ids: list[str] = []
+    single = str(message_id or "").strip()
+    if single:
+        ids.append(single)
+    if message_ids is not None:
+        if isinstance(message_ids, (str, bytes)) or not isinstance(message_ids, (list, tuple)):
+            return _fail(CODE_INVALID_ARGUMENT, "message_ids_not_array", field="message_ids")
+        for item in message_ids:
+            text = str(item or "").strip()
+            if not text:
+                return _fail(CODE_INVALID_ARGUMENT, "message_id_invalid", field="message_ids")
+            ids.append(text)
+    all_flag = bool(ack_all)
+    if not all_flag and not ids:
+        return _fail(CODE_INVALID_ARGUMENT, "message_id_or_all_required", field="message_ids")
+    attempt_s = str(attempt_id or "").strip()
+    now = _now(now_ms)
+    idem_body = {
+        "run_id": run_s,
+        "attempt_id": attempt_s,
+        "message_ids": sorted(set(ids)),
+        "all": all_flag,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "ack_agent_messages")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "ack_agent_messages", idem_body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_messages.ack_messages(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    attempt_id=attempt_s,
+                    message_ids=ids,
+                    ack_all=all_flag,
+                    now_ms=now,
+                )
+            except (agent_run_messages.MessageError, agent_run_lifecycle.LifecycleError) as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            run = agent_run_messages.require_visible_run(conn, run_s, subject.uid)
+            _emit(
+                conn,
+                "agent_run.messages_acked",
+                "agent_run",
+                run_s,
+                subject=subject,
+                project_id=str(run.get("project_id") or ""),
+                payload={
+                    "acked": len(outcome["acked_message_ids"]),
+                    "already_acked": len(outcome["already_acked_message_ids"]),
+                    "attempt_id": attempt_s,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "run_id": run_s,
+                    "acked_message_ids": outcome["acked_message_ids"],
+                    "already_acked_message_ids": outcome["already_acked_message_ids"],
+                    "missing_message_ids": outcome["missing_message_ids"],
+                    "counts": outcome["counts"],
+                    "pending_count": outcome["pending_count"],
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def send_agent_branch_message(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    body: Any = "",
+    kind: str = "instruction",
+    message_request_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """分支消息（``POST /v1/agent-branches/{branchId}/messages``）—— 转投当前 run 的队列。
+
+    0.3.0 · S2c2：分支不存在 / 不可见 ⇒ 404 ``agent_branch_not_found``；分支已终态 ⇒
+    409 ``branch_not_active``；没有可操作 run ⇒ 409 ``branch_no_active_run``；分支 owner
+    也可作为发送方（body 语义与 ``create_agent_message`` 完全一致）。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    if not isinstance(body, str):
+        return _fail(CODE_INVALID_ARGUMENT, "message_body_not_string", field="body")
+    kind_s = str(kind or "instruction").strip() or "instruction"
+    msg_rid = str(message_request_id or "").strip()
+    now = _now(now_ms)
+    idem_body = {
+        "branch_id": branch_s,
+        "body": body,
+        "kind": kind_s,
+        "message_request_id": msg_rid,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "send_agent_branch_message")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "send_agent_branch_message", idem_body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                branch, run = agent_branch_intervention.resolve_operable_run(
+                    conn, viewer_uid=subject.uid, branch_id=branch_s
+                )
+            except agent_branch_intervention.BranchInterventionError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            try:
+                outcome = agent_run_messages.create_message(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=str(run["run_id"]),
+                    body=body,
+                    kind=kind_s,
+                    request_id=msg_rid,
+                    branch_owner_uid=str(branch.get("created_by_uid") or ""),
+                    now_ms=now,
+                )
+            except agent_run_messages.MessageError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            message = dict(outcome["message"])
+            created = bool(outcome["created"])
+            run_id_s = str(run["run_id"])
+            if created:
+                _emit(
+                    conn,
+                    "agent_branch.message_queued",
+                    "agent_branch",
+                    branch_s,
+                    subject=subject,
+                    project_id=str(branch.get("project_id") or ""),
+                    payload={
+                        "message_id": message["message_id"],
+                        "run_id": run_id_s,
+                        "kind": message["kind"],
+                        "request_id": msg_rid,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                201 if created else 200,
+                {
+                    "branch_id": branch_s,
+                    "run_id": run_id_s,
+                    "message": message,
+                    "message_id": message["message_id"],
+                    "status": message["status"],
+                    "created": created,
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def pause_agent_branch(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """分支 pause（``POST /v1/agent-branches/{branchId}/pause``）—— 对当前 run 请求
+
+    暂停（checkpoint 边界生效、不级联）。复述 S1b 的 run 语义：终态 run ⇒ 409
+    ``already_terminal``；不可 pause 状态 ⇒ 409 ``invalid_transition``。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    body = {"branch_id": branch_s, "reason": str(reason or "")}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "pause_agent_branch")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "pause_agent_branch", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_branch_intervention.pause_branch(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    reason=body["reason"],
+                    now_ms=now,
+                )
+            except (
+                agent_branch_intervention.BranchInterventionError,
+                agent_run_lifecycle.LifecycleError,
+            ) as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            branch = agent_branch_intervention.resolve_branch(
+                conn, viewer_uid=subject.uid, branch_id=branch_s
+            )
+            run = dict(outcome["run"])
+            if bool(outcome["newly_paused"]):
+                _emit(
+                    conn,
+                    "agent_branch.pause_requested",
+                    "agent_branch",
+                    branch_s,
+                    subject=subject,
+                    project_id=str(branch.get("project_id") or ""),
+                    payload={
+                        "run_id": str(run.get("run_id") or ""),
+                        "paused_at_ms": run.get("paused_at_ms"),
+                        "reason": body["reason"],
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "branch_id": branch_s,
+                    "run": run,
+                    "newly_paused": bool(outcome["newly_paused"]),
+                    "affected_run_ids": list(outcome["affected_run_ids"]),
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def resume_agent_branch(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    checkpoint_id: str = "",
+    worker_id: str = "",
+    resume_request_id: str = "",
+    authorization_ref: str = "",
+    provider: str = "native",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    recipes_path: str | None = None,
+) -> CommandResult:
+    """分支 resume（``POST /v1/agent-branches/{branchId}/resume``）—— 从当前 run 的
+
+    verified checkpoint 起新 attempt（不级联）；响应返回该 run 待投递的消息。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    body = {
+        "branch_id": branch_s,
+        "checkpoint_id": str(checkpoint_id or ""),
+        "worker_id": str(worker_id or ""),
+        "resume_request_id": str(resume_request_id or ""),
+        "authorization_ref": str(authorization_ref or ""),
+        "provider": str(provider or "native"),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "resume_agent_branch")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "resume_agent_branch", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_branch_intervention.resume_branch(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    checkpoint_id=body["checkpoint_id"],
+                    worker_id=body["worker_id"],
+                    resume_request_id=body["resume_request_id"] or request_id,
+                    authorization_ref=body["authorization_ref"],
+                    provider=body["provider"],
+                    now_ms=now,
+                    recipes_path=recipes_path,
+                )
+            except (
+                agent_branch_intervention.BranchInterventionError,
+                agent_run_lifecycle.LifecycleError,
+            ) as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            branch = agent_branch_intervention.resolve_branch(
+                conn, viewer_uid=subject.uid, branch_id=branch_s
+            )
+            run = dict(outcome["run"])
+            attempt = dict(outcome["attempt"])
+            checkpoint = dict(outcome["checkpoint"])
+            messages = list(outcome.get("messages") or [])
+            _emit(
+                conn,
+                "agent_branch.resumed",
+                "agent_branch",
+                branch_s,
+                subject=subject,
+                project_id=str(branch.get("project_id") or ""),
+                payload={
+                    "run_id": str(run.get("run_id") or ""),
+                    "attempt_id": attempt.get("attempt_id"),
+                    "attempt_no": attempt.get("attempt_no"),
+                    "checkpoint_id": checkpoint.get("checkpoint_id"),
+                    "delivered_messages": len(messages),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "branch_id": branch_s,
+                    "run": run,
+                    "attempt": attempt,
+                    "checkpoint": checkpoint,
+                    "messages": messages,
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def cancel_agent_branch(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    cascade: bool = True,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """分支 cancel（``POST /v1/agent-branches/{branchId}/cancel``）—— 取消当前 run
+
+    （默认级联 ``parent_run_id`` 子树；``cascade=false`` 只管 root）。返回 run 状态
+    与影响范围（``cancelled_run_ids`` / ``unchanged_run_ids``）。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    cascade_flag = bool(cascade)
+    now = _now(now_ms)
+    body = {"branch_id": branch_s, "cascade": cascade_flag, "reason": str(reason or "")}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "cancel_agent_branch")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "cancel_agent_branch", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_branch_intervention.cancel_branch(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    cascade=cascade_flag,
+                    reason=body["reason"],
+                    now_ms=now,
+                )
+            except (
+                agent_branch_intervention.BranchInterventionError,
+                agent_run_lifecycle.LifecycleError,
+            ) as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            branch = agent_branch_intervention.resolve_branch(
+                conn, viewer_uid=subject.uid, branch_id=branch_s
+            )
+            _emit(
+                conn,
+                "agent_branch.cancelled",
+                "agent_branch",
+                branch_s,
+                subject=subject,
+                project_id=str(branch.get("project_id") or ""),
+                payload={
+                    "run_id": outcome["run_id"],
+                    "status": outcome["status"],
+                    "cascade": cascade_flag,
+                    "cancelled": len(outcome["cancelled_run_ids"]),
+                    "unchanged": len(outcome["unchanged_run_ids"]),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "branch_id": branch_s,
+                    "run": dict(outcome["run"]),
+                    "run_id": outcome["run_id"],
+                    "status": outcome["status"],
+                    "cancelled_run_ids": list(outcome["cancelled_run_ids"]),
+                    "unchanged_run_ids": list(outcome["unchanged_run_ids"]),
                 },
             )
             _idem_finish(conn, credential, key, result)
