@@ -2548,6 +2548,13 @@ paths:
         未知 route 404 route_not_found；未授权 403 route_not_authorized；不可用 409
         route_unavailable；模型不在枚举 403 model_not_allowed；权限越权 403
         permission_escalation —— 一律在建 run 之前拒绝（fail closed，不落半条 run）。
+        0.3.0 S2b1：可选 context（mode=spawn 缺省 fresh，不复制父会话；fork 仅从父 run 的
+        verified checkpoint 前缀截取）在写库前解析并冻结 context_manifest（带 digest）；
+        manifest 写入后不可变。拒绝：fork 无父 run 400 context_fork_requires_parent；
+        checkpoint 不存在 404 checkpoint_not_found；非 verified 409 checkpoint_not_verified；
+        无 verified checkpoint 409 no_verified_checkpoint；cut_index 越界 400
+        context_cut_index_out_of_range / 不一致 400 context_cut_index_mismatch；path traversal
+        400 context_path_traversal；密钥模式 400 context_secret_detected。
       requestBody:
         required: true
         content:
@@ -2563,6 +2570,14 @@ paths:
                 provider: {type: string, enum: [native], default: native}
                 route_id: {type: string, description: 目录 route id；缺省继承父 run 的快照}
                 overrides: {type: object, description: ad-hoc 覆盖（仅 llm_model / permissions，只能收窄）}
+                context:
+                  type: object
+                  description: |
+                    context manifest 输入（0.3.0 S2b1）。缺省 = spawn（fresh，不复制父会话）。
+                    字段：mode（spawn|fork，缺省 spawn）、included_refs（[{kind,path,ref,digest}]，
+                    kind ∈ task/rule/file/acceptance，digest 为内容 sha256）、base_checkpoint_id /
+                    cut_index（仅 fork：只允许父 run 的 verified checkpoint 前缀，cut_index = 截点
+                    的 seq）。未知键 / 非法形状 400 invalid_argument。
       responses:
         "201":
           description: 已创建
@@ -2668,6 +2683,92 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "409":
           description: route 不可用（route_unavailable）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/context-manifest:preview:
+    post:
+      tags: [run]
+      summary: context manifest 解析预览（只解析不落库；与 create / attach 共用同一判据）
+      description: |
+        按 docs/design/agent-branches.md §9 解析 context manifest：spawn（缺省，fresh）或
+        fork（只从父 run 的 verified checkpoint 前缀截取，记录 base_checkpoint_id / cut_index）。
+        返回规范序列化后带 digest 的冻结 manifest（同输入同 digest）。**不写库**：不建 run、
+        不写事件、不写幂等账本。拒绝：fork 无父 run 400 context_fork_requires_parent；父不存在
+        或不可见 404 agent_run_not_found；checkpoint 不存在 404 checkpoint_not_found；非
+        verified 409 checkpoint_not_verified；无 verified checkpoint 409
+        no_verified_checkpoint；cut_index 越界 400 context_cut_index_out_of_range / 不一致
+        400 context_cut_index_mismatch；path traversal 400 context_path_traversal；密钥模式
+        400 context_secret_detected。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                parent_run_id: {type: string}
+                context: {type: object, description: 同 POST /v1/agent-runs 的 context 块}
+      responses:
+        "200":
+          description: ok（解析结果）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentContextManifestPreview"}
+        "400":
+          description: 参数非法（invalid_argument / context_path_traversal / context_secret_detected / context_fork_requires_parent / 未知字段）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: 父 run 不存在或不可见 / checkpoint 不存在（agent_run_not_found / checkpoint_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: checkpoint 非 verified / 无 verified checkpoint（checkpoint_not_verified / no_verified_checkpoint）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/context-manifest:
+    post:
+      tags: [run]
+      summary: 一次性 attach context manifest（write-once，不可变）
+      description: |
+        给尚无 context manifest 的 run 附着 manifest（旧库 / S2b1 之前创建的 run）。校验与
+        create 完全相同（spawn / fork verified checkpoint 前缀）；写入后不可变：已有
+        context_mode / manifest 的 run 再次 attach ⇒ 409 context_manifest_immutable。
+        写 agent_events 事件 context.manifest_created（via=attach）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                context: {type: object, description: 同 POST /v1/agent-runs 的 context 块}
+      responses:
+        "200":
+          description: 已附着（返回更新后的 AgentRun，含 context_mode / context_manifest）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRun"}
+        "400":
+          description: 参数非法 / 拒绝码（invalid_argument / context_path_traversal / context_secret_detected / context_fork_requires_parent）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见 / checkpoint 不存在（agent_run_not_found / checkpoint_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 已有 manifest（context_manifest_immutable）/ checkpoint 非 verified / 无 verified checkpoint
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -3428,6 +3529,14 @@ components:
             - route_unavailable
             - model_not_allowed
             - permission_escalation
+            # 0.3.0 · S2b1 · context manifest（fork 无父 / cut_index / traversal / 密钥 / 篡改 / 不可变）
+            - context_fork_requires_parent
+            - context_cut_index_out_of_range
+            - context_cut_index_mismatch
+            - context_secret_detected
+            - context_path_traversal
+            - context_manifest_tampered
+            - context_manifest_immutable
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
@@ -4865,7 +4974,42 @@ components:
         llm_provider: {type: string}
         llm_model: {type: string}
         context_mode: {type: string, enum: ["", spawn, fork]}
-        context_manifest: {type: object}
+        context_manifest: {type: object, description: "冻结的 context manifest（不可变；见 ContextManifest）"}
+
+    ContextManifestRef:
+      type: object
+      description: manifest 里的一条引用（只存摘要，不存正文）。
+      required: [kind, ref, digest]
+      properties:
+        kind: {type: string, enum: [task, rule, file, acceptance, checkpoint]}
+        path: {type: string, description: "相对路径（document 型 ref）"}
+        ref: {type: string, description: "引用标识 / checkpoint_id"}
+        digest: {type: string, description: "sha256 内容摘要（ref 为 sha256:<hex>）"}
+
+    ContextManifest:
+      type: object
+      description: |
+        context manifest（0.3.0 S2b1）。写入即冻结，不可变；digest 为规范序列化摘要
+        （对 manifest 去 digest 字段的规范 JSON 求 sha256）。resume 复用原 manifest 并复验。
+      required: [version, mode, included_refs, base_checkpoint_id, cut_index, parent_run_id, digest]
+      properties:
+        version: {type: integer, enum: [1]}
+        mode: {type: string, enum: [spawn, fork]}
+        included_refs:
+          type: array
+          items: {$ref: "#/components/schemas/ContextManifestRef"}
+        base_checkpoint_id: {type: string, description: "fork 的截点 checkpoint（spawn 为空）"}
+        cut_index: {type: integer, description: "fork 的截点 seq（spawn 为 0）"}
+        parent_run_id: {type: string, description: "fork 的父 run（spawn 不导入父上下文）"}
+        digest: {type: string}
+
+    AgentContextManifestPreview:
+      type: object
+      description: 与 POST /v1/agent-runs 同入参解析出的冻结 manifest（只解析不落库）。
+      required: [context_mode, context_manifest]
+      properties:
+        context_mode: {type: string, enum: [spawn, fork]}
+        context_manifest: {$ref: "#/components/schemas/ContextManifest"}
 
     AgentAttempt:
       type: object

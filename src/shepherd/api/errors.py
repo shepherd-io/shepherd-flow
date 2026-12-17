@@ -308,6 +308,16 @@ CODE_ROUTE_UNAVAILABLE = "route_unavailable"
 CODE_MODEL_NOT_ALLOWED = "model_not_allowed"
 CODE_PERMISSION_ESCALATION = "permission_escalation"
 
+# 0.3.0 · S2b1 · context manifest 拒绝码（与契约 Error.code enum 一一对应；
+# checkpoint 族三个拒绝码复用上面的 CODE_CHECKPOINT_* / CODE_NO_VERIFIED_CHECKPOINT）
+CODE_CONTEXT_FORK_REQUIRES_PARENT = "context_fork_requires_parent"
+CODE_CONTEXT_CUT_INDEX_OUT_OF_RANGE = "context_cut_index_out_of_range"
+CODE_CONTEXT_CUT_INDEX_MISMATCH = "context_cut_index_mismatch"
+CODE_CONTEXT_SECRET_DETECTED = "context_secret_detected"
+CODE_CONTEXT_PATH_TRAVERSAL = "context_path_traversal"
+CODE_CONTEXT_MANIFEST_TAMPERED = "context_manifest_tampered"
+CODE_CONTEXT_MANIFEST_IMMUTABLE = "context_manifest_immutable"
+
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
 OWNERSHIP_CODES: frozenset[str] = frozenset(
@@ -371,6 +381,13 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_ROUTE_UNAVAILABLE,
         CODE_MODEL_NOT_ALLOWED,
         CODE_PERMISSION_ESCALATION,
+        CODE_CONTEXT_FORK_REQUIRES_PARENT,
+        CODE_CONTEXT_CUT_INDEX_OUT_OF_RANGE,
+        CODE_CONTEXT_CUT_INDEX_MISMATCH,
+        CODE_CONTEXT_SECRET_DETECTED,
+        CODE_CONTEXT_PATH_TRAVERSAL,
+        CODE_CONTEXT_MANIFEST_TAMPERED,
+        CODE_CONTEXT_MANIFEST_IMMUTABLE,
         CODE_SELF_ACCEPTANCE_DENIED,
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,

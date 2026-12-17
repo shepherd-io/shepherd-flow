@@ -261,3 +261,74 @@ SHA-256）可自检。
 - `POST /v1/agent-runs`：新增可选 `route_id` / `overrides`，解析成功则把投影字段与
   `route_snapshot` 一并落进 `agent_runs`；claim / resume 的 `agent_events` 记录当时
   生效的 `route_id` / `llm_provider` / `llm_model`（不重新解析快照）。
+
+---
+
+## 9. Context manifest（0.3.0 · S2b1）
+
+S2b1 只做**上下文协议**：`context_mode`（`spawn` / `fork`）+ 冻结 manifest + digest +
+preview / attach。不做 branch / worktree / env recipe / file_scope / route 变更。
+
+### 9.1 两种模式
+
+- **`spawn`（默认，fresh）**：只给调用方声明的 `included_refs`（任务说明 / 项目规则 /
+  相关文件 / 验收要求），`base_checkpoint_id = ""`、`cut_index = 0`、`parent_run_id = ""`；
+  即使带了 `parent_run_id` 也**不复制父会话 / 父 checkpoint**（不默认复制父会话）。
+- **`fork`**：只从父 run 的 **verified checkpoint 前缀**截取 —— `base_checkpoint_id` +
+  `cut_index = 截点 checkpoint 的 seq`；前缀 = 父 run 里 `seq <= cut_index` 的全部
+  checkpoint，**每一个都必须 `status = verified`**。checkpoint 以 `kind = checkpoint`
+  的 ref 进入 `included_refs`（`ref` = checkpoint_id，`digest` 取 `state_digest`，
+  不含正文）。缺省截点 = 父 run 最新一个 verified checkpoint。
+
+### 9.2 manifest 形状与 digest
+
+`{version: 1, mode, base_checkpoint_id, cut_index, parent_run_id, included_refs,
+digest}`；每条 ref `{kind, path, ref, digest}`，`kind` 允许 task / rule / file /
+acceptance（checkpoint 只由服务端在 fork 生成；不允许 conversation / transcript）。
+`included_refs` 按 `(kind, path, ref, digest)` 排序去重 ⇒ 同集合**同 digest**；
+`digest = sha256(canonical_json(manifest 去掉 digest 字段))`。manifest 不含时间戳，
+写入即冻结，**不可变**。
+
+### 9.3 校验与拒绝码（fail closed）
+
+- 全量白名单：`context` 未知键 / ref 未知键 / 非法 kind / 非法 digest ⇒ 400
+  `invalid_argument`；`spawn` 带 `base_checkpoint_id` 或非零 `cut_index` ⇒ 400。
+- `fork` 无父 run ⇒ 400 `context_fork_requires_parent`；父 run 不存在或不可见（owner
+  隔离）⇒ 404 `agent_run_not_found`。
+- checkpoint 不存在 / 不属于父 run ⇒ 404 `checkpoint_not_found`；checkpoint 或前缀里
+  任一 checkpoint 非 `verified` ⇒ 409 `checkpoint_not_verified`；父 run 无 checkpoint /
+  无 verified checkpoint ⇒ 409 `no_verified_checkpoint` —— **不静默降级为 spawn**。
+- `cut_index` 越界 ⇒ 400 `context_cut_index_out_of_range`；与 `base_checkpoint_id` 的
+  `seq` 不一致 ⇒ 400 `context_cut_index_mismatch`。
+- ref 的 `path` / `ref` 含路径穿越 / 绝对路径 ⇒ 400 `context_path_traversal`；命中明显
+  密钥 / 凭据模式（私钥头、AKIA、gh*_、sk-、xox*-、Bearer、JWT、`secret=...`）⇒ 400
+  `context_secret_detected`。拒绝均发生在写库之前（不留下半条 run）。
+- 读回 / resume 时校验冻结 manifest：digest 不匹配或与 `context_mode` 不自洽 ⇒ 409
+  `context_manifest_tampered`；已有 manifest 的 run 再次 attach ⇒ 409
+  `context_manifest_immutable`。
+
+### 9.4 分层与 HTTP 面
+
+- **纯函数解析层**：`src/shepherd/flow/agent_run_context.py` —— 无 SQL、无写库、无时钟；
+  `resolve_context(request, parent_run=..., parent_checkpoints=...) → ContextResolution`。
+- **事务边界**：`flow/commands.py` 在 `BEGIN IMMEDIATE` 事务内调用
+  `agent_run_lifecycle.create_run(context=...)` / `attach_context`，写库前先解析
+  （失败即回滚）；`preview_agent_run_context` 只读、零写入（不开写事务、不写 run /
+  事件 / 幂等账本）。
+- `POST /v1/agent-runs/context-manifest:preview`：只解析不落库；与 create / attach 共用
+  `resolve_context`，故「预览通过 ⇔ 同入参创建 / attach 也会通过」。
+- `POST /v1/agent-runs/{runId}/context-manifest`：给尚无 manifest 的 run 一次性 attach
+  （write-once）。
+- `POST /v1/agent-runs`：新增可选 `context`；成功则把 `context_mode` /
+  `context_manifest_json` 落进 `agent_runs`，并写 `agent_events`
+  `context.manifest_created`（事件体只含 `via` / `mode` / `base_checkpoint_id` /
+  `cut_index` / `parent_run_id` / `digest` / `ref_count`，不含 ref 正文）。
+- `GET /v1/agent-runs/{runId}`：返回 `context_mode` / `context_manifest`（读回前复验
+  digest）；`resume` 复用原 manifest 并复验，不重新解析。
+
+### 9.5 验证
+
+- `tests/test_api_agent_context_manifest.py` —— spawn / fork / digest 稳定 / preview
+  零写入与 create 同 digest / checkpoint 状态拒绝 / owner 隔离 / path traversal 与
+  密钥模式 / attach 不可变 / 篡改拒绝 / resume 复用。
+- `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。

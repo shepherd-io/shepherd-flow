@@ -103,6 +103,9 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/agent-runs",
         # 0.3.0 · S2a · route 解析预览（只解析不落库）
         "POST /v1/agent-runs/preview",
+        # 0.3.0 · S2b1 · context manifest 预览 / 一次性 attach（write-once）
+        "POST /v1/agent-runs/context-manifest:preview",
+        "POST /v1/agent-runs/{runId}/context-manifest",
         "POST /v1/agent-runs/{runId}/claim",
         "POST /v1/agent-runs/{runId}/heartbeat",
         "POST /v1/agent-runs/{runId}/attempts/{attemptId}/finish",
@@ -371,6 +374,19 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-runs/preview",
         {"route_id": "builtin:no-such-route"},
+    ),
+    # 0.3.0 · S2b1：context-manifest:preview 样例用 fork 但无父 run ⇒ 400
+    # context_fork_requires_parent（证明已进业务判定）；attach 样例对不存在的 run ⇒
+    # 404 agent_run_not_found。正面语义由 tests/test_api_agent_context_manifest.py 覆盖。
+    "POST /v1/agent-runs/context-manifest:preview": (
+        "POST",
+        "/v1/agent-runs/context-manifest:preview",
+        {"context": {"mode": "fork"}},
+    ),
+    "POST /v1/agent-runs/{runId}/context-manifest": (
+        "POST",
+        "/v1/agent-runs/ar-missing/context-manifest",
+        {"context": {"mode": "spawn"}},
     ),
     "POST /v1/agent-runs/{runId}/claim": (
         "POST",
