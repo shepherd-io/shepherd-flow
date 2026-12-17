@@ -1016,3 +1016,69 @@ acceptance / merge 记录与 git 分支 ref 全部保留），只移除工作现
   / 审计）；已 merged 拒绝；producer 放弃已验收分支 403 与 merger+grant 放行 / 跨
   owner 404 / 未知字段 400；worktree 清理失败 fail closed（状态、run、审计均不变）；
   env cleanup 失败只记录不阻断；审计脱敏与事件流分页（无重无漏、跨分支游标 400）。
+
+---
+
+## 18. Story 解绑 / 归档切换守卫（0.3.0 · S2f）
+
+### 18.1 边界
+
+- **只判定「已解决」，不自动归档**：切换守卫只解绑（写
+  `story_session_bindings.unbound_at`，保留历史行）+ 记 `story.unbound` 事件；
+  归档永远显式，沿用 `lifecycle_actions.archive_issue` 语义（归档 ≠ done）。
+- **判定 fail safe**：必做 Task 完成且验收通过、无未决 blocker / 审批 / 待处理
+  acceptance、无同 Story 的活跃子 run / 非终态分支、项目发布门禁通过；任何一步
+  判不出来都记为 blocker（按未解决处理）。
+- **所有权**：`story_session_bindings` 归会话所有；`agent_branches.issue_id` 只是
+  来源引用。携带 `branch_id` 或子 run（`parent_run_id` / `depth>0` /
+  `kind=subagent` / 绑定分支）上下文调用切换守卫、解绑或归档 ⇒ 403
+  `story_binding_owned_by_session`。
+
+### 18.2 协作模式
+
+- **team**：`switch-request` 直接解绑并广播 `story.unbound`（actor / reason /
+  mode）；不弹窗、不归档、有活跃分支也不阻塞；`switch-decision` 返回 400
+  `invalid_argument`（`reason=team_mode_no_decision`）。
+- **solo**：`switch-request` 不写业务库，只返回 `{resolved, blockers, options,
+  default_option}`。未解决 ⇒ `[continue, unbind_only]`（默认 `continue`）；
+  已解决 ⇒ `[archive_and_unbind, reject, unbind_only]`（默认 `reject`）。
+  `switch-decision` 由人类显式裁决：`unbind_only` 只解绑且不改 Story 状态、
+  不取消子分支；`reject` / `continue` 不变更，重复决策幂等（`deduplicated=true`）。
+
+### 18.3 归档门槛
+
+- `archive_and_unbind` 仅已解决可用，否则 409 `story_not_resolved`（附 blockers）。
+- Story 状态不是 `done` / `closed` 时，提前归档必须有人类授权 + `reason` +
+  `confirm_archive=true`；缺二次确认 ⇒ 400 `confirm_archive_required`。
+- 归档后同时写 `story.archived` 与 `story.unbound`；`issues.status='archived'`
+  并 bump revision（不写 `done`）。
+
+### 18.4 API 与拒绝码
+
+- `POST /v1/stories/{storyId}/switch-request`：请求体
+  `{session_id, reason?, actor_run_id?, branch_id?}`；响应
+  `{story_id, session_id, coordination_mode, resolved, blockers, options,
+  default_option, changed, unbound, deduplicated, binding_active, unbound_at,
+  reason, actor_uid, actor_kind}`。
+- `POST /v1/stories/{storyId}/switch-decision`：请求体
+  `{session_id, choice, reason?, confirm_archive?, actor_run_id?, branch_id?}`；
+  `choice ∈ {continue, unbind_only, archive_and_unbind, reject}`；响应在 request
+  字段之外增加 `choice, archived, human_authorized, story_status, status,
+  archived_from_status, archive_reason, archived_by, legacy_archived, auto,
+  completion_ready, revision`。
+- 拒绝码：`story_binding_owned_by_session`（403）、`story_not_resolved`（409）、
+  `story_binding_not_found`（404）、`confirm_archive_required`（400）、
+  `invalid_argument`（400）、`story_not_found`（404）、
+  `human_authorization_required`（403）、`reason_required`（400）。
+
+### 18.5 模块与验证
+
+- `src/shepherd/flow/story_switch.py` —— resolved 判定、上下文守卫、绑定适配器
+  （优先 `runtime.db` 的 `story_session_bindings`，缺表回退 `flow.db` 同名表）。
+- `src/shepherd/flow/commands.py` —— `request_story_switch` /
+  `decide_story_switch` 命令与 `archive()` 的 session 级守卫 / `story:archive`
+  动作校验。
+- `tests/test_api_story_switch.py` —— solo 未解决不写入、team 直接解绑并记事件、
+  分支上下文 403、`unbind_only`、未解决归档 409、二次确认 → 归档（不写 done）、
+  未知字段 400、缺失绑定 404；`tests/test_api_contract_conformance.py` 对账
+  两个新操作与 Error enum。
