@@ -20,6 +20,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Iterable
 
+from shepherd.api import branch_audit
 from shepherd.api import db as db_access
 from shepherd.api import errors
 from shepherd.flow import _sqlite_guard as guard
@@ -1272,20 +1273,32 @@ def list_agent_branch_merges(
 
 
 def get_agent_branch_audit(
-    conn: sqlite3.Connection, branch_id: str, uid: str
+    conn: sqlite3.Connection,
+    branch_id: str,
+    uid: str,
+    *,
+    limit: Any = branch_audit.EVENTS_LIMIT_DEFAULT,
+    cursor: str | None = None,
+    secret: str | bytes | None = None,
 ) -> dict[str, Any] | None:
-    """分支审计基础视图（可还原全过程）。
+    """分支审计视图（可还原全过程；0.3.0 · S2e2 脱敏 + 事件分页）。
 
     - 每条 run 带 attempt 历史 / checkpoint（**去掉 state 正文**，只留 digest 与
-      state_ref）/ effect 对账状态 / 事件流 / 交接 manifest；
-    - 合回记录、验收任务、逐 run 预算 usage；
+      state_ref）/ effect 对账状态 / 事件流 / 交接 manifest 元数据；
+    - 合回记录、验收任务、逐 run 预算 usage、discard 记录、env fingerprint、
+      file_scope、context manifest 摘要；
+    - 事件流按 ``(created_at_ms, event_id)`` keyset 分页（``events_next_cursor``）；
+    - **脱敏**：密钥 / endpoint / 对话正文类字段一律 ``[redacted]``，过长串截断；
     - 旧库缺表缺列 ⇒ 对应数组为空，不 500。
     """
     detail = get_agent_branch(conn, branch_id, uid)
     if detail is None:
         return None
     branch = detail["branch"]
+    branch_id_s = str(branch["branch_id"])
     audit_runs: list[dict[str, Any]] = []
+    flat_attempts: list[dict[str, Any]] = []
+    context_manifests: list[dict[str, Any]] = []
     delivery_ids: set[str] = set()
     for run in detail["runs"]:
         run_id = str(run["run_id"])
@@ -1295,30 +1308,75 @@ def get_agent_branch_audit(
             {key: value for key, value in item.items() if key != "state"}
             for item in branch_store.list_checkpoints(conn, run_id)
         ]
+        attempts = branch_store.list_attempts(conn, run_id)
+        run_view = branch_audit.audit_run(run)
+        sanitized_attempts = [branch_audit.sanitize(item) for item in attempts]
         audit_runs.append(
             {
-                **run,
-                "attempts": branch_store.list_attempts(conn, run_id),
-                "checkpoints": checkpoints,
-                "effects": branch_store.list_effects(conn, run_id),
-                "events": branch_store.list_events(conn, run_id),
-                "handoffs": handoffs,
+                **run_view,
+                "attempts": sanitized_attempts,
+                "checkpoints": [branch_audit.sanitize(item) for item in checkpoints],
+                "effects": [
+                    branch_audit.sanitize(item)
+                    for item in branch_store.list_effects(conn, run_id)
+                ],
+                "events": [
+                    branch_audit.audit_event(item)
+                    for item in branch_store.list_events(conn, run_id)
+                ],
+                "handoffs": [branch_audit.audit_handoff(item) for item in handoffs],
             }
         )
-    branch_handoffs = branch_store.list_handoffs(conn, branch_id=branch["branch_id"])
+        for attempt in sanitized_attempts:
+            flat_attempts.append(
+                {
+                    **attempt,
+                    "run_id": str(attempt.get("run_id") or run_id),
+                    "role": run.get("role"),
+                    "route_id": run_view.get("route_id", ""),
+                    "llm_provider": run_view.get("llm_provider", ""),
+                    "llm_model": run_view.get("llm_model", ""),
+                }
+            )
+        manifest = run_view.get("context_manifest") or {}
+        if manifest or run_view.get("context_mode"):
+            context_manifests.append(
+                {
+                    "run_id": run_id,
+                    "context_mode": str(run_view.get("context_mode") or ""),
+                    "manifest": manifest,
+                    "digest": str(manifest.get("digest") or "") if isinstance(manifest, dict) else "",
+                }
+            )
+    branch_handoffs = branch_store.list_handoffs(conn, branch_id=branch_id_s)
     delivery_ids.update(str(item["delivery_id"]) for item in branch_handoffs)
     acceptances = branch_store.list_acceptances(
-        conn, branch_id=branch["branch_id"], delivery_ids=sorted(delivery_ids)
+        conn, branch_id=branch_id_s, delivery_ids=sorted(delivery_ids)
+    )
+    merges = branch_store.list_merges(conn, branch_id_s)
+    events_page = branch_audit.page_branch_events(
+        conn, branch_id=branch_id_s, limit=limit, cursor=cursor, secret=secret
     )
     return {
-        "branch": branch,
+        "branch": branch_audit.audit_branch(branch),
         "runs": audit_runs,
-        "merges": branch_store.list_merges(conn, branch["branch_id"]),
-        "acceptances": acceptances,
+        "attempts": flat_attempts,
+        "events": events_page["events"],
+        "events_next_cursor": events_page["next_cursor"],
+        "handoffs": [branch_audit.audit_handoff(item) for item in branch_handoffs],
+        "merges": [branch_audit.audit_merge(item) for item in merges],
+        "acceptances": [branch_audit.audit_acceptance(item) for item in acceptances],
+        "discard": branch_audit.latest_discard_record(conn, branch_id_s),
+        "env_fingerprint": branch_audit.sanitize_fingerprint(
+            branch.get("env_fingerprint")
+        ),
+        "file_scope": branch_audit.sanitize(branch.get("file_scope") or []),
+        "context_manifests": context_manifests,
         "budget_usage": [
             {"run_id": item["run_id"], "budget": item["budget"], "used": item["used"]}
-            for item in audit_runs
+            for item in detail["runs"]
         ],
+        "limit": events_page["limit"],
     }
 
 

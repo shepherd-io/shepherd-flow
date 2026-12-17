@@ -902,3 +902,117 @@ manifest（用于计算 digest 与入库）字段：
   `conflicted`、无 worktree 残留、`/rework` 后重试成功）；目标移动时复核缺失 / 失败
   / 弱 evidence 409 与 `verify_commands` / `verify_evidence` / `off` 豁免通过；
   `merge_target_ref` 解析到非主干分支。
+
+## 17. 分支放弃与审计还原（0.3.0 · S2e2）
+
+放弃分支是一条**收拾现场**的路径：不删除任何证据（branch / run / handoff /
+acceptance / merge 记录与 git 分支 ref 全部保留），只移除工作现场（worktree、
+残留 integration worktree）并给分支盖终态，同时让审计视图能完整还原全过程——
+包括放弃这一步本身。
+
+### 17.1 分层
+
+- `flow/agent_branch_discard.py` —— 放弃领域逻辑：权限判定、env cleanup、
+  integration 残留清理、`git worktree remove --force`、活动 run 级联取消、写
+  `branch.discarded` 事件，返回 discard record + 结果投影。
+- `flow/commands.py::discard_agent_branch` —— 命令层：`BEGIN IMMEDIATE` 事务 +
+  幂等键 + `domain_events` 审计（`agent_branch.discarded`，含完整 discard record）。
+- `api/app.py::_agent_branch_discard` —— `POST /v1/agent-branches/{branchId}/discard`
+  写路由；`GET /v1/agent-branches/{branchId}/audit` 接受 `limit` / `cursor`。
+- `api/branch_audit.py` —— 审计投影与脱敏（密钥 / endpoint / 对话正文）、事件流
+  keyset 分页、discard record 读取（`domain_events` 优先）。
+- `api/reads.py::get_agent_branch_audit` —— 读模型拼装（行为沿用 S0 兼容形状）。
+
+### 17.2 权限与前置
+
+- 分支不存在 / 不可见 ⇒ 404 `agent_branch_not_found`（owner 隔离，不泄露存在性）。
+- 已 `merged` 分支不可 discard ⇒ 409 `branch_already_merged`（合并是成功终态；回归
+  应新建分支）。
+- `actor_run_id`（可选）：
+  - run 不存在 / 不可见 ⇒ 404 `agent_run_not_found`；
+  - **producer run 不能自行放弃已验收的分支**（`state=accepted` /
+    `acceptance_state=accepted` / 已固化 `accepted_head_commit`）⇒ 403
+    `discard_not_allowed`（`details.reason=producer_accepted_branch`）；
+  - 允许：分支 owner（人类，缺省）、父 run（`created_by_run_id` 或 producer 的
+    `parent_run_id`）、被验收任务 `grant_json` 授予 `discard` / `merge` 权限的控制器
+    run（`role=merger|controller`，或 agent 验收任务的 assignee）；
+  - 其余 ⇒ 403 `discard_not_allowed`。
+- 已 `discarded` 分支重复调用 ⇒ 200 幂等返回同一 discard record
+  （`deduplicated=true`），不再清理、不再写审计。
+
+### 17.3 清理顺序与失败语义
+
+1. **env cleanup**：分支冻结的 `env_recipe` 若声明 `cleanup` 步骤，在 worktree 内
+   执行（`shell=False`，argv 数组）。失败 / 超时 / recipe 不可用 / worktree 已不在
+   只记录在 `env_cleanup`（`status = ok | failed | skipped | unavailable`，附
+   `steps` 摘要），**不阻断**放弃；不保存输出正文。
+2. **残留 integration worktree**：清理
+   `<workspace>/agent-branches/.integration/merge-<branchId>-*`（无论是否还登记在
+   git worktree 列表里），摘要记入 `integration_cleanup.removed`。
+3. **分支 worktree**：`git worktree remove --force <workspace_ref>`。**严格 fail
+   closed**——删不掉（非零退出、路径仍存在、仍被登记、`workspace_ref` 指向主仓库、
+   `shutil.rmtree` 失败）⇒ 409 `worktree_cleanup_failed`；此时分支状态不变、活动
+   run 不取消、不写审计（不留半成品）。目录在但已脱离登记 ⇒ 直接删目录。
+4. **状态与事件**（同一 SAVEPOINT，CAS 失败整体回滚）：
+   - 分支 `state=discarded`（`version+1`；`merged_head_commit`、验收绑定字段不变；
+     并发修改 ⇒ 409 `version_conflict`）；
+   - 分支上非终态 run（queued / running / waiting / interrupted）级联取消，含
+     `parent_run_id` 后代；写入 `cancelled_run_ids` / `unchanged_run_ids`
+     （已终态 run 原样进 unchanged）；
+   - `agent_events` 追加 `branch.discarded`（挂 `current_run_id` →
+     `created_by_run_id` → 最新 run；无 run 的老分支跳过）；
+   - 命令层写 `domain_events`（`action=agent_branch.discarded`,
+     `resource_type=agent_branch`，payload 含完整 discard record）。
+
+**不改**目标分支 ref：discard 不产生提交、不动合并目标。非工程 run（`branch_id`
+为 null）没有分支，不走本接口。
+
+### 17.4 审计还原与脱敏
+
+`GET /v1/agent-branches/{branchId}/audit` 返回：
+
+- `branch`（含 `env_fingerprint` / `file_scope` / `merged_head_commit`）、`runs[]`
+  （每条含 attempts / checkpoints（去 state 正文）/ effects / events / handoffs）、
+  `attempts`（平铺，附 `role` / `route_id` / `llm_provider` / `llm_model`）、
+  `events`（分支上所有 run 的事件流）、`events_next_cursor`、`handoffs`（元数据 +
+  `manifest_digest`，**不展开** manifest 正文 / env / commands）、`merges`、
+  `acceptances`、`discard`（最近一次 discard record，未放弃 ⇒ null）、
+  `env_fingerprint`、`file_scope`、`context_manifests`（逐 run mode + manifest +
+  digest）、`budget_usage`、`limit`。
+- **脱敏**（`api/branch_audit.py::sanitize`）：密钥 / 凭据类键（api_key / token /
+  secret / password / authorization / cookie / credential / signature…）、
+  endpoint / URL 类键（url / uri / host / endpoint / dsn / proxy…）、完整对话 /
+  正文类键（messages / conversation / transcript / prompt / completion / output /
+  body / content / message）一律 `[redacted]`；字符串内嵌 `http(s)://…` 与
+  凭据样式串替换为 `[redacted]`；字符串 >512 字符截断（`…[truncated]`）；嵌套
+  深度 >8 或列表 >100 项截断。
+- **事件流分页**：按 `(created_at_ms, event_id)` 升序 keyset，`limit` 1..200
+  （默认 100，超限收敛），游标 HMAC 签名且作用域绑定分支（`agent-branch-audit:
+  <branchId>`）；跨分支复用 / 篡改 ⇒ 400 `invalid_cursor`；未知查询参数 ⇒ 400
+  `invalid_argument`。
+- 旧库缺表 / 缺列 ⇒ 对应数组为空 / 字段默认值，不 500。
+
+### 17.5 API 与拒绝码
+
+- `POST /v1/agent-branches/{branchId}/discard`：请求体 `{reason?, request_id?,
+  actor_run_id?}`（未知字段 ⇒ 400 `invalid_argument`）；回执
+  `{branch_id, branch, branch_state, discarded, deduplicated, discard, event_id,
+  reason, worktree, worktree_status, worktree_removed, env_cleanup,
+  integration_cleanup, cancelled_run_ids, unchanged_run_ids}`。
+  `discard`（`AgentBranchDiscardRecord`）字段：`branch_id, reason, actor_uid,
+  actor_run_id, request_id, event_id, discarded_at_ms, merged_head_commit,
+  worktree, env_cleanup, integration_cleanup, cancelled_run_ids,
+  unchanged_run_ids`。
+- 拒绝码：`agent_branch_not_found`（404）、`agent_run_not_found`（404）、
+  `discard_not_allowed`（403）、`branch_already_merged`（409）、
+  `worktree_cleanup_failed`（409）、`version_conflict`（409）、
+  `invalid_argument`（400）。
+
+### 17.6 验证
+
+- `tests/test_api_agent_branch_discard.py` —— 成功放弃（worktree 移除、integration
+  残留清理、分支终态、活动 run 取消、终态 run 不变、git ref 与记录保留、事件与
+  审计记录落库、审计视图还原 discard 链）与幂等（重复调用同一 record、不重复清理
+  / 审计）；已 merged 拒绝；producer 放弃已验收分支 403 与 merger+grant 放行 / 跨
+  owner 404 / 未知字段 400；worktree 清理失败 fail closed（状态、run、审计均不变）；
+  env cleanup 失败只记录不阻断；审计脱敏与事件流分页（无重无漏、跨分支游标 400）。

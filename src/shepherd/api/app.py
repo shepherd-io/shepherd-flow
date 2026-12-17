@@ -524,6 +524,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "agent_branch_merge",
         body_required=True,
     ),
+    # 0.3.0 · S2e2 · 分支放弃（worktree / integration 清理 + 审计记录 + 幂等）
+    RouteSpec(
+        "POST",
+        "/v1/agent-branches/{branchId}/discard",
+        "agent_branch_discard",
+        body_required=True,
+    ),
     # 0.3.0 · S2c2 · 分支干预：pause / resume / cancel / messages（默认不级联）
     RouteSpec("POST", "/v1/agent-branches/{branchId}/pause", "agent_branch_pause"),
     RouteSpec("POST", "/v1/agent-branches/{branchId}/resume", "agent_branch_resume"),
@@ -1430,16 +1437,33 @@ class ApiApp:
                 secret=self.config.cursor_secret,
             )
             return _json(200, payload)
-        _reject_unknown(query, ())
         branch_id = params.get("branchId", "")
         if route == "agent_branch_acceptance_tasks":
+            _reject_unknown(query, ())
             payload = reads.list_agent_branch_acceptances(conn, branch_id, who.uid)
             if payload is None:
                 raise errors.ApiError(
                     code=errors.CODE_AGENT_BRANCH_NOT_FOUND, http_status=404
                 )
             return _json(200, payload)
+        if route == "agent_branch_audit":
+            # 0.3.0 · S2e2：审计事件流支持 keyset 分页（limit / cursor）
+            _reject_unknown(query, ("limit", "cursor"))
+            payload = reads.get_agent_branch_audit(
+                conn,
+                branch_id,
+                who.uid,
+                limit=_single(query, "limit"),
+                cursor=_single(query, "cursor") or None,
+                secret=self.config.cursor_secret,
+            )
+            if payload is None:
+                raise errors.ApiError(
+                    code=errors.CODE_AGENT_BRANCH_NOT_FOUND, http_status=404
+                )
+            return _json(200, payload)
         if route == "agent_branch_merges":
+            _reject_unknown(query, ())
             payload = reads.list_agent_branch_merges(conn, branch_id, who.uid)
             if payload is None:
                 raise errors.ApiError(
@@ -1447,6 +1471,7 @@ class ApiApp:
                 )
             return _json(200, payload)
         if route == "agent_branch_tree":
+            _reject_unknown(query, ())
             tree = reads.get_agent_branch_tree(conn, branch_id, who.uid)
             if tree is None:
                 raise errors.ApiError(
@@ -1454,8 +1479,10 @@ class ApiApp:
                 )
             return _json(200, tree)
         if route == "agent_branch_detail":
+            _reject_unknown(query, ())
             payload = reads.get_agent_branch(conn, branch_id, who.uid)
         else:
+            _reject_unknown(query, ())
             payload = reads.get_agent_branch_audit(conn, branch_id, who.uid)
         if payload is None:
             raise errors.ApiError(
@@ -2302,6 +2329,38 @@ class ApiApp:
             recipes_path=self.config.resolved_env_recipes_path(),
         )
         return self._command_result(request, credential, result, _AGENT_BRANCH_MERGE_FIELDS)
+
+    def _agent_branch_discard(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/discard`` —— 分支放弃 + 清理。
+
+        0.3.0 · S2e2：owner 隔离（404 ``agent_branch_not_found``）；已 merged ⇒ 409
+        ``branch_already_merged``；producer 不能放弃已验收分支（403
+        ``discard_not_allowed``）；env cleanup → integration 残留 → worktree 移除
+        （失败 fail closed 409 ``worktree_cleanup_failed``）→ ``state=discarded`` +
+        活动 run 级联取消；重复调用幂等（``deduplicated=true``）。
+        """
+        body = dict(request.body or {})
+        allowed = ("reason", "request_id", "actor_run_id")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        result = flow_commands.discard_agent_branch(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            reason=_optional_text(body, "reason"),
+            discard_request_id=_optional_text(body, "request_id"),
+            actor_run_id=_optional_text(body, "actor_run_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_BRANCH_DISCARD_FIELDS
+        )
 
     def _agent_branch_pause(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -4846,6 +4905,24 @@ _AGENT_BRANCH_MERGE_FIELDS: tuple[str, ...] = (
     "rebased_head",
     "post_rebase_verify_ref",
 )
+#: 0.3.0 · S2e2 · 分支放弃回执投影（契约 AgentBranchDiscardResult）。
+_AGENT_BRANCH_DISCARD_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "branch",
+    "branch_state",
+    "discarded",
+    "deduplicated",
+    "discard",
+    "event_id",
+    "reason",
+    "worktree",
+    "worktree_status",
+    "worktree_removed",
+    "env_cleanup",
+    "integration_cleanup",
+    "cancelled_run_ids",
+    "unchanged_run_ids",
+)
 #: 0.3.0 · S2c2 · 分支干预回执投影（pause / resume / cancel / messages）。
 _AGENT_BRANCH_PAUSE_FIELDS: tuple[str, ...] = (
     "branch_id",
@@ -5396,6 +5473,10 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_REVALIDATION_REQUIRED,
         errors.CODE_BRANCH_NOT_ACTIVE,
         errors.CODE_BRANCH_NO_ACTIVE_RUN,
+        # 0.3.0 · S2e2 · 分支放弃
+        errors.CODE_BRANCH_ALREADY_MERGED,
+        errors.CODE_DISCARD_NOT_ALLOWED,
+        errors.CODE_WORKTREE_CLEANUP_FAILED,
         # 0.3.0 · S2b2 · branch + worktree + file_scope
         errors.CODE_FILE_SCOPE_INVALID,
         errors.CODE_FILE_SCOPE_ABSOLUTE_PATH,
@@ -5756,6 +5837,8 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "agent_branch_rework": ApiApp._agent_branch_rework,
     # 0.3.0 · S2e1 · rebase 合回
     "agent_branch_merge": ApiApp._agent_branch_merge,
+    # 0.3.0 · S2e2 · 分支放弃
+    "agent_branch_discard": ApiApp._agent_branch_discard,
     "agent_branch_pause": ApiApp._agent_branch_pause,
     "agent_branch_resume": ApiApp._agent_branch_resume,
     "agent_branch_cancel": ApiApp._agent_branch_cancel,
