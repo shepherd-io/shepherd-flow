@@ -324,6 +324,39 @@ def _check_changed_files(raw: Mapping[str, Any]) -> list[str]:
     return sorted(files)
 
 
+def _item_command(
+    field_name: str, item: Mapping[str, Any], allowed: set[str]
+) -> str:
+    """校验条目对象字段集合 + ``command`` 必填/长度，返回规范化命令串。"""
+    unknown = sorted(str(key) for key in item if str(key) not in allowed)
+    if unknown:
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"{field_name} 含未知字段：{unknown[0]}",
+            reason="unknown_field",
+            field=f"{field_name}.{unknown[0]}",
+        )
+    command = item.get("command")
+    if not isinstance(command, str) or not command.strip():
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"{field_name}.command 必填且非空",
+            reason="missing_field",
+            field=f"{field_name}.command",
+        )
+    command = command.strip()
+    if len(command) > MAX_COMMAND_LEN:
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"{field_name}.command 超过长度上限（{MAX_COMMAND_LEN}）",
+            reason="too_long",
+            field=f"{field_name}.command",
+            max_len=MAX_COMMAND_LEN,
+            length=len(command),
+        )
+    return command
+
+
 def _normalize_commands(raw: Mapping[str, Any]) -> list[dict[str, Any]]:
     if "commands" not in raw:
         _raise(
@@ -379,32 +412,9 @@ def _normalize_commands(raw: Mapping[str, Any]) -> list[dict[str, Any]]:
                 reason="invalid_type",
                 field=field_name,
             )
-        unknown = sorted(str(key) for key in item if str(key) not in {"command", "exit_code", "summary"})
-        if unknown:
-            _raise(
-                CODE_MANIFEST_INVALID,
-                f"{field_name} 含未知字段：{unknown[0]}",
-                reason="unknown_field",
-                field=f"{field_name}.{unknown[0]}",
-            )
-        command = item.get("command")
-        if not isinstance(command, str) or not command.strip():
-            _raise(
-                CODE_MANIFEST_INVALID,
-                f"{field_name}.command 必填且非空",
-                reason="missing_field",
-                field=f"{field_name}.command",
-            )
-        command = command.strip()
-        if len(command) > MAX_COMMAND_LEN:
-            _raise(
-                CODE_MANIFEST_INVALID,
-                f"{field_name}.command 超过长度上限（{MAX_COMMAND_LEN}）",
-                reason="too_long",
-                field=f"{field_name}.command",
-                max_len=MAX_COMMAND_LEN,
-                length=len(command),
-            )
+        command = _item_command(
+            field_name, item, {"command", "exit_code", "summary"}
+        )
         exit_code = item.get("exit_code")
         if exit_code is not None:
             if isinstance(exit_code, bool) or not isinstance(exit_code, int):
@@ -474,32 +484,7 @@ def _normalize_tests(raw: Mapping[str, Any]) -> list[dict[str, Any]]:
                 reason="invalid_type",
                 field=field_name,
             )
-        unknown = sorted(str(key) for key in item if str(key) not in allowed)
-        if unknown:
-            _raise(
-                CODE_MANIFEST_INVALID,
-                f"{field_name} 含未知字段：{unknown[0]}",
-                reason="unknown_field",
-                field=f"{field_name}.{unknown[0]}",
-            )
-        command = item.get("command")
-        if not isinstance(command, str) or not command.strip():
-            _raise(
-                CODE_MANIFEST_INVALID,
-                f"{field_name}.command 必填且非空",
-                reason="missing_field",
-                field=f"{field_name}.command",
-            )
-        command = command.strip()
-        if len(command) > MAX_COMMAND_LEN:
-            _raise(
-                CODE_MANIFEST_INVALID,
-                f"{field_name}.command 超过长度上限（{MAX_COMMAND_LEN}）",
-                reason="too_long",
-                field=f"{field_name}.command",
-                max_len=MAX_COMMAND_LEN,
-                length=len(command),
-            )
+        command = _item_command(field_name, item, allowed)
         texts: dict[str, str] = {}
         for key in ("result", "summary"):
             value = item.get(key, "")
