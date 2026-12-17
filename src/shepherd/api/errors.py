@@ -318,6 +318,20 @@ CODE_CONTEXT_PATH_TRAVERSAL = "context_path_traversal"
 CODE_CONTEXT_MANIFEST_TAMPERED = "context_manifest_tampered"
 CODE_CONTEXT_MANIFEST_IMMUTABLE = "context_manifest_immutable"
 
+CODE_AGENT_BRANCH_NOT_FOUND = "agent_branch_not_found"
+# 0.3.0 · S2b2 · branch + worktree + file_scope 拒绝码（与契约 Error.code enum 一一对应）
+CODE_FILE_SCOPE_INVALID = "file_scope_invalid"
+CODE_FILE_SCOPE_ABSOLUTE_PATH = "file_scope_absolute_path"
+CODE_FILE_SCOPE_TRAVERSAL = "file_scope_path_traversal"
+CODE_FILE_SCOPE_SYMLINK_ESCAPE = "file_scope_symlink_escape"
+CODE_FILE_SCOPE_CONFLICT = "file_scope_conflict"
+CODE_GIT_WORKTREE_UNSUPPORTED = "git_worktree_unsupported"
+CODE_WORKSPACE_MODE_NOT_ENGINEERING = "workspace_mode_not_engineering"
+CODE_AGENT_BRANCH_NOT_GIT_REPOSITORY = "agent_branch_not_git_repository"
+CODE_AGENT_BRANCH_BASE_COMMIT_INVALID = "agent_branch_base_commit_invalid"
+CODE_AGENT_BRANCH_SNAPSHOT_FAILED = "agent_branch_snapshot_failed"
+CODE_AGENT_BRANCH_WORKSPACE_FAILED = "agent_branch_workspace_failed"
+
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
 OWNERSHIP_CODES: frozenset[str] = frozenset(
@@ -388,6 +402,18 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_CONTEXT_PATH_TRAVERSAL,
         CODE_CONTEXT_MANIFEST_TAMPERED,
         CODE_CONTEXT_MANIFEST_IMMUTABLE,
+        CODE_AGENT_BRANCH_NOT_FOUND,
+        CODE_FILE_SCOPE_INVALID,
+        CODE_FILE_SCOPE_ABSOLUTE_PATH,
+        CODE_FILE_SCOPE_TRAVERSAL,
+        CODE_FILE_SCOPE_SYMLINK_ESCAPE,
+        CODE_FILE_SCOPE_CONFLICT,
+        CODE_GIT_WORKTREE_UNSUPPORTED,
+        CODE_WORKSPACE_MODE_NOT_ENGINEERING,
+        CODE_AGENT_BRANCH_NOT_GIT_REPOSITORY,
+        CODE_AGENT_BRANCH_BASE_COMMIT_INVALID,
+        CODE_AGENT_BRANCH_SNAPSHOT_FAILED,
+        CODE_AGENT_BRANCH_WORKSPACE_FAILED,
         CODE_SELF_ACCEPTANCE_DENIED,
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,
@@ -556,6 +582,19 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_FLOW_GATE_INVALID: "gate decision is malformed",
     CODE_FLOW_BINDING_NOT_FOUND: "flow binding not found for this issue",
     CODE_INVALID_ARGUMENT: "invalid argument",
+    # 0.3.0 · S2b2 · branch + worktree + file_scope
+    CODE_AGENT_BRANCH_NOT_FOUND: "agent branch not found",
+    CODE_FILE_SCOPE_INVALID: "file_scope is malformed",
+    CODE_FILE_SCOPE_ABSOLUTE_PATH: "file_scope accepts POSIX relative paths only",
+    CODE_FILE_SCOPE_TRAVERSAL: "file_scope must not contain .. segments",
+    CODE_FILE_SCOPE_SYMLINK_ESCAPE: "file_scope escapes the repository root through a symlink",
+    CODE_FILE_SCOPE_CONFLICT: "file_scope overlaps another active branch in this project",
+    CODE_GIT_WORKTREE_UNSUPPORTED: "git worktree is unavailable; upgrade git (no fallback)",
+    CODE_WORKSPACE_MODE_NOT_ENGINEERING: "project is not an engineering project with a git checkout",
+    CODE_AGENT_BRANCH_NOT_GIT_REPOSITORY: "project checkout is not a git repository",
+    CODE_AGENT_BRANCH_BASE_COMMIT_INVALID: "base_commit is not a valid commit",
+    CODE_AGENT_BRANCH_SNAPSHOT_FAILED: "failed to create the branch snapshot commit",
+    CODE_AGENT_BRANCH_WORKSPACE_FAILED: "failed to create the branch worktree",
     CODE_INVALID_CURSOR: "cursor is malformed or belongs to another query",
     CODE_OFFSET_NOT_SUPPORTED: "offset pagination is forbidden; use keyset cursor",
     CODE_DELIVERY_NOT_FOUND: "delivery not found",

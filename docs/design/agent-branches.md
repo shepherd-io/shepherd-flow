@@ -332,3 +332,80 @@ acceptance（checkpoint 只由服务端在 fork 生成；不允许 conversation 
   零写入与 create 同 digest / checkpoint 状态拒绝 / owner 隔离 / path traversal 与
   密钥模式 / attach 不可变 / 篡改拒绝 / resume 复用。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。
+
+## 10. Workspace 与 file_scope（0.3.0 · S2b2）
+
+工程类分支创建把「当前工作区」冻结成一个独立 `git worktree`，并用 `file_scope`
+约束同一项目内并发分支的写面。非工程任务不建分支、不建 worktree。
+
+### 10.1 分层
+
+- **纯 workspace 层**：`src/shepherd/flow/agent_branch_workspace.py`
+  —— `file_scope` 归一化 / 重叠判定 / 冲突查询（只读 SQL）、Git 能力探测、
+  快照提交、worktree 创建与清理。所有 Git 调用走参数数组子进程（`shell=False`），
+  不接受任意命令字符串，并剥掉继承环境里的 `GIT_*`。
+- **分支生命周期**：`src/shepherd/flow/agent_branch_lifecycle.py`
+  —— 解析项目工程路径 → 探测 `git worktree` → 归一化 scope → 解析 base →
+  临时 index 快照 → 建 worktree → 落 `agent_branches` 行 + `branch.created` 事件。
+  不开事务：调用方 `flow/commands.py` 持 `BEGIN IMMEDIATE`；内部 SAVEPOINT 保证
+  落库失败时回滚分支行并清理 worktree。
+- **run 侧接入**：`src/shepherd/flow/agent_run_lifecycle.py`
+  —— create 接收可选 `branch_id`（owner 隔离；项目可继承 / 必须一致；写
+  `branch.linked` 事件并更新 `current_run_id`）；claim 时对写角色执行
+  `file_scope` 冲突判定（任何状态写之前拒绝）。
+- **HTTP 面**：`POST /v1/agent-branches`（创建，201；同 `Idempotency-Key` 重放
+  200）、`GET /v1/agent-branches/{branchId}`（既有只读视图，owner 隔离）。
+
+### 10.2 快照提交（不改源仓库）
+
+- `base_commit` 缺省解析 `HEAD`；显式给出时必须是可解析的 commit。
+- 快照用**临时 index**（`GIT_INDEX_FILE` 指向临时目录）执行
+  `read-tree <base>` → `add -A -- .` → `write-tree` → `commit-tree -p <base>`，
+  **不修改源仓库的真实 index 与工作区，也不移动任何 ref**。
+- 快照包含已跟踪改动 + 未被 `.gitignore` 忽略的未跟踪文件；合并范围固定为
+  `snapshot_commit..head_commit`，后续 patch 不会夹带源工作区未提交改动。
+- 创建分支行时冻结：`base_commit` / `base_snapshot_commit` /
+  `base_checkpoint_id` / `base_context_digest` / `base_preset_id` /
+  `preset_generation` / `file_scope_json`；`head_commit` 初始化为
+  `snapshot_commit`，`state=open`，`acceptance_state=pending`。
+
+### 10.3 worktree 策略（fail closed）
+
+- 唯一合法路径是 `git-worktree`：先探测 `git worktree list --porcelain`，
+  不可用 ⇒ 409 `git_worktree_unsupported`，**不做共享目录 / 复制目录降级**。
+- worktree 路径 = `<workspace>/agent-branches/<branch_id>`（唯一，不覆盖已有路径）；
+  检出分支名 `agent-branch/<branch_id>`，起点为 `snapshot_commit`；创建后校验
+  worktree `HEAD == snapshot_commit`，失败清理半成品。
+- 项目非工程 / 无可用工程路径 ⇒ 400 `workspace_mode_not_engineering`；
+  工程路径不是 Git 仓库 ⇒ 400 `agent_branch_not_git_repository`；
+  快照 / worktree 失败 ⇒ 409 `agent_branch_snapshot_failed` /
+  `agent_branch_workspace_failed`。所有拒绝发生在写库之前。
+
+### 10.4 file_scope 与冲突判定
+
+- 归一化：POSIX 相对路径；去重排序（存 `file_scope_json`）。拒绝非数组 / 非字符串 /
+  空项（`file_scope_invalid`）、绝对路径 / 盘符 / 反斜杠
+  （`file_scope_absolute_path`）、`..`（`file_scope_path_traversal`）、经符号链接
+  逃出仓库根（`file_scope_symlink_escape`）；一律 fail closed。
+- 空 scope = 独占整个项目：与任何活动分支（含另一个空 scope）都重叠。
+- 「活动分支」= 同项目 `state` 非终态（`merged` / `discarded` 之后释放写 scope；
+  终态流转本身由后续卡实现）。
+- 冲突在 **claim** 时判定：写角色的 run 所属分支与另一活动分支 scope 重叠 ⇒
+  409 `file_scope_conflict`（details 带 `conflicting_branch_ids`），在任何状态写之前
+  拒绝（不建 attempt、不改 run）；不重叠允许并发。
+- 只读角色（`reviewer` / `merger` / `researcher`）不占写 scope；未知角色按写角色
+  处理（fail closed）。
+
+### 10.5 非工程任务
+
+- 不传 `branch_id` 的 run：`branch_id = null`、无 worktree、
+  `acceptance_state = not_required`；非工程 / 非 Git 项目调用分支创建接口一律拒绝。
+
+### 10.6 验证
+
+- `tests/test_api_agent_branch_workspace.py` —— 纯函数（归一化 / 重叠 / 占用规则）、
+  源仓库 index 字节与工作区零改动、快照内容、worktree 起点与独立性、
+  worktree 不可用 fail closed、非 Git / 非工程 / 非法 base 拒绝、路径逃逸拒绝、
+  冲突 / 空 scope 独占 / 不重叠并行 / 只读角色豁免 / 终态释放、owner 隔离、
+  非工程 run 无分支且 acceptance `not_required`。
+- `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。

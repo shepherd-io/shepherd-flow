@@ -68,6 +68,8 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "task:read_own": "developer",
     "task:claim": "developer",
     "delivery:submit": "developer",
+    # 子智能体分支创建（0.3.0 S2b2）：与领活 / 交付同档（干活本身），走 task:work 授权
+    "agent_branch:create": "developer",
     # Issue 关联目标版本：改的是工作项的计划归属，与交付同档
     "issue:set_target_version": "developer",
     # Issue 内容 / 类型编辑（#43 + #47）：创建 / 描述写错时**开发者自己能改**，

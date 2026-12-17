@@ -379,6 +379,8 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "delete_project_member",
         body_required=True,
     ),
+    # 0.3.0 · S2b2 · branch + worktree + file_scope（POST /v1/agent-branches）
+    RouteSpec("POST", "/v1/agent-branches", "agent_branch_create", body_required=True),
     # 0.3.0 · S1a · agent run 生命周期（create / claim / heartbeat / finish / cancel）。
     # 创建按 body ``request_id`` 幂等；claim / heartbeat / finish 由持有 attempt 的
     # worker 调用，旧 attempt 一律 409 stale_attempt；cancel 默认级联子树。
@@ -1388,6 +1390,46 @@ class ApiApp:
         _require_valid_run_context(payload.get("run") or {})
         return _json(200, payload)
 
+    def _agent_branch_create(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches`` —— 创建工程分支（快照 + worktree + file_scope）。
+
+        0.3.0 · S2b2：工程类只允许 ``git-worktree``（不支持 ⇒ 409
+        ``git_worktree_unsupported``，无降级）；非 Git / 非工程项目拒绝；任何
+        校验 / Git 失败都发生在写库之前（不留下半条分支或悬空 worktree）。
+        """
+        body = dict(request.body or {})
+        file_scope_raw = body.get("file_scope")
+        if file_scope_raw is not None and not isinstance(file_scope_raw, (list, tuple)):
+            raise errors.invalid_argument("file_scope_not_array", field="file_scope")
+        preset_generation_raw = body.get("preset_generation", 0)
+        if isinstance(preset_generation_raw, bool) or not isinstance(preset_generation_raw, int):
+            raise errors.invalid_argument(
+                "preset_generation_not_integer", field="preset_generation"
+            )
+        result = flow_commands.create_agent_branch(
+            credential,
+            project_id=_optional_text(body, "project_id"),
+            name=_optional_text(body, "name"),
+            file_scope=file_scope_raw,
+            base_commit=_optional_text(body, "base_commit"),
+            base_checkpoint_id=_optional_text(body, "base_checkpoint_id"),
+            base_context_digest=_optional_text(body, "base_context_digest"),
+            base_preset_id=_optional_text(body, "base_preset_id"),
+            preset_generation=preset_generation_raw,
+            coordination_mode=_optional_text(body, "coordination_mode"),
+            profile_id=_optional_text(body, "profile_id"),
+            created_by_run_id=_optional_text(body, "created_by_run_id"),
+            issue_id=_optional_text(body, "issue_id"),
+            task_id=_optional_text(body, "task_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_BRANCH_FIELDS)
+
     def _agent_run_create(
         self, request: WriteRequest, credential: flow_subjects.Credential
     ) -> Response:
@@ -1414,6 +1456,7 @@ class ApiApp:
             route_id=_optional_text(body, "route_id"),
             overrides=overrides_raw,
             context=context_raw,
+            branch_id=_optional_text(body, "branch_id"),
             catalog=self.config.route_catalog(),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
@@ -3914,6 +3957,39 @@ _AGENT_RUN_FIELDS: tuple[str, ...] = (
     "context_mode",
     "context_manifest",
 )
+#: 0.3.0 · S2b2 · ``AgentBranch``（分支创建响应 —— 与 ``branch_to_dict`` 同形）。
+_AGENT_BRANCH_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "name",
+    "project_id",
+    "base_branch_id",
+    "base_commit",
+    "base_snapshot_commit",
+    "base_checkpoint_id",
+    "base_context_digest",
+    "base_preset_id",
+    "preset_generation",
+    "profile_id",
+    "file_scope",
+    "workspace_ref",
+    "state",
+    "current_run_id",
+    "head_commit",
+    "acceptance_state",
+    "accepted_head_commit",
+    "accepted_patch_digest",
+    "merged_head_commit",
+    "merge_target_ref",
+    "coordination_mode",
+    "issue_id",
+    "task_id",
+    "env_recipe_ref",
+    "created_by_uid",
+    "created_by_run_id",
+    "created_at_ms",
+    "updated_at_ms",
+    "version",
+)
 #: 0.3.0 · S2a · route 解析预览允许的请求体字段（白名单）。
 _AGENT_RUN_PREVIEW_BODY_FIELDS: frozenset[str] = frozenset(
     {"parent_run_id", "owner_profile", "route_id", "overrides"}
@@ -4448,6 +4524,19 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_CONTEXT_PATH_TRAVERSAL,
         errors.CODE_CONTEXT_MANIFEST_TAMPERED,
         errors.CODE_CONTEXT_MANIFEST_IMMUTABLE,
+        # 0.3.0 · S2b2 · branch + worktree + file_scope
+        errors.CODE_FILE_SCOPE_INVALID,
+        errors.CODE_FILE_SCOPE_ABSOLUTE_PATH,
+        errors.CODE_FILE_SCOPE_TRAVERSAL,
+        errors.CODE_FILE_SCOPE_SYMLINK_ESCAPE,
+        errors.CODE_FILE_SCOPE_CONFLICT,
+        errors.CODE_GIT_WORKTREE_UNSUPPORTED,
+        errors.CODE_WORKSPACE_MODE_NOT_ENGINEERING,
+        errors.CODE_AGENT_BRANCH_NOT_GIT_REPOSITORY,
+        errors.CODE_AGENT_BRANCH_BASE_COMMIT_INVALID,
+        errors.CODE_AGENT_BRANCH_SNAPSHOT_FAILED,
+        errors.CODE_AGENT_BRANCH_WORKSPACE_FAILED,
+        errors.CODE_AGENT_BRANCH_NOT_FOUND,
     }
 )
 
@@ -4756,6 +4845,8 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     # #128 项目成员管理
     "put_project_member": ApiApp._put_project_member,
     "delete_project_member": ApiApp._delete_project_member,
+    # 0.3.0 · S2b2 · branch + worktree + file_scope
+    "agent_branch_create": ApiApp._agent_branch_create,
     # 0.3.0 · S1a · agent run 生命周期
     "agent_run_create": ApiApp._agent_run_create,
     # 0.3.0 · S2a · route 解析预览（只解析不落库）

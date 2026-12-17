@@ -2403,6 +2403,94 @@ paths:
   # 可见性 = owner 隔离：分支创建者本人，或该分支上某条 run 的 owner。
 
   /v1/agent-branches:
+    post:
+      tags: [run]
+      summary: 创建工程分支（快照提交 + 独立 worktree + file_scope 冻结）
+      description: |
+        0.3.0 S2b2：只为**工程类且是 Git 仓库**的项目创建分支。流程：解析工程路径
+        （primary 优先）→ 探测 `git worktree` 能力 → 归一化 `file_scope` → 解析
+        `base_commit`（缺省 HEAD）→ 用**临时 index** 生成 `snapshot_commit`（覆盖
+        已跟踪改动 + 未被 .gitignore 忽略的未跟踪文件；**不修改源仓库真实 index
+        与工作区**，也不移动任何 ref）→ 建独立 worktree（唯一路径，检出
+        `agent-branch/<branch_id>` 分支）→ 落分支行（`state=open`，
+        `head_commit=snapshot_commit`，`acceptance_state=pending`）。
+
+        拒绝（均在建分支行之前，不留下半条分支 / 悬空 worktree）：
+        - `git worktree` 不可用 ⇒ 409 `git_worktree_unsupported`（**无降级路径**）；
+        - 项目非工程 / 无工程路径 / 无可用 checkout ⇒ 400 `workspace_mode_not_engineering`；
+        - 工程路径不是 Git 仓库 ⇒ 400 `agent_branch_not_git_repository`；
+        - `base_commit` 无效（或仓库无 HEAD）⇒ 400 `agent_branch_base_commit_invalid`；
+        - `file_scope` 非法：非数组 / 非字符串 / 空项 ⇒ 400 `file_scope_invalid`；
+          绝对路径 / 含盘符 / 反斜杠 ⇒ 400 `file_scope_absolute_path`；含 `..` ⇒
+          400 `file_scope_path_traversal`；经符号链接逃出仓库根 ⇒
+          400 `file_scope_symlink_escape`；
+        - 快照 / worktree 失败 ⇒ 409 `agent_branch_snapshot_failed` /
+          `agent_branch_workspace_failed`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project_id]
+              properties:
+                project_id: {type: string}
+                name: {type: string}
+                file_scope:
+                  type: array
+                  items: {type: string}
+                  description: |
+                    写 scope（POSIX 相对路径）。空数组 = 独占整个项目。
+                    归一化后去重排序冻结（file_scope_json）。
+                base_commit: {type: string, description: 缺省 HEAD}
+                base_checkpoint_id: {type: string}
+                base_context_digest: {type: string}
+                base_preset_id: {type: string}
+                preset_generation: {type: integer, minimum: 0, default: 0}
+                coordination_mode: {type: string, enum: [solo, team], default: solo}
+                profile_id: {type: string}
+                created_by_run_id: {type: string, description: 挂事件到该 run（须存在且可见，同项目）}
+                issue_id: {type: string}
+                task_id: {type: string}
+      responses:
+        "201":
+          description: created
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranch"}
+        "200":
+          description: idempotent replay（同 Idempotency-Key 返回同一结果）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranch"}
+        "400":
+          description: |
+            file_scope 非法（file_scope_invalid / file_scope_absolute_path /
+            file_scope_path_traversal / file_scope_symlink_escape）、非工程项目
+            （workspace_mode_not_engineering）、非 Git 仓库
+            （agent_branch_not_git_repository）、base_commit 无效
+            （agent_branch_base_commit_invalid）、未知字段 / 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 项目角色 / 授权不足（forbidden_project / forbidden_role / permission_escalation）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 项目不存在或不可见（project_not_found / agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: |
+            git worktree 不可用（git_worktree_unsupported）、快照 / worktree 失败
+            （agent_branch_snapshot_failed / agent_branch_workspace_failed）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
     get:
       tags: [read]
       summary: 当前主体可见的子智能体分支（owner 隔离 · keyset 分页 · 新 → 旧）
@@ -2566,6 +2654,7 @@ paths:
                 parent_run_id: {type: string}
                 owner_profile: {type: string}
                 role: {type: string, default: executor}
+                branch_id: {type: string, description: 可选：挂到已有分支（0.3.0 S2b2；须存在且可见，项目一致）}
                 request_id: {type: string, description: 创建幂等键（同 owner 下唯一）}
                 provider: {type: string, enum: [native], default: native}
                 route_id: {type: string, description: 目录 route id；缺省继承父 run 的快照}
@@ -3537,6 +3626,18 @@ components:
             - context_path_traversal
             - context_manifest_tampered
             - context_manifest_immutable
+            # 0.3.0 · S2b2 · branch + worktree + file_scope
+            - file_scope_invalid
+            - file_scope_absolute_path
+            - file_scope_path_traversal
+            - file_scope_symlink_escape
+            - file_scope_conflict
+            - git_worktree_unsupported
+            - workspace_mode_not_engineering
+            - agent_branch_not_git_repository
+            - agent_branch_base_commit_invalid
+            - agent_branch_snapshot_failed
+            - agent_branch_workspace_failed
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
