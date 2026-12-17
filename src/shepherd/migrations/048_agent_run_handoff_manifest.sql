@@ -1,0 +1,26 @@
+-- 048: handoff manifest 结构化正文（delivery_manifests.manifest_json）
+-- Structured handoff manifest column · design docs/design/agent-branches.md §14
+--
+-- 对应代码：
+--   src/shepherd/flow/agent_run_handoff.py（manifest 校验 / 提交 / 读视图）
+--   src/shepherd/flow/agent_branch_store.py（submit_handoff / handoff_to_dict）
+--   src/shepherd/flow/db.py（同一 DDL 的运行时自愈副本）
+--   src/shepherd/api/app.py（POST/GET /v1/agent-runs/{runId}/handoff）
+--
+-- requires-table: delivery_manifests
+--
+-- 为什么需要：
+--   * S2d1 要求 handoff 是版本化 JSON manifest（不是一段 Markdown）。delivery_manifests
+--     已有泛化列保存 digest / commit / env_fingerprint 等检索字段，结构化正文本身
+--     单独落在 ``manifest_json``（默认 '{}' = 048 之前未存正文的行）。
+--   * 匹配 ``(agent_run_id, manifest_digest)`` 的幂等由既有唯一索引
+--     ``idx_dm_agent_run_digest`` 保证。
+--
+-- 旧库兼容：ADD COLUMN 重复执行 ⇒ duplicate column，由
+--   `flow/db.py::_ensure_state_integrity_schema`（先查列再 ALTER）与
+--   `MigrationRunner.apply` 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 `flow/db.py::ensure_schema()`
+--      自愈（列走 `_RUNTIME_COLUMN_DDL`）。本文件是同一件事的可审阅契约与 repair
+--      基线 —— **改一处要改两处**。
+
+ALTER TABLE delivery_manifests ADD COLUMN manifest_json TEXT NOT NULL DEFAULT '{}';

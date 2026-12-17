@@ -475,6 +475,7 @@ def handoff_to_dict(row: Any) -> dict[str, Any]:
         "patch_digest": _text(row, "patch_digest"),
         "env_fingerprint": _json(row, "env_fingerprint", {}),
         "context_delta_ref": _text(row, "context_delta_ref"),
+        "manifest": _json(row, "manifest", {}),
     }
 
 
@@ -1557,6 +1558,7 @@ def submit_handoff(
     patch_digest: str = "",
     env_fingerprint: Mapping[str, Any] | None = None,
     context_delta_ref: str = "",
+    manifest: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     commands: Iterable[Any] | None = None,
     evidence_level: str = "verified",
@@ -1615,6 +1617,11 @@ def submit_handoff(
                 "patch_digest": patch_digest,
                 "env_fingerprint_json": guard.dumps(dict(env_fingerprint or {})),
                 "context_delta_ref": context_delta_ref,
+                **(
+                    {"manifest_json": guard.dumps(dict(manifest))}
+                    if manifest is not None and "manifest_json" in cols
+                    else {}
+                ),
             },
         )
         _commit(conn, commit)

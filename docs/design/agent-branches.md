@@ -587,3 +587,108 @@ checkpoint / resume 回执时收到新指令，避免两个写者同时切上下
   stale attempt、重复幂等、missing）；分支 pause / resume / cancel 级联 / 终态 /
   无活动 run / owner 隔离；迁移 047 双真源。
 - `tests/test_api_contract_conformance.py` —— 新增写端点已登记并满足契约样本。
+
+---
+
+## 14. 结构化 handoff manifest（0.3.0 · S2d1）
+
+> 范围边界：本篇只负责 **handoff 的校验 / 提交 / 读取 + 分支 `open` → `submitted`**。
+> acceptance task、review verdict、rework、merge、discard 留给后续阶段（S2d2+），
+> 本阶段不建验收、不改 `acceptance_state`（工程分支保持 `pending`，非工程为
+> `not_required`）。
+
+### 14.1 manifest 形态（版本化 JSON，不是 Markdown）
+
+handoff 必须是结构化 JSON 对象，完整对话 / Markdown-only 交付一律拒绝。规范化后的
+manifest（用于计算 digest 与入库）字段：
+
+- 必填公共字段：`version`（固定 `1`）、`run_id`、`summary`（非空，≤ 4000 字符）、
+  `changed_files`（仓库内 POSIX 相对路径数组，去重排序；拒绝绝对路径 / `..` /
+  空项 / 超过上限）、`commands`（字符串或 `{command, exit_code, summary}` 对象数组）、
+  `tests`（`{command, result|summary, exit_code?, passed?}` 对象数组）、`blockers`
+  （字符串数组，可为空）。
+- 可选公共字段：`branch_id`、`context_delta_ref`（≤ 500 字符）。
+- 工程 run 额外必填：`branch_id`、`base_commit`、`snapshot_commit`、`head_commit`、
+  `patch_digest`、`env_fingerprint`（对象）。
+- 非工程 run：`branch_id` 必须为空 / `null`，且**不得**携带任何 git 字段。
+- fail closed：未知顶层 / 子项字段拒绝；出现完整对话形态键（`messages` /
+  `conversation` / `transcript` / `history` / `turns` 等）⇒ 400
+  `handoff_manifest_invalid`；任何字符串值命中密钥 / 凭据模式 ⇒ 400
+  `handoff_secret_detected`（先于字段级校验判定）。
+- 规范化后的 manifest 以 SHA-256 计算 `manifest_digest`（`canonical_json`：排序键、
+  紧凑分隔符、UTF-8 原字符）。同 `(agent_run_id, manifest_digest)` 重复提交幂等。
+
+### 14.2 提交判定（`flow/agent_run_handoff.py`）
+
+分层：`flow/agent_branch_store.py`（`delivery_manifests` 读写 +
+`manifest_json`）→ `flow/agent_run_handoff.py`（`validate_manifest` /
+`submit_handoff` / `handoff_view`）→ `flow/commands.py::submit_agent_handoff`
+（`BEGIN IMMEDIATE` 事务、幂等键、`agent_run.handoff_submitted` 领域事件）→
+`api/app.py`（`POST/GET /v1/agent-runs/{runId}/handoff`）。请求体可直接是 manifest
+本体，也接受单键包装 `{"manifest": {...}}`。
+
+校验顺序与拒绝码：
+
+1. **run 可见性**（owner / creator 隔离；不可见 ≡ 404 `agent_run_not_found`）。
+2. **manifest schema / 对话键 / 密钥模式** ⇒ 400 `handoff_manifest_invalid` /
+   `handoff_secret_detected`。
+3. **已存在同 digest** ⇒ 幂等返回原 `delivery_manifests` 行（200 `created=false`，
+   不重复写事件、不重复推进分支）。
+4. **run 必须 `succeeded`** ⇒ 否则 409 `handoff_run_not_succeeded`。
+5. **工程分支**（run 挂 `branch_id` 时）：
+   - 分支可见性 / 当前 run 校验（非当前 run ⇒ 409 `handoff_not_current_run`）；
+   - 分支状态必须 `open` / `submitted`（否则 409 `branch_not_active`）；
+   - `base_commit` / `snapshot_commit` 必须等于分支冻结值（否则 409
+     `handoff_commit_mismatch`）；
+   - `head_commit` 必须等于 worktree 当前真实提交（否则 409
+     `handoff_head_commit_mismatch`）；
+   - `patch_digest` 必须等于 `snapshot_commit..head_commit` 的 git diff 摘要
+     （`--binary --full-index --no-renames`，仅看已提交区间，**不夹带**源工作区
+     未提交改动；否则 409 `handoff_patch_digest_mismatch`）；
+   - 分支 `env_state=drift` 或 `env_fingerprint` 与分支冻结指纹不一致 ⇒ 409
+     `env_drift`。
+6. **unknown effect 闸门**：run 存在 `status=unknown` 的 `agent_effects` ⇒ 409
+   `unknown_effect`（先 reconcile 再提交）。
+
+### 14.3 落库与状态联动
+
+- 存储复用 `delivery_manifests`（`source_kind='agent_run'`、`agent_run_id`、
+  `branch_id`、`manifest_digest`、`base_commit` / `snapshot_commit` /
+  `head_commit` / `patch_digest`、`env_fingerprint_json`、`context_delta_ref`、
+  `commands`），结构化正文落新增列 `manifest_json`（默认 `'{}'`）。
+- 迁移 `048_agent_run_handoff_manifest.sql` 与 `flow/db.py` 运行时自愈
+  （`_RUNTIME_COLUMN_DDL` / 建表 / rebuild 列）**双真源**，存量行默认空对象。
+- 只有 `created=true` 的工程 handoff 才把分支从 `open` 置为 `submitted`（更新
+  `head_commit`，version +1，保留 `acceptance_state=pending`），并向 `agent_events`
+  追加 `handoff.submitted` 事件（payload 含 `delivery_id`、`manifest_digest`、
+  `branch_id`、`head_commit`、`patch_digest`、`changed_files_count`、
+  `env_fingerprint_digest`、`acceptance_state`）。重复提交不重复写事件。
+- 非工程 handoff 同样落 `delivery_manifests` 并写 `handoff.submitted` 事件，
+  `branch_state=null`、`acceptance_state=not_required`。
+
+### 14.4 API 与拒绝码
+
+- `POST /v1/agent-runs/{runId}/handoff`：201 新建 / 200 幂等重放；回执
+  `{run_id, handoff, manifest_digest, created, branch_state, acceptance_state}`。
+- `GET /v1/agent-runs/{runId}/handoff`：owner 隔离；未提交返回
+  `{run_id, handoff: null, manifest_digest: ""}`；未知 query ⇒ 400（与既有读路由
+  一致的 `_reject_unknown`）。
+- `AgentHandoff` 新增 `manifest` 字段；`AgentRunHandoffManifest` /
+  `AgentRunHandoffSubmitResult` / `AgentRunHandoffView` 进契约。
+- 拒绝码：`handoff_manifest_invalid`（400）、`handoff_secret_detected`（400）、
+  `handoff_run_not_succeeded`（409）、`handoff_not_current_run`（409）、
+  `handoff_commit_mismatch`（409）、`handoff_head_commit_mismatch`（409）、
+  `handoff_patch_digest_mismatch`（409）；沿用 `agent_run_not_found`（404）、
+  `agent_branch_not_found`（404）、`branch_not_active`（409）、`env_drift`（409）、
+  `unknown_effect`（409）、`version_conflict`（409）。
+
+### 14.5 验证
+
+- `tests/test_api_agent_run_handoff.py` —— manifest 纯校验（版本 / 必填 / 上限 /
+  未知字段 / 完整对话 / 密钥模式）；非工程提交 / 幂等 / 读回 / owner 隔离；
+  工程分支真实 worktree 提交 + patch digest（源仓库未提交改动不混入）→ 分支
+  `open` → `submitted` + `handoff.submitted` 事件；commit / head / patch_digest /
+  env / run 状态 / 当前 run / unknown effect 各拒绝路径不落库、不改分支。
+- `tests/test_migration_column_parity_guard.py` —— 048 列与运行时 DDL 奇偶性守卫。
+- `tests/test_api_contract_conformance.py` —— 新写端点已登记并满足契约样本。
+- `bash scripts/check-docs.sh` —— 本文反向指针可解析。

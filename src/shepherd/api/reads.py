@@ -1360,6 +1360,26 @@ def list_agent_runs(
     )
 
 
+def get_agent_run_handoff(
+    conn: sqlite3.Connection, run_id: str, uid: str
+) -> dict[str, Any] | None:
+    """``GET /v1/agent-runs/{runId}/handoff`` —— 最新 handoff manifest 元数据 + digest。
+
+    owner 隔离：run 不可见 / 不存在 ⇒ ``None``（调用方回 404
+    ``agent_run_not_found``）。可见但尚未提交 handoff ⇒ ``handoff=None`` 与空 digest。
+    """
+    row = _agent_run_row(conn, run_id, uid)
+    if row is None:
+        return None
+    items = branch_store.list_handoffs(conn, agent_run_id=str(row["run_id"]), limit=1)
+    latest = items[0] if items else None
+    return {
+        "run_id": str(row["run_id"]),
+        "handoff": latest,
+        "manifest_digest": str(latest.get("manifest_digest") or "") if latest else "",
+    }
+
+
 def get_agent_run(
     conn: sqlite3.Connection, run_id: str, uid: str
 ) -> dict[str, Any] | None:

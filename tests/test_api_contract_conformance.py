@@ -130,6 +130,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         # 0.3.0 · S2c2 · run 指令消息 + 分支干预
         "POST /v1/agent-runs/{runId}/messages",
         "POST /v1/agent-runs/{runId}/messages:ack",
+        # 0.3.0 · S2d1 · 结构化 handoff manifest
+        "POST /v1/agent-runs/{runId}/handoff",
         "POST /v1/agent-branches/{branchId}/pause",
         "POST /v1/agent-branches/{branchId}/resume",
         "POST /v1/agent-branches/{branchId}/cancel",
@@ -507,6 +509,20 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-runs/ar-missing/messages:ack",
         {"attempt_id": "ara-missing", "all": True},
+    ),
+    # 0.3.0 · S2d1 · 结构化 handoff manifest（run 不存在 ⇒ 404，先过 schema 校验）
+    "POST /v1/agent-runs/{runId}/handoff": (
+        "POST",
+        "/v1/agent-runs/ar-missing/handoff",
+        {
+            "version": 1,
+            "run_id": "ar-missing",
+            "summary": "sample handoff",
+            "changed_files": [],
+            "commands": [],
+            "tests": [],
+            "blockers": [],
+        },
     ),
     "POST /v1/agent-branches/{branchId}/pause": (
         "POST",
