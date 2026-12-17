@@ -66,7 +66,7 @@ from typing import Any, Iterator
 
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
-from shepherd.flow import agent_branch_lifecycle, agent_branch_workspace
+from shepherd.flow import agent_branch_env, agent_branch_lifecycle, agent_branch_workspace
 from shepherd.flow import agent_run_context, agent_run_lifecycle, agent_run_routes
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import grant_policy
@@ -208,6 +208,9 @@ _IDEM_PATH = {
     "attach_agent_run_context": "flow.commands.attach_agent_run_context",
     # 0.3.0 · S2b2 · branch + worktree + file_scope
     "create_agent_branch": "flow.commands.create_agent_branch",
+    # 0.3.0 · S2b3 · env recipe verify / cleanup
+    "verify_agent_branch_env": "flow.commands.verify_agent_branch_env",
+    "cleanup_agent_branch_env": "flow.commands.cleanup_agent_branch_env",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -286,6 +289,9 @@ _REQUIRED_TABLES = {
     ),
     "create_agent_run": ("agent_runs", "agent_events", "domain_events"),
     "preview_agent_run": ("agent_runs",),
+    # 0.3.0 · S2b3 · env recipe verify / cleanup（只动 agent_branches 的 env 列）
+    "verify_agent_branch_env": ("agent_branches", "domain_events"),
+    "cleanup_agent_branch_env": ("agent_branches", "domain_events"),
     "claim_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
     "heartbeat_agent_run": ("agent_runs", "agent_attempts", "domain_events"),
     "finish_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
@@ -471,6 +477,13 @@ _HTTP_STATUS: dict[str, int] = {
     agent_branch_workspace.CODE_BASE_COMMIT_INVALID: 400,
     agent_branch_workspace.CODE_SNAPSHOT_FAILED: 409,
     agent_branch_workspace.CODE_WORKSPACE_FAILED: 409,
+    # 0.3.0 · S2b3 · env recipe / fingerprint（码取自 ``flow.agent_branch_env``）
+    agent_branch_env.CODE_ENV_RECIPE_NOT_FOUND: 400,
+    agent_branch_env.CODE_ENV_RECIPE_INVALID: 400,
+    agent_branch_env.CODE_ENV_NOT_VERIFIED: 409,
+    agent_branch_env.CODE_ENV_FAILED: 409,
+    agent_branch_env.CODE_ENV_DRIFT: 409,
+    agent_branch_env.CODE_ENV_FINGERPRINT_FAILED: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -7910,11 +7923,13 @@ def create_agent_branch(
     created_by_run_id: str = "",
     issue_id: str = "",
     task_id: str = "",
+    env_recipe_ref: str = "",
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
+    recipes_path: str | None = None,
 ) -> CommandResult:
     """创建工程分支（``POST /v1/agent-branches``）。
 
@@ -7922,6 +7937,8 @@ def create_agent_branch(
     ``git_worktree_unsupported``）→ 归一化 ``file_scope`` → 临时 index 生成
     ``snapshot_commit``（不改源 index / 工作区）→ 建独立 worktree → 落分支行。
     任何拒绝都在写库之前（不留下半条分支 / 悬空 worktree）。
+    0.3.0 · S2b3：``env_recipe_ref`` 只查服务端声明目录（未知 / 非法 ⇒ fail
+    closed），创建时写 env 指纹；有 recipe ⇒ ``env_state=pending``，无 ⇒ ``baseline``。
     """
     now = _now(now_ms)
     if file_scope is not None and not isinstance(file_scope, (list, tuple)):
@@ -7940,6 +7957,7 @@ def create_agent_branch(
         "created_by_run_id": str(created_by_run_id or ""),
         "issue_id": str(issue_id or ""),
         "task_id": str(task_id or ""),
+        "env_recipe_ref": str(env_recipe_ref or ""),
     }
     try:
         with _transaction(conn, path=path) as conn:
@@ -7981,6 +7999,8 @@ def create_agent_branch(
                     created_by_run_id=body["created_by_run_id"],
                     issue_id=body["issue_id"],
                     task_id=body["task_id"],
+                    env_recipe_ref=body["env_recipe_ref"],
+                    recipes_path=recipes_path,
                     now_ms=now,
                 )
             except agent_branch_lifecycle.BranchError as exc:
@@ -8001,12 +8021,200 @@ def create_agent_branch(
                     "file_scope": list(branch.get("file_scope") or []),
                     "workspace_ref": branch.get("workspace_ref", ""),
                     "acceptance_state": branch.get("acceptance_state", ""),
+                    "env_recipe_ref": branch.get("env_recipe_ref", ""),
+                    "env_state": branch.get("env_state", ""),
+                    "env_fingerprint_digest": str(
+                        (branch.get("env_fingerprint") or {}).get("digest") or ""
+                    ),
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
             result = CommandResult(True, "", 201, dict(branch))
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def _branch_env_subject(
+    conn: sqlite3.Connection,
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    now: int,
+) -> tuple[subjects.Subject | None, dict[str, Any] | None, CommandResult | None]:
+    """env:verify / env:cleanup 共用的主体 + owner 隔离 + 项目级鉴权。
+
+    返回 ``(subject, branch, failure_result)``：``failure_result`` 非 None ⇒ 直接返回它。
+    """
+    subject = _verify(credential, conn, now_ms=now)
+    if not subject.verified:
+        return None, None, _from_subject(subject)
+    branch = agent_branch_env.find_visible_branch(conn, branch_id, subject.uid)
+    if branch is None:
+        return None, None, _fail(
+            agent_branch_env.CODE_AGENT_BRANCH_NOT_FOUND,
+            f"branch={branch_id} 不存在或不可见",
+            branch_id=branch_id,
+        )
+    project_id = str(branch.get("project_id") or "")
+    if project_id:
+        scoped = _verify(
+            credential,
+            conn,
+            now_ms=now,
+            project_id=project_id,
+            action="agent_branch:env",
+        )
+        if not scoped.verified:
+            return None, None, _from_subject(scoped)
+    return subject, branch, None
+
+
+def verify_agent_branch_env(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    recipes_path: str | None = None,
+) -> CommandResult:
+    """环境验证 / 重算指纹（``POST /v1/agent-branches/{branchId}/env:verify``）。
+
+    0.3.0 · S2b3：重算指纹（不一致 ⇒ ``drift``）；无 recipe ⇒ 确认 ``baseline``；
+    有 recipe ⇒ 重跑 ``prepare`` + ``verify``（成功 ``verified``，非零 / 超时
+    ``failed``）。响应只给状态与摘要（**不含** argv / 子进程环境 / 原始输出）。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    body = {"branch_id": branch_s}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "verify_agent_branch_env")
+            if broken is not None:
+                return broken
+            key, early = _idem_begin(
+                conn, credential, "verify_agent_branch_env", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            subject, branch, failure = _branch_env_subject(
+                conn, credential, branch_id=branch_s, now=now
+            )
+            if failure is not None:
+                return failure
+            assert subject is not None and branch is not None  # noqa: S101
+            project_id = str(branch.get("project_id") or "")
+            try:
+                outcome = agent_branch_env.verify_branch_env(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    now_ms=now,
+                    recipes_path=recipes_path,
+                )
+            except agent_branch_env.EnvError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            _emit(
+                conn,
+                "agent_branch.env_verified",
+                "agent_branch",
+                branch_s,
+                subject=subject,
+                project_id=project_id,
+                payload={
+                    "branch_id": branch_s,
+                    "env_state": outcome.get("env_state", ""),
+                    "env_recipe_ref": outcome.get("env_recipe_ref", ""),
+                    "fingerprint_digest": outcome.get("fingerprint_digest", ""),
+                    "fingerprint_matches": bool(outcome.get("fingerprint_matches")),
+                    "summary": outcome.get("summary", ""),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(True, "", 200, dict(outcome))
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def cleanup_agent_branch_env(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    recipes_path: str | None = None,
+) -> CommandResult:
+    """环境清理（``POST /v1/agent-branches/{branchId}/env:cleanup``）。
+
+    0.3.0 · S2b3：执行 recipe ``cleanup`` argv；**绝不删除 worktree**（由后续
+    discard 流程处理）。失败 / 超时也记录（``env_state=failed`` + 审计事件）。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    body = {"branch_id": branch_s}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "cleanup_agent_branch_env")
+            if broken is not None:
+                return broken
+            key, early = _idem_begin(
+                conn, credential, "cleanup_agent_branch_env", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            subject, branch, failure = _branch_env_subject(
+                conn, credential, branch_id=branch_s, now=now
+            )
+            if failure is not None:
+                return failure
+            assert subject is not None and branch is not None  # noqa: S101
+            project_id = str(branch.get("project_id") or "")
+            try:
+                outcome = agent_branch_env.cleanup_branch_env(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    now_ms=now,
+                    recipes_path=recipes_path,
+                )
+            except agent_branch_env.EnvError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            _emit(
+                conn,
+                "agent_branch.env_cleanup",
+                "agent_branch",
+                branch_s,
+                subject=subject,
+                project_id=project_id,
+                payload={
+                    "branch_id": branch_s,
+                    "env_state": outcome.get("env_state", ""),
+                    "cleanup_status": outcome.get("cleanup_status", ""),
+                    "summary": outcome.get("summary", ""),
+                    "worktree_removed": False,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(True, "", 200, dict(outcome))
             _idem_finish(conn, credential, key, result)
             return result
     except _Unavailable as exc:
@@ -8237,6 +8445,7 @@ def claim_agent_run(
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
+    recipes_path: str | None = None,
 ) -> CommandResult:
     """worker 领取 run（``POST /v1/agent-runs/{runId}/claim``）。
 
@@ -8271,6 +8480,7 @@ def claim_agent_run(
                     worker_id=worker_s,
                     provider=body["provider"],
                     now_ms=now,
+                    recipes_path=recipes_path,
                 )
             except agent_run_lifecycle.LifecycleError as exc:
                 return _fail(exc.code, exc.message, **exc.details)
@@ -9119,6 +9329,7 @@ def resume_agent_run(
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
+    recipes_path: str | None = None,
 ) -> CommandResult:
     """从 verified checkpoint 恢复（``POST /v1/agent-runs/{runId}/resume``）。"""
     run_s = str(run_id or "").strip()
@@ -9155,6 +9366,7 @@ def resume_agent_run(
                     authorization_ref=body["authorization_ref"],
                     provider=body["provider"],
                     now_ms=now,
+                    recipes_path=recipes_path,
                 )
             except agent_run_lifecycle.LifecycleError as exc:
                 return _fail(exc.code, exc.message, **exc.details)

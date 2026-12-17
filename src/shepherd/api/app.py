@@ -34,6 +34,7 @@ from shepherd.api import audit as audit_sink
 from shepherd.api import auth, db as db_access, errors, reads, status_semantics
 from shepherd.approval import project_actions as approval_actions
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import agent_branch_env as branch_env
 from shepherd.flow import agent_branch_store as branch_store
 from shepherd.flow import agent_run_context
 from shepherd.flow import agent_run_routes
@@ -381,6 +382,20 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     ),
     # 0.3.0 · S2b2 · branch + worktree + file_scope（POST /v1/agent-branches）
     RouteSpec("POST", "/v1/agent-branches", "agent_branch_create", body_required=True),
+    # 0.3.0 · S2b3 · branch env recipe（verify 重算指纹 + 跑 prepare/verify；
+    # cleanup 只清环境、不删 worktree）。body 可空（空对象）。
+    RouteSpec(
+        "POST",
+        "/v1/agent-branches/{branchId}/env:verify",
+        "agent_branch_env_verify",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-branches/{branchId}/env:cleanup",
+        "agent_branch_env_cleanup",
+        body_required=True,
+    ),
     # 0.3.0 · S1a · agent run 生命周期（create / claim / heartbeat / finish / cancel）。
     # 创建按 body ``request_id`` 幂等；claim / heartbeat / finish 由持有 attempt 的
     # worker 调用，旧 attempt 一律 409 stale_attempt；cancel 默认级联子树。
@@ -518,6 +533,9 @@ class Config:
     #: Profile 目录根（S2a route 目录：``profiles/*/route.yaml``）。缺省走
     #: :func:`shepherd.paths.get_profiles_dir`（``SHEPHERD_HOME`` 可覆盖）。
     profiles_dir: str | None = None
+    #: 0.3.0 · S2b3 · env recipe 服务端声明目录（缺省走
+    #: :func:`shepherd.flow.agent_branch_env.default_recipes_path`）。
+    env_recipes_path: str | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -543,6 +561,11 @@ class Config:
         from shepherd import paths
 
         return str(paths.get_profiles_dir())
+
+    def resolved_env_recipes_path(self) -> str:
+        if self.env_recipes_path:
+            return str(self.env_recipes_path)
+        return branch_env.default_recipes_path()
 
     def route_catalog(self) -> agent_run_routes.RouteCatalog:
         """route 目录（builtin 预设 + 已 opt-in 导出的 profile route；读配置，不碰库）。"""
@@ -1423,12 +1446,58 @@ class ApiApp:
             created_by_run_id=_optional_text(body, "created_by_run_id"),
             issue_id=_optional_text(body, "issue_id"),
             task_id=_optional_text(body, "task_id"),
+            env_recipe_ref=_optional_text(body, "env_recipe_ref"),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
             now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
         )
         return self._command_result(request, credential, result, _AGENT_BRANCH_FIELDS)
+
+    def _agent_branch_env_verify(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/env:verify`` —— 重算指纹 / 跑 recipe。
+
+        0.3.0 · S2b3：无 recipe ⇒ 确认 ``baseline``；有 recipe ⇒ ``prepare`` +
+        ``verify``（argv 数组、``shell=False``；非零 / 超时 ⇒ ``failed``）；指纹
+        不一致 ⇒ ``drift``。响应只给状态、指纹摘要与脱敏步骤摘要（不含 argv /
+        子进程环境 / 原始输出）。
+        """
+        body = dict(request.body or {})
+        if body:
+            raise errors.invalid_argument("unknown_field", field=sorted(body)[0])
+        result = flow_commands.verify_agent_branch_env(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
+        )
+        return self._command_result(request, credential, result, _AGENT_BRANCH_ENV_VERIFY_FIELDS)
+
+    def _agent_branch_env_cleanup(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/env:cleanup`` —— 只清环境（不删 worktree）。"""
+        body = dict(request.body or {})
+        if body:
+            raise errors.invalid_argument("unknown_field", field=sorted(body)[0])
+        result = flow_commands.cleanup_agent_branch_env(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_BRANCH_ENV_CLEANUP_FIELDS
+        )
 
     def _agent_run_create(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -1556,6 +1625,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
             now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
         )
         return self._command_result(request, credential, result, _AGENT_RUN_CLAIM_FIELDS)
 
@@ -1782,6 +1852,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
             now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
         )
         return self._command_result(request, credential, result, _AGENT_RUN_RESUME_FIELDS)
 
@@ -3984,11 +4055,35 @@ _AGENT_BRANCH_FIELDS: tuple[str, ...] = (
     "issue_id",
     "task_id",
     "env_recipe_ref",
+    "env_state",
+    "env_fingerprint",
+    "env_verified_at_ms",
     "created_by_uid",
     "created_by_run_id",
     "created_at_ms",
     "updated_at_ms",
     "version",
+)
+#: 0.3.0 · S2b3 · env:verify 响应投影（只给脱敏摘要；不含 argv / 环境 / 原始输出）。
+_AGENT_BRANCH_ENV_VERIFY_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "env_state",
+    "env_verified_at_ms",
+    "env_recipe_ref",
+    "fingerprint_digest",
+    "fingerprint_matches",
+    "steps",
+    "summary",
+)
+#: 0.3.0 · S2b3 · env:cleanup 响应投影。
+_AGENT_BRANCH_ENV_CLEANUP_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "env_state",
+    "env_verified_at_ms",
+    "env_recipe_ref",
+    "cleanup_status",
+    "steps",
+    "summary",
 )
 #: 0.3.0 · S2a · route 解析预览允许的请求体字段（白名单）。
 _AGENT_RUN_PREVIEW_BODY_FIELDS: frozenset[str] = frozenset(
@@ -4524,6 +4619,13 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_CONTEXT_PATH_TRAVERSAL,
         errors.CODE_CONTEXT_MANIFEST_TAMPERED,
         errors.CODE_CONTEXT_MANIFEST_IMMUTABLE,
+        # 0.3.0 · S2b3 · 分支环境配方 / 指纹
+        errors.CODE_ENV_RECIPE_NOT_FOUND,
+        errors.CODE_ENV_RECIPE_INVALID,
+        errors.CODE_ENV_NOT_VERIFIED,
+        errors.CODE_ENV_FAILED,
+        errors.CODE_ENV_DRIFT,
+        errors.CODE_ENV_FINGERPRINT_FAILED,
         # 0.3.0 · S2b2 · branch + worktree + file_scope
         errors.CODE_FILE_SCOPE_INVALID,
         errors.CODE_FILE_SCOPE_ABSOLUTE_PATH,
@@ -4847,6 +4949,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "delete_project_member": ApiApp._delete_project_member,
     # 0.3.0 · S2b2 · branch + worktree + file_scope
     "agent_branch_create": ApiApp._agent_branch_create,
+    # 0.3.0 · S2b3 · branch env recipe
+    "agent_branch_env_verify": ApiApp._agent_branch_env_verify,
+    "agent_branch_env_cleanup": ApiApp._agent_branch_env_cleanup,
     # 0.3.0 · S1a · agent run 生命周期
     "agent_run_create": ApiApp._agent_run_create,
     # 0.3.0 · S2a · route 解析预览（只解析不落库）

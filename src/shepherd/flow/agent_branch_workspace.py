@@ -433,6 +433,17 @@ def create_snapshot_commit(repo: str, base_commit: str) -> str:
         return sha
 
 
+def current_head(repo: str) -> str:
+    """读取工作树当前 HEAD commit（``rev-parse HEAD``）；失败 ⇒ 空串。"""
+    try:
+        result = _run_git(["rev-parse", "HEAD"], cwd=repo)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
 def default_workspace_root() -> str:
     """分支 worktree 根目录（``<workspace>/agent-branches``）。"""
     return os.path.join(paths.get_workspace_path(), "agent-branches")

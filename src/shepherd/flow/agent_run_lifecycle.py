@@ -57,6 +57,7 @@ from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import agent_branch_env as branch_env
 from shepherd.flow import agent_branch_store as store
 from shepherd.flow import agent_branch_workspace as workspace
 from shepherd.flow import agent_run_context as context_sel
@@ -99,6 +100,13 @@ CODE_CONTEXT_MANIFEST_IMMUTABLE = context_sel.CODE_MANIFEST_IMMUTABLE
 CODE_AGENT_BRANCH_NOT_FOUND = "agent_branch_not_found"
 CODE_FILE_SCOPE_CONFLICT = workspace.CODE_FILE_SCOPE_CONFLICT
 CODE_FILE_SCOPE_INVALID = workspace.CODE_FILE_SCOPE_INVALID
+#: S2b3 · 分支环境闸门拒绝码（真源在 ``flow.agent_branch_env``）。
+CODE_ENV_NOT_VERIFIED = branch_env.CODE_ENV_NOT_VERIFIED
+CODE_ENV_FAILED = branch_env.CODE_ENV_FAILED
+CODE_ENV_DRIFT = branch_env.CODE_ENV_DRIFT
+CODE_ENV_RECIPE_NOT_FOUND = branch_env.CODE_ENV_RECIPE_NOT_FOUND
+CODE_ENV_RECIPE_INVALID = branch_env.CODE_ENV_RECIPE_INVALID
+CODE_ENV_FINGERPRINT_FAILED = branch_env.CODE_ENV_FINGERPRINT_FAILED
 
 # ── 租约 / capability 策略常量 ─────────────────────────────────────────────
 
@@ -489,6 +497,30 @@ def _enforce_claim_file_scope(conn: sqlite3.Connection, run: Mapping[str, Any]) 
         )
 
 
+def _enforce_claim_env(
+    conn: sqlite3.Connection,
+    run: Mapping[str, Any],
+    *,
+    now_ms: int,
+    recipes_path: str | None = None,
+) -> None:
+    """claim / resume 前的 env 闸门（S2b3）：重算指纹 + env_state 判据。
+
+    - 无 ``branch_id``（非工程 run）⇒ 不检查；
+    - ``env_state`` 非 ``baseline`` / ``verified`` ⇒ 拒绝；
+    - 重算指纹不一致 ⇒ 标 ``drift`` 并拒绝 ``env_drift``（在任何状态写之前）。
+    """
+    try:
+        branch_env.ensure_claimable(
+            conn,
+            run,
+            now_ms=int(now_ms),
+            recipes_path=recipes_path,
+        )
+    except branch_env.EnvError as exc:
+        _raise(exc.code, exc.message, **dict(exc.details or {}))
+
+
 def create_run(
     conn: sqlite3.Connection,
     *,
@@ -794,6 +826,7 @@ def claim_run(
     worker_id: str,
     provider: str = "native",
     now_ms: int,
+    recipes_path: str | None = None,
 ) -> dict[str, Any]:
     """worker 领取 run：CAS + 唯一 active attempt，只允许一个 worker 成功。
 
@@ -819,6 +852,8 @@ def claim_run(
     # S2b2：写角色的 run 在 claim 时判 file_scope 冲突（重叠活动分支 ⇒ file_scope_conflict）；
     # 在任何状态写之前拒绝（不建 attempt、不改 run）。
     _enforce_claim_file_scope(conn, run)
+    # S2b3：claim 前重算 env 指纹 + env_state 判据（drift / pending / failed ⇒ 拒绝）。
+    _enforce_claim_env(conn, run, now_ms=stamp, recipes_path=recipes_path)
     expired = _expire_if_due(conn, run, now_ms=stamp)
     if expired is not None:
         run = expired
@@ -1759,6 +1794,7 @@ def resume_run(
     authorization_ref: str = "",
     provider: str = "native",
     now_ms: int,
+    recipes_path: str | None = None,
 ) -> dict[str, Any]:
     """从 verified checkpoint 起新 attempt（``trigger_kind=resume``）。
 
@@ -1800,6 +1836,8 @@ def resume_run(
             previous_status=status,
             status="running",
         )
+    # S2b3：resume 前重算 env 指纹 + env_state 判据（drift / pending / failed ⇒ 拒绝）。
+    _enforce_claim_env(conn, run, now_ms=stamp, recipes_path=recipes_path)
     waiting_reason = str(run.get("waiting_reason") or "")
     auth_ref = str(authorization_ref or "").strip()
     if status == "waiting" and waiting_reason == "budget_exhausted" and not auth_ref:
