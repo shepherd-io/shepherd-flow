@@ -71,6 +71,14 @@ WORKSPACE_MODE_NONE = "none"
 VALID_WORKSPACE_MODES = (WORKSPACE_MODE_INTEGRATED, WORKSPACE_MODE_NONE)
 DEFAULT_WORKSPACE_MODE = WORKSPACE_MODE_INTEGRATED
 
+#: post-rebase 复核策略（049 · 0.3.0 S2e1）：目标分支在验收后移动过时，合并前
+#: 是否必须执行 post-rebase 验证。``required`` = 默认（fail closed：没配置就必须验证）；
+#: ``off`` = 显式豁免（仍写审计 waived）。
+REBASE_REVALIDATION_REQUIRED = "required"
+REBASE_REVALIDATION_OFF = "off"
+VALID_REBASE_REVALIDATION_MODES = (REBASE_REVALIDATION_REQUIRED, REBASE_REVALIDATION_OFF)
+DEFAULT_REBASE_REVALIDATION = REBASE_REVALIDATION_REQUIRED
+
 #: 项目 id 前缀（与 ``story-<hex8>`` 同款的短 id 风格）
 _ID_PREFIX = "project-"
 
@@ -352,6 +360,31 @@ def workspace_mode_of(row: sqlite3.Row) -> str:
     keys = row.keys()
     raw = str(row["workspace_mode"] or "").strip() if "workspace_mode" in keys else ""
     return raw if raw in VALID_WORKSPACE_MODES else DEFAULT_WORKSPACE_MODE
+
+
+def normalize_rebase_revalidation(value: object) -> str:
+    """**写入值**规范化：只接受 ``required`` / ``off``（非法 ⇒ :class:`ProjectError`）。
+
+    与 :func:`normalize_workspace_mode` 同一纪律：写侧不静默回落默认值，
+    读侧兜底另算（见 :func:`rebase_revalidation_of`）。
+    """
+    mode = str(value or "").strip()
+    if mode not in VALID_REBASE_REVALIDATION_MODES:
+        raise ProjectError(
+            f"rebase_revalidation 只能是 {' / '.join(VALID_REBASE_REVALIDATION_MODES)}: {value!r}"
+        )
+    return mode
+
+
+def rebase_revalidation_of(row: sqlite3.Row) -> str:
+    """**读侧兜底**：列缺失（老库 ALTER 前）/ 空 / 非法值 ⇒ ``required``（fail closed）。"""
+    keys = row.keys()
+    raw = (
+        str(row["rebase_revalidation"] or "").strip()
+        if "rebase_revalidation" in keys
+        else ""
+    )
+    return raw if raw in VALID_REBASE_REVALIDATION_MODES else DEFAULT_REBASE_REVALIDATION
 
 
 def display_name_of(row: sqlite3.Row) -> str:

@@ -1,0 +1,23 @@
+-- 049: 项目级 post-rebase 复核策略（projects.rebase_revalidation）
+-- Project-level post-rebase revalidation policy · design docs/design/agent-branches.md §16
+--
+-- 对应代码：
+--   src/shepherd/flow/projects.py（normalize_rebase_revalidation / rebase_revalidation_of）
+--   src/shepherd/flow/agent_branch_merge.py（合回时读该策略）
+--   src/shepherd/flow/db.py（同一 DDL 的运行时自愈副本）
+--
+-- 为什么需要：
+--   * S2e1 要求「目标分支在验收后移动过」时按项目配置决定是否执行 post-rebase
+--     验证；默认 ``required``（fail closed：没配置就必须验证），
+--     可显式设 ``off``（跳过验证但仍在 merge record / 事件中记 ``waived``）。
+--   * 策略值由应用层校验（projects.normalize_rebase_revalidation），读侧兜底
+--     非法/缺失 ⇒ ``required``。
+--
+-- 旧库兼容：ADD COLUMN 重复执行 ⇒ duplicate column，由
+--   `flow/db.py::_ensure_state_integrity_schema`（先查列再 ALTER）与
+--   `MigrationRunner.apply` 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 `flow/db.py::ensure_schema()`
+--      自愈（列走 `_RUNTIME_COLUMN_DDL`）。本文件是同一件事的可审阅契约与 repair
+--      基线 —— **改一处要改两处**。
+
+ALTER TABLE projects ADD COLUMN rebase_revalidation TEXT NOT NULL DEFAULT 'required';
