@@ -320,6 +320,10 @@ CODE_MERGE_NOT_ALLOWED = "merge_not_allowed"
 CODE_MERGE_CONFLICT = "merge_conflict"
 CODE_MERGE_FAILED = "merge_failed"
 CODE_REVALIDATION_REQUIRED = "revalidation_required"
+# 0.3.0 · S2e2 · 分支放弃拒绝码
+CODE_BRANCH_ALREADY_MERGED = "branch_already_merged"
+CODE_DISCARD_NOT_ALLOWED = "discard_not_allowed"
+CODE_WORKTREE_CLEANUP_FAILED = "worktree_cleanup_failed"
 
 # 0.3.0 · S1b · checkpoint / effect / resume 拒绝码（与契约 Error.code enum 一一对应）
 CODE_CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
@@ -445,6 +449,9 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_MERGE_CONFLICT,
         CODE_MERGE_FAILED,
         CODE_REVALIDATION_REQUIRED,
+        CODE_BRANCH_ALREADY_MERGED,
+        CODE_DISCARD_NOT_ALLOWED,
+        CODE_WORKTREE_CLEANUP_FAILED,
         CODE_CHECKPOINT_NOT_FOUND,
         CODE_CHECKPOINT_NOT_VERIFIED,
         CODE_NO_VERIFIED_CHECKPOINT,

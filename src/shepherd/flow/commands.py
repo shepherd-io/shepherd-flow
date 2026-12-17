@@ -70,6 +70,7 @@ from shepherd.flow import agent_branch_env, agent_branch_lifecycle, agent_branch
 from shepherd.flow import agent_branch_intervention
 from shepherd.flow import agent_branch_acceptance
 from shepherd.flow import agent_branch_merge
+from shepherd.flow import agent_branch_discard
 from shepherd.flow import agent_run_context, agent_run_handoff, agent_run_lifecycle, agent_run_messages, agent_run_routes
 from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
@@ -230,6 +231,8 @@ _IDEM_PATH = {
     "rework_agent_branch": "flow.commands.rework_agent_branch",
     # 0.3.0 · S2e1 · rebase 合回
     "merge_agent_branch": "flow.commands.merge_agent_branch",
+    # 0.3.0 · S2e2 · 分支放弃 + worktree / integration 清理
+    "discard_agent_branch": "flow.commands.discard_agent_branch",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -401,6 +404,14 @@ _REQUIRED_TABLES = {
         "delivery_manifests",
         "acceptance_tasks",
         "agent_branch_merges",
+        "agent_events",
+        "domain_events",
+    ),
+    # 0.3.0 · S2e2 · 分支放弃（级联取消 run + 清理 worktree / integration）
+    "discard_agent_branch": (
+        "agent_branches",
+        "agent_runs",
+        "acceptance_tasks",
         "agent_events",
         "domain_events",
     ),
@@ -622,6 +633,10 @@ _HTTP_STATUS: dict[str, int] = {
     agent_branch_merge.CODE_MERGE_CONFLICT: 409,
     agent_branch_merge.CODE_MERGE_FAILED: 409,
     agent_branch_merge.CODE_REVALIDATION_REQUIRED: 409,
+    # 0.3.0 · S2e2 · 分支放弃
+    agent_branch_discard.CODE_BRANCH_ALREADY_MERGED: 409,
+    agent_branch_discard.CODE_DISCARD_NOT_ALLOWED: 403,
+    agent_branch_discard.CODE_WORKTREE_CLEANUP_FAILED: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -10451,6 +10466,121 @@ def merge_agent_branch(
                     "target_new_commit": merge.get("target_new_commit", ""),
                     "rebased_head": merge.get("rebased_head", ""),
                     "post_rebase_verify_ref": merge.get("post_rebase_verify_ref", ""),
+                },
+                replayed=deduplicated,
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def discard_agent_branch(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    reason: str = "",
+    discard_request_id: str = "",
+    actor_run_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    workspace_root: str | None = None,
+    recipes_path: str | None = None,
+) -> CommandResult:
+    """分支放弃（``POST /v1/agent-branches/{branchId}/discard``）。
+
+    0.3.0 · S2e2：owner 隔离（不可见 / 不存在 ⇒ 404 ``agent_branch_not_found``）；
+    已 ``merged`` 不可 discard（409 ``branch_already_merged``）；producer run 不能放弃
+    已验收分支（403 ``discard_not_allowed``，父 run / 授权控制器 / 人类 owner 放行）；
+    env cleanup → integration 残留 → ``git worktree remove --force``（失败 fail closed
+    409 ``worktree_cleanup_failed``，分支状态不变）→ 分支 ``state=discarded`` + 活动 run
+    级联取消；保留 branch / run / handoff / acceptance / merge 证据与 git ref。同一请求
+    重复调用（已 ``discarded``）幂等返回同一结果（``deduplicated=true``）。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    body: dict[str, Any] = {
+        "branch_id": branch_s,
+        "reason": str(reason or ""),
+        "request_id": str(discard_request_id or ""),
+        "actor_run_id": str(actor_run_id or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "discard_agent_branch")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "discard_agent_branch", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_branch_discard.discard_branch(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    reason=str(reason or ""),
+                    request_id=str(discard_request_id or ""),
+                    actor_run_id=str(actor_run_id or ""),
+                    workspace_root=workspace_root,
+                    recipes_path=recipes_path,
+                    now_ms=now,
+                )
+            except agent_branch_discard.DiscardError as exc:
+                return _fail(exc.code, exc.message, **dict(exc.details or {}))
+            branch = dict(outcome["branch"])
+            record = dict(outcome.get("discard") or {})
+            deduplicated = bool(outcome.get("deduplicated"))
+            if not deduplicated:
+                _emit(
+                    conn,
+                    agent_branch_discard.ACTION_BRANCH_DISCARDED,
+                    "agent_branch",
+                    branch_s,
+                    subject=subject,
+                    project_id=str(branch.get("project_id") or ""),
+                    payload={
+                        "branch_id": branch_s,
+                        "branch_state": str(branch.get("state") or ""),
+                        "reason": str(record.get("reason") or ""),
+                        "event_id": str(record.get("event_id") or ""),
+                        "actor_run_id": str(actor_run_id or ""),
+                        "request_id": str(discard_request_id or ""),
+                        "cancelled_run_ids": list(record.get("cancelled_run_ids") or []),
+                        "unchanged_run_ids": list(record.get("unchanged_run_ids") or []),
+                        "discard": record,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "branch_id": branch_s,
+                    "branch": branch,
+                    "branch_state": str(branch.get("state") or ""),
+                    "discarded": bool(outcome.get("discarded")),
+                    "deduplicated": deduplicated,
+                    "discard": record,
+                    "event_id": str(record.get("event_id") or ""),
+                    "reason": str(record.get("reason") or ""),
+                    "worktree": dict(record.get("worktree") or {}),
+                    "worktree_status": str(outcome.get("worktree_status") or ""),
+                    "worktree_removed": bool(outcome.get("worktree_removed")),
+                    "env_cleanup": dict(record.get("env_cleanup") or {}),
+                    "integration_cleanup": dict(record.get("integration_cleanup") or {}),
+                    "cancelled_run_ids": list(record.get("cancelled_run_ids") or []),
+                    "unchanged_run_ids": list(record.get("unchanged_run_ids") or []),
                 },
                 replayed=deduplicated,
             )

@@ -2645,24 +2645,45 @@ paths:
   /v1/agent-branches/{branchId}/audit:
     get:
       tags: [read]
-      summary: 子智能体分支审计基础视图（可还原全过程）
+      summary: 子智能体分支审计视图（可还原全过程 · 脱敏 · 事件分页）
       description: |
-        审计基础视图：分支冻结的 base / route 快照 / context manifest 摘要、
-        每条 run 的 attempt 历史、effect 对账状态、事件流、handoff 与验收 verdict、
-        合回记录、挂在该分支 run 上的预算 usage。
+        0.3.0 · S2e2：分支审计视图 —— 分支冻结的 base / route 快照 / context manifest
+        摘要 / env fingerprint / file_scope、每条 run 的 attempt 历史、effect 对账状态、
+        事件流、handoff 元数据、验收 verdict、合回记录、discard 记录、挂在该分支 run
+        上的预算 usage。
 
         - 全部沿用分支的 owner 隔离；不可见 ⇒ 404 `agent_branch_not_found`。
         - checkpoint 的 `state` 正文**不下发**（只给 `state_digest` / `state_ref`）：
           大状态走 artifact 链接，审计不复制大段原文。
-        - 旧库缺表 / 缺列 ⇒ 对应数组为空，不 500。
+        - **脱敏**：密钥 / 凭据类键、endpoint / URL、完整对话与正文类字段一律
+          `[redacted]`；过长字符串截断；handoff 只给元数据与 `manifest_digest`，
+          不展开 manifest 正文 / env / commands 原样。
+        - 事件流（`events`）按 `(created_at_ms, event_id)` 升序 keyset 分页：
+          `limit` 1..200（默认 100）、`cursor` 为不透明签名游标（作用域绑定分支）；
+          下一页游标在 `events_next_cursor`（null = 没有更多）。`runs[].events` 仍给
+          每条 run 的完整事件流（返回结构兼容 S0）。
+        - 旧库缺表 / 缺列 ⇒ 对应数组为空 / 字段默认值，不 500。
       parameters:
         - $ref: "#/components/parameters/BranchId"
+        - name: limit
+          in: query
+          description: 事件流页大小（1..200，默认 100；超限收敛）
+          schema: {type: integer, minimum: 1, maximum: 200, default: 100}
+        - name: cursor
+          in: query
+          description: 事件流 keyset 游标（来自上一次响应的 `events_next_cursor`）
+          schema: {type: string}
       responses:
         "200":
           description: ok
           content:
             application/json:
               schema: {$ref: "#/components/schemas/AgentBranchAudit"}
+        "400":
+          description: 参数 / 游标非法（invalid_argument / invalid_cursor）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
         "404":
           description: 分支不存在或不可见（agent_branch_not_found）
           content:
@@ -4189,6 +4210,77 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/agent-branches/{branchId}/discard:
+    post:
+      tags: [run]
+      summary: 放弃分支（清理 worktree / integration 残留 · 级联取消活动 run · 留审计）
+      description: |
+        0.3.0 · S2e2：放弃一个未合并的分支。**不删除** branch / run / handoff /
+        acceptance / merge 记录与 git 分支 ref（保留证据）；只移除分支 worktree、
+        清理残留 integration worktree，并把分支置终态 `state=discarded`
+        （`merged_head_commit`、验收绑定字段不变）。
+
+        权限与前置：
+        - 分支不存在 / 不可见 ⇒ 404 `agent_branch_not_found`（owner 隔离，不泄露存在性）；
+        - 已 `merged` 分支不可再 discard ⇒ 409 `branch_already_merged`（合并是成功终态；
+          回归应新建分支）；
+        - `actor_run_id` 给出时：run 不可见 / 不存在 ⇒ 404 `agent_run_not_found`；
+          **producer run 不能自行放弃已验收（accepted / 已固化验收绑定）的分支** ⇒ 403
+          `discard_not_allowed`；允许分支 owner（人类，缺省）、父 run（`created_by_run_id`
+          或 producer 的 `parent_run_id`）、被验收任务 `grant_json` 授予 discard/merge
+          权限的控制器 run（`role=merger|controller`，或 agent 验收任务的 assignee）；
+        - 已 `discarded` 分支重复调用 ⇒ 200 幂等返回同一 discard record
+          （`deduplicated=true`），不再清理。
+
+        清理顺序（任一步失败都明确报错，不留半成品）：
+        1. env recipe 的 `cleanup` 步骤（若声明；失败/超时只记录在 `env_cleanup`，
+           **不阻断**放弃）；
+        2. 残留 integration worktree（`<workspace>/agent-branches/.integration/merge-<branchId>-*`）；
+        3. `git worktree remove --force <workspace_ref>`（严格：删除失败 ⇒ 409
+           `worktree_cleanup_failed`，分支状态不变、run 不取消、不假装成功）；
+        4. 分支 `state=discarded`（CAS on version，并发冲突 ⇒ 409 `version_conflict`），
+           分支上非终态 run 级联取消（写入 `cancelled_run_ids`；已终态 run 进
+           `unchanged_run_ids`），写 `agent_events`（`branch.discarded`，挂 branch
+           run；无 run 的老分支跳过）+ 命令层 `domain_events` 审计
+           （`agent_branch.discarded`，含完整 discard record）。
+
+        不改目标分支 ref（discard 不产生提交、不动合并目标）。非工程 run（`branch_id`
+        为 null）没有分支，不走本接口。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AgentBranchDiscardRequest"}
+      responses:
+        "200":
+          description: 已放弃 / 幂等重放（deduplicated=true）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchDiscardResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 无放弃权限（discard_not_allowed：producer 放弃已验收分支 / 非父 run 非授权控制器）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 分支 / run 不存在或不可见（agent_branch_not_found / agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 已合并 / 清理失败 / 版本冲突（branch_already_merged / worktree_cleanup_failed / version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/agent-branches/{branchId}/pause:
     post:
       tags: [run]
@@ -4639,6 +4731,10 @@ components:
             - merge_conflict
             - merge_failed
             - revalidation_required
+            # 0.3.0 · S2e2 · 分支放弃
+            - branch_already_merged
+            - discard_not_allowed
+            - worktree_cleanup_failed
             - operation_not_found
             - author_mismatch
             - unbound_git_identity
@@ -6692,6 +6788,107 @@ components:
         request_id: {type: string}
         created_at_ms: {type: integer}
 
+    # ── 0.3.0 · S2e2 · 分支放弃（discard + 清理 + 审计记录）─────────────
+
+    AgentBranchDiscardRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          description: 放弃原因（审计记录；最长 1000 字符）
+        request_id:
+          type: string
+          description: 幂等键：重复 request_id / 已 discarded 分支返回同一 discard record（最长 200 字符）
+        actor_run_id:
+          type: string
+          description: 发起放弃的 run（producer run 不能放弃已验收分支 ⇒ 403 discard_not_allowed；允许父 run / 被授予 discard|merge 权限的 merger|controller run；缺省视为人类 owner 动作）
+
+    AgentBranchDiscardWorktree:
+      type: object
+      required: [status, removed, workspace_ref]
+      properties:
+        status: {type: string, enum: [removed, already_absent, no_worktree]}
+        removed: {type: boolean}
+        workspace_ref: {type: string}
+
+    AgentBranchDiscardEnvCleanup:
+      type: object
+      description: env recipe cleanup 步骤结果（失败只记录，不阻断放弃；只给步骤状态与摘要，不含输出正文）
+      properties:
+        status: {type: string, enum: [ok, failed, skipped, unavailable]}
+        recipe_ref: {type: string}
+        error: {type: string}
+        summary: {type: string}
+        steps:
+          type: array
+          items:
+            type: object
+            properties:
+              step: {type: string}
+              status: {type: string}
+              exit_code: {type: [integer, "null"]}
+              timed_out: {type: boolean}
+              duration_ms: {type: integer}
+              output_bytes: {type: integer}
+              output_truncated: {type: boolean}
+
+    AgentBranchDiscardIntegrationCleanup:
+      type: object
+      description: 残留 integration worktree 清理摘要（merge-<branchId>-*）
+      properties:
+        status: {type: string, enum: [clean]}
+        root: {type: string}
+        removed:
+          type: array
+          items: {type: string}
+
+    AgentBranchDiscardRecord:
+      type: object
+      description: 一次分支放弃的完整审计记录（discard 幂等重放 / 审计视图原样返回）。
+      required: [branch_id, reason, actor_uid, actor_run_id, request_id, event_id, discarded_at_ms, worktree, env_cleanup, integration_cleanup, cancelled_run_ids, unchanged_run_ids]
+      properties:
+        branch_id: {type: string}
+        reason: {type: string}
+        actor_uid: {type: string}
+        actor_run_id: {type: string}
+        request_id: {type: string}
+        event_id: {type: string}
+        discarded_at_ms: {type: integer}
+        merged_head_commit: {type: string}
+        worktree: {$ref: "#/components/schemas/AgentBranchDiscardWorktree"}
+        env_cleanup: {$ref: "#/components/schemas/AgentBranchDiscardEnvCleanup"}
+        integration_cleanup: {$ref: "#/components/schemas/AgentBranchDiscardIntegrationCleanup"}
+        cancelled_run_ids:
+          type: array
+          items: {type: string}
+        unchanged_run_ids:
+          type: array
+          items: {type: string}
+
+    AgentBranchDiscardResult:
+      type: object
+      required: [branch_id, branch_state, discarded, deduplicated, discard, event_id, worktree, env_cleanup, integration_cleanup, cancelled_run_ids, unchanged_run_ids]
+      properties:
+        branch_id: {type: string}
+        branch: {$ref: "#/components/schemas/AgentBranch"}
+        branch_state: {type: string}
+        discarded: {type: boolean}
+        deduplicated: {type: boolean}
+        discard: {$ref: "#/components/schemas/AgentBranchDiscardRecord"}
+        event_id: {type: string}
+        reason: {type: string}
+        worktree: {$ref: "#/components/schemas/AgentBranchDiscardWorktree"}
+        worktree_status: {type: string}
+        worktree_removed: {type: boolean}
+        env_cleanup: {$ref: "#/components/schemas/AgentBranchDiscardEnvCleanup"}
+        integration_cleanup: {$ref: "#/components/schemas/AgentBranchDiscardIntegrationCleanup"}
+        cancelled_run_ids:
+          type: array
+          items: {type: string}
+        unchanged_run_ids:
+          type: array
+          items: {type: string}
+
     AgentBranchRunAudit:
       allOf:
         - $ref: "#/components/schemas/AgentRun"
@@ -6728,19 +6925,56 @@ components:
 
     AgentBranchAudit:
       type: object
-      description: 分支审计基础视图（可还原全过程；脱敏、不含 checkpoint 正文）。
+      description: 分支审计视图（可还原全过程；0.3.0 S2e2 脱敏 + 事件分页）。
       required: [branch, runs, merges, acceptances, budget_usage]
       properties:
         branch: {$ref: "#/components/schemas/AgentBranch"}
         runs:
           type: array
           items: {$ref: "#/components/schemas/AgentBranchRunAudit"}
+        attempts:
+          type: array
+          description: 分支上全部 run 的 attempt 历史平铺（含 role / route_id / llm_provider / llm_model 实际模型）
+          items: {$ref: "#/components/schemas/AgentAttempt"}
+        events:
+          type: array
+          description: 分支上全部 run 的事件流（按 (created_at_ms, event_id) 升序；脱敏；keyset 分页）
+          items: {$ref: "#/components/schemas/AgentEvent"}
+        events_next_cursor:
+          type: [string, "null"]
+          description: 事件流下一页游标（null = 没有更多）
+        handoffs:
+          type: array
+          description: 分支上 handoff 元数据（manifest_digest 与协商字段；不展开 manifest 正文）
+          items: {$ref: "#/components/schemas/AgentHandoff"}
         merges:
           type: array
           items: {$ref: "#/components/schemas/AgentBranchMerge"}
         acceptances:
           type: array
           items: {$ref: "#/components/schemas/AgentAcceptance"}
+        discard:
+          description: 最近一次 discard 的完整 record（未放弃 / 旧库 ⇒ null）
+          oneOf:
+            - $ref: "#/components/schemas/AgentBranchDiscardRecord"
+            - type: "null"
+        env_fingerprint:
+          type: object
+          description: 分支冻结的环境指纹（runtimes / lockfiles / env_present 存在性 / digest）
+        file_scope:
+          type: array
+          description: 分支冻结的写入范围（归一化相对路径）
+          items: {type: string}
+        context_manifests:
+          type: array
+          description: 逐 run 的 context manifest 摘要（mode + manifest + digest）
+          items:
+            type: object
+            properties:
+              run_id: {type: string}
+              context_mode: {type: string}
+              manifest: {type: object}
+              digest: {type: string}
         budget_usage:
           type: array
           description: 挂在分支上的每条 run 的预算与已用（原样来自 run 行）
@@ -6750,6 +6984,9 @@ components:
               run_id: {type: string}
               budget: {type: object}
               used: {type: object}
+        limit:
+          type: integer
+          description: 本次事件流页大小（1..200）
 
     # ── 0.3.0 · S2c1 · 观测与干预面 ──────────────────────────────────
 

@@ -397,14 +397,18 @@ def _setup_engine_globals(*, req, callback=None, allowed_users=None, executor=No
         else {}
     )
     fake_executor = executor or _FakeExecutor()
+    fake_adapter = _FakeApprovalAdapter(callback)
     _handle_approval_engine_callback.__globals__.update(
         {
-            "feishu_approval_adapter": _FakeApprovalAdapter(callback),
+            "feishu_approval_adapter": fake_adapter,
             "approval_engine": _FakeApprovalEngine(req),
             "_CARD_EXECUTOR": fake_executor,
             "_run_resolve_background": lambda cb: None,
         }
     )
+    # on_card_action 是 AST 独立提取的函数（自有 globals），同样注入 fake 适配器：
+    # 否则只有先跑过显式注入的用例时它才存在 —— 分片执行会因用例顺序失败。
+    _on_card_action.__globals__["feishu_approval_adapter"] = fake_adapter
     return fake_executor
 
 
