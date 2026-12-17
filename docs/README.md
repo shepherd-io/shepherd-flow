@@ -91,6 +91,7 @@
 - [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
 - [design/agent-hooks.md](design/agent-hooks.md) — 内核工具钩子（v1）：管理员注册表 + Profile 只选 id/matcher、`pre_tool_call` 守卫与 `post_tool_call` 审计、fail_closed/fail_open、进程组超时清理与只记摘要的审计表
+- [design/agent-branches.md](design/agent-branches.md) — 子智能体分支与可恢复运行（0.3.0 · S0 已落地）：七张新表（分支 / 运行 / 尝试 / 检查点 / 副作用 / 事件 / 合并）、`delivery_manifests` 与 `acceptance_tasks` 两表泛化（整表重建）、DDL 双写与 `ensure_schema()` 老库自愈、repository 层的 CAS 与 append-only 约束、`GET /v1/agent-branches*` 只读视图的 owner 隔离与降序 keyset 游标
 
 ## 文档 ↔ 代码映射
 
@@ -116,6 +117,7 @@
 | [design/version-and-sprint.md](design/version-and-sprint.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/custom-fields.md](design/custom-fields.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/hooks.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/audit.py`、`src/shepherd/paths.py` |
+| [design/agent-branches.md](design/agent-branches.md) | `src/shepherd/flow/agent_branch_store.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/044_agent_branches.sql`、`src/shepherd/api/reads.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py`、`docs/contracts/api-v1.yaml` |
 | [design/access-and-membership.md](design/access-and-membership.md) | `src/shepherd/flow/authz.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/identity_lookup.py` |
 | [design/agent-enrollment.md](design/agent-enrollment.md) | `src/shepherd/agent_enrollment.py`、`src/shepherd/identity_store.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py` |
 | [design/email-invitations.md](design/email-invitations.md) | `src/shepherd/identity_invitations.py`、`src/shepherd/identity_store.py`、`src/shepherd/uid_res.py`、`src/shepherd/cli.py`、`src/shepherd/plugins/platforms/web/embed.py` |

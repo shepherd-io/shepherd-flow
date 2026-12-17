@@ -23,6 +23,7 @@ from typing import Any, Iterable
 from shepherd.api import db as db_access
 from shepherd.api import errors
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import agent_branch_store as branch_store
 from shepherd.flow import authz
 from shepherd.flow import events as event_store
 from shepherd.flow import grant_policy
@@ -1136,12 +1137,162 @@ def operation_result(
     return {"status_code": int(outcome.status_code or 0), "response": body}
 
 
+# ── /v1/agent-branches（044 · 0.3.0 S0 只读基础视图） ────────────────────
+#
+# owner 隔离：可见 ⇔ 分支创建者本人，或该分支上某条 run 的 owner
+# （SQL 片段与 repository 共用 ``branch_store.branch_visibility_clause``）。
+# 不可见与不存在同一条路径：静默走 ``_agent_branch_row`` 的 WHERE（不 404 探测）。
+# 旧库（044 之前）没建表 ⇒ 列表 200 + 空、详情 404，不 500。
+
+
+def _agent_branch_row(
+    conn: sqlite3.Connection, branch_id: str, uid: str
+) -> sqlite3.Row | None:
+    """按「可见性 + id」取行；不可见 ⇒ ``None``（调用方回 404）。"""
+    if not guard.has_table(conn, "agent_branches"):
+        return None
+    visibility, _ = branch_store.branch_visibility_clause("b")
+    return conn.execute(
+        f"SELECT b.* FROM agent_branches b WHERE b.branch_id = ? AND {visibility} LIMIT 1",
+        (str(branch_id or ""), str(uid or ""), str(uid or ""), str(uid or "")),
+    ).fetchone()
+
+
+def _branch_runs(conn: sqlite3.Connection, branch_id: str) -> list[dict[str, Any]]:
+    """该分支的 run（升序：首条是建支那条 run）。缺表 ⇒ 空。"""
+    if not guard.has_table(conn, "agent_runs"):
+        return []
+    rows = conn.execute(
+        "SELECT * FROM agent_runs WHERE branch_id = ? ORDER BY created_at_ms, run_id",
+        (str(branch_id),),
+    ).fetchall()
+    return [branch_store.run_to_dict(row) for row in rows]
+
+
+def list_agent_branches(
+    conn: sqlite3.Connection,
+    uid: str,
+    *,
+    state: str | None = None,
+    project_id: str | None = None,
+    cursor: str | None = None,
+    limit: Any = pagination.LIMIT_DEFAULT,
+    secret: str | bytes | None = None,
+) -> dict[str, Any]:
+    """当前主体可见的分支（新 → 旧，排序键 ``(created_at_ms, branch_id)``）。"""
+    if not guard.has_table(conn, "agent_branches"):
+        return {"items": [], "next_cursor": None}
+    state_filter = (state or "").strip()
+    project_filter = (project_id or "").strip()
+    scope = f"agent-branches:{uid}:{state_filter}:{project_filter}"
+    keys = decode_keyset(cursor, scope=scope, secret=secret)
+    page_size = pagination.clamp_limit(limit)
+    visibility, _ = branch_store.branch_visibility_clause("b")
+    params: list[Any] = [str(uid), str(uid), str(uid)]
+    extra = ""
+    if state_filter:
+        extra += " AND b.state = ?"
+        params.append(state_filter)
+    if project_filter:
+        extra += " AND b.project_id = ?"
+        params.append(project_filter)
+    # 降序 keyset：无游标 ⇒ 不加比较条件（不能用 0 当哨兵，那会滤掉全部正时间戳）
+    if keys:
+        extra += (
+            " AND (b.created_at_ms < ? OR (b.created_at_ms = ? AND b.branch_id < ?))"
+        )
+        params.extend([_int(keys[0]), _int(keys[0]), str(keys[1])])
+    params.append(page_size + 1)
+    rows = conn.execute(
+        f"SELECT b.* FROM agent_branches b WHERE {visibility}{extra}"
+        " ORDER BY b.created_at_ms DESC, b.branch_id DESC LIMIT ?",
+        tuple(params),
+    ).fetchall()
+    return _paginate(
+        rows,
+        limit=page_size,
+        item_fn=branch_store.branch_to_dict,
+        key_fn=lambda row: (row["created_at_ms"], row["branch_id"]),
+        scope=scope,
+        secret=secret,
+    )
+
+
+def get_agent_branch(
+    conn: sqlite3.Connection, branch_id: str, uid: str
+) -> dict[str, Any] | None:
+    """分支详情：分支 + 该分支的 runs + ``current_run``（悬空引用 ⇒ None）。"""
+    row = _agent_branch_row(conn, branch_id, uid)
+    if row is None:
+        return None
+    branch = branch_store.branch_to_dict(row)
+    runs = _branch_runs(conn, branch["branch_id"])
+    current = next(
+        (item for item in runs if item["run_id"] == branch["current_run_id"]), None
+    )
+    return {"branch": branch, "runs": runs, "current_run": current}
+
+
+def get_agent_branch_audit(
+    conn: sqlite3.Connection, branch_id: str, uid: str
+) -> dict[str, Any] | None:
+    """分支审计基础视图（可还原全过程）。
+
+    - 每条 run 带 attempt 历史 / checkpoint（**去掉 state 正文**，只留 digest 与
+      state_ref）/ effect 对账状态 / 事件流 / 交接 manifest；
+    - 合回记录、验收任务、逐 run 预算 usage；
+    - 旧库缺表缺列 ⇒ 对应数组为空，不 500。
+    """
+    detail = get_agent_branch(conn, branch_id, uid)
+    if detail is None:
+        return None
+    branch = detail["branch"]
+    audit_runs: list[dict[str, Any]] = []
+    delivery_ids: set[str] = set()
+    for run in detail["runs"]:
+        run_id = str(run["run_id"])
+        handoffs = branch_store.list_handoffs(conn, agent_run_id=run_id)
+        delivery_ids.update(str(item["delivery_id"]) for item in handoffs)
+        checkpoints = [
+            {key: value for key, value in item.items() if key != "state"}
+            for item in branch_store.list_checkpoints(conn, run_id)
+        ]
+        audit_runs.append(
+            {
+                **run,
+                "attempts": branch_store.list_attempts(conn, run_id),
+                "checkpoints": checkpoints,
+                "effects": branch_store.list_effects(conn, run_id),
+                "events": branch_store.list_events(conn, run_id),
+                "handoffs": handoffs,
+            }
+        )
+    branch_handoffs = branch_store.list_handoffs(conn, branch_id=branch["branch_id"])
+    delivery_ids.update(str(item["delivery_id"]) for item in branch_handoffs)
+    acceptances = branch_store.list_acceptances(
+        conn, branch_id=branch["branch_id"], delivery_ids=sorted(delivery_ids)
+    )
+    return {
+        "branch": branch,
+        "runs": audit_runs,
+        "merges": branch_store.list_merges(conn, branch["branch_id"]),
+        "acceptances": acceptances,
+        "budget_usage": [
+            {"run_id": item["run_id"], "budget": item["budget"], "used": item["used"]}
+            for item in audit_runs
+        ],
+    }
+
+
 __all__ = [
     "ACTION_PROJECT_READ",
     "ACTION_STORY_READ",
     "ACTION_ISSUE_READ",
     "authorized_project_ids",
     "decode_keyset",
+    "get_agent_branch",
+    "get_agent_branch_audit",
+    "list_agent_branches",
     "get_issue",
     "get_story_flow",
     "list_projects",

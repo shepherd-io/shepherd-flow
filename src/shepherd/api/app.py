@@ -34,6 +34,7 @@ from shepherd.api import audit as audit_sink
 from shepherd.api import auth, db as db_access, errors, reads, status_semantics
 from shepherd.approval import project_actions as approval_actions
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import agent_branch_store as branch_store
 from shepherd.flow import commands as flow_commands
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import pagination
@@ -180,6 +181,11 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # #28 P2b · owner 反查：某个人名下的绑定清单。可见性只有一个人 —— 路径 uid
     # 必须与凭据 uid 逐字相等；读别人的名册不做（那不是「可见性问题」，是越权）。
     RouteSpec("GET", "/v1/owners/{ownerUid}/agents", "owner_agents"),
+    # 044 · 0.3.0 S0：子智能体分支只读基础视图（owner 隔离，见 reads.list_agent_branches）。
+    # `/audit` 排在 `{branchId}` 之前（多段路径先匹配），避免被当成 branchId。
+    RouteSpec("GET", "/v1/agent-branches", "agent_branch_list"),
+    RouteSpec("GET", "/v1/agent-branches/{branchId}/audit", "agent_branch_audit"),
+    RouteSpec("GET", "/v1/agent-branches/{branchId}", "agent_branch_detail"),
     # #110b · owner-tier 项目动作审批请求（项目作用域）：owner 可见全部，
     # 其他项目成员只可见自己发起的；详情 owner 或 requester 可见。
     RouteSpec(
@@ -574,6 +580,15 @@ class ApiApp:
                 # （人类主体本来就不在归属级里）。
                 who = self._authenticate(conn, headers)
                 return self._owner_agents_view(who, params.get("ownerUid", ""), query)
+            if spec.handler in (
+                "agent_branch_list",
+                "agent_branch_detail",
+                "agent_branch_audit",
+            ):
+                who = self._authenticate(conn, headers)
+                return self._agent_branch_route(
+                    conn, who, spec.handler, params, query
+                )
             if spec.handler in ("project_approval_requests", "project_approval_request_detail"):
                 who = self._authenticate(conn, headers)
                 return self._approval_requests_view(
@@ -1185,6 +1200,46 @@ class ApiApp:
         payload = reads.list_projects(
             conn, who.uid, cursor=cursor, limit=limit, secret=self.config.cursor_secret
         )
+        return _json(200, payload)
+
+    def _agent_branch_route(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        route: str,
+        params: Mapping[str, str],
+        query: dict[str, list[str]],
+    ) -> Response:
+        """``GET /v1/agent-branches*`` —— 044 · 0.3.0 S0 只读基础视图（owner 隔离）。
+
+        列表：``state`` / ``project_id`` 过滤 + keyset 游标（新 → 旧）；详情与审计
+        不接受任何查询参数。不可见与不存在同码 404 ``agent_branch_not_found``。
+        """
+        if route == "agent_branch_list":
+            _reject_unknown(query, ("state", "project_id", "cursor", "limit"))
+            state = _single(query, "state").strip()
+            if state and state not in branch_store.BRANCH_STATES:
+                raise errors.invalid_argument("invalid_state", param="state")
+            payload = reads.list_agent_branches(
+                conn,
+                who.uid,
+                state=state,
+                project_id=_single(query, "project_id"),
+                cursor=_single(query, "cursor"),
+                limit=_single(query, "limit") or pagination.LIMIT_DEFAULT,
+                secret=self.config.cursor_secret,
+            )
+            return _json(200, payload)
+        _reject_unknown(query, ())
+        branch_id = params.get("branchId", "")
+        if route == "agent_branch_detail":
+            payload = reads.get_agent_branch(conn, branch_id, who.uid)
+        else:
+            payload = reads.get_agent_branch_audit(conn, branch_id, who.uid)
+        if payload is None:
+            raise errors.ApiError(
+                code=errors.CODE_AGENT_BRANCH_NOT_FOUND, http_status=404
+            )
         return _json(200, payload)
 
     def _story_route(
