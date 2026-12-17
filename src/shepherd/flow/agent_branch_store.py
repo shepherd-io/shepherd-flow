@@ -1178,6 +1178,22 @@ def list_checkpoints(conn: sqlite3.Connection, run_id: str) -> list[dict[str, An
     return [checkpoint_to_dict(row) for row in rows]
 
 
+def get_checkpoint_by_idempotency_key(
+    conn: sqlite3.Connection, run_id: str, idempotency_key: str
+) -> dict[str, Any] | None:
+    """按 ``(run_id, idempotency_key)`` 取已落盘的 checkpoint（重放幂等的唯一判据）。"""
+    if not guard.has_table(conn, "agent_checkpoints"):
+        return None
+    key = str(idempotency_key or "")
+    if not key:
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_checkpoints WHERE run_id = ? AND idempotency_key = ?",
+        (str(run_id), key),
+    ).fetchone()
+    return checkpoint_to_dict(row) if row is not None else None
+
+
 def mark_checkpoint_verified(
     conn: sqlite3.Connection,
     checkpoint_id: str,
@@ -1200,6 +1216,31 @@ def mark_checkpoint_verified(
         "UPDATE agent_checkpoints SET status = 'verified', verified_at_ms = ?,"
         " verified_by_uid = ? WHERE checkpoint_id = ? AND status = 'prepared'",
         (stamp, verified_by_uid, str(checkpoint_id)),
+    )
+    _commit(conn, commit)
+    return get_checkpoint(conn, checkpoint_id)  # type: ignore[return-value]
+
+
+def mark_checkpoint_invalid(
+    conn: sqlite3.Connection,
+    checkpoint_id: str,
+    *,
+    now_ms: int | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """``prepared → invalid``（仅供审计；已 verified 的 checkpoint 不可再改）。"""
+    _require_table(conn, "agent_checkpoints")
+    row = conn.execute(
+        "SELECT * FROM agent_checkpoints WHERE checkpoint_id = ?", (str(checkpoint_id),)
+    ).fetchone()
+    if row is None:
+        raise NotFound(f"checkpoint_not_found:{checkpoint_id}")
+    if str(row["status"] or "") in ("verified", "invalid"):
+        return checkpoint_to_dict(row)
+    conn.execute(
+        "UPDATE agent_checkpoints SET status = 'invalid'"
+        " WHERE checkpoint_id = ? AND status = 'prepared'",
+        (str(checkpoint_id),),
     )
     _commit(conn, commit)
     return get_checkpoint(conn, checkpoint_id)  # type: ignore[return-value]
@@ -1324,6 +1365,19 @@ def list_effects(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
         (str(run_id),),
     ).fetchall()
     return [effect_to_dict(row) for row in rows]
+
+
+def get_effect(
+    conn: sqlite3.Connection, run_id: str, effect_key: str
+) -> dict[str, Any] | None:
+    """按 ``(run_id, effect_key)`` 取单条 effect；缺表 / 不存在 ⇒ ``None``。"""
+    if not guard.has_table(conn, "agent_effects"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_effects WHERE run_id = ? AND effect_key = ?",
+        (str(run_id), str(effect_key or "")),
+    ).fetchone()
+    return effect_to_dict(row) if row is not None else None
 
 
 def has_unknown_effect(conn: sqlite3.Connection, run_id: str) -> bool:
@@ -1684,6 +1738,8 @@ __all__ = [
     "get_active_attempt",
     "get_branch",
     "get_checkpoint",
+    "get_checkpoint_by_idempotency_key",
+    "get_effect",
     "get_handoff",
     "get_run",
     "handoff_to_dict",
@@ -1697,6 +1753,7 @@ __all__ = [
     "list_handoffs",
     "list_merges",
     "list_runs",
+    "mark_checkpoint_invalid",
     "mark_checkpoint_verified",
     "merge_to_dict",
     "new_attempt_id",

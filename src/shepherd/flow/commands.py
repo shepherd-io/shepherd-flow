@@ -194,6 +194,15 @@ _IDEM_PATH = {
     "heartbeat_agent_run": "flow.commands.heartbeat_agent_run",
     "finish_agent_run": "flow.commands.finish_agent_run",
     "cancel_agent_run": "flow.commands.cancel_agent_run",
+    # 0.3.0 · S1b · checkpoint / effect / reconcile / pause / resume
+    "create_agent_checkpoint": "flow.commands.create_agent_checkpoint",
+    "verify_agent_checkpoint": "flow.commands.verify_agent_checkpoint",
+    "invalidate_agent_checkpoint": "flow.commands.invalidate_agent_checkpoint",
+    "record_agent_effect": "flow.commands.record_agent_effect",
+    "resolve_agent_effect": "flow.commands.resolve_agent_effect",
+    "reconcile_agent_effect": "flow.commands.reconcile_agent_effect",
+    "pause_agent_run": "flow.commands.pause_agent_run",
+    "resume_agent_run": "flow.commands.resume_agent_run",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -266,6 +275,42 @@ _REQUIRED_TABLES = {
     "heartbeat_agent_run": ("agent_runs", "agent_attempts", "domain_events"),
     "finish_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
     "cancel_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
+    # 0.3.0 · S1b · checkpoint / effect / reconcile / pause / resume
+    "create_agent_checkpoint": (
+        "agent_runs",
+        "agent_checkpoints",
+        "agent_events",
+        "domain_events",
+    ),
+    "verify_agent_checkpoint": (
+        "agent_runs",
+        "agent_checkpoints",
+        "agent_events",
+        "domain_events",
+    ),
+    "invalidate_agent_checkpoint": (
+        "agent_runs",
+        "agent_checkpoints",
+        "agent_events",
+        "domain_events",
+    ),
+    "record_agent_effect": ("agent_runs", "agent_effects", "agent_events", "domain_events"),
+    "resolve_agent_effect": ("agent_runs", "agent_effects", "agent_events", "domain_events"),
+    "reconcile_agent_effect": (
+        "agent_runs",
+        "agent_effects",
+        "agent_events",
+        "domain_events",
+    ),
+    "pause_agent_run": ("agent_runs", "agent_events", "domain_events"),
+    "resume_agent_run": (
+        "agent_runs",
+        "agent_attempts",
+        "agent_checkpoints",
+        "agent_effects",
+        "agent_events",
+        "domain_events",
+    ),
 }
 
 #: 交付物至少要有一种可复核的内容哈希（设计 §8.1）
@@ -374,6 +419,13 @@ _HTTP_STATUS: dict[str, int] = {
     agent_run_lifecycle.CODE_RUN_NOT_FOUND: 404,
     agent_run_lifecycle.CODE_STALE_ATTEMPT: 409,
     agent_run_lifecycle.CODE_PROVIDER_UNSUPPORTED: 400,
+    agent_run_lifecycle.CODE_CHECKPOINT_NOT_FOUND: 404,
+    agent_run_lifecycle.CODE_CHECKPOINT_NOT_VERIFIED: 409,
+    agent_run_lifecycle.CODE_NO_VERIFIED_CHECKPOINT: 409,
+    agent_run_lifecycle.CODE_EFFECT_NOT_FOUND: 404,
+    agent_run_lifecycle.CODE_EFFECT_ALREADY_CONFIRMED: 409,
+    agent_run_lifecycle.CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE: 409,
+    agent_run_lifecycle.CODE_UNKNOWN_EFFECT: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -8078,6 +8130,651 @@ def cancel_agent_run(
                     "cancelled_run_ids": list(outcome["cancelled_run_ids"]),
                     "unchanged_run_ids": list(outcome["unchanged_run_ids"]),
                 },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑨ 0.3.0 · S1b · checkpoint / effect / reconcile / pause / resume
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def create_agent_checkpoint(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    kind: str = "step",
+    step_key: str = "",
+    state: dict[str, Any] | None = None,
+    state_ref: str = "",
+    state_digest: str = "",
+    definition_digest: str = "",
+    checkpoint_idempotency_key: str = "",
+    attempt_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """落 checkpoint（``POST /v1/agent-runs/{runId}/checkpoints``）。"""
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    now = _now(now_ms)
+    body = {
+        "run_id": run_s,
+        "kind": str(kind or "step"),
+        "step_key": str(step_key or ""),
+        "state": dict(state or {}),
+        "state_ref": str(state_ref or ""),
+        "state_digest": str(state_digest or ""),
+        "definition_digest": str(definition_digest or ""),
+        "checkpoint_idempotency_key": str(checkpoint_idempotency_key or ""),
+        "attempt_id": str(attempt_id or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "create_agent_checkpoint")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "create_agent_checkpoint", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.create_checkpoint(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    kind=body["kind"],
+                    step_key=body["step_key"],
+                    state=body["state"],
+                    state_ref=body["state_ref"],
+                    state_digest=body["state_digest"],
+                    definition_digest=body["definition_digest"],
+                    idempotency_key=body["checkpoint_idempotency_key"],
+                    attempt_id=body["attempt_id"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            checkpoint = dict(outcome["checkpoint"])
+            run = dict(outcome["run"])
+            created = bool(outcome["created"])
+            if created:
+                _emit(
+                    conn,
+                    "agent_checkpoint.created",
+                    "agent_run",
+                    run_s,
+                    subject=subject,
+                    project_id=str(run.get("project_id") or ""),
+                    payload={
+                        "checkpoint_id": checkpoint["checkpoint_id"],
+                        "seq": checkpoint["seq"],
+                        "kind": checkpoint["kind"],
+                        "paused": bool(outcome["paused"]),
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                201 if created else 200,
+                {
+                    "checkpoint": checkpoint,
+                    "run": run,
+                    "created": created,
+                    "paused": bool(outcome["paused"]),
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def verify_agent_checkpoint(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    checkpoint_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """校验 checkpoint（``POST .../checkpoints/{checkpointId}/verify``）。"""
+    run_s = str(run_id or "").strip()
+    cp_s = str(checkpoint_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    if not cp_s:
+        return _fail(CODE_INVALID_ARGUMENT, "checkpoint_id_required")
+    now = _now(now_ms)
+    body = {"run_id": run_s, "checkpoint_id": cp_s}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "verify_agent_checkpoint")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "verify_agent_checkpoint", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.verify_checkpoint(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    checkpoint_id=cp_s,
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            checkpoint = dict(outcome["checkpoint"])
+            run = dict(outcome["run"])
+            verified = bool(outcome["verified"])
+            if verified:
+                _emit(
+                    conn,
+                    "agent_checkpoint.verified",
+                    "agent_run",
+                    run_s,
+                    subject=subject,
+                    project_id=str(run.get("project_id") or ""),
+                    payload={"checkpoint_id": cp_s, "seq": checkpoint["seq"]},
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"checkpoint": checkpoint, "run": run, "verified": verified},
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def invalidate_agent_checkpoint(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    checkpoint_id: str,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """标记 checkpoint 无效（``POST .../checkpoints/{checkpointId}/invalidate``）。"""
+    run_s = str(run_id or "").strip()
+    cp_s = str(checkpoint_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    if not cp_s:
+        return _fail(CODE_INVALID_ARGUMENT, "checkpoint_id_required")
+    now = _now(now_ms)
+    body = {"run_id": run_s, "checkpoint_id": cp_s, "reason": str(reason or "")}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "invalidate_agent_checkpoint")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "invalidate_agent_checkpoint", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.invalidate_checkpoint(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    checkpoint_id=cp_s,
+                    reason=body["reason"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            checkpoint = dict(outcome["checkpoint"])
+            run = dict(outcome["run"])
+            _emit(
+                conn,
+                "agent_checkpoint.invalidated",
+                "agent_run",
+                run_s,
+                subject=subject,
+                project_id=str(run.get("project_id") or ""),
+                payload={"checkpoint_id": cp_s, "reason": body["reason"]},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True, "", 200, {"checkpoint": checkpoint, "run": run}
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def record_agent_effect(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    effect_key: str,
+    kind: str = "",
+    target_ref: str = "",
+    checkpoint_id: str = "",
+    step_key: str = "",
+    effect_idempotency_key: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """登记 effect intent（``POST /v1/agent-runs/{runId}/effects``）。"""
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    now = _now(now_ms)
+    body = {
+        "run_id": run_s,
+        "effect_key": str(effect_key or ""),
+        "kind": str(kind or ""),
+        "target_ref": str(target_ref or ""),
+        "checkpoint_id": str(checkpoint_id or ""),
+        "step_key": str(step_key or ""),
+        "effect_idempotency_key": str(effect_idempotency_key or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "record_agent_effect")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "record_agent_effect", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.record_effect_intent(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    effect_key=body["effect_key"],
+                    kind=body["kind"],
+                    target_ref=body["target_ref"],
+                    checkpoint_id=body["checkpoint_id"] or None,
+                    step_key=body["step_key"],
+                    idempotency_key=body["effect_idempotency_key"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            effect = dict(outcome["effect"])
+            created = bool(outcome["created"])
+            if created:
+                _emit(
+                    conn,
+                    "agent_effect.intent",
+                    "agent_run",
+                    run_s,
+                    subject=subject,
+                    payload={
+                        "effect_id": effect["effect_id"],
+                        "effect_key": effect["effect_key"],
+                        "kind": effect.get("kind", ""),
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                201 if created else 200,
+                {
+                    "effect": effect,
+                    "created": created,
+                    "retryable": bool(outcome["retryable"]),
+                    "requires_reconcile": bool(outcome["requires_reconcile"]),
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def resolve_agent_effect(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    effect_key: str,
+    status: str,
+    evidence_ref: str = "",
+    checkpoint_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """落 effect 结果（``POST .../effects/{effectKey}/resolve``）。"""
+    run_s = str(run_id or "").strip()
+    eff_s = str(effect_key or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    if not eff_s:
+        return _fail(CODE_INVALID_ARGUMENT, "effect_key_required")
+    now = _now(now_ms)
+    body = {
+        "run_id": run_s,
+        "effect_key": eff_s,
+        "status": str(status or ""),
+        "evidence_ref": str(evidence_ref or ""),
+        "checkpoint_id": str(checkpoint_id or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "resolve_agent_effect")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "resolve_agent_effect", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.resolve_effect(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    effect_key=eff_s,
+                    status=body["status"],
+                    evidence_ref=body["evidence_ref"],
+                    checkpoint_id=body["checkpoint_id"] or None,
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            effect = dict(outcome["effect"])
+            _emit(
+                conn,
+                "agent_effect.resolved",
+                "agent_run",
+                run_s,
+                subject=subject,
+                payload={
+                    "effect_key": eff_s,
+                    "status": effect["status"],
+                    "previous_status": outcome["previous_status"],
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"effect": effect, "previous_status": outcome["previous_status"]},
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def reconcile_agent_effect(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    effect_key: str,
+    status: str,
+    evidence_ref: str = "",
+    checkpoint_id: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """显式对账 unknown effect（``POST .../effects/{effectKey}/reconcile``）。"""
+    run_s = str(run_id or "").strip()
+    eff_s = str(effect_key or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    if not eff_s:
+        return _fail(CODE_INVALID_ARGUMENT, "effect_key_required")
+    now = _now(now_ms)
+    body = {
+        "run_id": run_s,
+        "effect_key": eff_s,
+        "status": str(status or ""),
+        "evidence_ref": str(evidence_ref or ""),
+        "checkpoint_id": str(checkpoint_id or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "reconcile_agent_effect")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "reconcile_agent_effect", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.reconcile_effect(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    effect_key=eff_s,
+                    status=body["status"],
+                    evidence_ref=body["evidence_ref"],
+                    checkpoint_id=body["checkpoint_id"] or None,
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            effect = dict(outcome["effect"])
+            _emit(
+                conn,
+                "agent_effect.reconciled",
+                "agent_run",
+                run_s,
+                subject=subject,
+                payload={"effect_key": eff_s, "status": effect["status"]},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True, "", 200, {"effect": effect, "previous_status": "unknown"}
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def pause_agent_run(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """请求暂停 run（``POST /v1/agent-runs/{runId}/pause``；下一个 checkpoint 生效）。"""
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    now = _now(now_ms)
+    body = {"run_id": run_s, "reason": str(reason or "")}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "pause_agent_run")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "pause_agent_run", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.pause_run(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    reason=body["reason"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            run = dict(outcome["run"])
+            newly_paused = bool(outcome["newly_paused"])
+            if newly_paused:
+                _emit(
+                    conn,
+                    "agent_run.pause_requested",
+                    "agent_run",
+                    run_s,
+                    subject=subject,
+                    project_id=str(run.get("project_id") or ""),
+                    payload={"paused_at_ms": run.get("paused_at_ms"), "reason": body["reason"]},
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True, "", 200, {"run": run, "newly_paused": newly_paused}
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def resume_agent_run(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    checkpoint_id: str = "",
+    worker_id: str = "",
+    resume_request_id: str = "",
+    authorization_ref: str = "",
+    provider: str = "native",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """从 verified checkpoint 恢复（``POST /v1/agent-runs/{runId}/resume``）。"""
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    now = _now(now_ms)
+    body = {
+        "run_id": run_s,
+        "checkpoint_id": str(checkpoint_id or ""),
+        "worker_id": str(worker_id or ""),
+        "resume_request_id": str(resume_request_id or ""),
+        "authorization_ref": str(authorization_ref or ""),
+        "provider": str(provider or "native"),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "resume_agent_run")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "resume_agent_run", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.resume_run(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    checkpoint_id=body["checkpoint_id"],
+                    worker_id=body["worker_id"],
+                    resume_request_id=body["resume_request_id"] or request_id,
+                    authorization_ref=body["authorization_ref"],
+                    provider=body["provider"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            run = dict(outcome["run"])
+            attempt = dict(outcome["attempt"])
+            checkpoint = dict(outcome["checkpoint"])
+            _emit(
+                conn,
+                "agent_run.resumed",
+                "agent_run",
+                run_s,
+                subject=subject,
+                project_id=str(run.get("project_id") or ""),
+                payload={
+                    "attempt_id": attempt["attempt_id"],
+                    "attempt_no": attempt["attempt_no"],
+                    "checkpoint_id": checkpoint["checkpoint_id"],
+                    "resume_request_id": body["resume_request_id"] or request_id,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"run": run, "attempt": attempt, "checkpoint": checkpoint},
             )
             _idem_finish(conn, credential, key, result)
             return result
