@@ -186,6 +186,10 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/agent-branches", "agent_branch_list"),
     RouteSpec("GET", "/v1/agent-branches/{branchId}/audit", "agent_branch_audit"),
     RouteSpec("GET", "/v1/agent-branches/{branchId}", "agent_branch_detail"),
+    # 0.3.0 · S1a：agent run 生命周期只读视图（owner 隔离；不可见 ≡ 404
+    # ``agent_run_not_found``，不泄露存在性）。
+    RouteSpec("GET", "/v1/agent-runs", "agent_run_list"),
+    RouteSpec("GET", "/v1/agent-runs/{runId}", "agent_run_detail"),
     # #110b · owner-tier 项目动作审批请求（项目作用域）：owner 可见全部，
     # 其他项目成员只可见自己发起的；详情 owner 或 requester 可见。
     RouteSpec(
@@ -371,6 +375,24 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "delete_project_member",
         body_required=True,
     ),
+    # 0.3.0 · S1a · agent run 生命周期（create / claim / heartbeat / finish / cancel）。
+    # 创建按 body ``request_id`` 幂等；claim / heartbeat / finish 由持有 attempt 的
+    # worker 调用，旧 attempt 一律 409 stale_attempt；cancel 默认级联子树。
+    RouteSpec("POST", "/v1/agent-runs", "agent_run_create", body_required=True),
+    RouteSpec("POST", "/v1/agent-runs/{runId}/claim", "agent_run_claim", body_required=True),
+    RouteSpec(
+        "POST",
+        "/v1/agent-runs/{runId}/heartbeat",
+        "agent_run_heartbeat",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-runs/{runId}/attempts/{attemptId}/finish",
+        "agent_run_finish",
+        body_required=True,
+    ),
+    RouteSpec("POST", "/v1/agent-runs/{runId}/cancel", "agent_run_cancel"),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -589,6 +611,9 @@ class ApiApp:
                 return self._agent_branch_route(
                     conn, who, spec.handler, params, query
                 )
+            if spec.handler in ("agent_run_list", "agent_run_detail"):
+                who = self._authenticate(conn, headers)
+                return self._agent_run_route(conn, who, spec.handler, params, query)
             if spec.handler in ("project_approval_requests", "project_approval_request_detail"):
                 who = self._authenticate(conn, headers)
                 return self._approval_requests_view(
@@ -1241,6 +1266,145 @@ class ApiApp:
                 code=errors.CODE_AGENT_BRANCH_NOT_FOUND, http_status=404
             )
         return _json(200, payload)
+
+    # ── agent run 生命周期（0.3.0 · S1a）─────────────────────────────────
+
+    def _agent_run_route(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        route: str,
+        params: Mapping[str, str],
+        query: dict[str, list[str]],
+    ) -> Response:
+        """``GET /v1/agent-runs*`` —— 0.3.0 S1a 生命周期只读视图（owner 隔离）。
+
+        列表：``status`` / ``project_id`` / ``parent_run_id`` / ``root_run_id`` 过滤 +
+        keyset 游标（新 → 旧）；详情 = run + attempts + events。不可见与不存在同码
+        404 ``agent_run_not_found``（不泄露存在性）。
+        """
+        if route == "agent_run_list":
+            _reject_unknown(
+                query,
+                ("status", "project_id", "parent_run_id", "root_run_id", "cursor", "limit"),
+            )
+            status = _single(query, "status").strip()
+            if status and status not in branch_store.RUN_STATUSES:
+                raise errors.invalid_argument("invalid_state", param="status")
+            payload = reads.list_agent_runs(
+                conn,
+                who.uid,
+                status=status,
+                project_id=_single(query, "project_id"),
+                parent_run_id=_single(query, "parent_run_id"),
+                root_run_id=_single(query, "root_run_id"),
+                cursor=_single(query, "cursor"),
+                limit=_single(query, "limit") or pagination.LIMIT_DEFAULT,
+                secret=self.config.cursor_secret,
+            )
+            return _json(200, payload)
+        _reject_unknown(query, ())
+        payload = reads.get_agent_run(conn, params.get("runId", ""), who.uid)
+        if payload is None:
+            raise errors.ApiError(code=errors.CODE_AGENT_RUN_NOT_FOUND, http_status=404)
+        return _json(200, payload)
+
+    def _agent_run_create(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs`` —— 创建 manual run（``request_id`` 幂等）。"""
+        body = dict(request.body or {})
+        result = flow_commands.create_agent_run(
+            credential,
+            project_id=_optional_text(body, "project_id"),
+            parent_run_id=_optional_text(body, "parent_run_id"),
+            owner_profile=_optional_text(body, "owner_profile"),
+            role=_optional_text(body, "role") or "executor",
+            run_request_id=_optional_text(body, "request_id"),
+            provider=_optional_text(body, "provider") or "native",
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_FIELDS)
+
+    def _agent_run_claim(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/claim`` —— CAS 领取 + 建 active attempt。"""
+        body = dict(request.body or {})
+        result = flow_commands.claim_agent_run(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            worker_id=_require_text(body, "worker_id"),
+            provider=_optional_text(body, "provider") or "native",
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_CLAIM_FIELDS)
+
+    def _agent_run_heartbeat(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/heartbeat`` —— 报活 + 续租（30s 周期 / 90s 租约）。"""
+        body = dict(request.body or {})
+        result = flow_commands.heartbeat_agent_run(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            attempt_id=_require_text(body, "attempt_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_RUN_HEARTBEAT_FIELDS
+        )
+
+    def _agent_run_finish(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/attempts/{attemptId}/finish`` —— worker 写结果。"""
+        body = dict(request.body or {})
+        result = flow_commands.finish_agent_run(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            attempt_id=request.path_params.get("attemptId", ""),
+            status=_require_text(body, "status"),
+            waiting_reason=_optional_text(body, "waiting_reason"),
+            error_code=_optional_text(body, "error_code"),
+            error_summary=_optional_text(body, "error_summary"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_CLAIM_FIELDS)
+
+    def _agent_run_cancel(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/cancel`` —— 取消（默认级联子树）。"""
+        body = dict(request.body or {})
+        cascade_value = body.get("cascade", True)
+        if cascade_value is None:
+            cascade_value = True
+        if not isinstance(cascade_value, bool):
+            raise errors.invalid_argument("cascade_not_boolean", field="cascade")
+        result = flow_commands.cancel_agent_run(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            cascade=cascade_value,
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_CANCEL_FIELDS)
 
     def _story_route(
         self,
@@ -3364,6 +3528,73 @@ _STOP_REQUEST_FIELDS: tuple[str, ...] = (
     "state",
     "stop_requested_at_ms",
 )
+#: 契约 ``components.schemas.AgentRun`` 的字段（0.3.0 S1a）。
+_AGENT_RUN_FIELDS: tuple[str, ...] = (
+    "run_id",
+    "kind",
+    "trigger_kind",
+    "mode",
+    "parent_run_id",
+    "root_run_id",
+    "depth",
+    "spawn_key",
+    "owner_profile",
+    "owner_uid",
+    "project_id",
+    "source_job_id",
+    "source_task_id",
+    "source_run_id",
+    "status",
+    "version",
+    "active_attempt_id",
+    "current_checkpoint_id",
+    "definition_digest",
+    "budget",
+    "used",
+    "acceptance_state",
+    "acceptance_ref",
+    "escalation_state",
+    "escalation_issue_id",
+    "cancel_requested_at_ms",
+    "paused_at_ms",
+    "waiting_reason",
+    "last_heartbeat_at_ms",
+    "error_code",
+    "error_summary",
+    "created_at_ms",
+    "started_at_ms",
+    "ended_at_ms",
+    "created_by_uid",
+    "request_id",
+    "branch_id",
+    "role",
+    "review_of_branch_id",
+    "route_id",
+    "route_kind",
+    "route_snapshot",
+    "overrides",
+    "llm_provider",
+    "llm_model",
+    "context_mode",
+    "context_manifest",
+)
+#: ``AgentRunClaim``（claim / finish 回执：run + attempt）。
+_AGENT_RUN_CLAIM_FIELDS: tuple[str, ...] = ("run", "attempt")
+#: ``AgentRunHeartbeat``（报活回执）。
+_AGENT_RUN_HEARTBEAT_FIELDS: tuple[str, ...] = (
+    "run_id",
+    "attempt_id",
+    "server_time_ms",
+    "lease_expires_at_ms",
+    "status",
+)
+#: ``AgentRunCancelResult``（取消回执）。
+_AGENT_RUN_CANCEL_FIELDS: tuple[str, ...] = (
+    "run_id",
+    "status",
+    "cancelled_run_ids",
+    "unchanged_run_ids",
+)
 #: 契约 ``components.schemas.Delivery`` 的字段（批次 D）。命令层多给的
 #: ``fence`` / ``evidence_level`` / ``revision`` 是内部事实，**不进**响应 ——
 #: 按 schema 解析的客户端不该见到「实现自己的形状」。
@@ -3809,6 +4040,15 @@ _LIFECYCLE_CODES: frozenset[str] = frozenset(
         flow_commands.CODE_FLOW_VERSION_MISMATCH,
     }
 )
+#: 0.3.0 · S1a · agent run 生命周期拒绝码（404 不存在/不可见；409 stale_attempt；
+#: 400 provider_unsupported）—— 状态码同样取 ``commands._HTTP_STATUS`` 的单表。
+_AGENT_RUN_CODES: frozenset[str] = frozenset(
+    {
+        errors.CODE_AGENT_RUN_NOT_FOUND,
+        errors.CODE_STALE_ATTEMPT,
+        errors.CODE_PROVIDER_UNSUPPORTED,
+    }
+)
 
 _SUBJECT_FORBIDDEN_CODES: frozenset[str] = frozenset(
     {
@@ -3964,6 +4204,10 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(
             code=code, http_status=flow_commands.http_status_for(code), details=details
         )
+    if code in _AGENT_RUN_CODES:
+        return errors.ApiError(
+            code=code, http_status=flow_commands.http_status_for(code), details=details
+        )
     # 批次 D：交付 / 验收资源不存在（404 与「不支持这个动作」严格区分）
     if code == flow_commands.CODE_DELIVERY_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_DELIVERY_NOT_FOUND, http_status=404)
@@ -4111,6 +4355,12 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     # #128 项目成员管理
     "put_project_member": ApiApp._put_project_member,
     "delete_project_member": ApiApp._delete_project_member,
+    # 0.3.0 · S1a · agent run 生命周期
+    "agent_run_create": ApiApp._agent_run_create,
+    "agent_run_claim": ApiApp._agent_run_claim,
+    "agent_run_heartbeat": ApiApp._agent_run_heartbeat,
+    "agent_run_finish": ApiApp._agent_run_finish,
+    "agent_run_cancel": ApiApp._agent_run_cancel,
 }
 
 #: 归属类写操作的 handler 表（#28 P2a）。与 :data:`_WRITE_HANDLERS` 分开的**理由**：

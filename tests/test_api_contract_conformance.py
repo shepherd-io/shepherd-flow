@@ -99,6 +99,12 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         # #128 · 项目成员管理（PUT 添加/改角色、DELETE 撤销）
         "PUT /v1/projects/{projectId}/members/{subjectUid}",
         "DELETE /v1/projects/{projectId}/members/{subjectUid}",
+        # 0.3.0 · S1a · agent run 生命周期（create / claim / heartbeat / finish / cancel）
+        "POST /v1/agent-runs",
+        "POST /v1/agent-runs/{runId}/claim",
+        "POST /v1/agent-runs/{runId}/heartbeat",
+        "POST /v1/agent-runs/{runId}/attempts/{attemptId}/finish",
+        "POST /v1/agent-runs/{runId}/cancel",
     }
 )
 
@@ -339,6 +345,34 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "DELETE",
         "/v1/projects/prj-1/members/uid-2",
         {"reason": "sample", "expected_revision": 0},
+    ),
+    # 0.3.0 · S1a · agent run 生命周期：create 样例用不支持的 provider ⇒ 400
+    # provider_unsupported（证明已进业务判定）；其余四件对不存在的 run ⇒ 404
+    # agent_run_not_found。正面语义由 tests/test_api_agent_runs.py 覆盖。
+    "POST /v1/agent-runs": (
+        "POST",
+        "/v1/agent-runs",
+        {"request_id": "sample-run-1", "provider": "unsupported-provider"},
+    ),
+    "POST /v1/agent-runs/{runId}/claim": (
+        "POST",
+        "/v1/agent-runs/ar-missing/claim",
+        {"worker_id": "worker-sample", "provider": "native"},
+    ),
+    "POST /v1/agent-runs/{runId}/heartbeat": (
+        "POST",
+        "/v1/agent-runs/ar-missing/heartbeat",
+        {"attempt_id": "ara-missing"},
+    ),
+    "POST /v1/agent-runs/{runId}/attempts/{attemptId}/finish": (
+        "POST",
+        "/v1/agent-runs/ar-missing/attempts/ara-missing/finish",
+        {"status": "succeeded"},
+    ),
+    "POST /v1/agent-runs/{runId}/cancel": (
+        "POST",
+        "/v1/agent-runs/ar-missing/cancel",
+        {"cascade": True, "reason": "sample"},
     ),
 }
 

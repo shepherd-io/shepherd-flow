@@ -4,7 +4,7 @@
 
 智能体的子运行（subagent）与可恢复的长跑需要一套独立于「Task → run」短生命周期的持久层：以**分支**（branch）为隔离单位记录基线 / 头部提交与验收状态，以**运行**（run）为执行单位记录尝试（attempt）、检查点（checkpoint）、副作用（effect）与事件流（event），并把交付物写进已有的交付 / 验收表（泛化而非另起一套）。
 
-本文描述 **0.3.0 · S0 切片**已落地的部分：增量 schema、repository 层与只读 HTTP 视图。生命周期引擎（claim / lease / resume、状态机推进）与创建 / 验收 / 合并 / 丢弃写路径属后续切片，本切片只提供它们依赖的持久化与只读基础。
+本文描述 **0.3.0** 已落地的切片：S0（增量 schema、repository 层与只读 HTTP 视图）与 **S1a（agent run 生命周期：创建 / 认领 / 租约心跳 / 收尾 / 取消）**。检查点 / 恢复（resume）、验收 / 合回 / 丢弃写路径与 spawn 编排属后续切片。
 
 ---
 
@@ -112,19 +112,53 @@
 - **参数校验**：三条路径不认识的查询参数一律 400；`state` 不在枚举 ⇒ 400（`param=state`）；篡改游标 ⇒ 400 `invalid_cursor`。
 - **老库降级**：缺 `agent_*` 表时列表 200 `{"items": [], "next_cursor": null}`，详情 / 审计 404，绝不 500。
 
-本切片**不提供**创建 / 提交 / 验收 / 合并 / 丢弃写路径与任何生命周期操作（claim / heartbeat / resume / cancel）：这些属后续切片，届时在同一契约文件与路由表上增量追加。
+本切片**不提供**提交 / 验收 / 合并 / 丢弃写路径（生命周期写面见 §6）。
 
 ---
 
-## 6. 验证方式
+## 6. 生命周期写面（0.3.0 · S1a）
+
+状态机判定与编排在 `src/shepherd/flow/agent_run_lifecycle.py`（repository 之上的一层，只做判定与编排，全部行读写委托 `agent_branch_store`）；事务边界留在 `src/shepherd/flow/commands.py`（每条命令一个 `BEGIN IMMEDIATE`），HTTP 处理器在 `src/shepherd/api/app.py`。
+
+### 6.1 状态机与不变量
+
+- run：`queued → running → waiting | interrupted | succeeded | failed | cancelled`；`waiting → cancelled`；`interrupted → running`（新 attempt，`trigger_kind=reclaim`）。
+- 终态 `succeeded` / `failed` / `cancelled` 不可再改：旧 attempt 的任何写返回 409 `stale_attempt`；对终态 run 的 cancel 不改状态与 `version`，只追加 `run.cancel_ignored` 事件（可审计）。
+- attempt：每 run 同时至多一个 `active`（DDL 部分唯一索引兜底）；每次 claim 建 `attempt_no + 1` 的新 attempt，`queued` 触发 `start`、`interrupted` 触发 `reclaim`。
+- 租约 `90s`（心跳周期 `30s`）：续租 = `lease_expires_at_ms = now + 90_000`；`now >= lease_expires_at_ms` 即过期。**过期是惰性的**：直到下一次 claim / heartbeat / finish 读到时才落库——旧 attempt → `stale`（事件 `attempt.stale`），运行中的 run → `interrupted`（事件 `run.interrupted`）。
+- `waiting` 必须带合法 `waiting_reason`（`needs_input` / `approval` / `budget_exhausted`），其 attempt 收尾记 `interrupted`；`finish` 可写状态为 `succeeded` / `failed` / `interrupted` / `waiting`。
+- provider capability 闸门在任何状态变更之前（fail closed）：0.3.0 只允许 `native`，其它取值 400 `provider_unsupported`。
+- 创建幂等：同 owner 同 body `request_id` 重复创建返回同一个 run（首次 201，重放 200），不新建行、不重复写事件。
+
+### 6.2 事务策略（关键）
+
+生命周期模块**不开事务、不 commit**（所有写 `commit=False`），由 `commands.py` 的 `BEGIN IMMEDIATE` 统一提交 / 回滚。业务失败抛 `LifecycleError`，调用方**在事务内**捕获并返回失败结果——这样「惰性过期」已经发生的写（attempt → `stale`、run → `interrupted`、对应事件）不会随异常回滚而被丢掉。
+
+### 6.3 HTTP 写操作
+
+契约见 `docs/contracts/api-v1.yaml`（`/v1/agent-runs*` 五条写路径 + `/v1/agent-runs*` 两条只读路径；schema `AgentRunPage` / `AgentRunDetail` / `AgentRunClaim` / `AgentRunFinishResult` / `AgentRunHeartbeat` / `AgentRunCancelResult`）：
+
+- `POST /v1/agent-runs` —— 创建 manual run（`kind=manual` / `trigger_kind=manual`，初始 `queued`）；给定 `parent_run_id` 时继承 `root_run_id` / `depth`（父 run 必须可见）。
+- `POST /v1/agent-runs/{runId}/claim` —— CAS 领取 + 建 active attempt；被他人持有 ⇒ 409 `already_claimed`，终态 ⇒ 409 `already_terminal`，`waiting` ⇒ 409 `invalid_transition`。
+- `POST /v1/agent-runs/{runId}/heartbeat` —— 报活 + 续租；旧 attempt / 过期租约 ⇒ 409 `stale_attempt`。心跳不是状态迁移，不写 `agent_events`。
+- `POST /v1/agent-runs/{runId}/attempts/{attemptId}/finish` —— worker 写结果；终态后旧 attempt 写 ⇒ 409 `stale_attempt`。
+- `POST /v1/agent-runs/{runId}/cancel` —— 取消，默认 `cascade=true` 沿 `parent_run_id` 树级联；取消 active attempt（→ `cancelled`）并置 run `cancelled` / `cancel_requested_at_ms` / `ended_at_ms`。
+- 只读：`GET /v1/agent-runs`（owner 隔离、`status` / `project_id` / `parent_run_id` / `root_run_id` 过滤、keyset 游标新 → 旧）、`GET /v1/agent-runs/{runId}`（`{run, attempts, events}`）。不可见与不存在同码 404 `agent_run_not_found`；老库（缺表）列表 200 空、详情 404。
+
+`agent_runs.request_id` 是**创建幂等键**（body 的 `request_id`），与响应信封的 `request_id`（HTTP 请求 id）同名但不同物。
+
+---
+
+## 7. 验证方式
 
 每条判据都有对应测试（真 schema + 真凭据 + 真 app，不手抄 DDL）：
 
 - `tests/test_migration_044_agent_branches.py` —— 旧库上应用 044、旧 Task 交付 / 验收行与唯一性语义不变、重复执行幂等、缺依赖表整文件跳过、`ensure_schema()` 自愈旧形态库。
 - `tests/test_agent_branch_store.py` —— ID 前缀与时间序、分支 / 运行 CAS、attempt 单 active 与追加历史、checkpoint `prepared → verified`、effect 幂等与 `unknown` 可见性、events append-only 与 `seq`、handoff 进泛化表并去重、验收列透传、merge 只 `rebase`、owner 隔离、旧库读空写失败。
 - `tests/test_api_agent_branches.py` —— owner 隔离、不可见 ≡ 同信封 404、老库 200 空 / 404、过滤与参数校验、降序 keyset 无重无漏、详情 `current_run` 悬空兜底、审计全链路还原（且 checkpoint 不吐正文）。
+- `tests/test_api_agent_runs.py` —— S1a 生命周期：create 幂等与 `provider_unsupported`、claim CAS 与唯一 active、心跳续租、惰性过期 + reclaim（`attempt_no + 1`）、finish 终态保护与 `waiting_reason`、cancel 级联与终态 `run.cancel_ignored`、owner 隔离 / 过滤 / 游标、老库降级、幂等键重放。
 - `tests/test_flow_runtime_schema.py`、`tests/test_migration_column_parity_guard.py` —— 运行时 schema 清单与迁移 / 运行时列 parity。
 - `tests/test_api_contract_conformance.py` —— 路由表与 `docs/contracts/api-v1.yaml` 集合差为零。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。
 
-运行示例：`python -m pytest tests/test_migration_044_agent_branches.py tests/test_agent_branch_store.py tests/test_api_agent_branches.py -q`。
+运行示例：`python -m pytest tests/test_migration_044_agent_branches.py tests/test_agent_branch_store.py tests/test_api_agent_branches.py tests/test_api_agent_runs.py -q`。
