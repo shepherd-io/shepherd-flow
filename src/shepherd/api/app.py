@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,7 @@ from shepherd.flow import agent_branch_env as branch_env
 from shepherd.flow import agent_branch_store as branch_store
 from shepherd.flow import agent_run_context
 from shepherd.flow import agent_run_routes
+from shepherd.flow import agent_wake_inbox as wake_inbox
 from shepherd.flow import commands as flow_commands
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import pagination
@@ -187,11 +189,18 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # 044 · 0.3.0 S0：子智能体分支只读基础视图（owner 隔离，见 reads.list_agent_branches）。
     # `/audit` 排在 `{branchId}` 之前（多段路径先匹配），避免被当成 branchId。
     RouteSpec("GET", "/v1/agent-branches", "agent_branch_list"),
+    # 0.3.0 · S2c1 · 分支树的只读投影（branch + 挂在分支上的 runs 森林）
+    RouteSpec("GET", "/v1/agent-branches/{branchId}/tree", "agent_branch_tree"),
     RouteSpec("GET", "/v1/agent-branches/{branchId}/audit", "agent_branch_audit"),
     RouteSpec("GET", "/v1/agent-branches/{branchId}", "agent_branch_detail"),
     # 0.3.0 · S1a：agent run 生命周期只读视图（owner 隔离；不可见 ≡ 404
     # ``agent_run_not_found``，不泄露存在性）。
     RouteSpec("GET", "/v1/agent-runs", "agent_run_list"),
+    # 0.3.0 · S2c1 · 观测面（0.3.0 S2c）：run 子树 / 长轮询 wait / 父 run 的 wake inbox。
+    # 静态子路径排在 ``{runId}`` 详情之前（多段先匹配）。
+    RouteSpec("GET", "/v1/agent-runs/{runId}/tree", "agent_run_tree"),
+    RouteSpec("GET", "/v1/agent-runs/{runId}/wait", "agent_run_wait"),
+    RouteSpec("GET", "/v1/agent-runs/{runId}/wake-inbox", "agent_run_wake_inbox"),
     RouteSpec("GET", "/v1/agent-runs/{runId}", "agent_run_detail"),
     # 0.3.0 · S2a：route 目录只读视图（只暴露名字 + 一行描述；owner / profile 隔离）
     RouteSpec("GET", "/v1/agent-run-routes", "agent_run_routes"),
@@ -463,6 +472,10 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     ),
     RouteSpec("POST", "/v1/agent-runs/{runId}/pause", "agent_run_pause"),
     RouteSpec("POST", "/v1/agent-runs/{runId}/resume", "agent_run_resume"),
+    # 0.3.0 · S2c1 · 步骤边界进度（append-only 事件；不写回 run.status）
+    RouteSpec("POST", "/v1/agent-runs/{runId}/progress", "agent_run_progress", body_required=True),
+    # 0.3.0 · S2c1 · 父 run 唤醒收件箱 ack（按 wake_id / wake_ids 或 all=true）
+    RouteSpec("POST", "/v1/agent-runs/{runId}/wake-inbox:ack", "agent_run_wake_ack"),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -698,12 +711,20 @@ class ApiApp:
                 "agent_branch_list",
                 "agent_branch_detail",
                 "agent_branch_audit",
+                "agent_branch_tree",
             ):
                 who = self._authenticate(conn, headers)
                 return self._agent_branch_route(
                     conn, who, spec.handler, params, query
                 )
-            if spec.handler in ("agent_run_list", "agent_run_detail", "agent_run_routes"):
+            if spec.handler in (
+                "agent_run_list",
+                "agent_run_detail",
+                "agent_run_routes",
+                "agent_run_tree",
+                "agent_run_wait",
+                "agent_run_wake_inbox",
+            ):
                 who = self._authenticate(conn, headers)
                 return self._agent_run_route(conn, who, spec.handler, params, query)
             if spec.handler in ("project_approval_requests", "project_approval_request_detail"):
@@ -1349,6 +1370,13 @@ class ApiApp:
             return _json(200, payload)
         _reject_unknown(query, ())
         branch_id = params.get("branchId", "")
+        if route == "agent_branch_tree":
+            tree = reads.get_agent_branch_tree(conn, branch_id, who.uid)
+            if tree is None:
+                raise errors.ApiError(
+                    code=errors.CODE_AGENT_BRANCH_NOT_FOUND, http_status=404
+                )
+            return _json(200, tree)
         if route == "agent_branch_detail":
             payload = reads.get_agent_branch(conn, branch_id, who.uid)
         else:
@@ -1405,8 +1433,45 @@ class ApiApp:
                 secret=self.config.cursor_secret,
             )
             return _json(200, payload)
+        run_id = params.get("runId", "")
+        if route == "agent_run_tree":
+            _reject_unknown(query, ())
+            tree = reads.get_agent_run_tree(conn, run_id, who.uid)
+            if tree is None:
+                raise errors.ApiError(
+                    code=errors.CODE_AGENT_RUN_NOT_FOUND, http_status=404
+                )
+            return _json(200, tree)
+        if route == "agent_run_wake_inbox":
+            _reject_unknown(query, ("include_consumed", "limit"))
+            include_consumed = _query_bool(query, "include_consumed", False)
+            limit_raw = _single(query, "limit").strip()
+            limit = 200
+            if limit_raw:
+                try:
+                    limit = int(limit_raw)
+                except ValueError as exc:
+                    raise errors.invalid_argument("invalid_limit", param="limit") from exc
+                if limit < 1 or limit > 500:
+                    raise errors.invalid_argument("invalid_limit", param="limit")
+            run = wake_inbox.visible_run(conn, run_id, who.uid)
+            if run is None:
+                raise errors.ApiError(
+                    code=errors.CODE_AGENT_RUN_NOT_FOUND, http_status=404
+                )
+            return _json(
+                200,
+                wake_inbox.inbox(
+                    conn, run_id, include_consumed=include_consumed, limit=limit
+                ),
+            )
+        if route == "agent_run_wait":
+            _reject_unknown(query, ("timeout_ms", "poll_ms"))
+            timeout_ms = _query_int(query, "timeout_ms", 30000, low=0, high=120000)
+            poll_ms = _query_int(query, "poll_ms", 200, low=20, high=5000)
+            return _agent_run_wait(conn, who, run_id, timeout_ms, poll_ms)
         _reject_unknown(query, ())
-        payload = reads.get_agent_run(conn, params.get("runId", ""), who.uid)
+        payload = reads.get_agent_run(conn, run_id, who.uid)
         if payload is None:
             raise errors.ApiError(code=errors.CODE_AGENT_RUN_NOT_FOUND, http_status=404)
         # 0.3.0 · S2b1：返回 manifest 前校验冻结摘要 —— 被篡改 / digest 不匹配 ⇒ 拒绝。
@@ -1855,6 +1920,63 @@ class ApiApp:
             recipes_path=self.config.resolved_env_recipes_path(),
         )
         return self._command_result(request, credential, result, _AGENT_RUN_RESUME_FIELDS)
+
+    def _agent_run_progress(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/progress`` —— worker 在步骤边界写进度事件。
+
+        0.3.0 · S2c1：append-only ``agent_events``（``run.progress``），不改
+        ``run.status``；只允许当前 active attempt 的授权 worker 写（过期 ⇒ 409
+        ``stale_attempt``）；摘要截断、命中密钥模式 ⇒ 400 ``progress_secret_detected``。
+        """
+        body = dict(request.body or {})
+        allowed = ("attempt_id", "step", "summary", "percent")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        result = flow_commands.record_agent_progress(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            attempt_id=_optional_text(body, "attempt_id"),
+            step=body.get("step", ""),
+            summary=body.get("summary", ""),
+            percent=body.get("percent"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_PROGRESS_FIELDS)
+
+    def _agent_run_wake_ack(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/wake-inbox:ack`` —— ack 父 run 的唤醒收件箱。
+
+        0.3.0 · S2c1：按 ``wake_id`` / ``wake_ids`` 或 ``all=true`` ack；只作用于本 run
+        名下的行；已 ack 的保留首次时间（幂等）；跨 owner ⇒ 404 ``agent_run_not_found``。
+        """
+        body = dict(request.body or {})
+        allowed = ("wake_id", "wake_ids", "all")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        ack_all_raw = body.get("all", False)
+        if ack_all_raw is not None and not isinstance(ack_all_raw, bool):
+            raise errors.invalid_argument("all_not_boolean", field="all")
+        result = flow_commands.ack_agent_wake_inbox(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            wake_id=_optional_text(body, "wake_id"),
+            wake_ids=body.get("wake_ids"),
+            ack_all=bool(ack_all_raw),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_WAKE_ACK_FIELDS)
 
     def _story_route(
         self,
@@ -3762,6 +3884,92 @@ def _request_id(headers: Mapping[str, str] | None) -> str:
     return uuid.uuid4().hex
 
 
+def _query_bool(query: dict[str, list[str]], name: str, default: bool) -> bool:
+    """读侧布尔参数：缺省取 ``default``；只认 ``true`` / ``false`` / ``1`` / ``0``。"""
+    values = query.get(name)
+    if not values:
+        return default
+    raw = _single(query, name).strip().lower()
+    if raw in ("true", "1"):
+        return True
+    if raw in ("false", "0"):
+        return False
+    raise errors.invalid_argument(f"invalid_{name}", param=name)
+
+
+def _query_int(
+    query: dict[str, list[str]], name: str, default: int, *, low: int, high: int
+) -> int:
+    """读侧整型参数：缺省取 ``default``；非整数 / 越界一律 400（不静默夹紧）。"""
+    raw = _single(query, name).strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise errors.invalid_argument(f"invalid_{name}", param=name) from exc
+    if value < low or value > high:
+        raise errors.invalid_argument(f"{name}_out_of_range", param=name)
+    return value
+
+
+def _agent_run_wait(
+    conn: sqlite3.Connection,
+    who: auth.Authenticated,
+    run_id: str,
+    timeout_ms: int,
+    poll_ms: int,
+) -> Response:
+    """``GET /v1/agent-runs/{runId}/wait`` —— 长轮询等待 run 到终态 / 可操作 waiting。
+
+    每 ``poll_ms`` 重新读一次 run；到终态（``succeeded`` / ``failed`` / ``cancelled``）
+    或可操作 waiting（``needs_input`` / ``approval`` / ``budget_exhausted``）立即返回，
+    否则到 ``timeout_ms`` 返回 ``timed_out=true``。owner 隔离：不可见 ⇒ 404。
+    """
+    started = time.monotonic()
+    deadline = started + (timeout_ms / 1000.0)
+    while True:
+        payload = reads.get_agent_run(conn, run_id, who.uid)
+        if payload is None:
+            raise errors.ApiError(code=errors.CODE_AGENT_RUN_NOT_FOUND, http_status=404)
+        run = payload.get("run") or {}
+        status = str(run.get("status") or "")
+        reason = str(run.get("waiting_reason") or "")
+        terminal = status in branch_store.RUN_TERMINAL_STATUSES
+        actionable = wake_inbox.is_wake_state(status, reason)
+        now = time.monotonic()
+        if terminal or actionable:
+            timed_out = False
+            return _json(
+                200,
+                {
+                    "run": run,
+                    "status": status,
+                    "waiting_reason": reason,
+                    "terminal": terminal,
+                    "actionable": actionable,
+                    "timed_out": timed_out,
+                    "waited_ms": int((now - started) * 1000),
+                    "wake_pending_count": branch_store.count_pending_wake(conn, run_id),
+                },
+            )
+        if now >= deadline:
+            return _json(
+                200,
+                {
+                    "run": run,
+                    "status": status,
+                    "waiting_reason": reason,
+                    "terminal": False,
+                    "actionable": False,
+                    "timed_out": True,
+                    "waited_ms": int((now - started) * 1000),
+                    "wake_pending_count": branch_store.count_pending_wake(conn, run_id),
+                },
+            )
+        time.sleep(min(poll_ms / 1000.0, max(0.0, deadline - now)))
+
+
 # ── 写侧骨架：路由匹配 / 传输解析 / 契约覆盖 ────────────────────────────
 
 def _match(
@@ -4135,6 +4343,23 @@ _AGENT_EFFECT_RESOLVE_FIELDS: tuple[str, ...] = ("effect", "previous_status")
 _AGENT_EFFECT_RECONCILE_FIELDS: tuple[str, ...] = ("effect", "previous_status")
 _AGENT_RUN_PAUSE_FIELDS: tuple[str, ...] = ("run", "newly_paused")
 _AGENT_RUN_RESUME_FIELDS: tuple[str, ...] = ("run", "attempt", "checkpoint")
+#: 0.3.0 · S2c1 · progress 回执（事件 + 截断后的摘要事实）。
+_AGENT_RUN_PROGRESS_FIELDS: tuple[str, ...] = (
+    "event",
+    "run_id",
+    "step",
+    "percent",
+    "summary",
+    "truncated",
+)
+#: 0.3.0 · S2c1 · wake inbox ack 回执（逐 id 结果 + 剩余待 ack 数）。
+_AGENT_WAKE_ACK_FIELDS: tuple[str, ...] = (
+    "run_id",
+    "acked_wake_ids",
+    "already_acked_wake_ids",
+    "missing_wake_ids",
+    "pending_count",
+)
 #: 契约 ``components.schemas.Delivery`` 的字段（批次 D）。命令层多给的
 #: ``fence`` / ``evidence_level`` / ``revision`` 是内部事实，**不进**响应 ——
 #: 按 schema 解析的客户端不该见到「实现自己的形状」。
@@ -4626,6 +4851,8 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_ENV_FAILED,
         errors.CODE_ENV_DRIFT,
         errors.CODE_ENV_FINGERPRINT_FAILED,
+        # 0.3.0 · S2c1 · progress 摘要命中的密钥模式
+        errors.CODE_PROGRESS_SECRET_DETECTED,
         # 0.3.0 · S2b2 · branch + worktree + file_scope
         errors.CODE_FILE_SCOPE_INVALID,
         errors.CODE_FILE_SCOPE_ABSOLUTE_PATH,
@@ -4972,6 +5199,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "agent_effect_reconcile": ApiApp._agent_effect_reconcile,
     "agent_run_pause": ApiApp._agent_run_pause,
     "agent_run_resume": ApiApp._agent_run_resume,
+    # 0.3.0 · S2c1 · progress + wake inbox ack
+    "agent_run_progress": ApiApp._agent_run_progress,
+    "agent_run_wake_ack": ApiApp._agent_run_wake_ack,
 }
 
 #: 归属类写操作的 handler 表（#28 P2a）。与 :data:`_WRITE_HANDLERS` 分开的**理由**：

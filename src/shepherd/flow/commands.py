@@ -68,6 +68,7 @@ from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_env, agent_branch_lifecycle, agent_branch_workspace
 from shepherd.flow import agent_run_context, agent_run_lifecycle, agent_run_routes
+from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import grant_policy
 from shepherd.flow import completion as flow_completion
@@ -335,6 +336,9 @@ _REQUIRED_TABLES = {
     # 0.3.0 · S2b1 · context manifest（preview 只读；attach write-once）
     "preview_agent_run_context": ("agent_runs",),
     "attach_agent_run_context": ("agent_runs", "agent_events", "domain_events"),
+    # 0.3.0 · S2c1 · progress / wake inbox
+    "record_agent_progress": ("agent_runs", "agent_attempts", "agent_events"),
+    "ack_agent_wake_inbox": ("agent_runs", "agent_wake_inbox"),
 }
 
 #: 交付物至少要有一种可复核的内容哈希（设计 §8.1）
@@ -484,6 +488,8 @@ _HTTP_STATUS: dict[str, int] = {
     agent_branch_env.CODE_ENV_FAILED: 409,
     agent_branch_env.CODE_ENV_DRIFT: 409,
     agent_branch_env.CODE_ENV_FINGERPRINT_FAILED: 409,
+    # 0.3.0 · S2c1 · progress 摘要命中密钥模式
+    agent_run_lifecycle.CODE_PROGRESS_SECRET_DETECTED: 400,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -9402,6 +9408,203 @@ def resume_agent_run(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+def record_agent_progress(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    attempt_id: str,
+    step: str = "",
+    summary: str = "",
+    percent: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """worker 在步骤边界写进度（``POST /v1/agent-runs/{runId}/progress``）。
+
+    append-only 写 ``agent_events`` (``run.progress``)；只允许当前 active attempt 写
+    （旧 / 过期 attempt ⇒ 409 ``stale_attempt``）；**不**把进度写回 ``run.status``；
+    摘要截断、命中密钥模式 ⇒ 400 ``progress_secret_detected``。
+    """
+    run_s = str(run_id or "").strip()
+    attempt_s = str(attempt_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required", field="run_id")
+    if not attempt_s:
+        return _fail(CODE_INVALID_ARGUMENT, "attempt_id_required", field="attempt_id")
+    now = _now(now_ms)
+    body = {
+        "run_id": run_s,
+        "attempt_id": attempt_s,
+        "step": "" if step is None else str(step),
+        "summary": "" if summary is None else str(summary),
+        "percent": percent,
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "record_agent_progress")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "record_agent_progress", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.record_progress(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    attempt_id=attempt_s,
+                    step=step,
+                    summary=summary,
+                    percent=percent,
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            event = dict(outcome["event"])
+            _emit(
+                conn,
+                "agent_run.progress",
+                "agent_run",
+                run_s,
+                subject=subject,
+                payload={
+                    "step": outcome["step"],
+                    "percent": outcome["percent"],
+                    "truncated": bool(outcome["truncated"]),
+                    "event_id": str(event.get("event_id") or ""),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "event": event,
+                    "run_id": run_s,
+                    "step": outcome["step"],
+                    "percent": outcome["percent"],
+                    "summary": outcome["summary"],
+                    "truncated": bool(outcome["truncated"]),
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def ack_agent_wake_inbox(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    wake_id: str = "",
+    wake_ids: Any = None,
+    ack_all: bool = False,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """ack 父 run 的 wake inbox（``POST /v1/agent-runs/{runId}/wake-inbox:ack``）。
+
+    按 ``wake_id`` / ``wake_ids`` 或 ``all=true`` 全部 ack；只允许 run owner
+    （owner_uid 或 created_by_uid）操作，跨 owner ⇒ 404 ``agent_run_not_found``。
+    幂等：已 ack 的保留首次时间；只作用于本 run 名下的收件箱行。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required", field="run_id")
+    ids: list[str] = []
+    single = str(wake_id or "").strip()
+    if single:
+        ids.append(single)
+    if wake_ids is not None:
+        if isinstance(wake_ids, (str, bytes)) or not isinstance(wake_ids, (list, tuple)):
+            return _fail(CODE_INVALID_ARGUMENT, "wake_ids_not_array", field="wake_ids")
+        for item in wake_ids:
+            text = str(item or "").strip()
+            if not text:
+                return _fail(CODE_INVALID_ARGUMENT, "wake_id_invalid", field="wake_ids")
+            ids.append(text)
+    all_flag = bool(ack_all)
+    if not all_flag and not ids:
+        return _fail(
+            CODE_INVALID_ARGUMENT, "wake_id_or_all_required", field="wake_ids"
+        )
+    now = _now(now_ms)
+    body = {"run_id": run_s, "wake_ids": sorted(set(ids)), "all": all_flag}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "ack_agent_wake_inbox")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "ack_agent_wake_inbox", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            run = agent_wake_inbox.visible_run(conn, run_s, subject.uid)
+            if run is None:
+                return _fail(
+                    agent_run_lifecycle.CODE_RUN_NOT_FOUND,
+                    f"agent_run_not_found:{run_s}",
+                )
+            outcome = agent_wake_inbox.ack(
+                conn,
+                run_s,
+                wake_ids=ids,
+                ack_all=all_flag,
+                now_ms=now,
+            )
+            _emit(
+                conn,
+                "agent_run.wake_inbox_acked",
+                "agent_run",
+                run_s,
+                subject=subject,
+                project_id=str(run.get("project_id") or ""),
+                payload={
+                    "acked": len(outcome["acked_wake_ids"]),
+                    "already_acked": len(outcome["already_acked_wake_ids"]),
+                    "all": all_flag,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "run_id": run_s,
+                    "acked_wake_ids": outcome["acked_wake_ids"],
+                    "already_acked_wake_ids": outcome["already_acked_wake_ids"],
+                    "missing_wake_ids": outcome["missing_wake_ids"],
+                    "pending_count": outcome["pending_count"],
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
 __all__ = [
     "CODE_ACCEPTANCE_CLOSED",
     "CODE_ACCEPTANCE_NOT_FOUND",
@@ -9428,6 +9631,7 @@ __all__ = [
     "CODE_VERSION_CONFLICT",
     "CommandResult",
     "accept",
+    "ack_agent_wake_inbox",
     "archive",
     "attach_agent_run_context",
     "bind_flow",

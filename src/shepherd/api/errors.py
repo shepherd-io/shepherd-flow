@@ -291,6 +291,8 @@ CODE_AGENT_BRANCH_NOT_FOUND = "agent_branch_not_found"
 CODE_AGENT_RUN_NOT_FOUND = "agent_run_not_found"
 CODE_STALE_ATTEMPT = "stale_attempt"
 CODE_PROVIDER_UNSUPPORTED = "provider_unsupported"
+# 0.3.0 · S2c1 · progress 摘要命中密钥 / 凭据模式 ⇒ 400（不落库）。
+CODE_PROGRESS_SECRET_DETECTED = "progress_secret_detected"
 
 # 0.3.0 · S1b · checkpoint / effect / resume 拒绝码（与契约 Error.code enum 一一对应）
 CODE_CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
@@ -390,6 +392,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_AGENT_RUN_NOT_FOUND,
         CODE_STALE_ATTEMPT,
         CODE_PROVIDER_UNSUPPORTED,
+        CODE_PROGRESS_SECRET_DETECTED,
         CODE_CHECKPOINT_NOT_FOUND,
         CODE_CHECKPOINT_NOT_VERIFIED,
         CODE_NO_VERIFIED_CHECKPOINT,
