@@ -386,6 +386,8 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "agent_checkpoints",
     "agent_effects",
     "agent_events",
+    # 046 · 子 run 终态 / waiting 的父 run 唤醒收件箱（0.3.0 S2c）
+    "agent_wake_inbox",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -2556,6 +2558,28 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         CREATE TRIGGER IF NOT EXISTS trg_agent_events_no_delete
         BEFORE DELETE ON agent_events
         BEGIN SELECT RAISE(ABORT, 'agent_events is append-only'); END;
+
+        -- ═════ 046_agent_wake_inbox.sql · 唤醒收件箱（父 run 接收子 run 终态 / waiting）═════
+        -- 🔴 与 migrations/046_agent_wake_inbox.sql 逐列一致（改一处要改两处）。
+        CREATE TABLE IF NOT EXISTS agent_wake_inbox (
+          wake_id        TEXT PRIMARY KEY,
+          run_id         TEXT NOT NULL,
+          source_run_id  TEXT NOT NULL,
+          event_id       TEXT NOT NULL,
+          kind           TEXT NOT NULL,
+          payload_json   TEXT NOT NULL DEFAULT '{}',
+          created_at_ms  INTEGER NOT NULL,
+          consumed_at_ms INTEGER,
+          acked_at_ms    INTEGER,
+          UNIQUE (run_id, source_run_id, event_id),
+          FOREIGN KEY (run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_awi_run_created
+          ON agent_wake_inbox(run_id, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_awi_run_acked
+          ON agent_wake_inbox(run_id, acked_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_awi_source
+          ON agent_wake_inbox(source_run_id);
 
         CREATE TABLE IF NOT EXISTS delivery_manifests (
           delivery_id      TEXT PRIMARY KEY,

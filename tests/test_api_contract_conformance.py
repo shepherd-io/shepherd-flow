@@ -124,6 +124,9 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/agent-runs/{runId}/effects/{effectKey}/reconcile",
         "POST /v1/agent-runs/{runId}/pause",
         "POST /v1/agent-runs/{runId}/resume",
+        # 0.3.0 · S2c1 · progress 事件 + wake inbox ack
+        "POST /v1/agent-runs/{runId}/progress",
+        "POST /v1/agent-runs/{runId}/wake-inbox:ack",
     }
 )
 
@@ -475,6 +478,17 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-runs/ar-missing/resume",
         None,
+    ),
+    # 0.3.0 · S2c1 · progress + wake inbox ack（run 不存在 ⇒ 404）
+    "POST /v1/agent-runs/{runId}/progress": (
+        "POST",
+        "/v1/agent-runs/ar-missing/progress",
+        {"attempt_id": "att-missing", "step": "sample-step", "summary": "sample"},
+    ),
+    "POST /v1/agent-runs/{runId}/wake-inbox:ack": (
+        "POST",
+        "/v1/agent-runs/ar-missing/wake-inbox:ack",
+        {"all": True},
     ),
 }
 

@@ -1381,6 +1381,286 @@ def get_agent_run(
     }
 
 
+def get_agent_run_tree(
+    conn: sqlite3.Connection, run_id: str, uid: str
+) -> dict[str, Any] | None:
+    """``GET /v1/agent-runs/{runId}/tree`` —— 以该 run 为根的子树（owner 隔离）。
+
+    节点字段：``name``（树内路径，按 role 分段；同 role 兄弟带 ``#2`` 后缀）、
+    ``role`` / ``status`` / ``attempt_no`` / ``latest_step`` / ``latest_progress``
+    （最新 ``run.progress`` 摘要）/ ``waiting_reason`` / ``created_at_ms`` /
+    ``started_at_ms`` / ``ended_at_ms``。**不**返回路由快照 / manifest 正文 /
+    完整对话等内部字段。根 run 不可见 ⇒ ``None``（调用方回 404）。
+    """
+    row = _agent_run_row(conn, run_id, uid)
+    if row is None:
+        return None
+    root = branch_store.run_to_dict(row)
+    runs: list[dict[str, Any]] = []
+    if guard.has_table(conn, "agent_runs"):
+        rows = conn.execute(
+            "SELECT * FROM agent_runs WHERE root_run_id = ?"
+            " ORDER BY created_at_ms ASC, run_id ASC",
+            (str(root["root_run_id"]),),
+        ).fetchall()
+        runs = [
+            item
+            for item in (branch_store.run_to_dict(r) for r in rows)
+            if _run_node_visible(item, uid)
+        ]
+    nodes = _project_run_tree(
+        conn,
+        runs,
+        root_ids=[str(root["run_id"])],
+        fallback_roots=False,
+    )
+    return {
+        "root_run_id": str(root["run_id"]),
+        "branch_id": root.get("branch_id"),
+        "nodes": nodes,
+        "count": len(nodes),
+    }
+
+
+def get_agent_branch_tree(
+    conn: sqlite3.Connection, branch_id: str, uid: str
+) -> dict[str, Any] | None:
+    """``GET /v1/agent-branches/{branchId}/tree`` —— 分支 + 挂在该分支的 runs 森林。
+
+    根节点 = 直接挂在分支上的 run（``branch_id`` 命中）；子节点 = 沿
+    ``parent_run_id`` 的后代。每个节点与 ``GET /v1/agent-runs/{runId}/tree`` 同形，
+    额外带 ``is_current``（是否分支的 ``current_run_id``）。分支不可见 ⇒ ``None``。
+    """
+    row = _agent_branch_row(conn, branch_id, uid)
+    if row is None:
+        return None
+    branch = branch_store.branch_to_dict(row)
+    branch_id_s = str(branch["branch_id"])
+    runs: list[dict[str, Any]] = []
+    branch_roots: list[str] = []
+    if guard.has_table(conn, "agent_runs"):
+        root_rows = conn.execute(
+            "SELECT * FROM agent_runs WHERE branch_id = ? ORDER BY created_at_ms ASC, run_id ASC",
+            (branch_id_s,),
+        ).fetchall()
+        branch_runs = [
+            item
+            for item in (branch_store.run_to_dict(r) for r in root_rows)
+            if _run_node_visible(item, uid)
+        ]
+        branch_roots = [str(item["run_id"]) for item in branch_runs]
+        by_id = {str(item["run_id"]): item for item in branch_runs}
+        root_ids = sorted({str(item["root_run_id"]) for item in branch_runs})
+        if root_ids:
+            marks = ",".join("?" for _ in root_ids)
+            tree_rows = conn.execute(
+                f"SELECT * FROM agent_runs WHERE root_run_id IN ({marks})"
+                " ORDER BY created_at_ms ASC, run_id ASC",
+                tuple(root_ids),
+            ).fetchall()
+            children: dict[str, list[dict[str, Any]]] = {}
+            for r in tree_rows:
+                item = branch_store.run_to_dict(r)
+                if not _run_node_visible(item, uid):
+                    continue
+                rid = str(item["run_id"])
+                by_id.setdefault(rid, item)
+                pid = str(item.get("parent_run_id") or "")
+                if pid:
+                    children.setdefault(pid, []).append(item)
+            # 只保留 branch 根 + 其后代（BFS；按创建顺序）
+            frontier = list(branch_roots)
+            seen = set(frontier)
+            while frontier:
+                nxt: list[str] = []
+                for rid in frontier:
+                    for child in children.get(rid, []):
+                        cid = str(child["run_id"])
+                        if cid in seen:
+                            continue
+                        seen.add(cid)
+                        nxt.append(cid)
+                frontier = nxt
+            runs = [by_id[rid] for rid in branch_roots] + [
+                by_id[rid] for rid in seen if rid not in set(branch_roots)
+            ]
+            runs.sort(key=lambda item: (int(item.get("created_at_ms") or 0), str(item.get("run_id"))))
+    nodes = _project_run_tree(
+        conn,
+        runs,
+        root_ids=branch_roots,
+        fallback_roots=False,
+        current_run_id=str(branch.get("current_run_id") or ""),
+    )
+    return {
+        "branch": branch,
+        "run_ids": branch_roots,
+        "nodes": nodes,
+        "count": len(nodes),
+    }
+
+
+def _run_node_visible(run: dict[str, Any], uid: str) -> bool:
+    """节点级 owner 隔离：owner_uid 或 created_by_uid 是调用方本人。"""
+    viewer = str(uid or "").strip()
+    if not viewer:
+        return False
+    return (
+        str(run.get("owner_uid") or "") == viewer
+        or str(run.get("created_by_uid") or "") == viewer
+    )
+
+
+def _run_latest_progress(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    """最新一条 ``run.progress`` 事件的摘要（无 ⇒ None）。"""
+    if not guard.has_table(conn, "agent_events"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_events WHERE run_id = ? AND event_type = 'run.progress'"
+        " ORDER BY seq DESC LIMIT 1",
+        (str(run_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    event = branch_store.event_to_dict(row)
+    raw_payload = event.get("payload")
+    payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+    return {
+        "step": str(payload.get("step") or ""),
+        "percent": payload.get("percent"),
+        "summary": str(payload.get("summary") or ""),
+        "attempt_no": payload.get("attempt_no"),
+        "truncated": bool(payload.get("truncated")),
+        "at_ms": int(event.get("created_at_ms") or 0),
+    }
+
+
+def _run_latest_checkpoint_step(conn: sqlite3.Connection, run_id: str) -> str:
+    if not guard.has_table(conn, "agent_checkpoints"):
+        return ""
+    row = conn.execute(
+        "SELECT step_key FROM agent_checkpoints WHERE run_id = ? AND step_key != ''"
+        " ORDER BY seq DESC LIMIT 1",
+        (str(run_id),),
+    ).fetchone()
+    return str(row["step_key"] or "") if row is not None else ""
+
+
+def _run_max_attempt_no(conn: sqlite3.Connection, run_id: str) -> int:
+    if not guard.has_table(conn, "agent_attempts"):
+        return 0
+    row = conn.execute(
+        "SELECT COALESCE(MAX(attempt_no), 0) AS n FROM agent_attempts WHERE run_id = ?",
+        (str(run_id),),
+    ).fetchone()
+    return int(row["n"] or 0) if row is not None else 0
+
+
+def _run_tree_node(
+    conn: sqlite3.Connection,
+    run: dict[str, Any],
+    *,
+    name: str,
+    depth: int,
+    is_current: bool,
+) -> dict[str, Any]:
+    run_id = str(run["run_id"])
+    progress = _run_latest_progress(conn, run_id)
+    step = str((progress or {}).get("step") or "")
+    if not step:
+        step = _run_latest_checkpoint_step(conn, run_id)
+    return {
+        "run_id": run_id,
+        "parent_run_id": run.get("parent_run_id"),
+        "name": name,
+        "depth": depth,
+        "role": str(run.get("role") or "executor"),
+        "status": str(run.get("status") or ""),
+        "attempt_no": _run_max_attempt_no(conn, run_id),
+        "latest_step": step,
+        "latest_progress": progress,
+        "waiting_reason": str(run.get("waiting_reason") or ""),
+        "branch_id": run.get("branch_id"),
+        "created_at_ms": int(run.get("created_at_ms") or 0),
+        "started_at_ms": run.get("started_at_ms"),
+        "ended_at_ms": run.get("ended_at_ms"),
+        "is_current": bool(is_current),
+    }
+
+
+def _project_run_tree(
+    conn: sqlite3.Connection,
+    runs: list[dict[str, Any]],
+    *,
+    root_ids: list[str],
+    fallback_roots: bool,
+    current_run_id: str = "",
+) -> list[dict[str, Any]]:
+    """把 run 列表投影成带 ``name``（树内路径）的子森林（按创建顺序 DFS）。"""
+    by_id: dict[str, dict[str, Any]] = {str(item["run_id"]): item for item in runs}
+    children: dict[str, list[str]] = {}
+    for item in runs:
+        rid = str(item["run_id"])
+        pid = str(item.get("parent_run_id") or "")
+        if pid and pid in by_id and pid != rid:
+            children.setdefault(pid, []).append(rid)
+    roots = [rid for rid in root_ids if rid in by_id]
+    if fallback_roots:
+        seen_roots = set(roots)
+        for item in runs:
+            rid = str(item["run_id"])
+            pid = str(item.get("parent_run_id") or "")
+            if rid in seen_roots or (pid and pid in by_id):
+                continue
+            roots.append(rid)
+            seen_roots.add(rid)
+    nodes: list[dict[str, Any]] = []
+    visited: set[str] = set()
+
+    def _segments(sibling_ids: list[str]) -> dict[str, str]:
+        bases: dict[str, str] = {}
+        for rid in sibling_ids:
+            role = str(by_id[rid].get("role") or "run") or "run"
+            bases[rid] = role
+        counts: dict[str, int] = {}
+        for base in bases.values():
+            counts[base] = counts.get(base, 0) + 1
+        used: dict[str, int] = {}
+        out: dict[str, str] = {}
+        for rid in sibling_ids:
+            base = bases[rid]
+            if counts[base] <= 1:
+                out[rid] = base
+                continue
+            used[base] = used.get(base, 0) + 1
+            out[rid] = base if used[base] == 1 else f"{base}#{used[base]}"
+        return out
+
+    def _walk(sibling_ids: list[str], parent_path: str, depth: int) -> None:
+        segs = _segments(sibling_ids)
+        for rid in sibling_ids:
+            if rid in visited:
+                continue
+            visited.add(rid)
+            item = by_id[rid]
+            name = f"{parent_path}/{segs[rid]}" if parent_path else segs[rid]
+            nodes.append(
+                _run_tree_node(
+                    conn,
+                    item,
+                    name=name,
+                    depth=depth,
+                    is_current=(rid == current_run_id),
+                )
+            )
+            kids = children.get(rid) or []
+            if kids:
+                _walk(kids, name, depth + 1)
+
+    _walk(roots, "", 0)
+    return nodes
+
+
 __all__ = [
     "ACTION_PROJECT_READ",
     "ACTION_STORY_READ",
@@ -1389,7 +1669,9 @@ __all__ = [
     "decode_keyset",
     "get_agent_branch",
     "get_agent_branch_audit",
+    "get_agent_branch_tree",
     "get_agent_run",
+    "get_agent_run_tree",
     "list_agent_branches",
     "list_agent_runs",
     "get_issue",

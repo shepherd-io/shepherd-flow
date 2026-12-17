@@ -3496,6 +3496,208 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  # ── 0.3.0 · S2c1 · 观测与干预面：tree / wait / progress / wake inbox ──
+
+  /v1/agent-branches/{branchId}/tree:
+    get:
+      tags: [read]
+      summary: 分支树（branch + 挂在该分支的 runs 森林）
+      description: |
+        根节点 = 直接挂在分支上的 run（branch_id 命中）；子节点 = 沿 parent_run_id
+        的后代（按创建顺序 DFS）。每个节点带树内路径 name、role、status、attempt_no、
+        最新 progress / step、waiting_reason、时间戳与 is_current。
+        不返回路由快照 / manifest 正文 / 完整对话等内部字段；不可见 ⇒ 404
+        `agent_branch_not_found`。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchTree"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/tree:
+    get:
+      tags: [read]
+      summary: run 子树（以该 run 为根的后代；节点带树内路径 name）
+      description: |
+        owner 隔离（节点级 owner_uid / created_by_uid 过滤）；不可见与不存在同码 404
+        `agent_run_not_found`。不返回路由快照 / manifest 正文 / 完整对话。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunTree"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/wait:
+    get:
+      tags: [read]
+      summary: 长轮询等待 run 到终态 / 可操作 waiting
+      description: |
+        每 `poll_ms` 重新读一次 run；到终态（succeeded / failed / cancelled）或
+        可操作 waiting（needs_input / approval / budget_exhausted）立即返回
+        （timed_out=false），否则到 `timeout_ms` 返回 timed_out=true。
+        owner 隔离：不可见 ⇒ 404 `agent_run_not_found`。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+        - name: timeout_ms
+          in: query
+          schema: {type: integer, minimum: 0, maximum: 120000, default: 30000}
+        - name: poll_ms
+          in: query
+          schema: {type: integer, minimum: 20, maximum: 5000, default: 200}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunWait"}
+        "400":
+          description: 未知参数 / 非法数值（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/wake-inbox:
+    get:
+      tags: [read]
+      summary: 父 run 的唤醒收件箱（子 run 终态 / 可操作 waiting 的通知）
+      description: |
+        默认只返回未 ack 的行；`include_consumed=true` 含已消费 / 已 ack 的行。
+        按 (created_at_ms, wake_id) 升序。owner 隔离：不可见 ⇒ 404
+        `agent_run_not_found`。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+        - name: include_consumed
+          in: query
+          schema: {type: boolean, default: false}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 500, default: 200}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentWakeInbox"}
+        "400":
+          description: 未知参数 / 非法数值（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/progress:
+    post:
+      tags: [run]
+      summary: worker 在步骤边界写进度事件（append-only；不改 run.status）
+      description: |
+        只允许当前 active attempt 的授权 worker 写（旧 / 过期 attempt ⇒ 409
+        `stale_attempt`）。只收步骤摘要（step / summary / percent?），不存 CoT 或
+        完整对话；摘要超长截断（step 120 / summary 500，truncated=true），命中密钥
+        模式 ⇒ 400 `progress_secret_detected`（不落库）。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [attempt_id, step, summary]
+              properties:
+                attempt_id: {type: string}
+                step: {type: string}
+                summary: {type: string}
+                percent: {type: [number, "null"], minimum: 0, maximum: 100}
+      responses:
+        "201":
+          description: 已写入 run.progress 事件
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunProgressResult"}
+        "400":
+          description: 参数非法 / 摘要命中密钥模式（invalid_argument / progress_secret_detected）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 旧 / 过期 attempt（stale_attempt）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/wake-inbox:ack:
+    post:
+      tags: [run]
+      summary: ack 父 run 的唤醒收件箱（按 wake_id / wake_ids 或 all=true）
+      description: |
+        只作用于本 run 名下的行；跨 run 的 wake_id 进 missing_wake_ids；已 ack 的
+        保留首次时间（幂等，进 already_acked_wake_ids）。owner 隔离：不可见 ⇒ 404
+        `agent_run_not_found`。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                wake_id: {type: string}
+                wake_ids: {type: array, items: {type: string}}
+                all: {type: boolean, default: false}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentWakeAckResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
 components:
   securitySchemes:
     bearerAuth:
@@ -3737,6 +3939,8 @@ components:
             - env_failed
             - env_drift
             - env_fingerprint_failed
+            # 0.3.0 · S2c1 · progress 摘要命中密钥 / 凭据模式
+            - progress_secret_detected
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
@@ -5637,3 +5841,120 @@ components:
               run_id: {type: string}
               budget: {type: object}
               used: {type: object}
+
+    # ── 0.3.0 · S2c1 · 观测与干预面 ──────────────────────────────────
+
+    AgentRunProgressSummary:
+      type: object
+      description: 最近一条 run.progress 的摘要（不存 CoT / 完整对话）。
+      properties:
+        step: {type: string}
+        percent: {type: [number, "null"]}
+        summary: {type: string}
+        attempt_no: {type: [integer, "null"]}
+        truncated: {type: boolean}
+        at_ms: {type: integer}
+
+    AgentRunTreeNode:
+      type: object
+      description: 树节点（树内路径 name + 事实摘要；不含路由快照 / manifest 正文）。
+      required: [run_id, name, depth, role, status, attempt_no, latest_step]
+      properties:
+        run_id: {type: string}
+        parent_run_id: {type: [string, "null"]}
+        name: {type: string}
+        depth: {type: integer}
+        role: {type: string}
+        status: {type: string}
+        attempt_no: {type: integer}
+        latest_step: {type: string}
+        latest_progress:
+          oneOf:
+            - $ref: "#/components/schemas/AgentRunProgressSummary"
+            - type: "null"
+        waiting_reason: {type: string}
+        branch_id: {type: [string, "null"]}
+        created_at_ms: {type: integer}
+        started_at_ms: {type: [integer, "null"]}
+        ended_at_ms: {type: [integer, "null"]}
+        is_current: {type: boolean}
+
+    AgentRunTree:
+      type: object
+      required: [root_run_id, nodes, count]
+      properties:
+        root_run_id: {type: string}
+        branch_id: {type: [string, "null"]}
+        nodes:
+          type: array
+          items: {$ref: "#/components/schemas/AgentRunTreeNode"}
+        count: {type: integer}
+
+    AgentBranchTree:
+      type: object
+      required: [branch, run_ids, nodes, count]
+      properties:
+        branch: {$ref: "#/components/schemas/AgentBranch"}
+        run_ids: {type: array, items: {type: string}}
+        nodes:
+          type: array
+          items: {$ref: "#/components/schemas/AgentRunTreeNode"}
+        count: {type: integer}
+
+    AgentRunWait:
+      type: object
+      required: [run, status, terminal, actionable, timed_out, waited_ms, wake_pending_count]
+      properties:
+        run: {$ref: "#/components/schemas/AgentRun"}
+        status: {type: string}
+        waiting_reason: {type: string}
+        terminal: {type: boolean}
+        actionable: {type: boolean}
+        timed_out: {type: boolean}
+        waited_ms: {type: integer}
+        wake_pending_count: {type: integer}
+
+    AgentWakeItem:
+      type: object
+      required: [wake_id, run_id, source_run_id, event_id, kind, payload, created_at_ms]
+      properties:
+        wake_id: {type: string}
+        run_id: {type: string}
+        source_run_id: {type: string}
+        event_id: {type: string}
+        kind: {type: string}
+        payload: {type: object}
+        created_at_ms: {type: integer}
+        consumed_at_ms: {type: [integer, "null"]}
+        acked_at_ms: {type: [integer, "null"]}
+
+    AgentWakeInbox:
+      type: object
+      required: [run_id, items, pending_count]
+      properties:
+        run_id: {type: string}
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/AgentWakeItem"}
+        pending_count: {type: integer}
+
+    AgentWakeAckResult:
+      type: object
+      required: [run_id, acked_wake_ids, already_acked_wake_ids, missing_wake_ids, pending_count]
+      properties:
+        run_id: {type: string}
+        acked_wake_ids: {type: array, items: {type: string}}
+        already_acked_wake_ids: {type: array, items: {type: string}}
+        missing_wake_ids: {type: array, items: {type: string}}
+        pending_count: {type: integer}
+
+    AgentRunProgressResult:
+      type: object
+      required: [event, run_id, step, percent, summary, truncated]
+      properties:
+        event: {$ref: "#/components/schemas/AgentEvent"}
+        run_id: {type: string}
+        step: {type: string}
+        percent: {type: [number, "null"]}
+        summary: {type: string}
+        truncated: {type: boolean}

@@ -112,6 +112,7 @@ _ID_PREFIXES: dict[str, str] = {
     "effect": "aef_",
     "event": "aev_",
     "merge": "abm_",
+    "wake": "awi_",
 }
 
 
@@ -160,6 +161,10 @@ def new_event_id(now_ms: int | None = None) -> str:
 
 def new_merge_id(now_ms: int | None = None) -> str:
     return _new_id("merge", int(now_ms if now_ms is not None else guard.now_ms()))
+
+
+def new_wake_id(now_ms: int | None = None) -> str:
+    return _new_id("wake", int(now_ms if now_ms is not None else guard.now_ms()))
 
 
 # ── 行 → 对外投影（键名去 ``_json``、值解码；缺列 ⇒ 默认值） ─────────────
@@ -386,6 +391,20 @@ def event_to_dict(row: Any) -> dict[str, Any]:
         "actor_uid": _text(row, "actor_uid"),
         "payload": _json(row, "payload", {}),
         "created_at_ms": _int(row, "created_at_ms"),
+    }
+
+
+def wake_to_dict(row: Any) -> dict[str, Any]:
+    return {
+        "wake_id": _text(row, "wake_id"),
+        "run_id": _text(row, "run_id"),
+        "source_run_id": _text(row, "source_run_id"),
+        "event_id": _text(row, "event_id"),
+        "kind": _text(row, "kind"),
+        "payload": _json(row, "payload", {}),
+        "created_at_ms": _int(row, "created_at_ms"),
+        "consumed_at_ms": _opt_int(row, "consumed_at_ms"),
+        "acked_at_ms": _opt_int(row, "acked_at_ms"),
     }
 
 
@@ -1735,6 +1754,164 @@ def list_merges(conn: sqlite3.Connection, branch_id: str) -> list[dict[str, Any]
     return [merge_to_dict(row) for row in rows]
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Wake inbox（agent_wake_inbox · 0.3.0 S2c）
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def insert_wake(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    source_run_id: str,
+    event_id: str,
+    kind: str,
+    payload: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+    commit: bool = True,
+) -> dict[str, Any] | None:
+    """投递一条 wake（``(run_id, source_run_id, event_id)`` 去重）。
+
+    重复（同一子 run 同一事件）⇒ ``INSERT OR IGNORE`` 不写行、返回 ``None``；
+    新投递返回入库后的行（已解码）。
+    """
+    _require_table(conn, "agent_wake_inbox")
+    stamp = int(now_ms if now_ms is not None else guard.now_ms())
+    wake_id = new_wake_id(stamp)
+    cursor = conn.execute(
+        "INSERT OR IGNORE INTO agent_wake_inbox"
+        " (wake_id, run_id, source_run_id, event_id, kind, payload_json,"
+        "  created_at_ms, consumed_at_ms, acked_at_ms)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+        (
+            wake_id,
+            str(run_id),
+            str(source_run_id),
+            str(event_id),
+            str(kind),
+            guard.dumps(dict(payload or {})),
+            stamp,
+        ),
+    )
+    inserted = int(cursor.rowcount or 0) > 0
+    _commit(conn, commit)
+    if not inserted:
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_wake_inbox WHERE wake_id = ?", (wake_id,)
+    ).fetchone()
+    return wake_to_dict(row) if row is not None else None
+
+
+def list_wake_inbox(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    include_consumed: bool = False,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """读取接收方 run 的收件箱。
+
+    默认只返回**未 ack**（``acked_at_ms IS NULL``）；``include_consumed=True``
+    返回全部（含已消费 / 已 ack）。按 ``(created_at_ms, wake_id)`` 升序。
+    """
+    if not guard.has_table(conn, "agent_wake_inbox"):
+        return []
+    clause = "" if include_consumed else " AND acked_at_ms IS NULL"
+    rows = conn.execute(
+        "SELECT * FROM agent_wake_inbox WHERE run_id = ?"
+        + clause
+        + " ORDER BY created_at_ms ASC, wake_id ASC LIMIT ?",
+        (str(run_id), max(1, int(limit))),
+    ).fetchall()
+    return [wake_to_dict(row) for row in rows]
+
+
+def count_pending_wake(conn: sqlite3.Connection, run_id: str) -> int:
+    if not guard.has_table(conn, "agent_wake_inbox"):
+        return 0
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM agent_wake_inbox"
+        " WHERE run_id = ? AND acked_at_ms IS NULL",
+        (str(run_id),),
+    ).fetchone()
+    return int(row["n"] or 0) if row is not None else 0
+
+
+def mark_wake_consumed(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    now_ms: int,
+    commit: bool = True,
+) -> int:
+    """接收方被 claim / resume 时消费收件箱：只给未消费行写 ``consumed_at_ms``。"""
+    if not guard.has_table(conn, "agent_wake_inbox"):
+        return 0
+    cursor = conn.execute(
+        "UPDATE agent_wake_inbox SET consumed_at_ms = ?"
+        " WHERE run_id = ? AND consumed_at_ms IS NULL",
+        (int(now_ms), str(run_id)),
+    )
+    _commit(conn, commit)
+    return int(cursor.rowcount or 0)
+
+
+def ack_wake_inbox(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    wake_ids: Iterable[str] | None = None,
+    ack_all: bool = False,
+    now_ms: int,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """按 wake_id 或全部 ack（只作用于 ``run_id`` 名下的行，跨 run 不越权）。
+
+    幂等：已 ack 的不改 ``acked_at_ms``（首次 ack 时间保留），只回报
+    ``already_acked_wake_ids``；不属于本 run 的 id 回报 ``missing_wake_ids``。
+    """
+    _require_table(conn, "agent_wake_inbox")
+    stamp = int(now_ms)
+    rows = conn.execute(
+        "SELECT wake_id, acked_at_ms FROM agent_wake_inbox"
+        " WHERE run_id = ? ORDER BY created_at_ms ASC, wake_id ASC",
+        (str(run_id),),
+    ).fetchall()
+    by_id = {str(row["wake_id"]): row["acked_at_ms"] for row in rows}
+    if ack_all:
+        targets = list(by_id)
+    else:
+        targets = [str(item).strip() for item in (wake_ids or []) if str(item).strip()]
+    acked: list[str] = []
+    already: list[str] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+    for wake_id in targets:
+        if wake_id in seen:
+            continue
+        seen.add(wake_id)
+        if wake_id not in by_id:
+            missing.append(wake_id)
+            continue
+        if by_id[wake_id] is not None:
+            already.append(wake_id)
+            continue
+        conn.execute(
+            "UPDATE agent_wake_inbox SET acked_at_ms = ?"
+            " WHERE wake_id = ? AND run_id = ? AND acked_at_ms IS NULL",
+            (stamp, wake_id, str(run_id)),
+        )
+        acked.append(wake_id)
+    _commit(conn, commit)
+    return {
+        "acked_wake_ids": acked,
+        "already_acked_wake_ids": already,
+        "missing_wake_ids": missing,
+        "pending_count": count_pending_wake(conn, run_id),
+    }
+
+
 __all__ = [
     "ACCEPTANCE_STATES",
     "ASSIGNEE_KINDS",
@@ -1761,11 +1938,13 @@ __all__ = [
     "VersionConflict",
     "WAITING_REASONS",
     "acceptance_to_dict",
+    "ack_wake_inbox",
     "append_event",
     "attempt_to_dict",
     "branch_to_dict",
     "branch_visibility_clause",
     "checkpoint_to_dict",
+    "count_pending_wake",
     "create_attempt",
     "create_branch",
     "create_checkpoint",
@@ -1781,6 +1960,7 @@ __all__ = [
     "get_run",
     "handoff_to_dict",
     "has_unknown_effect",
+    "insert_wake",
     "list_acceptances",
     "list_attempts",
     "list_branches",
@@ -1790,8 +1970,10 @@ __all__ = [
     "list_handoffs",
     "list_merges",
     "list_runs",
+    "list_wake_inbox",
     "mark_checkpoint_invalid",
     "mark_checkpoint_verified",
+    "mark_wake_consumed",
     "merge_to_dict",
     "new_attempt_id",
     "new_branch_id",
@@ -1800,6 +1982,7 @@ __all__ = [
     "new_event_id",
     "new_merge_id",
     "new_run_id",
+    "new_wake_id",
     "record_effect_intent",
     "record_merge",
     "resolve_effect",
@@ -1808,4 +1991,5 @@ __all__ = [
     "update_attempt",
     "update_branch",
     "update_run",
+    "wake_to_dict",
 ]

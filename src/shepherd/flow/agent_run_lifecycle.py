@@ -62,6 +62,7 @@ from shepherd.flow import agent_branch_store as store
 from shepherd.flow import agent_branch_workspace as workspace
 from shepherd.flow import agent_run_context as context_sel
 from shepherd.flow import agent_run_routes as route_sel
+from shepherd.flow import agent_wake_inbox as wake_inbox
 
 # ── 稳定错误码（与 ``flow/commands.py`` / ``api/errors.py`` 同一字面量）───────
 
@@ -107,6 +108,8 @@ CODE_ENV_DRIFT = branch_env.CODE_ENV_DRIFT
 CODE_ENV_RECIPE_NOT_FOUND = branch_env.CODE_ENV_RECIPE_NOT_FOUND
 CODE_ENV_RECIPE_INVALID = branch_env.CODE_ENV_RECIPE_INVALID
 CODE_ENV_FINGERPRINT_FAILED = branch_env.CODE_ENV_FINGERPRINT_FAILED
+#: S2c1 · progress 摘要命中密钥 / 凭据模式。
+CODE_PROGRESS_SECRET_DETECTED = "progress_secret_detected"
 
 # ── 租约 / capability 策略常量 ─────────────────────────────────────────────
 
@@ -154,6 +157,12 @@ EVENT_RUN_RESUMED = "run.resumed"
 EVENT_CONTEXT_MANIFEST_CREATED = "context.manifest_created"
 #: S2b2：run 挂到分支时写的事件（携带 branch_id / workspace_ref / head_commit）。
 EVENT_BRANCH_LINKED = "branch.linked"
+#: S2c1：worker 在步骤边界写进度（只进 append-only 事件，不写回 run.status）。
+EVENT_RUN_PROGRESS = "run.progress"
+
+#: S2c1 · progress 摘要边界：步骤名 / 摘要截断上限（不存 CoT，不存完整对话）。
+MAX_PROGRESS_STEP_LEN = 120
+MAX_PROGRESS_SUMMARY_LEN = 500
 
 
 @dataclass(frozen=True)
@@ -400,8 +409,8 @@ def _require_live_attempt(
 
 
 def _child_append(conn: sqlite3.Connection, run_id: str, event_type: str, payload: dict[str, Any],
-                  *, actor_uid: str, now_ms: int) -> None:
-    store.append_event(
+                  *, actor_uid: str, now_ms: int) -> dict[str, Any]:
+    return store.append_event(
         conn, run_id, event_type, actor_uid=actor_uid, payload=payload,
         now_ms=int(now_ms), commit=False,
     )
@@ -945,6 +954,9 @@ def claim_run(
             reason=type(exc).__name__,
         )
     conn.execute("RELEASE SAVEPOINT agent_run_claim")
+    # S2c1：父崩溃恢复（reclaim / 首次启动）时补齐子 run 缺失的 wake 行，并消费本 run 的收件箱。
+    wake_inbox.backfill_for_parent(conn, run["run_id"], now_ms=stamp, commit=False)
+    wake_inbox.mark_consumed(conn, run["run_id"], now_ms=stamp, commit=False)
     return {"run": run_after, "attempt": attempt}
 
 
@@ -1076,7 +1088,7 @@ def finish_attempt(
         payload["waiting_reason"] = reason
     if target == "failed":
         payload["error_code"] = code
-    _child_append(
+    event = _child_append(
         conn,
         run["run_id"],
         f"run.{target}",
@@ -1084,6 +1096,17 @@ def finish_attempt(
         actor_uid=str(viewer_uid),
         now_ms=stamp,
     )
+    # S2c1：子 run 到终态或可操作 waiting ⇒ 投递父 run wake inbox（去重；不级联）。
+    if wake_inbox.is_wake_state(target, reason):
+        wake_inbox.deliver_for_run(
+            conn,
+            run_after,
+            event_id=str(event.get("event_id") or ""),
+            kind=f"run.{target}",
+            payload=payload,
+            now_ms=stamp,
+            commit=False,
+        )
     return {"run": run_after, "attempt": attempt_after}
 
 
@@ -1161,7 +1184,7 @@ def cancel_run(
             error_summary=note or "cancelled",
             commit=False,
         )
-        _child_append(
+        event = _child_append(
             conn,
             rid,
             EVENT_RUN_CANCELLED,
@@ -1176,6 +1199,23 @@ def cancel_run(
             actor_uid=str(viewer_uid),
             now_ms=stamp,
         )
+        # S2c1：被取消的子 run 也到终态 ⇒ 投递父 run wake inbox（去重）。
+        if str(run.get("parent_run_id") or "").strip():
+            wake_inbox.deliver_for_run(
+                conn,
+                run,
+                event_id=str(event.get("event_id") or ""),
+                kind=EVENT_RUN_CANCELLED,
+                payload={
+                    "previous_status": status,
+                    "status": "cancelled",
+                    "cascade": bool(cascade),
+                    "reason": note,
+                    "parent_run_id": run.get("parent_run_id"),
+                },
+                now_ms=stamp,
+                commit=False,
+            )
         cancelled.append(rid)
     current = store.get_run(conn, root_id) or root
     return {
@@ -1947,7 +1987,109 @@ def resume_run(
         actor_uid=str(viewer_uid),
         now_ms=stamp,
     )
+    # S2c1：父崩溃恢复（resume）时按 parent 扫子 run 补齐缺失 wake 行，并消费本 run 的收件箱。
+    wake_inbox.backfill_for_parent(conn, run_id_s, now_ms=stamp, commit=False)
+    wake_inbox.mark_consumed(conn, run_id_s, now_ms=stamp, commit=False)
     return {"run": run_after, "attempt": attempt, "checkpoint": cp}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# S2c1 · progress 事件（步骤边界；只写 append-only 事件，不写回 run.status）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def _progress_text(value: Any, *, field_name: str, max_len: int) -> tuple[str, bool]:
+    """校验 + 截断一条进度文本（必填、非空、无密钥模式；超长截断）。"""
+    if not isinstance(value, str):
+        _raise(CODE_INVALID_ARGUMENT, f"{field_name}_not_string", field=field_name)
+    text = value.strip()
+    if not text:
+        _raise(CODE_INVALID_ARGUMENT, f"{field_name}_required", field=field_name)
+    hit = context_sel.detect_secret_pattern(text)
+    if hit:
+        _raise(
+            CODE_PROGRESS_SECRET_DETECTED,
+            f"{field_name} 命中密钥 / 凭据模式：{hit}",
+            field=field_name,
+            pattern=hit,
+        )
+    truncated = len(text) > max_len
+    if truncated:
+        text = text[:max_len]
+    return text, truncated
+
+
+def _progress_percent(value: Any) -> int | float | None:
+    """``percent`` 可缺省；给了就必须是 [0, 100] 的数字（拒绝 bool / NaN / 字符串）。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _raise(CODE_INVALID_ARGUMENT, "percent_not_number", field="percent")
+    number = float(value)
+    if number != number or number < 0 or number > 100:
+        _raise(CODE_INVALID_ARGUMENT, "percent_out_of_range", field="percent")
+    if number.is_integer():
+        return int(number)
+    return round(number, 2)
+
+
+def record_progress(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    attempt_id: str,
+    step: Any,
+    summary: Any,
+    percent: Any = None,
+    now_ms: int,
+) -> dict[str, Any]:
+    """``POST /v1/agent-runs/{runId}/progress`` —— worker 在步骤边界写进度事件。
+
+    - 只允许**当前 active attempt** 的授权 worker 写（旧 / 过期 attempt ⇒
+      ``stale_attempt``；owner 隔离 ⇒ ``agent_run_not_found``）；
+    - append-only 写 ``agent_events``（``run.progress``）；**不**改 ``run.status`` /
+      ``version``（进度不是状态迁移）；
+    - 只收步骤摘要（``step`` / ``percent?`` / ``summary``），**不存 CoT / 完整对话**；
+      摘要截断到 :data:`MAX_PROGRESS_SUMMARY_LEN`，命中密钥模式一律 400
+      ``progress_secret_detected``。
+    """
+    stamp = int(now_ms)
+    step_text, step_truncated = _progress_text(
+        step, field_name="step", max_len=MAX_PROGRESS_STEP_LEN
+    )
+    summary_text, summary_truncated = _progress_text(
+        summary, field_name="summary", max_len=MAX_PROGRESS_SUMMARY_LEN
+    )
+    pct = _progress_percent(percent)
+    run = _require_run(conn, run_id, viewer_uid)
+    attempt = _require_live_attempt(conn, run, attempt_id, now_ms=stamp)
+    truncated = bool(step_truncated or summary_truncated)
+    payload: dict[str, Any] = {
+        "step": step_text,
+        "percent": pct,
+        "summary": summary_text,
+        "attempt_id": str(attempt["attempt_id"]),
+        "attempt_no": attempt.get("attempt_no"),
+        "truncated": truncated,
+    }
+    event = store.append_event(
+        conn,
+        run["run_id"],
+        EVENT_RUN_PROGRESS,
+        actor_uid=str(viewer_uid),
+        payload=payload,
+        now_ms=stamp,
+        commit=False,
+    )
+    return {
+        "event": event,
+        "run_id": str(run["run_id"]),
+        "step": step_text,
+        "percent": pct,
+        "summary": summary_text,
+        "truncated": truncated,
+    }
 
 
 __all__ = [
@@ -1960,6 +2102,8 @@ __all__ = [
     "CODE_CONTEXT_MANIFEST_TAMPERED",
     "CODE_CONTEXT_PATH_TRAVERSAL",
     "CODE_CONTEXT_SECRET_DETECTED",
+    "CODE_ENV_FINGERPRINT_FAILED",
+    "CODE_PROGRESS_SECRET_DETECTED",
     "EVENT_ATTEMPT_STALE",
     "EVENT_CHECKPOINT_CREATED",
     "EVENT_CHECKPOINT_INVALIDATED",
@@ -1976,6 +2120,7 @@ __all__ = [
     "EVENT_RUN_INTERRUPTED",
     "EVENT_RUN_PAUSED",
     "EVENT_RUN_PAUSE_REQUESTED",
+    "EVENT_RUN_PROGRESS",
     "EVENT_RUN_RESUMED",
     "EVENT_RUN_SUCCEEDED",
     "EVENT_RUN_WAITING",
@@ -1983,6 +2128,8 @@ __all__ = [
     "HEARTBEAT_INTERVAL_MS",
     "LEASE_MS",
     "LifecycleError",
+    "MAX_PROGRESS_STEP_LEN",
+    "MAX_PROGRESS_SUMMARY_LEN",
     "PROVIDERS_SUPPORTED",
     "RUN_CLAIMABLE_STATUSES",
     "RUN_RESUMABLE_STATUSES",
@@ -2001,6 +2148,7 @@ __all__ = [
     "preview_context",
     "reconcile_effect",
     "record_effect_intent",
+    "record_progress",
     "require_provider",
     "resolve_effect",
     "resume_run",
