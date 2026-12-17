@@ -3912,6 +3912,176 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/agent-branches/{branchId}/acceptance-tasks:
+    get:
+      tags: [read]
+      summary: 分支的验收任务列表（owner 隔离；含历史 decided）
+      description: |
+        分支不存在 / 不可见 ⇒ 404 `agent_branch_not_found`。返回该分支所有 handoff 上的
+        验收任务（`acceptance_tasks`，含已决定与历史记录），按创建时间升序。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchAcceptanceList"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    post:
+      tags: [run]
+      summary: 新建验收任务（submitted branch + 有效 handoff）
+      description: |
+        0.3.0 · S2d2：branch 必须 `submitted` 且存在有效 handoff（head_commit /
+        patch_digest 非空）；写入 `acceptance_tasks`（复用 044 的 `assignee_kind` /
+        `assignee_ref` / `grant_json` / `delivery_id`）并追加 `agent_events`
+        （`acceptance.created`）。
+
+        拒绝规则：
+        - 分支不可见 / 不存在 ⇒ 404 `agent_branch_not_found`；
+        - branch 非 `submitted` ⇒ 409 `branch_not_active`；无有效 handoff ⇒ 409 `handoff_missing`；
+        - 禁止把 producer run 设为 assignee ⇒ 403 `self_acceptance_forbidden`；
+        - 同一 delivery 只允许一个当前 open / in_review 任务 ⇒ 409 `acceptance_already_open`。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AgentBranchAcceptanceCreateRequest"}
+      responses:
+        "201":
+          description: 已创建（open）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchAcceptanceCreateResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: producer run 不能作为验收 assignee（self_acceptance_forbidden）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 状态不允许 / 已有 open 任务 / 缺少 handoff（branch_not_active / acceptance_already_open / handoff_missing / version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-branches/{branchId}/review:
+    post:
+      tags: [run]
+      summary: 提交验收复核结论（pass / reject / undecidable）
+      description: |
+        0.3.0 · S2d2：仅 acceptance task 的 assignee（agent 需匹配 `reviewer_run_id` /
+        `assignee_ref`；human 需匹配 uid）或 solo 分支 owner 可提交；producer run 永远拒绝
+        `self_acceptance_forbidden`（即使 owner 也不行）。
+
+        复核时校验 handoff 的 `head_commit` / `patch_digest` 仍是当前值（branch /
+        worktree 提交变化 ⇒ 409 `acceptance_stale`）；已 decided 的任务不可重复决定 ——
+        同 verdict 幂等返回原结论（200，`deduplicated=true`），不同 verdict ⇒ 409
+        `acceptance_closed`。
+
+        - pass：branch `acceptance_state=accepted`、`state=accepted`、
+          `accepted_head_commit` / `accepted_patch_digest` 固化；acceptance task
+          `state=done`、`verdict=pass`、`decided_at_ms`；
+        - reject：branch `acceptance_state=rejected`、`state=changes_requested`；
+          acceptance task `state=done`、`verdict=reject`；保留记录不覆盖旧结论；
+        - undecidable：task `state=done`、`verdict=undecidable`；branch 保持
+          `submitted` 且 `acceptance_state=pending`（可新建验收任务复核，不得合入）。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AgentBranchReviewRequest"}
+      responses:
+        "200":
+          description: 已决定 / 幂等重放（deduplicated=true）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchReviewResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 非 assignee 且非 solo owner（not_acceptance_assignee）/ producer 自审（self_acceptance_forbidden）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 分支 / 验收任务 / reviewer run 不存在或不可见（agent_branch_not_found / acceptance_not_found / agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 已决定不同结论 / 验收已关闭 / 验收陈旧 / 分支状态不允许（acceptance_closed / acceptance_stale / branch_not_active / version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-branches/{branchId}/rework:
+    post:
+      tags: [run]
+      summary: 返工 —— 同一 branch 起新 executor run
+      description: |
+        0.3.0 · S2d2：仅 `changes_requested`（上次 reject 后）可返工；复用 run 创建语义，
+        `branch_id` 不变，`parent_run_id` 指向 branch 当前 / 上一次 run；不新建 branch；
+        旧 run / handoff / acceptance 保留。新 run 成功后需重新 handoff 与验收，旧
+        acceptance 不自动复用。重复 `request_id` 幂等返回同一 run（200 `created=false`）。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AgentBranchReworkRequest"}
+      responses:
+        "201":
+          description: 已创建新 run（created=true）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchReworkResult"}
+        "200":
+          description: 幂等重放（同一 request_id，created=false）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchReworkResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: 分支不存在或不可见（agent_branch_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 分支不是 changes_requested（rework_not_allowed）/ 版本冲突（version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/agent-branches/{branchId}/pause:
     post:
       tags: [run]
@@ -4348,6 +4518,13 @@ components:
             - handoff_commit_mismatch
             - handoff_head_commit_mismatch
             - handoff_patch_digest_mismatch
+            # 0.3.0 · S2d2 · 验收任务 / 复核结论 / 返工
+            - acceptance_already_open
+            - acceptance_stale
+            - self_acceptance_forbidden
+            - not_acceptance_assignee
+            - handoff_missing
+            - rework_not_allowed
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
@@ -6244,6 +6421,87 @@ components:
         evidence: {type: object}
         created_at_ms: {type: integer}
         decided_at_ms: {type: [integer, "null"]}
+
+    AgentBranchAcceptanceList:
+      type: object
+      description: 分支验收任务列表（owner 隔离；含历史 decided 记录）。
+      required: [branch_id, items]
+      properties:
+        branch_id: {type: string}
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/AgentAcceptance"}
+
+    AgentBranchAcceptanceCreateRequest:
+      type: object
+      required: [assignee_kind, assignee_ref, criteria_version]
+      properties:
+        assignee_kind: {type: string, enum: [agent, human]}
+        assignee_ref:
+          type: string
+          description: agent 为 run_id 或身份；human 为 uid
+        criteria_version: {type: string}
+        grant_json:
+          type: object
+          description: 授权范围（可选；原样落 acceptance_tasks.grant_json）
+
+    AgentBranchAcceptanceCreateResult:
+      type: object
+      required: [branch_id, acceptance, branch_state, acceptance_state]
+      properties:
+        branch_id: {type: string}
+        acceptance: {$ref: "#/components/schemas/AgentAcceptance"}
+        branch_state: {type: string}
+        acceptance_state: {type: string}
+
+    AgentBranchReviewRequest:
+      type: object
+      required: [acceptance_id, verdict, reasons]
+      properties:
+        acceptance_id: {type: string}
+        verdict: {type: string, enum: [pass, reject, undecidable]}
+        reasons:
+          oneOf:
+            - type: string
+            - type: array
+              items: {type: string}
+        evidence_json: {type: object}
+        reviewer_run_id:
+          type: string
+          description: 可选；agent 作为 reviewer 时用于匹配 assignee_ref 并排除 producer 自审
+
+    AgentBranchReviewResult:
+      type: object
+      required: [branch_id, acceptance_id, acceptance, verdict, deduplicated, branch_state, acceptance_state]
+      properties:
+        branch_id: {type: string}
+        acceptance_id: {type: string}
+        acceptance: {$ref: "#/components/schemas/AgentAcceptance"}
+        verdict: {type: [string, "null"]}
+        deduplicated: {type: boolean}
+        branch_state: {type: string}
+        acceptance_state: {type: string}
+        accepted_head_commit: {type: string}
+        accepted_patch_digest: {type: string}
+
+    AgentBranchReworkRequest:
+      type: object
+      properties:
+        reason: {type: string}
+        request_id:
+          type: string
+          description: 幂等键：重复 request_id 返回同一新 run（created=false）
+
+    AgentBranchReworkResult:
+      type: object
+      required: [branch_id, run_id, run, created, parent_run_id, branch_state]
+      properties:
+        branch_id: {type: string}
+        run_id: {type: string}
+        run: {$ref: "#/components/schemas/AgentRun"}
+        created: {type: boolean}
+        parent_run_id: {type: [string, "null"]}
+        branch_state: {type: string}
 
     AgentBranchMerge:
       type: object

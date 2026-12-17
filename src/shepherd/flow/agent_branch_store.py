@@ -88,6 +88,8 @@ HANDOFF_STATES: tuple[str, ...] = (
     "superseded",
 )
 ASSIGNEE_KINDS: tuple[str, ...] = ("", "human", "agent")
+#: 验收任务自身状态（与 044 的 ``acceptance_tasks.state`` CHECK 一致）。
+ACCEPTANCE_TASK_STATES: tuple[str, ...] = ("open", "in_review", "done", "cancelled", "superseded")
 #: 045 · 分支环境状态（``baseline`` / ``pending`` / ``verified`` / ``failed`` / ``drift``）。
 ENV_STATES: tuple[str, ...] = ("baseline", "pending", "verified", "failed", "drift")
 
@@ -117,6 +119,7 @@ _ID_PREFIXES: dict[str, str] = {
     "merge": "abm_",
     "wake": "awi_",
     "message": "arm_",
+    "acceptance": "acc-",
 }
 
 
@@ -173,6 +176,10 @@ def new_wake_id(now_ms: int | None = None) -> str:
 
 def new_message_id(now_ms: int | None = None) -> str:
     return _new_id("message", int(now_ms if now_ms is not None else guard.now_ms()))
+
+
+def new_acceptance_id(now_ms: int | None = None) -> str:
+    return _new_id("acceptance", int(now_ms if now_ms is not None else guard.now_ms()))
 
 
 # ── 行 → 对外投影（键名去 ``_json``、值解码；缺列 ⇒ 默认值） ─────────────
@@ -1712,6 +1719,120 @@ def list_acceptances(
         tuple(ids),
     ).fetchall()
     return [acceptance_to_dict(row) for row in rows]
+
+
+def get_acceptance(
+    conn: sqlite3.Connection, acceptance_id: str
+) -> dict[str, Any] | None:
+    """单条验收任务（``acceptance_tasks``）；表缺失 / 不存在 ⇒ ``None``。"""
+    if not guard.has_table(conn, "acceptance_tasks"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM acceptance_tasks WHERE acceptance_id = ?",
+        (str(acceptance_id or ""),),
+    ).fetchone()
+    return acceptance_to_dict(row) if row is not None else None
+
+
+def create_acceptance(
+    conn: sqlite3.Connection,
+    *,
+    delivery_id: str,
+    criteria_version: str,
+    assignee_kind: str,
+    assignee_ref: str = "",
+    assignee_uid: str = "",
+    grant: Mapping[str, Any] | None = None,
+    state: str = "open",
+    evidence: Mapping[str, Any] | None = None,
+    acceptance_id: str | None = None,
+    now_ms: int | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """新建一条验收任务（open；``verdict`` 为空，``self_review=0``）。
+
+    agent 验收 ``assignee_uid`` 写空串（044 口径：新 agent 验收不占用旧 uid 列）；
+    human 验收由调用方把 uid 同步写进 ``assignee_uid`` 以兼容旧读路径。
+    """
+    _require_table(conn, "acceptance_tasks")
+    kind = _check_choice("assignee_kind", assignee_kind, ASSIGNEE_KINDS)
+    task_state = _check_choice("state", state or "open", ACCEPTANCE_TASK_STATES)
+    stamp = int(now_ms if now_ms is not None else guard.now_ms())
+    aid = str(acceptance_id or new_acceptance_id(stamp))
+    _insert_row(
+        conn,
+        "acceptance_tasks",
+        {
+            "acceptance_id": aid,
+            "delivery_id": str(delivery_id),
+            "criteria_version": str(criteria_version),
+            "assignee_uid": str(assignee_uid or ""),
+            "assignee_kind": kind,
+            "assignee_ref": str(assignee_ref or ""),
+            "grant_json": guard.dumps(dict(grant or {})),
+            "state": task_state,
+            "verdict": None,
+            "self_review": 0,
+            "evidence_json": guard.dumps(dict(evidence or {})),
+            "created_at_ms": stamp,
+            "decided_at_ms": None,
+        },
+    )
+    _commit(conn, commit)
+    row = get_acceptance(conn, aid)
+    assert row is not None
+    return row
+
+
+def decide_acceptance(
+    conn: sqlite3.Connection,
+    acceptance_id: str,
+    *,
+    verdict: str,
+    evidence: Mapping[str, Any] | None = None,
+    decided_at_ms: int,
+    commit: bool = True,
+) -> dict[str, Any] | None:
+    """给 open / in_review 验收落结论（CAS：仅当 ``verdict IS NULL``）。
+
+    返回更新后的行；已 decided / 已关闭（行数 0）⇒ ``None``（调用方按幂等或 409 处理）。
+    """
+    _require_table(conn, "acceptance_tasks")
+    cursor = conn.execute(
+        "UPDATE acceptance_tasks"
+        "   SET state = 'done', verdict = ?, evidence_json = ?, decided_at_ms = ?"
+        " WHERE acceptance_id = ? AND verdict IS NULL"
+        "   AND state IN ('open','in_review')",
+        (
+            str(verdict),
+            guard.dumps(dict(evidence or {})),
+            int(decided_at_ms),
+            str(acceptance_id),
+        ),
+    )
+    _commit(conn, commit)
+    if cursor.rowcount != 1:
+        return None
+    return get_acceptance(conn, acceptance_id)
+
+
+def update_handoff_state(
+    conn: sqlite3.Connection,
+    delivery_id: str,
+    state: str,
+    *,
+    commit: bool = True,
+) -> bool:
+    """把 agent run handoff（``source_kind='agent_run'``）的交付状态推进到结论态。"""
+    _require_table(conn, "delivery_manifests")
+    value = _check_choice("state", state, HANDOFF_STATES)
+    cursor = conn.execute(
+        "UPDATE delivery_manifests SET state = ?"
+        " WHERE delivery_id = ? AND source_kind = 'agent_run'",
+        (value, str(delivery_id or "")),
+    )
+    _commit(conn, commit)
+    return cursor.rowcount == 1
 
 
 # ═══════════════════════════════════════════════════════════════════════
