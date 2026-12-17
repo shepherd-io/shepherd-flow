@@ -223,6 +223,8 @@ _IDEM_PATH = {
     # 0.3.0 · S2b3 · env recipe verify / cleanup
     "verify_agent_branch_env": "flow.commands.verify_agent_branch_env",
     "cleanup_agent_branch_env": "flow.commands.cleanup_agent_branch_env",
+    # 0.3.0 · F1 · env re-baseline（推进冻结指纹到当前 worktree head）
+    "rebaseline_agent_branch_env": "flow.commands.rebaseline_agent_branch_env",
     # 0.3.0 · S2c2 · run 指令消息 + 分支干预
     "create_agent_message": "flow.commands.create_agent_message",
     "ack_agent_messages": "flow.commands.ack_agent_messages",
@@ -326,6 +328,12 @@ _REQUIRED_TABLES = {
     # 0.3.0 · S2b3 · env recipe verify / cleanup（只动 agent_branches 的 env 列）
     "verify_agent_branch_env": ("agent_branches", "domain_events"),
     "cleanup_agent_branch_env": ("agent_branches", "domain_events"),
+    "rebaseline_agent_branch_env": (
+        "agent_branches",
+        "agent_runs",
+        "agent_events",
+        "domain_events",
+    ),
     "claim_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
     "heartbeat_agent_run": ("agent_runs", "agent_attempts", "domain_events"),
     "finish_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
@@ -613,6 +621,9 @@ _HTTP_STATUS: dict[str, int] = {
     agent_branch_env.CODE_ENV_FAILED: 409,
     agent_branch_env.CODE_ENV_DRIFT: 409,
     agent_branch_env.CODE_ENV_FINGERPRINT_FAILED: 409,
+    # 0.3.0 · F1 · env re-baseline（权限 403 / 状态不适用 409）
+    agent_branch_env.CODE_ENV_REBASELINE_NOT_ALLOWED: 403,
+    agent_branch_env.CODE_ENV_REBASELINE_NOT_APPLICABLE: 409,
     # 0.3.0 · S2c1 · progress 摘要命中密钥模式
     agent_run_lifecycle.CODE_PROGRESS_SECRET_DETECTED: 400,
     # 0.3.0 · S2c2 · 消息队列 + 分支干预（404 码复用 agent_run_not_found / agent_branch_not_found）
@@ -8404,6 +8415,97 @@ def cleanup_agent_branch_env(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+def rebaseline_agent_branch_env(
+    credential: subjects.Credential | None,
+    *,
+    branch_id: str,
+    actor_run_id: str = "",
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    recipes_path: str | None = None,
+) -> CommandResult:
+    """环境基线推进（``POST /v1/agent-branches/{branchId}/env:rebaseline``）。
+
+    0.3.0 · F1 · #208：分支提交推进 worktree ``head_commit`` 后冻结指纹必然 drift；
+    本命令按当前 head 重算指纹并持久化（有 recipe ⇒ 跑 ``prepare`` → ``verify``，
+    成功 ``verified``；无 recipe ⇒ baseline 校验后 ``baseline``）。**失败 fail
+    closed**：不写回、不降级。仅 owner / 父 run / 授权控制器可调用（producer run
+    与任意 child run 403 ``env_rebaseline_not_allowed``），且仅
+    ``changes_requested`` / ``conflicted`` 分支可调用（409
+    ``env_rebaseline_not_applicable``）。
+    """
+    branch_s = str(branch_id or "").strip()
+    if not branch_s:
+        return _fail(CODE_INVALID_ARGUMENT, "branch_id_required", field="branch_id")
+    now = _now(now_ms)
+    body = {
+        "branch_id": branch_s,
+        "actor_run_id": str(actor_run_id or ""),
+        "reason": str(reason or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "rebaseline_agent_branch_env")
+            if broken is not None:
+                return broken
+            key, early = _idem_begin(
+                conn, credential, "rebaseline_agent_branch_env", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            subject, branch, failure = _branch_env_subject(
+                conn, credential, branch_id=branch_s, now=now
+            )
+            if failure is not None:
+                return failure
+            assert subject is not None and branch is not None  # noqa: S101
+            project_id = str(branch.get("project_id") or "")
+            try:
+                outcome = agent_branch_env.rebaseline_branch_env(
+                    conn,
+                    viewer_uid=subject.uid,
+                    branch_id=branch_s,
+                    now_ms=now,
+                    recipes_path=recipes_path,
+                    actor_run_id=body["actor_run_id"],
+                    reason=body["reason"],
+                    request_id=request_id,
+                )
+            except agent_branch_env.EnvError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            _emit(
+                conn,
+                "agent_branch.env_rebaselined",
+                "agent_branch",
+                branch_s,
+                subject=subject,
+                project_id=project_id,
+                payload={
+                    "branch_id": branch_s,
+                    "env_state": outcome.get("env_state", ""),
+                    "previous_env_state": outcome.get("previous_env_state", ""),
+                    "env_recipe_ref": outcome.get("env_recipe_ref", ""),
+                    "fingerprint_digest": outcome.get("fingerprint_digest", ""),
+                    "head_commit": outcome.get("head_commit", ""),
+                    "summary": outcome.get("summary", ""),
+                    "actor_run_id": body["actor_run_id"],
+                    "reason": body["reason"],
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(True, "", 200, dict(outcome))
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
 def preview_agent_run(
     credential: subjects.Credential | None,
     *,
@@ -10300,12 +10402,17 @@ def rework_agent_branch(
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
+    recipes_path: str | None = None,
 ) -> CommandResult:
     """返工：同一 branch 起新 executor run（``POST /v1/agent-branches/{branchId}/rework``）。
 
     0.3.0 · S2d2：仅 ``changes_requested`` 可返工；复用 run 创建语义（``branch_id``
     不变，``parent_run_id`` 指向上一次 run / branch 当前 run；旧 run / handoff /
     acceptance 保留）；重复 ``request_id`` 幂等返回同一 run。
+
+    0.3.0 · F1 · #208：建新 run 前自动 rebaseline（按当前 worktree head 重算指纹；
+    有 recipe ⇒ ``prepare`` → ``verify``）；失败 ⇒ 409 ``env_drift`` 且不创建 run /
+    不改分支指纹；成功后新 run 的 claim 必须通过。
     """
     branch_s = str(branch_id or "").strip()
     if not branch_s:
@@ -10336,13 +10443,45 @@ def rework_agent_branch(
                     reason=body["reason"],
                     rework_request_id=body["request_id"] or request_id,
                     now_ms=now,
+                    recipes_path=recipes_path,
                 )
             except agent_branch_acceptance.AcceptanceError as exc:
                 return _fail(exc.code, exc.message, **exc.details)
             branch = dict(outcome["branch"])
             run = dict(outcome["run"])
             created = bool(outcome["created"])
+            env_rebaseline = outcome.get("env_rebaseline")
             if created:
+                if isinstance(env_rebaseline, dict):
+                    _emit(
+                        conn,
+                        "agent_branch.env_rebaselined",
+                        "agent_branch",
+                        branch_s,
+                        subject=subject,
+                        project_id=str(branch.get("project_id") or ""),
+                        payload={
+                            "branch_id": branch_s,
+                            "run_id": run.get("run_id", ""),
+                            "env_state": env_rebaseline.get("env_state", ""),
+                            "previous_env_state": env_rebaseline.get(
+                                "previous_env_state", ""
+                            ),
+                            "env_recipe_ref": env_rebaseline.get(
+                                "env_recipe_ref", ""
+                            ),
+                            "fingerprint_digest": env_rebaseline.get(
+                                "fingerprint_digest", ""
+                            ),
+                            "head_commit": env_rebaseline.get("head_commit", ""),
+                            "summary": env_rebaseline.get("summary", ""),
+                            "reason": body["reason"],
+                            "request_id": body["request_id"],
+                        },
+                        request_id=request_id,
+                        idempotency_key=idempotency_key,
+                        now_ms=now,
+                    )
                 _emit(
                     conn,
                     "agent_branch.rework_requested",
@@ -10372,6 +10511,8 @@ def rework_agent_branch(
                     "created": created,
                     "parent_run_id": run.get("parent_run_id"),
                     "branch_state": branch.get("state", ""),
+                    "env_state": branch.get("env_state", ""),
+                    "env_rebaselined": bool(created),
                 },
             )
             _idem_finish(conn, credential, key, result)

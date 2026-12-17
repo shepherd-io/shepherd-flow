@@ -33,7 +33,6 @@ from typing import Any
 import pytest
 from _api_world import World
 
-from shepherd.flow import agent_branch_env as branch_env
 from shepherd.flow import agent_branch_store as store
 from shepherd.flow import agent_run_handoff as handoff
 
@@ -648,34 +647,21 @@ def test_merge_conflict_keeps_target_and_allows_rework_retry(world, tmp_path):
     assert retry_run != run["run_id"]
     assert _branch(world, branch_id)["state"] == "open"
 
-    # 返工后的新 run：把分支改动改成不冲突的实现（reset 回 snapshot 重新提交）
+    # 返工前的自动 rebaseline 已把指纹推进到当前 worktree head（分支提交后旧基线
+    # 必然 drift）：新 run 直接 claim 即可通过，无需任何直接写库绕过。
+    status = _call(world, "POST", f"/v1/agent-runs/{retry_run}/claim", token=token, body={"worker_id": "w2"})
+    assert status.status == 200, status.payload
+    attempt_retry = status.payload["attempt"]["attempt_id"]
+
+    # 返工后的新 run 干活：把分支改动改成不冲突的实现（reset 回 snapshot 重新提交）
     wt = Path(branch["workspace_ref"])
     _git(wt, "reset", "--hard", branch["base_snapshot_commit"])
     (wt / "src" / "feature.py").write_text("print('resolved')\n", encoding="utf-8")
     _git(wt, "add", "-A")
     _git(wt, "commit", "-q", "-m", "branch change (resolved)")
     new_head = _head(wt)
-    # S2b3 的 env 指纹把 head_commit 计入，且没有 re-baseline 接口：测试里直接
-    # 重算并回写指纹 / baseline（等价于将来 rework 后的 re-baseline）。
     branch = _branch(world, branch_id)
-    recomputed = branch_env._recompute(branch, None)
-    conn = world.writer()
-    try:
-        row = store.get_branch(conn, branch_id)
-        assert row is not None
-        store.update_branch(
-            conn,
-            branch_id,
-            expected_version=int(row["version"]),
-            env_fingerprint=recomputed,
-            env_state="baseline",
-        )
-    finally:
-        conn.close()
-    branch = _branch(world, branch_id)
-    status = _call(world, "POST", f"/v1/agent-runs/{retry_run}/claim", token=token, body={"worker_id": "w2"})
-    assert status.status == 200, status.payload
-    done = _finish(world, token, retry_run, status.payload["attempt"]["attempt_id"])
+    done = _finish(world, token, retry_run, attempt_retry)
     assert done.status == 200, done.payload
     # 新 handoff（patch_digest 按 snapshot..head 计算）
     new_manifest = _eng_manifest(branch, retry_run, new_head)

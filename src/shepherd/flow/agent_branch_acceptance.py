@@ -20,6 +20,9 @@ Contract: docs/contracts/api-v1.yaml（``/v1/agent-branches/{branchId}/acceptanc
   （复用 ``agent_run_lifecycle.create_run`` 语义；不新建 branch、保留旧 run / handoff /
   acceptance）；重复 ``request_id`` 幂等；新 run 成功后需重新 handoff / 验收。
   ``conflicted`` 来自 rebase 合回冲突（S2e1），返工后可继续重试合并。
+  **创建新 run 前自动 rebaseline**（0.3.0 · F1 · #208）：分支提交推进了 worktree
+  ``head_commit``，冻结指纹必然 drift；rework 先按当前 head 重算指纹（有 recipe 跑
+  ``prepare`` → ``verify``），失败 ⇒ 409 ``env_drift`` 且不创建 run / 不改指纹。
 - **不做**：merge / rebase / discard（S2e1/S2e2）、audit 视图、MCP 工具注册。
 """
 
@@ -31,6 +34,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
+from shepherd.flow import agent_branch_env as branch_env
 from shepherd.flow import agent_branch_store as store
 from shepherd.flow import agent_branch_workspace as workspace
 from shepherd.flow import agent_run_handoff as handoff_mod
@@ -830,14 +834,22 @@ def request_rework(
     reason: str = "",
     rework_request_id: str = "",
     now_ms: int,
+    recipes_path: str | None = None,
 ) -> dict[str, Any]:
-    """``POST /v1/agent-branches/{branchId}/rework`` 的主体。"""
+    """``POST /v1/agent-branches/{branchId}/rework`` 的主体。
+
+    0.3.0 · F1 · #208：创建新 run 前自动 rebaseline（按当前 worktree head 重算指纹；
+    有 recipe ⇒ ``prepare`` → ``verify``；无 recipe ⇒ baseline 校验）。rebaseline
+    失败 ⇒ 409 ``env_drift``，**不创建 run、不改分支指纹 / 状态**（SAVEPOINT 回滚）。
+    ``request_id`` 重放幂等（不重复 rebaseline、不新建 run）。
+    """
     branch = resolve_branch(conn, viewer_uid=viewer_uid, branch_id=branch_id)
     branch_id_s = str(branch["branch_id"])
     state = str(branch.get("state") or "")
     req_early = str(rework_request_id or "").strip()
     if req_early:
-        # 幂等重放先于状态判定：返工成功会把 branch 拉回 open，重放仍应返回原 run。
+        # 幂等重放先于状态判定与 rebaseline：返工成功会把 branch 拉回 open，重放仍应
+        # 返回原 run，且不重复执行 rebaseline。
         for item in store.list_runs(conn, branch_id=branch_id_s, limit=1000):
             if str(item.get("request_id") or "") != req_early:
                 continue
@@ -851,6 +863,7 @@ def request_rework(
                 "run": item,
                 "created": False,
                 "parent_run_id": item.get("parent_run_id"),
+                "env_rebaseline": None,
             }
     if state not in ("changes_requested", "conflicted"):
         _raise(
@@ -881,69 +894,111 @@ def request_rework(
             parent_run_id = run_id_text
             parent_owner_profile = str(previous_run.get("owner_profile") or "")
 
-    try:
-        outcome = lifecycle.create_run(
-            conn,
-            viewer_uid=str(viewer_uid or ""),
-            viewer_owner_uid=str(viewer_owner_uid or ""),
-            project_id=str(branch.get("project_id") or "") or None,
-            parent_run_id=parent_run_id,
-            owner_profile=parent_owner_profile,
-            role="executor",
-            request_id=str(rework_request_id or ""),
-            branch_id=branch_id_s,
-            now_ms=int(now_ms),
-        )
-    except lifecycle.LifecycleError as exc:
-        _raise(exc.code, exc.message, **dict(exc.details or {}))
-
-    run = dict(outcome["run"])
-    run_id = str(run["run_id"])
-    created = bool(outcome["created"])
     stamp = int(now_ms)
-    if created:
-        fresh = store.get_branch(conn, branch_id_s) or branch
+    conn.execute("SAVEPOINT agent_branch_rework")
+    try:
+        # ── 1. rebaseline 计算（先于建 run：失败 ⇒ 不建 run / 不写回分支指纹）──
         try:
-            branch_after = store.update_branch(
+            plan = branch_env.compute_rebaseline_plan(
+                branch, recipes_path=recipes_path
+            )
+        except branch_env.EnvError as exc:
+            details = dict(exc.details or {})
+            details.update(
+                {
+                    "branch_id": branch_id_s,
+                    "reason": "env_rebaseline_failed",
+                    "rebaseline_code": exc.code,
+                }
+            )
+            _raise(
+                branch_env.CODE_ENV_DRIFT,
+                exc.message or f"env rebaseline failed: {exc.code}",
+                **details,
+            )
+
+        # ── 2. 创建新 executor run（同一 branch）────────────────────────────
+        try:
+            outcome = lifecycle.create_run(
                 conn,
-                branch_id_s,
-                expected_version=int(fresh["version"]),
-                state="open",
+                viewer_uid=str(viewer_uid or ""),
+                viewer_owner_uid=str(viewer_owner_uid or ""),
+                project_id=str(branch.get("project_id") or "") or None,
+                parent_run_id=parent_run_id,
+                owner_profile=parent_owner_profile,
+                role="executor",
+                request_id=str(rework_request_id or ""),
+                branch_id=branch_id_s,
+                now_ms=stamp,
+            )
+        except lifecycle.LifecycleError as exc:
+            _raise(exc.code, exc.message, **dict(exc.details or {}))
+
+        run = dict(outcome["run"])
+        run_id = str(run["run_id"])
+        created = bool(outcome["created"])
+        env_rebaseline: dict[str, Any] | None = None
+        if created:
+            # ── 3. 落库 rebaseline（与建 run 同一事务；create_run 已推进 version）──
+            fresh = store.get_branch(conn, branch_id_s) or branch
+            applied = branch_env.apply_rebaseline_plan(
+                conn,
+                fresh,
+                plan,
+                now_ms=stamp,
+                actor_uid=str(viewer_uid or ""),
+                reason=reason_text,
+                request_id=str(rework_request_id or ""),
+            )
+            branch_after = dict(applied["branch"])
+            env_rebaseline = dict(applied["outcome"])
+            try:
+                branch_after = store.update_branch(
+                    conn,
+                    branch_id_s,
+                    expected_version=int(branch_after["version"]),
+                    state="open",
+                    now_ms=stamp,
+                    commit=False,
+                )
+            except store.VersionConflict:
+                _raise(
+                    CODE_VERSION_CONFLICT,
+                    "branch 版本冲突（并发修改）；请重读后重试",
+                    branch_id=branch_id_s,
+                    reason="branch_version_conflict",
+                )
+            store.append_event(
+                conn,
+                run_id,
+                EVENT_REWORK_REQUESTED,
+                actor_uid=str(viewer_uid or ""),
+                payload={
+                    "branch_id": branch_id_s,
+                    "run_id": run_id,
+                    "parent_run_id": run.get("parent_run_id"),
+                    "previous_run_id": (
+                        str(previous_run["run_id"]) if previous_run is not None else None
+                    ),
+                    "reason": reason_text,
+                    "request_id": str(rework_request_id or ""),
+                },
                 now_ms=stamp,
                 commit=False,
             )
-        except store.VersionConflict:
-            _raise(
-                CODE_VERSION_CONFLICT,
-                "branch 版本冲突（并发修改）；请重读后重试",
-                branch_id=branch_id_s,
-                reason="branch_version_conflict",
-            )
-        store.append_event(
-            conn,
-            run_id,
-            EVENT_REWORK_REQUESTED,
-            actor_uid=str(viewer_uid or ""),
-            payload={
-                "branch_id": branch_id_s,
-                "run_id": run_id,
-                "parent_run_id": run.get("parent_run_id"),
-                "previous_run_id": (
-                    str(previous_run["run_id"]) if previous_run is not None else None
-                ),
-                "reason": reason_text,
-                "request_id": str(rework_request_id or ""),
-            },
-            now_ms=stamp,
-            commit=False,
-        )
-    else:
-        branch_after = store.get_branch(conn, branch_id_s) or branch
+        else:
+            branch_after = store.get_branch(conn, branch_id_s) or branch
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT agent_branch_rework")
+        conn.execute("RELEASE SAVEPOINT agent_branch_rework")
+        raise
+    conn.execute("RELEASE SAVEPOINT agent_branch_rework")
     return {
         "branch": branch_after,
         "run": run,
         "created": created,
         "parent_run_id": run.get("parent_run_id"),
+        "env_rebaseline": env_rebaseline,
     }
 
 

@@ -33,6 +33,13 @@ Contract: docs/contracts/api-v1.yaml（``POST /v1/agent-branches`` 的
   verify 失败，不可 claim）/ ``drift``（重算指纹不一致，不可 claim）。
 - **校验点**：claim / resume 前重算指纹；不一致标 ``drift`` 并拒绝（
   ``env_drift``）；``env_state`` 非 ``verified`` / ``baseline`` 拒绝。
+- **re-baseline（0.3.0 · F1 · #208）**：分支提交推进了 worktree ``head_commit`` 后，
+  显式重算指纹把基线推进到当前 head —— 有 recipe 先跑 ``prepare`` → ``verify``，
+  成功才写 ``env_fingerprint`` / ``env_state``（``verified`` 或 ``baseline``）/
+  ``env_verified_at_ms`` 并追加 ``branch.env_rebaselined`` 事件；失败 **fail
+  closed**（不写回、不降级为 baseline）。``env:verify`` 仍是只校验不推进；
+  ``/rework`` 会在创建新 run 前自动执行同一 rebaseline（失败 409 ``env_drift``
+  且不创建 run）。
 
 不做：handoff / 验收证据（S2d）、merge / rebase / discard 清理 worktree（S2e）。
 """
@@ -64,8 +71,33 @@ CODE_ENV_NOT_VERIFIED = "env_not_verified"
 CODE_ENV_FAILED = "env_failed"
 CODE_ENV_DRIFT = "env_drift"
 CODE_ENV_FINGERPRINT_FAILED = "env_fingerprint_failed"
+CODE_ENV_REBASELINE_NOT_ALLOWED = "env_rebaseline_not_allowed"
+CODE_ENV_REBASELINE_NOT_APPLICABLE = "env_rebaseline_not_applicable"
 CODE_AGENT_BRANCH_NOT_FOUND = "agent_branch_not_found"
+CODE_AGENT_RUN_NOT_FOUND = "agent_run_not_found"
 CODE_VERSION_CONFLICT = "version_conflict"
+
+#: 0.3.0 · F1 · rebaseline 事件（``agent_events``，挂 branch 当前 / 最新 run）。
+EVENT_BRANCH_ENV_REBASELINED = "branch.env_rebaselined"
+#: 允许 rebaseline 的分支状态：非终态且「需要返工」（由 rework 推进，或显式修复）。
+REBASELINE_ALLOWED_STATES: tuple[str, ...] = ("changes_requested", "conflicted")
+#: 授权控制器允许的权限字面量（复用 discard/merge 的 grant 约定 + rebaseline 自身）。
+_REBASELINE_SCOPE_NAMES = frozenset(
+    {
+        "rebaseline",
+        "merge",
+        "discard",
+        "*",
+        "agent_branch.rebaseline",
+        "agent_branch:rebaseline",
+        "agent_branch.env",
+        "agent_branch:env",
+        "agent_branch.merge",
+        "agent_branch:merge",
+    }
+)
+#: 控制器角色（被 grant 授权时可 rebaseline）。
+_REBASELINE_CONTROLLER_ROLES = frozenset({"merger", "controller"})
 
 # ── 状态（与 045 / 044 DDL 的 CHECK 同真源；改一处要改两处）──────────────────
 
@@ -1041,6 +1073,335 @@ def cleanup_branch_env(
         "steps": [item.to_dict() for item in results],
         "summary": f"env cleanup: {steps_summary(results)}",
     }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# re-baseline（0.3.0 · F1 · #208）：把冻结指纹推进到当前 worktree head
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def grant_allows_rebaseline(grant: Any) -> bool:
+    """acceptance ``grant_json`` 是否授予 rebaseline / 控制器权限。"""
+    if not isinstance(grant, Mapping):
+        return False
+    if grant.get("rebaseline") is True or grant.get("merge") is True:
+        return True
+    if grant.get("discard") is True:
+        return True
+    for key in ("permissions", "scopes", "grants"):
+        value = grant.get(key)
+        if isinstance(value, (list, tuple)) and any(
+            str(item or "").strip().lower() in _REBASELINE_SCOPE_NAMES for item in value
+        ):
+            return True
+    return False
+
+
+def _rebaseline_run_visible(
+    run: Mapping[str, Any], viewer_uid: str, branch_id: str
+) -> bool:
+    uid = str(viewer_uid or "")
+    if uid and uid in (
+        str(run.get("owner_uid") or ""),
+        str(run.get("created_by_uid") or ""),
+    ):
+        return True
+    return str(run.get("branch_id") or "") == str(branch_id)
+
+
+def parent_run_ids(conn: Any, branch: Mapping[str, Any]) -> set[str]:
+    """父 run 集合：``created_by_run_id`` + 分支各 run 的 ``parent_run_id``。
+
+    ``agent_branch_discard`` 与 rebaseline 共用同一判定（避免两处复制漂移）。
+    """
+    parent_ids: set[str] = set()
+    created_by = str(branch.get("created_by_run_id") or "").strip()
+    if created_by:
+        parent_ids.add(created_by)
+    branch_id_s = str(branch.get("branch_id") or "")
+    candidates = [str(branch.get("current_run_id") or "").strip()]
+    candidates.extend(
+        str(item.get("run_id") or "").strip()
+        for item in store.list_runs(conn, branch_id=branch_id_s, limit=200)
+    )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        candidate_run = store.get_run(conn, candidate)
+        if candidate_run is None:
+            continue
+        parent = str(candidate_run.get("parent_run_id") or "").strip()
+        if parent:
+            parent_ids.add(parent)
+    return parent_ids
+
+
+def authorize_rebaseline(
+    conn: Any,
+    *,
+    viewer_uid: str,
+    branch: Mapping[str, Any],
+    actor_run_id: str = "",
+) -> dict[str, Any] | None:
+    """rebaseline 主体判定：仅 owner（缺省）/ 父 run / 授权控制器。
+
+    - 不给 ``actor_run_id`` ⇒ 视为分支 owner 动作（owner 隔离已在可见性层完成）；
+    - 给 ``actor_run_id`` ⇒ run 必须可见；**producer run 与任意 child run 一律 403**
+      （不允许执行者自行绕过）；父 run（``created_by_run_id`` / 各 run 的
+      ``parent_run_id``）与被验收任务 ``grant_json`` 授权的控制器放行。
+    """
+    branch_id_s = str(branch.get("branch_id") or "")
+    actor = str(actor_run_id or "").strip()
+    if not actor:
+        return None
+    run = store.get_run(conn, actor)
+    if run is None or not _rebaseline_run_visible(run, str(viewer_uid or ""), branch_id_s):
+        _fail(
+            CODE_AGENT_RUN_NOT_FOUND,
+            f"run={actor} 不存在或不可见",
+            run_id=actor,
+            branch_id=branch_id_s,
+        )
+    # 延迟 import：acceptance → agent_run_lifecycle → agent_branch_env 有环。
+    from shepherd.flow import agent_branch_acceptance as acceptance_mod
+
+    producers = acceptance_mod.producer_run_ids(conn, dict(branch))
+    if actor in producers:
+        _fail(
+            CODE_ENV_REBASELINE_NOT_ALLOWED,
+            "producer run 不能自行 rebaseline（需 owner / 父 run / 授权控制器）",
+            branch_id=branch_id_s,
+            actor_run_id=actor,
+            reason="producer_run",
+        )
+    if actor in parent_run_ids(conn, branch):
+        return run
+    acceptances = store.list_acceptances(conn, branch_id=branch_id_s)
+    any_grant = any(
+        grant_allows_rebaseline(item.get("grant") or {}) for item in acceptances
+    )
+    role = str(run.get("role") or "").strip()
+    if role in _REBASELINE_CONTROLLER_ROLES and any_grant:
+        return run
+    for item in acceptances:
+        if (
+            str(item.get("assignee_kind") or "") == "agent"
+            and str(item.get("assignee_ref") or "") == actor
+            and grant_allows_rebaseline(item.get("grant") or {})
+        ):
+            return run
+    _fail(
+        CODE_ENV_REBASELINE_NOT_ALLOWED,
+        "该 run 没有 rebaseline 权限（需要父 run，或 role=merger/controller 且被 grant 授权）",
+        branch_id=branch_id_s,
+        actor_run_id=actor,
+        role=role,
+        reason="not_authorized",
+    )
+
+
+@dataclass(frozen=True)
+class RebaselinePlan:
+    """一次 rebaseline 的计算结果（**未写库**；失败已在计算阶段 fail closed）。"""
+
+    recipe: EnvRecipe | None
+    steps: tuple[StepRun, ...]
+    fingerprint: dict[str, Any]
+    recipe_ref: str
+
+
+def compute_rebaseline_plan(
+    branch: Mapping[str, Any],
+    *,
+    recipes_path: str | None = None,
+    parent_env: Mapping[str, str] | None = None,
+    runtime_probe: Any | None = None,
+) -> RebaselinePlan:
+    """按当前 worktree 计算 rebaseline：有 recipe ⇒ prepare → verify；无 recipe ⇒
+    baseline 校验（worktree + HEAD + lockfile 可读）。任一失败 ⇒ 抛错（不写回）。"""
+    recipe, problem = branch_recipe(branch, recipes_path=recipes_path)
+    if problem is not None:
+        _fail(
+            CODE_ENV_DRIFT,
+            f"env recipe 不可解析（{problem.code}），无法 rebaseline",
+            branch_id=str(branch.get("branch_id") or ""),
+            reason="recipe_unavailable",
+            recipe_code=problem.code,
+        )
+    worktree = str(branch.get("workspace_ref") or "")
+    steps: list[StepRun] = []
+    if recipe is not None:
+        steps, ok = run_recipe_steps(
+            recipe,
+            worktree=worktree,
+            steps=PREPARE_VERIFY_STEPS,
+            parent_env=parent_env,
+        )
+        if not ok:
+            _fail(
+                CODE_ENV_FAILED,
+                f"env rebaseline 失败: {steps_summary(steps)}",
+                branch_id=str(branch.get("branch_id") or ""),
+                reason="steps_failed",
+                env_recipe_ref=recipe.ref,
+                steps=[item.to_dict() for item in steps],
+            )
+    try:
+        fingerprint = compute_fingerprint(
+            base_commit=str(branch.get("base_commit") or ""),
+            snapshot_commit=str(branch.get("base_snapshot_commit") or ""),
+            worktree=worktree,
+            recipe=recipe,
+            parent_env=parent_env,
+            runtime_probe=runtime_probe,
+        )
+    except EnvError as exc:
+        _fail(
+            CODE_ENV_DRIFT,
+            f"env rebaseline 指纹重算失败（{exc.code}）",
+            branch_id=str(branch.get("branch_id") or ""),
+            reason="fingerprint_failed",
+            fingerprint_code=exc.code,
+        )
+    return RebaselinePlan(
+        recipe=recipe,
+        steps=tuple(steps),
+        fingerprint=dict(fingerprint),
+        recipe_ref=str(recipe.ref) if recipe is not None else "",
+    )
+
+
+def apply_rebaseline_plan(
+    conn: Any,
+    branch: Mapping[str, Any],
+    plan: RebaselinePlan,
+    *,
+    now_ms: int,
+    actor_uid: str = "",
+    actor_run_id: str = "",
+    reason: str = "",
+    request_id: str = "",
+) -> dict[str, Any]:
+    """把 rebaseline 结果落库：指纹 / 状态 / 验证时间 + ``branch.env_rebaselined`` 事件。
+
+    不 commit（调用方事务）。``branch`` 必须是当前最新行（CAS 用它的 version）。
+    """
+    bid = str(branch.get("branch_id") or "")
+    previous_state = str(branch.get("env_state") or ENV_STATE_BASELINE)
+    new_state = (
+        ENV_STATE_VERIFIED if plan.recipe is not None else ENV_STATE_BASELINE
+    )
+    stamp = int(now_ms)
+    updated = _update_env(
+        conn,
+        branch,
+        now_ms=stamp,
+        env_fingerprint=dict(plan.fingerprint),
+        env_state=new_state,
+        env_verified_at_ms=stamp,
+    )
+    summary = (
+        f"env rebaseline {plan.recipe_ref}: {steps_summary(plan.steps)}"
+        if plan.recipe is not None
+        else "baseline fingerprint re-baselined (no recipe declared)"
+    )
+    run_id = str(updated.get("current_run_id") or "").strip()
+    if not run_id:
+        runs = store.list_runs(conn, branch_id=bid, limit=1)
+        if runs:
+            run_id = str(runs[0].get("run_id") or "")
+    if run_id:
+        store.append_event(
+            conn,
+            run_id,
+            EVENT_BRANCH_ENV_REBASELINED,
+            actor_uid=str(actor_uid or ""),
+            payload={
+                "branch_id": bid,
+                "head_commit": str(plan.fingerprint.get("head_commit") or ""),
+                "env_state": new_state,
+                "previous_env_state": previous_state,
+                "env_recipe_ref": plan.recipe_ref,
+                "fingerprint_digest": str(plan.fingerprint.get("digest") or ""),
+                "steps": [item.to_dict() for item in plan.steps],
+                "summary": summary,
+                "reason": str(reason or ""),
+                "actor_uid": str(actor_uid or ""),
+                "actor_run_id": str(actor_run_id or ""),
+                "request_id": str(request_id or ""),
+            },
+            now_ms=stamp,
+            commit=False,
+        )
+    return {
+        "branch": updated,
+        "outcome": {
+            "branch_id": bid,
+            "env_state": new_state,
+            "env_verified_at_ms": updated.get("env_verified_at_ms"),
+            "env_recipe_ref": str(updated.get("env_recipe_ref") or ""),
+            "fingerprint_digest": str(plan.fingerprint.get("digest") or ""),
+            "fingerprint_matches": True,
+            "steps": [item.to_dict() for item in plan.steps],
+            "summary": summary,
+            "head_commit": str(plan.fingerprint.get("head_commit") or ""),
+            "previous_env_state": previous_state,
+            "rebaselined": True,
+        },
+    }
+
+
+def rebaseline_branch_env(
+    conn: Any,
+    *,
+    viewer_uid: str,
+    branch_id: str,
+    now_ms: int,
+    recipes_path: str | None = None,
+    parent_env: Mapping[str, str] | None = None,
+    runtime_probe: Any | None = None,
+    actor_run_id: str = "",
+    reason: str = "",
+    request_id: str = "",
+) -> dict[str, Any]:
+    """``POST /v1/agent-branches/{branchId}/env:rebaseline`` 的主体。
+
+    owner 隔离（不可见 / 不存在 ⇒ 404 ``agent_branch_not_found``）；权限同
+    :func:`authorize_rebaseline`（403 ``env_rebaseline_not_allowed``）；只允许
+    ``changes_requested`` / ``conflicted``（非终态、需要返工）的分支，否则 409
+    ``env_rebaseline_not_applicable``。成功 ⇒ 重新计算当前 head 的指纹并持久化。
+    **失败一律 fail closed**：不写指纹、不改状态、不降级为 baseline。
+    """
+    branch = _visible_branch(conn, branch_id, viewer_uid)
+    bid = str(branch["branch_id"])
+    authorize_rebaseline(
+        conn, viewer_uid=str(viewer_uid or ""), branch=branch, actor_run_id=actor_run_id
+    )
+    state = str(branch.get("state") or "")
+    if state not in REBASELINE_ALLOWED_STATES:
+        _fail(
+            CODE_ENV_REBASELINE_NOT_APPLICABLE,
+            f"branch={bid} 状态为 {state}，只有 {' / '.join(REBASELINE_ALLOWED_STATES)} 才能 rebaseline",
+            branch_id=bid,
+            state=state,
+        )
+    plan = compute_rebaseline_plan(
+        branch,
+        recipes_path=recipes_path,
+        parent_env=parent_env,
+        runtime_probe=runtime_probe,
+    )
+    applied = apply_rebaseline_plan(
+        conn,
+        branch,
+        plan,
+        now_ms=int(now_ms),
+        actor_uid=str(viewer_uid or ""),
+        actor_run_id=str(actor_run_id or ""),
+        reason=str(reason or ""),
+        request_id=str(request_id or ""),
+    )
+    return dict(applied["outcome"])
 
 
 def _mark_drift(conn: Any, branch: Mapping[str, Any], *, now_ms: int) -> None:

@@ -376,6 +376,9 @@ CODE_ENV_NOT_VERIFIED = "env_not_verified"
 CODE_ENV_FAILED = "env_failed"
 CODE_ENV_DRIFT = "env_drift"
 CODE_ENV_FINGERPRINT_FAILED = "env_fingerprint_failed"
+# 0.3.0 · F1 · env re-baseline（#208）
+CODE_ENV_REBASELINE_NOT_ALLOWED = "env_rebaseline_not_allowed"
+CODE_ENV_REBASELINE_NOT_APPLICABLE = "env_rebaseline_not_applicable"
 
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
@@ -498,6 +501,8 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_ENV_FAILED,
         CODE_ENV_DRIFT,
         CODE_ENV_FINGERPRINT_FAILED,
+        CODE_ENV_REBASELINE_NOT_ALLOWED,
+        CODE_ENV_REBASELINE_NOT_APPLICABLE,
         CODE_SELF_ACCEPTANCE_DENIED,
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,
