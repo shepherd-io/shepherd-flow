@@ -58,6 +58,7 @@ from typing import Any, NoReturn
 
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_store as store
+from shepherd.flow import agent_run_context as context_sel
 from shepherd.flow import agent_run_routes as route_sel
 
 # ── 稳定错误码（与 ``flow/commands.py`` / ``api/errors.py`` 同一字面量）───────
@@ -84,6 +85,15 @@ CODE_ROUTE_NOT_AUTHORIZED = route_sel.CODE_ROUTE_NOT_AUTHORIZED
 CODE_ROUTE_UNAVAILABLE = route_sel.CODE_ROUTE_UNAVAILABLE
 CODE_MODEL_NOT_ALLOWED = route_sel.CODE_MODEL_NOT_ALLOWED
 CODE_PERMISSION_ESCALATION = route_sel.CODE_PERMISSION_ESCALATION
+#: S2b1 · context manifest 拒绝码（真源在 ``flow/agent_run_context``，这里只做同字面量转发；
+#: checkpoint 族三个码复用 S1b 的同字面量）。
+CODE_CONTEXT_FORK_REQUIRES_PARENT = context_sel.CODE_FORK_REQUIRES_PARENT
+CODE_CONTEXT_CUT_INDEX_OUT_OF_RANGE = context_sel.CODE_CUT_INDEX_OUT_OF_RANGE
+CODE_CONTEXT_CUT_INDEX_MISMATCH = context_sel.CODE_CUT_INDEX_MISMATCH
+CODE_CONTEXT_SECRET_DETECTED = context_sel.CODE_SECRET_DETECTED
+CODE_CONTEXT_PATH_TRAVERSAL = context_sel.CODE_PATH_TRAVERSAL
+CODE_CONTEXT_MANIFEST_TAMPERED = context_sel.CODE_MANIFEST_TAMPERED
+CODE_CONTEXT_MANIFEST_IMMUTABLE = context_sel.CODE_MANIFEST_IMMUTABLE
 
 # ── 租约 / capability 策略常量 ─────────────────────────────────────────────
 
@@ -128,6 +138,7 @@ EVENT_EFFECT_RECONCILED = "effect.reconciled"
 EVENT_RUN_PAUSE_REQUESTED = "run.pause_requested"
 EVENT_RUN_PAUSED = "run.paused"
 EVENT_RUN_RESUMED = "run.resumed"
+EVENT_CONTEXT_MANIFEST_CREATED = "context.manifest_created"
 
 
 @dataclass(frozen=True)
@@ -381,6 +392,31 @@ def _child_append(conn: sqlite3.Connection, run_id: str, event_type: str, payloa
     )
 
 
+def _context_event_payload(
+    resolution: context_sel.ContextResolution, *, via: str
+) -> dict[str, Any]:
+    """``context.manifest_created`` 事件体（只放摘要事实，不放 ref 正文）。"""
+    manifest = dict(resolution.manifest or {})
+    refs = manifest.get("included_refs") or []
+    return {
+        "via": via,
+        "mode": resolution.mode,
+        "base_checkpoint_id": str(manifest.get("base_checkpoint_id") or ""),
+        "cut_index": int(manifest.get("cut_index") or 0),
+        "parent_run_id": str(manifest.get("parent_run_id") or ""),
+        "digest": str(manifest.get("digest") or ""),
+        "ref_count": len(refs) if isinstance(refs, list) else 0,
+    }
+
+
+def _require_context_valid(run: Mapping[str, Any]) -> None:
+    """校验 run 上冻结的 manifest（被篡改 ⇒ ``context_manifest_tampered``）。"""
+    try:
+        context_sel.verify_run_manifest(run)
+    except context_sel.ContextError as exc:
+        _raise(exc.code, exc.message, **dict(exc.details or {}))
+
+
 # ── 公开入口（全部在调用方事务内运行，不 commit）────────────────────────────
 
 
@@ -396,6 +432,7 @@ def create_run(
     provider: str = "native",
     route_id: str = "",
     overrides: Mapping[str, Any] | None = None,
+    context: Mapping[str, Any] | None = None,
     catalog: route_sel.RouteCatalog | None = None,
     viewer_owner_uid: str = "",
     now_ms: int,
@@ -409,6 +446,10 @@ def create_run(
     模型 allowlist → 冻结 ``route_snapshot_json``）；任何 route 拒绝码都在建 run 之前
     抛出（fail closed，不写半条 run）。``route_id`` / ``overrides`` 都为空且父无 route
     ⇒ 空解析（与 S1a 无 route run 行为一致）。
+
+    S2b1：``context`` 在写库前解析为冻结的 context manifest（默认 ``spawn`` fresh，
+    不复制父会话；``fork`` 只从父 run 的 verified checkpoint 前缀截取）；失败同样在
+    建 run 之前抛出（不写半条 run）。manifest 一旦落库不可变（resume 复用原 manifest）。
     """
     require_provider(provider)
     uid = str(viewer_uid or "").strip()
@@ -436,6 +477,17 @@ def create_run(
         )
     except route_sel.RouteError as exc:
         _raise(exc.code, exc.message, **dict(exc.details or {}))
+    parent_checkpoints: list[dict[str, Any]] = []
+    if parent_run is not None:
+        parent_checkpoints = store.list_checkpoints(conn, str(parent_run["run_id"]))
+    try:
+        context_resolution = context_sel.resolve_context(
+            context,
+            parent_run=parent_run,
+            parent_checkpoints=parent_checkpoints,
+        )
+    except context_sel.ContextError as exc:
+        _raise(exc.code, exc.message, **dict(exc.details or {}))
     run = store.create_run(
         conn,
         kind="manual",
@@ -451,6 +503,8 @@ def create_run(
         overrides=resolution.overrides,
         llm_provider=resolution.llm_provider,
         llm_model=resolution.llm_model,
+        context_mode=context_resolution.mode,
+        context_manifest=context_resolution.manifest,
         created_by_uid=uid,
         request_id=req,
         now_ms=int(now_ms),
@@ -471,7 +525,17 @@ def create_run(
             "route_kind": resolution.route_kind,
             "llm_provider": resolution.llm_provider,
             "llm_model": resolution.llm_model,
+            "context_mode": context_resolution.mode,
+            "context_manifest_digest": context_resolution.manifest.get("digest", ""),
         },
+        actor_uid=uid,
+        now_ms=int(now_ms),
+    )
+    _child_append(
+        conn,
+        run["run_id"],
+        EVENT_CONTEXT_MANIFEST_CREATED,
+        _context_event_payload(context_resolution, via="create"),
         actor_uid=uid,
         now_ms=int(now_ms),
     )
@@ -514,6 +578,96 @@ def preview_run(
     except route_sel.RouteError as exc:
         _raise(exc.code, exc.message, **dict(exc.details or {}))
     return resolution.to_preview()
+
+
+def preview_context(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    parent_run_id: str | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """``POST /v1/agent-runs/context-manifest:preview`` —— 只解析不落库（零写入）。
+
+    与 ``create_run`` / ``attach_context`` 共用同一个 :func:`agent_run_context.resolve_context`
+    判据：「预览通过」⇔「同入参创建 / attach 也会通过」。父 run 必须可见（否则同
+    ``agent_run_not_found``；owner 隔离）。不写 run / 事件 / 幂等账本。
+    """
+    pid = str(parent_run_id or "").strip() or None
+    parent_run: dict[str, Any] | None = None
+    checkpoints: list[dict[str, Any]] = []
+    if pid is not None:
+        parent_run = _require_run(conn, pid, viewer_uid)
+        checkpoints = store.list_checkpoints(conn, str(parent_run["run_id"]))
+    try:
+        resolution = context_sel.resolve_context(
+            context,
+            parent_run=parent_run,
+            parent_checkpoints=checkpoints,
+        )
+    except context_sel.ContextError as exc:
+        _raise(exc.code, exc.message, **dict(exc.details or {}))
+    return resolution.to_preview()
+
+
+def attach_context(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    run_id: str,
+    context: Mapping[str, Any] | None = None,
+    now_ms: int,
+) -> dict[str, Any]:
+    """把 context manifest 附着到一条尚无 manifest 的 run（**write-once**）。
+
+    - 已有 ``context_mode`` / manifest ⇒ :data:`CODE_CONTEXT_MANIFEST_IMMUTABLE`（写入后不可变）；
+    - 解析与 create 共用同一 :func:`resolve_context`（fork 用 run 自己的 ``parent_run_id``）；
+    - 写 ``context_mode`` / ``context_manifest_json`` + ``context.manifest_created`` 事件。
+    """
+    stamp = int(now_ms)
+    run = _require_run(conn, run_id, viewer_uid)
+    run_id_s = str(run["run_id"])
+    existing_mode = str(run.get("context_mode") or "")
+    existing_manifest = run.get("context_manifest") or {}
+    if existing_mode or existing_manifest:
+        _raise(
+            CODE_CONTEXT_MANIFEST_IMMUTABLE,
+            f"run={run_id_s} 已有 context manifest，不可再次写入",
+            run_id=run_id_s,
+            context_mode=existing_mode,
+            digest=str(existing_manifest.get("digest") or "") if isinstance(existing_manifest, Mapping) else "",
+        )
+    parent_id = str(run.get("parent_run_id") or "").strip() or None
+    parent_run: dict[str, Any] | None = None
+    checkpoints: list[dict[str, Any]] = []
+    if parent_id is not None:
+        parent_run = _require_run(conn, parent_id, viewer_uid)
+        checkpoints = store.list_checkpoints(conn, str(parent_run["run_id"]))
+    try:
+        resolution = context_sel.resolve_context(
+            context,
+            parent_run=parent_run,
+            parent_checkpoints=checkpoints,
+        )
+    except context_sel.ContextError as exc:
+        _raise(exc.code, exc.message, **dict(exc.details or {}))
+    run_after = store.update_run(
+        conn,
+        run_id_s,
+        expected_version=int(run["version"]),
+        context_mode=resolution.mode,
+        context_manifest=resolution.manifest,
+        commit=False,
+    )
+    _child_append(
+        conn,
+        run_id_s,
+        EVENT_CONTEXT_MANIFEST_CREATED,
+        _context_event_payload(resolution, via="attach"),
+        actor_uid=str(viewer_uid),
+        now_ms=stamp,
+    )
+    return {"run": run_after, "context_mode": resolution.mode, "context_manifest": resolution.manifest}
 
 
 def claim_run(
@@ -1496,6 +1650,8 @@ def resume_run(
     require_provider(provider)
     stamp = int(now_ms)
     run = _require_run(conn, run_id, viewer_uid)
+    # S2b1：resume 复用原 manifest（不重建）—— 但先校验完整性：被篡改 / digest 不匹配 ⇒ 拒绝。
+    _require_context_valid(run)
     run_id_s = str(run["run_id"])
     status = str(run.get("status") or "")
     if status in RUN_TERMINAL_STATUSES:
@@ -1623,6 +1779,13 @@ def resume_run(
             "route_id": str(run.get("route_id") or ""),
             "llm_provider": str(run.get("llm_provider") or ""),
             "llm_model": str(run.get("llm_model") or ""),
+            # S2b1：resume 复用原 context manifest（只记摘要，不重建）。
+            "context_mode": str(run.get("context_mode") or ""),
+            "context_manifest_digest": str(
+                (run.get("context_manifest") or {}).get("digest") or ""
+                if isinstance(run.get("context_manifest"), Mapping)
+                else ""
+            ),
         },
         actor_uid=str(viewer_uid),
         now_ms=stamp,
@@ -1633,10 +1796,18 @@ def resume_run(
 __all__ = [
     "ATTEMPT_FINISH_STATUS",
     "CHECKPOINT_KINDS_ALLOWED",
+    "CODE_CONTEXT_CUT_INDEX_MISMATCH",
+    "CODE_CONTEXT_CUT_INDEX_OUT_OF_RANGE",
+    "CODE_CONTEXT_FORK_REQUIRES_PARENT",
+    "CODE_CONTEXT_MANIFEST_IMMUTABLE",
+    "CODE_CONTEXT_MANIFEST_TAMPERED",
+    "CODE_CONTEXT_PATH_TRAVERSAL",
+    "CODE_CONTEXT_SECRET_DETECTED",
     "EVENT_ATTEMPT_STALE",
     "EVENT_CHECKPOINT_CREATED",
     "EVENT_CHECKPOINT_INVALIDATED",
     "EVENT_CHECKPOINT_VERIFIED",
+    "EVENT_CONTEXT_MANIFEST_CREATED",
     "EVENT_EFFECT_INTENT",
     "EVENT_EFFECT_RECONCILED",
     "EVENT_EFFECT_RESOLVED",
@@ -1660,6 +1831,7 @@ __all__ = [
     "RUN_RESUMABLE_STATUSES",
     "RUN_TERMINAL_STATUSES",
     "WAITING_REASONS_REQUIRED",
+    "attach_context",
     "cancel_run",
     "claim_run",
     "create_checkpoint",
@@ -1669,6 +1841,7 @@ __all__ = [
     "heartbeat_run",
     "invalidate_checkpoint",
     "pause_run",
+    "preview_context",
     "reconcile_effect",
     "record_effect_intent",
     "require_provider",

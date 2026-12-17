@@ -35,6 +35,7 @@ from shepherd.api import auth, db as db_access, errors, reads, status_semantics
 from shepherd.approval import project_actions as approval_actions
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_store as branch_store
+from shepherd.flow import agent_run_context
 from shepherd.flow import agent_run_routes
 from shepherd.flow import commands as flow_commands
 from shepherd.flow import lifecycle_actions as flow_lifecycle
@@ -384,6 +385,19 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/agent-runs", "agent_run_create", body_required=True),
     # 0.3.0 · S2a · route 解析预览（只解析不落库；与 create 共用同一解析判据）。
     RouteSpec("POST", "/v1/agent-runs/preview", "agent_run_preview", body_required=True),
+    # 0.3.0 · S2b1 · context manifest 解析预览 / 一次性 attach（write-once）。
+    RouteSpec(
+        "POST",
+        "/v1/agent-runs/context-manifest:preview",
+        "agent_context_preview",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/agent-runs/{runId}/context-manifest",
+        "agent_context_attach",
+        body_required=True,
+    ),
     RouteSpec("POST", "/v1/agent-runs/{runId}/claim", "agent_run_claim", body_required=True),
     RouteSpec(
         "POST",
@@ -1370,6 +1384,8 @@ class ApiApp:
         payload = reads.get_agent_run(conn, params.get("runId", ""), who.uid)
         if payload is None:
             raise errors.ApiError(code=errors.CODE_AGENT_RUN_NOT_FOUND, http_status=404)
+        # 0.3.0 · S2b1：返回 manifest 前校验冻结摘要 —— 被篡改 / digest 不匹配 ⇒ 拒绝。
+        _require_valid_run_context(payload.get("run") or {})
         return _json(200, payload)
 
     def _agent_run_create(
@@ -1384,6 +1400,9 @@ class ApiApp:
         overrides_raw = body.get("overrides")
         if overrides_raw is not None and not isinstance(overrides_raw, dict):
             raise errors.invalid_argument("overrides_not_object", field="overrides")
+        context_raw = body.get("context")
+        if context_raw is not None and not isinstance(context_raw, dict):
+            raise errors.invalid_argument("context_not_object", field="context")
         result = flow_commands.create_agent_run(
             credential,
             project_id=_optional_text(body, "project_id"),
@@ -1394,6 +1413,7 @@ class ApiApp:
             provider=_optional_text(body, "provider") or "native",
             route_id=_optional_text(body, "route_id"),
             overrides=overrides_raw,
+            context=context_raw,
             catalog=self.config.route_catalog(),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
@@ -1428,6 +1448,56 @@ class ApiApp:
             now_ms=self._now(),
         )
         return self._command_result(request, credential, result, _AGENT_RUN_PREVIEW_FIELDS)
+
+    def _agent_context_preview(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/context-manifest:preview`` —— context 解析预览（**只解析不落库**）。
+
+        与 create / attach 共用同一个 ``agent_run_context.resolve_context`` 判据：
+        预览通过 ⇔ 同入参创建 / attach 也会通过；不写 run / 事件 / 幂等账本。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _AGENT_CONTEXT_PREVIEW_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        context_raw = body.get("context")
+        if context_raw is not None and not isinstance(context_raw, dict):
+            raise errors.invalid_argument("context_not_object", field="context")
+        result = flow_commands.preview_agent_run_context(
+            credential,
+            parent_run_id=_optional_text(body, "parent_run_id"),
+            context=context_raw,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_CONTEXT_PREVIEW_FIELDS)
+
+    def _agent_context_attach(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/{runId}/context-manifest`` —— 一次性 attach（**write-once**）。
+
+        已有 manifest 的 run ⇒ 409 ``context_manifest_immutable``（创建 / attach 写入后不可变）；
+        校验与 create 完全相同（fork 只从 verified checkpoint 前缀截取）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _AGENT_CONTEXT_ATTACH_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        context_raw = body.get("context")
+        if context_raw is not None and not isinstance(context_raw, dict):
+            raise errors.invalid_argument("context_not_object", field="context")
+        result = flow_commands.attach_agent_run_context(
+            credential,
+            run_id=request.path_params.get("runId", ""),
+            context=context_raw,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_FIELDS)
 
     def _agent_run_claim(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -3857,6 +3927,12 @@ _AGENT_RUN_PREVIEW_FIELDS: tuple[str, ...] = (
     "llm_provider",
     "llm_model",
 )
+#: 0.3.0 · S2b1 · context manifest preview 允许的请求体字段（白名单）。
+_AGENT_CONTEXT_PREVIEW_BODY_FIELDS: frozenset[str] = frozenset({"parent_run_id", "context"})
+#: attach 允许的请求体字段（白名单；只收 ``context``）。
+_AGENT_CONTEXT_ATTACH_BODY_FIELDS: frozenset[str] = frozenset({"context"})
+#: ``AgentContextManifestPreview``（与 ``ContextResolution.to_preview`` 同形）。
+_AGENT_CONTEXT_PREVIEW_FIELDS: tuple[str, ...] = ("context_mode", "context_manifest")
 #: ``AgentRunClaim``（claim / finish 回执：run + attempt）。
 _AGENT_RUN_CLAIM_FIELDS: tuple[str, ...] = ("run", "attempt")
 #: ``AgentRunHeartbeat``（报活回执）。
@@ -4149,6 +4225,19 @@ def _optional_text(body: Mapping[str, Any], name: str) -> str:
     return value
 
 
+def _require_valid_run_context(run: Mapping[str, Any]) -> None:
+    """读侧：返回 run 详情前校验冻结 manifest（被篡改 / digest 不匹配 ⇒ 409）。"""
+    try:
+        agent_run_context.verify_run_manifest(run)
+    except agent_run_context.ContextError as exc:
+        raise errors.ApiError(
+            code=exc.code,
+            message=exc.message,
+            http_status=409,
+            details=dict(exc.details or {}),
+        )
+
+
 def _require_text(body: Mapping[str, Any], name: str) -> str:
     value = _optional_text(body, name).strip()
     if not value:
@@ -4352,6 +4441,13 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_ROUTE_UNAVAILABLE,
         errors.CODE_MODEL_NOT_ALLOWED,
         errors.CODE_PERMISSION_ESCALATION,
+        errors.CODE_CONTEXT_FORK_REQUIRES_PARENT,
+        errors.CODE_CONTEXT_CUT_INDEX_OUT_OF_RANGE,
+        errors.CODE_CONTEXT_CUT_INDEX_MISMATCH,
+        errors.CODE_CONTEXT_SECRET_DETECTED,
+        errors.CODE_CONTEXT_PATH_TRAVERSAL,
+        errors.CODE_CONTEXT_MANIFEST_TAMPERED,
+        errors.CODE_CONTEXT_MANIFEST_IMMUTABLE,
     }
 )
 
@@ -4664,6 +4760,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "agent_run_create": ApiApp._agent_run_create,
     # 0.3.0 · S2a · route 解析预览（只解析不落库）
     "agent_run_preview": ApiApp._agent_run_preview,
+    # 0.3.0 · S2b1 · context manifest（preview 只解析 / attach write-once）
+    "agent_context_preview": ApiApp._agent_context_preview,
+    "agent_context_attach": ApiApp._agent_context_attach,
     "agent_run_claim": ApiApp._agent_run_claim,
     "agent_run_heartbeat": ApiApp._agent_run_heartbeat,
     "agent_run_finish": ApiApp._agent_run_finish,

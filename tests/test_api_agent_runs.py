@@ -481,7 +481,7 @@ def test_detail_includes_attempts_and_events_in_order(world: World) -> None:
     assert seqs == sorted(seqs)
     assert seqs == list(range(1, len(seqs) + 1))
     types = [ev["event_type"] for ev in body["events"]]
-    assert types == ["run.created", "run.claimed", "run.succeeded"]
+    assert types == ["run.created", "context.manifest_created", "run.claimed", "run.succeeded"]
 
 
 def test_list_filters_by_status_and_project_and_paginates(world: World) -> None:

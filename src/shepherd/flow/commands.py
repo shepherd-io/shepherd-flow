@@ -66,7 +66,7 @@ from typing import Any, Iterator
 
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
-from shepherd.flow import agent_run_lifecycle, agent_run_routes
+from shepherd.flow import agent_run_context, agent_run_lifecycle, agent_run_routes
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import grant_policy
 from shepherd.flow import completion as flow_completion
@@ -203,6 +203,8 @@ _IDEM_PATH = {
     "reconcile_agent_effect": "flow.commands.reconcile_agent_effect",
     "pause_agent_run": "flow.commands.pause_agent_run",
     "resume_agent_run": "flow.commands.resume_agent_run",
+    # 0.3.0 · S2b1 · context manifest（write-once attach）
+    "attach_agent_run_context": "flow.commands.attach_agent_run_context",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -312,6 +314,9 @@ _REQUIRED_TABLES = {
         "agent_events",
         "domain_events",
     ),
+    # 0.3.0 · S2b1 · context manifest（preview 只读；attach write-once）
+    "preview_agent_run_context": ("agent_runs",),
+    "attach_agent_run_context": ("agent_runs", "agent_events", "domain_events"),
 }
 
 #: 交付物至少要有一种可复核的内容哈希（设计 §8.1）
@@ -433,6 +438,14 @@ _HTTP_STATUS: dict[str, int] = {
     agent_run_lifecycle.CODE_ROUTE_UNAVAILABLE: 409,
     agent_run_lifecycle.CODE_MODEL_NOT_ALLOWED: 403,
     agent_run_lifecycle.CODE_PERMISSION_ESCALATION: 403,
+    # 0.3.0 · S2b1 · context manifest（码取自 ``flow.agent_run_context``，经 lifecycle 转发）
+    agent_run_lifecycle.CODE_CONTEXT_FORK_REQUIRES_PARENT: 400,
+    agent_run_lifecycle.CODE_CONTEXT_CUT_INDEX_OUT_OF_RANGE: 400,
+    agent_run_lifecycle.CODE_CONTEXT_CUT_INDEX_MISMATCH: 400,
+    agent_run_lifecycle.CODE_CONTEXT_SECRET_DETECTED: 400,
+    agent_run_lifecycle.CODE_CONTEXT_PATH_TRAVERSAL: 400,
+    agent_run_lifecycle.CODE_CONTEXT_MANIFEST_TAMPERED: 409,
+    agent_run_lifecycle.CODE_CONTEXT_MANIFEST_IMMUTABLE: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -7753,6 +7766,7 @@ def create_agent_run(
     provider: str = "native",
     route_id: str = "",
     overrides: dict[str, Any] | None = None,
+    context: dict[str, Any] | None = None,
     catalog: agent_run_routes.RouteCatalog | None = None,
     request_id: str = "",
     idempotency_key: str = "",
@@ -7769,8 +7783,13 @@ def create_agent_run(
     - 0.3.0 S2a：``route_id`` / ``overrides`` 在写入前解析并冻结 ``route_snapshot_json``；
       chain 失败（未知 / 未授权 / 不可用 / 模型不在 allowlist / 权限越权）⇒ 在写库之前
       返回稳定错误码（fail closed），不留下半条 run。
+    - 0.3.0 S2b1：``context`` 在写入前解析并冻结 ``context_manifest_json``（默认
+      ``spawn`` fresh；``fork`` 只从父 run 的 verified checkpoint 前缀截取）；
+      校验失败同样在建 run 之前拒绝。
     """
     now = _now(now_ms)
+    if context is not None and not isinstance(context, dict):
+        return _fail(CODE_INVALID_ARGUMENT, "context_not_object", field="context")
     body = {
         "project_id": str(project_id or ""),
         "parent_run_id": str(parent_run_id or ""),
@@ -7780,6 +7799,7 @@ def create_agent_run(
         "provider": str(provider or "native"),
         "route_id": str(route_id or ""),
         "overrides": dict(overrides or {}),
+        "context": dict(context or {}),
     }
     try:
         with _transaction(conn, path=path) as conn:
@@ -7805,6 +7825,7 @@ def create_agent_run(
                     provider=body["provider"],
                     route_id=body["route_id"],
                     overrides=body["overrides"],
+                    context=body["context"],
                     catalog=catalog,
                     now_ms=now,
                 )
@@ -7828,6 +7849,10 @@ def create_agent_run(
                         "route_id": run.get("route_id", ""),
                         "route_kind": run.get("route_kind", ""),
                         "llm_model": run.get("llm_model", ""),
+                        "context_mode": run.get("context_mode", ""),
+                        "context_manifest_digest": str(
+                            (run.get("context_manifest") or {}).get("digest") or ""
+                        ),
                     },
                     request_id=request_id,
                     idempotency_key=idempotency_key,
@@ -7921,6 +7946,136 @@ def _preview_on(
     except agent_run_lifecycle.LifecycleError as exc:
         return _fail(exc.code, exc.message, **exc.details)
     return CommandResult(True, "", 200, preview)
+
+
+def preview_agent_run_context(
+    credential: subjects.Credential | None,
+    *,
+    parent_run_id: str = "",
+    context: dict[str, Any] | None = None,
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """context manifest 解析预览（``POST /v1/agent-runs/context-manifest:preview``）—— **只解析不落库**。
+
+    与 create / attach 共用同一个 ``agent_run_context.resolve_context`` 判据；
+    不开写事务、不写 run / 事件 / 幂等账本（没有副作用）。父 run 必须可见（owner 隔离）。
+    """
+    now = _now(now_ms)
+    if context is not None and not isinstance(context, dict):
+        return _fail(CODE_INVALID_ARGUMENT, "context_not_object", field="context")
+    try:
+        if conn is not None:
+            return _preview_context_on(
+                conn, credential, now=now, parent_run_id=parent_run_id, context=context
+            )
+        work = _connect(path)
+        try:
+            return _preview_context_on(
+                work, credential, now=now, parent_run_id=parent_run_id, context=context
+            )
+        finally:
+            work.close()
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def _preview_context_on(
+    conn: sqlite3.Connection,
+    credential: subjects.Credential | None,
+    *,
+    now: int,
+    parent_run_id: str,
+    context: dict[str, Any] | None,
+) -> CommandResult:
+    broken = _precondition(conn, "preview_agent_run_context")
+    if broken is not None:
+        return broken
+    subject = _verify(credential, conn, now_ms=now)
+    if not subject.verified:
+        return _from_subject(subject)
+    try:
+        preview = agent_run_lifecycle.preview_context(
+            conn,
+            viewer_uid=subject.uid,
+            parent_run_id=parent_run_id or None,
+            context=context,
+        )
+    except agent_run_lifecycle.LifecycleError as exc:
+        return _fail(exc.code, exc.message, **exc.details)
+    return CommandResult(True, "", 200, preview)
+
+
+def attach_agent_run_context(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    context: dict[str, Any] | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """把 context manifest 附着到尚无 manifest 的 run（``POST /v1/agent-runs/{runId}/context-manifest``）。
+
+    **write-once**：已有 ``context_mode`` / manifest ⇒ 409 ``context_manifest_immutable``；
+    解析校验与 create 完全相同（fork 只从 verified checkpoint 前缀截取）。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    if context is not None and not isinstance(context, dict):
+        return _fail(CODE_INVALID_ARGUMENT, "context_not_object", field="context")
+    now = _now(now_ms)
+    body = {"run_id": run_s, "context": dict(context or {})}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "attach_agent_run_context")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                conn, credential, "attach_agent_run_context", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.attach_context(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    context=body["context"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            run = dict(outcome["run"])
+            _emit(
+                conn,
+                "agent_run.context_attached",
+                "agent_run",
+                run_s,
+                subject=subject,
+                project_id=str(run.get("project_id") or ""),
+                payload={
+                    "context_mode": str(run.get("context_mode") or ""),
+                    "context_manifest_digest": str(
+                        (run.get("context_manifest") or {}).get("digest") or ""
+                    ),
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(True, "", 200, run)
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
 def claim_agent_run(
@@ -8914,6 +9069,7 @@ __all__ = [
     "CommandResult",
     "accept",
     "archive",
+    "attach_agent_run_context",
     "bind_flow",
     "claim",
     "complete",
@@ -8922,6 +9078,7 @@ __all__ = [
     "decline",
     "dispatch",
     "http_status_for",
+    "preview_agent_run_context",
     "reassign",
     "record_gate_decision",
     "record_verdict",
