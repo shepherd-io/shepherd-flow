@@ -77,7 +77,7 @@ def test_branch_roundtrip_and_cas_update(tmp_path):
         file_scope=["src/a.py", "tests/a.py"],
         workspace_ref="wt:try-1",
         coordination_mode="team",
-        story_id="iss_1",
+        issue_id="iss_1",
         task_id="tsk_1",
         env_recipe_ref="recipe@v2",
         created_by_uid="u1",

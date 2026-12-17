@@ -4023,7 +4023,7 @@ components:
         coordination_mode:
           type: string
           enum: [solo, team]
-        story_id: {type: [string, "null"], description: 来源引用（不拥有绑定）}
+        issue_id: {type: [string, "null"], description: 来源引用（不拥有绑定）}
         task_id: {type: [string, "null"], description: 来源引用（不拥有绑定）}
         env_recipe_ref: {type: string}
         created_by_uid: {type: string}

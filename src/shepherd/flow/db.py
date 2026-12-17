@@ -2350,7 +2350,7 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           merge_target_ref       TEXT NOT NULL DEFAULT '',
           coordination_mode      TEXT NOT NULL DEFAULT 'solo'
                                  CHECK (coordination_mode IN ('solo','team')),
-          story_id               TEXT,
+          issue_id               TEXT,
           task_id                TEXT,
           env_recipe_ref         TEXT NOT NULL DEFAULT '',
           created_by_uid         TEXT NOT NULL DEFAULT '',
