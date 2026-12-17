@@ -104,6 +104,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         # 0.3.0 · S2b3 · branch env recipe（verify / cleanup）
         "POST /v1/agent-branches/{branchId}/env:verify",
         "POST /v1/agent-branches/{branchId}/env:cleanup",
+        # 0.3.0 · F1 · env re-baseline（#208）
+        "POST /v1/agent-branches/{branchId}/env:rebaseline",
         # 0.3.0 · S1a · agent run 生命周期（create / claim / heartbeat / finish / cancel）
         "POST /v1/agent-runs",
         # 0.3.0 · S2a · route 解析预览（只解析不落库）
@@ -407,6 +409,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-branches/ab-missing/env:cleanup",
         {},
+    ),
+    # 0.3.0 · F1 · env:rebaseline 样例对不存在的分支 ⇒ 404 agent_branch_not_found；
+    # 正面语义由 tests/test_api_agent_branch_env.py 覆盖。
+    "POST /v1/agent-branches/{branchId}/env:rebaseline": (
+        "POST",
+        "/v1/agent-branches/ab-missing/env:rebaseline",
+        {"reason": "sample rebaseline"},
     ),
     # 0.3.0 · S1a · agent run 生命周期：create 样例用不支持的 provider ⇒ 400
     # provider_unsupported（证明已进业务判定）；其余四件对不存在的 run ⇒ 404

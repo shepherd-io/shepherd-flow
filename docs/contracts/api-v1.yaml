@@ -2695,6 +2695,72 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/agent-branches/{branchId}/env:rebaseline:
+    post:
+      tags: [run]
+      summary: 分支 env 基线推进（按当前 worktree head 重算指纹并持久化）
+      description: |
+        0.3.0 · F1（#208）：指纹包含 worktree `head_commit`；分支提交推进 head 后
+        冻结指纹必然 drift（claim / handoff 会被拒）。本端点**显式推进基线**到当前
+        head：
+        - 有 `env_recipe_ref` ⇒ 以 argv 数组、`shell=False` 在分支 worktree 内执行
+          `prepare` + `verify`；两步都 ok ⇒ 重算当前 head 指纹并落库
+          （`env_state=verified` + `env_verified_at_ms`）；
+        - 无 recipe ⇒ 校验当前 worktree / HEAD / lockfile 可读（baseline 校验）后
+          重算指纹并落库（`env_state=baseline` + `env_verified_at_ms`）。
+        成功追加 `agent_events` `branch.env_rebaselined`（挂分支当前 / 最新 run）+
+        `domain_events` `agent_branch.env_rebaselined` 审计。
+        **失败一律 fail closed**：不写回指纹、不改 `env_state`、不降级为 baseline。
+        `env:verify` 仍然是只校验不推进；本端点是唯一显式推进基线入口。
+
+        权限与前置：
+        - 分支不存在 / 不可见 ⇒ 404 `agent_branch_not_found`（owner 隔离）；
+        - 仅 owner（缺省）/ 父 run（`created_by_run_id` 或 producer 的
+          `parent_run_id`）/ 被验收任务 `grant_json` 授权（`rebaseline` / `merge` /
+          `discard` / `*`）的控制器 run（`role=merger|controller` 或 agent acceptance
+          assignee）可调用；producer run 与任意 child run ⇒ 403
+          `env_rebaseline_not_allowed`；`actor_run_id` 不存在 / 不可见 ⇒ 404
+          `agent_run_not_found`；
+        - 仅 `changes_requested` / `conflicted`（非终态、需要返工）的分支可调用，
+          否则 409 `env_rebaseline_not_applicable`。
+      parameters:
+        - $ref: "#/components/parameters/BranchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AgentBranchEnvRebaselineRequest"}
+      responses:
+        "200":
+          description: 已推进基线
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentBranchEnvRebaseline"}
+        "400":
+          description: 未知字段（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 无权限（env_rebaseline_not_allowed：producer / child run / 未授权控制器）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 分支 / run 不存在或不可见（agent_branch_not_found / agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: |
+            分支状态不适用（env_rebaseline_not_applicable）/ 验证失败
+            （env_failed，fail closed 不写回）/ 指纹重算失败或 recipe 不可用
+            （env_drift，fail closed 不写回）/ 并发版本冲突（version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/agent-branches/{branchId}:
     get:
       tags: [read]
@@ -4144,6 +4210,11 @@ paths:
         `branch_id` 不变，`parent_run_id` 指向 branch 当前 / 上一次 run；不新建 branch；
         旧 run / handoff / acceptance 保留。新 run 成功后需重新 handoff 与验收，旧
         acceptance 不自动复用。重复 `request_id` 幂等返回同一 run（200 `created=false`）。
+
+        0.3.0 · F1（#208）：创建新 run **前**自动执行与 `env:rebaseline` 相同的
+        rebaseline（按当前 worktree head 重算指纹；有 recipe ⇒ `prepare` → `verify`）；
+        成功 ⇒ 新 run 的 claim 必然通过；失败 ⇒ 409 `env_drift`，不创建 run、不改分支
+        指纹 / 状态（整笔回滚）。`request_id` 重放不重复执行 rebaseline、不新建 run。
       parameters:
         - $ref: "#/components/parameters/BranchId"
       requestBody:
@@ -4174,7 +4245,7 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
         "409":
-          description: 分支不是 changes_requested（rework_not_allowed）/ 版本冲突（version_conflict）
+          description: 分支不是 changes_requested（rework_not_allowed）/ 自动 rebaseline 失败（env_drift，不创建 run）/ 版本冲突（version_conflict）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -4777,6 +4848,9 @@ components:
             - env_failed
             - env_drift
             - env_fingerprint_failed
+            # 0.3.0 · F1 · env re-baseline（#208）
+            - env_rebaseline_not_allowed
+            - env_rebaseline_not_applicable
             # 0.3.0 · S2c1 · progress 摘要命中密钥 / 凭据模式
             - progress_secret_detected
             # 0.3.0 · S2c2 · run 指令消息 / 分支干预
@@ -6238,6 +6312,34 @@ components:
           items: {$ref: "#/components/schemas/AgentBranchEnvStep"}
         summary: {type: string}
 
+    AgentBranchEnvRebaseline:
+      type: object
+      required: [branch_id, env_state, env_recipe_ref, fingerprint_digest, fingerprint_matches, head_commit, rebaselined]
+      properties:
+        branch_id: {type: string}
+        env_state:
+          type: string
+          enum: [baseline, pending, verified, failed, drift]
+        env_verified_at_ms: {type: [integer, "null"]}
+        env_recipe_ref: {type: string}
+        fingerprint_digest: {type: string}
+        fingerprint_matches: {type: boolean}
+        steps:
+          type: array
+          items: {$ref: "#/components/schemas/AgentBranchEnvStep"}
+        summary: {type: string}
+        head_commit: {type: string, description: 推进后指纹对应的 worktree HEAD}
+        previous_env_state: {type: string}
+        rebaselined: {type: boolean}
+
+    AgentBranchEnvRebaselineRequest:
+      type: object
+      properties:
+        actor_run_id:
+          type: string
+          description: 发起方 run（缺省 = 分支 owner 动作；父 run / 授权控制器放行，producer run 与任意 child run ⇒ 403）
+        reason: {type: string}
+
     AgentBranchPage:
       type: object
       required: [items, next_cursor]
@@ -6791,6 +6893,12 @@ components:
         run: {$ref: "#/components/schemas/AgentRun"}
         created: {type: boolean}
         parent_run_id: {type: [string, "null"]}
+        env_state:
+          type: string
+          description: 0.3.0 · F1：自动 rebaseline 后的分支 env 状态
+        env_rebaselined:
+          type: boolean
+          description: 0.3.0 · F1：本次返工是否执行了自动 rebaseline（幂等重放 / created=false 时为 false）
         branch_state: {type: string}
 
     AgentBranchMergeList:

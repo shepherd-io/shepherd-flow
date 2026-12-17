@@ -79,7 +79,7 @@
 1. 快路径：两张泛化表列齐全、七张新表存在、关键索引齐全 ⇒ 直接返回（健康库零成本）；
 2. 慢路径：`PRAGMA foreign_keys=OFF` → `BEGIN IMMEDIATE` 拿写锁 → **拿锁后重查**是否需要重建（双检，防并发两个进程同时重建）→ 重建两表并搬数据 → 补建新表与缺失索引 → 提交并恢复 `foreign_keys`。
 
-守卫测试：`tests/test_flow_runtime_schema.py`（运行时 schema 清单）、`tests/test_migration_column_parity_guard.py`（迁移与运行时列 parity）、`tests/test_legacy_db_shape_migration.py`（旧库形态迁移）。
+守卫测试：`tests/test_flow_runtime_schema.py`（运行时 schema 清单）、`tests/test_migration_column_parity_guard.py`（cron_jobs 迁移与自愈声明列 parity；不覆盖 048/049 等其他表）、`tests/test_legacy_db_shape_migration.py`（旧库形态迁移）。
 
 ---
 
@@ -470,9 +470,12 @@ lockfile 摘要、`env_present`（**只记变量是否存在**的 bool，不记�
 
 - `POST /v1/agent-branches` 请求体新增 `env_recipe_ref`；`AgentBranch` 新增
   `env_state` / `env_fingerprint` / `env_verified_at_ms`。
+- `POST /v1/agent-branches/{branchId}/env:rebaseline`（0.3.0 · F1）：按当前 head
+  重算指纹并落库（§11.7）。
 - 拒绝码：`env_recipe_not_found`（400）、`env_recipe_invalid`（400）、
   `env_not_verified`（409）、`env_failed`（409）、`env_drift`（409）、
-  `env_fingerprint_failed`（409）。
+  `env_fingerprint_failed`（409）、`env_rebaseline_not_allowed`（403）、
+  `env_rebaseline_not_applicable`（409）。
 - 授权：`agent_branch:env`（与 `agent_branch:create` 同档 developer / `task:work`），
   owner / project 隔离（他人分支 404 `agent_branch_not_found`）。
 
@@ -485,6 +488,34 @@ lockfile 摘要、`env_present`（**只记变量是否存在**的 bool，不记�
 - `tests/test_migration_045_agent_branch_env.py` —— 045 补列、默认值、可重放、
   运行时自愈。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。
+
+### 11.7 环境基线推进 / re-baseline（0.3.0 · F1 · #208）
+
+- **问题**：指纹把 worktree `head_commit` 计入；分支提交推进 head 后，创建时冻结的
+  指纹必然 drift（claim / handoff 被 409 `env_drift` 拒）。`env:verify` 是只校验
+  不推进，因此需要显式的「按当前 head 重算并落库」入口。
+- **领域层**：`flow/agent_branch_env.py` 的 `rebaseline_branch_env`（唯一写入口）：
+  - 有 recipe ⇒ 执行 `prepare` → `verify`（argv 数组、`shell=False`）；两步都 ok ⇒
+    重算当前 head 指纹并落库（`env_state=verified` + `env_verified_at_ms`）；
+  - 无 recipe ⇒ baseline 校验（worktree / HEAD / lockfile 可读）后重算并落库
+    （`env_state=baseline` + `env_verified_at_ms`）。
+  - 成功追加 `agent_events` `branch.env_rebaselined`（挂分支当前 / 最新 run）+
+    `domain_events` `agent_branch.env_rebaselined` 审计。
+  - **失败一律 fail closed**：不写回指纹、不改 `env_state`、不降级 baseline。
+- **显式端点**：`POST /v1/agent-branches/{branchId}/env:rebaseline`
+  `{actor_run_id?, reason?}`；仅 `changes_requested` / `conflicted` 可调用（否则
+  409 `env_rebaseline_not_applicable`）；权限 = 分支 owner（缺省）/ 父 run /
+  授权控制器（`grant_json` 含 `rebaseline`/`merge`/`discard`/`*` 且 `role=merger|controller`
+  或 agent acceptance assignee）；producer run 与任意 child run ⇒ 403
+  `env_rebaseline_not_allowed`；不可见 ⇒ 404 `agent_branch_not_found` /
+  `agent_run_not_found`。
+- **自动集成**：`POST /v1/agent-branches/{branchId}/rework` 在创建新 run **前**执行
+  同一 rebaseline（同一 SAVEPOINT 内）；成功 ⇒ 新 run 的 claim 必然通过；失败 ⇒
+  409 `env_drift`，不创建 run、不改分支指纹 / 状态（整笔回滚）。`request_id` 重放
+  （先于状态判定与 rebaseline 命中已有 run）不重复执行 rebaseline、不新建 run。
+- **验证**：`tests/test_api_agent_branch_env_rebaseline.py`（自动 rebaseline /
+  recipe prepare→verify / 失败回滚 / 恢复 / 显式端点权限、状态与幂等）、
+  `tests/test_api_agent_branch_merge.py`（conflict → rework → claim）。
 
 ---
 
@@ -502,8 +533,9 @@ lockfile 摘要、`env_present`（**只记变量是否存在**的 bool，不记�
   - `POST /v1/agent-runs/{runId}/wake-inbox:ack` 只允许当前 active attempt 消费
     （幂等，返回 `acked_wake_ids` / `already_acked_wake_ids` / `missing_wake_ids` /
     `pending_count`）。
-- 验证：`tests/test_api_agent_wake_inbox.py`、`tests/test_agent_wake_inbox.py`、
-  `tests/test_migration_046_agent_wake_inbox.py`。
+- 验证：`tests/test_api_agent_wake_inbox.py`（含 046 表列 / 唯一索引与迁移文件守卫）。
+  此前文档误引用的两份不存在的测试文件已从本文移除（046 的 schema 守卫实际就在
+  上述文件「6. 迁移 / 老库降级」一节）。
 
 ---
 
@@ -689,7 +721,10 @@ manifest（用于计算 digest 与入库）字段：
   工程分支真实 worktree 提交 + patch digest（源仓库未提交改动不混入）→ 分支
   `open` → `submitted` + `handoff.submitted` 事件；commit / head / patch_digest /
   env / run 状态 / 当前 run / unknown effect 各拒绝路径不落库、不改分支。
-- `tests/test_migration_column_parity_guard.py` —— 048 列与运行时 DDL 奇偶性守卫。
+- `tests/test_migration_048_agent_run_handoff_manifest.py` —— 048 旧库补列 /
+  默认 `'{}'` / 可重放 / 运行时自愈（`flow/db.py::ensure_schema()`）专属测试；
+  列 parity 静态守卫目前只覆盖 `cron_jobs`（`test_migration_column_parity_guard.py`），
+  048 的迁移与运行时双真源由这两份测试分别覆盖。
 - `tests/test_api_contract_conformance.py` —— 新写端点已登记并满足契约样本。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析。
 
@@ -755,6 +790,10 @@ manifest（用于计算 digest 与入库）字段：
   branch；branch 回到 `open`；旧 run / handoff / acceptance 全部保留。
 - 幂等：`request_id` 重复（先于状态判定命中已有 run）⇒ 200 `created=false` 返回
   同一 run；不重复写 `branch.rework_requested` 事件。
+- 环境基线（0.3.0 · F1 · #208）：创建新 run **前**自动执行 `env:rebaseline`（有
+  recipe ⇒ `prepare` → `verify`，无 recipe ⇒ baseline 校验），成功 ⇒ 新 run claim
+  通过；失败 ⇒ 409 `env_drift`，不创建 run、不改分支指纹 / 状态（SAVEPOINT 回滚）；
+  `request_id` 重放不重复 rebaseline。详见 §11.7。
 
 ### 15.5 API 与拒绝码
 
@@ -766,7 +805,8 @@ manifest（用于计算 digest 与入库）字段：
   `{branch_id, acceptance_id, acceptance, verdict, deduplicated, branch_state,
   acceptance_state, accepted_head_commit, accepted_patch_digest}`。
 - `POST /v1/agent-branches/{branchId}/rework`：201 新建 run / 200 幂等重放；回执
-  `{branch_id, run_id, run, created, parent_run_id, branch_state}`。
+  `{branch_id, run_id, run, created, parent_run_id, branch_state, env_state,
+  env_rebaselined}`（后两项自 0.3.0 · F1 起）。
 - 拒绝码：`acceptance_not_found`（404）、`agent_branch_not_found`（404）、
   `agent_run_not_found`（404）、`acceptance_closed`（409）、
   `acceptance_already_open`（409）、`acceptance_stale`（409）、`handoff_missing`
@@ -902,6 +942,8 @@ manifest（用于计算 digest 与入库）字段：
   `conflicted`、无 worktree 残留、`/rework` 后重试成功）；目标移动时复核缺失 / 失败
   / 弱 evidence 409 与 `verify_commands` / `verify_evidence` / `off` 豁免通过；
   `merge_target_ref` 解析到非主干分支。
+- `tests/test_migration_049_project_rebase_revalidation.py` —— 049 旧库补列 /
+  默认 `required`（fail closed）/ 可重放 / 运行时自愈专属测试。
 
 ## 17. 分支放弃与审计还原（0.3.0 · S2e2）
 

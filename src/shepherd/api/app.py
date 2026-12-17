@@ -422,6 +422,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "agent_branch_env_cleanup",
         body_required=True,
     ),
+    # 0.3.0 · F1 · #208 · env 基线推进（重算当前 head 指纹并持久化；仅需返工分支）
+    RouteSpec(
+        "POST",
+        "/v1/agent-branches/{branchId}/env:rebaseline",
+        "agent_branch_env_rebaseline",
+        body_required=True,
+    ),
     # 0.3.0 · S1a · agent run 生命周期（create / claim / heartbeat / finish / cancel）。
     # 创建按 body ``request_id`` 幂等；claim / heartbeat / finish 由持有 attempt 的
     # worker 调用，旧 attempt 一律 409 stale_attempt；cancel 默认级联子树。
@@ -1720,6 +1727,39 @@ class ApiApp:
             request, credential, result, _AGENT_BRANCH_ENV_CLEANUP_FIELDS
         )
 
+    def _agent_branch_env_rebaseline(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-branches/{branchId}/env:rebaseline`` —— 推进 env 基线。
+
+        0.3.0 · F1 · #208：分支提交推进 worktree ``head_commit`` 后冻结指纹必然
+        drift；本端点显式重算当前 head 指纹并持久化（有 recipe ⇒ ``prepare`` →
+        ``verify`` 成功后 ``verified``；无 recipe ⇒ baseline 校验后 ``baseline``）。
+        仅 owner / 父 run / 授权控制器可调用（producer / 任意 child run 403
+        ``env_rebaseline_not_allowed``），仅 ``changes_requested`` / ``conflicted``
+        分支可调用（409 ``env_rebaseline_not_applicable``）；失败 fail closed
+        （不写回、不降级）。
+        """
+        body = dict(request.body or {})
+        allowed = ("actor_run_id", "reason")
+        unknown = sorted(set(body) - set(allowed))
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        result = flow_commands.rebaseline_agent_branch_env(
+            credential,
+            branch_id=request.path_params.get("branchId", ""),
+            actor_run_id=_optional_text(body, "actor_run_id"),
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
+        )
+        return self._command_result(
+            request, credential, result, _AGENT_BRANCH_ENV_REBASELINE_FIELDS
+        )
+
     def _agent_run_create(
         self, request: WriteRequest, credential: flow_subjects.Credential
     ) -> Response:
@@ -2298,6 +2338,7 @@ class ApiApp:
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
             now_ms=self._now(),
+            recipes_path=self.config.resolved_env_recipes_path(),
         )
         return self._command_result(
             request, credential, result, _AGENT_BRANCH_REWORK_FIELDS
@@ -4859,6 +4900,20 @@ _AGENT_BRANCH_ENV_CLEANUP_FIELDS: tuple[str, ...] = (
     "steps",
     "summary",
 )
+#: 0.3.0 · F1 · env:rebaseline 响应投影（脱敏摘要 + 推进后的 head）。
+_AGENT_BRANCH_ENV_REBASELINE_FIELDS: tuple[str, ...] = (
+    "branch_id",
+    "env_state",
+    "env_verified_at_ms",
+    "env_recipe_ref",
+    "fingerprint_digest",
+    "fingerprint_matches",
+    "steps",
+    "summary",
+    "head_commit",
+    "previous_env_state",
+    "rebaselined",
+)
 #: 0.3.0 · S2a · route 解析预览允许的请求体字段（白名单）。
 _AGENT_RUN_PREVIEW_BODY_FIELDS: frozenset[str] = frozenset(
     {"parent_run_id", "owner_profile", "route_id", "overrides"}
@@ -4976,6 +5031,8 @@ _AGENT_BRANCH_REWORK_FIELDS: tuple[str, ...] = (
     "created",
     "parent_run_id",
     "branch_state",
+    "env_state",
+    "env_rebaselined",
 )
 #: 0.3.0 · S2e1 · rebase 合回回执投影（契约 AgentBranchMergeResult）。
 _AGENT_BRANCH_MERGE_FIELDS: tuple[str, ...] = (
@@ -5577,6 +5634,9 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_ENV_FAILED,
         errors.CODE_ENV_DRIFT,
         errors.CODE_ENV_FINGERPRINT_FAILED,
+        # 0.3.0 · F1 · env re-baseline（#208）
+        errors.CODE_ENV_REBASELINE_NOT_ALLOWED,
+        errors.CODE_ENV_REBASELINE_NOT_APPLICABLE,
         # 0.3.0 · S2c1 · progress 摘要命中的密钥模式
         errors.CODE_PROGRESS_SECRET_DETECTED,
         # 0.3.0 · S2c2 · run 指令消息 + 分支干预
@@ -5950,6 +6010,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     # 0.3.0 · S2b3 · branch env recipe
     "agent_branch_env_verify": ApiApp._agent_branch_env_verify,
     "agent_branch_env_cleanup": ApiApp._agent_branch_env_cleanup,
+    "agent_branch_env_rebaseline": ApiApp._agent_branch_env_rebaseline,
     # 0.3.0 · S1a · agent run 生命周期
     "agent_run_create": ApiApp._agent_run_create,
     # 0.3.0 · S2a · route 解析预览（只解析不落库）
