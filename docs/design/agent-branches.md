@@ -179,8 +179,85 @@ checkpoint / effect / pause / resume 的判定与编排同在 `flow/agent_run_li
 - `tests/test_api_agent_runs.py` —— S1a 生命周期：create 幂等与 `provider_unsupported`、claim CAS 与唯一 active、心跳续租、惰性过期 + reclaim（`attempt_no + 1`）、finish 终态保护与 `waiting_reason`、cancel 级联与终态 `run.cancel_ignored`、owner 隔离 / 过滤 / 游标、老库降级、幂等键重放。
 - `tests/test_api_agent_recovery.py` —— S1b 恢复语义：checkpoint 幂等 / verify / invalidate 与 prepared / invalid 拒绝 resume、effect 三终态（confirmed 不重放 / not_applied 可重试 / unknown 阻塞并 reconcile 放行）、effect_key 幂等、pause 在 checkpoint 边界生效与旧 worker `stale_attempt`、resume 新 attempt（`attempt_no` 递增 / `resume_from_checkpoint_id` / `resume_request_id`）、无 verified checkpoint / 终态 / unknown 拒绝、不级联、`budget_exhausted` 转 waiting 与授权门。
 - `tests/test_agent_run_lifecycle_s1b.py` —— 引擎层单测：checkpoint state_digest 与幂等、effect 状态机、`has_unknown_effect` 闸门、invalid checkpoint、resume 新 attempt（直接驱动 `agent_run_lifecycle`）。
+- `tests/test_agent_run_routes.py` —— S2a 选型层纯函数单测：builtin / profile / adhoc 目录、公开投影不泄漏内部字段、解析顺序（继承父 → 选 route → 覆盖 → 天花板校验 → 冻结快照）、`snapshot_digest` 自检、全部拒绝码。
+- `tests/test_api_agent_run_routes.py` —— S2a HTTP：`GET /v1/agent-run-routes` 只出名字 + 描述且 owner 隔离、`POST /v1/agent-runs/preview` 零写入且与 create 判定一致、create 落 `route_snapshot` / 子 run 继承父快照 / 越权与越模型拒绝且不落半条 run、改配置不影响已冻结快照。
 - `tests/test_flow_runtime_schema.py`、`tests/test_migration_column_parity_guard.py` —— 运行时 schema 清单与迁移 / 运行时列 parity。
 - `tests/test_api_contract_conformance.py` —— 路由表与 `docs/contracts/api-v1.yaml` 集合差为零。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析、映射已登记。
 
-运行示例：`python -m pytest tests/test_migration_044_agent_branches.py tests/test_agent_branch_store.py tests/test_api_agent_branches.py tests/test_api_agent_runs.py tests/test_api_agent_recovery.py tests/test_agent_run_lifecycle_s1b.py -q`。
+运行示例：`python -m pytest tests/test_migration_044_agent_branches.py tests/test_agent_branch_store.py tests/test_api_agent_branches.py tests/test_api_agent_runs.py tests/test_api_agent_recovery.py tests/test_agent_run_lifecycle_s1b.py tests/test_agent_run_routes.py tests/test_api_agent_run_routes.py -q`。
+
+---
+
+## 8. Route 选型层（0.3.0 · S2a）
+
+S2a 只做**选型**：目录 → 继承父 run → 选 route → 合并 ad-hoc 覆盖 → 校验权限子集 / 模型
+allowlist → 冻结 `route_snapshot_json`。不做 branch / worktree / env recipe / context
+manifest / 实际模型调用。
+
+### 8.1 分层与职责
+
+- **纯函数选型层**：`src/shepherd/flow/agent_run_routes.py` —— 无 SQL、无写库；输入 =
+  目录 + 父 run 行（`agent_branch_store.run_to_dict` 形状）+ 请求的 `route_id` /
+  `overrides`，输出 `RouteResolution`（冻结快照 `snapshot` + run 字段投影
+  `route_id` / `route_kind` / `llm_provider` / `llm_model` / `overrides`）。
+- **落库 / 事务边界**：`flow/commands.py` 在 `BEGIN IMMEDIATE` 事务内调用
+  `agent_run_lifecycle.create_run`（先 `resolve_route`，失败在建 run 之前抛出，
+  **不写半条 run**）；S2b 的 spawn 复用同一个 `resolve_route`。
+- **错误码真源**在 `agent_run_routes.CODE_*`，`agent_run_lifecycle.py` 只做同字面量转发；
+  API 层经 `errors.CODE_*` 与 `docs/contracts/api-v1.yaml` 的 `Error.code` enum 暴露。
+
+### 8.2 目录（不新建表）
+
+- `builtin` 预设：代码常量 `BUILTIN_ROUTES`（`builtin:executor`、`builtin:reviewer`、
+  `builtin:researcher`），随仓库分发。
+- `profile` route：`profiles/<profile_id>/route.yaml` —— **文件存在 = owner opt-in 导出**；
+  允许的键白名单为 `ALLOWED_ROUTE_FILE_KEYS`，出现 `api_key` / `base_url` / `endpoint`
+  等白名单外的键 ⇒ **整份作废**（不静默放宽，也不让密钥进配置）。
+- `adhoc`：不登记目录，调用方只传 `overrides`（白名单 `llm_model` / `permissions`；
+  其它键 ⇒ 400 `invalid_argument`），基线是 `builtin:executor`，`route_id` 记为 `adhoc`。
+
+### 8.3 对外投影（只给名字 + 一行描述）
+
+`RouteDef.to_public()` 只输出 `route_id` / `name` / `description`；provider、模型 id、
+权限、allowlist、endpoint、凭据一律不进公开目录。冻结快照 `route_snapshot` 是内部
+持久化事实（`agent_runs.route_snapshot_json`），带 `snapshot_digest`（规范 JSON 的
+SHA-256）可自检。
+
+### 8.4 解析顺序
+
+1. **继承父**：父 run 带 `route_snapshot` 时，它就是冻结基线（不再回查目录配置），
+   同时是子 run 的权限 / 模型天花板的来源。
+2. **选 route**：给了 `route_id` 就查目录（builtin + 已导出的 profile route）；
+   未给但有父快照 ⇒ 逐字继承父快照（`inherited_from = parent_run_id`）；
+   未给 route 只有 `overrides` ⇒ 以 `builtin:executor` 为基线的 adhoc；
+   三者都无 ⇒ 空解析（与 S1a 无 route run 行为一致）。
+3. **合并 ad-hoc 覆盖**：`overrides` 只能收窄 —— 请求的 `permissions` 必须是 route 声明
+   集合的子集，`llm_model` 必须在 `allowed_models` 内。
+4. **校验权限子集 / 模型 allowlist（父级天花板）**：子 run 的权限必须 ⊆ 父快照权限；
+   子 run 的允许模型枚举 = route allowlist ∩ 父 allowlist，且生效模型必须在其内。
+5. **冻结 `route_snapshot_json`**：`route_id` / `route_kind` / `name` / `description` /
+   `generation` / `backend` / `permissions` / `llm_provider` / `llm_model` /
+   `allowed_models` / `inherited_from` / `resolved_at_ms` / `snapshot_digest`。
+
+### 8.5 授权与 fail closed
+
+- `builtin` 对所有已认证主体可见；`profile` route 声明 `owner_uid` 时仅该 owner 本人或
+  其名下主体（`viewer_owner_uid`）可见；未声明 `owner_uid` 时只对该 profile 自己
+  （`owner_profile == 导出 profile`）可见。
+- 不可用（`enabled=false` / backend 非 `native` / 模型未设 / 模型不在 allowlist）的
+  route 不进公开目录，选它 ⇒ 409 `route_unavailable`（`details.reason` 说明原因）。
+- 拒绝码：未知路由 404 `route_not_found`、未授权 403 `route_not_authorized`、不可用
+  409 `route_unavailable`、模型不在 allowlist 403 `model_not_allowed`、权限越权 403
+  `permission_escalation`、请求形状非法 400 `invalid_argument`。一律 fail closed，
+  不回退到任意模型。
+
+### 8.6 HTTP 面
+
+- `GET /v1/agent-run-routes`（query `profile` 可选）：当前主体可见的 route 目录
+  （只有 `route_id` / `name` / `description`）。
+- `POST /v1/agent-runs/preview`：只解析不落库（不建 run、不写事件、不写幂等账本），
+  与 create 共用 `resolve_route`，故「预览通过 ⇔ 同入参创建也会通过」。
+- `POST /v1/agent-runs`：新增可选 `route_id` / `overrides`，解析成功则把投影字段与
+  `route_snapshot` 一并落进 `agent_runs`；claim / resume 的 `agent_events` 记录当时
+  生效的 `route_id` / `llm_provider` / `llm_model`（不重新解析快照）。

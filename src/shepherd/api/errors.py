@@ -301,6 +301,13 @@ CODE_EFFECT_ALREADY_CONFIRMED = "effect_already_confirmed"
 CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE = "effect_unknown_requires_reconcile"
 CODE_UNKNOWN_EFFECT = "unknown_effect"
 
+# 0.3.0 · S2a · route 选型拒绝码（与契约 Error.code enum 一一对应）
+CODE_ROUTE_NOT_FOUND = "route_not_found"
+CODE_ROUTE_NOT_AUTHORIZED = "route_not_authorized"
+CODE_ROUTE_UNAVAILABLE = "route_unavailable"
+CODE_MODEL_NOT_ALLOWED = "model_not_allowed"
+CODE_PERMISSION_ESCALATION = "permission_escalation"
+
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
 OWNERSHIP_CODES: frozenset[str] = frozenset(
@@ -359,6 +366,11 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_EFFECT_ALREADY_CONFIRMED,
         CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE,
         CODE_UNKNOWN_EFFECT,
+        CODE_ROUTE_NOT_FOUND,
+        CODE_ROUTE_NOT_AUTHORIZED,
+        CODE_ROUTE_UNAVAILABLE,
+        CODE_MODEL_NOT_ALLOWED,
+        CODE_PERMISSION_ESCALATION,
         CODE_SELF_ACCEPTANCE_DENIED,
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,

@@ -66,8 +66,8 @@ from typing import Any, Iterator
 
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import agent_run_lifecycle, agent_run_routes
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
-from shepherd.flow import agent_run_lifecycle
 from shepherd.flow import grant_policy
 from shepherd.flow import completion as flow_completion
 from shepherd.flow import db as flow_db
@@ -271,6 +271,7 @@ _REQUIRED_TABLES = {
     "confirm_stop": ("project_members", "task_claims", "runs", "domain_events"),
     # 0.3.0 · S1a · agent run 生命周期（044 表）
     "create_agent_run": ("agent_runs", "agent_events", "domain_events"),
+    "preview_agent_run": ("agent_runs",),
     "claim_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
     "heartbeat_agent_run": ("agent_runs", "agent_attempts", "domain_events"),
     "finish_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
@@ -426,6 +427,12 @@ _HTTP_STATUS: dict[str, int] = {
     agent_run_lifecycle.CODE_EFFECT_ALREADY_CONFIRMED: 409,
     agent_run_lifecycle.CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE: 409,
     agent_run_lifecycle.CODE_UNKNOWN_EFFECT: 409,
+    # 0.3.0 · S2a · route 选型（码取自 ``flow.agent_run_routes``，经 lifecycle 转发）
+    agent_run_lifecycle.CODE_ROUTE_NOT_FOUND: 404,
+    agent_run_lifecycle.CODE_ROUTE_NOT_AUTHORIZED: 403,
+    agent_run_lifecycle.CODE_ROUTE_UNAVAILABLE: 409,
+    agent_run_lifecycle.CODE_MODEL_NOT_ALLOWED: 403,
+    agent_run_lifecycle.CODE_PERMISSION_ESCALATION: 403,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -7744,6 +7751,9 @@ def create_agent_run(
     role: str = "executor",
     run_request_id: str = "",
     provider: str = "native",
+    route_id: str = "",
+    overrides: dict[str, Any] | None = None,
+    catalog: agent_run_routes.RouteCatalog | None = None,
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
@@ -7755,7 +7765,10 @@ def create_agent_run(
     - ``kind=manual`` / ``trigger_kind=manual``，初始 ``queued``；
     - 同 owner 同 ``request_id`` 重复创建 ⇒ 返回**同一 run**（200，``replayed`` 语义
       由 ``created=False`` 体现）；不写新行、不重复写事件；
-    - provider capability 在写入前判定：非 ``native`` ⇒ 400 ``provider_unsupported``。
+    - provider capability 在写入前判定：非 ``native`` ⇒ 400 ``provider_unsupported``；
+    - 0.3.0 S2a：``route_id`` / ``overrides`` 在写入前解析并冻结 ``route_snapshot_json``；
+      chain 失败（未知 / 未授权 / 不可用 / 模型不在 allowlist / 权限越权）⇒ 在写库之前
+      返回稳定错误码（fail closed），不留下半条 run。
     """
     now = _now(now_ms)
     body = {
@@ -7765,6 +7778,8 @@ def create_agent_run(
         "role": str(role or "executor"),
         "request_id": str(run_request_id or ""),
         "provider": str(provider or "native"),
+        "route_id": str(route_id or ""),
+        "overrides": dict(overrides or {}),
     }
     try:
         with _transaction(conn, path=path) as conn:
@@ -7781,12 +7796,16 @@ def create_agent_run(
                 outcome = agent_run_lifecycle.create_run(
                     conn,
                     viewer_uid=subject.uid,
+                    viewer_owner_uid=subject.owner_uid,
                     project_id=body["project_id"] or None,
                     parent_run_id=body["parent_run_id"] or None,
                     owner_profile=body["owner_profile"],
                     role=body["role"],
                     request_id=body["request_id"],
                     provider=body["provider"],
+                    route_id=body["route_id"],
+                    overrides=body["overrides"],
+                    catalog=catalog,
                     now_ms=now,
                 )
             except agent_run_lifecycle.LifecycleError as exc:
@@ -7806,6 +7825,9 @@ def create_agent_run(
                         "trigger_kind": run["trigger_kind"],
                         "parent_run_id": run.get("parent_run_id"),
                         "request_id": body["request_id"],
+                        "route_id": run.get("route_id", ""),
+                        "route_kind": run.get("route_kind", ""),
+                        "llm_model": run.get("llm_model", ""),
                     },
                     request_id=request_id,
                     idempotency_key=idempotency_key,
@@ -7816,6 +7838,89 @@ def create_agent_run(
             return result
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def preview_agent_run(
+    credential: subjects.Credential | None,
+    *,
+    parent_run_id: str = "",
+    owner_profile: str = "",
+    route_id: str = "",
+    overrides: dict[str, Any] | None = None,
+    catalog: agent_run_routes.RouteCatalog | None = None,
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """route 解析预览（``POST /v1/agent-runs/preview``）—— **只解析不落库**。
+
+    与 :func:`create_agent_run` 共用 ``agent_run_lifecycle.preview_run``（同一个
+    ``resolve_route`` 判据），因此「预览通过 ⇔ 同样入参创建也会通过」；
+    **不开写事务、不写 run / 事件 / 幂等账本**（没有副作用）。
+    """
+    now = _now(now_ms)
+    try:
+        if conn is not None:
+            return _preview_on(
+                conn,
+                credential,
+                now=now,
+                parent_run_id=parent_run_id,
+                owner_profile=owner_profile,
+                route_id=route_id,
+                overrides=overrides,
+                catalog=catalog,
+            )
+        work = _connect(path)
+        try:
+            return _preview_on(
+                work,
+                credential,
+                now=now,
+                parent_run_id=parent_run_id,
+                owner_profile=owner_profile,
+                route_id=route_id,
+                overrides=overrides,
+                catalog=catalog,
+            )
+        finally:
+            work.close()
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def _preview_on(
+    conn: sqlite3.Connection,
+    credential: subjects.Credential | None,
+    *,
+    now: int,
+    parent_run_id: str,
+    owner_profile: str,
+    route_id: str,
+    overrides: dict[str, Any] | None,
+    catalog: agent_run_routes.RouteCatalog | None,
+) -> CommandResult:
+    broken = _precondition(conn, "preview_agent_run")
+    if broken is not None:
+        return broken
+    subject = _verify(credential, conn, now_ms=now)
+    if not subject.verified:
+        return _from_subject(subject)
+    try:
+        preview = agent_run_lifecycle.preview_run(
+            conn,
+            viewer_uid=subject.uid,
+            viewer_owner_uid=subject.owner_uid,
+            parent_run_id=parent_run_id or None,
+            owner_profile=owner_profile,
+            route_id=route_id,
+            overrides=overrides,
+            catalog=catalog,
+            now_ms=now,
+        )
+    except agent_run_lifecycle.LifecycleError as exc:
+        return _fail(exc.code, exc.message, **exc.details)
+    return CommandResult(True, "", 200, preview)
 
 
 def claim_agent_run(

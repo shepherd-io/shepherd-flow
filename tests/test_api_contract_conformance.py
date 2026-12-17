@@ -101,6 +101,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "DELETE /v1/projects/{projectId}/members/{subjectUid}",
         # 0.3.0 · S1a · agent run 生命周期（create / claim / heartbeat / finish / cancel）
         "POST /v1/agent-runs",
+        # 0.3.0 · S2a · route 解析预览（只解析不落库）
+        "POST /v1/agent-runs/preview",
         "POST /v1/agent-runs/{runId}/claim",
         "POST /v1/agent-runs/{runId}/heartbeat",
         "POST /v1/agent-runs/{runId}/attempts/{attemptId}/finish",
@@ -362,6 +364,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/agent-runs",
         {"request_id": "sample-run-1", "provider": "unsupported-provider"},
+    ),
+    # 0.3.0 · S2a：preview 样例用未知 route ⇒ 404 route_not_found（证明已进业务判定）；
+    # 正面语义由 tests/test_agent_run_routes_api.py 覆盖。
+    "POST /v1/agent-runs/preview": (
+        "POST",
+        "/v1/agent-runs/preview",
+        {"route_id": "builtin:no-such-route"},
     ),
     "POST /v1/agent-runs/{runId}/claim": (
         "POST",

@@ -35,6 +35,7 @@ from shepherd.api import auth, db as db_access, errors, reads, status_semantics
 from shepherd.approval import project_actions as approval_actions
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_store as branch_store
+from shepherd.flow import agent_run_routes
 from shepherd.flow import commands as flow_commands
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import pagination
@@ -190,6 +191,8 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # ``agent_run_not_found``，不泄露存在性）。
     RouteSpec("GET", "/v1/agent-runs", "agent_run_list"),
     RouteSpec("GET", "/v1/agent-runs/{runId}", "agent_run_detail"),
+    # 0.3.0 · S2a：route 目录只读视图（只暴露名字 + 一行描述；owner / profile 隔离）
+    RouteSpec("GET", "/v1/agent-run-routes", "agent_run_routes"),
     # #110b · owner-tier 项目动作审批请求（项目作用域）：owner 可见全部，
     # 其他项目成员只可见自己发起的；详情 owner 或 requester 可见。
     RouteSpec(
@@ -379,6 +382,8 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     # 创建按 body ``request_id`` 幂等；claim / heartbeat / finish 由持有 attempt 的
     # worker 调用，旧 attempt 一律 409 stale_attempt；cancel 默认级联子树。
     RouteSpec("POST", "/v1/agent-runs", "agent_run_create", body_required=True),
+    # 0.3.0 · S2a · route 解析预览（只解析不落库；与 create 共用同一解析判据）。
+    RouteSpec("POST", "/v1/agent-runs/preview", "agent_run_preview", body_required=True),
     RouteSpec("POST", "/v1/agent-runs/{runId}/claim", "agent_run_claim", body_required=True),
     RouteSpec(
         "POST",
@@ -494,6 +499,9 @@ class Config:
     cursor_secret: str | bytes | None = None
     audit_path: str | None = None
     service: str = SERVICE_NAME
+    #: Profile 目录根（S2a route 目录：``profiles/*/route.yaml``）。缺省走
+    #: :func:`shepherd.paths.get_profiles_dir`（``SHEPHERD_HOME`` 可覆盖）。
+    profiles_dir: str | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -512,6 +520,17 @@ class Config:
 
     def resolved_audit_path(self) -> str:
         return self.audit_path or audit_sink.audit_db_path()
+
+    def resolved_profiles_dir(self) -> str:
+        if self.profiles_dir:
+            return str(self.profiles_dir)
+        from shepherd import paths
+
+        return str(paths.get_profiles_dir())
+
+    def route_catalog(self) -> agent_run_routes.RouteCatalog:
+        """route 目录（builtin 预设 + 已 opt-in 导出的 profile route；读配置，不碰库）。"""
+        return agent_run_routes.load_route_catalog(self.resolved_profiles_dir())
 
 
 class ApiApp:
@@ -645,7 +664,7 @@ class ApiApp:
                 return self._agent_branch_route(
                     conn, who, spec.handler, params, query
                 )
-            if spec.handler in ("agent_run_list", "agent_run_detail"):
+            if spec.handler in ("agent_run_list", "agent_run_detail", "agent_run_routes"):
                 who = self._authenticate(conn, headers)
                 return self._agent_run_route(conn, who, spec.handler, params, query)
             if spec.handler in ("project_approval_requests", "project_approval_request_detail"):
@@ -1317,6 +1336,16 @@ class ApiApp:
         keyset 游标（新 → 旧）；详情 = run + attempts + events。不可见与不存在同码
         404 ``agent_run_not_found``（不泄露存在性）。
         """
+        if route == "agent_run_routes":
+            # 0.3.0 · S2a：route 目录（只读；只给 route_id / name / description）。
+            _reject_unknown(query, ("profile",))
+            owner_profile = _single(query, "profile").strip()
+            items = self.config.route_catalog().list_public(
+                viewer_uid=who.uid,
+                viewer_owner_uid=who.owner_uid,
+                owner_profile=owner_profile,
+            )
+            return _json(200, {"items": items})
         if route == "agent_run_list":
             _reject_unknown(
                 query,
@@ -1346,8 +1375,15 @@ class ApiApp:
     def _agent_run_create(
         self, request: WriteRequest, credential: flow_subjects.Credential
     ) -> Response:
-        """``POST /v1/agent-runs`` —— 创建 manual run（``request_id`` 幂等）。"""
+        """``POST /v1/agent-runs`` —— 创建 manual run（``request_id`` 幂等）。
+
+        0.3.0 · S2a：可选 ``route_id`` / ``overrides``（ad-hoc 覆盖）在写库前解析并
+        冻结进 ``route_snapshot_json``；任何选型拒绝码 ⇒ 400/403/404/409，不落半条 run。
+        """
         body = dict(request.body or {})
+        overrides_raw = body.get("overrides")
+        if overrides_raw is not None and not isinstance(overrides_raw, dict):
+            raise errors.invalid_argument("overrides_not_object", field="overrides")
         result = flow_commands.create_agent_run(
             credential,
             project_id=_optional_text(body, "project_id"),
@@ -1356,12 +1392,42 @@ class ApiApp:
             role=_optional_text(body, "role") or "executor",
             run_request_id=_optional_text(body, "request_id"),
             provider=_optional_text(body, "provider") or "native",
+            route_id=_optional_text(body, "route_id"),
+            overrides=overrides_raw,
+            catalog=self.config.route_catalog(),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
             now_ms=self._now(),
         )
         return self._command_result(request, credential, result, _AGENT_RUN_FIELDS)
+
+    def _agent_run_preview(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/agent-runs/preview`` —— route 解析预览（**只解析不落库**）。
+
+        与 create 共用 ``resolve_route`` 判据：预览通过 ⇔ 同入参创建也会通过；
+        不写 run、不写事件、不写幂等账本。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _AGENT_RUN_PREVIEW_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        overrides_raw = body.get("overrides")
+        if overrides_raw is not None and not isinstance(overrides_raw, dict):
+            raise errors.invalid_argument("overrides_not_object", field="overrides")
+        result = flow_commands.preview_agent_run(
+            credential,
+            parent_run_id=_optional_text(body, "parent_run_id"),
+            owner_profile=_optional_text(body, "owner_profile"),
+            route_id=_optional_text(body, "route_id"),
+            overrides=overrides_raw,
+            catalog=self.config.route_catalog(),
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _AGENT_RUN_PREVIEW_FIELDS)
 
     def _agent_run_claim(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -3778,6 +3844,19 @@ _AGENT_RUN_FIELDS: tuple[str, ...] = (
     "context_mode",
     "context_manifest",
 )
+#: 0.3.0 · S2a · route 解析预览允许的请求体字段（白名单）。
+_AGENT_RUN_PREVIEW_BODY_FIELDS: frozenset[str] = frozenset(
+    {"parent_run_id", "owner_profile", "route_id", "overrides"}
+)
+#: ``AgentRunRoutePreview``（preview 响应投影 —— 与 ``RouteResolution.to_preview`` 同形）。
+_AGENT_RUN_PREVIEW_FIELDS: tuple[str, ...] = (
+    "route_id",
+    "route_kind",
+    "route_snapshot",
+    "overrides",
+    "llm_provider",
+    "llm_model",
+)
 #: ``AgentRunClaim``（claim / finish 回执：run + attempt）。
 _AGENT_RUN_CLAIM_FIELDS: tuple[str, ...] = ("run", "attempt")
 #: ``AgentRunHeartbeat``（报活回执）。
@@ -4268,6 +4347,11 @@ _AGENT_RUN_CODES: frozenset[str] = frozenset(
         errors.CODE_EFFECT_ALREADY_CONFIRMED,
         errors.CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE,
         errors.CODE_UNKNOWN_EFFECT,
+        errors.CODE_ROUTE_NOT_FOUND,
+        errors.CODE_ROUTE_NOT_AUTHORIZED,
+        errors.CODE_ROUTE_UNAVAILABLE,
+        errors.CODE_MODEL_NOT_ALLOWED,
+        errors.CODE_PERMISSION_ESCALATION,
     }
 )
 
@@ -4578,6 +4662,8 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "delete_project_member": ApiApp._delete_project_member,
     # 0.3.0 · S1a · agent run 生命周期
     "agent_run_create": ApiApp._agent_run_create,
+    # 0.3.0 · S2a · route 解析预览（只解析不落库）
+    "agent_run_preview": ApiApp._agent_run_preview,
     "agent_run_claim": ApiApp._agent_run_claim,
     "agent_run_heartbeat": ApiApp._agent_run_heartbeat,
     "agent_run_finish": ApiApp._agent_run_finish,
