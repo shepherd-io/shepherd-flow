@@ -1021,6 +1021,16 @@ def list_attempts(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]
     return [attempt_to_dict(row) for row in rows]
 
 
+def get_attempt(conn: sqlite3.Connection, attempt_id: str) -> dict[str, Any] | None:
+    """按 ``attempt_id`` 取单条 attempt；缺表 / 不存在 ⇒ ``None``。"""
+    if not guard.has_table(conn, "agent_attempts"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM agent_attempts WHERE attempt_id = ?", (str(attempt_id or ""),)
+    ).fetchone()
+    return attempt_to_dict(row) if row is not None else None
+
+
 def get_active_attempt(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
     if not guard.has_table(conn, "agent_attempts"):
         return None

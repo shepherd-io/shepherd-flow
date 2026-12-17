@@ -2489,6 +2489,285 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "401": {$ref: "#/components/responses/Unauthorized"}
 
+  # ── 0.3.0 · S1a · agent run 生命周期（create / claim / lease / heartbeat / cancel）─
+  # run 状态机：queued → running → waiting | interrupted | succeeded | failed | cancelled；
+  # 终态 succeeded / failed / cancelled 不可被旧 attempt 覆盖（写旧 attempt ⇒ 409
+  # stale_attempt；cancel 已终态 run 只追加 run.cancel_ignored 事件，状态不变）。
+  # attempt：每 run 至多一个 active；租约 90s（心跳周期 30s），now >= lease_expires_at_ms
+  # 即过期（惰性过期：旧 attempt 落 stale、run 转 interrupted，可被重新 claim）。
+  # provider 能力闸门：0.3.0 只允许 native，其它取值 400 provider_unsupported。
+
+  /v1/agent-runs:
+    get:
+      tags: [read]
+      summary: 当前主体可见的 agent run（owner 隔离 · keyset 分页 · 新 → 旧）
+      description: |
+        只返回 owner-scoped 数据：run 的 owner_uid 或 created_by_uid 是调用方本人。
+        - 排序键 (created_at_ms, run_id) 降序；游标作用域绑定主体与全部筛选条件。
+        - 旧库（044 之前的 flow.db）⇒ 200 + 空列表，next_cursor = null。
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [queued, running, waiting, interrupted, succeeded, failed, cancelled]
+        - name: project_id
+          in: query
+          schema: {type: string}
+        - name: parent_run_id
+          in: query
+          schema: {type: string}
+        - name: root_run_id
+          in: query
+          schema: {type: string}
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunPage"}
+        "400":
+          description: 未知参数 / 非法 state / 游标非法（invalid_argument / invalid_cursor）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [run]
+      summary: 创建 manual run（kind=manual / trigger_kind=manual）
+      description: |
+        初始状态 queued。body 的 request_id 是创建幂等键：同一 owner 下重复
+        request_id 返回同一个 run（200；首次创建 201），不新建行、不重复写事件。
+        provider 缺省 native；0.3.0 只支持 native，其它取值 fail closed
+        （400 provider_unsupported）。给定 parent_run_id 时继承 root_run_id / depth
+        （父 run 必须存在且可见，否则 404 agent_run_not_found）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                project_id: {type: string}
+                parent_run_id: {type: string}
+                owner_profile: {type: string}
+                role: {type: string, default: executor}
+                request_id: {type: string, description: 创建幂等键（同 owner 下唯一）}
+                provider: {type: string, enum: [native], default: native}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRun"}
+        "200":
+          description: request_id 幂等命中（返回同一 run）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRun"}
+        "400":
+          description: 参数非法 / provider 不支持（invalid_argument / provider_unsupported）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: parent_run_id 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}:
+    get:
+      tags: [read]
+      summary: agent run 详情（run + attempts + events）
+      description: |
+        返回 {run, attempts, events}：attempts 按 attempt_no 升序，events 按 seq 升序。
+        不可见与不存在同一个 404 agent_run_not_found（不泄露存在性）。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunDetail"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /v1/agent-runs/{runId}/claim:
+    post:
+      tags: [run]
+      summary: worker 领取 run（CAS + 唯一 active attempt）
+      description: |
+        BEGIN IMMEDIATE 事务内：provider capability 闸门（非 native ⇒ 400
+        provider_unsupported，不建 attempt）→ 惰性过期（租约已过期的 active attempt
+        落 stale、run 转 interrupted）→ CAS（version）→ 建 active attempt
+        （attempt_no 递增；每 run 至多一个 active）。两个 worker 抢同一 run 只有
+        一个成功，另一个 409 already_claimed。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [worker_id]
+              properties:
+                worker_id: {type: string}
+                provider: {type: string, enum: [native], default: native}
+      responses:
+        "200":
+          description: 领取成功（返回 run 与新 active attempt）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunClaim"}
+        "400":
+          description: 参数非法 / provider 不支持（invalid_argument / provider_unsupported）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 已被领取 / 已终态 / 状态不可 claim（already_claimed / already_terminal / invalid_transition）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/heartbeat:
+    post:
+      tags: [run]
+      summary: worker 报活 + 续租
+      description: |
+        attempt 必须是本 run 的当前 active 且租约未过期；续租到 now + 90s。
+        旧 attempt / 过期租约 ⇒ 409 stale_attempt（过期 attempt 顺手落 stale、
+        run 转 interrupted，随后可被重新 claim）。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [attempt_id]
+              properties:
+                attempt_id: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunHeartbeat"}
+        "409":
+          description: 旧 attempt / 租约过期（stale_attempt）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/attempts/{attemptId}/finish:
+    post:
+      tags: [run]
+      summary: worker 写 attempt 结果（succeeded / failed / interrupted / waiting）
+      description: |
+        终态不可被旧 attempt 覆盖：旧 attempt / 过期租约一律 409 stale_attempt。
+        waiting 必须带 waiting_reason（needs_input / approval / budget_exhausted），
+        其 attempt 收尾记 interrupted。run 进入终态后不再接受任何 attempt 写。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+        - $ref: "#/components/parameters/AttemptId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: {type: string, enum: [succeeded, failed, interrupted, waiting]}
+                waiting_reason:
+                  type: string
+                  enum: ["", needs_input, approval, budget_exhausted]
+                error_code: {type: string}
+                error_summary: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunFinishResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 旧 attempt / 过期租约（stale_attempt）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-runs/{runId}/cancel:
+    post:
+      tags: [run]
+      summary: 取消 run（默认级联 parent_run_id 子树）
+      description: |
+        默认 cascade=true：沿 parent_run_id 树级联取消所有非终态 run 并取消其 active
+        attempt；已终态（succeeded / failed / cancelled）的 run 状态不变，只追加
+        run.cancel_ignored 事件（可审计）。请求体可省略；cascade=false 只取消本 run。
+      parameters:
+        - $ref: "#/components/parameters/AgentRunId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cascade: {type: boolean, default: true}
+                reason: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunCancelResult"}
+        "400":
+          description: 参数非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: run 不存在或不可见（agent_run_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
 components:
   securitySchemes:
     bearerAuth:
@@ -2555,6 +2834,18 @@ components:
       in: path
       required: true
       description: 子智能体分支 id（`ab_` + ULID）
+      schema: {type: string}
+    AgentRunId:
+      name: runId
+      in: path
+      required: true
+      description: agent run id（`ar_` + ULID）
+      schema: {type: string}
+    AttemptId:
+      name: attemptId
+      in: path
+      required: true
+      description: attempt id（`ara_` + ULID）
       schema: {type: string}
     IncludeRevoked:
       name: include_revoked
@@ -2664,6 +2955,9 @@ components:
             - enrollment_handle_conflict
             - delivery_not_found
             - agent_branch_not_found
+            - agent_run_not_found
+            - stale_attempt
+            - provider_unsupported
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
@@ -4178,6 +4472,70 @@ components:
         actor_uid: {type: string}
         payload: {type: object}
         created_at_ms: {type: integer}
+
+    AgentRunPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/AgentRun"}
+        next_cursor: {type: [string, "null"]}
+
+    AgentRunDetail:
+      type: object
+      required: [run, attempts, events]
+      properties:
+        run: {$ref: "#/components/schemas/AgentRun"}
+        attempts:
+          type: array
+          items: {$ref: "#/components/schemas/AgentAttempt"}
+        events:
+          type: array
+          items: {$ref: "#/components/schemas/AgentEvent"}
+
+    AgentRunClaim:
+      type: object
+      description: claim 回执（claim / finish 同一个形状：run + attempt）。
+      required: [run, attempt]
+      properties:
+        run: {$ref: "#/components/schemas/AgentRun"}
+        attempt: {$ref: "#/components/schemas/AgentAttempt"}
+
+    AgentRunFinishResult:
+      type: object
+      description: finish 回执（run + 收尾后的 attempt）。
+      required: [run, attempt]
+      properties:
+        run: {$ref: "#/components/schemas/AgentRun"}
+        attempt: {$ref: "#/components/schemas/AgentAttempt"}
+
+    AgentRunHeartbeat:
+      type: object
+      description: 报活回执（续租到 server_time_ms + 90s）。
+      required: [run_id, attempt_id, server_time_ms, lease_expires_at_ms, status]
+      properties:
+        run_id: {type: string}
+        attempt_id: {type: string}
+        server_time_ms: {type: integer}
+        lease_expires_at_ms: {type: integer}
+        status: {type: string}
+
+    AgentRunCancelResult:
+      type: object
+      description: 取消回执（幂等；已终态的 run 记入 unchanged_run_ids）。
+      required: [run_id, status, cancelled_run_ids, unchanged_run_ids]
+      properties:
+        run_id: {type: string}
+        status:
+          type: string
+          enum: [queued, running, waiting, interrupted, succeeded, failed, cancelled]
+        cancelled_run_ids:
+          type: array
+          items: {type: string}
+        unchanged_run_ids:
+          type: array
+          items: {type: string}
 
     AgentHandoff:
       type: object

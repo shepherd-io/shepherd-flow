@@ -1284,6 +1284,98 @@ def get_agent_branch_audit(
     }
 
 
+# ── /v1/agent-runs（0.3.0 S1a · agent run 生命周期只读视图） ────────────────
+#
+# owner 隔离：可见 ⇔ ``run.owner_uid == 主体`` 或 ``run.created_by_uid == 主体``。
+# 不可见与不存在同一路径（静默走 ``_agent_run_row`` 的 WHERE）⇒ 404
+# ``agent_run_not_found``，不泄露存在性。旧库（044 之前）没建表 ⇒ 列表 200 空、
+# 详情 404，不 500。
+
+_RUN_VISIBILITY = "(r.owner_uid = ? OR r.created_by_uid = ?)"
+
+
+def _agent_run_row(
+    conn: sqlite3.Connection, run_id: str, uid: str
+) -> sqlite3.Row | None:
+    """按「可见性 + id」取 agent run 行；不可见 ⇒ ``None``（调用方回 404）。"""
+    if not guard.has_table(conn, "agent_runs"):
+        return None
+    return conn.execute(
+        f"SELECT r.* FROM agent_runs r WHERE r.run_id = ? AND {_RUN_VISIBILITY} LIMIT 1",
+        (str(run_id or ""), str(uid or ""), str(uid or "")),
+    ).fetchone()
+
+
+def list_agent_runs(
+    conn: sqlite3.Connection,
+    uid: str,
+    *,
+    status: str | None = None,
+    project_id: str | None = None,
+    parent_run_id: str | None = None,
+    root_run_id: str | None = None,
+    cursor: str | None = None,
+    limit: Any = pagination.LIMIT_DEFAULT,
+    secret: str | bytes | None = None,
+) -> dict[str, Any]:
+    """当前主体可见的 agent run（新 → 旧，排序键 ``(created_at_ms, run_id)``）。"""
+    if not guard.has_table(conn, "agent_runs"):
+        return {"items": [], "next_cursor": None}
+    status_filter = (status or "").strip()
+    project_filter = (project_id or "").strip()
+    parent_filter = (parent_run_id or "").strip()
+    root_filter = (root_run_id or "").strip()
+    scope = (
+        f"agent-runs:{uid}:{status_filter}:{project_filter}:{parent_filter}:{root_filter}"
+    )
+    keys = decode_keyset(cursor, scope=scope, secret=secret)
+    page_size = pagination.clamp_limit(limit)
+    params: list[Any] = [str(uid), str(uid)]
+    extra = ""
+    for column, value in (
+        ("status", status_filter),
+        ("project_id", project_filter),
+        ("parent_run_id", parent_filter),
+        ("root_run_id", root_filter),
+    ):
+        if value:
+            extra += f" AND r.{column} = ?"
+            params.append(value)
+    if keys:
+        extra += " AND (r.created_at_ms < ? OR (r.created_at_ms = ? AND r.run_id < ?))"
+        params.extend([_int(keys[0]), _int(keys[0]), str(keys[1])])
+    params.append(page_size + 1)
+    rows = conn.execute(
+        f"SELECT r.* FROM agent_runs r WHERE {_RUN_VISIBILITY}{extra}"
+        " ORDER BY r.created_at_ms DESC, r.run_id DESC LIMIT ?",
+        tuple(params),
+    ).fetchall()
+    return _paginate(
+        rows,
+        limit=page_size,
+        item_fn=branch_store.run_to_dict,
+        key_fn=lambda row: (row["created_at_ms"], row["run_id"]),
+        scope=scope,
+        secret=secret,
+    )
+
+
+def get_agent_run(
+    conn: sqlite3.Connection, run_id: str, uid: str
+) -> dict[str, Any] | None:
+    """run 详情：run + attempts（升序）+ events（seq 升序）；不可见 ⇒ ``None``。"""
+    row = _agent_run_row(conn, run_id, uid)
+    if row is None:
+        return None
+    run = branch_store.run_to_dict(row)
+    run_id_s = str(run["run_id"])
+    return {
+        "run": run,
+        "attempts": branch_store.list_attempts(conn, run_id_s),
+        "events": branch_store.list_events(conn, run_id_s),
+    }
+
+
 __all__ = [
     "ACTION_PROJECT_READ",
     "ACTION_STORY_READ",
@@ -1292,7 +1384,9 @@ __all__ = [
     "decode_keyset",
     "get_agent_branch",
     "get_agent_branch_audit",
+    "get_agent_run",
     "list_agent_branches",
+    "list_agent_runs",
     "get_issue",
     "get_story_flow",
     "list_projects",

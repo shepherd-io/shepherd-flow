@@ -67,6 +67,7 @@ from typing import Any, Iterator
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
+from shepherd.flow import agent_run_lifecycle
 from shepherd.flow import grant_policy
 from shepherd.flow import completion as flow_completion
 from shepherd.flow import db as flow_db
@@ -187,6 +188,12 @@ _IDEM_PATH = {
     "block_run": "flow.commands.block_run",
     "request_stop": "flow.commands.request_stop",
     "confirm_stop": "flow.commands.confirm_stop",
+    # 0.3.0 · S1a · agent run 生命周期
+    "create_agent_run": "flow.commands.create_agent_run",
+    "claim_agent_run": "flow.commands.claim_agent_run",
+    "heartbeat_agent_run": "flow.commands.heartbeat_agent_run",
+    "finish_agent_run": "flow.commands.finish_agent_run",
+    "cancel_agent_run": "flow.commands.cancel_agent_run",
 }
 
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
@@ -253,6 +260,12 @@ _REQUIRED_TABLES = {
     "block_run": ("project_members", "task_claims", "runs", "domain_events"),
     "request_stop": ("project_members", "task_claims", "runs", "domain_events"),
     "confirm_stop": ("project_members", "task_claims", "runs", "domain_events"),
+    # 0.3.0 · S1a · agent run 生命周期（044 表）
+    "create_agent_run": ("agent_runs", "agent_events", "domain_events"),
+    "claim_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
+    "heartbeat_agent_run": ("agent_runs", "agent_attempts", "domain_events"),
+    "finish_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
+    "cancel_agent_run": ("agent_runs", "agent_attempts", "agent_events", "domain_events"),
 }
 
 #: 交付物至少要有一种可复核的内容哈希（设计 §8.1）
@@ -357,6 +370,10 @@ _HTTP_STATUS: dict[str, int] = {
     flow_db.ERR_SUB_FLOW_SCOPE_INVALID: 400,
     flow_db.ERR_SUB_FLOW_CONFLICT: 409,
     flow_db.ERR_FLOW_BINDING_SUPERSEDED: 409,
+    # 0.3.0 · S1a · agent run 生命周期（码取自 ``flow.agent_run_lifecycle``）
+    agent_run_lifecycle.CODE_RUN_NOT_FOUND: 404,
+    agent_run_lifecycle.CODE_STALE_ATTEMPT: 409,
+    agent_run_lifecycle.CODE_PROVIDER_UNSUPPORTED: 400,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -7654,6 +7671,418 @@ def _json_text(value: Any) -> str:
     import json
 
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑧ 0.3.0 · S1a · agent run 生命周期（create / claim / heartbeat / finish / cancel）
+#
+# 事务边界仍在本模块：每条命令一个 ``BEGIN IMMEDIATE``；状态机判定与事件编排在
+# ``flow/agent_run_lifecycle.py``（repository 之上的一层），本层只做
+# 凭据核验 → 幂等账本 → 委派 → 领域事件 → ``CommandResult``。
+# 🔴 业务失败在事务**内**捕获后返回 → 惰性过期等已发生的写随事务提交（设计 §18.2）。
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def create_agent_run(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str = "",
+    parent_run_id: str = "",
+    owner_profile: str = "",
+    role: str = "executor",
+    run_request_id: str = "",
+    provider: str = "native",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """创建 manual run（``POST /v1/agent-runs``）。
+
+    - ``kind=manual`` / ``trigger_kind=manual``，初始 ``queued``；
+    - 同 owner 同 ``request_id`` 重复创建 ⇒ 返回**同一 run**（200，``replayed`` 语义
+      由 ``created=False`` 体现）；不写新行、不重复写事件；
+    - provider capability 在写入前判定：非 ``native`` ⇒ 400 ``provider_unsupported``。
+    """
+    now = _now(now_ms)
+    body = {
+        "project_id": str(project_id or ""),
+        "parent_run_id": str(parent_run_id or ""),
+        "owner_profile": str(owner_profile or ""),
+        "role": str(role or "executor"),
+        "request_id": str(run_request_id or ""),
+        "provider": str(provider or "native"),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "create_agent_run")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "create_agent_run", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.create_run(
+                    conn,
+                    viewer_uid=subject.uid,
+                    project_id=body["project_id"] or None,
+                    parent_run_id=body["parent_run_id"] or None,
+                    owner_profile=body["owner_profile"],
+                    role=body["role"],
+                    request_id=body["request_id"],
+                    provider=body["provider"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            run = dict(outcome["run"])
+            created = bool(outcome["created"])
+            if created:
+                _emit(
+                    conn,
+                    "agent_run.created",
+                    "agent_run",
+                    str(run["run_id"]),
+                    subject=subject,
+                    project_id=str(run.get("project_id") or ""),
+                    payload={
+                        "kind": run["kind"],
+                        "trigger_kind": run["trigger_kind"],
+                        "parent_run_id": run.get("parent_run_id"),
+                        "request_id": body["request_id"],
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(True, "", 201 if created else 200, run)
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def claim_agent_run(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    worker_id: str,
+    provider: str = "native",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """worker 领取 run（``POST /v1/agent-runs/{runId}/claim``）。
+
+    CAS + 唯一 active attempt：两个 worker 抢同一 run 只有一个成功（200）；
+    另一个 409 ``already_claimed``。租约过期 ⇒ 旧 attempt 落 ``stale``、run 转
+    ``interrupted``，随后本次 claim 以 ``reclaim`` 建新 attempt（``attempt_no`` +1）。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    worker_s = str(worker_id or "").strip()
+    if not worker_s:
+        return _fail(CODE_INVALID_ARGUMENT, "worker_id_required")
+    now = _now(now_ms)
+    body = {"run_id": run_s, "worker_id": worker_s, "provider": str(provider or "native")}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "claim_agent_run")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "claim_agent_run", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.claim_run(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    worker_id=worker_s,
+                    provider=body["provider"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            run = dict(outcome["run"])
+            attempt = dict(outcome["attempt"])
+            _emit(
+                conn,
+                "agent_run.claimed",
+                "agent_run",
+                run_s,
+                subject=subject,
+                project_id=str(run.get("project_id") or ""),
+                payload={
+                    "attempt_id": attempt["attempt_id"],
+                    "attempt_no": attempt["attempt_no"],
+                    "worker_id": worker_s,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(True, "", 200, {"run": run, "attempt": attempt})
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def heartbeat_agent_run(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    attempt_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """worker 报活 + 续租（``POST /v1/agent-runs/{runId}/heartbeat``）。
+
+    旧 attempt / 租约过期 / 非当前 active ⇒ 409 ``stale_attempt``（过期者顺手落
+    ``stale`` + run ``interrupted``）。
+    """
+    run_s = str(run_id or "").strip()
+    attempt_s = str(attempt_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    if not attempt_s:
+        return _fail(CODE_INVALID_ARGUMENT, "attempt_id_required")
+    now = _now(now_ms)
+    body = {"run_id": run_s, "attempt_id": attempt_s}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "heartbeat_agent_run")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "heartbeat_agent_run", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.heartbeat_run(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    attempt_id=attempt_s,
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            run = dict(outcome["run"])
+            attempt = dict(outcome["attempt"])
+            _emit(
+                conn,
+                "agent_run.heartbeat",
+                "agent_run",
+                run_s,
+                subject=subject,
+                project_id=str(run.get("project_id") or ""),
+                payload={
+                    "attempt_id": attempt["attempt_id"],
+                    "lease_expires_at_ms": outcome["lease_expires_at_ms"],
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "run_id": run["run_id"],
+                    "attempt_id": attempt["attempt_id"],
+                    "server_time_ms": int(outcome["server_time_ms"]),
+                    "lease_expires_at_ms": int(outcome["lease_expires_at_ms"]),
+                    "status": run["status"],
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def finish_agent_run(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    attempt_id: str,
+    status: str,
+    waiting_reason: str = "",
+    error_code: str = "",
+    error_summary: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """worker 写 attempt 结果（``POST /v1/agent-runs/{runId}/attempts/{attemptId}/finish``）。
+
+    ``status`` ∈ ``succeeded`` / ``failed`` / ``interrupted`` / ``waiting``。
+    终态不可被旧 attempt 覆盖：旧 attempt / 过期租约一律 409 ``stale_attempt``。
+    """
+    run_s = str(run_id or "").strip()
+    attempt_s = str(attempt_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    if not attempt_s:
+        return _fail(CODE_INVALID_ARGUMENT, "attempt_id_required")
+    status_s = str(status or "").strip()
+    if not status_s:
+        return _fail(CODE_INVALID_ARGUMENT, "status_required")
+    now = _now(now_ms)
+    body = {
+        "run_id": run_s,
+        "attempt_id": attempt_s,
+        "status": status_s,
+        "waiting_reason": str(waiting_reason or ""),
+        "error_code": str(error_code or ""),
+        "error_summary": str(error_summary or ""),
+    }
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "finish_agent_run")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "finish_agent_run", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.finish_attempt(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    attempt_id=attempt_s,
+                    status=status_s,
+                    waiting_reason=body["waiting_reason"],
+                    error_code=body["error_code"],
+                    error_summary=body["error_summary"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            run = dict(outcome["run"])
+            attempt = dict(outcome["attempt"])
+            _emit(
+                conn,
+                "agent_run.finished",
+                "agent_run",
+                run_s,
+                subject=subject,
+                project_id=str(run.get("project_id") or ""),
+                payload={
+                    "attempt_id": attempt["attempt_id"],
+                    "attempt_no": attempt["attempt_no"],
+                    "status": status_s,
+                    "waiting_reason": body["waiting_reason"],
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(True, "", 200, {"run": run, "attempt": attempt})
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def cancel_agent_run(
+    credential: subjects.Credential | None,
+    *,
+    run_id: str,
+    cascade: bool = True,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """取消 run（``POST /v1/agent-runs/{runId}/cancel``）；默认级联子树。
+
+    终态不可再改：已终态的 run 只追加 ``run.cancel_ignored`` 事件（可审计），
+    状态与 version 不变。取消 active attempt，写 ``run.cancelled`` 事件。
+    """
+    run_s = str(run_id or "").strip()
+    if not run_s:
+        return _fail(CODE_INVALID_ARGUMENT, "run_id_required")
+    now = _now(now_ms)
+    body = {"run_id": run_s, "cascade": bool(cascade), "reason": str(reason or "")}
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "cancel_agent_run")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, conn, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(conn, credential, "cancel_agent_run", body, idempotency_key)
+            if early is not None:
+                return early
+            try:
+                outcome = agent_run_lifecycle.cancel_run(
+                    conn,
+                    viewer_uid=subject.uid,
+                    run_id=run_s,
+                    cascade=bool(cascade),
+                    reason=body["reason"],
+                    now_ms=now,
+                )
+            except agent_run_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, exc.message, **exc.details)
+            _emit(
+                conn,
+                "agent_run.cancelled",
+                "agent_run",
+                run_s,
+                subject=subject,
+                payload={
+                    "cancelled_run_ids": list(outcome["cancelled_run_ids"]),
+                    "unchanged_run_ids": list(outcome["unchanged_run_ids"]),
+                    "cascade": bool(cascade),
+                    "reason": body["reason"],
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "run_id": outcome["run_id"],
+                    "status": outcome["status"],
+                    "cancelled_run_ids": list(outcome["cancelled_run_ids"]),
+                    "unchanged_run_ids": list(outcome["unchanged_run_ids"]),
+                },
+            )
+            _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
 __all__ = [
