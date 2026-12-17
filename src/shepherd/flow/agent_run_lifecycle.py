@@ -52,11 +52,13 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_store as store
+from shepherd.flow import agent_run_routes as route_sel
 
 # ── 稳定错误码（与 ``flow/commands.py`` / ``api/errors.py`` 同一字面量）───────
 
@@ -76,6 +78,12 @@ CODE_EFFECT_NOT_FOUND = "effect_not_found"
 CODE_EFFECT_ALREADY_CONFIRMED = "effect_already_confirmed"
 CODE_EFFECT_UNKNOWN_REQUIRES_RECONCILE = "effect_unknown_requires_reconcile"
 CODE_UNKNOWN_EFFECT = "unknown_effect"
+#: S2a · route 选型拒绝码（真源在 ``flow/agent_run_routes``，这里只做同字面量转发）。
+CODE_ROUTE_NOT_FOUND = route_sel.CODE_ROUTE_NOT_FOUND
+CODE_ROUTE_NOT_AUTHORIZED = route_sel.CODE_ROUTE_NOT_AUTHORIZED
+CODE_ROUTE_UNAVAILABLE = route_sel.CODE_ROUTE_UNAVAILABLE
+CODE_MODEL_NOT_ALLOWED = route_sel.CODE_MODEL_NOT_ALLOWED
+CODE_PERMISSION_ESCALATION = route_sel.CODE_PERMISSION_ESCALATION
 
 # ── 租约 / capability 策略常量 ─────────────────────────────────────────────
 
@@ -386,12 +394,21 @@ def create_run(
     role: str = "executor",
     request_id: str = "",
     provider: str = "native",
+    route_id: str = "",
+    overrides: Mapping[str, Any] | None = None,
+    catalog: route_sel.RouteCatalog | None = None,
+    viewer_owner_uid: str = "",
     now_ms: int,
 ) -> dict[str, Any]:
     """创建 manual run（``kind=manual`` / ``trigger_kind=manual``），按 ``request_id`` 幂等。
 
     返回 ``{"run": <AgentRun>, "created": bool}``：重复 ``request_id`` ⇒ 返回同一 run
     且 ``created=False``（不再写新行、不再写事件）。父 run 必须存在且可见。
+
+    S2a：在写库前做 route 解析（继承父 → 选 route → 合并 ad-hoc 覆盖 → 校验权限子集 /
+    模型 allowlist → 冻结 ``route_snapshot_json``）；任何 route 拒绝码都在建 run 之前
+    抛出（fail closed，不写半条 run）。``route_id`` / ``overrides`` 都为空且父无 route
+    ⇒ 空解析（与 S1a 无 route run 行为一致）。
     """
     require_provider(provider)
     uid = str(viewer_uid or "").strip()
@@ -403,8 +420,22 @@ def create_run(
         if existing is not None:
             return {"run": existing, "created": False}
     parent_id = str(parent_run_id or "").strip() or None
+    parent_run: dict[str, Any] | None = None
     if parent_id is not None:
-        _require_run(conn, parent_id, uid)
+        parent_run = _require_run(conn, parent_id, uid)
+    try:
+        resolution = route_sel.resolve_route(
+            catalog,
+            viewer_uid=uid,
+            viewer_owner_uid=str(viewer_owner_uid or "").strip(),
+            parent_run=parent_run,
+            owner_profile=str(owner_profile or "").strip(),
+            route_id=route_id,
+            overrides=overrides,
+            now_ms=int(now_ms),
+        )
+    except route_sel.RouteError as exc:
+        _raise(exc.code, exc.message, **dict(exc.details or {}))
     run = store.create_run(
         conn,
         kind="manual",
@@ -414,6 +445,12 @@ def create_run(
         owner_uid=uid,
         project_id=(str(project_id or "").strip() or None),
         role=str(role or "executor").strip() or "executor",
+        route_id=resolution.route_id,
+        route_kind=resolution.route_kind,
+        route_snapshot=resolution.snapshot,
+        overrides=resolution.overrides,
+        llm_provider=resolution.llm_provider,
+        llm_model=resolution.llm_model,
         created_by_uid=uid,
         request_id=req,
         now_ms=int(now_ms),
@@ -430,11 +467,53 @@ def create_run(
             "project_id": run.get("project_id"),
             "request_id": req,
             "owner_uid": uid,
+            "route_id": resolution.route_id,
+            "route_kind": resolution.route_kind,
+            "llm_provider": resolution.llm_provider,
+            "llm_model": resolution.llm_model,
         },
         actor_uid=uid,
         now_ms=int(now_ms),
     )
     return {"run": run, "created": True}
+
+
+def preview_run(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    parent_run_id: str | None = None,
+    owner_profile: str = "",
+    route_id: str = "",
+    overrides: Mapping[str, Any] | None = None,
+    catalog: route_sel.RouteCatalog | None = None,
+    viewer_owner_uid: str = "",
+    now_ms: int,
+) -> dict[str, Any]:
+    """``preview`` —— 只解析不落库（**零写入**：不建 run、不写事件、不改任何行）。
+
+    与 :func:`create_run` 共用同一个 :func:`agent_run_routes.resolve_route` 判据，
+    所以「预览通过」⇔「按同样入参创建也会通过」。父 run 必须可见（否则同
+    ``agent_run_not_found``）。
+    """
+    parent_id = str(parent_run_id or "").strip() or None
+    parent_run: dict[str, Any] | None = None
+    if parent_id is not None:
+        parent_run = _require_run(conn, parent_id, viewer_uid)
+    try:
+        resolution = route_sel.resolve_route(
+            catalog,
+            viewer_uid=str(viewer_uid or "").strip(),
+            viewer_owner_uid=str(viewer_owner_uid or "").strip(),
+            parent_run=parent_run,
+            owner_profile=str(owner_profile or "").strip(),
+            route_id=route_id,
+            overrides=overrides,
+            now_ms=int(now_ms),
+        )
+    except route_sel.RouteError as exc:
+        _raise(exc.code, exc.message, **dict(exc.details or {}))
+    return resolution.to_preview()
 
 
 def claim_run(
@@ -540,6 +619,10 @@ def claim_run(
                 "trigger_kind": trigger,
                 "worker_id": worker,
                 "lease_expires_at_ms": lease_expires,
+                # S2a：每次 attempt 记录**实际模型**（冻结快照投影，不重新解析）。
+                "route_id": str(run.get("route_id") or ""),
+                "llm_provider": str(run.get("llm_provider") or ""),
+                "llm_model": str(run.get("llm_model") or ""),
             },
             actor_uid=str(viewer_uid),
             now_ms=stamp,
@@ -1536,6 +1619,10 @@ def resume_run(
             "resume_request_id": str(resume_request_id or ""),
             "waiting_reason": waiting_reason,
             "authorization_ref": auth_ref,
+            # S2a：每次 attempt 记录实际模型（resume 不从请求改模型 ⇒ 与冻结快照一致）。
+            "route_id": str(run.get("route_id") or ""),
+            "llm_provider": str(run.get("llm_provider") or ""),
+            "llm_model": str(run.get("llm_model") or ""),
         },
         actor_uid=str(viewer_uid),
         now_ms=stamp,

@@ -2543,6 +2543,11 @@ paths:
         provider 缺省 native；0.3.0 只支持 native，其它取值 fail closed
         （400 provider_unsupported）。给定 parent_run_id 时继承 root_run_id / depth
         （父 run 必须存在且可见，否则 404 agent_run_not_found）。
+        0.3.0 S2a：可选 route_id / overrides 在写库前按 docs/design/agent-branches.md §8.4 解析并冻结
+        route_snapshot（继承父 → 选 route → 合并覆盖 → 校验权限子集 / 模型 allowlist）。
+        未知 route 404 route_not_found；未授权 403 route_not_authorized；不可用 409
+        route_unavailable；模型不在枚举 403 model_not_allowed；权限越权 403
+        permission_escalation —— 一律在建 run 之前拒绝（fail closed，不落半条 run）。
       requestBody:
         required: true
         content:
@@ -2556,6 +2561,8 @@ paths:
                 role: {type: string, default: executor}
                 request_id: {type: string, description: 创建幂等键（同 owner 下唯一）}
                 provider: {type: string, enum: [native], default: native}
+                route_id: {type: string, description: 目录 route id；缺省继承父 run 的快照}
+                overrides: {type: object, description: ad-hoc 覆盖（仅 llm_model / permissions，只能收窄）}
       responses:
         "201":
           description: 已创建
@@ -2574,7 +2581,93 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "404":
-          description: parent_run_id 不存在或不可见（agent_run_not_found）
+          description: parent_run_id 不存在或不可见 / 未知 route（agent_run_not_found / route_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: route 未授权 / 模型不在 allowlist / 权限越权（route_not_authorized / model_not_allowed / permission_escalation）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: route 不可用（route_unavailable）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/agent-run-routes:
+    get:
+      tags: [read]
+      summary: 当前主体可见的 route 目录（只给名字 + 一行描述）
+      description: |
+        route 目录 = builtin 预设 + 已 opt-in 导出的 profile route（profiles/*/route.yaml）。
+        **只**返回 route_id / name / description：provider、模型 id、权限、allowlist、
+        endpoint、凭据一律不进公开投影。可见 ⇔ 可用 且 已授权（builtin 对所有已认证
+        主体可见；profile route 只对导出 owner / 该 profile 自己可见）。
+      parameters:
+        - name: profile
+          in: query
+          schema: {type: string}
+          description: 以该 profile 的视角计算 profile route 可见性（缺省为空）
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunRouteList"}
+        "400":
+          description: 未知参数（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /v1/agent-runs/preview:
+    post:
+      tags: [run]
+      summary: route 解析预览（只解析不落库；与 create 共用同一判据）
+      description: |
+        按 docs/design/agent-branches.md §8.4 解析 route（继承父 → 选 route → 合并覆盖 → 校验权限子集 /
+        模型 allowlist），返回冻结快照与 run 字段投影。**不写库**：不建 run、不写事件、
+        不写幂等账本。「预览通过」⇔「按同样入参创建也会通过」。
+        拒绝码与 POST /v1/agent-runs 相同：404 route_not_found / 403 route_not_authorized /
+        409 route_unavailable / 403 model_not_allowed / 403 permission_escalation。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                parent_run_id: {type: string}
+                owner_profile: {type: string}
+                route_id: {type: string}
+                overrides: {type: object}
+      responses:
+        "200":
+          description: ok（解析结果）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentRunRoutePreview"}
+        "400":
+          description: 参数非法（invalid_argument：未知字段 / overrides 形状不对 / overrides 未知键）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404":
+          description: parent_run_id 不存在或不可见 / 未知 route（agent_run_not_found / route_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: route 未授权 / 模型不在 allowlist / 权限越权（route_not_authorized / model_not_allowed / permission_escalation）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: route 不可用（route_unavailable）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -3329,6 +3422,12 @@ components:
             - effect_already_confirmed
             - effect_unknown_requires_reconcile
             - unknown_effect
+            # 0.3.0 · S2a · route 选型（未知 / 未授权 / 不可用 / 模型越权 / 权限越权）
+            - route_not_found
+            - route_not_authorized
+            - route_unavailable
+            - model_not_allowed
+            - permission_escalation
             - acceptance_not_found
             - operation_not_found
             - author_mismatch
@@ -4852,6 +4951,39 @@ components:
           type: array
           items: {$ref: "#/components/schemas/AgentRun"}
         next_cursor: {type: [string, "null"]}
+
+    AgentRunRoute:
+      type: object
+      description: |
+        route 目录的公开投影 —— **只** route_id / name / description。
+        provider、模型 id、权限、allowlist、endpoint、凭据一律不出现在这里。
+      required: [route_id, name, description]
+      properties:
+        route_id: {type: string}
+        name: {type: string}
+        description: {type: string}
+
+    AgentRunRouteList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/AgentRunRoute"}
+
+    AgentRunRoutePreview:
+      type: object
+      description: |
+        route 解析预览（不落库）。route_snapshot 是完整冻结快照（含 digest），
+        与落库到 agent_runs.route_snapshot_json 的内容逐字一致。
+      required: [route_id, route_kind, route_snapshot, overrides, llm_provider, llm_model]
+      properties:
+        route_id: {type: string}
+        route_kind: {type: string, enum: ["", builtin, profile, adhoc]}
+        route_snapshot: {type: object}
+        overrides: {type: object}
+        llm_provider: {type: string}
+        llm_model: {type: string}
 
     AgentRunDetail:
       type: object

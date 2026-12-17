@@ -61,6 +61,7 @@ class World:
                 audience=AUDIENCE,
                 cursor_secret=CURSOR_SECRET,
                 audit_path=self.audit_path,
+                profiles_dir=str(self.root / "profiles"),
             )
         )
 
