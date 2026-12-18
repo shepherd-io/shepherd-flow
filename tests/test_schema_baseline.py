@@ -1,0 +1,329 @@
+"""B0-a 验收 · flow.db 迁移支持基线检测与 043/049 schema 快照.
+
+覆盖口径（见 ``docs/design/migration-baseline.md``）：
+
+- 基线常量 ``MIN_SUPPORTED_SCHEMA == 43`` 与最新产品 schema（migrations 最大号）；
+- 四态（fresh / supported / unsupported / unknown）正反用例；
+- 检测只读：``sqlite_master`` 在检测前后逐字不变，空库不被建表、缺失路径不被创建；
+- 两个冻结快照可从空库建出来，且真实旧快照检测为 supported；
+- 去掉 043 标记的旧库 ⇒ unsupported；仅极少表 / 损坏 / 读不了 ⇒ unknown；
+- ``memory.db`` 的 ``schema_version`` 账本不参与产品版本判定。
+
+快照生成（真实 tag，不手写）：
+
+    python3 scripts/dump-flow-schema-snapshot.py v0.2.0 tests/fixtures/flow_schema/v0.2.0_043.sql
+    python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v0.3.0_049.sql
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from shepherd import schema_baseline as sb
+
+FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "flow_schema"
+SNAPSHOT_043 = FIXTURE_DIR / "v0.2.0_043.sql"
+SNAPSHOT_049 = FIXTURE_DIR / "v0.3.0_049.sql"
+ALL_SNAPSHOTS = (SNAPSHOT_043, SNAPSHOT_049)
+
+
+def _build_from_snapshot(tmp_path: Path, snapshot: Path) -> str:
+    db_path = tmp_path / f"{snapshot.stem}.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(snapshot.read_text(encoding="utf-8"))
+        conn.commit()
+    finally:
+        conn.close()
+    return str(db_path)
+
+
+def _exec(db_path: str, sql: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(sql)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _schema_dump(db_path: str) -> list[tuple[str, str, str]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def _create_empty_db(path: Path) -> str:
+    path.touch()
+    return str(path)
+
+
+# ── 常量与快照口径 ──
+
+def test_min_supported_schema_is_043_and_not_above_latest():
+    assert sb.MIN_SUPPORTED_SCHEMA == 43
+    latest = sb.latest_schema_version()
+    assert latest >= sb.MIN_SUPPORTED_SCHEMA
+    assert latest == 50
+
+
+def test_snapshot_headers_match_tags_and_baseline():
+    header_043 = SNAPSHOT_043.read_text(encoding="utf-8").splitlines()[:8]
+    header_049 = SNAPSHOT_049.read_text(encoding="utf-8").splitlines()[:8]
+    assert any("git tag v0.2.0 @" in line for line in header_043)
+    assert any("git tag v0.3.0 @" in line for line in header_049)
+    assert any("product schema: 043" in line for line in header_043)
+    assert any("product schema: 049" in line for line in header_049)
+    assert "v0.2.0_043.sql" in "\n".join(header_043)
+    assert "v0.3.0_049.sql" in "\n".join(header_049)
+
+
+@pytest.mark.parametrize("snapshot", ALL_SNAPSHOTS)
+def test_snapshot_rebuilds_schema_from_empty_db(tmp_path, snapshot):
+    db_path = _build_from_snapshot(tmp_path, snapshot)
+    tables = {
+        row[0]
+        for row in sqlite3.connect(db_path).execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    assert {"issues", "flow_phases", "flow_tasks", "projects", "approval_requests"} <= tables
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "expected_reason"),
+    [
+        (SNAPSHOT_043, sb.REASON_BASELINE_MARKERS_PRESENT),
+        (SNAPSHOT_049, sb.REASON_AGENT_BRANCHES_PRESENT),
+    ],
+)
+def test_real_old_snapshots_detect_supported(tmp_path, snapshot, expected_reason):
+    db_path = _build_from_snapshot(tmp_path, snapshot)
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_SUPPORTED
+    assert detection.reason == expected_reason
+    assert detection.upgradable is True
+    assert detection.missing_markers == ()
+
+
+def test_v030_snapshot_detected_supported_via_agent_branches(tmp_path):
+    db_path = _build_from_snapshot(tmp_path, SNAPSHOT_049)
+    _exec(
+        db_path,
+        """
+        ALTER TABLE approval_requests DROP COLUMN decided_by_name;
+        ALTER TABLE projects DROP COLUMN display_name;
+        ALTER TABLE projects DROP COLUMN workspace_mode;
+        """,
+    )
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_SUPPORTED
+    assert detection.reason == sb.REASON_AGENT_BRANCHES_PRESENT
+
+
+# ── fresh ──
+
+def test_missing_path_is_fresh_and_not_created(tmp_path):
+    db_path = tmp_path / "missing-flow.db"
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_FRESH
+    assert detection.reason == sb.REASON_DB_MISSING
+    assert detection.upgradable is True
+    assert not db_path.exists()
+
+
+def test_empty_file_is_fresh_without_writes(tmp_path):
+    db_path = _create_empty_db(tmp_path / "empty-flow.db")
+    before = Path(db_path).read_bytes()
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_FRESH
+    assert detection.reason == sb.REASON_NO_BUSINESS_TABLES
+    assert Path(db_path).read_bytes() == before
+    assert _schema_dump(db_path) == []
+
+
+def test_empty_sqlite_db_is_fresh_and_stays_empty(tmp_path):
+    db_path = str(tmp_path / "fresh-flow.db")
+    conn = sqlite3.connect(db_path)
+    conn.close()
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_FRESH
+    assert detection.reason == sb.REASON_NO_BUSINESS_TABLES
+    assert _schema_dump(db_path) == []
+
+
+def test_db_with_only_ledger_table_is_fresh(tmp_path):
+    db_path = str(tmp_path / "ledger-only.db")
+    _exec(db_path, "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, description TEXT);")
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_FRESH
+    assert detection.reason == sb.REASON_NO_BUSINESS_TABLES
+
+
+# ── unsupported ──
+
+def test_v020_db_without_043_marker_is_unsupported(tmp_path):
+    db_path = _build_from_snapshot(tmp_path, SNAPSHOT_043)
+    _exec(db_path, "ALTER TABLE approval_requests DROP COLUMN decided_by_name;")
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNSUPPORTED
+    assert detection.reason == sb.REASON_BASELINE_MARKERS_MISSING
+    assert detection.missing_markers == ("approval_requests.decided_by_name",)
+    assert detection.upgradable is False
+
+
+def test_v020_db_missing_all_baseline_markers_is_unsupported(tmp_path):
+    db_path = _build_from_snapshot(tmp_path, SNAPSHOT_043)
+    _exec(
+        db_path,
+        """
+        ALTER TABLE approval_requests DROP COLUMN decided_by_name;
+        ALTER TABLE projects DROP COLUMN display_name;
+        ALTER TABLE projects DROP COLUMN workspace_mode;
+        """,
+    )
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNSUPPORTED
+    assert set(detection.missing_markers) == {
+        "projects.display_name",
+        "projects.workspace_mode",
+        "approval_requests.decided_by_name",
+    }
+
+
+def test_old_core_tables_without_markers_is_unsupported(tmp_path):
+    db_path = str(tmp_path / "legacy-core.db")
+    _exec(
+        db_path,
+        """
+        CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+        CREATE TABLE flow_phases (id TEXT PRIMARY KEY, issue_id TEXT NOT NULL);
+        CREATE TABLE flow_tasks (id TEXT PRIMARY KEY, phase_id TEXT NOT NULL);
+        CREATE TABLE projects (id TEXT PRIMARY KEY);
+        CREATE TABLE approval_requests (id TEXT PRIMARY KEY);
+        """,
+    )
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNSUPPORTED
+    assert detection.reason == sb.REASON_BASELINE_MARKERS_MISSING
+    assert len(detection.missing_markers) == 3
+
+
+# ── unknown ──
+
+def test_minimal_few_tables_is_unknown(tmp_path):
+    db_path = str(tmp_path / "minimal.db")
+    _exec(
+        db_path,
+        """
+        CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+        CREATE TABLE flow_phases (id TEXT PRIMARY KEY);
+        """,
+    )
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNKNOWN
+    assert detection.reason == sb.REASON_UNDETECTABLE
+    assert detection.upgradable is False
+    assert "missing_core_tables" in detection.detail
+
+
+def test_unrelated_single_table_is_unknown_not_fresh(tmp_path):
+    db_path = str(tmp_path / "unrelated.db")
+    _exec(db_path, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);")
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNKNOWN
+    assert detection.reason == sb.REASON_UNDETECTABLE
+
+
+def test_core_tables_with_hollow_shape_is_unknown(tmp_path):
+    db_path = str(tmp_path / "hollow-core.db")
+    _exec(
+        db_path,
+        """
+        CREATE TABLE issues (id TEXT PRIMARY KEY);
+        CREATE TABLE flow_phases (id TEXT PRIMARY KEY);
+        CREATE TABLE flow_tasks (id TEXT PRIMARY KEY);
+        CREATE TABLE projects (id TEXT PRIMARY KEY);
+        CREATE TABLE approval_requests (id TEXT PRIMARY KEY);
+        """,
+    )
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNKNOWN
+    assert detection.reason == sb.REASON_UNDETECTABLE
+    assert "incomplete_core_shape" in detection.detail
+
+
+def test_corrupt_file_is_unknown_not_fresh(tmp_path):
+    db_path = tmp_path / "corrupt.db"
+    db_path.write_bytes(b"this is not a sqlite database file")
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNKNOWN
+    assert detection.reason == sb.REASON_UNDETECTABLE
+    assert detection.upgradable is False
+
+
+# ── 只读性 ──
+
+@pytest.mark.parametrize("snapshot", ALL_SNAPSHOTS)
+def test_detection_does_not_change_schema(tmp_path, snapshot):
+    db_path = _build_from_snapshot(tmp_path, snapshot)
+    before = _schema_dump(db_path)
+    sb.detect_flow_schema(db_path)
+    assert _schema_dump(db_path) == before
+
+
+def test_detection_does_not_create_tables_on_partial_db(tmp_path):
+    db_path = str(tmp_path / "partial.db")
+    _exec(db_path, "CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT NOT NULL);")
+    before = _schema_dump(db_path)
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNKNOWN
+    assert _schema_dump(db_path) == before
+
+
+# ── memory.db 账本不是产品版本 ──
+
+def test_memory_ledger_is_not_used_as_product_schema(tmp_path):
+    db_path = _build_from_snapshot(tmp_path, SNAPSHOT_043)
+    _exec(
+        db_path,
+        """
+        ALTER TABLE approval_requests DROP COLUMN decided_by_name;
+        CREATE TABLE schema_version (version INTEGER PRIMARY KEY, description TEXT);
+        INSERT INTO schema_version (version, description) VALUES (43, 'memory carrier ledger');
+        """,
+    )
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNSUPPORTED
+    assert detection.reason == sb.REASON_BASELINE_MARKERS_MISSING
+
+
+def test_memory_shaped_db_is_unknown_not_supported(tmp_path):
+    db_path = str(tmp_path / "memory.db")
+    _exec(
+        db_path,
+        """
+        CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT);
+        CREATE TABLE schema_version (version INTEGER PRIMARY KEY, description TEXT);
+        INSERT INTO schema_version (version, description) VALUES (15, 'carrier baseline');
+        """,
+    )
+    detection = sb.detect_flow_schema(db_path)
+    assert detection.state == sb.STATE_UNKNOWN
+    assert detection.state != sb.STATE_SUPPORTED
+
+
+# ── 默认路径 ──
+
+def test_default_path_uses_flow_db_path(tmp_path, monkeypatch):
+    db_path = _build_from_snapshot(tmp_path, SNAPSHOT_043)
+    monkeypatch.setattr(sb, "get_flow_db_path", lambda: db_path)
+    detection = sb.detect_flow_schema()
+    assert detection.state == sb.STATE_SUPPORTED
