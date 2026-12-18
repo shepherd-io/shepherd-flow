@@ -78,6 +78,9 @@ def env(tmp_path, monkeypatch):
 @pytest.fixture
 def project(env):
     """一个**双路径**项目：primary + secondary（含别名）."""
+    # 先把新库建到完整 schema：若先手建 accounts 表，库会变成「非 fresh 且缺基线标记」
+    # = unknown，基线闸门会拒绝后续自愈 DDL（生产路径不会先手建 accounts）。
+    flow_db.ensure_schema()
     # #149：成员写路径走 canonical 解析 ⇒ 测试占位 created_by="human" 需可解析
     _c = sqlite3.connect(flow_db.DB_PATH)
     try:

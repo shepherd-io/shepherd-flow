@@ -148,6 +148,15 @@ def legacy_progress_db(tmp_path, monkeypatch):
     conn.close()
     monkeypatch.setattr(flow_db, "DB_PATH", str(path))
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", str(path))
+    # 极简旧表 fixture（只有 flow_progress_log）：显式跳过基线闸门，专门测自愈补列
+    original_ensure_schema = flow_db.ensure_schema
+    monkeypatch.setattr(
+        flow_db,
+        "ensure_schema",
+        lambda path=None, *, check_baseline=True: original_ensure_schema(
+            path, check_baseline=False
+        ),
+    )
     return path
 
 

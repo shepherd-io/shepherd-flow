@@ -196,7 +196,8 @@ def test_legacy_column_missing_self_heals_and_backfills_by_fact(tmp_path, monkey
         "missing_columns"
     ]
 
-    flow_db.ensure_schema()
+    # 极简旧表 fixture：显式跳过基线闸门，专门测自愈补列/回填
+    flow_db.ensure_schema(check_baseline=False)
 
     conn = _connect(legacy)
     try:
@@ -212,7 +213,7 @@ def test_legacy_column_missing_self_heals_and_backfills_by_fact(tmp_path, monkey
 
     # 幂等：再跑两遍不炸、值不变
     for _ in range(2):
-        flow_db.ensure_schema()
+        flow_db.ensure_schema(check_baseline=False)
     assert _mode_in_db("project-withpath") == "integrated"
     assert _mode_in_db("project-nopath") == "none"
 
@@ -223,7 +224,7 @@ def test_legacy_column_missing_self_heals_and_backfills_by_fact(tmp_path, monkey
         conn.commit()
     finally:
         conn.close()
-    flow_db.ensure_schema()
+    flow_db.ensure_schema(check_baseline=False)
     assert _mode_in_db("project-withpath") == "integrated"
 
 
@@ -311,7 +312,7 @@ def test_read_side_falls_back_to_integrated_for_illegal_stored_value(tmp_path, m
         conn.close()
 
     _pin_flow_db(monkeypatch, legacy)
-    flow_db.ensure_schema()          # 先让自愈跑完（回填标记落账），再注入脏值
+    flow_db.ensure_schema(check_baseline=False)  # 先让自愈跑完（回填标记落账），再注入脏值
     conn = sqlite3.connect(legacy)
     try:
         conn.execute(
