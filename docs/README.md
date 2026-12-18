@@ -93,6 +93,7 @@
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
 - [design/agent-hooks.md](design/agent-hooks.md) — 内核工具钩子（v1）：管理员注册表 + Profile 只选 id/matcher、`pre_tool_call` 守卫与 `post_tool_call` 审计、fail_closed/fail_open、进程组超时清理与只记摘要的审计表
 - [design/agent-branches.md](design/agent-branches.md) — 子智能体分支与可恢复运行（0.3.0 · S0–S2f 已落地）：七张新表（分支 / 运行 / 尝试 / 检查点 / 副作用 / 事件 / 合并）、`delivery_manifests` 与 `acceptance_tasks` 两表泛化（整表重建）、DDL 双写与 `ensure_schema()` 老库自愈、repository 层的 CAS 与 append-only 约束、分支/运行/恢复/路线/上下文/环境/观测/消息/handoff/验收/返工/合回/放弃/审计面与 Story 解绑归档守卫
+- [design/migration-baseline.md](design/migration-baseline.md) — 迁移支持基线：产品 schema 号 = 迁移目录最大号（不是 memory 账本）、四态只读检测（fresh / supported / unsupported / unknown）、0.2.0 标记与 0.3.x 结构、043/049 冻结快照与生成命令
 
 ## 文档 ↔ 代码映射
 
@@ -103,6 +104,7 @@
 | [design/message-reliability.md](design/message-reliability.md) | `src/shepherd/gateway/run_feishu.py`、`core.py`、`router.py`、`turn_journal.py`、`src/shepherd/migrations-runtime/034_turn_journal.sql` |
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
+| [design/migration-baseline.md](design/migration-baseline.md) | `src/shepherd/schema_baseline.py`、`scripts/dump-flow-schema-snapshot.py`、`tests/fixtures/flow_schema/` |
 | [design/notify-bridge.md](design/notify-bridge.md) | `src/shepherd/notify/` |
 | [design/db-issue-refactor.md](design/db-issue-refactor.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/projects.py` |
 | [design/glossary.md](design/glossary.md) | `src/shepherd/flow/issues.py`、`docs/contracts/api-v1.yaml` |
