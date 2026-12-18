@@ -100,7 +100,7 @@
 |---|---|
 | [architecture.md](architecture.md) | `src/shepherd/`（全模块） |
 | [design/gateway.md](design/gateway.md) | `src/shepherd/gateway/`、`src/shepherd/readiness.py` |
-| [design/message-reliability.md](design/message-reliability.md) | `src/shepherd/gateway/run_feishu.py`、`core.py`、`router.py` |
+| [design/message-reliability.md](design/message-reliability.md) | `src/shepherd/gateway/run_feishu.py`、`core.py`、`router.py`、`turn_journal.py`、`src/shepherd/migrations-runtime/034_turn_journal.sql` |
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/notify-bridge.md](design/notify-bridge.md) | `src/shepherd/notify/` |

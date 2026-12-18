@@ -217,6 +217,7 @@
 - `src/shepherd/gateway/run_feishu.py` — 入站回调、消息队列与工作线程、去重状态与落库
 - `src/shepherd/gateway/core.py` — 处理管线（与去重状态衔接）
 - `src/shepherd/gateway/router.py` — 路由层幂等
+- `src/shepherd/gateway/turn_journal.py` — 在途回合台账（§十三）
 
 ---
 
@@ -324,6 +325,71 @@ python3 -m pytest tests/test_steering.py tests/test_run_feishu_steering.py tests
 手工路径：让任务跑久一些（多轮工具调用），发 `/stop` → 确认先收到「⛔ 收到停止指令」回执，随后任务在**检查点**停下并回「⏹ 已按你的要求中断 —— 上面是已完成的部分结果」，且**紧接着**再发一条普通消息能被正常处理（队列没卡死）；任务已跑完时再发 `/stop` → 确认收到「未及中断」结尾回执。
 
 ---
+
+---
+
+## 十三、SIGTERM 中断的在途回合持久化（turn_journal）
+
+### 13.1 问题
+
+会话消息原先**只在回合正常结束**后由 `GatewayCore._finalize_profile_session()` 落库；
+`run_feishu._shutdown_handler()` 收到 SIGTERM 后只做飞书通知 + 3 秒 `os._exit(0)`，
+没有任何会话状态 flush。回合跑到一半被 SIGTERM 打断 ⇒ 用户消息、工具轨迹、部分回复
+全部丢失：重启后会话回到**上一轮**，模型不知道这轮发生过什么，而外部副作用（写文件、
+建 Issue、发消息、审批卡）已经发生 ⇒ 可能被下一轮**重复执行**。
+
+### 13.2 做法：增量台账 + 关停 flush + 启动对账
+
+运行时库新增 `turn_journal` 表（`migrations-runtime/034_turn_journal.sql`，
+`SessionManager.ensure_schema()` 幂等建出的运行时副本为
+`gateway/turn_journal.py::TURN_JOURNAL_DDL`，两处逐句一致）：
+
+| 阶段 | 动作 |
+|---|---|
+| 回合开始 | `TurnJournal.begin_turn()` 落一行 `status='in_flight'`（`user_content`、发言人、来源） |
+| 回合进行中 | `TurnRecorder`（挂在 `ctx.turn_recorder`）增量记录：`tool_trace`（工具名 / 成败 / 耗时，截断上限 200 条）、`partial_content`（最近一段非空模型输出，节流写盘）、`model_turns`、`steer_text`（中途注入的用户补充） |
+| 正常收尾 | `complete_turn()` ⇒ `status='completed'` + `assistant_content`（真正交付的文本） |
+| 收到 SIGTERM | `_shutdown_handler` 在刻印 drain 与 `os._exit` 计时器**之前**调用 `_flush_inflight_turns_on_stop()` ⇒ `TurnJournal.flush_interrupted("sigterm")`，把本进程所有在途行**同步**标成 `interrupted`（`WHERE status='in_flight'` ⇒ 幂等） |
+| 重启（硬杀/崩溃） | `create_gateway()` 构造 `TurnJournal(reconcile=True)` ⇒ 残留 `in_flight` 行对账为 `interrupted`（原因 `process_restart`）；同时清理 7 天前的 `completed` 行 |
+| 下一回合 | `_process_for_profile` 查到本会话未注入的 `interrupted` 行 ⇒ `format_interrupted_notice()` 把摘要（用户消息 / 工具摘要 / 部分输出 / 中断原因）注入 system prompt，并提示「副作用可能已发生，重试前先核对，不要盲目重复不可幂等操作」；本回合正常完成后 `mark_surfaced()` ⇒ **只提示一次** |
+
+### 13.3 不变量
+
+- **正常回合时序不变**：`messages` 仍只在 `_finalize_profile_session()` 写 user +
+  assistant；台账是**旁路**，不提前写 `messages`，也不往会话历史里塞伪角色行
+  （半成品绝不伪装成正常 assistant 回复）
+- **不阻塞停机窗口**：flush 只更新本进程活跃的 0..N 行（单 worker 串行 ⇒ 通常 0/1 行），
+  `busy_timeout=2000ms`，且在刻印 drain / 强制退出计时器之前执行
+- **幂等**：`flush_interrupted` / `reconcile_interrupted` 都带 `status='in_flight'`
+  条件；重复调用不会改写已 `completed` 行，也不会覆盖已 `interrupted` 的
+  `interrupt_reason`
+- **失败降级**：台账任何读写失败只记日志、绝不抛出（消息路径 / 退出路径不受影响）
+- **不重复副作用**：重启后的提示把「哪一轮、哪些工具、输出到哪」交给模型，由模型
+  先核对再继续；框架不自动重试被中断的回合
+
+### 13.4 代码位置
+
+- `src/shepherd/gateway/turn_journal.py` — `TurnJournal`（生命周期 / flush / 对账 / 提示查询）、`TurnRecorder`、`format_interrupted_notice`、`TURN_JOURNAL_DDL`
+- `src/shepherd/gateway/core.py` — `begin_turn` / 提示注入 / `complete_turn`（`_process_for_profile`）、`flush_inflight_turns`、`ensure_schema` 建表、`create_gateway` 启动对账
+- `src/shepherd/core/loop.py` — 三个记录点：模型轮次 / 部分输出、已执行工具、steer 注入（缺省 `ctx.turn_recorder` 为空 ⇒ 既有路径逐字不变）
+- `src/shepherd/gateway/run_feishu.py` — `_flush_inflight_turns_on_stop`（`_shutdown_handler` 内，计时器之前）
+- `src/shepherd/migrations-runtime/034_turn_journal.sql` — 载体契约 / repair 基线
+
+### 13.5 验证方式
+
+```bash
+# 台账语义 + 网关集成（SIGTERM 挂起回合落库）+ 重启提示 + 关停接线 + DDL 双写一致
+python3 -m pytest tests/test_turn_journal.py -q
+
+# 回归：网关管线 / 会话 / 核心循环 / 关停 worker
+python3 -m pytest tests/test_gateway_core.py tests/test_session_key.py \
+  tests/test_loop_malformed_text_guard.py tests/test_run_feishu_msg_worker.py -q
+```
+
+手工路径：让回合跑一次长工具循环（多轮工具调用），期间 `systemctl --user restart`
+网关 ⇒ 重启后在 `runtime.db` 查 `turn_journal` 能看到该回合 `status='interrupted'`
+（`user_content` / `tool_trace` / `partial_content` 均在）；在**同一会话**发下一条消息
+⇒ 模型侧上下文出现「上一轮被中断」摘要并提示先核对副作用。
 
 ---
 

@@ -5592,6 +5592,26 @@ def _notify_shutdown_feishu() -> None:
     _send_home_channel_text(reporter.locales.t("commands.shutting_down"))
 
 
+def _flush_inflight_turns_on_stop() -> None:
+    """关停收尾：把在途回合落成 ``interrupted``（GitHub #172）· Flush active turns.
+
+    与 ``_drain_imprint_on_stop`` 同款纪律：**有界**（只更新本进程已开始回合的
+    那一行台账，通常 0 或 1 行）且**失败不挡退出**。必须在强制退出计时器之前跑完
+    —— 否则 SIGTERM 打断的回合又回到「用户消息 / 工具轨迹 / 部分回复全丢」。
+    """
+    try:
+        flushed = gateway.flush_inflight_turns(reason="sigterm")
+    except Exception as exc:  # noqa: BLE001 - 关停收尾失败绝不挡住退出
+        print(f"[turn-journal] 关停收尾失败：{type(exc).__name__}: {exc}", flush=True)
+        return
+    if flushed:
+        print(
+            f"[turn-journal] 关停收尾：{flushed} 个在途回合标记为 interrupted"
+            f"（用户消息 / 工具轨迹 / 部分输出已落 runtime.db）",
+            flush=True,
+        )
+
+
 def _drain_imprint_on_stop(grace_seconds: float = 2.0) -> None:
     """关停收尾：给在跑的刻印一个有界窗口 · Bounded imprint drain before we go.
 
@@ -5619,6 +5639,10 @@ def _shutdown_handler(signum, frame):
     print(f"\n[SIGTERM] Gateway shutting down — profile: {PROFILE}", flush=True)
     # 消息后台 worker 优雅退出（非阻塞：投递 sentinel，不 join）
     _stop_msg_worker()
+    # 🔴 在途回合落成 interrupted（GitHub #172）：先于可能的慢收尾（刻印 drain），
+    #    确保 3 秒强制退出窗口内有界完成 —— 中断回合的用户消息 / 工具轨迹 / 部分
+    #    输出落 runtime.db，重启后下一回合据此提示「可能有半成品副作用」。
+    _flush_inflight_turns_on_stop()
     # 🔴 刻印收尾（本卡）：超宽限的后台刻印跑在常驻监督循环上，进程关停是它唯一
     #    可能被掐掉的时刻 —— 先给一个有界收尾窗口（落盘 / 留痕），再启动强制退出计时。
     _drain_imprint_on_stop()
