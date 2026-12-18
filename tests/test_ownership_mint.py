@@ -153,7 +153,7 @@ def test_legacy_db_self_heals_and_keeps_rows(tmp_path, monkeypatch):
 
     # 运行时自愈入口（生产 flow.db 不跑 MigrationRunner）同样补得回来
     conn.close()
-    flow_db.ensure_schema()
+    flow_db.ensure_schema(check_baseline=False)
     reopened = sqlite3.connect(path)
     try:
         assert "authz_revision" in _columns(reopened)

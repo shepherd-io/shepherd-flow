@@ -380,6 +380,12 @@ CODE_ENV_FINGERPRINT_FAILED = "env_fingerprint_failed"
 CODE_ENV_REBASELINE_NOT_ALLOWED = "env_rebaseline_not_allowed"
 CODE_ENV_REBASELINE_NOT_APPLICABLE = "env_rebaseline_not_applicable"
 
+#: 0.3.1 · B0-b · flow.db schema 低于升级支持基线 / 无法判定 ⇒ fail closed（503）。
+#: 字面量与真源 ``shepherd.schema_baseline.CODE_SCHEMA_UNSUPPORTED`` 逐字一致；
+#: details 只含 ``baseline_version`` / ``detected`` / ``reason`` / ``upgrade_hint``，
+#: 不含库路径、凭据或内部细节。
+CODE_SCHEMA_UNSUPPORTED = "schema_unsupported"
+
 #: 归属层的全部拒绝码（403 一档）。接口层与 ``flow/subjects.OWNERSHIP_CODES``
 #: 必须逐字一致 —— 测试断言两边相等，防止各写一份字面量后悄悄漂移。
 OWNERSHIP_CODES: frozenset[str] = frozenset(
@@ -503,6 +509,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_ENV_FINGERPRINT_FAILED,
         CODE_ENV_REBASELINE_NOT_ALLOWED,
         CODE_ENV_REBASELINE_NOT_APPLICABLE,
+        CODE_SCHEMA_UNSUPPORTED,
         CODE_SELF_ACCEPTANCE_DENIED,
         CODE_OWNER_UNKNOWN,
         CODE_ACCEPTANCE_CLOSED,
@@ -769,6 +776,10 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     ),
     CODE_EXPECTED_REVISION_REQUIRED: "expected_revision is required and must be an integer",
     CODE_FORBIDDEN: "this credential may not perform this action",
+    CODE_SCHEMA_UNSUPPORTED: (
+        "flow.db schema is below the supported upgrade baseline; "
+        "upgrade to 0.2.0 first, then upgrade to the current version"
+    ),
     # #110b · owner-tier 项目动作审批请求
     CODE_APPROVAL_NOT_FOUND: "approval request not found",
     CODE_APPROVAL_EXPIRED: "approval request expired; submit a new request",
@@ -1151,6 +1162,20 @@ def internal_error(detail: str = "") -> ApiError:
     )
 
 
+def schema_unsupported(details: dict[str, Any] | None = None) -> ApiError:
+    """503 ``schema_unsupported``：flow.db 低于升级支持基线 / 无法判定。
+
+    不可重试（``retryable=False``）：重试同一进程同一个库不会变好，运维必须先按
+    ``details.upgrade_hint`` 升级（先到 0.2.0 再到当前版本）或人工修复。
+    """
+    return ApiError(
+        code=CODE_SCHEMA_UNSUPPORTED,
+        http_status=503,
+        details=dict(details or {}),
+        retryable=False,
+    )
+
+
 def identity_lookup_error(code: str, *, reason: str = "", status: int) -> ApiError:
     """外部身份只读解析的拒绝信封（``reason`` 进 ``details``，不进 message）.
 
@@ -1253,6 +1278,7 @@ __all__ = [
     "CODE_OWNER_INACTIVE",
     "CODE_OWNER_MISMATCH",
     "CODE_PERMISSION_DENIED",
+    "CODE_SCHEMA_UNSUPPORTED",
     "CODE_OPERATION_NOT_FOUND",
     "CODE_PROJECT_NOT_FOUND",
     "CODE_REWORK_TARGET_REQUIRED",
@@ -1313,6 +1339,7 @@ __all__ = [
     "ownership_denied",
     "project_hidden",
     "project_name_immutable",
+    "schema_unsupported",
     "story_hidden",
     "token_expired",
     "unauthorized",

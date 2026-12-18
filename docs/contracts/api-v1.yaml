@@ -4851,6 +4851,8 @@ components:
             # 0.3.0 · F1 · env re-baseline（#208）
             - env_rebaseline_not_allowed
             - env_rebaseline_not_applicable
+            # 0.3.1 · B0-b · flow.db schema 低于升级支持基线 / 无法判定
+            - schema_unsupported
             # 0.3.0 · S2c1 · progress 摘要命中密钥 / 凭据模式
             - progress_secret_detected
             # 0.3.0 · S2c2 · run 指令消息 / 分支干预

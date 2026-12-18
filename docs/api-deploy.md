@@ -621,7 +621,10 @@ delivery / acceptance / verdict / reassign / decline）—— 记账点在
 - `basis` —— `ledger`（按迁移账本判定）/ `surface`（账本表不存在，按读面判定）
 - `missing` —— `table:xxx` / `column:table.col` 缺什么
 - `missing_migrations` —— 本包携带、库里没应用的迁移号（只从 23 起算）
-- `ready` —— 以上全过
+- `schema_baseline` —— flow.db 迁移支持基线摘要：`state`（`fresh` / `supported` / `unsupported` / `unknown`）、`reason`、`baseline_version`（43）、`upgradable`
+- `error_code` —— 稳定错误码；低于支持基线或无法判定时为 `schema_unsupported`（其余情况为空串）
+- `details` —— `error_code` 的机器可读事实：`baseline_version` / `detected` / `reason` / `upgrade_hint`（不含库路径与凭据）
+- `ready` —— 以上全过（含基线检查；`unsupported` / `unknown` 一律 `false`）
 
 ### 排障路径
 

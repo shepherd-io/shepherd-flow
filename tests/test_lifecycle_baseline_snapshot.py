@@ -163,7 +163,7 @@ def test_legacy_db_is_upgraded_with_empty_snapshot_and_keeps_history(tmp_path, m
 
     monkeypatch.setattr(flow_db, "DB_PATH", path)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", path)
-    flow_db.ensure_schema()
+    flow_db.ensure_schema(check_baseline=False)
 
     columns = _columns(path)
     missing = [name for name in _LIFECYCLE_COLUMNS if name not in columns]
@@ -187,7 +187,7 @@ def test_legacy_row_is_readable_through_data_layer(tmp_path, monkeypatch):
 
     monkeypatch.setattr(flow_db, "DB_PATH", path)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", path)
-    flow_db.ensure_schema()
+    flow_db.ensure_schema(check_baseline=False)
 
     issue = flow_db.get_issue_opt("story-legacy")
     assert issue is not None

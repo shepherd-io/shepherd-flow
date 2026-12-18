@@ -31,6 +31,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from shepherd import identity_ownership as ownership
+from shepherd import schema_baseline
 from shepherd.api import audit as audit_sink
 from shepherd.api import auth, db as db_access, errors, reads, status_semantics
 from shepherd.approval import project_actions as approval_actions
@@ -710,6 +711,11 @@ class ApiApp:
             # owner 不一致 / owner 停用），不是服务端故障。在**入口**统一翻译成
             # 403 + 稳定 code —— 任何 handler 里漏接的 `except` 都不会再落成 500。
             response = _error_response(errors.from_ownership_error(exc), request_id)
+        except schema_baseline.SchemaUnsupportedError as exc:
+            # flow.db schema 低于升级支持基线 / 无法判定：503 稳定码 + 安全 details
+            response = _error_response(
+                errors.schema_unsupported(exc.to_details()), request_id
+            )
         except Exception as exc:  # noqa: BLE001 - 500 也要有信封与 request_id
             response = _error_response(errors.internal_error(type(exc).__name__), request_id)
         # 信封逐字同构：成功与失败都带同一个 request id（排障靠它对日志）
@@ -1386,7 +1392,9 @@ class ApiApp:
             return _json(200, openapi_document())
         conn, readonly = db_access.connect_readonly(self.config.resolved_db_path())
         try:
-            report = db_access.readiness(conn, strict_readonly=readonly)
+            report = db_access.readiness(
+                conn, strict_readonly=readonly, db_path=self.config.resolved_db_path()
+            )
         finally:
             db_access.close_quietly(conn)
         report.update({"service": self.config.service, "version": SERVICE_VERSION})

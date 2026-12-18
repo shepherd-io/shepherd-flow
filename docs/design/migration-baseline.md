@@ -55,15 +55,20 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
 
 ## 四、落地边界
 
-- **本层（B0-a）**：基线常量、只读检测函数、两个冻结快照与测试。不接启动闸门，不改 CI。
-- **启动闸门（B0-b）**：只在 flow.db 初始化/迁移入口、**任何 DDL 之前**调用 `detect_flow_schema()`；`unsupported` / `unknown` 立即抛 `schema_unsupported`，不得让 `ensure_schema()` 进入补表/补列。错误信封 details 含 `baseline_version=43`、`detected`、`reason`、`upgrade_hint`，不暴露内部路径或凭据。
+- **本层（B0-a）**：基线常量、只读检测函数、两个冻结快照与测试。
+- **启动闸门（B0-b，已落地）**：
+  - flow.db 的 DDL 入口在**任何 DDL 之前**调用 `schema_baseline.check_flow_schema_supported()`：`flow/db.py::ensure_schema()` 与 `approval/engine.py::ensure_schema()`（fresh 时委派 `flow/db.py::ensure_schema()` 建到完整 schema，不留半截库）。
+  - `unsupported` / `unknown` 立即抛 `SchemaUnsupportedError`（错误码 `schema_unsupported`），不建表、不补列、不建索引；库 schema 逐字不变。`fresh` / `supported` 照常走既有 `ensure_schema()` / 迁移。
+  - 测试 / 内部显式 opt-out：`ensure_schema(check_baseline=False)`（构造极简旧表 fixture 测 ALTER 分支时使用）；**没有**生产环境变量绕过开关。
+  - 错误信封 details：`baseline_version=43`、`detected`（状态）、`reason`、`upgrade_hint`（unsupported: "先升级到 0.2.0 再升级当前版本"），可选 `missing_markers`；不含库路径、凭据或内部细节。`flow/credentials.py::ensure_schema(conn)` 只是写侧补列兜底（不属初始化/迁移入口），不在闸门范围内。
+  - API readiness（`python -m shepherd.api --check` / `/ready`）：`unsupported` / `unknown` ⇒ `ready=false`、`error_code=schema_unsupported`、`details` 同上（另有只含状态/原因/基线号的 `schema_baseline` 摘要）；`python -m shepherd.api` 在监听前自检并以非 0 退出，不静默起服务。
 - **CI 门禁（B0-c）**：独立卡片接入。
 
 ## 五、验证
 
 ```bash
-python -m pytest tests/test_schema_baseline.py -q
+python -m pytest tests/test_schema_baseline.py tests/test_schema_gate.py -q
 bash scripts/check-docs.sh
 ```
 
-测试覆盖：四态正反用例、只读性（检测前后 `sqlite_master` 不变、空库不建表、缺失路径不创建文件）、快照可从空库建、真实旧快照判 supported、去掉 043 标记的旧库判 unsupported、仅极少表/损坏库判 unknown、`memory.db` 账本不参与产品版本判定。
+测试覆盖：四态正反用例、只读性（检测前后 `sqlite_master` 不变、空库不建表、缺失路径不创建文件）、快照可从空库建、真实旧快照判 supported、去掉 043 标记的旧库判 unsupported、仅极少表/损坏库判 unknown、`memory.db` 账本不参与产品版本判定；闸门侧覆盖 unsupported/unknown 在 `ensure_schema()` 前拒绝且 sqlite_master 逐字不变、fresh/supported 正常建库升级、审批引擎与凭据写侧同样拒绝、API readiness / `--check` / `/ready` 的 not-ready 与错误码、details 不含路径与密钥。

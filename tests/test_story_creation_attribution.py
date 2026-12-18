@@ -175,7 +175,7 @@ class TestCreatorColumnMigration:
         """旧库 ensure_schema → 补列 + 用既有 source_type 机械回填。"""
         assert "created_by_incarnation" not in _cols(legacy_env.db_path)
 
-        flow_db.ensure_schema()
+        flow_db.ensure_schema(check_baseline=False)
 
         assert "created_by_incarnation" in _cols(legacy_env.db_path)
         # 能确定的回填：human / cron（否则归档规则会把历史人类 Story 当「未登记」误伤）
@@ -188,7 +188,7 @@ class TestCreatorColumnMigration:
 
     def test_old_schema_data_intact(self, legacy_env):
         """补列不动旧数据（标题 / 条数）。"""
-        flow_db.ensure_schema()
+        flow_db.ensure_schema(check_baseline=False)
         conn = legacy_env.conn()
         n = conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0]
         title = conn.execute(
@@ -201,7 +201,7 @@ class TestCreatorColumnMigration:
     def test_migration_idempotent(self, legacy_env):
         """可重复执行：连续三次 ensure_schema 不报错，列不会被重复迁移。"""
         for _ in range(3):
-            flow_db.ensure_schema()
+            flow_db.ensure_schema(check_baseline=False)
         conn = legacy_env.conn()
         cols = [r[1] for r in conn.execute("PRAGMA table_info(issues)")]
         conn.close()
@@ -213,7 +213,7 @@ class TestCreatorColumnMigration:
         （理由：``ensure_schema`` 会被**每次读**调用；无条件 UPDATE 等于让只读
           路径每次都抢写锁 —— 同 ``_ensure_avatar_state_column`` 的处理。）
         """
-        flow_db.ensure_schema()
+        flow_db.ensure_schema(check_baseline=False)
         conn = legacy_env.conn()
         conn.execute(
             "UPDATE issues SET created_by_incarnation = '' WHERE id = 'story-old-human'"
@@ -221,7 +221,7 @@ class TestCreatorColumnMigration:
         conn.commit()
         conn.close()
 
-        flow_db.ensure_schema()
+        flow_db.ensure_schema(check_baseline=False)
 
         assert _creator(legacy_env.db_path, "story-old-human") == ""
 
