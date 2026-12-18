@@ -1799,7 +1799,9 @@ def _register_business_lines_on_load() -> None:
     命中（响亮打印一行，不静默）。
     """
     try:
-        from ..flow import business_line_store
+        # 绝对导入：本入口以**脚本**方式启动（``__package__`` 为空，见服务单元
+        # ``ExecStart=... run_feishu.py``），相对导入会在运行期抛 ImportError。
+        from shepherd.flow import business_line_store
 
         business_line_store.register_all(created_by=business_line_store.CREATED_BY_LOAD)
         business_line_store.report()  # 一行诊断：现在生效的是哪层 / 哪版 / 什么指纹
@@ -3545,7 +3547,9 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
         ctx = ctx_fn() if callable(ctx_fn) else {}
         confirmer = str((ctx or {}).get("confirmer") or "").strip()
         if confirmer:
-            from .feishu_identity import resolve_sender_id
+            # 绝对导入：脚本方式启动时 ``__package__`` 为空，相对导入必炸
+            # （验收卡回调曾因此整条挂掉，见 issue #171）。
+            from shepherd.gateway.feishu_identity import resolve_sender_id
 
             ident = resolve_sender_id(
                 {"open_id": callback.decided_by}, allow_create=False
