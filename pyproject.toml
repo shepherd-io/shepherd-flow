@@ -17,7 +17,7 @@ where = ["src"]
 
 [project]
 name = "shepherd"
-version = "0.2.3"
+version = "0.3.0"
 description = "Shepherd — the agent framework where processes grow"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
