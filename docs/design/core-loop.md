@@ -204,7 +204,7 @@ runtime:
 | `completed` | 模型给出最终文本并自然结束 | **逐字投递**，加 ✅（唯一允许加 ✅ 的出口） |
 | `max_turns_exhausted` | 轮次预算用满 | ⏸ 信封 + 工具摘要 + 续跑提示，**无 ✅** |
 | `interrupted` | 用户 `/stop` 或检查点命中 | ⏹ 信封 + 已完成的进度，**无 ✅** |
-| `empty_content` | 返回空文本（区分输出预算 `length` / 真·空） | 病因文案，**无 ✅** |
+| `empty_content` | 返回空文本（区分输出预算 `length` / 真·空），或畸形 text-only content 被拒交付（见 ⑦） | 病因文案，**无 ✅** |
 | `tool_loop_repeated` | 空转熔断（见 §十） | 熔断说明，**无 ✅** |
 | `context_overflow` | 调用前预算闸拒绝（估算 + 输出预算 > 窗口，见 ③之二） | ⛔ 信封 + 诊断（估算/窗口/来源），**无 ✅** |
 
@@ -218,6 +218,7 @@ runtime:
 |---|---|
 | `model_stop` | 模型自己给出最终文本收尾（上一批工具无错，或遇错后先调过诊断工具再收尾） |
 | `model_stop_after_tool_error` | 上一批工具调用有执行失败（`Error executing tool` 前缀）且模型**未再调工具**就收尾 |
+| `model_malformed_text_only` | 模型把推理包装 / 伪工具调用 XML 当正文返回（`tool_calls=0`），带 steer 重试后仍畸形 ⇒ 原始畸形文本被拒交付（`exit_reason=empty_content`，GitHub #191） |
 | `max_turns_exhausted` | 轮次预算用满 |
 | `context_budget` | 调用前上下文预算闸拒绝（`exit_reason=context_overflow`） |
 | `interrupted` | 用户 `/stop` 或检查点命中 |
@@ -283,11 +284,13 @@ schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail c
 
 ### ④ 空回复只有一个真源
 
-`empty_reply_text(exit_reason, finish_reason)` 是**唯一**真源，三种病因三种文案：
+`empty_reply_text(exit_reason, finish_reason, *, stop_reason="")` 是**唯一**真源，
+四种病因四种文案：
 
 | 病因 | 文案说什么 | locale key |
 |---|---|---|
 | 轮次耗尽 | 「轮次预算耗尽」——不是模型空手 | `loop.max_turns_no_text` |
+| 畸形 text-only content 被拒交付（`stop_reason == model_malformed_text_only`） | 推理文本 / 伪工具调用格式没有真实工具调用 ⇒ 未执行、不展示 | `loop.malformed_text_only` |
 | 输出预算被思考吃满（`finish_reason == length`） | 输出预算耗尽 | `loop.empty_budget_exhausted` |
 | 其余空返回 | 真·空 | `loop.empty_genuine` |
 
@@ -309,7 +312,8 @@ schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail c
 
 - `src/shepherd/core/loop.py` — `RunOutcome` / `resolve_closeout_turns` /
   `agent_loop_outcome` / 收尾轮 / 各出口 / `empty_reply_text` /
-  `check_context_budget` / `resolve_run_context_budget`
+  `malformed_text_only_kind`（#191 形状守卫）/ `check_context_budget` /
+  `resolve_run_context_budget`
 - `src/shepherd/gateway/core.py` — `_coerce_outcome` / `process()` 结局发布 / 信封
 - `src/shepherd/gateway/run_feishu.py` — 空回复兜底改用同一真源
 - `src/shepherd/config_loader.py` / `config_validator.py` / `config_schema.py` — 默认值与校验
@@ -318,6 +322,7 @@ schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail c
 ```bash
 python -m pytest tests/test_loop_closeout.py tests/test_empty_reply_causes.py \
                  tests/test_gateway_abnormal_exit.py -q   # 本节专项
+python -m pytest tests/test_loop_malformed_text_guard.py -q  # #191 形状守卫
 python -m pytest tests/test_tool_failure_scope.py -q       # #135 停止原因与失败范围
 python -m pytest tests/ -q                                # 全量
 ```
@@ -326,7 +331,41 @@ python -m pytest tests/ -q                                # 全量
 收尾轮忽略伪工具块 / 零文字预算耗尽归因 / `closeout_turns: 0` 的零回归 /
 预算耗尽与中断的信封无 ✅ / 并发两 run 的 `exit_reason` 不串台。
 
-### ⑦ 已知限制
+### ⑦ 畸形 content 形状守卫（GitHub #191）
+
+**问题（2026-12）**：模型把**推理文本**（`<thinking>…</thinking>`）或**伪工具调用
+XML**（`<read_file">…</read_file>`、`<terminal command>…</terminal>`）放进
+`content`，同时 `tool_calls=0` / `finish_reason=stop`。旧出口判据是形状盲的
+（「content 非空 + 无 tool_calls」⇒ `exit=completed, stop=model_stop`），网关
+原样投递：模型想做的操作**一件都没执行**，人却收到一份「已完成」的答复。
+
+**判据**（`malformed_text_only_kind(content, tool_names)`，`core/loop.py`）：
+
+1. 先剥掉 Markdown 代码块（``` / ~~~ 围栏）与行内代码 —— 正常代码/文档答复里
+   贴出的示例标签不算发作（误伤正常回答是这类守卫最常见的回归）；
+2. 剩余文本出现 reasoning wrapper（`<thinking>` / `<think>` / `<reasoning>` /
+   `<thought>` 任一标签）⇒ 命中；
+3. 或出现伪工具调用 XML：标签名属**当前可用工具名**（来源 `registry.get_schemas()`，
+   与策略收窄同源）或常见伪标签（`tool_call` / `tool_use` / `function_call` …），
+   且 ① 有配对闭标签；或 ② 开标签形状畸形（属性位引号 / 裸词 / 自闭合）；
+   或 ③ 常见伪标签出现在行首。
+
+**处置**（`tool_calls == 0` 的非空 content 出口，镜像 `empty_retry_used`）：
+
+- **首次命中**（非收尾轮）⇒ 带一条 `[framework-reminder]` steer
+  （`loop.malformed_text_retry`）**重试一次**；畸形文本**不写回上下文**
+  （in-context 范例会诱发下一次同样输出）；
+- **重试后仍畸形 / 收尾轮命中** ⇒ `exit_reason=empty_content`（既有异常出口语义，
+  无 ✅）、`stop_reason=model_malformed_text_only`、`text=""` —— 原始畸形文本
+  **不交付**；网关照旧用 `empty_reply_text(..., stop_reason=…)` 的
+  `loop.malformed_text_only` 文案替代空白；
+- 命中文本同时**不**进 `_last_content`（预算耗尽兜底的「最后一段非空输出」同样
+  不得把畸形文本交出去）；
+- audit：`malformed_text_retry` / `malformed_text_rejected`（`context_snapshot`
+  截到 `STEER_MAX_CHARS`），日志行 `[loop] 🧪 …retrying once with a steer` /
+  `[loop] ⛔ …raw text withheld`。
+
+### ⑧ 已知限制
 
 - **信封是「进度」不是「交付」**：模型可能在收尾轮硬编一份看起来完整的结论——质量仍靠审查
 - **`tool_counts` 只统计真正执行过的调用**：被守卫拦下（`BLOCKED:`）的调用不计入，

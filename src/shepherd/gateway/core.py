@@ -4962,7 +4962,11 @@ class GatewayCore:
         # 轮次预算耗尽 / 输出预算耗尽 / 真·空）—— 症状与病因不得再对不上。
         if not (result.get("response") or "").strip():
             _empty_note = empty_reply_text(
-                _exit_reason, getattr(_outcome, "finish_reason", "") or ""
+                _exit_reason,
+                getattr(_outcome, "finish_reason", "") or "",
+                # 畸形 content 拒交付（GitHub #191）也走这条替代路径：
+                # 带 stop_reason ⇒ 文案说「畸形文本被拒」而不是「模型返回空内容」。
+                stop_reason=result.get("stop_reason") or "",
             )
             if _empty_note:
                 result["response"] = _empty_note

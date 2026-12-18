@@ -5320,9 +5320,9 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 from shepherd.core.loop import empty_reply_text
 
                 _reason = str(results[0].get("exit_reason") or "")
-                _note = empty_reply_text(_reason) or reporter.locales.t(
-                    "loop.empty_genuine"
-                )
+                _note = empty_reply_text(
+                    _reason, stop_reason=str(results[0].get("stop_reason") or "")
+                ) or reporter.locales.t("loop.empty_genuine")
                 _deliver_out(chat_id, _note, kind=KIND_RESPONSE)
             except Exception:
                 pass

@@ -537,6 +537,11 @@ loop:
   max_turns_no_text: "⏸ 轮次预算耗尽：本轮模型没来得及留下收尾文字，因此没有最终结论。"
   # 预留收尾轮的框架消息（最后一轮不给工具，强制产出文本）· close-out nudge.
   closeout_nudge: "[framework-reminder] 本轮预算即将用完。现在只做一件事：直接输出结论或当前进度，不要调用任何工具，不要开始新的工作。"
+  # 畸形 content 形状守卫（GitHub #191）：模型把推理文本 / 伪工具调用 XML 当正文
+  # 返回（tool_calls=0）⇒ 一次带 steer 的重试；仍畸形时用 malformed_text_only
+  # 替代空白（**不交付**原始畸形文本）。
+  malformed_text_retry: "[framework-reminder] 你上一条消息把推理文本或工具调用标记写成了普通正文，没有任何真正的工具调用：那些操作没有执行，这段话也不会作为最终答复交付。现在请二选一：要么通过工具调用接口调用真实工具；要么用纯文本给出结论。"
+  malformed_text_only: "⚠️ 模型这一轮返回的是推理文本或伪工具调用格式，没有真实工具调用，因此本轮的工作没有执行，这段文本也不会作为答复展示。请把消息再发一次；如果反复出现，可以换个说法或把请求说得更短更具体一些。"
   # 异常出口信封（⏸ / ⏹）· abnormal-exit envelope（**绝不含完成标识**）
   exit_max_turns_notice: "⏸ 轮次预算耗尽（已用满 {max_turns} 轮）—— 以下是进度，不是最终结论。"
   exit_interrupted_notice: "⏹ 已停止 —— 以下是进度，不是最终结论。"
