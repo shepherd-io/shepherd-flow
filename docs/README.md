@@ -11,6 +11,7 @@
 - **复盘** `postmortem/`：事故根因、修复与防复发
 - **维护** `maintenance/`：仓库级策略（提交历史规则等）
 - **Runbook** `runbooks/`：需要按步骤执行的运维动作（切换 / 回滚 / 观察期判据）
+- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.3.0.md](releases/v0.3.0.md)）
 - **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）
 
 ## 推荐阅读顺序
@@ -71,7 +72,7 @@
 - [design/takeover.md](design/takeover.md) — 接管安全：租约过期 ≠ 进程停止（前置检查 `takeover_unconfirmed` / 静默窗口 / 工作区标识 / 服务端能力边界）
 - [design/release-gate.md](design/release-gate.md) — 门禁 fail-closed 细则：判不了 = 不放行（`check_error`）、三种「判不了」的处置、可观测性与 doctor F4
 - [contracts/release-gate.md](contracts/release-gate.md) — 门禁契约：release_gate / gate_token / 触发器兜底 / 代码托管钩子契约
-- [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，65 个操作）
+- [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，115 个操作）
 - [contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql) — **历史基线（023）**：Issue 化重构前落地的核心层增量，表/列名已由运行时迁移改为 `issues` / `issue_id`；当前 schema 以 `flow/db.py::ensure_schema()` 为准
 - [contracts/release-gate-schema.sql](contracts/release-gate-schema.sql) — **历史基线（024）**：门禁层（`gate_policy` 空表时完全不生效），表/列名同上已 Issue 化
 - [api-deploy.md](api-deploy.md) — 部署只读接口：独立用户 + 只读 `flow.db` + 内网反代（权限台账 / `/ready` 排障 / 回滚）
@@ -91,7 +92,7 @@
 - [design/version-and-sprint.md](design/version-and-sprint.md) — 版本与 Sprint 实体、Issue 关联、Task 继承与上线顺序
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
 - [design/agent-hooks.md](design/agent-hooks.md) — 内核工具钩子（v1）：管理员注册表 + Profile 只选 id/matcher、`pre_tool_call` 守卫与 `post_tool_call` 审计、fail_closed/fail_open、进程组超时清理与只记摘要的审计表
-- [design/agent-branches.md](design/agent-branches.md) — 子智能体分支与可恢复运行（0.3.0 · S0 已落地）：七张新表（分支 / 运行 / 尝试 / 检查点 / 副作用 / 事件 / 合并）、`delivery_manifests` 与 `acceptance_tasks` 两表泛化（整表重建）、DDL 双写与 `ensure_schema()` 老库自愈、repository 层的 CAS 与 append-only 约束、`GET /v1/agent-branches*` 只读视图的 owner 隔离与降序 keyset 游标
+- [design/agent-branches.md](design/agent-branches.md) — 子智能体分支与可恢复运行（0.3.0 · S0–S2f 已落地）：七张新表（分支 / 运行 / 尝试 / 检查点 / 副作用 / 事件 / 合并）、`delivery_manifests` 与 `acceptance_tasks` 两表泛化（整表重建）、DDL 双写与 `ensure_schema()` 老库自愈、repository 层的 CAS 与 append-only 约束、分支/运行/恢复/路线/上下文/环境/观测/消息/handoff/验收/返工/合回/放弃/审计面与 Story 解绑归档守卫
 
 ## 文档 ↔ 代码映射
 
@@ -117,7 +118,7 @@
 | [design/version-and-sprint.md](design/version-and-sprint.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/custom-fields.md](design/custom-fields.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py` |
 | [design/agent-hooks.md](design/agent-hooks.md) | `src/shepherd/core/hooks.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/audit.py`、`src/shepherd/paths.py` |
-| [design/agent-branches.md](design/agent-branches.md) | `src/shepherd/flow/agent_branch_store.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/044_agent_branches.sql`、`src/shepherd/api/reads.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py`、`docs/contracts/api-v1.yaml` |
+| [design/agent-branches.md](design/agent-branches.md) | `src/shepherd/flow/agent_branch_store.py`、`src/shepherd/flow/agent_branch_lifecycle.py`、`src/shepherd/flow/agent_branch_workspace.py`、`src/shepherd/flow/agent_branch_env.py`、`src/shepherd/flow/agent_branch_acceptance.py`、`src/shepherd/flow/agent_branch_merge.py`、`src/shepherd/flow/agent_branch_discard.py`、`src/shepherd/flow/agent_branch_intervention.py`、`src/shepherd/flow/agent_run_lifecycle.py`、`src/shepherd/flow/agent_run_routes.py`、`src/shepherd/flow/agent_run_context.py`、`src/shepherd/flow/agent_run_handoff.py`、`src/shepherd/flow/agent_run_messages.py`、`src/shepherd/flow/agent_wake_inbox.py`、`src/shepherd/flow/story_switch.py`、`src/shepherd/flow/db.py`、`src/shepherd/api/branch_audit.py`、`src/shepherd/api/reads.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py`、`src/shepherd/migrations/044_agent_branches.sql`、`src/shepherd/migrations/045_agent_branch_env.sql`、`src/shepherd/migrations/046_agent_wake_inbox.sql`、`src/shepherd/migrations/047_agent_run_messages.sql`、`src/shepherd/migrations/048_agent_run_handoff_manifest.sql`、`src/shepherd/migrations/049_project_rebase_revalidation.sql`、`docs/contracts/api-v1.yaml` |
 | [design/access-and-membership.md](design/access-and-membership.md) | `src/shepherd/flow/authz.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/identity_lookup.py` |
 | [design/agent-enrollment.md](design/agent-enrollment.md) | `src/shepherd/agent_enrollment.py`、`src/shepherd/identity_store.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py` |
 | [design/email-invitations.md](design/email-invitations.md) | `src/shepherd/identity_invitations.py`、`src/shepherd/identity_store.py`、`src/shepherd/uid_res.py`、`src/shepherd/cli.py`、`src/shepherd/plugins/platforms/web/embed.py` |
