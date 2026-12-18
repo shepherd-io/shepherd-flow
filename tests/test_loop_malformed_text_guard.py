@@ -1,0 +1,451 @@
+"""畸形 text-only content 形状守卫（GitHub #191）。
+
+设计：``docs/design/core-loop.md`` §十一「畸形 content 形状守卫」。
+
+病象：模型把推理文本（``<thinking>…</thinking>``）或伪工具调用 XML
+（``<read_file">…</read_file>`` / ``<terminal command>…</terminal>``）放进
+``content``，同时 ``tool_calls=0`` / ``finish_reason=stop``。旧判据
+「content 非空 + 无 tool_calls ⇒ exit=completed, stop=model_stop」是形状盲的：
+网关把这段文本原样投递，而模型想做的操作一件都没执行。
+
+验收点：
+  A. 形状判据：两种真实形态都命中；code fence / 行内代码里的示例不误判；
+     正常最终文本不误判。
+  B. 出口：首次命中带 steer 重试一次（镜像 ``empty_retry_used``）；重试后仍
+     畸形 ⇒ 不交付原始畸形文本，``stop_reason=model_malformed_text_only``，
+     ``exit_reason`` 走既有 ``empty_content`` 语义；收尾轮命中不重试。
+  C. 不破坏既有 empty-content retry / closeout 行为。
+  D. 网关侧：用病因文案替代空白（不是原始畸形文本、不加 ✅）。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+from unittest.mock import AsyncMock, patch
+
+import shepherd.core.loop as loop_mod
+from shepherd.core.loop import (
+    EXIT_COMPLETED,
+    EXIT_EMPTY_CONTENT,
+    STOP_MODEL_MALFORMED_TEXT_ONLY,
+    STOP_MODEL_STOP,
+    STOP_OTHER,
+    agent_loop_outcome,
+    malformed_text_only_kind,
+    set_locale,
+)
+from shepherd.gateway.adapter_base import (
+    InboundMessage,
+    PlatformAdapter,
+    PlatformUser,
+    SendResult,
+)
+from shepherd.gateway.core import ContextAssembler, GatewayCore, SessionManager
+from shepherd.gateway.delivery import DeliveryEngine
+from shepherd.gateway.router import AgentRouter
+from shepherd.locales import LocaleManager
+from shepherd.tools.registry import ToolRegistry
+from tool_fixtures import probe_tool
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 语料：issue #191 观测到的两种真实形态
+# ══════════════════════════════════════════════════════════════════════
+
+def _malformed_occurrence_one() -> dict:
+    """形态 1：``<thinking>`` 包装 + ``<read_file">`` 伪工具调用（issue 正文）。"""
+    return {
+        "content": (
+            "<thinking>Deploy done and diff clean. Now update dev config + "
+            "drop-in, restart, verify.</thinking>\n"
+            "<read_file\">\n"
+            "<path>/srv/app/xl070-dev.json</path>\n"
+            "</read_file>"
+        ),
+        "tool_calls": [],
+        "usage": {"input_tokens": 10, "output_tokens": 20},
+        "finish_reason": "stop",
+    }
+
+
+def _malformed_occurrence_two() -> dict:
+    """形态 2：无 thinking 包装，只有 ``<terminal command>`` 伪调用（评论）。"""
+    return {
+        "content": (
+            "<terminal command>\n"
+            "set -a; . shared.env; echo done\n"
+            "</terminal>"
+        ),
+        "tool_calls": [],
+        "usage": {"input_tokens": 10, "output_tokens": 20},
+        "finish_reason": "stop",
+    }
+
+
+def _text_response(text: str) -> dict:
+    return {
+        "content": text,
+        "tool_calls": [],
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+        "finish_reason": "end_turn",
+    }
+
+
+def _empty_response() -> dict:
+    return {
+        "content": "",
+        "tool_calls": [],
+        "usage": {"input_tokens": 1, "output_tokens": 0},
+        "finish_reason": "",
+    }
+
+
+def _tool_call_response(turn: int) -> dict:
+    return {
+        "content": "",
+        "tool_calls": [
+            {"id": f"t{turn}", "name": "echo", "input": {"text": f"{turn}"}},
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 3},
+        "finish_reason": "tool_calls",
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════
+# A. 形状判据（纯函数）
+# ══════════════════════════════════════════════════════════════════════
+
+_TOOLS = ("read_file", "terminal", "echo")
+
+
+class TestShapeDetector:
+    def test_occurrence_one_thinking_wrapper_hits(self):
+        kind = malformed_text_only_kind(_malformed_occurrence_one()["content"], _TOOLS)
+        assert kind, "形态 1（<thinking> 包装 + <read_file\">）必须命中"
+        assert "reasoning_wrapper" in kind
+
+    def test_occurrence_two_pseudo_terminal_hits(self):
+        kind = malformed_text_only_kind(_malformed_occurrence_two()["content"], _TOOLS)
+        assert kind == "pseudo_tool_call:<terminal>", (
+            "形态 2（<terminal command>…</terminal>，无 thinking 包装）必须命中"
+        )
+
+    def test_well_formed_pseudo_tool_call_hits(self):
+        text = "<read_file>\n<path>/srv/app/x.json</path>\n</read_file>"
+        assert malformed_text_only_kind(text, _TOOLS) == "pseudo_tool_call:<read_file>"
+
+    def test_self_closing_pseudo_tool_call_hits(self):
+        text = 'checking now <read_file path="/srv/app/x.json"/> done'
+        assert malformed_text_only_kind(text, _TOOLS) == "pseudo_tool_call:<read_file>"
+
+    def test_generic_pseudo_tag_at_line_start_hits(self):
+        text = "<tool_call>\n{\"name\": \"read_file\"}\n</tool_call>"
+        assert malformed_text_only_kind(text, _TOOLS) == "pseudo_tool_call:<tool_call>"
+
+    def test_code_fence_examples_are_not_flagged(self):
+        """正常答复里贴出的示例标签/伪调用（在代码块里）不得误判。"""
+        text = (
+            "模型会返回形如下面的畸形输出：\n\n"
+            "```\n"
+            "<thinking>…</thinking>\n"
+            "<terminal command>\nls -la\n</terminal>\n"
+            "</read_file>\n"
+            "```\n\n"
+            "守卫命中后带 steer 重试一次。"
+        )
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_tilde_fence_examples_are_not_flagged(self):
+        text = "示例：\n~~~\n<thinking>x</thinking>\n~~~\n完毕。"
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_inline_code_mentions_are_not_flagged(self):
+        text = "守卫会拦截 `<thinking>` 与 `<terminal command>` 这类写在正文里的标签。"
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_prose_mentioning_tool_names_is_not_flagged(self):
+        text = "我用 read_file 读了配置，并用 terminal 跑了测试；结论：全部通过。"
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_normal_final_text_is_not_flagged(self):
+        for text in (
+            "✅ 已完成：配置已更新，服务已重启，验证通过。",
+            "Fixed the off-by-one in the pagination helper; all 42 tests pass.",
+            "## 结论\n- 改动 3 个文件\n- 测试全绿",
+        ):
+            assert malformed_text_only_kind(text, _TOOLS) == "", text
+
+    def test_unrelated_xml_markup_is_not_flagged(self):
+        text = '<div class="note">hello</div>\n<span>ok</span>'
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_tool_name_must_be_currently_available(self):
+        """未知标签名（不在当前可用工具 / 常见伪标签里）不命中。"""
+        text = "<deploy_to_prod>\n<env>dev</env>\n</deploy_to_prod>"
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_empty_content_is_not_flagged(self):
+        assert malformed_text_only_kind("", _TOOLS) == ""
+
+
+# ══════════════════════════════════════════════════════════════════════
+# B/C. loop 出口行为
+# ══════════════════════════════════════════════════════════════════════
+
+class _CapturingLLM:
+    """假 LLM：逐次记录入参（messages 深拷贝）与 responses。"""
+
+    def __init__(self, responses: list[dict]) -> None:
+        self._responses = responses
+        self.calls: list[dict] = []
+        self.mock = AsyncMock()
+        self.mock.chat.side_effect = self._chat
+
+    async def _chat(self, messages, tools=None, system=None):
+        self.calls.append(
+            {"messages": copy.deepcopy(messages), "tools": tools, "system": system}
+        )
+        return self._responses[len(self.calls) - 1]
+
+
+def _registry() -> ToolRegistry:
+    registry = ToolRegistry()
+
+    async def _noop(text: str = "") -> str:
+        return f"ok: {text}"
+
+    for name in _TOOLS:
+        registry.register(probe_tool(name, _noop))
+    return registry
+
+
+async def _run(config: dict, responses: list[dict]):
+    llm = _CapturingLLM(responses)
+    with patch("shepherd.core.loop.LLM") as llm_cls:
+        llm_cls.from_merged_config.return_value = llm.mock
+        outcome = await agent_loop_outcome("go", config, registry=_registry())
+    return outcome, llm
+
+
+_CFG = {"model": "test-model", "base_url": "http://localhost"}
+
+
+@pytest.fixture(autouse=True)
+def _zh_locale():
+    set_locale("zh")
+    yield
+    set_locale("en")
+
+
+@pytest.mark.asyncio
+async def test_malformed_reply_retries_once_with_steer_then_succeeds(capsys):
+    """首次命中 ⇒ 带 steer 重试一次；模型改给纯文本 ⇒ 正常收尾。"""
+    config = {**_CFG, "max_turns": 4}
+    responses = [
+        _malformed_occurrence_one(),
+        _text_response("结论：配置文件已更新并验证通过。"),
+    ]
+    outcome, llm = await _run(config, responses)
+    out = capsys.readouterr().out
+
+    assert len(llm.calls) == 2, "首次命中必须重试一次"
+    assert outcome.exit_reason == EXIT_COMPLETED
+    assert outcome.stop_reason == STOP_MODEL_STOP
+    assert outcome.text == "结论：配置文件已更新并验证通过。"
+
+    steer_text = llm.calls[1]["messages"][-1]["content"][0]["text"]
+    assert steer_text == LocaleManager("zh").t("loop.malformed_text_retry")
+    assert steer_text.startswith(loop_mod.FRAMEWORK_INJECTION_PREFIX)
+
+    # 畸形文本不得被写回上下文（in-context 范例会诱发下一次同样输出）
+    history = json.dumps(llm.calls[1]["messages"], ensure_ascii=False)
+    assert "Deploy done and diff clean" not in history
+    assert "<read_file" not in history
+
+    assert "malformed text-only reply" in out
+    assert "retrying once" in out
+
+
+@pytest.mark.asyncio
+async def test_malformed_twice_is_not_delivered_as_final_answer(capsys):
+    """重试后仍畸形 ⇒ 不交付原始畸形文本，给可区分的 stop_reason。"""
+    config = {**_CFG, "max_turns": 4}
+    responses = [_malformed_occurrence_two(), _malformed_occurrence_two()]
+    outcome, llm = await _run(config, responses)
+    out = capsys.readouterr().out
+
+    assert len(llm.calls) == 2, "只重试一次（镜像 empty_retry_used）"
+    assert outcome.exit_reason == EXIT_EMPTY_CONTENT, "走既有 empty_content 出口语义"
+    assert outcome.stop_reason == STOP_MODEL_MALFORMED_TEXT_ONLY
+    assert outcome.text == "", "原始畸形文本不得作为最终答复交付"
+    assert "<terminal" not in outcome.text
+    assert "raw text withheld" in out
+
+
+@pytest.mark.asyncio
+async def test_normal_final_text_is_not_retried():
+    """正向对照：正常最终文本不重试、逐字交付。"""
+    config = {**_CFG, "max_turns": 4}
+    outcome, llm = await _run(config, [_text_response("普通回复")])
+
+    assert len(llm.calls) == 1
+    assert outcome.exit_reason == EXIT_COMPLETED
+    assert outcome.stop_reason == STOP_MODEL_STOP
+    assert outcome.text == "普通回复"
+
+
+@pytest.mark.asyncio
+async def test_code_fence_answer_is_not_misjudged():
+    """正向对照：答复里用代码块展示标签示例 ⇒ 不是畸形输出。"""
+    config = {**_CFG, "max_turns": 4}
+    text = (
+        "问题原因：模型把伪调用写进正文。\n\n"
+        "```\n<thinking>x</thinking>\n<terminal command>ls</terminal>\n```\n\n"
+        "修复见 loop.py 的形状守卫。"
+    )
+    outcome, llm = await _run(config, [_text_response(text)])
+
+    assert len(llm.calls) == 1
+    assert outcome.exit_reason == EXIT_COMPLETED
+    assert outcome.text == text
+
+
+@pytest.mark.asyncio
+async def test_empty_content_retry_behaviour_is_unchanged():
+    """回归：空返回一次性重试 + stop_reason=other（不被畸形守卫接管）。"""
+    config = {**_CFG, "max_turns": 4}
+    outcome, llm = await _run(config, [_empty_response(), _empty_response()])
+
+    assert len(llm.calls) == 2, "空返回仍只重试一次"
+    assert outcome.exit_reason == EXIT_EMPTY_CONTENT
+    assert outcome.stop_reason == STOP_OTHER
+    assert outcome.text == ""
+    # 空返回重试不注入 steer（与畸形守卫的路径可区分）
+    assert len(llm.calls[1]["messages"]) == len(llm.calls[0]["messages"])
+
+
+@pytest.mark.asyncio
+async def test_malformed_on_closeout_turn_is_rejected_without_retry(capsys):
+    """收尾轮命中：不重试（收尾轮纪律），直接拒交付。"""
+    config = {**_CFG, "max_turns": 2}
+    responses = [_tool_call_response(1), _malformed_occurrence_one()]
+    outcome, llm = await _run(config, responses)
+    out = capsys.readouterr().out
+
+    assert len(llm.calls) == 2
+    assert llm.calls[1]["tools"] is None, "第二拍是收尾轮（省略 tools）"
+    assert outcome.exit_reason == EXIT_EMPTY_CONTENT
+    assert outcome.stop_reason == STOP_MODEL_MALFORMED_TEXT_ONLY
+    assert outcome.text == ""
+    assert "retrying once" not in out
+
+
+@pytest.mark.asyncio
+async def test_closeout_with_plain_text_still_completes():
+    """回归：收尾轮正常给文本 ⇒ 照旧 completed。"""
+    config = {**_CFG, "max_turns": 2}
+    responses = [_tool_call_response(1), _text_response("收尾结论")]
+    outcome, llm = await _run(config, responses)
+
+    assert len(llm.calls) == 2
+    assert outcome.exit_reason == EXIT_COMPLETED
+    assert outcome.text == "收尾结论"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# D. 网关侧：安全替代文案（不是原始畸形文本、无 ✅）
+# ══════════════════════════════════════════════════════════════════════
+
+class _RecordingAdapter(PlatformAdapter):
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def verify_request(self, raw):  # noqa: ANN001
+        return True
+
+    async def extract_message(self, raw):  # noqa: ANN001
+        return InboundMessage(
+            platform="probe",
+            message_id="msg_001",
+            user_id="uid_1",
+            chat_id="chat_1",
+            chat_type="dm",
+            content="hello",
+        )
+
+    async def extract_user(self, raw):  # noqa: ANN001
+        return PlatformUser(user_id="uid_1", platform="probe")
+
+    async def send_message(self, target, content, msg_type="text"):  # noqa: ANN001
+        self.sent.append(content)
+        return SendResult(success=True, message_id="msg_out")
+
+    async def send_reaction(self, message_id, emoji):  # noqa: ANN001
+        return SendResult(success=False, error="no reactions")
+
+    def platform_name(self) -> str:
+        return "probe"
+
+
+@pytest.mark.asyncio
+async def test_gateway_delivers_cause_note_instead_of_malformed_text(
+    tmp_path, monkeypatch
+):
+    """端到端：真实 loop + 桩 LLM ⇒ 畸形拒交付 ⇒ 用户收到病因文案。"""
+    adapter = _RecordingAdapter()
+    router = AgentRouter(
+        mode="shared",
+        db_path=str(tmp_path / "router.db"),
+        profile_names=["probe"],
+        default_profile="probe",
+    )
+    config = {
+        "model": {"default": "test-model"},
+        "runtime": {"length_continuation_max": 0},
+        "max_turns": 3,
+    }
+
+    async def fake_outcome(user_message, cfg, **kwargs):  # noqa: ANN001
+        # 不转发 kwargs：无组装上下文时 ctx 是 _FallbackContext（无 .messages）
+        return await agent_loop_outcome(user_message, cfg, registry=_registry())
+
+    monkeypatch.setattr(loop_mod, "agent_loop_outcome", fake_outcome)
+
+    core = GatewayCore(
+        adapter=adapter,
+        router=router,
+        delivery=DeliveryEngine(),
+        session_manager=SessionManager(),
+        context_assembler=ContextAssembler(),
+        agent_fn=None,
+        profile_config_loader=lambda pid: config,
+    )
+
+    llm = _CapturingLLM([_malformed_occurrence_two(), _malformed_occurrence_two()])
+    with patch("shepherd.core.loop.LLM") as llm_cls:
+        llm_cls.from_merged_config.return_value = llm.mock
+        results = await core.process({"event": {"message": {"message_id": "m1"}}})
+
+    res = results[0]
+    response = res["response"]
+    assert res["exit_reason"] == EXIT_EMPTY_CONTENT
+    assert res["stop_reason"] == STOP_MODEL_MALFORMED_TEXT_ONLY
+    assert response == LocaleManager("zh").t("loop.malformed_text_only")
+    assert "<terminal" not in response, "原始畸形文本不得投递"
+    assert not response.startswith("✅"), "畸形拒交付不是完成，不得打勾"
+    assert adapter.sent and adapter.sent[-1] == response, "必须真的投出去"
+
+
+def test_malformed_locale_texts_are_user_facing():
+    """用户可见文案（malformed_text_only）不带框架前缀；steer 必须带。"""
+    for lang in ("zh", "en"):
+        lm = LocaleManager(lang)
+        note = lm.t("loop.malformed_text_only")
+        steer = lm.t("loop.malformed_text_retry")
+        assert note.strip() and steer.strip()
+        assert not note.startswith(loop_mod.FRAMEWORK_INJECTION_PREFIX)
+        assert steer.startswith(loop_mod.FRAMEWORK_INJECTION_PREFIX)
+        assert note != lm.t("loop.empty_genuine"), "畸形病因不得与真·空同文案"
