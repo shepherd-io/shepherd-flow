@@ -302,6 +302,46 @@
 
 **多进程下的排他**：网关可能同时存在多个实例（多 profile）。调度器必须保证**任一时刻只有一个实例在执行调度**，否则同一任务会被重复触发。采用数据库租约：持有租约的实例运行调度循环并定期续约，未持有者不查询不执行；租约过期（持有者崩溃）后由其他实例接管。
 
+### 6.1 执行轮次与运行身份：cron ↔ `agent_runs`
+
+每次 cron 执行（**调度触发**与**手动「立即执行一次」**共用同一条执行轮次）在 `flow.db` 的 `agent_runs` 里有一个**运行身份**，在 `runtime.db` 的 `cron_run_log` 里有**一行**运行日志；两者由 `run_id` 关联，一轮一行（部分唯一索引 `idx_crl_run`）。
+
+**身份映射**（`src/shepherd/flow/agent_run_lifecycle.py` 的 cron 入口固定写，不接受调用方覆盖）：
+
+- `kind='cron'`、`trigger_kind='scheduled' | 'manual'`（`CRON_TRIGGER_KINDS`）
+- `source_job_id=<job_id>`、`owner_profile=<job.owner>`（**必须非空**；缺失时执行前失败，不落匿名 run）
+- `owner_uid = created_by_uid = 'cron:<job_id>'`（服务主体，不是人类 UID）
+- `role='executor'`、`branch_id=NULL`、`acceptance_state='not_required'`、`mode='live'`、`project_id=NULL`
+- `request_id='cron:<job_id>:<run_marker>'` 是**创建幂等键**：同一轮重复创建返回同一 run、不重复写事件
+
+cron run **不走** manual run 的 route / context manifest / 分支 / worktree / 验收解析 —— 那套是带人类 owner 的控制面入口，与不带用户身份的服务主体语义不同（见 [agent-branches.md](agent-branches.md)）。只做「创建 → claim（建 active attempt）→ 心跳 → 终态 / 取消」，事件为 `run.created` / `run.claimed` / `run.succeeded` / `run.failed`。
+
+**一轮的写入顺序**（`src/shepherd/cron/scheduler.py` 的 `_execute_round`，调度与手动共用）：
+
+1. `_claim_job` 原子占位 `running_since`（`UPDATE ... WHERE running_since IS NULL`）—— 失败即「并发实例 / 上一轮仍在跑」⇒ `skipped`，**不建 run、不写日志**
+2. 建 run（`kind=cron`、`status=queued`）→ 立即 claim（`run.claimed`，建 active attempt，租约 90s）
+3. `cron_run_log` 落**占位行**（`status='running'`，带 `run_id` / `trigger_kind` / `started_at`；`completed_at` / `duration_ms` 留空）—— 执行期间即可见
+4. 执行 `_run_declared`；期间心跳续租（`cron/agent_run_link.py` 的 `HEARTBEAT_INTERVAL_SECONDS` = 30s）
+5. 写 run / attempt 终态（**提交点**）→ 同一占位行回填终态与 `output` / `error`
+6. 更新控制态：`last_run_at` / `run_count` / `fail_count` / 重排 `next_run_at` / 清 `running_since`
+
+- **手动 run-once** 走同一轮，但 `trigger_kind='manual'` 且**不重排** `next_run_at`（`reschedule=False`）—— 人工执行不改变任务节律
+- **状态映射**：执行体 `ok` → `succeeded`；`error` / 失败 → `failed`；超时 → `failed` + `cron_timeout`；意外异常 → `failed` + `cron_execution_failed`；执行体返回 `waiting` → `failed` + `cron_waiting_unsupported`（cron run 没有等待语义）；未知状态 → `failed`。`cron_run_log.output` / `error` 保留原有文本语义
+- `_finish_job` 在**无占位行**时继续 `INSERT`（兼容旧调用）；有占位行时按 `placeholder_id` 原地更新并回填 `run_id`
+- **事务边界**：`agent_run_lifecycle` 的 cron 入口只做判定与编排、写入一律 `commit=False`；`BEGIN IMMEDIATE` 事务由 `cron/agent_run_link.py` 持有。判定失败抛 `LifecycleError` 时**提交已发生的判定写入**（如租约过期的惰性收尾），其它异常回滚，不留半条 run
+
+**失败语义（fail closed，错误码只增不改）**：
+
+- `cron_run_create_failed` —— 建 run 失败（含 `owner` 缺失、flow.db 不可用）：**不执行任务**，写 error 日志、记 `fail_count`、清 `running_since`
+- `cron_run_claim_failed` —— claim 失败：**不执行任务**，取消刚建的 queued run（`status='cancelled'`，不留无人处理的半条 run），写 error 日志并释放占位
+- `cron_run_log_failed` —— 日志占位 / 更新写入失败（setup 阶段）：不执行任务，取消刚建的 run
+- `cron_run_finish_failed` —— run 终态写入失败：**不更新日志占位、不清 `running_since`**，不触发成功交付；留给后续对账
+- `cron_lease_lost` —— 心跳判定 `stale_attempt`：取消本地执行（**有界等待** + 杀子进程整组，不留孤儿进程），写 error 日志，**不再写 run 终态**（惰性过期已把 attempt 标 `stale`、run 标 `interrupted`），不伪造成功
+- `cron_interrupted` / `cron_zombie_reclaimed` —— 预留给僵尸占位对账（本阶段不做自动重放）
+- 心跳的**瞬时 DB 错误**只记日志、下一周期重试，不终止执行
+
+**子进程清理**：脚本执行体以独立进程组启动（`start_new_session=True`），超时或租约丢失时对整组 `SIGKILL`（`scheduler._kill_process_tree`）—— 只杀 shell 会留下它起的后台子进程。
+
 ---
 
 ## 七、任务生命周期
@@ -527,6 +567,7 @@
 ## 十三、代码位置
 
 - `src/shepherd/cron/scheduler.py` — 周期任务调度（cron 解析、生命周期、检查间隔、租约）
+- `src/shepherd/cron/agent_run_link.py` — cron 执行 ↔ `agent_runs` 的桥（flow.db 连接 / `BEGIN IMMEDIATE` 事务 / 稳定错误码；字段映射与状态机在 `flow/agent_run_lifecycle.py`）
 - `src/shepherd/cron/delegate.py` — 父子同步委派（轮询、超时）
 - `src/shepherd/cron/executor.py` — 执行体分级与归属环境加载；**不再自造执行现场**（改为调 `flow/avatar_wake.py` 的 `wake`，跑完 `deliver`）
 - `src/shepherd/cron/story_carrier.py` — Story 载体（`singleton` / `per_run` / `window` 绑定模式 + 轮次记录 + `trigger_kind`）
@@ -546,6 +587,9 @@
 ```bash
 # 调度与委派
 python3 -m pytest tests/ -k "cron or delegate" -q
+
+# cron 执行 ↔ agent_runs 生命周期
+python3 -m pytest tests/test_cron_agent_run_lifecycle.py -q
 
 # 全量
 python3 -m pytest tests/ -q
