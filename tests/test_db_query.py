@@ -40,6 +40,10 @@ def _isolate_data_dir(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     data_dir.mkdir(exist_ok=True)
     monkeypatch.setenv("SHEPHERD_DATA_DIR", str(data_dir))
+    # registry 在 SHEPHERD_HOME 根下（与 registry.py 默认路径一致）→ 一并隔离
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("SHEPHERD_HOME", str(home_dir))
 
     conn = sqlite3.connect(data_dir / "flow.db")
     conn.executescript(
@@ -102,9 +106,40 @@ async def test_with_update_rejected():
     assert "写操作请走对应业务工具" in result
 
 
-async def test_pragma_rejected():
+async def test_pragma_table_info_allowed():
+    """只读 PRAGMA 放行（契约变更：旧版一律当写操作拒绝）· Read-only PRAGMA allowed."""
     result = await db_query(db="flow", sql="PRAGMA table_info(users)")
-    assert "写操作请走对应业务工具" in result
+    assert "写操作" not in result
+    assert "SQL error" not in result
+    assert "score" in result
+    assert "TEXT" in result
+
+
+async def test_pragma_readonly_discovery_variants_allowed():
+    """index_list / foreign_key_list / table_list 等只读 PRAGMA 放行."""
+    for sql in (
+        "PRAGMA index_list(users)",
+        "PRAGMA foreign_key_list(users)",
+        "PRAGMA table_list",
+        "PRAGMA main.table_info(users)",
+    ):
+        result = await db_query(db="flow", sql=sql)
+        assert "写操作" not in result, sql
+        assert "SQL error" not in result, sql
+
+
+async def test_write_pragma_rejected():
+    """写 / 危险 / 未知 PRAGMA 继续拒绝 · Write/dangerous PRAGMA still rejected."""
+    for sql in (
+        "PRAGMA journal_mode=WAL",
+        "PRAGMA user_version = 1",
+        "PRAGMA writable_schema = ON",
+        "PRAGMA table_info(users) = 1",
+        "PRAGMA unknown_pragma(users)",
+    ):
+        result = await db_query(db="flow", sql=sql)
+        assert "写操作请走对应业务工具" in result, sql
+        assert "Write operations" in result, sql
 
 
 # ── 白名单 · Whitelist ──────────────────────────────────────────────
@@ -120,6 +155,42 @@ async def test_db_not_found():
     result = await db_query(db="registry", sql="SELECT * FROM x")
     assert "数据库不存在" in result
     assert "Database not found" in result
+
+
+# ── registry 路径语义 · registry path resolution ────────────────────
+
+
+async def test_registry_resolves_to_shepherd_home_not_data_dir():
+    """db=registry 打开 $SHEPHERD_HOME/registry.db，而不是 data/registry.db 诱饵."""
+    from pathlib import Path
+
+    home = Path(os.environ["SHEPHERD_HOME"])
+    decoy = Path(os.environ["SHEPHERD_DATA_DIR"]) / "registry.db"
+    for path, marker in ((home / "registry.db", "real-registry"), (decoy, "decoy-registry")):
+        conn = sqlite3.connect(str(path))
+        conn.executescript(
+            "CREATE TABLE profile_registry (id TEXT);"
+            f"INSERT INTO profile_registry VALUES ('{marker}');"
+        )
+        conn.commit()
+        conn.close()
+
+    result = await db_query(db="registry", sql="SELECT id FROM profile_registry")
+    assert "real-registry" in result
+    assert "decoy-registry" not in result
+
+
+async def test_registry_missing_reports_shepherd_home_path():
+    """registry 不存在时，报错路径是 $SHEPHERD_HOME/registry.db（不因 data/ 诱饵误判）."""
+    from pathlib import Path
+
+    decoy = Path(os.environ["SHEPHERD_DATA_DIR"]) / "registry.db"
+    decoy.write_bytes(b"")  # 生产实例存在同名 0 字节诱饵 · stale 0-byte decoy
+
+    result = await db_query(db="registry", sql="SELECT 1")
+    assert "数据库不存在" in result
+    expected = Path(os.environ["SHEPHERD_HOME"]) / "registry.db"
+    assert str(expected) in result
 
 
 # ── 安全 · Safety ───────────────────────────────────────────────────
@@ -253,6 +324,63 @@ def test_format_table_truncated_flag():
 def test_format_table_no_columns():
     out = format_table([], [], truncated=False)
     assert "无结果" in out
+
+
+# ── DDL 可读性与输出边界 · DDL readability + output bounds ──────────
+
+
+async def test_ddl_not_silently_clipped():
+    """SELECT sql FROM sqlite_master 完整可读（不因 80 字符无提示截断）."""
+    conn = sqlite3.connect(os.path.join(os.environ["SHEPHERD_DATA_DIR"], "flow.db"))
+    conn.execute(
+        "CREATE TABLE wide_table ("
+        + ", ".join(f"column_{i:02d} TEXT" for i in range(12))
+        + ", tail_marker TEXT)"
+    )
+    conn.commit()
+    conn.close()
+
+    result = await db_query(
+        db="flow",
+        sql="SELECT sql FROM sqlite_master WHERE type='table' AND name='wide_table'",
+    )
+    assert len(result) < 8000
+    assert "column_11 TEXT" in result
+    assert "tail_marker" in result
+    assert "…(+" not in result
+
+
+async def test_max_col_width_clips_with_visible_marker():
+    conn = sqlite3.connect(os.path.join(os.environ["SHEPHERD_DATA_DIR"], "flow.db"))
+    conn.execute(
+        "CREATE TABLE wide_table ("
+        + ", ".join(f"column_{i:02d} TEXT" for i in range(12))
+        + ", tail_marker TEXT)"
+    )
+    conn.commit()
+    conn.close()
+
+    result = await db_query(
+        db="flow",
+        sql="SELECT sql FROM sqlite_master WHERE type='table' AND name='wide_table'",
+        max_col_width=40,
+    )
+    assert "…(+" in result
+    assert "chars)" in result
+    assert "tail_marker" not in result  # 截断可见，不再是静默削尾
+
+
+def test_format_table_max_col_width_marker_reports_omitted_count():
+    out = format_table(["v"], [("x" * 50,)], truncated=False, max_col_width=20)
+    assert "…(+30 chars)" in out
+
+
+def test_total_output_cap_stays_bounded_with_marker():
+    out = format_table(["v"], [("x" * 20000,)], truncated=False)
+    assert len(out) < 8000 + 200
+    assert "输出截断" in out
+    assert "output truncated" in out
+    assert "chars omitted" in out
 
 
 # ── terminal 软提示 · Soft prompts (non-blocking) ──────────────────
