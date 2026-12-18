@@ -42,6 +42,11 @@ from shepherd.gateway.markdown_compat import MarkdownCompat
 from shepherd.gateway import chat_policy
 from shepherd.gateway import group_topic
 from shepherd.gateway import outbound_identity
+from shepherd.gateway.turn_journal import (
+    TURN_JOURNAL_DDL,
+    TurnJournal,
+    format_interrupted_notice,
+)
 from shepherd import flute_closure
 from shepherd import flute_target
 from shepherd.gateway.status import (
@@ -1519,6 +1524,9 @@ class SessionManager:
             # 位置也在「首次处理消息之前」：本方法由 create_gateway() 调用，早于
             # run_feishu 模块导入期的 _dedup_load_from_db()。
             for _ddl in _SEEN_MESSAGE_IDS_DDL:
+                conn.execute(_ddl)
+            # 034：在途回合台账（GitHub #172）—— SIGTERM 中断回合的持久化记录
+            for _ddl in TURN_JOURNAL_DDL:
                 conn.execute(_ddl)
             # 027：会话作用域列（chat_id）—— 老库补列 + 三维复合索引
             self._ensure_session_scope_columns(conn)
@@ -3266,6 +3274,7 @@ class GatewayCore:
         review_agent: Any = None,
         imprint_dispatcher: Any = None,
         skill_candidates: Any = None,
+        turn_journal: Any = None,
     ):
         self.adapter = adapter
         self.router = router
@@ -3281,6 +3290,16 @@ class GatewayCore:
         self._imprint_dispatcher = imprint_dispatcher
         # ➕ 出口 B：技能候选队列（缺省 None ⇒ 不产出候选）
         self._skill_candidates = skill_candidates
+        # 在途回合台账（GitHub #172）：SIGTERM 中断回合的持久化记录。
+        # 直接构造 GatewayCore 时按 session_manager 的库惰性建一个（不跑启动对账），
+        # 生产路径由 create_gateway() 传已对账的实例。
+        if turn_journal is None and getattr(session_manager, "db_path", None):
+            try:
+                turn_journal = TurnJournal(session_manager.db_path)
+            except Exception as exc:  # noqa: BLE001 - 台账缺省降级，不挡管线
+                logger.warning("GatewayCore: turn journal init failed: %s", exc)
+                turn_journal = None
+        self.turn_journal = turn_journal
 
         # Lazy import to avoid circular dependency at module level
         self._agent_fn = agent_fn
@@ -3288,6 +3307,22 @@ class GatewayCore:
 
         # 防幻觉: 本次消息的 FlowManifest 列表 · Hallucination guard manifests
         self._flow_manifests: list[Any] = []
+
+    def flush_inflight_turns(self, reason: str = "sigterm") -> int:
+        """关停收尾：把本进程在途回合同步落成 interrupted（GitHub #172）。
+
+        由信号处理路径调用（``run_feishu._shutdown_handler``），必须在强制退出
+        计时器之前完成。有界（仅本进程活跃回合的 UPDATE）且失败不抛 —— 退出
+        路径不得因台账失败被卡住。
+        """
+        journal = getattr(self, "turn_journal", None)
+        if journal is None:
+            return 0
+        try:
+            return int(journal.flush_interrupted(reason=reason) or 0)
+        except Exception as exc:  # noqa: BLE001 - 关停路径永不抛
+            logger.warning("GatewayCore: flush_inflight_turns failed: %s", exc)
+            return 0
 
     def _adapter_owns_channel(self, msg: InboundMessage) -> bool:
         """入站通道是否属于本网关的默认适配器 · Does this channel belong to us?
@@ -4170,6 +4205,13 @@ class GatewayCore:
                     )
                 except Exception:
                     pass
+                # 在途回合台账（GitHub #172）：异常退出 ⇒ 标 interrupted（不伪装完成）
+                _journal = getattr(self, "turn_journal", None)
+                if _journal is not None:
+                    try:
+                        _journal.interrupt_session(current_session_id, reason="error")
+                    except Exception:
+                        pass
             raise
 
         # ── 容量：封存后按**用户**口径检查（一个入站只跑一次，不按 profile 重复）──
@@ -4525,6 +4567,23 @@ class GatewayCore:
             "last_tool_error": "",
         }
 
+        # ── 在途回合台账（GitHub #172）─────────────────────────────────────
+        # 回合开始即落一行 in_flight（用户消息先入台账，不提前写 messages ——
+        # 正常回合的「收尾落库」时序逐字不变）。关闭时 flush_interrupted 把它
+        # 标成 interrupted 并保留已发生的工具轨迹 / 部分输出。
+        _journal = getattr(self, "turn_journal", None)
+        _turn_id = ""
+        if _journal is not None:
+            try:
+                _turn_id = _journal.begin_turn(
+                    session_id=session_id, profile_id=profile_id,
+                    user_content=msg.content or "(empty)", origin=msg.platform,
+                    **_sender_fields(msg, user),
+                )
+            except Exception as exc:  # noqa: BLE001 - 台账失败绝不挡消息
+                logger.warning("GatewayCore: turn journal begin failed: %s", exc)
+                _turn_id = ""
+
         # Build context — load session history from DB
         session_history = self.session_manager.load_messages(session_id)
         # 共享会话（项目域群话题）：一句混着多人的对话 ⇒ 逐条补发言人前缀，
@@ -4555,6 +4614,34 @@ class GatewayCore:
             tool_defs=None,  # loaded by agent_fn from config
             model_name=model_name,
         )
+
+        # ── 重启后的中断回合提示（GitHub #172）───────────────────────────────
+        # 上一回合被 SIGTERM / 崩溃打断 ⇒ 把台账摘要注入 system prompt（模型
+        # 才看得到「上次干到哪、哪些副作用可能已发生」），新回合正常完成后标记
+        # 已注入（只提示一次）。摘要只给模型看，不进用户消息历史。
+        _interrupted_turn_id = ""
+        if _journal is not None:
+            try:
+                _interrupted_row = _journal.latest_unsurfaced_interrupted(session_id)
+                if _interrupted_row is not None:
+                    _notice = format_interrupted_notice(_interrupted_row)
+                    if _notice:
+                        if hasattr(ctx, "system_parts"):
+                            ctx.system_parts.append(_notice)
+                        else:
+                            ctx.system_prompt = (
+                                f"{getattr(ctx, 'system_prompt', '')}\n\n{_notice}"
+                            ).strip()
+                        _interrupted_turn_id = str(_interrupted_row.get("turn_id") or "")
+            except Exception as exc:  # noqa: BLE001 - 提示层失败不挡消息
+                logger.warning("GatewayCore: interrupted-turn notice failed: %s", exc)
+
+        # 台账记录器交给 loop（工具轨迹 / 部分输出增量落盘）
+        if _journal is not None and _turn_id:
+            try:
+                ctx.turn_recorder = _journal.recorder(_turn_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("GatewayCore: turn recorder attach failed: %s", exc)
 
         # Check for Markdown table violations
         warning = self.markdown_compat.check_table(msg.content)
@@ -5032,6 +5119,20 @@ class GatewayCore:
                     for fr in failed:
                         result["warnings"].append(f"Delivery failed: {fr.error}")
 
+        # ── 回合正常收尾：台账标 completed（GitHub #172）────────────────────
+        # 放在本函数唯一出口：所有响应整形（空回复解释 / 异常信封 / 完成前缀）
+        # 之后，台账里落的是真正交付给用户的文本；正常 turn 的 messages 落库
+        # 时序（_finalize_profile_session）完全未变。
+        if _journal is not None and _turn_id:
+            try:
+                _journal.complete_turn(
+                    _turn_id, assistant_content=result.get("response") or ""
+                )
+                if _interrupted_turn_id:
+                    _journal.mark_surfaced(_interrupted_turn_id)
+            except Exception as exc:  # noqa: BLE001 - 台账失败不挡返回
+                logger.debug("GatewayCore: turn journal complete failed: %s", exc)
+
         return result
 
     async def _run_agent(
@@ -5303,6 +5404,9 @@ def create_gateway(
     # 崩溃 / OOM 留下的残留若不释放 → 额度被**永久占满** → 分身系统**静默停摆**。
     # Quota-leak self-check: reclaim orphan incarnations at startup.
     _reclaim_avatar_orphans(session_manager)
+    # 在途回合台账（GitHub #172）：启动时把残留 in_flight 行对账成 interrupted
+    # （上一进程被硬杀 / 来不及 flush 的回合）—— 下一回合据此提示「可能有半成品」。
+    turn_journal = TurnJournal(_runtime_db, reconcile=True)
     markdown_compat = MarkdownCompat()
     assembler = ContextAssembler(
         context_builder=context_builder,
@@ -5325,4 +5429,5 @@ def create_gateway(
         review_agent=review_agent,
         imprint_dispatcher=imprint_dispatcher,
         skill_candidates=skill_candidates,
+        turn_journal=turn_journal,
     )

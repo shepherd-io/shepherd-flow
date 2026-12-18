@@ -2232,6 +2232,11 @@ async def _agent_loop_outcome_impl(
     )
     _reporter = reporter or get_reporter()
 
+    # ── 在途回合台账记录器（GitHub #172）──────────────────────────────
+    # 由网关在 ctx 上挂 ``turn_recorder``（TurnRecorder）：模型轮次 / 部分输出 /
+    # 工具轨迹增量落 runtime.db。缺省 None（直接调用 loop 的既有路径逐字不变）。
+    _turn_recorder = getattr(ctx, "turn_recorder", None) if ctx is not None else None
+
     # ── P1 context integrity check (model-visible means logged) ──
     # 每次 llm.chat() 前捕获模型将看到的上下文并与日志对比（非阻断）
     # Non-blocking: any failure only prints a warning, never affects the loop.
@@ -2537,6 +2542,13 @@ async def _agent_loop_outcome_impl(
         )
         if content and not _malformed_kind:
             _last_content = content
+
+        # 台账：模型轮次 + 最近一段非空输出（SIGTERM 后的「部分回复」留档）
+        if _turn_recorder is not None:
+            try:
+                _turn_recorder.note_model_turn(turn=_turn + 1, partial_text=content or "")
+            except Exception:  # noqa: BLE001 - 台账是旁路，绝不影响 run
+                pass
 
         # 逐轮日志：turn / content 长度 / tool_calls 数量 / 工具名 / finish /
         # 思考长度 / token 计数 / 延迟。既有字段顺序与取值**逐字不变**，
@@ -2910,6 +2922,16 @@ async def _agent_loop_outcome_impl(
                                 force=tc_name in APPROVAL_TOOLS,
                                 call_id=tc["id"],
                             )
+                            # 台账：已执行工具轨迹（只记名字/成败/耗时 —— 不落参数与结果全文）
+                            if _turn_recorder is not None:
+                                try:
+                                    _turn_recorder.note_tool(
+                                        tc_name,
+                                        ok=not _outcome.failed,
+                                        elapsed_ms=_outcome.elapsed_ms,
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
                         tool_output = _outcome.text
                         # ── 工具失败计数（#135）：只在**模型顺序提交**处累加 ──────
                         # 并行组（#159）完成顺序不定，但提交严格按模型顺序 ⇒
@@ -3013,6 +3035,12 @@ async def _agent_loop_outcome_impl(
                         _final_content, _tool_result_max_chars
                     )
                 tool_result_blocks[-1]["content"] = _final_content
+                # 台账：中途注入的用户补充（SIGTERM 时一起留档，避免「补充静默丢失」）
+                if _turn_recorder is not None:
+                    try:
+                        _turn_recorder.note_steer(_steer_now)
+                    except Exception:  # noqa: BLE001
+                        pass
                 # channel note 懒注入：与标记**同一轮**生效（下一次 llm.chat()
                 # 就能看到「只信这对标记」的教学），没 steer 的会话提示不动。
                 if not _steer_note_applied:
