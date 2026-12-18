@@ -232,6 +232,44 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    `python3 scripts/gen-config-table.py --check`、
    `python3 -m shepherd.api --check`（期望 `version: 0.2.2`）与 `shepherd doctor`。
 
+### 2.5 升级到 0.3.0
+
+0.3.0 **带数据库迁移 044–049**（schema 基线 0.2.3 = 043 → 0.3.0 = 049）：044 新增
+`agent_branches` / `agent_runs` / `agent_attempts` / `agent_checkpoints` /
+`agent_effects` / `agent_events` / `agent_branch_merges` 并重建泛化
+`delivery_manifests` / `acceptance_tasks`；045 给 `agent_branches` 补
+`env_state` / `env_fingerprint_json` / `env_verified_at_ms`；046 新增
+`agent_wake_inbox`；047 新增 `agent_run_messages`；048 给 `delivery_manifests` 补
+`manifest_json`；049 给 `projects` 补 `rebase_revalidation`（默认 `required`）。
+
+1. **备份并跑迁移（0.2.3 → 0.3.0）。** 先备份 `flow.db`，再在**写侧**进程执行：
+
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+
+   044–049 均为增量迁移、可重放（已在空库 001 → 049 与 043 → 049 两路上验证：
+   applied `[44,45,46,47,48,49]`，重跑 applied `[]`）。运行时 `ensure_schema()`
+   带同一份 DDL，可写进程启动时也会自愈旧库。**没有回滚迁移。**
+2. **只承诺 0.2.3 → 0.3.0 路径。** 更早的历史库不在本版升级承诺内，先升到 0.2.3 再升 0.3.0。
+3. **重启服务。** 重启 API、MCP server 与网关进程，新版本号在 `--check` / `/ready`
+   里应显示 `0.3.0`。
+4. **环境配方目录（可选）。** 分支 env recipe 由服务端 JSON 声明，路径取值
+   `SHEPHERD_ENV_RECIPES_PATH` > `$SHEPHERD_HOME/env-recipes.json`；API 只接受不透明的
+   `env_recipe_ref`，步骤为 argv 数组（不接受 shell 命令行）。无 recipe 的分支按
+   `baseline` 指纹放行；有 recipe 的分支 claim / resume 前需 `env:verify`。
+5. **post-rebase 复核默认 `required`。** 项目级 `projects.rebase_revalidation` 默认
+   `required`（fail closed）：目标分支移动后必须提供复核证据，否则合回返回
+   `409 revalidation_required` 并把分支打回 `changes_requested`；确需跳过时显式设 `off`。
+6. **开关语义。** agent 分支 / agent run 是可选能力，既有 Story / Task 流程行为不变；
+   非工程 run 的 `branch_id` 为 `null`、`acceptance_state` 为 `not_required`。
+   S3 Cron 不在 0.3.0（留待 0.3.1）。
+7. **验收（定向）。** 升级后跑一次：
+   `bash scripts/check-docs.sh .`、
+   `python3 scripts/gen-config-table.py --check`、
+   `python3 -m shepherd.api --check`（期望 `version: 0.3.0`）与 `shepherd doctor`。
+
 ---
 
 ## 3. 用户、组与权限（照抄）
@@ -506,7 +544,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"0.2.2"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.3.0"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo

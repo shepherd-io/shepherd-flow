@@ -23,7 +23,7 @@ from shepherd.mcp.kernel import KernelClient, ToolError
 from shepherd.mcp.tools import call_tool, tool_specs
 
 SERVER_NAME = "shepherd-kernel-mcp"
-SERVER_VERSION = "0.2.3"
+SERVER_VERSION = "0.3.0"
 DEFAULT_PROTOCOL = "2025-06-18"
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 

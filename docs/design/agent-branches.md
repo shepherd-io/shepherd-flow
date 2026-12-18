@@ -4,7 +4,7 @@
 
 智能体的子运行（subagent）与可恢复的长跑需要一套独立于「Task → run」短生命周期的持久层：以**分支**（branch）为隔离单位记录基线 / 头部提交与验收状态，以**运行**（run）为执行单位记录尝试（attempt）、检查点（checkpoint）、副作用（effect）与事件流（event），并把交付物写进已有的交付 / 验收表（泛化而非另起一套）。
 
-本文描述 **0.3.0** 已落地的切片：S0（增量 schema、repository 层与只读 HTTP 视图）、**S1a（agent run 生命周期：创建 / 认领 / 租约心跳 / 收尾 / 取消）**与 **S1b（恢复语义：checkpoint / effect / reconcile / pause / resume）**。验收 / 合回 / 丢弃写路径与 spawn 编排属后续切片。
+本文描述 **0.3.0** 已落地的控制面 S0–S2f：S0（增量 schema、repository 层与只读 HTTP 视图）、S1a（agent run 生命周期：创建 / 认领 / 租约心跳 / 收尾 / 取消）、S1b（恢复语义：checkpoint / effect / reconcile / pause / resume）、S2a（route 选型）、S2b1–S2b3（context manifest、worktree + file_scope、env recipe / 指纹）、S2c1–S2c2（观测与唤醒收件箱、指令消息与分支干预）、S2d1–S2d2（handoff manifest、验收 / 复核 / 返工）、S2e1–S2e2（rebase 合回、放弃与审计还原）、S2f（Story 解绑 / 归档切换守卫）以及 F1（env 基线推进 / rework 自动 re-baseline）。**S3 Cron 不在 0.3.0**（留待 0.3.1）。
 
 ---
 
