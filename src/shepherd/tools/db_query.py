@@ -3,15 +3,18 @@
 设计文档 · Design: 工具纪律 (Tool Discipline) (§2.2)
 
 替代终端裸 sqlite3 的只读查询工具：
-  - 库名白名单（flow/memory/runtime/audit/registry → ~/.shepherd/data/<db>.db）
-  - SQL 只读强制：必须以 SELECT/WITH 开头，UPDATE/DELETE/INSERT/DROP/ALTER 等拒绝
-  - 安全：拒绝多语句（分号检查）、超时 5s、行数上限 100、列宽/总输出截断
+  - 库名白名单（flow/memory/runtime/audit → ~/.shepherd/data/<db>.db；
+    registry → $SHEPHERD_HOME/registry.db，与 registry.py 默认路径一致）
+  - SQL 只读强制：必须以 SELECT/WITH 开头，UPDATE/DELETE/INSERT/DROP/ALTER 等拒绝；
+    只读 PRAGMA（table_info / index_list / foreign_key_list 等）放行，写/危险 PRAGMA 拒绝
+  - 安全：拒绝多语句（分号检查）、超时 5s、行数上限 100、总输出上限 8000 字符；
+    单元格默认不截断，可用 max_col_width 按需限制（截断带可见省略标记）
   - 审计：不自写 tool_audit —— 每次查询经框架统一审计（ToolRegistry →
     AuditLogger.log_tool_call 写入 audit.db，含 params/duration/result_preview）。
     Auditing is handled by the framework registry (single unified tool_audit row).
   - 输出：表格格式（对齐 sqlite3 -header -column）
 
-白名单库路径可用 SHEPHERD_DATA_DIR 环境变量覆盖（测试隔离用）。
+白名单库路径可用 SHEPHERD_DATA_DIR（data 库）与 SHEPHERD_HOME（registry）环境变量覆盖（测试隔离用）。
 """
 
 from __future__ import annotations
@@ -26,19 +29,48 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
+from ..paths import get_shepherd_home
+
 # ── 常量 · Constants ────────────────────────────────────────────────
 DB_WHITELIST = {"flow", "memory", "runtime", "audit", "registry"}
 _MAX_ROWS = 100
 _TIMEOUT_SECONDS = 5.0
-_MAX_COL_WIDTH = 80
+#: 单元格默认不截断（DDL 等长字段可读）；总输出上限依然兜底。
+#: None = no per-cell clipping by default (long DDL stays readable);
+#: the total output cap still bounds the response.
+_MAX_COL_WIDTH: Optional[int] = None
 _MAX_OUTPUT_CHARS = 8000
+
+# 只读 PRAGMA 白名单 · Read-only PRAGMA allowlist（schema discovery）
+_READ_ONLY_PRAGMAS = frozenset({
+    "table_info",
+    "table_xinfo",
+    "table_list",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "database_list",
+    "collation_list",
+    "compile_options",
+})
+
+# PRAGMA 语句形态：PRAGMA [schema.]name [(arg)] —— 带 `=` 的赋值形态一律不匹配（写）。
+_PRAGMA_STMT_RE = re.compile(
+    r"^\s*PRAGMA\s+(?:(?P<schema>[A-Za-z_][\w]*)\s*\.\s*)?"
+    r"(?P<name>[A-Za-z_][\w]*)\s*"
+    r"(?:\(\s*(?P<arg>[^()]*)\s*\))?\s*$",
+    re.IGNORECASE,
+)
 
 # 写操作关键字 · Write-operation keywords（任何位置出现即拒绝）
 _WRITE_KEYWORDS = (
-    "UPDATE", "DELETE", "INSERT", "DROP", "ALTER", "PRAGMA",
+    "UPDATE", "DELETE", "INSERT", "DROP", "ALTER",
     "ATTACH", "DETACH", "VACUUM", "REINDEX", "CREATE", "REPLACE",
     "TRUNCATE", "GRANT", "REVOKE", "BEGIN", "COMMIT", "ROLLBACK",
 )
+
+_WRITE_OP_MESSAGE = "❌ 写操作请走对应业务工具 · Write operations must use business tools"
 
 # 常驻线程池（超时不泄漏线程）· Resident pool (timeout doesn't leak threads)
 _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="db_query")
@@ -52,6 +84,13 @@ def _data_dir() -> Path:
 
 
 def _db_path(db: str) -> Path:
+    """白名单库文件路径 · Path of a whitelisted DB file.
+
+    ``registry`` 不在 data/ 下 —— 与 registry.py 默认 ``~/.shepherd/registry.db``
+    （可被 ``SHEPHERD_HOME`` 覆盖）同一位置；其余库在数据目录下。
+    """
+    if db == "registry":
+        return Path(get_shepherd_home()) / "registry.db"
     return _data_dir() / f"{db}.db"
 
 
@@ -60,8 +99,25 @@ def _strip_string_literals(sql: str) -> str:
     return re.sub(r"'([^']|'')*'|\"([^\"]|\"\")*\"", "", sql)
 
 
+def _validate_pragma(stripped: str) -> Optional[str]:
+    """校验 PRAGMA 语句 · Validate a PRAGMA statement.
+
+    只允许白名单内的只读 PRAGMA（schema discovery）；赋值形态（``=``）与
+    白名单外的 PRAGMA 一律按写操作拒绝。
+    """
+    match = _PRAGMA_STMT_RE.match(stripped)
+    if not match:
+        return _WRITE_OP_MESSAGE
+    if match.group("name").lower() not in _READ_ONLY_PRAGMAS:
+        return _WRITE_OP_MESSAGE
+    return None
+
+
 def validate_sql(sql: str) -> Optional[str]:
     """校验 SQL 只读合法性 · Validate SQL is a single read-only statement.
+
+    允许：SELECT/WITH 只读查询，以及白名单内的只读 PRAGMA（如 ``PRAGMA table_info(t)``）。
+    拒绝：写 SQL、写/危险 PRAGMA、多语句、其他语句类型。
 
     Returns: 错误消息，合法返回 None.
     """
@@ -74,16 +130,21 @@ def validate_sql(sql: str) -> Optional[str]:
     if ";" in without_strings:
         return "❌ 仅支持单条语句 · Multiple statements not allowed"
 
-    # 写关键字 → 拒绝 · Any write keyword anywhere → reject (checked first so
-    # UPDATE/DELETE/INSERT/PRAGMA return the write-op message, not generic)
+    first_word = re.match(r"[A-Za-z]+", stripped.lstrip())
+    first = first_word.group(0).upper() if first_word else ""
+
+    # 只读 PRAGMA 单列分支 · Read-only PRAGMA branch (write PRAGMAs rejected)
+    if first == "PRAGMA":
+        return _validate_pragma(stripped)
+
+    # 写关键字 → 拒绝 · Any write keyword anywhere → reject
     upper = without_strings.upper()
     for kw in _WRITE_KEYWORDS:
         if re.search(rf"\b{kw}\b", upper):
-            return "❌ 写操作请走对应业务工具 · Write operations must use business tools"
+            return _WRITE_OP_MESSAGE
 
     # 首词必须是 SELECT/WITH · First keyword must be SELECT or WITH
-    first_word = re.match(r"[A-Za-z]+", stripped.lstrip())
-    if not first_word or first_word.group(0).upper() not in ("SELECT", "WITH"):
+    if first not in ("SELECT", "WITH"):
         return "❌ 仅支持只读查询（SELECT/WITH）· Read-only SELECT/WITH only"
 
     return None
@@ -120,23 +181,37 @@ async def _run_query(db_file: Path, sql: str) -> tuple[list[str], list[tuple], b
 # ── 表格输出 · Table formatting (sqlite3 -header -column style) ────
 
 
-def _truncate(value: str, width: int) -> str:
-    if len(value) <= width:
+def _truncate(value: str, width: Optional[int]) -> str:
+    """按单元格宽度截断；截断处带可见省略标记 · Clip a cell with a visible marker."""
+    if width is None or len(value) <= width:
         return value
-    return value[: width - 1] + "…"
+    omitted = len(value) - width
+    marker = f"…(+{omitted} chars)"
+    if width <= len(marker):
+        return value[: max(0, width - 1)] + "…"
+    return value[: width - len(marker)] + marker
 
 
-def format_table(columns: list[str], rows: list[tuple], truncated: bool) -> str:
+def format_table(
+    columns: list[str],
+    rows: list[tuple],
+    truncated: bool,
+    max_col_width: Optional[int] = _MAX_COL_WIDTH,
+) -> str:
     """格式化表格 · Format query result as a table.
 
     对齐 sqlite3 -header -column：header + 数据左对齐，列间两个空格。
+    ``max_col_width`` 为 None 时不做单元格截断（DDL 等长字段完整可读，
+    仍受 ``_MAX_OUTPUT_CHARS`` 总输出上限约束）；给定宽度时截断带可见
+    ``…(+N chars)`` 标记。
     """
     if not columns:
         return "(无结果 · no result)"
 
-    headers = [_truncate(c, _MAX_COL_WIDTH) for c in columns]
+    clip = max_col_width if (max_col_width is None or max_col_width > 0) else None
+    headers = [_truncate(c, clip) for c in columns]
     str_rows = [
-        [_truncate(str(v), _MAX_COL_WIDTH) for v in row]
+        [_truncate(str(v), clip) for v in row]
         for row in rows
     ]
 
@@ -146,7 +221,7 @@ def format_table(columns: list[str], rows: list[tuple], truncated: bool) -> str:
         for r in str_rows:
             if i < len(r):
                 col_max = max(col_max, len(r[i]))
-        widths.append(min(col_max, _MAX_COL_WIDTH))
+        widths.append(col_max if clip is None else min(col_max, clip))
 
     lines: list[str] = []
     lines.append("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)))
@@ -163,14 +238,20 @@ def format_table(columns: list[str], rows: list[tuple], truncated: bool) -> str:
 
     out = "\n".join(lines)
     if len(out) > _MAX_OUTPUT_CHARS:
-        out = out[:_MAX_OUTPUT_CHARS] + "\n…（输出截断 · output truncated）"
+        omitted = len(out) - _MAX_OUTPUT_CHARS
+        out = (
+            out[:_MAX_OUTPUT_CHARS]
+            + f"\n…（输出截断 · output truncated：省略 {omitted} 字符 · {omitted} chars omitted）"
+        )
     return out
 
 
 # ── handler ─────────────────────────────────────────────────────────
 
 
-async def db_query(db: str, sql: str) -> str:
+async def db_query(
+    db: str, sql: str, max_col_width: Optional[int] = None
+) -> str:
     """只读数据库查询 · Read-only database query.
 
     审计不自写：查询执行路径经 ToolRegistry → AuditLogger.log_tool_call
@@ -179,7 +260,10 @@ async def db_query(db: str, sql: str) -> str:
 
     Args:
         db: 库名（白名单 · whitelist）: flow/memory/runtime/audit/registry.
-        sql: 只读 SQL（SELECT/WITH 开头）· Read-only SQL (starts with SELECT/WITH).
+        sql: 只读 SQL（SELECT/WITH 开头，或只读 PRAGMA）·
+            Read-only SQL (SELECT/WITH, or a read-only PRAGMA).
+        max_col_width: 可选单元格宽度上限；None 表示不按单元格截断（默认）。
+            Optional per-cell char cap; None = no per-cell clipping (default).
 
     Returns:
         Bilingual table output or error message.
@@ -214,7 +298,7 @@ async def db_query(db: str, sql: str) -> str:
         return f"❌ 查询失败 · Query error: {exc}"
 
     # 5. 表格输出 · Table output
-    table = format_table(columns, rows, truncated)
+    table = format_table(columns, rows, truncated, max_col_width=max_col_width)
 
     return table
 
@@ -233,9 +317,16 @@ db_query_tool: dict[str, Any] = {
     "description": (
         "Use this instead of sqlite3 in terminal. "
         "只读数据库查询 · Read-only SQLite query against whitelisted framework "
-        "databases (flow/memory/runtime/audit/registry). "
-        "SQL must start with SELECT/WITH; write operations are rejected. "
+        "databases (flow/memory/runtime/audit/registry; registry lives at "
+        "$SHEPHERD_HOME/registry.db, the others under the data dir). "
+        "SQL must be a single SELECT/WITH statement or a read-only PRAGMA "
+        "(table_info/table_xinfo/table_list/index_list/index_info/index_xinfo/"
+        "foreign_key_list/database_list/collation_list/compile_options); "
+        "write SQL and write/dangerous PRAGMAs are rejected. "
         "Returns a table formatted like sqlite3 -header -column. "
+        "Results are capped at 100 rows and 8000 chars; cells are NOT clipped "
+        "by default (pass max_col_width to bound cell width — clipped cells end "
+        "with a visible …(+N chars) marker). "
         "Every query is audited once via the unified framework tool_audit pipeline "
         "(ToolRegistry → AuditLogger, records params/duration/result_preview)."
     ),
@@ -253,8 +344,17 @@ db_query_tool: dict[str, Any] = {
             "sql": {
                 "type": "string",
                 "description": (
-                    "只读 SQL 语句（SELECT/WITH 开头，单条）· Read-only SQL "
-                    "(starts with SELECT/WITH, single statement)."
+                    "只读 SQL 语句（SELECT/WITH 开头，或只读 PRAGMA，单条）· "
+                    "Read-only SQL (single SELECT/WITH statement or a read-only PRAGMA)."
+                ),
+            },
+            "max_col_width": {
+                "type": "integer",
+                "minimum": 1,
+                "description": (
+                    "可选：单元格字符上限 · Optional per-cell character cap. "
+                    "Omit for no per-cell clipping (default; total output still "
+                    "capped at 8000 chars). Clipped cells end with …(+N chars)."
                 ),
             },
         },
