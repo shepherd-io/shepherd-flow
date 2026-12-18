@@ -543,6 +543,11 @@ loop:
   max_turns_no_text: "⏸ Turn budget exhausted: the model left no closing text this turn, so there is no final answer."
   # 预留收尾轮的框架消息（最后一轮不给工具，强制产出文本）· close-out nudge.
   closeout_nudge: "[framework-reminder] This run's budget is almost spent. Do exactly one thing now: output your conclusion or your current progress. Do not call any tool, do not start new work."
+  # Malformed content shape guard (#191): reasoning text / pseudo tool-call XML in
+  # content with tool_calls=0 ⇒ one steered retry; if it repeats, malformed_text_only
+  # replaces the blank reply (the raw malformed text is never delivered).
+  malformed_text_retry: "[framework-reminder] Your last message wrote reasoning text or tool-call markup as plain content with no real tool call (tool_calls=0): nothing was executed and that text is not delivered as the final answer. Now do one of two things: call the real tool through the tool-call interface, or answer in plain text."
+  malformed_text_only: "⚠️ This turn returned reasoning text or a pseudo tool-call format with no real tool call, so the intended work did not run and that text is not shown as an answer. Please send your message again — if it keeps happening, try rephrasing or shortening the request."
   # 异常出口信封（⏸ / ⏹）· abnormal-exit envelope（**绝不含完成标识**）
   exit_max_turns_notice: "⏸ Turn budget exhausted ({max_turns} turns used) — what follows is progress, not a final answer."
   exit_interrupted_notice: "⏹ Stopped — what follows is progress, not a final answer."

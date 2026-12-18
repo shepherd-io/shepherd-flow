@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import time
+from collections.abc import Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -1169,6 +1171,9 @@ EXIT_CONTEXT_OVERFLOW = "context_overflow"
 
 STOP_MODEL_STOP = "model_stop"
 STOP_MODEL_STOP_AFTER_TOOL_ERROR = "model_stop_after_tool_error"
+#: 模型把推理包装 / 伪工具调用 XML 当正文返回（``tool_calls=0``），重试后仍
+#: 如此 ⇒ 拒交付原始畸形文本（GitHub #191；``exit_reason=empty_content`` 不变）。
+STOP_MODEL_MALFORMED_TEXT_ONLY = "model_malformed_text_only"
 STOP_MAX_TURNS_EXHAUSTED = "max_turns_exhausted"
 STOP_CONTEXT_BUDGET = "context_budget"
 STOP_INTERRUPTED = "interrupted"
@@ -1223,6 +1228,115 @@ def _summarize_tool_error(tool_name: str, result: Any) -> str:
     if len(line) > budget:
         line = (line[:budget - 1].rstrip() + "…") if budget > 1 else line[:budget]
     return f"{tool_name}: {line}" if line else tool_name
+
+
+# ═══════════════════════════════════════════════════════
+# 畸形 content 形状守卫 · Malformed text-only reply shape guard（GitHub #191）
+# ═══════════════════════════════════════════════════════
+# 病象：模型把**推理文本**（``<thinking>…</thinking>``）或**伪工具调用 XML**
+# （``<read_file">…</read_file>``、``<terminal command>…</terminal>``）放进
+# ``content``，同时 ``tool_calls=0`` / ``finish_reason=stop``。旧出口判据是
+# 形状盲的：「content 非空 + 无 tool_calls」⇒ ``exit=completed`` +
+# ``stop=model_stop``，网关原样投递 —— 模型想干的事一件没执行，人却收到一份
+# 「已完成」的答复。
+#
+# 判据：**先跳过 Markdown code fence 与行内代码**（正常的代码/文档答复会把
+# 这类标签写在代码块里 —— 那不是在发作），剩下的文本里出现：
+#   · reasoning wrapper：``<thinking>`` / ``<think>`` / ``<reasoning>`` /
+#     ``<thought>`` 任一标签（开或闭）；或
+#   · 伪工具调用 XML：标签名属「当前可用工具名」或常见伪标签
+#     （``tool_call`` / ``tool_use`` / ``function_call`` …），并且
+#     ① 有配对闭标签；或 ② 开标签形状畸形（属性位出现引号 / 裸词 / 自闭合）；
+#     或 ③ 常见伪标签出现在行首。
+# 命中只回答「像不像」，不改写、不裁剪 —— 处置在出口（重试一次 + 拒交付）。
+
+_REASONING_WRAPPER_TAGS = ("thinking", "think", "reasoning", "thought")
+_PSEUDO_TOOL_CALL_TAGS = (
+    "tool_call", "tool_calls", "tool_use", "function_call", "function_calls",
+)
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_TAG_RE = re.compile(r"<\s*([A-Za-z_][A-Za-z0-9_\-:.]*)([^>\n]*)>")
+
+
+def _strip_markdown_code(text: str) -> str:
+    """去掉 Markdown 代码块 / 行内代码 · Strip Markdown code before shape checks.
+
+    围栏块（``` 或 ~~~）整块替换为空行（保留行边界，供行首判据使用）；行内
+    ``code`` 片段直接删掉。目的：正常答复里贴出的示例标签 / 示例伪调用不该
+    被误判成畸形输出（误伤正常代码/文档回答是这类守卫最常见的回归）。
+    """
+    out: list[str] = []
+    fence = ""
+    for line in text.splitlines():
+        m = _FENCE_LINE_RE.match(line)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+                fence = ""
+            out.append("")
+            continue
+        if m:
+            fence = m.group(1)
+            out.append("")
+            continue
+        out.append(_INLINE_CODE_RE.sub("", line))
+    return "\n".join(out)
+
+
+def malformed_text_only_kind(content: str, tool_names: Iterable[str] = ()) -> str:
+    """判「纯文本内容」是不是畸形输出 · Classify malformed text-only content.
+
+    Args:
+        content: 模型这一轮的 ``content``（``tool_calls`` 已为空）。
+        tool_names: 当前**可用**的工具名（来自 registry 的 schemas）——
+            伪调用 XML 的标签名用它来认；另加常见伪标签。
+
+    Returns:
+        命中理由（``reasoning_wrapper:<tag>`` / ``pseudo_tool_call:<tag>``）；
+        不命中（正常答复 / 代码示例）⇒ ``""``。
+    """
+    if not content:
+        return ""
+    scan = _strip_markdown_code(content)
+    if not scan.strip():
+        return ""
+    lower = scan.lower()
+
+    for tag in _REASONING_WRAPPER_TAGS:
+        if re.search(rf"<\s*/?\s*{tag}\b[^>]*>", lower):
+            return f"reasoning_wrapper:<{tag}>"
+
+    known = {str(n).strip().lower() for n in tool_names if str(n).strip()}
+    known |= set(_PSEUDO_TOOL_CALL_TAGS)
+    for m in _TAG_RE.finditer(scan):
+        name = m.group(1).lower()
+        if name not in known:
+            continue
+        rest = m.group(2)
+        line_start = scan.rfind("\n", 0, m.start()) + 1
+        at_line_start = not scan[line_start:m.start()].strip()
+        closed = re.search(rf"<\s*/\s*{re.escape(name)}\s*>", lower) is not None
+        malformed_open = (
+            rest.strip().startswith(("\"", "'"))
+            or rest.strip().endswith("/")
+            or bool(re.fullmatch(r"\s+[A-Za-z_][\w.-]*\s*", rest))
+        )
+        if name in _PSEUDO_TOOL_CALL_TAGS:
+            if closed or malformed_open or at_line_start:
+                return f"pseudo_tool_call:<{name}>"
+        elif closed or malformed_open:
+            return f"pseudo_tool_call:<{name}>"
+    return ""
+
+
+def malformed_text_retry_text() -> str:
+    """畸形输出重试用的 steer 文案 · Steer prompt for the malformed-content retry.
+
+    文案唯一真源在 ``locales/*.yaml``（``loop.malformed_text_retry``，运行时
+    单语言），带 ``[framework-reminder]`` 来源前缀 —— 被识别为框架注入而不是
+    用户输入。空文案 ⇒ 调用方不注入（绝不追加一条空消息）。
+    """
+    return _locales.t("loop.malformed_text_retry")
 
 
 #: 最近一次空返回的 finish reason（``""`` = 未知 / 真·空）。
@@ -1548,15 +1662,23 @@ def context_budget_unresolved_text(budget: RunContextBudget) -> str:
     )
 
 
-def empty_reply_text(exit_reason: str | None, finish_reason: str = "") -> str:
-    """空回复的**唯一真源**（三种病因分开文案）· Single source for an empty reply.
+def empty_reply_text(
+    exit_reason: str | None,
+    finish_reason: str = "",
+    *,
+    stop_reason: str = "",
+) -> str:
+    """空回复的**唯一真源**（四种病因分开文案）· Single source for an empty reply.
 
     🔴 合并了两套说法：``commands.empty_response``（「模型返回空内容」）与
     :func:`empty_response_explanation`。两种说法并存时，**预算耗尽**会被说成
     「模型返回空内容」—— 归因错误，用户据此做的下一步也是错的。
 
-    三种病因 · Three causes:
+    四种病因 · Four causes:
       · ``EXIT_MAX_TURNS_EXHAUSTED`` ⇒ **轮次预算耗尽**（本轮没跑完，不是模型空手）；
+      · ``EXIT_EMPTY_CONTENT`` + ``stop_reason == model_malformed_text_only``
+        ⇒ 模型把推理文本 / 伪工具调用 XML 当正文返回（GitHub #191）—— 不是
+        空手，也不是正常答复，原始畸形文本被拒交付 ⇒ 这一句替代空白；
       · ``EXIT_EMPTY_CONTENT`` + ``finish_reason == "length"`` ⇒ 输出预算被思考吃满；
       · 其余空返回 ⇒ 真·空。
 
@@ -1566,6 +1688,8 @@ def empty_reply_text(exit_reason: str | None, finish_reason: str = "") -> str:
     if exit_reason == EXIT_MAX_TURNS_EXHAUSTED:
         return _locales.t("loop.max_turns_no_text")
     if exit_reason == EXIT_EMPTY_CONTENT:
+        if stop_reason == STOP_MODEL_MALFORMED_TEXT_ONLY:
+            return _locales.t("loop.malformed_text_only")
         key = (
             "loop.empty_budget_exhausted"
             if finish_reason == FINISH_LENGTH
@@ -2084,6 +2208,9 @@ async def _agent_loop_outcome_impl(
     _last_tool_turn_had_error: bool = False
     empty_input_strikes: dict[str, int] = {}  # 退避：连续空 input 计数
     empty_retry_used: bool = False  # 空返回一次性重试标记：一轮对话只重试一次
+    #: 畸形 content（推理包装 / 伪工具调用 XML，tool_calls=0）一次性重试标记
+    #: —— 与 ``empty_retry_used`` 同款纪律：一轮对话只重试一次（GitHub #191）。
+    malformed_retry_used: bool = False
     _continuation_used: int = 0  # 截断续写已用次数（上限 max_continuations）
     content: str = ""  # 防御：max_turns 为 0 时循环不执行，确保 content 有定义
     _reminders_sent: set[int] = set()  # 末段提醒：已触发过的档位（每档只发一次）
@@ -2119,6 +2246,14 @@ async def _agent_loop_outcome_impl(
                 file=sys.stderr, flush=True,
             )
     _tool_schemas = registry.get_schemas()
+    # ── 形状守卫的「当前可用工具名」快照（GitHub #191）──────────────────
+    # 伪工具调用 XML 的标签名拿它来认（另加常见伪标签）。与 ``_tool_schemas``
+    # 同源：策略收窄后不可见的工具名也不该再被当成合法调用形态。
+    _available_tool_names: tuple[str, ...] = tuple(
+        str(_s.get("name", ""))
+        for _s in (_tool_schemas or [])
+        if isinstance(_s, dict) and _s.get("name")
+    )
     # ── 上下文预算闸：每个 run 只解析一次窗口/输出预算（不每 turn 查 catalog）──
     _run_budget = resolve_run_context_budget(config)
 
@@ -2392,7 +2527,15 @@ async def _agent_loop_outcome_impl(
 
         # 末段兜底：保留最后一段「非空」的模型输出 —— 出口 B（预算耗尽）用它，
         # 避免「最后一轮在调工具 → content 为空 → 模型一句话都没留下」。
-        if content:
+        # ── 畸形 content 形状守卫（GitHub #191）────────────────────────────
+        # 只在「content 非空 + tool_calls=0」时判形状（旧判据的形状盲出口）。
+        # 命中 ⇒ **不**记进 _last_content：预算耗尽兜底同样不得把畸形文本交出去。
+        _malformed_kind = (
+            malformed_text_only_kind(content, _available_tool_names)
+            if content and not tool_calls
+            else ""
+        )
+        if content and not _malformed_kind:
             _last_content = content
 
         # 逐轮日志：turn / content 长度 / tool_calls 数量 / 工具名 / finish /
@@ -2992,6 +3135,72 @@ async def _agent_loop_outcome_impl(
                 flush=True,
             )
             continue
+
+        # ── 畸形 content 形状守卫（GitHub #191）────────────────────────────
+        # 模型把推理文本 / 伪工具调用 XML 放进 content 且 tool_calls=0 时，
+        # 旧判据会把它当正常最终答复（exit=completed, stop=model_stop）交出去，
+        # 而模型想做的操作一件都没执行。处置镜像 empty_retry_used：
+        #   ① 首次命中（且不是收尾轮）⇒ 带 steer 重试一次（不把畸形文本写进
+        #      上下文 —— 那会变成 in-context 范例，诱发下一次同样输出）；
+        #   ② 重试后仍畸形 / 收尾轮命中 ⇒ **不交付原始畸形文本**：exit 走既有
+        #      empty_content 语义（异常出口、无 ✅），stop_reason 给可区分的
+        #      model_malformed_text_only ⇒ 投递层用病因文案替代空白。
+        if _malformed_kind:
+            if not malformed_retry_used and not _is_closeout:
+                malformed_retry_used = True
+                _retry_steer = malformed_text_retry_text()
+                if _retry_steer:
+                    messages.append({
+                        "role": "user",
+                        "content": [{"type": "text", "text": _retry_steer}],
+                    })
+                print(
+                    f"[loop] 🧪 malformed text-only reply at turn {_turn + 1} "
+                    f"({_malformed_kind}, content_len={len(content)}, "
+                    f"tool_calls=0) — retrying once with a steer",
+                    flush=True,
+                )
+                if audit:
+                    audit.log_decision(
+                        session_id=session_id,
+                        turn_number=_turn + 1,
+                        decision_type="malformed_text_retry",
+                        summary=(
+                            f"Turn {_turn + 1}: content looks like "
+                            f"{_malformed_kind} with tool_calls=0 — not a final "
+                            f"answer; retrying once with a steer"
+                        ),
+                        context_snapshot=content[:STEER_MAX_CHARS],
+                        model_name=model_name,
+                    )
+                continue
+            print(
+                f"[loop] ⛔ malformed text-only reply at turn {_turn + 1} "
+                f"({_malformed_kind}, content_len={len(content)}, tool_calls=0) "
+                f"— raw text withheld (stop={STOP_MODEL_MALFORMED_TEXT_ONLY})",
+                flush=True,
+            )
+            if audit:
+                audit.log_decision(
+                    session_id=session_id,
+                    turn_number=_turn + 1,
+                    decision_type="malformed_text_rejected",
+                    summary=(
+                        f"Turn {_turn + 1}: content still looks like "
+                        f"{_malformed_kind} with tool_calls=0 — raw text "
+                        f"withheld, stop_reason="
+                        f"{STOP_MODEL_MALFORMED_TEXT_ONLY}"
+                    ),
+                    context_snapshot=content[:STEER_MAX_CHARS],
+                    model_name=model_name,
+                )
+            _last_empty_finish_reason = finish_reason
+            return _finish(
+                "",
+                EXIT_EMPTY_CONTENT,
+                max_turns - (_turn + 1),
+                _stop_reason=STOP_MODEL_MALFORMED_TEXT_ONLY,
+            )
 
         # Tier 2: final text response
         if audit and content:
