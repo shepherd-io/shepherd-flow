@@ -234,7 +234,7 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
 
 ### 2.5 升级到 0.3.0
 
-0.3.0 **带数据库迁移 044–049**（schema 基线 0.2.3 = 043 → 0.3.0 = 049）：044 新增
+0.3.0 **带数据库迁移 044–049**（schema 基线 0.2.x（0.2.0 起）= 043 → 0.3.0 = 049；0.2.0–0.2.3 迁移集一致，共用同一 schema）：044 新增
 `agent_branches` / `agent_runs` / `agent_attempts` / `agent_checkpoints` /
 `agent_effects` / `agent_events` / `agent_branch_merges` 并重建泛化
 `delivery_manifests` / `acceptance_tasks`；045 给 `agent_branches` 补
@@ -242,17 +242,21 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
 `agent_wake_inbox`；047 新增 `agent_run_messages`；048 给 `delivery_manifests` 补
 `manifest_json`；049 给 `projects` 补 `rebase_revalidation`（默认 `required`）。
 
-1. **备份并跑迁移（0.2.3 → 0.3.0）。** 先备份 `flow.db`，再在**写侧**进程执行：
+1. **备份并跑迁移（0.2.x（0.2.0 起）→ 0.3.0）。** 先备份 `flow.db`，再在**写侧**进程执行：
 
    ```bash
    sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
      'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
    ```
 
-   044–049 均为增量迁移、可重放（已在空库 001 → 049 与 043 → 049 两路上验证：
-   applied `[44,45,46,47,48,49]`，重跑 applied `[]`）。运行时 `ensure_schema()`
-   带同一份 DDL，可写进程启动时也会自愈旧库。**没有回滚迁移。**
-2. **只承诺 0.2.3 → 0.3.0 路径。** 更早的历史库不在本版升级承诺内，先升到 0.2.3 再升 0.3.0。
+   044–049 均为增量迁移、可重放（已在空库 001 → 049 与真实 `v0.2.0` tag 构建的 0.2.0
+   库（043）→ 049 两路上验证：applied `[44,45,46,47,48,49]`，零警告，重跑 applied `[]`；
+   升级后列 / 索引 / 触发器与全新 049 库一致；`v0.2.0` 与 `v0.2.3` 两个 tag 构建的库结构完全
+   相同）。运行时 `ensure_schema()` 带同一份 DDL，可写进程启动时也会自愈旧库；同一 0.2.0
+   库走 `ensure_schema()` 路径同样得到 049 结构。**没有回滚迁移。**
+2. **只承诺 0.2.x（0.2.0 起）→ 0.3.0 路径。** 更早的历史库（0.2.0 之前）不在本版升级承诺内，
+   先升到 0.2.0 再升 0.3.0。**升级支持窗口**：0.3.x 线支持从 0.2.x 升级；0.4.x 线支持从 0.3.x
+   升级；基线到 0.5.x 开始开发时才切到 0.4.0。
 3. **重启服务。** 重启 API、MCP server 与网关进程，新版本号在 `--check` / `/ready`
    里应显示 `0.3.0`。
 4. **环境配方目录（可选）。** 分支 env recipe 由服务端 JSON 声明，路径取值

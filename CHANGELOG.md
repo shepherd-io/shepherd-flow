@@ -41,10 +41,10 @@ Native subagent control-plane release (S0–S2f): agent branches and recoverable
 
 ### Upgrade notes
 
-- **Schema path 0.2.3 (043) → 0.3.0 (049).** Apply migrations 044–049 in a write-side process (the `MigrationRunner` command in [docs/api-deploy.md §2.5](docs/api-deploy.md)) or let the runtime `ensure_schema()` self-heal do it from a write-capable process, then restart API, MCP server and gateway processes; the API/MCP version reports `0.3.0`. Migrations are additive and idempotent; take a backup of `flow.db` first.
+- **Schema path 0.2.x (0.2.0 onward, schema 043) → 0.3.0 (049).** Apply migrations 044–049 in a write-side process (the `MigrationRunner` command in [docs/api-deploy.md §2.5](docs/api-deploy.md)) or let the runtime `ensure_schema()` self-heal do it from a write-capable process, then restart API, MCP server and gateway processes; the API/MCP version reports `0.3.0`. Migrations are additive and idempotent; take a backup of `flow.db` first.
 - **No new dependencies and no new `config.yaml` keys.** New env var: `SHEPHERD_ENV_RECIPES_PATH` (optional catalog path; defaults to `$SHEPHERD_HOME/env-recipes.json`). Project-level post-rebase revalidation defaults to `required` (fail closed) and is read from `projects.rebase_revalidation`.
-- **Only the 0.2.3 → 0.3.0 path is verified.** Upgrading from older databases is not committed to in this release; upgrade to 0.2.3 first.
-- **0.3.0 is the current major release line.** Agent branches and agent runs are opt-in: existing Task/Story flows keep their behavior and non-engineering runs carry `branch_id = null` (`acceptance_state = not_required`).
+- **Only the 0.2.x (0.2.0 onward) → 0.3.0 path is verified.** Upgrading from databases earlier than 0.2.0 is not committed to in this release; upgrade to 0.2.0 first. Upgrade support window: the 0.3.x line supports upgrading from 0.2.x; the 0.4.x line will support upgrading from 0.3.x; the baseline moves to 0.4.0 only when 0.5.x development starts.
+- **0.3.0 is the current release line.** Agent branches and agent runs are opt-in: existing Task/Story flows keep their behavior and non-engineering runs carry `branch_id = null` (`acceptance_state = not_required`).
 - **Not included:** S3 Cron (deferred to 0.3.1).
 - **Verification.** `bash scripts/check-docs.sh .`, the virtualenv `python scripts/gen-config-table.py --check`, `python3 -m shepherd.api --check` (expects `version: 0.3.0`), `shepherd doctor`, and the agent-branch / migration / contract conformance suites.
 
