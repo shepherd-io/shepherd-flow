@@ -1932,6 +1932,18 @@ _DELIVERY_MANIFESTS_CREATE_SQL: str = """
     )
 """
 
+#: 050 · agent_runs 的 cron 反查索引（Cron ↔ agent_runs 链接）。
+#: 与 ``_AGENT_BRANCH_GENERALIZED_INDEXES`` 一起参与索引缺失盘点 —— 否则在健康的
+#: 老 flow.db 上（表/列都齐）``ensure_schema()`` 不会重跑 044 的 DDL 段，新索引
+#: 永远落不下去。
+_AGENT_RUN_EXTRA_INDEXES: tuple[tuple[str, str], ...] = (
+    (
+        "idx_ar_source_job",
+        "CREATE INDEX IF NOT EXISTS idx_ar_source_job"
+        " ON agent_runs(source_job_id, created_at_ms)",
+    ),
+)
+
 #: 044 泛化键的索引（表形态到位之后才能建；旧形态上 CREATE INDEX 会 no such column）。
 _AGENT_BRANCH_GENERALIZED_INDEXES: tuple[tuple[str, str], ...] = (
     (
@@ -2039,7 +2051,11 @@ def _ensure_agent_branch_schema(conn: sqlite3.Connection) -> None:
             str(row[0] or "")
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
         }
-        return [name for name, _ in _AGENT_BRANCH_GENERALIZED_INDEXES if name not in present]
+        return [
+            name
+            for name, _ in (*_AGENT_BRANCH_GENERALIZED_INDEXES, *_AGENT_RUN_EXTRA_INDEXES)
+            if name not in present
+        ]
 
     if not _agent_branch_rebuild_needed(conn) and not _missing_indexes():
         return
@@ -2101,7 +2117,7 @@ def _ensure_agent_branch_schema(conn: sqlite3.Connection) -> None:
             )
         # 泛化键索引统一补齐：重建后两表已是新形态；新形态缺索引（只补过表没补索引）
         # 也在这里补。IF NOT EXISTS 幂等。
-        for _, ddl in _AGENT_BRANCH_GENERALIZED_INDEXES:
+        for _, ddl in (*_AGENT_BRANCH_GENERALIZED_INDEXES, *_AGENT_RUN_EXTRA_INDEXES):
             conn.execute(ddl)
         conn.commit()
     except BaseException:
