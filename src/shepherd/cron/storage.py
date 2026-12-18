@@ -4,7 +4,8 @@
 与 Story 载体（``cron/issue_carrier.py``）都需要连接、事务、时间口径与变更审计；
 若都从 ``scheduler.py`` 取会形成循环导入。本模块只依赖标准库，谁都可以依赖它。
 
-schema 口径与 ``migrations/010 + 017 + 018 + 019`` 保持同步：版本化迁移是「新鲜安装与测试」
+schema 口径与 ``migrations/010 + 017 + 018 + 019`` 及 ``migrations-runtime/035``
+保持同步：版本化迁移是「新鲜安装与测试」
 的权威，``ensure_schema()`` 让生产 runtime.db（可随时重建、不走 MigrationRunner）
 在网关重启时自愈 —— 否则新增列在未迁移的库上会直接报错。
 
@@ -147,7 +148,8 @@ CREATE TABLE IF NOT EXISTS cron_run_log (
     duration_ms INTEGER,
     error TEXT,
     output TEXT,
-    trigger_kind TEXT NOT NULL DEFAULT 'scheduled'
+    trigger_kind TEXT NOT NULL DEFAULT 'scheduled',
+    run_id TEXT
 )
 """
 
@@ -237,6 +239,8 @@ _CRON_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_cj_next_run ON cron_jobs(next_run_at)",
     "CREATE INDEX IF NOT EXISTS idx_cj_owner ON cron_jobs(owner)",
     "CREATE INDEX IF NOT EXISTS idx_crl_job ON cron_run_log(job_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_crl_run ON cron_run_log(run_id) "
+    "WHERE run_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_cja_job ON cron_job_audit(job_id)",
     "CREATE INDEX IF NOT EXISTS idx_cwi_owner ON cron_wake_inbox(owner, consumed_at)",
     "CREATE INDEX IF NOT EXISTS idx_cwi_job ON cron_wake_inbox(job_id)",
@@ -291,6 +295,11 @@ def ensure_schema() -> None:
                 "ALTER TABLE cron_run_log ADD COLUMN "
                 f"trigger_kind TEXT NOT NULL DEFAULT '{TRIGGER_SCHEDULED}'"
             )
+        # 0.3.1 S3-a：cron 执行 ↔ agent_runs 的 1:1 链接（可空，旧行保持 NULL）。
+        # 老库缺列 → 幂等补上；索引由 _CRON_INDEXES 统一建（唯一部分索引，
+        # 同 run_id 不可插两行，多个 NULL 可共存）。
+        if "run_id" not in run_cols:
+            conn.execute("ALTER TABLE cron_run_log ADD COLUMN run_id TEXT")
 
         for ddl in _CRON_INDEXES:
             conn.execute(ddl)
