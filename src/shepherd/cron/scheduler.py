@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import signal
 import socket
 import sqlite3
 import sys
@@ -60,6 +61,7 @@ from . import delivery as _delivery
 from . import executor as _executor
 from . import orchestration as _orchestration
 from . import issue_carrier as _carrier
+from . import agent_run_link as _runlink
 from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模块取这些名字）
     RUNTIME_DB_PATH,
     _TS_FMT,
@@ -72,6 +74,7 @@ from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模�
     audit_trail,
     ensure_schema,
     list_story_bindings,  # noqa: F401 - CLI `cron stories` 用
+    open_run_log,
     record_job_audit,
 )
 
@@ -777,6 +780,39 @@ def format_run_trace(
 
 # ── Cron scheduler ────────────────────────────────────────────
 
+async def _cancel_and_wait(task: "asyncio.Task[Any]", *, timeout: float = 5.0) -> None:
+    """取消任务并有界等待其收尾（子进程清理见 ``_run_script`` 的 CancelledError 分支）。
+
+    必须**有界**：取消后不无限等待执行体；超时后放弃等待，读结果以免告警。
+    """
+    if not task.done():
+        task.cancel()
+    try:
+        await asyncio.wait({task}, timeout=timeout)
+    except Exception:  # noqa: BLE001 - 收尾是旁路
+        pass
+    if task.done():
+        try:
+            task.result()
+        except BaseException:  # noqa: BLE001 - 取走结果/异常，避免「未取回」告警
+            pass
+
+
+def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """杀掉脚本子进程**及其子进程**（脚本跑在独立进程组 ⇒ 整组 SIGKILL，不留孤儿）。
+
+    ``_run_script`` 以 ``start_new_session=True`` 起 shell，因此 ``proc.pid`` 即组长；
+    只 ``proc.kill()`` 杀不掉 shell 起的后台子进程。已退出 / 组不存在时退回单杀。
+    """
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
 class CronScheduler:
     """周期任务调度器（网关进程内运行，多实例经数据库租约排他）。"""
 
@@ -793,6 +829,7 @@ class CronScheduler:
         delivery: Any = None,
         wake_handler: Any = None,
         delegate_poll_interval: float | None = None,
+        heartbeat_interval: float | None = None,
     ):
         self.check_interval = check_interval
         self.profile = profile
@@ -813,6 +850,12 @@ class CronScheduler:
         self.delegate_poll_interval = (
             float(delegate_poll_interval) if delegate_poll_interval is not None
             else float(_orchestration.DELEGATE_POLL_SECONDS)
+        )
+        # run 租约心跳周期（S3-b）：默认 30s（lease 90s，与 flow 生命周期同真源）；
+        # 测试注入短周期以验证 stale_attempt 的取消行为。
+        self.heartbeat_interval = (
+            float(heartbeat_interval) if heartbeat_interval is not None
+            else float(_runlink.HEARTBEAT_INTERVAL_SECONDS)
         )
 
     # ── 主循环 ────────────────────────────────────────────────
@@ -878,7 +921,6 @@ class CronScheduler:
             raise CronError(f"任务不存在 · cron job not found: {job_id}")
 
         started_at = _fmt(_now())
-        started_ms = int(time.time() * 1000)
         with _tx() as conn:
             cur = conn.execute(
                 """UPDATE cron_jobs SET running_since = ?, last_run_at = ?, updated_at = ?
@@ -889,26 +931,14 @@ class CronScheduler:
         if not claimed:
             raise CronError(f"任务正在执行中 · job is already running: {job_id}")
 
-        timeout = float(job.get("timeout_seconds") or 600)
-        try:
-            # 人工触发（run-once）是这一轮的**触发方式**，显式声明（v1.7 §二②）：
-            # 与调度周期发现到期不同 —— 排查时要能分辨「这次是我手动跑的」。
-            result = await asyncio.wait_for(
-                self._run_declared(job, trigger_kind=_carrier.TRIGGER_MANUAL),
-                timeout=timeout + 5,
-            )
-            if not isinstance(result, dict):
-                result = {"status": "error", "reason": f"非法返回类型: {type(result).__name__}"}
-        except asyncio.TimeoutError:
-            result = {"status": "error", "reason": f"timeout after {timeout:g}s"}
-        except Exception as exc:
-            logger.exception("Cron job %s raised (run-once)", job_id)
-            result = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"[:500]}
-
-        self._finish_job(
-            job, result, started_at, int(time.time() * 1000) - started_ms,
-            reschedule=False,
+        # 人工触发（run-once）是这一轮的**触发方式**，显式声明（v1.7 §二②）：
+        # 与调度周期发现到期不同 —— 排查时要能分辨「这次是我手动跑的」。
+        # S3-b：与定时路径共用同一个「run 身份 + 日志占位 + 心跳」的执行轮次。
+        result, _status = await self._execute_round(
+            job,
+            started_at=started_at,
             trigger_kind=_carrier.TRIGGER_MANUAL,
+            reschedule=False,
         )
         return result
 
@@ -1032,9 +1062,8 @@ class CronScheduler:
         return executed, len(jobs)
 
     async def _execute_job(self, job: dict[str, Any], now: datetime) -> str:
-        """执行单条任务：原子占位 → 执行 → 写运行日志 → 更新控制态与下次触发时间。"""
+        """执行单条任务：原子占位 → run 身份 → 执行 → 写 run 终态 → 写日志/控制态。"""
         job_id = job["id"]
-        started_ms = int(time.time() * 1000)
         started_at = _fmt(now)
 
         # 原子占位：只有把 running_since 从 NULL 置位成功的实例才执行
@@ -1061,29 +1090,12 @@ class CronScheduler:
                 logger.exception("Cron job %s 跳过留痕失败 · skip trace failed", job_id)
             return "skipped"
 
-        timeout = float(job.get("timeout_seconds") or 600)
-        try:
-            # 执行体自身按声明超时收尾（见 _run_script 的子进程清理）；外层的
-            # wait_for 只作兜底，留 5s 余量 —— 否则会在执行体清理子进程之前
-            # 抢先把协程取消掉，留下孤儿进程。
-            # 调度周期发现任务到期 → 这一轮的触发方式是**定时**（默认值，v1.7 §二②）
-            result = await asyncio.wait_for(
-                self._run_declared(job, trigger_kind=_carrier.TRIGGER_SCHEDULED),
-                timeout=timeout + 5,
-            )
-            if not isinstance(result, dict):
-                result = {"status": "error", "reason": f"非法返回类型: {type(result).__name__}"}
-        except asyncio.TimeoutError:
-            result = {"status": "error", "reason": f"timeout after {timeout:g}s"}
-        except Exception as exc:  # 执行体崩溃 → 明确失败，不静默
-            logger.exception("Cron job %s raised", job_id)
-            result = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"[:500]}
-
-        duration_ms = int(time.time() * 1000) - started_ms
-        result["duration_ms"] = duration_ms
-        status = self._finish_job(
-            job, result, started_at, duration_ms,
+        # 调度周期发现任务到期 → 这一轮的触发方式是**定时**（默认值，v1.7 §二②）
+        result, status = await self._execute_round(
+            job,
+            started_at=started_at,
             trigger_kind=_carrier.TRIGGER_SCHEDULED,
+            reschedule=True,
         )
 
         # 结果交付与智能体反应（§十）：正常完成默认不唤醒，非正常结束把结果投递给归属。
@@ -1117,6 +1129,305 @@ class CronScheduler:
                     logger.warning("Cron job %s reaction: %s", job_id, reaction)
         return status
 
+    # ── 一轮执行的 run 生命周期（S3-b）─────────────────────────
+    #
+    # 写入顺序（设计 §三）：先占位（running_since）→ 建 run → claim run（active
+    # attempt）→ 写运行日志占位 → 执行（30s 心跳）→ **run 终态（提交点）** →
+    # 更新占位日志 + 控制态 + 清 running_since（同一 runtime 事务）。
+    #
+    # 失败语义逐段 fail closed：任一 setup 失败都不执行任务；run 终态写失败 /
+    # 日志写失败都保留占位，交给后续对账（S3-c），**不重复执行**。
+
+    @staticmethod
+    def _cron_run_outcome(result: dict[str, Any], error_code: str = "") -> tuple[str, str]:
+        """执行结果 → (run/attempt 终态, error_code)。（设计 §四 状态映射）"""
+        if error_code:
+            return "failed", error_code
+        status = str(result.get("status") or "error")
+        if status == "ok":
+            return "succeeded", ""
+        if status == "waiting":
+            # 0.3.1 不支持 cron run 等待人工输入：按 failed 收尾，不自动 resume
+            return "failed", _runlink.CODE_WAITING_UNSUPPORTED
+        if result.get("timeout") is True:
+            return "failed", _runlink.CODE_TIMEOUT
+        # error / failed / 未知状态 → failed（原状态保留在日志 output）
+        return "failed", _runlink.CODE_EXECUTION_FAILED
+
+    async def _execute_round(
+        self,
+        job: dict[str, Any],
+        *,
+        started_at: str,
+        trigger_kind: str,
+        reschedule: bool,
+    ) -> tuple[dict[str, Any], str]:
+        """一轮**已占位成功**的执行：返回 ``(result, status)``。
+
+        ``reschedule=False``（手动 run-once）不动 ``next_run_at``；``reschedule=True``
+        时把 ``duration_ms`` 写进结果（既有行为）。
+        """
+        job_id = str(job["id"])
+        trigger = _carrier.normalize_trigger_kind(trigger_kind)
+        started_ms = int(time.time() * 1000)
+        timeout = float(job.get("timeout_seconds") or 600)
+
+        def elapsed_ms() -> int:
+            return int(time.time() * 1000) - started_ms
+
+        def finish(result: dict[str, Any], **kw: Any) -> str:
+            return self._finish_job(
+                job, result, started_at, elapsed_ms(),
+                reschedule=reschedule, trigger_kind=trigger, **kw,
+            )
+
+        # ① owner 闸门：缺失则不建 run（不落匿名身份），按 error 收尾
+        owner = str(job.get("owner") or "").strip()
+        if not owner:
+            result = {
+                "status": "error",
+                "reason": f"{_runlink.CODE_RUN_CREATE_FAILED}: job.owner 缺失（拒绝匿名 run）",
+            }
+            return result, finish(result)
+
+        # ② 建 run（flow.db，kind=cron / status=queued）—— 失败 fail closed，不执行
+        run_marker = f"{job_id}-{started_ms}-{uuid.uuid4().hex[:8]}"
+        now_ms = int(time.time() * 1000)
+        try:
+            run = _runlink.create_run(
+                job_id=job_id,
+                owner_profile=owner,
+                trigger_kind=trigger,
+                run_marker=run_marker,
+                now_ms=now_ms,
+            )
+            run_id = str(run["run_id"])
+        except Exception as exc:  # noqa: BLE001 - 建 run 失败 ⇒ 不执行任务
+            logger.error("Cron job %s 建 run 失败 · cron_run_create_failed: %s", job_id, exc)
+            result = {
+                "status": "error",
+                "reason": f"{_runlink.CODE_RUN_CREATE_FAILED}: {type(exc).__name__}: {exc}"[:500],
+            }
+            return result, finish(result)
+
+        # ③ claim run（建 active attempt，lease 90s）—— 失败取消刚建的 queued run，不执行
+        try:
+            claimed = _runlink.claim_run(
+                job_id=job_id,
+                run_id=run_id,
+                worker_id=str(self.lease.owner),
+                now_ms=int(time.time() * 1000),
+            )
+            attempt_id = str(claimed["attempt"]["attempt_id"])
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Cron job %s claim run 失败 · cron_run_claim_failed: %s", job_id, exc)
+            try:
+                _runlink.cancel_run(
+                    job_id=job_id,
+                    run_id=run_id,
+                    reason=_runlink.CODE_RUN_CLAIM_FAILED,
+                    now_ms=int(time.time() * 1000),
+                )
+            except Exception:  # noqa: BLE001 - 取消失败只记日志，仍要收尾释放占位
+                logger.exception("Cron job %s 取消 queued run 失败 (run=%s)", job_id, run_id)
+            result = {
+                "status": "error",
+                "reason": f"{_runlink.CODE_RUN_CLAIM_FAILED}: {type(exc).__name__}: {exc}"[:500],
+            }
+            return result, finish(result, run_id=run_id)
+
+        # ④ 写运行日志占位行（status=running + run_id）—— 失败不执行，取消 run
+        try:
+            placeholder_id = open_run_log(
+                job_id=job_id,
+                run_id=run_id,
+                trigger_kind=trigger,
+                started_at=started_at,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Cron job %s 写运行日志占位失败 · cron_run_log_failed: %s", job_id, exc)
+            try:
+                _runlink.cancel_run(
+                    job_id=job_id,
+                    run_id=run_id,
+                    reason=_runlink.CODE_RUN_LOG_FAILED,
+                    now_ms=int(time.time() * 1000),
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("Cron job %s 取消 run 失败 (run=%s)", job_id, run_id)
+            err = {
+                "status": "error",
+                "reason": f"{_runlink.CODE_RUN_LOG_FAILED}: {type(exc).__name__}: {exc}"[:500],
+            }
+            try:
+                return err, finish(err, run_id=run_id)
+            except Exception:  # noqa: BLE001 - 日志仍写不进去 ⇒ 保留 running_since 待对账
+                logger.exception("Cron job %s 写 error 日志失败（保留 running_since 待对账）", job_id)
+                return err, "error"
+
+        # ⑤ 执行（心跳 30s / lease 90s；stale_attempt ⇒ 取消本地执行）
+        result, run_error_code, lease_lost = await self._run_with_run_lease(
+            job,
+            trigger_kind=trigger,
+            timeout=timeout,
+            run_id=run_id,
+            attempt_id=attempt_id,
+        )
+        if reschedule:
+            result["duration_ms"] = elapsed_ms()
+
+        # ⑤' 心跳发现 run 租约丢失：不再写 run 终态（可能已被接管），只落 error 日志 + 释放占位
+        if lease_lost:
+            result = {
+                "status": "error",
+                "reason": f"{_runlink.CODE_LEASE_LOST}: run lease lost during execution",
+            }
+            try:
+                return result, finish(result, placeholder_id=placeholder_id, run_id=run_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("Cron job %s lease_lost 收尾失败（保留占位待对账）", job_id)
+                return result, "error"
+
+        # ⑥ run 终态写入（flow.db）—— **提交点**；失败则不更新日志、不清 running_since
+        run_status, run_code = self._cron_run_outcome(result, run_error_code)
+        try:
+            _runlink.finish_run(
+                job_id=job_id,
+                run_id=run_id,
+                attempt_id=attempt_id,
+                status=run_status,
+                error_code=run_code,
+                error_summary=str(result.get("reason") or "")[:500],
+                now_ms=int(time.time() * 1000),
+            )
+        except Exception as exc:  # noqa: BLE001 - run 终态写失败 ⇒ 交给后续对账
+            logger.error(
+                "Cron job %s run 终态写入失败 · cron_run_finish_failed (run=%s): %s",
+                job_id, run_id, exc,
+            )
+            err = {
+                "status": "error",
+                "reason": f"{_runlink.CODE_RUN_FINISH_FAILED}: {type(exc).__name__}: {exc}"[:500],
+            }
+            return err, "error"
+
+        # ⑦ 更新占位日志 + 控制态 + 清 running_since（同一 runtime 事务）
+        try:
+            return result, finish(result, placeholder_id=placeholder_id, run_id=run_id)
+        except Exception as exc:  # noqa: BLE001 - run 已终态：占位保留，由对账修复
+            logger.error(
+                "Cron job %s 日志/控制态更新失败（run 已终态，占位保留待对账）: %s", job_id, exc,
+            )
+            err = {
+                "status": "error",
+                "reason": f"{_runlink.CODE_RUN_LOG_FAILED}: {type(exc).__name__}: {exc}"[:500],
+            }
+            return err, "error"
+
+    async def _run_with_run_lease(
+        self,
+        job: dict[str, Any],
+        *,
+        trigger_kind: str,
+        timeout: float,
+        run_id: str,
+        attempt_id: str,
+    ) -> tuple[dict[str, Any], str, bool]:
+        """执行 ``_run_declared`` 并在 run 上保持心跳（设计 §五）。
+
+        返回 ``(result, error_code, lease_lost)``：
+
+        - ``lease_lost=True``：心跳拿到 ``stale_attempt``（已失去 run 租约）⇒ 本地执行
+          被取消、有界等待清理；调用方**不再写 run 终态**；
+        - ``error_code`` 非空：超时 ``cron_timeout`` / 执行体抛异常 ``cron_execution_failed``；
+        - 心跳遇瞬时 DB 错误只记日志，下一周期重试。
+        """
+        job_id = str(job.get("id") or "")
+        exec_task = asyncio.create_task(
+            self._run_declared(job, trigger_kind=trigger_kind)
+        )
+        lease_lost = asyncio.Event()
+        hb_task = asyncio.create_task(
+            self._heartbeat_run_loop(
+                exec_task,
+                lease_lost,
+                job_id=job_id,
+                run_id=run_id,
+                attempt_id=attempt_id,
+            )
+        )
+        result: Any
+        error_code = ""
+        try:
+            try:
+                await asyncio.wait({exec_task}, timeout=timeout + 5)
+            except asyncio.CancelledError:  # 外层取消（停机）：先清理再原样抛出
+                await _cancel_and_wait(exec_task)
+                raise
+            if lease_lost.is_set():
+                await _cancel_and_wait(exec_task)
+                return {"status": "error", "reason": _runlink.CODE_LEASE_LOST}, _runlink.CODE_LEASE_LOST, True
+            if not exec_task.done():
+                # 外层的兜底超时：留 5s 余量给执行体自己清理子进程（既有语义）
+                await _cancel_and_wait(exec_task)
+                result = {"status": "error", "reason": f"timeout after {timeout:g}s"}
+                error_code = _runlink.CODE_TIMEOUT
+            else:
+                try:
+                    result = exec_task.result()
+                except asyncio.CancelledError:  # pragma: no cover - 非 lease_lost 的取消
+                    raise
+                except Exception as exc:  # 执行体崩溃 → 明确失败，不静默
+                    logger.exception("Cron job %s raised", job_id)
+                    result = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"[:500]}
+                    error_code = _runlink.CODE_EXECUTION_FAILED
+        finally:
+            hb_task.cancel()
+            try:
+                await asyncio.wait({hb_task}, timeout=2.0)
+            except Exception:  # noqa: BLE001 - 心跳任务收尾失败不影响主流程
+                pass
+        if not isinstance(result, dict):
+            result = {"status": "error", "reason": f"非法返回类型: {type(result).__name__}"}
+        return result, error_code, False
+
+    async def _heartbeat_run_loop(
+        self,
+        exec_task: "asyncio.Task[Any]",
+        lease_lost: asyncio.Event,
+        *,
+        job_id: str,
+        run_id: str,
+        attempt_id: str,
+    ) -> None:
+        """run 租约心跳循环：每 ``heartbeat_interval`` 续租一次（默认 30s / lease 90s）。
+
+        ``stale_attempt`` ⇒ 已失去 run 租约：置 ``lease_lost`` 并取消本地执行；
+        其它异常（瞬时 DB 错误）只记日志，下一周期重试；执行结束由调用方取消本任务。
+        """
+        interval = max(float(self.heartbeat_interval), 0.001)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                _runlink.heartbeat(
+                    job_id=job_id,
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    now_ms=int(time.time() * 1000),
+                )
+            except Exception as exc:  # noqa: BLE001
+                if _runlink.is_stale_attempt(exc):
+                    logger.error(
+                        "Cron job %s 失去 run 租约 · cron_lease_lost (run=%s attempt=%s)",
+                        job_id, run_id, attempt_id,
+                    )
+                    lease_lost.set()
+                    exec_task.cancel()
+                    return
+                logger.warning(
+                    "Cron job %s run 心跳失败（下一周期重试）· heartbeat error: %s", job_id, exc,
+                )
+
     def _claim_job(self, job_id: str, started_at: str) -> bool:
         """原子占位：``running_since IS NULL`` 是唯一成功的条件。"""
         with _tx() as conn:
@@ -1137,6 +1448,8 @@ class CronScheduler:
         *,
         reschedule: bool = True,
         trigger_kind: str = _carrier.TRIGGER_SCHEDULED,
+        placeholder_id: int | None = None,
+        run_id: str | None = None,
     ) -> str:
         """写运行日志并把任务放回控制态，按结果更新失败计数/自动暂停/下次触发。
 
@@ -1145,12 +1458,17 @@ class CronScheduler:
 
         ``trigger_kind`` 落进运行日志（cron_run_log）的这一轮：轮次记录因而齐备
         「轮次标识 / 触发方式 / 起止 / 结果」四项。缺省 ``scheduled``。
+
+        S3-b · 占位行：``placeholder_id`` 给出时**更新**该占位行（``status='running'``
+        → 最终状态，并回填 ``run_id``）；缺省保持旧行为（INSERT 新行，兼容无占位的
+        调用）。``run_id`` 也用于无占位路径（claim 失败时记录被取消的那个 run）。
         """
         job_id = job["id"]
         status = str(result.get("status") or "error")
         kind = _carrier.normalize_trigger_kind(trigger_kind)
         completed_at = _fmt(_now())
         error = result.get("reason") if status not in ("ok", "skipped") else None
+        rid = str(run_id or "").strip() or None
 
         run_count = int(job.get("run_count") or 0) + 1
         fail_count = int(job.get("fail_count") or 0)
@@ -1197,14 +1515,25 @@ class CronScheduler:
             logger.exception("Cron job %s 执行留痕失败 · run trace failed", job_id)
 
         with _tx() as conn:
-            conn.execute(
-                """INSERT INTO cron_run_log
-                   (job_id, status, started_at, completed_at, duration_ms, error, output,
-                    trigger_kind)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (job_id, status, started_at, completed_at, duration_ms,
-                 error, str(result), kind),
-            )
+            if placeholder_id is not None:
+                # S3-b：更新占位行（同一行从 running → 终态）；run_id 保持同一值
+                conn.execute(
+                    """UPDATE cron_run_log
+                       SET status = ?, completed_at = ?, duration_ms = ?, error = ?,
+                           output = ?, trigger_kind = ?, run_id = COALESCE(?, run_id)
+                       WHERE id = ?""",
+                    (status, completed_at, duration_ms, error, str(result), kind,
+                     rid, int(placeholder_id)),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO cron_run_log
+                       (job_id, status, started_at, completed_at, duration_ms, error, output,
+                        trigger_kind, run_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (job_id, status, started_at, completed_at, duration_ms,
+                     error, str(result), kind, rid),
+                )
             conn.execute(
                 """UPDATE cron_jobs
                    SET status = ?, next_run_at = ?, last_result = ?, last_error = ?,
@@ -1417,17 +1746,34 @@ class CronScheduler:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            # 独立进程组：run 租约丢失 / 超时取消时整组 SIGKILL，不留孤儿进程
+            start_new_session=True,
         )
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            proc.kill()
+            _kill_process_tree(proc)
             try:  # 收尾：reap 进程并关闭管道（避免留下未关闭的 transport）
                 await asyncio.wait_for(proc.communicate(), timeout=5)
             except Exception:
-                proc.kill()
+                _kill_process_tree(proc)
                 await proc.wait()
-            return {"status": "error", "reason": f"脚本超时 · script timeout after {timeout:g}s"}
+            return {
+                "status": "error",
+                "reason": f"脚本超时 · script timeout after {timeout:g}s",
+                "timeout": True,
+            }
+        except asyncio.CancelledError:
+            # run 租约丢失 / 外层取消：先杀子进程（含其后代）并收尾，再原样抛出
+            _kill_process_tree(proc)
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=5)
+            except Exception:
+                try:
+                    await proc.wait()
+                except Exception:  # noqa: BLE001 - 清理失败只能放弃
+                    pass
+            raise
 
         stdout = (out or b"").decode("utf-8", "replace")[:2000]
         stderr = (err or b"").decode("utf-8", "replace")[:2000]

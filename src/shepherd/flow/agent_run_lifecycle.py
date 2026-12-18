@@ -1239,6 +1239,225 @@ def cancel_run(
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# S3-b · cron run 生命周期入口（内部调用；不经过 API 权限 / 路由 / 分支 / 验收）
+# ══════════════════════════════════════════════════════════════════════════
+#
+# Design: docs/design/scheduling.md（cron 执行 ↔ agent_runs 运行身份）
+#
+# 边界：cron 执行的服务主体是 ``cron:<job_id>``（不是某个用户 UID），所以这里不
+# 复用 :func:`create_run` 的 route / context / 分支逻辑 —— 那套是 manual run 的
+# 控制面入口。cron run 的字段映射是固定的（设计 §二）：
+#
+#   kind='cron' · trigger_kind='scheduled'|'manual' · source_job_id=job_id ·
+#   owner_uid=created_by_uid='cron:<job_id>' · role='executor' · branch_id=NULL ·
+#   acceptance_state='not_required' · mode='live' · project_id=NULL
+#
+# 所有写仍然 ``commit=False``（调用方事务边界）；失败用 :class:`LifecycleError`
+# 抛出，不在写中途落半条 run。
+
+#: cron run 的 ``trigger_kind`` 取值（与 ``agent_runs`` CHECK 同真源；cron 侧只这两种）。
+CRON_TRIGGER_KINDS: tuple[str, ...] = ("scheduled", "manual")
+#: cron 服务主体前缀：``owner_uid`` / ``created_by_uid`` 都是 ``cron:<job_id>``。
+CRON_OWNER_UID_PREFIX = "cron:"
+#: cron run 的终态**只允许**这两种（``waiting`` 在 0.3.1 不支持，按 failed 收尾）。
+CRON_FINISH_STATUSES: tuple[str, ...] = ("succeeded", "failed")
+
+
+def cron_owner_uid(job_id: str) -> str:
+    """cron 服务主体 uid：``cron:<job_id>``（不是人类 UID，不参与 owner 隔离放宽）。"""
+    jid = str(job_id or "").strip()
+    if not jid:
+        _raise(CODE_INVALID_ARGUMENT, "job_id_required", field="job_id")
+    return f"{CRON_OWNER_UID_PREFIX}{jid}"
+
+
+def cron_request_id(job_id: str, run_marker: str) -> str:
+    """创建幂等键：``cron:<job_id>:<run_marker>``（同一轮重复创建返回同一 run）。"""
+    jid = str(job_id or "").strip()
+    marker = str(run_marker or "").strip()
+    if not jid:
+        _raise(CODE_INVALID_ARGUMENT, "job_id_required", field="job_id")
+    if not marker:
+        _raise(CODE_INVALID_ARGUMENT, "run_marker_required", field="run_marker")
+    return f"{CRON_OWNER_UID_PREFIX}{jid}:{marker}"
+
+
+def create_cron_run(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    owner_profile: str,
+    trigger_kind: str,
+    run_marker: str,
+    now_ms: int,
+    request_id: str = "",
+) -> dict[str, Any]:
+    """创建 cron run（``kind=cron`` / ``status=queued``），按 ``request_id`` 幂等。
+
+    返回 ``{"run": <AgentRun>, "created": bool}``：同 ``owner_uid`` 下同
+    ``request_id`` 已存在 ⇒ 返回原 run 且 ``created=False``（不写新行、不写事件）。
+
+    ``owner_profile`` 必须非空（设计 §二：缺失则执行前失败，不落匿名 run）。
+    不走 route / context / 分支 / 验收解析：这些字段留空，``role='executor'``，
+    ``branch_id=NULL``，``acceptance_state='not_required'``。
+    """
+    jid = str(job_id or "").strip()
+    owner = str(owner_profile or "").strip()
+    trigger = str(trigger_kind or "").strip()
+    if not jid:
+        _raise(CODE_INVALID_ARGUMENT, "job_id_required", field="job_id")
+    if not owner:
+        _raise(CODE_INVALID_ARGUMENT, "owner_profile_required", field="owner_profile")
+    if trigger not in CRON_TRIGGER_KINDS:
+        _raise(
+            CODE_INVALID_ARGUMENT,
+            f"invalid_trigger_kind:{trigger}",
+            field="trigger_kind",
+            allowed=list(CRON_TRIGGER_KINDS),
+        )
+    stamp = int(now_ms)
+    uid = cron_owner_uid(jid)
+    req = str(request_id or "").strip() or cron_request_id(jid, run_marker)
+    existing = _find_by_request_id(conn, uid, req)
+    if existing is not None:
+        return {"run": existing, "created": False}
+    run_id = store.new_run_id(stamp)
+    run = store.create_run(
+        conn,
+        run_id=run_id,
+        kind="cron",
+        trigger_kind=trigger,
+        mode="live",
+        owner_profile=owner,
+        owner_uid=uid,
+        source_job_id=jid,
+        role="executor",
+        branch_id=None,
+        created_by_uid=uid,
+        request_id=req,
+        now_ms=stamp,
+        commit=False,
+    )
+    _child_append(
+        conn,
+        run_id,
+        EVENT_RUN_CREATED,
+        {
+            "kind": run["kind"],
+            "trigger_kind": run["trigger_kind"],
+            "source_job_id": jid,
+            "owner_uid": uid,
+            "owner_profile": owner,
+            "request_id": req,
+            "run_marker": str(run_marker or ""),
+            "branch_id": None,
+        },
+        actor_uid=uid,
+        now_ms=stamp,
+    )
+    return {"run": run, "created": True}
+
+
+def claim_cron_run(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    run_id: str,
+    now_ms: int,
+    worker_id: str = "",
+    provider: str = "native",
+) -> dict[str, Any]:
+    """以服务主体身份 claim cron run（建 active attempt，lease 90s）。
+
+    与 :func:`claim_run` 同一判定（CAS + 唯一 active attempt）；``viewer_uid`` 用
+    ``cron:<job_id>``。``worker_id`` 缺省即服务主体（调度器传入自己的租约持有者）。
+    """
+    uid = cron_owner_uid(job_id)
+    worker = str(worker_id or "").strip() or uid
+    return claim_run(
+        conn,
+        viewer_uid=uid,
+        run_id=run_id,
+        worker_id=worker,
+        provider=provider,
+        now_ms=int(now_ms),
+    )
+
+
+def heartbeat_cron_run(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    run_id: str,
+    attempt_id: str,
+    now_ms: int,
+) -> dict[str, Any]:
+    """cron run 心跳（续租 90s）；attempt 非 active / 租约过期 ⇒ ``stale_attempt``。"""
+    return heartbeat_run(
+        conn,
+        viewer_uid=cron_owner_uid(job_id),
+        run_id=run_id,
+        attempt_id=attempt_id,
+        now_ms=int(now_ms),
+    )
+
+
+def finish_cron_run(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    run_id: str,
+    attempt_id: str,
+    now_ms: int,
+    status: str = "succeeded",
+    error_code: str = "",
+    error_summary: str = "",
+) -> dict[str, Any]:
+    """写 cron run / attempt 终态（``succeeded`` 或 ``failed``）。
+
+    写 ``run.succeeded`` / ``run.failed`` 事件（:func:`finish_attempt`）；``waiting``
+    不属于 cron 的终态（0.3.1 不支持，调用方按 ``failed`` 收尾）。
+    """
+    target = str(status or "").strip()
+    if target not in CRON_FINISH_STATUSES:
+        _raise(
+            CODE_INVALID_ARGUMENT,
+            f"invalid_status:{target}",
+            field="status",
+            allowed=list(CRON_FINISH_STATUSES),
+        )
+    return finish_attempt(
+        conn,
+        viewer_uid=cron_owner_uid(job_id),
+        run_id=run_id,
+        attempt_id=attempt_id,
+        status=target,
+        error_code=str(error_code or "").strip(),
+        error_summary=str(error_summary or "").strip(),
+        now_ms=int(now_ms),
+    )
+
+
+def cancel_cron_run(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    run_id: str,
+    now_ms: int,
+    reason: str = "",
+) -> dict[str, Any]:
+    """取消一个尚未执行的 cron run（claim 失败时释放 queued run；不级联）。"""
+    return cancel_run(
+        conn,
+        viewer_uid=cron_owner_uid(job_id),
+        run_id=run_id,
+        cascade=False,
+        reason=str(reason or "").strip(),
+        now_ms=int(now_ms),
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # S1b · 恢复语义：checkpoint / effect / reconcile / pause / resume
 # ══════════════════════════════════════════════════════════════════════════
 

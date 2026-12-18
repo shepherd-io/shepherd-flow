@@ -434,6 +434,34 @@ def list_story_bindings(job_id: str | None = None, *, limit: int = 50) -> list[d
     return [_binding_row(r) for r in rows]
 
 
+# ── 运行日志占位（0.3.1 · S3-b）──────────────────────────────
+# 一次真执行的写入顺序：先占位（``status='running'`` + ``run_id``），执行结束后由
+# 调度器把同一行更新为最终状态。占位行让「正在跑的这一轮」在日志里同样可见；
+# ``run_id`` 是唯一部分索引（``idx_crl_run``），一行一轮。
+
+def open_run_log(
+    *,
+    job_id: str,
+    run_id: str,
+    trigger_kind: str,
+    started_at: str,
+) -> int:
+    """插入 ``cron_run_log`` 占位行（``status='running'``），返回行 id。
+
+    ``completed_at`` / ``duration_ms`` / ``output`` 留空待收尾时写入。调用方保证
+    cron schema 已就绪（刚 ``_claim_job`` 成功 ⇒ cron_jobs 表存在）。
+    """
+    kind = normalize_trigger_kind(trigger_kind)
+    with _tx() as conn:
+        cur = conn.execute(
+            """INSERT INTO cron_run_log
+               (job_id, status, started_at, trigger_kind, run_id)
+               VALUES (?, 'running', ?, ?, ?)""",
+            (job_id, started_at, kind, run_id),
+        )
+        return int(cur.lastrowid or 0)
+
+
 # ── 轮次记录读取（v1.7 §二）──────────────────────────────────
 # 一轮 = 一次唤醒 = 一次执行。``cron_run_log`` 每条 = 该任务的一轮，字段齐四项：
 #
