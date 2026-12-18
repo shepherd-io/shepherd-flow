@@ -794,7 +794,7 @@ def test_legacy_db_upgrade_keeps_archived_not_done(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
     monkeypatch.setattr(flow_db, "DB_PATH", path)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", path)
-    flow_db.ensure_schema()
+    flow_db.ensure_schema(check_baseline=False)
 
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row

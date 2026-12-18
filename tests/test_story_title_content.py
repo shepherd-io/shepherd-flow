@@ -95,8 +95,8 @@ class TestContentColumnMigration:
         conn.commit()
         conn.close()
 
-        # 幂等迁移
-        flow_db.ensure_schema()
+        # 幂等迁移（极简旧表 fixture：显式跳过基线闸门）
+        flow_db.ensure_schema(check_baseline=False)
 
         conn = sqlite3.connect(db_path)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(issues)")}

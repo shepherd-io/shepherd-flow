@@ -127,8 +127,8 @@ class TestRegistryColumns:
         finally:
             conn.close()
 
-        flow_db.ensure_schema()
-        flow_db.ensure_schema()  # 幂等：再跑一次不得抛 duplicate column
+        flow_db.ensure_schema(check_baseline=False)
+        flow_db.ensure_schema(check_baseline=False)  # 幂等：再跑一次不得抛 duplicate column
 
         cols = _columns(flow_db_path)
         assert "effective_layer" in cols and "owner_profile" in cols

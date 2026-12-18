@@ -185,8 +185,33 @@ def _ensure_schema_on(conn: sqlite3.Connection) -> None:
 
 
 def ensure_schema(db_path: str | None = None) -> None:
-    """确保 approval_requests 表存在 · Ensure approval_requests table exists."""
-    conn = _connect(db_path)
+    """确保 approval_requests 表存在 · Ensure approval_requests table exists.
+
+    flow.db 的初始化 / 迁移入口之一（审批表与 flow.db 同库）：在**任何 DDL 之前**
+    调用基线检测闸门。``unsupported`` / ``unknown`` 立即抛 ``schema_unsupported``，
+    不建表、不补列。
+
+    ``fresh``（空库 / 新库）不在这里只建 ``approval_requests`` 一张半截表 ——
+    交给 :func:`shepherd.flow.db.ensure_schema` 建到完整 latest schema，否则后续
+    ``flow.db.ensure_schema()`` 会把「只有审批表」的库判成 ``unknown``。
+    """
+    from shepherd.paths import get_flow_db_path
+    from shepherd.schema_baseline import STATE_FRESH, check_flow_schema_supported
+
+    path = os.path.expanduser(db_path or default_db_path() or get_flow_db_path())
+    detection = check_flow_schema_supported(path)
+    if detection.state == STATE_FRESH:
+        from shepherd.flow import db as flow_db
+
+        _ensure_parent_dir(path)
+        try:
+            flow_db.ensure_schema(path)
+        except sqlite3.OperationalError as exc:
+            raise ApprovalStorageError(
+                _unusable_message(f"无法打开数据库 {path}", str(exc))
+            ) from exc
+        return
+    conn = _connect(path)
     try:
         _ensure_schema_on(conn)
     finally:

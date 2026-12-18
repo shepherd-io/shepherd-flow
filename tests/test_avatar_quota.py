@@ -522,8 +522,8 @@ def test_legacy_rows_without_state_column_are_backfilled(env, monkeypatch):
     #   —— CREATE TABLE IF NOT EXISTS 不补列，索引语句却立刻引用它）
     monkeypatch.setattr(flow_db, "DB_PATH", legacy)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", legacy)
-    flow_db.ensure_schema()
-    flow_db.ensure_schema()          # 幂等
+    flow_db.ensure_schema(check_baseline=False)
+    flow_db.ensure_schema(check_baseline=False)  # 幂等
     indexes = {r["name"] for r in _raw(legacy, "PRAGMA index_list(avatar_incarnations)")}
     assert "idx_av_state" in indexes, "补列之后必须建好状态索引"
     assert AV.count_active(HOST) == 1, "老库里那条活跃行才是额度占用（1 条 = 号数 2）"

@@ -167,7 +167,7 @@ def test_legacy_projects_table_self_heals_to_solo(tmp_path, monkeypatch):
         if mod is not None:
             monkeypatch.setattr(mod, "DB_PATH", legacy)
             monkeypatch.setattr(mod, "FLOW_DB_PATH", legacy)
-    flow_db.ensure_schema()
+    flow_db.ensure_schema(check_baseline=False)
 
     assert "operating_mode" in _columns(legacy)
     row = _raw(
@@ -176,7 +176,7 @@ def test_legacy_projects_table_self_heals_to_solo(tmp_path, monkeypatch):
     assert row["operating_mode"] == "solo"
     assert P.get_project("project-legacy01").operating_mode == "solo"
     # 幂等：再跑一遍不炸（补列是有则跳过，不是无脑 ALTER）
-    flow_db.ensure_schema()
+    flow_db.ensure_schema(check_baseline=False)
 
 
 def test_read_side_falls_back_to_solo_for_illegal_stored_value(tmp_path, monkeypatch):
@@ -208,7 +208,7 @@ def test_read_side_falls_back_to_solo_for_illegal_stored_value(tmp_path, monkeyp
         if mod is not None:
             monkeypatch.setattr(mod, "DB_PATH", legacy)
             monkeypatch.setattr(mod, "FLOW_DB_PATH", legacy)
-    flow_db.ensure_schema()
+    flow_db.ensure_schema(check_baseline=False)
 
     assert P.get_project("project-dirty01").operating_mode == "solo"
     assert P.list_projects()[0].operating_mode == "solo"

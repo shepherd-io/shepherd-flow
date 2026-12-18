@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from shepherd import schema_baseline
 from shepherd.flow import _sqlite_guard as guard
 
 #: 就绪探针要求存在的表（API 读面 + 鉴权面）。缺任一张 ⇒ 迁移没跑完。
@@ -297,17 +298,65 @@ def gate_report(conn: sqlite3.Connection | None) -> dict[str, Any]:
     }
 
 
+def _detect_baseline(
+    conn: sqlite3.Connection | None, db_path: str | Path | None = None
+) -> schema_baseline.FlowSchemaDetection | None:
+    """flow.db 迁移支持基线检测（只读）。无可检测路径（内存库）⇒ ``None``。"""
+    path = str(db_path or "").strip()
+    if not path and conn is not None:
+        path = schema_baseline.connection_main_path(conn)
+    if not path:
+        return None
+    return schema_baseline.detect_flow_schema(path)
+
+
+def _baseline_summary(detection: schema_baseline.FlowSchemaDetection | None) -> dict[str, Any] | None:
+    """``/ready`` 里的安全摘要（不含库路径/凭据）。"""
+    if detection is None:
+        return None
+    summary: dict[str, Any] = {
+        "state": detection.state,
+        "reason": detection.reason,
+        "baseline_version": schema_baseline.MIN_SUPPORTED_SCHEMA,
+        "upgradable": detection.upgradable,
+    }
+    if detection.missing_markers:
+        summary["missing_markers"] = list(detection.missing_markers)
+    return summary
+
+
+def _apply_baseline_gate(
+    report: dict[str, Any], detection: schema_baseline.FlowSchemaDetection | None
+) -> None:
+    """``unsupported`` / ``unknown`` ⇒ 强制 not ready + 稳定错误码 + 安全 details。"""
+    if detection is None or detection.upgradable:
+        return
+    report["ready"] = False
+    report["error_code"] = schema_baseline.CODE_SCHEMA_UNSUPPORTED
+    report["details"] = schema_baseline.schema_unsupported_details(detection)
+    report["warnings"].append(
+        f"{schema_baseline.CODE_SCHEMA_UNSUPPORTED}: "
+        f"{detection.state}/{detection.reason}；{report['details']['upgrade_hint']}"
+    )
+
+
 def readiness(
     conn: sqlite3.Connection | None,
     *,
     strict_readonly: bool,
     directory: str | Path | None = None,
     error: str = "",
+    db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """就绪判据：**读面齐全 + 迁移已应用**（两件事都如实回报，不做「大概齐」）。
+    """就绪判据：**读面齐全 + 迁移已应用 + schema 在支持基线内**（不做「大概齐」）。
 
     账本表不存在时按**读面**判定（仓储内 ``ensure_schema()`` 路径从不写账本，
     拿账本缺失当不健康会给出假阴性），但响应里 ``basis`` 必须写明是 ``surface``。
+
+    ``unsupported`` / ``unknown`` 基线状态（见 ``shepherd.schema_baseline``）⇒
+    ``ready=False`` + ``error_code=schema_unsupported`` + 安全 ``details``
+    （``baseline_version`` / ``detected`` / ``reason`` / ``upgrade_hint``，
+    不含路径与凭据）；即便读面齐全也不会判就绪。
 
     另附**归属体检**（``agent_key_owner`` + ``warnings``）：``agent_keys`` 里 owner 为空的
     active 行**不影响就绪**（认证照旧），但会让验收独立性按 ``owner_unknown`` 全拒 ——
@@ -323,14 +372,20 @@ def readiness(
         "missing_migrations": [],
         "agent_key_owner": agent_key_owner_report(conn),
         "warnings": [],
+        "error_code": "",
+        "details": {},
     }
     report["warnings"] = _owner_warnings(report["agent_key_owner"])
     report["gate"] = gate_report(conn)
+    baseline = _detect_baseline(conn, db_path)
+    report["schema_baseline"] = _baseline_summary(baseline)
     missing = missing_surface(conn)
     report["missing"] = missing
     if conn is None:
         # 「打不开」不是「缺表」：别把 I/O / 权限 / WAL 问题引导成跑迁移
         report["missing_basis"] = "io_error" if report["error"] else "database"
+        report["ready"] = False
+        _apply_baseline_gate(report, baseline)
         return report
     report["missing_basis"] = "schema" if missing else ""
 
@@ -339,6 +394,7 @@ def readiness(
     if applied is None:
         report["basis"] = "surface"
         report["ready"] = not missing
+        _apply_baseline_gate(report, baseline)
         return report
 
     report["applied_migrations"] = sorted(applied)
@@ -346,6 +402,7 @@ def readiness(
     required = [v for v in shipped if v >= 23]
     report["missing_migrations"] = [v for v in required if v not in applied]
     report["ready"] = not missing and not report["missing_migrations"]
+    _apply_baseline_gate(report, baseline)
     return report
 
 

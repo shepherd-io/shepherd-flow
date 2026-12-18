@@ -28,6 +28,7 @@ import sys
 import threading
 from collections.abc import Sequence
 
+from shepherd import schema_baseline
 from shepherd.api import db as db_access
 from shepherd.api.app import SERVICE_VERSION, ApiApp, Config, contract_coverage
 from shepherd.api.server import DEFAULT_HOST, DEFAULT_PORT, serve
@@ -92,6 +93,7 @@ def _readiness(config: Config) -> dict:
         report = db_access.readiness(
             conn, strict_readonly=readonly,
             error="" if conn is not None else _probe_db_error(config.resolved_db_path()),
+            db_path=config.resolved_db_path(),
         )
     finally:
         db_access.close_quietly(conn)
@@ -125,6 +127,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = _readiness(config)
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
         return 0 if report.get("ready") else 1
+
+    preflight = _readiness(config)
+    if preflight.get("error_code") == schema_baseline.CODE_SCHEMA_UNSUPPORTED:
+        # flow.db 低于支持基线 / 无法判定 ⇒ 拒绝起服务（不能静默监听后再 /ready 503）。
+        from shepherd.api import errors
+
+        envelope = errors.schema_unsupported(preflight.get("details") or {}).envelope(
+            "api-startup"
+        )
+        print(json.dumps(envelope, ensure_ascii=False, sort_keys=True), file=sys.stderr, flush=True)
+        return 1
 
     log_sink = None if args.quiet else (lambda line: print(line, file=sys.stderr, flush=True))
     server = serve(ApiApp(config), host=args.host, port=args.port, log_sink=log_sink)

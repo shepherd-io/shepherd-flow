@@ -23,11 +23,22 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from shepherd.paths import get_flow_db_path
 
 #: 升级支持窗口的下限：产品 schema 号（= migrations 最大迁移号）低于它即 unsupported。
 MIN_SUPPORTED_SCHEMA: int = 43
+
+#: 稳定错误码（与 ``api/errors.CODE_SCHEMA_UNSUPPORTED`` 同一字面量）。
+CODE_SCHEMA_UNSUPPORTED = "schema_unsupported"
+
+#: 可操作的升级提示（不含路径 / 凭据 / 内部栈信息）。
+UPGRADE_HINT = "先升级到 0.2.0 再升级当前版本"
+UPGRADE_HINT_UNKNOWN = (
+    "先人工确认并修复 flow.db 结构（schema 无法判定）；若是 0.2.0 之前的旧库，"
+    "先升级到 0.2.0 再升级当前版本"
+)
 
 # ── 四态 ──
 STATE_FRESH = "fresh"
@@ -122,8 +133,26 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def _read_schema(path: str) -> tuple[set[str], dict[str, set[str]]]:
-    """只读打开 ``path``，返回（全部表名，业务表 → 列名集合）。写操作无从发生。"""
+def connection_main_path(conn: sqlite3.Connection) -> str:
+    """已打开连接的主库文件路径；内存库 / 读不到 ⇒ ``""``（只读 PRAGMA，无副作用）。"""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        return ""
+    for row in rows:
+        if str(row[1] or "") == "main":
+            return str(row[2] or "")
+    return ""
+
+
+def _read_schema(
+    path: str, column_tables: set[str] | None = None
+) -> tuple[set[str], dict[str, set[str]]]:
+    """只读打开 ``path``，返回（全部表名，指定业务表 → 列名集合）。写操作无从发生。
+
+    ``column_tables`` 省略时取全部非内部业务表；传入后只对关心的表跑
+    ``PRAGMA table_info``（检测路径只关心 flow 核心表 —— 健康库上少几十次查询）。
+    """
     uri = Path(path).resolve().as_uri()
     conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
     try:
@@ -136,6 +165,8 @@ def _read_schema(path: str) -> tuple[set[str], dict[str, set[str]]]:
         columns: dict[str, set[str]] = {}
         for table in tables:
             if table.startswith(_INTERNAL_TABLE_PREFIX):
+                continue
+            if column_tables is not None and table not in column_tables:
                 continue
             columns[table] = {
                 str(row[1])
@@ -160,7 +191,7 @@ def detect_flow_schema(
         return FlowSchemaDetection(STATE_FRESH, REASON_DB_MISSING)
 
     try:
-        tables, columns = _read_schema(db_path)
+        tables, columns = _read_schema(db_path, set(FLOW_CORE_TABLES))
     except (sqlite3.Error, OSError) as exc:
         return FlowSchemaDetection(
             STATE_UNKNOWN,
@@ -209,3 +240,57 @@ def detect_flow_schema(
         REASON_BASELINE_MARKERS_MISSING,
         missing_markers=missing_markers,
     )
+
+
+def schema_unsupported_details(detection: FlowSchemaDetection) -> dict[str, Any]:
+    """``schema_unsupported`` 的安全 details（只有可操作事实；无路径 / 凭据 / 栈）。"""
+    body: dict[str, Any] = {
+        "baseline_version": MIN_SUPPORTED_SCHEMA,
+        "detected": detection.state,
+        "reason": detection.reason,
+        "upgrade_hint": (
+            UPGRADE_HINT if detection.state == STATE_UNSUPPORTED else UPGRADE_HINT_UNKNOWN
+        ),
+    }
+    if detection.missing_markers:
+        body["missing_markers"] = list(detection.missing_markers)
+    return body
+
+
+class SchemaUnsupportedError(RuntimeError):
+    """flow.db schema 低于支持基线或无法判定 ⇒ 拒绝任何 DDL（fail closed）。
+
+    只在**检测之后、任何 DDL 之前**抛出：调用方（``flow/db.py::ensure_schema`` /
+    ``approval/engine.py::ensure_schema``）拿到它时库 schema 一个字节都没变。``details()`` 只带可操作事实，
+    不含库路径、凭据或内部细节（``FlowSchemaDetection.detail`` 也不进 details）。
+    """
+
+    code = CODE_SCHEMA_UNSUPPORTED
+
+    def __init__(self, detection: FlowSchemaDetection):
+        if detection.upgradable:
+            raise ValueError("SchemaUnsupportedError requires unsupported/unknown detection")
+        self.detection = detection
+        self.baseline_version = MIN_SUPPORTED_SCHEMA
+        self.detected = detection.state
+        self.reason = detection.reason
+        self.upgrade_hint = (
+            UPGRADE_HINT if detection.state == STATE_UNSUPPORTED else UPGRADE_HINT_UNKNOWN
+        )
+        super().__init__(f"{CODE_SCHEMA_UNSUPPORTED}: {detection.state} ({detection.reason})")
+
+    def to_details(self) -> dict[str, Any]:
+        return schema_unsupported_details(self.detection)
+
+
+def check_flow_schema_supported(
+    path: str | os.PathLike[str] | None = None,
+) -> FlowSchemaDetection:
+    """只读检测 + fail closed：``unsupported`` / ``unknown`` ⇒ 抛 :class:`SchemaUnsupportedError`。
+
+    ``fresh`` / ``supported`` 原样返回检测结果。调用方必须在**任何 DDL 之前**调用。
+    """
+    detection = detect_flow_schema(path)
+    if not detection.upgradable:
+        raise SchemaUnsupportedError(detection)
+    return detection

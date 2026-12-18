@@ -149,14 +149,15 @@ class TestDbArchiveLifecycle:
 
         monkeypatch.setattr(flow_db, "DB_PATH", db_path)
         monkeypatch.setattr(flow_db, "FLOW_DB_PATH", db_path)
-        flow_db.ensure_schema()
+        # 极简旧表 fixture：显式跳过基线闸门，专门测试 ALTER 补列分支
+        flow_db.ensure_schema(check_baseline=False)
 
         conn = sqlite3.connect(db_path)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(issues)")}
         conn.close()
         assert "archived_at" in cols
         # 幂等：再跑一次不报错
-        flow_db.ensure_schema()
+        flow_db.ensure_schema(check_baseline=False)
 
 
 # ═══════════════════════════════════════════════════════════

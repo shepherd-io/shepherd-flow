@@ -666,7 +666,22 @@ def _migrate_issue_parent_column(conn: sqlite3.Connection) -> None:
         )
 
 
-def ensure_schema(path: str | None = None) -> None:
+def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> None:
+    """幂等建表 / 补列 / 迁移 flow.db。
+
+    升级闸门：``check_baseline`` 为真（**生产默认**）时，在**任何 DDL 之前**调用
+    :func:`shepherd.schema_baseline.check_flow_schema_supported`：``fresh`` /
+    ``supported`` 照旧建库 / 升级；``unsupported`` / ``unknown`` 立即抛
+    :class:`~shepherd.schema_baseline.SchemaUnsupportedError`（错误码
+    ``schema_unsupported``），不会建表、补列、建索引，库 schema 完全不变。
+
+    ``check_baseline=False`` 是**仅测试 / 内部**的显式 opt-out（构造极简旧表 fixture
+    测试 ALTER 分支时使用）；没有环境变量绕过开关。
+    """
+    if check_baseline:
+        from shepherd.schema_baseline import check_flow_schema_supported
+
+        check_flow_schema_supported(os.path.expanduser(str(path or DB_PATH)))
     conn = _connect(path)
     _migrate_issue_table_names(conn)
     _migrate_issue_column_names(conn)

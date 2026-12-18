@@ -144,7 +144,7 @@ def test_legacy_projects_table_self_heals_to_empty_display_name(tmp_path, monkey
         if mod is not None:
             monkeypatch.setattr(mod, "DB_PATH", legacy)
             monkeypatch.setattr(mod, "FLOW_DB_PATH", legacy)
-    flow_db.ensure_schema()
+    flow_db.ensure_schema(check_baseline=False)
 
     assert "display_name" in _columns(legacy)
     row = _raw(legacy, "SELECT display_name FROM projects WHERE id = 'project-legacy02'")[0]
@@ -153,7 +153,7 @@ def test_legacy_projects_table_self_heals_to_empty_display_name(tmp_path, monkey
     project = P.get_project("project-legacy02")
     assert project.display_name == ""
     assert project.label == "老项目名"
-    flow_db.ensure_schema()  # 幂等：再跑一遍不炸
+    flow_db.ensure_schema(check_baseline=False)  # 幂等：再跑一遍不炸
 
 
 def test_migration_042_adds_the_column_without_backfill(tmp_path):
