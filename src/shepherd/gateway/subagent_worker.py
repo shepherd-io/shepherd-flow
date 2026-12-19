@@ -1,14 +1,15 @@
-"""gateway 内 subagent worker（0.3.2 · #231-b）：消费 ``kind=subagent`` 的 queued run。
+"""gateway 内 subagent worker（0.3.2 · #231-b/#231-c）：消费 ``kind=subagent`` 的 queued run。
 
-Design: docs/design/agent-branches.md（§20 子智能体 worker · 只读执行闭环）
+Design: docs/design/agent-branches.md（§20 子智能体 worker · §21 executor 与
+``worktree_isolation`` 开关）。
 
 职责边界 · Boundaries
     - **同一 gateway 进程内的后台 worker**（daemon 线程 + 自己的 asyncio 循环，与
       ``cron/scheduler.py::start_cron_scheduler`` 同款启动形态）；不新增 systemd unit。
     - 只 claim ``kind=subagent`` 且 ``owner_profile == 当前 profile`` 的 run；
       **绝不碰 ``manual`` / ``cron``**（候选查询与 claim 前的双重校验都在这里）。
-    - 只消费当前已开放的**只读 route**（``reviewer`` / ``researcher``）。``executor``
-      留给 #231-c：**不 claim、不执行**（留在队列里，由后续切片接管）。
+    - 消费已开放的 route：``reviewer`` / ``researcher``（只读）与 ``executor``
+      （#231-c：可写文件 / 跑命令）。
     - 复用现有 lease（90s）/ heartbeat（30s）/ ``finish_attempt`` 与
       ``core/loop.py::agent_loop_outcome``；不新建调度器、不新增表 / 列 / 迁移。
 
@@ -21,11 +22,17 @@ Design: docs/design/agent-branches.md（§20 子智能体 worker · 只读执行
     4. 按 route + 冻结权限（``route_snapshot.permissions``）构造**显式白名单**工具
        注册表（默认拒绝）：白名单外的工具根本不在 registry 里 ⇒ 模型看不见；
        硬调 ⇒ 失败 + 留痕（``ToolCallRecord`` + 审计）。
-    5. 用 ``agent_loop_outcome`` 以**独立空白上下文**跑（不带父对话、不加载 profile
+    5. **执行作用域**（#231-c，``contextvars``，随 asyncio 任务 / 线程传播）：
+       - 工作区锚点 = ``branch.workspace_ref``（绑了 branch 的 worktree run）或项目工程
+         路径（无 worktree 的 executor run）；都没有 ⇒ 默认工作区；
+       - 项目上下文**暂停**（不借用父会话「当前 Story」的项目绑定）；
+       - **交互式审批暂停**：需要人类点头的调用直接拒绝（可恢复失败），不阻塞子 run
+         （对齐 Hermes 的 ``subagent_auto_approve=false``）。
+    6. 用 ``agent_loop_outcome`` 以**独立空白上下文**跑（不带父对话、不加载 profile
        SOUL、不注入技能目录）：system prompt 只描述子智能体角色与 route。
-    6. 步骤边界（工具调用）写 ``run.progress``（只写步骤摘要，不写 CoT）；心跳每 30s
+    7. 步骤边界（工具调用）写 ``run.progress``（只写步骤摘要，不写 CoT）；心跳每 30s
        续租；``interrupt_provider`` 在步骤边界检查 run 是否被取消 / 租约是否丢失。
-    7. 收尾：
+    8. 收尾：
        - 成功 ⇒ ``run.result``（截断 8000，敏感模式检查）与 ``finish_attempt(succeeded)``
          在同一事务里落库；
        - 失败（异常 / 非正常退出 / 空结果 / 结果命中凭据模式）⇒ **不写结果**，
@@ -33,17 +40,24 @@ Design: docs/design/agent-branches.md（§20 子智能体 worker · 只读执行
        - 取消 ⇒ ``cancel_run`` 已写成事实（run/attempt 都是 cancelled 终态）⇒ worker
          只停手，**不写**任何终态；
        - 租约丢失（心跳 ``stale_attempt``）⇒ 旧 attempt 已无写权 ⇒ 停手，不写终态。
+    9. **worktree 处置**（#231-c · 设计 §7，只对绑了 branch 的 run）：成功后无新
+       commit 且工作树干净 ⇒ 回收 worktree + 分支置 ``discarded``；有改动 ⇒ **保留**
+       分支（不自动合并，由父 agent / 其它任务 review + merge）。两种结果都写
+       ``run.branch_outcome`` 事件（``kept`` / ``reclaimed``）。
 
 工具白名单 · Tool whitelist（设计 §6 · 默认拒绝）
     - ``read``：``read_file`` / ``search_files`` / ``web_search``
       —— ``reviewer`` = 只读审阅（**不含** ``web_search``：route 描述是「读取与分析，
       不修改文件」，无联网语义）；``researcher`` = 只读调研（含 ``web_search``：
-      描述明确写「检索资料与联网阅读」）。
+      描述明确写「检索资料与联网阅读」）；``executor`` 也保留 read 分子。
     - ``write``：``write_file`` / ``patch_tool``；``exec``：``terminal`` / ``process``
-      —— 只属 #231-c 的 executor route；本切片的只读 route 白名单里没有它们，
-      分子（permission → tools）已按设计 §6 登记好，executor 切片直接复用。
+      —— 只属 ``executor`` route：只读 route 的白名单里没有它们。
     - 未分类 / 未知工具：不注入；``subagent`` 工具**不注册**（depth 还有服务端校验
       兜底：``create_subagent_run`` 对 depth>=1 的父 run 直接拒）。
+    - **工作区围栏**（#231-c）：绑了 worktree 的 run，写类工具（``write_file`` /
+      ``patch`` / ``terminal`` 的 ``workdir``）的目标路径必须在 worktree 内，越界
+      ⇒ 直接拒绝（可恢复失败）；``classify_tool_risk`` 判为 ``dangerous`` 的命令
+      同样直接拒绝（审批默认拒绝的执行面）。
 """
 
 from __future__ import annotations
@@ -73,13 +87,23 @@ DEFAULT_CONCURRENCY = 3
 DEFAULT_POLL_INTERVAL = 0.5
 #: 心跳周期 = 生命周期同真源（30s 心跳 / 90s lease）。
 HEARTBEAT_INTERVAL_S = lifecycle.HEARTBEAT_INTERVAL_MS / 1000.0
-#: 当前切片**可消费**的只读 route。
-SUPPORTED_ROUTES: tuple[str, ...] = ("reviewer", "researcher")
+#: 当前切片**可消费**的 route（真源 = 生命周期层的公共 route 表）。
+SUPPORTED_ROUTES: tuple[str, ...] = tuple(lifecycle.SUBAGENT_ROUTES)
 
 #: route → 显式工具白名单（默认拒绝；不在表里 = 没有工具）。
 ROUTE_TOOLS: dict[str, tuple[str, ...]] = {
     "reviewer": ("read_file", "search_files"),
     "researcher": ("read_file", "search_files", "web_search"),
+    # #231-c：executor = read + write + exec（设计 §6 的三个权限分子）。
+    "executor": (
+        "read_file",
+        "search_files",
+        "web_search",
+        "write_file",
+        "patch_tool",
+        "terminal",
+        "process",
+    ),
 }
 
 #: 权限分子 → 工具（设计 §6）：route 的冻结权限与 route 白名单取交集才生效。
@@ -94,7 +118,10 @@ CODE_PROMPT_MISSING = "subagent_prompt_missing"
 CODE_EMPTY_RESULT = "subagent_empty_result"
 CODE_EXECUTION_FAILED = "subagent_execution_failed"
 CODE_RESULT_SECRET = "subagent_result_secret_detected"
-#: 未开放的 route（executor 等）—— 防御性：正常路径不 claim，不走这里。
+#: #231-c：绑了 branch 的 run 找不到可用的 worktree（分支行缺失 / workspace_ref 空 /
+#: 目录已被删）—— fail closed，绝不在「以为在 worktree 里」的情况下跑共享工作区。
+CODE_BRANCH_WORKSPACE_MISSING = "subagent_branch_workspace_missing"
+#: 未开放的 route（防御性：正常路径不 claim，不走这里）。
 CODE_ROUTE_UNSUPPORTED = lifecycle.CODE_ROUTE_UNAVAILABLE
 REASON_ROUTE_NOT_AVAILABLE = "route_not_available"
 
@@ -112,11 +139,32 @@ Role: {description}
 Rules:
 - Your context is fresh and isolated: you do not see the parent conversation or its history.
   Work only from the task prompt below.
-- Your tools are read-only. You cannot modify files, run commands, send messages, or spawn other agents.
+{tool_policy}
 - The final message you return is the deliverable: a concise, self-contained answer or findings
   that the parent agent can use directly. Do not include private reasoning traces or credentials.
 - If the task cannot be completed with the tools you have, say so plainly instead of guessing.
 """
+
+#: 只读 route 的工具说明（reviewer / researcher）。
+READ_ONLY_TOOL_POLICY = (
+    "- Your tools are read-only. You cannot modify files, run commands, send messages, "
+    "or spawn other agents."
+)
+#: executor 的工具说明（#231-c：可写 / 可执行，但审批默认拒绝 + 工作区围栏）。
+EXECUTOR_TOOL_POLICY = (
+    "- You can read files, write/patch files, and run shell commands inside your workspace.\n"
+    "- Actions that would need a human approval are DENIED automatically (fail closed): if a call\n"
+    "  is refused, adapt your plan — do not retry waiting for approval, nobody will approve it.\n"
+    "- Stay inside your workspace: paths outside it are refused.\n"
+    "- You cannot send messages to people or spawn other agents."
+)
+
+
+def tool_policy_text(route: str) -> str:
+    """route 对应的工具说明段（executor 与只读 route 的边界不同）。"""
+    if str(route or "").strip() == "executor":
+        return EXECUTOR_TOOL_POLICY
+    return READ_ONLY_TOOL_POLICY
 
 
 # ── flow.db 事务（不用 ``@contextmanager``：LifecycleError 是 frozen dataclass）──
@@ -190,17 +238,94 @@ def allowed_tools(route: str, permissions: Iterable[str] = ()) -> tuple[str, ...
 
 
 def _builtin_tool_defs() -> dict[str, dict[str, Any]]:
-    """白名单里允许出现的**内置只读工具**定义（唯一来源：``shepherd.tools``）。"""
+    """白名单里允许出现的**内置工具**定义（唯一来源：``shepherd.tools``）。"""
     from .. import tools as tools_pkg
 
     return {
         "read_file": tools_pkg.read_file,
         "search_files": tools_pkg.search_files_tool,
         "web_search": tools_pkg.web_search,
+        # #231-c · executor 的写 / 执行分子（只读 route 的白名单里没有它们 ⇒ 不注册）
+        "write_file": tools_pkg.write_file,
+        "patch_tool": tools_pkg.patch_tool,
+        "terminal": tools_pkg.terminal,
+        "process": tools_pkg.process,
     }
 
 
-def build_route_registry(route: str, permissions: Iterable[str] = ()) -> Any:
+#: 绑了 worktree 的 run 里**受工作区围栏约束**的工具 → 取哪个参数当目标路径。
+#: ``terminal`` 的 ``workdir`` 是这个工具的 cwd（省略 = 工作区根，由 handler 钉住）。
+WORKSPACE_FENCED_PARAMS: dict[str, str] = {
+    "write_file": "path",
+    "patch_tool": "path",
+    "terminal": "workdir",
+}
+
+
+def _inside_workspace(path: Any, workspace_root: str) -> bool:
+    """``path`` 是否落在 ``workspace_root`` 内（相对路径按 ``workspace_root`` 解析）。"""
+    import os
+
+    raw = str(path or "").strip()
+    if not raw:
+        return True  # 省略 ⇒ 由工具 handler 钉在工作区根/当前锚点
+    root = os.path.realpath(os.path.expanduser(str(workspace_root)))
+    candidate = raw if os.path.isabs(os.path.expanduser(raw)) else os.path.join(root, raw)
+    resolved = os.path.realpath(os.path.expanduser(candidate))
+    return resolved == root or resolved.startswith(root + os.sep)
+
+
+def _fence_tool(
+    name: str, definition: dict[str, Any], workspace_root: str
+) -> dict[str, Any]:
+    """给写类工具套上**工作区围栏 + 危险命令拒绝**（#231-c：worktree run 不得越界）。
+
+    两道闸门都在 handler 之前（可恢复失败：返回一段工具结果文字，模型看得到、能改计划）：
+      1. **围栏**：``WORKSPACE_FENCED_PARAMS`` 里的路径参数必须落在 ``workspace_root`` 内；
+      2. **危险操作拒绝**（审批默认拒绝的执行面）：``approval.classify_tool_risk`` 判成
+         ``dangerous`` 的调用直接拒绝（子智能体不等人点头）。
+    拒绝**不发审批卡、不阻塞**：run 继续，模型拿到拒绝理由后自己决定下一步。
+    """
+    param_key = WORKSPACE_FENCED_PARAMS.get(name)
+    original = definition.get("handler")
+    if original is None:  # pragma: no cover - 内置工具定义必带 handler
+        raise ValueError(f"{name}: 工具定义没有 handler，无法加围栏")
+
+    async def fenced(**kwargs: Any) -> str:
+        if param_key:
+            target = kwargs.get(param_key)
+            if not _inside_workspace(target, workspace_root):
+                return (
+                    f"[blocked] {name}: path {target!r} is outside this subagent's "
+                    f"workspace; only paths inside the worktree are allowed."
+                )
+        try:
+            from ..security.approval import RiskLevel, classify_tool_risk
+
+            risk = classify_tool_risk(name, kwargs, workspace=workspace_root)
+        except Exception:  # noqa: BLE001 - 判不出来 ⇒ fail closed（拒绝，不猜「安全」）
+            return (
+                f"[blocked] {name}: risk could not be classified in a subagent scope — "
+                "denied (fail closed)."
+            )
+        if risk == RiskLevel.DANGEROUS:
+            return (
+                f"[blocked] {name}: this action requires human approval, which a subagent "
+                "cannot obtain — denied (fail closed). Use a safer command."
+            )
+        return await original(**kwargs)
+
+    wrapped = dict(definition)
+    wrapped["handler"] = fenced
+    return wrapped
+
+
+def build_route_registry(
+    route: str,
+    permissions: Iterable[str] = (),
+    *,
+    workspace_root: str = "",
+) -> Any:
     """按 route 权限构造**收窄后的工具注册表**（显式白名单，默认拒绝）。
 
     🔴 收窄是**结构性**的：「让它做不了」而不是「叫它别做」——
@@ -208,6 +333,9 @@ def build_route_registry(route: str, permissions: Iterable[str] = ()) -> Any:
     ``send_message`` / ``db_query`` / ``session_search`` / ``subagent`` / issue /
     project / cron …）**根本不注册** ⇒ ``get_schemas()`` 里不出现；硬调只拿到
     「未注册」失败回复并留痕（``ToolCallRecord`` + 审计）。
+
+    ``workspace_root`` 非空 ⇒ 写类工具再套一层**工作区围栏 + 危险操作拒绝**
+    （worktree 隔离的 run 不得写到 worktree 外；见 :func:`_fence_tool`）。
     """
     from ..tools.registry import ToolRegistry
 
@@ -216,6 +344,8 @@ def build_route_registry(route: str, permissions: Iterable[str] = ()) -> Any:
     for name in allowed_tools(route, permissions):
         definition = defs.get(name)
         if definition is not None:
+            if workspace_root and name in WORKSPACE_FENCED_PARAMS:
+                definition = _fence_tool(name, definition, workspace_root)
             registry.register(definition)
     return registry
 
@@ -225,7 +355,9 @@ def build_fresh_context(route: str, description: str = "") -> Any:
     from ..context.builder import AgentContext
 
     text = SUBAGENT_SYSTEM_PROMPT.format(
-        route=str(route or ""), description=str(description or "")
+        route=str(route or ""),
+        description=str(description or ""),
+        tool_policy=tool_policy_text(route),
     )
     return AgentContext(system_parts=[text], messages=[])
 
@@ -270,6 +402,12 @@ class SubagentJob:
     llm_model: str
     llm_provider: str = ""
     context_mode: str = "spawn"
+    #: #231-c：worktree 隔离的 run 绑的分支（无 ⇒ 共享工作区执行）。
+    branch_id: str = ""
+    #: #231-c：执行作用域的工作区锚点 —— ``branch.workspace_ref``（worktree run）
+    #: 或项目工程路径（无 worktree 的 executor run）；空 ⇒ 默认工作区。
+    workspace_root: str = ""
+    project_id: str = ""
 
 
 @dataclass
@@ -386,6 +524,42 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit]
 
 
+def _worktree_state(path: str) -> tuple[bool, str]:
+    """读 worktree 的 ``(dirty, head_commit)``（#231-c · 成功后处置分支的判据）。
+
+    读不出来（目录不在 / git 报错）⇒ 保守地当 ``dirty=True`` —— 宁可保留分支，
+    绝不把可能有改动的分支回收掉。
+    """
+    import subprocess
+
+    worktree = str(path or "").strip()
+    if not worktree or not os.path.isdir(worktree):
+        return True, ""
+    head = ""
+    try:
+        rev = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if rev.returncode == 0:
+            head = rev.stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if status.returncode != 0:
+            return True, head
+        return bool(status.stdout.strip()), head
+    except Exception:  # noqa: BLE001 - 判不出来 ⇒ 当「有改动」保守处理
+        return True, head
+
+
 def _default_runner_factory() -> Callable[[SubagentJob, RunHooks], Awaitable[Any]]:
     """默认 runner：用现有 agent loop 以独立空白上下文跑子 run。"""
 
@@ -393,7 +567,12 @@ def _default_runner_factory() -> Callable[[SubagentJob, RunHooks], Awaitable[Any
         from ..core.loop import agent_loop_outcome
 
         config = build_run_config(job.owner_profile, job.llm_model)
-        registry = build_route_registry(job.route, job.permissions)
+        # #231-c：绑了 branch 的 run ⇒ 写类工具套工作区围栏（不得写到 worktree 外）。
+        registry = build_route_registry(
+            job.route,
+            job.permissions,
+            workspace_root=job.workspace_root if job.branch_id else "",
+        )
         ctx = build_fresh_context(job.route, job.route_description)
         outcome = await agent_loop_outcome(
             job.prompt,
@@ -579,6 +758,13 @@ class SubagentWorker:
             snapshot = run_after.get("route_snapshot") or {}
             if not isinstance(snapshot, dict):
                 snapshot = {}
+            # #231-c · 执行作用域：worktree 隔离的 run 锚到 branch.workspace_ref；
+            # 没有 branch 的 executor run 锚到项目工程路径（共享工作区，父 agent 的
+            # 真实工作目录）。都缺 ⇒ 空（默认工作区）。
+            project_id = str(run_after.get("project_id") or "").strip()
+            branch_id, workspace_root = self._resolve_execution_workspace(
+                conn, run_after, route=role, project_id=project_id
+            )
             return SubagentJob(
                 run_id=str(run_after["run_id"]),
                 attempt_id=attempt_id,
@@ -597,7 +783,48 @@ class SubagentWorker:
                     or run_after.get("context_mode")
                     or ""
                 ),
+                branch_id=branch_id,
+                workspace_root=workspace_root,
+                project_id=project_id,
             )
+
+    def _resolve_execution_workspace(
+        self,
+        conn: Any,
+        run: dict[str, Any],
+        *,
+        route: str,
+        project_id: str,
+    ) -> tuple[str, str]:
+        """run 行 → ``(branch_id, workspace_root)``（#231-c · 执行作用域锚点）。
+
+        - 绑了 ``branch_id`` ⇒ 锚到 ``branch.workspace_ref``（worktree 路径）；分支行
+          缺失 / ``workspace_ref`` 为空 ⇒ 空串（``execute`` 会 fail closed）。
+        - 没有 ``branch_id`` 的 ``executor`` run ⇒ 锚到项目工程路径（共享工作区）：
+          父 agent 在该项目的真实工作目录就是这里。项目不是工程型 / 路径不可解析
+          ⇒ 空串（退回默认工作区，只影响「相对路径起点」，不涉及隔离承诺）。
+        - 只读 route 不设锚点（读文件走 ``read_file`` 自己的解析）。
+        """
+        from shepherd.flow import agent_branch_workspace as workspace_mod
+
+        branch_id = str(run.get("branch_id") or "").strip()
+        if branch_id:
+            try:
+                branch = store.get_branch(conn, branch_id) or {}
+            except Exception:  # noqa: BLE001 - 读不到分支 ⇒ 当缺失（execute 会 fail closed）
+                branch = {}
+            return branch_id, str(branch.get("workspace_ref") or "").strip()
+        if route == "executor" and project_id:
+            try:
+                return "", workspace_mod.resolve_project_repo(conn, project_id)
+            except Exception as exc:  # noqa: BLE001 - 非工程项目 / 无路径 ⇒ 默认工作区
+                logger.debug(
+                    "subagent worker: project=%s has no resolvable repo (%s); "
+                    "falling back to default workspace anchor",
+                    project_id,
+                    exc,
+                )
+        return "", ""
 
     # ── 进度 ──
 
@@ -737,6 +964,115 @@ class SubagentWorker:
 
     # ── 执行 ──
 
+    # ── 执行作用域（#231-c）──
+
+    def _enter_execution_scope(self, job: SubagentJob) -> dict[str, Any]:
+        """进入执行作用域：工作区锚点 + 暂停项目上下文 + 暂停交互式审批。
+
+        三个都是 ``contextvars``（随 asyncio 任务 / 线程传播），**不改进程环境变量** ——
+        gateway 里多个 worker 并发跑在同一进程，进程级 env 会串号。
+        """
+        from ..paths import set_run_workspace_override
+        from ..security.self_guard import suppress_approval_requests
+        from shepherd.flow import project_context as _project_context
+
+        tokens: dict[str, Any] = {
+            "workspace": None,
+            "project_scope": _project_context.suspend_project_scope(),
+            "approval": suppress_approval_requests(),
+        }
+        if job.workspace_root:
+            tokens["workspace"] = set_run_workspace_override(job.workspace_root)
+        return tokens
+
+    def _exit_execution_scope(self, tokens: dict[str, Any]) -> None:
+        """退出执行作用域（成对；顺序反过来还原）。"""
+        from ..paths import reset_run_workspace_override
+        from ..security.self_guard import restore_approval_requests
+        from shepherd.flow import project_context as _project_context
+
+        try:
+            if tokens.get("workspace") is not None:
+                reset_run_workspace_override(tokens["workspace"])
+            _project_context.restore_project_scope(tokens["project_scope"])
+            restore_approval_requests(tokens["approval"])
+        except Exception:  # pragma: no cover - 还原失败只留日志
+            logger.warning("subagent worker: exit execution scope failed", exc_info=True)
+
+    # ── worktree 处置（#231-c · 设计 §7）──
+
+    def _settle_branch_after_success(self, job: SubagentJob) -> dict[str, Any] | None:
+        """成功后处置 worktree：干净且无新 commit ⇒ 回收；有改动 ⇒ 保留（不自动合并）。
+
+        回收 = ``worktree remove`` + 删 git 分支 + 分支行置 ``discarded``。
+        保留 = 什么都不删，只记 ``run.branch_outcome``（``outcome="kept"``）。
+        任何一步出问题 ⇒ 保守地 **保留** 分支（绝不把有改动的分支删掉）。
+        """
+        if not job.branch_id:
+            return None
+        from shepherd.flow import agent_branch_workspace as workspace_mod
+
+        try:
+            with _FlowTx() as conn:
+                branch = store.get_branch(conn, job.branch_id) or {}
+                if not branch:
+                    logger.warning(
+                        "subagent worker: branch=%s row missing after success (run=%s)",
+                        job.branch_id,
+                        job.run_id,
+                    )
+                    return {"branch_id": job.branch_id, "outcome": "missing"}
+                worktree = str(branch.get("workspace_ref") or "").strip()
+                dirty, head = _worktree_state(worktree)
+                baseline = str(branch.get("base_snapshot_commit") or "").strip()
+                has_new_commits = bool(head) and bool(baseline) and head != baseline
+                outcome = "kept"
+                if not dirty and not has_new_commits and worktree:
+                    try:
+                        repo_root = workspace_mod.git_repo_root(
+                            workspace_mod.resolve_project_repo(conn, branch.get("project_id"))
+                        )
+                        workspace_mod.remove_worktree(repo_root, worktree, branch_id=job.branch_id)
+                        store.update_branch(
+                            conn,
+                            job.branch_id,
+                            expected_version=int(branch["version"]),
+                            state="discarded",
+                            now_ms=self.now_ms(),
+                            commit=False,
+                        )
+                        outcome = "reclaimed"
+                    except Exception:  # noqa: BLE001 - 回收失败 ⇒ 保留（不丢改动）
+                        logger.warning(
+                            "subagent worker: reclaim worktree failed for branch=%s",
+                            job.branch_id,
+                            exc_info=True,
+                        )
+                payload = {
+                    "branch_id": job.branch_id,
+                    "outcome": outcome,
+                    "head_commit": head,
+                    "dirty": dirty,
+                }
+                lifecycle.record_run_branch_outcome(
+                    conn,
+                    job.run_id,
+                    branch_id=job.branch_id,
+                    outcome=outcome,
+                    head_commit=head,
+                    dirty=dirty,
+                    actor_uid=job.owner_uid,
+                    now_ms=self.now_ms(),
+                )
+                return payload
+        except Exception:  # noqa: BLE001 - 处置是旁路：记账失败不得改写 run 的终态
+            logger.exception(
+                "subagent worker: branch settlement failed for run=%s branch=%s",
+                job.run_id,
+                job.branch_id,
+            )
+            return {"branch_id": job.branch_id, "outcome": "error"}
+
     async def execute(self, job: SubagentJob) -> dict[str, Any]:
         """执行一条已 claim 的 run，返回执行结局（测试 / 排障可读）。"""
         hooks = RunHooks(self, job)
@@ -755,16 +1091,34 @@ class SubagentWorker:
                 f"route={job.route} 尚未开放（{REASON_ROUTE_NOT_AVAILABLE}）",
             )
             return {"run_id": job.run_id, "outcome": "failed", "error_code": CODE_ROUTE_UNSUPPORTED}
+        # #231-c：绑了 branch 的 run 必须在自己的 worktree 里执行 —— worktree 不在了
+        # 就 fail closed，绝不「以为在 worktree 里」跑共享工作区。
+        if job.branch_id and not (
+            job.workspace_root and os.path.isdir(job.workspace_root)
+        ):
+            self._finish_failed(
+                job,
+                CODE_BRANCH_WORKSPACE_MISSING,
+                f"branch={job.branch_id} 的 worktree 不可用: "
+                f"{job.workspace_root or '(workspace_ref 为空)'}",
+            )
+            return {
+                "run_id": job.run_id,
+                "outcome": "failed",
+                "error_code": CODE_BRANCH_WORKSPACE_MISSING,
+            }
 
         self.write_progress(
             job,
             step="started",
-            summary=f"route={job.route} prompt_chars={len(job.prompt)}",
+            summary=f"route={job.route} prompt_chars={len(job.prompt)}"
+            + (f" branch={job.branch_id}" if job.branch_id else ""),
             percent=0,
         )
         heartbeat = asyncio.create_task(
             self._heartbeat_loop(job, hooks), name=f"subagent-hb:{job.run_id}"
         )
+        scope_tokens = self._enter_execution_scope(job)
         try:
             try:
                 raw = await self._runner(job, hooks)
@@ -814,15 +1168,23 @@ class SubagentWorker:
 
             # ④ 成功：结果 + 终态同事务（被 reclaim 的旧 attempt 会被拒 ⇒ 如实报 stale）
             finished = self._finish_succeeded(job, snippet)
-            if finished == "succeeded":
-                return {"run_id": job.run_id, "outcome": "succeeded"}
-            return {"run_id": job.run_id, "outcome": finished}
+            if finished != "succeeded":
+                return {"run_id": job.run_id, "outcome": finished}
+            # ⑤ #231-c：worktree run 的分支处置（干净无 commit ⇒ 回收；有改动 ⇒ 保留）
+            outcome_payload = self._settle_branch_after_success(job)
+            result_payload: dict[str, Any] = {"run_id": job.run_id, "outcome": "succeeded"}
+            if job.branch_id:
+                result_payload["branch_id"] = job.branch_id
+            if outcome_payload is not None:
+                result_payload["branch_outcome"] = outcome_payload.get("outcome", "")
+            return result_payload
         finally:
             heartbeat.cancel()
             try:
                 await heartbeat
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
+            self._exit_execution_scope(scope_tokens)
 
     # ── 调度（gateway 内后台循环）──
 

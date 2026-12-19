@@ -8,7 +8,8 @@
    ``{prompt, chars, context_mode}``），``worktree_isolation`` 等请求事实进
    ``run.created.request``。
 3. 五道闸门（错误路径 **不留 queued run**）：depth 超限、并发超限、未知 route、
-   ``executor`` 暂不可用、prompt 超长、``fork`` 拒绝、缺父 run 上下文。
+   ``executor`` 已开放（#231-c：worktree_isolation 默认 false）、prompt 超长、``fork``
+   拒绝、缺父 run 上下文。
 4. 不接受 provider / model / permissions 覆盖参数（registry 直接拒，未执行）。
 5. ``wait`` / ``result`` 对未完成 run 返回非终态；成功时取 ``run.result`` 摘要；
    失败时带稳定 ``error_code``；succeeded 但无结果 ⇒ ``subagent_no_result``。
@@ -309,18 +310,21 @@ def test_spawn_allows_new_child_after_one_is_terminal(flow: str) -> None:
     assert "run_id" in ok and ok["status"] == "queued"
 
 
-def test_spawn_rejects_unknown_route_and_pending_executor(flow: str) -> None:
+def test_spawn_rejects_unknown_route_and_accepts_executor(flow: str) -> None:
     parent = _parent_run(flow)
     subagent.set_run_context(run_id=parent["run_id"], owner_uid="u1")
     before = len(_run_rows(flow))
 
     unknown = _spawn(route="hacker", prompt="p")
     assert unknown["error"] == "route_not_found"
-
-    pending = _spawn(route="executor", prompt="p")
-    assert pending["error"] == "route_unavailable"
-    assert "route_not_available" in pending["message"] or "尚未开放" in pending["message"]
     assert len(_run_rows(flow)) == before
+
+    # #231-c：executor 已开放（worktree_isolation 默认 false ⇒ 不建分支）
+    ok = _spawn(route="executor", prompt="edit src/a.py")
+    assert ok["status"] == "queued" and ok["route"] == "executor"
+    assert "branch_id" not in ok
+    assert lifecycle.SUBAGENT_ROUTES_PENDING == ()
+    assert list(subagent.ROUTES) == list(lifecycle.SUBAGENT_ROUTES)
 
 
 def test_spawn_rejects_prompt_too_long_and_missing(flow: str) -> None:

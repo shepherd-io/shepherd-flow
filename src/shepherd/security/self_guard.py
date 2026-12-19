@@ -3428,6 +3428,31 @@ def session_agent_profile() -> str:
     return _session_agent_profile.get() or ""
 
 
+#: 审批请求暂停（**执行作用域**，ContextVar）· No interactive approval in this scope.
+#: 子智能体（subagent worker）没有可交互的人类审批通道：它触发的 P0 审批
+#: **必须直接拒绝**（fail closed、可恢复失败），绝不能发卡给某个人类会话死等 ——
+#: 那会让子 run 卡在 running 等待一个永远不来的点击。语义对齐「Hermes 子智能体
+#: 默认 auto-deny 危险操作（不 auto-approve）」。
+_APPROVAL_REQUESTS_SUPPRESSED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "shepherd_self_guard_approval_suppressed", default=False
+)
+
+
+def suppress_approval_requests() -> contextvars.Token:
+    """在当前执行上下文里停用交互式审批请求（子智能体作用域：直接拒绝）。"""
+    return _APPROVAL_REQUESTS_SUPPRESSED.set(True)
+
+
+def restore_approval_requests(token: contextvars.Token) -> None:
+    """还原 :func:`suppress_approval_requests`（成对使用）。"""
+    _APPROVAL_REQUESTS_SUPPRESSED.reset(token)
+
+
+def approval_requests_suppressed() -> bool:
+    """当前执行上下文是否停用了交互式审批请求。"""
+    return bool(_APPROVAL_REQUESTS_SUPPRESSED.get())
+
+
 async def request_code_modify_approval(
     tool_name: str,
     target: str,
@@ -3441,6 +3466,14 @@ async def request_code_modify_approval(
     Returns: 是否批准执行（拒绝/超时 → False，fail-closed）。
     """
     from ..approval.guard import approval_guard
+
+    if approval_requests_suppressed():
+        # 子智能体作用域：不等待人类输入（可恢复失败）—— 不发卡、不轮询、直接拒。
+        print(
+            "[self_guard] approval requests suppressed in this scope — denied (fail-closed)",
+            flush=True,
+        )
+        return False
 
     if _engine is None or _adapter is None:
         print("[self_guard] approval engine/adapter not configured — fail-closed", flush=True)

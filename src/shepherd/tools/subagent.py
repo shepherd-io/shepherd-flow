@@ -9,8 +9,8 @@
     子 run。**一个工具、五个动作** —— 不注册五个独立工具（动作在 ``action`` 上分）。
 
 五条边界（都在工具 / 生命周期层强制 · enforced, not advisory）:
-  1. **route 即策略**：模型只能选公共 route **名字**（首版 ``reviewer`` /
-     ``researcher``）；**不接受** provider / model / permissions / endpoint / key 之类
+  1. **route 即策略**：模型只能选公共 route **名字**（``reviewer`` / ``researcher`` /
+     ``executor``）；**不接受** provider / model / permissions / endpoint / key 之类
      覆盖参数（handler 签名没有这些参数 ⇒ registry 直接拒绝并列出可用参数）。
      返回值只含公开名字，不暴露 route snapshot 内部字段。
   2. **上下文隔离**：首版只接受 ``context_mode=spawn``（fresh）—— ``fork`` 返回
@@ -30,10 +30,12 @@
     ⇒ ``subagent_run_context_missing``（fail closed，绝不猜一个父 run 出来）。
 
 不做的 · Deliberately absent
-    - 不执行子任务（worker 在后续切片；本切片只建 run + 落 ``run.prompt``）；
-    - 不建分支 / worktree（``worktree_isolation`` / ``file_scope`` 只**记录请求事实**，
-      进 ``run.created`` 的 ``request`` 块，供 executor 切片使用）；
-    - 不自动合并、不读父对话、不把 CoT / 完整对话 / 凭据放进返回值或事件。
+    - 不执行子任务（worker 在 ``gateway/subagent_worker.py``；本工具只建 run + 落
+      ``run.prompt``）；
+    - 不自动合并：``worktree_isolation=true`` 时由生命周期层建分支 / worktree
+      （#231-c），子 run 在 worktree 里执行，结束时返回 ``branch_id``；合并是
+      另一个任务（父 agent / 其它任务 review + merge）；
+    - 不读父对话、不把 CoT / 完整对话 / 凭据放进返回值或事件。
 """
 
 from __future__ import annotations
@@ -49,8 +51,9 @@ from .tool_policy import CLASS_EXECUTE, RISK_READ_ONLY, RISK_SAFE_WRITE, declare
 # ── 边界常量（单一事实源 · 测试直接引用）────────────────────────────────────
 
 ACTIONS: tuple[str, ...] = ("spawn", "wait", "result", "cancel", "list")
-#: ``spawn`` 可选的公共 route 名（首版只读 route）。值真源在生命周期层。
-ROUTES: tuple[str, ...] = ("reviewer", "researcher")
+#: ``spawn`` 可选的公共 route 名（真源在 ``flow/agent_run_lifecycle.SUBAGENT_ROUTES``；
+#: #231-c 起开放 ``executor``；测试断言两边一致）。
+ROUTES: tuple[str, ...] = ("reviewer", "researcher", "executor")
 #: ``context_mode`` 首版只接受 ``spawn``。
 CONTEXT_MODES: tuple[str, ...] = ("spawn",)
 #: 任务 prompt 上限（超限拒绝，不截断）。
@@ -224,6 +227,9 @@ def _snapshot_payload(
     _, lifecycle, _ = _flow_modules()
     rid = str(run.get("run_id") or "")
     status = str(run.get("status") or "")
+    # worktree 隔离的 executor run 绑了分支 ⇒ 把公开的 branch_id 带回给父 agent
+    # （设计 §7：不自动合并，父 agent / 其它任务拿 branch_id 去 review / merge）。
+    branch_id = str(run.get("branch_id") or "").strip()
     if status == "succeeded":
         summary = str((result or {}).get("summary") or "")
         if not summary:
@@ -233,18 +239,29 @@ def _snapshot_payload(
                 "error": lifecycle.CODE_SUBAGENT_NO_RESULT,
                 "message": "run succeeded 但没有 run.result（不编造结果）",
             }
-        return {"run_id": rid, "status": status, "summary": summary}
+        payload: dict[str, Any] = {"run_id": rid, "status": status, "summary": summary}
+        if branch_id:
+            payload["branch_id"] = branch_id
+        return payload
     if status == "failed":
         code = str(run.get("error_code") or "")
-        return {
+        payload = {
             "run_id": rid,
             "status": status,
             "error": str(run.get("error_summary") or code or "failed"),
             "error_code": code,
         }
+        if branch_id:
+            payload["branch_id"] = branch_id
+        return payload
     if status == "cancelled":
-        return {"run_id": rid, "status": status}
-    payload: dict[str, Any] = {"run_id": rid, "status": status}
+        payload = {"run_id": rid, "status": status}
+        if branch_id:
+            payload["branch_id"] = branch_id
+        return payload
+    payload = {"run_id": rid, "status": status}
+    if branch_id:
+        payload["branch_id"] = branch_id
     if hint:
         payload["next_action_hint"] = "still in progress: call wait again later, or cancel it"
     return payload
@@ -302,12 +319,17 @@ def _spawn(
         except Exception as exc:  # noqa: BLE001 - 在 with 体内转换（见 _ToolError 注释）
             raise _to_tool_error(exc) from None
     run = outcome["run"]
-    return {
+    payload: dict[str, Any] = {
         "run_id": str(run["run_id"]),
         "status": str(run["status"]),
         "route": route_name,
         "context_mode": str(run.get("context_mode") or ""),
     }
+    # worktree_isolation=true 的 executor run 绑了分支 ⇒ 把公开的 branch_id 带回去。
+    branch_id = str(run.get("branch_id") or "").strip()
+    if branch_id:
+        payload["branch_id"] = branch_id
+    return payload
 
 
 async def _wait(ctx: dict[str, Any], *, run_id: str, wait_s: int) -> dict[str, Any]:
@@ -403,13 +425,13 @@ async def handler(
 
     Args:
         action: spawn | wait | result | cancel | list
-        route: 公共 route 名（spawn）：reviewer | researcher
+        route: 公共 route 名（spawn）：reviewer | researcher | executor
         prompt: 自包含的任务说明（spawn；≤ 8000 字符，超限拒绝）
         run_id: 子 run id（wait / result / cancel 必填）
         context_mode: 上下文模式（首版只接受 spawn）
-        project_id: 项目（缺省继承父 run；本切片只记录请求事实）
-        file_scope: 可选路径范围（只记录请求事实，供 executor 切片使用）
-        worktree_isolation: 是否要求独立 worktree（默认 false；只记录请求事实）
+        project_id: 项目（缺省继承父 run；worktree_isolation=true 时用）
+        file_scope: 可选路径范围（worktree_isolation=true 时传给 create_branch）
+        worktree_isolation: executor 是否在独立 worktree 里执行（默认 false；只读 route 忽略）
         wait_s: wait 的等待上限秒数（0..30，默认 30）
         limit: list 返回条数（1..20，默认 10）
 
@@ -476,14 +498,20 @@ SUBAGENT_TOOL_DEF: dict[str, Any] = {
         },
     ),
     "description": (
-        "Delegate a bounded, self-contained task to an isolated subagent. Use reviewer "
-        "for read-only local review and researcher for read-only local/web research "
-        "(executor is not available in this release).\n"
+        "Delegate a bounded, self-contained task to an isolated subagent. Routes: "
+        "reviewer (read-only local review), researcher (read-only local/web research), "
+        "executor (can write files and run commands; worktree_isolation is false by "
+        "default — set worktree_isolation=true when the task must not touch the shared "
+        "workspace; the run then happens in its own git worktree + branch, and the "
+        "returned branch_id is left for you to review and merge — subagents never "
+        "auto-merge).\n"
         "action: spawn | wait | result | cancel | list.\n"
         "The subagent context is isolated from this conversation (fresh): prompt must be "
         "self-contained. spawn returns run_id; call wait (or result) to collect status and "
         "the final summary. Only route names are accepted — provider / model / permissions "
         "cannot be overridden, and route details are not exposed.\n"
+        "Approval-required actions are denied inside a subagent (fail-closed, the run can "
+        "continue and report the refusal) — subagents never wait for a human approval.\n"
         "prompt <= 8000 chars; context_mode must be spawn (fork is unsupported). Depth 1 "
         "and at most 3 active subagents per parent run — extra spawns are rejected. Do not "
         "use subagents for work that needs tight coupling with this conversation."
@@ -499,7 +527,7 @@ SUBAGENT_TOOL_DEF: dict[str, Any] = {
             "route": {
                 "type": "string",
                 "enum": list(ROUTES),
-                "description": "Public route name · 公共 route 名 (reviewer/researcher)",
+                "description": "Public route name · 公共 route 名 (reviewer/researcher/executor)",
             },
             "prompt": {
                 "type": "string",
@@ -517,17 +545,23 @@ SUBAGENT_TOOL_DEF: dict[str, Any] = {
             },
             "project_id": {
                 "type": "string",
-                "description": "Project id · 项目（缺省继承父 run；仅记录请求事实）",
+                "description": (
+                    "Project id · 项目（缺省继承父 run；worktree_isolation=true 时用来建分支）"
+                ),
             },
             "file_scope": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional path scope · 可选路径范围（仅记录请求事实）",
+                "description": "Optional path scope · 可选路径范围（worktree_isolation=true 时用）",
             },
             "worktree_isolation": {
                 "type": "boolean",
                 "default": False,
-                "description": "Request an isolated worktree · 是否要求独立 worktree（默认 false；仅记录）",
+                "description": (
+                    "Executor only · 仅 executor：true = run in an isolated git worktree + "
+                    "branch off the project repo (default false: run in the shared "
+                    "workspace). Ignored for read-only routes."
+                ),
             },
             "wait_s": {
                 "type": "integer",

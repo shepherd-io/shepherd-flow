@@ -120,6 +120,52 @@ def _is_in_workspace(path_str: str, workspace: str) -> bool:
         return False
 
 
+# ── 判据（纯函数 · 审批引擎与子智能体 fail-closed 闸门共用同一处）──────────
+
+
+def classify_tool_risk(
+    tool_name: str, params: Any, *, workspace: str = ""
+) -> RiskLevel:
+    """工具 × 参数的**风险档位**（无 I/O；不落库、不发卡）。
+
+    真源 = 工具自己的动作级声明（``tools/*.py`` 的 ``"policy"``），只保留两条
+    声明之外的**按参数细化**：``write_file``（工作区内 = safe_write，区外 = risky_write）
+    与 ``terminal``（命令文本安全 / 危险）。判不出来 ⇒ ``RISKY_WRITE``（保守兜底）。
+
+    ``workspace`` 只用于 ``write_file`` 的区内外判定；路径按调用方口径解析
+    （相对路径由调用方先按自己的工作区基准归一成绝对路径 —— 本函数不做 cwd 猜测）。
+    """
+    name = str(tool_name or "")
+    p = params if isinstance(params, dict) else {}
+    if name == "write_file":
+        if _is_in_workspace(p.get("path", ""), workspace):
+            return RiskLevel.SAFE_WRITE
+        return RiskLevel.RISKY_WRITE
+    if name == "terminal":
+        return _classify_command(str(p.get("command", "") or ""))
+    from ..tools import tool_policy  # 延迟 import：避免早期 security 导入链环（见文件头）
+
+    declared = tool_policy.declared_risk(name, params=p)
+    if declared:
+        try:
+            return RiskLevel(declared)
+        except ValueError:  # pragma: no cover - declare() 已挡住非法取值
+            return RiskLevel.RISKY_WRITE
+    return RiskLevel.RISKY_WRITE
+
+
+def is_workspace_bounded(tool_name: str, params: Any, *, workspace: str = "") -> bool:
+    """该调用是否**落在工作区内**（smart 模式唯一自动放行的非只读类别）。"""
+    name = str(tool_name or "")
+    p = params if isinstance(params, dict) else {}
+    if name == "write_file":
+        return _is_in_workspace(p.get("path", ""), workspace)
+    if name == "terminal":
+        # 终端命令的 cwd 由工具 handler 钉在工作区（workdir 省略 = 工作区根）
+        return True
+    return False
+
+
 # ── Approval Engine ─────────────────────────────────────────────────────
 
 class ApprovalEngine:
@@ -215,51 +261,14 @@ class ApprovalEngine:
     def _classify_tool(self, tool_name: str, params: dict[str, Any]) -> RiskLevel:
         """Determine risk level for a tool + params combination.
 
-        🔴 **真源 = 工具自己的动作级声明**（``tools/*.py`` 的 ``"policy"`` 键 ·
-        docs/design/tool-system.md §5.2）：本方法只对**两条动态细化**保留在场
-        （它们是「同一条工具、风险随参数走」的两个特例），其余一律读声明 ——
-        与审计侧（``tools/registry`` 的 ``tool_policy.audit_risk``）同源。
-
-        保留下来的动态细化（**声明给的是基档，这里按参数细化**）：
-
-          - ``write_file``：路径在**工作区内** ⇒ ``safe_write``，区外 ⇒ ``risky_write``
-          - ``terminal``：命令文本安全 / 危险（``_classify_command``）
-
-        判不出来（未声明 / 未注册）⇒ ``RISKY_WRITE``（保守兜底，与改动前逐字一致）。
-
-        ⚠️ ``tool_policy`` 在**函数内** import（模块级会把整个 ``tools`` 包拉进早期
-           ``security`` 导入链条 ⇒ 引爆既有环，见文件头说明）。
+        🔴 判据在模块级纯函数 :func:`classify_tool_risk`（**单一真源**）：子智能体
+        的 fail-closed 闸门与本引擎走同一套（声明驱动 + 两条按参数细化），不另抄一份。
         """
-        if tool_name == "write_file":
-            path = params.get("path", "")
-            if _is_in_workspace(path, self.workspace):
-                return RiskLevel.SAFE_WRITE
-            return RiskLevel.RISKY_WRITE
-
-        if tool_name == "terminal":
-            command = params.get("command", "")
-            return _classify_command(command)
-
-        from ..tools import tool_policy
-
-        declared = tool_policy.declared_risk(tool_name, params=params)
-        if declared:
-            try:
-                return RiskLevel(declared)
-            except ValueError:  # pragma: no cover - declare() 已挡住非法取值
-                return RiskLevel.RISKY_WRITE
-
-        # Unknown / undeclared tools: conservative
-        return RiskLevel.RISKY_WRITE
+        return classify_tool_risk(tool_name, params, workspace=self.workspace)
 
     def _is_workspace_op(self, tool_name: str, params: dict[str, Any]) -> bool:
-        """Check if the tool operation is bounded to the workspace."""
-        if tool_name == "write_file":
-            return _is_in_workspace(params.get("path", ""), self.workspace)
-        if tool_name == "terminal":
-            # Terminal ops run in workspace by default (via the tool handler's cwd)
-            return True
-        return False
+        """Check if the tool operation is bounded to the workspace（:func:`is_workspace_bounded`）."""
+        return is_workspace_bounded(tool_name, params, workspace=self.workspace)
 
     async def _request_approval(
         self, tool_name: str, params: dict[str, Any], risk: RiskLevel

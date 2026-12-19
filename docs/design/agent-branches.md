@@ -1213,7 +1213,7 @@ acceptance / merge 记录与 git 分支 ref 全部保留），只移除工作现
 
 模型侧至今只能通过 HTTP 写面建 run，没有 LLM-facing 的工具。本节定义 #231 的
 **第 1/3 片**：一个 `subagent` 工具 + subagent run 的生命周期入口（**不含 worker
-执行**，也不含 executor / worktree，二者是后续切片）。
+执行**；worker 见 §20，executor / worktree 见 §21）。
 
 ### 19.1 单一工具、五个动作
 
@@ -1236,10 +1236,10 @@ acceptance / merge 记录与 git 分支 ref 全部保留），只移除工作现
 ### 19.2 route 与覆盖参数
 
 - 首版只允许公共 route 名 `reviewer` / `researcher`（`builtin:reviewer` /
-  `builtin:researcher` 的 route 快照）。
-- `executor` 已是内置 route 但**尚未对 subagent 开放**：返回 `route_unavailable`
-  （`details.reason = "route_not_available"`，工具层把 `reason` 原样透出）；其它名字
-  ⇒ `route_not_found`。
+  `builtin:researcher` 的 route 快照）；#231-c 起 `executor` 已开放（§21）。
+- `SUBAGENT_ROUTES_PENDING` 机制保留（已知但未开放的公共 route 名 ⇒
+  `route_unavailable`，`details.reason = "route_not_available"`，工具层把 `reason`
+  原样透出）；#231-c 起该集合为空；其它名字 ⇒ `route_not_found`。
 - 不接受 provider / model / permissions / endpoint / key 等覆盖参数：handler 签名里
   没有这些参数，registry 直接拒（`不支持这些参数`）；`overrides` 恒为空。
 - 返回值与错误只含公开字段（route 名字），不暴露 route snapshot 的
@@ -1278,10 +1278,10 @@ subagent 用 `kind=subagent` / `trigger_kind=subagent`（`agent_runs` 的 CHECK 
   helper：`record_run_result` / `read_run_result`。成功但无 `run.result` ⇒
   `subagent_no_result`。
 
-`worktree_isolation` / `file_scope` / `project_id` 只是**记录请求事实**：进
-`run.created` 事件的 `request` 块（`create_run(..., created_extra=...)`），本切片
-不建分支、不建 worktree。`run.created` 事件同时补上 `root_run_id` / `depth` 两个
-审计字段（纯增量）。
+`worktree_isolation` / `file_scope` / `project_id` 进 `run.created` 事件的 `request`
+块（`create_run(..., created_extra=...)`）：切片 1 只**记录请求事实**，不建分支；
+#231-c 起 `executor` + `worktree_isolation=true` 会真的建分支并把 `branch_id` 绑到
+run 上（§21）。`run.created` 事件同时补上 `root_run_id` / `depth` 两个审计字段（纯增量）。
 
 ### 19.5 模块与验证
 
@@ -1301,7 +1301,7 @@ subagent 用 `kind=subagent` / `trigger_kind=subagent`（`agent_runs` 的 CHECK 
 
 §19 的工具面把 `kind=subagent` 的 run 写进队列，但**当时没有消费方**。本节是切片 2/3：
 gateway 进程内的后台 worker 消费本 profile 的只读 subagent run，把它们跑到终态。
-切片 3/3（#231-c：`executor` route + worktree 执行）**不在本节范围**。
+切片 3/3（#231-c：`executor` route + worktree 执行）见 §21。
 
 ### 20.1 运行形态与归属
 
@@ -1311,8 +1311,7 @@ gateway 进程内的后台 worker 消费本 profile 的只读 subagent run，把
 - gateway 启动期调 `start_subagent_worker(profile, config)`（`gateway/run_feishu.py`）。
 - 归属：只 claim `kind=subagent` **且** `owner_profile == 当前 profile` 的 run；
   `manual` / `cron` / 别的 profile 的 run **一律不碰**（候选查询已过滤，claim 前再校验一遍）。
-- 只消费当前已开放的只读 route（`reviewer` / `researcher`）；`executor` 留在队列里
-  等 #231-c（候选查询排除，直接 `claim(run_id)` 也返回 `None`）。
+- route：`reviewer` / `researcher`（只读）与 `executor`（#231-c 开放；见 §21）。
 - 并发上限 `deployment.subagent_worker.max_concurrent`（缺省 3，与「同一父 run 最多
   3 个活跃子 run」同一数字）；空队列轮询间隔 0.5s。
 
@@ -1349,9 +1348,9 @@ gateway 进程内的后台 worker 消费本 profile 的只读 subagent run，把
 
 - `reviewer` = `read_file` + `search_files`（只读审阅，无联网语义）；
 - `researcher` = `read_file` + `search_files` + `web_search`（含联网检索）；
-- `executor` 的 `write_file` / `patch_tool` / `terminal` / `process` **不在**只读
-  route 白名单（`PERMISSION_TOOLS` 已登记 `read` / `write` / `exec` 三个分子，供
-  #231-c 复用）。
+- `executor`（#231-c）= read 分子 + `write_file` / `patch_tool` / `terminal` /
+  `process`（`write` / `exec` 分子）；只读 route 的白名单里没有它们。绑了
+  `branch_id` 的 run 再套工作区围栏（§21.4）。
 
 规则：
 
@@ -1396,9 +1395,116 @@ gateway 进程内的后台 worker 消费本 profile 的只读 subagent run，把
   （表是构建产物）。
 - `src/shepherd/gateway/run_feishu.py` —— 启动期
   `_start_subagent_worker(PROFILE, _profile_config)`。
-- `tests/test_subagent_worker.py` —— 28 条定向测试：候选隔离（manual / cron / 别的
-  profile 不动）、`executor` 不 claim、白名单默认拒绝与硬调留痕、成功收尾（结果 + 终态 +
+- `tests/test_subagent_worker.py` —— 定向测试：候选隔离（manual / cron / 别的
+  profile 不动）、`executor` 可 claim 可执行（#231-c）、白名单默认拒绝与硬调留痕、成功收尾（结果 + 终态 +
   进度 + 工具面 wait/result 闭环）、截断、异常 / 空结果 / 非 completed 退出 / 凭据命中 /
   缺 prompt / 非 spawn 模式全部「失败且无 `run.result`」、取消不写终态、租约过期 reclaim
   与旧 attempt 不能覆盖、心跳 `lease_lost`、双 worker 抢同一 run 只有一人赢、默认
   runner 的 fresh 上下文 + 收窄工具表 + 进度、配置缺省与接线、后台循环启动 / 停止。
+
+## 21. executor 与 `worktree_isolation` 开关（0.3.2 · #231-c）
+
+#231 的切片 3/3：开放 `executor` route，并实现 `worktree_isolation` 开关（**默认关闭**，
+由智能体在创建时按项目要求设置）。本节补齐 §20 里留给切片 3 的部分：
+`SUPPORTED_ROUTES` 现为 `reviewer` / `researcher` / `executor`（真源
+`lifecycle.SUBAGENT_ROUTES`），`SUBAGENT_ROUTES_PENDING` 为空。
+
+### 21.1 `spawn` 参数语义
+
+- `worktree_isolation`（bool，默认 `false`）只对 `executor` 生效；只读 route 忽略该参数，
+  **不创建分支**（spawn 返回值里没有 `branch_id`）。
+- `project_id` 缺省继承父 run；`file_scope`（可选）原样传给 `create_branch`。
+- `false`：不建分支 / worktree，子 run 在**共享工作区**执行（`branch_id` 为空）。
+  该 run 的 worker 工作区锚点 = 项目的工程路径（父 agent 在该项目的真实工作目录）；
+  项目不是工程型 / 路径不可解析 ⇒ 退回默认工作区锚点。修改直接落共享工作区，不涉及合并。
+- `true`：`create_subagent_run` 先复用 `agent_branch_lifecycle.create_branch()`
+  建分支 + worktree（快照 / file_scope 归一化 / env 指纹 / `branch.created` 事件全套复用），
+  再把新 run 绑定到该 `branch_id`。spawn 返回值与 `wait` / `result` 信封都带公开的
+  `branch_id` —— **不自动合并**，由父 agent 或其它任务 review / merge。
+- 缺项目（父 run 无项目且 spawn 没传）⇒ `subagent_worktree_project_required`（不入队）。
+
+### 21.2 fail closed 与孤儿清理
+
+- **创建失败 fail closed**：`create_branch` 抛 `BranchError`（不是 git 仓库 /
+  git 不支持 worktree / 管理型项目 / file_scope 非法 / 快照失败 …）一律折成
+  `worktree_create_failed`，`details.reason` 带原始归因码；**绝不**静默降级到共享工作区
+  （这一点比 Hermes 的静默降级更严格：避免「以为隔离、实则写主工作区」）。
+- **分支建好但 run 没建成**：`create_subagent_run` 捕获后 best-effort 清理 worktree
+  （`worktree remove` + 删 git 分支 + `worktree prune`，复用
+  `agent_branch_workspace.remove_worktree`），分支行随调用方事务回滚，不留孤儿。
+- **跑之前 worktree 不见了**：worker 的 `execute` 预检 `branch_id` 绑定的
+  `workspace_ref` 必须存在，否则 `subagent_branch_workspace_missing` 失败（不写结果）。
+  （更早的一道闸门在 `claim_run`：分支 env 指纹重算不一致 ⇒ `env_drift` 拒绝 claim，
+  run 留在队列里，绝不会落到共享工作区。）
+
+### 21.3 执行作用域（`contextvars`，不改进程 env）
+
+gateway 里多个 worker 并发跑在同一进程 ⇒ 作用域一律走 `contextvars`（随 asyncio 任务 /
+线程传播），**不改** `SHEPHERD_WORKSPACE` 这类进程级变量：
+
+- **工作区锚点**：`paths.set_run_workspace_override(workspace_ref)` ——
+  `get_workspace_path()` 的第 0 优先级（空 ⇒ 行为逐字不变）。worktree run 锚到
+  `branch.workspace_ref`；无 worktree 的 executor run 锚到项目工程路径。
+- **项目上下文暂停**：`project_context.suspend_project_scope()` —— 子智能体是 fresh
+  作用域，不借用父会话「当前 Story」的项目绑定（显式传 `story_id=` 的调用不受影响）。
+- **交互式审批暂停**：`self_guard.suppress_approval_requests()` —— 需要人类点头的调用
+  直接拒绝（fail closed，可恢复失败），不发卡、不轮询、**不阻塞子 run**（对齐 Hermes 的
+  `subagent_auto_approve=false`）。作用域退出时三者成对还原。
+
+### 21.4 工作区围栏（worktree run 不得越界）
+
+绑了 `branch_id` 的 run，白名单里的写 / 执行工具再套一层闸门（`build_route_registry(
+..., workspace_root=...)`，未绑分支不加）：
+
+- `write_file` / `patch` 的 `path`、`terminal` 的 `workdir` 必须落在 worktree 内
+  （相对路径按 worktree 解析；符号链接按 realpath 判定），越界 ⇒ `[blocked]` 文字结果；
+- `approval.classify_tool_risk` 判为 `dangerous` 的调用（递归删根 / `sudo` / 管道执行
+  下载脚本等模式）⇒ `[blocked]`（审批默认拒绝的执行面）；
+- 判不出风险 ⇒ fail closed 拒绝。拒绝都是**工具结果文本**（模型看得到、能改计划），
+  run 继续跑到终态，不会卡在等待审批。
+
+### 21.5 成功后的 worktree 处置（不自动合并）
+
+`finish_attempt(succeeded)` 之后读 worktree 的 `git status --porcelain` 与 HEAD：
+
+- **无新 commit 且工作树干净** ⇒ **回收**：`worktree remove` + 删 git 分支 + 分支行置
+  `discarded`，事件 `run.branch_outcome` 记 `outcome="reclaimed"`；
+- **有改动**（未提交改动或 HEAD 已推进）⇒ **保留**分支与 worktree，记
+  `outcome="kept"`；`dirty` / `head_commit` 一并进 payload；
+- 读不出 git 状态 / 回收失败 ⇒ 保守**保留**（绝不删可能有改动的分支）；处置失败是旁路，
+  不改写 run 的终态；
+- 失败 / 取消 / 租约丢失的 run 不处置（worktree 原样留着，供人排查）。
+
+`run.branch_outcome` 事件 payload：`{branch_id, outcome: "kept"|"reclaimed", head_commit,
+dirty}`（`lifecycle.record_run_branch_outcome` / `read_run_branch_outcome`）。
+
+### 21.6 模块与验证
+
+- `src/shepherd/tools/subagent.py` —— `ROUTES` 加 `executor`；描述 / schema 写明
+  `worktree_isolation` 默认关闭、由 agent 按项目要求决定；spawn / wait / result 信封带
+  `branch_id`。
+- `src/shepherd/flow/agent_run_lifecycle.py` —— `SUBAGENT_ROUTE_EXECUTOR`、
+  `SUBAGENT_ROUTES_PENDING = ()`、`_create_subagent_worktree`（`create_branch` 包装 +
+  错误码折返）、`_cleanup_orphan_worktree`、`EVENT_RUN_BRANCH_OUTCOME` 与读写 helper。
+- `src/shepherd/gateway/subagent_worker.py` —— `SUPPORTED_ROUTES` / `ROUTE_TOOLS`
+  （executor 白名单 7 个工具）/ `_builtin_tool_defs`（含写与执行工具）/
+  `build_route_registry(workspace_root=)` + `_fence_tool` / `_inside_workspace` /
+  `SubagentJob.{branch_id, workspace_root, project_id}` / `_resolve_execution_workspace` /
+  `_enter_execution_scope` / `_exit_execution_scope` / `_settle_branch_after_success` /
+  `_worktree_state` / `EXECUTOR_TOOL_POLICY`。
+- `src/shepherd/paths.py` —— `set_run_workspace_override` / `reset_run_workspace_override` /
+  `get_run_workspace_override`（`get_workspace_path()` 第 0 优先级）。
+- `src/shepherd/flow/project_context.py` —— `suspend_project_scope` /
+  `restore_project_scope` / `project_scope_suspended`。
+- `src/shepherd/security/self_guard.py` —— `suppress_approval_requests` /
+  `restore_approval_requests` / `approval_requests_suppressed`（
+  `request_code_modify_approval` 在暂停作用域直接拒）。
+- `src/shepherd/security/approval.py` —— `classify_tool_risk` / `is_workspace_bounded`
+  提为模块级纯函数（`ApprovalEngine` 委托它们，判据只此一处）。
+- `tests/test_subagent_worktree.py` —— 12 条定向测试：默认 false 共享工作区不建分支、
+  true 建分支 + worktree + 只在 worktree 写 + 返回 `branch_id` + 不自动合并、干净回收、
+  缺项目 / 建 worktree 失败 / 建好分支但 run 失败清理孤儿 / worktree 消失 fail closed、
+  只读 route 忽略开关、审批默认拒绝不阻塞、围栏拒绝越界与危险命令（放行 worktree 内写）、
+  失败 run 保留 worktree。
+- `tests/test_subagent_tool.py` / `tests/test_subagent_worker.py` —— 原有「executor 未开放」
+  的断言改为「已开放」并加 `ROUTES` 与 `lifecycle.SUBAGENT_ROUTES` 同源守卫。

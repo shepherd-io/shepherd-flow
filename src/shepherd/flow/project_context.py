@@ -60,6 +60,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import re
@@ -93,6 +94,32 @@ _UNBOUNDED_MARK = "ℹ️ 未绑定项目 ⇒ 范围未限定 · No Project boun
 # ── 「当前 Story」注入 · Current-story injection ──────────────────────
 
 _story_id_provider: Optional[Callable[[], Optional[str]]] = None
+
+#: 项目作用域暂停开关（**执行作用域**，ContextVar）· Project-scope suspension.
+#: 子智能体（subagent）的上下文是 fresh 的：它不属于父会话的 Story，也不该把
+#: 相对路径锚到父会话当前绑定的项目主路径上（worktree 隔离的 run 更不行 ——
+#: 那等于「以为隔离，实则写回主仓库」）。执行侧在驱动子 run 前
+#: :func:`suspend_project_scope`，结束时 :func:`restore_project_scope`。
+#: 暂停期间 :func:`resolve_context` 的**隐式**取用（当前 Story）返回 ``None``；
+#: 调用方显式传 ``story_id=`` 的仍照常解析（那是明确选择，不是上下文泄漏）。
+_PROJECT_SCOPE_SUSPENDED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "shepherd_project_scope_suspended", default=False
+)
+
+
+def suspend_project_scope() -> contextvars.Token:
+    """在当前执行上下文里暂停「当前 Story」的隐式项目上下文（子智能体 fresh 作用域）。"""
+    return _PROJECT_SCOPE_SUSPENDED.set(True)
+
+
+def restore_project_scope(token: contextvars.Token) -> None:
+    """还原 :func:`suspend_project_scope`（成对使用，否则暂停泄漏到后续执行）。"""
+    _PROJECT_SCOPE_SUSPENDED.reset(token)
+
+
+def project_scope_suspended() -> bool:
+    """当前执行上下文是否暂停了隐式项目上下文。"""
+    return bool(_PROJECT_SCOPE_SUSPENDED.get())
 
 
 def set_story_id_provider(provider: Optional[Callable[[], Optional[str]]]) -> None:
@@ -137,6 +164,9 @@ def resolve_context(story_id: Optional[str] = None) -> Optional[StoryProjectCont
 
     异常一律**降级为 None**：路径工具不该因为「项目表读不出来」而干不了活。
     """
+    if not (story_id or "").strip() and project_scope_suspended():
+        # 子智能体 fresh 作用域：不借用父会话「当前 Story」的项目上下文。
+        return None
     sid = (story_id or "").strip() or current_story_id()
     if not sid:
         return None
