@@ -704,6 +704,10 @@ class LLM:
             "reasoning_len": _reasoning_len_anthropic(data.get("content")),
             # 思考块原样带回（含 signature）—— loop 要把它拼回 assistant 消息
             "thinking_blocks": thinking_blocks,
+            # 通道归一化字段（#256）：思考只走 reasoning_len / thinking_blocks，
+            # **绝不**进 canonical content；provider / api_style 供可观测性记录。
+            "provider": self.dialect.name,
+            "api_style": self.api_style,
         }
 
     async def _chat_openai(self, messages, tools, system, model=None):
@@ -843,6 +847,11 @@ class LLM:
             # ``reasoning_len`` 始终是完整 reasoning 长度（含非 V4.1 模型）。
             "reasoning_len": len(reasoning_text),
             "thinking_blocks": thinking_blocks,
+            # 通道归一化字段（#256）：``reasoning_content`` / ``reasoning`` 只进
+            # reasoning_len（及 V4.1 的 thinking_blocks），**绝不**进 content；
+            # provider / api_style 供可观测性记录。
+            "provider": self.dialect.name,
+            "api_style": self.api_style,
         }
 
     async def _chat_openai_responses(self, messages, tools, system, model=None):
@@ -931,6 +940,10 @@ class LLM:
             "finish_reason": _responses_finish_reason(data, bool(tool_calls)),
             "reasoning_len": reasoning_len,
             "thinking_blocks": thinking_blocks,
+            # 通道归一化字段（#256）：``reasoning`` item 只进 thinking_blocks /
+            # reasoning_len，**绝不**进 content；provider / api_style 供可观测性。
+            "provider": self.dialect.name,
+            "api_style": self.api_style,
         }
 
     async def _post(self, url, payload):
