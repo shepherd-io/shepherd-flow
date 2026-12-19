@@ -917,12 +917,13 @@ def _make_runtime_db(path: str) -> str:
     return path
 
 
-def _add_sessions(path: str, count: int, *, prefix: str = "s") -> None:
+def _add_sessions(path: str, count: int, *, prefix: str = "s",
+                  profile_id: str = "agent-a") -> None:
     conn = sqlite3.connect(path)
     for i in range(count):
         conn.execute(
             "INSERT INTO sessions(id, profile_id, created_at) VALUES (?, ?, ?)",
-            (f"{prefix}-{i}", "agent-a", _fmt(datetime.now())),
+            (f"{prefix}-{i}", profile_id, _fmt(datetime.now())),
         )
     conn.commit()
     conn.close()
@@ -1314,7 +1315,8 @@ class TestBusinessLineStep:
     ):
         """指定者（牧羊人）⇒ 分析真跑、建议入收件箱、复盘那一侧逐字不变。"""
         _seed_due_clock(review_env, BL_AGENT)
-        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="bl")
+        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="bl",
+                      profile_id=BL_AGENT)
         _write_bl_events(business_line_env["events"], _bl_alias_corpus())
         adapter = MagicMock()
         adapter.send_message = AsyncMock()
@@ -1342,7 +1344,8 @@ class TestBusinessLineStep:
 
         monkeypatch.setattr(AN, "analyze", boom)
         _seed_due_clock(review_env, BL_AGENT)
-        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="bl")
+        _add_sessions(review_env, NEW_SESSION_THRESHOLD, prefix="bl",
+                      profile_id=BL_AGENT)
         _write_bl_events(business_line_env["events"], _bl_alias_corpus())
         adapter = MagicMock()
         adapter.send_message = AsyncMock()

@@ -678,8 +678,10 @@ class TestTwoExitsAreIndependent:
         _pipeline_stubs(core)
         await core._run_processing_pipeline(_msg(), _user())
 
-        assert queue.stats()["pending"] == 1, "候选没进队列"
-        rows = queue.pending()
+        # ⚠️ 契约变更（profile 作用域）：stats()/pending() 必须显式给 profile_id
+        # （未传返回空 / 全 0，绝不返回全员聚合 —— issue #89 的隔离边界）
+        assert queue.stats(profile_id="agent-a")["pending"] == 1, "候选没进队列"
+        rows = queue.pending(profile_id="agent-a")
         assert rows[0].pattern == "verify-before-commit"
 
         # 磁盘证据：只多了候选库，**没有任何技能文档**

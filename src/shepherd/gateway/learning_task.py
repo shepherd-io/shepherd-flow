@@ -163,6 +163,13 @@ def review_watermark_at(profile_id: str, *, db_path: str = "") -> Optional[datet
 
     ``db_path`` 缺省 = 本模块的 ``RUNTIME_DB_PATH``。
     """
+    profile = (profile_id or "").strip()
+    if not profile:
+        logger.warning(
+            "Learning clock: empty profile_id — refusing to read a watermark "
+            "(never match unattributed rows)"
+        )
+        return None
     path = os.path.expanduser(db_path) if db_path else RUNTIME_DB_PATH
     if not os.path.isfile(path):
         return None
@@ -173,7 +180,7 @@ def review_watermark_at(profile_id: str, *, db_path: str = "") -> Optional[datet
             row = conn.execute(
                 "SELECT MAX(created_at) AS last FROM learning_events "
                 "WHERE event_type = ? AND profile_id = ?",
-                (REVIEW_CLOCK_EVENT, profile_id),
+                (REVIEW_CLOCK_EVENT, profile),
             ).fetchone()
             return _parse_tick_ts(row["last"] if row else None)
         finally:
@@ -188,8 +195,11 @@ def load_last_review_at(profile_id: str) -> Optional[datetime]:
 
     Returns ``None`` when this profile has never been reviewed.
     """
-    remembered = _LAST_TICK_IN_PROCESS.get(profile_id)
-    stored = review_watermark_at(profile_id)
+    profile = (profile_id or "").strip()
+    if not profile:
+        return None
+    remembered = _LAST_TICK_IN_PROCESS.get(profile)
+    stored = review_watermark_at(profile)
     if stored and remembered:
         return max(stored, remembered)
     return stored or remembered
@@ -201,11 +211,18 @@ def record_review_tick(profile_id: str, *, detail: Optional[dict] = None) -> Opt
     调用时机 = 每轮真的跑过（无论发不发消息）。写入失败不致命，但**进程内兜底
     时钟仍会前进** —— 否则下一轮 delay 又算成 0，会退化成空转热循环。
 
+    ``profile_id`` 为空 ⇒ 拒绝落库（返回 ``None``）：缺失归属的时钟行不归任何
+    个人复盘，也不该让 unattributed 行「冒充本 profile 的水位线」。
+
     Returns:
         这一行 ``learning_events`` 的 rowid（供 :func:`amend_review_tick` 稍后把
         **结果三态**补进同一行）；库不可写时返回 ``None``。
     """
-    _LAST_TICK_IN_PROCESS[profile_id] = datetime.now()
+    profile = (profile_id or "").strip()
+    if not profile:
+        logger.warning("Learning clock: empty profile_id — refusing to record a tick")
+        return None
+    _LAST_TICK_IN_PROCESS[profile] = datetime.now()
     if not os.path.isfile(RUNTIME_DB_PATH):
         return None
     try:
@@ -218,7 +235,7 @@ def record_review_tick(profile_id: str, *, detail: Optional[dict] = None) -> Opt
                 "INSERT INTO learning_events"
                 "(event_type, profile_id, summary_json, created_at) "
                 "VALUES (?, ?, ?, datetime('now', 'localtime'))",
-                (REVIEW_CLOCK_EVENT, profile_id,
+                (REVIEW_CLOCK_EVENT, profile,
                  json.dumps(detail or {}, ensure_ascii=False)),
             )
             row_id = cur.lastrowid
@@ -611,6 +628,10 @@ async def run_learning_loop(
                     # 复盘器若自己去读时钟，读到的会是本轮刚落的那条 tick ⇒ 窗口
                     # 变成空、报告恒 0 会话。一个事实一个来源，值由调用方传进来。
                     window_since=last_review_at,
+                    # 🔴 个人复盘（per-profile）：读/写严格限本 profile；技能评估只看
+                    # 本 profile 私有 L3 目录，实例级使用量指标不作个人判断依据。
+                    review_scope="personal",
+                    profile_skills_dir=skills_dir,
                 )
                 curator_report = await curator.reflect()
             except Exception as exc:
@@ -899,6 +920,14 @@ def _count_new_sessions(
     """
     if since is None and profile_id:
         since = review_watermark_at(profile_id, db_path=db_path)
+
+    profile = (profile_id or "").strip()
+    if not profile:
+        logger.warning(
+            "_count_new_sessions: empty profile_id — refusing to count instance-wide"
+        )
+        return 0
+
     if since is None:
         logger.info(
             "_count_new_sessions: no review watermark yet — no new sessions "
@@ -915,11 +944,16 @@ def _count_new_sessions(
     conn.row_factory = sqlite3.Row
     try:
         clause = session_count_clause(conn)
-        sql = "SELECT COUNT(*) as cnt FROM sessions WHERE created_at > ?"
+        # 只数**本 profile** 的会话（issue #89：无 profile 谓词 = 把别人的会话
+        # 算进自己的复盘）。缺失归属（profile_id 为 NULL/空串）的旧会话不命中。
+        sql = (
+            "SELECT COUNT(*) as cnt FROM sessions "
+            "WHERE created_at > ? AND profile_id = ?"
+        )
         if clause:
             sql += " AND " + clause
         row = conn.execute(
-            sql, (since.strftime("%Y-%m-%d %H:%M:%S"),)
+            sql, (since.strftime("%Y-%m-%d %H:%M:%S"), profile)
         ).fetchone()
         return row["cnt"] if row else 0
     except Exception as exc:

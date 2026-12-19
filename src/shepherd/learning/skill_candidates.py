@@ -287,6 +287,12 @@ class SkillCandidateQueue:
         """
         if not self.enabled or self.extractor is None:
             return 0
+        if not (profile_id or "").strip():
+            logger.warning(
+                "SkillCandidateQueue.record_from_session: empty profile_id — "
+                "refusing to extract an unattributed candidate"
+            )
+            return 0
         try:
             drafts = await self.extractor.extract(messages)
             if not drafts:
@@ -315,9 +321,20 @@ class SkillCandidateQueue:
     ) -> int:
         """把候选写入队列（同 pattern ⇒ 累加**独立会话**计数）。
 
+        ``profile_id`` 必填：候选是**按 profile 归属**的队列（读路径未给
+        profile 一律 fail closed），写入无归属的行只会变成「谁也读不到的孤儿」。
+        缺 ``profile_id`` ⇒ 记日志并返回 0（本模块公开入口绝不抛）。
+
         Returns:
             新增条数（重复出现只递增 ``session_count`` + ``confidence``）。
         """
+        pid = (profile_id or "").strip()
+        if not pid:
+            logger.warning(
+                "SkillCandidateQueue.record: empty profile_id — refusing to queue "
+                "an unattributed candidate"
+            )
+            return 0
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         added = 0
         with self._connect() as conn:
@@ -328,7 +345,7 @@ class SkillCandidateQueue:
                 row = conn.execute(
                     "SELECT id, confidence, session_digests FROM skill_candidates "
                     "WHERE profile_id=? AND user_id=? AND pattern=?",
-                    (profile_id, user_id, key),
+                    (pid, user_id, key),
                 ).fetchone()
 
                 if row is None:
@@ -339,7 +356,7 @@ class SkillCandidateQueue:
                         " created_at, updated_at)"
                         " VALUES(?,?,?,?,?,?,?,?, 'pending', ?, ?)",
                         (
-                            profile_id, user_id, key, draft.title, draft.trigger,
+                            pid, user_id, key, draft.title, draft.trigger,
                             draft.confidence, 1, json.dumps([digest], ensure_ascii=False),
                             now, now,
                         ),
@@ -371,54 +388,102 @@ class SkillCandidateQueue:
 
     # ── 聚合（由复盘调用，不在刻印路径上）─────────
 
-    def aggregate(self, *, min_sessions: Optional[int] = None) -> list[SkillCandidateRecord]:
-        """取出**已达模式门槛**的候选 · Candidates that crossed the threshold.
+    def aggregate(
+        self,
+        *,
+        min_sessions: Optional[int] = None,
+        profile_id: str = "",
+    ) -> list[SkillCandidateRecord]:
+        """取出**本 profile 的、已达模式门槛的**候选 · Candidates that crossed the threshold.
 
         铁律：跨 ``>= min_sessions`` 次**独立会话**才够格 —— 单次会话里的
         一时做法不是模式。本方法只**选出**，不生成技能（生成走既有
         ``SkillCreator`` ＋ 审批路径）。
+
+        🔴 ``profile_id`` 必填（profile 作用域）：未传 / 为空 ⇒ 返回空列表并记
+        日志 —— **不得**默认返回全体 profile 的聚合（跨 profile 混读，issue #89）。
         """
+        pid = (profile_id or "").strip()
+        if not pid:
+            logger.warning(
+                "SkillCandidateQueue.aggregate: empty profile_id — returning no rows "
+                "(never aggregate across profiles)"
+            )
+            return []
         threshold = self.min_sessions if min_sessions is None else int(min_sessions)
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT * FROM skill_candidates WHERE status='pending'"
-                " AND session_count>=? ORDER BY session_count DESC, confidence DESC",
-                (threshold,),
+                " AND profile_id=? AND session_count>=?"
+                " ORDER BY session_count DESC, confidence DESC",
+                (pid, threshold),
             ).fetchall()
         return [_row_to_record(r) for r in rows]
 
-    def pending(self, *, limit: int = 20) -> list[SkillCandidateRecord]:
-        """全部待处理候选（未达门槛的也在内，供人查看）· All pending candidates."""
+    def pending(self, *, limit: int = 20, profile_id: str = "") -> list[SkillCandidateRecord]:
+        """本 profile 的待处理候选（未达门槛的也在内，供人查看）· Pending for one profile.
+
+        ``profile_id`` 必填：未传 / 为空 ⇒ 空列表（fail closed，不返回全员聚合）。
+        """
+        pid = (profile_id or "").strip()
+        if not pid:
+            logger.warning(
+                "SkillCandidateQueue.pending: empty profile_id — returning no rows"
+            )
+            return []
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT * FROM skill_candidates WHERE status='pending'"
+                " AND profile_id=?"
                 " ORDER BY session_count DESC, confidence DESC LIMIT ?",
-                (int(limit),),
+                (pid, int(limit)),
             ).fetchall()
         return [_row_to_record(r) for r in rows]
 
     def mark_status(self, pattern: str, status: str, *, profile_id: str = "", user_id: str = "") -> int:
-        """标记候选状态（``promoted`` = 已交给生成 + 审批路径）。"""
+        """标记候选状态（``promoted`` = 已交给生成 + 审批路径）。
+
+        ``profile_id`` 必填：为空 ⇒ 拒绝修改（返回 0）—— 否则空串会命中
+        ``profile_id=''`` 的缺失归属旧行（把别人的旧候选当自己的改）。
+        """
+        pid = (profile_id or "").strip()
+        if not pid:
+            logger.warning(
+                "SkillCandidateQueue.mark_status: empty profile_id — refusing update"
+            )
+            return 0
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
             cur = conn.execute(
                 "UPDATE skill_candidates SET status=?, updated_at=?"
                 " WHERE pattern=? AND profile_id=? AND user_id=?",
-                (status, now, _normalize_pattern(pattern), profile_id, user_id),
+                (status, now, _normalize_pattern(pattern), pid, user_id),
             )
             return cur.rowcount
 
-    def stats(self) -> dict[str, int]:
-        """队列概览 · Queue stats（总数 / 达标数）。"""
+    def stats(self, *, profile_id: str = "") -> dict[str, int]:
+        """本 profile 的队列概览（总数 / 达标数）· Queue stats for one profile.
+
+        ``profile_id`` 必填：未传 / 为空 ⇒ 全 0（fail closed，不返回全员聚合）。
+        """
+        pid = (profile_id or "").strip()
+        if not pid:
+            logger.warning(
+                "SkillCandidateQueue.stats: empty profile_id — returning zero stats"
+            )
+            return {"pending": 0, "eligible": 0, "min_sessions": self.min_sessions}
         with self._connect() as conn:
             total = conn.execute(
-                "SELECT COUNT(*) FROM skill_candidates WHERE status='pending'"
+                "SELECT COUNT(*) FROM skill_candidates"
+                " WHERE status='pending' AND profile_id=?",
+                (pid,),
             ).fetchone()[0]
             ready = conn.execute(
                 "SELECT COUNT(*) FROM skill_candidates WHERE status='pending'"
-                " AND session_count>=?", (self.min_sessions,)
+                " AND profile_id=? AND session_count>=?",
+                (pid, self.min_sessions),
             ).fetchone()[0]
         return {"pending": int(total), "eligible": int(ready), "min_sessions": self.min_sessions}
 
