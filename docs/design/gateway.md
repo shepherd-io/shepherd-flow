@@ -164,6 +164,36 @@ PID 不进这条消息 —— 它留在就绪标记与超时告警里。
 **文案语言随客户端界面语言**（服务端不可控）。工具进度是"先发一条、再持续改写"
 ⇒ 必然带标；一次发完的消息（结论 / 单条通知）不带 ⇒ 就是"有时有、有时没有"的来源。
 
+### 3.6 入站附件：图片引用与入站下载（Feishu）
+
+飞书把「文字 + 图片」以 `post` 送达（`{"tag": "img", "image_key": …}`），纯图片是
+`msg_type=image`（`{"image_key": …}`）。两者都只带 key；以前被渲染成字面量
+`[图片]` / `[图片 / Image]`，key 被丢掉 ⇒ agent 拿不到附件。现在有两道防线
+（实现：`src/shepherd/gateway/feishu_adapter.py`）：
+
+- **可操作引用**：有合法 key 时渲染 `[图片 image_key=<key>]`（无 key / key 形态非法
+  ⇒ 逐字保持旧占位符）。`file` / `audio` / `media` 同理补 `file_key`
+  （`[文件: 名字 (file_key=…)]`），无 key 时文本行为不变。
+- **入站下载**：`extract_message` 按文本里的引用调
+  `GET /im/v1/messages/{message_id}/resources/{image_key}?type=image`
+  （权限与 `list_messages` 同档：`im:message:readonly` / `im:message`；机器人与消息
+  须在同一会话内），落盘到
+  `<workspace>/scratch/inbound-attachments/feishu/<message_id>/<image_key><ext>`
+  （扩展名取自响应 `Content-Type`），并把本地路径以清单块附在消息末尾
+  （`[入站图片附件 / Inbound image attachments]`）。`file` / `audio` / `media`
+  目前只保留引用，不下载。
+- **引用必须是纯文本**：网关的前缀注入（`_prepend_user_message`）会把 `post` 重写成
+  `text` 再交给 `extract_message` —— 用同一形态的正则回读（`_INBOUND_IMAGE_REF_RE`）
+  才能穿过这次重写；被引用消息（`[引用]`）里的图片不在这条消息的资源里，不参与下载。
+- **限制与失败策略**（常量在 `feishu_adapter.py`）：单张上限 20 MB（边读边计数、
+  立即中止并删半成品）、单张总超时 10s、单条消息总预算 20s、单条最多 10 张。
+  失败 / 超时 / 鉴权失败 / 「200 却回 JSON」一律写进清单（`获取失败: <原因>`），
+  **原文与引用保留、消息不丢**；token 不进消息、不进日志。
+- **落盘位置**：网关管理的临时区（`scratch/inbound-attachments/…`，不是任务 /
+  智能体 owner 的 scratch）—— 不参与智能体完成闸门；TTL 清扫
+  （`shepherd workspace scratch sweep --apply`）会按 `scratch` 24h 过期移进隔离区。
+- **重投复用**：同一 `message_id` 重投时已落盘的文件直接复用，不重复下载。
+
 ---
 
 ## 四、网关核心组件

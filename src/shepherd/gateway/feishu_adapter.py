@@ -20,6 +20,7 @@ import json as _json
 import os
 import time
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Optional
 
 import re as _re
@@ -233,6 +234,154 @@ async def _fetch_tenant_token(app_id: str, app_secret: str) -> str:
     return token
 
 
+# ── 入站资源引用与下载 · Inbound resource refs & download (#240) ──────────
+# 飞书把「文字 + 图片」的消息以 ``post`` 送达（``{"tag": "img", "image_key": ...}``），
+# 纯图片消息是 ``msg_type=image``（``{"image_key": ...}``）。两者都只带 key，
+# 以前被渲染成 ``[图片]`` / ``[图片 / Image]``，key 被丢掉 ⇒ agent 拿不到附件。
+#
+# 两道防线：
+#   ① 文本层保留**可操作引用** ``[图片 image_key=<key>]``（下载失败也还在）；
+#   ② 入站（``extract_message``）按引用下载到工作区临时区，把**本地路径**
+#     以清单块附在消息末尾交给 agent。
+#
+# 引用为什么是纯文本标记：网关的前缀注入（``_prepend_user_message``）会把 post
+# 重写成 text 再交给 ``extract_message`` —— 只有文本形态能**穿过**那次重写。
+# 回读用同一形态的正则（单一真源，见 ``_INBOUND_IMAGE_REF_RE``）。
+
+#: 合法资源 key 的字符集（飞书 key 形如 ``img_v3_…`` / ``file_…``）。
+_KEY_CHARS = r"[0-9A-Za-z_\-]+"
+_RESOURCE_KEY_RE = _re.compile(rf"^{_KEY_CHARS}$")
+#: 入站图片的可操作引用：``[图片 image_key=<key>]``。
+_INBOUND_IMAGE_REF_FMT = "[图片 image_key={key}]"
+_INBOUND_IMAGE_REF_RE = _re.compile(rf"\[图片 image_key=({_KEY_CHARS})\]")
+
+#: 单张入站图片的**大小上限**（字节）· Max bytes per inbound image download.
+#: 飞书「获取消息中的资源文件」对 ``type=image`` 支持 <100 MB；这里取 20 MB：
+#: 入站下载在消息处理前**同步等待**，超限宁可明确失败并保留引用。
+INBOUND_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+
+#: 单张图片的下载**总**耗时上限（秒）· Total wall-clock budget per image.
+INBOUND_IMAGE_TIMEOUT_SEC = 10.0
+
+#: 单条消息全部图片下载的**总**耗时上限（秒）· Batch budget per message.
+INBOUND_BATCH_BUDGET_SEC = 20.0
+
+#: httpx 连接/单次读超时（秒）· Per-phase IO timeout.
+INBOUND_IMAGE_IO_TIMEOUT_SEC = 5.0
+
+#: 单条消息最多下载的图片数 · Max images downloaded per inbound message.
+INBOUND_MAX_IMAGES_PER_MESSAGE = 10
+
+#: Content-Type ⇒ 扩展名（资源文件接口只回 Content-Type，不回文件名）。
+_IMAGE_EXT_BY_CONTENT_TYPE = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+    "image/heic": ".heic",
+}
+
+#: 入站附件的落盘根（相对工作区；见 ``inbound_attachment_dir``）。
+_INBOUND_ATTACHMENTS_SUBDIR = Path("scratch") / "inbound-attachments" / "feishu"
+
+
+def _clean_resource_key(raw: Any) -> str:
+    """入站资源 key 归一 · Normalize a resource key (non-whitelisted ⇒ "")."""
+    if not isinstance(raw, str):
+        return ""
+    key = raw.strip()
+    return key if key and _RESOURCE_KEY_RE.match(key) else ""
+
+
+def _render_inbound_image_ref(image_key: Any) -> str:
+    """渲染一张入站图片的可操作引用 · Render an actionable inbound image ref.
+
+    无合法 key ⇒ 旧占位符 ``[图片]``（逐字保持既有行为）。
+    """
+    key = _clean_resource_key(image_key)
+    return _INBOUND_IMAGE_REF_FMT.format(key=key) if key else "[图片]"
+
+
+def _safe_path_segment(raw: Any, fallback: str = "unknown") -> str:
+    """路径段清洗（只留字母数字与 ``._-``；拒绝空段 / ``..``）."""
+    text = _re.sub(r"[^0-9A-Za-z._-]+", "-", str(raw or "").strip()).strip("-._")
+    return text or fallback
+
+
+def _human_bytes(num_bytes: int) -> str:
+    """人类可读大小（用于清单块与失败原因）."""
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
+
+
+def inbound_attachment_dir(message_id: str) -> Path:
+    """单条消息的入站附件目录 · Per-message landing dir for inbound attachments.
+
+    ``<workspace>/scratch/inbound-attachments/feishu/<message_id>/``：
+    属**网关管理的**临时区（不是任何任务/智能体 owner 的 scratch）——
+    24h TTL 清扫会把它移进隔离区，**不会**卡住智能体自己的完成闸门。
+    """
+    from shepherd.paths import get_workspace_path
+
+    root = Path(get_workspace_path()) / _INBOUND_ATTACHMENTS_SUBDIR
+    return root / _safe_path_segment(message_id, "unknown-message")
+
+
+def _error_detail(exc: BaseException, limit: int = 160) -> str:
+    """异常 ⇒ 安全短描述（类型 + 截断文本；不含请求头 / 凭据）."""
+    name = type(exc).__name__
+    text = " ".join(str(exc).split())
+    return f"{name}: {text[:limit]}" if text else name
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _cleanup_partials(dest_dir: Path, image_key: str) -> None:
+    """清掉某张图的半成品（``<key>.<ext>.part``；超时/异常后的收尾）."""
+    try:
+        for stale in dest_dir.glob(f"{image_key}.*.part"):
+            _safe_unlink(stale)
+    except OSError:
+        pass
+
+
+async def _read_error_body(resp: Any, limit: int = 2048) -> str:
+    """读限长错误响应体 ⇒ ``": code=… msg=…"`` 短后缀（不读全文，防被大包拖住）."""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        async for chunk in resp.aiter_bytes():
+            if not chunk:
+                continue
+            chunks.append(chunk[: max(0, limit - total)])
+            total += len(chunk)
+            if total >= limit:
+                break
+    except Exception:  # noqa: BLE001 - 读错误体失败 ⇒ 没有细节可报
+        return ""
+    raw = b"".join(chunks).decode("utf-8", "replace").strip()
+    if not raw:
+        return ""
+    try:
+        data = _json.loads(raw)
+    except Exception:  # noqa: BLE001 - 非 JSON 错误体 ⇒ 原文截断
+        return f": {' '.join(raw.split())[:160]}"
+    if isinstance(data, dict) and ("code" in data or "msg" in data):
+        return f": code={data.get('code')} msg={' '.join(str(data.get('msg', '')).split())[:160]}"
+    return f": {' '.join(raw.split())[:160]}"
+
+
 # ── Content Extraction Helpers (v2.0) ──────────────────
 
 
@@ -267,19 +416,24 @@ def _extract_text_from_content(content_str: str, msg_type: str,
     if msg_type == "post":
         return _extract_post_text(parsed)
 
-    # ── image — try alt text first ──
+    # ── image — keep the image_key as an actionable reference (#240) ──
     if msg_type == "image":
+        key = _clean_resource_key(parsed.get("image_key"))
+        if key:
+            return _INBOUND_IMAGE_REF_FMT.format(key=key)
         alt = parsed.get("text", "") or parsed.get("alt", "")
         return alt or "[图片 / Image]"
 
-    # ── file / audio / media — include file_name when present ──
+    # ── file / audio / media — include file_name + file_key when present ──
     if msg_type in ("file", "audio", "media"):
         file_name = parsed.get("file_name", "")
         labels = {"file": "文件", "audio": "语音", "media": "媒体"}
         label = labels.get(msg_type, "附件")
+        file_key = _clean_resource_key(parsed.get("file_key"))
+        key_ref = f" (file_key={file_key})" if file_key else ""
         if file_name:
-            return f"[{label}: {file_name}]"
-        return f"[{label}]"
+            return f"[{label}: {file_name}{key_ref}]"
+        return f"[{label}{key_ref}]"
 
     # ── sticker ──
     if msg_type == "sticker":
@@ -437,7 +591,7 @@ def _extract_post_text(parsed: dict) -> str:
                 user_name = elem.get("user_name", "")
                 parts.append(f"@{user_name}" if user_name else "@某人")
             elif tag == "img":
-                parts.append("[图片]")
+                parts.append(_render_inbound_image_ref(elem.get("image_key")))
             elif tag == "media":
                 parts.append("[媒体]")
             elif tag == "emotion":
@@ -952,6 +1106,177 @@ class FeishuAdapter(PlatformAdapter):
                 break
         return out
 
+    # ── ingress：入站图片下载（#240）────────────────────────────────────
+
+    async def _inbound_image_token(self) -> tuple[str, str]:
+        """取下载用 token · Fetch tenant token for inbound resource download.
+
+        Returns ``(token, error)`` —— 失败**不抛**（附件是增强，不能挡住消息）。
+        """
+        try:
+            token = await _fetch_tenant_token(self.app_id, self.app_secret)
+        except Exception as exc:  # noqa: BLE001 - 鉴权失败只是「这一张下载失败」
+            return "", f"获取 tenant_access_token 失败: {_error_detail(exc)}"
+        if not token:
+            return "", "获取 tenant_access_token 失败: 空 token"
+        return str(token), ""
+
+    async def _fetch_inbound_image(
+        self, message_id: str, image_key: str, token: str, dest_dir: Path
+    ) -> dict[str, Any]:
+        """下载单张图片并存盘 · Download one image and store it under ``dest_dir``.
+
+        ``GET /im/v1/messages/{message_id}/resources/{image_key}?type=image``
+        （权限：``im:message:readonly`` / ``im:message``，与 ``list_messages`` 同档）。
+        返回 ``{"ok", "path", "bytes", "content_type", "error"}``；失败**不抛**。
+        """
+        result: dict[str, Any] = {
+            "ok": False, "path": "", "bytes": 0, "content_type": "", "error": "",
+        }
+        url = f"{self.base_url}/im/v1/messages/{message_id}/resources/{image_key}"
+        headers = {"Authorization": f"Bearer {token}"}
+        timeout = httpx.Timeout(INBOUND_IMAGE_IO_TIMEOUT_SEC)
+        async with (
+            httpx.AsyncClient(timeout=timeout) as client,
+            client.stream("GET", url, params={"type": "image"}, headers=headers) as resp,
+        ):
+            if resp.status_code != 200:
+                detail = await _read_error_body(resp)
+                result["error"] = f"HTTP {resp.status_code}{detail}"
+                return result
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if not ctype.startswith("image/"):
+                # 正常：200 = 二进制流；200 却回 JSON/text ⇒ 业务错误塞进了成功码
+                detail = await _read_error_body(resp)
+                result["error"] = f"返回非图片响应 ({ctype or 'unknown'}){detail}"
+                return result
+            declared = (resp.headers.get("content-length") or "").strip()
+            if declared.isdigit() and int(declared) > INBOUND_IMAGE_MAX_BYTES:
+                result["error"] = (
+                    f"图片大小 {_human_bytes(int(declared))} 超过上限 "
+                    f"{_human_bytes(INBOUND_IMAGE_MAX_BYTES)}"
+                )
+                return result
+            ext = _IMAGE_EXT_BY_CONTENT_TYPE.get(ctype, ".bin")
+            # 边读边计数（内存有界：上限 20 MB）—— 超限即停，不落盘
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in resp.aiter_bytes(64 * 1024):
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > INBOUND_IMAGE_MAX_BYTES:
+                    result["error"] = (
+                        f"图片超过大小上限 {_human_bytes(INBOUND_IMAGE_MAX_BYTES)}"
+                    )
+                    return result
+                chunks.append(chunk)
+            if size == 0:
+                result["error"] = "空响应（0 字节）"
+                return result
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            final = dest_dir / f"{image_key}{ext}"
+            part = dest_dir / f"{image_key}{ext}.part"
+            await asyncio.to_thread(part.write_bytes, b"".join(chunks))
+            os.replace(part, final)
+            result.update(ok=True, path=str(final), bytes=size, content_type=ctype)
+            return result
+
+    async def _download_inbound_image(
+        self, message_id: str, image_key: str, token: str, *, timeout: float
+    ) -> dict[str, Any]:
+        """下载单张入站图片（总超时 / 已落盘复用 / 失败兜底）· Download w/ guards."""
+        result: dict[str, Any] = {"ok": False, "path": "", "bytes": 0, "error": ""}
+        try:
+            dest_dir = inbound_attachment_dir(message_id)
+        except Exception as exc:  # noqa: BLE001 - 工作区不可解析不得挡住入站
+            result["error"] = f"解析附件目录失败: {type(exc).__name__}"
+            return result
+        # 同一消息重投（硬超时后重处理 / 平台重投）⇒ 已落盘的直接复用，不重下
+        try:
+            if dest_dir.is_dir():
+                for existing in sorted(dest_dir.glob(f"{image_key}.*")):
+                    if existing.suffix == ".part" or not existing.is_file():
+                        continue
+                    size = existing.stat().st_size
+                    if size > 0:
+                        result.update(ok=True, path=str(existing), bytes=size)
+                        return result
+        except OSError:
+            pass
+        budget = max(0.1, float(timeout))
+        try:
+            return await asyncio.wait_for(
+                self._fetch_inbound_image(message_id, image_key, token, dest_dir),
+                timeout=budget,
+            )
+        except TimeoutError:
+            _cleanup_partials(dest_dir, image_key)
+            result["error"] = f"下载超时（>{budget:g}s）"
+            return result
+        except Exception as exc:  # noqa: BLE001 - 附件是增强：异常不能丢消息
+            _cleanup_partials(dest_dir, image_key)
+            result["error"] = f"下载异常: {_error_detail(exc)}"
+            return result
+
+    async def _inbound_image_manifest(self, message_id: str, text: str) -> str:
+        """入站图片引用 ⇒ 逐张下载 ⇒ 给 agent 看的附件清单（#240）.
+
+        返回空串 = 文本里没有入站图片引用（不改动任何内容）。失败 / 超限 /
+        超预算都写进清单（**绝不抛**，绝不丢整条消息）。
+        """
+        keys: list[str] = []
+        for match in _INBOUND_IMAGE_REF_RE.finditer(text or ""):
+            key = match.group(1)
+            if key and key not in keys:
+                keys.append(key)
+        if not keys:
+            return ""
+        lines = ["[入站图片附件 / Inbound image attachments]"]
+        if not message_id:
+            lines.append(f"- 共 {len(keys)} 张图片 → 获取失败: 缺少 message_id")
+            lines.append("- image_key: " + ", ".join(keys))
+            return "\n".join(lines)
+
+        token, token_error = await self._inbound_image_token()
+        if not token:
+            if len(keys) == 1:
+                lines.append(f"- image_key={keys[0]} → 获取失败: {token_error}")
+            else:
+                lines.append(f"- 共 {len(keys)} 张图片 → 获取失败: {token_error}")
+                lines.append("- image_key: " + ", ".join(keys))
+            return "\n".join(lines)
+
+        to_fetch = keys[:INBOUND_MAX_IMAGES_PER_MESSAGE]
+        skipped = keys[INBOUND_MAX_IMAGES_PER_MESSAGE:]
+        deadline = time.monotonic() + INBOUND_BATCH_BUDGET_SEC
+        for key in to_fetch:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                lines.append(
+                    f"- image_key={key} → 未下载: 超过本条消息总预算 "
+                    f"({INBOUND_BATCH_BUDGET_SEC:g}s)"
+                )
+                continue
+            outcome = await self._download_inbound_image(
+                message_id, key, token, timeout=min(INBOUND_IMAGE_TIMEOUT_SEC, remaining)
+            )
+            if outcome.get("ok"):
+                lines.append(
+                    f"- image_key={key} → 已下载: {outcome['path']} "
+                    f"({_human_bytes(int(outcome.get('bytes') or 0))})"
+                )
+            else:
+                lines.append(
+                    f"- image_key={key} → 获取失败: {outcome.get('error') or '未知错误'}"
+                )
+        if skipped:
+            lines.append(
+                f"- 未下载（单条消息上限 {INBOUND_MAX_IMAGES_PER_MESSAGE} 张）: "
+                + ", ".join(skipped)
+            )
+        return "\n".join(lines)
+
     async def extract_message(self, raw: dict) -> InboundMessage:
         """Parse a ``P2ImMessageReceiveV1`` event into an ``InboundMessage``.
 
@@ -988,6 +1313,17 @@ class FeishuAdapter(PlatformAdapter):
         content_type = msg.get("message_type", "text")
         mentions_map = _build_mentions_map(event)
         text_content = _extract_text_from_content(content_str, content_type, mentions_map)
+
+        # 入站图片（#240）：按文本里的 ``[图片 image_key=…]`` 引用下载到工作区临时区。
+        # 在引用注入**之前**按原始提取文本找引用：被引用消息里的图片 key 不属于
+        # 这条消息的资源（拿当前 message_id 去取会 404）。失败只写清单，不丢消息。
+        inbound_image_block = ""
+        try:
+            inbound_image_block = await self._inbound_image_manifest(
+                message_id, text_content
+            )
+        except Exception:  # noqa: BLE001 - 附件是增强：绝不能挡住入站消息
+            inbound_image_block = ""
 
         # Parse mentions (group chat only)
         mentions: list[str] = []
@@ -1029,6 +1365,12 @@ class FeishuAdapter(PlatformAdapter):
         if reply_to_text and not _is_gateway_system_message(parent_id):
             snippet = reply_to_text[:500]
             text_content = f'[引用] {snippet}\n---\n{text_content}'
+        if inbound_image_block:
+            text_content = (
+                f"{text_content}\n\n{inbound_image_block}"
+                if text_content
+                else inbound_image_block
+            )
 
         return InboundMessage(
             platform="feishu",

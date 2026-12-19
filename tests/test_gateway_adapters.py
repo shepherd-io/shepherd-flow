@@ -286,14 +286,26 @@ class TestFeishuAdapterExtractMessage:
         msg = asyncio.run(feishu_adapter.extract_message(raw))
         assert msg.reply_to == "om_parent"
 
-    def test_non_text_content(self, feishu_adapter):
-        """Image/file messages still produce valid InboundMessage."""
+    def test_non_text_content(self, feishu_adapter, monkeypatch):
+        """Image/file messages still produce valid InboundMessage.
+
+        ⚠️ 契约变更（#240）：``image`` 消息不再退化成 ``[图片 / Image]`` ——
+        保留 ``image_key`` 可操作引用；入站下载失败（这里没有真 token）时
+        也必须**保留引用 + 失败原因**，消息本身不能丢。
+        """
+        from shepherd.gateway import feishu_adapter as fa
+
+        async def _no_token(app_id, app_secret):
+            raise RuntimeError("no token in unit test")
+
+        monkeypatch.setattr(fa, "_fetch_tenant_token", _no_token)
         raw = self._make_event()
         raw["event"]["message"]["message_type"] = "image"
         raw["event"]["message"]["content"] = json.dumps({"image_key": "img_abc"})
         msg = asyncio.run(feishu_adapter.extract_message(raw))
         assert msg.content_type == "image"
-        assert msg.content == "[图片 / Image]"  # 非文本消息转为占位符
+        assert "[图片 image_key=img_abc]" in msg.content
+        assert "获取失败" in msg.content
 
     def test_missing_fields_graceful(self, feishu_adapter):
         """Degraded event still produces a valid InboundMessage."""
