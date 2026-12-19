@@ -28,7 +28,18 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional, TYPE_CHECKING, cast
+from typing import Optional, Sequence, TYPE_CHECKING, cast
+
+from .profile_scope import (
+    ACTION_ARCHIVE_LEGACY,
+    ACTION_ARCHIVE_STALE,
+    LEGACY_UNATTRIBUTED,
+    OUTCOME_APPLIED,
+    ProfileScopeError,
+    clean_profile_id,
+    require_cross_profile_authorization,
+    record_scope_audit,
+)
 
 if TYPE_CHECKING:
     from ..memory_backend import MemoryBackend
@@ -103,7 +114,12 @@ class SessionPattern:
 
 @dataclass
 class SkillEvaluation:
-    """Evaluation of a single skill's effectiveness."""
+    """Evaluation of a single skill's effectiveness.
+
+    ``evidence_scope`` 记录使用量数据的**来源口径**（``instance`` = 整实例共享
+    的审计库 / ``.usage.json``，没有 profile 维度）。个人复盘不得拿实例级指标
+    作判断依据 —— 见 :data:`REVIEW_SCOPE_PERSONAL`。
+    """
 
     skill_name: str
     usage_count: int = 0
@@ -112,6 +128,7 @@ class SkillEvaluation:
     source_type: str = "unknown"  # 'generated' | 'imported' | 'adapted'
     last_used: str = ""
     notes: str = ""
+    evidence_scope: str = "instance"  # 'instance' | 'profile'
 
 
 @dataclass
@@ -129,6 +146,7 @@ class ReflectionReport:
     profile_id: str = ""
     generated_at: str = ""
     period: str = ""  # e.g., "2026-W27"
+    review_scope: str = "instance"  # 'instance' | 'personal'
 
     session_patterns: Optional[SessionPattern] = None
     skill_evaluations: list[SkillEvaluation] = field(default_factory=list)
@@ -214,6 +232,24 @@ class ReflectionReport:
 #: （类型上假装是 ``datetime``：运行期就是本对象的身份，判据一律用 ``is``。）
 _UNSET_WINDOW: datetime = cast(datetime, object())
 
+#: 复盘作用域 · Review scope.
+#: ``personal`` = per-profile 个人复盘：读/写严格限本 profile；技能评估只看本
+#: profile 私有目录，且**不拿实例级指标出判定**（审计库 / ``.usage.json`` 没有
+#: profile 维度 ⇒ 不能作为个人复盘判断依据）。
+#: ``instance`` = 保留既有口径（整实例评估；直接构造本类的既有调用方与测试）。
+REVIEW_SCOPE_INSTANCE = "instance"
+REVIEW_SCOPE_PERSONAL = "personal"
+REVIEW_SCOPES: tuple[str, ...] = (REVIEW_SCOPE_INSTANCE, REVIEW_SCOPE_PERSONAL)
+
+#: 个人复盘不拿实例级使用量做判定的说明 · Why no verdict in personal scope.
+_PERSONAL_SCOPE_NO_VERDICT_NOTE = (
+    "usage metrics are instance-scoped (no profile dimension); "
+    "personal review does not issue a verdict"
+)
+
+#: 过时记忆归档窗口默认值（天）· Default archive window (days).
+DEFAULT_ARCHIVE_DAYS = 60
+
 
 class CuratorReflector:
     """Periodic reflection: analyze, evaluate, suggest.
@@ -228,21 +264,31 @@ class CuratorReflector:
         profile_id: str,
         *,
         idle_days: int = 30,
-        archive_days: int = 60,
+        archive_days: int = DEFAULT_ARCHIVE_DAYS,
         runtime_db_path: str = "~/.shepherd/data/runtime.db",
         audit_db_path: str = "",
         usage_json_path: str = "",
         window_since: "datetime | None | object" = _UNSET_WINDOW,
+        review_scope: str = REVIEW_SCOPE_INSTANCE,
+        profile_skills_dir: str = "",
     ):
         self.backend = backend
         # 技能扫描根 · Skill scan roots —— 接受单个或多个目录（优先级顺序
         # L3 专属 → L2 共享 → L1 内置）。传单个字符串时行为与旧版逐字一致。
         # Accept one root or several, in priority order. A single string keeps
         # the exact legacy behaviour (back-compat).
+        if review_scope not in REVIEW_SCOPES:
+            raise ValueError(f"unknown review_scope: {review_scope!r}")
+        self.review_scope = review_scope
         if isinstance(skills_dir, (list, tuple)):
             dirs = [Path(d) for d in skills_dir if d]
         else:
             dirs = [Path(skills_dir)] if skills_dir else []
+        # 个人复盘只评估**本 profile 的私有目录**：共享 L2/L1 技能的使用指标是
+        # 实例级的（别的 profile 也会用），拿来给个人复盘做判定 = 跨 profile 混读。
+        if review_scope == REVIEW_SCOPE_PERSONAL:
+            personal_dir = profile_skills_dir or (str(dirs[0]) if dirs else "")
+            dirs = [Path(personal_dir)] if personal_dir else []
         self.skills_dirs: list[Path] = dirs
         self.skills_dir = dirs[0] if dirs else Path("")  # 向后兼容 · back-compat
         self.profile_id = profile_id
@@ -280,6 +326,7 @@ class CuratorReflector:
             profile_id=self.profile_id,
             generated_at=datetime.now().isoformat(),
             period=period,
+            review_scope=self.review_scope,
         )
 
         # 1. Session patterns
@@ -342,6 +389,15 @@ class CuratorReflector:
             logger.debug("runtime.db not found at %s, returning zero sessions", runtime_db)
             return SessionPattern(total_sessions=0, avg_turns=0.0, top_topics=[])
 
+        # 读路径严格限本 profile：没给 profile ⇒ fail closed（0 会话），
+        # 绝不退回「全员会话聚合」（issue #89 的形态）。
+        profile_id = clean_profile_id(self.profile_id)
+        if not profile_id:
+            logger.warning(
+                "_analyze_sessions: empty profile_id — refusing to count instance-wide"
+            )
+            return SessionPattern(total_sessions=0, avg_turns=0.0, top_topics=[])
+
         since = self.window_since
         if since is _UNSET_WINDOW:
             # 水位线只有一处实现（``learning_task.review_watermark_at``，函数内
@@ -366,8 +422,8 @@ class CuratorReflector:
 
             exclude = session_count_clause(conn)
             since_text = since.strftime("%Y-%m-%d %H:%M:%S")
-            window_sql = "created_at > ?"
-            window_args: tuple = (since_text,)
+            window_sql = "created_at > ? AND profile_id = ?"
+            window_args: tuple = (since_text, profile_id)
             if exclude:
                 window_sql += " AND " + exclude
 
@@ -382,18 +438,18 @@ class CuratorReflector:
             # 没有用户消息的会话记 0 轮。
             avg_turns = 0.0
             if total:
-                agg = conn.execute(
-                    f"""SELECT AVG(COALESCE(u.turns, 0)) AS avg_turns
-                          FROM sessions s
-                          LEFT JOIN (
-                              SELECT session_id, COUNT(*) AS turns
-                                FROM messages
-                               WHERE role = 'user'
-                               GROUP BY session_id
-                          ) u ON u.session_id = s.id
-                         WHERE s.{window_sql}""",
-                    (since_text, *window_args[1:]),
-                ).fetchone()
+                agg_sql = (
+                    "SELECT AVG(COALESCE(u.turns, 0)) AS avg_turns "
+                    "FROM sessions s "
+                    "LEFT JOIN ("
+                    "  SELECT session_id, COUNT(*) AS turns FROM messages "
+                    "   WHERE role = 'user' GROUP BY session_id"
+                    ") u ON u.session_id = s.id "
+                    "WHERE s.created_at > ? AND s.profile_id = ?"
+                )
+                if exclude:
+                    agg_sql += " AND " + exclude
+                agg = conn.execute(agg_sql, window_args).fetchone()
                 if agg and agg["avg_turns"] is not None:
                     avg_turns = float(agg["avg_turns"])
 
@@ -481,13 +537,24 @@ class CuratorReflector:
             # 使用量取自工具审计库 · Usage comes from the tool-audit DB
             usage = await self._count_skill_usage(name)
 
+            if self.review_scope == REVIEW_SCOPE_PERSONAL:
+                # 实例级使用量指标不能作为个人复盘的判断依据（没有 profile 维度）：
+                # 个人复盘只如实带出统计，不出「闲置 ⇒ 建议归档」这类判定。
+                recommendation = "keep"
+                notes = _PERSONAL_SCOPE_NO_VERDICT_NOTE
+            else:
+                recommendation = self._decide_recommendation(usage, skill_md)
+                notes = ""
+
             evaluations.append(SkillEvaluation(
                 skill_name=name,
                 usage_count=usage["total"],
                 success_rate=usage.get("success_rate", 1.0),
-                recommendation=self._decide_recommendation(usage, skill_md),
+                recommendation=recommendation,
                 source_type=source_type,
                 last_used=usage.get("last_used", ""),
+                notes=notes,
+                evidence_scope="instance",
             ))
 
         return evaluations
@@ -540,7 +607,10 @@ class CuratorReflector:
             source_type = self._parse_source_type(skill_dir / "SKILL.md")
             if source_type in ("imported", "adapted"):
                 usage = await self._count_skill_usage(skill_dir.name)
-                if not usage.get("available", True):
+                if self.review_scope == REVIEW_SCOPE_PERSONAL:
+                    # 个人复盘不拿实例级指标判「活跃 / 休眠」
+                    status = "unknown"
+                elif not usage.get("available", True):
                     status = "unknown"  # 数据源缺失 ⇒ 不判 dormant
                 else:
                     status = "active" if usage["total"] > 0 else "dormant"
@@ -555,28 +625,47 @@ class CuratorReflector:
     # ── Contradictions ────────────────────────────
 
     async def _count_contradictions(self) -> int:
-        """Count memories flagged as contradictory."""
-        # Query the DB for contradiction_flag=1
+        """Count memories flagged as contradictory (**本 profile 的**).
+
+        写/读路径强制带 profile 范围：只数 ``agent_profile`` = 本 profile 的行。
+        没给 profile ⇒ fail closed（0），缺失归属的旧数据不归任何个人复盘。
+        """
+        profile_id = clean_profile_id(self.profile_id)
+        if not profile_id:
+            logger.warning(
+                "_count_contradictions: empty profile_id — refusing instance-wide count"
+            )
+            return 0
         with self.backend._connect() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE contradiction_flag = 1"
+                "SELECT COUNT(*) FROM memories "
+                "WHERE contradiction_flag = 1 AND agent_profile = ?",
+                (profile_id,),
             ).fetchone()
-            return row[0] if row else 0
+            return int(row[0]) if row else 0
 
     # ── Stale Items ───────────────────────────────
 
     async def _mark_stale(self) -> int:
-        """Archive items that haven't been accessed in archive_days."""
+        """Archive **本 profile 的** items that haven't been accessed in archive_days.
+
+        写路径强制带 profile 范围（fail closed）：
+
+        - 只更新 ``agent_profile = 本 profile`` 的行 —— 一个 profile 的复盘
+          绝不能归档别的 profile 的记忆（issue #89 的写路径根因）；
+        - ``profile_id`` 为空 ⇒ 拒绝写（返回 0），不退回「全员归档」；
+        - 缺失归属的旧数据（``agent_profile IS NULL`` / 空串）**不在这里清理**，
+          需 owner 显式走 :func:`archive_legacy_unattributed_memories`。
+        """
+        profile_id = clean_profile_id(self.profile_id)
+        if not profile_id:
+            logger.warning(
+                "_mark_stale: empty profile_id — refusing instance-wide archive"
+            )
+            return 0
         cutoff = (datetime.now() - timedelta(days=self.archive_days)).isoformat()
         with self.backend._connect() as conn:
-            cur = conn.execute(
-                """UPDATE memories
-                   SET status = 'archived', updated_at = datetime('now', 'localtime')
-                   WHERE status = 'active'
-                     AND last_accessed < ?""",
-                (cutoff,),
-            )
-            return cur.rowcount
+            return archive_stale_memories_for_profile(conn, profile_id, cutoff)
 
     # ── Suggestions ───────────────────────────────
 
@@ -773,3 +862,154 @@ class CuratorReflector:
         except Exception as exc:  # noqa: BLE001
             logger.warning("_count_implicit_loads: read failed: %s", exc)
             return {"total": 0, "last_used": "", "available": False}
+
+
+# ═══════════════════════════════════════════════
+# 记忆写回：profile 限域 + 显式授权的跨 profile 入口
+# ═══════════════════════════════════════════════
+
+
+def archive_stale_memories_for_profile(
+    conn: sqlite3.Connection, profile_id: str, cutoff: str
+) -> int:
+    """归档**单个 profile** 的过时记忆 · Archive stale memories of ONE profile.
+
+    这是复盘写路径的唯一实现（个人复盘与「显式授权跨 profile」路径共用）：
+    谓词里**强制**带 ``agent_profile = ?``，因此：
+
+    - 别的 profile 的行永远不被触碰（A 的复盘不能改 B）；
+    - 缺失归属的旧数据（``agent_profile IS NULL`` / 空串）不命中；
+    - ``profile_id`` 为空 ⇒ 直接返回 0（fail closed，绝不退回全表归档）。
+    """
+    pid = clean_profile_id(profile_id)
+    if not pid:
+        return 0
+    cur = conn.execute(
+        """UPDATE memories
+              SET status = 'archived', updated_at = datetime('now', 'localtime')
+            WHERE status = 'active'
+              AND agent_profile = ?
+              AND last_accessed < ?""",
+        (pid, cutoff),
+    )
+    return int(cur.rowcount or 0)
+
+
+def archive_stale_memories_cross_profile(
+    backend: "MemoryBackend",
+    *,
+    profiles: Sequence[str],
+    actor: str,
+    archive_days: int = DEFAULT_ARCHIVE_DAYS,
+    runtime_db_path: str = "",
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """**显式授权**的跨 profile 归档 · Explicitly-authorized cross-profile archive.
+
+    这是个人复盘**之外**的唯一合法跨 profile 清理想入口：
+
+    - 只有显式声明 ``role: platform-admin`` 的 ``actor`` 可以调用（授权判据见
+      :func:`profile_scope.require_cross_profile_authorization`）；
+    - 目标必须逐个显式列出，不支持通配 / 空串 / 实例级；
+    - 授权与执行结果**逐 profile 留审计痕**（``profile_scope_audit``）；
+    - 未授权 ⇒ :class:`ProfileScopeError`（拒绝、不修改），**不是**静默跳过。
+
+    Args:
+        backend: 记忆后端（提供 ``_connect``）。
+        profiles: 要归档的目标 profile 列表（逐个显式）。
+        actor: 发起授权的 profile（其 profile.yaml 必须声明 platform-admin）。
+        archive_days: 归档窗口（天）。
+        runtime_db_path: 审计库路径覆盖（缺省 = runtime.db）。
+        dry_run: 只数不写。
+
+    Returns:
+        ``{profile_id: 受影响（或 dry_run 下将受影响）的行数}``。
+    """
+    targets = require_cross_profile_authorization(
+        actor, profiles, action=ACTION_ARCHIVE_STALE, db_path=runtime_db_path
+    )
+    cutoff = (datetime.now() - timedelta(days=int(archive_days))).isoformat()
+    results: dict[str, int] = {}
+    with backend._connect() as conn:
+        for target in targets:
+            if dry_run:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE status = 'active' "
+                    "AND agent_profile = ? AND last_accessed < ?",
+                    (target, cutoff),
+                ).fetchone()
+                results[target] = int(row[0] or 0) if row else 0
+            else:
+                results[target] = archive_stale_memories_for_profile(
+                    conn, target, cutoff
+                )
+    # 审计写在数据库提交之后（只记录**真的发生**的事）
+    for target, affected in results.items():
+        record_scope_audit(
+            target_profile=target,
+            actor=actor,
+            action=ACTION_ARCHIVE_STALE,
+            outcome=OUTCOME_APPLIED,
+            affected=affected,
+            detail={"archive_days": int(archive_days), "dry_run": bool(dry_run)},
+            db_path=runtime_db_path,
+        )
+    return results
+
+
+def archive_legacy_unattributed_memories(
+    backend: "MemoryBackend",
+    *,
+    actor: str,
+    archive_days: int = DEFAULT_ARCHIVE_DAYS,
+    runtime_db_path: str = "",
+    dry_run: bool = False,
+) -> int:
+    """**owner 显式处理**缺失归属旧数据 · Owner-explicit cleanup of unattributed rows.
+
+    缺失归属（``agent_profile IS NULL`` / 空串）的记忆**不归任何个人复盘自动
+    清理**（保守语义）：个人复盘的写路径命中不了它们。需要 owner 显式处理时走
+    本入口 —— 同样要求 platform-admin 授权（否则 :class:`ProfileScopeError`），
+    并留一条 ``profile_id=''`` 的审计痕（目标是「缺失归属旧数据」本身）。
+    """
+    require_cross_profile_authorization(
+        actor,
+        [],
+        action=ACTION_ARCHIVE_LEGACY,
+        db_path=runtime_db_path,
+        legacy_unattributed=True,
+    )
+    cutoff = (datetime.now() - timedelta(days=int(archive_days))).isoformat()
+    with backend._connect() as conn:
+        if dry_run:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE status = 'active' "
+                "AND (agent_profile IS NULL OR TRIM(agent_profile) = '') "
+                "AND last_accessed < ?",
+                (cutoff,),
+            ).fetchone()
+            affected = int(row[0] or 0) if row else 0
+        else:
+            cur = conn.execute(
+                "UPDATE memories "
+                "   SET status = 'archived', updated_at = datetime('now', 'localtime') "
+                " WHERE status = 'active' "
+                "   AND (agent_profile IS NULL OR TRIM(agent_profile) = '') "
+                "   AND last_accessed < ?",
+                (cutoff,),
+            )
+            affected = int(cur.rowcount or 0)
+    record_scope_audit(
+        target_profile=LEGACY_UNATTRIBUTED,
+        actor=actor,
+        action=ACTION_ARCHIVE_LEGACY,
+        outcome=OUTCOME_APPLIED,
+        affected=affected,
+        detail={
+            "legacy_unattributed": True,
+            "archive_days": int(archive_days),
+            "dry_run": bool(dry_run),
+        },
+        db_path=runtime_db_path,
+    )
+    return affected

@@ -182,7 +182,7 @@ class TestQueueAccounting:
             q.record_from_session(MSGS, session_id="s1", profile_id="p1", user_id="u1")
         )
         assert added == 1
-        rows = q.pending()
+        rows = q.pending(profile_id="p1")
         assert len(rows) == 1
         assert (rows[0].pattern, rows[0].title, rows[0].session_count) == ("a-pattern", "标题", 1)
         assert rows[0].status == "pending"
@@ -194,7 +194,7 @@ class TestQueueAccounting:
             asyncio.run(
                 q.record_from_session(MSGS, session_id="s1", profile_id="p1", user_id="u1")
             )
-        assert q.pending()[0].session_count == 1
+        assert q.pending(profile_id="p1")[0].session_count == 1
 
     def test_independent_sessions_accumulate(self, tmp_path):
         q = _queue(tmp_path, "a-pattern | t | g | 0.9")
@@ -202,7 +202,7 @@ class TestQueueAccounting:
             asyncio.run(
                 q.record_from_session(MSGS, session_id=sid, profile_id="p1", user_id="u1")
             )
-        row = q.pending()[0]
+        row = q.pending(profile_id="p1")[0]
         assert row.session_count == 3
         assert len(set(row.session_digests)) == 3
         assert row.is_eligible(3) and row.is_eligible()
@@ -213,9 +213,9 @@ class TestQueueAccounting:
             asyncio.run(
                 q.record_from_session(MSGS, session_id=sid, profile_id="p1", user_id="u1")
             )
-        assert q.stats() == {"pending": 1, "eligible": 1, "min_sessions": 2}
-        assert q.aggregate()[0].session_count == 2
-        assert q.aggregate(min_sessions=3) == [], "取用时也可换门槛"
+        assert q.stats(profile_id="p1") == {"pending": 1, "eligible": 1, "min_sessions": 2}
+        assert q.aggregate(profile_id="p1")[0].session_count == 2
+        assert q.aggregate(min_sessions=3, profile_id="p1") == [], "取用时也可换门槛"
 
     def test_single_session_stays_below_the_pattern_threshold(self, tmp_path):
         """铁律：**单次会话里的一时做法不算模式**（聚合提炼留在复盘）."""
@@ -223,14 +223,16 @@ class TestQueueAccounting:
         asyncio.run(
             q.record_from_session(MSGS, session_id="s1", profile_id="p1", user_id="u1")
         )
-        assert q.aggregate() == []
-        assert [r.pattern for r in q.pending()] == ["one-off"]
+        assert q.aggregate(profile_id="p1") == []
+        assert [r.pattern for r in q.pending(profile_id="p1")] == ["one-off"]
 
     def test_keeps_the_higher_confidence(self, tmp_path):
         q = _queue(tmp_path)
-        q.record([SkillCandidateDraft("p", "t", "g", 0.9)], digest=session_digest("s1"))
-        q.record([SkillCandidateDraft("p", "t", "g", 0.5)], digest=session_digest("s2"))
-        row = q.pending()[0]
+        q.record([SkillCandidateDraft("p", "t", "g", 0.9)], digest=session_digest("s1"),
+                 profile_id="p1")
+        q.record([SkillCandidateDraft("p", "t", "g", 0.5)], digest=session_digest("s2"),
+                 profile_id="p1")
+        row = q.pending(profile_id="p1")[0]
         assert row.confidence == 0.9 and row.session_count == 2
 
     def test_scoped_per_profile_and_user(self, tmp_path):
@@ -240,7 +242,10 @@ class TestQueueAccounting:
         assert q.record(draft, digest=session_digest("s1"), profile_id="p1", user_id="u1") == 1
         assert q.record(draft, digest=session_digest("s1"), profile_id="p2", user_id="u1") == 1
         assert q.record(draft, digest=session_digest("s1"), profile_id="p1", user_id="u2") == 1
-        assert len(q.pending()) == 3
+        # 读路径按 profile 限域：p1 两条（u1/u2），p2 一条；不传 profile 不返回全员聚合
+        assert len(q.pending(profile_id="p1")) == 2
+        assert len(q.pending(profile_id="p2")) == 1
+        assert q.pending() == []
 
     def test_mark_status_promotes_out_of_pending(self, tmp_path):
         q = _queue(tmp_path, "a-pattern | t | g | 0.9")
@@ -248,8 +253,8 @@ class TestQueueAccounting:
             q.record_from_session(MSGS, session_id="s1", profile_id="p1", user_id="u1")
         )
         assert q.mark_status("A_Pattern", "promoted", profile_id="p1", user_id="u1") == 1
-        assert q.pending() == []
-        assert q.stats()["pending"] == 0
+        assert q.pending(profile_id="p1") == []
+        assert q.stats(profile_id="p1")["pending"] == 0
 
     def test_session_digest_is_a_fingerprint_not_an_id(self):
         """红线纪律：队列里**不存**真实会话 id（只留不可反查的指纹）."""

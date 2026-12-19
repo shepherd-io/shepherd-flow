@@ -165,6 +165,68 @@
 
 ---
 
+### 6.1.1 profile 作用域：个人复盘只读写本 profile
+
+个人复盘是 **per-profile** 的（每个 profile 的网关各跑自己的学习循环、各有水位线
+与结论收件箱）。它能成立的硬前提是：**输入、写入、跨 profile 清理都按 profile 限域**。
+否则会出现 `#89` 的形态：调度按 profile、输入却是实例级、写路径全局 ——
+A 的复盘把 B 的过时记忆归档掉。边界收敛在 `learning/profile_scope.py`。
+
+**读路径：严格限本 profile，未传 profile 即 fail closed（返回 0 / 空），不退回全员聚合。**
+
+- 会话计数与复盘窗口（`_count_new_sessions` / `_analyze_sessions`）都带
+  `sessions.profile_id = ?` 谓词；缺失归属的旧会话（`profile_id` 为 NULL / 空串）
+  不命中任何个人复盘；
+- 复盘时钟（`review_watermark_at` / `record_review_tick`）按 profile 读写；
+  `profile_id` 为空 ⇒ 读返回 `None`、写拒绝落库 —— 空串**不得**匹配
+  `profile_id=''` 的旧行（那会把无归属行当成自己的水位线）；
+- 记忆矛盾计数（`_count_contradictions`）只数 `agent_profile = 本 profile`；
+- 结论收件箱本来就按 profile 读写（`deliver` / `take_pending`）；
+- 技能候选队列（`skill_candidates.py`）读路径 `aggregate()` / `pending()` /
+  `stats()` 与写路径 `record()` / `mark_status()` 都**必须显式给 `profile_id`**：
+  未传 ⇒ 空列表 / 全 0 / 拒绝写（`record()` 返回 0），不返回全员聚合、不改空串旧行。
+
+**写路径：强制带 profile 范围（fail closed）。**
+
+- `_mark_stale`（过时记忆归档）的唯一实现是
+  `archive_stale_memories_for_profile` —— 谓词强制 `agent_profile = ?`：
+  A 的复盘永远触碰不到 B 的记忆；`profile_id` 为空 ⇒ 拒绝写（返回 0，不退回全表归档）；
+- **缺失归属的旧数据**（`agent_profile` 为 NULL / 空串）采取**保守语义**：不归任何
+  个人复盘自动清理 —— 既不能当「别人的」也不能当「自己的」，需要 owner 显式处理。
+
+**跨 profile 清理：只有显式授权入口，且逐 profile 留痕。**
+
+- `archive_stale_memories_cross_profile(profiles=[...], actor=...)` 与
+  `archive_legacy_unattributed_memories(actor=...)` 是个人复盘之外的**唯一**跨
+  profile 入口：`actor` 的 `profile.yaml` 必须显式声明 `role: platform-admin`，
+  目标必须逐个列出（不支持空目标 / 实例级通配）；
+- 授权判据与审计都在 `profile_scope.py`：授权与执行结果逐 profile 写入
+  `learning_events` 的 `profile_scope_audit` 行（`actor` / `action` / `outcome` /
+  `affected`；缺失归属旧数据记在 `profile_id=''` 的目标下）；
+- 未授权 ⇒ **`ProfileScopeError`（拒绝、不修改）+ 拒绝痕**，不是静默跳过，
+  更不是退化成实例级操作。
+
+**实例级指标不能作为个人复盘的判断依据。**
+
+技能使用量（`tool_audit` 的 `skill` 读痕、`.usage.json` 的 `load_count`）与技能
+目录（L2 共享 / L1 内置）**没有 profile 维度** —— 它们是实例级事实。因此：
+
+- 个人复盘（`review_scope="personal"`，由 `run_learning_loop` 传给复盘器）**只评估
+  本 profile 的私有 L3 目录**（`skills_dir`），共享 L2/L1 技能与别人的使用量
+  不进入个人复盘报告；
+- 私有技能的统计如实带出（`evidence_scope="instance"` 标注来源口径），但个人复盘
+  **不出「闲置 ⇒ 建议归档」这类判定**（`recommendation` 一律 `keep`）—— 判定与
+  校准留给 L1（个人 L3 校准）与 L2（团队复盘），不在 L0 里用实例级数字做跨 profile
+  结论；
+- 直接构造 `CuratorReflector` 的既有调用方（缺省 `review_scope="instance"`）口径
+  逐字不变（单 profile 部署 / 既有测试无回归）。
+
+**L0 范围边界（不做的事）**：本层只做隔离止血 —— 不新增团队复盘（L2）、不实现
+候选消费 / 自动生成技能（L1）、不改 handoff 的 candidate delta（L3）。个人复盘的
+结论仍只进本 profile 的收件箱。
+
+---
+
 ### 6.2 结论回注：让智能体自己也拿到复盘结论
 
 **问题**：复盘产出的是**一份报告**，此前它只作为一条飞书消息发给人看。智能体自己
@@ -392,6 +454,9 @@ memory:
 | 刻印**异步化**（宽限期内同步、超出转后台）而不是「后台队列」 | 要改的是「不许拖住会话」，不是「换个地方排队」；宽限期让**快路径**保住既有回执时序，慢路径才让路 |
 | 刻印失败**静默降级** | 记忆提取是增益；增益出问题时的正确反应是少一点增益，而不是把对话本身拖坏 |
 | 抽取模型**可换小的**、默认不动 | 抽取是结构化任务（字段化输出），强模型的能力溢价用不上；「可换」与「已换」是两件事，缺省保持现状 |
+| 个人复盘读/写严格限本 profile（未传 profile 即 fail closed） | per-profile 调度配实例级输入 = 跨 profile 泄漏（#89）；空 profile 不得匹配无归属旧行 |
+| 跨 profile 清理只有显式授权入口（platform-admin）且逐 profile 留痕 | 个人复盘不该有能力改别人的记忆；未授权必须拒绝并留痕，不能静默退化成实例级 |
+| 实例级技能使用量不作为个人复盘判断依据 | 审计库 / `.usage.json` 没有 profile 维度；个人复盘只评估私有 L3 且不出闲置判定，判定留给 L1/L2 |
 
 ---
 
@@ -400,7 +465,8 @@ memory:
 - `src/shepherd/learning/conflict_detector.py` — 记忆冲突检测与解决
 - `src/shepherd/learning/skill_autocreator.py` — 执行轨迹扫描与技能生成
 - `src/shepherd/learning/skill_candidates.py` — 刻印**出口 B**：技能候选识别 ＋ 候选队列（只产候选，不建技能）
-- `src/shepherd/learning/curator_reflector.py` — 会话复盘与有效性评估
+- `src/shepherd/learning/curator_reflector.py` — 会话复盘与有效性评估（profile 限域写路径、实例级指标不作个人判定）
+- `src/shepherd/learning/profile_scope.py` — 学习复盘的 profile 作用域：授权关口 + 逐 profile 审计（`profile_scope_audit`）
 - `src/shepherd/gateway/imprint_async.py` — 刻印**异步化**（宽限期 / 转后台 / 失败降级）+ ``memory.imprint`` 配置读取
 - `src/shepherd/gateway/learning_task.py` — 周期触发、复盘时钟（持久化）、产物门控、结论抽取
 - `src/shepherd/gateway/review_insight_inbox.py` — 复盘结论收件箱（结论 ⇒ 上下文的中转 + 留痕）
@@ -438,6 +504,9 @@ python3 -m pytest tests/test_imprint_async.py -q
 
 # 出口 B 候选队列：记账（独立会话去重）/ 阈值 / 失败隔离 / 不建技能
 python3 -m pytest tests/test_skill_candidates.py -q
+
+# profile 隔离止血：双 profile 会话/记忆/候选/收件箱 + 跨 profile 授权与审计
+python3 -m pytest tests/test_learning_profile_isolation.py -q
 
 # 全量
 python3 -m pytest tests/ -q
