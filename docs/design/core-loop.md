@@ -312,7 +312,8 @@ schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail c
 
 - `src/shepherd/core/loop.py` — `RunOutcome` / `resolve_closeout_turns` /
   `agent_loop_outcome` / 收尾轮 / 各出口 / `empty_reply_text` /
-  `malformed_text_only_kind`（#191 形状守卫）/ `check_context_budget` /
+  `malformed_text_only_kind`（#191 形状守卫）/
+  `normalize_assistant_content`（#256 入口规范化）/ `check_context_budget` /
   `resolve_run_context_budget`
 - `src/shepherd/gateway/core.py` — `_coerce_outcome` / `process()` 结局发布 / 信封
 - `src/shepherd/gateway/run_feishu.py` — 空回复兜底改用同一真源
@@ -372,8 +373,96 @@ XML**（`<read_file">…</read_file>`、`<terminal command>…</terminal>`）放
 - 命中文本同时**不**进 `_last_content`（预算耗尽兜底的「最后一段非空输出」同样
   不得把畸形文本交出去）；
 - audit：`malformed_text_retry` / `malformed_text_rejected`（`context_snapshot`
-  截到 `STEER_MAX_CHARS`），日志行 `[loop] 🧪 …retrying once with a steer` /
+  为结构化元数据 JSON——**不含**原始正文/CoT，见 §⑦-bis 可观测性），
+  日志行 `[loop] 🧪 …retrying once with a steer` /
   `[loop] ⛔ …raw text withheld`。
+
+### ⑦-bis 入口规范化与 provider 夹具（GitHub #256）
+
+**问题**：上面的形状守卫（#254）只在**最终答复出口**、且只在 `tool_calls == 0`
+时兜底；三个结构缺口仍在：
+
+1. 已经写进 assistant 历史的 reasoning wrapper 会在下一轮被原样回放，变成
+   in-context 范例（持续强化同一种输出形态）；
+2. `tool_calls == 0` 仍把「任何非空 content」当合法最终答复——wrapper-only /
+   压缩摘要 / 伪工具调用都会被交付；
+3. `tool_calls > 0` 时畸形 wrapper 文本被丢弃却**没有计数**（静默积累）。
+
+**方案**：在**入口**（写历史 / 交付之前）做一次规范化，保留 #254 出口守卫作兜底。
+
+**1. provider 适配器通道分离**（`core/llm.py`）
+
+- Anthropic `thinking` / `redacted_thinking` 块只进 `thinking_blocks` +
+  `reasoning_len`，**不进入** canonical `content`；
+- OpenAI Chat Completions 的 `reasoning_content` / `reasoning` 只进
+  `reasoning_len`（DeepSeek V4.1 另保留 `thinking_blocks` 供回传），
+  **不进入** `content`；
+- OpenAI Responses 的 `reasoning` item 只进 `thinking_blocks` + `reasoning_len`；
+- 响应归一化结果新增 `provider`（方言名）与 `api_style` 两个字段，供 loop
+  可观测性记录（不参与控制流）；
+- OpenAI 兼容网关把 reasoning **折叠进 content** 的形态，适配器只能如实透出
+  —— 由下一层的入口规范化（形状判据）拆分。
+
+**2. 入口规范化**（`normalize_assistant_content(content, tool_names)`，`core/loop.py`）
+
+返回 `NormalizedContent(visible, wrapper_kinds, malformed_kind)`：
+
+1. 剥 Markdown 代码块 / 行内代码后出现**伪工具调用** XML ⇒ 畸形
+   （`visible=""`）—— **绝不**剥掉伪调用再把剩余内容当答案交付；
+2. 受保护代码区间之外有**成对 reasoning wrapper 块**（`<thinking>` / `<think>` /
+   `<reasoning>` / `<thought>`）⇒ 剥掉：
+   - 剩余为空（wrapper-only）⇒ 畸形；
+   - 剩余可见正文自身仍畸形（如压缩摘要整段包装）⇒ 畸形；
+   - 否则 ⇒ `visible` 为可见正文，`wrapper_kinds` 记命中种类；
+3. 没有可剥的成对块 ⇒ 退回 #254 的整段结构判据（#191 / #218 / #253 行为不变）。
+
+**不新增任意标签白名单**：只剥已知 reasoning wrapper 的**成对块**；判定仍走
+结构规则（整段成对块 + 成段文本 ⇒ `xml_wrapper`）。代码块 / 行内代码 /
+标准 HTML（`<details><summary>` 等）里的标签不误判、原文逐字不改写。
+
+**3. loop 三态**（`agent_loop_outcome` 每个 turn 取到 `result` 之后）：
+
+- **可见正文 + reasoning wrapper** ⇒ 剥 reasoning 留正文：`content = visible`，
+  **不重试**，交付可见正文；assistant 历史只写可见正文（下一轮不重放 wrapper）；
+- **wrapper-only / 规范化后为空 / 伪工具调用** ⇒ 畸形：首次（非收尾轮）带
+  `loop.malformed_text_retry` steer **重试一次**（原始畸形文本不写回上下文）；
+  重试后仍畸形 / 收尾轮命中 ⇒ `exit_reason=empty_content`、
+  `stop_reason=model_malformed_text_only`、`text=""`（拒交付，网关用
+  `loop.malformed_text_only` 文案替代空白）；
+- **`tool_calls > 0`** ⇒ assistant 消息的 text 块只放规范化后的可见正文
+  （Anthropic 的 `thinking` 块仍按协议原样回传），并**记录** wrapper 出现
+  （计数 + 日志 + audit，不静默丢弃）。
+
+**4. 可观测性**（不新增表 / 列；**不记**原始正文、CoT 或 provider key）：
+
+- 进程内计数：`wrapper_event_counts()` —— 键
+  `"<provider>|<wrapper_kind>|<action>|<text|tool_turn>"` → 次数；
+- 结构化日志行：`[loop] 🛡️ wrapper event: kind=…, action=…, provider=…,
+  api_style=…, finish=…, content_len=…, turn=text|tool`；逐轮日志在命中时追加
+  `, wrapper=<kind>`；
+- audit 决策行（`context_snapshot` 为元数据 JSON，字段 `provider` /
+  `api_style` / `model` / `finish_reason` / `wrapper_kind` / `action` /
+  `content_len`）：
+  - `malformed_text_normalized` — 混合形态剥 reasoning 留正文（`action=stripped`）；
+  - `malformed_text_retry` / `malformed_text_rejected` — 畸形重试 / 拒交付
+    （`action=retried` / `withheld`）；
+  - `malformed_text_tool_turn` — `tool_calls > 0` 的 tool turn 上出现 wrapper
+    （`action=stripped`）。
+
+**代码位置与专项测试**：
+
+- `src/shepherd/core/loop.py` — `normalize_assistant_content` /
+  `NormalizedContent` / `wrapper_event_meta` / `record_wrapper_event` /
+  `wrapper_event_counts`
+- `src/shepherd/core/llm.py` — 三方言响应归一化（`provider` / `api_style` 字段）
+- `tests/test_reasoning_content_normalization.py` — provider 夹具矩阵 +
+  规范化纯函数 + loop 三态 + 多轮历史不污染 + 可观测性
+- `tests/test_loop_malformed_text_guard.py` — #254 出口守卫回归（不变）
+
+```bash
+python -m pytest tests/test_reasoning_content_normalization.py \
+                 tests/test_loop_malformed_text_guard.py -q
+```
 
 ### ⑧ 已知限制
 

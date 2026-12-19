@@ -1350,6 +1350,34 @@ def _strip_markdown_code(text: str) -> str:
     return "\n".join(out)
 
 
+def _pseudo_tool_call_kind(scan: str, known: set[str]) -> str:
+    """伪工具调用 XML 判据（对已剥代码的文本）· Pseudo tool-call shape check.
+
+    ``known`` 是**已含**当前可用工具名与常见伪标签的小写集合；调用方先剥掉
+    Markdown 代码块 / 行内代码（:func:`_strip_markdown_code`）。
+    """
+    lower = scan.lower()
+    for m in _TAG_RE.finditer(scan):
+        name = m.group(1).lower()
+        if name not in known:
+            continue
+        rest = m.group(2)
+        line_start = scan.rfind("\n", 0, m.start()) + 1
+        at_line_start = not scan[line_start:m.start()].strip()
+        closed = re.search(rf"<\s*/\s*{re.escape(name)}\s*>", lower) is not None
+        malformed_open = (
+            rest.strip().startswith(("\"", "'"))
+            or rest.strip().endswith("/")
+            or bool(re.fullmatch(r"\s+[A-Za-z_][\w.-]*\s*", rest))
+        )
+        if name in _PSEUDO_TOOL_CALL_TAGS:
+            if closed or malformed_open or at_line_start:
+                return f"pseudo_tool_call:<{name}>"
+        elif closed or malformed_open:
+            return f"pseudo_tool_call:<{name}>"
+    return ""
+
+
 def malformed_text_only_kind(content: str, tool_names: Iterable[str] = ()) -> str:
     """判「纯文本内容」是不是畸形输出 · Classify malformed text-only content.
 
@@ -1375,24 +1403,9 @@ def malformed_text_only_kind(content: str, tool_names: Iterable[str] = ()) -> st
 
     known = {str(n).strip().lower() for n in tool_names if str(n).strip()}
     known |= set(_PSEUDO_TOOL_CALL_TAGS)
-    for m in _TAG_RE.finditer(scan):
-        name = m.group(1).lower()
-        if name not in known:
-            continue
-        rest = m.group(2)
-        line_start = scan.rfind("\n", 0, m.start()) + 1
-        at_line_start = not scan[line_start:m.start()].strip()
-        closed = re.search(rf"<\s*/\s*{re.escape(name)}\s*>", lower) is not None
-        malformed_open = (
-            rest.strip().startswith(("\"", "'"))
-            or rest.strip().endswith("/")
-            or bool(re.fullmatch(r"\s+[A-Za-z_][\w.-]*\s*", rest))
-        )
-        if name in _PSEUDO_TOOL_CALL_TAGS:
-            if closed or malformed_open or at_line_start:
-                return f"pseudo_tool_call:<{name}>"
-        elif closed or malformed_open:
-            return f"pseudo_tool_call:<{name}>"
+    pseudo = _pseudo_tool_call_kind(scan, known)
+    if pseudo:
+        return pseudo
 
     # 整段包装形态（#253）：整段只由成对标签块组成 ⇒
     # ① 结构包装标签（analysis/summary/plan/reflection）直接命中；
@@ -1409,6 +1422,237 @@ def malformed_text_only_kind(content: str, tool_names: Iterable[str] = ()) -> st
             if len(re.sub(r"\s+", "", plain)) >= _GENERIC_WRAPPER_MIN_PROSE_CHARS:
                 return f"xml_wrapper:<{tag}>"
     return ""
+
+
+# ═══════════════════════════════════════════════════════
+# 入口规范化 · Normalize reasoning/content at ingestion（GitHub #256）
+# ═══════════════════════════════════════════════════════
+# 为什么在入口（写历史 / 交付之前）再拆一次：
+#   · 已混进 assistant history 的 reasoning wrapper 会在下一轮被原样回放，
+#     变成 in-context 范例、持续强化同一种输出形态（#256 根因）；
+#   · 适配器只能拆**协议字段/块**（Anthropic thinking 块、OpenAI
+#     reasoning_content、Responses reasoning 项）；OpenAI 兼容网关把推理折叠
+#     进 ``content`` 时只能靠形状判据兜底；
+#   · 旧出口把「任何非空 content + tool_calls=0」当最终答复 ——
+#     wrapper-only / 压缩摘要 / 伪工具调用都会被当答案交付。
+#
+# 策略（三态，见 docs/design/core-loop.md §⑦-bis）：
+#   1. 可见正文 + reasoning wrapper ⇒ 剥掉 wrapper，保留可见正文（stripped）；
+#   2. wrapper-only / 规范化后为空 / 伪工具调用 ⇒ 畸形（重试一次 → 拒交付）；
+#   3. ``tool_calls > 0`` ⇒ assistant 历史只保留规范化正文，并记录 wrapper 出现。
+#
+# 判据**复用** #191/#253 的形状规则（不新增任意标签白名单）：只剥成对块
+# （``<thinking>…</thinking>`` 等已知 reasoning wrapper），代码块 / 行内代码 /
+# 标准 HTML（``<details><summary>`` 等）里的标签不误判。
+
+#: 成对 reasoning wrapper 块（已知 wrapper 标签）—— 仅用于**剥离**成对块；
+#: 「出现即畸形」的判据仍走 :func:`malformed_text_only_kind`（#254 行为不变）。
+_WRAPPER_BLOCK_RE = re.compile(
+    r"<\s*(?P<tag>" + "|".join(_REASONING_WRAPPER_TAGS) + r")\b[^>]*>"
+    r".*?<\s*/\s*(?P=tag)\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+@dataclass(frozen=True)
+class NormalizedContent:
+    """入口规范化结果 · Result of normalizing assistant content.
+
+    Attributes:
+        visible: 可交付 / 可写历史的**可见正文**（畸形或 wrapper-only ⇒ ``""``）。
+        wrapper_kinds: 命中的 wrapper 种类（如 ``reasoning_wrapper:<thinking>``）。
+        malformed_kind: 畸形命中理由；不畸形 ⇒ ``""``。非空时 ``visible`` 必为空
+            （原始内容绝不作为答案交付，也不写回上下文）。
+    """
+
+    visible: str = ""
+    wrapper_kinds: tuple[str, ...] = ()
+    malformed_kind: str = ""
+
+
+def _protected_code_spans(text: str) -> list[tuple[int, int]]:
+    """Markdown 代码块 / 行内代码的受保护字符区间 · Protected code spans.
+
+    这些区间里的标签是**示例**（正常答复贴出的文档 / 代码），不参与 wrapper
+    剥离与畸形判定（与 :func:`_strip_markdown_code` 同一条纪律）。
+    """
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    fence = ""
+    fence_start = 0
+    for line in text.splitlines(keepends=True):
+        m = _FENCE_LINE_RE.match(line)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+                spans.append((fence_start, offset + len(line)))
+                fence = ""
+        elif m:
+            fence = m.group(1)
+            fence_start = offset
+        else:
+            for im in _INLINE_CODE_RE.finditer(line):
+                spans.append((offset + im.start(), offset + im.end()))
+        offset += len(line)
+    if fence:
+        spans.append((fence_start, len(text)))
+    return spans
+
+
+def _overlaps_any(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
+    """区间 ``[start, end)`` 是否与任一受保护区间相交 · Overlap check."""
+    return any(start < s_end and end > s_start for s_start, s_end in spans)
+
+
+def _strip_reasoning_wrapper_blocks(text: str) -> tuple[str, tuple[str, ...]]:
+    """剥掉成对 reasoning wrapper 块 · Strip paired reasoning wrapper blocks.
+
+    只剥**受保护代码区间之外**的成对块；返回 ``(visible, tags)`` ——
+    没剥到任何块 ⇒ ``(text, ())``（原文逐字返回，零改写）。
+    """
+    if not text:
+        return text, ()
+    spans = _protected_code_spans(text)
+    kept: list[str] = []
+    tags: list[str] = []
+    cursor = 0
+    for m in _WRAPPER_BLOCK_RE.finditer(text):
+        if _overlaps_any(m.start(), m.end(), spans):
+            continue  # 代码块 / 行内代码里的示例：不剥
+        if m.start() < cursor:
+            continue
+        kept.append(text[cursor:m.start()])
+        cursor = m.end()
+        tags.append(m.group("tag").lower())
+    if not tags:
+        return text, ()
+    kept.append(text[cursor:])
+    visible = re.sub(r"\n{3,}", "\n\n", "".join(kept)).strip()
+    return visible, tuple(tags)
+
+
+def normalize_assistant_content(
+    content: str, tool_names: Iterable[str] = ()
+) -> NormalizedContent:
+    """入口规范化：拆分 reasoning / 可见正文并判畸形 · Normalize at ingestion.
+
+    判据顺序（fail-closed）：
+      1. 剥代码后出现**伪工具调用** XML ⇒ 畸形 —— **绝不**剥掉它再把剩余内容
+         当答案交付；
+      2. 受保护区间之外有**成对 reasoning wrapper 块** ⇒ 剥掉：
+         - 剩余为空（wrapper-only）⇒ 畸形；
+         - 剩余可见正文自身仍畸形（如压缩摘要包装）⇒ 畸形；
+         - 否则 ⇒ ``visible`` 为可见正文，``wrapper_kinds`` 记命中种类；
+      3. 没有可剥的成对块 ⇒ 退回 #254 的整段结构判据（#191/#218/#253 行为不变）。
+    """
+    if not content:
+        return NormalizedContent()
+    known = {str(n).strip().lower() for n in tool_names if str(n).strip()}
+    known |= set(_PSEUDO_TOOL_CALL_TAGS)
+    scan = _strip_markdown_code(content)
+    if scan.strip():
+        pseudo = _pseudo_tool_call_kind(scan, known)
+        if pseudo:
+            return NormalizedContent("", (), pseudo)
+
+    visible, tags = _strip_reasoning_wrapper_blocks(content)
+    if tags:
+        kinds = tuple(f"reasoning_wrapper:<{tag}>" for tag in tags)
+        if not visible.strip():
+            return NormalizedContent("", kinds, kinds[0])
+        rest_kind = malformed_text_only_kind(visible, tool_names)
+        if rest_kind:
+            return NormalizedContent("", kinds, rest_kind)
+        return NormalizedContent(visible, kinds, "")
+
+    kind = malformed_text_only_kind(content, tool_names)
+    if kind:
+        return NormalizedContent("", (), kind)
+    return NormalizedContent(content, (), "")
+
+
+# ── 可观测性：wrapper 事件计数 + 结构化元数据（绝不记原始正文 / CoT）──────
+#: 进程内累计计数：``"<provider>|<wrapper_kind>|<action>|<text|tool_turn>"`` → 次数。
+#: 与既有 observability 同一风格（print 行 + audit 决策行 + 进程内计数）——
+#: **不**新增表/列（#256 约束），也**不**把原始 wrapper 正文写进日志或事件。
+_WRAPPER_EVENT_COUNTS: dict[str, int] = {}
+
+
+def wrapper_event_counts() -> dict[str, int]:
+    """当前进程累计的 wrapper 事件计数（副本）· Wrapper event counters."""
+    return dict(_WRAPPER_EVENT_COUNTS)
+
+
+def reset_wrapper_event_counts() -> None:
+    """清零 wrapper 事件计数（测试用）· Reset wrapper event counters."""
+    _WRAPPER_EVENT_COUNTS.clear()
+
+
+def wrapper_event_meta(
+    *,
+    provider: str,
+    api_style: str,
+    model: str,
+    finish_reason: str,
+    wrapper_kind: str,
+    action: str,
+    content_len: int,
+) -> dict[str, Any]:
+    """一次 wrapper 事件的结构化元数据（无正文）· Structured event metadata.
+
+    字段与 #256 acceptance criteria 对齐：``provider`` / ``api_style`` / ``model`` /
+    ``finish_reason`` / ``wrapper_kind`` / ``action``（``stripped`` / ``retried`` /
+    ``withheld``）。**只记长度与标签名**，绝不记原始正文、CoT 或 provider key。
+    """
+    return {
+        "provider": provider or "",
+        "api_style": api_style or "",
+        "model": model or "",
+        "finish_reason": finish_reason or "",
+        "wrapper_kind": wrapper_kind or "",
+        "action": action or "",
+        "content_len": int(content_len or 0),
+    }
+
+
+def _result_channel_fields(result: dict[str, Any], llm_obj: Any) -> tuple[str, str]:
+    """取本轮的 provider / api_style（只用于可观测性）· Provider channel fields.
+
+    优先读适配器归一化结果里的 ``provider`` / ``api_style``（#256）；缺省 /
+    测试替身没有这两个字段时再退回 LLM 实例属性（非字符串一律当空，避免
+    替身对象的属性把日志写成 ``<MagicMock …>``）。
+    """
+    provider = result.get("provider")
+    if not isinstance(provider, str) or not provider:
+        dialect = getattr(llm_obj, "dialect", None)
+        name = getattr(dialect, "name", "") if dialect is not None else ""
+        provider = name if isinstance(name, str) else ""
+    api_style = result.get("api_style")
+    if not isinstance(api_style, str) or not api_style:
+        style = getattr(llm_obj, "api_style", "")
+        api_style = style if isinstance(style, str) else ""
+    return provider or "", api_style or ""
+
+
+def record_wrapper_event(meta: dict[str, Any], *, tool_turn: bool = False) -> None:
+    """记一次 wrapper 事件：进程内计数 + 结构化日志行（无正文）."""
+    key = "|".join(
+        (
+            str(meta.get("provider") or "unknown"),
+            str(meta.get("wrapper_kind") or "unknown"),
+            str(meta.get("action") or "unknown"),
+            "tool_turn" if tool_turn else "text",
+        )
+    )
+    _WRAPPER_EVENT_COUNTS[key] = _WRAPPER_EVENT_COUNTS.get(key, 0) + 1
+    print(
+        f"[loop] 🛡️ wrapper event: kind={meta.get('wrapper_kind')}, "
+        f"action={meta.get('action')}, provider={meta.get('provider') or 'n/a'}, "
+        f"api_style={meta.get('api_style') or 'n/a'}, "
+        f"finish={meta.get('finish_reason') or 'n/a'}, "
+        f"content_len={meta.get('content_len', 0)}, "
+        f"turn={'tool' if tool_turn else 'text'}",
+        flush=True,
+    )
 
 
 def malformed_text_retry_text() -> str:
@@ -2612,16 +2856,25 @@ async def _agent_loop_outcome_impl(
         tokens_in = result.get("usage", {}).get("input_tokens", 0)
         tokens_out = result.get("usage", {}).get("output_tokens", 0)
 
-        # 末段兜底：保留最后一段「非空」的模型输出 —— 出口 B（预算耗尽）用它，
-        # 避免「最后一轮在调工具 → content 为空 → 模型一句话都没留下」。
-        # ── 畸形 content 形状守卫（GitHub #191）────────────────────────────
-        # 只在「content 非空 + tool_calls=0」时判形状（旧判据的形状盲出口）。
-        # 命中 ⇒ **不**记进 _last_content：预算耗尽兜底同样不得把畸形文本交出去。
+        # ── 入口规范化（GitHub #256）──────────────────────────────────────
+        # 在写历史 / 交付之前拆分 reasoning 与可见正文：
+        #   · 伪工具调用 ⇒ 畸形（绝不剥掉后把剩余内容当答案交付）；
+        #   · 可见正文 + reasoning wrapper ⇒ 剥 wrapper 留正文；
+        #   · wrapper-only / 规范化后为空 ⇒ 畸形（重试一次 → 拒交付）；
+        #   · tool_calls > 0 ⇒ assistant 历史只写规范化正文（不污染下一轮）。
+        _raw_content = content or ""
+        _normalized = normalize_assistant_content(_raw_content, _available_tool_names)
+        content = _normalized.visible
         _malformed_kind = (
-            malformed_text_only_kind(content, _available_tool_names)
-            if content and not tool_calls
-            else ""
+            _normalized.malformed_kind if _raw_content and not tool_calls else ""
         )
+        _wrapper_kind = _malformed_kind or (
+            _normalized.wrapper_kinds[0] if _normalized.wrapper_kinds else ""
+        )
+        _provider, _api_style = _result_channel_fields(result, llm)
+        # 末段兜底：保留最后一段「非空」的模型输出（**规范化后的可见正文**）——
+        # 出口 B（预算耗尽）用它；畸形 / wrapper-only 的 visible 是空串 ⇒
+        # **不**记进 _last_content（兜底同样不得把畸形文本交出去）。
         if content and not _malformed_kind:
             _last_content = content
 
@@ -2637,12 +2890,13 @@ async def _agent_loop_outcome_impl(
         # 只在中间补上新增的可观测字段（设计 §验收 2「正向对照」）。
         _tool_names = [tc["name"] for tc in tool_calls]
         print(
-            f"[loop] turn {_turn + 1}: content_len={len(content or '')}, "
+            f"[loop] turn {_turn + 1}: content_len={len(_raw_content)}, "
             f"tool_calls={len(tool_calls)}"
             + (f" ({', '.join(_tool_names)})" if _tool_names else "")
             + f", finish={finish_reason or 'n/a'}, reasoning_len={reasoning_len}, "
             f"out_tokens={tokens_out}, in_tokens={tokens_in}, "
-            f"latency={turn_latency_ms:.0f}ms",
+            f"latency={turn_latency_ms:.0f}ms"
+            + (f", wrapper={_wrapper_kind}" if _wrapper_kind else ""),
             flush=True,
         )
 
@@ -2689,6 +2943,35 @@ async def _agent_loop_outcome_impl(
             )
 
         if tool_calls:
+            # ── tool_calls > 0 时的 wrapper 出现（GitHub #256）──────────────
+            # wrapper 文本不进 assistant 历史（上一行的 content 已规范化），
+            # 但**不静默丢弃**：计数 + 结构化日志 + audit（无正文/CoT）。
+            if _wrapper_kind:
+                _event_meta = wrapper_event_meta(
+                    provider=_provider,
+                    api_style=_api_style,
+                    model=model_name,
+                    finish_reason=finish_reason,
+                    wrapper_kind=_wrapper_kind,
+                    action="stripped",
+                    content_len=len(_raw_content),
+                )
+                record_wrapper_event(_event_meta, tool_turn=True)
+                if audit:
+                    audit.log_decision(
+                        session_id=session_id,
+                        turn_number=_turn + 1,
+                        decision_type="malformed_text_tool_turn",
+                        summary=(
+                            f"Turn {_turn + 1}: wrapper text ({_wrapper_kind}) on a "
+                            f"tool-call turn — stripped from assistant content "
+                            f"before history persistence"
+                        ),
+                        context_snapshot=json.dumps(
+                            _event_meta, ensure_ascii=True, sort_keys=True
+                        ),
+                        model_name=model_name,
+                    )
             # Tier 2: decision audit — tool choice
             if audit:
                 tool_names = [tc["name"] for tc in tool_calls]
@@ -3191,7 +3474,14 @@ async def _agent_loop_outcome_impl(
         # 收尾轮**不重试不续写**：那两轮是用预算换「多一次机会」的机制，而收尾轮
         # 本身就是最后的机会 —— 再 `continue` 只会把收尾轮烧在重试上，最后仍是
         # 空串交给投递层（正是要修的那个病）。
-        if not content and finish_reason == FINISH_LENGTH and not _is_closeout:
+        # 规范化后为空但**畸形命中**（wrapper-only / 伪工具调用）不是「空返回」：
+        # 不走续写 / 空返回重试，统一交给下面的畸形分支（带 steer 重试 → 拒交付）。
+        if (
+            not content
+            and not _malformed_kind
+            and finish_reason == FINISH_LENGTH
+            and not _is_closeout
+        ):
             if _continuation_used < max_continuations:
                 _continuation_used += 1
                 _continuation_text = length_continuation_text()
@@ -3226,7 +3516,7 @@ async def _agent_loop_outcome_impl(
                             model_name=model_name,
                         )
                     continue
-        elif not content and not empty_retry_used and not _is_closeout:
+        elif not content and not _malformed_kind and not empty_retry_used and not _is_closeout:
             # 真·空返回重试：DeepSeek 间歇性返回空 content + 无 tool_calls
             # 一轮对话只重试一次（continue 复用循环体重新调 LLM），避免无限循环
             empty_retry_used = True
@@ -3238,7 +3528,7 @@ async def _agent_loop_outcome_impl(
 
         # 收尾轮仍然不说话：**不重试、不判空返回**，让它走完剩余收尾轮 / 落到
         # 预算耗尽出口 —— 那才是真实病因（轮次用完了），而不是「模型返回空内容」。
-        if not content and _is_closeout:
+        if not content and not _malformed_kind and _is_closeout:
             print(
                 f"[loop] ⚠️ close-out turn {_turn + 1} produced no text "
                 f"(tools already omitted) — budget exit will report the cause",
@@ -3256,6 +3546,14 @@ async def _agent_loop_outcome_impl(
         #      empty_content 语义（异常出口、无 ✅），stop_reason 给可区分的
         #      model_malformed_text_only ⇒ 投递层用病因文案替代空白。
         if _malformed_kind:
+            _event_fields: dict[str, Any] = {
+                "provider": _provider,
+                "api_style": _api_style,
+                "model": model_name,
+                "finish_reason": finish_reason,
+                "wrapper_kind": _malformed_kind,
+                "content_len": len(_raw_content),
+            }
             if not malformed_retry_used and not _is_closeout:
                 malformed_retry_used = True
                 _retry_steer = malformed_text_retry_text()
@@ -3264,9 +3562,11 @@ async def _agent_loop_outcome_impl(
                         "role": "user",
                         "content": [{"type": "text", "text": _retry_steer}],
                     })
+                _event_meta = wrapper_event_meta(**_event_fields, action="retried")
+                record_wrapper_event(_event_meta)
                 print(
                     f"[loop] 🧪 malformed text-only reply at turn {_turn + 1} "
-                    f"({_malformed_kind}, content_len={len(content)}, "
+                    f"({_malformed_kind}, content_len={len(_raw_content)}, "
                     f"tool_calls=0) — retrying once with a steer",
                     flush=True,
                 )
@@ -3280,13 +3580,20 @@ async def _agent_loop_outcome_impl(
                             f"{_malformed_kind} with tool_calls=0 — not a final "
                             f"answer; retrying once with a steer"
                         ),
-                        context_snapshot=content[:STEER_MAX_CHARS],
+                        # #256：只记结构化元数据（provider/api_style/model/
+                        # finish_reason/wrapper_kind/action/length），**不记**
+                        # 原始 wrapper 正文或 CoT。
+                        context_snapshot=json.dumps(
+                            _event_meta, ensure_ascii=True, sort_keys=True
+                        ),
                         model_name=model_name,
                     )
                 continue
+            _event_meta = wrapper_event_meta(**_event_fields, action="withheld")
+            record_wrapper_event(_event_meta)
             print(
                 f"[loop] ⛔ malformed text-only reply at turn {_turn + 1} "
-                f"({_malformed_kind}, content_len={len(content)}, tool_calls=0) "
+                f"({_malformed_kind}, content_len={len(_raw_content)}, tool_calls=0) "
                 f"— raw text withheld (stop={STOP_MODEL_MALFORMED_TEXT_ONLY})",
                 flush=True,
             )
@@ -3301,7 +3608,9 @@ async def _agent_loop_outcome_impl(
                         f"withheld, stop_reason="
                         f"{STOP_MODEL_MALFORMED_TEXT_ONLY}"
                     ),
-                    context_snapshot=content[:STEER_MAX_CHARS],
+                    context_snapshot=json.dumps(
+                        _event_meta, ensure_ascii=True, sort_keys=True
+                    ),
                     model_name=model_name,
                 )
             _last_empty_finish_reason = finish_reason
@@ -3311,6 +3620,36 @@ async def _agent_loop_outcome_impl(
                 max_turns - (_turn + 1),
                 _stop_reason=STOP_MODEL_MALFORMED_TEXT_ONLY,
             )
+
+        # ── 可见正文 + reasoning wrapper：剥掉 reasoning，交付可见正文（#256）──
+        # 旧行为（#254 前）会把混合形态整段判畸形并重试 / 拒交付；现在按
+        # 「剥 reasoning 留正文」处置尾：可见正文已写进 content，这里只记事件。
+        if _normalized.wrapper_kinds:
+            _event_meta = wrapper_event_meta(
+                provider=_provider,
+                api_style=_api_style,
+                model=model_name,
+                finish_reason=finish_reason,
+                wrapper_kind=_wrapper_kind,
+                action="stripped",
+                content_len=len(_raw_content),
+            )
+            record_wrapper_event(_event_meta)
+            if audit:
+                audit.log_decision(
+                    session_id=session_id,
+                    turn_number=_turn + 1,
+                    decision_type="malformed_text_normalized",
+                    summary=(
+                        f"Turn {_turn + 1}: stripped {_wrapper_kind} reasoning "
+                        f"wrapper from visible content before persistence / "
+                        f"delivery"
+                    ),
+                    context_snapshot=json.dumps(
+                        _event_meta, ensure_ascii=True, sort_keys=True
+                    ),
+                    model_name=model_name,
+                )
 
         # Tier 2: final text response
         if audit and content:

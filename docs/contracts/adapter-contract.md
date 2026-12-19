@@ -168,6 +168,14 @@ await adapter.stop()                                          # 停机只表达�
 ⇒ 适配器负责「提取思考长度」，也负责「思考预算与输出预算的约束校验」（违反即早响，别等到请求被拒）；
 也负责「把思考强度映射成厂商可接受的取值」（未知值 / GPT-6.x 的 `none` 在配置期抛 `DialectError`）。
 
+**通道分离契约（#256）**：思考**绝不进入** canonical `content` ——
+`thinking` / `redacted_thinking` 块、`reasoning_content` / `reasoning`、
+Responses `reasoning` 项只走 `thinking_blocks` + `reasoning_len`；
+`content` 只放用户可见正文。响应归一化结构另外携带 `provider`（方言名）与
+`api_style` 供可观测性记录。OpenAI 兼容网关把 reasoning 折叠进 `content`
+的响应无法靠字段分离识别 —— 由循环层入口规范化（`normalize_assistant_content`，
+见 `docs/design/core-loop.md` §⑦-bis）按形状拆分；适配器层与循环层的边界保持清晰。
+
 **④ 思考是否占用输出预算**
 
 - 主流实现**都占**：思考与正文共享同一个输出上限
