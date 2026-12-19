@@ -265,10 +265,16 @@ def _mark_stale(
     attempt: dict[str, Any],
     *,
     now_ms: int,
+    error_code: str = "lease_expired",
+    error_summary: str = "attempt lease expired",
+    reason: str = "lease_expired",
+    ended_at_ms: int | None = None,
 ) -> dict[str, Any]:
     """租约过期的惰性收尾：attempt → ``stale``；运行中的 run → ``interrupted``。
 
     返回更新后的 run（终态 run 不动，只把 attempt 落成 ``stale``）。
+    S3-c 僵尸对账传入 ``cron_zombie_reclaimed`` 作为 ``error_code`` / ``reason``
+    （并补 ``ended_at_ms``）；默认值保持既有「惰性过期」语义。
     """
     attempt_id = str(attempt["attempt_id"])
     try:
@@ -278,8 +284,8 @@ def _mark_stale(
             expected_status="active",
             status="stale",
             ended_at_ms=int(now_ms),
-            error_code="lease_expired",
-            error_summary="attempt lease expired",
+            error_code=error_code,
+            error_summary=error_summary,
             commit=False,
         )
     except store.VersionConflict:
@@ -294,6 +300,7 @@ def _mark_stale(
             "attempt_no": attempt.get("attempt_no"),
             "worker_id": attempt.get("worker_id", ""),
             "lease_expires_at_ms": attempt.get("lease_expires_at_ms"),
+            "reason": reason,
         },
         now_ms=int(now_ms),
         commit=False,
@@ -303,15 +310,17 @@ def _mark_stale(
         # 终态不可再改：只留 attempt 的 stale 事实。
         return run
     if status == "running":
+        extra: dict[str, Any] = {"ended_at_ms": int(ended_at_ms)} if ended_at_ms is not None else {}
         run_after = store.update_run(
             conn,
             run["run_id"],
             expected_version=int(run["version"]),
             status="interrupted",
             active_attempt_id=None,
-            error_code="lease_expired",
-            error_summary="attempt lease expired",
+            error_code=error_code,
+            error_summary=error_summary,
             commit=False,
+            **extra,
         )
         store.append_event(
             conn,
@@ -320,7 +329,7 @@ def _mark_stale(
             payload={
                 "previous_status": "running",
                 "status": "interrupted",
-                "reason": "lease_expired",
+                "reason": reason,
                 "attempt_id": attempt_id,
             },
             now_ms=int(now_ms),
@@ -1454,6 +1463,226 @@ def cancel_cron_run(
         cascade=False,
         reason=str(reason or "").strip(),
         now_ms=int(now_ms),
+    )
+
+
+# ── S3-c · cron 僵尸占位对账（设计 §六）────────────────────────────────────
+#
+# 对账**不是重放**：只把 run / attempt 的既有事实收敛到一致状态，绝不新建
+# attempt、绝不重新 claim、绝不自动重跑。判定结果（``outcome``）稳定取值：
+#
+#   - ``active``        attempt 仍 active 且 lease 未过期（另一 worker 可能仍在跑）
+#   - ``reclaimed``     lease 已过期 / 无 active attempt 的残留 ⇒ 已标 interrupted
+#   - ``terminal``      run 已是终态（succeeded/failed/cancelled/interrupted）—— 原样返回
+#   - ``undetermined``  断链（run 行缺失 / 归属不一致）/ 非 cron 运行态 ⇒ 不可判定
+#
+# 调用方（调度器）只按 outcome 修复日志占位并释放 ``running_since``；``undetermined``
+# 与抛错都必须**保留占位**（下个 tick 重试），宁可卡住也不重复执行副作用。
+
+#: 僵尸回收写入 run / attempt 的稳定错误码（设计 §四 / §六）。
+CODE_ZOMBIE_RECLAIMED = "cron_zombie_reclaimed"
+#: 对账判定结果（字符串常量，cron 侧按字面量转发）。
+RECONCILE_ACTIVE = "active"
+RECONCILE_RECLAIMED = "reclaimed"
+RECONCILE_TERMINAL = "terminal"
+RECONCILE_UNDETERMINED = "undetermined"
+#: run 已经收敛（终态或已 interrupted）—— 对账不改也不重复写事件。
+RECONCILE_SETTLED_STATUSES: tuple[str, ...] = (
+    "succeeded",
+    "failed",
+    "cancelled",
+    "interrupted",
+)
+
+
+def _reconcile_result(
+    outcome: str,
+    *,
+    job_id: str,
+    run_id: str,
+    run: dict[str, Any] | None = None,
+    attempt: dict[str, Any] | None = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    return {
+        "outcome": outcome,
+        "reason": reason,
+        "job_id": job_id,
+        "run_id": run_id,
+        "run_status": str((run or {}).get("status") or ""),
+        "run": run,
+        "attempt": attempt,
+    }
+
+
+def _latest_attempt(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    attempts = store.list_attempts(conn, run_id)
+    return attempts[-1] if attempts else None
+
+
+def reconcile_cron_run(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    run_id: str,
+    now_ms: int,
+) -> dict[str, Any]:
+    """对账一条僵尸占位指向的 cron run（S3-c；只读 + 条件写，不 commit）。
+
+    返回 ``{"outcome", "reason", "job_id", "run_id", "run_status", "run", "attempt"}``：
+
+    - run 行不存在 / 非 cron / ``source_job_id`` 不一致（断链）⇒ ``undetermined``，
+      **不伪造 run、不改任何行**；
+    - run 已是终态（含 ``interrupted``）⇒ ``terminal``，原样返回，不改 run、不写事件；
+    - attempt 仍 active 且 lease 未过期 ⇒ ``active``（可能另一 worker 还在跑）；
+    - attempt active 且 lease 已过期 ⇒ attempt ``stale``（``attempt.stale`` 事件）、
+      run ``interrupted``（``error_code='cron_zombie_reclaimed'``，``run.interrupted``
+      事件）⇒ ``reclaimed``；不建新 attempt、不重放；
+    - run 仍 ``queued`` / ``running`` 但无 active attempt ⇒ 无有效 lease，保守标
+      ``interrupted``（同样 ``cron_zombie_reclaimed``）⇒ ``reclaimed``；
+    - 其它非终态且无 active attempt（如 ``waiting``）⇒ ``undetermined``，保留占位。
+    """
+    stamp = int(now_ms)
+    jid = str(job_id or "").strip()
+    rid = str(run_id or "").strip()
+    if not jid:
+        _raise(CODE_INVALID_ARGUMENT, "job_id_required", field="job_id")
+    if not rid:
+        _raise(CODE_INVALID_ARGUMENT, "run_id_required", field="run_id")
+
+    run = store.get_run(conn, rid)
+    if run is None:
+        return _reconcile_result(
+            RECONCILE_UNDETERMINED, job_id=jid, run_id=rid, reason="run_not_found"
+        )
+    if str(run.get("kind") or "") != "cron" or str(run.get("source_job_id") or "") != jid:
+        return _reconcile_result(
+            RECONCILE_UNDETERMINED,
+            job_id=jid,
+            run_id=rid,
+            run=run,
+            attempt=_latest_attempt(conn, rid),
+            reason="run_job_mismatch",
+        )
+    status = str(run.get("status") or "")
+    if status in RECONCILE_SETTLED_STATUSES:
+        # 已收敛：不改 run、不写重复事件。
+        return _reconcile_result(
+            RECONCILE_TERMINAL,
+            job_id=jid,
+            run_id=rid,
+            run=run,
+            attempt=store.get_active_attempt(conn, rid) or _latest_attempt(conn, rid),
+            reason="already_terminal",
+        )
+    active = store.get_active_attempt(conn, rid)
+    if active is not None:
+        if not _lease_expired(active, stamp):
+            return _reconcile_result(
+                RECONCILE_ACTIVE,
+                job_id=jid,
+                run_id=rid,
+                run=run,
+                attempt=active,
+                reason="lease_valid",
+            )
+        if status not in ("running", "queued"):
+            # waiting 等非 cron 运行态：不擅自迁移，交给人工 / 后续切片。
+            return _reconcile_result(
+                RECONCILE_UNDETERMINED,
+                job_id=jid,
+                run_id=rid,
+                run=run,
+                attempt=active,
+                reason=f"status_not_reclaimable:{status}",
+            )
+        run_after = _mark_stale(
+            conn,
+            run,
+            active,
+            now_ms=stamp,
+            error_code=CODE_ZOMBIE_RECLAIMED,
+            error_summary="cron zombie reclaimed",
+            reason=CODE_ZOMBIE_RECLAIMED,
+            ended_at_ms=stamp,
+        )
+        if status == "queued" and str(run_after.get("status") or "") != "interrupted":
+            # queued 却带 active attempt 的异常残留：_mark_stale 不迁 run 状态，
+            # 这里显式补 interrupted（同样留事件）。
+            run_after = store.update_run(
+                conn,
+                rid,
+                expected_version=int(run_after["version"]),
+                status="interrupted",
+                active_attempt_id=None,
+                error_code=CODE_ZOMBIE_RECLAIMED,
+                error_summary="cron zombie reclaimed",
+                ended_at_ms=stamp,
+                commit=False,
+            )
+            store.append_event(
+                conn,
+                rid,
+                EVENT_RUN_INTERRUPTED,
+                payload={
+                    "previous_status": status,
+                    "status": "interrupted",
+                    "reason": CODE_ZOMBIE_RECLAIMED,
+                    "attempt_id": str(active["attempt_id"]),
+                },
+                now_ms=stamp,
+                commit=False,
+            )
+        return _reconcile_result(
+            RECONCILE_RECLAIMED,
+            job_id=jid,
+            run_id=rid,
+            run=run_after,
+            attempt=store.get_attempt(conn, str(active["attempt_id"])),
+            reason="lease_expired",
+        )
+    latest = _latest_attempt(conn, rid)
+    if status in ("queued", "running"):
+        # run 未终态却没有 active attempt（异常残留）：无有效 lease ⇒ 保守标 interrupted。
+        run_after = store.update_run(
+            conn,
+            rid,
+            expected_version=int(run["version"]),
+            status="interrupted",
+            active_attempt_id=None,
+            error_code=CODE_ZOMBIE_RECLAIMED,
+            error_summary="cron zombie reclaimed",
+            ended_at_ms=stamp,
+            commit=False,
+        )
+        store.append_event(
+            conn,
+            rid,
+            EVENT_RUN_INTERRUPTED,
+            payload={
+                "previous_status": status,
+                "status": "interrupted",
+                "reason": CODE_ZOMBIE_RECLAIMED,
+                "attempt_id": None,
+            },
+            now_ms=stamp,
+            commit=False,
+        )
+        return _reconcile_result(
+            RECONCILE_RECLAIMED,
+            job_id=jid,
+            run_id=rid,
+            run=run_after,
+            attempt=latest,
+            reason="no_active_attempt",
+        )
+    return _reconcile_result(
+        RECONCILE_UNDETERMINED,
+        job_id=jid,
+        run_id=rid,
+        run=run,
+        attempt=latest,
+        reason=f"status_without_active_attempt:{status}",
     )
 
 

@@ -1007,32 +1007,193 @@ class CronScheduler:
                             (owner, now_str, job["id"]),
                         )
 
-    # ── 僵尸占位清理 ──────────────────────────────────────────
+    # ── 僵尸占位对账（S3-c）───────────────────────────────────
 
     def _cleanup_zombies(self) -> int:
-        """清理运行态僵尸占位：持有者已崩溃 → 清空 ``running_since``。
+        """对账超时僵尸占位：按 flow.db 的 run 事实收尾，再释放 ``running_since``。
 
-        控制态 ``status`` 不被动过 —— 任务因此不会被永久卡在「运行中」。
+        设计 §六（``docs/design/scheduling.md``「执行轮次与运行身份」）：
+
+        1. **先只读选候选**（runtime.db 短事务）—— 不持 runtime 事务去等 flow.db；
+        2. 每个僵尸 job 找当前 ``status='running'`` 的 ``cron_run_log`` 占位行
+           （按 job_id，多条取最新）：
+           - 没有占位 / 占位 ``run_id`` 为空（旧行）：保持旧行为 —— 只清
+             ``running_since``，不伪造 run、不新增日志；
+           - 有 ``run_id``：调 ``agent_run_link.reconcile_run``：
+             * ``active``（lease 未过期）⇒ 不回收，保留 ``running_since`` 与占位；
+             * ``reclaimed`` / ``terminal`` ⇒ 把占位修复为对应终态（补齐
+               ``completed_at`` / ``duration_ms`` / ``error``），并在**同一个 runtime
+               事务**里条件清 ``running_since``；
+             * 对账抛错（flow.db 不可用 / ``schema_unsupported`` / 锁超时）或
+               ``undetermined``（断链）⇒ 保留占位与 ``running_since``，下个 tick 重试。
+        3. 僵尸回收**只清 ``running_since``**：不改 ``cron_jobs`` 的 ``status`` /
+           ``fail_count`` / ``next_run_at``（控制态维持旧行为，不因回收额外 suspend）。
+
+        Returns:
+            本次释放了 ``running_since`` 的僵尸 job 数。
         """
+        now = _now()
+        now_ms = int(time.time() * 1000)
+        candidates: list[dict[str, Any]] = []
         with _tx() as conn:
             rows = conn.execute(
                 """SELECT id, running_since, timeout_seconds FROM cron_jobs
                    WHERE running_since IS NOT NULL"""
             ).fetchall()
-            stale = []
             for r in rows:
                 # 单条任务的占位容忍度不低于它自己的执行超时 —— 长任务执行中不会被误判为僵尸
                 allowed = max(self.stale_running_timeout, float(r["timeout_seconds"] or 600) + 60)
-                if _age_seconds(r["running_since"]) > allowed:
-                    stale.append(r["id"])
-            if stale:
-                conn.executemany(
-                    "UPDATE cron_jobs SET running_since = NULL, updated_at = ? WHERE id = ?",
-                    [(_fmt(_now()), jid) for jid in stale],
+                if _age_seconds(r["running_since"]) <= allowed:
+                    continue
+                placeholder = conn.execute(
+                    """SELECT id, job_id, status, run_id, started_at, trigger_kind
+                       FROM cron_run_log
+                       WHERE job_id = ? AND status = 'running'
+                       ORDER BY (run_id IS NULL), id DESC LIMIT 1""",
+                    (r["id"],),
+                ).fetchone()
+                candidates.append(
+                    {
+                        "job_id": str(r["id"]),
+                        "running_since": r["running_since"],
+                        "placeholder": dict(placeholder) if placeholder is not None else None,
+                    }
                 )
-        for jid in stale:
+        reclaimed: list[str] = []
+        for cand in candidates:
+            if self._reconcile_zombie_job(cand, now=now, now_ms=now_ms):
+                reclaimed.append(cand["job_id"])
+        for jid in reclaimed:
             logger.warning("Cron job %s: running marker expired → reclaimed", jid)
-        return len(stale)
+        return len(reclaimed)
+
+    @staticmethod
+    def _duration_ms_between(started_at: str | None, now: datetime) -> int | None:
+        """占位行 ``started_at`` → ``now`` 的耗时（解析失败留空，不编造）。"""
+        if not started_at:
+            return None
+        try:
+            start = datetime.strptime(str(started_at), _TS_FMT)
+        except ValueError:
+            return None
+        return max(0, int((now - start).total_seconds() * 1000))
+
+    @staticmethod
+    def _zombie_log_repair(outcome: dict[str, Any]) -> tuple[str, str | None]:
+        """对账结果 → (占位日志 status, error 文本)。
+
+        日志状态沿用 cron 原生取值（设计 §四）：run ``succeeded`` → ``ok``；
+        ``failed`` / ``cancelled`` → ``error``；``interrupted`` → ``interrupted``。
+        回收 / 中断场景的 ``error`` 必带 ``cron_zombie_reclaimed``。
+        """
+        run = outcome.get("run") or {}
+        run_status = str(outcome.get("run_status") or run.get("status") or "")
+        run_code = str(run.get("error_code") or "").strip()
+        run_summary = str(run.get("error_summary") or "").strip()
+        if run_status == "succeeded":
+            return "ok", None
+        if run_status == "interrupted":
+            detail = _runlink.CODE_ZOMBIE_RECLAIMED
+            if run_code and run_code != _runlink.CODE_ZOMBIE_RECLAIMED:
+                detail += f": run interrupted ({run_code})"
+            elif run_summary and run_summary != "cron zombie reclaimed":
+                detail += f": {run_summary}"
+            return "interrupted", detail
+        if run_status == "failed":
+            text = f"{run_code}: {run_summary}" if run_code and run_summary else (run_code or run_summary)
+            return "error", text or _runlink.CODE_ZOMBIE_RECLAIMED
+        # cancelled / 未知终态：按 error 修复并保留原因
+        text = f"{run_status}: {run_code or run_summary}".rstrip(": ")
+        return "error", f"{_runlink.CODE_ZOMBIE_RECLAIMED}: {text or run_status or 'unknown'}"
+
+    def _reconcile_zombie_job(self, cand: dict[str, Any], *, now: datetime, now_ms: int) -> bool:
+        """对一个僵尸候选做 flow 对账 + runtime 条件落库；返回是否释放了占位。"""
+        job_id = str(cand["job_id"])
+        running_since = cand["running_since"]
+        placeholder = cand.get("placeholder")
+        run_id = str((placeholder or {}).get("run_id") or "").strip()
+        if placeholder is None or not run_id:
+            # 旧占位 / 旧任务（无 run_id）：保持旧行为，只清 running_since。
+            return self._release_running_marker(job_id, running_since, now)
+        try:
+            outcome = _runlink.reconcile_run(job_id=job_id, run_id=run_id, now_ms=now_ms)
+        except Exception as exc:  # noqa: BLE001 - flow 不可用 / schema / 锁 ⇒ 保留占位，下个 tick 重试
+            logger.error(
+                "Cron job %s 僵尸对账失败（保留占位，下个 tick 重试）· cron_reconcile_failed "
+                "(run=%s): %s: %s",
+                job_id, run_id, type(exc).__name__, exc,
+            )
+            return False
+        kind = str(outcome.get("outcome") or "")
+        if kind == _runlink.RECONCILE_ACTIVE:
+            logger.info(
+                "Cron job %s 僵尸对账：run=%s 租约仍有效，本次不回收", job_id, run_id,
+            )
+            return False
+        if kind not in (_runlink.RECONCILE_RECLAIMED, _runlink.RECONCILE_TERMINAL):
+            logger.error(
+                "Cron job %s 僵尸对账不可判定（保留占位，下个 tick 重试）· "
+                "cron_reconcile_undetermined (run=%s reason=%s)",
+                job_id, run_id, outcome.get("reason"),
+            )
+            return False
+        log_status, error_text = self._zombie_log_repair(outcome)
+        return self._repair_zombie_placeholder(
+            job_id=job_id,
+            placeholder_id=int(placeholder["id"]),
+            run_id=run_id,
+            observed_running_since=running_since,
+            log_status=log_status,
+            error_text=error_text,
+            completed_at=_fmt(now),
+            duration_ms=self._duration_ms_between(placeholder.get("started_at"), now),
+        )
+
+    @staticmethod
+    def _release_running_marker(job_id: str, observed_running_since: str | None, now: datetime) -> bool:
+        """清 ``running_since``（条件守卫：只清被观察到的那个值，不误清新占位）。"""
+        with _tx() as conn:
+            cur = conn.execute(
+                "UPDATE cron_jobs SET running_since = NULL, updated_at = ? "
+                "WHERE id = ? AND running_since = ?",
+                (_fmt(now), job_id, observed_running_since),
+            )
+            return cur.rowcount == 1
+
+    @staticmethod
+    def _repair_zombie_placeholder(
+        *,
+        job_id: str,
+        placeholder_id: int,
+        run_id: str,
+        observed_running_since: str | None,
+        log_status: str,
+        error_text: str | None,
+        completed_at: str,
+        duration_ms: int | None,
+    ) -> bool:
+        """修复占位日志 + 清 ``running_since``（同一 runtime 事务 + 条件更新收口）。
+
+        - 占位只在其仍是 ``status='running'`` 且同一 ``run_id`` 时更新 —— 不覆盖
+          ``_finish_job`` 已写好的终态，也不产生第二条日志；
+        - ``running_since`` 只在仍等于被观察值时清 —— 不误清新一轮刚占上的位。
+        """
+        with _tx() as conn:
+            cur = conn.execute(
+                """UPDATE cron_run_log
+                   SET status = ?, completed_at = ?, duration_ms = ?, error = ?
+                   WHERE id = ? AND status = 'running' AND run_id = ?""",
+                (log_status, completed_at, duration_ms, error_text,
+                 int(placeholder_id), run_id),
+            )
+            repaired = cur.rowcount == 1
+            cur_job = conn.execute(
+                "UPDATE cron_jobs SET running_since = NULL, updated_at = ? "
+                "WHERE id = ? AND running_since = ?",
+                (completed_at, job_id, observed_running_since),
+            )
+            released = cur_job.rowcount == 1
+        return repaired or released
 
     # ── 执行 ──────────────────────────────────────────────────
 
