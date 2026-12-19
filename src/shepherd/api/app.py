@@ -2641,6 +2641,7 @@ class ApiApp:
                 "story_id",
                 "project_id",
                 "title",
+                "content",
                 "type",
                 "status",
                 "parent_issue_id",

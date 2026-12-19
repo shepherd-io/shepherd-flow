@@ -201,7 +201,16 @@ def _issue_row(
     row: sqlite3.Row,
     primary_flow: dict[str, Any] | None = None,
     target_version: dict[str, Any] | None = None,
+    *,
+    include_content: bool = False,
 ) -> dict[str, Any]:
+    """Issue 的对外投影。
+
+    ``include_content`` 只在**详情**（``get_issue`` / 短的 ``/issues/{n}`` 路径）打开：
+    正文（``issues.content``）是可写不可省的大文本字段，列表是翻页投影（默认 50、
+    上限 200 条）⇒ 列表不带正文，要正文走详情。与工具层
+    ``flow.db.list_stories``（「不含 content，控上下文」）同一口径。
+    """
     keys = row.keys()
     issue_id = str(row["id"] or "")
 
@@ -221,6 +230,8 @@ def _issue_row(
         "story_id": issue_id,
         "project_id": str(row["project_id"] or ""),
         "title": str(row["title"] or ""),
+        # 正文：**只有**详情带（``include_content``）；列表投影不带 —— 见函数 docstring。
+        **({"content": _text("content")} if include_content else {}),
         "status": str(row["status"] or ""),
         "revision": _int(row["revision"]),
         "story_owner": str(row["story_owner"] or ""),
@@ -762,7 +773,12 @@ def list_issues(
     action: str = ACTION_STORY_READ,
     secret: str | bytes | None = None,
 ) -> dict[str, Any]:
-    """项目内 Story。成员判定与筛选**都在一条 SQL 里**（无「拉全量再筛」）。"""
+    """项目内 Story。成员判定与筛选**都在一条 SQL 里**（无「拉全量再筛」）。
+
+    ⚠️ 列表投影**不带 ``content``**（正文只走详情 / 创建回显）：一页默认 50、上限 200
+    条，而 ``issues.content`` 是完整需求正文且无长度上限 —— 带进列表就是把响应体按条数
+    放大。调用方要正文用 ``GET /v1/issues/{id}`` 或短的 ``/v1/projects/{id}/issues/{n}``。
+    """
     status_filter = (status or "").strip()
     target_filter = (target_version_id or "").strip()
     scope = f"stories:{project_id}:{status_filter}:{target_filter}:{uid}"
@@ -866,10 +882,11 @@ def get_issue(
     *,
     action: str = ACTION_STORY_READ,
 ) -> dict[str, Any] | None:
-    """Story 详情（含 phases / tasks）。不可见与不存在**同一个** ``None``。"""
+    """Story 详情（含 content / phases / tasks）。不可见与不存在**同一个** ``None``。"""
     placeholder, roles = _role_placeholders(action)
     row = conn.execute(
         "SELECT s.id AS id, s.project_id AS project_id, s.title AS title,"
+        " s.content AS content,"
         " s.status AS status, s.revision AS revision, s.owner AS story_owner,"
         " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
@@ -887,7 +904,7 @@ def get_issue(
     if row is None:
         return None
 
-    detail = _issue_row(row)
+    detail = _issue_row(row, include_content=True)
     resolved = str(row["id"])
     detail["target_version"] = version_store.target_version_for(conn, resolved)
     detail["target_version_id"] = (

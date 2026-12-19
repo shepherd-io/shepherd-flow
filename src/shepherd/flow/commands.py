@@ -1480,6 +1480,9 @@ def create_issue(
                     "issue_key": issue_key,
                     "project_id": project_s,
                     "title": title_s,
+                    # 与写入一致地回显正文（#251：写进去的 content 必须读得出来）。
+                    # 取的是真正落库的那个值 ``str(content or "")``，不是入参原样。
+                    "content": str(content or ""),
                     "status": "open",
                     "story_owner": owner_s,
                     "type": type_s,
