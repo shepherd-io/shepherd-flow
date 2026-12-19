@@ -80,6 +80,19 @@ def _connect(path: str) -> sqlite3.Connection:
     return conn
 
 
+class FlowUnavailableError(RuntimeError):
+    """flow.db 对账不可用：缺失 / ``agent_runs`` 缺表 / 读不了 / 锁超时。
+
+    设计 §六：flow.db 不可用时**不释放占位**，下个 tick 重试 —— 宁可任务卡住，
+    不可重复执行副作用。:class:`~shepherd.schema_baseline.SchemaUnsupportedError`
+    也按同一路径（RuntimeError 子类）向上抛。
+    """
+
+
+class FlowLockedError(FlowUnavailableError):
+    """flow.db 读/锁超时（单独成类便于日志区分与测试注入）。"""
+
+
 def _open_flow_connection() -> sqlite3.Connection:
     """打开 flow.db；缺库 / 缺 ``agent_runs`` 表时先幂等补 schema。
 
@@ -101,6 +114,38 @@ def _open_flow_connection() -> sqlite3.Connection:
     return _connect(path)
 
 
+def _open_existing_flow_connection() -> sqlite3.Connection:
+    """打开**已存在**的 flow.db（S3-c 对账用；**绝不建库、绝不 DDL**）。
+
+    - 路径不存在 ⇒ :class:`FlowUnavailableError`；
+    - schema 低于支持基线（``unsupported`` / ``unknown``）⇒
+      :class:`~shepherd.schema_baseline.SchemaUnsupportedError`（只读检测，零 DDL）；
+    - 缺 ``agent_runs`` 表 ⇒ :class:`FlowUnavailableError`；
+    - 锁超时 / 读失败（``sqlite3.OperationalError`` 等）⇒ :class:`FlowLockedError`。
+    """
+    path = get_flow_db_path()
+    if not os.path.exists(path):
+        raise FlowUnavailableError("flow_db_missing")
+    from shepherd.schema_baseline import check_flow_schema_supported
+
+    check_flow_schema_supported(path)
+    try:
+        conn = _connect(path)
+    except sqlite3.Error as exc:
+        raise FlowLockedError(f"flow_db_unreadable:{type(exc).__name__}") from exc
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runs'"
+        ).fetchone()
+    except sqlite3.Error as exc:
+        conn.close()
+        raise FlowLockedError(f"flow_db_unreadable:{type(exc).__name__}") from exc
+    if row is None:
+        conn.close()
+        raise FlowUnavailableError("agent_runs_table_missing")
+    return conn
+
+
 class _FlowTransaction:
     """flow.db 的 ``BEGIN IMMEDIATE`` 事务（同类实现，不用 ``@contextmanager``）。
 
@@ -110,13 +155,17 @@ class _FlowTransaction:
     判定码吞掉。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, opener: Any = None) -> None:
+        self._opener = opener or _open_flow_connection
         self.conn: sqlite3.Connection | None = None
 
     def __enter__(self) -> sqlite3.Connection:
-        conn = _open_flow_connection()
+        conn = self._opener()
         try:
             conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error as exc:
+            conn.close()
+            raise FlowLockedError(f"flow_db_locked:{type(exc).__name__}") from exc
         except BaseException:
             conn.close()
             raise
@@ -147,8 +196,8 @@ class _FlowTransaction:
         return False
 
 
-def _flow_tx() -> _FlowTransaction:
-    return _FlowTransaction()
+def _flow_tx(opener: Any = None) -> _FlowTransaction:
+    return _FlowTransaction(opener)
 
 
 # ── 对外入口（调度器调用；同步、短事务）────────────────────────────────────
@@ -252,6 +301,39 @@ def cancel_run(
         )
 
 
+def reconcile_run(
+    *,
+    job_id: str,
+    run_id: str,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """S3-c · 僵尸占位对账：读 flow.db 现状并收敛 run / attempt（不重放）。
+
+    只读**已存在**的 flow.db（不建库、不 DDL）；flow.db 不可用 / schema 不支持 /
+    锁超时 ⇒ 抛 :class:`FlowUnavailableError`（或 ``SchemaUnsupportedError``），
+    调用方**保留占位**、下个 tick 重试。返回
+    ``{"outcome", "reason", "job_id", "run_id", "run_status", "run", "attempt"}``；
+    ``outcome`` 取值见 ``RECONCILE_*``（:func:`lifecycle.reconcile_cron_run` 的判定）。
+    """
+    stamp = int(now_ms if now_ms is not None else guard.now_ms())
+    outcome: dict[str, Any] = {}
+    with _flow_tx(_open_existing_flow_connection) as conn:
+        outcome = lifecycle.reconcile_cron_run(
+            conn,
+            job_id=job_id,
+            run_id=run_id,
+            now_ms=stamp,
+        )
+    return dict(outcome)
+
+
+#: S3-c · 对账判定结果（与 flow 生命周期同真源；调度器按字面量匹配）。
+RECONCILE_ACTIVE = lifecycle.RECONCILE_ACTIVE
+RECONCILE_RECLAIMED = lifecycle.RECONCILE_RECLAIMED
+RECONCILE_TERMINAL = lifecycle.RECONCILE_TERMINAL
+RECONCILE_UNDETERMINED = lifecycle.RECONCILE_UNDETERMINED
+
+
 __all__ = [
     "CODE_EXECUTION_FAILED",
     "CODE_INTERRUPTED",
@@ -264,12 +346,19 @@ __all__ = [
     "CODE_TIMEOUT",
     "CODE_WAITING_UNSUPPORTED",
     "CODE_ZOMBIE_RECLAIMED",
+    "FlowLockedError",
+    "FlowUnavailableError",
     "HEARTBEAT_INTERVAL_SECONDS",
     "LifecycleError",
+    "RECONCILE_ACTIVE",
+    "RECONCILE_RECLAIMED",
+    "RECONCILE_TERMINAL",
+    "RECONCILE_UNDETERMINED",
     "cancel_run",
     "claim_run",
     "create_run",
     "finish_run",
     "heartbeat",
     "is_stale_attempt",
+    "reconcile_run",
 ]

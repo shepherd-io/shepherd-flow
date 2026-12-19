@@ -337,10 +337,36 @@ cron run **不走** manual run 的 route / context manifest / 分支 / worktree 
 - `cron_run_log_failed` —— 日志占位 / 更新写入失败（setup 阶段）：不执行任务，取消刚建的 run
 - `cron_run_finish_failed` —— run 终态写入失败：**不更新日志占位、不清 `running_since`**，不触发成功交付；留给后续对账
 - `cron_lease_lost` —— 心跳判定 `stale_attempt`：取消本地执行（**有界等待** + 杀子进程整组，不留孤儿进程），写 error 日志，**不再写 run 终态**（惰性过期已把 attempt 标 `stale`、run 标 `interrupted`），不伪造成功
-- `cron_interrupted` / `cron_zombie_reclaimed` —— 预留给僵尸占位对账（本阶段不做自动重放）
+- `cron_interrupted` / `cron_zombie_reclaimed` —— 僵尸占位对账的稳定错误码（见下）；对账不做自动重放
 - 心跳的**瞬时 DB 错误**只记日志、下一周期重试，不终止执行
 
 **子进程清理**：脚本执行体以独立进程组启动（`start_new_session=True`），超时或租约丢失时对整组 `SIGKILL`（`scheduler._kill_process_tree`）—— 只杀 shell 会留下它起的后台子进程。
+
+### 6.2 僵尸占位对账
+
+`_cleanup_zombies` 保留原超时判据 `max(stale_running_timeout, timeout_seconds + 60)`，但**不再只清空 `running_since`** —— 它要在跨库（runtime.db ↔ flow.db）上把僵尸那一轮的 run / attempt 事实收敛，再释放占位。执行分阶段：**先只读选候选（runtime.db 短事务）→ flow.db 对账 → runtime.db 条件落库**，不持 runtime 事务去等 flow.db。
+
+对每个超时僵尸 job（`running_since` 非空且超时）：
+
+1. 找它当前 `status='running'` 的 `cron_run_log` 占位行（按 job_id；多条时优先带 `run_id` 的最新一条）。
+2. **有 `run_id`** → 调用 flow 侧对账入口 `flow/agent_run_lifecycle.py::reconcile_cron_run(job_id, run_id, now_ms)`（事务包装：`cron/agent_run_link.py::reconcile_run`；只读**已存在**的 flow.db，不建库、不执行 DDL、不做 schema 迁移）：
+   - attempt 仍 active 且 lease 未过期 → 返回 `active`：**本次不回收**，保留占位与 `running_since`，下个 tick 再看（可能另有 worker 仍在执行）；
+   - attempt active 且 lease 已过期 → attempt 标 `stale`（写 `attempt.stale` 事件）、run 标 `interrupted`（`error_code='cron_zombie_reclaimed'`，写 `run.interrupted` 事件），返回 `reclaimed`；**不重建 attempt、不重新 claim、不重放**；
+   - run 仍是 `queued` / `running` 但无 active attempt（异常残留）→ 无有效 lease ⇒ 保守标 `interrupted`（同样 `cron_zombie_reclaimed`），返回 `reclaimed`；
+   - run 已是终态（`succeeded` / `failed` / `cancelled` / `interrupted`）→ 返回 `terminal`：**原样返回**，不改 run、不写重复事件；
+   - run 行不存在 / 非 cron run / `source_job_id` 与 job 不一致（断链），或 `waiting` 等非 cron 运行态 → 返回 `undetermined`：**保留占位与 `running_since`**，记录错误，下个 tick 重试；**不得伪造 run**；
+   - flow.db 不可用 / `schema_unsupported` / 锁超时 → 抛错：**保留占位与 `running_since`**，下个 tick 重试；绝不因 flow 不可用而释放占位。
+3. **没有 `run_id` 的旧占位 / 无占位的旧任务** → 保持旧行为：只清空 `running_since`，不伪造 run、不新增日志。
+4. 对账得 `reclaimed` / `terminal` 时，在**同一个 runtime 事务**里落库：
+   - 占位行条件更新 `WHERE id = ? AND status = 'running' AND run_id = ?` → 修复为与 run 一致的日志状态（`succeeded` → `ok`；`failed` / `cancelled` → `error`；`interrupted` → `interrupted`），补齐 `completed_at` / `duration_ms`，`error` 在中断/回收场景带 `cron_zombie_reclaimed`；
+   - `cron_jobs.running_since` 条件清空 `WHERE running_since = <被观察到的值>`。
+
+**幂等与竞争**：
+
+- 重复对账 / 重复 tick 不产生第二条日志、不改已终态 run（`version` 不变）、不重复写事件、不新建 attempt。
+- 占位更新带 `status='running'` 守卫、`running_since` 清理带观察值守卫：与正常 `_finish_job` 竞争时不会双重清占位、也不会覆盖已写好的终态。
+- 僵尸回收**只清 `running_since`**，不改 `cron_jobs` 的 `status` / `fail_count` / `next_run_at`（不因回收额外 suspend）。
+- `interrupted` 在对账语义里计为「已收敛」（不再二次打断）；cron run 没有自动恢复入口 —— 恢复只走显式 `run-once`（新 run、新日志），无隐式 replay。
 
 ---
 
@@ -590,6 +616,9 @@ python3 -m pytest tests/ -k "cron or delegate" -q
 
 # cron 执行 ↔ agent_runs 生命周期
 python3 -m pytest tests/test_cron_agent_run_lifecycle.py -q
+
+# 僵尸占位对账（跨库 run 收敛 / flow 不可用 / 断链 / 重复对账幂等）
+python3 -m pytest tests/test_cron_zombie_reconcile.py -q
 
 # 全量
 python3 -m pytest tests/ -q
