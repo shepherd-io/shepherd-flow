@@ -1,0 +1,47 @@
+name: Detect docs-only PR
+description: Report whether every file changed by a pull request is a Markdown document.
+
+outputs:
+  docs_only:
+    description: "'true' when the PR only changes documentation paths"
+    value: ${{ steps.detect.outputs.docs_only }}
+
+runs:
+  using: composite
+  steps:
+    - id: detect
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "docs_only=false" >> "$GITHUB_OUTPUT"
+        if [ "${{ github.event_name }}" != "pull_request" ]; then
+          echo "not a pull request; running full CI"
+          exit 0
+        fi
+
+        base="${{ github.event.pull_request.base.sha }}"
+        head="${{ github.event.pull_request.head.sha }}"
+        git fetch --no-tags --quiet origin "$base" 2>/dev/null || true
+        if ! git cat-file -e "$base^{commit}" 2>/dev/null || ! git cat-file -e "$head^{commit}" 2>/dev/null; then
+          echo "base or head commit unavailable; running full CI"
+          exit 0
+        fi
+
+        mapfile -t files < <(git diff --name-only "$base...$head")
+        if [ "${#files[@]}" -eq 0 ]; then
+          echo "no changed files detected; running full CI"
+          exit 0
+        fi
+
+        docs_only=true
+        for path in "${files[@]}"; do
+          case "$path" in
+            *.md|*.mdx|*.markdown) ;;
+            *)
+              echo "non-doc path changed: $path"
+              docs_only=false
+              break
+              ;;
+          esac
+        done
+        echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"

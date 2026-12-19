@@ -255,7 +255,7 @@ This guide does not restate any of it.
 3. **Locales** — run `python -m shepherd.locales check`; update both `en.yaml` and `zh.yaml`.
 4. **Lint** — `python -m compileall -q src` and `python -c "import shepherd"`.
 5. **Open the PR** — fill out [PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Reference the issue it fixes.
-6. **CI** — tests, locales check, and lint run automatically. All must pass.
+6. **CI** — tests, locales check, and lint run automatically. All must pass. PRs that only change Markdown files (`*.md` and similar) still trigger the workflows so required checks are reported, but the expensive test, lint, locales, and duplicate-check steps are skipped; `docs-check`, `records`, and `common-ancestor` always run. Non-Markdown files under `docs/` (such as API contracts) still run the full suite.
 7. **Never rewrite shared history** — `main` is **append-only**: no force-push, no rebase, no amending already-pushed commits. Rewriting is allowed only for **your own unpushed commits** and **your own unmerged branches**. Fix anything already published with a **new commit**, never by rewriting.
 8. **Automated workspaces do not push** — work executed inside an automated or card-scoped workspace stays local: it commits locally and **never pushes to `main`**. The push to `main` happens only after a human maintainer's explicit approval, and the maintainer runs it. Hand such work off as local commits (or a branch) instead of pushing it yourself.
 
