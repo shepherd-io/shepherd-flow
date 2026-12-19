@@ -1294,3 +1294,111 @@ subagent 用 `kind=subagent` / `trigger_kind=subagent`（`agent_runs` 的 CHECK 
 - `tests/test_subagent_tool.py` —— 工具注册与声明↔schema 同源、spawn 建 run +
   prompt 事件 + 请求事实、四道闸门与「不留 queued run」、覆盖参数被 registry 拒、
   wait/result/cancel/list 语义与归属隔离、`manual` / `cron` 创建路径未回归。
+
+---
+
+## 20. 子智能体 worker（0.3.2 · #231-b）
+
+§19 的工具面把 `kind=subagent` 的 run 写进队列，但**当时没有消费方**。本节是切片 2/3：
+gateway 进程内的后台 worker 消费本 profile 的只读 subagent run，把它们跑到终态。
+切片 3/3（#231-c：`executor` route + worktree 执行）**不在本节范围**。
+
+### 20.1 运行形态与归属
+
+- **进程内后台 worker**（`gateway/subagent_worker.py::SubagentWorker`）：daemon 线程 +
+  自己的 asyncio 循环，与 `cron/scheduler.py::start_cron_scheduler` 同款生命周期语义
+  （随网关进程生灭，**不新增 systemd unit**）。
+- gateway 启动期调 `start_subagent_worker(profile, config)`（`gateway/run_feishu.py`）。
+- 归属：只 claim `kind=subagent` **且** `owner_profile == 当前 profile` 的 run；
+  `manual` / `cron` / 别的 profile 的 run **一律不碰**（候选查询已过滤，claim 前再校验一遍）。
+- 只消费当前已开放的只读 route（`reviewer` / `researcher`）；`executor` 留在队列里
+  等 #231-c（候选查询排除，直接 `claim(run_id)` 也返回 `None`）。
+- 并发上限 `deployment.subagent_worker.max_concurrent`（缺省 3，与「同一父 run 最多
+  3 个活跃子 run」同一数字）；空队列轮询间隔 0.5s。
+
+配置（`config_loader.DEFAULT_CONFIG` / `config_schema.CONFIG_SCHEMA`，默认开）：
+
+- `deployment.subagent_worker.enabled`（bool，缺省 `true`）—— `false` 则 gateway
+  启动时不拉起 worker 线程；
+- `deployment.subagent_worker.max_concurrent`（int ≥ 1，缺省 `3`）—— 坏的取值回退缺省。
+
+### 20.2 执行闭环
+
+1. **候选（只读查询）**：本 profile 的 subagent run —— `queued` / `interrupted`，或
+   `running` 且 active attempt 租约已过期（`lease_expires_at_ms <= now`）；`role` ∈
+   已开放 route；`parent_run_id` 非空。
+2. **claim**：`lifecycle.claim_run`（CAS + 唯一 active attempt，租约 90s）。抢不到
+   （`already_claimed`）不是错误，下一轮再看。
+3. **输入**：`run.prompt` 事件是任务输入的唯一来源（`context_mode` 只接受 `spawn`；
+   缺失 ⇒ `subagent_prompt_missing` 失败）。
+4. **工具面**：按 route + 冻结权限（`route_snapshot.permissions`）构造**显式白名单**
+   注册表（默认拒绝，见 §20.3）。
+5. **执行**：`core/loop.py::agent_loop_outcome` 以**独立空白上下文**跑（不带父对话、
+   不加载 profile SOUL、不注入技能目录）；system 只描述子智能体角色与 route。
+6. **步骤边界**：工具调用落 `run.progress`（`tool:<name>` / `tool:<name>:done`，
+   只写步骤摘要，不写参数 / 工具输出 / CoT）；心跳每 30s 续租；
+   `interrupt_provider` 在检查点回答「是否取消 / 租约是否丢失」。
+7. **收尾**（`finish_attempt` 为唯一闸门）：
+   - 成功 ⇒ `run.result`（截断 8000）与 `finish_attempt(succeeded)` **同一事务**；
+   - 失败（异常 / 非 `completed` 退出 / 空结果 / 结果命中凭据模式 / 缺 prompt /
+     非 spawn 模式）⇒ **不写结果**，`finish_attempt(failed, error_code=...)`；
+   - 取消 ⇒ `cancel_run` 已把 run / attempt 写成 `cancelled`，worker 只停手、不写终态；
+   - 租约丢失 ⇒ 旧 attempt 无写权 ⇒ 停手（见 §20.4 的写闸门）。
+
+### 20.3 显式白名单工具面（默认拒绝）
+
+- `reviewer` = `read_file` + `search_files`（只读审阅，无联网语义）；
+- `researcher` = `read_file` + `search_files` + `web_search`（含联网检索）；
+- `executor` 的 `write_file` / `patch_tool` / `terminal` / `process` **不在**只读
+  route 白名单（`PERMISSION_TOOLS` 已登记 `read` / `write` / `exec` 三个分子，供
+  #231-c 复用）。
+
+规则：
+
+- 生效工具 = route 白名单 ∩ 权限分子（`PERMISSION_TOOLS`：`read` = read_file /
+  search_files / web_search；`write` = write_file / patch_tool；`exec` = terminal /
+  process）。权限为空 / 缺字段 ⇒ 零工具。
+- 白名单外的工具**根本不注册**：`get_schemas()` 里没有 ⇒ 模型看不见；硬调只拿到
+  「not registered」并留 `ToolCallRecord`（`success=False`）+ 审计。
+- `subagent` 工具**不在**任何 route 白名单（depth 另有服务端校验兜底：
+  `create_subagent_run` 拒绝 depth ≥ 1 的父 run）。
+- 未知 / 未开放 route ⇒ 零工具。
+
+### 20.4 写闸门与租约（不双写）
+
+- `record_run_result` 是**无闸门**的 append-only helper ⇒ worker 在成功收尾的同一事务里
+  **先** `heartbeat_run`（过 `_require_live_attempt`：active / run 未终态 / 租约未过期，
+  顺带续租），再 `record_run_result` + `finish_attempt`。被 reclaim 的旧 attempt 走这条
+  路会被 `stale_attempt` 拒掉，**一个字节都不写**（否则 `read_run_result` 取最新一条
+  会被旧 attempt 的结果覆盖）。
+- 心跳发现 `stale_attempt` ⇒ 标记 `lease_lost`，`interrupt_provider` 返回 `lease_lost`，
+  执行体在检查点停手。
+- 旧 attempt 的成功收尾被拒时，`execute()` 的结局如实报 `stale_attempt`（不谎报成功）。
+- gateway 重启：旧 attempt 的 90s 租约过期后由新 worker 的 claim 走 reclaim 接管。
+
+### 20.5 稳定错误码（只增不改）
+
+- `subagent_prompt_missing` —— `run.prompt` 缺失或为空；
+- `subagent_empty_result` —— 结果为空（`completed` 但正文空 / `exit_reason=empty_content`）；
+- `subagent_execution_failed` —— 执行体异常或非 `completed` 退出（如 `max_turns_exhausted`）；
+- `subagent_result_secret_detected` —— 结果文本命中凭据模式（文本不落库）；
+- `subagent_context_mode_unsupported` —— 非 `spawn` 的 `context_mode`；
+- `route_not_available` —— 未开放 route 的防御性出口（正常路径不会 claim）。
+
+### 20.6 模块与验证
+
+- `src/shepherd/gateway/subagent_worker.py` —— `SubagentWorker`、`SubagentJob`、
+  `RunHooks`、`StepReporter`、`allowed_tools` / `build_route_registry` /
+  `build_fresh_context` / `build_run_config`、`worker_settings` /
+  `start_subagent_worker`。
+- `src/shepherd/config_loader.py` / `config_schema.py` —— 两个配置键；
+  `docs/design/configuration-facts.md` 由 `scripts/gen-config-table.py` 重新生成
+  （表是构建产物）。
+- `src/shepherd/gateway/run_feishu.py` —— 启动期
+  `_start_subagent_worker(PROFILE, _profile_config)`。
+- `tests/test_subagent_worker.py` —— 28 条定向测试：候选隔离（manual / cron / 别的
+  profile 不动）、`executor` 不 claim、白名单默认拒绝与硬调留痕、成功收尾（结果 + 终态 +
+  进度 + 工具面 wait/result 闭环）、截断、异常 / 空结果 / 非 completed 退出 / 凭据命中 /
+  缺 prompt / 非 spawn 模式全部「失败且无 `run.result`」、取消不写终态、租约过期 reclaim
+  与旧 attempt 不能覆盖、心跳 `lease_lost`、双 worker 抢同一 run 只有一人赢、默认
+  runner 的 fresh 上下文 + 收窄工具表 + 进度、配置缺省与接线、后台循环启动 / 停止。

@@ -486,6 +486,21 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     "deployment.cron_enabled": _S(
         "bool", writable_by="human", note="cron/scheduler.py::start_cron_scheduler 启动期读"
     ),
+    # ── 子智能体 worker · Subagent worker（docs/design/agent-branches.md §20）──
+    "deployment.subagent_worker.enabled": _S(
+        "bool", writable_by="human",
+        note=(
+            "gateway 内 subagent worker 开关（缺省开）；"
+            "gateway/subagent_worker.py::start_subagent_worker 启动期读（后台循环随网关进程生灭）"
+        ),
+    ),
+    "deployment.subagent_worker.max_concurrent": _S(
+        "int", min=1, writable_by="human",
+        note=(
+            "subagent worker 并发上限（缺省 3，与同一父 run 最多 3 个活跃子 run 对齐）；"
+            "start_subagent_worker 启动期读"
+        ),
+    ),
 
     # ── 学习复盘 · Learning review（docs/design/learning-loop.md §6）──
     # 团队复盘（scope=team）挂在同一 review 配置块下（``learning_review.team``），
