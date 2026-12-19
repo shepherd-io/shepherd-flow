@@ -1208,3 +1208,89 @@ acceptance / merge 记录与 git 分支 ref 全部保留），只移除工作现
   分支上下文 403、`unbind_only`、未解决归档 409、二次确认 → 归档（不写 done）、
   未知字段 400、缺失绑定 404；`tests/test_api_contract_conformance.py` 对账
   两个新操作与 Error enum。
+
+## 19. 子智能体工具面（0.3.2 · #231-a）
+
+模型侧至今只能通过 HTTP 写面建 run，没有 LLM-facing 的工具。本节定义 #231 的
+**第 1/3 片**：一个 `subagent` 工具 + subagent run 的生命周期入口（**不含 worker
+执行**，也不含 executor / worktree，二者是后续切片）。
+
+### 19.1 单一工具、五个动作
+
+`src/shepherd/tools/subagent.py` 定义 `SUBAGENT_TOOL_DEF`，在
+`core/loop.py::build_registry()` 注册为 **一个** 工具（不是五个）：动作挂在 `action`
+上，`policy` 用 `tool_policy.declare` 逐个动作声明风险级别（`spawn` / `cancel` 为
+`safe_write`，`wait` / `result` / `list` 为 `read_only`）。
+
+- `spawn` → `{run_id, status, route, context_mode}`；参数 `route`、`prompt`、
+  `context_mode`、`project_id?`、`file_scope?`、`worktree_isolation?`。
+- `wait` → 轮询 **DB 状态**（不阻塞子任务），`wait_s` 夹到 `0..30`；返回
+  `{run_id, status, summary?, error?, error_code?, next_action_hint?}`。
+- `result` → 只读快照（不轮询）；未完成只返回当前状态。
+- `cancel` → 幂等（终态再取消只追加 `run.cancel_ignored`，`cancelled=false`）。
+- `list` → 只列**当前父 run** 派生的子 run（新 → 旧，`limit` 夹到 `1..20`）。
+
+「当前父 run」由执行侧写入 `contextvars`（`tools/subagent.py::set_run_context`），
+**模型不能指定**父 run；没有上下文 ⇒ `subagent_run_context_missing`（fail closed）。
+
+### 19.2 route 与覆盖参数
+
+- 首版只允许公共 route 名 `reviewer` / `researcher`（`builtin:reviewer` /
+  `builtin:researcher` 的 route 快照）。
+- `executor` 已是内置 route 但**尚未对 subagent 开放**：返回 `route_unavailable`
+  （`details.reason = "route_not_available"`，工具层把 `reason` 原样透出）；其它名字
+  ⇒ `route_not_found`。
+- 不接受 provider / model / permissions / endpoint / key 等覆盖参数：handler 签名里
+  没有这些参数，registry 直接拒（`不支持这些参数`）；`overrides` 恒为空。
+- 返回值与错误只含公开字段（route 名字），不暴露 route snapshot 的
+  `llm_provider` / `llm_model` / `permissions` / `allowed_models` 等内部字段。
+
+### 19.3 生命周期入口与四道闸门
+
+`flow/agent_run_lifecycle.py::create_subagent_run` 复用 `create_run` 的事务、route
+解析（继承父快照为天花板）与 context manifest，只额外做 subagent 专属校验，且**全部
+在建 run 之前判完**（任何一道不过 ⇒ 抛错，调用方事务回滚，**不留 queued run**）：
+
+1. **父 run** 必须存在且可见，且未终态（终态父 run ⇒ `invalid_transition`，
+   `reason=parent_run_not_active`）。
+2. **depth**：父 run `depth >= 1` ⇒ `subagent_depth_exceeded`（默认最大 depth 1）。
+3. **并发**：同一父 run 下 `queued + running + waiting` 子 run 达到 3 个 ⇒
+   `subagent_concurrency_limit`，不入队。
+4. **prompt / context_mode**：prompt 非空且不超过 8000 字符（超限
+   `subagent_prompt_too_long`，**拒绝不截断**）；`context_mode` 首版只接受 `spawn`
+   （`fork` ⇒ `subagent_context_mode_unsupported`）。
+
+`create_run` 的 `kind` / `trigger_kind` 已参数化（默认仍是 `manual` / `manual`）；
+subagent 用 `kind=subagent` / `trigger_kind=subagent`（`agent_runs` 的 CHECK 早已
+允许）。`parent_run_id` / `root_run_id` / `depth` 由 `store.create_run` 从父 run 推出。
+**没有 `parent_scene_id` / `root_scene_id` 列**（scene 是唤醒树
+`agent_wake_inbox` 的字段，与 run 树不同源）⇒ 无可填之处，也不为此新增列。
+
+### 19.4 事件与请求事实
+
+不新增表 / 列，只多两种 append-only 事件：
+
+- `run.prompt`（`EVENT_RUN_PROMPT`）：payload `{prompt, chars, context_mode}`；任务
+  输入的唯一来源（`spawn` 为 fresh，不带父对话）。helper：
+  `record_run_prompt` / `read_run_prompt`。
+- `run.result`（`EVENT_RUN_RESULT`）：payload `{summary, chars}`，摘要截断到 8000
+  （`MAX_RUN_RESULT_CHARS`）；只存最终回答摘要，不存完整对话 / CoT / 工具原始输出。
+  helper：`record_run_result` / `read_run_result`。成功但无 `run.result` ⇒
+  `subagent_no_result`。
+
+`worktree_isolation` / `file_scope` / `project_id` 只是**记录请求事实**：进
+`run.created` 事件的 `request` 块（`create_run(..., created_extra=...)`），本切片
+不建分支、不建 worktree。`run.created` 事件同时补上 `root_run_id` / `depth` 两个
+审计字段（纯增量）。
+
+### 19.5 模块与验证
+
+- `src/shepherd/tools/subagent.py` —— 工具声明 + 五动作 handler + run 上下文
+  （contextvars）+ 归属隔离（`agent_run_not_found`）。
+- `src/shepherd/flow/agent_run_lifecycle.py` —— `create_subagent_run`、
+  `active_child_count`、`run.prompt` / `run.result` 读写 helper、`kind` /
+  `trigger_kind` 参数化、`created_extra`。
+- `src/shepherd/core/loop.py` / `src/shepherd/tools/__init__.py` —— 注册与导出。
+- `tests/test_subagent_tool.py` —— 工具注册与声明↔schema 同源、spawn 建 run +
+  prompt 事件 + 请求事实、四道闸门与「不留 queued run」、覆盖参数被 registry 拒、
+  wait/result/cancel/list 语义与归属隔离、`manual` / `cron` 创建路径未回归。

@@ -168,6 +168,7 @@ tool:
     session_search: "session search"
     workspace: "workspace"
     knowledge: "knowledge"
+    subagent: "subagent"
   label_plain:                           # icon-free labels (approval tools) · 无图标 label（审批工具用）
     story_delete: "delete"
     story_archive: "archive"

@@ -52,7 +52,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
@@ -111,6 +111,15 @@ CODE_ENV_RECIPE_INVALID = branch_env.CODE_ENV_RECIPE_INVALID
 CODE_ENV_FINGERPRINT_FAILED = branch_env.CODE_ENV_FINGERPRINT_FAILED
 #: S2c1 · progress 摘要命中密钥 / 凭据模式。
 CODE_PROGRESS_SECRET_DETECTED = "progress_secret_detected"
+#: S3-d · subagent 生命周期拒绝码（设计：docs/design/agent-branches.md · #231）。
+#: depth 超限（子 run 不能再派子 run）；同一父 run 下活跃子 run 超限（不入队）；
+#: prompt 超长 / 缺失；首版只开放 ``spawn`` 上下文（``fork`` 明确拒绝）；成功但无结果。
+CODE_SUBAGENT_DEPTH_EXCEEDED = "subagent_depth_exceeded"
+CODE_SUBAGENT_CONCURRENCY_LIMIT = "subagent_concurrency_limit"
+CODE_SUBAGENT_PROMPT_TOO_LONG = "subagent_prompt_too_long"
+CODE_SUBAGENT_PROMPT_REQUIRED = "subagent_prompt_required"
+CODE_SUBAGENT_CONTEXT_MODE_UNSUPPORTED = "subagent_context_mode_unsupported"
+CODE_SUBAGENT_NO_RESULT = "subagent_no_result"
 
 # ── 租约 / capability 策略常量 ─────────────────────────────────────────────
 
@@ -160,10 +169,20 @@ EVENT_CONTEXT_MANIFEST_CREATED = "context.manifest_created"
 EVENT_BRANCH_LINKED = "branch.linked"
 #: S2c1：worker 在步骤边界写进度（只进 append-only 事件，不写回 run.status）。
 EVENT_RUN_PROGRESS = "run.progress"
+#: subagent：任务输入（``run.prompt``）与最终结果（``run.result``）都走 append-only 事件。
+#: 任务输入是子 run 唯一的上下文来源（``spawn`` 为 fresh，不带父对话）；结果只存
+#: 最终回答摘要，不存完整对话 / CoT / 工具原始输出。
+EVENT_RUN_PROMPT = "run.prompt"
+EVENT_RUN_RESULT = "run.result"
 
 #: S2c1 · progress 摘要边界：步骤名 / 摘要截断上限（不存 CoT，不存完整对话）。
 MAX_PROGRESS_STEP_LEN = 120
 MAX_PROGRESS_SUMMARY_LEN = 500
+
+#: subagent · 任务 prompt 上限（超限**直接拒绝**，绝不截断 —— 截断等于替调用方改任务）。
+MAX_RUN_PROMPT_CHARS = 8000
+#: subagent · 结果摘要上限（worker 写入时截断保存；读侧不再二次截断）。
+MAX_RUN_RESULT_CHARS = 8000
 
 
 @dataclass(frozen=True)
@@ -568,8 +587,15 @@ def create_run(
     catalog: route_sel.RouteCatalog | None = None,
     viewer_owner_uid: str = "",
     now_ms: int,
+    kind: str = "manual",
+    trigger_kind: str = "manual",
+    created_extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """创建 manual run（``kind=manual`` / ``trigger_kind=manual``），按 ``request_id`` 幂等。
+    """创建 manual run（默认 ``kind=manual`` / ``trigger_kind=manual``），按 ``request_id`` 幂等。
+
+    ``kind`` / ``trigger_kind`` 可参数化（默认仍是 ``manual`` —— 既有调用行为逐字不变）；
+    subagent 生命周期入口 :func:`create_subagent_run` 复用本函数的事务 / route 解析 /
+    context manifest，只把这两个值改成 ``subagent``。
 
     返回 ``{"run": <AgentRun>, "created": bool}``：重复 ``request_id`` ⇒ 返回同一 run
     且 ``created=False``（不再写新行、不再写事件）。父 run 必须存在且可见。
@@ -650,8 +676,8 @@ def create_run(
     run = store.create_run(
         conn,
         run_id=run_id,
-        kind="manual",
-        trigger_kind="manual",
+        kind=kind,
+        trigger_kind=trigger_kind,
         parent_run_id=parent_id,
         owner_profile=str(owner_profile or "").strip(),
         owner_uid=uid,
@@ -679,6 +705,8 @@ def create_run(
             "kind": run["kind"],
             "trigger_kind": run["trigger_kind"],
             "parent_run_id": parent_id,
+            "root_run_id": run.get("root_run_id") or run["run_id"],
+            "depth": int(run.get("depth") or 0),
             "project_id": run.get("project_id"),
             "request_id": req,
             "owner_uid": uid,
@@ -689,6 +717,28 @@ def create_run(
             "llm_model": resolution.llm_model,
             "context_mode": context_resolution.mode,
             "context_manifest_digest": context_resolution.manifest.get("digest", ""),
+            # 调用方附加的**创建时请求事实**（如 subagent 的 request 块）；
+            # 不能覆盖上面的核心字段。
+            **{
+                str(key): value
+                for key, value in dict(created_extra or {}).items()
+                if str(key)
+                not in {
+                    "kind",
+                    "trigger_kind",
+                    "parent_run_id",
+                    "project_id",
+                    "request_id",
+                    "owner_uid",
+                    "branch_id",
+                    "route_id",
+                    "route_kind",
+                    "llm_provider",
+                    "llm_model",
+                    "context_mode",
+                    "context_manifest_digest",
+                }
+            },
         },
         actor_uid=uid,
         now_ms=int(now_ms),
@@ -718,6 +768,337 @@ def create_run(
             now_ms=int(now_ms),
         )
     return {"run": run, "created": True}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# S3-d · subagent run 生命周期入口（#231-a：tool face + run 生命周期）
+# ══════════════════════════════════════════════════════════════════════════
+#
+# Design: docs/design/agent-branches.md（子智能体 run / route / context 模型）
+#
+# 边界：本组入口**复用** :func:`create_run`（同一个 store 事务、同一个
+# ``resolve_route``、同一个 ``resolve_context``），只额外做 subagent 专属的四道闸门
+# （depth / 并发 / prompt / context_mode），且**全部在建 run 之前判完** —— 任何一道
+# 不过都不留下 queued run（写全部 ``commit=False``，由调用方事务回滚）。
+#
+# 任务输入写 append-only ``run.prompt`` 事件（``{prompt, chars, context_mode}``，
+# 上限 8000、超限**拒绝不截断**）；最终结果写 ``run.result``（``{summary, chars}``，
+# 截断到 8000），供后续 worker 与父工具 ``wait`` / ``result`` 读取。
+# 不新增表 / 列：表格结构与会话语义都不变，只多两种事件类型。
+#
+# 说明（#231-a 切片边界）：
+#   - 首版只允许 ``reviewer`` / ``researcher``；``executor`` 报 ``route_unavailable``
+#     （``details.reason='route_not_available'``），等 executor / worktree 切片打开。
+#   - ``worktree_isolation`` / ``file_scope`` / ``project_id`` 只是**记录请求事实**
+#     （进 ``run.created`` 的 ``request`` 块），本切片不建分支、不建 worktree。
+#   - ``agent_runs`` 没有 ``parent_scene_id`` / ``root_scene_id`` 列（scene 属唤醒树
+#     ``agent_wake_inbox`` 的字段，与 run 树不同源）⇒ 无可填之处，也不新增列；
+#     深度与归属用 ``parent_run_id`` / ``root_run_id`` / ``depth`` 三列即可审计。
+
+SUBAGENT_KIND = "subagent"
+SUBAGENT_TRIGGER_KIND = "subagent"
+#: 首版可用的公共 route 名（只读 route）；``executor`` 留到后续切片再打开。
+SUBAGENT_ROUTES: tuple[str, ...] = ("reviewer", "researcher")
+#: 已知但首版**未开放**的公共 route 名 —— 明确报 ``route_unavailable``
+#: （``details.reason = "route_not_available"``），而不是含糊的「未知 route」。
+SUBAGENT_ROUTES_PENDING: tuple[str, ...] = ("executor",)
+#: 最大深度（根 run = 0）：子 run（depth=1）不能再派子 run。
+SUBAGENT_MAX_DEPTH = 1
+#: 同一父 run 下 ``queued + running + waiting`` 的子 run 上限；超限**不入队**。
+SUBAGENT_MAX_ACTIVE_CHILDREN = 3
+SUBAGENT_ACTIVE_STATUSES: tuple[str, ...] = ("queued", "running", "waiting")
+#: 首版只开放 ``spawn``（fresh）—— ``fork`` 等 checkpoint 语义验证后再开。
+SUBAGENT_CONTEXT_MODES: tuple[str, ...] = (context_sel.MODE_SPAWN,)
+#: ``file_scope`` 请求形状上限（只做形状校验，建 worktree 属后续切片）。
+SUBAGENT_FILE_SCOPE_MAX_ITEMS = 128
+
+
+def _normalize_file_scope(file_scope: Any) -> list[str]:
+    """``file_scope`` 请求形状校验 ⇒ 去重保序的路径列表（非法形状 fail closed）。"""
+    if file_scope is None:
+        return []
+    if not isinstance(file_scope, (list, tuple)):
+        _raise(CODE_INVALID_ARGUMENT, "file_scope_not_list", field="file_scope")
+    out: list[str] = []
+    for item in file_scope:
+        if not isinstance(item, str) or not item.strip():
+            _raise(CODE_INVALID_ARGUMENT, "file_scope_item_invalid", field="file_scope")
+        path = item.strip()
+        if path not in out:
+            out.append(path)
+    if len(out) > SUBAGENT_FILE_SCOPE_MAX_ITEMS:
+        _raise(
+            CODE_INVALID_ARGUMENT,
+            f"file_scope_too_long:{len(out)}",
+            field="file_scope",
+            limit=SUBAGENT_FILE_SCOPE_MAX_ITEMS,
+        )
+    return out
+
+
+def active_child_count(conn: sqlite3.Connection, parent_run_id: str) -> int:
+    """同一父 run 下 ``queued / running / waiting`` 的子 run 数（并发闸门的判据）。"""
+    if not guard.has_table(conn, "agent_runs"):
+        return 0
+    marks = ", ".join("?" for _ in SUBAGENT_ACTIVE_STATUSES)
+    row = conn.execute(
+        f"SELECT COUNT(*) AS n FROM agent_runs WHERE parent_run_id = ? AND status IN ({marks})",
+        (str(parent_run_id), *SUBAGENT_ACTIVE_STATUSES),
+    ).fetchone()
+    return int(row["n"] if row is not None else 0)
+
+
+def create_subagent_run(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    parent_run_id: str,
+    route_name: str,
+    prompt: str,
+    context_mode: str = "spawn",
+    owner_profile: str = "",
+    project_id: str | None = None,
+    file_scope: Sequence[str] | None = None,
+    worktree_isolation: bool = False,
+    viewer_owner_uid: str = "",
+    catalog: route_sel.RouteCatalog | None = None,
+    request_id: str = "",
+    now_ms: int,
+) -> dict[str, Any]:
+    """创建一条 subagent 子 run（``kind=subagent`` / ``trigger_kind=subagent``）。
+
+    复用 :func:`create_run` 的事务 / route 解析 / context manifest；前置四道闸门：
+
+    1. **父 run** 必须存在且可见，且未到终态（终态父 run 不可再派子 run）。
+    2. **depth**：父 run 的 ``depth >= SUBAGENT_MAX_DEPTH`` ⇒ ``subagent_depth_exceeded``
+       （子 run 不能再派子 run；工具侧不可见 + 这里服务端校验双保险）。
+    3. **并发**：同一父 run 下活跃子 run 已有 ``>= 3`` 个 ⇒ ``subagent_concurrency_limit``，
+       **不入队**（不建 run 行）。
+    4. **prompt / context_mode**：prompt 非空且 ≤ 8000 字符（超限拒绝不截断）；
+       ``context_mode`` 首版只接受 ``spawn``（``fork`` ⇒
+       ``subagent_context_mode_unsupported``）。
+
+    route 只接受**公共名字**（``reviewer`` / ``researcher``）；``executor`` 报
+    ``route_unavailable``（首版未开放），其它名字报 ``route_not_found``。不接受
+    provider / model / permissions 覆盖（``overrides`` 恒为空）。
+
+    返回 ``{"run": <AgentRun>, "created": True}``（事件：``run.created`` +
+    ``context.manifest_created`` + ``run.prompt``）。
+    """
+    uid = str(viewer_uid or "").strip()
+    if not uid:
+        _raise(CODE_INVALID_ARGUMENT, "owner_uid_required", field="owner_uid")
+    stamp = int(now_ms)
+    parent_id = str(parent_run_id or "").strip()
+    if not parent_id:
+        _raise(CODE_INVALID_ARGUMENT, "parent_run_id_required", field="parent_run_id")
+    parent_run = _require_run(conn, parent_id, uid)
+    parent_status = str(parent_run.get("status") or "")
+    if parent_status in RUN_TERMINAL_STATUSES:
+        _raise(
+            CODE_INVALID_TRANSITION,
+            f"父 run={parent_id} 已终态（{parent_status}），不可再派子 run",
+            reason="parent_run_not_active",
+            parent_run_id=parent_id,
+            parent_status=parent_status,
+        )
+    depth = int(parent_run.get("depth") or 0)
+    if depth >= SUBAGENT_MAX_DEPTH:
+        _raise(
+            CODE_SUBAGENT_DEPTH_EXCEEDED,
+            f"父 run depth={depth} 已达上限 {SUBAGENT_MAX_DEPTH}（子 run 不能再派子 run）",
+            parent_run_id=parent_id,
+            depth=depth,
+            max_depth=SUBAGENT_MAX_DEPTH,
+        )
+    active_children = active_child_count(conn, parent_id)
+    if active_children >= SUBAGENT_MAX_ACTIVE_CHILDREN:
+        _raise(
+            CODE_SUBAGENT_CONCURRENCY_LIMIT,
+            f"父 run 下活跃子 run 已有 {active_children} 个（上限 {SUBAGENT_MAX_ACTIVE_CHILDREN}）",
+            parent_run_id=parent_id,
+            active_children=active_children,
+            limit=SUBAGENT_MAX_ACTIVE_CHILDREN,
+        )
+    if not isinstance(prompt, str) or not prompt.strip():
+        _raise(CODE_SUBAGENT_PROMPT_REQUIRED, "prompt_required", field="prompt")
+    if len(prompt) > MAX_RUN_PROMPT_CHARS:
+        _raise(
+            CODE_SUBAGENT_PROMPT_TOO_LONG,
+            f"prompt 长度 {len(prompt)} 超过上限 {MAX_RUN_PROMPT_CHARS}",
+            field="prompt",
+            chars=len(prompt),
+            limit=MAX_RUN_PROMPT_CHARS,
+        )
+    mode = str(context_mode or "").strip() or context_sel.MODE_SPAWN
+    if mode not in SUBAGENT_CONTEXT_MODES:
+        if mode == context_sel.MODE_FORK:
+            _raise(
+                CODE_SUBAGENT_CONTEXT_MODE_UNSUPPORTED,
+                "context_mode=fork 在首版不支持（只开放 spawn）",
+                field="context_mode",
+                context_mode=mode,
+                allowed=list(SUBAGENT_CONTEXT_MODES),
+            )
+        _raise(
+            CODE_INVALID_ARGUMENT,
+            f"context_mode_invalid:{mode}",
+            field="context_mode",
+            allowed=list(SUBAGENT_CONTEXT_MODES),
+        )
+    if not isinstance(worktree_isolation, bool):
+        _raise(CODE_INVALID_ARGUMENT, "worktree_isolation_not_bool", field="worktree_isolation")
+    scope = _normalize_file_scope(file_scope)
+    route = str(route_name or "").strip()
+    if not route:
+        _raise(CODE_INVALID_ARGUMENT, "route_required", field="route")
+    if route in SUBAGENT_ROUTES_PENDING:
+        _raise(
+            CODE_ROUTE_UNAVAILABLE,
+            f"route={route} 对 subagent 尚未开放（首个版本只开放 reviewer / researcher）",
+            field="route",
+            route=route,
+            reason="route_not_available",
+            allowed=list(SUBAGENT_ROUTES),
+        )
+    if route not in SUBAGENT_ROUTES:
+        _raise(
+            CODE_ROUTE_NOT_FOUND,
+            f"未知 subagent route：{route}",
+            field="route",
+            route=route,
+            allowed=list(SUBAGENT_ROUTES),
+        )
+    effective_project = str(project_id or "").strip() or str(parent_run.get("project_id") or "").strip() or None
+    effective_profile = str(owner_profile or "").strip() or str(parent_run.get("owner_profile") or "").strip()
+    context: dict[str, Any] = {"mode": mode}
+    outcome = create_run(
+        conn,
+        viewer_uid=uid,
+        viewer_owner_uid=str(viewer_owner_uid or "").strip(),
+        project_id=effective_project,
+        parent_run_id=parent_id,
+        owner_profile=effective_profile,
+        role=route,
+        request_id=str(request_id or "").strip(),
+        route_id=f"builtin:{route}",
+        overrides=None,
+        context=context,
+        catalog=catalog,
+        now_ms=stamp,
+        kind=SUBAGENT_KIND,
+        trigger_kind=SUBAGENT_TRIGGER_KIND,
+        created_extra={
+            # #231-a：请求事实（#231-c 的 executor / worktree 切片读这里，不另建表列）
+            "request": {
+                "worktree_isolation": bool(worktree_isolation),
+                "file_scope": list(scope),
+                "project_id": effective_project,
+            }
+        },
+    )
+    run = outcome["run"]
+    _child_append(
+        conn,
+        run["run_id"],
+        EVENT_RUN_PROMPT,
+        {"prompt": prompt, "chars": len(prompt), "context_mode": mode},
+        actor_uid=uid,
+        now_ms=stamp,
+    )
+    return {"run": run, "created": True}
+
+
+def record_run_prompt(
+    conn: sqlite3.Connection,
+    run_id: str,
+    prompt: str,
+    *,
+    context_mode: str = "spawn",
+    actor_uid: str = "",
+    now_ms: int,
+) -> dict[str, Any]:
+    """追加 ``run.prompt`` 事件（任务输入；上限 :data:`MAX_RUN_PROMPT_CHARS`，超限拒绝）。"""
+    if not isinstance(prompt, str) or not prompt.strip():
+        _raise(CODE_SUBAGENT_PROMPT_REQUIRED, "prompt_required", field="prompt")
+    if len(prompt) > MAX_RUN_PROMPT_CHARS:
+        _raise(
+            CODE_SUBAGENT_PROMPT_TOO_LONG,
+            f"prompt 长度 {len(prompt)} 超过上限 {MAX_RUN_PROMPT_CHARS}",
+            field="prompt",
+            chars=len(prompt),
+            limit=MAX_RUN_PROMPT_CHARS,
+        )
+    return store.append_event(
+        conn,
+        str(run_id),
+        EVENT_RUN_PROMPT,
+        actor_uid=str(actor_uid or ""),
+        payload={
+            "prompt": prompt,
+            "chars": len(prompt),
+            "context_mode": str(context_mode or context_sel.MODE_SPAWN),
+        },
+        now_ms=int(now_ms),
+        commit=False,
+    )
+
+
+def read_run_prompt(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    """最新的 ``run.prompt`` 事件 payload（无 ⇒ ``None``）。"""
+    return _latest_run_event(conn, run_id, EVENT_RUN_PROMPT)
+
+
+def record_run_result(
+    conn: sqlite3.Connection,
+    run_id: str,
+    summary: str,
+    *,
+    actor_uid: str = "",
+    now_ms: int,
+) -> dict[str, Any]:
+    """追加 ``run.result`` 事件（最终回答摘要；截断到 :data:`MAX_RUN_RESULT_CHARS`）。
+
+    只存最终回答的摘要文本：不存完整对话、不存 CoT、不存工具原始输出。
+    """
+    text = str(summary if summary is not None else "")
+    if len(text) > MAX_RUN_RESULT_CHARS:
+        text = text[:MAX_RUN_RESULT_CHARS]
+    return store.append_event(
+        conn,
+        str(run_id),
+        EVENT_RUN_RESULT,
+        actor_uid=str(actor_uid or ""),
+        payload={"summary": text, "chars": len(text)},
+        now_ms=int(now_ms),
+        commit=False,
+    )
+
+
+def read_run_result(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    """最新的 ``run.result`` 事件 payload（无 ⇒ ``None``）。"""
+    return _latest_run_event(conn, run_id, EVENT_RUN_RESULT)
+
+
+def _latest_run_event(
+    conn: sqlite3.Connection, run_id: str, event_type: str
+) -> dict[str, Any] | None:
+    """某 run 上某类事件的最新一条 payload（按 ``seq`` 倒序取 1）。"""
+    if not guard.has_table(conn, "agent_events"):
+        return None
+    row = conn.execute(
+        "SELECT payload_json FROM agent_events WHERE run_id = ? AND event_type = ?"
+        " ORDER BY seq DESC LIMIT 1",
+        (str(run_id), str(event_type)),
+    ).fetchone()
+    if row is None:
+        return None
+    raw = row["payload_json"] if hasattr(row, "keys") else row[0]
+    try:
+        payload = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def preview_run(
