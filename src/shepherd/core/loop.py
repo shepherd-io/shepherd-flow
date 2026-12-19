@@ -1242,21 +1242,77 @@ def _summarize_tool_error(tool_name: str, result: Any) -> str:
 #
 # 判据：**先跳过 Markdown code fence 与行内代码**（正常的代码/文档答复会把
 # 这类标签写在代码块里 —— 那不是在发作），剩下的文本里出现：
-#   · reasoning wrapper：``<thinking>`` / ``<think>`` / ``<reasoning>`` /
-#     ``<thought>`` 任一标签（开或闭）；或
 #   · 伪工具调用 XML：标签名属「当前可用工具名」或常见伪标签
 #     （``tool_call`` / ``tool_use`` / ``function_call`` …），并且
 #     ① 有配对闭标签；或 ② 开标签形状畸形（属性位出现引号 / 裸词 / 自闭合）；
-#     或 ③ 常见伪标签出现在行首。
+#     或 ③ 常见伪标签出现在行首；或
+#   · 整段包装形态（#253）：整段内容（剥掉代码后）**只**由成对 XML-ish 标签块
+#     组成，且 ① 块标签属结构包装标签（``<analysis>`` / ``<summary>`` /
+#     ``<plan>`` / ``<reflection>`` —— 会话压缩摘要 / 计划 / 反思），或
+#     ② 块标签是非标准标签且块内是成段文本（模型换新包装名也不会漏）。
 # 命中只回答「像不像」，不改写、不裁剪 —— 处置在出口（重试一次 + 拒交付）。
 
 _REASONING_WRAPPER_TAGS = ("thinking", "think", "reasoning", "thought")
+#: #253：会话压缩摘要 / 计划 / 反思的整体包装标签 —— 只按**整段包装形态**
+#: 认定（不按「出现即命中」），避免正常答复里原生 HTML 的
+#: ``<details><summary>…</summary></details>`` 被误判。
+_STRUCTURED_WRAPPER_TAGS = ("analysis", "summary", "plan", "reflection")
 _PSEUDO_TOOL_CALL_TAGS = (
     "tool_call", "tool_calls", "tool_use", "function_call", "function_calls",
 )
 _FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _TAG_RE = re.compile(r"<\s*([A-Za-z_][A-Za-z0-9_\-:.]*)([^>\n]*)>")
+
+#: 常见 HTML / 标记标签 —— 整段被它们包住不算「非标准 XML-ish 包装」
+#: （正常答复里的 ``<div>`` / ``<details>`` 等不误判）。
+_STANDARD_MARKUP_TAGS = frozenset({
+    "a", "abbr", "b", "blockquote", "body", "br", "code", "dd", "del",
+    "details", "div", "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6",
+    "head", "hr", "html", "i", "img", "ins", "kbd", "li", "link", "meta",
+    "ol", "p", "pre", "root", "s", "script", "span", "strong", "style",
+    "sub", "summary", "sup", "table", "tbody", "td", "th", "thead", "tr",
+    "u", "ul", "xml",
+})
+
+#: 通用包装判据的最小「成段文本」长度（剥掉嵌套标签与空白后的字符数）。
+#: 短小的未知标签载荷（``<deploy_to_prod><env>dev</env></deploy_to_prod>``）
+#: 不命中 —— 未知标签的既有契约不变（#218）。
+_GENERIC_WRAPPER_MIN_PROSE_CHARS = 20
+
+_ANY_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _top_level_wrapper_blocks(text: str) -> list[tuple[str, str]] | None:
+    """整段文本是否**只**由成对 XML-ish 标签块组成 · Whole-text wrapper blocks.
+
+    返回 ``[(tag, body), …]``（``text`` 前后空白忽略、块间只允许空白），
+    否则 ``None``。用于识别「整段回复被非标准成对标签包住」的通用形态：
+    模型只要换一个新包装名（``<scratchpad>`` 之类）就能绕过 #191/#218 的
+    命名标签判据，这里补一层形状判据。
+    """
+    blocks: list[tuple[str, str]] = []
+    pos, n = 0, len(text)
+    while pos < n:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        m = _TAG_RE.match(text, pos)
+        if not m:
+            return None
+        name = m.group(1).lower()
+        if m.group(2).strip().endswith("/"):
+            return None  # 自闭合不是「包住整段」
+        close = re.search(
+            rf"</\s*{re.escape(name)}\s*>", text[m.end():], re.IGNORECASE
+        )
+        if not close:
+            return None
+        body = text[m.end():m.end() + close.start()]
+        blocks.append((name, body))
+        pos = m.end() + close.end()
+    return blocks or None
 
 
 def _strip_markdown_code(text: str) -> str:
@@ -1292,8 +1348,8 @@ def malformed_text_only_kind(content: str, tool_names: Iterable[str] = ()) -> st
             伪调用 XML 的标签名用它来认；另加常见伪标签。
 
     Returns:
-        命中理由（``reasoning_wrapper:<tag>`` / ``pseudo_tool_call:<tag>``）；
-        不命中（正常答复 / 代码示例）⇒ ``""``。
+        命中理由（``reasoning_wrapper:<tag>`` / ``pseudo_tool_call:<tag>`` /
+        ``xml_wrapper:<tag>``）；不命中（正常答复 / 代码示例）⇒ ``""``。
     """
     if not content:
         return ""
@@ -1326,6 +1382,21 @@ def malformed_text_only_kind(content: str, tool_names: Iterable[str] = ()) -> st
                 return f"pseudo_tool_call:<{name}>"
         elif closed or malformed_open:
             return f"pseudo_tool_call:<{name}>"
+
+    # 整段包装形态（#253）：整段只由成对标签块组成 ⇒
+    # ① 结构包装标签（analysis/summary/plan/reflection）直接命中；
+    # ② 非标准标签 + 块内成段文本 ⇒ 通用 xml_wrapper 命中；
+    # ③ 标准 HTML 标签（div/details/span…）与短小载荷不命中。
+    blocks = _top_level_wrapper_blocks(scan.strip())
+    if blocks:
+        for tag, body in blocks:
+            if tag in _STRUCTURED_WRAPPER_TAGS:
+                return f"reasoning_wrapper:<{tag}>"
+            if tag in _STANDARD_MARKUP_TAGS or tag in known:
+                continue
+            plain = _ANY_TAG_RE.sub("", body)
+            if len(re.sub(r"\s+", "", plain)) >= _GENERIC_WRAPPER_MIN_PROSE_CHARS:
+                return f"xml_wrapper:<{tag}>"
     return ""
 
 
