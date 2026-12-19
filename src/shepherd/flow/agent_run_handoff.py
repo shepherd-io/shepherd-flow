@@ -6,7 +6,10 @@ Contract: docs/contracts/api-v1.yaml（``POST/GET /v1/agent-runs/{runId}/handoff
 职责边界：
 
 - **校验**：版本化 JSON manifest（不是一段 Markdown），必填 / 类型 / 长度 / 条目数
-  上限；拒绝完整对话键与密钥 / 凭据模式（fail closed，明确错误码）。
+  上限；拒绝完整对话键与密钥 / 凭据模式（fail closed，明确错误码）。可选
+  ``candidate_delta``（0.3.1 · L3）：结构化技能 / 记忆 / 经验候选（随 handoff
+  持久化、**提交时不入任何队列**；只有验收通过后由 ``flow/agent_branch_acceptance``
+  写入 owner profile 的沉淀队列）。
 - **工程分支核对**：``base_commit`` / ``snapshot_commit`` 必须等于 branch 冻结值；
   ``head_commit`` 必须是 worktree 当前真实提交；``patch_digest`` 必须等于
   ``snapshot_commit..head_commit`` 的 git diff 摘要（不夹带源工作区未提交改动）；
@@ -69,6 +72,27 @@ MAX_PATCH_DIGEST_LEN = 80
 MAX_MANIFEST_BYTES = 262144
 MAX_ENV_FINGERPRINT_BYTES = 32768
 
+#: 0.3.1 · L3 · candidate delta 上限（超限整条拒绝，不截断）。
+MAX_CANDIDATE_DELTA_BYTES = 16384
+MAX_CANDIDATE_DELTA_ITEMS = 10
+MAX_DELTA_PATTERN_LEN = 128
+MAX_DELTA_TITLE_LEN = 200
+MAX_DELTA_TRIGGER_LEN = 500
+MAX_DELTA_KEY_LEN = 200
+MAX_DELTA_CONTENT_LEN = 2000
+MAX_DELTA_SUMMARY_LEN = 2000
+MAX_DELTA_EVIDENCE_LEN = 1000
+
+#: candidate delta 顶层键（三类，全部可选；未知键 fail closed）。
+_CANDIDATE_DELTA_KINDS = ("skills", "memories", "experiences")
+#: 每类条目的字段白名单（与 L1 ``skill_candidates`` 对齐：pattern / title /
+#: trigger / confidence）。
+_DELTA_SKILL_KEYS = frozenset({"pattern", "title", "trigger", "confidence", "evidence"})
+_DELTA_MEMORY_KEYS = frozenset({"key", "content", "evidence"})
+_DELTA_EXPERIENCE_KEYS = frozenset({"title", "summary", "evidence"})
+#: 技能 pattern：小写 + 连字符（与 ``skill_candidates._normalize_pattern`` 同形态）。
+_DELTA_PATTERN_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
 #: manifest 顶层键集合（工程 / 非工程）。未知键一律拒绝（fail closed）。
 _COMMON_KEYS = frozenset(
     {
@@ -81,6 +105,7 @@ _COMMON_KEYS = frozenset(
         "blockers",
         "summary",
         "context_delta_ref",
+        "candidate_delta",  # 0.3.1 · L3：可选（旧 manifest 不带该字段照旧通过）
     }
 )
 _GIT_KEYS = frozenset(
@@ -168,17 +193,23 @@ def _scan_value(value: Any, path: str) -> None:
             _scan_value(item, f"{path}[{index}]")
 
 
-def _check_conversation_keys(raw: Mapping[str, Any]) -> None:
-    for key in raw:
-        name = str(key)
-        lowered = name.lower()
-        if lowered in _CONVERSATION_KEYS:
-            _raise(
-                CODE_MANIFEST_INVALID,
-                f"handoff manifest 不得包含完整对话字段：{name}",
-                reason="full_conversation_forbidden",
-                field=name,
-            )
+def _check_conversation_keys(raw: Any, *, prefix: str = "") -> None:
+    """递归扫描：完整对话形态键出现在**任何层级**（含 candidate delta）都拒绝。"""
+    if isinstance(raw, Mapping):
+        for key, item in raw.items():
+            name = str(key)
+            path = f"{prefix}.{name}" if prefix else name
+            if name.lower() in _CONVERSATION_KEYS:
+                _raise(
+                    CODE_MANIFEST_INVALID,
+                    f"handoff manifest 不得包含完整对话字段：{name}",
+                    reason="full_conversation_forbidden",
+                    field=path,
+                )
+            _check_conversation_keys(item, prefix=path)
+    elif isinstance(raw, (list, tuple)):
+        for index, item in enumerate(raw):
+            _check_conversation_keys(item, prefix=f"{prefix}[{index}]")
 
 
 def _looks_markdown_only(raw: Mapping[str, Any]) -> bool:
@@ -601,6 +632,233 @@ def _normalize_blockers(raw: Mapping[str, Any]) -> list[str]:
     return out
 
 
+def _delta_text(
+    item: Mapping[str, Any], field_name: str, name: str, *, max_len: int
+) -> str:
+    """candidate delta 条目的必填文本字段（类型 / 非空 / NUL / 长度，一律拒绝不截断）。"""
+    if name not in item:
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"缺少必填字段：{field_name}.{name}",
+            reason="missing_field",
+            field=f"{field_name}.{name}",
+        )
+    value = item[name]
+    if not isinstance(value, str):
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"{field_name}.{name} 必须是字符串",
+            reason="invalid_type",
+            field=f"{field_name}.{name}",
+        )
+    text = value.strip()
+    if not text:
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"{field_name}.{name} 不能为空",
+            reason="missing_field",
+            field=f"{field_name}.{name}",
+        )
+    if "\x00" in text:
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"{field_name}.{name} 含 NUL 字符",
+            reason="invalid_value",
+            field=f"{field_name}.{name}",
+        )
+    if len(text) > max_len:
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"{field_name}.{name} 超过长度上限（{max_len}）",
+            reason="too_long",
+            field=f"{field_name}.{name}",
+            max_len=max_len,
+            length=len(text),
+        )
+    return text
+
+
+def _delta_item(
+    kind: str, index: int, item: Any, *, allowed: frozenset[str]
+) -> dict[str, Any]:
+    """规范化一条 candidate delta 条目（未知字段 / 类型 / 取值一律 4xx）。"""
+    field_name = f"candidate_delta.{kind}[{index}]"
+    if not isinstance(item, Mapping):
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"{field_name} 必须是对象",
+            reason="invalid_type",
+            field=field_name,
+        )
+    unknown = sorted(str(key) for key in item if str(key) not in allowed)
+    if unknown:
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"{field_name} 含未知字段：{unknown[0]}",
+            reason="unknown_field",
+            field=f"{field_name}.{unknown[0]}",
+        )
+    if kind == "skills":
+        pattern = _delta_text(item, field_name, "pattern", max_len=MAX_DELTA_PATTERN_LEN)
+        if not _DELTA_PATTERN_RE.fullmatch(pattern):
+            _raise(
+                CODE_MANIFEST_INVALID,
+                f"{field_name}.pattern 必须是小写字母/数字/连字符（如 verify-before-commit）",
+                reason="invalid_value",
+                field=f"{field_name}.pattern",
+            )
+        confidence = item.get("confidence")
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            _raise(
+                CODE_MANIFEST_INVALID,
+                f"{field_name}.confidence 必须是 0–1 之间的数字",
+                reason="invalid_type",
+                field=f"{field_name}.confidence",
+            )
+        # NaN / inf 也拒（JSON 上不可表达；防御性判据）。
+        if confidence != confidence or confidence in (float("inf"), float("-inf")):
+            _raise(
+                CODE_MANIFEST_INVALID,
+                f"{field_name}.confidence 必须是有限数值",
+                reason="invalid_value",
+                field=f"{field_name}.confidence",
+            )
+        if not 0.0 <= float(confidence) <= 1.0:
+            _raise(
+                CODE_MANIFEST_INVALID,
+                f"{field_name}.confidence 必须在 0–1 之间",
+                reason="out_of_range",
+                field=f"{field_name}.confidence",
+                value=float(confidence),
+            )
+        return {
+            "pattern": pattern,
+            "title": _delta_text(item, field_name, "title", max_len=MAX_DELTA_TITLE_LEN),
+            "trigger": _delta_text(
+                item, field_name, "trigger", max_len=MAX_DELTA_TRIGGER_LEN
+            ),
+            "confidence": float(confidence),
+            "evidence": _delta_text(
+                item, field_name, "evidence", max_len=MAX_DELTA_EVIDENCE_LEN
+            ),
+        }
+    if kind == "memories":
+        return {
+            "key": _delta_text(item, field_name, "key", max_len=MAX_DELTA_KEY_LEN),
+            "content": _delta_text(
+                item, field_name, "content", max_len=MAX_DELTA_CONTENT_LEN
+            ),
+            "evidence": _delta_text(
+                item, field_name, "evidence", max_len=MAX_DELTA_EVIDENCE_LEN
+            ),
+        }
+    return {
+        "title": _delta_text(item, field_name, "title", max_len=MAX_DELTA_TITLE_LEN),
+        "summary": _delta_text(
+            item, field_name, "summary", max_len=MAX_DELTA_SUMMARY_LEN
+        ),
+        "evidence": _delta_text(
+            item, field_name, "evidence", max_len=MAX_DELTA_EVIDENCE_LEN
+        ),
+    }
+
+
+def _delta_item_key(kind: str, item: Mapping[str, Any]) -> str:
+    """条目去重键（kind 内唯一）：技能=pattern / 记忆=key / 经验=归一化标题。"""
+    if kind == "skills":
+        return str(item["pattern"])
+    if kind == "memories":
+        return str(item["key"])
+    return " ".join(str(item["title"]).lower().split())
+
+
+def _normalize_candidate_delta(raw_map: Mapping[str, Any]) -> dict[str, Any] | None:
+    """可选 ``candidate_delta``：结构化记忆 / 技能 / 经验候选（0.3.1 · L3）。
+
+    缺省 / ``null`` ⇒ ``None``（旧 manifest 逐字不受影响 —— 不进规范化结果，
+    digest 不变）。给了就 fail closed：未知字段 / 非法类型 / 越界一律 4xx 拒绝，不截断。
+    """
+    if "candidate_delta" not in raw_map:
+        return None
+    raw = raw_map["candidate_delta"]
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        _raise(
+            CODE_MANIFEST_INVALID,
+            "candidate_delta 必须是对象",
+            reason="invalid_type",
+            field="candidate_delta",
+        )
+    unknown = sorted(str(key) for key in raw if str(key) not in _CANDIDATE_DELTA_KINDS)
+    if unknown:
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"candidate_delta 含未知字段：{unknown[0]}",
+            reason="unknown_field",
+            field=f"candidate_delta.{unknown[0]}",
+        )
+    allowed_by_kind = {
+        "skills": _DELTA_SKILL_KEYS,
+        "memories": _DELTA_MEMORY_KEYS,
+        "experiences": _DELTA_EXPERIENCE_KEYS,
+    }
+    normalized: dict[str, Any] = {}
+    for kind in _CANDIDATE_DELTA_KINDS:
+        values = raw.get(kind, [])
+        if values is None:
+            values = []
+        if not isinstance(values, (list, tuple)):
+            _raise(
+                CODE_MANIFEST_INVALID,
+                f"candidate_delta.{kind} 必须是数组",
+                reason="invalid_type",
+                field=f"candidate_delta.{kind}",
+            )
+        if len(values) > MAX_CANDIDATE_DELTA_ITEMS:
+            _raise(
+                CODE_MANIFEST_INVALID,
+                f"candidate_delta.{kind} 超过条目上限（{MAX_CANDIDATE_DELTA_ITEMS}）",
+                reason="too_many",
+                field=f"candidate_delta.{kind}",
+                max_items=MAX_CANDIDATE_DELTA_ITEMS,
+                count=len(values),
+            )
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for index, item in enumerate(values):
+            entry = _delta_item(kind, index, item, allowed=allowed_by_kind[kind])
+            key = _delta_item_key(kind, entry)
+            if key in seen:
+                _raise(
+                    CODE_MANIFEST_INVALID,
+                    f"candidate_delta.{kind}[{index}] 重复条目",
+                    reason="duplicate_item",
+                    field=f"candidate_delta.{kind}[{index}]",
+                )
+            seen.add(key)
+            items.append(entry)
+        normalized[kind] = items
+    if not any(normalized[kind] for kind in _CANDIDATE_DELTA_KINDS):
+        _raise(
+            CODE_MANIFEST_INVALID,
+            "candidate_delta 不能为空对象（没有候选就省略该字段）",
+            reason="empty_candidate_delta",
+            field="candidate_delta",
+        )
+    encoded = canonical_json(normalized).encode("utf-8")
+    if len(encoded) > MAX_CANDIDATE_DELTA_BYTES:
+        _raise(
+            CODE_MANIFEST_INVALID,
+            f"candidate_delta 超过总字节上限（{MAX_CANDIDATE_DELTA_BYTES} 字节）",
+            reason="candidate_delta_too_large",
+            field="candidate_delta",
+            max_bytes=MAX_CANDIDATE_DELTA_BYTES,
+            length=len(encoded),
+        )
+    return normalized
+
+
 def normalize_patch_digest(value: str) -> str:
     """`patch_digest` → 裸 64 位小写 hex（接受 ``sha256:`` 前缀）。"""
     text = str(value or "").strip()
@@ -765,6 +1023,8 @@ def validate_manifest(
     tests = _normalize_tests(raw_map)
     blockers = _normalize_blockers(raw_map)
 
+    candidate_delta = _normalize_candidate_delta(raw_map)
+
     context_delta_ref = raw_map.get("context_delta_ref", "")
     if context_delta_ref is None:
         context_delta_ref = ""
@@ -797,6 +1057,9 @@ def validate_manifest(
         "summary": summary,
         "context_delta_ref": context_delta_ref,
     }
+    # 旧 manifest（没有 candidate_delta）不写该键 ⇒ 规范化结果与 digest 逐字不变。
+    if candidate_delta is not None:
+        manifest["candidate_delta"] = candidate_delta
 
     if engineering:
         base_commit = _require_text(raw_map, "base_commit", max_len=MAX_COMMIT_LEN)
@@ -1278,6 +1541,8 @@ __all__ = [
     "EVENT_HANDOFF_SUBMITTED",
     "HandoffError",
     "MANIFEST_VERSION",
+    "MAX_CANDIDATE_DELTA_BYTES",
+    "MAX_CANDIDATE_DELTA_ITEMS",
     "compute_manifest_digest",
     "compute_patch_digest",
     "handoff_view",

@@ -5031,6 +5031,7 @@ _AGENT_BRANCH_REVIEW_FIELDS: tuple[str, ...] = (
     "acceptance_state",
     "accepted_head_commit",
     "accepted_patch_digest",
+    "candidate_delta",
 )
 _AGENT_BRANCH_REWORK_FIELDS: tuple[str, ...] = (
     "branch_id",

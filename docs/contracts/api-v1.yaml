@@ -6877,6 +6877,20 @@ components:
         acceptance_state: {type: string}
         accepted_head_commit: {type: string}
         accepted_patch_digest: {type: string}
+        candidate_delta:
+          type: [object, "null"]
+          description: |
+            0.3.1 · L3：验收通过后 candidate delta 入 owner profile 沉淀队列的结果。
+            `status` 取 `enqueued`（已入队）/ `skipped`（无 delta、未 accepted 或幂等重放）/
+            `failed`（入队失败，可重试；不改变验收结论）。
+          properties:
+            status: {type: string, enum: [enqueued, skipped, failed]}
+            reason: {type: string}
+            profile_id: {type: string}
+            skills: {type: integer}
+            memories: {type: integer}
+            experiences: {type: integer}
+            deduplicated: {type: boolean}
 
     AgentBranchReworkRequest:
       type: object

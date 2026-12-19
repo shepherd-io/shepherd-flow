@@ -87,6 +87,8 @@ class SkillCandidateRecord:
     status: str = "pending"           # pending | promoted | rejected
     created_at: str = ""
     updated_at: str = ""
+    source: str = "imprint"           # imprint（刻印出口 B）| handoff（验收通过后的 delta）
+    source_ref: str = ""              # handoff 来源：delivery_id（可追溯到验收）
 
     def is_eligible(self, min_sessions: Optional[int] = None) -> bool:
         """是否已达「模式」门槛（跨 N 次独立会话）· Cross-session threshold met.
@@ -223,13 +225,39 @@ CREATE TABLE IF NOT EXISTS skill_candidates (
     session_digests TEXT  NOT NULL DEFAULT '[]',
     status        TEXT    NOT NULL DEFAULT 'pending',
     created_at    TEXT    NOT NULL DEFAULT '',
-    updated_at    TEXT    NOT NULL DEFAULT ''
+    updated_at    TEXT    NOT NULL DEFAULT '',
+    source        TEXT    NOT NULL DEFAULT 'imprint',
+    source_ref    TEXT    NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_candidates_key
     ON skill_candidates(profile_id, user_id, pattern);
 CREATE INDEX IF NOT EXISTS idx_skill_candidates_status
     ON skill_candidates(status);
 """
+
+#: 只加不删的自愈列（0.3.1 · L3）：旧库没有来源列 ⇒ ``ALTER TABLE ADD COLUMN``，
+#: 存量行取默认值（``imprint`` / 空串），旧数据照旧可读可消费。
+_ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("source", "TEXT NOT NULL DEFAULT 'imprint'"),
+    ("source_ref", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """旧 ``skill_candidates`` 表补来源列（只加不删 · 与 ``_SCHEMA`` 同构）。"""
+    try:
+        existing = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(skill_candidates)")
+        }
+    except Exception:  # noqa: BLE001 - 表还没建 / 库只读 ⇒ 让后续建表语句处理
+        return
+    for name, ddl in _ADDED_COLUMNS:
+        if name in existing:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE skill_candidates ADD COLUMN {name} {ddl}")
+        except Exception:  # noqa: BLE001 - 并发补列 / 旧库锁 ⇒ 下一次连接再试
+            continue
 
 
 class SkillCandidateQueue:
@@ -318,12 +346,18 @@ class SkillCandidateQueue:
         digest: str,
         profile_id: str = "",
         user_id: str = "",
+        source: str = "imprint",
+        source_ref: str = "",
     ) -> int:
         """把候选写入队列（同 pattern ⇒ 累加**独立会话**计数）。
 
         ``profile_id`` 必填：候选是**按 profile 归属**的队列（读路径未给
         profile 一律 fail closed），写入无归属的行只会变成「谁也读不到的孤儿」。
         缺 ``profile_id`` ⇒ 记日志并返回 0（本模块公开入口绝不抛）。
+
+        ``source`` / ``source_ref``（0.3.1 · L3）：来源标记（缺省 ``imprint`` =
+        刻印出口 B，保持既有行为；``handoff`` = 验收通过后的 candidate delta，
+        ``source_ref`` 是 handoff 的 delivery_id）。已存在的行**不改**原来源。
 
         Returns:
             新增条数（重复出现只递增 ``session_count`` + ``confidence``）。
@@ -335,6 +369,8 @@ class SkillCandidateQueue:
                 "an unattributed candidate"
             )
             return 0
+        source_name = (source or "imprint").strip() or "imprint"
+        source_ref_s = str(source_ref or "").strip()
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         added = 0
         with self._connect() as conn:
@@ -353,12 +389,12 @@ class SkillCandidateQueue:
                         "INSERT INTO skill_candidates"
                         "(profile_id, user_id, pattern, title, trigger_text,"
                         " confidence, session_count, session_digests, status,"
-                        " created_at, updated_at)"
-                        " VALUES(?,?,?,?,?,?,?,?, 'pending', ?, ?)",
+                        " created_at, updated_at, source, source_ref)"
+                        " VALUES(?,?,?,?,?,?,?,?, 'pending', ?, ?, ?, ?)",
                         (
                             pid, user_id, key, draft.title, draft.trigger,
                             draft.confidence, 1, json.dumps([digest], ensure_ascii=False),
-                            now, now,
+                            now, now, source_name, source_ref_s,
                         ),
                     )
                     added += 1
@@ -495,6 +531,7 @@ class SkillCandidateQueue:
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
             conn.executescript(_SCHEMA)
+            _ensure_columns(conn)
             conn.commit()
         except Exception:  # noqa: BLE001 - 建表幂等；读路径也能先跑
             pass
@@ -506,6 +543,7 @@ def _row_to_record(row: sqlite3.Row) -> SkillCandidateRecord:
         digests = json.loads(row["session_digests"] or "[]")
     except Exception:  # noqa: BLE001
         digests = []
+    keys = row.keys() if hasattr(row, "keys") else []
     return SkillCandidateRecord(
         pattern=row["pattern"],
         profile_id=row["profile_id"],
@@ -518,4 +556,6 @@ def _row_to_record(row: sqlite3.Row) -> SkillCandidateRecord:
         status=row["status"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        source=(row["source"] if "source" in keys else "imprint") or "imprint",
+        source_ref=(row["source_ref"] if "source_ref" in keys else "") or "",
     )

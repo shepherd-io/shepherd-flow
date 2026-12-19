@@ -639,6 +639,65 @@ deployment:
 
 ---
 
+### 6.7 handoff candidate delta：验收通过才入沉淀队列（0.3.1 · L3）
+
+**问题**：子智能体在 handoff 里说「我学到一条做法 / 一条事实 / 一段经验」，此前
+没有任何承载；要么只能明文写进 summary（不可结构化、无证据、无人校验），要么越过
+验收直接写共享记忆 / L3 技能 —— 两者都不可接受。
+
+**做法**：把「候选」与「应用」拆成两段，中间卡一道**验收**。
+
+```
+子智能体 handoff manifest.candidate_delta（可选，schema 见 agent-branches §14.6）
+   │  提交阶段：**只随 handoff 持久化**（delivery_manifests.manifest_json）
+   │           入队数 = 0；不写 skill_candidates / 记忆 / 技能文件
+   ▼
+验收（flow/agent_branch_acceptance.review）
+   ├─ reject / undecidable / 未验收 / 返工未复审 ⇒ 永不入队（只留审计）
+   └─ verdict=pass ⇒ branch accepted ⇒ enqueue_handoff_delta(...)
+        ├─ skills      → 既有 skill_candidates（L1 候选队列；source='handoff'，
+        │                  source_ref=delivery_id，digest=session_digest(delivery,profile)）
+        ├─ memories    → candidate_delta_items(kind=memories)   ┐
+        ├─ experiences → candidate_delta_items(kind=experiences)┘ 待复盘消费
+        └─ 台账 candidate_delta_enqueues：幂等键 (profile_id, delivery_id)
+```
+
+- **目标 profile 只取 `run.owner_profile`**：空 profile ⇒ `failed` +
+  `owner_profile_missing`（fail closed，**不**回退到当前进程 profile，不跨 profile
+  读写）；`profile_id` 空的一律读不到（`skill_candidates.pending(profile_id="")` 等）。
+- **幂等**：同一 handoff 重复读取 / 重复验收（同 verdict 200 `deduplicated`）/ 重复
+  调用入队 ⇒ 不新增行、不涨 `session_count`、不再追加事件（返回 `enqueued` +
+  `deduplicated=true`）。
+- **入队失败不回滚验收**：`memory.db` 不可用、写队列异常 ⇒ 验收照常 accepted；
+  回执 `candidate_delta.status=failed` + `reason`，追加 `handoff.candidate_delta`
+  事件（`retryable=true`），台账 `candidate_delta_enqueues.status=failed` +
+  `attempts` 递增，后续可重试（重试成功即 `enqueued`，候选行 `INSERT OR IGNORE`
+  不重复）。
+- **不越界**：不在此生成 L3 `SKILL.md`、不写共享记忆 / L2；技能只进既有 L1 候选
+  队列（由 L1 promoter / 复盘继续消费：重复 accepted 同一 `pattern` 累加独立
+  `session_digests`，达 `min_sessions` 后 `aggregate` 可消费）；记忆 / 经验只进
+  `candidate_delta_items` 等待复盘/L1 侧接入（本卡不消费）。
+- **存储（无 schema 迁移）**：`memory.db` 自愈建表 `candidate_delta_items` /
+  `candidate_delta_enqueues`（`CREATE TABLE IF NOT EXISTS`，只加不删，不动
+  `memory_schema_max`）；`skill_candidates` 只加不删自愈两列
+  `source`（缺省 `imprint`，存量行不变）/ `source_ref`（缺省空串）。
+  `flow.db` **未改动**。
+- **可观测**：`POST /v1/agent-branches/{branchId}/review` 回执新增
+  `candidate_delta = {status, reason, profile_id, skills, memories, experiences,
+  deduplicated}`（`status ∈ enqueued|skipped|failed`；未 accepted ⇒ `skipped` +
+  `verdict_not_accepted`，幂等重放 ⇒ `skipped` + `deduplicated`）；run 的
+  `agent_events` 追加 `handoff.candidate_delta`（payload 含 `delivery_id`、
+  `branch_id`、`acceptance_id`、计数、`retryable`）。
+- **读侧**（运维 / 复盘消费）：`list_delta_items(profile_id, kind=...)`、
+  `enqueue_state(profile_id, delivery_id)`、`list_failed_enqueues(profile_id)`
+  —— profile 参数必填，空 ⇒ 空结果 / `None`（不跨 profile）。
+- **验证**：`tests/test_handoff_candidate_delta.py`（见 `agent-branches.md` §15.6）。
+
+**L3 范围边界（不做的事）**：不生成 L3 `SKILL.md`、不做 L3 技能校准 / 晋升、不改
+L1 候选消费阈值与 L2 晋升审批逻辑、不改 `flow.db` schema、不新增对外 API 端点或权限。
+
+---
+
 ## 七、关键决策
 
 | 决策 | 理由 |
@@ -777,7 +836,9 @@ content=...)` / `'archive'` / `'merge'` → 文件变更且 `skill_revisions` �
   所以 L1 生成即落**个人 L3** 后由复盘校准（keep/rewrite/archive/merge）与回滚兜底，
   升级到 L2 仍必须经 owner 审批（L2 卡）
 - **校准动作目前由调用方显式给出**：L1 不会自动让 LLM 判定 keep/rewrite/archive/merge，
-  待后续卡接入；handoff 的 candidate delta 证据也未接入（只认 `session_digests`）
+  待后续卡接入；handoff 的 candidate delta 证据**入队已接入（§6.7）**，但 L1
+  promoter 的跨会话门槛仍只认 `session_digests`（delta 入队时以
+  `session_digest(delivery_id, profile_id)` 作为一条独立证据）
 - **宽限期不是硬实时**：宽限期内跑完的刻印仍然占用会话这一段的时间（缺省 0.25s）；
   它保证的是「慢的不拖会话」，不是「快的不花时间」
 - **转后台的刻印不参与本轮回执时序**：转后台的那一次要等它自己跑完才投回执，
@@ -786,4 +847,5 @@ content=...)` / `'archive'` / `'merge'` → 文件变更且 `skill_revisions` �
   明细/跨 profile 对比；变更判据是共享 L2 清单摘要（新增/变更/移除）与异常、
   待审批提名，纯盘点数字不算发现（避免定时噪音）
 - **L2 晋升证据必须显式提供**：不从私有会话/记忆自动抓证据；子智能体 handoff 的
-  candidate delta 证据接入属于 L3，本层只接受显式证据列表
+  candidate delta 证据接入属于 L3（§6.7 已入队到 `skill_candidates` / 
+  `candidate_delta_items`，L2 仍只接受显式证据列表，不直接读 delta）
