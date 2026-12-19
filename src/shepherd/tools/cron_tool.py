@@ -223,8 +223,8 @@ def _approval_unavailable() -> str | None:
     return None
 
 
-def _summary(job: dict[str, Any]) -> dict[str, Any]:
-    """任务摘要 · Compact job summary for list."""
+def _summary(job: dict[str, Any], *, latest_run_id: str | None = None) -> dict[str, Any]:
+    """任务摘要 · Compact job summary for list（0.3.1 S3-d 追加 ``latest_run_id``）。"""
     return {
         "job_id": job.get("id"),
         "name": job.get("name"),
@@ -238,7 +238,15 @@ def _summary(job: dict[str, Any]) -> dict[str, Any]:
         "max_runs": job.get("max_runs"),
         "timeout_seconds": job.get("timeout_seconds"),
         "delivery_target": job.get("delivery_target"),
+        "latest_run_id": latest_run_id,
     }
+
+
+def _latest_run_view(job_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """只读投影（flow.db 不可用/断链时降级为日志事实；不抛错）。"""
+    from ..cron import read_view
+
+    return {row["job_id"]: row for row in read_view.latest_run_view(job_ids)}
 
 
 async def handler(
@@ -308,11 +316,15 @@ async def handler(
         jobs = list_jobs()
         if not jobs:
             return _ok("ok", _t("list_empty"), count=0, jobs=[])
+        latest = _latest_run_view([job["id"] for job in jobs])
         return _ok(
             "ok",
             _t("list_ok", count=len(jobs)),
             count=len(jobs),
-            jobs=[_summary(j) for j in jobs],
+            jobs=[
+                _summary(j, latest_run_id=(latest.get(j["id"]) or {}).get("run_id"))
+                for j in jobs
+            ],
         )
 
     if action == "show":
@@ -321,7 +333,19 @@ async def handler(
         job = get_job(job_id.strip())
         if job is None:
             return _reject("not_found", _t("not_found", job_id=job_id))
-        return _ok("ok", _t("show_ok", job_id=job.get("id")), job=job)
+        payload_job = dict(job)
+        latest = _latest_run_view([job["id"]]).get(job["id"])
+        if latest:
+            payload_job["latest_run"] = {
+                "run_id": latest.get("run_id"),
+                "run_state": latest.get("run_state"),
+                "run_status": latest.get("run_status"),
+                "effective_status": latest.get("effective_status"),
+                "attempt_status": latest.get("attempt_status"),
+                "trigger_kind": latest.get("trigger_kind"),
+                "started_at": latest.get("started_at"),
+            }
+        return _ok("ok", _t("show_ok", job_id=job.get("id")), job=payload_job)
 
     # ── 边界 5：递归防护 —— 由定时任务唤起的智能体不得再登记新任务 ──
     if action == "create":

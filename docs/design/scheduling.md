@@ -368,6 +368,79 @@ cron run **不走** manual run 的 route / context manifest / 分支 / worktree 
 - 僵尸回收**只清 `running_since`**，不改 `cron_jobs` 的 `status` / `fail_count` / `next_run_at`（不因回收额外 suspend）。
 - `interrupted` 在对账语义里计为「已收敛」（不再二次打断）；cron run 没有自动恢复入口 —— 恢复只走显式 `run-once`（新 run、新日志），无隐式 replay。
 
+### 6.3 读取面与只读投影（0.3.1）
+
+**完整链**：一次 cron 执行可以从任务一路还原到运行尝试，四段都有稳定主键：
+
+```
+cron_jobs.id
+  → cron_run_log（job_id …，一轮一行；run_id 指向 flow.db）
+  → agent_runs（run_id，kind='cron'，source_job_id=job_id）
+  → agent_attempts（run_id，attempt_no …）
+```
+
+**runtime.db 读取面（`cron/storage.py`）**：
+
+- `list_run_records(job_id=None, trigger_kind=None, limit=50)` 返回 `cron_run_log` 行，**稳定包含**
+  `run_id` 键：新行指向 `agent_runs.run_id`；0.3.1 之前的旧行保持 `NULL`（原样保留，
+  不报错、不伪造）。`trigger_kind` 未知值仍抛 `CronError`。
+- `latest_run_records(job_ids=None)` 取每个 job 最新一行（按 `id` 最大；没有记录不凭空造行）。
+- `cron_run_log.run_id` 唯一部分索引 `idx_crl_run`（`WHERE run_id IS NOT NULL`）保持：
+  同一 `run_id` 不可对应两行，多个 `NULL` 可共存。
+
+**只读投影（`cron/read_view.py`）**：
+
+`list_run_view(job_id=None, trigger_kind=None, limit=50)` / `latest_run_view(job_ids=None)`
+在 `cron_run_log` 行上**只增**以下字段（原字段全部保留，`run_id` 原样）：
+
+| 字段 | 含义 |
+|---|---|
+| `run_state` | `linked`（找到 run）/ `missing`（带 `run_id` 但无对应 run，断链）/ `unavailable`（flow.db 缺失、缺表或不可读）/ `none`（旧行，无 `run_id`） |
+| `run_status` | `agent_runs.status`；`missing` / `unavailable` / `none` 时为 `null` |
+| `run_error_code` / `run_kind` / `run_trigger_kind` / `run_source_job_id` / `run_owner_profile` | run 找到时的对应字段 |
+| `attempt_id` / `attempt_status` | 最新一条 `agent_attempts`（`attempt_no` 最大） |
+| `status_source` | `run`（有 run）/ `log`（降级为日志事实） |
+| `effective_status` | run 在时取 `run_status`（**run 是权威**），否则取日志 `status` |
+
+- **读侧不扩权**：投影只读**已存在**的 flow.db（SQLite `mode=ro`，不建库、不 DDL、不迁移、
+  不改状态），只服务本地 CLI / 诊断。**不修改** `GET /v1/agent-runs*` 的 owner 隔离：
+  cron run 的 `owner_uid='cron:<job_id>'` 是服务主体，普通用户列表 / 详情看不到；
+  需要跳 API 时由有权限的读面用日志 / 投影返回的 `run_id` 查询。**不新增 API 端点**。
+- **降级不报错**：flow.db 缺失 / 缺 `agent_runs` 表 / 不可读 ⇒ `run_state='unavailable'`、
+  `status_source='log'`（日志侧事实照常可读）；`run_id` 有值但 run 不存在 ⇒
+  `run_state='missing'`（不伪造 run）；旧行无 `run_id` ⇒ `run_state='none'`。
+- **日志与 run 不一致**：两侧原值都保留，`effective_status` 取 run（`status_source='run'`）；
+  僵尸对账也会把占位日志修复为与 run 一致（§6.2）。
+
+**人类可读输出（旧字段不删、语义不变，`run_id` 为增量）**：
+
+- 执行留痕一行（`scheduler.format_run_trace`）：追加 `run_id=<run_id>`；跳过回合 / 无 run 的
+  旧路径记 `run_id=-`。
+- `cron runs [job_id] [--trigger-kind scheduled|manual] [--limit N]`：列出轮次（只读投影），
+  每行含 `status=`（日志）、`run_id=`、`run_state=`、`run_status=`、`attempt=`。
+- `cron show <job_id>`：在任务字段之后追加最新一轮的 `last_run_id` / `last_run_status` /
+  `last_run_attempt`（旧行 `last_run_id` 留空）。
+- `cron list`：每行追加 `run_id=<最新 run_id 或 ->`（无记录为 `-`）。
+- `cron run-once`：返回结果追加 `run_id` 字段（结果字典其余字段不变）。
+- 智能体工具 `cron`（`tools/cron_tool.py`）：`list` 每条任务追加 `latest_run_id`（无轮次为
+  `null`）；`show` 在最新一轮存在时追加 `latest_run`（`run_id` / `run_state` /
+  `run_status` / `effective_status` / `attempt_status` / `trigger_kind` / `started_at`），
+  旧字段全部保留。
+
+**错误码与失败语义汇总**（稳定错误码，只增不改）：
+
+| 错误码 | 阶段 / 触发 | 任务是否执行 | 日志 / 占位 | run 终态 |
+|---|---|---|---|---|
+| `cron_run_create_failed` | 建 run 失败（含 owner 缺失 / flow.db 不可用） | 否（fail closed） | error 日志，`run_id` 空 | 无 run |
+| `cron_run_claim_failed` | claim run 失败 | 否 | error 日志（回填 `run_id`） | `cancelled`（不留 queued） |
+| `cron_run_log_failed` | 日志占位 / 更新写入失败 | 否（setup 阶段） | 尝试写 error 日志；写不进则保留占位待对账 | 取消刚建的 run / 已终态则保留占位 |
+| `cron_run_finish_failed` | run 终态写入失败 | 已执行 | 占位保持 `running`、`running_since` 不清 | `running`（由对账收敛） |
+| `cron_timeout` | 执行超时 | 已执行 | error 日志 | `failed` |
+| `cron_execution_failed` | 执行体失败 / 意外异常 | 已执行 | error 日志（保留原始状态） | `failed` |
+| `cron_waiting_unsupported` | 执行体返回 `waiting` | 已执行 | 日志保留 `waiting` | `failed`（不自动 resume） |
+| `cron_lease_lost` | 心跳 `stale_attempt` | 已执行（本地取消） | error 日志 | 不写终态（惰性过期已 `interrupted` / attempt `stale`） |
+| `cron_interrupted` / `cron_zombie_reclaimed` | 进程中断 / 僵尸占位对账 | 不重放 | 占位修复为 `interrupted`（带 `cron_zombie_reclaimed`） | `interrupted`，attempt `stale` |
+
 ---
 
 ## 七、任务生命周期
@@ -420,7 +493,7 @@ cron run **不走** manual run 的 route / context manifest / 分支 / worktree 
 
 **当前实现状态**（按代码现状核实，逐条可指认）：
 
-- **命令行通道** ✅ 已实现——`src/shepherd/cli.py` 的 `cron` 子命令（`list` / `show` / `create` / `update` / `enable` / `disable` / `remove` / `run-once` / `audit` / `wakes` / `stories`）
+- **命令行通道** ✅ 已实现——`src/shepherd/cli.py` 的 `cron` 子命令（`list` / `show` / `runs` / `create` / `update` / `enable` / `disable` / `remove` / `run-once` / `audit` / `wakes` / `stories`）；其中 `runs` 是 `cron_run_log` 的只读投影（见 §6.3）
 - **智能体工具通道** ✅ 已实现——`src/shepherd/tools/cron_tool.py`（工具名 `cron`），在 `src/shepherd/core/loop.py` 的 `_build_registry()` 中登记，所有 profile 的主 agent 可见
 
 上列边界**在工具层强制**，不依赖调用方自觉（工具与后门拦截必须同时存在——只加工具不堵后门，这条通道就只是「建议性」的）：
@@ -593,7 +666,9 @@ cron run **不走** manual run 的 route / context manifest / 分支 / worktree 
 ## 十三、代码位置
 
 - `src/shepherd/cron/scheduler.py` — 周期任务调度（cron 解析、生命周期、检查间隔、租约）
+- `src/shepherd/cron/storage.py` — runtime.db 访问原语与 cron schema 自愈（`list_run_records` / `latest_run_records`，读取结果稳定含 `run_id`）
 - `src/shepherd/cron/agent_run_link.py` — cron 执行 ↔ `agent_runs` 的桥（flow.db 连接 / `BEGIN IMMEDIATE` 事务 / 稳定错误码；字段映射与状态机在 `flow/agent_run_lifecycle.py`）
+- `src/shepherd/cron/read_view.py` — cron 日志只读投影（`cron_run_log` → `agent_runs` / `agent_attempts`；只读 flow.db、不放宽 API 权限，见 §6.3）
 - `src/shepherd/cron/delegate.py` — 父子同步委派（轮询、超时）
 - `src/shepherd/cron/executor.py` — 执行体分级与归属环境加载；**不再自造执行现场**（改为调 `flow/avatar_wake.py` 的 `wake`，跑完 `deliver`）
 - `src/shepherd/cron/story_carrier.py` — Story 载体（`singleton` / `per_run` / `window` 绑定模式 + 轮次记录 + `trigger_kind`）
@@ -619,6 +694,9 @@ python3 -m pytest tests/test_cron_agent_run_lifecycle.py -q
 
 # 僵尸占位对账（跨库 run 收敛 / flow 不可用 / 断链 / 重复对账幂等）
 python3 -m pytest tests/test_cron_zombie_reconcile.py -q
+
+# cron run 读取面与端到端回归（旧行 run_id=NULL / run 权威 / flow 降级 / owner 隔离）
+python3 -m pytest tests/test_cron_run_read_surface.py -q
 
 # 全量
 python3 -m pytest tests/ -q

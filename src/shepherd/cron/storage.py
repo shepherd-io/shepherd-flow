@@ -470,7 +470,22 @@ def open_run_log(
 #   - 起止     · span:    ``started_at`` / ``completed_at``（``duration_ms``）
 #   - 结果     · outcome: ``status`` / ``error`` / ``output``
 #
+# 0.3.1 S3-a 起多一列 ``run_id``（可空）：有 run 的轮次指向 flow.db ``agent_runs``；
+# 旧轮次保持 ``NULL`` —— 读取面**原样保留**，不报错、不伪造。
+#
 # 「记录触发方式的价值」（v1.7 §二②）：排查时一眼看出**这轮是定时的，还是人手动跑的**。
+
+def _run_record_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    """轮次记录行 → dict；**稳定包含** ``run_id`` 键。
+
+    旧库 / 旧行没有 run 时保持 ``None``（不补造字符串、不省略该键），
+    让读取方的 ``row.get("run_id")`` 与 ``row["run_id"]`` 行为一致。
+    """
+    d = dict(row)
+    if "run_id" not in d:
+        d["run_id"] = None
+    return d
+
 
 def list_run_records(
     job_id: str | None = None,
@@ -485,6 +500,8 @@ def list_run_records(
         trigger_kind: 只看某种触发方式（``scheduled`` / ``manual``）；
             未知取值 → :class:`CronError`（不静默返回空集）
         limit: 上限（取最近的 N 轮）
+
+    返回行**稳定包含** ``run_id``（旧行 ``None``，原样保留）。
     """
     kind = normalize_trigger_kind(trigger_kind) if trigger_kind else None
     ensure_schema()
@@ -503,4 +520,35 @@ def list_run_records(
     params.append(int(limit))
     with _tx() as conn:
         rows = conn.execute(sql, tuple(params)).fetchall()
-    return [dict(r) for r in rows]
+    return [_run_record_row(r) for r in rows]
+
+
+def latest_run_records(job_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    """每个 job 的最新一行 ``cron_run_log``（供 ``cron list`` 展示 ``run_id``）。
+
+    ``job_ids=None`` ⇒ 全部 job；显式空列表 ⇒ 返回 ``[]``（不误读成全部）。
+    没有轮次记录的 job 不凭空造行。
+    """
+    ensure_schema()
+    with _tx() as conn:
+        if job_ids is not None:
+            ids = [str(x) for x in job_ids if str(x or "").strip()]
+            if not ids:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            rows = conn.execute(
+                f"""SELECT * FROM cron_run_log
+                    WHERE id IN (
+                        SELECT MAX(id) FROM cron_run_log
+                        WHERE job_id IN ({placeholders}) GROUP BY job_id
+                    )
+                    ORDER BY job_id""",
+                tuple(ids),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT * FROM cron_run_log
+                   WHERE id IN (SELECT MAX(id) FROM cron_run_log GROUP BY job_id)
+                   ORDER BY job_id"""
+            ).fetchall()
+    return [_run_record_row(r) for r in rows]
