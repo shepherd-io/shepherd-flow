@@ -20,8 +20,40 @@ Design: docs/architecture.md
 
 from __future__ import annotations
 
+import contextvars
 import os
 from pathlib import Path
+
+# ── 执行作用域的工作区覆盖 · Execution-scope workspace override ──────────────
+# 单次执行（如 subagent 的 worktree run）需要把路径类工具的「相对路径起点」钉在
+# 一个与进程级 ``SHEPHERD_WORKSPACE`` 不同的目录里，而**不能**改进程环境变量 ——
+# gateway 内多个后台 worker 并发跑在同一进程/线程里，env 是进程全局量，改它必串号。
+# ContextVar 随 asyncio 任务 / 线程上下文传播（``asyncio.to_thread`` 亦复制），
+# 因此同一进程里并发的多个执行作用域各看各的覆盖值，互不干扰。
+# 未设置（默认空串）⇒ 行为与改动前逐字一致。
+_RUN_WORKSPACE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "shepherd_run_workspace", default=""
+)
+
+
+def set_run_workspace_override(path: str) -> contextvars.Token:
+    """在当前执行上下文里覆盖 :func:`get_workspace_path` 的返回值。
+
+    Returns:
+        :meth:`contextvars.ContextVar.set` 返回的 token；由
+        :func:`reset_run_workspace_override` 还原（**必须**成对，否则覆盖泄漏到后续执行）。
+    """
+    return _RUN_WORKSPACE.set(str(path or "").strip())
+
+
+def reset_run_workspace_override(token: contextvars.Token) -> None:
+    """还原 :func:`set_run_workspace_override` 的设置（测试 / 作用域退出用）。"""
+    _RUN_WORKSPACE.reset(token)
+
+
+def get_run_workspace_override() -> str:
+    """当前执行上下文的覆盖工作区（未设置 ⇒ 空串）。"""
+    return str(_RUN_WORKSPACE.get() or "").strip()
 
 # 框架根目录: 本文件位于 <root>/src/shepherd/paths.py → 上三级即仓库根
 _FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -208,6 +240,8 @@ def get_workspace_path(profile_id: str | None = None) -> str:
 
     解析顺序 · Resolution order:
 
+    0. **执行作用域覆盖**（:func:`set_run_workspace_override`，如 subagent 的 worktree
+       run）非空 ⇒ 原样返回 —— 只在当前 asyncio 任务 / 线程上下文内生效，不改 env。
     1. ``SHEPHERD_WORKSPACE`` **非空** ⇒ 原样返回（部署 / 测试覆盖）。
        **空串 / 纯空白按未设置处理**（env 渲染器会写 ``KEY=`` 占位，
        ``os.environ.get(k, default)`` 会把空串当成有效值，导致锚点变成进程 CWD）。
@@ -219,6 +253,9 @@ def get_workspace_path(profile_id: str | None = None) -> str:
     🔴 **本函数不建目录**：解析 ≠ 落盘。团队模式下也就不会凭空出现
     ``workspaces/<profile>`` 这种按实例分家的持久目录。
     """
+    scoped = get_run_workspace_override()
+    if scoped:
+        return os.path.expanduser(scoped)
     raw = os.environ.get("SHEPHERD_WORKSPACE")
     if raw and raw.strip():
         return os.path.expanduser(raw)

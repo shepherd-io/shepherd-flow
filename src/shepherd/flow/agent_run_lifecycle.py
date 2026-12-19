@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -64,6 +65,8 @@ from shepherd.flow import agent_run_context as context_sel
 from shepherd.flow import agent_run_messages as run_messages
 from shepherd.flow import agent_run_routes as route_sel
 from shepherd.flow import agent_wake_inbox as wake_inbox
+
+logger = logging.getLogger(__name__)
 
 # ── 稳定错误码（与 ``flow/commands.py`` / ``api/errors.py`` 同一字面量）───────
 
@@ -120,6 +123,10 @@ CODE_SUBAGENT_PROMPT_TOO_LONG = "subagent_prompt_too_long"
 CODE_SUBAGENT_PROMPT_REQUIRED = "subagent_prompt_required"
 CODE_SUBAGENT_CONTEXT_MODE_UNSUPPORTED = "subagent_context_mode_unsupported"
 CODE_SUBAGENT_NO_RESULT = "subagent_no_result"
+#: #231-c · executor 的 worktree 开关：开启但缺项目 / 建 worktree 失败。
+#: 两条都 **fail closed**（绝不静默降级到共享工作区）；``details.reason`` 带原始归因。
+CODE_SUBAGENT_WORKTREE_PROJECT_REQUIRED = "subagent_worktree_project_required"
+CODE_WORKTREE_CREATE_FAILED = "worktree_create_failed"
 
 # ── 租约 / capability 策略常量 ─────────────────────────────────────────────
 
@@ -174,6 +181,10 @@ EVENT_RUN_PROGRESS = "run.progress"
 #: 最终回答摘要，不存完整对话 / CoT / 工具原始输出。
 EVENT_RUN_PROMPT = "run.prompt"
 EVENT_RUN_RESULT = "run.result"
+#: #231-c：worktree 隔离的 run 成功收尾后，worktree 的处置结果
+#: （payload ``{branch_id, outcome: "kept"|"reclaimed", head_commit, dirty}``）。
+#: 不自动合并 —— 分支留给父 agent / 其它任务 review / merge。
+EVENT_RUN_BRANCH_OUTCOME = "run.branch_outcome"
 
 #: S2c1 · progress 摘要边界：步骤名 / 摘要截断上限（不存 CoT，不存完整对话）。
 MAX_PROGRESS_STEP_LEN = 120
@@ -797,11 +808,13 @@ def create_run(
 
 SUBAGENT_KIND = "subagent"
 SUBAGENT_TRIGGER_KIND = "subagent"
-#: 首版可用的公共 route 名（只读 route）；``executor`` 留到后续切片再打开。
-SUBAGENT_ROUTES: tuple[str, ...] = ("reviewer", "researcher")
-#: 已知但首版**未开放**的公共 route 名 —— 明确报 ``route_unavailable``
+#: 公共 route 名：只读 route（``reviewer`` / ``researcher``）+ ``executor``（#231-c 开放）。
+SUBAGENT_ROUTE_EXECUTOR = "executor"
+SUBAGENT_ROUTES: tuple[str, ...] = ("reviewer", "researcher", SUBAGENT_ROUTE_EXECUTOR)
+#: 已知但**未开放**的公共 route 名 —— 明确报 ``route_unavailable``
 #: （``details.reason = "route_not_available"``），而不是含糊的「未知 route」。
-SUBAGENT_ROUTES_PENDING: tuple[str, ...] = ("executor",)
+#: #231-c 起 ``executor`` 已开放 ⇒ 当前为空集（保留该常量与判定路径，供后续切片继续使用）。
+SUBAGENT_ROUTES_PENDING: tuple[str, ...] = ()
 #: 最大深度（根 run = 0）：子 run（depth=1）不能再派子 run。
 SUBAGENT_MAX_DEPTH = 1
 #: 同一父 run 下 ``queued + running + waiting`` 的子 run 上限；超限**不入队**。
@@ -955,7 +968,7 @@ def create_subagent_run(
     if route in SUBAGENT_ROUTES_PENDING:
         _raise(
             CODE_ROUTE_UNAVAILABLE,
-            f"route={route} 对 subagent 尚未开放（首个版本只开放 reviewer / researcher）",
+            f"route={route} 对 subagent 尚未开放（当前开放：{' / '.join(SUBAGENT_ROUTES)}）",
             field="route",
             route=route,
             reason="route_not_available",
@@ -971,32 +984,60 @@ def create_subagent_run(
         )
     effective_project = str(project_id or "").strip() or str(parent_run.get("project_id") or "").strip() or None
     effective_profile = str(owner_profile or "").strip() or str(parent_run.get("owner_profile") or "").strip()
+    # #231-c · worktree 开关：只对 executor 生效；只读 route 忽略该参数（不创建分支）。
+    branch_id = ""
+    if worktree_isolation and route == SUBAGENT_ROUTE_EXECUTOR:
+        if not effective_project:
+            _raise(
+                CODE_SUBAGENT_WORKTREE_PROJECT_REQUIRED,
+                "worktree_isolation=true 需要项目（父 run 未绑定项目，spawn 也没传 project_id）",
+                field="project_id",
+                reason="worktree_project_required",
+                parent_run_id=parent_id,
+            )
+        branch = _create_subagent_worktree(
+            conn,
+            viewer_uid=uid,
+            parent_run_id=parent_id,
+            project_id=str(effective_project),
+            file_scope=scope,
+            now_ms=stamp,
+        )
+        branch_id = str(branch.get("branch_id") or "")
     context: dict[str, Any] = {"mode": mode}
-    outcome = create_run(
-        conn,
-        viewer_uid=uid,
-        viewer_owner_uid=str(viewer_owner_uid or "").strip(),
-        project_id=effective_project,
-        parent_run_id=parent_id,
-        owner_profile=effective_profile,
-        role=route,
-        request_id=str(request_id or "").strip(),
-        route_id=f"builtin:{route}",
-        overrides=None,
-        context=context,
-        catalog=catalog,
-        now_ms=stamp,
-        kind=SUBAGENT_KIND,
-        trigger_kind=SUBAGENT_TRIGGER_KIND,
-        created_extra={
-            # #231-a：请求事实（#231-c 的 executor / worktree 切片读这里，不另建表列）
-            "request": {
-                "worktree_isolation": bool(worktree_isolation),
-                "file_scope": list(scope),
-                "project_id": effective_project,
-            }
-        },
-    )
+    try:
+        outcome = create_run(
+            conn,
+            viewer_uid=uid,
+            viewer_owner_uid=str(viewer_owner_uid or "").strip(),
+            project_id=effective_project,
+            parent_run_id=parent_id,
+            owner_profile=effective_profile,
+            role=route,
+            request_id=str(request_id or "").strip(),
+            route_id=f"builtin:{route}",
+            overrides=None,
+            context=context,
+            branch_id=branch_id,
+            catalog=catalog,
+            now_ms=stamp,
+            kind=SUBAGENT_KIND,
+            trigger_kind=SUBAGENT_TRIGGER_KIND,
+            created_extra={
+                # #231-a：请求事实（#231-c 的 executor / worktree 切片读这里，不另建表列）
+                "request": {
+                    "worktree_isolation": bool(worktree_isolation),
+                    "file_scope": list(scope),
+                    "project_id": effective_project,
+                }
+            },
+        )
+    except BaseException:
+        # 分支已建但 run 没建成 ⇒ best-effort 清理 worktree，不留孤儿
+        # （分支行随调用方事务回滚；worktree 是磁盘上的东西，必须自己收）。
+        if branch_id:
+            _cleanup_orphan_worktree(conn, branch_id=branch_id)
+        raise
     run = outcome["run"]
     _child_append(
         conn,
@@ -1007,6 +1048,72 @@ def create_subagent_run(
         now_ms=stamp,
     )
     return {"run": run, "created": True}
+
+
+def _create_subagent_worktree(
+    conn: sqlite3.Connection,
+    *,
+    viewer_uid: str,
+    parent_run_id: str,
+    project_id: str,
+    file_scope: Sequence[str] | None,
+    now_ms: int,
+) -> dict[str, Any]:
+    """为 ``worktree_isolation=true`` 的子 run 建独立分支 + worktree。
+
+    复用 :func:`shepherd.flow.agent_branch_lifecycle.create_branch`（快照 / file_scope
+    归一化 / worktree 创建 / env 指纹 / ``branch.created`` 事件全部同一实现）。
+    **fail closed**：任何 :class:`BranchError`（不是 Git 仓库 / Git 不支持 worktree /
+    管理型项目 / file_scope 非法 / 快照失败 …）一律折成稳定错误码
+    :data:`CODE_WORKTREE_CREATE_FAILED`（``details.reason`` 带原始归因码），
+    **绝不**静默降级到共享工作区。
+    """
+    from . import agent_branch_lifecycle as branch_lifecycle
+
+    try:
+        return branch_lifecycle.create_branch(
+            conn,
+            viewer_uid=viewer_uid,
+            project_id=project_id,
+            file_scope=list(file_scope or []) or None,
+            created_by_run_id=parent_run_id,
+            now_ms=int(now_ms),
+        )
+    except branch_lifecycle.BranchError as exc:
+        _raise(
+            CODE_WORKTREE_CREATE_FAILED,
+            f"worktree 创建失败（{exc.code}）：{exc.message}",
+            reason=str(exc.code or ""),
+            cause_code=str(exc.code or ""),
+            project_id=project_id,
+        )
+
+
+def _cleanup_orphan_worktree(conn: sqlite3.Connection, *, branch_id: str) -> None:
+    """best-effort 清理「分支已建、run 没建成」留下的 worktree（失败只记日志）。
+
+    DB 里的分支行由调用方事务回滚带走；这里是磁盘侧的收尾：``worktree remove`` +
+    删 git 分支 + ``worktree prune``（复用 :func:`agent_branch_workspace.remove_worktree`）。
+    """
+    bid = str(branch_id or "").strip()
+    if not bid:
+        return
+    try:
+        branch = store.get_branch(conn, bid)
+        if not branch:
+            return
+        workspace_ref = str(branch.get("workspace_ref") or "").strip()
+        project_id = str(branch.get("project_id") or "").strip()
+        if not workspace_ref or not project_id:
+            return
+        repo_root = workspace.git_repo_root(
+            workspace.resolve_project_repo(conn, project_id)
+        )
+        workspace.remove_worktree(repo_root, workspace_ref, branch_id=bid)
+    except Exception:  # noqa: BLE001 - best-effort：清理失败不得掩盖原始错误
+        logger.warning(
+            "subagent worktree cleanup failed for branch=%s", bid, exc_info=True
+        )
 
 
 def record_run_prompt(
@@ -1078,6 +1185,44 @@ def record_run_result(
 def read_run_result(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
     """最新的 ``run.result`` 事件 payload（无 ⇒ ``None``）。"""
     return _latest_run_event(conn, run_id, EVENT_RUN_RESULT)
+
+
+def record_run_branch_outcome(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    branch_id: str,
+    outcome: str,
+    head_commit: str = "",
+    dirty: bool = False,
+    actor_uid: str = "",
+    now_ms: int,
+) -> dict[str, Any]:
+    """追加 ``run.branch_outcome`` 事件（#231-c · worktree run 成功后的分支处置）。
+
+    ``outcome``：``kept``（有改动，分支留给父 agent / 其它任务 review + merge）/
+    ``reclaimed``（无新 commit 且工作树干净 ⇒ worktree 已回收、分支置 discarded）。
+    不自动合并 —— 本事件只是把处置结果记成可审计的事实。
+    """
+    return store.append_event(
+        conn,
+        str(run_id),
+        EVENT_RUN_BRANCH_OUTCOME,
+        actor_uid=str(actor_uid or ""),
+        payload={
+            "branch_id": str(branch_id or ""),
+            "outcome": str(outcome or ""),
+            "head_commit": str(head_commit or ""),
+            "dirty": bool(dirty),
+        },
+        now_ms=int(now_ms),
+        commit=False,
+    )
+
+
+def read_run_branch_outcome(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    """最新的 ``run.branch_outcome`` 事件 payload（无 ⇒ ``None``）。"""
+    return _latest_run_event(conn, run_id, EVENT_RUN_BRANCH_OUTCOME)
 
 
 def _latest_run_event(

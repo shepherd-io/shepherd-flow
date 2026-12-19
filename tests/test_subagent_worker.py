@@ -5,8 +5,9 @@
 1. **只碰自己的 subagent run**：claim 候选必须是 ``kind=subagent`` +
    ``owner_profile == 本 worker 的 profile``；``manual`` / ``cron`` / 别的 profile
    一律不动。
-2. **``executor`` 未开放**：不出现在候选里，直接 ``claim(run_id)`` 也返回 ``None``，
-   run 留在队列里等 #231-c。
+2. **``executor`` 已开放（#231-c）**：候选里出现、可 claim、可执行；默认
+   ``worktree_isolation=false`` ⇒ 不建分支，在共享工作区执行（见
+   ``tests/test_subagent_worktree.py``）。
 3. **显式白名单 · 默认拒绝**：route+冻结权限交集之外的工具**根本不注册**
    （``get_schemas()`` 里没有）；``subagent`` 工具不在任何 route 白名单（depth 有
    服务端校验兜底）。
@@ -272,20 +273,27 @@ def test_claim_job_facts_come_from_run_and_route_snapshot(flow: str) -> None:
     assert job.llm_model
 
 
-# ── 2. executor 未开放：不 claim，也不执行 ────────────────────────────────
+# ── 2. executor 已开放：可 claim、可执行（#231-c）────────────────────────
 
 
-def test_executor_route_not_claimed_and_not_claimable(flow: str) -> None:
+def test_executor_route_is_claimable_and_executes(flow: str) -> None:
     parent = _parent_run(flow)
-    exec_run = _executor_run(flow, parent)
-    runner, seen = _fake_runner()
+    exec_run = _spawn_tool(flow, parent, route="executor", prompt="edit src/a.py")
+    runner, seen = _fake_runner("edited src/a.py")
     worker = SubagentWorker(PROFILE, worker_id="w-test", runner=runner)
 
-    assert worker.candidate_run_ids() == []
-    assert worker.claim(exec_run) is None
-    assert _run(worker.run_once()) == []
-    assert seen == []
-    assert _get_run(flow, exec_run)["status"] == "queued"
+    assert worker.candidate_run_ids() == [exec_run]
+    job = worker.claim(exec_run)
+    assert job is not None
+    assert job.route == "executor"
+    assert job.permissions == ("exec", "read", "write")
+    # worktree_isolation 默认 false ⇒ 没绑 branch，在共享工作区执行
+    assert job.branch_id == ""
+    out = _run(worker.execute(job))
+    assert out["outcome"] == "succeeded"
+    assert "branch_id" not in out
+    assert [j.run_id for j in seen] == [exec_run]
+    assert _get_run(flow, exec_run)["status"] == "succeeded"
 
 
 # ── 3. 显式白名单 · 默认拒绝 ──────────────────────────────────────────────
@@ -317,14 +325,28 @@ def test_route_registries_are_explicit_whitelists(flow: str) -> None:
 
 
 def test_registry_denies_by_default_without_permissions(flow: str) -> None:
-    for route in ("reviewer", "researcher"):
+    for route in ("reviewer", "researcher", "executor"):
         assert allowed_tools(route) == ()
         assert allowed_tools(route, ()) == ()
         assert build_route_registry(route, ()).get_schemas() == []
-    # 未知 / 未开放 route：即使权限齐全也没有工具
-    assert allowed_tools("executor", ("read", "write", "exec")) == ()
+    # 未知 route：即使权限齐全也没有工具
     assert allowed_tools("", ("read",)) == ()
-    assert build_route_registry("executor", ("read", "write", "exec")).get_schemas() == []
+    assert allowed_tools("nope", ("read", "write", "exec")) == ()
+    # executor 的权限是 read + write + exec：只有齐全才拿到全部白名单工具
+    assert allowed_tools("executor", ("read",)) == (
+        "read_file",
+        "search_files",
+        "web_search",
+    )
+    assert allowed_tools("executor", ("read", "write", "exec")) == (
+        "read_file",
+        "search_files",
+        "web_search",
+        "write_file",
+        "patch_tool",
+        "terminal",
+        "process",
+    )
 
 
 def test_hard_call_to_unregistered_tool_fails_and_is_recorded(flow: str) -> None:
