@@ -276,9 +276,10 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
 
 ### 2.6 升级到 0.3.1
 
-0.3.1 的 schema 增量：**flow.db 迁移 050** + **runtime.db 迁移 035**（均为增量、可重放）：
+0.3.1 的 schema 增量：**flow.db 迁移 050** + **runtime.db 迁移 034–035**（均为增量、可重放）：
 
 - **050**（flow.db）：只加索引 `idx_ar_source_job`（`agent_runs(source_job_id, created_at_ms)`），供 cron 执行按任务反查 run；不改 `agent_runs` 的列。同一句索引也写在 `flow/db.py::ensure_schema()` 的运行时自愈路径里（**改一处要改两处**）。
+- **034**（runtime.db）：新增 `turn_journal`（在途回合台账）：回合进行中增量落盘用户消息 / 工具轨迹摘要 / 部分输出，SIGTERM 关停时把本进程在途行标成 `interrupted`，重启后残留 `in_flight` 对账为 `interrupted` 并在下一回合注入「上一轮被中断」摘要。同一份 DDL 也在 `SessionManager.ensure_schema()` 的运行时自愈路径里。
 - **035**（runtime.db）：`cron_run_log.run_id`（可空，旧行保持 `NULL`，不回填）+ 部分唯一索引 `idx_crl_run`（`WHERE run_id IS NOT NULL` —— 同一个 run 不允许两条日志，多个 `NULL` 互不冲突）；同一份 DDL 也在 `cron/storage.py::ensure_schema()` 的运行时自愈路径里。
 - 0.3.1 的 product schema latest = **050**（`src/shepherd/migrations/` 的最大迁移号；升级支持基线仍是 **043**）。
 
@@ -318,6 +319,7 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 6. **重启服务。** 重启 API、MCP server 与网关进程。旧 cron 轮次 `run_id` 为 `NULL` 仍可读（`run_state=none`），不需要回填。
+7. **学习复盘配置（可选开关）。** `deployment.learning_review`（`enabled` / `inject_insights` / `inject_top_n` / `new_session_threshold`）与 `team.{enabled, controller_profile, interval_hours, min_evidence}` 的缺省值都是保守的（团队复盘关闭；个人复盘只读写本 profile）。要启用团队复盘，在 controller profile 的配置里显式设 `team.enabled: true` + `team.controller_profile: <profile>`；升级本身不需要改配置。
 
 ---
 
@@ -593,7 +595,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"0.3.0"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.3.1"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo
