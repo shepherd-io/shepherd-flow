@@ -92,6 +92,29 @@ await adapter.stop()                                          # 停机只表达�
 3. **连接不由自己驱动的平台**（如飞书：长连接归网关持有的 SDK 客户端；CLI：无长连接）
    **零改动** —— 默认实现即正确行为，这正是「可选钩子」与「必备方法」的分界。
 
+### 4.3 入站附件：资源引用与入站下载（可选）
+
+平台消息里的非文本内容（图片 / 文件 / 语音…）**不得只有一个占位符**：
+
+1. **文本层保留可操作引用**：`InboundMessage.content` 里至少要能看见资源标识
+   （飞书：`[图片 image_key=<key>]`、`[文件: 名字 (file_key=<key>)]`）。
+   引用必须是**纯文本**形态 —— 网关的前缀注入可能把富文本重写成 `text` 再进
+   `extract_message`，只有文本形态能穿过重写并被回读。
+2. **入站下载（平台支持时）**：`extract_message` 可把资源下载到工作区临时区
+   （飞书：`<workspace>/scratch/inbound-attachments/feishu/<message_id>/`），
+   并把本地路径与资源标识一起附在 `content` 末尾交给 agent。
+3. **失败不丢消息**：下载失败 / 超时 / 超大小上限 / 鉴权失败一律只写明确原因，
+   原文与引用保留、`InboundMessage` 照常返回；**不得**抛异常挡住入站。
+4. **必须写明限制**：大小上限、超时、单条消息的数量上限是适配器常量（飞书见
+   `gateway/feishu_adapter.py` 的 `INBOUND_IMAGE_*`）；凭据（token / secret）
+   **绝不**进 `content`、日志或返回值。
+5. **落盘位置不得占用智能体 owner 的 scratch**（`scratch/agent-*` 会卡完成闸门）；
+   用网关管理的临时区目录（飞书：`scratch/inbound-attachments/…`）。
+
+参考实现：`src/shepherd/gateway/feishu_adapter.py`（`_inbound_image_manifest` /
+`_download_inbound_image` / `_extract_post_text`），设计见
+[网关与消息管线](../design/gateway.md) §3.6。
+
 ## 五、接入新平台的清单
 
 1. 实现 `PlatformAdapter` 的六个必备方法
