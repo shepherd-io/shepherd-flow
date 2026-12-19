@@ -656,31 +656,25 @@ def _emit_knock(approval: PhaseApproval) -> None:
         logger.debug("knock skipped: no resume agent for %s", approval.approval_id)
         return
     try:
-        from ..memory.shared import DuplicateError, SharedMemoryManager
+        from ..memory.knock import EVENT_APPROVAL_DECIDED, write_knock
+        from ..memory.shared import DuplicateError
 
-        mgr = SharedMemoryManager(_memory_db_path())
         try:
-            mgr.write(
-                scope=f"agent:{target}",
-                predicate=PREDICATE_KNOCK,
-                object=json.dumps(
-                    {
-                        "type": "knock",
-                        "from_agent": approval.requested_by or "framework",
-                        "event": "approval_decided",
-                        "approval_id": approval.approval_id,
-                        "story_id": approval.story_id,
-                        "phase": approval.phase,
-                        "status": approval.status,
-                        "reason": _t(
-                            "approval.b_knock_reason",
-                            story_id=approval.story_id,
-                            phase=approval.phase or "-",
-                        ),
-                    },
-                    ensure_ascii=False,
+            write_knock(
+                target=target,
+                event=EVENT_APPROVAL_DECIDED,
+                summary=_t(
+                    "approval.b_knock_reason",
+                    story_id=approval.story_id,
+                    phase=approval.phase or "-",
                 ),
                 source_agent=approval.requested_by or "framework",
+                extra={
+                    "approval_id": approval.approval_id,
+                    "story_id": approval.story_id,
+                    "phase": approval.phase,
+                    "status": approval.status,
+                },
             )
         except DuplicateError:
             pass

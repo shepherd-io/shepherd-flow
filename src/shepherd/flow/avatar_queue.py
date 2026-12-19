@@ -60,14 +60,12 @@ Design: docs/design/session-and-memory.md
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Mapping
 
-from ..perception.signals import SIGNAL_KNOCK
 from . import avatar as _avatar
 from . import db as _flow_db
 
@@ -226,13 +224,6 @@ class EndOutcome:
 def _now() -> str:
     """本地时间字符串（与 SQLite ``datetime('now','localtime')`` 同口径）."""
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _memory_db_path() -> str:
-    """共享/记忆库路径（延迟 import，测试可 monkeypatch paths/env）."""
-    from ..paths import get_memory_db_path
-
-    return get_memory_db_path()
 
 
 def _connect() -> sqlite3.Connection:
@@ -763,9 +754,10 @@ def end_incarnation(
 def _emit_knock(entry: QueuedAvatar, *, incarnation: Any = None) -> bool:
     """写 ``knock`` 信号（激活 · 加速）· Write a knock signal.
 
-    复用现成原语：``SIGNAL_KNOCK``（``perception/signals.py``），
-    ``scope='agent:<agent>', predicate='knock'`` —— 与 ``tools/story_phase.py``
-    和 ``flow/phase_approval.py`` 同一个 ``knock``。
+    复用现成 knock 原语，落**统一 knock store**（``memory/knock.py``）:
+    ``scope='agent:<agent>', predicate='knock'``，``object`` = 规范信封纯 JSON
+    （``event='avatar_promoted'``）—— 与 ``tools/issue_flow.py`` 的 ``phase_ready``、
+    ``flow/phase_approval.py`` 的 ``approval_decided`` 同一个 store、同一种形状。
 
     ⚠️ **knock 是加速，不是通路** —— 通路是 ``flow.db.avatar_queue`` 持久对象。
     这里失败**只记日志并返回 False**，绝不阻断提升。
@@ -779,35 +771,28 @@ def _emit_knock(entry: QueuedAvatar, *, incarnation: Any = None) -> bool:
         getattr(incarnation, "number", 0) or entry.incarnation_number or entry.number or 0
     )
     summary = _t(_KEY_KNOCK_REASON, agent=target, number=number)
-    body = json.dumps(
-        {
-            "type": SIGNAL_KNOCK,
-            "from_agent": PROMOTED_BY_FRAMEWORK,
-            "event": "avatar_promoted",
-            "queue_id": entry.id,
-            "agent": target,
-            "kind": entry.kind,
-            "number": number,
-            "story_id": entry.story_id,
-            "session_id": entry.session_id,
-            "scope": entry.scope,
-            "flute_conv_id": entry.flute_conv_id,
-            "queued_reason": entry.deferred_reason,
-            "attempts": entry.attempts,
-            "reason": summary,
-        },
-        ensure_ascii=False,
-    )
     try:
-        from ..memory.shared import DuplicateError, SharedMemoryManager
+        from ..memory.knock import EVENT_AVATAR_PROMOTED, write_knock
+        from ..memory.shared import DuplicateError
 
-        mgr = SharedMemoryManager(_memory_db_path())
         try:
-            mgr.write(
-                scope=f"agent:{target}",
-                predicate=SIGNAL_KNOCK,
-                object=f"{summary} | {body}",
+            write_knock(
+                target=target,
+                event=EVENT_AVATAR_PROMOTED,
+                summary=summary,
                 source_agent=PROMOTED_BY_FRAMEWORK,
+                extra={
+                    "queue_id": entry.id,
+                    "agent": target,
+                    "kind": entry.kind,
+                    "number": number,
+                    "story_id": entry.story_id,
+                    "session_id": entry.session_id,
+                    "scope": entry.scope,
+                    "flute_conv_id": entry.flute_conv_id,
+                    "queued_reason": entry.deferred_reason,
+                    "attempts": entry.attempts,
+                },
             )
         except DuplicateError:
             return False  # 同一条信号已写过 → 幂等跳过

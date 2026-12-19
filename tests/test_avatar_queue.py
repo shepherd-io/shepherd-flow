@@ -87,8 +87,13 @@ def _knocks(env, agent: str = HOST):
 
 
 def _payload_of(memory) -> dict:
-    """``summary | {json}`` → 载荷 dict."""
-    return json.loads(memory.object.split(" | ", 1)[1])
+    """``object`` → 载荷 dict（**纯 JSON 信封**）.
+
+    ⚠️ 契约变更（#243）：此前是两段式 ``"<summary> | <json>"``，现在统一 knock store
+    的 ``object`` 一律纯 JSON 信封（``summary`` 已是信封的一个键，不再重复写在
+    JSON 之前）。见 ``src/shepherd/memory/knock.py`` 模块头。
+    """
+    return json.loads(memory.object)
 
 
 def _source_strings(path: Path) -> set[str]:
