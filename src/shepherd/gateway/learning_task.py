@@ -612,6 +612,8 @@ async def run_learning_loop(
                         ),
                     },
                 )
+                # 同一 review 执行体内的 team 步骤（独立每日闸门；旁路：失败不影响个人复盘）。
+                await _maybe_run_team_review(profile_id)
                 continue  # 触发判据不满足：不跑、不发
 
             # ── Step 1: Curator Reflection ────────────
@@ -900,6 +902,10 @@ async def run_learning_loop(
                            **bl_extra, **promo_extra},
                 )
 
+            # 同一 review 执行体内的 team 步骤（personal 之后执行；独立每日闸门；
+            # 旁路纪律：整段失败只记录，绝不影响个人复盘主链路）。
+            await _maybe_run_team_review(profile_id)
+
         except asyncio.CancelledError:
             logger.info("Learning loop cancelled")
             break
@@ -907,6 +913,74 @@ async def run_learning_loop(
             logger.error("Learning loop error: %s", exc)
             # Wait a bit before retrying on unexpected errors
             await asyncio.sleep(60)
+
+
+# ═══════════════════════════════════════════════════════════════
+# review scope（同一执行体 · personal / team）· Review scope dispatch
+# ═══════════════════════════════════════════════════════════════
+
+
+def review_scopes_for(profile_id: str) -> list[str]:
+    """本 profile 本轮 review 作用域 · Review scopes for this profile.
+
+    缺省 ``["personal"]``（既有 personal-only 路径逐字不变）；只有显式配置的
+    controller profile 且 ``deployment.learning_review.team.enabled`` 为真时
+    才追加 ``"team"``。配置读不到 ⇒ 只跑 personal（fail closed）。
+    """
+    try:
+        from shepherd.learning.team_review import available_review_scopes
+
+        return available_review_scopes(profile_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("review scopes: fallback to personal only: %s", exc)
+        return ["personal"]
+
+
+async def _maybe_run_team_review(profile_id: str) -> Optional[dict]:
+    """同执行体内的 team 步骤（旁路）：非 controller / 关闭 / 同日已跑 ⇒ 不动作."""
+    if "team" not in review_scopes_for(profile_id):
+        return None
+    try:
+        from shepherd.learning.team_review import run_team_review
+
+        outcome = await run_team_review(profile_id)
+        if outcome.get("status") == "ok":
+            print(
+                f"📋 [team-review] 团队复盘完成 · scope=team profile={profile_id} "
+                f"substantive={outcome.get('substantive')} "
+                f"delivered={outcome.get('delivered')} "
+                f"findings={outcome.get('findings_summary')}",
+                flush=True,
+            )
+        return outcome
+    except Exception as exc:  # noqa: BLE001 — team 步骤独立失败不影响个人复盘
+        logger.warning("Team review step failed (personal review unaffected): %s", exc)
+        return None
+
+
+async def run_review_scope(
+    scope: str,
+    profile_id: str,
+    *,
+    now: Optional[datetime] = None,
+) -> dict:
+    """统一 review scope 入口（同一执行体）.
+
+    - ``scope=personal`` ⇒ 个人复盘由既有 tick 主链路承担（本入口不另造第二条
+      路径，返回 ``status=personal-path`` 说明交由既有循环）；
+    - ``scope=team`` ⇒ 团队复盘（仅 controller / 按天 / 只读团队共享资产）。
+    """
+    from shepherd.learning.team_review import normalize_review_scope, run_team_review
+
+    normalized = normalize_review_scope(scope)
+    if normalized == "personal":
+        return {
+            "scope": "personal",
+            "status": "personal-path",
+            "ran": False,
+            "reason": "personal review runs via the existing review tick (unchanged)",
+        }
+    return await run_team_review(profile_id, now=now)
 
 
 # ── 会话计数口径 · Session counting rule ────────────────────────────────
