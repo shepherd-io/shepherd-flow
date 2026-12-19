@@ -11,7 +11,7 @@
 - **复盘** `postmortem/`：事故根因、修复与防复发
 - **维护** `maintenance/`：仓库级策略（提交历史规则等）
 - **Runbook** `runbooks/`：需要按步骤执行的运维动作（切换 / 回滚 / 观察期判据）
-- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.3.0.md](releases/v0.3.0.md)）
+- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.3.0.md](releases/v0.3.0.md)；[releases/v0.3.1.md](releases/v0.3.1.md) 草稿）
 - **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）
 
 ## 推荐阅读顺序
@@ -104,7 +104,7 @@
 | [design/message-reliability.md](design/message-reliability.md) | `src/shepherd/gateway/run_feishu.py`、`core.py`、`router.py`、`turn_journal.py`、`src/shepherd/migrations-runtime/034_turn_journal.sql` |
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
-| [design/migration-baseline.md](design/migration-baseline.md) | `src/shepherd/schema_baseline.py`、`scripts/dump-flow-schema-snapshot.py`、`tests/fixtures/flow_schema/` |
+| [design/migration-baseline.md](design/migration-baseline.md) | `src/shepherd/schema_baseline.py`、`scripts/dump-flow-schema-snapshot.py`、`scripts/flow-db-migration-audit-001.py`、`scripts/flow-db-upgrade-reverify.py`、`tests/fixtures/flow_schema/`、`tests/test_migration_upgrade_window.py` |
 | [design/notify-bridge.md](design/notify-bridge.md) | `src/shepherd/notify/` |
 | [design/db-issue-refactor.md](design/db-issue-refactor.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/projects.py` |
 | [design/glossary.md](design/glossary.md) | `src/shepherd/flow/issues.py`、`docs/contracts/api-v1.yaml` |

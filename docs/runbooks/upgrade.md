@@ -30,7 +30,10 @@
 - **只做 `--ff-only`**：本地有分叉提交 ⇒ 拒绝，给一条 `git pull --rebase` 让人自己决定
 - **只重启已在跑的服务**：`try-restart`，不会替你 enable 新单元
 - **会打断正在跑的回合**：`upgrade.sh` 重启所有在跑的 `shepherd-*.service`
-- **数据库迁移不在升级流程里**：有 schema 变更的版本单独带迁移说明，见对应 runbook
+- **数据库迁移不在升级流程里**：有 schema 变更的版本单独带迁移说明。0.3.1（flow.db 迁移 050 /
+  runtime.db 迁移 035）见 [api-deploy.md §2.6](../api-deploy.md)——支持从 0.2.0（schema 043）起升级：
+  备份 → 只读副本演练 → 写侧迁移 → 验证；低于基线（`schema_unsupported`）的库先升级到 0.2.0
+  再升当前版本。历史迁移链 001 → latest 的审计只在夜间/手动 workflow，不在日常 PR 门禁里
 - **升级顺序：牧笛 → 内核 → 适配器**。牧笛协议向后兼容（`protocol_min` 3.0.0），
   先升服务端旧适配器不会掉线；反过来可能短暂不兼容
 

@@ -1,0 +1,55 @@
+name: Migration Audit (001 → latest)
+
+# 001 → latest 全量迁移链审计 —— 夜间 / 手动路径，**不是**日常 PR 门禁。
+#
+# 日常 PR 的迁移门禁是 tests.yml 里的 `migration-window` job：只跑受支持的
+# 升级窗口 `043 → latest` 与 `049 → latest`（tests/test_migration_upgrade_window.py）。
+# `< 043` 的 flow.db 会被启动闸门以 `schema_unsupported` 拒绝；从 001 起把全部
+# 迁移文件串起来跑一遍是历史链路审计（慢且不属于受支持升级路径），放在这里：
+#   - schedule：每天夜间跑一次
+#   - workflow_dispatch：随时手动触发
+#
+# 口径见 docs/design/migration-baseline.md §四（CI 分层）。
+
+on:
+  schedule:
+    - cron: "17 19 * * *"   # 03:17 CST nightly
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migration-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  migration-audit-001:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          # 真实 tag 复验需要 v0.2.0 / v0.3.0 的 tag 提交与源码。
+          fetch-depth: 0
+
+      - name: Set up Python 3.14.7
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.7"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Audit 001 → latest migration chain
+        run: python scripts/flow-db-migration-audit-001.py
+
+      - name: Reverify real tags (v0.2.0 / v0.3.0 → latest)
+        run: python scripts/flow-db-upgrade-reverify.py --tag v0.2.0 --tag v0.3.0
+
+      - name: Upgrade window 043 / 049 → latest
+        run: python -m pytest tests/test_migration_upgrade_window.py -q
