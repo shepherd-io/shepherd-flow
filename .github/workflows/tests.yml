@@ -15,6 +15,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # PR 门禁 · 迁移支持窗口（043 / 049 → latest）
+  # 显式、可见的独立 check：不被 shard 分配影响，也不在注释里藏着。
+  # 升级起点是冻结快照 tests/fixtures/flow_schema/v0.2.0_043.sql /
+  # v0.3.0_049.sql；001 → latest 全量迁移链只在夜间/手动审计里跑
+  # （.github/workflows/migration-audit.yml），不作为日常 PR 门禁。
+  migration-window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14.7
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.7"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Migration window 043 / 049 → latest
+        run: |
+          python -m pytest tests/test_migration_upgrade_window.py -q
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -274,6 +274,51 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    `python3 scripts/gen-config-table.py --check`、
    `python3 -m shepherd.api --check`（期望 `version: 0.3.0`）与 `shepherd doctor`。
 
+### 2.6 升级到 0.3.1
+
+0.3.1 的 schema 增量：**flow.db 迁移 050** + **runtime.db 迁移 035**（均为增量、可重放）：
+
+- **050**（flow.db）：只加索引 `idx_ar_source_job`（`agent_runs(source_job_id, created_at_ms)`），供 cron 执行按任务反查 run；不改 `agent_runs` 的列。同一句索引也写在 `flow/db.py::ensure_schema()` 的运行时自愈路径里（**改一处要改两处**）。
+- **035**（runtime.db）：`cron_run_log.run_id`（可空，旧行保持 `NULL`，不回填）+ 部分唯一索引 `idx_crl_run`（`WHERE run_id IS NOT NULL` —— 同一个 run 不允许两条日志，多个 `NULL` 互不冲突）；同一份 DDL 也在 `cron/storage.py::ensure_schema()` 的运行时自愈路径里。
+- 0.3.1 的 product schema latest = **050**（`src/shepherd/migrations/` 的最大迁移号；升级支持基线仍是 **043**）。
+
+1. **升级支持窗口。** 0.3.x 线支持从 **0.2.0（schema 043）** 起升级；0.2.0–0.2.3 共用 043，0.3.0 = 049，0.3.1 = 050。043 / 049 两个冻结快照 → latest 的升级路径在 PR 门禁 `migration-window` 里验证（`tests/test_migration_upgrade_window.py`：与全新 latest 结构一致、存量行不丢、第二次 `ensure_schema()` 幂等）。`< 043` 的库（0.2.0 之前）不在支持窗口内：先升级到 0.2.0 再升级当前版本。
+2. **备份。** 先在停写或写低峰时备份 `flow.db`（以及 `runtime.db`）：
+   ```bash
+   # 运行中用 sqlite3 .backup（一致性快照）；停写后直接拷贝亦可
+   sqlite3 /var/lib/shepherd/data/flow.db ".backup '/var/lib/shepherd/backup/flow.db.bak'"
+   sqlite3 /var/lib/shepherd/data/runtime.db ".backup '/var/lib/shepherd/backup/runtime.db.bak'"
+   ```
+   可在生产库的**只读副本**上先演练一遍迁移（脚本只写副本；源库以 `mode=ro` 打开，前后用 size / mtime / sha256 自证未写）：
+   ```bash
+   python3 scripts/flow-db-migration-rehearsal.py \
+     --src /var/lib/shepherd/data/flow.db --dst /tmp/flow-rehearsal.db
+   ```
+   没有回滚迁移；备份是唯一的回滚路径。演练副本已含迁移结果，**不要**拿它回灌生产库。
+3. **跑迁移（写侧）。** flow.db：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   runtime.db（`migrations-runtime/` 目录；或让网关启动时的运行时自愈补上 `run_id` 列 + 部分索引）：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/runtime.db", migrations_dir="/opt/shepherd-flow/src/shepherd/migrations-runtime").run_all()'
+   ```
+   050 是 index-only、035 是可空列 + 部分索引：都可重放、重跑 applied `[]`。运行时 `ensure_schema()` 带同一份 DDL，可写进程启动时也会自愈旧库。
+4. **`schema_unsupported` 错误处理。** flow.db 低于升级支持基线（< 0.2.0 / 043）或结构无法判定（`unknown`：核心表缺失 / 残缺 / 损坏）时，启动与迁移闸门在**任何 DDL 之前**拒绝，不会留下半截结构：
+   - 写侧进程 / 迁移调用抛 `SchemaUnsupportedError`（错误码 `schema_unsupported`）；只读侧 `/ready` 返回 503、`ready=false`、`error_code=schema_unsupported`，`python -m shepherd.api` 在监听前自检并以非 0 退出，不静默起服务。
+   - `details` 只含可操作事实：`baseline_version=43`、`detected`（`unsupported` / `unknown`）、`reason`（`baseline_markers_missing` / `schema_version_undetectable`）、`upgrade_hint`、可选 `missing_markers`；不含库路径、凭据或内部栈。
+   - 处理：**不要对同一个库反复重试**。`unsupported` ⇒ 按 `upgrade_hint` 先用 0.2.0 升级该库，再升当前版本；`unknown` ⇒ 先人工确认并修复库结构（对照备份、`shepherd doctor`）。没有生产环境变量绕过开关（`ensure_schema(check_baseline=False)` 仅测试/内部使用）。
+5. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.3.1；/ready 的 schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+6. **重启服务。** 重启 API、MCP server 与网关进程。旧 cron 轮次 `run_id` 为 `NULL` 仍可读（`run_state=none`），不需要回填。
+
 ---
 
 ## 3. 用户、组与权限（照抄）

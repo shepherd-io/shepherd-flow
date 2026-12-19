@@ -6,7 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **0.3.1 draft — Cron execution linked to `agent_runs`.** Migrations 050 / runtime 035 add `agent_runs.source_job_id` index `idx_ar_source_job` and the nullable `cron_run_log.run_id` link with partial unique index `idx_crl_run`; scheduled / manual cron executions create, claim, heartbeat and finish `agent_runs` rows (`kind='cron'`, `owner_uid='cron:<job_id>'`) while keeping `cron_lease` and the `running_since` placeholder; expired placeholders are reconciled across `runtime.db` and `flow.db` without automatic replay; cron read surfaces (CLI, agent tool, `cron/read_view.py`) expose `run_id` and the run / attempt status while legacy `NULL` rows read as `run_state=none`. Draft notes: [docs/releases/v0.3.1.md](docs/releases/v0.3.1.md).
+- **0.3.1 draft — Migration support baseline, fail-closed gate and CI window.** `schema_baseline.detect_flow_schema()` classifies flow.db as `fresh` / `supported` / `unsupported` / `unknown` (read-only; baseline 043 from 0.2.0, latest 050) with frozen v0.2.0 / v0.3.0 snapshots; `ensure_schema()` and the approval-engine DDL entry refuse `unsupported` / `unknown` with `schema_unsupported` before any DDL (API `/ready` and `--check` report not ready; no production bypass); the PR gate job `migration-window` runs `tests/test_migration_upgrade_window.py` (`043 / 049 → latest`, structure parity, rows preserved, idempotent, below-baseline rejected), while `001 → latest` moved to the nightly/manual `migration-audit` workflow (`scripts/flow-db-migration-audit-001.py` + `scripts/flow-db-upgrade-reverify.py` for real tags). Deployment steps: [docs/api-deploy.md](docs/api-deploy.md) §2.6.
 
 ## [0.3.0] - 2026-12-18
 
