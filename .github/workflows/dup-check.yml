@@ -26,7 +26,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: changes-jscpd
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect docs-only PR
+        id: detect
+        uses: ./.github/actions/detect-docs-only
+
   jscpd:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

@@ -8,8 +8,10 @@ name: Docs Check
 #   bash scripts/check-docs.sh            # 一致性检查，exit 0 = 通过
 #   bash scripts/check-docs.sh --selftest # 检查器自身的回归自测
 #
-# 与其它 workflow 的分工：lint/tests 对 docs 改动 paths-ignore（跳过），
-# 本 workflow 恰恰相反 —— 文档改动必须过，代码改动同样要过（改了代码没更新映射会红）。
+# 与其它 workflow 的分工：PR 仅改动 Markdown 文档时，lint/tests/locales/jscpd
+# 通过 job/step 级 if 跳过昂贵步骤（workflow 仍然触发，否则 required checks 会停在
+# Pending）；docs-check 始终运行，records 与 common-ancestor 也始终运行。
+# `docs/contracts/*.yaml|*.sql` 等非 Markdown 文件不算 docs-only。
 
 on:
   pull_request:
