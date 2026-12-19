@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # 真实 tag 复验需要 v0.2.0 / v0.3.0 的 tag 提交与源码。
           fetch-depth: 0
