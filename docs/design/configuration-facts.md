@@ -49,8 +49,8 @@
 | `deployment.learning_review.team.interval_hours` | int | 24 | src/shepherd/learning/team_review.py:158 | live | agent | 团队复盘最小间隔小时数（缺省 24，按天最多一次）；team_review.should_run 读 |
 | `deployment.learning_review.team.min_evidence` | int | 2 | src/shepherd/learning/skill_promotion.py:589, src/shepherd/learning/team_review.py:164 | live | agent | 升 L2 证据门槛（缺省 2：独立 profile 数或独立验收证据数）；skill_promotion 读 |
 | `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5659, src/shepherd/identity.py:524 | startup | human | 启动期读（平台装配） |
-| `deployment.subagent_worker.enabled` | bool | true | src/shepherd/gateway/subagent_worker.py:962 | startup | human | gateway 内 subagent worker 开关（缺省开）；gateway/subagent_worker.py::start_subagent_worker 启动期读（后台循环随网关进程生灭） |
-| `deployment.subagent_worker.max_concurrent` | int | 3 | src/shepherd/gateway/subagent_worker.py:963 | startup | human | subagent worker 并发上限（缺省 3，与同一父 run 最多 3 个活跃子 run 对齐）；start_subagent_worker 启动期读 |
+| `deployment.subagent_worker.enabled` | bool | true | src/shepherd/gateway/subagent_worker.py:1324 | startup | human | gateway 内 subagent worker 开关（缺省开）；gateway/subagent_worker.py::start_subagent_worker 启动期读（后台循环随网关进程生灭） |
+| `deployment.subagent_worker.max_concurrent` | int | 3 | src/shepherd/gateway/subagent_worker.py:1325 | startup | human | subagent worker 并发上限（缺省 3，与同一父 run 最多 3 个活跃子 run 对齐）；start_subagent_worker 启动期读 |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:216 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
 | `flow.avatar.enabled` | bool | true | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py:870 经 load_feature_flag 每次读 |
 | `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6278 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
@@ -150,7 +150,7 @@
 | `tools.file_read.range_max_bytes` | int | 5242880 | （块级变量键动态读取，无精确行号） | live | human | 同上 |
 | `tools.file_read.range_max_limit` | int | 2000 | （块级变量键动态读取，无精确行号） | live | human | 同上 |
 | `workspace.handoff_ttl_days` | int | 7 | src/shepherd/workspace/lifecycle.py:984 | startup | human | handoff 文件过期天数（默认 7）；交接产物给下一个人留出窗口。workspace/lifecycle.py::ttl_settings 每次清扫现读 |
-| `workspace.mode` | str | team | src/shepherd/paths.py:179 | startup | human | 布局模式（实例级；shared.yaml 覆盖）：team=单团队共用 $SHEPHERD_HOME/workspaces/team，solo=按 profile 分目录。paths.py::get_workspace_mode 每次调用现读；网关在 import 期解析一次 ⇒ 改了要重启网关；非法值报错不静默回退 |
+| `workspace.mode` | str | team | src/shepherd/paths.py:211 | startup | human | 布局模式（实例级；shared.yaml 覆盖）：team=单团队共用 $SHEPHERD_HOME/workspaces/team，solo=按 profile 分目录。paths.py::get_workspace_mode 每次调用现读；网关在 import 期解析一次 ⇒ 改了要重启网关；非法值报错不静默回退 |
 | `workspace.path` | str | — | src/shepherd/core/hooks.py:1113 | startup | human | 不设内置默认（SHEPHERD_WORKSPACE 可覆盖） |
 | `workspace.quarantine_ttl_days` | int | 7 | src/shepherd/workspace/lifecycle.py:985 | startup | human | 隔离区存活天数（默认 7）；到期才真删 —— 知识库永不自动清理。workspace/lifecycle.py::ttl_settings 每次清扫现读 |
 | `workspace.scratch_gate` | bool | true | src/shepherd/workspace/gate.py:152 | startup | human | 完成闸门开关（默认 true）：scratch 有未处置文件时拒绝 story_flow complete / 看板完成。workspace/gate.py::gate_enabled 每次完成现读 |
