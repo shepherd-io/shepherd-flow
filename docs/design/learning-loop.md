@@ -55,6 +55,9 @@
 
 **流程**：扫描轨迹 → 抽出候选 → 生成技能文档 → 落盘。
 
+> 0.3.1 / #105 起，候选队列的**消费**、落个人 L3 与复盘校准见 §6.5（L1）：
+> 生成即生效（不设人工审批闸门），落点只能是本 profile 私有 L3；升 L2 仍需 owner 审批（L2 卡）。
+
 **为什么默认 L3 且标来源**：自动生成的东西要能被追溯。如果它后来被证明无用，来源标记让清理有据可依；如果被多个智能体反复使用，再考虑提升层级。
 
 ---
@@ -437,6 +440,97 @@ memory:
 
 ---
 
+### 6.5 技能沉淀闭环：候选 → 个人 L3 → 校准 → 版本（0.3.1 / #105）
+
+**问题**：候选队列（§6.4 出口 B）此前**只写不读** —— `aggregate()` / `pending()` /
+`mark_status()` / `stats()` 在模块外没有调用方，复盘里的技能自举只报告、不生成
+（#105）。技能永远不会自动生成，也谈不上复盘校准与回滚。
+
+**做法**：把候选接到个人 L3 技能沉淀闭环上 —— **生成 → 校准 → 版本 → 回滚**。
+不做 L2 团队复盘、不做 L2 晋升审批、不改 handoff（L3）。
+
+```
+skill_candidates (pending, 本 profile)
+   │  证据门槛：跨 ≥ min_sessions 次独立会话（session_digests 去重计数）
+   ▼
+SkillPromoter.promote_pending()          ← 个人复盘 Step 2.6 旁路调用
+   ├─ 已生成过同一 (profile, pattern) ──▶ skipped（already-generated），候选收敛
+   ├─ 同名活跃技能（L3 / L2 / L1）     ──▶ skipped（active-skill-exists），不覆盖
+   ├─ 生成 / 写盘失败 / LLM 异常        ──▶ failed，候选**保持 pending**（下轮重试）
+   └─ 成功 → 原子写 <L3>/<skill>/SKILL.md（source_type=generated）
+              ──▶ 候选 promoted + skill_revisions(action=generate) + skill_promotions 台账
+```
+
+**证据门槛与「单次不算数」**：只消费本 profile 的 `status='pending'` 且
+`session_count >= min_sessions` 的候选（`aggregate(profile_id=...)` 已按门槛筛选）；
+单次会话（`session_count=1`）不生成。handoff 的 candidate delta 证据在 L3 卡之前
+**先只支持已有的 `session_digests` 证据**（不在本卡伪造 handoff 入口）。
+
+**去重 / 幂等**：
+
+- 同一 `(profile_id, pattern)` 已经生成过 ⇒ 不再生成（`skill_promotions` 里
+  `status='generated'` 的台账是幂等依据，另一 `user_id` 的同 pattern 候选行也收敛）；
+- 已 `promoted` 的候选不重复消费（聚合只读 `pending`）—— 重复 tick 不重复生成、
+  不重复写文件、不重复追加版本记录；
+- **已有同名活跃技能时的行为 = 跳过并记录**（不是合并候选证据）：任何一层
+  （本 profile L3 / L2 共享 / L1 内置）已有同名活跃技能或目标目录已存在 ⇒
+  候选标记 `rejected` + `skill_promotions` 记一条 `skipped`（原因
+  `active-skill-exists:<name>`），**不覆盖**旧技能（跨层重名会让网关启动预检直接拒绝）。
+
+**写入与失败语义**：
+
+- 落点只能是**当前 profile 的私有 L3 目录**（`skills_dir` / `$SHEPHERD_HOME/profiles/<id>/skills`）；
+  传入 L2 共享 / L1 内置 / 别的 profile 目录 ⇒ `ProfileScopeError`（拒绝，不落盘）；
+- 写文件**原子**（同目录临时文件 + fsync + rename），失败清理临时文件与新建空目录，
+  不留半截技能；
+- 生成复用既有 `SkillAutoCreator`（模板 / 可选 LLM 路径）的技能格式：frontmatter
+  带 `name`（= 目录名）、`shepherd_category: capability`、`source_type: generated`、
+  `source_pattern`、`evidence_digest`、`evidence_sessions` —— 生成物通过
+  `ContractValidator` 严格校验并可被 `SkillLoader` 发现；
+- 失败（LLM 异常 / 生成内容不合法 / 写盘失败）⇒ 候选**保持 `pending`** + 追加一条
+  `failed` 台账（原因可查），不静默丢失候选。
+
+**复盘校准：只允许四动作，每次动作追加一条版本记录**
+
+| 动作 | 行为 | 约束 |
+|---|---|---|
+| `keep` | 保留（内容不变，留一条版本记录） | 目标必须在本 profile L3 活跃存在 |
+| `rewrite` | 改写 SKILL.md | 重新校验技能仍在本 profile L3；写回**仅限该目录**；frontmatter 的 `name` 必须与技能名一致 |
+| `archive` | 移入 `<L3>/_archived/<name>` | **不物理删除**；活跃视图消失（装载器跳过 `_archived`），文件与历史仍在 |
+| `merge` | 合并本 profile 内的 L3 技能 | 只能合并**本 profile L3** 的来源技能（L2 / 别的 profile 的来源拒绝）；来源技能归档保留，正文与来源轨迹附到目标技能 |
+
+- 全部动作必须带显式 `profile_id` + 目标技能名 + 触发来源（复盘 run / owner 显式调用）；
+  空 profile 抛 `ProfileScopeError`，跨 profile 目标不可见（返回 `applied=False`，不修改）；
+- 每次动作追加一条 `skill_revisions` 行：动作 / 时间 / profile / skill / 触发来源 /
+  复盘 run / 来源候选与证据 digest / 变更前后内容 digest / **内容快照**（回滚用）/
+  归档或合并来源轨迹；**只增不覆盖**历史；
+- **回滚**：默认恢复到「最近一条与当前磁盘内容不同的版本快照」（上一版），也可指定历史
+  revision id；回滚本身也追加一条 `action='rollback'` 记录（不物理删除）。归档后回滚
+  会把文件写回活跃目录（归档副本保留）；
+- 自动判定 keep / rewrite / archive / merge 的 LLM 决策**不在本卡**：复盘侧通过
+  `learning/skill_revisions.py::calibrate` / `apply_calibration_decisions` 调用。
+
+**存储**：`memory.db` 自愈建表（`CREATE TABLE IF NOT EXISTS`，只加不删），不改
+`memory_schema_max`、不改 `flow.db` schema：
+
+- `skill_revisions` —— 追加式版本记录（校准 / 生成 / 回滚）；
+- `skill_promotions` —— 候选消费台账（generated / skipped / failed + 原因 + 证据 digest +
+  关联 revision id）。
+
+**复盘接线（`gateway/learning_task.py` Step 2.6）**：
+
+- 个人复盘 tick 里增加候选沉淀步骤（在技能自举扫描、业务线分析之后，构建报告之前）；
+- 与 Step 2.5 同款**旁路纪律**：整段失败只记日志（`skill_promotion_error` 进 trace），
+  绝不影响复盘主链路（`CuratorReflector` / 消息 / 收件箱照常）；
+- 报告与结论收件箱体现本轮**生成 / 跳过 / 失败数量与技能名** —— 仅在确有实质内容
+  （>0）时出现，避免定时噪音；trace 事件行带 `skill_promotion` 计数。
+
+**L1 范围边界（不做的事）**：不做团队复盘（L2）、不做 L2 晋升审批（L2）、不改
+handoff candidate delta（L3）、不做自动 LLM 校准判定；不删除任何技能文件；不新增
+API 权限、不新增对外端点、不暴露密钥或完整对话。
+
+---
+
 ## 七、关键决策
 
 | 决策 | 理由 |
@@ -457,6 +551,13 @@ memory:
 | 个人复盘读/写严格限本 profile（未传 profile 即 fail closed） | per-profile 调度配实例级输入 = 跨 profile 泄漏（#89）；空 profile 不得匹配无归属旧行 |
 | 跨 profile 清理只有显式授权入口（platform-admin）且逐 profile 留痕 | 个人复盘不该有能力改别人的记忆；未授权必须拒绝并留痕，不能静默退化成实例级 |
 | 实例级技能使用量不作为个人复盘判断依据 | 审计库 / `.usage.json` 没有 profile 维度；个人复盘只评估私有 L3 且不出闲置判定，判定留给 L1/L2 |
+| 候选沉淀落点只认当前 profile 私有 L3（写 L2 / 别的 profile 目录抛 `ProfileScopeError`） | 生成即落盘就必须 fail closed：错 profile 落盘 / 跨层重名比不生成更糟 |
+| 已有同名活跃技能时**跳过并记录**（候选 `rejected` + skipped 台账），不覆盖也不合并证据 | 自动升级会动到人工维护的技能与跨层重名底线；跳过留痕可事后人工处理 |
+| 同一 `(profile_id, pattern)` 只生成一次，台账即幂等依据 | 定时复盘反复 tick，不去重就是重复造技能 + 版本噪音 |
+| 失败（LLM / 生成不合法 / 写盘）保持候选 `pending` | 一次抖动不该永久丢候选；下轮复盘自然重试 |
+| 校准只允许 keep / rewrite / archive / merge 四动作，归档移入 `_archived/` 不删除 | 技能文件是用户资产；撤销靠回滚（追加记录），不靠删除 |
+| 版本记录 / 台账落 `memory.db` 自愈表（不改 schema 版本与 `flow.db`） | 学习回路产物同库；避免为 append-only 表扩迁移面 |
+| 回滚 = 恢复到「最近一条与当前内容不同的快照」，回滚本身也追加记录；L1 不自动用 LLM 判定校准动作 | 审计链只增不减；自动校准判定留待后续卡 |
 
 ---
 
@@ -465,6 +566,8 @@ memory:
 - `src/shepherd/learning/conflict_detector.py` — 记忆冲突检测与解决
 - `src/shepherd/learning/skill_autocreator.py` — 执行轨迹扫描与技能生成
 - `src/shepherd/learning/skill_candidates.py` — 刻印**出口 B**：技能候选识别 ＋ 候选队列（只产候选，不建技能）
+- `src/shepherd/learning/skill_promoter.py` — **候选消费**：聚合本 profile 达标候选 → 生成 SKILL.md 落个人 L3（去重 / 冲突跳过 / 失败留 pending / 原子写）
+- `src/shepherd/learning/skill_revisions.py` — **复盘校准 ＋ 追加式版本记录**：keep / rewrite / archive / merge / rollback（`skill_revisions` + `skill_promotions` 表）
 - `src/shepherd/learning/curator_reflector.py` — 会话复盘与有效性评估（profile 限域写路径、实例级指标不作个人判定）
 - `src/shepherd/learning/profile_scope.py` — 学习复盘的 profile 作用域：授权关口 + 逐 profile 审计（`profile_scope_audit`）
 - `src/shepherd/gateway/imprint_async.py` — 刻印**异步化**（宽限期 / 转后台 / 失败降级）+ ``memory.imprint`` 配置读取
@@ -508,6 +611,12 @@ python3 -m pytest tests/test_skill_candidates.py -q
 # profile 隔离止血：双 profile 会话/记忆/候选/收件箱 + 跨 profile 授权与审计
 python3 -m pytest tests/test_learning_profile_isolation.py -q
 
+# 技能沉淀闭环：候选 → 个人 L3（双 profile 隔离 / 门槛 / 幂等 / 同名跳过 / 失败留 pending / 复盘接线）
+python3 -m pytest tests/test_skill_promotion.py -q
+
+# 复盘校准与追加式版本：keep/rewrite/archive/merge + rollback + 跨 profile fail closed
+python3 -m pytest tests/test_skill_revisions.py -q
+
 # 全量
 python3 -m pytest tests/ -q
 ```
@@ -527,6 +636,15 @@ python3 -m pytest tests/ -q
 「转后台继续」；把 ``memory.imprint.model`` 指向另一个模型 → 抽取走那个模型，
 不写配置时调用形状与接线前一致。
 
+手工路径（技能沉淀闭环）：往某 profile 的候选队列写入跨 ≥ 3 个独立会话的同一
+pattern 候选 → 跑一轮个人复盘 tick → 该 profile 私有 L3 出现 `SKILL.md`
+（`source_type: generated`、带证据 digest），候选状态 `promoted`，`skill_revisions`
+有 `generate` 记录；另一 profile 的 L3 / 候选 / 版本记录不变。再 tick 一次 → 不重复
+生成。放一个同名技能到 L3 或 L2 → 候选变 `rejected` 且 `skill_promotions` 记
+`skipped`，旧文件内容不变。对已生成技能调用 `calibrate(profile, skill, 'rewrite',
+content=...)` / `'archive'` / `'merge'` → 文件变更且 `skill_revisions` 追加；调用
+`rollback` → 恢复到上一版内容并再追加一条 `rollback` 记录。
+
 ---
 
 ## 十、已知限制
@@ -537,7 +655,10 @@ python3 -m pytest tests/ -q
 - **复盘是周期性的**：不会实时发现问题，适合按会话批次或定时触发
 - **候选队列的识别质量取决于抽取模型**：出口 B 的「可复用做法」由模型识别，
   宁缺毋滥的阈值只能滤掉低置信条目，滤不掉「模型自信但其实是废话」的条目 ——
-  所以候选到技能之间仍然**必须**有复盘聚合 ＋ 审批这两道人工/半人工关口
+  所以 L1 生成即落**个人 L3** 后由复盘校准（keep/rewrite/archive/merge）与回滚兜底，
+  升级到 L2 仍必须经 owner 审批（L2 卡）
+- **校准动作目前由调用方显式给出**：L1 不会自动让 LLM 判定 keep/rewrite/archive/merge，
+  待后续卡接入；handoff 的 candidate delta 证据也未接入（只认 `session_digests`）
 - **宽限期不是硬实时**：宽限期内跑完的刻印仍然占用会话这一段的时间（缺省 0.25s）；
   它保证的是「慢的不拖会话」，不是「快的不花时间」
 - **转后台的刻印不参与本轮回执时序**：转后台的那一次要等它自己跑完才投回执，
