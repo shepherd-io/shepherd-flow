@@ -34,6 +34,20 @@
 
 ---
 
+## 2026-12-20: code-exec 判据统一为「行为结论 × 命中范围」（#233 / #241 / #215）
+
+- **Status**：accepted（落地 [自我防护与审批 · §4.5](security/self-guard.md#45-code-exec-只读证明v40) · `src/shepherd/security/self_guard.py`（`_code_exec_gate` / `_code_exec_protected_hits` / `_scan_script_file` / `_ce_const_str`）、`tests/test_code_exec_gate.py`、`tests/test_self_guard_code_exec.py`、`locales/{en,zh}.yaml::security.code_exec_unproven_pass|code_exec_write_pass`）
+- **Context**：v4.0 那条（[2026-12-12](#2026-12-12-代码执行改正证明只读且形态识别先于一切判据)）只改了「能证明只读」这一侧，`write` / `unknown` 仍逐字沿用**命令文本子串**兜底 ⇒ 三处相互耦合的偏差：(a) **#233 fail-open** —— `python3 purge.py` 的写目标只在脚本里 ⇒ 文本匹配不到 ⇒ 静默放行且**零审计行**，`bash` / `node` / `make` 连 code-exec 都不算；(b) **#241 通道不一致** —— 文本兜底把命中的保护目录**根**（`profiles/<id>`）交给身份判据 ⇒ L3 `skills/` 豁免在 code-exec 通道失效（`check_path` 放行、`check_command` 拒绝）；(c) **#215 语法决定判定** —— 只读 SQL 换个写法（`for` / `with` / 变量 / f-string / `%` / `expanduser`）落入 `unknown` ⇒ 发 P0 卡。备选方案：(1) 继续加/改文本关键字（黑名单，v4.0 已否过一次，且换写法即绕过）；(2) 一律拦（连只读也拦）；(3) 把判据收成**两问**：行为结论（`read`/`write`/`unknown`）× 命中范围（解析成具体路径、逐条过 `_is_protected_path`），并给脚本文件一个有边界的**只升级**扫描。
+- **Decision**：走 (3)：
+  1. **映射固定**：`read × 命中` ⇒ allow + 审计；`read × 未命中` ⇒ 静默 allow；`write/unknown × 命中` ⇒ 身份×目标判据（approval/deny，§4.2）；`write/unknown × 未命中` ⇒ **allow + 审计行**（`code_exec:write_outside_protected` / `code_exec:unproven`）—— `unknown` 永不静默。
+  2. **命中范围解析到具体路径**：从保护目录命中处向后取完整路径 token，逐条过 `_is_protected_path`（含 L3 豁免）⇒ 与 `check_path` 同判；升级时 `target` 写真实路径，不再误判 `target_class=profile_config`。
+  3. **只读证明扩到惯用形态**（不再由写法决定）：`for`（遍历只读结果）/ `with`（只读连接·游标）/ `try`（`Exception` / `sqlite3.Error`）+ 常量折叠（`=` / f-string / `+` / `%` / `os.path.expanduser`；`import os` 只为 expanduser 放行）；动态来源（`input()` / `sys.argv` / 未知变量）、`if` / `def` / 类 / 动态调用仍 `unknown`；重绑定让旧常量作废（`sql="SELECT 1"; sql="DELETE …"` 判 `write`）。
+  4. **脚本文件扫描只升级、不证明**：`python3 x.py` / `perl x.pl` / `bash x.sh` / `node x.js` / `make`（`-f` / `Makefile`）读文件只用于**发现**保护对象命中；扫到的内容**绝不**喂 `classify_code_exec`（脚本形态 `source` 仍恒为空串，旧约束「绝不读文件内容当源码」原样保留）。边界：路径含 shell 展开/通配不读、常规文件、≤ 64 KiB、UTF-8 可解码，任一不满足即按「没读到」处理（仍 `unknown` 审计放行）。非 Python 解释器形态带 `shell:` / `node:` / `make:` 前缀，永不进 Python AST 证明。
+- **Consequences**：`unknown` 的「看不到」从此有审计行可查，写脚本不再是一条无痕旁路；L3 `skills/` 写与 `check_path` 同判；同一只读查询的 `for` / `with` / 变量 / f-string 写法不再发卡。代价与已知限制：每条 `python3 -m …` / 脚本执行的未知形态会写一行 `self_guard_events`（审计量上升，这是刻意换可观测性）；解释器识别扩到 `sh/bash/node/make` 后，它们的任何调用都按 code-exec 处理（未命中 ⇒ 审计放行，不拦）；**残留**：脚本内动态拼装的保护路径、超 64 KiB 或非 UTF-8 的脚本、`bash -c 'python -c …'` 嵌套一层 —— 仍是 `unknown` 审计放行，要把这一整类关掉需进程级物理隔离（本轮不做）。
+- **相关**：[security/self-guard.md §4.5](security/self-guard.md#45-code-exec-只读证明v40)、[security/developer-mode.md](security/developer-mode.md)、`src/shepherd/security/self_guard.py`、`tests/test_code_exec_gate.py`、`tests/test_self_guard_code_exec.py`
+
+---
+
 ## 2026-12-17: agent run 生命周期：惰性过期在事务内提交，时间一律注入（S1a）
 
 - **Status**：accepted（落地 `src/shepherd/flow/agent_run_lifecycle.py`、`src/shepherd/flow/commands.py`、`src/shepherd/flow/agent_branch_store.py`（`get_attempt`）、`src/shepherd/api/app.py`、`src/shepherd/api/reads.py`、`src/shepherd/api/errors.py`、`docs/contracts/api-v1.yaml`、`docs/design/agent-branches.md` §6、`tests/test_api_agent_runs.py`）
@@ -141,7 +155,7 @@
 
 ## 2026-12-12: 代码执行改「正证明只读」，且形态识别先于一切判据
 
-- **Status**：accepted（落地 [自我防护与审批 · §4.5](security/self-guard.md#45-code-exec-只读证明v40) · `src/shepherd/security/self_guard.py`（`_extract_code_exec_source` / `classify_code_exec` / `_code_exec_read_pass_result`）、`tests/test_self_guard_code_exec.py`、`locales/{en,zh}.yaml::security.code_exec_read_pass`）
+- **Status**：superseded by 2026-12-20「code-exec 判据统一为行为结论 × 命中范围」（见本文上方最新条目；本条的取源与只读证明保留，`write`/`unknown` 的文本兜底与 L3 豁免缺口由新条收口）· 原落地（[自我防护与审批 · §4.5](security/self-guard.md#45-code-exec-只读证明v40) · `src/shepherd/security/self_guard.py`（`_extract_code_exec_source` / `classify_code_exec` / `_code_exec_read_pass_result`）、`tests/test_self_guard_code_exec.py`、`locales/{en,zh}.yaml::security.code_exec_read_pass`）
 - **Context**：代码执行类命令（`python3 -c` / `python3 -m` / `perl -e`）的写入路径由代码任意拼装，早期的处置是「命中 `python3 -c` 之后拿**命令全文**找保护路径」—— 判据看着保守，实际两个方向都错：(a) **形态漏判**，`python3 - <<'PY'` 与 `echo … | python3 -` 一种都不识别，同一段代码换个写法即绕过；(b) **反向误伤**，纯只读查询被当作「可能的写」，一律按身份判据拦，与「读永远放行」的设计原则冲突。备选方案有三：(1) **补写 token 黑名单**（把 `INSERT/DELETE/DROP` 等再列一堆）—— 黑名单天然不完备（`WITH … DELETE`、`PRAGMA` 赋值、`exec()` 里再拼），且「没命中黑名单」会被当成「已证明安全」，把失败方向搞反；(2) **一律拦（连只读也拦）**—— 简单，但让「查审计库」「核对 schema」这类基本只读动作都要审批，模型会转而寻找绕路；(3) **正证明**：只有能从源码完整证明「只读」才放行，证明不了一律维持拦截。
 - **Decision**：走**正证明**，并把**形态识别**提到分类之前（形态不统一，分类就没有统一输入）：
   1. **先统一取源**（`_extract_code_exec_source`）：token + heredoc 解析出一份 `(source, form)`，`-c` / heredoc / 管道字面量共用同一解析路径 ⇒ **同源同判**；`-m` / `- < file` / 脚本文件识别为代码执行但源码为空 ⇒ `unknown`（**不读文件内容再执行** —— 那只是把绕过挪个位置）。
