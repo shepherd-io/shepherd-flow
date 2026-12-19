@@ -487,6 +487,48 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "bool", writable_by="human", note="cron/scheduler.py::start_cron_scheduler 启动期读"
     ),
 
+    # ── 学习复盘 · Learning review（docs/design/learning-loop.md §6）──
+    # 团队复盘（scope=team）挂在同一 review 配置块下（``learning_review.team``），
+    # 不另造第二套配置真源；缺省关闭 ⇒ 回到既有 personal-only 路径。
+    "deployment.learning_review.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note="整块学习复盘开关（缺省开）；gateway/run_feishu.py 启动时读，learning_task 循环见 false 则不跑",
+    ),
+    "deployment.learning_review.inject_insights": _S(
+        "bool", reload="live", writable_by="agent",
+        note="复盘结论入收件箱开关（缺省开）；关 ⇒ 不写收件箱/不产出注入段",
+    ),
+    "deployment.learning_review.inject_top_n": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="结论回注条数上限（缺省 3）；只影响回注侧截断，写入侧始终有界落库",
+    ),
+    "deployment.learning_review.new_session_threshold": _S(
+        "int", min=0, reload="live", writable_by="agent",
+        note="个人复盘触发阈值（缺省 3；<=0 关掉阈值层）；learning_task.decide_review 读",
+    ),
+    "deployment.learning_review.team.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note=(
+            "团队复盘（scope=team）开关（缺省关）；learning/team_review.py 每次经 "
+            "load_feature_flag 读 ⇒ 关 ⇒ 回到既有 personal-only 路径"
+        ),
+    ),
+    "deployment.learning_review.team.controller_profile": _S(
+        "str", reload="live", writable_by="human",
+        note=(
+            "团队复盘唯一允许执行的主控 profile（显式指定；空串 ⇒ 任何 profile 调 "
+            "team scope 都 fail closed）；learning/team_review.py 经 load_config_value 读"
+        ),
+    ),
+    "deployment.learning_review.team.interval_hours": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="团队复盘最小间隔小时数（缺省 24，按天最多一次）；team_review.should_run 读",
+    ),
+    "deployment.learning_review.team.min_evidence": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="升 L2 证据门槛（缺省 2：独立 profile 数或独立验收证据数）；skill_promotion 读",
+    ),
+
     # ── 牧笛凭据 · Flute credential（明文弃用，只许写 *_env 引用）──
     # 🔴 这是「凭据只许写引用」这条规则在**豁免命名空间**里唯一的落地：platforms 块
     #    本来是平台自管（EXEMPT_PREFIXES），凭据键必须被显式登记出来才能被读面脱敏、

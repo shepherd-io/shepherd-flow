@@ -531,6 +531,114 @@ API 权限、不新增对外端点、不暴露密钥或完整对话。
 
 ---
 
+### 6.6 团队复盘 scope 与 L2 晋升审批（0.3.1 / L2）
+
+**目标**：在**同一个 review 执行体**里区分 `scope=personal` 与 `scope=team`，
+在显式配置的主控 profile（controller）上按天生成团队复盘并投递主控收件箱；
+同时落地「L2 晋升由团队复盘提名 + owner 显式审批」的保守闭环。
+**不做** handoff candidate delta（L3）、**不做**自动晋升、不改 L1 个人候选/校准语义。
+
+#### 6.6.1 scope 与执行体（同一人格 / 同一套调度）
+
+- 复用 `process/execution_body.py::BODY_REVIEW` 与现有复盘配置真源
+  （`deployment.learning_review`），**不新增第二个执行体 / 第二个复盘 owner /
+  第二套配置真源**；在 `deployment.learning_review` 下增加 `team` 子块。
+- `available_review_scopes(profile)`（`learning/team_review.py`）：缺省只有
+  `personal`；仅当 `team.enabled` 为真且当前 profile 正是 `team.controller_profile`
+  时返回 `["personal", "team"]`。关闭 / 非 controller ⇒ 既有 personal-only 路径
+  逐字不变。`learning_task.review_scopes_for()` 是 review 循环侧的唯一读口。
+- 同一轮 tick：controller 先跑个人复盘（既有主链路），之后执行 team 步骤
+  （`learning_task._maybe_run_team_review`）。team 步骤**旁路纪律**：独立每日闸门、
+  整段失败只记日志，绝不影响个人复盘主链路（与 Step 2.5 / 2.6 同款）。
+- 个人复盘触发判据（新会话阈值/节流）不因 team 步骤改变；team 步骤有自己独立的
+  每日闸门（个人静默日也能按天产出团队复盘）。
+
+#### 6.6.2 作用域边界：仅 controller、按天、只读团队级资产
+
+- **仅 controller profile 可执行**：`run_team_review` 在非 controller 调用时
+  **fail closed**（`TeamScopeError`），并在 `learning_events` 写一条拒痕
+  （`event_type=team_review_scope_audit`，`profile_id=调用者`，
+  `{scope: team, outcome: denied, reason, controller_profile}`）；
+  controller 未配置（空串）同样拒绝并留痕。显式调用但 `team.enabled=false`
+  则拒绝（`team-review-disabled`，不写痕）。
+- **按天最多一次**：同一自然日重复 tick ⇒ `skipped (same-day)`，不重复执行、
+  不重复投递；跨日可补一次（`interval_hours` 默认 24 作为最小间隔约束，未满时
+  `skipped (throttled)`，当天稍后满间隔后补跑）；多日漏跑只补一轮，不按天数补多轮。
+  时钟持久化在 `learning_events` 的 `team_review` 行（重启不重置）。
+- **输入边界（只读团队级共享资产 / 聚合 / 显式提名）**：
+  - 共享 L2 技能目录（`$SHEPHERD_HOME/skills`）的盘点：技能名、内容摘要、
+    `source_type` 分布、`.usage.json` 使用计数、异常（缺 SKILL.md / 名称非法 /
+    名称不一致 / 重复名 / usage 文件损坏）；
+  - 团队审计记录（本模块自己的 `team_review` 行，用于变更比对）；
+  - 已提交的晋升提名**元数据**（`skill_promotion.pending_promotions()`：
+    技能名、来源 profile、证据摘要/门限计数、approval_id，不含证据正文/笔记）。
+  - 🔴 **不得读取**任何 profile 的私有记忆、私有会话内容、私有 L3 技能或私有
+    复盘收件箱；团队复盘不得替个人复盘清理个人记忆。
+- **投递**：结论只进 **controller 的 review-insight 收件箱**（复用
+  `gateway/review_insight_inbox.deliver`，`kind=suggestion`）+ 团队审计/知识记录
+  （`learning_events` 的 `team_review` 行，`summary_json.scope="team"`，含
+  report_text / findings / inventory / pending_promotions / delivered / inbox_row）。
+  **不群发**给其他 profile，不直接修改其他 profile 的收件箱/记忆/技能。
+- **无实质发现**：`substantive=false` ⇒ `findings_summary="无"`、
+  `report_text` 明确写「无」，**静默不投递**（同一眼静默纪律），只在审计行留痕。
+  实质发现判据 = 共享资产异常 ∪ 共享 L2 变更（新增/变更/移除/首次基线）∪
+  待审批晋升提名；纯盘点数字本身不算发现（避免定时噪音）。
+
+#### 6.6.3 L2 晋升提名 + owner 显式审批（保守闭环）
+
+模块 `learning/skill_promotion.py`；存储 `memory.db` 自愈建表（只加不删，不改
+`memory_schema_max` / `flow.db` schema）：`skill_promotion_requests`（请求元数据 +
+证据摘要 + 状态 + approval_id）与 `skill_promotion_events`（追加式审计）。
+
+```
+显式提名（team review / owner_explicit）
+   │  证据门槛（默认 2，配置 deployment.learning_review.team.min_evidence）
+   ├─ ≥2 个独立 profile 成功使用证据 或 ≥2 条独立验收证据
+   ├─ 无未解决反例（is_counterexample / failure 且未 resolved ⇒ 拒绝）
+   ├─ 同 profile 重复证据只算 1；同 verification_id 重复只算 1
+   ├─ 证据格式非法 / 为空 ⇒ 明确拒绝 + 审计（state=rejected_evidence）
+   └─ 源技能必须在本 profile 私有 L3 存在，revision 摘要须一致（否则拒绝）
+   ▼
+待审批请求（state=pending_approval）
+   │  复用 approval/engine.py 的 approval_requests 表（action=skill.promote_l2,
+   │  P1，target=L2:<skill>，status=pending）；同为待审批时重复提名幂等
+   ▼
+decide_promotion(request_id, decision, decided_by=...)
+   ├─ 审批人判据：admin 角色（platform-admin / skill-admin）或显式 controller；
+   │  被提名技能所属 profile 不能自批（除非它本身就是 owner 且显式操作）⇒
+   │  越权 ⇒ 拒绝（unauthorized_approver 事件），请求保持 pending_approval
+   ├─ reject  ⇒ state=rejected + 审计，不改动 L2/L3
+   ├─ approve ⇒ 同名 L2 技能已存在 ⇒ state=conflict + 审计，不覆盖
+   └─ approve 且无冲突 ⇒ 仅**复制**到共享 L2（原子落位；写 promotion.json 保留
+      来源 profile / 证据引用 / 版本摘要 / approval_id / approved_by）
+      个人 L3 原件保留；审计追加 approved + published
+```
+
+- **证据必须显式提供**：不从私有会话内容/记忆/收件箱自动抓取证据；每条证据含
+  独立 profile 或验收标识、时间、结果（success/failure）、是否反例与是否已解决。
+- **绝不自动晋升**：team review 只汇总待审批提名摘要（只读元数据），不创建晋升、
+  不审批；任何晋升都必须经过显式 `decide_promotion` 决策。
+- **不删除技能**：任何路径都不物理删除 L2/L3 技能；拒绝/冲突只记审计。
+- **与 L3 handoff 的边界**：本卡不做子智能体 handoff candidate delta，不新增
+  candidate 表/写入入口；证据只来自**显式提供**的证据列表（handoff 证据接入属 L3）。
+- **配置**（单一真源 `config_loader.DEFAULT_CONFIG`，关闭即回到 personal-only）：
+
+```yaml
+deployment:
+  learning_review:
+    team:
+      enabled: false             # 缺省关：关 ⇒ personal-only 路径逐字不变
+      controller_profile: ""     # 显式指定主控 profile；空串 ⇒ team scope fail closed
+      interval_hours: 24         # 每日最小间隔（按天最多一次 + 跨日补一次）
+      min_evidence: 2            # 升 L2 证据门槛
+```
+
+**L2 范围边界（不做的事）**：不做 handoff candidate delta（L3）；不做自动晋升；
+不改 L1 个人候选/校准语义；不新增对外 API 端点/权限；不暴露密钥或完整对话；
+不改 `flow.db` schema；`memory.db` 新表沿用自愈 DDL + 只加不删。
+
+---
+
 ## 七、关键决策
 
 | 决策 | 理由 |
@@ -570,6 +678,8 @@ API 权限、不新增对外端点、不暴露密钥或完整对话。
 - `src/shepherd/learning/skill_revisions.py` — **复盘校准 ＋ 追加式版本记录**：keep / rewrite / archive / merge / rollback（`skill_revisions` + `skill_promotions` 表）
 - `src/shepherd/learning/curator_reflector.py` — 会话复盘与有效性评估（profile 限域写路径、实例级指标不作个人判定）
 - `src/shepherd/learning/profile_scope.py` — 学习复盘的 profile 作用域：授权关口 + 逐 profile 审计（`profile_scope_audit`）
+- `src/shepherd/learning/team_review.py` — **团队复盘 scope**（仅 controller / 按天 / 只读共享 L2 / 审计 + controller 收件箱投递 / 无发现显式「无」）
+- `src/shepherd/learning/skill_promotion.py` — **L2 晋升提名 + owner 显式审批**（证据门槛 / 反例阻断 / 复用 approval 引擎 / 复制到 L2 保留 L3 / 同名冲突不覆盖 / 追加式审计）
 - `src/shepherd/gateway/imprint_async.py` — 刻印**异步化**（宽限期 / 转后台 / 失败降级）+ ``memory.imprint`` 配置读取
 - `src/shepherd/gateway/learning_task.py` — 周期触发、复盘时钟（持久化）、产物门控、结论抽取
 - `src/shepherd/gateway/review_insight_inbox.py` — 复盘结论收件箱（结论 ⇒ 上下文的中转 + 留痕）
@@ -617,6 +727,15 @@ python3 -m pytest tests/test_skill_promotion.py -q
 # 复盘校准与追加式版本：keep/rewrite/archive/merge + rollback + 跨 profile fail closed
 python3 -m pytest tests/test_skill_revisions.py -q
 
+# 团队复盘 scope：仅 controller / 按天 / 不读私有 / 只投 controller 收件箱 / 无发现静默
+python3 -m pytest tests/test_team_review_scope.py -q
+
+# L2 晋升提名 + owner 显式审批：证据门槛 / 反例阻断 / 越权拒绝 / 冲突不覆盖 / L3 保留
+python3 -m pytest tests/test_skill_promotion_l2.py -q
+
+# 配置事实表（同步再生成后比对）
+python3 scripts/gen-config-table.py --check
+
 # 全量
 python3 -m pytest tests/ -q
 ```
@@ -663,3 +782,8 @@ content=...)` / `'archive'` / `'merge'` → 文件变更且 `skill_revisions` �
   它保证的是「慢的不拖会话」，不是「快的不花时间」
 - **转后台的刻印不参与本轮回执时序**：转后台的那一次要等它自己跑完才投回执，
   若网关在它跑完前退出，这一轮的回执（不是记忆本身）会丢
+- **团队复盘只看团队级共享资产**：不读任何 profile 私有数据，因此不会给出个人级
+  明细/跨 profile 对比；变更判据是共享 L2 清单摘要（新增/变更/移除）与异常、
+  待审批提名，纯盘点数字不算发现（避免定时噪音）
+- **L2 晋升证据必须显式提供**：不从私有会话/记忆自动抓证据；子智能体 handoff 的
+  candidate delta 证据接入属于 L3，本层只接受显式证据列表

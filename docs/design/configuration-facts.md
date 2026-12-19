@@ -6,8 +6,8 @@
 
 ## 摘要
 
-- 扫描文件: 336（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 131（有消费者 121 / 死键 10）
+- 扫描文件: 338（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 登记键: 139（有消费者 129 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -40,6 +40,14 @@
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
 | `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:547, src/shepherd/config_validator.py:588 | startup | human | 启动期读（决定部署形态） |
+| `deployment.learning_review.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6174 | live | agent | 整块学习复盘开关（缺省开）；gateway/run_feishu.py 启动时读，learning_task 循环见 false 则不跑 |
+| `deployment.learning_review.inject_insights` | bool | true | src/shepherd/gateway/run_feishu.py:2691, src/shepherd/gateway/run_feishu.py:6180 | live | agent | 复盘结论入收件箱开关（缺省开）；关 ⇒ 不写收件箱/不产出注入段 |
+| `deployment.learning_review.inject_top_n` | int | 3 | src/shepherd/gateway/run_feishu.py:2693 | live | agent | 结论回注条数上限（缺省 3）；只影响回注侧截断，写入侧始终有界落库 |
+| `deployment.learning_review.new_session_threshold` | int | 3 | src/shepherd/gateway/run_feishu.py:6175 | live | agent | 个人复盘触发阈值（缺省 3；<=0 关掉阈值层）；learning_task.decide_review 读 |
+| `deployment.learning_review.team.controller_profile` | str | "" | src/shepherd/learning/skill_promotion.py:576, src/shepherd/learning/team_review.py:138, src/shepherd/learning/team_review.py:147 | live | human | 团队复盘唯一允许执行的主控 profile（显式指定；空串 ⇒ 任何 profile 调 team scope 都 fail closed）；learning/team_review.py 经 load_config_value 读 |
+| `deployment.learning_review.team.enabled` | bool | false | src/shepherd/learning/team_review.py:155 | live | agent | 团队复盘（scope=team）开关（缺省关）；learning/team_review.py 每次经 load_feature_flag 读 ⇒ 关 ⇒ 回到既有 personal-only 路径 |
+| `deployment.learning_review.team.interval_hours` | int | 24 | src/shepherd/learning/team_review.py:158 | live | agent | 团队复盘最小间隔小时数（缺省 24，按天最多一次）；team_review.should_run 读 |
+| `deployment.learning_review.team.min_evidence` | int | 2 | src/shepherd/learning/skill_promotion.py:589, src/shepherd/learning/team_review.py:164 | live | agent | 升 L2 证据门槛（缺省 2：独立 profile 数或独立验收证据数）；skill_promotion 读 |
 | `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5659, src/shepherd/identity.py:524 | startup | human | 启动期读（平台装配） |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:216 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
 | `flow.avatar.enabled` | bool | true | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py:870 经 load_feature_flag 每次读 |

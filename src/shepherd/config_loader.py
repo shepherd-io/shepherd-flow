@@ -235,6 +235,22 @@ DEFAULT_CONFIG: dict = {
         # 不需要整套调度能力的用户显式设 false 即可（关得掉，见 start_cron_scheduler）。
         # Design: docs/design/scheduling.md §十二 决策表
         "cron_enabled": True,
+        # ── 学习复盘 · Learning review（docs/design/learning-loop.md §6）──
+        # 默认值**只写在这里**（单一真源）。团队复盘（scope=team）是同一 review
+        # 执行体的第二个作用域：按天在 controller profile 上执行；缺省关闭 ⇒
+        # 回到既有 personal-only 路径（逐字不变）。
+        "learning_review": {
+            "enabled": True,
+            "inject_insights": True,
+            "inject_top_n": 3,
+            "new_session_threshold": 3,
+            "team": {
+                "enabled": False,
+                "controller_profile": "",
+                "interval_hours": 24,
+                "min_evidence": 2,
+            },
+        },
     },
     # ── 上下文默认值 ──
     # 压缩四键是**唯一真源**（消费方：gateway/run_feishu.py、plugins/platforms/web/runner.py
