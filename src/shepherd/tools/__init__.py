@@ -46,6 +46,11 @@ from .list_flute_agents import LIST_FLUTE_AGENTS_TOOL_DEF
 from .declare_closure import DECLARE_CLOSURE_TOOL_DEF
 from .cron_tool import CRON_TOOL_DEF, set_locale as cron_set_locale
 
+# ── 子智能体工具面 · Subagent tool face（#231-a：spawn / wait / result / cancel / list）──
+# 单一工具五动作：只建 subagent run + 落 run.prompt；不执行（worker 在后续切片）、
+# 不建 worktree（worktree_isolation 只记录请求事实）。
+from .subagent import SUBAGENT_TOOL_DEF
+
 # ── 技能工具 · Skill tool (§3.4 合并：view / list / create / patch / archive) ──
 # 单一工具五动作：读（view/list 无门禁）+ 发布（create/patch/archive 角色门禁）
 from .skill import SKILL_TOOL_DEF
@@ -74,6 +79,7 @@ __all__ = [
     "LIST_FLUTE_AGENTS_TOOL_DEF",
     "DECLARE_CLOSURE_TOOL_DEF",
     "CRON_TOOL_DEF", "cron_set_locale",
+    "SUBAGENT_TOOL_DEF",
     "SKILL_TOOL_DEF",
     "PROJECT_CREATE_TOOL_DEF", "PROJECT_LIST_TOOL_DEF",
     "project_set_approval_deps", "set_project_context",

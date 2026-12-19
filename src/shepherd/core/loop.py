@@ -32,6 +32,7 @@ from ..tools import (
     LIST_FLUTE_AGENTS_TOOL_DEF,
     DECLARE_CLOSURE_TOOL_DEF,
     CRON_TOOL_DEF,
+    SUBAGENT_TOOL_DEF,
     PROJECT_CREATE_TOOL_DEF,
     PROJECT_LIST_TOOL_DEF,
     SKILL_TOOL_DEF,
@@ -186,6 +187,16 @@ def _build_registry() -> ToolRegistry:
     # enforced inside the tool (owner / caps / job-type whitelist / delivery target /
     # recursion / schedule validation).
     registry.register(CRON_TOOL_DEF)
+    # subagent: 子智能体工具面（单工具五动作 · spawn / wait / result / cancel / list）。
+    #   模型只选公共 route 名字（reviewer / researcher）；不接受 provider / model /
+    #   permissions 覆盖（handler 没有这些参数 ⇒ registry 直接拒）。只建 run + 落
+    #   run.prompt；执行由后续切片的 worker 承担，depth / 并发 / prompt 闸门在
+    #   flow/agent_run_lifecycle.py::create_subagent_run 里（服务端校验，不是只靠
+    #   工具面）。route 权限 / worker 工具收窄留给 worker 切片。
+    # subagent: the LLM-facing subagent tool (one tool, five actions). Only public
+    #   route names are accepted; no provider/model/permission overrides. It creates
+    #   the run and records run.prompt; execution belongs to the worker slice.
+    registry.register(SUBAGENT_TOOL_DEF)
     # project_create / project_list: 「项目」（业务范围的声明）双入口 ——
     # §13 裁定 2：**智能体可以建项目，但必须由人类授权**（P0 审批，工具内强制）
     # ⇒ 无审批通道时**即时拒绝**（不挂 TTL、不落库）；project_list 只读、无门禁。
