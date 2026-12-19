@@ -6,8 +6,8 @@
 
 ## 摘要
 
-- 扫描文件: 340（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 139（有消费者 129 / 死键 10）
+- 扫描文件: 341（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 登记键: 141（有消费者 131 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -49,6 +49,8 @@
 | `deployment.learning_review.team.interval_hours` | int | 24 | src/shepherd/learning/team_review.py:158 | live | agent | 团队复盘最小间隔小时数（缺省 24，按天最多一次）；team_review.should_run 读 |
 | `deployment.learning_review.team.min_evidence` | int | 2 | src/shepherd/learning/skill_promotion.py:589, src/shepherd/learning/team_review.py:164 | live | agent | 升 L2 证据门槛（缺省 2：独立 profile 数或独立验收证据数）；skill_promotion 读 |
 | `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5659, src/shepherd/identity.py:524 | startup | human | 启动期读（平台装配） |
+| `deployment.subagent_worker.enabled` | bool | true | src/shepherd/gateway/subagent_worker.py:962 | startup | human | gateway 内 subagent worker 开关（缺省开）；gateway/subagent_worker.py::start_subagent_worker 启动期读（后台循环随网关进程生灭） |
+| `deployment.subagent_worker.max_concurrent` | int | 3 | src/shepherd/gateway/subagent_worker.py:963 | startup | human | subagent worker 并发上限（缺省 3，与同一父 run 最多 3 个活跃子 run 对齐）；start_subagent_worker 启动期读 |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:216 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
 | `flow.avatar.enabled` | bool | true | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py:870 经 load_feature_flag 每次读 |
 | `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6278 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |

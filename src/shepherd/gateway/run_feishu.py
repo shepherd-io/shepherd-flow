@@ -6485,4 +6485,12 @@ from shepherd.cron.scheduler import start_cron_scheduler as _start_cron_schedule
 
 _start_cron_scheduler(PROFILE, _profile_config)
 
+# ── Subagent worker（进程内后台 worker · #231-b）──
+# 开关：profile.yaml 的 deployment.subagent_worker.enabled（默认 true）。
+# 与 cron scheduler 同一生命周期语义：daemon 线程随网关进程生灭；gateway 重启时
+# 旧 attempt 的 lease（90s）过期后由新 worker 的 claim 走 reclaim 接管。
+from shepherd.gateway.subagent_worker import start_subagent_worker as _start_subagent_worker
+
+_start_subagent_worker(PROFILE, _profile_config)
+
 client.start()

@@ -235,6 +235,14 @@ DEFAULT_CONFIG: dict = {
         # 不需要整套调度能力的用户显式设 false 即可（关得掉，见 start_cron_scheduler）。
         # Design: docs/design/scheduling.md §十二 决策表
         "cron_enabled": True,
+        # ── 子智能体 worker · Subagent worker（docs/design/agent-branches.md §20）──
+        # 默认开后（与 cron_enabled 同一决策口径：默认关 = 不可发现的缺失）：
+        # gateway 进程内的后台 worker 消费 kind=subagent 的 queued run；
+        # 并发默认 3 = 「同一父 run 最多 3 个活跃子 run」的同一数字。
+        "subagent_worker": {
+            "enabled": True,
+            "max_concurrent": 3,
+        },
         # ── 学习复盘 · Learning review（docs/design/learning-loop.md §6）──
         # 默认值**只写在这里**（单一真源）。团队复盘（scope=team）是同一 review
         # 执行体的第二个作用域：按天在 controller profile 上执行；缺省关闭 ⇒
