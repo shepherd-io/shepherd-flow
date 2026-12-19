@@ -10382,6 +10382,9 @@ def review_agent_branch(
                     "acceptance_state": branch.get("acceptance_state", ""),
                     "accepted_head_commit": branch.get("accepted_head_commit", ""),
                     "accepted_patch_digest": branch.get("accepted_patch_digest", ""),
+                    # 0.3.1 · L3：accepted 后 candidate delta 的入队结果
+                    # （enqueued / skipped / failed；入队失败不回滚验收）。
+                    "candidate_delta": dict(outcome.get("candidate_delta") or {}),
                 },
                 replayed=deduplicated,
             )

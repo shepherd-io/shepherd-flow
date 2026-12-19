@@ -639,7 +639,8 @@ manifest（用于计算 digest 与入库）字段：
   空项 / 超过上限）、`commands`（字符串或 `{command, exit_code, summary}` 对象数组）、
   `tests`（`{command, result|summary, exit_code?, passed?}` 对象数组）、`blockers`
   （字符串数组，可为空）。
-- 可选公共字段：`branch_id`、`context_delta_ref`（≤ 500 字符）。
+- 可选公共字段：`branch_id`、`context_delta_ref`（≤ 500 字符）、
+  `candidate_delta`（0.3.1 · L3，见 §14.6）。
 - 工程 run 额外必填：`branch_id`、`base_commit`、`snapshot_commit`、`head_commit`、
   `patch_digest`、`env_fingerprint`（对象）。
 - 非工程 run：`branch_id` 必须为空 / `null`，且**不得**携带任何 git 字段。
@@ -728,6 +729,68 @@ manifest（用于计算 digest 与入库）字段：
 - `tests/test_api_contract_conformance.py` —— 新写端点已登记并满足契约样本。
 - `bash scripts/check-docs.sh` —— 本文反向指针可解析。
 
+### 14.6 candidate delta：结构化学习候选（0.3.1 · L3）
+
+子智能体可在 handoff manifest 里附**结构化的学习候选**（`candidate_delta`，可选）。
+它在**提交阶段只随 handoff 持久化**，不写任何 profile 的记忆 / 技能 / 候选队列；
+只有验收 `verdict=pass`（branch accepted）之后，才由验收路径写进 `run.owner_profile`
+的沉淀队列（见 §15.3 与 `docs/design/learning-loop.md` §6.7）。
+
+**形态**（可选顶层键；三类数组，元素字段白名单；全空 / 空对象拒绝）：
+
+```json
+{
+  "candidate_delta": {
+    "skills": [
+      {
+        "pattern": "verify-before-commit",
+        "title": "提交前先核对",
+        "trigger": "改完代码准备提交时",
+        "confidence": 0.82,
+        "evidence": "tests/test_x.py 5 passed"
+      }
+    ],
+    "memories": [
+      {
+        "key": "repo-layout",
+        "content": "主仓在 src/shepherd 下，测试在 tests/ 下",
+        "evidence": "handoff summary 里记录"
+      }
+    ],
+    "experiences": [
+      {
+        "title": "分支排查顺序",
+        "summary": "先看 git worktree list 再判断是谁的分支",
+        "evidence": "run 里花 12 分钟定位"
+      }
+    ]
+  }
+}
+```
+
+- 字段：
+  - `skills[]`：`pattern`（`^[a-z0-9]+(?:-[a-z0-9]+)*$`，与 L1 `skill_candidates`
+    同一规范化）、`title`、`trigger`、`confidence`（0–1 数字，`bool` 拒绝）、`evidence`；
+  - `memories[]`：`key`、`content`、`evidence`；
+  - `experiences[]`：`title`、`summary`、`evidence`。
+- 上限（超限**整条拒绝，不截断**）：每类条目 ≤ 10（`MAX_CANDIDATE_DELTA_ITEMS`）、
+  整个 delta 序列化 ≤ 16384 字节（`MAX_CANDIDATE_DELTA_BYTES`）、`pattern` ≤ 128、
+  `title` ≤ 200、`trigger` ≤ 500、`key` ≤ 200、`content` ≤ 2000、`summary` ≤ 2000、
+  `evidence` ≤ 1000 字符。
+- 拒绝码（400 `handoff_manifest_invalid`，`details.reason` 区分）：
+  `unknown_field`、`invalid_type`、`missing_field`、`empty_candidate_delta`、
+  `invalid_value`（pattern 形态）、`out_of_range`（confidence）、`duplicate_item`
+  （同类别重复 pattern / key / title）、`too_many`、`too_long`、
+  `candidate_delta_too_large`；`full_conversation_forbidden`（`messages` /
+  `conversation` / `transcript` / `history` / `turns` 等键在**任意嵌套层级**都拒绝）；
+  字段值命中密钥 / 凭据模式 ⇒ 400 `handoff_secret_detected`（`details.field` 指到
+  具体字段，先于字段级校验判定）。
+- **旧兼容**：没有 `candidate_delta` 的 manifest 规范化结果与 `manifest_digest`
+  逐字不变（证据：`tests/test_handoff_candidate_delta.py` 的 digest 回归用例）。
+- **落库**：不新增表、不改 `flow.db` / `memory.db` schema —— 随
+  `delivery_manifests.manifest_json` 持久化，绑定 `agent_run_id` / `branch_id` /
+  `delivery_id`；读取沿用 `GET /v1/agent-runs/{runId}/handoff` 的 owner 隔离。
+
 ## 15. 验收任务 / 复核结论 / 返工（0.3.0 · S2d2）
 
 ### 15.1 分层
@@ -780,6 +843,17 @@ manifest（用于计算 digest 与入库）字段：
     handoff `state=undecidable`。
 - `reasons` 为必填的字符串或字符串数组（1..50 条，单条 ≤2000 字符）；`evidence_json`
   为可选对象（≤32KB）；拒绝时整条拒绝不截断。
+- **candidate delta 入队（0.3.1 · L3）**：仅 `verdict=pass` 时，把 handoff manifest 的
+  `candidate_delta` 写进 `run.owner_profile` 的沉淀队列
+  （`learning/handoff_candidate_delta.py`）：技能 ⇒ 既有 `skill_candidates`
+  （`source='handoff'`、`source_ref=delivery_id`）；记忆 / 经验 ⇒ `memory.db` 的
+  `candidate_delta_items`（待复盘消费，不直接写记忆）。幂等键
+  `(profile_id, delivery_id)`（台账 `candidate_delta_enqueues`）：重复验收 / 重复读取
+  不重复入队。结果进回执 `candidate_delta`（`enqueued` / `skipped` / `failed` +
+  `reason`）并追加 `handoff.candidate_delta` 事件（含 `retryable`）。
+  **入队失败不回滚验收**；空 `owner_profile` ⇒ `failed` + `owner_profile_missing`
+  （不回退进程 profile）；被拒 / 要求返工 / 尚未验收的 handoff **永不**入队。
+  本路径**不生成** L3 `SKILL.md`、不写共享记忆。
 
 ### 15.4 返工（rework）
 
@@ -803,7 +877,9 @@ manifest（用于计算 digest 与入库）字段：
   `{branch_id, items[]}`（含历史 decided）；不可见 ⇒ 404。
 - `POST /v1/agent-branches/{branchId}/review`：200 落结论 / 幂等重放；回执
   `{branch_id, acceptance_id, acceptance, verdict, deduplicated, branch_state,
-  acceptance_state, accepted_head_commit, accepted_patch_digest}`。
+  acceptance_state, accepted_head_commit, accepted_patch_digest, candidate_delta}`
+  （`candidate_delta` 自 0.3.1 · L3 起；形状 `{status, reason, profile_id, skills,
+  memories, experiences, deduplicated}`，`status ∈ enqueued|skipped|failed`）。
 - `POST /v1/agent-branches/{branchId}/rework`：201 新建 run / 200 幂等重放；回执
   `{branch_id, run_id, run, created, parent_run_id, branch_state, env_state,
   env_rebaselined}`（后两项自 0.3.0 · F1 起）。
@@ -824,6 +900,14 @@ manifest（用于计算 digest 与入库）字段：
   worktree 头移动后复核 409 `acceptance_stale`。
 - `tests/test_api_contract_conformance.py` —— 三个新写端点已销账并满足契约样本，
   读端点进 served 账本。
+- `tests/test_handoff_candidate_delta.py` —— 0.3.1 · L3 candidate delta：合法 delta
+  随 handoff 持久化且提交不入队；旧 manifest digest 不变；未知字段 / 非法类型 /
+  越界 / 对话键 / 密钥 4xx 拒绝；`verdict=pass` 入队一次（技能 → `skill_candidates`，
+  记忆 / 经验 → `candidate_delta_items` + `handoff.candidate_delta` 事件）；重复验收
+  与重复读取幂等；reject / rework / undecidable 不入队；profile 隔离与空
+  `owner_profile` fail closed；`memory.db` 不可用 / 写队列异常时验收不回滚且留可重试
+  台账；重复 accepted 累积 `session_count` 达 L1 门槛可被 `aggregate` 消费；
+  旧 `skill_candidates` 表来源列自愈加列。
 
 ---
 

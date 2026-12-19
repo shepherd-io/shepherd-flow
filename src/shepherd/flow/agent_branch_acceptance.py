@@ -76,6 +76,13 @@ MAX_REWORK_REASON_LEN = 2000
 EVENT_ACCEPTANCE_CREATED = "acceptance.created"
 EVENT_ACCEPTANCE_REVIEWED = "acceptance.reviewed"
 EVENT_REWORK_REQUESTED = "branch.rework_requested"
+#: 0.3.1 · L3：验收通过后 candidate delta 入沉淀队列的结果（enqueued / skipped / failed）。
+EVENT_CANDIDATE_DELTA = "handoff.candidate_delta"
+
+#: candidate delta 入队结果的状态字面量（与 ``learning.handoff_candidate_delta`` 同源）。
+CANDIDATE_DELTA_ENQUEUED = "enqueued"
+CANDIDATE_DELTA_SKIPPED = "skipped"
+CANDIDATE_DELTA_FAILED = "failed"
 
 #: 复核结论 ⇒ handoff / branch 状态映射。
 _HANDOFF_STATE_BY_VERDICT = {
@@ -526,6 +533,81 @@ def _assert_reviewer_allowed(
         )
 
 
+def _candidate_delta_outcome(
+    status: str, reason: str = "", *, profile_id: str = ""
+) -> dict[str, Any]:
+    """candidate delta 入队结果的统一形状（进回执与 trace 事件，稳定字段）。"""
+    return {
+        "status": status,
+        "reason": reason,
+        "profile_id": str(profile_id or ""),
+        "skills": 0,
+        "memories": 0,
+        "experiences": 0,
+        "deduplicated": False,
+    }
+
+
+def _enqueue_candidate_delta(
+    *,
+    handoff: Mapping[str, Any],
+    owner_profile: str,
+    branch_id: str,
+    acceptance_id: str,
+    now_ms: int,
+    memory_db_path: str | None = None,
+) -> dict[str, Any]:
+    """验收通过后把 handoff 的 candidate delta 写进 owner profile 的沉淀队列。
+
+    - 只取 ``run.owner_profile``（空 ⇒ 学习层 fail closed，返回 ``failed``）；
+    - **不抛异常**：任何失败都折叠成 ``failed`` 结果（入队失败不回滚验收）；
+    - 入队幂等由学习层台账保证（同一 ``(profile_id, delivery_id)`` 只入一次）。
+    """
+    manifest = handoff.get("manifest")
+    delta = manifest.get("candidate_delta") if isinstance(manifest, Mapping) else None
+    if delta is None:
+        return _candidate_delta_outcome(
+            CANDIDATE_DELTA_SKIPPED, "no_candidate_delta", profile_id=owner_profile
+        )
+    try:
+        from ..learning.handoff_candidate_delta import enqueue_handoff_delta
+    except Exception as exc:  # noqa: BLE001 - 学习层不可用 ⇒ failed（不影响验收）
+        return _candidate_delta_outcome(
+            CANDIDATE_DELTA_FAILED, f"enqueue_unavailable: {exc}", profile_id=owner_profile
+        )
+    try:
+        outcome = enqueue_handoff_delta(
+            owner_profile=owner_profile,
+            delta=delta,
+            delivery_id=str(handoff.get("delivery_id") or ""),
+            run_id=str(handoff.get("agent_run_id") or ""),
+            branch_id=str(branch_id or ""),
+            acceptance_id=str(acceptance_id or ""),
+            db_path=str(memory_db_path or ""),
+            now_ms=int(now_ms),
+        )
+    except Exception as exc:  # noqa: BLE001 - 防御性兜底：绝不冒泡、绝不回滚验收
+        return _candidate_delta_outcome(
+            CANDIDATE_DELTA_FAILED, f"enqueue_error: {exc}", profile_id=owner_profile
+        )
+    status = str(outcome.get("status") or CANDIDATE_DELTA_FAILED)
+    if status not in (
+        CANDIDATE_DELTA_ENQUEUED,
+        CANDIDATE_DELTA_SKIPPED,
+        CANDIDATE_DELTA_FAILED,
+    ):
+        status = CANDIDATE_DELTA_FAILED
+    return {
+        "status": status,
+        "reason": str(outcome.get("reason") or ""),
+        "profile_id": str(outcome.get("profile_id") or owner_profile),
+        "skills": int(outcome.get("skills") or 0),
+        "memories": int(outcome.get("memories") or 0),
+        "experiences": int(outcome.get("experiences") or 0),
+        "deduplicated": bool(outcome.get("deduplicated")),
+    }
+
+
 def _verify_handoff_fresh(
     conn: sqlite3.Connection,
     *,
@@ -607,8 +689,16 @@ def record_review(
     evidence: Any = None,
     reviewer_run_id: str = "",
     now_ms: int,
+    candidate_db_path: str | None = None,
 ) -> dict[str, Any]:
-    """``POST /v1/agent-branches/{branchId}/review`` 的主体。"""
+    """``POST /v1/agent-branches/{branchId}/review`` 的主体。
+
+    0.3.1 · L3：``verdict=pass`` 即 **accepted** ⇒ 把 handoff manifest 里的
+    ``candidate_delta`` 写进 ``run.owner_profile`` 的沉淀队列（``candidate_db_path``
+    是记忆库路径覆盖，缺省走 ``paths.get_memory_db_path()``）；入队结果进回执
+    ``candidate_delta`` 并追加 ``handoff.candidate_delta`` 事件（enqueued / skipped /
+    failed）。入队失败**不**回滚验收；被拒 / 返工 / 未验收的 handoff 永不入队。
+    """
     branch = resolve_branch(conn, viewer_uid=viewer_uid, branch_id=branch_id)
     branch_id_s = str(branch["branch_id"])
     verdict_s = str(verdict or "").strip()
@@ -691,6 +781,9 @@ def record_review(
                 "branch": branch,
                 "acceptance": acceptance,
                 "deduplicated": True,
+                "candidate_delta": _candidate_delta_outcome(
+                    CANDIDATE_DELTA_SKIPPED, "deduplicated"
+                ),
             }
         _raise(
             CODE_ACCEPTANCE_CLOSED,
@@ -737,7 +830,14 @@ def record_review(
     if decided is None:
         latest = store.get_acceptance(conn, acceptance_id_s)
         if latest is not None and str(latest.get("verdict") or "") == verdict_s:
-            return {"branch": branch, "acceptance": latest, "deduplicated": True}
+            return {
+                "branch": branch,
+                "acceptance": latest,
+                "deduplicated": True,
+                "candidate_delta": _candidate_delta_outcome(
+                    CANDIDATE_DELTA_SKIPPED, "deduplicated"
+                ),
+            }
         _raise(
             CODE_ACCEPTANCE_CLOSED,
             "验收任务已被并发判定，不能重复落结论",
@@ -813,10 +913,51 @@ def record_review(
             commit=False,
         )
 
+    # ── 0.3.1 · L3：验收通过（accepted）才把 candidate delta 入 owner 沉淀队列 ──
+    candidate_delta = _candidate_delta_outcome(
+        CANDIDATE_DELTA_SKIPPED, "verdict_not_accepted"
+    )
+    if verdict_s == "pass":
+        owner_profile = ""
+        if producer_run_id:
+            producer_run = store.get_run(conn, producer_run_id)
+            owner_profile = str((producer_run or {}).get("owner_profile") or "").strip()
+        candidate_delta = _enqueue_candidate_delta(
+            handoff=handoff,
+            owner_profile=owner_profile,
+            branch_id=branch_id_s,
+            acceptance_id=acceptance_id_s,
+            now_ms=stamp,
+            memory_db_path=candidate_db_path,
+        )
+        if producer_run_id:
+            store.append_event(
+                conn,
+                producer_run_id,
+                EVENT_CANDIDATE_DELTA,
+                actor_uid=str(viewer_uid or ""),
+                payload={
+                    "status": candidate_delta["status"],
+                    "reason": candidate_delta["reason"],
+                    "delivery_id": str(acceptance.get("delivery_id") or ""),
+                    "branch_id": branch_id_s,
+                    "acceptance_id": acceptance_id_s,
+                    "profile_id": candidate_delta["profile_id"],
+                    "skills": candidate_delta["skills"],
+                    "memories": candidate_delta["memories"],
+                    "experiences": candidate_delta["experiences"],
+                    "deduplicated": candidate_delta["deduplicated"],
+                    "retryable": candidate_delta["status"] == CANDIDATE_DELTA_FAILED,
+                },
+                now_ms=stamp,
+                commit=False,
+            )
+
     return {
         "branch": branch_after,
         "acceptance": decided,
         "deduplicated": False,
+        "candidate_delta": candidate_delta,
     }
 
 
@@ -1004,6 +1145,9 @@ def request_rework(
 
 __all__ = [
     "ASSIGNEE_KINDS",
+    "CANDIDATE_DELTA_ENQUEUED",
+    "CANDIDATE_DELTA_FAILED",
+    "CANDIDATE_DELTA_SKIPPED",
     "CODE_ACCEPTANCE_ALREADY_OPEN",
     "CODE_ACCEPTANCE_CLOSED",
     "CODE_ACCEPTANCE_NOT_FOUND",
@@ -1019,6 +1163,7 @@ __all__ = [
     "CODE_VERSION_CONFLICT",
     "EVENT_ACCEPTANCE_CREATED",
     "EVENT_ACCEPTANCE_REVIEWED",
+    "EVENT_CANDIDATE_DELTA",
     "EVENT_REWORK_REQUESTED",
     "NON_PRODUCER_ROLES",
     "REVIEW_VERDICTS",
