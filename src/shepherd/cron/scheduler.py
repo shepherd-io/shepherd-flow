@@ -764,17 +764,21 @@ def format_run_trace(
     status: str,
     duration_ms: int,
     result: Any,
+    run_id: str | None = None,
 ) -> str:
     """执行留痕一行 · The single human-readable run trace line.
 
-    含：任务 id / 名称 / 归属 / 触发来源 / 状态 / 耗时 / 产出摘要（截断）。
-    排障时 ``journalctl`` 里直接看这一行即可，不必翻源码 + 查 DB。
+    含：任务 id / 名称 / 归属 / 触发来源 / 状态 / 耗时 / 产出摘要（截断），
+    以及 0.3.1 起的 ``run_id``（指向 flow.db ``agent_runs``；没有 run 的
+    旧轮次 / 跳过回合记 ``-``，不伪造）。排障时 ``journalctl`` 里直接看这一行即可，
+    再按 ``run_id`` 去读 run / attempt。
     """
     return (
         f"🕐 [cron] 执行留痕 · run trace — job={job.get('id')} "
         f"name={job.get('name') or '(未命名)'} owner={job.get('owner') or '(未声明)'} "
-        f"trigger={source} status={status} elapsed={int(duration_ms)}ms "
-        f"output={result_preview(result)}"
+        f"trigger={source} status={status} "
+        f"run_id={str(run_id or '').strip() or '-'} "
+        f"elapsed={int(duration_ms)}ms output={result_preview(result)}"
     )
 
 
@@ -934,12 +938,19 @@ class CronScheduler:
         # 人工触发（run-once）是这一轮的**触发方式**，显式声明（v1.7 §二②）：
         # 与调度周期发现到期不同 —— 排查时要能分辨「这次是我手动跑的」。
         # S3-b：与定时路径共用同一个「run 身份 + 日志占位 + 心跳」的执行轮次。
+        # S3-d：把本轮 ``run_id`` 带给调用方（CLI / 排障读面可跳 run / attempt）；
+        # 只加字段到返回副本，不改执行体结果语义（投递 / 唤醒在 _execute_job 侧）。
+        sink: dict[str, Any] = {}
         result, _status = await self._execute_round(
             job,
             started_at=started_at,
             trigger_kind=_carrier.TRIGGER_MANUAL,
             reschedule=False,
+            run_id_sink=sink,
         )
+        rid = str(sink.get("run_id") or "").strip()
+        if rid:
+            result = {**result, "run_id": rid}
         return result
 
     # ── seed system jobs ──────────────────────────────────────
@@ -1322,11 +1333,15 @@ class CronScheduler:
         started_at: str,
         trigger_kind: str,
         reschedule: bool,
+        run_id_sink: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """一轮**已占位成功**的执行：返回 ``(result, status)``。
 
         ``reschedule=False``（手动 run-once）不动 ``next_run_at``；``reschedule=True``
         时把 ``duration_ms`` 写进结果（既有行为）。
+
+        ``run_id_sink`` 给出时，一旦 run 建好就把 ``run_id`` 填进去（CLI 输出 /
+        诊断读面用；不写日志、不改结果语义）。
         """
         job_id = str(job["id"])
         trigger = _carrier.normalize_trigger_kind(trigger_kind)
@@ -1363,6 +1378,8 @@ class CronScheduler:
                 now_ms=now_ms,
             )
             run_id = str(run["run_id"])
+            if run_id_sink is not None:
+                run_id_sink["run_id"] = run_id
         except Exception as exc:  # noqa: BLE001 - 建 run 失败 ⇒ 不执行任务
             logger.error("Cron job %s 建 run 失败 · cron_run_create_failed: %s", job_id, exc)
             result = {
@@ -1669,6 +1686,7 @@ class CronScheduler:
                     status=status,
                     duration_ms=duration_ms,
                     result=result,
+                    run_id=rid,
                 ),
                 flush=True,
             )

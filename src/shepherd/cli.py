@@ -257,6 +257,15 @@ def _parse_args():
     cron_stories.add_argument("job_id", nargs="?", default=None, help="Job ID (omit for all)")
     cron_stories.add_argument("--limit", type=int, default=50)
 
+    # runs —— 运行轮次只读投影（含 run_id / run 状态 / attempt 状态；0.3.1 S3-d）
+    cron_runs = cron_sub.add_parser(
+        "runs", help="Show cron run log rounds (run_id / run status / attempt)"
+    )
+    cron_runs.add_argument("job_id", nargs="?", default=None, help="Job ID (omit for all)")
+    cron_runs.add_argument("--trigger-kind", dest="trigger_kind", default=None,
+                           help="Filter by trigger kind (scheduled | manual)")
+    cron_runs.add_argument("--limit", type=int, default=20)
+
     for _action, _help in (("enable", "Enable a cron job"),
                            ("disable", "Disable a cron job"),
                            ("remove", "Remove a cron job"),
@@ -799,33 +808,50 @@ def _handle_cron(args) -> int:
     if action is None:
         print(
             "Error: missing cron action "
-            "(list|show|create|update|enable|disable|remove|run-once|audit|wakes|stories)",
+            "(list|show|runs|create|update|enable|disable|remove|run-once|audit|wakes|stories)",
             file=sys.stderr,
         )
         return 2
 
     if action == "list":
+        from .cron import read_view
+
         jobs = cron_mod.list_jobs()
         if not jobs:
             print("(no cron jobs)")
             return 0
+        latest = {
+            row["job_id"]: row
+            for row in read_view.latest_run_view([job["id"] for job in jobs])
+        }
         for job in jobs:
             running = " running" if job.get("running_since") else ""
+            last_run_id = (latest.get(job["id"]) or {}).get("run_id") or "-"
             print(
                 f"  {job['id']:22s} {job['name']:18s} {job['job_type']:8s} "
                 f"{job['schedule']:15s} {job['status']:9s} "
                 f"next={job['next_run_at'] or 'N/A':19s} "
-                f"runs={job['run_count'] or 0} fails={job['fail_count'] or 0}{running}"
+                f"runs={job['run_count'] or 0} fails={job['fail_count'] or 0}{running} "
+                f"run_id={last_run_id}"
             )
         return 0
 
     if action == "show":
+        from .cron import read_view
+
         job = cron_mod.get_job(args.job_id)
         if job is None:
             print(f"Error: cron job not found: {args.job_id}", file=sys.stderr)
             return 1
         for key, value in job.items():
             print(f"  {key:16s} {value if value is not None else ''}")
+        # 最新一轮的只读投影（旧行 run_id 为空时原样留空；不报错、不伪造）
+        latest = read_view.latest_run_view([job["id"]])
+        if latest:
+            rec = latest[0]
+            print(f"  {'last_run_id':16s} {rec.get('run_id') or ''}")
+            print(f"  {'last_run_status':16s} {rec.get('effective_status') or ''}")
+            print(f"  {'last_run_attempt':16s} {rec.get('attempt_status') or ''}")
         return 0
 
     if action == "create":
@@ -964,6 +990,34 @@ def _handle_cron(args) -> int:
                 f"key={row['binding_key'] or '-':22s} story={row['story_id']:20s} "
                 f"used={row['last_used_at'] or row['created_at']}"
             )
+        return 0
+
+    if action == "runs":
+        from .cron import read_view
+
+        try:
+            rows = read_view.list_run_view(
+                args.job_id, trigger_kind=args.trigger_kind, limit=args.limit
+            )
+        except cron_mod.CronError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if not rows:
+            print("(no run records)")
+            return 0
+        for row in rows:
+            print(
+                f"  #{row['id']:<4} {row['started_at']} "
+                f"job={row['job_id']:22s} "
+                f"trigger={str(row.get('trigger_kind') or '-'):9s} "
+                f"status={str(row.get('status') or '-'):11s} "
+                f"run_id={row.get('run_id') or '-'} "
+                f"run_state={row.get('run_state') or '-'} "
+                f"run_status={row.get('run_status') or '-'} "
+                f"attempt={row.get('attempt_status') or '-'}"
+            )
+            if row.get("error"):
+                print(f"       error: {str(row['error'])}")
         return 0
 
     if action in ("enable", "disable"):
