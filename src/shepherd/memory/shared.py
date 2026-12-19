@@ -24,6 +24,12 @@ from typing import Optional
 
 VALID_SCOPES = frozenset({"team", "user"})
 
+#: 认领中的 knock 行的 predicate（见 ``memory/knock.py::KNOCK_PREDICATE_CLAIMED``）——
+#: **不进下一轮共享记忆注入**：这条 knock 正由召回消费者（``gateway/knock_poller.py``）
+#: 通过唤醒轮交付，再当共享记忆行投一次就是重复消费。唤醒失败 / 租约过期会被放回
+#: ``knock``（那时它才重新可注入）。
+_CLAIMED_KNOCK_PREDICATE = "knock_claimed"
+
 
 class DuplicateError(ValueError):
     """Raised when a memory with identical predicate+object already exists."""
@@ -159,7 +165,10 @@ class SharedMemoryManager:
     ) -> list[SharedMemory]:
         """Fetch shared memories after the keyset cursor, visible to this agent.
 
-        Visible = scope='team' OR scope='agent:<agent_profile>'.
+        Visible = scope='team' OR scope='agent:<agent_profile>', **minus** rows whose
+        predicate is ``knock_claimed`` (a knock the wake consumer is delivering —
+        injecting it as a shared-memory line too would deliver the same knock twice,
+        see ``memory/knock.py``).
 
         Keyset pagination: ``created_at > cursor OR (created_at = cursor AND rowid > after_id)``.
         A single-value ``created_at > cursor`` comparison silently drops rows
@@ -178,11 +187,13 @@ class SharedMemoryManager:
                           source_agent, created_at
                    FROM shared_memories
                    WHERE (scope = 'team' OR scope = ?)
+                     AND predicate != ?
                      AND (created_at > ? OR (created_at = ? AND rowid > ?))
                    ORDER BY created_at ASC, rowid ASC
                    LIMIT ?""",
                 (
                     f"agent:{agent_profile}",
+                    _CLAIMED_KNOCK_PREDICATE,
                     cursor,
                     cursor,
                     int(after_id) if str(after_id or "").lstrip("-").isdigit() else 0,

@@ -110,6 +110,16 @@ async def _handler(
     if _backend is None:
         return "Error: write_signal backend not initialized — 工具未正确接入共享层"
 
+    # ── knock：**统一 knock store**（#243）──
+    # 与框架发出的 knock（issue_flow / phase_approval / avatar_queue）落同一个
+    # 可消费位置（``shared_memories`` · predicate='knock'），并由网关侧的 knock
+    # 消费者在目标**空闲**时唤醒本体。不再写 ``memories(layer='shared')``：
+    # 同一 knock 两个读源各投一次 = 重复投递（见 memory/knock.py 模块头）。
+    if signal_type == "knock":
+        return _write_knock_signal(
+            summary=summary, target_agent=target_agent, payload=payload
+        )
+
     from shepherd.memory.signal_store import ContextSignal
 
     signal = ContextSignal(
@@ -143,6 +153,42 @@ async def _handler(
         return f"✅ 信号已写入共享层 (id={memory_id}, type={signal_type})"
     except Exception as exc:
         return f"Error writing signal: {exc}"
+
+
+def _write_knock_signal(
+    *,
+    summary: str,
+    target_agent: str,
+    payload: dict | None,
+) -> str:
+    """工具发出的 knock → 统一 store（``shared_memories`` · predicate='knock'）.
+
+    ``payload`` 里的字段（除权威五键）原样进信封顶层（不丢数据）；``payload`` 可带
+    ``event`` 覆盖默认事件名（缺省 ``"knock"``）。``target_agent`` 留空 = 广播
+    （``scope='team'`` · **只投递不唤醒**）。
+    """
+    from shepherd.memory.knock import write_knock
+    from shepherd.memory.shared import DuplicateError
+
+    data = dict(payload) if isinstance(payload, dict) else {}
+    event = str(data.pop("event", "") or "")
+
+    try:
+        memory_id = write_knock(
+            target=target_agent,
+            event=event,
+            summary=summary,
+            source_agent=_source_profile,
+            extra=data,
+        )
+    except DuplicateError:
+        # 幂等：同一条 knock 已写过 ⇒ 不算失败（与 shared_memory 的幂等同口径）
+        logger.debug("write_signal: knock 已存在，跳过 · %s", summary)
+        return "✅ 信号已写入共享层 (type=knock, 幂等重复)"
+    except Exception as exc:  # noqa: BLE001 - 返回文案给工具层（不抛），与 shared_memory 同口径
+        return f"⚠️ knock 信号未落共享层：{exc}"
+
+    return f"✅ 信号已写入共享层 (id={memory_id}, type=knock)"
 
 
 def _sync_to_shared_memories(

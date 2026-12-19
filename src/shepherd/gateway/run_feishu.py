@@ -133,6 +133,8 @@ from shepherd.gateway.tool_use_enforcer import ToolUseEnforcer
 
 from shepherd.memory.gate import MemoryGate
 from shepherd.memory.capacity import CapacityManager
+from shepherd.memory.knock import render_knock_message as _render_knock_message
+from shepherd.gateway.knock_poller import run_knock_poller as _run_knock_poller
 from shepherd.gateway.review_agent import create_review_agent
 from shepherd.gateway.imprint_async import (
     ImprintDispatcher,
@@ -6477,6 +6479,120 @@ def _start_handoff_consumer() -> None:
 
 
 _start_handoff_consumer()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Knock consumer（门铃 · #243）— 目标**空闲**时唤醒本体
+# ══════════════════════════════════════════════════════════════════════
+# knock = 「留个话，再敲一下门」：话在统一 store（shared_memories ·
+# predicate='knock'，见 shepherd.memory.knock），门由 gateway/knock_poller.py 敲。
+# 语义（三种情形）与生命周期（退出 / 重连 / 租约）见该模块头；这里只做两件事：
+#   ① 造一条**合成飞书形态入站** ⇒ 与真人消息同一条管线（同 flow / 记忆闸门 /
+#      投递分层 / 出站身份）；通道 = 飞书（人类通道）⇒ ``_system_waker`` 返回空串
+#      ⇒ 跑的是**本体**（无号 / 不占额度 / 不入分身队列）。
+#   ② 用真实入站的串行队列（``_MSG_QUEUE``）投它 ⇒ 不并发打断人类那一轮。
+# 间隔：profile.yaml 的 ``deployment.knock.poll_interval``（缺省 30s）。
+
+
+def _synthetic_knock_event(user_id: str, chat_id: str, text: str, knock: dict) -> dict:
+    """把 knock 唤醒包装成**飞书形态入站**（与真事件同构 ⇒ 同一条管线）.
+
+    ⚠️ 与回注接续（:func:`_synthetic_handoff_event`）的区别：**不打汇总模式标记**
+    —— knock 是「有事等你来做」，这一轮要下场接手，不是收敛汇报。也不打
+    ``_flute_original`` 载荷（那是系统调度通道 = 分身唤醒）⇒ 判成人类通道 ⇒ 本体。
+    """
+    memory_id = str(knock.get("_memory_id") or "")
+    return {
+        "event": {
+            "message": {
+                "message_id": f"knock-{memory_id}",
+                "chat_id": chat_id,
+                "chat_type": "p2p",
+                "message_type": "text",
+                "content": json.dumps({"text": text}, ensure_ascii=False),
+            },
+            "sender": {"sender_id": {"open_id": user_id}},
+        }
+    }
+
+
+def _consume_knock(knock: dict) -> bool:
+    """宿主处理器：把一条 knock **交回本体管线**（认领已由 consumer 完成）.
+
+    认领 / 消费由 ``gateway/knock_poller.py`` 负责（CAS + 租约）：这里抛出 ⇒ 它把
+    该条 knock 放回 pending 下轮重试（不丢）；这里返回 ⇒ 它删行（不再投第二次）。
+    """
+    memory_id = str(knock.get("_memory_id") or "")
+    home = _handoff_home_channel()
+    chat_id, session_user = _handoff_landing(home, _handoff_human_user(), {"target": ""})
+    if not chat_id or not session_user:
+        # 无处可投 ⇒ **必须告警**（绝不静默），并让 consumer 放回该条 knock
+        print(
+            f"[knock] ⚠️ 无法唤醒 id={memory_id} event={knock.get('event')} — "
+            f"无落点（allowed_users={_handoff_human_user() or '未配'} "
+            f"home_channel={home or '未配'}）",
+            flush=True,
+        )
+        raise RuntimeError("knock wake has no landing chat")
+
+    text = _render_knock_message(knock)
+    sender = {"sender_id": {"open_id": session_user}}
+    raw = _synthetic_knock_event(session_user, chat_id, text, knock)
+    # 走真实入站的**串行队列**（与真人消息同一个 worker）⇒ 不与人类那一轮并发
+    _start_msg_worker()
+    _MSG_QUEUE.put((raw, f"knock-{memory_id}", chat_id, sender))
+    print(
+        f"[knock] 🔔 唤醒本体 id={memory_id} event={knock.get('event')} "
+        f"from={knock.get('from_agent') or '-'} → 落点会话已入队",
+        flush=True,
+    )
+    return True
+
+
+def _start_knock_consumer() -> None:
+    """拉起 knock 消费循环（后台守护线程 · 随网关进程生灭）.
+
+    关掉的方式：``deployment.knock.enabled=false`` ⇒ 不起线程（连一丝后台活动都没有）。
+    """
+    try:
+        _knock_cfg = (_profile_config.get("deployment", {}) or {}).get("knock", {}) or {}
+        if not bool(_knock_cfg.get("enabled", True)):
+            print(
+                f"[knock] 消费已关闭（deployment.knock.enabled=false）profile={PROFILE}",
+                flush=True,
+            )
+            return
+        interval = float(_knock_cfg.get("poll_interval", 30))
+    except Exception:  # noqa: BLE001 - 配置读不到 ⇒ 用缺省间隔，不起线程才是真故障
+        interval = 30.0
+
+    def _loop() -> None:
+        try:
+            # 等模块初始化收尾（gateway / adapter 都在 import 期建）再开扫：
+            # 首轮不该在 import 的半初始化态里醒人（手上有 pending knock 时会发生）
+            time.sleep(min(5.0, max(0.0, interval)))
+            asyncio.run(
+                _run_knock_poller(
+                    db_path=get_memory_db_path(),
+                    agent_profile=PROFILE,
+                    wake=_consume_knock,
+                    is_busy=_human_turn_pending,
+                    claimer=f"gateway:{PROFILE}",
+                    interval=interval,
+                )
+            )
+        except Exception:  # noqa: BLE001 - 线程体不得静默死掉（打印出来可定位）
+            print("[knock] consumer thread exited unexpectedly", flush=True)
+
+    threading.Thread(target=_loop, daemon=True, name="knock-consumer").start()
+    print(
+        f"[knock] 消费者已启动 — profile={PROFILE} interval={interval}s "
+        f"（空闲时唤醒本体 · 广播不唤醒）",
+        flush=True,
+    )
+
+
+_start_knock_consumer()
 
 # ── Cron scheduler（进程内调度，多实例租约排他）──
 # 开关：profile.yaml 的 deployment.cron_enabled（默认 true，来自 config_loader 内置默认）。

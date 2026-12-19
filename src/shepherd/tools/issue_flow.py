@@ -699,28 +699,25 @@ def _send_knocks(
         logger.debug("Knock: no downstream agents for phase=%s", next_phase.id)
         return []
 
-    from ..memory.shared import SharedMemoryManager
-    from ..paths import get_memory_db_path
-
-    db_path = get_memory_db_path()
-    mgr = SharedMemoryManager(db_path)
+    from ..memory.knock import EVENT_PHASE_READY, write_knock
 
     knocked: list[str] = []
+    reason = (
+        "上游阶段已完成 · Upstream phase done — your Task in "
+        f"'{next_phase.title}' is unlocked"
+    )
     for agent in downstream:
         try:
-            mgr.write(
-                scope=f"agent:{agent}",
-                predicate="knock",
-                object=json.dumps({
-                    "type": "knock",
-                    "from_agent": source_agent,
-                    "event": "phase_ready",
+            write_knock(
+                target=agent,
+                event=EVENT_PHASE_READY,
+                summary=reason,
+                source_agent=source_agent,
+                extra={
                     "story_id": story_id,
                     "phase_id": next_phase.id,
                     "phase_title": next_phase.title,
-                    "reason": f"上游阶段已完成 · Upstream phase done — your Task in '{next_phase.title}' is unlocked",
-                }, ensure_ascii=False),
-                source_agent=source_agent,
+                },
             )
             knocked.append(agent)
             logger.info("Knock sent: %s → %s (story=%s, phase=%s)", source_agent, agent, story_id, next_phase.id)

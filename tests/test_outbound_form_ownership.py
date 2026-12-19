@@ -120,7 +120,7 @@ UPSTREAM_MODULES = (
 
 class TestUpstreamUsesChannelProtocol:
     def test_no_direct_adapter_primitive_calls(self):
-        """⭐ 审批层 / 核心 / 状态层 / knock 轮询**不**直调 ``adapter.send_message*``。"""
+        """⭐ 审批层 / 核心 / 状态层 / knock 消费**不**直调 ``adapter.send_message*``。"""
         offenders: list[str] = []
         for rel in UPSTREAM_MODULES:
             text = (SRC / rel).read_text(encoding="utf-8")
@@ -131,15 +131,26 @@ class TestUpstreamUsesChannelProtocol:
         assert offenders == [], f"出站必须走通道协议：{offenders}"
 
     def test_upstream_uses_channel_entries(self):
-        """上层确实改走通道协议的两个入口（``send_rich`` / ``send_text*``）。"""
+        """上层确实改走通道协议的两个入口（``send_rich`` / ``send_text*``）。
+
+        ⚠️ 契约变更（#243）：``gateway/knock_poller.py`` **不再**是出站入口 ——
+        旧实现 ``adapter.send_text(chat_id, knock_msg)`` 只是往人类会话发一条出站消息
+        （不产生 turn、不唤醒任何人，还把 knock 当作已处理删掉）。现在 knock 消费者
+        通过「合成入站 + 网关管线」唤醒本体，本层**一条出站消息也不发**。
+        这里反向钉住它：不得再出现出站调用（否则退回「假已处理」）。
+        """
         expectations = {
             "approval/adapters.py": "send_rich_fn",
             "gateway/core.py": "self.adapter.send_text(",
             "gateway/status.py": "self.adapter.send_text_sync(",
-            "gateway/knock_poller.py": "adapter.send_text(",
         }
         for rel, needle in expectations.items():
             assert needle in (SRC / rel).read_text(encoding="utf-8"), f"{rel} 缺 {needle}"
+
+        knock_text = (SRC / "gateway/knock_poller.py").read_text(encoding="utf-8")
+        assert "send_text" not in knock_text and "send_message" not in knock_text, (
+            "knock 消费者不得出站发消息（#243：唤醒 = 合成入站进本体管线，不是发一条消息）"
+        )
 
     def test_approval_layer_does_not_name_the_primitive(self):
         """审批层连原语的名字都不该出现（只依赖**意图**与注入的富形态出口）。"""
