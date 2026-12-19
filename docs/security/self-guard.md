@@ -185,6 +185,10 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 
 ### 4.5 code-exec 只读证明（v4.0）
 
+> **v4.1 更新（#233 / #241 / #215）**：下表 ①–③ 的取源与只读证明**保留并扩展**（② 扩到
+> 惯用只读形态、取源新增非 Python 解释器）；**④ 起改为统一映射**（行为结论 × 命中范围），
+> 并新增 **⑤ 脚本文件扫描** —— 判据不再由 Python 语法形状或命令文本子串决定。
+
 **问题**：代码执行（`python3 -c` / `python3 -m` / `perl -e`）的路径可以由代码任意拼装，
 所以早期判据对这类命令**只看字符串** —— 命中 `python3 -c` 之后，拿命令全文去找保护路径，
 不看这段代码到底做什么。两个后果：
@@ -194,32 +198,66 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 - **反向误伤**：纯只读查询（`SELECT` / `PRAGMA quick_check`）被当作「可能的写」，
   一律按身份判据拦 ⇒ 与「读永远放行」冲突（§2 设计原则）。
 
-**处置**：把代码执行的判定从「看字符串」改成「**取源 + 分类**」，只对**可完整证明只读**
-的源码放行，证明不了一律维持现状（fail-closed）。
+**v4.0 处置**：把判定从「看字符串」改成「**取源 + 分类**」，只对**可完整证明只读**的源码放行。
 
-**① 取源**（`_extract_code_exec_source`）：返回 `(source, form)`。形态识别复用**同一套**
-token + heredoc 解析（不为每种写法各写一条正则），因此同一段源码的三种写法必然同源同判：
+**v4.1 收口**（#233 / #241 / #215）：v4.0 只改了「能证明只读」这一侧，其余形态仍回落到
+**文本子串**兜底 —— 由此留下三处偏差，本次一并收口：
+
+- **#233 fail-open**：`python3 purge.py` 的写目标只在脚本文件里 ⇒ 文本兜底匹配不到 ⇒
+  静默放行且**零审计行**（`self_guard_events` 一行都没有）；`bash x.sh` / `node x.js` /
+  `make` 连 code-exec 都不算 ⇒ 同样不可见；
+- **#241 通道不一致**：文本兜底把命中的**保护目录根**（`profiles/<id>`）直接交给身份判据 ⇒
+  L3 `skills/` 豁免被绕过（`check_path` 放行、`check_command` 拒绝）；
+- **#215 语法决定判定**：只读 SQL 换个写法（`for` / `with` / 变量 / f-string / `%` /
+  `expanduser`）就掉进 `unknown` ⇒ 发 P0 卡（现场统计：只读证明从未真正生效）。
+
+统一后判据只回答两件事，**与 Python 语法形状、命令文本子串都无关**：
+
+1. **行为结论** `verdict`（`read` / `write` / `unknown`）：来自 ② 的 AST 证明；取不到源码
+   （脚本文件 / `-m` / `- < file` / 引号解析失败 / 非 Python 解释器）⇒ `unknown`；
+2. **命中范围** `hits`：命令文本与脚本文件里解析成**具体路径**的保护对象，逐条过
+   `_is_protected_path`（内含 L3 豁免）⇒ 与 `check_path` **同判**。
+
+#### ① 取源（`_extract_code_exec_source`）
+
+返回 `(source, form)`。形态识别复用**同一套** token + heredoc 解析（不为每种写法各写
+一条正则），因此同一段源码的三种写法必然同源同判：
 
 - `form` 为空 ⇒ **不是**代码执行（`pgrep -af python` 这类把解释器当参数的形态不算）；
 - `form` 非空而 `source` 为空 ⇒ 确认是代码执行但**拿不到源码** ⇒ 按 `unknown` 处理
   （`-m` / `- < file` / 脚本文件 / 管道里是变量 / 引号解析失败）；**绝不读文件内容
   再执行** —— 那只是把绕过挪了个位置。
+- v4.1：非 Python 解释器 / 构建器也识别为 code-exec，形态带 family 前缀
+  （`shell:c` / `shell:script` / `shell:heredoc` / `node:e` / `node:script` /
+  `make:recipe`）—— 前缀让它们**永不进入** Python AST 证明（`bash -c 'print(1)'`
+  不会借 Python 只读证明放行），一律 `unknown`。
 
-**② 分类**（`classify_code_exec` → `read` / `write` / `unknown`）：`read` 需要**全部**满足：
+#### ② 分类（`classify_code_exec` → `read` / `write` / `unknown`）
 
-- `ast.parse` 成功，且语句只用白名单：`import sqlite3`、赋值（字面量 / 只读连接 /
-  连接方法链）、调用表达式（`execute` / `fetchone` / `fetchall` / `print` 链）。
-  循环 / 条件 / `try` / 函数 / 类 / `lambda` / `with` ⇒ `unknown`
+`read` 需要**全部**满足：
+
+- `ast.parse` 成功，且语句只用白名单（v4.1 扩到惯用只读形态）：
+  - `import sqlite3` / `import os`（`os` 只为 `os.path.expanduser` 放行）
+  - 赋值（字面量 / 只读连接 / 连接方法链 / 常量字符串）
+  - 调用表达式（`execute` / `fetchone` / `fetchall` / `fetchmany` / `cursor` / `close` / `print` 链）
+  - `for`（遍历**只读查询结果**：`execute` 调用链或已绑定的游标/值）
+  - `with`（只读连接 / 只读游标，含嵌套）
+  - `try`（`except` 类型只认 `Exception` / `sqlite3.Error`，各分支照过同一白名单）
+  - **不放宽**：`if` / `def` / `class` / `lambda` / `Pass` / 动态调用（`exec` / `eval` /
+    `__import__` / `getattr` / `os.*` 除 `expanduser`）⇒ `unknown`
+- **常量折叠**（`_ce_const_str`）：SQL 与只读 DSN 允许由**编译期常量**经 `=` / f-string /
+  `+` / `%` / `os.path.expanduser` 拼出 —— 判定看**折叠后的语句**。任何一环来自运行时
+  （`input()` / `sys.argv` / 未知变量）⇒ `unknown`；重绑定即让同名旧常量作废
+  （`sql = "SELECT 1"; sql = "DELETE …"` 的第二句是 `write`，不被旧常量掩护）
 - 数据库连接**必须是只读**：`sqlite3.connect("file:…?mode=ro", uri=True)` 或
   `immutable=1`；普通 `connect("path")` ⇒ `unknown`（可能是写）
-- SQL 必须是**常量**且只读：`SELECT` / `EXPLAIN` / 只读 `PRAGMA`（`quick_check` /
+- SQL 必须是**常量**（可折叠的）且只读：`SELECT` / `EXPLAIN` / 只读 `PRAGMA`（`quick_check` /
   `integrity_check` / `foreign_key_check` / `table_info` / `index_list` / `user_version` …）。
   出现 `INSERT/UPDATE/DELETE/DROP/ALTER/CREATE/REPLACE/ATTACH/DETACH/VACUUM/REINDEX`
   或写型 `PRAGMA`（含 `PRAGMA x = y` 赋值形态）⇒ `write`
-- 变量拼 SQL / f-string / `+` 拼接 / `%` 格式化 ⇒ `unknown`（只允许常量 SQL）；
-  SQL 词法检查前先剥离字符串字面量与注释，所以 `SELECT … WHERE note = 'DROP'`
+- SQL 词法检查前先剥离字符串字面量与注释，所以 `SELECT … WHERE note = 'DROP'`
   **不算**写
-- `open` / `exec` / `eval` / `compile` / `__import__` / `os.*` / `subprocess` / `shutil` /
+- `open` / `exec` / `eval` / `compile` / `__import__` / `subprocess` / `shutil` /
   `pathlib` / `socket` / `globals` / `locals` / `getattr` 动态调用 ⇒ 一律 `unknown`
   （即使 SQL 看着只读）
 - 只读 SQL 必须**绑定**只读连接：`conn.execute("SELECT …")` 但连接不是只读 URI ⇒ `unknown`
@@ -228,8 +266,10 @@ token + heredoc 解析（不为每种写法各写一条正则），因此同一�
 - 只读 URI 的 `mode=ro` / `immutable=1` 必须是**查询参数本身的取值**，
   `?foo=mode=ro` 只是值里含子串，不算只读；重复 / 冲突参数 ⇒ `unknown`
 
-**③ 整条命令的边界**（`_code_exec_single_unit`）：只读证明只覆盖**这段源码**，不能
-给同一条 shell 命令里的其他段借通行证。满足以下全部才允许走 `read`：
+#### ③ 整条命令的边界（`_code_exec_single_unit`）
+
+只读证明只覆盖**这段源码**，不能给同一条 shell 命令里的其他段借通行证。满足以下全部才
+允许走 `read`：
 
 - 整条命令只有一个解释器调用段（`-c` / heredoc / `-`），可带一个紧邻的
   `echo` / `printf` 字面量生产者（`echo … | python3 -`）；
@@ -241,23 +281,51 @@ token + heredoc 解析（不为每种写法各写一条正则），因此同一�
 - heredoc 必须是**加引号的定界符**（`<<'PY'`）——未加引号的 heredoc 会做
   参数展开与转义处理，一律不用于只读证明
 
-不满足 ⇒ 回落到旧的文本兜底（命中保护范围就拦），**不是**放行。
+不满足 ⇒ 不享受只读证明（按 `unknown` 处理），走 ④ 的映射。
 
-**④ 接线**（`_is_self_modify_command`）：
+#### ④ 统一映射（`_code_exec_gate` · v4.1）
 
-- `read` ＋ 命令文本命中**保护范围**（保护文件优先，其次保护目录）⇒
-  `_code_exec_read_pass_result`：`decision="allow"` ＋ `category="self_modify"`
-  ⇒ 由 `_record_admin_pass` 落一行 `self_guard_events`（**与 git 放行留痕同一口径**）。
-  reason 写「只读查询已放行 ＋ 形态 ＋ 依据（ro URI / SELECT / PRAGMA 名）＋
-  命令摘要」——摘要压到 **≤120 字符**并保留开头与结尾，**不把整段源码写进卡片**，
-  明细由 `self_guard_events` 回溯
-- `read` ＋ **未**命中保护范围 ⇒ `None`（普通只读命令不制造审计噪音）
-- `write` / `unknown` ⇒ **逐字沿用**旧判据（文本兜底 ＋ 身份判据），不放宽：
-  字符串命中保护范围就拦，未命中就 `None`
+| `verdict` | 命中保护对象 `hits` | 处置 |
+|---|---|---|
+| `read` | 是 | **allow** ＋ 审计行（ro URI + SQL 动词 + ≤120 字符命令摘要） |
+| `read` | 否 | **allow 静默**（只读不制造审计噪音） |
+| `write` | 是 | **升级**：身份 × 目标判据（approval / deny，§4.2） |
+| `write` | 否 | **allow ＋ 审计行**（`matched=code_exec:write_outside_protected`） |
+| `unknown` | 是 | **升级**：身份 × 目标判据（approval / deny，§4.2） |
+| `unknown` | 否 | **allow ＋ 审计行**（`matched=code_exec:unproven`） |
 
-**不变式**（机检见 §九）：形态同源同判；只读证明只对**单条**代码执行命令成立；
-`exec/eval` 永不因「看起来只读」放行；普通连接上的 `SELECT` 保持拦截；
-未命中保护范围的只读零留痕。
+- 后两行是 #233 的修复：**无法证明只读的代码执行再也不会无声无息** —— 「看不到」也有
+  一行 `self_guard_events`（`decision=allow`），「看到了保护对象」就按身份判据升级；
+- 升级时 `target` / `matched` 写**具体路径**（不是保护目录根）⇒ 审计 `target_class`
+  对 `profiles/<id>/skills/…` 不再误判 `profile_config`（#241）；
+- 命中范围逐路径过 `_is_protected_path`：**L3 `skills/` 豁免在 code-exec 通道同样生效**
+  ⇒ 与 `check_path` 同判；豁免路径不算命中、不升级；同一命令里若同时还有非豁免命中，
+  仍然升级（豁免不吞另一处）。
+
+#### ⑤ 脚本文件扫描（`_scan_script_file` · 只升级）
+
+`python3 x.py` / `perl x.pl` / `bash x.sh` / `node x.js` / `make`（`-f` 或 `Makefile`）
+的脚本文件做**有边界**的静态扫描：只找**保护对象命中**（同一套 `_code_exec_protected_hits`），
+命中 ⇒ 升级。
+
+- **只升级，不证明**：扫到的内容**绝不**喂给 `classify_code_exec`，脚本形态的 `source`
+  仍恒为空串（旧约束「绝不读文件内容当源码」原样保留）⇒ 不会产生 `read` 放行；
+  找不到命中 ⇒ 维持 `unknown`（走 ④ 的审计行），不会变成 allow-silent；
+- **安全边界**：路径含 shell 展开 / 通配（`$` `` ` `` `*` `?` 等）⇒ 不读；必须是常规文件；
+  ≤ 64 KiB；UTF-8 可解码。任一条不满足 ⇒ 视为「没读到」（仍是 `unknown` 审计放行，
+  不阻断）；
+- 相对脚本路径按命令里最后一个绝对 `cd` 解析，否则用进程 cwd；
+- 残留（已知限制）：脚本内**动态拼装**的保护路径（如 `chr(47)` 拼接）扫不到；超过大小
+  上限 / 编码不可解码的脚本也扫不到 —— 这两类仍是 `unknown` 审计放行，真正的物理隔离
+  见 §十。
+
+#### ⑥ 不变式（机检见 §九）
+
+形态同源同判；只读证明只对**单条**代码执行命令成立；`exec/eval` 永不因「看起来只读」放行；
+普通连接上的 `SELECT` 保持拦截；未命中保护范围的**已证明只读**零留痕；
+`unknown` 永不静默（必留一行审计行或升级）；`check_path` 与 `check_command` 对同一目标
+（含 L3 豁免区）同判。
+
 
 ---
 
@@ -387,6 +455,9 @@ python3 -m pytest tests/test_git_commit_exemption.py tests/test_git_destructive_
 # code-exec 只读证明（形态同源同判 / 只读证明才放行 / 普通连接与 exec 保持拦截 / 零噪音）
 python3 -m pytest tests/test_self_guard_code_exec.py -q
 
+# code-exec 统一判据（脚本文件命中升级 / unknown 审计留痕 / L3 豁免同判 / 惯用只读写法同判）
+python3 -m pytest tests/test_code_exec_gate.py -q
+
 # 框架内置 SOUL 铁底线
 python3 -m pytest tests/test_soul_readonly.py -q
 
@@ -427,8 +498,11 @@ python3 -m pytest tests/ -q
   `-C` / `cd` / 命令里出现的仓库路径推断）：命令里**不出现**框架仓库路径、只是 cwd 恰好在
   框架仓库的 git 写，会按「未命中保护范围」放行并留痕（`target_class=other`）——宁可少判
   也不误伤；判据更严的一侧（多保护目录同现、探针失败）一律保守回落
-- **code-exec 只读证明只覆盖可枚举的形态**（v4.0，§4.5）：证明面是「sqlite3 只读连接 ＋
-  常量只读 SQL」，其余一律 `unknown` ⇒ 保持拦截。因此 `pandas.read_sql` / `subprocess`
-  包装的查询、`bash -c 'python -c …'` 这类**嵌套一层**的形态仍走文本兜底（与 kill 闸门的
-  `bash -c 'kill …'` 是同一类残留）；`perl -e` 取到源码也必然是 `unknown`（分类器只认
-  Python AST）。代价是「读被拦」（多等一次审批），方向安全
+- **code-exec 只读证明只覆盖可枚举的形态**（v4.0 / v4.1，§4.5）：证明面是「sqlite3 只读
+  连接 ＋ 常量（可折叠）只读 SQL」，其余一律 `unknown` —— 但 v4.1 起 `unknown` **不再
+  静默**（未命中保护范围 ⇒ 审计行 `code_exec:unproven`；命中 ⇒ 按身份判据升级），脚本
+  文件（`python3 x.py` / `bash x.sh` / `node x.js` / `make`）另走有边界的**只升级**扫描。
+  残余：`pandas.read_sql` / `subprocess` 包装的查询、`bash -c 'python -c …'` 这类
+  **嵌套一层**的形态、脚本内动态拼装的保护路径、超 64 KiB 或非 UTF-8 脚本 —— 仍是
+  `unknown`（审计放行，不发卡）；`perl -e` 取到源码也必然是 `unknown`（分类器只认
+  Python AST）。要彻底关掉这一整类需要进程级物理隔离（§十 下一条），本轮不做

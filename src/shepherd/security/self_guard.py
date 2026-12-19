@@ -2037,6 +2037,20 @@ _INTERP_NAMES = frozenset({"python", "python3", "perl"}) | {
     f"python3.{minor}" for minor in range(6, 20)
 }
 
+#: 非 Python 解释器 / 构建器（v4.1 · #233）· Non-Python executors (compared on basename)
+#: 此前这些命令词走普通命令分支（只看 ``>`` 重定向与 sqlite3 CLI）⇒ ``bash purge.sh`` /
+#: ``node purge.js`` / ``make`` 里写保护对象**完全不可见**。现在统一识别为 code-exec
+#: 形态（``unknown``），走统一判据（见 :func:`_code_exec_gate`）。
+_SHELL_EXEC_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+_SCRIPT_EXEC_NAMES = frozenset({"node", "nodejs", "deno", "bun", "ruby", "php", "lua"})
+_MAKE_EXEC_NAMES = frozenset({"make", "gmake"})
+_OTHER_EXEC_NAMES = _SHELL_EXEC_NAMES | _SCRIPT_EXEC_NAMES | _MAKE_EXEC_NAMES
+
+#: 只有这些形态的源码才交给 Python AST 只读证明 · Python-only AST-provable forms.
+#: 非 Python 解释器的内联源码（``bash -c`` / ``node -e``）形态自带 ``family:`` 前缀 ⇒
+#: 不在本集合内 ⇒ 一律 ``unknown``（绝不拿 Python 语法去判 shell 代码）。
+_PYTHON_INLINE_FORMS = frozenset({"c", "heredoc", "stdin"})
+
 #: heredoc 起始标记 · Heredoc marker: ``<<'PY'`` / ``<<-PY`` / ``<<"EOF"``
 _RE_HEREDOC = re.compile(r"<<-?\s*(?P<q>['\"]?)(?P<delim>[A-Za-z_][A-Za-z0-9_]*)(?P=q)")
 
@@ -2134,6 +2148,132 @@ def _interp_invocation(tokens: list[str]) -> Optional[tuple[str, str]]:
             continue
         return "script", ""
     return "stdin", ""
+
+
+def _other_exec_invocation(tokens: list[str]) -> Optional[tuple[str, str]]:
+    """非 Python 解释器 / 构建器调用 → ``(形态, 内联源码)``；不是 ⇒ None（v4.1 · #233）.
+
+    形态带 family 前缀（``shell:c`` / ``shell:script`` / ``shell:stdin`` /
+    ``node:e`` / ``node:script`` / ``make:recipe``），**不与 Python 形态混用** ——
+    调用方据此保证非 Python 源码永不进入 Python AST 只读证明（一律 ``unknown``）。
+    内联源码只认显式求值开关（``bash -c`` / ``node -e``），其余形态源码为空串。
+    """
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _CMD_PREFIX_WORDS or _RE_ENV_ASSIGN.fullmatch(tok):
+            i += 1
+            continue
+        break
+    if i >= len(tokens):
+        return None
+    name = os.path.basename(tokens[i])
+    if name not in _OTHER_EXEC_NAMES:
+        return None
+    rest = tokens[i + 1:]
+    if name in _MAKE_EXEC_NAMES:
+        return "make:recipe", ""
+    family = "shell" if name in _SHELL_EXEC_NAMES else "node"
+    k = 0
+    while k < len(rest):
+        tok = rest[k]
+        if family == "shell" and tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            # ``-c`` / ``-lc`` / ``-xc``：内联源码在下一个 token
+            return "shell:c", (rest[k + 1] if k + 1 < len(rest) else "")
+        if family == "node" and tok in ("-e", "--eval"):
+            return "node:e", (rest[k + 1] if k + 1 < len(rest) else "")
+        if family == "node" and tok.startswith("--eval="):
+            return "node:e", tok.split("=", 1)[1]
+        if tok == "-":
+            return f"{family}:stdin", ""
+        if tok.startswith("-"):
+            k += 1
+            continue
+        return f"{family}:script", ""
+    return f"{family}:stdin", ""
+
+
+def _exec_script_operand(tokens: list[str]) -> str:
+    """解释器 / 构建器调用的**脚本文件操作数**（跳过选项）· Script operand of an exec call.
+
+    供脚本文件扫描（:func:`_scan_script_file`）定位要读的文件；内联形态
+    （``-c`` / ``-e`` / ``-``）⇒ 空串（没有脚本文件可扫）。``make`` 取 ``-f`` /
+    ``--file`` 或默认 ``Makefile``。
+    """
+    i = 0
+    while i < len(tokens) and (
+        tokens[i] in _CMD_PREFIX_WORDS or _RE_ENV_ASSIGN.fullmatch(tokens[i])
+    ):
+        i += 1
+    if i >= len(tokens):
+        return ""
+    name = os.path.basename(tokens[i])
+    rest = tokens[i + 1:]
+    if name in _MAKE_EXEC_NAMES:
+        makefile = ""
+        directory = ""
+        k = 0
+        while k < len(rest):
+            tok = rest[k]
+            if tok in ("-f", "--file") and k + 1 < len(rest):
+                makefile = rest[k + 1]
+                k += 2
+                continue
+            if tok.startswith("--file="):
+                makefile = tok.split("=", 1)[1]
+            elif tok.startswith("-f") and len(tok) > 2:
+                makefile = tok[2:]
+            elif tok in ("-C", "--directory") and k + 1 < len(rest):
+                directory = rest[k + 1]
+                k += 2
+                continue
+            elif tok.startswith("--directory="):
+                directory = tok.split("=", 1)[1]
+            k += 1
+        makefile = makefile or "Makefile"
+        return os.path.join(directory, makefile) if directory else makefile
+    if name in _SHELL_EXEC_NAMES:
+        k = 0
+        while k < len(rest):
+            tok = rest[k]
+            if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                return ""
+            if tok in ("-o", "+o"):
+                k += 2
+                continue
+            if tok.startswith(("-", "+")):
+                k += 1
+                continue
+            return tok
+        return ""
+    if name in _SCRIPT_EXEC_NAMES:
+        for k, tok in enumerate(rest):
+            if tok in ("-e", "--eval") or tok.startswith("--eval="):
+                return ""
+            if tok.startswith("-"):
+                continue
+            return tok
+        return ""
+    # python / perl
+    k = 0
+    while k < len(rest):
+        tok = rest[k]
+        if tok == "-":
+            return ""
+        if name == "perl":
+            if tok.startswith("-") and "e" in tok[1:]:
+                return ""
+            if tok.startswith("-"):
+                k += 1
+                continue
+            return tok
+        if tok.startswith(("-c", "-m")):
+            return ""
+        if tok.startswith("-"):
+            k += 2 if tok in _INTERP_VALUE_OPTIONS else 1
+            continue
+        return tok
+    return ""
 
 
 def _split_heredoc_units(command: str) -> list[tuple[str, Optional[str], bool]]:
@@ -2269,7 +2409,7 @@ def _code_exec_single_unit(command: str) -> bool:
             toks = _unit_tokens(seg)
             if toks is None:
                 return False
-            if _interp_invocation(toks) is not None:
+            if _interp_invocation(toks) is not None or _other_exec_invocation(toks) is not None:
                 if _has_shell_expansion(seg):
                     # ``python3 -c "print('$X')"``：双引号/裸参数里的 $ 会被
                     # shell 先展开，源码 ≠ 实际执行内容 ⇒ 不能证明只读
@@ -2302,7 +2442,9 @@ def _extract_code_exec_source(command: str) -> tuple[str, str]:
     覆盖形态（同一套 token/heredoc 解析，不为每种写法各写一条正则）：
     ``python3 -c …`` · ``python3 - <<'PY' … PY`` · ``python3 <<'PY'`` ·
     ``echo '{code}' | python3 -`` · ``printf '%s' '{code}' | python3 -`` ·
-    ``perl -e …`` · ``perl -c …``。
+    ``perl -e …`` · ``perl -c …``，以及 v4.1（#233）的非 Python 解释器 /
+    构建器形态 ``bash x.sh`` / ``bash -c …`` / ``node x.js`` / ``make``
+    （形态带 ``shell:`` / ``node:`` / ``make:`` 前缀 ⇒ 一律 ``unknown``）。
     """
     if not command or not command.strip():
         return "", ""
@@ -2318,6 +2460,16 @@ def _extract_code_exec_source(command: str) -> tuple[str, str]:
                 continue
             inv = _interp_invocation(toks)
             if inv is None:
+                other = _other_exec_invocation(toks)
+                if other is None:
+                    continue
+                oform, osrc = other
+                if oform.endswith(":stdin") and body is not None:
+                    found.append((oform[: -len("stdin")] + "heredoc", body))
+                    continue
+                if oform.endswith(":stdin") and not osrc:
+                    osrc = _literal_stdin_source(segs[pos - 1] if pos else "")
+                found.append((oform, osrc))
                 continue
             form, source = inv
             if form == "stdin" and body is not None:
@@ -2468,31 +2620,143 @@ _ALLOWED_CALL_NAMES = frozenset({"print"})
 
 @dataclass
 class _CodeExecState:
-    """分类过程的状态（名字 → 绑定类型；只读连接是否已建立；SQL 动词标签）."""
+    """分类过程的状态（名字 → 绑定类型；常量字符串；只读连接是否已建立；SQL 动词标签）.
+
+    v4.1（#215）：新增 ``consts``（名字 → 常量字符串）。SQL / 只读 URI 允许由**常量**
+    经 ``=`` / f-string / ``+`` / ``%`` / ``os.path.expanduser`` 折叠而来 —— 判定看
+    的是折叠后的实际语句，而不是源码写成什么形状。
+    """
 
     kinds: dict[str, str] = field(default_factory=dict)
+    consts: dict[str, str] = field(default_factory=dict)
     readonly_connect: bool = False
     verbs: list[str] = field(default_factory=list)
     write_hits: list[str] = field(default_factory=list)
 
 
+def _ce_is_expanduser(node: ast.expr) -> bool:
+    """``os.path.expanduser(…)`` 调用（唯一的非 sqlite3 放行调用）· expanduser call check.
+
+    v4.1（#215）：``os.path.expanduser('~/.shepherd/data/…')`` 是只读 URI 的常见写法，
+    此前因 ``os.*`` 一律拒绝而被判 ``unknown`` ⇒ 发卡。这里只认 **这一个** 纯字符串
+    变换：``import os`` 也只为它放行（其余 ``os.*`` 仍是 ``unknown``）。
+    """
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if not isinstance(func, ast.Attribute) or func.attr != "expanduser":
+        return False
+    path_attr = func.value
+    if not isinstance(path_attr, ast.Attribute) or path_attr.attr != "path":
+        return False
+    owner = path_attr.value
+    return isinstance(owner, ast.Name) and owner.id == "os"
+
+
+def _ce_const_str(node: ast.expr, state: _CodeExecState) -> Optional[str]:
+    """常量字符串折叠（字面量 / 常量名 / f-string / ``+`` / ``%`` / expanduser）.
+
+    **闭合**才算：任何一环不是编译期常量 ⇒ None（证不出来，调用方按 unknown 处置）。
+    只有折叠结果参与 SQL / URI 判定 ⇒ ``table = sys.argv[1]`` 这类动态来源永远是
+    unknown（不放宽）。
+    """
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.Name):
+        return state.consts.get(node.id)
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            elif (
+                isinstance(part, ast.FormattedValue)
+                and part.conversion == -1
+                and part.format_spec is None
+            ):
+                folded = _ce_const_str(part.value, state)
+                if folded is None:
+                    return None
+                parts.append(folded)
+            else:
+                return None
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _ce_const_str(node.left, state)
+        right = _ce_const_str(node.right, state)
+        if left is None or right is None:
+            return None
+        return left + right
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return _ce_percent_format(node, state)
+    if _ce_is_expanduser(node):
+        call = node if isinstance(node, ast.Call) else None
+        if call is None or call.keywords or len(call.args) != 1:
+            return None
+        arg = _ce_const_str(call.args[0], state)
+        if arg is None:
+            return None
+        try:
+            return os.path.expanduser(arg)
+        except Exception:  # pragma: no cover - expanduser 对 str 不会抛
+            return None
+    return None
+
+
+def _ce_literal_value(node: ast.expr, state: _CodeExecState) -> Optional[object]:
+    """``%`` 格式化的右侧取值（常量 str / 常量名 / 标量字面量 / 元组）."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, int, float)):
+        return node.value
+    if isinstance(node, ast.Name):
+        return state.consts.get(node.id)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        vals = []
+        for elt in node.elts:
+            v = _ce_literal_value(elt, state)
+            if v is None or isinstance(v, list):
+                return None
+            vals.append(v)
+        return tuple(vals)
+    return None
+
+
+def _ce_percent_format(node: ast.BinOp, state: _CodeExecState) -> Optional[str]:
+    """``"… %s" % 常量`` 折叠（只在能安全算出结果时）· Constant ``%`` formatting fold."""
+    template = _ce_const_str(node.left, state)
+    if template is None:
+        return None
+    value = _ce_literal_value(node.right, state)
+    if value is None:
+        return None
+    try:
+        folded = template % value
+    except (TypeError, ValueError, KeyError):
+        return None
+    return folded if isinstance(folded, str) else None
+
+
 def _ce_import_ok(node: ast.stmt) -> bool:
-    """只允许 ``import sqlite3``（``from … import`` 一律证不出来）."""
+    """只允许 ``import sqlite3`` / ``import os``（``from … import`` 一律证不出来）.
+
+    ``import os`` 只为 :func:`_ce_is_expanduser` 放行；``os`` 的其他任何用法都不在白名单。
+    """
     if isinstance(node, ast.ImportFrom):
         return False
     if not isinstance(node, ast.Import):
         return False
     return all(
-        alias.name == "sqlite3" and alias.asname in (None, "sqlite3")
+        alias.name in ("sqlite3", "os") and alias.asname in (None, alias.name)
         for alias in node.names
     )
 
 
-def _ce_connect_readonly(call: ast.Call) -> bool:
+def _ce_connect_readonly(call: ast.Call, state: _CodeExecState) -> bool:
     """``sqlite3.connect(…)`` 是否是**只读**连接 · Is this a read-only connection?
 
-    必要条件（全满足）：``uri=True`` + 字面量 ``file:…`` DSN 里带 ``mode=ro`` 或
-    ``immutable=1``。普通 ``connect("path")`` ⇒ 可能写 ⇒ 证不出来。
+    必要条件（全满足）：``uri=True`` + 常量折叠后的 DSN 是 ``file:…`` 且带
+    ``mode=ro`` 或 ``immutable=1``。普通 ``connect("path")`` ⇒ 可能写 ⇒ 证不出来。
+    v4.1（#215）：DSN 允许常量折叠（变量 / f-string / ``+`` / ``os.path.expanduser``），
+    折叠后仍必须字面以 ``file:`` 开头且查询参数精确为只读模式。
     """
     func = call.func
     if not isinstance(func, ast.Attribute) or func.attr != "connect":
@@ -2506,17 +2770,18 @@ def _ce_connect_readonly(call: ast.Call) -> bool:
     if not (isinstance(uri, ast.Constant) and uri.value is True):
         return False
     for kw in call.keywords:
-        if kw.arg != "uri" and not isinstance(kw.value, ast.Constant):
+        if kw.arg != "uri" and _ce_const_str(kw.value, state) is None and not isinstance(
+            kw.value, ast.Constant
+        ):
             return False
     if not call.args:
         return False
-    target = call.args[0]
-    if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
+    dsn = _ce_const_str(call.args[0], state)
+    if dsn is None:
         return False
     for extra in call.args[1:]:
-        if not isinstance(extra, ast.Constant):
+        if not isinstance(extra, ast.Constant) and _ce_const_str(extra, state) is None:
             return False
-    dsn = target.value
     if not dsn.startswith("file:"):
         return False
     # 只认 URI 查询参数里的**精确**取值：``?foo=mode=ro`` 不是只读模式，
@@ -2562,6 +2827,19 @@ def _ce_value_ok(node: ast.expr, state: _CodeExecState) -> bool:
         )
     if isinstance(node, ast.Call):
         return _ce_call_ok(node, state)
+    if isinstance(node, ast.JoinedStr):
+        # ``print(f"{n} rows")``：插值部分同样要过白名单
+        for part in node.values:
+            if isinstance(part, ast.Constant):
+                continue
+            if isinstance(part, ast.FormattedValue):
+                if part.conversion != -1 or part.format_spec is not None:
+                    return False
+                if not _ce_value_ok(part.value, state):
+                    return False
+                continue
+            return False
+        return True
     return False
 
 
@@ -2588,7 +2866,7 @@ def _ce_call_ok(node: ast.Call, state: _CodeExecState) -> bool:
         return (
             isinstance(receiver, ast.Name)
             and receiver.id == "sqlite3"
-            and _ce_connect_readonly(node)
+            and _ce_connect_readonly(node, state)
         )
     root = _ce_root_name(receiver)
     if not root or root not in state.kinds:
@@ -2605,11 +2883,11 @@ def _ce_call_ok(node: ast.Call, state: _CodeExecState) -> bool:
             return False                      # 只读 SQL **必须**绑定只读连接
         if kind not in ("conn", "cursor"):
             return False                      # 不是连接/游标（如普通变量）⇒ 证不出来
-        if not node.args or not isinstance(node.args[0], ast.Constant):
-            return False                      # 只允许**常量** SQL
-        sql = node.args[0].value
-        if not isinstance(sql, str):
+        if not node.args:
             return False
+        sql = _ce_const_str(node.args[0], state)
+        if sql is None:
+            return False                      # 只允许**常量**（可常量折叠的）SQL
         # 参数化查询的参数也必须过白名单：否则 ``execute("SELECT 1",
         # os.system("…"))`` 会用「SQL 是 SELECT」掩护一次代码执行。
         if not all(_ce_value_ok(a, state) for a in node.args[1:]):
@@ -2631,44 +2909,145 @@ def _ce_call_ok(node: ast.Call, state: _CodeExecState) -> bool:
     return not node.keywords and all(_ce_value_ok(a, state) for a in node.args)
 
 
+def _ce_bind_target(target: ast.expr, state: _CodeExecState, kind: str = "value") -> bool:
+    """绑定赋值 / 循环 / with 目标（一律降为给定 kind，常量绑定同时失效）.
+
+    重绑定即让同名旧常量作废 —— 否则 ``sql = "SELECT 1"; sql = "DELETE …"`` 的
+    第二句会被第一句的常量掩护（放过写语句）。
+    """
+    if isinstance(target, ast.Name):
+        state.consts.pop(target.id, None)
+        state.kinds[target.id] = kind
+        return True
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return all(_ce_bind_target(e, state, kind) for e in target.elts)
+    if isinstance(target, ast.Starred):
+        return _ce_bind_target(target.value, state, kind)
+    return False
+
+
 def _ce_assign_ok(st: ast.Assign, state: _CodeExecState) -> bool:
-    """赋值只允许字面量 / 只读连接 / 连接方法链（``cursor`` · ``execute().fetchall()``）."""
+    """赋值只允许字面量 / 只读连接 / 连接方法链 / 常量字符串（可折叠 SQL · URI）."""
     if len(st.targets) != 1 or not isinstance(st.targets[0], ast.Name):
         return False
     name = st.targets[0].id
     value = st.value
-    if isinstance(value, ast.Call) and _ce_connect_readonly(value):
-        state.kinds[name] = "conn"
+    if isinstance(value, ast.Call) and _ce_connect_readonly(value, state):
+        _ce_bind_target(st.targets[0], state, "conn")
         state.readonly_connect = True
         return True
     if isinstance(value, ast.Call):
         func = value.func
-        if isinstance(func, ast.Attribute) and func.attr == "cursor":
-            if _ce_call_ok(value, state):
-                state.kinds[name] = "cursor"
-                return True
-            return False
-        if isinstance(func, ast.Attribute) and func.attr == "execute":
+        if isinstance(func, ast.Attribute) and func.attr in ("cursor", "execute"):
             # ``rows = conn.execute("SELECT …")``：execute 本身已过白名单（含只读
             # SQL 校验），结果绑定为游标，后续 ``rows.fetchall()`` 才可继续证明。
             if _ce_call_ok(value, state):
-                state.kinds[name] = "cursor"
+                _ce_bind_target(st.targets[0], state, "cursor")
                 return True
             return False
+    folded = _ce_const_str(value, state)
+    if folded is not None:
+        _ce_bind_target(st.targets[0], state, "value")
+        state.consts[name] = folded
+        return True
     if not _ce_value_ok(value, state):
         return False
-    state.kinds[name] = "value"
+    _ce_bind_target(st.targets[0], state, "value")
     return True
 
 
+def _ce_block_ok(body: list[ast.stmt], state: _CodeExecState) -> bool:
+    """语句块逐条过白名单（不短路：写 SQL 命中要照样记进 ``write_hits``）."""
+    ok = True
+    for sub in body:
+        if not _ce_stmt_ok(sub, state):
+            ok = False
+    return ok
+
+
+def _ce_exc_type_ok(node: ast.expr) -> bool:
+    """``except`` 的类型：``Exception`` / ``sqlite3.Error``（或其元组）."""
+    if isinstance(node, ast.Name):
+        return node.id == "Exception"
+    if isinstance(node, ast.Attribute):
+        owner = node.value
+        return isinstance(owner, ast.Name) and owner.id == "sqlite3"
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return all(_ce_exc_type_ok(e) for e in node.elts)
+    return False
+
+
+def _ce_for_iter_ok(node: ast.expr, state: _CodeExecState) -> bool:
+    """``for … in`` 的可迭代对象：只读查询结果（execute 调用链或已绑定的游标/值）."""
+    if isinstance(node, ast.Name):
+        return state.kinds.get(node.id) in ("cursor", "value")
+    if isinstance(node, ast.Call):
+        return _ce_call_ok(node, state)
+    return False
+
+
+def _ce_with_ok(st: ast.stmt, state: _CodeExecState) -> bool:
+    """``with``：上下文表达式必须是只读连接或只读调用链（``with sqlite3.connect(ro) as con``）."""
+    if not isinstance(st, ast.With):
+        return False
+    for item in st.items:
+        expr = item.context_expr
+        if isinstance(expr, ast.Call) and _ce_connect_readonly(expr, state):
+            if item.optional_vars is not None and not _ce_bind_target(
+                item.optional_vars, state, "conn"
+            ):
+                return False
+            state.readonly_connect = True
+            continue
+        if not (isinstance(expr, ast.Call) and _ce_call_ok(expr, state)):
+            return False
+        if item.optional_vars is not None:
+            kind = (
+                "cursor"
+                if isinstance(expr.func, ast.Attribute) and expr.func.attr == "execute"
+                else "value"
+            )
+            if not _ce_bind_target(item.optional_vars, state, kind):
+                return False
+    return _ce_block_ok(st.body, state)
+
+
 def _ce_stmt_ok(st: ast.stmt, state: _CodeExecState) -> bool:
-    """语句白名单：``import sqlite3`` / 赋值 / 调用表达式 —— 其余一律证不出来."""
+    """语句白名单（v4.1 · #215 扩到惯用只读形态）.
+
+    允许：``import sqlite3/os`` · 赋值 · 调用表达式 · ``for``（遍历只读结果）·
+    ``with``（只读连接/游标）· ``try``（分支照过同一白名单）。
+    **不放宽**：``if`` / ``def`` / ``class`` / ``lambda`` / 动态调用（``exec``/``eval``/
+    ``__import__``/``getattr``）一律证不出来 ⇒ ``unknown``。
+    """
     if isinstance(st, (ast.Import, ast.ImportFrom)):
         return _ce_import_ok(st)
     if isinstance(st, ast.Assign):
         return _ce_assign_ok(st, state)
     if isinstance(st, ast.Expr):
         return isinstance(st.value, ast.Call) and _ce_call_ok(st.value, state)
+    if isinstance(st, ast.For):
+        if not _ce_for_iter_ok(st.iter, state):
+            return False
+        if not _ce_bind_target(st.target, state, "value"):
+            return False
+        # 先校验 body 再校验 else 分支（两者都要过白名单；不短路以收集 write_hits）
+        body_ok = _ce_block_ok(st.body, state)
+        else_ok = _ce_block_ok(st.orelse, state)
+        return body_ok and else_ok
+    if isinstance(st, ast.With):
+        return _ce_with_ok(st, state)
+    if isinstance(st, ast.Try):
+        ok = _ce_block_ok(st.body, state)
+        for handler in st.handlers:
+            if handler.type is not None and not _ce_exc_type_ok(handler.type):
+                ok = False
+            if handler.name:
+                _ce_bind_target(ast.Name(id=handler.name, ctx=ast.Store()), state, "value")
+            ok = _ce_block_ok(handler.body, state) and ok
+        ok = _ce_block_ok(st.orelse, state) and ok
+        ok = _ce_block_ok(st.finalbody, state) and ok
+        return ok
     return False
 
 
@@ -2730,8 +3109,265 @@ def _command_summary(command: str, limit: int = 120) -> str:
     return f"{text[:head]}…{text[-tail:]}"
 
 
+# ── v4.1 统一 code-exec 判据 · Unified code-exec gate（#233 · #241 · #215）──────
+# 真源 · Source of truth: docs/security/self-guard.md §4.5
+#
+# v4.0 只在「能证明只读」时改变判定，其余形态维持旧的**文本子串**兜底 —— 由此产生三类
+# 偏差，本次一并收口：
+#   · #233 fail-open：``python3 purge.py`` 的写目标只在脚本文件里 ⇒ 文本兜底匹配不到
+#     ⇒ 静默放行且**零审计行**；``bash x.sh`` / ``node x.js`` / ``make`` 连 code-exec
+#     都不算 ⇒ 同样不可见。
+#   · #241 通道不一致：文本兜底把命中的**保护目录根**（``profiles/<id>``）直接交给身份
+#     判据 ⇒ L3 ``skills/`` 豁免被绕过（``check_path`` 放行、``check_command`` 拒绝）。
+#   · #215 语法决定判定：只读 SQL 换个写法（``for`` / ``with`` / 变量 / f-string /
+#     ``expanduser``）就掉进 ``unknown`` ⇒ 发 P0 卡。
+#
+# 统一后的判据只回答两件事（与 Python 语法形状、命令文本子串都无关）：
+#   1. **行为结论** ``verdict``（``read`` / ``write`` / ``unknown``，来自 v4.0 AST 证明
+#      及其 v4.1 展开；取不到源码 ⇒ ``unknown``）；
+#   2. **命中范围** ``hits``（命令文本与脚本文件里**解析成具体路径**的保护对象；逐路径
+#      过 :func:`_is_protected_path` ⇒ L3 豁免与 ``check_path`` 同判）。
+# 映射 · Mapping（真源 §4.5 ③）：
+#   read   × 命中        ⇒ allow + 审计（ro URI + SQL 动词）
+#   read   × 未命中      ⇒ allow 静默（只读不制造审计噪音；整条命令非单一单元时不成立）
+#   write  × 命中        ⇒ 升级：身份 × 目标判据（approval / deny）
+#   write  × 未命中      ⇒ allow + 审计（``code_exec_write_outside_scope``）
+#   unknown× 命中        ⇒ 升级：身份 × 目标判据（approval / deny）
+#   unknown× 未命中      ⇒ allow + 审计（``code_exec_unproven``）
+# 末两行就是 #233 的修复：**无法证明只读的代码执行再也不会无声无息** —— 「看不到」也有
+# 审计行（``self_guard_events``），「看到了保护对象」就按身份判据升级。
+
+#: 路径 token 的终止字符（从保护目录命中处向后读到完整路径）· Path-token terminator set
+_PATH_TOKEN_STOP = frozenset(" \t\r\n'\"`()[]{};,|&<>=?%$*\\")
+
+#: 脚本扫描的安全边界：文件大小上限（64 KiB）· Script-scan size bound
+_SCRIPT_SCAN_MAX_BYTES = 64 * 1024
+
+#: 未命中保护范围时审计用的 ``matched`` 标签 · Audit labels for audited pass-through
+_MATCH_CODE_EXEC_UNPROVEN = "code_exec:unproven"
+_MATCH_CODE_EXEC_WRITE = "code_exec:write_outside_protected"
+
+
+def _extend_path_token(text: str, start: int, end: int) -> str:
+    """从命中位置向后取**完整路径 token** · Extend a match to the full path token.
+
+    只取 ``_PATH_TOKEN_STOP`` 之前的连续字符（引号 / 空白 / 括号 / shell 元字符都算
+    终止）⇒ 前面是 ``profiles/<id>``、后面是 ``/skills/x/SKILL.md`` 时能拿到整条目标
+    路径，L3 豁免判定才有意义（#241）。
+    """
+    i = end
+    while i < len(text) and text[i] not in _PATH_TOKEN_STOP:
+        i += 1
+    return text[start:i]
+
+
+def _code_exec_protected_hits(text: str) -> list[tuple[str, str]]:
+    """文本里**实际出现**的保护对象（解析到具体路径）· Concrete protected hits in text.
+
+    返回 ``[(路径, "file" | "dir"), …]``（去重、保护文件在前）。
+
+    与旧文本兜底的区别（#241）：旧判据 ``if d in command`` 直接把**保护目录根**当目标
+    交给身份判据 ⇒ ``profiles/<id>/skills/…`` 被判 ``profile_config`` 而拒绝；这里把
+    命中扩展到完整路径 token 后逐条过 :func:`_is_protected_path`（内含 L3 豁免）⇒
+    与 ``check_path`` **同判**。豁免路径不算命中（不升级）；非豁免路径按真实目标分类。
+    """
+    hits: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(path: str, kind: str) -> None:
+        if path and path not in seen:
+            seen.add(path)
+            hits.append((path, kind))
+
+    for d in SelfIdentity.protected_dirs():
+        if not d:
+            continue
+        start = 0
+        while True:
+            idx = text.find(d, start)
+            if idx < 0:
+                break
+            start = idx + len(d)
+            token = _extend_path_token(text, idx, idx + len(d))
+            if _is_protected_file(token):
+                _add(token, "file")
+                continue
+            if _is_protected_path(token):
+                _add(token, "dir")
+    f_hit = _protected_file_hits_in_text(text)
+    if f_hit:
+        _add(f_hit, "file")
+    # 保护文件优先（铁底线先于保护目录，与既有次序一致）
+    hits.sort(key=lambda h: 0 if h[1] == "file" else 1)
+    return hits
+
+
+def _command_workdir(command: str) -> Optional[str]:
+    """命令里最后一个**绝对** ``cd`` 目标（相对脚本路径的解析基准）· Last absolute cd."""
+    cwd: Optional[str] = None
+    for seg in _split_segments(command):
+        if _segment_verb(seg) != "cd":
+            continue
+        m = re.match(r"^\s*(?:sudo\s+)?cd\s+(\S+)", seg)
+        if not m:
+            continue
+        resolved = _resolve_target(m.group(1), None)
+        if resolved and resolved.startswith("/"):
+            cwd = resolved
+    return cwd
+
+
+def _code_exec_script_targets(command: str) -> list[str]:
+    """命令里被解释器 / 构建器执行的**脚本文件路径** · Script files executed by the command."""
+    targets: list[str] = []
+    for head, _body, _expanded in _split_heredoc_units(command):
+        for seg in _split_segments(head):
+            toks = _unit_tokens(seg)
+            if not toks:
+                continue
+            if _interp_invocation(toks) is None and _other_exec_invocation(toks) is None:
+                continue
+            operand = _exec_script_operand(toks)
+            if operand:
+                targets.append(operand)
+    return list(dict.fromkeys(targets))
+
+
+def _scan_script_file(
+    script: str, cwd: Optional[str],
+) -> tuple[list[tuple[str, str]], bool]:
+    """**只升级**的脚本静态扫描 → ``(命中列表, 是否读到文件)`` · Escalation-only scan.
+
+    为什么读脚本不违反旧的「绝不读文件内容当源码」约束：
+
+    - 这里读到内容**只用于发现保护对象**（升级证据），**绝不**喂给
+      :func:`classify_code_exec` / ``_extract_code_exec_source`` —— 脚本形态的
+      ``source`` 仍恒为空串（旧测试与旧契约原样保留），不会产生 ``read`` 放行；
+    - 扫描**只会收紧**（找到命中 ⇒ 走身份判据升级），找不到 ⇒ 维持 ``unknown``；
+    - 安全边界：路径含 shell 展开 / 通配（``$`` `` ` `` ``*`` ``?`` 等）⇒ 不读；
+      必须是常规文件；≤ :data:`_SCRIPT_SCAN_MAX_BYTES`（64 KiB）；UTF-8 可解码。
+      任何一条不满足 ⇒ 按「没读到」处理（不阻断，仍走 ``unknown`` 审计通道）。
+    """
+    if not script or any(ch in script for ch in "$`*?<>|&;()"):
+        return [], False
+    path = script
+    if not path.startswith(("/", "~")):
+        path = os.path.join(cwd or os.getcwd(), path)
+    try:
+        path = os.path.expanduser(path)
+        if not os.path.isfile(path):
+            return [], False
+        if os.path.getsize(path) > _SCRIPT_SCAN_MAX_BYTES:
+            return [], False
+        with open(path, "rb") as fh:
+            raw = fh.read(_SCRIPT_SCAN_MAX_BYTES + 1)
+        if len(raw) > _SCRIPT_SCAN_MAX_BYTES:
+            return [], False
+        content = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return [], False
+    return _code_exec_protected_hits(content), True
+
+
+def _code_exec_pass_result(form: str, verdict: str, summary: str) -> GuardResult:
+    """未命中保护范围的代码执行 ⇒ **放行但留痕** · Audited pass-through (no protected hit).
+
+    ``decision="allow"`` ＋ ``category="self_modify"`` ⇒ :func:`_record_admin_pass` 落一行
+    ``self_guard_events``。「看不到的保护对象」从此有据可查（#233 的可观测半边）。
+    """
+    from ..locales import LocaleManager
+
+    actor, role = _actor_identity()
+    mode = _actor_mode()
+    key = (
+        "security.code_exec_write_pass" if verdict == "write"
+        else "security.code_exec_unproven_pass"
+    )
+    try:
+        text = LocaleManager().t(key, form=form, verdict=verdict, summary=summary)
+    except Exception:  # pragma: no cover - 文案缺 key 不得改变判定
+        text = f"code exec pass-through (no protected target): form={form} verdict={verdict} summary={summary}"
+    matched = _MATCH_CODE_EXEC_WRITE if verdict == "write" else _MATCH_CODE_EXEC_UNPROVEN
+    return GuardResult(
+        blocked=False, category="self_modify", decision="allow",
+        reason=(
+            f"{text} [operator={actor} role={role} mode={mode}"
+            f" target_class={_TARGET_OTHER} target=outside-protected]"
+        ),
+        matched=matched, mode=mode,
+        operator=actor, operator_role=role, target_class=_TARGET_OTHER,
+    )
+
+
+def _code_exec_escalate(
+    verdict: str, hits: list[tuple[str, str]],
+) -> GuardResult:
+    """命中保护对象 ⇒ 按「身份 × 目标」升级（逐命中取最强一档）· Escalate by identity matrix."""
+    detail_by_verdict = {
+        "write": "代码执行写操作命中保护对象 · code exec write hits protected target",
+        "read": "代码执行命中保护对象 · code exec hits protected target",
+        "unknown": "代码执行无法证明只读且命中保护对象 · code exec (unproven) hits protected target",
+    }
+    detail = detail_by_verdict.get(verdict, detail_by_verdict["unknown"])
+    best: Optional[GuardResult] = None
+    for path, kind in hits:
+        verb = (
+            "受保护文件 · protected file" if kind == "file" else "保护目录 · protected dir"
+        )
+        best = _stronger_verdict(
+            best,
+            _self_modify_result(
+                "terminal", f"{detail}: {path} ({verb})",
+                matched=path, target=path, hit_kind=kind,
+            ),
+        )
+    assert best is not None
+    return best
+
+
+def _code_exec_gate(
+    command: str, code_source: str, code_form: str,
+) -> Optional[GuardResult]:
+    """统一 code-exec 判据 · Unified code-exec gate（v4.1 · #233 · #241 · #215）.
+
+    Mapping 见本节顶部注释与 docs/security/self-guard.md §4.5。
+    """
+    form = code_form or "unknown"
+    # 非 Python 解释器的内联源码（shell:c / node:e …）永不进 Python AST 证明 ⇒ unknown
+    verdict, basis = "unknown", ""
+    if code_source and form in _PYTHON_INLINE_FORMS:
+        verdict, basis = _classify_code_exec_detail(code_source)
+    if verdict == "read" and not _code_exec_single_unit(command):
+        # 只读证明只覆盖那段源码：整条命令还有其他段 / 写重定向 ⇒ 不能给整条命令放行
+        verdict = "unknown"
+
+    hits = _code_exec_protected_hits(command)
+    cwd = _command_workdir(command)
+    for script in _code_exec_script_targets(command):
+        s_hits, _scanned = _scan_script_file(script, cwd)
+        for hit in s_hits:
+            if hit not in hits:
+                hits.append(hit)
+    if hits:
+        hits.sort(key=lambda h: 0 if h[1] == "file" else 1)
+
+    if verdict == "read":
+        if not hits:
+            return None                      # 只读 + 未命中 ⇒ 零留痕放行
+        evidence = _code_exec_read_hit(
+            command, basis, form, hits=hits,
+        )
+        if evidence is not None:
+            return _code_exec_read_pass_result(evidence)
+        return None
+    if hits:
+        return _code_exec_escalate(verdict, hits)
+    return _code_exec_pass_result(form, verdict, _command_summary(command))
+
+
 def _code_exec_read_hit(
     command: str, basis: str, form: str,
+    *, hits: Optional[list[tuple[str, str]]] = None,
 ) -> Optional[CodeExecEvidence]:
     """只读证明成立时，命令是否命中保护范围 · Does the command touch protected scope?
 
@@ -2739,22 +3375,23 @@ def _code_exec_read_hit(
     未命中 ⇒ None（不放行也不留痕 —— 普通只读命令不制造审计噪音）。
 
     ``basis`` 必须来自 :func:`_classify_code_exec_detail` 的结论为 ``read`` 的调用，
-    本函数不重复解析源码（证明只做一次，证据只取一份）。
+    本函数不重复解析源码（证明只做一次，证据只取一份）。``hits`` 可由调用方传入
+    （已解析成具体路径并过 L3 豁免），不传时现算。
     """
-    f_hit = _protected_file_hits_in_text(command)
-    if f_hit:
+    resolved_hits = hits if hits is not None else _code_exec_protected_hits(command)
+    if not resolved_hits:
+        return None
+    path, kind = resolved_hits[0]
+    if kind == "file":
         return CodeExecEvidence(
             form=form, basis=f"ro URI + {basis or 'literal'}",
-            summary=_command_summary(command), matched=f_hit, hit_kind="file",
+            summary=_command_summary(command), matched=path, target=path, hit_kind="file",
         )
-    for d in SelfIdentity.protected_dirs():
-        if d and d in command:
-            return CodeExecEvidence(
-                form=form, basis=f"ro URI + {basis or 'literal'}",
-                summary=_command_summary(command),
-                matched=f"protected dir: {d}", target=d, hit_kind="dir",
-            )
-    return None
+    return CodeExecEvidence(
+        form=form, basis=f"ro URI + {basis or 'literal'}",
+        summary=_command_summary(command),
+        matched=f"protected dir: {path}", target=path, hit_kind="dir",
+    )
 
 
 def _code_exec_read_pass_result(evidence: CodeExecEvidence) -> GuardResult:
@@ -2883,34 +3520,12 @@ def _is_self_modify_command(command: str) -> Optional[GuardResult]:
         if git_verdict is not None:
             return git_verdict
 
-    # 代码执行（python -c/-m / perl -e/-c / heredoc / 管道字面量）：
-    #   v4.0 先**取源 + 分类**——
-    #   - ``read``（可完整证明只读）：命中保护范围 ⇒ 放行并留痕；未命中 ⇒ None（不放噪）
-    #   - ``write`` / ``unknown``：**逐字沿用**下面的文本兜底（不放宽，fail-closed）
+    # 代码执行（python -c/-m / perl -e/-c / heredoc / 管道字面量 / bash / node / make）：
+    #   v4.1 统一判据（`_code_exec_gate`）：行为结论（read / write / unknown）× 命中范围
+    #   （解析到具体路径的保护对象，含 L3 豁免）→ allow / 审计 / 升级（身份判据）。
+    #   不再由「命令文本里有没有保护路径子串」或「Python 源码写成什么形状」决定。
     if is_code_exec:
-        verdict, basis = _classify_code_exec_detail(code_source) if code_source else ("unknown", "")
-        if verdict == "read":
-            # 只读证明只覆盖**这段源码**；整条命令里若还有别的 shell 段或写重定向，
-            # 不能拿它给整条命令放行（否则 `python3 -c '<只读>' ; rm -rf <保护目录>`
-            # 会从前半段借到通行证）。
-            if _code_exec_single_unit(command):
-                evidence = _code_exec_read_hit(command, basis, code_form)
-                if evidence is not None:
-                    return _code_exec_read_pass_result(evidence)
-                return None
-            # 非单一单元 ⇒ 回落到下面的文本兜底（命中保护范围就拦）
-        for d in SelfIdentity.protected_dirs():
-            if d in command:
-                return _self_modify_result(
-                    "terminal", f"写操作命中保护目录 · write cmd hits protected dir: {d}",
-                    matched=d, target=d, hit_kind="dir",
-                )
-        f_exec = _protected_file_hits_in_text(command)
-        if f_exec:
-            return _self_modify_result(
-                "terminal", f"写操作命中受保护文件 · write cmd hits protected file: {f_exec}",
-                matched=f_exec, hit_kind="file",
-            )
+        return _code_exec_gate(command, code_source, code_form)
 
     # ── v2.7「放行必留痕」· Audited pass-through for git writes ──
     # **写形态** git 调用即使未命中保护范围也留一行审计：此前这条路直接 `return None`

@@ -499,8 +499,12 @@ def test_write_keyword_inside_sql_literal_is_not_a_write():
     assert classify_code_exec(code) == "read"
 
 
-def test_variable_or_concatenated_sql_is_unknown():
-    """变量拼 SQL / f-string / ``+`` 拼接 ⇒ unknown（只允许**常量** SQL）."""
+def test_constant_sql_spellings_are_read_and_dynamic_ones_unknown():
+    """#215：只读 SQL 换写法（变量 / f-string / ``+`` / ``%``）不再改变判定.
+
+    判据看的是**折叠后的语句**：编译期常量拼出来的 SQL 与字面量同判；
+    任何一环来自运行时（未知变量 / 函数调用）⇒ 仍 ``unknown``（不放宽）。
+    """
     head = (
         "import sqlite3\n"
         'conn = sqlite3.connect("file:/tmp/a.db?mode=ro", uri=True)\n'
@@ -509,11 +513,19 @@ def test_variable_or_concatenated_sql_is_unknown():
         'table = "t"\nconn.execute(f"SELECT * FROM {table}")',
         'conn.execute("SELECT * FROM " + "t")',
         'sql = "SELECT 1"\nconn.execute(sql)',
+        'sql = "SELECT * FROM %s" % "t"\nconn.execute(sql)',
         'conn.execute("SELECT * FROM t", {"a": 1})',   # 绑定参数本身合法
     ):
-        verdict = classify_code_exec(head + body)
-        expected = "read" if body.endswith('{"a": 1})') else "unknown"
-        assert verdict == expected, body
+        assert classify_code_exec(head + body) == "read", body
+    # 动态来源 / 常量写 SQL ⇒ 都不是 read
+    for body in (
+        'table = input()\nconn.execute(f"SELECT * FROM {table}")',
+        'conn.execute(f"SELECT * FROM {input()}")',
+        'sql = "DELETE FROM t"\nconn.execute(sql)',
+    ):
+        assert classify_code_exec(head + body) != "read", body
+    # 常量写 SQL 必须是 write（明确写意图，不是「不确定」）
+    assert classify_code_exec(head + 'sql = "DELETE FROM t"\nconn.execute(sql)') == "write"
 
 
 # ── E.8 文案 key 中英对齐 · Locale keys stay in sync ──────────────────────

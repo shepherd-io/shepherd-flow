@@ -713,3 +713,5 @@ workspace:
 # summary; the full source never goes into the card (details stay in self_guard_events).
 security:
   code_exec_read_pass: "read-only query allowed: form {form}; basis {basis}; command summary {summary}"
+  code_exec_unproven_pass: "code exec unproven (not provably read-only) and no protected target, allowed with audit: form {form}; verdict {verdict}; command summary {summary}"
+  code_exec_write_pass: "code exec write outside protected scope, allowed with audit: form {form}; verdict {verdict}; command summary {summary}"

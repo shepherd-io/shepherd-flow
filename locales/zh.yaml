@@ -703,3 +703,5 @@ workspace:
 # 与命令摘要（≤120 字符），不把整段源码写进卡片；明细由 self_guard_events 回溯。
 security:
   code_exec_read_pass: "只读查询已放行：形态 {form}；依据 {basis}；命令摘要 {summary}"
+  code_exec_unproven_pass: "代码执行无法证明只读且未命中保护范围，放行并留痕：形态 {form}；判定 {verdict}；命令摘要 {summary}"
+  code_exec_write_pass: "代码执行写操作未命中保护范围，放行并留痕：形态 {form}；判定 {verdict}；命令摘要 {summary}"
