@@ -85,6 +85,31 @@ def _malformed_occurrence_two() -> dict:
     }
 
 
+def _compaction_summary_text() -> str:
+    """#253 形态：模型生成的会话压缩摘要（``<analysis>`` + ``<summary>`` 成对块）。"""
+    return (
+        "<analysis>\n"
+        "The user asked for a recap of the session. I reviewed the edited files\n"
+        "and the focused test results, then condensed the decisions.\n"
+        "</analysis>\n"
+        "<summary>\n"
+        "1. Primary Request and Intent\n"
+        "   Fix the malformed text-only guard.\n"
+        "2. Key Technical Concepts\n"
+        "   Shape detection, retry, withhold.\n"
+        "</summary>"
+    )
+
+
+def _compaction_summary_response() -> dict:
+    return {
+        "content": _compaction_summary_text(),
+        "tool_calls": [],
+        "usage": {"input_tokens": 10, "output_tokens": 20},
+        "finish_reason": "stop",
+    }
+
+
 def _text_response(text: str) -> dict:
     return {
         "content": text,
@@ -190,6 +215,94 @@ class TestShapeDetector:
     def test_empty_content_is_not_flagged(self):
         assert malformed_text_only_kind("", _TOOLS) == ""
 
+    # ── #253：会话压缩摘要 / 结构包装形态 ──────────────────────────────────
+
+    def test_compaction_summary_analysis_summary_wrapper_hits(self):
+        """#253：``<analysis>…</analysis>\\n<summary>…</summary>`` 必须命中。"""
+        kind = malformed_text_only_kind(_compaction_summary_text(), _TOOLS)
+        assert kind == "reasoning_wrapper:<analysis>"
+
+    def test_summary_only_wrapper_hits(self):
+        text = (
+            "<summary>\n"
+            "1. Primary Request and Intent\n"
+            "   Fix the malformed text-only guard.\n"
+            "</summary>"
+        )
+        assert malformed_text_only_kind(text, _TOOLS) == "reasoning_wrapper:<summary>"
+
+    def test_plan_and_reflection_wrappers_hit(self):
+        for tag in ("plan", "reflection"):
+            text = (
+                f"<{tag}>\n"
+                "Step 1: inspect the diff\n"
+                "Step 2: patch the guard\n"
+                f"</{tag}>"
+            )
+            assert malformed_text_only_kind(text, _TOOLS) == (
+                f"reasoning_wrapper:<{tag}>"
+            ), tag
+
+    def test_generic_unknown_xml_wrapper_with_prose_hits(self):
+        """换一个非标准包装名（整段成对块 + 成段文本）也要识别，不只认白名单。"""
+        text = (
+            "<scratchpad>\n"
+            "I still need to read the configuration, patch the validator and\n"
+            "re-run the focused tests before replying.\n"
+            "</scratchpad>"
+        )
+        assert malformed_text_only_kind(text, _TOOLS) == "xml_wrapper:<scratchpad>"
+
+    def test_generic_unknown_sibling_wrapper_blocks_hit(self):
+        text = (
+            "<notes>\n"
+            "The deploy log shows the new drop-in was not picked up yet.\n"
+            "</notes>\n"
+            "<next_steps>\n"
+            "Reload the unit file and verify the setting after restart.\n"
+            "</next_steps>"
+        )
+        assert malformed_text_only_kind(text, _TOOLS) == "xml_wrapper:<notes>"
+
+    def test_analysis_summary_in_code_fence_is_not_misjudged(self):
+        """正常答复里用代码块展示压缩摘要标签示例 ⇒ 不是畸形输出。"""
+        text = (
+            "模型会返回如下压缩摘要形态：\n\n"
+            "```xml\n"
+            "<analysis>\n...\n</analysis>\n"
+            "<summary>\n1. Primary Request and Intent\n...\n</summary>\n"
+            "```\n\n"
+            "守卫按包装形态识别它。"
+        )
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_analysis_summary_in_inline_code_is_not_misjudged(self):
+        text = "守卫会拦截 `<analysis>` 与 `<summary>` 这类整体包装标签。"
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_prose_mentioning_analysis_tag_is_not_misjudged(self):
+        """散文里提到标签名（非整段包装）不误判。"""
+        text = "模型有时会把推理塞进 analysis 标签（即 <analysis> 那一类）里。"
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_standard_html_details_summary_is_not_misjudged(self):
+        """原生 HTML ``<details><summary>`` 不是畸形包装。"""
+        text = (
+            "<details>\n"
+            "<summary>详细结论</summary>\n"
+            "本次改动覆盖了形状守卫与回归测试，定向用例全部通过。\n"
+            "</details>"
+        )
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_standard_html_wrapper_with_prose_is_not_misjudged(self):
+        text = (
+            "<div class=\"note\">\n"
+            "这是一段正常的 HTML 说明文本，长度足够但标签是标准 HTML。\n"
+            "</div>"
+        )
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
 
 # ══════════════════════════════════════════════════════════════════════
 # B/C. loop 出口行为
@@ -283,6 +396,27 @@ async def test_malformed_twice_is_not_delivered_as_final_answer(capsys):
     assert outcome.text == "", "原始畸形文本不得作为最终答复交付"
     assert "<terminal" not in outcome.text
     assert "raw text withheld" in out
+
+
+@pytest.mark.asyncio
+async def test_compaction_summary_reply_is_retried_then_withheld(capsys):
+    """#253：压缩摘要首次命中 ⇒ steer 重试；仍畸形 ⇒ 不交付、可区分 stop_reason。"""
+    config = {**_CFG, "max_turns": 4}
+    responses = [_compaction_summary_response(), _compaction_summary_response()]
+    outcome, llm = await _run(config, responses)
+    out = capsys.readouterr().out
+
+    assert len(llm.calls) == 2, "压缩摘要形态必须触发一次性 steer 重试"
+    assert outcome.exit_reason == EXIT_EMPTY_CONTENT
+    assert outcome.stop_reason == STOP_MODEL_MALFORMED_TEXT_ONLY
+    assert outcome.text == "", "压缩摘要不得作为最终答复交付"
+    assert "analysis" not in outcome.text and "summary" not in outcome.text
+    assert "raw text withheld" in out
+
+    steer_text = llm.calls[1]["messages"][-1]["content"][0]["text"]
+    assert steer_text == LocaleManager("zh").t("loop.malformed_text_retry")
+    history = json.dumps(llm.calls[1]["messages"], ensure_ascii=False)
+    assert "Primary Request and Intent" not in history, "畸形文本不得写回上下文"
 
 
 @pytest.mark.asyncio

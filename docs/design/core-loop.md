@@ -348,7 +348,17 @@ XML**（`<read_file">…</read_file>`、`<terminal command>…</terminal>`）放
 3. 或出现伪工具调用 XML：标签名属**当前可用工具名**（来源 `registry.get_schemas()`，
    与策略收窄同源）或常见伪标签（`tool_call` / `tool_use` / `function_call` …），
    且 ① 有配对闭标签；或 ② 开标签形状畸形（属性位引号 / 裸词 / 自闭合）；
-   或 ③ 常见伪标签出现在行首。
+   或 ③ 常见伪标签出现在行首；
+4. 或**整段包装形态**（GitHub #253）：剥掉代码后的整段内容**只**由成对 XML-ish
+   标签块组成（前后与块间仅空白）——
+   - 块标签属结构包装标签（`<analysis>` / `<summary>` / `<plan>` /
+     `<reflection>`，即模型会话语义压缩摘要 / 计划 / 反思的整体包装）⇒
+     `reasoning_wrapper:<tag>`；只按整段形态认定（不按「出现即命中」），
+     避免正常答复里原生 HTML 的 `<details><summary>…</summary></details>` 误判；
+   - 或块标签是**非标准**标签（不在常见 HTML 标签表里）且块内（剥嵌套标签后）
+     是成段文本（≥ 20 个非空白字符）⇒ `xml_wrapper:<tag>` —— 模型换一个新包装
+     名也不会漏；短小的未知标签载荷（`<deploy_to_prod><env>dev</env></deploy_to_prod>`）
+     与标准 HTML 标签块（`<div>` / `<details>` / `<span>` …）不命中（#218 契约不变）。
 
 **处置**（`tool_calls == 0` 的非空 content 出口，镜像 `empty_retry_used`）：
 
