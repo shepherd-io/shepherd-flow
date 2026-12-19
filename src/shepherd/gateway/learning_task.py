@@ -673,6 +673,33 @@ async def run_learning_loop(
             except Exception as exc:
                 logger.warning("Business-line analysis step failed: %s", exc)
 
+            # ── Step 2.6: 技能候选沉淀（候选 → 个人 L3 技能 + 版本记录 · L1 / #105）──
+            # 消费本 profile 达标的 ``skill_candidates``：生成 ``SKILL.md`` 落**本
+            # profile 私有 L3**（与 L0 的 profile 作用域一致），成功后候选置
+            # ``promoted`` 并追加版本记录。不做 L2 晋升、不做团队复盘。
+            # 旁路纪律（同 Step 2.5）：整段失败只记日志，绝不影响复盘主链路；
+            # 失败计数写进报告/trace 供排查。
+            promotion_report = None
+            promotion_error = ""
+            try:
+                from shepherd.learning.skill_promoter import SkillPromoter
+                from shepherd.paths import get_memory_db_path
+
+                promoter = SkillPromoter(
+                    profile_id=profile_id,
+                    db_path=get_memory_db_path(),
+                    profile_skills_dir=skills_dir,
+                )
+                promotion_report = await promoter.promote_pending(
+                    review_run=(f"review:{tick_row}" if tick_row else ""),
+                )
+            except Exception as exc:
+                promotion_error = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Skill candidate promotion step failed (review main path unaffected): %s",
+                    exc,
+                )
+
             # ── Step 3: Build bilingual summary (guard: only if substantive) ────────
             # 内容分两类收集，理由见 docs/design/learning-loop.md 6.1：
             #   stat_parts    = 指标（会话数 / 平均轮次）—— 只是数字
@@ -732,6 +759,24 @@ async def run_learning_loop(
                         f"  • {c.name} (出现 {c.session_count} 次 · {c.session_count} uses)"
                     )
 
+            # ── 技能沉淀（候选消费）结果写进报告：只在有实质内容时出现 ──────────
+            if promotion_report is not None and promotion_report.has_substantive:
+                _pc = promotion_report.counts
+                _pnames = promotion_report.generated_names
+                _pline = (
+                    f"🧠 技能沉淀: 生成 {_pc['generated']} 个"
+                    + (f"（{', '.join(_pnames)}）" if _pnames else "")
+                    + f", 跳过 {_pc['skipped']} 个, 失败 {_pc['failed']} 个 · "
+                    f"Skills promoted: {_pc['generated']} new"
+                    + (f" ({', '.join(_pnames)})" if _pnames else "")
+                    + f", {_pc['skipped']} skipped, {_pc['failed']} failed"
+                )
+                insight_parts.append(_pline)
+                for _o in promotion_report.failed[:3]:
+                    insight_parts.append(f"  ⚠️ {_o.skill_name}: {_o.reason}")
+                for _o in promotion_report.skipped[:3]:
+                    insight_parts.append(f"  ⏭️ {_o.skill_name}: {_o.reason}")
+
             parts: list[str] = stat_parts + insight_parts if insight_parts else []
 
             # ── Step 3.5: 结论条目 ⇒ 复盘结论收件箱（供**回注上下文**）──────
@@ -747,6 +792,10 @@ async def run_learning_loop(
             duplicate_items = 0     # 与既有结论内容相同 ⇒ 本轮**不重复入队**的条数
             if store_insights:
                 _conclusions = review_conclusion_items(curator_report)
+                # 技能沉淀结论（生成/跳过/失败）也进收件箱 —— 只在有实质内容时。
+                _promo_text = promotion_conclusion_text(promotion_report)
+                if _promo_text:
+                    _conclusions.append({"kind": "suggestion", "text": _promo_text})
                 if _conclusions:
                     conclusion_count = len(_conclusions)
                     try:
@@ -813,6 +862,11 @@ async def run_learning_loop(
             bl_extra: dict = (
                 business_line_run.to_trace_extra() if business_line_run else {}
             )
+            promo_extra: dict = {}
+            if promotion_report is not None:
+                promo_extra["skill_promotion"] = promotion_report.counts
+            if promotion_error:
+                promo_extra["skill_promotion_error"] = promotion_error
             if not parts:
                 trace_review_outcome(
                     profile_id, outcome=OUTCOME_NO_INSIGHT, row_id=tick_row,
@@ -820,7 +874,7 @@ async def run_learning_loop(
                     extra={"interval_hours": interval_hours,
                            "stats": len(stat_parts),
                            "duplicates": duplicate_items,
-                           **bl_extra},
+                           **bl_extra, **promo_extra},
                 )
             elif delivered:
                 trace_review_outcome(
@@ -831,7 +885,7 @@ async def run_learning_loop(
                     extra={"interval_hours": interval_hours,
                            "stats": len(stat_parts),
                            "duplicates": duplicate_items,
-                           **bl_extra},
+                           **bl_extra, **promo_extra},
                 )
             else:
                 trace_review_outcome(
@@ -843,7 +897,7 @@ async def run_learning_loop(
                     extra={"interval_hours": interval_hours,
                            "stats": len(stat_parts),
                            "duplicates": duplicate_items,
-                           **bl_extra},
+                           **bl_extra, **promo_extra},
                 )
 
         except asyncio.CancelledError:
@@ -972,6 +1026,37 @@ def _count_new_sessions(
 # 落库条数由收件箱统一有界（``review_insight_inbox.MAX_ITEMS``），
 # **回注条数**另由入站侧的 Top N 决定 —— 两者是两件事，超出回注上限的部分
 # 留在收件箱里（留痕可查），不进上下文。
+
+
+def promotion_conclusion_text(report) -> str:
+    """技能沉淀盘点 → 一句结论（报告与收件箱共用 · 无实质内容 ⇒ 空串）.
+
+    只在**本轮确有生成 / 跳过 / 失败**时返回非空文本 —— 避免每轮定时噪音。
+    """
+    if report is None or not getattr(report, "has_substantive", False):
+        return ""
+    counts = getattr(report, "counts", {}) or {}
+    parts = [
+        (
+            f"技能沉淀: 生成 {int(counts.get('generated', 0))} 个, "
+            f"跳过 {int(counts.get('skipped', 0))} 个, "
+            f"失败 {int(counts.get('failed', 0))} 个"
+        )
+    ]
+    names = list(getattr(report, "generated_names", []) or [])
+    if names:
+        parts.append("已生成: " + ", ".join(names))
+    skipped = list(getattr(report, "skipped", []) or [])
+    if skipped:
+        parts.append(
+            "跳过: " + ", ".join(f"{o.skill_name}({o.reason})" for o in skipped[:3])
+        )
+    failed = list(getattr(report, "failed", []) or [])
+    if failed:
+        parts.append(
+            "失败: " + ", ".join(f"{o.skill_name}({o.reason})" for o in failed[:3])
+        )
+    return " · ".join(parts)[:300]
 
 
 def review_conclusion_items(report, *, limit: int = 0) -> list[dict]:

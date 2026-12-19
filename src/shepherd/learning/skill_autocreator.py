@@ -19,12 +19,11 @@ Usage::
 
 from __future__ import annotations
 
-import json
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +41,13 @@ class SkillCandidate:
     session_count: int = 0
     sample_contexts: list[str] = field(default_factory=list)
     description: str = ""
+    # Pattern-candidate lineage (skill_candidates queue → generated skill).
+    # 空值 ⇒ 与旧行为逐字一致（trajectory-based scan 不填这些字段）。
+    title: str = ""
+    trigger: str = ""
+    source_pattern: str = ""
+    evidence_digest: str = ""
+    evidence_sessions: int = 0
 
 
 @dataclass
@@ -172,11 +178,28 @@ class SkillAutoCreator:
             f"示例 {i+1}:\n{ctx[:500]}"
             for i, ctx in enumerate(candidate.sample_contexts)
         )
+        lineage_lines = []
+        if candidate.title:
+            lineage_lines.append(f"技能标题：{candidate.title}")
+        if candidate.trigger:
+            lineage_lines.append(f"触发场景：{candidate.trigger}")
+        if candidate.source_pattern:
+            lineage_lines.append(f"来源候选模式：{candidate.source_pattern}")
+        if candidate.evidence_digest:
+            lineage_lines.append(f"证据摘要：{candidate.evidence_digest}")
+        lineage_text = ("\n" + "\n".join(lineage_lines)) if lineage_lines else ""
+        meta_extra = ""
+        if candidate.source_pattern:
+            meta_extra += f"  source_pattern: {candidate.source_pattern}\n"
+        if candidate.evidence_digest:
+            meta_extra += f"  evidence_digest: {candidate.evidence_digest}\n"
+        if candidate.evidence_sessions:
+            meta_extra += f"  evidence_sessions: {candidate.evidence_sessions}\n"
 
         prompt = f"""你是一个技能提取器。以下工具组合被使用了 {candidate.session_count} 次，
 请将其抽象为一个能力型技能文档。
 
-工具组合：{', '.join(candidate.tools)}
+工具组合：{', '.join(candidate.tools)}{lineage_text}
 
 示例使用场景：
 {samples_text}
@@ -196,7 +219,7 @@ compatibility: ""              # 可选，如 "Requires lark-cli >= 1.0.60"
 metadata:
   shepherd_category: capability  # knowledge|capability|process|meta
   source_type: generated
----
+{meta_extra}---
 
 # 技能标题
 
@@ -214,26 +237,57 @@ metadata:
     def _generate_template(candidate: SkillCandidate) -> str:
         """Fallback: generate a template without LLM."""
         tools_list = "\n".join(f"- `{t}`" for t in candidate.tools)
+
+        def _one_line(text: str, *, limit: int = 200) -> str:
+            return " ".join(str(text or "").split())[:limit]
+
+        title = _one_line(candidate.title) or candidate.name.replace("-", " ").title()
+        trigger = _one_line(candidate.trigger)
+        if not trigger:
+            trigger = (
+                "当你需要组合使用以下工具时：\n" + tools_list
+                if candidate.tools
+                else "遇到与上述模式相同的场景时"
+            )
+        if candidate.title or candidate.trigger:
+            description = _one_line(
+                f"{candidate.title or candidate.name}。"
+                f"触发场景：{candidate.trigger}" if candidate.trigger else candidate.title
+            ) or _one_line(candidate.name)
+            description_block = f"  {description}"
+        else:
+            description_block = (
+                f"  Auto-generated skill for the tool combination: "
+                f"{', '.join(candidate.tools)}.\n"
+                f"  Observed in {candidate.session_count} sessions. Use when working with\n"
+                f"  these tools together."
+            )
+        meta_lines = [
+            "  shepherd_category: capability",
+            "  source_type: generated",
+        ]
+        if candidate.source_pattern:
+            meta_lines.append(f"  source_pattern: {candidate.source_pattern}")
+        if candidate.evidence_digest:
+            meta_lines.append(f"  evidence_digest: {candidate.evidence_digest}")
+        if candidate.evidence_sessions:
+            meta_lines.append(f"  evidence_sessions: {candidate.evidence_sessions}")
         return f"""---
 name: {candidate.name}
 description: >
-  Auto-generated skill for the tool combination: {', '.join(candidate.tools)}.
-  Observed in {candidate.session_count} sessions. Use when working with
-  these tools together.
+{description_block}
 compatibility: ""
 metadata:
-  shepherd_category: capability
-  source_type: generated
+{chr(10).join(meta_lines)}
 ---
 
-# {candidate.name.replace('-', ' ').title()}
+# {title}
 
 > Auto-generated from {candidate.session_count} observed sessions.
 
 ## 何时使用
 
-当你需要组合使用以下工具时：
-{tools_list}
+{trigger}
 
 ## 步骤
 
