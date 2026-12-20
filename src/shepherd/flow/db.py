@@ -69,6 +69,11 @@ class Issue:
     archived_from_status: str = ""
     #: 完成确认的证据引用（037 卡 2）：引用/摘要文本，空 = 确认时未附证据
     verification_evidence: str = ""
+    #: 第一责任人（0.4.0 · 051）：首个成功领取该 Issue 任意 Task 的人。
+    #: 写入即**不可变**（转交 / 撤回 / 返工 / 再 claim 都不改写）；空串 / 0 = 尚未有人领取。
+    #: 不是权限角色（不进 ``ROLE_ORDER``，不授予任何权限）。
+    first_owner_uid: str = ""
+    first_owner_at_ms: int = 0
 
 @dataclass
 class FlowPhase:
@@ -506,6 +511,12 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("agent_branches", "env_verified_at_ms", "INTEGER"),
     # 048（handoff manifest 结构化正文；存量行默认空对象 = 048 之前未存结构化 manifest）
     ("delivery_manifests", "manifest_json", "TEXT NOT NULL DEFAULT '{}'"),
+    # 051（0.4.0 · First Owner 第一责任人：首个领取该 Issue 任意 Task 的人）。
+    # 🔴 写入即不可变：空串 / 0 = 尚未有人领取（历史行如实缺，读面不猜、不回填）。
+    #    这两列**只**在本清单声明（不写进 ``CREATE TABLE issues``）：新鲜库与老库
+    #    都靠本条 ALTER 补列 ⇒ 两侧列序一致（都在 ``issues`` 末尾，升级窗口测试守住）。
+    ("issues", "first_owner_uid", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "first_owner_at_ms", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -4240,6 +4251,8 @@ def _row_to_issue(row: sqlite3.Row) -> Issue:
         archived_by=_col("archived_by"),
         archived_from_status=_col("archived_from_status"),
         verification_evidence=_col("verification_evidence"),
+        first_owner_uid=_col("first_owner_uid"),
+        first_owner_at_ms=int(_col("first_owner_at_ms", 0) or 0),
     )
 
 

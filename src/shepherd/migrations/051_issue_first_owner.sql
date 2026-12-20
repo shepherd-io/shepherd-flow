@@ -1,0 +1,34 @@
+-- 051: Issue 第一责任人（first_owner_uid / first_owner_at_ms）
+-- Issue first owner · the first person who successfully claims any Task of the Issue
+--
+-- 对应设计：docs/design/work-item-status-and-roles.md §2.1「First Owner」
+--           docs/ADR.md「0.4.0 设计基线：…… First Owner 与 PR 位置」
+-- 对应代码：src/shepherd/flow/commands.py::_record_first_owner（首次 claim 同一事务写入）
+--           src/shepherd/flow/db.py（同一 DDL 的运行时自愈副本 + Issue 投影）
+--           src/shepherd/api/reads.py::_ISSUE_LIFECYCLE_COLUMNS / _issue_row（读侧投影）
+--
+-- requires-table: issues
+--
+-- 为什么需要：
+--   * 「谁第一个把这条 Issue 领起来」是协作事实，要能被读面与审计查到：
+--     首个成功领取该 Issue 下任意 Task 的人，在该次 claim 的**同一事务**里写入。
+--   * 一旦写入**不可变**：后续转交、撤回、返工、再 claim 都不改写；转交只改 assignee。
+--   * Issue 尚无 assignee 时，首次 claim 同时把 assignee 设为领取者（已有经办人不覆盖）。
+--   * 不改状态：本投影不触发 open -> in_progress，进入执行仍走显式生命周期动作与主 Flow 守卫。
+--   * 不是权限角色：不进 ROLE_ORDER、不授予任何权限（能否 start / resolve 仍由角色门槛
+--     与 own/assignee 条件层判定）。
+--
+-- 口径：
+--   * `first_owner_uid` 空串 / `first_owner_at_ms` 0 = 还没有人领取过（历史行如实缺，
+--     读面不猜、不回填）。
+--   * 无 CHECK、无索引：单值事实列，读面按 uid 投影，不做唯一约束（一个 uid 可以担任
+--     多条 Issue 的第一责任人）。
+--
+-- 旧库兼容：ADD COLUMN 重复执行会 duplicate column ⇒ 由 `flow/db.py` 的
+--   「先查列再 ALTER」闸门与 `MigrationRunner.apply` 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 `flow/db.py::ensure_schema()` 自愈
+--      （列走 `_RUNTIME_COLUMN_DDL`）。本文件是同一件事的可审阅契约与 repair 基线
+--      —— **改一处要改两处**。
+
+ALTER TABLE issues ADD COLUMN first_owner_uid TEXT NOT NULL DEFAULT '';
+ALTER TABLE issues ADD COLUMN first_owner_at_ms INTEGER NOT NULL DEFAULT 0;

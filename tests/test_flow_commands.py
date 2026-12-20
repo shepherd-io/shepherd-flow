@@ -171,6 +171,9 @@ def test_seven_commands_happy_path_and_events(world):
         "issue.started",
         "task.dispatched",
         "task.claimed",
+        # 0.4.0 First Owner：首次 claim 顺带把无经办人的 Issue 指派给领取者
+        "issue.first_owner_set",
+        "issue.assigned",
         "delivery.submitted",
         "acceptance.decided",
         "issue.resolved",
