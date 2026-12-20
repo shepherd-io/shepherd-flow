@@ -86,6 +86,11 @@ class IssueTrigger:
     # ── Issue 类型（story / bug，走同一条流程）──
     type: str = "story"
 
+    # ── 业务线分类（0.4.0 · 卡 8 / #267）──
+    # 单值分类 key（定义跨项目复用，仓库 YAML 分层）。给了就落 ``issues.business_line_key``
+    # + 绑定时刻的定义摘要；骨架只做**默认** flow（``flow`` / 匹配结果优先）。
+    business_line_key: str = ""
+
     # ── 创建时的项目运行模式（037）──
     # 只用于**解析一次**完成策略快照（``flow/lifecycle_policy``）：``team`` ⇒
     # ``independent``，其余 ⇒ ``human_confirm``。空 = 调用方不知道 / 还没绑定项目
@@ -438,6 +443,23 @@ def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
     new_owner = issue_owner.normalize_owner(
         issue_owner.derive_owner_from_creator(creator) or actor.host
     )
+    # 0.4.0 · 卡 8 / #267：业务线分类（key 校验在命令层是硬门；这里**响亮一行**后降级
+    # 成「未分类」—— 触发入口不能因为分类 key 写错就把整单发不出去）。
+    branch_key = (getattr(t, "business_line_key", "") or "").strip()
+    branch_digest = ""
+    branch_skeleton = ""
+    if branch_key:
+        try:
+            from . import business_line as business_line_store
+
+            branch_line = business_line_store.load_definition(branch_key)
+            branch_digest = business_line_store.definition_digest(branch_line)
+            branch_skeleton = branch_line.skeleton
+        except Exception as exc:  # noqa: BLE001 - 定义不可用 ⇒ 记录并降级为未分类
+            logger.warning("business_line_key 不可用，按未分类落库 · %s: %s", branch_key, exc)
+            print(f"[business-line] ⚠️ 分类 key 不可用（按未分类落库）: {branch_key}: {exc}", flush=True)
+            branch_key = ""
+
     story = flow_db.create_issue(
         title=title_clean,
         content=t.content or "",
@@ -452,6 +474,8 @@ def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
         flow_status="",
         type=t.type or "story",
         operating_mode=t.operating_mode or "",
+        business_line_key=branch_key,
+        business_line_digest=branch_digest,
     )
     # 留痕（**登记即留证**）：写库与留痕分两步，留痕失败不影响创建
     # （``claim_owner`` 内部对失败只记 ERROR —— 审计层坏了不让业务停摆）。
@@ -487,7 +511,8 @@ def trigger_issue(t: IssueTrigger) -> IssueTriggerResult:
         f"{t.title}\n{t.content}",
         explicit=t.flow,
         matcher=t.flow_matcher,
-        default_flow=t.default_flow,
+        # 0.4.0 · 卡 8 / #267：业务线骨架只做**默认**（匹配不到且没给 explicit 时的兜底）
+        default_flow=t.default_flow or branch_skeleton,
     )
     flow_status = ""
     if len(candidates) == 1:

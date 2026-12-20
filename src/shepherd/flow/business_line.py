@@ -15,7 +15,8 @@
   **不得**上引高层技能（技能枚举复用 ``skills.loader``，不另立第二套判定）。
 - **缺绑定显式报错**：key 未知 / host 未判定且无 ``default_host`` / host 不在
   ``host_profiles`` / host 已声明却无清单 ⇒ ``BusinessLineError``，**不静默退化**
-  （静默退化会带着错的清单执行）。
+  （静默退化会带着错的清单执行）。``host_profiles`` 为空（0.4.0 · #267）= 不按环境
+  维度装配 ⇒ ``resolve()`` 不要求 host，直接返回骨架部分（``checklists`` 空）。
 - **命中回执字段在此定死**：``BusinessLineHit`` 逐字段对齐
   [业务线设计](docs/design/business-line.md) §6.2 事件模型，是采集（批次 2）的**唯一字段来源**。
 - **结局可填、默认留白**：``outcome`` 是 ``build_hit`` 的**可选**入参（默认
@@ -130,7 +131,8 @@ class BusinessLine:
         key: 稳定标识（如 ``ops-check``）。
         name: 显示名。
         skeleton: 骨架（流程技能名）。**一个业务线一条骨架，不复制**。
-        host_profiles: 支持的环境画像（归一为小写）。
+        host_profiles: 支持的环境画像（归一为小写）。**可为空** —— 空 = 不按环境维度
+            装配（0.4.0 · #267）；此时 ``default_host`` 与 ``checklists`` 都必须为空。
         default_host: 环境画像无法判定时的兜底（必须 ∈ host_profiles，或为空）。
         checklists: 清单族 ``host → 清单技能名[]``（host 必须 ∈ host_profiles）。
         capabilities / knowledge: 本业务需要的能力技能 / 知识技能。
@@ -203,20 +205,35 @@ class BusinessLine:
         if not skeleton:
             raise bad(f"'{key}': 缺少 skeleton（骨架流程技能名）· missing skeleton")
 
-        host_profiles = tuple(_normalize_host(h) for h in _as_str_tuple(raw.get("host_profiles")))
-        if not host_profiles:
-            raise bad(f"'{key}': host_profiles 不能为空 · host_profiles must be non-empty")
+        # 0.4.0 · #267：host_profiles **非必填** —— 空 = 不按环境维度装配（纯业务分类）。
+        # 只认「没给 / 空列表」= 空，不认形态错误（数字 / 映射 ⇒ 显式报错，不静默当空）。
+        raw_hosts = raw.get("host_profiles")
+        if raw_hosts is not None and not isinstance(raw_hosts, (str, list, tuple)):
+            raise bad(f"'{key}': host_profiles 必须是列表 · host_profiles must be a list")
+        host_profiles = tuple(_normalize_host(h) for h in _as_str_tuple(raw_hosts))
 
         default_host = _normalize_host(str(raw.get("default_host", "") or ""))
+        raw_checklists = raw.get("checklists") or {}
+        if not isinstance(raw_checklists, dict):
+            raise bad(f"'{key}': checklists 必须是映射 host → 清单名[] · must be a mapping")
+        if not host_profiles:
+            # 空语义：既无环境维度 ⇒ 既不能有兜底环境、也不能有清单族（否则二者悬空）。
+            if default_host:
+                raise bad(
+                    f"'{key}': host_profiles 为空时 default_host 必须为空（收到 '{default_host}'）"
+                    " · default_host must be empty when host_profiles is empty"
+                )
+            if raw_checklists:
+                raise bad(
+                    f"'{key}': host_profiles 为空时 checklists 必须为空（收到 {sorted(raw_checklists)}）"
+                    " · checklists must be empty when host_profiles is empty"
+                )
         if default_host and default_host not in host_profiles:
             raise bad(
                 f"'{key}': default_host='{default_host}' 不在 host_profiles "
                 f"{list(host_profiles)} · default_host not in host_profiles"
             )
 
-        raw_checklists = raw.get("checklists") or {}
-        if not isinstance(raw_checklists, dict):
-            raise bad(f"'{key}': checklists 必须是映射 host → 清单名[] · must be a mapping")
         checklists: dict[str, tuple[str, ...]] = {}
         for host_raw, names_raw in raw_checklists.items():
             host = _normalize_host(str(host_raw))
@@ -459,6 +476,25 @@ def definitions_fingerprint(*, dirs: Optional[Iterable[str]] = None) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def definition_digest(line: BusinessLine) -> str:
+    """**单条**定义的内容指纹（sha256 前 16 位）—— Issue 侧的组装快照/摘要（0.4.0 · #267）。
+
+    与 :func:`definitions_fingerprint` **同一规范化口径**（同一 ``to_dict``、同一 JSON
+    序列化参数）：同样内容永远同样值，内容一变（哪怕触发器 / 优先级 / host_profiles）
+    值就变 ⇒ 审计能回答「这条 Issue 当初按哪一版业务线定义归的类」。
+
+    🔴 只在**绑定那一刻**算一次并落库（``issues.business_line_digest``）；读侧**绝不现算**
+    —— 定义事后被改，老 Issue 的快照不变（「不追溯控制已有 Issue」）。
+    """
+    payload = json.dumps(
+        {line.key: line.to_dict()},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 # ── 引用闭合（装载时硬校验 · 设计 §3.4）──────────────────────────
 #
 # 业务线是**「引用的集合」** —— ``skeleton`` / ``checklists`` / ``capabilities`` /
@@ -603,6 +639,9 @@ def resolve(
 ) -> Assembly:
     """``key × host → 装配单``（纯查表，无推理、无模型调用）。
 
+    0.4.0 · #267：``host_profiles`` 为空（不按环境维度装配）⇒ **不要求 host**，直接返回
+    骨架部分（``host=""`` / ``checklists=()``）—— 定义不带环境维度，就没有「未判定」可言。
+
     host 缺省（空）⇒ 取 ``default_host``；仍无 ⇒ 显式报错。host 不在 ``host_profiles``
     ⇒ 显式报错（**不静默退化**到某套清单 —— 退化的代价是带着错的清单执行）。host 已声明
     却**没配清单** ⇒ 显式报错（设计 §3.4 第 3 条「环境画像完整」—— 补掉曾经的静默空清单）。
@@ -620,6 +659,20 @@ def resolve(
         BusinessLineError: key 未知 / host 无法判定 / host 不受支持 / 该 host 未配清单。
     """
     line = definition if definition is not None else load_definition(key, dirs=dirs)
+    if not line.host_profiles:
+        # 无环境维度 ⇒ 骨架 + 业务件照装，清单为空（host 原样留空，不伪造一个环境）。
+        return Assembly(
+            key=line.key,
+            name=line.name,
+            host="",
+            skeleton=line.skeleton,
+            checklists=(),
+            capabilities=line.capabilities,
+            knowledge=line.knowledge,
+            tools=line.tools,
+            tracking=line.tracking,
+            track_level=line.track_level,
+        )
     h = _normalize_host(host)
     if not h:
         h = line.default_host
@@ -761,7 +814,8 @@ def match_candidates(
     判据（设计 §5.4 / §5.5）：
 
     - ``negative`` 命中 ⇒ **整条排除**（治误命中）
-    - 『环境本身就是消歧维度』：给了 host 时，只保留支持该 host 的业务线
+    - 『环境本身就是消歧维度』：给了 host 时，只保留支持该 host 的业务线；
+      ``host_profiles`` 为空（0.4.0 · #267）= 不按环境维度装配 ⇒ 任何 host 下都参与
     - 强触发词优先于别名（同一条线取先命中的那一类）；同类取先出现的词
 
     Returns:
@@ -776,8 +830,8 @@ def match_candidates(
     candidates: list[Candidate] = []
     ordered = sorted(lines.values(), key=lambda ln: (-ln.priority, ln.key))
     for line in ordered:
-        if h and h not in line.host_profiles:
-            continue  # 环境画像不匹配 ⇒ 不是候选（环境本身即消歧维度）
+        if h and line.host_profiles and h not in line.host_profiles:
+            continue  # 环境画像不匹配 ⇒ 不是候选（环境本身即消歧维度；空 host_profiles = 与环境无关）
         if _first_literal(text, line.negative):
             continue  # 否定词命中 ⇒ 排除
         m = _first_literal(text, line.triggers)

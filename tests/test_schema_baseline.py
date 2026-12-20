@@ -71,7 +71,7 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     assert sb.MIN_SUPPORTED_SCHEMA == 43
     latest = sb.latest_schema_version()
     assert latest >= sb.MIN_SUPPORTED_SCHEMA
-    assert latest == 55  # 055_project_gate_switches.sql
+    assert latest == 56  # 056_issue_business_line.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():

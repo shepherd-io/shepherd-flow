@@ -191,6 +191,7 @@ async def create_handler(
     assignee: str = "",
     project: str = "",
     type: str = "story",
+    business_line_key: str = "",
 ) -> str:
     """创建 Story 结构 · Create Story entity (Story/Phase/Task).
 
@@ -287,6 +288,7 @@ async def create_handler(
             user_id=_user_id or "",
             flow=flow or "",
             type=type_clean if entity == "story" else "story",
+            business_line_key=(business_line_key or "").strip() if entity == "story" else "",
             # 037：把项目模式带进创建 —— 完成策略在**创建时**快照，事后再绑项目
             # （或项目模式被改）都不能改写它。项目未指定 ⇒ 空串 ⇒ 保守策略。
             operating_mode=(target_project.operating_mode if target_project else ""),
@@ -316,6 +318,8 @@ async def create_handler(
             "status": s.status,
             "source_type": s.source_type,
             "flow_status": s.flow_status,
+            # 0.4.0 · 卡 8 / #267：业务线分类（空串 = 未分类）
+            "business_line_key": getattr(s, "business_line_key", "") or "",
         }
         if content:
             result["content"] = s.content
@@ -425,6 +429,7 @@ async def list_handler(
     order_by: str = "updated_at",
     order_dir: str = "desc",
     verbose: bool = False,
+    business_line_key: str = "",
 ) -> str:
     """列出 Story · List Stories.
 
@@ -448,6 +453,8 @@ async def list_handler(
         limit=limit,
         order_by=order_by,
         order_dir=order_dir,
+        # 0.4.0 · 卡 8 / #267：按业务线分类过滤（空 = 不过滤）
+        business_line_key=business_line_key,
     )
 
     items = []
@@ -465,6 +472,8 @@ async def list_handler(
             "created_at": s.created_at,
             "updated_at": s.updated_at,
             "assignee": s.assignee or "",
+            # 0.4.0 · 卡 8 / #267：业务线分类（空串 = 未分类）
+            "business_line_key": getattr(s, "business_line_key", "") or "",
         })
 
     result = {
@@ -1048,6 +1057,7 @@ async def handler(
     owner_action: str = "view",
     type: Optional[str] = None,
     expected_revision: Optional[int] = None,
+    business_line_key: str = "",
 ) -> str:
     """需求工具入口 · The single entry point of the ``story`` tool.
 
@@ -1083,11 +1093,14 @@ async def handler(
             assignee=assignee or "", project=project or "",
             # 🔴 type 必须一路传到 trigger：CREATE 传对了、UPDATE 才改得动（#47）
             type=type or "story",
+            # 0.4.0 · 卡 8 / #267：业务线分类（单值）
+            business_line_key=business_line_key or "",
         )
     if act == "list":
         return await list_handler(
             status=status, limit=limit, order_by=order_by,
             order_dir=order_dir, verbose=verbose,
+            business_line_key=business_line_key,
         )
     if act == "view":
         return await view_handler(story_id=story_id)
@@ -1238,6 +1251,14 @@ STORY_TOOL_DEF: dict[str, Any] = {
                 "description": (
                     "流程名（create：按模板建 Phase；flow_bind：要绑定的已知流程）· "
                     "flow name"
+                ),
+            },
+            "business_line_key": {
+                "type": "string",
+                "description": (
+                    "业务线分类（0.4.0）：create(story) 落 Issue 的业务线 key（须为已定义业务线；"
+                    "未给 flow 时用该业务线的骨架当默认流程）；list 按该分类过滤。"
+                    "空 = 未指定/未分类 · business line classification"
                 ),
             },
             "story_id": {

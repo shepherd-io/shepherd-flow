@@ -75,6 +75,9 @@ REQUIRED_LATEST_COLUMNS = {
     ("projects", "task_required"),
     # 053 · Task 生命周期：项目开关 auto_resolve_on_last_task（默认 1 = ON）
     ("projects", "auto_resolve_on_last_task"),
+    # 056 · Issue 业务线分类 + 绑定时刻定义摘要（0.4.0 · 卡 8 / #267，默认空串 = 未分类）
+    ("issues", "business_line_key"),
+    ("issues", "business_line_digest"),
     # 055 · 项目级 Review / QA 门禁开关（0.4.0 · 卡 7，默认 0 = OFF）
     ("projects", "review_required"),
     ("projects", "qa_required"),

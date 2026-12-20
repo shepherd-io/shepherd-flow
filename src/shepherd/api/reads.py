@@ -216,6 +216,9 @@ _ISSUE_LIFECYCLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("qa_policy", "'inherit' AS qa_policy"),
     # 交付轮次 = 门禁快照（``snapshot_ref = cycle:<reopen_count>``）；缺列 ⇒ 0。
     ("reopen_count", "0 AS reopen_count"),
+    # 056（0.4.0 · 卡 8 / #267）· Issue 业务线分类 + 绑定时刻定义摘要（老库缺列 ⇒ 空串）。
+    ("business_line_key", "'' AS business_line_key"),
+    ("business_line_digest", "'' AS business_line_digest"),
 )
 
 
@@ -321,6 +324,10 @@ def _issue_row(
         "qa_uid": _text("qa_uid"),
         "review_policy": _text("review_policy") or issue_gate_store.POLICY_INHERIT,
         "qa_policy": _text("qa_policy") or issue_gate_store.POLICY_INHERIT,
+        # 056（0.4.0 · 卡 8 / #267）· 业务线分类（跨项目复用的定义 key）+ 绑定时刻的定义
+        # 摘要快照。空串 = 未分类；摘要**不现算**（定义事后改了老 Issue 也不变）。
+        "business_line_key": _text("business_line_key"),
+        "business_line_digest": _text("business_line_digest"),
         # 该状态允许的迁移动作（状态级；能不能由**这个人**做，由写入时判）。
         # 054：新增 review / qa：门禁动作挂状态，能不能判由写路径按策略判。
         "available_actions": lifecycle_vocab.actions_for_status(
@@ -904,6 +911,7 @@ def list_issues(
     status: str | None = None,
     issue_type: str | None = None,
     target_version_id: str | None = None,
+    business_line_key: str | None = None,
     cursor: str | None = None,
     limit: Any = pagination.LIMIT_DEFAULT,
     action: str = ACTION_STORY_READ,
@@ -917,7 +925,10 @@ def list_issues(
     """
     status_filter = (status or "").strip()
     target_filter = (target_version_id or "").strip()
-    scope = f"stories:{project_id}:{status_filter}:{target_filter}:{uid}"
+    # 056（0.4.0 · 卡 8 / #267）：按业务线分类过滤（空 = 不过滤）。进 scope ⇒ 换过滤条件
+    # 后游标失效（不会把两个过滤集的翻页位置串起来）。
+    branch_filter = (business_line_key or "").strip()
+    scope = f"stories:{project_id}:{status_filter}:{target_filter}:{branch_filter}:{uid}"
     keys = decode_keyset(cursor, scope=scope, secret=secret)
     after_updated = str(keys[0]) if keys else ""
     after_id = str(keys[1]) if keys else ""
@@ -933,6 +944,9 @@ def list_issues(
     if type_filter:
         status_clause += " AND s.type = ?"
         params.append(type_filter)
+    if branch_filter:
+        status_clause += " AND s.business_line_key = ?"
+        params.append(branch_filter)
     if target_filter:
         status_clause += (
             " AND EXISTS (SELECT 1 FROM issue_versions iv"

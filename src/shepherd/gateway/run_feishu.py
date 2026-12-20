@@ -938,7 +938,9 @@ from shepherd.flow import db as flow_db
 from shepherd.flow.business_line import (
     BusinessLineError,
     build_hit as build_business_line_hit,
+    definition_digest as business_line_digest,
     load_all as load_business_lines,
+    load_definition as load_business_line,
 )
 from shepherd.flow.business_line_events import record_hit as record_business_line_event
 from shepherd.gateway.business_line_injector import (
@@ -1929,6 +1931,31 @@ def _consume_pending_business_line(
     return cause, sorted(c for c in candidates if c != chosen), list(cand_dicts)
 
 
+def _bind_issue_business_line(story_id: str, line_key: str) -> bool:
+    """消息命中业务线 ⇒ 把分类写到**已绑定**的 Issue（0.4.0 · 卡 8 / #267）。
+
+    只做三件事：算这一刻的定义摘要快照 → ``flow_db.set_issue_business_line`` → 返回
+    是否真的改了。**未绑定（无 story_id）/ 没命中（空 key）⇒ 不写**；失败绝不影响消息
+    主流程（分类是附加数据，响亮一行即可）。
+
+    🔴 单值覆盖：同一 Issue 再命中别的线 ⇒ 改写成新线（最新分类）；摘要跟着重算 ——
+    定义事后怎么改都不追溯（只有「绑定时刻」算一次）。
+    """
+    sid = (story_id or "").strip()
+    key = (line_key or "").strip()
+    if not sid or not key:
+        return False
+    try:
+        try:
+            digest = business_line_digest(load_business_line(key))
+        except Exception:  # noqa: BLE001 - 摘要算不出不影响写分类本身
+            digest = ""
+        return bool(flow_db.set_issue_business_line(sid, key, digest))
+    except Exception as exc:  # noqa: BLE001 - 附加数据，绝不阻塞主流程
+        print(f"[business-line] ⚠️ 写 Issue 分类失败（不影响本轮）: {exc}", flush=True)
+        return False
+
+
 def _business_line_path(
     text: str,
     *,
@@ -2040,6 +2067,10 @@ def _business_line_path(
         record_business_line_event(hit)
     except Exception:  # noqa: BLE001
         pass
+
+    # ── 0.4.0 · 卡 8 / #267：命中 ⇒ 把分类写进已绑定的 Issue（未绑定则不写）──
+    if hit.chosen and story_id and hit.decision in ("auto", "selected"):
+        _bind_issue_business_line(story_id, hit.chosen)
 
     zone2_part = plan.text if (hit.decision in ("auto", "selected") and plan.text) else ""
     return zone2_part, ask_part
