@@ -84,6 +84,7 @@ from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import projects as project_store
 from shepherd.flow import story_switch
 from shepherd.flow import task_keys as task_key_store
+from shepherd.flow import task_lifecycle as task_lifecycle_store
 from shepherd.flow import versions as version_store
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
@@ -115,6 +116,12 @@ CODE_OWNER_UNKNOWN = "owner_unknown"
 CODE_GATE_BLOCKED = "gate_blocked"
 #: 036 上线前补口 · 完成收口：已归档的 Issue 不能直接完成（先 reopen）
 CODE_ISSUE_ARCHIVED = "issue_archived"
+#: 0.4.0 · #284 · Task 生命周期：终态 Task（``cancelled`` / ``refused``）不可再 claim、
+#: 不可被交付验收改回 ``resolved``；对终态做状态推进同样是这一个码（409）。
+CODE_TASK_TERMINAL = "task_terminal"
+#: 0.4.0 · #284 · 终态 Issue（``done`` / ``closed`` / ``archived``）不能追加 Task
+#: （提示新建 Issue 并引用原 Issue）。
+CODE_ISSUE_TERMINAL = "issue_terminal"
 CODE_ACCEPTANCE_CLOSED = "acceptance_closed"
 #: 被顶替交付（设计 §8「不可变交付 / 结论不可覆盖」）：这张交付已被同一任务的
 #: **新版本交付**取代。与 ``acceptance_closed`` 同一 409 但**不是**同一件事 ——
@@ -188,6 +195,10 @@ _IDEM_PATH = {
     "reassign": "flow.commands.reassign",
     "decline": "flow.commands.decline",
     "claim": "flow.commands.claim",
+    # 0.4.0 · #284 · Task 生命周期（追加 / 取消 / 拒绝）
+    "append_task": "flow.commands.append_task",
+    "cancel_task": "flow.commands.cancel_task",
+    "refuse_task": "flow.commands.refuse_task",
     "submit_delivery": "flow.commands.submit_delivery",
     "create_acceptance": "flow.commands.create_acceptance",
     "record_verdict": "flow.commands.record_verdict",
@@ -289,6 +300,10 @@ _REQUIRED_TABLES = {
     "reassign": ("project_members", "task_claims", "domain_events"),
     "decline": ("project_members", "task_claims", "domain_events"),
     "claim": ("project_members", "task_claims", "domain_events"),
+    # 0.4.0 · #284 · Task 生命周期（追加 / 取消 / 拒绝）
+    "append_task": ("project_members", "issues", "flow_phases", "domain_events"),
+    "cancel_task": ("project_members", "task_claims", "domain_events"),
+    "refuse_task": ("project_members", "task_claims", "domain_events"),
     "submit_delivery": ("project_members", "task_claims", "delivery_manifests", "domain_events"),
     "create_acceptance": (
         "project_members",
@@ -546,6 +561,9 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_OWNER_UNKNOWN: 403,
     CODE_GATE_BLOCKED: 409,
     CODE_ISSUE_ARCHIVED: 409,
+    # 0.4.0 · #284 · Task 生命周期（终态 Task / 终态 Issue 追加）
+    CODE_TASK_TERMINAL: 409,
+    CODE_ISSUE_TERMINAL: 409,
     CODE_ACCEPTANCE_CLOSED: 409,
     CODE_DELIVERY_SUPERSEDED: 409,
     CODE_DELIVERY_FROZEN: 409,
@@ -558,6 +576,10 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_REWORK_TARGET_REQUIRED: 400,
     CODE_INTEGRATION_GATE_REQUIRED: 409,
     CODE_INTEGRATION_GATE_FAILED: 409,
+    # 0.4.0 · #284 · Task 生命周期守卫（码取自 ``flow.gate_results``）
+    "tasks_refused": 409,
+    "tasks_all_cancelled": 409,
+    "tasks_not_resolved": 409,
     CODE_GATE_UNRESOLVED: 409,
     CODE_FLOW_GATE_INVALID: 400,
     CODE_FLOW_BINDING_NOT_FOUND: 404,
@@ -1815,6 +1837,8 @@ TASK_SETTINGS_FIELDS: tuple[str, ...] = (
     "task_key_prefix",
     "task_key_padding",
     "task_required",
+    # 0.4.0 · #284：最后一个 Task 收口时自动 in_progress -> resolved（默认 ON）
+    "auto_resolve_on_last_task",
 )
 
 
@@ -1826,20 +1850,25 @@ def update_task_settings(
     task_key_prefix: str | None = None,
     task_key_padding: int | None = None,
     task_required: bool | None = None,
+    auto_resolve_on_last_task: bool | None = None,
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """改项目级 Task 编号 / 必填设置（``PATCH /v1/projects/{projectId}/task-settings``）。
+    """改项目级 Task 编号 / 必填 / 自动收口设置（``PATCH /v1/projects/{projectId}/task-settings``）。
 
-    只写这四列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
-    ``task_key_padding``（默认 3）、``task_required``（默认 ON）。权限 ``project:update``
+    只写这五列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
+    ``task_key_padding``（默认 3）、``task_required``（默认 ON）、
+    ``auto_resolve_on_last_task``（默认 ON，0.4.0 · #284）。权限 ``project:update``
     (= maintainer)。至少给一个字段；未给的字段不动；全部同值 ⇒ 200 且不写事件。
 
     ``task_key_mode=off`` 只表示「不发号、不建 sequence 行」，**不影响建 Task**；
     ``task_required`` 只约束**新建** Issue，存量零 Task Issue 照常可读（不追溯失败）。
+    ``auto_resolve_on_last_task`` 只决定「最后一个 Task 收口时是否由系统触发 Issue
+    收口」；触发仍要过 ``require_resolution_ready()`` 守卫（被 gate 阻塞则保持
+    ``in_progress``）。
     """
     project_s = str(project_id or "").strip()
     if not project_s:
@@ -1858,13 +1887,23 @@ def update_task_settings(
             updates["task_required"] = (
                 1 if task_key_store.normalize_task_required(task_required) else 0
             )
+        if auto_resolve_on_last_task is not None:
+            updates["auto_resolve_on_last_task"] = (
+                1
+                if task_lifecycle_store.normalize_auto_resolve_on_last_task(
+                    auto_resolve_on_last_task
+                )
+                else 0
+            )
     except task_key_store.TaskKeyError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
+    except task_lifecycle_store.TaskLifecycleError as exc:
         return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
     if not updates:
         return _fail(
             CODE_INVALID_ARGUMENT,
             "至少要给一个 Task 设置字段（task_key_mode / task_key_prefix / "
-            "task_key_padding / task_required）",
+            "task_key_padding / task_required / auto_resolve_on_last_task）",
             reason="no_task_settings",
         )
     now = _now(now_ms)
@@ -1882,7 +1921,8 @@ def update_task_settings(
                 return _from_subject(subject)
             row = work.execute(
                 "SELECT id, name, project_key, created_at, display_name,"
-                " task_key_mode, task_key_prefix, task_key_padding, task_required"
+                " task_key_mode, task_key_prefix, task_key_padding, task_required,"
+                " auto_resolve_on_last_task"
                 " FROM projects WHERE id = ?",
                 (project_s,),
             ).fetchone()
@@ -1899,6 +1939,9 @@ def update_task_settings(
                 "task_key_prefix": task_key_store.task_key_prefix_of(row),
                 "task_key_padding": task_key_store.task_key_padding_of(row),
                 "task_required": 1 if task_key_store.task_required_of(row) else 0,
+                "auto_resolve_on_last_task": (
+                    1 if task_lifecycle_store.auto_resolve_on_last_task_of(row) else 0
+                ),
             }
             changed_fields = [name for name, value in updates.items() if before[name] != value]
             changed = bool(changed_fields)
@@ -1939,6 +1982,7 @@ def update_task_settings(
                     "task_key_prefix": after["task_key_prefix"],
                     "task_key_padding": int(after["task_key_padding"]),
                     "task_required": bool(int(after["task_required"])),
+                    "auto_resolve_on_last_task": bool(int(after["auto_resolve_on_last_task"])),
                     "changed": changed,
                     "created_at": str(row["created_at"] or ""),
                 },
@@ -4918,6 +4962,585 @@ def _record_first_owner(
     }
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# ⑥b Task 生命周期（0.4.0 · #284）：追加 / 取消 / 拒绝 + 自动收口
+# ══════════════════════════════════════════════════════════════════════════
+
+ACTION_TASK_APPENDED = "task.appended"
+ACTION_TASK_CANCELLED = "task.cancelled"
+ACTION_TASK_REFUSED = "task.refused"
+
+#: 系统 actor（自动收口写的事件：不是任何凭据持有者做的决定）
+SYSTEM_SUBJECT = subjects.Subject(uid="system", kind="system", handle="auto_resolve_on_last_task")
+
+#: ``append_task`` 的 body 允许的键（接口层白名单用同一份）
+APPEND_TASK_BODY_FIELDS: tuple[str, ...] = ("title", "phase", "assignee", "depends_on")
+
+#: ``cancel_task`` / ``refuse_task`` 的 body 允许的键
+TASK_STOP_BODY_FIELDS: tuple[str, ...] = ("reason", "evidence")
+
+
+def _task_stop_reason_error() -> CommandResult:
+    return _fail(
+        flow_lifecycle.CODE_REASON_REQUIRED,
+        "取消 / 拒绝 Task 必须给 reason",
+        reason="reason_required",
+    )
+
+
+def _resolve_phase_for_append(
+    conn: sqlite3.Connection,
+    *,
+    issue_id: str,
+    phase_ref: str,
+) -> tuple[str, str]:
+    """解析 / 建出追加 Task 的阶段。返回 ``(phase_id, error)``；成功时 error 为空串。
+
+    - 给了 ``phase``：按 id 或标题在**该 Issue 内**找（找不到 ⇒ 400 ``phase_not_found``）；
+    - 没给：复用名为 ``Execution`` 的阶段；没有就新建一个（序列 = MAX+1），
+      口径见 §8.9「无 phase 时创建默认 Execution 阶段」。
+    """
+    ref = str(phase_ref or "").strip()
+    if ref:
+        row = conn.execute(
+            "SELECT id FROM flow_phases WHERE issue_id = ? AND (id = ? OR title = ?)"
+            " ORDER BY sequence LIMIT 1",
+            (issue_id, ref, ref),
+        ).fetchone()
+        if row is None:
+            return "", f"phase 不在该 Issue 下：{ref}"
+        return str(row["id"]), ""
+    row = conn.execute(
+        "SELECT id FROM flow_phases WHERE issue_id = ? AND title = ? ORDER BY sequence LIMIT 1",
+        (issue_id, task_lifecycle_store.DEFAULT_EXECUTION_PHASE_TITLE),
+    ).fetchone()
+    if row is not None:
+        return str(row["id"]), ""
+    phase_id = f"phase-{uuid.uuid4().hex[:8]}"
+    seq = conn.execute(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM flow_phases WHERE issue_id = ?",
+        (issue_id,),
+    ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO flow_phases (id, issue_id, title, sequence, parallel_group, join_policy)"
+        " VALUES (?, ?, ?, ?, '', 'all')",
+        (phase_id, issue_id, task_lifecycle_store.DEFAULT_EXECUTION_PHASE_TITLE, int(seq or 1)),
+    )
+    return phase_id, ""
+
+
+def append_task(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    title: str,
+    phase: str = "",
+    assignee: str = "",
+    depends_on: list[str] | str | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """给已有的非终态 Issue 追加一个 Task（``POST /v1/issues/{issueId}/tasks``）。
+
+    口径（§8.9 · #284）：
+
+    - 权限：``task:update_status``（maintainer）**或** own 条件
+      （``issue:append_task_own``：当前 Issue Assignee 或持有活跃 Task claim 的人）。
+    - 只有非终态 Issue 可追加：``done`` / ``closed`` / ``archived`` ⇒ 409
+      ``issue_terminal``（提示新建 Issue 并引用原 Issue）。
+    - ``resolved`` 追加 ⇒ **同一事务**自动 ``resolved -> in_progress``（``reopen_count + 1``，
+      **保留**历史 ``resolved_at_ms``），事件 ``issue.reopened`` + ``reason="task_appended"``。
+    - Task 编号走 §8.8 的 ``allocate_task_key``（同事务取号，失败不占号）。
+    - 卡 6（``reviewed`` / ``accepted``）落地后，这里同样要回 ``in_progress`` 并失效
+      下游 gate —— 现状：TODO（那两个状态当前不可达）。
+    """
+    issue_ref = str(issue_id or "").strip()
+    issue_s = issue_ref
+    title_s = str(title or "").strip()
+    if not issue_ref:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填", reason="issue_id_required")
+    if not title_s:
+        return _fail(CODE_INVALID_ARGUMENT, "title 必填", reason="title_required")
+    if len(title_s) > 200:
+        return _fail(
+            CODE_INVALID_ARGUMENT, "title 超过 200 字符上限", reason="title_too_long", max_length=200
+        )
+    deps_in = depends_on
+    if isinstance(deps_in, str):
+        deps_in = [deps_in] if deps_in.strip() else []
+    deps_refs = [str(item).strip() for item in (deps_in or []) if str(item).strip()]
+    assignee_s = str(assignee or "").strip()
+    phase_ref = str(phase or "").strip()
+    body = {
+        "issue_id": issue_ref,
+        "title": title_s,
+        "phase": phase_ref,
+        "assignee": assignee_s,
+        "depends_on": deps_refs,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "append_task")
+            if broken is not None:
+                return broken
+            issue_row = work.execute(
+                "SELECT id, status, project_id, revision FROM issues"
+                " WHERE (id = ? OR issue_key = ?) AND deleted_at_ms IS NULL LIMIT 1",
+                (issue_ref, issue_ref.upper()),
+            ).fetchone()
+            if issue_row is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_ref}")
+            issue_s = str(issue_row["id"] or issue_ref)
+            project = str(issue_row["project_id"] or "")
+            if not project:
+                project = subjects.project_of_story(work, issue_s)
+            subject, authz_action = _verify_role_or_own(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project,
+                issue_id=issue_s,
+                role_action="task:update_status",
+                own_action="issue:append_task_own",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(work, credential, "append_task", body, idempotency_key)
+            if early is not None:
+                return early
+
+            status_now = str(issue_row["status"] or "").strip().lower()
+            if not task_lifecycle_store.issue_accepts_appended_task(status_now):
+                return _fail(
+                    CODE_ISSUE_TERMINAL,
+                    f"Issue 是终态（{status_now}），不能追加 Task：请新建 Issue 并引用原 Issue",
+                    status=status_now,
+                    reason="issue_terminal",
+                    hint="create_new_issue_with_ref",
+                )
+
+            phase_id, phase_error = _resolve_phase_for_append(
+                work, issue_id=issue_s, phase_ref=phase_ref
+            )
+            if phase_error:
+                return _fail(CODE_INVALID_ARGUMENT, phase_error, reason="phase_not_found")
+
+            dep_ids: list[str] = []
+            for ref in deps_refs:
+                dep = _read_task(work, ref)
+                if dep is None or str(dep["issue_id"] or "") != issue_s:
+                    return _fail(
+                        CODE_INVALID_ARGUMENT,
+                        f"depends_on 引用未知任务（或不在本 Issue）：{ref}",
+                        reason="depends_on_unknown",
+                        unknown=ref,
+                    )
+                if str(dep["id"]) not in dep_ids:
+                    dep_ids.append(str(dep["id"]))
+
+            task_id = f"task-{uuid.uuid4().hex[:8]}"
+            sequence = int(
+                work.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1 FROM flow_tasks WHERE phase_id = ?",
+                    (phase_id,),
+                ).fetchone()[0]
+                or 1
+            )
+            task_status = "assigned" if assignee_s else "open"
+            # 052（0.4.0 · #246/#283）：同事务取号（失败随整笔回滚不占号）
+            task_key = task_key_store.allocate_task_key(work, project)
+            work.execute(
+                "INSERT INTO flow_tasks"
+                " (id, phase_id, issue_id, title, sequence, status, assignee, task_key,"
+                "  project_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    task_id,
+                    phase_id,
+                    issue_s,
+                    title_s,
+                    sequence,
+                    task_status,
+                    assignee_s,
+                    task_key or None,
+                    project,
+                ),
+            )
+            if dep_ids:
+                flow_db.phase_graph.record_task_dependencies(work, task_id, dep_ids, now_ms=now)
+
+            issue_rev = _revision_of(issue_row)
+            reopened = status_now == flow_completion.STATUS_RESOLVED
+            after_rev: int | None = None
+            if reopened:
+                # 自动重开：同事务 resolved -> in_progress。**保留** resolved_at_ms
+                # （历史事实不改写）；reopen_count + 1；revision + 1。
+                # TODO(#284 · 卡 6)：reviewed / accepted 落地后同样要回 in_progress
+                # 并失效下游 gate —— 这两个状态目前不可达。
+                work.execute(
+                    "UPDATE issues SET status = 'in_progress',"
+                    " reopen_count = reopen_count + 1, revision = revision + 1,"
+                    " updated_at = datetime('now', 'localtime')"
+                    " WHERE id = ? AND status = ?",
+                    (issue_s, flow_completion.STATUS_RESOLVED),
+                )
+                after_rev = issue_rev + 1
+                _emit(
+                    work,
+                    flow_lifecycle.ACTION_REOPENED,
+                    "issue",
+                    issue_s,
+                    subject=subject,
+                    project_id=project,
+                    before_rev=issue_rev,
+                    after_rev=after_rev,
+                    payload={
+                        "reason": "task_appended",
+                        "from": flow_completion.STATUS_RESOLVED,
+                        "to": "in_progress",
+                        "task_id": task_id,
+                        "task_key": task_key,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+
+            _emit(
+                work,
+                ACTION_TASK_APPENDED,
+                "task",
+                task_id,
+                subject=subject,
+                project_id=project,
+                before_rev=0,
+                after_rev=0,
+                payload={
+                    "issue_id": issue_s,
+                    "task_id": task_id,
+                    "task_key": task_key,
+                    "phase_id": phase_id,
+                    "title": title_s,
+                    "assignee": assignee_s,
+                    "depends_on": dep_ids,
+                    "issue_status_before": status_now,
+                    "issue_reopened": reopened,
+                    "authz_action": authz_action,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "issue_id": issue_s,
+                    "task_id": task_id,
+                    "id": task_id,
+                    "task_key": task_key,
+                    "phase_id": phase_id,
+                    "title": title_s,
+                    "sequence": sequence,
+                    "status": task_status,
+                    "assignee": assignee_s,
+                    "depends_on": dep_ids,
+                    "issue_status": "in_progress" if reopened else status_now,
+                    "reopened": reopened,
+                    "authz_action": authz_action,
+                    "revision": after_rev if after_rev is not None else issue_rev,
+                },
+                revision=after_rev if after_rev is not None else issue_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def _stop_task(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    target_status: str,
+    own_action: str,
+    action: str,
+    reason: str,
+    evidence: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``cancel_task`` / ``refuse_task`` 的共同实现（终态写入 + 撤销活跃 claim + 事件）。"""
+    task_ref = str(task_id or "").strip()
+    if not task_ref:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 必填", reason="task_id_required")
+    reason_s = str(reason or "").strip()
+    if not reason_s:
+        return _task_stop_reason_error()
+    evidence_d = dict(evidence or {}) if isinstance(evidence, dict) else {}
+    body = {"task_id": task_ref, "target": target_status, "reason": reason_s}
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "cancel_task")
+            if broken is not None:
+                return broken
+            task = _read_task(work, task_ref)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_ref}")
+            task_s = str(task["id"])
+            issue_s = str(task["issue_id"] or "")
+            project = subjects.project_of_story(work, issue_s)
+            subject, authz_action = _verify_role_or_own(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project,
+                issue_id=issue_s,
+                role_action="task:update_status",
+                own_action=own_action,
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(work, credential, "cancel_task", body, idempotency_key)
+            if early is not None:
+                return early
+
+            previous = str(task["status"] or "").strip().lower()
+            current_rev = _revision_of(task)
+            if previous in flow_db.TASK_TERMINAL_STATUSES or previous == "resolved":
+                return _fail(
+                    CODE_TASK_TERMINAL,
+                    f"Task 状态是 {previous}：终态 / 已 resolved 不能再改状态",
+                    task_id=task_s,
+                    status=previous,
+                )
+            updated = work.execute(
+                "UPDATE flow_tasks SET status = ?, revision = revision + 1"
+                " WHERE id = ? AND status = ?",
+                (target_status, task_s, previous),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(CODE_VERSION_CONFLICT, "任务在判定后被改动", current_revision=current_rev)
+
+            # 撤销活跃 claim：终态任务不该再被「持有 claim」的人当成自己的活。
+            revoked = [
+                str(row["claim_id"])
+                for row in work.execute(
+                    "SELECT claim_id FROM task_claims WHERE task_id = ? AND state = 'active'",
+                    (task_s,),
+                ).fetchall()
+            ]
+            if revoked:
+                placeholders = ",".join("?" for _ in revoked)
+                work.execute(
+                    f"UPDATE task_claims SET state = 'revoked', released_at_ms = ?,"
+                    f" release_reason = ? WHERE claim_id IN ({placeholders})",
+                    (now, f"task_{target_status}", *revoked),
+                )
+
+            payload: dict[str, Any] = {
+                "task_id": task_s,
+                "issue_id": issue_s,
+                "reason": reason_s,
+                "previous_status": previous,
+                "from": previous,
+                "to": target_status,
+                "revoked_claims": revoked,
+                "authz_action": authz_action,
+            }
+            if evidence_d:
+                payload["evidence"] = evidence_d
+            _emit(
+                work,
+                action,
+                "task",
+                task_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current_rev,
+                after_rev=current_rev + 1,
+                payload=payload,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "task_id": task_s,
+                    "issue_id": issue_s,
+                    "status": target_status,
+                    "previous_status": previous,
+                    "reason": reason_s,
+                    "revoked_claims": revoked,
+                    "authz_action": authz_action,
+                    "revision": current_rev + 1,
+                },
+                revision=current_rev + 1,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def cancel_task(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """取消 Task（``POST /v1/tasks/{taskId}/cancel``）：需求不要了 / 范围移除。
+
+    终态；``reason`` 必填；从 ``pending_tasks`` 与 auto-resolve 计算里排除（但不改变
+    「Task 覆盖」事实：全部 Task 都取消仍不能自动 resolve，见
+    ``gate_results.require_resolution_ready`` 的 ``tasks_all_cancelled``）。
+    """
+    return _stop_task(
+        credential,
+        task_id=task_id,
+        target_status=task_lifecycle_store.TASK_STATUS_CANCELLED,
+        own_action="task:cancel_own",
+        action=ACTION_TASK_CANCELLED,
+        reason=reason,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        conn=conn,
+        path=path,
+        now_ms=now_ms,
+    )
+
+
+def refuse_task(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    reason: str = "",
+    evidence: dict[str, Any] | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """拒绝做这个 Task（``POST /v1/tasks/{taskId}/refuse``）：与架构设计冲突 / 拒绝做。
+
+    终态；``reason`` 必填（``evidence`` 可选，落事件 payload）；**不算完成** ——
+    阻塞 Issue resolve（``tasks_refused``），需维护者 / 负责人改范围、替换任务或拒绝 Issue。
+    """
+    return _stop_task(
+        credential,
+        task_id=task_id,
+        target_status=task_lifecycle_store.TASK_STATUS_REFUSED,
+        own_action="task:refuse_own",
+        action=ACTION_TASK_REFUSED,
+        reason=reason,
+        evidence=evidence,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        conn=conn,
+        path=path,
+        now_ms=now_ms,
+    )
+
+
+def _maybe_auto_resolve_issue(
+    conn: sqlite3.Connection,
+    *,
+    issue_id: str,
+    task_id: str,
+    project: str,
+    now: int,
+    request_id: str = "",
+    idempotency_key: str = "",
+) -> dict[str, Any]:
+    """0.4.0 · #284：Task 收口后按项目开关自动 ``in_progress -> resolved``。
+
+    判据（缺一即跳过，**不报错**、保持 ``in_progress``）：
+
+    1. Issue 当前是 ``in_progress``（``open``/``assigned``/``resolved``… 都不动）；
+    2. 项目开关 ``auto_resolve_on_last_task`` 为 ON（默认 ON）；
+    3. ``require_resolution_ready()`` 通过（不发号 / 不绕过 gate：被阻塞就保持 ``in_progress``）。
+
+    触发者不是任何凭据持有者 ⇒ 事件 actor 写 ``system``，payload 带
+    ``reason="auto_resolve_on_last_task"``。
+    """
+    outcome: dict[str, Any] = {"auto_resolved": False, "skipped": "", "status": "", "revision": None}
+    row = conn.execute(
+        "SELECT id, status, revision FROM issues WHERE id = ?", (str(issue_id),)
+    ).fetchone()
+    if row is None:
+        outcome["skipped"] = "issue_missing"
+        return outcome
+    status_now = str(row["status"] or "").strip().lower()
+    outcome["status"] = status_now
+    if status_now != flow_completion.STATUS_IN_PROGRESS:
+        outcome["skipped"] = "issue_not_in_progress"
+        return outcome
+    if not task_lifecycle_store.project_auto_resolves(conn, project):
+        outcome["skipped"] = "switch_off"
+        return outcome
+    current = _revision_of(row)
+    try:
+        resolved = flow_completion.resolve_issue(
+            str(issue_id),
+            conn=conn,
+            expected_revision=current,
+            surface="flow.commands.auto_resolve",
+            now_ms=now,
+        )
+    except gate_results.GateDecisionError as exc:
+        outcome["skipped"] = exc.code
+        return outcome
+    except gate.GateBlocked:
+        outcome["skipped"] = CODE_GATE_BLOCKED
+        return outcome
+    except flow_completion.CompletionError as exc:
+        outcome["skipped"] = exc.code
+        return outcome
+    new_rev = int(resolved.get("revision") or current + 1)
+    _emit(
+        conn,
+        ACTION_ISSUE_RESOLVED,
+        "issue",
+        str(issue_id),
+        subject=SYSTEM_SUBJECT,
+        project_id=project,
+        before_rev=current,
+        after_rev=new_rev,
+        payload={
+            "actor": "system",
+            "reason": "auto_resolve_on_last_task",
+            "task_id": task_id,
+            "gate_mode": resolved.get("gate_mode"),
+            "gates": resolved.get("gates", []),
+        },
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        now_ms=now,
+    )
+    outcome["auto_resolved"] = True
+    outcome["status"] = flow_completion.STATUS_RESOLVED
+    outcome["revision"] = new_rev
+    return outcome
+
+
 def claim(
     credential: subjects.Credential | None,
     *,
@@ -4956,6 +5579,14 @@ def claim(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            # 0.4.0 · #284：终态 Task（cancelled / refused）不可再被领取。
+            if str(task["status"] or "").strip().lower() in flow_db.TASK_TERMINAL_STATUSES:
+                return _fail(
+                    CODE_TASK_TERMINAL,
+                    f"Task 状态是 {task['status']}（终态），不能领取",
+                    task_id=str(task["id"] or task_s),
+                    status=str(task["status"] or ""),
+                )
             # 入参可能是可读编号 task_key（T-00-091）⇒ 后面一律用行里的规范 id
             task_s = str(task["id"] or task_s)
             project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
@@ -6622,6 +7253,18 @@ def _decide_acceptance(
     merged: dict[str, Any] = dict(stored) if isinstance(stored, dict) else {}
     merged.update(dict(evidence or {}))
 
+    # 0.4.0 · #284：终态 Task（cancelled / refused）不能被交付验收「判回 resolved」——
+    # 终态是终态，要返工请追加 / 新建 Task。判 pass 之前就拒（一行都不写）。
+    if verdict == "pass" and task is not None and (
+        str(task["status"] or "").strip().lower() in flow_db.TASK_TERMINAL_STATUSES
+    ):
+        return _fail(
+            CODE_TASK_TERMINAL,
+            f"Task 状态是 {task['status']}（终态），不能判通过",
+            task_id=task_s,
+            status=str(task["status"] or ""),
+        )
+
     updated = conn.execute(
         "UPDATE acceptance_tasks SET state = 'done', verdict = ?, evidence_json = ?,"
         " decided_at_ms = ? WHERE acceptance_id = ? AND verdict IS NULL",
@@ -6706,6 +7349,20 @@ def _decide_acceptance(
         idempotency_key=idempotency_key,
         now_ms=now,
     )
+    # 0.4.0 · #284：Task 收口之后，按项目开关自动把 Issue 推到 resolved。
+    # 只在 pass 分支做（reject / undecidable 不改任务状态）；不做不报错 ——
+    # 被 gate 阻塞 / 开关 OFF / Issue 不是 in_progress ⇒ 保持现状，不影响本次结论。
+    auto_resolve: dict[str, Any] = {"auto_resolved": False, "skipped": "verdict_not_pass"}
+    if verdict == "pass":
+        auto_resolve = _maybe_auto_resolve_issue(
+            conn,
+            issue_id=str((task["issue_id"] if task is not None else "") or ""),
+            task_id=task_s,
+            project=project,
+            now=now,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+        )
     return CommandResult(
         True,
         "",
@@ -6721,6 +7378,8 @@ def _decide_acceptance(
             if verdict == "pass"
             else str((task["status"] if task is not None else "") or ""),
             "verified_delivery_id": delivery_s if verdict == "pass" else "",
+            "auto_resolved": bool(auto_resolve.get("auto_resolved")),
+            "auto_resolve_skipped": str(auto_resolve.get("skipped") or ""),
             "revision": current + 1,
         },
         revision=current + 1,

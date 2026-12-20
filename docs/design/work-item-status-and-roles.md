@@ -507,7 +507,8 @@ Issue 级门禁判定能力（0.4.0 设计基线）：
 
 - `flow_tasks.assignee` 保留，表示任务执行人。
 - Task 不新增 `verifier_uid`，也不设独立验收状态。
-- Task 核心状态：`open`、`assigned`、`in_progress`、`resolved`。
+- Task 核心状态（0.4.0 · #284 扩为六态）：`open`、`assigned`、`in_progress`、`resolved`、
+  `cancelled`（需求不要了 / 范围移除，终态）、`refused`（与架构设计冲突 / 拒绝做，终态）。
 - Task `resolved` 表示执行完成、交付物已提交，不等于联调验收通过，也不等于 Issue 完成确认通过。
 - Task `resolved` 可以关联 `delivery_manifests` 作为执行证据；不再产生任务级 `acceptance_tasks` 结论。
 - 历史 `done` 保留为 `legacy_done`；新流程不再由任务级验收写 `done`。
@@ -589,6 +590,85 @@ maintainer；body 白名单四字段，未知字段 400 `unknown_body_field`，�
 **一次性 seed**：`shepherd project seed-task-seq <项目> --next-value N`（如已有 92 条手工
 编号 ⇒ 93；现有行 `task_key` 保持 NULL）；底层
 `flow/task_keys.py::seed_project_next_value`。
+
+### 8.9 Task 生命周期：追加 / 取消 / 拒绝 / 自动收口（0.4.0 · 已落地，#284）
+
+**六态与终态**：`open` / `assigned` / `in_progress` / `resolved` 为工作态（
+`TASK_WORK_STATES`，旧入口 `flow_db.update_task_status` 只能写这四态）；0.4.0 新增两个
+**终态** `cancelled` 与 `refused`，必须走带 `reason` 的命令入口
+（`flow.commands.cancel_task` / `refuse_task`），不能由无理由的「设状态」产生。
+终态不可再 claim（`claim` ⇒ 409 `task_terminal`）、不可被交付验收改回 `resolved`
+（`_decide_acceptance` 的 `pass` 分支 ⇒ 409 `task_terminal`）。口径常量集中在
+`flow/task_lifecycle.py`（`TASK_STOPPED_STATUSES` / `TASK_PENDING_EXCLUDED` /
+`ISSUE_APPEND_TERMINAL_STATUSES` / `DEFAULT_EXECUTION_PHASE_TITLE`）。
+
+**重启守**：
+
+- `cancelled` = 需求不要了 / 范围移除 ⇒ **不计未完成**：不进 `pending_tasks`、不进
+  auto-resolve 计算。但**不改变「Task 覆盖」的事实**：若该 Issue 有 Task 且**全部**
+  都是 `cancelled` ⇒ `require_resolution_ready()` 抛 `tasks_all_cancelled`（不允许自动
+  resolve 成成功，须显式关闭 / 拒绝 Issue 或补新 Task）。零 Task 的存量 Issue 不受影响。
+- `refused` = 与架构设计冲突 / 拒绝做 ⇒ **不能按完成处理**：仍进 `pending_tasks`，
+  `require_resolution_ready()` **先**抛 `tasks_refused`（需维护者 / 负责人改范围、
+  替换任务或拒绝 Issue），其次才是 `tasks_not_resolved` / `tasks_all_cancelled` /
+  gate 各码。`resolution_projection()` 同步补 `refused_tasks` / `cancelled_tasks` /
+  `all_cancelled`。
+
+**追加 Task** —— `POST /v1/issues/{issueId}/tasks`（工具面 `append_task`）：
+
+- body：`title` 必填（≤ 200 字符）；`phase` 可选（按 id 或标题在**该 Issue 内**解析，
+  找不到 ⇒ 400 `phase_not_found`；缺省时复用名为 `Execution` 的阶段，没有就新建，
+  序列 = MAX+1）；`assignee` 可选（非空 ⇒ 新 Task 直接 `assigned`，否则 `open`）；
+  `depends_on` 可选（本 Issue 内的 id / task_key，经 `_read_task` 解析为规范 id，
+  未知或跨 Issue ⇒ 400 `depends_on_unknown`）；`Idempotency-Key` 走请求头。
+- 权限：`task:update_status`（maintainer）**或** own 条件
+  （`issue:append_task_own`：当前 Issue Assignee，或持有该 Issue 下任一活跃 Task claim
+  的 holder；developer 档、授权域 `task:work`(+`:owner`)，与 `issue:resolve_own` 同口径）。
+- **只有非终态 Issue 可追加**：`done` / `closed` / `archived` ⇒ 409 `issue_terminal`
+  （hint：新建 Issue 并引用原 Issue）。`resolved` 可追加，且**同事务**
+  `resolved -> in_progress` 自动重开：`reopen_count + 1`、`revision + 1`、
+  **保留**历史 `resolved_at_ms`（历史事实不改写），事件 `issue.reopened`
+  （payload `reason="task_appended"` + 新 task id/key），响应 `reopened=true`。
+- Task 编号走 052 的 `allocate_task_key`（同事务取号，失败整笔回滚不占号；
+  `task_key_mode=off` ⇒ `task_key=""`）。
+- 事件 `task.appended`（payload：`issue_id` / `task_id` / `task_key` / `phase_id` /
+  `title` / `assignee` / `depends_on` / `issue_status_before` / `issue_reopened` /
+  `authz_action`）。
+- ⚠️ **卡 6 衔接（TODO）**：卡 6 新增的 `reviewed` / `accepted` 状态落地后，这两个状态
+  追加 Task 同样要回 `in_progress` 并失效下游 gate —— 现状见 `commands.append_task`
+  里的 `TODO(#284 · 卡 6)` 注释（那两个状态目前不可达）。
+
+**取消 / 拒绝** —— `POST /v1/tasks/{taskId}/cancel` 与 `.../refuse`（工具面
+`cancel_task` / `refuse_task`）：
+
+- `reason` 必填（缺 ⇒ 400 `reason_required`）；`refuse` 另有可选 `evidence`（对象，
+  落事件 payload）。
+- 写入终态 + `revision + 1`；同一事务里把该 Task 上的 active claim 一并撤销
+  （`state='revoked'`、`release_reason='task_cancelled'` / `'task_refused'`）。
+- 权限：`task:update_status`（maintainer）或 own 条件（`task:cancel_own` /
+  `task:refuse_own`，条件同 `issue:append_task_own`）。已 `resolved` 或已是终态的
+  Task 再改状态 ⇒ 409 `task_terminal`。
+- 事件 `task.cancelled` / `task.refused`（payload：`task_id` / `issue_id` / `reason` /
+  `previous_status` / `from` / `to` / `revoked_claims` / `authz_action`，拒绝另带
+  `evidence`）。
+
+**项目开关 `auto_resolve_on_last_task`**（默认 **ON**；`projects` 列 INTEGER NOT NULL
+DEFAULT 1，`task-settings` 第五字段）：
+
+- Task 收口（`_decide_acceptance` 的 `pass` 分支把 Task 写成 `resolved` 之后）调
+  `_maybe_auto_resolve_issue()`：**当且仅当**① Issue 当前是 `in_progress`；② 项目开关
+  ON；③ `require_resolution_ready()` 通过（不绕过 gate）时才由**系统 actor**
+  （`Subject(uid="system", kind="system")`）触发 `in_progress -> resolved`，事件
+  `issue.resolved` payload 带 `actor="system"` + `reason="auto_resolve_on_last_task"`。
+- 被 gate 阻塞（`integration_gate_required` / `tasks_refused` / `tasks_all_cancelled`
+  …）⇒ **保持 `in_progress`**，不影响本次验收结论；响应带 `auto_resolved=false` +
+  `auto_resolve_skipped=<码>`。
+- 开关 OFF ⇒ 不自动收口（既有项目行为由开关决定，读侧缺列 / 脏值兜底为 ON）。
+
+**迁移 / 自愈**：迁移 `053_task_lifecycle.sql`（**只**加 `projects.auto_resolve_on_last_task`；
+Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表）；
+`flow/db.py::_RUNTIME_COLUMN_DDL` 同构补齐（生产 `flow.db` 不跑 MigrationRunner，靠
+`ensure_schema()` 自愈）；读侧缺列 / 脏值走 `flow/task_lifecycle.py::*_of` 兜底（默认 ON）。
 
 ## 九、验收标准
 

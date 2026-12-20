@@ -75,6 +75,10 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "PATCH /v1/projects/{projectId}",
         # 052 · 项目级 Task 编号 / 必填设置（0.4.0 · #246/#283；maintainer）
         "PATCH /v1/projects/{projectId}/task-settings",
+        # 053 · Task 生命周期（0.4.0 · #284）：追加 / 取消 / 拒绝
+        "POST /v1/issues/{issueId}/tasks",
+        "POST /v1/tasks/{taskId}/cancel",
+        "POST /v1/tasks/{taskId}/refuse",
         # 项目显示名（042）：改 display_name；name 一律 422 name_immutable
         "POST /v1/projects/{projectId}/rename",
         # 项目清理：批量删 Issue（owner）
@@ -292,6 +296,23 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PATCH",
         "/v1/projects/prj-missing/task-settings",
         {"task_key_mode": "off"},
+    ),
+    # 053 · Task 生命周期（0.4.0 · #284）：样例打不存在的 Issue / Task ⇒ 404（不是 501）；
+    # 正面语义由 tests/test_task_lifecycle.py 覆盖
+    "POST /v1/issues/{issueId}/tasks": (
+        "POST",
+        "/v1/issues/story-missing/tasks",
+        {"title": "追加任务"},
+    ),
+    "POST /v1/tasks/{taskId}/cancel": (
+        "POST",
+        "/v1/tasks/task-missing/cancel",
+        {"reason": "范围移除"},
+    ),
+    "POST /v1/tasks/{taskId}/refuse": (
+        "POST",
+        "/v1/tasks/task-missing/refuse",
+        {"reason": "与架构冲突"},
     ),
     # 项目显示名（042）：样例主体是 developer（低于 maintainer）⇒ 403 forbidden_role，不是 501；
     # 正面语义（owner / maintainer 改名 / 同值幂等 / 空串清除 / name ⇒ 422）由

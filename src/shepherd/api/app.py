@@ -46,6 +46,7 @@ from shepherd.flow import commands as flow_commands
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import pagination
 from shepherd.flow import grant_ceiling
+from shepherd.flow import gate_results as flow_gate_results
 from shepherd.flow import subjects as flow_subjects
 
 SERVICE_NAME = "shepherd-api"
@@ -305,6 +306,10 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/reassign", "reassign_task", body_required=True),
     # 拒绝指派（指派三态的第三态）：契约里 requestBody 非必填（reason 可选）
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
+    # 053（0.4.0 · #284）：Task 生命周期 —— 追加 Task / 取消 / 拒绝（两个终态）
+    RouteSpec("POST", "/v1/issues/{issueId}/tasks", "append_task", body_required=True),
+    RouteSpec("POST", "/v1/tasks/{taskId}/cancel", "cancel_task", body_required=True),
+    RouteSpec("POST", "/v1/tasks/{taskId}/refuse", "refuse_task", body_required=True),
     # 项目运行模式（solo 个人 / team 协作）：maintainer+ 可改（#110），body 只有 operating_mode
     RouteSpec("PATCH", "/v1/projects/{projectId}", "update_project", body_required=True),
     # 052（0.4.0 · #246/#283）：项目级 Task 编号 / 必填设置（task_key_mode / task_required / ...）
@@ -3040,6 +3045,86 @@ class ApiApp:
         )
         return self._command_result(request, credential, result, _DECLINE_FIELDS)
 
+    # ── 写操作 · Task 生命周期（053 · 0.4.0 · #284）─────────────────────────
+
+    def _append_task(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/issues/{issueId}/tasks`` —— 给非终态 Issue 追加 Task（201 / 400 / 403 / 404 / 409）。
+
+        body 白名单：``title``（必填）/ ``phase``（可选，缺省用 / 建默认 ``Execution``
+        阶段）/ ``assignee`` / ``depends_on`` / ``idempotency_key``（请求头另有）。
+        ``done`` / ``closed`` / ``archived`` ⇒ 409 ``issue_terminal``（提示新建 Issue
+        并引用原 Issue）；``resolved`` ⇒ 同事务自动 reopen 到 ``in_progress``。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - set(flow_commands.APPEND_TASK_BODY_FIELDS))
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        raw_deps = body.get("depends_on")
+        if raw_deps is None or isinstance(raw_deps, str):
+            deps: list[str] | str | None = raw_deps
+        elif isinstance(raw_deps, list) and all(isinstance(item, str) for item in raw_deps):
+            deps = raw_deps
+        else:
+            raise errors.invalid_argument("depends_on_must_be_string_or_array", field="depends_on")
+        result = flow_commands.append_task(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            title=str(body.get("title") or ""),
+            phase=str(body.get("phase") or ""),
+            assignee=str(body.get("assignee") or ""),
+            depends_on=deps,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _APPENDED_TASK_FIELDS)
+
+    def _cancel_task(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/tasks/{taskId}/cancel`` —— 取消 Task（200 / 400 / 403 / 404 / 409）。
+
+        需求不要了 / 范围移除；**终态**；``reason`` 必填（缺 ⇒ 400 ``reason_required``）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - set(flow_commands.TASK_STOP_BODY_FIELDS))
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.cancel_task(
+            credential,
+            task_id=request.path_params.get("taskId", ""),
+            reason=str(body.get("reason") or ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _TASK_STOP_FIELDS)
+
+    def _refuse_task(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/tasks/{taskId}/refuse`` —— 拒绝做这个 Task（200 / 400 / 403 / 404 / 409）。
+
+        与架构设计冲突 / 拒绝做；**终态**；``reason`` 必填、``evidence`` 可选；**不算完成**
+        （阻塞 Issue resolve，``tasks_refused``）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - set(flow_commands.TASK_STOP_BODY_FIELDS))
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.refuse_task(
+            credential,
+            task_id=request.path_params.get("taskId", ""),
+            reason=str(body.get("reason") or ""),
+            evidence=_optional_evidence(body, "evidence"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _TASK_STOP_FIELDS)
+
     # ── 写操作 · 归属（#28 P2a：申请 / 确认 / 拒绝）───────────────────────────
     #
     # 数据层复用 ``identity_ownership.OwnershipStore``（唯一写入口），本层只做
@@ -3518,6 +3603,11 @@ class ApiApp:
             task_required=(
                 body["task_required"] if "task_required" in body else None
             ),
+            auto_resolve_on_last_task=(
+                body["auto_resolve_on_last_task"]
+                if "auto_resolve_on_last_task" in body
+                else None
+            ),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
@@ -3537,6 +3627,7 @@ class ApiApp:
                 "task_key_prefix": str(data.get("task_key_prefix") or "T"),
                 "task_key_padding": int(data.get("task_key_padding") or 3),
                 "task_required": bool(data.get("task_required")),
+                "auto_resolve_on_last_task": bool(data.get("auto_resolve_on_last_task")),
                 "changed": bool(data.get("changed")),
                 "created_at_ms": db_access.local_ms(str(data.get("created_at") or "")),
             },
@@ -5249,6 +5340,10 @@ _VERDICT_FIELDS: tuple[str, ...] = (
     "state",
     "task_status",
     "verified_delivery_id",
+    # 053（0.4.0 · #284）：Task 收口后是否由系统自动把 Issue 推到 resolved
+    # （false + auto_resolve_skipped=<码> 说明被 gate / 开关 / 状态挡住）
+    "auto_resolved",
+    "auto_resolve_skipped",
     "revision",
 )
 #: 契约 ``verdict.enum``（命令层还有一道同样的枚举校验）。
@@ -5286,6 +5381,34 @@ _REASSIGN_FIELDS: tuple[str, ...] = (
 #: ``POST /v1/tasks/{taskId}/decline`` 的 200 schema（新增契约操作）：三样事实。
 #: 不把 ``from_uid`` 外泄 —— 契约这一小节只声明这三个字段（`assignee` 恒为空串）。
 _DECLINE_FIELDS: tuple[str, ...] = ("task_id", "assignee", "revision")
+
+#: ``POST /v1/issues/{issueId}/tasks`` 的 201 schema（053 · 0.4.0 #284）。
+#: 追加后的 Task 事实 + Issue 是否被自动重开（``reopened``）/ 重开后的 Issue 状态。
+_APPENDED_TASK_FIELDS: tuple[str, ...] = (
+    "issue_id",
+    "task_id",
+    "task_key",
+    "phase_id",
+    "title",
+    "sequence",
+    "status",
+    "assignee",
+    "depends_on",
+    "issue_status",
+    "reopened",
+    "revision",
+)
+
+#: ``POST /v1/tasks/{taskId}/cancel`` / ``/refuse`` 的 200 schema（053 · 0.4.0 #284）。
+_TASK_STOP_FIELDS: tuple[str, ...] = (
+    "task_id",
+    "issue_id",
+    "status",
+    "previous_status",
+    "reason",
+    "revoked_claims",
+    "revision",
+)
 
 # ── #28 P2a · 归属（申请 / 确认 / 拒绝）────────────────────────────────────
 
@@ -5673,6 +5796,12 @@ _LIFECYCLE_CODES: frozenset[str] = frozenset(
         flow_lifecycle.CODE_HUMAN_AUTHORIZATION_REQUIRED,
         flow_commands.CODE_FLOW_TEMPLATE_NOT_FOUND,
         flow_commands.CODE_FLOW_VERSION_MISMATCH,
+        # 0.4.0 · #284：Task 生命周期（终态 Task / 终态 Issue 追加）+ 守卫三码
+        flow_commands.CODE_TASK_TERMINAL,
+        flow_commands.CODE_ISSUE_TERMINAL,
+        flow_gate_results.CODE_TASKS_NOT_RESOLVED,
+        flow_gate_results.CODE_TASKS_REFUSED,
+        flow_gate_results.CODE_TASKS_ALL_CANCELLED,
     }
 )
 #: 0.3.0 · S1a · agent run 生命周期拒绝码（404 不存在/不可见；409 stale_attempt；
@@ -6066,6 +6195,10 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "assign_issue": ApiApp._assign_issue,
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
+    # 053（0.4.0 · #284）：Task 生命周期 —— 追加 / 取消 / 拒绝
+    "append_task": ApiApp._append_task,
+    "cancel_task": ApiApp._cancel_task,
+    "refuse_task": ApiApp._refuse_task,
     "update_project": ApiApp._update_project,
     "update_task_settings": ApiApp._update_task_settings,
     "set_project_display_name": ApiApp._set_project_display_name,

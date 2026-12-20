@@ -85,6 +85,12 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "issue:start_own": "developer",
     "issue:resolve_own": "developer",
     "issue:assign_own": "developer",
+    # 0.4.0 · #284：追加 Task / 取消 Task / 拒绝 Task（条件层同 issue:resolve_own：
+    # 当前 Issue Assignee，或持有该 Issue 下任一活跃 Task claim；维护者走
+    # ``task:update_status`` 原路径）。同样是 developer 档 + 条件，不新增权限档。
+    "issue:append_task_own": "developer",
+    "task:cancel_own": "developer",
+    "task:refuse_own": "developer",
     # maintainer
     "task:read": "maintainer",
     "task:dispatch": "maintainer",
@@ -121,13 +127,27 @@ ACTION_MIN_ROLE: dict[str, str] = {
 #: 业务条件由 :func:`own_condition` 判。动作仍是「角色门槛 + 条件」双判 ——
 #: 条件不是角色，不进入 ``ROLE_ORDER`` 比较模型。
 OWN_CONDITION_ACTIONS: frozenset[str] = frozenset(
-    {"issue:start_own", "issue:resolve_own", "issue:assign_own"}
+    {
+        "issue:start_own",
+        "issue:resolve_own",
+        "issue:assign_own",
+        # 0.4.0 · #284 Task 生命周期三动作（条件同 issue:resolve_own）
+        "issue:append_task_own",
+        "task:cancel_own",
+        "task:refuse_own",
+    }
 )
 
-#: 条件口径：这两个动作额外接受「持有该 Issue 下任一活跃 Task claim」的人；
+#: 条件口径：这些动作额外接受「持有该 Issue 下任一活跃 Task claim」的人；
 #: ``issue:assign_own`` 只认当前 Assignee（转交）。
 CLAIM_GRANTED_ACTIONS: frozenset[str] = frozenset(
-    {"issue:start_own", "issue:resolve_own"}
+    {
+        "issue:start_own",
+        "issue:resolve_own",
+        "issue:append_task_own",
+        "task:cancel_own",
+        "task:refuse_own",
+    }
 )
 
 # ── 稳定错误码（Decision.code / AuthzError.code，不可复用）──
@@ -622,6 +642,8 @@ def own_condition(
 
     - ``issue:start_own`` / ``issue:resolve_own``：当前 Issue Assignee，
       或持有该 Issue 下任一活跃 Task claim；
+    - ``issue:append_task_own`` / ``task:cancel_own`` / ``task:refuse_own``
+      （0.4.0 · #284）：同上（当前 Issue Assignee 或活跃 Task claim holder）；
     - ``issue:assign_own``：当前 Issue Assignee（转交）。
 
     只判条件，不判角色（角色门槛由 :func:`may` / ``ACTION_MIN_ROLE`` 判，
