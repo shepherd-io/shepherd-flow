@@ -67,6 +67,9 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/issues/{issueId}/flow-bindings",
         "POST /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede",
         "POST /v1/issues/{issueId}/transitions/{actionKey}",
+        # 054 · Issue 级 Review / QA 门禁判定（0.4.0）
+        "POST /v1/issues/{issueId}/review",
+        "POST /v1/issues/{issueId}/qa",
         # Issue 负责人（需求 / 缺陷）：空串 = 撤销指派
         "POST /v1/issues/{issueId}/assign",
         "POST /v1/tasks/{taskId}/reassign",
@@ -262,6 +265,18 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/issues/issue-1/transitions/resolve",
         {},
+    ),
+    # 054 · Issue 级门禁判定：issue-1 不存在 ⇒ 404 story_not_found（不是 501）；
+    # 正面语义（顺序门禁 / 越权 / 自评 / 快照失效）由 tests/test_issue_gates.py 覆盖
+    "POST /v1/issues/{issueId}/review": (
+        "POST",
+        "/v1/issues/issue-1/review",
+        {"decision": "pass"},
+    ),
+    "POST /v1/issues/{issueId}/qa": (
+        "POST",
+        "/v1/issues/issue-1/qa",
+        {"decision": "pass"},
     ),
     # 批次 E：改派（task-1 不存在 ⇒ 404，只证明「不是 501」；继承语义由
     # test_api_ops_write.py 正面覆盖）

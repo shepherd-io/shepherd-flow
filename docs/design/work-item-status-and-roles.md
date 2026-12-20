@@ -329,11 +329,15 @@
   `start` / `complete` / `verify` 三个既有命令，没有另写一套判定。
 - `GET` 读面的 `available_actions` 是状态级清单（`action` / `to_status` /
   `requires_reason` / `requires_evidence`），不含授权结论。
-- **0.4.0 设计基线尚未实现**：`reviewed` / `accepted` 状态、`/review` / `/qa` /
-  `gate-policy` 接口、`reviewer_uid` / `qa_uid` / `first_owner_uid` /
-  `first_owner_at_ms` 列、`issue_gate_results` 表、项目级门禁开关、First Owner
-  写入均只在本文档定义，当前代码里没有对应写路径；落地按 0.4.0 规划分卡进行。
-  `own/assignee` 条件层已先行落地（见 §七）。
+- **0.4.0 设计基线落地现状（0.4.0 分卡推进中）**：`reviewed` / `accepted` 状态与
+  Issue 级顺序门禁（`POST /v1/issues/{issueId}/review`、`/qa`、
+  `GET /v1/issues/{issueId}/gates/{gateKey}/decisions`）、`reviewer_uid` /
+  `qa_uid` / `verifier_uid` 槽位（创建 / `PATCH /v1/issues/{issueId}`，`maintainer`
+  档）、`issue_gate_results` 只追加表与 `current_responsible` 投影已落地（迁移 054）。
+  First Owner 写入见 §2.1（已落地）。**尚未落地**：项目级 / Issue 级门禁开关
+  `review_required` / `qa_required` 与 `PATCH /v1/issues/{issueId}/gate-policy`
+  （含按策略 `skip`）—— 状态/门禁接口已预留接缝（开关列缺失 ⇒ 门禁默认关闭），
+  按 0.4.0 规划由下一张卡补齐。`own/assignee` 条件层已先行落地（见 §七）。
 
 ---
 

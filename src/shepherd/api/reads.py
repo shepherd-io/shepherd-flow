@@ -30,6 +30,8 @@ from shepherd.flow import events as event_store
 from shepherd.flow import grant_policy
 from shepherd.flow import gate_results as gate_store
 from shepherd.flow import idempotency
+from shepherd.flow import issue_gates as issue_gate_store
+from shepherd.flow import lifecycle_actions as lifecycle_actions_store
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import pagination
 from shepherd.flow import task_keys as task_key_store
@@ -193,6 +195,13 @@ _ISSUE_LIFECYCLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("verified_at_ms", "0 AS verified_at_ms"),
     ("refused_at_ms", "0 AS refused_at_ms"),
     ("closed_at_ms", "0 AS closed_at_ms"),
+    # 054（0.4.0）· Issue 级 Review / QA 门禁槽位与策略覆盖（老库缺列 ⇒ 空串 / inherit）。
+    ("reviewer_uid", "'' AS reviewer_uid"),
+    ("qa_uid", "'' AS qa_uid"),
+    ("review_policy", "'inherit' AS review_policy"),
+    ("qa_policy", "'inherit' AS qa_policy"),
+    # 交付轮次 = 门禁快照（``snapshot_ref = cycle:<reopen_count>``）；缺列 ⇒ 0。
+    ("reopen_count", "0 AS reopen_count"),
 )
 
 
@@ -216,6 +225,7 @@ def _issue_row(
     target_version: dict[str, Any] | None = None,
     *,
     include_content: bool = False,
+    conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     """Issue 的对外投影。
 
@@ -291,7 +301,14 @@ def _issue_row(
             str(target_version.get("version_id") or "") if target_version else ""
         ),
         "target_version": target_version,
+        # 054（0.4.0）· Issue 级门禁槽位与策略覆盖（design §五 的 0.4.0 追加投影）。
+        # 老库缺列 ⇒ 空串 / ``inherit``（读面不猜、不回填）。
+        "reviewer_uid": _text("reviewer_uid"),
+        "qa_uid": _text("qa_uid"),
+        "review_policy": _text("review_policy") or issue_gate_store.POLICY_INHERIT,
+        "qa_policy": _text("qa_policy") or issue_gate_store.POLICY_INHERIT,
         # 该状态允许的迁移动作（状态级；能不能由**这个人**做，由写入时判）。
+        # 054：新增 review / qa：门禁动作挂状态，能不能判由写路径按策略判。
         "available_actions": lifecycle_vocab.actions_for_status(
             str(row["status"] or "")
         ),
@@ -300,6 +317,52 @@ def _issue_row(
         "primary_flow": primary_flow,
         "updated_at_ms": db_access.local_ms(row["updated_at"]),
         "created_at_ms": db_access.local_ms(row["created_at"]),
+        **(
+            _gate_view_fields(conn, row, issue_id) if conn is not None else {}
+        ),
+    }
+
+
+def _gate_row_view(row: sqlite3.Row) -> dict[str, Any]:
+    """把详情投影行折成「门禁/负责人判定」要的字段视图。
+
+    ``lifecycle_actions`` / ``issue_gates`` 读的是 ``issues`` 整行（``owner`` /
+    ``assignee`` / ``verifier_uid`` / ``reopen_count`` …）；读面的 SELECT 把
+    ``owner`` 别名成 ``story_owner``，这里补回同名键，其余原样带上。
+    """
+    view: dict[str, Any] = {}
+    try:
+        keys = list(row.keys())
+    except AttributeError:
+        keys = []
+    for name in keys:
+        try:
+            view[name] = row[name]
+        except (IndexError, KeyError):
+            continue
+    if "owner" not in view:
+        view["owner"] = view.get("story_owner", "")
+    return view
+
+
+def _gate_view_fields(
+    conn: sqlite3.Connection, row: sqlite3.Row, issue_id: str
+) -> dict[str, Any]:
+    """054（0.4.0）· 门禁投影三件套：``gate_policy`` / ``issue_gates`` / ``current_responsible``。
+
+    🔴 读面**不收** ``issue_gates`` 表不可用（迁移 054 未装）就直接 500 ——
+    ``gate_projection`` 在缺表时给空历史，``current_responsible`` 只读行上字段。
+    """
+    view = _gate_row_view(row)
+    try:
+        projection = issue_gate_store.gate_projection(conn, issue_id, view)
+    except sqlite3.Error:  # pragma: no cover - 读面不因投影炸掉
+        projection = {"snapshot_ref": "", "gate_policy": {}, "issue_gates": {}}
+    return {
+        "gate_policy": projection["gate_policy"],
+        "issue_gates": projection["issue_gates"],
+        "gate_snapshot_ref": projection.get("snapshot_ref", ""),
+        "current_responsible": lifecycle_actions_store.current_responsible(conn, view),
     }
 
 
@@ -886,6 +949,7 @@ def list_issues(
             row,
             primaries.get(str(row["id"] or "")),
             targets.get(str(row["id"] or "")),
+            conn=conn,
         ),
         key_fn=lambda row: (row["updated_at"], row["id"]),
         scope=scope,
@@ -954,7 +1018,7 @@ def get_issue(
     if row is None:
         return None
 
-    detail = _issue_row(row, include_content=True)
+    detail = _issue_row(row, include_content=True, conn=conn)
     resolved = str(row["id"])
     detail["target_version"] = version_store.target_version_for(conn, resolved)
     detail["target_version_id"] = (
@@ -1166,6 +1230,27 @@ def story_events(
     items = [item.to_dict() for item in found[:page_size]]
     next_after = int(items[-1]["id"]) if items else after_id
     return {"items": items, "next_after": next_after}
+
+
+# ── /v1/issues/{issueId}/gates/{gateKey}/decisions ────────────────────────
+
+def issue_gate_decisions(
+    conn: sqlite3.Connection,
+    issue_id: str,
+    gate_key: str,
+    *,
+    limit: Any = 50,
+) -> list[dict[str, Any]]:
+    """Issue 级门禁结论历史（**倒序**：最新在前；只追加，不删行）。
+
+    054 未装（缺表）⇒ 空列表（读面不 500）。每条带 ``decision`` / ``decided_by`` /
+    ``reason`` / ``evidence`` / ``snapshot_ref`` / ``created_at_ms``。
+    """
+    try:
+        cap = max(1, min(int(limit or 50), 200))
+    except (TypeError, ValueError):
+        cap = 50
+    return issue_gate_store.results_for(conn, issue_id, gate_key)[:cap]
 
 
 # ── /v1/operations/{key} ─────────────────────────────────────────────────

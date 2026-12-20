@@ -264,6 +264,8 @@ _IDEM_PATH = {
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
 _REQUIRED_TABLES = {
     "create_issue": ("project_members", "domain_events"),
+    # 0.4.0（054）· Issue 级 Review / QA 门禁判定：结论表必须已迁出
+    "gate_decision": ("issues", "project_members", "issue_gate_results"),
     # Issue 编辑：读 / 写 ``issues`` 本体 + 项目角色判定 + 审计流水
     "update_issue": ("issues", "project_members", "domain_events"),
     "update_project": ("projects", "project_members"),
@@ -691,6 +693,14 @@ _HTTP_STATUS: dict[str, int] = {
     story_switch.CODE_STORY_NOT_RESOLVED: 409,
     story_switch.CODE_STORY_BINDING_NOT_FOUND: 404,
     story_switch.CODE_CONFIRM_ARCHIVE_REQUIRED: 400,
+    # 0.4.0 · 054 · Issue 级 Review / QA 门禁（设计 §七：越权 / 自评 = 403；缺判定人 / 跳序 = 409）
+    flow_lifecycle.CODE_NOT_REVIEWER: 403,
+    flow_lifecycle.CODE_NOT_QA: 403,
+    flow_lifecycle.CODE_SELF_REVIEW: 403,
+    flow_lifecycle.CODE_SELF_QA: 403,
+    flow_lifecycle.CODE_REVIEWER_UID_REQUIRED: 409,
+    flow_lifecycle.CODE_QA_UID_REQUIRED: 409,
+    flow_lifecycle.CODE_REVIEW_NOT_PASSED: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -1389,6 +1399,9 @@ def create_issue(
     type: str = "story",
     parent_issue_id: str = "",
     phases: Any = None,
+    verifier_uid: str = "",
+    reviewer_uid: str = "",
+    qa_uid: str = "",
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
@@ -1399,6 +1412,11 @@ def create_issue(
 
     项目必填。可选 ``parent_issue_id`` 挂父工作项（同项目）；可选 ``phases``
     在同一事务内建好 Phase/Task，任一步失败整笔回滚。
+
+    ``verifier_uid`` / ``reviewer_uid`` / ``qa_uid``（0.4.0 · #261）：创建时
+    顺手落 Issue 级责任槽位（完成确认人 / Review 判定人 / QA 判定人）。三者
+    空串 = 暂不指定；给了就要求调用方是项目管理员（``maintainer`` 及以上，
+    与 ``issue:assign`` 同一档），且目标必须是本项目成员。
     """
     title_s = str(title or "").strip()
     project_s = str(project_id or "").strip()
@@ -1417,6 +1435,9 @@ def create_issue(
     if type_s not in ("story", "bug"):
         return _fail(CODE_INVALID_ARGUMENT, "type 只能是 story 或 bug")
     parent_s = str(parent_issue_id or "").strip()
+    verifier_s = str(verifier_uid or "").strip()
+    reviewer_s = str(reviewer_uid or "").strip()
+    qa_s = str(qa_uid or "").strip()
     phase_specs, phase_error = _normalize_phases(phases)
     if phase_error:
         return _fail(CODE_INVALID_ARGUMENT, phase_error)
@@ -1434,6 +1455,9 @@ def create_issue(
         "type": type_s,
         "parent_issue_id": parent_s,
         "phases": phase_specs,
+        "verifier_uid": verifier_s,
+        "reviewer_uid": reviewer_s,
+        "qa_uid": qa_s,
     }
     # 事务里**不做**迁移（补列/回填自成事务）⇒ 先按**本次要写的那个库**自愈
     # （``path`` 可能是 App 显式指定的库，不是模块默认库）。
@@ -1450,6 +1474,39 @@ def create_issue(
                 return _from_subject(subject)
             if not _project_exists(conn, project_s):
                 return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            # 0.4.0 · #261：Issue 级责任槽位（完成确认人 / 门禁判定人）在创建时
+            # 也能落库。权限与 ``issue:assign`` 同档（maintainer），目标必须是成员。
+            role_targets: dict[str, str] = {}
+            if verifier_s or reviewer_s or qa_s:
+                if not authz.has_role(subject.uid, project_s, "maintainer", conn=conn):
+                    return _fail(
+                        subjects.CODE_FORBIDDEN_ROLE,
+                        "设置完成确认人 / 门禁判定人需要项目管理员（maintainer / owner）",
+                        failed_level=subjects.LEVEL_PROJECT_AUTHORIZED,
+                        project_id=project_s,
+                    )
+                for field, raw in (
+                    ("verifier_uid", verifier_s),
+                    ("reviewer_uid", reviewer_s),
+                    ("qa_uid", qa_s),
+                ):
+                    if not raw:
+                        continue
+                    resolution = subjects.resolve_identity(raw, conn=conn)
+                    if not resolution.ok:
+                        return _fail(
+                            resolution.code,
+                            resolution.detail or f"无法解析责任槽位身份：{raw}",
+                            field=field,
+                        )
+                    if authz.role_of(resolution.uid, project_s, conn=conn) is None:
+                        return _fail(
+                            CODE_INVALID_ARGUMENT,
+                            f"目标不是项目成员：{resolution.uid}（先 grant 再指定）",
+                            field=field,
+                            project_id=project_s,
+                        )
+                    role_targets[field] = resolution.uid
             # 🔴 完成策略快照与 Issue **同一事务**读同一行项目：判定读与写入不能跨
             #    事务（提交后模式被人 PATCH 走，就会落出一个「快照 ≠ 创建时事实」的行）。
             operating_mode_s = _project_operating_mode(conn, project_s)
@@ -1487,9 +1544,9 @@ def create_issue(
                 "(id, title, content, status, assignee, user_id, source_type, source_ref,"
                 " created_by_incarnation, owner, reply_channel, flow, flow_status,"
                 " created_at, updated_at, revision, project_id, type, parent_issue_id,"
-                " completion_policy) "
+                " completion_policy, verifier_uid, reviewer_uid, qa_uid) "
                 "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, ?,"
-                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?, ?, ?)",
+                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     story_id,
                     title_s,
@@ -1505,6 +1562,9 @@ def create_issue(
                     type_s,
                     parent_s,
                     completion_policy_s,
+                    role_targets.get("verifier_uid", ""),
+                    role_targets.get("reviewer_uid", ""),
+                    role_targets.get("qa_uid", ""),
                 ),
             )
             issue_key = issue_store.assign_issue_key(conn, story_id, project_s)
@@ -1642,6 +1702,28 @@ def create_issue(
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            for slot in ("verifier_uid", "reviewer_uid", "qa_uid"):
+                slot_uid = role_targets.get(slot, "")
+                if not slot_uid:
+                    continue
+                _emit(
+                    conn,
+                    "issue.role_assigned",
+                    "issue",
+                    story_id,
+                    subject=subject,
+                    project_id=project_s,
+                    after_rev=0,
+                    payload={
+                        "role": slot[: -len("_uid")],
+                        "from_uid": "",
+                        "to_uid": slot_uid,
+                        "actor": subject.uid,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
             result = CommandResult(
                 True,
                 "",
@@ -1663,6 +1745,10 @@ def create_issue(
                     "flow_status": flow_status_s,
                     # 037：创建时解析出的完成策略快照（之后不随项目模式变化）
                     "completion_policy": completion_policy_s,
+                    # 0.4.0 · #261：完成确认人 / 门禁判定人槽位（空串 = 未指定）
+                    "verifier_uid": role_targets.get("verifier_uid", ""),
+                    "reviewer_uid": role_targets.get("reviewer_uid", ""),
+                    "qa_uid": role_targets.get("qa_uid", ""),
                     "primary_flow": (
                         {
                             "binding_id": primary_binding.get("binding_id"),
@@ -4185,6 +4271,9 @@ def update_issue(
     title: str | None = None,
     content: str | None = None,
     type: str | None = None,
+    verifier_uid: str | None = None,
+    reviewer_uid: str | None = None,
+    qa_uid: str | None = None,
     reason: str = "",
     expected_revision: int | None = None,
     request_id: str = "",
@@ -4282,6 +4371,9 @@ def update_issue(
         "title": title_s,
         "content": content_s,
         "type": type_s,
+        "verifier_uid": str(verifier_uid).strip() if verifier_uid is not None else None,
+        "reviewer_uid": str(reviewer_uid).strip() if reviewer_uid is not None else None,
+        "qa_uid": str(qa_uid).strip() if qa_uid is not None else None,
         "reason": reason_s,
     }
     try:
@@ -4358,6 +4450,46 @@ def update_issue(
             if early is not None:
                 return early
 
+            # 0.4.0 · #261：Issue 级责任槽位（verifier_uid / reviewer_uid / qa_uid）。
+            # ``None`` = 不改；``""`` = 清空；非空 = 设成该 uid（须是项目成员）。
+            # 权限与 ``issue:assign`` 同档（maintainer）—— 编辑正文是 developer 的事，
+            # 指定责任人是调度动作。
+            role_slots = {
+                "verifier_uid": verifier_uid,
+                "reviewer_uid": reviewer_uid,
+                "qa_uid": qa_uid,
+            }
+            role_updates: dict[str, str] = {}
+            if any(value is not None for value in role_slots.values()):
+                if not authz.has_role(subject.uid, project, "maintainer", conn=work):
+                    return _fail(
+                        subjects.CODE_FORBIDDEN_ROLE,
+                        "设置完成确认人 / 门禁判定人需要项目管理员（maintainer / owner）",
+                        failed_level=subjects.LEVEL_PROJECT_AUTHORIZED,
+                        project_id=project,
+                    )
+                for field, raw in role_slots.items():
+                    if raw is None:
+                        continue
+                    target = str(raw).strip()
+                    if target:
+                        resolution = subjects.resolve_identity(target, conn=work)
+                        if not resolution.ok:
+                            return _fail(
+                                resolution.code,
+                                resolution.detail or f"无法解析责任槽位身份：{target}",
+                                field=field,
+                            )
+                        if authz.role_of(resolution.uid, project, conn=work) is None:
+                            return _fail(
+                                CODE_INVALID_ARGUMENT,
+                                f"目标不是项目成员：{resolution.uid}（先 grant 再指定）",
+                                field=field,
+                                project_id=project,
+                            )
+                        target = resolution.uid
+                    role_updates[field] = target
+
             current = _revision_of(row)
             expected = current if expected_revision is None else int(expected_revision)
             if expected != current:
@@ -4383,6 +4515,11 @@ def update_issue(
                 if before != after
             ]
             type_changed = new_type != old_type
+            role_changes: dict[str, tuple[str, str]] = {}
+            for field, target in role_updates.items():
+                before_role = str(row[field] or "").strip()
+                if before_role != target:
+                    role_changes[field] = (before_role, target)
             if type_changed and not reason_s:
                 # 改判要能回答「为什么」—— 审计与读面都靠这句解释前后矛盾的历史。
                 return _fail(
@@ -4391,7 +4528,7 @@ def update_issue(
                     issue_id=internal_id,
                 )
 
-            if not fields_changed and not type_changed:
+            if not fields_changed and not type_changed and not role_changes:
                 # 同值 no-op：200 + changed=false。不涨 revision、不动 updated_at、不写事件。
                 result = CommandResult(
                     True,
@@ -4403,6 +4540,9 @@ def update_issue(
                         "title": old_title,
                         "content": old_content,
                         "type": old_type,
+                        "verifier_uid": str(row["verifier_uid"] or "").strip(),
+                        "reviewer_uid": str(row["reviewer_uid"] or "").strip(),
+                        "qa_uid": str(row["qa_uid"] or "").strip(),
                         "revision": current,
                         "changed": False,
                     },
@@ -4411,11 +4551,17 @@ def update_issue(
                 _idem_finish(work, credential, key, result)
                 return result
 
+            role_set_sql = ""
+            role_params: list[Any] = []
+            for field, (_before, target) in role_changes.items():
+                role_set_sql += f", {field} = ?"
+                role_params.append(target)
             updated = work.execute(
-                "UPDATE issues SET title = ?, content = ?, type = ?, "
-                "revision = revision + 1, updated_at = datetime('now', 'localtime') "
+                "UPDATE issues SET title = ?, content = ?, type = ?"
+                + role_set_sql
+                + ", revision = revision + 1, updated_at = datetime('now', 'localtime') "
                 "WHERE id = ? AND revision = ?",
-                (new_title, new_content, new_type, internal_id, current),
+                (new_title, new_content, new_type, *role_params, internal_id, current),
             )
             if int(updated.rowcount or 0) == 0:
                 return _fail(
@@ -4462,6 +4608,27 @@ def update_issue(
                     idempotency_key=idempotency_key,
                     now_ms=now,
                 )
+            for field, (before_role, target) in role_changes.items():
+                _emit(
+                    work,
+                    "issue.role_assigned" if target else "issue.role_cleared",
+                    "issue",
+                    internal_id,
+                    subject=subject,
+                    project_id=project,
+                    before_rev=current,
+                    after_rev=current + 1,
+                    payload={
+                        "role": field[: -len("_uid")],
+                        "from_uid": before_role,
+                        "to_uid": target,
+                        "reason": reason_s,
+                        "actor": subject.uid,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
             result = CommandResult(
                 True,
                 "",
@@ -4472,6 +4639,14 @@ def update_issue(
                     "title": new_title,
                     "content": new_content,
                     "type": new_type,
+                    # 0.4.0 · #261：责任槽位回显（未改动的字段返回当前值）
+                    "verifier_uid": role_updates.get(
+                        "verifier_uid", str(row["verifier_uid"] or "").strip()
+                    ),
+                    "reviewer_uid": role_updates.get(
+                        "reviewer_uid", str(row["reviewer_uid"] or "").strip()
+                    ),
+                    "qa_uid": role_updates.get("qa_uid", str(row["qa_uid"] or "").strip()),
                     "revision": current + 1,
                     "changed": True,
                 },
@@ -5174,19 +5349,20 @@ def append_task(
                 flow_db.phase_graph.record_task_dependencies(work, task_id, dep_ids, now_ms=now)
 
             issue_rev = _revision_of(issue_row)
-            reopened = status_now == flow_completion.STATUS_RESOLVED
+            reopened = status_now in flow_lifecycle.PRE_TERMINAL_STATUSES
             after_rev: int | None = None
             if reopened:
-                # 自动重开：同事务 resolved -> in_progress。**保留** resolved_at_ms
-                # （历史事实不改写）；reopen_count + 1；revision + 1。
-                # TODO(#284 · 卡 6)：reviewed / accepted 落地后同样要回 in_progress
-                # 并失效下游 gate —— 这两个状态目前不可达。
+                # 自动重开：同事务 <resolved|reviewed|accepted> -> in_progress。**保留**
+                # resolved_at_ms（历史事实不改写）；reopen_count + 1；revision + 1。
+                # 0.4.0（054 · 卡 6）：``reviewed`` / ``accepted`` 同样回 in_progress；
+                # `reopen_count + 1` 让交付快照前进 ⇒ 旧快照上的 review/qa pass 全部失效
+                # （不删结论行，只是不再参与判定）。
                 work.execute(
                     "UPDATE issues SET status = 'in_progress',"
                     " reopen_count = reopen_count + 1, revision = revision + 1,"
                     " updated_at = datetime('now', 'localtime')"
                     " WHERE id = ? AND status = ?",
-                    (issue_s, flow_completion.STATUS_RESOLVED),
+                    (issue_s, status_now),
                 )
                 after_rev = issue_rev + 1
                 _emit(
@@ -5200,10 +5376,12 @@ def append_task(
                     after_rev=after_rev,
                     payload={
                         "reason": "task_appended",
-                        "from": flow_completion.STATUS_RESOLVED,
+                        "from": status_now,
                         "to": "in_progress",
                         "task_id": task_id,
                         "task_key": task_key,
+                        "gates_invalidated": status_now
+                        in (flow_lifecycle.STATUS_REVIEWED, flow_lifecycle.STATUS_ACCEPTED),
                     },
                     request_id=request_id,
                     idempotency_key=idempotency_key,
@@ -8328,6 +8506,133 @@ def verify(
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# ⑦b 0.4.0 · Issue 级 Review / QA 门禁判定（``review`` / ``qa``）
+# ══════════════════════════════════════════════════════════════════════════
+
+def gate_decision(
+    credential: subjects.Credential | None,
+    *,
+    story_id: str,
+    gate_key: str,
+    decision: str = "pass",
+    reason: str = "",
+    evidence: Any = None,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """Issue 级门禁判定（``review`` / ``qa``）：``pass`` ⇒ ``reviewed`` / ``accepted``。
+
+    判定与写入都在 :mod:`shepherd.flow.lifecycle_actions`（:func:`gate_decision`），
+    本函数只负责鉴权、版本校验、幂等账本与事务边界 —— 与 :func:`verify` 同一形状。
+
+    权限面：项目成员即可**发起**（``issue:read``）；「你是不是当前判定人」由
+    生命周期服务按 ``issues.reviewer_uid`` / ``issues.qa_uid`` 判（``not_reviewer``
+    / ``not_qa`` / ``self_review`` / ``self_qa``），命令层不另造一套。
+    """
+    story_s = str(story_id or "").strip()
+    if not story_s:
+        return _fail(CODE_INVALID_ARGUMENT, "story_id 必填")
+    key = str(gate_key or "").strip().lower()
+    if key not in ("review", "qa"):
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"gate_key 只能是 review / qa，收到 {gate_key!r}",
+            gate_key=gate_key,
+        )
+    verdict = str(decision or "").strip().lower()
+    if verdict not in _GATE_DECISIONS:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"decision 只能是 {list(_GATE_DECISIONS)}",
+            decision=decision,
+        )
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "gate_decision")
+            if broken is not None:
+                return broken
+            story = _read_story(conn, story_s)
+            if story is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+            project = subjects.project_of_story(conn, story_s)
+            subject = _verify(
+                credential,
+                conn,
+                now_ms=now,
+                project_id=project,
+                action="issue:read" if project else "",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            idem, early = _idem_begin(
+                conn,
+                credential,
+                f"gate_decision:{key}",
+                {
+                    "story_id": story_s,
+                    "gate_key": key,
+                    "decision": verdict,
+                    "reason": str(reason or ""),
+                    "evidence": evidence,
+                },
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(story)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+
+            try:
+                data = flow_lifecycle.gate_decision(
+                    conn,
+                    story_s,
+                    gate_key=key,
+                    decision=verdict,
+                    actor_uid=subject.uid,
+                    actor_owner_uid=subject.owner_uid,
+                    actor_kind=subject.kind,
+                    reason=reason,
+                    evidence=evidence,
+                    expected_revision=current,
+                    now_ms=now,
+                )
+            except flow_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
+
+            data = dict(data)
+            data["decision"] = verdict
+            data["gate_key"] = key
+            data["request_id"] = request_id
+            result = CommandResult(
+                True,
+                "",
+                200,
+                data,
+                revision=int(data.get("revision") or current),
+            )
+            _idem_finish(conn, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+_GATE_DECISIONS: tuple[str, ...] = ("pass", "rework")
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # ⑧ archive（Story 归档 —— 收纳，不代表完成）
 # ══════════════════════════════════════════════════════════════════════════
 
@@ -9037,6 +9342,7 @@ def transition_issue(
     reason: str = "",
     evidence: Any = None,
     verifier_uid: str = "",
+    decision: str = "",
     expected_revision: int | None = None,
     request_id: str = "",
     idempotency_key: str = "",
@@ -9044,7 +9350,7 @@ def transition_issue(
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """生命周期迁移的唯一入口：按 ``actionKey`` 分派到 ``complete`` / ``verify``。"""
+    """生命周期迁移的唯一入口：按 ``actionKey`` 分派到 ``complete`` / ``verify`` / 门禁判定。"""
     act = str(action or "").strip().lower()
     if not lifecycle_vocab.is_known_action(act):
         return _fail(
@@ -9066,6 +9372,17 @@ def transition_issue(
         result = start(credential, **common)
     elif act == lifecycle_vocab.ACTION_RESOLVE:
         result = complete(credential, **common)
+    elif act in (lifecycle_vocab.ACTION_REVIEW, lifecycle_vocab.ACTION_QA):
+        # 0.4.0（054）：Issue 级门禁判定（``review`` / ``qa``）—— 设计 §3.2.1。
+        # ``decision`` 缺省 ``pass``；``rework`` 走专用端点 ``POST .../review`` | ``.../qa``。
+        result = gate_decision(
+            credential,
+            gate_key=act,
+            decision=str(decision or "").strip().lower() or "pass",
+            reason=reason,
+            evidence=evidence,
+            **common,
+        )
     else:
         result = verify(
             credential,

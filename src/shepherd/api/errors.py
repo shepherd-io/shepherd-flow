@@ -159,6 +159,15 @@ CODE_REASON_REQUIRED = "reason_required"
 CODE_ALREADY_TERMINAL = "already_terminal"
 CODE_INVALID_TRANSITION = "invalid_transition"
 CODE_HUMAN_AUTHORIZATION_REQUIRED = "human_authorization_required"
+#: 0.4.0 · 054 · Issue 级 Review / QA 门禁（真源 ``flow/issue_gates.py``）。
+#: 越权 / 自评 = 403（换人）；缺判定人 / 跳序 = 409（先补槽位或先过 Review）。
+CODE_REVIEWER_UID_REQUIRED = "reviewer_uid_required"
+CODE_QA_UID_REQUIRED = "qa_uid_required"
+CODE_NOT_REVIEWER = "not_reviewer"
+CODE_NOT_QA = "not_qa"
+CODE_REVIEW_NOT_PASSED = "review_not_passed"
+CODE_SELF_REVIEW = "self_review"
+CODE_SELF_QA = "self_qa"
 #: 外部身份只读解析（``GET /v1/identities/lookup``）的拒绝码 ——
 #: 真源 ``identity_lookup.py``。分开的理由是「调用方下一步不同」：
 #: 换登记（unknown_issuer）/ 换租户（tenant_not_allowed）/ 别再用这个人
@@ -558,6 +567,14 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_ALREADY_TERMINAL,
         CODE_INVALID_TRANSITION,
         CODE_HUMAN_AUTHORIZATION_REQUIRED,
+        # 0.4.0 · 054 · Issue 级 Review / QA 门禁
+        CODE_REVIEWER_UID_REQUIRED,
+        CODE_QA_UID_REQUIRED,
+        CODE_NOT_REVIEWER,
+        CODE_NOT_QA,
+        CODE_REVIEW_NOT_PASSED,
+        CODE_SELF_REVIEW,
+        CODE_SELF_QA,
         # 外部身份只读解析（issuer / tenant / sub → uid）
         CODE_UNKNOWN_ISSUER,
         CODE_TENANT_NOT_ALLOWED,
@@ -1266,6 +1283,13 @@ __all__ = [
     "CODE_ALREADY_TERMINAL",
     "CODE_INVALID_TRANSITION",
     "CODE_HUMAN_AUTHORIZATION_REQUIRED",
+    "CODE_REVIEWER_UID_REQUIRED",
+    "CODE_QA_UID_REQUIRED",
+    "CODE_NOT_REVIEWER",
+    "CODE_NOT_QA",
+    "CODE_REVIEW_NOT_PASSED",
+    "CODE_SELF_REVIEW",
+    "CODE_SELF_QA",
     "CODE_IDENTITY_BINDING_DANGLING",
     "CODE_IDENTITY_DISABLED",
     "CODE_IDENTITY_AMBIGUOUS",

@@ -216,6 +216,11 @@ ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
     ("flow/lifecycle_actions.py", "start_issue"),      # 守卫：open 限定 + 不要求主 Flow
     ("flow/lifecycle_actions.py", "confirm_done"),     # 守卫：确认策略 + 独立性/人类 owner
     ("flow/lifecycle_actions.py", "reopen_resolved"),  # 守卫：resolved 限定 + 必须有原因
+    # 0.4.0（054）· Issue 级 Review / QA 门禁判定：reviewed / accepted / rework 三个落点
+    # 都在这里（守卫：门禁策略 + 判定人槽位 + 独立性 + 顺序不可跳过）
+    ("flow/lifecycle_actions.py", "gate_decision"),
+    # 054 · 追加 Task 时把 reviewed / accepted 也自动打回 in_progress（同事务，快照前进）
+    ("flow/commands.py", "append_task"),
     # 私有公共底座：语句前缀由上面两个调用方以字面量传入；本身要求
     # expected_status 匹配 + revision 乐观锁（0 行即 version_conflict）
     ("flow/lifecycle_actions.py", "_apply_update"),
