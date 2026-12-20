@@ -219,6 +219,8 @@ ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
     # 私有公共底座：语句前缀由上面两个调用方以字面量传入；本身要求
     # expected_status 匹配 + revision 乐观锁（0 行即 version_conflict）
     ("flow/lifecycle_actions.py", "_apply_update"),
+    # 0.4.0 卡 5（#284）：resolved 追加 Task 同事务自动 reopened -> in_progress
+    ("flow/commands.py", "append_task"),
 }
 
 _ISSUE_STATUS_SQL = re.compile(r"UPDATE issues SET status\s*=")
