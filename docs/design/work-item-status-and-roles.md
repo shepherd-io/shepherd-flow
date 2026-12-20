@@ -3,7 +3,7 @@
 > 面向读者：内核贡献者、API 实现者、工作台客户端开发者
 > 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[生命周期与执行 Flow](lifecycle-and-execution-flow.md)
 
-> 状态：proposed（2026-11-28；2026-12-20 增补 0.4.0 设计基线）。本文的十个状态是默认生命周期版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个生命周期家族，任务状态属于 Task 生命周期，具体定义与版本规则见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。0.4.0 设计基线（`reviewed` / `accepted`、Issue 级 Review / QA 门禁、门禁开关、First Owner、PR 位置）目前只有文档、**尚未实现**——**例外：First Owner 已落地**（迁移 `051_issue_first_owner.sql` + `flow/commands.py::_record_first_owner`，见 §2.1）；其余各节标注的「实现现状」仍是有效口径。
+> 状态：proposed（2026-11-28；2026-12-20 增补 0.4.0 设计基线；2026-12-21 收口 0.4.0 落地注记）。本文的十个状态是默认生命周期版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个生命周期家族，任务状态属于 Task 生命周期，具体定义与版本规则见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。**0.4.0 设计基线已全部落地**：`reviewed` / `accepted` 与 Issue 级 Review / QA 顺序门禁、`reviewer_uid` / `qa_uid` / `verifier_uid` 槽位（迁移 `054_issue_review_qa_gates.sql`）、项目级与 Issue 级门禁开关（迁移 `055_project_gate_switches.sql`）、First Owner（迁移 `051_issue_first_owner.sql`，见 §2.1）、`own/assignee` 条件层（§七）、Task key 与任务必填（迁移 `052_task_key.sql`，§8.8）、Task 生命周期（迁移 `053_task_lifecycle.sql`，§8.9）与 Issue 业务线分类（迁移 `056_issue_business_line.sql`，见 [业务线](business-line.md) §4.4）。PR 不托管 API：只作为 Issue 级门禁结论 `evidence` 里的 `pr` / `prs` 引用被校验与留痕。各节标注的「实现现状」是有效口径。
 
 状态是工作项唯一的分类。内核只提供基础状态、角色和迁移规则；「我的待办」「待完成确认」这类视图由使用方按状态和角色自行组合，内核不再定义个人队列分类。
 
@@ -63,7 +63,7 @@
 
 ## 三、状态
 
-以下十个状态是 `story-default` 和 `bug-default` 两个生命周期家族的默认状态 schema。两份定义目前内容相同，但分别版本化、分别编辑；需求以后可以加「待评审」，Bug 可以加「待复现」，互不影响。状态按「已经通过的 Gate」递增：`open -> assigned -> in_progress -> resolved -> reviewed -> accepted -> done`；保留 `reopen` / `refused` / `closed`。`reviewed` / `accepted` 属 0.4.0 设计基线，尚未实现。
+以下十个状态是 `story-default` 和 `bug-default` 两个生命周期家族的默认状态 schema。两份定义目前内容相同，但分别版本化、分别编辑；需求以后可以加「待评审」，Bug 可以加「待复现」，互不影响。状态按「已经通过的 Gate」递增：`open -> assigned -> in_progress -> resolved -> reviewed -> accepted -> done`；保留 `reopen` / `refused` / `closed`。`reviewed` / `accepted` 属 0.4.0 已落地状态（迁移 `054_issue_review_qa_gates.sql`）；两道门禁默认关闭，缺省路径仍是 `resolved -> done`。
 
 ### 3.0 状态来自生命周期版本
 
@@ -218,7 +218,7 @@
   `TERMINAL_STATUSES` / `AUTO_ARCHIVE_STATUSES`；`STATUS_CLOSED` 仅作 deprecated 常量保留一版。
 - **历史归档行**：`archived_from_status` 为空 ⇒ 读面 `legacy_archived=true`，
   状态原值保留，**不**静默算成 `done`。
-- **Issue 级门禁写入（0.4.0 设计基线，未实现）**：`resolved -> reviewed`、
+- **Issue 级门禁写入（0.4.0 已落地，迁移 054）**：`resolved -> reviewed`、
   `reviewed -> accepted`、`resolved -> accepted` 只能由 Issue 级门禁（当前
   `reviewer_uid` / `qa_uid`）写入，它们都不写 `done`。`confirm_done` 只接受
   `accepted`，或在有效策略下门禁全部未生效时的 `resolved` / `reviewed`。
@@ -228,7 +228,7 @@
 `human_confirmation_required` / `human_owner_required` / `reason_required` /
 `already_terminal` / `invalid_transition` / `human_authorization_required` / `owner_unknown`。
 
-### 3.5 Issue 级门禁开关与动态调整（0.4.0 设计基线）
+### 3.5 Issue 级门禁开关与动态调整（0.4.0 · 已落地，迁移 055）
 
 两级策略：
 
@@ -309,9 +309,9 @@
 - `POST /v1/issues/{issueId}/refuse`：经办人拒绝处理。
 - `POST /v1/issues/{issueId}/close`：确认拒绝或人工关闭。
 - `POST /v1/issues/{issueId}/reopen`：完成确认打回或重新打开。
-- `POST /v1/issues/{issueId}/review`（0.4.0 设计基线）：Review 门禁判定，body 为 `decision`（`pass` / `rework`）、`evidence`、`reason`（`rework` 必填）、`idempotency_key`；仅当前 `reviewer_uid`，要求状态 `resolved`。`pass` ⇒ `reviewed`；`rework` ⇒ `reopen`。
-- `POST /v1/issues/{issueId}/qa`（0.4.0 设计基线）：QA 门禁判定，body 同上；仅当前 `qa_uid`，要求状态 `reviewed`，或 `resolved` 且 Review 未生效。`pass` ⇒ `accepted`；`rework` ⇒ `reopen`。
-- `PATCH /v1/issues/{issueId}/gate-policy`（0.4.0 设计基线）：修改 Issue 级 `review_policy` / `qa_policy`（`inherit` / `require` / `skip`），body 带 `reason`；仅项目管理员（`maintainer` / `owner`）；写 `issue.gate_policy_changed`。
+- `POST /v1/issues/{issueId}/review`（0.4.0 · 已落地）：Review 门禁判定，body 为 `decision`（`pass` / `rework`）、`evidence`、`reason`（`rework` 必填）、`idempotency_key`；仅当前 `reviewer_uid`，要求状态 `resolved`。`pass` ⇒ `reviewed`；`rework` ⇒ `reopen`。
+- `POST /v1/issues/{issueId}/qa`（0.4.0 · 已落地）：QA 门禁判定，body 同上；仅当前 `qa_uid`，要求状态 `reviewed`，或 `resolved` 且 Review 未生效。`pass` ⇒ `accepted`；`rework` ⇒ `reopen`。
+- `PATCH /v1/issues/{issueId}/gate-policy`（0.4.0 · 已落地）：修改 Issue 级 `review_policy` / `qa_policy`（`inherit` / `require` / `skip`），body 带 `reason`；仅项目管理员（`maintainer` / `owner`）；写 `issue.gate_policy_changed`。
 - `POST /v1/issues/{issueId}/assignments` 扩展：body 可带 `reviewer_uid` / `qa_uid`（仅项目管理员），与 `verifier_uid` 同口径落槽位并写 `issue_role_events`。
 - 项目级 `PATCH /v1/projects/{projectId}` 扩展：可设 `review_required` / `qa_required`（布尔，默认 `false`），仅 `maintainer` / `owner`；写 `project.gate_policy_changed`。
 
@@ -329,14 +329,17 @@
   `start` / `complete` / `verify` 三个既有命令，没有另写一套判定。
 - `GET` 读面的 `available_actions` 是状态级清单（`action` / `to_status` /
   `requires_reason` / `requires_evidence`），不含授权结论。
-- **0.4.0 设计基线落地现状（0.4.0 分卡推进中）**：`reviewed` / `accepted` 状态与
+- **0.4.0 设计基线落地现状（全量已落地）**：`reviewed` / `accepted` 状态与
   Issue 级顺序门禁（`POST /v1/issues/{issueId}/review`、`/qa`、
   `GET /v1/issues/{issueId}/gates/{gateKey}/decisions`）、`reviewer_uid` /
   `qa_uid` / `verifier_uid` 槽位（创建 / `PATCH /v1/issues/{issueId}`，`maintainer`
-  档）、`issue_gate_results` 只追加表与 `current_responsible` 投影已落地（迁移 054）。
-  First Owner 写入见 §2.1（已落地）。项目级 / Issue 级门禁开关
+  档）、`issue_gate_results` 只追加表与 `current_responsible` 投影（迁移 054）；
+  First Owner 写入（§2.1，迁移 051）；项目级 / Issue 级门禁开关
   `review_required` / `qa_required` 与 `PATCH /v1/issues/{issueId}/gate-policy`
-  （含按策略 `skip` 与跳过留痕）见 §3.5（已落地，迁移 055）。`own/assignee` 条件层已先行落地（见 §七）。
+  （含按策略 `skip` 与跳过留痕，迁移 055）；`own/assignee` 条件层（§七）；
+  Task key 与任务必填（§8.8，迁移 052）；Task 生命周期（§8.9，迁移 053）；
+  Issue 业务线分类（迁移 056）。PR 只作为门禁结论 `evidence` 里的引用被校验，
+  内核不调用 PR 托管 API。
 
 ---
 
@@ -361,7 +364,7 @@
 - 智能体不能代替人类做个人模式完成确认；智能体只能推进到 `resolved`、执行联调 Gate 或提交拒绝。
 - 项目 `maintainer` 有完成确认能力，但不能绕过独立性；自己是经办人时仍然拒绝。
 
-Issue 级门禁判定能力（0.4.0 设计基线）：
+Issue 级门禁判定能力（0.4.0 · 已落地）：
 
 - Review 判定：只有当前 `reviewer_uid` 可以 `pass` / `rework`（否则 `not_reviewer`）。
 - QA 判定：只有当前 `qa_uid` 可以 `pass` / `rework`（否则 `not_qa`）。
@@ -428,10 +431,10 @@ Issue 级门禁判定能力（0.4.0 设计基线）：
 - `creator_uid TEXT NOT NULL DEFAULT ''`
 - `assigner_uid TEXT NOT NULL DEFAULT ''`
 - `verifier_uid TEXT NOT NULL DEFAULT ''`
-- `reviewer_uid TEXT NOT NULL DEFAULT ''`：Issue 级 Review 门禁判定人槽位（0.4.0 设计基线）。
-- `qa_uid TEXT NOT NULL DEFAULT ''`：Issue 级 QA 门禁判定人槽位（0.4.0 设计基线）。
-- `review_policy TEXT NOT NULL DEFAULT 'inherit'`：Issue 级 Review 门禁策略（`inherit` / `require` / `skip`，0.4.0）。
-- `qa_policy TEXT NOT NULL DEFAULT 'inherit'`：Issue 级 QA 门禁策略（`inherit` / `require` / `skip`，0.4.0）。
+- `reviewer_uid TEXT NOT NULL DEFAULT ''`：Issue 级 Review 门禁判定人槽位（0.4.0，迁移 054）。
+- `qa_uid TEXT NOT NULL DEFAULT ''`：Issue 级 QA 门禁判定人槽位（0.4.0，迁移 054）。
+- `review_policy TEXT NOT NULL DEFAULT 'inherit'`：Issue 级 Review 门禁策略（`inherit` / `require` / `skip`，0.4.0，迁移 054）。
+- `qa_policy TEXT NOT NULL DEFAULT 'inherit'`：Issue 级 QA 门禁策略（`inherit` / `require` / `skip`，0.4.0，迁移 054）。
 - `first_owner_uid TEXT NOT NULL DEFAULT ''`、`first_owner_at_ms INTEGER NOT NULL DEFAULT 0`：第一责任人（首个领取该 Issue 任意 Task 的人）；写入即不可变（0.4.0）。
 - `business_line_key TEXT NOT NULL DEFAULT ''`、`business_line_digest TEXT NOT NULL DEFAULT ''`：Issue 侧业务线分类（单值；定义跨项目复用，按 key 引用）+ 绑定时刻的定义摘要快照（只算一次、不追溯；0.4.0 · #267，迁移 056；见 [业务线](business-line.md) §4.4）。
 - `assigned_at_ms INTEGER NOT NULL DEFAULT 0`：assign 路径写入；读面投影该列。
@@ -453,8 +456,8 @@ Issue 级门禁判定能力（0.4.0 设计基线）：
 
 - `operating_mode TEXT NOT NULL DEFAULT 'solo'`：`solo` 个人模式 / `team` 协作模式。
 - 按你的决定，所有项目默认 `solo`，可逐项目显式改为 `team`；不用成员数量自动推断。现有项目迁移时也先统一为 `solo`，避免历史数据被误判为协作流程。
-- `review_required INTEGER NOT NULL DEFAULT 0`：项目级 Review 门禁开关（0.4.0 设计基线；默认关闭，`maintainer` / `owner` 维护）。
-- `qa_required INTEGER NOT NULL DEFAULT 0`：项目级 QA 门禁开关（0.4.0 设计基线；默认关闭，`maintainer` / `owner` 维护）。
+- `review_required INTEGER NOT NULL DEFAULT 0`：项目级 Review 门禁开关（0.4.0，迁移 055；默认关闭，`maintainer` / `owner` 维护）。
+- `qa_required INTEGER NOT NULL DEFAULT 0`：项目级 QA 门禁开关（0.4.0，迁移 055；默认关闭，`maintainer` / `owner` 维护）。
 
 ### 8.2 Flow 绑定
 
@@ -535,9 +538,9 @@ Issue 级门禁判定能力（0.4.0 设计基线）：
 - 历史角色只在信息明确时回填；不明确就留空。
 - 迁移幂等；`ensure_schema()` 与迁移器建同样结构；doctor 增加列和表检查。
 
-**实现进度（036 阶段 1–5 + 上线前补口 + 037 基座）**：绑定主次模型（阶段 1–3.5）、阶段图与任务依赖（阶段 3）、联调 Gate + `in_progress -> resolved` 守卫 + Task 四态（阶段 4）均已落地并在生产库副本上演练通过（计数不变、幂等、源库未写，见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md) §7.1）。**上线前补口**：老的 `complete`（工具层与命令层两条入口）已统一收口到 `flow.completion.resolve_issue`，落点是 `resolved`，不再有路径新写 `done`。**037 基座**：§8.1 的增量列已随 `ensure_schema()` 幂等补列上线（老库 `ALTER TABLE`、历史行留空）；`create_issue` 在**同一事务**里读项目 `operating_mode` 并解析一次完成策略写入 `completion_policy`（`solo` ⇒ `human_confirm`、`team` ⇒ `independent`，不存 `project_default`），读模型返回 `lifecycle_version` / `completion_policy` / `verifier_uid` / 归档留痕。**未落地**：`lifecycle_*` 表族与其迁移引擎（因此 `lifecycle_version_id` 现状是空串 = 未版本化）、`resolved -> done/reopen` 完成确认（`verifier_required` / `self_acceptance` / `human_confirmation_required` 等错误码目前不可达）、归档守卫与 `legacy_archived` 标记 —— 也就是说 **策略只被快照，还没有被执行**。
+**实现进度（036 阶段 1–5 + 上线前补口 + 037 基座 + 0.1.4 完成确认）**：绑定主次模型（阶段 1–3.5）、阶段图与任务依赖（阶段 3）、联调 Gate + `in_progress -> resolved` 守卫 + Task 四态（阶段 4）均已落地并在生产库副本上演练通过（计数不变、幂等、源库未写，见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md) §7.1）。**上线前补口**：老的 `complete`（工具层与命令层两条入口）已统一收口到 `flow.completion.resolve_issue`，落点是 `resolved`，不再有路径新写 `done`。**037 基座**：§8.1 的增量列已随 `ensure_schema()` 幂等补列上线（老库 `ALTER TABLE`、历史行留空）；`create_issue` 在**同一事务**里读项目 `operating_mode` 并解析一次完成策略写入 `completion_policy`（`solo` ⇒ `human_confirm`、`team` ⇒ `independent`，不存 `project_default`），读模型返回 `lifecycle_version` / `completion_policy` / `verifier_uid` / 归档留痕。**已执行（0.1.4 起）**：`resolved -> done/reopen` 完成确认（`flow.lifecycle_actions.confirm_done` / `reopen_resolved`；`verifier_required` / `self_acceptance` / `human_confirmation_required` 等错误码可达，见 §3.4）、归档守卫与 `legacy_archived` 读取标记（§3.4）。**仍未落地**：`lifecycle_*` 表族与其迁移引擎（因此 `lifecycle_version_id` 现状是空串 = 未版本化）—— 状态 schema 目前来自代码内的默认生命周期版本，不来自版本化表。
 
-### 8.7 Issue 级门禁（0.4.0 设计基线，未落地）
+### 8.7 Issue 级门禁（0.4.0 · 已落地，#247 / #261 / #262 / #263，迁移 054）
 
 `issue_gate_results`（只追加，应用层只 INSERT，库层触发器拒绝 UPDATE/DELETE）：
 
@@ -550,6 +553,8 @@ Issue 级门禁判定能力（0.4.0 设计基线）：
 - 不建通用 `issue_roles` 表：Reviewer / QA 只用 `issues.reviewer_uid` / `issues.qa_uid` 两个显式槽位。
 - `issues.status` 仍是门禁进度的唯一对外事实（`resolved` / `reviewed` / `accepted`）；不新增 `in_review` / `in_qa` 等待态。
 - 与 `flow_gate_results` 的关系：后者是 Flow 层（联调验收，按 `binding_id + gate_key`）；`issue_gate_results` 是生命周期层（Issue 级 `review` / `qa`），两者不合并、不互相代替。
+
+**落地形态（迁移 `054_issue_review_qa_gates.sql`）**：`issues` 增 `reviewer_uid` / `qa_uid`（`TEXT NOT NULL DEFAULT ''`）与 `review_policy` / `qa_policy`（`TEXT NOT NULL DEFAULT 'inherit'`，无 CHECK，合法值由 `flow/issue_gates.py` 写侧校验、读侧兜底为 `inherit`）；新表 `issue_gate_results` + 索引 `idx_igr_lookup(issue_id, gate_key, created_at_ms)` + 两只拒 UPDATE/DELETE 的只追加触发器；`snapshot_ref` 取 `cycle:<reopen_count>`（返工 / 重开让快照前进 ⇒ 旧 `pass` 自动失效，行不删）。`flow/db.py` 的运行时自愈（`_RUNTIME_COLUMN_DDL` / `RUNTIME_REQUIRED_TABLES` + 同构 DDL）与迁移逐列一致（**改一处要改两处**）。
 
 ---
 
@@ -638,9 +643,10 @@ maintainer；body 白名单四字段，未知字段 400 `unknown_body_field`，�
 - 事件 `task.appended`（payload：`issue_id` / `task_id` / `task_key` / `phase_id` /
   `title` / `assignee` / `depends_on` / `issue_status_before` / `issue_reopened` /
   `authz_action`）。
-- ⚠️ **卡 6 衔接（TODO）**：卡 6 新增的 `reviewed` / `accepted` 状态落地后，这两个状态
-  追加 Task 同样要回 `in_progress` 并失效下游 gate —— 现状见 `commands.append_task`
-  里的 `TODO(#284 · 卡 6)` 注释（那两个状态目前不可达）。
+- **`reviewed` / `accepted` 上追加同样自动重开（054 落地后已接线）**：与 `resolved` 相同
+  在同一事务回 `in_progress`（`reopen_count + 1`、`revision + 1`）⇒ 交付快照前进、旧快照上的
+  Review / QA `pass` 全部失效（不删结论行，见 `commands.append_task` 内注记）；
+  `done` / `closed` / `archived` 仍是 409 `issue_terminal`。
 
 **取消 / 拒绝** —— `POST /v1/tasks/{taskId}/cancel` 与 `.../refuse`（工具面
 `cancel_task` / `refuse_task`）：

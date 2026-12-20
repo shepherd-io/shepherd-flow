@@ -13,8 +13,8 @@
 
 退出码: 0 = 全部通过；1 = 有不一致；2 = 用法 / 环境错误。
 
-口径：0.3.x 支持线从 0.2.0（schema 043）起；0.3.1 的 latest 以
-`src/shepherd/migrations/` 最大编号为准（当前 051）。
+口径：0.4.x 支持线仍从 0.2.0（schema 043）起；当前的 latest 以
+`src/shepherd/migrations/` 最大编号为准（当前 056）。
 
 Design: docs/design/migration-baseline.md
 """

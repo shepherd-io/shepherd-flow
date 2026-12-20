@@ -79,8 +79,8 @@ Project（项目）
 > Task 为四态 `open` / `assigned` / `in_progress` / `resolved`，历史 `done` 迁移为
 > `legacy_done`（历史保留名，不是第五态，仍读作完成）。
 > 需求与 Bug 各自绑定独立生命周期，下面只是两份初始种子当前相同的内容，不是全局枚举。
-> **0.4.0 设计基线**把 Issue 生命周期扩为十个状态（新增 `reviewed` / `accepted`）并加入 Issue 级
-> Review / QA 顺序门禁；目前只有文档、尚未实现，完整规则见 [工作项状态与角色](work-item-status-and-roles.md) §三。
+> **0.4.0 已落地**：Issue 生命周期扩为十个状态（新增 `reviewed` / `accepted`）并加入 Issue 级
+> Review / QA 顺序门禁（迁移 `054_issue_review_qa_gates.sql` / `055_project_gate_switches.sql`，两道门禁默认关闭）；完整规则见 [工作项状态与角色](work-item-status-and-roles.md) §三。
 
 - `open` —— 待开始，还没有经办人
 - `assigned` —— 已分配，有经办人但尚未开始

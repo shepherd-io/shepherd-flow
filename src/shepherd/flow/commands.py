@@ -5659,11 +5659,12 @@ def append_task(
       （``issue:append_task_own``：当前 Issue Assignee 或持有活跃 Task claim 的人）。
     - 只有非终态 Issue 可追加：``done`` / ``closed`` / ``archived`` ⇒ 409
       ``issue_terminal``（提示新建 Issue 并引用原 Issue）。
-    - ``resolved`` 追加 ⇒ **同一事务**自动 ``resolved -> in_progress``（``reopen_count + 1``，
+    - ``resolved`` / ``reviewed`` / ``accepted`` 追加 ⇒ **同一事务**自动回 ``in_progress``
+      （``reopen_count + 1``、``revision + 1``，
       **保留**历史 ``resolved_at_ms``），事件 ``issue.reopened`` + ``reason="task_appended"``。
     - Task 编号走 §8.8 的 ``allocate_task_key``（同事务取号，失败不占号）。
-    - 卡 6（``reviewed`` / ``accepted``）落地后，这里同样要回 ``in_progress`` 并失效
-      下游 gate —— 现状：TODO（那两个状态当前不可达）。
+    - 卡 6（``reviewed`` / ``accepted``）已落地（054）：这两个状态上追加同样回
+      ``in_progress`` 并让交付快照前进（旧快照上的 Review / QA ``pass`` 失效）。
     """
     issue_ref = str(issue_id or "").strip()
     issue_s = issue_ref
