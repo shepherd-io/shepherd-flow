@@ -346,6 +346,37 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.8 升级到 0.4.0
+
+0.4.0 是**有 schema 增量**的版本：flow.db 新增迁移 **051–056**（product schema latest 变为 **056**），runtime.db 无新迁移（latest 仍是 **035**），升级支持基线仍是 **043**（0.2.0）。已升到 0.3.2（050）的库需要跑 flow 迁移或让写侧 `ensure_schema()` 自愈补列 / 建表，再换包重启。
+
+1. **升级支持窗口不变。** 0.4.x 线仍支持从 **0.2.0（schema 043）** 起升级；0.2.0–0.2.3 共用 043，0.3.0 = 049，0.3.1 / 0.3.2 = 050，**0.4.0 = 056**。043 / 049 两个冻结快照 → latest（056）的路径继续由 PR 门禁 `migration-window`（`tests/test_migration_upgrade_window.py`）验证。`< 043` 的库仍是先升到 0.2.0 再升当前版本。
+2. **备份照旧。** 换包前照 §2.6 的做法备份 `flow.db` 与 `runtime.db`（`sqlite3 … ".backup …"`）；可在只读副本上先用 `scripts/flow-db-migration-rehearsal.py` 演练。没有回滚迁移，备份是唯一的回滚路径。
+3. **跑 flow 迁移（写侧）。** 051–056 都是**加列 / 加表 / 加索引 / 加触发器**，可重放、幂等（`applied` 空集可重跑）：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   050–056 在同一命令里一次性补齐；runtime.db **不用**跑（0.4.0 没有 runtime 迁移）。生产 `flow.db` 不跑 MigrationRunner 时，写侧进程启动的 `ensure_schema()` 会按同一份 DDL 自愈（列 / 表 / 索引 / 触发器**改一处要改两处**）。升级窗口与真实 tag 复验见 [migration-baseline.md §四](design/migration-baseline.md)。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.4.0`。
+5. **无新增配置键（升级不用改 `config.yaml`），但有两处项目级缺省会改变可见行为：**
+   - `projects.task_key_mode`（缺省 `auto`）：新建 Task 在同一事务里领到项目内可读编号（缺省 `T-00-001`，999 进位 `T-00-999` → `T-01-001`）；`off` 只不发号、仍可建 Task。存量行 `task_key` 保持 NULL（不回填）；已有手工编号的项目用一次性 seed 设置下一条号：`shepherd project seed-task-seq <项目> --next-value N`。
+   - `projects.task_required`（缺省 **ON**）：新 Issue 必须至少一个 Task（否则 400 `reason=task_required`）；存量零 Task Issue 照常可读。要放行无 Task 的新 Issue，用 `PATCH /v1/projects/{projectId}/task-settings` 置 `task_required=false`（`maintainer`）。
+   - 另两个开关：`projects.auto_resolve_on_last_task`（缺省 **ON**：最后一个未完成 Task 验收 `pass` 且就绪判定通过时，由系统 actor 自动 `in_progress -> resolved`）；`projects.review_required` / `qa_required`（缺省 **OFF**）。
+6. **门禁与 Task 生命周期（默认关闭，但接口已就位）：**
+   - Issue 级 Review / QA 门禁：`POST /v1/issues/{issueId}/review`、`/qa`、`GET /v1/issues/{issueId}/gates/{gateKey}/decisions`、`PATCH /v1/issues/{issueId}/gate-policy`；项目开关 `PATCH /v1/projects/{projectId}` 设 `review_required` / `qa_required`（`maintainer` / `owner`）。门禁生效时 Issue 走 `resolved -> reviewed -> accepted -> done`；Issue 覆盖 `inherit` / `require` / `skip`（管理员，`reason` 必填）；跳过写 `decision=skipped` 不进 pass 状态。**两道门禁都关闭时行为与 0.3.2 一致**（`resolved -> 完成确认 -> done`）。
+   - Task 生命周期：`POST /v1/issues/{issueId}/tasks`（追加；`done` / `closed` / `archived` ⇒ 409 `issue_terminal`，`resolved` / `reviewed` / `accepted` 同事务自动回 `in_progress`）、`POST /v1/tasks/{taskId}/cancel`、`POST /v1/tasks/{taskId}/refuse`（都需要 `reason`）；Task 六态新增终态 `cancelled` / `refused`。MCP 新增 `append_task` / `cancel_task` / `refuse_task`。
+   - 新错误码：`issue_terminal` / `task_terminal` / `tasks_refused` / `tasks_all_cancelled` / `reviewer_uid_required` / `qa_uid_required` / `not_reviewer` / `not_qa` / `review_not_passed` / `self_review` / `self_qa`。
+   - `own/assignee` 条件层：当前 Issue Assignee（或持有活跃 Task claim 的 `developer`）可经 own 通道 `start` / `resolve` 与转交；`maintainer` 及以上权限不变；撤销指派仍归 `maintainer`。
+   - Issue 业务线分类：`issues.business_line_key`（单值，空 = 未分类）+ `business_line_digest`（绑定时刻定义摘要，不追溯）；列表支持 `business_line_key` 过滤；业务线定义可不配 `host_profiles`。
+7. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.4.0；schema_baseline.state 为 fresh/supported（baseline_version=43）、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
@@ -620,7 +651,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"0.3.2"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.4.0"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo
