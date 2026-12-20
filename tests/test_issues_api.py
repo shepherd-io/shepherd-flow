@@ -29,14 +29,14 @@ def _token(world: World) -> str:
     return token
 
 
-def _call(world, method, target, *, token=None, body=None):
-    headers = {}
+def _call(world, method, target, *, token=None, body=None, headers=None):
+    merged = dict(headers or {})
     if token:
-        headers["Authorization"] = f"Bearer {token}"
+        merged["Authorization"] = f"Bearer {token}"
     payload = b"" if body is None else json.dumps(body, ensure_ascii=False).encode()
     if body is not None:
-        headers["Content-Type"] = "application/json"
-    return world.app.handle(method, target, headers, payload)
+        merged["Content-Type"] = "application/json"
+    return world.app.handle(method, target, merged, payload)
 
 
 def test_create_issue_returns_project_scoped_key(world):
@@ -278,3 +278,95 @@ def test_create_issue_rejects_bad_phases(world):
     )
     assert bad.status == 400, bad.payload
     assert bad.payload["code"] == "invalid_argument"
+
+
+# ── #251 · content 公开读路径（写进去的正文必须读得出来）───────────────
+
+
+def test_create_echoes_content_and_detail_returns_it(world):
+    """创建 201 回显 content（与写入逐字一致）；两条详情路径都带 content。
+
+    #251：``content`` 建单时可写、但详情/列表投影都不返回 —— 「写进去了读不出来」。
+    判据钉在**真落库的那个字符串**上：写入 ≡ 201 回显 ≡ 详情（id / KEY / 短路径）。
+    """
+    token = _token(world)
+    body_text = "## 背景\n导出按钮 500。\n- 复现：点一次就崩\n- 期望：回 200\n"
+    created = _call(
+        world, "POST", f"/v1/projects/{PRJ}/issues",
+        token=token, body={"title": "导出崩溃", "content": body_text},
+    )
+    assert created.status == 201, created.payload
+    assert created.payload["content"] == body_text
+
+    by_id = _call(world, "GET", f"/v1/issues/{created.payload['issue_id']}", token=token)
+    by_key = _call(world, "GET", f"/v1/issues/{created.payload['issue_key']}", token=token)
+    _prefix, number = created.payload["issue_key"].rsplit("-", 1)
+    short = _call(world, "GET", f"/v1/projects/{PRJ}/issues/{number}", token=token)
+    assert by_id.status == by_key.status == short.status == 200
+    assert by_id.payload["content"] == body_text
+    assert by_key.payload["content"] == body_text
+    assert short.payload["content"] == body_text
+
+    row = world._conn.execute(
+        "SELECT content FROM issues WHERE id = ?", (created.payload["issue_id"],)
+    ).fetchone()
+    assert row["content"] == body_text
+
+
+def test_detail_content_is_empty_string_when_not_given(world):
+    """没给 content ⇒ 详情**仍有** content 键，值是空串（不是缺键、不是 null）。"""
+    token = _token(world)
+    created = _call(
+        world, "POST", f"/v1/projects/{PRJ}/issues",
+        token=token, body={"title": "没正文"},
+    )
+    assert created.status == 201, created.payload
+    assert created.payload["content"] == ""
+
+    detail = _call(world, "GET", f"/v1/issues/{created.payload['issue_id']}", token=token)
+    assert detail.status == 200, detail.payload
+    assert "content" in detail.payload
+    assert detail.payload["content"] == ""
+
+
+def test_list_items_omit_content_but_detail_has_it(world):
+    """列表是翻页投影 ⇒ 不带 content；同一个单的详情带正文（读得出来）。
+
+    决定与理由写在 ``reads.list_issues`` docstring + 契约 Issue.content 说明里：
+    一页默认 50 / 上限 200 条，正文无长度上限 ⇒ 列表带正文会把响应体按条数放大。
+    """
+    token = _token(world)
+    long_text = "很长的需求正文" * 20
+    created = _call(
+        world, "POST", f"/v1/projects/{PRJ}/issues",
+        token=token, body={"title": "有正文", "content": long_text},
+    ).payload
+    page = _call(world, "GET", f"/v1/projects/{PRJ}/issues", token=token)
+    assert page.status == 200, page.payload
+    items = page.payload["items"]
+    assert [item["issue_id"] for item in items] == [created["issue_id"]]
+    assert "content" not in items[0]
+
+    detail = _call(world, "GET", f"/v1/issues/{created['issue_id']}", token=token)
+    assert detail.status == 200
+    assert detail.payload["content"] == long_text
+
+
+def test_patch_content_shows_up_in_detail_read(world):
+    """PATCH 改了正文 ⇒ 详情读回新正文（写侧行为不变，读侧跟着变）。"""
+    token = _token(world)
+    created = _call(
+        world, "POST", f"/v1/projects/{PRJ}/issues",
+        token=token, body={"title": "旧标题", "content": "旧正文"},
+    ).payload
+    patched = _call(
+        world, "PATCH", f"/v1/issues/{created['issue_id']}",
+        token=token, body={"content": "新正文"},
+        headers={"Idempotency-Key": "K-251-content", "If-Match": '"rev=0"'},
+    )
+    assert patched.status == 200, patched.payload
+    assert patched.payload["content"] == "新正文"
+
+    detail = _call(world, "GET", f"/v1/issues/{created['issue_id']}", token=token)
+    assert detail.status == 200
+    assert detail.payload["content"] == "新正文"

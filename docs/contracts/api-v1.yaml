@@ -484,6 +484,10 @@ paths:
     get:
       tags: [read]
       summary: 项目内 Issue（工作项；服务端按成员关系过滤）
+      description: >-
+        翻页投影（keyset 游标，默认 50 条 / 上限 200 条）。**不含 `content`**（正文走详情：
+        `GET /v1/issues/{issueId}` 或 `GET /v1/projects/{projectId}/issues/{issueNumber}`）——
+        列表按条数放大响应体，正文不跟着翻页走。
       parameters:
         - name: projectId
           in: path
@@ -5445,6 +5449,13 @@ components:
           description: 兼容别名，恒等于 issue_id；新客户端只用 issue_id
         project_id: {type: string}
         title: {type: string}
+        content:
+          type: string
+          description: >-
+            工作项正文（完整需求 / 缺陷描述，创建与 PATCH 写入的同一个字段）。
+            详情（`GET /v1/issues/{issueId}`、`GET /v1/projects/{projectId}/issues/{issueNumber}`）
+            与创建 201 响应返回；**列表**（`GET /v1/projects/{projectId}/issues`）的投影
+            **不含**该字段（翻页默认 50 / 上限 200 条，正文无长度上限）—— 要正文请读详情。
         status:
           type: string
           description: >-
