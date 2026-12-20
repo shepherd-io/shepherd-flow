@@ -1,0 +1,34 @@
+-- 053: Task 生命周期（cancelled / refused / 追加 Task）与项目开关 auto_resolve_on_last_task
+-- Task lifecycle · cancelled / refused terminal states, appended Tasks, auto-resolve switch
+--
+-- 对应设计：docs/design/work-item-status-and-roles.md §8.9
+--           docs/contracts/api-v1.yaml（TaskStatus / project task settings）
+-- 对应代码：src/shepherd/flow/task_lifecycle.py（状态口径 / 开关读写兜底）
+--           src/shepherd/flow/gate_results.py（pending_tasks / 守卫）
+--           src/shepherd/flow/commands.py（append / cancel / refuse / 自动收口）
+--
+-- requires-table: projects
+--
+-- 为什么需要：
+--   * Task 状态扩为六态：``open`` / ``assigned`` / ``in_progress`` / ``resolved`` /
+--     ``cancelled`` / ``refused``。**值是数据、不是 schema**（``flow_tasks.status`` 是
+--     无 CHECK 的 TEXT，生成与老库都不需要重建表）⇒ 本迁移**不**动 flow_tasks 的形状。
+--   * 唯一新增的 schema 事实是项目开关 ``projects.auto_resolve_on_last_task``：
+--     开启且在 Issue 为 ``in_progress`` 且 ``require_resolution_ready()`` 通过时，
+--     系统 actor 触发 ``in_progress -> resolved``（被 gate 阻塞则保持 ``in_progress``）。
+--
+-- 口径：
+--   * ``auto_resolve_on_last_task`` 默认 **1（ON）**；老项目 ALTER 后即 ON。
+--   * 🔴 **不带 CHECK**（与 ``operating_mode`` / ``workspace_mode`` / ``task_required``
+--     同一纪律：SQLite 的 ALTER TABLE ADD COLUMN 只补列、不重跑表级约束）⇒ 合法值由
+--     ``flow/task_lifecycle.py`` 写侧校验、读侧 ``auto_resolve_on_last_task_of`` 兜底。
+--   * 不新增列、不删现有状态值、不改既有行：``resolved_at_ms`` 等历史时间戳原样保留
+--     （追加 Task 触发 reopen 时不改写它，见 §8.9）。
+--
+-- 旧库兼容：ADD COLUMN 重复执行会 duplicate column ⇒ 由 ``flow/db.py`` 的
+--   「先查列再 ALTER」闸门（``_RUNTIME_COLUMN_DDL``）与 MigrationRunner 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 ``flow/db.py::ensure_schema()`` 自愈
+--      （列走 ``_RUNTIME_COLUMN_DDL``）。本文件是同一件事的可审阅契约与 repair 基线
+--      —— **改一处要改两处**。
+
+ALTER TABLE projects ADD COLUMN auto_resolve_on_last_task INTEGER NOT NULL DEFAULT 1;

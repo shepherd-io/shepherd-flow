@@ -534,6 +534,12 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("projects", "task_key_prefix", "TEXT NOT NULL DEFAULT 'T'"),
     ("projects", "task_key_padding", "INTEGER NOT NULL DEFAULT 3"),
     ("projects", "task_required", "INTEGER NOT NULL DEFAULT 1"),
+    # 053（0.4.0 · #284 Task 生命周期）：项目开关「最后一个 Task 收口时自动
+    #   in_progress -> resolved」。默认 **ON**（1）；仍只在 Issue 为 in_progress 且
+    #   require_resolution_ready() 通过时由系统触发，被 gate 阻塞则保持 in_progress。
+    #   🔴 不带 CHECK（理由同 operating_mode）；合法值由 flow/task_lifecycle.py 写侧
+    #   校验、读侧 auto_resolve_on_last_task_of 兜底（缺列 / 脏值 ⇒ 默认 ON）。
+    ("projects", "auto_resolve_on_last_task", "INTEGER NOT NULL DEFAULT 1"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -1428,11 +1434,26 @@ def _migrate_project_workspace_mode(conn: sqlite3.Connection) -> dict:
     return report
 
 
-#: Task 四态（036 · 阶段 4）：``open`` / ``assigned`` / ``in_progress`` / ``resolved``。
-#: ``legacy_done`` 是**历史值的保留名**（不是第五态，也不进新写入）：迁移前已 ``done``
+#: Task 六态：``open`` / ``assigned`` / ``in_progress`` / ``resolved`` +
+#: 0.4.0（#284）新增的两个**终态** ``cancelled``（需求不要了 / 范围移除）与
+#: ``refused``（与架构设计冲突 / 拒绝做）。口径见 ``flow/task_lifecycle.py``。
+#: ``legacy_done`` 是**历史值的保留名**（不是第七态，也不进新写入）：迁移前已 ``done``
 #: 的行原样保留语义（视同完成），但不再有新的 ``done`` 写入。老 ``done`` 仍被读作完成 ——
 #: 迁移未跑过的库（只读打开 / 老副本）不会因此把所有阶段打回未完成。
-TASK_STATES: tuple[str, ...] = ("open", "assigned", "in_progress", "resolved")
+TASK_STATES: tuple[str, ...] = (
+    "open",
+    "assigned",
+    "in_progress",
+    "resolved",
+    "cancelled",
+    "refused",
+)
+#: 遗留下 write 路径（``update_task_status``）只写这四态：终态 ``cancelled`` /
+#: ``refused`` 必须走带 reason 的命令入口（``commands.cancel_task`` / ``refuse_task``），
+#: 不能由「设状态」这种无理由的旧入口产生。
+TASK_WORK_STATES: tuple[str, ...] = ("open", "assigned", "in_progress", "resolved")
+#: 终态：不可 claim、不可被交付验收改回 ``resolved``。
+TASK_TERMINAL_STATUSES: tuple[str, ...] = ("cancelled", "refused")
 TASK_LEGACY_DONE = "legacy_done"
 
 #: 视为「执行已完成」的 Task 状态集（``resolved`` 为正名，其余为历史兼容）。
@@ -4446,7 +4467,10 @@ def update_task_status(task_id: str, status: str) -> None:
     norm = str(status or "").strip().lower()
     if norm == "done":
         norm = "resolved"
-    if norm not in TASK_STATES:
+    # 🔴 终态（``cancelled`` / ``refused``）不从这里写：必须走带 reason 的命令
+    #    入口（``commands.cancel_task`` / ``commands.refuse_task``），否则会造出
+    #    「没有理由的取消 / 拒绝」，事件与审计都跟不上。
+    if norm not in TASK_WORK_STATES:
         return
     conn = _connect()
     if norm == "resolved":

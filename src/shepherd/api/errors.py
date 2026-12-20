@@ -122,6 +122,15 @@ CODE_FLOW_BINDING_SUPERSEDED = "flow_binding_superseded"
 CODE_TASKS_NOT_RESOLVED = "tasks_not_resolved"
 CODE_INTEGRATION_GATE_REQUIRED = "integration_gate_required"
 CODE_INTEGRATION_GATE_FAILED = "integration_gate_failed"
+#: 0.4.0 · #284 · Task 生命周期（真源：``flow/gate_results.py`` 与 ``flow/commands.py``）：
+#:   * ``tasks_refused``      ⇒ 有 Task 被拒绝，Issue 不能 resolve（去改范围 / 换任务）
+#:   * ``tasks_all_cancelled`` ⇒ Task 全被取消 —— 「没有未完成」不等于「做完了」，不许自动收口
+#:   * ``issue_terminal``     ⇒ Issue 已是 done / closed / archived，不能再追加 Task
+#:   * ``task_terminal``      ⇒ Task 已是 cancelled / refused（或已 resolved），不能再动
+CODE_TASKS_REFUSED = "tasks_refused"
+CODE_TASKS_ALL_CANCELLED = "tasks_all_cancelled"
+CODE_ISSUE_TERMINAL = "issue_terminal"
+CODE_TASK_TERMINAL = "task_terminal"
 #: 绑定时的 Gate 声明判不出来（模板缺失 / 解析失败 / 版本不可反查）⇒ 409，不放行
 CODE_GATE_UNRESOLVED = "flow_binding_unresolved"
 #: 非 Integrator 落 Gate 结论 ⇒ 403（不是 ``forbidden_role``：那是「角色不足」，
@@ -526,6 +535,11 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_FLOW_BINDING_SUPERSEDED,
         # 036 阶段 4 · 联调 Gate
         CODE_TASKS_NOT_RESOLVED,
+        # 0.4.0 · #284 · Task 生命周期（取消 / 拒绝 / 终态）
+        CODE_TASKS_REFUSED,
+        CODE_TASKS_ALL_CANCELLED,
+        CODE_ISSUE_TERMINAL,
+        CODE_TASK_TERMINAL,
         CODE_INTEGRATION_GATE_REQUIRED,
         CODE_INTEGRATION_GATE_FAILED,
         CODE_GATE_UNRESOLVED,

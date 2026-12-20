@@ -146,12 +146,21 @@ def test_condition_actions_are_developer_tier_and_role_order_is_untouched():
         "maintainer": 3,
         "owner": 4,
     }
-    for action in ("issue:start_own", "issue:resolve_own", "issue:assign_own"):
+    for action in ("issue:start_own", "issue:resolve_own", "issue:assign_own",
+                   "issue:append_task_own", "task:cancel_own", "task:refuse_own"):
         assert authz.ACTION_MIN_ROLE[action] == "developer"
         assert action in authz.OWN_CONDITION_ACTIONS
-    assert set(authz.CLAIM_GRANTED_ACTIONS) == {"issue:start_own", "issue:resolve_own"}
+    assert set(authz.CLAIM_GRANTED_ACTIONS) == {
+        "issue:start_own",
+        "issue:resolve_own",
+        # 0.4.0 · #284：Task 生命周期三动作的条件口径同 issue:resolve_own
+        "issue:append_task_own",
+        "task:cancel_own",
+        "task:refuse_own",
+    }
     # 授权映射与角色门槛同源：干活动作 → task:work（self / owner 变体）
-    for action in ("issue:start_own", "issue:resolve_own", "issue:assign_own"):
+    for action in ("issue:start_own", "issue:resolve_own", "issue:assign_own",
+                   "issue:append_task_own", "task:cancel_own", "task:refuse_own"):
         assert grant_policy.scope_for_action(action) == "task:work"
         assert grant_policy.scope_for_action(action, "owner") == "task:work:owner"
 

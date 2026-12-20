@@ -63,6 +63,10 @@ CANONICAL_TOOL_NAMES = frozenset(
         "record_verdict",
         "reassign_task",
         "decline_task",
+        # 053（0.4.0 · #284）：Task 生命周期 —— 追加 / 取消 / 拒绝
+        "append_task",
+        "cancel_task",
+        "refuse_task",
     }
 )
 DEPRECATED_ALIASES = {"get_story": "get_issue", "list_stories": "list_issues"}
@@ -81,6 +85,10 @@ WRITE_TOOL_ARGS = {
     "record_verdict": {"acceptance_id": "A-1", "verdict": "pass"},
     "reassign_task": {"task_id": "T-1", "to_uid": "U-2", "reason": "handoff"},
     "decline_task": {"task_id": "T-1"},
+    # 053（0.4.0 · #284）：Task 生命周期三工具
+    "append_task": {"issue_id": "S-1", "title": "补一条任务"},
+    "cancel_task": {"task_id": "T-1", "reason": "需求取消"},
+    "refuse_task": {"task_id": "T-1", "reason": "与架构冲突"},
 }
 
 
@@ -96,10 +104,10 @@ def test_tool_name_contract_locks_canonical_and_aliases():
     specs = tools.tool_specs()
     names = [t["name"] for t in specs]
     assert len(names) == len(set(names))
-    assert len(CANONICAL_TOOL_NAMES) == 21
+    assert len(CANONICAL_TOOL_NAMES) == 24
     assert set(DEPRECATED_ALIASES) == {"get_story", "list_stories"}
     assert set(names) == set(CANONICAL_TOOL_NAMES) | set(DEPRECATED_ALIASES)
-    assert len(names) == 23
+    assert len(names) == 26
 
     by_name = {t["name"]: t for t in specs}
     for alias, canonical in DEPRECATED_ALIASES.items():

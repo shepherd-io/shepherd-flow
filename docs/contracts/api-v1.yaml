@@ -429,7 +429,10 @@ paths:
         - `task_key_padding` —— 序号补零宽度（默认 3，1–6；每批 999 进位
           `T-00-999` → `T-01-001`）；
         - `task_required` —— 默认 ON：新 Issue 必须至少一个 Task（存量零 Task Issue
-          允许 legacy 读取，不追溯失败）。
+          允许 legacy 读取，不追溯失败）；
+        - `auto_resolve_on_last_task` —— 默认 **ON**（053 · 0.4.0）：最后一个 Task
+          收口时由系统 actor 触发 `in_progress -> resolved`（仍过
+          `require_resolution_ready()` 守卫；被 gate 阻塞则保持 `in_progress`）。
 
 
         body 至少给一个字段，白名单之外 ⇒ 400 `unknown_body_field`；与当前值全部相同 ⇒
@@ -1676,7 +1679,14 @@ paths:
                 note: {type: string}
                 evidence: {type: object, additionalProperties: true}
       responses:
-        "200": {description: ok}
+        "200":
+          description: >
+            ok。`pass` 判在最后一个未完成 Task 上时，若项目开关
+            `auto_resolve_on_last_task` 为 ON 且 `require_resolution_ready()` 通过，
+            同事务由系统 actor 把 Issue `in_progress -> resolved`：响应带
+            `auto_resolved: true`；否则 `auto_resolved: false` 并在
+            `auto_resolve_skipped` 给出码（`switch_off` / `tasks_not_resolved` /
+            `tasks_refused` / `tasks_all_cancelled`）。
         "403":
           description: 非本验收任务接单身份
           content:
@@ -2121,6 +2131,173 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "409":
           description: 任务仍有 active 领取（already_claimed）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/issues/{issueId}/tasks:
+    post:
+      tags: [claim]
+      summary: 给非终态 Issue 追加一个 Task（0.4.0；#284）
+      description: |
+        给**非终态** Issue 追加一个 Task。Task 生命周期状态为六态：
+        `open` / `assigned` / `in_progress` / `resolved` / `cancelled` / `refused`。
+
+        - body：`title` 必填（≤ 200 字符）；`phase` 可选（按 id 或标题在**该 Issue 内**解析，
+          缺省时复用 / 新建默认 `Execution` 阶段）；`assignee` 可选（非空 ⇒ 新 Task 直接
+          `assigned`，否则 `open`）；`depends_on` 可选（本 Issue 内的 task id / task_key，
+          未知或跨 Issue ⇒ 400 `depends_on_unknown`）；`Idempotency-Key` 走请求头。
+        - 权限：`task:update_status`（maintainer）**或** own 条件
+          （`issue:append_task_own`：当前 Issue Assignee，或持有该 Issue 下任一活跃
+          Task claim 的人；developer 档）。
+        - 只有非终态 Issue 可追加：`done` / `closed` / `archived` ⇒ 409 `issue_terminal`
+          （请新建 Issue 并引用原 Issue）。
+        - `resolved` 状态追加 ⇒ **同事务**自动 `resolved -> in_progress` 重开
+          （`reopen_count + 1`、`revision + 1`、**保留**历史 `resolved_at_ms`），事件
+          `issue.reopened`（payload `reason="task_appended"`）；响应 `reopened=true`。
+        - Task 编号走项目级 `task_key` 取号（同事务；`task_key_mode=off` ⇒ 空串）。
+        - 事件 `task.appended`（payload 带 issue / task / phase / assignee / depends_on /
+          issue_status_before / issue_reopened / authz_action）。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AppendTaskInput"}
+      responses:
+        "201":
+          description: 已追加（含 Issue 是否被自动重开）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AppendedTask"}
+        "400":
+          description: >-
+            参数非法（title_required / phase_not_found / depends_on_unknown /
+            unknown_body_field）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 角色不足（forbidden_role）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 不存在受权/不存在（story_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: Issue 是终态（issue_terminal）—— 请新建 Issue 并引用原 Issue
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/tasks/{taskId}/cancel:
+    post:
+      tags: [claim]
+      summary: 取消 Task（终态 cancelled；0.4.0；#284）
+      description: |
+        **需求不要了 / 范围移除** ⇒ 取消这个 Task。
+
+        - `reason` 必填（缺 ⇒ 400 `reason_required`）。
+        - 终态：不可再 claim、不可被交付验收改回 `resolved`（409 `task_terminal`）。
+        - 从 `pending_tasks` 与 auto-resolve 计算里**排除**（不算未完成）；但仍计入
+          「Task 覆盖」事实：**所有** Task 都是 `cancelled` ⇒ 不能算成功
+          （守卫 `tasks_all_cancelled`，需显式关闭 / 拒绝 Issue 或补新 Task）。
+        - 该 Task 上的 active claim 一并撤销（`state='revoked'`、
+          `release_reason='task_cancelled'`）。
+        - 权限：`task:update_status`（maintainer）或 `task:cancel_own`
+          （当前 Issue Assignee / 持有该 Issue 下任一活跃 Task claim 的 holder）。
+        - 事件 `task.cancelled`（payload 带 reason / previous_status / revoked_claims）。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TaskStopInput"}
+      responses:
+        "200":
+          description: 已取消
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TaskStopped"}
+        "400":
+          description: reason 缺失（reason_required）/ 参数非法
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 角色 / 条件不足（forbidden_role）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Task 不存在（task_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: Task 已是终态 / 已 resolved（task_terminal）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/tasks/{taskId}/refuse:
+    post:
+      tags: [claim]
+      summary: 拒绝做 Task（终态 refused；阻塞 Issue resolve；0.4.0；#284）
+      description: |
+        **与架构设计冲突 / 拒绝做** ⇒ 把这个 Task 置为终态 `refused`。
+
+        - `reason` 必填（缺 ⇒ 400 `reason_required`）；`evidence` 可选（对象，落事件 payload）。
+        - 终态：不可再 claim、不可被交付验收改回 `resolved`（409 `task_terminal`）。
+        - **不能按完成处理**：`refused` 仍算未完成、阻塞 Issue resolve
+          （守卫 `tasks_refused`）；需维护者 / 负责人改范围、替换任务或拒绝 Issue。
+        - 该 Task 上的 active claim 一并撤销（`state='revoked'`、
+          `release_reason='task_refused'`）。
+        - 权限：`task:update_status`（maintainer）或 `task:refuse_own`
+          （当前 Issue Assignee / 持有该 Issue 下任一活跃 Task claim 的 holder）。
+        - 事件 `task.refused`（payload 带 reason / evidence / previous_status /
+          revoked_claims）。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TaskStopInput"}
+      responses:
+        "200":
+          description: 已拒绝
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TaskStopped"}
+        "400":
+          description: reason 缺失（reason_required）/ 参数非法
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 角色 / 条件不足（forbidden_role）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Task 不存在（task_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: Task 已是终态 / 已 resolved（task_terminal）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -4968,6 +5145,10 @@ components:
             - sub_flow_conflict
             - flow_binding_superseded
             - tasks_not_resolved
+            - tasks_refused
+            - tasks_all_cancelled
+            - issue_terminal
+            - task_terminal
             - integration_gate_required
             - integration_gate_failed
             - flow_binding_unresolved
@@ -5299,6 +5480,12 @@ components:
           description: >-
             默认 true：新 Issue 必须至少一个 Task；存量零 Task Issue 允许 legacy 读取
             （不追溯失败）。
+        auto_resolve_on_last_task:
+          type: boolean
+          description: >-
+            最后一个 Task 收口时自动把 Issue 从 `in_progress` 推到 `resolved`
+            （053 · 0.4.0；默认 **ON**）。仍只在 `require_resolution_ready()` 通过时由
+            系统触发；被 gate 阻塞则保持 `in_progress`。缺列 / 脏值读侧兜底为 ON。
 
     ProjectTaskSettingsInput:
       type: object
@@ -5319,6 +5506,8 @@ components:
           maximum: 6
         task_required:
           type: boolean
+        auto_resolve_on_last_task:
+          type: boolean
 
     ProjectTaskSettingsResult:
       type: object
@@ -5332,6 +5521,7 @@ components:
         - task_key_prefix
         - task_key_padding
         - task_required
+        - auto_resolve_on_last_task
         - changed
       properties:
         id: {type: string}
@@ -5343,6 +5533,7 @@ components:
         task_key_prefix: {type: string}
         task_key_padding: {type: integer}
         task_required: {type: boolean}
+        auto_resolve_on_last_task: {type: boolean}
         changed: {type: boolean}
         created_at_ms: {type: integer}
 
@@ -6100,7 +6291,14 @@ components:
         phase_id: {type: string}
         title: {type: string}
         sequence: {type: integer}
-        status: {type: string}
+        status:
+          type: string
+          description: >-
+            Task 生命周期六态（0.4.0 · #284）：`open` / `assigned` / `in_progress` /
+            `resolved`（执行完成）/ `cancelled`（需求不要了 / 范围移除，终态，排除在
+            pending 之外）/ `refused`（与架构设计冲突 / 拒绝做，终态，**阻塞 Issue
+            resolve**）。历史 `done` 读作 `legacy_done`。终态不可再 claim、不可被交付
+            验收改回 `resolved`（409 `task_terminal`）。
         assignee: {type: string}
         revision: {type: integer}
         verified_delivery_id: {type: string}
@@ -6115,6 +6313,84 @@ components:
           type: array
           description: 未完成的前置任务 id
           items: {type: string}
+
+    AppendTaskInput:
+      type: object
+      required: [title]
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          maxLength: 200
+          description: 任务标题（必填）。
+        phase:
+          type: string
+          description: >-
+            阶段 id 或标题（在该 Issue 内解析）；缺省 ⇒ 复用 / 新建默认 `Execution` 阶段。
+        assignee:
+          type: string
+          description: 可选的执行人 uid；非空 ⇒ 新 Task 直接 `assigned`，否则 `open`。
+        depends_on:
+          type: array
+          items: {type: string}
+          description: 依赖的前置 Task（本 Issue 内的 id / task_key）；未知或跨 Issue ⇒ 400。
+
+    AppendedTask:
+      type: object
+      required: [issue_id, task_id, task_key, phase_id, title, sequence, status, assignee,
+                 depends_on, issue_status, reopened, revision]
+      properties:
+        issue_id: {type: string}
+        task_id: {type: string}
+        task_key: {type: string, description: 项目内可读编号（`task_key_mode=off` ⇒ 空串）}
+        phase_id: {type: string}
+        title: {type: string}
+        sequence: {type: integer}
+        status:
+          type: string
+          enum: [open, assigned]
+          description: 新 Task 的初始状态（给了 assignee ⇒ `assigned`，否则 `open`）
+        assignee: {type: string}
+        depends_on:
+          type: array
+          items: {type: string}
+        issue_status:
+          type: string
+          description: 追加后的 Issue 状态（`resolved` 追加 ⇒ `in_progress`）
+        reopened:
+          type: boolean
+          description: 是否因追加而自动把 Issue 从 `resolved` 重开为 `in_progress`
+        revision: {type: integer}
+
+    TaskStopInput:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          description: 必填 —— 取消 / 拒绝的原因（缺 ⇒ 400 `reason_required`）。
+        evidence:
+          type: object
+          additionalProperties: true
+          description: 可选（拒绝做时给出冲突证据；落事件 payload）。
+
+    TaskStopped:
+      type: object
+      required: [task_id, issue_id, status, previous_status, reason, revoked_claims, revision]
+      properties:
+        task_id: {type: string}
+        issue_id: {type: string}
+        status:
+          type: string
+          enum: [cancelled, refused]
+        previous_status: {type: string}
+        reason: {type: string}
+        revoked_claims:
+          type: array
+          items: {type: string}
+          description: 随终态一并撤销的 active claim id（`state='revoked'`）
+        revision: {type: integer}
 
     LifecycleTransition:
       type: object
