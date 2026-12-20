@@ -33,6 +33,7 @@ from shepherd.flow import idempotency
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import pagination
 from shepherd.flow import task_keys as task_key_store
+from shepherd.flow import task_lifecycle as task_lifecycle_store
 from shepherd.flow import phase_graph
 from shepherd.flow import versions as version_store
 
@@ -159,6 +160,8 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
         "task_key_prefix": task_key_store.task_key_prefix_of(row),
         "task_key_padding": task_key_store.task_key_padding_of(row),
         "task_required": task_key_store.task_required_of(row),
+        # Task 生命周期开关（053 · 0.4.0 #284）：缺列 / 脏值走 task_lifecycle 读侧兜底（默认 ON）
+        "auto_resolve_on_last_task": task_lifecycle_store.auto_resolve_on_last_task_of(row),
     }
 
 
@@ -612,11 +615,18 @@ def list_projects(
         if "task_required" in columns
         else "1 AS task_required"
     )
+    # 053：自动收口开关（缺列 ⇒ 常量 1，_project_row 走 task_lifecycle 读侧兜底 = 默认 ON）
+    auto_resolve_expr = (
+        "p.auto_resolve_on_last_task AS auto_resolve_on_last_task"
+        if "auto_resolve_on_last_task" in columns
+        else "1 AS auto_resolve_on_last_task"
+    )
 
     rows = conn.execute(
         "SELECT p.id AS id, p.name AS name, p.created_at AS created_at,"
         f" {mode_expr}, {key_expr}, {workspace_expr}, {display_expr},"
         f" {tk_mode_expr}, {tk_prefix_expr}, {tk_padding_expr}, {tk_required_expr},"
+        f" {auto_resolve_expr},"
         " pm.role AS role, pm.granted_at_ms AS granted_at_ms, pm.id AS member_id"
         " FROM project_members pm JOIN projects p ON p.id = pm.project_id"
         " WHERE pm.uid = ? AND pm.revoked_at_ms IS NULL"

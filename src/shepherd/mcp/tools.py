@@ -257,6 +257,43 @@ def _decline(client: KernelClient, args: dict) -> dict:
     )
 
 
+def _append_task(client: KernelClient, args: dict) -> dict:
+    """给非终态 Issue 追加 Task（053 · 0.4.0）：body 只带 title / phase / assignee / depends_on。"""
+    body: dict = {"title": str(args.get("title") or "")}
+    if args.get("phase"):
+        body["phase"] = str(args["phase"])
+    if args.get("assignee"):
+        body["assignee"] = str(args["assignee"])
+    if args.get("depends_on") is not None:
+        body["depends_on"] = args["depends_on"]
+    return client.post(
+        f"/v1/issues/{args['issue_id']}/tasks",
+        body,
+        idempotency_key=_idempotency(args),
+    )
+
+
+def _cancel_task(client: KernelClient, args: dict) -> dict:
+    """取消 Task（终态 cancelled；reason 必填）。"""
+    return client.post(
+        f"/v1/tasks/{args['task_id']}/cancel",
+        {"reason": str(args.get("reason") or "")},
+        idempotency_key=_idempotency(args),
+    )
+
+
+def _refuse_task(client: KernelClient, args: dict) -> dict:
+    """拒绝做 Task（终态 refused；reason 必填，evidence 可选；阻塞 Issue resolve）。"""
+    body: dict = {"reason": str(args.get("reason") or "")}
+    if args.get("evidence") is not None:
+        body["evidence"] = args["evidence"]
+    return client.post(
+        f"/v1/tasks/{args['task_id']}/refuse",
+        body,
+        idempotency_key=_idempotency(args),
+    )
+
+
 TOOLS: tuple[Tool, ...] = (
     Tool("whoami", "确认这次调用对应哪个内核身份、哪个牧笛账号。排障第一步。",
          _obj({}), _whoami),
@@ -317,6 +354,17 @@ TOOLS: tuple[Tool, ...] = (
     Tool("decline_task", "拒绝指派（指派三态的第三态）。",
          _obj({"task_id": _STR, "reason": _STR, "idempotency_key": _STR}, ["task_id"]),
          _decline),
+    # 053（0.4.0 · #284）：Task 生命周期 —— 追加 / 取消 / 拒绝
+    Tool("append_task", "给非终态 Issue 追加一个 Task（无 phase 时用 / 建默认 Execution 阶段；resolved 的 Issue 会被自动重开回 in_progress）。",
+         _obj({"issue_id": _STR, "title": _STR, "phase": _STR, "assignee": _STR,
+               "depends_on": {"type": "array", "items": _STR}, "idempotency_key": _STR},
+              ["issue_id", "title"]), _append_task),
+    Tool("cancel_task", "取消 Task（终态 cancelled；需求不要了 / 范围移除；reason 必填）。",
+         _obj({"task_id": _STR, "reason": _STR, "idempotency_key": _STR},
+              ["task_id", "reason"]), _cancel_task),
+    Tool("refuse_task", "拒绝做 Task（终态 refused；与架构设计冲突；reason 必填，阻塞 Issue resolve）。",
+         _obj({"task_id": _STR, "reason": _STR, "evidence": {"type": "object"},
+               "idempotency_key": _STR}, ["task_id", "reason"]), _refuse_task),
 )
 
 _BY_NAME = {tool.name: tool for tool in TOOLS}

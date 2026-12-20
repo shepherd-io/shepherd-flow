@@ -65,18 +65,28 @@ def add_project(
     project_id: str = "prj-1",
     *,
     task_required: bool = False,
+    auto_resolve_on_last_task: bool = False,
 ) -> str:
-    """造一个项目行。``task_required`` 默认 **False**（052 · 0.4.0）。
+    """造一个项目行。``task_required`` / ``auto_resolve_on_last_task`` 默认都 **False**。
 
-    生产默认是 true（新 Issue 必须至少一个 Task）；但夹具的职责是把「与用例无关
-    的门槛」关掉 —— 绝大多数存量用例建 Issue 不关心 Task 必填。``task_required``
-    的默认 ON 行为由 ``tests/test_task_key.py`` 直接钉（那里显式造 true 项目）。
+    生产默认：``task_required`` = true（新 Issue 必须至少一个 Task）、
+    ``auto_resolve_on_last_task`` = true（053 · 0.4.0：最后一个 Task 收口时由系统
+    触发 Issue 收口）。但夹具的职责是把「与用例无关的门槛」关掉 —— 绝大多数存量
+    用例建 Issue 不关心 Task 必填，也不希望「顺手验收一个 Task」就把 Issue 推成
+    resolved。两个开关的默认 ON 行为分别由 ``tests/test_task_key.py`` 与
+    ``tests/test_task_lifecycle.py`` 直接钉（那里显式造 true 项目）。
     """
     key = re.sub(r"[^A-Z0-9]", "", project_id.upper())[:6] or "PRJ"
     conn.execute(
         "INSERT OR IGNORE INTO projects (id, name, description, created_by, project_key,"
-        " task_required) VALUES (?, ?, '', 'tester', ?, ?)",
-        (project_id, f"name-{project_id}", key, 1 if task_required else 0),
+        " task_required, auto_resolve_on_last_task) VALUES (?, ?, '', 'tester', ?, ?, ?)",
+        (
+            project_id,
+            f"name-{project_id}",
+            key,
+            1 if task_required else 0,
+            1 if auto_resolve_on_last_task else 0,
+        ),
     )
     conn.commit()
     return project_id

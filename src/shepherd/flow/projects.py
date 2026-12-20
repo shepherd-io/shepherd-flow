@@ -47,6 +47,7 @@ from typing import Optional
 from .. import paths as _paths
 from . import db as _flow_db
 from . import task_keys as _task_keys
+from . import task_lifecycle as _task_lifecycle
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,10 @@ class Project:
     task_key_prefix: str = _task_keys.DEFAULT_TASK_KEY_PREFIX
     task_key_padding: int = _task_keys.DEFAULT_TASK_KEY_PADDING
     task_required: bool = True
+    #: 0.4.0 · #284：最后一个 Task 收口时自动把 Issue 从 ``in_progress`` 推到
+    #: ``resolved``（默认 **ON**；仍只在 ``require_resolution_ready()`` 通过时触发，
+    #: 被 gate 阻塞则保持 ``in_progress``）。老行 / 非法值走读侧兜底。
+    auto_resolve_on_last_task: bool = _task_lifecycle.DEFAULT_AUTO_RESOLVE_ON_LAST_TASK
 
     @property
     def label(self) -> str:
@@ -443,6 +448,7 @@ def _row_to_project(row: sqlite3.Row) -> Project:
         task_key_prefix=_task_keys.task_key_prefix_of(row),
         task_key_padding=_task_keys.task_key_padding_of(row),
         task_required=_task_keys.task_required_of(row),
+        auto_resolve_on_last_task=_task_lifecycle.auto_resolve_on_last_task_of(row),
     )
 
 
@@ -521,6 +527,7 @@ def create_project(
     task_key_prefix: str = _task_keys.DEFAULT_TASK_KEY_PREFIX,
     task_key_padding: int = _task_keys.DEFAULT_TASK_KEY_PADDING,
     task_required: bool = True,
+    auto_resolve_on_last_task: bool = _task_lifecycle.DEFAULT_AUTO_RESOLVE_ON_LAST_TASK,
 ) -> Project:
     """建项目 · Create a project.
 
@@ -568,7 +575,12 @@ def create_project(
         key_prefix = _task_keys.normalize_task_key_prefix(task_key_prefix)
         key_padding = _task_keys.normalize_task_key_padding(task_key_padding)
         key_required = _task_keys.normalize_task_required(task_required)
+        auto_resolve = _task_lifecycle.normalize_auto_resolve_on_last_task(
+            auto_resolve_on_last_task
+        )
     except _task_keys.TaskKeyError as exc:
+        raise ProjectError(str(exc)) from exc
+    except _task_lifecycle.TaskLifecycleError as exc:
         raise ProjectError(str(exc)) from exc
     creator = (created_by or "").strip()
     agent = (agent_uid or "").strip()
@@ -604,8 +616,9 @@ def create_project(
         conn.execute(
             "INSERT INTO projects"
             " (id, name, description, created_by, project_key, operating_mode, workspace_mode,"
-            "  task_key_mode, task_key_prefix, task_key_padding, task_required)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "  task_key_mode, task_key_prefix, task_key_padding, task_required,"
+            "  auto_resolve_on_last_task)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 pid,
                 clean,
@@ -618,6 +631,7 @@ def create_project(
                 key_prefix,
                 key_padding,
                 1 if key_required else 0,
+                1 if auto_resolve else 0,
             ),
         )
         effective_owner = owner
@@ -696,6 +710,7 @@ def update_project(
     task_key_prefix: str | None = None,
     task_key_padding: int | None = None,
     task_required: bool | None = None,
+    auto_resolve_on_last_task: bool | None = None,
 ) -> Project:
     """改项目（改名 / 改描述 / 改运行模式）· Update a project. 未给出的字段**不动**.
 
@@ -739,7 +754,16 @@ def update_project(
         if task_required is not None:
             sets.append("task_required = ?")
             params.append(1 if _task_keys.normalize_task_required(task_required) else 0)
+        if auto_resolve_on_last_task is not None:
+            sets.append("auto_resolve_on_last_task = ?")
+            params.append(
+                1
+                if _task_lifecycle.normalize_auto_resolve_on_last_task(auto_resolve_on_last_task)
+                else 0
+            )
     except _task_keys.TaskKeyError as exc:
+        raise ProjectError(str(exc)) from exc
+    except _task_lifecycle.TaskLifecycleError as exc:
         raise ProjectError(str(exc)) from exc
     if not sets:
         return project

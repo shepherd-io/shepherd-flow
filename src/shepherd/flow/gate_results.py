@@ -17,6 +17,7 @@ from typing import Any
 
 from . import _sqlite_guard as guard
 from . import phase_graph
+from . import task_lifecycle
 
 # ── 常量 ────────────────────────────────────────────────────────────────
 
@@ -44,6 +45,11 @@ CODE_NOT_INTEGRATOR = "not_integrator"
 CODE_REWORK_TARGET_REQUIRED = "rework_target_required"
 #: 进 ``resolved`` 守卫：还有 Task 没到完成态（去盯执行，不是去验收）
 CODE_TASKS_NOT_RESOLVED = "tasks_not_resolved"
+#: 0.4.0 · #284：存在 ``refused`` 的 Task（拒绝做 / 与设计冲突）⇒ 阻塞 Issue resolve。
+CODE_TASKS_REFUSED = "tasks_refused"
+#: 0.4.0 · #284：所有 Task 都是 ``cancelled``（需求不要了 / 范围移除）⇒ 不允许
+#: 自动 resolve 成成功，须显式关闭 / 拒绝 Issue 或补新 Task。
+CODE_TASKS_ALL_CANCELLED = "tasks_all_cancelled"
 CODE_INTEGRATION_GATE_REQUIRED = "integration_gate_required"
 CODE_INTEGRATION_GATE_FAILED = "integration_gate_failed"
 #: 进 ``resolved`` 守卫：绑定时的 Gate 声明反查不出来 ⇒ 判不了，不放行
@@ -456,27 +462,79 @@ def required_gates(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any]:
 
 # ── 守卫：进 ``resolved`` 的两条必要条件 ────────────────────────────────
 
-def pending_tasks(conn: sqlite3.Connection, issue_id: str) -> list[str]:
-    """尚未完成（``resolved`` / 历史 ``legacy_done`` / 老 ``done``）的 Task id。"""
-    rows = conn.execute(
+def _task_status_rows(conn: sqlite3.Connection, issue_id: str) -> list[sqlite3.Row]:
+    """该 Issue 的 Task 清单（id / status，按 id 稳定排序；只读）。"""
+    return conn.execute(
         "SELECT id, status FROM flow_tasks WHERE issue_id = ? ORDER BY id",
         (str(issue_id),),
     ).fetchall()
+
+
+def _task_ids_with_status(rows: list[sqlite3.Row], status: str) -> list[str]:
+    return [str(row["id"]) for row in rows if str(row["status"] or "") == status]
+
+
+def pending_tasks(conn: sqlite3.Connection, issue_id: str) -> list[str]:
+    """尚未完成（``resolved`` / 历史 ``legacy_done`` / 老 ``done``）的 Task id。
+
+    0.4.0 · #284 口径：
+    - ``cancelled`` **不算未完成**（需求不要了 / 范围移除）⇒ 不进本清单；
+    - ``refused`` **算未完成**（拒绝做 ≠ 做完）⇒ 进本清单、阻塞 resolve。
+    """
+    rows = _task_status_rows(conn, issue_id)
     return [
         str(row["id"])
         for row in rows
         if str(row["status"] or "") not in phase_graph.TASK_COMPLETE_STATES
+        and str(row["status"] or "") not in task_lifecycle.TASK_PENDING_EXCLUDED
     ]
+
+
+def refused_tasks(conn: sqlite3.Connection, issue_id: str) -> list[str]:
+    """``refused`` 的 Task id（阻塞 resolve；需改范围 / 替换任务 / 拒绝 Issue）。"""
+    return _task_ids_with_status(
+        _task_status_rows(conn, issue_id), task_lifecycle.TASK_STATUS_REFUSED
+    )
+
+
+def cancelled_tasks(conn: sqlite3.Connection, issue_id: str) -> list[str]:
+    """``cancelled`` 的 Task id（不进 pending，但不改变「Task 覆盖」的事实）。"""
+    return _task_ids_with_status(
+        _task_status_rows(conn, issue_id), task_lifecycle.TASK_STATUS_CANCELLED
+    )
+
+
+def all_tasks_cancelled(conn: sqlite3.Connection, issue_id: str) -> bool:
+    """是否「有 Task 且**全部**都是 ``cancelled``」—— 此时不允许自动 resolve 成成功。
+
+    零 Task 的存量 Issue 不受这条影响（保持既有「无 Task ⇒ 空真放行」的 legacy 口径）。
+    """
+    rows = _task_status_rows(conn, issue_id)
+    if not rows:
+        return False
+    return all(
+        str(row["status"] or "") == task_lifecycle.TASK_STATUS_CANCELLED for row in rows
+    )
 
 
 def require_resolution_ready(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any]:
     """``in_progress -> resolved`` 守卫：Task 全部完成 + 必需联调 Gate 全 ``pass``。
 
     Raises:
-        GateDecisionError: ``integration_gate_required``（有 Gate 没结论）/
-            ``integration_gate_failed``（最新结论是 rework）/
-            ``tasks_not_resolved``（还有 Task 没到 ``resolved``）。
+        GateDecisionError: ``tasks_not_resolved``（还有 Task 没到 ``resolved``）/
+            ``tasks_refused``（有 Task 被拒绝，需改范围或拒绝 Issue）/
+            ``tasks_all_cancelled``（所有 Task 都被取消，不能算成功）/
+            ``integration_gate_required``（有 Gate 没结论）/
+            ``integration_gate_failed``（最新结论是 rework）。
     """
+    refused = refused_tasks(conn, issue_id)
+    if refused:
+        raise GateDecisionError(
+            CODE_TASKS_REFUSED,
+            f"{len(refused)} 个 Task 被拒绝（refused）：需改范围、替换任务或拒绝 Issue",
+            issue_id=str(issue_id),
+            refused_tasks=refused,
+        )
     pending = pending_tasks(conn, issue_id)
     if pending:
         raise GateDecisionError(
@@ -484,6 +542,13 @@ def require_resolution_ready(conn: sqlite3.Connection, issue_id: str) -> dict[st
             f"{len(pending)} 个 Task 还没完成",
             issue_id=str(issue_id),
             pending_tasks=pending,
+        )
+    if all_tasks_cancelled(conn, issue_id):
+        raise GateDecisionError(
+            CODE_TASKS_ALL_CANCELLED,
+            "该 Issue 的 Task 全部被取消（cancelled）：不能算成功，需显式关闭 / 拒绝或补新 Task",
+            issue_id=str(issue_id),
+            cancelled_tasks=cancelled_tasks(conn, issue_id),
         )
     summary = required_gates(conn, issue_id)
     if summary["unresolved"]:
@@ -517,11 +582,20 @@ def require_resolution_ready(conn: sqlite3.Connection, issue_id: str) -> dict[st
 
 
 def resolution_projection(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any]:
-    """读模型：``resolved`` 是否就绪 + 为什么（不抛异常，供详情页展示）。"""
+    """读模型：``resolved`` 是否就绪 + 为什么（不抛异常，供详情页展示）。
+
+    0.4.0 · #284 追加：``refused_tasks`` / ``cancelled_tasks`` / ``all_cancelled`` ——
+    读侧能一眼看出「被拒绝的 Task 挡住」「全部取消 ≠ 成功」。
+    """
     pending = pending_tasks(conn, issue_id)
+    refused = refused_tasks(conn, issue_id)
+    cancelled = cancelled_tasks(conn, issue_id)
+    all_cancelled = all_tasks_cancelled(conn, issue_id)
     summary = required_gates(conn, issue_id)
     ready = (
         not pending
+        and not refused
+        and not all_cancelled
         and not summary["unresolved"]
         and not summary["missing"]
         and not summary["failed"]
@@ -529,6 +603,9 @@ def resolution_projection(conn: sqlite3.Connection, issue_id: str) -> dict[str, 
     return {
         "ready": ready,
         "pending_tasks": pending,
+        "refused_tasks": refused,
+        "cancelled_tasks": cancelled,
+        "all_cancelled": all_cancelled,
         "gate_mode": summary["gate_mode"],
         "gates": summary["gates"],
         "missing_gates": summary["missing"],
