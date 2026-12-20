@@ -32,6 +32,7 @@ from shepherd.flow import gate_results as gate_store
 from shepherd.flow import idempotency
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import pagination
+from shepherd.flow import task_keys as task_key_store
 from shepherd.flow import phase_graph
 from shepherd.flow import versions as version_store
 
@@ -153,6 +154,11 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
         # 显示名（042）：可变、不唯一、不参与路由；空串 = 没设（显示回落 name）。
         # 缺列（老库 ALTER 前）⇒ 空串 —— 与 flow/projects.py::display_name_of 同一口径。
         "display_name": str(row["display_name"] or "") if "display_name" in keys else "",
+        # Task 编号 / 必填设置（052 · 0.4.0 #246/#283）：缺列 / 脏值走 task_keys 读侧兜底
+        "task_key_mode": task_key_store.task_key_mode_of(row),
+        "task_key_prefix": task_key_store.task_key_prefix_of(row),
+        "task_key_padding": task_key_store.task_key_padding_of(row),
+        "task_required": task_key_store.task_required_of(row),
     }
 
 
@@ -470,6 +476,8 @@ def _task_row(
         "sequence": _int(row["sequence"]),
         "status": str(row["status"] or ""),
         "assignee": str(row["assignee"] or ""),
+        # 052（0.4.0 · #246/#283）：项目内可读编号（空串 = 未发号 / 老库缺列）
+        "task_key": str(row["task_key"] or "") if "task_key" in keys else "",
         "revision": _int(row["revision"]) if "revision" in keys else 0,
         "verified_delivery_id": str(row["verified_delivery_id"] or "")
         if "verified_delivery_id" in keys
@@ -583,10 +591,32 @@ def list_projects(
         if "display_name" in columns
         else "'' AS display_name"
     )
+    # 052：Task 编号 / 必填设置（缺列 ⇒ 常量，_project_row 走 task_keys 读侧兜底）
+    tk_mode_expr = (
+        "p.task_key_mode AS task_key_mode"
+        if "task_key_mode" in columns
+        else "'' AS task_key_mode"
+    )
+    tk_prefix_expr = (
+        "p.task_key_prefix AS task_key_prefix"
+        if "task_key_prefix" in columns
+        else "'' AS task_key_prefix"
+    )
+    tk_padding_expr = (
+        "p.task_key_padding AS task_key_padding"
+        if "task_key_padding" in columns
+        else "0 AS task_key_padding"
+    )
+    tk_required_expr = (
+        "p.task_required AS task_required"
+        if "task_required" in columns
+        else "1 AS task_required"
+    )
 
     rows = conn.execute(
         "SELECT p.id AS id, p.name AS name, p.created_at AS created_at,"
         f" {mode_expr}, {key_expr}, {workspace_expr}, {display_expr},"
+        f" {tk_mode_expr}, {tk_prefix_expr}, {tk_padding_expr}, {tk_required_expr},"
         " pm.role AS role, pm.granted_at_ms AS granted_at_ms, pm.id AS member_id"
         " FROM project_members pm JOIN projects p ON p.id = pm.project_id"
         " WHERE pm.uid = ? AND pm.revoked_at_ms IS NULL"

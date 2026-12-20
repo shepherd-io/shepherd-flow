@@ -46,6 +46,7 @@ from typing import Optional
 
 from .. import paths as _paths
 from . import db as _flow_db
+from . import task_keys as _task_keys
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +164,12 @@ class Project:
     workspace_mode: str = DEFAULT_WORKSPACE_MODE
     #: 显示名（042）。空串 = 没设 ⇒ 显示回落 ``name``（读侧兜底，老行即空串）。
     display_name: str = ""
+    #: Task 编号设置（052 · 0.4.0 #246/#283）。默认 ON：``auto`` 每次建 Task 发号；
+    #: ``off`` 只不发号、不建 sequence 行（仍可建 Task）。老行 / 非法值走读侧兜底。
+    task_key_mode: str = _task_keys.DEFAULT_TASK_KEY_MODE
+    task_key_prefix: str = _task_keys.DEFAULT_TASK_KEY_PREFIX
+    task_key_padding: int = _task_keys.DEFAULT_TASK_KEY_PADDING
+    task_required: bool = True
 
     @property
     def label(self) -> str:
@@ -432,6 +439,10 @@ def _row_to_project(row: sqlite3.Row) -> Project:
         operating_mode=operating_mode_of(row),
         workspace_mode=workspace_mode_of(row),
         display_name=display_name_of(row),
+        task_key_mode=_task_keys.task_key_mode_of(row),
+        task_key_prefix=_task_keys.task_key_prefix_of(row),
+        task_key_padding=_task_keys.task_key_padding_of(row),
+        task_required=_task_keys.task_required_of(row),
     )
 
 
@@ -506,6 +517,10 @@ def create_project(
     workspace_mode: str = DEFAULT_WORKSPACE_MODE,
     owner_uid: str = "",
     require_owner: bool = False,
+    task_key_mode: str = _task_keys.DEFAULT_TASK_KEY_MODE,
+    task_key_prefix: str = _task_keys.DEFAULT_TASK_KEY_PREFIX,
+    task_key_padding: int = _task_keys.DEFAULT_TASK_KEY_PADDING,
+    task_required: bool = True,
 ) -> Project:
     """建项目 · Create a project.
 
@@ -547,6 +562,14 @@ def create_project(
     key = normalize_project_key(project_key)
     mode = normalize_operating_mode(operating_mode)
     workspace = normalize_workspace_mode(workspace_mode)
+    # 052 · Task 编号设置（默认 ON）：值域由 task_keys 统一校验（不静默回落默认值）
+    try:
+        key_mode = _task_keys.normalize_task_key_mode(task_key_mode)
+        key_prefix = _task_keys.normalize_task_key_prefix(task_key_prefix)
+        key_padding = _task_keys.normalize_task_key_padding(task_key_padding)
+        key_required = _task_keys.normalize_task_required(task_required)
+    except _task_keys.TaskKeyError as exc:
+        raise ProjectError(str(exc)) from exc
     creator = (created_by or "").strip()
     agent = (agent_uid or "").strip()
     owner = (owner_uid or "").strip()
@@ -580,8 +603,9 @@ def create_project(
             )
         conn.execute(
             "INSERT INTO projects"
-            " (id, name, description, created_by, project_key, operating_mode, workspace_mode)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " (id, name, description, created_by, project_key, operating_mode, workspace_mode,"
+            "  task_key_mode, task_key_prefix, task_key_padding, task_required)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 pid,
                 clean,
@@ -590,6 +614,10 @@ def create_project(
                 key,
                 mode,
                 workspace,
+                key_mode,
+                key_prefix,
+                key_padding,
+                1 if key_required else 0,
             ),
         )
         effective_owner = owner
@@ -664,6 +692,10 @@ def update_project(
     name: Optional[str] = None,
     description: Optional[str] = None,
     operating_mode: str | None = None,
+    task_key_mode: str | None = None,
+    task_key_prefix: str | None = None,
+    task_key_padding: int | None = None,
+    task_required: bool | None = None,
 ) -> Project:
     """改项目（改名 / 改描述 / 改运行模式）· Update a project. 未给出的字段**不动**.
 
@@ -694,6 +726,21 @@ def update_project(
     if operating_mode is not None:
         sets.append("operating_mode = ?")
         params.append(normalize_operating_mode(operating_mode))
+    try:
+        if task_key_mode is not None:
+            sets.append("task_key_mode = ?")
+            params.append(_task_keys.normalize_task_key_mode(task_key_mode))
+        if task_key_prefix is not None:
+            sets.append("task_key_prefix = ?")
+            params.append(_task_keys.normalize_task_key_prefix(task_key_prefix))
+        if task_key_padding is not None:
+            sets.append("task_key_padding = ?")
+            params.append(_task_keys.normalize_task_key_padding(task_key_padding))
+        if task_required is not None:
+            sets.append("task_required = ?")
+            params.append(1 if _task_keys.normalize_task_required(task_required) else 0)
+    except _task_keys.TaskKeyError as exc:
+        raise ProjectError(str(exc)) from exc
     if not sets:
         return project
     conn = _connect()

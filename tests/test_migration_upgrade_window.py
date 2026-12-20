@@ -6,7 +6,7 @@
 
 - 从冻结快照 `tests/fixtures/flow_schema/v0.2.0_043.sql`（0.2.0 基线 = 043）与
   `v0.3.0_049.sql`（上一发布 = 049）各建一个临时库，写入存量业务行；
-- 跑当前 `flow/db.py::ensure_schema()` → 升级到 latest（当前 051）；
+- 跑当前 `flow/db.py::ensure_schema()` → 升级到 latest（当前 052）；
 - 校验当前必需对象（`agent_branches` / `agent_runs` / `agent_attempts` /
   `idx_ar_source_job` / `projects.rebase_revalidation` 等）与全新 latest 库结构一致
   （表列 / 索引 / 触发器同一集合）；
@@ -53,9 +53,10 @@ REQUIRED_LATEST_TABLES = {
     "agent_branch_merges",
     "agent_wake_inbox",
     "agent_run_messages",
+    "project_task_seq",
 }
 
-#: latest 必须具备的列（迁移 045/048/049/050/051 等的落点）。
+#: latest 必须具备的列（迁移 045/048/049/050/051/052 等的落点）。
 REQUIRED_LATEST_COLUMNS = {
     ("agent_branches", "env_state"),
     ("agent_branches", "env_fingerprint_json"),
@@ -65,15 +66,23 @@ REQUIRED_LATEST_COLUMNS = {
     ("projects", "rebase_revalidation"),
     ("issues", "first_owner_uid"),
     ("issues", "first_owner_at_ms"),
+    # 052 · Task 标识：task_key + project_id；项目级 Task 设置四列
+    ("flow_tasks", "task_key"),
+    ("flow_tasks", "project_id"),
+    ("projects", "task_key_mode"),
+    ("projects", "task_key_prefix"),
+    ("projects", "task_key_padding"),
+    ("projects", "task_required"),
 }
 
-#: latest 必须具备的索引（含 050 的 `idx_ar_source_job`）。
+#: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。
 REQUIRED_LATEST_INDEXES = {
     "idx_ar_source_job",
     "idx_ar_branch",
     "idx_ar_owner",
     "idx_arm_run_request",
     "idx_awi_run_acked",
+    "idx_ft_task_key",
 }
 
 #: 存量业务行——写进两个历史快照，升级后必须原样可读。

@@ -73,6 +73,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/tasks/{taskId}/decline",
         # 项目运行模式（solo / team）：owner 才可改
         "PATCH /v1/projects/{projectId}",
+        # 052 · 项目级 Task 编号 / 必填设置（0.4.0 · #246/#283；maintainer）
+        "PATCH /v1/projects/{projectId}/task-settings",
         # 项目显示名（042）：改 display_name；name 一律 422 name_immutable
         "POST /v1/projects/{projectId}/rename",
         # 项目清理：批量删 Issue（owner）
@@ -283,6 +285,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PATCH",
         "/v1/projects/prj-1",
         {"operating_mode": "team"},
+    ),
+    # 项目级 Task 设置（052）：样例打不存在项目 ⇒ 404 project_not_found，不是 501；
+    # 正面语义由 tests/test_task_key.py 覆盖
+    "PATCH /v1/projects/{projectId}/task-settings": (
+        "PATCH",
+        "/v1/projects/prj-missing/task-settings",
+        {"task_key_mode": "off"},
     ),
     # 项目显示名（042）：样例主体是 developer（低于 maintainer）⇒ 403 forbidden_role，不是 501；
     # 正面语义（owner / maintainer 改名 / 同值幂等 / 空串清除 / name ⇒ 422）由

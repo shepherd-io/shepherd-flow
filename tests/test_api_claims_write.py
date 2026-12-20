@@ -137,7 +137,15 @@ def test_claim_returns_201_with_contract_shape(world: World):
     assert response.status == 201, response.payload
     body = response.payload
     # 契约 Claim schema 的字段，多一个少一个都不行
-    assert set(body) == {"claim_id", "task_id", "fence", "lease_expires_at_ms", "state"}
+    # 052 · 0.4.0（#246/#283）：claim 响应多一个 task_key（未发号 / 存量行为空串）
+    assert set(body) == {
+        "claim_id",
+        "task_id",
+        "task_key",
+        "fence",
+        "lease_expires_at_ms",
+        "state",
+    }
     assert body["task_id"] == TASK
     assert body["state"] == "active"
     assert body["fence"] == 1

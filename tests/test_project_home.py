@@ -177,7 +177,13 @@ def test_first_create_issue_materialises_manifest(engine):
     # 建项目本身仍然零副作用
     assert not _home(project.id).exists()
 
-    result = commands.create_issue(_credential(), project_id=project.id, title="第一张卡")
+    result = commands.create_issue(
+        _credential(),
+        project_id=project.id,
+        title="第一张卡",
+        # 052 · 0.4.0：task_required 默认 ON，新 Issue 必须带至少一个 Task
+        phases=[{"title": "P1", "tasks": [{"title": "T1"}]}],
+    )
     assert result.ok, result.to_dict()
 
     data = _load(project.id)
@@ -351,7 +357,12 @@ def test_write_failure_does_not_break_create_issue(engine, monkeypatch):
         raise OSError("disk full (simulated)")
 
     monkeypatch.setattr(P.os, "replace", _boom)
-    result = commands.create_issue(_credential(), project_id=project.id, title="照样建")
+    result = commands.create_issue(
+        _credential(),
+        project_id=project.id,
+        title="照样建",
+        phases=[{"title": "P1", "tasks": [{"title": "T1"}]}],
+    )
     assert result.ok, result.to_dict()
     assert not _manifest(project.id).exists()
 

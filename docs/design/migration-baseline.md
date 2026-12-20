@@ -71,6 +71,7 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
   - **与 `scripts/flow-db-migration-rehearsal.py` 的分工**：演练脚本面向**某个生产库的只读副本**（backup API 复制 → 副本上连跑两次 `ensure_schema()` → 对账行数 / 摘要 / 幂等 / 源库未写），是上线前的手工演练；本卡的测试与审计脚本用**冻结快照 / 真实 tag** 做可复现回归。两者互不替代，也不改 0.3.0 已验证的「只加不删」迁移原则。
   - **0.3.1 schema 增量**：flow.db 迁移 050（index-only：`idx_ar_source_job`）+ runtime.db 迁移 035（`cron_run_log.run_id` 可空 + 部分唯一索引 `idx_crl_run`）；部署侧的备份 / 迁移 / `schema_unsupported` 处理步骤见 [api-deploy.md §2.6](../api-deploy.md)。
   - **0.4.0 schema 增量（进行中）**：flow.db 迁移 `051_issue_first_owner.sql` —— `issues.first_owner_uid TEXT NOT NULL DEFAULT ''` / `issues.first_owner_at_ms INTEGER NOT NULL DEFAULT 0`（纯追加列，无 CHECK、无索引；First Owner 是单值事实列）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构（新鲜库与老库自愈落到同一形状）。
+  - **0.4.0 schema 增量（进行中）**：flow.db 迁移 `052_task_key.sql` —— `flow_tasks.task_key TEXT NULL` / `flow_tasks.project_id TEXT NOT NULL DEFAULT ''`（部分唯一索引 `idx_ft_task_key ON flow_tasks(project_id, task_key) WHERE task_key IS NOT NULL`、触发器 `trg_task_key_immutable`）；`project_task_seq(project_id PRIMARY KEY, next_value INTEGER)`；项目设置四列 `projects.task_key_mode TEXT NOT NULL DEFAULT 'auto'` / `projects.task_key_prefix TEXT NOT NULL DEFAULT 'T'` / `projects.task_key_padding INTEGER NOT NULL DEFAULT 3` / `projects.task_required INTEGER NOT NULL DEFAULT 1`（纯追加列、无 CHECK，合法值由 `flow/task_keys.py` 写侧校验、读侧 `*_of` 兜底）。`flow/db.py::_RUNTIME_COLUMN_DDL` / `RUNTIME_REQUIRED_TABLES` / `ensure_task_key_columns` 与迁移同构。
 
 ## 五、验证
 
