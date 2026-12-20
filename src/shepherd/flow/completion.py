@@ -118,6 +118,9 @@ def resolve_issue(
     expected_revision: int | None = None,
     surface: str = "flow.completion.resolve_issue",
     now_ms: int | None = None,
+    actor_uid: str = "",
+    actor_kind: str = "",
+    actor_owner_uid: str = "",
 ) -> dict[str, Any]:
     """把 Issue 收口到 ``resolved`` · Resolve the issue (execution complete).
 
@@ -147,11 +150,17 @@ def resolve_issue(
         raise CompletionError(CODE_STORY_NOT_FOUND, "story_id 必填", surface=surface)
 
     if conn is not None:
-        return _resolve_body(conn, sid, expected_revision, surface, now_ms)
+        return _resolve_body(
+            conn, sid, expected_revision, surface, now_ms,
+            actor_uid=actor_uid, actor_kind=actor_kind, actor_owner_uid=actor_owner_uid,
+        )
 
     own = _open_connection()
     try:
-        result = _resolve_body(own, sid, expected_revision, surface, now_ms)
+        result = _resolve_body(
+            own, sid, expected_revision, surface, now_ms,
+            actor_uid=actor_uid, actor_kind=actor_kind, actor_owner_uid=actor_owner_uid,
+        )
         own.commit()
         return result
     except Exception:
@@ -176,6 +185,10 @@ def _resolve_body(
     expected_revision: int | None,
     surface: str,
     now_ms: int | None = None,
+    *,
+    actor_uid: str = "",
+    actor_kind: str = "",
+    actor_owner_uid: str = "",
 ) -> dict[str, Any]:
     row = _read_issue(conn, sid)
     if row is None:
@@ -243,6 +256,26 @@ def _resolve_body(
     # ④ 凭证在写入成功之后兑现：一次性 token 不为没落地的完成记账；兑现失败必须抛错
     #    （调用方回滚），否则库里会出现「状态 resolved + 凭证未兑现」的半成品。
     _consume_gate_token(conn, gate_result.token)
+
+    # ⑤ 门禁跳过留痕（0.4.0 · 054/055）：已进入 ``resolved`` ⇒ 此刻**不生效**的门禁
+    #    记为 ``decision=skipped``（actor / reason / 策略来源 ``project`` | ``issue``），
+    #    状态**不**进入对应 pass 状态（跳过不进 ``reviewed`` / ``accepted``）。
+    #    ⚠️ 这一步在 ``_write_resolved`` 之后 —— 顺序即判据：先有状态，再记「跨过了哪些门」。
+    when_at = int(now_ms) if now_ms is not None else guard.now_ms()
+    try:
+        issue_gates.record_skips(
+            conn,
+            sid,
+            _gate_row(conn, sid),
+            actor_uid=str(actor_uid or "system"),
+            actor_kind=str(actor_kind or "system"),
+            actor_owner_uid=str(actor_owner_uid or ""),
+            now_ms=when_at,
+            before_rev=revision,
+            after_rev=new_rev,
+        )
+    except issue_gates.IssueGateError as exc:
+        raise CompletionError(exc.code, str(exc), **exc.detail) from exc
 
     return _result(
         sid,

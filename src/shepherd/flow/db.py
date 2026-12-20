@@ -551,6 +551,12 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("issues", "qa_uid", "TEXT NOT NULL DEFAULT ''"),
     ("issues", "review_policy", "TEXT NOT NULL DEFAULT 'inherit'"),
     ("issues", "qa_policy", "TEXT NOT NULL DEFAULT 'inherit'"),
+    # 055（0.4.0 · 卡 7 项目级门禁开关）：Review / QA 默认 **OFF**（0）—— 与 054 的
+    #   默认关闭口径一致（既有 resolved -> done 行为不变）；maintainer / owner 经
+    #   PATCH /v1/projects/{projectId} 维护。🔴 不带 CHECK（理由同 operating_mode）；
+    #   读侧 project_switch_of / project_switch_on 对缺列 / 脏值一律兜底为 False。
+    ("projects", "review_required", "INTEGER NOT NULL DEFAULT 0"),
+    ("projects", "qa_required", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：

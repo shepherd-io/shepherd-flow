@@ -1,0 +1,34 @@
+-- 055: 项目级 Review / QA 门禁开关（0.4.0 · 卡 7）
+-- Project-level Review / QA gate switches · projects.review_required / qa_required
+--
+-- 对应设计：docs/design/work-item-status-and-roles.md §3.5 / §8.1
+--           docs/design/lifecycle-and-execution-flow.md §3.7
+--           docs/contracts/api-v1.yaml（Project / ProjectUpdateInput）
+-- 对应代码：src/shepherd/flow/issue_gates.py（project_switch_on / effective_gate / record_skips）
+--           src/shepherd/flow/commands.py（update_project 扩展 / update_issue_gate_policy）
+--           src/shepherd/api/reads.py（Project 读面投影）
+--
+-- requires-table: projects
+--
+-- 为什么需要：
+--   * 0.4.0 门禁开关分两级：项目级 `review_required` / `qa_required`（默认 OFF），
+--     Issue 级 `review_policy` / `qa_policy`（054 已加列，inherit / require / skip）。
+--     有效值 = Issue 覆盖非 inherit 取覆盖值，否则取项目开关。
+--   * 默认关闭（0）⇒ 与既有 `resolved -> 完成确认 -> done` 行为一字不变；
+--     项目管理员（maintainer / owner）经 `PATCH /v1/projects/{projectId}` 打开。
+--
+-- 口径：
+--   * INTEGER NOT NULL DEFAULT 0（0 = 关闭 / 1 = 开启）。
+--   * 🔴 不带 CHECK（与 operating_mode / task_required 同纪律：ALTER TABLE 只补列、
+--     不重跑表级约束）。合法值由 flow/issue_gates.py 写侧校验、读侧兜底为关（False）。
+--   * 存量行不追溯：已有 Issue 的已通过 / 已跳过门禁是历史事实，后续开启只对新 Issue
+--     或显式 reopen 之后的流程生效。
+--
+-- 旧库兼容：ADD COLUMN 重复执行会 duplicate column ⇒ 由 flow/db.py 的「先查列再
+--   ALTER」闸门（``_RUNTIME_COLUMN_DDL``）与 MigrationRunner 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 ``flow/db.py::ensure_schema()`` 自愈
+--      （列走 ``_RUNTIME_COLUMN_DDL``）。本文件是同一件事的可审阅契约与 repair 基线
+--      —— **改一处要改两处**。
+
+ALTER TABLE projects ADD COLUMN review_required INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN qa_required INTEGER NOT NULL DEFAULT 0;

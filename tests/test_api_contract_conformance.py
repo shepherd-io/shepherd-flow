@@ -76,6 +76,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/tasks/{taskId}/decline",
         # 项目运行模式（solo / team）：owner 才可改
         "PATCH /v1/projects/{projectId}",
+        # 0.4.0 · 卡 7：Issue 级门禁策略覆盖（maintainer；body 带 reason）
+        "PATCH /v1/issues/{issueId}/gate-policy",
         # 052 · 项目级 Task 编号 / 必填设置（0.4.0 · #246/#283；maintainer）
         "PATCH /v1/projects/{projectId}/task-settings",
         # 053 · Task 生命周期（0.4.0 · #284）：追加 / 取消 / 拒绝
@@ -304,6 +306,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PATCH",
         "/v1/projects/prj-1",
         {"operating_mode": "team"},
+    ),
+    # 0.4.0 · 卡 7：Issue 级别门禁策略覆盖。样例打不存在 Issue ⇒ 404（不是 501）；
+    # 正面语义由 tests/test_review_qa_switches.py 覆盖
+    "PATCH /v1/issues/{issueId}/gate-policy": (
+        "PATCH",
+        "/v1/issues/story-missing/gate-policy",
+        {"review_policy": "skip", "reason": "跳过评审"},
     ),
     # 项目级 Task 设置（052）：样例打不存在项目 ⇒ 404 project_not_found，不是 501；
     # 正面语义由 tests/test_task_key.py 覆盖

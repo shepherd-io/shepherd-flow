@@ -132,6 +132,10 @@ class LifecycleError(Exception):
 # ── 读一行（老库缺列 ⇒ 给常量，不拼不存在的列）──────────────────────────
 
 _ROW_COLUMNS: tuple[tuple[str, str], ...] = (
+    # 055（0.4.0 · 卡 7）：门禁跳过判定（issue_gates.effective_gate）按 row["id"] 查
+    #   当前快照的既有结论 —— 这一行必须带上 id，否则跳过记录永远读不到（已跳过的
+    #   门禁会被重新判成「生效」）。
+    ("id", "'' AS id"),
     ("status", "'' AS status"),
     ("revision", "0 AS revision"),
     ("assignee", "'' AS assignee"),
@@ -646,6 +650,26 @@ def confirm_done(
     )
 
     columns = guard.table_columns(conn, "issues")
+    new_rev = current_rev + 1 if "revision" in columns else current_rev
+    # 门禁跳过留痕（0.4.0 · 卡 7）：完成确认 = 越过剩余门禁的那一刻。当前不生效、本快照
+    # 尚未有任何结论的门禁补记 ``decision=skipped``（例如 resolve 之后才把门禁关掉 /
+    # 把 Issue 覆盖改成 skip 的情形）；状态不进入对应 pass 状态（双关时停 resolved）。
+    try:
+        issue_gates.record_skips(
+            conn,
+            sid,
+            row,
+            actor_uid=verifier,
+            actor_kind=actor_kind,
+            actor_owner_uid=str(actor_owner_uid or "").strip(),
+            reason="gate not required at completion confirmation",
+            now_ms=verified_at,
+            before_rev=current_rev,
+            after_rev=new_rev,
+        )
+    except issue_gates.IssueGateError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+
     sets: list[str] = ["status = 'done'"]
     params: list[Any] = []
     if "verifier_uid" in columns:
@@ -670,7 +694,6 @@ def confirm_done(
         expected_status=status,
         expected_revision=current_rev if "revision" in columns else None,
     )
-    new_rev = current_rev + 1 if "revision" in columns else current_rev
 
     _emit(
         conn,
@@ -919,6 +942,7 @@ def gate_decision(
 
     try:
         evidence_ref = issue_gates.serialize_evidence(evidence)
+        pr_refs = issue_gates.extract_pr_refs(evidence)
         result_id = issue_gates.append_result(
             conn,
             sid,
@@ -944,6 +968,25 @@ def gate_decision(
         target = (
             STATUS_REVIEWED if key == issue_gates.GATE_REVIEW else STATUS_ACCEPTED
         )
+        if key == issue_gates.GATE_QA and status == STATUS_RESOLVED:
+            # Review 在 resolve 之后才被关闭 / 跳过 ⇒ 本快照还没有 review 结论；
+            # QA 直接判 pass 的这一刻补记 review=skipped（跳过不进 reviewed）。
+            try:
+                issue_gates.record_skips(
+                    conn,
+                    sid,
+                    row,
+                    actor_uid=actor,
+                    actor_kind=actor_kind,
+                    actor_owner_uid=str(actor_owner_uid or "").strip(),
+                    reason="review gate not required when QA decided",
+                    now_ms=when,
+                    before_rev=current_rev,
+                    after_rev=current_rev + 1 if "revision" in columns else current_rev,
+                    gate_keys=(issue_gates.GATE_REVIEW,),
+                )
+            except issue_gates.IssueGateError as exc:
+                raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
         _apply_update(
             conn,
             sid,
@@ -969,6 +1012,7 @@ def gate_decision(
             "gate_result_id": result_id,
             "previous_status": status,
             "to_status": target,
+            "pr_refs": pr_refs,
         }
         _emit(
             conn,
@@ -1039,6 +1083,7 @@ def gate_decision(
         "snapshot_before": snapshot,
         "snapshot_after": f"cycle:{reopen_count}",
         "gates_invalidated": True,
+        "pr_refs": pr_refs,
     }
     _emit(
         conn,

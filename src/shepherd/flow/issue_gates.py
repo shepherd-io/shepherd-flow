@@ -43,6 +43,7 @@ from typing import Any, Mapping
 
 from . import _sqlite_guard as guard
 from . import authz
+from . import events
 from . import subjects
 
 # ── 门禁键 / 判定 / 策略 ──────────────────────────────────────────────────
@@ -90,9 +91,28 @@ ACTION_REVIEW_REWORK = "issue.review_rework"
 ACTION_QA_PASSED = "issue.qa_passed"
 ACTION_QA_REWORK = "issue.qa_rework"
 ACTION_GATE_SKIPPED = "issue.gate_skipped"
+#: 策略变更事件（设计 §3.5 · 卡 7）：actor、old/new、reason、effective policy。
+ACTION_GATE_POLICY_CHANGED = "issue.gate_policy_changed"
+ACTION_PROJECT_GATE_POLICY_CHANGED = "project.gate_policy_changed"
 
 #: 证据引用上限（与 ``lifecycle_actions.MAX_EVIDENCE_CHARS`` 同一口径）。
 MAX_EVIDENCE_CHARS = 8192
+
+#: 集成 PR 证据的结构化键（设计 lifecycle-and-execution-flow.md §3.6）：
+#: PR 是 Issue 级集成产物，不是 Task / Flow 步骤 / 门禁状态；PR 引用挂在门禁结论的
+#: ``evidence`` 上（``evidence.pr`` 单条 / ``evidence.prs`` 多条）。
+PR_REF_FIELDS: tuple[str, ...] = (
+    "repository",
+    "number",
+    "url",
+    "head_sha",
+    "base_ref",
+    "merge_commit",
+    "merged_at_ms",
+    "state",
+)
+#: 单次门禁结论里允许的最大 PR 引用条数（多 PR 仍以 Issue 为整体单位过门）。
+MAX_PR_REFS = 10
 
 
 class IssueGateError(Exception):
@@ -114,6 +134,19 @@ def normalize_policy(value: Any) -> str:
             allowed=list(POLICIES),
         )
     return text
+
+
+def normalize_project_switch(value: Any, *, field: str = "") -> bool:
+    """项目级门禁开关归一（``bool`` / ``0`` / ``1``）；其余 ⇒ ``invalid_argument``。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise IssueGateError(
+        CODE_INVALID_ARGUMENT,
+        f"{field or '门禁开关'} 只能是 true / false，收到 {value!r}",
+        field=field,
+    )
 
 
 # ── 行读取（老库缺列 ⇒ 默认值，不拼不存在的列）────────────────────────────
@@ -198,19 +231,41 @@ def project_switch_on(conn: sqlite3.Connection, project_id: str, gate_key: str) 
         return False
 
 
+def project_switch_of(row: Any, gate_key: str) -> bool:
+    """读侧：项目行上的门禁开关值（缺列 / 脏值 ⇒ ``False`` = 关）。"""
+    column = "review_required" if gate_key == GATE_REVIEW else "qa_required"
+    return bool(_int(row, column)) if column in _keys(row) else False
+
+
 def effective_gate(conn: sqlite3.Connection, row: Any, gate_key: str) -> dict[str, Any]:
     """这一道门禁**现在**是否生效 + 来源（``issue`` / ``project``）。
 
-    ``require`` ⇒ 生效；``skip`` ⇒ 不生效（卡 7 才写 ``skipped`` 结论行）；``inherit``
-    ⇒ 取项目开关。
+    ``require`` ⇒ 生效；``skip`` ⇒ 不生效；``inherit`` ⇒ 取项目开关。
+
+    🔴 **已跳过的门禁是历史事实**（设计 §3.5 规则 1 / 4）：当前交付快照上已有
+    ``decision=skipped`` ⇒ 该门禁对本快照不再生效 —— 后续把项目开关打开、把 Issue
+    覆盖改成 ``require`` 都**不追溯**（只对新 Issue 或显式 reopen 之后的快照生效）。
+    ``skipped`` 标记由 :func:`record_skips` 写入（门禁被越过的那一刻）。
     """
     policy = policy_of(row, gate_key)
     if policy == POLICY_REQUIRE:
-        return {"gate_key": gate_key, "required": True, "source": "issue", "policy": policy}
-    if policy == POLICY_SKIP:
-        return {"gate_key": gate_key, "required": False, "source": "issue", "policy": policy}
-    on = project_switch_on(conn, _text(row, "project_id"), gate_key)
-    return {"gate_key": gate_key, "required": on, "source": "project", "policy": policy}
+        info: dict[str, Any] = {
+            "gate_key": gate_key, "required": True, "source": "issue", "policy": policy,
+        }
+    elif policy == POLICY_SKIP:
+        info = {"gate_key": gate_key, "required": False, "source": "issue", "policy": policy}
+    else:
+        on = project_switch_on(conn, _text(row, "project_id"), gate_key)
+        info = {"gate_key": gate_key, "required": on, "source": "project", "policy": policy}
+    info["skipped"] = False
+    issue_id = _text(row, "id")
+    if issue_id and _has_table(conn):
+        latest = current_decision(conn, issue_id, gate_key, snapshot_ref_of(row))
+        if latest is not None and latest.get("decision") == DECISION_SKIPPED:
+            info["required"] = False
+            info["skipped"] = True
+            info["skip_reason"] = str(latest.get("reason") or "")
+    return info
 
 
 def gate_plan(conn: sqlite3.Connection, row: Any) -> dict[str, Any]:
@@ -452,6 +507,174 @@ def current_decision(
     return None
 
 
+def extract_pr_refs(evidence: Any) -> list[dict[str, Any]]:
+    """从门禁结论的 ``evidence`` 里提取**集成 PR 引用**（设计 §3.6）。
+
+    PR 是 Issue 级集成产物（不是 Task / Flow 步骤 / 门禁状态），PR 引用挂在证据上：
+    ``evidence.pr``（单条）或 ``evidence.prs``（多条，允许一 Issue 多 PR，仍以 Issue
+    为整体单位过 Review / QA）。规范键见 :data:`PR_REF_FIELDS`。
+
+    本函数只做**形状校验 + 规范提取**（不联网、不调仓库 API）—— 实际 PR 托管 API
+    （合并 / 查状态）不在门禁内核范围。非法形状 ⇒ ``invalid_argument``（不静默忽略）。
+    """
+    if not isinstance(evidence, Mapping):
+        return []
+    raw: list[Any] = []
+    single = evidence.get("pr")
+    if single is not None:
+        raw.append(single)
+    many = evidence.get("prs")
+    if many is not None:
+        if not isinstance(many, (list, tuple)):
+            raise IssueGateError(
+                CODE_INVALID_ARGUMENT, "evidence.prs 必须是数组", field="evidence"
+            )
+        raw.extend(many)
+    if not raw:
+        return []
+    if len(raw) > MAX_PR_REFS:
+        raise IssueGateError(
+            CODE_INVALID_ARGUMENT,
+            f"evidence 里的 PR 引用最多 {MAX_PR_REFS} 条（收到 {len(raw)}）",
+            field="evidence",
+            limit=MAX_PR_REFS,
+        )
+    refs: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise IssueGateError(
+                CODE_INVALID_ARGUMENT, "evidence.pr / evidence.prs[] 必须是对象", field="evidence"
+            )
+        ref: dict[str, Any] = {}
+        for key in PR_REF_FIELDS:
+            if key not in item or item[key] is None:
+                continue
+            value = item[key]
+            ref[key] = value if isinstance(value, (int, bool)) else str(value)
+        if not ref:
+            raise IssueGateError(
+                CODE_INVALID_ARGUMENT,
+                f"PR 引用至少要有 {list(PR_REF_FIELDS)} 之一（url / number / merge_commit …）",
+                field="evidence",
+            )
+        refs.append(ref)
+    return refs
+
+
+def _gate_at_position(status: str, gate_key: str, plan: Mapping[str, Any]) -> bool:
+    """该门禁此刻是否处在「待判位置」（状态已走到它这一步、还没有结论）。
+
+    - ``review``：``resolved``；
+    - ``qa``：``reviewed``，或 ``resolved`` 且 Review 不生效（跳过 / 关闭）。
+    """
+    if gate_key == GATE_REVIEW:
+        return status == STATUS_RESOLVED
+    if status == STATUS_REVIEWED:
+        return True
+    return status == STATUS_RESOLVED and not bool(plan[GATE_REVIEW]["required"])
+
+
+def record_skips(
+    conn: sqlite3.Connection,
+    issue_id: str,
+    row: Any,
+    *,
+    actor_uid: str = "",
+    actor_kind: str = "",
+    actor_owner_uid: str = "",
+    reason: str = "",
+    now_ms: int = 0,
+    before_rev: int = 0,
+    after_rev: int = 0,
+    only_at_position: bool = False,
+    gate_keys: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """给**当前不生效**且尚未判定的门禁写 ``decision=skipped`` 结论 + ``issue.gate_skipped``。
+
+    调用点是「门禁被越过的那一刻」：``in_progress -> resolved`` 之后 / 完成确认之前 /
+    改 Issue 门禁策略之后（``only_at_position=True``）/ QA 从 ``resolved`` 直接 pass 时。
+    ``skipped`` 记录 actor、reason 与当时有效策略来源（``project`` / ``issue``），
+    状态**不**进入对应 pass 状态（设计 §3.5 规则 3）。
+
+    幂等：``required`` 为真的跳过；本快照已有任何结论（pass / rework / skipped）的跳过
+    —— 结论只追加、不回溯改写。
+    """
+    if not _has_table(conn):
+        return []
+    sid = str(issue_id or "").strip()
+    if not sid:
+        return []
+    when = int(now_ms or guard.now_ms())
+    snapshot = snapshot_ref_of(row)
+    status = _text(row, "status").lower()
+    plan = gate_plan(conn, row)
+    keys = tuple(gate_keys) if gate_keys else GATE_KEYS
+    recorded: list[dict[str, Any]] = []
+    for gate_key in keys:
+        if gate_key not in GATE_KEYS:
+            continue
+        info = plan[gate_key]
+        if info["required"] or info.get("skipped"):
+            continue
+        if current_decision(conn, sid, gate_key, snapshot) is not None:
+            continue
+        if only_at_position and not _gate_at_position(status, gate_key, plan):
+            continue
+        source = str(info["source"] or "")
+        policy = str(info["policy"] or "")
+        why = str(reason or "").strip() or (
+            f"gate not required (policy={policy}, source={source})"
+        )
+        evidence = {"policy": policy, "source": source}
+        rid = append_result(
+            conn,
+            sid,
+            gate_key,
+            decision=DECISION_SKIPPED,
+            decided_by=str(actor_uid or ""),
+            reason=why,
+            evidence=evidence,
+            snapshot_ref=snapshot,
+            now_ms=when,
+        )
+        events.append(
+            events.DomainEvent(
+                action=ACTION_GATE_SKIPPED,
+                resource_type=events.RESOURCE_TYPE_ISSUE,
+                resource_id=sid,
+                actor_uid=str(actor_uid or ""),
+                actor_agent=str(actor_kind or ""),
+                on_behalf=str(actor_owner_uid or ""),
+                project_id=_text(row, "project_id"),
+                before_rev=int(before_rev or 0),
+                after_rev=int(after_rev or 0),
+                payload={
+                    "gate_key": gate_key,
+                    "decision": DECISION_SKIPPED,
+                    "decided_by": str(actor_uid or ""),
+                    "snapshot_ref": snapshot,
+                    "reason": why,
+                    "source": source,
+                    "policy": policy,
+                    "gate_result_id": rid,
+                },
+                occurred_at_ms=when,
+            ),
+            conn=conn,
+        )
+        recorded.append(
+            {
+                "gate_key": gate_key,
+                "gate_result_id": rid,
+                "decision": DECISION_SKIPPED,
+                "reason": why,
+                "source": source,
+                "policy": policy,
+            }
+        )
+    return recorded
+
+
 def gate_projection(conn: sqlite3.Connection, issue_id: str, row: Any) -> dict[str, Any]:
     """读面投影：``gate_policy``（有效策略 + 来源）与 ``issue_gates``（当前结论）。"""
     plan = gate_plan(conn, row)
@@ -464,6 +687,7 @@ def gate_projection(conn: sqlite3.Connection, issue_id: str, row: Any) -> dict[s
             "required": bool(info["required"]),
             "source": info["source"],
             "policy": info["policy"],
+            "skipped": bool(info.get("skipped")),
             "decider_uid": decider_of(row, gate_key),
         }
         latest = current_decision(conn, issue_id, gate_key, snapshot)
@@ -485,7 +709,9 @@ def gate_projection(conn: sqlite3.Connection, issue_id: str, row: Any) -> dict[s
 
 
 __all__ = [
+    "ACTION_GATE_POLICY_CHANGED",
     "ACTION_GATE_SKIPPED",
+    "ACTION_PROJECT_GATE_POLICY_CHANGED",
     "ACTION_QA_PASSED",
     "ACTION_QA_REWORK",
     "ACTION_REVIEW_PASSED",
@@ -508,10 +734,13 @@ __all__ = [
     "GATE_QA",
     "GATE_REVIEW",
     "IssueGateError",
+    "MAX_EVIDENCE_CHARS",
+    "MAX_PR_REFS",
     "POLICIES",
     "POLICY_INHERIT",
     "POLICY_REQUIRE",
     "POLICY_SKIP",
+    "PR_REF_FIELDS",
     "STATUS_ACCEPTED",
     "STATUS_RESOLVED",
     "STATUS_REVIEWED",
@@ -520,11 +749,15 @@ __all__ = [
     "current_decision",
     "decider_of",
     "effective_gate",
+    "extract_pr_refs",
     "gate_plan",
     "gate_projection",
     "normalize_policy",
+    "normalize_project_switch",
     "policy_of",
+    "project_switch_of",
     "project_switch_on",
+    "record_skips",
     "require_deciders",
     "results_for",
     "serialize_evidence",

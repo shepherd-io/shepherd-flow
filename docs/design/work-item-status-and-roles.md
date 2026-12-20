@@ -334,10 +334,9 @@
   `GET /v1/issues/{issueId}/gates/{gateKey}/decisions`）、`reviewer_uid` /
   `qa_uid` / `verifier_uid` 槽位（创建 / `PATCH /v1/issues/{issueId}`，`maintainer`
   档）、`issue_gate_results` 只追加表与 `current_responsible` 投影已落地（迁移 054）。
-  First Owner 写入见 §2.1（已落地）。**尚未落地**：项目级 / Issue 级门禁开关
+  First Owner 写入见 §2.1（已落地）。项目级 / Issue 级门禁开关
   `review_required` / `qa_required` 与 `PATCH /v1/issues/{issueId}/gate-policy`
-  （含按策略 `skip`）—— 状态/门禁接口已预留接缝（开关列缺失 ⇒ 门禁默认关闭），
-  按 0.4.0 规划由下一张卡补齐。`own/assignee` 条件层已先行落地（见 §七）。
+  （含按策略 `skip` 与跳过留痕）见 §3.5（已落地，迁移 055）。`own/assignee` 条件层已先行落地（见 §七）。
 
 ---
 

@@ -348,8 +348,11 @@ def test_owner_switches_solo_to_team_and_back(world: World):
     assert to_team.payload["role"] == "owner"
     assert isinstance(to_team.payload["created_at_ms"], int)
     assert set(to_team.payload) == {
-        "id", "name", "display_name", "project_key", "role", "operating_mode", "created_at_ms",
+        "id", "name", "display_name", "project_key", "role", "operating_mode",
+        "review_required", "qa_required", "created_at_ms",
     }
+    assert to_team.payload["review_required"] is False
+    assert to_team.payload["qa_required"] is False
     assert to_team.payload["display_name"] == ""  # 没设显示名 ⇒ 空串（显示回落 name）
     assert _mode_in_db(world) == "team"
 
@@ -401,7 +404,9 @@ def test_patch_missing_mode_field_is_400(world: World):
         world, "PATCH", f"/v1/projects/{PRJ}", token=tokens["owner"], body={}
     )
     assert response.status == 400, response.payload
-    assert response.payload["details"]["reason"] == "operating_mode_required"
+    # 0.4.0 · 卡 7：body 可只给 review_required / qa_required；空 body 落
+    # no_project_update_fields（仍 400 invalid_argument）
+    assert response.payload["details"]["reason"] == "no_project_update_fields"
 
 
 def test_patch_rejects_extra_fields(world: World):

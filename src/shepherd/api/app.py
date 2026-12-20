@@ -305,6 +305,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     # pass ⇒ reviewed / accepted；rework ⇒ in_progress（reopen_count + 1，旧 pass 失效）。
     RouteSpec("POST", "/v1/issues/{issueId}/review", "issue_review", body_required=True),
     RouteSpec("POST", "/v1/issues/{issueId}/qa", "issue_qa", body_required=True),
+    # 0.4.0 · 卡 7：Issue 级门禁策略覆盖（review_policy / qa_policy + reason；maintainer）
+    RouteSpec(
+        "PATCH",
+        "/v1/issues/{issueId}/gate-policy",
+        "update_issue_gate_policy",
+        body_required=True,
+    ),
     # Issue 负责人（需求 / 缺陷）：assignee_uid 空串 = 撤销指派
     RouteSpec(
         "POST", "/v1/issues/{issueId}/assign", "assign_issue", body_required=True
@@ -3634,20 +3641,35 @@ class ApiApp:
     def _update_project(
         self, request: WriteRequest, credential: flow_subjects.Credential
     ) -> Response:
-        """``PATCH /v1/projects/{projectId}`` —— 改项目运行模式（200 / 400 / 403 / 404）。
+        """``PATCH /v1/projects/{projectId}`` —— 改项目运行模式 + 门禁开关（200 / 400 / 403 / 404）。
 
-        body **只有** ``operating_mode``（``solo`` / ``team``）：白名单之外的字段一律
-        400，不做「顺手也支持 name/description」—— 那会让这条路由变成一个
-        半吊子的通用更新口。权限是 ``project:update``（maintainer，见 #110）。
+        body 白名单三字段 + 可选 ``reason``：
+
+        * ``operating_mode``（``solo`` / ``team``）；
+        * ``review_required`` / ``qa_required``（布尔，默认 false = 关；0.4.0 · 卡 7）；
+        * ``reason``（进 ``project.gate_policy_changed`` payload）。
+
+        至少给一个设置字段；白名单之外的字段一律 400 ``unknown_body_field``。
+        权限是 ``project:update``（maintainer，见 #110）。
         """
         body = dict(request.body or {})
-        extra = sorted(set(body) - {"operating_mode"})
+        allowed = {"operating_mode", "review_required", "qa_required", "reason"}
+        extra = sorted(set(body) - allowed)
         if extra:
             raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        if not any(key in body for key in ("operating_mode", "review_required", "qa_required")):
+            raise errors.invalid_argument("no_project_update_fields")
+        operating_mode = _require_text(body, "operating_mode") if "operating_mode" in body else None
+        for name in ("review_required", "qa_required"):
+            if name in body and not isinstance(body[name], bool):
+                raise errors.invalid_argument("invalid_gate_switch", field=name)
         result = flow_commands.update_project(
             credential,
             project_id=request.path_params.get("projectId", ""),
-            operating_mode=_require_text(body, "operating_mode"),
+            operating_mode=operating_mode,
+            review_required=body["review_required"] if "review_required" in body else None,
+            qa_required=body["qa_required"] if "qa_required" in body else None,
+            reason=_optional_text(body, "reason"),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
@@ -3666,9 +3688,62 @@ class ApiApp:
                 "project_key": str(data.get("project_key") or ""),
                 "role": str(data.get("role") or ""),
                 "operating_mode": str(data.get("operating_mode") or "solo"),
+                # 0.4.0 · 卡 7：项目级 Review / QA 门禁开关（读面同一投影）
+                "review_required": bool(data.get("review_required")),
+                "qa_required": bool(data.get("qa_required")),
                 # 与 GET /v1/projects 同一口径：库里的本地时间文本 ⇒ UTC epoch 毫秒
                 "created_at_ms": db_access.local_ms(str(data.get("created_at") or "")),
             },
+        )
+
+    # ── 写操作 · Issue 级门禁策略覆盖（PATCH /v1/issues/{issueId}/gate-policy）──
+
+    def _update_issue_gate_policy(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/issues/{issueId}/gate-policy`` —— 改 Issue 门禁覆盖（0.4.0 · 卡 7）。
+
+        body 白名单：``review_policy`` / ``qa_policy``（``inherit`` / ``require`` /
+        ``skip``）与必填 ``reason``。仅项目管理员（maintainer / owner）；普通经办人
+        403 ``forbidden_role``。写 ``issue.gate_policy_changed``，并对此刻已不生效的
+        待判门禁补记 ``skipped``。
+        """
+        body = dict(request.body or {})
+        extra = sorted(
+            set(body) - set(flow_commands.ISSUE_GATE_POLICY_FIELDS)
+        )
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        for name in ("review_policy", "qa_policy"):
+            if name in body and not isinstance(body[name], str):
+                raise errors.invalid_argument("invalid_gate_policy", field=name)
+        result = flow_commands.update_issue_gate_policy(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            review_policy=body["review_policy"] if "review_policy" in body else None,
+            qa_policy=body["qa_policy"] if "qa_policy" in body else None,
+            reason=_optional_text(body, "reason"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        if not result.ok:
+            return self._command_result(request, credential, result, ())
+        data = dict(result.data)
+        revision = int(data.get("revision") or 0)
+        return _json(
+            200,
+            {
+                "issue_id": str(data.get("issue_id") or ""),
+                "issue_key": str(data.get("issue_key") or ""),
+                "status": str(data.get("status") or ""),
+                "review_policy": str(data.get("review_policy") or "inherit"),
+                "qa_policy": str(data.get("qa_policy") or "inherit"),
+                "gate_policy": dict(data.get("gate_policy") or {}),
+                "changed": bool(data.get("changed")),
+                "revision": revision,
+            },
+            headers={"ETag": f'"rev={revision}"'},
         )
 
     # ── 写操作 · 项目 Task 设置（PATCH /v1/projects/{projectId}/task-settings）──
@@ -6333,6 +6408,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "refuse_task": ApiApp._refuse_task,
     "update_project": ApiApp._update_project,
     "update_task_settings": ApiApp._update_task_settings,
+    "update_issue_gate_policy": ApiApp._update_issue_gate_policy,
     "set_project_display_name": ApiApp._set_project_display_name,
     "delete_project": ApiApp._delete_project,
     "batch_delete_issues": ApiApp._batch_delete_issues,

@@ -137,6 +137,17 @@ def _normalized_workspace_mode(value: Any) -> str:
     return mode if mode in ("integrated", "none") else "integrated"
 
 
+def _switch_of(row: sqlite3.Row, column: str) -> bool:
+    """读侧兜底：项目级门禁开关（0/1）；缺列 / 脏值 ⇒ ``False``（默认关）。"""
+    keys = row.keys()
+    if column not in keys:
+        return False
+    try:
+        return bool(int(row[column] or 0))
+    except (TypeError, ValueError):
+        return False
+
+
 def _project_row(row: sqlite3.Row) -> dict[str, Any]:
     keys = row.keys()
     return {
@@ -164,6 +175,9 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
         "task_required": task_key_store.task_required_of(row),
         # Task 生命周期开关（053 · 0.4.0 #284）：缺列 / 脏值走 task_lifecycle 读侧兜底（默认 ON）
         "auto_resolve_on_last_task": task_lifecycle_store.auto_resolve_on_last_task_of(row),
+        # 项目级 Review / QA 门禁开关（055 · 0.4.0 卡 7）：默认 OFF，缺列 / 脏值 ⇒ False。
+        "review_required": _switch_of(row, "review_required"),
+        "qa_required": _switch_of(row, "qa_required"),
     }
 
 
@@ -684,12 +698,21 @@ def list_projects(
         if "auto_resolve_on_last_task" in columns
         else "1 AS auto_resolve_on_last_task"
     )
+    # 055：项目级门禁开关（缺列 ⇒ 常量 0，_project_row 读侧兜底 = 默认 OFF）
+    review_expr = (
+        "p.review_required AS review_required"
+        if "review_required" in columns
+        else "0 AS review_required"
+    )
+    qa_expr = (
+        "p.qa_required AS qa_required" if "qa_required" in columns else "0 AS qa_required"
+    )
 
     rows = conn.execute(
         "SELECT p.id AS id, p.name AS name, p.created_at AS created_at,"
         f" {mode_expr}, {key_expr}, {workspace_expr}, {display_expr},"
         f" {tk_mode_expr}, {tk_prefix_expr}, {tk_padding_expr}, {tk_required_expr},"
-        f" {auto_resolve_expr},"
+        f" {auto_resolve_expr}, {review_expr}, {qa_expr},"
         " pm.role AS role, pm.granted_at_ms AS granted_at_ms, pm.id AS member_id"
         " FROM project_members pm JOIN projects p ON p.id = pm.project_id"
         " WHERE pm.uid = ? AND pm.revoked_at_ms IS NULL"
