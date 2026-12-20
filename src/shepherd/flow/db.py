@@ -399,6 +399,8 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "agent_run_messages",
     # 052 · 项目级 Task 序列（0.4.0 · #246/#283：task_key 的取号账本）
     "project_task_seq",
+    # 054 · Issue 级门禁结论（0.4.0 · Review / QA；只追加，快照变化让旧结论失效）
+    "issue_gate_results",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -540,6 +542,15 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #   🔴 不带 CHECK（理由同 operating_mode）；合法值由 flow/task_lifecycle.py 写侧
     #   校验、读侧 auto_resolve_on_last_task_of 兜底（缺列 / 脏值 ⇒ 默认 ON）。
     ("projects", "auto_resolve_on_last_task", "INTEGER NOT NULL DEFAULT 1"),
+    # 054（0.4.0 · Issue 级 Review / QA 门禁）：Reviewer / QA 两个**显式槽位** +
+    #   Issue 级门禁策略覆盖（inherit / require / skip；默认 inherit = 跟随项目开关）。
+    #   🔴 不引入通用 issue_roles 表（设计 §2.2）；两槽位不进 ROLE_ORDER、不授予权限。
+    #   🔴 不带 CHECK（理由同 operating_mode）：合法值由 flow/issue_gates.py 写侧校验、
+    #      读侧 *_of 兜底（缺列 / 脏值 ⇒ inherit / 空串）。
+    ("issues", "reviewer_uid", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "qa_uid", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "review_policy", "TEXT NOT NULL DEFAULT 'inherit'"),
+    ("issues", "qa_policy", "TEXT NOT NULL DEFAULT 'inherit'"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -2978,6 +2989,38 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         BEFORE DELETE ON flow_gate_results
         BEGIN
           SELECT RAISE(ABORT, 'flow_gate_results is append-only');
+        END;
+        -- ═════ 054 · 0.4.0 · Issue 级 Review / QA 门禁结论（**只追加**）═════
+        -- 依据：docs/design/work-item-status-and-roles.md §8.7
+        --       migrations/054_issue_review_qa_gates.sql（可审阅契约，**改一处要改两处**）
+        --
+        -- 与 flow_gate_results 的分工：那张是 Flow 层（联调验收，按 binding_id +
+        -- gate_key）；这张是**生命周期层**（Issue 级 review / qa），两者不合并。
+        -- 一行 = 一次判定；结论绑定 snapshot_ref（交付轮次），快照前进即旧 pass
+        -- 失效（不删行）。库层两只触发器拒 UPDATE / DELETE。
+        CREATE TABLE IF NOT EXISTS issue_gate_results (
+          gate_result_id    TEXT PRIMARY KEY,
+          issue_id          TEXT NOT NULL,
+          gate_key          TEXT NOT NULL CHECK (gate_key IN ('review','qa')),
+          decision          TEXT NOT NULL CHECK (decision IN ('pass','rework','skipped')),
+          decided_by        TEXT NOT NULL DEFAULT '',
+          reason            TEXT NOT NULL DEFAULT '',
+          evidence_json     TEXT NOT NULL DEFAULT '{}',
+          snapshot_ref      TEXT NOT NULL DEFAULT '',
+          created_at_ms     INTEGER NOT NULL,
+          FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_igr_lookup
+          ON issue_gate_results(issue_id, gate_key, created_at_ms);
+        CREATE TRIGGER IF NOT EXISTS trg_igr_append_only_update
+        BEFORE UPDATE ON issue_gate_results
+        BEGIN
+          SELECT RAISE(ABORT, 'issue_gate_results is append-only');
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_igr_append_only_delete
+        BEFORE DELETE ON issue_gate_results
+        BEGIN
+          SELECT RAISE(ABORT, 'issue_gate_results is append-only');
         END;
         """
     )

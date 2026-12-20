@@ -1902,7 +1902,7 @@ paths:
         - name: actionKey
           in: path
           required: true
-          schema: {type: string, enum: [start, resolve, confirm, reopen]}
+          schema: {type: string, enum: [start, resolve, confirm, reopen, review, qa]}
         - $ref: "#/components/parameters/IdempotencyKey"
         - $ref: "#/components/parameters/IfMatch"
       requestBody:
@@ -1950,6 +1950,172 @@ paths:
             状态不允许该迁移 / 终态 / Task 未全完成 / Gate 未通过 / 版本冲突
             （invalid_transition / already_terminal / tasks_not_resolved /
             integration_gate_required / integration_gate_failed / version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/issues/{issueId}/review:
+    post:
+      tags: [lifecycle]
+      summary: Issue 级 Review 门禁判定（0.4.0 · 054）
+      description: |
+        Issue 级**顺序门禁**的第一步（生命周期层，不是 Flow 角色）。
+
+        - 判定人 = `issues.reviewer_uid`（显式槽位，不进 `ROLE_ORDER`、不授予权限）；
+          越权 ⇒ 403 `not_reviewer`，自评（与经办人同责任主体）⇒ 403 `self_review`。
+        - 前置状态：`resolved`（Review 生效时不能跳过它直接判 QA ⇒ 409
+          `review_not_passed`）；门禁未生效 ⇒ 409 `invalid_transition`。
+        - `pass` ⇒ `reviewed`；`rework` 必须带 `reason`（`reason_required`）⇒ 落点
+          `in_progress`，`reopen_count + 1` ⇒ 交付快照前进 ⇒ 旧快照上的 `pass` 全部失效
+          （`issue_gate_results` 只追加，不删行）。
+        - 结论落 `issue_gate_results`，事件 `issue.review_passed` / `issue.review_rework`
+          + `issue.reviewed`（状态进入）。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                decision: {type: string, enum: [pass, rework], default: pass}
+                reason: {type: string, description: rework 必填（reason_required）}
+                evidence:
+                  oneOf:
+                    - type: object
+                      additionalProperties: true
+                    - type: string
+                  description: 证据引用 / 摘要（不传全文；超限 400）
+      responses:
+        "200":
+          description: 判定已落库（或幂等重放）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueGateDecision"}
+        "400":
+          description: 参数非法 / rework 缺原因（invalid_argument / reason_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 不是当前判定人 / 自评（not_reviewer / self_review / owner_unknown）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 不存在（story_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: >-
+            状态不允许判定 / 门禁未生效 / 版本冲突
+            （invalid_transition / review_not_passed / version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/issues/{issueId}/qa:
+    post:
+      tags: [lifecycle]
+      summary: Issue 级 QA 门禁判定（0.4.0 · 054）
+      description: |
+        Issue 级**顺序门禁**的第二步。判据与 `/review` 同构，差别三点：
+
+        - 判定人 = `issues.qa_uid`；越权 ⇒ `not_qa`，自评 ⇒ `self_qa`。
+        - 前置状态：`reviewed`；或 `resolved` **且 Review 门禁未生效**（Review 生效时
+          直接判 QA ⇒ 409 `review_not_passed`）。
+        - `pass` ⇒ `accepted`；`rework` 同上（`in_progress` + 快照前进）。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                decision: {type: string, enum: [pass, rework], default: pass}
+                reason: {type: string, description: rework 必填（reason_required）}
+                evidence:
+                  oneOf:
+                    - type: object
+                      additionalProperties: true
+                    - type: string
+      responses:
+        "200":
+          description: 判定已落库（或幂等重放）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueGateDecision"}
+        "400":
+          description: 参数非法 / rework 缺原因（invalid_argument / reason_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 不是当前判定人 / 自评（not_qa / self_qa / owner_unknown）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 不存在（story_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: >-
+            状态不允许判定 / Review 未 pass / 门禁未生效 / 版本冲突
+            （invalid_transition / review_not_passed / version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/issues/{issueId}/gates/{gateKey}/decisions:
+    get:
+      tags: [lifecycle]
+      summary: Issue 级门禁结论历史（只追加、倒序）
+      description: |
+        `gateKey ∈ review | qa`（其它 ⇒ 400 `invalid_argument`）。结论只追加、不删行；
+        每条绑定 `snapshot_ref`（= 交付轮次 `cycle:<reopen_count>`）—— 返工 / 重开让
+        快照前进，旧快照上的 `pass` 不再参与判定（但仍在历史里可读）。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: gateKey
+          in: path
+          required: true
+          schema: {type: string, enum: [review, qa]}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+      responses:
+        "200":
+          description: 结论历史（最新在前）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueGateDecisionList"}
+        "400":
+          description: gateKey / limit 非法（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 不存在或不可见（story_not_found）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -5167,6 +5333,14 @@ components:
             - already_terminal
             - invalid_transition
             - human_authorization_required
+            # 0.4.0 · 054 · Issue 级 Review / QA 门禁
+            - reviewer_uid_required
+            - qa_uid_required
+            - not_reviewer
+            - not_qa
+            - review_not_passed
+            - self_review
+            - self_qa
             # #28 P1b · 归属运行时 gate（只对 kind=agent 生效；一律 403）
             - agent_not_bound
             - binding_revoked
@@ -5800,6 +5974,38 @@ components:
         verifier_uid:
           type: string
           description: 完成确认人；空 = 未指定（个人模式投影为人类 Issue owner）
+        # 0.4.0 · 054 · Issue 级门禁槽位与投影
+        reviewer_uid:
+          type: string
+          description: >-
+            Issue 级 Review 门禁判定人槽位（显式槽位，不进 `ROLE_ORDER`、不授予权限）；
+            空串 = 未指定。
+        qa_uid:
+          type: string
+          description: Issue 级 QA 门禁判定人槽位；空串 = 未指定。
+        review_policy:
+          type: string
+          enum: [inherit, require, skip]
+          description: Issue 级 Review 门禁策略（`inherit` = 跟随项目开关）。
+        qa_policy:
+          type: string
+          enum: [inherit, require, skip]
+          description: Issue 级 QA 门禁策略（`inherit` = 跟随项目开关）。
+        gate_policy:
+          type: object
+          description: 每道门禁的**生效**策略与来源（`review` / `qa`）。
+        issue_gates:
+          type: object
+          description: 每道门禁在当前交付快照上的最新有效结论 + 历史摘要。
+        gate_snapshot_ref:
+          type: string
+          description: 当前交付快照（`cycle:<reopen_count>`）；返工 / 重开前进 ⇒ 旧 pass 失效。
+        current_responsible:
+          type: object
+          description: >-
+            当前负责人只读投影（`{"kind": "none"}` / `{"kind": "user", "uid", "role"}` /
+            `{"kind": "role", "role"}`）。`resolved` = 下一道生效门禁的判定人；
+            `reviewed` = QA；`accepted` = 完成确认人。写成 `{role}` 形式见 IssueResponsible。
         archived_at: {type: string, description: "归档时间（本地时间字符串）；空 = 未归档"}
         archived_at_ms: {type: integer, description: 归档时间的毫秒投影；0 = 未归档}
         archive_reason: {type: string, description: 归档原因；空 = 未登记}
@@ -5949,6 +6155,20 @@ components:
                         `<阶段>.<任务>` = 跨阶段引用。未满足 ⇒ 读面 `blocked`、claim 409。
                       items: {type: string}
         source_ref: {type: string, description: 外部系统引用（可选）}
+        # 0.4.0 · #261 · Issue 级责任槽位（完成确认人 / 门禁判定人）
+        verifier_uid:
+          type: string
+          description: >-
+            完成确认人（可选的创建时落槽位）。非空时调用方须为项目管理员
+            （`maintainer` / `owner`），目标须为本项目成员。
+        reviewer_uid:
+          type: string
+          description: >-
+            Issue 级 Review 门禁判定人（0.4.0）。权限与 `verifier_uid` 同档
+            （项目管理员），目标须为本项目成员。
+        qa_uid:
+          type: string
+          description: Issue 级 QA 门禁判定人（0.4.0）。权限与 `verifier_uid` 同档。
 
     IssueUpdateInput:
       type: object
@@ -5973,6 +6193,16 @@ components:
         reason:
           type: string
           description: 变更原因（写进 issue.updated / issue.type_changed 事件）
+        # 0.4.0 · #261 · Issue 级责任槽位：缺省 = 不改；空串 = 清空
+        verifier_uid:
+          type: string
+          description: 完成确认人；缺省 = 不改，空串 = 清空（须项目管理员）
+        reviewer_uid:
+          type: string
+          description: Issue 级 Review 门禁判定人；缺省 = 不改，空串 = 清空（须项目管理员）
+        qa_uid:
+          type: string
+          description: Issue 级 QA 门禁判定人；缺省 = 不改，空串 = 清空（须项目管理员）
 
     IssueUpdateResult:
       type: object
@@ -5985,6 +6215,10 @@ components:
         title: {type: string}
         content: {type: string}
         type: {type: string, enum: [story, bug]}
+        # 0.4.0 · #261：责任槽位回显（未改动的字段返回当前值）
+        verifier_uid: {type: string, description: 完成确认人（编辑后回显）}
+        reviewer_uid: {type: string, description: Issue 级 Review 门禁判定人（编辑后回显）}
+        qa_uid: {type: string, description: Issue 级 QA 门禁判定人（编辑后回显）}
         revision: {type: integer}
         changed: {type: boolean}
 
@@ -6414,6 +6648,50 @@ components:
         gate_mode: {type: string, enum: [none, required]}
         note: {type: string}
         revision: {type: integer}
+
+    IssueGateDecision:
+      type: object
+      description: >-
+        Issue 级门禁判定（`review` / `qa`）的回执。`status` 是落点状态：
+        `pass` ⇒ `reviewed` / `accepted`；`rework` ⇒ `in_progress`（并 `reopen_count + 1`）。
+      properties:
+        issue_id: {type: string}
+        story_id: {type: string}
+        status: {type: string}
+        previous_status: {type: string}
+        changed: {type: boolean}
+        gate_key: {type: string, enum: [review, qa]}
+        decision: {type: string, enum: [pass, rework]}
+        decided_by: {type: string, description: 生效的判定人 uid（reviewer_uid / qa_uid）}
+        snapshot_ref: {type: string, description: 结论绑定的交付快照（cycle:<reopen_count>）}
+        gate_result_id: {type: string}
+        reason: {type: string}
+        reopen_count: {type: integer}
+        revision: {type: integer}
+
+    IssueGateDecisionList:
+      type: object
+      description: Issue 级门禁结论历史（只追加、倒序：最新在前）。
+      properties:
+        issue_id: {type: string}
+        gate_key: {type: string, enum: [review, qa]}
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              gate_result_id: {type: string}
+              gate_key: {type: string, enum: [review, qa]}
+              decision: {type: string, enum: [pass, rework, skipped]}
+              decided_by: {type: string}
+              reason: {type: string}
+              evidence:
+                oneOf:
+                  - type: object
+                    additionalProperties: true
+                  - type: string
+              snapshot_ref: {type: string}
+              created_at_ms: {type: integer}
 
     IssueAssignment:
       type: object

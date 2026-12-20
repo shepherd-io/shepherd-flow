@@ -169,6 +169,8 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/stories/{storyId}/flow", "story_flow"),
     RouteSpec("GET", "/v1/issues/{issueId}/events", "story_events"),
     RouteSpec("GET", "/v1/stories/{storyId}/events", "story_events"),
+    #: 054（0.4.0）· Issue 级门禁结论历史（只追加、倒序）；gateKey ∈ review | qa。
+    RouteSpec("GET", "/v1/issues/{issueId}/gates/{gateKey}/decisions", "issue_gate_decisions"),
     #: 幂等结果查询（批次 E）：只读幂等表，**不重放副作用**。
     RouteSpec("GET", "/v1/operations/{key}", "idempotency_result"),
     # #28 P2a · 归属只读：绑定（agent 本人或当前 owner 可读）与请求（发起 agent 或
@@ -299,6 +301,10 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "transition_issue",
         body_required=True,
     ),
+    # 054（0.4.0）· Issue 级 Review / QA 门禁判定（设计 §3.2.1 / §六）。
+    # pass ⇒ reviewed / accepted；rework ⇒ in_progress（reopen_count + 1，旧 pass 失效）。
+    RouteSpec("POST", "/v1/issues/{issueId}/review", "issue_review", body_required=True),
+    RouteSpec("POST", "/v1/issues/{issueId}/qa", "issue_qa", body_required=True),
     # Issue 负责人（需求 / 缺陷）：assignee_uid 空串 = 撤销指派
     RouteSpec(
         "POST", "/v1/issues/{issueId}/assign", "assign_issue", body_required=True
@@ -780,6 +786,17 @@ class ApiApp:
                     who,
                     query,
                     ident=params.get("storyId") or params.get("issueId", ""),
+                    path=path,
+                    request_id=request_id,
+                )
+            if spec.handler == "issue_gate_decisions":
+                who = self._authenticate(conn, headers)
+                return self._issue_gate_decisions(
+                    conn,
+                    who,
+                    query,
+                    ident=params.get("issueId", ""),
+                    gate_key=params.get("gateKey", ""),
                     path=path,
                     request_id=request_id,
                 )
@@ -2616,6 +2633,34 @@ class ApiApp:
         payload = reads.story_events(conn, ident, after=_single(query, "after") or 0, limit=limit)
         return _json(200, payload)
 
+    def _issue_gate_decisions(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        query: dict[str, list[str]],
+        *,
+        ident: str,
+        gate_key: str,
+        path: str,
+        request_id: str,
+    ) -> Response:
+        """``GET /v1/issues/{issueId}/gates/{gateKey}/decisions`` —— 门禁结论历史。
+
+        只追加、倒序；``gateKey ∈ review | qa``（其它 ⇒ 400 invalid_argument）。
+        与 Issue 不可见同口径：不可见 ⇒ 404 ``story_not_found``。
+        """
+        _reject_unknown(query, ("limit",))
+        resolved = reads.resolve_issue_id(conn, ident)
+        self._deny_if_story_hidden(conn, resolved, who, path, request_id)
+        key = str(gate_key or "").strip().lower()
+        if key not in ("review", "qa"):
+            raise errors.invalid_argument(
+                "gateKey 只能是 review / qa", gate_key=gate_key, allowed=["review", "qa"]
+            )
+        limit = pagination.clamp_limit(_single(query, "limit") or pagination.LIMIT_DEFAULT)
+        items = reads.issue_gate_decisions(conn, resolved, key, limit=limit)
+        return _json(200, {"issue_id": resolved, "gate_key": key, "items": items})
+
     # ── 写操作 · Issue 创建 ─────────────────────────────────────────────
 
     def _create_issue(
@@ -2637,6 +2682,9 @@ class ApiApp:
             flow=_optional_text(body, "flow") or "",
             parent_issue_id=_optional_text(body, "parent_issue_id"),
             phases=body.get("phases"),
+            verifier_uid=_optional_text(body, "verifier_uid") or "",
+            reviewer_uid=_optional_text(body, "reviewer_uid") or "",
+            qa_uid=_optional_text(body, "qa_uid") or "",
             source_type="api",
             source_ref=_optional_text(body, "source_ref") or "",
             request_id=request.request_id,
@@ -2661,6 +2709,10 @@ class ApiApp:
                 "flow_status",
                 "completion_policy",
                 "primary_flow",
+                # 0.4.0 · #261：完成确认人 / 门禁判定人槽位
+                "verifier_uid",
+                "reviewer_uid",
+                "qa_uid",
                 "phases",
                 "tasks",
             ),
@@ -2691,10 +2743,10 @@ class ApiApp:
         stale ``If-Match`` ⇒ 409 ``version_conflict``。
         """
         body = dict(request.body or {})
-        extra = sorted(set(body) - {"title", "content", "type", "reason"})
+        extra = sorted(set(body) - {"title", "content", "type", "reason", "verifier_uid", "reviewer_uid", "qa_uid"})
         if extra:
             raise errors.invalid_argument("unknown_body_field", field=extra[0])
-        for name in ("title", "content", "type", "reason"):
+        for name in ("title", "content", "type", "reason", "verifier_uid", "reviewer_uid", "qa_uid"):
             if name in body and body[name] is None:
                 raise errors.invalid_argument("null_not_allowed", field=name)
         if not request.idempotency_key:
@@ -2712,6 +2764,9 @@ class ApiApp:
             title=_optional_text(body, "title") if "title" in body else None,
             content=_optional_text(body, "content") if "content" in body else None,
             type=_optional_text(body, "type") if "type" in body else None,
+            verifier_uid=_optional_text(body, "verifier_uid") if "verifier_uid" in body else None,
+            reviewer_uid=_optional_text(body, "reviewer_uid") if "reviewer_uid" in body else None,
+            qa_uid=_optional_text(body, "qa_uid") if "qa_uid" in body else None,
             reason=_optional_text(body, "reason"),
             expected_revision=request.expected_revision,
             request_id=request.request_id,
@@ -2985,12 +3040,56 @@ class ApiApp:
             reason=_optional_text(body, "reason"),
             evidence=_optional_evidence(body, "evidence"),
             verifier_uid=_optional_text(body, "verifier_uid"),
+            decision=_optional_text(body, "decision"),
             expected_revision=request.expected_revision,
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
         )
         return self._command_result(request, credential, result, _TRANSITION_FIELDS)
+
+    # ── 写操作 · Issue 级 Review / QA 门禁判定（054 · 0.4.0）──────────────
+    def _issue_review(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/issues/{issueId}/review`` —— Review 门禁判定（200）。"""
+        result = self._issue_gate_result(request, credential, gate_key="review")
+        return self._command_result(request, credential, result, _ISSUE_GATE_FIELDS)
+
+    def _issue_qa(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/issues/{issueId}/qa`` —— QA 门禁判定（200）。"""
+        result = self._issue_gate_result(request, credential, gate_key="qa")
+        return self._command_result(request, credential, result, _ISSUE_GATE_FIELDS)
+
+    def _issue_gate_result(
+        self,
+        request: WriteRequest,
+        credential: flow_subjects.Credential,
+        *,
+        gate_key: str,
+    ) -> flow_commands.CommandResult:
+        """Issue 级门禁判定：``decision`` ∈ ``pass`` / ``rework``（body 必填）。
+
+        ``pass`` ⇒ ``reviewed``（review）/ ``accepted``（qa）；``rework`` 必须带
+        ``reason`` ⇒ 落点 ``in_progress``。判定人 = ``issues.reviewer_uid`` /
+        ``issues.qa_uid``，越权 ``not_reviewer`` / ``not_qa``，自评
+        ``self_review`` / ``self_qa``（均由生命周期服务判）。
+        """
+        body = dict(request.body or {})
+        return flow_commands.gate_decision(
+            credential,
+            story_id=request.path_params.get("issueId", ""),
+            gate_key=gate_key,
+            decision=_optional_text(body, "decision") or "pass",
+            reason=_optional_text(body, "reason"),
+            evidence=_optional_evidence(body, "evidence"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
 
     # ── 写操作 · Issue 负责人（需求 / 缺陷指派）──────────────────────────────
     def _assign_issue(
@@ -4913,6 +5012,10 @@ _ISSUE_UPDATE_FIELDS: tuple[str, ...] = (
     "title",
     "content",
     "type",
+    # 0.4.0 · #261：Issue 级责任槽位（完成确认人 / Review 判定人 / QA 判定人）
+    "verifier_uid",
+    "reviewer_uid",
+    "qa_uid",
     "revision",
     "changed",
 )
@@ -5367,6 +5470,24 @@ _GATE_FIELDS: tuple[str, ...] = (
 #: 联调 Gate 的判定枚举（命令层还有一道同样的校验）。
 GATE_DECISIONS: tuple[str, ...] = ("pass", "rework")
 
+#: 054（0.4.0）· Issue 级门禁判定的回执（**不是** Flow 层 ``_GATE_FIELDS``：
+#: 这里是整个 Issue 交付的判定，带状态迁移与快照）。
+_ISSUE_GATE_FIELDS: tuple[str, ...] = (
+    "issue_id",
+    "story_id",
+    "status",
+    "previous_status",
+    "changed",
+    "gate_key",
+    "decision",
+    "decided_by",
+    "snapshot_ref",
+    "gate_result_id",
+    "reason",
+    "reopen_count",
+    "revision",
+)
+
 #: ``POST /v1/tasks/{taskId}/reassign`` 的 200 schema（批次 E）：三样事实，
 #: 一个不多一个不少 —— ``assignee`` / ``revision`` 是命令层给接口层自用的，
 #: 契约这一小节没声明，就不许外泄。``previous_workspace_id`` 是接管事实：
@@ -5802,6 +5923,14 @@ _LIFECYCLE_CODES: frozenset[str] = frozenset(
         flow_gate_results.CODE_TASKS_NOT_RESOLVED,
         flow_gate_results.CODE_TASKS_REFUSED,
         flow_gate_results.CODE_TASKS_ALL_CANCELLED,
+        # 0.4.0 · 054 · Issue 级 Review / QA 门禁
+        flow_lifecycle.CODE_REVIEWER_UID_REQUIRED,
+        flow_lifecycle.CODE_QA_UID_REQUIRED,
+        flow_lifecycle.CODE_NOT_REVIEWER,
+        flow_lifecycle.CODE_NOT_QA,
+        flow_lifecycle.CODE_REVIEW_NOT_PASSED,
+        flow_lifecycle.CODE_SELF_REVIEW,
+        flow_lifecycle.CODE_SELF_QA,
     }
 )
 #: 0.3.0 · S1a · agent run 生命周期拒绝码（404 不存在/不可见；409 stale_attempt；
@@ -6192,6 +6321,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "bind_flow": ApiApp._bind_flow,
     "supersede_binding": ApiApp._supersede_binding,
     "transition_issue": ApiApp._transition_issue,
+    # 054（0.4.0）· Issue 级 Review / QA 门禁判定
+    "issue_review": ApiApp._issue_review,
+    "issue_qa": ApiApp._issue_qa,
     "assign_issue": ApiApp._assign_issue,
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,

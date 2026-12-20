@@ -368,6 +368,12 @@ def test_available_actions_follow_status(world: World):
     _set_issue(world, status="in_progress")
     assert actions() == ["resolve"]
     _set_issue(world, status="resolved")
+    # 054（0.4.0）：词表是**状态级**清单 —— resolved 上同时挂 review / qa（门禁开关决定
+    # 写路径能不能判，读面不预判，设计 §六）。
+    assert actions() == ["review", "qa", "confirm", "reopen"]
+    _set_issue(world, status="reviewed")
+    assert actions() == ["qa", "confirm", "reopen"]
+    _set_issue(world, status="accepted")
     assert actions() == ["confirm", "reopen"]
     _set_issue(world, status="done")
     assert actions() == []

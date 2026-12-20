@@ -47,6 +47,7 @@ from . import authz
 from . import events
 from . import gate as _gate
 from . import gate_results
+from . import issue_gates
 from . import lifecycle_policy
 from . import subjects
 
@@ -55,6 +56,10 @@ from . import subjects
 STATUS_OPEN = "open"
 STATUS_IN_PROGRESS = "in_progress"
 STATUS_RESOLVED = "resolved"
+#: 0.4.0（054）· Issue 级 Review 门禁通过，等待 QA 门禁。
+STATUS_REVIEWED = "reviewed"
+#: 0.4.0（054）· Issue 级 QA 门禁通过（Review 已通过或按策略跳过），等待完成确认。
+STATUS_ACCEPTED = "accepted"
 STATUS_DONE = "done"
 #: .. deprecated:: 0.1.4
 #:     ``closed`` 是**不可达状态**（没有 refuse/close 写入口，状态语义字典也不列它），
@@ -95,6 +100,18 @@ MAX_EVIDENCE_CHARS = 8192
 ACTION_DONE = "issue.done"
 ACTION_REOPENED = "issue.reopened"
 ACTION_STARTED = "issue.started"
+#: 0.4.0（054）· 状态进入事件：`resolved -> reviewed` / `-> accepted`。
+ACTION_REVIEWED = "issue.reviewed"
+ACTION_ACCEPTED = "issue.accepted"
+
+# ── 054（0.4.0）· Issue 级门禁拒绝码（转发 issue_gates 的字面量，一处定义）────
+CODE_REVIEWER_UID_REQUIRED = issue_gates.CODE_REVIEWER_UID_REQUIRED
+CODE_QA_UID_REQUIRED = issue_gates.CODE_QA_UID_REQUIRED
+CODE_NOT_REVIEWER = issue_gates.CODE_NOT_REVIEWER
+CODE_NOT_QA = issue_gates.CODE_NOT_QA
+CODE_REVIEW_NOT_PASSED = issue_gates.CODE_REVIEW_NOT_PASSED
+CODE_SELF_REVIEW = issue_gates.CODE_SELF_REVIEW
+CODE_SELF_QA = issue_gates.CODE_SELF_QA
 #: 归档事件沿用既有名字（commands.archive 一直写 story.archived），
 #: 两个入口不能对同一件事各记一个名字。
 ACTION_ARCHIVED = "story.archived"
@@ -123,6 +140,11 @@ _ROW_COLUMNS: tuple[tuple[str, str], ...] = (
     ("project_id", "'' AS project_id"),
     ("completion_policy", "'' AS completion_policy"),
     ("verifier_uid", "'' AS verifier_uid"),
+    # 054（0.4.0）：Issue 级 Review / QA 门禁槽位与策略覆盖（老库缺列 ⇒ 空串 / inherit）
+    ("reviewer_uid", "'' AS reviewer_uid"),
+    ("qa_uid", "'' AS qa_uid"),
+    ("review_policy", "'inherit' AS review_policy"),
+    ("qa_policy", "'inherit' AS qa_policy"),
     ("verified_at_ms", "0 AS verified_at_ms"),
     ("resolved_at_ms", "0 AS resolved_at_ms"),
     ("reopen_count", "0 AS reopen_count"),
@@ -387,6 +409,41 @@ def _same_confirmation(row: sqlite3.Row, actor_uid: str, evidence: str) -> bool:
     )
 
 
+#: 完成确认可以打回（``-> in_progress``）的三个**完成前**状态（0.4.0 · 054）。
+#: 门禁全部未生效时只有 ``resolved`` 可达；门禁生效后 ``reviewed`` / ``accepted``
+#: 也可能被打回（Review / QA 判 rework 走 :func:`gate_decision`，完成确认打回走这里）。
+_PRE_TERMINAL_STATUSES: tuple[str, ...] = (
+    STATUS_RESOLVED,
+    STATUS_REVIEWED,
+    STATUS_ACCEPTED,
+)
+#: 公开别名（0.4.0 · 054）：同 `_PRE_TERMINAL_STATUSES`，跨模块（commands.append_task）引用。
+PRE_TERMINAL_STATUSES: tuple[str, ...] = _PRE_TERMINAL_STATUSES
+
+
+def _confirm_ready_statuses(conn: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, ...]:
+    """当前有效门禁策略下，**可以**做完成确认的前置状态（按顺序，先到先得）。
+
+    - Review 生效 + QA 生效 ⇒ 只有 ``accepted``（``reviewed`` 还差 QA，``resolved``
+      还差两道）。
+    - 只有 Review 生效 ⇒ 只有 ``reviewed``（QA 未生效时完成确认从 ``reviewed`` 进 done）。
+    - Review 未生效（关闭 / 跳过）+ QA 生效 ⇒ 只有 ``accepted``（QA 从 ``resolved``
+      直接判 pass；跳过不进 ``reviewed``）。
+    - 两道都不生效 ⇒ ``resolved`` 直接确认；已通过的 ``reviewed`` / ``accepted``
+      是历史事实（动态关掉门禁不回溯），一并接受。
+    """
+    plan = issue_gates.gate_plan(conn, row)
+    review_on = bool(plan[issue_gates.GATE_REVIEW]["required"])
+    qa_on = bool(plan[issue_gates.GATE_QA]["required"])
+    if review_on and qa_on:
+        return (STATUS_ACCEPTED,)
+    if review_on:
+        return (STATUS_REVIEWED,)
+    if qa_on:
+        return (STATUS_ACCEPTED,)
+    return _PRE_TERMINAL_STATUSES
+
+
 # ── 写路径（不提交）──────────────────────────────────────────────────────
 
 def _emit(
@@ -571,11 +628,13 @@ def confirm_done(
             action="done",
         )
     _guard_not_terminal(row, action="done")
-    if status != STATUS_RESOLVED:
+    ready = _confirm_ready_statuses(conn, row)
+    if status not in ready:
         raise LifecycleError(
             CODE_INVALID_TRANSITION,
-            f"只有 resolved 能确认完成（当前 {status or '-'}）：先走 in_progress -> resolved",
+            f"只有 {'/'.join(ready)} 能确认完成（当前 {status or '-'}）：先按顺序过 Issue 级门禁",
             status=status,
+            required_status=list(ready),
         )
 
     policy, verifier = _authorize_confirmation(
@@ -608,7 +667,7 @@ def confirm_done(
         statement="UPDATE issues SET status = 'done'",
         sets=sets,
         params=params,
-        expected_status=STATUS_RESOLVED,
+        expected_status=status,
         expected_revision=current_rev if "revision" in columns else None,
     )
     new_rev = current_rev + 1 if "revision" in columns else current_rev
@@ -624,11 +683,12 @@ def confirm_done(
         before_rev=current_rev,
         after_rev=new_rev,
         payload={
-            "previous_status": STATUS_RESOLVED,
+            "previous_status": status,
             "policy": policy,
             "verifier_uid": verifier,
             "evidence_ref": evidence_ref,
             "verified_at_ms": verified_at,
+            "snapshot_ref": issue_gates.snapshot_ref_of(row),
         },
         now_ms=verified_at,
     )
@@ -636,7 +696,7 @@ def confirm_done(
         "story_id": sid,
         "issue_id": sid,
         "status": STATUS_DONE,
-        "previous_status": STATUS_RESOLVED,
+        "previous_status": status,
         "changed": True,
         "policy": policy,
         "verifier_uid": verifier,
@@ -682,15 +742,16 @@ def reopen_resolved(
     row = _require_row(conn, sid)
     status = _status_of(row)
     _guard_not_terminal(row, action="reopen")
-    if status != STATUS_RESOLVED:
+    if status not in _PRE_TERMINAL_STATUSES:
         raise LifecycleError(
             CODE_INVALID_TRANSITION,
-            f"只有 resolved 能打回（当前 {status or '-'}）",
+            f"只有 {'/'.join(_PRE_TERMINAL_STATUSES)} 能打回（当前 {status or '-'}）",
             status=status,
         )
     current_rev = _check_expected_revision(row, expected_revision, sid=sid)
     evidence_ref = _evidence_ref(evidence)
     when = int(now_ms if now_ms is not None else guard.now_ms())
+    snapshot_before = issue_gates.snapshot_ref_of(row)
 
     policy, verifier = _authorize_confirmation(
         conn,
@@ -704,6 +765,7 @@ def reopen_resolved(
     sets: list[str] = ["status = 'in_progress'", "archived_at = NULL"]
     params: list[Any] = []
     if "reopen_count" in columns:
+        # 返工让交付快照前进（snapshot_ref = 交付轮次）⇒ 旧快照上的门禁 pass 全部失效。
         sets.append("reopen_count = reopen_count + 1")
     _apply_update(
         conn,
@@ -712,7 +774,7 @@ def reopen_resolved(
         statement="UPDATE issues SET status = 'in_progress'",
         sets=sets,
         params=params,
-        expected_status=STATUS_RESOLVED,
+        expected_status=status,
         expected_revision=current_rev if "revision" in columns else None,
     )
     new_rev = current_rev + 1 if "revision" in columns else current_rev
@@ -729,12 +791,15 @@ def reopen_resolved(
         before_rev=current_rev,
         after_rev=new_rev,
         payload={
-            "previous_status": STATUS_RESOLVED,
+            "previous_status": status,
             "new_status": STATUS_IN_PROGRESS,
             "policy": policy,
             "reason": why,
             "evidence_ref": evidence_ref,
             "reopen_count": reopen_count,
+            "snapshot_before": snapshot_before,
+            "snapshot_after": f"cycle:{reopen_count}",
+            "gates_invalidated": True,
         },
         now_ms=when,
     )
@@ -742,14 +807,348 @@ def reopen_resolved(
         "story_id": sid,
         "issue_id": sid,
         "status": STATUS_IN_PROGRESS,
-        "previous_status": STATUS_RESOLVED,
+        "previous_status": status,
         "changed": True,
         "policy": policy,
         "verifier_uid": verifier,
         "reason": why,
         "reopen_count": reopen_count,
+        "snapshot_ref": f"cycle:{reopen_count}",
         "revision": new_rev,
     }
+
+
+# ── ②b Issue 级门禁判定（0.4.0 · 054）────────────────────────────────────
+
+def gate_decision(
+    conn: sqlite3.Connection,
+    story_id: str,
+    *,
+    gate_key: str,
+    decision: str,
+    actor_uid: str,
+    actor_owner_uid: str = "",
+    actor_kind: str = "",
+    reason: str = "",
+    evidence: Any = None,
+    expected_revision: int | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Issue 级 Review / QA 门禁判定（``pass`` / ``rework``）—— 顺序门禁的唯一写入口。
+
+    对象是**整个 Issue 交付**（当前交付快照 ``snapshot_ref = cycle:<reopen_count>``）：
+    结论落 ``issue_gate_results``（只追加）并推进状态：``review pass`` ⇒ ``reviewed``；
+    ``qa pass`` ⇒ ``accepted``；任一 ``rework`` ⇒ 打回 ``in_progress``（``reopen_count
+    + 1`` ⇒ 快照前进 ⇒ 旧快照上的 ``pass`` 全部失效，修复后必须重新按顺序过门）。
+
+    Raises:
+        LifecycleError: ``invalid_transition`` / ``review_not_passed`` /
+            ``reason_required`` / ``version_conflict``，以及门禁权限与独立性码
+            （``reviewer_uid_required`` / ``qa_uid_required`` / ``not_reviewer`` /
+            ``not_qa`` / ``self_review`` / ``self_qa`` / ``owner_unknown``）。
+    """
+    key = str(gate_key or "").strip().lower()
+    if key not in issue_gates.GATE_KEYS:
+        raise LifecycleError(
+            CODE_INVALID_ARGUMENT,
+            f"未知门禁：{gate_key!r}",
+            allowed=list(issue_gates.GATE_KEYS),
+        )
+    verdict = str(decision or "").strip().lower()
+    if verdict not in (issue_gates.DECISION_PASS, issue_gates.DECISION_REWORK):
+        raise LifecycleError(
+            CODE_INVALID_ARGUMENT,
+            f"门禁 decision 只能是 pass / rework，收到 {decision!r}",
+        )
+    sid = str(story_id or "").strip()
+    if not sid:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "story_id 必填")
+    actor = str(actor_uid or "").strip()
+    if not actor:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "actor_uid 必填（门禁判定必须有主体）")
+    why = str(reason or "").strip()
+    label = "Review" if key == issue_gates.GATE_REVIEW else "QA"
+    if verdict == issue_gates.DECISION_REWORK and not why:
+        raise LifecycleError(CODE_REASON_REQUIRED, f"{label} 判 rework 必须给出原因（reason）")
+
+    row = _require_row(conn, sid)
+    status = _status_of(row)
+    _guard_not_terminal(row, action=key)
+    plan = issue_gates.gate_plan(conn, row)
+    info = plan[key]
+    if not info["required"]:
+        raise LifecycleError(
+            CODE_INVALID_TRANSITION,
+            f"{label} 门禁未生效（policy={info['policy']} source={info['source']}）：不能判",
+            gate_key=key,
+            policy=info["policy"],
+            source=info["source"],
+        )
+    allowed = issue_gates.GATE_ENTRY_STATUSES[key]
+    if status not in allowed:
+        raise LifecycleError(
+            CODE_INVALID_TRANSITION,
+            f"{label} 门禁要求状态 {'/'.join(allowed)}（当前 {status or '-'}）",
+            gate_key=key,
+            status=status,
+            allowed=list(allowed),
+        )
+    if key == issue_gates.GATE_QA and status == STATUS_RESOLVED and plan["review"]["required"]:
+        # 顺序门禁：Review 生效时不能跳过它直接判 QA（设计 §3.2 不允许的迁移）。
+        raise LifecycleError(
+            issue_gates.CODE_REVIEW_NOT_PASSED,
+            "Review 门禁尚未 pass：QA 只能对已通过 Review 的交付判定",
+            gate_key=key,
+            review_decision=None,
+        )
+
+    current_rev = _check_expected_revision(row, expected_revision, sid=sid)
+    when = int(now_ms if now_ms is not None else guard.now_ms())
+    snapshot = plan["snapshot_ref"]
+
+    try:
+        decider = issue_gates.authorize_decider(
+            conn,
+            row,
+            key,
+            actor_uid=actor,
+            actor_owner_uid=actor_owner_uid,
+        )
+    except issue_gates.IssueGateError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+
+    try:
+        evidence_ref = issue_gates.serialize_evidence(evidence)
+        result_id = issue_gates.append_result(
+            conn,
+            sid,
+            key,
+            decision=verdict,
+            decided_by=decider,
+            reason=why,
+            evidence=evidence,
+            snapshot_ref=snapshot,
+            now_ms=when,
+        )
+    except issue_gates.IssueGateError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+
+    columns = guard.table_columns(conn, "issues")
+    gate_event = (
+        issue_gates.ACTION_REVIEW_PASSED if key == issue_gates.GATE_REVIEW else issue_gates.ACTION_QA_PASSED
+    ) if verdict == issue_gates.DECISION_PASS else (
+        issue_gates.ACTION_REVIEW_REWORK if key == issue_gates.GATE_REVIEW else issue_gates.ACTION_QA_REWORK
+    )
+
+    if verdict == issue_gates.DECISION_PASS:
+        target = (
+            STATUS_REVIEWED if key == issue_gates.GATE_REVIEW else STATUS_ACCEPTED
+        )
+        _apply_update(
+            conn,
+            sid,
+            # 两个新状态各一条字面量写入口（``test_flow_reopen_guard`` 扫得到）。
+            statement=(
+                "UPDATE issues SET status = 'reviewed'"
+                if target == STATUS_REVIEWED
+                else "UPDATE issues SET status = 'accepted'"
+            ),
+            sets=[],
+            params=[],
+            expected_status=status,
+            expected_revision=current_rev if "revision" in columns else None,
+        )
+        new_rev = current_rev + 1 if "revision" in columns else current_rev
+        payload = {
+            "gate_key": key,
+            "decision": verdict,
+            "decided_by": decider,
+            "snapshot_ref": snapshot,
+            "reason": why,
+            "evidence_ref": evidence_ref,
+            "gate_result_id": result_id,
+            "previous_status": status,
+            "to_status": target,
+        }
+        _emit(
+            conn,
+            action=gate_event,
+            sid=sid,
+            actor_uid=actor,
+            actor_kind=actor_kind,
+            owner_uid=str(actor_owner_uid or "").strip(),
+            project_id=_text(row, "project_id"),
+            before_rev=current_rev,
+            after_rev=new_rev,
+            payload=payload,
+            now_ms=when,
+        )
+        _emit(
+            conn,
+            action=ACTION_REVIEWED if target == STATUS_REVIEWED else ACTION_ACCEPTED,
+            sid=sid,
+            actor_uid=actor,
+            actor_kind=actor_kind,
+            owner_uid=str(actor_owner_uid or "").strip(),
+            project_id=_text(row, "project_id"),
+            before_rev=current_rev,
+            after_rev=new_rev,
+            payload=dict(payload),
+            now_ms=when,
+        )
+        return {
+            "story_id": sid,
+            "issue_id": sid,
+            "status": target,
+            "previous_status": status,
+            "changed": True,
+            "gate_key": key,
+            "decision": verdict,
+            "decided_by": decider,
+            "snapshot_ref": snapshot,
+            "gate_result_id": result_id,
+            "revision": new_rev,
+        }
+
+    # ── rework：打回执行态；旧快照上的 pass 全部失效（快照随 reopen_count 前进）──
+    sets: list[str] = ["archived_at = NULL"]
+    if "reopen_count" in columns:
+        sets.append("reopen_count = reopen_count + 1")
+    _apply_update(
+        conn,
+        sid,
+        statement="UPDATE issues SET status = 'in_progress'",
+        sets=sets,
+        params=[],
+        expected_status=status,
+        expected_revision=current_rev if "revision" in columns else None,
+    )
+    new_rev = current_rev + 1 if "revision" in columns else current_rev
+    reopen_count = _int(row, "reopen_count") + (1 if "reopen_count" in columns else 0)
+    payload = {
+        "gate_key": key,
+        "decision": verdict,
+        "decided_by": decider,
+        "snapshot_ref": snapshot,
+        "reason": why,
+        "evidence_ref": evidence_ref,
+        "gate_result_id": result_id,
+        "previous_status": status,
+        "to_status": STATUS_IN_PROGRESS,
+        "reopen_count": reopen_count,
+        "snapshot_before": snapshot,
+        "snapshot_after": f"cycle:{reopen_count}",
+        "gates_invalidated": True,
+    }
+    _emit(
+        conn,
+        action=gate_event,
+        sid=sid,
+        actor_uid=actor,
+        actor_kind=actor_kind,
+        owner_uid=str(actor_owner_uid or "").strip(),
+        project_id=_text(row, "project_id"),
+        before_rev=current_rev,
+        after_rev=new_rev,
+        payload=payload,
+        now_ms=when,
+    )
+    _emit(
+        conn,
+        action=ACTION_REOPENED,
+        sid=sid,
+        actor_uid=actor,
+        actor_kind=actor_kind,
+        owner_uid=str(actor_owner_uid or "").strip(),
+        project_id=_text(row, "project_id"),
+        before_rev=current_rev,
+        after_rev=new_rev,
+        payload={
+            "previous_status": status,
+            "new_status": STATUS_IN_PROGRESS,
+            "reason": f"{key}_rework",
+            "detail_reason": why,
+            "reopen_count": reopen_count,
+            "snapshot_before": snapshot,
+            "snapshot_after": f"cycle:{reopen_count}",
+            "gates_invalidated": True,
+            "gate_key": key,
+            "gate_result_id": result_id,
+        },
+        now_ms=when,
+    )
+    return {
+        "story_id": sid,
+        "issue_id": sid,
+        "status": STATUS_IN_PROGRESS,
+        "previous_status": status,
+        "changed": True,
+        "gate_key": key,
+        "decision": verdict,
+        "decided_by": decider,
+        "snapshot_ref": snapshot,
+        "gate_result_id": result_id,
+        "reason": why,
+        "reopen_count": reopen_count,
+        "revision": new_rev,
+    }
+
+
+# ── ②c 当前负责人（只读投影，不落独立表）──────────────────────────────────
+
+def _slot_projection(uid: str, role: str) -> dict[str, Any]:
+    """槽位投影：有人 ⇒ ``user``；空 ⇒ ``role``（同构于未指定 owner 的 open）。"""
+    target = str(uid or "").strip()
+    if target:
+        return {"kind": "user", "uid": target, "role": role}
+    return {"kind": "role", "role": role}
+
+
+def _verifier_projection(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    """完成确认人投影：协作模式 ⇒ ``verifier``（verifier_uid）；个人模式 ⇒ ``human_owner``。"""
+    policy = effective_completion_policy(row)
+    if policy == lifecycle_policy.COMPLETION_POLICY_INDEPENDENT:
+        return _slot_projection(_text(row, "verifier_uid"), "verifier")
+    uid = _resolve_human_confirmer(row, conn)
+    return _slot_projection(uid, "human_owner")
+
+
+def current_responsible(conn: sqlite3.Connection, row: Any) -> dict[str, Any]:
+    """「当前负责人」只读投影（设计 §四 · 三种固定形状）。
+
+    - ``resolved``：下一道尚未判定且生效的门禁判定人 —— Review 生效 ⇒ ``reviewer``；
+      否则 QA 生效 ⇒ ``qa``；都不生效 ⇒ 完成确认人。
+    - ``reviewed``：QA 生效 ⇒ ``qa``；否则完成确认人。
+    - ``accepted`` / ``refused``：完成确认人（个人模式投影为 ``human_owner``）。
+    - ``done`` / ``closed`` / ``archived``：``none``。
+    """
+    status = _status_of(row)
+    if status in (STATUS_DONE, "closed", "archived"):
+        return {"kind": "none"}
+    if status == STATUS_OPEN:
+        owner = _text(row, "owner")
+        if owner:
+            return {"kind": "user", "uid": owner, "role": "owner"}
+        return {"kind": "role", "role": "maintainer"}
+    if status in (STATUS_IN_PROGRESS, "assigned", "reopen"):
+        return _slot_projection(_text(row, "assignee"), "assignee")
+    if status == STATUS_RESOLVED:
+        plan = issue_gates.gate_plan(conn, row)
+        if plan[issue_gates.GATE_REVIEW]["required"]:
+            return _slot_projection(
+                issue_gates.decider_of(row, issue_gates.GATE_REVIEW), "reviewer"
+            )
+        if plan[issue_gates.GATE_QA]["required"]:
+            return _slot_projection(issue_gates.decider_of(row, issue_gates.GATE_QA), "qa")
+        return _verifier_projection(conn, row)
+    if status == STATUS_REVIEWED:
+        plan = issue_gates.gate_plan(conn, row)
+        if plan[issue_gates.GATE_QA]["required"]:
+            return _slot_projection(issue_gates.decider_of(row, issue_gates.GATE_QA), "qa")
+        return _verifier_projection(conn, row)
+    if status in (STATUS_ACCEPTED, "refused"):
+        return _verifier_projection(conn, row)
+    return {"kind": "none"}
 
 
 # ── ③ 归档：只收纳，不代表完成 ──────────────────────────────────────────
@@ -998,9 +1397,11 @@ def _apply_update(
 
 
 __all__ = [
+    "ACTION_ACCEPTED",
     "ACTION_ARCHIVED",
     "ACTION_DONE",
     "ACTION_REOPENED",
+    "ACTION_REVIEWED",
     "ACTION_STARTED",
     "AUTO_ARCHIVE_STATUSES",
     "CODE_ALREADY_TERMINAL",
@@ -1018,17 +1419,23 @@ __all__ = [
     "CODE_VERIFIER_REQUIRED",
     "LifecycleError",
     "MAX_EVIDENCE_CHARS",
+    "STATUS_ACCEPTED",
     "STATUS_ARCHIVED",
     "STATUS_CLOSED",  # deprecated（0.1.4）：不可达状态，仅兼容旧引用，不参与状态机
     "STATUS_DONE",
     "STATUS_IN_PROGRESS",
+    "STATUS_OPEN",
     "STATUS_RESOLVED",
+    "STATUS_REVIEWED",
     "TERMINAL_STATUSES",
     "archive_issue",
     "confirm_done",
+    "current_responsible",
     "effective_completion_policy",
+    "gate_decision",
     "is_human_uid",
     "legacy_archived",
+    "PRE_TERMINAL_STATUSES",
     "reopen_resolved",
     "start_issue",
 ]

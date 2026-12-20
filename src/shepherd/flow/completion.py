@@ -44,6 +44,7 @@ from typing import Any
 from . import _sqlite_guard as guard
 from . import gate as _gate
 from . import gate_results
+from . import issue_gates
 from .lifecycle_actions import CODE_INVALID_TRANSITION
 
 #: 执行完成的前置状态（``open`` / ``assigned`` 不得直接跳到 ``resolved``）。
@@ -65,8 +66,14 @@ CODE_VERSION_CONFLICT = "version_conflict"
 #: 一次性发布门禁 token 兑现失败（**基础设施故障**，不是业务拒绝）。
 CODE_GATE_TOKEN_UNCONSUMED = "gate_token_consume_failed"
 
-#: 已经算「完成过」的状态：``resolved`` 正名 + 历史 ``done``。
-_COMPLETED_STATUSES: tuple[str, ...] = (STATUS_RESOLVED, STATUS_LEGACY_DONE)
+#: 已经算「完成过」的状态：``resolved`` 正名 + 历史 ``done`` + 0.4.0 的
+#: ``reviewed`` / ``accepted``（门禁已通过 ⇒ 同样不再接受「收口到 resolved」）。
+_COMPLETED_STATUSES: tuple[str, ...] = (
+    STATUS_RESOLVED,
+    "reviewed",
+    "accepted",
+    STATUS_LEGACY_DONE,
+)
 
 
 class CompletionError(Exception):
@@ -217,6 +224,14 @@ def _resolve_body(
     #    真正会落地的完成签发 —— 先签后判会在「完成被拒」时留下孤儿凭证。
     summary = gate_results.require_resolution_ready(conn, sid)
 
+    # Issue 级门禁前置（0.4.0 · 054）：生效的 Review / QA 必须有判定人槽位，
+    # 否则进了 resolved 也没人能判（reviewer_uid_required / qa_uid_required）。
+    # 两道门禁都不生效（默认）时这一步是空真，既有行为一字不变。
+    try:
+        issue_gates.require_deciders(conn, _gate_row(conn, sid))
+    except issue_gates.IssueGateError as exc:
+        raise CompletionError(exc.code, str(exc), **exc.detail) from exc
+
     # ② 旧发布门禁（024）：保持既有判据与错误码；关闭态零开销、不签发 token。
     gate_result = _gate.release_gate(sid, _gate.ACTION_COMPLETE, conn=conn)
     if not gate_result.ok:
@@ -237,6 +252,16 @@ def _resolve_body(
         summary=summary,
         legacy=False,
     )
+
+
+def _gate_row(conn: sqlite3.Connection, sid: str) -> sqlite3.Row:
+    """读整行（门禁策略 / 判定人槽位要的列都在行上；缺列由 issue_gates 兜底）。"""
+    columns = guard.table_columns(conn, "issues")
+    alive = " AND deleted_at_ms IS NULL" if "deleted_at_ms" in columns else ""
+    row = conn.execute(f"SELECT * FROM issues WHERE id = ?{alive}", (sid,)).fetchone()
+    if row is None:
+        raise CompletionError(CODE_STORY_NOT_FOUND, f"Issue 不存在: {sid}", story_id=sid)
+    return row
 
 
 def _read_issue(conn: sqlite3.Connection, sid: str) -> sqlite3.Row | None:
