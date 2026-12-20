@@ -332,8 +332,8 @@
 - **0.4.0 设计基线尚未实现**：`reviewed` / `accepted` 状态、`/review` / `/qa` /
   `gate-policy` 接口、`reviewer_uid` / `qa_uid` / `first_owner_uid` /
   `first_owner_at_ms` 列、`issue_gate_results` 表、项目级门禁开关、First Owner
-  写入与 `own/assignee` 条件权限均只在本文档定义，当前代码里没有对应写路径；
-  落地按 0.4.0 规划分卡进行。
+  写入均只在本文档定义，当前代码里没有对应写路径；落地按 0.4.0 规划分卡进行。
+  `own/assignee` 条件层已先行落地（见 §七）。
 
 ---
 
@@ -367,11 +367,15 @@ Issue 级门禁判定能力（0.4.0 设计基线）：
 - 完成确认仍只由 Verifier / 人类 Issue owner 执行；Reviewer / QA 不能代确认，门禁 `pass` 不等于 `done`。
 - First Owner 不授予任何权限；能否 start / resolve 仍由角色门槛与 `own/assignee` 条件层判定。
 
-`own/assignee` 条件层（0.4.0 规划，未实现）：
+`own/assignee` 条件层（0.4.0 · 已实现；`authz.OWN_CONDITION_ACTIONS` / `own_condition` / `may_own`）：
 
-- `authz` 在原有角色门槛之上增加一层很薄的 `own` 条件检查，动作仍是「角色门槛 + 条件」双判；新增 `issue:start_own`、`issue:resolve_own`、`issue:assign_own`。
-- 条件口径：`issue:start_own` / `issue:resolve_own` = 当前 Assignee，或持有该 Issue 下任一活跃 Task claim；`issue:assign_own` = 当前 Assignee（转交）。
+- `authz` 在原有角色门槛之上增加一层很薄的 `own` 条件检查，动作仍是「角色门槛 + 条件」双判；新增 `issue:start_own`、`issue:resolve_own`、`issue:assign_own`（最低角色 `developer`，授权作用域 `task:work`；不进入 `ROLE_ORDER`）。
+- 条件口径：`issue:start_own` / `issue:resolve_own` = 当前 Assignee，或持有该 Issue 下任一活跃 Task claim（`task_claims.state='active'` 且租约未过期）；`issue:assign_own` = 当前 Assignee（转交）。
 - `maintainer` 及以上原有权限不变；无关的 `developer` 仍 403 `forbidden_role`。
+- `POST .../transitions/start`、`resolve` 与 `POST .../assign` 的命令层先走原动作（`task:update_status` / `issue:assign`），**只有有效角色恰好是 `developer`** 时才回落到对应 own 动作 + 条件；回落失败的拒绝码同样是 `forbidden_role`，且在审计 `checks` 里带 `condition=own_or_assignee`。
+- 撤销指派（`assignee_uid=""`）仍归 `maintainer`：`issue:assign_own` 只允许转交给项目成员。
+- 不绕过任何守卫：start 仍判生命周期迁移，resolve 仍要求 Task 全部 `resolved` + 必需联调 Gate `pass`，archive / done 等动作不接受 own 通道。
+- 审计：`issue.started` / `issue.resolved` / `issue.assigned` 事件的 payload 带 `authz_action`，标明这一次是哪条动作授权的（`task:update_status` / `issue:assign` 角色通道，或 `issue:start_own` / `issue:resolve_own` / `issue:assign_own` own 条件通道）。
 
 错误码：
 

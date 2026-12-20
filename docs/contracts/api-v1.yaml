@@ -1821,9 +1821,12 @@ paths:
         迁移显式表达，不用通用 `PATCH status`。`actionKey` 取自 `available_actions`：
 
         - `start`：`open -> in_progress`。不要求 active 主 Flow；权限同完成
-          （`task:update_status`）。
+          （`task:update_status`）。当前经办人或持有该 Issue 任一活跃 Task claim
+          的 `developer` 也可开始自己的 Issue（`issue:start_own` 条件通道）。
         - `resolve`：`in_progress -> resolved`。守卫要求所有必需 Task 已解决、必需联调
-          Gate 已 `pass`（无 Gate 的 Flow 空真放行，不伪造 `pass`）。`open`
+          Gate 已 `pass`（无 Gate 的 Flow 空真放行，不伪造 `pass`）。当前经办人或持有
+          该 Issue 任一活跃 Task claim 的 `developer` 也可提交解决（`issue:resolve_own`
+          条件通道，守卫不变）。`open`
           直接调用 ⇒ `invalid_transition`，不会跳到 `resolved`。
         - `confirm`：`resolved -> done`。完成确认按创建时快照的 `completion_policy`
           判权：协作模式只认 `verifier_uid` 且必须与经办人不同责任主体；个人模式只认
@@ -1906,6 +1909,10 @@ paths:
         状态机仍归 `/transitions/{actionKey}` 推。事件 `issue.assigned` /
         `issue.unassigned` 落 `domain_events`，`assigner_uid` / `assigned_at_ms`
         同步写入（撤销时时间归零、`assigner_uid` 保留）。
+
+        权限：`maintainer` 及以上（`issue:assign`）；此外**当前经办人**可把经办人
+        转交给另一位项目成员（`issue:assign_own` 条件通道，`assignee_uid` 非空）。
+        撤销指派（`assignee_uid=""`）仍只归 `maintainer` 及以上。
       parameters:
         - name: issueId
           in: path
