@@ -7,7 +7,7 @@
 ## 摘要
 
 - 扫描文件: 342（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 141（有消费者 131 / 死键 10）
+- 登记键: 143（有消费者 133 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -40,6 +40,8 @@
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
 | `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:547, src/shepherd/config_validator.py:588 | startup | human | 启动期读（决定部署形态） |
+| `deployment.knock.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6559 | startup | human | gateway 内 knock 轮询线程开关（缺省开）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
+| `deployment.knock.poll_interval` | int | 30 | src/shepherd/gateway/run_feishu.py:6565 | startup | human | knock 轮询间隔秒数（缺省 30）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
 | `deployment.learning_review.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6176 | live | agent | 整块学习复盘开关（缺省开）；gateway/run_feishu.py 启动时读，learning_task 循环见 false 则不跑 |
 | `deployment.learning_review.inject_insights` | bool | true | src/shepherd/gateway/run_feishu.py:2693, src/shepherd/gateway/run_feishu.py:6182 | live | agent | 复盘结论入收件箱开关（缺省开）；关 ⇒ 不写收件箱/不产出注入段 |
 | `deployment.learning_review.inject_top_n` | int | 3 | src/shepherd/gateway/run_feishu.py:2695 | live | agent | 结论回注条数上限（缺省 3）；只影响回注侧截断，写入侧始终有界落库 |

@@ -501,6 +501,21 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
             "start_subagent_worker 启动期读"
         ),
     ),
+    # ── knock 消费 · Knock consumer（docs/contracts/a2a-contract.md）──
+    "deployment.knock.enabled": _S(
+        "bool", writable_by="human",
+        note=(
+            "gateway 内 knock 轮询线程开关（缺省开）；"
+            "gateway/run_feishu.py::_start_knock_consumer 启动期读"
+        ),
+    ),
+    "deployment.knock.poll_interval": _S(
+        "int", min=1, writable_by="human",
+        note=(
+            "knock 轮询间隔秒数（缺省 30）；"
+            "gateway/run_feishu.py::_start_knock_consumer 启动期读"
+        ),
+    ),
 
     # ── 学习复盘 · Learning review（docs/design/learning-loop.md §6）──
     # 团队复盘（scope=team）挂在同一 review 配置块下（``learning_review.team``），
