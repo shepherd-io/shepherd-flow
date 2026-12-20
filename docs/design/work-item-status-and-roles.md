@@ -548,6 +548,48 @@ Issue 级门禁判定能力（0.4.0 设计基线）：
 
 ---
 
+### 8.8 Task 标识（`task_key`）与任务必填（0.4.0 · 已落地，#246 + #283）
+
+**task_key** —— Task 的项目内可读编号，**建 Task 时在同一事务分配**（无延迟发号、无
+「按需补号」），编号一经写入不可变：
+
+- `flow_tasks.task_key TEXT NULL` + `flow_tasks.project_id TEXT NOT NULL DEFAULT ''`；
+  部分唯一索引 `idx_ft_task_key ON flow_tasks(project_id, task_key) WHERE task_key IS NOT NULL`
+  （NULL = 未发号：`task_key_mode=off` 或存量行，互不冲突）。
+- 序列账本 `project_task_seq(project_id PRIMARY KEY, next_value INTEGER)`（`next_value`
+  = 下一条将发出的号）；与 Task INSERT 同事务 ⇒ 失败整笔回滚不占号；每项目独立。
+- 格式 `<prefix>-<batch:02>-<seq:0N>`：默认 `T-00-001`；每批 999 个，999 进位
+  `T-00-999` → `T-01-001`；prefix / padding 是**项目设置**（见下），**没有**自由文本
+  `external_task_key` 列。
+- 不可变由触发器 `trg_task_key_immutable` 兜底（NULL → 值允许；值 → 别的/清空拒绝）。
+- `_read_task()` 按 `id = ? OR task_key = ?` 解析（唯一 choke point：claim / delivery /
+  reassign / decline / dispatch 都经由它）；精确 id 优先；**跨项目撞号**（两个项目都没改
+  前缀、同为 `T-00-001`）解析不唯一 ⇒ fail closed（404 同口径）。
+- 读面/响应暴露 `task_key`：`Task` 读写模型、Issue 详情 `tasks[]`、claim 响应、
+  `issue` 工具返回值。
+- 存量行保持 NULL，不回填；解析回落内部 `id`。
+
+**项目级设置**（`PATCH /v1/projects/{projectId}/task-settings`，`project:update` =
+maintainer；body 白名单四字段，未知字段 400 `unknown_body_field`，无字段 400
+`no_task_settings`，同值 200 `changed=false` 不写事件；真变则写
+`project.task_settings_changed`，payload 带 `from` / `to`）：
+
+- `task_key_mode`（默认 `auto`）：`auto` 每次建 Task 发号；`off` **只不发号、不建 sequence
+  行**，仍可建 Task（`task_key` 为空串）。
+- `task_key_prefix`（默认 `T`，1–8 位大写字母/数字）/ `task_key_padding`（默认 3，1–6）。
+- `task_required`（默认 **ON**）：新 Issue 必须至少一个 Task（`create_issue` 无 `phases`
+  ⇒ 400 `reason=task_required`）；存量零 Task Issue 照常可读（不追溯失败）；项目可置 OFF
+  放行。
+
+**迁移 / 自愈**：迁移 `052_task_key.sql`；`flow/db.py::_RUNTIME_COLUMN_DDL` 与
+`RUNTIME_REQUIRED_TABLES` 同构补齐（`flow_tasks` 两列 / `projects` 四列 /
+`project_task_seq` 表 / 部分唯一索引 / 触发器），老库读侧缺列时走 `flow/task_keys.py`
+的 `*_of` 兜底（非法存量值 ⇒ 默认值，不抛）。
+
+**一次性 seed**：`shepherd project seed-task-seq <项目> --next-value N`（如已有 92 条手工
+编号 ⇒ 93；现有行 `task_key` 保持 NULL）；底层
+`flow/task_keys.py::seed_project_next_value`。
+
 ## 九、验收标准
 
 - 需求与 Bug 各自绑定独立生命周期家族；修改需求生命周期不影响 Bug。

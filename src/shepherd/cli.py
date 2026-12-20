@@ -357,6 +357,18 @@ def _parse_args():
              "(default: the project's sole owner)",
     )
 
+    # 052（0.4.0 · #246/#283）：一次性 seed/backfill —— 显式设置项目 Task 序列的下一条号。
+    # 存量手工编号项目（如已有 92 条 T-00-001..092）传 --next-value 93；现有行 task_key 保持 NULL。
+    prj_seed = project_sub.add_parser(
+        "seed-task-seq",
+        help="One-off seed: set a project's Task sequence next_value (existing rows keep NULL task_key)",
+    )
+    prj_seed.add_argument("name", help="项目名或 id · Project name or id")
+    prj_seed.add_argument(
+        "--next-value", dest="next_value", type=int, required=True, metavar="N",
+        help="下一条 Task 将发出的序号（如已有 92 条手工编号 ⇒ 93）· Next Task number to issue",
+    )
+
     prj_add = project_sub.add_parser("add-path", help="Add a path to a project")
     prj_add.add_argument("name", help="项目名或 id · Project name or id")
     prj_add.add_argument("path", help="绝对路径 · Absolute path")
@@ -1129,6 +1141,46 @@ def _print_project(project, paths: list) -> None:
         print("    (no paths)")
 
 
+def _handle_project_seed_task_seq(args) -> int:
+    """``project seed-task-seq`` —— 一次性 seed：给项目序列设 ``next_value``（0.4.0 #246/#283）。
+
+    退出码 · Exit codes:
+      0 成功 / 1 项目不存在或执行失败（**未落库**）/ 2 参数非法（**未落库**）
+
+    现有行的 ``task_key`` 保持 NULL（不追溯回填）；本命令只设「下一条将发出的号」。
+    """
+    from .flow import projects as project_mod
+    from .flow import task_keys as task_key_store
+
+    ref = (getattr(args, "name", "") or "").strip()
+    if not ref:
+        print("Error: 项目名或 id 必填 · project name or id is required", file=sys.stderr)
+        return 2
+    try:
+        next_value = int(getattr(args, "next_value"))
+    except (TypeError, ValueError):
+        print("Error: --next-value 必须是 >= 1 的整数", file=sys.stderr)
+        return 2
+    if next_value < 1:
+        print("Error: --next-value 必须 >= 1", file=sys.stderr)
+        return 2
+    project = project_mod.get_project_opt(ref)
+    if project is None:
+        print(f"Error: project not found: {ref}", file=sys.stderr)
+        return 1
+    try:
+        info = task_key_store.seed_project_next_value(project.id, next_value)
+    except Exception as exc:  # noqa: BLE001 - CLI 边界：失败如实上屏并回 1
+        print(f"Error: seed failed: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"ok project={project.id} name={project.name} next_value={info['next_value']} "
+        f"next_task_key={info['next_task_key']} mode={info['mode']} "
+        f"existing_keys={info['existing_keys']} total_tasks={info['total_tasks']}"
+    )
+    return 0
+
+
 def _handle_project_rename(args) -> int:
     """``project rename`` —— 改项目**显示名**（``display_name``），稳定键 ``name`` 不动。
 
@@ -1445,6 +1497,9 @@ def _handle_project(args) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if action == "seed-task-seq":
+        return _handle_project_seed_task_seq(args)
 
     if action == "invite":
         return _handle_project_invite(args)

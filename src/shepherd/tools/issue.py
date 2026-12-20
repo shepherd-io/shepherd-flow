@@ -402,6 +402,8 @@ async def create_handler(
         return json.dumps({
             "created": "task",
             "id": t.id,
+            # 052（0.4.0 · #246/#283）：项目内可读编号（空串 = task_key_mode off / 存量行）
+            "task_key": t.task_key,
             "phase_id": t.phase_id,
             "story_id": t.story_id,
             "title": t.title,
@@ -524,6 +526,7 @@ async def view_handler(story_id: str) -> str:
         for t in tasks:
             task_list.append({
                 "id": t.id,
+                "task_key": t.task_key,
                 "title": t.title,
                 "status": t.status,
                 "assignee": t.assignee or "",

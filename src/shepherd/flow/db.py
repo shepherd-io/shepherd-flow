@@ -96,6 +96,8 @@ class FlowTask:
     sequence: int
     status: str
     assignee: str
+    #: 项目内可读编号（052 · task_key）；空串 = 未发号（``task_key_mode=off`` / 存量行）
+    task_key: str = ""
 
 @dataclass
 class ProgressReport:
@@ -395,6 +397,8 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "agent_wake_inbox",
     # 047 · run 指令消息（checkpoint 边界投递 + worker ack）（0.3.0 S2c2）
     "agent_run_messages",
+    # 052 · 项目级 Task 序列（0.4.0 · #246/#283：task_key 的取号账本）
+    "project_task_seq",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -517,6 +521,19 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #    都靠本条 ALTER 补列 ⇒ 两侧列序一致（都在 ``issues`` 末尾，升级窗口测试守住）。
     ("issues", "first_owner_uid", "TEXT NOT NULL DEFAULT ''"),
     ("issues", "first_owner_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+    # 052（0.4.0 · #246/#283 Task 标识）：task_key = 项目内可读编号（NULL = 未发号：
+    #   ``task_key_mode=off`` 或存量行）；project_id 从所属 Issue 复制，唯一索引按
+    #   (project_id, task_key) 约束已发号的行。两列只在本清单声明（不进 CREATE TABLE
+    #   flow_tasks）：新鲜库与老库列序一致，升级窗口测试守住。
+    ("flow_tasks", "task_key", "TEXT"),
+    ("flow_tasks", "project_id", "TEXT NOT NULL DEFAULT ''"),
+    # 052 · 项目级 Task 编号设置（默认 ON：task_key_mode=auto / prefix=T / padding=3 /
+    #   task_required=1）。🔴 同样**不带 CHECK**（理由同 operating_mode：ALTER TABLE 只补列、
+    #   不重跑表级约束）⇒ 合法值由 flow/task_keys.py 写入时校验、读侧 *_of 兜底。
+    ("projects", "task_key_mode", "TEXT NOT NULL DEFAULT 'auto'"),
+    ("projects", "task_key_prefix", "TEXT NOT NULL DEFAULT 'T'"),
+    ("projects", "task_key_padding", "INTEGER NOT NULL DEFAULT 3"),
+    ("projects", "task_required", "INTEGER NOT NULL DEFAULT 1"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -2233,6 +2250,22 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         WHEN OLD.project_key != '' AND NEW.project_key != OLD.project_key
         BEGIN
             SELECT RAISE(ABORT, 'project_key_immutable');
+        END;
+
+        -- 052（0.4.0 · #246/#283）：项目级 Task 序列 + task_key 唯一 / 不可变。
+        -- 号一经写入不可改（NULL = 尚未发号，允许首次写入）；同一项目内不重复。
+        CREATE TABLE IF NOT EXISTS project_task_seq (
+            project_id  TEXT PRIMARY KEY,
+            next_value  INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ft_task_key
+            ON flow_tasks(project_id, task_key)
+            WHERE task_key IS NOT NULL;
+        CREATE TRIGGER IF NOT EXISTS trg_task_key_immutable
+        BEFORE UPDATE OF task_key ON flow_tasks
+        WHEN OLD.task_key IS NOT NULL AND NEW.task_key IS NOT OLD.task_key
+        BEGIN
+            SELECT RAISE(ABORT, 'task_key_immutable');
         END;
         """
     )
@@ -4319,20 +4352,76 @@ def _row_to_phase(row: sqlite3.Row) -> FlowPhase:
 # ── Task CRUD ──
 
 def create_task(phase_id: str, story_id: str, title: str, sequence: int = 1, assignee: str = "") -> FlowTask:
-    """建 Task。**有负责人 ⇒ ``assigned``**（四态：有主未开工 != ``open`` 无主）。"""
+    """建 Task。**有负责人 ⇒ ``assigned``**（四态：有主未开工 != ``open`` 无主）。
+
+    052（0.4.0 · #246/#283）：项目 ``task_key_mode=auto``（默认）时在同一事务里从
+    ``project_task_seq`` 取号并落 ``task_key``；``off`` 时只不发号（不建 sequence 行），
+    仍照常建 Task。取号与 INSERT 同事务 ⇒ 失败不消耗号。
+    """
     import uuid
+
+    from shepherd.flow import task_keys as task_key_store
+
     task_id = f"task-{uuid.uuid4().hex[:8]}"
     status = "assigned" if str(assignee or "").strip() else "open"
     conn = _connect()
-    conn.execute(
-        "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, assignee, status)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (task_id, phase_id, story_id, title, sequence, assignee, status),
-    )
-    conn.commit()
+    try:
+        ensure_task_key_columns(conn)
+        issue_row = conn.execute(
+            "SELECT project_id FROM issues WHERE id = ?", (story_id,)
+        ).fetchone()
+        project_id = str(issue_row["project_id"] or "") if issue_row is not None else ""
+        task_key = (
+            task_key_store.allocate_task_key(conn, project_id).strip() if project_id else ""
+        )
+        conn.execute(
+            "INSERT INTO flow_tasks"
+            " (id, phase_id, issue_id, title, sequence, assignee, status, task_key, project_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                phase_id,
+                story_id,
+                title,
+                sequence,
+                assignee,
+                status,
+                task_key or None,
+                project_id,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     row = conn.execute("SELECT * FROM flow_tasks WHERE id = ?", (task_id,)).fetchone()
     conn.close()
     return _row_to_task(row)
+
+
+def ensure_task_key_columns(conn: sqlite3.Connection) -> None:
+    """老库自愈：``flow_tasks.task_key / project_id`` + ``project_task_seq`` + 唯一索引。
+
+    只在**表已存在**时补列（新库由 ``ensure_schema`` 的 ALTER 路径建出同一列序）。
+    幂等：列已在即空操作。
+    """
+    columns = _table_columns(conn, "flow_tasks")
+    if columns:
+        if "task_key" not in columns:
+            conn.execute("ALTER TABLE flow_tasks ADD COLUMN task_key TEXT")
+        if "project_id" not in columns:
+            conn.execute("ALTER TABLE flow_tasks ADD COLUMN project_id TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS project_task_seq ("
+        " project_id TEXT PRIMARY KEY, next_value INTEGER NOT NULL DEFAULT 1)"
+    )
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_ft_task_key"
+            " ON flow_tasks(project_id, task_key) WHERE task_key IS NOT NULL"
+        )
+    except sqlite3.Error:
+        pass
 
 
 def get_task(task_id: str) -> FlowTask:
@@ -4396,10 +4485,12 @@ def get_phase_tasks(phase_id: str) -> list[FlowTask]:
 
 
 def _row_to_task(row: sqlite3.Row) -> FlowTask:
+    keys = row.keys()
     return FlowTask(
         id=row["id"], phase_id=row["phase_id"], story_id=row["issue_id"],
         title=row["title"], sequence=row["sequence"], status=row["status"],
         assignee=row["assignee"],
+        task_key=str(row["task_key"] or "") if "task_key" in keys else "",
     )
 
 

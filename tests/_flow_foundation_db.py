@@ -60,12 +60,23 @@ def make_db(path: str | Path, *, with_contract: bool = True) -> sqlite3.Connecti
     return conn
 
 
-def add_project(conn: sqlite3.Connection, project_id: str = "prj-1") -> str:
+def add_project(
+    conn: sqlite3.Connection,
+    project_id: str = "prj-1",
+    *,
+    task_required: bool = False,
+) -> str:
+    """造一个项目行。``task_required`` 默认 **False**（052 · 0.4.0）。
+
+    生产默认是 true（新 Issue 必须至少一个 Task）；但夹具的职责是把「与用例无关
+    的门槛」关掉 —— 绝大多数存量用例建 Issue 不关心 Task 必填。``task_required``
+    的默认 ON 行为由 ``tests/test_task_key.py`` 直接钉（那里显式造 true 项目）。
+    """
     key = re.sub(r"[^A-Z0-9]", "", project_id.upper())[:6] or "PRJ"
     conn.execute(
-        "INSERT OR IGNORE INTO projects (id, name, description, created_by, project_key) "
-        "VALUES (?, ?, '', 'tester', ?)",
-        (project_id, f"name-{project_id}", key),
+        "INSERT OR IGNORE INTO projects (id, name, description, created_by, project_key,"
+        " task_required) VALUES (?, ?, '', 'tester', ?, ?)",
+        (project_id, f"name-{project_id}", key, 1 if task_required else 0),
     )
     conn.commit()
     return project_id

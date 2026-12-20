@@ -83,6 +83,7 @@ from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import projects as project_store
 from shepherd.flow import story_switch
+from shepherd.flow import task_keys as task_key_store
 from shepherd.flow import versions as version_store
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
@@ -167,6 +168,8 @@ _IDEM_PATH = {
     # Issue 内容 / 类型编辑（#43 + #47）：改 title / content / type
     "update_issue": "flow.commands.update_issue",
     "update_project": "flow.commands.update_project",
+    # 052（0.4.0 · #246/#283）：项目级 Task 编号设置（task_key_mode / task_required / ...）
+    "update_task_settings": "flow.commands.update_task_settings",
     # 042：项目显示名（改的是 display_name，不是稳定键 name）
     "set_project_display_name": "flow.commands.set_project_display_name",
     "create_version": "flow.commands.create_version",
@@ -253,6 +256,7 @@ _REQUIRED_TABLES = {
     # Issue 编辑：读 / 写 ``issues`` 本体 + 项目角色判定 + 审计流水
     "update_issue": ("issues", "project_members", "domain_events"),
     "update_project": ("projects", "project_members"),
+    "update_task_settings": ("projects", "project_members", "domain_events"),
     "create_version": ("projects", "project_members", "project_versions", "domain_events"),
     "update_version": ("projects", "project_members", "project_versions", "domain_events"),
     "start_version": ("projects", "project_members", "project_versions", "domain_events"),
@@ -823,12 +827,35 @@ def _precondition(conn: sqlite3.Connection, command: str) -> CommandResult | Non
 
 
 def _read_task(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
+    """按内部 id **或**可读编号 ``task_key`` 读 Task（0.4.0 · #246/#283）。
+
+    唯一 choke point：claim / delivery / reassign / decline / dispatch 等调用都从这里取行，
+    所以「按 ``T-00-091`` 调任务接口」只在这一处实现。
+
+    * 精确 id 优先（``task-...`` 不会与 ``T-00-001`` 形状重合，但先按 id 查更省事）；
+    * 否则按 ``task_key`` 解析；**跨项目撞号**（两个项目都没改前缀，同为 ``T-00-001``）时
+      解析不唯一 ⇒ 返回 ``None``（fail closed：宁可 404，也不错改别人项目的任务）；
+    * 老库缺 ``task_key`` 列 ⇒ 与「查无」同口径返回 ``None``（不报 500）。
+    """
+    ref = str(task_id)
     try:
-        return conn.execute(
-            "SELECT * FROM flow_tasks WHERE id = ?", (str(task_id),)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM flow_tasks WHERE id = ?", (ref,)).fetchone()
+        if row is not None:
+            return row
+        rows = conn.execute(
+            "SELECT * FROM flow_tasks WHERE task_key = ? ORDER BY id LIMIT 2", (ref,)
+        ).fetchall()
     except sqlite3.Error:
         return None
+    return rows[0] if len(rows) == 1 else None
+
+
+def _task_key_value(row: sqlite3.Row | None) -> str:
+    """从 flow_tasks 行取 ``task_key``；缺列 / NULL ⇒ 空串。"""
+    if row is None:
+        return ""
+    keys = row.keys()
+    return str(row["task_key"] or "") if "task_key" in keys else ""
 
 
 def _read_story(conn: sqlite3.Connection, story_id: str) -> sqlite3.Row | None:
@@ -875,6 +902,24 @@ def _project_operating_mode(conn: sqlite3.Connection, project_id: str) -> str:
     if row is None:
         return ""
     return str(row["operating_mode"] or "").strip()
+
+
+def _project_task_required(conn: sqlite3.Connection, project_id: str) -> bool:
+    """项目开关 ``task_required``（默认 ON）：新 Issue 必须至少一个 Task。
+
+    缺列 / 读不出来 ⇒ ``True``（fail closed：默认口径就是 ON）。
+    """
+    columns = guard.table_columns(conn, "projects")
+    expr = "task_required" if "task_required" in columns else "1 AS task_required"
+    try:
+        row = conn.execute(
+            f"SELECT {expr} FROM projects WHERE id = ?", (str(project_id),)
+        ).fetchone()
+    except sqlite3.Error:
+        return True
+    if row is None:
+        return True
+    return bool(int(row["task_required"] or 0))
 
 
 def _next_fence(conn: sqlite3.Connection, task_id: str) -> int:
@@ -1387,6 +1432,16 @@ def create_issue(
             #    事务（提交后模式被人 PATCH 走，就会落出一个「快照 ≠ 创建时事实」的行）。
             operating_mode_s = _project_operating_mode(conn, project_s)
             completion_policy_s = lifecycle_policy.resolve_completion_policy(operating_mode_s)
+            # 052（0.4.0 · #246/#283）task_required（默认 ON）：新 Issue 至少要有一个 Task。
+            # 存量零 Task Issue 不追溯（这里只拦新建）；「补齐」走后续追加 Task 的入口。
+            if _project_task_required(conn, project_s) and not any(
+                phase["tasks"] for phase in phase_specs
+            ):
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "该项目要求新 Issue 至少包含一个 Task（task_required）：请用 phases 提供 Phase/Task",
+                    reason="task_required",
+                )
             key, early = _idem_begin(conn, credential, "create_issue", body, idempotency_key)
             if early is not None:
                 return early
@@ -1477,10 +1532,13 @@ def create_issue(
                 for task_index, task in enumerate(phase["tasks"], start=1):
                     task_id = f"task-{uuid.uuid4().hex[:8]}"
                     task_assignee = task["assignee"] or str(assignee or "")
+                    # 052（0.4.0 · #246/#283）：建 Task 的同事务取号（失败随整笔回滚不占号）；
+                    # 项目 task_key_mode=off 时只不发号（不建 sequence 行），仍照常建 Task。
+                    task_key = task_key_store.allocate_task_key(conn, project_s)
                     conn.execute(
                         "INSERT INTO flow_tasks "
-                        "(id, phase_id, issue_id, title, sequence, assignee) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        "(id, phase_id, issue_id, title, sequence, assignee, task_key, project_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             task_id,
                             phase_id,
@@ -1488,6 +1546,8 @@ def create_issue(
                             task["title"],
                             task_index,
                             task_assignee,
+                            task_key or None,
+                            project_s,
                         ),
                     )
                     task_ids[(phase_index - 1, task_index - 1)] = task_id
@@ -1499,6 +1559,7 @@ def create_issue(
                         "sequence": task_index,
                         "status": "open",
                         "assignee": task_assignee,
+                        "task_key": task_key,
                         "depends_on": [],
                     }
                     task_results.append(task_row)
@@ -1742,6 +1803,152 @@ def update_project(
             f"约束冲突：{exc}",
             reason="invalid_operating_mode",
         )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ①b³ update_task_settings（Task 标识与必填开关，0.4.0 · #246/#283）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 项目级 Task 设置的字段（PATCH /v1/projects/{projectId}/task-settings 的 body 白名单）。
+TASK_SETTINGS_FIELDS: tuple[str, ...] = (
+    "task_key_mode",
+    "task_key_prefix",
+    "task_key_padding",
+    "task_required",
+)
+
+
+def update_task_settings(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    task_key_mode: str | None = None,
+    task_key_prefix: str | None = None,
+    task_key_padding: int | None = None,
+    task_required: bool | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改项目级 Task 编号 / 必填设置（``PATCH /v1/projects/{projectId}/task-settings``）。
+
+    只写这四列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
+    ``task_key_padding``（默认 3）、``task_required``（默认 ON）。权限 ``project:update``
+    (= maintainer)。至少给一个字段；未给的字段不动；全部同值 ⇒ 200 且不写事件。
+
+    ``task_key_mode=off`` 只表示「不发号、不建 sequence 行」，**不影响建 Task**；
+    ``task_required`` 只约束**新建** Issue，存量零 Task Issue 照常可读（不追溯失败）。
+    """
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    updates: dict[str, Any] = {}
+    try:
+        if task_key_mode is not None:
+            updates["task_key_mode"] = task_key_store.normalize_task_key_mode(task_key_mode)
+        if task_key_prefix is not None:
+            updates["task_key_prefix"] = task_key_store.normalize_task_key_prefix(task_key_prefix)
+        if task_key_padding is not None:
+            updates["task_key_padding"] = task_key_store.normalize_task_key_padding(
+                task_key_padding
+            )
+        if task_required is not None:
+            updates["task_required"] = (
+                1 if task_key_store.normalize_task_required(task_required) else 0
+            )
+    except task_key_store.TaskKeyError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
+    if not updates:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "至少要给一个 Task 设置字段（task_key_mode / task_key_prefix / "
+            "task_key_padding / task_required）",
+            reason="no_task_settings",
+        )
+    now = _now(now_ms)
+    body = {"project_id": project_s, **updates}
+    try:
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_task_settings")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project_s, action="project:update"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = work.execute(
+                "SELECT id, name, project_key, created_at, display_name,"
+                " task_key_mode, task_key_prefix, task_key_padding, task_required"
+                " FROM projects WHERE id = ?",
+                (project_s,),
+            ).fetchone()
+            if row is None:
+                return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            key, early = _idem_begin(
+                work, credential, "update_task_settings", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            before: dict[str, Any] = {
+                "task_key_mode": task_key_store.task_key_mode_of(row),
+                "task_key_prefix": task_key_store.task_key_prefix_of(row),
+                "task_key_padding": task_key_store.task_key_padding_of(row),
+                "task_required": 1 if task_key_store.task_required_of(row) else 0,
+            }
+            changed_fields = [name for name, value in updates.items() if before[name] != value]
+            changed = bool(changed_fields)
+            if changed:
+                sets = ", ".join(f"{name} = ?" for name in changed_fields)
+                work.execute(
+                    f"UPDATE projects SET {sets} WHERE id = ?",
+                    (*[updates[name] for name in changed_fields], project_s),
+                )
+                _emit(
+                    work,
+                    "project.task_settings_changed",
+                    "project",
+                    project_s,
+                    subject=subject,
+                    project_id=project_s,
+                    payload={
+                        "from": {name: before[name] for name in changed_fields},
+                        "to": {name: updates[name] for name in changed_fields},
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            after = dict(before)
+            after.update(updates)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "id": project_s,
+                    "name": str(row["name"] or ""),
+                    "project_key": str(row["project_key"] or ""),
+                    "display_name": str(row["display_name"] or ""),
+                    "role": subject.project_role,
+                    "task_key_mode": after["task_key_mode"],
+                    "task_key_prefix": after["task_key_prefix"],
+                    "task_key_padding": int(after["task_key_padding"]),
+                    "task_required": bool(int(after["task_required"])),
+                    "changed": changed,
+                    "created_at": str(row["created_at"] or ""),
+                },
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, f"约束冲突：{exc}", reason="invalid_task_settings")
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -3665,6 +3872,8 @@ def dispatch(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            # 入参可能是可读编号 task_key（T-00-091）⇒ 后面一律用行里的规范 id
+            task_s = str(task["id"] or task_s)
             project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             subject = _verify(
                 credential, conn, now_ms=now, project_id=project, action="task:dispatch"
@@ -4332,6 +4541,8 @@ def reassign(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            # 入参可能是可读编号 task_key（T-00-091）⇒ 后面一律用行里的规范 id
+            task_s = str(task["id"] or task_s)
             project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             subject = _verify(
                 credential, conn, now_ms=now, project_id=project, action="task:reassign"
@@ -4521,6 +4732,8 @@ def decline(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            # 入参可能是可读编号 task_key（T-00-091）⇒ 后面一律用行里的规范 id
+            task_s = str(task["id"] or task_s)
             project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             # 只判身份与账号两级（action 留空 = 不判项目角色）：
             # 「是不是项目成员」不能代替「是不是被派人」，反之亦然。
@@ -4743,6 +4956,8 @@ def claim(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            # 入参可能是可读编号 task_key（T-00-091）⇒ 后面一律用行里的规范 id
+            task_s = str(task["id"] or task_s)
             project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             # 第 3 级（项目角色）在这里判；第 4 级「任务职责」**不**交给 subjects ——
             # 领取的职责判定与冲突判定必须分清：并发输家要先看到 already_claimed（409），
@@ -4869,6 +5084,7 @@ def claim(
                 {
                     "claim_id": claim_id,
                     "task_id": task_s,
+                    "task_key": _task_key_value(task),
                     "fence": fence,
                     "uid": subject.uid,
                     "state": "active",
@@ -5804,6 +6020,8 @@ def submit_delivery(
             task = _read_task(conn, task_s)
             if task is None:
                 return _fail(CODE_TASK_NOT_FOUND, f"task={task_s}")
+            # 入参可能是可读编号 task_key（T-00-091）⇒ 后面一律用行里的规范 id
+            task_s = str(task["id"] or task_s)
             project = subjects.project_of_story(conn, str(task["issue_id"] or ""))
             # 只判第 3 级：第 4 级（谁该写这条任务）在下面按**冲突优先**的顺序判 ——
             # 旧 fence 必须先拿到 409 stale_fence（设计 §7.4「过期不可补交」），

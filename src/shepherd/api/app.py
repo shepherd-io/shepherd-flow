@@ -307,6 +307,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/tasks/{taskId}/decline", "decline_task"),
     # 项目运行模式（solo 个人 / team 协作）：maintainer+ 可改（#110），body 只有 operating_mode
     RouteSpec("PATCH", "/v1/projects/{projectId}", "update_project", body_required=True),
+    # 052（0.4.0 · #246/#283）：项目级 Task 编号 / 必填设置（task_key_mode / task_required / ...）
+    RouteSpec(
+        "PATCH",
+        "/v1/projects/{projectId}/task-settings",
+        "update_task_settings",
+        body_required=True,
+    ),
     # 项目显示名（042）：改 display_name（可变 / 不唯一）；body 出现 name ⇒ 422 name_immutable
     RouteSpec(
         "POST", "/v1/projects/{projectId}/rename", "set_project_display_name", body_required=True
@@ -3480,6 +3487,61 @@ class ApiApp:
             },
         )
 
+    # ── 写操作 · 项目 Task 设置（PATCH /v1/projects/{projectId}/task-settings）──
+
+    def _update_task_settings(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/projects/{projectId}/task-settings`` —— 改项目级 Task 设置（0.4.0）。
+
+        body 白名单只有四个字段：``task_key_mode``（``auto`` / ``off``）、
+        ``task_key_prefix``（1–8 位大写字母/数字）、``task_key_padding``（1–6）、
+        ``task_required``（bool）。至少一个；未知字段 400 ``unknown_body_field``。
+        权限 ``project:update`` = maintainer。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - set(flow_commands.TASK_SETTINGS_FIELDS))
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.update_task_settings(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            task_key_mode=(
+                body["task_key_mode"] if "task_key_mode" in body else None
+            ),
+            task_key_prefix=(
+                body["task_key_prefix"] if "task_key_prefix" in body else None
+            ),
+            task_key_padding=(
+                body["task_key_padding"] if "task_key_padding" in body else None
+            ),
+            task_required=(
+                body["task_required"] if "task_required" in body else None
+            ),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        if not result.ok:
+            return self._command_result(request, credential, result, ())
+        data = dict(result.data)
+        return _json(
+            200,
+            {
+                "id": str(data.get("id") or ""),
+                "name": str(data.get("name") or ""),
+                "display_name": str(data.get("display_name") or ""),
+                "project_key": str(data.get("project_key") or ""),
+                "role": str(data.get("role") or ""),
+                "task_key_mode": str(data.get("task_key_mode") or "auto"),
+                "task_key_prefix": str(data.get("task_key_prefix") or "T"),
+                "task_key_padding": int(data.get("task_key_padding") or 3),
+                "task_required": bool(data.get("task_required")),
+                "changed": bool(data.get("changed")),
+                "created_at_ms": db_access.local_ms(str(data.get("created_at") or "")),
+            },
+        )
+
     # ── 写操作 · 项目显示名（POST /v1/projects/{projectId}/rename）───────────
 
     def _set_project_display_name(
@@ -4769,6 +4831,8 @@ _ISSUE_UPDATE_FIELDS: tuple[str, ...] = (
 _CLAIM_FIELDS: tuple[str, ...] = (
     "claim_id",
     "task_id",
+    # 052（0.4.0 · #246/#283）：任务的可读编号（空串 = 未发号 / 存量行）
+    "task_key",
     "fence",
     "lease_expires_at_ms",
     "state",
@@ -6003,6 +6067,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,
     "update_project": ApiApp._update_project,
+    "update_task_settings": ApiApp._update_task_settings,
     "set_project_display_name": ApiApp._set_project_display_name,
     "delete_project": ApiApp._delete_project,
     "batch_delete_issues": ApiApp._batch_delete_issues,

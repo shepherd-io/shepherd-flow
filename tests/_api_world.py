@@ -200,9 +200,12 @@ class World:
         project_key: str | None = None,
     ) -> str:
         key = project_key or re.sub(r"[^A-Z0-9]", "", project_id.upper())[-6:] or "PRJ"
+        # task_required=0：与 ``tests/_flow_foundation_db.add_project`` 同一口径 ——
+        # 夹具把与用例无关的「新 Issue 必须带 Task」门槛关掉（052 · 0.4.0）。
+        # 默认 ON 的行为由 ``tests/test_task_key.py`` 显式覆盖。
         self._conn.execute(
-            "INSERT OR IGNORE INTO projects (id, name, description, created_by, project_key)"
-            " VALUES (?, ?, '', 'test', ?)",
+            "INSERT OR IGNORE INTO projects (id, name, description, created_by, project_key,"
+            " task_required) VALUES (?, ?, '', 'test', ?, 0)",
             (project_id, name or f"name-{project_id}", key),
         )
         self._conn.commit()

@@ -415,6 +415,47 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ProjectActionApproval"}
 
+  /v1/projects/{projectId}/task-settings:
+    patch:
+      tags: [delivery]
+      summary: 改项目级 Task 编号 / 必填设置（0.4.0；maintainer）
+      description: >-
+        只写这四个项目设置列（052 · Task 标识与必填）：
+
+
+        - `task_key_mode` —— `auto`（默认，ON：每次建 Task 从项目序列取号 `T-00-001`）/
+          `off`（只不发号、不建 `project_task_seq` 行，**仍可建 Task**）；
+        - `task_key_prefix` —— 编号前缀（默认 `T`，1–8 位大写字母/数字）；
+        - `task_key_padding` —— 序号补零宽度（默认 3，1–6；每批 999 进位
+          `T-00-999` → `T-01-001`）；
+        - `task_required` —— 默认 ON：新 Issue 必须至少一个 Task（存量零 Task Issue
+          允许 legacy 读取，不追溯失败）。
+
+
+        body 至少给一个字段，白名单之外 ⇒ 400 `unknown_body_field`；与当前值全部相同 ⇒
+        200 `changed=false`（不写库、不写事件）；真变了 ⇒ 写 `project.task_settings_changed`
+        事件（payload 带 `from` / `to`）。权限：`project:update` = maintainer。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string, description: 项目内部 id（project-xxxxxxxx）}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectTaskSettingsInput"}
+      responses:
+        "200":
+          description: 已更新（值未变也返回 200，不写事件）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectTaskSettingsResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/projects/{projectId}/rename:
     post:
       tags: [delivery]
@@ -5237,6 +5278,73 @@ components:
             （没有工程，一条路径都没有不违规）。缺列的老库与非法存量值读侧一律兜底为
             `integrated`。语义由**显式列**表达，不从「有没有路径」推断：`none` 项目
             第一次挂路径（`add_path`）会转成 `integrated`，把路径删光**不会**转回去。
+        task_key_mode:
+          type: string
+          enum: [auto, off]
+          default: auto
+          description: >-
+            Task 编号开关（052 · 0.4.0）—— `auto` 每次建 Task 发号；`off` 只不发号、
+            不建 sequence 行，仍可建 Task。缺列 / 脏值读侧兜底为 `auto`。
+        task_key_prefix:
+          type: string
+          maxLength: 8
+          description: Task 编号前缀（默认 `T`；1–8 位大写字母/数字）。
+        task_key_padding:
+          type: integer
+          minimum: 1
+          maximum: 6
+          description: Task 序号补零宽度（默认 3）。
+        task_required:
+          type: boolean
+          description: >-
+            默认 true：新 Issue 必须至少一个 Task；存量零 Task Issue 允许 legacy 读取
+            （不追溯失败）。
+
+    ProjectTaskSettingsInput:
+      type: object
+      additionalProperties: false
+      description: 至少给一个字段；未给的字段不动。
+      properties:
+        task_key_mode:
+          type: string
+          enum: [auto, off]
+        task_key_prefix:
+          type: string
+          minLength: 1
+          maxLength: 8
+          pattern: "^[A-Z0-9]{1,8}$"
+        task_key_padding:
+          type: integer
+          minimum: 1
+          maximum: 6
+        task_required:
+          type: boolean
+
+    ProjectTaskSettingsResult:
+      type: object
+      required:
+        - id
+        - name
+        - display_name
+        - project_key
+        - role
+        - task_key_mode
+        - task_key_prefix
+        - task_key_padding
+        - task_required
+        - changed
+      properties:
+        id: {type: string}
+        name: {type: string}
+        display_name: {type: string}
+        project_key: {type: string}
+        role: {type: string, enum: [reporter, developer, maintainer, owner]}
+        task_key_mode: {type: string, enum: [auto, off]}
+        task_key_prefix: {type: string}
+        task_key_padding: {type: integer}
+        task_required: {type: boolean}
+        changed: {type: boolean}
+        created_at_ms: {type: integer}
 
     ProjectUpdateInput:
       type: object
@@ -5983,6 +6091,12 @@ components:
       type: object
       properties:
         id: {type: string}
+        task_key:
+          type: string
+          description: >-
+            项目内可读编号（052 · 0.4.0）：默认 `T-00-001`，999 进位
+            `T-00-999` → `T-01-001`。空串 = 未发号（`task_key_mode=off` / 存量行）。
+            claim / delivery / reassign / decline 等任务接口的 taskId 都接受 task_key。
         phase_id: {type: string}
         title: {type: string}
         sequence: {type: integer}
@@ -6097,6 +6211,9 @@ components:
       properties:
         claim_id: {type: string}
         task_id: {type: string}
+        task_key:
+          type: string
+          description: 领取到的 Task 的可读编号（空串 = 未发号 / 存量行）
         fence: {type: integer}
         lease_expires_at_ms: {type: integer}
         state: {type: string}
