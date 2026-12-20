@@ -75,6 +75,14 @@ REQUIRED_LATEST_COLUMNS = {
     ("projects", "task_required"),
     # 053 · Task 生命周期：项目开关 auto_resolve_on_last_task（默认 1 = ON）
     ("projects", "auto_resolve_on_last_task"),
+    # 055 · 项目级 Review / QA 门禁开关（0.4.0 · 卡 7，默认 0 = OFF）
+    ("projects", "review_required"),
+    ("projects", "qa_required"),
+    # 054 · Issue 级门禁策略覆盖与判定人槽位（0.4.0）
+    ("issues", "review_policy"),
+    ("issues", "qa_policy"),
+    ("issues", "reviewer_uid"),
+    ("issues", "qa_uid"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。

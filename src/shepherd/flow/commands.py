@@ -75,6 +75,7 @@ from shepherd.flow import agent_run_context, agent_run_handoff, agent_run_lifecy
 from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import grant_policy
+from shepherd.flow import issue_gates
 from shepherd.flow import completion as flow_completion
 from shepherd.flow import db as flow_db
 from shepherd.flow import issues as issue_store
@@ -1806,40 +1807,79 @@ def update_project(
     credential: subjects.Credential | None,
     *,
     project_id: str,
-    operating_mode: str,
+    operating_mode: str | None = None,
+    review_required: bool | None = None,
+    qa_required: bool | None = None,
+    reason: str = "",
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """改项目运行模式（``PATCH /v1/projects/{projectId}``，``project:update`` = maintainer）。
+    """改项目运行模式 + 项目级 Review / QA 门禁开关（``PATCH /v1/projects/{projectId}``）。
 
-    本命令**只写** ``projects.operating_mode`` —— 不写 name / description
-    （那些仍走数据层 ``flow.projects.update_project``），也不消费模式语义：
-    「team 模式的完成策略怎么算」不在本批（ADR 已承认完成确认未落地）。
+    权限 ``project:update`` = maintainer / owner（#110）。只写三件事：
+
+    * ``projects.operating_mode``（``solo`` / ``team``，0.3.0 起）；
+    * ``projects.review_required`` / ``projects.qa_required``（0.4.0 · 卡 7 门禁开关，
+      布尔，默认 ``false`` = 关闭）。
+
+    不写 name / description（那些仍走数据层 ``flow.projects.update_project``），也不消费
+    模式语义。至少给一个字段；未给的字段不动；全部同值 ⇒ 200 且不写事件。
 
     判定顺序（顺序即判据）：
 
-    1. 值不合法 ⇒ 400 ``invalid_argument``（``reason=invalid_operating_mode``）——
-       在鉴权**之前**做形状校验：写错的值不应该先换来一条拒绝审计。
-    2. 凭据/账号不合法 ⇒ 401；项目不可见 / 不存在 / 非成员 ⇒ 404
-       （``_verify`` 第 3 级 fail closed，对外统一 ``project_hidden``）。
-    3. 是成员但角色不足 maintainer ⇒ 403 ``forbidden_role``（不降级成 404）。
+    1. 值不合法 ⇒ 400 ``invalid_argument``（``reason=invalid_operating_mode`` /
+       ``invalid_gate_switch``）—— 在鉴权**之前**做形状校验。
+    2. 凭据 / 账号不合法 ⇒ 401；项目不可见 / 不存在 / 非成员 ⇒ 404（``project_hidden``）。
+    3. 是成员但角色不足 maintainer ⇒ 403 ``forbidden_role``。
     4. 值未变 ⇒ 200，**不写事件、不动库**（幂等读回）。
+
+    门禁开关变更写 ``project.gate_policy_changed``（actor、old/new、reason、effective
+    policy）；已通过 / 已跳过的门禁是历史事实，后续打开不追溯（对在途尚未通过的门禁生效）。
     """
-    mode_s = str(operating_mode or "").strip()
-    if mode_s not in OPERATING_MODES:
+    if operating_mode is None and review_required is None and qa_required is None:
         return _fail(
             CODE_INVALID_ARGUMENT,
-            f"operating_mode 只能是 {' / '.join(OPERATING_MODES)}",
-            reason="invalid_operating_mode",
+            "至少要给一个项目设置字段（operating_mode / review_required / qa_required）",
+            reason="no_project_update_fields",
         )
+    mode_s: str | None = None
+    if operating_mode is not None:
+        mode_s = str(operating_mode or "").strip()
+        if mode_s not in OPERATING_MODES:
+            return _fail(
+                CODE_INVALID_ARGUMENT,
+                f"operating_mode 只能是 {' / '.join(OPERATING_MODES)}",
+                reason="invalid_operating_mode",
+            )
+    switch_updates: dict[str, int] = {}
+    for field, raw in (
+        ("review_required", review_required),
+        ("qa_required", qa_required),
+    ):
+        if raw is None:
+            continue
+        if not isinstance(raw, bool):
+            return _fail(
+                CODE_INVALID_ARGUMENT,
+                f"{field} 只能是布尔 true / false",
+                reason="invalid_gate_switch",
+                field=field,
+            )
+        switch_updates[field] = 1 if raw else 0
+    reason_s = str(reason or "").strip()
     project_s = str(project_id or "").strip()
     if not project_s:
         return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
     now = _now(now_ms)
-    body = {"project_id": project_s, "operating_mode": mode_s}
+    body = {
+        "project_id": project_s,
+        "operating_mode": mode_s,
+        **switch_updates,
+        "reason": reason_s,
+    }
     try:
         # 老库补列：启动侧 ensure_schema 已跑过就是空操作；API 单独起在旧库上时
         # 由这里自愈（与 create_issue 传 flow 时同一手法，绝不手写 ALTER）。
@@ -1854,7 +1894,8 @@ def update_project(
             if not subject.verified:
                 return _from_subject(subject)
             row = work.execute(
-                "SELECT id, name, project_key, created_at, operating_mode, display_name"
+                "SELECT id, name, project_key, created_at, operating_mode, display_name,"
+                " review_required, qa_required"
                 " FROM projects WHERE id = ?",
                 (project_s,),
             ).fetchone()
@@ -1866,11 +1907,26 @@ def update_project(
                 return early
 
             before = str(row["operating_mode"] or "").strip() or "solo"
-            changed = before != mode_s
+            mode_changed = mode_s is not None and before != mode_s
+            assignments: list[str] = []
+            params: list[Any] = []
+            if mode_changed:
+                assignments.append("operating_mode = ?")
+                params.append(mode_s)
+            switch_changes: dict[str, tuple[bool, bool]] = {}
+            for field, new_value in switch_updates.items():
+                old_value = bool(int(row[field] or 0))
+                if old_value != bool(new_value):
+                    switch_changes[field] = (old_value, bool(new_value))
+                    assignments.append(f"{field} = ?")
+                    params.append(new_value)
+            changed = mode_changed or bool(switch_changes)
             if changed:
                 work.execute(
-                    "UPDATE projects SET operating_mode = ? WHERE id = ?", (mode_s, project_s)
+                    f"UPDATE projects SET {', '.join(assignments)} WHERE id = ?",
+                    (*params, project_s),
                 )
+            if mode_changed:
                 _emit(
                     work,
                     "project.operating_mode_changed",
@@ -1883,6 +1939,35 @@ def update_project(
                     idempotency_key=idempotency_key,
                     now_ms=now,
                 )
+            for field, (old_value, new_value) in switch_changes.items():
+                gate_key = "review" if field == "review_required" else "qa"
+                _emit(
+                    work,
+                    "project.gate_policy_changed",
+                    "project",
+                    project_s,
+                    subject=subject,
+                    project_id=project_s,
+                    payload={
+                        "gate_key": gate_key,
+                        "from": old_value,
+                        "to": new_value,
+                        "reason": reason_s,
+                        "actor": subject.uid,
+                        # 项目开关即 inherit Issue 的有效值（Issue 级 require / skip 覆盖它）
+                        "effective": {"required": new_value, "source": "project"},
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            final_mode = mode_s if mode_changed else before
+            final_review = switch_updates.get(
+                "review_required", 1 if bool(int(row["review_required"] or 0)) else 0
+            )
+            final_qa = switch_updates.get(
+                "qa_required", 1 if bool(int(row["qa_required"] or 0)) else 0
+            )
             result = CommandResult(
                 True,
                 "",
@@ -1891,7 +1976,9 @@ def update_project(
                     "id": project_s,
                     "name": str(row["name"] or ""),
                     "project_key": str(row["project_key"] or ""),
-                    "operating_mode": mode_s,
+                    "operating_mode": final_mode,
+                    "review_required": bool(final_review),
+                    "qa_required": bool(final_qa),
                     "role": subject.project_role,
                     # 042：与 GET /v1/projects、POST …/rename 同一投影（显示名一起回）
                     "display_name": str(row["display_name"] or ""),
@@ -4660,6 +4747,243 @@ def update_issue(
         return _fail(CODE_INVALID_ARGUMENT, f"约束冲突：{exc}")
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# ①d Issue 级门禁策略覆盖（PATCH /v1/issues/{issueId}/gate-policy，0.4.0 · 卡 7）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: Issue 门禁策略字段（review_policy / qa_policy）+ 必填 reason（审计）。
+ISSUE_GATE_POLICY_FIELDS: tuple[str, ...] = ("review_policy", "qa_policy", "reason")
+
+
+def update_issue_gate_policy(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    review_policy: str | None = None,
+    qa_policy: str | None = None,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改 Issue 级门禁覆盖（``PATCH /v1/issues/{issueId}/gate-policy``，0.4.0 · 卡 7）。
+
+    ``review_policy`` / ``qa_policy`` ∈ ``inherit`` / ``require`` / ``skip``（默认
+    ``inherit``）。**仅项目管理员**（maintainer / owner）可改 —— 普通经办人不能跳过
+    门禁（403 ``forbidden_role``，复用 ``issue:gate_decide`` 维护者档）；``reason`` 必填。
+
+    判定顺序（顺序即判据）：
+
+    1. 形状：至少给一个策略字段；取值非法 / 空 reason ⇒ 400（在鉴权前，不换拒绝审计）。
+    2. 凭据 / 账号 / 归属；非成员 / 项目不存在 ⇒ 404 ``story_not_found``（不区分）。
+    3. 角色不足 maintainer ⇒ 403 ``forbidden_role``。
+    4. 同值 no-op ⇒ 200 ``changed=false``，不写库、不写事件。
+    5. 变更 ⇒ 落列 + ``revision+1`` + 每道变化的门禁写一条 ``issue.gate_policy_changed``
+       （actor、gate_key、from/to、reason、effective = 新策略按项目开关解析出的有效值）。
+    6. 变更后对**此刻正处在待判位置**且已不生效的门禁补记 ``skipped``（``only_at_position``）：
+       已经通过 / 已经跳过的门禁是历史事实，不回溯；后续把开关打开只对尚未通过的门禁
+       与新 Issue / 显式 reopen 之后的快照生效。
+    """
+    issue_s = str(issue_id or "").strip()
+    if not issue_s:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填", reason="issue_id_required")
+    if review_policy is None and qa_policy is None:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "至少要给一个门禁策略字段（review_policy / qa_policy）",
+            reason="no_gate_policy",
+        )
+    normalized: dict[str, str] = {}
+    for field, raw in (("review_policy", review_policy), ("qa_policy", qa_policy)):
+        if raw is None:
+            continue
+        if not isinstance(raw, str):
+            return _fail(
+                CODE_INVALID_ARGUMENT,
+                f"{field} 只能是 {' / '.join(issue_gates.POLICIES)}",
+                reason="invalid_gate_policy",
+                field=field,
+            )
+        try:
+            normalized[field] = issue_gates.normalize_policy(raw)
+        except issue_gates.IssueGateError as exc:
+            return _fail(
+                CODE_INVALID_ARGUMENT, str(exc), reason="invalid_gate_policy", field=field
+            )
+    reason_s = str(reason or "").strip()
+    if not reason_s:
+        return _fail(
+            flow_lifecycle.CODE_REASON_REQUIRED,
+            "改门禁策略必须给出 reason（为什么跳过 / 要求这道门）",
+            issue_id=issue_s,
+        )
+    now = _now(now_ms)
+    body = {"issue_id": issue_s, **normalized, "reason": reason_s}
+    try:
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_issue_gate_policy")
+            if broken is not None:
+                return broken
+            alive = flow_db._alive_filter(work)
+            row = work.execute(
+                f"SELECT * FROM issues WHERE (id = ? OR issue_key = ?){alive} LIMIT 1",
+                (issue_s, issue_s.upper()),
+            ).fetchone()
+            if row is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_s}")
+            internal_id = str(row["id"] or "")
+            project = subjects.project_of_story(work, internal_id)
+            if not project:
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "Issue 未挂项目：无法按项目角色判定门禁策略编辑权（先补 project_id）",
+                    issue_id=internal_id,
+                )
+            # 门禁策略 = 调度 / 放行档：复用 issue:gate_decide（maintainer / owner）。
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project, action="issue:gate_decide"
+            )
+            if not subject.verified:
+                if subject.code in (
+                    subjects.CODE_FORBIDDEN_PROJECT,
+                    CODE_PROJECT_NOT_FOUND,
+                ):
+                    return _fail(
+                        CODE_STORY_NOT_FOUND,
+                        f"issue={issue_s}",
+                        failed_level=subject.failed_level,
+                    )
+                return _from_subject(subject)
+            key, early = _idem_begin(
+                work, credential, "update_issue_gate_policy", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(row)
+            old_policies = {
+                "review_policy": issue_gates.policy_of(row, issue_gates.GATE_REVIEW),
+                "qa_policy": issue_gates.policy_of(row, issue_gates.GATE_QA),
+            }
+            new_policies = dict(old_policies)
+            new_policies.update(normalized)
+            policy_changes: dict[str, tuple[str, str]] = {
+                field: (old_policies[field], new_policies[field])
+                for field in normalized
+                if old_policies[field] != new_policies[field]
+            }
+            if not policy_changes:
+                projection = issue_gates.gate_projection(work, internal_id, row)
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "issue_id": internal_id,
+                        "issue_key": str(row["issue_key"] or ""),
+                        "status": str(row["status"] or ""),
+                        "review_policy": new_policies["review_policy"],
+                        "qa_policy": new_policies["qa_policy"],
+                        "gate_policy": projection["gate_policy"],
+                        "changed": False,
+                        "revision": current,
+                    },
+                    revision=current,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            updated = work.execute(
+                "UPDATE issues SET review_policy = ?, qa_policy = ?,"
+                " revision = revision + 1, updated_at = datetime('now', 'localtime')"
+                " WHERE id = ? AND revision = ?",
+                (new_policies["review_policy"], new_policies["qa_policy"], internal_id, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(
+                    CODE_VERSION_CONFLICT, "Issue 在判定后被改动", current_revision=current
+                )
+
+            for field, (old_value, new_value) in policy_changes.items():
+                gate_key = "review" if field == "review_policy" else "qa"
+                switch_on = issue_gates.project_switch_on(work, project, gate_key)
+                if new_value == issue_gates.POLICY_INHERIT:
+                    effective = {"required": switch_on, "source": "project"}
+                else:
+                    effective = {
+                        "required": new_value == issue_gates.POLICY_REQUIRE,
+                        "source": "issue",
+                    }
+                _emit(
+                    work,
+                    "issue.gate_policy_changed",
+                    "issue",
+                    internal_id,
+                    subject=subject,
+                    project_id=project,
+                    before_rev=current,
+                    after_rev=current + 1,
+                    payload={
+                        "gate_key": gate_key,
+                        "from": old_value,
+                        "to": new_value,
+                        "reason": reason_s,
+                        "actor": subject.uid,
+                        "effective": effective,
+                        "project_switch": switch_on,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+
+            fresh = work.execute(
+                "SELECT * FROM issues WHERE id = ?", (internal_id,)
+            ).fetchone()
+            # 跳过留痕：只记此刻正处在待判位置的门禁（已通过 / 已跳过的历史事实不改写）。
+            issue_gates.record_skips(
+                work,
+                internal_id,
+                fresh,
+                actor_uid=subject.uid,
+                actor_kind=subject.kind,
+                actor_owner_uid=subject.owner_uid,
+                reason=reason_s,
+                now_ms=now,
+                before_rev=current + 1,
+                after_rev=current + 1,
+                only_at_position=True,
+            )
+            projection = issue_gates.gate_projection(
+                work, internal_id, fresh if fresh is not None else row
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "issue_id": internal_id,
+                    "issue_key": str(row["issue_key"] or ""),
+                    "status": str(row["status"] or ""),
+                    "review_policy": new_policies["review_policy"],
+                    "qa_policy": new_policies["qa_policy"],
+                    "gate_policy": projection["gate_policy"],
+                    "changed": True,
+                    "revision": current + 1,
+                },
+                revision=current + 1,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, f"约束冲突：{exc}")
+
+
 #: 改派响应的三个事实（契约 ``/v1/tasks/{taskId}/reassign`` 的 200 schema）。
 _REASSIGN_FIELDS = ("inherited", "base_ref", "handoff_commit")
 
@@ -5682,6 +6006,8 @@ def _maybe_auto_resolve_issue(
             expected_revision=current,
             surface="flow.commands.auto_resolve",
             now_ms=now,
+            actor_uid=SYSTEM_SUBJECT.uid,
+            actor_kind=SYSTEM_SUBJECT.kind,
         )
     except gate_results.GateDecisionError as exc:
         outcome["skipped"] = exc.code
@@ -8283,6 +8609,9 @@ def complete(
                     expected_revision=current,
                     surface="flow.commands.complete",
                     now_ms=now,
+                    actor_uid=subject.uid,
+                    actor_kind=subject.kind,
+                    actor_owner_uid=subject.owner_uid,
                 )
             except gate.GateBlocked as blocked:
                 gate_result = blocked.result

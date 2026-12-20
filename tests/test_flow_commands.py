@@ -176,6 +176,9 @@ def test_seven_commands_happy_path_and_events(world):
         "issue.assigned",
         "delivery.submitted",
         "acceptance.decided",
+        # 0.4.0 门禁默认关：resolved 时补记 review/qa 两条跳过留痕
+        "issue.gate_skipped",
+        "issue.gate_skipped",
         "issue.resolved",
         "story.completed",  # deprecated alias（0.1.x 兼容期，0.2 删除）
         "story.archived",

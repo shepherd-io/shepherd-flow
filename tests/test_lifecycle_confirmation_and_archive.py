@@ -436,7 +436,12 @@ def test_reopen_then_confirm_again(env):
     done = la.confirm_done(env.conn, iid, actor_uid=VERIFIER, actor_owner_uid=HUMAN2)
     assert done["status"] == "done"
     assert env.row(iid)["reopen_count"] == 1
-    assert env.actions() == ["issue.reopened", "issue.done"]
+    assert env.actions() == [
+        "issue.reopened",
+        "issue.gate_skipped",
+        "issue.gate_skipped",
+        "issue.done",
+    ]
 
 
 def test_reopen_on_done_is_already_terminal(env):

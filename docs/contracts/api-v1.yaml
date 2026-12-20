@@ -2120,6 +2120,42 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/issues/{issueId}/gate-policy:
+    patch:
+      tags: [lifecycle]
+      summary: Issue 级门禁策略覆盖（0.4.0 · 卡 7）
+      description: |
+        修改 Issue 级 `review_policy` / `qa_policy`（`inherit` / `require` / `skip`）。
+
+        - **仅项目管理员**（`maintainer` / `owner`）可改；普通经办人 ⇒ 403 `forbidden_role`。
+        - `reason` 必填（`reason_required`）；策略取值非法 ⇒ 400 `invalid_argument`。
+        - 同值 ⇒ 200 `changed=false`（不涨 revision、不写事件）。
+        - 变更写 `issue.gate_policy_changed`（actor、gate_key、from/to、reason、effective）。
+        - 已通过 / 已跳过的门禁是历史事实，不回溯；关闭只影响尚未通过的门禁。
+        - 此刻已不生效且正处在待判位置的门禁补记 `decision=skipped` + `issue.gate_skipped`；
+          跳过**不**进入对应 pass 状态。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/IssueGatePolicyInput"}
+      responses:
+        "200":
+          description: 策略已更新（或同值 no-op / 幂等重放）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueGatePolicyResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
   /v1/issues/{issueId}/assign:
     post:
       tags: [lifecycle]
@@ -5682,6 +5718,17 @@ components:
           type: boolean
         auto_resolve_on_last_task:
           type: boolean
+        review_required:
+          type: boolean
+          description: >-
+            项目级 Review 门禁开关（0.4.0 · 卡 7）—— 默认 false（关）；由 maintainer /
+            owner 经 `PATCH /v1/projects/{projectId}` 维护。Issue 级 `review_policy`
+            非 inherit 时覆盖它。缺列的老库 / 脏值读侧兜底为 false。
+        qa_required:
+          type: boolean
+          description: >-
+            项目级 QA 门禁开关（0.4.0 · 卡 7）—— 默认 false（关）；Issue 级
+            `qa_policy` 非 inherit 时覆盖它。
 
     ProjectTaskSettingsResult:
       type: object
@@ -5713,13 +5760,27 @@ components:
 
     ProjectUpdateInput:
       type: object
-      required: [operating_mode]
       additionalProperties: false
+      anyOf:
+        - required: [operating_mode]
+        - required: [review_required]
+        - required: [qa_required]
       properties:
         operating_mode:
           type: string
           enum: [solo, team]
           description: 目标模式。与当前值相同 ⇒ 200 且不写事件（幂等读回）。
+        review_required:
+          type: boolean
+          description: >-
+            项目级 Review 门禁开关（0.4.0 · 卡 7，默认 false）；变更写
+            `project.gate_policy_changed`（actor、old/new、reason、effective policy）。
+        qa_required:
+          type: boolean
+          description: 项目级 QA 门禁开关（0.4.0 · 卡 7，默认 false）。
+        reason:
+          type: string
+          description: 门禁开关变更原因（写进 `project.gate_policy_changed` payload）
 
     ProjectDisplayNameInput:
       type: object
@@ -5993,7 +6054,11 @@ components:
           description: Issue 级 QA 门禁策略（`inherit` = 跟随项目开关）。
         gate_policy:
           type: object
-          description: 每道门禁的**生效**策略与来源（`review` / `qa`）。
+          description: >-
+            每道门禁的**生效**策略与来源（`review` / `qa`）。每项含 `required` /
+            `source`（`issue` | `project`）/ `policy` / `skipped` / `decider_uid`；
+            `skipped=true` 表示当前交付快照上该门禁已被跳过（`decision=skipped`，
+            历史事实 —— 后续打开项目开关或改成 `require` 都不追溯）。
         issue_gates:
           type: object
           description: 每道门禁在当前交付快照上的最新有效结论 + 历史摘要。
@@ -6203,6 +6268,50 @@ components:
         qa_uid:
           type: string
           description: Issue 级 QA 门禁判定人；缺省 = 不改，空串 = 清空（须项目管理员）
+
+    IssueGatePolicyInput:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      anyOf:
+        - required: [review_policy]
+        - required: [qa_policy]
+      properties:
+        review_policy:
+          type: string
+          enum: [inherit, require, skip]
+          description: Issue 级 Review 门禁策略（inherit = 跟随项目开关）。
+        qa_policy:
+          type: string
+          enum: [inherit, require, skip]
+          description: Issue 级 QA 门禁策略。
+        reason:
+          type: string
+          minLength: 1
+          description: 变更原因（必填；写进 `issue.gate_policy_changed` payload）
+
+    IssueGatePolicyResult:
+      type: object
+      required:
+        - issue_id
+        - issue_key
+        - status
+        - review_policy
+        - qa_policy
+        - gate_policy
+        - changed
+        - revision
+      properties:
+        issue_id: {type: string}
+        issue_key: {type: string}
+        status: {type: string}
+        review_policy: {type: string, enum: [inherit, require, skip]}
+        qa_policy: {type: string, enum: [inherit, require, skip]}
+        gate_policy:
+          type: object
+          description: 每道门禁的生效策略与来源（同 IssueDetail.gate_policy）。
+        changed: {type: boolean}
+        revision: {type: integer}
 
     IssueUpdateResult:
       type: object
