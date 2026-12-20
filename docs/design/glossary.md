@@ -6,7 +6,8 @@
 ## 一句话模型
 
 > **Issue（工作项）** 是容器，`type` 决定它是需求还是缺陷；**Task（任务）** 是执行单元，
-> 承载领取与交付；**Phase（阶段）** 是任务的排序分组；联调验收在 Flow Gate，最终完成确认在 Issue 生命周期。
+> 承载领取与交付；**Phase（阶段）** 是任务的排序分组；联调验收在 Flow Gate，Issue 级 Review / QA
+> 是生命周期层的顺序门禁（0.4.0），最终完成确认在 Issue 生命周期。
 
 ## 层级
 
@@ -18,6 +19,7 @@ Project（项目）
     │       ├── Claim（领取 / 租约）
     │       └── Delivery（交付）
     ├── Flow Gate（联调验收，可选，按 Flow 绑定）
+    ├── Issue Gate（Review / QA 顺序门禁，0.4.0）
     └── parent_issue_id（可选，bug → 所属需求）
 ```
 
@@ -43,7 +45,13 @@ Project（项目）
 - **Assignee（经办人）** —— 当前执行责任人；同一时刻只有一个，为空表示未分配
 - **Verifier（完成确认人）** —— 协作模式下的最终完成确认责任人；必须独立于经办人。个人模式没有独立完成确认人，由人类 Issue owner 确认
 - **Integrator（联调验收人）** —— Flow 角色，不是生命周期角色；负责联调验收 Gate 的 `pass` / `rework`，不能直接写 Issue `done`
-- **Current responsible（当前负责人）** —— 由状态与角色派生的只读投影，不是第六种角色
+- **Reviewer（评审人）** —— Issue 级 Review 门禁的判定人，槽位 `issues.reviewer_uid`（0.4.0 设计基线）；不是 Flow `assignee_role`，不进入 `ROLE_ORDER`，不是通用 `issue_roles`；只判 Review 的 `pass` / `rework`，不能写 `done`
+- **QA（质量门禁人）** —— Issue 级 QA 门禁的判定人，槽位 `issues.qa_uid`（0.4.0 设计基线）；排在 Review 之后，只判 QA 的 `pass` / `rework`，不能写 `done`
+- **Issue Gate（Issue 级门禁）** —— 生命周期层的顺序门禁 `review -> qa`（0.4.0 设计基线）；`pass` 分别进入 `reviewed` / `accepted`，`rework` 进 `reopen`；结论只追加、绑定交付快照，返工后旧 `pass` 失效。区别于 Flow Gate（联调验收）
+- **First Owner（第一责任人）** —— 首个领取该 Issue 任意 Task 的人；记录 `first_owner_uid` / `first_owner_at_ms`，不可变（0.4.0 设计基线）；Issue 无 `assignee` 时自动设 `assignee`，转交不改第一责任人；不阻断其他 Task claim、不改变 Issue 状态、不进 `ROLE_ORDER`、不授予权限
+- **PR（集成 PR）** —— Issue 级集成产物，不是 Task / Flow 步骤 / 门禁状态（0.4.0 设计基线）；`resolved` 时 ready，Review 通过后合并，QA 验证合并后的集成产物 / staging；默认一个 Issue 一个集成 PR，可多 PR
+- **Gate switch（门禁开关）** —— 项目级 `review_required` / `qa_required`（默认关闭）+ Issue 级 `inherit` / `require` / `skip`（默认 `inherit`）（0.4.0 设计基线）；有效值以 Issue 覆盖优先；已通过 / 已跳过的门禁不回溯，跳过不进状态
+- **Current responsible（当前负责人）** —— 由状态与角色派生的只读投影，不是第六种角色；`resolved` / `reviewed` / `accepted` 分别投影到下一道生效门禁的判定人（Reviewer / QA）或 Verifier
 - **Lifecycle definition（生命周期定义）** —— 一组状态、迁移、角色与完成策略的版本化定义；需求、Bug 各自绑定，不再共用全局状态枚举
 - **Lifecycle version（生命周期版本）** —— 已发布、不可变的状态机快照；Issue 创建时固定版本，编辑只影响新 Issue
 - **Execution Flow（执行 Flow）** —— 「一件事怎么做」的可复用方法，包含步骤、检查点、工具与拆解建议；可以绑定在 Issue、Phase 或 Task 上，不定义 Issue 状态
@@ -51,13 +59,13 @@ Project（项目）
 - **Sub Flow（子 Flow）** —— 绑定在 Phase / Task 上的补充方法，0..n；只负责该作用域内部的做法，不改变 Issue 生命周期，也不改变主 Flow 已切好的阶段边界
 - **Flow binding（Flow 绑定）** —— 把某个 Flow 版本绑定到 issue / phase / task 作用域，独立固定版本；必须有 `binding_role=primary|sub`，不能平铺
 - **Integration acceptance（联调验收）** —— Flow 里的执行门禁，检查多个 Task / 多个角色的产出能否协同工作；可以 `pass` / `rework`，不改变 Issue 状态，不是独立 Task
-- **Completion confirmation（完成确认）** —— Issue 从 `resolved` 到 `done`（通过）或 `reopen`（打回）的生命周期迁移；最终收口，不是联调验收
+- **Completion confirmation（完成确认）** —— Issue 从 `accepted`（门禁全部未生效时也可从 `resolved` / `reviewed`）到 `done`（通过）或 `reopen`（打回）的生命周期迁移；最终收口，不是联调验收，也不是 Issue 级 Review / QA 门禁
 - **Operating mode（运行模式）** —— `solo` 个人模式 / `team` 协作模式；决定完成守则由人类确认还是独立完成确认人执行
 - **Archive（归档）** —— 生命周期标记 `archived_at`，不是业务状态；`done` / `closed` 进入终态时自动写，人工提前归档也可写
 - **Delivery（交付）** —— 一次不可变的交付快照（artifacts / env / commands + 摘要）
-- **Acceptance（验收）** —— 广义词，必须带限定：`Integration acceptance`（Flow Gate）或 `Completion confirmation`（Lifecycle）。不再用裸词表示单一动作
+- **Acceptance（验收）** —— 广义词，必须带限定：`Integration acceptance`（Flow Gate）、Issue 级 Review / QA 门禁（Issue Gate）或 `Completion confirmation`（Lifecycle）。不再用裸词表示单一动作
 - **Claim / Lease / Fence（领取 / 租约 / 栅栏）** —— 执行权与防并发
-- **Gate（门禁）** —— 阻断检查；`Flow Gate` 是联调验收门禁，`release gate` 是发布/完成门禁，两者不是同一个东西
+- **Gate（门禁）** —— 阻断检查；`Flow Gate` 是联调验收门禁，`Issue Gate` 是 Issue 级 Review / QA 顺序门禁（0.4.0），`release gate` 是发布/完成门禁，三者不是同一个东西
 
 ### 工作项状态（默认生命周期种子）
 
@@ -71,13 +79,17 @@ Project（项目）
 > Task 为四态 `open` / `assigned` / `in_progress` / `resolved`，历史 `done` 迁移为
 > `legacy_done`（历史保留名，不是第五态，仍读作完成）。
 > 需求与 Bug 各自绑定独立生命周期，下面只是两份初始种子当前相同的内容，不是全局枚举。
+> **0.4.0 设计基线**把 Issue 生命周期扩为十个状态（新增 `reviewed` / `accepted`）并加入 Issue 级
+> Review / QA 顺序门禁；目前只有文档、尚未实现，完整规则见 [工作项状态与角色](work-item-status-and-roles.md) §三。
 
 - `open` —— 待开始，还没有经办人
 - `assigned` —— 已分配，有经办人但尚未开始
 - `in_progress` —— 进行中
-- `resolved` —— 执行完成、联调验收通过，等待完成确认
+- `resolved` —— 已解决：执行完成（所有必需 Task resolved + 联调 Gate pass），等待 Issue 级门禁或完成确认；状态按已通过的 Gate 递增，`resolved` 后先过 Review（0.4.0）
+- `reviewed` —— 已评审：Issue 级 Review 门禁通过，等待 QA（0.4.0 设计基线）
+- `accepted` —— 已验收：Issue 级 QA 门禁通过（Review 已通过或按策略跳过），等待完成确认（0.4.0 设计基线）
 - `done` —— 完成确认通过，终态
-- `reopen` —— 重新打开，完成确认发现问题打回经办人
+- `reopen` —— 重新打开：Review / QA 判 `rework` 或完成确认不通过，打回经办人
 - `refused` —— 已拒绝，经办人判定无需处理，等待完成确认人确认
 - `closed` —— 已关闭，拒绝结论被确认，终态
 - `archived` —— 历史兼容状态；新模型用 `archived_at` 表示归档，不作为业务状态
