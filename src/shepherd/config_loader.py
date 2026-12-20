@@ -243,6 +243,12 @@ DEFAULT_CONFIG: dict = {
             "enabled": True,
             "max_concurrent": 3,
         },
+        # ── knock 消费 · Knock consumer（docs/contracts/a2a-contract.md）──
+        # gateway 进程内的 knock 轮询线程：缺省开、30s；enabled=false ⇒ 不起线程。
+        "knock": {
+            "enabled": True,
+            "poll_interval": 30,
+        },
         # ── 学习复盘 · Learning review（docs/design/learning-loop.md §6）──
         # 默认值**只写在这里**（单一真源）。团队复盘（scope=team）是同一 review
         # 执行体的第二个作用域：按天在 controller profile 上执行；缺省关闭 ⇒
