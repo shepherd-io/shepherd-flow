@@ -15,7 +15,7 @@
 实现：`src/shepherd/schema_baseline.py`
 
 - `MIN_SUPPORTED_SCHEMA = 43` —— 升级支持窗口的下限。
-- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 051）。
+- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 056）。
 - `detect_flow_schema(path=None)` —— 返回 `FlowSchemaDetection(state, reason, missing_markers, detail)`；`path` 省略时取 `paths.py::get_flow_db_path`。
 
 四态（`state` / `reason`）：
@@ -63,7 +63,7 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
   - 错误信封 details：`baseline_version=43`、`detected`（状态）、`reason`、`upgrade_hint`（unsupported: "先升级到 0.2.0 再升级当前版本"），可选 `missing_markers`；不含库路径、凭据或内部细节。`flow/credentials.py::ensure_schema(conn)` 只是写侧补列兜底（不属初始化/迁移入口），不在闸门范围内。
   - API readiness（`python -m shepherd.api --check` / `/ready`）：`unsupported` / `unknown` ⇒ `ready=false`、`error_code=schema_unsupported`、`details` 同上（另有只含状态/原因/基线号的 `schema_baseline` 摘要）；`python -m shepherd.api` 在监听前自检并以非 0 退出，不静默起服务。
 - **CI 门禁（B0-c，已落地）**：
-  - **PR 门禁（升级支持窗口）**：`.github/workflows/tests.yml` 的独立 job **`migration-window`**（可见 check 名，不依赖 shard 分配、不藏在注释里）运行 `tests/test_migration_upgrade_window.py`：043 / 049 快照 → 当前 `flow/db.py::ensure_schema()` → latest（051），断言 latest 必需对象齐全、表列 / 索引 / 触发器与全新 latest 库一致、存量行业务行不丢（含 044 重建的 `delivery_manifests` / `acceptance_tasks`）、第二次 `ensure_schema()` 幂等；同时覆盖低于基线的库（去掉 043 标记的 043 快照、0.2.0 之前形态的旧库、残缺库）被 `schema_unsupported` 拒绝且不落任何部分 DDL，以及 043 / 049 不被误判 unsupported。
+  - **PR 门禁（升级支持窗口）**：`.github/workflows/tests.yml` 的独立 job **`migration-window`**（可见 check 名，不依赖 shard 分配、不藏在注释里）运行 `tests/test_migration_upgrade_window.py`：043 / 049 快照 → 当前 `flow/db.py::ensure_schema()` → latest（056），断言 latest 必需对象齐全、表列 / 索引 / 触发器与全新 latest 库一致、存量行业务行不丢（含 044 重建的 `delivery_manifests` / `acceptance_tasks`）、第二次 `ensure_schema()` 幂等；同时覆盖低于基线的库（去掉 043 标记的 043 快照、0.2.0 之前形态的旧库、残缺库）被 `schema_unsupported` 拒绝且不落任何部分 DDL，以及 043 / 049 不被误判 unsupported。
   - **历史链路审计（001 → latest，非 PR 门禁）**：`scripts/flow-db-migration-audit-001.py` 在空库上按序执行 001 → latest 全部迁移文件（首轮 applied 与迁移目录一致、第二次 `run_all()` 为空、账本完整、关键表存在）；由 `.github/workflows/migration-audit.yml` 在 `schedule`（夜间）与 `workflow_dispatch`（手动）触发。它**不再**是日常 PR 门禁——`< 043` 的 flow.db 本就会被启动闸门拒绝，历史迁移链只需要周期性审计。
   - **真实 tag 复验**：`scripts/flow-db-upgrade-reverify.py --tag v0.2.0 --tag v0.3.0` 用 `git archive <tag> src` 取 tag 自己的代码建空 flow.db，再用当前 `ensure_schema()` 连跑两次并对全新 latest 库做结构对齐；该脚本同样挂在 `migration-audit.yml`（`workflow_dispatch` + 夜间）。实测记录（当前 latest = 050）：
     - `v0.2.0`（`b95dd17c7d23`，tag 产品 schema 043）：objects 127 → 163（+36），第二次 `ensure_schema()` 幂等，结构与全新 latest 一致；
@@ -74,6 +74,7 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
   - **0.4.0 schema 增量（进行中）**：flow.db 迁移 `052_task_key.sql` —— `flow_tasks.task_key TEXT NULL` / `flow_tasks.project_id TEXT NOT NULL DEFAULT ''`（部分唯一索引 `idx_ft_task_key ON flow_tasks(project_id, task_key) WHERE task_key IS NOT NULL`、触发器 `trg_task_key_immutable`）；`project_task_seq(project_id PRIMARY KEY, next_value INTEGER)`；项目设置四列 `projects.task_key_mode TEXT NOT NULL DEFAULT 'auto'` / `projects.task_key_prefix TEXT NOT NULL DEFAULT 'T'` / `projects.task_key_padding INTEGER NOT NULL DEFAULT 3` / `projects.task_required INTEGER NOT NULL DEFAULT 1`（纯追加列、无 CHECK，合法值由 `flow/task_keys.py` 写侧校验、读侧 `*_of` 兜底）。`flow/db.py::_RUNTIME_COLUMN_DDL` / `RUNTIME_REQUIRED_TABLES` / `ensure_task_key_columns` 与迁移同构。
   - **0.4.0 schema 增量（进行中）**：flow.db 迁移 `053_task_lifecycle.sql` —— 只加一列 `projects.auto_resolve_on_last_task INTEGER NOT NULL DEFAULT 1`（默认 **ON**；Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构；写侧校验 / 读侧缺列兜底走 `flow/task_lifecycle.py`（`normalize_auto_resolve_on_last_task` / `auto_resolve_on_last_task_of`）。
   - **0.4.0 schema 增量（进行中）**：flow.db 迁移 `055_project_gate_switches.sql` —— 只加两列 `projects.review_required` / `projects.qa_required INTEGER NOT NULL DEFAULT 0`（项目级 Review / QA 门禁开关，默认 **OFF**；无 CHECK，合法值由 `flow/issue_gates.py` 写侧校验、读侧 `project_switch_of` / `project_switch_on` 兜底为关）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构；写面为 `PATCH /v1/projects/{projectId}`（maintainer / owner）与 `PATCH /v1/issues/{issueId}/gate-policy`（Issue 级 `review_policy` / `qa_policy`，054 已加列）。
+  - **0.4.0 schema 增量（进行中）**：flow.db 迁移 `056_issue_business_line.sql` —— 只加两列 `issues.business_line_key TEXT NOT NULL DEFAULT ''` / `issues.business_line_digest TEXT NOT NULL DEFAULT ''`（0.4.0 · 卡 8 / #267：Issue 侧业务线分类单值 + 绑定时刻定义摘要快照；无 CHECK，合法 key 由 `flow/commands.py` 写侧校验 `load_definition`、读侧缺列兜底为空串）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构；定义仍跨项目复用（无 project_id / 无层级 / 不追溯）。
 
 ## 五、验证
 

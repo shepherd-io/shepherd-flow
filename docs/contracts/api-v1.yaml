@@ -543,6 +543,11 @@ paths:
         - name: type
           in: query
           schema: {type: string, enum: [story, bug], description: 按工作项类型过滤}
+        - name: business_line_key
+          in: query
+          schema:
+            type: string
+            description: "按业务线分类过滤（0.4.0 · #267）；空 = 不过滤"
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
@@ -6052,6 +6057,18 @@ components:
           type: string
           enum: [inherit, require, skip]
           description: Issue 级 QA 门禁策略（`inherit` = 跟随项目开关）。
+        # 0.4.0 · #267 · Issue 侧业务线分类（定义仍跨项目复用，按 key 引用）
+        business_line_key:
+          type: string
+          description: >-
+            Issue 的业务线分类（**单值**，0.4.0）。key 指向跨项目复用的仓库 YAML 定义
+            （L1/L2/L3 分层；定义上不加 `project_id`）。空串 = 未分类（不伪造）。
+            变更不追溯改写主 Flow 绑定快照（组装后的实例就是那条绑定）。
+        business_line_digest:
+          type: string
+          description: >-
+            绑定那一刻的业务线定义内容指纹（sha256 前 16 位，审计用摘要快照）。
+            读侧**不现算** —— 定义事后改了，已有 Issue 的摘要不变。
         gate_policy:
           type: object
           description: >-
@@ -6234,6 +6251,12 @@ components:
         qa_uid:
           type: string
           description: Issue 级 QA 门禁判定人（0.4.0）。权限与 `verifier_uid` 同档。
+        business_line_key:
+          type: string
+          description: >-
+            Issue 的业务线分类（0.4.0 · #267；单值）。须为已定义业务线 —— 未知 key ⇒
+            400 `invalid_argument`（`details.reason=unknown_business_line`）。没给 `flow`
+            时用该业务线的骨架（skeleton）当默认流程（显式 `flow` 优先）。
 
     IssueUpdateInput:
       type: object
@@ -6268,6 +6291,14 @@ components:
         qa_uid:
           type: string
           description: Issue 级 QA 门禁判定人；缺省 = 不改，空串 = 清空（须项目管理员）
+        # 0.4.0 · #267 · Issue 业务线分类：缺省 = 不改；空串 = 清回未分类
+        business_line_key:
+          type: string
+          description: >-
+            Issue 的业务线分类（单值；0.4.0 · #267）。缺省 = 不改；空串 = 清回未分类；
+            非空 = 须为已定义业务线（未知 ⇒ 400 `invalid_argument` /
+            `details.reason=unknown_business_line`）。只改分类，不动主 Flow 绑定快照；
+            变化写 `issue.business_line_changed` 事件（{from, to, digest, reason, actor}）。
 
     IssueGatePolicyInput:
       type: object
@@ -6328,6 +6359,9 @@ components:
         verifier_uid: {type: string, description: 完成确认人（编辑后回显）}
         reviewer_uid: {type: string, description: Issue 级 Review 门禁判定人（编辑后回显）}
         qa_uid: {type: string, description: Issue 级 QA 门禁判定人（编辑后回显）}
+        # 0.4.0 · #267：业务线分类回显（未改动的字段返回当前值）
+        business_line_key: {type: string, description: Issue 的业务线分类（编辑后回显）}
+        business_line_digest: {type: string, description: 绑定时刻的业务线定义摘要（编辑后回显）}
         revision: {type: integer}
         changed: {type: boolean}
 
