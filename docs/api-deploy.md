@@ -321,6 +321,31 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
 6. **重启服务。** 重启 API、MCP server 与网关进程。旧 cron 轮次 `run_id` 为 `NULL` 仍可读（`run_state=none`），不需要回填。
 7. **学习复盘配置（可选开关）。** `deployment.learning_review`（`enabled` / `inject_insights` / `inject_top_n` / `new_session_threshold`）与 `team.{enabled, controller_profile, interval_hours, min_evidence}` 的缺省值都是保守的（团队复盘关闭；个人复盘只读写本 profile）。要启用团队复盘，在 controller profile 的配置里显式设 `team.enabled: true` + `team.controller_profile: <profile>`；升级本身不需要改配置。
 
+### 2.7 升级到 0.3.2
+
+0.3.2 是**无 schema 增量**的版本：没有新的 flow.db / runtime.db 迁移（product schema latest 仍是 **050**，runtime latest 仍是 **035**，升级支持基线仍是 **043**）。已升到 0.3.1 的库不需要跑迁移，直接换包重启即可。
+
+1. **升级支持窗口不变。** 0.3.x 线支持从 **0.2.0（schema 043）** 起升级；0.2.0–0.2.3 共用 043，0.3.0 = 049，0.3.1 = 050，0.3.2 = 050。`< 043` 的库仍是先升到 0.2.0 再升当前版本。
+2. **备份照旧。** 换包前照 §2.6 的做法备份 `flow.db` 与 `runtime.db`（`sqlite3 … ".backup …"`）。没有回滚迁移，备份是唯一的回滚路径。
+3. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.3.2`。
+4. **新配置项（都有缺省值，升级本身不用改配置）：**
+   - `deployment.subagent_worker.enabled`（bool，缺省 `true`）与 `deployment.subagent_worker.max_concurrent`（int ≥ 1，缺省 `3`）：网关内子智能体 worker 的开关与并发上限；后台循环随网关进程生灭，**不新增 systemd 单元**。
+   - `deployment.knock.enabled`（bool，缺省 `true`）与 `deployment.knock.poll_interval`（秒，缺省 `30`）：knock 消费者（空闲 host 唤醒）的开关与轮询间隔；在 profile 配置里读，`enabled=false` 时连线程都不起。
+5. **行为变化（无需迁移，但升级后可见）：**
+   - 入站飞书图片 / 文件不再退化成 `[图片]` 占位：正文里保留可操作引用（`image_key` / `file_key`），网关会把图片下载到工作区 scratch 下的 `inbound-attachments/feishu/<message_id>/`，并在正文追加附件清单；下载失败只写一行原因，不丢消息。**沿用既有 `im:message:readonly` / `im:message` 权限，不需要加 scope。**
+   - 子智能体：主循环新增 `subagent` 工具（`spawn` / `wait` / `result` / `cancel` / `list`），网关 worker 消费 `kind=subagent` 的 run。`executor` 路由需要显式 `worktree_isolation=true`（缺省 `false` = 共享工作区，不建分支）；`reviewer` / `researcher` 只读。
+   - code-exec 判据统一为「行为结论 × 保护对象命中」：只读证明覆盖 `for` / `with` / `try` + 常量折叠；非 Python 解释器（`sh` / `bash` / `node` / `make` …）与脚本文件一律走脚本扫描 + 审计，不再借 Python 只读证明放行；`unknown` 未命中保护范围会写一行审计（以前零留痕）。
+   - knock 统一落在 `shared_memories`（`predicate='knock'`，认领后 `knock_claimed`）：目标忙时不唤醒、目标空闲时唤醒本体、`target_agent` 为空只广播不唤醒；旧行不迁移，读侧兼容三种旧载荷。
+   - 模型输出里的 reasoning 包装块（`<thinking>` / `<think>` / `<reasoning>` / `<thought>`）在入站规范化阶段剥掉，只保留可见答案；只有包装块 / 伪工具调用 XML 仍按 `model_malformed_text_only` 拒发。
+   - 公开读面补齐 Issue 正文：`GET /v1/issues/{issueId}`、`GET /v1/projects/{projectId}/issues/{issueNumber}` 详情返回 `content`，`POST /v1/projects/{projectId}/issues` 201 回显写入的 `content`；**列表仍不返回 `content`**（keyset 翻页投影，正文读详情）。
+6. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.3.2；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
@@ -595,7 +620,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"0.3.1"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.3.2"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo
