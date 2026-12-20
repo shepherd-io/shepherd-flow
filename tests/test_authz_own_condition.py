@@ -1,0 +1,564 @@
+"""own / assignee 条件层（#265）—— ``flow.authz`` 条件函数 + 命令接线。
+
+范围（卡片 #265）：
+
+1. ``authz`` 在角色门槛之上加一层很薄的 ``own`` 条件检查：动作是「角色门槛 +
+   条件」双判，不破坏 ``ROLE_ORDER`` 比较模型；
+2. 新增 ``issue:start_own`` / ``issue:resolve_own`` / ``issue:assign_own``；
+3. 条件口径：start_own / resolve_own = 当前 Assignee 或持有该 Issue 下任一活跃
+   Task claim；assign_own = 当前 Assignee（转交）；
+4. maintainer 及以上原有权限不变；无关 developer 403 ``forbidden_role``；
+   成功事件 payload 带 ``authz_action`` 供审计；
+5. 不绕过生命周期守卫 / 主 Flow 守卫。
+
+定向测试（不跑全量、不起网关）。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import _flow_foundation_db as fx
+import pytest
+
+from shepherd.flow import authz, commands, events, grant_policy, subjects
+
+PRJ = "prj-own"
+OWNER = "human-h1"
+DEV = "agent-a"    # developer（经办人候选）
+DEV2 = "agent-b"   # developer（转交目标 / 另一个 claim 持有者）
+DEV3 = "agent-g"   # developer（无关的第三人）
+MAINT = "agent-m"  # maintainer
+REPORTER = "agent-r"  # reporter
+
+
+@pytest.fixture()
+def world(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
+    path = tmp_path / "own-condition.db"
+    conn = fx.make_db(path)
+    fx.add_project(conn, PRJ)
+    fx.add_account(conn, DEV, owner_uid=OWNER)
+    fx.add_account(conn, DEV2, owner_uid=OWNER)
+    fx.add_account(conn, DEV3, owner_uid=OWNER)
+    fx.add_account(conn, MAINT, owner_uid=OWNER)
+    fx.add_account(conn, REPORTER, owner_uid=OWNER)
+    fx.add_account(conn, OWNER, kind="human")
+    fx.bind_agent(DEV, OWNER)
+    fx.bind_agent(DEV2, OWNER)
+    fx.bind_agent(DEV3, OWNER)
+    fx.bind_agent(MAINT, OWNER)
+    fx.bind_agent(REPORTER, OWNER)
+    # add_member 必须在 bind_agent 之后（夹具在已绑定时补 self 授权）
+    fx.add_member(conn, DEV, "developer", project_id=PRJ)
+    fx.add_member(conn, DEV2, "developer", project_id=PRJ)
+    fx.add_member(conn, DEV3, "developer", project_id=PRJ)
+    fx.add_member(conn, MAINT, "maintainer", project_id=PRJ)
+    fx.add_member(conn, REPORTER, "reporter", project_id=PRJ)
+    fx.add_member(conn, OWNER, "owner", project_id=PRJ)
+    yield World(conn, str(path))
+    conn.close()
+
+
+class World:
+    def __init__(self, conn: sqlite3.Connection, path: str) -> None:
+        self.conn = conn
+        self.path = path
+        self.cred = {
+            uid: subjects.Credential(uid, key_label=f"k-{uid}", authz_revision=1, owner_uid=OWNER)
+            for uid in (DEV, DEV2, DEV3, MAINT, REPORTER)
+        }
+
+    # ── 造数据 ────────────────────────────────────────────────
+    def issue(self) -> str:
+        """建一条带一个 Task 的 Issue（open，未开始）。"""
+        result = commands.create_issue(
+            self.cred[DEV],
+            project_id=PRJ,
+            title="own 条件",
+            content="c",
+            flow="coding-flow",
+            phases=[{"key": "build", "title": "build", "tasks": [{"title": "t1"}]}],
+        )
+        assert result.ok, result.to_dict()
+        return str(result.data["issue_id"])
+
+    def task_of(self, issue_id: str) -> str:
+        row = self.conn.execute(
+            "SELECT id FROM flow_tasks WHERE issue_id = ? ORDER BY sequence LIMIT 1",
+            (issue_id,),
+        ).fetchone()
+        assert row is not None, issue_id
+        return str(row[0])
+
+    def claim(self, uid: str, task_id: str) -> str:
+        result = commands.claim(self.cred[uid], task_id=task_id, lease_seconds=120)
+        assert result.ok and result.http_status == 201, result.to_dict()
+        return str(result.data["claim_id"])
+
+    def expire(self, task_id: str) -> None:
+        self.conn.execute(
+            "UPDATE task_claims SET lease_expires_at_ms = 1 "
+            "WHERE task_id = ? AND state = 'active'",
+            (task_id,),
+        )
+        self.conn.commit()
+
+    def start(self, uid: str, issue_id: str, **kwargs):
+        return commands.start(self.cred[uid], story_id=issue_id, **kwargs)
+
+    def complete(self, uid: str, issue_id: str, **kwargs):
+        return commands.complete(self.cred[uid], story_id=issue_id, **kwargs)
+
+    def assign(self, uid: str, issue_id: str, target, **kwargs):
+        return commands.assign_issue(
+            self.cred[uid], issue_id=issue_id, assignee_uid=target, **kwargs
+        )
+
+    # ── 查数据 ────────────────────────────────────────────────
+    def row(self, issue_id: str) -> sqlite3.Row:
+        row = self.conn.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
+        assert row is not None, issue_id
+        return row
+
+    def events(self, issue_id: str, action: str | None = None) -> list:
+        rows = [
+            e
+            for e in events.list_after(0, conn=self.conn)
+            if e.resource_id == issue_id and (action is None or e.action == action)
+        ]
+        return rows
+
+    def resolve_task(self, task_id: str) -> None:
+        self.conn.execute("UPDATE flow_tasks SET status = 'resolved' WHERE id = ?", (task_id,))
+        self.conn.commit()
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# A. authz 条件层（纯函数）
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_condition_actions_are_developer_tier_and_role_order_is_untouched():
+    """新增动作只进 ACTION_MIN_ROLE，不新增角色、不改 ROLE_ORDER 比较模型。"""
+    assert authz.ROLE_ORDER == {
+        "reporter": 1,
+        "developer": 2,
+        "maintainer": 3,
+        "owner": 4,
+    }
+    for action in ("issue:start_own", "issue:resolve_own", "issue:assign_own"):
+        assert authz.ACTION_MIN_ROLE[action] == "developer"
+        assert action in authz.OWN_CONDITION_ACTIONS
+    assert set(authz.CLAIM_GRANTED_ACTIONS) == {"issue:start_own", "issue:resolve_own"}
+    # 授权映射与角色门槛同源：干活动作 → task:work（self / owner 变体）
+    for action in ("issue:start_own", "issue:resolve_own", "issue:assign_own"):
+        assert grant_policy.scope_for_action(action) == "task:work"
+        assert grant_policy.scope_for_action(action, "owner") == "task:work:owner"
+
+
+def test_may_own_assignee_is_allowed_and_role_gate_still_applies(world):
+    issue_id = world.issue()
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (DEV, issue_id))
+    world.conn.commit()
+
+    allowed = authz.may_own(DEV, PRJ, "issue:start_own", issue_id=issue_id, conn=world.conn)
+    assert allowed.allowed and allowed.role == "developer"
+
+    # 无关 developer：角色够、条件不够 ⇒ forbidden_role（403）
+    denied = authz.may_own(DEV3, PRJ, "issue:start_own", issue_id=issue_id, conn=world.conn)
+    assert not denied.allowed and denied.code == authz.CODE_FORBIDDEN_ROLE
+
+    # assignee 是 reporter：条件满足也要先过角色门槛
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (REPORTER, issue_id))
+    world.conn.commit()
+    role_denied = authz.may_own(
+        REPORTER, PRJ, "issue:start_own", issue_id=issue_id, conn=world.conn
+    )
+    assert not role_denied.allowed and role_denied.code == authz.CODE_FORBIDDEN_ROLE
+
+
+def test_may_own_start_own_accepts_active_claim_holder(world):
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    world.claim(DEV, task_id)
+
+    decision = authz.may_own(
+        DEV, PRJ, "issue:start_own", issue_id=issue_id, conn=world.conn
+    )
+    assert decision.allowed, decision
+    assert "active_claim" in decision.detail
+
+
+def test_assign_own_rejects_claim_holder_when_not_assignee(world):
+    """assign_own 的条件只看当前 Assignee —— 持 claim 的人不能转交别人的单。"""
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    world.claim(DEV, task_id)
+
+    decision = authz.may_own(
+        DEV, PRJ, "issue:assign_own", issue_id=issue_id, conn=world.conn
+    )
+    assert not decision.allowed and decision.code == authz.CODE_FORBIDDEN_ROLE
+
+
+def test_expired_or_released_claim_does_not_satisfy_condition(world):
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    world.claim(DEV, task_id)
+    world.expire(task_id)
+    expired = authz.own_condition(
+        DEV, PRJ, "issue:resolve_own", issue_id=issue_id, conn=world.conn
+    )
+    assert not expired.allowed
+
+    # 另一条：领取后释放 ⇒ 不再是活跃 claim
+    issue2 = world.issue()
+    task2 = world.task_of(issue2)
+    claim_id = world.claim(DEV, task2)
+    released = commands.release_claim(world.cred[DEV], claim_id=claim_id, reason="released")
+    assert released.ok, released.to_dict()
+    after = authz.own_condition(
+        DEV, PRJ, "issue:resolve_own", issue_id=issue2, conn=world.conn
+    )
+    assert not after.allowed
+
+
+def test_claim_on_another_issue_does_not_satisfy_condition(world):
+    issue_ids = world.issue()
+    other = world.issue()
+    world.claim(DEV, world.task_of(other))
+
+    decision = authz.own_condition(
+        DEV, PRJ, "issue:start_own", issue_id=issue_ids, conn=world.conn
+    )
+    assert not decision.allowed
+
+
+def test_own_condition_fails_closed_on_unknown_action_missing_issue_and_wrong_project(world):
+    issue_id = world.issue()
+    unknown = authz.own_condition(
+        DEV, PRJ, "issue:start", issue_id=issue_id, conn=world.conn
+    )
+    assert not unknown.allowed and unknown.code == authz.CODE_UNKNOWN_ACTION
+
+    missing = authz.own_condition(
+        DEV, PRJ, "issue:start_own", issue_id="no-such-issue", conn=world.conn
+    )
+    assert not missing.allowed and missing.code == authz.CODE_FORBIDDEN_ROLE
+
+    wrong_project = authz.own_condition(
+        DEV, "prj-other", "issue:start_own", issue_id=issue_id, conn=world.conn
+    )
+    assert not wrong_project.allowed
+
+    empty = authz.own_condition("", PRJ, "issue:start_own", issue_id=issue_id, conn=world.conn)
+    assert not empty.allowed and empty.code == authz.CODE_INVALID_ARGUMENT
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# B. 命令接线 · start / resolve
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_developer_with_active_claim_can_start_own_issue(world):
+    issue_id = world.issue()
+    world.claim(DEV, world.task_of(issue_id))
+
+    result = world.start(DEV, issue_id)
+    assert result.ok, result.to_dict()
+    assert result.data["status"] == "in_progress"
+    assert world.row(issue_id)["status"] == "in_progress"
+
+    started = world.events(issue_id, "issue.started")
+    assert len(started) == 1
+    assert started[0].payload["authz_action"] == "issue:start_own"
+    assert started[0].actor_uid == DEV
+
+
+def test_developer_without_claim_is_denied_and_nothing_changes(world):
+    issue_id = world.issue()
+    before_rev = int(world.row(issue_id)["revision"])
+
+    result = world.start(DEV, issue_id)
+    assert not result.ok
+    assert result.http_status == 403
+    assert result.code == "forbidden_role"
+    assert world.row(issue_id)["status"] == "open"
+    assert int(world.row(issue_id)["revision"]) == before_rev
+    assert world.events(issue_id, "issue.started") == []
+    # 审计：拒绝理由落在 own/assignee 条件层（failed_level + checks 可定位）
+    assert result.data["failed_level"] == subjects.LEVEL_PROJECT_AUTHORIZED
+    assert result.data["project_id"] == PRJ
+    denied_checks = [
+        c for c in result.data["checks"]
+        if not c["ok"] and c["details"].get("condition") == "own_or_assignee"
+    ]
+    assert len(denied_checks) == 1
+    assert denied_checks[0]["code"] == "forbidden_role"
+
+
+def test_other_developers_claim_does_not_authorize_start(world):
+    issue_id = world.issue()
+    world.claim(DEV2, world.task_of(issue_id))
+
+    result = world.start(DEV, issue_id)
+    assert not result.ok and result.http_status == 403
+    assert world.row(issue_id)["status"] == "open"
+
+
+def test_expired_claim_does_not_authorize_start(world):
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    world.claim(DEV, task_id)
+    world.expire(task_id)
+
+    result = world.start(DEV, issue_id)
+    assert not result.ok and result.http_status == 403
+    assert world.row(issue_id)["status"] == "open"
+
+
+def test_claim_on_other_issue_does_not_authorize_start(world):
+    issue_id = world.issue()
+    other = world.issue()
+    world.claim(DEV, world.task_of(other))
+
+    result = world.start(DEV, issue_id)
+    assert not result.ok and result.http_status == 403
+
+
+def test_reporter_cannot_start_even_when_assignee(world):
+    issue_id = world.issue()
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (REPORTER, issue_id))
+    world.conn.commit()
+
+    result = world.start(REPORTER, issue_id)
+    assert not result.ok and result.http_status == 403
+    assert result.code == "forbidden_role"
+    assert world.row(issue_id)["status"] == "open"
+
+
+def test_developer_with_active_claim_can_resolve_own_issue(world):
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    world.claim(DEV, task_id)
+    started = world.start(DEV, issue_id)
+    assert started.ok, started.to_dict()
+    world.resolve_task(task_id)
+
+    result = world.complete(DEV, issue_id)
+    assert result.ok, result.to_dict()
+    assert result.data["status"] == "resolved"
+    assert world.row(issue_id)["status"] == "resolved"
+
+    resolved = world.events(issue_id, "issue.resolved")
+    assert len(resolved) == 1
+    assert resolved[0].payload["authz_action"] == "issue:resolve_own"
+    alias = world.events(issue_id, "story.completed")
+    assert len(alias) == 1 and alias[0].payload["authz_action"] == "issue:resolve_own"
+
+
+def test_developer_without_claim_cannot_resolve(world):
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    world.claim(DEV, task_id)
+    assert world.start(DEV, issue_id).ok
+    world.resolve_task(task_id)
+    # 释放 claim：不再有活跃 claim ⇒ 无权 resolve
+    claim = world.conn.execute(
+        "SELECT claim_id FROM task_claims WHERE task_id = ? AND state = 'active'",
+        (task_id,),
+    ).fetchone()
+    released = commands.release_claim(
+        world.cred[DEV], claim_id=str(claim["claim_id"]), reason="released"
+    )
+    assert released.ok, released.to_dict()
+
+    result = world.complete(DEV, issue_id)
+    assert not result.ok and result.http_status == 403
+    assert world.row(issue_id)["status"] == "in_progress"
+
+
+def test_resolve_own_still_enforces_resolution_guard(world):
+    """不绕过 tasks/gates：Task 未 resolved ⇒ 有 claim 也不能 resolve。"""
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    world.claim(DEV, task_id)
+    assert world.start(DEV, issue_id).ok
+
+    result = world.complete(DEV, issue_id)
+    assert not result.ok
+    assert result.code == "tasks_not_resolved"
+    assert world.row(issue_id)["status"] == "in_progress"
+    assert world.events(issue_id, "issue.resolved") == []
+
+
+def test_assignee_developer_can_resolve_without_claim(world):
+    """当前 Assignee 是条件的第一口径：没有 claim 也能 start / resolve。"""
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (DEV, issue_id))
+    world.conn.commit()
+
+    started = world.start(DEV, issue_id)
+    assert started.ok, started.to_dict()
+    world.resolve_task(task_id)
+    resolved = world.complete(DEV, issue_id)
+    assert resolved.ok, resolved.to_dict()
+    assert world.events(issue_id, "issue.resolved")[0].payload["authz_action"] == (
+        "issue:resolve_own"
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# C. 命令接线 · assign（转交）
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_assignee_developer_can_hand_over_assignee(world):
+    issue_id = world.issue()
+    first = world.assign(MAINT, issue_id, DEV, reason="指派")
+    assert first.ok, first.to_dict()
+
+    handover = world.assign(DEV, issue_id, DEV2, reason="转交")
+    assert handover.ok, handover.to_dict()
+    assert handover.data["assignee"] == DEV2
+    assert handover.data["previous_assignee"] == DEV
+    row = world.row(issue_id)
+    assert row["assignee"] == DEV2
+    assert row["assigner_uid"] == DEV
+
+    assigned = world.events(issue_id, "issue.assigned")
+    assert len(assigned) == 2
+    assert assigned[0].payload["authz_action"] == "issue:assign"
+    assert assigned[1].payload["authz_action"] == "issue:assign_own"
+    assert assigned[1].payload["from_uid"] == DEV
+    assert assigned[1].payload["to_uid"] == DEV2
+
+    # 转交后不再是经办人 ⇒ 不能再次转交
+    again = world.assign(DEV, issue_id, DEV3)
+    assert not again.ok and again.http_status == 403
+    assert world.row(issue_id)["assignee"] == DEV2
+
+
+def test_claim_holder_who_is_not_assignee_cannot_assign(world):
+    issue_id = world.issue()
+    world.claim(DEV, world.task_of(issue_id))
+    assert world.assign(MAINT, issue_id, DEV2).ok
+
+    result = world.assign(DEV, issue_id, DEV3)
+    assert not result.ok and result.http_status == 403
+    assert result.code == "forbidden_role"
+    assert world.row(issue_id)["assignee"] == DEV2
+
+
+def test_assignee_developer_cannot_unassign(world):
+    """撤销指派（空 assignee_uid）是调度动作，仍归 maintainer。"""
+    issue_id = world.issue()
+    assert world.assign(MAINT, issue_id, DEV).ok
+
+    result = world.assign(DEV, issue_id, "")
+    assert not result.ok and result.http_status == 403
+    assert result.code == "forbidden_role"
+    assert world.row(issue_id)["assignee"] == DEV
+
+
+def test_assign_own_target_must_be_project_member(world):
+    issue_id = world.issue()
+    assert world.assign(MAINT, issue_id, DEV).ok
+
+    result = world.assign(DEV, issue_id, "ghost-not-member")
+    assert not result.ok
+    assert world.row(issue_id)["assignee"] == DEV
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# D. maintainer 原权限不变（角色通道）
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_maintainer_start_resolve_and_assign_keep_role_channel(world):
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+
+    started = world.start(MAINT, issue_id)
+    assert started.ok, started.to_dict()
+    assert world.events(issue_id, "issue.started")[0].payload["authz_action"] == (
+        "task:update_status"
+    )
+
+    world.resolve_task(task_id)
+    resolved = world.complete(MAINT, issue_id)
+    assert resolved.ok, resolved.to_dict()
+    assert world.events(issue_id, "issue.resolved")[0].payload["authz_action"] == (
+        "task:update_status"
+    )
+
+    assigned = world.assign(MAINT, issue_id, DEV)
+    assert assigned.ok, assigned.to_dict()
+    assert world.events(issue_id, "issue.assigned")[0].payload["authz_action"] == (
+        "issue:assign"
+    )
+
+    # maintainer 仍可撤销指派
+    unassigned = world.assign(MAINT, issue_id, "")
+    assert unassigned.ok, unassigned.to_dict()
+    assert world.row(issue_id)["assignee"] == ""
+    assert world.events(issue_id, "issue.unassigned")[0].payload["authz_action"] == (
+        "issue:assign"
+    )
+
+
+def test_developer_with_default_grants_only_can_start_via_own_condition(world):
+    """默认 developer 授权（无 task:manage）—— 高档动作报 grant_missing 也回落到 own 层。"""
+    # 先 add_member 再 bind_agent：夹具只在「绑定时补全 self 授权」，
+    # 这个顺序留下的就是 DEFAULT_SELF_GRANTS（含 task:work、不含 task:manage）。
+    fx.add_member(world.conn, "agent-d", "developer", project_id=PRJ)
+    fx.add_account(world.conn, "agent-d", owner_uid=OWNER)
+    fx.bind_agent("agent-d", OWNER)
+    cred = subjects.Credential(
+        "agent-d", key_label="k-d", authz_revision=1, owner_uid=OWNER
+    )
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    claimed = commands.claim(cred, task_id=task_id, lease_seconds=120)
+    assert claimed.ok, claimed.to_dict()
+
+    started = commands.start(cred, story_id=issue_id)
+    assert started.ok, started.to_dict()
+    assert started.data["status"] == "in_progress"
+    assert world.events(issue_id, "issue.started")[0].payload["authz_action"] == (
+        "issue:start_own"
+    )
+
+
+def test_maintainer_without_grant_does_not_get_own_fallback(world):
+    """maintainer 及以上原有权限不变：仅缺高档授权时不因持 claim 改走 own 通道。"""
+    fx.add_member(world.conn, "agent-m2", "maintainer", project_id=PRJ)
+    fx.add_account(world.conn, "agent-m2", owner_uid=OWNER)
+    fx.bind_agent("agent-m2", OWNER)  # DEFAULT_SELF_GRANTS：无 task:manage
+    cred = subjects.Credential(
+        "agent-m2", key_label="k-m2", authz_revision=1, owner_uid=OWNER
+    )
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    claimed = commands.claim(cred, task_id=task_id, lease_seconds=120)
+    assert claimed.ok, claimed.to_dict()
+
+    result = commands.start(cred, story_id=issue_id)
+    assert not result.ok
+    assert result.code == "grant_missing"
+    assert world.row(issue_id)["status"] == "open"
+
+
+def test_non_member_gets_project_level_denial_not_role(world):
+    """非成员仍是 forbidden_project（对外 404 口径），own 回落不会把它洗成 403。"""
+    from shepherd import identity_ownership as ownership
+
+    issue_id = world.issue()
+    fx.add_account(world.conn, "agent-outsider", owner_uid=OWNER)
+    fx.bind_agent("agent-outsider", OWNER, grants=tuple(ownership.SELF_SCOPES))
+    outsider = subjects.Credential(
+        "agent-outsider", key_label="k-out", authz_revision=1, owner_uid=OWNER
+    )
+    result = commands.start(outsider, story_id=issue_id)
+    assert not result.ok
+    assert result.code == "forbidden_project"
+    assert result.http_status in (403, 404)
+    assert world.row(issue_id)["status"] == "open"

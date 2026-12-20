@@ -432,6 +432,7 @@ def start_issue(
     actor_kind: str = "",
     expected_revision: int | None = None,
     surface: str = "lifecycle.start_issue",
+    authz_action: str = "",
     now_ms: int | None = None,
 ) -> dict[str, Any]:
     """把 Issue 从待办推进到执行态（``open -> in_progress``）。
@@ -439,6 +440,9 @@ def start_issue(
     这是「开始」的唯一写入者。调用方负责鉴权与事务；本函数只做状态判定与写入。
     ``start`` 不是「完成了第一个 Phase」的副作用 —— 它必须在执行开始时就能表达。
     不要求 active 主 Flow：Flow 是后续阶段推进的结构，不是「已开始」的准入闸。
+    ``authz_action`` 是**哪条动作授权了这次开始**（``task:update_status`` 角色门槛，
+    或 ``issue:start_own`` own/assignee 条件层），写进事件 payload 供审计。调用方
+    没给就留空（只表达「未记录」）。
 
     Raises:
         LifecycleError: ``story_not_found`` / ``invalid_transition`` /
@@ -495,6 +499,7 @@ def start_issue(
             "to_status": STATUS_IN_PROGRESS,
             "primary_flow": str(primary.get("flow") or ""),
             "primary_binding_id": primary.get("id"),
+            "authz_action": str(authz_action or ""),
         },
         now_ms=when,
     )

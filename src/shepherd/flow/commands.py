@@ -61,7 +61,7 @@ import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterator
 
 from shepherd import identity_ownership as ownership
@@ -922,6 +922,95 @@ def _verify(
         owner_resolver=owner_resolver,
         account=account,
     )
+
+
+#: 角色通道失败后**允许**回落到 own/assignee 条件层的失败码。
+#: 三者说的是同一件事的三种外观 —— 「高档动作（``task:update_status`` /
+#: ``issue:assign``）你不够格」：
+#:   * ``forbidden_role`` —— 项目角色不到 maintainer；
+#:   * ``grant_missing`` —— 智能体没有高档动作的授权作用域（默认 developer
+#:     只有 ``task:work``，没有 ``task:manage``）；
+#:   * ``owner_forbidden_role`` —— owner 天花板按高档动作校验不足（按 own 档重新判）。
+#: 凭据 / 账号 / 归属 / 非成员（``forbidden_project``）这类失败**不**回落：
+#: 那是「你是谁」的问题，不是「你够不够格做这个动作」的问题。
+_OWN_FALLBACK_CODES: frozenset[str] = frozenset(
+    {
+        subjects.CODE_FORBIDDEN_ROLE,
+        subjects.CODE_GRANT_MISSING,
+        subjects.CODE_OWNER_FORBIDDEN_ROLE,
+    }
+)
+
+
+def _verify_role_or_own(
+    credential: subjects.Credential | None,
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int,
+    project_id: str,
+    issue_id: str,
+    role_action: str,
+    own_action: str,
+    account: subjects.Account | None = None,
+) -> tuple[subjects.Subject, str]:
+    """角色门槛优先；角色不足时回落到 own/assignee 条件层（#265）。
+
+    原动作（``task:update_status`` / ``issue:assign``）的判定**逐字不变**：
+    通过就按原路径放行（maintainer 及以上权限、owner 天花板、授权都不动）。
+    只有失败是「高档动作你不够格」（见 ``_OWN_FALLBACK_CODES``）时才走回落：
+    ``own_action`` 再验一次主体（凭据 / 账号 / 归属 / 授权 / developer 档角色），
+    通过后由 :func:`shepherd.flow.authz.own_condition` 判业务条件（当前经办人或
+    活跃 Task claim）。条件不过 ⇒ 拒，拒绝码仍是 ``forbidden_role``（403）。
+
+    Returns:
+        ``(subject, authz_action)`` —— 放行时 ``authz_action`` 标明是哪条动作
+        授权的（写进审计 payload）；拒绝时 ``subject.verified`` 为 False，
+        ``authz_action`` 为空串。
+    """
+    subject = _verify(
+        credential, conn, now_ms=now_ms, project_id=project_id, action=role_action,
+        account=account,
+    )
+    if subject.verified:
+        return subject, role_action
+    if subject.code not in _OWN_FALLBACK_CODES:
+        return subject, ""
+    own = _verify(
+        credential, conn, now_ms=now_ms, project_id=project_id, action=own_action,
+        account=account,
+    )
+    if not own.verified:
+        return subject, ""
+    # 「maintainer 及以上原有权限不变」：只有**有效角色恰好是 developer** 才走
+    # own 通道（``own.project_role`` 是实际用于授权的那个身份的角色：``self`` ⇒
+    # 智能体自己的，``owner`` ⇒ owner 的）。maintainer 及以上的失败（哪怕只是
+    # 缺授权 / owner 天花板不足）原样返回，不因持 claim 被改判。
+    if authz.ROLE_ORDER.get(str(own.project_role or ""), 0) != authz.ROLE_ORDER["developer"]:
+        return subject, ""
+    # 条件按**本次实际授权的那个身份**判：``self`` ⇒ 智能体自己；``owner`` ⇒
+    # 它的责任主体（owner 模式下经办人 / claim 落在人身上，不落在智能体上）。
+    condition_uid = own.uid
+    if own.acting_as == grant_policy.ACTING_AS_OWNER and own.owner_uid:
+        condition_uid = own.owner_uid
+    decision = authz.own_condition(
+        condition_uid, project_id, own_action, issue_id=issue_id, conn=conn, now_ms=now_ms
+    )
+    if not decision.allowed:
+        denied = replace(
+            own,
+            checks=own.checks
+            + (
+                subjects.Check(
+                    subjects.LEVEL_PROJECT_AUTHORIZED,
+                    False,
+                    decision.code,
+                    f"action={own_action} condition denied: {decision.detail}",
+                    {"action": own_action, "condition": "own_or_assignee"},
+                ),
+            ),
+        )
+        return denied, ""
+    return own, own_action
 
 
 def _emit(
@@ -3710,12 +3799,27 @@ def assign_issue(
                     "Issue 未挂项目：无法按项目角色判定指派权（先补 project_id）",
                     issue_id=issue_s,
                 )
-            subject = _verify(
-                credential, conn, now_ms=now, project_id=project, action="issue:assign",
+            subject, authz_action = _verify_role_or_own(
+                credential,
+                conn,
+                now_ms=now,
+                project_id=project,
+                issue_id=str(story["id"] or issue_s),
+                role_action="issue:assign",
+                own_action="issue:assign_own",
                 account=account,
             )
             if not subject.verified:
                 return _from_subject(subject)
+            if authz_action == "issue:assign_own" and not target:
+                # 转交才归当前经办人；撤销指派（空 assignee_uid）仍是 maintainer 的调度动作。
+                return _fail(
+                    subjects.CODE_FORBIDDEN_ROLE,
+                    "issue:assign_own 只允许转交经办人；撤销指派需 maintainer",
+                    failed_level=subjects.LEVEL_PROJECT_AUTHORIZED,
+                    project_id=project,
+                    issue_id=issue_s,
+                )
             # 撤回不指定新人 ⇒ 不校验目标；换人才校验目标。
             # #141：目标是「身份标识」（profile id / legacy human: / 别名 / uid）
             # ⇒ 先解析成 canonical UID 再落库、再比成员；解析不了单独成码，
@@ -3791,6 +3895,7 @@ def assign_issue(
                     "from_uid": previous,
                     "to_uid": target,
                     "reason": reason_s,
+                    "authz_action": authz_action,
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
@@ -6815,8 +6920,14 @@ def start(
             if story is None:
                 return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
             project = subjects.project_of_story(conn, story_s)
-            subject = _verify(
-                credential, conn, now_ms=now, project_id=project, action="task:update_status"
+            subject, authz_action = _verify_role_or_own(
+                credential,
+                conn,
+                now_ms=now,
+                project_id=project,
+                issue_id=story_s,
+                role_action="task:update_status",
+                own_action="issue:start_own",
             )
             if not subject.verified:
                 return _from_subject(subject)
@@ -6866,6 +6977,7 @@ def start(
                     actor_kind=str(getattr(subject, "kind", "") or ""),
                     expected_revision=current,
                     surface="flow.commands.start",
+                    authz_action=authz_action,
                     now_ms=now,
                 )
             except flow_lifecycle.LifecycleError as exc:
@@ -6943,8 +7055,14 @@ def complete(
             if story is None:
                 return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
             project = subjects.project_of_story(conn, story_s)
-            subject = _verify(
-                credential, conn, now_ms=now, project_id=project, action="task:update_status"
+            subject, authz_action = _verify_role_or_own(
+                credential,
+                conn,
+                now_ms=now,
+                project_id=project,
+                issue_id=story_s,
+                role_action="task:update_status",
+                own_action="issue:resolve_own",
             )
             if not subject.verified:
                 return _from_subject(subject)
@@ -7013,6 +7131,7 @@ def complete(
                 "status": flow_completion.STATUS_RESOLVED,
                 "gate_mode": resolved.get("gate_mode"),
                 "gates": resolved.get("gates", []),
+                "authz_action": authz_action,
             }
             # 正名事件：落点状态是 resolved，事件名就是 `issue.resolved`。
             _emit(

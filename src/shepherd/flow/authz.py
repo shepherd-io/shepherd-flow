@@ -78,6 +78,13 @@ ACTION_MIN_ROLE: dict[str, str] = {
     # 不必删了重建（删了会丢编号、事件与绑定）。与「交付」同档而不是 maintainer：
     # 编辑的是自己写下的字，不是别人的活。换人仍是 ``issue:assign``（maintainer）。
     "issue:update": "developer",
+    # own / assignee 条件层（0.4.0 · #265）：角色门槛 developer + :func:`own_condition`
+    # 的业务条件双判（当前 Assignee / 活跃 Task claim）。维护者档的动作
+    # （``task:update_status`` / ``issue:assign``）**保持原样**，命令层先走原动作，
+    # 角色不足时才回落到这三个。
+    "issue:start_own": "developer",
+    "issue:resolve_own": "developer",
+    "issue:assign_own": "developer",
     # maintainer
     "task:read": "maintainer",
     "task:dispatch": "maintainer",
@@ -109,6 +116,19 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "project:delete": "owner",
     "project:member_manage": "owner",
 }
+
+#: own / assignee **条件动作**（0.4.0 · #265）：角色门槛见 ``ACTION_MIN_ROLE``，
+#: 业务条件由 :func:`own_condition` 判。动作仍是「角色门槛 + 条件」双判 ——
+#: 条件不是角色，不进入 ``ROLE_ORDER`` 比较模型。
+OWN_CONDITION_ACTIONS: frozenset[str] = frozenset(
+    {"issue:start_own", "issue:resolve_own", "issue:assign_own"}
+)
+
+#: 条件口径：这两个动作额外接受「持有该 Issue 下任一活跃 Task claim」的人；
+#: ``issue:assign_own`` 只认当前 Assignee（转交）。
+CLAIM_GRANTED_ACTIONS: frozenset[str] = frozenset(
+    {"issue:start_own", "issue:resolve_own"}
+)
 
 # ── 稳定错误码（Decision.code / AuthzError.code，不可复用）──
 
@@ -533,6 +553,141 @@ def may(
     finally:
         if owned:
             guard.close_quietly(conn)
+
+
+# ── own / assignee 条件层（0.4.0 · #265）─────────────────────────────────
+#
+# 很薄的一层：角色门槛之外再问一句「这件事是不是你的」。条件只读、不写库、
+# fail closed（表缺失 / Issue 不在 / 归属读不到 ⇒ 拒）。拒绝码沿用
+# ``forbidden_role``（403）—— 对外与「角色不够」同形，不泄露「这条单归谁」。
+
+
+def _issue_assignee(
+    conn: sqlite3.Connection | None, issue_id: str, project_id: str
+) -> tuple[bool, str]:
+    """读 Issue 的当前经办人。返回 ``(Issue 可见且属于该项目, assignee)``。"""
+    if conn is None or not issue_id or not guard.has_table(conn, "issues"):
+        return False, ""
+    columns = guard.table_columns(conn, "issues")
+    alive = " AND deleted_at_ms IS NULL" if "deleted_at_ms" in columns else ""
+    row = _query_one(
+        conn,
+        f"SELECT assignee, project_id FROM issues WHERE id = ?{alive}",
+        (str(issue_id),),
+    )
+    if row is None:
+        return False, ""
+    owner_project = str(row[1] or "").strip()
+    if project_id and owner_project != str(project_id):
+        return False, ""
+    return True, str(row[0] or "").strip()
+
+
+def _holds_active_claim(
+    conn: sqlite3.Connection | None, issue_id: str, uid: str, now_ms: int
+) -> bool:
+    """``uid`` 是否持有该 Issue 下任一**活跃** Task claim（租约未过期）。
+
+    与 :func:`shepherd.flow.subjects.active_claim` 同一口径：只看
+    ``task_claims.state='active'`` 且 ``lease_expires_at_ms > now``。
+    """
+    if conn is None or not issue_id or not uid:
+        return False
+    if not guard.has_table(conn, "task_claims") or not guard.has_table(conn, "flow_tasks"):
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM task_claims c JOIN flow_tasks t ON t.id = c.task_id "
+            "WHERE t.issue_id = ? AND c.uid = ? AND c.state = 'active' "
+            "AND c.lease_expires_at_ms > ? LIMIT 1",
+            (str(issue_id), str(uid), int(now_ms)),
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - 脏表按「没有有效 claim」（fail closed）
+        return False
+    return row is not None
+
+
+def own_condition(
+    uid: str,
+    project_id: str,
+    action: str,
+    *,
+    issue_id: str,
+    conn: sqlite3.Connection | None = None,
+    now_ms: int | None = None,
+) -> Decision:
+    """own / assignee **条件检查**（角色门槛之外的第二个判据）。
+
+    条件口径（``docs/design/work-item-status-and-roles.md`` §七）：
+
+    - ``issue:start_own`` / ``issue:resolve_own``：当前 Issue Assignee，
+      或持有该 Issue 下任一活跃 Task claim；
+    - ``issue:assign_own``：当前 Issue Assignee（转交）。
+
+    只判条件，不判角色（角色门槛由 :func:`may` / ``ACTION_MIN_ROLE`` 判，
+    组合入口见 :func:`may_own`）。``issue:assign_own`` **不**接受 claim 持有人；
+    未登记的 action 一律 :data:`CODE_UNKNOWN_ACTION`（fail closed）。
+    """
+    act = str(action or "").strip()
+    if act not in OWN_CONDITION_ACTIONS:
+        return Decision(False, CODE_UNKNOWN_ACTION, "", f"action={act}")
+    target = str(uid or "").strip()
+    issue_s = str(issue_id or "").strip()
+    if not target or not issue_s:
+        return Decision(False, CODE_INVALID_ARGUMENT, "", f"action={act}")
+
+    conn, owned = _conn_or_none(conn)
+    try:
+        visible, assignee = _issue_assignee(conn, issue_s, str(project_id or ""))
+        if not visible:
+            return Decision(
+                False, CODE_FORBIDDEN_ROLE, "", f"action={act} issue 不在该项目"
+            )
+        if assignee and assignee == target:
+            return Decision(True, "", "", f"action={act} assignee")
+        if act not in CLAIM_GRANTED_ACTIONS:
+            return Decision(
+                False, CODE_FORBIDDEN_ROLE, "", f"action={act} 非当前经办人"
+            )
+        now = int(now_ms if now_ms is not None else guard.now_ms())
+        if _holds_active_claim(conn, issue_s, target, now):
+            return Decision(True, "", "", f"action={act} active_claim")
+        return Decision(
+            False,
+            CODE_FORBIDDEN_ROLE,
+            "",
+            f"action={act} 非经办人且无活跃 claim",
+        )
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def may_own(
+    uid: str,
+    project_id: str,
+    action: str,
+    *,
+    issue_id: str,
+    conn: sqlite3.Connection | None = None,
+    now_ms: int | None = None,
+) -> Decision:
+    """条件动作的完整双判：``may``（角色门槛）**且** :func:`own_condition`。
+
+    ``role`` 字段带回角色判定的结果；任一关不过即拒（拒绝码原样透出）。
+    """
+    role_decision = may(uid, project_id, action, conn=conn)
+    if not role_decision.allowed:
+        return role_decision
+    condition = own_condition(
+        uid, project_id, action, issue_id=issue_id, conn=conn, now_ms=now_ms
+    )
+    return Decision(
+        condition.allowed,
+        condition.code,
+        role_decision.role,
+        condition.detail,
+    )
 
 
 def owner_uid_of(uid: str, *, conn: sqlite3.Connection | None = None) -> str:
@@ -1403,6 +1558,8 @@ def repair_owner(
 
 __all__ = [
     "ACTION_MIN_ROLE",
+    "CLAIM_GRANTED_ACTIONS",
+    "OWN_CONDITION_ACTIONS",
     "ROLE_ORDER",
     "AuthzError",
     "Decision",
@@ -1415,6 +1572,8 @@ __all__ = [
     "has_role",
     "is_sub_agent",
     "may",
+    "may_own",
+    "own_condition",
     "owner_uid_of",
     "propose_grant",
     "repair_owner",
