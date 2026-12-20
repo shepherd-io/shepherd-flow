@@ -74,6 +74,7 @@ from shepherd.flow import agent_branch_discard
 from shepherd.flow import agent_run_context, agent_run_handoff, agent_run_lifecycle, agent_run_messages, agent_run_routes
 from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
+from shepherd.flow import business_line as business_line_store
 from shepherd.flow import grant_policy
 from shepherd.flow import issue_gates
 from shepherd.flow import completion as flow_completion
@@ -1403,6 +1404,7 @@ def create_issue(
     verifier_uid: str = "",
     reviewer_uid: str = "",
     qa_uid: str = "",
+    business_line_key: str = "",
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
@@ -1418,6 +1420,16 @@ def create_issue(
     顺手落 Issue 级责任槽位（完成确认人 / Review 判定人 / QA 判定人）。三者
     空串 = 暂不指定；给了就要求调用方是项目管理员（``maintainer`` 及以上，
     与 ``issue:assign`` 同一档），且目标必须是本项目成员。
+
+    ``business_line_key``（0.4.0 · 卡 8 / #267）：Issue 的业务线分类（**单值**）。
+    定义仍跨项目复用（仓库 YAML 分层，按 key 引用，定义上不加 project_id）⇒ 这里只
+    校验「key 已定义」（未知 key ⇒ 400 ``invalid_argument`` / ``details.reason=
+    unknown_business_line``，不静默当未分类）并落 ``business_line_key`` + 绑定那一刻的
+    ``business_line_digest``（定义摘要快照，审计用）。
+
+    🔴 骨架**只做默认**：显式 ``flow`` 优先；没给 ``flow`` 而给了业务线 ⇒ 用该业务线的
+    ``skeleton``（流程技能名）当默认 flow（``flow_source`` 仍如实记机械来源）。最终落到
+    Issue 的主 Flow 绑定快照才是**实例** —— 业务线定义事后怎么改都不追溯这条 Issue。
     """
     title_s = str(title or "").strip()
     project_s = str(project_id or "").strip()
@@ -1442,8 +1454,24 @@ def create_issue(
     phase_specs, phase_error = _normalize_phases(phases)
     if phase_error:
         return _fail(CODE_INVALID_ARGUMENT, phase_error)
+    # 0.4.0 · 卡 8 / #267：业务线分类 —— 只认**已定义**的 key（定义跨项目复用，仓库 YAML
+    # 分层）；未知 key 显式 400，不静默当「未分类」（静默丢信息比报错更坏）。
+    branch_key = str(business_line_key or "").strip()
+    branch_digest = ""
+    branch_line = None
+    if branch_key:
+        try:
+            branch_line = business_line_store.load_definition(branch_key)
+        except business_line_store.BusinessLineError as exc:
+            return _fail(
+                CODE_INVALID_ARGUMENT,
+                str(exc),
+                reason="unknown_business_line",
+                field="business_line_key",
+            )
+        branch_digest = business_line_store.definition_digest(branch_line)
     now = _now(now_ms)
-    flow_s = str(flow or "").strip()
+    flow_s = str(flow or "").strip() or (branch_line.skeleton if branch_line else "")
     #: 兼容投影的取值：有 flow ⇒ ``bound``（与 trigger/工具层同一口径），否则留空。
     flow_status_s = "bound" if flow_s else ""
     body = {
@@ -1459,6 +1487,7 @@ def create_issue(
         "verifier_uid": verifier_s,
         "reviewer_uid": reviewer_s,
         "qa_uid": qa_s,
+        "business_line_key": branch_key,
     }
     # 事务里**不做**迁移（补列/回填自成事务）⇒ 先按**本次要写的那个库**自愈
     # （``path`` 可能是 App 显式指定的库，不是模块默认库）。
@@ -1545,9 +1574,11 @@ def create_issue(
                 "(id, title, content, status, assignee, user_id, source_type, source_ref,"
                 " created_by_incarnation, owner, reply_channel, flow, flow_status,"
                 " created_at, updated_at, revision, project_id, type, parent_issue_id,"
-                " completion_policy, verifier_uid, reviewer_uid, qa_uid) "
+                " completion_policy, verifier_uid, reviewer_uid, qa_uid,"
+                " business_line_key, business_line_digest) "
                 "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, ?,"
-                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?, ?, ?, ?, ?, ?)",
+                " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?, ?, ?, ?, ?, ?,"
+                " ?, ?)",
                 (
                     story_id,
                     title_s,
@@ -1566,6 +1597,8 @@ def create_issue(
                     role_targets.get("verifier_uid", ""),
                     role_targets.get("reviewer_uid", ""),
                     role_targets.get("qa_uid", ""),
+                    branch_key,
+                    branch_digest,
                 ),
             )
             issue_key = issue_store.assign_issue_key(conn, story_id, project_s)
@@ -1575,11 +1608,18 @@ def create_issue(
             # 绝不留下「有 issues.flow 但没有主绑定」的半成品。
             primary_binding: dict[str, Any] | None = None
             if flow_s:
+                # 骨架只做**默认**：显式给了 flow ⇒ 那条就是「创建时显式指定」；没给而
+                # 用业务线 skeleton 当默认时，来源如实写「业务线骨架默认」（别冒充人类指定）。
+                flow_reason = (
+                    "Issue 创建时显式指定流程 · flow given at issue creation"
+                    if str(flow or "").strip()
+                    else f"业务线 {branch_key} 骨架作为默认流程 · business-line skeleton default"
+                )
                 primary_binding = flow_db.record_flow_binding(
                     story_id,
                     flow_s,
                     bound_by=subject.uid or "",
-                    reason="Issue 创建时显式指定流程 · flow given at issue creation",
+                    reason=flow_reason,
                     source="api",
                     binding_role=flow_db.FLOW_BINDING_PRIMARY,
                     scope_kind=flow_db.FLOW_BINDING_SCOPE_ISSUE,
@@ -1698,6 +1738,9 @@ def create_issue(
                     "title": title_s,
                     "flow": str(flow or ""),
                     "parent_issue_id": parent_s,
+                    # 0.4.0 · 卡 8 / #267：业务线分类（空串 = 未分类，照写 —— 事件里「有没有
+                    # 归类」本身就是审计事实，不靠缺键去猜）
+                    "business_line_key": branch_key,
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
@@ -1750,6 +1793,9 @@ def create_issue(
                     "verifier_uid": role_targets.get("verifier_uid", ""),
                     "reviewer_uid": role_targets.get("reviewer_uid", ""),
                     "qa_uid": role_targets.get("qa_uid", ""),
+                    # 0.4.0 · 卡 8 / #267：业务线分类 + 绑定时刻定义摘要（空串 = 未分类）
+                    "business_line_key": branch_key,
+                    "business_line_digest": branch_digest,
                     "primary_flow": (
                         {
                             "binding_id": primary_binding.get("binding_id"),
@@ -4361,6 +4407,7 @@ def update_issue(
     verifier_uid: str | None = None,
     reviewer_uid: str | None = None,
     qa_uid: str | None = None,
+    business_line_key: str | None = None,
     reason: str = "",
     expected_revision: int | None = None,
     request_id: str = "",
@@ -4461,6 +4508,7 @@ def update_issue(
         "verifier_uid": str(verifier_uid).strip() if verifier_uid is not None else None,
         "reviewer_uid": str(reviewer_uid).strip() if reviewer_uid is not None else None,
         "qa_uid": str(qa_uid).strip() if qa_uid is not None else None,
+        "business_line_key": str(business_line_key).strip() if business_line_key is not None else None,
         "reason": reason_s,
     }
     try:
@@ -4577,6 +4625,26 @@ def update_issue(
                         target = resolution.uid
                     role_updates[field] = target
 
+            # 0.4.0 · 卡 8 / #267：业务线分类（单值）。``None`` = 不改；``""`` = 清回未分类；
+            # 非空 = 设成该业务线（须已定义，未知 ⇒ 400 unknown_business_line）+ 现算摘要。
+            # 🔴 只改分类：**不**动 flow 绑定（组装后的实例是主 Flow 快照，不被追溯改写）。
+            branch_change: tuple[str, str, str] | None = None
+            if business_line_key is not None:
+                before_branch = str(row["business_line_key"] or "").strip()
+                target_branch = str(business_line_key).strip()
+                target_digest = ""
+                if target_branch:
+                    try:
+                        target_line = business_line_store.load_definition(target_branch)
+                    except business_line_store.BusinessLineError as exc:
+                        return _fail(
+                            CODE_INVALID_ARGUMENT, str(exc),
+                            reason="unknown_business_line", field="business_line_key",
+                        )
+                    target_digest = business_line_store.definition_digest(target_line)
+                if target_branch != before_branch:
+                    branch_change = (before_branch, target_branch, target_digest)
+
             current = _revision_of(row)
             expected = current if expected_revision is None else int(expected_revision)
             if expected != current:
@@ -4615,7 +4683,7 @@ def update_issue(
                     issue_id=internal_id,
                 )
 
-            if not fields_changed and not type_changed and not role_changes:
+            if not fields_changed and not type_changed and not role_changes and branch_change is None:
                 # 同值 no-op：200 + changed=false。不涨 revision、不动 updated_at、不写事件。
                 result = CommandResult(
                     True,
@@ -4630,6 +4698,9 @@ def update_issue(
                         "verifier_uid": str(row["verifier_uid"] or "").strip(),
                         "reviewer_uid": str(row["reviewer_uid"] or "").strip(),
                         "qa_uid": str(row["qa_uid"] or "").strip(),
+                        # 0.4.0 · 卡 8 / #267：业务线分类回显（同值 no-op 也给当前值）
+                        "business_line_key": str(row["business_line_key"] or "").strip(),
+                        "business_line_digest": str(row["business_line_digest"] or "").strip(),
                         "revision": current,
                         "changed": False,
                     },
@@ -4643,12 +4714,18 @@ def update_issue(
             for field, (_before, target) in role_changes.items():
                 role_set_sql += f", {field} = ?"
                 role_params.append(target)
+            branch_set_sql = ""
+            branch_params: list[Any] = []
+            if branch_change is not None:
+                branch_set_sql = ", business_line_key = ?, business_line_digest = ?"
+                branch_params = [branch_change[1], branch_change[2]]
             updated = work.execute(
                 "UPDATE issues SET title = ?, content = ?, type = ?"
                 + role_set_sql
+                + branch_set_sql
                 + ", revision = revision + 1, updated_at = datetime('now', 'localtime') "
                 "WHERE id = ? AND revision = ?",
-                (new_title, new_content, new_type, *role_params, internal_id, current),
+                (new_title, new_content, new_type, *role_params, *branch_params, internal_id, current),
             )
             if int(updated.rowcount or 0) == 0:
                 return _fail(
@@ -4716,6 +4793,27 @@ def update_issue(
                     idempotency_key=idempotency_key,
                     now_ms=now,
                 )
+            if branch_change is not None:
+                _emit(
+                    work,
+                    "issue.business_line_changed",
+                    "issue",
+                    internal_id,
+                    subject=subject,
+                    project_id=project,
+                    before_rev=current,
+                    after_rev=current + 1,
+                    payload={
+                        "from": branch_change[0],
+                        "to": branch_change[1],
+                        "digest": branch_change[2],
+                        "reason": reason_s,
+                        "actor": subject.uid,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
             result = CommandResult(
                 True,
                 "",
@@ -4734,6 +4832,17 @@ def update_issue(
                         "reviewer_uid", str(row["reviewer_uid"] or "").strip()
                     ),
                     "qa_uid": role_updates.get("qa_uid", str(row["qa_uid"] or "").strip()),
+                    # 0.4.0 · 卡 8 / #267：业务线分类回显（未改动的字段返回当前值）
+                    "business_line_key": (
+                        branch_change[1]
+                        if branch_change is not None
+                        else str(row["business_line_key"] or "").strip()
+                    ),
+                    "business_line_digest": (
+                        branch_change[2]
+                        if branch_change is not None
+                        else str(row["business_line_digest"] or "").strip()
+                    ),
                     "revision": current + 1,
                     "changed": True,
                 },

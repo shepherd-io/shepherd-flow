@@ -256,6 +256,7 @@ def bl_path(tmp_path):
     usage = _Sink()
     created: list[str] = []
     prints: list[str] = []
+    bindings: list[tuple[str, str]] = []
     definitions: dict = {}
     host = {"value": "linux"}
 
@@ -298,6 +299,10 @@ def bl_path(tmp_path):
                 created.append(flow_name) or "story-1"
             ),
             "_notify_story_auto_created": lambda *a, **k: None,
+            # 0.4.0 · 卡 8 / #267：命中 ⇒ 写已绑定 Issue 的分类（捕获，不碰真库）
+            "_bind_issue_business_line": lambda sid, key: (
+                bindings.append((sid, key)) or True
+            ),
         }
     )
     fn = _function("_business_line_path", ns)
@@ -319,6 +324,7 @@ def bl_path(tmp_path):
             self.usage = usage
             self.created = created
             self.prints = prints
+            self.bindings = bindings
             self.pending = ns["_pending_business_line"]
             self.definitions = definitions
             self.set_host = lambda v: host.__setitem__("value", v)
@@ -461,6 +467,40 @@ class TestBusinessLinePath:
         assert bl_path.events[-1]["reason"] == "existing_story"
         assert bl_path.created == []
         assert bl_path.pending == {}
+
+    # ── 0.4.0 · 卡 8 / #267：命中 ⇒ 写已绑定 Issue 的业务线分类 ──────────
+    def test_hit_with_bound_story_writes_business_line_key(self, bl_path, single_defs):
+        """命中（auto）且已绑定 Issue ⇒ 写分类（key = 命中的业务线）。"""
+        bl_path.set_defs(single_defs)
+        bl_path.call("帮我做一次运维检查", story_id="story-7")
+
+        assert bl_path.events[-1]["decision"] == "auto"
+        assert bl_path.bindings == [("story-7", "ops-check")]
+
+    def test_hit_without_bound_story_does_not_write(self, bl_path, single_defs):
+        """未绑定 Issue（无 story_id）⇒ **不写**（不静默造行）。"""
+        bl_path.set_defs(single_defs)
+        bl_path.call("帮我做一次运维检查")
+
+        assert bl_path.events[-1]["decision"] == "auto"
+        assert bl_path.bindings == []
+
+    def test_selected_hit_with_bound_story_also_writes(self, bl_path, multi_defs):
+        """反问被答上（selected）同样是「命中」⇒ 照写分类。"""
+        bl_path.set_defs(multi_defs)
+        bl_path.call("做一次巡检", story_id="story-8")      # 多命中反问
+        bl_path.call("甲检查", story_id="story-8")          # 用户答选
+
+        assert bl_path.events[-1]["decision"] == "selected"
+        assert bl_path.bindings == [("story-8", "line-a")]
+
+    def test_miss_does_not_write_business_line_key(self, bl_path, multi_defs):
+        """未命中（none）⇒ 不写分类。"""
+        bl_path.set_defs(multi_defs)
+        bl_path.call("今天天气不错", story_id="story-8")
+
+        assert bl_path.events[-1]["decision"] == "none"
+        assert bl_path.bindings == []
 
     def test_flow_asking_miss_does_not_ask_or_set_pending(self, bl_path, multi_defs):
         """flow_asking=True ⇒ 漏命中也只采集不反问、不设 pending。"""

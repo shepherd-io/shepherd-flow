@@ -279,7 +279,7 @@
 
 - `GET /v1/lifecycles?type=bug&project_id=...`：可用生命周期家族列表。
 - `GET /v1/lifecycles/{lifecycleId}/versions/{version}`：状态、迁移、角色、完成策略。
-- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`lifecycle_version`、`flow_bindings`、`primary_flow`、`archived_at`、`roles`、`current_responsible`、`available_actions`；0.4.0 起追加投影 `first_owner_uid`、`first_owner_at_ms`、`reviewer_uid`、`qa_uid`、`review_policy`、`qa_policy`、`gate_policy`（含每道门禁的有效策略与来源）、`issue_gates`（每道门禁当前快照上的最新有效结论 + 历史摘要）。
+- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`lifecycle_version`、`flow_bindings`、`primary_flow`、`archived_at`、`roles`、`current_responsible`、`available_actions`；0.4.0 起追加投影 `first_owner_uid`、`first_owner_at_ms`、`reviewer_uid`、`qa_uid`、`review_policy`、`qa_policy`、`gate_policy`（含每道门禁的有效策略与来源）、`issue_gates`（每道门禁当前快照上的最新有效结论 + 历史摘要）；另追加 `business_line_key` / `business_line_digest`（Issue 侧业务线分类单值 + 绑定时刻定义摘要，见 [业务线](business-line.md) §4.4）。
 - `GET /v1/issues/{issueId}/gates/{gateKey}/decisions`：Issue 级门禁结论历史（只追加、倒序）；`gateKey ∈ review | qa`。
 - `GET /v1/projects/{projectId}/issues`：支持 `status`、`assignee_uid`、`verifier_uid`、`reviewer_uid`、`qa_uid`、`include_archived` 过滤。
 - `GET /v1/issues/{issueId}/events`：状态和角色变更历史。
@@ -433,6 +433,7 @@ Issue 级门禁判定能力（0.4.0 设计基线）：
 - `review_policy TEXT NOT NULL DEFAULT 'inherit'`：Issue 级 Review 门禁策略（`inherit` / `require` / `skip`，0.4.0）。
 - `qa_policy TEXT NOT NULL DEFAULT 'inherit'`：Issue 级 QA 门禁策略（`inherit` / `require` / `skip`，0.4.0）。
 - `first_owner_uid TEXT NOT NULL DEFAULT ''`、`first_owner_at_ms INTEGER NOT NULL DEFAULT 0`：第一责任人（首个领取该 Issue 任意 Task 的人）；写入即不可变（0.4.0）。
+- `business_line_key TEXT NOT NULL DEFAULT ''`、`business_line_digest TEXT NOT NULL DEFAULT ''`：Issue 侧业务线分类（单值；定义跨项目复用，按 key 引用）+ 绑定时刻的定义摘要快照（只算一次、不追溯；0.4.0 · #267，迁移 056；见 [业务线](business-line.md) §4.4）。
 - `assigned_at_ms INTEGER NOT NULL DEFAULT 0`：assign 路径写入；读面投影该列。
 - `resolved_at_ms INTEGER NOT NULL DEFAULT 0`：`in_progress -> resolved` 的写入者在状态写入的同一条 UPDATE 写当前毫秒时间戳；重复 resolve 不重写，reopen 不清除（历史是历史）。
 - `verified_at_ms INTEGER NOT NULL DEFAULT 0`

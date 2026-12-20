@@ -161,13 +161,25 @@ class TestDefinitionValidation:
         lines = self._load(tmp_path, MINIMAL_DEF)
         assert lines["demo"].checklists["linux"] == ("ops-check-linux-checklist",)
 
+    def test_empty_host_profiles_is_legal(self, tmp_path):
+        """0.4.0 · 卡 8 / #267：``host_profiles`` 可为空 = 不按环境维度装配（任意 host 可用）。"""
+        line = self._load(tmp_path, "key: demo\nname: n\nskeleton: ops-flow\nhost_profiles: []\n")["demo"]
+        assert line.host_profiles == ()
+        assert not line.default_host
+        assert not line.checklists
+
+    def test_empty_host_profiles_rejects_default_host(self, tmp_path):
+        """空 ``host_profiles`` ⇒ ``default_host`` / ``checklists`` 必须同样为空（不自相矛盾）。"""
+        text = "key: demo\nname: n\nskeleton: ops-flow\nhost_profiles: []\ndefault_host: linux\n"
+        with pytest.raises(BL.BusinessLineError) as ei:
+            self._load(tmp_path, text)
+        assert "default_host" in str(ei.value)
+
     @pytest.mark.parametrize("text,needle", [
         ("name: x\nskeleton: s\nhost_profiles: [linux]\n", "key"),
         ("key: demo\nskeleton: s\nhost_profiles: [linux]\n", "name"),
         ("key: demo\nname: n\nhost_profiles: [linux]\n", "skeleton"),
-        ("key: demo\nname: n\nskeleton: s\n", "host_profiles"),
         ("key: Demo-Bad\nname: n\nskeleton: s\nhost_profiles: [linux]\n", "key"),
-        ("key: demo\nname: n\nskeleton: s\nhost_profiles: []\n", "host_profiles"),
     ])
     def test_required_fields(self, tmp_path, text, needle):
         with pytest.raises(BL.BusinessLineError) as ei:

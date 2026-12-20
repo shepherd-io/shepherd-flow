@@ -1,0 +1,40 @@
+-- 056: Issue 业务线分类（0.4.0 · 卡 8 / #267）
+-- Issue business-line classification · issues.business_line_key / issues.business_line_digest
+--
+-- 对应设计：docs/design/business-line.md §3.1 / §4.1 / §八（Issue 侧分类）
+--           docs/design/work-item-status-and-roles.md §8（读面追加投影）
+--           docs/contracts/api-v1.yaml（Issue / IssueInput / IssueUpdateInput / IssueUpdateResult）
+-- 对应代码：src/shepherd/flow/business_line.py（host_profiles 可空 + definition_digest）
+--           src/shepherd/flow/db.py（set_issue_business_line / list_issues 过滤 / 投影）
+--           src/shepherd/flow/commands.py（create_issue / update_issue 校验 + 落库）
+--           src/shepherd/api/reads.py（issue 读面投影 + 列表过滤）
+--           src/shepherd/gateway/run_feishu.py（消息命中 ⇒ 写入已绑定 Issue）
+--
+-- requires-table: issues
+--
+-- 为什么需要：
+--   * 0.4.0 · 卡 8：业务线（business line）除了驱动消息注入，还要当 Issue 的**分类维度**。
+--     定义仍**跨项目复用**（仓库 YAML + L1/L2/L3 分层，按 key 引用）⇒ 定义上**不加**
+--     project_id / parent_key / owner_uid，也不建项目级定义表与层级（卡片口径）。
+--   * Issue 侧只记「归到哪条线」= **单值** ``business_line_key``（第一版；多条再评估关联表）。
+--     空串 = 未分类（历史行与未命中的消息**都不写**，读面不伪造）。
+--   * ``business_line_digest`` = 绑定那一刻单条业务线定义的内容指纹（sha256 前 16 位，
+--     ``business_line.definition_digest``）：审计用**组装快照/摘要**。读侧**不现算** ——
+--     定义事后被改，老 Issue 的快照不变（「业务线定义或 Flow 后续变化不追溯控制已有 Issue」）。
+--
+-- 口径：
+--   * 两列 TEXT NOT NULL DEFAULT ''。🔴 不带 CHECK（理由同 operating_mode：ALTER TABLE
+--     只补列、不重跑表级约束）⇒ key 的合法性由命令层写入时校验（``load_definition``，
+--     未知 key 直接 400 invalid_argument），读侧对缺列 / 空串一律兜底为空串。
+--   * 存量行不追溯：历史 Issue 的分类为空串（未分类），不回填（当时没这条线就归不成）。
+--   * 只记分类与摘要，**不改写**组装后的实例（主 Flow 绑定快照是实例；该卡不建 association
+--     表、不做强模板 follow、不在业务线变更时回写已有 Issue 的 flow）。
+--
+-- 旧库兼容：ADD COLUMN 重复执行会 duplicate column ⇒ 由 flow/db.py 的「先查列再
+--   ALTER」闸门（``_RUNTIME_COLUMN_DDL``）与 MigrationRunner 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 ``flow/db.py::ensure_schema()`` 自愈
+--      （列走 ``_RUNTIME_COLUMN_DDL``）。本文件是同一件事的可审阅契约与 repair 基线
+--      —— **改一处要改两处**（两处 DDL 逐列一致）。
+
+ALTER TABLE issues ADD COLUMN business_line_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE issues ADD COLUMN business_line_digest TEXT NOT NULL DEFAULT '';

@@ -62,7 +62,7 @@
 | `key` | ✅ | 稳定标识，人类可读（如 `ops-check`）。这是「讲到就能调出来」的把手 |
 | `name` | ✅ | 显示名 |
 | `skeleton` | ✅ | 骨架（流程技能名）。**一个业务线一条骨架，不复制** |
-| `host_profiles` | ✅ | 支持的环境画像列表 |
+| `host_profiles` | | 支持的环境画像列表。**可空**（0.4.0 · #267）：空 = 不按环境维度装配（纯业务分类）；此时 `default_host` 与 `checklists` 必须为空 |
 | `default_host` | | 环境画像无法判定时的兜底 |
 | `checklists` | | **清单族**：`host → 清单技能名[]` |
 | `capabilities` | | 本业务需要的能力技能 |
@@ -120,7 +120,7 @@
 
 1. **引用存在** —— 引用的技能必须在**本层及更低层**真实存在
 2. **不跨层上引** —— 低层定义**不得**引用高层技能（否则内置定义跑到没有该技能的部署上就悬空）
-3. **环境画像完整** —— 声明在 `host_profiles` 里的 host **必须配清单**（补现有 `resolve()` 的静默缺口）
+3. **环境画像完整** —— 声明在 `host_profiles` 里的 host **必须配清单**（补现有 `resolve()` 的静默缺口）；`host_profiles` 为空（不按环境维度装配，0.4.0 · #267）⇒ 该条不适用，但 `default_host` 与 `checklists` **必须为空**（否则悬空、自相矛盾）
 4. **覆盖可见** —— 同名 key 跨层覆盖时留痕「生效层」
 
 > **落地状态**：**已落地（批次 5b）**。落点与边界（实现在 `flow/business_line.py`）：
@@ -152,7 +152,8 @@
 - **输出**：装配单 `<skeleton, checklists[], capabilities[], knowledge[], tools[], tracking>`
 - **纪律**：**不含推理、不调模型**；缺绑定即**显式报错**，不静默退化 —— key 未知 / host 未判定且无
   `default_host` / host 不在 `host_profiles` / **host 已声明却未配清单**（曾经的 `.get(h, ())` 静默空清单，
-  批次 5b 补掉）。
+  批次 5b 补掉）。**`host_profiles` 为空（0.4.0 · #267）⇒ 不要求 `host`**：直接返回骨架部分
+  （`host=""` / `checklists=()`）—— 定义不带环境维度，就没有「未判定」可言。
 
 **判定性要求**：同一 `key + host` 在任意时刻解析结果**逐字节一致**。
 
@@ -176,6 +177,28 @@
 把「每次都要重新做的判断」固化成「一次查表」：判断只做一次（定义期），执行期只读结果 ⇒ 执行期**零推理**，且结果确定、不随会话漂移。
 
 **代价（必须显式承认）**：模型不再二次分析，也就**不再自我纠错**。因此「可见回执」（§5.3）不是可选项，而是本机制能安全运行的前提。
+
+### 4.4 Issue 侧分类（0.4.0 · #267）
+
+业务线除了驱动消息注入，还是 Issue 的**分类维度**（卡 8）：
+
+- **定义仍跨项目复用**：L1/L2/L3 分层、按 key 引用；定义上**不加** `project_id`，也不做
+  `parent_key` / `owner_uid`，不建项目级定义表与层级。
+- **Issue 只记单值**：`issues.business_line_key`（第一版单值；多条再评估关联表）+
+  `issues.business_line_digest`（绑定那一刻 `definition_digest(line)` 的快照，sha256 前 16 位，
+  审计用）。空串 = 未分类，读面不伪造。
+- **骨架只做默认**：创建时显式 `flow` 优先；没给 `flow` 而给了业务线 ⇒ 用 `skeleton` 当默认流程。
+  **最终落到 Issue 的主 Flow 绑定快照才是实例** —— 业务线定义或 Flow 事后变化都**不追溯控制**已有
+  Issue（摘要也不现算）。不做强模板 follow。
+- **写入入口**：`POST /v1/projects/{projectId}/issues`（`business_line_key`，未知 key ⇒ 400
+  `invalid_argument` / `details.reason=unknown_business_line`）、`PATCH /v1/issues/{issueId}`
+  （缺省不改 / 空串清回未分类 / 变化写 `issue.business_line_changed`，payload
+  `{from, to, digest, reason, actor}`，只改分类不动 flow 绑定）、消息命中路径
+  （`run_feishu._business_line_path`：命中且已绑定 Issue ⇒ 写 key；未绑定不写）。
+- **读面**：Issue 详情 / 列表投影这两列；`GET /v1/projects/{projectId}/issues?business_line_key=…`
+  过滤（进游标 scope ⇒ 换过滤条件后游标失效）；`story` 工具的 create / list 同步接受
+  `business_line_key`。
+- **不追溯、不建关联表**：不在业务线变更时回写已有 Issue 的 flow，也不建 Issue↔业务线关联表。
 
 ---
 
@@ -542,13 +565,14 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 - `src/shepherd/flow/db.py` — 表结构幂等自愈（flow.db 不走 MigrationRunner）
 - `src/shepherd/migrations/021_business_lines.sql` — 版本化迁移（新鲜安装与测试的权威）· **批次 1**
 - `src/shepherd/migrations/022_business_line_effective_layer.sql` — 登记表补「生效层 / 归属」（与 `flow/db.py::_ensure_business_line_columns` 逐列一致）· **批次 5c**
+- `src/shepherd/migrations/056_issue_business_line.sql` — Issue 侧业务线分类（`issues.business_line_key` / `business_line_digest`；与 `flow/db.py::_RUNTIME_COLUMN_DDL` 逐列一致）· **0.4.0 · 卡 8 / #267**
 - `src/shepherd/gateway/business_line_injector.py` — 四段式注入渲染 + 可见回执 · **批次 1**
 - `src/shepherd/flow/business_line_events.py` — 命中事件 append-only JSONL 落盘 + 读取（批次 3 分析器的语料入口）· **批次 2**
 - `src/shepherd/gateway/flow_enforcer.py` — 命中与清单注入（`build_checklist_instruction` 增 `host` 选清单）
 - `src/shepherd/skills/ops-check-{linux,windows}-checklist/` — 清单技能（由业务线持有，正文不变）· **批次 1**
 - `src/shepherd/skills/usage_tracker.py` — 埋点写入（§七 命名与字段修正）· **批次 2**
 - `src/shepherd/skills/flow_scanner.py` — 触发自声明编译（业务线触发并入规则表）
-- `src/shepherd/gateway/run_feishu.py` — 命中路径接线点（`plan_injection` 接入 + 采集写入 + 漏命中反问 + 环境画像判定）· **批次 2**
+- `src/shepherd/gateway/run_feishu.py` — 命中路径接线点（`plan_injection` 接入 + 采集写入 + 漏命中反问 + 环境画像判定 + 命中已绑定 Issue 写分类 `_bind_issue_business_line`）· **批次 2 / 0.4.0 卡 8**
 - `src/shepherd/process/` — 骨架模板解析与确认闸门（`track_level` 接入点）
 - `src/shepherd/process/confirmation.py` — 确认档取值域 + 统计档折算（`track_level` → `confirmation_level`，闸门消费点）· **批次 3b**
 - `src/shepherd/flow/` — 实体层（业务线定义与 Story 实例）
@@ -573,6 +597,8 @@ append-only JSONL，每条消息一行（落盘：`$SHEPHERD_HOME/data/business_
 2. ~~**引用闭合**~~ —— **已落地（批次 5b）**：§3.4 的四条装载时硬校验（引用存在 / 不跨层上引 / 环境画像完整 / 覆盖可见）
 3. ~~**登记表与生长归位**~~ —— **已落地（批次 5c）**：登记表补「生效层 / 归属」+ 装载时幂等登记；生长与分析产物落框架级单点（不随执行者分片）；登记表获得诊断读方（同时统一 §3.2 的两条版本口径措辞）
 
+**已落地（0.4.0 · 卡 8 / #267）**：**Issue 侧业务线分类 + `host_profiles` 可选** —— ① `host_profiles` **非必填**（空 = 不按环境维度装配；空时 `default_host` / `checklists` 必须为空；`resolve()` 不要求 host、直接返回骨架部分；`match_candidates` 视空为与环境无关）；② **Issue 单值分类** `issues.business_line_key` + 绑定时刻的 `business_line_digest`（`business_line.definition_digest`，迁移 `056`，与 `_RUNTIME_COLUMN_DDL` 同构）；③ 写入面 `create_issue` / `update_issue`（未知 key ⇒ 400 `unknown_business_line`；骨架只做默认 flow；变化写 `issue.business_line_changed`）/ `api/app.py` / `tools/issue.py` / `flow/trigger.py`；④ 消息命中且已绑定 Issue ⇒ `run_feishu._bind_issue_business_line`（未绑定不写）；⑤ 读面投影 + 列表过滤（`business_line_key` 进游标 scope）。业务线定义**仍跨项目复用**（无 project_id / 无层级 / 不追溯）。
+
 ---
 
 ## 九、验证方式
@@ -590,6 +616,11 @@ python3 -m pytest tests/test_business_line_closure.py -q
 # 登记表与生长归位（生效层/归属两列 · 旧库幂等自愈 · 两处 DDL 逐列一致 · 装载时幂等登记 ·
 #                    生长单点不随执行者分片 · 诊断读方 · 三处版本措辞 · schema 失败不静默）
 python3 -m pytest tests/test_business_line_registry.py -q
+
+# Issue 侧分类 + host_profiles 可选（0.4.0 · 卡 8 / #267）：
+#   host_profiles 空 = 不按环境维度（resolve 返骨架 / match_candidates 与环境无关）·
+#   create/update 校验 key 并落摘要快照 · 列表过滤 · 摘要不追溯 · 消息路径命中写已绑定 Issue
+python3 -m pytest tests/test_issue_business_line.py -q
 
 # 命中采集 + 漏命中反问（事件一行一消息 · 字段非哑 · 弱信号判据）
 python3 -m pytest tests/test_business_line_events.py -q
@@ -672,6 +703,7 @@ echo "$SHEPHERD_HOME/data/business_line_trail.jsonl"    # 回写留痕
 - **环境画像粒度**：当前为 OS 级字符串；若需要叠加运行形态（本地 / 云 / 容器）等多维，需升级为结构化对象
 - **存储分层三步皆已落地（批次 5a / 5b / 5c）**：定义按 `L3 > L2 > L1` 层叠、跨层覆盖有留痕且「生效层」可查；§3.4 的四条装载时硬校验（引用存在 / 不跨层上引 / 环境画像完整 / 覆盖可见）在装载与装配处**硬报错**；登记表补「生效层 / 归属」并具备诊断读方。**残留边界两条**：① 装载期硬报错在网关侧会**整条停用命中路径**（装载失败 ⇒ 该进程当轮没有业务线可用）—— 这是把「悬空引用静默通过」换成「响亮拒绝」的代价，刻意的；② 引用闭合校验的是**技能名是否存在**，不校验技能语义是否真的适合该业务线（后者是清单与知识的人工职责）
 - **层数封顶 3**：不引入**补丁式覆盖**（同名 key 即整条覆盖），也不做自动化归并通道 —— 层数本身就是漂移源（本仓有过两套时钟漂移的教训）
+- **Issue 侧分类是单值**（0.4.0 · 卡 8 / #267）：`issues.business_line_key` 同一时刻至多一条，不建 Issue↔业务线关联表；跨多条线的需求需另立规格。业务线定义 / Flow 事后变化**不追溯**已有 Issue（摘要快照 `business_line_digest` 只在绑定那一刻算一次）
 - **作用域不做「角色」维度**：只该某角色命中的业务线，靠**部署侧「装 / 不装」**隔离（决策见 [ADR](../ADR.md) 2026-10-12 条）
 - **纠正信号尚无生产方（2026-10-13 卡 D 复核后的结论，含「为什么今天仍不可测」）**：§6.6 的自动降档依赖 `outcome = corrected`，但**没有任何机械可观测的信号源**产生它 —— 逐条核过：(a) `process/` 确认闸门的拒绝 / 改写路径（`ProcessEngine._confirmation_check` / `process/approval.resolve_approval` 认 `N-` / `M-`）在**生产从未被接线**（`ProcessEngine` 无实例化、`confirm_step` 回调无调用方）；(b) 多命中反问的「未被采纳」（`_consume_pending_business_line` 把 `chosen not in candidates` 静默丢掉）落在 `chosen == ""` 的 `asked` 行上，**喂不动任何消费点**，且「没选候选」也可能只是换了话题（那是猜，不是观测）；(c) §6.3 原话的「绑定被改 / 任务被重开」（`story_flow_bindings` / `reopen_story`）确有其事，但事件 11 键里没有 story_id ⇒ 机械归行做不到。⇒ **本轮只让 `outcome` 能被填上（`build_hit` 可选入参，默认留白），一行埋点都不写**；读数侧按 §6.4 的读数纪律标「不可测」（**不得把 `0` 当作「没有误命中」**，也**不得据它升档**）。**接线者注意**：结局行只能 append-only 追加并用 `for_row` 指回原行行号（`read_all()` 顺序，0-based）；而**「读方如何消费结局行」（折叠回原行 / 还是另立存储面）尚未裁定** —— 不折叠会让同一次命中被计两次（污染命中率的分母与 `corrected` 的分子），接线前必须先定这一条。
 

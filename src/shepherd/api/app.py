@@ -2600,6 +2600,7 @@ class ApiApp:
                 status=status,
                 issue_type=_single(query, "type"),
                 target_version_id=_single(query, "target_version_id"),
+                business_line_key=_single(query, "business_line_key"),
                 cursor=cursor,
                 limit=limit,
                 secret=self.config.cursor_secret,
@@ -2692,6 +2693,7 @@ class ApiApp:
             verifier_uid=_optional_text(body, "verifier_uid") or "",
             reviewer_uid=_optional_text(body, "reviewer_uid") or "",
             qa_uid=_optional_text(body, "qa_uid") or "",
+            business_line_key=_optional_text(body, "business_line_key") or "",
             source_type="api",
             source_ref=_optional_text(body, "source_ref") or "",
             request_id=request.request_id,
@@ -2720,6 +2722,9 @@ class ApiApp:
                 "verifier_uid",
                 "reviewer_uid",
                 "qa_uid",
+                # 0.4.0 · 卡 8 / #267：业务线分类 + 绑定时刻定义摘要
+                "business_line_key",
+                "business_line_digest",
                 "phases",
                 "tasks",
             ),
@@ -2750,10 +2755,10 @@ class ApiApp:
         stale ``If-Match`` ⇒ 409 ``version_conflict``。
         """
         body = dict(request.body or {})
-        extra = sorted(set(body) - {"title", "content", "type", "reason", "verifier_uid", "reviewer_uid", "qa_uid"})
+        extra = sorted(set(body) - {"title", "content", "type", "reason", "verifier_uid", "reviewer_uid", "qa_uid", "business_line_key"})
         if extra:
             raise errors.invalid_argument("unknown_body_field", field=extra[0])
-        for name in ("title", "content", "type", "reason", "verifier_uid", "reviewer_uid", "qa_uid"):
+        for name in ("title", "content", "type", "reason", "verifier_uid", "reviewer_uid", "qa_uid", "business_line_key"):
             if name in body and body[name] is None:
                 raise errors.invalid_argument("null_not_allowed", field=name)
         if not request.idempotency_key:
@@ -2774,6 +2779,9 @@ class ApiApp:
             verifier_uid=_optional_text(body, "verifier_uid") if "verifier_uid" in body else None,
             reviewer_uid=_optional_text(body, "reviewer_uid") if "reviewer_uid" in body else None,
             qa_uid=_optional_text(body, "qa_uid") if "qa_uid" in body else None,
+            business_line_key=(
+                _optional_text(body, "business_line_key") if "business_line_key" in body else None
+            ),
             reason=_optional_text(body, "reason"),
             expected_revision=request.expected_revision,
             request_id=request.request_id,
@@ -5091,6 +5099,9 @@ _ISSUE_UPDATE_FIELDS: tuple[str, ...] = (
     "verifier_uid",
     "reviewer_uid",
     "qa_uid",
+    # 0.4.0 · 卡 8 / #267：业务线分类回显
+    "business_line_key",
+    "business_line_digest",
     "revision",
     "changed",
 )

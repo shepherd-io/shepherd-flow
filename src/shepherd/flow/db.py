@@ -74,6 +74,12 @@ class Issue:
     #: 不是权限角色（不进 ``ROLE_ORDER``，不授予任何权限）。
     first_owner_uid: str = ""
     first_owner_at_ms: int = 0
+    #: 业务线分类（0.4.0 · 卡 8 / 056）：单值 = **单值覆盖**（同一时刻至多一条）。
+    #: 定义仍跨项目复用（仓库 YAML 分层，Issue 只持 key）；空串 = 未分类（不伪造）。
+    business_line_key: str = ""
+    #: 绑定时刻的业务线定义摘要（``business_line.definition_digest``，sha256 前 16 位）。
+    #: 🔴 读侧**不现算**：定义事后改了，这一行也不变（「不追溯控制已有 Issue」）。
+    business_line_digest: str = ""
 
 @dataclass
 class FlowPhase:
@@ -557,6 +563,14 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #   读侧 project_switch_of / project_switch_on 对缺列 / 脏值一律兜底为 False。
     ("projects", "review_required", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "qa_required", "INTEGER NOT NULL DEFAULT 0"),
+    # 056（0.4.0 · 卡 8 / #267 Issue 业务线分类）：单值分类 key + 绑定时刻的定义摘要。
+    #   business_line_key —— 定义仍跨项目复用（仓库 YAML 分层），这里只记「归到哪条线」；
+    #     空串 = 未分类（历史行与未命中的消息**都不写**，不伪造）。
+    #   business_line_digest —— 绑定那一刻单条定义的内容指纹（``definition_digest``，sha256
+    #     前 16 位）：审计用快照，**读侧不现算、不追溯**（定义事后改了老 Issue 也不变）。
+    #   两列只在本清单声明（不进 CREATE TABLE issues）：新鲜库与老库列序一致，升级窗口守住。
+    ("issues", "business_line_key", "TEXT NOT NULL DEFAULT ''"),
+    ("issues", "business_line_digest", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -3235,6 +3249,8 @@ def create_issue(
     type: str = "story",
     operating_mode: str = "",
     lifecycle_version_id: str = "",
+    business_line_key: str = "",
+    business_line_digest: str = "",
 ) -> Issue:
     """创建 Story：title（摘要）与 content（完整需求）分开落库。
 
@@ -3260,6 +3276,10 @@ def create_issue(
     后续怎么改都不动这一行（设计 §3.0 / §8.1）。
     ``lifecycle_version_id`` 同样是创建时快照：``lifecycle_versions`` 表族尚未落地，
     调用方传什么落什么，空串 = 未版本化，读面如实返回。
+
+    ``business_line_key`` / ``business_line_digest``（0.4.0 · 056）= Issue 的业务线分类与
+    绑定时刻的定义摘要快照。与 ``operating_mode`` 同一条纪律：**本函数只落库、不解析** ——
+    key 是否有效、摘要怎么算都在上层（``flow/commands.py`` 校验并算好传入）；空串 = 未分类。
     """
     import uuid
     story_id = f"story-{uuid.uuid4().hex[:8]}"
@@ -3271,14 +3291,17 @@ def create_issue(
         "INSERT INTO issues "
         "(id, title, content, assignee, user_id, source_type, source_ref,"
         " created_by_incarnation, owner, reply_channel, flow, flow_status, type,"
-        " lifecycle_version_id, completion_policy) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " lifecycle_version_id, completion_policy,"
+        " business_line_key, business_line_digest) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             story_id, title, content, assignee, user_id,
             source_type, source_ref, created_by, owner_clean,
             reply_channel or "none", flow, flow_status,
             (type or "story").strip() or "story",
             str(lifecycle_version_id or "").strip(), policy,
+            str(business_line_key or "").strip(),
+            str(business_line_digest or "").strip(),
         ),
     )
     conn.commit()
@@ -3319,6 +3342,41 @@ def set_story_flow(story_id: str, flow: str, flow_status: str = "bound") -> None
     )
     conn.commit()
     conn.close()
+
+
+def set_issue_business_line(
+    story_id: str,
+    business_line_key: str,
+    business_line_digest: str = "",
+) -> bool:
+    """写入 Issue 的业务线分类（**单值覆盖**）+ 绑定时刻的定义摘要 · Set the business line key.
+
+    🔴 单值语义（0.4.0 · 卡片口径）：同一时刻至多一条（不是关联表）。覆盖是「换分类」的
+    落点 —— 写 B 之后 A 不再是它的分类；``business_line_key=""`` = 清回未分类。
+
+    🔴 **不改** ``updated_at`` / ``revision`` / 事件：这是**来源留痕**（消息命中自动归类，
+    或命令层的显式写），不是「编辑正文」那个动作 —— 跟着涨版本会让并发编辑（If-Match）
+    无端 409，也会让列表 keyset 排序无端漂移（列表按 ``updated_at`` 翻页）。
+    需要事件留痕的入口（``PATCH /v1/issues/{id}``）自己在命令层写。
+
+    调用方负责校验 key 合法、算好摘要（本函数只落库，与 :func:`create_issue` 同一分层）。
+    幂等：同值不写库（仍返回 ``False`` = 没有行被改）。
+
+    Returns:
+        True = 该行**确实被改**（key 或摘要变了）；False = 同值 / 行不存在（**不静默造行**）。
+    """
+    key = str(business_line_key or "").strip()
+    digest = str(business_line_digest or "").strip()
+    conn = _connect()
+    cur = conn.execute(
+        "UPDATE issues SET business_line_key = ?, business_line_digest = ? "
+        "WHERE id = ? AND (business_line_key IS NOT ? OR business_line_digest IS NOT ?)",
+        (key, digest, story_id, key, digest),
+    )
+    changed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
 
 
 #: 绑定行的输出外形（输出键, 列名）—— 读侧**一处**定义，写侧与读侧不各写一份。
@@ -3853,8 +3911,12 @@ def list_issues(
     limit: int = 20,
     order_by: str = "updated_at",
     order_dir: str = "desc",
+    business_line_key: str = "",
 ) -> tuple[list[Issue], int]:
     """列出 Story（不含 content，控上下文）+ 总数。
+
+    ``business_line_key``（0.4.0 · 056）= 按业务线分类过滤；空串 = 不过滤。列未装
+    （056 之前的老库）⇒ 非空过滤如实返回空（**不猜**，也不静默当未分类）。
 
     Returns:
         (stories, total) — total 为按 status 过滤后的总数（COUNT(*)），不受 limit 影响。
@@ -3864,12 +3926,21 @@ def list_issues(
     if order_dir not in ("asc", "desc"):
         order_dir = "desc"
 
+    branch_key = str(business_line_key or "").strip()
     conn = _connect()
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(issues)")}
+    has_branch = "business_line_key" in columns
     clauses: list[str] = []
     params_list: list[object] = []
     if status:
         clauses.append("status = ?")
         params_list.append(status)
+    if branch_key:
+        if not has_branch:
+            conn.close()
+            return [], 0
+        clauses.append("business_line_key = ?")
+        params_list.append(branch_key)
     if _soft_delete_supported(conn):
         clauses.append("deleted_at_ms IS NULL")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -3880,7 +3951,8 @@ def list_issues(
     ).fetchone()[0]
 
     rows = conn.execute(
-        f"SELECT id, title, status, created_at, updated_at, assignee "
+        f"SELECT id, title, status, created_at, updated_at, assignee"
+        f"{', business_line_key' if has_branch else ''} "
         f"FROM issues {where} ORDER BY {order_by} {order_dir.upper()} LIMIT ?",
         params + (limit,),
     ).fetchall()
@@ -3896,6 +3968,7 @@ def list_issues(
                 user_id="",
                 created_at=r["created_at"],
                 updated_at=r["updated_at"],
+                business_line_key=r["business_line_key"] if has_branch else "",
             )
         )
     return stories, total
@@ -4356,6 +4429,8 @@ def _row_to_issue(row: sqlite3.Row) -> Issue:
         verification_evidence=_col("verification_evidence"),
         first_owner_uid=_col("first_owner_uid"),
         first_owner_at_ms=int(_col("first_owner_at_ms", 0) or 0),
+        business_line_key=_col("business_line_key"),
+        business_line_digest=_col("business_line_digest"),
     )
 
 
