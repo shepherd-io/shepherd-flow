@@ -89,7 +89,7 @@ Issue 与版本的关系：
 - 同一项目最多一个 `current`。
 - `archived` 版本只读；已有历史关联仍可读。
 - 归档默认要求「没有未完成的 target Issue」；强制归档必须带原因，并记录当时计数。
-- `resolved` 是「等待验收」，**不算完成**。
+- `resolved` / `reviewed` / `accepted` 都是「等待门禁或完成确认」，**不算完成**。
 - 删除一律用归档，不物理删除版本或关系历史。
 
 这些不变量由命令服务和数据库约束共同保证：命令层给可读错误，唯一索引和部分索引做并发兜底。
@@ -135,7 +135,7 @@ Issue 与版本的关系：
 - `resolved`（等待验收，不算完成）
 - `done`
 - `archived`（单列，不计入完成率分母）
-- `other`（历史未知状态的防御位）
+- `other`（历史未知状态的防御位；0.4.0 的 `reviewed` / `accepted` 在分桶扩展前也落这里，同样不计入 `done`）
 
 `progress`：
 
@@ -181,7 +181,7 @@ Issue 与版本的关系：
 - 换目标版本后，旧关系仍有 `removed_at_ms`，新关系是唯一 active target。
 - Issue 详情返回目标版本摘要；未分配返回 `null`。
 - `target_version_id` 过滤只返回该版本的 Issue。
-- `resolved` 不计入 `progress.done`；`archived` 不计入分母。
+- `resolved` 不计入 `progress.done`（0.4.0 的 `reviewed` / `accepted` 同理）；`archived` 不计入分母。
 
 ---
 

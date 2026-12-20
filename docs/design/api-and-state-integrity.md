@@ -426,10 +426,12 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 11. token 只能消费一次
 12. 非 git 产物（构建包 / LFS 对象）可复核
 13. 联调 Gate `rework` 后 Issue 仍 `in_progress`，目标任务 `reopen`，下游重新阻塞
-14. 所有必需联调 Gate `pass` 后才能进入 `resolved`；`resolved -> done` 必须另有完成确认
+14. 所有必需联调 Gate `pass` 后才能进入 `resolved`；0.4.0 起 Issue 级 Review / QA 门禁按顺序推进（`resolved -> reviewed -> accepted`），`resolved -> done` 必须另有完成确认（门禁均未生效时可直接确认）
 15. `solo` 模式由人类 Issue owner 完成确认；智能体代确认被拒
 16. 同一 Issue 第二次绑定 `binding_role=primary` 被拒 `primary_flow_conflict`；未绑定主 Flow 的 Issue 进入 `assigned` / `in_progress` 被拒 `primary_flow_required`
 17. `binding_role=sub` 绑定到 `issue` 作用域被拒 `sub_flow_scope_invalid`；同一 Phase 绑定第二个 active Sub Flow 被拒 `sub_flow_conflict`
+18. 0.4.0 门禁全部关闭（默认）时，`resolved -> done` 行为与既有完成确认一致；开启 Review / QA 时，未过门禁（也未按策略跳过）不能写 `done`；返工后旧快照的 `pass` 失效，必须重新按顺序过门
+19. 首个 Task claim 仅在 Issue 无 `assignee` 时写 `assignee` 与 `first_owner_uid` / `first_owner_at_ms`；不改变 Issue 状态、不阻断其他 Task claim；已有经办人不被覆盖
 
 ---
 

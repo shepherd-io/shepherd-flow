@@ -191,6 +191,11 @@ CREATE UNIQUE INDEX idx_ifb_sub_scope_active
 | `commands.create_issue` | 否（写 `open`） | 不动：新建即待办，`flow` 与主绑定在同一事务里落下 |
 | Issue 级 `assigned` 命令 | **不存在**（阶段 3 生命周期状态机才落地） | 不挂在空路径上；守卫函数已就绪，新入口接线即可 |
 
+**0.4.0 增补（First Owner，设计基线）**：首个 Task claim 在 Issue 无 `assignee` 时由同一事务写
+`assignee` + `first_owner_uid` / `first_owner_at_ms`，但**仍不**改 `issues.status`（不隐式
+`open -> in_progress`），不触发 `require_primary_flow`，也不阻断其他 Task claim。见
+[工作项状态与角色](work-item-status-and-roles.md) §2.1。
+
 **全量审计口径**：仓库里写 `issues.status` 的地方只有 `flow/db.py`（`update_story_status` /
 `archive_story` / `_archive_unchecked` / `reopen_story_detail` / `delete_issue`）、
 `flow/commands.py`（`complete` 写 `done`）与 `tools/issue_flow.py`（`advance` 写

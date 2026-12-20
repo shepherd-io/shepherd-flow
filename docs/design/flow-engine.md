@@ -58,7 +58,7 @@ Story（需求）
 - Phase 状态由其任务集合、Gate 结果与进度日志推导（`refresh_phase_statuses`）
 - Phase 推进需**通过校验**（见第三节）
 - Story 完成需**通过硬校验**：所有 Task 已解决、所有必需联调 Gate 已通过，再由 Lifecycle 完成确认
-- 完成确认是 `resolved -> done` / `reopen` 的生命周期迁移，不由 Flow Gate 直接写入
+- 完成确认是 `accepted -> done` / `reopen` 的生命周期迁移（0.4.0 门禁生效时先经 `reviewed` / `accepted`，门禁均未生效时从 `resolved` 确认），不由 Flow Gate 直接写入
 
 ### 2.3 会话绑定
 

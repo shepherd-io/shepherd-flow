@@ -1,6 +1,6 @@
 # 生命周期与执行 Flow
 
-> 项目：Shepherd · 类型：设计 · 状态：proposed（2026-11-28 第三次修正）
+> 项目：Shepherd · 类型：设计 · 状态：proposed（2026-11-28 第三次修正；2026-12-20 增补 0.4.0 设计基线：Issue 级 Review / QA 门禁、PR 位置、门禁开关）
 > 前置阅读：[流程引擎](flow-engine.md)、[工作项状态与角色](work-item-status-and-roles.md)、[对外接口与状态完整性](api-and-state-integrity.md)
 
 ## 一、先给结论
@@ -29,7 +29,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - **Phase（阶段）**：Issue 的执行阶段，是工作结构的一层。
 - **Task（任务）**：Phase 下可分配、可执行的单元，有自己的四态生命周期。
 - **Flow（执行流程）**：一类工作「怎么做」的可复用方法；包含步骤、检查点、工具、输入输出，可能包含拆解建议。
-- **Lifecycle（生命周期）**：Issue / Task 的状态机；包含状态、迁移、责任角色、完成确认规则，以及联调验收与完成确认的边界。
+- **Lifecycle（生命周期）**：Issue / Task 的状态机；包含状态、迁移、责任角色、完成确认规则、Issue 级 Review / QA 顺序门禁（0.4.0），以及联调验收与完成确认的边界。
 - **Growth（成长）**：Flow 或 Lifecycle 随执行证据发生版本变化。成长发生在规则层，不发生在已经存在的实例上。
 
 ### 2.2 两个问题，不能混答
@@ -49,7 +49,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 2. **Lifecycle 不是方法。** 生命周期只回答位置、责任和完成规则，不规定用 TDD 还是先复现。
 3. **Flow 可以生成工作结构，但结构有自己的生命周期。** Flow 步骤可以生成 Phase 或 Task；生成后的 Phase / Task 按生命周期推进，不按 Flow 步骤名推进。
 4. **Flow 可以嵌套。** 主 Flow 拆 Issue 的初始阶段；某个阶段或任务可以再绑定一个 Sub Flow（子 Flow）；每个绑定独立固定版本。
-5. **完成确认属于生命周期，联调验收属于 Flow。** Flow 的联调 Gate 通过，不等于 Issue `done`；完成确认才是 `resolved -> done` 或 `resolved -> reopen` 的生命周期迁移。
+5. **完成确认属于生命周期，联调验收属于 Flow。** Flow 的联调 Gate 通过，不等于 Issue `done`；完成确认才是 `accepted -> done` / `reopen` 的生命周期迁移（门禁全部未生效时也可从 `resolved` / `reviewed` 确认）。Issue 级 Review / QA 顺序门禁也属于生命周期层，不属于 Flow 通用角色。
 
 ### 2.4 因此
 
@@ -57,6 +57,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - 主 Flow 负责提出初始 Phase / Task 切分；Sub Flow 负责某个 Phase / Task 的做法。
 - Flow 的版本和 Lifecycle 的版本各自独立；在途实例分别固定。
 - 跨版本统计要同时记录 Flow 版本和 Lifecycle 版本，不能把两者混成一个维度。
+- Issue 级 Review / QA 门禁是**生命周期层**的顺序门禁；Flow 层只保留任务执行、自测、局部/模块检查与 `integration_acceptance` 联调 Gate，不定义通用 Reviewer / QA 角色（0.4.0 设计基线）。
 
 ---
 
@@ -71,8 +72,10 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - `issues.lifecycle_version_id`：创建时固定；编辑生命周期只影响新 Issue。
 - `issues.completion_policy`：创建时把 `project_default` 解析为 `independent` 或 `human_confirm` 并快照；项目模式后续变化不影响在途 Issue。
 - Task 生命周期单独定义，默认四态：`open`、`assigned`、`in_progress`、`resolved`；Task 没有独立验收。
+- Issue 默认状态序列十个（0.4.0 设计基线）：`open -> assigned -> in_progress -> resolved -> reviewed -> accepted -> done`，保留 `reopen` / `refused` / `closed`；`resolved` = 执行完成待 Review，`reviewed` = Review pass 待 QA，`accepted` = QA pass 待 Verifier 完成确认。
+- `issues.reviewer_uid` / `issues.qa_uid` 是 Issue 级显式角色槽位（不进入 `ROLE_ORDER`，不建通用 `issue_roles` 表）；门禁结论表 `issue_gate_results`（`review` / `qa`，只追加）绑定交付快照，返工后旧 `pass` 失效。
 
-状态、迁移、责任角色、完成策略都属于这一层，不属于任何 Flow。
+状态、迁移、责任角色、完成策略，以及 Issue 级 Review / QA 门禁与门禁开关都属于这一层，不属于任何 Flow。
 
 ### 3.2 执行 Flow
 
@@ -86,11 +89,11 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - `flow_version_steps`：Flow 的步骤定义。
   - `step_key`、`parent_step_key`、`sort_order`、`step_kind`。
   - `step_kind`：`phase`（生成阶段）、`task`（生成任务）、`checkpoint`（质量门禁，不生成状态）、`activity`（执行动作，不单独建任务）。
-  - `gate_kind`：当 `step_kind=checkpoint` 时区分 `review`（普通评审）和 `integration_acceptance`（联调验收门禁）。
+  - `gate_kind`：当 `step_kind=checkpoint` 时区分 `review`（步骤内的局部/模块检查，可作为返工回路）和 `integration_acceptance`（联调验收门禁）。**Flow 的 `gate_kind=review` 与 Issue 级 Review 门禁同名不同层**：前者只看本步骤/本模块，后者看整个 Issue 的交付，只能由 Lifecycle 层判定。
   - `depends_on`、`rework_to`、`parallel_group`、`join_policy`、`assignee_role`、`checkpoint`、`gate_policy`、`tools`、`inputs`、`outputs`、`task_templates`、`estimated_duration`。
   - `depends_on` 只表达初始执行的偏序，必须无环；`rework_to` 表达返工回路，允许有环，但不参与初始解锁。
   - `task_templates` 允许一个阶段预置多个任务（如模型阶段的高模、低模、UV、烘焙、贴图），实例化后可增删。
-- Flow 不包含 `issue_state_schema`、`completion_policy`、完成确认角色；这些属于 Lifecycle。联调验收人（Integrator）是 Flow 角色，不是完成确认人。
+- Flow 不包含 `issue_state_schema`、`completion_policy`、完成确认角色；这些属于 Lifecycle。联调验收人（Integrator）是 Flow 角色，不是完成确认人。Issue 级 Review / QA 门禁也不属于 Flow：Flow 层只保留**任务执行、自测、局部/模块检查、`integration_acceptance` 联调 Gate**；`reviewer_uid` / `qa_uid` 是 Issue 级显式槽位，不在 Flow 步骤的 `assignee_role` 里（0.4.0 设计基线）。
 
 ### 3.3 绑定：唯一主 Flow + 子 Flow
 
@@ -124,27 +127,60 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - Flow 的 `step_kind` 决定生成什么结构，不决定状态名。
 - 同一步骤可以在不同 Flow 里是 Phase 或 Task；以 `step_kind` 为准，不以步骤标题为准。
 
-### 3.5 验收分层（联调验收 + 完成确认）
+### 3.5 验收分层（局部检查 + 联调验收 + Issue 级门禁 + 完成确认）
 
-完成判定不是单一动作，而是三层：
+完成判定不是单一动作，按层级分为五层（第 3 / 4 层为 0.4.0 设计基线）：
 
 1. **Task completion（任务完成）**：Task 到 `resolved`，交付物提交。只表示这一步做完了。
-2. **Integration acceptance（联调验收）**：Flow 里的质量门禁，检查多个 Task / 多个角色的产出能否协同工作。它是 `step_kind=checkpoint` + `gate_kind=integration_acceptance`，可以 `pass` 或 `rework`；不通过时按 `rework_to` 指定返工目标。它不改变 Issue 状态。
-3. **Completion confirmation（完成确认）**：Issue 从 `resolved` 到 `done`（通过）或 `reopen`（打回）的生命周期迁移。它才是最终收口。
+2. **Flow 内检查与 Integration acceptance（局部检查 + 联调验收）**：Flow 的检查点（`gate_kind=review` 做局部/模块检查，`integration_acceptance` 做联调验收）检查多个 Task / 多个角色的产出能否协同工作。它是 `step_kind=checkpoint` + `gate_kind=...`，可以 `pass` 或 `rework`；不通过时按 `rework_to` 指定返工目标。它不改变 Issue 状态。
+3. **Issue-level Review（Issue 级 Review 门禁，0.4.0）**：生命周期层的第一道顺序门禁，判定人是 Issue 槽位 `reviewer_uid`；以所有必需 Task `resolved`、必需联调 Gate `pass` 为前提（即 Issue 已到 `resolved`）。`pass` 使 Issue 进入 `reviewed`，`rework` 使其进入 `reopen`。
+4. **Issue-level QA（Issue 级 QA 门禁，0.4.0）**：生命周期层的第二道顺序门禁，判定人是 Issue 槽位 `qa_uid`；以 Review 已通过（或按策略跳过）为前提。`pass` 使 Issue 进入 `accepted`，`rework` 使其进入 `reopen`。
+5. **Completion confirmation（完成确认）**：Issue 从 `accepted`（或门禁全部未生效时的 `resolved` / `reviewed`）到 `done`（通过）或 `reopen`（打回）的生命周期迁移。它才是最终收口，由 Verifier 或人类 Issue owner 执行。
 
 对应关系：
 
-- `resolved` 的含义是：**执行完成、联调验收通过，等待人类验收（完成确认）**。
+- `resolved` 的含义是：**执行完成、联调验收通过，等待 Review 门禁（或其后的 QA / 完成确认）**。
+- `reviewed` 的含义是：**Issue 级 Review 通过，等待 QA 门禁**。
+- `accepted` 的含义是：**Issue 级 QA 通过，等待完成确认**。
 - `in_progress -> resolved` 的守卫：所有必需 Task `resolved`，所有必需的联调验收 Gate 已 `pass`；没有 Gate 的 Flow 视为空真。Gate 声明取绑定时刻快照，快照判不出来（模板缺失 / 解析失败 / 版本不可反查）⇒ 阻断，不回落成空真。
 - 联调验收失败时，Issue 仍是 `in_progress`；目标任务 `reopen`，下游任务重新阻塞。
+- Issue 级 Review / QA 不通过时：Issue `reopen` 回到 `in_progress`，按返工边重新执行并联调；重过联调后重新按 Review → QA 顺序过门。
 - 完成确认失败时，Issue `reopen` 回到 `in_progress`，按返工边重新执行并联调。
-- 联调验收人（Integrator）是 Flow 角色，不是 Lifecycle 角色。
+- 联调验收人（Integrator）是 Flow 角色，不是 Lifecycle 角色；Flow 的局部检查/联调结论不能替代 Issue 级 `reviewed` / `accepted`。
+- Reviewer / QA 是 Issue 级门禁角色（显式槽位 `reviewer_uid` / `qa_uid`），属于 Lifecycle 层，不是 Flow `assignee_role`，不进入 `ROLE_ORDER`，不写 `done`。
 - 完成确认人（Verifier）是 Lifecycle 角色；协作模式必须独立于经办人，个人模式投影为**人类提出者 / 人类 Issue owner**（agent 不能验收）。
 - 多个检查点（主美评审、策划配置确认、QA 回归）都可以是 Flow Gate；最终只有一个 Lifecycle 迁移。
 
 Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 不能替 Flow 做联调判断，只能要求“联调 Gate 已通过”这一证据。
 
-**实现现状（036 阶段 4 + 上线前补口 + 验收卡）**：第 2 层与 `in_progress -> resolved` 守卫已落地（`flow_gate_results` 只追加结论、`gate_mode=none` 空真放行、`integration_gate_required` / `integration_gate_failed` / `not_integrator` / `rework_target_required` 四个错误码可达）；返工只 `reopen` 目标 Task 并让下游重新阻塞，Issue 仍 `in_progress`。**第 1 层的两个老入口也已收口**（上线前补口）：工具层 `story_flow(action='complete')` 与命令层 `flow.commands.complete` 都走 `flow.completion.resolve_issue`，守卫通过后写 `resolved`，**不再有任何路径新写 `done`**（调用方仍传 `done` 只当动作名，落点一样是 `resolved`）。第 3 层（`resolved -> done` 完成确认 / `reopen` 打回）已由 `flow.lifecycle_actions.confirm_done` / `reopen_resolved` 落地；执行完成后发**验收授权卡**（`story.complete`），人类确认才 `done`，打回回 `in_progress`；`/验收` 是人类显式兜底命令。
+**实现现状（036 阶段 4 + 上线前补口 + 验收卡）**：第 2 层与 `in_progress -> resolved` 守卫已落地（`flow_gate_results` 只追加结论、`gate_mode=none` 空真放行、`integration_gate_required` / `integration_gate_failed` / `not_integrator` / `rework_target_required` 四个错误码可达）；返工只 `reopen` 目标 Task 并让下游重新阻塞，Issue 仍 `in_progress`。**第 1 层的两个老入口也已收口**（上线前补口）：工具层 `story_flow(action='complete')` 与命令层 `flow.commands.complete` 都走 `flow.completion.resolve_issue`，守卫通过后写 `resolved`，**不再有任何路径新写 `done`**（调用方仍传 `done` 只当动作名，落点一样是 `resolved`）。完成确认层（`resolved -> done` 完成确认 / `reopen` 打回；0.4.0 门禁生效时从 `accepted` 确认）已由 `flow.lifecycle_actions.confirm_done` / `reopen_resolved` 落地；执行完成后发**验收授权卡**（`story.complete`），人类确认才 `done`，打回回 `in_progress`；`/验收` 是人类显式兜底命令。**0.4.0 设计基线**（Issue 级 Review / QA 门禁、`reviewed` / `accepted` 状态、`reviewer_uid` / `qa_uid`、门禁开关）尚未实现，仅为文档口径。
+
+### 3.6 PR 位置：Issue 级集成产物（0.4.0 设计基线）
+
+- **归属**：PR 是 Issue 级集成产物，**不是** Task、不是 Flow 步骤、也不是门禁状态；不建 Task 级 PR 状态字段，PR 引用作为证据挂在交付 / 门禁结论上（`snapshot_ref` / `evidence`）。
+- **默认一 Issue 一个集成 PR**：代码类默认一个 Issue 对应一个集成 PR；也允许一对多（多仓库、拆分变更），但多 PR 仍以 Issue 为整体单位做 Review / QA。
+- **默认流水线**：
+  1. `in_progress`：可开 draft PR；Task 内自测与 Flow 局部/模块检查照常进行；PR 不是 Review 的起点。
+  2. `resolved`：所有必需 Task `resolved` + 必需联调 Gate `pass`；集成 PR 进入 ready（非 draft），登记到 Issue 交付证据。
+  3. Review：Reviewer 审查 PR diff + 证据 + 集成产物快照；`pass` ⇒ `reviewed`。
+  4. 合并：Review 通过后合并 PR（rebase / merge，合并后按需复验）；Issue 保持 `reviewed`。
+  5. QA：QA 在**合并后的集成产物 / staging** 上验证；`pass` ⇒ `accepted`。
+  6. Verifier 完成确认 ⇒ `done`。
+  7. QA 失败 / Review 失败 / Verifier 打回 ⇒ `reopen` → `in_progress`；修 PR 后重新从 Review 开始，旧 `pass` 失效。
+- **策略变体**：若项目要求 QA 在合并前执行，可作为项目策略变体；默认推荐「Review 通过后合并、QA 验证合并后产物」，因为 QA 要验证真正可交付的集成结果。
+- **不能替代门禁**：PR 级 review（行评论 / 局部审查）不能替代 Issue 级 `reviewed` 门禁；多 PR 必须整体通过 Review 与 QA。PR 不参与状态迁移守卫，守卫只看 `issue_gate_results` 与 `issues.status`。
+
+### 3.7 Review / QA 开关与动态调整（0.4.0 设计基线）
+
+- **项目级**：`projects.review_required`、`projects.qa_required`（布尔，默认 `false`）；项目管理员（`maintainer` / `owner`）维护；修改写 `project.gate_policy_changed`。
+- **Issue 级**：`issues.review_policy`、`issues.qa_policy` ∈ `inherit`（默认）/ `require` / `skip`；由项目管理员修改并带 `reason`；普通经办人不能跳过门禁（403 `forbidden_role`）；修改写 `issue.gate_policy_changed`。
+- **有效策略**：Issue 覆盖非 `inherit` 时取覆盖值（`require` ⇒ 生效；`skip` ⇒ 不生效），否则取项目开关（`true` ⇒ 生效；`false` ⇒ 不生效）。有效策略在 Issue 到达各门禁时按当时值判定，不随 Flow 绑定快照固定。
+- **动态调整规则**：
+  - 已通过的门禁是历史事实，不因后续关闭而撤销；关闭只影响尚未判定的门禁；
+  - 尚未判定的门禁遇有效策略为不生效 ⇒ 写 `decision=skipped`（actor、reason、策略来源 `project` / `issue`），**不进入对应 pass 状态**；
+  - 状态只表示**最后通过的 Gate**：Review 跳过、QA 生效时 Issue 留在 `resolved` 等 QA，QA `pass` 后直接到 `accepted`；两道都跳过时留在 `resolved`，由 Verifier 确认到 `done`；
+  - 已越过的门禁后续再开启不追溯；只对新 Issue 或显式 `reopen` 后生效；
+  - 策略变更写 domain event：actor、old/new、reason、effective policy（见 [工作项状态与角色](work-item-status-and-roles.md) §3.5）。
 
 ---
 
@@ -216,8 +252,8 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 
 - Issue 创建后进入 `open`；分配后 `assigned`；开始制作后 `in_progress`。
 - 原画、模型、动作、特效、策划配置这些生产阶段全部在 `in_progress` 之内；阶段推进不改变 Issue 状态。
-- 生产任务完成、联调验收通过后，经办人把 Issue 迁移到 `resolved`，表示“执行完成、等待人类验收”。
-- 完成确认发生在 `resolved` 之后：通过 `resolved -> done`；打回 `resolved -> reopen`，回到 `in_progress`。
+- 生产任务完成、联调验收通过后，经办人把 Issue 迁移到 `resolved`，表示“执行完成、等待 Issue 级门禁或人类验收”。
+- 完成确认发生在 `resolved` 之后（0.4.0 门禁生效时先过 Issue 级 Review → QA，到 `accepted` 再确认）：通过后 `done`；打回 `reopen`，回到 `in_progress`。
 
 **执行 Flow：`3d-character-resource-flow`**
 
@@ -253,7 +289,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 这个例子里最关键的一点：
 
 > `联调验收` 是 Flow 的执行门禁，不是 Issue 状态。
-> 联调验收通过后，Issue 进入 `resolved`；再由人类 owner 或独立完成确认人做 `resolved -> done` / `reopen`。
+> 联调验收通过后，Issue 进入 `resolved`；0.4.0 门禁生效时先过 Issue 级 Review / QA 到 `accepted`；最终由人类 owner 或独立完成确认人确认到 `done` / 打回 `reopen`。
 
 #### B. 玩法系统功能开发
 
@@ -290,7 +326,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 2. **返工是边，不是状态。** `depends_on` 只描述初始执行的偏序，必须无环；`rework_to` 描述返工回路，允许有环，但不参与初始解锁。
 3. **Phase 状态是推导出来的。** 由任务集合、阶段依赖/汇合、检查点结果共同推导；`awaiting_approval` 是审批态，不是业务状态。
 4. **Task 的 `blocked` 是推导态。** 依赖未满足就是 blocked，不新增第五个任务状态。
-5. **联调验收可以有多个检查点，但只有一个生命周期迁移。** 主美评审、策划配置确认、QA 回归都可以是 Flow 里的检查点/审批任务；最终 `resolved -> done` 仍由 Lifecycle 的完成确认人执行。
+5. **联调验收可以有多个检查点，但只有一个生命周期迁移。** 主美评审、策划配置确认、QA 回归都可以是 Flow 里的检查点/审批任务；最终完成确认（0.4.0 门禁生效时在 Issue 级 Review / QA 之后）仍由 Lifecycle 的完成确认人执行。
 6. **如果两个需求的“允许迁移/责任角色/终态语义”真的不同，才需要生命周期变体。** 仅阶段不同，不需要新生命周期；这两个例子都不需要。
 
 #### D. 当前引擎缺口（只读核对，本轮未改代码）
@@ -328,7 +364,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 ### 5.2 反馈信号
 
 - Flow：哪一步最常卡住、哪个检查点总被跳过、任务拆得过粗/过细、阶段周期、返工点。
-- Lifecycle：`reopen` / `refused` / `closed` 比例、联调验收与完成确认等待、个人/团队完成差异、归档质量。
+- Lifecycle：`reopen` / `refused` / `closed` 比例、Issue 级 Review / QA 返工率与门禁等待、联调验收与完成确认等待、个人/团队完成差异、归档质量。
 
 ### 5.3 指标口径
 
@@ -354,6 +390,8 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 - `POST /v1/issues/{issueId}/flow-bindings`：body 必须带 `binding_role`（`primary` / `sub`）、`scope_kind`、`scope_id`、`flow_version_id`；主 Flow 只能有一个，Sub Flow 只能绑 Phase / Task。
 - `POST /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede`：显式停用旧绑定，换主 Flow 或替换 Sub Flow 时使用。
 - `POST /v1/issues/{issueId}/transitions/{actionKey}`：按 Lifecycle 版本校验状态迁移。
+- `POST /v1/issues/{issueId}/review` / `POST /v1/issues/{issueId}/qa`：Issue 级门禁判定（0.4.0 设计基线；接口、错误码与事件见 [工作项状态与角色](work-item-status-and-roles.md) §六）。
+- `PATCH /v1/issues/{issueId}/gate-policy` 与项目级 `PATCH /v1/projects/{projectId}`：修改 Issue / 项目门禁策略（0.4.0 设计基线）。
 - Flow 绑定和状态迁移是两个接口，不能用一个 `PATCH status` 同时表达。
 
 **实现现状（生命周期基座 · 公开接口）**：
@@ -417,8 +455,14 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 - Task 依赖有写入路径；`blocked` 由未满足依赖推导，不是第五个状态。
 - 联调验收是 Flow Gate：可以 `pass` / `rework`，不通过时按 `rework_to` 返工；它不能直接写 Issue `done`。
 - `in_progress -> resolved` 必须同时满足：所有必需 Task `resolved`，所有必需联调 Gate `pass`。
-- `resolved -> done` / `reopen` 是完成确认，由 Verifier 或人类 Issue owner 执行；它与联调验收是两次不同的判定。
-- 需求样例中的 `需求验收` 落成 Flow 的联调验收阶段；最终 `resolved -> done` / `reopen` 仍由 Lifecycle 完成。
+- `resolved -> done` / `reopen` 是完成确认，由 Verifier 或人类 Issue owner 执行；0.4.0 起中间还有 Issue 级 Review（`resolved -> reviewed`）与 QA（`reviewed -> accepted`）门禁，两者不写 `done`；门禁全部未生效时 `resolved` / `reviewed` 可直接完成确认。
+- Issue 级 Review / QA 门禁属于生命周期层，不是 Flow 通用角色；Flow 层只保留任务执行、自测、局部/模块检查与 `integration_acceptance` 联调 Gate；Flow 的 `gate_kind=review` 不能替代 Issue 级 Review。
+- Reviewer / QA 用显式槽位 `reviewer_uid` / `qa_uid`，不引入通用 `issue_roles`，不进入 `ROLE_ORDER`；判定人独立于经办人；越权返回 `not_reviewer` / `not_qa`。
+- `resolved` / `reviewed` / `accepted` 分别等待 Review / QA / 完成确认；返工后旧快照的 `pass` 失效，重新按顺序过门。
+- PR 是 Issue 级集成产物，不是 Task / Flow 步骤 / 门禁状态：`resolved` 时 ready，Review 通过后合并，QA 验证合并后的集成产物 / staging；默认一个 Issue 一个集成 PR，可多 PR；PR 级 review 不能替代 Issue 级门禁。
+- 项目级 `review_required` / `qa_required` 默认关闭；Issue 级 `inherit` / `require` / `skip`；已通过 / 已跳过的门禁不回溯；`skip` 记 `skipped` 且不进入对应 pass 状态；状态只表示最后通过的 Gate；策略变更写事件。
+- First Owner：首个领取该 Issue 任意 Task 的人写 `first_owner_uid` / `first_owner_at_ms`（不可变）；Issue 无 assignee 时自动写 assignee；改派不改第一责任人；不阻断其他 Task claim；不改 Issue 状态；不是 `ROLE_ORDER` 角色，不授予权限。
+- 需求样例中的 `需求验收` 落成 Flow 的联调验收阶段；最终完成确认（0.4.0 门禁生效时在 `accepted` 之后）仍由 Lifecycle 完成。
 - Flow 不能写 Issue `done`，也不能定义最终完成确认人；联调验收人只是 Flow 角色。最终完成确认只由 Lifecycle 迁移完成。
 - 现有 15 个 Flow 全部注册为执行 Flow；不新增 15 套生命周期。
 - `bug-fix-flow` 与 `bug` 生命周期组合使用；`bug-fix-flow` 本身不是生命周期。
