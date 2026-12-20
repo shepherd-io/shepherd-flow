@@ -573,7 +573,8 @@ def test_start_run_creates_a_running_row(world: World):
 
     # runs 之外零变化（run.started 事件是契约要求的那一条，单独断言）
     assert _table_counts(world) == before
-    assert _count(world, "SELECT COUNT(*) FROM domain_events") == 2  # claimed + started
+    # claimed + first_owner_set + assigned（首次 claim 自动指派）+ started
+    assert _count(world, "SELECT COUNT(*) FROM domain_events") == 4
 
 
 def test_start_run_with_old_fence_is_409_and_writes_no_run(world: World):

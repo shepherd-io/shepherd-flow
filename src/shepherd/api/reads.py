@@ -169,6 +169,10 @@ _ISSUE_LIFECYCLE_COLUMNS: tuple[tuple[str, str], ...] = (
     # 037 卡 2：归档原始状态 + 完成确认证据引用（缺列给常量，不 500）
     ("archived_from_status", "'' AS archived_from_status"),
     ("verification_evidence", "'' AS verification_evidence"),
+    # 0.4.0 · 051：第一责任人（首个领取该 Issue 任意 Task 的人，写入即不可变）。
+    # 缺列 / 老库 ⇒ 空串 / 0（读面不猜、不回填）。
+    ("first_owner_uid", "'' AS first_owner_uid"),
+    ("first_owner_at_ms", "0 AS first_owner_at_ms"),
     # 生命周期时间戳（§8.1）：读面五个整数键。缺列 / 老库给 0，不 500。
     # 写入现状：``resolved_at_ms`` 由 completion.resolve_issue 写；
     # ``verified_at_ms`` 由 confirm_done 写；``assigned_at_ms`` 由 assign 路径写
@@ -257,6 +261,12 @@ def _issue_row(
             and not _text("archived_from_status")
         ),
         "verification_evidence": _text("verification_evidence"),
+        # 第一责任人（0.4.0 · 051）：首个领取该 Issue 任意 Task 的人；写入即不可变。
+        # 空串 / 0 = 尚未有人领取（老库缺列同样给空值，不 500）。
+        "first_owner_uid": _text("first_owner_uid"),
+        "first_owner_at_ms": (
+            _int(row["first_owner_at_ms"]) if "first_owner_at_ms" in keys else 0
+        ),
         # 生命周期时间戳（037 §8.1）：缺列 / 老库 ⇒ 0（不改变既有键）。
         "assigned_at_ms": _int(row["assigned_at_ms"]) if "assigned_at_ms" in keys else 0,
         "resolved_at_ms": _int(row["resolved_at_ms"]) if "resolved_at_ms" in keys else 0,

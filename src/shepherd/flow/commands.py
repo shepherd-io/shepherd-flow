@@ -4601,6 +4601,110 @@ def decline(
 # ③ claim（原子领取）
 # ══════════════════════════════════════════════════════════════════════════
 
+def _record_first_owner(
+    conn: sqlite3.Connection,
+    *,
+    issue_id: str,
+    subject: subjects.Subject,
+    project_id: str,
+    task_id: str,
+    now_ms: int,
+    request_id: str = "",
+    idempotency_key: str = "",
+) -> dict[str, Any] | None:
+    """首次 Task claim 的 Issue 级投影：写 First Owner（+ 无经办人时补 assignee）。
+
+    在 ``claim`` 的**同一事务**里调用（0.4.0 · #285 · 设计 §2.1）。三条硬口径：
+
+    * **只写一次（不可变）**：``issues.first_owner_uid`` 已有值 ⇒ 直接返回
+      ``None`` 什么都不写 —— 转交 / 撤回 / 返工 / 再 claim 都不改写；
+    * **无 assignee 才补 assignee**：写 ``assignee`` / ``assigner_uid`` /
+      ``assigned_at_ms``（与 ``assign_issue`` 同一组列）并补发
+      ``issue.assigned``；Issue 已有经办人时**不覆盖**，只记 first_owner；
+    * **不改 status**：不隐式 ``open -> in_progress`` —— 进入执行仍走显式
+      生命周期动作与主 Flow 守卫（裸写会绕过 ``primary_flow_required``）。
+
+    事件：``issue.first_owner_set``（payload 带 ``first_owner_uid`` /
+    ``first_owner_at_ms`` / ``task_id``）；自动设定经办人时另发
+    ``issue.assigned``（``authz_action`` = ``task:claim``、``source`` =
+    ``first_claim``）。两条事件共用同一次 revision 递增（+1）。
+
+    读写都不猜：老库缺列（``ensure_schema`` 补列之前）⇒ 返回 ``None``，不写。
+    """
+    story = _read_story(conn, issue_id)
+    if story is None:
+        return None
+    columns = guard.table_columns(conn, "issues")
+    if "first_owner_uid" not in columns:
+        return None
+    if str(story["first_owner_uid"] or "").strip():
+        return None
+    current = _revision_of(story)
+    previous_assignee = str(story["assignee"] or "").strip()
+    auto_assigned = not previous_assignee
+    assignments = ["first_owner_uid = ?", "first_owner_at_ms = ?"]
+    params: list[Any] = [subject.uid, int(now_ms)]
+    if auto_assigned:
+        assignments.extend(["assignee = ?", "assigner_uid = ?", "assigned_at_ms = ?"])
+        params.extend([subject.uid, subject.uid, int(now_ms)])
+    assignments.append("revision = revision + 1")
+    updated = conn.execute(
+        "UPDATE issues SET " + ", ".join(assignments)
+        + " WHERE id = ? AND revision = ? AND COALESCE(first_owner_uid, '') = ''",
+        (*params, issue_id, current),
+    )
+    if int(updated.rowcount or 0) == 0:
+        return None
+    after_rev = current + 1
+    _emit(
+        conn,
+        "issue.first_owner_set",
+        "issue",
+        issue_id,
+        subject=subject,
+        project_id=project_id,
+        before_rev=current,
+        after_rev=after_rev,
+        payload={
+            "first_owner_uid": subject.uid,
+            "first_owner_at_ms": int(now_ms),
+            "task_id": task_id,
+        },
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        now_ms=now_ms,
+    )
+    if auto_assigned:
+        _emit(
+            conn,
+            "issue.assigned",
+            "issue",
+            issue_id,
+            subject=subject,
+            project_id=project_id,
+            before_rev=current,
+            after_rev=after_rev,
+            payload={
+                "from_uid": "",
+                "to_uid": subject.uid,
+                "reason": "",
+                "authz_action": "task:claim",
+                "source": "first_claim",
+                "task_id": task_id,
+            },
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            now_ms=now_ms,
+        )
+    return {
+        "first_owner_uid": subject.uid,
+        "first_owner_at_ms": int(now_ms),
+        "assignee_assigned": auto_assigned,
+        "previous_assignee": previous_assignee,
+        "revision": after_rev,
+    }
+
+
 def claim(
     credential: subjects.Credential | None,
     *,
@@ -4745,6 +4849,18 @@ def claim(
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 now_ms=now,
+            )
+            # 首次领取的 Issue 级投影（同事务）：First Owner + 无经办人时补 assignee。
+            # 不改 status（不隐式 open -> in_progress）；已有 first_owner / assignee 不覆盖。
+            _record_first_owner(
+                conn,
+                issue_id=str(task["issue_id"] or ""),
+                subject=subject,
+                project_id=project,
+                task_id=task_s,
+                now_ms=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
             )
             result = CommandResult(
                 True,

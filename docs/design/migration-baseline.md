@@ -6,7 +6,7 @@
 
 ## 一、口径
 
-- **产品 schema 号** = `src/shepherd/migrations/` 的最大迁移号，是升级支持窗口的唯一编号。0.3.1 收口时：基线 **043**（0.2.0 线），latest 跟着迁移目录走（050）。
+- **产品 schema 号** = `src/shepherd/migrations/` 的最大迁移号，是升级支持窗口的唯一编号。0.3.1 收口时：基线 **043**（0.2.0 线），latest 跟着迁移目录走（051）。
 - **不是**各库自己的 `schema_version` 账本。`memory.db` 的账本是**载体基线**（实测 1..15，`migration_runner.py::MEMORY_SCHEMA_MAX = 15`），不能拿 15 与 43 比较；`flow.db` 的生产库**没有账本**，靠 `flow/db.py::ensure_schema()` 幂等自愈。
 - 升级支持窗口只对 **flow.db 承载的业务 schema** 落地硬门禁；`runtime.db` / `audit.db` 继续用各自的自愈 DDL，`memory.db` 继续 `MEMORY_SCHEMA_MAX`。
 
@@ -15,7 +15,7 @@
 实现：`src/shepherd/schema_baseline.py`
 
 - `MIN_SUPPORTED_SCHEMA = 43` —— 升级支持窗口的下限。
-- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 050）。
+- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 051）。
 - `detect_flow_schema(path=None)` —— 返回 `FlowSchemaDetection(state, reason, missing_markers, detail)`；`path` 省略时取 `paths.py::get_flow_db_path`。
 
 四态（`state` / `reason`）：
@@ -63,13 +63,14 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
   - 错误信封 details：`baseline_version=43`、`detected`（状态）、`reason`、`upgrade_hint`（unsupported: "先升级到 0.2.0 再升级当前版本"），可选 `missing_markers`；不含库路径、凭据或内部细节。`flow/credentials.py::ensure_schema(conn)` 只是写侧补列兜底（不属初始化/迁移入口），不在闸门范围内。
   - API readiness（`python -m shepherd.api --check` / `/ready`）：`unsupported` / `unknown` ⇒ `ready=false`、`error_code=schema_unsupported`、`details` 同上（另有只含状态/原因/基线号的 `schema_baseline` 摘要）；`python -m shepherd.api` 在监听前自检并以非 0 退出，不静默起服务。
 - **CI 门禁（B0-c，已落地）**：
-  - **PR 门禁（升级支持窗口）**：`.github/workflows/tests.yml` 的独立 job **`migration-window`**（可见 check 名，不依赖 shard 分配、不藏在注释里）运行 `tests/test_migration_upgrade_window.py`：043 / 049 快照 → 当前 `flow/db.py::ensure_schema()` → latest（050），断言 latest 必需对象齐全、表列 / 索引 / 触发器与全新 latest 库一致、存量行业务行不丢（含 044 重建的 `delivery_manifests` / `acceptance_tasks`）、第二次 `ensure_schema()` 幂等；同时覆盖低于基线的库（去掉 043 标记的 043 快照、0.2.0 之前形态的旧库、残缺库）被 `schema_unsupported` 拒绝且不落任何部分 DDL，以及 043 / 049 不被误判 unsupported。
+  - **PR 门禁（升级支持窗口）**：`.github/workflows/tests.yml` 的独立 job **`migration-window`**（可见 check 名，不依赖 shard 分配、不藏在注释里）运行 `tests/test_migration_upgrade_window.py`：043 / 049 快照 → 当前 `flow/db.py::ensure_schema()` → latest（051），断言 latest 必需对象齐全、表列 / 索引 / 触发器与全新 latest 库一致、存量行业务行不丢（含 044 重建的 `delivery_manifests` / `acceptance_tasks`）、第二次 `ensure_schema()` 幂等；同时覆盖低于基线的库（去掉 043 标记的 043 快照、0.2.0 之前形态的旧库、残缺库）被 `schema_unsupported` 拒绝且不落任何部分 DDL，以及 043 / 049 不被误判 unsupported。
   - **历史链路审计（001 → latest，非 PR 门禁）**：`scripts/flow-db-migration-audit-001.py` 在空库上按序执行 001 → latest 全部迁移文件（首轮 applied 与迁移目录一致、第二次 `run_all()` 为空、账本完整、关键表存在）；由 `.github/workflows/migration-audit.yml` 在 `schedule`（夜间）与 `workflow_dispatch`（手动）触发。它**不再**是日常 PR 门禁——`< 043` 的 flow.db 本就会被启动闸门拒绝，历史迁移链只需要周期性审计。
   - **真实 tag 复验**：`scripts/flow-db-upgrade-reverify.py --tag v0.2.0 --tag v0.3.0` 用 `git archive <tag> src` 取 tag 自己的代码建空 flow.db，再用当前 `ensure_schema()` 连跑两次并对全新 latest 库做结构对齐；该脚本同样挂在 `migration-audit.yml`（`workflow_dispatch` + 夜间）。实测记录（当前 latest = 050）：
     - `v0.2.0`（`b95dd17c7d23`，tag 产品 schema 043）：objects 127 → 163（+36），第二次 `ensure_schema()` 幂等，结构与全新 latest 一致；
     - `v0.3.0`（`eb485257ac9a`，tag 产品 schema 049）：objects 162 → 163（+1 = `idx_ar_source_job`），第二次 `ensure_schema()` 幂等，结构与全新 latest 一致。
   - **与 `scripts/flow-db-migration-rehearsal.py` 的分工**：演练脚本面向**某个生产库的只读副本**（backup API 复制 → 副本上连跑两次 `ensure_schema()` → 对账行数 / 摘要 / 幂等 / 源库未写），是上线前的手工演练；本卡的测试与审计脚本用**冻结快照 / 真实 tag** 做可复现回归。两者互不替代，也不改 0.3.0 已验证的「只加不删」迁移原则。
   - **0.3.1 schema 增量**：flow.db 迁移 050（index-only：`idx_ar_source_job`）+ runtime.db 迁移 035（`cron_run_log.run_id` 可空 + 部分唯一索引 `idx_crl_run`）；部署侧的备份 / 迁移 / `schema_unsupported` 处理步骤见 [api-deploy.md §2.6](../api-deploy.md)。
+  - **0.4.0 schema 增量（进行中）**：flow.db 迁移 `051_issue_first_owner.sql` —— `issues.first_owner_uid TEXT NOT NULL DEFAULT ''` / `issues.first_owner_at_ms INTEGER NOT NULL DEFAULT 0`（纯追加列，无 CHECK、无索引；First Owner 是单值事实列）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构（新鲜库与老库自愈落到同一形状）。
 
 ## 五、验证
 

@@ -178,9 +178,17 @@ def test_may_own_assignee_is_allowed_and_role_gate_still_applies(world):
 
 
 def test_may_own_start_own_accepts_active_claim_holder(world):
+    """活跃 claim 满足 own 条件（口径 3）：经办人是别人时，claim 持有者仍可 start。
+
+    注：0.4.0 First Owner 之后，首个 claim 会顺带把 assignee 设为领取者 ⇒ 要单测
+    「active_claim」这条口径，必须先让 Issue 有别人的 assignee（claim 才不会改它）。
+    """
     issue_id = world.issue()
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (DEV2, issue_id))
+    world.conn.commit()
     task_id = world.task_of(issue_id)
     world.claim(DEV, task_id)
+    assert world.row(issue_id)["assignee"] == DEV2
 
     decision = authz.may_own(
         DEV, PRJ, "issue:start_own", issue_id=issue_id, conn=world.conn
@@ -192,8 +200,11 @@ def test_may_own_start_own_accepts_active_claim_holder(world):
 def test_assign_own_rejects_claim_holder_when_not_assignee(world):
     """assign_own 的条件只看当前 Assignee —— 持 claim 的人不能转交别人的单。"""
     issue_id = world.issue()
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (DEV2, issue_id))
+    world.conn.commit()
     task_id = world.task_of(issue_id)
     world.claim(DEV, task_id)
+    assert world.row(issue_id)["assignee"] == DEV2
 
     decision = authz.may_own(
         DEV, PRJ, "issue:assign_own", issue_id=issue_id, conn=world.conn
@@ -203,6 +214,8 @@ def test_assign_own_rejects_claim_holder_when_not_assignee(world):
 
 def test_expired_or_released_claim_does_not_satisfy_condition(world):
     issue_id = world.issue()
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (DEV2, issue_id))
+    world.conn.commit()
     task_id = world.task_of(issue_id)
     world.claim(DEV, task_id)
     world.expire(task_id)
@@ -213,6 +226,8 @@ def test_expired_or_released_claim_does_not_satisfy_condition(world):
 
     # 另一条：领取后释放 ⇒ 不再是活跃 claim
     issue2 = world.issue()
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (DEV2, issue2))
+    world.conn.commit()
     task2 = world.task_of(issue2)
     claim_id = world.claim(DEV, task2)
     released = commands.release_claim(world.cred[DEV], claim_id=claim_id, reason="released")
@@ -307,6 +322,8 @@ def test_other_developers_claim_does_not_authorize_start(world):
 
 def test_expired_claim_does_not_authorize_start(world):
     issue_id = world.issue()
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (DEV2, issue_id))
+    world.conn.commit()
     task_id = world.task_of(issue_id)
     world.claim(DEV, task_id)
     world.expire(task_id)
@@ -358,6 +375,8 @@ def test_developer_with_active_claim_can_resolve_own_issue(world):
 
 def test_developer_without_claim_cannot_resolve(world):
     issue_id = world.issue()
+    world.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (DEV2, issue_id))
+    world.conn.commit()
     task_id = world.task_of(issue_id)
     world.claim(DEV, task_id)
     assert world.start(DEV, issue_id).ok
