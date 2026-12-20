@@ -6,7 +6,7 @@
 
 - 从冻结快照 `tests/fixtures/flow_schema/v0.2.0_043.sql`（0.2.0 基线 = 043）与
   `v0.3.0_049.sql`（上一发布 = 049）各建一个临时库，写入存量业务行；
-- 跑当前 `flow/db.py::ensure_schema()` → 升级到 latest（当前 050）；
+- 跑当前 `flow/db.py::ensure_schema()` → 升级到 latest（当前 051）；
 - 校验当前必需对象（`agent_branches` / `agent_runs` / `agent_attempts` /
   `idx_ar_source_job` / `projects.rebase_revalidation` 等）与全新 latest 库结构一致
   （表列 / 索引 / 触发器同一集合）；
@@ -55,7 +55,7 @@ REQUIRED_LATEST_TABLES = {
     "agent_run_messages",
 }
 
-#: latest 必须具备的列（迁移 045/048/049/050 等的落点）。
+#: latest 必须具备的列（迁移 045/048/049/050/051 等的落点）。
 REQUIRED_LATEST_COLUMNS = {
     ("agent_branches", "env_state"),
     ("agent_branches", "env_fingerprint_json"),
@@ -63,6 +63,8 @@ REQUIRED_LATEST_COLUMNS = {
     ("agent_runs", "created_at_ms"),
     ("delivery_manifests", "manifest_json"),
     ("projects", "rebase_revalidation"),
+    ("issues", "first_owner_uid"),
+    ("issues", "first_owner_at_ms"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`）。

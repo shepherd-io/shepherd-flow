@@ -3,7 +3,7 @@
 > 面向读者：内核贡献者、API 实现者、工作台客户端开发者
 > 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[生命周期与执行 Flow](lifecycle-and-execution-flow.md)
 
-> 状态：proposed（2026-11-28；2026-12-20 增补 0.4.0 设计基线）。本文的十个状态是默认生命周期版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个生命周期家族，任务状态属于 Task 生命周期，具体定义与版本规则见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。0.4.0 设计基线（`reviewed` / `accepted`、Issue 级 Review / QA 门禁、门禁开关、First Owner、PR 位置）目前只有文档、**尚未实现**；实现前各节标注的「实现现状」仍是有效口径。
+> 状态：proposed（2026-11-28；2026-12-20 增补 0.4.0 设计基线）。本文的十个状态是默认生命周期版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个生命周期家族，任务状态属于 Task 生命周期，具体定义与版本规则见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。0.4.0 设计基线（`reviewed` / `accepted`、Issue 级 Review / QA 门禁、门禁开关、First Owner、PR 位置）目前只有文档、**尚未实现**——**例外：First Owner 已落地**（迁移 `051_issue_first_owner.sql` + `flow/commands.py::_record_first_owner`，见 §2.1）；其余各节标注的「实现现状」仍是有效口径。
 
 状态是工作项唯一的分类。内核只提供基础状态、角色和迁移规则；「我的待办」「待完成确认」这类视图由使用方按状态和角色自行组合，内核不再定义个人队列分类。
 

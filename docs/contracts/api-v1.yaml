@@ -1359,6 +1359,15 @@ paths:
         BEGIN IMMEDIATE 事务内依次校验：If-Match 版本、assignee、依赖、
         项目角色 ≥ developer、无 active claim；然后 fence = max(fence)+1。
         并发只允许一方成功，另一方 409 already_claimed。
+
+        首次领取（0.4.0 First Owner）：同一事务里把领取者记为 Issue 的
+        `first_owner_uid` / `first_owner_at_ms`（不可变，只写一次），并在 Issue
+        还没有 `assignee` 时顺带把 `assignee` 设成领取者（事件
+        `issue.first_owner_set`，另发 `issue.assigned` 且 `authz_action=task:claim`）。
+        Issue 已有 `assignee` 时不覆盖。**不改 Issue `status`**（不隐式
+        `open -> in_progress`；进入执行仍走生命周期迁移接口与主 Flow 守卫）。
+        Issue 的经办人 / 第一责任人不阻断其他成员领取该 Issue 的其它 Task ——
+        claim 冲突只看 Task 的 active claim 与租约。
       parameters:
         - $ref: "#/components/parameters/TaskId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -5507,6 +5516,17 @@ components:
         verification_evidence:
           type: string
           description: 完成确认的证据引用（确认那一刻落库，之后只读）
+        first_owner_uid:
+          type: string
+          description: >-
+            第一责任人（0.4.0）：**首个**成功领取该 Issue 任意 Task 的人（uid）。
+            在首次 claim 的同一事务里写入，写入后**不可变**——转交 / 撤销指派 /
+            归档 / 返工 / 再 claim 都不改写。空串 = 还没有人领取过。
+            它不改变 Issue 状态、也不是权限角色（不进 `ROLE_ORDER`，不授予任何权限；
+            start / resolve 仍由角色门槛 + own/assignee 条件层判定）。
+        first_owner_at_ms:
+          type: integer
+          description: 第一责任人写入时刻（毫秒）；0 = 尚未有人领取
         available_actions:
           type: array
           description: >-
