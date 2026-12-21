@@ -892,13 +892,28 @@ def _task_key_value(row: sqlite3.Row | None) -> str:
     return str(row["task_key"] or "") if "task_key" in keys else ""
 
 
-def _read_story(conn: sqlite3.Connection, story_id: str) -> sqlite3.Row | None:
+def _read_story_ref(
+    conn: sqlite3.Connection, story_id: str
+) -> tuple[sqlite3.Row | None, str]:
+    """读一行 Issue + 解析结果 —— 内部 id 或 ``issue_key`` 都接受（见 ``db.resolve_issue_ref``）。
+
+    返回 ``(row, outcome)``：``outcome`` 区分「按 id 命中 / 按 issue_key 命中 /
+    issue_key 歧义 / 都没命中」，供 not-found 文案说清按哪种引用没找到。
+    """
     try:
-        return conn.execute(
-            "SELECT * FROM issues WHERE id = ?", (str(story_id),)
-        ).fetchone()
+        return flow_db.resolve_issue_ref(conn, str(story_id or ""))
     except sqlite3.Error:
-        return None
+        return None, flow_db.ISSUE_REF_NOT_FOUND
+
+
+def _read_story(conn: sqlite3.Connection, story_id: str) -> sqlite3.Row | None:
+    row, _outcome = _read_story_ref(conn, story_id)
+    return row
+
+
+def _story_not_found_text(story_id: str, outcome: str) -> str:
+    """``CODE_STORY_NOT_FOUND`` 的共用文案后缀（保留既有 ``story=…`` 形状）。"""
+    return flow_db.issue_ref_missing_detail(story_id, outcome)
 
 
 def _revision_of(row: sqlite3.Row | None) -> int:
@@ -1556,13 +1571,15 @@ def create_issue(
                 return early
 
             if parent_s:
-                parent_row = conn.execute(
-                    "SELECT id, project_id FROM issues "
-                    "WHERE (id = ? OR issue_key = ?) AND deleted_at_ms IS NULL LIMIT 1",
-                    (parent_s, parent_s.upper()),
-                ).fetchone()
+                parent_row, parent_outcome = flow_db.resolve_issue_ref(
+                    conn, parent_s, alive_only=True
+                )
                 if parent_row is None:
-                    return _fail(CODE_INVALID_ARGUMENT, f"parent_issue_id 不存在：{parent_s}")
+                    return _fail(
+                        CODE_INVALID_ARGUMENT,
+                        "parent_issue_id 不存在："
+                        + flow_db.issue_ref_missing_detail(parent_s, parent_outcome),
+                    )
                 if str(parent_row["project_id"] or "") != project_s:
                     return _fail(CODE_INVALID_ARGUMENT, "parent_issue_id 必须属于同一项目")
                 parent_s = str(parent_row["id"] or "")
@@ -2406,14 +2423,8 @@ def _read_project_version(
 
 
 def _read_issue_ref(conn: sqlite3.Connection, issue_ref: str) -> sqlite3.Row | None:
-    ref = str(issue_ref or "").strip()
-    if not ref:
-        return None
-    return conn.execute(
-        "SELECT * FROM issues"
-        " WHERE (id = ? OR issue_key = ?) AND deleted_at_ms IS NULL LIMIT 1",
-        (ref, ref.upper()),
-    ).fetchone()
+    row, _outcome = flow_db.resolve_issue_ref(conn, issue_ref, alive_only=True)
+    return row
 
 
 def _version_projection(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
@@ -4258,9 +4269,13 @@ def assign_issue(
             broken = _precondition(conn, "assign_issue")
             if broken is not None:
                 return broken
-            story = _read_story(conn, issue_s)
+            story, outcome = _read_story_ref(conn, issue_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"issue={_story_not_found_text(issue_s, outcome)}",
+                )
+            issue_s = str(story["id"] or issue_s)
             project = subjects.project_of_story(conn, issue_s)
             if not project:
                 # 🔴 fail closed：没有项目 ⇒ 第 3 级角色判定整级被跳过，
@@ -4521,13 +4536,12 @@ def update_issue(
             # 🔴 软删显式过滤（026）：``deleted_at_ms`` 非空 ⇒ 与「不存在」同义。
             #    ``_alive_filter`` 是读侧 / 删除路径共用的那一个判据（列未装 ⇒ 空串，
             #    老库上本来就没有软删行）。
-            alive = flow_db._alive_filter(work)
-            row = work.execute(
-                f"SELECT * FROM issues WHERE (id = ? OR issue_key = ?){alive} LIMIT 1",
-                (issue_s, issue_s.upper()),
-            ).fetchone()
+            row, outcome = flow_db.resolve_issue_ref(work, issue_s, alive_only=True)
             if row is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"issue={flow_db.issue_ref_missing_detail(issue_s, outcome)}",
+                )
             internal_id = str(row["id"] or "")
             project = subjects.project_of_story(work, internal_id)
             if not project:
@@ -4936,13 +4950,12 @@ def update_issue_gate_policy(
             broken = _precondition(work, "update_issue_gate_policy")
             if broken is not None:
                 return broken
-            alive = flow_db._alive_filter(work)
-            row = work.execute(
-                f"SELECT * FROM issues WHERE (id = ? OR issue_key = ?){alive} LIMIT 1",
-                (issue_s, issue_s.upper()),
-            ).fetchone()
+            row, outcome = flow_db.resolve_issue_ref(work, issue_s, alive_only=True)
             if row is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"issue={flow_db.issue_ref_missing_detail(issue_s, outcome)}",
+                )
             internal_id = str(row["id"] or "")
             project = subjects.project_of_story(work, internal_id)
             if not project:
@@ -5499,6 +5512,7 @@ def _record_first_owner(
     story = _read_story(conn, issue_id)
     if story is None:
         return None
+    issue_id = str(story["id"] or issue_id)
     columns = guard.table_columns(conn, "issues")
     if "first_owner_uid" not in columns:
         return None
@@ -5700,13 +5714,14 @@ def append_task(
             broken = _precondition(work, "append_task")
             if broken is not None:
                 return broken
-            issue_row = work.execute(
-                "SELECT id, status, project_id, revision FROM issues"
-                " WHERE (id = ? OR issue_key = ?) AND deleted_at_ms IS NULL LIMIT 1",
-                (issue_ref, issue_ref.upper()),
-            ).fetchone()
+            issue_row, issue_outcome = flow_db.resolve_issue_ref(
+                work, issue_ref, alive_only=True
+            )
             if issue_row is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_ref}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"issue={flow_db.issue_ref_missing_detail(issue_ref, issue_outcome)}",
+                )
             issue_s = str(issue_row["id"] or issue_ref)
             project = str(issue_row["project_id"] or "")
             if not project:
@@ -8412,9 +8427,13 @@ def record_gate_decision(
             broken = _precondition(conn, "record_gate_decision")
             if broken is not None:
                 return broken
-            story = _read_story(conn, issue_s)
+            story, outcome = _read_story_ref(conn, issue_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={issue_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(issue_s, outcome)}",
+                )
+            issue_s = str(story["id"] or issue_s)
             project = subjects.project_of_story(conn, issue_s)
             subject = _verify(
                 credential, conn, now_ms=now, project_id=project, action="issue:gate_decide"
@@ -8647,9 +8666,13 @@ def start(
             broken = _precondition(conn, "start")
             if broken is not None:
                 return broken
-            story = _read_story(conn, story_s)
+            story, outcome = _read_story_ref(conn, story_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(story_s, outcome)}",
+                )
+            story_s = str(story["id"] or story_s)
             project = subjects.project_of_story(conn, story_s)
             subject, authz_action = _verify_role_or_own(
                 credential,
@@ -8782,9 +8805,13 @@ def complete(
             broken = _precondition(conn, "complete")
             if broken is not None:
                 return broken
-            story = _read_story(conn, story_s)
+            story, outcome = _read_story_ref(conn, story_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(story_s, outcome)}",
+                )
+            story_s = str(story["id"] or story_s)
             project = subjects.project_of_story(conn, story_s)
             subject, authz_action = _verify_role_or_own(
                 credential,
@@ -8975,9 +9002,13 @@ def verify(
             broken = _precondition(conn, "verify")
             if broken is not None:
                 return broken
-            story = _read_story(conn, story_s)
+            story, outcome = _read_story_ref(conn, story_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(story_s, outcome)}",
+                )
+            story_s = str(story["id"] or story_s)
             project = subjects.project_of_story(conn, story_s)
             subject = _verify(
                 credential,
@@ -9119,9 +9150,13 @@ def gate_decision(
             broken = _precondition(conn, "gate_decision")
             if broken is not None:
                 return broken
-            story = _read_story(conn, story_s)
+            story, outcome = _read_story_ref(conn, story_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(story_s, outcome)}",
+                )
+            story_s = str(story["id"] or story_s)
             project = subjects.project_of_story(conn, story_s)
             subject = _verify(
                 credential,
@@ -9235,9 +9270,13 @@ def archive(
             broken = _precondition(conn, "archive")
             if broken is not None:
                 return broken
-            story = _read_story(conn, story_s)
+            story, outcome = _read_story_ref(conn, story_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(story_s, outcome)}",
+                )
+            story_s = str(story["id"] or story_s)
             project = subjects.project_of_story(conn, story_s)
             subject = _verify(credential, conn, now_ms=now)
             if not subject.verified:
@@ -9596,17 +9635,6 @@ _BINDING_REQUIRED_COLUMNS: frozenset[str] = frozenset(
 )
 
 
-def _resolve_issue_ref(conn: sqlite3.Connection, ident: str) -> str:
-    """``issueId`` / ``KEY-123`` ⇒ 内部 id；解不出原样返回（调用方判 404）。"""
-    raw = str(ident or "").strip()
-    if not raw:
-        return raw
-    row = conn.execute(
-        "SELECT id FROM issues WHERE id = ? OR issue_key = ? LIMIT 1", (raw, raw.upper())
-    ).fetchone()
-    return str(row["id"]) if row is not None else raw
-
-
 def _binding_columns_ready(conn: sqlite3.Connection) -> bool:
     """绑定表是否已带上主次 / 作用域 / 状态 / 声明快照列。"""
     return _BINDING_REQUIRED_COLUMNS <= guard.table_columns(conn, "issue_flow_bindings")
@@ -9726,10 +9754,14 @@ def bind_flow(
                 return broken
             if not _binding_columns_ready(conn):
                 return _fail(CODE_INTERNAL_ERROR, "issue_flow_bindings 缺少绑定模型列（迁移未装）")
-            issue_s = _resolve_issue_ref(conn, body["issue_id"])
-            story = _read_story(conn, issue_s)
+            issue_s = str(body["issue_id"] or "").strip()
+            story, outcome = _read_story_ref(conn, issue_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={issue_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(issue_s, outcome)}",
+                )
+            issue_s = str(story["id"] or issue_s)
             project = subjects.project_of_story(conn, issue_s)
             subject = _verify(credential, conn, now_ms=now, project_id=project, action="issue:bind_flow")
             if not subject.verified:
@@ -9834,10 +9866,14 @@ def supersede_binding(
                 return broken
             if not _binding_columns_ready(conn):
                 return _fail(CODE_INTERNAL_ERROR, "issue_flow_bindings 缺少绑定模型列（迁移未装）")
-            issue_s = _resolve_issue_ref(conn, body["issue_id"])
-            story = _read_story(conn, issue_s)
+            issue_s = str(body["issue_id"] or "").strip()
+            story, outcome = _read_story_ref(conn, issue_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={issue_s}")
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(issue_s, outcome)}",
+                )
+            issue_s = str(story["id"] or issue_s)
             project = subjects.project_of_story(conn, issue_s)
             subject = _verify(credential, conn, now_ms=now, project_id=project, action="issue:bind_flow")
             if not subject.verified:
@@ -13233,10 +13269,14 @@ def request_story_switch(
             broken = _precondition(c, "story_switch")
             if broken is not None:
                 return broken
-            story_s = _resolve_issue_ref(c, story_s)
-            story = _read_story(c, story_s)
+            story, outcome = _read_story_ref(c, story_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}", story_id=story_s)
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(story_s, outcome)}",
+                    story_id=story_s,
+                )
+            story_s = str(story["id"] or story_s)
             project = subjects.project_of_story(c, story_s)
             subject, failure = _story_switch_subject(
                 credential,
@@ -13438,10 +13478,14 @@ def decide_story_switch(
             broken = _precondition(c, "story_switch")
             if broken is not None:
                 return broken
-            story_s = _resolve_issue_ref(c, story_s)
-            story = _read_story(c, story_s)
+            story, outcome = _read_story_ref(c, story_s)
             if story is None:
-                return _fail(CODE_STORY_NOT_FOUND, f"story={story_s}", story_id=story_s)
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(story_s, outcome)}",
+                    story_id=story_s,
+                )
+            story_s = str(story["id"] or story_s)
             project = subjects.project_of_story(c, story_s)
             action = (
                 "issue:archive"
