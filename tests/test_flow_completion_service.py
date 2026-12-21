@@ -489,3 +489,112 @@ def test_completion_service_is_the_only_resolved_writer():
     assert "resolve_issue(" in commands_src
     assert "UPDATE issues SET status = 'done'" not in commands_src
     assert "UPDATE issues SET status = 'resolved'" not in commands_src
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 五、resolve 成功 ⇒ 自动释放当前会话焦点（0.4.1 / #305 根因修复）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 已交付（resolved）现在不走 story_archive 释放焦点 ⇒ 焦点必须由 resolve 自己解绑；
+# 只解绑「当前会话焦点 == 该 Story」的那一条，不碰别人的焦点、不改 Story 状态。
+
+
+def _tool_complete(env: Env, issue_id: str) -> dict:
+    out = env.complete("tool", issue_id)
+    assert isinstance(out, dict), out
+    return out
+
+
+class _FocusProbe:
+    """焦点回调替身：记下 get/unbind 次数，可模拟 unbind 抛错."""
+
+    def __init__(self, current: str | None = None, *, fail: bool = False) -> None:
+        self.current = current
+        self.fail = fail
+        self.unbound = 0
+
+    def get(self) -> str | None:
+        return self.current
+
+    def unbind(self) -> None:
+        self.unbound += 1
+        if self.fail:
+            raise RuntimeError("binding store unavailable")
+        self.current = None
+
+
+def _wire_focus(monkeypatch, probe: _FocusProbe) -> None:
+    monkeypatch.setattr(story_flow_tool, "_focus_get_fn", probe.get)
+    monkeypatch.setattr(story_flow_tool, "_focus_unbind_fn", probe.unbind)
+
+
+def test_resolve_releases_current_session_focus(env: Env, monkeypatch):
+    issue_id = _ready(env, flow="coding-flow")
+    probe = _FocusProbe(current=issue_id)
+    _wire_focus(monkeypatch, probe)
+
+    result = _tool_complete(env, issue_id)
+
+    assert result["completed"] is True, result
+    assert result["focus_unbound"] is True
+    assert probe.unbound == 1
+    assert probe.current is None
+    # 解绑 ≠ 改 Story 状态
+    assert env.status(issue_id) == "resolved"
+    row = env.conn.execute(
+        "SELECT archived_at FROM issues WHERE id = ?", (issue_id,)
+    ).fetchone()
+    assert row is not None and not row["archived_at"]
+
+
+def test_resolve_leaves_other_focus_untouched(env: Env, monkeypatch):
+    issue_id = _ready(env, flow="coding-flow")
+    probe = _FocusProbe(current="story-other-focus")
+    _wire_focus(monkeypatch, probe)
+
+    result = _tool_complete(env, issue_id)
+
+    assert result["completed"] is True, result
+    assert result["focus_unbound"] is False
+    assert probe.unbound == 0, "焦点是别人的 Story ⇒ 不得解绑"
+    assert probe.current == "story-other-focus"
+    assert env.status(issue_id) == "resolved"
+
+
+def test_resolve_succeeds_when_focus_unbind_raises(env: Env, monkeypatch):
+    issue_id = _ready(env, flow="coding-flow")
+    probe = _FocusProbe(current=issue_id, fail=True)
+    _wire_focus(monkeypatch, probe)
+
+    result = _tool_complete(env, issue_id)
+
+    assert result["completed"] is True, "解绑失败不得阻断完成"
+    assert result["focus_unbound"] is False
+    assert probe.unbound == 1
+    assert env.status(issue_id) == "resolved"
+
+
+def test_resolve_without_focus_callbacks_is_noop(env: Env, monkeypatch):
+    issue_id = _ready(env, flow="coding-flow")
+    monkeypatch.setattr(story_flow_tool, "_focus_get_fn", None)
+    monkeypatch.setattr(story_flow_tool, "_focus_unbind_fn", None)
+
+    result = _tool_complete(env, issue_id)
+
+    assert result["completed"] is True, result
+    assert result["focus_unbound"] is False
+    assert env.status(issue_id) == "resolved"
+
+
+def test_rejected_completion_does_not_release_focus(env: Env, monkeypatch):
+    issue_id = env.create(flow="gated-flow")  # Task 仍是 open ⇒ 完成被拒
+    probe = _FocusProbe(current=issue_id)
+    _wire_focus(monkeypatch, probe)
+
+    result = _tool_complete(env, issue_id)
+
+    assert result.get("completed") is not True, result
+    assert probe.unbound == 0, "未成功 resolve ⇒ 不得解绑焦点"
+    assert probe.current == issue_id
+    assert env.status(issue_id) == "in_progress"
+

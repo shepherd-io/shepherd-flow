@@ -10,13 +10,18 @@ Story 生命周期（docs/design/flow-engine.md）：done ≠ archived。
 没有 ⇒ `archived → open`（恢复到待办，先绑主 Flow 才能开始）。
 
 🔐 归档闸门（智能体发起时）· Archive gate (agent-initiated):
-归档是**终结话题**的动作，不该被智能体随手用掉。两条判据命中 ⇒ **必须人类授权**
-（走审批引擎发卡 + 等待；无审批通道 ⇒ **即时拒绝**，绝不静默执行）：
+归档是**终结话题**的动作，不该被智能体随手用掉。状态按「是否已交接给下游」分两类
+（0.4.1 / #305 —— 不再靠状态名硬判「未完成」）：
 
-  ① ``unfinished`` 目标 ``status ∈ {open, in_progress}`` —— 还没做、也没完成，
-     凭什么归档（事故：``story-b483744f`` 建后 **4 秒** 被模型 turn 1 归档）。
-  ② ``fresh``      目标为**本会话新建**（创建时间落在新鲜度窗口内）——
+  ① ``unfinished``（:data:`UNFINISHED_STATUSES`：``open`` / ``assigned`` / ``in_progress``）——
+     还没交付，凭什么归档（事故：``story-b483744f`` 建后 **4 秒** 被模型 turn 1 归档）。
+     命中 ⇒ **必须人类授权**（走审批引擎发卡 + 等待；无审批通道 ⇒ **即时拒绝**）。
+  ② ``handoff_pending``（:data:`HANDOFF_PENDING_STATUSES`：``resolved`` / ``reviewed`` /
+     ``accepted``）—— 经办智能体已把工作交接给下游（Review / QA / 验收），焦点不在它手上。
+     ⇒ **不发授权卡、不归档**，直接回报交接待办（见 :func:`_handoff_pending`）。
+  ③ ``fresh``      目标为**本会话新建**（创建时间落在新鲜度窗口内）——
      正常生命周期是「建 ⇒ 做 ⇒ 完成 ⇒（**下次**对话）才谈得上归档」。
+     已交接优先：``handoff_pending`` 不因新鲜度窗口弹卡。
 
 判据只作用于**智能体发起**的调用（本工具由模型调用）；人类显式命令（``/archive``）
 走网关的命令分支（``run_feishu`` 直接落库，不过本工具）⇒ 天然放行。
@@ -63,10 +68,22 @@ APPROVAL_TTL_SECONDS = 600
 #: 审批动作名 · Approval action name（审计按它检索）
 ACTION_ARCHIVE = "story.archive"
 
-#: 「未完成」状态集 · Unfinished statuses（归档必须先经人类确认）
-#: 037 卡 2：``resolved``（已解决、待完成确认）同样是**没了结**的工作项 ——
-#: 归档它等于替完成确认人把话说了，所以一并要求人类授权。
-UNFINISHED_STATUSES: tuple[str, ...] = ("open", "in_progress", "resolved")
+#: 「未完成」状态集 · Unfinished statuses（还没交付给下游 ⇒ 归档必须先经人类确认）
+#: 0.4.1 / #305：``resolved`` **不在**这里 —— 它已交接给下游（Review / QA / 验收），
+#: 不再是经办智能体的未完成工作项；撤销 037 卡 2 把 ``resolved`` 并入本集合的口径。
+UNFINISHED_STATUSES: tuple[str, ...] = ("open", "assigned", "in_progress")
+
+#: 「已交接」状态集 · Handoff-pending statuses（经办已交付，焦点在下游）
+#: 这些状态归档请求**不发授权卡、不归档** —— 直接回报交接待办（见 :func:`_handoff_pending`）。
+HANDOFF_PENDING_STATUSES: tuple[str, ...] = ("resolved", "reviewed", "accepted")
+
+#: 状态分类标签（归档语义）· Status classes for archiving
+ARCHIVE_CLASS_UNFINISHED = "unfinished"
+ARCHIVE_CLASS_HANDOFF = "handoff_pending"
+ARCHIVE_CLASS_SETTLED = "settled"
+
+#: 交接待办的对外状态（稳定字段，调用方按它分支）· Stable status label
+STATUS_HANDOFF_PENDING = "handoff_pending"
 
 #: 新鲜度窗口（分钟）—— 创建不足该时长 ⇒ 视为「本会话新建」⇒ 必须确认。
 #: 「本会话创建」用创建时间窗口近似：同一会话内的创建必然落在窗口内。
@@ -141,14 +158,36 @@ def story_age_minutes(created_at: str) -> Optional[float]:
     return (datetime.now() - ts).total_seconds() / 60.0
 
 
+def archive_status_class(status: str) -> str:
+    """这个状态在归档语义里属于哪一类 · Which class a status falls in for archiving.
+
+    - :data:`ARCHIVE_CLASS_UNFINISHED`（``open`` / ``assigned`` / ``in_progress``）
+      ⇒ 还没交付 ⇒ 人类授权闸门；
+    - :data:`ARCHIVE_CLASS_HANDOFF`（``resolved`` / ``reviewed`` / ``accepted``）
+      ⇒ 已交接给下游 ⇒ 不发卡、不归档，回报交接待办；
+    - :data:`ARCHIVE_CLASS_SETTLED`（``done`` / ``closed`` / ``archived`` …）
+      ⇒ 既有归档语义（``done`` 自动归档，其余走既有判定）。
+    """
+    value = str(status or "").strip().lower()
+    if value in UNFINISHED_STATUSES:
+        return ARCHIVE_CLASS_UNFINISHED
+    if value in HANDOFF_PENDING_STATUSES:
+        return ARCHIVE_CLASS_HANDOFF
+    return ARCHIVE_CLASS_SETTLED
+
+
 def archive_gate(story) -> list[str]:
     """归档前的人类确认判据 · Human-confirmation criteria before archiving.
 
     Returns:
         命中的闸门名列表（**空 = 放行**）：
-        ``unfinished`` 未完成（``open`` / ``in_progress``）；
+        ``unfinished`` 未完成（``open`` / ``assigned`` / ``in_progress``）；
         ``fresh``      本会话新建（创建时间在 :data:`FRESHNESS_MINUTES` 窗口内）。
+        已交接（:data:`HANDOFF_PENDING_STATUSES`）**不走闸门** —— 归档请求由
+        :func:`_handoff_pending` 直接回报「交接待办」（既不发卡也不归档）。
     """
+    if archive_status_class(getattr(story, "status", "")) == ARCHIVE_CLASS_HANDOFF:
+        return []
     reasons: list[str] = []
     status = (getattr(story, "status", "") or "").strip()
     if status in UNFINISHED_STATUSES:
@@ -173,6 +212,85 @@ def _gate_reason(story, gate: list[str]) -> str:
         else:
             parts.append(_locales.t("story.archive_reason_fresh", minutes=int(age)))
     return " ／ ".join(parts)
+
+
+# ── 已交接（handoff_pending）· Handed-off statuses ──────────────────────
+
+#: 负责人投影 role → locale key（归档请求当时「谁在接手」的可读文案）
+_ROLE_LOCALE_KEYS: dict[str, str] = {
+    "reviewer": "story.archive_role_reviewer",
+    "qa": "story.archive_role_qa",
+    "verifier": "story.archive_role_verifier",
+    "human_owner": "story.archive_role_human_owner",
+}
+
+
+def _current_responsible(story_id: str) -> dict[str, Any]:
+    """归档请求当时的「当前负责人」投影 · Current responsible at request time.
+
+    读 ``issue_gates`` 现有口径（:func:`lifecycle_actions.current_responsible`）：
+    ``resolved`` 且 Review 生效 ⇒ reviewer（``reviewer_uid``）；``reviewed`` 且 QA 生效
+    ⇒ QA（``qa_uid``）；没有生效门禁 ⇒ 完成确认人 / 人类验收人。读不到 ⇒ ``{"kind": "none"}``
+    —— **不编造**下游角色。
+    """
+    from ..flow import db as flow_db
+    from ..flow import lifecycle_actions as lifecycle
+
+    try:
+        conn = flow_db._connect()
+    except Exception:
+        return {"kind": "none"}
+    try:
+        return lifecycle.current_responsible_for(story_id, conn=conn)
+    except Exception:
+        return {"kind": "none"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _responsible_text(projection: dict[str, Any]) -> str:
+    """负责人投影 → 人可读文案 · Human-readable responsible description."""
+    data = projection or {}
+    kind = str(data.get("kind") or "")
+    if kind == "none":
+        return _locales.t("story.archive_responsible_none")
+    role = str(data.get("role") or "")
+    key = _ROLE_LOCALE_KEYS.get(role, "")
+    label = _locales.t(key) if key else (role or "-")
+    if kind == "user":
+        return _locales.t(
+            "story.archive_responsible_user", role=label, uid=str(data.get("uid") or "")
+        )
+    return _locales.t("story.archive_responsible_role", role=label)
+
+
+def _handoff_pending(story, story_id: str) -> str:
+    """已交接状态的归档请求 ⇒ 交接待办（**不发卡、不归档**）· Handoff-pending result.
+
+    0.4.1 / #305：``resolved`` / ``reviewed`` / ``accepted`` 已交付给下游（Review / QA /
+    验收），归档它不再弹 P0 授权卡、也不写任何归档字段 —— 只如实回报「当前在谁手上」。
+    已交接优先于 ``fresh`` 窗口（不因新建就弹卡）。
+    """
+    status = (getattr(story, "status", "") or "").strip()
+    responsible = _current_responsible(story_id)
+    payload: dict[str, Any] = {
+        "status": STATUS_HANDOFF_PENDING,
+        "archived": False,
+        "story_id": story_id,
+        "story_title": getattr(story, "title", ""),
+        "story_status": status,
+        "current_responsible": responsible,
+        "message": _locales.t(
+            "story.archive_handoff_pending",
+            status=status,
+            responsible=_responsible_text(responsible),
+        ),
+        "hint": _locales.t("story.archive_handoff_pending_hint", story_id=story_id),
+    }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 # ── 归档落库 · Execute the archive ──────────────────────────────────────
@@ -411,6 +529,10 @@ async def handler(story_id: str = "", action: str = "archive") -> str:
                 "archived_at": story.archived_at or "",
                 "message": _locales.t("story.archived_already"),
             }, ensure_ascii=False)
+        # 📦 已交接（resolved / reviewed / accepted）⇒ 交接待办：
+        #    不发授权卡、不归档、不因 fresh 弹卡（已交接优先）—— 直接回报当前负责方。
+        if archive_status_class(story.status) == ARCHIVE_CLASS_HANDOFF:
+            return _handoff_pending(story, story_id)
         # 🔐 归档闸门：未完成 / 本会话新建 ⇒ 必须人类授权（无通道 ⇒ 即时拒绝）
         gate = archive_gate(story)
         if gate:
@@ -492,8 +614,11 @@ STORY_ARCHIVE_TOOL_DEF: dict[str, Any] = {
         "归档/恢复 Story · Archive or reopen a Story.\\n"
         "归档（action='archive'）：标记 archived + 解绑会话焦点 + 记录归档时间 —— "
         "话题真正终结时用，done 之后仍可继续对话（补充/复盘），只有归档才结束话题。\\n"
-        "⚠️ 归档闸门：目标未完成（open / in_progress）或为本会话新建时，"
+        "⚠️ 归档闸门：目标未完成（open / assigned / in_progress）或为本会话新建时，"
         "归档需人类授权 —— 调用后发授权卡等待确认；无授权通道则即时拒绝（不静默执行）。\\n"
+        "📦 已交接（resolved / reviewed / accepted）：已交付给下游（Review / QA / 验收），"
+        "本工具**不发授权卡、不归档**，只返回 status='handoff_pending' + current_responsible"
+        "（谁在接手）；归档已交接的 Story 是人类的显式动作：/archive <id> <原因>。\\n"
         "恢复（action='reopen'）：有 active 主 Flow ⇒ 进行中；没有 ⇒ 待办（先绑主 Flow 才能开始），重新绑定会话焦点。\\n"
         "story_id 缺省时取当前会话焦点 Story。"
     ),
