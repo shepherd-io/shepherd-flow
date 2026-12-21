@@ -1196,6 +1196,38 @@ def current_responsible(conn: sqlite3.Connection, row: Any) -> dict[str, Any]:
     return {"kind": "none"}
 
 
+def current_responsible_for(
+    issue_id: str, *, conn: sqlite3.Connection | None = None
+) -> dict[str, Any]:
+    """按 Issue id 读现行后给「当前负责人」投影（归档请求当时的口径）.
+
+    有效门禁开关 / 判定人读**此刻**的库（:func:`issue_gates.gate_plan`：Issue 覆盖 →
+    项目开关 → 本快照已跳过记录）。查不到行 / 空 id ⇒ ``{"kind": "none"}``
+    （**不编造**下游角色）。``conn`` 不给 ⇒ 自己开库并关闭。
+    """
+    sid = str(issue_id or "").strip()
+    if not sid:
+        return {"kind": "none"}
+    if conn is None:
+        from . import db as flow_db
+
+        opened = flow_db._connect()
+        try:
+            row = _read_row(opened, sid)
+            if row is None:
+                return {"kind": "none"}
+            return current_responsible(opened, row)
+        finally:
+            try:
+                opened.close()
+            except sqlite3.Error:
+                pass
+    row = _read_row(conn, sid)
+    if row is None:
+        return {"kind": "none"}
+    return current_responsible(conn, row)
+
+
 # ── ③ 归档：只收纳，不代表完成 ──────────────────────────────────────────
 
 def legacy_archived(row: sqlite3.Row | Mapping[str, Any]) -> bool:
@@ -1476,6 +1508,7 @@ __all__ = [
     "archive_issue",
     "confirm_done",
     "current_responsible",
+    "current_responsible_for",
     "effective_completion_policy",
     "gate_decision",
     "is_human_uid",
