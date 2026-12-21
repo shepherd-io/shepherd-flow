@@ -34,6 +34,7 @@ from shepherd.core.loop import (
     STOP_MODEL_STOP,
     STOP_OTHER,
     agent_loop_outcome,
+    empty_reply_text,
     malformed_text_only_kind,
     set_locale,
 )
@@ -99,6 +100,31 @@ def _compaction_summary_text() -> str:
         "   Shape detection, retry, withhold.\n"
         "</summary>"
     )
+
+
+def _dsml_pseudo_call_text() -> str:
+    """#286 评论形态：DeepSeek DSML 伪工具调用（开标签被吃掉前缀，收尾仍带 DSML 标记）。
+
+    原样复刻 issue 评论里被误交付的 466 字符正文（只截短 payload 细节）。
+    """
+    return (
+        "<terminal>\n"
+        "<command>GIT=\"/mnt/c/tools/git.exe\"; \"$GIT\" -C \"E:/AI/proj\" commit "
+        "--amend --no-verify -F \"E:/AI/_tmp_commitmsg.txt\" | tail -3; echo '--- log'; "
+        "\"$GIT\" log --oneline | head -3; echo '--- count'; \"$GIT\" rev-list --count HEAD"
+        "</｜｜DSML｜｜ parameter>\n"
+        "</｜｜DSML｜｜ invoke>\n"
+        "</｜｜DSML｜｜ calls>"
+    )
+
+
+def _dsml_pseudo_call_response() -> dict:
+    return {
+        "content": _dsml_pseudo_call_text(),
+        "tool_calls": [],
+        "usage": {"input_tokens": 10, "output_tokens": 20},
+        "finish_reason": "stop",
+    }
 
 
 def _compaction_summary_response() -> dict:
@@ -303,6 +329,32 @@ class TestShapeDetector:
         )
         assert malformed_text_only_kind(text, _TOOLS) == ""
 
+    def test_dsml_pseudo_call_markup_hits(self):
+        """#286 评论形态：DSML 收尾标记 ⇒ 判伪工具调用（不再当正常正文交付）。"""
+        kind = malformed_text_only_kind(_dsml_pseudo_call_text(), _TOOLS)
+        assert kind == "pseudo_tool_call:dsml"
+
+    def test_dsml_markup_in_code_fence_is_not_misjudged(self):
+        """代码块 / 行内代码里贴 DSML 示例 ⇒ 不误判（与既有剥代码纪律一致）。"""
+        text = (
+            "模型有时会把收尾标记写成下面这样：\n\n"
+            "```\n</｜｜DSML｜｜ invoke>\n```\n\n"
+            "这类形状由守卫拦下。"
+        )
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_unclosed_nested_tool_tag_hits(self):
+        """#286 评论形态的第二种证据：裸工具开标签 + 嵌套标签 + 无闭标签。"""
+        kind = malformed_text_only_kind(
+            "<terminal>\n<command>ls -la</command>\n", _TOOLS
+        )
+        assert kind == "pseudo_tool_call:<terminal>"
+
+    def test_prose_starting_with_tool_tag_name_is_not_misjudged(self):
+        """正文以工具标签名开头但后面是散文（无嵌套标签）⇒ 不误判。"""
+        text = "<terminal> is the tag the model emitted; it never closed it."
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
 
 # ══════════════════════════════════════════════════════════════════════
 # B/C. loop 出口行为
@@ -417,6 +469,66 @@ async def test_compaction_summary_reply_is_retried_then_withheld(capsys):
     assert steer_text == LocaleManager("zh").t("loop.malformed_text_retry")
     history = json.dumps(llm.calls[1]["messages"], ensure_ascii=False)
     assert "Primary Request and Intent" not in history, "畸形文本不得写回上下文"
+
+
+@pytest.mark.asyncio
+async def test_dsml_pseudo_call_is_retried_then_withheld(capsys):
+    """#286 评论形态：DSML 伪调用不再当正文交付，也不写进上下文。"""
+    config = {**_CFG, "max_turns": 4}
+    responses = [_dsml_pseudo_call_response(), _dsml_pseudo_call_response()]
+    outcome, llm = await _run(config, responses)
+    out = capsys.readouterr().out
+
+    assert len(llm.calls) == 2, "DSML 伪调用必须触发一次性 steer 重试"
+    assert outcome.exit_reason == EXIT_EMPTY_CONTENT
+    assert outcome.stop_reason == STOP_MODEL_MALFORMED_TEXT_ONLY
+    assert outcome.text == "", "DSML 原始 markup 不得作为最终答复交付"
+    assert "DSML" not in outcome.text
+    assert "raw text withheld" in out
+
+    history = json.dumps(llm.calls[1]["messages"], ensure_ascii=False)
+    assert "DSML" not in history, "DSML markup 不得写回上下文（in-context 范例）"
+    assert "<terminal>" not in history
+
+
+@pytest.mark.asyncio
+async def test_malformed_budget_resets_after_a_successful_tool_turn(capsys):
+    """#286 ①：恢复（工具执行成功）后预算重置 ⇒ 再撞畸形仍可再重试一次。"""
+    config = {**_CFG, "max_turns": 8}
+    responses = [
+        _malformed_occurrence_one(),  # turn 1 畸形 ⇒ 用掉重试
+        _tool_call_response(1),  # turn 2 工具执行成功 ⇒ 预算重置
+        _malformed_occurrence_one(),  # turn 3 再畸形 ⇒ 必须还能重试
+        _text_response("结论：已完成并验证。"),
+    ]
+    outcome, llm = await _run(config, responses)
+    out = capsys.readouterr().out
+
+    assert len(llm.calls) == 4, "恢复后再次畸形必须重新获得一次 steer 重试"
+    assert out.count("retrying once") == 2
+    assert outcome.exit_reason == EXIT_COMPLETED
+    assert outcome.stop_reason == STOP_MODEL_STOP
+    assert outcome.text == "结论：已完成并验证。"
+
+
+@pytest.mark.asyncio
+async def test_consecutive_malformed_after_recovery_still_fails_closed(capsys):
+    """#286 ②：恢复后**连续**两次畸形 ⇒ 仍 fail-closed（不交付、不无限循环）。"""
+    config = {**_CFG, "max_turns": 8}
+    responses = [
+        _malformed_occurrence_one(),  # turn 1 畸形 ⇒ 重试
+        _tool_call_response(1),  # turn 2 工具成功 ⇒ 重置
+        _malformed_occurrence_one(),  # turn 3 畸形 ⇒ 重试（重置后的那一次）
+        _malformed_occurrence_one(),  # turn 4 仍畸形 ⇒ 拒交付
+    ]
+    outcome, llm = await _run(config, responses)
+    out = capsys.readouterr().out
+
+    assert len(llm.calls) == 4, "连续两次畸形只允许一次重试"
+    assert outcome.exit_reason == EXIT_EMPTY_CONTENT
+    assert outcome.stop_reason == STOP_MODEL_MALFORMED_TEXT_ONLY
+    assert outcome.text == ""
+    assert "raw text withheld" in out
 
 
 @pytest.mark.asyncio
@@ -571,6 +683,87 @@ async def test_gateway_delivers_cause_note_instead_of_malformed_text(
     assert "<terminal" not in response, "原始畸形文本不得投递"
     assert not response.startswith("✅"), "畸形拒交付不是完成，不得打勾"
     assert adapter.sent and adapter.sent[-1] == response, "必须真的投出去"
+
+
+@pytest.mark.asyncio
+async def test_gateway_note_reflects_applied_work_when_tools_ran(tmp_path, monkeypatch):
+    """#286 ③：本轮已执行过工具 ⇒ 文案改说「核对已生效部分」，不说「工作没有执行」。"""
+    adapter = _RecordingAdapter()
+    router = AgentRouter(
+        mode="shared",
+        db_path=str(tmp_path / "router.db"),
+        profile_names=["probe"],
+        default_profile="probe",
+    )
+    config = {
+        "model": {"default": "test-model"},
+        "runtime": {"length_continuation_max": 0},
+        "max_turns": 4,
+    }
+
+    async def fake_outcome(user_message, cfg, **kwargs):
+        return await agent_loop_outcome(user_message, cfg, registry=_registry())
+
+    monkeypatch.setattr(loop_mod, "agent_loop_outcome", fake_outcome)
+
+    core = GatewayCore(
+        adapter=adapter,
+        router=router,
+        delivery=DeliveryEngine(),
+        session_manager=SessionManager(),
+        context_assembler=ContextAssembler(),
+        agent_fn=None,
+        profile_config_loader=lambda pid: config,
+    )
+
+    llm = _CapturingLLM([
+        _tool_call_response(1),
+        _malformed_occurrence_two(),
+        _malformed_occurrence_two(),
+    ])
+    with patch("shepherd.core.loop.LLM") as llm_cls:
+        llm_cls.from_merged_config.return_value = llm.mock
+        results = await core.process({"event": {"message": {"message_id": "m1"}}})
+
+    res = results[0]
+    response = res["response"]
+    assert res["exit_reason"] == EXIT_EMPTY_CONTENT
+    assert res["stop_reason"] == STOP_MODEL_MALFORMED_TEXT_ONLY
+    assert res["tool_counts"] == {"echo": 1}
+    assert response == LocaleManager("zh").t(
+        "loop.malformed_text_only_after_tools", tool_count="1"
+    )
+    assert "没有执行" not in response, "已执行过工具时不得再说「工作没有执行」"
+    assert "1" in response
+    assert "<terminal" not in response, "原始畸形文本不得投递"
+    assert not response.startswith("✅"), "畸形拒交付不是完成，不得打勾"
+    assert adapter.sent and adapter.sent[-1] == response, "必须真的投出去"
+
+
+def test_empty_reply_text_branches_on_applied_work():
+    """#286 ④：tool_count 分叉 —— 0 说「工作没有执行」，>0 说「核对已生效部分」。"""
+    tail = empty_reply_text(
+        EXIT_EMPTY_CONTENT, stop_reason=STOP_MODEL_MALFORMED_TEXT_ONLY
+    )
+    after = empty_reply_text(
+        EXIT_EMPTY_CONTENT,
+        stop_reason=STOP_MODEL_MALFORMED_TEXT_ONLY,
+        tool_count=67,
+    )
+    zh = LocaleManager("zh")
+    assert tail == zh.t("loop.malformed_text_only")
+    assert after == zh.t("loop.malformed_text_only_after_tools", tool_count="67")
+    assert "67" in after
+    assert "没有执行" not in after
+    assert "没有执行" in tail
+    for lang in ("zh", "en"):
+        note = LocaleManager(lang).t(
+            "loop.malformed_text_only_after_tools", tool_count="67"
+        )
+        assert "67" in note
+        assert "did not run" not in note
+        assert "没有执行" not in note
+        assert not note.startswith(loop_mod.FRAMEWORK_INJECTION_PREFIX)
 
 
 def test_malformed_locale_texts_are_user_facing():

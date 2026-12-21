@@ -5353,8 +5353,17 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 from shepherd.core.loop import empty_reply_text
 
                 _reason = str(results[0].get("exit_reason") or "")
+                _tool_counts = results[0].get("tool_counts")
+                _tool_count = (
+                    sum(int(v) for v in _tool_counts.values())
+                    if isinstance(_tool_counts, dict)
+                    else 0
+                )
                 _note = empty_reply_text(
-                    _reason, stop_reason=str(results[0].get("stop_reason") or "")
+                    _reason,
+                    stop_reason=str(results[0].get("stop_reason") or ""),
+                    # GitHub #286：已执行过工具 ⇒ 文案分叉（详见 empty_reply_text）
+                    tool_count=_tool_count,
                 ) or reporter.locales.t("loop.empty_genuine")
                 _deliver_out(chat_id, _note, kind=KIND_RESPONSE)
             except Exception:

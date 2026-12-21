@@ -1350,12 +1350,46 @@ def _strip_markdown_code(text: str) -> str:
     return "\n".join(out)
 
 
+#: DeepSeek DSML 伪工具调用标记（GitHub #286 评论里的第二个实证形态）：
+#: 模型把 DSML 调用片段当正文返回，服务端吃掉了开头的控制 token，于是开标签
+#: 只剩裸 ``<terminal>`` / ``<command>``，而**收尾标记**仍带 ``｜｜DSML｜｜``
+#: （``</｜｜DSML｜｜ invoke>``）。这个标记在正常答复里绝不会出现 ⇒ 命中即判畸形。
+_DSML_MARKER_RE = re.compile(r"[|｜]{2}\s*DSML\s*[|｜]{2}", re.IGNORECASE)
+
+
+def _unclosed_nested_tool_tag_kind(scan: str, known: set[str]) -> str:
+    """「已知工具开标签 + 嵌套标记、无闭标签」的伪调用形态 · Nested pseudo call.
+
+    DSML 形态（#286）的证据链：整段以裸工具开标签起步（``<terminal>``）→ 紧跟
+    另一个标签（``<command>``）→ 全程没有 ``</terminal>``。上面的属性判据抓不到
+    它（开标签既不带引号、也不是自闭合）。
+
+    只在**整段以该开标签起头、且紧跟另一个标签**时命中 —— 正文里提到标签名
+    （``<terminal> is a tool``）不误判；代码块 / 行内代码已被调用方剥掉。
+    """
+    text = scan.lstrip()
+    m = _TAG_RE.match(text)
+    if not m:
+        return ""
+    name = m.group(1).lower()
+    if name not in known or name in _STANDARD_MARKUP_TAGS:
+        return ""
+    if re.search(rf"<\s*/\s*{re.escape(name)}\s*>", text.lower()):
+        return ""
+    tail = text[m.end():].lstrip()
+    if not _TAG_RE.match(tail):
+        return ""
+    return f"pseudo_tool_call:<{name}>"
+
+
 def _pseudo_tool_call_kind(scan: str, known: set[str]) -> str:
     """伪工具调用 XML 判据（对已剥代码的文本）· Pseudo tool-call shape check.
 
     ``known`` 是**已含**当前可用工具名与常见伪标签的小写集合；调用方先剥掉
     Markdown 代码块 / 行内代码（:func:`_strip_markdown_code`）。
     """
+    if _DSML_MARKER_RE.search(scan):
+        return "pseudo_tool_call:dsml"
     lower = scan.lower()
     for m in _TAG_RE.finditer(scan):
         name = m.group(1).lower()
@@ -1375,7 +1409,7 @@ def _pseudo_tool_call_kind(scan: str, known: set[str]) -> str:
                 return f"pseudo_tool_call:<{name}>"
         elif closed or malformed_open:
             return f"pseudo_tool_call:<{name}>"
-    return ""
+    return _unclosed_nested_tool_tag_kind(scan, known)
 
 
 def malformed_text_only_kind(content: str, tool_names: Iterable[str] = ()) -> str:
@@ -1388,7 +1422,8 @@ def malformed_text_only_kind(content: str, tool_names: Iterable[str] = ()) -> st
 
     Returns:
         命中理由（``reasoning_wrapper:<tag>`` / ``pseudo_tool_call:<tag>`` /
-        ``xml_wrapper:<tag>``）；不命中（正常答复 / 代码示例）⇒ ``""``。
+        ``pseudo_tool_call:dsml`` / ``xml_wrapper:<tag>``）；不命中
+        （正常答复 / 代码示例）⇒ ``""``。
     """
     if not content:
         return ""
@@ -1993,6 +2028,7 @@ def empty_reply_text(
     finish_reason: str = "",
     *,
     stop_reason: str = "",
+    tool_count: int = 0,
 ) -> str:
     """空回复的**唯一真源**（四种病因分开文案）· Single source for an empty reply.
 
@@ -2005,6 +2041,9 @@ def empty_reply_text(
       · ``EXIT_EMPTY_CONTENT`` + ``stop_reason == model_malformed_text_only``
         ⇒ 模型把推理文本 / 伪工具调用 XML 当正文返回（GitHub #191）—— 不是
         空手，也不是正常答复，原始畸形文本被拒交付 ⇒ 这一句替代空白；
+        再按「本轮是否已执行过工具」（``tool_count``，GitHub #286）分叉：
+        已执行过就**不能**说「intended work did not run」——那句是假话，
+        应让用户核对已生效的部分并回复「继续」补完结论；
       · ``EXIT_EMPTY_CONTENT`` + ``finish_reason == "length"`` ⇒ 输出预算被思考吃满；
       · 其余空返回 ⇒ 真·空。
 
@@ -2015,6 +2054,11 @@ def empty_reply_text(
         return _locales.t("loop.max_turns_no_text")
     if exit_reason == EXIT_EMPTY_CONTENT:
         if stop_reason == STOP_MODEL_MALFORMED_TEXT_ONLY:
+            if (tool_count or 0) > 0:
+                return _locales.t(
+                    "loop.malformed_text_only_after_tools",
+                    tool_count=str(tool_count),
+                )
             return _locales.t("loop.malformed_text_only")
         key = (
             "loop.empty_budget_exhausted"
@@ -2536,6 +2580,8 @@ async def _agent_loop_outcome_impl(
     empty_retry_used: bool = False  # 空返回一次性重试标记：一轮对话只重试一次
     #: 畸形 content（推理包装 / 伪工具调用 XML，tool_calls=0）一次性重试标记
     #: —— 与 ``empty_retry_used`` 同款纪律：一轮对话只重试一次（GitHub #191）。
+    #: GitHub #286：预算约束的是**连续**畸形（streak）—— 后续任一轮有工具真正
+    #: 执行成功 ⇒ 重置为 False（恢复后再撞畸形仍可再重试一次）。
     malformed_retry_used: bool = False
     _continuation_used: int = 0  # 截断续写已用次数（上限 max_continuations）
     content: str = ""  # 防御：max_turns 为 0 时循环不执行，确保 content 有定义
@@ -3160,6 +3206,9 @@ async def _agent_loop_outcome_impl(
 
             #: 本次工具批次里是否出现过执行失败（模型顺序提交时累加）。
             _turn_had_tool_error = False
+            #: 本次工具批次里**真正执行成功**的工具数（GitHub #286）——
+            #: 用来判定「模型已从畸形输出恢复」⇒ 重置畸形重试预算。
+            _turn_tools_applied = 0
             for _group in _groups:
                 if _tool_loop_notice or _tool_interrupted:
                     break
@@ -3280,6 +3329,8 @@ async def _agent_loop_outcome_impl(
                         #    （与「收窄」同一条纪律：过程事实不替模型遮掩，也不虚报）。
                         if _outcome.report_tool and not _outcome.blocked:
                             tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
+                            if not _outcome.failed:
+                                _turn_tools_applied += 1
                             _reporter.tool_done(
                                 tc_name, tc_input,
                                 elapsed_ms=_outcome.elapsed_ms,
@@ -3364,6 +3415,13 @@ async def _agent_loop_outcome_impl(
             # 下一轮模型若不调工具直接收尾 ⇒ stop_reason=model_stop_after_tool_error；
             # 若先调诊断工具再收尾 ⇒ 新的工具批次无错 ⇒ model_stop。
             _last_tool_turn_had_error = _turn_had_tool_error
+
+            # GitHub #286：本轮有工具**真的执行成功** ⇒ 模型已从畸形输出恢复，
+            # 重置畸形重试预算 —— 预算约束的是**连续**畸形（streak），不是
+            # per-run 一次性额度。否则早期用过一次 retry，后面再撞一次畸形
+            # 就会把一个健康的长 run 直接掐死（55/200 轮、已执行 67 次工具）。
+            if _turn_tools_applied > 0:
+                malformed_retry_used = False
 
             # 工具批次跑完 → 当前无工具在跑（忙碌回执的 `running:` 归位）
             _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool="")
@@ -3545,6 +3603,8 @@ async def _agent_loop_outcome_impl(
         #   ② 重试后仍畸形 / 收尾轮命中 ⇒ **不交付原始畸形文本**：exit 走既有
         #      empty_content 语义（异常出口、无 ✅），stop_reason 给可区分的
         #      model_malformed_text_only ⇒ 投递层用病因文案替代空白。
+        #   ③ #286：预算按**连续**畸形计 —— 中间只要有工具执行成功就重置
+        #      （见上面的 `_turn_tools_applied`）；连续两次仍畸形 ⇒ fail-closed。
         if _malformed_kind:
             _event_fields: dict[str, Any] = {
                 "provider": _provider,
