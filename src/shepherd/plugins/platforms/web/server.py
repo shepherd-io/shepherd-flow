@@ -26,6 +26,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 
 from shepherd import identity as _identity
 
+from . import im
 from .adapter import WebAdapter, WebBus
 from .auth import (
     COOKIE_CSRF,
@@ -140,6 +141,9 @@ PUBLIC_PATHS = {
 #: 用全局令牌等于把所有人的消息都署成管理员。这里只读出来做「是否仍配置」
 #: 的可见性，任何发送路径都不许回落到它。
 FLUTE_TOKEN_LEGACY_CONFIGURED = bool(os.environ.get("FLUTE_TOKEN", "").strip())
+#: 免登录形态（``WEB_AUTH=none``）下没有登录者 ⇒ 只读调用只能带空凭据（等价回环访问）。
+#: 牧笛对非回环请求回 401 时给出这句明确说明，而不是伪装成 502。
+FLUTE_NO_CREDENTIAL_ERROR = "无登录凭据，仅回环可用"
 #: 牧笛通道页签最多几个（其余留待「更多」）。
 FLUTE_TAB_LIMIT = int(os.environ.get("FLUTE_TAB_LIMIT", "5"))
 #: 置顶的私聊通道（逗号分隔）。默认空 —— 内核不认识任何具体部署的通道 id，
@@ -165,34 +169,61 @@ def _env_tabs() -> list[dict] | None:
     return data if isinstance(data, list) else None
 
 
-async def _flute_json(path: str, timeout: float = 3.0) -> Any:
-    """读牧笛（只读）。失败抛异常，由调用方决定怎么显示。"""
-    async with ClientSession(timeout=ClientTimeout(total=timeout)) as session:
-        async with session.get(_identity.flute_api_url(path)) as resp:
-            resp.raise_for_status()
-            return await resp.json()
+async def _flute_json(path: str, token: str, timeout: float = 3.0) -> tuple[int, Any]:
+    """读牧笛（只读），返回 ``(status, payload)``。
+
+    走 ``im.flute_call``：带**登录用户自己的** device_key（``token`` 空串＝无登录者，
+    仅本机回环场景），绝不回落到进程级 ``FLUTE_TOKEN``。状态与 error 文本由调用方
+    统一映射；凭据不进日志、不进错误文本。
+    """
+    return await im.flute_call("GET", path, token=token, timeout=timeout)
+
+
+def _flute_failure_text(status: int, payload: Any, token: str) -> str:
+    """上游失败的一句话说明：401 无凭据 ⇒ 仅回环；有凭据 ⇒ 未绑定；其余用上游原文。"""
+    if status in (401, 403):
+        return FLUTE_NO_CREDENTIAL_ERROR if not token else im.UNBOUND_ERROR
+    detail = ""
+    if isinstance(payload, dict):
+        detail = str(payload.get("error") or payload.get("message") or "").strip()
+    elif payload:
+        detail = str(payload).strip()
+    return detail or f"牧笛返回 {status}"
+
+
+def _flute_read_error(status: int, payload: Any, token: str) -> web.Response:
+    """读路径失败 ⇒ 可判读响应（不把未绑定/仅回环伪装成 502）。"""
+    if status in (401, 403) and not token:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": FLUTE_NO_CREDENTIAL_ERROR,
+                "upstream_status": status,
+                "loopback_only": True,
+            },
+            status=401,
+        )
+    return im._upstream_error(status, payload)
 
 
 _NAMES: dict[str, str] = {}
 _NAMES_AT = 0.0
 
 
-async def _display_map() -> dict[str, str]:
+async def _display_map(token: str) -> dict[str, str]:
     """agent_id → 显示名；缓存 5 分钟（页签与消息都要用）。"""
     global _NAMES_AT
     now = time.time()
     if _NAMES and now - _NAMES_AT < 300:
         return _NAMES
-    try:
-        agents = await _flute_json("/api/v1/agents")
-    except Exception:  # noqa: BLE001 - 拿不到就退回 id
+    status, agents = await _flute_json("/api/v1/agents", token)
+    if status != 200 or not isinstance(agents, list):
         return _NAMES
-    if isinstance(agents, list):
-        for a in agents:
-            aid = str(a.get("agent_id") or "")
-            if aid:
-                _NAMES[aid] = str(a.get("display_name") or aid)
-        _NAMES_AT = now
+    for a in agents:
+        aid = str(a.get("agent_id") or "")
+        if aid:
+            _NAMES[aid] = str(a.get("display_name") or aid)
+    _NAMES_AT = now
     return _NAMES
 
 
@@ -222,23 +253,22 @@ def _channel_title(ch: dict, names: dict[str, str]) -> str:
     return cid or "牧笛通道"
 
 
-async def _flute_tabs() -> list[dict]:
+async def _flute_tabs(token: str) -> list[dict]:
     """从牧笛真实通道生成页签；不可达时给一条明确的「未连接」。"""
-    try:
-        channels = await _flute_json("/api/v1/channels")
-    except Exception as exc:  # noqa: BLE001 - 不可达要显示出来
+    status, channels = await _flute_json("/api/v1/channels", token)
+    if status != 200:
         return [
             {
                 "id": "flute:offline",
                 "kind": "flute",
                 "title": "牧笛未连接",
                 "channel": None,
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": _flute_failure_text(status, channels, token),
                 "panel": "panel/default.html",
             }
         ]
 
-    names = await _display_map()
+    names = await _display_map(token)
     if not isinstance(channels, list):
         channels = []
 
@@ -283,8 +313,6 @@ async def _im_tabs(user: Any) -> list[dict]:
     - 没有凭据 ⇒ 一条明确的「未绑定牧笛身份」（不许假成功、不许空列表装死）
     - 牧笛不可达 ⇒ 一条「牧笛未连接」
     """
-    from . import im
-
     token = im.credential_for(user) if user is not None else ""
     if not token:
         return [
@@ -883,10 +911,9 @@ async def _agent_history(
     return []
 
 
-async def _last_flute_message(channel: str) -> dict | None:
-    try:
-        rows = await _flute_json(f"/api/v1/channels/{channel}/messages?limit=1")
-    except Exception:  # noqa: BLE001
+async def _last_flute_message(channel: str, token: str) -> dict | None:
+    status, rows = await _flute_json(f"/api/v1/channels/{channel}/messages?limit=1", token)
+    if status != 200:
         return None
     if isinstance(rows, list) and rows:
         r = rows[-1]
@@ -921,8 +948,8 @@ async def _api_tabs(request: web.Request) -> web.Response:
         tabs = copy.deepcopy(override)
     elif not request.app.get("auth_enabled"):
         # 免登录形态（本机开发 / echo 模式）保留旧的直连页签：没有登录者，
-        # 就没有「以谁的身份上牧笛」可言。
-        tabs = copy.deepcopy(DEFAULT_TABS) + await _flute_tabs()
+        # 就没有「以谁的身份上牧笛」可言 —— 只带空凭据（仅本机回环可用）。
+        tabs = copy.deepcopy(DEFAULT_TABS) + await _flute_tabs("")
     else:
         # 登录态：网页是牧笛的人类客户端，左栏是联系人（活着的智能体）
         tabs = await _im_tabs(user)
@@ -937,6 +964,7 @@ async def _api_tabs(request: web.Request) -> web.Response:
     gateway = request.app["gateway"]
     user = request.get("user")
     keys = _identity_keys(user)
+    flute_token = im.credential_for(user) if user is not None else ""
     for t in tabs:
         if t.get("kind") == "agent":
             msgs = await _agent_history(
@@ -951,7 +979,7 @@ async def _api_tabs(request: web.Request) -> web.Response:
                 t["last"] = str(msgs[-1].get("content") or "")[:100]
                 t["last_role"] = msgs[-1].get("role")
         elif t.get("kind") == "flute" and t.get("channel"):
-            last = await _last_flute_message(str(t["channel"]))
+            last = await _last_flute_message(str(t["channel"]), flute_token)
             if last:
                 t["last"] = last["text"][:100]
                 t["last_at"] = last["at"]
@@ -961,32 +989,46 @@ async def _api_tabs(request: web.Request) -> web.Response:
     )
 
 
+def _flute_read_token(request: web.Request) -> tuple[str, web.Response | None]:
+    """只读牧笛调用的凭据：登录态按登录用户取；免登录形态只给空凭据（仅回环）。
+
+    未登录 ⇒ 401、未绑定 ⇒ 503（``im._need_user`` 的明确说明），不伪装成 502；
+    任何情况下都不读进程级 ``FLUTE_TOKEN``（那会把读操作署成管理员）。
+    """
+    if request.app.get("auth_enabled"):
+        _user, token, error = im._need_user(request)
+        if error is not None:
+            return "", error
+        return token, None
+    return "", None
+
+
 async def _flute_channels(request: web.Request) -> web.Response:
-    try:
-        channels = await _flute_json("/api/v1/channels")
-    except Exception as exc:  # noqa: BLE001
-        return web.json_response(
-            {"ok": False, "error": f"牧笛不可达：{type(exc).__name__}: {exc}"}, status=502
-        )
+    token, error = _flute_read_token(request)
+    if error is not None:
+        return error
+    status, channels = await _flute_json("/api/v1/channels", token)
+    if status != 200:
+        return _flute_read_error(status, channels, token)
     return web.json_response(
         {"ok": True, "channels": channels}, dumps=lambda o: json.dumps(o, ensure_ascii=False)
     )
 
 
 async def _flute_messages(request: web.Request) -> web.Response:
+    token, error = _flute_read_token(request)
+    if error is not None:
+        return error
     channel = request.query.get("channel", "").strip()
     if not channel:
         return web.json_response({"ok": False, "error": "缺 channel"}, status=400)
     limit = request.query.get("limit", "50")
     since = request.query.get("since", "").strip()
     qs = f"?limit={limit}" + (f"&since={since}" if since else "")
-    try:
-        rows = await _flute_json(f"/api/v1/channels/{channel}/messages{qs}")
-    except Exception as exc:  # noqa: BLE001
-        return web.json_response(
-            {"ok": False, "error": f"牧笛不可达：{type(exc).__name__}: {exc}"}, status=502
-        )
-    names = await _display_map()
+    status, rows = await _flute_json(f"/api/v1/channels/{channel}/messages{qs}", token)
+    if status != 200:
+        return _flute_read_error(status, rows, token)
+    names = await _display_map(token)
     messages = [
         {
             "id": r.get("id"),
