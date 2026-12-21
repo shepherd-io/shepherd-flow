@@ -328,6 +328,7 @@ def _build_story_context(story_id: str) -> str | None:
     this session or an ongoing requirement carried over from before.
     """
     from shepherd.flow.db import get_issue, get_story_phases, ensure_schema, recent_progress_logs
+    from shepherd.flow.project_context import resolve_context
     from shepherd.tools.issue_archive import FRESHNESS_MINUTES, story_age_minutes
     ensure_schema()
     try:
@@ -363,6 +364,30 @@ def _build_story_context(story_id: str) -> str | None:
         f" ／ {'尚无任何进展记录' if _zero_progress else '已有进展记录'}\n"
     )
 
+    # ── 项目身份（#318）：「我在哪个项目」—— 每回合一次性注入，不新增工具调用 ──
+    # 数据来源 = 既有项目上下文解析（与故事单工具同一个入口）；解析失败 ⇒ 如实说
+    # 未绑定，不阻断注入（降级口径与 project_context 一致）。
+    _project_line = "· 项目：无绑定项目（未绑定 Project）\n"
+    try:
+        _proj_ctx = resolve_context(story_id)
+    except Exception:
+        _proj_ctx = None
+    if _proj_ctx is not None:
+        _proj = _proj_ctx.project
+        _proj_key = (getattr(_proj, "project_key", "") or "").strip()
+        _proj_name = (getattr(_proj, "name", "") or "").strip()
+        _proj_label = " · ".join(x for x in (_proj_key, _proj_name) if x) or "未命名项目"
+        _proj_details = []
+        if getattr(_proj, "id", ""):
+            _proj_details.append(f"project_id={_proj.id}")
+        _proj_primary = _proj_ctx.primary
+        if _proj_primary:
+            _proj_details.append(f"主路径: {_proj_primary}")
+        _project_line = f"· 项目：{_proj_label}"
+        if _proj_details:
+            _project_line += f"（{' ／ '.join(_proj_details)}）"
+        _project_line += "\n"
+
     # ── resolved 焦点：执行完成、等待验收（036 上线前补口）──
     # 「执行完成」不等于「done」：resolved 是 Flow 的收口，done 要等人类验收。
     if story.status == "resolved":
@@ -370,6 +395,7 @@ def _build_story_context(story_id: str) -> str | None:
             f"【📋 当前需求单 — 执行完成 (resolved) · 等待验收】\n"
             f"story_id: {story_id}\n"
             f"状态: {story.status}\n"
+            f"{_project_line}"
             f"{_origin_line}\n"
             f"## 可执行操作\n"
             f"- 补充/复盘/微调：直接对话即可（焦点保持，上下文完整）\n"
@@ -384,6 +410,7 @@ def _build_story_context(story_id: str) -> str | None:
             f"【📋 当前需求单 — 已完成 (done · 历史值)】\n"
             f"story_id: {story_id}\n"
             f"状态: {story.status}\n"
+            f"{_project_line}"
             f"{_origin_line}\n"
             f"## 可执行操作\n"
             f"- 继续补充/复盘/微调：直接对话即可（焦点保持，上下文完整）\n"
@@ -398,6 +425,7 @@ def _build_story_context(story_id: str) -> str | None:
             f"【📋 当前需求单 — 已归档 (archived)】\n"
             f"story_id: {story_id}\n"
             f"状态: {story.status}\n"
+            f"{_project_line}"
             f"{_origin_line}\n"
             f"## 可执行操作\n"
             f"- 继续此话题：/continue {story_id} 重新打开（有主 Flow ⇒ 进行中；无主 Flow ⇒ 待办，先绑主 Flow）\n"
@@ -415,6 +443,7 @@ def _build_story_context(story_id: str) -> str | None:
         f"【📋 当前需求单 — 继续执行】\n"
         f"story_id: {story_id}\n"
         f"状态: {story.status}\n"
+        f"{_project_line}"
         f"{_origin_line}\n"
         f"## 阶段进度\n{phase_lines}\n\n"
         f"## 操作\n"
