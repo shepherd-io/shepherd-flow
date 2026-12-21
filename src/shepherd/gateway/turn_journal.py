@@ -30,6 +30,11 @@ Lifecycle (docs/design/message-reliability.md §十三):
    crash) as ``interrupted`` (reason ``process_restart``); the next turn in that
    session receives a notice (``format_interrupted_notice``) so the model knows
    work may be half-done and must verify before repeating side effects.
+   Reconciliation is **scoped** to the profiles this process is responsible for
+   and **age-bounded** (GitHub #301): every gateway + the web runner share one
+   ``runtime.db``, so a blind ``WHERE status='in_flight'`` sweep would flip a
+   live sibling process's turn (row frozen, ``complete_turn`` matches 0 rows,
+   false interruption notice on the next turn).
 
 The journal is **best-effort**: any persistence failure is logged and swallowed so
 the message path never breaks because of it.  Existing ``messages`` rows and the
@@ -45,12 +50,20 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 #: 完成行保留时长（天）· Completed journal rows older than this are pruned at startup.
 COMPLETED_RETENTION_DAYS = 7
+
+#: 启动对账的陈旧窗口（秒）· Conservative staleness window for startup reconcile.
+#: 只有 ``updated_at`` 早于该窗口的 ``in_flight`` 行才会被判为「上一进程遗留」。
+#: 取保守下限（10 分钟）：长工具等待（``process`` wait / 长命令子进程）期间
+#: 不会刷新 ``updated_at``（只在工具返回或模型轮次时写盘），窗口太短会把仍在
+#: 跑的回合误标 interrupted。宁可晚 10 分钟自愈，也不误杀在途回合（GitHub #301）。
+RECONCILE_STALE_WINDOW_S = 600
 
 #: 工具轨迹条数上限（防无界增长）· Cap on tool trace entries kept per turn.
 MAX_TRACE_ENTRIES = 200
@@ -106,6 +119,17 @@ def _clip(text: Any, limit: int) -> str:
     return f"{value[:limit]}…(+{omitted} chars)"
 
 
+def _normalize_profiles(profiles: Iterable[str] | str | None) -> frozenset[str]:
+    """Normalize a reconcile scope into a frozenset of non-empty profile ids."""
+    if profiles is None:
+        return frozenset()
+    if isinstance(profiles, str):
+        profiles = (profiles,)
+    return frozenset(
+        text for text in (str(p).strip() for p in profiles if p is not None) if text
+    )
+
+
 class TurnJournal:
     """Per-turn journal persisted in ``runtime.db`` (``turn_journal`` table).
 
@@ -113,15 +137,36 @@ class TurnJournal:
         db_path: runtime.db path; ``None`` = journaling disabled (no-op).
         reconcile: mark leftover ``in_flight`` rows as ``interrupted`` at
             construction (gateway startup path only).
+        reconcile_profiles: profiles this process is responsible for — the
+            startup reconcile only ever touches rows whose ``profile_id`` is
+            in this set (GitHub #301).  Empty / ``None`` ⇒ reconcile touches
+            **no** rows (fail-closed): there is deliberately no "all profiles"
+            mode because every gateway and the web runner share one
+            ``runtime.db``.
+        reconcile_stale_after_s: only rows whose ``updated_at`` is older than
+            this window are treated as leftovers; defaults to the conservative
+            :data:`RECONCILE_STALE_WINDOW_S`.
     """
 
-    def __init__(self, db_path: str | None, *, reconcile: bool = False):
+    def __init__(
+        self,
+        db_path: str | None,
+        *,
+        reconcile: bool = False,
+        reconcile_profiles: Iterable[str] | str | None = None,
+        reconcile_stale_after_s: float = RECONCILE_STALE_WINDOW_S,
+    ):
         self.db_path: str | None = (
             os.path.expanduser(db_path) if db_path else None
         )
         self._lock = threading.Lock()
         #: Active turns (status in_flight) owned by this process.
         self._active: dict[str, dict[str, Any]] = {}
+        #: 本进程负责对账的 profile 集合（空集合 = 不对账任何行，fail-closed）。
+        self.reconcile_profiles: frozenset[str] = _normalize_profiles(
+            reconcile_profiles
+        )
+        self.reconcile_stale_after_s: float = max(0.0, float(reconcile_stale_after_s))
         if self.db_path:
             self._ensure_schema()
             if reconcile:
@@ -387,21 +432,64 @@ class TurnJournal:
             if self._mark_interrupted(turn_id, record, reason)
         )
 
-    def reconcile_interrupted(self, *, reason: str = "process_restart") -> int:
-        """Startup self-heal: leftover ``in_flight`` rows ⇒ ``interrupted``."""
+    def reconcile_interrupted(
+        self,
+        *,
+        reason: str = "process_restart",
+        profiles: Iterable[str] | str | None = None,
+        stale_after_s: float | None = None,
+    ) -> int:
+        """Startup self-heal: leftover ``in_flight`` rows ⇒ ``interrupted``.
+
+        Scoped and age-bounded (GitHub #301):
+
+        - Only rows whose ``profile_id`` is in this process's reconcile scope
+          are touched.  An empty scope reconciles **nothing** (fail-closed) —
+          there is deliberately no process-global sweep, because every gateway
+          and the web runner share one ``runtime.db``.
+        - Only rows whose ``updated_at`` is older than the conservative stale
+          window (:data:`RECONCILE_STALE_WINDOW_S`) are leftovers; a row that
+          was updated recently may belong to a live sibling process still
+          waiting on a long tool.
+
+        The 7-day retention prune of ``completed`` rows is unchanged (idempotent
+        housekeeping; it never touches an active turn).
+        """
         if not self.db_path:
             return 0
+        scope = (
+            self.reconcile_profiles
+            if profiles is None
+            else _normalize_profiles(profiles)
+        )
+        window = (
+            self.reconcile_stale_after_s
+            if stale_after_s is None
+            else max(0.0, float(stale_after_s))
+        )
         try:
             conn = self._connect()
             try:
-                cursor = conn.execute(
-                    "UPDATE turn_journal SET status = 'interrupted', "
-                    "interrupt_reason = ?, "
-                    "updated_at = datetime('now','localtime'), "
-                    "ended_at = COALESCE(ended_at, datetime('now','localtime')) "
-                    "WHERE status = 'in_flight'",
-                    (reason,),
-                )
+                updated = 0
+                if scope:
+                    ordered = sorted(scope)
+                    placeholders = ",".join("?" for _ in ordered)
+                    cursor = conn.execute(
+                        "UPDATE turn_journal SET status = 'interrupted', "
+                        "interrupt_reason = ?, "
+                        "updated_at = datetime('now','localtime'), "
+                        "ended_at = COALESCE(ended_at, datetime('now','localtime')) "
+                        "WHERE status = 'in_flight' "
+                        f"AND profile_id IN ({placeholders}) "
+                        "AND updated_at < datetime('now','localtime', ?)",
+                        (reason, *ordered, f"-{int(window)} seconds"),
+                    )
+                    updated = int(cursor.rowcount or 0)
+                else:
+                    logger.warning(
+                        "TurnJournal: reconcile skipped — no profile scope "
+                        "(fail-closed; global sweep removed, GitHub #301)"
+                    )
                 conn.execute(
                     "DELETE FROM turn_journal WHERE status = 'completed' "
                     "AND ended_at IS NOT NULL AND ended_at < "
@@ -409,7 +497,7 @@ class TurnJournal:
                     (f"-{COMPLETED_RETENTION_DAYS} days",),
                 )
                 conn.commit()
-                return int(cursor.rowcount or 0)
+                return updated
             finally:
                 conn.close()
         except sqlite3.Error as exc:

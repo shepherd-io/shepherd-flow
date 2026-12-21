@@ -25,7 +25,7 @@ import copy
 import json
 import sqlite3
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -38,10 +38,11 @@ from shepherd.gateway.adapter_base import (
     PlatformUser,
     SendResult,
 )
-from shepherd.gateway.core import GatewayCore, SessionManager
+from shepherd.gateway.core import GatewayCore, SessionManager, create_gateway
 from shepherd.gateway.delivery import DeliveryEngine
 from shepherd.gateway.router import AgentRouter
 from shepherd.gateway.turn_journal import (
+    RECONCILE_STALE_WINDOW_S,
     TURN_JOURNAL_DDL,
     TurnJournal,
     format_interrupted_notice,
@@ -73,6 +74,20 @@ def _messages(db: Path) -> list[dict]:
     conn.row_factory = sqlite3.Row
     try:
         return [dict(r) for r in conn.execute("SELECT * FROM messages ORDER BY id")]
+    finally:
+        conn.close()
+
+
+def _backdate(db: Path, turn_id: str, *, minutes: int) -> None:
+    """把 ``updated_at`` 回拨（模拟长时间无进度的残留行 / 已完成的陈旧行）。"""
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute(
+            "UPDATE turn_journal SET updated_at = datetime('now','localtime', ?) "
+            "WHERE turn_id = ?",
+            (f"-{minutes} minutes", turn_id),
+        )
+        conn.commit()
     finally:
         conn.close()
 
@@ -193,7 +208,7 @@ class TestTurnJournalLifecycle:
     def test_flush_interrupted_persists_user_tools_partial_and_status(self, tmp_path):
         db = tmp_path / "runtime.db"
         SessionManager(db_path=str(db)).ensure_schema()
-        journal = TurnJournal(str(db), reconcile=True)
+        journal = TurnJournal(str(db), reconcile=True, reconcile_profiles=("probe",))
 
         turn_id = journal.begin_turn(
             session_id="sess-1",
@@ -265,14 +280,76 @@ class TestTurnJournalLifecycle:
             session_id="sess-1", profile_id="probe", user_content="done turn"
         )
         first.complete_turn(done_id, assistant_content="ok")
-        # 模拟进程被硬杀：crashed_id 残留 in_flight，新进程启动对账
-        second = TurnJournal(str(db), reconcile=True)
+        # 模拟进程被硬杀：crashed_id 残留 in_flight（updated_at 停在保守窗口之前），
+        # 新进程启动对账（单 profile 口径）。
+        _backdate(db, crashed_id, minutes=30)
+        second = TurnJournal(str(db), reconcile=True, reconcile_profiles=("probe",))
         rows = {r["turn_id"]: r for r in _rows(db)}
         assert rows[crashed_id]["status"] == "interrupted"
         assert rows[crashed_id]["interrupt_reason"] == "process_restart"
         assert rows[crashed_id]["ended_at"]
         assert rows[done_id]["status"] == "completed"
         assert second.reconcile_interrupted() == 0, "无残留 in_flight 时不动行"
+
+    def test_reconcile_only_touches_rows_of_scoped_profile(self, tmp_path):
+        """两个 profile 同库 ⇒ 只对账本进程负责的 profile（GitHub #301）。"""
+        db = tmp_path / "runtime.db"
+        SessionManager(db_path=str(db)).ensure_schema()
+        writer = TurnJournal(str(db))
+        mine = writer.begin_turn(
+            session_id="sess-alpha", profile_id="alpha", user_content="alpha turn"
+        )
+        other = writer.begin_turn(
+            session_id="sess-beta", profile_id="beta", user_content="beta turn"
+        )
+        _backdate(db, mine, minutes=30)
+        _backdate(db, other, minutes=30)
+
+        restarted = TurnJournal(str(db), reconcile=True, reconcile_profiles=("alpha",))
+        rows = {r["turn_id"]: r for r in _rows(db)}
+        assert rows[mine]["status"] == "interrupted"
+        assert rows[mine]["interrupt_reason"] == "process_restart"
+        assert rows[other]["status"] == "in_flight", "其他 profile 的在途行不得被对账"
+        assert rows[other]["interrupt_reason"] == ""
+        assert rows[other]["ended_at"] is None
+        assert restarted.reconcile_interrupted() == 0
+
+    def test_reconcile_skips_rows_updated_within_stale_window(self, tmp_path):
+        """活跃更新的行（窗口内）不得被误标；只有陈旧行才当残留。"""
+        db = tmp_path / "runtime.db"
+        SessionManager(db_path=str(db)).ensure_schema()
+        writer = TurnJournal(str(db))
+        live = writer.begin_turn(
+            session_id="sess-live", profile_id="probe", user_content="long tool running"
+        )
+        stale = writer.begin_turn(
+            session_id="sess-stale", profile_id="probe", user_content="crashed"
+        )
+        _backdate(db, stale, minutes=30)
+
+        restarted = TurnJournal(str(db), reconcile=True, reconcile_profiles=("probe",))
+        rows = {r["turn_id"]: r for r in _rows(db)}
+        assert rows[live]["status"] == "in_flight", "窗口内更新过的行可能仍在跑"
+        assert rows[live]["interrupt_reason"] == ""
+        assert rows[stale]["status"] == "interrupted"
+        assert rows[stale]["interrupt_reason"] == "process_restart"
+        assert restarted.reconcile_interrupted() == 0
+        assert RECONCILE_STALE_WINDOW_S >= 600, "陈旧窗口取保守值（≥10 分钟）"
+
+    def test_reconcile_without_scope_is_noop(self, tmp_path):
+        """没有 profile 作用域 ⇒ fail-closed：不做进程全局扫描。"""
+        db = tmp_path / "runtime.db"
+        SessionManager(db_path=str(db)).ensure_schema()
+        writer = TurnJournal(str(db))
+        leftover = writer.begin_turn(
+            session_id="sess-1", profile_id="alpha", user_content="leftover"
+        )
+        _backdate(db, leftover, minutes=30)
+
+        TurnJournal(str(db), reconcile=True)
+        assert _rows(db)[0]["status"] == "in_flight", "无 scope 时不得扫全局表"
+        assert TurnJournal(str(db)).reconcile_interrupted() == 0
+        assert _rows(db)[0]["status"] == "in_flight"
 
     def test_interrupted_lookup_surfaces_once(self, tmp_path):
         db = tmp_path / "runtime.db"
@@ -323,6 +400,89 @@ class TestTurnJournalLifecycle:
         assert journal.reconcile_interrupted() == 0
 
 
+class TestReconcileScopeWiring:
+    """create_gateway 把本进程负责的 profile 集合交给 TurnJournal（GitHub #301）。"""
+
+    def test_standalone_gateway_reconciles_only_bound_profile(self, tmp_path):
+        db = tmp_path / "runtime.db"
+        SessionManager(db_path=str(db)).ensure_schema()
+        writer = TurnJournal(str(db))
+        own = writer.begin_turn(
+            session_id="sess-alpha", profile_id="alpha", user_content="alpha turn"
+        )
+        other = writer.begin_turn(
+            session_id="sess-beta", profile_id="beta", user_content="beta turn"
+        )
+        _backdate(db, own, minutes=30)
+        _backdate(db, other, minutes=30)
+
+        gw = create_gateway(
+            MagicMock(spec=PlatformAdapter),
+            mode="standalone",
+            bound_profile="alpha",
+            db_path=str(tmp_path / "memory.db"),
+            runtime_db_path=str(db),
+        )
+
+        journal = gw.turn_journal
+        assert journal is not None
+        assert journal.reconcile_profiles == frozenset({"alpha"})
+        rows = {r["turn_id"]: r for r in _rows(db)}
+        assert rows[own]["status"] == "interrupted"
+        assert rows[other]["status"] == "in_flight", "别的 gateway 的在途回合不得被误标"
+
+    def test_shared_gateway_reconciles_only_managed_profiles(self, tmp_path):
+        db = tmp_path / "runtime.db"
+        SessionManager(db_path=str(db)).ensure_schema()
+        writer = TurnJournal(str(db))
+        rows_in = {
+            name: writer.begin_turn(
+                session_id=f"sess-{name}", profile_id=name, user_content=f"{name} turn"
+            )
+            for name in ("alpha", "beta", "gamma")
+        }
+        for turn_id in rows_in.values():
+            _backdate(db, turn_id, minutes=30)
+
+        gw = create_gateway(
+            MagicMock(spec=PlatformAdapter),
+            mode="shared",
+            db_path=str(tmp_path / "memory.db"),
+            runtime_db_path=str(db),
+            profile_names=["alpha", "beta"],
+            default_profile="alpha",
+        )
+
+        journal = gw.turn_journal
+        assert journal is not None
+        assert journal.reconcile_profiles == frozenset({"alpha", "beta"})
+        rows = {r["turn_id"]: r for r in _rows(db)}
+        assert rows[rows_in["alpha"]]["status"] == "interrupted"
+        assert rows[rows_in["beta"]]["status"] == "interrupted"
+        assert rows[rows_in["gamma"]]["status"] == "in_flight", "未托管的 profile 不得被扫"
+
+    def test_gateway_without_any_profile_scope_does_not_sweep(self, tmp_path):
+        db = tmp_path / "runtime.db"
+        SessionManager(db_path=str(db)).ensure_schema()
+        writer = TurnJournal(str(db))
+        leftover = writer.begin_turn(
+            session_id="sess-1", profile_id="alpha", user_content="leftover"
+        )
+        _backdate(db, leftover, minutes=30)
+
+        gw = create_gateway(
+            MagicMock(spec=PlatformAdapter),
+            mode="shared",
+            db_path=str(tmp_path / "memory.db"),
+            runtime_db_path=str(db),
+        )
+
+        journal = gw.turn_journal
+        assert journal is not None
+        assert journal.reconcile_profiles == frozenset()
+        assert _rows(db)[0]["status"] == "in_flight", "无托管 profile ⇒ fail-closed"
+
+
 class TestInterruptedNotice:
     def test_notice_contains_user_tools_partial_and_side_effect_warning(self):
         notice = format_interrupted_notice({
@@ -360,7 +520,7 @@ def _make_core(tmp_path: Path, *, agent_fn=None, content: str = "hello"):
     db = tmp_path / "runtime.db"
     sm = SessionManager(db_path=str(db))
     sm.ensure_schema()
-    journal = TurnJournal(str(db), reconcile=True)
+    journal = TurnJournal(str(db), reconcile=True, reconcile_profiles=("probe",))
     adapter = _RecordingAdapter(content=content)
     core = GatewayCore(
         adapter=adapter,
@@ -444,7 +604,7 @@ async def test_pipeline_exception_marks_turn_interrupted(tmp_path):
     db = tmp_path / "runtime.db"
     sm = SessionManager(db_path=str(db))
     sm.ensure_schema()
-    journal = TurnJournal(str(db), reconcile=True)
+    journal = TurnJournal(str(db), reconcile=True, reconcile_profiles=("probe",))
     core = GatewayCore(
         adapter=_RecordingAdapter(),
         router=_router(tmp_path),
