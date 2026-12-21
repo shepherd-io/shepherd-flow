@@ -223,6 +223,8 @@ POST /api/v1/messages/to          Authorization: Bearer <发送方 agent_key>
 
 **首启注册申报存量身份**：`identity.ensure_registered()` 的请求体带 `legacy_id = shepherd:<profile>`。牧笛侧若已回填出该账号（handle `shepherd-<profile>`、无凭据），服务端就**接管**它（复用 uid、轮换凭据、不新建）；响应 `adopted: true` 时客户端照常原子写 `agent.json`（0600），日志标注「接管既有身份」。这样「回填 → 首启注册」是幂等的，不会出现一个智能体两套身份。
 
+**standalone / 无 Flute 部署（#175）**：没有 `deployment.flute.endpoint` 时 `ensure_registered()` 仍跳过注册（不碰网络），但会在启动时对该 profile 打印**一次** WARN —— 点明「该 profile 没有身份，`story(action="update"|"assign")` 将 fail closed；这是 standalone 的预期行为」（每 profile / 每进程只打一次，不刷屏）。`story` 的 `update` / `assign` 依赖**可解析身份**：拿不到 caller profile ⇒ `caller_unknown` + `reason="caller_profile_missing"`；profile 已知但解析不到 uid ⇒ `caller_unknown` + `reason="identity_unresolved"` + `profile` / `detail`（`resolve_identity` 的 status/detail，**不带**凭据材料）+ `next_action`（配端点 + `$SHEPHERD_HOME/agent-invite` 走首启注册，或 `shepherd ownership import-agents` 导入已有 `agent.json`）。**0.4.1 不新增 local mint CLI，也不放宽 fail-closed**。
+
 ### 7.2 出站必须带凭据
 
 `/messages/to` 目前在没有 `Authorization` 时信任请求体里的 `sender`，还会自动登记未知 sender。这条兼容路径在多租户网络里等于**身份可伪造**：

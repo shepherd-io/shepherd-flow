@@ -294,6 +294,9 @@ def configured_agent_id(profile_id: str | None = None) -> str:
 #: 已经提示过「配置了 agent_id 但没有 agent.json」的 profile + 配置值（只提示一次）。
 _configured_identity_warned: set[str] = set()
 
+#: 已经 WARN 过「未配牧笛端点 ⇒ 无身份」的 profile（每 profile / 每进程只提示一次，别刷屏）。
+_no_endpoint_warned: set[str] = set()
+
 
 def _warn_configured_without_identity(pid: str, configured: str) -> None:
     """配置了 ``deployment.flute.agent_id`` 却没有 ``agent.json`` ⇒ WARN 一次并点名两值。"""
@@ -820,8 +823,18 @@ def ensure_registered(
 
     base = _api_base(endpoint or flute_endpoint(pid))
     if not base:
-        # 没启牧笛 / 没配端点：静默跳过（不是缺件，是本机不用牧笛）。
+        # 没启牧笛 / 没配端点：跳过首次注册（不是缺件，是本机不用牧笛）。
+        # 但不再「静默」：该 profile 没有身份 ⇒ story update/assign 会 fail closed；
+        # 每 profile / 每进程只 WARN 一次（启动路径可能反复调用，别刷屏）。
         logger.debug("identity: profile=%s 未配置牧笛端点，跳过首次注册", pid)
+        if pid not in _no_endpoint_warned:
+            _no_endpoint_warned.add(pid)
+            logger.warning(
+                "[identity][WARN] ⚠️ profile=%s 未配置牧笛端点（deployment.flute.endpoint / "
+                "SHEPHERD_FLUTE_ENDPOINT）⇒ 该 profile 无身份，story update/assign 将 "
+                "fail closed（caller_unknown）；这是 standalone / 无 Flute 部署的预期行为",
+                pid,
+            )
         return None
 
     token = read_invite()
