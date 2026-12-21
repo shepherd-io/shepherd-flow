@@ -26,6 +26,15 @@
 形状稳定：所有返回都是 JSON 字典，``status`` ∈ ``ok`` / ``partial`` / ``error``；
 错误一律带 ``error``（机器码）+ ``message``（可读原因），调用方无需分支猜结构。
 
+灰度门禁（``knowledge.enabled`` · ``docs/design/kb-rollout-canary.md`` 三）:
+    本工具是知识库的**生产读入口**，因此它**自己**受灰度开关约束 —— 入口第一件事是读
+    ``shepherd.rollout.knowledge_enabled()``（沿用 ``load_feature_flag``，live 生效；
+    ``agent`` 取当前 profile，与 ``gateway/core.py`` 读 ``project_domain`` 同一口径）。
+    关 ⇒ 直接返回结构化「未启用」回执（``enabled=false`` / ``reason`` / ``error`` 都是
+    ``knowledge_disabled`` + 可读 ``hint``），**不读任何文件、不探测目录** —— 与
+    ``rollout.search_knowledge`` / ``rollout.scaffold_knowledge`` 的「关 = 回到接线前」
+    同一语义；开 ⇒ 行为与接线前逐字一致。
+
 边界（**不做** · Out of scope）:
 
   * 不建库（``scaffold.scaffold_project_kb`` 仍需人显式确认）；
@@ -60,6 +69,9 @@ ERROR_QUERY_REQUIRED = "query_required"
 ERROR_UNKNOWN_ACTION = "unknown_action"
 ERROR_KB_UNAVAILABLE = "knowledge_unavailable"   # 未建库 / 目录不存在 / 检索失败
 ERROR_KB_UNREADABLE = "kb_unreadable"            # 库在，但入口与事实表都读不出来
+#: 灰度门禁未开 · The rollout flag ``knowledge.enabled`` is off（与
+#: ``rollout.search_knowledge`` / ``rollout.scaffold_knowledge`` 的 ``reason`` 同一个值）.
+ERROR_KB_DISABLED = "knowledge_disabled"
 
 
 def _json(payload: dict[str, Any]) -> str:
@@ -70,6 +82,41 @@ def _json(payload: dict[str, Any]) -> str:
 def _error(code: str, message: str, **extra: Any) -> str:
     """错误回执 —— ``status=error`` + 机器码 + 可读原因（形状与成功体同族）."""
     return _json({"status": STATUS_ERROR, "error": code, "message": message, **extra})
+
+
+def _knowledge_enabled() -> bool:
+    """灰度门禁：读 ``rollout.knowledge_enabled()``（live；沿用 ``load_feature_flag``）.
+
+    ``agent`` 口径＝**当前 profile**（``security.roles.current_profile_id()`` —— 与
+    ``gateway/core.py`` 读 ``project_domain`` 时传的 profile 同一口径 ⇒ 灰度维度
+    「哪只羊」对得上）。读失败由 ``rollout.flag`` 按「关」处理（fail-closed）。
+    """
+    from .. import rollout
+    from ..security.roles import current_profile_id
+
+    return rollout.knowledge_enabled(agent=current_profile_id())
+
+
+def _disabled(action: str, locales: LocaleManager) -> str:
+    """关时的结构化回执 —— 零副作用：**不读文件、不探测目录**（连路径都不解析）.
+
+    字段口径与 ``rollout.search_knowledge`` / ``rollout.scaffold_knowledge`` 对齐
+    （``enabled=False`` + ``reason="knowledge_disabled"``），另给 ``error``（与
+    ``_error`` 同族）与 ``hint``（怎么开启）。键名 / 布尔字面量走占位符注入
+    （单一真源 ``rollout.KNOWLEDGE_ENABLED``）。
+    """
+    from ..rollout import KNOWLEDGE_ENABLED
+
+    return _error(
+        ERROR_KB_DISABLED,
+        locales.t("knowledge.tool_disabled", flag=KNOWLEDGE_ENABLED, off="false"),
+        enabled=False,
+        reason=ERROR_KB_DISABLED,
+        hint=locales.t(
+            "knowledge.tool_disabled_hint", flag=KNOWLEDGE_ENABLED, on="true"
+        ),
+        action=action,
+    )
 
 
 async def _handler(
@@ -95,6 +142,11 @@ async def _handler(
     """
     locales = LocaleManager()
     name = (action or "").strip().lower()
+    # ⚠️ 门禁在**入口第一件事**：关 ⇒ 连路径都不解析（不读文件 / 不探测目录），
+    #    与 rollout 的受门禁入口同一「关 = 回到接线前」语义。
+    if not _knowledge_enabled():
+        return _disabled(name, locales)
+
     if name not in KNOWLEDGE_ACTIONS:
         return _error(
             ERROR_UNKNOWN_ACTION,
@@ -233,6 +285,8 @@ knowledge: dict[str, Any] = {
         "（workspace 工具的 knowledge 落点写候选知识，见 inbox）。\n"
         "❗ 不猜项目：没有 project id、或该项目没建知识库 ⇒ 直接报错，绝不拿当前目录"
         "或团队知识库顶替项目知识库。\n"
+        "⚙️ 灰度门禁：knowledge.enabled 关着时本工具不读任何文件，直接返回 "
+        "error=knowledge_disabled（开开关后再调）。\n"
         "Read-only: never writes the KB, never creates directories, never touches the "
         "project_kb binding. It never guesses a project: no project id, or no KB bound "
         "to that project, is an error — the CWD and the team knowledge base are NOT "

@@ -732,14 +732,16 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "bool", reload="live", writable_by="agent",
         note=(
             "rollout.py::knowledge_enabled 每次经 load_feature_flag 读；"
-            "关 ⇒ scaffold/search 受门禁入口零副作用（不建目录、不检索）"
+            "关 ⇒ scaffold/search 受门禁入口零副作用（不建目录、不检索），"
+            "knowledge 工具入口返回 knowledge_disabled（不读文件）"
         ),
     ),
     "curator.enabled": _S(
         "bool", reload="live", writable_by="agent",
         note=(
             "rollout.py::curator_enabled 每次经 load_feature_flag 读；"
-            "关 ⇒ 整理一轮都不跑（收件箱只进不出）；与 curator.agent 独立"
+            "关 ⇒ 整理一轮都不跑（收件箱只进不出）；只门禁 CLI 按需 curate（无自动调度）；"
+            "与 curator.agent 独立"
         ),
     ),
 
@@ -748,7 +750,8 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         ("str", "null"), reload="live", writable_by="agent",
         note=(
             "knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者"
-            "（知识只进不出，不兜底到主智能体）；项目角色 curator 优先于本键"
+            "（知识只进不出，不兜底到主智能体；此时单开 curator.enabled 是 no-op）；"
+            "项目角色 curator 优先于本键"
         ),
     ),
 

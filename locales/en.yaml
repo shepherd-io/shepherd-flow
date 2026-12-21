@@ -690,6 +690,12 @@ knowledge:
   tool_query_required: "The search action needs a search term; it cannot be empty."
   tool_unknown_action: "Unknown action: {action}. Use view (load PROJECT.md and the fact table) or search (full-text search)."
   tool_kb_unreadable: "The knowledge base exists, but neither PROJECT.md nor facts.yaml could be read: {details}"
+  # Rollout gate (knowledge.enabled off — docs/design/kb-rollout-canary.md §三):
+  # the tool refuses at the entry, before reading a single file or probing a directory.
+  # The flag name / boolean literals are injected via placeholders
+  # (single source of truth: rollout.KNOWLEDGE_ENABLED).
+  tool_disabled: "The project knowledge base is turned off ({flag} = {off}), so the knowledge tool read and searched nothing. Turn the flag on and call again."
+  tool_disabled_hint: "To enable it, set {flag}: {on} in the instance config (shared.yaml) or in this agent's profile.yaml — the flag is live, no restart needed."
 
 
 # ── Workspace landing zones & scratch lifecycle · workspace/lifecycle.py ────

@@ -88,6 +88,17 @@ fact: {"section": "ports", "entry": {"port": 8080, "owner": "gateway"}}
   留 `lock_reclaimed: true`（静默接管等于掩盖上一次异常退出）；
 - 放锁只删**自己令牌**的那把 —— 锁被别人接管后不能把别人的锁删掉。
 
+### 生产调用方现状（0.4.1 · 诚实口径）
+
+- `curator.enabled`（`rollout.py::curator_enabled`，`reload=live`）**只门禁**按需入口
+  `python -m shepherd.rollout curate`（→ `rollout.curate_knowledge`）。运维可以用系统
+  cron 调它，但那是运维的安排，**不是框架行为**；
+- 框架里**没有自动生产调用方**：网关消息、后台循环、cron 都没有调用
+  `curate_knowledge` / `curator.run`（0.4.1 不加调度器；`due_triggers` 是库里的纯函数，
+  由调用方给「上次跑完的时间」）；
+- `curator.agent` 默认 `null`（见 §五）⇒ **单独把 `curator.enabled` 打开是 no-op**：
+  跑一轮也只会拿到 `skipped_reason="no_curator"`（零写入）。必须同时给出整理者。
+
 ## 五、没有整理者：只进不出
 
 解析顺序（`resolve_curator_agent`）：
@@ -104,6 +115,10 @@ fact: {"section": "ports", "entry": {"port": 8080, "owner": "gateway"}}
 🔴 **绝不兜底到主智能体**：`curator` 是独立角色，拿回答者或框架编排智能体顶上，等于让
 没有被指派的人改写正式知识区。当前服务器环境可以在实例层显式写
 `curator: {agent: <整理者 profile 名>}`（那是**人的决定**，不是框架默认）。
+
+⚠️ 与 `curator.enabled` 的关系：两个键**独立**。生产上要真看到整理发生，需要
+`curator.enabled=true` **且**有整理者（`curator.agent` 或项目 `curator` 角色），
+再由按需 CLI（`python -m shepherd.rollout curate`）跑一轮 —— 单开 `enabled` 是 no-op。
 
 ## 六、失败回滚与入口上限
 
@@ -135,7 +150,8 @@ fact: {"section": "ports", "entry": {"port": 8080, "owner": "gateway"}}
 - **不做**语义去重 / 向量检索（仍只有字面指纹与全文检索）；
 - **不改写**提案正文（引用失真比格式差更糟）；
 - **不推** git remote、**不建**目录（建库是 `scaffold` 的事）；
-- **不做**网关定时接线（C10：四个 flag + 指标 + 单群灰度 runbook，见
+- **不做**自动调度：生产调用方目前**只有**按需 CLI `python -m shepherd.rollout curate`；
+  框架不接网关定时 / 后台循环 / cron 触发（C10：四个 flag + 指标 + 单群灰度 runbook，见
   [kb-rollout-canary.md](kb-rollout-canary.md)）。
 
 ## 九、验证
