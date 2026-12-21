@@ -118,6 +118,11 @@ Project（项目）
   - `GET /v1/issues/PAY-12`（全局，靠 key）
   - `GET /v1/issues/story-xxxxxxxx`（内部 id）
   - `GET /v1/projects/PAY/issues/12`（项目内短路径，和无前缀的 `#{number}` 同构）
+- 工具入口同样等价：`story` / `story_flow` / `story_archive` / `story_delete` /
+  `story_approval` 的 `story_id` 接受内部 id 或 `issue_key`。解析**只有一处**
+  （`flow.db.resolve_issue_ref`）：**内部 id 优先** → 找不到才按 `issue_key`
+  （大小写不敏感）→ 同一个 key 命中多行（老库缺唯一索引）⇒ fail closed，不猜；
+  not-found 文案会说明按哪种引用没找到。
 
 ## 物理表名
 

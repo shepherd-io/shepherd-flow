@@ -80,11 +80,14 @@ async def handler(story_id: str, reason: str = "") -> str:
     # ── 1. 验证 Story 存在 · Validate Story exists ──
     try:
         story = get_issue(story_id)
-    except KeyError:
+    except KeyError as exc:
+        detail = str(exc.args[0]) if exc.args else story_id
         return json.dumps(
-            {"error": _locales.t("story.not_found", story_id=story_id)},
+            {"error": _locales.t("story.not_found", story_id=detail)},
             ensure_ascii=False,
         )
+    # 统一解析：story_id 可以是内部 id 或 KEY-123 ⇒ 之后一律用规范内部 id。
+    story_id = str(getattr(story, "id", "") or story_id)
 
     # ── 2. 引擎/适配器未注入 → 直接报错（不静默等待超时） ──
     if _engine is None:
@@ -198,7 +201,9 @@ STORY_DELETE_TOOL_DEF: dict[str, Any] = {
         "properties": {
             "story_id": {
                 "type": "string",
-                "description": "Story ID（要删除的需求单 ID）",
+                "description": (
+                    "Story ID 或 ``KEY-123``（要删除的需求单 ID；内部 id 优先）"
+                ),
             },
             "reason": {
                 "type": "string",

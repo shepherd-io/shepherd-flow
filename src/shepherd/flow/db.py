@@ -3981,27 +3981,75 @@ def list_issues(
     return stories, total
 
 
+#: 引用解析结果 · How an issue reference resolved (see :func:`resolve_issue_ref`).
+ISSUE_REF_ID = "id"
+ISSUE_REF_KEY = "issue_key"
+ISSUE_REF_AMBIGUOUS = "ambiguous"
+ISSUE_REF_NOT_FOUND = "not_found"
+
+
+def resolve_issue_ref(
+    conn: sqlite3.Connection, ident: str, *, alive_only: bool = False
+) -> tuple[sqlite3.Row | None, str]:
+    """把 Issue 引用（内部 id 或 ``KEY-123``）解析成**唯一一行** · Resolve one issue reference.
+
+    这是所有接受 ``story_id`` / ``issue_id`` 入口的**唯一解析点**（``get_issue`` /
+    ``get_issue_opt`` / ``flow.commands._read_story`` / ``_resolve_issue_ref`` 都调它）：
+
+    1. **内部 id 优先**：``id = <原文>`` 命中即返回 —— 同串的 issue_key 不会改变指向；
+    2. 内部 id 没命中才按 ``issue_key`` 解析（按大写比对，编号始终大写存储）；
+    3. 同一个 ``issue_key`` 命中多行（老库缺唯一索引 / 手工数据）⇒ **fail closed**：
+       返回 ``(None, "ambiguous")``，绝不 ``LIMIT 1`` 随便挑一条；
+    4. ``alive_only=True`` 时忽略已软删的行（读面口径：软删 ≡ 不存在）。
+    """
+    raw = str(ident or "").strip()
+    if not raw:
+        return None, ISSUE_REF_NOT_FOUND
+    suffix = _alive_filter(conn) if alive_only else ""
+    row = conn.execute(
+        f"SELECT * FROM issues WHERE id = ?{suffix}", (raw,)
+    ).fetchone()
+    if row is not None:
+        return row, ISSUE_REF_ID
+    rows = conn.execute(
+        f"SELECT * FROM issues WHERE issue_key = ?{suffix} LIMIT 2", (raw.upper(),)
+    ).fetchall()
+    if len(rows) == 1:
+        return rows[0], ISSUE_REF_KEY
+    if len(rows) > 1:
+        return None, ISSUE_REF_AMBIGUOUS
+    return None, ISSUE_REF_NOT_FOUND
+
+
+def issue_ref_missing_detail(ident: str, outcome: str) -> str:
+    """not-found 文案的共用后缀 —— 说清按哪种引用没找到（歧义 / 两种都没命中）。"""
+    raw = str(ident or "").strip()
+    if outcome == ISSUE_REF_AMBIGUOUS:
+        return f"{raw} (ambiguous issue_key: more than one issue shares this key)"
+    return f"{raw} (no issue matches this internal id or issue_key)"
+
+
 def get_issue(story_id: str) -> Issue:
     conn = _connect()
-    row = conn.execute(
-        f"SELECT * FROM issues WHERE id = ?{_alive_filter(conn)}", (story_id,)
-    ).fetchone()
-    conn.close()
+    try:
+        row, outcome = resolve_issue_ref(conn, story_id, alive_only=True)
+    finally:
+        conn.close()
     if not row:
-        raise KeyError(f"Story not found: {story_id}")
+        raise KeyError(f"Story not found: {issue_ref_missing_detail(story_id, outcome)}")
     return _row_to_issue(row)
 
 
 def get_issue_opt(story_id: str) -> Issue | None:
-    """Get Story by ID; returns None instead of raising when not found.
+    """Get Story by ID (or ``issue_key``); returns None instead of raising when not found.
 
     已软删的 Story 与「不存在」同义（``deleted_at_ms IS NOT NULL`` ⇒ ``None``）。
     """
     conn = _connect()
-    row = conn.execute(
-        f"SELECT * FROM issues WHERE id = ?{_alive_filter(conn)}", (story_id,)
-    ).fetchone()
-    conn.close()
+    try:
+        row, _outcome = resolve_issue_ref(conn, story_id, alive_only=True)
+    finally:
+        conn.close()
     if not row:
         return None
     return _row_to_issue(row)
