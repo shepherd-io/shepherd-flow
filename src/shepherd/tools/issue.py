@@ -554,12 +554,27 @@ async def list_handler(
     )
 
     items = []
+    # #318：项目 key 投影 —— 一次查询建映射（不是每条 N+1）；查不到 ⇒ 空串（如实，不伪造）
+    project_ids = {
+        (getattr(s, "project_id", "") or "").strip() for s in stories
+    } - {""}
+    project_keys: dict[str, str] = {}
+    if project_ids:
+        try:
+            project_keys = {
+                p.id: (getattr(p, "project_key", "") or "")
+                for p in project_store.list_projects()
+                if p.id in project_ids
+            }
+        except Exception:  # noqa: BLE001 - 列表展示不因项目表读取失败而不可用
+            project_keys = {}
     for s in stories:
         title = s.title
         truncated = False
         if not verbose and len(title) > 40:
             title = title[:40]
             truncated = True
+        pid = getattr(s, "project_id", "") or ""
         items.append({
             "id": s.id,
             "title": title,
@@ -570,6 +585,10 @@ async def list_handler(
             "assignee": s.assignee or "",
             # 0.4.0 · 卡 8 / #267：业务线分类（空串 = 未分类）
             "business_line_key": getattr(s, "business_line_key", "") or "",
+            # #318：项目身份与人类可读编号（空串 = 未绑定 / 未发号）
+            "project_id": pid,
+            "project_key": project_keys.get(pid, "") if pid else "",
+            "issue_key": getattr(s, "issue_key", "") or "",
         })
 
     result = {
@@ -654,6 +673,8 @@ async def view_handler(story_id: str) -> str:
         "user_id": story.user_id or "",
         "created_at": story.created_at,
         "updated_at": story.updated_at,
+        # #318：人类可读编号（空串 = 未绑项目 / 未发号；Issue 行已有字段，仅投影）
+        "issue_key": getattr(story, "issue_key", "") or "",
         # 本次范围（已绑定：project/paths/primary；未绑定：明确的一句话）
         "project_scope": _view_project_scope(story.id),
         "phases": phase_list,

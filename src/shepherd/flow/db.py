@@ -49,9 +49,11 @@ class Issue:
     # ``story`` = 需求/变更；``bug`` = 已有需求的缺陷。
     # **同一套流程**：type 只影响「这是什么」，不影响 claim/deliver/accept。
     type: str = "story"
-    # 项目级编号：``<项目 KEY>-<序号>``，如 ``PAY-12``；空 = 尚未绑定项目
+    #: 项目级编号：``<项目 KEY>-<序号>``，如 ``PAY-12``；空 = 尚未绑定项目
     issue_key: str = ""
     issue_number: int = 0
+    #: 归属项目 id（唯一真相 = ``issues.project_id``；空 = 未绑定项目）
+    project_id: str = ""
     # 父工作项（可选）：bug 所属的需求 / 子任务所属的父 Issue；空 = 顶层
     parent_issue_id: str = ""
     # ── 生命周期基座（037）· lifecycle baseline ──
@@ -3937,6 +3939,8 @@ def list_issues(
     conn = _connect()
     columns = {row[1] for row in conn.execute("PRAGMA table_info(issues)")}
     has_branch = "business_line_key" in columns
+    has_project = "project_id" in columns
+    has_issue_key = "issue_key" in columns
     clauses: list[str] = []
     params_list: list[object] = []
     if status:
@@ -3957,9 +3961,15 @@ def list_issues(
         f"SELECT COUNT(*) FROM issues {where}", params
     ).fetchone()[0]
 
+    select_cols = "id, title, status, created_at, updated_at, assignee"
+    if has_branch:
+        select_cols += ", business_line_key"
+    if has_project:
+        select_cols += ", project_id"
+    if has_issue_key:
+        select_cols += ", issue_key"
     rows = conn.execute(
-        f"SELECT id, title, status, created_at, updated_at, assignee"
-        f"{', business_line_key' if has_branch else ''} "
+        f"SELECT {select_cols} "
         f"FROM issues {where} ORDER BY {order_by} {order_dir.upper()} LIMIT ?",
         params + (limit,),
     ).fetchall()
@@ -3976,6 +3986,8 @@ def list_issues(
                 created_at=r["created_at"],
                 updated_at=r["updated_at"],
                 business_line_key=r["business_line_key"] if has_branch else "",
+                project_id=r["project_id"] if has_project else "",
+                issue_key=r["issue_key"] if has_issue_key else "",
             )
         )
     return stories, total
@@ -4423,6 +4435,7 @@ def _row_to_issue(row: sqlite3.Row) -> Issue:
         type=_col("type", "story") or "story",
         issue_key=_col("issue_key"),
         issue_number=int(_col("issue_number", 0) or 0),
+        project_id=_col("project_id"),
         parent_issue_id=_col("parent_issue_id"),
         lifecycle_version_id=_col("lifecycle_version_id"),
         completion_policy=_col("completion_policy"),
