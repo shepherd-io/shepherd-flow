@@ -892,6 +892,7 @@ from shepherd.tools.issue import (
 from shepherd.tools.issue_delete import set_approval_deps, set_delete_context, set_locale
 from shepherd.tools.issue_flow import (
     set_advance_callbacks as story_flow_set_advance_callbacks,
+    set_resolve_callbacks as story_flow_set_resolve_callbacks,
     set_approval_context as story_flow_set_approval_context,
     set_approval_deps as story_flow_set_approval_deps,
     apply_acceptance_decision as story_flow_apply_acceptance_decision,
@@ -955,6 +956,11 @@ def _get_story_wrapper() -> str | None:
     return _get_session_story(c["chat_id"], c["user_id"])
 
 set_archive_callbacks(_bind_fn_wrapper, _unbind_fn_wrapper, _get_story_wrapper)
+
+# resolve 成功 ⇒ 自动释放当前会话焦点（#305 根因修复）。
+# 已交付（resolved）不再走 story_archive 释放焦点 —— 这一步必须由 resolve 自己完成，
+# 且只解绑「当前会话焦点 == 该 Story」的那条绑定（不碰别人的焦点）。
+story_flow_set_resolve_callbacks(_unbind_fn_wrapper, _get_story_wrapper)
 
 # ── P-Tools · 项目上下文：「当前 Story」注入 ──
 # 路径类工具（read_file / write_file / patch / search_files / terminal）要回答

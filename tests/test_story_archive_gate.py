@@ -5,11 +5,17 @@
 
 裁定（三条，本文件逐条锁）：
 
-1. **未完成**（``open`` / ``in_progress``）的 Story 被归档 ⇒ **必须进入授权**
+1. **未完成**（``open`` / ``assigned`` / ``in_progress``）的 Story 被归档 ⇒ **必须进入授权**
 2. **同一会话创建**（新鲜度窗口内）的 Story ⇒ 不得自动归档（**必须确认**）
 3. 人类显式 ``/archive`` ⇒ 天然显式 ⇒ **放行**，但未完成要**提示**
 
-判据实现：``shepherd.tools.story_archive.archive_gate``（工具层闸门，只作用于
+0.4.1 / #305（撤销 037 卡 2 把 ``resolved`` 并入 ``UNFINISHED_STATUSES`` 的口径）：
+状态分两类 —— **未完成**（``open`` / ``assigned`` / ``in_progress``）走上面的授权闸门；
+**已交接**（``resolved`` / ``reviewed`` / ``accepted``）已交付给下游（Review / QA / 验收）
+⇒ ``story_archive(action='archive')`` 不发卡、不归档，直接回报 ``status='handoff_pending'``
++ ``current_responsible``（当前负责方投影）。见本文件第 ⑤ 节。
+
+判据实现：``shepherd.tools.issue_archive.archive_gate``（工具层闸门，只作用于
 **智能体发起**的调用；人类命令走 ``run_feishu`` 的 ``/archive`` 分支直接落库）。
 无审批通道 ⇒ **即时拒绝**（不挂 TTL、不静默执行）—— 与 story_delete 同一条链路。
 """
@@ -363,3 +369,173 @@ def _extract_run_feishu_fn(name: str, extra_ns: dict):
     ns = {"print": print, **extra_ns}
     exec(compile(ast.Module(body=[fn], type_ignores=[]), f"<rf:{name}>", "exec"), ns)
     return ns[name]
+
+
+# ══ ⑤ 状态分两类：未完成 vs 已交接（0.4.1 / #305）════════════════════════
+
+
+def _set_gate_policy(
+    story_id: str,
+    *,
+    review: str = "inherit",
+    qa: str = "inherit",
+    reviewer_uid: str = "",
+    qa_uid: str = "",
+) -> None:
+    """给 Story 设 Issue 级门禁开关 / 判定人槽位（复用现成的 review_policy 覆盖逻辑）."""
+    conn = sqlite3.connect(flow_db.DB_PATH)
+    conn.execute(
+        "UPDATE issues SET review_policy = ?, qa_policy = ?, reviewer_uid = ?, qa_uid = ?"
+        " WHERE id = ?",
+        (review, qa, reviewer_uid, qa_uid, story_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _archived_at(story_id: str) -> str:
+    return flow_db.get_story(story_id).archived_at or ""
+
+
+class TestStatusClasses:
+    """状态集合与分类（纯函数口径）—— `resolved` 不再算「未完成」."""
+
+    def test_status_sets_split(self):
+        assert sa.UNFINISHED_STATUSES == ("open", "assigned", "in_progress")
+        assert sa.HANDOFF_PENDING_STATUSES == ("resolved", "reviewed", "accepted")
+        assert "resolved" not in sa.UNFINISHED_STATUSES
+        assert set(sa.UNFINISHED_STATUSES).isdisjoint(sa.HANDOFF_PENDING_STATUSES)
+
+    @pytest.mark.parametrize("status", ["resolved", "reviewed", "accepted"])
+    def test_handoff_statuses_classify_as_handoff(self, status: str):
+        assert sa.archive_status_class(status) == sa.ARCHIVE_CLASS_HANDOFF
+
+    @pytest.mark.parametrize("status", ["open", "assigned", "in_progress"])
+    def test_unfinished_statuses_classify_as_unfinished(self, status: str):
+        assert sa.archive_status_class(status) == sa.ARCHIVE_CLASS_UNFINISHED
+
+    @pytest.mark.parametrize("status", ["done", "closed", "archived"])
+    def test_settled_statuses_keep_existing_semantics(self, status: str):
+        assert sa.archive_status_class(status) == sa.ARCHIVE_CLASS_SETTLED
+
+    def test_assigned_still_hits_unfinished_gate(self):
+        story = SimpleNamespace(status="assigned", created_at=_ts(180))
+        assert sa.archive_gate(story) == [sa.GATE_UNFINISHED]
+
+    def test_handoff_statuses_never_hit_any_gate(self):
+        """已交接 ⇒ 任何新鲜度都不命中闸门（已交接优先于 fresh 窗口）."""
+        for status in sa.HANDOFF_PENDING_STATUSES:
+            for created_at in (_ts(0), _ts(180), ""):
+                story = SimpleNamespace(status=status, created_at=created_at)
+                assert sa.archive_gate(story) == [], (status, created_at)
+
+
+class TestHandoffPendingArchive:
+    """已交接（resolved / reviewed / accepted）⇒ 不发卡、不归档，回报交接待办."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["resolved", "reviewed", "accepted"])
+    @pytest.mark.parametrize("age", [120, 0])
+    async def test_handoff_returns_handoff_pending_without_card_or_archive(
+        self, flow_env, gate_env, status: str, age: int, capsys
+    ):
+        story_id = f"story-{status}-{age}"
+        _mk_story(story_id, status, age_minutes=age)
+
+        out = json.loads(await sa.handler(story_id=story_id, action="archive"))
+
+        with capsys.disabled():
+            print(f"\n[⑤ 已交接] {status} / 建于 {age} 分钟前 ⇒ 工具返回：")
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+
+        assert out["status"] == "handoff_pending"
+        assert out["archived"] is False
+        assert out["story_id"] == story_id
+        assert out["story_status"] == status
+        assert out["current_responsible"]["kind"] in ("user", "role", "none")
+        assert out["message"] and "未完成" not in out["message"]
+        assert gate_env.sent == [], "已交接不该弹 P0 授权卡"
+        assert gate_env.engine.list_pending(sa.ACTION_ARCHIVE) == [], "不得创建 approval 请求"
+        assert _status(story_id) == status, "不得改 Story 状态"
+        assert _archived_at(story_id) == "", "不得写归档字段"
+
+    @pytest.mark.asyncio
+    async def test_resolved_without_gate_awaits_human_acceptance(self, flow_env, gate_env):
+        """无生效门禁 ⇒ 当前负责方 = 完成确认人（human_owner 投影），不编造下游角色."""
+        _mk_story("story-resolved-nogate", "resolved", age_minutes=120)
+        out = json.loads(await sa.handler(story_id="story-resolved-nogate", action="archive"))
+        assert out["status"] == "handoff_pending"
+        assert out["current_responsible"] == {"kind": "role", "role": "human_owner"}
+        assert "人类验收人" in out["message"]
+
+    @pytest.mark.asyncio
+    async def test_resolved_with_review_gate_points_to_reviewer(self, flow_env, gate_env):
+        """resolved + review 生效 ⇒ current_responsible 指向 reviewer_uid."""
+        _mk_story("story-resolved-review", "resolved", age_minutes=120)
+        _set_gate_policy("story-resolved-review", review="require", reviewer_uid="agent-reviewer")
+        out = json.loads(await sa.handler(story_id="story-resolved-review", action="archive"))
+        assert out["status"] == "handoff_pending"
+        assert out["current_responsible"] == {
+            "kind": "user",
+            "uid": "agent-reviewer",
+            "role": "reviewer",
+        }
+        assert "评审判定人" in out["message"] and "agent-reviewer" in out["message"]
+        assert gate_env.sent == []
+        assert _status("story-resolved-review") == "resolved"
+
+    @pytest.mark.asyncio
+    async def test_reviewed_with_qa_gate_points_to_qa(self, flow_env, gate_env):
+        """reviewed + QA 生效 ⇒ current_responsible 指向 qa_uid."""
+        _mk_story("story-reviewed-qa", "reviewed", age_minutes=120)
+        _set_gate_policy("story-reviewed-qa", qa="require", qa_uid="agent-qa")
+        out = json.loads(await sa.handler(story_id="story-reviewed-qa", action="archive"))
+        assert out["status"] == "handoff_pending"
+        assert out["current_responsible"] == {"kind": "user", "uid": "agent-qa", "role": "qa"}
+        assert "质检判定人" in out["message"] and "agent-qa" in out["message"]
+        assert gate_env.sent == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["open", "assigned", "in_progress"])
+    async def test_unfinished_statuses_still_require_authorization(
+        self, flow_env, monkeypatch, status: str
+    ):
+        """未完成三态（含 assigned）仍走授权闸门（无通道 ⇒ 即时拒绝）."""
+        monkeypatch.setattr(sa, "_engine", None)
+        monkeypatch.setattr(sa, "_adapter", None)
+        monkeypatch.setattr(sa, "_chat_id", "")
+        story_id = f"story-unfin-{status}"
+        _mk_story(story_id, status, age_minutes=120)
+        out = json.loads(await sa.handler(story_id=story_id, action="archive"))
+        assert out["status"] == "denied"
+        assert out["gate"] == [sa.GATE_UNFINISHED]
+        assert _status(story_id) == status
+
+    @pytest.mark.asyncio
+    async def test_done_and_closed_keep_existing_semantics(self, flow_env, gate_env):
+        """done / closed 既有归档语义不回退（不因状态分类而放宽）.
+
+        - ``done``（非新鲜）⇒ 既有自动归档（不发卡）；
+        - ``closed``：既不属于「未完成」也不属于「已交接」⇒ 走既有归档口径
+          （``lifecycle_actions.archive_issue``：非 ``done`` 需人类授权）——
+          不经本卡的归档闸门、也不弹闸门授权卡。
+        """
+        _mk_story("story-old-done2", "done", age_minutes=180)
+        out = json.loads(await sa.handler(story_id="story-old-done2", action="archive"))
+        assert out["status"] == "archived", out
+        assert _status("story-old-done2") == "archived"
+        assert "gate" not in out
+
+        _mk_story("story-old-closed", "closed", age_minutes=180)
+        out2 = json.loads(await sa.handler(story_id="story-old-closed", action="archive"))
+        assert out2["status"] == "denied"
+        assert out2["error"] == "human_authorization_required"
+        assert "gate" not in out2, "closed 不经归档闸门（既有语义，非本卡判据）"
+        assert _status("story-old-closed") == "closed"
+        assert gate_env.sent == []
+
+    def test_gateway_wires_resolve_focus_release(self):
+        """网关必须把「resolve 成功 ⇒ 解绑当前会话焦点」接上（#305 根因）."""
+        src = RUN_FEISHU.read_text(encoding="utf-8")
+        assert "set_resolve_callbacks as story_flow_set_resolve_callbacks" in src
+        assert "story_flow_set_resolve_callbacks(_unbind_fn_wrapper, _get_story_wrapper)" in src

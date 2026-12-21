@@ -227,6 +227,16 @@ _PROFILE: str = ""
 #         {}                            (completed)
 _send_notify_fn = None  # type: ignore
 
+# ── 会话焦点释放回调（#305 根因修复 · 由 Gateway 注入）──────────────────────
+# resolve 成功（``complete_handler`` → ``completion.resolve_issue``）后自动解绑
+# **当前会话焦点**，不再依赖 ``story_archive`` 释放焦点（已交付 Story 不再走归档）。
+# 与 ``story_archive.set_archive_callbacks`` 同一注入模式：
+#   get_fn() -> Optional[str]    读当前会话焦点 Story id
+#   unbind_fn() -> Optional[str] 解绑当前会话焦点（仅当前会话 / 当前经办人）
+# 只解绑「焦点 == 该 Story」的那一条；不碰别人的焦点、不改 Story 状态。
+_focus_get_fn = None  # type: ignore
+_focus_unbind_fn = None  # type: ignore
+
 # ── 验收授权（完成 = resolved → 人类验收 → done）──────────────
 # 与 story_archive 同一套审批引擎/适配器；由 Gateway 注入。
 ACTION_COMPLETE = "story.complete"
@@ -434,6 +444,48 @@ def set_advance_callbacks(send_notify_fn) -> None:
     """
     global _send_notify_fn
     _send_notify_fn = send_notify_fn
+
+
+def set_resolve_callbacks(unbind_fn, get_fn=None) -> None:
+    """注入「resolve 成功 ⇒ 释放当前会话焦点」回调 · Inject focus-release callbacks.
+
+    与 ``story_archive.set_archive_callbacks`` 同一注入模式（由 Gateway 注入；
+    未注入 ⇒ 解绑这一步自然跳过，工具照常工作）。
+
+    Args:
+        unbind_fn: Callable[[], Optional[str]] — 解绑**当前会话**焦点（只解绑当前会话 /
+            当前经办人的绑定，不碰别人）。
+        get_fn: Callable[[], Optional[str]] — 读**当前会话**焦点 Story id。
+    """
+    global _focus_unbind_fn, _focus_get_fn
+    _focus_unbind_fn = unbind_fn
+    _focus_get_fn = get_fn
+
+
+def _release_focus_after_resolve(story_id: str) -> bool:
+    """resolve 成功后释放当前会话焦点 · Release the session focus after resolve.
+
+    #305 根因修复：已交付（``resolved``）不再走 ``story_archive`` 释放焦点 —— 这一
+    步必须由 resolve 自己完成，否则会话焦点一直挂着「等待验收」横幅、持续注入提示。
+
+    只解绑**当前会话且 story 匹配**的那条绑定：焦点是别的 Story / 没注入回调 /
+    回调抛错 ⇒ 不动（解绑失败不阻断完成，完成本身已落库）。
+    """
+    if _focus_get_fn is None or _focus_unbind_fn is None:
+        return False
+    try:
+        current = _focus_get_fn()
+    except Exception as exc:  # noqa: BLE001 - 焦点读失败不得影响完成
+        logger.warning("Focus read failed after resolve (story=%s): %s", story_id, exc)
+        return False
+    if str(current or "") != story_id:
+        return False
+    try:
+        _focus_unbind_fn()
+    except Exception as exc:  # noqa: BLE001 - 解绑失败不得影响完成
+        logger.warning("Focus unbind failed after resolve (story=%s): %s", story_id, exc)
+        return False
+    return True
 
 
 def _owner_gate(story_id: str) -> str | None:
@@ -885,6 +937,11 @@ async def complete_handler(
     if len(final_summary) > 500:
         final_summary = final_summary[:497] + "..."
 
+    # #305 根因修复：resolve 成功 ⇒ 自动解绑**当前会话焦点**（仅当焦点就是该 Story）。
+    # 不再依赖 story_archive 释放焦点 —— 已交付（resolved）现在不走归档，它直接回报
+    # 交接待办；焦点若留在这里，会话会一直注入「等待验收」横幅。
+    focus_unbound = _release_focus_after_resolve(story_id)
+
     # 执行完成 → 人类验收授权卡（只发卡，不阻塞；决策由卡片回调落地）
     #    注意：不要复用完成前的 story 对象（它的 status 还是 in_progress），
     #    让 request_acceptance_card 从库里重新读 resolved 的那一行。
@@ -909,6 +966,7 @@ async def complete_handler(
             "awaiting_acceptance": True,
             "approval": outcome,
             "approval_id": card.get("approval_id", ""),
+            "focus_unbound": focus_unbound,
             "message": (
                 "✅ 执行完成（resolved），等待验收 · "
                 "Execution complete (resolved), awaiting acceptance"
@@ -935,6 +993,7 @@ async def complete_handler(
         "final_summary": final_summary or "(no summary provided)",
         "awaiting_acceptance": True,
         "approval": outcome or "unavailable",
+        "focus_unbound": focus_unbound,
         "message": (
             "✅ 执行完成（resolved），等待验收 · "
             "Execution complete (resolved), awaiting acceptance"
