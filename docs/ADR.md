@@ -34,6 +34,21 @@
 
 ---
 
+## 2026-12-21: 上下文压缩按「人类消息 + AI 文本结论」评估，工具消息不参与摘要
+
+- **Status**：accepted（落地 `src/shepherd/context/compressor.py`（`_is_meaningful_message` / `tail_token_budget` / `tail_turn_count` / `_turns_to_text`）、`src/shepherd/context/builder.py`、`src/shepherd/core/loop.py`、`tests/test_in_loop_compression.py`；GitHub #333）
+- **Context**：#333 暴露长工具 run 越过压缩阈值却从未压缩、最终上下文溢出硬退出的问题。修复时曾把工具回合当作「轮次」并计划把 `tool_use` / `tool_result` 的入参与结果正文一并送进摘要模型；但旧版压缩设计一直只把**人类消息与 AI 文本结论**作为摘要评估素材（`_turns_to_text` 只取 `text` block），工具消息正文在评估里没有太大意义，且塞入后会迅速吃满摘要输入预算。备选：(1) 继续把工具消息正文纳入摘要 —— 否决：摘要被长输出淹没，等于把压缩变成第二次原文复制；(2) 把 `protect_last_n` 解释为人类轮次并直接保护 20 个完整回合 —— 否决：实际会保护远超配置量的内容，长工具 run 仍压不动；(3) 按原始消息条数计数（含 tool_use/tool_result）—— 否决：工具消息占满名额，20 条可能只覆盖几个工具回合。
+- **Decision**：
+  1. **摘要与关联度评估只读 `text`**：`_turns_to_text()` 只取人类消息和 AI 的文本 block；`tool_use` 入参与 `tool_result` 正文不送摘要模型。
+  2. **`protect_last_n` 只数「人类消息 + AI 文本结论」**：`_is_meaningful_message` 判定有效对话消息；工具消息不占保护条数。没有足够有效对话消息时退回按轮兜底，避免把整段工具 run 全部保护导致无法压缩。
+  3. **压缩切分仍按整轮原子裁剪**：`split_message_turns` 按工具回合切分，只确保 `tool_call` / `tool_result` 成对不被拆散；它是裁剪单位，不是评估口径。
+  4. **尾部 token 预算封顶**：保护窗口额外受 `2.5% × context_length`（10K–25K）预算约束；最后一条消息所在轮次永远保留。
+  5. **摘要注入 system 提示**：多次压缩合并旧摘要，不追加到 messages；`context_overflow` 记为 `interrupt_reason` 而非 `completed`。
+- **Consequences**：摘要不再被巨型工具输出撑爆，且评估口径回到人类意图与 AI 结论；长工具 run 能在进入溢出闸前压缩。代价：纯工具回合默认摘要信息很少（只保留工具轮次的结构与尾部窗口），工具过程细节依赖 messages 裁剪与 `turn_journal`；工具回合不占 `protect_last_n` 名额，因此保护量按有效对话消息计算，与旧版“每条消息都计数”的直觉不同。
+- **相关**：[配置](design/configuration.md) `context.compression`、`src/shepherd/context/compressor.py`、`src/shepherd/context/builder.py`、`src/shepherd/core/loop.py`、`tests/test_in_loop_compression.py`、GitHub #333
+
+---
+
 ## 2026-12-20: own/assignee 条件层：developer 只在自己 Issue 上扩权，角色通道优先
 
 - **Status**：accepted（落地 `src/shepherd/flow/authz.py`（`OWN_CONDITION_ACTIONS` / `own_condition` / `may_own`）、`src/shepherd/flow/grant_policy.py`、`src/shepherd/flow/commands.py`（`_verify_role_or_own`）、`src/shepherd/flow/lifecycle_actions.py`（`start_issue` 的 `authz_action`）、`tests/test_authz_own_condition.py`）

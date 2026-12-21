@@ -377,6 +377,50 @@ class TurnJournal:
             )
         ])
 
+    def interrupt_turn(
+        self,
+        turn_id: str,
+        *,
+        reason: str = "context_overflow",
+        assistant_content: str = "",
+    ) -> bool:
+        """Mark one in-flight turn ``interrupted`` with an explicit reason.
+
+        Used when a turn ends **without answering** (e.g. the context-budget gate
+        cut the run short, GitHub #333): the row must not read ``completed`` —
+        ``interrupt_reason`` carries the cause (``context_overflow``) with no
+        schema change.  Idempotent: only a row still ``in_flight`` transitions
+        (``WHERE status = 'in_flight'``); repeated calls / unknown ids return
+        ``False``.  Keeps the incremental progress (tool trace / partial text)
+        and clips the optional delivered text like :meth:`complete_turn` does.
+        """
+        with self._lock:
+            record = self._active.pop(turn_id, None)
+        if record is None:
+            return False
+        payload = self._progress_payload(record)
+        return self._execute([
+            (
+                "UPDATE turn_journal SET status = 'interrupted', "
+                "interrupt_reason = ?, assistant_content = ?, partial_content = ?, "
+                "steer_text = ?, tool_trace = ?, tool_count = ?, model_turns = ?, "
+                "updated_at = datetime('now','localtime'), "
+                "ended_at = datetime('now','localtime') "
+                "WHERE turn_id = ? AND status = 'in_flight'",
+                (
+                    str(reason or ""),
+                    _clip(assistant_content, _MAX_ASSISTANT_CHARS),
+                    payload["partial_content"]
+                    or _clip(assistant_content, _MAX_PARTIAL_CHARS),
+                    payload["steer_text"],
+                    payload["tool_trace"],
+                    payload["tool_count"],
+                    payload["model_turns"],
+                    turn_id,
+                ),
+            )
+        ])
+
     def _mark_interrupted(
         self, turn_id: str, record: dict[str, Any], reason: str
     ) -> bool:

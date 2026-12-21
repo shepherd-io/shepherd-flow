@@ -18,6 +18,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..context.builder import AgentContext
+from ..context.compressor import (
+    _is_tool_result_msg,
+    split_message_turns,
+    tail_token_budget,
+    tail_turn_count,
+)
 from ..skills.loader import SkillLoader
 from ..skills.injector import inject_skills
 from ..tools.registry import ToolRegistry
@@ -1834,6 +1840,9 @@ def tool_summary_text(tool_counts: dict[str, int] | None) -> str:
 # 为什么是「结构化拒绝」而不是就地压缩：现有 ContextCompressor 会摘掉中段并
 # splice summary，对 reasoning replay / prompt cache 不友好（#151 正在评估）。
 # 压缩后续另开单；本闸只保证「不把注定 400 的请求发出去」。
+# （GitHub #333 起：循环内已有 in-loop 压缩入口 ``_InLoopCompressor``，在到达
+#  本闸**之前**按同一份估算与阈值压历史；本闸保持 fail-closed —— 压不动 /
+#  策略关 / 仍超限时依旧拒绝调用并结构化退出，绝不静默吞掉溢出。）
 #
 # 估算口径：``TokenBudget.estimate_tokens``（len/4），对 system prompt + 整份
 # messages（含 tool_result / tool_calls 等嵌套 block）+ tool schemas **serialize**
@@ -1891,6 +1900,15 @@ class RunContextBudget:
             ``fallback``；失败 ⇒ ``unresolved``）。
         window_detail: 来源的人话说明（诊断文案用）。
         error: 解析失败原因（``ok=False`` 时非空）。
+        threshold_tokens: 压缩触发点（``context/window.py`` 唯一算子的产出；
+            与预算闸共用同一份解析，**不自造阈值** —— GitHub #333）。
+        compression_enabled: 压缩策略开关（``compression.enabled``；含
+            ``enabled:false`` 与调参键并存的 conservative 口径）。``False`` ⇒
+            回合内压缩一次都不调用。
+        protect_last_n: 压缩至少要保留的近期轮次。
+        target_ratio: 压缩后保留的近期尾部比例。
+        disabled_reason: 策略被压掉的**原因码**（如 ``reasoning_replay``）；
+            非空 ⇒ 回合内压缩绝不介入（保持原行为）。
     """
 
     ok: bool
@@ -1899,6 +1917,11 @@ class RunContextBudget:
     window_source: str = ""
     window_detail: str = ""
     error: str = ""
+    threshold_tokens: int = 0
+    compression_enabled: bool = False
+    protect_last_n: int = 20
+    target_ratio: float = 0.20
+    disabled_reason: str | None = None
 
 
 def _estimate_serialized_tokens(value: Any) -> int:
@@ -1992,6 +2015,13 @@ def resolve_run_context_budget(config: dict[str, Any] | None) -> RunContextBudge
             max_tokens=int(policy.max_tokens),
             window_source=str(window.source),
             window_detail=str(window.describe()),
+            # 压缩策略的其余字段（GitHub #333）：与预算闸同一份解析，
+            # 回合内压缩直接用 —— 不在 loop 里自造阈值。
+            threshold_tokens=int(policy.threshold_tokens),
+            compression_enabled=bool(policy.enabled),
+            protect_last_n=int(policy.protect_last_n),
+            target_ratio=float(policy.target_ratio),
+            disabled_reason=policy.disabled_reason,
         )
     except Exception as exc:  # noqa: BLE001 - fail closed：解析失败 ⇒ 拒绝并说明
         return RunContextBudget(
@@ -2021,6 +2051,403 @@ def context_budget_unresolved_text(budget: RunContextBudget) -> str:
         "loop.context_budget_unresolved",
         error=budget.error or "unknown",
     )
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 回合内压缩 · In-loop compression（GitHub #333）
+# ══════════════════════════════════════════════════════════════════════
+#
+# #333 的现场：``ContextBuilder.build()`` 只在 run **开始前** 压缩一次；长 run
+# （实测 139 轮 / 146 次工具调用）从 ~70 轮起就越过 ``threshold_tokens``，却再也
+# 没压过一次 —— 最后在预算闸上以 ``EXIT_CONTEXT_OVERFLOW`` 硬退出，32 分钟的
+# 工作全丢。
+#
+# 这里补上**循环内**的压缩入口，口径全部复用 ``context/window.py`` 的
+# ``compression_policy``（阈值 / 开关 / 保留轮次 / 目标比例）与预算闸同一份
+# 估算（``check_context_budget``：system + messages + 本轮 tool schemas）：
+#
+#   · 策略关（``compression.enabled=false`` 或 ``disabled_reason`` 非空，如
+#     ``reasoning_replay``）⇒ 一次都不调用压缩器，行为与改动前逐字一致；
+#   · 每回合最多压缩一次；失败 / 无收益（after >= before）即封口（``blocked``），
+#     绝不无限重试，也绝不吞掉溢出（溢出仍走 ``EXIT_CONTEXT_OVERFLOW``）；
+#   · 两次尝试之间要求估算相对上次尝试增长 ≥25%（防每轮重复调用压缩器）；
+#   · 摘要进 **system 提示尾段**（单一「历史摘要」区，多次压缩**合并保留**旧摘要），
+#     不往 messages 里追加消息 —— 前缀缓存只动尾段一次；
+#   · messages 只按 ``_keep_head_tail_turns`` 保留头 ``head`` 轮 + 尾
+#     ``protect_last_n`` 轮（**整轮**保留 ⇒ tool_call / tool_result 配对不被拆散，
+#     comparator 的 compression_legality / reverse_completeness 不变量不变）；
+#   · 每次成功的压缩落 ``compression_batches`` 台账（规则 B 的合法裁剪证据）。
+
+#: 压缩后保留的头部轮数（与 ContextBuilder 的 ``head=3`` 同口径）。
+IN_LOOP_COMPRESS_HEAD_TURNS = 3
+
+#: 两次 in-loop 压缩尝试之间要求的估算增长比例（防每轮重复调用压缩器）。
+IN_LOOP_COMPRESS_GROWTH_RATIO = 1.25
+
+#: 单次 run 的 in-loop 压缩尝试次数上限（安全阀；超过即封口并记录）。
+IN_LOOP_COMPRESS_MAX_ATTEMPTS = 50
+
+#: 每轮估算日志的打印阈值（相对上次打印的变化 >25% 才打一行，别刷屏）。
+IN_LOOP_ESTIMATE_LOG_RATIO = 0.25
+
+#: 「历史摘要」区的唯一标题（放在 system 提示**尾段**）。
+_HISTORY_SUMMARY_HEADER = "## 历史摘要 · History summary\n"
+
+#: 压缩器对「没什么可压」的两种固定回执（不是摘要）。
+_COMPRESSOR_NOOP_SUMMARIES = ("(too short to compress)", "(no turns to compress)")
+
+
+def _compose_history_summary(base_prompt: str | None, summary: str) -> str | None:
+    """把单一「历史摘要」区拼到 system 提示**尾段** · Summary tail.
+
+    ``summary`` 为空 ⇒ 原样返回 ``base_prompt``（空串归一成 ``None``，保持
+    「没有 system 提示就传 ``system=None``」的既有形态）。多次压缩只改这一段，
+    基础 system 提示一个字节都不动（前缀缓存友好）。
+    """
+    base = base_prompt or ""
+    if not summary:
+        return base or None
+    if base:
+        return f"{base}\n\n{_HISTORY_SUMMARY_HEADER}{summary}"
+    return f"{_HISTORY_SUMMARY_HEADER}{summary}"
+
+
+def _latest_user_message_text(
+    messages: list[dict[str, Any]] | None, fallback: str = ""
+) -> str:
+    """取最近一条 user 消息的文本（``compress_with_relevance`` 的相关度锚点）."""
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        if _is_tool_result_msg(msg):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            text = " ".join(
+                str(b.get("text", ""))
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "text"
+            )
+        else:
+            text = str(content or "")
+        if text.strip():
+            return text.strip()[:500]
+    return str(fallback or "")[:500]
+
+
+def _turn_spans(
+    messages: list[dict[str, Any]],
+) -> list[tuple[int, int, list[dict[str, Any]]]]:
+    """回合切分 + 每轮在 messages 里的 ``[start, end)`` 下标 · (start, end, turn).
+
+    与 ``ContextCompressor._split_by_turns`` / ``_keep_head_tail_turns`` 同源
+    （:func:`split_message_turns`：工具回合也算一轮）。
+    """
+    spans: list[tuple[int, int, list[dict[str, Any]]]] = []
+    start = 0
+    for turn_msgs in split_message_turns(messages):
+        end = start + len(turn_msgs)
+        spans.append((start, end, turn_msgs))
+        start = end
+    return spans
+
+
+def _protected_log_tail_start(
+    initial_messages: list[dict[str, Any]],
+    protected_turns: int = 5,
+) -> int:
+    """压缩时不可裁的「日志保护区」起点下标 · Protected log-suffix start.
+
+    checker 的 reverse_completeness（规则 C）要求**最近 5 轮日志消息**仍出现在
+    模型请求里。日志消息 = runtime.db ``messages`` 表里的 user/assistant 文本消息
+    （工具链不落库）；``initial_messages`` = run 开始时的 history + 当前用户消息。
+    末尾那条 user 文本消息是当前用户消息（尚未落库，它本身也受保护），所以保护
+    区要从它之前的第 ``protected_turns`` 个 user 文本消息算起。返回 0 = 整个前缀
+    都受保护（轮次不足）。
+    """
+    starts = [
+        i
+        for i, m in enumerate(initial_messages)
+        if m.get("role") == "user" and not _is_tool_result_msg(m)
+    ]
+    log_starts = starts[:-1] if starts else []
+    if len(log_starts) <= protected_turns:
+        return 0
+    return log_starts[-protected_turns]
+
+
+class _InLoopCompressor:
+    """run 级 in-loop 压缩器 —— 每个 run 一个实例，状态只活在本次 run 内.
+
+    Args:
+        llm: 本 run 的 LLM 实例（摘要调用走它的 ``chat`` 接口，不另建客户端）。
+        budget: :class:`RunContextBudget`（阈值 / 开关 / 保留轮次都来自它）。
+        audit: 审计记录器（可无）。
+        session_id: 会话 id（台账 / 审计用）。
+        model_name: 模型名（审计用）。
+        ctx: AgentContext（有则把压缩结果挂到 ``ctx.compression``，供 checker 落账）。
+        protected_ids: 受保护区消息的对象 id 集合（checker 规则 C 的保护区：
+            最近 5 轮日志消息 + 当前用户消息）；裁轮时**绝不丢弃**它们。
+    """
+
+    def __init__(
+        self,
+        *,
+        llm: Any,
+        budget: RunContextBudget,
+        audit: Any = None,
+        session_id: str = "",
+        model_name: str = "",
+        ctx: Any = None,
+        protected_ids: set[int] | None = None,
+    ) -> None:
+        self._llm = llm
+        self._budget = budget
+        self._audit = audit
+        self._session_id = session_id
+        self._model_name = model_name
+        self._ctx = ctx
+        self._protected_ids: set[int] = set(protected_ids or ())
+        #: 成功压缩次数（写进日志行 / 审计）。
+        self.count: int = 0
+        #: 压缩器尝试次数（含无收益 / 跳过）。
+        self.attempts: int = 0
+        #: 封口：失败或无收益后本 run 不再尝试。
+        self.blocked: bool = False
+        #: 累积的「历史摘要」（多次压缩合并，不冲掉旧摘要）。
+        self.summary: str = ""
+        #: 上一次尝试时的估算（增长闸门锚点）。
+        self._anchor_estimate: int | None = None
+        self._compressor: Any = None
+
+    # ── 判定 ─────────────────────────────────
+
+    @property
+    def enabled(self) -> bool:
+        """压缩策略是否允许回合内压缩 · Is in-loop compression allowed?
+
+        ``compression.enabled=false`` / ``disabled_reason`` 非空（如
+        ``reasoning_replay``）/ 预算未解析 ⇒ ``False``（一次都不调用压缩器）。
+        """
+        return bool(
+            self._budget.ok
+            and self._budget.compression_enabled
+            and not self._budget.disabled_reason
+            and int(self._budget.threshold_tokens or 0) > 0
+        )
+
+    def should_attempt(self, estimated_tokens: int) -> bool:
+        """这一轮该不该尝试压缩 · Should this turn attempt a compression?"""
+        if not self.enabled or self.blocked:
+            return False
+        if self.attempts >= IN_LOOP_COMPRESS_MAX_ATTEMPTS:
+            return False
+        if estimated_tokens <= int(self._budget.threshold_tokens):
+            return False
+        if self._anchor_estimate is not None:
+            floor = int(self._anchor_estimate * IN_LOOP_COMPRESS_GROWTH_RATIO)
+            if estimated_tokens < floor:
+                return False
+        return True
+
+    def _get_compressor(self) -> Any:
+        """惰性构造 ``ContextCompressor`` —— 摘要调用复用本 run 的 ``llm``."""
+        if self._compressor is None:
+            from ..context.compressor import ContextCompressor
+
+            llm = self._llm
+
+            async def _summarize(messages: list[dict[str, Any]], system: str | None = None) -> str:
+                result = await llm.chat(messages, tools=None, system=system)
+                if isinstance(result, dict):
+                    return str(result.get("content") or "")
+                return str(result or "")
+
+            self._compressor = ContextCompressor(
+                _summarize,
+                protected_recent_turns=max(1, int(self._budget.protect_last_n)),
+                target_ratio=float(self._budget.target_ratio),
+            )
+        return self._compressor
+
+    # ── 记账 ─────────────────────────────────
+
+    def _record_batch(self, compress_result: Any) -> None:
+        """把压缩批次落 ``compression_batches`` 台账（规则 B 的合法裁剪证据）."""
+        try:
+            if self._ctx is not None:
+                self._ctx.compression = compress_result
+        except Exception:  # noqa: BLE001 - 记账失败不影响主流程
+            pass
+        logger_fn = getattr(self._audit, "log_compression_batch", None)
+        if not callable(logger_fn):
+            return
+        try:
+            logger_fn(
+                session_id=self._session_id,
+                compression_id=str(getattr(compress_result, "compression_id", "") or ""),
+                turn_range=str(getattr(compress_result, "turn_range", "") or ""),
+                summary_preview=str(getattr(compress_result, "summary", "") or "")[:200],
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _record_decision(self, turn: int, summary: str, meta: dict[str, Any]) -> None:
+        """审计决策（失败 / 无收益 / 封口等可观测记录）."""
+        if self._audit is None:
+            return
+        try:
+            self._audit.log_decision(
+                session_id=self._session_id,
+                turn_number=turn,
+                decision_type="in_loop_compression",
+                summary=summary,
+                context_snapshot=json.dumps(meta, ensure_ascii=True, sort_keys=True),
+                model_name=self._model_name,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ── 主入口 ───────────────────────────────
+
+    async def maybe_compress(
+        self,
+        *,
+        turn: int,
+        messages: list[dict[str, Any]],
+        system_base: str | None,
+        turn_tools: list[dict[str, Any]] | None,
+        check: ContextBudgetCheck,
+        fallback_latest: str = "",
+    ) -> tuple[list[dict[str, Any]], str, ContextBudgetCheck | None]:
+        """本回合尝试一次回合内压缩 · Try one in-loop compression this turn.
+
+        Returns:
+            ``(messages, summary, post_check)``：未压缩 ⇒ ``post_check=None`` 且
+            ``messages`` 原样；压缩生效 ⇒ 新的 messages / 新摘要 / 压缩后估算。
+        """
+        estimated = int(check.estimated_tokens or 0)
+        if not self.should_attempt(estimated):
+            return messages, self.summary, None
+
+        # ``protect_last_n`` 的文档语义是**消息条数**（不是人类轮次）；按整轮换算，
+        # 并受 Hermes 同款尾部 token 预算（窗口 2.5%，10K..25K）封顶，避免 20 条
+        # 巨型 tool_result 把尾部撑爆。
+        tail = max(
+            1,
+            tail_turn_count(
+                messages,
+                min_messages=max(1, int(self._budget.protect_last_n)),
+                max_tail_tokens=tail_token_budget(self._budget.context_length),
+            ),
+        )
+        spans = _turn_spans(messages)
+        self.attempts += 1
+        self._anchor_estimate = estimated
+
+        # 裁剪区 = head 轮之后、tail 轮之前 —— 与
+        # ``_keep_head_tail_turns(messages, head=3, tail=protect_last_n)`` 同一
+        # 头尾策略（整轮保留 ⇒ tool_call/tool_result 成对不拆）；唯一附加：
+        # **含日志保护区消息的轮次一律不裁**（checker 规则 C
+        # reverse_completeness 要求最近 5 轮日志消息仍在请求里）。
+        candidates: list[list[dict[str, Any]]] = []
+        drop_idx: set[int] = set()
+        for start, end, turn_msgs in spans[IN_LOOP_COMPRESS_HEAD_TURNS : len(spans) - tail]:
+            if any(id(m) in self._protected_ids for m in turn_msgs):
+                continue
+            candidates.append(turn_msgs)
+            drop_idx.update(range(start, end))
+        if not candidates:
+            # 轮次还不足 head+tail（或可裁区全在保护区内）⇒ 压了也删不掉任何
+            # 消息：不调用压缩器；锚点已挪到今天，下次需 +25% 增长再试。
+            return messages, self.summary, None
+
+        trimmed = [m for i, m in enumerate(messages) if i not in drop_idx]
+
+        try:
+            compress_result = await self._get_compressor().compress_turns(
+                candidates,
+                _latest_user_message_text(messages, fallback_latest),
+            )
+        except Exception as exc:  # noqa: BLE001 - 压缩失败不挡主流程，也不重试
+            self.blocked = True
+            print(
+                f"[loop] ⚠️ in-loop compression failed at turn {turn}: "
+                f"{type(exc).__name__}: {exc} — no retry this run",
+                flush=True,
+            )
+            self._record_decision(
+                turn,
+                f"Turn {turn}: in-loop compression failed "
+                f"({type(exc).__name__}) — blocked for the rest of the run",
+                {"turn": turn, "error": type(exc).__name__, "estimated_tokens": estimated},
+            )
+            return messages, self.summary, None
+
+        new_summary = str(getattr(compress_result, "summary", "") or "").strip()
+        if not new_summary or new_summary in _COMPRESSOR_NOOP_SUMMARIES:
+            return messages, self.summary, None
+
+        merged = f"{self.summary}\n\n{new_summary}" if self.summary else new_summary
+        candidate_system = _compose_history_summary(system_base, merged)
+        after_check = check_context_budget(
+            trimmed,
+            candidate_system,
+            turn_tools,
+            context_length=self._budget.context_length,
+            max_tokens=self._budget.max_tokens,
+            window_source=self._budget.window_source,
+        )
+        after = int(after_check.estimated_tokens or 0)
+        if after >= estimated:
+            # 无收益（摘要 + 保留的头尾不比原文小）⇒ 不应用、封口、记录。
+            self.blocked = True
+            print(
+                f"[loop] ⚠️ in-loop compression at turn {turn} yielded no gain "
+                f"(before={estimated} after={after}) — blocked for the rest of the run",
+                flush=True,
+            )
+            self._record_decision(
+                turn,
+                f"Turn {turn}: in-loop compression no gain "
+                f"(before={estimated}, after={after}) — blocked for the rest of the run",
+                {
+                    "turn": turn,
+                    "before": estimated,
+                    "after": after,
+                    "threshold": int(self._budget.threshold_tokens),
+                },
+            )
+            return messages, self.summary, None
+
+        self.count += 1
+        self.summary = merged
+        self._anchor_estimate = after
+        self._record_batch(compress_result)
+        print(
+            f"[loop] 🗜️ in-loop compression #{self.count} at turn {turn}: "
+            f"before={estimated} → after={after} tokens "
+            f"(threshold={self._budget.threshold_tokens}, "
+            f"protect_last_n={tail}, messages={len(messages)}→{len(trimmed)})",
+            flush=True,
+        )
+        self._record_decision(
+            turn,
+            f"Turn {turn}: in-loop compression #{self.count} "
+            f"before={estimated} after={after} "
+            f"threshold={self._budget.threshold_tokens}",
+            {
+                "turn": turn,
+                "before": estimated,
+                "after": after,
+                "threshold": int(self._budget.threshold_tokens),
+                "compression_count": self.count,
+                "messages_before": len(messages),
+                "messages_after": len(trimmed),
+                "turn_range": str(getattr(compress_result, "turn_range", "") or ""),
+            },
+        )
+        return trimmed, self.summary, after_check
 
 
 def empty_reply_text(
@@ -2557,6 +2984,14 @@ async def _agent_loop_outcome_impl(
         {"role": "user", "content": [{"type": "text", "text": user_message}]},
     )
 
+    # ── 回合内压缩不可裁的「日志保护区」（GitHub #333 · checker 规则 C）──────
+    # run 开始时的 messages = history（已落库）+ 当前用户消息。最近 5 轮日志
+    # 消息（+ 当前用户消息）必须一直留在模型请求里，否则 reverse_completeness
+    # 会报假告警 ⇒ 记下它们的对象 id，裁轮时跳过。
+    _protected_ids: set[int] = {
+        id(m) for m in messages[_protected_log_tail_start(messages) :]
+    }
+
     max_turns: int = resolve_max_turns(config)
     #: 单个 tool_result 进入 next-turn messages 的字符上限（框架级兜底）.
     _tool_result_max_chars: int = resolve_tool_result_max_chars(config)
@@ -2633,6 +3068,23 @@ async def _agent_loop_outcome_impl(
     )
     # ── 上下文预算闸：每个 run 只解析一次窗口/输出预算（不每 turn 查 catalog）──
     _run_budget = resolve_run_context_budget(config)
+
+    # ── 回合内压缩（GitHub #333）：每 run 一个实例，状态只活在本 run 内 ──────
+    # 阈值 / 开关 / 保留轮次都来自上面那份 RunContextBudget（唯一算子
+    # ``context/window.py``）。摘要进 system 提示尾段：``_system_prompt_base``
+    # 是基础提示（永不改），``_history_summary`` 是唯一的「历史摘要」区。
+    _in_loop_compressor = _InLoopCompressor(
+        llm=llm,
+        budget=_run_budget,
+        audit=audit,
+        session_id=session_id,
+        model_name=model_name,
+        ctx=ctx,
+        protected_ids=_protected_ids,
+    )
+    _system_prompt_base: str = system_prompt or ""
+    _history_summary: str = ""
+    _last_estimate_logged: int | None = None
 
     # ── steering 状态（本次 run 内）─────────────────────────────────
     # 一次性参数 `steer_text`（设计文档 §4.6 形参）＋ 每轮轮询的
@@ -2743,25 +3195,6 @@ async def _agent_loop_outcome_impl(
         # 进度上报：本轮迭代数（忙碌回执的 `iteration n/max` 用）
         _emit_progress(iteration=_turn + 1, max_turns=max_turns, tool="")
 
-        # ── P1 捕获点：llm.chat() 前对比模型上下文与日志 ──
-        # Capture point: compare model-visible context against the log.
-        if _context_checker is not None:
-            try:
-                _context_checker.check_before_chat(
-                    session_id=session_id,
-                    turn=_turn + 1,
-                    messages=messages,
-                    system_prompt=system_prompt,
-                    tools=_tool_schemas,
-                    user_message=user_message,
-                    ctx=ctx,
-                )
-            except Exception as exc:  # pragma: no cover
-                print(
-                    f"[context-check] ⚠️ check failed: {exc}",
-                    file=sys.stderr, flush=True,
-                )
-
         # ── 预留收尾轮：注入一条框架消息，并要求**不带工具** · Close-out turn ──
         # 顺序：先追加 nudge（模型这一轮就能看到「只说话、别调工具」），再发请求。
         # nudge 只注入一次（后续收尾轮不再重复占位）—— 它是提示，不是对话。
@@ -2791,11 +3224,86 @@ async def _agent_loop_outcome_impl(
                     model_name=model_name,
                 )
 
+        # ── 回合内压缩（GitHub #333 · 主修）──────────────────────────────────
+        # 位置：``llm.chat()`` 前、**溢出闸之前**。估算与预算闸**同一份**
+        # （system + messages + 本轮 tool schemas）；超过 ``threshold_tokens``
+        # 且策略允许 ⇒ 压缩历史：摘要进 system 提示**尾段**（单一「历史摘要」区，
+        # 多次压缩合并保留旧摘要），messages 只留头 head 轮 + 尾 protect_last_n
+        # 轮整轮（tool_call/tool_result 配对不被拆散）。策略关 / disabled_reason
+        # 非空 ⇒ 压缩器一次都不被调用（行为逐字不变）。
+        _turn_tools = None if _is_closeout else _tool_schemas
+        _budget_check: ContextBudgetCheck | None = None
+        if _run_budget.ok:
+            _budget_check = check_context_budget(
+                messages,
+                system_prompt,
+                _turn_tools,
+                context_length=_run_budget.context_length,
+                max_tokens=_run_budget.max_tokens,
+                window_source=_run_budget.window_source,
+            )
+            _comp_messages, _comp_summary, _comp_post = (
+                await _in_loop_compressor.maybe_compress(
+                    turn=_turn + 1,
+                    messages=messages,
+                    system_base=_system_prompt_base,
+                    turn_tools=_turn_tools,
+                    check=_budget_check,
+                    fallback_latest=user_message,
+                )
+            )
+            if _comp_post is not None:
+                messages = _comp_messages
+                _history_summary = _comp_summary
+                system_prompt = _compose_history_summary(
+                    _system_prompt_base, _history_summary
+                )
+                _budget_check = _comp_post
+                _last_estimate_logged = _budget_check.estimated_tokens
+            elif _last_estimate_logged is None:
+                _last_estimate_logged = int(_budget_check.estimated_tokens or 0)
+            else:
+                _est_now = int(_budget_check.estimated_tokens or 0)
+                _est_prev = int(_last_estimate_logged or 0)
+                if (
+                    _est_prev > 0
+                    and abs(_est_now - _est_prev) / _est_prev
+                    > IN_LOOP_ESTIMATE_LOG_RATIO
+                ):
+                    print(
+                        f"[loop] 📐 context estimate turn {_turn + 1}: "
+                        f"{_est_now} tokens (prev {_est_prev}, "
+                        f"{(_est_now - _est_prev) / _est_prev * 100:+.0f}%, "
+                        f"threshold {_run_budget.threshold_tokens})",
+                        flush=True,
+                    )
+                    _last_estimate_logged = _est_now
+
+        # ── P1 捕获点：llm.chat() 前对比模型上下文与日志 ──
+        # 放在回合内压缩**之后** ⇒ checker 看到的是压缩后的最终上下文，
+        # 压缩裁剪有 compression_batches 台账为证，不会被误报成上下文泄漏。
+        # Capture point: compare model-visible context against the log.
+        if _context_checker is not None:
+            try:
+                _context_checker.check_before_chat(
+                    session_id=session_id,
+                    turn=_turn + 1,
+                    messages=messages,
+                    system_prompt=system_prompt,
+                    tools=_tool_schemas,
+                    user_message=user_message,
+                    ctx=ctx,
+                )
+            except Exception as exc:  # pragma: no cover
+                print(
+                    f"[context-check] ⚠️ check failed: {exc}",
+                    file=sys.stderr, flush=True,
+                )
+
         # ── 上下文预算闸（llm.chat() 前，所有 turn 含 closeout 都查）──────────
         # 估算覆盖 system prompt + 整份 messages（含 tool_result / tool_calls）
         # + 本次请求实际携带的 tool schemas。超限 ⇒ 不调用 provider，
         # 结构化异常出口（EXIT_CONTEXT_OVERFLOW）并说明数字与窗口来源。
-        _turn_tools = None if _is_closeout else _tool_schemas
         if not _run_budget.ok:
             _unresolved_meta: dict[str, Any] = {
                 "estimated_tokens": 0,
@@ -2829,14 +3337,9 @@ async def _agent_loop_outcome_impl(
                 max_turns - (_turn + 1),
                 _unresolved_meta,
             )
-        _budget_check = check_context_budget(
-            messages,
-            system_prompt,
-            _turn_tools,
-            context_length=_run_budget.context_length,
-            max_tokens=_run_budget.max_tokens,
-            window_source=_run_budget.window_source,
-        )
+        # 到这里 ``_run_budget.ok`` 必为真（否则上面已 fail-closed 返回）⇒ 回合内
+        # 压缩块已算过 ``_budget_check``（压缩生效 ⇒ 压缩后的 after_check）。
+        assert _budget_check is not None
         if _budget_check.overflow:
             _budget_meta = _budget_check.to_json()
             print(
@@ -3469,10 +3972,14 @@ async def _agent_loop_outcome_impl(
                 if not _steer_note_applied:
                     _steer_note_applied = True
                     _steer_note = steer_channel_note()
-                    system_prompt = (
-                        f"{system_prompt}\n\n{_steer_note}"
-                        if system_prompt
+                    # 基础提示追加 + 重新拼接「历史摘要」尾段（有摘要时摘要仍留尾段）。
+                    _system_prompt_base = (
+                        f"{_system_prompt_base}\n\n{_steer_note}"
+                        if _system_prompt_base
                         else _steer_note
+                    )
+                    system_prompt = _compose_history_summary(
+                        _system_prompt_base, _history_summary
                     )
                 print(
                     f"[steer] 📨 injected mid-turn message into turn {_turn + 1} "
