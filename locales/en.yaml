@@ -549,6 +549,10 @@ loop:
   # replaces the blank reply (the raw malformed text is never delivered).
   malformed_text_retry: "[framework-reminder] Your last message wrote reasoning text or tool-call markup as plain content with no real tool call (tool_calls=0): nothing was executed and that text is not delivered as the final answer. Now do one of two things: call the real tool through the tool-call interface, or answer in plain text."
   malformed_text_only: "⚠️ This turn returned reasoning text or a pseudo tool-call format with no real tool call, so the intended work did not run and that text is not shown as an answer. Please send your message again — if it keeps happening, try rephrasing or shortening the request."
+  # Same malformed exit (GitHub #286) but the run ALREADY executed tools (count > 0) —
+  # saying "the intended work did not run" would be false; tell the user to review
+  # what already took effect and use "continue" to get the missing conclusion.
+  malformed_text_only_after_tools: "⚠️ This run already executed {tool_count} tool call(s) and those changes are live, but its final model turn returned reasoning text or a pseudo tool-call format with no real tool call, so that text is not shown as an answer. Please check the part that already took effect; reply \"continue\" and I will finish the conclusion from the current state."
   # 异常出口信封（⏸ / ⏹）· abnormal-exit envelope（**绝不含完成标识**）
   exit_max_turns_notice: "⏸ Turn budget exhausted ({max_turns} turns used) — what follows is progress, not a final answer."
   exit_interrupted_notice: "⏹ Stopped — what follows is progress, not a final answer."

@@ -5054,6 +5054,9 @@ class GatewayCore:
                 # 畸形 content 拒交付（GitHub #191）也走这条替代路径：
                 # 带 stop_reason ⇒ 文案说「畸形文本被拒」而不是「模型返回空内容」。
                 stop_reason=result.get("stop_reason") or "",
+                # GitHub #286：已执行过工具 ⇒ 文案改说「已生效的部分请核对」，
+                # 不再说「the intended work did not run」（那是假话）。
+                tool_count=sum(int(v) for v in _tool_counts.values()),
             )
             if _empty_note:
                 result["response"] = _empty_note
