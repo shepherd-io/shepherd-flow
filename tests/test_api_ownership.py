@@ -423,6 +423,87 @@ def test_confirm_expired_request_is_410(world: World) -> None:
     assert response.payload["code"] == "request_expired"
 
 
+def test_get_request_derives_expired_without_writing(world: World) -> None:
+    """#320：过期的 ``pending`` 读面如实报 ``expired`` —— 且读本身不改库、不落事件。"""
+    agent_token = _unbound_agent_token(world)
+    owner_token = _human_token(world)
+    with ownership.OwnershipStore() as store:
+        request_id, _token = store.request_binding(
+            AGENT, OWNER, idempotency_key="idem-expired-read-0001", ttl_seconds=0
+        )
+
+    target = f"/v1/agent-ownership/requests/{request_id}"
+    as_agent = _call(world, "GET", target, token=agent_token)
+    assert as_agent.status == 200, as_agent.payload
+    assert as_agent.payload["status"] == "expired"
+    assert as_agent.payload["decided_at"] == "", "读面派生不落账"
+
+    as_owner = _call(world, "GET", target, token=owner_token)
+    assert as_owner.status == 200, as_owner.payload
+    assert as_owner.payload["status"] == "expired"
+
+    # 读没写：库里仍是 pending、没有第二条事件（落账只发生在写路径）
+    with ownership.OwnershipStore() as store:
+        row = store.get_request(request_id)
+        actions = [event["action"] for event in store.list_events(AGENT)]
+    assert row is not None
+    assert row.status == "pending"
+    assert actions == ["request"]
+
+
+def test_get_request_keeps_pending_for_a_live_request(world: World) -> None:
+    agent_token = _unbound_agent_token(world)
+    created = _request(world, agent_token)
+
+    response = _call(
+        world,
+        "GET",
+        f"/v1/agent-ownership/requests/{created.payload['request_id']}",
+        token=agent_token,
+    )
+    assert response.status == 200, response.payload
+    assert response.payload["status"] == "pending"
+
+
+def test_rerequest_after_expiry_with_same_key_returns_a_live_request(world: World) -> None:
+    """#320：过期后同 ``Idempotency-Key`` 再申请 ⇒ 202 新的活请求，旧请求读作 expired。
+
+    「死请求」的两个出口都在这一条里：读面（expired 而不是 pending）与写面
+    （不再回放死请求）；确认新请求后流程照常走通。
+    """
+    agent_token = _unbound_agent_token(world)
+    owner_token = _human_token(world)
+    with ownership.OwnershipStore() as store:
+        old_id, _old_token = store.request_binding(
+            AGENT, OWNER, idempotency_key="idem-ownership-0001", ttl_seconds=0
+        )
+        old = store.get_request(old_id)
+
+    assert old is not None
+    created = _request(world, agent_token)  # 同 helper 缺省键 "idem-ownership-0001"
+    assert created.status == 202, created.payload
+    payload = created.payload or {}
+    assert payload["request_id"] != old_id, "过期请求不能原样回放"
+    assert len(payload["claim_token"]) > 20, "新请求要给新 claim_token"
+    assert payload["expires_at"] > old.expires_at
+
+    old_view = _call(
+        world, "GET", f"/v1/agent-ownership/requests/{old_id}", token=agent_token
+    )
+    assert old_view.status == 200, old_view.payload
+    assert old_view.payload["status"] == "expired"
+
+    confirmed = _call(
+        world,
+        "POST",
+        f"/v1/agent-ownership/requests/{payload['request_id']}/confirm",
+        token=owner_token,
+        body={},
+    )
+    assert confirmed.status == 200, confirmed.payload
+    assert confirmed.payload["status"] == "active"
+
+
 def test_confirm_unknown_request_is_404(world: World) -> None:
     owner_token = _human_token(world)
 

@@ -358,6 +358,60 @@ def test_bootstrap_request_get_visibility_is_still_self_only(world, env):
     assert wrong_path.payload["details"]["reason"] == "agent_uid_mismatch"
 
 
+def _expire_request(identity_db: str, request_id: str) -> None:
+    """把一条请求的 ``expires_at`` 拨到过去（= TTL 到了；行仍是 pending）。"""
+    conn = sqlite3.connect(identity_db)
+    try:
+        conn.execute(
+            "UPDATE agent_ownership_requests SET expires_at = '2000-01-01 00:00:00'"
+            " WHERE request_id = ?",
+            (request_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_expired_request_recovers_with_same_key_and_exchange_completes(world, env):
+    """#320 端到端：申请过期 ⇒ 读面 ``expired``（不是 ``pending``）⇒ 同键重开拿到活请求
+    ⇒ owner 确认 ⇒ bootstrap exchange 照常换到短票。
+
+    申报方（如 workbench）的换票入口正是按读面状态决定答「等确认」还是「已过期」：
+    读面如实报 ``expired`` 之后，agent 才能判断并重新发起，而不是被 409 卡死。
+    """
+    uid, bootstrap = enroll(world)
+    owner_uid, owner_token = make_owner(world)
+
+    created = post_request(world, bootstrap, uid, owner_uid, key="idem-93b-expired")
+    assert created.status == 202, created.payload
+    old_id = created.payload["request_id"]
+    old_expires = created.payload["expires_at"]
+
+    _expire_request(env, old_id)
+
+    # 读面如实报过期（修复前这里恒是 pending）
+    viewed = call(
+        world, "GET", f"/v1/agent-ownership/requests/{old_id}", token=bootstrap
+    )
+    assert viewed.status == 200, viewed.payload
+    assert viewed.payload["status"] == "expired"
+
+    # 同 Idempotency-Key 重开 ⇒ 新的可用请求（新 id + 新 expires_at + 新 claim_token）
+    again = post_request(world, bootstrap, uid, owner_uid, key="idem-93b-expired")
+    assert again.status == 202, again.payload
+    new_id = again.payload["request_id"]
+    assert new_id != old_id
+    assert again.payload["claim_token"]
+    assert again.payload["expires_at"] >= old_expires
+
+    confirmed = confirm(world, new_id, owner_token)
+    assert confirmed.status == 200, confirmed.payload
+
+    ticket = exchange(world, bootstrap)
+    assert ticket.status == 200, ticket.payload
+    assert ticket.payload["uid"] == uid
+
+
 # ── 3. 普通业务凭据 exchange：仅 revision 匹配可用 ──────────────────────
 
 
