@@ -5338,6 +5338,31 @@ def _reclaim_avatar_orphans(session_manager: "SessionManager") -> None:
         logger.error("GatewayCore: avatar orphan reclaim failed at startup: %s", exc)
 
 
+def _reconcile_scope_profiles(
+    *,
+    bound_profile: str | None,
+    profile_names: list[str] | None,
+    default_profile: str,
+) -> tuple[str, ...]:
+    """本进程负责对账的 profile 集合（GitHub #301）· Profiles this gateway reconciles.
+
+    - 独立模式（``mode='standalone'``）：``bound_profile`` —— 只对账本进程服务的
+      profile；重启任意 gateway / web runner 不再把其他 profile 的在途回合误标中断。
+    - 共享模式：``profile_names``（本网关托管的 profile 集合），兜底
+      ``default_profile``；都没有 ⇒ 空元组 ⇒ ``TurnJournal`` 不对账任何行
+      （fail-closed：N 个网关 + web runner 共享同一个 ``runtime.db``，绝不做
+      进程全局扫描）。
+    """
+    if bound_profile:
+        return (str(bound_profile),)
+    names = tuple(str(p) for p in (profile_names or []) if str(p).strip())
+    if names:
+        return names
+    if default_profile:
+        return (str(default_profile),)
+    return ()
+
+
 def create_gateway(
     adapter: PlatformAdapter,
     *,
@@ -5406,7 +5431,17 @@ def create_gateway(
     _reclaim_avatar_orphans(session_manager)
     # 在途回合台账（GitHub #172）：启动时把残留 in_flight 行对账成 interrupted
     # （上一进程被硬杀 / 来不及 flush 的回合）—— 下一回合据此提示「可能有半成品」。
-    turn_journal = TurnJournal(_runtime_db, reconcile=True)
+    # 作用域与陈旧窗口（GitHub #301）：只对账本进程负责的 profile，且只处理
+    # updated_at 超过保守窗口的残行（多进程共享 runtime.db，绝不做全局扫描）。
+    turn_journal = TurnJournal(
+        _runtime_db,
+        reconcile=True,
+        reconcile_profiles=_reconcile_scope_profiles(
+            bound_profile=bound_profile,
+            profile_names=profile_names,
+            default_profile=default_profile,
+        ),
+    )
     markdown_compat = MarkdownCompat()
     assembler = ContextAssembler(
         context_builder=context_builder,
