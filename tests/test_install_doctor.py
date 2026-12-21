@@ -54,6 +54,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from shepherd.migration_runner import MEMORY_SCHEMA_MAX, bootstrap_memory_db
 from shepherd.security import roles
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -304,7 +305,15 @@ def _healthy_world(root: Path, profile: str = "demo") -> tuple[Path, Path, Path]
         unit_dir, "shepherd-listener.service", profile, home, shepherd_home=shepherd_home
     )
     _enable_link(unit_dir, unit.name)
-    _write_db(shepherd_home / "data" / "memory.db", list(range(1, _mig_count() + 1)))
+    # memory.db 的账本止于**载体基线** MEMORY_SCHEMA_MAX（016+ 归别的载体）——
+    # 旧夹具写「1.. 全部文件数」，那正是 #280 的误解本身；同时带上 001/010 建的
+    # 旧单库表（sessions / cron_jobs），让「016+ 命中本库已有表」这一假阳性形态
+    # 留在夹具里（否则修不修都是绿）。
+    _write_db(
+        shepherd_home / "data" / "memory.db",
+        list(range(1, MEMORY_SCHEMA_MAX + 1)),
+        tables=("sessions", "cron_jobs"),
+    )
     return home, shepherd_home, unit_dir
 
 
@@ -710,6 +719,127 @@ def test_db_without_schema_version_is_ok(tmp_path):
     proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
     out = _out(proc)
     assert "[OK]   F2 迁移一致 — runtime.db: 非迁移系统管理（自带 schema）" in out, out
+
+
+# ══════════════════════════════════════════════════════════════════════
+# F2 · #280：memory.db 的判据走载体基线 MEMORY_SCHEMA_MAX（016+ 不属本库）
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _f2_fix_hint(proc: subprocess.CompletedProcess, label: str = "F2 迁移一致") -> str:
+    """取某项检查**紧跟着**的「修复:」那一行（没有 ⇒ 空串）。"""
+    lines = _out(proc).splitlines()
+    for i, ln in enumerate(lines):
+        if ln.startswith(("[OK]", "[WARN]", "[FAIL]")) and f" {label} " in ln:
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            return nxt if "修复:" in nxt else ""
+    raise AssertionError(f"输出里没有检查项 {label!r}:\n{_out(proc)}")
+
+
+def _memory_world(root: Path, *, versions, tables=(), db_name: str = "memory.db") -> Path:
+    """只带一个库的最小世界（F2 专用）：home + data/<db_name>，落点 = 本仓。"""
+    home = root / "home"
+    shep = home / ".shepherd"
+    shep.mkdir(parents=True)
+    _write_profile_yaml(shep, "demo")
+    _write_env(shep / "shared.env", ["SHEPHERD_API_KEY=x"])
+    _write_db(shep / "data" / db_name, list(versions), tables=tables)
+    return home
+
+
+def _doctor_f2(tmp_path: Path, home: Path) -> tuple[subprocess.CompletedProcess, str]:
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--unit-dir", tmp_path / "units", home=home
+    )
+    return proc, _line(proc, "F2 迁移一致")
+
+
+def test_fresh_memory_db_from_bootstrap_is_ok_not_fail(tmp_path):
+    """#280：``bootstrap_memory_db()`` 建出的 fresh memory.db ⇒ F2 只认载体基线，报 15/15 OK。
+
+    这个库的账本正是 1..``MEMORY_SCHEMA_MAX``，且 001/010 建的旧单库表
+    （``sessions`` / ``cron_jobs``）还在 —— 016+ 的迁移文件按名字命中它们。改动前
+    F2 拿账本 15 对迁移目录文件数判「滞后」，再被这些命中算成 inscope>0 ⇒ FAIL +
+    建议 ``run_all()``（那会把别的载体的 DDL 写进 memory.db，见 #280）。
+    """
+    home = tmp_path / "home"
+    shep = home / ".shepherd"
+    shep.mkdir(parents=True)
+    _write_profile_yaml(shep, "demo")
+    _write_env(shep / "shared.env", ["SHEPHERD_API_KEY=x"])
+    db = shep / "data" / "memory.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    bootstrap_memory_db(str(db))
+    conn = sqlite3.connect(str(db))
+    versions = [r[0] for r in conn.execute("SELECT version FROM schema_version ORDER BY version")]
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    conn.close()
+    assert versions == list(range(1, MEMORY_SCHEMA_MAX + 1)), versions
+    assert {"sessions", "cron_jobs"} <= tables, tables
+
+    proc, line = _doctor_f2(tmp_path, home)
+    assert line.startswith("[OK]"), _out(proc)
+    assert f"memory.db: schema_version {MEMORY_SCHEMA_MAX}/{MEMORY_SCHEMA_MAX}" in line, line
+    assert not any(ln.startswith("[FAIL] F2") for ln in _out(proc).splitlines()), _out(proc)
+
+
+def test_legacy_memory_db_at_carrier_baseline_is_ok_not_fail(tmp_path):
+    """#280：legacy memory.db（账本 1..15 + 旧单库表 sessions/cron_jobs）同样报 15/15 OK。"""
+    tables = ("sessions", "cron_jobs", "messages", "requirement_tickets")
+    home = _memory_world(tmp_path, versions=range(1, MEMORY_SCHEMA_MAX + 1), tables=tables)
+    proc, line = _doctor_f2(tmp_path, home)
+    assert line.startswith("[OK]"), _out(proc)
+    assert f"{MEMORY_SCHEMA_MAX}/{MEMORY_SCHEMA_MAX}" in line, line
+    assert "run_all()" not in _f2_fix_hint(proc)
+
+
+def test_memory_db_without_ledger_stays_unmanaged_ok(tmp_path):
+    """还没记账本的 legacy memory.db（只有自愈表）⇒ 照旧「非迁移系统管理」OK，不 FAIL。"""
+    home = tmp_path / "home"
+    shep = home / ".shepherd"
+    shep.mkdir(parents=True)
+    _write_profile_yaml(shep, "demo")
+    _write_env(shep / "shared.env", ["SHEPHERD_API_KEY=x"])
+    db = shep / "data" / "memory.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    proc, line = _doctor_f2(tmp_path, home)
+    assert line.startswith("[OK]"), _out(proc)
+    assert "memory.db: 非迁移系统管理" in line, line
+
+
+def test_memory_db_ledger_past_baseline_is_fail_without_run_all_hint(tmp_path):
+    """账本越过载体基线（1..16，被无上限 run_all() 写过）⇒ FAIL，修复提示不再是 run_all()。"""
+    home = _memory_world(tmp_path, versions=range(1, MEMORY_SCHEMA_MAX + 2), tables=("memories",))
+    proc, line = _doctor_f2(tmp_path, home)
+    assert line.startswith("[FAIL]"), line
+    assert "越过载体基线" in line, line
+    hint = _f2_fix_hint(proc)
+    assert "bootstrap_memory_db" in hint, hint
+    assert "MigrationRunner(" not in hint, hint
+
+
+def test_memory_db_lag_inside_baseline_hint_is_ceiling_bounded(tmp_path):
+    """载体基线内真滞后（账本 1..14，缺 015）⇒ FAIL，修复命令带 max_version=载体基线。"""
+    home = _memory_world(tmp_path, versions=range(1, MEMORY_SCHEMA_MAX), tables=("memories",))
+    proc, line = _doctor_f2(tmp_path, home)
+    assert line.startswith("[FAIL]"), line
+    assert f"{MEMORY_SCHEMA_MAX - 1}/{MEMORY_SCHEMA_MAX}" in line, line
+    hint = _f2_fix_hint(proc)
+    assert "max_version=MEMORY_SCHEMA_MAX" in hint, hint
+    assert ".run_all()'" not in hint, hint
+
+
+def test_ceiling_only_applies_to_memory_db(tmp_path):
+    """载体基线上限只对 memory.db 生效：别的 ledgered 库照旧按「全部迁移文件」判滞后。"""
+    home = _memory_world(tmp_path, versions=range(1, 4), tables=("memories",), db_name="other.db")
+    _, line = _doctor_f2(tmp_path, home)
+    assert line.startswith("[FAIL]"), line
+    assert "other.db" in line, line
+    assert f"3/{_mig_count()}" in line, line
 
 
 # ══════════════════════════════════════════════════════════════════════

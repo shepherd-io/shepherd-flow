@@ -2291,11 +2291,18 @@ else:
       #   · 后续迁移的载体表**不在本库** ⇒ 只是早期单库时代的基线残留（生产由
       #     各模块 ensure_schema 自愈）⇒ WARN，且**不能**建议 run_all()（会 ALTER
       #     一张本库没有的表 ⇒ 直接报错）。
+      # memory.db 另有**载体基线**（migration_runner.MEMORY_SCHEMA_MAX）：它的账本
+      # 合法上限就是 15，016+ 的文件讲的是别的载体对象 —— 只统计基线内的迁移
+      # （否则「账本 15 对文件数 50」+ 016 提到旧单库表 sessions / cron_jobs 会
+      # 把每个健康的 memory.db 误判成滞后，并建议 run_all()，见 #280）。上限值从
+      # migration_runner.py 源码里读（单一真源，bash 不另抄数字）；只有
+      # basename=memory.db 才套它，别的库口径不变。
       for db in "${dbs[@]}"; do
         val="$("$sqltool" -c '
 import glob, os, re, sqlite3, sys
 
 db, mig_dir = sys.argv[1], sys.argv[2]
+runner_py = sys.argv[3] if len(sys.argv) > 3 else ""
 PATTERNS = (
     re.compile(r"create\s+table(?:\s+if\s+not\s+exists)?\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)", re.I),
     re.compile(r"alter\s+table\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)", re.I),
@@ -2326,8 +2333,27 @@ try:
         tables = {r[0].lower() for r in conn.execute("SELECT name FROM sqlite_master WHERE type = ?", ("table",))}
         top = max(applied) if applied else 0
         loops = sum(1 for v in range(1, top + 1) if v not in set(applied))
+        # memory.db 的合法目标只到**载体基线**（migration_runner.MEMORY_SCHEMA_MAX）：
+        # 016+ 的文件讲的是别的载体对象（sessions / cron_* → runtime.db，
+        # requirement_* → flow.db）。不设上限就会把「账本 15 对文件数 50」误判成
+        # 滞后，还会拿别的载体的表当「本库已有」的依据。上限从 migration_runner.py
+        # 源码里读（单一真源，bash 不另抄数字）；读不到 ⇒ 保持旧口径（不猜）。
+        ceiling = None
+        if os.path.basename(db) == "memory.db" and runner_py:
+            try:
+                with open(runner_py, encoding="utf-8", errors="replace") as fh:
+                    hit = re.search(r"^MEMORY_SCHEMA_MAX\s*=\s*(\d+)", fh.read(), re.M)
+                ceiling = int(hit.group(1)) if hit else None
+            except OSError:
+                ceiling = None
+        if ceiling is None:
+            scoped = sorted(files)
+            over = 0
+        else:
+            scoped = [v for v in sorted(files) if v <= ceiling]
+            over = sum(1 for v in applied if v > ceiling)
         inscope = 0
-        for ver in sorted(files):
+        for ver in scoped:
             if ver <= top:
                 continue
             try:
@@ -2339,11 +2365,12 @@ try:
                 want.update(m.group(1).lower() for m in pat.finditer(text))
             if want & tables:
                 inscope += 1
-        print("applied=%d total=%d inscope=%d gaps=%d" % (top, len(files), inscope, loops))
+        print("applied=%d total=%d inscope=%d gaps=%d over=%d ceiling=%d" % (
+            top, len(scoped), inscope, loops, over, ceiling or 0))
     conn.close()
 except Exception:
     print("error")
-' "$db" "$mig_dir" 2>/dev/null || true)"
+' "$db" "$mig_dir" "$(dirname "$mig_dir")/migration_runner.py" 2>/dev/null || true)"
         case "$val" in
           unmanaged)
             doctor_ok "$(bi "F2 迁移一致" "F2 migrations consistent")" "$(bi "${db##*/}: 非迁移系统管理（自带 schema）" "${db##*/}: not managed by migrations (own schema)")" ;;
@@ -2351,25 +2378,52 @@ except Exception:
             f_applied="${val#applied=}"; f_applied="${f_applied%% *}"
             f_total="${val#*total=}"; f_total="${f_total%% *}"
             f_scope="${val#*inscope=}"; f_scope="${f_scope%% *}"
-            f_gaps="${val#*gaps=}"
+            f_gaps="${val#*gaps=}"; f_gaps="${f_gaps%% *}"
+            f_more="${val#*gaps=}"; f_more="${f_more#* }"
+            f_over="${f_more#over=}"; f_over="${f_over%% *}"
+            f_ceiling="${f_more#*ceiling=}"; f_ceiling="${f_ceiling%% *}"
             if [ "$f_gaps" != "0" ]; then
               doctor_fail "$(bi "F2 迁移一致" "F2 migrations consistent")" \
                 "$(bi "${db##*/}: 迁移台账不连续（applied $f_applied/$f_total，缺号 $f_gaps 个）—— 台账被改坏或库来路不明" "${db##*/}: migration ledger has gaps (applied $f_applied/$f_total, $f_gaps missing) — the ledger was corrupted or the DB is of unknown origin")" \
                 "$fixpy -c 'import sqlite3;print(sqlite3.connect(\"file:$db?mode=ro\",uri=True).execute(\"select * from schema_version\").fetchall())'"
+            elif [ "$f_ceiling" != "0" ] && [ "$f_over" != "0" ]; then
+              # 账本越过载体基线（memory.db 的合法目标止于 MEMORY_SCHEMA_MAX）：
+              # 多半是跑过无上限 run_all()，把别的载体的 DDL 记进了本库。不再建议 run_all()。
+              doctor_fail "$(bi "F2 迁移一致" "F2 migrations consistent")" \
+                "$(bi "${db##*/}: 账本越过载体基线（schema_version $f_applied > 基线 $f_ceiling，其中 $f_over 条属别的载体）—— 库里被写进了别的载体的迁移记录（多半是跑过无上限 run_all()）" "${db##*/}: the ledger runs past its carrier baseline (schema_version $f_applied > baseline $f_ceiling, $f_over entries belong to other carriers) — foreign-carrier migrations were recorded here (most likely an unbounded run_all())")" \
+                "$(bi "备份该库后按载体重建：新库由 bootstrap_memory_db() 首启，再把 memories 等本载体数据迁回；不要对 memory.db 跑无上限 run_all()" "back the DB up and rebuild it per carrier: a fresh one is bootstrapped by bootstrap_memory_db(), then move this carrier's data (memories, ...) back; never run an unbounded run_all() on memory.db")"
             elif [ "$f_applied" -gt "$f_total" ]; then
               doctor_fail "$(bi "F2 迁移一致" "F2 migrations consistent")" \
                 "$(bi "${db##*/}: schema_version 超前（$f_applied > 文件数 $f_total）—— 库来自更新的检出" "${db##*/}: schema_version runs ahead ($f_applied > $f_total files) — the DB comes from a newer checkout")" \
                 "$(bi "git -C $INSTALL_DIR pull --ff-only（或把库与该版本对齐）" "git -C $INSTALL_DIR pull --ff-only (or align the DB with this version)")"
             elif [ "$f_applied" -eq "$f_total" ]; then
-              doctor_ok "$(bi "F2 迁移一致" "F2 migrations consistent")" "${db##*/}: schema_version $f_applied/$f_total"
+              if [ "$f_ceiling" != "0" ]; then
+                doctor_ok "$(bi "F2 迁移一致" "F2 migrations consistent")" "$(bi "${db##*/}: schema_version $f_applied/$f_total（载体基线 $f_ceiling；016+ 属别的载体，不计入）" "${db##*/}: schema_version $f_applied/$f_total (carrier baseline $f_ceiling; 016+ belongs to other carriers and is out of scope)")"
+              else
+                doctor_ok "$(bi "F2 迁移一致" "F2 migrations consistent")" "${db##*/}: schema_version $f_applied/$f_total"
+              fi
             elif [ "$f_scope" -gt 0 ]; then
-              doctor_fail "$(bi "F2 迁移一致" "F2 migrations consistent")" \
-                "$(bi "${db##*/}: 迁移滞后（已应用 $f_applied/$f_total），且后续迁移要改**本库已有**的表 ⇒ 库里缺列/表" "${db##*/}: migrations lag (applied $f_applied/$f_total) and later ones alter tables that already exist here ⇒ columns/tables are missing")" \
-                "$fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'"
+              if [ "$f_ceiling" != "0" ]; then
+                # 载体基线内真滞后：只补跑 <= 基线的迁移（与 bootstrap_memory_db() 同一个上限），
+                # 绝不给无上限 run_all()（016+ 会往 memory.db 写别的载体的 DDL）。
+                doctor_fail "$(bi "F2 迁移一致" "F2 migrations consistent")" \
+                  "$(bi "${db##*/}: 载体基线内迁移滞后（已应用 $f_applied/$f_total，合法目标止于 $f_ceiling），且后续迁移要改**本库已有**的表 ⇒ 库里缺列/表" "${db##*/}: migrations lag inside the carrier baseline (applied $f_applied/$f_total, the legal target ends at $f_ceiling) and later ones alter tables that already exist here ⇒ columns/tables are missing")" \
+                  "$(bi "重启网关一次由模块自愈补齐（ImprintBackend._init_db）；确要显式补跑载体基线内的迁移: $fixpy -c 'from shepherd.migration_runner import MEMORY_SCHEMA_MAX, MigrationRunner; MigrationRunner(\"$db\").run_all(max_version=MEMORY_SCHEMA_MAX)'（不要无上限 run_all()：016+ 会把别的载体的 DDL 写进 memory.db）" "restart the gateway once and let modules self-heal (ImprintBackend._init_db); to explicitly apply migrations inside the carrier baseline: $fixpy -c 'from shepherd.migration_runner import MEMORY_SCHEMA_MAX, MigrationRunner; MigrationRunner(\"$db\").run_all(max_version=MEMORY_SCHEMA_MAX)' (never an unbounded run_all(): 016+ writes other carriers' DDL into memory.db)")"
+              else
+                doctor_fail "$(bi "F2 迁移一致" "F2 migrations consistent")" \
+                  "$(bi "${db##*/}: 迁移滞后（已应用 $f_applied/$f_total），且后续迁移要改**本库已有**的表 ⇒ 库里缺列/表" "${db##*/}: migrations lag (applied $f_applied/$f_total) and later ones alter tables that already exist here ⇒ columns/tables are missing")" \
+                  "$fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'"
+              fi
             else
-              doctor_warn "$(bi "F2 迁移一致" "F2 migrations consistent")" \
-                "$(bi "${db##*/}: 迁移基线停在 $f_applied/$f_total（其后 $((f_total - f_applied)) 个迁移的载体表不在本库 —— 生产由各模块 ensure_schema 自愈，见 migrations/020 头注释）" "${db##*/}: the migration baseline stops at $f_applied/$f_total (the carrier tables of the next $((f_total - f_applied)) migrations are not in this DB — production self-heals through each module's ensure_schema, see the migrations/020 header)")" \
-                "$(bi "若确要补齐本库（一般不必，先确认对象归属）: $fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'" "to bring this DB up to date anyway (usually unnecessary; confirm ownership first): $fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner("$db").run_all()'")"
+              if [ "$f_ceiling" != "0" ]; then
+                doctor_warn "$(bi "F2 迁移一致" "F2 migrations consistent")" \
+                  "$(bi "${db##*/}: 载体基线内还有 $((f_total - f_applied)) 个迁移未应用（已应用 $f_applied/$f_total，合法目标止于 $f_ceiling）—— 缺的表由 bootstrap_memory_db() 首启 / 模块自愈建，运行期不补账本" "${db##*/}: $((f_total - f_applied)) migration(s) inside the carrier baseline are not applied yet (applied $f_applied/$f_total, the legal target ends at $f_ceiling) — bootstrap_memory_db() on first start / module self-heal creates them; the runtime never backfills the ledger")" \
+                  "$(bi "重启网关一次由模块自愈；首启入口是 bootstrap_memory_db()（对无账本的库）—— 不要对 memory.db 跑无上限 run_all()" "restart the gateway once so modules self-heal; first-start entry is bootstrap_memory_db() (for unledgered DBs) — never run an unbounded run_all() on memory.db")"
+              else
+                doctor_warn "$(bi "F2 迁移一致" "F2 migrations consistent")" \
+                  "$(bi "${db##*/}: 迁移基线停在 $f_applied/$f_total（其后 $((f_total - f_applied)) 个迁移的载体表不在本库 —— 生产由各模块 ensure_schema 自愈，见 migrations/020 头注释）" "${db##*/}: the migration baseline stops at $f_applied/$f_total (the carrier tables of the next $((f_total - f_applied)) migrations are not in this DB — production self-heals through each module's ensure_schema, see the migrations/020 header)")" \
+                  "$(bi "若确要补齐本库（一般不必，先确认对象归属）: $fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'" "to bring this DB up to date anyway (usually unnecessary; confirm ownership first): $fixpy -c 'from shepherd.migration_runner import MigrationRunner; MigrationRunner(\"$db\").run_all()'")"
+              fi
             fi ;;
           *)
             doctor_warn "$(bi "F2 迁移一致" "F2 migrations consistent")" "$(bi "${db##*/}: 读不出 schema_version（取不到）" "${db##*/}: schema_version unreadable (unavailable)")" "" ;;
