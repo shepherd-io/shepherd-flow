@@ -179,6 +179,9 @@ async def progress_handler(
             blockers=blockers or [],
             artifacts=artifacts or [],
             estimated_remaining_minutes=estimated_remaining_minutes,
+            # 0.4.2 · #311：完成事件用汇报者作 actor（没身份时由命令层落 system）。
+            actor_uid=_PROFILE or "agent",
+            actor_kind="agent",
         )
     except Exception as e:
         return json.dumps({"error": f"Failed to write progress: {e}"})
@@ -189,13 +192,19 @@ async def progress_handler(
     except KeyError:
         task_after = task
 
-    result = {
+    result: dict[str, Any] = {
         "report_id": report.report_id,
         "task_id": report.task_id,
         "status": report.status,
         "checkpoint_status": report.checkpoint_status,
         "task_current_status": task_after.status,  # ← 更新后状态，不是更新前
     }
+
+    # 0.4.2 · #311：完成路径的自动收口结果（与验收响应同名，只在真正走到收口时出现；
+    # 既有字段一个不改 ⇒ 老调用方兼容）。
+    if report.auto_resolved or report.auto_resolve_skipped:
+        result["auto_resolved"] = bool(report.auto_resolved)
+        result["auto_resolve_skipped"] = report.auto_resolve_skipped
 
     if report.warnings:
         result["warnings"] = report.warnings

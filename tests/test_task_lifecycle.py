@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 
@@ -827,3 +828,227 @@ def test_http_task_settings_fifth_field_and_project_read_expose_switch(http_worl
     assert listed.status == 200, listed.payload
     items = listed.payload.get("items") or listed.payload.get("projects") or []
     assert items and items[0]["auto_resolve_on_last_task"] is False
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 6 · progress 路径完成 Task 对齐验收路径（0.4.2 · #311）
+# ══════════════════════════════════════════════════════════════════════
+
+def _issue_in_progress(world, *, tasks: int = 1) -> tuple[str, list[str]]:
+    """建 Issue（``n`` 个 Task）并 ``commands.start`` 推到 ``in_progress``。"""
+    res = commands.create_issue(
+        _cred(DEV),
+        project_id=PRJ,
+        title="progress 收口用例",
+        phases=[{"title": "P1", "tasks": [{"title": f"T{i + 1}"} for i in range(tasks)]}],
+        path=world["path"],
+    )
+    assert res.ok, res.to_dict()
+    issue_id = res.data["issue_id"]
+    task_ids = [t["id"] for t in res.data["tasks"]]
+    started = commands.start(_cred(MAINT), story_id=issue_id, path=world["path"])
+    assert started.ok, started.to_dict()
+    assert started.data["status"] == "in_progress"
+    return issue_id, task_ids
+
+
+def _event_rows(conn, action: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT actor_uid, resource_type, resource_id, payload_json FROM domain_events"
+        " WHERE action = ? ORDER BY id",
+        (action,),
+    ).fetchall()
+
+
+def test_progress_done_last_task_auto_resolves_issue_and_emits_events(world):
+    """progress 完成最后一个 Task ⇒ 写 resolved + task.resolved + 系统收口 Issue。"""
+    conn = world["conn"]
+    issue_id, task_ids = _issue_in_progress(world, tasks=1)
+    task_id = task_ids[0]
+
+    report = flow_db.write_progress_log(
+        story_id=issue_id,
+        task_id=task_id,
+        status="done",
+        summary="最后一条任务做完了",
+        actor_uid="agent-a",
+        actor_kind="agent",
+    )
+
+    assert report.checkpoint_status == "ok"
+    assert report.auto_resolved is True
+    assert report.auto_resolve_skipped == ""
+
+    task_row = conn.execute(
+        "SELECT status, completed_at, revision FROM flow_tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    assert task_row["status"] == "resolved"
+    assert task_row["completed_at"]
+    issue_row = conn.execute(
+        "SELECT status, resolved_at_ms FROM issues WHERE id = ?", (issue_id,)
+    ).fetchone()
+    assert issue_row["status"] == "resolved"
+    assert int(issue_row["resolved_at_ms"] or 0) > 0
+
+    # ① Task 完成事件：task.resolved（resource=task；actor=汇报者；payload 可追溯）
+    task_events = _event_rows(conn, "task.resolved")
+    assert len(task_events) == 1
+    assert task_events[0]["resource_type"] == "task"
+    assert task_events[0]["resource_id"] == task_id
+    assert task_events[0]["actor_uid"] == "agent-a"
+    task_payload = json.loads(task_events[0]["payload_json"])
+    assert task_payload["task_id"] == task_id
+    assert task_payload["issue_id"] == issue_id
+    assert task_payload["from"] == "open"
+    assert task_payload["to"] == "resolved"
+    assert task_payload["source"] == "progress"
+    assert task_payload["report_id"] == report.report_id
+
+    # ② Issue 自动收口：与验收路径同语义（system actor + reason）
+    issue_events = _event_rows(conn, "issue.resolved")
+    assert len(issue_events) == 1
+    assert issue_events[0]["actor_uid"] == "system"
+    issue_payload = json.loads(issue_events[0]["payload_json"])
+    assert issue_payload["actor"] == "system"
+    assert issue_payload["reason"] == "auto_resolve_on_last_task"
+    assert issue_payload["task_id"] == task_id
+
+
+def test_progress_done_switch_off_keeps_issue_in_progress(world):
+    """开关 OFF ⇒ Task 照样完成 + 发事件，但 Issue 保持 ``in_progress``。"""
+    conn = world["conn"]
+    conn.execute("UPDATE projects SET auto_resolve_on_last_task = 0 WHERE id = ?", (PRJ,))
+    conn.commit()
+    issue_id, task_ids = _issue_in_progress(world, tasks=1)
+
+    report = flow_db.write_progress_log(
+        story_id=issue_id,
+        task_id=task_ids[0],
+        status="done",
+        summary="开关关着",
+    )
+
+    assert report.auto_resolved is False
+    assert report.auto_resolve_skipped == "switch_off"
+    assert conn.execute(
+        "SELECT status FROM flow_tasks WHERE id = ?", (task_ids[0],)
+    ).fetchone()["status"] == "resolved"
+    assert conn.execute(
+        "SELECT status FROM issues WHERE id = ?", (issue_id,)
+    ).fetchone()["status"] == "in_progress"
+    assert len(_event_rows(conn, "task.resolved")) == 1
+    assert len(_event_rows(conn, "issue.resolved")) == 0
+
+
+def test_progress_done_non_last_task_does_not_auto_resolve(world):
+    """非最后一条 Task:只完成自己,不提前收口;全部完成后才收口。"""
+    conn = world["conn"]
+    issue_id, task_ids = _issue_in_progress(world, tasks=2)
+    first, second = task_ids
+
+    report = flow_db.write_progress_log(
+        story_id=issue_id, task_id=first, status="done", summary="先做第一条"
+    )
+    assert report.auto_resolved is False
+    assert report.auto_resolve_skipped == gate_store.CODE_TASKS_NOT_RESOLVED
+    assert conn.execute(
+        "SELECT status FROM issues WHERE id = ?", (issue_id,)
+    ).fetchone()["status"] == "in_progress"
+    assert len(_event_rows(conn, "task.resolved")) == 1
+    assert len(_event_rows(conn, "issue.resolved")) == 0
+
+    final = flow_db.write_progress_log(
+        story_id=issue_id, task_id=second, status="done", summary="最后一条也做完"
+    )
+    assert final.auto_resolved is True
+    assert conn.execute(
+        "SELECT status FROM issues WHERE id = ?", (issue_id,)
+    ).fetchone()["status"] == "resolved"
+    assert len(_event_rows(conn, "task.resolved")) == 2
+    assert len(_event_rows(conn, "issue.resolved")) == 1
+
+
+def test_progress_tool_path_reports_auto_resolve_and_actor(world):
+    """工具入口 story_flow(progress, done) 走同一条收口,响应字段向后兼容。"""
+    conn = world["conn"]
+    issue_id, task_ids = _issue_in_progress(world, tasks=1)
+    from shepherd.tools import story_flow as story_flow_tool
+
+    old_profile = getattr(story_flow_tool, "_PROFILE", "")
+    story_flow_tool.set_profile("agent-a")
+    try:
+        data = json.loads(
+            asyncio.run(
+                story_flow_tool.progress_handler(
+                    story_id=issue_id,
+                    task_id=task_ids[0],
+                    status="done",
+                    summary="工具路径完成",
+                )
+            )
+        )
+    finally:
+        story_flow_tool.set_profile(old_profile)
+
+    assert data["task_current_status"] == "resolved"
+    assert data["auto_resolved"] is True
+    assert data["auto_resolve_skipped"] == ""
+    # 既有字段保持兼容（一个不少、名字不变）
+    for key in ("report_id", "task_id", "status", "checkpoint_status"):
+        assert key in data
+    events = _event_rows(conn, "task.resolved")
+    assert len(events) == 1
+    assert events[0]["actor_uid"] == "agent-a"
+    assert conn.execute(
+        "SELECT status FROM issues WHERE id = ?", (issue_id,)
+    ).fetchone()["status"] == "resolved"
+
+
+def test_progress_done_after_acceptance_resolve_does_not_double_fire(http_world, monkeypatch):
+    """验收路径已自动收口过 ⇒ progress 再报 done 不重复发 issue.resolved / task.resolved。"""
+    w = http_world
+    _project(w, auto_resolve=True)
+    monkeypatch.setattr(flow_db, "DB_PATH", w.db_path)
+    monkeypatch.setattr(flow_db, "FLOW_DB_PATH", w.db_path)
+    dev = _token(w, UID_A, role="developer", owner=OWNER_A)
+    reviewer = _token(w, UID_B, role="maintainer", owner=OWNER_B)
+
+    verdict = _resolve_last_task(w, dev, reviewer)
+    assert verdict["auto_resolved"] is True
+    assert w._conn.execute(
+        "SELECT COUNT(*) FROM domain_events WHERE action = 'issue.resolved'"
+    ).fetchone()[0] == 1
+
+    report = flow_db.write_progress_log(
+        story_id=STORY, task_id=TASK, status="done", summary="验收之后再报一次"
+    )
+    assert report.checkpoint_status == "ok"
+    assert report.auto_resolved is False
+    assert report.auto_resolve_skipped == ""
+    assert w._conn.execute(
+        "SELECT COUNT(*) FROM domain_events WHERE action = 'issue.resolved'"
+    ).fetchone()[0] == 1
+    assert w._conn.execute(
+        "SELECT COUNT(*) FROM domain_events WHERE action = 'task.resolved'"
+    ).fetchone()[0] == 0
+
+
+def test_progress_in_progress_report_emits_no_completion_events(world):
+    """非完成态报告：不发 task.resolved、不碰 Issue 状态（既有行为不变）。"""
+    conn = world["conn"]
+    issue_id, task_ids = _issue_in_progress(world, tasks=1)
+
+    report = flow_db.write_progress_log(
+        story_id=issue_id, task_id=task_ids[0], status="in_progress", summary="还在做"
+    )
+
+    assert report.auto_resolved is False
+    assert report.auto_resolve_skipped == ""
+    assert conn.execute(
+        "SELECT status FROM flow_tasks WHERE id = ?", (task_ids[0],)
+    ).fetchone()["status"] == "in_progress"
+    assert conn.execute(
+        "SELECT status FROM issues WHERE id = ?", (issue_id,)
+    ).fetchone()["status"] == "in_progress"
+    assert _event_rows(conn, "task.resolved") == []
+    assert _event_rows(conn, "issue.resolved") == []
