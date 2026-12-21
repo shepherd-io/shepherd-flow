@@ -290,7 +290,8 @@ schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail c
 | 病因 | 文案说什么 | locale key |
 |---|---|---|
 | 轮次耗尽 | 「轮次预算耗尽」——不是模型空手 | `loop.max_turns_no_text` |
-| 畸形 text-only content 被拒交付（`stop_reason == model_malformed_text_only`） | 推理文本 / 伪工具调用格式没有真实工具调用 ⇒ 未执行、不展示 | `loop.malformed_text_only` |
+| 畸形 text-only content 被拒交付（`stop_reason == model_malformed_text_only`，本轮未执行过工具） | 推理文本 / 伪工具调用格式没有真实工具调用 ⇒ 未执行、不展示 | `loop.malformed_text_only` |
+| 同上，但本轮**已执行过工具**（`tool_count > 0`，GitHub #286） | 已执行 N 次工具调用、改动已生效；最后一步的文本不展示，请核对已生效部分并回复「继续」 | `loop.malformed_text_only_after_tools` |
 | 输出预算被思考吃满（`finish_reason == length`） | 输出预算耗尽 | `loop.empty_budget_exhausted` |
 | 其余空返回 | 真·空 | `loop.empty_genuine` |
 
@@ -350,6 +351,12 @@ XML**（`<read_file">…</read_file>`、`<terminal command>…</terminal>`）放
    与策略收窄同源）或常见伪标签（`tool_call` / `tool_use` / `function_call` …），
    且 ① 有配对闭标签；或 ② 开标签形状畸形（属性位引号 / 裸词 / 自闭合）；
    或 ③ 常见伪标签出现在行首；
+   - **DSML 伪调用（GitHub #286）**：剥代码后的文本里出现 `｜｜DSML｜｜`（或
+     `<|DSML|>` 形态）标记 ⇒ `pseudo_tool_call:dsml` —— DeepSeek DSML 片段的
+     开标签前缀被服务端吃掉后只剩裸 `<terminal>` / `<command>`，收尾标记仍在，
+     这个标记在正常答复里绝不出现；
+   - **无闭标签的嵌套工具标签**：整段以已知工具裸开标签起头、紧跟另一个标签、
+     全程无 `</tool>` ⇒ `pseudo_tool_call:<tool>`（正文里提到标签名不误判）；
 4. 或**整段包装形态**（GitHub #253）：剥掉代码后的整段内容**只**由成对 XML-ish
    标签块组成（前后与块间仅空白）——
    - 块标签属结构包装标签（`<analysis>` / `<summary>` / `<plan>` /
@@ -366,10 +373,15 @@ XML**（`<read_file">…</read_file>`、`<terminal command>…</terminal>`）放
 - **首次命中**（非收尾轮）⇒ 带一条 `[framework-reminder]` steer
   （`loop.malformed_text_retry`）**重试一次**；畸形文本**不写回上下文**
   （in-context 范例会诱发下一次同样输出）；
+  - 预算按**连续**畸形（streak）计（GitHub #286）：后续任一轮有工具**真正
+    执行成功** ⇒ 重置重试预算（恢复后再撞畸形仍可再重试一次）；否则早期
+    用过一次 retry 后，长 run 再撞一次畸形就被直接掐死（55/200 轮、已执行
+    67 次工具的实测事故）。**连续**两次畸形仍 fail-closed，收尾轮不重试；
 - **重试后仍畸形 / 收尾轮命中** ⇒ `exit_reason=empty_content`（既有异常出口语义，
   无 ✅）、`stop_reason=model_malformed_text_only`、`text=""` —— 原始畸形文本
-  **不交付**；网关照旧用 `empty_reply_text(..., stop_reason=…)` 的
-  `loop.malformed_text_only` 文案替代空白；
+  **不交付**；网关照旧用 `empty_reply_text(..., stop_reason=…, tool_count=…)` 的
+  病因文案替代空白：未执行过工具 ⇒ `loop.malformed_text_only`，已执行过工具 ⇒
+  `loop.malformed_text_only_after_tools`（不再说「工作没有执行」）；
 - 命中文本同时**不**进 `_last_content`（预算耗尽兜底的「最后一段非空输出」同样
   不得把畸形文本交出去）；
 - audit：`malformed_text_retry` / `malformed_text_rejected`（`context_snapshot`
