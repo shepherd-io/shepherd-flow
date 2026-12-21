@@ -18,6 +18,10 @@
      错误带机器码 ``error`` + 可读 ``message``；
   6. ⭐ **接线**：工具已进注册表，动作级声明两个都是 ``read_only``，
      且有状态图标 + 中英 ``tool.label.*``（``test_status_reporter`` 的覆盖守卫会咬）。
+  7. ⭐ **灰度门禁**（``knowledge.enabled`` · docs/design/kb-rollout-canary.md §三）：
+     关（默认）⇒ 入口直接返回结构化 ``knowledge_disabled`` 回执
+     （``enabled=false`` / ``reason`` / ``error`` / 可读 ``hint``），
+     **不读文件、不探测目录**；开 ⇒ 上面 1~6 条原行为不变。
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import pytest
 from shepherd import paths as P_paths
 from shepherd.flow import db as flow_db
 from shepherd.flow import project_store
+from shepherd.knowledge import search as kb_search
 from shepherd.knowledge import tool as KT
 from shepherd.locales import LocaleManager
 
@@ -85,9 +90,31 @@ def kb(tmp_path) -> Path:
     return root
 
 
+def _write_flag(home: Path, *, enabled: bool) -> None:
+    """把 ``knowledge.enabled`` 写进临时实例层（``shared.yaml``，live 读）."""
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "shared.yaml").write_text(
+        f"knowledge:\n  enabled: {'true' if enabled else 'false'}\n", encoding="utf-8"
+    )
+
+
+def _use_flag_home(tmp_path: Path, monkeypatch, *, enabled: bool) -> Path:
+    """写开关 + 钉住 ``SHEPHERD_HOME`` / ``SHEPHERD_PROFILE``（读开关的口径唯一）."""
+    home = tmp_path / ("flag-home-on" if enabled else "flag-home-off")
+    _write_flag(home, enabled=enabled)
+    monkeypatch.setenv("SHEPHERD_HOME", str(home))
+    monkeypatch.setenv("SHEPHERD_PROFILE", "test-agent")
+    return home
+
+
 @pytest.fixture()
 def project(tmp_path, monkeypatch) -> str:
-    """临时 ``flow.db`` + 一个项目（真实 ``ensure_schema()`` 建表）."""
+    """临时 ``flow.db`` + 一个项目（真实 ``ensure_schema()`` 建表）.
+
+    同时把灰度开关 ``knowledge.enabled`` 写进**临时实例层**并钉住
+    ``SHEPHERD_HOME`` / ``SHEPHERD_PROFILE``: 本文件断言的「开时行为」必须显式开着，
+    且绝不落到宿主真实配置（口径随环境变）。**关**的那条路在 §7 有自己的用例。
+    """
     path = str(tmp_path / "flow-kb-tool.db")
     monkeypatch.setattr(flow_db, "DB_PATH", path)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", path)
@@ -101,6 +128,7 @@ def project(tmp_path, monkeypatch) -> str:
         conn.commit()
     finally:
         conn.close()
+    _use_flag_home(tmp_path, monkeypatch, enabled=True)
     return "prj-a"
 
 
@@ -257,6 +285,7 @@ def test_view_never_creates_a_knowledge_dir(project, tmp_path):
 
 def test_missing_project_is_an_error_without_root(monkeypatch, tmp_path):
     """没给项目 ⇒ 直接报错；**不回落**当前目录（猜错等于把别人的知识当本项目答案）."""
+    _use_flag_home(tmp_path, monkeypatch, enabled=True)
     monkeypatch.chdir(tmp_path)
 
     result = _call(action="view", project="")
@@ -332,6 +361,8 @@ def test_icon_and_labels_exist_in_both_languages():
             "knowledge.tool_project_required",
             "knowledge.tool_query_required",
             "knowledge.tool_unknown_action",
+            "knowledge.tool_disabled",
+            "knowledge.tool_disabled_hint",
         ):
             assert lm.t(key) != key
 
@@ -366,3 +397,117 @@ def test_tool_module_only_calls_read_side_functions():
     source = Path(KT.__file__).read_text(encoding="utf-8")
     assert "kb_search.resolve_kb_root" in source
     assert "kb_search.search_project" in source
+
+
+# ── 7. 灰度门禁（knowledge.enabled）───────────────────────────────────
+
+
+@pytest.fixture()
+def off(tmp_path, monkeypatch) -> Path:
+    """``knowledge.enabled`` 关（= DEFAULT_CONFIG 的默认值，不写 shared.yaml 也关）."""
+    return _use_flag_home(tmp_path, monkeypatch, enabled=False)
+
+
+def _no_kb_read(*args, **kwargs):  # pragma: no cover - 被调用即失败
+    raise AssertionError("knowledge.enabled 关着时不该碰知识库（读 / 解析路径都不允许）")
+
+
+def _assert_disabled(result: dict, *, action: str) -> None:
+    assert result["status"] == "error"
+    assert result["enabled"] is False
+    assert result["reason"] == "knowledge_disabled"
+    assert result["error"] == KT.ERROR_KB_DISABLED == "knowledge_disabled"
+    assert result["action"] == action
+    assert result["message"] and result["hint"]
+    assert "knowledge.enabled" in result["hint"], "hint 必须说清怎么开启（开关键名）"
+    # 拒绝体不带任何读出来的东西
+    for leaked in ("root", "project_md", "facts", "hits", "warnings"):
+        assert leaked not in result, f"关着时不该返回 {leaked}"
+
+
+def test_disabled_view_refuses_without_reading_anything(off, kb, monkeypatch):
+    """关 ⇒ ``view`` 返回结构化 disabled 回执，且**不读文件 / 不探测目录**."""
+    monkeypatch.setattr(kb_search, "resolve_kb_root", _no_kb_read)
+    monkeypatch.setattr(kb_search, "load_project_md", _no_kb_read)
+    monkeypatch.setattr(kb_search, "load_facts", _no_kb_read)
+
+    _assert_disabled(_call(action="view", project="prj-a"), action="view")
+
+
+def test_disabled_search_refuses_without_reading_anything(off, monkeypatch):
+    """关 ⇒ ``search`` 同样直接拒绝 —— 不调检索器，连路径都不解析."""
+    monkeypatch.setattr(kb_search, "resolve_kb_root", _no_kb_read)
+    monkeypatch.setattr(kb_search, "search_project", _no_kb_read)
+
+    _assert_disabled(
+        _call(action="search", project="prj-a", query="部署"), action="search"
+    )
+
+
+def test_gate_runs_before_project_and_query_validation(off, monkeypatch):
+    """门禁在**入口第一件事**：关着时连 project/query 校验都不走到（不读任何状态）."""
+    monkeypatch.setattr(kb_search, "resolve_kb_root", _no_kb_read)
+
+    _assert_disabled(_call(action="search", project="", query=""), action="search")
+    _assert_disabled(_call(action="", project=""), action="")
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_disabled_message_is_localized_in_both_languages(off, monkeypatch, lang):
+    """两种语言都有文案（走 locales，不在代码里硬编码双写）."""
+    monkeypatch.setenv("SHEPHERD_LANGUAGE", lang)
+    result = _call(action="view", project="prj-a")
+
+    lm = LocaleManager(lang)
+    expected_message = lm.t(
+        "knowledge.tool_disabled", flag="knowledge.enabled", off="false"
+    )
+    expected_hint = lm.t(
+        "knowledge.tool_disabled_hint", flag="knowledge.enabled", on="true"
+    )
+    assert result["message"] == expected_message
+    assert result["hint"] == expected_hint
+    # 占位符必须都被填掉（留一个 {flag} 在回执里就是「提示了个寂寞」）
+    assert "{" not in result["message"] and "{" not in result["hint"]
+    assert "knowledge.enabled" in result["message"]
+    assert "knowledge.enabled" in result["hint"]
+
+
+def test_disabled_message_differs_between_languages(off):
+    """zh 与 en 确实是两份文案（否则「双语」只是抄了同一串）."""
+    zh = LocaleManager("zh").t("knowledge.tool_disabled")
+    en = LocaleManager("en").t("knowledge.tool_disabled")
+    assert zh != en
+
+
+def test_flag_is_live_off_then_on_in_the_same_process(project, bound, kb, tmp_path):
+    """开关 live：同一进程里写配置就翻面 —— 关 ⇒ 拒绝，开 ⇒ 原行为不变（不用重启）."""
+    home = tmp_path / "flag-home-on"
+
+    _write_flag(home, enabled=False)
+    _assert_disabled(_call(action="view", project=bound), action="view")
+
+    _write_flag(home, enabled=True)
+    ok = _call(action="view", project=bound)
+    assert ok["status"] == "ok"
+    assert ok["root"] == str(kb.resolve())
+    hits = _call(action="search", project=bound, query="部署")
+    assert hits["count"] >= 1
+
+
+def test_malformed_flag_value_fails_closed(project, bound, tmp_path):
+    """开关值写坏了（不是布尔）⇒ fail-closed 按「关」处理（不抛、不静默当成开）."""
+    home = tmp_path / "flag-home-on"
+    (home / "shared.yaml").write_text("knowledge:\n  enabled: \"yes\"\n", encoding="utf-8")
+
+    _assert_disabled(_call(action="view", project=bound), action="view")
+
+
+def test_default_config_is_off_so_no_flag_file_means_disabled(tmp_path, monkeypatch):
+    """不写 shared.yaml（空配置根）⇒ 默认关（默认值只有一个来源：DEFAULT_CONFIG）."""
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    monkeypatch.setenv("SHEPHERD_HOME", str(home))
+    monkeypatch.setenv("SHEPHERD_PROFILE", "test-agent")
+
+    _assert_disabled(_call(action="view", project="prj-a"), action="view")

@@ -28,7 +28,9 @@
       与 C3 接线前逐字一致）；``/new`` 也不按项目域封存共享会话。
     - ``knowledge.enabled`` 关 ⇒ :func:`search_knowledge` /
       :func:`scaffold_knowledge` 直接返回 ``enabled=False``，**不调用**检索器 /
-      **不建目录**（零副作用）。
+      **不建目录**（零副作用）；生产读入口 ``knowledge`` 工具
+      （``knowledge/tool.py``）在入口处读 :func:`knowledge_enabled`，关 ⇒ 返回结构化
+      ``knowledge_disabled`` 回执，**不读文件 / 不探测目录**。
     - ``curator.enabled`` 关 ⇒ :func:`curate_knowledge` 直接返回
       ``enabled=False``，收件箱**只进不出**（积压可见，但不改写正式区）。
     - ``gateway.topic_sync.enabled`` 关 ⇒ 不拉历史、不写库、不加标注（C6 语义）。
@@ -36,11 +38,25 @@
     关闭时**留痕**（``logging`` warning，每进程每键一次）—— 关不等于静默。
 
 受门禁的生产入口 · Gated entry points
-    ``knowledge.*`` / ``curator`` 三个模块是**库**（只做一件事，不读开关），
-    生产调用方（将来的工具 / 网关 / cron）必须走本模块的
-    :func:`search_knowledge` / :func:`curate_knowledge` /
-    :func:`scaffold_knowledge` —— 那是唯一会检查开关并记指标的地方。
-    直接 import ``knowledge.search`` 视为绕过灰度（只允许脚手架与测试这么做）。
+    ``knowledge.*`` / ``curator`` 三个模块是**库**（只做一件事，不读开关），门禁都在
+    调用方这一层。生产入口有四处：
+
+    * :func:`search_knowledge` / :func:`curate_knowledge` /
+      :func:`scaffold_knowledge` —— 本模块（唯一会记指标的地方）；
+    * ``knowledge`` 工具（``knowledge/tool.py``）—— 入口第一件事读
+      :func:`knowledge_enabled`（同一个键、同一个 ``agent`` 口径 = 当前 profile），
+      关 ⇒ 返回结构化 ``knowledge_disabled`` 回执，**不读文件 / 不探测目录**；
+      开 ⇒ 才去调 ``knowledge.search`` 的读函数（开时行为与接线前逐字一致）。
+
+    除这四处，直接 import ``knowledge.search`` / ``knowledge.curator`` 视为绕过灰度
+    （只允许脚手架与测试这么做）。
+
+    ⚠️ ``curator.enabled`` 的调用方现状（0.4.1 · 诚实口径）：
+    收件箱整理在框架里**没有**自动调度（网关消息、后台循环、cron 都没接）；
+    唯一的生产调用方是 CLI 按需入口 ``python -m shepherd.rollout curate``
+    （运维可以拿 cron 按需调它）。且 ``curator.agent`` 默认 ``null``、项目又没指派
+    ``curator`` 角色 ⇒ ``curator.run`` 直接 ``skipped_reason=no_curator``（零写入）：
+    **单独把 ``curator.enabled`` 打开是 no-op** —— 必须同时给出整理者。
 
 指标 · Metrics
     ``同步耗时`` / ``飞书 API 失败率`` / ``truncated 次数`` 来自
@@ -156,12 +172,22 @@ def projects_enabled(*, agent: str = "", base_dir: str | None = None) -> bool:
 
 
 def knowledge_enabled(*, agent: str = "", base_dir: str | None = None) -> bool:
-    """知识库脚手架与检索是否启用 · Is project-KB access enabled?"""
+    """知识库脚手架与检索是否启用 · Is project-KB access enabled?
+
+    消费方：``rollout.search_knowledge`` / ``rollout.scaffold_knowledge``，以及生产读入口
+    ``knowledge`` 工具（``knowledge/tool.py`` 在入口第一件事读它；关 ⇒ 结构化拒绝，
+    不读文件、不探测目录）。
+    """
     return flag(KNOWLEDGE_ENABLED, agent=agent, base_dir=base_dir)
 
 
 def curator_enabled(*, agent: str = "", base_dir: str | None = None) -> bool:
-    """收件箱整理是否启用 · Is inbox curation enabled?"""
+    """收件箱整理是否启用 · Is inbox curation enabled?
+
+    ⚠️ 只门禁按需入口 :func:`curate_knowledge`（CLI ``python -m shepherd.rollout curate``）——
+    框架里没有自动调度（0.4.1）。且单独打开它不会让任何事发生：``curator.agent`` 默认
+    ``null``、项目又没指派 ``curator`` 角色 ⇒ 跑一轮也是 ``skipped_reason=no_curator``。
+    """
     return flag(CURATOR_ENABLED, agent=agent, base_dir=base_dir)
 
 

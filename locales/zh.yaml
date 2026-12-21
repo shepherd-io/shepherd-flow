@@ -691,6 +691,12 @@ knowledge:
   tool_query_required: "检索动作必须给检索词，不能为空。"
   tool_unknown_action: "未知动作：{action}。可选「查看」（加载入口文件与事实表）或「检索」（全文检索）。"
   tool_kb_unreadable: "知识库目录在，但入口文件与事实表都读不出来：{details}"
+  # 灰度门禁（knowledge.enabled 关 · docs/design/kb-rollout-canary.md 三）：
+  # 工具在入口就拒绝，一个文件都不读、一个目录都不探测。
+  # 键名 / 布尔字面量经占位符注入（单一真源在 rollout.KNOWLEDGE_ENABLED）——
+  # 中文文案里不硬写英文词（docs/design/i18n.md 运行时单语言）。
+  tool_disabled: "项目知识库未启用（{flag} = {off}），本工具没有读取或检索任何内容。开启该开关后再调用。"
+  tool_disabled_hint: "开启方式：在实例层配置或本智能体的配置里写入 {flag}: {on} —— 开关实时生效，不用重启。"
 
 
 # ── 工作区落点与临时区生命周期 · workspace/lifecycle.py ──────────────────────
