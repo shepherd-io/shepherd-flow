@@ -273,14 +273,27 @@ runtime:
   `context_length` / `window_source` / 分项估算）；文案含数字、来源与「缩小工具
   输出 / 清理历史后重试」的下一步，**不回 dump messages**；审计记
   `decision_type="context_overflow"`，日志一行 `[loop] ⛔ context overflow ...`。
-- **为什么是拒绝而不是就地压缩**：现有 `ContextCompressor` 摘中段 + splice summary
-  对 reasoning replay / prompt cache 不友好 —— #151e 给了显式 opt-in
-  `context.compression.preserve_reasoning_history: true` 让 reasoning-replay 模型族
-  跳过该压缩（默认仍压缩，#167；见 `docs/design/configuration.md` §2.3）；超窗时不压缩、
-  直接结构化拒绝，而不是发请求换 400。
+- **in-loop 压缩先于溢出闸（GitHub #333）**：每次 `llm.chat()` 前（收尾轮同样，在
+  nudge 注入之后、预算闸判定之前）先按同一份估算检查 `estimated_tokens > threshold_tokens`；
+  策略允许（`compression.enabled` 且 `disabled_reason` 为空）时，run 级
+  `_InLoopCompressor` 把中段轮次交给 `ContextCompressor` 生成摘要，摘要进 system 提示
+  尾段的单一「历史摘要」区（多次压缩合并旧摘要，不追加到 messages），messages 只保留
+  头部轮次 + 受保护尾部整轮（`tool_call` / `tool_result` 成对不拆散；`protect_last_n`
+  只数人类消息 + AI 文本结论，另受尾部 token 预算封顶：窗口 2.5%、10K–25K）。
+  两次尝试之间要求估算增长 ≥ `1.25×`，单 run 最多 50 次；压缩无收益即封口，不重复重试。
+  压缩批次记 `compression_batches` 台账，`compression_legality` /
+  `reverse_completeness` 不变量不变。
+- **为什么仍保留硬闸**：压缩器关闭（`enabled: false` 或 reasoning-replay opt-in
+  `preserve_reasoning_history: true`）、压缩失败 / 无收益、或压缩后
+  `estimated_tokens + max_tokens > context_length` 时，仍在调用前结构化拒绝
+  （`exit_reason=context_overflow`），而不是把超窗请求发给厂商换回 400。摘要对
+  reasoning replay / prompt cache 的影响见 `docs/design/configuration.md` §2.3
+  （默认开启压缩，#151e / #167；显式 opt-in 才跳过）。
 
 测试：`tests/test_context_budget_gate.py`（边界恰好等于/高 1 token、超大 tool
-schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail closed、旧签名包装）。
+schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail closed、旧签名包装）与
+`tests/test_in_loop_compression.py`（阈值触发、摘要进 system、多次合并、无收益封口、
+工具配对、overflow 记中断、尾部保护口径）。
 
 ### ④ 空回复只有一个真源
 

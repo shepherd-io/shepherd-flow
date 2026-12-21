@@ -597,4 +597,3 @@ def test_rejected_completion_does_not_release_focus(env: Env, monkeypatch):
     assert probe.unbound == 0, "未成功 resolve ⇒ 不得解绑焦点"
     assert probe.current == issue_id
     assert env.status(issue_id) == "in_progress"
-
