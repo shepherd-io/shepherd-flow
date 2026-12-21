@@ -205,7 +205,7 @@ memory:
 | `enabled` | `true` | 关闭 = 完全不压缩（上下文溢出风险由部署侧承担） |
 | `threshold` | `0.50` | 声明阈值；**有效阈值**见下 |
 | `target_ratio` | `0.20` | 压缩后保留的近期尾部比例 |
-| `protect_last_n` | `20` | 至少保留的近期消息条数 |
+| `protect_last_n` | `20` | 至少保留的近期人类消息 + AI 文本结论条数（工具消息不计入；按整轮对齐；另受尾部 token 预算封顶：窗口 2.5%，10K..25K） |
 | `preserve_reasoning_history` | `false` | 显式 opt-in：true ⇒ reasoning-replay 模型族跳过破坏性历史压缩（见下） |
 
 **有效阈值 ≠ 声明阈值**（这一条必须显式建模，否则又是一个双份真相）：

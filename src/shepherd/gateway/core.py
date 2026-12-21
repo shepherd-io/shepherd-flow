@@ -5018,6 +5018,7 @@ class GatewayCore:
         # 投递层与外部调用方（run_feishu 的空回复兜底）都读这三个字段，
         # **不再回头读模块级 ``last_exit_reason()``**（并发下会串台）。
         from shepherd.core.loop import (
+            EXIT_CONTEXT_OVERFLOW,
             abnormal_exit_envelope,
             empty_reply_text,
         )
@@ -5122,15 +5123,26 @@ class GatewayCore:
                     for fr in failed:
                         result["warnings"].append(f"Delivery failed: {fr.error}")
 
-        # ── 回合正常收尾：台账标 completed（GitHub #172）────────────────────
+        # ── 回合收尾落账（GitHub #172 / #333）───────────────────────────────
         # 放在本函数唯一出口：所有响应整形（空回复解释 / 异常信封 / 完成前缀）
         # 之后，台账里落的是真正交付给用户的文本；正常 turn 的 messages 落库
         # 时序（_finalize_profile_session）完全未变。
+        # 🔴 按 ``RunOutcome.exit_reason`` 分流（GitHub #333）：``context_overflow``
+        #    是「问题**没被回答**就被上下文预算截断」，记 ``completed`` 是在台账
+        #    里对事实撒谎 ⇒ 用现有 ``interrupt_reason`` 字段记 ``context_overflow``
+        #    （无 schema 变更）。其他 exit_reason 语义**逐字不变**。
         if _journal is not None and _turn_id:
             try:
-                _journal.complete_turn(
-                    _turn_id, assistant_content=result.get("response") or ""
-                )
+                if _exit_reason == EXIT_CONTEXT_OVERFLOW:
+                    _journal.interrupt_turn(
+                        _turn_id,
+                        reason="context_overflow",
+                        assistant_content=result.get("response") or "",
+                    )
+                else:
+                    _journal.complete_turn(
+                        _turn_id, assistant_content=result.get("response") or ""
+                    )
                 if _interrupted_turn_id:
                     _journal.mark_surfaced(_interrupted_turn_id)
             except Exception as exc:  # noqa: BLE001 - 台账失败不挡返回

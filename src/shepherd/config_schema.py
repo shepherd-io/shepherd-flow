@@ -621,7 +621,7 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     ),
     "context.compression.protect_last_n": _S(
         "int", min=0, writable_by="agent",
-        note="context/builder.py 构造期传给 ContextCompressor(protected_recent_turns)",
+        note="至少保留的近期人类消息 + AI 文本结论条数（工具消息不计入；按整轮对齐；context/builder.py 与 core/loop.py 回合内压缩共用 tail_turn_count；尾部另受 2.5% 窗口、10K..25K token 预算封顶）",
     ),
     "context.prompt_caching.enabled": _S(
         "bool", reload="never", writable_by="human",
