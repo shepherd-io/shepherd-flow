@@ -350,7 +350,7 @@ python3 -m pytest tests/test_steering.py tests/test_run_feishu_steering.py tests
 | 回合进行中 | `TurnRecorder`（挂在 `ctx.turn_recorder`）增量记录：`tool_trace`（工具名 / 成败 / 耗时，截断上限 200 条）、`partial_content`（最近一段非空模型输出，节流写盘）、`model_turns`、`steer_text`（中途注入的用户补充） |
 | 正常收尾 | `complete_turn()` ⇒ `status='completed'` + `assistant_content`（真正交付的文本） |
 | 收到 SIGTERM | `_shutdown_handler` 在刻印 drain 与 `os._exit` 计时器**之前**调用 `_flush_inflight_turns_on_stop()` ⇒ `TurnJournal.flush_interrupted("sigterm")`，把本进程所有在途行**同步**标成 `interrupted`（`WHERE status='in_flight'` ⇒ 幂等） |
-| 重启（硬杀/崩溃） | `create_gateway()` 构造 `TurnJournal(reconcile=True)` ⇒ 残留 `in_flight` 行对账为 `interrupted`（原因 `process_restart`）；同时清理 7 天前的 `completed` 行 |
+| 重启（硬杀/崩溃） | `create_gateway()` 构造 `TurnJournal(reconcile=True, reconcile_profiles=…)` ⇒ **只对账本进程负责的 profile**（独立模式 = `bound_profile`；共享模式 = `profile_names`）且 **`updated_at` 早于保守陈旧窗口（`RECONCILE_STALE_WINDOW_S` = 600 秒）** 的残留 `in_flight` 行对账为 `interrupted`（原因 `process_restart`）；同时清理 7 天前的 `completed` 行。多进程共享 `runtime.db` 时，重启任意 gateway / web runner 不再误标其他进程的在途回合（GitHub #301） |
 | 下一回合 | `_process_for_profile` 查到本会话未注入的 `interrupted` 行 ⇒ `format_interrupted_notice()` 把摘要（用户消息 / 工具摘要 / 部分输出 / 中断原因）注入 system prompt，并提示「副作用可能已发生，重试前先核对，不要盲目重复不可幂等操作」；本回合正常完成后 `mark_surfaced()` ⇒ **只提示一次** |
 
 ### 13.3 不变量
@@ -363,6 +363,7 @@ python3 -m pytest tests/test_steering.py tests/test_run_feishu_steering.py tests
 - **幂等**：`flush_interrupted` / `reconcile_interrupted` 都带 `status='in_flight'`
   条件；重复调用不会改写已 `completed` 行，也不会覆盖已 `interrupted` 的
   `interrupt_reason`
+- **对账有作用域与陈旧窗口（GitHub #301）**：`reconcile_profiles` 为空 ⇒ 不对账任何行（fail-closed，不存在「全 profile 扫描」模式）；`updated_at` 在窗口内（默认 10 分钟无进度）的行一律视为可能仍在跑，不被误标（长工具等待期间不会刷新 `updated_at`）
 - **失败降级**：台账任何读写失败只记日志、绝不抛出（消息路径 / 退出路径不受影响）
 - **不重复副作用**：重启后的提示把「哪一轮、哪些工具、输出到哪」交给模型，由模型
   先核对再继续；框架不自动重试被中断的回合
