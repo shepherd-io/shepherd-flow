@@ -179,6 +179,42 @@ def owner_env_scope(
                 os.environ[key] = old
 
 
+@contextmanager
+def noninteractive_execution_scope(owner: str) -> Iterator[None]:
+    """非交互执行作用域：停用审批请求 + 归因到归属 profile（定时任务轮次）。
+
+    定时任务唤起的轮次**没有可交互的人类审批通道** —— 触发的 SelfGuard P0
+    审批必须立即 fail-closed（不发卡、不等待），与子智能体同一语义
+    （``security.self_guard.suppress_approval_requests``）。否则一张卡片会
+    等满审批 TTL（默认 600s），与 cron 任务超时（默认同为 600s）打平 ⇒
+    任务必被自己的审批等死。
+
+    同时把审批 ``requester`` 的来源（``session_agent_profile``）显式设为任务
+    归属 ``owner`` —— kernel 路径从不设置会话上下文，不设的话审批记录永远
+    是 ``agent:unknown``（``self_guard.request_code_modify_approval``）。
+
+    两者都是 ``contextvars``（随 asyncio 任务传播，不改进程环境变量）；
+    退出时**成对还原**（含外层已有的会话上下文 —— run-once 可能由会话内工具触发）。
+    """
+    from ..security.self_guard import (
+        restore_approval_requests,
+        session_agent_profile,
+        session_chat_id,
+        set_session,
+        suppress_approval_requests,
+    )
+
+    previous_chat = session_chat_id()
+    previous_profile = session_agent_profile()
+    token = suppress_approval_requests()
+    set_session("", owner)
+    try:
+        yield
+    finally:
+        set_session(previous_chat, previous_profile)
+        restore_approval_requests(token)
+
+
 # ── 交接物 · Handoff artifact（§二 2.2）──────────────────────
 
 def handoff_dir() -> str:
@@ -334,6 +370,9 @@ async def default_agent_runner(
       （释放号数额度）—— 定时执行于是**有号数、有额度、有归属、入队**，
       不再落在治理层视野之外
     - 注入执行来源标记（``CRON_CONTEXT_ENV=<job_id>``）—— 递归防护的执行前提（§九）
+    - 非交互执行作用域（``noninteractive_execution_scope``）：停用交互式审批
+      （P0 立即 fail-closed、不发卡、不等 600s），并把会话归因设为归属 profile
+      （审批 ``requester`` 不再是 ``agent:unknown``）
     - 返回最终文本；异常向上抛，由调度器记为明确失败（不静默）
 
     🔴 **本函数不是一套执行路径，而是执行内核的一个调用方**（``core.kernel``）：
@@ -381,7 +420,8 @@ async def default_agent_runner(
     failed = False
     try:
         with owner_env_scope(env, cron_context=job_id or "unknown"):
-            result = await kernel.run_execution(spec)
+            with noninteractive_execution_scope(env.owner):
+                result = await kernel.run_execution(spec)
     except BaseException:
         # 失败也是**交付**（术语表 §9）—— 记下标记，交付时区分原因，再原样抛出
         failed = True
