@@ -2560,6 +2560,9 @@ paths:
           `invalid_target_owner`。校验在进领域层**之前**做。
         - 必须有 `Idempotency-Key`（空 ⇒ 400 `idempotency_key_required`）：同一键重放
           返回同一条请求，且不重发 claim token（拿不到明文比拿错强）。
+        - 幂等重放遇到**已过期**的请求不重放死请求（#320）：先把旧请求落成 `expired`
+          并让出幂等键，再签一条新请求（新 `request_id` + 新 `expires_at` + 新
+          `claim_token`），下一步的 confirm / exchange 才能走通。
         - 该 agent 已有 active 绑定 ⇒ 409 `ownership_exists`（换绑要先 revoke，P2b）。
       parameters:
         - $ref: "#/components/parameters/AgentUid"
@@ -2769,6 +2772,10 @@ paths:
         发起 agent 本人可以用 `aud=shepherd-ownership-bootstrap` 的 bootstrap 凭据读取
         自己刚刚提交的申请（确认前轮询）；目标 owner human 继续用普通内核受众读取。
         可见性仍按 `who.uid == row.agent_uid` / `who.uid == row.target_owner_uid` 限定。
+
+        `status` 是**读面派生**的（#320）：`expires_at` 已过且行仍是 `pending` 时如实
+        返回 `expired`（与 confirm 的 `request_expired` 同一条判据）。读面不改库 ——
+        `decided_at` / `decided_by` 保持存储值（过期的落账只发生在写路径）。
       parameters:
         - $ref: "#/components/parameters/OwnershipRequestId"
       responses:

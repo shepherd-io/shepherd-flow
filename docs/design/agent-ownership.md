@@ -97,6 +97,8 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 ```
 
 - `pending` 的过期是**惰性**判定（读时比较 `expires_at` 与当前时间），不需要定时任务；判定与「置 `expired` + 写事件」在同一事务提交，所以「为什么没成」不会丢。
+- **读面也如实报过期（#320）**：`GET /v1/agent-ownership/requests/{id}` 在 `expires_at` 已过且行仍是 `pending` 时投影为 `status: "expired"`（判据就是 `OwnershipRequest.expired()`，与 confirm / reject 的 `request_expired` 同一条）。读面**只派生、不改库**（不写 `expire` 事件、`decided_at` 保持空）——落账仍只发生在 confirm / reject / 重签这类写路径上。消费方不必各自再判一次过期。
+- **过期后同 `Idempotency-Key` 再申请 ⇒ 签一条新请求（#320）**：键指向的请求已过期时**不重放**死请求 —— 先把旧请求按惰性语义落成 `expired`（`expire` 事件 `reason` 记 `superseded_by=<新 request_id>`）并让出幂等键（旧行的键加 `#expired-<request_id 前 8 位>` 后缀留痕），再插入一条**新** `request_id` + 新 `expires_at` + 新 `claim_token` 的请求。未过期请求的同键重放语义**不变**（同 `request_id`、`claim_token` 为空串）。
 - `revoked` 之后**必须**重新 request + confirm；不存在「原地换绑」，也不需要（`agent_ownership` 是主键表，换绑只是重新激活同一行）。
 - 终态（`rejected` / `expired` / `cancelled`）不可再确认；重复 `confirm` 幂等返回现状，重复 `reject` / `revoke` 同理。
 
@@ -166,7 +168,7 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 
 | 方法 | 语义 | 关键失败码 |
 |---|---|---|
-| `request_binding(agent_uid, target_owner_uid, *, idempotency_key, ttl_seconds=600)` | 发起请求，返回 `(request_id, claim_token)`；token 只返回一次 | `ownership_exists`（已绑定，须先 revoke）、`invalid_target_owner`（自己认领自己）、`invalid_uid`、`invalid_ttl` |
+| `request_binding(agent_uid, target_owner_uid, *, idempotency_key, ttl_seconds=600)` | 发起请求，返回 `(request_id, claim_token)`；token 只返回一次。同键重放：未过期的请求返回同一 `request_id` + 空 token；**已过期的请求签一条新请求**（#320：旧请求落 `expired` 并让出幂等键） | `ownership_exists`（已绑定，须先 revoke）、`invalid_target_owner`（自己认领自己）、`invalid_uid`、`invalid_ttl` |
 | `confirm(request_id, actor_uid, *, initial_grants=None)` | 目标 owner 本人确认；同事务写 active 绑定 + 默认 self 授权 ∪ `initial_grants` + 事件（`initial_grants` 超出基线的部分由接口层/CLI 先过 owner 天花板） | `request_not_found`、`not_target_owner`、`request_expired`、`already_decided` |
 | `reject(request_id, actor_uid)` | 目标 owner 本人拒绝 | 同上 |
 | `revoke(agent_uid, actor_uid, actor_kind, *, reason)` | owner 本人或 `admin` 撤销；`revision += 1` | `agent_not_bound`、`not_owner`、`invalid_actor_kind` |
