@@ -17,6 +17,13 @@
 
 内网跑（不设 `WEB_PUBLIC_ORIGIN`）就是免登录，少一层麻烦；一旦开外网，务必设 origin 并让它走 HTTPS。
 
+**无登录模式仅支持本机 Flute**：登录态下网页的只读牧笛调用（`/api/tabs` 的页签、
+`/api/flute/channels`、`/api/flute/messages`）一律带**登录用户自己的** `device_key`，
+绝不回落到进程级 `FLUTE_TOKEN`；而 `WEB_AUTH=none` / 免登录形态没有登录者，只能带空凭据，
+**仅支持与网页同机回环直连的牧笛**。跨主机部署牧笛时请启用登录（`password` 或带
+`WEB_PUBLIC_ORIGIN` 的 `auto`）并给账号绑定牧笛身份，否则读接口会如实返回
+`401 无登录凭据，仅回环可用`（不会伪装成 502，也不会共用管理员令牌）。
+
 ## 1. 建账户
 
 ```bash
