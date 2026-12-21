@@ -410,6 +410,11 @@ authenticated → account_active → ownership → grant → project_authorized 
 - 工具层 `issue` 的 `assign` / `update` 因此与 HTTP 同一条构造口径：同一 agent
   在两边得到等价的 `Credential`（active 绑定通过；legacy 无绑定但有 `owner_uid`、
   `authz_revision=0` 仍放行；无绑定且无 `owner_uid` 仍 `agent_not_bound`）。
+  身份不可得时两条动作共用 `tools/issue.py::_resolve_caller` fail closed：`error`
+  仍是 `caller_unknown`（兼容旧调用方），另带结构化 `reason`（`caller_profile_missing`
+  / `identity_unresolved`）、`next_action`，解析失败时还有 `profile` / `detail`
+  （只含 `resolve_identity` 的 status/detail，不含凭据材料）。standalone 无 Flute
+  的部署见 [account-identity.md §七.1](account-identity.md#七客户端)。
 
 ### 第四级 · 授权（grant，#51 P5a）
 

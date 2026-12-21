@@ -14,7 +14,7 @@
 
 | 键 | 类型 | 默认值 | 消费者（文件:行） | 生效时机 | writable_by | 备注 |
 |---|---|---|---|---|---|---|
-| `agent.handle_suffix` | str | — | src/shepherd/identity.py:455 | startup | human | 本机 handle 后缀（安装器写入） |
+| `agent.handle_suffix` | str | — | src/shepherd/identity.py:458 | startup | human | 本机 handle 后缀（安装器写入） |
 | `agent.tool_use_enforcement` | str | auto | src/shepherd/gateway/tool_use_enforcer.py:60 | startup | agent | gateway/tool_use_enforcer.py 会话构造期读 |
 | `business_line.analyzer.agent` | str | muyangren | src/shepherd/learning/business_line_analyzer.py:130 | live | agent | learning/business_line_analyzer.py:130 每次经 load_config_value 读 |
 | `business_line.analyzer.enabled` | bool | true | src/shepherd/learning/business_line_analyzer.py:135 | live | agent | learning/business_line_analyzer.py 每次经 load_feature_flag 读 |
@@ -50,7 +50,7 @@
 | `deployment.learning_review.team.enabled` | bool | false | src/shepherd/learning/team_review.py:155 | live | agent | 团队复盘（scope=team）开关（缺省关）；learning/team_review.py 每次经 load_feature_flag 读 ⇒ 关 ⇒ 回到既有 personal-only 路径 |
 | `deployment.learning_review.team.interval_hours` | int | 24 | src/shepherd/learning/team_review.py:158 | live | agent | 团队复盘最小间隔小时数（缺省 24，按天最多一次）；team_review.should_run 读 |
 | `deployment.learning_review.team.min_evidence` | int | 2 | src/shepherd/learning/skill_promotion.py:589, src/shepherd/learning/team_review.py:164 | live | agent | 升 L2 证据门槛（缺省 2：独立 profile 数或独立验收证据数）；skill_promotion 读 |
-| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:183, src/shepherd/gateway/run_feishu.py:5707, src/shepherd/identity.py:524 | startup | human | 启动期读（平台装配） |
+| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:183, src/shepherd/gateway/run_feishu.py:5707, src/shepherd/identity.py:527 | startup | human | 启动期读（平台装配） |
 | `deployment.subagent_worker.enabled` | bool | true | src/shepherd/gateway/subagent_worker.py:1324 | startup | human | gateway 内 subagent worker 开关（缺省开）；gateway/subagent_worker.py::start_subagent_worker 启动期读（后台循环随网关进程生灭） |
 | `deployment.subagent_worker.max_concurrent` | int | 3 | src/shepherd/gateway/subagent_worker.py:1325 | startup | human | subagent worker 并发上限（缺省 3，与同一父 run 最多 3 个活跃子 run 对齐）；start_subagent_worker 启动期读 |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:216 | startup | human | 只认显式 true（SelfGuard 开发者模式） |

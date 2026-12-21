@@ -459,11 +459,24 @@ def test_no_invite_means_warn_and_skip(home, monkeypatch, caplog):
     assert "WARN" in logged and "agent-invite" in logged, logged
 
 
-def test_no_endpoint_means_silent_skip(home, caplog):
+def test_no_endpoint_warns_once_and_skips_registration(home, monkeypatch, caplog):
+    """没配牧笛端点仍跳过注册，但 WARN **一次**（每 profile / 每进程）：点明无身份 ⇒ fail closed。
+
+    #175 契约变更：过去是静默 debug 跳过 —— 独立实例上「没有 agent.json」这件事
+    到 ``story(action="update"|"assign")`` 返回 ``caller_unknown`` 时才暴露。
+    """
+    monkeypatch.setattr(identity, "_no_endpoint_warned", set())
     write_invite(home)
     with caplog.at_level("WARNING"):
         assert identity.ensure_registered() is None
+        assert identity.ensure_registered() is None
+    assert not (home / "profiles" / "probe-agent" / "agent.json").exists()
+    warns = [r.getMessage() for r in caplog.records if "未配置牧笛端点" in r.getMessage()]
+    assert len(warns) == 1, f"每 profile / 每进程只 WARN 一次（别刷屏）：{warns}"
     logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "WARN" in logged
+    assert "story update/assign" in logged and "fail closed" in logged
+    assert "standalone" in logged, "要点明这是 standalone / 无 Flute 部署的预期行为"
     assert "agent-invite" not in logged, "没配端点就不该抱怨缺口令"
 
 
