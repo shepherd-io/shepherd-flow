@@ -380,6 +380,7 @@ async def _hub_deliver(
         targets=targets,
         fields=fields,
         title=title,
+        owner=str(job.get("owner") or ""),
     )
     try:
         outcome = await hub.deliver(d, channel=channel)

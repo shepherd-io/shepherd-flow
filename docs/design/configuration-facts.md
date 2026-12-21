@@ -36,7 +36,7 @@
 | `context.prompt_caching.enabled` | bool | true | **—（无消费者）** | never | human | context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `curator.agent` | str\|null | null | src/shepherd/knowledge/curator.py:257 | live | agent | knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者（知识只进不出，不兜底到主智能体）；项目角色 curator 优先于本键 |
 | `curator.enabled` | bool | false | src/shepherd/rollout.py:165 | live | agent | rollout.py::curator_enabled 每次经 load_feature_flag 读；关 ⇒ 整理一轮都不跑（收件箱只进不出）；与 curator.agent 独立 |
-| `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:2225 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
+| `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:2280 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
 | `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:547, src/shepherd/config_validator.py:588 | startup | human | 启动期读（决定部署形态） |
@@ -50,7 +50,7 @@
 | `deployment.learning_review.team.enabled` | bool | false | src/shepherd/learning/team_review.py:155 | live | agent | 团队复盘（scope=team）开关（缺省关）；learning/team_review.py 每次经 load_feature_flag 读 ⇒ 关 ⇒ 回到既有 personal-only 路径 |
 | `deployment.learning_review.team.interval_hours` | int | 24 | src/shepherd/learning/team_review.py:158 | live | agent | 团队复盘最小间隔小时数（缺省 24，按天最多一次）；team_review.should_run 读 |
 | `deployment.learning_review.team.min_evidence` | int | 2 | src/shepherd/learning/skill_promotion.py:589, src/shepherd/learning/team_review.py:164 | live | agent | 升 L2 证据门槛（缺省 2：独立 profile 数或独立验收证据数）；skill_promotion 读 |
-| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:181, src/shepherd/gateway/run_feishu.py:5701, src/shepherd/identity.py:524 | startup | human | 启动期读（平台装配） |
+| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:183, src/shepherd/gateway/run_feishu.py:5701, src/shepherd/identity.py:524 | startup | human | 启动期读（平台装配） |
 | `deployment.subagent_worker.enabled` | bool | true | src/shepherd/gateway/subagent_worker.py:1324 | startup | human | gateway 内 subagent worker 开关（缺省开）；gateway/subagent_worker.py::start_subagent_worker 启动期读（后台循环随网关进程生灭） |
 | `deployment.subagent_worker.max_concurrent` | int | 3 | src/shepherd/gateway/subagent_worker.py:1325 | startup | human | subagent worker 并发上限（缺省 3，与同一父 run 最多 3 个活跃子 run 对齐）；start_subagent_worker 启动期读 |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:216 | startup | human | 只认显式 true（SelfGuard 开发者模式） |

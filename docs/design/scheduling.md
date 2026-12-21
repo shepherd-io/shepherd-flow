@@ -314,7 +314,12 @@ profile，而不是 `agent:unknown`（kernel 路径不继承任何对话会话�
 
 **为什么放在网关进程内**：调度任务大多要访问网关已持有的资源（会话、数据库、消息适配器、技能库）。拆成独立进程会引入跨进程协调与状态同步成本，而任务量与网关同量级，不值得。代价是任务生命周期与网关绑定——网关重启后调度随之恢复，不产生"孤儿定时器"。
 
-**多进程下的排他**：网关可能同时存在多个实例（多 profile）。调度器必须保证**任一时刻只有一个实例在执行调度**，否则同一任务会被重复触发。采用数据库租约：持有租约的实例运行调度循环并定期续约，未持有者不查询不执行；租约过期（持有者崩溃）后由其他实例接管。
+**多进程下的排他（按归属的租约 + 归属过滤，owner-scoped scheduling）**：网关可能同时存在多个实例（多 profile），每个 profile 的网关都起自己的调度器。租约按**归属**命名（`cron_lease.name = scheduler:<profile>`），到期任务按 `owner = self.profile` 过滤 ⇒ A 的网关只执行 A 的到期任务，不会抢走 B 的任务，也不会用 A 的执行进程去跑 B 的身份（这正是 #302「wrong bot ⇒ 400」的根因：全局单租约 + 无 owner 过滤）。租约过期（持有者崩溃）后由同 owner 的下一个实例接管；单条任务落库前仍用 `running_since IS NULL` 原子占位。三条边界：
+
+- **系统级维护任务**（`created_by='system'`，curator / backup / cleanup）是实例共享的：任一 profile 的调度器都可原子占位执行（不因最初 seed 它的 profile 停用而集体停摆）；其归属仍是 `owner` 字段（决定投递目标与凭据）。
+- **无 profile 的调用**（CLI `run-once` / 测试 / 单机）：沿用全局租约名 `scheduler` 与全量到期任务 —— 行为与历史一致。
+- **归属 profile 的网关停用时任务不静默丢失**：别家到期的任务留在原处（`next_run_at` 不动），计入 tick 结果的 `deferred` 并打 WARNING 日志；归属网关醒来后的首个 tick 按「逾期只补跑一次」执行。
+- **僵尸占位对账**仍全局进行（只清超时的 `running_since`，不改控制态），任何实例都能回收崩溃实例留下的占位。
 
 ### 6.1 执行轮次与运行身份：cron ↔ `agent_runs`
 
@@ -456,6 +461,14 @@ cron_jobs.id
 | `cron_interrupted` / `cron_zombie_reclaimed` | 进程中断 / 僵尸占位对账 | 不重放 | 占位修复为 `interrupted`（带 `cron_zombie_reclaimed`） | `interrupted`，attempt `stale` |
 
 ---
+
+### 6.4 归属化投递凭据（owner-scoped delivery credentials）
+
+投递目标按**归属**解析（`owner_home_target(owner)` → 归属 profile 的 `home_channel`），出站凭据也必须是**归属 profile 的 bot**：`FeishuTransport.for_owner(owner)` 从归属 profile 的 env 文件（systemd 顺序 `shared.env` → `profile.env`）经 `feishu_credentials.resolve_owner_credentials(owner)` 解析（声明键名 `deployment.feishu.app_id_env/app_secret_env` → per-profile JSON → 全局 JSON），随每次出站传给 `feishu.send_*` —— **卡片（富形态）与降级文本两条路径都覆盖**，且**不改进程级 `os.environ`**（同进程并发投递不会串 bot；`owner_env_scope` 只包执行体，投递在 scope 之外）。
+
+- 归属 profile 没有凭据 ⇒ 明确失败（`投递通道不可用 · transport unavailable: 未找到飞书凭据…`），**不回退**到执行进程的 bot（不会再出现「用错 bot 发到别人的会话」的 400）。
+- 归属为空 / 通道不支持 `for_owner`（自定义替身通道）⇒ 行为与历史一致（进程环境）。
+- `tools/send_message` 的 cron-origin 主频道解析改走 `paths.get_profile_config_path`（`$SHEPHERD_HOME`），不再用 `~/.shepherd` —— `owner_env_scope` 里 `HOME` 已切到归属 home，`expanduser` 会读不到 `profile.yaml`（同 #303 根因）。
 
 ## 七、任务生命周期
 
