@@ -100,6 +100,102 @@ def _caller_credential(profile_id: str):
         return None
 
 
+#: ``caller_unknown`` 的两种结构化原因（update / assign 共用）· The two reasons.
+REASON_CALLER_PROFILE_MISSING = "caller_profile_missing"
+REASON_IDENTITY_UNRESOLVED = "identity_unresolved"
+
+_NEXT_ACTION_CALLER_PROFILE_MISSING = (
+    "在运行环境显式声明 SHEPHERD_PROFILE=<profile>（并确认该 profile 目录存在）后重试 · "
+    "Set SHEPHERD_PROFILE=<profile> in the runtime environment and retry."
+)
+_NEXT_ACTION_IDENTITY_UNRESOLVED = (
+    "任选其一：① 在 profile 配置里设置 deployment.flute.endpoint，并把注册口令放到 "
+    "$SHEPHERD_HOME/agent-invite（0600），让 identity.ensure_registered() 首次启动注册；"
+    "② 运行 `shepherd ownership import-agents` 导入已有的 agent.json。"
+    "0.4.1 不提供 local mint CLI，也不放宽 fail-closed。"
+)
+
+
+def _caller_identity_detail(profile_id: str) -> dict:
+    """调用者 profile 的身份解析诊断 —— **只**取 ``resolve_identity`` 的 status/detail。
+
+    绝不把 agent.json 里的凭据 / 密钥带进错误信封（诊断 ≠ 泄密）。
+    """
+    from ..flow import subjects as flow_subjects
+
+    try:
+        resolution = flow_subjects.resolve_identity(profile_id)
+    except Exception as exc:  # noqa: BLE001 - 诊断失败不得把拒绝变成异常
+        return {"status": "failed", "detail": f"resolve_identity error: {type(exc).__name__}"}
+    return {"status": resolution.status, "detail": resolution.detail}
+
+
+def _caller_unknown_error(
+    verb: str,
+    *,
+    reason: str,
+    profile: str = "",
+    detail: Optional[dict] = None,
+) -> str:
+    """调用者身份不可得 ⇒ fail closed + **结构化诊断**（update / assign 共用这一个 helper）。
+
+    ``error`` 仍是 ``caller_unknown``（旧调用方兼容）；``reason`` 区分两种原因（#175）：
+
+    - ``caller_profile_missing``: ``_create_caller()`` 为空 ⇒ SHEPHERD_PROFILE / 当前
+      profile 拿不到；
+    - ``identity_unresolved``: profile 已知但 ``_caller_credential()`` 解析不出 uid ⇒
+      带 ``profile`` / ``detail``（``resolve_identity`` 的 status/detail，**不含**凭据材料）/
+      ``next_action``。
+
+    Args:
+        verb: 动作动词（"指派" / "修改"），只用于让 message 说清被拒的是哪件事
+        reason: 两种原因之一
+        profile: 已知的调用者 profile（``identity_unresolved`` 分支才带）
+        detail: 身份解析诊断（``identity_unresolved`` 分支才带）
+    """
+    if reason == REASON_CALLER_PROFILE_MISSING:
+        payload = {
+            "error": "caller_unknown",
+            "reason": REASON_CALLER_PROFILE_MISSING,
+            "message": (
+                "当前调用者的 profile 未设置（SHEPHERD_PROFILE 未显式声明，运行身份不可得）"
+                f" ⇒ 不猜、不{verb}"
+            ),
+            "next_action": _NEXT_ACTION_CALLER_PROFILE_MISSING,
+        }
+    else:
+        payload = {
+            "error": "caller_unknown",
+            "reason": REASON_IDENTITY_UNRESOLVED,
+            "profile": profile,
+            "detail": dict(detail or {}),
+            "message": (
+                f"当前调用者 profile={profile} 解析不到身份（无 agent.json / 未注册 uid）"
+                f" ⇒ 不猜、不{verb}"
+            ),
+            "next_action": _NEXT_ACTION_IDENTITY_UNRESOLVED,
+        }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _resolve_caller(verb: str) -> tuple[Any, str]:
+    """update / assign 共用的调用者解析：成功 ⇒ ``(credential, "")``；失败 ⇒ ``(None, JSON)``."""
+    caller = _create_caller()
+    if not caller:
+        return None, _caller_unknown_error(
+            verb, reason=REASON_CALLER_PROFILE_MISSING
+        )
+    credential = _caller_credential(caller)
+    if credential is None or not credential.normalized_uid:
+        return None, _caller_unknown_error(
+            verb,
+            reason=REASON_IDENTITY_UNRESOLVED,
+            profile=caller,
+            detail=_caller_identity_detail(caller),
+        )
+    return credential, ""
+
+
 def _create_available_projects() -> list:
     """可用项目清单（名 + id）—— 交给模型**自纠** · Available projects, for correction.
 
@@ -900,25 +996,11 @@ async def assign_handler(
     if not sid:
         return json.dumps({"error": "story_id is required"}, ensure_ascii=False)
 
-    caller = _create_caller()
-    if not caller:
-        # 身份不可得 ⇒ 不猜（与 owner 转让同一条纪律：拿不到主体就 fail closed）
-        return json.dumps(
-            {
-                "error": "caller_unknown",
-                "message": "拿不到当前调用者身份 ⇒ 不猜、不指派",
-            },
-            ensure_ascii=False,
-        )
-    credential = _caller_credential(caller)
-    if credential is None or not credential.normalized_uid:
-        return json.dumps(
-            {
-                "error": "caller_unknown",
-                "message": "当前调用者身份解析失败 ⇒ 不猜、不指派",
-            },
-            ensure_ascii=False,
-        )
+    # 身份不可得 ⇒ 不猜（与 owner 转让同一条纪律：拿不到主体就 fail closed）；
+    # 诊断带结构化 reason / profile / detail / next_action（update 共用同一 helper）。
+    credential, caller_error = _resolve_caller("指派")
+    if caller_error:
+        return caller_error
 
     result = flow_commands.assign_issue(
         credential,
@@ -986,25 +1068,11 @@ async def update_handler(
     if not sid:
         return json.dumps({"error": "story_id is required"}, ensure_ascii=False)
 
-    caller = _create_caller()
-    if not caller:
-        # 身份不可得 ⇒ 不猜（与 assign / owner 转让同一条纪律：拿不到主体就 fail closed）
-        return json.dumps(
-            {
-                "error": "caller_unknown",
-                "message": "拿不到当前调用者身份 ⇒ 不猜、不改",
-            },
-            ensure_ascii=False,
-        )
-    credential = _caller_credential(caller)
-    if credential is None or not credential.normalized_uid:
-        return json.dumps(
-            {
-                "error": "caller_unknown",
-                "message": "当前调用者身份解析失败 ⇒ 不猜、不改",
-            },
-            ensure_ascii=False,
-        )
+    # 身份不可得 ⇒ 不猜（与 assign / owner 转让同一条纪律：拿不到主体就 fail closed）；
+    # 诊断带结构化 reason / profile / detail / next_action（与 assign 共用同一 helper）。
+    credential, caller_error = _resolve_caller("修改")
+    if caller_error:
+        return caller_error
 
     result = flow_commands.update_issue(
         credential,
