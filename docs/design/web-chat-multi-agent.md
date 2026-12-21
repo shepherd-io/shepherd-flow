@@ -47,6 +47,7 @@
 
 - **只有一个人能登录**：`mumuian`。登录后把 `web_users.uid` 当身份，**不再用用户名当键**。
 - **凭据按用户取**：`web-secrets/<username>.json`（0600），内容是牧笛 `device_key`。**禁止**回落到全局 `FLUTE_TOKEN` —— 那会让网页消息署名为管理员。
+- **只读路径同样按用户取凭据**（#86）：`_flute_json` 走 `im.flute_call` 带登录者的 `device_key`，`_display_map` / `_flute_tabs` / `_last_flute_message` 与 `/api/flute/channels|messages` 全部传 token；免登录（`WEB_AUTH=none`）没有登录者，只带空凭据，**仅支持本机回环 Flute**，非回环收到 401 明示「无登录凭据，仅回环可用」。
 - **人类账号是投影**：牧笛 `accounts.uid` 必须等于内核 uid `K8PMERMPYZXYYW9S`，`kind='human'`，`handle='mumuian'`。
 - **多设备**：网页算一台设备，`device_id = "web-" + <登录会话 id 前 8 位>`，游标落 `device_cursors`，换浏览器就是新设备，历史不丢（按会话 `seq` 拉，不依赖游标）。
 

@@ -133,10 +133,11 @@ def test_web_im_flute_call_hits_remote_endpoint(monkeypatch, flute):
 def test_web_server_flute_json_hits_remote_endpoint(monkeypatch, flute):
     monkeypatch.setenv("SHEPHERD_FLUTE_ENDPOINT", flute)
 
-    rows = _run(server._flute_json("/api/v1/agents"))
+    status, rows = _run(server._flute_json("/api/v1/agents", "tok"))
 
-    assert rows == [{"agent_id": "a1", "display_name": "A1"}]
+    assert status == 200 and rows == [{"agent_id": "a1", "display_name": "A1"}]
     assert _FakeFlute.seen[-1]["path"] == "/api/v1/agents"
+    assert _FakeFlute.seen[-1]["auth"] == "Bearer tok"
 
 
 def test_web_im_file_upload_hits_remote_endpoint(monkeypatch, flute):
