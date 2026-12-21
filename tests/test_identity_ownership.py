@@ -237,6 +237,100 @@ def test_expired_request_cannot_be_rejected_either(owned):
     assert excinfo.value.code == CODE_REQUEST_EXPIRED
 
 
+# ── 3b. #320 读面派生过期 + 同键重发 ────────────────────────────────
+
+
+def test_expired_request_projects_as_expired_without_writing(owned):
+    """读面派生：过期的 ``pending`` 如实报 ``expired``，但读本身不改库、不落事件。"""
+    request_id, _ = owned.request_binding(AGENT, OWNER, idempotency_key="k-1", ttl_seconds=0)
+
+    stored = owned.get_request(request_id)
+    assert stored.status == "pending", "落库仍是 pending（过期是惰性的，没有定时任务）"
+    assert stored.effective_status() == "expired", "读出该报 expired（与 confirm 同一判据）"
+    assert stored.decided_at == ""
+    assert _actions(owned) == ["request"], "读不能顺手写 expire 事件"
+
+
+def test_live_request_still_projects_as_pending(owned):
+    request_id, _ = owned.request_binding(AGENT, OWNER, idempotency_key="k-1")
+    assert owned.get_request(request_id).effective_status() == "pending"
+
+
+def test_rerequest_after_expiry_mints_a_new_request(owned):
+    """同键重发遇过期请求：不重放死请求 —— 旧请求落终态并让键，新请求全新签发。"""
+    old_id, old_token = owned.request_binding(AGENT, OWNER, idempotency_key="k-1", ttl_seconds=0)
+    old = owned.get_request(old_id)
+
+    new_id, new_token = owned.request_binding(AGENT, OWNER, idempotency_key="k-1")
+
+    assert new_id != old_id, "过期请求不能原样回放（死请求）"
+    assert new_token and new_token != old_token, "新请求要给新 claim_token"
+    fresh = owned.get_request(new_id)
+    assert fresh.status == "pending"
+    assert fresh.expires_at > old.expires_at
+    assert fresh.token_hash == hash_token(new_token)
+    assert fresh.idempotency_key == "k-1"
+
+    # 旧请求：状态落成 expired、留 expire 事件、原键加后缀留痕（让出唯一索引）
+    retired = owned.get_request(old_id)
+    assert retired.status == "expired"
+    assert retired.decided_at
+    assert retired.idempotency_key.endswith(f"#expired-{old_id[:8]}")
+    assert _actions(owned) == ["request", "expire", "request"]
+    expire_event = owned.list_events(AGENT)[1]
+    assert expire_event["action"] == "expire"
+    assert f"expires_at={old.expires_at}" in expire_event["reason"]
+    assert f"superseded_by={new_id}" in expire_event["reason"]
+
+    # 后续流程走得通：owner 确认新请求 ⇒ active 绑定
+    binding = owned.confirm(new_id, OWNER)
+    assert (binding.status, binding.revision) == ("active", 1)
+
+
+def test_rerequest_after_materialised_expiry_also_mints_a_new_request(owned):
+    """已经被 confirm 落成 ``expired`` 的请求同样要重签，不能再回放它。"""
+    old_id, _ = owned.request_binding(AGENT, OWNER, idempotency_key="k-1", ttl_seconds=0)
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.confirm(old_id, OWNER)
+    assert excinfo.value.code == CODE_REQUEST_EXPIRED
+
+    new_id, token = owned.request_binding(AGENT, OWNER, idempotency_key="k-1")
+
+    assert new_id != old_id and token
+    assert _actions(owned) == ["request", "expire", "request"]
+
+
+def test_rerequest_with_a_key_of_a_rejected_request_replays_it(owned):
+    """未过期的重放语义不变：同 id、不重发 token（rejected 也是既有重放语义）。"""
+    request_id, _ = owned.request_binding(AGENT, OWNER, idempotency_key="k-1")
+    owned.reject(request_id, OWNER)
+
+    again_id, again_token = owned.request_binding(AGENT, OWNER, idempotency_key="k-1")
+
+    assert again_id == request_id
+    assert again_token == ""
+    assert _actions(owned) == ["request", "reject"]
+
+
+def test_concurrent_rerequests_after_expiry_mint_exactly_one_new_request(owned):
+    """并发同键重发：``BEGIN IMMEDIATE`` 串行化 ⇒ 只签一条新请求，另一个读到重放。"""
+    old_id, _ = owned.request_binding(AGENT, OWNER, idempotency_key="k-1", ttl_seconds=0)
+
+    def job():
+        with OwnershipStore() as store:
+            return store.request_binding(AGENT, OWNER, idempotency_key="k-1")
+
+    results = _run_in_threads(job, job)
+
+    assert [kind for kind, _ in results] == ["ok", "ok"], results
+    ids = {payload[0] for _, payload in results}
+    assert len(ids) == 1, f"同键只能签一条新请求：{results}"
+    assert ids.pop() != old_id
+    tokens = sorted(payload[1] for _, payload in results)
+    assert tokens.count("") == 1, f"一个赢家拿到明文，另一个是重放：{results}"
+    assert _actions(owned) == ["request", "expire", "request"]
+
+
 # ── 4. 非目标 owner 拒绝 ────────────────────────────────────────────
 
 

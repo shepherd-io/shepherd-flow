@@ -5703,12 +5703,18 @@ def _binding_payload(binding: Any, grants: list[Any]) -> dict[str, Any]:
 
 
 def _request_payload(row: Any) -> dict[str, Any]:
-    """请求投影 —— **没有** ``token_hash``：凭据材料不进任何读出口。"""
+    """请求投影 —— **没有** ``token_hash``：凭据材料不进任何读出口。
+
+    #320：过期**在读面派生**。``expires_at`` 已过且行仍是 ``pending`` 时如实报
+    ``expired`` —— 与 confirm / reject 的 ``request_expired`` 是同一条判据
+    （``OwnershipRequest.expired()``）。这一步**只读**：不改库、不写 expire 事件、
+    ``decided_at`` 保持原样（落账仍只发生在写路径）。
+    """
     return {
         "request_id": str(row.request_id),
         "agent_uid": str(row.agent_uid),
         "target_owner_uid": str(row.target_owner_uid),
-        "status": str(row.status),
+        "status": str(row.effective_status()),
         "revision": int(row.revision),
         "created_at": str(row.created_at),
         "expires_at": str(row.expires_at),

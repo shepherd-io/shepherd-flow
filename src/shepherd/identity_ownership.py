@@ -267,6 +267,14 @@ class OwnershipRequest:
             return False
         return self.expires_at <= (now or _now())
 
+    def effective_status(self, *, now: str | None = None) -> str:
+        """读出该用的状态：过期的 ``pending`` 如实报 ``expired``（#320）。
+
+        过期只有一条判据（:meth:`expired`）—— 读面派生与写路径的
+        ``request_expired`` 因此永远同真值，消费方不必各自再判一次。
+        """
+        return "expired" if self.expired(now=now) else self.status
+
 
 @dataclass(frozen=True)
 class Grant:
@@ -741,6 +749,69 @@ def _request_by_key(
     return _request_from_row(row) if row is not None else None
 
 
+def _expire_pending_request(
+    conn: sqlite3.Connection,
+    request: OwnershipRequest,
+    *,
+    superseded_by: str = "",
+) -> bool:
+    """惰性过期落账：``pending`` → ``expired`` + 一条 ``expire`` 事件（同事务）。
+
+    调用于 confirm / reject / 同键重签三条写路径（#320）。只在行仍是 ``pending``
+    时落账，返回是否真的写了事件 —— 已是终态的行不写第二条事件。
+    """
+    now = _now()
+    cursor = conn.execute(
+        "UPDATE agent_ownership_requests"
+        " SET status = 'expired', decided_at = ?, decided_by = ''"
+        " WHERE request_id = ? AND status = 'pending'",
+        (now, request.request_id),
+    )
+    if cursor.rowcount != 1:
+        return False
+    reason = f"expires_at={request.expires_at}"
+    if superseded_by:
+        reason += f"; superseded_by={superseded_by}"
+    _event(
+        conn,
+        agent_uid=request.agent_uid,
+        owner_uid=request.target_owner_uid,
+        action="expire",
+        actor_uid="",
+        actor_kind=SYSTEM_ACTOR_KIND,
+        request_id=request.request_id,
+        revision=request.revision,
+        reason=reason,
+    )
+    return True
+
+
+def _release_idempotency_key(conn: sqlite3.Connection, request: OwnershipRequest) -> None:
+    """让出幂等键（``(agent_uid, idempotency_key)`` 唯一索引）并保留原键可追溯。
+
+    过期请求占着键 ⇒ 同键的新请求插不进去（唯一索引会把它当成并发重放）。
+    让键的做法：旧行保留原键 + ``#expired-<request_id 前 8 位>`` 后缀（审计里
+    仍看得出它原本来自哪个键），空键的行按 schema 不参与幂等互斥。
+    """
+    if not request.idempotency_key:
+        return
+    base = f"{request.idempotency_key}#expired-{request.request_id[:8]}"
+    candidate = base
+    suffix = 1
+    while conn.execute(
+        "SELECT 1 FROM agent_ownership_requests"
+        " WHERE agent_uid = ? AND idempotency_key = ?",
+        (request.agent_uid, candidate),
+    ).fetchone() is not None:
+        suffix += 1
+        candidate = f"{base}-{suffix}"
+    conn.execute(
+        "UPDATE agent_ownership_requests SET idempotency_key = ?"
+        " WHERE request_id = ? AND idempotency_key = ?",
+        (candidate, request.request_id, request.idempotency_key),
+    )
+
+
 def _replace_grants(
     conn: sqlite3.Connection,
     agent_uid: str,
@@ -862,7 +933,16 @@ class OwnershipStore:
                 if key:
                     existing = _request_by_key(conn, agent, key)
                     if existing is not None:
-                        replay_id = existing.request_id
+                        if existing.expired() or existing.status == "expired":
+                            # #320：键指向一条**已过期**的请求 ⇒ 它不是活请求，不能原样
+                            # 重放（死请求：owner confirm 410、agent 换票永远等不到）。
+                            # 先按惰性语义落成终态并让出幂等键，再签一条新的（新 id /
+                            # 新 expires_at / 新 claim_token），下一步的 confirm / exchange
+                            # 才能走通。**未过期**的重放语义不变（同 id + 空 token）。
+                            _expire_pending_request(conn, existing, superseded_by=request_id)
+                            _release_idempotency_key(conn, existing)
+                        else:
+                            replay_id = existing.request_id
                 if not replay_id:
                     try:
                         conn.execute(
@@ -973,23 +1053,7 @@ class OwnershipStore:
             elif request.expires_at and request.expires_at <= _now():
                 # 惰性过期：先把「为什么没成」落账，**再**报错。
                 # 报错在 with 之外抛出，否则这条 UPDATE 会被 ROLLBACK 掉。
-                conn.execute(
-                    "UPDATE agent_ownership_requests"
-                    " SET status = 'expired', decided_at = ?, decided_by = ''"
-                    " WHERE request_id = ? AND status = 'pending'",
-                    (_now(), rid),
-                )
-                _event(
-                    conn,
-                    agent_uid=request.agent_uid,
-                    owner_uid=request.target_owner_uid,
-                    action="expire",
-                    actor_uid="",
-                    actor_kind=SYSTEM_ACTOR_KIND,
-                    request_id=rid,
-                    revision=request.revision,
-                    reason=f"expires_at={request.expires_at}",
-                )
+                _expire_pending_request(conn, request)
                 failure = OwnershipError(
                     CODE_REQUEST_EXPIRED, f"绑定请求已过期（{request.expires_at}）"
                 )
@@ -1119,23 +1183,7 @@ class OwnershipStore:
                     CODE_NOT_TARGET_OWNER, "只有请求里指定的目标 owner 本人能拒绝绑定"
                 )
             elif request.expires_at and request.expires_at <= _now():
-                conn.execute(
-                    "UPDATE agent_ownership_requests"
-                    " SET status = 'expired', decided_at = ?, decided_by = ''"
-                    " WHERE request_id = ? AND status = 'pending'",
-                    (_now(), rid),
-                )
-                _event(
-                    conn,
-                    agent_uid=request.agent_uid,
-                    owner_uid=request.target_owner_uid,
-                    action="expire",
-                    actor_uid="",
-                    actor_kind=SYSTEM_ACTOR_KIND,
-                    request_id=rid,
-                    revision=request.revision,
-                    reason=f"expires_at={request.expires_at}",
-                )
+                _expire_pending_request(conn, request)
                 failure = OwnershipError(
                     CODE_REQUEST_EXPIRED, f"绑定请求已过期（{request.expires_at}）"
                 )
