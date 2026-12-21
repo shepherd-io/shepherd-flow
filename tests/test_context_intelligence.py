@@ -580,3 +580,29 @@ Body
             )
             assert "团队规范" not in "\n".join(plain.system_parts)
             assert plain.system_parts == baseline.system_parts
+
+    @pytest.mark.asyncio
+    async def test_zone2_carries_db_map(self, backend):
+        """Zone 2 注入「数据库地图」：裸名 / 用途 / 数据目录 / 别用 terminal 直连（#282）.
+
+        位置即语义：地图说的是「你现在在什么环境里」（数据目录 + 能查哪些库），
+        故落在 Zone 2（Zone 2 分隔之后、Zone 3 分隔之前），且与
+        ``tools/db_query.py::db_map_block`` 同源（同一份文本，不另抄一份）。
+        """
+        from shepherd.tools.db_query import DB_WHITELIST, db_map_block
+
+        builder = ContextBuilder(backend, skills_dir="")
+        ctx = await builder.build(soul_md="soul", agent_profile="test")
+        parts = ctx.system_parts
+        i_zone2 = next(i for i, p in enumerate(parts) if "Zone 2: 你在什么环境" in p)
+        i_map = next(i for i, p in enumerate(parts) if "数据库地图 · DB map" in p)
+        i_zone3 = next(i for i, p in enumerate(parts) if "Zone 3: 你要做什么" in p)
+        assert i_zone2 < i_map < i_zone3
+
+        block = parts[i_map]
+        assert block == db_map_block()
+        for name in sorted(DB_WHITELIST):
+            assert f"`{name}`" in block, name
+        assert 'db_query(db="<裸名>"' in block
+        assert "不接受路径" in block
+        assert "保护目录" in block and "审批卡" in block

@@ -73,8 +73,22 @@ _RE_SQLITE_CMD = re.compile(r"\bsqlite3\b")
 _SOFT_PROMPTS = {
     "read": "[提示] 检测到文件读取命令，建议使用 read_file / search_files 工具（更安全、可审计）",
     "write": "[提示] 检测到文件写操作，建议使用 write_file / patch 工具（本操作已审计）",
-    "sqlite": "[提示] 检测到数据库查询，建议使用 db_query 工具（只读安全）",
+    "sqlite": (
+        "[提示] 检测到数据库查询，建议使用 db_query 工具（只读安全；db 只吃裸名 "
+        "flow/memory/runtime/audit/identity/web/registry，不接受路径）"
+    ),
 }
+
+#: 被 SelfGuard 拦下时的 sqlite 专条提示 · Sqlite-specific hint for a blocked command.
+#: 旧版软提示只在**执行之后**出现，而最需要这句话的正是「被拦下」这条路（#282 defect 3）：
+#: 只读探针走 terminal + sqlite3 会撞保护目录（硬拒 / P0 审批卡），该给的答案是
+#: 「用 db_query(db="<裸名>")」而不是一句「你无权修改」。
+_SQLITE_BLOCK_HINT = (
+    '[提示] 读库请用 db_query(db="<裸名>", sql="…") —— 裸名: '
+    "flow / memory / runtime / audit / identity / web / registry（**不接受路径**）；"
+    "数据目录是 SelfGuard 保护目录，terminal 直连（sqlite3 / python3 -c / heredoc）"
+    "⇒ 硬拒 / P0 审批卡 · use db_query for read-only DB access, never terminal sqlite3"
+)
 
 
 def _soft_prompt(command: str) -> list[str]:
@@ -91,6 +105,24 @@ def _soft_prompt(command: str) -> list[str]:
     if _RE_READ_CMD.search(command):
         return [_SOFT_PROMPTS["read"]]
     return []
+
+
+def _refusal_hints(command: str) -> list[str]:
+    """拒绝 / 失败路径上的软提示 · Soft hints attached to a refusal.
+
+    ``_soft_prompt`` 原先只在**执行成功之后**追加（被拦的那条什么都不说）；
+    sqlite 命中时换成更确切的那一条（``db_query`` 的确切用法），其余沿用一般软提示。
+    """
+    if _RE_SQLITE_CMD.search(command or ""):
+        return [_SQLITE_BLOCK_HINT]
+    return _soft_prompt(command)
+
+
+def _with_soft_prompts(text: str, prompts: list[str]) -> str:
+    """把软提示追加到拒绝文案末尾 · Append soft hints to a refusal message."""
+    if not prompts:
+        return text
+    return text + "\n" + "\n".join(prompts)
 
 
 def _resolve_timeout(requested: int | None) -> tuple[int, str]:
@@ -309,6 +341,10 @@ async def _handler(
             新增输出行里 ⇒ 发一条**限速**的命中通知；命中累计到阈值后降级为
             「仅在结束时通知」（设计 §5.2 纪律 5）。字面子串匹配，不是正则。
     """
+    # ── 软提示前置检查 · Soft-prompt pre-check (non-blocking) ──
+    # 早算：被拒绝的那几条路（预算 / 监听 / SelfGuard）也要带上它（#282 defect 3）
+    soft_prompts = _soft_prompt(command)
+
     # ── 时间预算先校验 · Validate the time budget FIRST ──
     # 放在最前：预算非法 ⇒ **本条压根不该开始**（不该先弹审批、更不该先跑一半）
     budget_note = ""
@@ -325,7 +361,7 @@ async def _handler(
     else:
         budget, refusal = _resolve_timeout(timeout)
         if refusal:
-            return refusal
+            return _with_soft_prompts(refusal, _refusal_hints(command))
 
     # ── 关键字监听先校验 · Validate watch patterns BEFORE anything runs ──
     # 非法清单 ⇒ **本条未执行**：跑起来才发现「参数没生效」= 看着有监听、其实没有。
@@ -333,7 +369,7 @@ async def _handler(
         watch_patterns, background=background
     )
     if watch_refusal:
-        return watch_refusal
+        return _with_soft_prompts(watch_refusal, _refusal_hints(command))
 
     # ── SelfGuard 检查 · SelfGuard check before execution ──
     guard = check_command(command)
@@ -345,9 +381,11 @@ async def _handler(
                 audit_block("terminal", command, guard)  # 审批通过也留痕（decision=approval）
                 # 审批通过 → 继续执行
             else:
-                return format_block_message(guard, approved=False)
+                return _with_soft_prompts(
+                    format_block_message(guard, approved=False), _refusal_hints(command)
+                )
         else:
-            return format_block_message(guard)
+            return _with_soft_prompts(format_block_message(guard), _refusal_hints(command))
 
     ws_dir = _workspace_dir()
     # ── P-Tools · workdir 走唯一入口（省略 ⇒ primary / 越界标注 + 审计）──
@@ -364,12 +402,11 @@ async def _handler(
         return _start_background(command, str(ws), res, budget_note, watch=watch)
 
     # ── 软提示前置检查 · Soft-prompt pre-check (non-blocking) ──
-    soft_prompts = _soft_prompt(command)
-
+    # （`soft_prompts` 已在函数入口算好：拒绝路径也要用同一条）
     try:
         stdout, stderr, returncode, timed_out = _run_bounded(command, str(ws), budget)
     except Exception as exc:                    # 兜底：起进程就失败（cwd 不存在等）
-        return f"Error running command '{command}': {exc}"
+        return _with_soft_prompts(f"Error running command '{command}': {exc}", soft_prompts)
 
     output_parts: list[str] = []
     if watch_note:

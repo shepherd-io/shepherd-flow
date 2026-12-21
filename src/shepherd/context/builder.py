@@ -2,7 +2,7 @@
 
 三区注入管线（按稳定度递减）：
   Zone 1 · Identity（★★★★★）: soul → tool_use_enforcement → output_rules → 边界 → agents_md
-  Zone 2 · Environment（★★★☆☆）: skill_index → tool_defs → memories → user_profile → shared_memory
+  Zone 2 · Environment（★★★☆☆）: skill_index → tool_defs → db_map → memories → user_profile → shared_memory
   Zone 3 · Task（★☆☆☆☆）: perceived_signals → flow_instructions
 
 设计文档 · Design: 三区框架 (Three-Zone Architecture)
@@ -485,7 +485,7 @@ class ContextBuilder:
 
         三区注入管线（按稳定度递减）：
         Zone 1 · Identity: soul → tool_use_enforcement → output_rules → 边界 → agents_md
-        Zone 2 · Environment: skill_index → tool_defs → memories → user_profile → shared_memory
+        Zone 2 · Environment: skill_index → tool_defs → db_map → memories → user_profile → shared_memory
         Zone 3 · Task: perceived_signals → flow_instructions
         非注入区: mode_classify → history → token_budget/compress
         """
@@ -603,6 +603,14 @@ class ContextBuilder:
                 for t in tool_defs
             )
             ctx.system_parts.append(td_text)
+
+        # [5b] 数据库地图（db_query 白名单 + 用途）──────────────────────
+        #      紧贴工具定义之后：说清「哪些库能查、传什么名字、别用 terminal 直连」
+        #      —— 这一段的缺席是「只读探针走 terminal sqlite3 → P0 审批卡」的成因之一
+        #      （#282 defect 4）。内容渲染自 tools/db_query.py::db_map_block（唯一真源）。
+        from ..tools.db_query import db_map_block
+
+        ctx.system_parts.append(db_map_block())
 
         # [6] 记忆注入（群聊感知 / 私聊）───────
         if user_id or (event and getattr(event, "chat_id", None)):
