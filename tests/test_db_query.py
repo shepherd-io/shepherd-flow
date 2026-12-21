@@ -560,5 +560,186 @@ def test_registry_registers_db_query():
     assert "db_query" in names
     assert db_query_tool["name"] == "db_query"
     assert db_query_tool["input_schema"]["properties"]["db"]["enum"] == [
-        "audit", "flow", "memory", "registry", "runtime",
+        "audit", "flow", "identity", "memory", "registry", "runtime", "web",
     ]
+
+
+# ── 白名单：identity / web（#214）＋ 裸名边界 ─────────────────────────
+
+
+def test_whitelist_covers_identity_and_web_from_single_source():
+    """白名单 / schema enum / 描述 / 上下文地图都派生自 DB_PURPOSES（唯一真源）."""
+    from shepherd.tools.db_query import DB_PURPOSES, DB_WHITELIST
+
+    assert {"identity", "web"} <= DB_WHITELIST
+    assert DB_WHITELIST == set(DB_PURPOSES)
+    prop = db_query_tool["input_schema"]["properties"]["db"]
+    assert prop["enum"] == sorted(DB_PURPOSES)
+    assert set(prop["enum"]) == DB_WHITELIST
+    for name in DB_WHITELIST:
+        assert name in db_query_tool["description"], name
+        assert name in prop["description"], name
+    assert "never a path" in db_query_tool["description"]
+    assert "不接受路径" in prop["description"]
+
+
+def test_identity_and_web_resolve_to_data_dir(monkeypatch, tmp_path):
+    """identity / web 与 flow 等同一出口：SHEPHERD_DATA_DIR 优先、get_data_dir() 回落."""
+    from shepherd.tools.db_query import _db_path
+
+    data = tmp_path / "explicit-data"
+    data.mkdir()
+    monkeypatch.setenv("SHEPHERD_DATA_DIR", str(data))
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "some-home"))
+    for name in ("identity", "web"):
+        assert _db_path(name) == data / f"{name}.db"
+
+    monkeypatch.delenv("SHEPHERD_DATA_DIR", raising=False)
+    for name in ("identity", "web"):
+        assert _db_path(name) == tmp_path / "some-home" / "data" / f"{name}.db"
+    # registry 仍是例外（$SHEPHERD_HOME/registry.db）
+    assert _db_path("registry") == tmp_path / "some-home" / "registry.db"
+
+
+async def test_identity_and_web_are_queryable():
+    """identity.db / web.db 走 db_query 真能读到（#214 的因果链第一环）."""
+    data_dir = os.environ["SHEPHERD_DATA_DIR"]
+    for name in ("identity", "web"):
+        conn = sqlite3.connect(os.path.join(data_dir, f"{name}.db"))
+        conn.executescript(
+            f"CREATE TABLE marker_{name} (v TEXT);"
+            f"INSERT INTO marker_{name} VALUES ('ok-{name}');"
+        )
+        conn.commit()
+        conn.close()
+
+        result = await db_query(db=name, sql=f"SELECT v FROM marker_{name}")
+        assert f"ok-{name}" in result, result
+
+
+def test_db_name_for_path_maps_only_framework_locations(monkeypatch, tmp_path):
+    """路径 → 裸名只认「白名单名 + 父目录就是该库的数据目录」——别处的同名库不猜."""
+    from pathlib import Path
+
+    from shepherd.tools.db_query import db_name_for_path
+
+    data = Path(os.environ["SHEPHERD_DATA_DIR"])
+    home = Path(os.environ["SHEPHERD_HOME"])
+    assert db_name_for_path(data / "audit.db") == "audit"
+    assert db_name_for_path(data / "identity.db") == "identity"
+    assert db_name_for_path(data / "web.db") == "web"
+    assert db_name_for_path(home / "registry.db") == "registry"
+
+    elsewhere = tmp_path / "project"
+    elsewhere.mkdir()
+    assert db_name_for_path(elsewhere / "flow.db") is None     # 同名但不在数据目录
+    assert db_name_for_path(data / "notify.db") is None        # 非白名单库
+    assert db_name_for_path(data / "flow.txt") is None         # 非库文件
+    assert db_name_for_path(data / "registry.db") is None      # registry 只在 home 根
+
+
+def test_is_framework_db_location_covers_data_dir_and_home():
+    from pathlib import Path
+
+    from shepherd.tools.db_query import is_framework_db_location
+
+    data = Path(os.environ["SHEPHERD_DATA_DIR"])
+    home = Path(os.environ["SHEPHERD_HOME"])
+    assert is_framework_db_location(data / "notify.db")
+    assert is_framework_db_location(data / "sub" / "x.db")
+    assert is_framework_db_location(home / "registry.db")
+    assert not is_framework_db_location(Path("/tmp") / "elsewhere.db")
+
+
+async def test_invalid_db_name_path_hint_suggests_bare_name():
+    """#282 defect 2：传路径 ⇒ 报错告诉调用方该用哪个裸名（而不是只回白名单）."""
+    data_dir = os.environ["SHEPHERD_DATA_DIR"]
+    result = await db_query(db=os.path.join(data_dir, "audit.db"), sql="SELECT 1")
+    assert "非法数据库名" in result
+    assert 'db="audit"' in result
+    assert "看起来像路径" in result
+
+
+async def test_invalid_db_name_unknown_path_says_bare_names_only():
+    result = await db_query(db="/tmp/whatever/other.db", sql="SELECT 1")
+    assert "非法数据库名" in result
+    assert 'db="other"' not in result
+    assert "只接受白名单裸名，不接受路径" in result
+
+
+async def test_invalid_db_name_non_path_has_no_path_hint():
+    result = await db_query(db="users", sql="SELECT 1")
+    assert "非法数据库名" in result
+    assert "看起来像路径" not in result
+    assert "不接受路径" not in result
+
+
+# ── 只读完整性自检 PRAGMA（#282 defect 5）────────────────────────────
+
+
+async def test_pragma_integrity_checks_allowed():
+    """integrity_check / quick_check / foreign_key_check 是只读自检 ⇒ 放行."""
+    for sql in (
+        "PRAGMA integrity_check",
+        "PRAGMA quick_check",
+        "PRAGMA foreign_key_check",
+    ):
+        result = await db_query(db="flow", sql=sql)
+        assert "写操作" not in result, sql
+        assert "SQL error" not in result, sql
+    result = await db_query(db="flow", sql="PRAGMA integrity_check")
+    assert "ok" in result.lower()
+
+
+async def test_write_form_of_integrity_check_still_rejected():
+    """赋值形态仍是写 PRAGMA（白名单放宽到自检、不放宽到写）."""
+    result = await db_query(db="flow", sql="PRAGMA writable_schema = ON")
+    assert "写操作请走对应业务工具" in result
+
+
+# ── Zone 2 数据库地图（#282 defect 4）──────────────────────────────
+
+
+def test_db_map_block_lists_names_purposes_and_rules():
+    from shepherd.tools.db_query import DB_PURPOSES, db_map_block
+
+    block = db_map_block()
+    assert "数据库地图 · DB map" in block
+    assert os.environ["SHEPHERD_DATA_DIR"] in block
+    assert 'db_query(db="<裸名>"' in block
+    assert "不接受路径" in block
+    assert "保护目录" in block and "审批卡" in block
+    for name, purpose in DB_PURPOSES.items():
+        assert f"`{name}`" in block, name
+        assert purpose in block, name
+
+
+# ── 拒绝路径上的 sqlite 软提示（#282 defect 3）───────────────────────
+
+
+def test_refusal_hints_sqlite_point_to_db_query_bare_name():
+    from shepherd.tools.terminal import _refusal_hints
+
+    hints = _refusal_hints('sqlite3 ~/.shepherd/data/flow.db "SELECT 1"')
+    assert hints and 'db_query(db="<裸名>"' in hints[0]
+    assert "不接受路径" in hints[0]
+    assert all(n in hints[0] for n in ("flow", "identity", "web"))
+    # 非 sqlite 命令沿用一般软提示（无命中则空）
+    assert _refusal_hints("echo hello") == []
+    assert "read_file" in _refusal_hints("cat /tmp/a")[0]
+
+
+async def test_blocked_sqlite_probe_carries_db_query_hint(tmp_path, monkeypatch):
+    """被 SelfGuard 拦下的 sqlite 命令也要带「用 db_query(db=…)」那句（不再只有「无权修改」）."""
+    home = tmp_path / "shepherd-home-guard"
+    (home / "data").mkdir(parents=True)
+    monkeypatch.setenv("SHEPHERD_HOME", str(home))
+    db_file = home / "data" / "flow.db"
+    sqlite3.connect(str(db_file)).close()
+
+    out = await terminal["handler"](command=f'sqlite3 "{db_file}" "DELETE FROM users"')
+
+    assert "SelfGuard 拦截" in out
+    assert 'db_query(db="<裸名>"' in out
+    assert "不接受路径" in out
+

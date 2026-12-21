@@ -354,6 +354,55 @@ def test_tier3_db_guidance_points_to_query_not_read(_isolated_workspace) -> None
     assert "6.0 MB" in out and ".db" in out and "修改时间" in out
 
 
+def test_tier3_db_guidance_uses_bare_name_for_data_dir_db(_isolated_workspace) -> None:
+    """数据目录下的白名单库 ⇒ 只给 ``db_query(db="<裸名>")``，不再教 sqlite3 直连保护目录.
+
+    #282 defect 1：旧文案给的是 ``db_query(db="<绝对路径>")``（必被拒）＋
+    ``terminal: sqlite3 "<路径>"``（数据目录是保护目录 ⇒ P0 审批卡）。
+    """
+    home = Path(os.environ["SHEPHERD_HOME"])
+    data = home / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    db = _make_file(data, "audit.db", HUGE_BYTES)
+
+    out = _run(RF._handler(str(db)))
+
+    assert 'db_query(db="audit"' in out
+    assert f'db_query(db="{db}"' not in out and "db_query(db=" + str(db) not in out
+    assert "sqlite3" not in out                    # 保护目录：不再出现 sqlite3 建议
+    assert "拒绝整读" in out and "为什么 · Why" in out
+    assert "只吃白名单裸名" in out                  # 口径写明：裸名，不是路径
+
+
+def test_tier3_db_guidance_no_terminal_sqlite_for_protected_non_whitelisted(
+    _isolated_workspace,
+) -> None:
+    """数据目录里但不在白名单的库（notify.db 等）⇒ 说明边界，**不教直连保护目录**."""
+    home = Path(os.environ["SHEPHERD_HOME"])
+    data = home / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    db = _make_file(data, "notify.db", HUGE_BYTES)
+
+    out = _run(RF._handler(str(db)))
+
+    assert "不在 db_query 白名单" in out
+    assert "sqlite3" not in out
+    assert 'db_query(db="notify"' not in out and 'db_query(db="<' not in out
+
+
+def test_tier3_db_guidance_never_passes_a_path_to_db_query(_isolated_workspace) -> None:
+    """不在数据目录的 .db（项目自己的库）⇒ 才提示 sqlite3 只读查看；db_query 仍是裸名口径."""
+    ws = _isolated_workspace
+    path = _make_file(ws, "flow.db", HUGE_BYTES)      # 名字像白名单库，但不在数据目录
+
+    out = _run(RF._handler("flow.db"))
+
+    assert f'db_query(db="{path}"' not in out
+    assert 'db_query(db="flow.db"' not in out        # 旧文案的路径形态
+    assert 'db_query(db="<裸名>"' in out
+    assert "sqlite3" in out and ".tables" in out     # 不受保护 ⇒ 可给只读查看写法
+
+
 def test_tier3_binary_returns_metadata_only(_isolated_workspace) -> None:
     """二进制 / 镜像 / pack ⇒ **不读**，只回元数据（大小 / 类型 / 修改时间）."""
     ws = _isolated_workspace

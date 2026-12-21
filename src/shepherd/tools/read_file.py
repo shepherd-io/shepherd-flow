@@ -5,7 +5,7 @@
   ① ``≤ direct_max_bytes``（默认 100 KB）      ⇒ **直接读**（现状，逐字不变）
   ② ``≤ range_max_bytes`` （默认 5 MB）        ⇒ **区间 / 分页读**（``offset`` + ``limit``，并**告知总行数**）
   ③ ``>  range_max_bytes``                     ⇒ **拒绝整读**，改「查询式访问」，并给出**四类引导**：
-       - ``.db`` / ``.sqlite``            ⇒ 用 **SQL 查询**（``db_query`` / ``sqlite3``）—— 数据库不该整个加载
+       - ``.db`` / ``.sqlite``            ⇒ 用 **SQL 查询**（``db_query(db="<裸名>", …)``）—— 数据库不该整个加载
        - ``.jsonl`` / ``.csv`` / ``.log`` ⇒ **按行区间 + 过滤**（head / tail / grep / sed -n）
        - ``.git pack`` / 二进制 / 镜像     ⇒ **不读**，只回**元数据**（大小 / 类型 / 修改时间）
        - **代码文件意外超限**              ⇒ 「**这不像正常代码文件，建议拆分**」
@@ -48,6 +48,7 @@ from .. import config_loader as _config_loader
 from ..flow import project_context
 from ..paths import get_workspace_path
 from .concurrency import read_file_is_concurrency_safe
+from .db_query import DB_WHITELIST, db_name_for_path, is_framework_db_location
 
 logger = logging.getLogger(__name__)
 
@@ -320,15 +321,56 @@ def _guidance_kind(suffix: str) -> str:
     return "generic"
 
 
-def _next_steps(kind: str, display_path: str, size_hint: str) -> list[str]:
+def _db_next_steps(display_path: str, resolved: Path | None) -> list[str]:
+    """``.db`` 的具体下一步 · Concrete next steps for a SQLite file (zero IO).
+
+    三条分支按「这个文件在不在框架数据目录」决定（#282 defect 1）：
+
+    ① 白名单库（``<data_dir>/<name>.db``、``$SHEPHERD_HOME/registry.db``）⇒
+       **只给** ``db_query(db="<裸名>", …)``。旧文案给的是 ``db_query(db="<绝对路径>")``
+       （``db_query`` 只吃裸名，照抄必被拒）＋ ``terminal: sqlite3 "<路径>"``（数据目录
+       是 SelfGuard 保护目录，照抄直奔 P0 审批卡）—— 两条捷径都通向墙；
+    ② 在数据目录 / 实例根下但不在白名单（``notify.db`` 等）⇒ 说明白名单边界，
+       **不教直连保护目录**；
+    ③ 别处的 ``.db``（项目自己的库，不受保护）⇒ 才给 ``sqlite3`` 只读查看写法。
+    """
+    db_name = db_name_for_path(resolved) if resolved is not None else None
+    if db_name:
+        return [
+            f'     • db_query(db="{db_name}", sql="<只读查询：① 先列出全部表名 ② 再按条件取前 20 行>")'
+            "   ← db_query 只吃白名单裸名（不接受路径），自带 SQL 只读校验与表格输出",
+        ]
+    if resolved is not None and is_framework_db_location(resolved):
+        white = "/".join(sorted(DB_WHITELIST))
+        return [
+            f"     • 它在框架数据目录内，但不在 db_query 白名单（{white}）⇒ 没有只读工具入口；",
+            (
+                "       用 terminal 直连保护目录会被 SelfGuard 拦下（硬拒 / P0 审批卡）· "
+                "not reachable via db_query, and a protected dir must not be opened from terminal"
+            ),
+        ]
+    white = "/".join(sorted(DB_WHITELIST))
+    return [
+        (
+            "     • 它不在框架数据目录（不是 db_query 白名单库）⇒ 只读查看结构 / 抽样："
+            f'terminal: sqlite3 "{display_path}" ".tables" · '
+            '".schema <表名>" · ".mode column" ".headers on"'
+        ),
+        f'     • 若它其实是框架库（{white}）⇒ db_query(db="<裸名>", sql="…")（只吃裸名，不接受路径）',
+    ]
+
+
+def _next_steps(
+    kind: str,
+    display_path: str,
+    size_hint: str,
+    resolved: Path | None = None,
+) -> list[str]:
     """「应该怎么做」—— 每类的**可执行**下一步 · Concrete next steps per kind."""
     if kind == "sql":
         return [
             "  ⇒ 这是数据库文件：用「查询」，**不要读整库** · This is a database — query it, never load it:",
-            f'     • db_query(db="{display_path}", sql="<只读查询：① 先列出全部表名 ② 再按条件取前 20 行>")'
-            "   ← 工具自带 SQL 只读校验与表格输出",
-            f'     • 只看结构 / 抽样：terminal: sqlite3 "{display_path}" ".tables" · '
-            '".schema <表名>" · ".mode column" ".headers on"',
+            *_db_next_steps(display_path, resolved),
             "     为什么 · Why: 整库进内存 = 把「数据量大」变成本次任务的内存成本（§12.13）—— "
             "正是 2026-09-16 把 738 MB DB 全文读进 Python 导致全机 OOM 的那条错。",
         ]
@@ -386,7 +428,7 @@ def _refuse_oversized(
         "本次**未打开该文件**（零 IO，判定只用元数据 + 扩展名）。",
         "",
         "该怎么办 · What to do:",
-        *_next_steps(kind, display_path, size_hint),
+        *_next_steps(kind, display_path, size_hint, resolved=resolved),
         "",
         f"元数据 · metadata: {size_hint}（{stat_result.st_size:,} 字节）· "
         f"{suffix or '无扩展名 / no extension'} · 修改时间 {mtime} · {display_path}",
