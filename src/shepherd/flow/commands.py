@@ -5577,6 +5577,10 @@ def _record_first_owner(
 ACTION_TASK_APPENDED = "task.appended"
 ACTION_TASK_CANCELLED = "task.cancelled"
 ACTION_TASK_REFUSED = "task.refused"
+#: 0.4.2 · #311：progress 路径把 Task 写成 ``resolved`` 的完成事件。
+#: 命名与 ``task.claimed`` / ``task.appended`` / ``task.cancelled`` / ``task.refused``
+#: 同一族（``task.<动作>``），不是另一套；验收路径的对外留痕仍是 ``acceptance.decided``。
+ACTION_TASK_RESOLVED = "task.resolved"
 
 #: 系统 actor（自动收口写的事件：不是任何凭据持有者做的决定）
 SYSTEM_SUBJECT = subjects.Subject(uid="system", kind="system", handle="auto_resolve_on_last_task")
@@ -6153,6 +6157,126 @@ def _maybe_auto_resolve_issue(
     outcome["status"] = flow_completion.STATUS_RESOLVED
     outcome["revision"] = new_rev
     return outcome
+
+
+def record_task_resolved(
+    conn: sqlite3.Connection | None = None,
+    *,
+    issue_id: str,
+    task_id: str,
+    previous_status: str = "",
+    previous_revision: int | None = None,
+    report_id: str = "",
+    summary: str = "",
+    actor_uid: str = "",
+    actor_kind: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    now_ms: int | None = None,
+    path: str | None = None,
+) -> dict[str, Any]:
+    """progress 路径把 Task 写成 ``resolved`` 的收口（0.4.2 · #311）。
+
+    ``story_flow(action='progress', status='done')`` 走的是数据层
+    （``flow.db.write_progress_log``），不进命令层 —— 0.4.0 只把
+    ``auto_resolve_on_last_task`` 接在验收路径（``_decide_acceptance`` 的
+    ``pass`` 分支），也没有任何 Task 完成事件，于是 progress 完成最后一个
+    Task 后 Issue 永远停在 ``in_progress``、watcher 也看不见这次完成。
+
+    本函数是 progress 路径的**唯一收口入口**（写 ``resolved`` + 事件 + 自动收口
+    同一事务）：
+
+    1. Task 写成 ``resolved``（``completed_at`` + ``revision + 1``）；
+    2. 写一条 ``task.resolved`` 领域事件（``resource_type="task"``；
+       payload 带 ``previous_status`` / ``report_id`` / ``summary`` /
+       ``source="progress"``），watcher / 通知可观察；
+    3. 调与验收路径**同一个** :func:`_maybe_auto_resolve_issue`：Issue 仍是
+       ``in_progress`` + 项目开关 ``auto_resolve_on_last_task`` ON +
+       ``require_resolution_ready()`` 通过 ⇒ 系统 actor 触发 ``in_progress ->
+       resolved``（事件 ``issue.resolved`` / ``reason="auto_resolve_on_last_task"``）。
+       任一条件不满足只记 ``auto_resolve_skipped``，Issue 保持原地。
+       开关 OFF / 非最后一个 Task / 已被验收路径收口过（Issue 已非
+       ``in_progress``）都不会重复触发。
+
+    幂等：调用方（``write_progress_log``）只在「Task 此前不是完成态」时才调用；
+    本函数不重复判定「之前是否已 resolved」（``previous_status`` 是给事件留痕的）。
+    """
+    task_s = str(task_id or "").strip()
+    issue_s = str(issue_id or "").strip()
+    actor = str(actor_uid or "").strip()
+    kind = str(actor_kind or "").strip() or ("agent" if actor else "system")
+    subject = subjects.Subject(uid=actor or "system", kind=kind, handle=kind)
+    now = _now(now_ms)
+    outcome: dict[str, Any] = {
+        "task_id": task_s,
+        "issue_id": issue_s,
+        "auto_resolved": False,
+        "auto_resolve_skipped": "",
+        "revision": None,
+    }
+    with _transaction(conn, path=path) as work:
+        row = work.execute(
+            "SELECT * FROM flow_tasks WHERE id = ?", (task_s,)
+        ).fetchone()
+        if row is None:
+            outcome["auto_resolve_skipped"] = "task_missing"
+            return outcome
+        keys = row.keys()
+        before_rev = (
+            int(previous_revision)
+            if previous_revision is not None
+            else (int(row["revision"] or 0) if "revision" in keys else 0)
+        )
+        prev = str(previous_status or "").strip().lower() or (
+            str(row["status"] or "").strip().lower() if "status" in keys else ""
+        )
+        issue_s = issue_s or str(row["issue_id"] or "")
+        has_revision = "revision" in guard.table_columns(work, "flow_tasks")
+        work.execute(
+            "UPDATE flow_tasks SET status = 'resolved',"
+            " completed_at = datetime('now', 'localtime')"
+            + (", revision = revision + 1" if has_revision else "")
+            + " WHERE id = ?",
+            (task_s,),
+        )
+        project = subjects.project_of_story(work, issue_s)
+        _emit(
+            work,
+            ACTION_TASK_RESOLVED,
+            "task",
+            task_s,
+            subject=subject,
+            project_id=project,
+            before_rev=before_rev,
+            after_rev=before_rev + 1,
+            payload={
+                "task_id": task_s,
+                "issue_id": issue_s,
+                "report_id": str(report_id or ""),
+                "previous_status": prev,
+                "from": prev,
+                "to": "resolved",
+                "summary": str(summary or ""),
+                "source": "progress",
+            },
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            now_ms=now,
+        )
+        auto = _maybe_auto_resolve_issue(
+            work,
+            issue_id=issue_s,
+            task_id=task_s,
+            project=project,
+            now=now,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+        )
+        outcome["auto_resolved"] = bool(auto.get("auto_resolved"))
+        outcome["auto_resolve_skipped"] = str(auto.get("skipped") or "")
+        outcome["revision"] = before_rev + 1 if has_revision else before_rev
+        outcome["previous_status"] = prev
+        return outcome
 
 
 def claim(

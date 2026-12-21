@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -12,6 +13,8 @@ from shepherd.paths import get_flow_db_path
 
 from . import phase_graph
 from . import lifecycle_policy
+
+logger = logging.getLogger(__name__)
 
 
 # ── Data classes ──
@@ -120,6 +123,10 @@ class ProgressReport:
     created_at: str
     checkpoint_status: str = "ok"
     warnings: list = None
+    #: 0.4.2 · #311：progress 路径完成最后一条 Task 后的自动收口结果（与验收路径
+    #: 响应同名字段）。只在 ``status='done'`` 且真正走到收口时才可能非空。
+    auto_resolved: bool = False
+    auto_resolve_skipped: str = ""
 
     def __post_init__(self):
         if self.warnings is None:
@@ -4578,6 +4585,45 @@ def get_task(task_id: str) -> FlowTask:
     return _row_to_task(row)
 
 
+def _normalize_task_work_status(status: object) -> str:
+    """归一 Task 工作态入参（旧 ``done`` ⇒ ``resolved``）；不在四态 ⇒ 空串。"""
+    norm = str(status or "").strip().lower()
+    if norm == "done":
+        norm = "resolved"
+    return norm if norm in TASK_WORK_STATES else ""
+
+
+def _apply_task_status_on(conn: sqlite3.Connection, task_id: str, norm: str) -> int:
+    """在调用方连接上写 Task 工作态（**不提交**）；返回受影响行数。"""
+    if norm == "resolved":
+        cur = conn.execute(
+            "UPDATE flow_tasks SET status = 'resolved',"
+            " completed_at = datetime('now', 'localtime'),"
+            " revision = revision + 1 WHERE id = ?",
+            (task_id,),
+        )
+    elif norm == "in_progress":
+        cur = conn.execute(
+            "UPDATE flow_tasks SET status = 'in_progress',"
+            " revision = revision + 1"
+            " WHERE id = ? AND status IN ('open', 'assigned')",
+            (task_id,),
+        )
+    elif norm == "assigned":
+        cur = conn.execute(
+            "UPDATE flow_tasks SET status = 'assigned', revision = revision + 1"
+            " WHERE id = ? AND status = 'open'",
+            (task_id,),
+        )
+    else:  # open
+        cur = conn.execute(
+            "UPDATE flow_tasks SET status = 'open', completed_at = NULL,"
+            " revision = revision + 1 WHERE id = ?",
+            (task_id,),
+        )
+    return int(cur.rowcount or 0)
+
+
 def update_task_status(task_id: str, status: str) -> None:
     """更新 Task 状态（036 阶段 4 四态：``open`` / ``assigned`` / ``in_progress`` / ``resolved``）。
 
@@ -4588,39 +4634,15 @@ def update_task_status(task_id: str, status: str) -> None:
 
     ``open`` 清 ``completed_at``（返工 / 撤回）；其余状态不伪造完成时间。
     """
-    norm = str(status or "").strip().lower()
-    if norm == "done":
-        norm = "resolved"
-    # 🔴 终态（``cancelled`` / ``refused``）不从这里写：必须走带 reason 的命令
-    #    入口（``commands.cancel_task`` / ``commands.refuse_task``），否则会造出
-    #    「没有理由的取消 / 拒绝」，事件与审计都跟不上。
-    if norm not in TASK_WORK_STATES:
+    norm = _normalize_task_work_status(status)
+    if not norm:
         return
     conn = _connect()
-    if norm == "resolved":
-        conn.execute(
-            "UPDATE flow_tasks SET status = 'resolved',"
-            " completed_at = datetime('now', 'localtime') WHERE id = ?",
-            (task_id,),
-        )
-    elif norm == "in_progress":
-        conn.execute(
-            "UPDATE flow_tasks SET status = 'in_progress'"
-            " WHERE id = ? AND status IN ('open', 'assigned')",
-            (task_id,),
-        )
-    elif norm == "assigned":
-        conn.execute(
-            "UPDATE flow_tasks SET status = 'assigned' WHERE id = ? AND status = 'open'",
-            (task_id,),
-        )
-    else:  # open
-        conn.execute(
-            "UPDATE flow_tasks SET status = 'open', completed_at = NULL WHERE id = ?",
-            (task_id,),
-        )
-    conn.commit()
-    conn.close()
+    try:
+        _apply_task_status_on(conn, task_id, norm)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_phase_tasks(phase_id: str) -> list[FlowTask]:
@@ -4805,8 +4827,17 @@ def write_progress_log(
     blockers: list = None,
     artifacts: list = None,
     estimated_remaining_minutes: int = 0,
+    actor_uid: str = "",
+    actor_kind: str = "",
 ) -> ProgressReport:
-    """Write a progress report entry. Returns the created ProgressReport."""
+    """Write a progress report entry. Returns the created ProgressReport.
+
+    0.4.2 · #311：``status='done'`` 且该 Task 此前不是完成态时，走
+    ``flow.commands.record_task_resolved`` 收口 —— 写 ``resolved`` + ``task.resolved``
+    领域事件 + 与验收路径同一个 ``_maybe_auto_resolve_issue``（Issue ``in_progress``
+    + 项目开关 ON + ``require_resolution_ready()`` 通过 ⇒ 系统 actor 收口
+    ``in_progress -> resolved``）。
+    """
     import uuid, hashlib
     
     ensure_schema()
@@ -4839,6 +4870,19 @@ def write_progress_log(
     
     report_id = f"rpt-{uuid.uuid4().hex[:8]}"
     blockers_json = json.dumps(blockers or [])
+
+    # 0.4.2 · #311：抓写入前的 Task 状态（判定「一次真正的完成转换」，防重复发事件）。
+    prev_row = conn.execute(
+        "SELECT * FROM flow_tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    previous_status = (
+        str(prev_row["status"] or "").strip().lower() if prev_row is not None else ""
+    )
+    previous_revision = (
+        int(prev_row["revision"] or 0)
+        if prev_row is not None and "revision" in prev_row.keys()
+        else 0
+    )
     
     conn.execute(
         """INSERT INTO flow_progress_log 
@@ -4849,7 +4893,42 @@ def write_progress_log(
     conn.commit()
 
     # Update task status to match progress status
-    update_task_status(task_id, status)
+    norm_status = _normalize_task_work_status(status)
+    completed = (
+        norm_status == "resolved"
+        and prev_row is not None
+        and previous_status not in TASK_COMPLETE_STATUSES
+        and previous_status not in TASK_TERMINAL_STATUSES
+    )
+    auto_resolved = False
+    auto_skipped = ""
+    if completed:
+        # 0.4.2 · #311：progress 完成 Task 与验收路径对齐 —— 写 resolved +
+        # ``task.resolved`` 事件 + 同一个 ``_maybe_auto_resolve_issue`` 收口，
+        # 三件事在同一事务里（``_transaction`` 在传入连接上提交 / 回滚）。
+        try:
+            from . import commands as _flow_commands
+
+            completion = _flow_commands.record_task_resolved(
+                conn,
+                issue_id=story_id,
+                task_id=task_id,
+                previous_status=previous_status,
+                previous_revision=previous_revision,
+                report_id=report_id,
+                summary=summary,
+                actor_uid=actor_uid,
+                actor_kind=actor_kind,
+            )
+            auto_resolved = bool(completion.get("auto_resolved"))
+            auto_skipped = str(completion.get("auto_resolve_skipped") or "")
+        except Exception as exc:  # noqa: BLE001 - 进度已落库，收口副作用失败不让汇报失败
+            logger.warning(
+                "progress completion side effects failed (task=%s): %s", task_id, exc
+            )
+            update_task_status(task_id, status)
+    else:
+        update_task_status(task_id, status)
 
     report = ProgressReport(
         report_id=report_id,
@@ -4863,6 +4942,8 @@ def write_progress_log(
         idempotency_hash=idem_hash,
         created_at="",
         checkpoint_status="ok",
+        auto_resolved=auto_resolved,
+        auto_resolve_skipped=auto_skipped,
     )
     conn.close()
     return report

@@ -665,15 +665,26 @@ maintainer；body 白名单四字段，未知字段 400 `unknown_body_field`，�
 **项目开关 `auto_resolve_on_last_task`**（默认 **ON**；`projects` 列 INTEGER NOT NULL
 DEFAULT 1，`task-settings` 第五字段）：
 
-- Task 收口（`_decide_acceptance` 的 `pass` 分支把 Task 写成 `resolved` 之后）调
+- Task 收口有**两条路径**：交付验收（`_decide_acceptance` 的 `pass` 分支）与进度汇报
+  （`story_flow(action='progress', status='done')` → `flow/db.py::write_progress_log` →
+  `flow/commands.py::record_task_resolved`，0.4.2 · #311）。两条都调**同一个**
   `_maybe_auto_resolve_issue()`：**当且仅当**① Issue 当前是 `in_progress`；② 项目开关
   ON；③ `require_resolution_ready()` 通过（不绕过 gate）时才由**系统 actor**
   （`Subject(uid="system", kind="system")`）触发 `in_progress -> resolved`，事件
   `issue.resolved` payload 带 `actor="system"` + `reason="auto_resolve_on_last_task"`。
+- progress 路径在同一个事务里写 `resolved`（`completed_at` + `revision + 1`）并补发
+  Task 完成事件 `task.resolved`（`resource_type="task"`；payload：`task_id` /
+  `issue_id` / `previous_status` / `from` / `to` / `report_id` / `summary` /
+  `source="progress"`，actor = 汇报者 / `system`），watcher 与通知可观察到这次完成。
+  该事件只在「Task 此前不是完成态」时发一次（重复 progress 不重复发）；验收路径的
+  对外留痕仍是 `acceptance.decided`。
 - 被 gate 阻塞（`integration_gate_required` / `tasks_refused` / `tasks_all_cancelled`
-  …）⇒ **保持 `in_progress`**，不影响本次验收结论；响应带 `auto_resolved=false` +
-  `auto_resolve_skipped=<码>`。
+  / `tasks_not_resolved` …）⇒ **保持 `in_progress`**，不影响本次验收结论；响应带
+  `auto_resolved=false` + `auto_resolve_skipped=<码>`（progress 路径的响应只在真正走到
+  收口时补这两个同名字段，既有字段不变）。
 - 开关 OFF ⇒ 不自动收口（既有项目行为由开关决定，读侧缺列 / 脏值兜底为 ON）。
+- 非最后一条 Task 不提前收口；验收路径已自动收口过（Issue 已非 `in_progress`）⇒
+  progress 再报 `done` 不会重复发 `issue.resolved`。
 
 **迁移 / 自愈**：迁移 `053_task_lifecycle.sql`（**只**加 `projects.auto_resolve_on_last_task`；
 Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表）；
