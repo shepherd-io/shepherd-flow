@@ -8,6 +8,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.4.1] - 2026-12-21
+
+Bug-fix patch for 0.4.0 covering fourteen reported issues: error mapping, DB path/guidance, turn-journal scope, cron approvals and owner-scoped execution, malformed-text retry, acceptance-card TTL, `doctor` memory.db detection, Story archive handoff, caller diagnostics, web read-only Flute auth, the `knowledge` tool gate and in-loop context compression. **No schema migration** (flow latest stays **056**, runtime latest stays **035**, upgrade support baseline stays **043**); no new configuration keys, environment variables or dependencies. Full release narrative: [docs/releases/v0.4.1.md](docs/releases/v0.4.1.md).
+
+### Fixed
+
+- **API gate error mapping (#298).** `flow_gate_results.CODE_GATE_UNRESOLVED` is registered in the lifecycle code set, so `tasks_not_resolved` / `flow_binding_unresolved` resolve failures return HTTP 409 instead of `500 unmapped_command_code`.
+- **`db_query` data directory (#303).** Resolves the data dir from `SHEPHERD_HOME` via shared path helpers rather than `expanduser("~")`; calls inside owner-env scopes (cron) no longer fail.
+- **Turn-journal reconciliation scope (#301).** Startup reconciliation is scoped to the process's profiles (`reconcile_profiles`, empty set fail-closed) and skips rows newer than `RECONCILE_STALE_WINDOW_S = 600`, so another profile's in-flight turn is not marked interrupted.
+- **Cron approvals and owner-scoped scheduling (#302).** Cron turns enter `noninteractive_execution_scope` (P0 approvals fail closed, no card/polling; requester attributed to job owner). Scheduler leases are per owner (`scheduler:<profile>`), due jobs are filtered by owner (system maintenance jobs remain shareable), and delivery resolves the owner profile's bot credentials without falling back to the process bot.
+- **Malformed-text retry streak (#286).** The retry budget resets after a successful tool execution; DSML markup and unclosed nested tool tags are recognised; a refusal after tools have run reports the tool count and applied effects instead of claiming no work ran.
+- **Acceptance-card TTL (#309).** `request_acceptance_card()` uses `ACCEPTANCE_CARD_TTL_SECONDS = 72 * 60 * 60` (72h) instead of 600 s; timeout is recorded as approval timeout.
+- **`doctor` memory.db baseline (#280).** Doctor F2 reads `MEMORY_SCHEMA_MAX` (15) and checks `memory.db` against the carrier baseline; fresh databases at the designed maximum pass and foreign-carrier databases are not altered.
+- **DB guidance and whitelist (#282, #214).** Read/terminal guidance names bare `db_query` names, never suggests `sqlite3` in protected directories, injects a DB map in Zone 2, and adds `identity.db` / `web.db` to the `db_query` whitelist.
+- **Story archive handoff (#305).** `story_archive` separates unfinished (`open` / `assigned` / `in_progress`, still gated) from `handoff_pending` (`resolved` / `reviewed` / `accepted`, no P0 card, no approval, no archive); resolves unbind the actor's session focus.
+- **Caller diagnostics (#175).** `caller_unknown` keeps its error code and adds `reason` (`caller_profile_missing` / `identity_unresolved`), `profile`, `detail` and `next_action`; standalone profiles log one startup WARN.
+- **Web read-only Flute auth (#86).** Read-only web Flute calls carry the logged-in user's `device_key` via `im.flute_call` and never fall back to global `FLUTE_TOKEN`; without login only loopback Flute is allowed.
+- **Knowledge tool gate (#304).** The `knowledge` tool (`view` / `search`) checks `knowledge_enabled` first and returns a structured `knowledge_disabled` receipt without reading files or probing directories; curator/CLI docs now state there is no automatic scheduler in 0.4.1.
+- **In-loop context compression (#333).** Each loop attempt before `llm.chat()` compresses middle turns when `threshold_tokens` is exceeded (before the overflow gate), writes a single merged History summary into the system prompt, keeps head + whole-turn protected tail (tool pairs intact), and counts only human messages + AI text conclusions toward `protect_last_n` (tail token cap 2.5% window, 10K–25K); `context_overflow` is recorded as an interrupt reason.
+
+### Changed
+
+- **Documentation close-out.** `docs/design/core-loop.md` documents in-loop compression before the overflow gate; `docs/design/configuration.md` §2.3, `docs/design/scheduling.md` §4.5 and `docs/design/flow-engine.md` are synced with the merged behaviour; `docs/design/configuration-facts.md` is regenerated; new ADR entry for the compression evaluation semantics.
+
+### Upgrade notes
+
+- **No database migration is required:** flow latest **056**, runtime latest **035**, upgrade support baseline **043** (0.2.0). No configuration edits are required; restart API, MCP server and gateway processes and verify `version: "0.4.1"`.
+- Behaviour changes: cron P0 approvals fail closed and cron delivery uses the owner bot; web read-only Flute calls require the login `device_key` (loopback exception only when login is disabled); a disabled `knowledge.enabled` returns `knowledge_disabled` from the `knowledge` tool; acceptance cards use a 72h TTL; long runs compress context in-loop using human messages + AI text conclusions.
+
 ## [0.4.0] - 2026-12-21
 
 Issue lifecycle and access-condition release: the 0.4.0 design baseline written into the design docs (#287), a thin `own/assignee` condition layer (#265), First Owner recorded on the first Task claim (#285), kernel-issued per-project Task keys and Task-required default (#246, #283), the Task lifecycle — append / cancel / refuse / auto-resolve (#284), Issue-level Review / QA sequential gates with `reviewed` / `accepted` (#247, #261, #262, #263), project and Issue gate switches with PR evidence references (#263), and Issue business-line classification with optional `host_profiles` (#267). **Flow migrations 051–056** (latest = **056**); runtime latest stays **035**; upgrade support baseline stays **043** (0.2.0). The full release narrative and upgrade steps are in [docs/releases/v0.4.0.md](docs/releases/v0.4.0.md).

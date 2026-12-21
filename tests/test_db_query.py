@@ -742,4 +742,3 @@ async def test_blocked_sqlite_probe_carries_db_query_hint(tmp_path, monkeypatch)
     assert "SelfGuard 拦截" in out
     assert 'db_query(db="<裸名>"' in out
     assert "不接受路径" in out
-
