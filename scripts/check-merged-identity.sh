@@ -6,11 +6,13 @@
 # `GitHub <noreply@github.com>` while keeping the PR author. That is a platform
 # identity, not a person, and a pre-push check cannot see it.
 #
-# This audit rejects any unknown committer, but accepts exactly one platform
-# form:
+# This audit rejects any unknown committer, but accepts two platform forms:
 #   author == committer                         (a human-created commit)
-#   committer == GitHub <noreply@github.com>     AND the subject ends with (#N)
-#                                               (a GitHub squash/rebase merge)
+#   committer == GitHub <noreply@github.com>     AND the subject is either
+#                                                 - a squash/rebase title ending
+#                                                   with (#N), or
+#                                                 - a merge-commit title starting
+#                                                   with "Merge pull request #N from ..."
 #
 # Anything else is a real identity mismatch and must be fixed before the next
 # release.
@@ -25,6 +27,7 @@ set -uo pipefail
 
 PLATFORM_RE='^GitHub <noreply@github\.com>$'
 PR_SUBJECT_RE='\(#[0-9]+\)$'
+MERGE_SUBJECT_RE='^Merge pull request #[0-9]+ from [^[:space:]]+$'
 SELFTEST_TMPD=''
 
 usage() {
@@ -55,6 +58,23 @@ selftest() {
     || { echo 'selftest: human + platform range should pass' >&2; return 1; }
 
   printf 'four\n' >> "$tmpd/f"
+  git -C "$tmpd" add f
+  GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com \
+    git -C "$tmpd" commit -qm 'Merge pull request #2 from org/topic'
+  ( cd "$tmpd" && bash "$script" 'base..HEAD' >/dev/null 2>&1 ) \
+    || { echo 'selftest: GitHub merge commit should pass' >&2; return 1; }
+
+  printf 'bad merge subject\n' >> "$tmpd/f"
+  git -C "$tmpd" add f
+  GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com \
+    git -C "$tmpd" commit -qm 'merge something unrelated'
+  if ( cd "$tmpd" && bash "$script" 'base..HEAD' >/dev/null 2>&1 ); then
+    echo 'selftest: GitHub committer with unexpected subject should fail' >&2
+    return 1
+  fi
+  git -C "$tmpd" reset --hard HEAD~1 -q
+
+  printf 'five\n' >> "$tmpd/f"
   git -C "$tmpd" add f
   GIT_COMMITTER_NAME=Fake GIT_COMMITTER_EMAIL=fake@example.com \
     git -C "$tmpd" commit -qm 'chore: bad identity'
@@ -96,7 +116,7 @@ while IFS=$'\t' read -r sha author committer subject; do
   if [ "$author" = "$committer" ]; then
     continue
   fi
-  if [[ "$committer" =~ $PLATFORM_RE && "$subject" =~ $PR_SUBJECT_RE ]]; then
+  if [[ "$committer" =~ $PLATFORM_RE && ( "$subject" =~ $PR_SUBJECT_RE || "$subject" =~ $MERGE_SUBJECT_RE ) ]]; then
     platform=$((platform + 1))
     printf '  [platform] %s  %s\n' "${sha:0:8}" "$subject"
     continue
