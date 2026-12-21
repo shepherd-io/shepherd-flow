@@ -6009,6 +6009,8 @@ _LIFECYCLE_CODES: frozenset[str] = frozenset(
         flow_gate_results.CODE_TASKS_NOT_RESOLVED,
         flow_gate_results.CODE_TASKS_REFUSED,
         flow_gate_results.CODE_TASKS_ALL_CANCELLED,
+        # 0.4.1 · #298：绑定时的 Gate 声明判不出来（真源 flow.gate_results）⇒ 409
+        flow_gate_results.CODE_GATE_UNRESOLVED,
         # 0.4.0 · 054 · Issue 级 Review / QA 门禁
         flow_lifecycle.CODE_REVIEWER_UID_REQUIRED,
         flow_lifecycle.CODE_QA_UID_REQUIRED,
