@@ -282,6 +282,56 @@ def test_scaffold_gate_on_creates_kb(home, project):
     assert (home / "projects" / PROJECT_ID / "knowledge" / ".git").is_dir()
 
 
+# ── ②bis 对齐断言：工具与 rollout 入口同一个「关」口径 ───────────────
+
+
+def test_knowledge_tool_and_rollout_share_the_off_reason(home, monkeypatch):
+    """``knowledge`` 工具与 ``rollout`` 受门禁入口＝同一个开关、同一个 ``reason``.
+
+    两处口径分叉（例如工具说 ``knowledge_disabled``、rollout 说 ``disabled``）
+    会让调用方 / 运维看到两种「关」，也没法用一条判据同时验两边。
+    """
+    import asyncio
+
+    from shepherd.knowledge import tool as KT
+
+    monkeypatch.setenv("SHEPHERD_HOME", str(home))
+    monkeypatch.setenv("SHEPHERD_PROFILE", PROFILE)
+
+    rolled = R.scaffold_knowledge(PROJECT_ID, confirmed=False, base_dir=str(home))
+    tool_result = json.loads(asyncio.run(KT._handler(action="view", project=PROJECT_ID)))
+
+    assert rolled == {"enabled": False, "reason": "knowledge_disabled"}
+    assert tool_result["enabled"] is False
+    assert tool_result["reason"] == rolled["reason"]
+    assert tool_result["error"] == KT.ERROR_KB_DISABLED == rolled["reason"]
+
+
+def test_curator_enabled_on_alone_is_a_noop_without_an_agent(home, project, tmp_path):
+    """``curator.enabled=true`` 单开是 no-op：没有整理者 ⇒ ``skipped_reason=no_curator``.
+
+    诚实口径（0.4.1）：``curator.enabled`` 只门禁按需 CLI 入口，框架没有自动调度；
+    ``curator.agent`` 默认 ``null``（项目也没指派 curator 角色）⇒ 开关放行也跑不出任何整理。
+    """
+    _set_flags(home, **{"knowledge.enabled": True, "curator.enabled": True})
+    kb = _kb(tmp_path / "kb")
+    _proposal(kb, "单开开关不会整理")
+    before = INBOX.pending_count(root=kb)
+
+    result = R.curate_knowledge(
+        root=kb,
+        project_id=PROJECT_ID,
+        base_dir=str(home),
+        metrics_dir=str(tmp_path / "m"),
+    )
+
+    assert result["enabled"] is True, "开关开着 ⇒ 门禁放行（不是 curator_disabled）"
+    assert result["skipped_reason"] == "no_curator"
+    assert result["merged"] == 0 and result["failed"] == 0
+    assert INBOX.pending_count(root=kb) == before
+    assert not list((kb / "pitfalls").glob("*.md"))
+
+
 # ── ③ 指标口径 ──────────────────────────────────────────────────────
 
 

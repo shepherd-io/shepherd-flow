@@ -28,8 +28,8 @@
 | 开关 | 默认 | 管什么 | 关 = 回到接线前 |
 |---|---|---|---|
 | `projects.enabled` | `false` | 项目域是否进会话键（`智能体 × 项目 × 话题`） | 会话键回落 per-user |
-| `knowledge.enabled` | `false` | 知识库脚手架与检索（受门禁入口） | 不建目录、不检索 |
-| `curator.enabled` | `false` | 收件箱整理（受门禁入口） | 一轮都不跑（只进不出） |
+| `knowledge.enabled` | `false` | 知识库脚手架 + 检索，**以及 `knowledge` 工具的读入口**（受门禁入口） | 不建目录、不检索；`knowledge` 工具直接返回 `knowledge_disabled`（不读文件、不探测目录） |
+| `curator.enabled` | `false` | 收件箱整理（受门禁入口 = CLI 按需 `python -m shepherd.rollout curate`，见 §三） | 一轮都不跑（只进不出） |
 | `gateway.topic_sync.enabled` | `false` | 话题历史增量同步（C6 已接线） | 不拉历史、不写库、不加标注 |
 
 命名说明：`topic_sync.enabled` **不是**独立键 —— 唯一真源是既有键
@@ -50,18 +50,34 @@
 - 读不到**不等于**静默：warning 里有键名与 profile。
 
 `knowledge.*` / `curator` 三个模块本身是**库**（只做一件事，不读开关），
-所以门禁放在生产入口上。**将来的调用方（工具 / 网关 / cron）必须走这三个入口**，
-直接 `import knowledge.search` 视为绕过灰度（只允许脚手架与测试这么做）：
+所以门禁放在生产入口上。**生产入口有四处**，除它们之外直接 `import knowledge.search`
+视为绕过灰度（只允许脚手架与测试这么做）：
 
 | 入口 | 行为（关） | 行为（开） |
 |---|---|---|
 | `rollout.search_knowledge(...)` | 返回 `enabled=False`，**不 import 检索器** | 调 `search_project` + 记 `search` 指标 |
 | `rollout.curate_knowledge(...)` | 返回 `enabled=False`，零写入 | 调 `curator.run` + 记 `curator` 指标 |
 | `rollout.scaffold_knowledge(...)` | 返回 `enabled=False`，零副作用 | 调 `scaffold_project_kb`（仍需 `confirmed=True`） |
+| `knowledge` 工具（`knowledge/tool.py`） | 入口处返回 `status=error` + `error`/`reason=knowledge_disabled` + `enabled=false` + 可读 `hint`，**不读文件、不探测目录**（连路径都不解析） | 行为与接线前逐字一致（走 `knowledge.search` 的读函数） |
+
+`knowledge` 工具就是**生产的读入口**，所以它自己读开关：入口第一件事调
+`rollout.knowledge_enabled(agent=current_profile_id())` —— 同一个键、同一个 `agent`
+口径（当前 profile，与下面 `project_domain` 的灰度维度一致），沿用
+`load_feature_flag`（`reload=live`，写配置即生效）。
 
 `projects.enabled` 的读取点在网关建会话处：`gateway/core.py` 用
 `rollout.project_domain(project_id, agent=profile_id)` 决定**是否把项目域带进会话键**。
 判定按 `profile` 做（一条入站可能路由给多个智能体，灰度维度就是「哪只羊」）。
+
+`curator.enabled` 的调用方现状（**诚实口径**，0.4.1）：
+
+- 收件箱整理在框架里**没有自动调度** —— 网关消息、后台循环、cron 都没有调用点；
+  唯一的入口是 CLI 按需 `python -m shepherd.rollout curate`（运维可以拿系统 cron
+  按需调它，那是运维的事，不是框架行为）；
+- `curator.agent` 默认 `null`、项目又没指派 `curator` 角色 ⇒ `curator.run` 直接返回
+  `skipped_reason=no_curator`（零写入）⇒ **单独把 `curator.enabled` 打开是 no-op**：
+  必须同时给出整理者（`curator.agent` 或项目 curator 角色）；
+- 因此「关 = 回到接线前」说的是**这条 CLI 路径**；`enabled=true` 不会让任何自动流程开始跑。
 
 `/new` 的共享会话封存**不看开关**：开关关之前建的共享会话仍然要能被封掉，否则
 旧会话永远悬着；开关关时不会再建新的共享会话，所以不存在「偷偷生效」。
@@ -114,8 +130,12 @@ python -m shepherd.rollout metrics --days 1 --project prj-x --json
 1. `projects.enabled` —— 项目绑定与会话键。最底层：后面的知识库定位依赖项目域。
 2. `knowledge.enabled` —— 脚手架与检索。先建库（`rollout scaffold --confirm`），
    再在群里做几次真实检索，看 p95 与命中质量。
-3. `curator.enabled` —— 收件箱整理。先只 `--dry-run` 看会合并什么，
+3. `curator.enabled` —— 收件箱整理。先只 `--dry-run` 看会合并什么
+   （`python -m shepherd.rollout curate --project <id> --dry-run`），
    再放开真跑；观察 `merged / rejected / failed` 与积压下降。
+   ⚠️ 这是**按需 CLI** 路径：框架没有自动调度（0.4.1 不加调度器），
+   且必须同时给出整理者（`curator.agent` 或项目 curator 角色）——
+   两者缺一，开了 `curator.enabled` 也看不到任何整理动作（`skipped_reason=no_curator`）。
 4. `gateway.topic_sync.enabled` —— **等权限获批后单独一批**，不与前三项同批。
    未获批就开，用户会看到「同步开了但拿不到非 @ 消息」的假象。
 
@@ -163,6 +183,9 @@ python -m shepherd.rollout metrics --days 1 --project prj-x --json
 - [ ] 四个开关默认 `false`；`profile get <id> <key>` 能查到 `live` 与消费者；
 - [ ] 关 `projects.enabled` ⇒ 群话题会话键无项目域（`sessions.project_id` 为空）；
 - [ ] 关 `knowledge.enabled` ⇒ `rollout search/scaffold` 直接拒绝，零副作用；
+- [ ] 关 `knowledge.enabled` ⇒ `knowledge` 工具（`view` / `search`）返回
+  `status=error` + `error=reason=knowledge_disabled` + `enabled=false` + `hint`，
+  且**不读文件 / 不探测目录**（`kb_search.resolve_kb_root` 不被调用）；
 - [ ] 关 `curator.enabled` ⇒ `rollout curate` 直接拒绝，`inbox/` 一条不动；
 - [ ] `metrics` 能读出同步耗时 / 失败率 / truncated / 积压 / 检索 p95；
 - [ ] `topic_sync.disabled_by_permission` 在 `topic_sync` 关时为 `1`；
@@ -184,7 +207,9 @@ python -m shepherd.rollout metrics --days 1 --project prj-x --json
 
 ## 八、边界
 
-- **不做**网关定时接线（curator 的 cron / 事件触发是后续卡）；
+- **不做**自动化调度（0.4.1）：`curator.enabled` 只门禁 CLI 按需
+  `python -m shepherd.rollout curate`（运维 cron 调它是运维的选择）；框架里
+  没有网关定时接线 / 后台循环 / 事件触发 —— curator 的自动调度是后续卡；
 - **不做**按群粒度的开关（开关维度是实例 / Profile；单群灰度靠「该群只路由给一只羊」）；
 - **不做**指标持久化到数据库（JSONL + durable 状态足够灰度期读数）；
 - **不改**生产库结构（`inbox/` 与 `topic_sync_state` 都是既有落点）；
@@ -193,7 +218,7 @@ python -m shepherd.rollout metrics --days 1 --project prj-x --json
 ## 九、验证
 
 ```bash
-pytest tests/test_kb_flags.py -q
+pytest tests/test_kb_flags.py tests/test_kb_tool.py -q
 python -m shepherd.rollout status
 python scripts/gen-config-table.py --check
 ```

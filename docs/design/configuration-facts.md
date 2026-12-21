@@ -34,8 +34,8 @@
 | `context.compression.threshold` | float | 0.5 | src/shepherd/context/window.py:428 | startup | agent | 声明阈值；生效阈值见 context/window.py::effective_threshold（窗口 <512000 时 raise-only 上调到 0.75）；旧键 model.compress_threshold 为只读别名 |
 | `context.prompt_caching.cache_ttl` | str | 5m | **—（无消费者）** | never | human | 同上：本仓 grep 零命中 |
 | `context.prompt_caching.enabled` | bool | true | **—（无消费者）** | never | human | context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
-| `curator.agent` | str\|null | null | src/shepherd/knowledge/curator.py:257 | live | agent | knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者（知识只进不出，不兜底到主智能体）；项目角色 curator 优先于本键 |
-| `curator.enabled` | bool | false | src/shepherd/rollout.py:165 | live | agent | rollout.py::curator_enabled 每次经 load_feature_flag 读；关 ⇒ 整理一轮都不跑（收件箱只进不出）；与 curator.agent 独立 |
+| `curator.agent` | str\|null | null | src/shepherd/knowledge/curator.py:257 | live | agent | knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者（知识只进不出，不兜底到主智能体；此时单开 curator.enabled 是 no-op）；项目角色 curator 优先于本键 |
+| `curator.enabled` | bool | false | src/shepherd/rollout.py:191 | live | agent | rollout.py::curator_enabled 每次经 load_feature_flag 读；关 ⇒ 整理一轮都不跑（收件箱只进不出）；只门禁 CLI 按需 curate（无自动调度）；与 curator.agent 独立 |
 | `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:2280 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
@@ -83,11 +83,11 @@
 | `gateway.storm_fuse.enabled` | bool | true | src/shepherd/gateway/storm_fuse.py:123 | live | agent | gateway/storm_fuse.py:123 经 load_feature_flag 每次读 |
 | `gateway.storm_fuse.max_new_conversations` | int | 5 | src/shepherd/gateway/storm_fuse.py:161 | live | agent | 同上 |
 | `gateway.storm_fuse.window_seconds` | int | 600 | src/shepherd/gateway/storm_fuse.py:156 | live | agent | gateway/storm_fuse.py:141 经 load_config_value 每次读 |
-| `gateway.topic_sync.enabled` | bool | false | src/shepherd/gateway/topic_sync.py:464, src/shepherd/rollout.py:170 | live | agent | gateway/topic_sync.py::enabled 经 load_feature_flag 每次读（关 = 回到接线前：不拉历史、不写库、不加标注） |
+| `gateway.topic_sync.enabled` | bool | false | src/shepherd/gateway/topic_sync.py:464, src/shepherd/rollout.py:196 | live | agent | gateway/topic_sync.py::enabled 经 load_feature_flag 每次读（关 = 回到接线前：不拉历史、不写库、不加标注） |
 | `hooks.enabled` | bool | false | src/shepherd/core/hooks.py:537 | startup | human | core/hooks.py 启动期读（默认关 ⇒ 行为与接线前一致） |
 | `hooks.post_tool_call` | list | — | src/shepherd/core/hooks.py:542 | startup | human | 钩子 id 列表（管理员注册表内） |
 | `hooks.pre_tool_call` | list | — | src/shepherd/core/hooks.py:541 | startup | human | 钩子 id 列表（管理员注册表内） |
-| `knowledge.enabled` | bool | false | src/shepherd/rollout.py:160 | live | agent | rollout.py::knowledge_enabled 每次经 load_feature_flag 读；关 ⇒ scaffold/search 受门禁入口零副作用（不建目录、不检索） |
+| `knowledge.enabled` | bool | false | src/shepherd/rollout.py:181 | live | agent | rollout.py::knowledge_enabled 每次经 load_feature_flag 读；关 ⇒ scaffold/search 受门禁入口零副作用（不建目录、不检索），knowledge 工具入口返回 knowledge_disabled（不读文件） |
 | `language` | str | — | src/shepherd/gateway/core.py:3184 | startup | human | 缺省 zh |
 | `mcp.connect_timeout_seconds` | float | 30 | src/shepherd/mcp/config.py:572 | live | human | mcp/client.py::MCPManager 每次建连现读（连接 + 握手超时，默认 30 秒） |
 | `mcp.idle_timeout_seconds` | float | 300 | src/shepherd/mcp/config.py:566 | live | human | mcp/client.py::MCPManager 每次连接/进入空闲时经 config_provider 现读；run 租约归零才计时，超过即关闭 stdio 子进程 / HTTP 会话 |
@@ -122,7 +122,7 @@
 | `model.retry_max_delay` | float | 60.0 | src/shepherd/core/llm.py:621 | startup | human | core/llm.py 构造期读（指数退避上限秒） |
 | `model.thinking_budget` | int\|null | null | src/shepherd/core/llm.py:610 | startup | human | core/llm.py 构造期读（null ⇒ 请求里不出现思考参数） |
 | `model.timeout` | float | 60.0 | src/shepherd/core/llm.py:624 | startup | human | core/llm.py 构造期读（单次 HTTP 请求超时秒数） |
-| `projects.enabled` | bool | false | src/shepherd/rollout.py:155 | live | agent | rollout.py::projects_enabled 每次经 load_feature_flag 读；gateway/core.py 用它在建会话时决定是否带项目域（关 = 会话键回落 per-user，与接线前逐字一致） |
+| `projects.enabled` | bool | false | src/shepherd/rollout.py:171 | live | agent | rollout.py::projects_enabled 每次经 load_feature_flag 读；gateway/core.py 用它在建会话时决定是否带项目域（关 = 会话键回落 per-user，与接线前逐字一致） |
 | `providers.deepseek.api_key_env` | str | SHEPHERD_API_KEY | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.deepseek.base_url` | str | https://api.deepseek.com/anthropic | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.deepseek.type` | str | anthropic | （块级变量键动态读取，无精确行号） | startup | human | providers.* 为动态命名空间（EXEMPT_PREFIXES） |
