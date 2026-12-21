@@ -27,7 +27,12 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..memory_backend import MemoryBackend
 from .budget import BudgetSnapshot, TokenBudget
-from .compressor import _is_tool_result_msg
+from .compressor import (
+    _is_tool_result_msg,
+    split_message_turns,
+    tail_token_budget,
+    tail_turn_count,
+)
 from .group_aware import GroupAwareInjector
 from .injection_config import MemoryInjectionLimits, resolve_injection_limits
 from .injector import MemoryInjector
@@ -147,20 +152,11 @@ def _keep_head_tail_turns(
     """压缩后删旧：按 turn 切分，保留头部 head 轮 + 尾部 tail 轮原文。
 
     中间轮次被摘要取代（摘要已由 compressor 写入 system prompt）。
-    与 ContextCompressor._split_by_turns 的 turn 切分逻辑一致：
-    每次 user 消息开始一个新 turn。
+    与 ContextCompressor._split_by_turns 的 turn 切分逻辑一致
+    （:func:`split_message_turns`：user 文本消息或 tool_result 之后的 assistant
+    消息开始新的一轮 ⇒ 工具回合整轮保留，tool_call/tool_result 不被拆散）。
     """
-    # 按 turn 切分（tool 结果不算新轮，与 compressor._split_by_turns 一致）
-    turns: list[list[dict[str, Any]]] = []
-    current: list[dict[str, Any]] = []
-    for msg in messages:
-        role = msg.get("role", "")
-        if role == "user" and current and not _is_tool_result_msg(msg):
-            turns.append(current)
-            current = []
-        current.append(msg)
-    if current:
-        turns.append(current)
+    turns = split_message_turns(messages)
 
     # 轮次不足 head+tail，无需删旧
     if len(turns) <= head + tail:
@@ -704,9 +700,18 @@ class ContextBuilder:
                             break
                     latest_msg = last_user
 
+                tail_turns = max(
+                    1,
+                    tail_turn_count(
+                        ctx.messages,
+                        min_messages=max(1, int(self.compression.protect_last_n)),
+                        max_tail_tokens=tail_token_budget(self.compression.context_length),
+                    ),
+                )
                 compress_result = await self._compressor.compress_with_relevance(
                     messages=ctx.messages,
                     latest_message=str(latest_msg)[:500],
+                    protected_turns=tail_turns,
                 )
                 # 将压缩摘要前置到 system prompt
                 if compress_result.summary and compress_result.summary != "(too short to compress)":
@@ -719,7 +724,7 @@ class ContextBuilder:
                     ctx.messages = _keep_head_tail_turns(
                         ctx.messages,
                         head=3,
-                        tail=max(1, self.compression.protect_last_n),
+                        tail=tail_turns,
                     )
                     # ③ 记录压缩结果（P1 context-check 用：checker 会写入 compression_batches）
                     ctx.compression = compress_result
