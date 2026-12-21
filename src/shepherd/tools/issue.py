@@ -265,7 +265,7 @@ def _create_owner_gate(entity: str, story_id: str) -> Optional[str]:
             "Only the host may open a new Story; an incarnation reports back instead."
         ))
     if entity in ("phase", "task") and story_id:
-        judge = owner_model.may_dispatch(story_id)
+        judge = owner_model.may_dispatch(_canonical_story_id(story_id))
         if judge.allowed:
             return None
         return owner_model.refusal_payload(judge, hint=(
@@ -274,6 +274,22 @@ def _create_owner_gate(entity: str, story_id: str) -> Optional[str]:
             "Dispatch follows Story ownership; an incarnation only reports back."
         ))
     return None
+
+
+def _canonical_story_id(story_id: str) -> str:
+    """``story_id`` / ``issue_key`` ⇒ 规范内部 id（解析不到 / 歧义 ⇒ 原样返回）。
+
+    统一解析点见 :func:`flow.db.resolve_issue_ref`（内部 id 优先、issue_key 兜底、
+    歧义 fail closed）；这里只服务「不需要 row、只要规范 id」的入口。
+    """
+    sid = str(story_id or "").strip()
+    if not sid:
+        return sid
+    try:
+        story = get_issue_opt(sid)
+    except Exception:  # noqa: BLE001 - schema 未装等 ⇒ 交给后续既有路径报错
+        return sid
+    return str(getattr(story, "id", "") or sid) if story is not None else sid
 
 
 async def create_handler(
@@ -473,9 +489,13 @@ async def create_handler(
         if not story_id:
             return json.dumps({"error": "story_id is required when creating a phase"})
         try:
-            get_issue(story_id)
-        except KeyError:
-            return json.dumps({"error": f"Story not found: {story_id}"})
+            story = get_issue(story_id)
+        except KeyError as exc:
+            return json.dumps(
+                {"error": str(exc.args[0]) if exc.args else f"Story not found: {story_id}"},
+                ensure_ascii=False,
+            )
+        story_id = str(getattr(story, "id", "") or story_id)
 
         p = create_phase(story_id=story_id, title=title, sequence=sequence)
         return json.dumps({
@@ -497,6 +517,13 @@ async def create_handler(
             get_phase(phase_id)
         except KeyError:
             return json.dumps({"error": f"Phase not found: {phase_id}"})
+
+        # 统一解析：task 也要挂在规范内部 issue id 上（否则会落出一个 id 是 KEY 的孤儿行）。
+        try:
+            story = get_issue(story_id)
+            story_id = str(getattr(story, "id", "") or story_id)
+        except KeyError:
+            pass
 
         t = create_task(phase_id=phase_id, story_id=story_id, title=title, sequence=sequence, assignee=assignee)
         return json.dumps({
@@ -607,7 +634,7 @@ async def view_handler(story_id: str) -> str:
     """查看 Story 详情 · View Story detail with Phases and Tasks.
 
     Args:
-        story_id: Story ID
+        story_id: Story ID 或 ``KEY-123``（内部 id 优先；统一解析见 ``flow.db.resolve_issue_ref``）
 
     Returns:
         JSON: Story 详情含 Phases + Tasks + ``project_scope``（本次范围）
@@ -619,9 +646,14 @@ async def view_handler(story_id: str) -> str:
 
     try:
         story = get_issue(story_id)
-    except KeyError:
-        return json.dumps({"error": f"Story not found: {story_id}"})
+    except KeyError as exc:
+        return json.dumps(
+            {"error": str(exc.args[0]) if exc.args else f"Story not found: {story_id}"},
+            ensure_ascii=False,
+        )
 
+    # 统一解析：``story_id`` 可以是内部 id 或 ``KEY-123`` ⇒ 后续查询一律用规范内部 id。
+    story_id = str(getattr(story, "id", "") or story_id)
     phases = get_story_phases(story_id)
 
     phase_list = []
@@ -693,7 +725,7 @@ async def bind_handler(
     ``story_bind(action="unbind")`` → ``story(action="bind", unbind=True)``）。
 
     Args:
-        story_id: Story ID（``unbind=True`` 时可为空）
+        story_id: Story ID 或 ``KEY-123``（``unbind=True`` 时可为空）
         unbind: ``True`` = 解除绑定；``False``（默认）= 绑定到 ``story_id``
 
     Returns:
@@ -714,6 +746,7 @@ async def bind_handler(
     if _bind_fn is None:
         return json.dumps({"error": "bind unavailable — Gateway callbacks not injected"})
 
+    story_id = _canonical_story_id(story_id)
     _bind_fn(story_id)
     return json.dumps({
         "bound": True,
@@ -785,7 +818,7 @@ async def flow_bind_handler(
     """把 Story 显式绑定到某个流程，并按模板机械建立阶段 · Bind Story to a flow.
 
     Args:
-        story_id: Story ID（需求单 ID）
+        story_id: Story ID 或 ``KEY-123``（需求单 ID；统一解析成内部 id）
         flow: 流程名（必须 ∈ 已知流程型 Flow，见 ``flow.trigger.known_flows()``）
         reason: 绑定原因（可选，落进绑定历史：人类选定 / 提出方回复 / 触发源判定…）
 
@@ -811,6 +844,9 @@ async def flow_bind_handler(
     story = get_issue_opt(story_id)
     if story is None:
         return _fb_reject("not_found", _fb_t("not_found", story_id=story_id))
+
+    # 统一解析：之后一律用规范内部 id（key 也照常查阶段 / 写绑定）。
+    story_id = str(getattr(story, "id", "") or story_id)
 
     known = story_trigger.known_flows()
     if not known:
@@ -914,7 +950,7 @@ async def owner_handler(
 
     Args:
         owner_action: ``view``（只读）| ``transfer``（转让，仅人类显式指定可生效）
-        story_id: 目标 Story ID（两个动作都必填）
+        story_id: 目标 Story ID 或 ``KEY-123``（两个动作都必填；统一解析成内部 id）
         new_owner: 新所有者的 **本体 agent id**（仅 ``transfer`` 用；分身形态会被拒）
 
     Returns:
@@ -923,7 +959,7 @@ async def owner_handler(
     from ..flow import story_owner as owner_model
 
     act = owner_action.lower().strip() or "view"
-    sid = (story_id or "").strip()
+    sid = _canonical_story_id((story_id or "").strip()) if (story_id or "").strip() else ""
 
     if act == "view":
         if not sid:
@@ -982,7 +1018,7 @@ async def assign_handler(
     ``assignee=""`` = 撤销指派（明确定义的动作，不是缺字段）。
 
     Args:
-        story_id: 目标 Issue（需求 / 缺陷同一张表）
+        story_id: 目标 Issue（需求 / 缺陷同一张表；内部 id 或 ``KEY-123``，内部 id 优先）
         assignee: 新负责人 profile id；空串 = 撤销
         reason: 可选原因（进事件 payload）
 
@@ -1138,6 +1174,7 @@ async def handler(
         content: create —— 完整需求描述（仅 entity='story'）；
             update —— 新描述（缺省 = 不改；空串 = 清空正文）
         story_id: view / bind / flow_bind / owner / assign / update / create(phase|task)
+            —— 内部 id 或 ``KEY-123``（内部 id 优先，找不到才按 issue_key 解析）
         phase_id: create(task) —— 所属 Phase
         sequence: create —— 排序序号
         assignee: create(task) —— 任务负责 Agent profile ID；assign —— 新负责人
@@ -1333,7 +1370,8 @@ STORY_TOOL_DEF: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "Story ID（create 建 phase/task、view、bind、flow_bind、owner、"
-                    "assign、update 用；内部 id 或 KEY-123）· Story id"
+                    "assign、update 用；内部 id 或 KEY-123 —— 内部 id 优先，"
+                    "找不到才按 issue_key 解析；歧义 fail closed）· Story id"
                 ),
             },
             "phase_id": {

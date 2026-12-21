@@ -516,10 +516,15 @@ async def handler(story_id: str = "", action: str = "archive") -> str:
     # ── 验证 Story 存在 · Validate Story exists ──
     story = get_issue_opt(story_id)
     if story is None:
+        from ..flow import db as flow_db
+
+        detail = flow_db.issue_ref_missing_detail(story_id, flow_db.ISSUE_REF_NOT_FOUND)
         return json.dumps(
-            {"error": _locales.t("story.not_found", story_id=story_id)},
+            {"error": _locales.t("story.not_found", story_id=detail)},
             ensure_ascii=False,
         )
+    # 统一解析：story_id 可以是内部 id 或 KEY-123 ⇒ 之后一律用规范内部 id。
+    story_id = str(getattr(story, "id", "") or story_id)
 
     if action == "archive":
         if story.status == "archived":
@@ -627,7 +632,9 @@ STORY_ARCHIVE_TOOL_DEF: dict[str, Any] = {
         "properties": {
             "story_id": {
                 "type": "string",
-                "description": "Story ID（空 = 当前会话焦点 Story）",
+                "description": (
+                    "Story ID 或 ``KEY-123``（空 = 当前会话焦点 Story；统一解析成内部 id）"
+                ),
             },
             "action": {
                 "type": "string",

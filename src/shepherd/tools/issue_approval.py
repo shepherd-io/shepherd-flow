@@ -95,7 +95,12 @@ async def handler(
             return _dumps({"error": _t("story.approval_story_required")})
         story = get_issue_opt(story_id)
         if story is None:
-            return _dumps({"error": _t("story.not_found", story_id=story_id)})
+            from ..flow import db as flow_db
+
+            detail = flow_db.issue_ref_missing_detail(story_id, flow_db.ISSUE_REF_NOT_FOUND)
+            return _dumps({"error": _t("story.not_found", story_id=detail)})
+        # 统一解析：story_id 可以是内部 id 或 KEY-123 ⇒ 之后一律用规范内部 id。
+        story_id = str(getattr(story, "id", "") or story_id)
 
         me = agent or _current_profile()
         approval = request_phase_approval(
@@ -188,6 +193,13 @@ async def handler(
         })
 
     # ── list · 查看审批记录 ──
+    if story_id:
+        try:
+            _story = get_issue_opt(story_id)
+            if _story is not None:
+                story_id = str(getattr(_story, "id", "") or story_id)
+        except Exception:  # noqa: BLE001 - 解析不了按原值过滤（既有行为）
+            pass
     records = list_phase_approvals(story_id=story_id, limit=20)
     if not records:
         return _dumps({"count": 0, "message": _t("story.approval_list_empty")})
@@ -240,7 +252,10 @@ STORY_APPROVAL_TOOL_DEF: dict[str, Any] = {
             },
             "story_id": {
                 "type": "string",
-                "description": "Story ID（request 必填；list 可选过滤）",
+                "description": (
+                    "Story ID 或 ``KEY-123``（request 必填；list 可选过滤；"
+                    "统一解析成内部 id）"
+                ),
             },
             "phase_id": {
                 "type": "string",

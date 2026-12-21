@@ -59,9 +59,13 @@ async def start_handler(story_id: str) -> str:
         pass
 
     try:
-        get_issue(story_id)
-    except KeyError:
-        return json.dumps({"error": f"Story not found: {story_id}"})
+        story = get_issue(story_id)
+    except KeyError as exc:
+        return json.dumps(
+            {"error": str(exc.args[0]) if exc.args else f"Story not found: {story_id}"},
+            ensure_ascii=False,
+        )
+    story_id = str(getattr(story, "id", "") or story_id)
 
     refusal = _owner_gate(story_id)
     if refusal is not None:
@@ -156,7 +160,15 @@ async def progress_handler(
             "hint": "Use story(action='create') to create Story/Phase/Task first.",
         })
 
-    # Validate task belongs to story
+    # Validate task belongs to story（story_id 可能是 KEY-123 ⇒ 先换成规范内部 id）
+    try:
+        from ..flow.db import get_issue_opt as _get_issue_opt
+
+        _story = _get_issue_opt(story_id)
+        if _story is not None:
+            story_id = str(getattr(_story, "id", "") or story_id)
+    except Exception:  # noqa: BLE001 - 解析不了就按原值比对（既有行为）
+        pass
     if task.story_id != story_id:
         return json.dumps({
             "error": f"Task {task_id} does not belong to story {story_id}",
@@ -558,8 +570,13 @@ async def advance_handler(story_id: str) -> str:
     # Validate story exists
     try:
         story = get_issue(story_id)
-    except KeyError:
-        return json.dumps({"error": f"Story not found: {story_id}"})
+    except KeyError as exc:
+        return json.dumps(
+            {"error": str(exc.args[0]) if exc.args else f"Story not found: {story_id}"},
+            ensure_ascii=False,
+        )
+    # 统一解析：story_id 可以是内部 id 或 KEY-123 ⇒ 后续查询一律用规范内部 id。
+    story_id = str(getattr(story, "id", "") or story_id)
 
     # ── 🚫 所有权闸（P0 · 设计 §L2.5）：**推进 = 调度** ──────────────────
     # 「推进」在 §L2.5 的调度定义里（派发 / 拆解 / **推进**）⇒ 只有所有者可以做。
@@ -830,8 +847,13 @@ async def complete_handler(
 
     try:
         story = get_issue(story_id)
-    except KeyError:
-        return json.dumps({"error": f"Story not found: {story_id}"})
+    except KeyError as exc:
+        return json.dumps(
+            {"error": str(exc.args[0]) if exc.args else f"Story not found: {story_id}"},
+            ensure_ascii=False,
+        )
+    # 统一解析：story_id 可以是内部 id 或 KEY-123 ⇒ 后续查询一律用规范内部 id。
+    story_id = str(getattr(story, "id", "") or story_id)
 
     # ── 🚫 所有权闸（P0 · 设计 §L2.5）：**完成 = 调度终态** ──────────────
     # 与 advance 同一判据（「推进」的终点）—— 同一件事不能一个单位管一个不管。
@@ -1119,7 +1141,10 @@ STORY_FLOW_TOOL_DEF: dict[str, Any] = {
             },
             "story_id": {
                 "type": "string",
-                "description": "Story ID（需求单 ID，四个动作都必填）· Story id",
+                "description": (
+                    "Story ID 或 ``KEY-123``（四个动作都必填；内部 id 优先，"
+                    "找不到才按 issue_key 解析）· Story id"
+                ),
             },
             "task_id": {
                 "type": "string",
