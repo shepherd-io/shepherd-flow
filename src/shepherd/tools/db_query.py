@@ -3,10 +3,11 @@
 设计文档 · Design: 工具纪律 (Tool Discipline) (§2.2)
 
 替代终端裸 sqlite3 的只读查询工具：
-  - 库名白名单（flow/memory/runtime/audit → ~/.shepherd/data/<db>.db；
-    registry → $SHEPHERD_HOME/registry.db，与 registry.py 默认路径一致）
+  - 库名白名单（**裸名，不接受路径**）：flow / memory / runtime / audit / identity / web
+    → 数据目录 `<db>.db`；registry → $SHEPHERD_HOME/registry.db（与 registry.py 一致）
   - SQL 只读强制：必须以 SELECT/WITH 开头，UPDATE/DELETE/INSERT/DROP/ALTER 等拒绝；
-    只读 PRAGMA（table_info / index_list / foreign_key_list 等）放行，写/危险 PRAGMA 拒绝
+    只读 PRAGMA（table_info / index_list / foreign_key_list / integrity_check 等）放行，
+    写/危险 PRAGMA 拒绝
   - 安全：拒绝多语句（分号检查）、超时 5s、行数上限 100、总输出上限 8000 字符；
     单元格默认不截断，可用 max_col_width 按需限制（截断带可见省略标记）
   - 审计：不自写 tool_audit —— 每次查询经框架统一审计（ToolRegistry →
@@ -33,7 +34,23 @@ from typing import Any, Optional
 from ..paths import get_data_dir, get_shepherd_home
 
 # ── 常量 · Constants ────────────────────────────────────────────────
-DB_WHITELIST = {"flow", "memory", "runtime", "audit", "registry"}
+#: 库名 → 用途（**唯一真源**）· DB name → one-line purpose.
+#:
+#: 🔴 ``DB_WHITELIST`` 由这里派生，Zone 2 的「数据库地图」（``db_map_block``）也
+#: 渲染自这里 —— 加一个可查库只改这张表：白名单 / schema enum / 工具描述 /
+#: 上下文地图自动一致（四处各写一遍是上一版 ``identity`` / ``web`` 漏登记的原因）。
+DB_PURPOSES: dict[str, str] = {
+    "flow": "需求单 / 项目 / 流程 · stories, projects, flow",
+    "memory": "刻印记忆与共享信号 · memories, context_signals",
+    "runtime": "会话与定时任务 · sessions, messages, cron_jobs",
+    "audit": "工具调用与守卫审计 · tool_audit, self_guard_events",
+    "identity": "身份账本 · identities, account_bindings, agent_ownership",
+    "web": "网页通道账户与会话 · web_users, web_sessions",
+    "registry": "智能体注册表（$SHEPHERD_HOME/registry.db）· profile_registry",
+}
+DB_WHITELIST = set(DB_PURPOSES)
+#: 数据库文件后缀（路径 → 裸名映射用）· DB file suffixes for path → name mapping
+_DB_FILE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3", ".db3"})
 _MAX_ROWS = 100
 _TIMEOUT_SECONDS = 5.0
 #: 单元格默认不截断（DDL 等长字段可读）；总输出上限依然兜底。
@@ -54,6 +71,10 @@ _READ_ONLY_PRAGMAS = frozenset({
     "database_list",
     "collation_list",
     "compile_options",
+    # 完整性 / 一致性自检（只读扫描，不改库）· read-only integrity checks (#282 defect 5)
+    "integrity_check",
+    "quick_check",
+    "foreign_key_check",
 })
 
 # PRAGMA 语句形态：PRAGMA [schema.]name [(arg)] —— 带 `=` 的赋值形态一律不匹配（写）。
@@ -94,11 +115,117 @@ def _db_path(db: str) -> Path:
     """白名单库文件路径 · Path of a whitelisted DB file.
 
     ``registry`` 不在 data/ 下 —— 与 registry.py 默认 ``~/.shepherd/registry.db``
-    （可被 ``SHEPHERD_HOME`` 覆盖）同一位置；其余库在数据目录下。
+    （可被 ``SHEPHERD_HOME`` 覆盖）同一位置；其余库（flow / memory / runtime /
+    audit / identity / web）一律走**同一个数据目录出口** ``_data_dir()``：
+    ``SHEPHERD_DATA_DIR`` 优先，未设时回落 ``paths.get_data_dir()``（由 ``SHEPHERD_HOME``
+    推导）—— 不按库各拼一条路径。
     """
     if db == "registry":
         return Path(get_shepherd_home()) / "registry.db"
     return _data_dir() / f"{db}.db"
+
+
+def db_name_for_path(path: str | os.PathLike[str]) -> str | None:
+    """库文件路径 → 白名单裸名 · Map a DB file path to its whitelist bare name.
+
+    ``<data_dir>/memory.db`` → ``"memory"``、``$SHEPHERD_HOME/registry.db`` → ``"registry"``。
+    给 ``None`` 的三种情况（**不猜**）：
+
+    - 不是数据库后缀；
+    - 文件名不在白名单（如 ``notify.db``）；
+    - 同名但**父目录不是该库的数据目录**（项目自己的 ``flow.db`` 不能被指成框架的
+      ``flow`` 库 —— 猜错库名比不说话更糟）。
+
+    零 IO：只看路径与环境变量（read_file 第 3 层的拒绝路径要求零读取）。
+    """
+    try:
+        p = Path(path).expanduser()
+    except (TypeError, ValueError):
+        return None
+    if p.suffix.lower() not in _DB_FILE_SUFFIXES:
+        return None
+    name = p.stem
+    if name not in DB_WHITELIST:
+        return None
+    try:
+        parent = p.parent.resolve()
+        expected = (
+            Path(get_shepherd_home()) if name == "registry" else _data_dir()
+        ).resolve()
+    except OSError:
+        return None
+    return name if parent == expected else None
+
+
+def is_framework_db_location(path: str | os.PathLike[str]) -> bool:
+    """路径是否落在框架数据目录 / 实例根下 · Is the path a framework-managed DB location?
+
+    只做路径比较（零 IO）。数据目录是 SelfGuard 保护目录；``$SHEPHERD_HOME`` 根下的
+    ``registry.db`` 同样不该由模型绕过 ``db_query`` 直连。给引导判「能不能建议
+    直接 ``sqlite3``」用 —— 保护目录里的一句 ``sqlite3 "<path>"`` 就是一张审批卡（#282）。
+    """
+    try:
+        target = Path(path).expanduser().resolve()
+    except (TypeError, ValueError, OSError):
+        return False
+    for base in (_data_dir(), Path(get_shepherd_home())):
+        try:
+            base_resolved = base.resolve()
+        except OSError:
+            continue
+        if target == base_resolved or base_resolved in target.parents:
+            return True
+    return False
+
+
+def db_map_block() -> str:
+    """Zone 2 的「数据库地图」块 · Minimal DB map injected in Zone 2.
+
+    四件事，一次说清（#282 defect 4）：数据目录在哪、``db_query`` **只吃裸名**、
+    每个库存什么、以及用 ``terminal`` + ``sqlite3`` / ``python3 -c`` 直连这些 ``.db``
+    会撞 SelfGuard 保护目录（硬拒 / P0 审批卡）。渲染自 ``DB_PURPOSES``（唯一真源）。
+    """
+    data_dir = _data_dir()
+    registry = Path(get_shepherd_home()) / "registry.db"
+    lines = [
+        "## 数据库地图 · DB map",
+        "",
+        f"- 数据目录 · Data dir: `{data_dir}`（`registry` 例外：`{registry}`）",
+        (
+            "- 读库用 `db_query(db=\"<裸名>\", sql=\"…\")` —— **只吃裸名，不接受路径** · "
+            "bare names only, never a path:"
+        ),
+    ]
+    for name in sorted(DB_PURPOSES):
+        lines.append(f"  - `{name}` —— {DB_PURPOSES[name]}")
+    lines.append(
+        "- ⚠️ 不要用 `terminal`（`sqlite3` / `python3 -c` / heredoc）直连数据目录下的 `.db`："
+        "命中 SelfGuard 保护目录 ⇒ 硬拒 / P0 审批卡 —— 只读查询也走 `db_query` · "
+        "never open these DBs from terminal: the data dir is protected"
+    )
+    return "\n".join(lines)
+
+
+def _invalid_db_hint(db: str) -> str:
+    """非法库名时的「该怎么传」提示 · Hint for an invalid db name (#282 defect 2).
+
+    最常见的错法是把**路径**当库名传（旧提示就是这么教模型的）：认出路径后
+    把问号先指回正确的裸名；裸名未知就只说「不接受路径」。非路径的错名不给提示。
+    """
+    text = (db or "").strip().strip("\"'")
+    if not (
+        "/" in text
+        or "\\" in text
+        or text.lower().endswith(tuple(_DB_FILE_SUFFIXES))
+    ):
+        return ""
+    stem = Path(text).stem
+    if stem in DB_WHITELIST:
+        return (
+            f"看起来像路径？· Looks like a path? → 用 db=\"{stem}\""
+            f"（裸名，不是路径 · bare name, not a path）"
+        )
+    return "只接受白名单裸名，不接受路径 · bare whitelisted names only, no paths"
 
 
 def _strip_string_literals(sql: str) -> str:
@@ -266,7 +393,8 @@ async def db_query(
     Auditing is handled by the framework registry (no self-write).
 
     Args:
-        db: 库名（白名单 · whitelist）: flow/memory/runtime/audit/registry.
+        db: 库名（**裸名**，白名单 · bare whitelisted name）:
+            flow/memory/runtime/audit/identity/web/registry.
         sql: 只读 SQL（SELECT/WITH 开头，或只读 PRAGMA）·
             Read-only SQL (SELECT/WITH, or a read-only PRAGMA).
         max_col_width: 可选单元格宽度上限；None 表示不按单元格截断（默认）。
@@ -276,12 +404,14 @@ async def db_query(
         Bilingual table output or error message.
     """
 
-    # 1. 库名白名单 · DB whitelist
+    # 1. 库名白名单 · DB whitelist（只吃裸名，不接受路径 —— 传路径时给「该用哪个裸名」）
     if db not in DB_WHITELIST:
         allowed = ", ".join(sorted(DB_WHITELIST))
+        hint = _invalid_db_hint(db)
         return (
             f"❌ 非法数据库名 · Invalid db name: {db}\n"
             f"   白名单 · Whitelist: {allowed}"
+            + (f"\n   {hint}" if hint else "")
         )
 
     # 2. SQL 只读校验 · Read-only SQL validation
@@ -324,11 +454,13 @@ db_query_tool: dict[str, Any] = {
     "description": (
         "Use this instead of sqlite3 in terminal. "
         "只读数据库查询 · Read-only SQLite query against whitelisted framework "
-        "databases (flow/memory/runtime/audit/registry; registry lives at "
-        "$SHEPHERD_HOME/registry.db, the others under the data dir). "
+        "databases (flow/memory/runtime/audit/identity/web/registry; bare names only — "
+        "never a path; registry lives at $SHEPHERD_HOME/registry.db, the others under "
+        "the data dir; pass a path and the error tells you the bare name to use). "
         "SQL must be a single SELECT/WITH statement or a read-only PRAGMA "
         "(table_info/table_xinfo/table_list/index_list/index_info/index_xinfo/"
-        "foreign_key_list/database_list/collation_list/compile_options); "
+        "foreign_key_list/database_list/collation_list/compile_options/"
+        "integrity_check/quick_check/foreign_key_check); "
         "write SQL and write/dangerous PRAGMAs are rejected. "
         "Returns a table formatted like sqlite3 -header -column. "
         "Results are capped at 100 rows and 8000 chars; cells are NOT clipped "
@@ -344,8 +476,9 @@ db_query_tool: dict[str, Any] = {
                 "type": "string",
                 "enum": sorted(DB_WHITELIST),
                 "description": (
-                    "库名 · Database name (whitelist): "
-                    "flow/memory/runtime/audit/registry."
+                    "库名 · Database name (bare name, whitelist): "
+                    "flow/memory/runtime/audit/identity/web/registry. "
+                    "只接受裸名，不接受路径 · bare name only, never a path."
                 ),
             },
             "sql": {
