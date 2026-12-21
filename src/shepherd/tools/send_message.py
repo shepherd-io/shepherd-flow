@@ -863,11 +863,19 @@ async def _send_to_origin(message: str, flute_type: str, story_id: str) -> str:
 
 
 def _get_home_channel() -> str:
-    """Read the profile's Feishu home_channel from profile.yaml."""
+    """Read the profile's Feishu home_channel from profile.yaml.
+
+    Resolved through ``paths.get_profile_config_path`` (``$SHEPHERD_HOME``) rather
+    than ``~/.shepherd``: under ``owner_env_scope`` ``HOME`` is switched to the
+    owner's home directory, so ``expanduser`` would look at a nonexistent path and
+    a cron-origin reply would fail with "no home_channel configured" (#302).
+    """
     try:
         import yaml
+
+        from ..paths import get_profile_config_path
         profile = os.environ.get("SHEPHERD_PROFILE", "muyangren")
-        path = os.path.expanduser(f"~/.shepherd/profiles/{profile}/profile.yaml")
+        path = get_profile_config_path(profile)
         with open(path) as f:
             cfg = yaml.safe_load(f) or {}
         return cfg.get("deployment", {}).get("home_channel", {}).get("feishu_chat_id", "")

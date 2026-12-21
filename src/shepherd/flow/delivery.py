@@ -132,6 +132,11 @@ class Delivery:
     reply_channel: str = "none"
     assignee: str = ""
 
+    # ── 归属化投递（#302 wrong-bot）──
+    # 出站凭据归属（profile id）：非空 ⇒ 通道用**该 profile 自己**的 bot 凭据投递
+    # （不从执行进程的 os.environ 取）。空 ⇒ 历史口径（进程环境）。
+    owner: str = ""
+
     # ── 展示 ──
     fields: dict[str, Any] = field(default_factory=dict)
     title: str = ""              # 覆盖默认标题（默认按 subject/status 生成）
@@ -453,6 +458,7 @@ async def deliver(
         res = await sender.deliver(
             target, title=title, markdown=body, fields=fields, status=status,
             form=d.form, reply_to=reply_to,
+            **({"owner": d.owner} if d.owner else {}),
         )
         entry = res.as_dict()
         entry["target"] = target

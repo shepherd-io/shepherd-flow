@@ -56,6 +56,8 @@ class FeishuCredentials:
     app_id: str
     app_secret: str
     source: str
+    #: 归属 profile 的飞书域名覆盖（``FEISHU_BASE_URL``，留空 = 按进程环境/默认官方域名）。
+    base_url: str = ""
 
     @property
     def app_id_env(self) -> str:
@@ -277,6 +279,51 @@ def _missing_message(
         f"未找到飞书凭据：环境变量 {app_id_env}/{app_secret_env} 为空，"
         f"且 {home} 下无 {candidates}。补法：{fix}"
     )
+
+
+def owner_env_files(profile: str, *, home: str | None = None) -> list[str]:
+    """该 profile 的 systemd ``EnvironmentFile=`` 顺序（shared.env → profile.env）。"""
+    base = os.path.expanduser(home or get_shepherd_home())
+    pid = (profile or "").strip()
+    if not pid:
+        return []
+    return [
+        os.path.join(base, "shared.env"),
+        os.path.join(base, "profiles", pid, "profile.env"),
+    ]
+
+
+def resolve_owner_credentials(
+    profile: str, *, home: str | None = None
+) -> FeishuCredentials:
+    """解析**归属 profile** 自己的飞书凭据（不读调用进程的环境）.
+
+    多 profile 同机（多网关）时进程环境里只有**本进程**那一份凭据 —— 用
+    ``resolve_credentials()`` 的默认 ``environ``（进程环境）会把「执行进程的 bot」
+    当成归属的凭据（#302 wrong-bot ⇒ 400）。归属化投递必须从**归属 profile 的 env
+    文件**（systemd 的加载顺序：``shared.env`` → ``profile.env``）读，再走同一套
+    四级解析（声明键名 → per-profile JSON → 全局 JSON）。
+
+    Raises:
+        CredentialError: profile 为空 / 四级来源都没有值。
+    """
+    owner = (profile or "").strip()
+    if not owner:
+        raise CredentialError(
+            "归属 profile 为空 · owner profile is required to resolve credentials"
+        )
+    base = os.path.expanduser(home or get_shepherd_home())
+    env: dict[str, str] = {}
+    for path in owner_env_files(owner, home=base):
+        env.update(read_env_file(path))
+    env = {k: v for k, v in env.items() if v}
+    creds = resolve_credentials(owner, environ=env, home=base)
+    base_url = ""
+    if env.get("FEISHU_BASE_URL"):
+        from .feishu import resolve_feishu_base
+
+        base_url = resolve_feishu_base(env)
+    return FeishuCredentials(creds.app_id, creds.app_secret, creds.source, base_url)
 
 
 def resolve_feishu_credentials(

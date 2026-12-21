@@ -68,8 +68,20 @@ def resolve_feishu_base(environ: Mapping[str, str] | None = None) -> str:
     return base
 
 
-async def get_tenant_token() -> str:
+def _base_for(credentials: object | None = None) -> str:
+    """凭据对象自带 ``base_url`` 时用它，否则按进程环境解析（历史口径）。"""
+    override = str(getattr(credentials, "base_url", "") or "").strip()
+    return override.rstrip("/") if override else resolve_feishu_base()
+
+
+async def get_tenant_token(credentials: object | None = None) -> str:
     """Fetch a tenant_access_token from Feishu.
+
+    Args:
+        credentials: Optional credential object carrying ``app_id`` / ``app_secret``
+            (e.g. :class:`shepherd.feishu_credentials.FeishuCredentials` resolved for
+            the job owner). ``None`` ⇒ read ``FEISHU_APP_ID`` / ``FEISHU_APP_SECRET``
+            from the **process** environment (historical behavior).
 
     Returns:
         The tenant_access_token string.
@@ -77,15 +89,19 @@ async def get_tenant_token() -> str:
     Raises:
         FeishuError: If credentials are missing or the API call fails.
     """
-    app_id = os.getenv("FEISHU_APP_ID")
-    app_secret = os.getenv("FEISHU_APP_SECRET")
+    if credentials is None:
+        app_id = os.getenv("FEISHU_APP_ID")
+        app_secret = os.getenv("FEISHU_APP_SECRET")
+    else:
+        app_id = str(getattr(credentials, "app_id", "") or "").strip()
+        app_secret = str(getattr(credentials, "app_secret", "") or "").strip()
 
     if not app_id or not app_secret:
         raise FeishuError(
             "FEISHU_APP_ID and FEISHU_APP_SECRET must be set in environment"
         )
 
-    url = f"{resolve_feishu_base()}/auth/v3/tenant_access_token/internal"
+    url = f"{_base_for(credentials)}/auth/v3/tenant_access_token/internal"
     payload = {"app_id": app_id, "app_secret": app_secret}
 
     async with httpx.AsyncClient() as client:
@@ -104,12 +120,16 @@ async def get_tenant_token() -> str:
     return data["tenant_access_token"]
 
 
-async def send_message(chat_id: str, text: str) -> dict:
+async def send_message(
+    chat_id: str, text: str, *, credentials: object | None = None
+) -> dict:
     """Send a text message to a Feishu chat.
 
     Args:
         chat_id: The target chat_id (or open_id / user_id).
         text: The message body (plain text).
+        credentials: Optional credential object (owner-scoped delivery seam).
+            ``None`` ⇒ process environment (historical behavior).
 
     Returns:
         The parsed JSON response from Feishu.
@@ -117,9 +137,9 @@ async def send_message(chat_id: str, text: str) -> dict:
     Raises:
         FeishuError: If the API call fails.
     """
-    token = await get_tenant_token()
+    token = await get_tenant_token(credentials)
 
-    url = f"{resolve_feishu_base()}/im/v1/messages"
+    url = f"{_base_for(credentials)}/im/v1/messages"
     params = {"receive_id_type": "chat_id"}
     payload = {
         "receive_id": chat_id,
@@ -147,12 +167,16 @@ async def send_message(chat_id: str, text: str) -> dict:
     return data
 
 
-async def send_interactive_card(chat_id: str, card_json: dict) -> dict:
+async def send_interactive_card(
+    chat_id: str, card_json: dict, *, credentials: object | None = None
+) -> dict:
     """Send an interactive card message to a Feishu chat.
 
     Args:
         chat_id: The target chat_id (or open_id / user_id).
         card_json: The card content dict (will be JSON-serialized).
+        credentials: Optional credential object (owner-scoped delivery seam).
+            ``None`` ⇒ process environment (historical behavior).
 
     Returns:
         The parsed JSON response from Feishu.
@@ -160,9 +184,9 @@ async def send_interactive_card(chat_id: str, card_json: dict) -> dict:
     Raises:
         FeishuError: If the API call fails.
     """
-    token = await get_tenant_token()
+    token = await get_tenant_token(credentials)
 
-    url = f"{resolve_feishu_base()}/im/v1/messages"
+    url = f"{_base_for(credentials)}/im/v1/messages"
     params = {"receive_id_type": "chat_id"}
     payload = {
         "receive_id": chat_id,
@@ -195,15 +219,16 @@ async def reply_interactive_card(
     card_json: dict,
     *,
     reply_in_thread: bool = True,
+    credentials: object | None = None,
 ) -> dict:
     """Reply to a message with an interactive card (optionally in-thread).
 
     Used by lifecycle cards that must land in the same topic as the triggering
     message. The caller falls back to a normal card send if the reply fails.
     """
-    token = await get_tenant_token()
+    token = await get_tenant_token(credentials)
 
-    url = f"{resolve_feishu_base()}/im/v1/messages/{message_id}/reply"
+    url = f"{_base_for(credentials)}/im/v1/messages/{message_id}/reply"
     payload = {
         "msg_type": "interactive",
         "content": _json.dumps(card_json),

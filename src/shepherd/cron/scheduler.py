@@ -17,9 +17,12 @@
 把失败变成一个可见状态，而不是每周期无声重试；同时**升级给人**（§十一 11.2：
 停止自主重试、关闭自主通道、产出「需要人工介入」消息含失败历史）。
 
-多实例排他：数据库租约（``cron_lease``）。任一时刻只有一个实例持有租约并运行调度循环，
-未持有者不查询不执行；租约过期（持有者崩溃）后由其他实例接管。单条任务落库前
-还要用 ``running_since IS NULL`` 做原子占位，即使同一实例并发触发也只执行一次。
+多实例排他：数据库租约（``cron_lease``）。**租约按归属 profile 命名**（``scheduler:<profile>``），
+每个 profile 的网关各自持有自己的租约、只执行 ``owner = 自己`` 的到期任务（系统级维护任务
+``created_by='system'`` 仍由任一实例原子占位执行）；无 profile 的调用（CLI / 测试 / 单机）
+沿用全局租约名 ``scheduler`` 与全量到期任务（行为与历史一致）。租约过期（持有者崩溃）后由
+同 owner 的下一个实例接管。单条任务落库前还要用 ``running_since IS NULL`` 做原子占位，
+即使同一实例并发触发也只执行一次。
 
 执行体（§二）：由 ``participation`` 显式声明参与程度（``script`` / ``hybrid`` / ``agent``），
 由 ``cron/executor.py`` 按声明分发；智能体参与的两种模式按**归属智能体**重建环境
@@ -148,8 +151,15 @@ MAX_CONSECUTIVE_FAILURES = 3
 # 运行态僵尸占位超时（秒）：超过此值仍标着 running_since 视为持有者已崩溃
 STALE_RUNNING_TIMEOUT = 3600
 
-# 租约名（同一 runtime.db 上的所有实例竞争同一个租约）
+# 租约名前缀。全局调用（无 profile）用 ``LEASE_NAME`` 本身；按归属执行时用
+# ``scheduler:<profile>``（每 profile 一个租约，互不阻塞 —— §六 owner-scoped 租约）。
 LEASE_NAME = "scheduler"
+
+
+def lease_name_for(profile: str | None) -> str:
+    """按归属 profile 命名的租约名（无 profile ⇒ 全局租约名，保持历史行为）。"""
+    p = (profile or "").strip()
+    return f"{LEASE_NAME}:{p}" if p else LEASE_NAME
 
 # 已知执行体类型；``agent`` 见 §二 2.1（三）
 VALID_JOB_TYPES = ("script", "hybrid", "curator", "backup", "cleanup", "agent")
@@ -836,8 +846,11 @@ class CronScheduler:
         heartbeat_interval: float | None = None,
     ):
         self.check_interval = check_interval
-        self.profile = profile
+        self.profile = (profile or "").strip() or None
+        # 租约按归属 profile 命名（§六 owner-scoped 租约）：A 的网关持有 ``scheduler:A``，
+        # 不会阻塞 B 的网关；无 profile（CLI / 测试）沿用全局名，行为与历史一致。
         self.lease = CronLease(
+            name=lease_name_for(self.profile),
             owner=owner,
             ttl_seconds=lease_ttl or max(3 * float(check_interval), 30.0),
         )
@@ -893,7 +906,9 @@ class CronScheduler:
     async def tick(self) -> dict[str, Any]:
         """一个调度周期：取租约 → 清僵尸 → 取到期任务 → 原子占位 → 执行。
 
-        未持有租约的实例不查询不执行（多实例排他）。
+        未持有租约的实例不查询不执行（多实例排他）。有 ``profile`` 时只执行归属自己的
+        到期任务（系统维护任务除外），别家到期的任务计入 ``deferred`` —— 它们留在
+        原处等归属 profile 的网关醒来执行，不静默丢失。
         """
         if not self.lease.acquire():
             logger.debug(
@@ -903,11 +918,21 @@ class CronScheduler:
 
         zombies = self._cleanup_zombies()
         executed, due = await self._execute_due_jobs()
+        deferred = self._deferred_due_count()
+        if deferred:
+            logger.warning(
+                "Cron tick: %d due job(s) owned by other profiles wait for their own "
+                "gateway (owner-scoped scheduling, profile=%s)",
+                deferred, self.profile,
+            )
         logger.info(
-            "Cron tick: due=%d executed=%d zombies=%d lease=%s",
-            due, executed, zombies, self.lease.owner,
+            "Cron tick: due=%d executed=%d zombies=%d deferred=%d lease=%s",
+            due, executed, zombies, deferred, self.lease.owner,
         )
-        return {"lease": True, "zombies": zombies, "due": due, "executed": executed}
+        return {
+            "lease": True, "zombies": zombies, "due": due,
+            "executed": executed, "deferred": deferred,
+        }
 
     # ── 立即执行一次 ──────────────────────────────────────────
 
@@ -1208,14 +1233,44 @@ class CronScheduler:
 
     # ── 执行 ──────────────────────────────────────────────────
 
+    # 系统级维护任务（created_by='system'）是实例共享的：任一 profile 实例都可原子占位执行
+    _SYSTEM_CREATED_BY = "system"
+
+    def _due_scope(self) -> tuple[str, tuple[str, ...]]:
+        """到期任务的归属范围条件 · Owner scope for the due-job query.
+
+        - 无 ``profile``（CLI / 测试 / 单机）：不限制 —— 历史行为（全局租约 + 全量到期任务）。
+        - 有 ``profile``：只看归属自己的任务 + 系统级维护任务（后者由任一实例原子
+          占位执行，不因首个 seed 它的 profile 停用而集体停摆）。
+        """
+        if not self.profile:
+            return "", ()
+        return " AND (owner = ? OR created_by = ?)", (self.profile, self._SYSTEM_CREATED_BY)
+
+    def _deferred_due_count(self) -> int:
+        """已到期但归属别的 profile 的任务数（不执行、不丢 —— 等归属网关醒来）。"""
+        if not self.profile:
+            return 0
+        with _tx() as conn:
+            row = conn.execute(
+                """SELECT COUNT(*) AS n FROM cron_jobs
+                   WHERE status = 'active' AND next_run_at IS NOT NULL
+                     AND next_run_at <= ? AND owner != ?
+                     AND COALESCE(created_by, '') != ?""",
+                (_fmt(_now()), self.profile, self._SYSTEM_CREATED_BY),
+            ).fetchone()
+        return int(row["n"] or 0) if row else 0
+
     async def _execute_due_jobs(self) -> tuple[int, int]:
         """找出到期任务并逐个执行；返回（执行数, 到期数）。"""
         now = _now()
+        scope_sql, scope_params = self._due_scope()
         with _tx() as conn:
             due = conn.execute(
-                """SELECT * FROM cron_jobs
-                   WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= ?""",
-                (_fmt(now),),
+                "SELECT * FROM cron_jobs "
+                "WHERE status = 'active' AND next_run_at IS NOT NULL "
+                f"AND next_run_at <= ?{scope_sql}",
+                (_fmt(now), *scope_params),
             ).fetchall()
 
         jobs = [dict(r) for r in due]

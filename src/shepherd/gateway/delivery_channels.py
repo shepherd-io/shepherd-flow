@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, cast
 
 from shepherd.gateway import card_trace
 from shepherd.gateway.feishu_card import build_card  # noqa: F401 - 兼容再导出（结构在飞书侧）
@@ -133,16 +133,37 @@ class FeishuTransport:
 
     卡片 JSON 的渲染**不在本模块**（通道协议层不持平台特有知识）——
     交给 :func:`shepherd.gateway.feishu_card.render_rich`（飞书侧唯一渲染点）。
+
+    ``credentials``（可选）= 归属化投递接缝：由 :meth:`for_owner` 从**归属 profile**
+    的凭据解析出来（``feishu_credentials.resolve_owner_credentials``），随每次
+    富形态（卡片）/ 降级形态（文本）出站一起传给 ``feishu.send_*`` —— **不改进程级
+    ``os.environ``**（同进程并发投递不会串 bot）。``None`` ⇒ 读进程环境（历史口径）。
     """
 
     platform = "feishu"
     supports_rich = True
 
+    def __init__(self, credentials: object | None = None):
+        self.credentials = credentials
+
+    def for_owner(self, owner: str) -> FeishuTransport:
+        """按归属 profile 解析凭据 → 新的通道（不改自身，不改进程环境）。
+
+        Raises:
+            CredentialError: 归属 profile 没有可用凭据（明确失败，不回退到执行进程
+                的 bot —— 那正是 #302 wrong-bot 400 的根因）。
+        """
+        from ..feishu_credentials import resolve_owner_credentials
+
+        return FeishuTransport(credentials=resolve_owner_credentials(owner))
+
     async def send_rich(self, ident: str, form: Any) -> dict[str, Any]:
         from ..feishu import send_interactive_card
         from .feishu_card import render_rich
 
-        return await send_interactive_card(ident, render_rich(form))
+        return await send_interactive_card(
+            ident, render_rich(form), credentials=self.credentials
+        )
 
     async def send_rich_reply(
         self, ident: str, form: Any, reply_to: str
@@ -153,14 +174,18 @@ class FeishuTransport:
 
         card = render_rich(form)
         try:
-            return await reply_interactive_card(reply_to, card)
+            return await reply_interactive_card(
+                reply_to, card, credentials=self.credentials
+            )
         except FeishuError:
-            return await send_interactive_card(ident, card)
+            return await send_interactive_card(
+                ident, card, credentials=self.credentials
+            )
 
     async def send_text(self, ident: str, text: str) -> dict[str, Any]:
         from ..feishu import send_message
 
-        return await send_message(ident, text)
+        return await send_message(ident, text, credentials=self.credentials)
 
 
 def default_transport_factory(target: str) -> DeliveryTransport:
@@ -251,6 +276,7 @@ class ChannelDelivery:
         status: str = "ok",
         form: Any | None = None,
         reply_to: str = "",
+        owner: str = "",
     ) -> DeliveryResult:
         fields = fields or {}
         result = DeliveryResult(target=target)
@@ -264,7 +290,13 @@ class ChannelDelivery:
             return result
 
         try:
-            transport = self.transport_factory(target)
+            transport: DeliveryTransport = self.transport_factory(target)
+            # 归属化投递接缝（#302 wrong-bot）：owner 非空且通道支持 ``for_owner`` ⇒
+            # 用**归属 profile 自己**的凭据构造通道（卡片 + 降级文本两条路径都覆盖）。
+            # 通道不支持 / owner 为空 ⇒ 行为与历史一致（自定义替身通道不受影响）。
+            binder = getattr(transport, "for_owner", None)
+            if owner and callable(binder):
+                transport = cast(DeliveryTransport, binder(owner))
         except Exception as exc:  # noqa: BLE001
             result.error = f"投递通道不可用 · transport unavailable: {exc}"[:300]
             return result
