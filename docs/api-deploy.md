@@ -379,6 +379,28 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
 
 ---
 
+### 2.9 升级到 0.4.1
+
+0.4.1 是 0.4.0 的**纯 bug 修复补丁**：**无 schema 增量**（flow latest 仍是 **056**，runtime latest 仍是 **035**，升级支持基线仍是 **043** / 0.2.0），不新增配置键、环境变量或依赖。已跑过 0.4.0 的实例不需要再执行 `MigrationRunner`。
+
+1. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径。
+2. **换包重启。** 替换安装包后重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.4.1`。
+3. **行为变化（升级前知会）：**
+   - cron 唤起的智能体轮次不再等待交互审批，命中的 SelfGuard P0 审批直接 fail-closed；调度租约与投递凭据按归属 profile，终态通知使用归属 profile 的飞书 bot。
+   - web 通道只读 Flute 调用需要登录用户的 `device_key`；关闭登录（`WEB_AUTH=none`）时只允许本机回环 Flute。
+   - `knowledge.enabled=false` 时 `knowledge` 工具直接返回 `knowledge_disabled`，不读文件、不探测目录。
+   - 验收授权卡 TTL 从 600 秒提升到 72 小时（`ACCEPTANCE_CARD_TTL_SECONDS`）。
+   - 长工具 run 在 `llm.chat()` 前先做 in-loop 压缩（摘要进 system 提示，保留头尾整轮）；压缩关闭 / 失败 / 无收益或压缩后仍超窗时才进入 `context_overflow` 结构化拒绝。
+4. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.4.1；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
+---
+
 ## 3. 用户、组与权限（照抄）
 
 ```bash
@@ -651,7 +673,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"0.4.0"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.4.1"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo

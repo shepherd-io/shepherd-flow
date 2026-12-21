@@ -226,7 +226,7 @@ memory:
 - 用户**显式写入** `context.compression.enabled: true` ⇒ 优先于该 flag，保持 `enabled=True`（明确承担 reasoning 项丢失 / cache 失效的风险）。
 - 非 reasoning 模型族设该 flag ⇒ 不适用，保持默认压缩开；`validate` 不报错。
 - 调用点：`gateway/run_feishu.py`、`cli.py`、`plugins/platforms/web/runner.py`、`profile_cli/derived.py` 均传 `declared_paths=declared_config_paths(origins)`；`core/loop.py::resolve_run_context_budget` 只用窗口/输出预算（不读 `enabled`），不传 `declared_paths`。
-- 与调用前预算闸（#148b）的关系：不压缩不等于永不超窗 —— 估算 + 输出预算 > 窗口时 loop 会在调用前**结构化拒绝**（`exit_reason=context_overflow` 的说明与诊断数字），而不是把超窗请求发给厂商换回 400。
+- 与调用前预算闸（#148b）的关系：默认开启 in-loop 压缩（GitHub #333）—— 每次 `llm.chat()` 前先用同一份估算检查，超过 `threshold_tokens` 且策略允许时先压缩历史（摘要进 system 提示，messages 保留头尾整轮），再进溢出闸；只有压缩关闭、失败 / 无收益或压缩后仍超窗时，才在调用前**结构化拒绝**（`exit_reason=context_overflow` 的说明与诊断数字），而不是把超窗请求发给厂商换回 400。
 
 **旧键降级**：`model.compress_threshold` 是只读别名（`writable_by = none`，`set` 拒绝、谁都不许写），读取只在新键**未被显式声明**时回看它；`validate` 报 `DEPRECATED_KEY` 并给出替换命令，`scripts/migrate-config-v2.py --dry-run | --apply` 按 profile 做同值搬迁（文本级最小 diff、写前备份、冲突跳过，**不动任何现有 `context_length`**）。读面（`profile get`）**必须复述同一条优先级**：只写旧键时，新键那一行报旧键的值与来源层（`deprecated_alias` 指出是谁），不报新键自己的 L0 默认值 —— 详见 §2.1 的「旧键别名与运行时同口径」。
 
