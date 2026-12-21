@@ -193,6 +193,98 @@ async def test_registry_missing_reports_shepherd_home_path():
     assert str(expected) in result
 
 
+# ── data 目录解析 · data dir resolution (#303) ──────────────────────
+
+
+def test_data_dir_follows_shepherd_home_when_home_overridden(monkeypatch, tmp_path):
+    """HOME 被覆盖（cron owner-env）时 data 库仍按 SHEPHERD_HOME 解析 (#303).
+
+    旧实现 ``~/.shepherd/data`` 经 HOME 展开 ⇒ HOME 被改写后全部 db_query
+    找不到库、退化成 terminal sqlite3（P0 审批链）。
+    """
+    from pathlib import Path
+
+    from shepherd.tools.db_query import _db_path
+
+    owner_home = tmp_path / "owner-home"
+    owner_home.mkdir()
+    monkeypatch.setenv("HOME", str(owner_home))
+    monkeypatch.delenv("SHEPHERD_DATA_DIR", raising=False)
+
+    expected = Path(os.environ["SHEPHERD_HOME"]) / "data" / "flow.db"
+    assert _db_path("flow") == expected
+    assert _db_path("flow") != owner_home / ".shepherd" / "data" / "flow.db"
+
+
+async def test_flow_query_works_with_overridden_home(monkeypatch, tmp_path):
+    """HOME 被覆盖但 SHEPHERD_HOME 正确时，db_query("flow") 仍查真实库."""
+    import sqlite3
+
+    owner_home = tmp_path / "owner-home"
+    decoy_dir = owner_home / ".shepherd" / "data"
+    decoy_dir.mkdir(parents=True)
+    real_data = os.path.join(os.environ["SHEPHERD_HOME"], "data")
+    os.makedirs(real_data, exist_ok=True)
+
+    for data_dir, marker in ((real_data, "real-home-flow"), (decoy_dir, "decoy-home-flow")):
+        conn = sqlite3.connect(os.path.join(str(data_dir), "flow.db"))
+        conn.executescript(
+            "CREATE TABLE marker (v TEXT);"
+            f"INSERT INTO marker VALUES ('{marker}');"
+        )
+        conn.commit()
+        conn.close()
+
+    monkeypatch.setenv("HOME", str(owner_home))
+    monkeypatch.delenv("SHEPHERD_DATA_DIR", raising=False)
+
+    result = await db_query(db="flow", sql="SELECT v FROM marker")
+    assert "real-home-flow" in result
+    assert "decoy-home-flow" not in result
+
+
+def test_shepherd_data_dir_override_still_wins(monkeypatch, tmp_path):
+    """显式 SHEPHERD_DATA_DIR 覆盖优先于 SHEPHERD_HOME 推导."""
+    from shepherd.tools.db_query import _db_path
+
+    override = tmp_path / "explicit-data"
+    override.mkdir()
+    monkeypatch.setenv("SHEPHERD_DATA_DIR", str(override))
+    monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path / "some-home"))
+
+    assert _db_path("flow") == override / "flow.db"
+    assert _db_path("runtime") == override / "runtime.db"
+    assert _db_path("memory") == override / "memory.db"
+    assert _db_path("audit") == override / "audit.db"
+
+
+async def test_registry_needs_no_data_dir_when_home_overridden(monkeypatch, tmp_path):
+    """registry 不走 data 目录、也不回退 HOME：始终 $SHEPHERD_HOME/registry.db."""
+    import sqlite3
+    from pathlib import Path
+
+    owner_home = tmp_path / "owner-home"
+    decoy = owner_home / ".shepherd" / "registry.db"
+    decoy.parent.mkdir(parents=True)
+    real = Path(os.environ["SHEPHERD_HOME"]) / "registry.db"
+
+    for path, marker in ((real, "real-registry"), (decoy, "decoy-registry")):
+        conn = sqlite3.connect(str(path))
+        conn.executescript(
+            "CREATE TABLE marker (v TEXT);"
+            f"INSERT INTO marker VALUES ('{marker}');"
+        )
+        conn.commit()
+        conn.close()
+
+    monkeypatch.setenv("HOME", str(owner_home))
+    monkeypatch.delenv("SHEPHERD_DATA_DIR", raising=False)
+
+    result = await db_query(db="registry", sql="SELECT v FROM marker")
+    assert "real-registry" in result
+    assert "decoy-registry" not in result
+
+
 # ── 安全 · Safety ───────────────────────────────────────────────────
 
 

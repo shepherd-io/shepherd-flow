@@ -14,7 +14,8 @@
     Auditing is handled by the framework registry (single unified tool_audit row).
   - 输出：表格格式（对齐 sqlite3 -header -column）
 
-白名单库路径可用 SHEPHERD_DATA_DIR（data 库）与 SHEPHERD_HOME（registry）环境变量覆盖（测试隔离用）。
+白名单库路径可用 SHEPHERD_DATA_DIR（data 库）与 SHEPHERD_HOME（registry）环境变量覆盖（测试隔离用）；
+未设 SHEPHERD_DATA_DIR 时数据目录由 SHEPHERD_HOME 推导（paths.get_data_dir()）。
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
-from ..paths import get_shepherd_home
+from ..paths import get_data_dir, get_shepherd_home
 
 # ── 常量 · Constants ────────────────────────────────────────────────
 DB_WHITELIST = {"flow", "memory", "runtime", "audit", "registry"}
@@ -77,10 +78,16 @@ _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="db_query")
 
 
 def _data_dir() -> Path:
-    """数据目录 · Data directory (SHEPHERD_DATA_DIR or ~/.shepherd/data)."""
-    return Path(
-        os.environ.get("SHEPHERD_DATA_DIR", "~/.shepherd/data")
-    ).expanduser()
+    """数据目录 · Data directory.
+
+    显式 ``SHEPHERD_DATA_DIR`` 优先；未设置时回落到 ``paths.get_data_dir()``
+    （由 ``SHEPHERD_HOME`` 推导，默认 ``~/.shepherd/data``）—— 与 flow/memory/
+    runtime 库同一出口，避免 ``HOME`` 被覆盖（cron owner-env）后指向空目录。
+    """
+    override = os.environ.get("SHEPHERD_DATA_DIR")
+    if override:
+        return Path(override).expanduser()
+    return Path(get_data_dir())
 
 
 def _db_path(db: str) -> Path:
