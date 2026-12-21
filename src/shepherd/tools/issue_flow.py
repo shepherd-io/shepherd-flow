@@ -230,6 +230,11 @@ _send_notify_fn = None  # type: ignore
 # ── 验收授权（完成 = resolved → 人类验收 → done）──────────────
 # 与 story_archive 同一套审批引擎/适配器；由 Gateway 注入。
 ACTION_COMPLETE = "story.complete"
+#: 验收授权卡 TTL：72 小时（259200s），与 ``flow.phase_approval.PHASE_APPROVAL_TTL_SECONDS``
+#: 默认同档 —— 验收是「等人类有空再看」的异步确认，600s 过短（issue #309）。
+#: 超时只把审批记录标 ``timeout``（**不是**拒绝，也**不是**完成）：Story 仍是 ``resolved``
+#: （待验收可见），人类可用 ``/验收`` 重新开卡。
+ACCEPTANCE_CARD_TTL_SECONDS: int = 72 * 60 * 60
 _approval_engine = None  # type: ignore
 _approval_adapter = None  # type: ignore
 _chat_id: str = ""
@@ -332,7 +337,7 @@ async def request_acceptance_card(
                 "flow": getattr(story, "flow", "") or "",
                 "confirmer": confirmer,
             },
-            timeout=600,
+            timeout=ACCEPTANCE_CARD_TTL_SECONDS,
             adapter=_approval_adapter,
         )
     except Exception as exc:  # noqa: BLE001 - 发送失败不让调用方炸掉

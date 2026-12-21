@@ -138,6 +138,80 @@ async def test_no_channel_keeps_resolved_without_card(engine):
     assert result["outcome"] == "no_channel"
 
 
+def test_acceptance_card_ttl_constant_is_72h():
+    """TTL 具名常量 = 72h，与 issue_phase_approvals.ttl 默认同档（issue #309）."""
+    from src.shepherd.flow import phase_approval
+
+    assert issue_flow.ACCEPTANCE_CARD_TTL_SECONDS == 72 * 60 * 60 == 259200
+    assert issue_flow.ACCEPTANCE_CARD_TTL_SECONDS == phase_approval.PHASE_APPROVAL_TTL_SECONDS
+    assert issue_flow.ACCEPTANCE_CARD_TTL_SECONDS != 600
+
+
+@pytest.mark.asyncio
+async def test_open_card_pending_and_timer_uses_72h_ttl(engine, _stub_side_effects):
+    """开卡后审批记录 pending，TTL 计时器按 72h 武装（不是 600s）."""
+    adapter = FakeAdapter()
+    issue_flow.set_approval_deps(engine, adapter)
+    issue_flow.set_approval_context("oc_chat", "muyangren")
+
+    result = await issue_flow.request_acceptance_card(
+        "story-accept-5", story=_story()
+    )
+    assert result["outcome"] == "sent"
+    req_id = result["approval_id"]
+    req = engine.get(req_id)
+    assert req is not None and req.is_pending()
+
+    timer = engine._timers.get(req_id)
+    try:
+        assert timer is not None, "开卡必须武装 TTL 计时器"
+        assert timer.interval == issue_flow.ACCEPTANCE_CARD_TTL_SECONDS
+    finally:
+        if timer is not None:
+            timer.cancel()
+
+
+@pytest.mark.asyncio
+async def test_ttl_expiry_marks_timeout_not_reject_or_done(engine, _stub_side_effects):
+    """TTL 到点只标 timeout：不完成也不打回，「待验收」仍可重新开卡."""
+    adapter = FakeAdapter()
+    issue_flow.set_approval_deps(engine, adapter)
+    issue_flow.set_approval_context("oc_chat", "muyangren")
+
+    result = await issue_flow.request_acceptance_card(
+        "story-accept-6", story=_story()
+    )
+    assert result["outcome"] == "sent"
+    req_id = result["approval_id"]
+
+    # 不真等 72h：取消计时器后手动驱动到点（与 Timer 回调同一入口）
+    expired_timer = engine._timers.pop(req_id, None)
+    if expired_timer is not None:
+        expired_timer.cancel()
+    engine._expire_open_request(req_id)
+
+    req = engine.get(req_id)
+    assert req is not None and req.status == "timeout"
+    assert req.status not in ("approved", "rejected")
+    assert _stub_side_effects == [], "超时不得触发 verify（不完成也不打回）"
+    # 迟到的点击不改写超时记录
+    assert await engine.resolve(req_id, "approve", decided_by="human-1") is False
+    assert engine.get(req_id).status == "timeout"
+
+    # 「待验收」仍可见：超时后重新请求 ⇒ 新开一张验收卡
+    again = await issue_flow.request_acceptance_card(
+        "story-accept-6", story=_story()
+    )
+    try:
+        assert again["outcome"] == "sent"
+        assert again["approval_id"] != req_id
+        assert engine.get(again["approval_id"]).is_pending()
+    finally:
+        new_timer = engine._timers.pop(again.get("approval_id", ""), None)
+        if new_timer is not None:
+            new_timer.cancel()
+
+
 def _complete_req():
     from src.shepherd.approval.engine import ApprovalRequest
 
