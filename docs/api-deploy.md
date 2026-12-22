@@ -458,6 +458,24 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.13 升级到 0.4.5
+
+0.4.5 是 0.4.4 之上的 bug-fix 补丁：把已存在的 Task 完成路径开放到 HTTP / MCP，让当前 Task assignee 自测通过后可以直接把 Task 标 `resolved`，不再被旧的 Task 交付 / 验收路径卡住（#362）。**无 schema 增量**：flow 最新仍是 **057**，runtime 最新仍是 **035**，升级支持基线仍是 **043**（0.2.0）。不新增 `config.yaml` 配置键、环境变量或依赖。
+
+1. **不用跑迁移。** flow 057 / runtime 035 / 基线 043；0.4.5 无新迁移、无新列。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径。
+3. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.4.5`。
+4. **新 API / MCP 入口。** `POST /v1/tasks/{taskId}/complete`（MCP `complete_task`）：maintainer 或该 Task 当前 assignee；需要 `Idempotency-Key`；body 可带 `summary`（≤200 字符）；Task 已是 `resolved` 返回 `200 changed=false`；`If-Match` 不符返回 `409 version_conflict`；`cancelled` / `refused` 返回 `409 task_terminal`；不存在返回 `404 task_not_found`。
+5. **自动收口开关不变。** 最后一条 Task 完成时是否自动把 Issue 从 `in_progress` 推到 `resolved`，仍由 `auto_resolve_on_last_task`（默认 `ON`）控制，并仍受 `require_resolution_ready()` 约束；返回带 `auto_resolved` / `auto_resolve_skipped`。要关闭自动收口，用 `PATCH /v1/projects/{projectId}/task-settings` 设 `auto_resolve_on_last_task=false`。
+6. **验收边界不变。** Task 不设独立验收层，`complete` 只表示执行完成；不替代 Issue 级 Review / QA 与 `resolved -> done` 完成确认。旧 delivery / acceptance 路径保留为可选证据链，`acceptance_independence` 不变。
+7. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.4.5；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
