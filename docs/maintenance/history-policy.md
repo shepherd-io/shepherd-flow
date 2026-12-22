@@ -64,7 +64,8 @@
 
 ## 五、合并方式：rebase，不产生 merge commit
 
-- PR 统一用 **rebase** 合入，保持 `main` 线性历史；GitHub UI 使用 **Rebase and merge**，API 使用 `merge_method=rebase`。
-- **不使用** `Create a merge commit`，也不要在 `main` 上生成 `Merge pull request #...` 提交。
+- PR 默认统一用 **rebase** 合入，保持 `main` 线性历史；GitHub UI 使用 **Rebase and merge**，API 使用 `merge_method=rebase`。
+- **确实需要 merge 方式时，必须获得人类维护者的显式授权**；未获授权时（包括所有自动化路径）一律 rebase。
+- 未获授权时**不使用** `Create a merge commit`，也不要在 `main` 上生成 `Merge pull request #...` 提交。
 - PR 分支提交标题保留 `(#N)` 结尾，确保平台生成的提交满足 Identity Audit 的身份规则。
 - Identity Audit 只接受 `author == committer`，或 `committer=GitHub <noreply@github.com>` 且 subject 以 `(#N)` 结尾；不要通过放宽审计来接受 merge commit。
