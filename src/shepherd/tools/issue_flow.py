@@ -394,6 +394,11 @@ def apply_acceptance_decision(req, decision: str) -> dict[str, Any]:
 
     由网关卡片回调调用（不是审批引擎自己会做的事）：批准 ⇒
     ``verify(pass)`` ⇒ ``done``；拒绝 ⇒ ``verify(reopen)`` ⇒ ``in_progress``。
+
+    **只落库并回传结果信号，不投递任何消息**：这次确认真的把 Issue 推进到
+    ``done`` 时结果里带 ``notify_done=True`` + ``done_notify``（story_id /
+    chat_id / confirmer），由调用方（网关后台执行路径）在 approval resolve
+    成功之后再发完成提示 —— 卡片回调线程只做解析/校验/调度，不许阻塞式发送。
     """
     if getattr(req, "action", "") != ACTION_COMPLETE:
         return {"ok": False, "outcome": "not_acceptance", "code": "invalid_action"}
@@ -420,12 +425,34 @@ def apply_acceptance_decision(req, decision: str) -> dict[str, Any]:
         decision="pass" if approved else "reopen",
         reason="" if approved else "验收未通过，退回整改（授权卡）",
     )
+    data = getattr(result, "data", None)
+    data = data if isinstance(data, dict) else {}
+    # 完成提示信号：只在这次确认**真的**把 Issue 推进到 done 时置真（changed=True）；
+    # 幂等重放（changed=False）与打回（reopen）一律为假 —— 每个 Issue 只发一次。
+    # 这里只回传信号，不发送（投递由网关后台路径在 resolve 成功之后做）。
+    notify_done = (
+        approved
+        and bool(result.ok)
+        and data.get("changed") is True
+        and str(data.get("status") or "") == "done"
+    )
+    done_notify = (
+        {
+            "story_id": story_id,
+            "chat_id": str(getattr(req, "chat_id", "") or ""),
+            "confirmer": confirmer,
+        }
+        if notify_done
+        else None
+    )
     return {
         "ok": bool(result.ok),
         "outcome": "approved" if approved and result.ok else "reworked" if result.ok else "failed",
         "code": result.code,
-        "message": str(result.data.get("message") or ""),
+        "message": str(data.get("message") or ""),
         "story_id": story_id,
+        "notify_done": notify_done,
+        "done_notify": done_notify,
     }
 
 

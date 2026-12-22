@@ -18,6 +18,8 @@
     - :data:`EVENT_CREATED` —— 创建（头部 ``info`` ⇒ 蓝）
     - :data:`EVENT_ARCHIVED` —— 归档（头部 ``ok`` ⇒ 绿）
     - :data:`EVENT_RESTORED` —— 恢复（头部 ``warning`` ⇒ 橙）
+    - :data:`EVENT_DONE` —— 验收通过（``done``）后的完成提示（头部 ``ok`` ⇒ 绿；
+      **非审批**通知，不自动归档）
 
 文案走 ``locales``（``story.card.*``）：卡片里每一个字都是**用户可见**的，
 不在代码里硬编码双语 —— 与 ``approval/adapters.build_approval_intent`` 同一纪律。
@@ -49,6 +51,8 @@ EVENT_CREATED = "created"
 EVENT_ARCHIVED = "archived"
 #: 需求已恢复（reopen）
 EVENT_RESTORED = "restored"
+#: 验收通过（``done``）后的完成提示 —— **非审批**通知（去重键用；不打开 approval）
+EVENT_DONE = "done"
 
 #: 操作人哨兵 —— 自动创建（文案走 ``story.card.operator_auto``，不硬编码）
 OPERATOR_AUTO = "auto"
@@ -454,6 +458,7 @@ __all__ = [
     "DEDUP_WINDOW_SEC",
     "EVENT_ARCHIVED",
     "EVENT_CREATED",
+    "EVENT_DONE",
     "EVENT_RESTORED",
     "OPERATOR_AUTO",
     "archived_form",

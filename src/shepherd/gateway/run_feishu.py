@@ -765,7 +765,7 @@ def _deliver_story_card(
     Args:
         chat_id: 目标会话。
         form: **意图**（``gateway.story_card`` 产出的 ``RichForm``）。
-        event: 事件名（``created`` / ``archived`` / ``restored``，只进日志与去重）。
+        event: 事件名（``created`` / ``archived`` / ``restored`` / ``done`` 等，只进日志与去重）。
         story_id: 需求编号（去重键的一部分）。
         anchor: 话题锚点；空 ⇒ 按 :func:`_story_card_anchor` 现取。
 
@@ -1155,6 +1155,72 @@ def _send_story_advance_notify(story_id: str, kind: str, data: dict) -> None:
 
 
 story_flow_set_advance_callbacks(_send_story_advance_notify)
+
+
+# ── 验收通过（done）后的完成提示 · Completion notice after acceptance ─────
+# 与上面的推进通知**独立**：验收授权卡决策通过 ⇒ Issue 真的进入 ``done`` 时，
+# 在人类会话里补一条**非审批**的完成提示（completed_form：验收通过 + 下一步
+# 归档）。不打开新的 approval、不弹第二张验收授权卡、不自动归档；每个 Issue
+# 只发一次（触发条件 = 这次确认真的改了状态）。
+# 投递时机：**不在卡片回调线程里发** —— ``apply_acceptance_decision`` 只回传
+# ``notify_done`` 信号，由后台执行路径 ``_resolve_approval_and_notify`` 在
+# approval resolve 成功之后调用本函数（顺序 resolve → notice）。
+def _completed_notify_chat_id(story_id: str, data: dict | None = None) -> str:
+    """完成提示发往哪个会话 · Target chat for the completion notice.
+
+    优先用验收卡所在会话（人类刚在那里点了「确认验收」）；拿不到时回退到
+    绑定了该 Story 的会话（:func:`_chat_ids_for_story`）。都没有 ⇒ 空串（不发）。
+    """
+    chat_id = str((data or {}).get("chat_id") or "").strip()
+    if chat_id:
+        return chat_id
+    chat_ids = _chat_ids_for_story(story_id)
+    return chat_ids[0] if chat_ids else ""
+
+
+def _send_story_completed_notify(story_id: str, data: dict | None = None) -> None:
+    """验收通过（``done``）后的完成提示 · Completion notice after acceptance.
+
+    **验收结果通知**（非审批）：用 :func:`story_card.completed_form`（验收通过 /
+    下一步：归档以结束话题）。每 Issue 只发一次（只在 ``confirm_done`` 真的把
+    Issue 推进到 ``done`` 时触发，另有 ``story_card`` 去重闸兜底）。
+    卡片发不出去 ⇒ 回落框架事件文本（消息绝不丢），不发任何审批卡。
+    """
+    try:
+        story = flow_db.get_issue_opt(story_id)
+        if story is None:
+            return
+        title = (story.title or "") or story_id
+        flow = (story.flow or "") or ""
+        form = story_card.completed_form(
+            title=title,
+            story_id=story_id,
+            flow=flow,
+            operator=reporter.operator_name,
+            locale=reporter.locales.lang,
+            agent=getattr(reporter, "agent", "") or "",
+        )
+        chat_id = _completed_notify_chat_id(story_id, data)
+        if not chat_id:
+            print(
+                f"[story-notify] completed notice skipped (no chat) story={story_id}",
+                flush=True,
+            )
+            return
+        if _deliver_story_card(
+            chat_id, form, event=story_card.EVENT_DONE, story_id=story_id
+        ):
+            return
+        _deliver_out(
+            chat_id,
+            reporter.locales.t("story.completed_notice", story_id=story_id),
+            kind=KIND_FRAMEWORK_EVENT,
+        )
+    except Exception as exc:
+        print(
+            f"[story-notify] completed notice failed (story={story_id}): {exc}",
+            flush=True,
+        )
 
 
 # ── 会话风暴熔断 · 告警出口（P0 · 设计 §L2.5 兜底）──────────────────────
@@ -3461,13 +3527,16 @@ def _extract_callback_chat_id(raw: dict) -> str:
     return str(ctx.get("open_chat_id", "") or event.get("chat_id", "") or "")
 
 
-def _run_resolve_background(callback) -> None:
+def _run_resolve_background(callback, done_notify: dict | None = None) -> None:
     """后台线程执行引擎决策 + 回执 · Run approval resolve in background thread.
 
     fire-and-forget：提交给 _CARD_EXECUTOR，异常只记录不抛出（回调线程已返回）。
+
+    ``done_notify`` 是验收通过（``done``）完成提示的信号（由验收卡回调线程从
+    :func:`apply_acceptance_decision` 的结果里取回）—— 在 resolve 成功之后才投递。
     """
     try:
-        asyncio.run(_resolve_approval_and_notify(callback))
+        asyncio.run(_resolve_approval_and_notify(callback, done_notify))
     except Exception as exc:
         print(f"[approval] background resolve failed: {callback.approval_id}: {exc}", flush=True)
 
@@ -3632,6 +3701,7 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
                 return None
 
     # 验收卡：先把决策落到生命周期状态，再 resolve 审批（卡片回执才不说空话）
+    done_notify: dict | None = None
     if getattr(req, "action", "") == "story.complete":
         try:
             applied = story_flow_apply_acceptance_decision(req, callback.action)
@@ -3648,9 +3718,15 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
                 flush=True,
             )
             return None
+        # 完成提示信号**只回传给后台执行路径**（resolve 成功之后才发）：
+        # 本回调线程只做解析/校验/调度，绝不在这里同步投递消息。
+        signal = applied.get("done_notify")
+        if applied.get("notify_done") and isinstance(signal, dict):
+            done_notify = dict(signal)
 
-    # fire-and-forget：提交后台线程执行 resolve（不等待结果）· Submit & return
-    _CARD_EXECUTOR.submit(_run_resolve_background, callback)
+    # fire-and-forget：提交后台线程执行 resolve；验收通过（done）时由后台在
+    # resolve 成功之后再发完成提示（顺序 resolve → notice）。
+    _CARD_EXECUTOR.submit(_run_resolve_background, callback, done_notify)
     # 卡片回执上的审批人：**浅链**解析（缓存 + 成员缓存主键读，不扫 messages）。
     # 后台线程随后用深链解析**同一个名字**并落快照；浅链未命中 ⇒ 显示掩码，
     # 绝不放完整 open_id（审计用库里的机器键 decided_by）。
@@ -3665,12 +3741,16 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
     }
 
 
-async def _resolve_approval_and_notify(callback) -> None:
+async def _resolve_approval_and_notify(callback, done_notify: dict | None = None) -> None:
     """引擎决策 · Resolve approval via engine (receipt suppressed).
 
     v2: 决策结果通过卡片回调响应中的 resolved card 直接展示（build_resolved_card），
     不再发送额外复述消息。story_delete handler 的返回（rejected/deleted）仍会
     作为工具结果给 agent 汇报 — 那是 agent 层回复，保留。
+
+    ``done_notify``（验收通过 ``done`` 的完成提示信号，由 :func:`_handle_approval_engine_callback`
+    回传）：**在 resolve 成功之后**才投递 —— 顺序 resolve → notice，且投递发生在
+    后台线程（不在卡片回调线程里阻塞）。投递失败只记日志，不影响验收结果。
     """
     req = approval_engine.get(callback.approval_id)
     if req is None:
@@ -3706,6 +3786,19 @@ async def _resolve_approval_and_notify(callback) -> None:
             f"(card updated, receipt suppressed)",
             flush=True,
         )
+    # 完成提示：resolve 成功（审批行已是 approved）之后才发 —— 顺序 resolve →
+    # notice。resolve 未成功 ⇒ 不发；投递失败只记日志，不影响已经落地的验收结果。
+    if done_notify and getattr(fresh, "status", "") == "approved":
+        try:
+            _send_story_completed_notify(
+                str(done_notify.get("story_id") or ""),
+                {
+                    "chat_id": str(done_notify.get("chat_id") or ""),
+                    "confirmer": str(done_notify.get("confirmer") or ""),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - 通知失败不影响验收结果
+            print(f"[story-notify] completed notice failed: {exc}", flush=True)
 
 
 def on_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse:

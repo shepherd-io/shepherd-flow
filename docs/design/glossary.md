@@ -61,7 +61,7 @@ Project（项目）
 - **Integration acceptance（联调验收）** —— Flow 里的执行门禁，检查多个 Task / 多个角色的产出能否协同工作；可以 `pass` / `rework`，不改变 Issue 状态，不是独立 Task
 - **Completion confirmation（完成确认）** —— Issue 从 `accepted`（门禁全部未生效时也可从 `resolved` / `reviewed`）到 `done`（通过）或 `reopen`（打回）的生命周期迁移；最终收口，不是联调验收，也不是 Issue 级 Review / QA 门禁
 - **Operating mode（运行模式）** —— `solo` 个人模式 / `team` 协作模式；决定完成守则由人类确认还是独立完成确认人执行
-- **Archive（归档）** —— 生命周期标记 `archived_at`，不是业务状态；`done` / `closed` 进入终态时自动写，人工提前归档也可写
+- **Archive（归档）** —— 生命周期标记 `archived_at`，不是业务状态；**归档永远是显式动作**（`story_archive` / 人工提前归档），进入 `done` 不自动写（`done ≠ archived`）
 - **Delivery（交付）** —— 一次不可变的交付快照（artifacts / env / commands + 摘要）
 - **Acceptance（验收）** —— 广义词，必须带限定：`Integration acceptance`（Flow Gate）、Issue 级 Review / QA 门禁（Issue Gate）或 `Completion confirmation`（Lifecycle）。不再用裸词表示单一动作
 - **Claim / Lease / Fence（领取 / 租约 / 栅栏）** —— 执行权与防并发

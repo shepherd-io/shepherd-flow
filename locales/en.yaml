@@ -457,6 +457,7 @@ story:
   advance_rejected: "❌ Story {story_id}: advance rejected — {reason} (framework event)"
   advance_all_done: "📋 Story {story_id}: all phases completed (framework event)"
   completed: "✅ Story {story_id} execution completed (resolved ≠ done) · awaiting acceptance (framework event)"
+  completed_notice: "✅ Story {story_id}: accepted (done) · Next: archive to close the topic (framework event)"
   # ── Persistent tools the model invokes ⇒ framework events (docs/design/ack-and-status.md §2.8 source ②) ──
   # Criterion: did this call change the system's persistent state? Yes ⇒ event
   # (post+md, high salience); no (failure/rejection/unchanged) ⇒ fall back to the
