@@ -67,6 +67,8 @@ CANONICAL_TOOL_NAMES = frozenset(
         "append_task",
         "cancel_task",
         "refuse_task",
+        # 0.4.5 · #362：Task 自完成（assignee 自测完成）
+        "complete_task",
     }
 )
 DEPRECATED_ALIASES = {"get_story": "get_issue", "list_stories": "list_issues"}
@@ -89,6 +91,8 @@ WRITE_TOOL_ARGS = {
     "append_task": {"issue_id": "S-1", "title": "补一条任务"},
     "cancel_task": {"task_id": "T-1", "reason": "需求取消"},
     "refuse_task": {"task_id": "T-1", "reason": "与架构冲突"},
+    # 0.4.5 · #362：Task 自完成
+    "complete_task": {"task_id": "T-1"},
 }
 
 
@@ -104,10 +108,10 @@ def test_tool_name_contract_locks_canonical_and_aliases():
     specs = tools.tool_specs()
     names = [t["name"] for t in specs]
     assert len(names) == len(set(names))
-    assert len(CANONICAL_TOOL_NAMES) == 24
+    assert len(CANONICAL_TOOL_NAMES) == 25
     assert set(DEPRECATED_ALIASES) == {"get_story", "list_stories"}
     assert set(names) == set(CANONICAL_TOOL_NAMES) | set(DEPRECATED_ALIASES)
-    assert len(names) == 26
+    assert len(names) == 27
 
     by_name = {t["name"]: t for t in specs}
     for alias, canonical in DEPRECATED_ALIASES.items():
@@ -267,6 +271,28 @@ def test_expected_revision_validation_rejects_non_integer():
     with pytest.raises(kernel.ToolError) as exc:
         tools.call_tool(FakeClient(), "claim_task", {"task_id": "T-1", "expected_revision": "abc"})
     assert exc.value.kind == "invalid"
+
+
+def test_complete_task_posts_to_api_and_forwards_headers_and_summary():
+    """0.4.5 · #362：MCP complete_task → POST /v1/tasks/{id}/complete，透传参数。"""
+    client = FakeClient()
+    tools.call_tool(client, "complete_task", {
+        "task_id": "T-1", "summary": "自测通过",
+        "expected_revision": "5", "idempotency_key": "ck-complete-1",
+    })
+    method, path, body, kw = client.calls[0]
+    assert (method, path) == ("POST", "/v1/tasks/T-1/complete")
+    assert body == {"summary": "自测通过"}
+    assert kw["if_match"] == "rev=5" and kw["idempotency_key"] == "ck-complete-1"
+
+    generated = FakeClient()
+    tools.call_tool(generated, "complete_task", {"task_id": "T-1"})
+    assert generated.calls[0][2] == {}
+    assert generated.calls[0][3].get("if_match") is None
+    assert generated.calls[0][3]["idempotency_key"].startswith("mcp-")
+    # 工具描述里必须说清「自测完成，不替代独立验收；Issue 级 Review/QA 仍生效」
+    desc = {t["name"]: t for t in tools.tool_specs()}["complete_task"]["description"]
+    assert "不替代独立验收" in desc and "Review" in desc and "QA" in desc
 
 
 class _HeaderCapture(BaseHTTPRequestHandler):

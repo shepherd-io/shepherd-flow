@@ -323,6 +323,9 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/issues/{issueId}/tasks", "append_task", body_required=True),
     RouteSpec("POST", "/v1/tasks/{taskId}/cancel", "cancel_task", body_required=True),
     RouteSpec("POST", "/v1/tasks/{taskId}/refuse", "refuse_task", body_required=True),
+    # 0.4.5 · #362：Task 自完成 —— assignee（或 maintainer）直接把 Task 标 resolved
+    # （复用 progress 路径的 record_task_resolved；body 可选，Idempotency-Key 必填）
+    RouteSpec("POST", "/v1/tasks/{taskId}/complete", "complete_task"),
     # 项目运行模式（solo 个人 / team 协作）：maintainer+ 可改（#110），body 只有 operating_mode
     RouteSpec("PATCH", "/v1/projects/{projectId}", "update_project", body_required=True),
     # 052（0.4.0 · #246/#283）：项目级 Task 编号 / 必填设置（task_key_mode / task_required / ...）
@@ -3239,6 +3242,47 @@ class ApiApp:
         )
         return self._command_result(request, credential, result, _TASK_STOP_FIELDS)
 
+    def _complete_task(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/tasks/{taskId}/complete`` —— Task 自完成（200 / 400 / 403 / 404 / 409）。
+
+        0.4.5 · #362：assignee 自测通过后直接标记 Task 完成（或被维护者授权）。
+
+        - body 可选、只认 ``summary``（未知字段 400；``summary`` ≤ 200 字符）；
+        - ``Idempotency-Key`` 必填；``If-Match`` 可选，给了就校验 revision
+          （形状不合 ⇒ 400 ``if_match_invalid``）；
+        - 权限 / 状态机 / 事件与 ``record_task_resolved`` 的复用全在命令层
+          （:func:`shepherd.flow.commands.complete_task`）：403 ``forbidden_role`` /
+          404 ``task_not_found`` / 409 ``task_terminal`` / 409 ``version_conflict``；
+        - 已 resolved 再调 ⇒ 200 ``changed=false``（不重复事件、不 bump revision）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"summary"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        if not request.idempotency_key:
+            raise errors.invalid_argument("idempotency_key_required", header="Idempotency-Key")
+        if request.if_match and request.expected_revision is None:
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+        summary = _optional_text(body, "summary")
+        if len(summary) > flow_commands.TASK_COMPLETE_SUMMARY_MAX:
+            raise errors.invalid_argument(
+                "summary_too_long",
+                field="summary",
+                max_length=flow_commands.TASK_COMPLETE_SUMMARY_MAX,
+            )
+        result = flow_commands.complete_task(
+            credential,
+            task_id=request.path_params.get("taskId", ""),
+            summary=summary,
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _COMPLETE_TASK_FIELDS)
+
     # ── 写操作 · 归属（#28 P2a：申请 / 确认 / 拒绝）───────────────────────────
     #
     # 数据层复用 ``identity_ownership.OwnershipStore``（唯一写入口），本层只做
@@ -5619,6 +5663,20 @@ _APPENDED_TASK_FIELDS: tuple[str, ...] = (
     "revision",
 )
 
+#: ``POST /v1/tasks/{taskId}/complete`` 的 200 schema（0.4.5 · #362）。
+#: 与 progress 收口同语义的事实 + ``changed``（已 resolved 再调 ⇒ ``false``，
+#: 不 bump revision、不重复事件）。
+_COMPLETE_TASK_FIELDS: tuple[str, ...] = (
+    "task_id",
+    "issue_id",
+    "status",
+    "previous_status",
+    "changed",
+    "revision",
+    "auto_resolved",
+    "auto_resolve_skipped",
+)
+
 #: ``POST /v1/tasks/{taskId}/cancel`` / ``/refuse`` 的 200 schema（053 · 0.4.0 #284）。
 _TASK_STOP_FIELDS: tuple[str, ...] = (
     "task_id",
@@ -6439,6 +6497,8 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "append_task": ApiApp._append_task,
     "cancel_task": ApiApp._cancel_task,
     "refuse_task": ApiApp._refuse_task,
+    # 0.4.5 · #362 · Task 自完成（assignee 自测完成）
+    "complete_task": ApiApp._complete_task,
     "update_project": ApiApp._update_project,
     "update_task_settings": ApiApp._update_task_settings,
     "update_issue_gate_policy": ApiApp._update_issue_gate_policy,

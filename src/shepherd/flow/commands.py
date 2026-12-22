@@ -203,6 +203,8 @@ _IDEM_PATH = {
     "append_task": "flow.commands.append_task",
     "cancel_task": "flow.commands.cancel_task",
     "refuse_task": "flow.commands.refuse_task",
+    # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）
+    "complete_task": "flow.commands.complete_task",
     "submit_delivery": "flow.commands.submit_delivery",
     "create_acceptance": "flow.commands.create_acceptance",
     "record_verdict": "flow.commands.record_verdict",
@@ -310,6 +312,8 @@ _REQUIRED_TABLES = {
     "append_task": ("project_members", "issues", "flow_phases", "domain_events"),
     "cancel_task": ("project_members", "task_claims", "domain_events"),
     "refuse_task": ("project_members", "task_claims", "domain_events"),
+    # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）：写 flow_tasks + 事件
+    "complete_task": ("project_members", "flow_tasks", "domain_events"),
     "submit_delivery": ("project_members", "task_claims", "delivery_manifests", "domain_events"),
     "create_acceptance": (
         "project_members",
@@ -6319,6 +6323,8 @@ def record_task_resolved(
     summary: str = "",
     actor_uid: str = "",
     actor_kind: str = "",
+    source: str = "progress",
+    authz_action: str = "",
     request_id: str = "",
     idempotency_key: str = "",
     now_ms: int | None = None,
@@ -6349,10 +6355,15 @@ def record_task_resolved(
 
     幂等：调用方（``write_progress_log``）只在「Task 此前不是完成态」时才调用；
     本函数不重复判定「之前是否已 resolved」（``previous_status`` 是给事件留痕的）。
+
+    0.4.5 · #362：``source`` 由调用方给（缺省 ``"progress"``，HTTP / MCP 的
+    :func:`complete_task` 传 ``"api"``）—— 同一个收口入口，事件里留下是哪条入口
+    写的完成，旧调用逐字兼容。
     """
     task_s = str(task_id or "").strip()
     issue_s = str(issue_id or "").strip()
     actor = str(actor_uid or "").strip()
+    source_s = str(source or "").strip() or "progress"
     kind = str(actor_kind or "").strip() or ("agent" if actor else "system")
     subject = subjects.Subject(uid=actor or "system", kind=kind, handle=kind)
     now = _now(now_ms)
@@ -6389,6 +6400,19 @@ def record_task_resolved(
             (task_s,),
         )
         project = subjects.project_of_story(work, issue_s)
+        payload: dict[str, Any] = {
+            "task_id": task_s,
+            "issue_id": issue_s,
+            "report_id": str(report_id or ""),
+            "previous_status": prev,
+            "from": prev,
+            "to": "resolved",
+            "summary": str(summary or ""),
+            "actor": actor or "system",
+            "source": source_s,
+        }
+        if str(authz_action or "").strip():
+            payload["authz_action"] = str(authz_action).strip()
         _emit(
             work,
             ACTION_TASK_RESOLVED,
@@ -6398,16 +6422,7 @@ def record_task_resolved(
             project_id=project,
             before_rev=before_rev,
             after_rev=before_rev + 1,
-            payload={
-                "task_id": task_s,
-                "issue_id": issue_s,
-                "report_id": str(report_id or ""),
-                "previous_status": prev,
-                "from": prev,
-                "to": "resolved",
-                "summary": str(summary or ""),
-                "source": "progress",
-            },
+            payload=payload,
             request_id=request_id,
             idempotency_key=idempotency_key,
             now_ms=now,
@@ -6426,6 +6441,219 @@ def record_task_resolved(
         outcome["revision"] = before_rev + 1 if has_revision else before_rev
         outcome["previous_status"] = prev
         return outcome
+
+
+#: ``POST /v1/tasks/{taskId}/complete`` 的 ``summary`` 长度上限（0.4.5 · #362）。
+TASK_COMPLETE_SUMMARY_MAX = 200
+
+
+def _verify_task_complete(
+    credential: subjects.Credential | None,
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int,
+    project_id: str,
+    task: sqlite3.Row,
+) -> tuple[subjects.Subject, str]:
+    """``complete_task`` 的权限判定：maintainer 任意 Task；developer 只能完成**自己的** Task。
+
+    两条通道都先走 :func:`_verify`（凭据 / 账号 / 归属 / 授权 / 项目角色 / owner 天花板），
+    不靠字符串比较当权限：
+
+    1. ``task:update_status``（maintainer 档）通过 ⇒ 可以完成任意 Task；
+    2. 角色不足（:data:`_OWN_FALLBACK_CODES`）时回落到 ``task:claim``（developer 档、
+       授权域 ``task:work``），并要求 ``flow_tasks.assignee == 凭据主体 uid`` ——
+       **只认该 Task 的当前 assignee**：
+
+       * Issue 的 assignee 不算（那是另一层的负责人）；
+       * 同一个 owner 下的 sibling agent 不算（owner 归属不授予「代完成」）；
+       * 无主 Task（``assignee`` 为空）任何 developer 都不能顺手完成 ⇒ 403。
+
+    Returns:
+        ``(subject, authz_action)`` —— 放行时 ``authz_action`` 标明是哪条动作授权的；
+        拒绝时 ``subject.verified`` 为 False（``task.assignee`` 不是本人时回
+        ``forbidden_role``，与设计 §三「两者都不满足 → 403 forbidden_role」一致）。
+    """
+    role_subject = _verify(
+        credential,
+        conn,
+        now_ms=now_ms,
+        project_id=project_id,
+        action="task:update_status",
+    )
+    if role_subject.verified:
+        return role_subject, "task:update_status"
+    if role_subject.code not in _OWN_FALLBACK_CODES:
+        return role_subject, ""
+    own = _verify(
+        credential, conn, now_ms=now_ms, project_id=project_id, action="task:claim"
+    )
+    if not own.verified:
+        return role_subject, ""
+    # 只有**有效角色恰好是 developer** 才走 assignee 通道（maintainer 及以上的
+    # 失败原样返回，不因「这条任务派给了我」被改判）—— 与 _verify_role_or_own 同口径。
+    if authz.ROLE_ORDER.get(str(own.project_role or ""), 0) != authz.ROLE_ORDER["developer"]:
+        return role_subject, ""
+    assignee = str(task["assignee"] or "").strip()
+    if not assignee or assignee != own.uid:
+        denied = replace(
+            own,
+            checks=own.checks
+            + (
+                subjects.Check(
+                    subjects.LEVEL_PROJECT_AUTHORIZED,
+                    False,
+                    subjects.CODE_FORBIDDEN_ROLE,
+                    f"action=task:claim condition denied: task assignee={assignee or '(空)'}",
+                    {"action": "task:claim", "condition": "task_assignee"},
+                ),
+            ),
+        )
+        return denied, ""
+    return own, "task:claim"
+
+
+def complete_task(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    summary: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """Task 自完成（``POST /v1/tasks/{taskId}/complete``，0.4.5 · #362）。
+
+    0.4.4 之前 HTTP 能写 Task ``resolved`` 的只有「交付 → 独立验收 → verdict
+    pass」一条路（``create_acceptance`` 无条件走 owner 级独立性检查，单 owner 多
+    agent 的部署全部被拒）；本地 progress 路径（``record_task_resolved``）存在但
+    没有 HTTP / MCP 入口。本命令把那条已有路径开放出来：
+
+    1. 任务不存在（按内部 id 或 ``task_key`` 同一口径解析）⇒ 404 ``task_not_found``；
+    2. 权限：maintainer（``task:update_status``）**或** 该 Task 当前 assignee
+       （developer 走 ``task:claim`` 授权 + assignee 校验；同 owner 的 sibling
+       agent 不算）；两者都不满足 ⇒ 403 ``forbidden_role``；
+    3. 已是 ``resolved`` ⇒ 200 ``changed=false``（不写事件、不 bump revision）；
+    4. ``cancelled`` / ``refused`` ⇒ 409 ``task_terminal``；
+    5. ``If-Match`` 给了且 revision 不符 ⇒ 409 ``version_conflict``；
+    6. 调 :func:`record_task_resolved`（``source="api"``），**同一事务**里写
+       ``resolved`` + ``completed_at`` + ``revision + 1``、发 ``task.resolved``
+       事件、调与验收路径同一个 :func:`_maybe_auto_resolve_issue`。
+
+    不要求交付 / 验收，也不改交付验收路径；Issue 级 Review / QA 与
+    ``resolved -> done`` 确认照旧生效。
+    """
+    task_ref = str(task_id or "").strip()
+    summary_s = str(summary or "").strip()
+    if not task_ref:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 必填", reason="task_id_required")
+    if len(summary_s) > TASK_COMPLETE_SUMMARY_MAX:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"summary 超过 {TASK_COMPLETE_SUMMARY_MAX} 字符（收到 {len(summary_s)}）",
+            reason="summary_too_long",
+            max_length=TASK_COMPLETE_SUMMARY_MAX,
+        )
+    now = _now(now_ms)
+    body = {"task_id": task_ref, "summary": summary_s}
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "complete_task")
+            if broken is not None:
+                return broken
+            task = _read_task(work, task_ref)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_ref}")
+            task_s = str(task["id"] or task_ref)
+            issue_s = str(task["issue_id"] or "")
+            project = subjects.project_of_story(work, issue_s)
+            subject, authz_action = _verify_task_complete(
+                credential, work, now_ms=now, project_id=project, task=task
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            key, early = _idem_begin(work, credential, "complete_task", body, idempotency_key)
+            if early is not None:
+                return early
+
+            previous = str(task["status"] or "").strip().lower()
+            current = _revision_of(task)
+            if previous == "resolved":
+                # 幂等重试安全：不重复发事件、不 bump revision（revision 保持原值）
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "task_id": task_s,
+                        "issue_id": issue_s,
+                        "status": "resolved",
+                        "previous_status": "resolved",
+                        "changed": False,
+                        "revision": current,
+                        "auto_resolved": False,
+                        "auto_resolve_skipped": "",
+                    },
+                    revision=current,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+            if previous in flow_db.TASK_TERMINAL_STATUSES:
+                return _fail(
+                    CODE_TASK_TERMINAL,
+                    f"Task 状态是 {previous}（终态），不能完成",
+                    task_id=task_s,
+                    status=previous,
+                )
+            if expected_revision is not None and int(expected_revision) != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {int(expected_revision)} != {current}",
+                    current_revision=current,
+                )
+
+            completion = record_task_resolved(
+                work,
+                issue_id=issue_s,
+                task_id=task_s,
+                previous_status=previous,
+                previous_revision=current,
+                summary=summary_s,
+                actor_uid=subject.uid,
+                actor_kind=subject.kind or ("agent" if subject.uid else "system"),
+                source="api",
+                authz_action=authz_action,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            new_revision = completion.get("revision")
+            if not isinstance(new_revision, int):
+                new_revision = current + 1
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "task_id": task_s,
+                    "issue_id": issue_s,
+                    "status": "resolved",
+                    "previous_status": previous,
+                    "changed": True,
+                    "revision": new_revision,
+                    "auto_resolved": bool(completion.get("auto_resolved")),
+                    "auto_resolve_skipped": str(completion.get("auto_resolve_skipped") or ""),
+                },
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
 def claim(
