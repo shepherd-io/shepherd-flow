@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
 
 import _flow_foundation_db as fx
 import pytest
@@ -719,3 +720,255 @@ def test_old_db_self_heals_and_falls_back(tmp_path, monkeypatch):
     assert conn.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE name = 'project_task_seq'"
     ).fetchone()[0] == 1
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 7 · 057 · #359：task_key_batch_segment（去掉批次段）与补零规则
+# ══════════════════════════════════════════════════════════════════════
+
+MIGRATIONS_DIR = (
+    Path(__file__).resolve().parent.parent / "src" / "shepherd" / "migrations"
+)
+
+
+def test_format_without_batch_segment_and_padding_rules():
+    # 默认（batch_segment=True）完全沿旧格式
+    assert tk.format_task_key(1) == "T-00-001"
+    assert tk.format_task_key(999) == "T-00-999"
+    assert tk.format_task_key(1000) == "T-01-001"
+    # 关闭批次段：padding=3 只补到最小宽度，超过宽度不截断、不进位
+    assert tk.format_task_key(1, prefix="OR", padding=3, batch_segment=False) == "OR-001"
+    assert tk.format_task_key(483, prefix="OR", padding=3, batch_segment=False) == "OR-483"
+    assert tk.format_task_key(1000, prefix="OR", padding=3, batch_segment=False) == "OR-1000"
+    # 关闭批次段：padding=0 = 不补零
+    assert tk.format_task_key(1, prefix="OR", padding=0, batch_segment=False) == "OR-1"
+    assert tk.format_task_key(483, prefix="OR", padding=0, batch_segment=False) == "OR-483"
+    assert tk.format_task_key(1000, prefix="OR", padding=0, batch_segment=False) == "OR-1000"
+    # 直接调用也校验非法组合
+    with pytest.raises(tk.TaskKeyError):
+        tk.format_task_key(1, padding=0)  # batch_segment 默认 True
+    with pytest.raises(tk.TaskKeyError):
+        tk.format_task_key(1, padding=0, batch_segment=True)
+    with pytest.raises(tk.TaskKeyError):
+        tk.format_task_key(1, padding=-1, batch_segment=False)
+    with pytest.raises(tk.TaskKeyError):
+        tk.format_task_key(1, padding=7, batch_segment=False)
+
+
+def test_batch_segment_normalizer_and_padding_range():
+    assert tk.normalize_task_key_batch_segment(True) is True
+    assert tk.normalize_task_key_batch_segment(0) is False
+    assert tk.normalize_task_key_batch_segment("false") is False
+    with pytest.raises(tk.TaskKeyError):
+        tk.normalize_task_key_batch_segment("maybe")
+    assert tk.normalize_task_key_padding(0, batch_segment=False) == 0
+    assert tk.normalize_task_key_padding(6, batch_segment=False) == 6
+    with pytest.raises(tk.TaskKeyError):
+        tk.normalize_task_key_padding(0)  # 批次段开启时 0 非法
+    with pytest.raises(tk.TaskKeyError):
+        tk.normalize_task_key_padding(-1, batch_segment=False)
+    with pytest.raises(tk.TaskKeyError):
+        tk.normalize_task_key_padding(7, batch_segment=False)
+    # 组合校验：开启 + padding=0 给出可执行提示
+    with pytest.raises(tk.TaskKeyError) as exc:
+        tk.validate_task_key_format_combo(True, 0)
+    assert "1..6" in str(exc.value)
+    tk.validate_task_key_format_combo(False, 0)
+    tk.validate_task_key_format_combo(True, 3)
+
+
+def test_batch_segment_off_allocates_flat_keys_without_rollover(world):
+    changed = commands.update_task_settings(
+        _cred(OWNER),
+        project_id=PRJ,
+        task_key_prefix="OR",
+        task_key_padding=3,
+        task_key_batch_segment=False,
+        path=world["path"],
+    )
+    assert changed.ok, changed.to_dict()
+    assert changed.data["task_key_batch_segment"] is False
+    conn = world["conn"]
+
+    def _next(seed: int) -> str:
+        tk.seed_next_value(conn, PRJ, seed)
+        conn.commit()
+        res = commands.create_issue(
+            _cred(DEV), project_id=PRJ, title=f"N{seed}", phases=_phases(1),
+            path=world["path"],
+        )
+        assert res.ok, res.to_dict()
+        return res.data["tasks"][0]["task_key"]
+
+    assert _next(1) == "OR-001"
+    assert _next(483) == "OR-483"
+    assert _next(1000) == "OR-1000"
+
+    zero = commands.update_task_settings(
+        _cred(OWNER), project_id=PRJ, task_key_padding=0, path=world["path"]
+    )
+    assert zero.ok, zero.to_dict()
+    assert zero.data["task_key_padding"] == 0
+    assert _next(2) == "OR-2"
+    assert _next(484) == "OR-484"
+    assert _next(1001) == "OR-1001"
+
+    # 切回开启而当前 padding=0 ⇒ 拒绝，并给出「先改回 1..6」提示
+    back = commands.update_task_settings(
+        _cred(OWNER), project_id=PRJ, task_key_batch_segment=True,
+        path=world["path"],
+    )
+    assert not back.ok and back.http_status == 400
+    assert back.data["reason"] == "invalid_task_settings"
+    assert "1..6" in back.data["message"]
+    # 同一请求同时改回 padding=3 再开启 ⇒ 允许
+    fixed = commands.update_task_settings(
+        _cred(OWNER), project_id=PRJ, task_key_batch_segment=True,
+        task_key_padding=3, path=world["path"],
+    )
+    assert fixed.ok, fixed.to_dict()
+    assert fixed.data["task_key_batch_segment"] is True
+    assert fixed.data["task_key_padding"] == 3
+
+
+def test_project_task_settings_returns_batch_segment(world):
+    settings = tk.project_task_settings(world["conn"], PRJ)
+    assert settings["batch_segment"] is True
+    assert settings["padding"] == 3
+    # 缺失项目 ⇒ 默认值兜底（batch_segment=true）
+    missing = tk.project_task_settings(world["conn"], "prj-missing")
+    assert missing["batch_segment"] is True
+
+
+def test_http_batch_segment_validation_and_roundtrip(http_world):
+    w = http_world
+    maint = _tok(w, "uid-maint")
+
+    # 默认开启：padding=0 被拒
+    rejected = _call(
+        w, "PATCH", f"/v1/projects/{PRJ}/task-settings", token=maint,
+        body={"task_key_padding": 0}, headers={"Idempotency-Key": "idem-bs-1"},
+    )
+    assert rejected.status == 400, rejected.payload
+    assert rejected.payload["details"]["reason"] == "invalid_task_settings"
+
+    # 关闭批次段 + padding=0（同一请求）⇒ 通过；响应保留 0（不被 or 3 吃掉）
+    off = _call(
+        w, "PATCH", f"/v1/projects/{PRJ}/task-settings", token=maint,
+        body={"task_key_batch_segment": False, "task_key_padding": 0},
+        headers={"Idempotency-Key": "idem-bs-2"},
+    )
+    assert off.status == 200, off.payload
+    assert off.payload["task_key_batch_segment"] is False
+    assert off.payload["task_key_padding"] == 0
+    assert off.payload["changed"] is True
+
+    listing = _call(w, "GET", "/v1/projects", token=maint)
+    assert listing.status == 200, listing.payload
+    items = {item["id"]: item for item in listing.payload["items"]}
+    assert items[PRJ]["task_key_batch_segment"] is False
+    assert items[PRJ]["task_key_padding"] == 0
+
+    # 切回开启而当前 padding=0 ⇒ 400 且 details.hint 提示先改回 1..6
+    back = _call(
+        w, "PATCH", f"/v1/projects/{PRJ}/task-settings", token=maint,
+        body={"task_key_batch_segment": True}, headers={"Idempotency-Key": "idem-bs-3"},
+    )
+    assert back.status == 400, back.payload
+    assert back.payload["details"]["reason"] == "invalid_task_settings"
+    assert "1..6" in back.payload["details"].get("hint", "")
+
+    # 同一请求同时把 padding 改回 3 再开启 ⇒ 200
+    fixed = _call(
+        w, "PATCH", f"/v1/projects/{PRJ}/task-settings", token=maint,
+        body={"task_key_batch_segment": True, "task_key_padding": 3},
+        headers={"Idempotency-Key": "idem-bs-4"},
+    )
+    assert fixed.status == 200, fixed.payload
+    assert fixed.payload["task_key_batch_segment"] is True
+    assert fixed.payload["task_key_padding"] == 3
+
+    # 事件 payload 记录 from / to（新增字段也进 changed_fields）
+    rows = w._conn.execute(
+        "SELECT payload_json FROM domain_events"
+        " WHERE action = 'project.task_settings_changed' ORDER BY id"
+    ).fetchall()
+    third = json.loads(rows[1]["payload_json"])
+    assert third["from"]["task_key_batch_segment"] == 0
+    assert third["to"]["task_key_batch_segment"] == 1
+
+
+def test_old_db_without_batch_segment_column_falls_back_true(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
+    path = tmp_path / "pre-057.db"
+    conn = fx.make_db(path)
+    fx.add_project(conn, PRJ, task_required=True)
+    conn.execute("ALTER TABLE projects DROP COLUMN task_key_batch_segment")
+    conn.commit()
+    assert "task_key_batch_segment" not in _columns(conn, "projects")
+    row = conn.execute("SELECT * FROM projects WHERE id = ?", (PRJ,)).fetchone()
+    assert tk.task_key_batch_segment_of(row) is True
+    assert tk.project_task_settings(conn, PRJ)["batch_segment"] is True
+    # 缺列时发号也回落旧格式（不抛）
+    assert tk.allocate_task_key(conn, PRJ) == "T-00-001"
+    conn.rollback()
+    conn.close()
+    # ensure_schema 自愈补列且幂等
+    flow_db.ensure_schema(str(path))
+    check = sqlite3.connect(path)
+    check.row_factory = sqlite3.Row
+    assert "task_key_batch_segment" in _columns(check, "projects")
+    snap1 = check.execute(
+        "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+    ).fetchall()
+    flow_db.ensure_schema(str(path))
+    snap2 = check.execute(
+        "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+    ).fetchall()
+    assert [tuple(r) for r in snap1] == [tuple(r) for r in snap2]
+    row = check.execute("SELECT * FROM projects WHERE id = ?", (PRJ,)).fetchone()
+    assert int(row["task_key_batch_segment"]) == 1
+    check.close()
+
+
+def test_migration_057_adds_column_and_is_idempotent(tmp_path, monkeypatch):
+    from shepherd.migration_runner import MigrationRunner
+
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
+    path = tmp_path / "pre-057-flow.db"
+    conn = fx.make_db(path)
+    # 模拟 056 时代的库：拆掉 057 的列
+    conn.execute("ALTER TABLE projects DROP COLUMN task_key_batch_segment")
+    conn.commit()
+    conn.close()
+
+    runner = MigrationRunner(db_path=str(path), migrations_dir=str(MIGRATIONS_DIR))
+    runner.ensure_schema_version_table()
+    mig57 = next(m for m in runner.get_pending_migrations() if m.version == 57)
+    runner.apply(mig57)
+    assert 57 in runner.get_applied_versions()
+    assert [m.version for m in runner.get_pending_migrations() if m.version == 57] == []
+    conn = sqlite3.connect(path)
+    info = {r[1]: r for r in conn.execute("PRAGMA table_info(projects)")}
+    assert "task_key_batch_segment" in info
+    assert info["task_key_batch_segment"][3] == 1  # NOT NULL
+    assert str(info["task_key_batch_segment"][4]) == "1"  # DEFAULT 1
+    conn.close()
+    # 幂等：账本里删掉 57 再 apply 同一文件 ⇒ 无事可做（跳过，不抛 duplicate column）
+    conn = sqlite3.connect(path)
+    conn.execute("DELETE FROM schema_version WHERE version = 57")
+    conn.commit()
+    conn.close()
+    runner.apply(mig57)
+    assert 57 in runner.get_applied_versions()
+    # 新项目默认 ON = 旧格式（未显式写该列）
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "INSERT INTO projects (id, name, project_key) VALUES ('p-new', 'P', 'PN')"
+    )
+    conn.commit()
+    new_row = conn.execute("SELECT * FROM projects WHERE id = 'p-new'").fetchone()
+    assert int(new_row["task_key_batch_segment"]) == 1
+    assert tk.project_task_settings(conn, "p-new")["batch_segment"] is True
+    conn.close()

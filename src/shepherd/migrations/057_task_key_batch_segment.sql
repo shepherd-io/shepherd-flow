@@ -1,0 +1,36 @@
+-- 057: Task 编号去掉批次段（0.4.4 · #359）
+-- Optional batch segment for task_key · projects.task_key_batch_segment
+--
+-- 对应设计：docs/design/work-item-status-and-roles.md §8.8（Task 标识 task_key）
+--           docs/contracts/api-v1.yaml（Project / ProjectTaskSettingsInput /
+--           ProjectTaskSettingsResult 的 task_key_batch_segment）
+-- 对应代码：src/shepherd/flow/task_keys.py（format_task_key / 项目设置读侧 / 组合校验）
+--           src/shepherd/flow/commands.py（update_task_settings 白名单 + 组合校验）
+--           src/shepherd/api/app.py / reads.py（PATCH 与项目读面）
+--           src/shepherd/flow/db.py（_RUNTIME_COLUMN_DDL 自愈同构）
+--
+-- requires-table: projects
+--
+-- 为什么需要：
+--   * 既有 task_key 硬编码三段 ``<prefix>-<batch:02>-<seq:0N>``（默认 T-00-001），
+--     无法表达没有批次段的项目原生编号（例如 OR-001 … OR-482 → OR-483）。
+--   * 项目设置 ``task_key_batch_segment`` 关闭后格式变成
+--     ``{prefix}-{seq:0{padding}d}``：不计算批次段、不再 999 进位（1000 就是 1000）。
+--     前缀仍受 ``^[A-Z0-9]{1,8}$`` 约束 —— 不新增自由文本 key、不做 re-key。
+--
+-- 口径：
+--   * INTEGER NOT NULL DEFAULT 1（1 = ON = 旧格式，升级后默认行为逐字不变）。
+--   * 🔴 不带 CHECK（与 operating_mode / task_required 同纪律：ALTER TABLE 只补列、
+--     不重跑表级约束）。合法值由 flow/task_keys.py 写侧校验、读侧
+--     task_key_batch_segment_of 兜底（缺列 / 脏值 ⇒ True）。
+--   * 存量 key 不改、不回填：新旧形态共存（同一项目也可能混用）。
+--   * 组合约束（应用层）：批次段开启时 task_key_padding 必须 1–6（0 非法，切回开启
+--     若当前为 0 需先改回 1–6）；关闭时 padding 允许 0–6（0 = 不补零）。
+--
+-- 旧库兼容：ADD COLUMN 重复执行会 duplicate column ⇒ 由 flow/db.py 的「先查列再
+--   ALTER」闸门（``_RUNTIME_COLUMN_DDL``）与 MigrationRunner 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 ``flow/db.py::ensure_schema()`` 自愈
+--      （列走 ``_RUNTIME_COLUMN_DDL``）。本文件是同一件事的可审阅契约与 repair 基线
+--      —— **改一处要改两处**（两处 DDL 逐列一致）。
+
+ALTER TABLE projects ADD COLUMN task_key_batch_segment INTEGER NOT NULL DEFAULT 1;

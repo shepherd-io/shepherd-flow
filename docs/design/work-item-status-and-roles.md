@@ -568,9 +568,15 @@ Issue 级门禁判定能力（0.4.0 · 已落地）：
   （NULL = 未发号：`task_key_mode=off` 或存量行，互不冲突）。
 - 序列账本 `project_task_seq(project_id PRIMARY KEY, next_value INTEGER)`（`next_value`
   = 下一条将发出的号）；与 Task INSERT 同事务 ⇒ 失败整笔回滚不占号；每项目独立。
-- 格式 `<prefix>-<batch:02>-<seq:0N>`：默认 `T-00-001`；每批 999 个，999 进位
-  `T-00-999` → `T-01-001`；prefix / padding 是**项目设置**（见下），**没有**自由文本
-  `external_task_key` 列。
+- 默认格式（`task_key_batch_segment=true`）`<prefix>-<batch:02>-<seq:0N>`：默认
+  `T-00-001`；每批 999 个，999 进位 `T-00-999` → `T-01-001`；prefix / padding 是
+  **项目设置**（见下），**没有**自由文本 `external_task_key` 列。
+- 0.4.4 · #359（迁移 `057_task_key_batch_segment.sql`）：项目设置
+  `task_key_batch_segment`（默认 **ON**）关闭批次段时格式为
+  `{prefix}-{seq:0{padding}d}` —— **不计算批次段、不 999 进位**，序号越过 999 继续递增
+  （`1000` 就是 `1000`，不折回批次）。例：`prefix=OR` / `padding=3` 时 `1` → `OR-001`、
+  `483` → `OR-483`、`1000` → `OR-1000`；`padding=0`（不补零）时 `1` → `OR-1`、
+  `483` → `OR-483`、`1000` → `OR-1000`。补零是**最小宽度**，超过宽度不截断。
 - 不可变由触发器 `trg_task_key_immutable` 兜底（NULL → 值允许；值 → 别的/清空拒绝）。
 - `_read_task()` 按 `id = ? OR task_key = ?` 解析（唯一 choke point：claim / delivery /
   reassign / decline / dispatch 都经由它）；精确 id 优先；**跨项目撞号**（两个项目都没改
@@ -580,21 +586,32 @@ Issue 级门禁判定能力（0.4.0 · 已落地）：
 - 存量行保持 NULL，不回填；解析回落内部 `id`。
 
 **项目级设置**（`PATCH /v1/projects/{projectId}/task-settings`，`project:update` =
-maintainer；body 白名单四字段，未知字段 400 `unknown_body_field`，无字段 400
+maintainer；body 白名单六字段，未知字段 400 `unknown_body_field`，无字段 400
 `no_task_settings`，同值 200 `changed=false` 不写事件；真变则写
 `project.task_settings_changed`，payload 带 `from` / `to`）：
 
 - `task_key_mode`（默认 `auto`）：`auto` 每次建 Task 发号；`off` **只不发号、不建 sequence
   行**，仍可建 Task（`task_key` 为空串）。
-- `task_key_prefix`（默认 `T`，1–8 位大写字母/数字）/ `task_key_padding`（默认 3，1–6）。
+- `task_key_prefix`（默认 `T`，1–8 位大写字母/数字）。
+- `task_key_padding`（默认 3）：批次段**开启**时 1–6（保持旧规则）；批次段**关闭**时
+  0–6（0 = 不补零；3 只补到最小宽度，超过宽度不截断：`1`→`OR-001`、`483`→`OR-483`、
+  `1000`→`OR-1000`）。服务端做**组合校验**：开启时 `padding=0` 拒绝；切回开启若当前
+  `padding=0` 会提示先把 `task_key_padding` 改回 1–6（同一请求一并设置也可以）；
+  `format_task_key()` 直接调用同样校验非法组合（`TaskKeyError`）。
+- `task_key_batch_segment`（默认 **ON**，0.4.4 · #359）：`true` 沿旧格式；`false` 去掉
+  批次段（见上）。**只影响之后的发号**：历史 `task_key` 不可改、不回填，新旧形态
+  共存（同一项目也可能混用 `T-00-091` + `OR-483`）；解析仍走 `_read_task` 的
+  `id = ? OR task_key = ?`，不做 re-key。
 - `task_required`（默认 **ON**）：新 Issue 必须至少一个 Task（`create_issue` 无 `phases`
   ⇒ 400 `reason=task_required`）；存量零 Task Issue 照常可读（不追溯失败）；项目可置 OFF
   放行。
 
-**迁移 / 自愈**：迁移 `052_task_key.sql`；`flow/db.py::_RUNTIME_COLUMN_DDL` 与
-`RUNTIME_REQUIRED_TABLES` 同构补齐（`flow_tasks` 两列 / `projects` 四列 /
+**迁移 / 自愈**：迁移 `052_task_key.sql` + `057_task_key_batch_segment.sql`；
+`flow/db.py::_RUNTIME_COLUMN_DDL` 与
+`RUNTIME_REQUIRED_TABLES` 同构补齐（`flow_tasks` 两列 / `projects` 五列 /
 `project_task_seq` 表 / 部分唯一索引 / 触发器），老库读侧缺列时走 `flow/task_keys.py`
-的 `*_of` 兜底（非法存量值 ⇒ 默认值，不抛）。
+的 `*_of` 兜底（非法存量值 ⇒ 默认值，不抛；`task_key_batch_segment` 缺列 / 脏值 ⇒
+`true` = 旧格式）。
 
 **一次性 seed**：`shepherd project seed-task-seq <项目> --next-value N`（如已有 92 条手工
 编号 ⇒ 93；现有行 `task_key` 保持 NULL）；底层

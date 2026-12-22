@@ -420,14 +420,20 @@ paths:
       tags: [delivery]
       summary: 改项目级 Task 编号 / 必填设置（0.4.0；maintainer）
       description: >-
-        只写这四个项目设置列（052 · Task 标识与必填）：
+        只写这些项目设置列（052 · Task 标识与必填；057 增补批次段开关）：
 
 
         - `task_key_mode` —— `auto`（默认，ON：每次建 Task 从项目序列取号 `T-00-001`）/
           `off`（只不发号、不建 `project_task_seq` 行，**仍可建 Task**）；
         - `task_key_prefix` —— 编号前缀（默认 `T`，1–8 位大写字母/数字）；
-        - `task_key_padding` —— 序号补零宽度（默认 3，1–6；每批 999 进位
-          `T-00-999` → `T-01-001`）；
+        - `task_key_padding` —— 序号补零宽度（默认 3）：批次段开启时 1–6（每批 999 进位
+          `T-00-999` → `T-01-001`）；批次段关闭时 0–6（0 = 不补零；3 只补到最小宽度，
+          超过宽度不截断，`1000` → `OR-1000`）；
+        - `task_key_batch_segment` —— 默认 **true**（057）：true 时格式为
+          `<prefix>-<batch:02>-<seq:0N>`；false 时无批次段、不进位，格式
+          `{prefix}-{seq:0{padding}d}`（如 `OR-483`）。组合校验：开启时
+          `task_key_padding=0` 拒绝；切回开启而当前 padding=0 会提示先把 padding 改回 1–6
+          （同一请求同时给 padding 也可以）；
         - `task_required` —— 默认 ON：新 Issue 必须至少一个 Task（存量零 Task Issue
           允许 legacy 读取，不追溯失败）；
         - `auto_resolve_on_last_task` —— 默认 **ON**（053 · 0.4.0）：最后一个 Task
@@ -5704,9 +5710,18 @@ components:
           description: Task 编号前缀（默认 `T`；1–8 位大写字母/数字）。
         task_key_padding:
           type: integer
-          minimum: 1
+          minimum: 0
           maximum: 6
-          description: Task 序号补零宽度（默认 3）。
+          description: >-
+            Task 序号补零宽度（默认 3）：批次段开启时 1–6（0 非法）；关闭时 0–6
+            （0 = 不补零）。补零为最小宽度，超过宽度不截断。
+        task_key_batch_segment:
+          type: boolean
+          default: true
+          description: >-
+            编号是否带批次段（057 · 0.4.4）—— 默认 **true**：`<prefix>-<batch:02>-<seq:0N>`
+            （`T-00-001`，每批 999 进位）。false：`{prefix}-{seq:0{padding}d}`（无批次段、
+            不进位，`OR-483` / `OR-1000`）。缺列 / 脏值读侧兜底为 true（旧行为不变）。
         task_required:
           type: boolean
           description: >-
@@ -5734,8 +5749,10 @@ components:
           pattern: "^[A-Z0-9]{1,8}$"
         task_key_padding:
           type: integer
-          minimum: 1
+          minimum: 0
           maximum: 6
+        task_key_batch_segment:
+          type: boolean
         task_required:
           type: boolean
         auto_resolve_on_last_task:
@@ -5763,6 +5780,7 @@ components:
         - task_key_mode
         - task_key_prefix
         - task_key_padding
+        - task_key_batch_segment
         - task_required
         - auto_resolve_on_last_task
         - changed
@@ -5775,6 +5793,7 @@ components:
         task_key_mode: {type: string, enum: [auto, off]}
         task_key_prefix: {type: string}
         task_key_padding: {type: integer}
+        task_key_batch_segment: {type: boolean}
         task_required: {type: boolean}
         auto_resolve_on_last_task: {type: boolean}
         changed: {type: boolean}

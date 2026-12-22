@@ -118,7 +118,7 @@ class FlowSchemaDetection:
 
 
 def latest_schema_version(migrations_dir: str | os.PathLike[str] | None = None) -> int:
-    """仓库迁移目录的最大迁移号（产品 schema 号，当前 056）。"""
+    """仓库迁移目录的最大迁移号（产品 schema 号，当前 057）。"""
     directory = Path(migrations_dir) if migrations_dir is not None else _MIGRATIONS_DIR
     versions = [
         int(match.group(1))

@@ -551,6 +551,11 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("projects", "task_key_prefix", "TEXT NOT NULL DEFAULT 'T'"),
     ("projects", "task_key_padding", "INTEGER NOT NULL DEFAULT 3"),
     ("projects", "task_required", "INTEGER NOT NULL DEFAULT 1"),
+    # 057（0.4.4 · #359 task_key 去掉批次段）：项目设置 task_key_batch_segment（默认 1 = ON，
+    #   旧格式 ``T-00-001``；0 ⇒ ``{prefix}-{seq:0{padding}d}``，无批次段、不进位）。
+    #   🔴 不带 CHECK（理由同 operating_mode）；合法值由 flow/task_keys.py 写侧校验、
+    #   读侧 task_key_batch_segment_of 兜底（缺列 / 脏值 ⇒ True = 旧格式）。
+    ("projects", "task_key_batch_segment", "INTEGER NOT NULL DEFAULT 1"),
     # 053（0.4.0 · #284 Task 生命周期）：项目开关「最后一个 Task 收口时自动
     #   in_progress -> resolved」。默认 **ON**（1）；仍只在 Issue 为 in_progress 且
     #   require_resolution_ready() 通过时由系统触发，被 gate 阻塞则保持 in_progress。

@@ -5,14 +5,16 @@
 
 口径（0.4.0 · #246 + #283）：
 
-- ``flow_tasks.task_key`` = 项目内可读编号，格式 ``<prefix>-<batch:02>-<seq:0N>``
+- ``flow_tasks.task_key`` = 项目内可读编号，默认格式 ``<prefix>-<batch:02>-<seq:0N>``
   （默认 ``T-00-001``）。**分配即落库**（INSERT 同事务），编号不可变。
 - 序列 = ``project_task_seq(project_id PK, next_value)``：**按项目**递增、永不复用。
   ``next_value`` 是「下一条将发出的号」；存量项目可显式 seed（见
   ``shepherd.cli project seed-task-seq``）。
-- 进位：每批 999 号 —— ``T-00-001`` … ``T-00-999`` → ``T-01-001``。
-- 格式受约束（前缀 1–8 位大写字母/数字、padding 1–6），**没有**自由文本
-  ``external_task_key`` 列。
+- 进位：批次段开启时每批 999 号 —— ``T-00-001`` … ``T-00-999`` → ``T-01-001``。
+- 057 · #359：项目设置 ``task_key_batch_segment``（默认 ON）。关闭时**没有批次段、
+  不进位**：``{prefix}-{seq:0{padding}d}``（如 ``OR-483`` / ``OR-1000``）。
+- 格式受约束（前缀 1–8 位大写字母/数字、padding 批次段开启时 1–6 / 关闭时 0–6），
+  **没有**自由文本 ``external_task_key`` 列。
 - 项目开关 ``task_key_mode``：``auto``（默认）每次建 Task 都发号；``off`` 只不发号
   （不建 sequence 行），**不影响建 Task**。
 - 号一经写入不可改（触发器 ``trg_task_key_immutable`` 兜底）。
@@ -34,9 +36,14 @@ DEFAULT_TASK_KEY_MODE = TASK_KEY_MODE_AUTO
 DEFAULT_TASK_KEY_PREFIX = "T"
 TASK_KEY_PREFIX_RE = re.compile(r"^[A-Z0-9]{1,8}$")
 
-#: 序号补零宽度（项目设置）：默认 3
+#: 编号是否带批次段（项目设置，057 · #359）：默认 True = 旧格式 ``T-00-001``；
+#: False ⇒ ``{prefix}-{seq:0{padding}d}``（如 ``OR-483``），越过 999 继续递增、不进位。
+DEFAULT_TASK_KEY_BATCH_SEGMENT = True
+
+#: 序号补零宽度（项目设置）：默认 3；批次段开启时 1–6，关闭时 0–6（0 = 不补零）
 DEFAULT_TASK_KEY_PADDING = 3
 TASK_KEY_PADDING_MIN = 1
+TASK_KEY_PADDING_MIN_WITHOUT_BATCH = 0
 TASK_KEY_PADDING_MAX = 6
 
 #: 每批号数：999 进位（``T-00-999`` → ``T-01-001``）
@@ -84,30 +91,86 @@ def task_key_prefix_of(row: sqlite3.Row) -> str:
     return raw if TASK_KEY_PREFIX_RE.match(raw) else DEFAULT_TASK_KEY_PREFIX
 
 
-def normalize_task_key_padding(value: object) -> int:
-    """校验并归一并列宽度（1–6 的整数）；非法 ⇒ :class:`TaskKeyError`。"""
+def normalize_task_key_padding(value: object, *, batch_segment: bool = True) -> int:
+    """校验并归一并列宽度；非法 ⇒ :class:`TaskKeyError`。
+
+    批次段开启（默认）时 1–6（0 非法）；关闭时 0–6（0 = 不补零）。
+    """
     if isinstance(value, bool):
         raise TaskKeyError(f"task_key_padding 必须是整数: {value!r}")
     try:
         number = int(value)
     except (TypeError, ValueError) as exc:
         raise TaskKeyError(f"task_key_padding 必须是整数: {value!r}") from exc
-    if not TASK_KEY_PADDING_MIN <= number <= TASK_KEY_PADDING_MAX:
+    low = TASK_KEY_PADDING_MIN if batch_segment else TASK_KEY_PADDING_MIN_WITHOUT_BATCH
+    if not low <= number <= TASK_KEY_PADDING_MAX:
+        hint = "" if batch_segment else "（批次段开启时为 1..6）"
         raise TaskKeyError(
-            f"task_key_padding 必须在 {TASK_KEY_PADDING_MIN}..{TASK_KEY_PADDING_MAX} 之间: {value!r}"
+            f"task_key_padding 必须在 {low}..{TASK_KEY_PADDING_MAX} 之间{hint}: {value!r}"
         )
     return number
 
 
-def task_key_padding_of(row: sqlite3.Row) -> int:
-    """读侧兜底：缺列 / 非法存量值 ⇒ 3。"""
+def task_key_padding_of(row: sqlite3.Row, *, batch_segment: bool = True) -> int:
+    """读侧兜底：缺列 / 非法存量值 ⇒ 3。
+
+    批次段关闭时 0 是合法值（0 = 不补零）；其他越界值 / 缺列仍回落默认 3。
+    """
     keys = row.keys() if hasattr(row, "keys") else ()
     raw = row["task_key_padding"] if "task_key_padding" in keys else None
     try:
         number = int(raw)
     except (TypeError, ValueError):
         return DEFAULT_TASK_KEY_PADDING
-    return number if TASK_KEY_PADDING_MIN <= number <= TASK_KEY_PADDING_MAX else DEFAULT_TASK_KEY_PADDING
+    low = TASK_KEY_PADDING_MIN if batch_segment else TASK_KEY_PADDING_MIN_WITHOUT_BATCH
+    if low <= number <= TASK_KEY_PADDING_MAX:
+        return number
+    return DEFAULT_TASK_KEY_PADDING
+
+
+def normalize_task_key_batch_segment(value: object) -> bool:
+    """校验并归一开关 ``task_key_batch_segment``（bool / 0 / 1）；非法 ⇒ :class:`TaskKeyError`。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raw = str(value if value is not None else "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise TaskKeyError(f"task_key_batch_segment 只能是 true / false: {value!r}")
+
+
+def task_key_batch_segment_of(row: sqlite3.Row) -> bool:
+    """读侧兜底：缺列 / 非法存量值 ⇒ ``True``（默认带批次段 = 旧格式 ``T-00-001``）。"""
+    keys = row.keys() if hasattr(row, "keys") else ()
+    if "task_key_batch_segment" not in keys:
+        return DEFAULT_TASK_KEY_BATCH_SEGMENT
+    try:
+        number = int(row["task_key_batch_segment"])
+    except (TypeError, ValueError):
+        return DEFAULT_TASK_KEY_BATCH_SEGMENT
+    if number not in (0, 1):
+        return DEFAULT_TASK_KEY_BATCH_SEGMENT
+    return bool(number)
+
+
+def validate_task_key_format_combo(batch_segment: bool, padding: int) -> None:
+    """组合校验：``batch_segment=True`` 时 ``padding`` 必须是 1–6；关闭时 0–6。
+
+    切回开启而当前 ``padding=0`` ⇒ 明确提示先改回 1–6（同一请求同时改也接受）。
+    """
+    try:
+        number = int(padding)
+    except (TypeError, ValueError) as exc:
+        raise TaskKeyError(f"task_key_padding 必须是整数: {padding!r}") from exc
+    if batch_segment and number == 0:
+        raise TaskKeyError(
+            "task_key_batch_segment=true 时 task_key_padding 必须在 1..6 之间（当前 0）："
+            "请先把 task_key_padding 改回 1..6（可在同一请求一并设置）再开启批次段"
+        )
+    normalize_task_key_padding(number, batch_segment=batch_segment)
 
 
 def normalize_task_required(value: object) -> bool:
@@ -140,17 +203,28 @@ def format_task_key(
     *,
     prefix: str = DEFAULT_TASK_KEY_PREFIX,
     padding: int = DEFAULT_TASK_KEY_PADDING,
+    batch_segment: bool = DEFAULT_TASK_KEY_BATCH_SEGMENT,
 ) -> str:
-    """序号 → 可读编号（999 进位，批号两位）。
+    """序号 → 可读编号。
 
+    ``batch_segment=True``（默认，旧格式）：999 进位、批号两位 ——
     ``1`` → ``T-00-001``；``999`` → ``T-00-999``；``1000`` → ``T-01-001``。
+
+    ``batch_segment=False``（057 · #359）：无批次段、不进位 ——
+    ``1`` → ``OR-001``（padding=3）/ ``OR-1``（padding=0）；``483`` → ``OR-483``；
+    ``1000`` → ``OR-1000``。非法组合（开启时 padding=0、越界 padding）⇒ TaskKeyError。
     """
+    segment = bool(batch_segment)
     n = int(number)
     if n < 1:
         raise TaskKeyError(f"task_key 序号必须 >= 1: {number!r}")
+    width = normalize_task_key_padding(padding, batch_segment=segment)
+    if not segment:
+        seq_text = str(n) if width == 0 else f"{n:0{width}d}"
+        return f"{prefix}-{seq_text}"
     batch = (n - 1) // TASK_KEY_BATCH
     seq = (n - 1) % TASK_KEY_BATCH + 1
-    return f"{prefix}-{batch:02d}-{seq:0{int(padding)}d}"
+    return f"{prefix}-{batch:02d}-{seq:0{width}d}"
 
 
 def project_task_settings(conn: sqlite3.Connection, project_id: str) -> dict[str, object]:
@@ -166,11 +240,14 @@ def project_task_settings(conn: sqlite3.Connection, project_id: str) -> dict[str
             "mode": DEFAULT_TASK_KEY_MODE,
             "prefix": DEFAULT_TASK_KEY_PREFIX,
             "padding": DEFAULT_TASK_KEY_PADDING,
+            "batch_segment": DEFAULT_TASK_KEY_BATCH_SEGMENT,
         }
+    batch_segment = task_key_batch_segment_of(row)
     return {
         "mode": task_key_mode_of(row),
         "prefix": task_key_prefix_of(row),
-        "padding": task_key_padding_of(row),
+        "padding": task_key_padding_of(row, batch_segment=batch_segment),
+        "batch_segment": batch_segment,
     }
 
 
@@ -203,6 +280,7 @@ def allocate_task_key(conn: sqlite3.Connection, project_id: str) -> str:
         number,
         prefix=str(settings["prefix"]),
         padding=int(settings["padding"]),
+        batch_segment=bool(settings["batch_segment"]),
     )
 
 
@@ -273,7 +351,10 @@ def seed_project_next_value(project_id: str, next_value: int) -> dict[str, objec
         "project_id": pid,
         "next_value": int(stored[0]) if stored is not None else number,
         "next_task_key": format_task_key(
-            number, prefix=str(settings["prefix"]), padding=int(settings["padding"])
+            number,
+            prefix=str(settings["prefix"]),
+            padding=int(settings["padding"]),
+            batch_segment=bool(settings["batch_segment"]),
         ),
         "mode": str(settings["mode"]),
         "existing_keys": int(existing or 0),
