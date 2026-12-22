@@ -163,7 +163,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
   1. `in_progress`：可开 draft PR；Task 内自测与 Flow 局部/模块检查照常进行；PR 不是 Review 的起点。
   2. `resolved`：所有必需 Task `resolved` + 必需联调 Gate `pass`；集成 PR 进入 ready（非 draft），登记到 Issue 交付证据。
   3. Review：Reviewer 审查 PR diff + 证据 + 集成产物快照；`pass` ⇒ `reviewed`。
-  4. 合并：Review 通过后合并 PR（rebase / merge，合并后按需复验）；Issue 保持 `reviewed`。
+  4. 合并：Review 通过后用 rebase 合并 PR（保持线性历史，不产生 merge commit；合并后按需复验）；Issue 保持 `reviewed`。
   5. QA：QA 在**合并后的集成产物 / staging** 上验证；`pass` ⇒ `accepted`。
   6. Verifier 完成确认 ⇒ `done`。
   7. QA 失败 / Review 失败 / Verifier 打回 ⇒ `reopen` → `in_progress`；修 PR 后重新从 Review 开始，旧 `pass` 失效。
