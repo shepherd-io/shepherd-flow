@@ -145,16 +145,31 @@ def _task_row(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
     ).fetchone()
 
 
+def _task_id_for(event: sqlite3.Row, payload: dict) -> str:
+    """事件指向的任务 id。
+
+    ``task.*`` 事件的 ``resource_id`` 就是任务 id；交付 / 验收事件
+    （``resource_type=delivery``）的 ``resource_id`` 是交付单号，任务 id 只在
+    ``payload["task_id"]`` 里 —— 拿交付单号去查 ``flow_tasks`` 永远是空。
+    """
+    if str(event["resource_type"] or "") == "task":
+        return str(event["resource_id"] or "")
+    return str(payload.get("task_id") or "")
+
+
 def _recipient(event: sqlite3.Row, payload: dict, conn: sqlite3.Connection) -> str:
     """谁该收到这条通知（内核 uid）。返回空串表示不推。"""
     action = str(event["action"])
-    task_id = str(event["resource_id"] or "")
+    task_id = _task_id_for(event, payload)
     task = _task_row(conn, task_id) if task_id else None
 
     if action == "claim.expired":
-        return str(payload.get("holder_uid") or "")
+        # 内核真实 payload 键是 ``expired_uid``；``holder_uid`` 保留为旧形态兼容。
+        return str(payload.get("expired_uid") or payload.get("holder_uid") or "")
     if action in ("task.dispatched", "task.reassigned"):
-        return str(payload.get("assignee_uid") or (task["assignee"] if task else "") or "")
+        # 内核真实 payload 键是 ``to_uid``；``assignee_uid`` 保留兼容，任务行兜底。
+        return str(payload.get("to_uid") or payload.get("assignee_uid")
+                   or (task["assignee"] if task else "") or "")
     if action == "acceptance.decided":
         return str((task["assignee"] if task else "") or "")
     if action == "delivery.submitted":
@@ -237,10 +252,27 @@ def _is_permanent(exc: BaseException) -> bool:
     return False  # 网络 / 超时 / 5xx：等下一轮
 
 
+def _advance(state: sqlite3.Connection, event_id: int, *, dry_run: bool) -> None:
+    """推进游标；dry-run 时一行都不写（预演不消耗 backlog）。"""
+    if not dry_run:
+        _set_cursor(state, event_id)
+
+
+def _state_for(cfg: BridgeConfig) -> sqlite3.Connection:
+    """dry-run 且还没有状态库时不落盘（用内存库读游标；不替用户建 notify.db）。"""
+    if cfg.dry_run and not os.path.isfile(cfg.state_db):
+        return _state(":memory:")
+    return _state(cfg.state_db)
+
+
 def run_once(cfg: BridgeConfig) -> BridgeReport:
-    """推一批（游标之后的所有未处理事件）。失败即停，保证顺序与「不漏不重」。"""
+    """推一批（游标之后的所有未处理事件）。失败即停，保证顺序与「不漏不重」。
+
+    ``dry_run`` 只预演：不推进游标、不记已发、不计 ``sent`` ——
+    预演不消耗 backlog，随后的真实运行还能原样送达。
+    """
     report = BridgeReport()
-    state = _state(cfg.state_db)
+    state = _state_for(cfg)
     flow = _ro(cfg.flow_db)
     try:
         last = _cursor(state)
@@ -251,11 +283,11 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
             report.scanned += 1
             eid = int(event["id"])
             if state.execute("SELECT 1 FROM sent_events WHERE event_id=?", (eid,)).fetchone():
-                _set_cursor(state, eid)
+                _advance(state, eid, dry_run=cfg.dry_run)
                 report.skipped += 1
                 continue
             if str(event["action"]) not in cfg.events:
-                _set_cursor(state, eid)
+                _advance(state, eid, dry_run=cfg.dry_run)
                 report.skipped += 1
                 continue
             try:
@@ -264,13 +296,13 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
                 payload = {}
             recipient = _recipient(event, payload, flow)
             if not recipient or recipient == str(event["actor_uid"] or ""):
-                _set_cursor(state, eid)
+                _advance(state, eid, dry_run=cfg.dry_run)
                 report.skipped += 1
                 continue
             flute_uid = _flute_uid_for(cfg.identity_db, recipient)
             if not flute_uid:
                 # 没接牧笛的智能体：不推（推了也没人收）
-                _set_cursor(state, eid)
+                _advance(state, eid, dry_run=cfg.dry_run)
                 report.skipped += 1
                 continue
 
@@ -278,9 +310,7 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
             story_id = payload_story(event)
             if cfg.dry_run:
                 report.details.append({"event_id": eid, "action": str(event["action"]),
-                                       "to": flute_uid, "content": content})
-                report.sent += 1
-                _set_cursor(state, eid)
+                                       "to": flute_uid, "content": content, "dry_run": True})
                 continue
             msg_id = _ulid(int(event["occurred_at_ms"] or 0) or int(time.time() * 1000), eid)
             try:
@@ -296,7 +326,7 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
                         " VALUES(?,?,?)",
                         (eid, str(exc)[:500], stamp),
                     )
-                    _set_cursor(state, eid)
+                    _advance(state, eid, dry_run=cfg.dry_run)
                     state.commit()
                     continue  # 永久性错误不堵后面的通知
                 report.failed += 1
@@ -315,7 +345,7 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
                 " VALUES(?,?,?)",
                 (eid, int(time.time() * 1000), flute_uid),
             )
-            _set_cursor(state, eid)
+            _advance(state, eid, dry_run=cfg.dry_run)
             report.sent += 1
             report.details.append({"event_id": eid, "action": str(event["action"]),
                                    "to": flute_uid})

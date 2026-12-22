@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from shepherd.notify.bridge import BridgeConfig, run_once
+from shepherd.notify.bridge import DEFAULT_EVENTS, BridgeConfig, _recipient, run_once
 
 
 class _Flute(BaseHTTPRequestHandler):
@@ -68,11 +69,14 @@ def _flow_db(path, events):
     )
     conn.execute("INSERT INTO issues VALUES ('S-1','OWNER-1')")
     conn.execute("INSERT INTO flow_tasks VALUES ('T-1','AGENT-1','S-1')")
-    for eid, action, payload, actor in events:
+    for ev in events:
+        eid, action, payload, actor = ev[:4]
+        resource_type = ev[4] if len(ev) > 4 else "task"
+        resource_id = ev[5] if len(ev) > 5 else "T-1"
         conn.execute(
             "INSERT INTO domain_events(id, action, resource_type, resource_id, actor_uid,"
             " payload_json) VALUES (?,?,?,?,?,?)",
-            (eid, action, "task", "T-1", actor, json.dumps(payload)),
+            (eid, action, resource_type, resource_id, actor, json.dumps(payload)),
         )
     conn.commit()
     conn.close()
@@ -163,10 +167,15 @@ def test_permanent_error_is_skipped_not_retried_forever(tmp_path, flute):
 
 
 def test_dry_run_sends_nothing(tmp_path, flute):
+    """契约变更（#316）：dry-run 只预演 —— 不计 ``sent``、不推进游标。
+
+    旧行为是 ``report.sent == 1`` 且 ``_set_cursor()`` ⇒ 预演把 backlog 吞掉。
+    """
     cfg = _cfg(tmp_path, flute, dry_run=True)
     report = run_once(cfg)
-    assert report.sent == 1 and _Flute.received == []
+    assert report.sent == 0 and _Flute.received == []
     assert report.details[0]["to"] == "FLUTE-1"
+    assert report.details[0]["dry_run"] is True
 
 
 class _Register(_Flute):
@@ -219,3 +228,186 @@ def test_display_name_is_configurable(tmp_path, flute):
     run_once(cfg)
     payload = json.loads(_Flute.received[0]["body"]["content"])
     assert payload["title"] == "客户通知"
+
+
+# ── #316 防回归：通知规则必须匹配 kernel 真实 _emit payload 形状 ─────────────
+# payload 键取自 src/shepherd/flow/commands.py 的 _emit 调用点：
+#   claim.expired      task     <task>   {"claim_id": …, "expired_uid": …}
+#   task.dispatched    task     <task>   {"to_uid": …, "from_uid": …, "note": …}
+#   task.reassigned    task     <task>   {"from_uid": …, "to_uid": …, "reason": …}
+#   delivery.submitted delivery <dlv>    {"task_id": …, "manifest_digest": …}
+#   acceptance.decided delivery <dlv>    {"acceptance_id": …, "task_id": …, "verdict": …}
+_REAL_EVENTS = {
+    "task.dispatched": (
+        "task", "T-1",
+        {"to_uid": "AGENT-1", "from_uid": "HUMAN-1", "note": ""},
+        "AGENT-1",
+    ),
+    "task.reassigned": (
+        "task", "T-1",
+        {"from_uid": "AGENT-1", "to_uid": "AGENT-2", "reason": "takeover",
+         "withdrawn": False, "inherited": False, "base_ref": "",
+         "handoff_commit": "", "expired_claims": [], "previous_workspace_id": ""},
+        "AGENT-2",
+    ),
+    "delivery.submitted": (
+        "delivery", "dlv-abc123def456",
+        {"task_id": "T-1", "manifest_digest": "d" * 64, "evidence_level": "declared",
+         "artifacts": 1, "note": ""},
+        "OWNER-1",
+    ),
+    "acceptance.decided": (
+        "delivery", "dlv-abc123def456",
+        {"acceptance_id": "acc-1", "task_id": "T-1", "verdict": "accepted",
+         "criteria_version": 1, "note": "", "submitter_uid": "AGENT-1"},
+        "AGENT-1",
+    ),
+    "claim.expired": (
+        "task", "T-1",
+        {"claim_id": "claim-1", "expired_uid": "AGENT-1"},
+        "AGENT-1",
+    ),
+}
+
+
+def test_default_event_recipient_rules_match_real_kernel_payloads(tmp_path):
+    """DEFAULT_EVENTS 每条规则都要能匹配 kernel 真实 payload 形状（#316 的 3 条永不命中）。"""
+    assert set(_REAL_EVENTS) == set(DEFAULT_EVENTS)
+    events = [
+        (i + 1, action, spec[2], "HUMAN-1", spec[0], spec[1])
+        for i, (action, spec) in enumerate(_REAL_EVENTS.items())
+    ]
+    flow = _flow_db(tmp_path / "flow-real.db", events)
+    conn = sqlite3.connect(flow)
+    conn.row_factory = sqlite3.Row
+    try:
+        for action in DEFAULT_EVENTS:
+            _, _, payload, expected = _REAL_EVENTS[action]
+            row = conn.execute(
+                "SELECT * FROM domain_events WHERE action=?", (action,)).fetchone()
+            recipient = _recipient(row, payload, conn)
+            assert recipient, f"{action} 在真实 payload 下解析不到收件人"
+            assert recipient == expected, f"{action} 收件人不对：{recipient!r}"
+    finally:
+        conn.close()
+
+
+def test_delivery_events_resolve_task_from_payload_not_delivery_id(tmp_path):
+    """delivery / acceptance 的 resource_id 是交付单号，任务 id 只能来自 payload["task_id"]。"""
+    flow = _flow_db(tmp_path / "flow-delivery.db", [
+        (1, "delivery.submitted", {"task_id": "T-1", "manifest_digest": "d"}, "AGENT-1",
+         "delivery", "dlv-abc123def456"),
+        (2, "acceptance.decided", {"task_id": "T-1", "verdict": "accepted"}, "HUMAN-1",
+         "delivery", "dlv-abc123def456"),
+    ])
+    conn = sqlite3.connect(flow)
+    conn.row_factory = sqlite3.Row
+    try:
+        deliveries = conn.execute(
+            "SELECT * FROM domain_events WHERE resource_type='delivery'").fetchall()
+        assert [r["resource_id"] for r in deliveries] == ["dlv-abc123def456"] * 2
+        assert _recipient(deliveries[0], {"task_id": "T-1"}, conn) == "OWNER-1"
+        assert _recipient(deliveries[1], {"task_id": "T-1"}, conn) == "AGENT-1"
+        # 没有 payload["task_id"] 时不拿交付单号去查任务表（宁可返回空，不要查错）
+        assert _recipient(deliveries[0], {}, conn) == ""
+    finally:
+        conn.close()
+
+
+def test_recipient_keeps_legacy_payload_keys(tmp_path):
+    """旧形态 payload 键仍兼容：claim.expired 的 holder_uid、委派的 assignee_uid。"""
+    flow = _flow_db(tmp_path / "flow-legacy.db", [
+        (1, "claim.expired", {"claim_id": "c-1", "holder_uid": "AGENT-1"}, "HUMAN-1"),
+        (2, "task.dispatched", {"assignee_uid": "AGENT-2"}, "HUMAN-1"),
+        (3, "task.reassigned", {"assignee_uid": "AGENT-2"}, "HUMAN-1"),
+    ])
+    conn = sqlite3.connect(flow)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT * FROM domain_events ORDER BY id").fetchall()
+        assert _recipient(rows[0], {"holder_uid": "AGENT-1"}, conn) == "AGENT-1"
+        assert _recipient(rows[1], {"assignee_uid": "AGENT-2"}, conn) == "AGENT-2"
+        assert _recipient(rows[2], {"assignee_uid": "AGENT-2"}, conn) == "AGENT-2"
+    finally:
+        conn.close()
+
+
+def test_dry_run_does_not_consume_backlog(tmp_path, flute):
+    """预演不推进游标：dry-run 之后真实运行还能原样送达同一条事件。"""
+    cfg = _cfg(tmp_path, flute, dry_run=True)
+    preview = run_once(cfg)
+    assert preview.sent == 0 and _Flute.received == []
+    assert [d["event_id"] for d in preview.details] == [1]
+    assert not os.path.exists(cfg.state_db)  # 预演连状态库都不建
+
+    cfg.dry_run = False
+    report = run_once(cfg)
+    assert report.sent == 1 and len(_Flute.received) == 1
+    assert _Flute.received[0]["body"]["to"] == "FLUTE-1"
+
+
+def test_dry_run_leaves_existing_cursor_untouched(tmp_path, flute):
+    """已有状态库时：dry-run 不推进游标，也不吞掉新事件。"""
+    cfg = _cfg(tmp_path, flute)
+    run_once(cfg)
+    assert len(_Flute.received) == 1
+
+    flow = sqlite3.connect(cfg.flow_db)
+    flow.execute(
+        "INSERT INTO domain_events(id, action, resource_type, resource_id, actor_uid,"
+        " payload_json) VALUES (4,'task.dispatched','task','T-1','HUMAN-1',?)",
+        (json.dumps({"to_uid": "AGENT-1", "from_uid": "HUMAN-1"}),),
+    )
+    flow.commit()
+    flow.close()
+
+    def cursor() -> str:
+        conn = sqlite3.connect(cfg.state_db)
+        try:
+            return conn.execute(
+                "SELECT value FROM bridge_state WHERE key='last_rowid'").fetchone()[0]
+        finally:
+            conn.close()
+
+    before = cursor()
+    cfg.dry_run = True
+    preview = run_once(cfg)
+    assert preview.sent == 0 and len(preview.details) == 1
+    assert preview.details[0]["event_id"] == 4
+    assert cursor() == before and len(_Flute.received) == 1
+
+    cfg.dry_run = False
+    report = run_once(cfg)
+    assert report.sent == 1 and len(_Flute.received) == 2
+    assert cursor() == "4"
+
+
+def test_once_dry_run_cli_does_not_advance_cursor(tmp_path, monkeypatch, flute, capsys):
+    """`once --dry-run` 走真 CLI：不推进游标，随后真实 `once` 仍能送达。"""
+    from shepherd.notify.__main__ import main as notify_main
+
+    flow = _flow_db(tmp_path / "flow.db", [
+        (1, "task.dispatched", {"to_uid": "AGENT-1", "from_uid": "HUMAN-1"}, "HUMAN-1"),
+    ])
+    ident = _identity_db(tmp_path / "identity.db", [("AGENT-1", "FLUTE-1")])
+    cfg_path = tmp_path / "notify.json"
+    cfg_path.write_text(json.dumps({
+        "flute_url": flute, "flute_token": "tok",
+        "state_db": str(tmp_path / "notify.db"),
+    }), encoding="utf-8")
+    monkeypatch.setenv("SHEPHERD_FLOW_DB_PATH", flow)
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", ident)
+    monkeypatch.setenv("SHEPHERD_NOTIFY_CONFIG", str(cfg_path))
+
+    assert notify_main(["once", "--dry-run"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["sent"] == 0 and len(preview["details"]) == 1
+    assert _Flute.received == []
+
+    assert notify_main(["status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["cursor"] == 0 and status["sent"] == 0
+
+    assert notify_main(["once"]) == 0
+    delivered = json.loads(capsys.readouterr().out)
+    assert delivered["sent"] == 1 and len(_Flute.received) == 1
