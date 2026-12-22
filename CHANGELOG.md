@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.4.4] - 2026-12-22
+
+Small feature update over 0.4.3: projects can issue `task_key` values without the fixed batch segment for native schemes such as `OR-483` (#359). **Schema migration:** flow latest moves from **056** to **057** (`projects.task_key_batch_segment`, default `1`); runtime latest stays **035**; upgrade support baseline stays **043** (0.2.0). No config-file keys, environment variables or dependencies are added. Full release narrative: [docs/releases/v0.4.4.md](docs/releases/v0.4.4.md).
+
+### Added
+
+- **Optional `task_key` batch segment (#359).** Project setting `task_key_batch_segment` defaults to `true` (unchanged format, including 999 rollover). When `false`, keys use `{prefix}-{seq:0{padding}d}` with no batch segment and no rollover (`OR-483`, `OR-1000`). `task_key_padding` accepts 0–6 while the batch segment is off (0 = no zero padding; width is a minimum and never truncates) and stays 1–6 while it is on; `format_task_key` and `PATCH /v1/projects/{projectId}/task-settings` enforce the combination. Existing keys are immutable, not backfilled, and old/new shapes may coexist. Migration `057_task_key_batch_segment.sql` and `ensure_schema()` add the project column with default ON; project reads and the API contract expose the setting.
+
+### Upgrade notes
+
+- **Flow migration 057 is required** from 0.4.3; run `MigrationRunner` or let the write-side `ensure_schema()` add the column on first write. Runtime.db needs no migration. Back up both databases before replacing the package; there is no down-migration.
+- No configuration edits are required; restart API, MCP server and gateway processes and verify `version: "0.4.4"`. To switch a project to flat numbering, set `task_key_batch_segment=false` (and its prefix/padding), then seed `project_task_seq` with `shepherd project seed-task-seq <project> --next-value N`.
+
 ## [0.4.3] - 2026-12-22
 
 Bug-fix patch for 0.4.2 covering two issues: the API read-path schema-introspection cache for SQLite concurrency (#353) and own-agent project-role delegation with an owner role ceiling (#354). **No schema migration** (flow latest stays **056**, runtime latest stays **035**, upgrade support baseline stays **043**); no new configuration keys, environment variables or dependencies. Full release narrative: [docs/releases/v0.4.3.md](docs/releases/v0.4.3.md).

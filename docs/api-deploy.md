@@ -436,6 +436,28 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.12 升级到 0.4.4
+
+0.4.4 是 0.4.3 之上的小功能版本：项目可以选择去掉 `task_key` 的批次段（#359）。**有 schema 增量**：flow.db 新增迁移 **057**（`projects.task_key_batch_segment`，默认 `1` = 旧格式），latest 从 **056** 变为 **057**；runtime.db 无新迁移（latest 仍是 **035**），升级支持基线仍是 **043**（0.2.0）。不新增 `config.yaml` 配置键、环境变量或依赖。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.4.4 = 057。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径。
+3. **跑 flow 迁移（写侧）。** 057 只给 `projects` 加一列（默认 1），可重放、幂等：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   运行时可写进程的 `ensure_schema()` 也会按同一份 DDL 自愈补列；runtime.db **不用**跑。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.4.4`。
+5. **项目级设置（默认不变）：** `task_key_batch_segment` 默认 `true`，旧项目继续产出 `T-00-001` 并保持 999 进位。要使用 `OR-483` 这类无批次段编号，通过 `PATCH /v1/projects/{projectId}/task-settings` 设 `task_key_batch_segment=false`（`task_key_padding` 此时可设 0–6，0 = 不补零），并用 `shepherd project seed-task-seq <project> --next-value 483` 设定下一个号。历史 `task_key` 不改写、不回填；切换只影响未来分配。
+6. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.4.4；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
