@@ -682,13 +682,30 @@ maintainer；body 白名单六字段，未知字段 400 `unknown_body_field`，�
 **项目开关 `auto_resolve_on_last_task`**（默认 **ON**；`projects` 列 INTEGER NOT NULL
 DEFAULT 1，`task-settings` 第五字段）：
 
-- Task 收口有**两条路径**：交付验收（`_decide_acceptance` 的 `pass` 分支）与进度汇报
+- Task 收口有**三条路径**：交付验收（`_decide_acceptance` 的 `pass` 分支）与进度汇报
   （`story_flow(action='progress', status='done')` → `flow/db.py::write_progress_log` →
-  `flow/commands.py::record_task_resolved`，0.4.2 · #311）。两条都调**同一个**
-  `_maybe_auto_resolve_issue()`：**当且仅当**① Issue 当前是 `in_progress`；② 项目开关
+  `flow/commands.py::record_task_resolved`，0.4.2 · #311）与 **HTTP / MCP 自完成**
+  （`POST /v1/tasks/{taskId}/complete` / MCP `complete_task`，0.4.5 · #362：
+  `flow/commands.py::complete_task` → 同一个 `record_task_resolved`，`source="api"`）。
+  三条都调**同一个** `_maybe_auto_resolve_issue()`：**当且仅当**① Issue 当前是 `in_progress`；② 项目开关
   ON；③ `require_resolution_ready()` 通过（不绕过 gate）时才由**系统 actor**
   （`Subject(uid="system", kind="system")`）触发 `in_progress -> resolved`，事件
   `issue.resolved` payload 带 `actor="system"` + `reason="auto_resolve_on_last_task"`。
+- **HTTP / MCP 自完成**（0.4.5 · #362，`POST /v1/tasks/{taskId}/complete` / `complete_task`）：
+  当前 Task assignee 自测通过后直接把 Task 标 `resolved`（**不**走交付 / 验收，也**不**
+  新增 `acceptance_required` 开关；`acceptance_independence` 与交付 / 验收路径逐字不变）。
+  - 权限：`task:update_status`（maintainer，任意 Task）或该 Task **当前 assignee**
+    （developer 走 `task:claim` 授权 + `task.assignee` 校验）；同 owner 的 sibling agent、
+    Issue assignee 都不算权限 ⇒ 403 `forbidden_role`。两条通道都走既有凭据 / 归属 /
+    授权 / owner 天花板核验。
+  - Task 不存在 ⇒ 404 `task_not_found`；已 `resolved` 再调 ⇒ 200 `changed=false`
+    （不重复事件、不 bump revision）；`cancelled` / `refused` ⇒ 409 `task_terminal`；
+    `If-Match: rev=N` 与当前 revision 不符 ⇒ 409 `version_conflict`。
+  - 与 progress 路径同事务写 `resolved`（`completed_at` + `revision + 1`）并补发
+    `task.resolved`（payload 带 `previous_status` / `summary` / `actor` /
+    `source="api"` / `authz_action`）；**自完成不替代 Issue 级 Review / QA 与
+    `resolved -> done` 完成确认**——需要强制独立验收的团队仍走交付 / 验收路径。
+
 - progress 路径在同一个事务里写 `resolved`（`completed_at` + `revision + 1`）并补发
   Task 完成事件 `task.resolved`（`resource_type="task"`；payload：`task_id` /
   `issue_id` / `previous_status` / `from` / `to` / `report_id` / `summary` /

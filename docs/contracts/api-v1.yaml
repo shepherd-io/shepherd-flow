@@ -2522,6 +2522,66 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/tasks/{taskId}/complete:
+    post:
+      tags: [claim]
+      summary: Task 自完成（assignee 自测完成；0.4.5；#362）
+      description: |+
+        **当前 Task assignee 自测通过后直接把 Task 标记完成**（或被维护者授权）。
+
+        0.4.4 之前 HTTP 能写 Task `resolved` 的只有「交付 → 独立验收 → verdict pass」
+        一条路（`create_acceptance` 无条件走 owner 级独立性检查，同一 owner 下的多个
+        agent 互相验收都会被拒）。本端点复用 progress 路径的
+        `flow.commands.record_task_resolved`：写 `resolved` + `completed_at` +
+        `revision + 1`、发 `task.resolved` 事件、调与验收路径同一个
+        `_maybe_auto_resolve_issue`（`auto_resolve_on_last_task` 开关 / gate /
+        最后一条 Task 条件完全一致）。
+
+        - 权限：`task:update_status`（maintainer，可完成任意 Task）**或** 该 Task 当前
+          assignee（developer 走 `task:claim` / `task:work` 授权 + `task.assignee`
+          校验）；同一 owner 下的 sibling agent、Issue assignee 都不算权限。
+          两者都不满足 ⇒ 403 `forbidden_role`。
+        - 已 `resolved` 再调用 ⇒ 200 `changed=false`（不重复事件、不 bump revision）。
+        - `cancelled` / `refused` ⇒ 409 `task_terminal`。
+        - `If-Match: rev=N` 可选，给出且与当前 revision 不符 ⇒ 409 `version_conflict`。
+        - body 可选、只认 `summary`（≤ 200 字符；未知字段 400）。
+        - **不**替代交付 / 验收路径，也**不**新增 `acceptance_required` 开关；
+          Issue 级 Review / QA 与 `resolved -> done` 完成确认照旧生效。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CompleteTaskInput"}
+      responses:
+        "200":
+          description: 已完成（已 resolved 再调 ⇒ `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TaskCompleted"}
+        "400":
+          description: 参数非法（unknown_body_field / summary_too_long / idempotency_key_required / if_match_invalid）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 角色 / 条件不足（forbidden_role）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Task 不存在（task_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: Task 已是终态（task_terminal）/ If-Match 版本冲突（version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/operations/{key}:
     get:
       tags: [ops]
@@ -6787,6 +6847,44 @@ components:
           type: object
           additionalProperties: true
           description: 可选（拒绝做时给出冲突证据；落事件 payload）。
+
+    CompleteTaskInput:
+      type: object
+      additionalProperties: false
+      properties:
+        summary:
+          type: string
+          maxLength: 200
+          description: 可选 —— 完成说明（落 `task.resolved` 事件 payload）。
+
+    TaskCompleted:
+      type: object
+      description: >-
+        Task 自完成回执。`changed=false` 表示这次是幂等读回（Task 已是 `resolved`），
+        没有写库、不重复事件、不 bump revision。
+      required: [task_id, issue_id, status, previous_status, changed, revision,
+                 auto_resolved, auto_resolve_skipped]
+      properties:
+        task_id: {type: string}
+        issue_id: {type: string}
+        status:
+          type: string
+          enum: [resolved]
+        previous_status:
+          type: string
+          description: 完成前的 Task 状态（已 resolved 再调 ⇒ `resolved`）
+        changed:
+          type: boolean
+        revision: {type: integer}
+        auto_resolved:
+          type: boolean
+          description: 是否由本次收口把 Issue 从 `in_progress` 自动推到 `resolved`
+        auto_resolve_skipped:
+          type: string
+          description: >-
+            未自动收口的原因码（`switch_off` / `issue_not_in_progress` /
+            `tasks_not_resolved` / `tasks_refused` / `tasks_all_cancelled` /
+            `integration_gate_required` / …）；收口成功或无此路径时为空串。
 
     TaskStopped:
       type: object
