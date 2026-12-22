@@ -7022,6 +7022,11 @@ def start_run(
                     "started_at_ms": now,
                     "heartbeat_at_ms": now,
                     "stop_confirmed_at_ms": None,
+                    # 0.5.0（#314 / #315，迁移 058）：刚登记的 run 还没有终态结果，
+                    # 如实给人默认值（outcome=unknown）—— 读侧与 block / stop-confirm 同形。
+                    "outcome": RUN_OUTCOME_DEFAULT,
+                    "result_summary": "",
+                    "error_code": "",
                 },
             )
             _idem_finish(conn, credential, key, result)
@@ -7048,6 +7053,113 @@ RUN_LEASE_DEFAULT_MS = 90_000
 #: run 的**终止态**：进入之后任何 run 写操作都是 409 —— 平台无法拦住旧执行者
 #: 继续干活，能保证的只有「它的写不再改权威状态」（设计 §7.3）。
 TERMINAL_RUN_STATES = ("stopped", "orphaned", "expired")
+
+#: ``runs.outcome`` 的合法取值（0.5.0 · #314 / #315，设计 §4.1）：记「这次执行自己
+#: 成不成功」，不替代 Task 的 status。缺省 / 空串 ⇒ ``unknown``（旧客户端只传 fence）。
+RUN_OUTCOMES = ("unknown", "succeeded", "failed", "cancelled")
+RUN_OUTCOME_DEFAULT = "unknown"
+#: ``result_summary`` 的字符上限（设计 §4.1 建议 2000）与 ``error_code`` 的上限（64）。
+RUN_SUMMARY_MAX = 2000
+RUN_ERROR_CODE_MAX = 64
+
+
+def _run_result_fields(
+    *, outcome: Any, summary: Any, error_code: Any
+) -> tuple[dict[str, str] | None, CommandResult | None]:
+    """校验 ``stop-confirm`` 的结果三元组；返回 ``(值, None)`` 或 ``(None, 失败结果)``。
+
+    只做**写入面**校验（``runs.outcome`` 没有表级 CHECK，见迁移 058 头注释）：
+
+    - ``outcome``：缺省 / 空串 ⇒ ``unknown``；只认 :data:`RUN_OUTCOMES`；
+    - ``summary``：可选短摘要，≤ :data:`RUN_SUMMARY_MAX` 字符；命中凭据模式即拒
+      （复用 :func:`agent_run_context.detect_secret_pattern`）；
+    - ``error_code``：可选稳定错误码，≤ :data:`RUN_ERROR_CODE_MAX` 字符，同样的类型 /
+      凭据口径。
+
+    🔴 任何分支都不把 ``summary`` 原文写进 message / 错误信封 —— 凭据一旦落进日志或
+    事件，事后删不干净（它本来就只该落在 ``runs.result_summary`` 一列上）。
+    """
+    if outcome is None:
+        outcome_s = RUN_OUTCOME_DEFAULT
+    elif isinstance(outcome, str):
+        outcome_s = outcome.strip() or RUN_OUTCOME_DEFAULT
+    else:
+        return None, _fail(
+            CODE_INVALID_ARGUMENT,
+            "outcome 必须是字符串",
+            reason="outcome_not_string",
+            field="outcome",
+        )
+    if outcome_s not in RUN_OUTCOMES:
+        return None, _fail(
+            CODE_INVALID_ARGUMENT,
+            f"outcome 不合法（只允许 {' / '.join(RUN_OUTCOMES)}）",
+            reason="outcome_invalid",
+            field="outcome",
+            allowed=list(RUN_OUTCOMES),
+        )
+
+    if summary is None:
+        summary_s = ""
+    elif isinstance(summary, str):
+        summary_s = summary
+    else:
+        return None, _fail(
+            CODE_INVALID_ARGUMENT,
+            "summary 必须是字符串",
+            reason="summary_not_string",
+            field="summary",
+        )
+    if len(summary_s) > RUN_SUMMARY_MAX:
+        return None, _fail(
+            CODE_INVALID_ARGUMENT,
+            f"summary 超过 {RUN_SUMMARY_MAX} 字符上限",
+            reason="summary_too_long",
+            field="summary",
+            max_summary_len=RUN_SUMMARY_MAX,
+            length=len(summary_s),
+        )
+    hit = agent_run_context.detect_secret_pattern(summary_s)
+    if hit:
+        return None, _fail(
+            CODE_INVALID_ARGUMENT,
+            f"summary 命中密钥 / 凭据模式：{hit}",
+            reason="summary_secret_detected",
+            field="summary",
+            pattern=hit,
+        )
+
+    if error_code is None:
+        error_s = ""
+    elif isinstance(error_code, str):
+        error_s = error_code.strip()
+    else:
+        return None, _fail(
+            CODE_INVALID_ARGUMENT,
+            "error_code 必须是字符串",
+            reason="error_code_not_string",
+            field="error_code",
+        )
+    if len(error_s) > RUN_ERROR_CODE_MAX:
+        return None, _fail(
+            CODE_INVALID_ARGUMENT,
+            f"error_code 超过 {RUN_ERROR_CODE_MAX} 字符上限",
+            reason="error_code_too_long",
+            field="error_code",
+            max_error_code_len=RUN_ERROR_CODE_MAX,
+            length=len(error_s),
+        )
+    hit = agent_run_context.detect_secret_pattern(error_s)
+    if hit:
+        return None, _fail(
+            CODE_INVALID_ARGUMENT,
+            f"error_code 命中密钥 / 凭据模式：{hit}",
+            reason="error_code_secret_detected",
+            field="error_code",
+            pattern=hit,
+        )
+    return {"outcome": outcome_s, "summary": summary_s, "error_code": error_s}, None
+
 
 #: 接管静默窗口的默认长度：旧 run 的心跳停在这个窗口**之内** ⇒ 不能断言它已停。
 #: 设计见 ``docs/design/takeover.md``（租约过期 ≠ 进程停止）。
@@ -7260,8 +7372,23 @@ def _renew_lease(conn: sqlite3.Connection, claim: sqlite3.Row, *, now: int) -> i
     return renewed
 
 
-def _run_payload(run: sqlite3.Row, *, state: str) -> dict[str, Any]:
-    """契约 ``components.schemas.Run`` 的字段集（block / stop-confirm 的回执）。"""
+def _run_payload(
+    run: sqlite3.Row,
+    *,
+    state: str,
+    outcome: str | None = None,
+    result_summary: str | None = None,
+    error_code: str | None = None,
+) -> dict[str, Any]:
+    """契约 ``components.schemas.Run`` 的字段集（block / stop-confirm 的回执）。
+
+    0.5.0（#314 / #315）追加三个**可选**终态字段 ``outcome`` / ``result_summary`` /
+    ``error_code``（迁移 058）：旧响应必需字段一字不变，新字段缺省读行里的值。
+
+    - 显式传参优先（``stop-confirm`` 刚写完那一组，行是**写前**读的）；
+    - 行上缺列（058 之前的老库，``SELECT *`` 不带这三列）⇒ 按默认值处理（``unknown`` /
+      空串），**不炸也不算 KeyError**（读侧对老库降级，见设计 §七.6）。
+    """
     payload: dict[str, Any] = {
         "run_id": str(run["run_id"] or ""),
         "task_id": str(run["task_id"] or ""),
@@ -7280,6 +7407,27 @@ def _run_payload(run: sqlite3.Row, *, state: str) -> dict[str, Any]:
     # 032 之前的老库没有这一列：如实缺席（读侧也不编空串字段，见迁移 032 头注释）。
     if "workspace_id" in run.keys():
         payload["workspace_id"] = str(run["workspace_id"] or "")
+    # 058 之前的老库缺终态三列 ⇒ 按默认值兜底（不 KeyError、也不编造「成功 / 失败」）
+    keys = run.keys()
+    payload["outcome"] = (
+        outcome
+        if outcome is not None
+        else (
+            str(run["outcome"] or RUN_OUTCOME_DEFAULT)
+            if "outcome" in keys
+            else RUN_OUTCOME_DEFAULT
+        )
+    )
+    payload["result_summary"] = (
+        result_summary
+        if result_summary is not None
+        else (str(run["result_summary"] or "") if "result_summary" in keys else "")
+    )
+    payload["error_code"] = (
+        error_code
+        if error_code is not None
+        else (str(run["error_code"] or "") if "error_code" in keys else "")
+    )
     return payload
 
 
@@ -7612,6 +7760,9 @@ def confirm_stop(
     *,
     run_id: str,
     fence: int,
+    outcome: str = RUN_OUTCOME_DEFAULT,
+    summary: str = "",
+    error_code: str = "",
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
@@ -7625,6 +7776,13 @@ def confirm_stop(
     没确认过的 run 被接管时，报告必须写 ``stop_confirmed=false`` ——
     平台不知道旧进程死没死，所以它不能替执行者说「已经停了」。
 
+    0.5.0（#314 / #315，设计 §4.2）把这里扩成 run 进入终态的**唯一**结果写入：
+    可选 ``outcome`` / ``summary`` / ``error_code`` 三元组（只有 ``fence`` 必填 ⇒
+    旧客户端 ``{"fence": n}`` 逐字照旧工作，三元组取默认值）。校验在
+    :func:`_run_result_fields`：``outcome`` 只认四个合法值、``summary`` ≤ 2000 字符、
+    ``error_code`` ≤ 64 字符、命中凭据模式一律 400 —— 且 summary 原文**不**进事件、
+    不进日志。run 已终止后的非重放写仍由 :func:`_guard_run_write` 拒（不提供终态修订）。
+
     🔴 只关 run，**不碰** ``task_claims`` / ``flow_tasks``：领取的释放走
     ``DELETE /v1/claims/{claimId}``（同一个事实只允许一个写入口，设计 §3.2）。
     """
@@ -7635,9 +7793,24 @@ def confirm_stop(
         fence_i = int(fence)
     except (TypeError, ValueError):
         return _fail(CODE_INVALID_ARGUMENT, "fence 必须是整数")
+    fields, bad = _run_result_fields(outcome=outcome, summary=summary, error_code=error_code)
+    if bad is not None:
+        return bad
+    assert fields is not None  # _run_result_fields 只有 (值, None) / (None, 失败) 两种返回
+    outcome_s = fields["outcome"]
+    summary_s = fields["summary"]
+    error_s = fields["error_code"]
 
     now = _now(now_ms)
-    body = {"run_id": run_s, "fence": fence_i}
+    # 幂等键的规范化 body **包含**新字段（设计 §4.2）：缺省值也规范进 body ⇒
+    # 旧客户端 {"fence": n} 与显式写默认值的新客户端共用同一个摘要（同一次请求）。
+    body = {
+        "run_id": run_s,
+        "fence": fence_i,
+        "outcome": outcome_s,
+        "summary": summary_s,
+        "error_code": error_s,
+    }
     try:
         with _transaction(conn, path=path) as conn:
             broken = _precondition(conn, "confirm_stop")
@@ -7670,8 +7843,9 @@ def confirm_stop(
 
             conn.execute(
                 "UPDATE runs SET state = 'stopped', stop_confirmed_at_ms = ?, "
-                "heartbeat_at_ms = ?, ended_at_ms = ? WHERE run_id = ? AND fence = ?",
-                (now, now, now, run_s, fence_i),
+                "heartbeat_at_ms = ?, ended_at_ms = ?, outcome = ?, result_summary = ?, "
+                "error_code = ? WHERE run_id = ? AND fence = ?",
+                (now, now, now, outcome_s, summary_s, error_s, run_s, fence_i),
             )
             _emit(
                 conn,
@@ -7691,6 +7865,10 @@ def confirm_stop(
                     ),
                     "stop_confirmed_at_ms": now,
                     "previous_state": str(run["state"] or ""),
+                    # 0.5.0（#314 / #315，设计 §4.2）：事件带 outcome / error_code，
+                    # 🔴 **不带** summary 自由文本（长文本不进事件流与订阅）。
+                    "outcome": outcome_s,
+                    "error_code": error_s,
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
@@ -7700,7 +7878,13 @@ def confirm_stop(
                 True,
                 "",
                 200,
-                _run_payload(run, state="stopped")
+                _run_payload(
+                    run,
+                    state="stopped",
+                    outcome=outcome_s,
+                    result_summary=summary_s,
+                    error_code=error_s,
+                )
                 | {
                     "heartbeat_at_ms": now,
                     "stop_confirmed_at_ms": now,

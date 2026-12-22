@@ -555,7 +555,14 @@ def test_start_run_creates_a_running_row(world: World):
         "started_at_ms",
         "heartbeat_at_ms",
         "stop_confirmed_at_ms",
+        # 0.5.0（迁移 058 / #314 / #315）：Run 追加可选终态结果字段（旧字段不变）
+        "outcome",
+        "result_summary",
+        "error_code",
     }
+    assert body["outcome"] == "unknown"  # 刚登记 ⇒ 还没到终态
+    assert body["result_summary"] == ""
+    assert body["error_code"] == ""
     assert body["workspace_id"] == ""  # 没申报 ⇒ 空串（可选字段，空 = 未申报）
     assert body["state"] == "running"
     assert body["task_id"] == TASK

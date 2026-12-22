@@ -2906,12 +2906,19 @@ class ApiApp:
     def _run_stop_confirm(
         self, request: WriteRequest, credential: flow_subjects.Credential
     ) -> Response:
-        """``POST /v1/runs/{runId}/stop-confirm`` —— 执行者回报已停（200 / 409）。"""
+        """``POST /v1/runs/{runId}/stop-confirm`` —— 执行者回报已停（200 / 409）。
+
+        0.5.0（#314 / #315）扩展：body 可选 ``outcome`` / ``summary`` / ``error_code``
+        （只有 ``fence`` 必填）。类型错在这里 400（命令层还有第二道校验——两个入口）。
+        """
         body = dict(request.body or {})
         result = flow_commands.confirm_stop(
             credential,
             run_id=request.path_params.get("runId", ""),
             fence=_require_int(body, "fence"),
+            outcome=_optional_text(body, "outcome"),
+            summary=_optional_text(body, "summary"),
+            error_code=_optional_text(body, "error_code"),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
@@ -5192,6 +5199,10 @@ _RUN_FIELDS: tuple[str, ...] = (
     "started_at_ms",
     "heartbeat_at_ms",
     "stop_confirmed_at_ms",
+    # 0.5.0（#314 / #315，迁移 058）：可选终态结果字段（旧响应必需字段一字不变）
+    "outcome",
+    "result_summary",
+    "error_code",
 )
 #: ``POST /v1/runs/{runId}/heartbeat`` 的回执（契约这一小节自己写了 schema，**不是** Run）。
 _HEARTBEAT_FIELDS: tuple[str, ...] = (

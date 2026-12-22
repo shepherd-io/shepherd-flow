@@ -585,6 +585,18 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #   两列只在本清单声明（不进 CREATE TABLE issues）：新鲜库与老库列序一致，升级窗口守住。
     ("issues", "business_line_key", "TEXT NOT NULL DEFAULT ''"),
     ("issues", "business_line_digest", "TEXT NOT NULL DEFAULT ''"),
+    # 058（0.5.0 · #314 / #315 run 终态字段）：``stop-confirm`` 一次写入的结果三元组。
+    #   outcome —— unknown / succeeded / failed / cancelled（默认 unknown：旧行与旧客户端
+    #     不写 ⇒ 不按 Task 状态猜成功或失败）；
+    #   result_summary —— 可选短摘要（默认空串；长度与密钥模式由命令层校验，**不进事件**）；
+    #   error_code —— 可选稳定错误码（默认空串）。
+    #   🔴 不带 CHECK（理由同 operating_mode / task_key_batch_segment：ALTER TABLE 只补列、
+    #   不重跑表级约束）⇒ 合法性由 commands.confirm_stop 写侧校验、读侧缺列 / 脏值兜底。
+    #   三列同时也在 CREATE TABLE runs 的表尾声明（新鲜库建表即带；老库由这里的 ALTER 追加，
+    #   两处列序一致 ⇒ 升级窗口的新鲜/升级形状比对成立）。
+    ("runs", "outcome", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("runs", "result_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("runs", "error_code", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -2442,7 +2454,13 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           stop_requested_at_ms INTEGER,
           stop_confirmed_at_ms INTEGER,
           ended_at_ms          INTEGER,
-          note                 TEXT NOT NULL DEFAULT ''
+          note                 TEXT NOT NULL DEFAULT '',
+          -- 058（0.5.0 · #314 / #315）：stop-confirm 一次写入的结果三元组。
+          -- 🔴 与 _RUNTIME_COLUMN_DDL 里的同名条目逐列一致（列序放在表尾：老库是由
+          --   ALTER 追加到表尾的，新鲜库也必须同序，升级窗口比对才成立）。
+          outcome              TEXT NOT NULL DEFAULT 'unknown',
+          result_summary       TEXT NOT NULL DEFAULT '',
+          error_code           TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_run_task ON runs(task_id, state);
         CREATE INDEX IF NOT EXISTS idx_run_claim ON runs(claim_id);

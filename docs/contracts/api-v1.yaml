@@ -1593,9 +1593,27 @@ paths:
     post:
       tags: [run]
       summary: 停止确认（执行者回报已停）
-      description: 只有确认过的 run 才能被安全接管；未确认时接管报告带 stop_confirmed=false。
+      description: |
+        只有确认过的 run 才能被安全接管；未确认时接管报告带 stop_confirmed=false。
+
+        run 进入终态的唯一写入（不另设 finish 路由）：落 `state='stopped'`、
+        `stop_confirmed_at_ms`、`ended_at_ms`，并可选写入结构化结果三元组
+        `outcome` / `result_summary` / `error_code`（迁移 058）。只有 `fence` 必填 ——
+        旧客户端 `{"fence": n}` 照旧工作，三元组取默认值（`outcome='unknown'`、空串）。
+
+        - `outcome`：`unknown` / `succeeded` / `failed` / `cancelled`；空或缺省按
+          `unknown`，其它取值 400 `invalid_argument`（`reason=outcome_invalid`）。
+        - `summary` 与 `error_code` 是字符串（类型错 ⇒ 400 `*/_not_string`）；
+          `summary` ≤ 2000 字符、`error_code` ≤ 64 字符，超长 400（`summary_too_long` /
+          `error_code_too_long`）；命中凭据模式一律 400（如 `summary_secret_detected`）。
+        - `run.stop_confirmed` 事件 payload 追加 `outcome` 与 `error_code`，**不带
+          `summary`**（自由文本不进事件流）；`summary` 只在 run 读面与回执里出现。
+        - 幂等：规范化 body 含新字段；同 `Idempotency-Key` 重放得到同一结果，同 key
+          不同 body 按既有语义冲突。run 已终止后的非重放写仍 409（不提供终态修订）。
+        - 只改 `runs`，不碰 `task_claims` / `flow_tasks`（释放走 `DELETE /v1/claims/{claimId}`）。
       parameters:
         - $ref: "#/components/parameters/RunId"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -1605,8 +1623,29 @@ paths:
               required: [fence]
               properties:
                 fence: {type: integer}
+                outcome:
+                  type: string
+                  enum: [unknown, succeeded, failed, cancelled]
+                  default: unknown
+                  description: 这次执行自己的结果（不替代 Task 状态）；空/缺省 = unknown
+                summary:
+                  type: string
+                  maxLength: 2000
+                  default: ""
+                  description: 可选短摘要（不进事件 payload）；命中凭据模式 400
+                error_code:
+                  type: string
+                  maxLength: 64
+                  default: ""
+                  description: 可选稳定错误码
       responses:
-        "200": {description: ok}
+        "200":
+          description: 已确认停止（回执是 Run 的投影，含终态结果三元组）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Run"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "409": {$ref: "#/components/responses/Conflict"}
         "403": {$ref: "#/components/responses/Forbidden"}
 
   /v1/tasks/{taskId}/deliveries:
@@ -7074,6 +7113,24 @@ components:
         started_at_ms: {type: integer}
         heartbeat_at_ms: {type: integer}
         stop_confirmed_at_ms: {type: [integer, "null"]}
+        outcome:
+          type: string
+          enum: [unknown, succeeded, failed, cancelled]
+          default: unknown
+          description: >-
+            这次执行自己的结果（迁移 058；0.5.0 · #314 / #315）。`stop-confirm` 写入；
+            旧行与旧客户端不写 ⇒ `unknown`（不按 Task 状态猜成功或失败）。
+            不替代 Task 的 `status`。
+        result_summary:
+          type: string
+          default: ""
+          description: >-
+            可选的执行结果短摘要（≤ 2000 字符；命中凭据模式拒写）。**不进**
+            `run.stop_confirmed` 事件 payload —— 只在 run 读面与 `stop-confirm` 回执里返回。
+        error_code:
+          type: string
+          default: ""
+          description: 可选稳定错误码（≤ 64 字符；随 `run.stop_confirmed` 事件 payload 一起带出）
 
     Artifact:
       type: object
