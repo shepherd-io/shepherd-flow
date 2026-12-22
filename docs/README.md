@@ -11,7 +11,7 @@
 - **复盘** `postmortem/`：事故根因、修复与防复发
 - **维护** `maintenance/`：仓库级策略（提交历史规则等）
 - **Runbook** `runbooks/`：需要按步骤执行的运维动作（切换 / 回滚 / 观察期判据）
-- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.4.2.md](releases/v0.4.2.md)；上一版 [releases/v0.4.1.md](releases/v0.4.1.md)）
+- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.4.3.md](releases/v0.4.3.md)；上一版 [releases/v0.4.2.md](releases/v0.4.2.md)）
 - **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）
 
 ## 推荐阅读顺序
