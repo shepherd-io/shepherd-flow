@@ -3251,11 +3251,14 @@ class ApiApp:
 
         - body 可选、只认 ``summary``（未知字段 400；``summary`` ≤ 200 字符）；
         - ``Idempotency-Key`` 必填；``If-Match`` 可选，给了就校验 revision
-          （形状不合 ⇒ 400 ``if_match_invalid``）；
+          （形状不合 ⇒ 400 ``if_match_invalid``），且**先于** ``resolved`` 幂等读回：
+          Task 已 ``resolved`` 但带过期 ``If-Match`` 仍返回 409 ``version_conflict``；
         - 权限 / 状态机 / 事件与 ``record_task_resolved`` 的复用全在命令层
           （:func:`shepherd.flow.commands.complete_task`）：403 ``forbidden_role`` /
           404 ``task_not_found`` / 409 ``task_terminal`` / 409 ``version_conflict``；
-        - 已 resolved 再调 ⇒ 200 ``changed=false``（不重复事件、不 bump revision）。
+        - 已 resolved 再调 ⇒ 200 ``changed=false``（不重复事件、不 bump revision）；
+        - Task 无独立验收层：``complete`` 只表示执行完成，不替代 Issue 级
+          Review / QA 与 ``resolved -> done`` 完成确认。
         """
         body = dict(request.body or {})
         extra = sorted(set(body) - {"summary"})

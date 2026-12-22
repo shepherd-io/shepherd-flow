@@ -378,8 +378,8 @@ TOOLS: tuple[Tool, ...] = (
     Tool("refuse_task", "拒绝做 Task（终态 refused；与架构设计冲突；reason 必填，阻塞 Issue resolve）。",
          _obj({"task_id": _STR, "reason": _STR, "evidence": {"type": "object"},
                "idempotency_key": _STR}, ["task_id", "reason"]), _refuse_task),
-    # 0.4.5 · #362：Task 自完成（assignee 自测完成；不替代独立验收）
-    Tool("complete_task", "自测完成后把 Task 标记为完成（仅该 Task 当前 assignee 或 maintainer）。这是自测完成，不替代独立验收；Issue 级 Review / QA 仍生效。已 resolved 再调返回 changed=false。",
+    # 0.4.5 · #362：Task 自完成（assignee 自测完成；Task 无独立验收层）
+    Tool("complete_task", "自测完成后把 Task 标记为完成（仅该 Task 当前 assignee 或 maintainer）。Task 无独立验收层，complete 只表示执行完成；不替代 Issue 级 Review / QA 与 resolved -> done 完成确认。旧 delivery / acceptance 路径仅为可选证据链，不是 Task 验收层。已 resolved 再调返回 changed=false；过期 expected_revision（If-Match）返回 409。",
          _obj({"task_id": _STR, "summary": _STR, "expected_revision": _STR,
                "idempotency_key": _STR}, ["task_id"]), _complete_task),
 )
