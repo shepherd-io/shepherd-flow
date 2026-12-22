@@ -6884,6 +6884,8 @@ components:
           type: array
           description: 未完成的前置任务 id
           items: {type: string}
+        execution:
+          $ref: "#/components/schemas/TaskExecutionSummary"
 
     AppendTaskInput:
       type: object
@@ -7135,6 +7137,28 @@ components:
           type: array
           items: {$ref: "#/components/schemas/Event"}
         next_after: {type: integer}
+
+    TaskExecutionSummary:
+      type: object
+      description: >-
+        Issue 详情里每个 Task 的轻量执行摘要（0.5.0 · #315C）。字段与
+        `GET /v1/tasks/{taskId}/execution` 同源（同一套只读投影；过期只体现在
+        `effective_state` / `lease_expired`，不写库、不发事件）；完整 attempts /
+        agent_runs 仍走专用读面。整页一次批量查询，查询次数不随 Task 数增长。
+      properties:
+        claim:
+          oneOf:
+            - $ref: "#/components/schemas/TaskExecutionClaim"
+            - type: "null"
+        current_run:
+          oneOf:
+            - $ref: "#/components/schemas/TaskExecutionCurrentRun"
+            - type: "null"
+        attempt_count: {type: integer}
+        last_failure:
+          oneOf:
+            - $ref: "#/components/schemas/TaskExecutionFailure"
+            - type: "null"
 
     TaskExecution:
       type: object

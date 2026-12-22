@@ -2596,7 +2596,9 @@ class ApiApp:
         if route == "project_issue_detail":
             who = self._authenticate(conn, who_headers)
             _reject_unknown(query, ())
-            detail = reads.get_issue_by_project_number(conn, ident, number, who.uid)
+            detail = reads.get_issue_by_project_number(
+                conn, ident, number, who.uid, now_ms=self._now()
+            )
             if detail is None:
                 self._deny_story(conn, f"{ident}-{number}", who, path, request_id)
             etag = f'"rev={detail["revision"]}"'
@@ -2625,7 +2627,7 @@ class ApiApp:
         who = self._authenticate(conn, who_headers)
         if route == "story_detail":
             _reject_unknown(query, ())
-            detail = reads.get_issue(conn, ident, who.uid)
+            detail = reads.get_issue(conn, ident, who.uid, now_ms=self._now())
             if detail is None:
                 self._deny_story(conn, ident, who, path, request_id)
             etag = f'"rev={detail["revision"]}"'
