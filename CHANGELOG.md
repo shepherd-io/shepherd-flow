@@ -8,6 +8,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.4.2] - 2026-12-22
+
+Bug-fix patch for 0.4.1 covering six reported issues: progress-path Task completion auto-resolve, notify-bridge recipient payloads and dry-run cursor handling, expired ownership requests, Story references by `issue_key`, bound-Story/list/view project metadata, and `search_files` / `db_query` error guidance. **No schema migration** (flow latest stays **056**, runtime latest stays **035**, upgrade support baseline stays **043**); no new configuration keys, environment variables or dependencies. Full release narrative: [docs/releases/v0.4.2.md](docs/releases/v0.4.2.md).
+
+### Fixed
+
+- **Progress completion triggers auto-resolve (#311).** `story_flow(action="progress", status="done")` closes the Task through `record_task_resolved`: on the first transition into a completed state it writes `resolved` (`completed_at`, `revision + 1`), emits `task.resolved`, and runs the same `auto_resolve_on_last_task` path as acceptance (Issue `in_progress -> resolved`, `issue.resolved`, when readiness passes); skipped conditions keep the Issue in place.
+- **Notify bridge payload alignment and dry-run (#316).** Default recipient rules read real payload fields: `claim.expired` accepts `expired_uid` (keeps `holder_uid` fallback), `task.dispatched` / `task.reassigned` prefer `to_uid` (keeps `assignee_uid` fallback), and `delivery.submitted` / `acceptance.decided` resolve the Task from payload `task_id`. `run_once` dry-run no longer advances the cursor or counts messages as sent, leaving the backlog for a real run; regression tests guard every `DEFAULT_EVENTS` rule with actual `_emit` payload shapes.
+- **Expired ownership requests (#320).** The read path derives `status="expired"` for stale pending requests using the same predicate as `confirm`'s `request_expired` check without writing; retrying with the same `Idempotency-Key` after expiry mints a fresh request, retires the old row as expired with a `superseded_by` reason, and releases the key. Live replay semantics are unchanged; expired confirmation returns `410`; concurrent re-request and enroll-exchange flows are tested; ownership design and API contract are updated.
+- **Story references by id or `issue_key` (#319).** All Story/Issue references route through `flow.db.resolve_issue_ref`: internal id wins on conflict, `issue_key` fallback is case-insensitive, ambiguous matches fail closed, and not-found reports both forms were checked. `get_issue`, `get_issue_opt` and Story command/tool entry points canonicalise to the internal id; the glossary documents the equivalence.
+- **Bound-Story context, list and view metadata (#318).** Bound-Story context includes `project_key`, project name and primary path; `story list` items add `project_id` / `project_key` / `issue_key`; `story view` adds project `issue_key` beside `project_scope`; `docs/design/configuration-facts.md` is regenerated.
+- **`search_files` and `db_query` error guidance (#308).** `search_files` accepts an existing file path, searches only that file, says so in the result, and relativises results to its parent; `target=files` filenames are `fnmatch`-filtered; missing paths return an actionable hint. `db_query` appends capped schema hints (table list, referenced columns, did-you-mean) for missing table/column errors; the closest-table similarity cutoff rises from 0.5 to 0.6.
+
+### Changed
+
+- **Repository history policy (docs only, #350, #351).** ADR, history policy, CONTRIBUTING and lifecycle flow record the default rebase-only merge rule; a merge commit requires explicit human maintainer authorization, otherwise all paths (including automation) rebase; Identity Audit stays strict after reverting the merge-commit relaxation (#349).
+
+### Upgrade notes
+
+- **No database migration is required:** flow latest **056**, runtime latest **035**, upgrade support baseline **043** (0.2.0). No configuration edits are required; restart API, MCP server and gateway processes and verify `version: "0.4.2"`.
+- Behaviour changes: the progress path now auto-resolves the last completed Task when enabled; default notify recipients align with real payloads and dry-run leaves the backlog; expired ownership requests read as `expired` and can be re-requested with the same idempotency key; Story tools accept internal ids or `KEY-123`; `search_files` with a file path searches only that file and `db_query` errors include schema hints.
+
 ## [0.4.1] - 2026-12-21
 
 Bug-fix patch for 0.4.0 covering fourteen reported issues: error mapping, DB path/guidance, turn-journal scope, cron approvals and owner-scoped execution, malformed-text retry, acceptance-card TTL, `doctor` memory.db detection, Story archive handoff, caller diagnostics, web read-only Flute auth, the `knowledge` tool gate and in-loop context compression. **No schema migration** (flow latest stays **056**, runtime latest stays **035**, upgrade support baseline stays **043**); no new configuration keys, environment variables or dependencies. Full release narrative: [docs/releases/v0.4.1.md](docs/releases/v0.4.1.md).
