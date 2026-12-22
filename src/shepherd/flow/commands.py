@@ -312,8 +312,10 @@ _REQUIRED_TABLES = {
     "append_task": ("project_members", "issues", "flow_phases", "domain_events"),
     "cancel_task": ("project_members", "task_claims", "domain_events"),
     "refuse_task": ("project_members", "task_claims", "domain_events"),
-    # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）：写 flow_tasks + 事件
-    "complete_task": ("project_members", "flow_tasks", "domain_events"),
+    # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）：写 flow_tasks + 事件；
+    # `record_task_resolved` 会调 `_maybe_auto_resolve_issue()` 读 `issues`（自动收口
+    # 最后一条 Task）⇒ 缺表时报迁移前置错误，而不是运行到收口才 500。
+    "complete_task": ("project_members", "issues", "flow_tasks", "domain_events"),
     "submit_delivery": ("project_members", "task_claims", "delivery_manifests", "domain_events"),
     "create_acceptance": (
         "project_members",
@@ -6527,24 +6529,27 @@ def complete_task(
 ) -> CommandResult:
     """Task 自完成（``POST /v1/tasks/{taskId}/complete``，0.4.5 · #362）。
 
-    0.4.4 之前 HTTP 能写 Task ``resolved`` 的只有「交付 → 独立验收 → verdict
-    pass」一条路（``create_acceptance`` 无条件走 owner 级独立性检查，单 owner 多
+    0.4.4 之前 HTTP 能写 Task ``resolved`` 的只有交付 / 验收路径的 ``verdict
+    pass`` 分支（``create_acceptance`` 无条件走 owner 级独立性检查，单 owner 多
     agent 的部署全部被拒）；本地 progress 路径（``record_task_resolved``）存在但
     没有 HTTP / MCP 入口。本命令把那条已有路径开放出来：
 
     1. 任务不存在（按内部 id 或 ``task_key`` 同一口径解析）⇒ 404 ``task_not_found``；
     2. 权限：maintainer（``task:update_status``）**或** 该 Task 当前 assignee
-       （developer 走 ``task:claim`` 授权 + assignee 校验；同 owner 的 sibling
+       （developer 走 ``task:claim`` 授权 + ``task.assignee`` 校验；同 owner 的 sibling
        agent 不算）；两者都不满足 ⇒ 403 ``forbidden_role``；
-    3. 已是 ``resolved`` ⇒ 200 ``changed=false``（不写事件、不 bump revision）；
-    4. ``cancelled`` / ``refused`` ⇒ 409 ``task_terminal``；
-    5. ``If-Match`` 给了且 revision 不符 ⇒ 409 ``version_conflict``；
+    3. ``If-Match`` 给了且 revision 不符 ⇒ 409 ``version_conflict`` —— **先于**幂等
+       读回判定：Task 已 ``resolved`` 但带过期 ``If-Match`` 仍返回 409，不是 200
+       ``changed=false``（契约：给了 ``If-Match`` 且与当前 revision 不符即版本冲突）；
+    4. 已是 ``resolved`` ⇒ 200 ``changed=false``（不写事件、不 bump revision）；
+    5. ``cancelled`` / ``refused`` ⇒ 409 ``task_terminal``；
     6. 调 :func:`record_task_resolved`（``source="api"``），**同一事务**里写
        ``resolved`` + ``completed_at`` + ``revision + 1``、发 ``task.resolved``
        事件、调与验收路径同一个 :func:`_maybe_auto_resolve_issue`。
 
-    不要求交付 / 验收，也不改交付验收路径；Issue 级 Review / QA 与
-    ``resolved -> done`` 确认照旧生效。
+    Task 不设独立验收层：``complete`` 只表示执行完成，不要求交付 / 验收，也不改
+    交付验收路径；不替代 Issue 级 Review / QA 与 ``resolved -> done`` 完成确认。
+    旧 delivery / acceptance 路径仅为可选证据链，不是 Task 验收层。
     """
     task_ref = str(task_id or "").strip()
     summary_s = str(summary or "").strip()
@@ -6582,6 +6587,15 @@ def complete_task(
 
             previous = str(task["status"] or "").strip().lower()
             current = _revision_of(task)
+            # If-Match 优先：给了 If-Match 且与当前 revision 不符 ⇒ 409 version_conflict，
+            # **即使** Task 已是 resolved —— 版本冲突不能被幂等读回吞成 200 changed=false
+            # （0.4.5 · #362 复审；契约：给了 If-Match 且不符即 version_conflict）。
+            if expected_revision is not None and int(expected_revision) != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {int(expected_revision)} != {current}",
+                    current_revision=current,
+                )
             if previous == "resolved":
                 # 幂等重试安全：不重复发事件、不 bump revision（revision 保持原值）
                 result = CommandResult(
@@ -6608,12 +6622,6 @@ def complete_task(
                     f"Task 状态是 {previous}（终态），不能完成",
                     task_id=task_s,
                     status=previous,
-                )
-            if expected_revision is not None and int(expected_revision) != current:
-                return _fail(
-                    CODE_VERSION_CONFLICT,
-                    f"revision {int(expected_revision)} != {current}",
-                    current_revision=current,
                 )
 
             completion = record_task_resolved(

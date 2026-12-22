@@ -13,7 +13,8 @@
 4. 已 ``resolved`` 再调 ⇒ 200 ``changed=false``，不重复事件、不 bump revision；
 5. ``cancelled`` / ``refused`` ⇒ 409 ``task_terminal``；
 6. 不存在的 Task ⇒ 404 ``task_not_found``；
-7. ``If-Match`` revision 不符 ⇒ 409 ``version_conflict``；
+7. ``If-Match`` revision 不符 ⇒ 409 ``version_conflict``；**先于**幂等读回：Task 已
+   ``resolved`` 且带过期 ``If-Match`` 仍是 409（不是 200 ``changed=false``）；
 8. ``auto_resolve_on_last_task`` OFF / 非最后一条 Task / gate 阻塞 ⇒ 对应
    ``auto_resolve_skipped``，Issue 保持 ``in_progress``；
 9. 现有 ``create_acceptance`` owner 级独立性（同 owner 分身自验仍 403
@@ -412,6 +413,51 @@ def test_if_match_conflict_returns_409_version_conflict(world: World):
     good = _complete(world, dev, if_match=f'"rev={current}"', key="idem-conflict-02")
     assert good.status == 200, good.payload
     assert good.payload["changed"] is True
+
+
+def test_resolved_task_with_stale_if_match_still_returns_409_version_conflict(world: World):
+    """0.4.5 复审 · If-Match 优先级：Task 已 resolved 且带过期 If-Match ⇒ 409。
+
+    契约：给了 ``If-Match`` 且与当前 revision 不符 ⇒ 409 ``version_conflict``。
+    ``resolved`` 的 200 ``changed=false`` 只是**幂等读回**（无 If-Match 或 If-Match
+    恰等于当前 revision），不能把过期的前置条件吞成 200。因此 revision 校验必须在
+    ``resolved`` 幂等分支之前（``_idem_begin`` 重放之后）。
+    """
+    _seed(world)
+    dev = _token(world, DEV)
+
+    first = _complete(world, dev, key="idem-resolved-01")
+    assert first.status == 200, first.payload
+    rev = int(first.payload["revision"])
+    assert len(_events(world, "task.resolved")) == 1
+
+    stale = _complete(world, dev, if_match=f'"rev={rev - 1}"', key="idem-resolved-02")
+    assert stale.status == 409, stale.payload
+    assert stale.payload["code"] == "version_conflict"
+    assert stale.payload["details"]["current_revision"] == rev
+    # 幂等读回没有发生：不重复事件、不 bump revision
+    assert len(_events(world, "task.resolved")) == 1
+    assert _one(world, "SELECT revision FROM flow_tasks WHERE id = ?", (TASK,))["revision"] == rev
+
+    # 对照：If-Match 命中当前 revision（或无 If-Match）⇒ 仍是 200 changed=false
+    same = _complete(world, dev, if_match=f'"rev={rev}"', key="idem-resolved-03")
+    assert same.status == 200, same.payload
+    assert same.payload["changed"] is False
+    assert same.payload["revision"] == rev
+    plain = _complete(world, dev, key="idem-resolved-04")
+    assert plain.status == 200, plain.payload
+    assert plain.payload["changed"] is False
+    assert len(_events(world, "task.resolved")) == 1
+
+
+def test_complete_task_precondition_requires_issues_table():
+    """0.4.5 复审 nit：``record_task_resolved`` 会调 ``_maybe_auto_resolve_issue()`` 读
+    ``issues``（自动收口最后一条 Task）⇒ ``_REQUIRED_TABLES["complete_task"]`` 必须含
+    ``issues``，缺表时走迁移前置错误（显式失败），而不是收口到一半 500。"""
+    from shepherd.flow import commands as flow_commands
+
+    required = flow_commands._REQUIRED_TABLES["complete_task"]
+    assert "issues" in required and "flow_tasks" in required
 
 
 def test_complete_validates_transport_shape(world: World):

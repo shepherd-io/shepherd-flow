@@ -2528,10 +2528,11 @@ paths:
       summary: Task 自完成（assignee 自测完成；0.4.5；#362）
       description: |+
         **当前 Task assignee 自测通过后直接把 Task 标记完成**（或被维护者授权）。
+        **Task 不设独立验收层**：`complete` 只表示执行完成，不要求交付 / 验收。
 
-        0.4.4 之前 HTTP 能写 Task `resolved` 的只有「交付 → 独立验收 → verdict pass」
-        一条路（`create_acceptance` 无条件走 owner 级独立性检查，同一 owner 下的多个
-        agent 互相验收都会被拒）。本端点复用 progress 路径的
+        0.4.4 之前 HTTP 能写 Task `resolved` 的只有交付 / 验收路径（`_decide_acceptance`
+        的 `pass` 分支；`create_acceptance` 无条件走 owner 级独立性检查，同一 owner 下的
+        多个 agent 互相验收都会被拒）。本端点复用 progress 路径的
         `flow.commands.record_task_resolved`：写 `resolved` + `completed_at` +
         `revision + 1`、发 `task.resolved` 事件、调与验收路径同一个
         `_maybe_auto_resolve_issue`（`auto_resolve_on_last_task` 开关 / gate /
@@ -2541,12 +2542,15 @@ paths:
           assignee（developer 走 `task:claim` / `task:work` 授权 + `task.assignee`
           校验）；同一 owner 下的 sibling agent、Issue assignee 都不算权限。
           两者都不满足 ⇒ 403 `forbidden_role`。
+        - `If-Match: rev=N` 可选；给出且与当前 revision 不符 ⇒ 409 `version_conflict`
+          （**先于**幂等读回判定：Task 已 `resolved` 但带过期 `If-Match` 仍是 409，
+          不是 200 `changed=false`）。
         - 已 `resolved` 再调用 ⇒ 200 `changed=false`（不重复事件、不 bump revision）。
         - `cancelled` / `refused` ⇒ 409 `task_terminal`。
-        - `If-Match: rev=N` 可选，给出且与当前 revision 不符 ⇒ 409 `version_conflict`。
         - body 可选、只认 `summary`（≤ 200 字符；未知字段 400）。
-        - **不**替代交付 / 验收路径，也**不**新增 `acceptance_required` 开关；
-          Issue 级 Review / QA 与 `resolved -> done` 完成确认照旧生效。
+        - **不**新增 `acceptance_required` 开关；不替代 Issue 级 Review / QA 与
+          `resolved -> done` 完成确认。旧 delivery / acceptance 路径仅为**可选证据链**，
+          不是 Task 验收层。
       parameters:
         - $ref: "#/components/parameters/TaskId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -6861,7 +6865,8 @@ components:
       type: object
       description: >-
         Task 自完成回执。`changed=false` 表示这次是幂等读回（Task 已是 `resolved`），
-        没有写库、不重复事件、不 bump revision。
+        没有写库、不重复事件、不 bump revision（带过期 `If-Match` 时不会走到这里，
+        而是 409 `version_conflict`）。
       required: [task_id, issue_id, status, previous_status, changed, revision,
                  auto_resolved, auto_resolve_skipped]
       properties:

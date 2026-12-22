@@ -290,9 +290,16 @@ def test_complete_task_posts_to_api_and_forwards_headers_and_summary():
     assert generated.calls[0][2] == {}
     assert generated.calls[0][3].get("if_match") is None
     assert generated.calls[0][3]["idempotency_key"].startswith("mcp-")
-    # 工具描述里必须说清「自测完成，不替代独立验收；Issue 级 Review/QA 仍生效」
+    # 工具描述里必须说清验收术语（0.4.5 复审）：Task 无独立验收层、complete 只表示
+    # 执行完成、不替代 Issue 级 Review / QA 与 resolved -> done 完成确认、旧
+    # delivery / acceptance 路径仅为可选证据链（不是 Task 验收层）。
     desc = {t["name"]: t for t in tools.tool_specs()}["complete_task"]["description"]
-    assert "不替代独立验收" in desc and "Review" in desc and "QA" in desc
+    assert "无独立验收层" in desc and "只表示执行完成" in desc
+    assert "Review" in desc and "QA" in desc and "resolved -> done" in desc
+    assert "可选证据链" in desc and "不是 Task 验收层" in desc
+    # 旧框架措辞（把交付 / 验收说成 Task 的强制验收层）不得残留
+    assert "不替代独立验收" not in desc
+    assert "需要强制独立验收" not in desc
 
 
 class _HeaderCapture(BaseHTTPRequestHandler):
