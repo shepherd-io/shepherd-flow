@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import _schema_cache
+
 
 def flow_db_path() -> str | None:
     """框架统一出口；导入失败时返回 ``None``（降级，不抛）。"""
@@ -53,9 +55,16 @@ def connect_existing(path: str | None = None) -> sqlite3.Connection | None:
 
 
 def has_table(conn: sqlite3.Connection | None, name: str) -> bool:
-    """表存在性预检。``conn`` 为 ``None`` 或查询失败 ⇒ ``False``。"""
+    """表存在性预检。``conn`` 为 ``None`` 或查询失败 ⇒ ``False``。
+
+    静态 schema 事实走 :mod:`shepherd.flow._schema_cache` 的进程内缓存（#353）：
+    缓存不可用（内存库 / 事务中 / 假连接）时回退到直接查询，语义不变。
+    """
     if conn is None or not name:
         return False
+    cached = _schema_cache.has_table(conn, name)
+    if cached is not None:
+        return cached
     try:
         row = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
@@ -66,8 +75,13 @@ def has_table(conn: sqlite3.Connection | None, name: str) -> bool:
 
 
 def table_columns(conn: sqlite3.Connection | None, name: str) -> set[str]:
-    """读列名集合；表不存在 / 读失败 ⇒ 空集合。"""
-    if conn is None or not has_table(conn, name):
+    """读列名集合；表不存在 / 读失败 ⇒ 空集合（静态结果进程内缓存，见 #353）。"""
+    if conn is None or not name:
+        return set()
+    cached = _schema_cache.table_columns(conn, name)
+    if cached is not None:
+        return cached
+    if not has_table(conn, name):
         return set()
     try:
         rows = conn.execute(f"PRAGMA table_info({name})").fetchall()

@@ -23,6 +23,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Iterable
 
+from shepherd.flow import _sqlite_guard as guard
+
 VERSION_STATE_PLANNED = "planned"
 VERSION_STATE_CURRENT = "current"
 VERSION_STATE_ARCHIVED = "archived"
@@ -109,23 +111,13 @@ def issue_target_projection(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _version_table(conn: sqlite3.Connection) -> bool:
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_versions'"
-        ).fetchone()
-    except sqlite3.Error:
-        return False
-    return row is not None
+    """版本表存在性（走 ``guard.has_table``：静态 schema 事实命中缓存，#353）。"""
+    return guard.has_table(conn, "project_versions")
 
 
 def _issue_version_table(conn: sqlite3.Connection) -> bool:
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'issue_versions'"
-        ).fetchone()
-    except sqlite3.Error:
-        return False
-    return row is not None
+    """版本绑定表存在性（同上，走缓存）。"""
+    return guard.has_table(conn, "issue_versions")
 
 
 def target_versions_for(

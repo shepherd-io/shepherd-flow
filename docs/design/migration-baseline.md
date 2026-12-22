@@ -35,6 +35,8 @@ flow 核心表（`issues` / `flow_phases` / `flow_tasks` / `projects` / `approva
 
 **只读约束**：只查 `sqlite_master` 与 `PRAGMA table_info`（连接用 `mode=ro` URI），不建表、不补列、不跑迁移；读取失败不得被吞成「无表的新库」。
 
+**读路径缓存**：检测结果是静态事实（只有迁移 / 换库才变）。`/ready` 与 `api --check` 已有指向同一库的只读连接时传 `conn=`，检测结果按「库路径 + inode + `PRAGMA schema_version` + 迁移账本指纹」进程内缓存（`flow/_schema_cache.py`，见 #353）；不传 `conn`（CLI / 写侧闸门）照旧每次现读。
+
 ## 三、冻结快照（仅测试用）
 
 升级起点的固定输入存放在 `tests/fixtures/flow_schema/`，由**真实 tag 的代码**对新空库执行 `flow/db.py::ensure_schema()` 后导出纯 DDL（不含业务数据与真实 uid）：

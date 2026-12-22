@@ -8,7 +8,10 @@
 
 1. **绝不建库**：路径不存在 ⇒ 返回 ``None``，由调用方给 503/500，不在磁盘上留空库。
 2. **每请求一条连接**：``sqlite3`` 连接不跨线程共享（``ThreadingHTTPServer`` 每请求
-   一个线程）；读只有短事务，开销可忽略。
+   一个线程）；读只有短事务，开销可忽略。schema 的**静态内省结果**（表/列/基线/迁移
+   目录清单）按「DB 路径 + inode + ``PRAGMA schema_version`` + 迁移账本指纹」进程内
+   缓存（:mod:`shepherd.flow._schema_cache`，见 #353）—— 不再每请求
+   ``PRAGMA table_info``；动态数据（凭据归属、警告、就绪判定）照旧每请求现查。
 3. **WAL 只读的现实边界**（实测，非推测）：``mode=ro`` 能读 WAL 库的前提是
    ``-shm`` 已存在（写过一次就会留下）。若库里从未写过、``-shm`` 无法创建，
    只读打开会 ``attempt to write a readonly database`` —— 这时才回退
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +56,10 @@ LEDGER_TABLE = "schema_version"
 
 #: 本包发布时携带的最大迁移号（读目录不用写死：由 :func:`shipped_migration_versions` 算）。
 _MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
+
+#: 迁移目录清单的进程内缓存（静态事实；键 = 目录路径 + inode + mtime）。
+_SHIPPED_LOCK = threading.Lock()
+_SHIPPED_CACHE: dict[tuple[Any, ...], tuple[int, ...]] = {}
 
 
 def _parse_local_ts(text: str) -> int:
@@ -125,8 +133,22 @@ def missing_surface(conn: sqlite3.Connection | None) -> list[str]:
 
 
 def shipped_migration_versions(directory: str | Path | None = None) -> list[int]:
-    """本包携带的迁移版本号（升序）。目录不可读 ⇒ ``[]``。"""
+    """本包携带的迁移版本号（升序）。目录不可读 ⇒ ``[]``。
+
+    目录内容属静态事实：按「目录路径 + inode + mtime」进程内缓存，不每请求 listdir。
+    """
     target = Path(directory) if directory else _MIGRATIONS_DIR
+    key: tuple[Any, ...] | None = None
+    try:
+        st = os.stat(target)
+        key = (str(target), int(st.st_ino), int(st.st_mtime_ns))
+    except OSError:
+        key = None
+    if key is not None:
+        with _SHIPPED_LOCK:
+            cached = _SHIPPED_CACHE.get(key)
+        if cached is not None:
+            return list(cached)
     versions: list[int] = []
     try:
         for name in sorted(os.listdir(target)):
@@ -137,7 +159,13 @@ def shipped_migration_versions(directory: str | Path | None = None) -> list[int]
                 versions.append(int(head))
     except OSError:
         return []
-    return sorted(versions)
+    versions.sort()
+    if key is not None:
+        with _SHIPPED_LOCK:
+            if len(_SHIPPED_CACHE) >= 8:
+                _SHIPPED_CACHE.clear()
+            _SHIPPED_CACHE[key] = tuple(versions)
+    return versions
 
 
 def applied_versions(conn: sqlite3.Connection | None) -> set[int] | None:
@@ -301,13 +329,18 @@ def gate_report(conn: sqlite3.Connection | None) -> dict[str, Any]:
 def _detect_baseline(
     conn: sqlite3.Connection | None, db_path: str | Path | None = None
 ) -> schema_baseline.FlowSchemaDetection | None:
-    """flow.db 迁移支持基线检测（只读）。无可检测路径（内存库）⇒ ``None``。"""
+    """flow.db 迁移支持基线检测（只读）。无可检测路径（内存库）⇒ ``None``。
+
+    ``conn`` 一并传给 :func:`schema_baseline.detect_flow_schema`：同一库的检测结果按
+    「路径 + inode + schema_version + 迁移账本指纹」进程内缓存（#353），
+    ``/ready`` 不再每请求现读 schema。
+    """
     path = str(db_path or "").strip()
     if not path and conn is not None:
         path = schema_baseline.connection_main_path(conn)
     if not path:
         return None
-    return schema_baseline.detect_flow_schema(path)
+    return schema_baseline.detect_flow_schema(path, conn=conn)
 
 
 def _baseline_summary(detection: schema_baseline.FlowSchemaDetection | None) -> dict[str, Any] | None:

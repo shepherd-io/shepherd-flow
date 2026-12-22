@@ -407,12 +407,12 @@ _BINDING_COLUMNS: tuple[str, ...] = (
 
 
 def _binding_columns(conn: sqlite3.Connection) -> set[str]:
-    """``issue_flow_bindings`` 实际有哪些列（036 之前的库缺六列 ⇒ 如实缺）。"""
-    try:
-        rows = conn.execute("PRAGMA table_info(issue_flow_bindings)").fetchall()
-    except sqlite3.Error:
-        return set()
-    return {str(item[1]) for item in rows}
+    """``issue_flow_bindings`` 实际有哪些列（036 之前的库缺六列 ⇒ 如实缺）。
+
+    走 ``guard.table_columns``：静态 schema 事实命中进程内缓存（#353），不每请求
+    ``PRAGMA table_info``。
+    """
+    return guard.table_columns(conn, "issue_flow_bindings")
 
 
 def _primary_flow_projection(row: sqlite3.Row) -> dict[str, Any]:
@@ -629,12 +629,9 @@ def _project_columns(conn: sqlite3.Connection) -> set[str]:
 
     读面与写面（``flow/projects.py``）都按「列在不在」分支：补列是启动侧
     ``ensure_schema()`` 的事，读接口不替它做迁移，但也不能因此 500。
+    走 ``guard.table_columns``：静态 schema 事实命中进程内缓存（#353）。
     """
-    try:
-        rows = conn.execute("PRAGMA table_info(projects)").fetchall()
-    except sqlite3.Error:
-        return set()
-    return {str(row[1]) for row in rows}
+    return guard.table_columns(conn, "projects")
 
 
 def list_projects(

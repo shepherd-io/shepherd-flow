@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from shepherd.flow import _schema_cache
 from shepherd.paths import get_flow_db_path
 
 #: 升级支持窗口的下限：产品 schema 号（= migrations 最大迁移号）低于它即 unsupported。
@@ -146,21 +147,23 @@ def connection_main_path(conn: sqlite3.Connection) -> str:
 
 
 def _read_schema(
-    path: str, column_tables: set[str] | None = None
+    path: str,
+    column_tables: set[str] | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> tuple[set[str], dict[str, set[str]]]:
     """只读打开 ``path``，返回（全部表名，指定业务表 → 列名集合）。写操作无从发生。
 
     ``column_tables`` 省略时取全部非内部业务表；传入后只对关心的表跑
     ``PRAGMA table_info``（检测路径只关心 flow 核心表 —— 健康库上少几十次查询）。
+
+    ``conn`` 省略时自己只读打开并负责关闭；调用方已有指向同一库的连接时传进来
+    （省掉一次连接 + 一次 schema 解析 —— 但**只读**由调用方保证，这里仍只发
+    SELECT / PRAGMA）。
     """
-    uri = Path(path).resolve().as_uri()
-    conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
-    try:
+    if conn is not None:
         tables = {
             str(row[0])
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
         columns: dict[str, set[str]] = {}
         for table in tables:
@@ -173,25 +176,57 @@ def _read_schema(
                 for row in conn.execute(f"PRAGMA table_info({_quote_ident(table)})")
             }
         return tables, columns
+    uri = Path(path).resolve().as_uri()
+    owned = sqlite3.connect(f"{uri}?mode=ro", uri=True)
+    try:
+        return _read_schema(path, column_tables, conn=owned)
     finally:
-        conn.close()
+        owned.close()
 
 
 def detect_flow_schema(
     path: str | os.PathLike[str] | None = None,
+    *,
+    conn: sqlite3.Connection | None = None,
 ) -> FlowSchemaDetection:
     """只读判定 flow.db 的基线状态（四态 + reason）。
 
     ``path`` 省略时取 :func:`shepherd.paths.get_flow_db_path`。
     路径不存在 ⇒ ``fresh`` / ``db_missing``（**不创建文件**）；读取失败不会被吞成
     ``fresh`` —— 统一判 ``unknown`` / ``schema_version_undetectable``。
+
+    ``conn`` 可选：调用方手上已有指向同一库的只读连接时传进来，检测结果就按
+    「库路径 + inode + ``PRAGMA schema_version`` + 迁移账本指纹」进程内缓存
+    （:mod:`shepherd.flow._schema_cache`，见 #353）—— 热路径上不再每请求重跑
+    ``sqlite_master`` + ``PRAGMA table_info``；指纹一变（迁移 / 换库）立刻失效重算。
+    不传 ``conn``（CLI / 写侧闸门）或连接不可缓存时走原路：每次现读 schema。
     """
     db_path = os.path.expanduser(str(path)) if path is not None else get_flow_db_path()
     if not os.path.exists(db_path):
         return FlowSchemaDetection(STATE_FRESH, REASON_DB_MISSING)
+    if conn is not None and _conn_is_for_path(conn, db_path):
+        return _schema_cache.cached_value(
+            conn, "flow_schema_baseline", "", lambda: _detect(db_path, conn)
+        )
+    return _detect(db_path)
+
+
+def _conn_is_for_path(conn: sqlite3.Connection, db_path: str) -> bool:
+    """该连接的主库文件是否就是 ``db_path``（路径不同 ⇒ 不能用它的指纹缓存）。"""
+    try:
+        same = os.path.realpath(connection_main_path(conn)) == os.path.realpath(db_path)
+    except OSError:  # pragma: no cover - 路径不可解析就不缓存
+        return False
+    return same
+
+
+def _detect(db_path: str, conn: sqlite3.Connection | None = None) -> FlowSchemaDetection:
+    """真正读 schema 的那一段（不缓存；指纹命中与否由调用方决定）。"""
+    if not os.path.exists(db_path):  # 缓存构建期间被删掉
+        return FlowSchemaDetection(STATE_FRESH, REASON_DB_MISSING)
 
     try:
-        tables, columns = _read_schema(db_path, set(FLOW_CORE_TABLES))
+        tables, columns = _read_schema(db_path, set(FLOW_CORE_TABLES), conn=conn)
     except (sqlite3.Error, OSError) as exc:
         return FlowSchemaDetection(
             STATE_UNKNOWN,
