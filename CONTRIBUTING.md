@@ -156,8 +156,8 @@ stage the work as a series of smaller PRs rather than one large diff.
 ### Commit identity on merges
 
 A human-created commit must have the **same author and committer** (`preflight` checks
-this on the PR head). A GitHub-side squash or rebase merge is different: GitHub keeps
-the PR author but writes itself as the committer (`GitHub <noreply@github.com>`). That
+this on the PR head). A GitHub-side rebase merge is different: GitHub keeps the PR
+author but may write itself as the committer (`GitHub <noreply@github.com>`). That
 address is a platform identity, not a mailbox.
 
 The `Identity Audit` workflow runs on pushes to `main` and accepts exactly two forms:
@@ -166,10 +166,10 @@ The `Identity Audit` workflow runs on pushes to `main` and accepts exactly two f
 - `committer == GitHub <noreply@github.com>` and the subject ends with `(#N)` — a
   platform merge of PR `N`.
 
-Any other mismatch fails. If you require a human committer even for merge commits,
-merge locally and push with maintainer rights instead of using the GitHub merge button;
-that bypasses GitHub's platform identity but also bypasses the normal PR merge path, so
-it is not the default.
+Any other mismatch fails. PRs are merged with **rebase** (see [Pull Request Workflow](#pull-request-workflow));
+do not use "Create a merge commit". Keep PR commit subjects ending with `(#N)` so a
+platform-generated commit also passes the audit. Do not relax the auditor to accept
+merge commits.
 
 Code and CLI stay English; user-facing strings are bilingual via `locales` (see above).
 
@@ -256,8 +256,9 @@ This guide does not restate any of it.
 4. **Lint** — `python -m compileall -q src` and `python -c "import shepherd"`.
 5. **Open the PR** — fill out [PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). Reference the issue it fixes.
 6. **CI** — tests, locales check, and lint run automatically. All must pass. PRs that only change Markdown files (`*.md` and similar) still trigger the workflows so required checks are reported, but the expensive test, lint, locales, and duplicate-check steps are skipped; `docs-check`, `records`, and `common-ancestor` always run. Non-Markdown files under `docs/` (such as API contracts) still run the full suite.
-7. **Never rewrite shared history** — `main` is **append-only**: no force-push, no rebase, no amending already-pushed commits. Rewriting is allowed only for **your own unpushed commits** and **your own unmerged branches**. Fix anything already published with a **new commit**, never by rewriting.
-8. **Automated workspaces do not push** — work executed inside an automated or card-scoped workspace stays local: it commits locally and **never pushes to `main`**. The push to `main` happens only after a human maintainer's explicit approval, and the maintainer runs it. Hand such work off as local commits (or a branch) instead of pushing it yourself.
+7. **Never rewrite shared history by default** — `main` is **append-only** for normal work: no force-push, no rebase, no amending already-pushed commits. Rewriting is allowed only for **your own unpushed commits** and **your own unmerged branches**. Fix anything already published with a **new commit**, never by rewriting. **Exception:** a maintainer may authorize a one-time structural rewrite (for example, linearizing mistaken merge commits) only after pushing remote backups of `main` and affected tags, confirming the final tree is unchanged, and updating tags/releases; see [docs/maintenance/history-policy.md](docs/maintenance/history-policy.md).
+8. **Merge with rebase** — PRs are merged with **rebase**, keeping `main` linear; do not use "Create a merge commit". API automation uses `merge_method=rebase`. Keep the PR commit subject ending with `(#N)`.
+9. **Automated workspaces do not push** — work executed inside an automated or card-scoped workspace stays local: it commits locally and **never pushes to `main`**. The push to `main` happens only after a human maintainer's explicit approval, and the maintainer runs it. Hand such work off as local commits (or a branch) instead of pushing it yourself.
 
 ### Checklist before requesting review
 
@@ -270,6 +271,7 @@ This guide does not restate any of it.
 - [ ] Security-sensitive changes route through SelfGuard / approval engine (see [Security](#security))
 - [ ] Docs updated in the same PR if a mechanism changed (see [Documentation](#documentation))
 - [ ] No rewrite of shared history (append-only `main`; my branch only)
+- [ ] PR merged with rebase; no merge commit introduced
 - [ ] Tests added for new behavior (required for bug fixes, encouraged for features)
 
 ---

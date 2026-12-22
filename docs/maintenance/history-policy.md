@@ -6,14 +6,21 @@
 
 ---
 
-## 一、`main` 只进不退（append-only）
+## 一、`main` 默认只进不退；结构性重写需显式授权 + 备份
 
-`main` 上的提交是**共享历史**，一旦推送即视为**不可变**：
+`main` 上的提交是**共享历史**，默认按**不可变**处理：
 
-- **禁止** force push、rebase、对已推送提交做 `commit --amend`
+- **默认禁止** force push、rebase、对已推送提交做 `commit --amend`
 - 需要撤销已合并的改动 → **前向修正**：新增提交（`git revert` 或修正提交），而不是抹掉历史
 
 **为什么**：`main` 会被其他贡献者的 clone、fork、CI 缓存与下游依赖锚定。改写共享历史会打断所有这些引用——代价由所有人承担，不能由改写者单方面决定。
+
+**例外 — 已授权的结构性重写**（例如把误用 merge commit 的历史线性化）：在维护者**明确授权**、确认**无外部下游依赖**，并先推送**备份分支与备份 tag** 的前提下，允许重写 `main` 历史。必须同时满足：
+
+1. 重写后的**最终 tree 与重写前一致**（不改变任何代码或文档内容）
+2. 备份分支与旧 tag 保留在远端，可回滚
+3. 同步移动受影响的 tag 与 GitHub Release target，并验证 Identity Audit 与仓库检查通过
+4. 仅在修正结构性错误时使用；日常撤销仍走前向修正
 
 ---
 
@@ -52,3 +59,12 @@
 - [ ] 文档引用能在仓库内解析（相对链接、仓库路径）
 - [ ] 引用提交用**描述性定位**，不写哈希（见[编辑规范](../README.md#编辑规范)第 7 条）
 - [ ] 历史整理（squash / rebase）已在**推送前**完成
+
+---
+
+## 五、合并方式：rebase，不产生 merge commit
+
+- PR 统一用 **rebase** 合入，保持 `main` 线性历史；GitHub UI 使用 **Rebase and merge**，API 使用 `merge_method=rebase`。
+- **不使用** `Create a merge commit`，也不要在 `main` 上生成 `Merge pull request #...` 提交。
+- PR 分支提交标题保留 `(#N)` 结尾，确保平台生成的提交满足 Identity Audit 的身份规则。
+- Identity Audit 只接受 `author == committer`，或 `committer=GitHub <noreply@github.com>` 且 subject 以 `(#N)` 结尾；不要通过放宽审计来接受 merge commit。
