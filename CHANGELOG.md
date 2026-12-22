@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.4.5] - 2026-12-23
+
+Bug-fix patch over 0.4.4: expose Task self-completion over HTTP and MCP so the current Task assignee can mark a Task `resolved` without going through the old delivery / acceptance path (#362). **No schema migration** (flow latest stays **057**, runtime latest stays **035**, upgrade support baseline stays **043**); no new configuration keys, environment variables or dependencies. Full release narrative: [docs/releases/v0.4.5.md](docs/releases/v0.4.5.md).
+
+### Fixed
+
+- **Task completion could not be written over HTTP/MCP in single-owner deployments (#362).** `POST /v1/tasks/{taskId}/complete` and MCP `complete_task` expose the existing `record_task_resolved` path. Permission is maintainer (`task:update_status`) or the Task's current assignee (developer via `task:claim` + assignee check; same-owner sibling agents and the Issue assignee do not qualify). Completion writes `resolved`, `completed_at`, `revision + 1`, one `task.resolved` event (`source="api"`), and calls the same `_maybe_auto_resolve_issue()` as the delivery and progress paths, honoring `auto_resolve_on_last_task` and `require_resolution_ready()`. `Idempotency-Key` is required; `If-Match` mismatch returns `409 version_conflict` even for an already-resolved Task; already-resolved retries return `200 changed=false`; terminal Tasks return `409 task_terminal`; unknown Tasks return `404 task_not_found`. A Task has no separate acceptance layer, and `complete` does not replace Issue-level Review / QA or final completion confirmation; the old delivery / acceptance path remains an optional evidence chain.
+
+### Upgrade notes
+
+- **No database migration is required:** flow latest **057**, runtime latest **035**, upgrade support baseline **043** (0.2.0). No configuration edits are required; restart API, MCP server and gateway processes and verify `version: "0.4.5"`.
+- Behaviour change for callers: an assignee can now finish a Task without submitting a delivery. Teams that require a Task-level delivery record can keep using the existing delivery / acceptance path; Issue gates and final completion confirmation remain enforced. `auto_resolve_on_last_task` still controls auto-resolve of the Issue and can be changed through `PATCH /v1/projects/{projectId}/task-settings`.
+
 ## [0.4.4] - 2026-12-22
 
 Small feature update over 0.4.3: projects can issue `task_key` values without the fixed batch segment for native schemes such as `OR-483` (#359). **Schema migration:** flow latest moves from **056** to **057** (`projects.task_key_batch_segment`, default `1`); runtime latest stays **035**; upgrade support baseline stays **043** (0.2.0). No config-file keys, environment variables or dependencies are added. Full release narrative: [docs/releases/v0.4.4.md](docs/releases/v0.4.4.md).
