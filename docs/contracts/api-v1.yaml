@@ -1234,6 +1234,37 @@ paths:
               schema: {$ref: "#/components/schemas/FlowInstance"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /v1/projects/{projectId}/events:
+    get:
+      tags: [read]
+      summary: 项目级事件流（跨 Issue；只读）
+      description: >-
+        项目作用域内**全部** `domain_events` 的增量读（member / project / issue /
+        task / claim / run 等，不按 `member.*` 收窄），按事件 id 升序（`id > after`）。
+        游标与响应形状与 `GET /v1/issues/{issueId}/events` 一致：`{"items": [Event...],
+        "next_after": <int>}`；`next_after` 取本页最后一条事件的 id，空结果回 `after`，
+        跨 Issue 不漏不重。`types` 可传一个或多个逗号分隔的 **action** 模式（glob：
+        `*` 任意串、`?` 单字符、精确值，如 `issue.*,task.claimed`）；去空项后为空等同
+        不过滤，不匹配返回空 items；过滤在查询层完成，不改变 id 游标语义，也不损失
+        分页条数。可见性同项目读：非成员 / 项目不存在 ⇒ 404。缺 `domain_events` 表
+        （旧库）降级 200 + 空 items。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/After"
+        - $ref: "#/components/parameters/EventLimit"
+        - $ref: "#/components/parameters/EventTypes"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EventPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/issues/{issueId}/events:
     get:
       tags: [read]
@@ -5268,6 +5299,18 @@ components:
       name: limit
       in: query
       schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+    EventLimit:
+      name: limit
+      in: query
+      description: 单页最多事件条数（默认 100，最大 200；超限收敛不报错）
+      schema: {type: integer, minimum: 1, maximum: 200, default: 100}
+    EventTypes:
+      name: types
+      in: query
+      description: >-
+        逗号分隔的事件 action 模式（glob：`*` 任意串、`?` 单字符、精确值）；
+        去空项后为空等同不过滤
+      schema: {type: string}
     IdempotencyKey:
       name: Idempotency-Key
       in: header

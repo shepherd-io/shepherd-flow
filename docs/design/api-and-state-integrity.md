@@ -437,6 +437,32 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 
 先只做「写得进、读得回、改不了」。事件投影与重放等真有恢复需求再加。
 
+### 10.1 事件流读面（0.5.0 · #317 4A）
+
+`domain_events` 的读侧流统一形状 `{"items": [Event...], "next_after": <int>}`：
+
+- `GET /v1/issues/{issueId}/events`：Issue 自身 + 名下 Task；
+- `GET /v1/projects/{projectId}/members/events`：项目成员变更（`member.*`）；
+- `GET /v1/projects/{projectId}/events`：**项目级、跨 Issue** 的全部 `project_id` 事件
+  （project / member / issue / task / claim / run 等）。本版只做读面 —— 订阅、桥消费与
+  wake 不在本版（另见后续设计）。
+
+口径：
+
+- **顺序与游标**：按 `domain_events.id` 升序，`id > after`；`next_after` = 本页最后一条
+  id，空结果回 `after`（调用方拿它继续跟进，跨 Issue 不漏不重）。
+- **过滤**：`types` 是逗号分隔的 action 模式（`*` 任意串 / `?` 单字符 / 精确值），在
+  SQL 里过滤（`action LIKE ? ESCAPE '\'`，`*`→`%`、`?`→`_`；模式里的 `%` / `_` /
+  转义符先转义，且始终是绑定参数，不把用户文本拼进 SQL）；因此不改 id 游标语义，
+  也不会「先取 limit 再在 Python 过滤」把一页取少。去空项后为空等同不过滤。
+- **索引**：`project_id = ? AND id > ? ORDER BY id` 走既有 `idx_de_project(project_id, id)`；
+  不新增迁移 / 索引 / 配置键。
+- **只读**：不写任何表、不发事件、不调用 `_expire_claims`；权限为项目成员读
+  （`issue:read`）；非成员 / 项目不存在 ⇒ 404，与既有项目读同口径。
+- **降级**：缺 `domain_events` 表（旧库）⇒ 200 + 空 items、`next_after = after`，不 500。
+
+验证：`tests/test_api_project_events.py`。
+
 ---
 
 ## 十一、数据模型

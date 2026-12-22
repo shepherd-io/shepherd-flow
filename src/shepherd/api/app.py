@@ -251,6 +251,8 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     ),
     # 0.5.0 · #315B · Task 执行读面（claims / runs / agent_runs 三层派生；只读）
     RouteSpec("GET", "/v1/tasks/{taskId}/execution", "task_execution"),
+    # 0.5.0 · #317 4A · 项目级事件流（跨 Issue 的全部 project_id 事件；只读）
+    RouteSpec("GET", "/v1/projects/{projectId}/events", "project_events"),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -830,6 +832,20 @@ class ApiApp:
                     query,
                     path=path,
                     request_id=request_id,
+                )
+            if spec.handler == "project_events":
+                # 权限为项目成员读（``issue:read``）：非成员 / 项目不存在 ⇒ 404，
+                # 与既有项目读同口径（``_authenticate_project`` 落拒绝审计）。
+                self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_ISSUE_READ,
+                )
+                return self._project_events(
+                    conn, query, project_id=params.get("projectId", "")
                 )
             if spec.handler == "idempotency_result":
                 who = self._authenticate(conn, headers)
@@ -2737,6 +2753,30 @@ class ApiApp:
         self._deny_if_story_hidden(conn, ident, who, path, request_id)
         limit = pagination.clamp_limit(_single(query, "limit") or pagination.LIMIT_DEFAULT)
         payload = reads.story_events(conn, ident, after=_single(query, "after") or 0, limit=limit)
+        return _json(200, payload)
+
+    def _project_events(
+        self,
+        conn: sqlite3.Connection,
+        query: dict[str, list[str]],
+        *,
+        project_id: str,
+    ) -> Response:
+        """``GET /v1/projects/{projectId}/events`` —— 项目级事件流（0.5.0 · #317 4A）。
+
+        权限在调用方按项目读（``issue:read``）校验。只读：读连接、零写 SQL、
+        不发事件、不调用 ``_expire_claims``；范围是项目全部 ``project_id`` 事件
+        （member / project / issue / task / claim / run 等），按 ``domain_events.id``
+        升序。``types`` 是逗号分隔的 action glob 模式（``*`` / ``?``），过滤在 SQL 里。
+        """
+        _reject_unknown(query, ("after", "limit", "types"))
+        payload = reads.project_events(
+            conn,
+            project_id,
+            after=_single(query, "after") or 0,
+            limit=_single(query, "limit"),
+            types=_single(query, "types"),
+        )
         return _json(200, payload)
 
     def _issue_gate_decisions(
