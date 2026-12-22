@@ -125,16 +125,16 @@
   - 进入：从 `refused` 由完成确认人确认。
   - 离开：终态。
 
-### 3.1 现有 `archived` 与归档
+### 3.1 现有 `archived` 与归档（`done ≠ archived`）
 
-`archived` 是历史兼容状态，不再作为新生命周期版本的状态。目标模型把归档拆成终态的时间标记：
+`archived` 是历史兼容状态，不再作为新生命周期版本的状态。**完成与归档是两件事情**：
 
-- `issues.archived_at`：进入终态时自动写；人工提前收口也写。
+- `issues.archived_at`：**只有显式归档**（`story_archive` / 人类提前收口）才写；进入 `done` **不写**（`confirm_done` 显式置回 NULL）。
 - `issues.archive_reason`、`archived_by`：记录谁、为什么。
-- `lifecycle_states.archive_on_enter`：该状态是否自动归档。
+- `lifecycle_states.archive_on_enter`：**设计草案字段，未落地、不引入代码**。实际语义在 `flow.lifecycle_actions.AUTO_ARCHIVE_STATUSES`：只表示「对该状态显式归档时不需要人类二次授权」（当前仅 `done`）；**不表示进入该状态就自动归档**。
 - 默认列表过滤 `archived_at IS NULL`；需要历史时显式 `include_archived=true`。
 
-协作模式下，`done`（完成确认通过）和 `closed`（拒绝确认）进入时自动归档；个人模式下，Issue owner（人类）确认 `done` / `closed` 时自动归档。终态自动归档不再二次要求 archive token；人工提前收口仍走门禁。
+`done`（完成确认通过）**不自动归档**，也不解除话题绑定：验收通过后系统发一条**非审批**的完成提示（`story_card.completed_form`：验收通过 / 已完成 + 下一步归档），由人类显式 `story_archive`（或 `/archive`）收口；solo 模式的 Story 切换守卫另外提供 `archive_and_unbind`。归档仍走 `archive_issue()` 的门禁（非终态提前归档必须人类授权；终态 `done` 显式归档免二次授权，但归档动作本身仍要发生）。
 
 迁移时保留现有 `status='archived'` 行，回填 `archived_at` 并标记 `legacy_archived`；不直接猜它是 `done` 还是 `closed`。当前生产库 119 条归档中，49 条所有任务完成、65 条部分完成、5 条没有任务，必须按证据分批映射。
 
@@ -189,11 +189,11 @@
 - 解决：开发完成、联调/回归 Gate 通过，`resolved` 已解决；协作模式必须指定完成确认人，当前负责人按有效门禁策略落到 Reviewer / QA / 完成确认人中的第一位。
 - Review 通过：`resolved -> reviewed` 已评审；当前负责人变成 QA（QA 未生效时是完成确认人）。
 - QA 通过：`reviewed -> accepted` 已验收；当前负责人变成完成确认人。
-- 完成确认通过：`done` 已完成；当前负责人为空，同时写 `archived_at`。
+- 完成确认通过：`done` 已完成；当前负责人为空。**不写 `archived_at`**（`done ≠ archived`）；人类会话收到一条完成提示，下一步由人类显式 `story_archive`。
 - Review / QA 判 `rework` 或完成确认打回：`reopen` 重新打开；当前负责人回到经办人；旧快照上的门禁 `pass` 结论失效。
 - 门禁全部关闭（默认）时：`resolved` 直接完成确认通过 `done` / 打回 `reopen`，与既有行为一致。
 - 开发认为不是问题：`refused` 已拒绝；当前负责人变成完成确认人。
-- 完成确认人确认不需要处理：`closed` 已关闭；当前负责人为空，同时写 `archived_at`。
+- 完成确认人确认不需要处理：`closed` 已关闭；当前负责人为空。`closed` 状态当前不可达（见 §3.4），同样不自动写 `archived_at`。
 - 完成确认人不同意拒绝：`reopen` 重新打开；当前负责人回到经办人。
 
 ### 3.4 完成确认与归档守卫（已落地）
@@ -210,7 +210,8 @@
 - **`resolved -> in_progress`**（打回）：必须给原因（`reason_required`），
   `reopen_count + 1`，`resolved_at_ms` 与既有事件一行不改（历史结论）。
 - **归档 = 收纳，不代表完成**：`archive_issue` **不写** `done`，只写
-  `archived_from_status` / `archive_reason` / `archived_by`。`done` 可自动归档；
+  `archived_from_status` / `archive_reason` / `archived_by`。`done` 可显式归档（终态，
+  免人类二次授权；但**不会自动发生**）；
   其它状态（含 `resolved`）提前归档**必须人类授权**（`human_authorization_required`），
   原因可选但给了永久留痕。归档前会跑一次与完成相同的就绪判定
   （Task + 联调 Gate）并把结果如实记进事件 —— 它是**说明**，不是完成凭据。
@@ -538,7 +539,7 @@ Issue 级门禁判定能力（0.4.0 · 已落地）：
 - 历史角色只在信息明确时回填；不明确就留空。
 - 迁移幂等；`ensure_schema()` 与迁移器建同样结构；doctor 增加列和表检查。
 
-**实现进度（036 阶段 1–5 + 上线前补口 + 037 基座 + 0.1.4 完成确认）**：绑定主次模型（阶段 1–3.5）、阶段图与任务依赖（阶段 3）、联调 Gate + `in_progress -> resolved` 守卫 + Task 四态（阶段 4）均已落地并在生产库副本上演练通过（计数不变、幂等、源库未写，见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md) §7.1）。**上线前补口**：老的 `complete`（工具层与命令层两条入口）已统一收口到 `flow.completion.resolve_issue`，落点是 `resolved`，不再有路径新写 `done`。**037 基座**：§8.1 的增量列已随 `ensure_schema()` 幂等补列上线（老库 `ALTER TABLE`、历史行留空）；`create_issue` 在**同一事务**里读项目 `operating_mode` 并解析一次完成策略写入 `completion_policy`（`solo` ⇒ `human_confirm`、`team` ⇒ `independent`，不存 `project_default`），读模型返回 `lifecycle_version` / `completion_policy` / `verifier_uid` / 归档留痕。**已执行（0.1.4 起）**：`resolved -> done/reopen` 完成确认（`flow.lifecycle_actions.confirm_done` / `reopen_resolved`；`verifier_required` / `self_acceptance` / `human_confirmation_required` 等错误码可达，见 §3.4）、归档守卫与 `legacy_archived` 读取标记（§3.4）。**仍未落地**：`lifecycle_*` 表族与其迁移引擎（因此 `lifecycle_version_id` 现状是空串 = 未版本化）—— 状态 schema 目前来自代码内的默认生命周期版本，不来自版本化表。
+**实现进度（036 阶段 1–5 + 上线前补口 + 037 基座 + 0.1.4 完成确认）**：绑定主次模型（阶段 1–3.5）、阶段图与任务依赖（阶段 3）、联调 Gate + `in_progress -> resolved` 守卫 + Task 四态（阶段 4）均已落地并在生产库副本上演练通过（计数不变、幂等、源库未写，见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md) §7.1）。**上线前补口**：老的 `complete`（工具层与命令层两条入口）已统一收口到 `flow.completion.resolve_issue`，落点是 `resolved`，不再有路径新写 `done`。**037 基座**：§8.1 的增量列已随 `ensure_schema()` 幂等补列上线（老库 `ALTER TABLE`、历史行留空）；`create_issue` 在**同一事务**里读项目 `operating_mode` 并解析一次完成策略写入 `completion_policy`（`solo` ⇒ `human_confirm`、`team` ⇒ `independent`，不存 `project_default`），读模型返回 `lifecycle_version` / `completion_policy` / `verifier_uid` / 归档留痕。**已执行（0.1.4 起）**：`resolved -> done/reopen` 完成确认（`flow.lifecycle_actions.confirm_done` / `reopen_resolved`；`verifier_required` / `self_acceptance` / `human_confirmation_required` 等错误码可达，见 §3.4）、归档守卫与 `legacy_archived` 读取标记（§3.4）。**仍未落地**：`lifecycle_*` 表族与其迁移引擎（因此 `lifecycle_version_id` 现状是空串 = 未版本化）—— 状态 schema 目前来自代码内的默认生命周期版本，不来自版本化表。**0.5.0（#310）**：验收通过进入 `done` 后发一条非审批完成提示（`story_card.completed_form`），`done ≠ archived` —— 不自动归档，归档仍是显式 `story_archive`。
 
 ### 8.7 Issue 级门禁（0.4.0 · 已落地，#247 / #261 / #262 / #263，迁移 054）
 
@@ -741,7 +742,8 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 - `assigned`、`in_progress`、`reopen` 的当前负责人是经办人。
 - `resolved` 的当前负责人是下一道生效门禁的判定人（Review 生效 ⇒ Reviewer；Review 未生效而 QA 生效 ⇒ QA；都未生效 ⇒ 完成确认人）；`reviewed` 的当前负责人是 QA（QA 未生效时是完成确认人）；`accepted`、`refused` 的当前负责人是完成确认人；个人模式下 `verifier` 投影为人类 Issue owner。
 - `resolved` 表示联调验收已通过、执行完成，不是“已完成”；`reviewed` 表示 Review 通过、等待 QA；`accepted` 表示 QA 通过、等待完成确认。
-- `done`、`closed` 的当前负责人为空，并写入 `archived_at`。
+- `done`、`closed` 的当前负责人为空，且**不写 `archived_at`**（`done ≠ archived`）。
+- 验收通过进入 `done` 时，在人类会话发一条**非审批**的完成提示（`story_card.completed_form`，每个 Issue 一次），不打开 approval、不要求归档授权、不自动归档；归档只由显式 `story_archive` 触发。
 - 协作模式下 `resolved` 和 `refused` 没有完成确认人时拒绝迁移；有效策略要求 Review / QA 时缺 `reviewer_uid` / `qa_uid` 返回 `reviewer_uid_required` / `qa_uid_required`。
 - 联调验收 Gate 必须有 `pass` / `rework` 结论；`rework` 必须指定返工目标，且不能推进 Issue。
 - `in_progress -> resolved` 必须同时满足所有 Task 已解决、所有必需联调 Gate 已通过。
@@ -765,7 +767,7 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 ## 十、待确认
 
 - **历史 `archived` 映射**：当前生产库 119 条，49 条任务全完成、65 条部分完成、5 条无任务。是先只读 `legacy_archived` 等人工分类，还是按任务完成度批量映射？本文建议前者，至少不把部分完成算成 `done`。
-- **未完成工作项的人工收口**：`done` 即归档后，未完成项不能靠“归档”伪装完成。是新增 `cancelled` 状态，还是只做可见性归档、不改状态？
+- **未完成工作项的人工收口**：`done` 是终态、归档是另一个显式动作（`done ≠ archived`），未完成项不能靠“归档”伪装完成。是新增 `cancelled` 状态，还是只做可见性归档、不改状态？
 - **`done -> reopen`**：本文不提供常规路径；回归应新建工作项并引用原单。如果实际需要特批重开，要定义审计和权限。
 - **Task 历史 `done` 的展示**：读模型显示“已收口”还是“已解决”？新流程不再写任务级 `done`。
 - **`team` 的 `human_confirm` 例外**：当前设计完全不允许；如果确需例外，必须单独审批并记录，不能只改配置。

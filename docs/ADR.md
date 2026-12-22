@@ -34,6 +34,16 @@
 
 ---
 
+## 2026-12-23: 验收通过只发完成提示，不自动归档（`done ≠ archived`）（#310）
+
+- **Status**：accepted（落地 [工作项状态与角色](design/work-item-status-and-roles.md) §3.1 / §3.4、`src/shepherd/gateway/story_card.py`、`src/shepherd/tools/issue_flow.py`、`src/shepherd/gateway/run_feishu.py`、`tests/test_story_completion_notice.py`）
+- **Context**：0.5.0 第 1 步（#310）。当时两处口径相反：`story_card.completed_form()` 写好了却没有生产调用者（`_send_story_advance_notify()` 对 `kind="completed"` 直接 return，2026-12-02 裁定验收授权卡是唯一弹卡入口）；而 `work-item-status-and-roles.md` §3.1 仍写 `done` / `closed` 进入终态自动归档与 `archive_on_enter`。备选：(1) `confirm_done()` 直接自动归档并解绑 —— 否决：刚完成的事项从默认视图消失、焦点被解除，用户没有明确同意，出错成本是「找不到 / 误以为已关闭」；(2) 再弹一张审批 / 验收授权卡 —— 否决：同一决策两张卡，且验收授权卡已是唯一弹卡入口；(3) `done` 保持独立（不写 `archived_at`），验收通过后发一条**非审批**的完成提示，归档仍由人类显式 `story_archive`。
+- **Decision**：`done ≠ archived`。`issues.archived_at` 只有显式归档（`story_archive` / 人类提前收口）才写；`AUTO_ARCHIVE_STATUSES` 只表示「对该状态显式归档时免人类二次授权」（当前仅 `done`），**不表示进入状态即归档**；`lifecycle_states.archive_on_enter` 不引入代码。验收通过真正把 Issue 推进到 `done` 时，Gateway 在验收卡所在会话发一条一次的完成提示（`story_card.completed_form`：验收通过 + 下一步归档，去重键 `done`）；卡片发送失败回落框架事件文本（`story.completed_notice`）。该通知不打开 approval、不要求归档授权、不改 2026-12-02 的「验收授权卡是唯一弹卡入口」（那是授权动作，这是结果通知）；`kind="completed"` 的旧语义（`resolved` 交付完成）保持不变。
+- **Consequences**：Issue 进入 `done` 后仍是可见的活跃工作项，需要人类显式归档才从默认列表消失；重复确认（幂等重放，`changed=false`）与打回（`reopen`）不发完成提示；solo/team 归档、解绑与 `archive_issue()` 门禁行为不变；文档 §3.1 的 `archive_on_enter` 描述随本卡纠偏。
+- **相关**：[工作项状态与角色](design/work-item-status-and-roles.md)、ADR 2026-12-01「完成确认只有一个写入者；归档只收纳、提前归档要人类授权」、`src/shepherd/gateway/story_card.py`、`src/shepherd/tools/issue_flow.py`、`src/shepherd/gateway/run_feishu.py`
+
+---
+
 ## 2026-12-22: PR 统一 rebase 合入，main 历史保持线性
 
 - **Status**：accepted（落地 `docs/maintenance/history-policy.md`、`CONTRIBUTING.md`、`docs/design/lifecycle-and-execution-flow.md` §3.6；历史清理已保留备份分支与备份 tag）
@@ -461,7 +471,7 @@
 
 ## 2026-12-01: 完成确认只有一个写入者；归档只收纳、提前归档要人类授权
 
-- **Status**：accepted（落地 [工作项状态与角色](design/work-item-status-and-roles.md) §3.1 / §3.2 / §7 的 `resolved -> done` / `resolved -> reopen` 与归档守卫）
+- **Status**：accepted（落地 [工作项状态与角色](design/work-item-status-and-roles.md) §3.1 / §3.2 / §7 的 `resolved -> done` / `resolved -> reopen` 与归档守卫）；自动归档措辞已被 2026-12-23「验收通过只发完成提示，不自动归档」取代（归档只收纳、提前归档要人类授权仍有效）
 - **Context**：`resolved -> done` 此前**没有任何代码路径**（`done` 的新写入为零，历史行只读），也正因为没有入口，谁都可以在下一张卡里各写一套「完成确认」；历史 `archived` 行则只有一句「不猜是 done 还是 closed」的约定，没有落地的留痕字段。归档路径当时只问旧发布门禁（`gate_policy` 空表 = 全部放行），智能体可以在工作项没做完时归档它 —— 归档虽不写 `done`，但「已收纳」在列表里与「已完成」难以区分，等于给未完成工作项换了个更像完成的壳。备选：① 让 API 层各自判（否决：判定会分裂成 N 份）；② 归档时顺手把 `status` 写成 `done` 再归档（否决：直接把未完成伪装成完成）；③ 把完成确认与归档守卫收进一个生命周期服务，所有入口都走它。
 - **Decision**：新增 `flow/lifecycle_actions.py` 作为**唯一**生命周期写入口：`confirm_done`（`resolved -> done`，协作模式只认 `issues.verifier_uid` 且过 `authz.acceptance_independence` 的 owner 级独立性；个人模式/未快照行只认**人类** Issue owner，owner 不是人类即 `human_owner_required`）、`reopen_resolved`（必须给原因，落点 `in_progress`，`reopen_count + 1`，历史结论一行不改）、`archive_issue`（**不写** `done`，只记 `archived_from_status` / `archive_reason` / `archived_by`；`done` / `closed` 可自动归档，其它状态提前归档必须**人类授权**；原因可选，给了永久留痕）。命令层新增 `commands.verify`（`pass` / `reopen`）作为 HTTP 下一卡的唯一入口，`commands.archive` 改走该服务；智能体归档工具在授权卡批准后才带 `human_authorized=True`。`issues` 补两列（`archived_from_status` / `verification_evidence`），老库幂等补列，历史归档行读面标 `legacy_archived`，**不**静默算成 `done`。
 - **Consequences**：`done` 只有一个写入者，源码级守卫（`tests/test_lifecycle_confirmation_and_archive.py` 的 AST 扫描）保证没有第二处 SQL 直写；归档不再可能把未完成工作项伪装成完成，代价是智能体对非终态工作项的归档会先走人类授权卡（无通道即拒绝）。`completion_policy` 为空的历史行按 `human_confirm` 保守处理 —— 宁可要人类确认，也不让智能体盖章。原因不是归档硬门槛（设计 §7 的 `reason_required` 只覆盖关闭/拒绝/打回），但 `archived_by` 永远有值（人类 uid 或 `framework`）。
