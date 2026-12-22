@@ -1972,6 +1972,400 @@ def _project_run_tree(
     return nodes
 
 
+# ── /v1/tasks/{taskId}/execution（0.5.0 · #315B）────────────────────────────
+#
+# 只读执行视图：尝试（task_claims）/ 执行实例（runs）/ 智能体运行（agent_runs）
+# 三层派生，**零写 SQL**、不调用 ``_expire_claims``。过期只是读面投影
+# （``effective_state`` / ``lease_expired``），数据库原值一字不改。
+
+_TASK_EXECUTION_NONTERMINAL_RUN_STATES = ("running", "blocked", "cancel_requested")
+_TASK_EXECUTION_FAILURE_ORDER = {"run": 0, "agent_run": 1, "lease_expired": 2}
+
+
+def _row_text(row: sqlite3.Row, column: str, default: str = "") -> str:
+    """读一列文本；老库缺列 / NULL ⇒ ``default``（不 KeyError、不编造）。"""
+    if column not in row.keys():
+        return default
+    value = row[column]
+    return default if value is None else str(value)
+
+
+def _row_int(row: sqlite3.Row, column: str, default: int = 0) -> int:
+    if column not in row.keys():
+        return default
+    return _int(row[column])
+
+
+def _row_opt_int(row: sqlite3.Row, column: str) -> int | None:
+    if column not in row.keys():
+        return None
+    value = row[column]
+    if value is None:
+        return None
+    return _int(value)
+
+
+def _row_opt_text(row: sqlite3.Row, column: str) -> str | None:
+    if column not in row.keys():
+        return None
+    value = row[column]
+    return None if value is None else str(value)
+
+
+def _task_execution_row_by_ref(conn: sqlite3.Connection, task_ref: str) -> sqlite3.Row | None:
+    """按内部 id **或** ``task_key`` 解析 Task（与写侧 ``_read_task`` 同一口径）。"""
+    ref = str(task_ref or "")
+    if not ref:
+        return None
+    try:
+        row = conn.execute("SELECT * FROM flow_tasks WHERE id = ?", (ref,)).fetchone()
+        if row is not None:
+            return row
+        if "task_key" not in guard.table_columns(conn, "flow_tasks"):
+            return None
+        rows = conn.execute(
+            "SELECT * FROM flow_tasks WHERE task_key = ? ORDER BY id LIMIT 2", (ref,)
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    return rows[0] if len(rows) == 1 else None
+
+
+def _task_execution_visible(
+    conn: sqlite3.Connection, task_row: sqlite3.Row, uid: str
+) -> tuple[bool, str, str]:
+    """与 Task 所属 Issue 的读权限一致（项目成员、``issue:read``）。
+
+    返回 ``(visible, denial_reason, project_id)``；不可见与不存在对调用方同路径。
+    """
+    issue_id = _row_text(task_row, "issue_id")
+    project_id = project_of_story(conn, issue_id) if issue_id else ""
+    if not project_id:
+        return False, "task_unbound_to_project", ""
+    placeholder, roles = _role_placeholders(ACTION_ISSUE_READ)
+    row = conn.execute(
+        "SELECT 1 FROM project_members WHERE project_id = ? AND uid = ?"
+        f" AND revoked_at_ms IS NULL AND role IN ({placeholder}) LIMIT 1",
+        (project_id, str(uid or ""), *roles),
+    ).fetchone()
+    if row is not None:
+        return True, "", project_id
+    role = role_in_project(conn, str(uid or ""), project_id)
+    return False, ("forbidden_role" if role else "forbidden_project"), project_id
+
+
+def task_execution_access_info(
+    conn: sqlite3.Connection, task_ref: str, uid: str
+) -> dict[str, Any] | None:
+    """任务存在时返回拒绝归因信息（供接口层落拒绝审计）；任务不存在 ⇒ ``None``。"""
+    row = _task_execution_row_by_ref(conn, task_ref)
+    if row is None:
+        return None
+    visible, reason, project_id = _task_execution_visible(conn, row, uid)
+    return {
+        "task_id": _row_text(row, "id"),
+        "project_id": project_id,
+        "visible": visible,
+        "reason": reason,
+    }
+
+
+def _task_execution_claim(row: sqlite3.Row, *, now_ms: int) -> dict[str, Any]:
+    state = _row_text(row, "state")
+    lease = _row_int(row, "lease_expires_at_ms")
+    effective = "expired" if (state == "active" and lease <= int(now_ms)) else state
+    return {
+        "claim_id": _row_text(row, "claim_id"),
+        "fence": _row_int(row, "fence"),
+        "state": state,
+        "effective_state": effective,
+        "lease_expires_at_ms": lease,
+        "lease_expired": effective == "expired",
+        "holder_uid": _row_text(row, "uid"),
+        "holder_agent_id": _row_text(row, "agent_id"),
+        "claimed_at_ms": _row_int(row, "created_at_ms"),
+        "released_at_ms": _row_opt_int(row, "released_at_ms"),
+        "release_reason": _row_text(row, "release_reason"),
+    }
+
+
+def _task_execution_run_outcome(row: sqlite3.Row) -> str:
+    outcome = _row_text(row, "outcome", "unknown").strip()
+    return outcome or "unknown"
+
+
+def _task_execution_run(row: sqlite3.Row) -> dict[str, Any]:
+    """attempt.runs 的一条 run（含 summary ← ``runs.result_summary``）。"""
+    return {
+        "run_id": _row_text(row, "run_id"),
+        "state": _row_text(row, "state"),
+        "outcome": _task_execution_run_outcome(row),
+        "summary": _row_text(row, "result_summary"),
+        "error_code": _row_text(row, "error_code"),
+        "branch": _row_text(row, "branch"),
+        "workspace_id": _row_text(row, "workspace_id"),
+        "started_at_ms": _row_int(row, "started_at_ms"),
+        "heartbeat_at_ms": _row_int(row, "heartbeat_at_ms"),
+        "ended_at_ms": _row_opt_int(row, "ended_at_ms"),
+    }
+
+
+def _task_execution_run_failure_ms(row: sqlite3.Row) -> int:
+    """run 失败发生时间：ended → stop_confirmed → heartbeat（都是库里的真实时间）。"""
+    for column in ("ended_at_ms", "stop_confirmed_at_ms", "heartbeat_at_ms"):
+        value = _row_opt_int(row, column)
+        if value is not None:
+            return value
+    return 0
+
+
+def _task_execution_agent_failure_ms(row: sqlite3.Row) -> int:
+    for column in ("ended_at_ms", "last_heartbeat_at_ms", "started_at_ms", "created_at_ms"):
+        value = _row_opt_int(row, column)
+        if value is not None:
+            return value
+    return 0
+
+
+def _task_execution_failure(
+    *,
+    source: str,
+    attempt_no: int | None,
+    claim_id: str | None,
+    run_id: str | None,
+    error_code: str,
+    occurred_at_ms: int,
+) -> dict[str, Any]:
+    return {
+        "source": source,
+        "attempt_no": attempt_no,
+        "claim_id": claim_id,
+        "run_id": run_id,
+        "error_code": error_code,
+        "occurred_at_ms": int(occurred_at_ms),
+    }
+
+
+def _task_execution_pick_failure(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """取时间最新的一条；时间相同按 run → agent_run → lease_expired 固定 tie-break。"""
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda item: (
+            int(item["occurred_at_ms"]),
+            -_TASK_EXECUTION_FAILURE_ORDER.get(str(item["source"]), 99),
+        ),
+    )
+
+
+def get_task_execution(
+    conn: sqlite3.Connection,
+    task_ref: str,
+    uid: str,
+    *,
+    limit: int = 20,
+    before_fence: int | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """``GET /v1/tasks/{taskId}/execution`` —— Task 执行读面（只读）。
+
+    权限与 Task 所属 Issue 的读权限一致；不可见与不存在同返回 ``None``。
+    过期只做投影（``effective_state`` / ``lease_expired``），不写库、不发事件。
+    老库缺表 / 缺列降级：缺表给空数组 / ``null``，缺 ``runs`` 终态三列按
+    ``unknown`` / 空串处理（不 500）。
+    """
+    task_row = _task_execution_row_by_ref(conn, task_ref)
+    if task_row is None:
+        return None
+    visible, _reason, _project_id = _task_execution_visible(conn, task_row, uid)
+    if not visible:
+        return None
+    now = int(now_ms if now_ms is not None else guard.now_ms())
+    task_id = _row_text(task_row, "id")
+
+    # ① claims：attempt_count = 全部行数；attempt_no = 按 fence 升序的绝对序号
+    claims_all: list[sqlite3.Row] = []
+    if guard.has_table(conn, "task_claims"):
+        claims_all = conn.execute(
+            "SELECT * FROM task_claims WHERE task_id = ? ORDER BY fence ASC, claim_id ASC",
+            (task_id,),
+        ).fetchall()
+    attempt_no_of = {
+        _row_text(row, "claim_id"): index + 1 for index, row in enumerate(claims_all)
+    }
+    attempt_count = len(claims_all)
+
+    page_rows: list[sqlite3.Row] = []
+    next_before_fence: int | None = None
+    if guard.has_table(conn, "task_claims"):
+        sql = "SELECT * FROM task_claims WHERE task_id = ?"
+        params: list[Any] = [task_id]
+        if before_fence is not None:
+            sql += " AND fence < ?"
+            params.append(int(before_fence))
+        sql += " ORDER BY fence DESC, claim_id DESC LIMIT ?"
+        params.append(int(limit) + 1)
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        page_rows = list(rows[: int(limit)])
+        if len(rows) > int(limit) and page_rows:
+            next_before_fence = _row_int(page_rows[-1], "fence")
+
+    # ② runs（按 task_id 全量取，供 current_run / last_failure / 各 attempt 分组）
+    runs_all: list[sqlite3.Row] = []
+    if guard.has_table(conn, "runs"):
+        runs_all = conn.execute(
+            "SELECT * FROM runs WHERE task_id = ?", (task_id,)
+        ).fetchall()
+    runs_by_claim: dict[str, list[sqlite3.Row]] = {}
+    for row in runs_all:
+        runs_by_claim.setdefault(_row_text(row, "claim_id"), []).append(row)
+
+    def _run_sort_key(row: sqlite3.Row) -> tuple[int, str]:
+        return (_row_int(row, "started_at_ms"), _row_text(row, "run_id"))
+
+    # ③ agent_runs：只按 source_task_id 关联，脱敏投影
+    agent_rows: list[sqlite3.Row] = []
+    agent_columns = guard.table_columns(conn, "agent_runs")
+    if agent_columns and "source_task_id" in agent_columns:
+        raw_agent_rows = conn.execute(
+            "SELECT * FROM agent_runs WHERE source_task_id = ?", (task_id,)
+        ).fetchall()
+        agent_rows = sorted(
+            raw_agent_rows,
+            key=lambda row: (_row_int(row, "started_at_ms", -1), _row_text(row, "run_id")),
+            reverse=True,
+        )
+
+    # ④ 失败候选：run failed / agent_run failed / 最新 claim lease expired
+    run_failures: list[dict[str, Any]] = []
+    failures_by_claim: dict[str, list[dict[str, Any]]] = {}
+    for row in runs_all:
+        if _task_execution_run_outcome(row) != "failed":
+            continue
+        claim_id = _row_text(row, "claim_id")
+        entry = _task_execution_failure(
+            source="run",
+            attempt_no=attempt_no_of.get(claim_id),
+            claim_id=claim_id or None,
+            run_id=_row_text(row, "run_id"),
+            error_code=_row_text(row, "error_code") or "run_failed",
+            occurred_at_ms=_task_execution_run_failure_ms(row),
+        )
+        run_failures.append(entry)
+        failures_by_claim.setdefault(claim_id, []).append(entry)
+
+    agent_failures: list[dict[str, Any]] = []
+    for row in agent_rows:
+        if _row_text(row, "status") != "failed":
+            continue
+        agent_failures.append(
+            _task_execution_failure(
+                source="agent_run",
+                attempt_no=None,
+                claim_id=None,
+                run_id=_row_text(row, "run_id"),
+                error_code=_row_text(row, "error_code") or "agent_run_failed",
+                occurred_at_ms=_task_execution_agent_failure_ms(row),
+            )
+        )
+
+    lease_failure: dict[str, Any] | None = None
+    if claims_all:
+        latest = claims_all[-1]
+        latest_projection = _task_execution_claim(latest, now_ms=now)
+        if latest_projection["effective_state"] == "expired":
+            latest_claim_id = latest_projection["claim_id"]
+            lease_failure = _task_execution_failure(
+                source="lease_expired",
+                attempt_no=attempt_no_of.get(latest_claim_id),
+                claim_id=latest_claim_id,
+                run_id=None,
+                error_code="lease_expired",
+                occurred_at_ms=latest_projection["lease_expires_at_ms"],
+            )
+
+    attempts: list[dict[str, Any]] = []
+    for row in page_rows:
+        claim_projection = _task_execution_claim(row, now_ms=now)
+        claim_id = claim_projection["claim_id"]
+        claim_runs = sorted(runs_by_claim.get(claim_id, []), key=_run_sort_key, reverse=True)
+        candidates = list(failures_by_claim.get(claim_id, []))
+        if claim_projection["effective_state"] == "expired":
+            candidates.append(
+                _task_execution_failure(
+                    source="lease_expired",
+                    attempt_no=attempt_no_of.get(claim_id),
+                    claim_id=claim_id,
+                    run_id=None,
+                    error_code="lease_expired",
+                    occurred_at_ms=claim_projection["lease_expires_at_ms"],
+                )
+            )
+        attempts.append(
+            {
+                "attempt_no": attempt_no_of.get(claim_id),
+                "claim": claim_projection,
+                "runs": [_task_execution_run(item) for item in claim_runs],
+                "failure": _task_execution_pick_failure(candidates),
+            }
+        )
+
+    current_run: dict[str, Any] | None = None
+    active_runs = [
+        row
+        for row in runs_all
+        if _row_text(row, "state") in _TASK_EXECUTION_NONTERMINAL_RUN_STATES
+    ]
+    if active_runs:
+        latest_run = max(active_runs, key=_run_sort_key)
+        heartbeat = _row_int(latest_run, "heartbeat_at_ms")
+        current_run = {
+            "run_id": _row_text(latest_run, "run_id"),
+            "claim_id": _row_text(latest_run, "claim_id"),
+            "branch": _row_text(latest_run, "branch"),
+            "workspace_id": _row_text(latest_run, "workspace_id"),
+            "state": _row_text(latest_run, "state"),
+            "outcome": _task_execution_run_outcome(latest_run),
+            "heartbeat_at_ms": heartbeat,
+            "heartbeat_age_ms": max(0, now - heartbeat),
+        }
+
+    latest_claim_projection = (
+        _task_execution_claim(claims_all[-1], now_ms=now) if claims_all else None
+    )
+    all_failures = list(run_failures) + agent_failures
+    if lease_failure is not None:
+        all_failures.append(lease_failure)
+
+    return {
+        "task_id": task_id,
+        "issue_id": _row_text(task_row, "issue_id"),
+        "task_key": _row_text(task_row, "task_key"),
+        "status": _row_text(task_row, "status"),
+        "assignee": _row_text(task_row, "assignee"),
+        "now_ms": now,
+        "attempt_count": attempt_count,
+        "claim": latest_claim_projection,
+        "current_run": current_run,
+        "last_failure": _task_execution_pick_failure(all_failures),
+        "attempts": attempts,
+        "next_before_fence": next_before_fence,
+        "agent_runs": [
+            {
+                "run_id": _row_text(row, "run_id"),
+                "status": _row_text(row, "status"),
+                "role": _row_text(row, "role"),
+                "branch_id": _row_opt_text(row, "branch_id"),
+                "error_code": _row_text(row, "error_code"),
+                "started_at_ms": _row_opt_int(row, "started_at_ms"),
+                "ended_at_ms": _row_opt_int(row, "ended_at_ms"),
+            }
+            for row in agent_rows
+        ],
+    }
+
+
 __all__ = [
     "ACTION_PROJECT_READ",
     "ACTION_STORY_READ",
@@ -1987,6 +2381,8 @@ __all__ = [
     "list_agent_runs",
     "get_issue",
     "get_story_flow",
+    "get_task_execution",
+    "task_execution_access_info",
     "list_projects",
     "list_issues",
     "operation_result",
