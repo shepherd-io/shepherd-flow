@@ -221,6 +221,35 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 - 只改 `runs`，不碰 `task_claims` / `flow_tasks`（释放仍走 `DELETE /v1/claims/{claimId}`）；
 - 迁移 058 与 `flow/db.py::_RUNTIME_COLUMN_DDL` 逐列一致（`ensure_schema()` 自愈路径同构）。
 
+### 7.6 Task 执行读面（0.5.0 · #315B）
+
+`GET /v1/tasks/{taskId}/execution` 给协调者一个只读执行视图（`docs/contracts/api-v1.yaml`）：
+
+- **三层既有记录派生**：尝试 = `task_claims`（`attempt_no` 按 `fence` 升序 1-based 绝对序号，
+  `attempt_count` 是全部 claim 行数）；执行实例 = `runs`（挂在 `claim_id` 下）；
+  智能体运行 = `agent_runs`（**只按** `source_task_id = task_id` 关联，顶层 `agent_runs` 数组，
+  只返回元数据，不返回 `result` / `context_manifest` / `owner_profile` / `error_summary`）。
+- **权限**与 Task 所属 Issue 一致（项目成员、`issue:read`）；不可见与不存在同 404
+  `task_not_found`。
+- **只读**：不调用 `_expire_claims`、不写任何表、不产生 `domain_events`。过期只是投影：
+  `claim.state` 保持 DB 原值，`effective_state='expired'` 仅当 `state='active'` 且
+  `lease_expires_at_ms <= now_ms`，`lease_expired` 与之一致。
+- `current_run` 取最近一条非终态 run（`running` / `blocked` / `cancel_requested`），
+  按 `started_at_ms` 倒序；可能属于已过期 claim，不表示仍可写。`heartbeat_age_ms =
+  max(0, now_ms - heartbeat_at_ms)`。
+- `attempts` 按 `fence` 倒序，默认 20（`limit` 1–100，非法值 400），`before_fence` 取更旧页
+  （`fence < before_fence`），`next_before_fence` 到底为 `null`；每条 attempt 的 `failure`
+  只来自该 claim 的 run failure 或该 claim 自身 lease expired，`agent_runs` 的失败不归属到
+  attempt。
+- `last_failure` 在所有候选里按时间取最新，不覆盖历史：run `outcome='failed'`（空码 →
+  `run_failed`，时间取 `ended_at_ms`，缺失退到 `stop_confirmed_at_ms` / `heartbeat_at_ms`）、
+  agent_run `status='failed'`（空码 → `agent_run_failed`）、最新 claim
+  `effective_state='expired'`（`error_code='lease_expired'`，时间取 `lease_expires_at_ms`）。
+  `cancelled` / `released` / `unknown` 不算失败；没有失败为 `null`；同时间 tie-break 固定为
+  run → agent_run → lease_expired。
+- **老库降级不 500**：缺表给空数组 / `null`；缺 `runs.outcome/result_summary/error_code`
+  按 `unknown` / 空串处理（与 `_run_payload` 同口径）。
+
 ---
 
 ## 八、交付与验收

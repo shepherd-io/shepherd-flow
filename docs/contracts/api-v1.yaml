@@ -1456,6 +1456,61 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "403": {$ref: "#/components/responses/Forbidden"}
 
+  /v1/tasks/{taskId}/execution:
+    get:
+      tags: [read]
+      summary: Task 执行读面（尝试 / 当前执行 / 最近失败 / 关联 agent run）
+      description: |
+        Task 的只读执行视图，由三层既有记录派生：尝试 = `task_claims` 行、执行实例 =
+        `runs` 行、智能体运行 = `agent_runs` 行（0.5.0 · #315B）。
+
+        - 权限与 Task 所属 Issue 的读权限一致（项目成员、`issue:read`）；不可见与
+          不存在同为 404 `task_not_found`（不泄露存在性）。
+        - **只读**：不调用 `_expire_claims`、不写任何表、不产生 `domain_events`；
+          租约过期只做读面投影（`effective_state` / `lease_expired`）。
+        - `claim`：最新一条 claim（按 `fence` 倒序；`released` / `expired` 也返回；
+          从未领取为 `null`）。`state` 保持 DB 原值；`effective_state` 仅在
+          `state='active'` 且 `lease_expires_at_ms <= now_ms` 时为 `expired`。
+        - `attempt_count`：该 Task 全部 claim 行数（非当前页数量）。
+        - `current_run`：最近一条非终态 run（`running` / `blocked` /
+          `cancel_requested`），按 `started_at_ms` 倒序取一条；没有则 `null`。
+          `heartbeat_age_ms = max(0, now_ms - heartbeat_at_ms)`。
+        - `attempts`：按 `fence` 倒序；`limit` 1–100 默认 20（非法值 400）；
+          `before_fence` 取更旧页（`fence < before_fence`）；`next_before_fence`
+          在还有更旧记录时返回当前页最旧那条的 fence，到底为 `null`。
+          `attempt_no` 是按 `fence` 升序的绝对序号（分页不重算）。
+          每条 attempt 的 `failure` 只来自该 claim 的 run failure 或该 claim
+          自身 lease expired（`agent_runs` 的失败不归属到某个 attempt）。
+        - `last_failure`：在所有候选里按时间取最新（不覆盖历史）：① run
+          `outcome='failed'`（`error_code` 空则 `run_failed`）；② agent_run
+          `status='failed'`（`error_code` 空则 `agent_run_failed`）；③ 最新 claim
+          `effective_state='expired'`（`error_code='lease_expired'`）。
+          `cancelled` / `released` / `unknown` 不算失败；没有失败为 `null`。
+          时间相同的 tie-break 固定为 run → agent_run → lease_expired。
+        - `agent_runs`：只按 `agent_runs.source_task_id = task_id` 关联，按
+          `started_at_ms` 倒序；只返回元数据（不返回 `result` /
+          `context_manifest` / `owner_profile` / `error_summary` 原文）。
+        - 老库缺表 / 缺列不 500：缺表给空数组或 `null`；缺
+          `runs.outcome/result_summary/error_code` 按 `unknown` / 空串处理。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - name: limit
+          in: query
+          description: attempts 页大小（1–100，默认 20；非法值 400 invalid_limit）
+          schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+        - name: before_fence
+          in: query
+          description: 翻到更旧一页（`fence < before_fence`；缺省取最新页）
+          schema: {type: integer, minimum: 0}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TaskExecution"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/claims/{claimId}:
     delete:
       tags: [claim]
@@ -7080,6 +7135,119 @@ components:
           type: array
           items: {$ref: "#/components/schemas/Event"}
         next_after: {type: integer}
+
+    TaskExecution:
+      type: object
+      description: Task 执行读面（0.5.0 · #315B；只读投影，不改库）
+      properties:
+        task_id: {type: string}
+        issue_id: {type: string}
+        task_key: {type: string}
+        status: {type: string}
+        assignee: {type: string}
+        now_ms: {type: integer}
+        attempt_count: {type: integer}
+        claim:
+          oneOf:
+            - $ref: "#/components/schemas/TaskExecutionClaim"
+            - type: "null"
+        current_run:
+          oneOf:
+            - $ref: "#/components/schemas/TaskExecutionCurrentRun"
+            - type: "null"
+        last_failure:
+          oneOf:
+            - $ref: "#/components/schemas/TaskExecutionFailure"
+            - type: "null"
+        attempts:
+          type: array
+          items: {$ref: "#/components/schemas/TaskExecutionAttempt"}
+        next_before_fence:
+          type: [integer, "null"]
+        agent_runs:
+          type: array
+          items: {$ref: "#/components/schemas/TaskExecutionAgentRun"}
+
+    TaskExecutionClaim:
+      type: object
+      description: 一条 claim 的读面投影；`state` 保持 DB 原值，过期只体现在 `effective_state`
+      properties:
+        claim_id: {type: string}
+        fence: {type: integer}
+        state: {type: string}
+        effective_state: {type: string, enum: [active, released, expired, revoked, revoked_no_artifact]}
+        lease_expires_at_ms: {type: integer}
+        lease_expired: {type: boolean}
+        holder_uid: {type: string}
+        holder_agent_id: {type: string}
+        claimed_at_ms: {type: integer}
+        released_at_ms: {type: [integer, "null"]}
+        release_reason: {type: string}
+
+    TaskExecutionCurrentRun:
+      type: object
+      description: 最近一条非终态 run（可能属于已过期 claim；不表示仍可写）
+      properties:
+        run_id: {type: string}
+        claim_id: {type: string}
+        branch: {type: string}
+        workspace_id: {type: string}
+        state: {type: string, enum: [running, blocked, cancel_requested]}
+        outcome: {type: string, enum: [unknown, succeeded, failed, cancelled]}
+        heartbeat_at_ms: {type: integer}
+        heartbeat_age_ms: {type: integer}
+
+    TaskExecutionRun:
+      type: object
+      description: attempt 下的执行实例（summary 来自 runs.result_summary）
+      properties:
+        run_id: {type: string}
+        state: {type: string}
+        outcome: {type: string, enum: [unknown, succeeded, failed, cancelled]}
+        summary: {type: string}
+        error_code: {type: string}
+        branch: {type: string}
+        workspace_id: {type: string}
+        started_at_ms: {type: integer}
+        heartbeat_at_ms: {type: integer}
+        ended_at_ms: {type: [integer, "null"]}
+
+    TaskExecutionFailure:
+      type: object
+      description: 最近失败 / 失效投影（按时间取最新；同时间 run → agent_run → lease_expired）
+      properties:
+        source: {type: string, enum: [run, agent_run, lease_expired]}
+        attempt_no: {type: [integer, "null"]}
+        claim_id: {type: [string, "null"]}
+        run_id: {type: [string, "null"]}
+        error_code: {type: string}
+        occurred_at_ms: {type: integer}
+
+    TaskExecutionAttempt:
+      type: object
+      description: 一次尝试（一条 claim）；attempt_no 是按历史 fence 升序的绝对序号
+      properties:
+        attempt_no: {type: integer}
+        claim: {$ref: "#/components/schemas/TaskExecutionClaim"}
+        runs:
+          type: array
+          items: {$ref: "#/components/schemas/TaskExecutionRun"}
+        failure:
+          oneOf:
+            - $ref: "#/components/schemas/TaskExecutionFailure"
+            - type: "null"
+
+    TaskExecutionAgentRun:
+      type: object
+      description: 仅按 source_task_id 关联的 agent run 元数据（脱敏：不含 result / context / error_summary）
+      properties:
+        run_id: {type: string}
+        status: {type: string}
+        role: {type: string}
+        branch_id: {type: [string, "null"]}
+        error_code: {type: string}
+        started_at_ms: {type: [integer, "null"]}
+        ended_at_ms: {type: [integer, "null"]}
 
     Claim:
       type: object

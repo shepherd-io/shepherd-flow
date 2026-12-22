@@ -249,6 +249,8 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/projects/{projectId}/members/{subjectUid}",
         "project_member_detail",
     ),
+    # 0.5.0 · #315B · Task 执行读面（claims / runs / agent_runs 三层派生；只读）
+    RouteSpec("GET", "/v1/tasks/{taskId}/execution", "task_execution"),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -819,6 +821,16 @@ class ApiApp:
             if spec.handler == "status_semantics":
                 self._authenticate(conn, headers)
                 return _json(200, status_semantics.payload())
+            if spec.handler == "task_execution":
+                who = self._authenticate(conn, headers)
+                return self._task_execution(
+                    conn,
+                    who,
+                    params.get("taskId", ""),
+                    query,
+                    path=path,
+                    request_id=request_id,
+                )
             if spec.handler == "idempotency_result":
                 who = self._authenticate(conn, headers)
                 return self._operation_result(
@@ -2626,6 +2638,87 @@ class ApiApp:
                 self._deny_story(conn, ident, who, path, request_id)
             return _json(200, flow)
         raise errors.internal_error(f"unhandled_route:{route}")
+
+    def _task_execution(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        task_id: str,
+        query: dict[str, list[str]],
+        *,
+        path: str,
+        request_id: str,
+    ) -> Response:
+        """``GET /v1/tasks/{taskId}/execution`` —— Task 执行读面（0.5.0 · #315B）。
+
+        只读：连接是只读连接，读模型零写 SQL、不调用 ``_expire_claims``；
+        过期只做投影。不可见与不存在同 404 ``task_not_found``（不泄露存在性）。
+        """
+        _reject_unknown(query, ("limit", "before_fence"))
+        limit = 20
+        limit_raw = _single(query, "limit").strip()
+        if limit_raw:
+            try:
+                limit = int(limit_raw)
+            except ValueError as exc:
+                raise errors.invalid_argument("invalid_limit", param="limit") from exc
+            if limit < 1 or limit > 100:
+                raise errors.invalid_argument("invalid_limit", param="limit")
+        before_fence: int | None = None
+        before_raw = _single(query, "before_fence").strip()
+        if before_raw:
+            try:
+                before_fence = int(before_raw)
+            except ValueError as exc:
+                raise errors.invalid_argument(
+                    "invalid_before_fence", param="before_fence"
+                ) from exc
+            if before_fence < 0:
+                raise errors.invalid_argument(
+                    "invalid_before_fence", param="before_fence"
+                )
+        payload = reads.get_task_execution(
+            conn,
+            task_id,
+            who.uid,
+            limit=limit,
+            before_fence=before_fence,
+            now_ms=self._now(),
+        )
+        if payload is None:
+            self._deny_task_execution(conn, task_id, who, path, request_id)
+        return _json(200, payload)
+
+    def _deny_task_execution(
+        self,
+        conn: sqlite3.Connection,
+        task_ref: str,
+        who: auth.Authenticated,
+        path: str,
+        request_id: str,
+    ) -> None:
+        """Task 读面拒绝：不可见与不存在同码 404 ``task_not_found``。
+
+        任务确实存在但不可见时落一条读拒绝审计（不存在 ⇒ 不记，没有拒绝发生）；
+        对外响应体一致，不区分「存在但无权」与「不存在」。
+        """
+        info = reads.task_execution_access_info(conn, task_ref, who.uid)
+        if info is not None and not info.get("visible"):
+            audit_sink.record_denial(
+                action="read.denied",
+                resource_type="task",
+                resource_id=str(info.get("task_id") or ""),
+                actor_uid=who.uid,
+                project_id=str(info.get("project_id") or ""),
+                request_id=request_id,
+                code=str(info.get("reason") or "forbidden_project"),
+                endpoint=path,
+                http_status=404,
+                audit_status=403,
+                level="project_authorized",
+                path=self.config.resolved_audit_path(),
+            )
+        raise errors.ApiError(code=errors.CODE_TASK_NOT_FOUND, http_status=404)
 
     def _events(
         self,
