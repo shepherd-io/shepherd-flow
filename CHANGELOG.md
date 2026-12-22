@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 _Nothing yet._
 
+## [0.4.3] - 2026-12-22
+
+Bug-fix patch for 0.4.2 covering two issues: the API read-path schema-introspection cache for SQLite concurrency (#353) and own-agent project-role delegation with an owner role ceiling (#354). **No schema migration** (flow latest stays **056**, runtime latest stays **035**, upgrade support baseline stays **043**); no new configuration keys, environment variables or dependencies. Full release narrative: [docs/releases/v0.4.3.md](docs/releases/v0.4.3.md).
+
+### Fixed
+
+- **API concurrency collapse on the SQLite read path (#353).** Static schema facts are cached in-process by `(db path, st_dev, st_ino, PRAGMA schema_version, migration ledger digest)` via `flow/_schema_cache.py`; `/ready`, authenticated reads, schema baseline detection, flow version helpers and the shipped-migration listing no longer re-run `PRAGMA table_info` / `sqlite_master` per request. Dynamic fields (`agent_key_owner`, warnings, readiness verdict) are still read live. `/ready` w1 171→371 req/s and w8 103→221 req/s; issue read w8 117→138 req/s; hot-path introspection 22→0 (`/ready`) and 36→0 (issue read); 11 focused tests cover cache invalidation (DDL / database replacement / ledger advance), dynamic freshness and 8-worker concurrency; `configuration-facts.md` regenerated.
+- **Own-agent project roles and owner ceiling (#354).** Project members (reporter+) may `PUT` a project member row for an agent they own when the requested role is not above their own project role; other agents or higher roles keep the existing `403` / `202` paths. For any agent subject the requested role may not exceed the human owner's role in that project; violations return `403 role_exceeds_owner` with `owner_uid` / `owner_role` / `requested_role` / `project_id`. Owner approval (#110b) and `DELETE` paths are unchanged; `authz.grant` / `propose_grant` take an opt-in `allow_own_agent` flag only for this constrained path; new error code registered in `ENVELOPE_CODES` and `api-v1.yaml`; ownership/membership/integrity docs synced.
+
+### Upgrade notes
+
+- **No database migration is required:** flow latest **056**, runtime latest **035**, upgrade support baseline **043** (0.2.0). No configuration edits are required; restart API, MCP server and gateway processes and verify `version: "0.4.3"`.
+- Behaviour changes: static schema introspection is cached per database fingerprint (invalidated on migration / replacement / DDL) while dynamic readiness fields remain live; project members can delegate roles to their own agents up to their own role, and agent project roles are capped by the human owner's role.
+
 ## [0.4.2] - 2026-12-22
 
 Bug-fix patch for 0.4.1 covering six reported issues: progress-path Task completion auto-resolve, notify-bridge recipient payloads and dry-run cursor handling, expired ownership requests, Story references by `issue_key`, bound-Story/list/view project metadata, and `search_files` / `db_query` error guidance. **No schema migration** (flow latest stays **056**, runtime latest stays **035**, upgrade support baseline stays **043**); no new configuration keys, environment variables or dependencies. Full release narrative: [docs/releases/v0.4.2.md](docs/releases/v0.4.2.md).

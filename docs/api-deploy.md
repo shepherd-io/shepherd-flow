@@ -419,6 +419,23 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.11 升级到 0.4.3
+
+0.4.3 是 0.4.2 的**纯 bug 修复补丁**：**无 schema 增量**（flow latest 仍是 **056**，runtime latest 仍是 **035**，升级支持基线仍是 **043** / 0.2.0），不新增配置键、环境变量或依赖。已跑过 0.4.2 的实例不需要再执行 `MigrationRunner`。
+
+1. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径。
+2. **换包重启。** 替换安装包后重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.4.3`。
+3. **行为变化（升级前知会）：**
+   - API 读路径的静态 schema introspection 按「库路径 + inode + `schema_version` + 迁移账本指纹」进程内缓存；迁移、换库或 DDL 后自动失效。`/ready` 与认证读在并发下不再随 worker 增加而塌陷；动态字段（凭据归属、警告、就绪判定）仍每请求现查。
+   - 项目成员（reporter 及以上）可为自己拥有的智能体授予不超过自身项目角色的项目角色；任何智能体的项目角色不得超过其人类 owner 在该项目中的角色，越界返回 `403 role_exceeds_owner`。owner 角色审批路径与 DELETE 撤销路径不变。
+4. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.4.3；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
@@ -693,7 +710,7 @@ PY
 # 1) 以 API 用户做就绪自检（同时证明「它读得到库」）
 sudo -u shepherd-api /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
 #    期望：{"basis":"ledger","database":true,"readonly":true,"missing":[],"missing_migrations":[],
-#           "ready":true,"service":"shepherd-api","version":"0.4.2"}  退出码 0
+#           "ready":true,"service":"shepherd-api","version":"0.4.3"}  退出码 0
 
 # 2) 存活 / 就绪
 curl -s http://127.0.0.1:8767/health; echo
