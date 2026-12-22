@@ -3761,10 +3761,11 @@ class ApiApp:
     ) -> Response:
         """``PATCH /v1/projects/{projectId}/task-settings`` —— 改项目级 Task 设置（0.4.0）。
 
-        body 白名单只有四个字段：``task_key_mode``（``auto`` / ``off``）、
-        ``task_key_prefix``（1–8 位大写字母/数字）、``task_key_padding``（1–6）、
-        ``task_required``（bool）。至少一个；未知字段 400 ``unknown_body_field``。
-        权限 ``project:update`` = maintainer。
+        body 白名单六个字段：``task_key_mode``（``auto`` / ``off``）、
+        ``task_key_prefix``（1–8 位大写字母/数字）、``task_key_padding``（批次段开启
+        1–6 / 关闭 0–6）、``task_key_batch_segment``（bool，默认 true；057 · #359）、
+        ``task_required``（bool）、``auto_resolve_on_last_task``（bool）。至少一个；
+        未知字段 400 ``unknown_body_field``。权限 ``project:update`` = maintainer。
         """
         body = dict(request.body or {})
         extra = sorted(set(body) - set(flow_commands.TASK_SETTINGS_FIELDS))
@@ -3781,6 +3782,11 @@ class ApiApp:
             ),
             task_key_padding=(
                 body["task_key_padding"] if "task_key_padding" in body else None
+            ),
+            task_key_batch_segment=(
+                body["task_key_batch_segment"]
+                if "task_key_batch_segment" in body
+                else None
             ),
             task_required=(
                 body["task_required"] if "task_required" in body else None
@@ -3807,7 +3813,14 @@ class ApiApp:
                 "role": str(data.get("role") or ""),
                 "task_key_mode": str(data.get("task_key_mode") or "auto"),
                 "task_key_prefix": str(data.get("task_key_prefix") or "T"),
-                "task_key_padding": int(data.get("task_key_padding") or 3),
+                "task_key_padding": (
+                    int(data["task_key_padding"])
+                    if data.get("task_key_padding") is not None
+                    else 3
+                ),
+                "task_key_batch_segment": bool(
+                    data.get("task_key_batch_segment", True)
+                ),
                 "task_required": bool(data.get("task_required")),
                 "auto_resolve_on_last_task": bool(data.get("auto_resolve_on_last_task")),
                 "changed": bool(data.get("changed")),

@@ -170,6 +170,8 @@ class Project:
     task_key_mode: str = _task_keys.DEFAULT_TASK_KEY_MODE
     task_key_prefix: str = _task_keys.DEFAULT_TASK_KEY_PREFIX
     task_key_padding: int = _task_keys.DEFAULT_TASK_KEY_PADDING
+    #: 057 · #359：编号是否带批次段（默认 ON = 旧格式 ``T-00-001``；OFF ⇒ ``OR-483``）
+    task_key_batch_segment: bool = _task_keys.DEFAULT_TASK_KEY_BATCH_SEGMENT
     task_required: bool = True
     #: 0.4.0 · #284：最后一个 Task 收口时自动把 Issue 从 ``in_progress`` 推到
     #: ``resolved``（默认 **ON**；仍只在 ``require_resolution_ready()`` 通过时触发，
@@ -446,7 +448,10 @@ def _row_to_project(row: sqlite3.Row) -> Project:
         display_name=display_name_of(row),
         task_key_mode=_task_keys.task_key_mode_of(row),
         task_key_prefix=_task_keys.task_key_prefix_of(row),
-        task_key_padding=_task_keys.task_key_padding_of(row),
+        task_key_padding=_task_keys.task_key_padding_of(
+            row, batch_segment=_task_keys.task_key_batch_segment_of(row)
+        ),
+        task_key_batch_segment=_task_keys.task_key_batch_segment_of(row),
         task_required=_task_keys.task_required_of(row),
         auto_resolve_on_last_task=_task_lifecycle.auto_resolve_on_last_task_of(row),
     )
@@ -526,6 +531,7 @@ def create_project(
     task_key_mode: str = _task_keys.DEFAULT_TASK_KEY_MODE,
     task_key_prefix: str = _task_keys.DEFAULT_TASK_KEY_PREFIX,
     task_key_padding: int = _task_keys.DEFAULT_TASK_KEY_PADDING,
+    task_key_batch_segment: bool = _task_keys.DEFAULT_TASK_KEY_BATCH_SEGMENT,
     task_required: bool = True,
     auto_resolve_on_last_task: bool = _task_lifecycle.DEFAULT_AUTO_RESOLVE_ON_LAST_TASK,
 ) -> Project:
@@ -573,7 +579,12 @@ def create_project(
     try:
         key_mode = _task_keys.normalize_task_key_mode(task_key_mode)
         key_prefix = _task_keys.normalize_task_key_prefix(task_key_prefix)
-        key_padding = _task_keys.normalize_task_key_padding(task_key_padding)
+        key_batch_segment = _task_keys.normalize_task_key_batch_segment(
+            task_key_batch_segment
+        )
+        key_padding = _task_keys.normalize_task_key_padding(
+            task_key_padding, batch_segment=key_batch_segment
+        )
         key_required = _task_keys.normalize_task_required(task_required)
         auto_resolve = _task_lifecycle.normalize_auto_resolve_on_last_task(
             auto_resolve_on_last_task
@@ -616,9 +627,9 @@ def create_project(
         conn.execute(
             "INSERT INTO projects"
             " (id, name, description, created_by, project_key, operating_mode, workspace_mode,"
-            "  task_key_mode, task_key_prefix, task_key_padding, task_required,"
-            "  auto_resolve_on_last_task)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "  task_key_mode, task_key_prefix, task_key_padding, task_key_batch_segment,"
+            "  task_required, auto_resolve_on_last_task)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 pid,
                 clean,
@@ -630,6 +641,7 @@ def create_project(
                 key_mode,
                 key_prefix,
                 key_padding,
+                1 if key_batch_segment else 0,
                 1 if key_required else 0,
                 1 if auto_resolve else 0,
             ),
@@ -709,6 +721,7 @@ def update_project(
     task_key_mode: str | None = None,
     task_key_prefix: str | None = None,
     task_key_padding: int | None = None,
+    task_key_batch_segment: bool | None = None,
     task_required: bool | None = None,
     auto_resolve_on_last_task: bool | None = None,
 ) -> Project:
@@ -748,9 +761,29 @@ def update_project(
         if task_key_prefix is not None:
             sets.append("task_key_prefix = ?")
             params.append(_task_keys.normalize_task_key_prefix(task_key_prefix))
+        effective_batch_segment = (
+            _task_keys.normalize_task_key_batch_segment(task_key_batch_segment)
+            if task_key_batch_segment is not None
+            else project.task_key_batch_segment
+        )
+        effective_padding = (
+            task_key_padding
+            if task_key_padding is not None
+            else project.task_key_padding
+        )
+        _task_keys.validate_task_key_format_combo(
+            effective_batch_segment, effective_padding
+        )
+        if task_key_batch_segment is not None:
+            sets.append("task_key_batch_segment = ?")
+            params.append(1 if effective_batch_segment else 0)
         if task_key_padding is not None:
             sets.append("task_key_padding = ?")
-            params.append(_task_keys.normalize_task_key_padding(task_key_padding))
+            params.append(
+                _task_keys.normalize_task_key_padding(
+                    task_key_padding, batch_segment=effective_batch_segment
+                )
+            )
         if task_required is not None:
             sets.append("task_required = ?")
             params.append(1 if _task_keys.normalize_task_required(task_required) else 0)

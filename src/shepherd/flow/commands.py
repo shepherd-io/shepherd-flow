@@ -2075,6 +2075,7 @@ TASK_SETTINGS_FIELDS: tuple[str, ...] = (
     "task_key_mode",
     "task_key_prefix",
     "task_key_padding",
+    "task_key_batch_segment",
     "task_required",
     # 0.4.0 · #284：最后一个 Task 收口时自动 in_progress -> resolved（默认 ON）
     "auto_resolve_on_last_task",
@@ -2088,6 +2089,7 @@ def update_task_settings(
     task_key_mode: str | None = None,
     task_key_prefix: str | None = None,
     task_key_padding: int | None = None,
+    task_key_batch_segment: bool | None = None,
     task_required: bool | None = None,
     auto_resolve_on_last_task: bool | None = None,
     request_id: str = "",
@@ -2098,8 +2100,10 @@ def update_task_settings(
 ) -> CommandResult:
     """改项目级 Task 编号 / 必填 / 自动收口设置（``PATCH /v1/projects/{projectId}/task-settings``）。
 
-    只写这五列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
-    ``task_key_padding``（默认 3）、``task_required``（默认 ON）、
+    只写这六列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
+    ``task_key_padding``（默认 3；批次段开启时 1–6，关闭时 0–6）、
+    ``task_key_batch_segment``（默认 ON · 057 · #359：关闭 ⇒ 无批次段
+    ``{prefix}-{seq}``）、``task_required``（默认 ON）、
     ``auto_resolve_on_last_task``（默认 ON，0.4.0 · #284）。权限 ``project:update``
     (= maintainer)。至少给一个字段；未给的字段不动；全部同值 ⇒ 200 且不写事件。
 
@@ -2108,6 +2112,10 @@ def update_task_settings(
     ``auto_resolve_on_last_task`` 只决定「最后一个 Task 收口时是否由系统触发 Issue
     收口」；触发仍要过 ``require_resolution_ready()`` 守卫（被 gate 阻塞则保持
     ``in_progress``）。
+
+    组合校验：``task_key_batch_segment=true`` 时 ``task_key_padding`` 必须 1–6
+    （0 非法）；切回开启而当前 padding=0 ⇒ 400 并提示先把 padding 改回 1–6
+    （同一请求同时设置 padding 也可以）。
     """
     project_s = str(project_id or "").strip()
     if not project_s:
@@ -2119,8 +2127,16 @@ def update_task_settings(
         if task_key_prefix is not None:
             updates["task_key_prefix"] = task_key_store.normalize_task_key_prefix(task_key_prefix)
         if task_key_padding is not None:
+            # 批次段关闭时 0 合法 ⇒ 先按 0..6 做形状校验，组合约束（开启时 1..6）
+            # 在事务内按「生效后的 batch_segment」再判（见 validate_task_key_format_combo）。
             updates["task_key_padding"] = task_key_store.normalize_task_key_padding(
-                task_key_padding
+                task_key_padding, batch_segment=False
+            )
+        if task_key_batch_segment is not None:
+            updates["task_key_batch_segment"] = (
+                1
+                if task_key_store.normalize_task_key_batch_segment(task_key_batch_segment)
+                else 0
             )
         if task_required is not None:
             updates["task_required"] = (
@@ -2142,7 +2158,8 @@ def update_task_settings(
         return _fail(
             CODE_INVALID_ARGUMENT,
             "至少要给一个 Task 设置字段（task_key_mode / task_key_prefix / "
-            "task_key_padding / task_required / auto_resolve_on_last_task）",
+            "task_key_padding / task_key_batch_segment / task_required / "
+            "auto_resolve_on_last_task）",
             reason="no_task_settings",
         )
     now = _now(now_ms)
@@ -2160,13 +2177,34 @@ def update_task_settings(
                 return _from_subject(subject)
             row = work.execute(
                 "SELECT id, name, project_key, created_at, display_name,"
-                " task_key_mode, task_key_prefix, task_key_padding, task_required,"
-                " auto_resolve_on_last_task"
+                " task_key_mode, task_key_prefix, task_key_padding, task_key_batch_segment,"
+                " task_required, auto_resolve_on_last_task"
                 " FROM projects WHERE id = ?",
                 (project_s,),
             ).fetchone()
             if row is None:
                 return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            current_batch_segment = task_key_store.task_key_batch_segment_of(row)
+            current_padding = task_key_store.task_key_padding_of(
+                row, batch_segment=current_batch_segment
+            )
+            effective_batch_segment = bool(
+                updates.get(
+                    "task_key_batch_segment", 1 if current_batch_segment else 0
+                )
+            )
+            effective_padding = int(updates.get("task_key_padding", current_padding))
+            try:
+                task_key_store.validate_task_key_format_combo(
+                    effective_batch_segment, effective_padding
+                )
+            except task_key_store.TaskKeyError as exc:
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    str(exc),
+                    reason="invalid_task_settings",
+                    hint=str(exc),
+                )
             key, early = _idem_begin(
                 work, credential, "update_task_settings", body, idempotency_key
             )
@@ -2176,7 +2214,8 @@ def update_task_settings(
             before: dict[str, Any] = {
                 "task_key_mode": task_key_store.task_key_mode_of(row),
                 "task_key_prefix": task_key_store.task_key_prefix_of(row),
-                "task_key_padding": task_key_store.task_key_padding_of(row),
+                "task_key_padding": current_padding,
+                "task_key_batch_segment": 1 if current_batch_segment else 0,
                 "task_required": 1 if task_key_store.task_required_of(row) else 0,
                 "auto_resolve_on_last_task": (
                     1 if task_lifecycle_store.auto_resolve_on_last_task_of(row) else 0
@@ -2220,6 +2259,7 @@ def update_task_settings(
                     "task_key_mode": after["task_key_mode"],
                     "task_key_prefix": after["task_key_prefix"],
                     "task_key_padding": int(after["task_key_padding"]),
+                    "task_key_batch_segment": bool(int(after["task_key_batch_segment"])),
                     "task_required": bool(int(after["task_required"])),
                     "auto_resolve_on_last_task": bool(int(after["auto_resolve_on_last_task"])),
                     "changed": changed,

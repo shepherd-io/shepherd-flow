@@ -78,6 +78,8 @@ REQUIRED_LATEST_COLUMNS = {
     # 056 · Issue 业务线分类 + 绑定时刻定义摘要（0.4.0 · 卡 8 / #267，默认空串 = 未分类）
     ("issues", "business_line_key"),
     ("issues", "business_line_digest"),
+    # 057 · Task 编号批次段开关（0.4.4 · #359，默认 1 = ON = 旧格式）
+    ("projects", "task_key_batch_segment"),
     # 055 · 项目级 Review / QA 门禁开关（0.4.0 · 卡 7，默认 0 = OFF）
     ("projects", "review_required"),
     ("projects", "qa_required"),

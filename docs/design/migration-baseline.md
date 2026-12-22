@@ -15,7 +15,7 @@
 实现：`src/shepherd/schema_baseline.py`
 
 - `MIN_SUPPORTED_SCHEMA = 43` —— 升级支持窗口的下限。
-- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 056）。
+- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 057）。
 - `detect_flow_schema(path=None)` —— 返回 `FlowSchemaDetection(state, reason, missing_markers, detail)`；`path` 省略时取 `paths.py::get_flow_db_path`。
 
 四态（`state` / `reason`）：
@@ -78,6 +78,7 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
   - **0.4.0 schema 增量（已落地）**：flow.db 迁移 `054_issue_review_qa_gates.sql` —— `issues` 加 `reviewer_uid` / `qa_uid`（`TEXT NOT NULL DEFAULT ''`）与 `review_policy` / `qa_policy`（`TEXT NOT NULL DEFAULT 'inherit'`），新表 `issue_gate_results`（`gate_key IN ('review','qa')`、`decision IN ('pass','rework','skipped')`、`snapshot_ref`）+ 索引 `idx_igr_lookup(issue_id, gate_key, created_at_ms)` + 两只只追加触发器（拒 UPDATE / DELETE）；状态值 `reviewed` / `accepted` 是 `issues.status` 的数据不是 schema（该列无 CHECK）。`flow/db.py::_RUNTIME_COLUMN_DDL` / `RUNTIME_REQUIRED_TABLES` 与迁移同构；写面见 [工作项状态与角色](work-item-status-and-roles.md) §8.7。
   - **0.4.0 schema 增量（已落地）**：flow.db 迁移 `055_project_gate_switches.sql` —— 只加两列 `projects.review_required` / `projects.qa_required INTEGER NOT NULL DEFAULT 0`（项目级 Review / QA 门禁开关，默认 **OFF**；无 CHECK，合法值由 `flow/issue_gates.py` 写侧校验、读侧 `project_switch_of` / `project_switch_on` 兜底为关）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构；写面为 `PATCH /v1/projects/{projectId}`（maintainer / owner）与 `PATCH /v1/issues/{issueId}/gate-policy`（Issue 级 `review_policy` / `qa_policy`，054 已加列）。
   - **0.4.0 schema 增量（已落地）**：flow.db 迁移 `056_issue_business_line.sql` —— 只加两列 `issues.business_line_key TEXT NOT NULL DEFAULT ''` / `issues.business_line_digest TEXT NOT NULL DEFAULT ''`（0.4.0 · 卡 8 / #267：Issue 侧业务线分类单值 + 绑定时刻定义摘要快照；无 CHECK，合法 key 由 `flow/commands.py` 写侧校验 `load_definition`、读侧缺列兜底为空串）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构；定义仍跨项目复用（无 project_id / 无层级 / 不追溯）。
+  - **0.4.4 schema 增量（已落地）**：flow.db 迁移 `057_task_key_batch_segment.sql` —— 只加一列 `projects.task_key_batch_segment INTEGER NOT NULL DEFAULT 1`（#359：task_key 可选去掉批次段；默认 1 = ON = 旧格式 `T-00-001` 不变；无 CHECK，合法值由 `flow/task_keys.py` 写侧校验、读侧缺列 / 脏值兜底为 true）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构；存量 `task_key` 不改不回填。
 
 ## 五、验证
 
