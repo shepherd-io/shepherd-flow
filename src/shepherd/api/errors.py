@@ -295,6 +295,8 @@ CODE_LAST_OWNER = "last_owner"
 CODE_SELF_ESCALATION = "self_escalation"
 CODE_GRANT_TO_SUB_AGENT = "grant_to_sub_agent"
 CODE_PENDING_HUMAN_APPROVAL = "pending_human_approval"
+#: #354 · 项目角色天花板：agent 的请求角色高于其人类 owner 在本项目的角色 ⇒ 403
+CODE_ROLE_EXCEEDS_OWNER = "role_exceeds_owner"
 # #149 · 项目成员写路径的身份标识解析拒绝码（真源 ``flow/subjects``，400 一档）。
 # 解析不了就是解析不了 —— 不伪装成 member_not_found（那是「查无此成员」的语义）。
 CODE_IDENTITY_UNKNOWN = "identity_unknown"
@@ -631,6 +633,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_SELF_ESCALATION,
         CODE_GRANT_TO_SUB_AGENT,
         CODE_PENDING_HUMAN_APPROVAL,
+        CODE_ROLE_EXCEEDS_OWNER,
     }
 )
 
@@ -818,6 +821,9 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_APPROVAL_DECIDER_UNAVAILABLE: "no active human project owner is available to decide",
     CODE_APPROVAL_EXECUTION_FAILED: "approved action failed to execute; no change was applied",
     CODE_SELF_APPROVAL: "the requester may not decide their own approval request",
+    CODE_ROLE_EXCEEDS_OWNER: (
+        "the requested project role exceeds the agent owner's role in this project"
+    ),
 }
 
 

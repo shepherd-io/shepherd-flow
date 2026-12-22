@@ -721,6 +721,12 @@ def test_owner_role_grant_goes_through_human_approval_and_propose_approve(world:
 
 
 def test_self_escalation_and_sub_agent_grants_are_rejected(world: World):
+    """自改角色仍 403 self_escalation；**契约变更（#354）**：owner 授给自己拥有的
+    智能体（``SUB_AGENT``，归属 OWNER）不再被 ``grant_to_sub_agent`` 拦 ——
+    成员写路径经委托位放行（目标归属调用者 + 请求角色 ≤ 调用者角色 + 天花板），
+    直接 201。``authz.grant`` / ``authz.propose_grant`` 的默认 ``grant_to_sub_agent``
+    语义不变（CLI / 邀请等调用点见 tests/test_flow_authz.py）。
+    """
     owner_tok = _token(world, OWNER)
     # 自改角色（owner 改自己）⇒ 403 self_escalation
     own_rev = world.get(f"/v1/projects/{PRJ}/members/{OWNER}", token=owner_tok).payload["revision"]
@@ -735,7 +741,7 @@ def test_self_escalation_and_sub_agent_grants_are_rejected(world: World):
     assert self_change.status == 403
     assert self_change.payload["code"] == "self_escalation"
 
-    # 授给自己的子 agent ⇒ 403 grant_to_sub_agent
+    # #354 · 授给自己拥有的智能体（SUB_AGENT 归属 OWNER）⇒ 委托路径放行 201
     sub_grant = _call(
         world,
         "PUT",
@@ -744,9 +750,11 @@ def test_self_escalation_and_sub_agent_grants_are_rejected(world: World):
         idem="sub-agent-grant-1",
         body={"role": "reporter", "reason": "子 agent", "expected_revision": 0},
     )
-    assert sub_grant.status == 403
-    assert sub_grant.payload["code"] == "grant_to_sub_agent"
-    assert world.get(f"/v1/projects/{PRJ}/members/{SUB_AGENT}", token=owner_tok).status == 404
+    assert sub_grant.status == 201, sub_grant.payload
+    assert sub_grant.payload["role"] == "reporter"
+    assert sub_grant.payload["granted_by"] == OWNER
+    row = _member_row(world, SUB_AGENT)
+    assert row is not None and row["role"] == "reporter"
 
 
 # ── 5. 分页 / 可见性 ─────────────────────────────────────────────────────
@@ -840,3 +848,267 @@ def test_member_events_pagination_and_after_cursor(world: World):
 
     bad = world.get(f"/v1/projects/{PRJ}/members/events?after=-1", token=owner_tok)
     assert bad.status == 400
+
+
+# ── 6. #354 · 成员委托自己的智能体 + 项目角色天花板 ──────────────────────
+
+
+def _owned_agent(world: World, uid: str, *, owner: str) -> str:
+    """建一个归属 ``owner`` 的 agent（账号 + 归属绑定）并返回 uid。"""
+    world.mint(uid, kind="agent", label=uid, binding_owner=owner)
+    return uid
+
+
+def _put_member(
+    world: World,
+    project_id: str,
+    target: str,
+    role: str,
+    *,
+    token: str,
+    idem: str,
+    expected: int,
+):
+    return _call(
+        world,
+        "PUT",
+        f"/v1/projects/{project_id}/members/{target}",
+        token=token,
+        idem=idem,
+        body={"role": role, "reason": "portal 申请项目角色", "expected_revision": expected},
+    )
+
+
+def test_reporter_and_developer_delegate_own_agent_up_to_their_own_role(world: World):
+    """#354 矩阵（reporter / developer 行）：成员给自己拥有的智能体授 ≤ 自身角色 ⇒
+    直接执行（201/200）；高于自身角色、他人智能体仍按既有 403 ``forbidden_role`` 路径。
+    """
+    reporter = "human-reporter"
+    world.add_account(reporter, kind="human", status="active")
+    world.add_member(reporter, "reporter", project_id=PRJ, granted_at_ms=1_700_000_000_010)
+    rep_tok = _token(world, reporter)
+    rep_agent = _owned_agent(world, "agent-rep-1", owner=reporter)
+
+    first = _put_member(
+        world, PRJ, rep_agent, "reporter", token=rep_tok, idem="rep-own-1", expected=0
+    )
+    assert first.status == 201, first.payload
+    assert first.payload["role"] == "reporter"
+    assert first.payload["granted_by"] == reporter
+    row = _member_row(world, rep_agent)
+    assert row is not None and row["role"] == "reporter"
+
+    # 高于自身角色（developer > reporter）⇒ 既有 403 forbidden_role，成员不变
+    higher = _put_member(
+        world,
+        PRJ,
+        rep_agent,
+        "developer",
+        token=rep_tok,
+        idem="rep-own-higher",
+        expected=first.payload["revision"],
+    )
+    assert higher.status == 403
+    assert higher.payload["code"] == "forbidden_role"
+    row = _member_row(world, rep_agent)
+    assert row is not None and row["role"] == "reporter"
+
+    # 他人智能体（归属 DEV）⇒ 既有 403 forbidden_role
+    foreign_agent = _owned_agent(world, "agent-of-dev", owner=DEV)
+    foreign = _put_member(
+        world, PRJ, foreign_agent, "reporter", token=rep_tok, idem="rep-foreign-1", expected=0
+    )
+    assert foreign.status == 403
+    assert foreign.payload["code"] == "forbidden_role"
+    assert _member_row(world, foreign_agent) is None
+
+    # developer → 自己的 agent：reporter 201；改 developer 200；maintainer 403
+    dev_tok = _token(world, DEV)
+    dev_agent = _owned_agent(world, "agent-dev-1", owner=DEV)
+    c1 = _put_member(world, PRJ, dev_agent, "reporter", token=dev_tok, idem="dev-own-1", expected=0)
+    assert c1.status == 201, c1.payload
+    c2 = _put_member(
+        world,
+        PRJ,
+        dev_agent,
+        "developer",
+        token=dev_tok,
+        idem="dev-own-2",
+        expected=c1.payload["revision"],
+    )
+    assert c2.status == 200, c2.payload
+    assert c2.payload["role"] == "developer"
+    c3 = _put_member(
+        world,
+        PRJ,
+        dev_agent,
+        "maintainer",
+        token=dev_tok,
+        idem="dev-own-3",
+        expected=c2.payload["revision"],
+    )
+    assert c3.status == 403
+    assert c3.payload["code"] == "forbidden_role"
+    row = _member_row(world, dev_agent)
+    assert row is not None and row["role"] == "developer"
+
+
+def test_maintainer_delegates_own_agent_and_other_agents_keep_approval_path(world: World):
+    maint_tok = _token(world, MAINT)
+    own_agent = _owned_agent(world, "agent-maint-1", owner=MAINT)
+    direct = _put_member(
+        world, PRJ, own_agent, "maintainer", token=maint_tok, idem="maint-own-1", expected=0
+    )
+    assert direct.status == 201, direct.payload
+    assert direct.payload["role"] == "maintainer"
+    assert direct.payload["granted_by"] == MAINT
+
+    # 他人 agent ⇒ 仍是 202 审批路径（无业务副作用）
+    other = _put_member(
+        world, PRJ, AGENT, "reporter", token=maint_tok, idem="maint-other-1", expected=0
+    )
+    assert other.status == 202, other.payload
+    assert other.payload["action"] == "project:member_manage"
+    assert _member_row(world, AGENT) is None
+
+    # 自己的 agent 但角色高于自身（owner）⇒ 仍走 202 审批路径（不是 403）
+    higher = _put_member(
+        world,
+        PRJ,
+        own_agent,
+        "owner",
+        token=maint_tok,
+        idem="maint-own-owner",
+        expected=direct.payload["revision"],
+    )
+    assert higher.status == 202, higher.payload
+
+
+def test_owner_approval_cannot_break_the_role_ceiling(world: World):
+    """天花板在审批执行期同样生效：maintainer 对自己(owner 角色更高)的 agent 申请
+    owner 角色 → 202；owner 批准时执行被 403 ``role_exceeds_owner`` 拦住 ⇒ 409
+    ``approval_execution_failed``，成员表不变、无成员事件。
+    """
+    maint_tok = _token(world, MAINT)
+    owner_tok = _token(world, OWNER)
+    own_agent = _owned_agent(world, "agent-maint-ceil", owner=MAINT)
+    raised = _put_member(
+        world, PRJ, own_agent, "owner", token=maint_tok, idem="ceil-approve-1", expected=0
+    )
+    assert raised.status == 202, raised.payload
+    decided = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/approval-requests/{raised.payload['approval_id']}/decision",
+        token=owner_tok,
+        body={"decision": "approve"},
+    )
+    assert decided.status == 409
+    assert decided.payload["code"] == "approval_execution_failed"
+    assert _member_row(world, own_agent) is None
+    assert _member_events(world) == []
+
+
+def test_role_ceiling_blocks_granting_agent_above_its_human_owner_role(world: World):
+    """#354 天花板矩阵：owner 给 agent 授高于其人类 owner 本项目角色的角色 ⇒
+    403 ``role_exceeds_owner``（details 含 owner_uid / owner_role / requested_role /
+    project_id）；等角色可授；人类 owner 无成员行 ⇒ 不设天花板。
+    """
+    owner_tok = _token(world, OWNER)
+    agent_of_dev = _owned_agent(world, "agent-of-dev-ceil", owner=DEV)
+
+    blocked = _put_member(
+        world, PRJ, agent_of_dev, "maintainer", token=owner_tok, idem="ceil-1", expected=0
+    )
+    assert blocked.status == 403, blocked.payload
+    assert blocked.payload["code"] == "role_exceeds_owner"
+    details = blocked.payload["details"]
+    assert details["owner_uid"] == DEV
+    assert details["owner_role"] == "developer"
+    assert details["requested_role"] == "maintainer"
+    assert details["project_id"] == PRJ
+    assert _member_row(world, agent_of_dev) is None
+
+    # agent 的人类 owner 是 reporter 成员：授 developer ⇒ 同上
+    reporter = "human-reporter-ceil"
+    world.add_account(reporter, kind="human", status="active")
+    world.add_member(reporter, "reporter", project_id=PRJ, granted_at_ms=1_700_000_000_020)
+    agent_of_rep = _owned_agent(world, "agent-of-rep-ceil", owner=reporter)
+    blocked_rep = _put_member(
+        world, PRJ, agent_of_rep, "developer", token=owner_tok, idem="ceil-2", expected=0
+    )
+    assert blocked_rep.status == 403
+    assert blocked_rep.payload["code"] == "role_exceeds_owner"
+    assert blocked_rep.payload["details"]["owner_role"] == "reporter"
+    assert blocked_rep.payload["details"]["requested_role"] == "developer"
+
+    # 等角色（developer）可授
+    allowed = _put_member(
+        world, PRJ, agent_of_dev, "developer", token=owner_tok, idem="ceil-3", expected=0
+    )
+    assert allowed.status == 201, allowed.payload
+    assert allowed.payload["role"] == "developer"
+
+    # 人类 owner 在本项目没有成员行 ⇒ 不施加天花板
+    agent_free = _owned_agent(world, "agent-free-ceil", owner="no-member-owner")
+    free = _put_member(
+        world, PRJ, agent_free, "maintainer", token=owner_tok, idem="ceil-4", expected=0
+    )
+    assert free.status == 201, free.payload
+    assert free.payload["role"] == "maintainer"
+
+
+def test_delete_member_path_stays_owner_only(world: World):
+    """#354 · DELETE 路径行为不变：委托只开 PUT（成员给自己拥有的智能体授角色），
+    DELETE 仍 owner-only / maintainer+ 走 202 —— reporter / developer 一律 403
+    ``forbidden_role``。
+    """
+    reporter = "human-reporter-del"
+    world.add_account(reporter, kind="human", status="active")
+    world.add_member(reporter, "reporter", project_id=PRJ, granted_at_ms=1_700_000_000_030)
+    rep_tok = _token(world, reporter)
+    own_agent = _owned_agent(world, "agent-rep-del", owner=reporter)
+    added = _put_member(
+        world, PRJ, own_agent, "reporter", token=rep_tok, idem="rep-del-add", expected=0
+    )
+    assert added.status == 201, added.payload
+    denied = _call(
+        world,
+        "DELETE",
+        f"/v1/projects/{PRJ}/members/{own_agent}",
+        token=rep_tok,
+        idem="rep-del-1",
+        body={"reason": "移除", "expected_revision": added.payload["revision"]},
+    )
+    assert denied.status == 403
+    assert denied.payload["code"] == "forbidden_role"
+
+    dev_tok = _token(world, DEV)
+    dev_agent = _owned_agent(world, "agent-dev-del", owner=DEV)
+    d_add = _put_member(
+        world, PRJ, dev_agent, "reporter", token=dev_tok, idem="dev-del-add", expected=0
+    )
+    assert d_add.status == 201, d_add.payload
+    d_denied = _call(
+        world,
+        "DELETE",
+        f"/v1/projects/{PRJ}/members/{dev_agent}",
+        token=dev_tok,
+        idem="dev-del-1",
+        body={"reason": "移除", "expected_revision": d_add.payload["revision"]},
+    )
+    assert d_denied.status == 403
+    assert d_denied.payload["code"] == "forbidden_role"
+
+    # owner 仍可撤销（既有路径）
+    owner_tok = _token(world, OWNER)
+    ok = _call(
+        world,
+        "DELETE",
+        f"/v1/projects/{PRJ}/members/{dev_agent}",
+        token=owner_tok,
+        idem="owner-del-1",
+        body={"reason": "移除", "expected_revision": d_add.payload["revision"]},
+    )
+    assert ok.status == 200, ok.payload
+

@@ -801,6 +801,13 @@ paths:
         审批请求，不静默提权）；不可授给自己的子 agent（403 grant_to_sub_agent）、
         不可自改角色（403 self_escalation）。
 
+        委托（#354）：成员（reporter 及以上）**给自己拥有的智能体** PUT 成员行时，
+        请求角色不超过调用者在项目的角色 ⇒ 直接执行（同 201/200 语义），不再返回
+        403/202；他人智能体仍走原路径。天花板（#354）：对任何 agent 主体，请求角色
+        不得高于其人类 owner 在本项目的角色，越界 ⇒ 403 `role_exceeds_owner`
+        （details 含 owner_uid / owner_role / requested_role / project_id）；人类
+        owner 在本项目没有有效成员行时不施加天花板。
+
         Idempotency-Key 必填；条件版本由 If-Match: "rev=N" 或 body
         expected_revision 提供（至少一个，二者都给必须一致）。新成员
         expected_revision=0；与当前 revision 不一致 ⇒ 409 revision_conflict。
@@ -5437,6 +5444,9 @@ components:
             - self_escalation
             - grant_to_sub_agent
             - pending_human_approval
+            # #354 · 项目角色天花板：给 agent 请求的角色高于其人类 owner 在本项目的角色
+            # （403，details: owner_uid / owner_role / requested_role / project_id）
+            - role_exceeds_owner
             # #149 成员写路径身份标识解析（400 一档，不伪装成 member_not_found）
             - identity_unknown
             - identity_ambiguous

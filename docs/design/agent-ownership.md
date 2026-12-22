@@ -452,6 +452,16 @@ authenticated → account_active → ownership → grant → project_authorized 
 的；对「不存在的上限」二次折算会把所有「只加智能体、不加 owner」的既有部署在升级当天
 打成 403，并把责任指向一个可能无权加自己进项目的人。
 
+**项目角色天花板（#354）**：写项目成员时，对任何 agent 主体（`authz.owner_uid_of`
+查得到人类 owner），请求的项目角色等级不得高于其人类 owner 在该项目里的角色等级 ——
+越界 ⇒ 403 `role_exceeds_owner`（`details` 含 `owner_uid` / `owner_role` /
+`requested_role` / `project_id`；判据 `authz.role_exceeds_owner`）。与上面的 owner
+天花板同一边界：人类 owner 在该项目**没有有效成员行** ⇒ 不设上限。同一卡还放开
+**成员给自己拥有的智能体授项目角色**（目标归属调用者、请求角色 ≤ 调用者角色 ⇒ 直接
+执行；`authz.grant` / `propose_grant` 的 `allow_own_agent=True` 只由这条路径打开，
+其余调用点与 `grant_to_sub_agent` 默认语义不变）。详见
+[access-and-membership](access-and-membership.md) §8.2。
+
 拒绝码两档，互不替代（都 403）：`grant_missing`（作用域没授 / 该动作永不授予智能体，
 下一步找 owner 授权）、`owner_forbidden_role`（授权有但 owner 在目标项目角色不够，下一
 步找 owner 提角色）。合并成一个 `forbidden_role` 会把责任指错人。

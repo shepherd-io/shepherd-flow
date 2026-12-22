@@ -440,3 +440,65 @@ def test_missing_args_degrade_read_paths():
     assert authz.may("u", "", "story:read").code == authz.CODE_INVALID_ARGUMENT
     assert authz.acceptance_independence("", "b").code == authz.CODE_INVALID_ARGUMENT
     assert authz.owner_uid_of("") == ""
+
+
+# ── #354 · 项目角色：归属判定与天花板 ───────────────────────────────────
+
+
+def test_owns_agent_reads_ownership_not_sub_agent_edges(db):
+    _mk(db, {"human-1": "owner", "human-2": "owner"})
+    fx.add_account(db, "agent-owned", kind="agent", owner_uid="human-1")
+    fx.add_account(db, "human-plain", kind="human", owner_uid="")
+    assert authz.owns_agent("human-1", "agent-owned", conn=db) is True
+    assert authz.owns_agent("human-2", "agent-owned", conn=db) is False
+    # 人类主体 / 查不到归属 ⇒ 不是「被拥有的智能体」
+    assert authz.owns_agent("human-1", "human-plain", conn=db) is False
+    assert authz.owns_agent("human-1", "ghost", conn=db) is False
+    # 只有 agent_relations 父子边（无归属）不算「拥有」—— 那是 is_sub_agent 的口径
+    fx.add_account(db, "rel-child", kind="agent")
+    fx.add_relation(db, "human-1", "rel-child")
+    assert authz.owns_agent("human-1", "rel-child", conn=db) is False
+    assert authz.is_sub_agent("human-1", "rel-child", conn=db) is True
+
+
+def test_role_exceeds_owner_matrix(db):
+    _mk(db, {"owner-u": "owner", "dev-u": "developer", "rep-u": "reporter"})
+    fx.add_account(db, "agent-of-dev", kind="agent", owner_uid="dev-u")
+    fx.add_account(db, "agent-of-rep", kind="agent", owner_uid="rep-u")
+    fx.add_account(db, "agent-orphan", kind="agent", owner_uid="outsider")
+
+    violation = authz.role_exceeds_owner("prj-1", "agent-of-dev", "maintainer", conn=db)
+    assert violation == {
+        "owner_uid": "dev-u",
+        "owner_role": "developer",
+        "requested_role": "maintainer",
+        "project_id": "prj-1",
+    }
+    assert authz.role_exceeds_owner("prj-1", "agent-of-dev", "developer", conn=db) is None
+    assert authz.role_exceeds_owner("prj-1", "agent-of-dev", "reporter", conn=db) is None
+    assert authz.role_exceeds_owner("prj-1", "agent-of-rep", "developer", conn=db) is not None
+    # 人类 owner 在本项目没有成员行 ⇒ 不设上限（与既有 owner ceiling 同边界）
+    assert authz.role_exceeds_owner("prj-1", "agent-orphan", "owner", conn=db) is None
+    # 人类主体（无归属）⇒ 不适用
+    assert authz.role_exceeds_owner("prj-1", "dev-u", "maintainer", conn=db) is None
+    # 未知角色 ⇒ 不适用（参数校验在命令层）
+    assert authz.role_exceeds_owner("prj-1", "agent-of-dev", "bogus", conn=db) is None
+
+
+def test_grant_own_agent_flag_is_opt_in(db):
+    """``allow_own_agent=True`` 是显式开关；默认 ``grant_to_sub_agent`` 逐字不变。"""
+    _mk(db, {"owner-u": "owner"})
+    fx.add_account(db, "sub", kind="agent", owner_uid="owner-u")
+    with pytest.raises(authz.AuthzError) as exc:
+        authz.grant("prj-1", "sub", "reporter", granted_by="owner-u", conn=db)
+    assert exc.value.code == authz.CODE_GRANT_TO_SUB_AGENT
+    with pytest.raises(authz.AuthzError) as exc2:
+        authz.propose_grant("prj-1", "sub", "owner", proposed_by="owner-u", conn=db)
+    assert exc2.value.code == authz.CODE_GRANT_TO_SUB_AGENT
+
+    authz.grant("prj-1", "sub", "reporter", granted_by="owner-u", conn=db, allow_own_agent=True)
+    assert authz.role_of("sub", "prj-1", conn=db) == "reporter"
+    grant_id = authz.propose_grant(
+        "prj-1", "sub", "owner", proposed_by="owner-u", conn=db, allow_own_agent=True
+    )
+    assert grant_id

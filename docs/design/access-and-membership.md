@@ -258,6 +258,17 @@ MCP 不再读牧笛的 `flute_agents` 表做明文比较（新账号的该列只
   即使调用者是 owner，直接授予 owner 也返回 202 待人类审批请求。
 - `authz.grant` 的四条约束原样生效：不可自我提权（403 `self_escalation`）、不可授给
   自己的子 agent（403 `grant_to_sub_agent`）、角色不超过自身、不可绕过 owner 二次确认。
+- **委托自己拥有的智能体（#354）**：成员（reporter 及以上）给**自己拥有的智能体**
+  PUT 成员行时，请求角色不超过调用者在项目里的角色 ⇒ 直接执行（201/200，不走审批）。
+  他人智能体仍按既有方式拒绝或走审批；更高角色仍走原 403 / 202 路径。这是
+  `grant_to_sub_agent` 唯一被放开的路径（仅项目成员写路径，经 `allow_own_agent`
+  显式打开；CLI / 邀请等调用点逐字不变）。
+- **项目角色天花板（#354）**：对任何 agent 主体，请求角色不得高于其人类 owner
+  （`authz.owner_uid_of`）在本项目里的角色 —— 越界 ⇒ 403 `role_exceeds_owner`
+  （`details` 含 `owner_uid` / `owner_role` / `requested_role` / `project_id`）。
+  人类 owner 在本项目没有有效成员行 ⇒ 不施加天花板（与既有 owner ceiling 同一边界）。
+  天花板与委托位相互独立：owner 也不能把别人的智能体（或人类 owner 角色更低的
+  智能体）授到超出其人类 owner 的角色。
 
 ### 8.3 撤销与生效边界
 
