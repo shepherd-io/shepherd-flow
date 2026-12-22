@@ -556,6 +556,7 @@ def _task_row(
     row: sqlite3.Row,
     depends_on: Iterable[str],
     blocked_by: Iterable[str] = (),
+    execution: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     keys = set(row.keys())
     unmet = list(blocked_by)
@@ -573,6 +574,10 @@ def _task_row(
         if "verified_delivery_id" in keys
         else "",
         "metadata": _metadata(row["metadata"] if "metadata" in keys else "{}"),
+        # 0.5.0 · #315C：轻量执行摘要（与 GET /v1/tasks/{taskId}/execution 同源投影）
+        "execution": execution
+        if execution is not None
+        else _empty_task_execution_summary(),
         "depends_on": list(depends_on),
         # 派生态：依赖未满足 ⇒ blocked（**不新增第五个任务状态**）
         "blocked": bool(unmet),
@@ -1038,8 +1043,14 @@ def get_issue(
     uid: str,
     *,
     action: str = ACTION_STORY_READ,
+    now_ms: int | None = None,
 ) -> dict[str, Any] | None:
-    """Story 详情（含 content / phases / tasks）。不可见与不存在**同一个** ``None``。"""
+    """Story 详情（含 content / phases / tasks）。不可见与不存在**同一个** ``None``。
+
+    ``now_ms``（0.5.0 · #315C）：整页 Task 的 ``execution`` 摘要共用同一个 now
+    （过期投影与 ``heartbeat_age_ms`` 同口径）；不传时本函数只取一次
+    ``guard.now_ms()``。
+    """
     placeholder, roles = _role_placeholders(action)
     row = conn.execute(
         "SELECT s.id AS id, s.project_id AS project_id, s.title AS title,"
@@ -1130,11 +1141,19 @@ def get_issue(
     ).fetchall()
     task_status = {str(item["id"] or ""): str(item["status"] or "") for item in task_rows}
     task_blocked = phase_graph.task_blockers(task_status, deps)
+    # 0.5.0 · #315C：整页一次批量查 claims / runs / agent_runs（禁止每 Task 一次查询），
+    # 用与专用执行读面同一套投影算出轻量 execution 摘要；now 本页只取一次。
+    execution_summaries = _task_execution_summaries(
+        conn,
+        [str(item["id"] or "") for item in task_rows],
+        now_ms=int(now_ms if now_ms is not None else guard.now_ms()),
+    )
     detail["tasks"] = [
         _task_row(
             item,
             deps.get(str(item["id"] or ""), []),
             task_blocked.get(str(item["id"] or ""), []),
+            execution_summaries.get(str(item["id"] or "")),
         )
         for item in task_rows
     ]
@@ -1161,12 +1180,18 @@ def resolve_issue_id(conn: sqlite3.Connection, ident: str) -> str:
 
 
 def get_issue_by_project_number(
-    conn: sqlite3.Connection, project_ref: str, number: str, uid: str
+    conn: sqlite3.Connection,
+    project_ref: str,
+    number: str,
+    uid: str,
+    *,
+    now_ms: int | None = None,
 ) -> dict[str, Any] | None:
     """``/v1/projects/{projectRef}/issues/{n}`` —— 项目内短路径。
 
     ``projectRef`` 可以是项目 id、``project_key`` 或项目名；``number`` 是项目内序号。
     解析成 ``<KEY>-<n>`` 后复用 :func:`get_issue`，可见性判定与全局路径完全一致。
+    ``now_ms`` 原样透传（整页 Task 的 ``execution`` 摘要共用同一个 now）。
     """
     raw_ref = str(project_ref or "").strip()
     if not raw_ref:
@@ -1186,7 +1211,7 @@ def get_issue_by_project_number(
     key = str(project["project_key"] or "").strip()
     if not key:
         return None
-    return get_issue(conn, f"{key}-{seq}", uid)
+    return get_issue(conn, f"{key}-{seq}", uid, now_ms=now_ms)
 
 
 def get_story_flow(conn: sqlite3.Connection, story_id: str, uid: str) -> dict[str, Any] | None:
@@ -2159,85 +2184,98 @@ def _task_execution_pick_failure(candidates: list[dict[str, Any]]) -> dict[str, 
     )
 
 
-def get_task_execution(
-    conn: sqlite3.Connection,
-    task_ref: str,
-    uid: str,
-    *,
-    limit: int = 20,
-    before_fence: int | None = None,
-    now_ms: int | None = None,
-) -> dict[str, Any] | None:
-    """``GET /v1/tasks/{taskId}/execution`` —— Task 执行读面（只读）。
+def _task_execution_run_sort_key(row: sqlite3.Row) -> tuple[int, str]:
+    return (_row_int(row, "started_at_ms"), _row_text(row, "run_id"))
 
-    权限与 Task 所属 Issue 的读权限一致；不可见与不存在同返回 ``None``。
-    过期只做投影（``effective_state`` / ``lease_expired``），不写库、不发事件。
-    老库缺表 / 缺列降级：缺表给空数组 / ``null``，缺 ``runs`` 终态三列按
-    ``unknown`` / 空串处理（不 500）。
+
+def _task_execution_in_clause(task_ids: Iterable[str]) -> tuple[str, tuple[str, ...]]:
+    """``IN (?, ?, …)`` 占位与去重后的 id 集合（空集合由调用方挡掉：空 IN 非法）。"""
+    ids = tuple(dict.fromkeys(str(task_id) for task_id in task_ids if str(task_id)))
+    return ",".join("?" for _ in ids), ids
+
+
+def _task_execution_claims_by_task(
+    conn: sqlite3.Connection, task_ids: Iterable[str]
+) -> dict[str, list[sqlite3.Row]]:
+    """批量取 claims，按 task 分组（组内 ``fence`` / ``claim_id`` 升序）。
+
+    一条 ``IN`` 查询覆盖整页 Task —— 页面查询次数不随 Task 数增长。组内顺序与
+    专用执行读面 ``ORDER BY fence ASC, claim_id ASC`` 同序（``attempt_no`` 与
+    「最新 claim」都由这个顺序决定）。
     """
-    task_row = _task_execution_row_by_ref(conn, task_ref)
-    if task_row is None:
-        return None
-    visible, _reason, _project_id = _task_execution_visible(conn, task_row, uid)
-    if not visible:
-        return None
-    now = int(now_ms if now_ms is not None else guard.now_ms())
-    task_id = _row_text(task_row, "id")
+    placeholders, ids = _task_execution_in_clause(task_ids)
+    if not ids or not guard.has_table(conn, "task_claims"):
+        return {}
+    rows = conn.execute(
+        f"SELECT * FROM task_claims WHERE task_id IN ({placeholders})"
+        " ORDER BY task_id ASC, fence ASC, claim_id ASC",
+        ids,
+    ).fetchall()
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault(_row_text(row, "task_id"), []).append(row)
+    return grouped
 
-    # ① claims：attempt_count = 全部行数；attempt_no = 按 fence 升序的绝对序号
-    claims_all: list[sqlite3.Row] = []
-    if guard.has_table(conn, "task_claims"):
-        claims_all = conn.execute(
-            "SELECT * FROM task_claims WHERE task_id = ? ORDER BY fence ASC, claim_id ASC",
-            (task_id,),
-        ).fetchall()
-    attempt_no_of = {
-        _row_text(row, "claim_id"): index + 1 for index, row in enumerate(claims_all)
-    }
-    attempt_count = len(claims_all)
 
-    page_rows: list[sqlite3.Row] = []
-    next_before_fence: int | None = None
-    if guard.has_table(conn, "task_claims"):
-        sql = "SELECT * FROM task_claims WHERE task_id = ?"
-        params: list[Any] = [task_id]
-        if before_fence is not None:
-            sql += " AND fence < ?"
-            params.append(int(before_fence))
-        sql += " ORDER BY fence DESC, claim_id DESC LIMIT ?"
-        params.append(int(limit) + 1)
-        rows = conn.execute(sql, tuple(params)).fetchall()
-        page_rows = list(rows[: int(limit)])
-        if len(rows) > int(limit) and page_rows:
-            next_before_fence = _row_int(page_rows[-1], "fence")
+def _task_execution_runs_by_task(
+    conn: sqlite3.Connection, task_ids: Iterable[str]
+) -> dict[str, list[sqlite3.Row]]:
+    """批量取 runs（每条 run 的 claim 归属在行里；不按 claim 分组，语义同专用读面）。"""
+    placeholders, ids = _task_execution_in_clause(task_ids)
+    if not ids or not guard.has_table(conn, "runs"):
+        return {}
+    rows = conn.execute(
+        f"SELECT * FROM runs WHERE task_id IN ({placeholders})", ids
+    ).fetchall()
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault(_row_text(row, "task_id"), []).append(row)
+    return grouped
 
-    # ② runs（按 task_id 全量取，供 current_run / last_failure / 各 attempt 分组）
-    runs_all: list[sqlite3.Row] = []
-    if guard.has_table(conn, "runs"):
-        runs_all = conn.execute(
-            "SELECT * FROM runs WHERE task_id = ?", (task_id,)
-        ).fetchall()
-    runs_by_claim: dict[str, list[sqlite3.Row]] = {}
-    for row in runs_all:
-        runs_by_claim.setdefault(_row_text(row, "claim_id"), []).append(row)
 
-    def _run_sort_key(row: sqlite3.Row) -> tuple[int, str]:
-        return (_row_int(row, "started_at_ms"), _row_text(row, "run_id"))
-
-    # ③ agent_runs：只按 source_task_id 关联，脱敏投影
-    agent_rows: list[sqlite3.Row] = []
-    agent_columns = guard.table_columns(conn, "agent_runs")
-    if agent_columns and "source_task_id" in agent_columns:
-        raw_agent_rows = conn.execute(
-            "SELECT * FROM agent_runs WHERE source_task_id = ?", (task_id,)
-        ).fetchall()
-        agent_rows = sorted(
-            raw_agent_rows,
+def _task_execution_agent_rows_by_task(
+    conn: sqlite3.Connection, task_ids: Iterable[str]
+) -> dict[str, list[sqlite3.Row]]:
+    """批量取 agent_runs：**只按** ``source_task_id`` 关联，按 ``(started_at_ms, run_id)`` 倒序。"""
+    placeholders, ids = _task_execution_in_clause(task_ids)
+    if not ids:
+        return {}
+    columns = guard.table_columns(conn, "agent_runs")
+    if not columns or "source_task_id" not in columns:
+        return {}
+    rows = conn.execute(
+        f"SELECT * FROM agent_runs WHERE source_task_id IN ({placeholders})", ids
+    ).fetchall()
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault(_row_text(row, "source_task_id"), []).append(row)
+    for items in grouped.values():
+        items.sort(
             key=lambda row: (_row_int(row, "started_at_ms", -1), _row_text(row, "run_id")),
             reverse=True,
         )
+    return grouped
 
-    # ④ 失败候选：run failed / agent_run failed / 最新 claim lease expired
+
+def _task_execution_components(
+    *,
+    claims_all: list[sqlite3.Row],
+    runs_all: list[sqlite3.Row],
+    agent_rows: list[sqlite3.Row],
+    now_ms: int,
+) -> dict[str, Any]:
+    """单个 Task 的执行投影 —— 专用读面与 Issue 摘要**共用这一套**（避免两套判定漂移）。
+
+    ``claims_all`` 必须按 ``fence`` / ``claim_id`` 升序；``agent_rows`` 必须按
+    ``(started_at_ms, run_id)`` 倒序。过期只做投影（``effective_state`` /
+    ``lease_expired``）：不写库、不调用 ``_expire_claims``、不发 ``domain_events``。
+    """
+    now = int(now_ms)
+    attempt_no_of = {
+        _row_text(row, "claim_id"): index + 1 for index, row in enumerate(claims_all)
+    }
+
+    # 失败候选：run failed / agent_run failed / 最新 claim lease expired
     run_failures: list[dict[str, Any]] = []
     failures_by_claim: dict[str, list[dict[str, Any]]] = {}
     for row in runs_all:
@@ -2270,26 +2308,176 @@ def get_task_execution(
             )
         )
 
+    latest_claim = (
+        _task_execution_claim(claims_all[-1], now_ms=now) if claims_all else None
+    )
     lease_failure: dict[str, Any] | None = None
-    if claims_all:
-        latest = claims_all[-1]
-        latest_projection = _task_execution_claim(latest, now_ms=now)
-        if latest_projection["effective_state"] == "expired":
-            latest_claim_id = latest_projection["claim_id"]
-            lease_failure = _task_execution_failure(
-                source="lease_expired",
-                attempt_no=attempt_no_of.get(latest_claim_id),
-                claim_id=latest_claim_id,
-                run_id=None,
-                error_code="lease_expired",
-                occurred_at_ms=latest_projection["lease_expires_at_ms"],
+    if latest_claim is not None and latest_claim["effective_state"] == "expired":
+        latest_claim_id = latest_claim["claim_id"]
+        lease_failure = _task_execution_failure(
+            source="lease_expired",
+            attempt_no=attempt_no_of.get(latest_claim_id),
+            claim_id=latest_claim_id,
+            run_id=None,
+            error_code="lease_expired",
+            occurred_at_ms=latest_claim["lease_expires_at_ms"],
+        )
+
+    current_run: dict[str, Any] | None = None
+    active_runs = [
+        row
+        for row in runs_all
+        if _row_text(row, "state") in _TASK_EXECUTION_NONTERMINAL_RUN_STATES
+    ]
+    if active_runs:
+        latest_run = max(active_runs, key=_task_execution_run_sort_key)
+        heartbeat = _row_int(latest_run, "heartbeat_at_ms")
+        current_run = {
+            "run_id": _row_text(latest_run, "run_id"),
+            "claim_id": _row_text(latest_run, "claim_id"),
+            "branch": _row_text(latest_run, "branch"),
+            "workspace_id": _row_text(latest_run, "workspace_id"),
+            "state": _row_text(latest_run, "state"),
+            "outcome": _task_execution_run_outcome(latest_run),
+            "heartbeat_at_ms": heartbeat,
+            "heartbeat_age_ms": max(0, now - heartbeat),
+        }
+
+    all_failures = list(run_failures) + agent_failures
+    if lease_failure is not None:
+        all_failures.append(lease_failure)
+
+    return {
+        "attempt_no_of": attempt_no_of,
+        "attempt_count": len(claims_all),
+        "latest_claim": latest_claim,
+        "current_run": current_run,
+        "failures_by_claim": failures_by_claim,
+        "last_failure": _task_execution_pick_failure(all_failures),
+    }
+
+
+def _empty_task_execution_summary() -> dict[str, Any]:
+    return {"claim": None, "current_run": None, "attempt_count": 0, "last_failure": None}
+
+
+def _task_execution_summary(components: dict[str, Any]) -> dict[str, Any]:
+    """Issue 详情的轻量执行摘要（只这四个字段；完整 attempts 走专用执行读面）。"""
+    return {
+        "claim": components["latest_claim"],
+        "current_run": components["current_run"],
+        "attempt_count": components["attempt_count"],
+        "last_failure": components["last_failure"],
+    }
+
+
+def _task_execution_summaries(
+    conn: sqlite3.Connection,
+    task_ids: Iterable[str],
+    *,
+    now_ms: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Issue 详情每个 Task 的 ``execution`` 摘要（0.5.0 · #315C，**整页批量读**）。
+
+    三类行各一条 ``IN`` 查询（claims / runs / agent_runs），再用与
+    :func:`get_task_execution` 同一个 :func:`_task_execution_components` 投影 ——
+    页面查询次数不随 Task 数增长，且字段语义与专用读面同源。
+    ``now_ms`` 一次请求只取一次（不传时取一次 ``guard.now_ms()``），同页所有 Task
+    的过期投影与 ``heartbeat_age_ms`` 用同一个 now。老库缺表 / 缺列 ⇒
+    空 ``claim`` / ``0`` / ``null``（不 500）。
+    """
+    ids = list(dict.fromkeys(str(task_id) for task_id in task_ids if str(task_id)))
+    now = int(now_ms if now_ms is not None else guard.now_ms())
+    claims_by_task = _task_execution_claims_by_task(conn, ids)
+    runs_by_task = _task_execution_runs_by_task(conn, ids)
+    agents_by_task = _task_execution_agent_rows_by_task(conn, ids)
+    return {
+        task_id: _task_execution_summary(
+            _task_execution_components(
+                claims_all=claims_by_task.get(task_id, []),
+                runs_all=runs_by_task.get(task_id, []),
+                agent_rows=agents_by_task.get(task_id, []),
+                now_ms=now,
             )
+        )
+        for task_id in ids
+    }
+
+
+def get_task_execution(
+    conn: sqlite3.Connection,
+    task_ref: str,
+    uid: str,
+    *,
+    limit: int = 20,
+    before_fence: int | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """``GET /v1/tasks/{taskId}/execution`` —— Task 执行读面（只读）。
+
+    权限与 Task 所属 Issue 的读权限一致；不可见与不存在同返回 ``None``。
+    过期只做投影（``effective_state`` / ``lease_expired``），不写库、不发事件。
+    老库缺表 / 缺列降级：缺表给空数组 / ``null``，缺 ``runs`` 终态三列按
+    ``unknown`` / 空串处理（不 500）。
+    """
+    task_row = _task_execution_row_by_ref(conn, task_ref)
+    if task_row is None:
+        return None
+    visible, _reason, _project_id = _task_execution_visible(conn, task_row, uid)
+    if not visible:
+        return None
+    now = int(now_ms if now_ms is not None else guard.now_ms())
+    task_id = _row_text(task_row, "id")
+
+    # ① claims：attempt_count = 全部行数；attempt_no = 按 fence 升序的绝对序号
+    claims_all = _task_execution_claims_by_task(conn, (task_id,)).get(task_id, [])
+    attempt_no_of = {
+        _row_text(row, "claim_id"): index + 1 for index, row in enumerate(claims_all)
+    }
+    attempt_count = len(claims_all)
+
+    page_rows: list[sqlite3.Row] = []
+    next_before_fence: int | None = None
+    if guard.has_table(conn, "task_claims"):
+        sql = "SELECT * FROM task_claims WHERE task_id = ?"
+        params: list[Any] = [task_id]
+        if before_fence is not None:
+            sql += " AND fence < ?"
+            params.append(int(before_fence))
+        sql += " ORDER BY fence DESC, claim_id DESC LIMIT ?"
+        params.append(int(limit) + 1)
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        page_rows = list(rows[: int(limit)])
+        if len(rows) > int(limit) and page_rows:
+            next_before_fence = _row_int(page_rows[-1], "fence")
+
+    # ② runs（按 task_id 全量取，供 current_run / last_failure / 各 attempt 分组）
+    runs_all = _task_execution_runs_by_task(conn, (task_id,)).get(task_id, [])
+    runs_by_claim: dict[str, list[sqlite3.Row]] = {}
+    for row in runs_all:
+        runs_by_claim.setdefault(_row_text(row, "claim_id"), []).append(row)
+
+    # ③ agent_runs：只按 source_task_id 关联，脱敏投影
+    agent_rows = _task_execution_agent_rows_by_task(conn, (task_id,)).get(task_id, [])
+
+    # ④ 失败候选 / 当前执行 / 最新 claim：与 Issue 详情的 execution 摘要共用投影
+    components = _task_execution_components(
+        claims_all=claims_all,
+        runs_all=runs_all,
+        agent_rows=agent_rows,
+        now_ms=now,
+    )
+    failures_by_claim = components["failures_by_claim"]
 
     attempts: list[dict[str, Any]] = []
     for row in page_rows:
         claim_projection = _task_execution_claim(row, now_ms=now)
         claim_id = claim_projection["claim_id"]
-        claim_runs = sorted(runs_by_claim.get(claim_id, []), key=_run_sort_key, reverse=True)
+        claim_runs = sorted(
+            runs_by_claim.get(claim_id, []),
+            key=_task_execution_run_sort_key,
+            reverse=True,
+        )
         candidates = list(failures_by_claim.get(claim_id, []))
         if claim_projection["effective_state"] == "expired":
             candidates.append(
@@ -2311,33 +2499,6 @@ def get_task_execution(
             }
         )
 
-    current_run: dict[str, Any] | None = None
-    active_runs = [
-        row
-        for row in runs_all
-        if _row_text(row, "state") in _TASK_EXECUTION_NONTERMINAL_RUN_STATES
-    ]
-    if active_runs:
-        latest_run = max(active_runs, key=_run_sort_key)
-        heartbeat = _row_int(latest_run, "heartbeat_at_ms")
-        current_run = {
-            "run_id": _row_text(latest_run, "run_id"),
-            "claim_id": _row_text(latest_run, "claim_id"),
-            "branch": _row_text(latest_run, "branch"),
-            "workspace_id": _row_text(latest_run, "workspace_id"),
-            "state": _row_text(latest_run, "state"),
-            "outcome": _task_execution_run_outcome(latest_run),
-            "heartbeat_at_ms": heartbeat,
-            "heartbeat_age_ms": max(0, now - heartbeat),
-        }
-
-    latest_claim_projection = (
-        _task_execution_claim(claims_all[-1], now_ms=now) if claims_all else None
-    )
-    all_failures = list(run_failures) + agent_failures
-    if lease_failure is not None:
-        all_failures.append(lease_failure)
-
     return {
         "task_id": task_id,
         "issue_id": _row_text(task_row, "issue_id"),
@@ -2346,9 +2507,9 @@ def get_task_execution(
         "assignee": _row_text(task_row, "assignee"),
         "now_ms": now,
         "attempt_count": attempt_count,
-        "claim": latest_claim_projection,
-        "current_run": current_run,
-        "last_failure": _task_execution_pick_failure(all_failures),
+        "claim": components["latest_claim"],
+        "current_run": components["current_run"],
+        "last_failure": components["last_failure"],
         "attempts": attempts,
         "next_before_fence": next_before_fence,
         "agent_runs": [
@@ -2364,7 +2525,6 @@ def get_task_execution(
             for row in agent_rows
         ],
     }
-
 
 __all__ = [
     "ACTION_PROJECT_READ",

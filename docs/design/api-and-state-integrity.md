@@ -250,6 +250,28 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 - **老库降级不 500**：缺表给空数组 / `null`；缺 `runs.outcome/result_summary/error_code`
   按 `unknown` / 空串处理（与 `_run_payload` 同口径）。
 
+### 7.7 Issue 详情的 Task execution 摘要（0.5.0 · #315C）
+
+`GET /v1/issues/{id}`（含项目内短路径 `GET /v1/projects/{projectRef}/issues/{n}` 复用）里
+每个 Task 带一个轻量 `execution` 摘要（`docs/contracts/api-v1.yaml` 的 `TaskExecutionSummary`），
+协调者不必逐个调 `/v1/tasks/{taskId}/execution`：
+
+- **只四个字段**：`claim`（最新 claim 的投影或 `null`）、`current_run`（最近非终态 run 或
+  `null`）、`attempt_count`（全部 claim 行数）、`last_failure`（最近失败 / 失效或 `null`）。
+  字段语义与 `get_task_execution` 完全一致（同一套投影：`effective_state` /
+  `lease_expired` 投影、`current_run` 非终态最新、`last_failure` 的候选与 tie-break、
+  agent_run 只按 `source_task_id`、`attempt_no` 对 run/lease_expired 派生且 agent_run 为 `null`）。
+  完整 `attempts` / `agent_runs` 仍走专用读面。
+- **批量读（不是 N+1）**：`get_issue` 按该 Issue 的全部 task id 各发一条
+  `IN (…)` 查询取 `task_claims` / `runs` / `agent_runs`，再按 task 分组套用同一个
+  `_task_execution_components` 投影 —— 页面 SQL 查询次数不随 Task 数线性增长。
+- **同一请求同一个 now**：`get_issue` / `get_issue_by_project_number` 接受可选 `now_ms`
+  （接口层传 `self._now()`，不传时取一次 `guard.now_ms()`）；整页 Task 的过期投影与
+  `heartbeat_age_ms` 用同一个 now，避免同页 Task 时间不一致。
+- **只读**：不调用 `_expire_claims`、不写任何表、不发 `domain_events`；过期只是投影。
+- **老库降级不 500**：缺 `task_claims` / `runs` / `agent_runs`（或 `agent_runs.source_task_id`
+  缺列）对应给 `null` / `0` / 空；`runs` 缺 058 三列按 `unknown` / 空串处理。
+
 ---
 
 ## 八、交付与验收
