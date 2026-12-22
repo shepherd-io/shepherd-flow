@@ -113,6 +113,9 @@ Git 账号默认只发给人类。智能体在 commit 里用作者名表达「�
 
 1. **授予角色不超过自己的角色**
 2. **不可自我提权**，不可授给自己的分身或子 agent（`agent_relations` 已有父子边）
+   —— #354 的例外：成员给自己**拥有**的智能体授项目角色时，经委托位放行，但受
+   「不超过自身角色」与「不超过该智能体人类 owner 在本项目的角色」（403
+   `role_exceeds_owner`，判据 `authz.role_exceeds_owner`）双约束
 3. **验收独立性不能靠角色满足**：maintainer 有验收权，但若是交付者本人或同一 owner，仍拒绝
 4. **命名必须分开**：项目 `owner` 与 `issues.owner`（派发权归属）是两个概念，接口里分别叫 `project_role` 与 `story_owner`
 

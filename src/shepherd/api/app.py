@@ -6247,6 +6247,7 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         flow_commands.CODE_SELF_ESCALATION,
         flow_commands.CODE_GRANT_TO_SUB_AGENT,
         flow_commands.CODE_SELF_APPROVAL,
+        flow_commands.CODE_ROLE_EXCEEDS_OWNER,
     ):
         return errors.ApiError(code=code, http_status=403, details=details)
     if code == flow_commands.CODE_PENDING_HUMAN_APPROVAL:

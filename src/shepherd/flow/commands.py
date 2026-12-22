@@ -170,6 +170,8 @@ CODE_SELF_ESCALATION = authz.CODE_SELF_ESCALATION
 CODE_GRANT_TO_SUB_AGENT = authz.CODE_GRANT_TO_SUB_AGENT
 CODE_PENDING_HUMAN_APPROVAL = authz.CODE_PENDING_HUMAN_APPROVAL
 CODE_SELF_APPROVAL = "self_approval"
+#: #354 · 项目角色天花板：给 agent subject 请求的项目角色高于其人类 owner 在本项目的角色
+CODE_ROLE_EXCEEDS_OWNER = authz.CODE_ROLE_EXCEEDS_OWNER
 
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
 _IDEM_PATH = {
@@ -550,6 +552,7 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_GRANT_TO_SUB_AGENT: 403,
     CODE_PENDING_HUMAN_APPROVAL: 409,
     CODE_SELF_APPROVAL: 403,
+    CODE_ROLE_EXCEEDS_OWNER: 403,
     # #149 · 成员/身份标识解析失败：#141 的 resolver 码（400 一档 —— 标识本身解析不了）
     subjects.CODE_IDENTITY_UNKNOWN: 400,
     subjects.CODE_IDENTITY_AMBIGUOUS: 400,
@@ -3695,6 +3698,7 @@ _AUTHZ_MEMBER_ERRORS: dict[str, str] = {
     authz.CODE_SELF_ESCALATION: CODE_SELF_ESCALATION,
     authz.CODE_GRANT_TO_SUB_AGENT: CODE_GRANT_TO_SUB_AGENT,
     authz.CODE_PENDING_HUMAN_APPROVAL: CODE_PENDING_HUMAN_APPROVAL,
+    authz.CODE_ROLE_EXCEEDS_OWNER: CODE_ROLE_EXCEEDS_OWNER,
     authz.CODE_LAST_OWNER: CODE_LAST_OWNER,
     authz.CODE_FORBIDDEN_ROLE: subjects.CODE_FORBIDDEN_ROLE,
     authz.CODE_FORBIDDEN_PROJECT: subjects.CODE_FORBIDDEN_PROJECT,
@@ -3823,6 +3827,35 @@ def _member_expected_revision(value: Any) -> int | None:
     return value
 
 
+def _member_owns_agent_at_role(
+    conn: sqlite3.Connection,
+    *,
+    actor_uid: str,
+    project_id: str,
+    subject_uid: str,
+    role: str,
+) -> bool:
+    """#354 · 调用者能否以「给自己拥有的智能体授该项目角色」的身份写这条成员行。
+
+    两条同时成立才算：
+
+    1. 目标是 ``actor_uid`` **拥有**的智能体（``authz.owns_agent``：归属关系，不是
+       子 agent 边；查不到归属 ⇒ 否，fail closed）；
+    2. 请求角色等级 ≤ 调用者在本项目的角色等级（调用者必须是有效成员）。
+
+    ``False`` ⇒ 调用方沿用既有路径（``forbidden_role`` / 审批 / ``grant_to_sub_agent``）。
+    注意本函数**不判天花板** —— 目标 agent 的人类 owner 在本项目的上限由
+    :func:`authz.role_exceeds_owner` 单独判，两条互不替代。
+    """
+    rank = authz.ROLE_ORDER.get(str(role or "").strip().lower())
+    actor_role = authz.role_of(str(actor_uid or ""), str(project_id or ""), conn=conn)
+    if rank is None or actor_role is None:
+        return False
+    if rank > authz.ROLE_ORDER.get(actor_role, 0):
+        return False
+    return authz.owns_agent(actor_uid, subject_uid, conn=conn)
+
+
 def put_project_member(
     credential: subjects.Credential | None,
     *,
@@ -3842,6 +3875,14 @@ def put_project_member(
 
     - 权限：``project:member_manage``（owner 档）。owner 直接执行；低于 owner 的
       成员由接口层映射成 202 审批（#110b）；非成员由主体核验返回 404。
+    - #354 · **委托自己拥有的智能体**：成员（reporter 及以上）给自己拥有的智能体
+      PUT 成员行时，请求角色不超过调用者在项目里的角色 ⇒ 放行（直接写，不走审批）；
+      他人智能体 / 更高角色仍按既有方式拒绝或走审批。
+    - #354 · **项目角色天花板**：对任何 agent subject，请求角色不得高于其人类 owner
+      （``authz.owner_uid_of``）在本项目里的角色 —— 越界 ⇒ 403 ``role_exceeds_owner``
+      （details: ``owner_uid`` / ``owner_role`` / ``requested_role`` / ``project_id``）。
+      人类 owner 在本项目没有有效成员行 ⇒ 不施加天花板（与既有 owner ceiling 同一
+      边界）。
     - 并发：``expected_revision`` 必须等于当前有效成员行的 ``revision``
       （= ``granted_at_ms``）；新成员为 0。不一致 ⇒ 409 ``revision_conflict``。
     - 同角色重复设置是幂等 no-op（200，不写事件）。
@@ -3884,18 +3925,52 @@ def put_project_member(
                 action="project:member_manage",
             )
             if not subject.verified:
-                return _from_subject(subject)
+                # #354 · 成员给自己拥有的智能体授项目角色：主体核验在项目级停在
+                # ``forbidden_role``（``project:member_manage`` 是 owner 档）。这里不
+                # 立即拒绝，而是延后到目标身份解析之后用「归属 + 角色等级」判一次
+                # （委托路径）；其余未通过情形原样返回主体核验结论。
+                if not (
+                    subject.failed_level == subjects.LEVEL_PROJECT_AUTHORIZED
+                    and subject.code == subjects.CODE_FORBIDDEN_ROLE
+                ):
+                    return _from_subject(subject)
             # #149：目标是「身份标识」（profile id / legacy human: / 别名 / uid）
             # ⇒ 在校验、幂等 body、成员查找、事件之前归一到 canonical UID。
             resolution = subjects.resolve_member_identity(subject_s, conn=work)
             if not resolution.ok:
+                if not subject.verified:
+                    # 未过主体核验的目标解析失败不改变既有拒绝（不泄露目标是否存在）。
+                    return _from_subject(subject)
                 return _fail(
                     resolution.code,
                     resolution.detail or f"无法解析成员身份：{subject_s}",
                     subject_uid_input=subject_s,
                     resolution_status=resolution.status,
                 )
+            actor_uid = (
+                credential.normalized_uid if isinstance(credential, subjects.Credential) else ""
+            )
+            if not subject.verified and not _member_owns_agent_at_role(
+                work,
+                actor_uid=actor_uid,
+                project_id=project_s,
+                subject_uid=resolution.uid,
+                role=role_s,
+            ):
+                return _from_subject(subject)
             subject_s = resolution.uid
+            # #354 · 项目角色天花板：任何 agent subject 的请求角色不得高于其人类 owner
+            # 在本项目的角色（人类 owner 无有效成员行 ⇒ 不设上限，与既有 owner ceiling
+            # 同一边界）。放在权限放行之后 —— 无权调用者拿到的仍是原有 403 / 202 语义。
+            ceiling = authz.role_exceeds_owner(project_s, subject_s, role_s, conn=work)
+            if ceiling is not None:
+                return _fail(
+                    CODE_ROLE_EXCEEDS_OWNER,
+                    f"请求角色 {role_s} 高于智能体人类 owner 在本项目的角色"
+                    f" {ceiling['owner_role']}",
+                    reason=CODE_ROLE_EXCEEDS_OWNER,
+                    **ceiling,
+                )
             body = {
                 "project_id": project_s,
                 "subject_uid": subject_s,
@@ -3931,13 +4006,16 @@ def put_project_member(
                 _idem_finish(work, credential, key, result)
                 return result
 
-            actor_uid = credential.normalized_uid if isinstance(credential, subjects.Credential) else ""
             meta = dict(approval_meta or {})
             event_extra: dict[str, Any] = {"reason": reason_s}
             if meta:
                 for name in ("approval_id", "requested_by", "approved_by"):
                     if meta.get(name):
                         event_extra[name] = str(meta[name])
+            # #354 · 委托位：调用者（或审批链里的提议者）是目标 agent 的人类 owner
+            # 且请求角色 ≤ 其本项目角色 ⇒ 允许越过 ``grant_to_sub_agent`` 子 agent 护栏。
+            # 子 agent 护栏防的是「owner 把子 agent 抬到任意角色」；这条路径的角色还被
+            # 天花板（上面）与角色等级（_member_owns_agent_at_role）双重约束。
             try:
                 if role_s == "owner":
                     if not meta:
@@ -3951,6 +4029,13 @@ def put_project_member(
                         )
                     requested_by = str(meta.get("requested_by") or actor_uid)
                     approved_by = str(meta.get("approved_by") or actor_uid)
+                    proposer_delegates_own_agent = _member_owns_agent_at_role(
+                        work,
+                        actor_uid=requested_by,
+                        project_id=project_s,
+                        subject_uid=subject_s,
+                        role="owner",
+                    )
                     grant_id = authz.propose_grant(
                         project_s,
                         subject_s,
@@ -3958,6 +4043,7 @@ def put_project_member(
                         proposed_by=requested_by,
                         reason=reason_s,
                         conn=work,
+                        allow_own_agent=proposer_delegates_own_agent,
                     )
                     authz.approve_grant(
                         grant_id,
@@ -3966,6 +4052,13 @@ def put_project_member(
                         event_extra=event_extra,
                     )
                 else:
+                    actor_delegates_own_agent = _member_owns_agent_at_role(
+                        work,
+                        actor_uid=actor_uid,
+                        project_id=project_s,
+                        subject_uid=subject_s,
+                        role=role_s,
+                    )
                     authz.grant(
                         project_s,
                         subject_s,
@@ -3973,6 +4066,7 @@ def put_project_member(
                         granted_by=actor_uid,
                         conn=work,
                         event_extra=event_extra,
+                        allow_own_agent=actor_delegates_own_agent,
                     )
             except authz.AuthzError as exc:
                 return fail(_authz_error_result(exc))

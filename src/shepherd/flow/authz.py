@@ -171,6 +171,10 @@ CODE_LAST_OWNER = "last_owner"
 #: 与 ``agent_without_owner``（账号数据事实：确实没有归属）不同：本码说的是
 #: 「判定当场拿不到归属」，属于 fail-closed 的拒绝理由。
 CODE_OWNER_UNKNOWN = "owner_unknown"
+#: #354 · 项目角色天花板：给 agent subject 请求的项目角色**高于其人类 owner 在该项目里
+#: 的角色** ⇒ 403。与 ``grant_exceeds_owner``（作用域维度）不同坐标 —— 这个说的是
+#: 「项目角色本身」，不是授权作用域清单。
+CODE_ROLE_EXCEEDS_OWNER = "role_exceeds_owner"
 #: owner repair 只允许处置当前 active owner 中的不可认证账号（``cli:`` / 非 active）。
 #: 正常 owner 不得被 repair 覆盖。
 CODE_REPAIR_FORBIDDEN = "repair_forbidden"
@@ -797,6 +801,84 @@ def is_sub_agent(
             guard.close_quietly(conn)
 
 
+# ── 项目角色维度：归属判定与天花板（#354）────────────────────────────────
+
+
+def owns_agent(
+    actor_uid: str,
+    subject_uid: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> bool:
+    """``subject_uid`` 是否是 ``actor_uid`` 拥有的智能体（**归属关系**，不是子 agent 边）。
+
+    #354：项目成员可以给自己拥有的智能体授不超过自身角色、也不超过其人类 owner 在
+    本项目角色的项目角色。这里只回答「这个智能体的责任主体是不是调用者本人」——
+    口径与 :func:`owner_uid_of` 一致（``accounts.owner_uid`` → ``agent_keys.owner_uid``），
+    不取自身做默认值；查不到归属 ⇒ ``False``（fail closed，走既有拒绝路径）。
+    """
+    actor = str(actor_uid or "").strip()
+    target = str(subject_uid or "").strip()
+    if not actor or not target:
+        return False
+    conn, owned = _conn_or_none(conn)
+    try:
+        actor_c = _canonical_or_raw(actor, conn)
+        target_c = _canonical_or_raw(target, conn)
+        if not actor_c or not target_c or actor_c == target_c:
+            return False
+        owner = owner_uid_of(target_c, conn=conn)
+        if not owner:
+            return False
+        return _canonical_or_raw(owner, conn) == actor_c
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
+def role_exceeds_owner(
+    project_id: str,
+    subject_uid: str,
+    role: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> dict[str, str] | None:
+    """项目角色天花板（#354）：agent subject 的请求角色不得超过其人类 owner 在本项目的角色。
+
+    返回违规详情（``owner_uid`` / ``owner_role`` / ``requested_role`` / ``project_id``）；
+    合规或不适用 ⇒ ``None``。边界与既有 owner ceiling（``subjects._check_project``）一致：
+
+    - 人类 owner 在该项目**没有有效成员行** ⇒ 不设上限（没有可施加的上限）；
+    - ``owner_uid_of`` 查不到归属（人类主体 / 老数据无归属）⇒ 不设上限。
+
+    判据只看「agent 的归属主体是谁、他在本项目什么角色」，不依赖调用者是谁 ——
+    任何调用者（含 owner 本人）把 agent 授到高于其人类 owner 的角色都会被拦。
+    """
+    normalized = str(role or "").strip().lower()
+    rank = ROLE_ORDER.get(normalized)
+    if rank is None:
+        return None
+    conn, owned = _conn_or_none(conn)
+    try:
+        owner = owner_uid_of(str(subject_uid or ""), conn=conn)
+        if not owner:
+            return None
+        owner_role = role_of(owner, str(project_id or ""), conn=conn)
+        if owner_role is None:
+            return None
+        if rank > ROLE_ORDER.get(owner_role, 0):
+            return {
+                "owner_uid": str(owner),
+                "owner_role": str(owner_role),
+                "requested_role": normalized,
+                "project_id": str(project_id or ""),
+            }
+        return None
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
 # ── 验收独立性（单独一个函数，设计 §5 约束 3 / §8.2）──
 
 def _subject_parts(subject: Any) -> tuple[str, str | None]:
@@ -1175,6 +1257,7 @@ def grant(
     granted_by: str,
     conn: sqlite3.Connection | None = None,
     event_extra: dict[str, Any] | None = None,
+    allow_own_agent: bool = False,
 ) -> None:
     """授予（或改）项目角色。四条硬约束在这里落地。
 
@@ -1187,6 +1270,10 @@ def grant(
     - ``pending_human_approval`` —— ``owner`` 只能走
       :func:`propose_grant` + 人类 :func:`approve_grant`
     - ``authz_unavailable`` —— ``project_members`` 表不存在（写路径不静默）
+
+    ``allow_own_agent=True``（#354）只给「成员给自己拥有的智能体授项目角色」这一条
+    受天花板约束的成员写路径用：调用方已确认目标是调用者拥有的智能体、请求角色不超过
+    调用者角色。默认 ``False`` —— 其余调用点（CLI / 邀请等）逐字不变。
     """
     target_role = _require_params(project_id, subject_uid, role, granted_by)
     if target_role == "owner":
@@ -1213,7 +1300,7 @@ def grant(
                 CODE_FORBIDDEN_ROLE,
                 f"授予角色 {target_role} 高于自己的角色 {granter_role}",
             )
-        if is_sub_agent(actor_canonical, target, conn=conn):
+        if not allow_own_agent and is_sub_agent(actor_canonical, target, conn=conn):
             raise AuthzError(CODE_GRANT_TO_SUB_AGENT, "不可授给自己的子 agent")
 
         old_role, _ = _active_role_resolved(conn, str(project_id), target)
@@ -1244,12 +1331,15 @@ def propose_grant(
     proposed_by: str,
     reason: str = "",
     conn: sqlite3.Connection | None = None,
+    allow_own_agent: bool = False,
 ) -> str:
     """提议授予（``owner`` 的必经路径）。返回 ``pending_grants.id``。
 
     约束与 :func:`grant` 相同（不超过自己 / 不授自己 / 不授子 agent），
     但**不落成员表** —— 只有人类批准后才生效。
     ``pending_grants`` 表不存在 ⇒ ``AuthzError(authz_unavailable)``。
+    ``allow_own_agent=True``（#354）同 :func:`grant`：只给成员给自己拥有的智能体
+    授项目角色的受天花板约束路径用，默认 ``False``（既有行为不变）。
     """
     target_role = _require_params(project_id, subject_uid, role, proposed_by)
     conn, owned = _conn_or_none(conn)
@@ -1276,7 +1366,7 @@ def propose_grant(
                 CODE_FORBIDDEN_ROLE,
                 f"提议角色 {target_role} 高于自己的角色 {proposer_role}",
             )
-        if is_sub_agent(proposer_canonical, target, conn=conn):
+        if not allow_own_agent and is_sub_agent(proposer_canonical, target, conn=conn):
             raise AuthzError(CODE_GRANT_TO_SUB_AGENT, "不可提议授予自己的子 agent")
 
         grant_id = uuid.uuid4().hex
@@ -1597,7 +1687,9 @@ __all__ = [
     "may_own",
     "own_condition",
     "owner_uid_of",
+    "owns_agent",
     "propose_grant",
     "repair_owner",
+    "role_exceeds_owner",
     "role_of",
 ]
