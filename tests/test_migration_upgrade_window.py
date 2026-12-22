@@ -88,6 +88,10 @@ REQUIRED_LATEST_COLUMNS = {
     ("issues", "qa_policy"),
     ("issues", "reviewer_uid"),
     ("issues", "qa_uid"),
+    # 058 · runs 终态结果字段（0.5.0 · #314 / #315，默认 unknown / 空串）
+    ("runs", "outcome"),
+    ("runs", "result_summary"),
+    ("runs", "error_code"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。

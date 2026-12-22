@@ -197,6 +197,30 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 
 旧 fence 的交付一律拒绝，且不允许「事后补交证据」翻案。否则 fence 形同虚设。
 
+### 7.5 Runs 的终态结果字段（0.5.0 · 迁移 058）
+
+`runs` 在状态之外补三个可选终态字段（`outcome` / `result_summary` / `error_code`），
+由 `POST /v1/runs/{runId}/stop-confirm` 一次写入 —— 它是 run 进入终态的**唯一**写入，
+不另设 finish 路由、不新增 `task_runs` 表：
+
+- `outcome`：`unknown` / `succeeded` / `failed` / `cancelled`，默认 `unknown`。记「这次执行
+  自己成不成功」，**不替代** Task 的 `status`；旧行与旧客户端不写 ⇒ `unknown`，读面也不根据
+  Task 状态猜成功或失败。
+- `result_summary`：可选短摘要（≤ 2000 字符），**不进事件 payload**（自由文本不扩散到
+  事件流与订阅），只在 run 读面与 `stop-confirm` 回执里返回。
+- `error_code`：可选稳定错误码（≤ 64 字符）。
+
+口径与边界：
+
+- 只有 `fence` 必填 —— 旧客户端 `{"fence": n}` 照旧工作，三元组取默认值；
+- 新列不带表级 CHECK（ALTER 只补列、不重跑表级约束），合法性由命令层校验：取值枚举、
+  长度上限、命中凭据模式（复用 `agent_run_context.detect_secret_pattern`）一律 400；
+- 结果字段只在这一个终态写入里落库；run 终止后的非重放写仍被拒（不提供终态修订入口）；
+- `run.stop_confirmed` 事件 payload 追加 `outcome` 与 `error_code`（不含 `summary`）；
+- 幂等键的规范化 body 含新字段：同 key 重放同一结果，不同 body 同 key 按既有语义冲突；
+- 只改 `runs`，不碰 `task_claims` / `flow_tasks`（释放仍走 `DELETE /v1/claims/{claimId}`）；
+- 迁移 058 与 `flow/db.py::_RUNTIME_COLUMN_DDL` 逐列一致（`ensure_schema()` 自愈路径同构）。
+
 ---
 
 ## 八、交付与验收
