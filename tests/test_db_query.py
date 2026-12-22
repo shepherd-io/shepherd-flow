@@ -742,3 +742,126 @@ async def test_blocked_sqlite_probe_carries_db_query_hint(tmp_path, monkeypatch)
     assert "SelfGuard 拦截" in out
     assert 'db_query(db="<裸名>"' in out
     assert "不接受路径" in out
+
+
+# ── SQL 错误附带 schema 提示（#308）────────────────────────────────
+
+
+def _seed_secret_db(data_dir):
+    """另一个白名单库（memory）里放一张表 —— 用于证明提示不跨库泄露."""
+    conn = sqlite3.connect(data_dir / "memory.db")
+    conn.executescript("CREATE TABLE secret_markers (token TEXT);")
+    conn.commit()
+    conn.close()
+
+
+def _add_issues_table(data_dir):
+    """模仿生产 flow：issues(id, issue_key) —— 用「列名 guess 错」验证 did-you-mean."""
+    conn = sqlite3.connect(data_dir / "flow.db")
+    conn.executescript(
+        "CREATE TABLE issues (id INTEGER PRIMARY KEY, issue_key TEXT, title TEXT);"
+    )
+    conn.commit()
+    conn.close()
+
+
+async def test_no_such_table_error_carries_table_list(_isolate_data_dir):
+    """no such table ⇒ 原错误保留 + 真实表列表（来自 sqlite_master）."""
+    _seed_secret_db(_isolate_data_dir)
+    result = await db_query(db="flow", sql="SELECT * FROM stories")
+
+    assert "no such table: stories" in result
+    assert "SQL 执行失败 · SQL error:" in result
+    assert "schema 提示 · Schema hint (db=flow)" in result
+    assert "users" in result
+    assert "PRAGMA table_info" in result
+    assert "secret_markers" not in result          # 不泄露其他库的表
+    assert "<table>" in result                      # 提示里给的是占位符，不是路径
+
+
+async def test_no_such_table_suggests_closest_table_with_columns(_isolate_data_dir):
+    """表名接近既存表 ⇒ 「最近似表」+ 它的列."""
+    _add_issues_table(_isolate_data_dir)
+    result = await db_query(db="flow", sql="SELECT * FROM issue")
+
+    assert "no such table: issue" in result
+    assert "最近似表 · Closest table: issues" in result
+    assert "issue_key" in result
+    assert "title" in result
+
+
+async def test_no_such_column_error_carries_columns_of_referenced_table(
+    _isolate_data_dir,
+):
+    """no such column ⇒ 语句引用的表的真实列 + did-you-mean."""
+    _add_issues_table(_isolate_data_dir)
+    result = await db_query(db="flow", sql="SELECT key FROM issues")
+
+    assert "no such column: key" in result
+    assert "schema 提示 · Schema hint (db=flow)" in result
+    assert "表 issues 的列 · columns of issues" in result
+    assert "issue_key" in result
+    assert "title" in result
+    assert "did you mean: issue_key" in result
+
+
+async def test_no_such_column_with_unknown_table_lists_tables(_isolate_data_dir):
+    """列错但表也不存在 ⇒ 退化为表列表（不编造列）."""
+    result = await db_query(db="flow", sql="SELECT nope FROM ghost_table")
+
+    # SQLite 先报 no such table ⇒ 表列表
+    assert "no such table: ghost_table" in result
+    assert "可用表 · Tables" in result
+    assert "users" in result
+
+
+async def test_normal_query_has_no_schema_hint(_isolate_data_dir):
+    """成功路径逐字不变：正常查询不带任何 schema 提示."""
+    result = await db_query(db="flow", sql="SELECT id, name FROM users ORDER BY id")
+
+    assert "alice" in result
+    assert "schema 提示" not in result
+    assert "SQL error" not in result
+
+
+async def test_non_schema_sql_error_stays_unchanged(_isolate_data_dir):
+    """非 no such table/column 的 SQL 错误：只保留原错误（不加 schema 提示）."""
+    result = await db_query(db="flow", sql="SELECT id FROM users WHERE")
+
+    assert result.startswith("❌ SQL 执行失败 · SQL error:")
+    assert "schema 提示" not in result
+
+
+async def test_schema_hint_is_capped(_isolate_data_dir, monkeypatch):
+    """超大 schema ⇒ 表列表与总长度都有上限（提示截断可见）."""
+    import shepherd.tools.db_query as mod
+
+    conn = sqlite3.connect(_isolate_data_dir / "flow.db")
+    conn.executescript(
+        "\n".join(f"CREATE TABLE t{i} (a TEXT, b TEXT, c TEXT);" for i in range(8))
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(mod, "_SCHEMA_HINT_MAX_TABLES", 3)
+    result = await db_query(db="flow", sql="SELECT * FROM missing_tbl")
+    assert "(+6 more)" in result
+
+    monkeypatch.setattr(mod, "_SCHEMA_HINT_MAX_CHARS", 60)
+    result = await db_query(db="flow", sql="SELECT * FROM missing_tbl")
+    assert "提示截断 · hint truncated" in result
+    assert len(result) < 400
+
+
+async def test_schema_hint_reports_column_host_table(_isolate_data_dir):
+    """no such column ⇒ 先给语句引用的表的列；无表引用时指出该列真正存在于哪张表."""
+    _add_issues_table(_isolate_data_dir)
+    result = await db_query(db="flow", sql="SELECT issue_key FROM users")
+
+    assert "no such column: issue_key" in result
+    assert "表 users 的列 · columns of users" in result
+    assert "name" in result and "score" in result
+
+    bare = await db_query(db="flow", sql="SELECT issue_key")
+    assert "no such column: issue_key" in bare
+    assert "column found in: issues" in bare
