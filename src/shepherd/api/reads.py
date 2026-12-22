@@ -853,6 +853,45 @@ def member_events(
     return {"items": items, "next_after": next_after}
 
 
+def project_events(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    after: Any = 0,
+    limit: Any = event_store.LIMIT_DEFAULT,
+    types: Any = None,
+) -> dict[str, Any]:
+    """项目级、跨 Issue 的事件流（0.5.0 · #317 4A）。
+
+    与 :func:`story_events` 同形（``{"items": [...], "next_after": int}``，按
+    ``domain_events.id`` 升序，``id > after``）。范围是项目的**全部** ``project_id``
+    事件（project / member / issue / task / claim / run 等），不再按 ``member.*``
+    收窄。``types`` 是逗号分隔的事件 action 模式（glob：``*`` / ``?`` / 精确值）；
+    去空项后为空 ⇒ 不过滤。过滤在 SQL 里完成（不改 id 游标语义、不会一页取少）。
+    缺 ``domain_events`` 表 ⇒ 空 items、``next_after = after``（降级不 500）。
+    """
+    try:
+        after_id = int(after or 0)
+    except (TypeError, ValueError):
+        raise errors.invalid_argument("after_must_be_integer")
+    if after_id < 0:
+        raise errors.invalid_argument("after_must_be_non_negative")
+    page_size = min(
+        pagination.clamp_limit(limit, default=event_store.LIMIT_DEFAULT), 200
+    )
+    patterns = event_store.parse_action_patterns(types)
+    found = event_store.list_for_project(
+        project_id,
+        after_id=after_id,
+        action_patterns=patterns,
+        limit=page_size,
+        conn=conn,
+    )
+    items = [item.to_dict() for item in found[:page_size]]
+    next_after = int(items[-1]["id"]) if items else after_id
+    return {"items": items, "next_after": next_after}
+
+
 # ── /v1/projects/{id}/versions ───────────────────────────────────────────
 
 def list_versions(
@@ -2547,6 +2586,7 @@ __all__ = [
     "list_issues",
     "operation_result",
     "project_of_story",
+    "project_events",
     "role_in_project",
     "roles_at_least",
     "story_events",

@@ -294,6 +294,93 @@ def list_member_events(
             guard.close_quietly(conn)
 
 
+#: LIKE 转义字符 · Escape character used with ``ESCAPE '\'`` in action filters.
+_LIKE_ESCAPE = "\\"
+
+
+def _action_like(pattern: str) -> str:
+    """把 action glob 模式（``*`` / ``?``）转成 **LIKE 模式**（已转义）。
+
+    ``*`` → ``%``、``?`` → ``_``；模式文本里的 ``%`` / ``_`` / 转义符本身先转义，
+    保证它们只按字面匹配（用户文本永远只是 LIKE 的**参数值**，不拼进 SQL）。
+    """
+    out: list[str] = []
+    for char in str(pattern or ""):
+        if char == "*":
+            out.append("%")
+        elif char == "?":
+            out.append("_")
+        elif char in ("%", "_", _LIKE_ESCAPE):
+            out.append(_LIKE_ESCAPE + char)
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def parse_action_patterns(raw: str | Sequence[str] | None) -> list[str]:
+    """解析 ``types``（逗号分隔的 action 模式）⇒ 去空项后的模式列表。
+
+    接受 HTTP query 原值（字符串）或序列；按逗号切分并 strip，空项丢弃。
+    全空 ⇒ ``[]``（调用方按「不过滤」处理）。模式不做大小写归一。
+    """
+    if raw is None:
+        return []
+    candidates: list[str] = []
+    if isinstance(raw, str):
+        candidates = raw.split(",")
+    else:
+        for item in raw:
+            candidates.extend(str(item or "").split(","))
+    patterns: list[str] = []
+    for candidate in candidates:
+        text = candidate.strip()
+        if text:
+            patterns.append(text)
+    return patterns
+
+
+def list_for_project(
+    project_id: str,
+    *,
+    after_id: int = 0,
+    action_patterns: Sequence[str] | str | None = None,
+    limit: Any = LIMIT_DEFAULT,
+    conn: sqlite3.Connection | None = None,
+) -> list[DomainEvent]:
+    """项目级、跨 Issue 的事件流：``project_id = ? AND id > ?``，按 id 升序。
+
+    复用既有索引 ``idx_de_project(project_id, id)``。``action_patterns`` 给了非空
+    模式时在 **SQL 里**过滤（glob：``*`` 任意串 / ``?`` 单字符 / 精确值；逗号多个
+    模式取并集）—— 过滤条件进入 WHERE 之后 ``LIMIT`` 才生效，所以「过滤 + 分页」
+    不会把一页取少。模式文本一律参数化 + 转义，绝不拼进 SQL。表不存在 ⇒ ``[]``。
+    """
+    patterns = parse_action_patterns(action_patterns)
+    where: list[str] = ["project_id = ?", "id > ?"]
+    params: list[Any] = [str(project_id), int(after_id or 0)]
+    if patterns:
+        likes = [_action_like(pattern) for pattern in patterns]
+        where.append(
+            "(" + " OR ".join("action LIKE ? ESCAPE '\\'" for _ in likes) + ")"
+        )
+        params.extend(likes)
+    params.append(_clamp(limit))
+
+    conn, owned = _conn_or_none(conn)
+    try:
+        if conn is None or not guard.has_table(conn, TABLE):
+            return []
+        rows = conn.execute(
+            f"SELECT * FROM {TABLE} WHERE {' AND '.join(where)} ORDER BY id ASC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+        return [_row_to_event(row) for row in rows]
+    except Exception:
+        return []
+    finally:
+        if owned:
+            guard.close_quietly(conn)
+
+
 def list_for_resources(
     resource_ids: Sequence[str],
     *,
@@ -371,4 +458,13 @@ def latest_id(
             guard.close_quietly(conn)
 
 
-__all__ = ["TABLE", "DomainEvent", "append", "latest_id", "list_after", "list_for_resources"]
+__all__ = [
+    "TABLE",
+    "DomainEvent",
+    "append",
+    "latest_id",
+    "list_after",
+    "list_for_project",
+    "list_for_resources",
+    "parse_action_patterns",
+]
