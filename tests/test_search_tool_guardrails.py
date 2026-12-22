@@ -596,13 +596,68 @@ async def test_file_search_reports_engine(tmp_path: Path) -> None:
 
 
 async def test_bad_paths_are_rejected(tmp_path: Path) -> None:
+    """不存在的路径 ⇒ 报错且提示可执行；文件路径 ⇒ 直接搜该文件（#308 契约变更）。
+
+    契约变更（#308）：旧版对「存在的文件」返回 ``❌ 路径不是目录`` ⇒ 模型只能原地改参数重试
+    （7 天审计里 96 次，占 search_files 全部错误的 24.7% 里最大头）。现在文件路径直接搜该文件；
+    「路径不是目录」只剩非普通文件/目录（设备 / FIFO）这一档 —— 仍带 read_file 提示。
+    """
     missing = await S.search_files(PATTERN, path=str(tmp_path / "nope"))
     assert "目录不存在" in missing
+    assert "read_file" in missing  # 可执行提示，不是光秃秃一句报错
 
     a_file = tmp_path / "a.txt"
     a_file.write_text("x\n", encoding="utf-8")
-    not_dir = await S.search_files(PATTERN, path=str(a_file))
-    assert "路径不是目录" in not_dir
+    searched = await S.search_files(PATTERN, path=str(a_file))
+    assert "路径是文件" in searched
+    assert "文件 · File" in searched
+    assert "路径不是目录" not in searched
+
+
+@requires_content_engine
+async def test_file_path_content_search_only_that_file(tmp_path: Path) -> None:
+    """path 是文件 ⇒ 命中该文件；兄弟文件不混进来（语义清晰）."""
+    target = tmp_path / "a.txt"
+    target.write_text(f"head\n{PATTERN} in a\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text(f"{PATTERN} in b\n", encoding="utf-8")
+
+    out = await S.search_files(PATTERN, path=str(target))
+
+    assert "a.txt:2:" in out, out
+    assert PATTERN in out
+    assert "b.txt" not in out, out
+    assert "路径是文件" in out
+    assert "文件 · File" in out
+
+
+@requires_content_engine
+async def test_file_path_content_search_no_match_still_explains(tmp_path: Path) -> None:
+    """文件路径 + 无匹配：「未找到匹配」+ 仍说明搜的是该文件（不是「搜坏了」）."""
+    target = tmp_path / "a.txt"
+    target.write_text("nothing\n", encoding="utf-8")
+
+    out = await S.search_files("NO_SUCH_TOKEN_zzz", path=str(target))
+
+    assert "未找到匹配" in out
+    assert "路径是文件" in out
+    assert "文件 · File" in out
+
+
+@requires_name_engine
+async def test_file_path_name_search_accepts_and_filters(tmp_path: Path) -> None:
+    """target='files' + 文件路径：按文件名 glob 命中 / 未命中都可解释."""
+    target = tmp_path / "a.py"
+    target.write_text("x\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("x\n", encoding="utf-8")
+
+    hit = await S.search_files("*.py", path=str(target), target="files")
+    assert "a.py" in hit
+    assert "b.py" not in hit
+    assert "路径是文件" in hit
+
+    miss = await S.search_files("*.zzz", path=str(target), target="files")
+    assert "未找到匹配" in miss
+    assert "路径是文件" in miss
 
 
 # ══ 工具契约 · tool schema contract ══════════════════════════

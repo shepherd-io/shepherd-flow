@@ -24,6 +24,7 @@ from __future__ import annotations
 from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
 
 import asyncio
+import difflib
 import os
 import re
 import sqlite3
@@ -58,6 +59,18 @@ _TIMEOUT_SECONDS = 5.0
 #: the total output cap still bounds the response.
 _MAX_COL_WIDTH: Optional[int] = None
 _MAX_OUTPUT_CHARS = 8000
+
+# ── SQL 错误附带 schema 提示（#308）· schema hints appended to SQL errors ──
+#: 提示上限 —— 防超大 schema 把错误 payload 撑爆（仍受 _MAX_OUTPUT_CHARS 语义约束）
+_SCHEMA_HINT_MAX_TABLES = 40
+_SCHEMA_HINT_MAX_COLUMNS = 30
+_SCHEMA_HINT_MAX_CHARS = 1200
+_NO_SUCH_TABLE_RE = re.compile(r"no such table:\s*([^\s'\"]+)", re.IGNORECASE)
+_NO_SUCH_COLUMN_RE = re.compile(r"no such column:\s*([^\s'\"]+)", re.IGNORECASE)
+#: SQL 里引用的表（FROM / JOIN 后的裸名或带引号名）—— 「最近表」候选来源
+_TABLE_REF_RE = re.compile(
+    r"\b(?:FROM|JOIN)\s+[\"`\[]?(?P<name>[A-Za-z_][\w]*)[\"`\]]?", re.IGNORECASE
+)
 
 # 只读 PRAGMA 白名单 · Read-only PRAGMA allowlist（schema discovery）
 _READ_ONLY_PRAGMAS = frozenset({
@@ -312,6 +325,156 @@ async def _run_query(db_file: Path, sql: str) -> tuple[list[str], list[tuple], b
         raise TimeoutError(f"查询超时（>{int(_TIMEOUT_SECONDS)}s）· Query timed out")
 
 
+# ── SQL 错误附带 schema 提示（#308）· schema hints on SQL errors ───────
+
+
+def _quote_ident(name: str) -> str:
+    """把表名按 SQLite 双引号标识符转义 · Quote an identifier for PRAGMA."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _join_capped(items: list[str], cap: int) -> str:
+    """逗号列表 + 超限可见标记 · join items, mark the overflow."""
+    shown = ", ".join(items[:cap])
+    if len(items) > cap:
+        shown += f" …(+{len(items) - cap} more)"
+    return shown
+
+
+def _schema_hint_sync(db: str, db_file: Path, exc_text: str, sql: str) -> str:
+    """从**当前白名单库**读真实 schema，拼出可操作的错误提示（#308）.
+
+    安全边界 · Safety:
+      - 只打开已经过白名单校验的 ``db_file``，连接先设 ``PRAGMA query_only = ON``；
+      - 只读 ``sqlite_master`` 与 ``PRAGMA table_info``（元数据，不碰业务数据行）；
+      - 输出有上限（表 / 列 / 总字符），不泄露其他库的信息。
+
+    返回空串 = 不是 schema 类错误 / 读不到 schema（调用方保持原错误文案逐字不变）。
+    """
+    exc_text = exc_text or ""
+    want_table = ""
+    m = _NO_SUCH_TABLE_RE.search(exc_text)
+    if m:
+        want_table = m.group(1).strip().strip("\"'`[]").split(".")[-1].strip("\"'`[]")
+    raw_column = ""
+    column_qualifier = ""
+    m = _NO_SUCH_COLUMN_RE.search(exc_text)
+    if m:
+        raw_column = m.group(1).strip().strip("\"'`[]")
+        if "." in raw_column:
+            column_qualifier, _, raw_column = raw_column.rpartition(".")
+            column_qualifier = column_qualifier.strip("\"'`[]")
+    want_column = raw_column
+    if not want_table and not want_column:
+        return ""
+
+    conn = sqlite3.connect(str(db_file), timeout=2)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        tables = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+        if not tables:
+            return ""
+        table_set = set(tables)
+
+        def columns_of(name: str) -> list[str]:
+            try:
+                return [
+                    str(r[1])
+                    for r in conn.execute(
+                        f"PRAGMA table_info({_quote_ident(name)})"
+                    ).fetchall()
+                ]
+            except sqlite3.Error:
+                return []
+
+        lines: list[str] = []
+        table_line = (
+            f"   · 可用表 · Tables ({len(tables)}): "
+            f"{_join_capped(tables, _SCHEMA_HINT_MAX_TABLES)}"
+        )
+        if want_table:
+            # cutoff 0.6：过松会把完全不相干的表名（如 stories → issue_triggers）说成「最近似」
+            close = difflib.get_close_matches(want_table, tables, n=1, cutoff=0.6)
+            if close:
+                cols = columns_of(close[0])
+                lines.append(
+                    f"   · 最近似表 · Closest table: {close[0]} —— 列 · columns: "
+                    f"{_join_capped(cols, _SCHEMA_HINT_MAX_COLUMNS)}"
+                )
+            lines.append(table_line)
+        else:
+            # no such column: 「最近表」= SQL 里实际引用且存在的表（或别名限定的表）
+            refs: list[str] = []
+            for ref in _TABLE_REF_RE.finditer(_strip_string_literals(sql or "")):
+                name = ref.group("name")
+                if name in table_set and name not in refs:
+                    refs.append(name)
+            if column_qualifier in table_set and column_qualifier not in refs:
+                refs.append(column_qualifier)
+            if refs:
+                for name in refs[:2]:
+                    cols = columns_of(name)
+                    lines.append(
+                        f"   · 表 {name} 的列 · columns of {name}: "
+                        f"{_join_capped(cols, _SCHEMA_HINT_MAX_COLUMNS)}"
+                    )
+                    close_cols = difflib.get_close_matches(
+                        want_column, cols, n=3, cutoff=0.5
+                    )
+                    if close_cols:
+                        lines.append(
+                            f"   · 列 {want_column} 可能指 · did you mean: "
+                            f"{', '.join(close_cols)}"
+                        )
+            else:
+                hosts: list[str] = []
+                for name in tables[:_SCHEMA_HINT_MAX_TABLES]:
+                    cols = columns_of(name)
+                    if any(want_column.lower() == c.lower() for c in cols):
+                        hosts.append(name)
+                if hosts:
+                    lines.append(
+                        f"   · 列 {want_column} 存在于表 · column found in: "
+                        f"{', '.join(hosts[:5])}"
+                    )
+                lines.append(table_line)
+        if not lines:
+            return ""
+        hint = "\n".join(
+            [
+                f"💡 schema 提示 · Schema hint (db={db}):",
+                *lines,
+                f'   · 查列 · Inspect: db_query(db="{db}", '
+                + 'sql="PRAGMA table_info(<table>)")',
+            ]
+        )
+        if len(hint) > _SCHEMA_HINT_MAX_CHARS:
+            hint = hint[:_SCHEMA_HINT_MAX_CHARS] + "\n   …（提示截断 · hint truncated）"
+        return hint
+    finally:
+        conn.close()
+
+
+async def _schema_hint(db: str, db_file: Path, exc_text: str, sql: str) -> str:
+    """线程池里生成 schema 提示；任何失败都静默返回空串（不遮蔽原错误）."""
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(
+                _EXECUTOR, _schema_hint_sync, db, db_file, exc_text, sql
+            ),
+            timeout=_TIMEOUT_SECONDS,
+        )
+    except Exception:  # noqa: BLE001 - hint 是增强，绝不让它替代原错误
+        return ""
+
+
 # ── 表格输出 · Table formatting (sqlite3 -header -column style) ────
 
 
@@ -430,7 +593,9 @@ async def db_query(
     except TimeoutError as exc:
         return f"❌ {exc}"
     except sqlite3.Error as exc:
-        return f"❌ SQL 执行失败 · SQL error: {exc}"
+        base = f"❌ SQL 执行失败 · SQL error: {exc}"
+        hint = await _schema_hint(db, db_file, str(exc), sql)
+        return f"{base}\n{hint}" if hint else base
     except Exception as exc:
         return f"❌ 查询失败 · Query error: {exc}"
 
@@ -463,6 +628,9 @@ db_query_tool: dict[str, Any] = {
         "integrity_check/quick_check/foreign_key_check); "
         "write SQL and write/dangerous PRAGMAs are rejected. "
         "Returns a table formatted like sqlite3 -header -column. "
+        "On `no such table` / `no such column`, the error is followed by a schema hint "
+        "from THIS db only (table list from sqlite_master, columns from PRAGMA "
+        "table_info, capped) — fix the name in one call instead of guessing. "
         "Results are capped at 100 rows and 8000 chars; cells are NOT clipped "
         "by default (pass max_col_width to bound cell width — clipped cells end "
         "with a visible …(+N chars) marker). "

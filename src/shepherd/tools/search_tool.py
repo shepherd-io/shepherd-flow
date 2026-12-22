@@ -57,6 +57,7 @@ from .tool_policy import CLASS_READ, RISK_READ_ONLY, declare
 
 import io
 import asyncio
+import fnmatch
 import logging
 import re
 import selectors
@@ -688,10 +689,22 @@ def _search_names(
     offset: int,
     timeout_s: int,
     output_mode: str,
+    *,
+    rel_root: Path | None = None,
+    path_note: str = "",
+    path_label: str = "目录 · Directory",
 ) -> str:
+    """按文件名查找 · Find files by name.
+
+    ``search_path`` 可以是目录，**也可以是单个文件**（#308）：引擎（rg --files / find）
+    都接受文件路径 ⇒ 只在该文件上匹配。``rel_root`` 是输出相对化用的根（单文件时 = 其父目录，
+    否则输出会退化成 ``.``）。``path_note`` / ``path_label`` 让「这次搜的是文件」在结果里
+    一目了然（语义清晰，不靠调用方猜）。
+    """
     engine = "rg" if _has_command("rg") else ("find" if _has_command("find") else None)
     if engine is None:
         return _no_engine_message("files")
+    parse_root = rel_root or search_path
 
     fallback_notes: list[str] = []
     if engine == "find":
@@ -708,7 +721,7 @@ def _search_names(
         timeout_s=timeout_s,
     )
     want = min(offset + limit, MAX_RESULTS_TO_FETCH) + 1
-    entries, diagnostics = _parse_file_entries(run.text, search_path, engine, want)
+    entries, diagnostics = _parse_file_entries(run.text, parse_root, engine, want)
 
     if engine == "rg" and not entries and run.exit_code not in (0, 1) and not run.timed_out:
         # rg --sortr 需要 rg >= 13 —— 老版本退回无序输出（Hermes 同款重试）
@@ -717,7 +730,13 @@ def _search_names(
                               head_n=min(offset + limit, MAX_RESULTS_TO_FETCH) + 1),
             timeout_s=timeout_s,
         )
-        entries, diagnostics = _parse_file_entries(run.text, search_path, engine, want)
+        entries, diagnostics = _parse_file_entries(run.text, parse_root, engine, want)
+
+    if rel_root is not None:
+        # 单文件根：rg 对**显式文件参数**不过 -g 过滤（实测 rg --files -g '*.zzz' a.py 仍列出 a.py）
+        # ⇒ 按文件名 glob 再筛一次（fnmatch 只看文件名，不读内容 —— S1 铁律不破）。
+        name_glob = pattern.split("/")[-1] if "/" in pattern else pattern
+        entries = [e for e in entries if fnmatch.fnmatchcase(Path(e).name, name_glob)]
 
     page = entries[offset:offset + limit]
     truncated = len(entries) > offset + limit
@@ -745,22 +764,25 @@ def _search_names(
             header.append(f"   {_skipped_note(access_errors)}")
         header += [
             f"   模式 · Pattern: {pattern}",
-            f"   目录 · Directory: {raw_path}",
-            f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s",
+            f"   {path_label}: {raw_path}",
         ]
+        if path_note:
+            header.append(f"   {path_note}")
+        header.append(f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s")
         return _render_report(header, [])
 
     head = (
         f"🔍 找到 {len(page)}{'+' if truncated else ''} 个文件"
         f" · Found {len(page)}{'+' if truncated else ''} files  (引擎 · Engine: {engine})"
     )
+    note_prefix = [path_note] if path_note else []
     if output_mode == "count":
         return _render_report(
-            [head, *fallback_notes, _exclusion_note(engine, search_path),
+            [head, *fallback_notes, *note_prefix, _exclusion_note(engine, search_path),
              f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s"], []
         )
 
-    notes = [*fallback_notes, _exclusion_note(engine, search_path),
+    notes = [*fallback_notes, *note_prefix, _exclusion_note(engine, search_path),
              f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s"]
     if offset:
         notes.append(f"📄 分页 · offset={offset}, limit={limit}")
@@ -787,11 +809,23 @@ def _search_contents(
     limit: int,
     offset: int,
     timeout_s: int,
+    *,
+    rel_root: Path | None = None,
+    path_note: str = "",
+    path_label: str = "目录 · Directory",
 ) -> str:
+    """按内容搜索 · Search file contents.
+
+    ``search_path`` 可以是目录，**也可以是单个文件**（#308）：rg / grep 都接受文件路径
+    ⇒ 只在该文件里匹配。``rel_root`` 只用于输出相对化（单文件时 = 其父目录，
+    否则匹配行会变成 ``.:3:…``）；``path_note`` / ``path_label`` 把「这次搜的是文件」
+    写进结果（语义清晰）。
+    """
     engine = _content_engine()
     if engine is None:
         # S1：rg 与 grep 都没有 ⇒ **报错**，绝不退回进程内
         return _no_engine_message("content")
+    parse_root = rel_root or search_path
 
     limit, offset, want = _pagination(limit, offset)
 
@@ -838,7 +872,7 @@ def _search_contents(
         )
         has_results = total > 0
     elif output_mode == "files_only":
-        files, diagnostics = _parse_file_list(run.text, search_path, want)
+        files, diagnostics = _parse_file_list(run.text, parse_root, want)
         page = files[offset:offset + limit]
         truncated = len(files) > offset + limit
         head = (
@@ -848,7 +882,7 @@ def _search_contents(
         body = [f"   {name}" for name in page]
         has_results = bool(page)
     else:
-        matches, diagnostics = _parse_content_matches(run.text, search_path, want)
+        matches, diagnostics = _parse_content_matches(run.text, parse_root, want)
         page = matches[offset:offset + limit]
         truncated = len(matches) > offset + limit
         head = (
@@ -900,12 +934,15 @@ def _search_contents(
             header.append(f"   {_skipped_note(access_errors)}")
         header += [
             f"   模式 · Pattern: {pattern}",
-            f"   目录 · Directory: {raw_path}",
-            f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s",
+            f"   {path_label}: {raw_path}",
         ]
+        if path_note:
+            header.append(f"   {path_note}")
+        header.append(f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s")
         return _render_report(header, [])
 
-    notes = [*fallback_notes, _exclusion_note(engine, search_path),
+    note_prefix = [path_note] if path_note else []
+    notes = [*fallback_notes, *note_prefix, _exclusion_note(engine, search_path),
              f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s"]
     if offset:
         notes.append(f"📄 分页 · offset={offset}, limit={limit}")
@@ -1135,12 +1172,46 @@ def _search_files_sync(
 
     if not search_path.exists():
         return _finalize(
-            f"❌ 目录不存在 · Directory not found: {display}", res
+            f"❌ 目录不存在 · Directory not found: {display}\n"
+            "   💡 检查路径拼写：搜索请传一个目录（或用 path=\"<目录>\" + file_glob 过滤）；"
+            "读单个文件用 read_file(path=\"<文件>\") · check the path: pass a directory to "
+            "search_files (or path=\"<dir>\" + file_glob), and read_file(path=\"<file>\") "
+            "for a single file",
+            res,
+        )
+
+    if search_path.is_file():
+        # #308：path 是**存在的文件** ⇒ 直接搜该文件（旧版报「路径不是目录」⇒ 模型原地重试）
+        # rg / grep / find 都接受文件路径作为搜索根；输出相对化到其父目录（否则是 "."）。
+        parent = search_path.parent
+        file_note = (
+            f"📄 文件 · File: {display} —— 路径是文件 ⇒ 仅搜索该文件 · "
+            "path is a file — searched only this file"
+        )
+        if target == "files":
+            return _finalize(
+                _search_names(
+                    pattern, search_path, display, norm_limit, norm_offset, timeout_s,
+                    output_mode, rel_root=parent, path_note=file_note,
+                    path_label="文件 · File",
+                ),
+                res,
+            )
+        return _finalize(
+            _search_contents(
+                pattern, search_path, display, file_glob, output_mode,
+                norm_limit, norm_offset, timeout_s, rel_root=parent,
+                path_note=file_note, path_label="文件 · File",
+            ),
+            res,
         )
 
     if not search_path.is_dir():
         return _finalize(
-            f"❌ 路径不是目录 · Path is not a directory: {display}", res
+            f"❌ 不是普通文件或目录 · Not a regular file or directory: {display}\n"
+            "   💡 这是设备 / FIFO / 套接字等特殊路径；单个普通文件用 read_file(path=\"<文件>\") · "
+            "special path (device/FIFO/socket) — use read_file(path=\"<file>\") for a regular file",
+            res,
         )
 
     if target == "files":
@@ -1183,7 +1254,9 @@ async def search_files(
     Args:
         pattern: 搜索模式（内容搜索用正则，文件搜索用 glob）
                  Search pattern (regex for content, glob for files).
-        path: 搜索目录 · Search directory（省略 ⇒ 项目全部路径；无 Project ⇒ 进程 cwd）.
+        path: 搜索目录或单个文件 · Search directory (or a single file).
+              省略 ⇒ 项目全部路径（无 Project ⇒ 进程 cwd）;
+              给文件 ⇒ 直接搜索该**文件**（仅该文件，结果里注明）.
         target: 'content'（搜索文件内容）| 'files'（搜索文件名）.
         file_glob: 内容搜索时的文件名过滤 · Filter by filename glob.
         output_mode: 'content'（全文+行号）| 'files_only'（仅路径）| 'count'（计数）.
@@ -1221,6 +1294,9 @@ search_files_tool: dict[str, Any] = {
     "description": (
         "Use this instead of grep/rg/find in terminal. "
         "搜索文件内容或文件名 · Search file contents or find files by name. "
+        "`path` may be a directory OR a single file: passing a file searches that file "
+        "only (the result says so); a missing path returns an actionable hint "
+        "(use read_file for a single file). "
         "Runs OUT-OF-PROCESS: content search uses ripgrep (rg), falling back to grep; "
         "file-name search uses rg --files, falling back to find. "
         "Heavy dirs (.git/node_modules/venv/site-packages/caches …) are pruned and "
@@ -1246,7 +1322,8 @@ search_files_tool: dict[str, Any] = {
             "path": {
                 "type": "string",
                 "description": (
-                    "搜索目录 · Directory to search. "
+                    "搜索目录或单个文件 · Directory (or a single file) to search. "
+                    "传文件 ⇒ 仅搜索该文件（结果里注明）· a file searches that file only. "
                     "省略 ⇒ 当前 Story 绑定的**项目全部路径**（多路径合并搜索）；"
                     "无 Project ⇒ 进程 cwd。支持别名 @<name>/路径。"
                 ),
