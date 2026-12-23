@@ -137,6 +137,23 @@ DEFAULT_SELF_GRANTS = (
     "file:read",
     "file:write",
 )
+#: 默认授权开关（#395）· Standing owner delegation switch.
+#:
+#: 它是一个**开关型**作用域（不属于任何单个 action）：存在这一行 ⇒ 智能体在
+#: ``acting_as=owner`` 时视为已持有 ``ACTION_OWNER_GRANT_SCOPE`` 里全部非 ``None``
+#: 的作用域（含退回 self 作用域的几项），不再逐项要求 ``:owner`` 授权。
+#:
+#: 三条边界（设计 ``design-0.5.3-default-owner-delegation``）：
+#:
+#: - 属于 ``owner`` 维度（``self`` 维度永远用不到它，也永远不因它放行）；
+#: - 不覆盖永不授予（``ACTION_*_GRANT_SCOPE`` 里显式 ``None`` 的动作照拒）；
+#: - 不进 ``DEFAULT_SELF_GRANTS``、也不自动授予 —— 只有 owner 显式打开才有。
+OWNER_DELEGATE_SCOPE = "owner:delegate"
+
+#: 全部**可授予**作用域：self 11 项 + owner 变体 6 项 + 开关型 1 项。
+#: 唯一推导源（``SCOPE_MIN_ROLE`` 与两张映射表的自洽检查都读它，见
+#: ``flow/grant_policy.py``）。
+GRANTABLE_SCOPES = SELF_SCOPES + OWNER_SCOPES + (OWNER_DELEGATE_SCOPE,)
 #: 永不授予智能体的作用域（管理员也不能通过本模块给出去）。
 NEVER_GRANTABLE_SCOPES = (
     "ownership:manage",
@@ -192,6 +209,8 @@ CODE_INVALID_UID = "invalid_uid"
 CODE_INVALID_TARGET_OWNER = "invalid_target_owner"
 CODE_INVALID_TTL = "invalid_ttl"
 CODE_INVALID_IDEMPOTENCY_KEY = "invalid_idempotency_key"
+#: 默认授权开关（#395）的 ``enabled`` 不是布尔值。接口层已经先判一道 400，这里是第二道。
+CODE_INVALID_ENABLED = "invalid_enabled"
 
 
 class OwnershipError(IdentityStoreError):
@@ -658,13 +677,28 @@ def _uid(value: Any, field: str) -> str:
 
 
 def scope_acting_as(scope: str) -> str:
-    """作用域的**标准**身份维度（``self`` / ``owner``），未知作用域 ⇒ ``""``。"""
+    """作用域的**标准**身份维度（``self`` / ``owner``），未知作用域 ⇒ ``""``。
+
+    ``owner:delegate``（#395）属于 ``owner`` 维度：它只描述「代表 owner 行动」时的
+    默认授权，标成 ``self`` 会被 ``normalize_grants`` 按维度不符拒掉。
+    """
     value = str(scope or "").strip()
-    if value in OWNER_SCOPES:
+    if value == OWNER_DELEGATE_SCOPE or value in OWNER_SCOPES:
         return "owner"
     if value in SELF_SCOPES:
         return "self"
     return ""
+
+
+def default_authorization_enabled(grants: Iterable[Grant]) -> bool:
+    """这组授权里有没有默认代理开关 · Whether the standing delegation is on.
+
+    只看 **``(owner:delegate, owner)`` 这一行**：它存在 = 开关打开；其余授权不参与判断。
+    """
+    return any(
+        str(grant.scope) == OWNER_DELEGATE_SCOPE and str(grant.acting_as) == "owner"
+        for grant in grants
+    )
 
 
 def normalize_grants(
@@ -1541,38 +1575,158 @@ class OwnershipStore:
                     len(normalized),
                 )
                 return current
-            now = _now()
-            revision = int(current.revision) + 1
-            # 🔴 顺序：**先** CAS 命中原行，**再**换授权行。反过来就会在「命中 0 行」
-            # 时留下半笔写入（授权被换了、绑定没加版本），而 ROLLBACK 只救得了
-            # 抛错之前没提交的东西 —— 早失败才是干净失败。
-            cursor = conn.execute(
-                "UPDATE agent_ownership SET revision = ?, updated_at = ?"
-                " WHERE agent_uid = ? AND status = 'active' AND revision = ?",
-                (revision, now, agent, current.revision),
-            )
-            _require_single_row(
-                cursor, agent_uid=agent, revision=current.revision, action="修改授权"
-            )
-            _replace_grants(conn, agent, normalized, granted_by=actor, now=now)
-            event_reason = _scope_summary(normalized)
-            if note:
-                event_reason = f"{event_reason} | {note}"
-            _event(
+            updated = self._commit_grant_change(
                 conn,
-                agent_uid=agent,
-                owner_uid=current.owner_uid,
-                action="grant",
-                actor_uid=actor,
-                actor_kind=kind,
-                revision=revision,
-                reason=event_reason,
+                current,
+                agent=agent,
+                actor=actor,
+                kind=kind,
+                normalized=normalized,
+                note=note,
             )
-            updated = _ownership_row(conn, agent)
         logger.info(
-            "[ownership] 授权已替换 agent=%s revision=%d grants=%d", agent, revision, len(normalized)
+            "[ownership] 授权已替换 agent=%s revision=%d grants=%d",
+            agent,
+            updated.revision,
+            len(normalized),
         )
+        return updated
+
+    def _commit_grant_change(
+        self,
+        conn: sqlite3.Connection,
+        current: Ownership,
+        *,
+        agent: str,
+        actor: str,
+        kind: str,
+        normalized: Sequence[tuple[str, str]],
+        note: str,
+    ) -> Ownership:
+        """授权集合**真的变了**：抬 revision（CAS）→ 换授权行 → 写一条 ``grant`` 事件。
+
+        ``set_grants`` 与 ``set_default_authorization`` 的**唯一**共同尾部 —— 版本线、
+        条件更新、事件形状必须逐字同源（两条入口各写一份，迟早会在其中一条上漂）。
+        调用方持有事务，并负责权限、``expected_revision`` 与幂等判定。
+        """
+        revision = int(current.revision) + 1
+        now = _now()
+        # 🔴 顺序：**先** CAS 命中原行，**再**换授权行。反过来就会在「命中 0 行」
+        # 时留下半笔写入（授权被换了、绑定没加版本），而 ROLLBACK 只救得了
+        # 抛错之前没提交的东西 —— 早失败才是干净失败。
+        cursor = conn.execute(
+            "UPDATE agent_ownership SET revision = ?, updated_at = ?"
+            " WHERE agent_uid = ? AND status = 'active' AND revision = ?",
+            (revision, now, agent, current.revision),
+        )
+        _require_single_row(
+            cursor, agent_uid=agent, revision=current.revision, action="修改授权"
+        )
+        _replace_grants(conn, agent, normalized, granted_by=actor, now=now)
+        event_reason = _scope_summary(normalized)
+        if note:
+            event_reason = f"{event_reason} | {note}"
+        _event(
+            conn,
+            agent_uid=agent,
+            owner_uid=current.owner_uid,
+            action="grant",
+            actor_uid=actor,
+            actor_kind=kind,
+            revision=revision,
+            reason=event_reason,
+        )
+        updated = _ownership_row(conn, agent)
         assert updated is not None
+        return updated
+
+    def set_default_authorization(
+        self,
+        agent_uid: str,
+        actor_uid: str,
+        *,
+        enabled: bool,
+        actor_kind: str = "human",
+        expected_revision: int | None = None,
+        reason: str = "",
+    ) -> Ownership:
+        """默认授权开关（#395）· Toggle the standing owner delegation for one agent.
+
+        ``enabled=True`` = 给该 agent 加 ``(owner:delegate, owner)`` 这一行；
+        ``enabled=False`` = **只**删这一行。其余授权（含 self 七项与已有的 `:owner`
+        变体）原样保留 —— 开关不复制、也不清理逐项授权。
+
+        **幂等**：开关状态已经是目标值 ⇒ 原样返回现状，不抬 ``revision``、不写事件
+        （与 :meth:`set_grants` 同一条 PUT 语义：重复提交不该让在跑的凭据全部
+        ``authz_stale``）。
+
+        状态真变了 ⇒ 按**现有 grant 变更规则**走：``revision += 1`` + 一条 ``grant``
+        事件（``actor_uid`` 是切换的人、``actor_kind`` 记 ``human``，``reason`` 里
+        带授权摘要与 ``default_authorization=enabled|disabled`` 说明）。
+
+        Args:
+            enabled: 目标开关状态（布尔值；别的类型 ⇒ ``invalid_enabled``）。
+            expected_revision: 调用方读到的版本号（``None`` = 不做版本比对）。
+            reason: 可选说明（拼在事件 ``reason`` 摘要之后）。
+
+        Raises:
+            OwnershipError: ``agent_not_bound``（没有 active 绑定）/ ``not_owner`` /
+                ``invalid_actor_kind`` / ``invalid_enabled`` /
+                ``revision_conflict``（``expected_revision`` 与现状不符，或读到的那一版
+                在写之前被别的事务改掉了；整笔回滚）。
+        """
+        agent = _uid(agent_uid, "agent_uid")
+        actor = _uid(actor_uid, "actor_uid")
+        kind = str(actor_kind or "").strip().lower()
+        if kind not in ACTOR_KINDS:
+            raise OwnershipError(
+                CODE_INVALID_ACTOR_KIND, f"actor_kind 必须是 {'/'.join(ACTOR_KINDS)}"
+            )
+        if not isinstance(enabled, bool):
+            raise OwnershipError(CODE_INVALID_ENABLED, "enabled 必须是布尔值 true / false")
+        expected = _expected_revision(expected_revision)
+        note = _reason(f"default_authorization={'enabled' if enabled else 'disabled'}")
+        if reason:
+            note = f"{note} | {_reason(reason)}"
+        delegate = (OWNER_DELEGATE_SCOPE, "owner")
+
+        with self.store.transaction() as conn:
+            current = _ownership_row(conn, agent)
+            if current is None or current.status != "active":
+                raise OwnershipError(CODE_AGENT_NOT_BOUND, f"智能体 {agent} 没有 active 归属绑定")
+            self._require_owner_or_admin(current, actor, kind, action="修改授权")
+            if expected is not None and expected != int(current.revision):
+                raise OwnershipError(
+                    CODE_REVISION_CONFLICT,
+                    f"expected_revision={expected} 与当前 revision={current.revision} 不一致"
+                    f"（agent={agent}）：本次未写任何事件、未改 revision",
+                )
+            existing = set(_grant_pairs(conn, agent))
+            desired = (existing | {delegate}) if enabled else (existing - {delegate})
+            normalized = sorted(desired)
+            if normalized == sorted(existing):
+                logger.info(
+                    "[ownership] 默认授权未变（幂等）agent=%s revision=%s enabled=%s",
+                    agent,
+                    current.revision,
+                    enabled,
+                )
+                return current
+            updated = self._commit_grant_change(
+                conn,
+                current,
+                agent=agent,
+                actor=actor,
+                kind=kind,
+                normalized=normalized,
+                note=note,
+            )
+        logger.info(
+            "[ownership] 默认授权%s agent=%s revision=%d",
+            "已开启" if enabled else "已关闭",
+            agent,
+            updated.revision,
+        )
         return updated
 
     def list_grants(self, agent_uid: str) -> list[Grant]:
@@ -1743,6 +1897,7 @@ __all__ = [
     "CODE_AUTHZ_STALE",
     "CODE_BINDING_REVOKED",
     "CODE_INVALID_ACTOR_KIND",
+    "CODE_INVALID_ENABLED",
     "CODE_INVALID_IDEMPOTENCY_KEY",
     "CODE_INVALID_TARGET_OWNER",
     "CODE_INVALID_TTL",
@@ -1760,8 +1915,10 @@ __all__ = [
     "DEFAULT_SELF_GRANTS",
     "DEFAULT_TTL_SECONDS",
     "EVENT_ACTIONS",
+    "GRANTABLE_SCOPES",
     "NEVER_GRANTABLE_SCOPES",
     "OWNERSHIP_STATUSES",
+    "OWNER_DELEGATE_SCOPE",
     "OWNER_SCOPES",
     "REQUEST_STATUSES",
     "REQUEST_STATUS_FILTERS",
@@ -1776,6 +1933,7 @@ __all__ = [
     "OwnershipStore",
     "agents_of",
     "binding_of",
+    "default_authorization_enabled",
     "display_name_of",
     "display_names_of",
     "grant_rows_of",

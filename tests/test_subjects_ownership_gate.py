@@ -609,3 +609,103 @@ def test_grant_codes_have_a_single_source_of_truth():
         assert flow_commands.http_status_for(code) == 400
         assert api_errors.from_subject_code(code, level="grant").http_status == 400
     assert (subjects.GRANT_CODES | subjects.ACTING_AS_CODES) <= api_errors.ENVELOPE_CODES
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  #395 · 默认授权开关（``owner:delegate``）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 开关只回答「以 owner 身份行动时授权够不够」：身份声明 ``acting_as=owner`` 照样要带，
+# 永不授予照样拒，项目角色 / owner 天花板照旧逐条判，``self`` 维度一个字节不变。
+
+DELEGATE = ownership.OWNER_DELEGATE_SCOPE
+
+
+def test_delegate_covers_every_owner_action_without_per_scope_grants(env):
+    """开着开关 + 带 ``acting_as=owner`` ⇒ owner 可代做的动作逐条放行（无需 ``:owner`` 授权）。"""
+    fx.bind_agent(AGENT, OWNER, grants=(DELEGATE,))
+    for action in ("issue:read", "issue:comment", "task:claim", "delivery:submit", "task:dispatch"):
+        subject = _check(_cred(acting_as="owner"), env, project_id=PRJ, action=action)
+        assert subject.verified is True, (action, subject.code, subject.failed_level)
+        assert subject.acting_as == "owner"
+        assert subjects.LEVEL_GRANT in subject.evaluated_levels
+
+
+def test_delegate_without_the_acting_as_header_does_not_help_self(env):
+    """不带 ``X-Shepherd-Acting-As: owner`` ⇒ 开关不参与：``self`` 维度只看 self 授权。"""
+    fx.bind_agent(AGENT, OWNER, grants=(DELEGATE,))
+
+    subject = _check(_cred(), env, project_id=PRJ, action="task:claim")
+
+    assert subject.verified is False
+    assert subject.failed_level == subjects.LEVEL_GRANT
+    assert subject.code == subjects.CODE_GRANT_MISSING
+    assert subject.acting_as == "self"
+
+
+def test_delegate_never_unlocks_the_never_grantable_actions(env):
+    """永不授予（人类裁定类）动作：开关开得再大也照拒，且失败理由仍是「永不授予」。"""
+    fx.bind_agent(AGENT, OWNER, grants=(DELEGATE,))
+
+    subject = _check(_cred(acting_as="owner"), env, project_id=PRJ, action="issue:delete")
+
+    assert subject.verified is False
+    assert subject.failed_level == subjects.LEVEL_GRANT
+    assert subject.code == subjects.CODE_GRANT_MISSING
+    assert "永不授予" in (subject.failed.detail if subject.failed else "")
+
+
+def test_delegate_does_not_bypass_the_owner_role_ceiling(env):
+    """开关不越过项目档位：``acting_as=owner`` 时角色按 **owner** 算，owner 只是 reporter
+    ⇒ ``task:dispatch``（要 maintainer）仍被项目级拒（``forbidden_role``，不是开关放行）。"""
+    fx.bind_agent(AGENT, OWNER, grants=(DELEGATE,))
+    env.execute(
+        "UPDATE project_members SET role = 'reporter' WHERE uid = ? AND project_id = ?",
+        (OWNER, PRJ),
+    )
+    env.commit()
+
+    subject = _check(_cred(acting_as="owner"), env, project_id=PRJ, action="task:dispatch")
+
+    assert subject.verified is False
+    assert subject.failed_level == subjects.LEVEL_PROJECT_AUTHORIZED
+    assert subject.code == subjects.CODE_FORBIDDEN_ROLE
+
+
+def test_delegate_is_reported_in_the_grant_check_detail(env):
+    """放行理由说得清是哪来的（诊断不撒谎：不是「有 :owner 授权」，而是默认覆盖）。"""
+    fx.bind_agent(AGENT, OWNER, grants=(DELEGATE,))
+
+    subject = _check(_cred(acting_as="owner"), env, project_id=PRJ, action="issue:read")
+
+    grant_check = next(c for c in subject.checks if c.level == subjects.LEVEL_GRANT)
+    assert grant_check.ok is True
+    assert "owner:delegate" in grant_check.detail
+
+
+def test_delegate_turned_off_returns_to_grant_missing(env):
+    """关掉开关后立刻回到 ``grant_missing``（可撤销）：一关就失效，无需重启 / 清缓存。"""
+    fx.bind_agent(AGENT, OWNER, grants=(DELEGATE,))
+    assert _check(_cred(acting_as="owner"), env, project_id=PRJ, action="issue:read").verified
+
+    fx.bind_agent(AGENT, OWNER, grants=())
+    subject = _check(_cred(acting_as="owner"), env, project_id=PRJ, action="issue:read")
+
+    assert subject.verified is False
+    assert subject.failed_level == subjects.LEVEL_GRANT
+    assert subject.code == subjects.CODE_GRANT_MISSING
+
+
+def test_delegate_does_not_change_self_behaviour_at_all(env):
+    """开着开关但用 ``self``：默认七项照旧、非默认照旧拒（``self`` 维度零变化）。"""
+    fx.bind_agent(
+        AGENT, OWNER, grants=tuple(ownership.DEFAULT_SELF_GRANTS) + (DELEGATE,)
+    )
+
+    ok = _check(_cred(), env, project_id=PRJ, action="issue:create")
+    assert ok.verified is True
+    assert ok.acting_as == "self"
+
+    denied = _check(_cred(), env, project_id=PRJ, action="task:dispatch")
+    assert denied.failed_level == subjects.LEVEL_GRANT
+    assert denied.code == subjects.CODE_GRANT_MISSING

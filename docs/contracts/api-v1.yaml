@@ -3388,6 +3388,73 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  # #395 · 默认授权开关（owner 一次性打开「智能体长期以 owner 身份操作」）。
+  # 打开 = 给该 agent 加一行 (owner:delegate, owner)；关闭 = 只删这一行，其余授权保留。
+  /v1/agents/{agentUid}/ownership/default-authorization:
+    put:
+      tags: [ownership]
+      summary: 打开 / 关闭智能体的默认授权（当前 owner 本人）
+      description: |
+        **默认授权 = 长期 standing delegation，不是自动冒充**：开关只回答「以 owner 身份
+        行动时授权够不够」，身份仍然要每次请求显式声明 `X-Shepherd-Acting-As: owner`
+        （不自动给 owner 身份，也不改 `claim_identity` 的任务责任语义）。
+
+        - 只新增 / 删除**一项**授权行 `(owner:delegate, owner)`：`enabled=true` 加、`false`
+          只删这一行；其余授权（默认 self 七项、已有的 `:owner` 变体）**原样保留**。
+          `DEFAULT_SELF_GRANTS` 不受影响，`owner:delegate` 也永远不会被自动授予。
+        - 运行期效果：`acting_as=owner` 且持有 `owner:delegate` ⇒ 视为已覆盖
+          `ACTION_OWNER_GRANT_SCOPE` 里的全部非 `null` 作用域（含退回 self 作用域的
+          几项）；**永不授予**的动作照旧拒绝；项目角色与 owner 天花板照旧逐条判；
+          `acting_as=self` 的行为一个字节都不变。
+        - 只有**当前 owner 本人**（人类凭据）可调：`kind != human` ⇒ 403 `forbidden`
+          / `details.reason=kind_not_human`；第三方 human ⇒ 403 `not_owner`。
+        - 请求体是严格白名单：只认必填布尔 `enabled`；缺失 ⇒ 400 `invalid_argument`
+          / `details.reason=enabled_required`；不是布尔（含 `0` / `1`）⇒ 400
+          `details.reason=enabled_not_bool`；出现别的字段 ⇒ 400 `unknown_body_field`。
+        - **幂等**：开关已是 `enabled` 描述的状态 ⇒ 200、`revision` 不变、不写事件。
+          状态真变了 ⇒ `revision += 1` + 一条 `grant` 事件（`actor` = 本次 owner，
+          `reason` 带 `default_authorization=enabled|disabled`）。
+        - 与 `PUT .../ownership/grants` 同一条 owner 天花板（设置期粗筛）：没有共享项目时
+          403 `grant_exceeds_owner`（`details.scope = "owner:delegate"`）。
+        - 路径 agent 没有 active 绑定 ⇒ 404 `agent_not_bound`（资源不存在）。
+        - 成功 200 + `OwnershipBinding`：`default_authorization_enabled` 即开关的当前状态
+          （与 `GET /v1/agents/{agentUid}/ownership` 同一份投影，不另造返回形状）。
+      parameters:
+        - $ref: "#/components/parameters/AgentUid"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled]
+              properties:
+                enabled:
+                  type: boolean
+                  description: true = 打开默认授权；false = 关闭（只删 owner:delegate 这一行）
+      responses:
+        "200":
+          description: 开关后的绑定 + 授权集合（状态未变时 revision 不递增）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnershipBinding"}
+        "400":
+          description: 缺 enabled / enabled 不是布尔 / 请求体形状不对（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 非人类凭据（forbidden）/ 不是当前 owner（not_owner）/ 超出 owner 自己的项目角色（grant_exceeds_owner）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 没有 active 归属绑定（agent_not_bound）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/agent-ownership/requests/{requestId}:
     get:
       tags: [ownership]
@@ -8137,7 +8204,8 @@ components:
         `authz_stale`。时间字段与身份账本同源（本地时间文本，非 epoch 毫秒）——
         它们是账本事实的原样投影，不做第二套换算。
       required:
-        [agent_uid, owner_uid, status, revision, created_at, confirmed_at, grants]
+        [agent_uid, owner_uid, status, revision, created_at, confirmed_at, grants,
+         default_authorization_enabled]
       properties:
         agent_uid: {type: string}
         owner_uid: {type: string}
@@ -8148,6 +8216,13 @@ components:
         grants:
           type: array
           items: {$ref: "#/components/schemas/OwnershipGrant"}
+        default_authorization_enabled:
+          type: boolean
+          description: |
+            #395 · 默认授权开关的当前状态 = `grants` 里有没有 `(owner:delegate, owner)`
+            这一行（同一份事实的两个视角，不另存一列）。为 true 时 `acting_as=owner`
+            的请求视为已覆盖 `ACTION_OWNER_GRANT_SCOPE` 的全部非 null 作用域；
+            身份声明 `X-Shepherd-Acting-As: owner` 仍然必需，永不授予的动作仍然拒绝。
 
     OwnershipRequest:
       type: object

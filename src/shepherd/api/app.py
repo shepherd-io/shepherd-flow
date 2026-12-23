@@ -465,6 +465,15 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "set_ownership_grants",
         body_required=True,
     ),
+    # #395 · 默认授权开关（agent 长期以 owner 身份操作的 standing delegation）。
+    # 打开 = 给该 agent 加一行 ``(owner:delegate, owner)``；关闭 = 只删这一行。
+    # 同样只有当前 owner 本人（human）能调，同样过 owner 天花板、抬 revision、落 grant 事件。
+    RouteSpec(
+        "PUT",
+        "/v1/agents/{agentUid}/ownership/default-authorization",
+        "set_default_authorization",
+        body_required=True,
+    ),
     # #128 项目成员管理（owner 直通；maintainer+ 非 owner 走 202 审批）
     RouteSpec(
         "PUT",
@@ -4135,6 +4144,71 @@ class ApiApp:
             rows = store.list_grants(agent_uid)
         return _json(200, _binding_payload(binding, rows))
 
+    def _set_default_authorization(
+        self, request: WriteRequest, who: auth.Authenticated
+    ) -> Response:
+        """``PUT /v1/agents/{agentUid}/ownership/default-authorization`` —— 默认授权开关（#395）。
+
+        人类 owner 一次性打开「默认授权」：打开 = 给该 agent 加一行 ``(owner:delegate,
+        owner)``，关闭 = **只**删这一行（其余授权、默认 self 七项原样保留）。之后智能体
+        在 ``acting_as=owner`` 的请求上不必再逐项持有 ``:owner`` 授权 —— 但**仍然**要带
+        ``X-Shepherd-Acting-As: owner``：header 是身份声明，这个开关只决定「授权够不够」。
+
+        判据顺序（与 ``PUT grants`` 同一套，每一步都独立报错）：
+
+        1. ``kind != human`` ⇒ 403 ``kind_not_human``（人类凭据专属：凭据种类里没有 admin）；
+        2. 请求体形状：白名单只认 ``enabled``（必填、必须是布尔；缺 / 错类型 ⇒ 400
+           ``invalid_argument``，``details.reason`` 分别是 ``enabled_required`` /
+           ``enabled_not_bool``）；
+        3. 路径 agent 没有 active 绑定 ⇒ 404 ``agent_not_bound``；
+        4. 绑定在、但不是本人在开关 ⇒ 403 ``not_owner``（必须先于领域层：开关是幂等的，
+           先调它等于让任意第三方从 200 里读出别人的开关状态与授权集合）；
+        5. owner 天花板：``owner:delegate`` 也要过 ``_require_grant_ceiling``（没有共享
+           项目时与其余非基线作用域同档 —— 403 ``grant_exceeds_owner`` + ``details.scope``）；
+        6. 领域层 ``set_default_authorization``：状态真的变了才 ``revision += 1`` + 一条
+           ``grant`` 事件（actor = 本次 owner，``reason`` 带 ``default_authorization=…``）。
+
+        幂等：开关已经是 ``enabled`` 描述的状态 ⇒ 200、``revision`` 不变、不写事件。
+        成功 200 + ``OwnershipBinding``（投影里 ``default_authorization_enabled`` 即开关的
+        当前状态 —— 与 ``GET /v1/agents/{agentUid}/ownership`` 同一份投影，不另造形状）。
+        """
+        if who.kind != "human":
+            raise _forbidden("kind_not_human")
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _DEFAULT_AUTH_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        if "enabled" not in body:
+            raise errors.invalid_argument("enabled_required", field="enabled")
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            # bool 是 int 的子类，但反过来不成立：``1`` / ``0`` 一律拒（形状只认 JSON 布尔）。
+            raise errors.invalid_argument("enabled_not_bool", field="enabled")
+        agent_uid = request.path_params.get("agentUid", "")
+        with ownership.OwnershipStore() as store:
+            current = _ownership_call(store.get_binding, agent_uid)
+            if current is None or current.status != "active":
+                raise _agent_not_bound()
+            if current.owner_uid != who.uid:
+                raise errors.ApiError(
+                    code=errors.CODE_NOT_OWNER,
+                    http_status=403,
+                    details={"reason": "not_owner"},
+                )
+            # 开关只改一行 grant，但它就是一条 grant 变更 ⇒ 与 ``PUT grants`` 同一条天花板。
+            self._require_grant_ceiling(
+                current.owner_uid, agent_uid, [ownership.OWNER_DELEGATE_SCOPE]
+            )
+            binding = _ownership_call(
+                store.set_default_authorization,
+                agent_uid,
+                who.uid,
+                enabled=enabled,
+                actor_kind="human",
+            )
+            rows = store.list_grants(agent_uid)
+        return _json(200, _binding_payload(binding, rows))
+
     def _require_grant_ceiling(
         self, owner_uid: str, agent_uid: str, scopes: list[str]
     ) -> None:
@@ -6466,6 +6540,12 @@ _GRANTS_BODY_FIELDS: frozenset[str] = frozenset(
     {"grants", "expected_revision", "reason"}
 )
 
+# ── #395 · 默认授权开关（``PUT /v1/agents/{agentUid}/ownership/default-authorization``）──
+
+#: 默认授权开关端点的请求体白名单：**只有** ``enabled``（必填布尔）。「谁在开关」
+#: 只由凭据决定（``actor_uid`` / ``owner_uid`` / ``admin`` 出现即 400）。
+_DEFAULT_AUTH_BODY_FIELDS: frozenset[str] = frozenset({"enabled"})
+
 
 def _forbidden(reason: str) -> errors.ApiError:
     """已认证但身份资格不对 ⇒ 403 ``forbidden``（``details.reason`` 说明是哪一种）。"""
@@ -6515,7 +6595,12 @@ def _grant_payload(grants: list[Any]) -> list[dict[str, str]]:
 
 
 def _binding_payload(binding: Any, grants: list[Any]) -> dict[str, Any]:
-    """绑定投影 —— 字段**逐字**照契约 ``OwnershipBinding``（多一个就是自造形状）。"""
+    """绑定投影 —— 字段**逐字**照契约 ``OwnershipBinding``（多一个就是自造形状）。
+
+    ``default_authorization_enabled``（#395）不另存一列：它就是授权表里
+    ``(owner:delegate, owner)`` 这一行在不在（:func:`identity_ownership.default_authorization_enabled`
+    是唯一判据）—— 开关与授权集合永远是同一份事实的两个视角。
+    """
     return {
         "agent_uid": str(binding.agent_uid),
         "owner_uid": str(binding.owner_uid),
@@ -6524,6 +6609,7 @@ def _binding_payload(binding: Any, grants: list[Any]) -> dict[str, Any]:
         "created_at": str(binding.created_at),
         "confirmed_at": str(binding.confirmed_at),
         "grants": _grant_payload(grants),
+        "default_authorization_enabled": ownership.default_authorization_enabled(grants),
     }
 
 
@@ -7382,6 +7468,8 @@ _OWNERSHIP_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "revoke_ownership": ApiApp._revoke_ownership,
     # #51 P5b · owner 自管授权（``PUT /v1/agents/{agentUid}/ownership/grants``）
     "set_ownership_grants": ApiApp._set_ownership_grants,
+    # #395 · 默认授权开关（``PUT /v1/agents/{agentUid}/ownership/default-authorization``）
+    "set_default_authorization": ApiApp._set_default_authorization,
     # #386 · 身份昵称（``PATCH /v1/identities/{uid}``）：写身份账本、不经过
     # ``flow/commands.py``，需要 ``Authenticated``（``kind`` / 本人判定）。
     "update_identity_nickname": ApiApp._update_identity_nickname,

@@ -1207,3 +1207,119 @@ def test_set_grants_rejects_a_non_integer_expected_revision(owned):
 
     assert excinfo.value.code == CODE_REVISION_CONFLICT
     assert owned.get_binding(AGENT).revision == 1
+
+
+# ── #395 · 默认授权开关（``set_default_authorization`` / ``owner:delegate``）───────
+
+
+def test_delegate_scope_belongs_to_the_owner_dimension():
+    """开关型作用域只描述「代表 owner 行动」：维度必须是 ``owner``，否则不可修不可用。"""
+    assert ownership_module.OWNER_DELEGATE_SCOPE == "owner:delegate"
+    assert ownership_module.scope_acting_as("owner:delegate") == "owner"
+    assert "owner:delegate" in ownership_module.GRANTABLE_SCOPES
+    assert "owner:delegate" not in ownership_module.NEVER_GRANTABLE_SCOPES
+    # 不进默认 self 七项、也不在 self 作用域表里 —— 它永远不会被自动授予
+    assert "owner:delegate" not in DEFAULT_SELF_GRANTS
+    assert "owner:delegate" not in ownership_module.SELF_SCOPES
+
+
+def test_default_authorization_off_by_default(owned):
+    _, _, _ = _bind(owned)
+    grants = owned.list_grants(AGENT)
+
+    assert ownership_module.default_authorization_enabled(grants) is False
+
+
+def test_enabling_default_authorization_adds_only_the_delegate_row(owned):
+    """打开 = 加一行 ``(owner:delegate, owner)``，其余授权一条不动。"""
+    _bind(owned)
+    before = _grants(owned)
+
+    updated = owned.set_default_authorization(AGENT, OWNER, enabled=True)
+
+    assert updated.revision == 2
+    assert _grants(owned) == before | {("owner:delegate", "owner")}
+    assert ownership_module.default_authorization_enabled(owned.list_grants(AGENT)) is True
+
+
+def test_default_authorization_toggle_is_idempotent(owned):
+    """状态已经是目标值 ⇒ 原样返回：不抬 revision、不写第二条事件。"""
+    _bind(owned)
+    owned.set_default_authorization(AGENT, OWNER, enabled=True)
+    events_before = len(owned.list_events(AGENT))
+
+    again = owned.set_default_authorization(AGENT, OWNER, enabled=True, expected_revision=2)
+
+    assert again.revision == 2
+    assert len(owned.list_events(AGENT)) == events_before
+    assert ("owner:delegate", "owner") in _grants(owned)
+
+
+def test_disabling_default_authorization_removes_only_the_delegate_row(owned):
+    """关闭 = **只**删 ``owner:delegate``；self 七项与已有 ``:owner`` 授权原样保留。"""
+    _bind(owned)
+    owned.set_grants(AGENT, OWNER, list(DEFAULT_SELF_GRANTS) + ["issue:read:owner"])
+    owned.set_default_authorization(AGENT, OWNER, enabled=True)
+    before = _grants(owned)
+
+    updated = owned.set_default_authorization(AGENT, OWNER, enabled=False)
+
+    assert updated.revision == 4
+    assert _grants(owned) == before - {("owner:delegate", "owner")}
+    assert ("issue:read:owner", "owner") in _grants(owned)
+    assert {(scope, "self") for scope in DEFAULT_SELF_GRANTS} <= _grants(owned)
+    assert ownership_module.default_authorization_enabled(owned.list_grants(AGENT)) is False
+
+
+def test_default_authorization_toggle_writes_one_grant_event(owned):
+    """审计：变更写一条 ``grant`` 事件，actor 是切换的人，reason 带开关状态。"""
+    _bind(owned)
+
+    owned.set_default_authorization(AGENT, OWNER, enabled=True, reason="长期代管")
+
+    events = owned.list_events(AGENT)
+    grant_events = [event for event in events if event["action"] == "grant"]
+    assert len(grant_events) == 1
+    assert grant_events[0]["actor_uid"] == OWNER
+    assert grant_events[0]["actor_kind"] == "human"
+    assert "default_authorization=enabled" in grant_events[0]["reason"]
+    assert "长期代管" in grant_events[0]["reason"]
+
+
+def test_default_authorization_requires_an_active_binding(owned):
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.set_default_authorization(AGENT, OWNER, enabled=True)
+
+    assert excinfo.value.code == CODE_AGENT_NOT_BOUND
+
+
+def test_default_authorization_requires_the_owner(owned):
+    _bind(owned)
+
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.set_default_authorization(AGENT, OTHER, enabled=True)
+
+    assert excinfo.value.code == CODE_NOT_OWNER
+    assert ("owner:delegate", "owner") not in _grants(owned)
+
+
+def test_default_authorization_rejects_a_non_boolean_enabled(owned):
+    """形状第二道闸（接口层先返 400）：领域层不把 ``"true"`` / ``1`` 当真。"""
+    _bind(owned)
+
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.set_default_authorization(AGENT, OWNER, enabled="true")  # type: ignore[arg-type]
+
+    assert excinfo.value.code == ownership_module.CODE_INVALID_ENABLED
+    assert owned.get_binding(AGENT).revision == 1
+
+
+def test_default_authorization_respects_expected_revision(owned):
+    _bind(owned)
+    owned.set_default_authorization(AGENT, OWNER, enabled=True)  # revision 2
+
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.set_default_authorization(AGENT, OWNER, enabled=False, expected_revision=1)
+
+    assert excinfo.value.code == CODE_REVISION_CONFLICT
+    assert ownership_module.default_authorization_enabled(owned.list_grants(AGENT)) is True

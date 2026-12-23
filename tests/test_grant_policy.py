@@ -173,7 +173,8 @@ def test_reporter_and_developer_actions_always_have_a_scope():
 
 
 def test_scope_min_role_covers_every_scope():
-    expected = set(ownership.SELF_SCOPES) | set(ownership.OWNER_SCOPES)
+    # #395：可授予作用域 = self 11 + owner 变体 6 + 开关型 1（``owner:delegate``）
+    expected = set(ownership.GRANTABLE_SCOPES)
     assert set(grant_policy.SCOPE_MIN_ROLE) == expected
 
 
@@ -201,11 +202,22 @@ def test_scope_min_role_is_the_lowest_role_that_unlocks_it():
 
 
 def test_file_scopes_are_the_only_ones_without_actions():
-    """没有动作映射的作用域只能是文件类（它们由工具层用，不经过 ACTION_MIN_ROLE）。"""
+    """没有动作映射的作用域只能是文件类 + 默认授权开关（它们由工具层 / 运行时开关用）。
+
+    #395 的 ``owner:delegate`` 也刻意不映射任何 action：它不是「某个动作的授权」，
+    而是「acting_as=owner 时覆盖整张 owner 映射表」的开关 —— 所以它落在孤儿集里是
+    设计裁定，不是漏写。
+    """
     mapped = {scope for scope in grant_policy.ACTION_GRANT_SCOPE.values() if scope}
     mapped |= {scope for scope in grant_policy.ACTION_OWNER_GRANT_SCOPE.values() if scope}
     orphan = set(grant_policy.SCOPE_MIN_ROLE) - mapped
-    assert orphan == {"file:read", "file:write", "file:read:owner", "file:write:owner"}
+    assert orphan == {
+        "file:read",
+        "file:write",
+        "file:read:owner",
+        "file:write:owner",
+        ownership.OWNER_DELEGATE_SCOPE,
+    }
 
 
 def test_owner_scopes_mirror_their_self_role():
@@ -292,3 +304,62 @@ def test_default_self_grants_only_cover_low_level_actions():
 @pytest.mark.parametrize("scope", ownership.SELF_SCOPES)
 def test_self_scope_role_exists(scope):
     assert scope in grant_policy.SCOPE_MIN_ROLE
+
+
+# ── #395 · 默认授权开关（owner:delegate）的覆盖口径 ─────────────────────
+
+
+def _delegate_rows(*extra: ownership.Grant) -> list[ownership.Grant]:
+    return [ownership.Grant("AGENT", "owner:delegate", "owner", "t", "t"), *extra]
+
+
+def test_delegate_satisfies_every_non_none_owner_action():
+    """开关一开：``ACTION_OWNER_GRANT_SCOPE`` 里所有非 ``None`` 的 action 都算已授权。"""
+    rows = _delegate_rows()
+    for action, scope in grant_policy.ACTION_OWNER_GRANT_SCOPE.items():
+        if scope is None:
+            continue
+        assert grant_policy.has_action_grant("AGENT", action, "owner", grants=rows) is True, action
+
+
+def test_delegate_never_covers_the_never_grantable_actions():
+    """永不授予（显式 ``None``）动作：开关开得再大也照拒。"""
+    rows = _delegate_rows()
+    for action, scope in grant_policy.ACTION_OWNER_GRANT_SCOPE.items():
+        if scope is not None:
+            continue
+        assert grant_policy.has_action_grant("AGENT", action, "owner", grants=rows) is False, action
+
+
+def test_delegate_is_not_a_self_grant():
+    """``self`` 维度永远不因开关放行：开关只管 ``acting_as=owner``。"""
+    rows = _delegate_rows()
+    # 只有开关一行时，连 self 的默认动作也不算有授权
+    assert grant_policy.has_action_grant("AGENT", "task:claim", "self", grants=rows) is False
+    # 开关 + 默认 self 七项：self 行为与从前逐条一致（默认给到的照旧，没给的照旧没有）
+    rows_with_defaults = _delegate_rows(
+        *[
+            ownership.Grant("AGENT", scope, "self", "t", "t")
+            for scope in ownership.DEFAULT_SELF_GRANTS
+        ]
+    )
+    assert grant_policy.has_action_grant("AGENT", "task:claim", "self", grants=rows_with_defaults)
+    assert not grant_policy.has_action_grant(
+        "AGENT", "task:dispatch", "self", grants=rows_with_defaults
+    )
+    assert grant_policy.owner_delegation_covers(rows, "self") is False
+    assert grant_policy.owner_delegation_covers(rows, "owner") is True
+
+
+def test_delegate_requires_the_exact_owner_dimension_row():
+    """开关只认 ``(owner:delegate, owner)`` 这一行 —— 少一行、换维度都不算。"""
+    assert grant_policy.owner_delegation_covers([], "owner") is False
+    wrong_dimension = [ownership.Grant("AGENT", "owner:delegate", "self", "t", "t")]
+    assert grant_policy.owner_delegation_covers(wrong_dimension, "owner") is False
+    assert grant_policy.has_action_grant("AGENT", "issue:read", "owner", grants=wrong_dimension) is False
+
+
+def test_delegate_keeps_the_never_grant_scope_behaviour_of_the_mapping():
+    """映射表本身没被开关改写：``issue:delete`` 依旧没有作用域（不能拿 delegate 当万能）。"""
+    assert grant_policy.scope_for_action("issue:delete", "owner") is None
+    assert grant_policy.ACTION_OWNER_GRANT_SCOPE["issue:delete"] is None

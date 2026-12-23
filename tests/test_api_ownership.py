@@ -798,6 +798,8 @@ def test_owner_revokes_binding_and_revision_increments(world: World) -> None:
         "created_at",
         "confirmed_at",
         "grants",
+        # #395：默认授权开关的当前状态（与 grants 同一份事实的投影）
+        "default_authorization_enabled",
     }
     # 审计轨迹：request → confirm → revoke（理由落在事件上）
     events = _events_of(AGENT)
@@ -989,6 +991,8 @@ def test_owner_agents_entries_reuse_the_binding_projection(world: World) -> None
         "created_at",
         "confirmed_at",
         "grants",
+        # #395：同一份绑定投影（含默认授权开关状态）
+        "default_authorization_enabled",
     }
     assert {grant["scope"] for grant in item["grants"]} == set(ownership.DEFAULT_SELF_GRANTS)
 
@@ -1675,3 +1679,182 @@ def test_requests_of_is_read_only_and_never_creates_the_ledger(tmp_path) -> None
     assert ownership.display_names_of([AGENT], path=str(missing)) == {}
     assert ownership.display_name_of(AGENT, path=str(missing)) == ""
     assert not missing.exists()
+
+
+# ── 14. 默认授权开关（#395 · PUT ownership/default-authorization）───────────────
+#
+# 与 §10 同一个判据链（kind → body → 404 → not_owner → 天花板 → 领域层），但只动一行
+# grant（``owner:delegate``）：打开 = 加、关闭 = 只删这一行，其余授权原样保留。
+
+DELEGATE = ownership.OWNER_DELEGATE_SCOPE
+
+
+def _put_default_authorization(
+    world: World,
+    token: str,
+    *,
+    agent_uid: str = AGENT,
+    body: dict[str, Any] | None = None,
+):
+    return _call(
+        world,
+        "PUT",
+        f"/v1/agents/{agent_uid}/ownership/default-authorization",
+        token=token,
+        body=body,
+    )
+
+
+def test_owner_enables_default_authorization_and_reads_it_back(world: World) -> None:
+    """owner 打开开关 ⇒ 200 + 绑定投影里 ``default_authorization_enabled=True``，只加一行。"""
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="owner")
+
+    response = _put_default_authorization(world, owner_token, body={"enabled": True})
+
+    assert response.status == 200, response.payload
+    payload = response.payload
+    assert payload["default_authorization_enabled"] is True
+    assert payload["revision"] == revision + 1
+    assert _grants_of(world) == {
+        **{scope: "self" for scope in ownership.DEFAULT_SELF_GRANTS},
+        DELEGATE: "owner",
+    }
+    # 读面（GET ownership）也露出同一个字段，不只是写回执里给
+    read = _call(world, "GET", f"/v1/agents/{AGENT}/ownership", token=owner_token)
+    assert read.status == 200, read.payload
+    assert read.payload["default_authorization_enabled"] is True
+
+    # 审计：一条 grant 事件，actor 是 owner，reason 说明这是默认授权开关
+    events = _events_of(AGENT)
+    assert events[-1]["action"] == "grant"
+    assert events[-1]["actor_uid"] == OWNER
+    assert "default_authorization=enabled" in events[-1]["reason"]
+
+
+def test_disabling_default_authorization_keeps_every_other_grant(world: World) -> None:
+    """关闭 = 只删 ``owner:delegate``：self 七项与已有 ``:owner`` 授权原样留着。"""
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="owner")
+    added = _put_grants(
+        world,
+        owner_token,
+        body={
+            "grants": sorted(ownership.DEFAULT_SELF_GRANTS) + ["issue:read:owner"],
+            "expected_revision": revision,
+        },
+    )
+    assert added.status == 200, added.payload
+    enabled = _put_default_authorization(world, owner_token, body={"enabled": True})
+    assert enabled.status == 200, enabled.payload
+
+    response = _put_default_authorization(world, owner_token, body={"enabled": False})
+
+    assert response.status == 200, response.payload
+    assert response.payload["default_authorization_enabled"] is False
+    assert _grants_of(world) == {
+        **{scope: "self" for scope in ownership.DEFAULT_SELF_GRANTS},
+        "issue:read:owner": "owner",
+    }
+    assert DELEGATE not in _grants_of(world)
+
+
+def test_default_authorization_is_idempotent(world: World) -> None:
+    """状态已经是目标值 ⇒ 200、``revision`` 不变、不写第二条事件。"""
+    _agent_token, owner_token, revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="owner")
+    first = _put_default_authorization(world, owner_token, body={"enabled": True})
+    assert first.status == 200, first.payload
+    events_before = len(_events_of(AGENT))
+
+    again = _put_default_authorization(world, owner_token, body={"enabled": True})
+
+    assert again.status == 200, again.payload
+    assert again.payload["revision"] == first.payload["revision"] == revision + 1
+    assert len(_events_of(AGENT)) == events_before
+    # 关两次同样幂等（第二次关闭不再抬版本）
+    off = _put_default_authorization(world, owner_token, body={"enabled": False})
+    assert off.status == 200, off.payload
+    off_again = _put_default_authorization(world, owner_token, body={"enabled": False})
+    assert off_again.payload["revision"] == off.payload["revision"]
+
+
+def test_default_authorization_requires_an_active_binding(world: World) -> None:
+    owner_token = _human_token(world)
+
+    response = _put_default_authorization(world, owner_token, body={"enabled": True})
+
+    assert response.status == 404, response.payload
+    assert response.payload["code"] == errors.CODE_AGENT_NOT_BOUND
+
+
+def test_default_authorization_is_owner_only(world: World) -> None:
+    """第三方人类 ⇒ 403 ``not_owner``（且开关状态一个字节没变）。"""
+    _agent_token, _owner_token, _revision = _confirmed_binding(world)
+    stranger = _human_token(world, OTHER_HUMAN)
+
+    response = _put_default_authorization(world, stranger, body={"enabled": True})
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_NOT_OWNER
+    assert DELEGATE not in _grants_of(world)
+
+
+def test_default_authorization_rejects_agent_credentials(world: World) -> None:
+    """智能体凭据（即使开着开关）也不能自己打开开关：403 ``kind_not_human``。"""
+    agent_token, owner_token, _revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="owner")
+
+    response = _put_default_authorization(world, agent_token, body={"enabled": True})
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_FORBIDDEN
+    assert response.payload["details"]["reason"] == "kind_not_human"
+    assert DELEGATE not in _grants_of(world)
+
+
+def test_default_authorization_body_is_a_strict_whitelist(world: World) -> None:
+    _agent_token, owner_token, _revision = _confirmed_binding(world)
+
+    def reason_for(body: dict[str, Any]) -> str:
+        response = _put_default_authorization(world, owner_token, body=body)
+        assert response.status == 400, response.payload
+        assert response.payload["code"] == errors.CODE_INVALID_ARGUMENT
+        return response.payload["details"]["reason"]
+
+    # 身份字段不许出现在 body 里（谁能开关只由凭据决定）
+    assert reason_for({"enabled": True, "actor_uid": OWNER}) == "unknown_body_field"
+    assert reason_for({"enabled": True, "owner_uid": OTHER_HUMAN}) == "unknown_body_field"
+    # enabled 必填、必须是布尔（0 / 1 / "true" 一律拒：bool 不是「真值」）
+    assert reason_for({}) == "enabled_required"
+    assert reason_for({"enabled": 1}) == "enabled_not_bool"
+    assert reason_for({"enabled": "true"}) == "enabled_not_bool"
+    assert reason_for({"enabled": None}) == "enabled_not_bool"
+    assert DELEGATE not in _grants_of(world)
+
+
+def test_default_authorization_respects_the_owner_ceiling(world: World) -> None:
+    """没有共享项目 ⇒ 405 一档的天花板照拦：403 ``grant_exceeds_owner`` + ``details.scope``。"""
+    _agent_token, owner_token, _revision = _confirmed_binding(world)
+
+    response = _put_default_authorization(world, owner_token, body={"enabled": True})
+
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_GRANT_EXCEEDS_OWNER
+    assert response.payload["details"]["scope"] == DELEGATE
+    assert DELEGATE not in _grants_of(world)
+
+
+def test_default_authorization_bumps_the_credential_revision(world: World) -> None:
+    """开关变 = 授权变 ⇒ 抬 revision，旧凭据下一次业务请求即 ``authz_stale``（可撤销的硬保证）。"""
+    agent_token, owner_token, revision = _confirmed_binding(world)
+    _shared_project(world, owner_role="owner")
+    assert world.get("/v1/projects", token=agent_token).status == 200
+
+    enabled = _put_default_authorization(world, owner_token, body={"enabled": True})
+    assert enabled.status == 200, enabled.payload
+    assert enabled.payload["revision"] == revision + 1
+
+    response = world.get("/v1/projects", token=agent_token)
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == errors.CODE_AUTHZ_STALE

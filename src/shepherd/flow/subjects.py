@@ -1268,6 +1268,11 @@ def _check_grant(
 
     授权是**天花板**，不是 ACL 替代品：这里给的是「能不能做这类事」，项目成员与角色
     仍由下一级判定。
+
+    #395：``acting_as=owner`` 且授权表里有 ``owner:delegate`` 时，视为已覆盖
+    ``ACTION_OWNER_GRANT_SCOPE`` 的所有非 ``None`` 项（含退回 self 作用域的几项）——
+    这是 owner 一次性打开的「默认授权」，省掉逐项 ``:owner`` 授权，**不**省掉
+    ``X-Shepherd-Acting-As: owner`` 这个身份声明，也**不**覆盖永不授予的动作。
     """
     uid = credential.normalized_uid if credential is not None else ""
     act = str(action or "").strip()
@@ -1292,7 +1297,12 @@ def _check_grant(
     # owner 变体的作用域时，映射退回 self 作用域，这里也随它退回 self 列 ——
     # 否则「退回」等于「永远查不到」。
     dimension = grant_policy.lookup_dimension(scope, acting_as)
-    if not grant_policy.has_scope(uid, scope, dimension, grants=grants):
+    # #395 · 默认授权开关（``owner:delegate``）：只在 ``acting_as=owner`` 时生效，
+    # 覆盖 owner 映射表的全部非 ``None`` 项（含上面那几项 self 回退）。永不授予的
+    # 动作在 ``scope is None`` 那一步就已经拒了，走不到这里；项目角色与 owner
+    # 天花板在下一级照常判（这一级只是授权）。
+    delegated = grant_policy.owner_delegation_covers(grants, acting_as)
+    if not delegated and not grant_policy.has_scope(uid, scope, dimension, grants=grants):
         detail = (
             f"action={act} 需要 scope={scope} acting_as={acting_as}："
             f"现有授权 {len(grants)} 项未覆盖（fail closed）"
@@ -1343,7 +1353,11 @@ def _check_grant(
             details,
         )
     return Check(
-        LEVEL_GRANT, True, "", f"action={act} scope={scope} acting_as={acting_as}"
+        LEVEL_GRANT,
+        True,
+        "",
+        f"action={act} scope={scope} acting_as={acting_as}"
+        + ("（owner:delegate 默认覆盖）" if delegated else ""),
     )
 
 
