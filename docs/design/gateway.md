@@ -604,6 +604,53 @@ answer 正文、memory-gate / review 回执、工具进度、CoT 思考卡**一�
 
 ---
 
+### 8.6 订阅唤醒（wake）的宿主侧落点（#317 4D · D6）
+
+`event_subscriptions` 里 `mode=wake` 的订阅**不经过通知桥**（4C 桥一律忽略它）：
+它在**订户本体所在的网关宿主进程**里被消费 —— 落点是订户本体，不是新造一个分身。
+
+- **身份（fail closed）**：本宿主的订户 uid 由 `shepherd.identity.authz_uid(PROFILE)`
+  解析；为空 ⇒ **不启动**消费并打印告警。只消费
+  `mode='wake' AND state='active' AND subscriber_uid == 本宿主 uid` 的订阅（含
+  `paused` 的只做 epoch / 游标维护、不唤醒）；人类 / 应用订户没有宿主进程，
+  本进程不消费其订阅。
+- **模块**：`gateway/wake_subscription_poller.py` —— 网关启动时与 knock 消费者并列起
+  daemon 线程（`_start_wake_subscription_consumer`），随进程生灭；单轮异常不杀线程。
+- **状态库**：宿主自有 `wake.db`（与 `flow.db` 同目录）—— 只由宿主进程写，
+  **不写** `flow.db` / `notify.db`：
+  - `wake_cursors(subscription_id PK, project_id, epoch, cursor_event_id, updated_at_ms)`
+  - `wake_seen(subscription_id, event_id, woken_at_ms, PK(subscription_id, event_id))`
+- **匹配与游标（与 4C 同口径）**：事件来自 `domain_events`（按 `project_id` + `id > cursor`）；
+  `event_types` glob 与 `filters` 复用 `flow/subscriptions.py` 的 `pattern_matches` /
+  `matches_filters`；游标规则（新订阅水位 / epoch reset）共享实现在
+  `flow/subscription_cursor.py`（与通知桥同一份，不各写一份）。新订阅从
+  `subscription.created` 事件 id 起（找不到用 `created_at_ms`
+  时刻项目水位），**不从 0 重放**；`paused` 游标不动、恢复后追平；`epoch` 变化按同 epoch
+  `subscription.cursor_reset` 的 `after_event_id` 重置；`actor_uid == subscriber_uid` 的
+  自触发事件跳过；同一事件同一订阅只入队一次（`wake_seen` + 确定性入队 key
+  `wake-sub:{subscription_id}:{last_event_id}`）。
+- **唤醒形态（硬约束 · D6）**：**合成人类通道入站**（knock 形态）进本体串行队列
+  `_MSG_QUEUE`（与真人消息同一个 worker）；**不得**走 `avatar_wake.wake()` /
+  `_wake_avatar_incarnation()`，**不得**带 `_flute_original`（那会判成分身唤醒），
+  **不得**打汇总模式 `WAKE_KEY`。
+- **内容 id-only**：`event_id` / `event` / `project_id` / `subscription_id` /
+  `issue_id` / `task_id`（有则带）；不带状态正文、不带可执行指令 —— 醒来后宿主自行
+  重读权威状态。
+- **忙 / 合并 / 冷却 / 无落点**：宿主忙（`_human_turn_pending()`）⇒ 不唤醒、不推进
+  游标；空闲后把积压的匹配事件**合并成一次**唤醒（最多 `max_batch` 条，内容列出
+  event_id）；每次唤醒后按订阅冷却（缺省 60s）。无 home / landing chat ⇒ 告警并
+  **保留游标重试**（绝不静默降级成分身、绝不丢弃）。
+- **开关与配置**：`deployment.wake_subscriptions.enabled`（缺省 true）、
+  `poll_interval`（缺省 30s）、`cooldown`（缺省 60s）、`max_batch`（缺省 20）。
+  与 `deployment.knock.enabled` **无关** —— knock 关闭不连带关闭订阅唤醒。
+- **Flute 边界**：外来消息上的未知 `wake` 字段**不触发回合**（非人类 `chat` 仍
+  context-only）；订阅唤醒只由本地宿主对已授权 `mode=wake` 订阅执行；未来跨主机
+  wake 另行设计（见 [a2a-contract.md §九](../contracts/a2a-contract.md)）。
+
+**验证**：`pytest tests/test_wake_subscription_poller.py tests/test_notify_subscriptions.py -q`。
+
+---
+
 ## 九、代码位置
 
 - `src/shepherd/gateway/adapter_base.py` — 统一数据结构与适配器契约（含状态钩子、生命周期 `run()/stop()/stats()` 与宿主侧驱动 `run_adapter_in_thread`）
@@ -617,6 +664,7 @@ answer 正文、memory-gate / review 回执、工具进度、CoT 思考卡**一�
 - `src/shepherd/gateway/run_feishu.py` — 飞书接入进程（事件接收、去重、命令分流、回执、超时与重试）
 - `src/shepherd/gateway/status.py` — 状态报告器（进度、心跳、工具可见性）
 - `src/shepherd/gateway/flow_enforcer.py`、`flow_manifest.py` — 流程触发与要求声明
+- `src/shepherd/gateway/wake_subscription_poller.py` — wake 订阅的宿主侧消费（§8.6：只读 flow.db、自有 wake.db、id-only 合成入站）
 - `src/shepherd/gateway/post_loop_guard.py` — 循环后守卫与审计
 - `src/shepherd/gateway/tool_use_enforcer.py` — 工具使用强制
 - `src/shepherd/gateway/markdown_compat.py` — 输出兼容检查
@@ -663,6 +711,9 @@ python3 -m pytest tests/test_approval_card_three_section.py -q
 
 # 跨平台回落 / A2A 闸门（§8.5：真实跨平台入站仍回落；A2A 回合零改道 + 零过程面）
 python3 -m pytest tests/test_foreign_home_fallback.py -q
+
+# 订阅唤醒宿主侧消费（§8.6：只消费本宿主 wake 订阅 / 忙时合并 / 无落点重试 / id-only 入队）
+python3 -m pytest tests/test_wake_subscription_poller.py -q
 
 # 全量
 python3 -m pytest tests/ -q

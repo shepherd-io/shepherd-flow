@@ -550,6 +550,9 @@ payload 恒带 `subscriber_uid / mode / state / epoch`）：
 **D6（wake 的落点）**：`mode=wake` 的落点是**订户本体（host）**，不是新造一个分身；
 4D 的投递必须走**本体宿主队列**（订户自己的 host 队列），不能在桥侧另起实例。
 人类订户**没有 host** ⇒ 人类订户的 `mode=wake` 一律 400 `wake_requires_agent`。
+4D 实现：宿主侧消费者 `gateway/wake_subscription_poller.py`（只读 `flow.db`、自有
+`wake.db` 游标与已唤醒记录、id-only 合成人类通道入站），机制见
+[gateway.md §8.6](gateway.md)。
 
 验证：`tests/test_api_project_subscriptions.py`、`tests/test_api_contract_conformance.py`。
 

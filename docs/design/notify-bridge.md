@@ -61,7 +61,8 @@
 - **匹配语义**：事件动作按 `event_types` 的 glob 匹配（`*` / `?`），`filters`（`resource_types`
   与顶层 `payload` 精确匹配）—— 复用 `flow/subscriptions.py` 的 `pattern_matches` /
   `matches_filters`，不在桥里另写一套语义
-- **`mode=wake`**：通知桥一律忽略（留给 4D）—— 不建游标、不推进、不发消息；
+- **`mode=wake`**：通知桥一律忽略（4D 的宿主侧消费者负责，见
+  [gateway.md §8.6](gateway.md)）—— 不建游标、不推进、不发消息；
   但这些行仍让项目进入显式订阅模式
 - **独立状态**（`notify.db` 新增表，不改旧表语义）：
   - `subscription_cursors(subscription_id PK, project_id, epoch, cursor_event_id, updated_at_ms)`
@@ -69,6 +70,7 @@
   - `subscription_skipped(subscription_id, event_id, reason, at_ms, PK(subscription_id, event_id))`
 - **新订阅首次看到**：游标初始化到该订阅 `subscription.created` 事件的 id；找不到事件时
   用 `created_at_ms` 时刻该项目的 max event id —— **绝不从 0 重放历史**
+  （与 4D 宿主侧消费共用 `flow/subscription_cursor.py` 的 `init_cursor`）
 - **`paused`**：不投递、游标不动；恢复（`active`）后从原游标追平
 - **epoch 变化**（reset-cursor）：取最新一条同 epoch 的 `subscription.cursor_reset` 的
   payload `after_event_id` 重置游标并记录新 epoch，不重放 reset 之前的事件

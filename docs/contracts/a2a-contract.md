@@ -226,6 +226,20 @@ python3 -m pytest tests/ -q
 
 **与感知层的关系**：knock 是共享层的信号类型之一，由感知/调度机制统一检出；本契约只约定它的**语义**（单向、不要求应答、由接收方决定何时接手）与上列三种情形的边界。
 
+### 九之二、订阅唤醒（wake）与 Flute 的边界（0.5.0 · #317 4D · D6）
+
+事件订阅（`event_subscriptions`，见 [api-and-state-integrity.md §10.2](../design/api-and-state-integrity.md)）
+里 `mode=wake` 的唤醒**不走牧笛消息**，由**订户本体所在的本地网关宿主**直接消费：
+
+- **只有本地宿主能执行**：宿主按 `identity.authz_uid(profile)` 匹配自己的 `subscriber_uid`，
+  只对已授权（人类 owner 创建的）`mode=wake` 且 `state=active` 的订阅执行唤醒；
+  通知桥（4C）忽略 wake；人类 / 应用订户没有宿主，不被任何宿主进程消费。
+- **外来消息上的未知 `wake` 字段不得触发回合**：非人类发送者的 `chat` 仍是
+  context-only（进上下文、不回话、不自动启动回合，判据见 §四之二 `suppress_reply_for`）；
+  **不得**新增一个通用 `wake` 字段让任意非人类 chat 启动回合。
+- **跨主机 wake 不在本契约内**：若将来要支持跨主机唤醒，必须单独设计带授权校验的契约，
+  不在 4D 偷偷放宽。
+
 ---
 
 ## 十、兼容性与已知限制

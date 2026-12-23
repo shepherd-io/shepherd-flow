@@ -26,6 +26,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Iterable
 
+from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import subscription_cursor
 from shepherd.flow import subscriptions as subscription_policy
 
 #: 默认推送的事件（白名单；可用配置覆盖）
@@ -131,23 +133,6 @@ def _state(path: str) -> sqlite3.Connection:
         """
     )
     return conn
-
-
-def _has_table(conn: sqlite3.Connection, name: str) -> bool:
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
-        ).fetchone()
-    except sqlite3.Error:
-        return False
-    return row is not None
-
-
-def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    try:
-        return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
-    except sqlite3.Error:
-        return set()
 
 
 def _cursor(conn: sqlite3.Connection) -> int:
@@ -329,7 +314,7 @@ def _explicit_subscriptions(flow: sqlite3.Connection) -> list[dict]:
 
     旧库与测试库可能没有这张表 —— 那等同于「没有任何显式订阅」，走内置模式。
     """
-    if not _has_table(flow, "event_subscriptions"):
+    if not guard.has_table(flow, "event_subscriptions"):
         return []
     try:
         rows = flow.execute("SELECT * FROM event_subscriptions").fetchall()
@@ -369,74 +354,6 @@ def _sub_cursor_upsert(
     )
 
 
-def _project_head_at(flow: sqlite3.Connection, project_id: str, at_ms: int) -> int:
-    """``created_at_ms`` 时刻该项目的 max event id（找不到 created 事件时的兜底水位）。"""
-    cols = _columns(flow, "domain_events")
-    if not project_id or "project_id" not in cols or "occurred_at_ms" not in cols:
-        return 0
-    try:
-        row = flow.execute(
-            "SELECT COALESCE(MAX(id), 0) FROM domain_events"
-            " WHERE project_id=? AND COALESCE(occurred_at_ms, 0) <= ?",
-            (project_id, int(at_ms or 0)),
-        ).fetchone()
-    except sqlite3.Error:
-        return 0
-    return int(row[0] or 0) if row is not None else 0
-
-
-def _init_subscription_cursor(flow: sqlite3.Connection, sub: dict) -> tuple[int, int]:
-    """新订阅首次看到：游标初始化到 ``subscription.created`` 的 id，绝不从 0 重放。
-
-    找不到创建事件（老数据 / 手工插的行）⇒ 退到 ``created_at_ms`` 时刻的项目水位。
-    """
-    created_id: int | None = None
-    if _has_table(flow, "domain_events"):
-        try:
-            row = flow.execute(
-                "SELECT id FROM domain_events WHERE action=? AND resource_id=?"
-                " ORDER BY id DESC LIMIT 1",
-                (subscription_policy.ACTION_CREATED, str(sub["id"])),
-            ).fetchone()
-        except sqlite3.Error:
-            row = None
-        if row is not None:
-            created_id = int(row[0])
-    if created_id is None:
-        created_id = _project_head_at(flow, str(sub["project_id"]), int(sub["created_at_ms"]))
-    return int(sub["epoch"] or 0), created_id
-
-
-def _reset_cursor_from_reset_event(flow: sqlite3.Connection, sub: dict) -> int | None:
-    """epoch 变化：取最新一条同 epoch 的 ``subscription.cursor_reset`` 的 ``after_event_id``。"""
-    if not _has_table(flow, "domain_events"):
-        return None
-    try:
-        rows = flow.execute(
-            "SELECT id, payload_json FROM domain_events WHERE action=? AND resource_id=?"
-            " ORDER BY id DESC",
-            (subscription_policy.ACTION_CURSOR_RESET, str(sub["id"])),
-        ).fetchall()
-    except sqlite3.Error:
-        return None
-    for row in rows:
-        try:
-            payload = json.loads(row["payload_json"] or "{}")
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(payload, dict):
-            continue
-        if int(payload.get("epoch") or 0) != int(sub["epoch"] or 0):
-            continue
-        if payload.get("after_event_id") is None:
-            return None
-        try:
-            return int(payload["after_event_id"])
-        except (TypeError, ValueError):
-            return None
-    return None
-
-
 def _run_subscription(
     cfg: BridgeConfig,
     flow: sqlite3.Connection,
@@ -451,13 +368,13 @@ def _run_subscription(
         "SELECT epoch, cursor_event_id FROM subscription_cursors WHERE subscription_id=?", (sid,)
     ).fetchone()
     if row is None:
-        epoch, cursor = _init_subscription_cursor(flow, sub)
+        epoch, cursor = subscription_cursor.init_cursor(flow, sub)
         _sub_cursor_upsert(state, sid, project_id, epoch, cursor, dry_run=cfg.dry_run)
     else:
         epoch, cursor = int(row[0]), int(row[1])
     target_epoch = int(sub["epoch"] or 0)
     if epoch != target_epoch:
-        reset_cursor = _reset_cursor_from_reset_event(flow, sub)
+        reset_cursor = subscription_cursor.reset_cursor_from_reset_event(flow, sub)
         epoch = target_epoch
         if reset_cursor is not None:
             cursor = reset_cursor
@@ -465,7 +382,7 @@ def _run_subscription(
     if str(sub["state"]) != subscription_policy.STATE_ACTIVE:
         return  # paused：不投递、游标不动；恢复后从原游标追平
 
-    if "project_id" not in _columns(flow, "domain_events"):
+    if "project_id" not in guard.table_columns(flow, "domain_events"):
         return
     rows = flow.execute(
         "SELECT * FROM domain_events WHERE project_id=? AND id > ? ORDER BY id ASC LIMIT 200",
@@ -573,7 +490,7 @@ def _run_builtin(
 
     属于「显式订阅模式」的项目事件直接跳过（由各自的订阅游标处理）。
     """
-    has_project = "project_id" in _columns(flow, "domain_events")
+    has_project = "project_id" in guard.table_columns(flow, "domain_events")
     last = _cursor(state)
     rows = flow.execute(
         "SELECT * FROM domain_events WHERE id > ? ORDER BY id ASC LIMIT 200", (last,)
