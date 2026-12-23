@@ -533,6 +533,29 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.16 升级到 0.5.2
+
+0.5.2 是 0.5.1 之上的读面效率与回复正确性版本：Issue 任务计数批量读面（#384）、人类飞书回合同 chat `send_message` 成功后的重复 final 提交抑制（#358）、审批卡 UX（#371）、可写身份昵称 `identities.nickname` + `PATCH /v1/identities/{uid}`（#386）、Post-loop 引用核验区分空轨迹/不可得轨迹并新增 commit SHA 核验（#366）。**没有 flow 迁移**：flow latest 仍是 **060**；runtime latest 仍是 **035**；升级支持基线仍是 **043**（0.2.0）。不新增 `config.yaml` 键、环境变量或 Python 依赖。完整说明见 [releases/v0.5.2.md](releases/v0.5.2.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.5.1 = 060，0.5.2 = 060（无新 flow / runtime 迁移）。
+2. **备份照旧。** 换包前备份 `flow.db`、`runtime.db` 与身份账本；没有回滚迁移，备份是回滚路径。
+3. **不需要跑迁移。** flow.db 与 runtime.db 都没有新迁移（latest 仍是 060 / 035）。身份账本新增列 `identities.nickname` 由**写侧** `identity_store._ensure_schema()` 幂等自愈（含并发 `duplicate column name` 兜底）：只读路由不建库、不 ALTER，老库缺列时读回空串；**不占 flow 迁移号**，升级无需手工迁移 identity DB 编号。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.5.2`。
+5. **不需要新配置。** 无新增 `config.yaml` 键、无新增环境变量、无新增 Python 依赖。
+6. **新 API 面（升级前知会）：**
+   - `GET /v1/projects/{projectId}/issue-task-counts`（只读）：`issueIds` 必填、逗号分隔、原始项最多 200、不得有空项、重复去重保留首次顺序（缺参 / 空值 / 空项 / 超限 / 未知或重复 query 参数 400）；响应 `{"items": [...], "missing_ids": [...]}` 按去重后请求顺序且两集合不交；`task_done` 复用 `phase_graph.TASK_COMPLETE_STATES`；可见但无任务的 Issue 给零计数；不可见 / 不存在 / 别的项目统一进 `missing_ids`（不区分、不泄露存在性）；权限同项目读（`issue:read`），只读、无 N+1、无新迁移。
+   - `PATCH /v1/identities/{uid}`（本人或 active owner）：请求体只认 `{"nickname": "<str>"}`（trim 后 ≤80 字符、不得含控制字符 / 换行、不得等于目标 uid；空串 = 清除，展示回落 `display_name`）；非本人且非该 agent 的 active owner ⇒ 403；目标不存在 ⇒ 404 `identity_not_found`（不创建身份）。
+   - `GET /v1/identities/{uid}` 与 `POST /v1/identities/resolve` 的投影新增 `nickname`；`display_name` 仍是 IdP / enrollment 真源，不被本字段改写。
+   - Post-loop 引用核验：`RunOutcome.tool_call_records` 把本轮调用轨迹带回普通回合；带目录分量的 path 引用 0 命中即判 MISSING（即便轨迹不可得）；新增 `KIND_COMMIT`（7–40 位十六进制、需同时含数字与 a–f 字母）用 `git cat-file -e` 验证，仓库不明确或缺失时保持不可判定而不是判缺失。
+7. **行为变化：** 人类飞书回合里 `send_message` 成功发到**当前 chat** 后，同一 chat 的 final 文本在该回合被抑制（结果记 `final_text_suppressed=True`，正文仍在结果里）；发到别的 chat、发送失败、判据异常或异常出口仍照常投递；牧笛回合语义不变（`suppress_reply` / `declare_closure` 不动）。普通回合的 post-loop 引用核验只落 critical 审计 + 一条 warning，**不改写已生成的回复**（保持既有口径）。owner 归属可见性（D2）等 0.5.1 边界不变。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.5.2；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
