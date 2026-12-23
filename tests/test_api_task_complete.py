@@ -1,7 +1,7 @@
 """Task 自完成 HTTP 契约测试（0.4.5 · #362）。
 
 真源：``docs/contracts/api-v1.yaml`` 的 ``/v1/tasks/{taskId}/complete`` +
-设计 ``design-0.4.5-task-complete-http.md`` §六 的 10 条验收标准。
+任务完成的 10 条验收标准。
 
 逐条落地：
 
