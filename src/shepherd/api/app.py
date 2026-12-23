@@ -4207,11 +4207,12 @@ class ApiApp:
     ) -> Response:
         """``PATCH /v1/projects/{projectId}/task-settings`` —— 改项目级 Task 设置（0.4.0）。
 
-        body 白名单六个字段：``task_key_mode``（``auto`` / ``off``）、
+        body 白名单七个字段：``task_key_mode``（``auto`` / ``off``）、
         ``task_key_prefix``（1–8 位大写字母/数字）、``task_key_padding``（批次段开启
         1–6 / 关闭 0–6）、``task_key_batch_segment``（bool，默认 true；057 · #359）、
-        ``task_required``（bool）、``auto_resolve_on_last_task``（bool）。至少一个；
-        未知字段 400 ``unknown_body_field``。权限 ``project:update`` = maintainer。
+        ``task_required``（bool）、``auto_resolve_on_last_task``（bool）、
+        ``claim_identity``（``agent`` 默认 / ``owner`` 代领；0.5.1 · #378）。
+        至少一个；未知字段 400 ``unknown_body_field``。权限 ``project:update`` = maintainer。
         """
         body = dict(request.body or {})
         extra = sorted(set(body) - set(flow_commands.TASK_SETTINGS_FIELDS))
@@ -4242,6 +4243,9 @@ class ApiApp:
                 if "auto_resolve_on_last_task" in body
                 else None
             ),
+            claim_identity=(
+                body["claim_identity"] if "claim_identity" in body else None
+            ),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
@@ -4269,6 +4273,7 @@ class ApiApp:
                 ),
                 "task_required": bool(data.get("task_required")),
                 "auto_resolve_on_last_task": bool(data.get("auto_resolve_on_last_task")),
+                "claim_identity": str(data.get("claim_identity") or "agent"),
                 "changed": bool(data.get("changed")),
                 "created_at_ms": db_access.local_ms(str(data.get("created_at") or "")),
             },
@@ -5755,6 +5760,8 @@ _CLAIM_FIELDS: tuple[str, ...] = (
     "lease_expires_at_ms",
     "state",
     "run_token",
+    # 0.5.1 · #378：owner 代领时的责任 owner 快照（agent 模式为空串）
+    "on_behalf_uid",
 )
 #: ``DELETE /v1/claims/{claimId}`` 的回执（契约只写了 ``200: ok``，没有 schema）。
 _CLAIM_RELEASE_FIELDS: tuple[str, ...] = ("claim_id", "task_id", "reason", "state")

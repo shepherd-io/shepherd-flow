@@ -504,7 +504,15 @@ paths:
           允许 legacy 读取，不追溯失败）；
         - `auto_resolve_on_last_task` —— 默认 **ON**（053 · 0.4.0）：最后一个 Task
           收口时由系统 actor 触发 `in_progress -> resolved`（仍过
-          `require_resolution_ready()` 守卫；被 gate 阻塞则保持 `in_progress`）。
+          `require_resolution_ready()` 守卫；被 gate 阻塞则保持 `in_progress`）；
+        - `claim_identity` —— `agent`（默认：任务责任单位 = 领取的智能体凭据 uid，
+          旧行为不变）/ `owner`（任务责任单位 = 智能体的责任主体 owner：claim 接受
+          `assignee in (uid, owner_uid)`，`task_claims.on_behalf_uid` 记 owner 快照，
+          `flow_tasks.assignee` 与 `issues.first_owner_uid` 写 owner uid；同一 owner 下
+          任意 active 绑定智能体都可代领 / 代完成，legacy / 未绑定 / owner 不一致
+          fail closed）。切换设置不改写存量 Task 的 `assignee`：已有 active claim 保持
+          fence 身份，新 claim 按新策略；`owner -> agent` 后已写为 owner 的 Task 需
+          maintainer 改派或先切回 `owner`。
 
 
         body 至少给一个字段，白名单之外 ⇒ 400 `unknown_body_field`；与当前值全部相同 ⇒
@@ -6423,6 +6431,17 @@ components:
             最后一个 Task 收口时自动把 Issue 从 `in_progress` 推到 `resolved`
             （053 · 0.4.0；默认 **ON**）。仍只在 `require_resolution_ready()` 通过时由
             系统触发；被 gate 阻塞则保持 `in_progress`。缺列 / 脏值读侧兜底为 ON。
+        claim_identity:
+          type: string
+          enum: [agent, owner]
+          default: agent
+          description: >-
+            项目级 claim 身份策略（0.5.1 · #378）—— `agent`（默认）任务责任单位是
+            领取的智能体凭据 uid；`owner` 任务责任单位是智能体的责任主体（active
+            归属 owner）：`flow_tasks.assignee` / `issues.first_owner_uid` 写 owner，
+            `task_claims.on_behalf_uid` 记 owner 快照，同一 owner 下任意 active 绑定
+            智能体都可代领 / 代完成。缺列 / 脏值读侧兜底为 `agent`。切换不改写存量
+            Task 的 `assignee`（`owner -> agent` 后需改派或切回 `owner`）。
 
     ProjectTaskSettingsInput:
       type: object
@@ -6447,6 +6466,11 @@ components:
           type: boolean
         auto_resolve_on_last_task:
           type: boolean
+        claim_identity:
+          type: string
+          enum: [agent, owner]
+          description: >-
+            0.5.1 · #378：项目级 claim 身份策略 —— `agent`（默认）/ `owner`（代领）。
         review_required:
           type: boolean
           description: >-
@@ -6473,6 +6497,7 @@ components:
         - task_key_batch_segment
         - task_required
         - auto_resolve_on_last_task
+        - claim_identity
         - changed
       properties:
         id: {type: string}
@@ -6486,6 +6511,7 @@ components:
         task_key_batch_segment: {type: boolean}
         task_required: {type: boolean}
         auto_resolve_on_last_task: {type: boolean}
+        claim_identity: {type: string, enum: [agent, owner]}
         changed: {type: boolean}
         created_at_ms: {type: integer}
 
@@ -7736,6 +7762,10 @@ components:
         lease_expired: {type: boolean}
         holder_uid: {type: string}
         holder_agent_id: {type: string}
+        on_behalf_uid:
+          type: string
+          description: >-
+            owner 代领时的责任 owner 快照（0.5.1 · #378）；`agent` 模式 / 存量行为空串
         claimed_at_ms: {type: integer}
         released_at_ms: {type: [integer, "null"]}
         release_reason: {type: string}
@@ -7816,6 +7846,11 @@ components:
         fence: {type: integer}
         lease_expires_at_ms: {type: integer}
         state: {type: string}
+        on_behalf_uid:
+          type: string
+          description: >-
+            owner 代领时的责任 owner 快照（0.5.1 · #378）；`agent` 模式为空串。
+            `claim.uid` 仍是智能体凭据 uid（租约 / fence / 接管按它判）
         run_token:
           type: string
           description: 短 TTL，绑定 run + fence；执行期内所有写操作用它

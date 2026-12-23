@@ -1,0 +1,46 @@
+-- 060: 项目级 claim 身份策略（0.5.1 · #378，设计 D3）
+-- Claim identity policy · projects.claim_identity / task_claims.on_behalf_uid
+--
+-- 对应设计：0.5.1 项目级 claim 身份策略（agent 默认 / owner 代领，见 docs/design/agent-ownership.md §十二）
+--           docs/design/agent-ownership.md（claim_identity 与切换语义）
+--           docs/contracts/api-v1.yaml（Project / ProjectTaskSettings* / Claim /
+--             TaskExecutionClaim）
+-- 对应代码：src/shepherd/flow/claim_identity.py（合法值 / 读侧兜底）
+--           src/shepherd/flow/commands.py（claim / complete_task / update_task_settings）
+--           src/shepherd/flow/db.py（_RUNTIME_COLUMN_DDL 自愈同构）
+--           src/shepherd/api/app.py（task-settings 写入 + _CLAIM_FIELDS 投影）
+--           src/shepherd/api/reads.py（Project / TaskExecutionClaim 投影）
+--
+-- requires-table: projects, task_claims
+--
+-- 为什么需要：
+--   * 有些项目任务责任单位是 owner 本人（人）而不是领单的那个智能体分身。
+--     项目级设置切换两种口径，默认 agent = 既有语义逐字不变。
+--
+-- 口径：
+--   * ``projects.claim_identity``：``agent``（默认）/ ``owner``。缺列 / 脏值读侧兜底
+--     ``agent``（不猜 owner）。写入口 = PATCH /v1/projects/{projectId}/task-settings
+--     （maintainer · project:update），事件复用 project.task_settings_changed。
+--   * ``task_claims.on_behalf_uid``：owner 代领时的责任 owner 快照（默认空串 = agent
+--     模式 / 存量行）。``claim.uid`` 仍是智能体凭据 uid（租约 / fence / 接管 /
+--     start_run gate 3 都按它判）。
+--   * owner 模式下 flow_tasks.assignee 与 issues.first_owner_uid 写 owner uid；
+--     agent 模式写 subject.uid（旧行为）。切换设置不改写存量 Task 的 assignee：
+--     已有 active claim 保持 fence 身份，新 claim 按新策略；owner -> agent 后已写为
+--     owner 的 Task 需 maintainer 改派或先切回 owner。
+--   * 🔴 不带 CHECK（与 052 / 053 / 058 同纪律：ALTER TABLE 只补列、不重跑表级约束）
+--     ⇒ 合法值由 flow/claim_identity.py 写侧校验、读侧兜底。
+--   * 不新增索引：claim 判定按项目 id 点查 projects 主键；task_claims 查询不按
+--     on_behalf_uid 过滤。
+--   * 存量行不回填：历史项目 claim_identity='agent'，历史 claim on_behalf_uid=''。
+--
+-- 旧库兼容：ADD COLUMN 重复执行会 duplicate column ⇒ 由 flow/db.py 的「先查列再
+--   ALTER」闸门（``_RUNTIME_COLUMN_DDL``）与 MigrationRunner 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 ``flow/db.py::ensure_schema()`` 自愈
+--      （老库两列都走 ``_RUNTIME_COLUMN_DDL``；新鲜库 projects.claim_identity 同样由
+--      该清单 ALTER 补列，task_claims.on_behalf_uid 同时写在 CREATE TABLE 表尾，列序与
+--      ALTER 追加结果一致）。本文件是同一件事的可审阅契约与 repair 基线 ——
+--      **改一处要改两处**（两处 DDL 逐列一致）。
+
+ALTER TABLE projects ADD COLUMN claim_identity TEXT NOT NULL DEFAULT 'agent';
+ALTER TABLE task_claims ADD COLUMN on_behalf_uid TEXT NOT NULL DEFAULT '';

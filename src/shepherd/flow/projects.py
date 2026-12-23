@@ -46,6 +46,7 @@ from typing import Optional
 
 from .. import paths as _paths
 from . import db as _flow_db
+from . import claim_identity as _claim_identity
 from . import task_keys as _task_keys
 from . import task_lifecycle as _task_lifecycle
 
@@ -177,6 +178,9 @@ class Project:
     #: ``resolved``（默认 **ON**；仍只在 ``require_resolution_ready()`` 通过时触发，
     #: 被 gate 阻塞则保持 ``in_progress``）。老行 / 非法值走读侧兜底。
     auto_resolve_on_last_task: bool = _task_lifecycle.DEFAULT_AUTO_RESOLVE_ON_LAST_TASK
+    #: 0.5.1 · #378：项目级 claim 身份策略 —— ``agent``（默认，旧行为）/ ``owner`` 代领。
+    #: 老行 / 缺列 / 非法值读侧兜底为 ``agent``。
+    claim_identity: str = "agent"
 
     @property
     def label(self) -> str:
@@ -454,6 +458,7 @@ def _row_to_project(row: sqlite3.Row) -> Project:
         task_key_batch_segment=_task_keys.task_key_batch_segment_of(row),
         task_required=_task_keys.task_required_of(row),
         auto_resolve_on_last_task=_task_lifecycle.auto_resolve_on_last_task_of(row),
+        claim_identity=_claim_identity.claim_identity_of(row),
     )
 
 

@@ -699,6 +699,10 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_identity_ownership.py \
 # #377 身份读面（active owner 投影 / revoked·unbound·human·app 空串 / 批量解析
 # 顺序·去重·上限 200·非法 body / D2 全局可见 / 只读不建库 / owner-only 端点不变）
 PYTHONPATH=$PWD/src python -m pytest tests/test_api_identity_owner_surface.py -q
+# #378 项目级 claim 身份策略（agent 默认不变 / owner 代领 / legacy·未绑定 fail closed /
+# 同 owner 任意 active 智能体可 claim·complete / agent 模式不能按 owner 代领 /
+# start_run 仍只认 claim.uid / 设置事件与读面投影 / 迁移 060 窗口）
+PYTHONPATH=$PWD/src python -m pytest tests/test_claim_identity.py -q
 ```
 
 测试覆盖（`tests/test_identity_ownership.py`）：请求幂等、token 不落明文（逐表逐列 + 库文件与 WAL 原始字节）、惰性过期拒绝、非目标 owner 拒绝、重复 confirm 幂等、撤销后 revision 递增与旧 revision 判据失效、授权完整替换与事件条数、授权清单边界（未知 / 永不授予 / 身份维度不符）、老库重复初始化。
@@ -718,3 +722,50 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_api_identity_owner_surface.py -q
 1. `identity.db` 里四张表存在，且 `agent_ownership_events` 有 `reason` 列；
 2. 一次完整的 request → confirm → revoke，`list_events` 依次出现 `request` / `confirm` / `revoke`，revision 从 1 走到 3；
 3. 任何一次 `request_binding` 的返回值里的 token 在库里搜不到原文。
+
+---
+
+## 十二、项目级 `claim_identity` 与任务责任单位（0.5.1 · #378 · 迁移 060）
+
+归属关系解决「这个智能体是谁的」，**不**自动决定「这条 Task 算谁的责任」。任务责任单位
+由项目级设置 `projects.claim_identity` 显式选择（默认 `agent`，既有语义逐字不变）：
+
+- **`agent`（默认）**：任务责任单位 = 领取的智能体凭据 uid。
+  - `claim()` gate 4 只接受 `flow_tasks.assignee == subject.uid`；
+  - `task_claims.uid` / `flow_tasks.assignee` / `issues.first_owner_uid` 都是智能体 uid；
+  - `task_claims.on_behalf_uid` 为空串；
+  - `complete_task` developer fallback 只认 `assignee == own.uid`（同 owner 的 sibling
+    智能体不算 —— owner 归属不授予「代完成」）。
+- **`owner`（代领）**：任务责任单位 = 智能体的责任主体（**active** 归属绑定的 owner）。
+  - `claim()` gate 4 接受 `assignee in (subject.uid, subject.owner_uid)`，owner 取自核验后的
+    `Subject.owner_uid`（active 绑定），**不取** legacy `agent_keys.owner_uid` 自述；
+    legacy / 未绑定智能体 fail closed（`owner_unknown`）。
+  - 新 claim 行写 `on_behalf_uid = owner`；`claim.uid` 仍是智能体凭据 uid —— 租约 / fence /
+    接管 / `start_run` gate 3 都按 `claim.uid` 判，同 owner 的另一个智能体拿着别人的
+    `claim_id` 也不能 `start_run`。
+  - `flow_tasks.assignee` 与 `issues.first_owner_uid`（含无经办人时的自动指派）写 owner uid
+    （看板显示人）。
+  - `complete_task` developer fallback 接受 `assignee == own.owner_uid`：同一 owner 下任意
+    **active 绑定**的智能体都可代领 / 代完成（D3，不限制到单个智能体）；同时保留
+    `assignee == own.uid` 通道。
+  - 读面：`task_claims.on_behalf_uid` 投影到 `Claim.on_behalf_uid` 与
+    `TaskExecutionClaim.on_behalf_uid`；事件 `on_behalf` 已有 owner，不新增字段。
+
+**写入入口**：`PATCH /v1/projects/{projectId}/task-settings`（maintainer · `project:update`），
+body 字段 `claim_identity`（`agent` / `owner`，非法值 400），事件复用
+`project.task_settings_changed`（payload `from` / `to` 含该字段）。
+
+**切换语义**：切换设置**不改写存量 Task 的 `assignee`**，也不改已有 active claim 的
+`uid` / `on_behalf_uid` / `fence` 身份。
+
+- `agent -> owner`：新 claim 按新策略（`assignee == owner` 或空可领，写 owner uid）。
+- `owner -> agent`：已写为 owner 的 Task 在 agent 模式下**不能**由智能体领取 / 完成
+  （`assignee=owner != subject.uid`）—— 需 maintainer 改派，或先把项目切回 `owner`。
+
+**与 `X-Shepherd-Acting-As` 的边界**（ADR 2026-12-13）：请求头 `X-Shepherd-Acting-As: owner`
+仍然只影响项目角色 / 授权（以 owner 身份执行项目动作），**不改变任务责任**；任务责任
+只由项目级 `claim_identity` 决定。
+
+**迁移 060**：`projects.claim_identity TEXT NOT NULL DEFAULT 'agent'` +
+`task_claims.on_behalf_uid TEXT NOT NULL DEFAULT ''`；读侧缺列 / 脏值一律兜底
+`agent` / 空串（`flow/claim_identity.py` / `_row_text`）。
