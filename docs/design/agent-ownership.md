@@ -209,6 +209,22 @@ P2a 落前五条（申请 / 查询绑定 / 查询请求 / 确认 / 拒绝），P
 
 P2b 两条的可见性与语义：
 
+- **身份读面的 owner 投影（#377 · D2）**：owner 是责任关系，不是隐私关系 ——
+  `GET /v1/identities/{uid}` 与 `POST /v1/identities/resolve` 对所有**已登录**调用者
+  返回 `owner_uid` 与 `owner_display_name`（owner 的 `identities.display_name`），
+  不按项目或调用者裁剪。
+  - 只有 `kind == "agent"` 且 `agent_ownership` 为 **active** 才有值；revoked /
+    unbound / 不存在 / 人类 / app ⇒ 两个字段都是空串（响应形状始终带这两个字段，
+    含 `exists:false` 最小投影）。
+  - 数据源是 active `agent_ownership`（只读 helper），**不回退**到 legacy
+    `agent_keys.owner_uid` 自述；读面只读、不建库、不建身份。
+  - 批量解析 `POST /v1/identities/resolve`：请求体只认 `{"uids": [...]}`（非空数组、
+    最多 200 项、每项非空字符串，非法输入 400）；重复 uid 去重并保留首次出现顺序；
+    响应 `{"identities": [...]}` 与去重后顺序逐项对齐，每项与 detail 同形状。
+    只读路由，不走写侧审批 / 幂等。
+  - 边界：本决定只打开 **owner 归属读面**。归属申请明细、`grants`、撤销 / 授权管理的
+    既有 owner-only 权限不变（见上表 `GET /v1/agents/{agentUid}/ownership`、
+    `GET /v1/owners/{ownerUid}/agents`）。
 - **撤销**：`status` 置 `revoked` 且 `revision += 1`，撤销前的旧凭据在下一次业务请求
   即被 `binding_revoked` 拦住（不需要逐一吊销 key）；重新启用走完整的
   `request` → `confirm`（换绑重置授权集合）。请求体**可选**，只认 `reason`
@@ -680,6 +696,9 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_api_ownership.py \
   tests/test_api_ownership_errors.py tests/test_api_contract_conformance.py -q
 PYTHONPATH=$PWD/src python -m pytest tests/test_identity_ownership.py \
   tests/test_cli_ownership.py -q
+# #377 身份读面（active owner 投影 / revoked·unbound·human·app 空串 / 批量解析
+# 顺序·去重·上限 200·非法 body / D2 全局可见 / 只读不建库 / owner-only 端点不变）
+PYTHONPATH=$PWD/src python -m pytest tests/test_api_identity_owner_surface.py -q
 ```
 
 测试覆盖（`tests/test_identity_ownership.py`）：请求幂等、token 不落明文（逐表逐列 + 库文件与 WAL 原始字节）、惰性过期拒绝、非目标 owner 拒绝、重复 confirm 幂等、撤销后 revision 递增与旧 revision 判据失效、授权完整替换与事件条数、授权清单边界（未知 / 永不授予 / 身份维度不符）、老库重复初始化。

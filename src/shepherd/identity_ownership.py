@@ -384,6 +384,41 @@ def binding_of(agent_uid: str, *, path: str | None = None) -> Ownership | None:
         guard.close_quietly(conn)
 
 
+def bindings_of(
+    agent_uids: Iterable[str],
+    *,
+    path: str | None = None,
+) -> dict[str, Ownership]:
+    """批量按 uid 读归属事实（任何状态都返回；**只读、不建库**）。
+
+    #377：身份读面（``GET /v1/identities/{uid}`` / ``POST /v1/identities/resolve``）
+    的 owner 字段来源。账本 / 表缺失 ⇒ ``{}``；查不到的 uid **不在结果里**，
+    调用方投影空串，不伪造、不回退到 legacy ``agent_keys.owner_uid``。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    wanted = sorted({str(uid or "").strip() for uid in agent_uids if str(uid or "").strip()})
+    if not wanted:
+        return {}
+    conn = open_identity_db(path)
+    if conn is None:
+        return {}
+    try:
+        if not guard.has_table(conn, "agent_ownership"):
+            return {}
+        placeholders = ", ".join("?" for _ in wanted)
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM agent_ownership WHERE agent_uid IN ({placeholders})",
+                tuple(wanted),
+            ).fetchall()
+        except sqlite3.Error:  # 脏表按「查不到」处理，不打断读面
+            return {}
+        return {str(row["agent_uid"]): _ownership_from_row(row) for row in rows}
+    finally:
+        guard.close_quietly(conn)
+
+
 def agents_of(
     owner_uid: str,
     *,

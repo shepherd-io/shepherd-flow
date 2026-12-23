@@ -220,6 +220,99 @@ def _binding_from_row(row: sqlite3.Row) -> Binding:
     )
 
 
+# ── 只读取数（绝不建库）· Read-only lookups ────────────────────────────
+#
+# 读接口（``GET /v1/identities/{uid}`` / ``POST /v1/identities/resolve``）**只能读**：
+# ``IdentityStore`` 的连接会 ``CREATE TABLE IF NOT EXISTS``，在路径缺失时甚至会建库。
+# 下面几个函数走只读连接，账本 / 表缺失一律按「查不到」处理（调用方投影 exists:false）。
+
+
+def open_ledger_readonly(path: str | None = None) -> sqlite3.Connection | None:
+    """只读打开**已存在**的身份账本（绝不建库）；不存在 / 打不开 ⇒ ``None``。
+
+    ``mode=ro`` 优先；WAL 边车缺失时回退 ``mode=rw`` + ``PRAGMA query_only=ON``
+    （与 ``identity_lookup`` 同一做法）。连接由调用方 close。
+    """
+    resolved = os.path.abspath(os.path.expanduser(path or get_identity_db_path()))
+    if not os.path.isfile(resolved):
+        return None
+    for mode in ("ro", "rw"):
+        try:
+            conn = sqlite3.connect(f"file:{resolved}?mode={mode}", uri=True, timeout=5.0)
+        except sqlite3.Error:
+            continue
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only=ON")
+        except sqlite3.Error:
+            conn.close()
+            return None
+        return conn
+    return None
+
+
+def read_identities(
+    conn: sqlite3.Connection | None, uids: Iterable[str]
+) -> dict[str, Identity]:
+    """按 uid 批量读身份行（只读；归一化后的 uid → ``Identity``）。
+
+    与 :meth:`IdentityStore.get_identity` 同口径：形状不合格的输入跳过（不抛错），
+    表缺失 / 查询失败 ⇒ 空字典（调用方按 ``exists:false`` 处理，不伪造）。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    if conn is None or not guard.has_table(conn, "identities"):
+        return {}
+    wanted: dict[str, None] = {}
+    for raw in uids:
+        try:
+            wanted[identity.normalize_uid(raw)] = None
+        except identity.IdentityError:
+            continue
+    if not wanted:
+        return {}
+    placeholders = ", ".join("?" for _ in wanted)
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM identities WHERE uid IN ({placeholders})",
+            tuple(wanted),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {str(row["uid"]): _identity_from_row(row) for row in rows}
+
+
+def read_account_bindings(
+    conn: sqlite3.Connection | None, uids: Iterable[str]
+) -> dict[str, list[Binding]]:
+    """按 uid 批量读**有效**账号绑定（``revoked_at IS NULL``；排序同 ``list_bindings``）。"""
+    from shepherd.flow import _sqlite_guard as guard
+
+    if conn is None or not guard.has_table(conn, "account_bindings"):
+        return {}
+    wanted: dict[str, None] = {}
+    for raw in uids:
+        try:
+            wanted[identity.normalize_uid(raw)] = None
+        except identity.IdentityError:
+            continue
+    if not wanted:
+        return {}
+    placeholders = ", ".join("?" for _ in wanted)
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM account_bindings WHERE uid IN ({placeholders})"
+            " AND revoked_at IS NULL ORDER BY channel, claim, external_id",
+            tuple(wanted),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    grouped: dict[str, list[Binding]] = {}
+    for row in rows:
+        grouped.setdefault(str(row["uid"]), []).append(_binding_from_row(row))
+    return grouped
+
+
 # ── Schema ────────────────────────────────────────────────────────────
 
 _SCHEMA = (

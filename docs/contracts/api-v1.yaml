@@ -280,10 +280,70 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/identities/resolve:
+    post:
+      tags: [read]
+      summary: 批量身份只读解析（uids → 同形状身份投影数组；不建号、不建库、不写库）
+      description: |
+        #377：一次查多个人 / 智能体的身份与归属，供门户列表与看板批量展示。
+        任意已登录调用者可用（D2：owner 是责任关系，不按项目或调用者裁剪）。
+        只读路由 —— **不走写侧审批 / 幂等**。
+
+        - 请求体只认 `{"uids": ["...", ...]}`：必须是**非空数组**、**最多 200 项**、
+          每项**非空字符串**；形状不对 ⇒ 400 `invalid_argument`（`uids_required` /
+          `uids_too_many` / `uid_invalid` / `unknown_body_field` / `malformed_json_body`）
+        - 重复 uid 去重并**保留首次出现顺序**
+        - 响应 `{"identities": [...]}` 与请求去重后顺序逐项对齐；每项与
+          `GET /v1/identities/{uid}` 同形状（含 `owner_uid` / `owner_display_name`）；
+          不存在者返回 `exists:false` 最小投影（`status: never_provisioned`）
+        - 只读：不建库、不创建身份、不写库
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uids]
+              additionalProperties: false
+              properties:
+                uids:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items: {type: string}
+                  description: 待解析的 uid 列表（非空字符串；重复项去重并保留首次出现顺序）
+      responses:
+        "200":
+          description: ok（数组顺序与请求去重后顺序一致）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [identities]
+                properties:
+                  identities:
+                    type: array
+                    items: {$ref: "#/components/schemas/IdentityProjection"}
+        "400":
+          description: 请求体不是 JSON 对象 / 缺 uids / 空数组 / 超过 200 项 / 项不是非空字符串 / 未知字段
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
   /v1/identities/{uid}:
     get:
       tags: [read]
       summary: 身份只读查询（不创建身份、绑定或凭据）
+      description: |
+        #377（D2）：`kind == "agent"` 且 `agent_ownership` 为 **active** 时返回
+        `owner_uid` 与 `owner_display_name`（owner 的 `identities.display_name`）；
+        无 active 绑定 / revoked / unbound / 不存在 / 人类 / app ⇒ 两者都是空串。
+        响应形状**始终带这两个字段**（含 `exists:false` 的最小投影）。
+
+        任意已登录调用者可读（owner 归属是责任关系，不按项目或调用者裁剪）；
+        归属申请明细与 grants 仍在原有的 owner-only 端点
+        （`GET /v1/agents/{agentUid}/ownership`、`GET /v1/owners/{ownerUid}/agents`）。
       parameters:
         - name: uid
           in: path
@@ -296,7 +356,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [exists, uid]
+                required: [exists, uid, owner_uid, owner_display_name]
                 properties:
                   exists: {type: boolean}
                   uid: {type: string}
@@ -304,6 +364,12 @@ paths:
                   status: {type: string}
                   handle: {type: string}
                   display_name: {type: string}
+                  owner_uid:
+                    type: string
+                    description: agent 的当前 active owner uid；无 active 绑定 / 非 agent / 不存在 ⇒ 空串
+                  owner_display_name:
+                    type: string
+                    description: owner 的 `identities.display_name`（查不到 ⇒ 空串，不伪造）
                   bindings:
                     type: array
                     items:
@@ -6229,6 +6295,39 @@ components:
           enum: [active, never_provisioned]
         handle: {type: string}
         display_name: {type: string}
+
+    IdentityProjection:
+      type: object
+      required: [exists, uid, owner_uid, owner_display_name]
+      description: |
+        身份只读投影（`GET /v1/identities/{uid}` 与 `POST /v1/identities/resolve`
+        的数组项同形状）。`exists:false` 是最小投影（只有 `exists` / `uid` /
+        `status: never_provisioned` / 空 `bindings` / 两个空 owner 字段）；
+        `owner_uid` 只取 active `agent_ownership`，`owner_display_name` 取 owner 的
+        `identities.display_name`（查不到 ⇒ 空串，不伪造）。
+      properties:
+        exists: {type: boolean}
+        uid: {type: string}
+        kind: {type: string}
+        status: {type: string}
+        handle: {type: string}
+        display_name: {type: string}
+        owner_uid:
+          type: string
+          description: agent 的当前 active owner uid；无 active 绑定 / 非 agent / 不存在 ⇒ 空串
+        owner_display_name:
+          type: string
+          description: owner 的 `identities.display_name`（查不到 ⇒ 空串，不伪造）
+        bindings:
+          type: array
+          items:
+            type: object
+            properties:
+              channel: {type: string}
+              claim: {type: string}
+              external_id: {type: string}
+              label: {type: string}
+              scope: {type: string}
 
     AgentEnrollment:
       type: object

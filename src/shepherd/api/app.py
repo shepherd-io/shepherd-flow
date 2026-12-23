@@ -71,6 +71,9 @@ _ENROLLMENT_IDENTITY_FIELDS: frozenset[str] = frozenset(
 
 _TEMPLATE_PARAM = re.compile(r"\{([^/}]+)\}")
 
+#: ``POST /v1/identities/resolve`` 单次最多解析的 uid 数（#377）。
+IDENTITY_RESOLVE_MAX = 200
+
 #: OpenAPI ``paths`` 下允许出现的方法键（用来从契约里枚举操作）。
 _HTTP_METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 
@@ -152,6 +155,10 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     #: 「这个人开通了没有」。排在 ``/v1/identities/{uid}`` 之前 —— 后者是单段通配，
     #: 放前面会把 ``lookup`` 当成一个 uid（静默 200 exists:false，比报错更坏）。
     RouteSpec("GET", "/v1/identities/lookup", "identity_lookup"),
+    #: #377 · 批量身份解析（**只读**）：``{"uids": [...]}`` → 同形状身份投影数组
+    #: （含 ``owner_uid`` / ``owner_display_name``）。任意已登录调用者可用（D2）；
+    #: 不进写侧审批 / 幂等。与 lookup 同理排在单段通配之前。
+    RouteSpec("POST", "/v1/identities/resolve", "identity_resolve", body_required=True),
     #: 身份只读查询（**绝不建号**）：门户用它确认「这个人开通了没有」。
     RouteSpec("GET", "/v1/identities/{uid}", "identity_detail"),
     # 契约外（未进 api-v1.yaml）：状态语义自查表。刻意保留，并在一致性测试里
@@ -871,6 +878,11 @@ class ApiApp:
             if spec.handler == "identity_detail":
                 self._authenticate(conn, headers)
                 return self._identity_detail(params.get("uid", ""), request_id)
+            if spec.handler == "identity_resolve":
+                # #377 · 只读路由：鉴权与 identity_detail 同级（任意已登录调用者，
+                # D2 全局可见），不走写侧审批 / 幂等。
+                self._authenticate(conn, headers)
+                return self._identity_resolve(body, request_id)
             if spec.handler == "status_semantics":
                 self._authenticate(conn, headers)
                 return _json(200, status_semantics.payload())
@@ -1093,33 +1105,129 @@ class ApiApp:
         return _json(200, result.to_payload())
 
     def _identity_detail(self, uid: str, request_id: str) -> Response:
-        """``GET /v1/identities/{uid}`` —— 纯读：身份状态 + 通信绑定，不创建任何东西。"""
-        from shepherd.identity_store import IdentityStore, get_identity_db_path
+        """``GET /v1/identities/{uid}`` —— 纯读：身份状态 + 通信绑定 + 当前归属。
 
-        store = IdentityStore(get_identity_db_path())
+        #377（D2）：``kind == "agent"`` 且 ``agent_ownership`` 为 **active** 时，
+        响应带 ``owner_uid`` 与 ``owner_display_name``（owner 的
+        ``identities.display_name``）；其余情况两者都是空串。**所有已登录调用者**
+        都可读（不按项目 / 调用者裁剪），但只有这两个字段 —— 归属申请明细、
+        grants 仍在原有的 owner-only 端点上。
+        """
+        del request_id
+        return _json(200, self._identity_projections([uid])[0])
+
+    def _identity_resolve(self, body: bytes | None, request_id: str) -> Response:
+        """``POST /v1/identities/resolve`` —— 批量只读解析（#377）。
+
+        请求体只认 ``{"uids": [...]}``：必须是非空数组、最多 200 项、每项非空
+        字符串；重复 uid 去重并保留首次出现顺序；非法输入一律 400。响应
+        ``{"identities": [...]}`` 与请求去重后顺序逐项对齐，每项与
+        ``GET /v1/identities/{uid}`` 同形状（含 ``owner_uid`` /
+        ``owner_display_name``），不存在者给 ``exists:false`` 最小投影。
+
+        只读：不建库、不建身份、不写库；不走写侧审批 / 幂等。
+        """
+        del request_id
+        payload = _require_json_object(body or b"")
+        unknown = sorted(field for field in payload if field != "uids")
+        if unknown:
+            raise errors.invalid_argument("unknown_body_field", field=unknown[0])
+        raw_uids = payload.get("uids")
+        if not isinstance(raw_uids, list) or not raw_uids:
+            raise errors.invalid_argument("uids_required")
+        if len(raw_uids) > IDENTITY_RESOLVE_MAX:
+            raise errors.invalid_argument(
+                "uids_too_many", max=IDENTITY_RESOLVE_MAX, count=len(raw_uids)
+            )
+        uids: list[str] = []
+        seen: set[str] = set()
+        for item in raw_uids:
+            if not isinstance(item, str) or not item.strip():
+                raise errors.invalid_argument("uid_invalid")
+            uid = item.strip()
+            if uid in seen:
+                continue
+            seen.add(uid)
+            uids.append(uid)
+        return _json(200, {"identities": self._identity_projections(uids)})
+
+    def _identity_projections(self, uids: list[str]) -> list[dict[str, Any]]:
+        """按请求顺序返回身份投影（两个读端点共用的唯一投影）。
+
+        数据源全部**只读**（不建库、不建表、不写库）：身份行 + 有效账号绑定来自
+        身份账本；``owner_uid`` 只取 active ``agent_ownership``（``bindings_of``），
+        ``owner_display_name`` 取 owner 的 ``identities.display_name``。**不回退**
+        到 legacy ``agent_keys.owner_uid`` 自述。账本 / 表 / uid 缺失一律按
+        ``exists:false`` 最小投影，不猜不伪造。
+        """
+        from shepherd import identity
+        from shepherd import identity_store as id_store
+
+        normalized: dict[str, str] = {}
+        for raw in uids:
+            try:
+                normalized[raw] = identity.normalize_uid(raw)
+            except identity.IdentityError:
+                continue
+
+        conn = id_store.open_ledger_readonly()
         try:
-            ident = store.get_identity(uid)
-            bindings = []
-            if ident is not None:
-                bindings = [
-                    {"channel": b.channel, "claim": b.claim, "external_id": b.external_id,
-                     "label": b.label, "scope": b.scope}
-                    for b in store.list_bindings(ident.uid)
-                ]
+            identities = id_store.read_identities(conn, normalized.values())
+            bindings = id_store.read_account_bindings(conn, identities.keys())
         finally:
-            store.close()
-        if ident is None:
-            return _json(200, {"exists": False, "uid": uid,
-                               "status": "never_provisioned", "bindings": []})
-        return _json(200, {
-            "exists": True,
-            "uid": ident.uid,
-            "kind": ident.kind,
-            "status": ident.status,
-            "handle": ident.handle,
-            "display_name": ident.display_name,
-            "bindings": bindings,
-        })
+            if conn is not None:
+                guard.close_quietly(conn)
+
+        agent_uids = [
+            uid for uid, ident in identities.items() if str(ident.kind or "").lower() == "agent"
+        ]
+        ownerships = ownership.bindings_of(agent_uids, path=id_store.get_identity_db_path())
+        owners = {
+            uid: binding.owner_uid
+            for uid, binding in ownerships.items()
+            if str(binding.status or "").lower() == "active" and binding.owner_uid
+        }
+        owner_names = ownership.display_names_of(owners.values()) if owners else {}
+
+        projections: list[dict[str, Any]] = []
+        for raw in uids:
+            ident = identities.get(normalized.get(raw, ""))
+            if ident is None:
+                projections.append(
+                    {
+                        "exists": False,
+                        "uid": raw,
+                        "status": "never_provisioned",
+                        "bindings": [],
+                        "owner_uid": "",
+                        "owner_display_name": "",
+                    }
+                )
+                continue
+            owner_uid = owners.get(ident.uid, "")
+            projections.append(
+                {
+                    "exists": True,
+                    "uid": ident.uid,
+                    "kind": ident.kind,
+                    "status": ident.status,
+                    "handle": ident.handle,
+                    "display_name": ident.display_name,
+                    "bindings": [
+                        {
+                            "channel": b.channel,
+                            "claim": b.claim,
+                            "external_id": b.external_id,
+                            "label": b.label,
+                            "scope": b.scope,
+                        }
+                        for b in bindings.get(ident.uid, [])
+                    ],
+                    "owner_uid": owner_uid,
+                    "owner_display_name": owner_names.get(owner_uid, "") if owner_uid else "",
+                }
+            )
+        return projections
 
     def _portal_exchange(
         self,
@@ -7213,6 +7321,7 @@ __all__ = [
     "CONTRACT_RELPATH",
     "Config",
     "FORBIDDEN_PARAMS",
+    "IDENTITY_RESOLVE_MAX",
     "LEASE_SECONDS_MAX",
     "LEASE_SECONDS_MIN",
     "RELEASE_REASONS",
