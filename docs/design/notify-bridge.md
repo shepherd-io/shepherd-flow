@@ -7,8 +7,9 @@
 
 ## 一、职责边界
 
-- **只读内核**：读 `domain_events`（append-only）、`flow_tasks`、`issues`
-- **只写自己**：状态库 `notify.db`（游标 + 已发事件 + 失败计数），不碰 `flow.db`
+- **只读内核**：读 `domain_events`（append-only）、`flow_tasks`、`issues`、
+  `event_subscriptions`（只读订阅策略，不进内核库）
+- **只写自己**：状态库 `notify.db`（游标 + 已发事件 + 失败计数 + 显式订阅游标/已发明细），不碰 `flow.db`
 - **只发 id**：消息体只有事件类型、`event_id`、`task_id`、`story_id`，正文永远回内核取
 - **不管投递**：离线留存、重连补投、ACK 都是牧笛的职责
 
@@ -23,20 +24,61 @@
    `msg_id` 由事件确定 ⇒ 重试幂等；凭据决定发送方（桥自己的应用凭据）
 5. 成功后推进游标 + 记 `sent_events`；失败**不推进**，下一轮重试（保序、不丢）
 
+两种消费模式（D7 · 项目级）：
+
+- **内置默认模式**：项目在 `event_subscriptions` 没有任何行 ⇒ 沿用下面三～五节的
+  5 条规则与全局 `last_rowid` 游标（行为与之前完全一致）
+- **显式订阅模式**：项目存在任意订阅行（含 `paused` 与 `wake`）⇒ 只为该项目的
+  `mode=notify AND state=active` 订阅投递，**不再**跑内置 5 条规则
+
 ---
 
-## 三、收件人怎么定
+## 三、收件人怎么定（内置 5 条规则）
 
-- `task.dispatched` / `task.reassigned` → 新指派人（payload `assignee_uid`，退回任务当前 assignee）
-- `delivery.submitted` → 故事 owner（提交了要有人验收）
-- `acceptance.decided` → 任务 assignee（谁交付谁关心结论）
-- `claim.expired` → 原持有人（payload `holder_uid`）
+- `task.dispatched` / `task.reassigned` → 新指派人（真实 payload `to_uid`，
+  兼容旧键 `assignee_uid`，退回任务当前 assignee）
+- `delivery.submitted` → 故事 owner（提交了要有人验收）；任务 id 由 payload `task_id` 查
+  （事件的 `resource_id` 是交付单号，不能当任务 id）
+- `acceptance.decided` → 任务 assignee（谁交付谁关心结论）；任务 id 同上由 payload `task_id` 查
+- `claim.expired` → 原持有人（真实 payload `expired_uid`，兼容旧键 `holder_uid`）
 
 三条跳过规则：
 
 - 收件人 = 触发者本人 → 不推
 - 收件人没有牧笛映射 → 不推（它没接牧笛，推了也没人收）
 - 事件不在白名单 → 不推
+
+---
+
+## 三点五、显式事件订阅（4C · D7）
+
+项目在 `event_subscriptions`（`flow.db`，只读）有任意订阅行即进入显式订阅模式；
+桥**只写自己的** `notify.db`，不写 `flow.db`。
+
+- **订户与收件人**：收件人取订阅行的 `subscriber_uid`，经 `identity db` 的 Flute 绑定
+  解析为牧笛 uid；解析不到 ⇒ 永久跳过（记 `subscription_skipped`）并推进该订阅游标，
+  不堵后续事件
+- **匹配语义**：事件动作按 `event_types` 的 glob 匹配（`*` / `?`），`filters`（`resource_types`
+  与顶层 `payload` 精确匹配）—— 复用 `flow/subscriptions.py` 的 `pattern_matches` /
+  `matches_filters`，不在桥里另写一套语义
+- **`mode=wake`**：通知桥一律忽略（留给 4D）—— 不建游标、不推进、不发消息；
+  但这些行仍让项目进入显式订阅模式
+- **独立状态**（`notify.db` 新增表，不改旧表语义）：
+  - `subscription_cursors(subscription_id PK, project_id, epoch, cursor_event_id, updated_at_ms)`
+  - `subscription_sent(subscription_id, event_id, msg_id, sent_at_ms, PK(subscription_id, event_id))`
+  - `subscription_skipped(subscription_id, event_id, reason, at_ms, PK(subscription_id, event_id))`
+- **新订阅首次看到**：游标初始化到该订阅 `subscription.created` 事件的 id；找不到事件时
+  用 `created_at_ms` 时刻该项目的 max event id —— **绝不从 0 重放历史**
+- **`paused`**：不投递、游标不动；恢复（`active`）后从原游标追平
+- **epoch 变化**（reset-cursor）：取最新一条同 epoch 的 `subscription.cursor_reset` 的
+  payload `after_event_id` 重置游标并记录新 epoch，不重放 reset 之前的事件
+- **删除订阅**：不再投递；历史 `subscription_sent` 保留
+- **幂等 `msg_id`**：显式订阅仍用 26 字符 ULID 形态 —— 时间位取事件 `occurred_at_ms`，
+  后 80 位 = `sha256(f"{subscription_id}:{event_id}")` 前 10 字节；同一事件同一订阅
+  重试得同一 `msg_id`。发送前查 `subscription_sent`，已存在则只推进游标不重复 POST
+- **失败隔离**：每个订阅独立游标、独立重试 —— 某个订阅瞬时失败（网络 / 5xx）只停它自己，
+  其他订阅照常投递；永久失败（4xx 等）跳过并推进它的游标
+- **dry-run**：只预演，不推进游标、不写 `subscription_sent` / `subscription_cursors`
 
 ---
 
@@ -72,8 +114,12 @@ python -m shepherd.notify provision \
 python -m shepherd.notify once --dry-run   # 只看要发什么，不发
 python -m shepherd.notify once             # 推一轮
 python -m shepherd.notify run --interval 5 # 常驻
-python -m shepherd.notify status           # 游标 / 已发 / 失败
+python -m shepherd.notify status           # 游标 / 已发 / 失败 + 显式订阅游标列表
 ```
+
+`status` 输出 JSON 保留原字段（`cursor` / `sent` / `failed` / `permanent` /
+`oldest_failure_ms`），并追加 `subscriptions`: 每个显式订阅的
+`subscription_id` / `project_id` / `epoch` / `cursor` 列表（无订阅时为空数组）。
 
 配置在 `~/.shepherd/notify.json`（0600），包含牧笛地址与凭据；**agent_key 明文只出现一次**。
 

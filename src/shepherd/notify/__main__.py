@@ -119,9 +119,30 @@ def _provision(args) -> int:
     return 0
 
 
+def _subscription_cursors(conn: sqlite3.Connection) -> list[dict]:
+    """显式订阅的游标快照（notify.db 的 ``subscription_cursors``；无表 ⇒ 空列表）。"""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscription_cursors'"
+        ).fetchone()
+    except sqlite3.Error:
+        return []
+    if row is None:
+        return []
+    rows = conn.execute(
+        "SELECT subscription_id, project_id, epoch, cursor_event_id FROM subscription_cursors"
+        " ORDER BY subscription_id"
+    ).fetchall()
+    return [
+        {"subscription_id": r[0], "project_id": r[1], "epoch": int(r[2]), "cursor": int(r[3])}
+        for r in rows
+    ]
+
+
 def _status(cfg: BridgeConfig) -> int:
     if not os.path.isfile(cfg.state_db):
-        print(json.dumps({"state_db": cfg.state_db, "cursor": 0, "sent": 0, "failed": 0}))
+        print(json.dumps({"state_db": cfg.state_db, "cursor": 0, "sent": 0, "failed": 0,
+                          "subscriptions": []}))
         return 0
     conn = sqlite3.connect(cfg.state_db)
     try:
@@ -132,11 +153,13 @@ def _status(cfg: BridgeConfig) -> int:
             "SELECT MIN(last_at_ms) FROM failed_events").fetchone()[0]
         permanent = conn.execute(
             "SELECT COUNT(*) FROM skipped_permanent").fetchone()[0]
+        subscriptions = _subscription_cursors(conn)
     finally:
         conn.close()
     print(json.dumps({"state_db": cfg.state_db, "cursor": int(row[0]) if row else 0,
                       "sent": sent, "failed": failed, "permanent": permanent,
-                      "oldest_failure_ms": oldest or 0}, ensure_ascii=False))
+                      "oldest_failure_ms": oldest or 0,
+                      "subscriptions": subscriptions}, ensure_ascii=False))
     return 0
 
 
