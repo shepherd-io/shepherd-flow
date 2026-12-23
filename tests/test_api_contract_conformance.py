@@ -1129,6 +1129,33 @@ def test_identity_resolve_is_a_read_route_with_owner_projection(world: World):
     ]
 
 
+# ── 4c. #384 · 批量 Issue 任务计数读面（只读 GET 路由）──────────────────────
+
+
+def test_issue_task_counts_is_a_read_route_served_from_the_contract(world: World):
+    """新路由在契约 / 实现位里，走读侧鉴权，且写方法仍是 405 read_only。"""
+    operation = "GET /v1/projects/{projectId}/issue-task-counts"
+    assert operation in app_module.contract_operations()
+    assert operation in app_module.served_operations()
+    assert operation in app_module.routed_operations()
+    assert operation not in app_module.pending_operations()
+    assert operation not in app_module.implemented_write_operations()
+
+    token = _seed(world)
+    target = "/v1/projects/prj-1/issue-task-counts?issueIds=story-ghost"
+    response = _call(world, "GET", target, token=token)
+    assert response.status == 200, response.payload
+    assert response.payload == {"items": [], "missing_ids": ["story-ghost"]}
+
+    post = _call(world, "POST", target, token=token, body={})
+    assert post.status == 405, post.payload
+    assert post.payload["details"] == {
+        "reason": "method_not_allowed",
+        "method": "POST",
+        "read_only": True,
+    }
+
+
 # ── 5. 读侧零回归（本批只允许「加」，不允许「改」）────────────────────────
 
 
