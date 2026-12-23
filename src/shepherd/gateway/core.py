@@ -5000,23 +5000,37 @@ class GatewayCore:
 
             # ── 覆盖面：未命中流程的普通对话也进「引用物核验」（复盘 §五 P0-B 第 1 条）──
             # 本轮**没有 Flow Manifest** ⇒ 只跑**结构化引用核验**（不碰 R1/R2/R3 的
-            # 流程声明检查）；且标准执行**不落调用轨迹** ⇒ ``audit_trail=None``
-            # （「轨迹不可得」，与「空轨迹」语义不同）。
-            # 轨迹不可得 ⇒ 「本轮无对应调用」无人能证伪 ⇒ 判定**只记录、不拦截、
-            # 不改写已生成的回复**（复盘 §七「宁可漏判也不能误判」）。
-            # 判定照落 ``tool_call_audit``（复盘 §三③：判定必须能复盘）。
+            # 流程声明检查）。**轨迹三态**（GitHub #366）—— 标准执行的循环同样带回
+            # 本轮的调用轨迹（``RunOutcome.tool_call_records``）：
+            #   · ``[]`` = 本轮确实零工具调用（**空轨迹**，可证伪 ⇒ 未解析引用物判 MISSING）；
+            #   · 非空 = 本轮真实轨迹（与引用物做覆盖比对）；
+            #   · ``None`` = 轨迹来源不可得（run 抛异常 / 注入的旧签名替身）⇒ 只记录。
+            # 判定照落 ``tool_call_audit``（复盘 §三③：判定必须能复盘）；普通对话的
+            # 判定**不改写已生成的回复**（复盘 §七「拦截的代价必须被计价」），只留
+            # 一条 warning 让「拦截级判定被记录」在现网看得见。
+            _std_trail: list[Any] | None = getattr(_outcome, "tool_call_records", None)
             try:
                 from shepherd.gateway.post_loop_guard import (
+                    GuardDecision as _StdDecision,
                     PostLoopGuard as _StdGuard,
                     get_audit_logger as _get_audit_logger,
                 )
 
-                _StdGuard(audit_logger=_get_audit_logger()).check(
+                _std_result = _StdGuard(audit_logger=_get_audit_logger()).check(
                     response_text=result["response"],
                     manifest=None,
-                    audit_trail=None,
+                    audit_trail=_std_trail,
                     session_id=session_id,
                 )
+                if _std_result.decision is _StdDecision.RETRY:
+                    logger.warning(
+                        "PostLoopGuard: 普通对话引用核验命中拦截级判定（记录级，不改写回复）"
+                        "· intercept-grade verdict on a non-flow turn: %s",
+                        "; ".join(
+                            f"{v.rule_id}:{v.evidence or v.tool_name}"
+                            for v in _std_result.violations
+                        )[:300],
+                    )
             except Exception as exc:  # noqa: BLE001 - 核验层坏掉不得影响回复
                 logger.warning(
                     "PostLoopGuard: 普通对话引用核验失败（不影响回复）: %s", exc

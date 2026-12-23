@@ -24,6 +24,7 @@ from shepherd.gateway.post_loop_guard import (
     KIND_COMMAND,
     KIND_PATH,
     KIND_STORY,
+    KIND_TABLE,
     KIND_TASK,
     KIND_URL,
     AuditLogger,
@@ -164,10 +165,50 @@ class TestVerdicts:
         assert verdicts[0].fabricated is True
 
     def test_no_trail_cannot_be_falsified(self, tmp_path):
-        """轨迹不可得 ⇒ 无法证伪 ⇒ 只记录（与「空轨迹」语义不同）。"""
+        """轨迹不可得 ⇒ 无法由「无对应调用」证伪 ⇒ 只记录（记录级）。
+
+        ⚠️ 契约变更（#366）：轨迹不可得**只对不能由存在性判定的种类**保留 NO_TRAIL。
+        带目录分量的 path 现在由存在性直接证伪（见
+        :meth:`test_unavailable_trail_still_falsifies_a_missing_path`）。
+        """
+        ref = Reference(KIND_STORY, "story-dead0000")
+        verdicts = verify_references(
+            [ref], None, _resolver_with(tmp_path, flow_ids=["story-abc12345"]),
+        )
+        assert verdicts[0].state is RefState.NO_TRAIL
+
+    def test_unavailable_trail_still_falsifies_a_missing_path(self, tmp_path):
+        """存在性-only 证伪（#366）：带目录分量的 path 0 命中 ⇒ 没有轨迹也能判 MISSING。"""
         ref = Reference(KIND_PATH, _PHANTOM_PATH)
         verdicts = verify_references([ref], None, _resolver_with(tmp_path))
+        assert verdicts[0].state is RefState.MISSING
+        assert verdicts[0].fabricated is True
+
+    def test_bare_filename_without_directory_component_is_not_falsified(self, tmp_path):
+        """裸文件名（无目录分量）⇒ 同名对象可能来自别处 ⇒ 0 命中也不判 MISSING。"""
+        ref = Reference(KIND_PATH, "auth.py")
+        verdicts = verify_references([ref], None, _resolver_with(tmp_path))
         assert verdicts[0].state is RefState.NO_TRAIL
+
+    def test_empty_trail_means_no_tool_calls(self, tmp_path):
+        """空轨迹（``[]``）与不可得语义不同：本轮确实零工具调用 ⇒ 可证伪 ⇒ MISSING。"""
+        ref = Reference(KIND_PATH, _PHANTOM_PATH)
+        verdicts = verify_references([ref], [], _resolver_with(tmp_path))
+        assert verdicts[0].state is RefState.MISSING
+        assert "空轨迹" in verdicts[0].detail or "无工具调用" in verdicts[0].detail
+
+    def test_non_path_kinds_keep_no_trail_when_trail_unavailable(self, tmp_path):
+        """non-path（story/task/table/url/command）在轨迹不可得时仍只记录。"""
+        resolver = _resolver_with(tmp_path)
+        refs = [
+            Reference(KIND_TASK, "t_abc456"),
+            Reference(KIND_TABLE, "zzz_not_a_table"),
+            Reference(KIND_URL, "https://example.com/x"),
+            Reference(KIND_COMMAND, "pytest -q"),
+        ]
+        verdicts = verify_references(refs, None, resolver)
+        assert [v.state for v in verdicts] == [RefState.NO_TRAIL, RefState.NO_TRAIL,
+                                               RefState.UNVERIFIABLE, RefState.UNVERIFIABLE]
 
     def test_url_and_command_are_unverifiable_offline(self, tmp_path):
         """URL / 命令行本机不做离线判定 ⇒ 不下结论。"""
@@ -280,13 +321,26 @@ class TestAdjectivalAndMissingList:
         assert r1 and r1[0].severity == ViolationSeverity.CRITICAL
         assert r1[0].evidence == "CONTEXT.md"
 
-    def test_no_trail_records_only(self):
-        """轨迹不可得 ⇒ 只记录（记录级），不改写已生成的回复。"""
-        result = PostLoopGuard().check(_MISSING_PATH_REPLY, None, None)
+    def test_no_trail_records_only(self, tmp_path):
+        """轨迹不可得 + 不可由存在性证伪的种类（story）⇒ 只记录，不改写已生成的回复。"""
+        guard = PostLoopGuard(
+            resolver=_resolver_with(tmp_path, flow_ids=["story-abc12345"]),
+        )
+        result = guard.check("需求 story-dead0000 已交付。", None, None)
         assert result.decision is GuardDecision.PASS
         assert result.retry_context == "" and result.appendix == ""
         refs = [v for v in result.violations if v.rule_id == "R5-Ref"]
         assert len(refs) == 1 and refs[0].severity == ViolationSeverity.INFO
+
+    def test_unavailable_trail_still_blocks_a_missing_path(self, tmp_path):
+        """对偶（#366）：轨迹不可得但 path 0 命中 ⇒ 判 MISSING（拦截级）⇒ RETRY。"""
+        guard = PostLoopGuard(resolver=_resolver_with(tmp_path))
+        result = guard.check(_MISSING_PATH_REPLY, None, None)
+        assert result.decision is GuardDecision.RETRY
+        refs = [v for v in result.violations if v.rule_id == "R5-Ref"]
+        assert len(refs) == 1 and refs[0].severity == ViolationSeverity.CRITICAL
+        assert "轨迹不可得" in refs[0].detail
+        assert _PHANTOM_PATH in refs[0].detail
 
 
 # ── 负样本：必须全部不触发 · Negative samples ─────────────────────────
