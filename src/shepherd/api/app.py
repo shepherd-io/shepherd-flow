@@ -51,7 +51,7 @@ from shepherd.flow import subjects as flow_subjects
 from shepherd.flow import subscriptions as flow_subscriptions
 
 SERVICE_NAME = "shepherd-api"
-SERVICE_VERSION = "0.5.0"
+SERVICE_VERSION = "0.5.1"
 
 #: 客户端**不得**用这些参数表达身份或范围（身份只来自凭据，范围只来自授权）。
 FORBIDDEN_PARAMS: tuple[str, ...] = (
