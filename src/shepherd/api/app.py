@@ -192,6 +192,14 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # #28 P2b · owner 反查：某个人名下的绑定清单。可见性只有一个人 —— 路径 uid
     # 必须与凭据 uid 逐字相等；读别人的名册不做（那不是「可见性问题」，是越权）。
     RouteSpec("GET", "/v1/owners/{ownerUid}/agents", "owner_agents"),
+    # #321 · owner 侧待确认归属请求列表（只读自己的）：可见性判据与 owner_agents
+    # 同一条（路径 uid = 凭据 uid、kind == human）；状态过滤按 #320 同源
+    # ``effective_status`` 派生，读面不写库。
+    RouteSpec(
+        "GET",
+        "/v1/owners/{ownerUid}/ownership-requests",
+        "owner_ownership_requests",
+    ),
     # 044 · 0.3.0 S0：子智能体分支只读基础视图（owner 隔离，见 reads.list_agent_branches）。
     # `/audit` 排在 `{branchId}` 之前（多段路径先匹配），避免被当成 branchId。
     RouteSpec("GET", "/v1/agent-branches", "agent_branch_list"),
@@ -935,6 +943,13 @@ class ApiApp:
                 # （人类主体本来就不在归属级里）。
                 who = self._authenticate(conn, headers)
                 return self._owner_agents_view(who, params.get("ownerUid", ""), query)
+            if spec.handler == "owner_ownership_requests":
+                # #321 · 与 owner_agents 同一套可见性判据（只读自己的请求列表）；
+                # 读面不写库、不落过期事件。
+                who = self._authenticate(conn, headers)
+                return self._owner_ownership_requests_view(
+                    who, params.get("ownerUid", ""), query
+                )
             if spec.handler in (
                 "agent_branch_list",
                 "agent_branch_detail",
@@ -3622,7 +3637,10 @@ class ApiApp:
         request_id = request.path_params.get("requestId", "")
         with ownership.OwnershipStore() as store:
             row = _ownership_call(store.reject, request_id, who.uid)
-        return _json(200, _request_payload(row))
+        return _json(
+            200,
+            _request_payload(row, display_name=ownership.display_name_of(row.agent_uid)),
+        )
 
     # ── 读操作 · 归属（#28 P2a）─────────────────────────────────────────────
 
@@ -3694,7 +3712,10 @@ class ApiApp:
                 raise _not_target_owner()
         else:
             raise _forbidden("kind_not_allowed")
-        return _json(200, _request_payload(row))
+        return _json(
+            200,
+            _request_payload(row, display_name=ownership.display_name_of(row.agent_uid)),
+        )
 
     # ── 写操作 · 撤销归属（#28 P2b）─────────────────────────────────────────
 
@@ -3894,6 +3915,46 @@ class ApiApp:
             rows = store.list_agents_of(owner_uid, include_revoked=include_revoked)
             agents = [_binding_payload(row, store.list_grants(row.agent_uid)) for row in rows]
         return _json(200, {"owner_uid": owner_uid, "agents": agents})
+
+    def _owner_ownership_requests_view(
+        self,
+        who: auth.Authenticated,
+        owner_uid: str,
+        query: dict[str, list[str]],
+    ) -> Response:
+        """``GET /v1/owners/{ownerUid}/ownership-requests`` —— 目标 owner 的请求列表（#321）。
+
+        可见性判据逐字复用 :meth:`_owner_agents_view`（「你是不是路径上这个人」）：
+        非 human ⇒ 403 ``kind_not_human``；路径 uid ≠ 凭据 uid ⇒ 403
+        ``owner_uid_mismatch``。**只读自己的请求**，读别人的不做（越权，不是空结果）。
+
+        查询：只认 ``status=pending|expired|decided|all``（缺省 ``pending``；非法值
+        400 ``invalid_status``；未知参数 / 重复参数也 400）。``pending`` / ``expired``
+        按 #320 同源 :meth:`OwnershipRequest.effective_status` 派生，``decided`` =
+        confirmed / rejected。排序 ``created_at DESC, request_id DESC``。
+
+        只读：不写库、不落 ``expire`` 事件、不创建账本；空列表是 200 + ``[]``。
+        每项复用 :func:`_request_payload`（含 ``display_name``，不含 ``token_hash`` /
+        claim token）。
+        """
+        if who.kind != "human":
+            raise _forbidden("kind_not_human")
+        if who.uid != owner_uid:
+            raise _forbidden(errors.REASON_OWNER_UID_MISMATCH)
+        _reject_unknown(query, ("status",))
+        if "status" in query:
+            status_filter = _single(query, "status")
+            if status_filter not in ownership.REQUEST_STATUS_FILTERS:
+                raise errors.invalid_argument("invalid_status", param="status")
+        else:
+            status_filter = "pending"
+        rows = ownership.requests_of(owner_uid, status=status_filter)
+        display_names = ownership.display_names_of(row.agent_uid for row in rows)
+        requests = [
+            _request_payload(row, display_name=display_names.get(row.agent_uid, ""))
+            for row in rows
+        ]
+        return _json(200, {"owner_uid": owner_uid, "requests": requests})
 
     def _require_active_human(self, uid: str) -> None:
         """目标 owner 必须是**活着的人类**（查不到 ⇒ 404；非 human / 停用 ⇒ 400）。"""
@@ -6189,17 +6250,21 @@ def _binding_payload(binding: Any, grants: list[Any]) -> dict[str, Any]:
     }
 
 
-def _request_payload(row: Any) -> dict[str, Any]:
+def _request_payload(row: Any, *, display_name: str = "") -> dict[str, Any]:
     """请求投影 —— **没有** ``token_hash``：凭据材料不进任何读出口。
 
     #320：过期**在读面派生**。``expires_at`` 已过且行仍是 ``pending`` 时如实报
     ``expired`` —— 与 confirm / reject 的 ``request_expired`` 是同一条判据
     （``OwnershipRequest.expired()``）。这一步**只读**：不改库、不写 expire 事件、
     ``decided_at`` 保持原样（落账仍只发生在写路径）。
+
+    #321：补 ``display_name`` —— agent 身份账本里的 ``identities.display_name``
+    （由调用方查好传入；查不到 / 账本不可读就是空串，**不伪造**）。
     """
     return {
         "request_id": str(row.request_id),
         "agent_uid": str(row.agent_uid),
+        "display_name": str(display_name or ""),
         "target_owner_uid": str(row.target_owner_uid),
         "status": str(row.effective_status()),
         "revision": int(row.revision),

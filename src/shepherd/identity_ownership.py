@@ -82,6 +82,10 @@ DEFAULT_TTL_SECONDS = 600
 OWNERSHIP_STATUSES = ("active", "revoked")
 #: 请求状态 · Request statuses（``cancelled`` 预留给运维手工作废）.
 REQUEST_STATUSES = ("pending", "confirmed", "rejected", "expired", "cancelled")
+#: 读面请求列表的过滤口径（#321）· Request list filters.
+#: ``pending`` / ``expired`` 按 :meth:`OwnershipRequest.effective_status` 派生（与 #320
+#: 同源）；``decided`` = confirmed / rejected；``all`` 不过滤。
+REQUEST_STATUS_FILTERS = ("pending", "expired", "decided", "all")
 #: 授权身份维度 · Acting-as dimensions.
 ACTING_AS = ("self", "owner")
 #: 调用方可声明的操作人种类 · Actor kinds callers may declare.
@@ -407,6 +411,98 @@ def agents_of(
         return [_ownership_from_row(row) for row in conn.execute(sql, (owner,))]
     finally:
         guard.close_quietly(conn)
+
+
+def requests_of(
+    owner_uid: str,
+    *,
+    status: str = "pending",
+    now: str | None = None,
+    path: str | None = None,
+) -> list[OwnershipRequest]:
+    """按目标 owner 列归属请求（自己开**只读**账本）；账本 / 表不存在 ⇒ ``[]``。
+
+    #321：owner 侧请求列表的读函数。与 :func:`agents_of` 同一纪律 —— 只读、
+    **不建库、不建表**、不触发惰性过期落账（不写 ``expire`` 事件、不改行状态，
+    过期只在读面按 :meth:`OwnershipRequest.effective_status` 派生，与 #320 同源）。
+
+    过滤口径（``REQUEST_STATUS_FILTERS``）：``pending`` / ``expired`` 取派生值，
+    ``decided`` = confirmed / rejected，``all`` 不过滤。排序
+    ``created_at DESC, request_id DESC``（新请求在前，同秒按 id 稳定）。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    wanted = str(status or "pending").strip().lower()
+    if wanted not in REQUEST_STATUS_FILTERS:
+        raise ValueError(f"status 必须是 {'/'.join(REQUEST_STATUS_FILTERS)}")
+    owner = str(owner_uid or "").strip()
+    conn = open_identity_db(path)
+    if conn is None:
+        return []
+    try:
+        if not guard.has_table(conn, "agent_ownership_requests"):
+            return []
+        rows = conn.execute(
+            "SELECT * FROM agent_ownership_requests WHERE target_owner_uid = ?"
+            " ORDER BY created_at DESC, request_id DESC",
+            (owner,),
+        ).fetchall()
+        stamp = now or _now()
+        requests = [_request_from_row(row) for row in rows]
+        return [item for item in requests if _request_matches_status(item, wanted, stamp)]
+    finally:
+        guard.close_quietly(conn)
+
+
+def _request_matches_status(request: OwnershipRequest, wanted: str, now: str) -> bool:
+    """过滤判据：``effective_status`` 派生值与 ``wanted`` 同一口径（``decided`` 两态）。"""
+    if wanted == "all":
+        return True
+    effective = request.effective_status(now=now)
+    if wanted == "decided":
+        return effective in ("confirmed", "rejected")
+    return effective == wanted
+
+
+def display_names_of(uids: Iterable[str], *, path: str | None = None) -> dict[str, str]:
+    """一批 uid 在身份账本里的 ``identities.display_name``（只读；查不到的**不在结果里**）。
+
+    #321：请求投影的 ``display_name`` 来源。只读且不建库 —— 账本 / 表 / 列 / uid
+    任一缺失都按「查不到」处理，调用方投影空串，**不伪造**一个看起来像名字的值。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    wanted = sorted({str(uid or "").strip() for uid in uids if str(uid or "").strip()})
+    if not wanted:
+        return {}
+    conn = open_identity_db(path)
+    if conn is None:
+        return {}
+    try:
+        columns = guard.table_columns(conn, "identities")
+        if "uid" not in columns:
+            return {}
+        name_expr = "display_name" if "display_name" in columns else "''"
+        placeholders = ", ".join("?" for _ in wanted)
+        try:
+            rows = conn.execute(
+                f"SELECT uid, {name_expr} AS display_name FROM identities"
+                f" WHERE uid IN ({placeholders})",
+                tuple(wanted),
+            ).fetchall()
+        except sqlite3.Error:  # 脏表按「查不到」处理，不打断读面
+            return {}
+        return {str(row["uid"]): str(row["display_name"] or "") for row in rows}
+    finally:
+        guard.close_quietly(conn)
+
+
+def display_name_of(uid: str, *, path: str | None = None) -> str:
+    """单个 uid 的 ``identities.display_name``（只读）；查不到 ⇒ 空串。"""
+    target = str(uid or "").strip()
+    if not target:
+        return ""
+    return display_names_of([target], path=path).get(target, "")
 
 
 def grants_of(agent_uid: str, *, path: str | None = None) -> list[Grant]:
@@ -1633,6 +1729,7 @@ __all__ = [
     "OWNERSHIP_STATUSES",
     "OWNER_SCOPES",
     "REQUEST_STATUSES",
+    "REQUEST_STATUS_FILTERS",
     "SELF_SCOPES",
     "SYSTEM_ACTOR_KIND",
     "WRITE_IMPLIES_READ",
@@ -1644,6 +1741,8 @@ __all__ = [
     "OwnershipStore",
     "agents_of",
     "binding_of",
+    "display_name_of",
+    "display_names_of",
     "grant_rows_of",
     "grants_of",
     "hash_token",
@@ -1652,6 +1751,7 @@ __all__ = [
     "load_grants",
     "normalize_grants",
     "open_identity_db",
+    "requests_of",
     "scope_acting_as",
     "subject_facts",
 ]

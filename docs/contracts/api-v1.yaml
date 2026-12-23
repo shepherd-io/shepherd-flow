@@ -3363,6 +3363,49 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "403": {$ref: "#/components/responses/Forbidden"}
 
+  /v1/owners/{ownerUid}/ownership-requests:
+    get:
+      tags: [ownership]
+      summary: 目标 owner 的归属请求列表（只读自己的 · #321）
+      description: |
+        某个 owner 名下**目标为 TA** 的归属请求列表（只读，不写库、不创建任何东西）。
+        可见性判据与 `GET /v1/owners/{ownerUid}/agents` 逐字相同：只有路径上的
+        那个人本人（`ownerUid` 必须与凭据 uid 逐字相等，否则 403 `forbidden` /
+        `details.reason=owner_uid_mismatch`）；agent / app 凭据一律 403 `forbidden` /
+        `details.reason=kind_not_human`。
+
+        - `status` 只认 `pending` / `expired` / `decided` / `all`（缺省 `pending`）；
+          其他值（含空串）⇒ 400 `invalid_argument` / `details.reason=invalid_status`。
+          未知参数、重复参数同样 400。
+        - `pending` / `expired` 由 `effective_status` 在读面派生（与 #320 同源：
+          `expires_at` 已过且行仍是 `pending` 时读作 `expired`）；读面**只派生不改库**
+          （不写 `expire` 事件、`decided_at` 保持原样）。`decided` = confirmed / rejected；
+          `all` 不过滤。
+        - 排序 `created_at DESC, request_id DESC`。空结果 ⇒ 200 + `requests: []`。
+        - 每项复用 `OwnershipRequest` 投影（含 `display_name`），**不含** claim token /
+          `token_hash`。
+      parameters:
+        - $ref: "#/components/parameters/OwnerUid"
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, expired, decided, all]
+            default: pending
+          description: 读面状态过滤（expired / pending 由 effective_status 派生）
+      responses:
+        "200":
+          description: 请求列表（可能为空数组）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnerOwnershipRequests"}
+        "400":
+          description: status 取值不合法 / 未知参数 / 重复参数（invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+
   # ── 0.3.0 · 子智能体分支（迁移 044 · 只读基础视图）──────────────────────
   # run 是执行实例，branch 是合回单位（cron 可以没有 branch）。
   # 本组只提供所有者视角的**读**路径；创建 / 验收 / 合并 / 丢弃在后续切片。
@@ -7801,10 +7844,15 @@ components:
       description: |
         一条归属请求的现状。**没有** `token_hash` —— claim token 的哈希不下发，
         明文只在 `POST .../ownership-requests` 的 202 里出现过一次。
+        `display_name`（#321）是 agent 身份账本里的 `identities.display_name`；
+        查不到时为空串（不伪造）。
       required: [request_id, agent_uid, target_owner_uid, status, revision, created_at, expires_at]
       properties:
         request_id: {type: string}
         agent_uid: {type: string}
+        display_name:
+          type: string
+          description: agent 的 identities.display_name（查不到给空串）
         target_owner_uid: {type: string}
         status: {type: string, enum: [pending, confirmed, rejected, expired, cancelled]}
         revision: {type: integer}
@@ -7812,6 +7860,19 @@ components:
         expires_at: {type: string}
         decided_at: {type: string}
         decided_by: {type: string}
+
+    OwnerOwnershipRequests:
+      type: object
+      description: |
+        某个 owner 的目标归属请求列表（`GET /v1/owners/{ownerUid}/ownership-requests`）。
+        每项复用 `OwnershipRequest`，不含 claim token / `token_hash`；排序
+        `created_at DESC, request_id DESC`；空列表是 200 + `[]`，不是 404。
+      required: [owner_uid, requests]
+      properties:
+        owner_uid: {type: string}
+        requests:
+          type: array
+          items: {$ref: "#/components/schemas/OwnershipRequest"}
 
     OwnershipRequestAccepted:
       type: object
