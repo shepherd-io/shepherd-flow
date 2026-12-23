@@ -323,7 +323,9 @@ def test_owner_unknown_stays_empty_string(env):
 def test_credential_to_dict_has_no_secret_material():
     payload = _cred("agent-a", device_label="box-1").to_dict()
     # 030 起多一个 identity 事实 owner_uid（责任主体）；040 起多签发版本；
-    # #51 P5a 起多一个本次身份维度 acting_as；仍然不许出现凭据材料。
+    # #51 P5a 起多一个本次身份维度 acting_as；0.5.3 · #393 起多一个真实操作者
+    # actor_uid（人类所有者以自己 active 绑定的智能体身份行动时，它记凭据持有人，
+    # uid 仍是 effective 智能体）；仍然不许出现凭据材料。
     assert set(payload) == {
         "uid",
         "owner_uid",
@@ -332,6 +334,7 @@ def test_credential_to_dict_has_no_secret_material():
         "authz_epoch",
         "authz_revision",
         "acting_as",
+        "actor_uid",
     }
     assert "key" not in payload and "hash" not in payload
 

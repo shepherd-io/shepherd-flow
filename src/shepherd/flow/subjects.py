@@ -202,6 +202,11 @@ class Credential:
     它**不是**凭据属性，而是请求头 ``X-Shepherd-Acting-As`` 解析出来的**本次**身份
     维度（``api/auth.py`` 负责解析与「只允许智能体用」的判定）。放在凭据对象上是因为
     它必须和 uid 一起进判定函数 —— 判定链只有一个入参入口。
+
+    ``actor_uid`` 是**真实操作者**（凭据持有人）。人类所有者以自己 active 绑定的
+    智能体身份行动（``X-Shepherd-Acting-As: agent:<uid>``，0.5.3 · #393）时，
+    ``uid`` 是 effective 智能体、``actor_uid`` 是那个人；空串 = 「就是自己」。
+    它是审计字段：授权 / 角色 / 任务条件一律按 ``uid``（effective）判。
     """
 
     uid: str
@@ -214,10 +219,17 @@ class Credential:
     acting_as: str = grant_policy.ACTING_AS_SELF
     #: 凭据自身的受众（``agent_keys.aud``）；仅通信层读得到，缺省空串。
     aud: str = ""
+    #: 真实操作者（凭据持有人）；空串 = 与 ``uid`` 同一人（非代理调用）。
+    actor_uid: str = ""
 
     @property
     def normalized_uid(self) -> str:
         return str(self.uid or "").strip()
+
+    @property
+    def normalized_actor_uid(self) -> str:
+        """真实操作者（空串 ⇒ 回落 ``uid``：非代理调用时两者是同一个人）。"""
+        return str(self.actor_uid or "").strip() or self.normalized_uid
 
     @property
     def normalized_acting_as(self) -> str:
@@ -235,6 +247,7 @@ class Credential:
             "authz_epoch": int(self.authz_epoch or 0),
             "authz_revision": int(self.authz_revision or 0),
             "acting_as": self.normalized_acting_as,
+            "actor_uid": self.normalized_actor_uid,
         }
 
 
@@ -257,6 +270,7 @@ def build_credential(
     authz_revision: int = 0,
     acting_as: str = grant_policy.ACTING_AS_SELF,
     cred_aud: str = "",
+    actor_uid: str = "",
 ) -> Credential:
     """② 构造/补全 :class:`Credential` 的**共享**函数（tool 与 API 都用）。
 
@@ -275,6 +289,56 @@ def build_credential(
         authz_revision=int(authz_revision or 0),
         acting_as=acting_as,
         aud=str(cred_aud or "").strip(),
+        actor_uid=str(actor_uid or "").strip(),
+    )
+
+
+def derive_agent_credential(
+    conn: sqlite3.Connection | None,
+    *,
+    actor_uid: str,
+    agent_uid: str,
+) -> Credential | None:
+    """人类所有者以自己 active 绑定的智能体身份行动 ⇒ 派生 effective 凭据（0.5.3 · #393）。
+
+    只在 ``X-Shepherd-Acting-As: agent:<uid>`` 且**原始凭据是 human** 时被调用
+    （``api/auth.py`` 负责判「人类凭据专用」；本函数只管「这个目标归不归你」）。
+
+    核验三步，全部 fail closed；任一步不成立一律返回 ``None``，由接口层统一映射成
+    403 ``not_owner`` —— **不区分**「未知 / 不是智能体 / 不是你的 active 绑定 /
+    绑定已撤销」，分开报等于把「某个 uid 是不是 agent、归谁」变成可探测的查询：
+
+    1. 目标在账上且 ``kind == 'agent'``；
+    2. 该智能体有一条 ``active`` 归属绑定，且绑定的 owner 就是真实调用者；
+    3. 用**当前 active 绑定**的版本构造 effective 凭据：``uid = agent``、
+       ``owner_uid = 真实调用者``、``authz_revision = 绑定版本``、
+       ``acting_as = self``（不做嵌套）、``actor_uid = 真实调用者``。
+
+    目标账号**停用**不在这里拒：effective 凭据照常进六级 gate，第二级
+    ``account_active`` 会给出与所有智能体凭据同一个 ``account_disabled``
+    （fail closed，不另造一套账号错误）。
+    """
+    actor = str(actor_uid or "").strip()
+    target = str(agent_uid or "").strip()
+    if not actor or not target:
+        return None
+    account = resolve_account(target, conn=conn)
+    if account is None or str(account.kind or "").strip().lower() != "agent":
+        return None
+    binding = ownership.binding_of(target)
+    if binding is None:
+        return None
+    if str(binding.status or "").strip().lower() != "active":
+        return None
+    if str(binding.owner_uid or "").strip() != actor:
+        return None
+    return build_credential(
+        uid=target,
+        verified=True,
+        owner_uid=actor,
+        authz_revision=int(binding.revision or 0),
+        acting_as=grant_policy.ACTING_AS_SELF,
+        actor_uid=actor,
     )
 
 
@@ -376,6 +440,11 @@ class Subject:
     ``acting_as`` 是本次调用的**身份维度**（``self`` / ``owner``）：决定授权查哪一组
     作用域、以及项目角色按谁算。``project_role`` 是**实际用于授权**的那个身份的角色
     （``self`` ⇒ 智能体自己的；``owner`` ⇒ owner 的）。
+
+    ``actor_uid`` 是**真实操作者**（凭据持有人，#393）：人类所有者以自己 active 绑定
+    的智能体身份行动时，``uid`` 是 effective 智能体、``actor_uid`` 是那个人；空串 =
+    「就是自己」。授权 / 角色 / 任务条件一律按 ``uid`` 判，审计账本的 ``actor_uid``
+    写 :attr:`audit_uid`（见那里）。
     """
 
     uid: str
@@ -392,7 +461,19 @@ class Subject:
     authz_revision: int = 0
     legacy_unbound: bool = False
     acting_as: str = grant_policy.ACTING_AS_SELF
+    #: 真实操作者（凭据持有人）；空串 = 与 ``uid`` 同一人（非代理调用）。
+    actor_uid: str = ""
     checks: tuple[Check, ...] = field(default_factory=tuple)
+
+    @property
+    def audit_uid(self) -> str:
+        """审计账本该记的操作者：代理调用记 **actor**（人类），否则就是自己。"""
+        return str(self.actor_uid or "").strip() or self.uid
+
+    @property
+    def delegated(self) -> bool:
+        """本次调用是否以另一个身份（effective 智能体）行动（#393）。"""
+        return self.audit_uid != self.uid
 
     @property
     def verified(self) -> bool:
@@ -424,6 +505,7 @@ class Subject:
     def to_dict(self) -> dict[str, Any]:
         return {
             "uid": self.uid,
+            "actor_uid": self.audit_uid,
             "owner_uid": self.owner_uid,
             "kind": self.kind,
             "handle": self.handle,
@@ -1557,6 +1639,9 @@ def _evaluate(
         "project_id": project_id,
         "task_id": task_id,
         "acting_as": acting_as,
+        # #393：真实操作者。空串 = 与 uid 同一人（非代理调用）；代理调用时
+        # 写真实 human（``derive_agent_credential`` 填的）。
+        "actor_uid": str(credential.actor_uid or "").strip() if credential is not None else "",
     }
 
     # #51 P5a · 「代表谁行动」只能用在智能体凭据上：人类 / app 本来就只有自己的身份，
@@ -1709,6 +1794,7 @@ __all__ = [
     "Subject",
     "build_credential",
     "credential_for_profile",
+    "derive_agent_credential",
     "profile_binding_facts",
     "project_of_story",
     "resolve_account",

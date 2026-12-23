@@ -3071,7 +3071,7 @@ class ApiApp:
                 action="read.denied",
                 resource_type="task",
                 resource_id=str(info.get("task_id") or ""),
-                actor_uid=who.uid,
+                actor_uid=_audit_actor_uid(who),
                 project_id=str(info.get("project_id") or ""),
                 request_id=request_id,
                 code=str(info.get("reason") or "forbidden_project"),
@@ -4670,7 +4670,7 @@ class ApiApp:
                     _record_write_denial(
                         error,
                         request,
-                        actor_uid=who.uid,
+                        actor_uid=_audit_actor_uid(who),
                         audit_path=self.config.resolved_audit_path(),
                     )
                     raise error
@@ -4730,7 +4730,7 @@ class ApiApp:
             _record_write_denial(
                 error,
                 request,
-                actor_uid=who.uid,
+                actor_uid=_audit_actor_uid(who),
                 audit_path=self.config.resolved_audit_path(),
             )
             raise error
@@ -5483,7 +5483,7 @@ class ApiApp:
         _record_write_denial(
             error,
             request,
-            actor_uid=credential.uid,
+            actor_uid=_credential_actor_uid(credential),
             audit_path=self.config.resolved_audit_path(),
         )
         raise error
@@ -5514,7 +5514,7 @@ class ApiApp:
                 action="read.denied",
                 resource_type="project",
                 resource_id=project_id,
-                actor_uid=who.uid,
+                actor_uid=_audit_actor_uid(who),
                 project_id=project_id,
                 request_id=request_id,
                 code=reason,
@@ -5565,7 +5565,7 @@ class ApiApp:
                 action="read.denied",
                 resource_type="issue",
                 resource_id=story_id,
-                actor_uid=who.uid,
+                actor_uid=_audit_actor_uid(who),
                 project_id=project_id,
                 request_id=request_id,
                 code=reason,
@@ -6988,6 +6988,10 @@ def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
     ``acting_as`` 是 #51 P5a 的同一类事实：命令服务会**再判一次**授权级与项目级，
     丢了这个值，``owner`` 模式会在命令层静默降级成 ``self`` 模式（查错一组授权、
     算错一个人的角色）—— 方向恰好是提权。
+
+    ``actor_uid``（#393）同理：人类 owner 带 ``agent:<uid>`` 时凭据是**派生出来的
+    effective 智能体凭据**，真实操作者（human）只在这一格上。丢了它，审计就把
+    「谁实际做的」记成了 effective 智能体的 uid。
     """
     return flow_subjects.build_credential(
         uid=who.uid,
@@ -6998,7 +7002,22 @@ def _credential_of(who: auth.Authenticated) -> flow_subjects.Credential:
         owner_uid=who.owner_uid,
         authz_revision=who.authz_revision,
         acting_as=who.acting_as,
+        actor_uid=who.audit_actor_uid,
     )
+
+
+def _audit_actor_uid(who: auth.Authenticated) -> str:
+    """审计账本里的**真实操作者**（#393）：代理调用记 actor（人类），不记 effective。
+
+    授权 / 角色 / 任务条件按 effective（``who.uid``）判；审计账本（``domain_events``
+    拒绝流水）记「谁实际做的」。非代理调用时两者是同一个人。
+    """
+    return who.audit_actor_uid
+
+
+def _credential_actor_uid(credential: flow_subjects.Credential) -> str:
+    """同 :func:`_audit_actor_uid`，入参换成已构造好的凭据。"""
+    return credential.normalized_actor_uid
 
 
 def _command_response(

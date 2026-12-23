@@ -5850,12 +5850,21 @@ components:
       in: header
       required: false
       description: >-
-        本次调用的身份维度：`self`（以智能体自己的身份行动，项目角色按智能体算）或
-        `owner`（代表绑定的 owner 行动，项目角色按 owner 算）。取值去空白、大小写不敏感，
-        缺省 `self`。**只对智能体凭据有效**：用在人类 / app 凭据上 ⇒ 400
-        `acting_as_not_supported`；取值不认识 ⇒ 400 `invalid_acting_as`。
-        身份维度只从这个 header 来，请求体里不接收同名字段。
-      schema: {type: string, enum: [self, owner], default: self}
+        本次调用的身份维度 / 生效身份：`self`（以智能体自己的身份行动，项目角色按智能体算）、
+        `owner`（代表绑定的 owner 行动，项目角色按 owner 算）、或 `agent:<uid>`（0.5.3 · #393：
+        人类所有者以自己 **active 绑定** 的智能体身份行动 —— 生效身份切换成那个智能体，
+        授权 / 角色 / `assignee` / `creator` / `claim.uid` 条件按它判，审计记真实操作者）。
+        取值去空白、`self` / `owner` / `agent:` 前缀大小写不敏感（`<uid>` 不折叠大小写），缺省 `self`。
+        拒绝：智能体 / 人类 / app 用 `owner` 或智能体用 `agent:<uid>` ⇒ 400 `acting_as_not_supported`；
+        取值形状不认识（`agent:` 空目标、多余分隔符等）⇒ 400 `invalid_acting_as`；
+        `agent:<uid>` 的目标未知 / 非智能体 / 不是调用者的 active 绑定 / 绑定已撤销
+        ⇒ 403 `not_owner`（不区分，避免探测）。`agent:<uid>` 的生效身份固定 `self`
+        （不做嵌套）；人类专属动作（ownership / grant 管理、owner-tier 审批）仍按生效
+        智能体被拒，要用 `self`。身份维度只从这个 header 来，请求体里不接收同名字段。
+      schema:
+        type: string
+        default: self
+        description: '`self` | `owner` | `agent:<uid>`（形如 ^(self|owner|agent:[^:\s]+)$）'
 
   headers:
     ETag:
@@ -6096,10 +6105,14 @@ components:
             - grant_missing
             - owner_forbidden_role
             # #51 P5a · X-Shepherd-Acting-As（身份维度）参数错：400，改请求即可
-            # invalid_acting_as：取值不是 self / owner
-            # acting_as_not_supported：用在了非智能体凭据上
+            # invalid_acting_as：取值不是 self / owner / agent:<uid>
+            # acting_as_not_supported：用在了不支持这类主体的凭据上（人类 / app 带 owner，
+            #   智能体带 agent:<uid>）
+            # #393 · agent:<uid> 的目标不可用（未知 / 非智能体 / 非 active 绑定 / 已撤销）
+            #   一律 403 not_owner（不区分，避免探测）
             - invalid_acting_as
             - acting_as_not_supported
+            - not_owner
             # #51 P5b · owner 自管授权
             # grant_exceeds_owner：请求里的作用域超出 owner 自己的项目角色（403，
             #   details.scope 指出是哪一项；设置期拒绝，运行时的两码见 P5a）
