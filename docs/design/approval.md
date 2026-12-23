@@ -71,10 +71,14 @@
 
 审批人要回答的只有三个问题：**做什么**、**为什么**、**具体做什么**。卡片正文按这个顺序排四段，顺序固定（`approval/adapters.py::_generic_body`）：
 
-1. **标题** —— 「动作 · 对象」的人话形式（`approval.generic_title`）。动作走标签表 `approval.action_labels`（`code.modify` ⇒ 修改代码 / Modify code，`project.delete` ⇒ 删除项目，`story.delete` ⇒ 删除 Story，`story.complete` ⇒ 验收 …），**未登记的动作回退原文**——不编造，也不吞掉真实动作名。对象取 `target` 的第一段（`: ` 之后），截到 60 字符。
-2. **原因** —— `context.reason`，放在**正文第一段**（目标之前），标签「为什么需要授权 / Why」。没有原因时明确写「（未提供理由）」，不静默省略。
-3. **目标 + 参数** —— 目标**落全长**；`code.*` 动作额外给参数预览代码块（`tool` + 目标前 3 行 / 前 200 字符），不压成一句话。
-4. **灰色脚注** —— 内部枚举（`action` / `tool` / `category` / `mode` / `operator_role` / `target_class`）、发起方、发起时间、其余上下文降为 `<font color='grey'>` 小字，不占正文版面；`reason` 已在第一段出现，脚注**不重复**。
+1. **标题** —— 「主语 · 对象」的人话形式（`approval.generic_title`）。主语按 `action` / `context.target_class` / `target` 区分：
+   - 远程发布（`git push` / `target_class=remote`）⇒ `approval.title_labels.remote_publish`（远程发布 / Remote publish）；
+   - 已登记动作 ⇒ `approval.action_labels`（`code.modify` ⇒ 修改代码 / Modify code，`project.delete` ⇒ 删除项目 …）；
+   - 未知动作 ⇒ `approval.title_labels.needs_approval`（需要授权 / Approval needed）—— 真实动作名仍留在灰色脚注（`action: …`），不丢排障信息。
+   对象取 `target` 的第一段（`: ` 之后），截到 60 字符。
+2. **原因** —— 标签「原因 / Reason」（`approval.why_label`）。**guard 判据**（`context.category` + `context.target_class`）走确定性模板 `approval.reason_templates.<verdict>`（`remote_publish` / `soul_edit` / `framework_edit` / …），不引入 LLM 依赖；机器串原样留在审批行的 `context.reason`（审计/事件字段），不丢审计信息。非 guard 请求保留人给的理由，只剥掉末尾与脚注重复的机器括号尾巴（`[operator=… role=… mode=… target_class=… target=…]`）。没有原因时明确写「（未提供理由）」，不静默省略。
+3. **目标 / 命令块** —— 非 `code.*` 给「目标」块（目标**落全长**）；`code.*` 只给**一个**参数预览命令块，命令**落全长**（不再截 3 行 / 200 字符，也不再把同一命令渲染成「目标」+「参数预览」两块）。超 `TARGET_BODY_MAX` 才截断，并附「完整内容见审批单 `apv-…`」。
+4. **灰色脚注** —— 只保留**正文里没有出现**的技术字段：内部枚举（`action` / `tool` / `category` / `mode` / `operator_role` / `target_class`）、发起方、发起时间与其余上下文降为 `<font color='grey'>` 小字，不占正文版面。`reason` 已在第一段出现、`tool` 已在命令块前缀出现、取值为正文已知内容的字段，脚注**不重复**。
 
 风险等级不占新段落：头部配色与等级标签已有，P0 才在正文里多给一句短警示（「P0 高危 · 强制审批」），P1/P2 不重复。
 
@@ -92,7 +96,7 @@
 | 列 | 语义 | 可变性 |
 |---|---|---|
 | `decided_by` | **机器键**：飞书 `open_id` / 机器键（`audit:P2` …） | 决策时写入，**永不改写、不回填、不迁移** |
-| `decided_by_name` | **名字快照**：决策那一刻解析到的名字（拿不到名字时是掩码） | 决策时写入；老行为空串 |
+| `decided_by_name` | **名字快照**：决策那一刻解析到的名字（拿不到名字时留空，不存掩码） | 决策时写入；老行为空串 |
 
 - **为什么不合并成一列**：机器键是**唯一可精确回查**的东西（审计、越权排查都靠它）；名字会重、会改，当键就是错的。反过来，36 位 `open_id` 印在卡片上既读不懂又撑破版面。两件事分两列，各司其职。
 - **为什么是快照而不是「渲染时实时查」**：实时查要依赖「此刻还查得到」，进程重启、成员缓存被清、消息被归档都会让它变成空；快照是那次决策的**证据**，重启后仍在（改名也不回改旧卡 —— 记录的是当时那个人）。
@@ -100,17 +104,18 @@
 
 解析顺序（`gateway/people_lookup.py::display_name`，命中即返回）：
 
-1. 进程内 `_sender_name_cache`（消息事件 / 回调 operator 收集）；
-2. `chat_members_cache` 主键读（`chat_id` + `open_id`，O(1)）；
-3. `resolve_person(open_id, chat_id=…)` 里 `matched_by == "open_id"` 的那条 `name`（**会扫 `messages`**）；
-4. **掩码** `ou_04b4…d07`（前 6 + `…` + 后 4）。
+1. **身份账本**（`account_bindings(channel='feishu', claim='open_id', external_id=<open_id>)` → `identities.display_name`；只读 + 活绑定 + 主键查，O(1)；账本不存在 / 未绑 ⇒ 跳过）；
+2. 进程内 `_sender_name_cache`（消息事件 / 回调 operator 收集）；
+3. `chat_members_cache` 主键读（`chat_id` + `open_id`，O(1)）；
+4. `resolve_person(open_id, chat_id=…)` 里 `matched_by == "open_id"` 的那条 `name`（**会扫 `messages`**）；
+5. **掩码** `ou_04b4…d07`（前 6 + `…` + 后 4）。
 
-🔴 **第 4 步是终点，不是「回退 `open_id`」**：任何路径都不把完整 36 位 `open_id` 端给用户。
+🔴 **第 5 步是终点，不是「回退 `open_id`」**：任何路径都不把完整 36 位 `open_id` 端给用户。
 
 深链 / 浅链（`deep` 参数）：
 
-- `deep=False` = **卡片回调的同步路径**：只做第 1、2 步（进程缓存 + 成员缓存主键读），不扫 `messages` —— ws 回调必须立刻返回，无界增长的表不能挂在它上面；
-- `deep=True` = **后台线程**（`_CARD_EXECUTOR` 里的 `_resolve_approval_and_notify`）：补上第 3 步，解析结果**同时**用于 `resolve(decided_by_name=…)` 落快照与卡片回执。浅链解析到的名字会回填进程缓存，所以两条路径在常见情形下给出同一个名字。
+- `deep=False` = **卡片回调的同步路径**：做第 1–3 步（身份账本 + 进程缓存 + 成员缓存主键读），不扫 `messages` —— ws 回调必须立刻返回，无界增长的表不能挂在它上面；
+- `deep=True` = **后台线程**（`_CARD_EXECUTOR` 里的 `_resolve_approval_and_notify`）：补上第 4 步，解析结果**同时**用于 `resolve(decided_by_name=…)` 落快照与卡片回执。浅链解析到的名字会回填进程缓存，所以两条路径在常见情形下给出同一个名字。浅链 miss（回执只能打掩码）时，后台深链仍会把解析到的名字写进 `decided_by_name`；全都解析不到时快照留空，绝不把掩码固化成名字。
 - 落库路径：`resolve(approval_id, decision, decided_by=…, decided_by_name=…)` —— 两个参数分开传，机器键由适配器给（原始 `open_id`），名字由解析链给。
 
 ---
@@ -177,8 +182,11 @@ python3 -m pytest tests/test_approval_adapters.py -q
 # 卡片 v2：目标落全长 + 四段式正文
 python3 -m pytest tests/test_approval_card_v2.py -q
 
-# 审批人身份：名字快照落库 + 解析链（缓存/成员缓存/掩码）+ 深链浅链
+# 审批人身份：名字快照落库 + 解析链（账本/缓存/成员缓存/掩码）+ 深链浅链
 python3 -m pytest tests/test_approval_identity.py -q
+
+# 审批卡 UX 收尾（#371）：标题/原因模板/唯一命令块/脚注去重/审批人姓名
+python3 -m pytest tests/test_approval_card_ux.py -q
 
 # 全量（含风险分级相关）
 python3 -m pytest tests/ -k approval -q

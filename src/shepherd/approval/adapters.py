@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -363,12 +364,10 @@ def _story_complete_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
 TARGET_BODY_MAX = 4000
 #: 标题里「对象」的摘要长度（标题一行放得下）
 TARGET_HEADLINE_MAX = 60
-#: ``code.*`` 动作的参数预览上限（前 N 行 / 前 N 字符）
-CODE_PREVIEW_MAX_LINES = 3
-CODE_PREVIEW_MAX_CHARS = 200
 
 #: 动作 ⇒ 人话标签的 key · Action → human label key.
-#: 未登记的 action **回退原文**（不编造、也不吞掉真实动作名）。
+#: 未登记的 action 由标题回退到 ``approval.title_labels.needs_approval``
+#: （真实动作名留在脚注 ``action: …``）。
 _ACTION_LABEL_KEYS: dict[str, str] = {
     "code.modify": "approval.action_labels.code_modify",
     "project.create": "approval.action_labels.project_create",
@@ -380,8 +379,27 @@ _ACTION_LABEL_KEYS: dict[str, str] = {
     "self.process": "approval.action_labels.self_process",
 }
 
+#: 守卫目标分类 ⇒ 标题主语 / 原因模板的 key 后缀 · Guard target_class → verdict key.
+#: 例：``remote``（git push）⇒ 标题「远程发布」+ 原因模板 ``remote_publish``。
+_VERDICT_TARGET_CLASS_KEYS: dict[str, str] = {
+    "remote": "remote_publish",
+    "soul": "soul_edit",
+    "framework": "framework_edit",
+    "shared_skills": "shared_skills",
+    "profile_config": "profile_config",
+    "protected_file": "protected_file",
+    "other": "protected_dir",
+    "discard": "git_discard",
+}
+
 #: 只在灰色脚注里出现的内部枚举 · Internal enums shown in the grey footnote only.
 _FOOTNOTE_ENUM_KEYS = ("tool", "category", "mode", "operator_role", "target_class")
+
+#: guard 写在 reason 末尾的机器尾巴（``[operator=... role=... target=...]``）——
+#: 展示层剥掉（正文/脚注已有同一批字段），库里原样保留（审计靠它）。
+_MACHINE_SUFFIX_RE = re.compile(r"\s*\[operator=.*\]\s*$", re.S)
+#: 远程发布命令形态兜底（``target_class`` 缺失时按 target 识别 git push）
+_GIT_PUSH_RE = re.compile(r"\bgit\b[^\n;&|]*\bpush\b")
 
 
 def _value_text(value: Any) -> str:
@@ -394,13 +412,65 @@ def _value_text(value: Any) -> str:
 
 
 def _action_label(action: str, lm: LocaleManager) -> str:
-    """动作 ⇒ 人话标签（未登记 ⇒ 原文）· Human label for an approval action."""
+    """动作 ⇒ 人话标签（未登记 ⇒ 空串）· Human label for an approval action."""
     key = _ACTION_LABEL_KEYS.get(action)
     if key:
         label = lm.t_or_none(key)
         if label and label.strip():
             return label.strip()
-    return action
+    return ""
+
+
+def _guard_verdict(ctx: dict) -> str:
+    """ctx ⇒ 守卫判据名（非守卫请求 ⇒ 空串）· Guard verdict key from context."""
+    category = _value_text(ctx.get("category")).strip()
+    if category == "self_process":
+        return "self_process"
+    if category != "self_modify":
+        return ""
+    tclass = _value_text(ctx.get("target_class")).strip()
+    return _VERDICT_TARGET_CLASS_KEYS.get(tclass, "")
+
+
+def _looks_like_git_push(target: str) -> bool:
+    """命令形态是否是远程发布 · Whether the target looks like a git push."""
+    return bool(_GIT_PUSH_RE.search(target or ""))
+
+
+def _title_label(req: ApprovalRequest, lm: LocaleManager, ctx: dict) -> str:
+    """标题主语：远程发布 / 动作人话标签 / 未知回退「需要授权」.
+
+    不能所有审批都写「修改代码」——远程发布（``git push``）不是代码修改。
+    判定顺序：guard 判据（``target_class=remote``）或命令形态（git push）⇒
+    「远程发布」；已登记动作 ⇒ 人话标签；未知 ⇒ 「需要授权」（locale）。
+    """
+    verdict = _guard_verdict(ctx)
+    if verdict == "remote_publish" or _looks_like_git_push(req.target):
+        label = lm.t_or_none("approval.title_labels.remote_publish")
+        if label and label.strip():
+            return label.strip()
+    known = _action_label(req.action, lm)
+    if known:
+        return known
+    fallback = lm.t_or_none("approval.title_labels.needs_approval")
+    return (fallback or "").strip() or lm.t("approval.title_labels.needs_approval")
+
+
+def _plain_reason(req: ApprovalRequest, lm: LocaleManager, ctx: dict, raw: str) -> str:
+    """卡片展示的原因短句 · One plain sentence for the approval card.
+
+    guard 判据（``category`` / ``target_class``）走确定性模板
+    ``approval.reason_templates.<verdict>``（不走 LLM）；机器串原样留在
+    审批行的 ``context.reason``（审计/事件字段），**不丢审计信息**。
+    非 guard 请求保留人给的理由，只剥掉末尾的机器括号尾巴（与脚注重复）。
+    """
+    verdict = _guard_verdict(ctx)
+    if verdict:
+        sentence = lm.t_or_none(f"approval.reason_templates.{verdict}")
+        if sentence and sentence.strip():
+            return sentence.strip()
+    cleaned = _MACHINE_SUFFIX_RE.sub("", raw).strip() if raw else ""
+    return cleaned or lm.t("approval.no_reason")
 
 
 def _target_headline(target: str) -> str:
@@ -435,37 +505,37 @@ def _body_target(req: ApprovalRequest, lm: LocaleManager) -> str:
     return f"{kept}\n{lm.t('approval.target_truncated', id=req.id)}"
 
 
-def _code_preview(target: str, tool: str) -> str:
-    """``code.*`` 动作的参数预览：``tool`` + target 前 3 行 / 前 200 字符."""
-    text = (target or "").strip()
-    if not text:
-        return ""
-    head = "\n".join(text.splitlines()[:CODE_PREVIEW_MAX_LINES])
-    if tool and not head.startswith(f"{tool}:"):
-        head = f"{tool}: {head}"
-    return head[:CODE_PREVIEW_MAX_CHARS]
-
-
-def _generic_footnote(req: ApprovalRequest, lm: LocaleManager, ctx: dict) -> str:
-    """灰色脚注：内部枚举 + 发起方 + 其余上下文 · Grey footnote.
+def _generic_footnote(
+    req: ApprovalRequest, lm: LocaleManager, ctx: dict, *, prose: str = ""
+) -> str:
+    """灰色脚注：只保留正文里没有出现过的技术字段 · Grey footnote.
 
     枚举是**机器口径**（``tool`` / ``category`` / ``mode`` / ``operator_role`` /
     ``target_class``）—— 审批人不需要它们在正文里抢版面，但排障时要能查到。
-    ``reason`` 已在正文第一行 ⇒ 脚注**不重复**。
+    ``reason`` 已在正文第一段 ⇒ 脚注**不重复**；``tool`` 已在命令块前缀里出现
+    ⇒ 也不再重复；其余字段若取值已在正文出现则跳过（避免同一信息渲染两遍）。
     """
     parts = [f"action: {req.action}"]
     for key in _FOOTNOTE_ENUM_KEYS:
         value = ctx.get(key)
         if value is None or (isinstance(value, str) and not value.strip()):
             continue
-        parts.append(f"{key}: {_value_text(value)}")
+        text = _value_text(value)
+        if key == "tool" and prose and text and f"{text}:" in prose:
+            continue
+        parts.append(f"{key}: {text}")
     parts.append(f"requester: {req.requester or lm.t('approval.unspecified')}")
     if req.created_at:
         parts.append(f"created: {req.created_at}")
     for key, value in ctx.items():
         if key == "reason" or key in _FOOTNOTE_ENUM_KEYS:
             continue
-        parts.append(f"{key}: {_value_text(value)}")
+        text = _value_text(value)
+        if not text:
+            continue
+        if prose and text in prose:
+            continue
+        parts.append(f"{key}: {text}")
     return f"<font color='grey'>{' · '.join(parts)}</font>"
 
 
@@ -474,46 +544,42 @@ def _generic_body(req: ApprovalRequest, lm: LocaleManager) -> tuple[str, str]:
 
     **四段式 · Four sections**（顺序固定 —— 审批人从上往下读就能做决定）::
 
-        **为什么需要授权**            ← ① 原因（正文第一行，目标之前；缺 ⇒ 明写「未提供」）
+        **原因**                     ← ① 原因（正文第一行，目标之前；guard 判据走模板）
         <reason>
-        **目标**                     ← ② 目标：**落全长**（>4000 字符才截，并指向审批单）
+        **目标**                     ← ② 非 code.* 目标：**落全长**（>4000 字符才截）
         <target>
-        **参数预览**                 ← ③ 仅 ``code.*``：tool + 前 3 行/前 200 字符，代码块
-        ```<preview>```
+        **参数预览**                 ← ③ ``code.*``：**唯一一个命令块**，命令落全长
+        ```<full command>```
         P0 高危 · 强制审批           ← ④ 风险：只有 P0 再给一句（P1/P2 不重复）
-        <font color='grey'>…</font>  ← ⑤ 脚注：内部枚举（action/tool/category/mode/…）灰色小字
+        <font color='grey'>…</font>  ← ⑤ 脚注：只留正文未出现的技术字段
 
+    ``code.*`` 不再同时渲染「目标」和「参数预览」两块（同一命令只渲染一次）。
     正文只回答「**做什么 / 为什么**」；枚举是排障用的，降到脚注，不占正文。
-    `reason` 只在①②之间出现一次（脚注不重复）。
-
     状态句 = 「此操作需要您的授权。」（决策后换成决策状态句）。
     """
     t = lm.t
     ctx = req.context_dict() or {}
 
-    # ① 原因 —— 审批人第一眼要知道「为什么找我」，缺了就明写（不静默省略）
+    # ① 原因 —— guard 判据走确定性模板；非 guard 保留人给的理由并剥机器尾巴
     raw_reason = ctx.get("reason")
     reason_text = _value_text(raw_reason).strip() if raw_reason is not None else ""
-    why_text = reason_text or t("approval.no_reason")
+    why_text = _plain_reason(req, lm, ctx, reason_text)
+    blocks = [f"{t('approval.why_label')}\n{why_text}"]
 
-    # ② 目标 —— **不静默截断**（长命令的尾部参数往往才是真正要看的那一段）
-    blocks = [
-        f"{t('approval.why_label')}\n{why_text}",
-        f"{t('approval.target_label')}\n{_body_target(req, lm)}",
-    ]
-
-    # ③ 参数预览 —— 代码类动作保留可读的命令/补丁预览（不要压成一句话）
+    # ② 目标 / ③ 命令块 —— code.* 只保留一个命令块（完整命令，不截 200 字符）
+    target_text = _body_target(req, lm)
     if req.action.startswith("code."):
-        preview = _code_preview(req.target, _value_text(ctx.get("tool")).strip())
-        if preview:
-            blocks.append(f"{t('approval.params_label')}\n```\n{preview}\n```")
+        blocks.append(f"{t('approval.params_label')}\n```\n{target_text}\n```")
+    else:
+        blocks.append(f"{t('approval.target_label')}\n{target_text}")
 
     # ④ 风险 —— 头部颜色/标签已有；正文只给 P0 一句短警示
     if req.risk_level == "P0":
         blocks.append(t("approval.risk_p0"))
 
-    # ⑤ 脚注 —— 内部枚举（决策与排障用）灰色小字，不占正文
-    blocks.append(_generic_footnote(req, lm, ctx))
+    # ⑤ 脚注 —— 只保留正文未出现的内部枚举/上下文（不重复同一信息）
+    prose = "\n\n".join(blocks)
+    blocks.append(_generic_footnote(req, lm, ctx, prose=prose))
 
     return "\n\n".join(blocks), t("approval.requires_approval")
 
@@ -521,17 +587,19 @@ def _generic_body(req: ApprovalRequest, lm: LocaleManager) -> tuple[str, str]:
 def _generic_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
     """通用审批**意图**（非 story.delete / story.complete）· Generic approval intent.
 
-    标题 = 「🔐 **动作 · 对象**」—— 动作走人话标签（``approval.action_labels``），
-    不再把 ``code.modify`` 这类枚举直接端给人看；未登记的动作**回退原文**
-    （不编造、不吞掉真实动作名）。对象取 ``target`` 的第一段（``: `` 之后）。
+    标题 = 「🔐 **主语 · 对象**」—— 主语按 action / ``target_class`` / ``target``
+    区分（远程发布 ⇒ 「远程发布」；普通自改代码 ⇒ 「修改代码」；未知 ⇒
+    「需要授权」），不再把 ``code.modify`` 这类枚举直接端给人看。
+    对象取 ``target`` 的第一段（``: `` 之后）。
     """
     t = lm.t
+    ctx = req.context_dict() or {}
     body_main, status_sentence = _generic_body(req, lm)
     return RichForm(
         kind=KIND_APPROVAL,
         title=t(
             "approval.generic_title",
-            action=_action_label(req.action, lm),
+            action=_title_label(req, lm, ctx),
             target=_target_headline(req.target) or "—",
         ),
         body=_join_body(body_main, status_sentence),

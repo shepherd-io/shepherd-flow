@@ -358,10 +358,25 @@ approval:
     story_archive: "归档 Story"
     cron_remove: "删除定时任务"
     self_process: "终止进程"
-  # 通用审批卡标题：动作 · 对象（对象 = target 第一段，<=60 字符）
+  # 通用审批卡标题：主语 · 对象（对象 = target 第一段，<=60 字符）
   generic_title: "🔐 {action} · {target}"
-  # 正文四段：① 原因 ② 目标（落全长） ③ 参数预览（仅 code.*） ④ 灰色脚注
-  why_label: "**为什么需要授权**"
+  # 标题主语（guard 判据 / 未知动作）：远程发布不是代码修改；未知回退「需要授权」
+  title_labels:
+    remote_publish: "远程发布"
+    needs_approval: "需要授权"
+  # 正文四段：① 原因 ② 目标（落全长） ③ 参数预览（仅 code.*，唯一命令块） ④ 灰色脚注
+  why_label: "**原因**"
+  # 守卫判据 ⇒ 确定性模板短句（机器串保留在审批行的 context.reason，审计不丢）
+  reason_templates:
+    remote_publish: "这条命令会把改动推送到远程仓库，远程发布不可撤回，需要你确认。"
+    soul_edit: "这次操作会修改人格定义，改它等于改变这个智能体的身份，需要你确认。"
+    framework_edit: "这次操作会修改框架源码，会影响正在运行的智能体，需要你确认。"
+    shared_skills: "这次操作会修改共享技能（L2），会影响其他智能体，需要你确认。"
+    protected_dir: "这次操作会写入受保护目录（数据/配置），需要你确认。"
+    profile_config: "这次操作会修改智能体配置，需要你确认。"
+    protected_file: "这次操作会改动受保护的凭据或审计文件，需要你确认。"
+    self_process: "这条命令会终止一个进程，可能影响正在运行的服务，需要你确认。"
+    git_discard: "这个版本控制操作会丢弃本地改动，无法恢复，需要你确认。"
   target_label: "**目标**"
   params_label: "**参数预览**"
   target_truncated: "…（完整内容见审批单 `{id}`）"

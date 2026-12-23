@@ -33,6 +33,7 @@ from pathlib import Path
 
 import pytest
 
+from shepherd import identity_store
 from shepherd.approval.adapters import FeishuApprovalAdapter
 from shepherd.approval.engine import ApprovalEngine
 from shepherd.gateway import people_lookup
@@ -124,12 +125,26 @@ def _make_runtime_db(path: str, *, member_name: str = "", message_name: str = ""
         conn.close()
 
 
+def _make_identity_db(path: str, *, display_name: str = "账本姓名") -> str:
+    """造一个最小身份账本：account_bindings(feishu/open_id) → identities.display_name."""
+    store = identity_store.IdentityStore(path)
+    try:
+        ident = store.create_identity(
+            "human", handle="ledger-user", display_name=display_name
+        )
+        store.bind("feishu", "open_id", OPEN_ID, ident.uid)
+    finally:
+        store.close()
+    return path
+
+
 @pytest.fixture()
 def empty_runtime(tmp_path, monkeypatch):
-    """人员库里**没有**这个人 ⇒ 链路只能走到掩码。"""
+    """人员库里**没有**这个人 ⇒ 链路只能走到掩码."""
     path = str(tmp_path / "runtime-empty.db")
     _make_runtime_db(path)
     monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", path)
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "missing-identity.db"))
     _NAME_CACHE.clear()
     yield path
     _NAME_CACHE.clear()
@@ -137,10 +152,11 @@ def empty_runtime(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def member_runtime(tmp_path, monkeypatch):
-    """``chat_members_cache`` 里有这个人（群成员缓存）。"""
+    """``chat_members_cache`` 里有这个人（群成员缓存）；身份账本缺席."""
     path = str(tmp_path / "runtime-member.db")
     _make_runtime_db(path, member_name="李四")
     monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", path)
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "missing-identity.db"))
     _NAME_CACHE.clear()
     yield path
     _NAME_CACHE.clear()
@@ -148,12 +164,26 @@ def member_runtime(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def messages_only_runtime(tmp_path, monkeypatch):
-    """只有**历史消息**里有名字（成员缓存没有）⇒ 只有深链能拿到。"""
+    """只有**历史消息**里有名字（成员缓存没有）⇒ 只有深链能拿到."""
     path = str(tmp_path / "runtime-messages.db")
     _make_runtime_db(path, message_name="王五")
     monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", path)
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "missing-identity.db"))
     _NAME_CACHE.clear()
     yield path
+    _NAME_CACHE.clear()
+
+
+@pytest.fixture()
+def ledger_runtime(tmp_path, monkeypatch):
+    """身份账本里有这个人（Feishu 成员缓存 / 历史消息都没有）."""
+    path = str(tmp_path / "runtime-empty-ledger.db")
+    _make_runtime_db(path)
+    ledger = _make_identity_db(str(tmp_path / "identity.db"))
+    monkeypatch.setenv("SHEPHERD_RUNTIME_DB_PATH", path)
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", ledger)
+    _NAME_CACHE.clear()
+    yield ledger
     _NAME_CACHE.clear()
 
 
@@ -226,6 +256,48 @@ def test_member_cache_supplies_the_name_when_process_cache_misses(
     assert row.decided_by == OPEN_ID
     # 解析到的名字回填进程缓存 ⇒ 卡片回执（浅链）与快照是同一个名字
     assert _NAME_CACHE[OPEN_ID] == "李四"
+
+
+# ══════════════════════════════════════════════════════════════════
+#  D2-bis · 身份账本命中（Feishu 缓存/消息都 miss，浅链也能拿到名字）
+# ══════════════════════════════════════════════════════════════════
+
+
+def test_identity_ledger_supplies_name_when_feishu_sources_miss(
+    tmp_path, ledger_runtime
+):
+    """账本命中 ⇒ 名字来自 ``identities.display_name``（浅链也命中，不落掩码）."""
+    engine = ApprovalEngine(str(tmp_path / "flow.db"))
+    approval_id = _pending(engine)
+    assert _NAME_CACHE == {}
+
+    # 卡片回调同步路径（deep=False）也认账本 ⇒ 回执同名字
+    assert _display_name(OPEN_ID, CHAT_ID, deep=False) == "账本姓名"
+    _NAME_CACHE.clear()
+
+    _resolve_in_background(engine, approval_id)
+
+    row = engine.get(approval_id)
+    assert row.decided_by_name == "账本姓名"
+    assert row.decided_by == OPEN_ID
+    assert _NAME_CACHE[OPEN_ID] == "账本姓名"
+
+
+def test_snapshot_writer_covers_shallow_miss_with_deep_name(
+    tmp_path, messages_only_runtime
+):
+    """浅查询 miss（回执只能打掩码）⇒ 后台深链仍解析到名字并写进快照."""
+    engine = ApprovalEngine(str(tmp_path / "flow.db"))
+    approval_id = _pending(engine)
+
+    shallow = _display_name(OPEN_ID, CHAT_ID, deep=False)
+    assert shallow == people_lookup.mask_person_id(OPEN_ID)
+
+    _resolve_in_background(engine, approval_id)
+
+    row = engine.get(approval_id)
+    assert row.decided_by_name == "王五", "浅查询 miss 不得把快照写成空/掩码"
+    assert row.decided_by == OPEN_ID
 
 
 # ══════════════════════════════════════════════════════════════════
