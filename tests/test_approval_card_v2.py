@@ -37,8 +37,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from shepherd.approval.adapters import (  # noqa: E402
-    CODE_PREVIEW_MAX_CHARS,
-    CODE_PREVIEW_MAX_LINES,
     TARGET_BODY_MAX,
     FeishuApprovalAdapter,
     build_approval_body,
@@ -202,14 +200,19 @@ def test_overlong_target_is_truncated_only_with_a_pointer_to_the_record():
 # ══════════════════════════════════════════════════════════════════════
 
 def test_reason_is_the_first_block_before_the_target():
-    """顺序固定：原因（正文第一段）在目标之前 —— 审批人先看「为什么找我」."""
+    """顺序固定：原因（正文第一段）在命令块之前 —— 审批人先看「为什么找我」.
+
+    #371 契约变更：guard 判据（``category=self_modify`` + ``target_class``）的
+    原因走确定性模板短句，不再把机器串端到人眼前（审计串仍在审批行里）。
+    """
     req = _req(context=_code_ctx())
     main, _sentence = build_approval_body(req, "zh")
 
     assert main.startswith(_t("approval.why_label")), "原因必须是正文第一段"
-    assert main.index(REASON) < main.index(_t("approval.target_label"))
-    assert main.index(_t("approval.why_label")) < main.index(_t("approval.target_label"))
-    assert main.index(_t("approval.target_label")) < main.index(COMMAND)
+    assert _t("approval.reason_templates.framework_edit") in main
+    assert main.index(_t("approval.why_label")) < main.index(_t("approval.params_label"))
+    assert main.index(_t("approval.params_label")) < main.index(COMMAND)
+    assert REASON not in main, "机器串不进卡片（保留在审批行 context.reason）"
 
 
 def test_missing_reason_is_stated_explicitly():
@@ -237,12 +240,12 @@ def test_internal_enums_only_in_the_grey_footnote():
 
 
 def test_reason_is_not_repeated_in_the_footnote():
-    """``reason`` 只在正文出现过一次 —— 脚注不重复（同一句话不要出现两遍）."""
+    """展示的原因只在正文出现一次 —— 脚注不重复（同一句话不要出现两遍）."""
     main, _sentence = build_approval_body(_req(context=_code_ctx()), "zh")
     _prose, footnote = _split_footnote(main)
 
     assert "reason:" not in footnote
-    assert main.count(REASON) == 1
+    assert main.count(_t("approval.reason_templates.framework_edit")) == 1
 
 
 def test_p0_keeps_one_short_warning_and_p1_does_not_repeat_risk():
@@ -255,21 +258,23 @@ def test_p0_keeps_one_short_warning_and_p1_does_not_repeat_risk():
     assert _t("approval.risk_p0") not in p1_main
 
 
-def test_code_action_keeps_a_command_preview_block():
-    """``code.*`` 保留参数预览：代码块里给 tool + 前 3 行 / 前 200 字符."""
+def test_code_action_keeps_one_full_command_block():
+    """``code.*`` 只渲染一个命令块：完整命令落代码块（不再 200 字符 / 3 行截断）.
+
+    #371 契约变更：旧版同时渲染「目标」与「参数预览」两块（同一命令两遍），
+    且预览被截到 3 行 / 200 字符；现在只保留一个命令块、命令落全长。
+    """
     five_lines = "\n".join(f"line-{i}" for i in range(1, 6))
-    req = _req(target=f"terminal: echo hi\n{five_lines}", context=_code_ctx())
+    command = f"terminal: echo hi\n{five_lines}"
+    req = _req(target=command, context=_code_ctx())
 
     main, _sentence = build_approval_body(req, "zh")
 
-    assert main.count("```") == 2, "预览必须是**一个**代码块（不是压成一句话）"
+    assert main.count("```") == 2, "命令只渲染一个代码块"
+    assert _t("approval.target_label") not in main, "code.* 不再重复渲染目标块"
     preview = main.split("```")[1].strip()
-    assert preview.startswith("terminal:"), "预览要带 tool"
-    assert len(preview.splitlines()) <= CODE_PREVIEW_MAX_LINES
-    assert len(preview) <= CODE_PREVIEW_MAX_CHARS
-    # 前 3 行 = "terminal: echo hi" + line-1 + line-2；line-3 起不进预览
-    assert "line-2" in preview
-    assert "line-3" not in preview, "超出的行不进预览"
+    assert preview == command, "命令块展示完整命令（不截行/不截字符）"
+    assert main.count(command) == 1, "同一命令只出现一次"
 
 
 def test_non_code_action_has_no_preview_block():
@@ -294,10 +299,17 @@ def test_known_action_uses_a_human_label_in_the_title():
     assert COMMAND in form.title, "标题给「对象」"
 
 
-def test_unknown_action_falls_back_to_the_raw_action_name():
-    """未登记的动作 ⇒ 回退原文（不编造、不吞掉真实动作名）."""
+def test_unknown_action_falls_back_to_the_needs_approval_label():
+    """未知动作 ⇒ 标题回退「需要授权」（#371 契约变更）.
+
+    旧行为把原始 ``action`` 串当标题主语（``plugin.install · demo``）；
+    现在统一回退到 ``approval.title_labels.needs_approval``，真实动作名
+    仍留在灰色脚注（``action: plugin.install``）——不丢排障信息。
+    """
     form = build_approval_intent(_req(action="plugin.install", target="plugin: demo"), "zh")
-    assert "plugin.install" in form.title
+    assert _t("approval.title_labels.needs_approval") in form.title
+    assert "plugin.install" not in form.title
+    assert "action: plugin.install" in form.body
 
 
 def test_title_object_is_capped_to_one_line():

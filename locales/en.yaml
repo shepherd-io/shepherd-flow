@@ -362,10 +362,25 @@ approval:
     story_archive: "Archive story"
     cron_remove: "Delete scheduled job"
     self_process: "Stop a process"
-  # Generic card title: action · object (object = first segment of target, <=60 chars)
+  # Generic card title: subject · object (object = first segment of target, <=60 chars)
   generic_title: "🔐 {action} · {target}"
-  # Body sections: 1 reason 2 target (full length) 3 command preview (code.* only) 4 grey footnote
-  why_label: "**Why this needs approval**"
+  # Title subject (guard verdict / unknown action): remote publish is not a code edit
+  title_labels:
+    remote_publish: "Remote publish"
+    needs_approval: "Approval needed"
+  # Body sections: 1 reason 2 target (full length) 3 command block (code.* only) 4 grey footnote
+  why_label: "**Reason**"
+  # Guard verdict -> deterministic plain sentence (machine string stays in context.reason)
+  reason_templates:
+    remote_publish: "This command pushes changes to a remote repository (git push); remote publishes cannot be undone, so your confirmation is required."
+    soul_edit: "This operation edits the persona definition (SOUL), which changes this agent's identity; your confirmation is required."
+    framework_edit: "This operation edits framework source code, affecting running agents; your confirmation is required."
+    shared_skills: "This operation edits shared skills (L2), affecting other agents; your confirmation is required."
+    protected_dir: "This operation writes into a protected directory (data/config); your confirmation is required."
+    profile_config: "This operation edits a profile configuration; your confirmation is required."
+    protected_file: "This operation touches protected credential or audit files; your confirmation is required."
+    self_process: "This command terminates a process and may disrupt running services; your confirmation is required."
+    git_discard: "This git operation discards local changes and cannot be undone; your confirmation is required."
   target_label: "**Target**"
   params_label: "**Command preview**"
   target_truncated: "… (full content in approval record `{id}`)"

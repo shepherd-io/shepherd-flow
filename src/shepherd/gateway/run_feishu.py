@@ -3469,11 +3469,12 @@ def _display_name(open_id: str, chat_id: str = "", *, deep: bool = True) -> str:
 
     链路（真源在 :func:`shepherd.gateway.people_lookup.display_name`）：
 
-    1. 进程内 ``_sender_name_cache``；
-    2. ``chat_members_cache`` 主键读（``chat_id`` + ``open_id``，O(1)）；
-    3. ``deep=True`` 时 ``people_lookup.resolve_person`` 里 ``matched_by == "open_id"``
+    1. 身份账本 ``account_bindings(feishu/open_id) → identities.display_name``（O(1)）；
+    2. 进程内 ``_sender_name_cache``；
+    3. ``chat_members_cache`` 主键读（``chat_id`` + ``open_id``，O(1)）；
+    4. ``deep=True`` 时 ``people_lookup.resolve_person`` 里 ``matched_by == "open_id"``
        的那条 ``name``（**会扫 ``messages``**）；
-    4. 掩码 ``ou_04b4…d07``（前 6 + ``…`` + 后 4）。
+    5. 掩码 ``ou_04b4…d07``（前 6 + ``…`` + 后 4）。
 
     🔴 **绝不回退完整 36 位 open_id**：那串东西对人不携带信息，还把卡片版面撑破；
        审计要精确回查请用 ``approval_requests.decided_by``（机器键）。

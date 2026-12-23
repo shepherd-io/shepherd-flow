@@ -249,6 +249,41 @@ def _person_name(open_id: str, chat_id: str, *, db_path: str | None = None) -> s
     return ""
 
 
+def _ledger_name(
+    open_id: str, *, channel: str = "feishu", claim: str = "open_id"
+) -> str:
+    """身份账本里的显示名 · Display name from the kernel identity ledger.
+
+    ``account_bindings(channel='feishu', claim='open_id', external_id=<open_id>)``
+    → ``identities.display_name``（只读 + 活绑定 + 主键查，O(1)）。
+    账本不存在 / 未绑 / 表缺失 ⇒ 空串（调用方继续走下一条 Feishu 名称来源）。
+    """
+    key = str(open_id or "").strip()
+    if not key:
+        return ""
+    try:
+        from ..identity_store import open_ledger_readonly
+    except Exception:  # noqa: BLE001 - 账本模块不可得 ⇒ 视作未绑
+        return ""
+    conn = open_ledger_readonly()
+    if conn is None:
+        return ""
+    try:
+        row = conn.execute(
+            "SELECT i.display_name AS display_name "
+            "FROM account_bindings b JOIN identities i ON i.uid = b.uid "
+            "WHERE b.channel = ? AND b.claim = ? AND b.external_id = ? "
+            "AND (b.revoked_at IS NULL OR b.revoked_at = '') "
+            "LIMIT 1",
+            (channel, claim, key),
+        ).fetchone()
+    except sqlite3.Error:
+        return ""
+    finally:
+        conn.close()
+    return str(row["display_name"] or "").strip() if row else ""
+
+
 def display_name(
     open_id: str,
     *,
@@ -261,16 +296,17 @@ def display_name(
 
     解析顺序（命中即返回）:
 
-    1. ``cache``（进程内的 ``open_id → name``，消息事件 / 回调 operator 收集）；
-    2. ``chat_members_cache`` 主键读（``chat_id`` + ``open_id``，O(1)）；
-    3. ``deep=True`` 时再走 :func:`resolve_person`（会扫 ``messages``）；
-    4. 掩码 :func:`mask_person_id`（``ou_04b4…d07``）。
+    1. **身份账本**（``account_bindings`` → ``identities.display_name``，O(1)）；
+    2. ``cache``（进程内的 ``open_id → name``，消息事件 / 回调 operator 收集）；
+    3. ``chat_members_cache`` 主键读（``chat_id`` + ``open_id``，O(1)）；
+    4. ``deep=True`` 时再走 :func:`resolve_person`（会扫 ``messages``）；
+    5. 掩码 :func:`mask_person_id`（``ou_04b4…d07``）。
 
-    **绝不回退完整机器键**：第 4 步是终点，不是「回退 open_id」。
-    解析到的名字会回填 ``cache``（下次直接命中第 1 步）。
+    **绝不回退完整机器键**：第 5 步是终点，不是「回退 open_id」。
+    解析到的名字会回填 ``cache``（下次直接命中）。
 
     Args:
-        chat_id: 限定群（成员缓存按群存）；空 ⇒ 跳过第 2 步
+        chat_id: 限定群（成员缓存按群存）；空 ⇒ 跳过第 3 步
         cache: 进程内缓存 dict（可写，命中/解析成功会回填）
         deep: 是否允许扫 ``messages``。**卡片回调的同步路径传 False**，
             后台线程传 True
@@ -278,6 +314,11 @@ def display_name(
     key = str(open_id or "").strip()
     if not key:
         return ""
+    ledger = _ledger_name(key)
+    if ledger:
+        if cache is not None:
+            cache[key] = ledger
+        return ledger
     if cache is not None:
         hit = str(cache.get(key) or "").strip()
         if hit:
