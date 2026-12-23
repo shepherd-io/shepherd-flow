@@ -249,6 +249,16 @@ DEFAULT_CONFIG: dict = {
             "enabled": True,
             "poll_interval": 30,
         },
+        # ── wake 订阅宿主侧消费 · Wake subscription consumer（docs/design/gateway.md §8.6）──
+        # 独立于 knock：knock.enabled=false 不连带关闭 wake 订阅消费（docs/design/wake-host §7）。
+        # gateway 进程内的 wake 订阅轮询线程：缺省开、30s；每次唤醒后按订阅冷却 60s；
+        # 一次合并唤醒最多带 20 条 id-only 事件。
+        "wake_subscriptions": {
+            "enabled": True,
+            "poll_interval": 30,
+            "cooldown": 60,
+            "max_batch": 20,
+        },
         # ── 学习复盘 · Learning review（docs/design/learning-loop.md §6）──
         # 默认值**只写在这里**（单一真源）。团队复盘（scope=team）是同一 review
         # 执行体的第二个作用域：按天在 controller profile 上执行；缺省关闭 ⇒

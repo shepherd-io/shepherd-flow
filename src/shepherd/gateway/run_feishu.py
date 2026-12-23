@@ -23,6 +23,7 @@ sys.path.append(_src_dir)
 from shepherd.feishu import resolve_feishu_base  # noqa: E402
 from shepherd.paths import (  # noqa: E402
     get_builtin_skills_dir,
+    get_flow_db_path,
     get_memory_db_path,
     get_profile_dir,
     get_runtime_db_path,
@@ -135,6 +136,12 @@ from shepherd.memory.gate import MemoryGate
 from shepherd.memory.capacity import CapacityManager
 from shepherd.memory.knock import render_knock_message as _render_knock_message
 from shepherd.gateway.knock_poller import run_knock_poller as _run_knock_poller
+from shepherd.gateway.wake_subscription_poller import (
+    default_wake_db_path as _default_wake_db_path,
+    render_wake_message as _render_wake_message,
+    resolve_host_uid as _resolve_wake_host_uid,
+    run_wake_subscription_poller as _run_wake_subscription_poller,
+)
 from shepherd.gateway.review_agent import create_review_agent
 from shepherd.gateway.imprint_async import (
     ImprintDispatcher,
@@ -6761,6 +6768,146 @@ def _start_knock_consumer() -> None:
 
 
 _start_knock_consumer()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Wake subscription consumer（订阅唤醒 · 0.5.0 #317 4D）
+# ══════════════════════════════════════════════════════════════════════
+# 真源：docs/design/gateway.md §8.6（落点 = 订户本体，D6）。
+# 消费本宿主 uid 的 mode=wake 订阅 ⇒ 命中事件**合并成一次**合成人类通道入站
+# （knock 形态）进本体串行队列。不是分身：不打 ``WAKE_KEY``、不带
+# ``_flute_original``、不调 ``avatar_wake``。id-only 内容；醒来后重读权威状态。
+# 开关：profile.yaml 的 ``deployment.wake_subscriptions.enabled``（缺省 true）
+#      —— 与 ``deployment.knock.enabled`` 无关（knock 关了不连带关订阅唤醒）。
+# 间隔：``deployment.wake_subscriptions.poll_interval``（缺省 30s）。
+
+
+def _synthetic_wake_subscription_event(
+    user_id: str, chat_id: str, text: str, batch: dict
+) -> dict:
+    """把订阅唤醒包装成**飞书形态入站**（与真事件同构 ⇒ 同一条管线）.
+
+    ⚠️ 与 knock 同纪律：**不打**汇总模式标记（这一轮要干活，不是收敛汇报）、
+    **不带** ``_flute_original``（那是系统调度通道 = 分身唤醒）⇒ 判成人类通道
+    ⇒ 唤醒的是**本体**。确定性 ``message_id`` = ``wake-sub:{订阅}:{末事件}``。
+    """
+    sid = str(batch.get("subscription_id") or "")
+    last_event_id = str(batch.get("last_event_id") or "")
+    return {
+        "event": {
+            "message": {
+                "message_id": f"wake-sub:{sid}:{last_event_id}",
+                "chat_id": chat_id,
+                "chat_type": "p2p",
+                "message_type": "text",
+                "content": json.dumps({"text": text}, ensure_ascii=False),
+            },
+            "sender": {"sender_id": {"open_id": user_id}},
+        }
+    }
+
+
+def _consume_wake_subscription(batch: dict) -> bool:
+    """宿主处理器：把一次（合并后的）订阅唤醒交回本体管线.
+
+    无落点 ⇒ **告警并抛出**（绝不静默降级成分身、绝不丢弃）：poller 据此保留游标
+    下一轮重试。落点与 knock / 接续**同一去向**（home_channel / allowed_users 回落链）。
+    """
+    sid = str(batch.get("subscription_id") or "")
+    event_ids = list(batch.get("event_ids") or [])
+    key = str(
+        batch.get("enqueue_key") or f"wake-sub:{sid}:{batch.get('last_event_id') or ''}"
+    )
+    home = _handoff_home_channel()
+    chat_id, session_user = _handoff_landing(home, _handoff_human_user(), {"target": ""})
+    if not chat_id or not session_user:
+        print(
+            f"[wake-sub] ⚠️ 无法唤醒 subscription={sid} events={event_ids} — "
+            f"无落点（allowed_users={_handoff_human_user() or '未配'} "
+            f"home_channel={home or '未配'}）⇒ 保留游标重试",
+            flush=True,
+        )
+        raise RuntimeError("wake subscription has no landing chat")
+
+    text = _render_wake_message(batch)
+    sender = {"sender_id": {"open_id": session_user}}
+    raw = _synthetic_wake_subscription_event(session_user, chat_id, text, batch)
+    # 走真实入站的**串行队列**（与真人消息同一个 worker）⇒ 不与人类那一轮并发
+    _start_msg_worker()
+    _MSG_QUEUE.put((raw, key, chat_id, sender))
+    print(
+        f"[wake-sub] 🔔 唤醒本体 subscription={sid} events={event_ids} "
+        f"→ 落点会话已入队 key={key}",
+        flush=True,
+    )
+    return True
+
+
+def _start_wake_subscription_consumer() -> None:
+    """拉起 wake 订阅消费循环（后台守护线程 · 随网关进程生灭）.
+
+    关掉的方式：``deployment.wake_subscriptions.enabled=false`` ⇒ 不起线程。
+    宿主 uid 解析不到（``identity.authz_uid`` 为空）⇒ 告警并**不启动**（fail closed）。
+    """
+    try:
+        _wake_cfg = (
+            (_profile_config.get("deployment", {}) or {}).get("wake_subscriptions", {}) or {}
+        )
+        if not bool(_wake_cfg.get("enabled", True)):
+            print(
+                f"[wake-sub] 消费已关闭（deployment.wake_subscriptions.enabled=false）"
+                f"profile={PROFILE}",
+                flush=True,
+            )
+            return
+        interval = float(_wake_cfg.get("poll_interval", 30))
+        cooldown = float(_wake_cfg.get("cooldown", 60))
+        max_batch = int(_wake_cfg.get("max_batch", 20))
+    except Exception:  # noqa: BLE001 - 配置读不到 ⇒ 用缺省值（不起线程才是真故障）
+        interval, cooldown, max_batch = 30.0, 60.0, 20
+
+    self_uid = _resolve_wake_host_uid(PROFILE)
+    if not self_uid:
+        print(
+            f"[wake-sub] ⚠️ 本宿主没有可用的订户 uid（fail closed）profile={PROFILE}"
+            " ⇒ 不启动 wake 订阅消费",
+            flush=True,
+        )
+        return
+
+    flow_db_path = get_flow_db_path()
+    wake_db_path = _default_wake_db_path(flow_db_path)
+
+    def _loop() -> None:
+        try:
+            # 等模块初始化收尾（gateway / adapter 都在 import 期建）再开扫
+            time.sleep(min(5.0, max(0.0, interval)))
+            asyncio.run(
+                _run_wake_subscription_poller(
+                    profile=PROFILE,
+                    subscriber_uid=self_uid,
+                    flow_db_path=flow_db_path,
+                    wake_db_path=wake_db_path,
+                    wake=_consume_wake_subscription,
+                    is_busy=_human_turn_pending,
+                    interval=interval,
+                    cooldown=cooldown,
+                    max_batch=max_batch,
+                )
+            )
+        except Exception:  # noqa: BLE001 - 线程体不得静默死掉（打印出来可定位）
+            print("[wake-sub] consumer thread exited unexpectedly", flush=True)
+
+    threading.Thread(target=_loop, daemon=True, name="wake-sub-consumer").start()
+    print(
+        f"[wake-sub] 消费者已启动 — profile={PROFILE} interval={interval}s "
+        f"cooldown={cooldown}s max_batch={max_batch} flow_db={flow_db_path} "
+        f"wake_db={wake_db_path}",
+        flush=True,
+    )
+
+
+_start_wake_subscription_consumer()
 
 # ── Cron scheduler（进程内调度，多实例租约排他）──
 # 开关：profile.yaml 的 deployment.cron_enabled（默认 true，来自 config_loader 内置默认）。

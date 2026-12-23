@@ -517,6 +517,36 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         ),
     ),
 
+    # ── wake 订阅宿主侧消费 · Wake subscription consumer（docs/design/gateway.md §8.6）──
+    "deployment.wake_subscriptions.enabled": _S(
+        "bool", writable_by="human",
+        note=(
+            "gateway 内 wake 订阅轮询线程开关（缺省开；与 deployment.knock.enabled 无关）；"
+            "gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读"
+        ),
+    ),
+    "deployment.wake_subscriptions.poll_interval": _S(
+        "int", min=1, writable_by="human",
+        note=(
+            "wake 订阅轮询间隔秒数（缺省 30）；"
+            "gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读"
+        ),
+    ),
+    "deployment.wake_subscriptions.cooldown": _S(
+        "int", min=0, writable_by="human",
+        note=(
+            "每次唤醒后按订阅冷却秒数（缺省 60）；"
+            "gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读"
+        ),
+    ),
+    "deployment.wake_subscriptions.max_batch": _S(
+        "int", min=1, writable_by="human",
+        note=(
+            "一次合并唤醒最多带几条事件（缺省 20）；"
+            "gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读"
+        ),
+    ),
+
     # ── 学习复盘 · Learning review（docs/design/learning-loop.md §6）──
     # 团队复盘（scope=team）挂在同一 review 配置块下（``learning_review.team``），
     # 不另造第二套配置真源；缺省关闭 ⇒ 回到既有 personal-only 路径。
