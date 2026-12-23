@@ -34,8 +34,11 @@ git config --get core.hooksPath      # => .githooks
 ## 私有词表
 
 私有词表不进仓库，路径由 `REDLINE_PRIVATE_PATTERNS` 指定，或放在
-`scripts/redline-private.patterns`（软链到仓库外）。没有加载私有词表时脚本会
-明确提示「仅运行通用规则」—— 那种结果**不能**当作「已通过」。
+`scripts/redline-private.patterns`（软链到仓库外）。**linked worktree 里没有这个文件**
+（不共享被 gitignore 的本地文件）时，脚本会经 `git-common-dir` 回退读主 checkout 的同名
+文件 —— pre-push 门禁因此在 worktree 里与主 checkout 同档。公开 clone 两侧都没有，
+仍只跑通用层。没有加载私有词表时脚本会明确提示「仅运行通用规则」—— 那种结果
+**不能**当作「已通过」。
 
 ## 绕过
 

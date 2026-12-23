@@ -108,6 +108,9 @@
 内部部署路径前缀、内部验证用语。
 
 - 路径: 环境变量 `REDLINE_PRIVATE_PATTERNS`，默认 `<脚本目录>/redline-private.patterns`
+- **linked worktree 继承**: worktree 不共享被 gitignore 的本地文件 —— 词表缺失时经
+  `git rev-parse --git-common-dir` 回退读主 checkout 的 `scripts/redline-private.patterns`
+  （`dev-preflight.sh` 与 `pre-push` 同源）。公开 clone 两侧都没有 ⇒ 只跑通用层
 - 格式: `<标签名><空格或制表符><正则>`，一行一条；`#` 开头为注释；正则用 POSIX ERE
 - 模板: `scripts/redline-patterns.example`（只含占位示例，不含任何真实内部值）
 - 标签名以 `@` 开头 = 该条额外用于第 3 步归属判定（适合引用型模式）

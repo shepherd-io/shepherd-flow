@@ -169,3 +169,78 @@ def test_linked_worktree_inherits_the_private_lexicon(checkout: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "inherited from" in result.stdout
     assert "private redline layer: configured" in result.stdout
+
+
+# ── pre-push hook in a linked worktree ─────────────────────────────────────
+# The hook runs the worktree's copy of prepush-redline-check.sh. A linked
+# worktree has no gitignored files, so without inheriting the main checkout's
+# private lexicon the gate would silently fall back to the generic layer and
+# let a private-term commit through (exit 0).
+
+PRIVATE_TERM = "internal-lexicon-hit-1234"
+PRIVATE_PATTERN_LINE = "private-lexicon internal-lexicon-hit-[0-9]{4,}\n"
+
+
+def _install_push_gate(checkout: Path) -> None:
+    scripts = checkout / "scripts"
+    scripts.mkdir(exist_ok=True)
+    for name in ("dev-preflight.sh", "prepush-redline-check.sh"):
+        shutil.copy(REPO_ROOT / "scripts" / name, scripts / name)
+    hooks = checkout / ".githooks"
+    hooks.mkdir(exist_ok=True)
+    shutil.copy(REPO_ROOT / ".githooks" / "pre-push", hooks / "pre-push")
+    _git(checkout, "add", "scripts", ".githooks")
+    _git(checkout, "commit", "-qm", "chore: add the push gate")
+
+
+def _run_pre_push_hook(repo: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(repo / ".githooks" / "pre-push")],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+    )
+
+
+def test_pre_push_hook_inherits_private_lexicon_in_linked_worktree(
+    checkout: Path,
+) -> None:
+    """Worktree pre-push must inherit the main checkout's private lexicon."""
+    _install_push_gate(checkout)
+    (checkout / "scripts" / "redline-private.patterns").write_text(
+        PRIVATE_PATTERN_LINE, encoding="utf-8"
+    )
+    base = _git(checkout, "rev-parse", "HEAD").stdout.strip()
+
+    worktree = checkout.parent / "linked-wt"
+    _git(checkout, "worktree", "add", "-q", str(worktree), "-b", "linked")
+    _git(checkout, "update-ref", "refs/remotes/origin/main", base)
+
+    (worktree / "notes.txt").write_text(PRIVATE_TERM + "\n", encoding="utf-8")
+    _git(worktree, "add", "notes.txt")
+    _git(worktree, "commit", "-qm", "fix(gateway): drop legacy row")
+
+    assert not (worktree / "scripts" / "redline-private.patterns").exists()
+    result = _run_pre_push_hook(worktree)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "private-lexicon" in result.stdout
+    assert "命中" in result.stdout
+    assert str(checkout / "scripts" / "redline-private.patterns") in result.stdout
+
+
+def test_pre_push_hook_generic_only_without_private_lexicon(
+    checkout: Path,
+) -> None:
+    """A plain clone with no private lexicon anywhere still passes clean commits."""
+    _install_push_gate(checkout)
+    base = _git(checkout, "rev-parse", "HEAD").stdout.strip()
+    _git(checkout, "update-ref", "refs/remotes/origin/main", base)
+
+    (checkout / "notes.txt").write_text(PRIVATE_TERM + "\n", encoding="utf-8")
+    _git(checkout, "add", "notes.txt")
+    _git(checkout, "commit", "-qm", "fix(gateway): drop legacy row")
+
+    result = _run_pre_push_hook(checkout)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "未加载私有词表" in result.stdout
+    assert "扫描行数: 0" not in result.stdout
