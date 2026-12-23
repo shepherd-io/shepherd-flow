@@ -506,6 +506,33 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.15 升级到 0.5.1
+
+0.5.1 是 0.5.0 之上的功能版本：owner 侧待确认归属请求列表（#321）、身份读面的 owner 投影与只读批量解析（#377）、项目级 `claim_identity` 与 owner 代领（#378）。**有 schema 增量**：flow.db 新增迁移 **060**（`projects.claim_identity` 与 `task_claims.on_behalf_uid` 两列），latest 从 **059** 变为 **060**；runtime.db 无新迁移（latest 仍是 **035**），升级支持基线仍是 **043**（0.2.0）。不新增依赖、环境变量或 `config.yaml` 配置键。完整说明见 [releases/v0.5.1.md](releases/v0.5.1.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.5.0 = 059，0.5.1 = 060。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径。可在只读副本上用 `scripts/flow-db-migration-rehearsal.py` 演练。
+3. **跑 flow 迁移（写侧）。** 060 给 `projects` 加 `claim_identity`（默认 `'agent'`）、给 `task_claims` 加 `on_behalf_uid`（默认空串）；只加列、不加索引、不带 CHECK，可重放、幂等：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   059 → 060 在同一命令里补齐；runtime.db **不用**跑（0.5.1 没有 runtime 迁移）。生产 `flow.db` 不跑 `MigrationRunner` 时，写侧进程启动的 `ensure_schema()` 会按同一份 DDL 自愈（`task_claims.on_behalf_uid` 在 `CREATE TABLE task_claims` 表尾与 `_RUNTIME_COLUMN_DDL` 双写，`projects.claim_identity` 也登记在 `_RUNTIME_COLUMN_DDL`，**改一处要改两处**）。存量行不回填：历史项目 `claim_identity='agent'`、历史 claim `on_behalf_uid=''`。升级窗口与真实 tag 复验见 [migration-baseline.md](design/migration-baseline.md)。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.5.1`。
+5. **不需要新配置。** 无新增 `config.yaml` 键、无新增环境变量；`claim_identity` 是**项目设置**，走 `PATCH /v1/projects/{projectId}/task-settings`（maintainer · `project:update`，值只认 `agent` / `owner`，非法值 400），事件复用 `project.task_settings_changed`。
+6. **新读面与新写入（升级前知会）：**
+   - `GET /v1/owners/{ownerUid}/ownership-requests`（只读）：只有路径上的 owner 本人可读（否则 403 `owner_uid_mismatch` / `kind_not_human`）；`status` 缺省 `pending`，可 `pending` / `expired` / `decided` / `all`（非法值、未知参数、重复参数 400）；排序 `created_at DESC, request_id DESC`；投影带 `display_name`（查不到给空串），仍不含 claim token / `token_hash`。
+   - `GET /v1/identities/{uid}` 与新增只读 `POST /v1/identities/resolve`：都带 `owner_uid` 与 `owner_display_name`（仅 active 归属的 agent 有值，其余空串）；批量解析请求体只认 `{"uids": [...]}`（1..200 项、去重保留首次顺序、非法 400），响应与去重顺序逐项对齐；两条路由只读、不建身份库、不回退 legacy `agent_keys.owner_uid`。
+   - `PATCH /v1/projects/{projectId}/task-settings` 接受 `claim_identity`；`Claim` / `TaskExecutionClaim` 投影 `on_behalf_uid`。
+7. **行为变化：** 通用身份读面（`GET /v1/identities/{uid}` / `POST /v1/identities/resolve`）向所有**已登录**调用者返回 `owner_uid` / `owner_display_name`；专用归属读面（`GET /v1/agents/{agentUid}/ownership`、`GET /v1/owners/{ownerUid}/agents`）、grant 与申请明细仍 owner-only；D2 明确决策（owner 是责任关系不是隐私关系）。`claim_identity` 默认 `agent`，不改存量 Task 的 `assignee`，也不改已有 active claim 的 `uid` / `on_behalf_uid` / `fence`。切到 `owner` 后，`flow_tasks.assignee` 与 `issues.first_owner_uid` 写 owner uid、`claim.uid` 仍是智能体凭据 uid（租约 / fence / `start_run` gate 3 都按它判），同一 owner 下任意 active 绑定的智能体可代领 / 代完成；`owner -> agent` 后已写为 owner 的 Task 需 maintainer 改派或先把项目切回 `owner`。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.5.1；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
