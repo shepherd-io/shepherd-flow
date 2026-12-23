@@ -30,10 +30,16 @@ from shepherd.api import errors
 #: 主体（16 位 Crockford Base32：0-9 与 A-Z 去掉 I L O U）。
 AGENT = "AGENTA0000000001"
 OTHER_AGENT = "AGENTB0000000001"
+THIRD_AGENT = "AGENTC0000000001"
+FOURTH_AGENT = "AGENTD0000000001"
+APP = "APPAAA0000000001"
 OWNER = "MASTER0000000001"
 OTHER_HUMAN = "RANGER0000000001"
 DORMANT_HUMAN = "DORMNT0000000001"
 GHOST = "GHSTYA0000000001"
+
+#: 请求列表读端点的契约标识（#321）。
+OPERATIONS_321 = frozenset({"GET /v1/owners/{ownerUid}/ownership-requests"})
 
 #: 五个端点的契约标识（与 ``api-v1.yaml`` 逐字一致）。
 OPERATIONS = frozenset(
@@ -99,7 +105,13 @@ def _reset_ledger() -> None:
             if not guard.has_table(conn, table):
                 continue
             conn.execute(
-                f"DELETE FROM {table} WHERE agent_uid IN (?, ?)", (AGENT, OTHER_AGENT)
+                f"DELETE FROM {table} WHERE agent_uid IN (?, ?, ?, ?)",
+                (AGENT, OTHER_AGENT, THIRD_AGENT, FOURTH_AGENT),
+            )
+        if "display_name" in guard.table_columns(conn, "identities"):
+            conn.execute(
+                "UPDATE identities SET display_name = '' WHERE uid IN (?, ?, ?, ?)",
+                (AGENT, OTHER_AGENT, THIRD_AGENT, FOURTH_AGENT),
             )
         conn.commit()
     finally:
@@ -615,6 +627,10 @@ def test_request_readable_by_agent_and_owner_only(world: World) -> None:
 
 
 def test_request_projection_has_no_token_hash(world: World) -> None:
+    """⚠️ 契约变更（#321）：请求投影补 ``display_name``（agent 的 identities.display_name）。
+
+    既有的「不含 token_hash / claim_token」判据逐字保留；新增字段是唯一变化。
+    """
     request_id, agent_token, _owner_token = _confirmed_request(world)
 
     response = _call(
@@ -626,6 +642,7 @@ def test_request_projection_has_no_token_hash(world: World) -> None:
     assert set(response.payload) == {
         "request_id",
         "agent_uid",
+        "display_name",
         "target_owner_uid",
         "status",
         "revision",
@@ -634,6 +651,7 @@ def test_request_projection_has_no_token_hash(world: World) -> None:
         "decided_at",
         "decided_by",
     }
+    assert response.payload["display_name"] == ""
 
 
 def test_binding_readable_by_agent_and_owner_only(world: World) -> None:
@@ -695,7 +713,7 @@ def test_error_envelopes_carry_stable_codes_and_no_identity(world: World) -> Non
 def test_ownership_operations_are_contract_declared_and_routed() -> None:
     """契约 conformance：P2a 五条 + P2b 两条 + P5b 一条全在 ``api-v1.yaml``，且没有未声明的路由。"""
     declared = app_module.contract_operations()
-    for group in (OPERATIONS, OPERATIONS_P2B, OPERATIONS_P5B):
+    for group in (OPERATIONS, OPERATIONS_P2B, OPERATIONS_P5B, OPERATIONS_321):
         assert group <= declared, sorted(group - declared)
         assert group <= app_module.served_operations()
         assert group <= app_module.routed_operations()
@@ -1397,3 +1415,263 @@ def test_confirm_initial_grants_cannot_bypass_the_owner_ceiling(world: World) ->
     assert {g["scope"] for g in ok.payload["grants"]} == set(
         ownership.DEFAULT_SELF_GRANTS
     ) | {"issue:write:owner"}
+
+
+# ── 13. owner 侧待确认请求列表（#321）──────────────────────────────────────
+
+
+def _owner_requests(
+    world: World, token: str, *, owner_uid: str = OWNER, query: str = ""
+):
+    target = f"/v1/owners/{owner_uid}/ownership-requests"
+    return _call(world, "GET", f"{target}{query}", token=token)
+
+
+def _identity_db() -> sqlite3.Connection:
+    from shepherd.identity_store import get_identity_db_path
+
+    conn = sqlite3.connect(get_identity_db_path())
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _set_display_name(uid: str, name: str) -> None:
+    conn = _identity_db()
+    try:
+        conn.execute("UPDATE identities SET display_name = ? WHERE uid = ?", (name, uid))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _set_request_times(
+    request_id: str, *, created_at: str | None = None, expires_at: str | None = None
+) -> None:
+    conn = _identity_db()
+    try:
+        if created_at is not None:
+            conn.execute(
+                "UPDATE agent_ownership_requests SET created_at = ? WHERE request_id = ?",
+                (created_at, request_id),
+            )
+        if expires_at is not None:
+            conn.execute(
+                "UPDATE agent_ownership_requests SET expires_at = ? WHERE request_id = ?",
+                (expires_at, request_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _stored_request(request_id: str) -> dict[str, Any]:
+    conn = _identity_db()
+    try:
+        row = conn.execute(
+            "SELECT * FROM agent_ownership_requests WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        return dict(row) if row is not None else {}
+    finally:
+        conn.close()
+
+
+def _event_actions(agent_uid: str) -> list[str]:
+    conn = _identity_db()
+    try:
+        rows = conn.execute(
+            "SELECT action FROM agent_ownership_events WHERE agent_uid = ? ORDER BY event_id",
+            (agent_uid,),
+        ).fetchall()
+        return [str(row["action"]) for row in rows]
+    finally:
+        conn.close()
+
+
+def _seed_pending_request(
+    world: World, uid: str, *, key: str, owner: str = OWNER
+) -> str:
+    """铸一把未绑定的 agent 凭据并发起一次归属请求，返回 ``request_id``。"""
+    token = _unbound_agent_token(world, uid, owner=owner)
+    created = _request(world, token, agent_uid=uid, owner_uid=owner, key=key)
+    assert created.status == 202, created.payload
+    return str(created.payload["request_id"])
+
+
+def test_owner_ownership_requests_lists_pending_by_default_sorted(world: World) -> None:
+    """缺省只列 pending；排序 created_at DESC, request_id DESC；display_name 有值/缺失。"""
+    owner_token = _human_token(world)
+    first = _seed_pending_request(world, AGENT, key="idem-321-a")
+    second = _seed_pending_request(world, OTHER_AGENT, key="idem-321-b")
+    third = _seed_pending_request(world, THIRD_AGENT, key="idem-321-c")
+    _set_request_times(first, created_at="2026-12-01 09:00:00")
+    _set_request_times(second, created_at="2026-12-02 09:00:00")
+    _set_request_times(third, created_at="2026-12-02 09:00:00")  # 同秒 ⇒ 按 id DESC
+    _set_display_name(AGENT, "Scout")
+
+    response = _owner_requests(world, owner_token)
+
+    assert response.status == 200, response.payload
+    assert response.payload["owner_uid"] == OWNER
+    items = response.payload["requests"]
+    expected = sorted([second, third], reverse=True) + [first]
+    assert [item["request_id"] for item in items] == expected
+    assert all(item["status"] == "pending" for item in items)
+    names = {item["agent_uid"]: item["display_name"] for item in items}
+    assert names == {AGENT: "Scout", OTHER_AGENT: "", THIRD_AGENT: ""}
+    assert set(items[0]) == {
+        "request_id",
+        "agent_uid",
+        "display_name",
+        "target_owner_uid",
+        "status",
+        "revision",
+        "created_at",
+        "expires_at",
+        "decided_at",
+        "decided_by",
+    }
+    text = json.dumps(response.payload)
+    assert "token_hash" not in text and "claim_token" not in text
+
+
+def test_owner_ownership_requests_filters_by_derived_status(world: World) -> None:
+    """pending / expired / decided / all 四档；过期读面派生且**不写库**。"""
+    owner_token = _human_token(world)
+    expired_id = _seed_pending_request(world, AGENT, key="idem-321-expired")
+    live_id = _seed_pending_request(world, OTHER_AGENT, key="idem-321-live")
+    rejected_id = _seed_pending_request(world, THIRD_AGENT, key="idem-321-rejected")
+    confirmed_id = _seed_pending_request(world, FOURTH_AGENT, key="idem-321-confirmed")
+    _set_request_times(expired_id, expires_at="2000-01-01 00:00:00")
+
+    rejected = _call(
+        world,
+        "POST",
+        f"/v1/agent-ownership/requests/{rejected_id}/reject",
+        token=owner_token,
+    )
+    assert rejected.status == 200, rejected.payload
+    confirmed = _call(
+        world,
+        "POST",
+        f"/v1/agent-ownership/requests/{confirmed_id}/confirm",
+        token=owner_token,
+        body={},
+    )
+    assert confirmed.status == 200, confirmed.payload
+
+    default = _owner_requests(world, owner_token)
+    assert default.status == 200, default.payload
+    assert [i["request_id"] for i in default.payload["requests"]] == [live_id]
+
+    pending = _owner_requests(world, owner_token, query="?status=pending")
+    assert pending.status == 200, pending.payload
+    assert [i["request_id"] for i in pending.payload["requests"]] == [live_id]
+
+    expired = _owner_requests(world, owner_token, query="?status=expired")
+    assert expired.status == 200, expired.payload
+    (expired_item,) = expired.payload["requests"]
+    assert expired_item["request_id"] == expired_id
+    assert expired_item["status"] == "expired"
+    assert expired_item["decided_at"] == ""
+    # 读面只派生、不改库：库里仍是 pending，也没有 expire 事件
+    assert _stored_request(expired_id)["status"] == "pending"
+    assert _event_actions(AGENT) == ["request"]
+
+    decided = _owner_requests(world, owner_token, query="?status=decided")
+    assert decided.status == 200, decided.payload
+    assert {i["request_id"]: i["status"] for i in decided.payload["requests"]} == {
+        rejected_id: "rejected",
+        confirmed_id: "confirmed",
+    }
+
+    every = _owner_requests(world, owner_token, query="?status=all")
+    assert every.status == 200, every.payload
+    items = every.payload["requests"]
+    assert {i["request_id"] for i in items} == {
+        expired_id,
+        live_id,
+        rejected_id,
+        confirmed_id,
+    }
+    keys = [(i["created_at"], i["request_id"]) for i in items]
+    assert keys == sorted(keys, reverse=True)
+
+
+def test_owner_ownership_requests_lists_only_requests_targeted_at_the_owner(
+    world: World,
+) -> None:
+    """只列目标为路径 owner 的请求（别人的请求不出现）。"""
+    owner_token = _human_token(world)
+    other_owner_token = _human_token(world, OTHER_HUMAN)
+    mine = _seed_pending_request(world, AGENT, key="idem-321-mine", owner=OWNER)
+    theirs = _seed_pending_request(
+        world, OTHER_AGENT, key="idem-321-theirs", owner=OTHER_HUMAN
+    )
+
+    mine_list = _owner_requests(world, owner_token)
+    assert mine_list.status == 200, mine_list.payload
+    assert [i["request_id"] for i in mine_list.payload["requests"]] == [mine]
+
+    theirs_list = _owner_requests(world, other_owner_token, owner_uid=OTHER_HUMAN)
+    assert theirs_list.status == 200, theirs_list.payload
+    assert [i["request_id"] for i in theirs_list.payload["requests"]] == [theirs]
+
+
+def test_owner_ownership_requests_empty_is_200_with_empty_list(world: World) -> None:
+    owner_token = _human_token(world)
+
+    response = _owner_requests(world, owner_token)
+
+    assert response.status == 200, response.payload
+    assert response.payload == {"owner_uid": OWNER, "requests": []}
+
+
+def test_owner_ownership_requests_visibility_is_owner_only(world: World) -> None:
+    """其它 owner ⇒ 403 owner_uid_mismatch；agent / app ⇒ 403 kind_not_human。"""
+    _seed_pending_request(world, AGENT, key="idem-321-visible")
+    other_token = _human_token(world, OTHER_HUMAN)
+    agent_token = _agent_token(world, OTHER_AGENT)
+    app_token = world.mint(APP, kind="app")
+
+    mismatch = _owner_requests(world, other_token)
+    assert mismatch.status == 403, mismatch.payload
+    assert mismatch.payload["code"] == errors.CODE_FORBIDDEN
+    assert mismatch.payload["details"]["reason"] == errors.REASON_OWNER_UID_MISMATCH
+
+    as_agent = _owner_requests(world, agent_token)
+    assert as_agent.status == 403, as_agent.payload
+    assert as_agent.payload["code"] == errors.CODE_FORBIDDEN
+    assert as_agent.payload["details"]["reason"] == "kind_not_human"
+
+    as_app = _owner_requests(world, app_token)
+    assert as_app.status == 403, as_app.payload
+    assert as_app.payload["code"] == errors.CODE_FORBIDDEN
+    assert as_app.payload["details"]["reason"] == "kind_not_human"
+
+
+def test_owner_ownership_requests_rejects_bad_query(world: World) -> None:
+    """未知参数 / 非法 status / 重复参数 / offset 一律 400。"""
+    owner_token = _human_token(world)
+    cases = [
+        ("?status=bogus", errors.CODE_INVALID_ARGUMENT, "invalid_status"),
+        ("?status=", errors.CODE_INVALID_ARGUMENT, "invalid_status"),
+        ("?status=PENDING", errors.CODE_INVALID_ARGUMENT, "invalid_status"),
+        ("?limit=5", errors.CODE_INVALID_ARGUMENT, "unknown_parameter"),
+        ("?status=pending&status=all", errors.CODE_INVALID_ARGUMENT, "repeated_parameter"),
+        ("?offset=0", errors.CODE_OFFSET_NOT_SUPPORTED, "offset"),
+    ]
+    for query, code, reason in cases:
+        response = _owner_requests(world, owner_token, query=query)
+        assert response.status == 400, (query, response.payload)
+        assert response.payload["code"] == code, (query, response.payload)
+        assert response.payload["details"]["reason"] == reason, (query, response.payload)
+
+
+def test_requests_of_is_read_only_and_never_creates_the_ledger(tmp_path) -> None:
+    """读函数不建库、不建表：账本缺失 ⇒ 空结果且文件仍然不存在。"""
+    missing = tmp_path / "absent-identity.db"
+
+    assert ownership.requests_of(OWNER, path=str(missing)) == []
+    assert ownership.display_names_of([AGENT], path=str(missing)) == {}
+    assert ownership.display_name_of(AGENT, path=str(missing)) == ""
+    assert not missing.exists()

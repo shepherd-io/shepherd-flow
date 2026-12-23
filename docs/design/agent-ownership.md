@@ -99,6 +99,7 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 - `pending` 的过期是**惰性**判定（读时比较 `expires_at` 与当前时间），不需要定时任务；判定与「置 `expired` + 写事件」在同一事务提交，所以「为什么没成」不会丢。
 - **读面也如实报过期（#320）**：`GET /v1/agent-ownership/requests/{id}` 在 `expires_at` 已过且行仍是 `pending` 时投影为 `status: "expired"`（判据就是 `OwnershipRequest.expired()`，与 confirm / reject 的 `request_expired` 同一条）。读面**只派生、不改库**（不写 `expire` 事件、`decided_at` 保持空）——落账仍只发生在 confirm / reject / 重签这类写路径上。消费方不必各自再判一次过期。
 - **过期后同 `Idempotency-Key` 再申请 ⇒ 签一条新请求（#320）**：键指向的请求已过期时**不重放**死请求 —— 先把旧请求按惰性语义落成 `expired`（`expire` 事件 `reason` 记 `superseded_by=<新 request_id>`）并让出幂等键（旧行的键加 `#expired-<request_id 前 8 位>` 后缀留痕），再插入一条**新** `request_id` + 新 `expires_at` + 新 `claim_token` 的请求。未过期请求的同键重放语义**不变**（同 `request_id`、`claim_token` 为空串）。
+- **owner 侧待确认请求列表（#321）**：`GET /v1/owners/{ownerUid}/ownership-requests` 只读，仅路径上的 owner 本人（与 `GET /v1/owners/{ownerUid}/agents` 同一条可见性判据：非 human ⇒ 403 `kind_not_human`，路径 uid ≠ 凭据 uid ⇒ 403 `owner_uid_mismatch`）。缺省 `status=pending`，支持 `pending|expired|decided|all`（非法值 / 未知参数 / 重复参数 ⇒ 400）；`pending` / `expired` 与 #320 同源按 `effective_status` 派生（读面只派生、不落账），`decided` = confirmed / rejected；排序 `created_at DESC, request_id DESC`。请求投影补 `display_name`（agent 身份账本 `identities.display_name`，查不到给空串，不伪造）；读出仍不含 `token_hash` / claim token。读面**不写库、不创建任何东西**（不建账本、不写 `expire` 事件）。
 - `revoked` 之后**必须**重新 request + confirm；不存在「原地换绑」，也不需要（`agent_ownership` 是主键表，换绑只是重新激活同一行）。
 - 终态（`rejected` / `expired` / `cancelled`）不可再确认；重复 `confirm` 幂等返回现状，重复 `reject` / `revoke` 同理。
 
@@ -203,6 +204,7 @@ P2a 落前五条（申请 / 查询绑定 / 查询请求 / 确认 / 拒绝），P
 | `POST /v1/agent-ownership/requests/{requestId}/reject` | human | `target_owner_uid` 本人 | `200` 请求现状（`rejected`） | 同上 |
 | `DELETE /v1/agents/{agentUid}/ownership` | human | **当前 owner 本人** | `200` 绑定（`status=revoked`、`revision` +1） | `not_owner`（403）、`kind_not_human`（403）、`agent_not_bound`（**404**）、`invalid_argument`（400，请求体形状） |
 | `GET /v1/owners/{ownerUid}/agents?include_revoked=` | human | **只有** `ownerUid` 本人（路径 uid = 凭据 uid） | `200 {owner_uid, agents: [OwnershipBinding]}`（空名册是 `200 + []`） | `owner_uid_mismatch`（403）、`kind_not_human`（403）、`invalid_include_revoked`（400） |
+| `GET /v1/owners/{ownerUid}/ownership-requests?status=` | human | **只有** `ownerUid` 本人（路径 uid = 凭据 uid） | `200 {owner_uid, requests: [OwnershipRequest]}`（空列表是 `200 + []`） | `owner_uid_mismatch`（403）、`kind_not_human`（403）、`invalid_status`（400） |
 | `PUT /v1/agents/{agentUid}/ownership/grants` | human | **当前 owner 本人** | `200` 绑定 + 新授权集合（`revision` +1；同一集合 ⇒ 幂等不抬） | `not_owner`（403）、`kind_not_human`（403）、`agent_not_bound`（**404**）、`expected_revision_required`（400）、`revision_conflict`（409）、`grant_exceeds_owner`（403） |
 
 P2b 两条的可见性与语义：
@@ -220,6 +222,13 @@ P2b 两条的可见性与语义：
   `true` / `false`（大小写不敏感），其他值 ⇒ 400 `invalid_include_revoked`。
   排序沿用领域层 `created_at, agent_uid`，每项复用 `OwnershipBinding`，
   **不含** claim token / `token_hash` / 请求材料。
+- **owner 侧请求列表（#321）**：`GET /v1/owners/{ownerUid}/ownership-requests`
+  与 owner 反查同一条可见性判据（只读自己的：路径 uid = 凭据 uid、`kind == human`）。
+  缺省 `status=pending`，`status` 只认 `pending|expired|decided|all`（非法值 / 未知参数 /
+  重复参数 ⇒ 400）；`pending` / `expired` 与 #320 同源按 `effective_status` 派生
+  （读面只派生、不落账），`decided` = confirmed / rejected，`all` 不过滤。
+  排序 `created_at DESC, request_id DESC`，每项复用 `OwnershipRequest`，
+  **不含** claim token / `token_hash`。读面不写库、不创建账本。
 
 P5b 一条的语义（owner 自管授权）：
 
@@ -249,7 +258,8 @@ P5b 一条的语义（owner 自管授权）：
   「谁能确认」这件事由 `actor_uid == request.target_owner_uid` 判定，领域层再判一次。
 - **claim token 只出现一次**：`request` 的 202 里有明文，库里只有 `sha256`；
   同 `Idempotency-Key` 重放 ⇒ 同 `request_id` 且 `claim_token=""`。任何读出口
-  都不回显 `token_hash`。
+  都不回显 `token_hash`。请求投影的 `display_name`（#321）取自 agent 身份账本的
+  `identities.display_name`；查不到 ⇒ 空串（不伪造）。
 - **`agent_not_bound` 在这两个读端点上对外是 404**（请求的绑定确实不存在），
   而**不是** P1b gate 那档 403。两处口径并存是刻意的：P1b 说的是「你在某个业务动作上
   被归属拦住」，这里是「你读的这条资源不存在」。除这三个端点外，其余一切仍是 403。
