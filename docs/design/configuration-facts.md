@@ -67,7 +67,7 @@
 | `flow.avatar.max_wake_tree_depth` | int | 5 | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar_wake_tree.py::load_wake_tree_limits 每次现读 |
 | `flow.avatar.max_wake_tree_rounds` | int | 25 | （块级变量键动态读取，无精确行号） | live | agent | 同上 |
 | `flow.avatar.max_wake_tree_width` | int | 5 | （块级变量键动态读取，无精确行号） | live | agent | 同上 |
-| `flow.story.anchor_ttl_seconds` | int | 604800 | src/shepherd/tools/send_message.py:161 | live | agent | tools/send_message.py:163 经 load_config_value 每次读 |
+| `flow.story.anchor_ttl_seconds` | int | 604800 | src/shepherd/tools/send_message.py:175 | live | agent | tools/send_message.py:163 经 load_config_value 每次读 |
 | `flow.story.creation_guard` | bool | true | src/shepherd/flow/issue_owner.py:101 | live | agent | 同上（创建权护栏） |
 | `flow.story.human_only_transfer` | bool | true | src/shepherd/flow/issue_owner.py:106 | live | agent | 同上（转让护栏） |
 | `flow.story.owner_model` | bool | true | src/shepherd/flow/issue_owner.py:96 | live | agent | flow/issue_owner.py:85 经 load_feature_flag 每次读 |
@@ -92,7 +92,7 @@
 | `hooks.post_tool_call` | list | — | src/shepherd/core/hooks.py:542 | startup | human | 钩子 id 列表（管理员注册表内） |
 | `hooks.pre_tool_call` | list | — | src/shepherd/core/hooks.py:541 | startup | human | 钩子 id 列表（管理员注册表内） |
 | `knowledge.enabled` | bool | false | src/shepherd/rollout.py:181 | live | agent | rollout.py::knowledge_enabled 每次经 load_feature_flag 读；关 ⇒ scaffold/search 受门禁入口零副作用（不建目录、不检索），knowledge 工具入口返回 knowledge_disabled（不读文件） |
-| `language` | str | — | src/shepherd/gateway/core.py:3184 | startup | human | 缺省 zh |
+| `language` | str | — | src/shepherd/gateway/core.py:3211 | startup | human | 缺省 zh |
 | `mcp.connect_timeout_seconds` | float | 30 | src/shepherd/mcp/config.py:572 | live | human | mcp/client.py::MCPManager 每次建连现读（连接 + 握手超时，默认 30 秒） |
 | `mcp.idle_timeout_seconds` | float | 300 | src/shepherd/mcp/config.py:566 | live | human | mcp/client.py::MCPManager 每次连接/进入空闲时经 config_provider 现读；run 租约归零才计时，超过即关闭 stdio 子进程 / HTTP 会话 |
 | `mcp.servers` | dict | {} | src/shepherd/mcp/config.py:578, src/shepherd/mcp/tool_registration.py:193 | startup | human | per-profile 外部 MCP server 映射（server 名 → 配置）；条目字段由 mcp/config.py::check_mcp_config 校验并挂进 validate 的 MCP_CONFIG_INVALID 档（server 名动态 ⇒ mcp.servers. 属豁免命名空间，UNKNOWN_KEY 不判它） |
@@ -134,7 +134,7 @@
 | `providers.doubao.base_url` | str | https://ark.cn-beijing.volces.com/api/v3 | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.doubao.type` | str | openai_chat | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `role` | str | — | src/shepherd/security/roles.py:137 | startup | human | security/roles.py::_declared_role_in 现读 profile.yaml 顶层（未知值不扩权） |
-| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:5098 | startup | agent | gateway/core.py 启动期读 |
+| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:5130 | startup | agent | gateway/core.py 启动期读 |
 | `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3395 | startup | agent | gateway 启动期读（回执策略） |
 | `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3418 | startup | agent | gateway 启动期读 |
 | `runtime.clarify_timeout` | int | 300 | **—（无消费者）** | never | agent | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |

@@ -463,26 +463,31 @@ async def run_execution(
     #    且**无条件**调用 —— 牧笛回合一进这里就原样返回（将来若有 A2A 入站驱动的
     #    内核回合，承担者先 ``flute_closure.begin_round`` 置位即可；判据只有一份）。
     flute_closure.begin_human_round()
-    assembled = await assemble(spec)
-    round_runner = runner or _agent_loop_runner
-
     try:
-        text = await round_runner(spec, assembled)
-    except BaseException as exc:
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        _emit(
-            format_run_trace(
-                trigger=spec.trigger,
-                identity=spec.identity,
-                profile=spec.profile,
-                session_id=spec.session_id,
-                label=spec.label,
-                status=status_for_exception(exc),
-                elapsed_ms=elapsed_ms,
-                preview=f"{exc.__class__.__name__}: {exc}",
+        assembled = await assemble(spec)
+        round_runner = runner or _agent_loop_runner
+
+        try:
+            text = await round_runner(spec, assembled)
+        except BaseException as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            _emit(
+                format_run_trace(
+                    trigger=spec.trigger,
+                    identity=spec.identity,
+                    profile=spec.profile,
+                    session_id=spec.session_id,
+                    label=spec.label,
+                    status=status_for_exception(exc),
+                    elapsed_ms=elapsed_ms,
+                    preview=f"{exc.__class__.__name__}: {exc}",
+                )
             )
-        )
-        raise
+            raise
+    finally:
+        # 回合结束（含异常 / 取消路径）：本回合的入站归属与出站记录显式清掉
+        # （GitHub #358）—— 与上面的 ``begin_human_round`` 成对，状态不留在上下文里。
+        flute_closure.end_human_round()
 
     result = ExecutionResult(
         text=text or "",

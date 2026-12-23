@@ -218,6 +218,21 @@ def begin_human_round() -> None:
     _start_round(ROUND_HUMAN, peer="", conversation_id="")
 
 
+def end_human_round() -> None:
+    """**非牧笛回合**结束：清掉本回合的入站归属与出站记录 · End a human round.
+
+    与 :func:`begin_human_round` 成对：调用方放在 ``finally`` 里 ⇒ 正常结束、
+    异常、取消三条路径都清得掉（GitHub #358 的回合级出站记录随这里清空）。
+
+    🔴 **牧笛回合不动作**（判据与 :func:`begin_human_round` 同一个）：
+    牧笛回合的收尾清空归 :func:`finalize_round` —— 两类回合各有自己的边界写者，
+    本函数不越权。
+    """
+    if round_origin() == ROUND_FLUTE:
+        return
+    _end_round_inbound()
+
+
 def _start_round(origin: str, *, peer: str, conversation_id: str) -> None:
     """回合开始的共同部分（两类回合只差 ``origin`` 与入站归属）· Shared round start."""
     _warn_if_dropping_declarations(origin)
