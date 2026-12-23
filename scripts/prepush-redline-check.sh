@@ -53,6 +53,8 @@
 #     （形态 `T[0-9]{3,}`；模板见 scripts/redline-patterns.example 示例 2）
 #   · 路径: 环境变量 REDLINE_PRIVATE_PATTERNS
 #          （默认 <脚本目录>/redline-private.patterns）
+#          linked worktree 里缺该文件时，经 git-common-dir 回退读主 checkout 的同名文件
+#          （worktree 不共享被 gitignore 的本地文件；公开 clone 两侧都没有 ⇒ 只跑通用层）
 #   · 追加而非替换: 私有层叠加在通用层之上，配置不会削弱通用层
 #   · 缺失不静默: 未加载时明确提示，仅跑通用层
 #   · 格式: <标签名><空格或制表符><正则>，一行一条；# 开头为注释
@@ -112,6 +114,7 @@ usage() {
   通用层  内置于本脚本（凭据/长 ID/调试残留/实例迁移记录/绝对 home 路径/占位符白名单）
   私有层  外置文件，不进仓库；路径 = $REDLINE_PRIVATE_PATTERNS
           或 <脚本目录>/redline-private.patterns
+          （linked worktree 缺该文件时经 git-common-dir 继承主 checkout）
           格式 <标签名> <正则>，一行一条；模板见 scripts/redline-patterns.example
 豁免:
   行内标注即可跳过该行 —— 行尾标记或 HTML 注释标记（见 README）
@@ -527,6 +530,40 @@ case "$SCOPE" in committed|all) NEED_BASE=1 ;; esac
 if [ "$NEED_BASE" -eq 1 ] && ! git rev-parse --verify "$BASE" >/dev/null 2>&1; then
   echo "X 基线不存在: $BASE"; exit 2
 fi
+
+# ═══ 私有词表定位（linked worktree 继承） ═══════════════════════════════════
+# linked worktree 共享对象但不共享被 gitignore 的本地文件：私有词表只在主 checkout。
+# 显式 REDLINE_PRIVATE_PATTERNS 优先；否则依次看脚本同目录与仓库内 scripts/；
+# 都没有时回退到主 checkout（git-common-dir）的同名文件。公开 clone 哪都没有
+# ⇒ 仍是通用层单跑（generic-only），既有语义不变。
+resolve_private_patterns() {
+  local own_root="" common="" main_root="" candidate=""
+  [ -n "${REDLINE_PRIVATE_PATTERNS:-}" ] && return 0
+  own_root=$(git rev-parse --show-toplevel 2>/dev/null) || own_root=""
+  candidate="$SCRIPT_DIR/redline-private.patterns"
+  if [ -f "$candidate" ]; then
+    REDLINE_PRIVATE_PATTERNS="$candidate"
+    export REDLINE_PRIVATE_PATTERNS
+    return 0
+  fi
+  if [ -n "$own_root" ] && [ -f "$own_root/scripts/redline-private.patterns" ]; then
+    REDLINE_PRIVATE_PATTERNS="$own_root/scripts/redline-private.patterns"
+    export REDLINE_PRIVATE_PATTERNS
+    return 0
+  fi
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  [ -n "$common" ] || return 0
+  main_root=$(dirname "$common")
+  candidate="$main_root/scripts/redline-private.patterns"
+  if [ -f "$candidate" ]; then
+    REDLINE_PRIVATE_PATTERNS="$candidate"
+    export REDLINE_PRIVATE_PATTERNS
+    echo "[i] 私有词表继承自主 checkout: $candidate"
+  fi
+  return 0
+}
+
+resolve_private_patterns
 
 PRIV_FILE="${REDLINE_PRIVATE_PATTERNS:-$SCRIPT_DIR/redline-private.patterns}"
 if load_patterns_file "$PRIV_FILE" 1; then :; fi
