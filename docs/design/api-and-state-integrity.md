@@ -155,7 +155,7 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 
 1. 读任务行，取当前 revision
 2. 校验 `If-Match`
-3. 校验 `assignee` 为空或等于本主体
+3. 校验 `assignee` 为空或等于本主体（`claim_identity=owner` 时也接受 owner uid，见 §6.4）
 4. 校验依赖任务全部 done
 5. 校验项目成员与角色
 6. `fence = COALESCE(MAX(fence),0)+1`（per task 单调，永不复用）
@@ -166,6 +166,36 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 ### 6.3 接口幂等
 
 所有写操作必须带 `Idempotency-Key`，作用域 `(subject_uid, method, path, key)`，TTL 24 小时。没有幂等的「原子领取」，在客户端超时重试下就是**原子地领取两次**。
+
+### 6.4 项目级 claim 身份策略（0.5.1 · #378 · 迁移 060）
+
+`projects.claim_identity`：`agent`（默认）/ `owner`。写入口是 `PATCH /v1/projects/{projectId}/task-settings`
+（maintainer · `project:update`），事件复用 `project.task_settings_changed`
+（payload `from` / `to` 含 `claim_identity`）。
+
+- **`agent`（默认）**：任务责任单位 = 领取的智能体凭据 uid。既有语义逐字不变
+  （gate 4 `assignee == subject.uid`；`flow_tasks.assignee` / `issues.first_owner_uid`
+  都写 subject.uid；`task_claims.on_behalf_uid` 为空串）。
+- **`owner`**：任务责任单位 = 智能体的责任主体（active 归属绑定的 owner）。
+  - `claim()`：gate 4 接受 `assignee in (subject.uid, subject.owner_uid)`；owner 取自
+    核验后的 `Subject.owner_uid`（active binding），**不取** legacy `agent_keys.owner_uid`
+    自述 —— legacy / 未绑定智能体 fail closed（`owner_unknown`）。
+  - 新 claim 行写 `on_behalf_uid = owner`；`claim.uid` 仍是智能体凭据 uid（租约 /
+    fence / 接管 / `start_run` gate 3 都按 `claim.uid` 判）。
+  - `flow_tasks.assignee` 与 `issues.first_owner_uid`（`_record_first_owner` 的 First Owner /
+    自动指派）写 owner uid（看板显示人）。
+  - `complete_task` developer fallback 接受 `assignee == own.owner_uid`（同一 owner 下
+    任意 active 绑定智能体都可代完成，D3），同时保留 `assignee == own.uid`。
+  - 读面：`task_claims.on_behalf_uid` 投影到 `Claim.on_behalf_uid` 与
+    `TaskExecutionClaim.on_behalf_uid`；事件 `on_behalf` 已有 owner，不新增字段。
+- **切换语义**：切换设置**不改写**存量 Task 的 `assignee`；已有 active claim 的 fence 身份
+  不变，新 claim 按新策略。`owner -> agent` 后，已写为 owner 的 Task 在 agent 模式下
+  不能由智能体领取/完成 —— 需 maintainer 改派，或先切回 `owner`（见
+  [agent-ownership](agent-ownership.md) §十二）。
+- **不违反 ADR 2026-12-13**：请求头 `X-Shepherd-Acting-As: owner` 仍然只影响项目角色 /
+  授权，不改变任务责任；任务责任只由该项目级设置决定。
+- 读侧缺列 / 脏值 / 未知项目一律回落 `agent`（`flow/claim_identity.py`）；不带 CHECK
+  （与 052 / 053 / 058 同纪律），写侧校验、读侧兜底。
 
 ---
 

@@ -26,6 +26,7 @@ from shepherd.api import errors
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_store as branch_store
 from shepherd.flow import authz
+from shepherd.flow import claim_identity as claim_identity_store
 from shepherd.flow import events as event_store
 from shepherd.flow import grant_policy
 from shepherd.flow import gate_results as gate_store
@@ -179,6 +180,8 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
         "task_required": task_key_store.task_required_of(row),
         # Task 生命周期开关（053 · 0.4.0 #284）：缺列 / 脏值走 task_lifecycle 读侧兜底（默认 ON）
         "auto_resolve_on_last_task": task_lifecycle_store.auto_resolve_on_last_task_of(row),
+        # 0.5.1 · #378（claim 身份策略）：agent 默认 / owner 代领；缺列 / 脏值兜底 agent
+        "claim_identity": claim_identity_store.claim_identity_of(row),
         # 项目级 Review / QA 门禁开关（055 · 0.4.0 卡 7）：默认 OFF，缺列 / 脏值 ⇒ False。
         "review_required": _switch_of(row, "review_required"),
         "qa_required": _switch_of(row, "qa_required"),
@@ -725,13 +728,19 @@ def list_projects(
     qa_expr = (
         "p.qa_required AS qa_required" if "qa_required" in columns else "0 AS qa_required"
     )
+    # 0.5.1 · #378：claim 身份策略（缺列 ⇒ 常量 agent，_project_row 读侧兜底 = 默认值）
+    claim_identity_expr = (
+        "p.claim_identity AS claim_identity"
+        if "claim_identity" in columns
+        else "'agent' AS claim_identity"
+    )
 
     rows = conn.execute(
         "SELECT p.id AS id, p.name AS name, p.created_at AS created_at,"
         f" {mode_expr}, {key_expr}, {workspace_expr}, {display_expr},"
         f" {tk_mode_expr}, {tk_prefix_expr}, {tk_padding_expr}, {tk_required_expr},"
         f" {tk_batch_expr},"
-        f" {auto_resolve_expr}, {review_expr}, {qa_expr},"
+        f" {auto_resolve_expr}, {review_expr}, {qa_expr}, {claim_identity_expr},"
         " pm.role AS role, pm.granted_at_ms AS granted_at_ms, pm.id AS member_id"
         " FROM project_members pm JOIN projects p ON p.id = pm.project_id"
         " WHERE pm.uid = ? AND pm.revoked_at_ms IS NULL"
@@ -2187,6 +2196,8 @@ def _task_execution_claim(row: sqlite3.Row, *, now_ms: int) -> dict[str, Any]:
         "lease_expired": effective == "expired",
         "holder_uid": _row_text(row, "uid"),
         "holder_agent_id": _row_text(row, "agent_id"),
+        # 0.5.1 · #378：owner 代领时的责任 owner 快照（agent 模式为空串 / 老库缺列 ⇒ 空串）
+        "on_behalf_uid": _row_text(row, "on_behalf_uid"),
         "claimed_at_ms": _row_int(row, "created_at_ms"),
         "released_at_ms": _row_opt_int(row, "released_at_ms"),
         "release_reason": _row_text(row, "release_reason"),

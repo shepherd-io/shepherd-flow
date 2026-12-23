@@ -145,6 +145,8 @@ def test_claim_returns_201_with_contract_shape(world: World):
         "fence",
         "lease_expires_at_ms",
         "state",
+        # 0.5.1 · #378：owner 代领时的责任 owner 快照（agent 模式为空串）
+        "on_behalf_uid",
     }
     assert body["task_id"] == TASK
     assert body["state"] == "active"

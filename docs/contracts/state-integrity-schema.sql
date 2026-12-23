@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS task_claims (
   released_at_ms       INTEGER,
   release_reason       TEXT NOT NULL DEFAULT '',
   handoff_commit       TEXT NOT NULL DEFAULT '', -- 撤权/改派时的继承基点
+  on_behalf_uid        TEXT NOT NULL DEFAULT '', -- 060 · owner 代领时的责任 owner 快照
   FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE
 );
 -- 🔴 一个任务同时只能有一条 active 领取

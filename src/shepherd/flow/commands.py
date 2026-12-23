@@ -75,6 +75,7 @@ from shepherd.flow import agent_run_context, agent_run_handoff, agent_run_lifecy
 from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import business_line as business_line_store
+from shepherd.flow import claim_identity as claim_identity_store
 from shepherd.flow import grant_policy
 from shepherd.flow import issue_gates
 from shepherd.flow import completion as flow_completion
@@ -2116,6 +2117,8 @@ TASK_SETTINGS_FIELDS: tuple[str, ...] = (
     "task_required",
     # 0.4.0 · #284：最后一个 Task 收口时自动 in_progress -> resolved（默认 ON）
     "auto_resolve_on_last_task",
+    # 0.5.1 · #378：项目级 claim 身份策略（agent 默认 / owner 代领）
+    "claim_identity",
 )
 
 
@@ -2129,20 +2132,25 @@ def update_task_settings(
     task_key_batch_segment: bool | None = None,
     task_required: bool | None = None,
     auto_resolve_on_last_task: bool | None = None,
+    claim_identity: str | None = None,
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """改项目级 Task 编号 / 必填 / 自动收口设置（``PATCH /v1/projects/{projectId}/task-settings``）。
+    """改项目级 Task 编号 / 必填 / 自动收口 / claim 身份设置（``PATCH /v1/projects/{projectId}/task-settings``）。
 
-    只写这六列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
+    只写这七列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
     ``task_key_padding``（默认 3；批次段开启时 1–6，关闭时 0–6）、
     ``task_key_batch_segment``（默认 ON · 057 · #359：关闭 ⇒ 无批次段
     ``{prefix}-{seq}``）、``task_required``（默认 ON）、
-    ``auto_resolve_on_last_task``（默认 ON，0.4.0 · #284）。权限 ``project:update``
-    (= maintainer)。至少给一个字段；未给的字段不动；全部同值 ⇒ 200 且不写事件。
+    ``auto_resolve_on_last_task``（默认 ON，0.4.0 · #284）、
+    ``claim_identity``（``agent`` 默认 / ``owner`` 代领，0.5.1 · #378）。权限
+    ``project:update`` (= maintainer)。至少给一个字段；未给的字段不动；全部同值 ⇒ 200
+    且不写事件。切换 ``claim_identity`` 不改写存量 Task 的 ``assignee``：已有 active
+    claim 的 fence 身份不变，新 claim 按新策略；``owner -> agent`` 后已写为 owner 的
+    Task 需 maintainer 改派或先切回 ``owner``（见 docs/design/agent-ownership.md）。
 
     ``task_key_mode=off`` 只表示「不发号、不建 sequence 行」，**不影响建 Task**；
     ``task_required`` 只约束**新建** Issue，存量零 Task Issue 照常可读（不追溯失败）。
@@ -2187,16 +2195,22 @@ def update_task_settings(
                 )
                 else 0
             )
+        if claim_identity is not None:
+            updates["claim_identity"] = claim_identity_store.normalize_claim_identity(
+                claim_identity
+            )
     except task_key_store.TaskKeyError as exc:
         return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
     except task_lifecycle_store.TaskLifecycleError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
+    except claim_identity_store.ClaimIdentityError as exc:
         return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
     if not updates:
         return _fail(
             CODE_INVALID_ARGUMENT,
             "至少要给一个 Task 设置字段（task_key_mode / task_key_prefix / "
             "task_key_padding / task_key_batch_segment / task_required / "
-            "auto_resolve_on_last_task）",
+            "auto_resolve_on_last_task / claim_identity）",
             reason="no_task_settings",
         )
     now = _now(now_ms)
@@ -2215,7 +2229,7 @@ def update_task_settings(
             row = work.execute(
                 "SELECT id, name, project_key, created_at, display_name,"
                 " task_key_mode, task_key_prefix, task_key_padding, task_key_batch_segment,"
-                " task_required, auto_resolve_on_last_task"
+                " task_required, auto_resolve_on_last_task, claim_identity"
                 " FROM projects WHERE id = ?",
                 (project_s,),
             ).fetchone()
@@ -2257,6 +2271,7 @@ def update_task_settings(
                 "auto_resolve_on_last_task": (
                     1 if task_lifecycle_store.auto_resolve_on_last_task_of(row) else 0
                 ),
+                "claim_identity": claim_identity_store.claim_identity_of(row),
             }
             changed_fields = [name for name, value in updates.items() if before[name] != value]
             changed = bool(changed_fields)
@@ -2299,6 +2314,7 @@ def update_task_settings(
                     "task_key_batch_segment": bool(int(after["task_key_batch_segment"])),
                     "task_required": bool(int(after["task_required"])),
                     "auto_resolve_on_last_task": bool(int(after["auto_resolve_on_last_task"])),
+                    "claim_identity": str(after["claim_identity"]),
                     "changed": changed,
                     "created_at": str(row["created_at"] or ""),
                 },
@@ -6379,6 +6395,7 @@ def _record_first_owner(
     now_ms: int,
     request_id: str = "",
     idempotency_key: str = "",
+    responsible_uid: str = "",
 ) -> dict[str, Any] | None:
     """首次 Task claim 的 Issue 级投影：写 First Owner（+ 无经办人时补 assignee）。
 
@@ -6391,6 +6408,10 @@ def _record_first_owner(
       ``issue.assigned``；Issue 已有经办人时**不覆盖**，只记 first_owner；
     * **不改 status**：不隐式 ``open -> in_progress`` —— 进入执行仍走显式
       生命周期动作与主 Flow 守卫（裸写会绕过 ``primary_flow_required``）。
+
+    ``responsible_uid``（0.5.1 · #378）：任务责任单位 —— ``claim_identity=owner``
+    时是 owner uid（责任主体），缺省 / 空串 = ``subject.uid``（agent 模式 = 旧行为）。
+    first_owner 与自动指派的 ``assignee`` / ``assigner_uid`` 都写这个 uid。
 
     事件：``issue.first_owner_set``（payload 带 ``first_owner_uid`` /
     ``first_owner_at_ms`` / ``task_id``）；自动设定经办人时另发
@@ -6408,14 +6429,15 @@ def _record_first_owner(
         return None
     if str(story["first_owner_uid"] or "").strip():
         return None
+    owner_subject = str(responsible_uid or "").strip() or subject.uid
     current = _revision_of(story)
     previous_assignee = str(story["assignee"] or "").strip()
     auto_assigned = not previous_assignee
     assignments = ["first_owner_uid = ?", "first_owner_at_ms = ?"]
-    params: list[Any] = [subject.uid, int(now_ms)]
+    params: list[Any] = [owner_subject, int(now_ms)]
     if auto_assigned:
         assignments.extend(["assignee = ?", "assigner_uid = ?", "assigned_at_ms = ?"])
-        params.extend([subject.uid, subject.uid, int(now_ms)])
+        params.extend([owner_subject, owner_subject, int(now_ms)])
     assignments.append("revision = revision + 1")
     updated = conn.execute(
         "UPDATE issues SET " + ", ".join(assignments)
@@ -6435,7 +6457,7 @@ def _record_first_owner(
         before_rev=current,
         after_rev=after_rev,
         payload={
-            "first_owner_uid": subject.uid,
+            "first_owner_uid": owner_subject,
             "first_owner_at_ms": int(now_ms),
             "task_id": task_id,
         },
@@ -6455,7 +6477,7 @@ def _record_first_owner(
             after_rev=after_rev,
             payload={
                 "from_uid": "",
-                "to_uid": subject.uid,
+                "to_uid": owner_subject,
                 "reason": "",
                 "authz_action": "task:claim",
                 "source": "first_claim",
@@ -6466,7 +6488,7 @@ def _record_first_owner(
             now_ms=now_ms,
         )
     return {
-        "first_owner_uid": subject.uid,
+        "first_owner_uid": owner_subject,
         "first_owner_at_ms": int(now_ms),
         "assignee_assigned": auto_assigned,
         "previous_assignee": previous_assignee,
@@ -7218,7 +7240,10 @@ def _verify_task_complete(
        **只认该 Task 的当前 assignee**：
 
        * Issue 的 assignee 不算（那是另一层的负责人）；
-       * 同一个 owner 下的 sibling agent 不算（owner 归属不授予「代完成」）；
+       * agent 模式（默认）下同一个 owner 下的 sibling agent 不算（owner 归属不授予
+         「代完成」）；owner 模式（项目 ``claim_identity=owner``，0.5.1 · #378 · D3）
+         下责任单位是 owner，接受 ``assignee == own.owner_uid``（同一 owner 任意
+         active 绑定智能体都可代完成），同时保留 ``assignee == own.uid``；
        * 无主 Task（``assignee`` 为空）任何 developer 都不能顺手完成 ⇒ 403。
 
     Returns:
@@ -7247,7 +7272,21 @@ def _verify_task_complete(
     if authz.ROLE_ORDER.get(str(own.project_role or ""), 0) != authz.ROLE_ORDER["developer"]:
         return role_subject, ""
     assignee = str(task["assignee"] or "").strip()
-    if not assignee or assignee != own.uid:
+    allowed = bool(assignee) and assignee == own.uid
+    if not allowed and claim_identity_store.project_claim_identity(
+        conn, project_id
+    ) == claim_identity_store.CLAIM_IDENTITY_OWNER:
+        # 0.5.1 · #378 · D3：owner 模式责任单位是 owner 本人 —— 同一 owner 下
+        # 任意 active 绑定的智能体都可代完成（保留上面的 assignee == own.uid 通道）。
+        owner_uid = str(own.owner_uid or "").strip()
+        if (
+            own.kind == "agent"
+            and owner_uid
+            and not own.legacy_unbound
+            and assignee == owner_uid
+        ):
+            allowed = True
+    if not allowed:
         denied = replace(
             own,
             checks=own.checks
@@ -7286,8 +7325,10 @@ def complete_task(
 
     1. 任务不存在（按内部 id 或 ``task_key`` 同一口径解析）⇒ 404 ``task_not_found``；
     2. 权限：maintainer（``task:update_status``）**或** 该 Task 当前 assignee
-       （developer 走 ``task:claim`` 授权 + ``task.assignee`` 校验；同 owner 的 sibling
-       agent 不算）；两者都不满足 ⇒ 403 ``forbidden_role``；
+       （developer 走 ``task:claim`` 授权 + ``task.assignee`` 校验；agent 模式下同
+       owner 的 sibling agent 不算；owner 模式下责任单位是 owner，同一 owner 的
+       active 智能体都可代完成，见 ``_verify_task_complete``）；两者都不满足 ⇒
+       403 ``forbidden_role``；
     3. ``If-Match`` 给了且 revision 不符 ⇒ 409 ``version_conflict`` —— **先于**幂等
        读回判定：Task 已 ``resolved`` 但带过期 ``If-Match`` 仍返回 409，不是 200
        ``changed=false``（契约：给了 ``If-Match`` 且与当前 revision 不符即版本冲突）；
@@ -7431,6 +7472,13 @@ def claim(
 
     并发只允许一方成功：先 ``BEGIN IMMEDIATE`` 排他，再由 ``idx_tc_active`` 兜底。
     输家拿到 ``already_claimed``（不是 ``version_conflict``）—— 两者语义不同。
+
+    0.5.1 · #378：项目级 ``claim_identity``（默认 ``agent``，旧行为逐字不变；``owner``
+    代领）决定任务责任单位 —— ``agent`` 模式 gate 4 只认 ``assignee == subject.uid``；
+    ``owner`` 模式接受 ``assignee in (subject.uid, subject.owner_uid)``（owner 取自
+    核验后的 ``Subject.owner_uid``，legacy / 未绑定 fail closed ``owner_unknown``）。
+    ``claim.uid`` 仍是智能体凭据 uid（租约 / fence / 接管）；``on_behalf_uid`` 记责任
+    owner 快照；``flow_tasks.assignee`` 与 First Owner 写责任 uid（owner 模式 = owner）。
     """
     task_s = str(task_id or "").strip()
     if not task_s:
@@ -7501,8 +7549,28 @@ def claim(
                 )
 
             # 第 4 级在**冲突判定之后**：没人持有租约时，才轮到「这条任务是否派给了别人」
+            # 0.5.1 · #378：项目级 claim_identity —— agent（默认，旧行为）/ owner 代领。
+            claim_identity = claim_identity_store.project_claim_identity(conn, project)
+            responsible_uid = subject.uid
+            on_behalf_uid = ""
+            if claim_identity == claim_identity_store.CLAIM_IDENTITY_OWNER:
+                if subject.kind == "agent":
+                    owner_uid = str(subject.owner_uid or "").strip()
+                    if not owner_uid or subject.legacy_unbound:
+                        # 不取 legacy agent_keys.owner_uid 自述；没有 active 绑定 ⇒ fail closed
+                        return _fail(
+                            CODE_OWNER_UNKNOWN,
+                            "owner 模式要求 active 归属绑定（legacy / 未绑定智能体不能代领）",
+                            reason="claim_identity_owner_requires_active_binding",
+                        )
+                    responsible_uid = owner_uid
+                    on_behalf_uid = owner_uid
             assignee = str(task["assignee"] or "").strip()
-            if assignee and assignee != subject.uid:
+            if (
+                assignee
+                and assignee != subject.uid
+                and assignee != responsible_uid
+            ):
                 return _fail(
                     subjects.CODE_NOT_TASK_RESPONSIBLE,
                     f"任务已派给 {assignee}（需 maintainer 改派）",
@@ -7520,8 +7588,9 @@ def claim(
                 conn.execute(
                     "INSERT INTO task_claims "
                     "(claim_id, task_id, uid, agent_id, fence, state, lease_expires_at_ms,"
-                    " created_at_ms, released_at_ms, release_reason, handoff_commit) "
-                    "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL, '', '')",
+                    " created_at_ms, released_at_ms, release_reason, handoff_commit,"
+                    " on_behalf_uid) "
+                    "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL, '', '', ?)",
                     (
                         claim_id,
                         task_s,
@@ -7530,6 +7599,7 @@ def claim(
                         fence,
                         lease_expires,
                         now,
+                        on_behalf_uid,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -7545,7 +7615,7 @@ def claim(
             updated = conn.execute(
                 "UPDATE flow_tasks SET status = 'in_progress', assignee = ?, "
                 "revision = revision + 1 WHERE id = ? AND revision = ?",
-                (subject.uid, task_s, current),
+                (responsible_uid, task_s, current),
             )
             if int(updated.rowcount or 0) == 0:
                 return _fail(CODE_VERSION_CONFLICT, "任务在判定后被改动", current_revision=current)
@@ -7580,6 +7650,7 @@ def claim(
                 now_ms=now,
                 request_id=request_id,
                 idempotency_key=idempotency_key,
+                responsible_uid=responsible_uid,
             )
             result = CommandResult(
                 True,
@@ -7591,6 +7662,7 @@ def claim(
                     "task_key": _task_key_value(task),
                     "fence": fence,
                     "uid": subject.uid,
+                    "on_behalf_uid": on_behalf_uid,
                     "state": "active",
                     "lease_expires_at_ms": lease_expires,
                     "revision": current + 1,

@@ -599,6 +599,15 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("runs", "outcome", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("runs", "result_summary", "TEXT NOT NULL DEFAULT ''"),
     ("runs", "error_code", "TEXT NOT NULL DEFAULT ''"),
+    # 060（0.5.1 · #378 claim 身份策略）：
+    #   projects.claim_identity —— agent（默认，旧行为）/ owner（责任单位 = 智能体 owner）。
+    #   task_claims.on_behalf_uid —— owner 代领时的责任 owner 快照（agent 模式为空串）。
+    #   🔴 不带 CHECK（理由同 operating_mode）：合法值由 flow/claim_identity.py 写侧校验、
+    #   读侧 claim_identity_of / _row_text 缺列兜底（agent / 空串）。
+    #   task_claims.on_behalf_uid 同时写在 CREATE TABLE task_claims 表尾（新鲜库建表即带；
+    #   老库由这里的 ALTER 追加，两处列序一致 ⇒ 升级窗口的新鲜/升级形状比对成立）。
+    ("projects", "claim_identity", "TEXT NOT NULL DEFAULT 'agent'"),
+    ("task_claims", "on_behalf_uid", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -2429,6 +2438,7 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           released_at_ms       INTEGER,
           release_reason       TEXT NOT NULL DEFAULT '',
           handoff_commit       TEXT NOT NULL DEFAULT '',
+          on_behalf_uid        TEXT NOT NULL DEFAULT '',
           FOREIGN KEY (task_id) REFERENCES flow_tasks(id) ON DELETE CASCADE
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_tc_active
