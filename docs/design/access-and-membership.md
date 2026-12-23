@@ -83,13 +83,25 @@ curl -X POST http://127.0.0.1:8767/v1/auth/exchange \
 ## 三、身份只读查询（GET /v1/identities/{uid}）
 
 ```bash
-curl http://127.0.0.1:8767/v1/identities/<uid> -H "Authorization: Bearer <token>"
-# 已开通 → {exists:true, kind, status, handle, display_name, bindings:[...]}
-# 从未开通 → {exists:false, status:"never_provisioned"}
+curl http://127.0.0.1:8767/v1/identities/<uid> -H "Authorization: Bearer ***"
+# 已开通 → {exists:true, kind, status, handle, display_name, owner_uid, owner_display_name, bindings:[...]}
+# 从未开通 → {exists:false, status:"never_provisioned", owner_uid:"", owner_display_name:""}
 ```
 
-**纯读**：不创建身份、绑定、凭据或会话。门户可以放心用它判断「这个人开通了没有」，
-不再依赖会过期的结果缓存。
+**纯读**：不创建身份、绑定、凭据或会话（账本缺失 / 无表按 `exists:false` 处理，
+不建库）。门户可以放心用它判断「这个人开通了没有」，不再依赖会过期的结果缓存。
+
+**owner 归属（#377 · D2）**：`kind == "agent"` 且当前 `agent_ownership` 为 active 时，
+`owner_uid` 与 `owner_display_name`（owner 的 `identities.display_name`）对所有
+**已登录调用者**可见（不按项目或调用者裁剪 —— owner 是责任关系，不是隐私关系）；
+revoked / unbound / 人类 / app / 不存在 ⇒ 两个字段都是空串，且响应形状始终带这两个字段。
+数据源是 active `agent_ownership`，不回退到 legacy `agent_keys.owner_uid` 自述。
+归属申请明细与 `grants` 仍是 owner-only（见 [agent-ownership](agent-ownership.md) §六.1）。
+
+**批量解析（POST /v1/identities/resolve）**：请求体 `{"uids": [...]}`（非空数组、
+最多 200 项、每项非空字符串；非法输入 400）；重复 uid 去重并保留首次出现顺序；
+响应 `{"identities": [...]}` 与去重后顺序逐项对齐，每项与上面的 detail 同形状
+（不存在者给 `exists:false` 最小投影）。任意已登录调用者可用，只读、不走写侧审批 / 幂等。
 
 ### 3.1 外部身份解析（GET /v1/identities/lookup）
 

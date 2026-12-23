@@ -1096,6 +1096,39 @@ def test_delete_body_is_parsed_like_post():
     assert request.body == {"reason": "revoked", "note": "撤回"}
 
 
+# ── 4b. #377 · 身份读面（只读 POST 路由，不进写侧账本）────────────────────
+
+
+def test_identity_resolve_is_a_read_route_with_owner_projection(world: World):
+    """新路由在契约 / 实现位里，且走读侧鉴权：无 Idempotency-Key 也 200。"""
+    operation = "POST /v1/identities/resolve"
+    assert operation in app_module.contract_operations()
+    assert operation in app_module.served_operations()
+    assert operation in app_module.routed_operations()
+    assert operation not in app_module.pending_operations()
+    assert operation not in app_module.implemented_write_operations()
+
+    token = _seed(world)
+    response = _call(
+        world,
+        "POST",
+        "/v1/identities/resolve",
+        token=token,
+        body={"uids": ["Z9Z9Z9Z9Z9Z9Z9Z9"]},
+    )
+    assert response.status == 200, response.payload
+    assert response.payload["identities"] == [
+        {
+            "exists": False,
+            "uid": "Z9Z9Z9Z9Z9Z9Z9Z9",
+            "status": "never_provisioned",
+            "bindings": [],
+            "owner_uid": "",
+            "owner_display_name": "",
+        }
+    ]
+
+
 # ── 5. 读侧零回归（本批只允许「加」，不允许「改」）────────────────────────
 
 

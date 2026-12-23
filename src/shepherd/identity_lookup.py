@@ -18,7 +18,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from .identity_store import get_identity_db_path
+from .identity_store import get_identity_db_path, open_ledger_readonly
 
 logger = logging.getLogger(__name__)
 
@@ -203,23 +203,8 @@ def normalize_key(issuer: str, tenant: str, sub: str) -> ExternalKey:
 
 
 def _connect_readonly(path: str) -> sqlite3.Connection | None:
-    """只读打开已存在的身份库（绝不建库）：``mode=ro`` 优先，WAL 副文件缺失时
-    回退 ``mode=rw`` + ``PRAGMA query_only=ON``；打不开 ⇒ ``None``。"""
-    if not path or not os.path.isfile(path):
-        return None
-    for mode in ("ro", "rw"):
-        try:
-            conn = sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=5.0)
-        except sqlite3.Error:
-            continue
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA query_only=ON")
-        except sqlite3.Error:
-            conn.close()
-            return None
-        return conn
-    return None
+    """只读打开已存在的身份库（绝不建库）；与身份读面共用同一个 helper。"""
+    return open_ledger_readonly(path)
 
 
 # ── 解析 · Resolve ───────────────────────────────────────────────────
