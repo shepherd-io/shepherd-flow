@@ -1796,6 +1796,10 @@ class RunOutcome:
             工具调用次数（按模型顺序提交时计数，不受并行组完成次序影响）。
         last_tool_error: 最后一次失败的一行摘要（``工具名: 错误``，≤
             :data:`TOOL_ERROR_SUMMARY_MAX_CHARS` 字符）；未失败 ⇒ ``""``。
+        tool_call_records: 本轮**真实**工具调用轨迹（``ToolCallRecord`` 列表，
+            **只含本轮**）。空列表 = 本轮确实零工具调用（可证伪「无对应调用」）；
+            ``None`` = 轨迹来源不可得（注入的旧签名替身 / 非标准注册表）——
+            投递前的引用核验按这个三态分流（GitHub #366）。
     """
 
     text: str = ""
@@ -1809,6 +1813,7 @@ class RunOutcome:
     stop_reason: str = STOP_MODEL_STOP
     tool_failures: int = 0
     last_tool_error: str = ""
+    tool_call_records: list[Any] | None = None
 
     @property
     def is_abnormal(self) -> bool:
@@ -3029,6 +3034,14 @@ async def _agent_loop_outcome_impl(
     _budget_70pct_turn: int = max(1, int(round(max_turns * 0.7)))
     audit = getattr(registry, "_audit_logger", None)
     session_id = getattr(registry, "_session_id", "")
+    # ── 本轮工具调用轨迹的起点 · Start offset of *this* run's trail ──────────
+    # 注册表可能跨 run 复用（调用方注入同一个 registry）⇒ 用起点切片，保证
+    # ``RunOutcome.tool_call_records`` **只含本轮**（上一轮的调用不得成为这一轮的
+    # 「有对应痕迹」）。非标准注册表（替身）⇒ 起点按 0，且取值时兜成 ``None``。
+    try:
+        _trail_start = len(registry.get_tool_call_records())
+    except Exception:  # noqa: BLE001 - 替身注册表没有该接口
+        _trail_start = 0
     # model 在 merged config 里是 dict（{default, provider, ...}），取 default 字符串
     # model is a dict in merged config — extract the model name string.
     _model_cfg = config.get("model", "unknown")
@@ -3121,6 +3134,11 @@ async def _agent_loop_outcome_impl(
         global _last_exit_reason
         _last_exit_reason = _reason
         _stop = _stop_reason or stop_reason_for_exit_reason(_reason)
+        # 本轮真实调用轨迹（**只含本轮**）；注册表没有该接口 ⇒ None（不可得）
+        try:
+            _trail: list[Any] | None = list(registry.get_tool_call_records()[_trail_start:])
+        except Exception:  # noqa: BLE001 - 非标准注册表 ⇒ 轨迹不可得
+            _trail = None
         _outcome = RunOutcome(
             text=_text or "",
             exit_reason=_reason,
@@ -3133,6 +3151,7 @@ async def _agent_loop_outcome_impl(
             stop_reason=_stop,
             tool_failures=_tool_failures,
             last_tool_error=_last_tool_error,
+            tool_call_records=_trail,
         )
         # 并发安全的那一份：按上下文（线程 / 任务）存放，供「只看得到字符串」的
         # 调用方（审计路径）跑完再问一句 —— 不读模块级量，就不会串台。

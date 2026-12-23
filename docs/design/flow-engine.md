@@ -191,6 +191,8 @@ Agent 循环结束后校验产出：
 **判据纪律**：判定必须基于**结构**（调用轨迹 / 对象可解析性），不得基于回复文本的措辞特征——
 措辞判据会在「漏判」与「误伤」两端摆动，调参无解。见 [工具系统](tool-system.md) §4.1，
 事故与推导见[复盘](../postmortem/2026-09-26-postloop-guard-false-positive.md)。
+无 manifest 的普通回合同样跑引用物核验：其轨迹口径（不可得 / 空轨迹 / 真实轨迹）与
+存在性-only 证伪（path / commit）见 [工具系统](tool-system.md) §4.1。
 
 三层合起来形成闭环：**触发（Enforcer）→ 声明（Manifest）→ 验证（Guard）**。
 

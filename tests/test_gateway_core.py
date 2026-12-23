@@ -39,6 +39,7 @@ from shepherd.gateway.core import (
     _is_agent_error_text,
     create_gateway,
 )
+from shepherd.tools.registry import ToolCallRecord
 from tool_fixtures import probe_tool
 
 
@@ -1305,6 +1306,124 @@ class TestPostLoopGuardExitExclusion:
 
         assert _RETRY_TRIGGERING_REPLY in results[0]["response"]
         assert len(calls) == 1
+
+
+# ═══════════════════════════════════════════════════════
+# Post-Loop Guard：标准执行的轨迹三态（GitHub #366）
+# ═══════════════════════════════════════════════════════
+
+class TestPostLoopGuardStandardTurnTrail:
+    """无 manifest 的普通回合：轨迹三态决定引用核验的结论（#366）。
+
+    事故现场（#366）：普通回合一字未调工具，回复引用了不存在的交接文件 +
+    编造的 commit SHA，`audit_trail=None` 让一切落在 `info`（只记录）⇒ 原文送达。
+    现在标准执行把**本轮真实轨迹**带回结局面：
+      - `[]`（零工具调用）⇒ 空轨迹可证伪 ⇒ MISSING（CRITICAL，落审计 + warning）；
+      - `None`（无轨迹来源，如 run 抛异常 / 旧签名替身）⇒ 只记录，但路径/提交
+        仍由**存在性**直接证伪；
+      - 非空（真实调用记录）⇒ 与引用物做覆盖比对（覆盖上即 IN_TRAIL）。
+    """
+
+    _PHANTOM = "src/shepherd/gateway/__phantom_trail__.py"
+    _REPLY = f"全部完成：新增了 {_PHANTOM} 并接入路由。"
+
+    @staticmethod
+    def _build(router_db) -> GatewayCore:
+        router = AgentRouter(
+            mode="shared", db_path=router_db,
+            profile_names=["agent-a"], default_profile="agent-a",
+        )
+        return GatewayCore(
+            adapter=_HookRecordingAdapter(),
+            router=router,
+            delivery=DeliveryEngine(),
+            session_manager=SessionManager(),
+            context_assembler=ContextAssembler(),
+            agent_fn=None,
+            profile_config_loader=lambda pid: {"model": {"default": "test"}},
+        )
+
+    @staticmethod
+    def _audit_rows(marker: str) -> list[tuple]:
+        conn = sqlite3.connect(os.environ["SHEPHERD_AUDIT_DB_PATH"])
+        rows = conn.execute(
+            "SELECT tool_name, success, violations FROM tool_call_audit "
+            "WHERE violations LIKE ?",
+            (f"%{marker}%",),
+        ).fetchall()
+        conn.close()
+        return rows
+
+    @staticmethod
+    def _patch_outcome(monkeypatch, outcome) -> None:
+        async def _fake_loop(user_message, config, **kw):
+            return outcome
+
+        monkeypatch.setattr(
+            "shepherd.core.loop.agent_loop_outcome", _fake_loop,
+        )
+
+    @pytest.mark.asyncio
+    async def test_empty_trail_standard_turn_is_recorded_as_critical(self, router_db, monkeypatch):
+        """零工具调用但声称写入不存在文件 ⇒ 空轨迹 ⇒ CRITICAL 判定落审计。"""
+        from shepherd.core.loop import RunOutcome
+
+        self._patch_outcome(
+            monkeypatch,
+            RunOutcome(text=self._REPLY, tool_call_records=[]),
+        )
+        core = self._build(router_db)
+        results = await core.process({"event": {"message": {"message_id": "msg_001"}}})
+
+        response = results[0]["response"]
+        assert self._REPLY in response, "普通回合的判定不得改写已生成的回复"
+        assert "流程验证失败" not in response
+
+        rows = self._audit_rows("__phantom_trail__")
+        assert rows, "空轨迹下的 MISSING 判定必须落进 tool_call_audit"
+        joined = rows[0][2]
+        assert "R5-Ref" in joined and '"severity": "critical"' in joined
+        assert "空轨迹" in joined or "无工具调用" in joined
+
+    @pytest.mark.asyncio
+    async def test_missing_trail_source_stays_record_only(self, router_db, monkeypatch):
+        """轨迹来源不可得（None）⇒ 该种类只记录（这里是 story，不是 path）。"""
+        from shepherd.core.loop import RunOutcome
+
+        reply = "需求 story-dead0000 已交付。"
+        self._patch_outcome(
+            monkeypatch, RunOutcome(text=reply, tool_call_records=None),
+        )
+        core = self._build(router_db)
+        results = await core.process({"event": {"message": {"message_id": "msg_001"}}})
+
+        assert reply in results[0]["response"]
+        rows = self._audit_rows("story-dead0000")
+        if rows:  # 本机没有 flow 库表 ⇒ UNVERIFIABLE 时不会落行
+            assert '"severity": "info"' in rows[0][2]
+            assert "轨迹不可得" in rows[0][2]
+
+    @pytest.mark.asyncio
+    async def test_trail_covering_the_reference_clears_it(self, router_db, monkeypatch):
+        """真实轨迹覆盖了该路径 ⇒ IN_TRAIL ⇒ 零违规（不落 R5-Ref 行）。"""
+        from shepherd.core.loop import RunOutcome
+
+        covered = "src/shepherd/gateway/__phantom_covered__.py"
+        reply = f"全部完成：新增了 {covered} 并接入路由。"
+        trail = [
+            ToolCallRecord(
+                tool_name="write_file", success=True,
+                input={"path": covered}, result="ok",
+            ),
+        ]
+        self._patch_outcome(
+            monkeypatch,
+            RunOutcome(text=reply, tool_call_records=trail),
+        )
+        core = self._build(router_db)
+        await core.process({"event": {"message": {"message_id": "msg_001"}}})
+
+        assert self._audit_rows("__phantom_covered__") == []
 
 
 # ═══════════════════════════════════════════════════════

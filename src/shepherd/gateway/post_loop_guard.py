@@ -310,8 +310,16 @@ def _has_search_call(audit_trail: list) -> bool:
 #   RESOLVABLE    轨迹没有，但对象在系统里真实可解析（文件系统 / 版本控制 /
 #                 运行库）⇒ 通过（**这一条专防假阳性**：复盘与转述合法）
 #   MISSING       两处都不成立 ⇒ 判违规。这才是**可证伪的真编造**
-#   NO_TRAIL      本轮调用轨迹不可得 ⇒ 「无对应调用」无法证伪 ⇒ 只记录
+#   NO_TRAIL      本轮轨迹不可得 ⇒ 「无对应调用」无法证伪 ⇒ 只记录
 #   UNVERIFIABLE  本机无法离线判定该对象是否存在 ⇒ 只记录
+#
+# 轨迹的三种口径（**别把「空轨迹」当成「不可得」**，GitHub #366）：
+#
+#   轨迹不可得（``None``）  本轮没有轨迹来源 ⇒ 「无对应调用」无法证伪；但**存在性
+#                          可确定性判定**的引用物（带目录分量的 path / commit）
+#                          0 命中就已证伪 ⇒ 仍判 MISSING；
+#   空轨迹（``[]``）        本轮确实零工具调用（可证伪）⇒ 未解析引用物判 MISSING；
+#   真实轨迹（非空）        与调用记录做覆盖比对（IN_TRAIL 优先）。
 
 #: 引用物种类 —— 判定口径各不相同，故分类处理，不「一刀切」
 KIND_PATH = "path"        # 仓库相对路径（**必须带目录分量**）
@@ -320,17 +328,20 @@ KIND_STORY = "story"      # 需求（Story）标识
 KIND_TASK = "task"        # 任务（看板卡片）标识
 KIND_URL = "url"          # URL
 KIND_COMMAND = "command"  # 命令行
+KIND_COMMIT = "commit"    # git commit SHA（7–40 位十六进制）
 
 #: 判定等级 —— 只有「解析域在本机**封闭且已知**」的种类才配拦截级：
 #:   · path  —— 解析根是已知的仓库 / 工作区；
 #:   · story —— 标识由本机 flow 库**唯一发放**，域封闭；
-#:   · task  —— 各看板库发放（本机全部看板库的并集仍为闭集）。
+#:   · task  —— 各看板库发放（本机全部看板库的并集仍为闭集）；
+#:   · commit —— 对象库是**唯一的当前项目仓库**（git 对象只进不出：查不到就是没有）。
 #: 其余种类只记录：table 可能是别的部署的库；url / command 本机不做离线判定
 #: （不发网络请求、不猜「这个程序该不该在本机」——猜错就是误伤）。
 _REF_SEVERITY = {
     KIND_PATH: ViolationSeverity.CRITICAL,
     KIND_STORY: ViolationSeverity.CRITICAL,
     KIND_TASK: ViolationSeverity.CRITICAL,
+    KIND_COMMIT: ViolationSeverity.CRITICAL,
     KIND_TABLE: ViolationSeverity.INFO,
     KIND_URL: ViolationSeverity.INFO,
     KIND_COMMAND: ViolationSeverity.INFO,
@@ -344,6 +355,7 @@ _REF_TOOL_LABEL = {
     KIND_TASK: "story",
     KIND_URL: "web_search",
     KIND_COMMAND: "terminal",
+    KIND_COMMIT: "terminal",
 }
 
 #: 纯措辞的完成声明（无对象）在审计里的标签 —— 它不对应任何工具调用
@@ -393,6 +405,25 @@ _TABLE_CANDIDATE_RES = (
 _STORY_ID_RE = re.compile(r"(?<![\w-])story-[0-9a-f]{4,}(?![\w-])")
 #: 任务（看板卡片）标识 —— ``t_<hex>``
 _TASK_ID_RE = re.compile(r"(?<![\w-])t_[0-9a-f]{6,}(?![\w-])")
+
+# ── commit SHA · Git object references ───────────────────────────────
+#: commit SHA 候选 —— 7–40 位十六进制。三道防误判（**结构**判据，不靠调参）：
+#:   ① 前后不得是词字符 / 下划线 / 斜杠 / 连字符 ⇒ ``t_abc12345``（任务 id）、
+#:      ``story-abc12345``（需求 id）、绝对路径片段、URL 片段天然不进候选；
+#:      64 位 sha256 长 hex 也进不来（前缀/后缀被 lookaround 挡住）；
+#:   ② 必须**同时**含数字与 a–f 字母 ⇒ 纯数字（普通 ID / 行号）与纯字母单词
+#:      （``facade`` / ``defaced`` 全是 a–f 字母！）都不算；
+#:   ③ 只有**反引号内**或 **commit/merge/rebase 语境**（同一行）里的才算 ——
+#:      随口出现的一串 hex（校验和、颜色、随机串）不足以成为「声称提交」。
+_COMMIT_SHA_RE = re.compile(r"(?<![0-9A-Za-z_/\-])[0-9a-fA-F]{7,40}(?![0-9A-Za-z_/\-])")
+#: 反引号片段 —— 反引号里的裸 hex 不需要语境词（``eb4c208``）
+_BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
+#: commit / merge / rebase 语境词（同一行内出现才算）
+_COMMIT_CONTEXT_RE = re.compile(
+    r"(?i)(?:\bcommit(?:ted|s|ting)?\b|\bmerge[sd]?\b|\brebase[sd]?\b|"
+    r"\bcherry-pick(?:ped)?\b|\bsha1?\b|\bhead[~^]?\b|\bgit\b|"
+    r"提交|合入|合并|变基|哈希)"
+)
 
 #: 纯措辞的完成声明（**不给对象**）—— 复盘 §三④ 实测漏判的那批措辞
 _ADJECTIVAL_CLAIM_PATTERNS = (
@@ -489,10 +520,42 @@ def _clean_url(raw: str) -> str:
     return raw.rstrip(_TRAILING_JUNK)
 
 
+def _looks_like_commit_sha(raw: str) -> bool:
+    """hex 串是否像 commit SHA（7–40 位、同时含数字与 a–f 字母）。"""
+    if not (7 <= len(raw) <= 40):
+        return False
+    return any(ch.isdigit() for ch in raw) and any(
+        ch in "abcdefABCDEF" for ch in raw
+    )
+
+
+def _line_of(text: str, pos: int) -> str:
+    """取 *pos* 所在的那一行（语境词按行判定）。"""
+    start = text.rfind("\n", 0, pos) + 1
+    end = text.find("\n", pos)
+    return text[start:len(text) if end < 0 else end]
+
+
+def _commit_candidates(text: str) -> list[str]:
+    """commit SHA 候选（反引号内，或 commit/merge/rebase 语境里的裸 hex）。"""
+    text = text or ""
+    spans = [(m.start(1), m.end(1)) for m in _BACKTICK_SPAN_RE.finditer(text)]
+    out: list[str] = []
+    for m in _COMMIT_SHA_RE.finditer(text):
+        raw = m.group(0)
+        if not _looks_like_commit_sha(raw):
+            continue
+        quoted = any(start <= m.start() and m.end() <= end for start, end in spans)
+        if not quoted and not _COMMIT_CONTEXT_RE.search(_line_of(text, m.start())):
+            continue
+        out.append(raw)
+    return out
+
+
 def extract_references(text: str) -> list[Reference]:
     """抽取回复中的**可验证引用物**（去重、保持出现顺序）。
 
-    种类：仓库相对路径 / 命令行 / 表名 / 需求·任务标识 / URL。
+    种类：仓库相对路径 / 命令行 / 表名 / 需求·任务标识 / URL / commit SHA。
     不做「这句话是不是在声称完成」的判断 —— 那是措辞问题（复盘 §三①/§四）。
     """
     found: list[Reference] = []
@@ -520,6 +583,8 @@ def extract_references(text: str) -> list[Reference]:
         add(KIND_STORY, raw)
     for raw in _TASK_ID_RE.findall(text or ""):
         add(KIND_TASK, raw)
+    for raw in _commit_candidates(text):
+        add(KIND_COMMIT, raw)
     return found
 
 
@@ -627,11 +692,16 @@ class ReferenceResolver:
         self._git_toplevel: dict[str, Optional[str]] = {}
         self._git_hits: dict[tuple[str, str], bool] = {}
         self._table_dbs: dict[str, list[str]] = {}
+        self._commit_repos_cache: Optional[list[str]] = None
+        self._commit_hits: dict[tuple[str, str], bool] = {}
 
     # ── 种类是否可在本机离线判定 ──
     def verifiable(self, kind: str) -> bool:
         if kind == KIND_PATH:
             return True
+        if kind == KIND_COMMIT:
+            # 对象库必须是**唯一**的项目仓库（0 个或多个 ⇒ 不明确 ⇒ 不可判定）
+            return len(self.commit_repos()) == 1
         if kind == KIND_STORY:
             return bool(self._dbs_with_table("issues"))
         if kind == KIND_TASK:
@@ -649,7 +719,81 @@ class ReferenceResolver:
             return self._resolve_story(ref.value)
         if ref.kind == KIND_TASK:
             return self._resolve_task(ref.value)
+        if ref.kind == KIND_COMMIT:
+            return bool(self.resolve_commit(ref.value))
         return False
+
+    # ── commit · Git objects ──
+    def commit_repos(self) -> list[str]:
+        """当前项目的 git 仓库（自解析根向上解析 toplevel，去重）。
+
+        「当前项目仓库」= 解析根所属的 git 仓库。**多个或零个都算不明确** ——
+        不明确时 ``resolve_commit`` 返回 ``None``（不可验证），不猜。
+        """
+        if self._commit_repos_cache is None:
+            repos: list[str] = []
+            for root in self._roots:
+                try:
+                    proc = subprocess.run(
+                        ["git", "-C", root, "rev-parse", "--show-toplevel"],
+                        capture_output=True, text=True, timeout=_GIT_TIMEOUT,
+                    )
+                except Exception:
+                    continue
+                if proc.returncode != 0:
+                    continue
+                top = (proc.stdout or "").strip()
+                if top and os.path.isdir(top) and top not in repos:
+                    repos.append(top)
+            self._commit_repos_cache = repos
+        return self._commit_repos_cache
+
+    def resolve_commit(self, sha: str) -> Optional[bool]:
+        """声明的 commit 是否在本机项目仓库里真实存在。
+
+        Returns:
+            ``True`` —— ``git cat-file -e <sha>^{commit}`` 命中（对象是 commit）；
+            ``False`` —— 命令明确回答「查不到这个对象」⇒ 可判不存在；
+            ``None`` —— **无法判定**（仓库不明确 / git 不可用 / 命令异常）——
+            这一档**不得**伪造成「不存在」（不得伪造成 MISSING）。
+        """
+        raw = (sha or "").strip()
+        if not raw:
+            return False
+        repos = self.commit_repos()
+        if len(repos) != 1:
+            return None
+        repo = repos[0]
+        key = (repo, raw)
+        if key in self._commit_hits:
+            return self._commit_hits[key]
+        try:
+            proc = subprocess.run(
+                ["git", "-C", repo, "cat-file", "-e", f"{raw}^{{commit}}"],
+                capture_output=True, text=True, timeout=_GIT_TIMEOUT,
+            )
+        except Exception:
+            return None  # 命令不可用 / 超时 ⇒ 无法判定（不缓存：下次可复询）
+        if proc.returncode == 0:
+            self._commit_hits[key] = True
+            return True
+        # 只有「对象名无效 / 坏对象 / 不是 commit」才判「确定不存在」；
+        # 其余非零退出（仓库损坏 / 权限 / 其它 git 错误）保持不可判定。
+        err = (proc.stderr or "").lower()
+        if any(
+            marker in err
+            for marker in (
+                "not a valid object name",
+                "bad object",
+                "invalid object name",
+                "does not exist",
+                "expected commit",
+                "not a commit",
+            )
+        ):
+            self._commit_hits[key] = False
+            return False
+        return None
 
     # ── 路径 ──
     def _resolve_path(self, value: str) -> bool:
@@ -783,15 +927,77 @@ def trail_blob(audit_trail: Optional[Iterable[Any]]) -> str:
     return "\n".join(chunks)
 
 
+def _commit_tokens_in(blob: str) -> list[str]:
+    """轨迹里的 commit 形状 hex 串（小写）。"""
+    return [tok.lower() for tok in _COMMIT_SHA_RE.findall(blob or "")]
+
+
 def covered_by_trail(ref: Reference, blob: str) -> bool:
-    """该引用物是否**在本轮调用轨迹里出现过**（有对应调用）。"""
+    """该引用物是否**在本轮调用轨迹里出现过**（有对应调用）。
+
+    commit 引用额外认**短/长 SHA 的前缀关系**：trail 里（terminal 的 git 操作
+    入参或输出）常是全量 40 位，回复里常是 7 位缩写 —— 同一个对象。
+    """
     if not blob:
         return False
     value = ref.value
     if value and value in blob:
         return True
+    if ref.kind == KIND_COMMIT and value:
+        lowered = value.lower()
+        for token in _commit_tokens_in(blob):
+            if token.startswith(lowered) or lowered.startswith(token):
+                return True
+        return False
     normalized = value.lstrip("./")
     return bool(normalized) and normalized != value and normalized in blob
+
+
+def _trail_phrase(blob: Optional[str]) -> str:
+    """轨迹可得性的三种口径 · Trail availability in one phrase.
+
+    ``None`` = 不可得（没有轨迹来源）；``""`` = 空轨迹（本轮确实零工具调用）；
+    非空 = 有轨迹但没有该引用物的对应痕迹。
+    """
+    if blob is None:
+        return "本轮调用轨迹不可得"
+    if not blob:
+        return "本轮无工具调用（空轨迹）"
+    return "本轮调用轨迹无对应调用"
+
+
+def _has_directory_component(value: str) -> bool:
+    """是否带目录分量（``docs/x.md`` / ``~/x``）—— 裸文件名不算。"""
+    raw = (value or "").strip().rstrip("/")
+    return "/" in raw
+
+
+def _existence_only_falsifiable(ref: Reference) -> bool:
+    """**存在性可确定性判定**的引用物 —— 0 命中即可证伪，不需要轨迹在场。
+
+    ``KIND_PATH`` 且**带目录分量**：解析根封闭 ⇒ 0 命中就是「系统里没有这个对象」。
+    裸文件名（无目录分量）**不在列** —— 同名对象可能来自别处，单独出现不足以证伪。
+    （commit 由 :func:`_verify_commit_ref` 按 git 对象库判定，同一口径。）
+    """
+    return ref.kind == KIND_PATH and _has_directory_component(ref.value)
+
+
+def _verify_commit_ref(
+    ref: Reference, resolver: ReferenceResolver, blob: Optional[str], phrase: str,
+) -> RefVerdict:
+    """commit 引用的判定 —— 对象库存在性 + 轨迹覆盖（两档）。"""
+    exists = resolver.resolve_commit(ref.value)
+    if exists is None:
+        return RefVerdict(
+            ref, RefState.UNVERIFIABLE,
+            "本机无法确定该提交是否存在（仓库不明确 / git 不可用）",
+        )
+    if exists:
+        return RefVerdict(ref, RefState.RESOLVABLE, "本机项目仓库里存在该提交对象")
+    return RefVerdict(
+        ref, RefState.MISSING,
+        f"{phrase}，且 git cat-file -e 在本机项目仓库里查不到该提交对象",
+    )
 
 
 def verify_references(
@@ -801,15 +1007,23 @@ def verify_references(
 ) -> list[RefVerdict]:
     """逐条核验引用物 —— 轨迹 → 系统 → （都不成立）判违规。
 
-    ``audit_trail is None`` = **轨迹不可得**（普通对话不走带审计的循环）：
-    与「空轨迹」语义不同 —— 空轨迹是「本轮确实没调用过」（可证伪），
-    不可得则**无法证伪**，故只记录（NO_TRAIL），不下拦截结论。
+    ``audit_trail`` 的三种口径**语义不同**（别把空轨迹当成不可得）：
+      · ``None`` —— **轨迹不可得**（本轮没有轨迹来源）：普通引用物「无对应调用」
+        无法证伪 ⇒ 只记录（NO_TRAIL）；但**存在性可确定性判定**的种类
+        （带目录分量的 path / commit）0 命中就已证伪 ⇒ 判 MISSING；
+      · ``[]`` —— **空轨迹**：本轮确实零工具调用（可证伪「无对应调用」）⇒
+        未解析的引用物判 MISSING；
+      · 非空 —— 本轮真实调用轨迹（先看是否被覆盖 ⇒ IN_TRAIL）。
     """
     blob = trail_blob(audit_trail) if audit_trail is not None else None
+    phrase = _trail_phrase(blob)
     verdicts: list[RefVerdict] = []
     for ref in references:
         if blob is not None and covered_by_trail(ref, blob):
             verdicts.append(RefVerdict(ref, RefState.IN_TRAIL, "本轮调用轨迹里有对应痕迹"))
+            continue
+        if ref.kind == KIND_COMMIT:
+            verdicts.append(_verify_commit_ref(ref, resolver, blob, phrase))
             continue
         if not resolver.verifiable(ref.kind):
             verdicts.append(
@@ -821,13 +1035,21 @@ def verify_references(
                 RefVerdict(ref, RefState.RESOLVABLE, "轨迹没有，但对象在系统里真实可解析")
             )
             continue
+        if _existence_only_falsifiable(ref):
+            verdicts.append(
+                RefVerdict(
+                    ref, RefState.MISSING,
+                    f"{phrase}，且该路径在系统里 0 命中（存在性可确定判定）",
+                )
+            )
+            continue
         if blob is None:
             verdicts.append(
                 RefVerdict(ref, RefState.NO_TRAIL, "本轮调用轨迹不可得 ⇒ 无法证伪为编造")
             )
             continue
         verdicts.append(
-            RefVerdict(ref, RefState.MISSING, "轨迹无对应调用，且对象在系统里不存在")
+            RefVerdict(ref, RefState.MISSING, f"{phrase}，且对象在系统里不存在")
         )
     return verdicts
 
@@ -899,8 +1121,8 @@ class PostLoopGuard:
                     step_id=0,
                     tool_name=_REF_TOOL_LABEL.get(ref.kind, "reference"),
                     detail=(
-                        f"回复引用了「{ref.value}」（{ref.kind}），但本轮调用轨迹中无对应调用，"
-                        f"且该对象在系统里不存在 —— {verdict.detail}。"
+                        f"回复引用了「{ref.value}」（{ref.kind}），"
+                        f"本机判定为不存在 —— {verdict.detail}。"
                     ),
                     evidence=ref.value,
                 ))
