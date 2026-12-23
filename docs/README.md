@@ -53,7 +53,7 @@
 35. [runbooks/upgrade.md](runbooks/upgrade.md) — 装过之后怎么更新：内核 / 牧笛 / 扩展壳 / 适配器四块分开升，含验收与回滚
 36. [runbooks/git-hooks.md](runbooks/git-hooks.md) — 把红线检查挂成 pre-push：装一次，之后漏跑不再可能
 37. [postmortem/](postmortem/) — 事故复盘与防复发
-38. [design/llm-upstream-retry.md](design/llm-upstream-retry.md) — 模型上游错误分类与有界重试（不做 fallback）
+38. [design/llm-upstream-retry.md](design/llm-upstream-retry.md) — 模型上游错误分类、有界重试与 `model.fallback` 模型链
 
 ## 对外接口与状态完整性
 

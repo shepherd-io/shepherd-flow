@@ -104,8 +104,11 @@ DEFAULT_CONFIG: dict = {
         # 单次 HTTP 请求超时秒数（超时视为可重试的上游错误）。
         "timeout": 60.0,
         # api_key_env 不设默认值，每个 Profile 必须显式配置
-        # reserved：0.1.4 只做错误分类 + 有界重试，**不做** fallback
-        # （core/llm.py 不消费；仅 providers/model_catalog.py 当作候选来源）。
+        # 模型 fallback 链（#80 b 部分）：同一 provider / endpoint / api_key 下的
+        # 候选模型 id 列表（不是 provider fallback）。主模型可重试错误耗尽重试
+        # 预算后按序尝试，每个只做一次初始尝试；空 / 缺省 ⇒ 行为与改动前一致
+        # （docs/design/llm-upstream-retry.md）。providers/model_catalog.py 也读它
+        # 作为模型菜单的候选来源。
         "fallback": [],
     },
     # ── 工作区 · Workspace ──

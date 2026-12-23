@@ -376,8 +376,9 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     "model.fallback": _S(
         "list", writable_by="human",
         note=(
-            "reserved，未消费：0.1.4 只做错误分类 + 有界重试，core/llm.py 不做 "
-            "provider fallback（80b 另行设计）；仅 providers/model_catalog.py 当作候选来源读取"
+            "core/llm.py 构造期读：同 provider / endpoint / api_key 下的 fallback "
+            "模型 id 列表（主模型可重试错误耗尽重试预算后按序各尝试一次；显式 "
+            "model= 调用不走 fallback）；providers/model_catalog.py 亦作候选来源"
         ),
     ),
 

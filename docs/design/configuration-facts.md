@@ -111,21 +111,21 @@
 | `memory.injection.own_long_term` | int | 8 | src/shepherd/context/injection_config.py:86 | startup | agent | 自有长期记忆段条数上限（默认 8，与 docs/design/memory-write-channel.md §5.1 一致）；同上（构造期解析成 MemoryInjectionLimits） |
 | `memory.injection.shared_long_term` | int | 5 | src/shepherd/context/injection_config.py:84 | startup | agent | 共享长期记忆段条数上限（默认 5，is_shared=1）；同上下限解析，超限块尾带截断信号 |
 | `memory.injection.short_term` | int | 3 | src/shepherd/context/injection_config.py:81 | startup | agent | 短期记忆段条数上限（默认 3）；context/injection_config.py::resolve_injection_limits 在构造期解析，ContextBuilder 交给 MemoryInjector；超限时块尾追加「另有 N 条未注入」 |
-| `model.api_key_env` | str | — | src/shepherd/config_validator.py:1126, src/shepherd/core/llm.py:570, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
+| `model.api_key_env` | str | — | src/shepherd/config_validator.py:1126, src/shepherd/core/llm.py:599, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
 | `model.base_url` | str | — | src/shepherd/config_validator.py:374 | startup | human | 端点覆盖（缺省走 providers 注册表） |
 | `model.compress_threshold` | float | — | src/shepherd/config_validator.py:995, src/shepherd/context/window.py:438 | startup | none | 只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set |
 | `model.context_length` | int\|null | null | src/shepherd/config_validator.py:1011, src/shepherd/context/window.py:245 | startup | human | 内置默认 null（窗口是模型属性，不由框架编一个数）；消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析 |
 | `model.context_length_verified` | bool | — | src/shepherd/config_validator.py:1010, src/shepherd/context/window.py:244 | startup | human | 人工核验标记；context/window.py::resolve_context_window 只认显式 true，为 true 时 validate 把窗口提示降为 info 并注明「人工声明」 |
 | `model.default` | str | — | src/shepherd/config_validator.py:1031, src/shepherd/config_validator.py:1043, src/shepherd/config_validator.py:1075, src/shepherd/config_validator.py:274（另 10 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
-| `model.fallback` | list | [] | src/shepherd/providers/model_catalog.py:697 | startup | human | reserved，未消费：0.1.4 只做错误分类 + 有界重试，core/llm.py 不做 provider fallback（80b 另行设计）；仅 providers/model_catalog.py 当作候选来源读取 |
-| `model.max_retries` | int | 3 | src/shepherd/core/llm.py:615 | startup | human | core/llm.py 构造期读（额外重试次数；0 = 完全不重试，行为与改动前一致） |
-| `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:434, src/shepherd/core/llm.py:608 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
+| `model.fallback` | list | [] | src/shepherd/core/llm.py:657, src/shepherd/providers/model_catalog.py:697 | startup | human | core/llm.py 构造期读：同 provider / endpoint / api_key 下的 fallback 模型 id 列表（主模型可重试错误耗尽重试预算后按序各尝试一次；显式 model= 调用不走 fallback）；providers/model_catalog.py 亦作候选来源 |
+| `model.max_retries` | int | 3 | src/shepherd/core/llm.py:644 | startup | human | core/llm.py 构造期读（额外重试次数；0 = 完全不重试，行为与改动前一致） |
+| `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:434, src/shepherd/core/llm.py:637 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
 | `model.provider` | str | deepseek | src/shepherd/config_validator.py:368, src/shepherd/context/window.py:241, src/shepherd/process/execution_body.py:368, src/shepherd/providers/model_catalog.py:696 | startup | human | core/llm.py 构造期解析 provider |
-| `model.reasoning_effort` | str | medium | src/shepherd/core/llm.py:612 | startup | human | core/llm.py 构造期读；只有 GPT-6.x / DeepSeek V4.1 发送 reasoning_effort（DeepSeek none = 关闭 thinking），映射在 providers/provider_dialect.py；其余模型忽略 |
-| `model.retry_base_delay` | float | 2.0 | src/shepherd/core/llm.py:618 | startup | human | core/llm.py 构造期读（指数退避基数秒） |
-| `model.retry_max_delay` | float | 60.0 | src/shepherd/core/llm.py:621 | startup | human | core/llm.py 构造期读（指数退避上限秒） |
-| `model.thinking_budget` | int\|null | null | src/shepherd/core/llm.py:610 | startup | human | core/llm.py 构造期读（null ⇒ 请求里不出现思考参数） |
-| `model.timeout` | float | 60.0 | src/shepherd/core/llm.py:624 | startup | human | core/llm.py 构造期读（单次 HTTP 请求超时秒数） |
+| `model.reasoning_effort` | str | medium | src/shepherd/core/llm.py:641 | startup | human | core/llm.py 构造期读；只有 GPT-6.x / DeepSeek V4.1 发送 reasoning_effort（DeepSeek none = 关闭 thinking），映射在 providers/provider_dialect.py；其余模型忽略 |
+| `model.retry_base_delay` | float | 2.0 | src/shepherd/core/llm.py:647 | startup | human | core/llm.py 构造期读（指数退避基数秒） |
+| `model.retry_max_delay` | float | 60.0 | src/shepherd/core/llm.py:650 | startup | human | core/llm.py 构造期读（指数退避上限秒） |
+| `model.thinking_budget` | int\|null | null | src/shepherd/core/llm.py:639 | startup | human | core/llm.py 构造期读（null ⇒ 请求里不出现思考参数） |
+| `model.timeout` | float | 60.0 | src/shepherd/core/llm.py:653 | startup | human | core/llm.py 构造期读（单次 HTTP 请求超时秒数） |
 | `projects.enabled` | bool | false | src/shepherd/rollout.py:171 | live | agent | rollout.py::projects_enabled 每次经 load_feature_flag 读；gateway/core.py 用它在建会话时决定是否带项目域（关 = 会话键回落 per-user，与接线前逐字一致） |
 | `providers.deepseek.api_key_env` | str | SHEPHERD_API_KEY | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.deepseek.base_url` | str | https://api.deepseek.com/anthropic | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
