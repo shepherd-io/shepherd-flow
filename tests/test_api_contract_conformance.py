@@ -92,6 +92,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/projects/{projectId}/issues/batch-delete",
         # 项目删除（owner；空项目）
         "DELETE /v1/projects/{projectId}",
+        # #386 · 身份昵称（用户自选展示名）
+        "PATCH /v1/identities/{uid}",
         # 项目版本（target version）
         "POST /v1/projects/{projectId}/versions",
         "PATCH /v1/projects/{projectId}/versions/{versionId}",
@@ -199,6 +201,13 @@ SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {}
 
 #: 已销账的十一个操作各自的「契约合法」样例（用来证明它们**不再是 501**）。
 IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
+    # #386 · 身份昵称（样例 uid 不存在 ⇒ 404 identity_not_found，不是 501；
+    # 正面语义由 tests/test_api_identity_nickname.py 覆盖）
+    "PATCH /v1/identities/{uid}": (
+        "PATCH",
+        "/v1/identities/GHSTYA0000000001",
+        {"nickname": "样例"},
+    ),
     "POST /v1/projects/{projectId}/issues": (
         "POST",
         "/v1/projects/prj-missing/issues",
@@ -1125,6 +1134,7 @@ def test_identity_resolve_is_a_read_route_with_owner_projection(world: World):
             "bindings": [],
             "owner_uid": "",
             "owner_display_name": "",
+            "nickname": "",
         }
     ]
 

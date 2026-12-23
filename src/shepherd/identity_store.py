@@ -94,6 +94,8 @@ SCOPE_BY_CLAIM = {
 BUSY_TIMEOUT_MS = 5000
 #: 单条字段的长度上限（防把整段响应体写进账本）· Field length guard.
 _FIELD_MAX = 512
+#: 用户自选展示名（``nickname``）的长度上限 · Max nickname length.
+NICKNAME_MAX = 80
 
 
 class IdentityStoreError(RuntimeError):
@@ -147,6 +149,34 @@ def _clean(value: Any, *, field: str, required: bool = True) -> str:
     return text
 
 
+def normalize_nickname(value: Any, *, uid: str = "") -> str:
+    """归一化并校验用户自选展示名 · Validate a user-chosen nickname.
+
+    ``strip`` 后允许空串（= 清除 nickname，展示回落 ``display_name``）；
+    上限 ``NICKNAME_MAX`` 字符；不得含控制字符 / 换行；不得等于该身份的 uid。
+    """
+    if not isinstance(value, str):
+        raise IdentityStoreError("nickname 必须是字符串")
+    text = value.strip()
+    if len(text) > NICKNAME_MAX:
+        raise IdentityStoreError(f"nickname 过长（>{NICKNAME_MAX} 字符）")
+    if any(ch in "\r\n" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise IdentityStoreError("nickname 不得含控制字符或换行")
+    if uid and text.casefold() == uid.casefold():
+        raise IdentityStoreError("nickname 不得等于 uid")
+    return text
+
+
+def _row_value(row: sqlite3.Row, key: str) -> Any:
+    """老库可能没有新列：缺列按空串处理（只读路径不 ALTER）。
+
+    ``sqlite3.Row`` 的 ``in`` 判的是**值**不是列名，必须查 ``keys()``。
+    """
+    if key in row.keys():  # noqa: SIM118
+        return row[key]
+    return ""
+
+
 # ── 行对象 · Row objects ──────────────────────────────────────────────
 
 
@@ -162,6 +192,9 @@ class Identity:
     framework: str
     created_at: str
     updated_at: str
+    #: 用户自选展示名（#386）：与 ``display_name`` 分开 —— 后者仍是 IdP / enrollment
+    #: 真源，本列只由用户 / owner 通过 ``set_nickname`` 改写。空串 = 未设置。
+    nickname: str = ""
 
 
 @dataclass(frozen=True)
@@ -202,6 +235,7 @@ def _identity_from_row(row: sqlite3.Row) -> Identity:
         framework=row["framework"] or "",
         created_at=row["created_at"] or "",
         updated_at=row["updated_at"] or "",
+        nickname=str(_row_value(row, "nickname") or ""),
     )
 
 
@@ -325,7 +359,8 @@ _SCHEMA = (
         status       TEXT NOT NULL DEFAULT 'active',
         framework    TEXT NOT NULL DEFAULT '',
         created_at   TEXT NOT NULL,
-        updated_at   TEXT NOT NULL
+        updated_at   TEXT NOT NULL,
+        nickname     TEXT NOT NULL DEFAULT ''
     )
     """,
     # handle 唯一 —— 但「没有 handle」是合法状态（人类可能只有 uid）。
@@ -631,6 +666,22 @@ class IdentityStore:
     def _ensure_schema(conn: sqlite3.Connection) -> None:
         for statement in _SCHEMA:
             conn.execute(statement)
+        # 老库自愈（#386）：身份账本没有 flow 迁移号 —— 新列只能在这里按列存在性
+        # 幂等补。只读路径（``open_ledger_readonly`` / ``read_identities``）不经过
+        # 本函数，因此永远不会建库 / 建表 / ALTER。
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(identities)")}
+        if "nickname" not in columns:
+            try:
+                conn.execute(
+                    "ALTER TABLE identities ADD COLUMN nickname TEXT NOT NULL DEFAULT ''"
+                )
+            except sqlite3.OperationalError as exc:
+                # 并发自愈（#386）：「查列 → 加列」不在同一把写锁里，两个写连接同时
+                # 首次打开老库时，后到者会撞 ``duplicate column name: nickname``
+                # —— 列已被对方加好，等价成功。
+                # 其他 DB 错误（锁超时 / 磁盘满 / 只读库）照旧抛出，不吞。
+                if "duplicate column name" not in str(exc).lower():
+                    raise
 
     def close(self) -> None:
         """关闭连接（数据已落盘，重开仍在）· Close & flush."""
@@ -700,6 +751,7 @@ class IdentityStore:
         display_name: str = "",
         framework: str = "",
         status: str = "active",
+        nickname: str = "",
     ) -> Identity:
         """新建一条身份（uid 缺省由内核铸造）· Insert a new identity.
 
@@ -714,13 +766,15 @@ class IdentityStore:
         handle_value = _clean(handle, field="handle", required=False) or None
         display_value = _clean(display_name, field="display_name", required=False)
         framework_value = _clean(framework, field="framework", required=False)
+        nickname_value = normalize_nickname(nickname, uid=resolved_uid)
         now = _now()
         with self.transaction() as conn:
             try:
                 conn.execute(
                     "INSERT INTO identities"
-                    " (uid, kind, handle, display_name, status, framework, created_at, updated_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    " (uid, kind, handle, display_name, status, framework, created_at,"
+                    "  updated_at, nickname)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         resolved_uid,
                         kind_value,
@@ -730,6 +784,7 @@ class IdentityStore:
                         framework_value,
                         now,
                         now,
+                        nickname_value,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -822,17 +877,21 @@ class IdentityStore:
         handle: str | None = None,
         display_name: str = "",
         framework: str = "",
+        nickname: str = "",
     ) -> Identity:
         """幂等导入一条存量身份 · Idempotent import of an existing identity.
 
         - uid 不存在 ⇒ 新建
         - uid 已存在 ⇒ **只补空字段**（不改 uid、不抢别人占用的 handle）
         - 重复执行不新增行（:func:`import_agent_profiles` 的幂等基准）
+        - ``nickname`` **绝不覆盖回空**（#386）：用户自选展示名属于用户，重复导入 /
+          enrollment 不得把它清掉；非空新值才写。
 
         Raises:
             IdentityStoreError: uid 形状不合格。
         """
         resolved_uid = identity.normalize_uid(uid)
+        nickname_value = normalize_nickname(nickname, uid=resolved_uid)
         existing = self.get_identity(resolved_uid)
         if existing is None:
             try:
@@ -842,6 +901,7 @@ class IdentityStore:
                     handle=handle,
                     display_name=display_name,
                     framework=framework,
+                    nickname=nickname_value,
                 )
             except IdentityStoreError as exc:
                 # handle 被别人占用：身份本身仍要落账（handle 不是真源），
@@ -854,7 +914,11 @@ class IdentityStore:
                     handle,
                 )
                 return self.create_identity(
-                    kind, uid=resolved_uid, display_name=display_name, framework=framework
+                    kind,
+                    uid=resolved_uid,
+                    display_name=display_name,
+                    framework=framework,
+                    nickname=nickname_value,
                 )
         handle_value = (handle or "").strip().lower()
         if handle_value and not existing.handle:
@@ -876,7 +940,29 @@ class IdentityStore:
                 "UPDATE identities SET framework = ?, updated_at = ? WHERE uid = ?",
                 (framework_value, _now(), resolved_uid),
             )
+        # #386：nickname 只增不空 —— 非空新值才写，空值永远不覆盖用户已选的名字。
+        if nickname_value and nickname_value != existing.nickname:
+            self.connection.execute(
+                "UPDATE identities SET nickname = ?, updated_at = ? WHERE uid = ?",
+                (nickname_value, _now(), resolved_uid),
+            )
         return self.get_identity(resolved_uid)  # type: ignore[return-value]
+
+    def set_nickname(self, uid: str, nickname: str) -> bool:
+        """改用户自选展示名（只碰 ``nickname`` + ``updated_at``）· Set nickname only.
+
+        ``display_name`` / ``handle`` / ``kind`` / ``status`` 一律不动 ——
+        ``display_name`` 仍是 IdP / enrollment 真源。``""`` 表示清除 nickname
+        （展示侧回落 ``display_name``）。
+        """
+        normalized = identity.normalize_uid(uid)
+        value = normalize_nickname(nickname, uid=normalized)
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE identities SET nickname = ?, updated_at = ? WHERE uid = ?",
+                (value, _now(), normalized),
+            )
+        return cur.rowcount > 0
 
     def set_status(self, uid: str, status: str) -> bool:
         """改状态（停用不回收，uid 永不复用）· Update status."""
@@ -1371,6 +1457,7 @@ def split_claims(claims: Sequence[Any]) -> list[tuple[str, str]]:
 __all__ = [
     "CLAIM_SCOPES",
     "IDENTITY_DB_ENV",
+    "NICKNAME_MAX",
     "SCOPE_BY_CLAIM",
     "Binding",
     "BindingConflict",
@@ -1382,5 +1469,6 @@ __all__ = [
     "claim_scope",
     "get_identity_db_path",
     "import_agent_profiles",
+    "normalize_nickname",
     "split_claims",
 ]

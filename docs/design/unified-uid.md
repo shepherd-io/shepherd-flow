@@ -64,11 +64,21 @@ uid           TEXT PRIMARY KEY   -- 16 位 Crockford Base32，不可变、不复
 kind          TEXT               -- human | agent
 handle        TEXT               -- 人类可读地址；**空是合法状态**（部分唯一索引：
                                  -- 只对非空 handle 生效，第二个无 handle 的身份不会撞唯一）
-display_name  TEXT               -- 允许重名，不参与寻址
+display_name  TEXT               -- 允许重名，不参与寻址；IdP / enrollment 真源
+nickname      TEXT NOT NULL DEFAULT '' -- 用户自选展示名（#386）：独立可变列，允许重名、
+                                 -- 不参与寻址；空串 = 未设置 / 已清除
 status        TEXT               -- active | disabled
 framework     TEXT               -- 该智能体运行的框架（人类为空）
 created_at / updated_at
 ```
+
+**`display_name` 与 `nickname` 的分工（#386）**：`display_name` 仍是 IdP / enrollment 的
+真源，**不被用户改名改写**；`nickname` 是用户自选的可变展示名，由本人或 active owner
+经 `PATCH /v1/identities/{uid}` 写入（只改这一列 + `updated_at`）。消费语义是
+**展示优先 `nickname`，为空回落 `display_name`**；不要把 `display_name` 的来源删掉。
+读面（`GET /v1/identities/{uid}` / `POST /v1/identities/resolve`）每项恒带 `nickname`
+（`exists:false` 最小投影也给空串）。身份账本没有迁移号：旧库在写侧 `_ensure_schema`
+幂等 `ALTER TABLE` 补列，**只读路由不得建库 / 建表 / ALTER**（缺列按空串读）。
 
 ### 4.2 绑定表 `account_bindings`
 

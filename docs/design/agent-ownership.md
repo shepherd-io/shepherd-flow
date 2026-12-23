@@ -206,6 +206,7 @@ P2a 落前五条（申请 / 查询绑定 / 查询请求 / 确认 / 拒绝），P
 | `GET /v1/owners/{ownerUid}/agents?include_revoked=` | human | **只有** `ownerUid` 本人（路径 uid = 凭据 uid） | `200 {owner_uid, agents: [OwnershipBinding]}`（空名册是 `200 + []`） | `owner_uid_mismatch`（403）、`kind_not_human`（403）、`invalid_include_revoked`（400） |
 | `GET /v1/owners/{ownerUid}/ownership-requests?status=` | human | **只有** `ownerUid` 本人（路径 uid = 凭据 uid） | `200 {owner_uid, requests: [OwnershipRequest]}`（空列表是 `200 + []`） | `owner_uid_mismatch`（403）、`kind_not_human`（403）、`invalid_status`（400） |
 | `PUT /v1/agents/{agentUid}/ownership/grants` | human | **当前 owner 本人** | `200` 绑定 + 新授权集合（`revision` +1；同一集合 ⇒ 幂等不抬） | `not_owner`（403）、`kind_not_human`（403）、`agent_not_bound`（**404**）、`expected_revision_required`（400）、`revision_conflict`（409）、`grant_exceeds_owner`（403） |
+| `PATCH /v1/identities/{uid}` | 任何已登录 | 本人（`uid == subject.uid`）或 active agent 的人工 owner（#386） | `200` 与 `GET /v1/identities/{uid}` 同形状的最新身份投影（含 `nickname` / `display_name`） | `identity_not_found`（404）、`forbidden`（403，`details.reason=identity_nickname_forbidden`）、`invalid_argument`（400） |
 
 P2b 两条的可见性与语义：
 
@@ -225,6 +226,25 @@ P2b 两条的可见性与语义：
   - 边界：本决定只打开 **owner 归属读面**。归属申请明细、`grants`、撤销 / 授权管理的
     既有 owner-only 权限不变（见上表 `GET /v1/agents/{agentUid}/ownership`、
     `GET /v1/owners/{ownerUid}/agents`）。
+- **身份昵称（#386 · `PATCH /v1/identities/{uid}`）**：用户自选展示名写路径，写身份
+  账本 `identities.nickname`（不经过 `flow/commands.py`，在 `_OWNERSHIP_WRITE_HANDLERS`
+  登记表里，按归属类写操作既有规范）。`display_name` 仍是 IdP / enrollment 真源，
+  **本接口不改写它**，也不碰 `handle` / `kind` / `status` / 归属关系。判据：
+  - 鉴权：已登录主体 `uid == {uid}`（本人）**或** 目标是 agent 且主体是 `human` 且
+    `agent_ownership` 为 active 且 `owner_uid == subject.uid`；其余 403 `forbidden`
+    （`details.reason=identity_nickname_forbidden`）。
+  - 校验：请求体只认 `{"nickname": "<str>"}`（未知字段 400 `unknown_body_field`）；
+    trim；≤80 字符；不得含控制字符 / 换行；不得等于 uid；`""` 表示清除。失败一律
+    400 `invalid_argument`（`details.reason` 固定：`nickname_required` /
+    `nickname_not_string` / `nickname_too_long` / `nickname_control_char` /
+    `nickname_equals_uid`）。
+  - 目标不在账本里（含 uid 形状不合格 / 账本缺失）⇒ 404 `identity_not_found`，
+    **不创建身份、不建库、不建表**。
+  - 读面（`GET` / `resolve`）每项恒带 `nickname`（`exists:false` 最小投影给空串）；
+    展示优先 `nickname`，为空回落 `display_name`。老库缺列时只读路由不 ALTER，按空串
+    兜底；写路由经 `IdentityStore._ensure_schema` 幂等补列后写入。
+  - 审计边界：身份账本没有通用事件表，本轮不新增、不伪造审计记录；拒绝仍走既有
+    API 侧鉴权 / 错误信封。
 - **撤销**：`status` 置 `revoked` 且 `revision += 1`，撤销前的旧凭据在下一次业务请求
   即被 `binding_revoked` 拦住（不需要逐一吊销 key）；重新启用走完整的
   `request` → `confirm`（换绑重置授权集合）。请求体**可选**，只认 `reason`

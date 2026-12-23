@@ -84,8 +84,8 @@ curl -X POST http://127.0.0.1:8767/v1/auth/exchange \
 
 ```bash
 curl http://127.0.0.1:8767/v1/identities/<uid> -H "Authorization: Bearer ***"
-# 已开通 → {exists:true, kind, status, handle, display_name, owner_uid, owner_display_name, bindings:[...]}
-# 从未开通 → {exists:false, status:"never_provisioned", owner_uid:"", owner_display_name:""}
+# 已开通 → {exists:true, kind, status, handle, display_name, nickname, owner_uid, owner_display_name, bindings:[...]}
+# 从未开通 → {exists:false, status:"never_provisioned", owner_uid:"", owner_display_name:"", nickname:""}
 ```
 
 **纯读**：不创建身份、绑定、凭据或会话（账本缺失 / 无表按 `exists:false` 处理，
@@ -97,6 +97,15 @@ curl http://127.0.0.1:8767/v1/identities/<uid> -H "Authorization: Bearer ***"
 revoked / unbound / 人类 / app / 不存在 ⇒ 两个字段都是空串，且响应形状始终带这两个字段。
 数据源是 active `agent_ownership`，不回退到 legacy `agent_keys.owner_uid` 自述。
 归属申请明细与 `grants` 仍是 owner-only（见 [agent-ownership](agent-ownership.md) §六.1）。
+
+**展示名 `nickname`（#386）**：`GET /v1/identities/{uid}` 与批量解析每项恒带
+`nickname`（`exists:false` 最小投影也给空串）。消费语义：**展示优先 `nickname`，为空
+回落 `display_name`**；`display_name` 仍是 IdP / enrollment 真源，不要删除它的来源。
+写入只走 `PATCH /v1/identities/{uid}`（`{"nickname": "<str>"}`；本人或 active agent 的
+人工 owner；`""` 清除；trim / ≤80 字符 / 禁控制字符与换行 / 不得等于 uid；未知 404
+`identity_not_found`；非 owner 403 `forbidden` `details.reason=identity_nickname_forbidden`；
+请求体 / 昵称校验失败 400 `invalid_argument`）。详见
+[agent-ownership](agent-ownership.md) §六.1 与 [unified-uid](unified-uid.md) §4.1。
 
 **批量解析（POST /v1/identities/resolve）**：请求体 `{"uids": [...]}`（非空数组、
 最多 200 项、每项非空字符串；非法输入 400）；重复 uid 去重并保留首次出现顺序；
