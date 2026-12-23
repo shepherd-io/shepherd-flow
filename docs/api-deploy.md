@@ -476,6 +476,36 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.14 升级到 0.5.0
+
+0.5.0 是 0.4.5 之上的功能版本：长任务执行读面与 Run 终态结果字段（#314 / #315）、项目事件流读面与内核事件订阅（#317 4A / 4B）、通知桥消费显式订阅（#317 4C）、宿主侧 wake 消费者（#317 4D）、`model.fallback` 模型链（#80）、验收完成提示（#310）。**有 schema 增量**：flow.db 新增迁移 **058**（`runs` 终态字段）与 **059**（`event_subscriptions` 表 + 两个索引），latest 从 **057** 变为 **059**；runtime.db 无新迁移（latest 仍是 **035**），升级支持基线仍是 **043**（0.2.0）。不新增依赖或环境变量；新增 4 个 `deployment.wake_subscriptions.*` 配置键，`model.fallback` 从保留改为已消费。完整说明见 [releases/v0.5.0.md](releases/v0.5.0.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.4.5 = 057，0.5.0 = 059。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径。可在只读副本上用 `scripts/flow-db-migration-rehearsal.py` 演练。
+3. **跑 flow 迁移（写侧）。** 058 给 `runs` 加三列（`outcome` / `result_summary` / `error_code`），059 建 `event_subscriptions` 表与索引；两者都是加列 / 加表 / 加索引，可重放、幂等：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   057 → 059 在同一命令里补齐；runtime.db **不用**跑（0.5.0 没有 runtime 迁移）。生产 `flow.db` 不跑 `MigrationRunner` 时，写侧进程启动的 `ensure_schema()` 会按同一份 DDL 自愈（058 三列在 `CREATE TABLE runs` 表尾与 `_RUNTIME_COLUMN_DDL` 双写，059 表与索引 `IF NOT EXISTS`，**改一处要改两处**）。升级窗口与真实 tag 复验见 [migration-baseline.md](design/migration-baseline.md)。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.5.0`。网关重启后，宿主侧 wake 消费者线程随进程起（见下条）。
+5. **新增配置（都有默认值，升级不用改 `config.yaml`）：**
+   - `deployment.wake_subscriptions.enabled`（缺省 `true`）、`poll_interval`（缺省 30s）、`cooldown`（缺省 60s）、`max_batch`（缺省 20）—— 控制网关内 wake 订阅轮询线程；与 `deployment.knock.enabled` 无关。宿主 uid 解析不出来时**不启动**该线程并打印告警（fail closed）；要关掉线程设 `enabled: false`。
+   - `model.fallback`（缺省 `[]`）—— 同 provider / endpoint / api_key 下的候选模型 id 列表；主模型可重试错误耗尽 `model.max_retries` 后按声明顺序各尝试一次，确定性 4xx 与请求校验错误直接失败不 fallback，显式 `model=` 调用不走 fallback。规则见 [llm-upstream-retry.md §四](design/llm-upstream-retry.md)。
+6. **新读面与新写入（升级前知会）：**
+   - `GET /v1/tasks/{taskId}/execution`（只读执行视图）与 `GET /v1/issues/{id}` 里每个 Task 的 `execution` 摘要（`claim` / `current_run` / `attempt_count` / `last_failure`）；权限与 Issue 读一致，只读不写表、不发事件。
+   - `POST /v1/runs/{runId}/stop-confirm` 请求体新增可选 `outcome`（`unknown` / `succeeded` / `failed` / `cancelled`）/ `summary`（≤2000 字符）/ `error_code`（≤64 字符）；`fence` 仍是唯一必填字段，旧客户端 `{"fence": n}` 照旧可用；`result_summary` 不进事件 payload。
+   - `GET /v1/projects/{projectId}/events`（跨 Issue 事件流，`after` / `next_after` 游标 + 可选 `types` glob 过滤）与 8 条 `/v1/projects/{projectId}/subscriptions` 路由（创建 / 列表 / 详情 / 更新 / 暂停 / 恢复 / 重置游标 / 删除）；写操作需 `Idempotency-Key`，`mode` / `subscriber_uid` 创建后不可变。
+7. **通知行为变化（按项目）：** 项目在 `event_subscriptions` 有任意订阅行（含 `paused` 与 `wake`）即进入显式订阅模式，通知桥**不再**跑内置收件人规则，只给该项目 `mode=notify AND state=active` 的订阅投递（`mode=wake` 由宿主侧消费者负责，桥一律忽略）。没有订阅行的项目行为与 0.4.5 一致；要回到内置规则就删掉该项目的订阅行。
+8. **权限 / 安全边界：** `mode=wake` 只允许智能体 / 应用订户（人类订户 400 `wake_requires_agent`），且只能由订户的 active human owner 创建 / 管理（403 `wake_owner_required`），不降级为 notify；wake 落点是订户本体宿主队列（合成人类通道入站，id-only 载荷，不走分身、不走 Flute），宿主自有 `wake.db` 与 `flow.db` 同目录，不写 `flow.db` / `notify.db`；宿主忙时游标不动、积压合并为一次唤醒，每个订阅独立冷却与重试。
+9. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.5.0；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
