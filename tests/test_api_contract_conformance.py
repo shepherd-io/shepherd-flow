@@ -162,6 +162,13 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         # 0.3.0 · S2f · Story 解绑 / 归档切换守卫
         "POST /v1/stories/{storyId}/switch-request",
         "POST /v1/stories/{storyId}/switch-decision",
+        # 0.5.0 · #317 4B · 内核事件订阅定义（创建 / 更新 / 暂停 / 恢复 / 重置游标 / 删除）
+        "POST /v1/projects/{projectId}/subscriptions",
+        "PATCH /v1/projects/{projectId}/subscriptions/{subscriptionId}",
+        "POST /v1/projects/{projectId}/subscriptions/{subscriptionId}/pause",
+        "POST /v1/projects/{projectId}/subscriptions/{subscriptionId}/resume",
+        "POST /v1/projects/{projectId}/subscriptions/{subscriptionId}/reset-cursor",
+        "DELETE /v1/projects/{projectId}/subscriptions/{subscriptionId}",
     }
 )
 
@@ -672,6 +679,39 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/stories/story-missing/switch-decision",
         {"session_id": "sess-1", "choice": "unbind_only"},
+    ),
+    # 0.5.0 · #317 4B · 内核事件订阅：样例打在不存在的项目上 ⇒ 404（不是 501）；
+    # 正面语义（权限矩阵 / 校验 / epoch / after_event_id）由
+    # tests/test_api_project_subscriptions.py 覆盖
+    "POST /v1/projects/{projectId}/subscriptions": (
+        "POST",
+        "/v1/projects/prj-missing/subscriptions",
+        {"subscriber_uid": "uid-worker", "event_types": ["issue.*"]},
+    ),
+    "PATCH /v1/projects/{projectId}/subscriptions/{subscriptionId}": (
+        "PATCH",
+        "/v1/projects/prj-missing/subscriptions/sub-1",
+        {"event_types": ["task.claimed"]},
+    ),
+    "POST /v1/projects/{projectId}/subscriptions/{subscriptionId}/pause": (
+        "POST",
+        "/v1/projects/prj-missing/subscriptions/sub-1/pause",
+        None,
+    ),
+    "POST /v1/projects/{projectId}/subscriptions/{subscriptionId}/resume": (
+        "POST",
+        "/v1/projects/prj-missing/subscriptions/sub-1/resume",
+        None,
+    ),
+    "POST /v1/projects/{projectId}/subscriptions/{subscriptionId}/reset-cursor": (
+        "POST",
+        "/v1/projects/prj-missing/subscriptions/sub-1/reset-cursor",
+        None,
+    ),
+    "DELETE /v1/projects/{projectId}/subscriptions/{subscriptionId}": (
+        "DELETE",
+        "/v1/projects/prj-missing/subscriptions/sub-1",
+        None,
     ),
 }
 

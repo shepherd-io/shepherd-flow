@@ -416,6 +416,8 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "project_task_seq",
     # 054 · Issue 级门禁结论（0.4.0 · Review / QA；只追加，快照变化让旧结论失效）
     "issue_gate_results",
+    # 059 · 内核事件订阅定义（0.5.0 · #317 4B；只存策略，不存投递游标 / 通道目标）
+    "event_subscriptions",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -3074,6 +3076,31 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         BEGIN
           SELECT RAISE(ABORT, 'issue_gate_results is append-only');
         END;
+        -- ═════ 059 · 0.5.0 · 内核事件订阅定义（#317 4B）═════════════════
+        -- 依据：docs/design/api-and-state-integrity.md §10.2
+        --       migrations/059_event_subscriptions.sql（可审阅契约，**改一处要改两处**）
+        --
+        -- 只存策略：谁订阅 / 订阅什么 / 过滤 / mode / state / epoch。投递游标、
+        -- 已发记录、通道目标都在 notify 桥（notify.db），内核一行都不存。
+        CREATE TABLE IF NOT EXISTS event_subscriptions (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          subscriber_uid TEXT NOT NULL,
+          event_types TEXT NOT NULL,
+          filters_json TEXT NOT NULL DEFAULT '{}',
+          mode TEXT NOT NULL DEFAULT 'notify'
+               CHECK (mode IN ('notify','wake')),
+          state TEXT NOT NULL DEFAULT 'active'
+               CHECK (state IN ('active','paused')),
+          epoch INTEGER NOT NULL DEFAULT 1,
+          created_by TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_sub_project
+          ON event_subscriptions(project_id, state, mode);
+        CREATE INDEX IF NOT EXISTS idx_event_sub_subscriber
+          ON event_subscriptions(project_id, subscriber_uid);
         """
     )
     # jscpd:ignore-end

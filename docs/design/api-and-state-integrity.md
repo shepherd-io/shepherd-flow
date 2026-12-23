@@ -444,8 +444,8 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 - `GET /v1/issues/{issueId}/events`：Issue 自身 + 名下 Task；
 - `GET /v1/projects/{projectId}/members/events`：项目成员变更（`member.*`）；
 - `GET /v1/projects/{projectId}/events`：**项目级、跨 Issue** 的全部 `project_id` 事件
-  （project / member / issue / task / claim / run 等）。本版只做读面 —— 订阅、桥消费与
-  wake 不在本版（另见后续设计）。
+  （project / member / issue / task / claim / run 等）。本批（4A）只做读面；
+  订阅定义在 4B（见 §10.2），桥消费 / 通知在 4C，wake 投递在 4D。
 
 口径：
 
@@ -462,6 +462,96 @@ Python 函数拦不住未来新写的路径。`BEFORE UPDATE` 触发器检查 `g
 - **降级**：缺 `domain_events` 表（旧库）⇒ 200 + 空 items、`next_after = after`，不 500。
 
 验证：`tests/test_api_project_events.py`。
+
+### 10.2 事件订阅定义（0.5.0 · #317 4B）
+
+内核**只存订阅策略** —— 谁订阅、订阅哪些事件、怎么过滤、投递形态（`mode`）、状态
+（`state`）、世代（`epoch`）。**不存**投递游标、已发记录、通道目标、失败计数：那些在通知桥
+（4C 的 `notify.db`）自己的库里，两边真源不混（桥消费是 4C，wake 投递是 4D）。
+表 `event_subscriptions`（迁移 `059_event_subscriptions.sql`；`flow/db.py::ensure_schema()`
+逐列同构自愈，改一处要改两处）：
+
+- 列：`id`（`sub_` + 16 位十六进制，内核生成、不接受外部指定）/ `project_id` /
+  `subscriber_uid` / `event_types`（JSON 数组）/ `filters_json`（JSON 对象，`{}` = 不过滤）/
+  `mode`（`notify` | `wake`，创建后不可变）/ `state`（`active` | `paused`）/
+  `epoch`（初始 1，只有 reset-cursor 才 +1）/ `created_by` / `created_at_ms` / `updated_at_ms`。
+- 索引：`idx_event_sub_project(project_id, state, mode)`（桥按项目取 active 订阅）、
+  `idx_event_sub_subscriber(project_id, subscriber_uid)`（按项目 + 订户查）。
+- 旧库缺表 ⇒ 读面降级 200 + 空 `items`，不 500；删除项目时清理该项目的订阅行
+  （审计事件不删）。
+
+8 条 HTTP 路由（契约见 [api-v1.yaml](../contracts/api-v1.yaml) 的 `Subscription` /
+`SubscriptionPage` / `SubscriptionCreateInput` / `SubscriptionUpdateInput` /
+`SubscriptionDeleteResult`）：
+
+- `POST /v1/projects/{projectId}/subscriptions` — 201 + `Subscription`。请求体：
+  `subscriber_uid`（必填）、`event_types`（必填）、`filters`（可选，缺省 `{}`）、
+  `mode`（可选，缺省 `notify`）；未知字段 ⇒ 400。新建行 `state=active`、`epoch=1`、
+  `created_by`=操作者 uid；`mode` / `subscriber_uid` / `project_id` 创建后不可变
+  （要改就删了重建）。
+- `PATCH /v1/projects/{projectId}/subscriptions/{subscriptionId}` — 200 + `Subscription`。
+  只允许改 `event_types` / `filters` 且至少给一项（否则 400 `invalid_argument`，
+  `details.reason=no_update_fields`）；不可变字段（`mode` / `subscriber_uid` /
+  `project_id`）在请求体里显式出现（含显式 `null`）⇒ 400 `subscription_mode_immutable`。
+- `GET /v1/projects/{projectId}/subscriptions` — 200 + `{"items": [Subscription...]}`
+  （按 `created_at_ms, id` 升序；低基数策略对象一页给全，不做游标分页）。
+- `GET /v1/projects/{projectId}/subscriptions/{subscriptionId}` — 200 + `Subscription`；
+  不存在 / 不属于该项目 ⇒ 404 `subscription_not_found`。
+- `POST .../subscriptions/{subscriptionId}/pause` — 200 + `Subscription`：`active → paused`；
+  已 `paused` ⇒ 幂等 200（不重复写事件、不动 `updated_at_ms`）。
+- `POST .../subscriptions/{subscriptionId}/resume` — 200 + `Subscription`：`paused → active`；
+  **不**动 `epoch` / 游标（重置是独立的 reset-cursor）；已 `active` ⇒ 幂等 200。
+- `POST .../subscriptions/{subscriptionId}/reset-cursor` — 200 + `Subscription`：
+  `epoch += 1`，状态不变。
+- `DELETE .../subscriptions/{subscriptionId}` — 200 + `{"id", "project_id", "deleted": true}`：
+  物理删订阅行（`domain_events` 账本不删），删后同 id 再读 / 再操作 ⇒ 404
+  `subscription_not_found`。
+
+响应**只有策略字段**（11 个键）：`id` / `project_id` / `subscriber_uid` / `event_types` /
+`filters` / `mode` / `state` / `epoch` / `created_by` / `created_at_ms` / `updated_at_ms`。
+写操作必须带 `Idempotency-Key`（缺失 ⇒ 400 `invalid_argument`，
+`details.reason=idempotency_key_required`）；pause / resume / reset-cursor / delete 的
+请求体**必须**为空对象或缺省（给了字段 ⇒ 400 `unknown_body_field`）。错误统一信封
+（400 / 403 / 404）。
+
+权限（fail closed；写操作共用同一判定）：
+
+- **读**：项目成员读（与项目读同口径）；非成员 / 项目不存在 ⇒ 404。
+- **写**：操作者须是项目有效成员（至少 `reporter`）；非成员 / 项目不存在 ⇒ 404。
+  订户本身也必须是项目有效成员，否则 403 `subscription_access_denied`。
+- `mode=notify`：操作者 == 订户可自建 / 自管；否则需 `maintainer` 或 `owner` 代建
+  （复用 `project:update` 的既有判定，不新增角色档）。
+- `mode=wake`：只允许智能体 / 应用（agent / app）订户；**人类订户直接 400
+  `wake_requires_agent`**（不降级 notify）——人类没有 host。且只能由订户的
+  **active human owner** 创建 / 管理：取不到 owner、owner 非 active human、操作者不是该
+  owner ⇒ 403 `wake_owner_required`（`maintainer` 也不能代管，同样不降级 notify）。
+
+审计事件（写 `domain_events`，`resource_type='subscription'`、`resource_id=<sub id>`；
+payload 恒带 `subscriber_uid / mode / state / epoch`）：
+`subscription.created`、`subscription.updated`（额外带 `event_types` / `filters`）、
+`subscription.paused`、`subscription.resumed`、`subscription.cursor_reset`、
+`subscription.deleted`（payload 是删除前的状态）。
+
+- **reset-cursor 的两个事实**：`epoch += 1`；事件的 `after_event_id` = **写本事件之前**该项目
+  `domain_events` 的最大 id（无表 / 无行 ⇒ 0）。桥看到新 epoch 即视旧游标失效、从该水位之后
+  开始 —— 不重放全部历史（避免唤醒风暴）。
+
+校验（任何不合规 ⇒ 400，**不**静默丢项 / 丢键）：
+
+- `event_types`：非空字符串数组，元素是 `domain_events.action` 的 **glob** 模式
+  （`*` 任意串 / `?` 单字符 / 精确值；匹配语义与 §10.1 的 `types` 同源）；每项 ≤128 字符、
+  最多 50 项、去重保序。非法 ⇒ 400 `invalid_event_types`。
+- `filters`（初版只有两个顶层键，同现取 AND）：`resource_types`（字符串数组，≤20 项，每项
+  ≤256 字符；`story` / `issue` 视为同一族）与顶层 `payload` 的**标量精确匹配**
+  （键 ≤64 字符、≤20 键；值只接受字符串 ≤256 字符 / 数字 / 布尔，`null`、数组、嵌套对象
+  一律拒；缺失该键即不匹配）。未知键 / 超限 / 类型错 ⇒ 400 `invalid_filters`；
+  `{}` = 不过滤。
+
+**D6（wake 的落点）**：`mode=wake` 的落点是**订户本体（host）**，不是新造一个分身；
+4D 的投递必须走**本体宿主队列**（订户自己的 host 队列），不能在桥侧另起实例。
+人类订户**没有 host** ⇒ 人类订户的 `mode=wake` 一律 400 `wake_requires_agent`。
+
+验证：`tests/test_api_project_subscriptions.py`、`tests/test_api_contract_conformance.py`。
 
 ---
 

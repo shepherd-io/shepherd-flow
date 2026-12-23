@@ -297,6 +297,14 @@ CODE_GRANT_TO_SUB_AGENT = "grant_to_sub_agent"
 CODE_PENDING_HUMAN_APPROVAL = "pending_human_approval"
 #: #354 · 项目角色天花板：agent 的请求角色高于其人类 owner 在本项目的角色 ⇒ 403
 CODE_ROLE_EXCEEDS_OWNER = "role_exceeds_owner"
+# 0.5.0 · #317 4B · 内核事件订阅（字面量与 ``flow/subscriptions.py`` 逐字一致）
+CODE_SUBSCRIPTION_NOT_FOUND = "subscription_not_found"
+CODE_SUBSCRIPTION_MODE_IMMUTABLE = "subscription_mode_immutable"
+CODE_SUBSCRIPTION_ACCESS_DENIED = "subscription_access_denied"
+CODE_WAKE_OWNER_REQUIRED = "wake_owner_required"
+CODE_WAKE_REQUIRES_AGENT = "wake_requires_agent"
+CODE_INVALID_EVENT_TYPES = "invalid_event_types"
+CODE_INVALID_FILTERS = "invalid_filters"
 # #149 · 项目成员写路径的身份标识解析拒绝码（真源 ``flow/subjects``，400 一档）。
 # 解析不了就是解析不了 —— 不伪装成 member_not_found（那是「查无此成员」的语义）。
 CODE_IDENTITY_UNKNOWN = "identity_unknown"
@@ -634,6 +642,14 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_GRANT_TO_SUB_AGENT,
         CODE_PENDING_HUMAN_APPROVAL,
         CODE_ROLE_EXCEEDS_OWNER,
+        # 0.5.0 · #317 4B · 内核事件订阅
+        CODE_SUBSCRIPTION_NOT_FOUND,
+        CODE_SUBSCRIPTION_MODE_IMMUTABLE,
+        CODE_SUBSCRIPTION_ACCESS_DENIED,
+        CODE_WAKE_OWNER_REQUIRED,
+        CODE_WAKE_REQUIRES_AGENT,
+        CODE_INVALID_EVENT_TYPES,
+        CODE_INVALID_FILTERS,
     }
 )
 
@@ -824,6 +840,14 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_ROLE_EXCEEDS_OWNER: (
         "the requested project role exceeds the agent owner's role in this project"
     ),
+    # 0.5.0 · #317 4B · 内核事件订阅
+    CODE_SUBSCRIPTION_NOT_FOUND: "event subscription not found",
+    CODE_SUBSCRIPTION_MODE_IMMUTABLE: "mode / subscriber_uid / project_id are immutable after creation",
+    CODE_SUBSCRIPTION_ACCESS_DENIED: "subscriber is not an active member of this project",
+    CODE_WAKE_OWNER_REQUIRED: "wake subscriptions may only be created or managed by the subscriber's human owner",
+    CODE_WAKE_REQUIRES_AGENT: "mode=wake requires an agent or app subscriber (humans have no host)",
+    CODE_INVALID_EVENT_TYPES: "event_types is malformed or out of range",
+    CODE_INVALID_FILTERS: "filters is malformed or out of range",
 }
 
 
