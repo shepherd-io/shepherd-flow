@@ -48,6 +48,7 @@ from shepherd.flow import pagination
 from shepherd.flow import grant_ceiling
 from shepherd.flow import gate_results as flow_gate_results
 from shepherd.flow import subjects as flow_subjects
+from shepherd.flow import subscriptions as flow_subscriptions
 
 SERVICE_NAME = "shepherd-api"
 SERVICE_VERSION = "0.4.5"
@@ -253,6 +254,15 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/tasks/{taskId}/execution", "task_execution"),
     # 0.5.0 · #317 4A · 项目级事件流（跨 Issue 的全部 project_id 事件；只读）
     RouteSpec("GET", "/v1/projects/{projectId}/events", "project_events"),
+    # 0.5.0 · #317 4B · 内核事件订阅定义读面（只投影策略字段；`subscription_not_found`）
+    RouteSpec(
+        "GET", "/v1/projects/{projectId}/subscriptions", "project_subscriptions"
+    ),
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/subscriptions/{subscriptionId}",
+        "project_subscription_detail",
+    ),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -594,6 +604,39 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "agent_branch_message_create",
         body_required=True,
     ),
+    # 0.5.0 · #317 4B · 内核事件订阅定义（只存策略；桥的游标 / 目标不进内核）
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/subscriptions",
+        "create_subscription",
+        body_required=True,
+    ),
+    RouteSpec(
+        "PATCH",
+        "/v1/projects/{projectId}/subscriptions/{subscriptionId}",
+        "update_subscription",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/subscriptions/{subscriptionId}/pause",
+        "pause_subscription",
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/subscriptions/{subscriptionId}/resume",
+        "resume_subscription",
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/subscriptions/{subscriptionId}/reset-cursor",
+        "reset_subscription_cursor",
+    ),
+    RouteSpec(
+        "DELETE",
+        "/v1/projects/{projectId}/subscriptions/{subscriptionId}",
+        "delete_subscription",
+    ),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -846,6 +889,23 @@ class ApiApp:
                 )
                 return self._project_events(
                     conn, query, project_id=params.get("projectId", "")
+                )
+            if spec.handler in ("project_subscriptions", "project_subscription_detail"):
+                # 权限为项目成员读（``project:read``）：非成员 / 项目不存在 ⇒ 404，
+                # 与既有项目读同口径（``_authenticate_project`` 落拒绝审计）。
+                self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_PROJECT_READ,
+                )
+                return self._project_subscriptions_route(
+                    conn,
+                    spec.handler,
+                    params,
+                    query,
                 )
             if spec.handler == "idempotency_result":
                 who = self._authenticate(conn, headers)
@@ -2779,6 +2839,34 @@ class ApiApp:
         )
         return _json(200, payload)
 
+    def _project_subscriptions_route(
+        self,
+        conn: sqlite3.Connection,
+        handler: str,
+        params: dict[str, str],
+        query: dict[str, list[str]],
+    ) -> Response:
+        """``GET /v1/projects/{projectId}/subscriptions`` 与详情（0.5.0 · #317 4B）。
+
+        权限在调用方按项目读（``project:read``）校验。只读：只投影策略字段
+        （``mode`` / ``state`` / ``epoch`` / ``event_types`` / ``filters``），
+        桥的游标与通道目标不在内核库里、也不会出现在响应里。
+        """
+        _reject_unknown(query, ())
+        project_id = params.get("projectId", "")
+        if handler == "project_subscriptions":
+            return _json(200, reads.list_subscriptions(conn, project_id))
+        subscription = reads.get_subscription(
+            conn, project_id, params.get("subscriptionId", "")
+        )
+        if subscription is None:
+            raise errors.ApiError(
+                code=errors.CODE_SUBSCRIPTION_NOT_FOUND,
+                http_status=404,
+                details={"reason": "subscription_not_found"},
+            )
+        return _json(200, subscription)
+
     def _issue_gate_decisions(
         self,
         conn: sqlite3.Connection,
@@ -4521,6 +4609,185 @@ class ApiApp:
         payload = {name: data[name] for name in _MEMBER_REVOKE_FIELDS if name in data}
         return _json(int(result.http_status or 200), payload)
 
+    # ── 0.5.0 · #317 4B · 内核事件订阅写操作（只存策略）──────────────────
+
+    def _create_subscription(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/projects/{projectId}/subscriptions``（201）。
+
+        body：``subscriber_uid``（必填）、``event_types``（必填数组）、``filters``
+        （可选对象）、``mode``（可选，缺省 ``notify``）。校验 / 权限 / 落库 / 事件全在
+        命令层（:func:`shepherd.flow.commands.create_subscription`）：形状与值 ⇒ 400
+        （``invalid_event_types`` / ``invalid_filters`` / ``invalid_argument``）；
+        订户不是项目成员 ⇒ 403 ``subscription_access_denied``；wake 的人类订户 ⇒ 400
+        ``wake_requires_agent``；wake 的非 owner 操作者 ⇒ 403 ``wake_owner_required``。
+        """
+        body = dict(request.body or {})
+        extra = sorted(
+            set(body) - {"subscriber_uid", "event_types", "filters", "mode"}
+        )
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        for name in ("subscriber_uid", "mode"):
+            if name in body and body[name] is None:
+                raise errors.invalid_argument("null_not_allowed", field=name)
+        if not request.idempotency_key:
+            raise errors.invalid_argument(
+                "idempotency_key_required", header="Idempotency-Key"
+            )
+        subscriber_uid = _require_text(body, "subscriber_uid")
+        optional: dict[str, Any] = {}
+        if "filters" in body:
+            optional["filters"] = body["filters"]
+        result = flow_commands.create_subscription(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            subscriber_uid=subscriber_uid,
+            event_types=body.get("event_types"),
+            mode=body.get("mode"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            **optional,
+        )
+        return self._command_result(
+            request, credential, result, flow_subscriptions.SUBSCRIPTION_FIELDS
+        )
+
+    def _update_subscription(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/projects/{projectId}/subscriptions/{subscriptionId}``（200）。
+
+        只允许改 ``event_types`` / ``filters``（至少一项）；``mode`` /
+        ``subscriber_uid`` / ``project_id`` 在本体里显式出现 ⇒ 400
+        ``subscription_mode_immutable``（要换就删了重建，避免未经 owner 重授权就
+        把一条 notify 改成 wake）。
+        """
+        body = dict(request.body or {})
+        immutable = [
+            name for name in ("mode", "subscriber_uid", "project_id") if name in body
+        ]
+        if immutable:
+            raise errors.ApiError(
+                code=errors.CODE_SUBSCRIPTION_MODE_IMMUTABLE,
+                http_status=400,
+                details={"reason": "immutable_field", "field": immutable[0]},
+            )
+        extra = sorted(set(body) - {"event_types", "filters"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        if not request.idempotency_key:
+            raise errors.invalid_argument(
+                "idempotency_key_required", header="Idempotency-Key"
+            )
+        optional: dict[str, Any] = {}
+        if "event_types" in body:
+            optional["event_types"] = body["event_types"]
+        if "filters" in body:
+            optional["filters"] = body["filters"]
+        result = flow_commands.update_subscription(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            subscription_id=request.path_params.get("subscriptionId", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            **optional,
+        )
+        return self._command_result(
+            request, credential, result, flow_subscriptions.SUBSCRIPTION_FIELDS
+        )
+
+    def _subscription_lifecycle(
+        self,
+        request: WriteRequest,
+        credential: flow_subjects.Credential,
+        command_name: str,
+    ) -> flow_commands.CommandResult:
+        """pause / resume / reset-cursor 三条无 body 的订阅动作的命令结果。
+
+        三者都不收请求体字段（空对象或缺省）。命令层判权限（含 wake 的 owner
+        判定）并写对应事件；``reset-cursor`` 由命令层做 ``epoch += 1`` 并带
+        ``after_event_id``。这里只做校验与命令调用，**不**翻译成响应 ——
+        记账点 ``_command_result`` 必须由各写 handler 自己走（见
+        ``test_every_registered_write_handler_goes_through_the_audited_path``）。
+        """
+        body = dict(request.body or {})
+        if body:
+            raise errors.invalid_argument("unknown_body_field", field=sorted(body)[0])
+        if not request.idempotency_key:
+            raise errors.invalid_argument(
+                "idempotency_key_required", header="Idempotency-Key"
+            )
+        command = getattr(flow_commands, command_name)
+        return command(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            subscription_id=request.path_params.get("subscriptionId", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+
+    def _pause_subscription(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        result = self._subscription_lifecycle(
+            request, credential, "pause_subscription"
+        )
+        return self._command_result(
+            request, credential, result, flow_subscriptions.SUBSCRIPTION_FIELDS
+        )
+
+    def _resume_subscription(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        result = self._subscription_lifecycle(
+            request, credential, "resume_subscription"
+        )
+        return self._command_result(
+            request, credential, result, flow_subscriptions.SUBSCRIPTION_FIELDS
+        )
+
+    def _reset_subscription_cursor(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        result = self._subscription_lifecycle(
+            request, credential, "reset_subscription_cursor"
+        )
+        return self._command_result(
+            request, credential, result, flow_subscriptions.SUBSCRIPTION_FIELDS
+        )
+
+    def _delete_subscription(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``DELETE /v1/projects/{projectId}/subscriptions/{subscriptionId}``。
+
+        物理删订阅行（事件账本保留）；回执只给 ``id`` / ``project_id`` /
+        ``deleted``。删后再读 / 再操作 ⇒ 404 ``subscription_not_found``。
+        """
+        body = dict(request.body or {})
+        if body:
+            raise errors.invalid_argument("unknown_body_field", field=sorted(body)[0])
+        if not request.idempotency_key:
+            raise errors.invalid_argument(
+                "idempotency_key_required", header="Idempotency-Key"
+            )
+        result = flow_commands.delete_subscription(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            subscription_id=request.path_params.get("subscriptionId", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(
+            request, credential, result, ("id", "project_id", "deleted")
+        )
+
     # ── 写操作（删除项目）──────────────────────────────────────────────
 
     def _delete_project(
@@ -6247,6 +6514,20 @@ _LIFECYCLE_CODES: frozenset[str] = frozenset(
         flow_lifecycle.CODE_SELF_QA,
     }
 )
+#: 0.5.0 · #317 4B · 内核事件订阅拒绝码（状态码取 ``commands._HTTP_STATUS``）：
+#: 404 不存在 / 400 校验与不可变 / 403 权限边界。
+_SUBSCRIPTION_CODES: frozenset[str] = frozenset(
+    {
+        flow_commands.CODE_SUBSCRIPTION_NOT_FOUND,
+        flow_commands.CODE_SUBSCRIPTION_MODE_IMMUTABLE,
+        flow_commands.CODE_SUBSCRIPTION_ACCESS_DENIED,
+        flow_commands.CODE_WAKE_OWNER_REQUIRED,
+        flow_commands.CODE_WAKE_REQUIRES_AGENT,
+        flow_commands.CODE_INVALID_EVENT_TYPES,
+        flow_commands.CODE_INVALID_FILTERS,
+    }
+)
+
 #: 0.3.0 · S1a · agent run 生命周期拒绝码（404 不存在/不可见；409 stale_attempt；
 #: 400 provider_unsupported）—— 状态码同样取 ``commands._HTTP_STATUS`` 的单表。
 _AGENT_RUN_CODES: frozenset[str] = frozenset(
@@ -6505,6 +6786,11 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(
             code=code, http_status=flow_commands.http_status_for(code), details=details
         )
+    if code in _SUBSCRIPTION_CODES:
+        # 0.5.0 · #317 4B：订阅码的状态档位取命令层单表（404 / 400 / 403）
+        return errors.ApiError(
+            code=code, http_status=flow_commands.http_status_for(code), details=details
+        )
     # 批次 D：交付 / 验收资源不存在（404 与「不支持这个动作」严格区分）
     if code == flow_commands.CODE_DELIVERY_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_DELIVERY_NOT_FOUND, http_status=404)
@@ -6546,6 +6832,7 @@ _WRITE_RESOURCE_PARAMS: tuple[tuple[str, str], ...] = (
     ("acceptanceId", "acceptance"),
     ("runId", "run"),
     ("claimId", "claim"),
+    ("subscriptionId", "subscription"),
     ("issueId", "issue"),
     ("storyId", "story"),
 )
@@ -6712,6 +6999,13 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "agent_branch_resume": ApiApp._agent_branch_resume,
     "agent_branch_cancel": ApiApp._agent_branch_cancel,
     "agent_branch_message_create": ApiApp._agent_branch_message_create,
+    # 0.5.0 · #317 4B · 内核事件订阅定义（创建 / 更新 / 暂停 / 恢复 / 重置游标 / 删除）
+    "create_subscription": ApiApp._create_subscription,
+    "update_subscription": ApiApp._update_subscription,
+    "pause_subscription": ApiApp._pause_subscription,
+    "resume_subscription": ApiApp._resume_subscription,
+    "reset_subscription_cursor": ApiApp._reset_subscription_cursor,
+    "delete_subscription": ApiApp._delete_subscription,
 }
 
 #: 归属类写操作的 handler 表（#28 P2a）。与 :data:`_WRITE_HANDLERS` 分开的**理由**：

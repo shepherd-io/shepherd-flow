@@ -1265,6 +1265,242 @@ paths:
         "400": {$ref: "#/components/responses/BadRequest"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /v1/projects/{projectId}/subscriptions:
+    get:
+      tags: [read]
+      summary: 项目事件订阅定义列表（只投影策略字段；0.5.0）
+      description: >-
+        列出项目内全部事件订阅定义（按 `created_at_ms`, `id` 升序）。只返回策略字段
+        （id / project_id / subscriber_uid / event_types / filters / mode / state /
+        epoch / created_by / created_at_ms / updated_at_ms）—— 投递游标与通道目标在
+        通知桥（另一个库），内核既不存也不返回。订阅是低基数的策略对象，一页给全
+        （不做游标分页）。可见性同项目读：非成员 / 项目不存在 ⇒ 404。缺
+        `event_subscriptions` 表（旧库）降级 200 + 空 items。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SubscriptionPage"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+    post:
+      tags: [delivery]
+      summary: 创建事件订阅定义（notify / wake；内核只存策略）
+      description: >-
+        建一条事件订阅策略。`state='active'`、`epoch=1`、`created_by`=操作者 uid；
+        `mode` / `subscriber_uid` / `project_id` 创建后不可变（要改就删了重建）。
+        写 `subscription.created` 事件（`resource_type='subscription'`，payload 带
+        subscriber_uid / mode / state / epoch / event_types / filters）。
+
+        权限（fail closed）：操作者须是项目有效成员（至少 reporter；非成员 / 项目不存在
+        ⇒ 404）。`mode=notify`：操作者就是订户（订户须是项目成员）可自建，否则需
+        maintainer / owner 代建。`mode=wake`：人类订户直接 400 `wake_requires_agent`
+        （不降级 notify）；智能体 / 应用订户须由订户的人类 owner 操作（取不到 owner /
+        owner 非 active human / 操作者不是 owner ⇒ 403 `wake_owner_required`，
+        maintainer 也不能代管）。订户不是项目成员 ⇒ 403 `subscription_access_denied`。
+
+        校验：`event_types` 非空字符串数组（action glob：`*` / `?` / 精确值，每项 ≤128
+        字符、最多 50 项、去重后保存）；`filters` 只允许 `resource_types`（≤20 项）与
+        顶层 `payload` 精确匹配（键 ≤64 字符、字符串值 ≤256 字符、≤20 键）。任何不合规
+        ⇒ 400（`invalid_event_types` / `invalid_filters`），不静默丢弃。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SubscriptionCreateInput"}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Subscription"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/subscriptions/{subscriptionId}:
+    get:
+      tags: [read]
+      summary: 单条事件订阅定义（只投影策略字段）
+      description: >-
+        当前订阅投影；不存在 / 不属于该项目 ⇒ 404 `subscription_not_found`（不区分
+        项目不存在与非成员：那两种按项目读口径同样 404）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: subscriptionId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Subscription"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+    patch:
+      tags: [delivery]
+      summary: 修改订阅的 event_types / filters（至少一项）
+      description: >-
+        只允许改 `event_types` / `filters`（至少给一项，否则 400 `invalid_argument`
+        `details.reason=no_update_fields`）。`mode` / `subscriber_uid` / `project_id`
+        不可变 —— 在请求体里显式出现（含显式 `null`）⇒ 400
+        `subscription_mode_immutable`。未知字段 ⇒ 400 `invalid_argument`
+        `unknown_body_field`。权限同创建；写 `subscription.updated` 事件（payload 带
+        更新后的 event_types / filters 与 subscriber_uid / mode / state / epoch）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: subscriptionId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SubscriptionUpdateInput"}
+      responses:
+        "200":
+          description: 已更新
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Subscription"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+    delete:
+      tags: [delivery]
+      summary: 删除订阅定义（事件账本保留）
+      description: >-
+        物理删除订阅行并写 `subscription.deleted`（payload 带删除前的 subscriber_uid /
+        mode / state / epoch）；`domain_events` 账本不删。删后同一 id 再读 / 再操作 ⇒
+        404 `subscription_not_found`。权限同创建（wake 订阅同样只认人类 owner）。请求体
+        可选（空对象或缺省）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: subscriptionId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 已删除
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SubscriptionDeleteResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/subscriptions/{subscriptionId}/pause:
+    post:
+      tags: [delivery]
+      summary: 暂停订阅（active → paused）
+      description: >-
+        暂停订阅并写 `subscription.paused`（payload 带 subscriber_uid / mode / state /
+        epoch）。**幂等**：已处于 paused ⇒ 200 且不重复写事件、不动 `updated_at_ms`。
+        定义与 epoch 保留（恢复后从原游标继续）。权限同创建。请求体可选。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: subscriptionId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 已暂停（或本已暂停）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Subscription"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/subscriptions/{subscriptionId}/resume:
+    post:
+      tags: [delivery]
+      summary: 恢复订阅（paused → active；不重置游标）
+      description: >-
+        恢复订阅并写 `subscription.resumed`。**不**动 epoch / 游标（重置是独立的
+        reset-cursor）。已处于 active ⇒ 200 且不重复写事件。权限同创建。请求体可选。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: subscriptionId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 已恢复（或本已 active）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Subscription"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/subscriptions/{subscriptionId}/reset-cursor:
+    post:
+      tags: [delivery]
+      summary: 重置订阅游标（epoch + 1，不重放历史）
+      description: >-
+        `epoch += 1` 并写 `subscription.cursor_reset`；payload 额外带 `after_event_id`
+        = 重置时该项目 `domain_events` 的最大 id（写本事件之前的水位）。通知桥看到新
+        epoch 即视旧游标失效、从该水位之后开始 —— 不重放全部历史（避免唤醒风暴）。
+        状态不变（不改 state）。权限同创建。请求体可选。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: subscriptionId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 已重置（epoch 已递增）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Subscription"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/issues/{issueId}/events:
     get:
       tags: [read]
@@ -5658,6 +5894,14 @@ components:
             - identity_unknown
             - identity_ambiguous
             - identity_resolution_failed
+            # 0.5.0 · #317 4B · 内核事件订阅（404 不存在 / 400 校验与不可变 / 403 权限边界）
+            - subscription_not_found
+            - subscription_mode_immutable
+            - subscription_access_denied
+            - wake_owner_required
+            - wake_requires_agent
+            - invalid_event_types
+            - invalid_filters
             - forbidden
             - rate_limited
             - internal_error
@@ -5737,6 +5981,109 @@ components:
           type: array
           items: {$ref: "#/components/schemas/ProjectMember"}
         next_cursor: {type: [string, "null"]}
+
+    Subscription:
+      type: object
+      description: >-
+        内核事件订阅定义（0.5.0 · #317 4B）。**只含策略字段** —— 投递游标 / 已发记录 /
+        通道目标都在通知桥自己的库里，内核既不存也不返回。
+      required:
+        - id
+        - project_id
+        - subscriber_uid
+        - event_types
+        - filters
+        - mode
+        - state
+        - epoch
+        - created_by
+        - created_at_ms
+        - updated_at_ms
+      properties:
+        id: {type: string, description: "`sub_` + 16 位十六进制（内核生成，不接受外部指定）"}
+        project_id: {type: string}
+        subscriber_uid: {type: string, description: 订阅主体 uid（创建后不可变）}
+        event_types:
+          type: array
+          items: {type: string}
+          description: >-
+            `domain_events.action` 的 glob 模式（`*` 任意串 / `?` 单字符 / 精确值）；
+            非空、去重保序、每项 ≤128 字符、最多 50 项。匹配语义与
+            `GET /v1/projects/{projectId}/events` 的 `types` 同源
+        filters: {$ref: "#/components/schemas/SubscriptionFilters"}
+        mode:
+          type: string
+          enum: [notify, wake]
+          description: 投递形态（创建后不可变）：notify = 通知，wake = 唤醒订户本体
+        state: {type: string, enum: [active, paused]}
+        epoch: {type: integer, minimum: 1, description: 初始 1；只有 reset-cursor 才 +1}
+        created_by: {type: string, description: 创建者 uid}
+        created_at_ms: {type: integer}
+        updated_at_ms: {type: integer, description: update / pause / resume / reset 时更新}
+
+    SubscriptionFilters:
+      type: object
+      additionalProperties: false
+      description: >-
+        事件过滤器（`{}` / 缺省 = 不过滤）。只允许两个顶层键；`resource_types` 与
+        `payload` 同时存在时取 AND。未知键 / 非法类型 / 超限一律 400 `invalid_filters`。
+      properties:
+        resource_types:
+          type: array
+          maxItems: 20
+          items: {type: string, minLength: 1, maxLength: 256}
+          description: 事件 resource_type 命中任一即可；`story` / `issue` 视为同一族
+        payload:
+          type: object
+          maxProperties: 20
+          additionalProperties: {type: [string, number, boolean]}
+          description: >-
+            顶层 payload 字段的精确相等匹配；键 ≤64 字符、字符串值 ≤256 字符；
+            不支持嵌套对象、数组、正则或表达式；缺失该键即不匹配
+
+    SubscriptionPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Subscription"}
+
+    SubscriptionCreateInput:
+      type: object
+      required: [subscriber_uid, event_types]
+      additionalProperties: false
+      properties:
+        subscriber_uid: {type: string, minLength: 1}
+        event_types:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: {type: string, minLength: 1, maxLength: 128}
+        filters: {$ref: "#/components/schemas/SubscriptionFilters"}
+        mode: {type: string, enum: [notify, wake], default: notify}
+
+    SubscriptionUpdateInput:
+      type: object
+      additionalProperties: false
+      description: >-
+        至少给一项；`mode` / `subscriber_uid` / `project_id` 在请求体里显式出现 ⇒
+        400 `subscription_mode_immutable`（不可变字段要改就删了重建）。
+      properties:
+        event_types:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: {type: string, minLength: 1, maxLength: 128}
+        filters: {$ref: "#/components/schemas/SubscriptionFilters"}
+
+    SubscriptionDeleteResult:
+      type: object
+      required: [id, project_id, deleted]
+      properties:
+        id: {type: string}
+        project_id: {type: string}
+        deleted: {type: boolean}
 
     ProjectMemberGrantInput:
       type: object

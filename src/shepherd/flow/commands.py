@@ -85,6 +85,7 @@ from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import projects as project_store
 from shepherd.flow import story_switch
+from shepherd.flow import subscriptions as subscription_policy
 from shepherd.flow import task_keys as task_key_store
 from shepherd.flow import task_lifecycle as task_lifecycle_store
 from shepherd.flow import versions as version_store
@@ -172,6 +173,14 @@ CODE_PENDING_HUMAN_APPROVAL = authz.CODE_PENDING_HUMAN_APPROVAL
 CODE_SELF_APPROVAL = "self_approval"
 #: #354 · 项目角色天花板：给 agent subject 请求的项目角色高于其人类 owner 在本项目的角色
 CODE_ROLE_EXCEEDS_OWNER = authz.CODE_ROLE_EXCEEDS_OWNER
+#: 0.5.0 · #317 4B · 内核事件订阅（值域由 flow/subscriptions.py 定义，不另起名字）
+CODE_SUBSCRIPTION_NOT_FOUND = subscription_policy.CODE_SUBSCRIPTION_NOT_FOUND
+CODE_SUBSCRIPTION_MODE_IMMUTABLE = subscription_policy.CODE_SUBSCRIPTION_MODE_IMMUTABLE
+CODE_SUBSCRIPTION_ACCESS_DENIED = subscription_policy.CODE_SUBSCRIPTION_ACCESS_DENIED
+CODE_WAKE_OWNER_REQUIRED = subscription_policy.CODE_WAKE_OWNER_REQUIRED
+CODE_WAKE_REQUIRES_AGENT = subscription_policy.CODE_WAKE_REQUIRES_AGENT
+CODE_INVALID_EVENT_TYPES = subscription_policy.CODE_INVALID_EVENT_TYPES
+CODE_INVALID_FILTERS = subscription_policy.CODE_INVALID_FILTERS
 
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
 _IDEM_PATH = {
@@ -191,6 +200,13 @@ _IDEM_PATH = {
     "clear_target_version": "flow.commands.clear_target_version",
     "batch_delete_issues": "flow.commands.batch_delete_issues",
     "delete_project": "flow.commands.delete_project",
+    # 0.5.0 · #317 4B · 内核事件订阅（创建 / 更新 / 暂停 / 恢复 / 重置游标 / 删除）
+    "create_subscription": "flow.commands.create_subscription",
+    "update_subscription": "flow.commands.update_subscription",
+    "pause_subscription": "flow.commands.pause_subscription",
+    "resume_subscription": "flow.commands.resume_subscription",
+    "reset_subscription_cursor": "flow.commands.reset_subscription_cursor",
+    "delete_subscription": "flow.commands.delete_subscription",
     # #128：项目成员（PUT 添加/改角色、DELETE 撤销）
     "put_project_member": "flow.commands.put_project_member",
     "delete_project_member": "flow.commands.delete_project_member",
@@ -296,6 +312,13 @@ _REQUIRED_TABLES = {
     ),
     "batch_delete_issues": ("projects", "project_members", "issues", "domain_events"),
     "delete_project": ("projects", "project_members", "issues", "domain_events"),
+    # 0.5.0 · #317 4B · 内核事件订阅定义（表由 059 建；只存策略，不存投递游标）
+    "create_subscription": ("project_members", "domain_events", "event_subscriptions"),
+    "update_subscription": ("project_members", "domain_events", "event_subscriptions"),
+    "pause_subscription": ("project_members", "domain_events", "event_subscriptions"),
+    "resume_subscription": ("project_members", "domain_events", "event_subscriptions"),
+    "reset_subscription_cursor": ("project_members", "domain_events", "event_subscriptions"),
+    "delete_subscription": ("project_members", "domain_events", "event_subscriptions"),
     "put_project_member": (
         "projects",
         "project_members",
@@ -559,6 +582,14 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_PENDING_HUMAN_APPROVAL: 409,
     CODE_SELF_APPROVAL: 403,
     CODE_ROLE_EXCEEDS_OWNER: 403,
+    # 0.5.0 · #317 4B · 内核事件订阅（404 不存在 / 400 校验与不可变 / 403 权限边界）
+    CODE_SUBSCRIPTION_NOT_FOUND: 404,
+    CODE_SUBSCRIPTION_MODE_IMMUTABLE: 400,
+    CODE_SUBSCRIPTION_ACCESS_DENIED: 403,
+    CODE_WAKE_OWNER_REQUIRED: 403,
+    CODE_WAKE_REQUIRES_AGENT: 400,
+    CODE_INVALID_EVENT_TYPES: 400,
+    CODE_INVALID_FILTERS: 400,
     # #149 · 成员/身份标识解析失败：#141 的 resolver 码（400 一档 —— 标识本身解析不了）
     subjects.CODE_IDENTITY_UNKNOWN: 400,
     subjects.CODE_IDENTITY_AMBIGUOUS: 400,
@@ -3677,6 +3708,8 @@ def delete_project(
                 "project_paths",
                 "pending_grants",
                 "project_field_defs",
+                # 0.5.0 · #317 4B：项目删除时一并清理订阅定义（避免孤儿行；事件账本保留）
+                "event_subscriptions",
                 "project_members",
             ):
                 if guard.has_table(work, table):
@@ -3717,6 +3750,723 @@ def delete_project(
                     "deleted_member_count": member_count,
                     "remaining_issue_count": 0,
                 },
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 0.5.0 · #317 4B · 内核事件订阅（event_subscriptions）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 命令层「未给」哨兵（PATCH 需要区分「没传这个字段」与「显式传了 null」）。
+_UNSET: Any = object()
+
+
+def _subscription_id() -> str:
+    """新订阅 id：``sub_`` + 16 位十六进制（内核生成，不接受外部指定）。"""
+    return "sub_" + uuid.uuid4().hex[:16]
+
+
+def _subscription_payload(row: sqlite3.Row) -> dict[str, Any]:
+    return subscription_policy.row_to_subscription(row)
+
+
+def _subscription_not_found(subscription_id: str) -> CommandResult:
+    return _fail(CODE_SUBSCRIPTION_NOT_FOUND, f"subscription={subscription_id}")
+
+
+def _authorize_subscription(
+    conn: sqlite3.Connection,
+    credential: subjects.Credential | None,
+    subject: subjects.Subject,
+    *,
+    project_id: str,
+    subscriber_uid: str,
+    mode: str,
+    now_ms: int,
+) -> CommandResult | None:
+    """订阅写操作的权限判定（创建 / 修改 / 暂停 / 恢复 / 重置 / 删除共用）。
+
+    调用方已完成 actor 的项目成员校验（``issue:read``，至少 reporter）。本函数判：
+
+    1. 订户必须是项目有效成员（否则 403 ``subscription_access_denied``）—— 不向无权
+       读项目的订户投递事件 / 唤醒；
+    2. ``mode=wake``：人类订户直接 400 ``wake_requires_agent``（不降级 notify）；
+       取不到 owner / owner 非 active human / actor 不是 owner ⇒ 403
+       ``wake_owner_required``（**不**降级 notify；maintainer 也不能代管）；
+    3. ``mode=notify``：actor == subscriber（自己建）放行；否则需 maintainer /
+       owner（复用 ``project:update`` 的既有校验，不新增角色档）。
+    """
+    if authz.role_of(subscriber_uid, project_id, conn=conn) is None:
+        return _fail(
+            CODE_SUBSCRIPTION_ACCESS_DENIED,
+            "订户不是该项目的有效成员",
+            reason="subscriber_not_member",
+            project_id=project_id,
+            subscriber_uid=subscriber_uid,
+        )
+    if mode == subscription_policy.MODE_WAKE:
+        account = subjects.resolve_account(subscriber_uid, conn=conn)
+        if account is not None and str(account.kind or "").strip().lower() == "human":
+            return _fail(
+                CODE_WAKE_REQUIRES_AGENT,
+                "人类订户没有本体宿主（host），不支持 mode=wake",
+                reason="human_subscriber",
+                subscriber_uid=subscriber_uid,
+            )
+        owner_uid = authz.owner_uid_of(subscriber_uid, conn=conn)
+        if not owner_uid:
+            return _fail(
+                CODE_WAKE_OWNER_REQUIRED,
+                "订户没有登记 owner，不能开 / 管 wake 订阅",
+                reason="owner_unknown",
+                subscriber_uid=subscriber_uid,
+            )
+        if authz._is_human(conn, owner_uid) is not True:
+            return _fail(
+                CODE_WAKE_OWNER_REQUIRED,
+                "订户的 owner 不是 active human，不能开 / 管 wake 订阅",
+                reason="owner_not_human",
+                subscriber_uid=subscriber_uid,
+            )
+        if subject.uid != owner_uid:
+            return _fail(
+                CODE_WAKE_OWNER_REQUIRED,
+                "wake 订阅只能由订户的人类 owner 创建 / 管理（maintainer 也不能代管）",
+                reason="actor_not_owner",
+                subscriber_uid=subscriber_uid,
+            )
+        return None
+    # notify：actor == subscriber 自己建；否则 maintainer / owner 代建
+    if subject.uid != subscriber_uid:
+        manager = _verify(
+            credential, conn, now_ms=now_ms, project_id=project_id, action="project:update"
+        )
+        if not manager.verified:
+            return _from_subject(manager)
+    return None
+
+
+def _emit_subscription_event(
+    conn: sqlite3.Connection,
+    action: str,
+    sub: dict[str, Any],
+    *,
+    subject: subjects.Subject,
+    project_id: str,
+    now_ms: int,
+    request_id: str = "",
+    idempotency_key: str = "",
+    extra: dict[str, Any] | None = None,
+) -> int | None:
+    """订阅审计事件：``resource_type='subscription'`` / ``resource_id=<sub id>``。
+
+    payload 恒带 ``subscriber_uid / mode / state / epoch``；创建 / 更新再带
+    ``event_types / filters``；``cursor_reset`` 额外带 ``after_event_id``。
+    """
+    payload: dict[str, Any] = {
+        "subscriber_uid": sub["subscriber_uid"],
+        "mode": sub["mode"],
+        "state": sub["state"],
+        "epoch": sub["epoch"],
+    }
+    if action in (subscription_policy.ACTION_CREATED, subscription_policy.ACTION_UPDATED):
+        payload["event_types"] = list(sub["event_types"])
+        payload["filters"] = dict(sub["filters"])
+    if extra:
+        payload.update(extra)
+    return _emit(
+        conn,
+        action,
+        subscription_policy.RESOURCE_TYPE,
+        sub["id"],
+        subject=subject,
+        project_id=project_id,
+        payload=payload,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        now_ms=now_ms,
+    )
+
+
+def _project_event_head(conn: sqlite3.Connection, project_id: str) -> int:
+    """该项目 ``domain_events`` 当前的最大 id（无表 / 无行 ⇒ 0）。
+
+    reset-cursor 的 ``after_event_id`` 用它：桥拿到新 epoch 后从该水位之后再开始，
+    不重放全部历史（避免唤醒风暴）。
+    """
+    if not guard.has_table(conn, "domain_events"):
+        return 0
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM domain_events WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return 0
+    return int(row[0] or 0) if row is not None else 0
+
+
+def _load_subscription_for_write(
+    conn: sqlite3.Connection,
+    credential: subjects.Credential | None,
+    subject: subjects.Subject,
+    *,
+    project_id: str,
+    subscription_id: str,
+    now_ms: int,
+) -> tuple[dict[str, Any] | None, CommandResult | None]:
+    """读订阅行 + 判权限（不存在的订阅与别的项目的订阅同口径 404）。"""
+    row = conn.execute(
+        "SELECT * FROM event_subscriptions WHERE id = ? AND project_id = ?",
+        (subscription_id, project_id),
+    ).fetchone()
+    if row is None:
+        return None, _subscription_not_found(subscription_id)
+    sub = _subscription_payload(row)
+    denied = _authorize_subscription(
+        conn,
+        credential,
+        subject,
+        project_id=project_id,
+        subscriber_uid=sub["subscriber_uid"],
+        mode=sub["mode"],
+        now_ms=now_ms,
+    )
+    if denied is not None:
+        return None, denied
+    return sub, None
+
+
+def _subscription_ids(project_id: Any, subscription_id: Any) -> tuple[str, str, CommandResult | None]:
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return "", "", _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    sid = str(subscription_id or "").strip() if isinstance(subscription_id, str) else ""
+    if not sid:
+        return project_s, "", _fail(
+            CODE_INVALID_ARGUMENT, "subscription_id 必填", reason="subscription_id_required"
+        )
+    return project_s, sid, None
+
+
+def create_subscription(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    subscriber_uid: str = "",
+    event_types: Any = None,
+    filters: Any = _UNSET,
+    mode: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """建一条事件订阅（``POST /v1/projects/{projectId}/subscriptions``）。
+
+    判定顺序（顺序即判据）：形状 / 值校验（``invalid_event_types`` /
+    ``invalid_filters`` / ``invalid_argument``）⇒ actor 项目可见性（非成员 /
+    不存在 ⇒ 404，与既有项目写同口径）⇒ 订阅权限（见
+    :func:`_authorize_subscription`）⇒ 幂等登记 ⇒ 落库 + 写
+    ``subscription.created`` 事件。
+
+    ``state='active'``、``epoch=1``、``created_by=actor uid``；``mode`` /
+    ``subscriber_uid`` / ``project_id`` 创建后不可变。
+    """
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    if mode is None:
+        mode_s = subscription_policy.DEFAULT_MODE
+    elif isinstance(mode, str) and mode.strip().lower() in subscription_policy.MODES:
+        mode_s = mode.strip().lower()
+    else:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"mode 只能是 {' / '.join(subscription_policy.MODES)}",
+            reason="invalid_subscription_mode",
+        )
+    subscriber_s = subscriber_uid.strip() if isinstance(subscriber_uid, str) else ""
+    if not subscriber_s:
+        return _fail(
+            CODE_INVALID_ARGUMENT, "subscriber_uid 必填", reason="subscriber_uid_required"
+        )
+    try:
+        event_types_list = subscription_policy.normalize_event_types(event_types)
+        filters_dict = subscription_policy.normalize_filters(
+            {} if filters is _UNSET else filters
+        )
+    except subscription_policy.SubscriptionValidationError as exc:
+        return _fail(exc.code, exc.message, reason=exc.reason)
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "subscriber_uid": subscriber_s,
+        "event_types": event_types_list,
+        "filters": filters_dict,
+        "mode": mode_s,
+    }
+    try:
+        if conn is None:
+            flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "create_subscription")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project_s, action="project:read"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            denied = _authorize_subscription(
+                work,
+                credential,
+                subject,
+                project_id=project_s,
+                subscriber_uid=subscriber_s,
+                mode=mode_s,
+                now_ms=now,
+            )
+            if denied is not None:
+                return denied
+            key, early = _idem_begin(work, credential, "create_subscription", body, idempotency_key)
+            if early is not None:
+                return early
+            sub_id = _subscription_id()
+            work.execute(
+                "INSERT INTO event_subscriptions"
+                " (id, project_id, subscriber_uid, event_types, filters_json, mode, state,"
+                "  epoch, created_by, created_at_ms, updated_at_ms)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sub_id,
+                    project_s,
+                    subscriber_s,
+                    subscription_policy.dumps_event_types(event_types_list),
+                    subscription_policy.dumps_filters(filters_dict),
+                    mode_s,
+                    subscription_policy.STATE_ACTIVE,
+                    subscription_policy.INITIAL_EPOCH,
+                    subject.uid,
+                    now,
+                    now,
+                ),
+            )
+            row = work.execute(
+                "SELECT * FROM event_subscriptions WHERE id = ?", (sub_id,)
+            ).fetchone()
+            data = _subscription_payload(row)
+            _emit_subscription_event(
+                work,
+                subscription_policy.ACTION_CREATED,
+                data,
+                subject=subject,
+                project_id=project_s,
+                now_ms=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+            )
+            result = CommandResult(True, "", 201, data)
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, f"约束冲突：{exc}", reason="constraint_violation")
+
+
+def update_subscription(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    subscription_id: str,
+    event_types: Any = _UNSET,
+    filters: Any = _UNSET,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改订阅的 ``event_types`` / ``filters``（``PATCH .../subscriptions/{id}``）。
+
+    只允许改这两个字段且至少给一个；``mode`` / ``subscriber_uid`` /
+    ``project_id`` 创建后不可变（API 层把不可变字段拒成 400）。权限同创建；
+    写 ``subscription.updated`` 事件（payload 带 ``event_types`` / ``filters``）。
+    """
+    project_s, sid, bad = _subscription_ids(project_id, subscription_id)
+    if bad is not None:
+        return bad
+    if event_types is _UNSET and filters is _UNSET:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "至少要给一个可改字段（event_types / filters）",
+            reason="no_update_fields",
+        )
+    try:
+        new_types = (
+            None
+            if event_types is _UNSET
+            else subscription_policy.normalize_event_types(event_types)
+        )
+        new_filters = (
+            None if filters is _UNSET else subscription_policy.normalize_filters(filters)
+        )
+    except subscription_policy.SubscriptionValidationError as exc:
+        return _fail(exc.code, exc.message, reason=exc.reason)
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "subscription_id": sid,
+        "event_types": new_types,
+        "filters": new_filters,
+    }
+    try:
+        if conn is None:
+            flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_subscription")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project_s, action="project:read"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            sub, denied = _load_subscription_for_write(
+                work,
+                credential,
+                subject,
+                project_id=project_s,
+                subscription_id=sid,
+                now_ms=now,
+            )
+            if denied is not None:
+                return denied
+            assert sub is not None
+            key, early = _idem_begin(work, credential, "update_subscription", body, idempotency_key)
+            if early is not None:
+                return early
+            final_types = sub["event_types"] if new_types is None else new_types
+            final_filters = sub["filters"] if new_filters is None else new_filters
+            work.execute(
+                "UPDATE event_subscriptions"
+                " SET event_types = ?, filters_json = ?, updated_at_ms = ?"
+                " WHERE id = ? AND project_id = ?",
+                (
+                    subscription_policy.dumps_event_types(final_types),
+                    subscription_policy.dumps_filters(final_filters),
+                    now,
+                    sid,
+                    project_s,
+                ),
+            )
+            row = work.execute(
+                "SELECT * FROM event_subscriptions WHERE id = ?", (sid,)
+            ).fetchone()
+            data = _subscription_payload(row)
+            _emit_subscription_event(
+                work,
+                subscription_policy.ACTION_UPDATED,
+                data,
+                subject=subject,
+                project_id=project_s,
+                now_ms=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+            )
+            result = CommandResult(True, "", 200, data)
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def _set_subscription_state(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    subscription_id: str,
+    target_state: str,
+    action: str,
+    command: str,
+    request_id: str,
+    idempotency_key: str,
+    conn: sqlite3.Connection | None,
+    path: str | None,
+    now_ms: int | None,
+) -> CommandResult:
+    """pause / resume 共用的状态切换：幂等（已处于目标状态 ⇒ 200 不写事件）."""
+    project_s, sid, bad = _subscription_ids(project_id, subscription_id)
+    if bad is not None:
+        return bad
+    now = _now(now_ms)
+    body = {"project_id": project_s, "subscription_id": sid, "state": target_state}
+    try:
+        if conn is None:
+            flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, command)
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project_s, action="project:read"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            sub, denied = _load_subscription_for_write(
+                work,
+                credential,
+                subject,
+                project_id=project_s,
+                subscription_id=sid,
+                now_ms=now,
+            )
+            if denied is not None:
+                return denied
+            assert sub is not None
+            key, early = _idem_begin(work, credential, command, body, idempotency_key)
+            if early is not None:
+                return early
+            if sub["state"] != target_state:
+                work.execute(
+                    "UPDATE event_subscriptions SET state = ?, updated_at_ms = ?"
+                    " WHERE id = ? AND project_id = ?",
+                    (target_state, now, sid, project_s),
+                )
+                row = work.execute(
+                    "SELECT * FROM event_subscriptions WHERE id = ?", (sid,)
+                ).fetchone()
+                sub = _subscription_payload(row)
+                _emit_subscription_event(
+                    work,
+                    action,
+                    sub,
+                    subject=subject,
+                    project_id=project_s,
+                    now_ms=now,
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                )
+            result = CommandResult(True, "", 200, sub)
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def pause_subscription(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    subscription_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """暂停订阅：``active → paused``，写 ``subscription.paused``；权限同创建。
+
+    已 ``paused`` 时幂等返回 200（不写事件、不动 ``updated_at_ms``）：定义与 epoch
+    保留，桥按状态停止投递，恢复后从原游标继续。
+    """
+    return _set_subscription_state(
+        credential,
+        project_id=project_id,
+        subscription_id=subscription_id,
+        target_state=subscription_policy.STATE_PAUSED,
+        action=subscription_policy.ACTION_PAUSED,
+        command="pause_subscription",
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        conn=conn,
+        path=path,
+        now_ms=now_ms,
+    )
+
+
+def resume_subscription(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    subscription_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """恢复订阅：``paused → active``，写 ``subscription.resumed``；权限同创建。
+
+    **不重置游标 / epoch**（重置是独立的 ``reset_subscription_cursor``）。
+    已 ``active`` 时幂等返回 200（不写事件）。
+    """
+    return _set_subscription_state(
+        credential,
+        project_id=project_id,
+        subscription_id=subscription_id,
+        target_state=subscription_policy.STATE_ACTIVE,
+        action=subscription_policy.ACTION_RESUMED,
+        command="resume_subscription",
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        conn=conn,
+        path=path,
+        now_ms=now_ms,
+    )
+
+
+def reset_subscription_cursor(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    subscription_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """重置订阅游标：``epoch += 1``，写 ``subscription.cursor_reset``。
+
+    payload 额外带 ``after_event_id`` = 重置时该项目 ``domain_events`` 的最大 id
+    （**写本事件之前**的水位）。桥看到 epoch 变化即视旧游标失效，从该水位之后开始
+    —— 不重放全部历史（避免唤醒风暴）。权限同创建；状态不变（atomic: 不改 state）。
+    """
+    project_s, sid, bad = _subscription_ids(project_id, subscription_id)
+    if bad is not None:
+        return bad
+    now = _now(now_ms)
+    body = {"project_id": project_s, "subscription_id": sid}
+    try:
+        if conn is None:
+            flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "reset_subscription_cursor")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project_s, action="project:read"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            sub, denied = _load_subscription_for_write(
+                work,
+                credential,
+                subject,
+                project_id=project_s,
+                subscription_id=sid,
+                now_ms=now,
+            )
+            if denied is not None:
+                return denied
+            assert sub is not None
+            key, early = _idem_begin(
+                work, credential, "reset_subscription_cursor", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            after_event_id = _project_event_head(work, project_s)
+            new_epoch = int(sub["epoch"] or 0) + 1
+            work.execute(
+                "UPDATE event_subscriptions SET epoch = ?, updated_at_ms = ?"
+                " WHERE id = ? AND project_id = ?",
+                (new_epoch, now, sid, project_s),
+            )
+            row = work.execute(
+                "SELECT * FROM event_subscriptions WHERE id = ?", (sid,)
+            ).fetchone()
+            data = _subscription_payload(row)
+            _emit_subscription_event(
+                work,
+                subscription_policy.ACTION_CURSOR_RESET,
+                data,
+                subject=subject,
+                project_id=project_s,
+                now_ms=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                extra={"after_event_id": after_event_id},
+            )
+            result = CommandResult(True, "", 200, data)
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def delete_subscription(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    subscription_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """删除订阅定义（物理删行），写 ``subscription.deleted``；权限同创建。
+
+    事件账本（``domain_events``）**不删**；删后同一 id 再读 / 再操作 ⇒ 404
+    ``subscription_not_found``。payload 带删除前的 ``subscriber_uid / mode /
+    state / epoch``；桥看到该事件后清理自己的游标 / 已发记录。
+    """
+    project_s, sid, bad = _subscription_ids(project_id, subscription_id)
+    if bad is not None:
+        return bad
+    now = _now(now_ms)
+    body = {"project_id": project_s, "subscription_id": sid}
+    try:
+        if conn is None:
+            flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "delete_subscription")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project_s, action="project:read"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            sub, denied = _load_subscription_for_write(
+                work,
+                credential,
+                subject,
+                project_id=project_s,
+                subscription_id=sid,
+                now_ms=now,
+            )
+            if denied is not None:
+                return denied
+            assert sub is not None
+            key, early = _idem_begin(
+                work, credential, "delete_subscription", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            work.execute(
+                "DELETE FROM event_subscriptions WHERE id = ? AND project_id = ?",
+                (sid, project_s),
+            )
+            _emit_subscription_event(
+                work,
+                subscription_policy.ACTION_DELETED,
+                sub,
+                subject=subject,
+                project_id=project_s,
+                now_ms=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+            )
+            result = CommandResult(
+                True, "", 200, {"id": sid, "project_id": project_s, "deleted": True}
             )
             _idem_finish(work, credential, key, result)
             return result

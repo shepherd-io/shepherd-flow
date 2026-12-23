@@ -37,6 +37,7 @@ from shepherd.flow import pagination
 from shepherd.flow import task_keys as task_key_store
 from shepherd.flow import task_lifecycle as task_lifecycle_store
 from shepherd.flow import phase_graph
+from shepherd.flow import subscriptions as subscription_policy
 from shepherd.flow import versions as version_store
 
 #: 读动作名（与 ``authz.ACTION_MIN_ROLE`` 对应）。
@@ -890,6 +891,45 @@ def project_events(
     items = [item.to_dict() for item in found[:page_size]]
     next_after = int(items[-1]["id"]) if items else after_id
     return {"items": items, "next_after": next_after}
+
+
+# ── /v1/projects/{id}/subscriptions（0.5.0 · #317 4B）─────────────────────
+
+
+def list_subscriptions(
+    conn: sqlite3.Connection, project_id: str
+) -> dict[str, Any]:
+    """项目内事件订阅定义（**只投影策略字段**，不含桥的游标 / 目标）。
+
+    按 ``(created_at_ms, id)`` 升序。订阅是低基数的策略对象（每个项目几条），
+    与项目版本列表同口径：不做游标分页，一页给全。缺 ``event_subscriptions``
+    表（旧库）⇒ 空 items（降级不 500）。
+    """
+    if not guard.has_table(conn, "event_subscriptions"):
+        return {"items": []}
+    rows = conn.execute(
+        "SELECT * FROM event_subscriptions WHERE project_id = ?"
+        " ORDER BY created_at_ms, id",
+        (str(project_id),),
+    ).fetchall()
+    return {
+        "items": [subscription_policy.row_to_subscription(row) for row in rows]
+    }
+
+
+def get_subscription(
+    conn: sqlite3.Connection, project_id: str, subscription_id: str
+) -> dict[str, Any] | None:
+    """单个订阅定义；不存在 / 不属于该项目 / 旧库缺表 ⇒ ``None``。"""
+    if not guard.has_table(conn, "event_subscriptions"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM event_subscriptions WHERE id = ? AND project_id = ?",
+        (str(subscription_id), str(project_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    return subscription_policy.row_to_subscription(row)
 
 
 # ── /v1/projects/{id}/versions ───────────────────────────────────────────
@@ -2587,6 +2627,8 @@ __all__ = [
     "operation_result",
     "project_of_story",
     "project_events",
+    "list_subscriptions",
+    "get_subscription",
     "role_in_project",
     "roles_at_least",
     "story_events",
