@@ -141,6 +141,30 @@ def _coerce_positive_float(raw: Any, fallback: float) -> float:
     return value
 
 
+def _coerce_fallback_models(raw: Any, primary: str = "") -> tuple[str, ...]:
+    """清洗 ``model.fallback``：非空字符串、去重、排除默认模型 · Sanitize fallback list.
+
+    语义（docs/design/llm-upstream-retry.md）：同一 provider / endpoint / api_key
+    下的候选模型 id 列表。只接受列表 / 元组（其它形状不静默当列表，类型问题由
+    配置校验负责报）；非字符串 / 空串跳过；保持声明顺序去重；与默认模型同名项
+    剔除（主模型不会「fallback 到自己」）。
+    """
+    if raw is None or isinstance(raw, str) or not isinstance(raw, (list, tuple)):
+        return ()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    primary_id = (primary or "").strip()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        model_id = item.strip()
+        if not model_id or model_id == primary_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        cleaned.append(model_id)
+    return tuple(cleaned)
+
+
 #: ``Retry-After`` 上限（秒）：服务端给再大也不等超过这个数。
 _RETRY_AFTER_CAP_SECONDS = 600.0
 #: 退避抖动比例：``jitter = uniform(0, delay * ratio)``。
@@ -475,8 +499,13 @@ class LLM:
         retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY,
         retry_max_delay: float = DEFAULT_RETRY_MAX_DELAY,
         timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        fallback_models: tuple[str, ...] | list[str] = (),
     ):
         self.model = model
+        #: 同 provider / endpoint / api_key 下的候选模型链（docs/design/
+        #: llm-upstream-retry.md）——主模型可重试错误耗尽预算后按序尝试，
+        #: 每个只做一次初始尝试；空 = 行为与改动前逐字一致。
+        self.fallback_models = _coerce_fallback_models(fallback_models, model)
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.api_style = api_style
@@ -623,6 +652,10 @@ class LLM:
         timeout = _coerce_positive_float(
             model_section.get("timeout"), DEFAULT_REQUEST_TIMEOUT
         )
+        # fallback 模型链（同一 provider / endpoint / api_key 下的模型 id 列表）。
+        fallback_models = _coerce_fallback_models(
+            model_section.get("fallback"), model
+        )
         return cls(
             model,
             base_url,
@@ -635,6 +668,7 @@ class LLM:
             retry_base_delay=retry_base_delay,
             retry_max_delay=retry_max_delay,
             timeout=timeout,
+            fallback_models=fallback_models,
         )
 
     @classmethod
@@ -673,7 +707,9 @@ class LLM:
             payload["system"] = system
         if tools:
             payload["tools"] = tools
-        data = await self._post(url, payload)
+        # 显式 ``model=`` 调用不走 fallback 链；主流程（``model is None``）才走。
+        poster = self._post if model is None else self._post_no_fallback
+        data = await poster(url, payload)
         text_parts, tool_calls = [], []
         # 思考块要**原样留着**：带 thinking 的 Anthropic 协议里，assistant 的
         # tool_use 回合必须把 thinking 块（含 signature）一起回传，否则下一轮
@@ -810,7 +846,9 @@ class LLM:
                 }
                 for t in tools
             ]
-        data = await self._post(url, payload)
+        # 显式 ``model=`` 调用不走 fallback 链；主流程（``model is None``）才走。
+        poster = self._post if model is None else self._post_no_fallback
+        data = await poster(url, payload)
         choice = data["choices"][0]
         msg = choice.get("message", {})
         content = msg.get("content", "") or ""
@@ -887,7 +925,9 @@ class LLM:
                 }
                 for t in tools
             ]
-        data = await self._post(url, payload)
+        # 显式 ``model=`` 调用不走 fallback 链；主流程（``model is None``）才走。
+        poster = self._post if model is None else self._post_no_fallback
+        data = await poster(url, payload)
         text_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         thinking_blocks: list[dict[str, Any]] = []
@@ -947,7 +987,30 @@ class LLM:
         }
 
     async def _post(self, url, payload):
-        """POST with bounded retry on transient upstream errors.
+        """POST with bounded retry + model fallback chain.
+
+        主模型走 :meth:`_post_main`（有界重试；预算耗尽 / 确定性错误抛出）；
+        **可重试错误**耗尽预算后，若配置了 ``model.fallback``，依次尝试候选模型
+        —— 每个只做一次初始尝试（不各自再跑满重试），全部失败抛最后一个
+        :class:`LLMError`。非可重试错误（400/401/403/404/422、请求校验错误体）
+        直接失败，不 fallback。
+
+        保持 ``(url, payload)`` 两参签名兼容：现有测试与 helper 会 monkeypatch 它。
+        显式 ``model=`` 调用走 :meth:`_post_no_fallback`，不经过本方法的链。
+        """
+        try:
+            return await self._post_main(url, payload)
+        except LLMError as err:
+            if not self.fallback_models or not err.retryable:
+                raise
+            return await self._post_fallback_chain(url, payload, err)
+
+    async def _post_no_fallback(self, url, payload):
+        """主模型有界重试，不走 fallback 链（供显式 ``model=`` 调用）。"""
+        return await self._post_main(url, payload)
+
+    async def _post_main(self, url, payload):
+        """主模型：有界重试（docs/design/llm-upstream-retry.md）。
 
         分类在 :meth:`_post_once` 里做（抛带 ``retryable`` 的 :class:`LLMError`）；
         这里只管有界预算、退避等待与逐次重试日志（不打印 key / payload）。
@@ -973,6 +1036,37 @@ class LLM:
                 if delay > 0:
                     await asyncio.sleep(delay)
                 attempt += 1
+
+    async def _post_fallback_chain(self, url, payload, primary_err: LLMError):
+        """主模型耗尽预算后的模型链尝试（同 provider / endpoint / api_key）。
+
+        每个候选模型**一次初始尝试**；失败按列表顺序试下一个；全部失败抛最后
+        一个错误。日志只记模型名与 kind/status（不记 key / header / payload）。
+        """
+        primary_model = payload.get("model") or self.model
+        last_err = primary_err
+        for fallback_model in self.fallback_models:
+            logger.warning(
+                "LLM fallback 切换：主模型 %s 重试耗尽（kind=%s, status=%s）→ "
+                "fallback 模型 %s（单次尝试）",
+                primary_model,
+                primary_err.kind,
+                primary_err.status_code,
+                fallback_model,
+            )
+            fallback_payload = dict(payload)
+            fallback_payload["model"] = fallback_model
+            try:
+                return await self._post_once(url, fallback_payload)
+            except LLMError as fb_err:
+                last_err = fb_err
+                logger.warning(
+                    "LLM fallback 模型 %s 失败（kind=%s, status=%s）",
+                    fallback_model,
+                    fb_err.kind,
+                    fb_err.status_code,
+                )
+        raise last_err
 
     async def _post_once(self, url, payload):
         """单次 HTTP POST，异常归类为 :class:`LLMError`。"""

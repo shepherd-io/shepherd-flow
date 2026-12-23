@@ -1,7 +1,8 @@
 # 模型上游错误分类与有界重试
 
 > 本文档描述规则（谁在什么条件下做什么），不是运维手册。
-> 范围：`src/shepherd/core/llm.py`（0.1.4，issue #80 的 a 部分）。
+> 范围：`src/shepherd/core/llm.py`（0.1.4 错误分类与有界重试；0.5.0 第 9 步接上
+> `model.fallback` 模型链）。
 
 ## 一、定位
 
@@ -9,9 +10,8 @@
 全部拍成同一个 `LLMError`，既不分类也不重试。偶发短暂的 502（如持续数秒）
 就会让整轮 turn 被丢弃。本文档定义错误分类、有界重试与观测口径。
 
-**不做** provider fallback / `model.fallback`（属于 #80 的 b 部分，另行设计）。
-`model.fallback` 是 reserved 键，`core/llm.py` 不消费（仅
-`providers/model_catalog.py` 把它当作模型菜单的候选来源）。
+`model.fallback` 是同 provider 的**模型链**（不是 provider fallback），规则见第四节；
+`providers/model_catalog.py` 也把它当作模型菜单的候选来源。
 
 ## 二、错误分类
 
@@ -58,7 +58,26 @@
 `LLM.from_merged_config` 读取上述四个键并传入构造器；`LLM.__init__` 的新参数
 带默认值，保持现有直接构造兼容。
 
-## 四、可观测性
+## 四、模型 fallback 链
+
+`model.fallback` 是**同一 provider / 同一 endpoint / 同一 api_key** 下的候选
+模型 id 列表（不做跨 provider）。
+
+- **触发**：只有主模型在**可重试错误**上耗尽 `max_retries` 预算后，才依次尝试
+  fallback 模型。400 / 401 / 403 / 404 / 422 与请求校验错误直接失败，不 fallback。
+- **尝试次数**：每个 fallback 模型**只做一次初始尝试**（不再各自跑满重试，
+  避免延迟乘法）；失败后按列表顺序试下一个；全部失败 ⇒ 抛最后一个 `LLMError`。
+- **显式 `model=`**：调用方显式传 `model=` 的辅助调用**不走 fallback 链**；
+  只有 `model is None`（主流程默认模型）才使用 `model.fallback`。
+- **列表清洗**：只收非空字符串、去重、排除与默认模型同名项；非列表形状不静默
+  当成列表（类型问题由配置校验负责）。
+- **默认**：`model.fallback=[]` 或缺省 ⇒ 行为与改动前逐字一致；不新增配置键。
+- **日志**：fallback 切换记 warning（主模型、fallback 模型、错误 kind/status），
+  **不打印** key / header / payload；响应字段不夹带凭据。
+- **三套 api_style 共用**：fallback 机制在 `_post` 一层实现，anthropic /
+  openai_chat / openai_responses 各写一份请求体构造，但共用同一条模型链。
+
+## 五、可观测性
 
 每次重试记一行 warning 日志：尝试次数（第 n/total 次）、错误类别 / 状态码、
 等待秒数。**不打印** API key、请求头或 payload。
@@ -66,11 +85,15 @@
 辅助 LLM 调用不各自再套一层完整重试；共享同一个 `LLM` 实例时沿用这一层预算，
 不新增第二套 retry。
 
-## 五、验证
+## 六、验证
 
 - `tests/test_llm_retry.py`（httpx.MockTransport，不触网）：502→502→200 单 turn
   成功且 3 次尝试；401 只尝试 1 次且不等待；`Retry-After: 3` 生效；重试耗尽
   错误文本仍为 `API 502: ...`；`max_retries: 0` 与旧行为一致；timeout / network
   可重试；`from_merged_config` 读取预算。
+- `tests/test_llm_fallback.py`（httpx.MockTransport，不触网）：主模型 502 重试
+  耗尽 → fallback 成功且调用次数 = `(1 + max_retries) + 1`；主模型 401 不
+  fallback；fallback 全失败抛最后错误；列表顺序；显式 `model=` 不走 fallback；
+  `fallback=[]` 行为不变；日志无 key/payload 泄漏。
 - `python scripts/gen-config-table.py` ⇒ `docs/design/configuration-facts.md`
   同步更新，`--check` 干净。
