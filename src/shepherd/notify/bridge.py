@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -24,6 +25,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Iterable
+
+from shepherd.flow import subscriptions as subscription_policy
 
 #: 默认推送的事件（白名单；可用配置覆盖）
 DEFAULT_EVENTS = (
@@ -104,9 +107,47 @@ def _state(path: str) -> sqlite3.Connection:
             reason     TEXT NOT NULL DEFAULT '',
             at_ms      INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS subscription_cursors (
+            subscription_id TEXT PRIMARY KEY,
+            project_id      TEXT NOT NULL,
+            epoch           INTEGER NOT NULL DEFAULT 0,
+            cursor_event_id INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms   INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS subscription_sent (
+            subscription_id TEXT NOT NULL,
+            event_id        INTEGER NOT NULL,
+            msg_id          TEXT NOT NULL,
+            sent_at_ms      INTEGER NOT NULL,
+            PRIMARY KEY (subscription_id, event_id)
+        );
+        CREATE TABLE IF NOT EXISTS subscription_skipped (
+            subscription_id TEXT NOT NULL,
+            event_id        INTEGER NOT NULL,
+            reason          TEXT NOT NULL DEFAULT '',
+            at_ms           INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (subscription_id, event_id)
+        );
         """
     )
     return conn
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error:
+        return set()
 
 
 def _cursor(conn: sqlite3.Connection) -> int:
@@ -180,17 +221,32 @@ def _recipient(event: sqlite3.Row, payload: dict, conn: sqlite3.Connection) -> s
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
+def _crockford(value: int, width: int) -> str:
+    """把整数按 Crockford Base32 编成定宽字符串（低位在右）。"""
+    out = []
+    for _ in range(width):
+        out.append(_CROCKFORD[value & 31])
+        value >>= 5
+    return "".join(reversed(out))
+
+
 def _ulid(ms: int, event_id: int, entropy: int = 0) -> str:
     """按事件生成**确定性** ULID：同一条事件重试得到同一个 msg_id（幂等）。"""
+    return _crockford(ms & ((1 << 48) - 1), 10) + _crockford(
+        (event_id << 20) | (entropy & 0xFFFFF), 16
+    )
 
-    def enc(value: int, width: int) -> str:
-        out = []
-        for _ in range(width):
-            out.append(_CROCKFORD[value & 31])
-            value >>= 5
-        return "".join(reversed(out))
 
-    return enc(ms & ((1 << 48) - 1), 10) + enc((event_id << 20) | (entropy & 0xFFFFF), 16)
+def subscription_msg_id(subscription_id: str, event_id: int, occurred_at_ms: int) -> str:
+    """显式订阅的确定性 ``msg_id``（26 字符 ULID 形态）。
+
+    时间位取事件 ``occurred_at_ms``；后 80 位 = ``sha256(f"{subscription_id}:{event_id}")``
+    的前 10 字节。同一事件同一订阅重试必得同一个 id（牧笛按它去重）。
+    """
+    digest = hashlib.sha256(f"{subscription_id}:{event_id}".encode()).digest()[:10]
+    return _crockford(int(occurred_at_ms or 0) & ((1 << 48) - 1), 10) + _crockford(
+        int.from_bytes(digest, "big"), 16
+    )
 
 
 def _content(event: sqlite3.Row, label: str = "内核通知") -> str:
@@ -265,8 +321,351 @@ def _state_for(cfg: BridgeConfig) -> sqlite3.Connection:
     return _state(cfg.state_db)
 
 
+# ── 显式订阅（D7：有订阅行的项目进入显式订阅模式，不再跑内置 5 条规则）───────
+
+
+def _explicit_subscriptions(flow: sqlite3.Connection) -> list[dict]:
+    """读 ``flow.db`` 的 ``event_subscriptions``（只读）；无表 / 旧库 ⇒ 空列表。
+
+    旧库与测试库可能没有这张表 —— 那等同于「没有任何显式订阅」，走内置模式。
+    """
+    if not _has_table(flow, "event_subscriptions"):
+        return []
+    try:
+        rows = flow.execute("SELECT * FROM event_subscriptions").fetchall()
+    except sqlite3.Error:
+        return []
+    out: list[dict] = []
+    for row in rows:
+        try:
+            sub = subscription_policy.row_to_subscription(row)
+        except Exception:  # noqa: BLE001 - 单条坏行不拖垮整轮
+            sub = None
+        if sub is not None:
+            out.append(sub)
+    return out
+
+
+def _sub_cursor_upsert(
+    state: sqlite3.Connection,
+    subscription_id: str,
+    project_id: str,
+    epoch: int,
+    cursor: int,
+    *,
+    dry_run: bool,
+) -> None:
+    """落盘某个订阅的游标；dry-run 时不写。"""
+    if dry_run:
+        return
+    state.execute(
+        "INSERT INTO subscription_cursors"
+        " (subscription_id, project_id, epoch, cursor_event_id, updated_at_ms)"
+        " VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT(subscription_id) DO UPDATE SET"
+        " project_id=excluded.project_id, epoch=excluded.epoch,"
+        " cursor_event_id=excluded.cursor_event_id, updated_at_ms=excluded.updated_at_ms",
+        (subscription_id, project_id, int(epoch), int(cursor), int(time.time() * 1000)),
+    )
+
+
+def _project_head_at(flow: sqlite3.Connection, project_id: str, at_ms: int) -> int:
+    """``created_at_ms`` 时刻该项目的 max event id（找不到 created 事件时的兜底水位）。"""
+    cols = _columns(flow, "domain_events")
+    if not project_id or "project_id" not in cols or "occurred_at_ms" not in cols:
+        return 0
+    try:
+        row = flow.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM domain_events"
+            " WHERE project_id=? AND COALESCE(occurred_at_ms, 0) <= ?",
+            (project_id, int(at_ms or 0)),
+        ).fetchone()
+    except sqlite3.Error:
+        return 0
+    return int(row[0] or 0) if row is not None else 0
+
+
+def _init_subscription_cursor(flow: sqlite3.Connection, sub: dict) -> tuple[int, int]:
+    """新订阅首次看到：游标初始化到 ``subscription.created`` 的 id，绝不从 0 重放。
+
+    找不到创建事件（老数据 / 手工插的行）⇒ 退到 ``created_at_ms`` 时刻的项目水位。
+    """
+    created_id: int | None = None
+    if _has_table(flow, "domain_events"):
+        try:
+            row = flow.execute(
+                "SELECT id FROM domain_events WHERE action=? AND resource_id=?"
+                " ORDER BY id DESC LIMIT 1",
+                (subscription_policy.ACTION_CREATED, str(sub["id"])),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is not None:
+            created_id = int(row[0])
+    if created_id is None:
+        created_id = _project_head_at(flow, str(sub["project_id"]), int(sub["created_at_ms"]))
+    return int(sub["epoch"] or 0), created_id
+
+
+def _reset_cursor_from_reset_event(flow: sqlite3.Connection, sub: dict) -> int | None:
+    """epoch 变化：取最新一条同 epoch 的 ``subscription.cursor_reset`` 的 ``after_event_id``。"""
+    if not _has_table(flow, "domain_events"):
+        return None
+    try:
+        rows = flow.execute(
+            "SELECT id, payload_json FROM domain_events WHERE action=? AND resource_id=?"
+            " ORDER BY id DESC",
+            (subscription_policy.ACTION_CURSOR_RESET, str(sub["id"])),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if int(payload.get("epoch") or 0) != int(sub["epoch"] or 0):
+            continue
+        if payload.get("after_event_id") is None:
+            return None
+        try:
+            return int(payload["after_event_id"])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _run_subscription(
+    cfg: BridgeConfig,
+    flow: sqlite3.Connection,
+    state: sqlite3.Connection,
+    report: BridgeReport,
+    sub: dict,
+) -> None:
+    """处理一个显式订阅：独立游标、独立失败重试（不阻塞其他订阅）。"""
+    sid = str(sub["id"])
+    project_id = str(sub["project_id"])
+    row = state.execute(
+        "SELECT epoch, cursor_event_id FROM subscription_cursors WHERE subscription_id=?", (sid,)
+    ).fetchone()
+    if row is None:
+        epoch, cursor = _init_subscription_cursor(flow, sub)
+        _sub_cursor_upsert(state, sid, project_id, epoch, cursor, dry_run=cfg.dry_run)
+    else:
+        epoch, cursor = int(row[0]), int(row[1])
+    target_epoch = int(sub["epoch"] or 0)
+    if epoch != target_epoch:
+        reset_cursor = _reset_cursor_from_reset_event(flow, sub)
+        epoch = target_epoch
+        if reset_cursor is not None:
+            cursor = reset_cursor
+        _sub_cursor_upsert(state, sid, project_id, epoch, cursor, dry_run=cfg.dry_run)
+    if str(sub["state"]) != subscription_policy.STATE_ACTIVE:
+        return  # paused：不投递、游标不动；恢复后从原游标追平
+
+    if "project_id" not in _columns(flow, "domain_events"):
+        return
+    rows = flow.execute(
+        "SELECT * FROM domain_events WHERE project_id=? AND id > ? ORDER BY id ASC LIMIT 200",
+        (project_id, cursor),
+    ).fetchall()
+    patterns = [str(p) for p in (sub["event_types"] or [])]
+    filters = dict(sub["filters"] or {})
+    for event in rows:
+        eid = int(event["id"])
+        action = str(event["action"])
+        report.scanned += 1
+        if not any(subscription_policy.pattern_matches(p, action) for p in patterns):
+            cursor = eid
+            _sub_cursor_upsert(state, sid, project_id, epoch, cursor, dry_run=cfg.dry_run)
+            report.skipped += 1
+            continue
+        try:
+            payload = json.loads(event["payload_json"] or "{}")
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        if not subscription_policy.matches_filters(
+            resource_type=str(event["resource_type"] or ""),
+            payload=payload,
+            filters=filters,
+        ):
+            cursor = eid
+            _sub_cursor_upsert(state, sid, project_id, epoch, cursor, dry_run=cfg.dry_run)
+            report.skipped += 1
+            continue
+        if state.execute(
+            "SELECT 1 FROM subscription_sent WHERE subscription_id=? AND event_id=?", (sid, eid)
+        ).fetchone():
+            cursor = eid
+            _sub_cursor_upsert(state, sid, project_id, epoch, cursor, dry_run=cfg.dry_run)
+            report.skipped += 1
+            continue
+        flute_uid = _flute_uid_for(cfg.identity_db, str(sub["subscriber_uid"] or ""))
+        if not flute_uid:
+            # 订户没有牧笛绑定：永久跳过并推进游标，不能堵住后续事件
+            report.permanent += 1
+            report.details.append({"subscription_id": sid, "event_id": eid, "action": action,
+                                   "permanent": True, "reason": "no_flute_binding"})
+            if not cfg.dry_run:
+                state.execute(
+                    "INSERT OR REPLACE INTO subscription_skipped"
+                    " (subscription_id, event_id, reason, at_ms) VALUES (?,?,?,?)",
+                    (sid, eid, "no_flute_binding", int(time.time() * 1000)),
+                )
+            cursor = eid
+            _sub_cursor_upsert(state, sid, project_id, epoch, cursor, dry_run=cfg.dry_run)
+            continue
+
+        content = _content(event, cfg.sender_label)
+        story_id = payload_story(event)
+        msg_id = subscription_msg_id(sid, eid, int(event["occurred_at_ms"] or 0))
+        if cfg.dry_run:
+            report.details.append({"subscription_id": sid, "event_id": eid, "action": action,
+                                   "to": flute_uid, "content": content, "msg_id": msg_id,
+                                   "dry_run": True})
+            continue
+        try:
+            _send(cfg, flute_uid, content, msg_id=msg_id, story_id=story_id)
+        except (urllib.error.URLError, urllib.error.HTTPError, ValueError) as exc:
+            stamp = int(time.time() * 1000)
+            if _is_permanent(exc):
+                report.permanent += 1
+                report.details.append({"subscription_id": sid, "event_id": eid,
+                                       "error": str(exc), "permanent": True})
+                state.execute(
+                    "INSERT OR REPLACE INTO subscription_skipped"
+                    " (subscription_id, event_id, reason, at_ms) VALUES (?,?,?,?)",
+                    (sid, eid, str(exc)[:500], stamp),
+                )
+                cursor = eid
+                _sub_cursor_upsert(state, sid, project_id, epoch, cursor, dry_run=cfg.dry_run)
+                state.commit()
+                continue
+            report.failed += 1
+            report.details.append({"subscription_id": sid, "event_id": eid,
+                                   "error": str(exc)})
+            state.commit()
+            return  # 瞬时失败：只停这个订阅，其他订阅照常
+        state.execute(
+            "INSERT OR REPLACE INTO subscription_sent"
+            " (subscription_id, event_id, msg_id, sent_at_ms) VALUES (?,?,?,?)",
+            (sid, eid, msg_id, int(time.time() * 1000)),
+        )
+        cursor = eid
+        _sub_cursor_upsert(state, sid, project_id, epoch, cursor, dry_run=cfg.dry_run)
+        report.sent += 1
+        report.details.append({"subscription_id": sid, "event_id": eid, "action": action,
+                               "to": flute_uid, "msg_id": msg_id})
+
+
+def _run_builtin(
+    cfg: BridgeConfig,
+    flow: sqlite3.Connection,
+    state: sqlite3.Connection,
+    report: BridgeReport,
+    explicit_projects: set[str],
+) -> None:
+    """内置 5 条规则（默认模式）：全局 ``last_rowid`` 游标，失败即停保序。
+
+    属于「显式订阅模式」的项目事件直接跳过（由各自的订阅游标处理）。
+    """
+    has_project = "project_id" in _columns(flow, "domain_events")
+    last = _cursor(state)
+    rows = flow.execute(
+        "SELECT * FROM domain_events WHERE id > ? ORDER BY id ASC LIMIT 200", (last,)
+    ).fetchall()
+    for event in rows:
+        report.scanned += 1
+        eid = int(event["id"])
+        if has_project:
+            project_id = str(event["project_id"] or "")
+            if project_id and project_id in explicit_projects:
+                _advance(state, eid, dry_run=cfg.dry_run)
+                report.skipped += 1
+                continue
+        if state.execute("SELECT 1 FROM sent_events WHERE event_id=?", (eid,)).fetchone():
+            _advance(state, eid, dry_run=cfg.dry_run)
+            report.skipped += 1
+            continue
+        if str(event["action"]) not in cfg.events:
+            _advance(state, eid, dry_run=cfg.dry_run)
+            report.skipped += 1
+            continue
+        try:
+            payload = json.loads(event["payload_json"] or "{}")
+        except ValueError:
+            payload = {}
+        recipient = _recipient(event, payload, flow)
+        if not recipient or recipient == str(event["actor_uid"] or ""):
+            _advance(state, eid, dry_run=cfg.dry_run)
+            report.skipped += 1
+            continue
+        flute_uid = _flute_uid_for(cfg.identity_db, recipient)
+        if not flute_uid:
+            # 没接牧笛的智能体：不推（推了也没人收）
+            _advance(state, eid, dry_run=cfg.dry_run)
+            report.skipped += 1
+            continue
+
+        content = _content(event, cfg.sender_label)
+        story_id = payload_story(event)
+        if cfg.dry_run:
+            report.details.append({"event_id": eid, "action": str(event["action"]),
+                                   "to": flute_uid, "content": content, "dry_run": True})
+            continue
+        msg_id = _ulid(int(event["occurred_at_ms"] or 0) or int(time.time() * 1000), eid)
+        try:
+            _send(cfg, flute_uid, content, msg_id=msg_id, story_id=story_id)
+        except (urllib.error.URLError, urllib.error.HTTPError, ValueError) as exc:
+            stamp = int(time.time() * 1000)
+            if _is_permanent(exc):
+                report.permanent += 1
+                report.details.append({"event_id": eid, "error": str(exc),
+                                       "permanent": True})
+                state.execute(
+                    "INSERT OR REPLACE INTO skipped_permanent(event_id, reason, at_ms)"
+                    " VALUES(?,?,?)",
+                    (eid, str(exc)[:500], stamp),
+                )
+                _advance(state, eid, dry_run=cfg.dry_run)
+                state.commit()
+                continue  # 永久性错误不堵后面的通知
+            report.failed += 1
+            report.details.append({"event_id": eid, "error": str(exc)})
+            state.execute(
+                "INSERT INTO failed_events(event_id, attempts, last_error, last_at_ms)"
+                " VALUES(?,1,?,?) ON CONFLICT(event_id) DO UPDATE SET"
+                " attempts=attempts+1, last_error=excluded.last_error,"
+                " last_at_ms=excluded.last_at_ms",
+                (eid, str(exc), stamp),
+            )
+            state.commit()
+            break  # 瞬时失败：保序，下一轮重试
+        state.execute(
+            "INSERT OR REPLACE INTO sent_events(event_id, sent_at_ms, recipient)"
+            " VALUES(?,?,?)",
+            (eid, int(time.time() * 1000), flute_uid),
+        )
+        _advance(state, eid, dry_run=cfg.dry_run)
+        report.sent += 1
+        report.details.append({"event_id": eid, "action": str(event["action"]),
+                               "to": flute_uid})
+
+
 def run_once(cfg: BridgeConfig) -> BridgeReport:
     """推一批（游标之后的所有未处理事件）。失败即停，保证顺序与「不漏不重」。
+
+    两套并行的消费方式（D7 项目级模式）：
+
+    - **显式订阅模式**：项目在 ``event_subscriptions`` 有任意行（含 paused / wake）⇒
+      只为该项目的 ``mode=notify`` 订阅投递，不再跑内置 5 条规则；
+    - **内置默认模式**：没有显式订阅行的项目沿用 5 条规则与全局 ``last_rowid``。
+
+    ``mode=wake`` 一律忽略（留给 4D），不建游标不推进。
 
     ``dry_run`` 只预演：不推进游标、不记已发、不计 ``sent`` ——
     预演不消耗 backlog，随后的真实运行还能原样送达。
@@ -275,80 +674,13 @@ def run_once(cfg: BridgeConfig) -> BridgeReport:
     state = _state_for(cfg)
     flow = _ro(cfg.flow_db)
     try:
-        last = _cursor(state)
-        rows = flow.execute(
-            "SELECT * FROM domain_events WHERE id > ? ORDER BY id ASC LIMIT 200", (last,)
-        ).fetchall()
-        for event in rows:
-            report.scanned += 1
-            eid = int(event["id"])
-            if state.execute("SELECT 1 FROM sent_events WHERE event_id=?", (eid,)).fetchone():
-                _advance(state, eid, dry_run=cfg.dry_run)
-                report.skipped += 1
-                continue
-            if str(event["action"]) not in cfg.events:
-                _advance(state, eid, dry_run=cfg.dry_run)
-                report.skipped += 1
-                continue
-            try:
-                payload = json.loads(event["payload_json"] or "{}")
-            except ValueError:
-                payload = {}
-            recipient = _recipient(event, payload, flow)
-            if not recipient or recipient == str(event["actor_uid"] or ""):
-                _advance(state, eid, dry_run=cfg.dry_run)
-                report.skipped += 1
-                continue
-            flute_uid = _flute_uid_for(cfg.identity_db, recipient)
-            if not flute_uid:
-                # 没接牧笛的智能体：不推（推了也没人收）
-                _advance(state, eid, dry_run=cfg.dry_run)
-                report.skipped += 1
-                continue
-
-            content = _content(event, cfg.sender_label)
-            story_id = payload_story(event)
-            if cfg.dry_run:
-                report.details.append({"event_id": eid, "action": str(event["action"]),
-                                       "to": flute_uid, "content": content, "dry_run": True})
-                continue
-            msg_id = _ulid(int(event["occurred_at_ms"] or 0) or int(time.time() * 1000), eid)
-            try:
-                _send(cfg, flute_uid, content, msg_id=msg_id, story_id=story_id)
-            except (urllib.error.URLError, urllib.error.HTTPError, ValueError) as exc:
-                stamp = int(time.time() * 1000)
-                if _is_permanent(exc):
-                    report.permanent += 1
-                    report.details.append({"event_id": eid, "error": str(exc),
-                                           "permanent": True})
-                    state.execute(
-                        "INSERT OR REPLACE INTO skipped_permanent(event_id, reason, at_ms)"
-                        " VALUES(?,?,?)",
-                        (eid, str(exc)[:500], stamp),
-                    )
-                    _advance(state, eid, dry_run=cfg.dry_run)
-                    state.commit()
-                    continue  # 永久性错误不堵后面的通知
-                report.failed += 1
-                report.details.append({"event_id": eid, "error": str(exc)})
-                state.execute(
-                    "INSERT INTO failed_events(event_id, attempts, last_error, last_at_ms)"
-                    " VALUES(?,1,?,?) ON CONFLICT(event_id) DO UPDATE SET"
-                    " attempts=attempts+1, last_error=excluded.last_error,"
-                    " last_at_ms=excluded.last_at_ms",
-                    (eid, str(exc), stamp),
-                )
-                state.commit()
-                break  # 瞬时失败：保序，下一轮重试
-            state.execute(
-                "INSERT OR REPLACE INTO sent_events(event_id, sent_at_ms, recipient)"
-                " VALUES(?,?,?)",
-                (eid, int(time.time() * 1000), flute_uid),
-            )
-            _advance(state, eid, dry_run=cfg.dry_run)
-            report.sent += 1
-            report.details.append({"event_id": eid, "action": str(event["action"]),
-                                   "to": flute_uid})
+        subs = _explicit_subscriptions(flow)
+        explicit_projects = {str(s["project_id"]) for s in subs if s.get("project_id")}
+        _run_builtin(cfg, flow, state, report, explicit_projects)
+        for sub in subs:
+            if str(sub.get("mode") or "") != subscription_policy.MODE_NOTIFY:
+                continue  # wake 订阅不进入通知桥
+            _run_subscription(cfg, flow, state, report, sub)
         state.commit()
     finally:
         flow.close()
