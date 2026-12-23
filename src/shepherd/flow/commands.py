@@ -1164,13 +1164,21 @@ def _emit(
     idempotency_key: str = "",
     now_ms: int = 0,
 ) -> int | None:
-    """成功命令的审计流水（``domain_events`` 只增；表缺失 ⇒ ``None``，不抛）。"""
+    """成功命令的审计流水（``domain_events`` 只增；表缺失 ⇒ ``None``，不抛）。
+
+    ``actor_uid`` 写 :attr:`Subject.audit_uid`（**真实操作者**，0.5.3 · #393）：人类
+    所有者带 ``agent:<uid>`` 时 effective 身份是智能体、真实操作者是人，审计列永远记
+    人；此时 payload 另带 ``effective_uid``，从一条事件就能还原「谁实际做的、以谁身份」。
+    """
+    body = dict(payload or {})
+    if subject.delegated:
+        body.setdefault("effective_uid", subject.uid)
     return events.append(
         events.DomainEvent(
             action=action,
             resource_type=resource_type,
             resource_id=resource_id,
-            actor_uid=subject.uid,
+            actor_uid=subject.audit_uid,
             actor_agent=subject.handle or subject.kind,
             on_behalf=subject.owner_uid,
             project_id=project_id,
@@ -1179,7 +1187,7 @@ def _emit(
             fence=fence,
             request_id=request_id,
             idempotency_key=idempotency_key,
-            payload=dict(payload or {}),
+            payload=body,
             occurred_at_ms=now_ms,
         ),
         conn=conn,
@@ -5977,6 +5985,7 @@ def update_issue_gate_policy(
                 internal_id,
                 fresh,
                 actor_uid=subject.uid,
+                audit_actor_uid=subject.audit_uid,
                 actor_kind=subject.kind,
                 actor_owner_uid=subject.owner_uid,
                 reason=reason_s,
@@ -7097,6 +7106,7 @@ def record_task_resolved(
     summary: str = "",
     actor_uid: str = "",
     actor_kind: str = "",
+    actor_audit_uid: str = "",
     source: str = "progress",
     authz_action: str = "",
     request_id: str = "",
@@ -7139,7 +7149,13 @@ def record_task_resolved(
     actor = str(actor_uid or "").strip()
     source_s = str(source or "").strip() or "progress"
     kind = str(actor_kind or "").strip() or ("agent" if actor else "system")
-    subject = subjects.Subject(uid=actor or "system", kind=kind, handle=kind)
+    subject = subjects.Subject(
+        uid=actor or "system",
+        kind=kind,
+        handle=kind,
+        # #393：真实操作者（代理调用时是 human；非代理时为空 ⇒ 审计列回落 uid）。
+        actor_uid=str(actor_audit_uid or "").strip(),
+    )
     now = _now(now_ms)
     outcome: dict[str, Any] = {
         "task_id": task_s,
@@ -7424,6 +7440,7 @@ def complete_task(
                 summary=summary_s,
                 actor_uid=subject.uid,
                 actor_kind=subject.kind or ("agent" if subject.uid else "system"),
+                actor_audit_uid=subject.audit_uid,
                 source="api",
                 authz_action=authz_action,
                 request_id=request_id,
@@ -10103,6 +10120,7 @@ def start(
                     conn,
                     story_s,
                     actor_uid=subject.uid,
+                    actor_audit_uid=subject.audit_uid,
                     actor_owner_uid=str(getattr(subject, "owner_uid", "") or ""),
                     actor_kind=str(getattr(subject, "kind", "") or ""),
                     expected_revision=current,
@@ -10249,6 +10267,7 @@ def complete(
                     actor_uid=subject.uid,
                     actor_kind=subject.kind,
                     actor_owner_uid=subject.owner_uid,
+                    audit_actor_uid=subject.audit_uid,
                 )
             except gate.GateBlocked as blocked:
                 gate_result = blocked.result
@@ -10440,6 +10459,7 @@ def verify(
                         actor_uid=subject.uid,
                         actor_owner_uid=subject.owner_uid,
                         actor_kind=subject.kind,
+                        actor_audit_uid=subject.audit_uid,
                         evidence=evidence,
                         expected_revision=current,
                         now_ms=now,
@@ -10451,6 +10471,7 @@ def verify(
                         actor_uid=subject.uid,
                         actor_owner_uid=subject.owner_uid,
                         actor_kind=subject.kind,
+                        actor_audit_uid=subject.audit_uid,
                         reason=reason,
                         evidence=evidence,
                         expected_revision=current,
@@ -10578,6 +10599,7 @@ def gate_decision(
                     actor_uid=subject.uid,
                     actor_owner_uid=subject.owner_uid,
                     actor_kind=subject.kind,
+                    actor_audit_uid=subject.audit_uid,
                     reason=reason,
                     evidence=evidence,
                     expected_revision=current,
@@ -10701,6 +10723,7 @@ def archive(
                     conn=conn,
                     actor_uid=subject.uid,
                     actor_kind=subject.kind,
+                    actor_audit_uid=subject.audit_uid,
                     reason=str(reason or ""),
                     human_authorized=actor_is_human,
                     # 事件由命令层统一写（带凭据主体 / 幂等键），服务层不重复记一笔
@@ -14997,6 +15020,7 @@ def decide_story_switch(
                             conn=c,
                             actor_uid=subject.uid,
                             actor_kind=subject.kind,
+                            actor_audit_uid=subject.audit_uid,
                             reason=reason_s,
                             human_authorized=actor_is_human,
                             emit_event=False,

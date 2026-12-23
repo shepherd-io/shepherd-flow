@@ -582,6 +582,7 @@ def record_skips(
     actor_uid: str = "",
     actor_kind: str = "",
     actor_owner_uid: str = "",
+    audit_actor_uid: str = "",
     reason: str = "",
     now_ms: int = 0,
     before_rev: int = 0,
@@ -637,27 +638,34 @@ def record_skips(
             snapshot_ref=snapshot,
             now_ms=when,
         )
+        effective = str(actor_uid or "").strip()
+        real = str(audit_actor_uid or "").strip()
+        payload: dict[str, Any] = {
+            "gate_key": gate_key,
+            "decision": DECISION_SKIPPED,
+            "decided_by": effective,
+            "snapshot_ref": snapshot,
+            "reason": why,
+            "source": source,
+            "policy": policy,
+            "gate_result_id": rid,
+        }
+        # #393：代理调用（人类以自己绑定的智能体身份）时，审计列记真实操作者，
+        # effective 身份另记一格，事件单条自解释。
+        if real and real != effective:
+            payload["effective_uid"] = effective
         events.append(
             events.DomainEvent(
                 action=ACTION_GATE_SKIPPED,
                 resource_type=events.RESOURCE_TYPE_ISSUE,
                 resource_id=sid,
-                actor_uid=str(actor_uid or ""),
+                actor_uid=real or effective,
                 actor_agent=str(actor_kind or ""),
                 on_behalf=str(actor_owner_uid or ""),
                 project_id=_text(row, "project_id"),
                 before_rev=int(before_rev or 0),
                 after_rev=int(after_rev or 0),
-                payload={
-                    "gate_key": gate_key,
-                    "decision": DECISION_SKIPPED,
-                    "decided_by": str(actor_uid or ""),
-                    "snapshot_ref": snapshot,
-                    "reason": why,
-                    "source": source,
-                    "policy": policy,
-                    "gate_result_id": rid,
-                },
+                payload=payload,
                 occurred_at_ms=when,
             ),
             conn=conn,

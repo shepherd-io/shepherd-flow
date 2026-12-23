@@ -493,6 +493,54 @@ authenticated → account_active → ownership → grant → project_authorized 
 - `self` ⇒ 项目角色按智能体算，但 **owner 的角色也必须够**（owner 天花板）；
   `owner` ⇒ 项目角色按 owner 算，任务责任仍按智能体算。
 
+### 身份维度 `agent:<uid>`：人类所有者以自己绑定的智能体行动（0.5.3 · #393）
+
+`X-Shepherd-Acting-As` 的第三个取值 `agent:<uid>` 走的是**另一条**路径：它不改变
+「查哪一组授权」（那是 `self` / `owner` 两个维度的事），而是把**生效身份**
+（effective identity）换成那个智能体 —— 于是授权 / 项目角色 / `assignee` /
+`creator` / `claim.uid` 条件全部按它判，而审计记的仍是真实操作者。
+
+**两层身份，永不变**：
+
+- `effective`（`Subject.uid`，也是 `Authenticated.uid`）= `agent:<uid>` 指名的智能体；
+- `actor`（`Subject.actor_uid` / `Authenticated.actor_uid`）= 人类凭据持有人。
+
+授权判定读写前者，审计账本 `domain_events.actor_uid` 只写后者；两者不同时事件
+payload 另带 `effective_uid`（一条事件就能还原「谁实际做的、以谁的身份」）。
+`Subject.audit_uid` / `Subject.delegated` 是这两件事的唯一出口。
+
+**核验顺序**（`api/auth.py::authenticate` + `flow/subjects.py::derive_agent_credential`）：
+
+1. 解析并验原始凭据（仍是 human 凭据 —— 不交换凭据、不铸造 token，响应不返回任何
+   凭据）；
+2. 原始凭据的账号必须 `kind=human`（智能体不能声明另一个智能体 ⇒ 400
+   `acting_as_not_supported`，不做 agent → agent；人类 / app 带 `owner` 的既有 400
+   不变）；
+3. 真实调用者的凭据 / 账号照旧全判（凭据有效 ≠ 账号还活着）；
+4. 目标必须存在、`kind=agent`、有一条 `status=active` 的归属绑定且
+   `owner_uid == 真实调用者`；**任一不成立一律 403 `not_owner`** —— 不区分「未知 /
+   不是智能体 / 不是你的 / 已撤销」，分开报等于把「某个 uid 是不是 agent、归谁」
+   变成可探测查询；
+5. 用**当前 active 绑定**派生 effective 凭据：`uid=agent`、`owner_uid=真实调用者`、
+   `authz_revision=绑定版本`、`acting_as=self`（**不做嵌套**）、`actor_uid=真实调用者`；
+6. 派生出来的凭据走**同一套**六级 gate：归属 → 账号 → 授权 → 项目角色 → owner
+   天花板。effective agent 的授权集合与项目角色就是天花板，人类 owner 关系**不**提升
+   它（也不要求人类自己在项目里有成员行 —— 能力来源是「他授予这个智能体的」）。
+
+**边界**：
+
+- 只读 / 任务 / Issue 状态面可用；ownership 管理、grant 管理、owner-tier 审批这类
+  人类专属动作按 effective agent 在「永不授予」集合上被拒 ⇒ 人类要行使它们用 `self`；
+- `claim_identity` 语义不变：`task_claims.uid` 写 effective agent（这样智能体之后
+  自己的凭据仍可 `start_run`）；`owner` 模式下 `assignee` / `first_owner` /
+  `on_behalf_uid` 仍写 owner；
+- 不新增迁移（审计用现有 `domain_events.actor_uid` + payload 的 `effective_uid`）、
+  不新增配置键、不新增查询端点（客户端从 `GET /v1/owners/{ownerUid}/agents`
+  与任务 / Issue 投影里的 `assignee` 拿目标 uid）；
+- `flow/grant_policy.py` 的 `ACTING_AS_VALUES` 仍是 `("self", "owner")` —— 授权表里
+  没有、也不该有「以别人身份」这一列；`parse_acting_as()` 是全仓唯一解析点，
+  `agent:` 前缀与 `self` / `owner` 大小写不敏感、目标 uid 不折叠大小写。
+
 **owner 天花板只对「owner 在该项目里有成员行」生效**：owner 不是成员 ⇒ 不施加天花板。
 理由是权力来源 —— 智能体的项目权限来自**项目管理员把它拉进项目**，不是 owner 转移过来
 的；对「不存在的上限」二次折算会把所有「只加智能体、不加 owner」的既有部署在升级当天
@@ -723,6 +771,11 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_api_identity_owner_surface.py -q
 # 同 owner 任意 active 智能体可 claim·complete / agent 模式不能按 owner 代领 /
 # start_run 仍只认 claim.uid / 设置事件与读面投影 / 迁移 060 窗口）
 PYTHONPATH=$PWD/src python -m pytest tests/test_claim_identity.py -q
+# #393 双向 acting_as（human owner 以自己 active 绑定的智能体身份行动：
+# 有效身份切换 / 审计记 actor / 非 owner·撤销·未知一律 403 not_owner /
+# agent 用 agent:<uid> 与 human 用 owner 一律 400 / effective 仍是天花板 /
+# claim.uid = effective agent / 不做嵌套）
+PYTHONPATH=$PWD/src python -m pytest tests/test_acting_as_agent.py -q
 ```
 
 测试覆盖（`tests/test_identity_ownership.py`）：请求幂等、token 不落明文（逐表逐列 + 库文件与 WAL 原始字节）、惰性过期拒绝、非目标 owner 拒绝、重复 confirm 幂等、撤销后 revision 递增与旧 revision 判据失效、授权完整替换与事件条数、授权清单边界（未知 / 永不授予 / 身份维度不符）、老库重复初始化。

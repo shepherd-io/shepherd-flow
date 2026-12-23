@@ -45,6 +45,51 @@ ACTING_AS_OWNER = "owner"
 #: 合法取值（真源是 ``identity_ownership.ACTING_AS``，这里只起别名，不另写一份）。
 ACTING_AS_VALUES: tuple[str, ...] = tuple(ownership.ACTING_AS)
 
+# #393 · 双向 acting_as：人类所有者以自己 active 绑定的智能体身份行动。
+#
+# 🔴 ``agent:<uid>`` **不是**第三个授权维度：它不改变「查哪一组授权」，而是把
+# **生效身份**（effective identity）换成那个智能体 —— effective 自己的身份维度
+# 固定 ``self``（不做嵌套，见 ``parse_acting_as`` 与 ``api/auth.py``）。
+# 因此 ``ACTING_AS_VALUES``（self / owner）**不**加这一项：授权表里没有、也不该有
+# 「以别人身份」这一列。
+
+#: 人类以智能体身份行动的前缀（前缀大小写不敏感）。
+ACTING_AS_AGENT_PREFIX = "agent:"
+#: ``parse_acting_as`` 解析出的第三种取值（仅协议层；不进授权维度枚举）。
+ACTING_AS_AGENT = "agent"
+
+
+def parse_acting_as(value: object) -> tuple[str, str]:
+    """解析 ``X-Shepherd-Acting-As`` 原始取值 ⇒ ``(维度, 目标 agent uid)``。
+
+    合法取值（两端去空白）：
+    - 空 / ``self``（大小写不敏感）⇒ ``(self, "")``
+    - ``owner``（大小写不敏感）⇒ ``(owner, "")``
+    - ``agent:<uid>`` ⇒ ``(agent, "<uid>")``：前缀大小写不敏感，``<uid>`` 去首尾
+      空白、**不折叠大小写**（uid 按原样查身份账本）。
+    其余（``agent:`` 空目标、``agent:a:b``、目标含空白）⇒ ``("", "")``，
+    由调用方翻成 400 ``invalid_acting_as``（不默默当 self）。
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return ACTING_AS_SELF, ""
+    lowered = raw.lower()
+    if lowered == ACTING_AS_SELF:
+        return ACTING_AS_SELF, ""
+    if lowered == ACTING_AS_OWNER:
+        return ACTING_AS_OWNER, ""
+    if lowered.startswith(ACTING_AS_AGENT_PREFIX):
+        target = raw[len(ACTING_AS_AGENT_PREFIX) :].strip()
+        if not target or ":" in target or any(ch.isspace() for ch in target):
+            return "", ""
+        return ACTING_AS_AGENT, target
+    return "", ""
+
+
+def acting_as_agent_header_value(agent_uid: str) -> str:
+    """``agent:<uid>`` 的规范取值（仅用于回显 / 日志，不参与判定）。"""
+    return f"{ACTING_AS_AGENT_PREFIX}{str(agent_uid or '').strip()}"
+
 #: ``:owner`` 后缀：作用域的身份维度由名字本身决定（设计 §四）。
 OWNER_SUFFIX = ":owner"
 
@@ -588,9 +633,12 @@ def missing_scopes_for_role(
 
 
 __all__ = [
+    "ACTING_AS_AGENT",
+    "ACTING_AS_AGENT_PREFIX",
     "ACTING_AS_OWNER",
     "ACTING_AS_SELF",
     "ACTING_AS_VALUES",
+    "acting_as_agent_header_value",
     "ACTION_GRANT_SCOPE",
     "ACTION_OWNER_GRANT_SCOPE",
     "CODE_GRANT_MISSING",
@@ -612,6 +660,7 @@ __all__ = [
     "min_role_for_scope",
     "missing_scopes_for_role",
     "normalize_acting_as",
+    "parse_acting_as",
     "required_scopes_for_role",
     "role_meets_action",
     "role_scope_hint",

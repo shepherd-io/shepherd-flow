@@ -225,9 +225,11 @@ CODE_PERMISSION_DENIED = "permission_denied"
 #: 或者让 owner 自己来。合并成一个 ``forbidden_role`` 会把责任指错人。
 CODE_GRANT_MISSING = "grant_missing"
 CODE_OWNER_FORBIDDEN_ROLE = "owner_forbidden_role"
-#: ``acting_as_not_supported``：``X-Shepherd-Acting-As`` 用在了非智能体凭据上。
-#: ``invalid_acting_as``：取值不是 ``self`` / ``owner``。两个都是 400（请求形状错，
-#: 改请求即可）—— 不是 403（换凭据才管用）。
+#: ``acting_as_not_supported``：``X-Shepherd-Acting-As`` 用在了不支持这类主体的凭据上
+#: （人类 / app 带 ``owner``；智能体带 ``agent:<uid>``）。
+#: ``invalid_acting_as``：取值不是 ``self`` / ``owner`` / ``agent:<uid>``。
+#: 两个都是 400（请求形状错，改请求即可）—— 不是 403（换凭据才管用）。
+#: ``agent:<uid>`` 的目标不是调用者 active 绑定的智能体 ⇒ 403 ``not_owner``（#393）。
 CODE_ACTING_AS_NOT_SUPPORTED = "acting_as_not_supported"
 CODE_INVALID_ACTING_AS = "invalid_acting_as"
 
@@ -1022,15 +1024,35 @@ def acting_as_invalid() -> ApiError:
     return ApiError(
         code=CODE_INVALID_ACTING_AS,
         http_status=400,
-        details={"reason": CODE_INVALID_ACTING_AS, "allowed": ["self", "owner"]},
+        details={
+            "reason": CODE_INVALID_ACTING_AS,
+            "allowed": ["self", "owner", "agent:<uid>"],
+        },
+    )
+
+
+def acting_as_not_owner() -> ApiError:
+    """``X-Shepherd-Acting-As: agent:<uid>`` 的目标不可用 ⇒ 403 ``not_owner``（#393）。
+
+    目标**未知 / 不是智能体 / 不是调用者的 active 绑定 / 绑定已撤销** 一律这一个码：
+    分开报等于把「某个 uid 是不是 agent、归谁」变成可探测的查询（与归属读面的
+    ``not_owner`` 同一口径，客户端按 code 换凭据或换目标即可）。
+    """
+    return ApiError(
+        code=CODE_NOT_OWNER,
+        http_status=403,
+        details={"reason": CODE_NOT_OWNER, "failed_level": "ownership"},
     )
 
 
 def acting_as_not_supported(*, kind: str = "") -> ApiError:
-    """身份维度用在了非智能体凭据上 ⇒ 400 ``acting_as_not_supported``。
+    """身份维度用在了不支持这类主体的凭据上 ⇒ 400 ``acting_as_not_supported``。
 
-    人类 / app 本来就只有自己的身份：允许它们声明 ``owner``，等于把「这个人是谁」
-    变成请求参数。``kind`` 只写进 details（客户端要知道自己是哪一类主体）。
+    - 人类 / app 带 ``owner``：它们本来就只有自己的身份，允许声明 ``owner`` 等于把
+      「这个人是谁」变成请求参数；
+    - 智能体带 ``agent:<uid>``：不做 agent → agent（智能体不能声明另一个智能体）。
+
+    ``kind`` 只写进 details（客户端要知道自己是哪一类主体）。
     """
     return ApiError(
         code=CODE_ACTING_AS_NOT_SUPPORTED,
@@ -1401,6 +1423,7 @@ __all__ = [
     "account_disabled",
     "acting_as_denied",
     "acting_as_invalid",
+    "acting_as_not_owner",
     "acting_as_not_supported",
     "expected_revision_required",
     "forbidden_role",

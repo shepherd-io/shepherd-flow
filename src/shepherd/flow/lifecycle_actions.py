@@ -463,19 +463,32 @@ def _emit(
     after_rev: int,
     payload: dict[str, Any],
     now_ms: int,
+    audit_actor_uid: str = "",
 ) -> None:
+    """写一条 Issue 级审计事件（不提交事务）。
+
+    ``actor_uid`` 是**生效身份**（授权/任务条件的判定对象，0.5.3 · #393）；
+    ``audit_actor_uid`` 是**真实操作者**（凭据持有人）。人类所有者带 ``agent:<uid>``
+    时前者是智能体、后者是那个人 —— 审计列写后者，payload 加一格 ``effective_uid``，
+    从一条事件就能还原「谁实际做的、以谁身份」。非代理调用时两者相同。
+    """
+    effective = str(actor_uid or "").strip()
+    real = str(audit_actor_uid or "").strip()
+    body = dict(payload)
+    if real and real != effective:
+        body.setdefault("effective_uid", effective)
     events.append(
         events.DomainEvent(
             action=action,
             resource_type=events.RESOURCE_TYPE_ISSUE,
             resource_id=sid,
-            actor_uid=actor_uid,
+            actor_uid=real or effective,
             actor_agent=actor_kind,
             on_behalf=owner_uid,
             project_id=project_id,
             before_rev=before_rev,
             after_rev=after_rev,
-            payload=dict(payload),
+            payload=body,
             occurred_at_ms=now_ms,
         ),
         conn=conn,
@@ -491,6 +504,7 @@ def start_issue(
     actor_uid: str,
     actor_owner_uid: str = "",
     actor_kind: str = "",
+    actor_audit_uid: str = "",
     expected_revision: int | None = None,
     surface: str = "lifecycle.start_issue",
     authz_action: str = "",
@@ -563,6 +577,7 @@ def start_issue(
             "authz_action": str(authz_action or ""),
         },
         now_ms=when,
+        audit_actor_uid=actor_audit_uid,
     )
     return {
         "story_id": sid,
@@ -584,6 +599,7 @@ def confirm_done(
     actor_uid: str,
     actor_owner_uid: str = "",
     actor_kind: str = "",
+    actor_audit_uid: str = "",
     evidence: Any = None,
     expected_revision: int | None = None,
     now_ms: int | None = None,
@@ -714,6 +730,7 @@ def confirm_done(
             "snapshot_ref": issue_gates.snapshot_ref_of(row),
         },
         now_ms=verified_at,
+        audit_actor_uid=actor_audit_uid,
     )
     return {
         "story_id": sid,
@@ -738,6 +755,7 @@ def reopen_resolved(
     actor_uid: str,
     actor_owner_uid: str = "",
     actor_kind: str = "",
+    actor_audit_uid: str = "",
     reason: str,
     evidence: Any = None,
     expected_revision: int | None = None,
@@ -825,6 +843,7 @@ def reopen_resolved(
             "gates_invalidated": True,
         },
         now_ms=when,
+        audit_actor_uid=actor_audit_uid,
     )
     return {
         "story_id": sid,
@@ -852,6 +871,7 @@ def gate_decision(
     actor_uid: str,
     actor_owner_uid: str = "",
     actor_kind: str = "",
+    actor_audit_uid: str = "",
     reason: str = "",
     evidence: Any = None,
     expected_revision: int | None = None,
@@ -1026,6 +1046,7 @@ def gate_decision(
             after_rev=new_rev,
             payload=payload,
             now_ms=when,
+            audit_actor_uid=actor_audit_uid,
         )
         _emit(
             conn,
@@ -1039,6 +1060,7 @@ def gate_decision(
             after_rev=new_rev,
             payload=dict(payload),
             now_ms=when,
+            audit_actor_uid=actor_audit_uid,
         )
         return {
             "story_id": sid,
@@ -1097,6 +1119,7 @@ def gate_decision(
         after_rev=new_rev,
         payload=payload,
         now_ms=when,
+        audit_actor_uid=actor_audit_uid,
     )
     _emit(
         conn,
@@ -1121,6 +1144,7 @@ def gate_decision(
             "gate_result_id": result_id,
         },
         now_ms=when,
+        audit_actor_uid=actor_audit_uid,
     )
     return {
         "story_id": sid,
@@ -1248,6 +1272,7 @@ def archive_issue(
     conn: sqlite3.Connection | None = None,
     actor_uid: str = "",
     actor_kind: str = "",
+    actor_audit_uid: str = "",
     reason: str = "",
     human_authorized: bool = False,
     emit_event: bool = True,
@@ -1286,6 +1311,7 @@ def archive_issue(
             emit_event=emit_event,
             surface=surface,
             now_ms=now_ms,
+            actor_audit_uid=actor_audit_uid,
         )
 
     from . import db as flow_db
@@ -1310,6 +1336,7 @@ def archive_issue(
             emit_event=emit_event,
             surface=surface,
             now_ms=now_ms,
+            actor_audit_uid=actor_audit_uid,
         )
         own.commit()
         return result
@@ -1331,6 +1358,7 @@ def _archive_body(
     emit_event: bool,
     surface: str,
     now_ms: int | None,
+    actor_audit_uid: str = "",
 ) -> dict[str, Any]:
     row = _require_row(conn, sid)
     status = _status_of(row)
@@ -1416,6 +1444,7 @@ def _archive_body(
                 "failed_gates": readiness.get("failed_gates", []),
             },
             now_ms=when,
+            audit_actor_uid=actor_audit_uid,
         )
     return {
         "story_id": sid,

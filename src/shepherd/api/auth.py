@@ -21,6 +21,10 @@
 - **只对智能体凭据有效** —— 人类 / app 本来就只有自己的身份，给它们一个可声明的
   owner 维度等于把「这个人是谁」变成请求参数；
 - 它**不是**请求体字段：身份维度不许从 JSON 里来（同一条「身份只来自凭据」纪律）。
+
+#393（0.5.3）起还认 ``agent:<uid>``：**只对 human 凭据有效** —— 人类所有者可以
+以自己 active 绑定的智能体身份行动（见 :func:`derive_agent_credential`）。
+那时 effective 身份是那个智能体（``uid``），真实操作者记在 ``actor_uid``。
 """
 
 from __future__ import annotations
@@ -64,10 +68,19 @@ class Authenticated:
     #: 本次调用的身份维度（``self`` / ``owner``，#51 P5a）。同样必须原样传给命令服务：
     #: 丢了它，owner 模式会被静默降级成 self 模式（判定方向反了）。
     acting_as: str = grant_policy.ACTING_AS_SELF
+    #: 真实操作者（凭据持有人，#393）。人类所有者带 ``agent:<uid>`` 时 ``uid`` 是
+    #: effective 智能体、``actor_uid`` 是那个人；空串 = 与 ``uid`` 同一人。
+    actor_uid: str = ""
+
+    @property
+    def audit_actor_uid(self) -> str:
+        """审计账本该记的操作者（空串 ⇒ 回落 effective uid）。"""
+        return str(self.actor_uid or "").strip() or self.uid
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "uid": self.uid,
+            "actor_uid": self.audit_actor_uid,
             "key_label": self.key_label,
             "device_label": self.device_label,
             "aud": self.aud,
@@ -118,21 +131,28 @@ def bearer_token(headers: Mapping[str, str] | None) -> str:
 def acting_as_header(headers: Mapping[str, str] | None) -> str:
     """解析 ``X-Shepherd-Acting-As``（缺省 ``self``）。
 
-    只做**形状**校验：值必须是 ``self`` / ``owner``（去空白、大小写不敏感）。
-    「这条凭据能不能用这个维度」不在这里判 —— 那要看主体种类（``kind``），归
-    :func:`authenticate` 与 ``flow/subjects`` 负责。
+    只做**形状**校验：取值必须是 ``self`` / ``owner`` / ``agent:<uid>``（去空白；
+    前缀与 ``self``/``owner`` 大小写不敏感，``agent:`` 后的 uid **不折叠大小写**）。
+    「这条凭据能不能用这个维度」不在这里判 —— 那要看主体种类（``kind``）与目标归属，
+    归 :func:`authenticate` 与 ``flow/subjects`` 负责。
+
+    Returns:
+        归一化后的取值：``self`` / ``owner`` / ``agent:<uid>``（``agent:`` 前缀统一小写，
+        uid 原样）。
 
     Raises:
-        ApiError: 取值不认识 ⇒ 400 ``invalid_acting_as``（不放行成 self：
-            把写错的值当默认值，等于让客户端以为它声明的维度生效了）。
+        ApiError: 取值不认识 / ``agent:`` 空目标 / 多余分隔符 ⇒ 400 ``invalid_acting_as``
+            （不放行成 self：把写错的值当默认值，等于让客户端以为它声明的维度生效了）。
     """
     raw = _header(headers, ACTING_AS_HEADER)
     if not raw:
         return grant_policy.ACTING_AS_SELF
-    value = grant_policy.normalize_acting_as(raw)
-    if value not in grant_policy.ACTING_AS_VALUES:
+    dimension, agent_uid = grant_policy.parse_acting_as(raw)
+    if dimension == grant_policy.ACTING_AS_AGENT:
+        return grant_policy.acting_as_agent_header_value(agent_uid)
+    if dimension not in grant_policy.ACTING_AS_VALUES:
         raise errors.acting_as_invalid()
-    return value
+    return dimension
 
 
 def resolve_credential(
@@ -214,21 +234,56 @@ def authenticate(
     ``X-Shepherd-Acting-As`` 在这里解析（:func:`acting_as_header`），并**先**按主体
     种类拦一道：非智能体带 ``owner`` ⇒ 400 ``acting_as_not_supported``。这一道刻意
     放在进判定链之前 —— 它是「这个请求对这类主体没有意义」，不是「权限不够」。
+
+    0.5.3 · #393：``agent:<uid>`` 走另一条（反向）路径 —— 只要人类凭据；先验过真实
+    调用者的凭据与账号，再核验「目标是不是调用者 active 绑定的智能体」
+    （:func:`shepherd.flow.subjects.derive_agent_credential`，不成立一律 403
+    ``not_owner``），然后把 effective 凭据交给**同一套**六级 gate 判。
     """
     acting_as = acting_as_header(headers)
     token = bearer_token(headers)
+    dimension, agent_target = grant_policy.parse_acting_as(acting_as)
     credential = resolve_credential(
         conn,
         token,
         audience=audience,
         audiences=audiences,
         now_ms=now_ms,
-        acting_as=acting_as,
+        # ``agent:<uid>`` 不是第三个授权维度：effective 身份的维度固定 ``self``
+        # （不做嵌套）。把 ``agent:<uid>`` 原样塞进凭据只会让它落到「未知维度 ⇒ self」。
+        acting_as=(
+            grant_policy.ACTING_AS_SELF
+            if dimension == grant_policy.ACTING_AS_AGENT
+            else acting_as
+        ),
     )
-    if acting_as != grant_policy.ACTING_AS_SELF:
+    if dimension != grant_policy.ACTING_AS_SELF:
         account = subjects.resolve_account(credential.uid, conn=conn)
         kind = str(account.kind if account is not None else "").strip().lower()
-        if kind != "agent":
+        if dimension == grant_policy.ACTING_AS_AGENT:
+            # 反向：``agent:<uid>`` 只对**人类**凭据有效 —— 智能体不能声明另一个
+            # 智能体的身份（不做 agent → agent）。
+            if kind != "human":
+                raise errors.acting_as_not_supported(kind=kind or "unknown")
+            # 真实调用者的凭据 / 账号照旧要过（凭据有效 ≠ 账号还活着）。
+            actor_subject = subjects.verified_subject(
+                credential, conn=conn, now_ms=now_ms, check_ownership=check_ownership
+            )
+            if not actor_subject.verified:
+                raise errors.from_subject_code(
+                    actor_subject.code or "unauthorized",
+                    level=actor_subject.failed_level or subjects.LEVEL_AUTHENTICATED,
+                    project_id=actor_subject.project_id,
+                )
+            derived = subjects.derive_agent_credential(
+                conn, actor_uid=credential.uid, agent_uid=agent_target
+            )
+            if derived is None:
+                # 未知 / 非智能体 / 不是调用者的 active 绑定 / 绑定已撤销 ⇒ 同一个码
+                # （不区分，避免把「某个 uid 是不是 agent、归谁」变成可探测查询）。
+                raise errors.acting_as_not_owner()
+            credential = derived
+        elif kind != "agent":
             raise errors.acting_as_not_supported(kind=kind or "unknown")
     subject = subjects.verified_subject(
         credential,
@@ -258,6 +313,8 @@ def authenticate(
         kind=subject.kind,
         authz_revision=int(credential.authz_revision or 0),
         acting_as=subject.acting_as,
+        # #393：真实操作者（凭据持有人）；非代理调用时它等于 effective uid。
+        actor_uid=credential.normalized_actor_uid,
     )
 
 

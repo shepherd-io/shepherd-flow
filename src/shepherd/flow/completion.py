@@ -121,6 +121,7 @@ def resolve_issue(
     actor_uid: str = "",
     actor_kind: str = "",
     actor_owner_uid: str = "",
+    audit_actor_uid: str = "",
 ) -> dict[str, Any]:
     """把 Issue 收口到 ``resolved`` · Resolve the issue (execution complete).
 
@@ -153,6 +154,7 @@ def resolve_issue(
         return _resolve_body(
             conn, sid, expected_revision, surface, now_ms,
             actor_uid=actor_uid, actor_kind=actor_kind, actor_owner_uid=actor_owner_uid,
+            audit_actor_uid=audit_actor_uid,
         )
 
     own = _open_connection()
@@ -160,6 +162,7 @@ def resolve_issue(
         result = _resolve_body(
             own, sid, expected_revision, surface, now_ms,
             actor_uid=actor_uid, actor_kind=actor_kind, actor_owner_uid=actor_owner_uid,
+            audit_actor_uid=audit_actor_uid,
         )
         own.commit()
         return result
@@ -189,6 +192,7 @@ def _resolve_body(
     actor_uid: str = "",
     actor_kind: str = "",
     actor_owner_uid: str = "",
+    audit_actor_uid: str = "",
 ) -> dict[str, Any]:
     row = _read_issue(conn, sid)
     if row is None:
@@ -270,6 +274,7 @@ def _resolve_body(
             actor_uid=str(actor_uid or "system"),
             actor_kind=str(actor_kind or "system"),
             actor_owner_uid=str(actor_owner_uid or ""),
+            audit_actor_uid=str(audit_actor_uid or ""),
             now_ms=when_at,
             before_rev=revision,
             after_rev=new_rev,
