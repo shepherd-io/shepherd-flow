@@ -1093,6 +1093,80 @@ def list_issues(
     )
 
 
+def issue_task_counts(
+    conn: sqlite3.Connection,
+    project_id: str,
+    uid: str,
+    issue_ids: Iterable[str],
+    *,
+    action: str = ACTION_ISSUE_READ,
+) -> dict[str, Any]:
+    """一页 Issue 的任务计数聚合读面（0.5.2 · #384）：**一条 SQL**，无 N+1。
+
+    授权门与 :func:`list_issues` 同源（查询内的 ``EXISTS (project_members …)`` +
+    ``_role_placeholders(action)``），可见性过滤与计数在同一条 SQL 里完成 ——
+    不先查任务再鉴权，不可见的 Issue 连一行任务计数都不会被读出。
+
+    - 可见但无任务的 Issue：``LEFT JOIN`` 产出一行 ``status IS NULL``、计数 0 ⇒
+      结果里出现 ``task_total: 0`` / ``task_by_status: {}``。
+    - 不可见 / 不存在 / 属于别的项目：一律进 ``missing_ids``，三者不区分。
+    - ``task_done`` 复用 ``phase_graph.TASK_COMPLETE_STATES``（不硬编码状态名）；
+      ``task_cancelled`` 是 ``cancelled`` 的计数；``task_by_status`` 只含实际出现的状态。
+    - 顺序：``items`` 与 ``missing_ids`` 都按 ``issue_ids`` 的入参顺序（调用方已去重）。
+    """
+    requested = [str(item) for item in issue_ids]
+    if not requested:
+        return {"items": [], "missing_ids": []}
+    placeholder, roles = _role_placeholders(action)
+    marks = ",".join("?" for _ in requested)
+    rows = conn.execute(
+        "SELECT s.id AS issue_id, t.status AS status, COUNT(t.id) AS task_count"
+        " FROM issues s"
+        " LEFT JOIN flow_tasks t ON t.issue_id = s.id"
+        " WHERE s.project_id = ?"
+        f"   AND s.id IN ({marks})"
+        "   AND EXISTS (SELECT 1 FROM project_members pm"
+        "               WHERE pm.project_id = s.project_id AND pm.uid = ?"
+        f"                 AND pm.revoked_at_ms IS NULL AND pm.role IN ({placeholder}))"
+        " GROUP BY s.id, t.status",
+        (project_id, *requested, uid, *roles),
+    ).fetchall()
+    buckets: dict[str, dict[str, int]] = {}
+    for row in rows:
+        issue_id = str(row["issue_id"] or "")
+        if not issue_id:
+            continue
+        bucket = buckets.setdefault(issue_id, {})
+        status = row["status"]
+        count = int(row["task_count"] or 0)
+        if status is None or count <= 0:
+            continue
+        bucket[str(status)] = bucket.get(str(status), 0) + count
+
+    done_states = frozenset(phase_graph.TASK_COMPLETE_STATES)
+    items: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for issue_id in requested:
+        bucket = buckets.get(issue_id)
+        if bucket is None:
+            missing.append(issue_id)
+            continue
+        items.append(
+            {
+                "issue_id": issue_id,
+                "task_total": sum(bucket.values()),
+                "task_done": sum(
+                    n for status, n in bucket.items() if status in done_states
+                ),
+                "task_cancelled": bucket.get("cancelled", 0),
+                "task_by_status": {
+                    status: bucket[status] for status in sorted(bucket)
+                },
+            }
+        )
+    return {"items": items, "missing_ids": missing}
+
+
 def _primary_flows_for(
     conn: sqlite3.Connection, issue_ids: Iterable[str]
 ) -> dict[str, dict[str, Any]]:

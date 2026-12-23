@@ -302,6 +302,28 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 - **老库降级不 500**：缺 `task_claims` / `runs` / `agent_runs`（或 `agent_runs.source_task_id`
   缺列）对应给 `null` / `0` / 空；`runs` 缺 058 三列按 `unknown` / 空串处理。
 
+### 7.8 Issue 列表页的批量任务计数读面（0.5.2 · #384）
+
+Issue 列表页每行调一次 detail GET 取任务进度是 N+1。新增一个 page-level 聚合读面：
+
+- **端点**：`GET /v1/projects/{projectId}/issue-task-counts?issueIds=id1,id2,...`。
+  `issueIds` 必填、逗号分隔：原始项最多 200 个（含重复项，超限 400）、去空白后不得
+  有空项（400）、重复 id 去重并保留首次出现顺序；未知 / 重复 query 参数 400。
+- **响应**：`{"items": [{"issue_id", "task_total", "task_done", "task_cancelled",
+  "task_by_status": {...}}], "missing_ids": [...]}`。两者都按去重后请求顺序；不交，
+  并集 = 请求去重后的 id 集合。可见但无任务的 Issue 出现为 `task_total: 0` /
+  `task_by_status: {}`；不可见 / 不存在 / 属于别的项目一律进 `missing_ids`，不区分。
+- **done 语义复用真源**：`task_done` 按 `phase_graph.TASK_COMPLETE_STATES`
+  （`resolved` / `legacy_done` / `done`）计数，不硬编码状态名；`task_total` 为全部状态
+  计数；`task_cancelled` 为 `cancelled` 计数；`task_by_status` 只含实际出现的状态。
+- **同一 SQL 内可见性过滤**：授权门与 `reads.list_issues` 同源（查询内
+  `EXISTS (project_members …)` + `_role_placeholders(action)`，action = `issue:read`）；
+  `issues LEFT JOIN flow_tasks` 一次查询同时完成可见性、零任务补齐与按状态计数
+  （用已有索引 `idx_ft_story_page`）—— 不先查任务再鉴权，不做 N+1。
+- **只读**：零写 SQL、不写库、不新增迁移、不改 flow schema。
+- 实现：`reads.issue_task_counts` + `app.ApiApp._issue_task_counts`；
+  契约 `IssueTaskCount` / `IssueTaskCountsPage`；测试 `tests/test_api_issue_task_counts.py`。
+
 ---
 
 ## 八、交付与验收

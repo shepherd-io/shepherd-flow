@@ -74,6 +74,9 @@ _TEMPLATE_PARAM = re.compile(r"\{([^/}]+)\}")
 #: ``POST /v1/identities/resolve`` 单次最多解析的 uid 数（#377）。
 IDENTITY_RESOLVE_MAX = 200
 
+#: ``GET /v1/projects/{projectId}/issue-task-counts`` 的 ``issueIds`` 原始项上限（#384）。
+ISSUE_TASK_COUNTS_MAX = 200
+
 #: OpenAPI ``paths`` 下允许出现的方法键（用来从契约里枚举操作）。
 _HTTP_METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 
@@ -165,6 +168,13 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     # 显式登记为 UNCONTRACTED_SERVED ——「实现多出来的接口」也必须留痕。
     RouteSpec("GET", "/v1/meta/status-semantics", "status_semantics"),
     RouteSpec("GET", "/v1/projects/{projectId}/issues", "project_stories"),
+    #: 0.5.2 · #384 · 一页 Issue 的任务计数聚合读面（消除列表页逐行 detail GET 的 N+1）。
+    #: 可见性过滤与计数在同一条 SQL 里（与 list_issues 同一道授权门）。
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/issue-task-counts",
+        "project_issue_task_counts",
+    ),
     RouteSpec("GET", "/v1/projects/{projectId}/issues/{issueNumber}", "project_issue_detail"),
     RouteSpec("GET", "/v1/projects/{projectId}/versions", "project_versions"),
     RouteSpec(
@@ -895,6 +905,20 @@ class ApiApp:
                     query,
                     path=path,
                     request_id=request_id,
+                )
+            if spec.handler == "project_issue_task_counts":
+                # #384 · 权限为项目成员读（``issue:read``，与 list_issues 同一 action）：
+                # 非成员 / 项目不存在 ⇒ 404（落拒绝审计），与既有项目读同口径。
+                who = self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_ISSUE_READ,
+                )
+                return self._issue_task_counts(
+                    conn, who, params.get("projectId", ""), query
                 )
             if spec.handler == "project_events":
                 # 权限为项目成员读（``issue:read``）：非成员 / 项目不存在 ⇒ 404，
@@ -2839,6 +2863,52 @@ class ApiApp:
                 self._deny_story(conn, ident, who, path, request_id)
             return _json(200, flow)
         raise errors.internal_error(f"unhandled_route:{route}")
+
+    def _issue_task_counts(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        project_id: str,
+        query: dict[str, list[str]],
+    ) -> Response:
+        """``GET /v1/projects/{projectId}/issue-task-counts`` —— 任务计数聚合读面（#384）。
+
+        只读：零写 SQL、不写库、不建迁移。``issueIds`` 必填、逗号分隔：
+        原始项最多 200 个（含重复项；超限 400）、去空白后不得有空项、重复 id
+        去重并保留首次出现顺序。未知 / 重复 query 参数 400。
+        不可见或不存在一律进 ``missing_ids``（不区分二者）。
+        """
+        _reject_unknown(query, ("issueIds",))
+        raw = _single(query, "issueIds")
+        parts = [part.strip() for part in raw.split(",")] if raw.strip() else []
+        if not parts:
+            raise errors.invalid_argument("issue_ids_required", param="issueIds")
+        if len(parts) > ISSUE_TASK_COUNTS_MAX:
+            raise errors.invalid_argument(
+                "issue_ids_too_many",
+                param="issueIds",
+                max=ISSUE_TASK_COUNTS_MAX,
+                count=len(parts),
+            )
+        if any(not part for part in parts):
+            raise errors.invalid_argument("issue_id_invalid", param="issueIds")
+        issue_ids: list[str] = []
+        seen: set[str] = set()
+        for part in parts:
+            if part in seen:
+                continue
+            seen.add(part)
+            issue_ids.append(part)
+        return _json(
+            200,
+            reads.issue_task_counts(
+                conn,
+                project_id,
+                who.uid,
+                issue_ids,
+                action=reads.ACTION_ISSUE_READ,
+            ),
+        )
 
     def _task_execution(
         self,
@@ -7329,6 +7399,7 @@ __all__ = [
     "Config",
     "FORBIDDEN_PARAMS",
     "IDENTITY_RESOLVE_MAX",
+    "ISSUE_TASK_COUNTS_MAX",
     "LEASE_SECONDS_MAX",
     "LEASE_SECONDS_MIN",
     "RELEASE_REASONS",

@@ -660,6 +660,53 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /v1/projects/{projectId}/issue-task-counts:
+    get:
+      tags: [read]
+      summary: 一页 Issue 的任务计数聚合读面（消除列表页 N+1；0.5.2）
+      description: |
+        #384：Issue 列表页每行一次 detail GET 是 N+1。本读面一次返回一页 Issue 的
+        任务计数（一条 SQL：可见性过滤与计数在同一查询内完成，不先查任务再鉴权）。
+
+        - `issueIds` 必填、逗号分隔：去空白后**不得有空项**；原始项数最多 **200**
+          （含重复项，超限 400）；重复 id 去重并保留首次出现顺序。
+        - 响应 `{"items": [...], "missing_ids": [...]}`，两者都按去重后请求顺序；
+          两集合不交，并集 = 请求去重后的 id 集合。
+        - **可见但无任务**的 Issue 必须出现：`task_total: 0` 且 `task_by_status: {}`。
+        - **不可见 / 不存在 / 属于别的项目**一律进 `missing_ids`（三者不区分，
+          不泄露存在性）。
+        - `task_total` 是所有状态的计数；`task_done` 是完成态计数（复用
+          `phase_graph.TASK_COMPLETE_STATES`：`resolved` / `legacy_done` / `done`，
+          不在本契约硬编码状态名）；`task_cancelled` 是 `cancelled` 的计数；
+          `task_by_status` 只含**实际出现**的状态。
+        - 权限同项目读（`issue:read`）：非成员 / 项目不存在 ⇒ 404 `project_not_found`；
+          未知或重复 query 参数 ⇒ 400。只读：不写库、不新增迁移。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: issueIds
+          in: query
+          required: true
+          schema: {type: string}
+          description: >-
+            逗号分隔的 Issue id 列表（如 `iss-1,iss-2`）。必填、非空；原始项最多 200 个；
+            每项去空白后必须非空；重复 id 去重并保留首次出现顺序。
+      responses:
+        "200":
+          description: ok（items 与 missing_ids 按去重后请求顺序）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueTaskCountsPage"}
+        "400":
+          description: >-
+            缺 issueIds / 空值 / 超过 200 项 / 含空项 / 重复或未知 query 参数
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/projects/{projectId}/issues/batch-delete:
     post:
       tags: [delivery]
@@ -7124,6 +7171,48 @@ components:
           type: array
           items: {$ref: "#/components/schemas/Issue"}
         next_cursor: {type: [string, "null"]}
+
+    IssueTaskCount:
+      type: object
+      required: [issue_id, task_total, task_done, task_cancelled, task_by_status]
+      description: >-
+        单个可见 Issue 的任务计数（0.5.2 · #384）。`task_done` 复用
+        `phase_graph.TASK_COMPLETE_STATES`（resolved / legacy_done / done）；
+        `task_total` 是所有状态计数之和；`task_cancelled` 是 `cancelled` 计数；
+        `task_by_status` 只含实际出现的状态（无任务时为空对象）。
+      properties:
+        issue_id: {type: string}
+        task_total:
+          type: integer
+          minimum: 0
+          description: 该 Issue 的全部 Task 数（所有状态）
+        task_done:
+          type: integer
+          minimum: 0
+          description: 完成态 Task 数（TASK_COMPLETE_STATES）
+        task_cancelled:
+          type: integer
+          minimum: 0
+          description: cancelled 状态 Task 数
+        task_by_status:
+          type: object
+          additionalProperties: {type: integer}
+          description: 状态 → 计数；只含实际出现的状态，可见无任务时为 {}
+
+    IssueTaskCountsPage:
+      type: object
+      required: [items, missing_ids]
+      description: >-
+        `GET /v1/projects/{projectId}/issue-task-counts` 的响应（0.5.2 · #384）。
+        `items` 与 `missing_ids` 都按去重后的请求顺序；不可见 / 不存在 / 属于别的项目
+        一律进 `missing_ids`，不区分三者。
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/IssueTaskCount"}
+        missing_ids:
+          type: array
+          items: {type: string}
 
     IssueBatchDeleteInput:
       type: object
