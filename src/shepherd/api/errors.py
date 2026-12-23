@@ -181,6 +181,8 @@ CODE_IDENTITY_NOT_HUMAN = "identity_not_human"
 CODE_AMBIGUOUS_BINDING = "ambiguous_binding"
 CODE_IDENTITY_BINDING_DANGLING = "identity_binding_dangling"
 CODE_IDENTITY_LEDGER_UNAVAILABLE = "identity_ledger_unavailable"
+#: #386 · ``PATCH /v1/identities/{uid}`` 的目标身份不存在 ⇒ 404（不创建身份）。
+CODE_IDENTITY_NOT_FOUND = "identity_not_found"
 #: #93a · 智能体自助注册（``POST /v1/agent-enrollments``）的拒绝码。
 #: - ``enrollment_not_configured``（503）：未配置 ``SHEPHERD_AGENT_ENROLLMENT_SECRETS``（fail closed）
 #: - ``invalid_assertion``（400）：断言形状 / claims / TTL 不合格（``details.reason`` 区分）
@@ -593,6 +595,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_AMBIGUOUS_BINDING,
         CODE_IDENTITY_BINDING_DANGLING,
         CODE_IDENTITY_LEDGER_UNAVAILABLE,
+        CODE_IDENTITY_NOT_FOUND,
         # #93a · 智能体自助注册（issuer 断言 → 原子 identity/mapping + bootstrap）
         CODE_ENROLLMENT_NOT_CONFIGURED,
         CODE_INVALID_ASSERTION,
@@ -792,6 +795,7 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_AMBIGUOUS_BINDING: "this external identity is claimed by more than one uid",
     CODE_IDENTITY_BINDING_DANGLING: "a binding points at an unknown uid",
     CODE_IDENTITY_LEDGER_UNAVAILABLE: "identity ledger is unreadable",
+    CODE_IDENTITY_NOT_FOUND: "identity not found",
     # #149 · 成员写路径身份标识解析（绝不伪装成 member_not_found）
     CODE_IDENTITY_UNKNOWN: "this identity identifier does not resolve to any known account",
     CODE_IDENTITY_AMBIGUOUS: "this identity identifier resolves to more than one uid",
@@ -1134,6 +1138,15 @@ def invalid_argument(reason: str, **extra: Any) -> ApiError:
     )
 
 
+def identity_not_found() -> ApiError:
+    """404：目标身份不在账本里（写接口不创建身份）。真源见 ``identity_store``。"""
+    return ApiError(
+        code=CODE_IDENTITY_NOT_FOUND,
+        http_status=404,
+        details={"reason": CODE_IDENTITY_NOT_FOUND},
+    )
+
+
 def project_name_immutable(**extra: Any) -> ApiError:
     """422：``projects.name`` 是**稳定引用键**，本服务不改它（改显示名用 ``display_name``）。
 
@@ -1397,6 +1410,7 @@ __all__ = [
     "from_ownership_store_error",
     "from_subject_code",
     "identity_lookup_error",
+    "identity_not_found",
     "internal_error",
     "invalid_argument",
     "invalid_cursor",

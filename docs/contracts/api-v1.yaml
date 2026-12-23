@@ -356,7 +356,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [exists, uid, owner_uid, owner_display_name]
+                required: [exists, uid, owner_uid, owner_display_name, nickname]
                 properties:
                   exists: {type: boolean}
                   uid: {type: string}
@@ -364,6 +364,12 @@ paths:
                   status: {type: string}
                   handle: {type: string}
                   display_name: {type: string}
+                  nickname:
+                    type: string
+                    description: |
+                      用户自选展示名（#386；未设置 / 被清除 ⇒ 空串）。与 `display_name`
+                      分开：展示优先 `nickname`，为空回落 `display_name`；`display_name`
+                      仍是 IdP / enrollment 真源，不被本字段改写。
                   owner_uid:
                     type: string
                     description: agent 的当前 active owner uid；无 active 绑定 / 非 agent / 不存在 ⇒ 空串
@@ -380,6 +386,69 @@ paths:
                         external_id: {type: string}
                         label: {type: string}
                         scope: {type: string}
+    patch:
+      tags: [ownership]
+      summary: 改身份的用户自选展示名（nickname；本人或 active owner）
+      description: |
+        #386：把用户选择的展示名持久化到身份账本 `identities.nickname`，避免门户本地
+        改名后同一身份在 Issue 列表 / 详情 / 审批卡显示两个名字。`display_name` 仍是
+        IdP / enrollment 真源，本接口**不改写**它，也不改 `handle` / `kind` / `status`
+        或归属关系。
+
+        - 请求体只认 `{"nickname": "<str>"}`；未知字段 ⇒ 400 `invalid_argument`
+          （`details.reason=unknown_body_field`）；缺 `nickname` ⇒ 400
+          `nickname_required`；非字符串 ⇒ 400 `nickname_not_string`。
+        - 昵称校验：先 `strip`；长度 ≤ 80 字符（超限 ⇒ `nickname_too_long`）；不得含
+          控制字符 / 换行（`nickname_control_char`）；不得等于目标 uid
+          （`nickname_equals_uid`）；`""` 表示**清除** nickname（展示回落
+          `display_name`）。校验失败一律 400 `invalid_argument`。
+        - 鉴权：已登录主体 `uid == {uid}`（本人）**或** 目标是 agent 且主体是 human 且
+          `agent_ownership` 为 active 且 `owner_uid == subject.uid`。其余 403
+          `forbidden`（`details.reason=identity_nickname_forbidden`）。
+        - 目标不在账本里（含 uid 形状不合格 / 账本缺失）⇒ 404 `identity_not_found`
+          （**不创建身份**、不建库、不建表）。
+        - 200 返回与 `GET /v1/identities/{uid}` 同形状的最新身份投影（`nickname` 与
+          `display_name` 同时返回，两字段都不丢）。
+      parameters:
+        - name: uid
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [nickname]
+              properties:
+                nickname:
+                  type: string
+                  description: 用户自选展示名（trim 后 ≤80 字符；不得含控制字符；空串 = 清除）
+      responses:
+        "200":
+          description: 已更新（与 GET /v1/identities/{uid} 同形状）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IdentityProjection"}
+        "400":
+          description: 请求体 / 昵称校验失败（invalid_argument；details.reason 为 unknown_body_field / nickname_required / nickname_not_string / nickname_too_long / nickname_control_char / nickname_equals_uid / missing_body）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 既不是本人也不是该 agent 的 active owner（forbidden；details.reason=identity_nickname_forbidden）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 目标身份不存在（identity_not_found；不创建身份）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
 
   /v1/projects:
     get:
@@ -6353,13 +6422,15 @@ components:
 
     IdentityProjection:
       type: object
-      required: [exists, uid, owner_uid, owner_display_name]
+      required: [exists, uid, owner_uid, owner_display_name, nickname]
       description: |
         身份只读投影（`GET /v1/identities/{uid}` 与 `POST /v1/identities/resolve`
         的数组项同形状）。`exists:false` 是最小投影（只有 `exists` / `uid` /
-        `status: never_provisioned` / 空 `bindings` / 两个空 owner 字段）；
-        `owner_uid` 只取 active `agent_ownership`，`owner_display_name` 取 owner 的
-        `identities.display_name`（查不到 ⇒ 空串，不伪造）。
+        `status: never_provisioned` / 空 `bindings` / 两个空 owner 字段 / 空
+        `nickname`）；`owner_uid` 只取 active `agent_ownership`，
+        `owner_display_name` 取 owner 的 `identities.display_name`（查不到 ⇒ 空串，
+        不伪造）。`nickname`（#386）是用户自选展示名，展示优先它、为空回落
+        `display_name`（后者仍是 IdP / enrollment 真源）。
       properties:
         exists: {type: boolean}
         uid: {type: string}
@@ -6367,6 +6438,9 @@ components:
         status: {type: string}
         handle: {type: string}
         display_name: {type: string}
+        nickname:
+          type: string
+          description: 用户自选展示名（#386；未设置 / 被清除 ⇒ 空串）
         owner_uid:
           type: string
           description: agent 的当前 active owner uid；无 active 绑定 / 非 agent / 不存在 ⇒ 空串

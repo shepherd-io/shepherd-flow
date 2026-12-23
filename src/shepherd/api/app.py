@@ -295,6 +295,10 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
 #: 指派三态补齐：拒绝一个）。
 #: 命中后：鉴权 → 传输解析 → ``flow/commands.py``（事务与 SQL 全在那边）。
 _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
+    # #386 · 身份昵称（用户自选展示名）：本人或 active owner 可改；只写
+    # ``identities.nickname``，不碰 ``display_name`` / ``handle``。
+    RouteSpec("PATCH", "/v1/identities/{uid}", "update_identity_nickname",
+              body_required=True),
     RouteSpec(
         "POST", "/v1/projects/{projectId}/issues", "create_issue", body_required=True
     ),
@@ -1176,13 +1180,14 @@ class ApiApp:
         return _json(200, {"identities": self._identity_projections(uids)})
 
     def _identity_projections(self, uids: list[str]) -> list[dict[str, Any]]:
-        """按请求顺序返回身份投影（两个读端点共用的唯一投影）。
+        """按请求顺序返回身份投影（读端点与昵称写回共用的唯一投影）。
 
         数据源全部**只读**（不建库、不建表、不写库）：身份行 + 有效账号绑定来自
         身份账本；``owner_uid`` 只取 active ``agent_ownership``（``bindings_of``），
         ``owner_display_name`` 取 owner 的 ``identities.display_name``。**不回退**
         到 legacy ``agent_keys.owner_uid`` 自述。账本 / 表 / uid 缺失一律按
-        ``exists:false`` 最小投影，不猜不伪造。
+        ``exists:false`` 最小投影，不猜不伪造。``nickname``（#386）每项恒带
+        （最小投影给空串）：展示优先 nickname，为空回落 ``display_name``。
         """
         from shepherd import identity
         from shepherd import identity_store as id_store
@@ -1225,6 +1230,8 @@ class ApiApp:
                         "bindings": [],
                         "owner_uid": "",
                         "owner_display_name": "",
+                        # #386：最小投影也带 nickname（空串）—— 形状恒定。
+                        "nickname": "",
                     }
                 )
                 continue
@@ -1237,6 +1244,7 @@ class ApiApp:
                     "status": ident.status,
                     "handle": ident.handle,
                     "display_name": ident.display_name,
+                    "nickname": ident.nickname,
                     "bindings": [
                         {
                             "channel": b.channel,
@@ -1252,6 +1260,90 @@ class ApiApp:
                 }
             )
         return projections
+
+    #: #386 · ``PATCH /v1/identities/{uid}`` 请求体白名单。
+    _IDENTITY_NICKNAME_BODY_FIELDS: frozenset[str] = frozenset({"nickname"})
+
+    def _update_identity_nickname(
+        self, request: WriteRequest, who: auth.Authenticated
+    ) -> Response:
+        """``PATCH /v1/identities/{uid}`` —— 改用户自选展示名（#386）。
+
+        只写 ``identities.nickname``（不碰 ``display_name`` / ``handle`` /
+        ``owner_uid`` 判据）；响应与 ``GET /v1/identities/{uid}`` 同形状。
+
+        鉴权：调用方是本人（``who.uid == uid``）**或** 路径身份是 agent 且
+        调用方是 human 且 active ``agent_ownership.owner_uid == who.uid``；
+        其余 403 ``forbidden``（``details.reason=identity_nickname_forbidden``）。
+        不存在 ⇒ 404 ``identity_not_found``（绝不创建身份）；账本缺失同样 404。
+
+        校验：trim；≤80 字符；不得含控制字符 / 换行；不得等于 uid；``""``
+        表示清除。失败一律 400 ``invalid_argument``（``details.reason`` 固定）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - self._IDENTITY_NICKNAME_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        if "nickname" not in body:
+            raise errors.invalid_argument("nickname_required", field="nickname")
+        raw_nickname = body.get("nickname")
+        if not isinstance(raw_nickname, str):
+            raise errors.invalid_argument("nickname_not_string", field="nickname")
+
+        from shepherd import identity
+        from shepherd import identity_store as id_store
+
+        raw_uid = request.path_params.get("uid", "")
+        try:
+            normalized = identity.normalize_uid(raw_uid)
+        except identity.IdentityError:
+            raise errors.identity_not_found() from None
+
+        nickname = raw_nickname.strip()
+        if len(nickname) > id_store.NICKNAME_MAX:
+            raise errors.invalid_argument(
+                "nickname_too_long",
+                field="nickname",
+                max_length=id_store.NICKNAME_MAX,
+            )
+        if any(ch in "\r\n" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in nickname):
+            raise errors.invalid_argument("nickname_control_char", field="nickname")
+        if nickname.casefold() == normalized.casefold():
+            raise errors.invalid_argument("nickname_equals_uid", field="nickname")
+
+        # 先只读看存在性与归属：账本 / 表缺失不建库、不 ALTER（自愈留给写侧）。
+        conn = id_store.open_ledger_readonly()
+        try:
+            identities = id_store.read_identities(conn, [normalized])
+            ident = identities.get(normalized)
+            binding = None
+            if ident is not None and conn is not None:
+                binding = ownership.load_binding(conn, normalized)
+        finally:
+            if conn is not None:
+                guard.close_quietly(conn)
+        if ident is None:
+            raise errors.identity_not_found()
+
+        allowed = who.uid == normalized
+        if (
+            not allowed
+            and str(who.kind or "").lower() == "human"
+            and str(ident.kind or "").lower() == "agent"
+        ):
+            allowed = (
+                binding is not None
+                and str(binding.status or "").lower() == "active"
+                and str(binding.owner_uid or "") == who.uid
+            )
+        if not allowed:
+            raise _forbidden("identity_nickname_forbidden")
+
+        with id_store.IdentityStore() as store:
+            updated = store.set_nickname(normalized, nickname)
+        if not updated:
+            raise errors.identity_not_found()
+        return _json(200, self._identity_projections([normalized])[0])
 
     def _portal_exchange(
         self,
@@ -7271,6 +7363,9 @@ _OWNERSHIP_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "revoke_ownership": ApiApp._revoke_ownership,
     # #51 P5b · owner 自管授权（``PUT /v1/agents/{agentUid}/ownership/grants``）
     "set_ownership_grants": ApiApp._set_ownership_grants,
+    # #386 · 身份昵称（``PATCH /v1/identities/{uid}``）：写身份账本、不经过
+    # ``flow/commands.py``，需要 ``Authenticated``（``kind`` / 本人判定）。
+    "update_identity_nickname": ApiApp._update_identity_nickname,
 }
 
 #: #110b · owner-tier 项目动作审批的决策端点（写侧直接拿 ``Authenticated``，
