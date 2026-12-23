@@ -15,7 +15,7 @@
 实现：`src/shepherd/schema_baseline.py`
 
 - `MIN_SUPPORTED_SCHEMA = 43` —— 升级支持窗口的下限。
-- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 058）。
+- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 059）。
 - `detect_flow_schema(path=None)` —— 返回 `FlowSchemaDetection(state, reason, missing_markers, detail)`；`path` 省略时取 `paths.py::get_flow_db_path`。
 
 四态（`state` / `reason`）：
@@ -80,6 +80,7 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
   - **0.4.0 schema 增量（已落地）**：flow.db 迁移 `056_issue_business_line.sql` —— 只加两列 `issues.business_line_key TEXT NOT NULL DEFAULT ''` / `issues.business_line_digest TEXT NOT NULL DEFAULT ''`（0.4.0 · 卡 8 / #267：Issue 侧业务线分类单值 + 绑定时刻定义摘要快照；无 CHECK，合法 key 由 `flow/commands.py` 写侧校验 `load_definition`、读侧缺列兜底为空串）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构；定义仍跨项目复用（无 project_id / 无层级 / 不追溯）。
   - **0.4.4 schema 增量（已落地）**：flow.db 迁移 `057_task_key_batch_segment.sql` —— 只加一列 `projects.task_key_batch_segment INTEGER NOT NULL DEFAULT 1`（#359：task_key 可选去掉批次段；默认 1 = ON = 旧格式 `T-00-001` 不变；无 CHECK，合法值由 `flow/task_keys.py` 写侧校验、读侧缺列 / 脏值兜底为 true）。`flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移同构；存量 `task_key` 不改不回填。
   - **0.5.0 schema 增量（已落地）**：flow.db 迁移 `058_run_terminal_fields.sql` —— `runs` 表尾加三列 `outcome TEXT NOT NULL DEFAULT 'unknown'` / `result_summary TEXT NOT NULL DEFAULT ''` / `error_code TEXT NOT NULL DEFAULT ''`（#314 / #315 run 终态结果字段：`stop-confirm` 一次写入；无 CHECK，合法值由 `flow/commands.py::confirm_stop` 写侧校验、读侧缺列 / 脏值兜底为 unknown / 空串；不新增索引）。三列同时写在 `CREATE TABLE runs` 表尾（新鲜库与老库列序一致），并登记进 `flow/db.py::_RUNTIME_COLUMN_DDL`（老库自愈同构）。
+  - **0.5.0 schema 增量（已落地）**：flow.db 迁移 `059_event_subscriptions.sql` —— 新表 `event_subscriptions`（`id` 主键 = `sub_` + 16 位十六进制、`project_id`、`subscriber_uid`、`event_types` JSON 数组、`filters_json` 默认 `'{}'`、`mode IN ('notify','wake')`、`state IN ('active','paused')`、`epoch` 默认 1、`created_by`、`created_at_ms`、`updated_at_ms`）+ 两个索引 `idx_event_sub_project(project_id, state, mode)` / `idx_event_sub_subscriber(project_id, subscriber_uid)`（#317 4B：内核只存订阅策略，不存投递游标 / 通道目标）。`flow/db.py::ensure_schema()` 的 `CREATE TABLE IF NOT EXISTS` 与本文件逐列一致；不新增 runtime 迁移（runtime latest 仍 035）。
 
 ## 五、验证
 
