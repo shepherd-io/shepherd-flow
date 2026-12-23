@@ -125,18 +125,31 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 
 **最终是否放行 = 绑定有效 ∧ 有对应授权 ∧ 原有 ACL 允许 ∧ 对象过滤通过。** 授权是天花板，不替代项目 ACL。
 
-清单（第一版 17 项）：
+清单（第一版 17 项 + 0.5.3 开关一项 = 18 项，见 `identity_ownership.GRANTABLE_SCOPES`）：
 
 - self 默认开启（确认时自动写入）：`issue:read`、`issue:write`、`task:read_own`、`task:work`、`project:read`、`file:read`、`file:write`
 - self 默认关闭（需显式勾选）：`task:manage`、`version:manage`、`project:write`、`issue:archive`
 - owner 组（默认全关）：`issue:read:owner`、`issue:write:owner`、`task:read:owner`、`task:work:owner`、`file:read:owner`、`file:write:owner`
+- 开关型（默认关闭 · #395）：`owner:delegate` —— 不是某个动作的授权，而是「`acting_as=owner` 时覆盖 owner 映射表全部非 `None` 项」的那个开关。属于 `owner` 维度，不进 `DEFAULT_SELF_GRANTS`，也永不自动授予
 - 永不授予：`ownership:manage`、`credential:issue`、`project:delete`、`member:manage`、任何 `admin:*`（数据层直接拒绝，管理员也绕不过）
 - 第一版**不做**：`message:send:owner`、`memory:read:owner`、`memory:write:owner`
 
 两条语义：
 
 - **写隐含读**：持有 `issue:write` 即视为可读 `issue:read`（同资源域，含 `:owner` 变体）。存储仍分开 —— 查 `read` 时也接受同域的 `write`，查 `write` 只认 `write`。
-- **作用域自带身份维度**：`:owner` 后缀的作用域只能以 `owner` 身份授予；把 self 作用域标成 `owner` 会被拒绝（否则「以 owner 身份读 issue」就能靠一个 self 授权伪装出来）。
+- **作用域自带身份维度**：`:owner` 后缀的作用域只能以 `owner` 身份授予；把 self 作用域标成 `owner` 会被拒绝（否则「以 owner 身份读 issue」就能靠一个 self 授权伪装出来）。开关型 `owner:delegate` 不带后缀但维度同样是 `owner`（`scope_acting_as` 是唯一判据）。
+
+**默认授权开关（#395 · `owner:delegate`）**：
+
+- **是 standing delegation，不是自动冒充**：开关只回答「以 owner 身份行动时授权够不够」，
+  身份仍然要每次请求显式声明 `X-Shepherd-Acting-As: owner`；不自动给 owner 身份，也不改
+  `claim_identity` 的任务责任语义（两件事、两个开关）。
+- **只覆盖 owner 映射表的非 `None` 项**：开着且 `acting_as=owner` ⇒ 视为已覆盖
+  `ACTION_OWNER_GRANT_SCOPE` 里全部非 `None` 的作用域（含退回 self 作用域的几项）。
+  **永不授予**的动作（显式 `None`）照拒；项目角色与 owner 天花板照旧逐条判。
+- **只影响 `owner` 维度**：`acting_as=self` 时行为一个字节不变；`self` 维度永远不因这一行放行。
+- **一行表示、可撤销**：打开 = 加一行 `(owner:delegate, owner)`，关闭 = **只**删这一行，
+  其余授权原样保留；不进 `DEFAULT_SELF_GRANTS`，也不自动授予。
 
 ### 角色 → 所需 self scopes（`SCOPE_MIN_ROLE` 的逆表，#147）
 
@@ -206,6 +219,7 @@ P2a 落前五条（申请 / 查询绑定 / 查询请求 / 确认 / 拒绝），P
 | `GET /v1/owners/{ownerUid}/agents?include_revoked=` | human | **只有** `ownerUid` 本人（路径 uid = 凭据 uid） | `200 {owner_uid, agents: [OwnershipBinding]}`（空名册是 `200 + []`） | `owner_uid_mismatch`（403）、`kind_not_human`（403）、`invalid_include_revoked`（400） |
 | `GET /v1/owners/{ownerUid}/ownership-requests?status=` | human | **只有** `ownerUid` 本人（路径 uid = 凭据 uid） | `200 {owner_uid, requests: [OwnershipRequest]}`（空列表是 `200 + []`） | `owner_uid_mismatch`（403）、`kind_not_human`（403）、`invalid_status`（400） |
 | `PUT /v1/agents/{agentUid}/ownership/grants` | human | **当前 owner 本人** | `200` 绑定 + 新授权集合（`revision` +1；同一集合 ⇒ 幂等不抬） | `not_owner`（403）、`kind_not_human`（403）、`agent_not_bound`（**404**）、`expected_revision_required`（400）、`revision_conflict`（409）、`grant_exceeds_owner`（403） |
+| `PUT /v1/agents/{agentUid}/ownership/default-authorization` | human | **当前 owner 本人** | `200` 绑定 + 新授权集合（`revision` +1；状态不变 ⇒ 幂等不抬）；body `{"enabled": bool}` | `not_owner`（403）、`kind_not_human`（403）、`agent_not_bound`（**404**）、`invalid_argument`（400，`enabled_required` / `enabled_not_bool` / `unknown_body_field`）、`grant_exceeds_owner`（403） |
 | `PATCH /v1/identities/{uid}` | 任何已登录 | 本人（`uid == subject.uid`）或 active agent 的人工 owner（#386） | `200` 与 `GET /v1/identities/{uid}` 同形状的最新身份投影（含 `nickname` / `display_name`） | `identity_not_found`（404）、`forbidden`（403，`details.reason=identity_nickname_forbidden`）、`invalid_argument`（400） |
 
 P2b 两条的可见性与语义：
@@ -292,6 +306,24 @@ P5b 一条的语义（owner 自管授权）：
   `actor_uid` / `owner_uid` / `admin` 之类字段即 400 `unknown_body_field`。
 - 改授权 = 抬 `revision` ⇒ 旧 revision 的凭据下一次业务请求即 `authz_stale`（不必逐一
   吊销 key，与撤销同一套口径）。
+
+默认授权开关一条的语义（#395 · `PUT /v1/agents/{agentUid}/ownership/default-authorization`）：
+
+- **只动一行**：`enabled=true` 加 `(owner:delegate, owner)`、`enabled=false` **只**删这一行；
+  其余授权（默认 self 七项、已有 `:owner` 变体）原样保留。不复制、不清理逐项授权。
+- **判据链与 `PUT grants` 同一套**（每步独立报错）：`kind != human` ⇒ 403
+  `kind_not_human`；body 白名单只认必填布尔 `enabled`（缺 ⇒ 400 `enabled_required`；
+  不是布尔，含 `0`/`1` ⇒ 400 `enabled_not_bool`；多字段 ⇒ 400 `unknown_body_field`）；
+  路径 agent 无 active 绑定 ⇒ 404 `agent_not_bound`；不是本人 ⇒ 403 `not_owner`；
+  owner 天花板（`owner:delegate` 也要过，见 `SCOPE_MIN_ROLE`）⇒ 403
+  `grant_exceeds_owner` + `details.scope`。
+- **幂等**：开关已是目标状态 ⇒ 200、`revision` 不变、不写事件。状态真变了 ⇒
+  `revision += 1` + 一条 `grant` 事件（`actor` = 本次 owner，`reason` 带
+  `default_authorization=enabled|disabled`）。
+- **不另造返回形状**：成功 200 与 `GET /v1/agents/{agentUid}/ownership` 同投影
+  （`OwnershipBinding`），其中 `default_authorization_enabled` 即开关当前状态 —— 它就是
+  `grants` 里有没有那一行，不另存一列。
+- **`GET` 读面同步露出** `default_authorization_enabled`（同一个 `_binding_payload`）。
 
 三条贯穿全组的纪律：
 
@@ -547,6 +579,17 @@ payload 另带 `effective_uid`（一条事件就能还原「谁实际做的、�
   没有、也不该有「以别人身份」这一列；`parse_acting_as()` 是全仓唯一解析点，
   `agent:` 前缀与 `self` / `owner` 大小写不敏感、目标 uid 不折叠大小写。
 
+**默认授权开关（#395）**：授权级查表失败后再看开关 —— `acting_as=owner` 且授权表里有
+`(owner:delegate, owner)` ⇒ 视为覆盖 `ACTION_OWNER_GRANT_SCOPE` 的全部非 `None` 项
+（`flow/grant_policy.owner_delegation_covers`，判据只此一处）。三条不变量：
+
+- **永不授予先拒**：`scope_for_action` 返回 `None` 的动作在查表之前就已经落 `grant_missing`，
+  开关碰不到它；
+- **identity 声明不省**：不开 header（`acting_as=self`）时开关完全不参与（`self` 维度只看
+  self 授权行）；
+- **项目级照旧**：开关只过授权级，owner 角色 / 项目档位该拒还拒（`acting_as=owner` 时角色按
+  owner 算）。
+
 **owner 天花板只对「owner 在该项目里有成员行」生效**：owner 不是成员 ⇒ 不施加天花板。
 理由是权力来源 —— 智能体的项目权限来自**项目管理员把它拉进项目**，不是 owner 转移过来
 的；对「不存在的上限」二次折算会把所有「只加智能体、不加 owner」的既有部署在升级当天
@@ -782,6 +825,12 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_claim_identity.py -q
 # agent 用 agent:<uid> 与 human 用 owner 一律 400 / effective 仍是天花板 /
 # claim.uid = effective agent / 不做嵌套）
 PYTHONPATH=$PWD/src python -m pytest tests/test_acting_as_agent.py -q
+
+# #395 默认授权开关（owner:delegate 只覆盖 owner 维度非 None 项 / 永不授予照拒 /
+# 开关幂等 / 关闭只删一行 / self 维度零变化 / 审计 actor=owner / 契约+天花板）
+PYTHONPATH=$PWD/src python -m pytest tests/test_grant_policy.py tests/test_grant_ceiling.py \
+  tests/test_subjects_ownership_gate.py tests/test_identity_ownership.py \
+  tests/test_api_ownership.py tests/test_api_ownership_errors.py -q
 ```
 
 测试覆盖（`tests/test_identity_ownership.py`）：请求幂等、token 不落明文（逐表逐列 + 库文件与 WAL 原始字节）、惰性过期拒绝、非目标 owner 拒绝、重复 confirm 幂等、撤销后 revision 递增与旧 revision 判据失效、授权完整替换与事件条数、授权清单边界（未知 / 永不授予 / 身份维度不符）、老库重复初始化。

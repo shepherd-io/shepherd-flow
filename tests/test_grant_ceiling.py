@@ -229,8 +229,8 @@ def test_owner_role_in_one_project_does_not_authorize_another(flow_db):
 
 
 def test_scope_min_role_covers_the_whole_catalog():
-    """``SCOPE_MIN_ROLE`` 必须覆盖 ``SELF_SCOPES`` ∪ ``OWNER_SCOPES``（漏一项就是静默 fail closed）。"""
-    catalog = set(ownership.SELF_SCOPES) | set(ownership.OWNER_SCOPES)
+    """``SCOPE_MIN_ROLE`` 必须覆盖 ``GRANTABLE_SCOPES``（自洽 + owner 变体 + #395 开关型）。"""
+    catalog = set(ownership.GRANTABLE_SCOPES)
 
     assert set(grant_policy.SCOPE_MIN_ROLE) == catalog
     for scope, role in grant_policy.SCOPE_MIN_ROLE.items():

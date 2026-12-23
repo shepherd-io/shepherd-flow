@@ -276,6 +276,11 @@ SCOPE_MIN_ROLE: dict[str, str] = {
     "task:work:owner": "developer",
     "file:read:owner": "reporter",
     "file:write:owner": "developer",
+    # 开关型（#395 ``owner:delegate``）：它自己不映射任何 action，覆盖的是整张
+    # ``ACTION_OWNER_GRANT_SCOPE`` 的非 None 项 —— 其中最低的一档是 reporter
+    # （issue:read 类）。设置期按最低档粗筛：取最小值不会放宽任何一次实际调用，
+    # 运行时仍按 action 逐条判，且项目角色按 owner 算（见 ``flow/subjects``）。
+    "owner:delegate": "reporter",
 }
 
 
@@ -378,11 +383,36 @@ def has_action_grant(
 
     两步都是唯一口径：先按映射取作用域（``scope_for_action``），再按作用域自带的
     身份维度查授权行（``lookup_dimension``）—— 与运行时 gate 用的是同一条路径。
+
+    #395：``acting_as=owner`` 时再叠加**默认授权开关**（``owner:delegate``）——
+    存在该行即视为覆盖 owner 映射表里全部非 ``None`` 项。永不授予在上面就已经
+    ``scope is None`` 返回 ``False``，开关碰不到它；``self`` 维度不看这一行。
     """
     scope = scope_for_action(action, acting_as)
     if scope is None:
         return False
-    return has_scope(agent_uid, scope, lookup_dimension(scope, acting_as), grants=grants)
+    rows = grants if grants is not None else ownership.grant_rows_of(agent_uid)
+    if has_scope(agent_uid, scope, lookup_dimension(scope, acting_as), grants=rows):
+        return True
+    return owner_delegation_covers(rows, acting_as)
+
+
+def owner_delegation_covers(
+    grants: Iterable[ownership.Grant], acting_as: str = ACTING_AS_SELF
+) -> bool:
+    """默认授权开关是否覆盖这次动作的授权级（#395）。
+
+    判据只有两条：**这次是 ``acting_as=owner``** ＋ **授权表里有 ``(owner:delegate,
+    owner)`` 这一行**。后者用 :func:`identity_ownership.default_authorization_enabled`
+    判（唯一真源，不在这里再比一次字符串）。
+
+    它**只**覆盖 ``ACTION_OWNER_GRANT_SCOPE`` 的非 ``None`` 项（含退回 self 作用域的
+    几项）：永不授予（显式 ``None``）在调用点之前就已拒绝，项目角色 / owner 天花板
+    照旧逐条判，``self`` 维度永远不因这一行走近路。
+    """
+    if normalize_acting_as(acting_as) != ACTING_AS_OWNER:
+        return False
+    return ownership.default_authorization_enabled(grants)
 
 
 # ── 角色 → 所需 self 作用域（#147）────────────────────────────────────────
@@ -660,6 +690,7 @@ __all__ = [
     "min_role_for_scope",
     "missing_scopes_for_role",
     "normalize_acting_as",
+    "owner_delegation_covers",
     "parse_acting_as",
     "required_scopes_for_role",
     "role_meets_action",

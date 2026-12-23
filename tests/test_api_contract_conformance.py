@@ -109,6 +109,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "DELETE /v1/agents/{agentUid}/ownership",
         # #51 P5b · owner 自管授权（PUT 完整替换）
         "PUT /v1/agents/{agentUid}/ownership/grants",
+        # #395 · 默认授权开关（PUT，enabled 布尔）
+        "PUT /v1/agents/{agentUid}/ownership/default-authorization",
         # #110b · owner-tier 项目动作审批决定
         "POST /v1/projects/{projectId}/approval-requests/{approvalId}/decision",
         # #128 · 项目成员管理（PUT 添加/改角色、DELETE 撤销）
@@ -447,6 +449,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PUT",
         "/v1/agents/agent-missing/ownership/grants",
         {"grants": ["issue:read"], "expected_revision": 1},
+    ),
+    # #395 · 默认授权开关：样例主体是 agent 凭据 ⇒ 403 kind_not_human（不是 501）；
+    # 正面语义（开关 / 幂等 / 天花版权限 / 400 形状）由 test_api_ownership.py 覆盖。
+    "PUT /v1/agents/{agentUid}/ownership/default-authorization": (
+        "PUT",
+        "/v1/agents/agent-missing/ownership/default-authorization",
+        {"enabled": True},
     ),
     # #110b · owner-tier 项目动作审批决定：审批 id 不存在 ⇒ 404 approval_not_found；
     # 正面语义（批准恰好执行一次 / 拒绝不执行 / 幂等 / 409 / 过期 / human-only）

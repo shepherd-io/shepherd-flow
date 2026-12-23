@@ -1116,6 +1116,8 @@ def from_ownership_store_error(exc: BaseException) -> ApiError:
         ownership.CODE_INVALID_TTL: 400,
         ownership.CODE_INVALID_ACTOR_KIND: 400,
         ownership.CODE_INVALID_IDEMPOTENCY_KEY: 400,
+        # #395 · 默认授权开关的 enabled 不是布尔值（接口层先判一道 400，这是第二道）
+        ownership.CODE_INVALID_ENABLED: 400,
         ownership.CODE_UNKNOWN_SCOPE: 400,
         ownership.CODE_SCOPE_NOT_GRANTABLE: 400,
         ownership.CODE_ACTING_AS_MISMATCH: 400,

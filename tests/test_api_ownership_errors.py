@@ -26,6 +26,7 @@ from collections.abc import Mapping
 import pytest
 from _api_world import World, envelope_of
 
+from shepherd import identity_ownership as ownership
 from shepherd.api import errors as api_errors
 from shepherd.api.app import _command_error
 from shepherd.flow import commands as flow_commands
@@ -489,3 +490,82 @@ def test_expected_revision_required_is_400_and_distinct_from_conflict():
     assert error.details["reason"] == api_errors.CODE_EXPECTED_REVISION_REQUIRED
     assert error.code in api_errors.ENVELOPE_CODES
     assert api_errors.CODE_EXPECTED_REVISION_REQUIRED != api_errors.CODE_REVISION_CONFLICT
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  #395 · 默认授权开关（owner:delegate）的端到端效果
+# ══════════════════════════════════════════════════════════════════════
+#
+# 开关开了以后：带 ``X-Shepherd-Acting-As: owner`` 的请求在**没有** ``:owner`` 授权
+# 的情况下也放行；关掉立刻回到 ``grant_missing``；不带 header 的 self 请求一点不变；
+# 永不授予的动作照旧拒。
+
+
+def test_delegate_lets_the_agent_act_as_owner_without_per_scope_grants(world):
+    """开着开关 + 声明 owner 身份 ⇒ 建 Issue 成功（此前是 ``grant_missing``）。"""
+    _seed(world)
+    token = _agent(world, grants=(ownership.OWNER_DELEGATE_SCOPE,))
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "默认授权下代表 owner 建单"},
+        headers={ACTING_AS: "owner"},
+    )
+
+    assert response.status == 201, response.payload
+
+
+def test_delegate_without_the_header_is_still_grant_missing(world):
+    """开关不代替身份声明：不带 ``X-Shepherd-Acting-As`` ⇒ 按 self 判 ⇒ 没授权就是拒。"""
+    _seed(world)
+    token = _agent(world, grants=(ownership.OWNER_DELEGATE_SCOPE,))
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "不带身份声明的建单"},
+    )
+
+    assert response.status == 403, response.payload
+    assert envelope_of(response)["code"] == subjects.CODE_GRANT_MISSING
+
+
+def test_delegate_never_unlocks_a_never_grantable_action(world):
+    """永不授予（删项目）即使带着开关 + owner 身份也照拒。"""
+    _seed(world)
+    token = _agent(world, grants=(ownership.OWNER_DELEGATE_SCOPE,), role="owner")
+
+    response = _call(
+        world,
+        "DELETE",
+        f"/v1/projects/{PRJ}",
+        token=token,
+        body={"reason": "默认授权不该能删项目"},
+        headers={ACTING_AS: "owner"},
+    )
+
+    assert response.status == 403, response.payload
+    assert envelope_of(response)["code"] == subjects.CODE_GRANT_MISSING
+
+
+def test_delegate_off_returns_to_grant_missing_at_the_api(world):
+    """关掉开关（授权集合里没有 delegate 这一行）⇒ 同一条请求回到 403 ``grant_missing``。"""
+    _seed(world)
+    token = _agent(world, grants=("issue:read:owner",))
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={"title": "没开开关代表 owner 建单"},
+        headers={ACTING_AS: "owner"},
+    )
+
+    assert response.status == 403, response.payload
+    assert envelope_of(response)["code"] == subjects.CODE_GRANT_MISSING

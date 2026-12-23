@@ -265,7 +265,17 @@ def bind_agent(
 
 
 def _acting_as_of(scope: str) -> str:
-    """作用域自带身份维度（``:owner`` 后缀 ⇒ ``owner``，其余 ⇒ ``self``）。"""
+    """作用域自带身份维度（``:owner`` 后缀 ⇒ ``owner``，其余 ⇒ ``self``）。
+
+    #395：维度判据以 ``identity_ownership.scope_acting_as`` 为真源 —— 开关型作用域
+    ``owner:delegate`` 不带 ``:owner`` 后缀却属于 ``owner`` 维度，按后缀猜会把它写成
+    ``self`` 行，夹具就造不出「默认授权已开」的状态。
+    """
+    from shepherd.identity_ownership import scope_acting_as
+
+    dimension = scope_acting_as(str(scope))
+    if dimension:
+        return dimension
     return "owner" if str(scope).endswith(":owner") else "self"
 
 
