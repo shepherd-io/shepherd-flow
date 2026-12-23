@@ -649,6 +649,36 @@ answer 正文、memory-gate / review 回执、工具进度、CoT 思考卡**一�
 
 **验证**：`pytest tests/test_wake_subscription_poller.py tests/test_notify_subscriptions.py -q`。
 
+### 8.7 同回合重复回复：工具已发到本 chat ⇒ final 文本抑制（#358）
+
+**问题**：人类飞书回合里，模型既调 `send_message(target='origin', …)` 成功发到当前 chat，
+又产出 final assistant text ⇒ **同一 chat 连发两条近似回复**（两条是两次生成，不是重试）。
+
+**做法（回合级出站记录，真源只有一处）**：
+
+- **写点**：`tools/send_message.py::_feishu_send_id` —— 飞书出站**唯一出口**，且**只在发送
+  成功之后**（`message_id` 非空）调 `note_round_feishu_outbound(chat_id)`；记的是**已解析的
+  真实目标 chat**，不是 `target` 字符串。发送失败 ⇒ **不记**。
+- **记录**：`_round_outbound_chats`（contextvar，值为**可变 set**）。用可变对象而非重绑
+  frozenset：agent loop 的并行工具组跑在 `asyncio.create_task` 子上下文（子上下文里
+  `ContextVar.set` 的绑定不回流父上下文，但对同一 set 的 `add` 两边都看得见）。
+- **回合边界**：`flute_closure.begin_human_round()` / `note_round_inbound()` 每回合**换新
+  对象**；`end_human_round()` / `end_round()` 清空（`finally` 路径 ⇒ 异常与取消同样清）——
+  只在本回合生效，下一回合（没调工具）final 文本照常投递。
+- **读点（唯一）**：`gateway/core.py::_process_for_profile` ⑥ Deliver ——
+  `_final_text_already_sent(chat_id, response, envelope)` 命中 ⇒ **抑制 final 文本投递**，
+  结果标 `final_text_suppressed=True`；正文仍留在 `result['response']`（落库 / 台账不丢）。
+- **不抑制的情形（宁可多投一条，不吞答案）**：本轮没发 / 发到**别的** chat / 工具发送失败
+  / 判据层异常 / **异常出口**（`_envelope` 非空或 agent error 文本 —— 那是诊断信息，
+  不是「重复的回答」，口径同 ⑥「异常出口不加 ✅」）。
+- **牧笛回合不动**：只在 human 回合记录与查（`round_origin() != ROUND_HUMAN` ⇒ 不记不判）；
+  牧笛回合的回话抑制仍归 `suppress_reply` / `declare_closure`。
+- **提示词侧**：`send_message` 工具描述写明「人类飞书回合的 final 文本会自动投递；同回合
+  成功发到同一 chat 会抑制重复的 final 文本；对同一 chat 再调一次仍会重复发送」。
+
+**验证**：`pytest tests/test_feishu_round_outbound_dedup.py -q`（真 `GatewayCore.process`
+＋ 真工具 handler ＋ 真 `DeliveryEngine` ＋ 记下出站的假适配器）。
+
 ---
 
 ## 九、代码位置

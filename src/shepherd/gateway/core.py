@@ -766,6 +766,33 @@ def _with_speaker(message: dict) -> dict:
     return out
 
 
+def _final_text_already_sent(chat_id: str, response: str = "", envelope: str = "") -> bool:
+    """本回合 ``send_message`` 是否已成功发到这个 chat（GitHub #358）.
+
+    final 文本投递前的**唯一判据**：同一 human 回合里模型既调 ``send_message`` 成功
+    发到当前 chat、又产出 final assistant text ⇒ 同一 chat 会连发两条近似回复。
+    已发过 ⇒ 抑制 final 文本投递（正文仍留在 ``result["response"]`` 供落库 / 台账）。
+
+    🔴 **异常出口（预算耗尽 / 中断 / agent 异常）不抑制**：那些正文不是「重复的
+    回答」，是诊断信息（「跑到一半被切断」必须让人看得见，口径同 ⑥ 的「异常出口
+    不加 ✅」）。判据收在这里而不是调用点，免得两处各判一遍。
+
+    真源 = 工具层的回合记录（``tools.send_message.round_feishu_outbound_sent``）——
+    网关不另建「本轮发过哪些 chat」的表：写点只有一处（``_feishu_send_id`` 发送
+    成功之后），读也只在这里。判据层故障 ⇒ 不抑制（照常投递）：抑制错了会丢模型
+    正文，宁可多投一条也不吞答案。
+    """
+    if envelope or _is_agent_error_text(response):
+        return False
+    try:
+        from shepherd.tools.send_message import round_feishu_outbound_sent
+
+        return bool(round_feishu_outbound_sent(chat_id))
+    except Exception as exc:  # noqa: BLE001 - 判据层故障 ⇒ 不抑制
+        logger.debug("GatewayCore: final-text suppression probe failed: %s", exc)
+        return False
+
+
 # ═══════════════════════════════════════════════════════
 # SessionManager
 # ═══════════════════════════════════════════════════════
@@ -3797,9 +3824,14 @@ class GatewayCore:
             outcome = PROCESSING_FAILURE
             raise  # 崩溃兜底（补存 user 消息）已在 pipeline 内完成；此处仅定 outcome
         finally:
-            await self._run_processing_hook(
-                "on_processing_complete", msg, outcome
-            )
+            try:
+                await self._run_processing_hook(
+                    "on_processing_complete", msg, outcome
+                )
+            finally:
+                # 回合边界清理（含异常 / 取消路径）：本回合的入站归属与出站记录
+                # 一律清空（GitHub #358）—— 牧笛回合不动作（收尾归 finalize_round）。
+                flute_closure.end_human_round()
         return results
 
     # ── 分身（具现）接线 · Avatar (incarnation) wiring ────────────────
@@ -5115,13 +5147,28 @@ class GatewayCore:
                     what="agent response", kind=KIND_RESPONSE,
                 )
             else:
-                send_results = await self.delivery.deliver(
-                    self.adapter, msg.chat_id, result["response"], kind=KIND_RESPONSE
-                )
-                failed = [r for r in send_results if not r.success]
-                if failed:
-                    for fr in failed:
-                        result["warnings"].append(f"Delivery failed: {fr.error}")
+                # GitHub #358: 同一 human 回合里 ``send_message`` 已成功发到这个
+                # chat ⇒ **抑制 final 文本投递**（否则同一 chat 连发两条近似回复：
+                # 两条是两次生成，不是重试）。未发送 / 不同 chat / 工具发送失败
+                # ⇒ 照常投递（记录只在发送成功后写入，见 ``tools/send_message``）。
+                if _final_text_already_sent(
+                    msg.chat_id, result["response"], _envelope
+                ):
+                    result["final_text_suppressed"] = True
+                    print(
+                        f"[gateway] ⏭️ final text suppressed — 本回合 send_message "
+                        f"已成功发到 {msg.chat_id}（GitHub #358）"
+                        f" (profile={profile_id}, chars={len(result['response'])})",
+                        flush=True,
+                    )
+                else:
+                    send_results = await self.delivery.deliver(
+                        self.adapter, msg.chat_id, result["response"], kind=KIND_RESPONSE
+                    )
+                    failed = [r for r in send_results if not r.success]
+                    if failed:
+                        for fr in failed:
+                            result["warnings"].append(f"Delivery failed: {fr.error}")
 
         # ── 回合收尾落账（GitHub #172 / #333）───────────────────────────────
         # 放在本函数唯一出口：所有响应整形（空回复解释 / 异常信封 / 完成前缀）

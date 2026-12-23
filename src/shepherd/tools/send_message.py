@@ -14,6 +14,12 @@ Unified messaging tool — use target prefix to route:
 
 未注入（CLI / 定时进程 / 单测）⇒ 回落原有直发路径，行为逐字不变
 ⇒ 新增层**可摘除**。
+
+**回合级出站记录（GitHub #358）**：人类飞书回合里，``send_message`` 成功发到某个
+chat ⇒ 该 chat 记入本回合的集合（:func:`note_round_feishu_outbound`）；网关投递
+final assistant text 之前查这份记录（:func:`round_feishu_outbound_sent`），已发过
+就**抑制 final 文本投递**（同一 chat 不再连发两条近似回复）。记录随回合边界清空
+（:func:`note_round_inbound` 换新对象 / :func:`end_round` 清空），只在本回合生效。
 """
 
 from __future__ import annotations
@@ -76,7 +82,12 @@ async def _feishu_send_id(chat_id: str, content: str) -> tuple[str, str]:
             return "", str(exc)
         for result in results or []:
             if getattr(result, "success", False):
-                return getattr(result, "message_id", "") or "", ""
+                msg_id = getattr(result, "message_id", "") or ""
+                if msg_id:
+                    # 成功出站 ⇒ 记入本回合记录（GitHub #358：final 文本据此抑制重复
+                    # 投递）。记的是**已解析的真实目标** chat_id，不是 target 字符串。
+                    note_round_feishu_outbound(chat_id)
+                return msg_id, ""
         error = next(
             (getattr(r, "error", "") for r in (results or []) if getattr(r, "error", "")),
             "",
@@ -93,7 +104,10 @@ async def _feishu_send_id(chat_id: str, content: str) -> tuple[str, str]:
         return "", str(exc)
     except Exception as exc:
         return "", str(exc)
-    return str(result.get("data", {}).get("message_id", "unknown")), ""
+    msg_id = str(result.get("data", {}).get("message_id", "unknown"))
+    if msg_id:
+        note_round_feishu_outbound(chat_id)
+    return msg_id, ""
 
 
 async def _feishu_out(chat_id: str, content: str) -> str:
@@ -397,6 +411,25 @@ _round_origin: contextvars.ContextVar[str] = contextvars.ContextVar(
     "shepherd_flute_round_origin", default=""
 )
 
+#: 本回合「已成功出站」的飞书会话集合（回合级 outbound 记录 · GitHub #358）·
+#: Feishu chats already delivered in the current round.
+#:
+#: 治的病：人类飞书回合里，模型既调 ``send_message`` 成功发到当前 chat、又产出
+#: final assistant text ⇒ 同一 chat 连发两条近似回复（两次生成，不是重试）。
+#: final 文本投递前查这份记录：该 chat 本轮已发过 ⇒ **抑制 final 文本投递**
+#: （``gateway/core.py::_process_for_profile`` ⑥ Deliver）。
+#:
+#: 🔴 值是**可变 set 对象**，不是「换一个 frozenset 绑到 ContextVar」：
+#:    工具在 agent loop 的并行工具组里跑在 ``asyncio.create_task`` 的**子上下文**
+#:    （``core/loop.py``）—— 子上下文里 ``ContextVar.set`` 的绑定**不回流**父上下文，
+#:    但对**同一个 set 对象**的 ``add`` 两边都看得见（上下文复制共享对象引用）。
+#:    ⇒ 回合边界建对象（:func:`note_round_inbound`），工具 ``add``，final 投递前查。
+#: 🔴 只在 human 回合记录（:func:`note_round_feishu_outbound` 判 ``round_origin``）——
+#:    牧笛回合的回话抑制归 ``suppress_reply`` / ``declare_closure``，那份语义不动。
+_round_outbound_chats: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar(
+    "shepherd_round_outbound_chats", default=None
+)
+
 #: story 锚点 · 按**会话**索引（``(规范对端键, 会话号) → story_id``）—— 首选；
 #: `_pending_story_id` 是会话未知时的兜底。
 _pending_story_id_by_conv: dict[tuple[str, str], str] = {}
@@ -446,6 +479,9 @@ def note_round_inbound(
     _round_peer.set(peer_key)
     _round_conversation.set(conv)
     _round_origin.set(str(origin or "").strip())
+    # 回合级出站记录：新回合一律换**新对象** ⇒ 上一回合的记录绝不会被本轮当成自己的
+    # （GitHub #358；工具在子上下文里 add 的就是这个对象）。
+    _round_outbound_chats.set(set())
 
 
 def end_round() -> None:
@@ -453,6 +489,7 @@ def end_round() -> None:
     _round_peer.set("")
     _round_conversation.set("")
     _round_origin.set("")
+    _round_outbound_chats.set(None)
 
 
 def round_origin() -> str:
@@ -462,6 +499,58 @@ def round_origin() -> str:
     不另存一份）—— 读到的是**本线程 / 本任务**上下文的那个值，不是别的回合的值。
     """
     return _round_origin.get() or ""
+
+
+def note_round_feishu_outbound(chat_id: str) -> bool:
+    """记「本回合已成功出站到这个飞书会话」（GitHub #358）· Record an egress.
+
+    写点 = 飞书出站**唯一出口** :func:`_feishu_send_id`，且**只在发送成功后**
+    （``message_id`` 非空）—— 发送失败**不记** ⇒ final 文本照常投递，不静默吞掉失败。
+
+    只在 **human 回合**记：牧笛回合的回话抑制是 ``suppress_reply`` /
+    ``declare_closure`` 那一套，本记录不碰它，也不改它的语义。
+
+    Args:
+        chat_id: **真实出站目标** —— ``_feishu_send_id`` 拿到的那个已解析好的
+            chat id（``origin`` / ``home`` / ``feishu:`` 前缀都已剥好）；不是拿
+            ``target`` 字符串猜的（投递结果 ``SendResult`` 里也没有 chat id 字段）。
+
+    Returns:
+        ``True`` —— 已记入本回合记录；``False`` —— 没记（非 human 回合 /
+        没有回合边界 / chat_id 为空）。
+    """
+    chat = str(chat_id or "").strip()
+    if not chat:
+        return False
+    from shepherd import flute_closure
+
+    if round_origin() != flute_closure.ROUND_HUMAN:
+        return False
+    chats = _round_outbound_chats.get()
+    if chats is None:
+        return False  # 没有回合边界（直接调用 / 单测）⇒ 不记
+    chats.add(chat)
+    return True
+
+
+def round_feishu_outbound_sent(chat_id: str) -> bool:
+    """本回合 final 文本是否该被抑制 · Suppress the duplicate final text?
+
+    唯一读口 = ``gateway/core.py::_process_for_profile`` 的 ⑥ Deliver（final 文本
+    投递前）。判据 = 该 chat 本回合已由 ``send_message`` 成功发过。
+
+    只在 human 回合成立；判不出 / 牧笛回合 / 没有记录 / 不同 chat ⇒ ``False``
+    （照常投递 final 文本）。
+    """
+    chat = str(chat_id or "").strip()
+    if not chat:
+        return False
+    from shepherd import flute_closure
+
+    if round_origin() != flute_closure.ROUND_HUMAN:
+        return False
+    chats = _round_outbound_chats.get()
+    return bool(chats and chat in chats)
 
 
 
@@ -1141,6 +1230,15 @@ send_message: dict[str, Any] = {
         "For Flute: flute_type=chat (FYI), task (multi-round), query (one-shot ask), feedback (ask a question, wait for reply), reply (answer a feedback). "
         "🚫 收尾（deliver / answer / done）**不能用本工具直发**（本地拒绝）—— "
         "用 `declare_closure` 声明，由框架在回合边界写出一次。"
+        "Human Feishu round: your FINAL assistant text is auto-delivered to the "
+        "current chat — do NOT call send_message(target='origin') just to repeat that "
+        "answer. A successful send_message to the same chat in this round suppresses "
+        "the duplicate final-text delivery; calling send_message to that chat AGAIN "
+        "still sends another message, so do so only to intentionally replace or "
+        "supplement it. "
+        "人类飞书回合：final 文本会自动投递到当前会话，不要为了重复同一个回答再调 "
+        "send_message(target='origin')；同回合成功发到同一 chat 后，重复的 final 文本"
+        "投递会被抑制。对同一 chat 再调一次仍会重复发送，除非有意替换/补充。"
         "🚫 Flute iron rule: ONLY send final results, NEVER send intermediate progress "
         "(e.g. 'I will do X', 'running command Y', 'waiting for results'). "
         "Those are LLM internal monologue — the receiver doesn't need them. "
@@ -1153,7 +1251,10 @@ send_message: dict[str, Any] = {
                 "type": "string",
                 "description": "Target — 'flute:agent_id' for Flute, 'feishu:chat_id' for Feishu, or chat_id directly. "
                 "Use target='origin' (or 'home') to auto-route the message back to wherever the "
-                "current conversation started (return-to-origin: human Feishu chat / initiating Flute agent / home_channel).",
+                "current conversation started (return-to-origin: human Feishu chat / initiating Flute agent / home_channel). "
+                "In a human Feishu round the final assistant text is auto-delivered to the current "
+                "chat; a successful send to the same chat suppresses that duplicate final delivery "
+                "for this round only (another message to the same chat still sends again).",
             },
             "message": {
                 "type": "string",
