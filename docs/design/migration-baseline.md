@@ -84,6 +84,7 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
   - **0.5.1 schema 增量（已落地）**：flow.db 迁移 `060_claim_identity.sql` —— 两列：`projects.claim_identity TEXT NOT NULL DEFAULT 'agent'`（项目级 claim 身份策略：`agent` 默认旧行为 / `owner` 代领；#378）与 `task_claims.on_behalf_uid TEXT NOT NULL DEFAULT ''`（owner 代领时的责任 owner 快照；`claim.uid` 仍是智能体凭据 uid）。无 CHECK（写侧 `flow/claim_identity.py` 校验、读侧缺列 / 脏值兜底 `agent` / 空串），不新增索引；`on_behalf_uid` 同时写在 `CREATE TABLE task_claims` 表尾（新鲜库与老库列序一致），两列都登记进 `flow/db.py::_RUNTIME_COLUMN_DDL`。
   - **0.5.2 无 schema 增量（已落地）**：flow latest 仍 **060**、runtime latest 仍 **035**、升级支持基线仍 **043**（0.2.0）；不加 flow 迁移文件、不改 `schema_baseline` 常量。身份账本新增列 `identities.nickname`（#386）由写侧 `identity_store._ensure_schema()` 幂等自愈（含并发 `duplicate column name` 兜底），只读路由不建库 / 不 ALTER、老库缺列读回空串 —— **不占 flow 迁移号**，也不进 `src/shepherd/migrations/`。
   - **0.5.3 schema 增量（已落地）**：flow.db 迁移 `061_phase_revision.sql` —— 一列：`flow_phases.revision INTEGER NOT NULL DEFAULT 1`（#401：Phase 标题可编辑所需的乐观锁版本号，`PATCH /v1/phases/{phaseId}` 的 `If-Match` 判据）。无 CHECK（计数器不是枚举）、无索引、无回填、无触发器；新库与老库列序一致 ⇒ 该列**只在** `flow/db.py::_RUNTIME_COLUMN_DDL` 声明（照 023 `flow_tasks.revision` 先例，不写进 `CREATE TABLE`）。默认 **1**（刻意不同于 `flow_tasks.revision` 的 0）⇒ 存量阶段与新建阶段同值，首次成功编辑后为 2；读面缺列时兜底成 1。runtime latest 仍 **035**、升级支持基线仍 **043**。
+  - **0.5.4 无 schema 增量（已落地）**：flow latest 仍 **061**、runtime latest 仍 **035**、升级支持基线仍 **043**（0.2.0）；不加 flow 迁移文件、不改 `schema_baseline` 常量。新增的独立 `reopen` 状态是 `issues.status` 的一个取值 —— 该列无 CHECK（状态是数据不是 schema），不占迁移号；#406 的责任身份判定改的是迁移语义（判定谁可以调），表结构逐字不变。
 
 ## 五、验证
 

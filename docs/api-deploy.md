@@ -586,6 +586,30 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.18 升级到 0.5.4
+
+0.5.4 是 0.5.3 之上的 Issue 状态责任身份版本：Issue 状态迁移改由**责任身份**判定（全局规则，无项目开关）—— `start` / `resolve` 要求 `developer` 是当前经办人或活跃 Task claim 持有者，`review` / `qa` 要求是当前 `reviewer_uid` / `qa_uid`，`confirm` 要求是 `issues.owner`；项目 `maintainer` / `owner` 不受责任身份限制（#406、PR #409）。同时新增 `open -> resolved` 直接收口入口，以及独立 **`reopen`** 状态（`rework` / 确认打回 / `append_task` 自动重开统一落 `reopen`）。**无 schema 增量**：flow latest 仍 **061**，runtime latest 仍 **035**，升级支持基线仍 **043**（0.2.0）。不新增 `config.yaml` 键、环境变量或 Python 依赖。完整说明见 [releases/v0.5.4.md](releases/v0.5.4.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.5.3 = 061，0.5.4 仍 = 061。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚只需换回 0.5.3 包）。
+3. **没有迁移要跑。** flow.db 与 runtime.db 都无新迁移：0.5.4 不改表、不加列、不加索引 —— `reopen` 是 `issues.status` 的一个取值，该列无 CHECK（状态是数据不是 schema）；`MIN_SUPPORTED_SCHEMA` 仍 43，flow / runtime latest 仍 061 / 035。升级窗口与真实 tag 复验见 [migration-baseline.md](design/migration-baseline.md)。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.5.4`。
+5. **不需要新配置。** 无新增 `config.yaml` 键、无新增环境变量、无新增 Python 依赖。
+6. **新 API 面与新参数（升级前知会）：**
+   - `POST /v1/issues/{issueId}/transitions` 的 `actionKey=resolve` 现在接受 `open` Issue（`open -> resolved`，以前 `invalid_transition`）；完成守卫不变（必需 Task 全 `resolved`、必需联调 Gate `pass`）。`open` 的 `available_actions` 现在列 `start` + `resolve`。
+   - 词表新增 `reopen` 状态：该状态的 `available_actions` 只有 `start` / `resolve`（无 `confirm`）；`resolved` / `reviewed` / `accepted` 上 `reopen` 动作的目标状态改为 `reopen`。
+   - 门禁判定（`POST /v1/issues/{issueId}/review` / `/qa`）回执与事件 payload 新增 `authz_action`（`issue:gate_decide` / `issue:review_own` / `issue:qa_own`）；`decided_by` 记实际下判人（`maintainer` / `owner` 旁路时不冒用槽位持有人）。
+   - 完成确认（`actionKey=confirm`）回执与事件 payload 新增 `authz_action`（`issue:confirm_verifier` / `issue:confirm_owner` / `issue:confirm_maintainer`）与 `confirmed_by`；打回（`actionKey=reopen`）回执与 payload 新增 `authz_action`（`issue:reopen_reviewer` / `issue:reopen_qa` / `issue:reopen_maintainer`）与 `reopened_by`。
+   - 授权面新增两个条件动作 `issue:review_own` / `issue:qa_own`（developer 档，条件 = 当前 `issues.reviewer_uid` / `issues.qa_uid`），进 `ACTION_MIN_ROLE` / `OWN_CONDITION_ACTIONS` / `SLOT_RESPONSIBILITY_ACTIONS` / `grant_policy`（`task:work` / `task:work:owner`）。
+7. **行为变化：** `start` / `resolve` 不再能只凭 developer 角色做 —— developer 必须是当前 `issues.assignee` 或该 Issue 下活跃 Task claim 持有者；`review` / `qa` 的 developer 必须是当前 `reviewer_uid` / `qa_uid`（否则 403 `forbidden_role` / `not_reviewer` / `not_qa`）；`confirm` 先走原 Verifier / 人类 Issue owner 路径（逐字不变），仅当被「你不是这条确认链上的人」拒绝（`verifier_required` / `not_verifier` / `human_owner_required` / `human_confirmation_required`）时由责任身份分支兜底：项目 `maintainer` / `owner` 或 `developer` 且是 `issues.owner`，不伪造 `verifier_uid`，不放宽 `self_acceptance` / `owner_unknown`；`open` / `in_progress` / `reopen` 仍不能直接 done（`invalid_transition`）。`rework`（review / qa）、确认打回、`append_task` 自动重开的落点由 `in_progress` 改为 `reopen`：`reopen_count + 1`、旧快照门禁 `pass` 失效、`resolved_at_ms` 保留；`reopen` 可 `start` 回 `in_progress` 或 `resolve` 到 `resolved`，不能直接 `confirm`。`accepted -> reopen` 保持原 Verifier / 人类 owner 路径（不开放责任身份分支）。归档把 `reopen` 归未完成档；`story flow` 的 progress advance 也能从 `reopen` 起 Issue。比较的是生效身份（`acting_as` 生效后的 uid）；`refused` / `archive` 不在本次范围。0.5.3 的边界不变。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.5.4；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
