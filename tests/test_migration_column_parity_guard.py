@@ -4,8 +4,10 @@
 ---------------------------------
 ``cron_jobs`` 这张表有**两个 schema 写手**：
 
-1. ``src/shepherd/migrations/017|018|019_*.sql`` —— 版本化迁移，是「新鲜安装与测试」
-   的权威，形态是裸 ``ALTER TABLE cron_jobs ADD COLUMN …``；
+1. 版本化迁移 —— ``src/shepherd/migrations/017|018|019_*.sql``（历史列）以及
+   ``src/shepherd/migrations-runtime/`` 里运行时载体专属的迁移
+   （``036_cron_execution_limits.sql``，见 docs/ADR.md 2026-11-26 条），形态是裸
+   ``ALTER TABLE cron_jobs ADD COLUMN …``；
 2. ``src/shepherd/cron/storage.py::_ADDED_JOB_COLUMNS`` —— 生产 runtime.db 的**幂等自愈**
    声明表（``ensure_schema()`` 按它补列），这条路径**故意**不走 ``MigrationRunner``。
 
@@ -36,13 +38,17 @@ from __future__ import annotations
 
 import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from shepherd.cron.storage import _ADDED_JOB_COLUMNS
 
-#: 迁移真源目录（版本化迁移文件）
-MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "src" / "shepherd" / "migrations"
+#: 迁移真源目录（版本化迁移文件）：合并视图目录 + 运行时载体专属目录
+MIGRATIONS_ROOT = Path(__file__).resolve().parent.parent / "src" / "shepherd"
+MIGRATIONS_DIRS: tuple[Path, ...] = (
+    MIGRATIONS_ROOT / "migrations",
+    MIGRATIONS_ROOT / "migrations-runtime",
+)
 
 #: 被守卫的表 —— 两个写手共同落笔的那张
 GUARDED_TABLE = "cron_jobs"
@@ -69,25 +75,30 @@ def _norm(decl: str) -> str:
 
 
 def column_drift(
-    migrations_dir: Path,
+    migrations_dir: Path | Sequence[Path],
     declared: Mapping[str, str],
     *,
     table: str = GUARDED_TABLE,
 ) -> list[str]:
-    """返回两本真源的漂移清单（空 = 一致）。**不抛异常**，便于自证用例断言内容。"""
+    """返回两本真源的漂移清单（空 = 一致）。**不抛异常**，便于自证用例断言内容。
+
+    ``migrations_dir`` 可以是单个目录或目录序列（合并视图目录 + 运行时载体目录）。
+    """
+    dirs = (migrations_dir,) if isinstance(migrations_dir, Path) else tuple(migrations_dir)
     added: dict[str, str] = {}
     renamed_to: set[str] = set()
 
-    for path in sorted(migrations_dir.glob("*.sql")):
-        text = path.read_text(encoding="utf-8")
-        for match in _ADD_COLUMN_RE.finditer(text):
-            if _unquote(match.group("table")) != table:
-                continue
-            added[_unquote(match.group("column"))] = _norm(match.group("decl"))
-        for match in _RENAME_COLUMN_RE.finditer(text):
-            if _unquote(match.group("table")) != table:
-                continue
-            renamed_to.add(_unquote(match.group("new")))
+    for directory in dirs:
+        for path in sorted(directory.glob("*.sql")):
+            text = path.read_text(encoding="utf-8")
+            for match in _ADD_COLUMN_RE.finditer(text):
+                if _unquote(match.group("table")) != table:
+                    continue
+                added[_unquote(match.group("column"))] = _norm(match.group("decl"))
+            for match in _RENAME_COLUMN_RE.finditer(text):
+                if _unquote(match.group("table")) != table:
+                    continue
+                renamed_to.add(_unquote(match.group("new")))
 
     issues: list[str] = []
     for column, decl in sorted(added.items()):
@@ -112,7 +123,7 @@ def column_drift(
 
 def test_migrations_and_selfheal_declarations_agree() -> None:
     """两本真源必须逐列一致（列名 + 声明）。任一边单独改动 ⇒ 本用例红。"""
-    issues = column_drift(MIGRATIONS_DIR, _ADDED_JOB_COLUMNS)
+    issues = column_drift(MIGRATIONS_DIRS, _ADDED_JOB_COLUMNS)
     assert not issues, (
         f"迁移文件与 cron/storage.py::_ADDED_JOB_COLUMNS 对 {GUARDED_TABLE} 的声明已漂移：\n  "
         + "\n  ".join(issues)
@@ -120,11 +131,17 @@ def test_migrations_and_selfheal_declarations_agree() -> None:
     )
 
 
-def _copy_migrations(dst: Path) -> Path:
-    """把真实迁移目录整份复制到 tmp，供「植入漂移」用（绝不改真源）。"""
-    target = dst / "migrations"
-    shutil.copytree(MIGRATIONS_DIR, target)
-    return target
+def _copy_migrations(dst: Path) -> tuple[Path, ...]:
+    """把真实迁移目录整份复制到 tmp，供「植入漂移」用（绝不改真源）。
+
+    合并视图目录与运行时载体目录都复制，保持与 :data:`MIGRATIONS_DIRS` 同构。
+    """
+    targets: list[Path] = []
+    for index, source in enumerate(MIGRATIONS_DIRS):
+        target = dst / f"migrations-{index}"
+        shutil.copytree(source, target)
+        targets.append(target)
+    return tuple(targets)
 
 
 def test_guard_detects_planted_declaration_drift(tmp_path: Path) -> None:
@@ -132,7 +149,7 @@ def test_guard_detects_planted_declaration_drift(tmp_path: Path) -> None:
     pristine = _copy_migrations(tmp_path)
     assert column_drift(pristine, _ADDED_JOB_COLUMNS) == []  # 还原 = 绿
 
-    victim = pristine / "019_cron_story_orchestration.sql"
+    victim = pristine[0] / "019_cron_story_orchestration.sql"
     original = victim.read_text(encoding="utf-8")
     victim.write_text(
         original.replace(
@@ -160,7 +177,7 @@ def test_guard_detects_column_only_in_selfheal(tmp_path: Path) -> None:
 def test_guard_detects_column_only_in_migration(tmp_path: Path) -> None:
     """自证有效（3/3）：迁移多补一列（自愈没声明）⇒ 必红。"""
     pristine = _copy_migrations(tmp_path)
-    victim = pristine / "019_cron_story_orchestration.sql"
+    victim = pristine[0] / "019_cron_story_orchestration.sql"
     victim.write_text(
         victim.read_text(encoding="utf-8")
         + "\nALTER TABLE cron_jobs ADD COLUMN planted_only_in_migration TEXT;\n",
@@ -168,3 +185,12 @@ def test_guard_detects_column_only_in_migration(tmp_path: Path) -> None:
     )
     issues = column_drift(pristine, _ADDED_JOB_COLUMNS)
     assert any("planted_only_in_migration" in issue for issue in issues), issues
+
+
+def test_guard_sees_runtime_carrier_migrations(tmp_path: Path) -> None:
+    """运行时载体目录（migrations-runtime/036）里的补列同样参与比对 ⇒ 必有来源。"""
+    pristine = _copy_migrations(tmp_path)
+    runtime_dir = pristine[1]
+    assert any("cron_jobs" in p.read_text(encoding="utf-8") for p in runtime_dir.glob("*.sql"))
+    issues = column_drift(pristine, _ADDED_JOB_COLUMNS)
+    assert not issues, issues

@@ -770,7 +770,7 @@ class TestSurface:
         assert "owner" not in props and "created_by" not in props
         assert "changed_by" not in props
         assert sorted(C.ACTIONS) == sorted(
-            ["list", "show", "create", "update", "enable", "disable", "remove"]
+            ["list", "show", "create", "update", "enable", "disable", "remove", "renew"]
         )
 
     async def test_locale_switch_changes_message_language(self):

@@ -31,6 +31,7 @@
     "project.create": "创建项目",
     "project.delete": "删除项目",
     "cron.remove": "删除定时任务",
+    "cron.renew": "续期定时任务",
     "self.process": "终止进程"
   };
 
