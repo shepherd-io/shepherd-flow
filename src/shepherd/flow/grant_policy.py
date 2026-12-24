@@ -164,6 +164,8 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     "issue:append_task_own": "task:work",
     "task:cancel_own": "task:work",
     "task:refuse_own": "task:work",
+    # 0.5.3 · #401：改 Task 的 title 是「改自己的活」，与领活同域（task:work）
+    "task:update_own": "task:work",
     # ── maintainer 档：调度 / 改状态 / 版本管理 ──
     # 读全项目任务（不是自己的那些）需要 task:manage —— 与派发同域：
     # 「能看整张板」本身就是管理面权限，不是 read_own。
@@ -225,6 +227,8 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     "issue:append_task_own": "task:work:owner",
     "task:cancel_own": "task:work:owner",
     "task:refuse_own": "task:work:owner",
+    # 0.5.3 · #401：owner 变体与 self 同域（task:work:owner）
+    "task:update_own": "task:work:owner",
     # 无 owner 变体 ⇒ 退回 self 作用域
     "project:read": "project:read",
     "version:read": "project:read",

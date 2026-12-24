@@ -53,6 +53,13 @@ Phase 结构此前只有两条隐性规则：
   解锁只看边，避免「分组名」变成第二套偏序。
 - `join_policy`：汇合口径，当前只有 `all`（全部入边完成才解锁）。
 
+`flow_phases.revision`（061 · 0.5.3 · #401）：阶段标题编辑的乐观锁版本号，
+`INTEGER NOT NULL DEFAULT 1`。只在 `_RUNTIME_COLUMN_DDL` 声明（照 023
+`flow_tasks.revision` 先例，不写进 `CREATE TABLE`），写入由
+`PATCH /v1/phases/{phaseId}`（`flow/commands.py::update_phase_title`）显式
+`revision = revision + 1` + `WHERE id = ? AND revision = ?` 的 CAS；读面
+`IssueDetail.phases[].revision` 缺列兜底 1。不参与解锁，也不进阶段图推导。
+
 ## 四、推导规则（`src/shepherd/flow/phase_graph.py`）
 
 按 `depends_on` 出拓扑序（同层保持 `sequence` 顺序），逐个阶段算「应然状态」：

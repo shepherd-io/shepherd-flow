@@ -91,6 +91,10 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "issue:append_task_own": "developer",
     "task:cancel_own": "developer",
     "task:refuse_own": "developer",
+    # 0.5.3 · #401：改 Task 的 title（PATCH /v1/tasks/{taskId}）。同样「改自己的活」
+    # 域（task:work）；条件是「这个 Task 是不是你的」（该 Task 的 assignee / 活跃 claim
+    # 持有者 / Issue 经办人），维护者走 ``task:update_status`` 原路径。
+    "task:update_own": "developer",
     # maintainer
     "task:read": "maintainer",
     "task:dispatch": "maintainer",
@@ -135,6 +139,8 @@ OWN_CONDITION_ACTIONS: frozenset[str] = frozenset(
         "issue:append_task_own",
         "task:cancel_own",
         "task:refuse_own",
+        # 0.5.3 · #401 Task 标题编辑（条件同 task:cancel_own，另加「该 Task 的 assignee」）
+        "task:update_own",
     }
 )
 
@@ -147,8 +153,16 @@ CLAIM_GRANTED_ACTIONS: frozenset[str] = frozenset(
         "issue:append_task_own",
         "task:cancel_own",
         "task:refuse_own",
+        "task:update_own",
     }
 )
+
+#: 还能由「**该 Task 自己的 assignee**」满足条件的动作（0.5.3 · #401）。
+#:
+#: 与 ``CLAIM_GRANTED_ACTIONS`` 分开列：那条说的是 Issue 级身份（Issue 经办人 /
+#: 活跃 claim 持有者），这一条说的是 Task 级身份（``flow_tasks.assignee == 我``）。
+#: 只对标题编辑开放 —— 改一行字是「改自己的活」，取消别人的 Task 不该因此放宽。
+TASK_ASSIGNEE_GRANTED_ACTIONS: frozenset[str] = frozenset({"task:update_own"})
 
 # ── 稳定错误码（Decision.code / AuthzError.code，不可复用）──
 
@@ -631,12 +645,42 @@ def _holds_active_claim(
     return row is not None
 
 
+def _is_task_assignee(
+    conn: sqlite3.Connection | None, task_id: str, issue_id: str, uid: str
+) -> bool:
+    """``uid`` 是不是 ``task_id`` 那条 Task 的当前 ``assignee``（0.5.3 · #401）。
+
+    三条 fail closed 纪律：
+
+    * ``task_id`` 空 / 表缺失 / 查询异常 ⇒ ``False``（不猜「大概是你的」）；
+    * Task 必须**属于 ``issue_id`` 那条 Issue** —— 传错 issue 时不能被别的 Issue
+      下的同 uid assignee 满足条件（条件判定要落到同一个对象上）；
+    * ``assignee`` 空串（未派 / 已 decline）与「派给了别人」同判：都不是你。
+    """
+    if conn is None or not task_id or not issue_id or not uid:
+        return False
+    if not guard.has_table(conn, "flow_tasks"):
+        return False
+    row = _query_one(
+        conn,
+        "SELECT assignee, issue_id FROM flow_tasks WHERE id = ?",
+        (str(task_id),),
+    )
+    if row is None:
+        return False
+    if str(row[1] or "").strip() != str(issue_id).strip():
+        return False
+    assignee = str(row[0] or "").strip()
+    return bool(assignee) and assignee == str(uid).strip()
+
+
 def own_condition(
     uid: str,
     project_id: str,
     action: str,
     *,
     issue_id: str,
+    task_id: str = "",
     conn: sqlite3.Connection | None = None,
     now_ms: int | None = None,
 ) -> Decision:
@@ -648,11 +692,15 @@ def own_condition(
       或持有该 Issue 下任一活跃 Task claim；
     - ``issue:append_task_own`` / ``task:cancel_own`` / ``task:refuse_own``
       （0.4.0 · #284）：同上（当前 Issue Assignee 或活跃 Task claim holder）；
+    - ``task:update_own``（0.5.3 · #401，改 Task 的 title）：同上，**另加**
+      「``task_id`` 那条 Task 的当前 assignee」（``TASK_ASSIGNEE_GRANTED_ACTIONS``）——
+      派给自己的活自己改字，不必等 Issue 经办人换人；
     - ``issue:assign_own``：当前 Issue Assignee（转交）。
 
     只判条件，不判角色（角色门槛由 :func:`may` / ``ACTION_MIN_ROLE`` 判，
     组合入口见 :func:`may_own`）。``issue:assign_own`` **不**接受 claim 持有人；
     未登记的 action 一律 :data:`CODE_UNKNOWN_ACTION`（fail closed）。
+    ``task_id`` 缺省 = 不查 Task 级身份（老调用点行为逐字不变）。
     """
     act = str(action or "").strip()
     if act not in OWN_CONDITION_ACTIONS:
@@ -671,6 +719,10 @@ def own_condition(
             )
         if assignee and assignee == target:
             return Decision(True, "", "", f"action={act} assignee")
+        if act in TASK_ASSIGNEE_GRANTED_ACTIONS and _is_task_assignee(
+            conn, str(task_id or "").strip(), issue_s, target
+        ):
+            return Decision(True, "", "", f"action={act} task_assignee")
         if act not in CLAIM_GRANTED_ACTIONS:
             return Decision(
                 False, CODE_FORBIDDEN_ROLE, "", f"action={act} 非当前经办人"
@@ -695,6 +747,7 @@ def may_own(
     action: str,
     *,
     issue_id: str,
+    task_id: str = "",
     conn: sqlite3.Connection | None = None,
     now_ms: int | None = None,
 ) -> Decision:
@@ -706,7 +759,8 @@ def may_own(
     if not role_decision.allowed:
         return role_decision
     condition = own_condition(
-        uid, project_id, action, issue_id=issue_id, conn=conn, now_ms=now_ms
+        uid, project_id, action, issue_id=issue_id, task_id=task_id, conn=conn,
+        now_ms=now_ms,
     )
     return Decision(
         condition.allowed,
@@ -1672,6 +1726,7 @@ __all__ = [
     "ACTION_MIN_ROLE",
     "CLAIM_GRANTED_ACTIONS",
     "OWN_CONDITION_ACTIONS",
+    "TASK_ASSIGNEE_GRANTED_ACTIONS",
     "ROLE_ORDER",
     "AuthzError",
     "Decision",

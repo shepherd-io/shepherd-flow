@@ -147,7 +147,9 @@ def test_condition_actions_are_developer_tier_and_role_order_is_untouched():
         "owner": 4,
     }
     for action in ("issue:start_own", "issue:resolve_own", "issue:assign_own",
-                   "issue:append_task_own", "task:cancel_own", "task:refuse_own"):
+                   "issue:append_task_own", "task:cancel_own", "task:refuse_own",
+                   # ⚠️ 契约变更（0.5.3 · #401）：Task 标题编辑的 own 条件动作
+                   "task:update_own"):
         assert authz.ACTION_MIN_ROLE[action] == "developer"
         assert action in authz.OWN_CONDITION_ACTIONS
     assert set(authz.CLAIM_GRANTED_ACTIONS) == {
@@ -157,10 +159,16 @@ def test_condition_actions_are_developer_tier_and_role_order_is_untouched():
         "issue:append_task_own",
         "task:cancel_own",
         "task:refuse_own",
+        # 0.5.3 · #401：Task 标题编辑（Issue 经办人 / 活跃 claim holder 也算资格）
+        "task:update_own",
     }
+    # 0.5.3 · #401：`task:update_own` 额外接受**该 Task 自己的 assignee**
+    # （per-task 身份，不是 Issue 级身份）⇒ 单独一个集合，不混进上面那张。
+    assert set(authz.TASK_ASSIGNEE_GRANTED_ACTIONS) == {"task:update_own"}
     # 授权映射与角色门槛同源：干活动作 → task:work（self / owner 变体）
     for action in ("issue:start_own", "issue:resolve_own", "issue:assign_own",
-                   "issue:append_task_own", "task:cancel_own", "task:refuse_own"):
+                   "issue:append_task_own", "task:cancel_own", "task:refuse_own",
+                   "task:update_own"):
         assert grant_policy.scope_for_action(action) == "task:work"
         assert grant_policy.scope_for_action(action, "owner") == "task:work:owner"
 

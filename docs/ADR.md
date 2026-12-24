@@ -34,6 +34,21 @@
 
 ---
 
+## 2026-12-24: Task / Phase 标题可编辑 —— `PATCH /v1/tasks/{taskId}` 与 `/v1/phases/{phaseId}`（#401）
+
+- **Status**：accepted（落地 [work-item-status-and-roles](design/work-item-status-and-roles.md) §6 / §8.10、[lifecycle-and-execution-flow](design/lifecycle-and-execution-flow.md) §6、[flow-phase-graph](design/flow-phase-graph.md) §3、[migration-baseline](design/migration-baseline.md)、[api-v1.yaml](contracts/api-v1.yaml)、`src/shepherd/flow/commands.py`、`src/shepherd/flow/authz.py`、`src/shepherd/flow/grant_policy.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/061_phase_revision.sql`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py`、`src/shepherd/api/reads.py`、`tests/test_title_update.py`）
+- **Context**：0.5.3 · #401。Task / Phase 的 `title` 创建后不可改：写错了只能重建 Task（烧掉一个 `task_key`、留下一条 `cancelled` 行、断掉 claim / run / delivery 的引用）或直接改库（绕过版本、角色与审计）。Issue 侧在 #43 已有 `PATCH /v1/issues/{issueId}`（`update_issue`），Task / Phase 缺同等入口。备选：(1) 重建 Task —— 否决：消耗编号 + 断引用；(2) 开一个通用 `PATCH task` 改所有字段 —— 否决：`status` / `assignee` / `task_key` 各有自己的动作与不可变规则；(3) 只做标题编辑的两个窄端点（本决定）。
+- **Decision**：
+  1. **两个窄端点**：`PATCH /v1/tasks/{taskId}` 与 `PATCH /v1/phases/{phaseId}`，body 白名单**只认** `title`（trim 后 1–200 字符；空 / 超长 / 缺省 / 显式 null / 未知字段 400，与 `update_issue` 同口径）。`status` / `assignee` / `task_key` 不在这里改。
+  2. **乐观锁沿用 `If-Match` / `expected_revision` 契约**：Task 用既有 `flow_tasks.revision`；Phase 原本没有版本列 ⇒ 新增迁移 **061**：`flow_phases.revision INTEGER NOT NULL DEFAULT 1`，并在 `flow/db.py::_RUNTIME_COLUMN_DDL` 同步（老库运行时自愈、新老列序一致；列不写进 `CREATE TABLE`，照 023 `flow_tasks.revision` 先例）。这是本卡**唯一** schema 变更。默认 1（与 `flow_tasks.revision` 的 0 不同）：存量阶段与新建阶段同值，首次成功编辑后为 2；读面缺列兜底 1。
+  3. **同值 no-op**：`200 {changed:false}`，不涨 revision、不写事件。有变化 ⇒ `revision+1` + 同事务一条事件（Task `task.updated` / Phase `phase.updated`，payload 带 `old_title` / `new_title` / `actor_uid` / `source`）。
+  4. **权限不新开角色档**：Task = 维护者档 `task:update_status`（`task:manage` 作用域）**或** own 条件层 `task:update_own`（`task:work` + 现有 own 条件：该 Task 的当前 assignee / 活跃 claim 持有者 / Issue 当前经办人；动作名列进 `OWN_CONDITION_ACTIONS` 与 `CLAIM_GRANTED_ACTIONS`，Task 级身份另列 `TASK_ASSIGNEE_GRANTED_ACTIONS`）；Phase = `issue:update`（developer 并集 Issue 创建者本人，与 `update_issue` 逐字同判）。拒绝码沿用 `forbidden_role`（403），非成员同既有 403/404 口径。
+  5. **不改 `story` / `story_flow` 工具**（`STORY_ACTIONS` 已到 8 个上限）；不加批量改名端点；不引入新幂等键（重复相同值走 no-op，重放同 `Idempotency-Key` 拿原回执）。
+- **Consequences**：Task / Phase 改名不再需要重建或裸写库；两个端点的乐观锁口径一致（都能 409）。Phase 多了一列版本号（老库由运行时自愈补列，无回填）。Phase 读写面的 `IssueDetail.phases[].revision` 恒存在（老库缺列给 1），客户端可拿它做 `If-Match`。版本号由写入方 `revision = revision + 1` 显式递增，不靠触发器；`UPDATE ... WHERE id = ? AND revision = ?` 的 CAS 兜底「判定后被抢跑」。
+- **相关**：[work-item-status-and-roles](design/work-item-status-and-roles.md)、[lifecycle-and-execution-flow](design/lifecycle-and-execution-flow.md)、[flow-phase-graph](design/flow-phase-graph.md)、[migration-baseline](design/migration-baseline.md)、[api-v1.yaml](contracts/api-v1.yaml)、`src/shepherd/flow/commands.py`、`src/shepherd/flow/authz.py`、`src/shepherd/flow/db.py`、`src/shepherd/api/app.py`、`tests/test_title_update.py`
+
+---
+
 ## 2026-12-24: 身份投影补 `owner_nickname`，owner 标签一次读拼齐（#397）
 
 - **Status**：accepted（落地 [agent-ownership](design/agent-ownership.md) §六.1、[access-and-membership](design/access-and-membership.md) §三、[unified-uid](design/unified-uid.md) §4.1、[api-v1.yaml](contracts/api-v1.yaml)、`src/shepherd/identity_ownership.py`、`src/shepherd/api/app.py`、`tests/test_api_identity_owner_nickname.py`）

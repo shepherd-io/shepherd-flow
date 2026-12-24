@@ -392,6 +392,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 - `POST /v1/issues/{issueId}/transitions/{actionKey}`：按 Lifecycle 版本校验状态迁移。
 - `POST /v1/issues/{issueId}/review` / `POST /v1/issues/{issueId}/qa`：Issue 级门禁判定（0.4.0 设计基线；接口、错误码与事件见 [工作项状态与角色](work-item-status-and-roles.md) §六）。
 - `PATCH /v1/issues/{issueId}/gate-policy` 与项目级 `PATCH /v1/projects/{projectId}`：修改 Issue / 项目门禁策略（0.4.0 设计基线）。
+- `PATCH /v1/tasks/{taskId}` / `PATCH /v1/phases/{phaseId}`（0.5.3 · 已落地）：只改步骤标题（body 白名单只认 `title`，`If-Match` 乐观锁，同值 no-op），口径见 [工作项状态与角色](work-item-status-and-roles.md) §8.10。
 - Flow 绑定和状态迁移是两个接口，不能用一个 `PATCH status` 同时表达。
 
 **实现现状（生命周期基座 · 公开接口）**：
