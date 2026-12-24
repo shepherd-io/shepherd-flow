@@ -614,6 +614,10 @@ def _task_row(
         "assignee": str(row["assignee"] or ""),
         # 052（0.4.0 · #246/#283）：项目内可读编号（空串 = 未发号 / 老库缺列）
         "task_key": str(row["task_key"] or "") if "task_key" in keys else "",
+        # 0.6.0 · #407 M2：Task 角色（缺省 handler = 0.5.4 的「经办人」；老库缺列 ⇒ handler）
+        "role_key": (
+            str(row["role_key"] or "") if "role_key" in keys and row["role_key"] else "handler"
+        ),
         "revision": _int(row["revision"]) if "revision" in keys else 0,
         "verified_delivery_id": str(row["verified_delivery_id"] or "")
         if "verified_delivery_id" in keys
@@ -2719,6 +2723,8 @@ def get_task_execution(
         "task_key": _row_text(task_row, "task_key"),
         "status": _row_text(task_row, "status"),
         "assignee": _row_text(task_row, "assignee"),
+        # 0.6.0 · #407 M2：Task 角色（老库缺列 ⇒ 空串由前端按 handler 理解；本库恒有值）
+        "role_key": _row_text(task_row, "role_key") or "handler",
         "now_ms": now,
         "attempt_count": attempt_count,
         "claim": components["latest_claim"],

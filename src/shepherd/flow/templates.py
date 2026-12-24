@@ -234,6 +234,30 @@ def resolve_flow_gates(flow_name: str | None) -> list[dict[str, Any]]:
     return list(resolve_flow_gates_snapshot(flow_name)["gates"])
 
 
+def resolve_flow_task_role_key(flow_name: str | None) -> str:
+    """Flow 模板声明的 Task 角色 key（0.6.0 · #407 M2 扩展点）· Declared task role.
+
+    声明形态（frontmatter，``process_contract.task_role`` 优先，顶层 ``task_role`` 兜底）::
+
+        process_contract:
+          task_role: reviewer
+
+    Returns:
+        声明值（原样，未校验 / 未归一）；模板缺失 / 没声明 / frontmatter 坏 ⇒ 空串
+        —— 调用方（:func:`shepherd.flow.task_roles.resolve_task_role_key`）回落内置
+        默认 ``handler``。**当前所有内置 Flow 模板都没有这个字段**；业务线定义同样
+        没有 role 字段（它只决定骨架 flow，见 ``business_line.py``）⇒ 默认 ``handler``。
+    """
+    status, _content, front = _read_frontmatter(flow_name)
+    if status != GATES_STATUS_OK or front is None:
+        return ""
+    contract = front.get("process_contract")
+    raw = contract.get("task_role") if isinstance(contract, dict) else None
+    if raw is None:
+        raw = front.get("task_role")
+    return str(raw or "").strip()
+
+
 def resolve_template_gates_at(flow_name: str | None, digest: str) -> dict[str, Any]:
     """按绑定时摘要反查当时的声明（仅无快照列的老行走这条）。
 

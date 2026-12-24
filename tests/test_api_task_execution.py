@@ -343,7 +343,7 @@ def test_zero_claims_payload_shape(world: World):
     assert response.status == 200
     payload = response.payload
     assert set(payload) == {
-        "task_id", "issue_id", "task_key", "status", "assignee", "now_ms",
+        "task_id", "issue_id", "task_key", "status", "assignee", "role_key", "now_ms",
         "attempt_count", "claim", "current_run", "last_failure", "attempts",
         "next_before_fence", "agent_runs",
     }
@@ -830,7 +830,7 @@ def test_contract_declares_execution_read_operation_and_schema():
     }
     schema = document["components"]["schemas"]["TaskExecution"]
     for field in (
-        "task_id", "issue_id", "task_key", "status", "assignee", "now_ms",
+        "task_id", "issue_id", "task_key", "status", "assignee", "role_key", "now_ms",
         "attempt_count", "claim", "current_run", "last_failure", "attempts",
         "agent_runs",
     ):

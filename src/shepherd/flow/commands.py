@@ -91,6 +91,7 @@ from shepherd.flow import story_switch
 from shepherd.flow import subscriptions as subscription_policy
 from shepherd.flow import task_keys as task_key_store
 from shepherd.flow import task_lifecycle as task_lifecycle_store
+from shepherd.flow import task_roles
 from shepherd.flow import versions as version_store
 from shepherd.flow import workflow_config
 
@@ -1583,6 +1584,8 @@ def _normalize_phases(raw: Any) -> tuple[list[dict[str, Any]], str]:
                     "key": task_key,
                     "title": task_title,
                     "assignee": str(task.get("assignee") or "").strip(),
+                    # 0.6.0 · #407 M2：Task 角色（可选的显式指定；缺省走 flow 声明 / handler）
+                    "role_key": str(task.get("role_key") or "").strip(),
                     "_depends_on": _ref_list(task_deps),
                 }
             )
@@ -1874,6 +1877,24 @@ def create_issue(
             if early is not None:
                 return early
 
+            # 0.6.0 · #407 M2：Task 角色（显式 > flow 模板 > handler）+ 角色预设带入
+            # assignee（显式 assignee 优先；预设人员非成员 ⇒ 失败）。**在写任何业务行
+            # 之前**把全部 Task 解析完：失败就干净返回 400，不留半成品 Issue。
+            task_assignments: dict[tuple[int, int], tuple[str, str]] = {}
+            for p_index, phase in enumerate(phase_specs, start=1):
+                for t_index, task in enumerate(phase["tasks"], start=1):
+                    try:
+                        task_assignments[(p_index, t_index)] = task_roles.resolve_task_assignment(
+                            conn,
+                            project_s,
+                            explicit_role_key=task.get("role_key", ""),
+                            explicit_assignee=task["assignee"] or str(assignee or ""),
+                            flow_name=flow_s,
+                            business_line_key=branch_key,
+                        )
+                    except task_roles.TaskRoleError as exc:
+                        return _fail(exc.code, exc.message, **exc.detail)
+
             if parent_s:
                 parent_row, parent_outcome = flow_db.resolve_issue_ref(
                     conn, parent_s, alive_only=True
@@ -2004,14 +2025,16 @@ def create_issue(
                 phase_tasks: list[dict[str, Any]] = []
                 for task_index, task in enumerate(phase["tasks"], start=1):
                     task_id = f"task-{uuid.uuid4().hex[:8]}"
-                    task_assignee = task["assignee"] or str(assignee or "")
+                    # 0.6.0 · #407 M2：角色 + 负责人（显式 assignee > 角色预设）已在校验阶段解析好
+                    task_role_key, task_assignee = task_assignments[(phase_index, task_index)]
                     # 052（0.4.0 · #246/#283）：建 Task 的同事务取号（失败随整笔回滚不占号）；
                     # 项目 task_key_mode=off 时只不发号（不建 sequence 行），仍照常建 Task。
                     task_key = task_key_store.allocate_task_key(conn, project_s)
                     conn.execute(
                         "INSERT INTO flow_tasks "
-                        "(id, phase_id, issue_id, title, sequence, assignee, task_key, project_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        "(id, phase_id, issue_id, title, sequence, assignee, task_key, project_id,"
+                        " role_key) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             task_id,
                             phase_id,
@@ -2021,6 +2044,7 @@ def create_issue(
                             task_assignee,
                             task_key or None,
                             project_s,
+                            task_role_key,
                         ),
                     )
                     task_ids[(phase_index - 1, task_index - 1)] = task_id
@@ -2032,6 +2056,7 @@ def create_issue(
                         "sequence": task_index,
                         "status": "open",
                         "assignee": task_assignee,
+                        "role_key": task_role_key,
                         "task_key": task_key,
                         "depends_on": [],
                     }
@@ -7231,7 +7256,7 @@ ACTION_TASK_RESOLVED = "task.resolved"
 SYSTEM_SUBJECT = subjects.Subject(uid="system", kind="system", handle="auto_resolve_on_last_task")
 
 #: ``append_task`` 的 body 允许的键（接口层白名单用同一份）
-APPEND_TASK_BODY_FIELDS: tuple[str, ...] = ("title", "phase", "assignee", "depends_on")
+APPEND_TASK_BODY_FIELDS: tuple[str, ...] = ("title", "phase", "assignee", "role_key", "depends_on")
 
 #: ``cancel_task`` / ``refuse_task`` 的 body 允许的键
 TASK_STOP_BODY_FIELDS: tuple[str, ...] = ("reason", "evidence")
@@ -7293,6 +7318,7 @@ def append_task(
     title: str,
     phase: str = "",
     assignee: str = "",
+    role_key: str = "",
     depends_on: list[str] | str | None = None,
     request_id: str = "",
     idempotency_key: str = "",
@@ -7314,6 +7340,15 @@ def append_task(
     - Task 编号走 §8.8 的 ``allocate_task_key``（同事务取号，失败不占号）。
     - 卡 6（``reviewed`` / ``accepted``）已落地（054）：这两个状态上追加同样回
       ``in_progress`` 并让交付快照前进（旧快照上的 Review / QA ``pass`` 失效）。
+
+    0.6.0 · #407 M2（Task 角色与预设，§9）：
+
+    - ``role_key``：显式传入 > Issue 主 Flow 模板声明（``process_contract.task_role``）
+      > ``handler``；未知角色 ⇒ 400 ``invalid_workflow_config``（``reason=unknown_role``）。
+    - ``assignee``：显式传入优先；否则按 ``(Issue 业务线, role_key)`` 的预设带入
+      （业务线优先于通用 ``''``）；预设人员已不是项目成员 ⇒ 400
+      ``invalid_workflow_config``（``reason=preset_member_required``），不落非成员负责人。
+    - Task 状态机与经办人操作语义**不变**（不开放 Task 状态策略）。
     """
     issue_ref = str(issue_id or "").strip()
     issue_s = issue_ref
@@ -7331,12 +7366,14 @@ def append_task(
         deps_in = [deps_in] if deps_in.strip() else []
     deps_refs = [str(item).strip() for item in (deps_in or []) if str(item).strip()]
     assignee_s = str(assignee or "").strip()
+    role_key_s = str(role_key or "").strip()
     phase_ref = str(phase or "").strip()
     body = {
         "issue_id": issue_ref,
         "title": title_s,
         "phase": phase_ref,
         "assignee": assignee_s,
+        "role_key": role_key_s,
         "depends_on": deps_refs,
     }
     now = _now(now_ms)
@@ -7382,6 +7419,28 @@ def append_task(
                     hint="create_new_issue_with_ref",
                 )
 
+            # 0.6.0 · #407 M2：Task 角色（显式 > Issue 主 Flow 模板 > handler）+ 角色预设带入
+            # assignee（显式 assignee 优先）。放在建阶段 / 建 Task 之前：失败 ⇒ 400 且
+            # 不留半截 phase / task（预设人员非成员 ⇒ preset_member_required）。
+            issue_keys = set(issue_row.keys())
+            try:
+                task_role_key, task_assignee = task_roles.resolve_task_assignment(
+                    work,
+                    project,
+                    explicit_role_key=role_key_s,
+                    explicit_assignee=assignee_s,
+                    flow_name=(
+                        str(issue_row["flow"] or "") if "flow" in issue_keys else ""
+                    ),
+                    business_line_key=(
+                        str(issue_row["business_line_key"] or "")
+                        if "business_line_key" in issue_keys
+                        else ""
+                    ),
+                )
+            except task_roles.TaskRoleError as exc:
+                return _fail(exc.code, exc.message, **exc.detail)
+
             phase_id, phase_error = _resolve_phase_for_append(
                 work, issue_id=issue_s, phase_ref=phase_ref
             )
@@ -7409,14 +7468,14 @@ def append_task(
                 ).fetchone()[0]
                 or 1
             )
-            task_status = "assigned" if assignee_s else "open"
+            task_status = "assigned" if task_assignee else "open"
             # 052（0.4.0 · #246/#283）：同事务取号（失败随整笔回滚不占号）
             task_key = task_key_store.allocate_task_key(work, project)
             work.execute(
                 "INSERT INTO flow_tasks"
                 " (id, phase_id, issue_id, title, sequence, status, assignee, task_key,"
-                "  project_id)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  project_id, role_key)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     task_id,
                     phase_id,
@@ -7424,9 +7483,10 @@ def append_task(
                     title_s,
                     sequence,
                     task_status,
-                    assignee_s,
+                    task_assignee,
                     task_key or None,
                     project,
+                    task_role_key,
                 ),
             )
             if dep_ids:
@@ -7488,7 +7548,8 @@ def append_task(
                     "task_key": task_key,
                     "phase_id": phase_id,
                     "title": title_s,
-                    "assignee": assignee_s,
+                    "assignee": task_assignee,
+                    "role_key": task_role_key,
                     "depends_on": dep_ids,
                     "issue_status_before": status_now,
                     "issue_reopened": reopened,
@@ -7511,7 +7572,8 @@ def append_task(
                     "title": title_s,
                     "sequence": sequence,
                     "status": task_status,
-                    "assignee": assignee_s,
+                    "assignee": task_assignee,
+                    "role_key": task_role_key,
                     "depends_on": dep_ids,
                     "issue_status": (
                         flow_lifecycle.STATUS_REOPEN if reopened else status_now
