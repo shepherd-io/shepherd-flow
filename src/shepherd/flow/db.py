@@ -495,6 +495,12 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 036 · 阶段 3（阶段图的两条非图元数据；存量行默认 = 「无并行批次 / 汇合口径 all」）
     ("flow_phases", "parallel_group", "TEXT NOT NULL DEFAULT ''"),
     ("flow_phases", "join_policy", "TEXT NOT NULL DEFAULT 'all'"),
+    # 061（0.5.3 · #401 Phase 标题可编辑）：Phase 的乐观锁版本号。
+    # 🔴 与 ``flow_tasks.revision`` 同构（023 那条只声明在本清单、不写进 CREATE TABLE
+    #    ⇒ 新鲜库与老库都由这条 ALTER 补列，列序一致）。
+    #    默认 **1**（新建阶段即 1；第一次编辑成功后 reconcile 到 2）——
+    #    客户端一律以读面给的值为准，不假定 0 起点。
+    ("flow_phases", "revision", "INTEGER NOT NULL DEFAULT 1"),
 
     # 037（生命周期基座：完成策略快照 + 角色/时间留痕，见
     # docs/design/work-item-status-and-roles.md §8.1）

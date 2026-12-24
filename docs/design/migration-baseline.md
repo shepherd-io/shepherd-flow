@@ -15,7 +15,7 @@
 实现：`src/shepherd/schema_baseline.py`
 
 - `MIN_SUPPORTED_SCHEMA = 43` —— 升级支持窗口的下限。
-- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 060）。
+- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 061）。
 - `detect_flow_schema(path=None)` —— 返回 `FlowSchemaDetection(state, reason, missing_markers, detail)`；`path` 省略时取 `paths.py::get_flow_db_path`。
 
 四态（`state` / `reason`）：
@@ -83,6 +83,7 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
   - **0.5.0 schema 增量（已落地）**：flow.db 迁移 `059_event_subscriptions.sql` —— 新表 `event_subscriptions`（`id` 主键 = `sub_` + 16 位十六进制、`project_id`、`subscriber_uid`、`event_types` JSON 数组、`filters_json` 默认 `'{}'`、`mode IN ('notify','wake')`、`state IN ('active','paused')`、`epoch` 默认 1、`created_by`、`created_at_ms`、`updated_at_ms`）+ 两个索引 `idx_event_sub_project(project_id, state, mode)` / `idx_event_sub_subscriber(project_id, subscriber_uid)`（#317 4B：内核只存订阅策略，不存投递游标 / 通道目标）。`flow/db.py::ensure_schema()` 的 `CREATE TABLE IF NOT EXISTS` 与本文件逐列一致；不新增 runtime 迁移（runtime latest 仍 035）。
   - **0.5.1 schema 增量（已落地）**：flow.db 迁移 `060_claim_identity.sql` —— 两列：`projects.claim_identity TEXT NOT NULL DEFAULT 'agent'`（项目级 claim 身份策略：`agent` 默认旧行为 / `owner` 代领；#378）与 `task_claims.on_behalf_uid TEXT NOT NULL DEFAULT ''`（owner 代领时的责任 owner 快照；`claim.uid` 仍是智能体凭据 uid）。无 CHECK（写侧 `flow/claim_identity.py` 校验、读侧缺列 / 脏值兜底 `agent` / 空串），不新增索引；`on_behalf_uid` 同时写在 `CREATE TABLE task_claims` 表尾（新鲜库与老库列序一致），两列都登记进 `flow/db.py::_RUNTIME_COLUMN_DDL`。
   - **0.5.2 无 schema 增量（已落地）**：flow latest 仍 **060**、runtime latest 仍 **035**、升级支持基线仍 **043**（0.2.0）；不加 flow 迁移文件、不改 `schema_baseline` 常量。身份账本新增列 `identities.nickname`（#386）由写侧 `identity_store._ensure_schema()` 幂等自愈（含并发 `duplicate column name` 兜底），只读路由不建库 / 不 ALTER、老库缺列读回空串 —— **不占 flow 迁移号**，也不进 `src/shepherd/migrations/`。
+  - **0.5.3 schema 增量（已落地）**：flow.db 迁移 `061_phase_revision.sql` —— 一列：`flow_phases.revision INTEGER NOT NULL DEFAULT 1`（#401：Phase 标题可编辑所需的乐观锁版本号，`PATCH /v1/phases/{phaseId}` 的 `If-Match` 判据）。无 CHECK（计数器不是枚举）、无索引、无回填、无触发器；新库与老库列序一致 ⇒ 该列**只在** `flow/db.py::_RUNTIME_COLUMN_DDL` 声明（照 023 `flow_tasks.revision` 先例，不写进 `CREATE TABLE`）。默认 **1**（刻意不同于 `flow_tasks.revision` 的 0）⇒ 存量阶段与新建阶段同值，首次成功编辑后为 2；读面缺列时兜底成 1。runtime latest 仍 **035**、升级支持基线仍 **043**。
 
 ## 五、验证
 

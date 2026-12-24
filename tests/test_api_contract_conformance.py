@@ -86,6 +86,9 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/tasks/{taskId}/refuse",
         # 0.4.5 · #362 Task 自完成（assignee 自测完成；复用 progress 收口）
         "POST /v1/tasks/{taskId}/complete",
+        # 0.5.3 · #401：Task / Phase 标题编辑（PATCH，If-Match 乐观锁）
+        "PATCH /v1/tasks/{taskId}",
+        "PATCH /v1/phases/{phaseId}",
         # 项目显示名（042）：改 display_name；name 一律 422 name_immutable
         "POST /v1/projects/{projectId}/rename",
         # 项目清理：批量删 Issue（owner）
@@ -364,6 +367,19 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/tasks/task-missing/complete",
         {"summary": "自测通过"},
+    ),
+    # 0.5.3 · #401 Task 标题编辑：样例不给 If-Match ⇒ 400 if_match_required，不是 501；
+    # 正面语义由 tests/test_title_update.py 覆盖
+    "PATCH /v1/tasks/{taskId}": (
+        "PATCH",
+        "/v1/tasks/task-missing",
+        {"title": "改个标题"},
+    ),
+    # 0.5.3 · #401 Phase 标题编辑：同上（If-Match 缺失 ⇒ 400 if_match_required）
+    "PATCH /v1/phases/{phaseId}": (
+        "PATCH",
+        "/v1/phases/phase-missing",
+        {"title": "改个阶段名"},
     ),
     # 项目显示名（042）：样例主体是 developer（低于 maintainer）⇒ 403 forbidden_role，不是 501；
     # 正面语义（owner / maintainer 改名 / 同值幂等 / 空串清除 / name ⇒ 422）由

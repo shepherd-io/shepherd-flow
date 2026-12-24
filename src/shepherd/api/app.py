@@ -366,6 +366,9 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/issues/{issueId}/tasks", "append_task", body_required=True),
     RouteSpec("POST", "/v1/tasks/{taskId}/cancel", "cancel_task", body_required=True),
     RouteSpec("POST", "/v1/tasks/{taskId}/refuse", "refuse_task", body_required=True),
+    # 0.5.3 · #401：Task / Phase 标题编辑（body 白名单只认 title；If-Match 必填）
+    RouteSpec("PATCH", "/v1/tasks/{taskId}", "update_task_title", body_required=True),
+    RouteSpec("PATCH", "/v1/phases/{phaseId}", "update_phase_title", body_required=True),
     # 0.4.5 · #362：Task 自完成 —— assignee（或 maintainer）直接把 Task 标 resolved
     # （复用 progress 路径的 record_task_resolved；body 可选，Idempotency-Key 必填）
     RouteSpec("POST", "/v1/tasks/{taskId}/complete", "complete_task"),
@@ -3781,6 +3784,110 @@ class ApiApp:
         )
         return self._command_result(request, credential, result, _TASK_STOP_FIELDS)
 
+    # ── 0.5.3 · #401 · Task / Phase 标题编辑 ──────────────────────────────
+
+    def _update_task(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/tasks/{taskId}`` —— 改 Task 的 ``title``（200 / 400 / 403 / 404 / 409）。
+
+        三条传输判据（**先于业务**，顺序即判据）：
+
+        1. body 白名单 ``{title}``：未知字段 ⇒ 400 ``invalid_argument``
+           （``details.reason=unknown_body_field``）—— ``status`` / ``assignee`` /
+           ``task_key`` 都不在这里改。
+        2. ``title`` **必须出现**且不是 ``null``：缺省 ⇒ 400 ``title_required``，
+           显式 ``null`` ⇒ 400 ``null_not_allowed``（``null`` 不表示「不改」）。
+        3. ``Idempotency-Key`` 必填（写操作通用口径：缺 ⇒ 400
+           ``idempotency_key_required``）—— 重放同 key 拿原回执，不重复写事件。
+        4. ``If-Match`` **必填**（乐观锁；与 ``PATCH /v1/issues/{issueId}`` 同契约）：
+           缺 / 形状不合 ⇒ 400 ``if_match_required`` / ``if_match_invalid``。
+
+        权限 / 版本 / 同值 no-op / 404 / 409 的判据全在
+        :func:`shepherd.flow.commands.update_task_title`。
+        """
+        title = self._title_patch_request(request)
+        result = flow_commands.update_task_title(
+            credential,
+            task_id=request.path_params.get("taskId", ""),
+            title=title,
+            expected_revision=request.expected_revision,
+            source="api",
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        if not result.ok:
+            return self._command_result(request, credential, result, ())
+        return self._title_update_response(result, _TASK_TITLE_FIELDS)
+
+    def _update_phase(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/phases/{phaseId}`` —— 改 Phase 的 ``title``（200 / 400 / 403 / 404 / 409）。
+
+        与 ``PATCH /v1/tasks/{taskId}`` **同一个传输口径**（白名单只认 ``title``、
+        ``Idempotency-Key`` 与 ``If-Match`` 都必填）；权限是 Issue 内容编辑同域
+        （``issue:update``，含创建者本人并集），判据在
+        :func:`shepherd.flow.commands.update_phase_title`。
+        """
+        title = self._title_patch_request(request)
+        result = flow_commands.update_phase_title(
+            credential,
+            phase_id=request.path_params.get("phaseId", ""),
+            title=title,
+            expected_revision=request.expected_revision,
+            source="api",
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        if not result.ok:
+            return self._command_result(request, credential, result, ())
+        return self._title_update_response(result, _PHASE_TITLE_FIELDS)
+
+    def _title_patch_request(self, request: WriteRequest) -> str:
+        """标题 PATCH 的传输层判据（Task / Phase 共用，顺序即契约）——返回待写入的 ``title``。
+
+        1. body 白名单 ``{title}``：未知字段 ⇒ 400 ``invalid_argument``（``unknown_body_field``）。
+        2. ``title`` 必须出现且非 ``null``：缺 ⇒ 400 ``title_required``；
+           显式 ``null`` ⇒ 400 ``null_not_allowed``。
+        3. ``Idempotency-Key`` 必填（缺 ⇒ 400 ``idempotency_key_required``）。
+        4. ``If-Match`` 必填（缺 ⇒ 400 ``if_match_required``；形状不合 ⇒ 400 ``if_match_invalid``）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - set(flow_commands.TITLE_UPDATE_BODY_FIELDS))
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        if "title" in body and body["title"] is None:
+            raise errors.invalid_argument("null_not_allowed", field="title")
+        if "title" not in body:
+            raise errors.invalid_argument("title_required", field="title")
+        if not request.idempotency_key:
+            raise errors.invalid_argument("idempotency_key_required", header="Idempotency-Key")
+        if not request.if_match:
+            raise errors.invalid_argument("if_match_required", header="If-Match")
+        if request.expected_revision is None:
+            # 头在、形状不合约（如 ``rev=abc``）：不当作 rev=0（同 update_issue）
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+        return _optional_text(body, "title")
+
+    def _title_update_response(
+        self,
+        result: flow_commands.CommandResult,
+        fields: tuple[str, ...],
+    ) -> Response:
+        """标题编辑的成功响应：投影字段 + ``ETag: "rev=N"``（与 ``_update_issue`` 同形）。
+
+        ``result.ok`` 为假的分支由调用方（``_update_task`` / ``_update_phase``）自己走
+        ``self._command_result``——记账点必须在 handler 源码里显式出现（见
+        ``tests/test_api_write_denial_audit.py`` 的结构性不变量）。
+        """
+        data = dict(result.data)
+        payload = {name: data[name] for name in fields if name in data}
+        revision = int(data.get("revision") or 0)
+        return _json(200, payload, headers={"ETag": f'"rev={revision}"'})
+
     def _complete_task(
         self, request: WriteRequest, credential: flow_subjects.Credential
     ) -> Response:
@@ -6531,6 +6638,27 @@ _TASK_STOP_FIELDS: tuple[str, ...] = (
     "revision",
 )
 
+#: 0.5.3 · #401 · ``PATCH /v1/tasks/{taskId}`` 的响应投影（契约
+#: ``components.schemas.TaskTitleUpdateResult`` 的字段，逐字段对应）。
+_TASK_TITLE_FIELDS: tuple[str, ...] = (
+    "task_id",
+    "issue_id",
+    "title",
+    "revision",
+    "changed",
+    "authz_action",
+)
+
+#: 0.5.3 · #401 · ``PATCH /v1/phases/{phaseId}`` 的响应投影
+#: （契约 ``components.schemas.PhaseTitleUpdateResult`` 的字段）。
+_PHASE_TITLE_FIELDS: tuple[str, ...] = (
+    "phase_id",
+    "issue_id",
+    "title",
+    "revision",
+    "changed",
+)
+
 # ── #28 P2a · 归属（申请 / 确认 / 拒绝）────────────────────────────────────
 
 #: 申请端点的请求体白名单：**只有** ``target_owner_uid``。
@@ -7219,6 +7347,11 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         )
     if code == flow_commands.CODE_TASK_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_TASK_NOT_FOUND, http_status=404)
+    if code == flow_commands.CODE_PHASE_NOT_FOUND:
+        # 0.5.3 · #401 · PATCH /v1/phases/{phaseId}：Phase 不存在（与 flow/phase_graph.py 同串）
+        return errors.ApiError(
+            code=errors.CODE_PHASE_NOT_FOUND, http_status=404, details=details
+        )
     if code == flow_commands.CODE_STORY_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_STORY_NOT_FOUND, http_status=404)
     if code == flow_commands.CODE_VERSION_NOT_FOUND:
@@ -7395,6 +7528,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "append_task": ApiApp._append_task,
     "cancel_task": ApiApp._cancel_task,
     "refuse_task": ApiApp._refuse_task,
+    # 0.5.3 · #401 · Task / Phase 标题编辑（PATCH）
+    "update_task_title": ApiApp._update_task,
+    "update_phase_title": ApiApp._update_phase,
     # 0.4.5 · #362 · Task 自完成（assignee 自测完成）
     "complete_task": ApiApp._complete_task,
     "update_project": ApiApp._update_project,

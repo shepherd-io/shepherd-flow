@@ -71,7 +71,9 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     assert sb.MIN_SUPPORTED_SCHEMA == 43
     latest = sb.latest_schema_version()
     assert latest >= sb.MIN_SUPPORTED_SCHEMA
-    assert latest == 60  # 060_claim_identity.sql
+    # ⚠️ 契约变更（0.5.3 · #401）：061_phase_revision.sql 为 flow_phases 加
+    # `revision` 乐观锁列 ⇒ latest 从 60 前进到 61。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 61  # 061_phase_revision.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():

@@ -543,6 +543,9 @@ def _phase_row(
         if "parallel_group" in keys
         else "",
         "join_policy": str(row["join_policy"] or "all") if "join_policy" in keys else "all",
+        # 061（0.5.3 · #401）：乐观锁版本号（与 ``flow_tasks.revision`` 同口径投影）。
+        # 老库缺列 ⇒ 1（= 建列默认值），不猜 0 —— 客户端拿它当 If-Match 时不会白白冲突。
+        "revision": _int(row["revision"]) if "revision" in keys else 1,
         # 入边（depends_on 的前置阶段）与**派生的** blocked：不新增阶段状态
         "depends_on": list(depends_on),
         "blocked": bool(unmet),
@@ -1255,7 +1258,16 @@ def get_issue(
     if phase_columns:
         wanted = [
             column
-            for column in ("id", "title", "sequence", "status", "parallel_group", "join_policy")
+            for column in (
+                "id",
+                "title",
+                "sequence",
+                "status",
+                "parallel_group",
+                "join_policy",
+                # 061（0.5.3 · #401）：Phase 的乐观锁版本号（PATCH /v1/phases/{phaseId} 的 If-Match 值）
+                "revision",
+            )
             if column in phase_columns
         ]
         phase_rows = conn.execute(

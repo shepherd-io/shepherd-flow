@@ -315,6 +315,7 @@
 - `PATCH /v1/issues/{issueId}/gate-policy`（0.4.0 · 已落地）：修改 Issue 级 `review_policy` / `qa_policy`（`inherit` / `require` / `skip`），body 带 `reason`；仅项目管理员（`maintainer` / `owner`）；写 `issue.gate_policy_changed`。
 - `POST /v1/issues/{issueId}/assignments` 扩展：body 可带 `reviewer_uid` / `qa_uid`（仅项目管理员），与 `verifier_uid` 同口径落槽位并写 `issue_role_events`。
 - 项目级 `PATCH /v1/projects/{projectId}` 扩展：可设 `review_required` / `qa_required`（布尔，默认 `false`），仅 `maintainer` / `owner`；写 `project.gate_policy_changed`。
+- `PATCH /v1/tasks/{taskId}` / `PATCH /v1/phases/{phaseId}`（0.5.3 · 已落地）：只改 `title`（body 白名单只认它）；`Idempotency-Key` 与 `If-Match` 必填；同值 ⇒ 200 `changed=false`（不涨版本、不写事件）、有变化 ⇒ `revision+1` + `task.updated` / `phase.updated`。Task 权限 = `task:update_status`（maintainer）或 `task:update_own`（own 条件层）；Phase 权限 = `issue:update`（developer 并集创建者本人）。详见 §8.10。
 
 旧的具体动作端点可以保留为 `transitions` 的别名；新客户端只依赖 `available_actions`。
 
@@ -729,6 +730,37 @@ DEFAULT 1，`task-settings` 第五字段）：
 Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表）；
 `flow/db.py::_RUNTIME_COLUMN_DDL` 同构补齐（生产 `flow.db` 不跑 MigrationRunner，靠
 `ensure_schema()` 自愈）；读侧缺列 / 脏值走 `flow/task_lifecycle.py::*_of` 兜底（默认 ON）。
+
+### 8.10 Task / Phase 标题编辑（0.5.3 · 已落地，#401，迁移 061）
+
+- **端点**：`PATCH /v1/tasks/{taskId}`（`taskId` 接受内部 id 或 `task_key`）、
+  `PATCH /v1/phases/{phaseId}`。body 白名单**只认** `title`；未知字段 ⇒ 400
+  `unknown_body_field`，缺 ⇒ 400 `title_required`，显式 `null` ⇒ 400 `null_not_allowed`，
+  非字符串 ⇒ 400 `title_not_string`，trim 后空 ⇒ `title_required`、> 200 ⇒
+  `title_too_long`（带 `max_length=200`）。与 `update_issue` **同一口径**（`TITLE_MAX` 同源）。
+- **传输**：`Idempotency-Key` 与 `If-Match`（`"rev=N"`）都必填（缺 ⇒ 400
+  `idempotency_key_required` / `if_match_required`，形状不合约 ⇒ `if_match_invalid`）。
+  成功 ⇒ 200 + `ETag: "rev=N"`；返回 `{changed, revision, title}`（Task 另带
+  `task_id` / `issue_id` / `authz_action`，Phase 带 `phase_id` / `issue_id`）。
+- **版本**：Task 用既有 `flow_tasks.revision`（默认 0）；Phase 用 **061** 新增的
+  `flow_phases.revision`（默认 1）。同值 ⇒ 200 `changed=false`（不涨版本、不写事件）；
+  有变化 ⇒ `UPDATE ... SET title = ?, revision = revision + 1 WHERE id = ? AND revision = ?`
+  （被抢跑 ⇒ 409 `version_conflict`）+ 同事务一条 `task.updated` / `phase.updated`
+  （payload：`old_title` / `new_title` / `actor_uid` / `source`，Task 另带
+  `authz_action`）。`If-Match` 与当前不符 ⇒ 409 `version_conflict`（`current_revision`）。
+- **权限**：Task = `task:update_status`（maintainer 档，`task:manage` 作用域）**或**
+  `task:update_own`（developer 档，`task:work` 作用域 + own 条件：该 Task 的当前
+  `assignee`、Issue 当前经办人、持有该 Issue 下活跃 claim 的 holder）；Phase = `issue:update`
+  （developer 并集 Issue 创建者本人，与 `update_issue` 逐字同判）。条件不过 ⇒ 403
+  `forbidden_role`；非成员沿用既有 403/404 口径（不泄露项目存在性）。不新开角色档，
+  `acting_as=owner` 自然可用。
+- **不做**：`status` / `assignee` / `task_key` 不在这里改；不改 `story` / `story_flow`
+  工具（`STORY_ACTIONS` 已到 8 个上限）；不加批量改名端点。
+- **迁移 / 自愈**：`migrations/061_phase_revision.sql`（`ALTER TABLE flow_phases ADD COLUMN
+  revision INTEGER NOT NULL DEFAULT 1`，头部 `-- requires-table: flow_phases`）；
+  `flow/db.py::_RUNTIME_COLUMN_DDL` 同构（老库由 `ensure_schema()` 补列，列不写进
+  `CREATE TABLE` ⇒ 新老列序一致，照 023 `flow_tasks.revision` 先例）；读面
+  `IssueDetail.phases[].revision` 缺列兜底 1。
 
 ## 九、验收标准
 

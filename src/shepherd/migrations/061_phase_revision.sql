@@ -1,0 +1,35 @@
+-- 061: Phase 乐观锁版本号（0.5.3 · #401）
+-- Phase revision · flow_phases.revision
+--
+-- 对应设计：docs/design/work-item-status-and-roles.md §8.10（Task / Phase 标题编辑）
+--           docs/contracts/api-v1.yaml（PATCH /v1/phases/{phaseId}）
+-- 对应代码：src/shepherd/flow/commands.py（update_phase_title）
+--           src/shepherd/flow/db.py（_RUNTIME_COLUMN_DDL 自愈同构）
+--           src/shepherd/api/app.py（_update_phase）+ src/shepherd/api/reads.py（IssueDetail.phases）
+--
+-- requires-table: flow_phases
+--
+-- 为什么需要：
+--   * Task 的标题编辑（PATCH /v1/tasks/{taskId}）沿用既有 ``flow_tasks.revision`` 做
+--     乐观锁；Phase 没有版本列 ⇒ 两个端点「读一版、改一版」的口径会不一致
+--     （一个能 409，一个只能盲写）。
+--   * 只加一列，不改表结构、不加索引、不加触发器：写入仍由
+--     ``UPDATE flow_phases SET title = ?, revision = revision + 1 WHERE id = ? AND revision = ?``
+--     显式递增（与 flow_tasks 同一纪律：版本号由写入方涨，不靠触发器）。
+--
+-- 口径：
+--   * 默认 **1**：既有行（存量阶段）与新建阶段都是 1 —— 第一次编辑成功后变 2。
+--     （``flow_tasks.revision`` 的默认值是 0，两列各自的历史起点不动；对外的
+--     判据只有「是否相等与是否 +1」，客户端一律以读面给的值为准。）
+--   * 无 CHECK：版本号是计数器，不是枚举值。
+--   * 存量行不回填（默认值即正确起点，不存在「历史版本」可还原）。
+--   * 读面（IssueDetail.phases[].revision）如实投影；老库缺列 ⇒ 读侧按 1 兜底
+--     （``reads.py`` 的缺列默认与建列默认一致），不猜 0。
+--
+-- 旧库兼容：ADD COLUMN 重复执行会 duplicate column ⇒ 由 flow/db.py 的「先查列再
+--   ALTER」闸门（``_RUNTIME_COLUMN_DDL``）与 MigrationRunner 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 ``flow/db.py::ensure_schema()`` 自愈
+--      （新老库都走 ``_RUNTIME_COLUMN_DDL`` 那一条，与 ``flow_tasks.revision`` 同构；
+--      本文件是同一件事的可审阅契约与 repair 基线 —— **改一处要改两处**）。
+
+ALTER TABLE flow_phases ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;

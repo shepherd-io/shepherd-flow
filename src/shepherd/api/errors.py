@@ -43,6 +43,9 @@ CODE_TASK_HAS_DELIVERY = "task_has_delivery"
 CODE_PROJECT_NOT_EMPTY = "project_not_empty"
 CODE_STORY_NOT_FOUND = "story_not_found"
 CODE_TASK_NOT_FOUND = "task_not_found"
+#: 0.5.3 · #401：Phase 不存在 ⇒ 404（`PATCH /v1/phases/{phaseId}`）。
+#: 与 ``flow/phase_graph.py::CODE_PHASE_NOT_FOUND`` **同一个串**（不给同一件事起两个名）。
+CODE_PHASE_NOT_FOUND = "flow_phase_not_found"
 CODE_INTERNAL_ERROR = "internal_error"
 #: 400 族（2026-11-25 批 3 补入契约 enum：批 0 的 ``flow/pagination.py`` 与批 2 的
 #: ``flow/subjects.py`` 早已在用这几个码，而契约 enum 当时缺它们 —— 缺一行 enum
@@ -448,6 +451,8 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_PROJECT_NOT_EMPTY,
         CODE_STORY_NOT_FOUND,
         CODE_TASK_NOT_FOUND,
+        # 0.5.3 · #401：Phase 不存在（PATCH /v1/phases/{phaseId}；与 flow/phase_graph.py 同串）
+        CODE_PHASE_NOT_FOUND,
         CODE_INTERNAL_ERROR,
         CODE_INVALID_ARGUMENT,
         CODE_INVALID_CURSOR,
@@ -722,6 +727,8 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_PROJECT_NOT_EMPTY: "project still has issues; delete them before deleting the project",
     CODE_STORY_NOT_FOUND: "story not found",
     CODE_TASK_NOT_FOUND: "task not found",
+    # 0.5.3 · #401：Phase 不存在（PATCH /v1/phases/{phaseId}）
+    CODE_PHASE_NOT_FOUND: "phase not found",
     CODE_INTERNAL_ERROR: "internal error",
     # 036 阶段 4 · 联调 Gate
     CODE_TASKS_NOT_RESOLVED: "not every task is resolved yet",

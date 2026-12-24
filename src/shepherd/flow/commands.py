@@ -84,6 +84,7 @@ from shepherd.flow import issues as issue_store
 from shepherd.flow import lifecycle_policy
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
+from shepherd.flow import phase_graph
 from shepherd.flow import projects as project_store
 from shepherd.flow import story_switch
 from shepherd.flow import subscriptions as subscription_policy
@@ -96,6 +97,10 @@ from shepherd.flow import versions as version_store
 CODE_INVALID_ARGUMENT = "invalid_argument"
 CODE_STORY_NOT_FOUND = "story_not_found"
 CODE_TASK_NOT_FOUND = "task_not_found"
+#: Phase 不存在（0.5.3 · #401，PATCH /v1/phases/{phaseId}）。
+#: 码的真源在 ``flow/phase_graph.py``（`flow_phase_not_found`），这里复用同一个串，
+#: 不给同一件事起第二个名字。
+CODE_PHASE_NOT_FOUND = phase_graph.CODE_PHASE_NOT_FOUND
 CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
 CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
 CODE_PROJECT_NOT_FOUND = "project_not_found"
@@ -220,6 +225,9 @@ _IDEM_PATH = {
     "append_task": "flow.commands.append_task",
     "cancel_task": "flow.commands.cancel_task",
     "refuse_task": "flow.commands.refuse_task",
+    # 0.5.3 · #401 · Task / Phase 标题编辑
+    "update_task_title": "flow.commands.update_task_title",
+    "update_phase_title": "flow.commands.update_phase_title",
     # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）
     "complete_task": "flow.commands.complete_task",
     "submit_delivery": "flow.commands.submit_delivery",
@@ -336,6 +344,9 @@ _REQUIRED_TABLES = {
     "append_task": ("project_members", "issues", "flow_phases", "domain_events"),
     "cancel_task": ("project_members", "task_claims", "domain_events"),
     "refuse_task": ("project_members", "task_claims", "domain_events"),
+    # 0.5.3 · #401 · 标题编辑：Task 写 flow_tasks（+ 审计）；Phase 读 issues 判权 + 写 flow_phases
+    "update_task_title": ("project_members", "flow_tasks", "domain_events"),
+    "update_phase_title": ("project_members", "issues", "flow_phases", "domain_events"),
     # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）：写 flow_tasks + 事件；
     # `record_task_resolved` 会调 `_maybe_auto_resolve_issue()` 读 `issues`（自动收口
     # 最后一条 Task）⇒ 缺表时报迁移前置错误，而不是运行到收口才 500。
@@ -565,6 +576,7 @@ _HTTP_STATUS: dict[str, int] = {
     ownership.CODE_REVISION_CONFLICT: 409,
     CODE_STORY_NOT_FOUND: 404,
     CODE_TASK_NOT_FOUND: 404,
+    CODE_PHASE_NOT_FOUND: 404,
     CODE_DELIVERY_NOT_FOUND: 404,
     CODE_ACCEPTANCE_NOT_FOUND: 404,
     CODE_PROJECT_NOT_FOUND: 404,
@@ -1087,6 +1099,7 @@ def _verify_role_or_own(
     role_action: str,
     own_action: str,
     account: subjects.Account | None = None,
+    task_id: str = "",
 ) -> tuple[subjects.Subject, str]:
     """角色门槛优先；角色不足时回落到 own/assignee 条件层（#265）。
 
@@ -1128,7 +1141,8 @@ def _verify_role_or_own(
     if own.acting_as == grant_policy.ACTING_AS_OWNER and own.owner_uid:
         condition_uid = own.owner_uid
     decision = authz.own_condition(
-        condition_uid, project_id, own_action, issue_id=issue_id, conn=conn, now_ms=now_ms
+        condition_uid, project_id, own_action, issue_id=issue_id, conn=conn,
+        now_ms=now_ms, task_id=task_id,
     )
     if not decision.allowed:
         denied = replace(
@@ -5782,6 +5796,398 @@ def update_issue(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
     except sqlite3.IntegrityError as exc:
         return _fail(CODE_INVALID_ARGUMENT, f"约束冲突：{exc}")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ①e Task / Phase 标题编辑（0.5.3 · #401）
+# ══════════════════════════════════════════════════════════════════════════
+#
+# 为什么必须有（#401）：Task / Phase 的 ``title`` 是**写一次**的 —— 写错了只有两条
+# 路：重建 Task（烧掉一个 task_key、留下一条 cancelled 行、断掉 claim / run /
+# delivery 的引用）或者直接 ``UPDATE flow.db``（绕过版本、角色与审计）。Issue 的
+# ``title`` / ``content`` 在 #43 就修掉了（:func:`update_issue`），这一层是它的
+# Task / Phase 对偶。
+
+#: Task / Phase 标题编辑的 body 白名单（**只认** ``title``；未知字段 400）
+TITLE_UPDATE_BODY_FIELDS: tuple[str, ...] = ("title",)
+
+#: Task 标题编辑的「维护者」角色动作（作用域 ``task:manage``）。
+#: 与 #284 的 cancel / refuse 走**同一个**角色动作 —— 不新开权限档，也不新增
+#: 第二个维护者动作名（多一个动作名就多一条要显式授给存量智能体的债）。
+TASK_TITLE_ROLE_ACTION = "task:update_status"
+#: Task 标题编辑的 own 条件动作（developer 档；作用域 ``task:work``）。
+#: 条件 = 该 Task 的 assignee / Issue 当前经办人 / 活跃 claim 持有者。
+TASK_TITLE_OWN_ACTION = "task:update_own"
+
+#: 审计事件名（与 ``task.appended`` / ``task.cancelled`` / ``task.resolved`` 同族）
+ACTION_TASK_UPDATED = "task.updated"
+ACTION_PHASE_UPDATED = "phase.updated"
+
+
+def _normalize_title_arg(title: Any) -> tuple[str, CommandResult | None]:
+    """标题参数归一 + 形状校验（与 :func:`update_issue` **同一口径**）。
+
+    返回 ``(title_s, error)``：``error`` 非空 ⇒ 立刻返回它（400，鉴权之前）。
+    空串 / 只有空白 ⇒ ``title_required``；超 ``TITLE_MAX`` ⇒ ``title_too_long``；
+    非字符串 ⇒ ``title_not_string``（不 ``str()`` 硬转：那会把 42 静默改成 "42"）。
+    """
+    if not isinstance(title, str):
+        return "", _fail(CODE_INVALID_ARGUMENT, "title 必须是字符串", reason="title_not_string")
+    title_s = title.strip()
+    if not title_s:
+        return "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "title 不能为空（空串不是「不改」，是不合法）",
+            reason="title_required",
+        )
+    if len(title_s) > TITLE_MAX:
+        return "", _fail(
+            CODE_INVALID_ARGUMENT,
+            f"title 超过 {TITLE_MAX} 字符（收到 {len(title_s)}）",
+            reason="title_too_long",
+            max_length=TITLE_MAX,
+        )
+    return title_s, None
+
+
+def update_task_title(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    title: str,
+    expected_revision: int | None = None,
+    source: str = "api",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    account: subjects.Account | None = None,
+) -> CommandResult:
+    """改一个 Task 的 ``title``（``PATCH /v1/tasks/{taskId}``）。
+
+    判定顺序（顺序即判据）：
+
+    1. 形状（**鉴权之前**）：``task_id`` 必填 / ``title`` 非空且 ≤ ``TITLE_MAX``
+       ⇒ 否则 400（``task_id_required`` / ``title_required`` / ``title_too_long`` /
+       ``title_not_string``）。写错的值不该先换来一条拒绝审计。
+    2. Task 不存在 ⇒ 404 ``task_not_found``（入参可以是内部 id 或 ``task_key``）。
+    3. Issue 未挂项目 ⇒ 400（fail closed：没有项目就没有项目级角色判定）。
+    4. 权限 = **维护者档**（``task:update_status`` / 作用域 ``task:manage``）
+       **或** own 条件层（``task:update_own`` / 作用域 ``task:work`` + 条件：
+       该 Task 的当前 assignee、Issue 当前经办人、活跃 claim 持有者）。
+       条件不过 ⇒ 403 ``forbidden_role``（对外与「角色不够」同形）。
+    5. 版本：``expected_revision``（``If-Match``）与当前不符 ⇒ 409
+       ``version_conflict`` —— 不静默覆盖别人的改动。
+    6. 同值 ⇒ 200 ``changed=false``：不涨 ``revision``、不写事件。
+    7. 有变化 ⇒ ``UPDATE ... SET title = ?, revision = revision + 1 WHERE id = ?
+       AND revision = ?``（被抢跑 ⇒ 409）+ 一条 ``task.updated``（同事务）。
+
+    只改 ``title``：``status``（有自己的迁移）、``assignee``（``reassign``）、
+    ``task_key``（#326 永久不可变）都不在这里动。
+    """
+    task_ref = str(task_id or "").strip()
+    if not task_ref:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 必填", reason="task_id_required")
+    title_s, title_error = _normalize_title_arg(title)
+    if title_error is not None:
+        return title_error
+    source_s = str(source or "").strip() or "api"
+    now = _now(now_ms)
+    body = {"task_id": task_ref, "title": title_s}
+    try:
+        # 老库补列：与 update_issue / create_issue 同一手法（绝不手写 ALTER）。
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_task_title")
+            if broken is not None:
+                return broken
+            task = _read_task(work, task_ref)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_ref}")
+            task_s = str(task["id"] or task_ref)
+            issue_s = str(task["issue_id"] or "")
+            project = subjects.project_of_story(work, issue_s)
+            if not project:
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "Task 所属 Issue 未挂项目：无法按项目角色判定编辑权（先补 project_id）",
+                    task_id=task_s,
+                )
+            subject, authz_action = _verify_role_or_own(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project,
+                issue_id=issue_s,
+                role_action=TASK_TITLE_ROLE_ACTION,
+                own_action=TASK_TITLE_OWN_ACTION,
+                account=account,
+                task_id=task_s,
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            key, early = _idem_begin(work, credential, "update_task_title", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current = _revision_of(task)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+            old_title = str(task["title"] or "")
+            if title_s == old_title:
+                # 同值 no-op：200 + changed=false。不涨 revision、不写事件。
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "task_id": task_s,
+                        "issue_id": issue_s,
+                        "title": old_title,
+                        "revision": current,
+                        "changed": False,
+                        "authz_action": authz_action,
+                    },
+                    revision=current,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            updated = work.execute(
+                "UPDATE flow_tasks SET title = ?, revision = revision + 1"
+                " WHERE id = ? AND revision = ?",
+                (title_s, task_s, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(
+                    CODE_VERSION_CONFLICT, "Task 在判定后被改动", current_revision=current
+                )
+            _emit(
+                work,
+                ACTION_TASK_UPDATED,
+                "task",
+                task_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                payload={
+                    "task_id": task_s,
+                    "issue_id": issue_s,
+                    "old_title": old_title,
+                    "new_title": title_s,
+                    "actor_uid": subject.uid,
+                    "source": source_s,
+                    "authz_action": authz_action,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "task_id": task_s,
+                    "issue_id": issue_s,
+                    "title": title_s,
+                    "revision": current + 1,
+                    "changed": True,
+                    "authz_action": authz_action,
+                },
+                revision=current + 1,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def update_phase_title(
+    credential: subjects.Credential | None,
+    *,
+    phase_id: str,
+    title: str,
+    expected_revision: int | None = None,
+    source: str = "api",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+    account: subjects.Account | None = None,
+) -> CommandResult:
+    """改一个 Phase 的 ``title``（``PATCH /v1/phases/{phaseId}``）。
+
+    与 :func:`update_task_title` 对称，两处差别是**刻意的**：
+
+    * **权限走 Issue 内容编辑同域**（``issue:update`` = developer + 创建者本人那条
+      并集，与 :func:`update_issue` 逐字同判）—— Phase 是 Issue 的骨架，能改 Issue
+      的标题 / 正文的人就能改它的阶段名；不为它新开一个角色档，也不把「改阶段名」
+      降级成 task:work（那会让领了某个 Task 的人改写整张阶段图的名字）。
+    * **版本列是新的**（061）：``flow_phases.revision``，默认 1，同样「同值不涨、
+      有变化 +1、stale ⇒ 409」。
+
+    判定顺序：形状（鉴权前）⇒ Phase 不存在 / 所属 Issue 不可见（软删 ⇒ 同 404）
+    ⇒ Issue 未挂项目 400 ⇒ 权限（404 ``story_not_found`` / 403 ``forbidden_role``）
+    ⇒ 版本 ⇒ 同值 no-op ⇒ 更新 + 一条 ``phase.updated``（同事务）。
+    """
+    phase_s = str(phase_id or "").strip()
+    if not phase_s:
+        return _fail(CODE_INVALID_ARGUMENT, "phase_id 必填", reason="phase_id_required")
+    title_s, title_error = _normalize_title_arg(title)
+    if title_error is not None:
+        return title_error
+    source_s = str(source or "").strip() or "api"
+    now = _now(now_ms)
+    body = {"phase_id": phase_s, "title": title_s}
+    try:
+        # 老库补列（061）：flow_phases.revision —— 与 update_issue 同一手法。
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_phase_title")
+            if broken is not None:
+                return broken
+            phase = work.execute(
+                "SELECT * FROM flow_phases WHERE id = ?", (phase_s,)
+            ).fetchone()
+            if phase is None:
+                return _fail(CODE_PHASE_NOT_FOUND, f"phase={phase_s}")
+            # 所属 Issue：与读面同一口径（软删 ≡ 不存在）。
+            row, outcome = flow_db.resolve_issue_ref(
+                work, str(phase["issue_id"] or ""), alive_only=True
+            )
+            if row is None:
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"issue={flow_db.issue_ref_missing_detail(str(phase['issue_id'] or ''), outcome)}",
+                )
+            internal_id = str(row["id"] or "")
+            project = subjects.project_of_story(work, internal_id)
+            if not project:
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "Phase 所属 Issue 未挂项目：无法按项目角色判定编辑权（先补 project_id）",
+                    issue_id=internal_id,
+                )
+            # 权限与 update_issue **逐字同判**：角色 ≥ developer（``issue:update``）
+            # 并集「创建者本人」（reporter 能改自己建的那条 Issue 的阶段名）。
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project,
+                action="issue:update", account=account,
+            )
+            creator = str(row["user_id"] or "")
+            is_creator = bool(
+                creator
+                and creator == subject.uid
+                and isinstance(credential, subjects.Credential)
+                and creator == credential.normalized_uid
+            )
+            if (
+                not subject.verified
+                and is_creator
+                and subject.code == subjects.CODE_FORBIDDEN_ROLE
+            ):
+                subject = _verify(
+                    credential, work, now_ms=now, project_id="",
+                    action="issue:update", account=account,
+                )
+            if not subject.verified:
+                if subject.code in (
+                    subjects.CODE_FORBIDDEN_PROJECT,
+                    CODE_PROJECT_NOT_FOUND,
+                ):
+                    return _fail(
+                        CODE_STORY_NOT_FOUND,
+                        f"issue={internal_id}",
+                        failed_level=subject.failed_level,
+                    )
+                return _from_subject(subject)
+            key, early = _idem_begin(work, credential, "update_phase_title", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current = _revision_of(phase)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+            old_title = str(phase["title"] or "")
+            if title_s == old_title:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "phase_id": phase_s,
+                        "issue_id": internal_id,
+                        "title": old_title,
+                        "revision": current,
+                        "changed": False,
+                    },
+                    revision=current,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            updated = work.execute(
+                "UPDATE flow_phases SET title = ?, revision = revision + 1"
+                " WHERE id = ? AND revision = ?",
+                (title_s, phase_s, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(
+                    CODE_VERSION_CONFLICT, "Phase 在判定后被改动", current_revision=current
+                )
+            _emit(
+                work,
+                ACTION_PHASE_UPDATED,
+                "phase",
+                phase_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=current + 1,
+                payload={
+                    "phase_id": phase_s,
+                    "issue_id": internal_id,
+                    "old_title": old_title,
+                    "new_title": title_s,
+                    "actor_uid": subject.uid,
+                    "source": source_s,
+                    "authz_action": "issue:update",
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "phase_id": phase_s,
+                    "issue_id": internal_id,
+                    "title": title_s,
+                    "revision": current + 1,
+                    "changed": True,
+                },
+                revision=current + 1,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -15272,6 +15678,8 @@ __all__ = [
     "supersede_binding",
     "transition_issue",
     "update_issue",
+    "update_phase_title",
+    "update_task_title",
 ]
 
 
