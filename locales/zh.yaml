@@ -358,6 +358,7 @@ approval:
     story_archive: "归档 Story"
     cron_remove: "删除定时任务"
     cron_renew: "续期定时任务（追加执行额度 / 持久排班）"
+    cron_create_cross_owner: "跨归属创建定时任务"
     self_process: "终止进程"
   # 通用审批卡标题：主语 · 对象（对象 = target 第一段，<=60 字符）
   generic_title: "🔐 {action} · {target}"
@@ -632,6 +633,15 @@ cron:
   renew_revoked: "该续期批准已被撤销（请求编号 {request_id}），请发起新的续期申请。"
   renew_engine_not_configured: "审批引擎未配置。续期未生效。"
   renew_adapter_not_configured: "审批适配器未配置。续期未生效。"
+  # 跨归属登记审批（边界 8 / #173）· cross-owner registration approval
+  owner_only_for_create: "目标归属参数只能用于登记（新建）任务，不能用于 {action}"
+  owner_invalid: "归属名非法：{owner}（只接受字母数字与点、下划线、连字符，且不含 ..）"
+  cross_owner_engine_not_configured: "审批引擎未配置。跨归属登记未创建任务。"
+  cross_owner_adapter_not_configured: "审批适配器未配置。跨归属登记未创建任务。"
+  cross_owner_duplicate_pending: "归属 {owner} 的同名任务「{name}」已有待审批的登记请求，请勿重复操作。"
+  cross_owner_rejected: "用户拒绝了跨归属登记请求，任务未创建（归属 {owner}）。"
+  cross_owner_timeout: "跨归属登记审批超时，任务未创建（归属 {owner}）。"
+  cross_owner_card_reason: "智能体 {caller} 申请以 {owner} 的归属登记定时任务「{name}」—— 这会把持续执行权登记在他人名下（超出自己名下的边界），需要你批准。"
 # 牧笛协议协商告警 · Flute protocol negotiation alerts
 flute:
   negotiation:

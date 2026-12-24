@@ -66,6 +66,7 @@ from . import limits as _limits
 from . import orchestration as _orchestration
 from . import issue_carrier as _carrier
 from . import agent_run_link as _runlink
+from . import cross_owner as _cross_owner
 from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模块取这些名字）
     RUNTIME_DB_PATH,
     _TS_FMT,
@@ -314,23 +315,40 @@ def _normalize_created_by(created_by: str | None) -> str:
     return "cli:unknown"
 
 
-def _validate_ownership(owner: str, created_by: str) -> str:
+def _validate_ownership(
+    owner: str,
+    created_by: str,
+    *,
+    cross_owner_approval: str | None = None,
+) -> tuple[str, dict[str, str] | None]:
     """归属校验（§三 3.1 / 3.3）——所有任务（含纯脚本）必须绑定归属智能体。
 
     - 归属不得为空（纯脚本也要：脚本读写外部系统同样需要确定「用谁的身份」）
     - 智能体**不得**创建「以其他智能体身份执行」的任务（等于借用他人权限）
+    - 唯一的例外是**人类审批过的跨归属登记**（#173）：``created_by=agent:<caller>`` 且
+      ``owner != caller`` 时，只有带上有效的审批证明（``cross_owner_approval`` = 审批单 id）
+      才放行 —— 校验（已批准 / 人决策 / 目标一致 / 一次性）全在
+      :mod:`shepherd.cron.cross_owner`；没有证明 ⇒ 照旧拒绝（边界不变）。
+
+    Returns:
+        ``(owner, proof)`` —— ``proof`` 为审批证明详情（非跨归属 / 无审批路径 ⇒ ``None``）。
     """
     who = (owner or "").strip()
     if not who:
         raise CronError("任务必须声明归属智能体 · job must declare an owner")
+    proof: dict[str, str] | None = None
     if created_by.startswith("agent:"):
         creator = created_by.split(":", 1)[1]
         if who != creator:
-            raise CronError(
-                f"不得以其他智能体身份登记任务 · agent {creator!r} may not create a job "
-                f"owned by {who!r}（越权 · cross-owner registration denied）"
-            )
-    return who
+            aid = (cross_owner_approval or "").strip()
+            if not aid:
+                raise CronError(
+                    f"不得以其他智能体身份登记任务 · agent {creator!r} may not create a job "
+                    f"owned by {who!r}（越权 · cross-owner registration denied；"
+                    f"跨归属登记需人类审批 · a human-approved cross-owner approval is required）"
+                )
+            proof = _cross_owner.verify_approval(aid, owner=who, caller=creator)
+    return who, proof
 
 
 def _validate_participation(
@@ -425,12 +443,15 @@ def create_job(
     max_runs: int | None = None,
     timeout_seconds: int = 600,
     reason: str | None = None,
+    cross_owner_approval: str | None = None,
 ) -> dict[str, Any]:
     """登记一条任务。任一声明不自洽 → 抛 CronError 且不入库。
 
     - 表达式非法 / 类型未知 / id 冲突 / 归属越权 / 参与程度与执行体不匹配 /
       投递目标未授权 —— 全部在入库前拦下（§九：不得静默入库）
-    - 智能体创建的任务，归属只能是创建者自己（§三 3.3）
+    - 智能体创建的任务，归属只能是创建者自己（§三 3.3）；跨归属登记（#173）唯一的
+      例外是带上人类审批证明 ``cross_owner_approval``（审批单 id，校验一次性消费见
+      :mod:`shepherd.cron.cross_owner`）
     - Story 触发声明（§2.3）：Flow 模板 + 绑定模式 + 窗口期粒度必须自洽
     - 静态编排（§五）：steps 声明「步骤 + 承接者」，仅智能体参与的任务可声明
     """
@@ -459,8 +480,10 @@ def create_job(
 
     # ── 归属（§三）──
     who = _normalize_created_by(created_by)
-    owner = _validate_ownership(
-        owner or os.environ.get("SHEPHERD_PROFILE") or "", who
+    owner, cross_owner_proof = _validate_ownership(
+        owner or os.environ.get("SHEPHERD_PROFILE") or "",
+        who,
+        cross_owner_approval=cross_owner_approval,
     )
 
     # ── 执行体分级（§二 2.2）──
@@ -498,6 +521,17 @@ def create_job(
     with _tx() as conn:
         if conn.execute("SELECT id FROM cron_jobs WHERE id = ?", (jid,)).fetchone():
             raise CronError(f"任务 id 已存在 · job id already exists: {jid}")
+        if cross_owner_proof is not None:
+            # #173：跨归属登记的审批单是一次性凭据 —— 消费记录与任务落库**同一事务**
+            # （重放 / 后续失败都不会留下半截：要么都成，要么都不成）
+            _cross_owner.consume_approval(
+                conn,
+                proof=cross_owner_proof,
+                job_id=jid,
+                owner=owner,
+                caller=who.split(":", 1)[1],
+                reason=reason,
+            )
         conn.execute(
             """INSERT INTO cron_jobs
                (id, name, schedule, job_type, owner, created_by, skills, prompt, command,
@@ -519,7 +553,8 @@ def create_job(
         jid, changed_by=who, field="(created)",
         new_value=f"{job_type}/{mode}/owner={owner}"
                   + (f"/flow={flow_name}/story={binding}" if binding != "none" else "")
-                  + (f"/steps={len(_orchestration.parse_steps(steps_json))}" if steps_json else ""),
+                  + (f"/steps={len(_orchestration.parse_steps(steps_json))}" if steps_json else "")
+                  + (f"/approval={cross_owner_proof['approval_id']}" if cross_owner_proof else ""),
         reason=reason,
     )
     logger.info("Cron job created: %s (%s, %s, owner=%s)", jid, expr, job_type, owner)

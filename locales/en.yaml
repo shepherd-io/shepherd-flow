@@ -362,6 +362,7 @@ approval:
     story_archive: "Archive story"
     cron_remove: "Delete scheduled job"
     cron_renew: "Renew scheduled job (more runs / persistent schedule)"
+    cron_create_cross_owner: "Create scheduled job for another owner"
     self_process: "Stop a process"
   # Generic card title: subject · object (object = first segment of target, <=60 chars)
   generic_title: "🔐 {action} · {target}"
@@ -639,6 +640,15 @@ cron:
   renew_revoked: "That renewal grant was revoked (request_id {request_id}); start a new renewal request."
   renew_engine_not_configured: "Approval engine not configured. Renewal not applied."
   renew_adapter_not_configured: "Approval adapter not configured. Renewal not applied."
+  # 跨归属登记审批（边界 8 / #173）· cross-owner registration approval
+  owner_only_for_create: "owner may only be used with create, not {action}"
+  owner_invalid: "Invalid owner profile name: {owner} (letters/digits plus . _ - only, no ..)"
+  cross_owner_engine_not_configured: "Approval engine not configured. Cross-owner registration did not create a job."
+  cross_owner_adapter_not_configured: "Approval adapter not configured. Cross-owner registration did not create a job."
+  cross_owner_duplicate_pending: "A cross-owner registration for job \"{name}\" (owner {owner}) is already pending. Do not repeat."
+  cross_owner_rejected: "User rejected the cross-owner registration request; no job created (owner {owner})."
+  cross_owner_timeout: "Cross-owner registration approval timed out; no job created (owner {owner})."
+  cross_owner_card_reason: "Agent {caller} asks to register scheduled job \"{name}\" owned by {owner} — that places recurring execution rights under another profile's name (beyond the caller's own boundary) and needs your approval."
 # Flute protocol negotiation alerts
 flute:
   negotiation:
