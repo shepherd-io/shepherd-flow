@@ -258,8 +258,8 @@ def test_rework_requires_reason_and_advances_snapshot(env: Env):
     assert exc.value.code == la.CODE_REASON_REQUIRED
 
     out = _decide(env, iid, "review", "rework", REVIEWER, reason="缺集成测试")
-    assert out["status"] == "in_progress"
-    assert env.status(iid) == "in_progress"
+    assert out["status"] == "reopen"
+    assert env.status(iid) == "reopen"
     assert env.reopen_count(iid) == 1
     assert out["snapshot_ref"] == "cycle:0"
 
@@ -324,7 +324,7 @@ def test_append_task_reopens_reviewed_and_invalidates_snapshot(env: Env):
         conn=env.conn,
     )
     assert result.ok, result.code
-    assert env.status(iid) == "in_progress"
+    assert env.status(iid) == "reopen"
     assert env.reopen_count(iid) == 1
 
 

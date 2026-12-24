@@ -1089,6 +1089,17 @@ _OWN_FALLBACK_CODES: frozenset[str] = frozenset(
 )
 
 
+def _effective_uid(subject: subjects.Subject) -> str:
+    """生效身份 uid（0.5.4 · #406）：``acting_as=owner`` 用归属人，否则用自己。
+
+    责任身份（assignee / reviewer_uid / qa_uid / owner）比的就是这个值 ——
+    与 :func:`_verify_role_or_own` 里判 own 条件用的是同一个口径。
+    """
+    if subject.acting_as == grant_policy.ACTING_AS_OWNER and subject.owner_uid:
+        return subject.owner_uid
+    return subject.uid
+
+
 def _verify_role_or_own(
     credential: subjects.Credential | None,
     conn: sqlite3.Connection,
@@ -7132,13 +7143,14 @@ def append_task(
             reopened = status_now in flow_lifecycle.PRE_TERMINAL_STATUSES
             after_rev: int | None = None
             if reopened:
-                # 自动重开：同事务 <resolved|reviewed|accepted> -> in_progress。**保留**
+                # 自动重开：同事务 <resolved|reviewed|accepted> -> reopen（0.5.4 · #406 起
+                # 是**独立**的 ``reopen`` 状态，不再直接落 ``in_progress``）。**保留**
                 # resolved_at_ms（历史事实不改写）；reopen_count + 1；revision + 1。
-                # 0.4.0（054 · 卡 6）：``reviewed`` / ``accepted`` 同样回 in_progress；
+                # 0.4.0（054 · 卡 6）：``reviewed`` / ``accepted`` 同样自动重开；
                 # `reopen_count + 1` 让交付快照前进 ⇒ 旧快照上的 review/qa pass 全部失效
                 # （不删结论行，只是不再参与判定）。
                 work.execute(
-                    "UPDATE issues SET status = 'in_progress',"
+                    "UPDATE issues SET status = 'reopen',"
                     " reopen_count = reopen_count + 1, revision = revision + 1,"
                     " updated_at = datetime('now', 'localtime')"
                     " WHERE id = ? AND status = ?",
@@ -7157,7 +7169,7 @@ def append_task(
                     payload={
                         "reason": "task_appended",
                         "from": status_now,
-                        "to": "in_progress",
+                        "to": flow_lifecycle.STATUS_REOPEN,
                         "task_id": task_id,
                         "task_key": task_key,
                         "gates_invalidated": status_now
@@ -7208,7 +7220,9 @@ def append_task(
                     "status": task_status,
                     "assignee": assignee_s,
                     "depends_on": dep_ids,
-                    "issue_status": "in_progress" if reopened else status_now,
+                    "issue_status": (
+                        flow_lifecycle.STATUS_REOPEN if reopened else status_now
+                    ),
                     "reopened": reopened,
                     "authz_action": authz_action,
                     "revision": after_rev if after_rev is not None else issue_rev,
@@ -10757,7 +10771,7 @@ def complete(
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# ⑦ verify（完成确认 / 打回）—— ``resolved -> done`` / ``resolved -> in_progress``
+# ⑦ verify（完成确认 / 打回）—— ``resolved -> done`` / ``resolved -> reopen``
 # ══════════════════════════════════════════════════════════════════════════
 
 #: 完成确认的两个决定（设计 §6 ``POST /v1/issues/{id}/verify`` 的 body）。
@@ -10786,10 +10800,12 @@ def verify(
 
     - ``pass`` ⇒ ``confirm_done``：协作模式只认 ``verifier_uid`` 且过 owner 级
       独立性；个人模式只认**人类** Issue owner。
-    - ``reopen`` ⇒ ``reopen_resolved``：必须给原因，落点 ``in_progress``。
+    - ``reopen`` ⇒ ``reopen_resolved``：必须给原因，落点 ``reopen``（0.5.4 · #406）。
 
-    权限面：项目成员即可**发起**（``issue:read``），真正的门是「你是不是这条 Issue
-    的完成确认人」—— 由生命周期服务判，命令层不另造一套。
+    权限面（0.5.4 · #406）：项目成员即可**发起**（``issue:read``）；「你是不是责任
+    身份」由生命周期服务判 —— maintainer / owner 角色不受限，developer 只在是
+    ``issues.owner``（需求所有者）时凭责任身份确认，其余主体仍走原 Verifier /
+    人类 owner 路径。命令层不另造一套。
     """
     story_s = str(story_id or "").strip()
     if not story_s:
@@ -10870,6 +10886,8 @@ def verify(
                         actor_owner_uid=subject.owner_uid,
                         actor_kind=subject.kind,
                         actor_audit_uid=subject.audit_uid,
+                        project_role=subject.project_role,
+                        effective_uid=_effective_uid(subject),
                         evidence=evidence,
                         expected_revision=current,
                         now_ms=now,
@@ -10882,6 +10900,8 @@ def verify(
                         actor_owner_uid=subject.owner_uid,
                         actor_kind=subject.kind,
                         actor_audit_uid=subject.audit_uid,
+                        project_role=subject.project_role,
+                        effective_uid=_effective_uid(subject),
                         reason=reason,
                         evidence=evidence,
                         expected_revision=current,
@@ -10930,9 +10950,10 @@ def gate_decision(
     判定与写入都在 :mod:`shepherd.flow.lifecycle_actions`（:func:`gate_decision`），
     本函数只负责鉴权、版本校验、幂等账本与事务边界 —— 与 :func:`verify` 同一形状。
 
-    权限面：项目成员即可**发起**（``issue:read``）；「你是不是当前判定人」由
-    生命周期服务按 ``issues.reviewer_uid`` / ``issues.qa_uid`` 判（``not_reviewer``
-    / ``not_qa`` / ``self_review`` / ``self_qa``），命令层不另造一套。
+    权限面（0.5.4 · #406）：maintainer 及以上走 ``issue:gate_decide``，不受责任身份
+    限制；developer 走责任槽位条件动作（``issue:review_own`` / ``issue:qa_own``，
+    当前 ``issues.reviewer_uid`` / ``issues.qa_uid`` 必须是我）。槽位比对、独立性
+    （``self_review`` / ``self_qa``）与门禁策略仍由生命周期服务判，命令层不另造一套。
     """
     story_s = str(story_id or "").strip()
     if not story_s:
@@ -10965,13 +10986,26 @@ def gate_decision(
                 )
             story_s = str(story["id"] or story_s)
             project = subjects.project_of_story(conn, story_s)
-            subject = _verify(
-                credential,
-                conn,
-                now_ms=now,
-                project_id=project,
-                action="issue:read" if project else "",
-            )
+            if project:
+                # 0.5.4 · #406：maintainer 及以上走 issue:gate_decide（不受责任身份限制）；
+                # developer 回落到责任槽位条件动作（当前 reviewer_uid / qa_uid 必须是我）。
+                subject, authz_action = _verify_role_or_own(
+                    credential,
+                    conn,
+                    now_ms=now,
+                    project_id=project,
+                    issue_id=story_s,
+                    role_action="issue:gate_decide",
+                    own_action=f"issue:{key}_own",
+                )
+            else:
+                subject, authz_action = _verify(
+                    credential,
+                    conn,
+                    now_ms=now,
+                    project_id=project,
+                    action="issue:read",
+                ), "issue:gate_decide"
             if not subject.verified:
                 return _from_subject(subject)
 
@@ -11010,6 +11044,9 @@ def gate_decision(
                     actor_owner_uid=subject.owner_uid,
                     actor_kind=subject.kind,
                     actor_audit_uid=subject.audit_uid,
+                    project_role=subject.project_role,
+                    effective_uid=_effective_uid(subject),
+                    authz_action=authz_action,
                     reason=reason,
                     evidence=evidence,
                     expected_revision=current,

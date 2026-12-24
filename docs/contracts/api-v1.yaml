@@ -2593,18 +2593,24 @@ paths:
       description: |
         迁移显式表达，不用通用 `PATCH status`。`actionKey` 取自 `available_actions`：
 
-        - `start`：`open -> in_progress`。不要求 active 主 Flow；权限同完成
-          （`task:update_status`）。当前经办人或持有该 Issue 任一活跃 Task claim
-          的 `developer` 也可开始自己的 Issue（`issue:start_own` 条件通道）。
-        - `resolve`：`in_progress -> resolved`。守卫要求所有必需 Task 已解决、必需联调
-          Gate 已 `pass`（无 Gate 的 Flow 空真放行，不伪造 `pass`）。当前经办人或持有
-          该 Issue 任一活跃 Task claim 的 `developer` 也可提交解决（`issue:resolve_own`
-          条件通道，守卫不变）。`open`
-          直接调用 ⇒ `invalid_transition`，不会跳到 `resolved`。
-        - `confirm`：`resolved -> done`。完成确认按创建时快照的 `completion_policy`
-          判权：协作模式只认 `verifier_uid` 且必须与经办人不同责任主体；个人模式只认
-          人类 Issue owner。
-        - `reopen`：`resolved -> in_progress`。**必须给 `reason`**，历史结论不改。
+        - `start`：`open -> in_progress`（`reopen -> in_progress` 同语义）。不要求 active
+          主 Flow；权限同完成（`task:update_status`）。当前经办人或持有该 Issue 任一活跃
+          Task claim 的 `developer` 也可开始自己的 Issue（`issue:start_own` 条件通道）；
+          `maintainer` / `owner` 不受责任身份限制。
+        - `resolve`：`in_progress -> resolved`（`open` / `reopen` 可直接收口，0.5.4 · #406）。
+          守卫要求所有必需 Task 已解决、必需联调 Gate 已 `pass`（无 Gate 的 Flow 空真
+          放行，不伪造 `pass`）。当前经办人或持有该 Issue 任一活跃 Task claim 的
+          `developer` 也可提交解决（`issue:resolve_own` 条件通道，守卫不变）；`maintainer`
+          / `owner` 不受责任身份限制。
+        - `confirm`：`resolved | reviewed | accepted -> done`。完成确认按创建时快照的
+          `completion_policy` 判权：协作模式只认 `verifier_uid` 且必须与经办人不同责任
+          主体；个人模式只认人类 Issue owner。0.5.4 · #406 起项目 `maintainer` / `owner`
+          与 `issues.owner`（developer）也可确认（回执带 `authz_action`）；`open` /
+          `in_progress` / `reopen` 不能直接 done。
+        - `reopen`：`resolved | reviewed | accepted -> reopen`（0.5.4 · #406 起落点是独立
+          `reopen` 状态）。**必须给 `reason`**，历史结论不改。`resolved` / `reviewed` 上
+          `developer` 需是当前 `reviewer_uid` / `qa_uid`，`maintainer` / `owner` 不受限；
+          `accepted` 保持原 Verifier / 人类 Issue owner 路径。
 
         接口只做迁移，不承载业务规则；`done` 只能由 `confirm` 写入，没有任何旁路。
       parameters:
@@ -2675,11 +2681,13 @@ paths:
         Issue 级**顺序门禁**的第一步（生命周期层，不是 Flow 角色）。
 
         - 判定人 = `issues.reviewer_uid`（显式槽位，不进 `ROLE_ORDER`、不授予权限）；
-          越权 ⇒ 403 `not_reviewer`，自评（与经办人同责任主体）⇒ 403 `self_review`。
+          越权 ⇒ 403 `not_reviewer` / `forbidden_role`，自评（与经办人同责任主体）⇒ 403
+          `self_review`。0.5.4 · #406 起项目 `maintainer` / `owner` 不受责任身份限制
+          （槽位本身仍必须存在）。
         - 前置状态：`resolved`（Review 生效时不能跳过它直接判 QA ⇒ 409
           `review_not_passed`）；门禁未生效 ⇒ 409 `invalid_transition`。
         - `pass` ⇒ `reviewed`；`rework` 必须带 `reason`（`reason_required`）⇒ 落点
-          `in_progress`，`reopen_count + 1` ⇒ 交付快照前进 ⇒ 旧快照上的 `pass` 全部失效
+          `reopen`，`reopen_count + 1` ⇒ 交付快照前进 ⇒ 旧快照上的 `pass` 全部失效
           （`issue_gate_results` 只追加，不删行）。
         - 结论落 `issue_gate_results`，事件 `issue.review_passed` / `issue.review_rework`
           + `issue.reviewed`（状态进入）。
@@ -2744,7 +2752,7 @@ paths:
         - 判定人 = `issues.qa_uid`；越权 ⇒ `not_qa`，自评 ⇒ `self_qa`。
         - 前置状态：`reviewed`；或 `resolved` **且 Review 门禁未生效**（Review 生效时
           直接判 QA ⇒ 409 `review_not_passed`）。
-        - `pass` ⇒ `accepted`；`rework` 同上（`in_progress` + 快照前进）。
+        - `pass` ⇒ `accepted`；`rework` 同上（落点 `reopen` + 快照前进）。
       parameters:
         - name: issueId
           in: path
@@ -3067,7 +3075,7 @@ paths:
           Task claim 的人；developer 档）。
         - 只有非终态 Issue 可追加：`done` / `closed` / `archived` ⇒ 409 `issue_terminal`
           （请新建 Issue 并引用原 Issue）。
-        - `resolved` 状态追加 ⇒ **同事务**自动 `resolved -> in_progress` 重开
+        - `resolved` / `reviewed` / `accepted` 状态追加 ⇒ **同事务**自动重开为 `reopen`
           （`reopen_count + 1`、`revision + 1`、**保留**历史 `resolved_at_ms`），事件
           `issue.reopened`（payload `reason="task_appended"`）；响应 `reopened=true`。
         - Task 编号走项目级 `task_key` 取号（同事务；`task_key_mode=off` ⇒ 空串）。
@@ -7944,10 +7952,10 @@ components:
           items: {type: string}
         issue_status:
           type: string
-          description: 追加后的 Issue 状态（`resolved` 追加 ⇒ `in_progress`）
+          description: 追加后的 Issue 状态（`resolved` / `reviewed` / `accepted` 追加 ⇒ `reopen`）
         reopened:
           type: boolean
-          description: 是否因追加而自动把 Issue 从 `resolved` 重开为 `in_progress`
+          description: 是否因追加而自动把 Issue 从 `resolved` / `reviewed` / `accepted` 重开为 `reopen`
         revision: {type: integer}
 
     TaskStopInput:
@@ -8040,13 +8048,19 @@ components:
         decision: {type: string, enum: [pass, reopen]}
         gate_mode: {type: string, enum: [none, required]}
         note: {type: string}
+        authz_action:
+          type: string
+          description: >-
+            本次授权走的动作（0.5.4 · #406）：`issue:confirm_verifier`（原 Verifier / 人类
+            Issue owner 路径）、`issue:confirm_owner`（developer 且是 `issues.owner`）、
+            `issue:confirm_maintainer`（`maintainer` / `owner` 项目角色不受责任身份限制）。
         revision: {type: integer}
 
     IssueGateDecision:
       type: object
       description: >-
         Issue 级门禁判定（`review` / `qa`）的回执。`status` 是落点状态：
-        `pass` ⇒ `reviewed` / `accepted`；`rework` ⇒ `in_progress`（并 `reopen_count + 1`）。
+        `pass` ⇒ `reviewed` / `accepted`；`rework` ⇒ `reopen`（并 `reopen_count + 1`）。
       properties:
         issue_id: {type: string}
         story_id: {type: string}
@@ -8055,7 +8069,16 @@ components:
         changed: {type: boolean}
         gate_key: {type: string, enum: [review, qa]}
         decision: {type: string, enum: [pass, rework]}
-        decided_by: {type: string, description: 生效的判定人 uid（reviewer_uid / qa_uid）}
+        decided_by:
+          type: string
+          description: >-
+            生效的判定人 uid：责任身份槽位持有人（reviewer_uid / qa_uid），或
+            `maintainer` / `owner` 旁路判定时的实际下判人（0.5.4 · #406）。
+        authz_action:
+          type: string
+          description: >-
+            本次判定授权的动作（0.5.4 · #406）：`issue:gate_decide`（`maintainer` / `owner`
+            不受责任身份限制）或 `issue:review_own` / `issue:qa_own`（当前责任槽位持有人）。
         snapshot_ref: {type: string, description: 结论绑定的交付快照（cycle:<reopen_count>）}
         gate_result_id: {type: string}
         reason: {type: string}

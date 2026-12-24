@@ -161,7 +161,7 @@ def test_acceptance_reject_does_not_notify(env):
     assert applied["outcome"] == "reworked"
     assert applied["notify_done"] is False
     assert applied["done_notify"] is None
-    assert env.row(iid)["status"] == "in_progress"
+    assert env.row(iid)["status"] == "reopen"
     assert env.row(iid)["archived_at"] in (None, "")
 
 
@@ -516,7 +516,7 @@ def test_acceptance_callback_does_not_forward_signal_when_rejected(env, monkeypa
     result = ns["_handle_approval_engine_callback"](_callback_raw(req.id), req.id)
 
     assert result is not None and result["decision"] == "reject"
-    assert env.row(iid)["status"] == "in_progress"
+    assert env.row(iid)["status"] == "reopen"
     assert len(executor.submitted) == 1
     _fn, args, _kwargs = executor.submitted[0]
     assert args[1] is None, "打回不得把完成提示信号交给后台"

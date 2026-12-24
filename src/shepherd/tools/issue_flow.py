@@ -360,7 +360,7 @@ async def request_acceptance_card(
     """为 ``resolved`` 需求发**验收授权卡**（只发卡，不阻塞）.
 
     人类说「验收」/ 工具执行完成都走这里。卡片回调由
-    :func:`apply_acceptance_decision` 落 ``done`` / ``in_progress``。
+    :func:`apply_acceptance_decision` 落 ``done`` / ``reopen``。
 
     Returns:
         ``{"outcome": sent|pending|already_done|not_resolved|no_channel|
@@ -438,7 +438,7 @@ def apply_acceptance_decision(req, decision: str) -> dict[str, Any]:
     """验收授权卡决策落地 · Apply a ``story.complete`` card decision.
 
     由网关卡片回调调用（不是审批引擎自己会做的事）：批准 ⇒
-    ``verify(pass)`` ⇒ ``done``；拒绝 ⇒ ``verify(reopen)`` ⇒ ``in_progress``。
+    ``verify(pass)`` ⇒ ``done``；拒绝 ⇒ ``verify(reopen)`` ⇒ ``reopen``。
 
     **只落库并回传结果信号，不投递任何消息**：这次确认真的把 Issue 推进到
     ``done`` 时结果里带 ``notify_done=True`` + ``done_notify``（story_id /
@@ -954,7 +954,7 @@ async def advance_handler(story_id: str, acting_as: str = ACTING_AS_DEFAULT) -> 
         #    没有边的老 Issue 走 sequence 顺序模式，行为与改造前一致。
         refresh_phase_statuses_on(conn, story_id)
 
-        if story.status in ("open", "assigned"):
+        if story.status in ("open", "assigned", "reopen"):
             from ..flow import lifecycle_actions as _lifecycle
 
             # 与显式 start 共用同一个写入者：阶段推进只是「顺带开始」，
@@ -1110,7 +1110,7 @@ async def complete_handler(
     🚪 **落点是 ``resolved``，不是 ``done``**（036 上线前补口）：执行完成 = ``resolved``
     （Task 全完成 + 必需联调 Gate 全 `pass`）；``done`` 只由**人类验收**产生 ——
     本函数在 resolved 后发「✅ 执行完成 · 等待验收」授权卡，人类点「确认验收」才 done，
-    点「打回整改」则回到 in_progress。无授权通道 / 无人类验收人时保持 resolved，
+    点「打回整改」则回到 reopen（0.5.4 · #406 起是独立状态）。无授权通道 / 无人类验收人时保持 resolved，
     由人类用 ``/验收`` 兜底。
     本处理函数与命令层 ``flow.commands.complete`` **共用同一个完成服务**
     （``flow.completion.resolve_issue``）—— 这里不再自己调 ``update_story_status``、

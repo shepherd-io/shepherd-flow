@@ -28,6 +28,8 @@ ACTION_QA = "qa"
 
 STATUS_OPEN = "open"
 STATUS_IN_PROGRESS = "in_progress"
+#: 0.5.4 · #406：打回待返工（Review / QA rework、完成确认打回、append_task 自动重开）。
+STATUS_REOPEN = "reopen"
 STATUS_RESOLVED = "resolved"
 #: 0.4.0 · Review 门禁通过（等待 QA 门禁 / 完成确认）。
 STATUS_REVIEWED = "reviewed"
@@ -50,6 +52,28 @@ _TRANSITIONS: dict[str, tuple[dict[str, Any], ...]] = {
         {
             "action": ACTION_START,
             "to_status": STATUS_IN_PROGRESS,
+            "requires_reason": False,
+            "requires_evidence": False,
+        },
+        # 0.5.4 · #406：``open`` 直接收口（direct resolve）—— 完成守卫照旧
+        # （Task 全完成 + 必需联调 Gate pass），不因为是 open 就少问一句。
+        {
+            "action": ACTION_RESOLVE,
+            "to_status": STATUS_RESOLVED,
+            "requires_reason": False,
+            "requires_evidence": False,
+        },
+    ),
+    STATUS_REOPEN: (
+        {
+            "action": ACTION_START,
+            "to_status": STATUS_IN_PROGRESS,
+            "requires_reason": False,
+            "requires_evidence": False,
+        },
+        {
+            "action": ACTION_RESOLVE,
+            "to_status": STATUS_RESOLVED,
             "requires_reason": False,
             "requires_evidence": False,
         },
@@ -83,7 +107,7 @@ _TRANSITIONS: dict[str, tuple[dict[str, Any], ...]] = {
         },
         {
             "action": ACTION_REOPEN,
-            "to_status": STATUS_IN_PROGRESS,
+            "to_status": STATUS_REOPEN,
             "requires_reason": True,
             "requires_evidence": False,
         },
@@ -103,7 +127,7 @@ _TRANSITIONS: dict[str, tuple[dict[str, Any], ...]] = {
         },
         {
             "action": ACTION_REOPEN,
-            "to_status": STATUS_IN_PROGRESS,
+            "to_status": STATUS_REOPEN,
             "requires_reason": True,
             "requires_evidence": False,
         },
@@ -117,7 +141,7 @@ _TRANSITIONS: dict[str, tuple[dict[str, Any], ...]] = {
         },
         {
             "action": ACTION_REOPEN,
-            "to_status": STATUS_IN_PROGRESS,
+            "to_status": STATUS_REOPEN,
             "requires_reason": True,
             "requires_evidence": False,
         },

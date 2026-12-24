@@ -350,13 +350,13 @@ def test_append_task_on_resolved_issue_reopens_and_keeps_history(world):
     )
     assert result.ok and result.http_status == 201, result.to_dict()
     assert result.data["reopened"] is True
-    assert result.data["issue_status"] == "in_progress"
+    assert result.data["issue_status"] == "reopen"
 
     row = conn.execute(
         "SELECT status, resolved_at_ms, reopen_count, revision FROM issues WHERE id = ?",
         (issue_id,),
     ).fetchone()
-    assert row["status"] == "in_progress"
+    assert row["status"] == "reopen"
     # 历史 resolved_at_ms **保留**（不改写）
     assert int(row["resolved_at_ms"]) == 1700000000123
     assert int(row["reopen_count"]) == int(before["reopen_count"]) + 1
@@ -365,7 +365,7 @@ def test_append_task_on_resolved_issue_reopens_and_keeps_history(world):
     reopened = _events(conn, "issue.reopened")
     assert len(reopened) == 1
     assert reopened[0]["reason"] == "task_appended"
-    assert reopened[0]["from"] == "resolved" and reopened[0]["to"] == "in_progress"
+    assert reopened[0]["from"] == "resolved" and reopened[0]["to"] == "reopen"
     assert reopened[0]["task_id"] == result.data["task_id"]
 
 

@@ -89,6 +89,6 @@ def issue_accepts_appended_task(status: object) -> bool:
     """非终态（= 允许追加 Task）的 Issue 状态判据。
 
     只拒 ``done`` / ``closed`` / ``archived``；``resolved`` 与 ``pending review``
-    一类的状态允许追加（``resolved`` 追加时同事务自动 reopen 到 ``in_progress``）。
+    一类的状态允许追加（``resolved`` 追加时同事务自动 reopen 到 ``reopen``）。
     """
     return str(status or "").strip().lower() not in ISSUE_APPEND_TERMINAL_STATUSES

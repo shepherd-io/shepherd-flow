@@ -345,7 +345,7 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         body_required=True,
     ),
     # 054（0.4.0）· Issue 级 Review / QA 门禁判定（设计 §3.2.1 / §六）。
-    # pass ⇒ reviewed / accepted；rework ⇒ in_progress（reopen_count + 1，旧 pass 失效）。
+    # pass ⇒ reviewed / accepted；rework ⇒ reopen（reopen_count + 1，旧 pass 失效）。
     RouteSpec("POST", "/v1/issues/{issueId}/review", "issue_review", body_required=True),
     RouteSpec("POST", "/v1/issues/{issueId}/qa", "issue_qa", body_required=True),
     # 0.4.0 · 卡 7：Issue 级门禁策略覆盖（review_policy / qa_policy + reason；maintainer）
@@ -3714,7 +3714,8 @@ class ApiApp:
         body 白名单：``title``（必填）/ ``phase``（可选，缺省用 / 建默认 ``Execution``
         阶段）/ ``assignee`` / ``depends_on`` / ``idempotency_key``（请求头另有）。
         ``done`` / ``closed`` / ``archived`` ⇒ 409 ``issue_terminal``（提示新建 Issue
-        并引用原 Issue）；``resolved`` ⇒ 同事务自动 reopen 到 ``in_progress``。
+        并引用原 Issue）；``resolved`` / ``reviewed`` / ``accepted`` ⇒ 同事务自动
+        reopen 到 ``reopen``。
         """
         body = dict(request.body or {})
         extra = sorted(set(body) - set(flow_commands.APPEND_TASK_BODY_FIELDS))
@@ -6574,6 +6575,8 @@ _ISSUE_GATE_FIELDS: tuple[str, ...] = (
     "gate_key",
     "decision",
     "decided_by",
+    # 0.5.4 · #406：maintainer bypass 记 issue:gate_decide；责任身份记 issue:*_own
+    "authz_action",
     "snapshot_ref",
     "gate_result_id",
     "reason",
@@ -6823,6 +6826,8 @@ _TRANSITION_FIELDS: tuple[str, ...] = (
     "decision",
     "note",
     "gate_mode",
+    # 0.5.4 · #406：本次授权走的是哪条动作（责任身份分支可审计）
+    "authz_action",
     "revision",
 )
 

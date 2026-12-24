@@ -21,7 +21,8 @@
    ``authz.acceptance_independence``（owner 级，不是角色级）；``human_confirm``
    （个人模式 / 未快照的历史行）只认**人类** Issue owner，owner 不是人类一律
    ``human_owner_required``，不回落项目 owner 或其他成员。
-2. **打回（``resolved -> reopen``）必须给原因**，落点 ``in_progress``，
+2. **打回（``resolved|reviewed|accepted -> reopen``）必须给原因**，落点是**独立**的
+   ``reopen`` 状态（0.5.4 · #406 起，不再直接落 ``in_progress``），
    ``reopen_count + 1``；已经发生过的解决时间与结论（``resolved_at_ms``、
    ``domain_events``）一行都不改 —— 历史是历史。
 3. **归档不回写 ``done``** —— :func:`archive_issue` 只写 ``status='archived'`` +
@@ -55,6 +56,10 @@ from . import subjects
 
 STATUS_OPEN = "open"
 STATUS_IN_PROGRESS = "in_progress"
+#: 0.5.4 · #406：**独立**的 ``reopen``（打回待返工）状态 —— Review / QA ``rework``、
+#: 完成确认打回（reopen）、``append_task`` 自动重开的落点都是它。``reopen_count``
+#: 语义不变（+1 让交付快照前进）；从 ``reopen`` 再 start ⇒ ``in_progress`` / resolve ⇒ ``resolved``。
+STATUS_REOPEN = "reopen"
 STATUS_RESOLVED = "resolved"
 #: 0.4.0（054）· Issue 级 Review 门禁通过，等待 QA 门禁。
 STATUS_REVIEWED = "reviewed"
@@ -404,16 +409,108 @@ def _guard_not_terminal(row: sqlite3.Row, *, action: str) -> None:
         )
 
 
-def _same_confirmation(row: sqlite3.Row, actor_uid: str, evidence: str) -> bool:
-    """已 done 的行是否就是**这一次**确认（幂等重放）。"""
-    return (
-        _status_of(row) == STATUS_DONE
-        and _text(row, "verifier_uid") == actor_uid
-        and _text(row, "verification_evidence") == evidence
-    )
+def _confirmed_by_from_done_event(conn: sqlite3.Connection, sid: str) -> str:
+    """最近一条 ``issue.done`` 事件里记下的**真实确认人**（``payload.confirmed_by``）。
+
+    责任身份分支（0.5.4 · #406）不伪造 ``verifier_uid``：槽位上可能仍是旧 Verifier
+    （也可能为空）⇒ 想判「是不是同一个人确认的」只能读回确认那一刻的
+    ``confirmed_by``（生效身份）。账本不存在 / 行缺失 / 载荷坏掉 ⇒ 返回空串
+    （调用方按既有分支口径兜底，不当作命中）。
+    """
+    if not guard.has_table(conn, events.TABLE):
+        return ""
+    try:
+        found = conn.execute(
+            f"SELECT payload_json FROM {events.TABLE}"
+            " WHERE resource_id = ? AND action = ? ORDER BY id DESC LIMIT 1",
+            (sid, ACTION_DONE),
+        ).fetchone()
+    except sqlite3.Error:
+        return ""
+    if found is None:
+        return ""
+    payload = guard.loads(found["payload_json"], {})
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("confirmed_by") or "").strip()
 
 
-#: 完成确认可以打回（``-> in_progress``）的三个**完成前**状态（0.4.0 · 054）。
+def _same_confirmation(
+    conn: sqlite3.Connection,
+    sid: str,
+    row: sqlite3.Row,
+    actor_uid: str,
+    evidence: str,
+    *,
+    branch: str = "",
+    effective_uid: str = "",
+) -> bool:
+    """已 done 的行是否就是**这一次**确认（幂等重放）。
+
+    - 原 Verifier / 人类 owner 路径：``verifier_uid == actor_uid`` 严格比对（逐字不变）。
+    - 责任身份分支（0.5.4 · #406）不伪造 ``verifier_uid``：那一路确认后槽位上可能仍是
+      旧 Verifier（哪怕非空），也可能为空 ⇒ 「同一确认人」以最近一条 ``issue.done``
+      事件的 ``confirmed_by`` 为准（比生效身份，``acting_as`` 时同样是那个人）。
+      账本不可得时按既有分支口径兜底：``verifier_uid`` 为空 ⇒ 走了责任身份分支即算
+      同一次确认；``verifier_uid`` 非空 ⇒ 仍按严格比对判否。
+    """
+    if _status_of(row) != STATUS_DONE or _text(row, "verification_evidence") != evidence:
+        return False
+    verifier = _text(row, "verifier_uid")
+    if verifier and verifier == actor_uid:
+        return True
+    if not branch:
+        return False
+    confirmed_by = _confirmed_by_from_done_event(conn, sid)
+    if confirmed_by:
+        who = str(effective_uid or "").strip() or actor_uid
+        return confirmed_by == who
+    return not verifier
+
+
+#: 0.5.4 · #406：完成确认的三条授权路径（记进事件 payload 的 ``authz_action``）。
+AUTHZ_CONFIRM_VERIFIER = "issue:confirm_verifier"
+AUTHZ_CONFIRM_OWNER = "issue:confirm_owner"
+AUTHZ_CONFIRM_MAINTAINER = "issue:confirm_maintainer"
+#: 0.5.4 · #406：打回的三条责任身份路径（同样记进 ``issue.reopened`` 事件的 ``authz_action``）。
+AUTHZ_REOPEN_REVIEWER = "issue:reopen_reviewer"
+AUTHZ_REOPEN_QA = "issue:reopen_qa"
+AUTHZ_REOPEN_MAINTAINER = "issue:reopen_maintainer"
+
+#: 「你不是这条确认链上的人」这一类拒绝码 —— 只有它们允许轮到责任身份分支兜底；
+#: ``self_acceptance`` / ``owner_unknown`` 是独立性与可证明性的硬拒，不放宽。
+_CONFIRM_IDENTITY_CODES: frozenset[str] = frozenset(
+    {
+        CODE_VERIFIER_REQUIRED,
+        CODE_NOT_VERIFIER,
+        CODE_HUMAN_OWNER_REQUIRED,
+        CODE_HUMAN_CONFIRMATION_REQUIRED,
+    }
+)
+
+
+def confirmation_responsibility(
+    row: sqlite3.Row, *, effective_uid: str, project_role: str
+) -> str:
+    """完成确认的**责任身份**分支（0.5.4 · #406）：返回 authz_action，空串 = 不走这一支。
+
+    - maintainer / owner 项目角色 → ``issue:confirm_maintainer``（不受责任身份限制）；
+    - developer 且是 ``issues.owner``（需求所有者）→ ``issue:confirm_owner``；
+    - 其余（含 reporter / 空 project_role）→ 空串：退回原 Verifier / 人类 owner 路径。
+    """
+    role = str(project_role or "").strip().lower()
+    if authz.ROLE_ORDER.get(role, 0) >= authz.ROLE_ORDER["maintainer"]:
+        return AUTHZ_CONFIRM_MAINTAINER
+    if role == "developer":
+        owner = _text(row, "owner")
+        target = str(effective_uid or "").strip()
+        if owner and target and owner == target:
+            return AUTHZ_CONFIRM_OWNER
+    return ""
+
+
+#: 完成确认可以打回（``-> reopen``）的三个**完成前**状态（0.4.0 · 054；
+#: 0.5.4 · #406 起落点是独立的 ``reopen`` 状态）。
 #: 门禁全部未生效时只有 ``resolved`` 可达；门禁生效后 ``reviewed`` / ``accepted``
 #: 也可能被打回（Review / QA 判 rework 走 :func:`gate_decision`，完成确认打回走这里）。
 _PRE_TERMINAL_STATUSES: tuple[str, ...] = (
@@ -532,13 +629,13 @@ def start_issue(
 
     row = _require_row(conn, sid)
     status = _status_of(row)
-    if status != STATUS_OPEN:
+    if status not in (STATUS_OPEN, STATUS_REOPEN):
         raise LifecycleError(
             CODE_INVALID_TRANSITION,
-            f"只有 open 能开始执行（当前 {status or '-'}）",
+            f"只有 open / reopen 能开始执行（当前 {status or '-'}）",
             story_id=sid,
             status=status,
-            allowed=[STATUS_OPEN],
+            allowed=[STATUS_OPEN, STATUS_REOPEN],
         )
     current_rev = _check_expected_revision(row, expected_revision, sid=sid)
 
@@ -600,13 +697,26 @@ def confirm_done(
     actor_owner_uid: str = "",
     actor_kind: str = "",
     actor_audit_uid: str = "",
+    project_role: str = "",
+    effective_uid: str = "",
     evidence: Any = None,
     expected_revision: int | None = None,
     now_ms: int | None = None,
 ) -> dict[str, Any]:
-    """``resolved -> done`` 完成确认（**``done`` 的唯一写入口**）。
+    """``resolved|reviewed|accepted -> done`` 完成确认（**``done`` 的唯一写入口**）。
 
     幂等：同一个人带同一份证据再确认一次 ⇒ ``changed=False``，不写库、不写事件。
+
+    责任身份（0.5.4 · #406）：``project_role`` 是**生效身份**在该项目里的角色。
+    授权顺序：**先原路径**（Verifier / 人类 owner，``issue:confirm_verifier``，逐字
+    不变）；只有当它因「你不是这条确认链上的人」（``verifier_required`` /
+    ``not_verifier`` / ``human_owner_required`` / ``human_confirmation_required``）
+    拒绝时，才轮到责任身份分支兜底 —— maintainer / owner 项目角色
+    （``issue:confirm_maintainer``）或 developer 且是 ``issues.owner``
+    （``issue:confirm_owner``）。兜底分支覆盖门禁顺序：从 ``resolved`` /
+    ``reviewed`` / ``accepted`` 任一完成前状态都能进 done，且**不强制** actor 等于
+    ``verifier_uid``（该列按既有值保留，不伪造）。``open`` / ``in_progress`` 都不行
+    （``invalid_transition``）；``self_acceptance`` / ``owner_unknown`` 也不放宽。
 
     Raises:
         LifecycleError: ``story_not_found`` / ``already_terminal`` /
@@ -626,9 +736,15 @@ def confirm_done(
     evidence_ref = _evidence_ref(evidence)
     current_rev = _check_expected_revision(row, expected_revision, sid=sid)
     verified_at = int(now_ms if now_ms is not None else guard.now_ms())
+    effective = str(effective_uid or "").strip() or actor
+    branch = confirmation_responsibility(
+        row, effective_uid=effective, project_role=project_role
+    )
 
     if status == STATUS_DONE:
-        if _same_confirmation(row, actor, evidence_ref):
+        if _same_confirmation(
+            conn, sid, row, actor, evidence_ref, branch=branch, effective_uid=effective
+        ):
             return {
                 "story_id": sid,
                 "issue_id": sid,
@@ -640,6 +756,7 @@ def confirm_done(
                 "verified_at_ms": _int(row, "verified_at_ms"),
                 "evidence_ref": evidence_ref,
                 "revision": current_rev,
+                "authz_action": branch or AUTHZ_CONFIRM_VERIFIER,
             }
         raise LifecycleError(
             CODE_ALREADY_TERMINAL,
@@ -648,22 +765,46 @@ def confirm_done(
             action="done",
         )
     _guard_not_terminal(row, action="done")
+
+    # 授权顺序（0.5.4 · #406）：**先原路径**（Verifier / 人类 owner，语义逐字不变），
+    # 被「你不是这个确认人」挡下时才用责任身份分支（owner / maintainer）兜底 ——
+    # 与 commands._verify_role_or_own 的「角色档优先、条件层兜底」同一风格。
     ready = _confirm_ready_statuses(conn, row)
-    if status not in ready:
+    policy = ""
+    verifier = ""
+    authz_action = AUTHZ_CONFIRM_VERIFIER
+    if status in ready:
+        try:
+            policy, verifier = _authorize_confirmation(
+                conn,
+                row,
+                actor_uid=actor,
+                actor_owner_uid=actor_owner_uid,
+                actor_kind=actor_kind,
+            )
+        except LifecycleError as exc:
+            # 独立性 / 责任人未知这类硬拒不放宽：只有「你不在这条确认链上」才走责任身份。
+            if not branch or exc.code not in _CONFIRM_IDENTITY_CODES:
+                raise
+            policy = effective_completion_policy(row)
+            verifier = _text(row, "verifier_uid")
+            authz_action = branch
+    elif branch and status in _PRE_TERMINAL_STATUSES:
+        # 责任身份分支覆盖门禁顺序：owner / maintainer 可直接从任一完成前状态进 done。
+        policy = effective_completion_policy(row)
+        verifier = _text(row, "verifier_uid")
+        authz_action = branch
+    else:
         raise LifecycleError(
             CODE_INVALID_TRANSITION,
             f"只有 {'/'.join(ready)} 能确认完成（当前 {status or '-'}）：先按顺序过 Issue 级门禁",
             status=status,
             required_status=list(ready),
         )
-
-    policy, verifier = _authorize_confirmation(
-        conn,
-        row,
-        actor_uid=actor,
-        actor_owner_uid=actor_owner_uid,
-        actor_kind=actor_kind,
-    )
+    # 事件 actor / 跳过留痕记**实际执行人**：责任身份分支不伪造 ``verifier_uid``，
+    # 槽位上可能还是旧确认人 ⇒ 不能拿它当 actor。原 Verifier / 人类 owner 路径
+    # 上 ``verifier == actor``，行文与原先的 ``verifier or actor`` 逐字等价。
+    event_actor = actor if authz_action != AUTHZ_CONFIRM_VERIFIER else (verifier or actor)
 
     columns = guard.table_columns(conn, "issues")
     new_rev = current_rev + 1 if "revision" in columns else current_rev
@@ -675,7 +816,7 @@ def confirm_done(
             conn,
             sid,
             row,
-            actor_uid=verifier,
+            actor_uid=event_actor,
             actor_kind=actor_kind,
             actor_owner_uid=str(actor_owner_uid or "").strip(),
             reason="gate not required at completion confirmation",
@@ -688,7 +829,8 @@ def confirm_done(
 
     sets: list[str] = ["status = 'done'"]
     params: list[Any] = []
-    if "verifier_uid" in columns:
+    # 责任身份分支不伪造 verifier：槽位上没人就留空（事件里 actor 才是真准确认人）。
+    if "verifier_uid" in columns and (verifier or not branch):
         sets.append("verifier_uid = ?")
         params.append(verifier)
     if "verified_at_ms" in columns:
@@ -715,7 +857,7 @@ def confirm_done(
         conn,
         action=ACTION_DONE,
         sid=sid,
-        actor_uid=verifier,
+        actor_uid=event_actor,
         actor_kind=actor_kind,
         owner_uid=str(actor_owner_uid or "").strip(),
         project_id=_text(row, "project_id"),
@@ -725,6 +867,8 @@ def confirm_done(
             "previous_status": status,
             "policy": policy,
             "verifier_uid": verifier,
+            "authz_action": authz_action,
+            "confirmed_by": effective,
             "evidence_ref": evidence_ref,
             "verified_at_ms": verified_at,
             "snapshot_ref": issue_gates.snapshot_ref_of(row),
@@ -740,13 +884,40 @@ def confirm_done(
         "changed": True,
         "policy": policy,
         "verifier_uid": verifier,
+        "authz_action": authz_action,
         "verified_at_ms": verified_at,
         "evidence_ref": evidence_ref,
         "revision": new_rev,
     }
 
 
-# ── ② 打回：resolved -> in_progress ─────────────────────────────────────
+# ── ② 打回：resolved|reviewed|accepted -> reopen ────────────────────────
+
+def reopen_responsibility(
+    row: sqlite3.Row, *, effective_uid: str, project_role: str, status: str
+) -> str:
+    """打回（reopen）的**责任身份**分支（0.5.4 · #406）：返回 authz_action，空串 = 不走这一支。
+
+    - ``accepted -> reopen``：**不走**责任身份分支（保持原 Verifier / 人类 owner 路径）；
+    - maintainer / owner 项目角色 ⇒ ``issue:reopen_maintainer``（不受责任身份限制）；
+    - ``resolved`` 上 developer 且是当前 ``reviewer_uid`` ⇒ ``issue:reopen_reviewer``；
+    - ``reviewed`` 上 developer 且是当前 ``qa_uid`` ⇒ ``issue:reopen_qa``。
+    """
+    if status == STATUS_ACCEPTED:
+        return ""
+    role = str(project_role or "").strip().lower()
+    if authz.ROLE_ORDER.get(role, 0) >= authz.ROLE_ORDER["maintainer"]:
+        return AUTHZ_REOPEN_MAINTAINER
+    if role == "developer":
+        target = str(effective_uid or "").strip()
+        if not target:
+            return ""
+        if status == STATUS_RESOLVED and _text(row, "reviewer_uid") == target:
+            return AUTHZ_REOPEN_REVIEWER
+        if status == STATUS_REVIEWED and _text(row, "qa_uid") == target:
+            return AUTHZ_REOPEN_QA
+    return ""
+
 
 def reopen_resolved(
     conn: sqlite3.Connection,
@@ -756,15 +927,24 @@ def reopen_resolved(
     actor_owner_uid: str = "",
     actor_kind: str = "",
     actor_audit_uid: str = "",
+    project_role: str = "",
+    effective_uid: str = "",
     reason: str,
     evidence: Any = None,
     expected_revision: int | None = None,
     now_ms: int | None = None,
 ) -> dict[str, Any]:
-    """完成确认打回：``resolved -> in_progress``（**必须给原因**）。
+    """完成确认打回：``resolved|reviewed|accepted -> reopen``（**必须给原因**）。
 
     保留历史结论：``resolved_at_ms`` 与已有 ``domain_events`` 一行都不改，
     只把状态推回执行态并 ``reopen_count + 1``。
+
+    责任身份（0.5.4 · #406，先原路径后兜底，同 :func:`confirm_done`）：原 Verifier /
+    人类 owner 路径（``issue:confirm_verifier``）先判；被「你不是这条确认链上的人」
+    拒绝时，``resolved`` 上当前 ``reviewer_uid``（``issue:reopen_reviewer``）、
+    ``reviewed`` 上当前 ``qa_uid``（``issue:reopen_qa``）、或 maintainer / owner
+    （``issue:reopen_maintainer``，覆盖 resolved / reviewed）兜底。
+    ``accepted -> reopen`` 不走责任身份分支（保持现状）。
 
     Raises:
         LifecycleError: ``reason_required`` / ``already_terminal`` /
@@ -794,16 +974,31 @@ def reopen_resolved(
     when = int(now_ms if now_ms is not None else guard.now_ms())
     snapshot_before = issue_gates.snapshot_ref_of(row)
 
-    policy, verifier = _authorize_confirmation(
-        conn,
-        row,
-        actor_uid=actor,
-        actor_owner_uid=actor_owner_uid,
-        actor_kind=actor_kind,
+    effective = str(effective_uid or "").strip() or actor
+    branch = reopen_responsibility(
+        row, effective_uid=effective, project_role=project_role, status=status
     )
+    authz_action = AUTHZ_CONFIRM_VERIFIER
+    try:
+        policy, verifier = _authorize_confirmation(
+            conn,
+            row,
+            actor_uid=actor,
+            actor_owner_uid=actor_owner_uid,
+            actor_kind=actor_kind,
+        )
+    except LifecycleError as exc:
+        if not branch or exc.code not in _CONFIRM_IDENTITY_CODES:
+            raise
+        # 责任身份兜底：不强制 actor 等于 verifier（列按既有值保留，不伪造）。
+        policy = effective_completion_policy(row)
+        verifier = _text(row, "verifier_uid")
+        authz_action = branch
+    # 同 confirm_done：责任身份分支的事件 actor 记实际执行人，原路径不变。
+    event_actor = actor if authz_action != AUTHZ_CONFIRM_VERIFIER else (verifier or actor)
 
     columns = guard.table_columns(conn, "issues")
-    sets: list[str] = ["status = 'in_progress'", "archived_at = NULL"]
+    sets: list[str] = ["archived_at = NULL"]
     params: list[Any] = []
     if "reopen_count" in columns:
         # 返工让交付快照前进（snapshot_ref = 交付轮次）⇒ 旧快照上的门禁 pass 全部失效。
@@ -812,7 +1007,7 @@ def reopen_resolved(
         conn,
         sid,
         # 同上：打回落点也是「写 issues.status」的入口，必须进审计登记表。
-        statement="UPDATE issues SET status = 'in_progress'",
+        statement="UPDATE issues SET status = 'reopen'",
         sets=sets,
         params=params,
         expected_status=status,
@@ -825,7 +1020,7 @@ def reopen_resolved(
         conn,
         action=ACTION_REOPENED,
         sid=sid,
-        actor_uid=verifier,
+        actor_uid=event_actor,
         actor_kind=actor_kind,
         owner_uid=str(actor_owner_uid or "").strip(),
         project_id=_text(row, "project_id"),
@@ -833,8 +1028,10 @@ def reopen_resolved(
         after_rev=new_rev,
         payload={
             "previous_status": status,
-            "new_status": STATUS_IN_PROGRESS,
+            "new_status": STATUS_REOPEN,
             "policy": policy,
+            "authz_action": authz_action,
+            "reopened_by": effective,
             "reason": why,
             "evidence_ref": evidence_ref,
             "reopen_count": reopen_count,
@@ -848,11 +1045,12 @@ def reopen_resolved(
     return {
         "story_id": sid,
         "issue_id": sid,
-        "status": STATUS_IN_PROGRESS,
+        "status": STATUS_REOPEN,
         "previous_status": status,
         "changed": True,
         "policy": policy,
         "verifier_uid": verifier,
+        "authz_action": authz_action,
         "reason": why,
         "reopen_count": reopen_count,
         "snapshot_ref": f"cycle:{reopen_count}",
@@ -861,6 +1059,16 @@ def reopen_resolved(
 
 
 # ── ②b Issue 级门禁判定（0.4.0 · 054）────────────────────────────────────
+
+def _is_maintainer_role(project_role: str) -> bool:
+    """0.5.4 · #406：维护者及以上（maintainer / owner）不受责任身份限制。
+
+    空 ``project_role`` ⇒ False（老调用点 / 无法确认角色 ⇒ 保守走责任人槽位比对）。
+    """
+    return authz.ROLE_ORDER.get(str(project_role or "").strip().lower(), 0) >= authz.ROLE_ORDER[
+        "maintainer"
+    ]
+
 
 def gate_decision(
     conn: sqlite3.Connection,
@@ -872,6 +1080,9 @@ def gate_decision(
     actor_owner_uid: str = "",
     actor_kind: str = "",
     actor_audit_uid: str = "",
+    project_role: str = "",
+    effective_uid: str = "",
+    authz_action: str = "",
     reason: str = "",
     evidence: Any = None,
     expected_revision: int | None = None,
@@ -881,8 +1092,15 @@ def gate_decision(
 
     对象是**整个 Issue 交付**（当前交付快照 ``snapshot_ref = cycle:<reopen_count>``）：
     结论落 ``issue_gate_results``（只追加）并推进状态：``review pass`` ⇒ ``reviewed``；
-    ``qa pass`` ⇒ ``accepted``；任一 ``rework`` ⇒ 打回 ``in_progress``（``reopen_count
+    ``qa pass`` ⇒ ``accepted``；任一 ``rework`` ⇒ 打回 ``reopen``（``reopen_count
     + 1`` ⇒ 快照前进 ⇒ 旧快照上的 ``pass`` 全部失效，修复后必须重新按顺序过门）。
+
+    责任身份（0.5.4 · #406，全局规则）：``project_role`` 给的是**生效身份**在该项目里
+    的角色。**maintainer / owner** 不受责任身份限制（``maintainer_bypass``，不必是当前
+    ``reviewer_uid`` / ``qa_uid``）；**developer** 必须是当前判定人（槽位比对不变）。
+    槽位缺失（``*_uid_required``）、顺序门禁（``review_not_passed``）、自评
+    （``self_review`` / ``self_qa``）与门禁策略都不变。不给 ``project_role``（直接调用
+    生命周期服务的老调用点）⇒ 逐字保持旧口径：只认槽位持有人。
 
     Raises:
         LifecycleError: ``invalid_transition`` / ``review_not_passed`` /
@@ -910,6 +1128,7 @@ def gate_decision(
     if not actor:
         raise LifecycleError(CODE_INVALID_ARGUMENT, "actor_uid 必填（门禁判定必须有主体）")
     why = str(reason or "").strip()
+    act_authz = str(authz_action or "").strip()
     label = "Review" if key == issue_gates.GATE_REVIEW else "QA"
     if verdict == issue_gates.DECISION_REWORK and not why:
         raise LifecycleError(CODE_REASON_REQUIRED, f"{label} 判 rework 必须给出原因（reason）")
@@ -950,12 +1169,15 @@ def gate_decision(
     snapshot = plan["snapshot_ref"]
 
     try:
+        # 责任身份比对的是**生效身份**（acting_as=owner ⇒ 归属人），审计 actor 仍是原主体。
+        responder = str(effective_uid or "").strip() or actor
         decider = issue_gates.authorize_decider(
             conn,
             row,
             key,
-            actor_uid=actor,
+            actor_uid=responder,
             actor_owner_uid=actor_owner_uid,
+            maintainer_bypass=_is_maintainer_role(project_role),
         )
     except issue_gates.IssueGateError as exc:
         raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
@@ -1026,6 +1248,7 @@ def gate_decision(
             "gate_key": key,
             "decision": verdict,
             "decided_by": decider,
+            "authz_action": act_authz,
             "snapshot_ref": snapshot,
             "reason": why,
             "evidence_ref": evidence_ref,
@@ -1071,6 +1294,7 @@ def gate_decision(
             "gate_key": key,
             "decision": verdict,
             "decided_by": decider,
+            "authz_action": act_authz,
             "snapshot_ref": snapshot,
             "gate_result_id": result_id,
             "revision": new_rev,
@@ -1083,7 +1307,7 @@ def gate_decision(
     _apply_update(
         conn,
         sid,
-        statement="UPDATE issues SET status = 'in_progress'",
+        statement="UPDATE issues SET status = 'reopen'",
         sets=sets,
         params=[],
         expected_status=status,
@@ -1095,12 +1319,13 @@ def gate_decision(
         "gate_key": key,
         "decision": verdict,
         "decided_by": decider,
+        "authz_action": act_authz,
         "snapshot_ref": snapshot,
         "reason": why,
         "evidence_ref": evidence_ref,
         "gate_result_id": result_id,
         "previous_status": status,
-        "to_status": STATUS_IN_PROGRESS,
+        "to_status": STATUS_REOPEN,
         "reopen_count": reopen_count,
         "snapshot_before": snapshot,
         "snapshot_after": f"cycle:{reopen_count}",
@@ -1133,7 +1358,7 @@ def gate_decision(
         after_rev=new_rev,
         payload={
             "previous_status": status,
-            "new_status": STATUS_IN_PROGRESS,
+            "new_status": STATUS_REOPEN,
             "reason": f"{key}_rework",
             "detail_reason": why,
             "reopen_count": reopen_count,
@@ -1149,12 +1374,13 @@ def gate_decision(
     return {
         "story_id": sid,
         "issue_id": sid,
-        "status": STATUS_IN_PROGRESS,
+        "status": STATUS_REOPEN,
         "previous_status": status,
         "changed": True,
         "gate_key": key,
         "decision": verdict,
         "decided_by": decider,
+        "authz_action": act_authz,
         "snapshot_ref": snapshot,
         "gate_result_id": result_id,
         "reason": why,
@@ -1530,6 +1756,7 @@ __all__ = [
     "STATUS_CLOSED",  # deprecated（0.1.4）：不可达状态，仅兼容旧引用，不参与状态机
     "STATUS_DONE",
     "STATUS_IN_PROGRESS",
+    "STATUS_REOPEN",
     "STATUS_OPEN",
     "STATUS_RESOLVED",
     "STATUS_REVIEWED",

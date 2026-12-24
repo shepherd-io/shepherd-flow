@@ -177,7 +177,7 @@ def test_resolve_writes_resolved_at_ms_and_reopen_keeps_history(env: Env):
     reopened = la.reopen_resolved(
         env.conn, iid, actor_uid=OWNER, actor_kind="human", reason="返工"
     )
-    assert reopened["status"] == "in_progress"
+    assert reopened["status"] == "reopen"
     assert int(env.row(iid)["resolved_at_ms"]) == fixed
 
 

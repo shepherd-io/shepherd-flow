@@ -13,7 +13,8 @@ Story 生命周期（docs/design/flow-engine.md）：done ≠ archived。
 归档是**终结话题**的动作，不该被智能体随手用掉。状态按「是否已交接给下游」分两类
 （0.4.1 / #305 —— 不再靠状态名硬判「未完成」）：
 
-  ① ``unfinished``（:data:`UNFINISHED_STATUSES`：``open`` / ``assigned`` / ``in_progress``）——
+  ① ``unfinished``（:data:`UNFINISHED_STATUSES`：``open`` / ``assigned`` / ``in_progress`` /
+     ``reopen``）——
      还没交付，凭什么归档（事故：``story-b483744f`` 建后 **4 秒** 被模型 turn 1 归档）。
      命中 ⇒ **必须人类授权**（走审批引擎发卡 + 等待；无审批通道 ⇒ **即时拒绝**）。
   ② ``handoff_pending``（:data:`HANDOFF_PENDING_STATUSES`：``resolved`` / ``reviewed`` /
@@ -71,7 +72,8 @@ ACTION_ARCHIVE = "story.archive"
 #: 「未完成」状态集 · Unfinished statuses（还没交付给下游 ⇒ 归档必须先经人类确认）
 #: 0.4.1 / #305：``resolved`` **不在**这里 —— 它已交接给下游（Review / QA / 验收），
 #: 不再是经办智能体的未完成工作项；撤销 037 卡 2 把 ``resolved`` 并入本集合的口径。
-UNFINISHED_STATUSES: tuple[str, ...] = ("open", "assigned", "in_progress")
+#: 0.5.4 · #406：新增独立的 ``reopen``（打回待返工）—— 工作回到经办人手上，属未完成档。
+UNFINISHED_STATUSES: tuple[str, ...] = ("open", "assigned", "in_progress", "reopen")
 
 #: 「已交接」状态集 · Handoff-pending statuses（经办已交付，焦点在下游）
 #: 这些状态归档请求**不发授权卡、不归档** —— 直接回报交接待办（见 :func:`_handoff_pending`）。
@@ -161,7 +163,8 @@ def story_age_minutes(created_at: str) -> Optional[float]:
 def archive_status_class(status: str) -> str:
     """这个状态在归档语义里属于哪一类 · Which class a status falls in for archiving.
 
-    - :data:`ARCHIVE_CLASS_UNFINISHED`（``open`` / ``assigned`` / ``in_progress``）
+    - :data:`ARCHIVE_CLASS_UNFINISHED`（``open`` / ``assigned`` / ``in_progress`` /
+      ``reopen``）
       ⇒ 还没交付 ⇒ 人类授权闸门；
     - :data:`ARCHIVE_CLASS_HANDOFF`（``resolved`` / ``reviewed`` / ``accepted``）
       ⇒ 已交接给下游 ⇒ 不发卡、不归档，回报交接待办；
@@ -181,7 +184,7 @@ def archive_gate(story) -> list[str]:
 
     Returns:
         命中的闸门名列表（**空 = 放行**）：
-        ``unfinished`` 未完成（``open`` / ``assigned`` / ``in_progress``）；
+        ``unfinished`` 未完成（``open`` / ``assigned`` / ``in_progress`` / ``reopen``）；
         ``fresh``      本会话新建（创建时间在 :data:`FRESHNESS_MINUTES` 窗口内）。
         已交接（:data:`HANDOFF_PENDING_STATUSES`）**不走闸门** —— 归档请求由
         :func:`_handoff_pending` 直接回报「交接待办」（既不发卡也不归档）。
