@@ -210,9 +210,46 @@ CREATE TABLE IF NOT EXISTS cron_story_bindings (
 )
 """
 
+# 执行额度的批准记录（#120）—— 持久排班 / 追加 max_runs 的人类批准轨迹。
+# 一条记录 = 一次续期请求：**审批 ID / 审批人 / 理由 / review 日期 / 撤销** 都在这一行。
+# ``UNIQUE(job_id, request_id)`` 是幂等闸门：同一 request ID 重试只能落一行。
+_CRON_GRANTS_DDL = """
+CREATE TABLE IF NOT EXISTS cron_grants (
+    id                TEXT PRIMARY KEY,
+    job_id            TEXT NOT NULL,
+    request_id        TEXT NOT NULL,
+    kind              TEXT NOT NULL,                 -- extend | persistent
+    approval_action   TEXT NOT NULL DEFAULT 'cron.renew',
+    approval_id       TEXT NOT NULL DEFAULT '',
+    previous_max_runs INTEGER,
+    added_runs        INTEGER,
+    new_max_runs      INTEGER,
+    review_days       INTEGER,
+    review_at         TEXT,
+    requested_by      TEXT NOT NULL DEFAULT '',
+    requested_reason  TEXT NOT NULL DEFAULT '',
+    approved_by       TEXT NOT NULL DEFAULT '',
+    approved_by_name  TEXT NOT NULL DEFAULT '',
+    approved_at       TEXT,
+    status            TEXT NOT NULL DEFAULT 'pending',  -- pending|active|denied|timeout|revoked
+    revoked_at        TEXT,
+    revoked_by        TEXT,
+    revoke_reason     TEXT,
+    created_at        TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at        TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (job_id, request_id)
+)
+"""
+
 # 018 追加的列（列名 → 声明）。``owner`` 由 010 的 ``profile`` 重命名而来。
 # 019 追加的列同理（flow / story_binding / story_window / steps）。
+# 执行额度（#120）：``base_max_runs`` = 创建时的 bounded 上限（批准只改 ``max_runs``，
+# 撤销时据此重算）；``stop_reason`` = 停止原因（max_runs_exhausted / grant_revoked）；
+# ``exhaustion_notified_at`` = 耗尽前通知已发（只提醒一次）。
 _ADDED_JOB_COLUMNS = {
+    "base_max_runs": "INTEGER",
+    "stop_reason": "TEXT",
+    "exhaustion_notified_at": "TEXT",
     "running_since": "TEXT",
     "fail_count": "INTEGER DEFAULT 0",
     "last_error": "TEXT",
@@ -245,6 +282,8 @@ _CRON_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_cwi_owner ON cron_wake_inbox(owner, consumed_at)",
     "CREATE INDEX IF NOT EXISTS idx_cwi_job ON cron_wake_inbox(job_id)",
     "CREATE INDEX IF NOT EXISTS idx_csb_story ON cron_story_bindings(issue_id)",
+    "CREATE INDEX IF NOT EXISTS idx_cg_job ON cron_grants(job_id)",
+    "CREATE INDEX IF NOT EXISTS idx_cg_approval ON cron_grants(approval_id)",
 )
 
 
@@ -261,6 +300,7 @@ def ensure_schema() -> None:
         conn.execute(_CRON_JOB_AUDIT_DDL)
         conn.execute(_CRON_WAKE_INBOX_DDL)
         conn.execute(_CRON_STORY_BINDINGS_DDL)
+        conn.execute(_CRON_GRANTS_DDL)
 
         # 019 的列名收口（幂等）：老库的绑定表仍是 ``story_id``，而 DDL/INSERT 已写
         # ``issue_id`` —— ``CREATE TABLE IF NOT EXISTS`` 不补列也不改列，于是
@@ -285,6 +325,13 @@ def ensure_schema() -> None:
         for col, decl in _ADDED_JOB_COLUMNS.items():
             if col not in cols:
                 conn.execute(f"ALTER TABLE cron_jobs ADD COLUMN {col} {decl}")
+
+        # 执行额度（#120）：老库缺 ``base_max_runs`` → 以**当前** ``max_runs`` 回填。
+        # 只填空值：新建任务在 INSERT 里直接写 base；已批准过的任务 base 非空 ⇒ 不再覆盖。
+        conn.execute(
+            "UPDATE cron_jobs SET base_max_runs = max_runs "
+            "WHERE base_max_runs IS NULL AND max_runs IS NOT NULL"
+        )
 
         # 轮次触发方式（v1.7 §二②）：老库的 cron_run_log 没有这一列 → 幂等补上。
         # 既有轮次无从判断「当时是定时的还是手动的」，一律按**定时**回填

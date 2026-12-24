@@ -57,9 +57,11 @@ from .tool_policy import CLASS_EXECUTE, RISK_READ_ONLY, RISK_RISKY_WRITE, declar
 
 import json
 import os
+import uuid
 from typing import Any
 
 from ..approval.guard import approval_guard
+from ..cron import limits as _limits
 from ..cron.executor import CRON_CONTEXT_ENV
 from ..cron.scheduler import (
     CronError,
@@ -74,8 +76,8 @@ from ..cron.scheduler import (
 from ..locales import LocaleManager
 
 # ── 边界常量（单一事实源，测试直接引用）· Boundary constants ──────────
-ACTIONS = ("list", "show", "create", "update", "enable", "disable", "remove")
-MUTATING_ACTIONS = ("create", "update", "enable", "disable", "remove")
+ACTIONS = ("list", "show", "create", "update", "enable", "disable", "remove", "renew")
+MUTATING_ACTIONS = ("create", "update", "enable", "disable", "remove", "renew")
 
 # 边界 2：智能体可登记的执行体类型（维护类不在内）
 AGENT_JOB_TYPES = ("script", "hybrid", "agent")
@@ -94,6 +96,9 @@ DEFAULT_TIMEOUT_SECONDS = 600
 # 边界 7：移除审批 —— 动作名 + 等待 TTL（秒）· Remove approval action + timeout TTL
 REMOVE_APPROVAL_ACTION = "cron.remove"
 APPROVAL_TTL_SECONDS = 600
+
+# 边界 8：续期审批（#120）—— 追加额度 / 持久排班都只能**申请**，批准归人
+RENEW_APPROVAL_ACTION = "cron.renew"
 
 # 审计原因（审计库数据保持纯英文/稳定，不走 locales）
 AUDIT_REASON = "registered via agent cron tool"
@@ -224,7 +229,12 @@ def _approval_unavailable() -> str | None:
 
 
 def _summary(job: dict[str, Any], *, latest_run_id: str | None = None) -> dict[str, Any]:
-    """任务摘要 · Compact job summary for list（0.3.1 S3-d 追加 ``latest_run_id``）。"""
+    """任务摘要 · Compact job summary for list（0.3.1 S3-d 追加 ``latest_run_id``）。
+
+    #120 追加额度字段：``runs_remaining`` / ``estimated_exhaustion_at`` /
+    ``stop_reason``（为什么停了 —— 耗尽 / 批准被撤销）。
+    """
+    view = _limits.limit_view(job)
     return {
         "job_id": job.get("id"),
         "name": job.get("name"),
@@ -236,6 +246,9 @@ def _summary(job: dict[str, Any], *, latest_run_id: str | None = None) -> dict[s
         "next_run_at": job.get("next_run_at"),
         "run_count": job.get("run_count"),
         "max_runs": job.get("max_runs"),
+        "runs_remaining": view["runs_remaining"],
+        "estimated_exhaustion_at": view["estimated_exhaustion_at"],
+        "stop_reason": job.get("stop_reason"),
         "timeout_seconds": job.get("timeout_seconds"),
         "delivery_target": job.get("delivery_target"),
         "latest_run_id": latest_run_id,
@@ -270,12 +283,16 @@ async def handler(
     max_runs: int | None = None,
     timeout_seconds: int | None = None,
     reason: str = "",
+    kind: str = "",
+    add_runs: int | None = None,
+    review_days: int | None = None,
+    request_id: str = "",
 ) -> str:
     """登记 / 管理本智能体自己的周期任务 · Manage this agent's own periodic jobs.
 
     Args:
-        action: list | show | create | update | enable | disable | remove
-        job_id: 任务 id（show / update / enable / disable / remove 必填）
+        action: list | show | create | update | enable | disable | remove | renew
+        job_id: 任务 id（show / update / enable / disable / remove / renew 必填）
         name: 任务名称（create 必填）
         schedule: cron 表达式（5 或 6 段）
         job_type: script | hybrid | agent
@@ -334,6 +351,11 @@ async def handler(
         if job is None:
             return _reject("not_found", _t("not_found", job_id=job_id))
         payload_job = dict(job)
+        payload_job.update(_limits.limit_view(payload_job))
+        payload_job["grants"] = [
+            {**g, "review_due": _limits.review_due(job, g)}
+            for g in _limits.list_grants(job["id"])
+        ]
         latest = _latest_run_view([job["id"]]).get(job["id"])
         if latest:
             payload_job["latest_run"] = {
@@ -432,6 +454,19 @@ async def handler(
             _t("enabled" if action == "enable" else "disabled", job_id=job_id),
             job_id=job_id,
             new_status=status,
+        )
+
+    if action == "renew":
+        # 边界 8：续期只能**申请**（人类批准才生效）；由定时任务唤起的运行一律拒绝
+        return await _renew(
+            job_id=job_id,
+            existing=existing or {},
+            caller=caller,
+            kind=kind,
+            add_runs=add_runs,
+            review_days=review_days,
+            request_id=request_id,
+            reason=reason,
         )
 
     # action == "remove" —— 边界 7：移除需审批。
@@ -658,6 +693,17 @@ def _update(
                 "max_runs_out_of_range",
                 _t("max_runs_out_of_range", value=max_runs, limit=MAX_RUNS_LIMIT),
             )
+        # 边界 8：智能体 update 只能**下调**上限 —— 提高 = 给自己续期，
+        # 必须走 action=renew（人类批准）。已停用的耗尽任务也不能借此复活。
+        current = existing.get("max_runs")
+        if current is not None and runs > int(current):
+            return _reject(
+                "max_runs_raise_denied",
+                _t("max_runs_raise_denied", job_id=job_id, current=current),
+                job_id=job_id,
+                current=current,
+                requested=runs,
+            )
         changes["max_runs"] = runs
 
     if timeout_seconds is not None:
@@ -697,6 +743,232 @@ def _update(
     )
 
 
+async def _renew(
+    *,
+    job_id: str,
+    existing: dict[str, Any],
+    caller: str,
+    kind: str,
+    add_runs: int | None,
+    review_days: int | None,
+    request_id: str,
+    reason: str,
+) -> str:
+    """续期申请（#120）—— 只能**申请**：批准归人（P0 审批卡），拒绝 / 超时 fail-closed。
+
+    边界 8 · 自续期拒绝：
+      - 由定时任务唤起的智能体运行（``SHEPHERD_CRON_CONTEXT`` 非空）一律拒绝 ——
+        调度里的智能体不得给自己的任务续期（命令行 ``shepherd cron renew`` 由 SelfGuard 拦）。
+      - 幂等：request_id 相同 → 重放既有结果（同一 request 只落地一次、不重复加额度）。
+    """
+    launched_by = _cron_invoked_by()
+    if launched_by:
+        return _reject(
+            "self_extension_denied",
+            _t("self_extension_denied", job_id=job_id),
+            invoked_by=launched_by,
+        )
+
+    renewal_kind = (kind or "").strip().lower() or _limits.GRANT_EXTEND
+    if renewal_kind not in _limits.GRANT_KINDS:
+        return _reject(
+            "renew_kind_invalid",
+            _t("renew_kind_invalid", kind=renewal_kind, valid="/".join(_limits.GRANT_KINDS)),
+        )
+
+    added: int | None = None
+    if renewal_kind == _limits.GRANT_EXTEND:
+        added = _as_int(add_runs)
+        if added is None or added <= 0 or added > MAX_RUNS_LIMIT:
+            return _reject(
+                "add_runs_out_of_range",
+                _t("add_runs_out_of_range", value=add_runs, limit=MAX_RUNS_LIMIT),
+            )
+
+    if review_days is None:
+        days = _limits.REVIEW_DAYS_DEFAULT
+    else:
+        days = _as_int(review_days)
+        if days is None or days <= 0 or days > _limits.REVIEW_DAYS_MAX:
+            return _reject(
+                "review_days_out_of_range",
+                _t("review_days_out_of_range", value=review_days, limit=_limits.REVIEW_DAYS_MAX),
+            )
+
+    rid = (request_id or "").strip() or f"rq-{uuid.uuid4().hex[:12]}"
+    if len(rid) > _limits.MAX_REQUEST_ID_LEN:
+        return _reject(
+            "request_id_invalid", _t("request_id_invalid", limit=_limits.MAX_REQUEST_ID_LEN)
+        )
+
+    unavailable = _renew_approval_unavailable()
+    if unavailable:
+        return unavailable
+
+    grant, created = _limits.claim_request(
+        job_id=job_id,
+        request_id=rid,
+        kind=renewal_kind,
+        added_runs=added,
+        review_days=days,
+        review_at=_limits.review_date(days),
+        requested_by=f"agent:{caller}",
+        requested_reason=(reason or "").strip(),
+    )
+    if not created:
+        return _renew_replay(grant, job_id=job_id)
+
+    try:
+        async with approval_guard(
+            action=RENEW_APPROVAL_ACTION,
+            target=f"cron job {job_id}",
+            risk_level=tool_policy.approval_level("cron", action="renew"),
+            requester=_agent_profile or f"agent:{caller}",
+            chat_id=_chat_id,
+            context={
+                "job_id": job_id,
+                "job_name": existing.get("name") or "",
+                "owner": existing.get("owner") or "",
+                "kind": renewal_kind,
+                "add_runs": added,
+                "review_days": days,
+                "request_id": rid,
+                "reason": reason,
+            },
+            timeout=APPROVAL_TTL_SECONDS,
+            engine=_engine,
+            adapter=_adapter,
+        ) as req:
+            if req.approved():
+                try:
+                    applied = _limits.apply_grant(
+                        grant["id"],
+                        approval_id=req.id,
+                        approved_by=req.decided_by,
+                        approved_by_name=req.decided_by_name,
+                    )
+                except CronError as exc:
+                    _limits.finalize_request(
+                        grant["id"], approval_id=req.id, status=_limits.STATUS_TIMEOUT,
+                        decided_by=req.decided_by, decided_by_name=req.decided_by_name,
+                    )
+                    return _reject("cron_error", str(exc))
+                job = (applied or {}).get("job") or {}
+                return _ok(
+                    "renewed",
+                    _t("renewed", job_id=job_id, detail=_renew_detail(applied or {})),
+                    job_id=job_id,
+                    approval_id=req.id,
+                    request_id=rid,
+                    grant=(applied or {}).get("grant"),
+                    job=_summary(job) if job else None,
+                    reactivated=bool((applied or {}).get("reactivated")),
+                )
+
+            if req.rejected():
+                _limits.finalize_request(
+                    grant["id"], approval_id=req.id, status=_limits.STATUS_DENIED,
+                    decided_by=req.decided_by, decided_by_name=req.decided_by_name,
+                )
+                return _ok(
+                    "renew_rejected",
+                    _t("renew_rejected", job_id=job_id),
+                    job_id=job_id,
+                    approval_id=req.id,
+                    request_id=rid,
+                )
+
+            _limits.finalize_request(
+                grant["id"], approval_id=req.id or "", status=_limits.STATUS_TIMEOUT,
+                decided_by=req.decided_by, decided_by_name=req.decided_by_name,
+            )
+            return _ok(
+                "renew_timeout",
+                _t("renew_timeout", job_id=job_id),
+                job_id=job_id,
+                approval_id=req.id,
+                request_id=rid,
+            )
+    except Exception as exc:  # noqa: BLE001 - 审批链路异常：fail-closed（申请落 timeout，不续期）
+        _limits.finalize_request(grant["id"], status=_limits.STATUS_TIMEOUT)
+        return _dumps({"status": "error", "error": type(exc).__name__, "message": str(exc)})
+
+    # 不可达 · Unreachable — defensive fallback（所有分支已返回）
+    return _reject("renew_unexpected_state", _t("unexpected_state", job_id=job_id))
+
+
+def _renew_approval_unavailable() -> str | None:
+    """续期审批前置：引擎 / 适配器未注入 → 明确报错（绝不静默等待超时）。"""
+    if _engine is None:
+        return _reject("approval_engine_missing", _t("renew_engine_not_configured"))
+    if _adapter is None:
+        return _reject("approval_adapter_missing", _t("renew_adapter_not_configured"))
+    return None
+
+
+def _renew_detail(applied: dict[str, Any]) -> str:
+    grant = applied.get("grant") or {}
+    job = applied.get("job") or {}
+    if grant.get("kind") == _limits.GRANT_PERSISTENT:
+        detail = f"kind=persistent (max_runs=None, review {grant.get('review_at')})"
+    else:
+        detail = f"+{grant.get('added_runs')} runs → max_runs={job.get('max_runs')}"
+    if applied.get("reactivated"):
+        detail += " · 已恢复调度 · reactivated"
+    return detail
+
+
+def _renew_replay(grant: dict[str, Any], *, job_id: str) -> str:
+    """同 request_id 的重放：按既有批准记录的状态给出同一结果（绝不再加额度）。"""
+    status = str(grant.get("status") or "")
+    rid = grant.get("request_id")
+    if status == _limits.STATUS_ACTIVE:
+        job = get_job(job_id) or {}
+        return _ok(
+            "renewed",
+            _t("renewed", job_id=job_id, detail=f"idempotent replay · request {rid}"),
+            job_id=job_id,
+            request_id=rid,
+            grant=grant,
+            job=_summary(job) if job else None,
+            approval_id=grant.get("approval_id") or "",
+            idempotent=True,
+        )
+    if status == _limits.STATUS_PENDING:
+        return _ok(
+            "renew_pending",
+            _t("renew_pending", job_id=job_id, request_id=rid),
+            job_id=job_id,
+            request_id=rid,
+            grant=grant,
+        )
+    if status == _limits.STATUS_DENIED:
+        return _ok(
+            "renew_rejected",
+            _t("renew_rejected", job_id=job_id),
+            job_id=job_id,
+            request_id=rid,
+            grant=grant,
+            approval_id=grant.get("approval_id") or "",
+        )
+    if status == _limits.STATUS_TIMEOUT:
+        return _ok(
+            "renew_timeout",
+            _t("renew_timeout", job_id=job_id),
+            job_id=job_id,
+            request_id=rid,
+            grant=grant,
+            approval_id=grant.get("approval_id") or "",
+        )
+    return _ok(
+        "renew_revoked",
+        _t("renew_revoked", request_id=rid),
+        job_id=job_id,
+        request_id=rid,
+        grant=grant,
+    )
+
+
 CRON_TOOL_DEF: dict[str, Any] = {
     "name": "cron",
     # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
@@ -719,12 +991,16 @@ CRON_TOOL_DEF: dict[str, Any] = {
                 "risk": RISK_RISKY_WRITE, "approval": "P0", "summary_turn": False,
                 "class": CLASS_EXECUTE,
             },
+            "renew": {
+                "risk": RISK_RISKY_WRITE, "approval": "P0", "summary_turn": False,
+                "class": CLASS_EXECUTE,
+            },
         },
     ),
     "description": (
         "登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own "
         "periodic jobs.\n"
-        "action: list | show | create | update | enable | disable | remove.\n"
+        "action: list | show | create | update | enable | disable | remove | renew.\n"
         "创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制：\n"
         "  - 归属 = 调用者自己（不得代他人登记）；created_by = agent:<profile>\n"
         "  - job_type 仅 script / hybrid / agent（禁 backup / cleanup / curator 维护类）\n"
@@ -735,8 +1011,13 @@ CRON_TOOL_DEF: dict[str, Any] = {
         "  - 调度表达式非法 → 明确报错且不落库\n"
         "  - remove 需用户审批：发飞书授权卡并等待，approve 才移除，"
         "reject / 超时 fail-closed 不删\n"
+        "  - 执行额度默认有上限；update 只能**下调** max_runs（提高被拒）。"
+        "续期 / 改持久排班用 action=renew：发审批卡、人类批准才生效（P0，拒绝/超时 fail-closed）；"
+        "由定时任务唤起的运行不得续期（自续期被拒）。同 request_id 重放只落地一次。\n"
+        "  - show / list 返回 runs_remaining 与 estimated_exhaustion_at；"
+        "stop_reason 说明为什么停（max_runs_exhausted / grant_revoked）\n"
         "命令行绕过后门已被 SelfGuard 拦截 —— 请用本工具，不要用 terminal 直调 "
-        "`shepherd cron create/update/remove`。\n"
+        "`shepherd cron create/update/remove/renew`。\n"
         "No run-once / steps / audit actions (CLI-only by design)."
     ),
     "input_schema": {
@@ -745,11 +1026,15 @@ CRON_TOOL_DEF: dict[str, Any] = {
             "action": {
                 "type": "string",
                 "enum": list(ACTIONS),
-                "description": "操作 · Action (list/show/create/update/enable/disable/remove)",
+                "description": (
+                    "操作 · Action (list/show/create/update/enable/disable/remove/renew)"
+                ),
             },
             "job_id": {
                 "type": "string",
-                "description": "任务 id · Job id (required for show/update/enable/disable/remove)",
+                "description": (
+                    "任务 id · Job id (required for show/update/enable/disable/remove/renew)"
+                ),
             },
             "name": {"type": "string", "description": "任务名称 · Job name (create)"},
             "schedule": {
@@ -806,6 +1091,29 @@ CRON_TOOL_DEF: dict[str, Any] = {
                 "description": "单次超时秒数 · Per-run timeout seconds (default 600, <= 1800)",
             },
             "reason": {"type": "string", "description": "变更理由 · Reason (audited)"},
+            "kind": {
+                "type": "string",
+                "enum": list(_limits.GRANT_KINDS),
+                "description": (
+                    "续期种类 · Renewal kind (renew only): extend = 追加执行次数；"
+                    "persistent = 持久排班（无上限，带 review 日期）"
+                ),
+            },
+            "add_runs": {
+                "type": "integer",
+                "description": "追加执行次数 · Runs to add (renew + kind=extend, 1..60)",
+            },
+            "review_days": {
+                "type": "integer",
+                "description": "复核日期（N 天后）· Review date in N days (renew, default 30, <= 365)",
+            },
+            "request_id": {
+                "type": "string",
+                "description": (
+                    "幂等键 · Idempotency key (renew): same request_id replays the same "
+                    "result and applies at most one extension"
+                ),
+            },
         },
         "required": ["action"],
     },

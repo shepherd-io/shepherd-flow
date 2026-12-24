@@ -361,6 +361,7 @@ approval:
     story_complete: "Accept"
     story_archive: "Archive story"
     cron_remove: "Delete scheduled job"
+    cron_renew: "Renew scheduled job (more runs / persistent schedule)"
     self_process: "Stop a process"
   # Generic card title: subject · object (object = first segment of target, <=60 chars)
   generic_title: "🔐 {action} · {target}"
@@ -624,6 +625,20 @@ cron:
   remove_rejected: "User rejected the removal request. Job {job_id} kept."
   remove_timeout: "Approval timed out. Job {job_id} not removed (fail-closed)."
   unexpected_state: "Unexpected approval state. Job {job_id} not removed."
+  # 执行额度与续期（#120）· execution limits & renewal (#120)
+  max_runs_raise_denied: "Cannot raise max_runs: job {job_id} is capped at {current} (lowering only). Use action=renew — it needs human approval."
+  self_extension_denied: "Refused: this agent run was launched by scheduled job {job_id}; a scheduled job may not request renewal for itself"
+  renew_kind_invalid: "Unknown renewal kind: {kind} (valid: {valid})"
+  add_runs_out_of_range: "add_runs out of range: {value} (must be a positive integer <= {limit})"
+  review_days_out_of_range: "review_days out of range: {value} (must be a positive integer <= {limit})"
+  request_id_invalid: "Invalid request_id: max length is {limit}"
+  renewed: "Renewed job {job_id}: {detail}"
+  renew_pending: "Renewal request for job {job_id} (request_id {request_id}) is awaiting human approval"
+  renew_rejected: "User rejected the renewal request; job {job_id} limit unchanged."
+  renew_timeout: "Approval timed out; job {job_id} limit unchanged (fail-closed)."
+  renew_revoked: "That renewal grant was revoked (request_id {request_id}); start a new renewal request."
+  renew_engine_not_configured: "Approval engine not configured. Renewal not applied."
+  renew_adapter_not_configured: "Approval adapter not configured. Renewal not applied."
 # Flute protocol negotiation alerts
 flute:
   negotiation:

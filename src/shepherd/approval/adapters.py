@@ -376,6 +376,7 @@ _ACTION_LABEL_KEYS: dict[str, str] = {
     "story.complete": "approval.action_labels.story_complete",
     "story.archive": "approval.action_labels.story_archive",
     "cron.remove": "approval.action_labels.cron_remove",
+    "cron.renew": "approval.action_labels.cron_renew",
     "self.process": "approval.action_labels.self_process",
 }
 
