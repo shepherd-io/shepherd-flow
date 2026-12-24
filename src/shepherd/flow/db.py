@@ -418,6 +418,16 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "issue_gate_results",
     # 059 · 内核事件订阅定义（0.5.0 · #317 4B；只存策略，不存投递游标 / 通道目标）
     "event_subscriptions",
+    # 062 · 0.6.0 / #407 M1a · 全局状态 / 角色 / 迁移策略数据模型（workflow foundation）
+    # 缺任一张 ⇒ 策略解析 / issue_roles 读取会 no such table，所以纳入「缺表」判据。
+    "workflow_statuses",
+    "workflow_roles",
+    "workflow_role_presets",
+    "workflow_policies",
+    "workflow_transitions",
+    "workflow_transition_roles",
+    "project_workflow_bindings",
+    "issue_roles",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -614,6 +624,15 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #   老库由这里的 ALTER 追加，两处列序一致 ⇒ 升级窗口的新鲜/升级形状比对成立）。
     ("projects", "claim_identity", "TEXT NOT NULL DEFAULT 'agent'"),
     ("task_claims", "on_behalf_uid", "TEXT NOT NULL DEFAULT ''"),
+    # 062（0.6.0 / #407 M1a · 全局状态 / 角色 / 迁移策略数据模型）：
+    #   issues.workflow_policy_key —— Issue 创建时解析出的策略 key（默认内置策略 'default'；
+    #     存量 Issue 回填 'default'，不改 issues.status 既有值）。
+    #   flow_tasks.role_key —— Task 角色（默认 'handler' = 0.5.4 的「经办人」；为业务线 flow 预留）。
+    #   🔴 不带 CHECK（理由同 operating_mode）：合法值由写侧校验 / 读侧兜底（缺列 ⇒ 默认值）。
+    #   两列只在本清单声明（不进 CREATE TABLE issues / flow_tasks）：新鲜库与老库列序一致，
+    #   升级窗口测试守住。
+    ("issues", "workflow_policy_key", "TEXT NOT NULL DEFAULT 'default'"),
+    ("flow_tasks", "role_key", "TEXT NOT NULL DEFAULT 'handler'"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -1399,6 +1418,8 @@ def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> No
     # none）。一次性动作：跑过即打 schema_flags 标记，之后不再按「今天有没有路径」
     # 反复改写（把路径全删掉的项目不该在下次读写时被静默改成 none）。
     _migrate_project_workspace_mode(conn)
+    # 062：全局状态 / 角色 / 迁移策略 seed + 存量回填（一次性，schema_flags 标记）。
+    _ensure_workflow_foundation(conn)
     conn.commit()
     conn.close()
 
@@ -1565,6 +1586,137 @@ def _migrate_task_four_state(conn: sqlite3.Connection) -> None:
             " WHERE status = 'open' AND COALESCE(assignee, '') != ''"
         )
     conn.execute("INSERT INTO schema_flags(name) VALUES ('task_four_state_v1')")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 062 · 0.6.0 / #407 M1a · 全局状态 / 角色 / 迁移策略数据模型（seed + 回填）
+# ══════════════════════════════════════════════════════════════════════
+# 依据：0.6.0 设计《可编辑的状态、角色与迁移策略》(issue #407)
+#       migrations/062_workflow_foundation.sql（可审阅契约，**改一处要改两处**）
+#
+# 本层只做**数据**：seed 内置状态（7）/ 角色（5）/ 默认策略 + 默认迁移矩阵（14 条边），
+# 回填存量 issues.workflow_policy_key / flow_tasks.role_key / issue_roles。
+# 运行时判定与配置 API 不在本层（M1b / M1c）。
+
+WORKFLOW_DEFAULT_POLICY_KEY = "default"
+WORKFLOW_DEFAULT_INITIAL_STATUS = "open"
+WORKFLOW_DEFAULT_TASK_ROLE_KEY = "handler"
+
+# jscpd:ignore-start
+# ↑ 有意副本：与 migrations/062_workflow_foundation.sql 的 seed / 回填逐行一致
+#   （迁移文件是可审阅的契约与 repair 基线，这里是运行时的幂等落地）。
+_WORKFLOW_FOUNDATION_SEED_SQL = """
+    INSERT OR IGNORE INTO workflow_statuses
+      (key, label, category, semantic, builtin, revision) VALUES
+      ('open',        'Open',        'todo',        'open',        1, 1),
+      ('in_progress', 'In progress', 'in_progress', 'in_progress', 1, 1),
+      ('resolved',    'Resolved',    'in_progress', 'resolved',    1, 1),
+      ('reviewed',    'Reviewed',    'in_progress', 'reviewed',    1, 1),
+      ('accepted',    'Accepted',    'in_progress', 'accepted',    1, 1),
+      ('reopen',      'Reopen',      'todo',        'reopen',      1, 1),
+      ('done',        'Done',        'done',        'done',        1, 1);
+
+    INSERT OR IGNORE INTO workflow_roles
+      (key, label, builtin, business_line_key, revision) VALUES
+      ('handler',     'Handler',     1, '', 1),
+      ('reviewer',    'Reviewer',    1, '', 1),
+      ('qa',          'QA',          1, '', 1),
+      ('pm',          'PM',          1, '', 1),
+      ('issue_owner', 'Issue owner', 1, '', 1);
+
+    INSERT OR IGNORE INTO workflow_policies
+      (policy_key, name, initial_status, builtin, revision) VALUES
+      ('default', 'Default', 'open', 1, 1);
+
+    INSERT OR IGNORE INTO workflow_transitions
+      (policy_key, transition_key, from_status, to_status, effect,
+       allow_any_developer, require_reason) VALUES
+      ('default', 'start_open',            'open',        'in_progress', 'start',       0, 0),
+      ('default', 'resolve_open',          'open',        'resolved',    'resolve',     0, 0),
+      ('default', 'resolve_in_progress',   'in_progress', 'resolved',    'resolve',     0, 0),
+      ('default', 'start_reopen',          'reopen',      'in_progress', 'start',       0, 0),
+      ('default', 'resolve_reopen',        'reopen',      'resolved',    'resolve',     0, 0),
+      ('default', 'review_resolved',       'resolved',    'reviewed',    'review_pass', 0, 0),
+      ('default', 'qa_resolved',           'resolved',    'accepted',    'qa_pass',     0, 0),
+      ('default', 'confirm_resolved',      'resolved',    'done',        'confirm',     0, 0),
+      ('default', 'reopen_resolved',       'resolved',    'reopen',      'reopen',      0, 1),
+      ('default', 'qa_reviewed',           'reviewed',    'accepted',    'qa_pass',     0, 0),
+      ('default', 'confirm_reviewed',      'reviewed',    'done',        'confirm',     0, 0),
+      ('default', 'reopen_reviewed',       'reviewed',    'reopen',      'reopen',      0, 1),
+      ('default', 'confirm_accepted',      'accepted',    'done',        'confirm',     0, 0),
+      ('default', 'reopen_accepted',       'accepted',    'reopen',      'reopen',      0, 1);
+
+    -- reopen_accepted 不配置任何角色：固定 Verifier / 人类 Issue owner 原路径（安全边界）。
+    INSERT OR IGNORE INTO workflow_transition_roles
+      (policy_key, transition_key, role_key) VALUES
+      ('default', 'start_open',          'handler'),
+      ('default', 'resolve_open',        'handler'),
+      ('default', 'resolve_in_progress', 'handler'),
+      ('default', 'start_reopen',        'handler'),
+      ('default', 'resolve_reopen',      'handler'),
+      ('default', 'review_resolved',     'reviewer'),
+      ('default', 'qa_resolved',         'qa'),
+      ('default', 'confirm_resolved',    'issue_owner'),
+      ('default', 'confirm_resolved',    'pm'),
+      ('default', 'reopen_resolved',     'reviewer'),
+      ('default', 'qa_reviewed',         'qa'),
+      ('default', 'confirm_reviewed',    'issue_owner'),
+      ('default', 'confirm_reviewed',    'pm'),
+      ('default', 'reopen_reviewed',     'qa'),
+      ('default', 'confirm_accepted',    'issue_owner'),
+      ('default', 'confirm_accepted',    'pm');
+
+    UPDATE issues SET workflow_policy_key = 'default'
+     WHERE COALESCE(workflow_policy_key, '') = '';
+
+    UPDATE flow_tasks SET role_key = 'handler'
+     WHERE COALESCE(role_key, '') = '';
+
+    INSERT OR IGNORE INTO issue_roles
+      (issue_id, role_key, assignee_uid, source, assigned_by, assigned_at_ms)
+    SELECT id, 'reviewer', TRIM(reviewer_uid), 'migrated', '', 0
+      FROM issues WHERE TRIM(COALESCE(reviewer_uid, '')) != '';
+
+    INSERT OR IGNORE INTO issue_roles
+      (issue_id, role_key, assignee_uid, source, assigned_by, assigned_at_ms)
+    SELECT id, 'qa', TRIM(qa_uid), 'migrated', '', 0
+      FROM issues WHERE TRIM(COALESCE(qa_uid, '')) != '';
+
+    INSERT OR IGNORE INTO issue_roles
+      (issue_id, role_key, assignee_uid, source, assigned_by, assigned_at_ms)
+    SELECT id, 'issue_owner', TRIM(owner), 'migrated', '', 0
+      FROM issues WHERE TRIM(COALESCE(owner, '')) != '';
+
+    INSERT OR IGNORE INTO issue_roles
+      (issue_id, role_key, assignee_uid, source, assigned_by, assigned_at_ms)
+    SELECT id, 'handler', TRIM(assignee), 'migrated', '', 0
+      FROM issues WHERE TRIM(COALESCE(assignee, '')) != '';
+"""
+# jscpd:ignore-end
+
+
+def _ensure_workflow_foundation(conn: sqlite3.Connection) -> None:
+    """一次性 seed 内置状态 / 角色 / 默认策略并回填存量 Issue / Task（幂等）。
+
+    - 幂等靠 ``schema_flags`` 标记（``workflow_foundation_v1``）：跑过一次之后每次
+      ``ensure_schema()`` 只读一行标记，不再对每个读写路径抢写锁。
+    - seed 用 ``INSERT OR IGNORE``（按主键去重）：即使迁移 062 已经 seed 过、
+      或标记被手工清掉，重跑也只补缺不覆盖；自定义 / 已编辑行不被动到。
+    - 回填只补空值（``workflow_policy_key`` / ``role_key``）与空列不建行
+      （``reviewer_uid`` / ``qa_uid`` / ``owner`` / ``assignee``）；**不改**
+      ``issues.status`` 既有值。失败不写标记，下次重跑。
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_flags ("
+        " name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))"
+    )
+    done = conn.execute(
+        "SELECT 1 FROM schema_flags WHERE name = 'workflow_foundation_v1'"
+    ).fetchone()
+    if done is not None:
+        return
+    conn.executescript(_WORKFLOW_FOUNDATION_SEED_SQL)
+    conn.execute("INSERT INTO schema_flags(name) VALUES ('workflow_foundation_v1')")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -3117,6 +3269,97 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           ON event_subscriptions(project_id, state, mode);
         CREATE INDEX IF NOT EXISTS idx_event_sub_subscriber
           ON event_subscriptions(project_id, subscriber_uid);
+        -- ═════ 062 · 0.6.0 / #407 M1a · 全局状态 / 角色 / 迁移策略数据模型 ═════
+        -- 依据：0.6.0 设计《可编辑的状态、角色与迁移策略》(issue #407)
+        --       migrations/062_workflow_foundation.sql（可审阅契约，**改一处要改两处**）
+        --
+        -- 只建表 + 索引：seed 与存量回填在 ``_ensure_workflow_foundation()``（schema_flags
+        -- 一次性标记，避免只读路径每次抢写锁）。枚举无 CHECK（写侧校验、读侧 fail closed）。
+        CREATE TABLE IF NOT EXISTS workflow_statuses (
+          key            TEXT PRIMARY KEY,
+          label          TEXT NOT NULL DEFAULT '',
+          category       TEXT NOT NULL DEFAULT 'todo',
+          semantic       TEXT NOT NULL DEFAULT '',
+          builtin        INTEGER NOT NULL DEFAULT 0,
+          deleted_at_ms  INTEGER,
+          revision       INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS workflow_roles (
+          key                TEXT PRIMARY KEY,
+          label              TEXT NOT NULL DEFAULT '',
+          builtin            INTEGER NOT NULL DEFAULT 0,
+          business_line_key  TEXT NOT NULL DEFAULT '',
+          deleted_at_ms      INTEGER,
+          revision           INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS workflow_role_presets (
+          business_line_key  TEXT NOT NULL DEFAULT '',
+          role_key           TEXT NOT NULL,
+          assignee_uid       TEXT NOT NULL DEFAULT '',
+          assigned_by        TEXT NOT NULL DEFAULT '',
+          assigned_at_ms     INTEGER NOT NULL DEFAULT 0,
+          revision           INTEGER NOT NULL DEFAULT 1,
+          PRIMARY KEY (business_line_key, role_key),
+          FOREIGN KEY (role_key) REFERENCES workflow_roles(key) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS workflow_policies (
+          policy_key      TEXT PRIMARY KEY,
+          name            TEXT NOT NULL DEFAULT '',
+          initial_status  TEXT NOT NULL DEFAULT 'open',
+          builtin         INTEGER NOT NULL DEFAULT 0,
+          revision        INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS workflow_transitions (
+          policy_key           TEXT NOT NULL,
+          transition_key       TEXT NOT NULL,
+          from_status          TEXT NOT NULL,
+          to_status            TEXT NOT NULL,
+          effect               TEXT NOT NULL DEFAULT 'normal',
+          allow_any_developer  INTEGER NOT NULL DEFAULT 0,
+          require_reason       INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (policy_key, transition_key),
+          FOREIGN KEY (policy_key) REFERENCES workflow_policies(policy_key) ON DELETE CASCADE,
+          FOREIGN KEY (from_status) REFERENCES workflow_statuses(key),
+          FOREIGN KEY (to_status) REFERENCES workflow_statuses(key)
+        );
+        CREATE TABLE IF NOT EXISTS workflow_transition_roles (
+          policy_key      TEXT NOT NULL,
+          transition_key  TEXT NOT NULL,
+          role_key        TEXT NOT NULL,
+          PRIMARY KEY (policy_key, transition_key, role_key),
+          FOREIGN KEY (policy_key, transition_key)
+            REFERENCES workflow_transitions(policy_key, transition_key) ON DELETE CASCADE,
+          FOREIGN KEY (role_key) REFERENCES workflow_roles(key)
+        );
+        CREATE TABLE IF NOT EXISTS project_workflow_bindings (
+          project_id         TEXT NOT NULL,
+          issue_type         TEXT NOT NULL DEFAULT '*',
+          business_line_key  TEXT NOT NULL DEFAULT '*',
+          policy_key         TEXT NOT NULL,
+          bound_by           TEXT NOT NULL DEFAULT '',
+          bound_at_ms        INTEGER NOT NULL DEFAULT 0,
+          revision           INTEGER NOT NULL DEFAULT 1,
+          PRIMARY KEY (project_id, issue_type, business_line_key),
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          FOREIGN KEY (policy_key) REFERENCES workflow_policies(policy_key)
+        );
+        CREATE TABLE IF NOT EXISTS issue_roles (
+          issue_id        TEXT NOT NULL,
+          role_key        TEXT NOT NULL,
+          assignee_uid    TEXT NOT NULL DEFAULT '',
+          source          TEXT NOT NULL DEFAULT 'explicit',
+          assigned_by     TEXT NOT NULL DEFAULT '',
+          assigned_at_ms  INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (issue_id, role_key),
+          FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE,
+          FOREIGN KEY (role_key) REFERENCES workflow_roles(key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_wf_trans_from
+          ON workflow_transitions(policy_key, from_status);
+        CREATE INDEX IF NOT EXISTS idx_issue_roles_role
+          ON issue_roles(role_key);
+        CREATE INDEX IF NOT EXISTS idx_pwb_policy
+          ON project_workflow_bindings(policy_key);
         """
     )
     # jscpd:ignore-end

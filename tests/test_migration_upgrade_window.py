@@ -54,6 +54,15 @@ REQUIRED_LATEST_TABLES = {
     "agent_wake_inbox",
     "agent_run_messages",
     "project_task_seq",
+    # 062 · 0.6.0 / #407 M1a · 全局状态 / 角色 / 迁移策略数据模型
+    "workflow_statuses",
+    "workflow_roles",
+    "workflow_role_presets",
+    "workflow_policies",
+    "workflow_transitions",
+    "workflow_transition_roles",
+    "project_workflow_bindings",
+    "issue_roles",
 }
 
 #: latest 必须具备的列（迁移 045/048/049/050/051/052/053 等的落点）。
@@ -92,6 +101,9 @@ REQUIRED_LATEST_COLUMNS = {
     ("runs", "outcome"),
     ("runs", "result_summary"),
     ("runs", "error_code"),
+    # 062 · 0.6.0 / #407 M1a：Issue 策略 key（默认 default）/ Task 角色 key（默认 handler）
+    ("issues", "workflow_policy_key"),
+    ("flow_tasks", "role_key"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。
@@ -307,6 +319,18 @@ def _assert_seeded_rows_preserved(db_path: str) -> None:
         "SELECT delivery_id, assignee_uid, state FROM acceptance_tasks "
         "WHERE acceptance_id = 'acc-upgrade-1'",
     ) == ("dm-upgrade-1", "uid-reviewer", "open")
+    # 062：升级路径同样落地 seed（7 状态 / 5 角色 / 14 条默认迁移）并回填默认值；
+    # 存量 Issue 没有责任槽位 ⇒ 不伪造 issue_roles 行。
+    assert _row(db_path, "SELECT count(*) FROM workflow_statuses") == (7,)
+    assert _row(db_path, "SELECT count(*) FROM workflow_roles") == (5,)
+    assert _row(db_path, "SELECT count(*) FROM workflow_transitions") == (14,)
+    assert _row(
+        db_path, "SELECT workflow_policy_key FROM issues WHERE id = 'iss-upgrade-1'"
+    ) == ("default",)
+    assert _row(db_path, "SELECT role_key FROM flow_tasks WHERE id = 'tk-upgrade-1'") == (
+        "handler",
+    )
+    assert _row(db_path, "SELECT count(*) FROM issue_roles") == (0,)
 
 
 # ── 1. 升级窗口：043 / 049 → latest ────────────────────────────────────────
