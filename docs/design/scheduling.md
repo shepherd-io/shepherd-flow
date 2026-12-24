@@ -519,7 +519,7 @@ cron_jobs.id
 
 **当前实现状态**（按代码现状核实，逐条可指认）：
 
-- **命令行通道** ✅ 已实现——`src/shepherd/cli.py` 的 `cron` 子命令（`list` / `show` / `runs` / `create` / `update` / `enable` / `disable` / `remove` / `run-once` / `audit` / `wakes` / `stories`）；其中 `runs` 是 `cron_run_log` 的只读投影（见 §6.3）
+- **命令行通道** ✅ 已实现——`src/shepherd/cli.py` 的 `cron` 子命令（`list` / `show` / `runs` / `create` / `update` / `enable` / `disable` / `remove` / `renew` / `revoke` / `grants` / `run-once` / `audit` / `wakes` / `stories`）；其中 `runs` 是 `cron_run_log` 的只读投影（见 §6.3）
 - **智能体工具通道** ✅ 已实现——`src/shepherd/tools/cron_tool.py`（工具名 `cron`），在 `src/shepherd/core/loop.py` 的 `_build_registry()` 中登记，所有 profile 的主 agent 可见
 
 上列边界**在工具层强制**，不依赖调用方自觉（工具与后门拦截必须同时存在——只加工具不堵后门，这条通道就只是「建议性」的）：
@@ -542,6 +542,51 @@ cron_jobs.id
 - 结果投递目标受约束，避免把内容投递到无权限的会话
 
 创建时必须校验调度表达式，解析失败要明确报错，不得静默入库。
+
+### 9.1 执行额度与续期（human-approved · #120）
+
+**问题**：60 次额度对每天一次的任务够用两个月，对每十分钟一次的任务只够十小时。运营需要
+「可预测地继续已批准的工作，**不重建任务**」。
+
+**不变式**：
+
+1. **bounded 是默认**——智能体创建任务必须显式给出 `max_runs`（≤ 60）。既有 bounded 任务保留其上限。
+2. **额度变更必须人类批准**——续期（追加 `max_runs`）或改持久排班（`max_runs = NULL`）走既有审批引擎
+   （`action='cron.renew'`，P0 发卡等待；拒绝 / 超时 fail-closed）。批准记录 = `cron_grants` 一行：
+   审批 ID / 审批人 / 理由 / review 日期 / 撤销，一样不少。
+3. **幂等**——`UNIQUE(job_id, request_id)`：同一 `request_id` 重试只落一行、只应用一次；
+   续期不动 `job_id` / `run_count` / 运行历史 / 审批轨迹。
+4. **拒绝自续期**——由定时任务唤起的智能体运行（`SHEPHERD_CRON_CONTEXT` 非空）不得 `renew`；
+   智能体 `update` 只能**下调** `max_runs`（提高被拒）；`terminal` 直调
+   `shepherd cron renew/revoke` 由 SelfGuard 拦截。人是唯一批准方（CLI `cron renew` 即批准，记录 `cli:<user>`）。
+
+**数据**（runtime.db）：
+
+- `cron_jobs.base_max_runs`——创建时的 bounded 上限（撤销时据此重算）
+- `cron_jobs.stop_reason`——停止原因：`max_runs_exhausted` / `grant_revoked`
+- `cron_jobs.exhaustion_notified_at`——耗尽前提醒已发（只提醒一次）
+- `cron_grants`——批准记录（`request_id` / `kind` / `approval_id` / `approved_by` / `review_at` /
+  `status` / `revoked_at` / `revoke_reason` …）；状态机 `pending → active → revoked`，
+  或 `pending → denied / timeout`
+
+**可见性**：`cron show` / `cron list`（工具与 CLI）返回 `runs_remaining` 与
+`estimated_exhaustion_at`（从 `next_run_at` 起再推 `剩余-1` 个周期）；`stop_reason` 说明为什么停。
+`show` 附带审批轨迹 `grants`。
+
+**通知**（`cron/delivery.py`，走既有统一交付入口 `_hub_deliver`）：
+
+- 剩余 ≤ `EXHAUSTION_WARN_RUNS`(5) 且仍有剩余 ⇒ 通知 owner **一次**（`final_status=blocked`，请求输入：要不要续期）
+- 用尽 ⇒ 任务 `disabled` + `stop_reason=max_runs_exhausted` ⇒ 通知 owner 说明**为什么停**（`final_status=cancelled`）
+
+**撤销**：`shepherd cron revoke <grant_id> --reason …`——`active` 的批准才可撤销；撤销后按剩余生效批准
+重算上限（`base_max_runs + Σactive extend` / 有 active persistent ⇒ 无上限）；若 `run_count` 已达重算后的
+上限 ⇒ `disabled` + `stop_reason=grant_revoked`。撤销不撤回已发生的执行（累计计数保留）。
+
+**代码位置**：`src/shepherd/cron/limits.py`（额度/批准记录/状态机）、`cron/storage.py`
+（schema 自愈 + `cron_grants`）、`cron/scheduler.py`（`_finish_job` 的 stop_reason 与通知）、
+`cron/delivery.py`（`build_exhausting_notice` / `build_exhausted_notice`）、`tools/cron_tool.py`
+（`renew` 动作 · 边界 8）、`cli.py`（`cron renew|revoke|grants`）、
+`migrations-runtime/036_cron_execution_limits.sql`。
 
 ---
 

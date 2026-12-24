@@ -1033,9 +1033,9 @@ _SQLITE3_ARG_OPTIONS = frozenset(
 # ``grep "shepherd cron create" docs/`` 这类只读/叙述形态**不拦**。
 # 已知残留 · Known gap: ``python -c`` 内拼接调用、heredoc 注入（与 sqlite3 直连写
 # 检测的残留同类，后续加固方向）。
-_CRON_BYPASS_ACTIONS = frozenset({"create", "update", "remove"})
+_CRON_BYPASS_ACTIONS = frozenset({"create", "update", "remove", "renew", "revoke"})
 _CRON_BYPASS_DEPTH = 3
-_CRON_SHAPE_ANYWHERE = re.compile(r"\bshepherd\s+cron\s+(?:create|update|remove)\b")
+_CRON_SHAPE_ANYWHERE = re.compile(r"\bshepherd\s+cron\s+(?:create|update|remove|renew|revoke)\b")
 _SHELL_VERBS = frozenset({"bash", "sh", "zsh", "dash"})
 
 
@@ -1359,13 +1359,14 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
     "cron_bypass": {
         "label": "任务登记绕过后门 · Cron CLI bypass",
         "reason": (
-            "禁止用命令行直调 shepherd cron create/update/remove —— 该通道绕过智能体侧"
-            "边界（归属 / 上限 / 执行体白名单 / 投递目标 / 递归）"
+            "禁止用命令行直调 shepherd cron create/update/remove/renew/revoke —— 该通道绕过"
+            "智能体侧边界（归属 / 上限 / 执行体白名单 / 投递目标 / 递归 / 续期审批）"
             " · Direct CLI task registration bypasses the agent-side boundaries"
         ),
         "replacement": (
-            "请改用 cron 工具（action=create/update/remove）· Use the `cron` tool instead — "
-            "it enforces owner / max_runs / timeout / job_type / delivery_target / recursion"
+            "请改用 cron 工具（action=create/update/remove/renew）· Use the `cron` tool "
+            "instead — it enforces owner / max_runs / timeout / job_type / "
+            "delivery_target / recursion / renewal approval"
         ),
     },
 }

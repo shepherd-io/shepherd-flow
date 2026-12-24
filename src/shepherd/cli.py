@@ -279,6 +279,43 @@ def _parse_args():
                cron_sub.choices["remove"]):
         _p.add_argument("--reason", default=None, help="变更原因 · Reason for the audit trail")
 
+    # renew / revoke / grants —— 执行额度续期（#120 · 人用入口；人即批准人）
+    cron_renew = cron_sub.add_parser(
+        "renew", help="Renew a job's run allowance (recorded as a human-approved grant)"
+    )
+    cron_renew.add_argument("job_id", help="Job ID")
+    cron_renew.add_argument(
+        "--kind", choices=("extend", "persistent"), default="extend",
+        help="续期种类：extend 追加执行次数 / persistent 持久排班（无上限，带复核日期）",
+    )
+    cron_renew.add_argument(
+        "--add-runs", dest="add_runs", type=int, default=None,
+        help="追加执行次数（kind=extend 必填，正整数）",
+    )
+    cron_renew.add_argument(
+        "--review-days", dest="review_days", type=int, default=None,
+        help=f"复核日期（N 天后；默认 {30}，<= 365）",
+    )
+    cron_renew.add_argument(
+        "--request-id", dest="request_id", default="",
+        help="幂等键 · Idempotency key: same id applies at most one extension",
+    )
+    cron_renew.add_argument("--reason", default="", help="理由 · Reason (recorded)")
+    cron_renew.add_argument("--by", dest="approved_by", default=None,
+                            help="批准人 · Approver (default: cli:<OS user>)")
+    cron_renew.add_argument("--by-name", dest="approved_by_name", default=None,
+                            help="批准人显示名 · Approver display name")
+
+    cron_revoke = cron_sub.add_parser("revoke", help="Revoke an active renewal grant")
+    cron_revoke.add_argument("grant_id", help="Grant ID (see `shepherd cron grants`)")
+    cron_revoke.add_argument("--reason", required=True, help="撤销原因 · Reason (recorded)")
+    cron_revoke.add_argument("--by", dest="revoked_by", default=None,
+                             help="操作者 · Who did it (default: cli:<OS user>)")
+
+    cron_grants = cron_sub.add_parser("grants", help="Show the renewal approval trail")
+    cron_grants.add_argument("job_id", nargs="?", default=None, help="Job ID (omit for all)")
+    cron_grants.add_argument("--limit", type=int, default=100)
+
     # project subcommand — 「项目路径」的人用入口（§13.5 缺口）
     # 智能体侧的对应入口是 tools/project_tool.py（project_create 需人类授权）；
     # 这里给**人**用：人建项目**不需要**再走审批（他自己就是授权方）。
@@ -814,13 +851,15 @@ def _handle_cron(args) -> int:
     退出码 · Exit codes:
       0 成功 / 1 未找到或执行失败 / 2 参数或表达式非法（**不入库**）
     """
+    from .cron import limits
     from .cron import scheduler as cron_mod
 
     action = getattr(args, "cron_action", None)
     if action is None:
         print(
             "Error: missing cron action "
-            "(list|show|runs|create|update|enable|disable|remove|run-once|audit|wakes|stories)",
+            "(list|show|runs|create|update|enable|disable|remove|run-once|audit|wakes|"
+            "stories|renew|revoke|grants)",
             file=sys.stderr,
         )
         return 2
@@ -839,11 +878,14 @@ def _handle_cron(args) -> int:
         for job in jobs:
             running = " running" if job.get("running_since") else ""
             last_run_id = (latest.get(job["id"]) or {}).get("run_id") or "-"
+            remaining = limits.runs_remaining(job)
+            rem_txt = "unbounded" if remaining is None else f"{remaining}"
             print(
                 f"  {job['id']:22s} {job['name']:18s} {job['job_type']:8s} "
                 f"{job['schedule']:15s} {job['status']:9s} "
                 f"next={job['next_run_at'] or 'N/A':19s} "
                 f"runs={job['run_count'] or 0} fails={job['fail_count'] or 0}{running} "
+                f"remaining={rem_txt} stops={job.get('stop_reason') or '-'} "
                 f"run_id={last_run_id}"
             )
         return 0
@@ -857,6 +899,22 @@ def _handle_cron(args) -> int:
             return 1
         for key, value in job.items():
             print(f"  {key:16s} {value if value is not None else ''}")
+        remaining = limits.runs_remaining(job)
+        print(f"  {'runs_remaining':16s} {'unbounded' if remaining is None else remaining}")
+        print(
+            f"  {'est_exhaustion':16s} {limits.estimated_exhaustion_at(job) or ''}"
+        )
+        grants = limits.list_grants(job["id"])
+        print(f"  {'grants':16s} {len(grants)}")
+        for g in grants:
+            review_due = " (review due)" if limits.review_due(job, g) else ""
+            print(
+                f"    {g['id']} {g['kind']:10s} {g['status']:8s} request={g['request_id']} "
+                f"added={g.get('added_runs') if g.get('added_runs') is not None else '-'} "
+                f"review_at={g.get('review_at') or '-'}{review_due} "
+                f"by={g.get('approved_by_name') or g.get('approved_by') or '-'} "
+                f"revoked={g.get('revoked_at') or '-'}"
+            )
         # 最新一轮的只读投影（旧行 run_id 为空时原样留空；不报错、不伪造）
         latest = read_view.latest_run_view([job["id"]])
         if latest:
@@ -1047,6 +1105,95 @@ def _handle_cron(args) -> int:
             print(f"Error: cron job not found: {args.job_id}", file=sys.stderr)
             return 1
         print(f"{'Enabled' if action == 'enable' else 'Disabled'} cron job {args.job_id}")
+        return 0
+
+    if action == "renew":
+        # 人类续期入口（#120）：人就是批准人 → 直接落地，并把批准记录写进 cron_grants
+        job = cron_mod.get_job(args.job_id)
+        if job is None:
+            print(f"Error: cron job not found: {args.job_id}", file=sys.stderr)
+            return 1
+        kind = args.kind
+        add_runs = getattr(args, "add_runs", None)
+        if kind == limits.GRANT_EXTEND:
+            if add_runs is None or add_runs <= 0:
+                print(
+                    "Error: --add-runs must be a positive integer for --kind extend",
+                    file=sys.stderr,
+                )
+                return 2
+        elif add_runs is not None:
+            print("Error: --add-runs only applies to --kind extend", file=sys.stderr)
+            return 2
+        review_days = args.review_days if args.review_days is not None else limits.REVIEW_DAYS_DEFAULT
+        if review_days <= 0 or review_days > limits.REVIEW_DAYS_MAX:
+            print(
+                f"Error: --review-days must be in 1..{limits.REVIEW_DAYS_MAX}",
+                file=sys.stderr,
+            )
+            return 2
+        by = args.approved_by or _operator_identity()
+        by_name = getattr(args, "approved_by_name", None) or ""
+        rid = (getattr(args, "request_id", "") or "").strip() or f"rq-{uuid.uuid4().hex[:12]}"
+        try:
+            grant, created = limits.claim_request(
+                job_id=args.job_id, request_id=rid, kind=kind, added_runs=add_runs,
+                review_days=review_days, review_at=limits.review_date(review_days),
+                requested_by=by, requested_reason=args.reason or "",
+            )
+            if not created:
+                print(
+                    f"Already recorded: request_id={rid} (status={grant['status']}, "
+                    f"grant={grant['id']}) — no duplicate applied"
+                )
+                return 0
+            applied = limits.apply_grant(
+                grant["id"], approval_id="", approved_by=by, approved_by_name=by_name,
+            )
+        except cron_mod.CronError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        fresh = (applied or {}).get("job") or {}
+        grant = (applied or {}).get("grant") or grant
+        print(
+            f"Renewed cron job {args.job_id} (grant={grant['id']}, request_id={rid}, "
+            f"kind={grant['kind']}): max_runs={fresh.get('max_runs')} "
+            f"status={fresh.get('status')} review_at={grant.get('review_at')} "
+            f"by={by}"
+        )
+        if (applied or {}).get("reactivated"):
+            print(f"  job reactivated · 已恢复调度: next run {fresh.get('next_run_at')}")
+        return 0
+
+    if action == "revoke":
+        by = args.revoked_by or _operator_identity()
+        try:
+            out = limits.revoke_grant(args.grant_id, revoked_by=by, reason=args.reason)
+        except cron_mod.CronError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        job = out["job"]
+        print(
+            f"Revoked grant {args.grant_id} (job {job['id']}): max_runs={job.get('max_runs')} "
+            f"status={job.get('status')} stop_reason={job.get('stop_reason') or '-'}"
+        )
+        if out.get("stopped"):
+            print("  job stopped: run allowance re-capped below run_count (stop_reason=grant_revoked)")
+        return 0
+
+    if action == "grants":
+        rows = limits.list_grants(args.job_id, limit=args.limit)
+        if not rows:
+            print("(no cron grants)")
+            return 0
+        for g in rows:
+            print(
+                f"  {g['id']}  job={g['job_id']}  {g['kind']:10s} {g['status']:8s} "
+                f"request={g['request_id']}  added={g.get('added_runs')} "
+                f"prev={g.get('previous_max_runs')} new={g.get('new_max_runs')} "
+                f"review_at={g.get('review_at')}  by={g.get('approved_by') or '-'} "
+                f"at={g.get('approved_at') or '-'}  revoked={g.get('revoked_at') or '-'}"
+            )
         return 0
 
     if action == "remove":

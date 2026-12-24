@@ -357,6 +357,7 @@ approval:
     story_complete: "验收"
     story_archive: "归档 Story"
     cron_remove: "删除定时任务"
+    cron_renew: "续期定时任务（追加执行额度 / 持久排班）"
     self_process: "终止进程"
   # 通用审批卡标题：主语 · 对象（对象 = target 第一段，<=60 字符）
   generic_title: "🔐 {action} · {target}"
@@ -617,6 +618,20 @@ cron:
   remove_rejected: "用户拒绝了移除请求，任务 {job_id} 保留。"
   remove_timeout: "审批超时，任务 {job_id} 未移除。"
   unexpected_state: "审批状态异常，任务 {job_id} 未移除。"
+  # 执行额度与续期（#120）· execution limits & renewal (#120)
+  max_runs_raise_denied: "不能提高上限：任务 {job_id} 当前上限为 {current}（只能下调）；续期请走续期申请（需人类批准）"
+  self_extension_denied: "拒绝：本智能体运行由定时任务 {job_id} 唤起，定时任务不得为自己申请续期（自续期）"
+  renew_kind_invalid: "续期种类非法：{kind}（可选：{valid}）"
+  add_runs_out_of_range: "追加执行次数非法：{value}（需为正整数且不超过 {limit}）"
+  review_days_out_of_range: "复核天数非法：{value}（需为正整数且不超过 {limit}）"
+  request_id_invalid: "请求编号非法：长度不得超过 {limit}"
+  renewed: "已续期任务 {job_id}：{detail}"
+  renew_pending: "任务 {job_id} 的续期申请（请求编号 {request_id}）正在等待人类审批"
+  renew_rejected: "用户拒绝了续期请求，任务 {job_id} 的上限未变。"
+  renew_timeout: "审批超时，任务 {job_id} 的上限未变。"
+  renew_revoked: "该续期批准已被撤销（请求编号 {request_id}），请发起新的续期申请。"
+  renew_engine_not_configured: "审批引擎未配置。续期未生效。"
+  renew_adapter_not_configured: "审批适配器未配置。续期未生效。"
 # 牧笛协议协商告警 · Flute protocol negotiation alerts
 flute:
   negotiation:

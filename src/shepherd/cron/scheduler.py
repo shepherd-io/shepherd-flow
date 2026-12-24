@@ -62,6 +62,7 @@ import croniter
 
 from . import delivery as _delivery
 from . import executor as _executor
+from . import limits as _limits
 from . import orchestration as _orchestration
 from . import issue_carrier as _carrier
 from . import agent_run_link as _runlink
@@ -502,15 +503,16 @@ def create_job(
                (id, name, schedule, job_type, owner, created_by, skills, prompt, command,
                 participation, agent_segment, handoff_format, delivery_target, origin,
                 reaction, wake_budget_per_hour, flow, story_binding, story_window, steps,
-                status, next_run_at, run_count, max_runs, timeout_seconds, created_at, updated_at)
+                status, next_run_at, run_count, max_runs, base_max_runs, timeout_seconds,
+                created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        ?, ?, ?, ?,
-                       'active', ?, 0, ?, ?, ?, ?)""",
+                       'active', ?, 0, ?, ?, ?, ?, ?)""",
             (jid, name.strip(), expr, job_type, owner, who, skills, prompt,
              (command or "").strip() or None, mode, segment, handoff, delivery_target,
              (origin or os.environ.get("SHEPHERD_ORIGIN") or None), reaction, budget,
              flow_name, binding, window, steps_json,
-             next_run, max_runs, int(timeout_seconds), now_str, now_str),
+             next_run, max_runs, max_runs, int(timeout_seconds), now_str, now_str),
         )
 
     record_job_audit(
@@ -627,6 +629,15 @@ def update_job(
                 f"UPDATE cron_jobs SET {field} = ?, updated_at = ? WHERE id = ?",
                 (value, now_str, job_id),
             )
+        if "max_runs" in changes:
+            # 额度定义变更（人 / 命令行）：bounded 基线跟着走；耗尽提醒重新计数；
+            # 上限已提到 run_count 之上 ⇒ 旧「已耗尽」停止原因不再成立，清掉。
+            conn.execute(
+                "UPDATE cron_jobs SET base_max_runs = ?, exhaustion_notified_at = NULL, "
+                "stop_reason = CASE WHEN run_count < ? THEN NULL ELSE stop_reason END, "
+                "updated_at = ? WHERE id = ?",
+                (changes["max_runs"], changes["max_runs"], now_str, job_id),
+            )
 
     for field, value in changes.items():
         if str(job.get(field) or "") == str(value or ""):
@@ -660,6 +671,7 @@ def set_job_status(job_id: str, status: str, *, changed_by: str | None = None,
             conn.execute(
                 """UPDATE cron_jobs SET status = ?, next_run_at = ?, fail_count = 0,
                    last_error = NULL, attention_required = 0, retry_closed_at = NULL,
+                   stop_reason = NULL, exhaustion_notified_at = NULL,
                    updated_at = ? WHERE id = ?""",
                 (status, next_run, now_str, job_id),
             )
@@ -1715,10 +1727,26 @@ class CronScheduler:
             fail_count += 1
 
         max_runs = job.get("max_runs")
-        if max_runs is not None and run_count >= int(max_runs):
+        exhausted = max_runs is not None and run_count >= int(max_runs)
+        if exhausted:
             control = "disabled"
+            stop_reason: str | None = _limits.STOP_MAX_RUNS
         elif status not in ("ok", "skipped") and fail_count >= self.max_consecutive_failures:
             control = "suspended"
+            stop_reason = None
+        else:
+            stop_reason = None
+
+        # 耗尽前提醒（#120）：剩余执行次数 ≤ 阈值、且本轮之后仍有剩余 ⇒ 通知 owner（只一次）。
+        remaining = None if max_runs is None else int(max_runs) - run_count
+        warn_limit = (
+            remaining is not None
+            and 0 < remaining <= _limits.EXHAUSTION_WARN_RUNS
+            and not job.get("exhaustion_notified_at")
+        )
+        exhaustion_notified_at = (
+            completed_at if warn_limit else job.get("exhaustion_notified_at")
+        )
 
         next_run = job.get("next_run_at") if not reschedule else None
         if not next_run:
@@ -1771,11 +1799,24 @@ class CronScheduler:
             conn.execute(
                 """UPDATE cron_jobs
                    SET status = ?, next_run_at = ?, last_result = ?, last_error = ?,
-                       run_count = ?, fail_count = ?, running_since = NULL, updated_at = ?
+                       run_count = ?, fail_count = ?, running_since = NULL, updated_at = ?,
+                       stop_reason = COALESCE(?, stop_reason),
+                       exhaustion_notified_at = ?
                    WHERE id = ?""",
                 (control, next_run, status, error, run_count, fail_count,
-                 completed_at, job_id),
+                 completed_at, stop_reason, exhaustion_notified_at, job_id),
             )
+
+        # 额度通知（#120）：耗尽前提醒（只一次）+ 耗尽时通知 —— 走既有交付通道，
+        # 失败只记日志：通知是旁路，不许掀翻任务自身状态。
+        if warn_limit or exhausted:
+            try:
+                self._notify_execution_limit(
+                    job, run_count=run_count, max_runs=max_runs,
+                    remaining=remaining, exhausted=exhausted,
+                )
+            except Exception:  # noqa: BLE001 - 旁路
+                logger.exception("Cron job %s 额度通知失败 · limit notice failed", job_id)
 
         if status == "ok":
             logger.info("Cron job %s completed: %s (next: %s)", job_id, status, next_run)
@@ -1787,6 +1828,30 @@ class CronScheduler:
         else:
             logger.warning("Cron job %s finished with %s: %s", job_id, status, error)
         return status
+
+    def _notify_execution_limit(
+        self,
+        job: dict[str, Any],
+        *,
+        run_count: int,
+        max_runs: Any,
+        remaining: int | None,
+        exhausted: bool,
+    ) -> None:
+        """执行额度通知（#120）：耗尽前提醒 / 耗尽停用 —— 走既有交付通道。"""
+        fresh = get_job(str(job.get("id") or "")) or job
+        if exhausted:
+            _delivery.notify_exhausted_now(
+                fresh, run_count=run_count, max_runs=max_runs, channel=self.delivery,
+            )
+        elif remaining is not None and 0 < remaining <= _limits.EXHAUSTION_WARN_RUNS:
+            _delivery.notify_exhausting_now(
+                fresh,
+                remaining=remaining,
+                max_runs=max_runs,
+                estimated_exhaustion_at=_limits.estimated_exhaustion_at(fresh),
+                channel=self.delivery,
+            )
 
     # ── 执行体分发（§二 执行体分级）────────────────────────────
 
