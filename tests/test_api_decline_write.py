@@ -53,6 +53,10 @@ def world(tmp_path, monkeypatch):
 
 def _seed(world: World, *, assignee: str = ASSIGNEE) -> None:
     world.add_project(PRJ)
+    # 0.6.0 · #408：本文件既有用例断言的是「过租 claim 先落 expired 再放行拒绝」的旧语义
+    # （现为显式 opt-in 的 claim_lease_expiry='lazy'）；默认 off 见 tests/test_claim_lease_expiry.py
+    world._conn.execute("UPDATE projects SET claim_lease_expiry = 'lazy' WHERE id = ?", (PRJ,))
+    world._conn.commit()
     world.add_story(STORY, PRJ)
     world.add_phase(PHASE, STORY)
     world.add_task(TASK, phase_id=PHASE, story_id=STORY, assignee=assignee)

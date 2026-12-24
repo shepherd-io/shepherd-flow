@@ -116,6 +116,10 @@ def world(tmp_path, monkeypatch):
     path = tmp_path / "takeover.db"
     conn = fx.make_db(path)
     fx.add_project(conn, PRJ)
+    # 0.6.0 · #408：本文件全部用例断言「租约过期 ⇒ 可接管」的旧语义 —— 现为显式 opt-in 的
+    # claim_lease_expiry='lazy'；默认 off 下 claim 不因租约到期失效（见 test_claim_lease_expiry.py）
+    conn.execute("UPDATE projects SET claim_lease_expiry = 'lazy' WHERE id = ?", (PRJ,))
+    conn.commit()
     for uid in (AGENT_A, MAINT, "agent-b"):
         fx.add_account(conn, uid)
         fx.bind_agent(uid, "human-h1")  # #28 P1 · 归属绑定（版本 1）
@@ -357,6 +361,9 @@ def _api_one(world: World, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Ro
 
 def _api_project(world: World) -> str:
     world.add_project(PRJ)
+    # 0.6.0 · #408：本文件「租约过期 ⇒ 可接管」的用例断言旧语义 = claim_lease_expiry='lazy'
+    world._conn.execute("UPDATE projects SET claim_lease_expiry = 'lazy' WHERE id = ?", (PRJ,))
+    world._conn.commit()
     world.add_story(STORY, PRJ)
     world.add_phase(PHASE, STORY)
     world.add_task(TASK, phase_id=PHASE, story_id=STORY)

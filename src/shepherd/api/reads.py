@@ -27,6 +27,7 @@ from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import agent_branch_store as branch_store
 from shepherd.flow import authz
 from shepherd.flow import claim_identity as claim_identity_store
+from shepherd.flow import claim_lease_expiry as claim_lease_store
 from shepherd.flow import events as event_store
 from shepherd.flow import grant_policy
 from shepherd.flow import gate_results as gate_store
@@ -183,6 +184,8 @@ def _project_row(row: sqlite3.Row) -> dict[str, Any]:
         "auto_resolve_on_last_task": task_lifecycle_store.auto_resolve_on_last_task_of(row),
         # 0.5.1 · #378（claim 身份策略）：agent 默认 / owner 代领；缺列 / 脏值兜底 agent
         "claim_identity": claim_identity_store.claim_identity_of(row),
+        # 0.6.0 · #408（claim 租约过期开关）：off 默认 / lazy 懒清理；缺列 / 脏值兜底 off
+        "claim_lease_expiry": claim_lease_store.claim_lease_expiry_of(row),
         # 项目级 Review / QA 门禁开关（055 · 0.4.0 卡 7）：默认 OFF，缺列 / 脏值 ⇒ False。
         "review_required": _switch_of(row, "review_required"),
         "qa_required": _switch_of(row, "qa_required"),
@@ -779,6 +782,12 @@ def list_projects(
         if "claim_identity" in columns
         else "'agent' AS claim_identity"
     )
+    # 0.6.0 · #408：claim 租约过期开关（缺列 ⇒ 常量 off = 默认值）
+    claim_lease_expiry_expr = (
+        "p.claim_lease_expiry AS claim_lease_expiry"
+        if "claim_lease_expiry" in columns
+        else "'off' AS claim_lease_expiry"
+    )
 
     rows = conn.execute(
         "SELECT p.id AS id, p.name AS name, p.created_at AS created_at,"
@@ -786,6 +795,7 @@ def list_projects(
         f" {tk_mode_expr}, {tk_prefix_expr}, {tk_padding_expr}, {tk_required_expr},"
         f" {tk_batch_expr},"
         f" {auto_resolve_expr}, {review_expr}, {qa_expr}, {claim_identity_expr},"
+        f" {claim_lease_expiry_expr},"
         " pm.role AS role, pm.granted_at_ms AS granted_at_ms, pm.id AS member_id"
         " FROM project_members pm JOIN projects p ON p.id = pm.project_id"
         " WHERE pm.uid = ? AND pm.revoked_at_ms IS NULL"
@@ -1363,6 +1373,10 @@ def get_issue(
         conn,
         [str(item["id"] or "") for item in task_rows],
         now_ms=int(now_ms if now_ms is not None else guard.now_ms()),
+        # 0.6.0 · #408：同一 Issue 的 Task 同属一个项目 ⇒ 模式一次读出传下去
+        lease_expiry_lazy=claim_lease_store.project_lease_expires_implicitly(
+            conn, str(row["project_id"] or "")
+        ),
     )
     detail["tasks"] = [
         _task_row(
@@ -2311,10 +2325,20 @@ def task_execution_access_info(
     }
 
 
-def _task_execution_claim(row: sqlite3.Row, *, now_ms: int) -> dict[str, Any]:
+def _task_execution_claim(
+    row: sqlite3.Row, *, now_ms: int, lease_expiry_lazy: bool
+) -> dict[str, Any]:
+    """claim 行的读面投影。
+
+    🔴 0.6.0 · #408：``effective_state`` / ``lease_expired`` 只在项目
+    ``claim_lease_expiry='lazy'`` 时按租约到期投影 ``expired``；``off``（默认）下
+    恒等于存储的 ``state``（与写侧 :func:`...claim_lease_expiry.active_claim_where` 同源）。
+    """
     state = _row_text(row, "state")
     lease = _row_int(row, "lease_expires_at_ms")
-    effective = "expired" if (state == "active" and lease <= int(now_ms)) else state
+    effective = claim_lease_store.effective_claim_state(
+        state, lease, int(now_ms), lazy=bool(lease_expiry_lazy)
+    )
     return {
         "claim_id": _row_text(row, "claim_id"),
         "fence": _row_int(row, "fence"),
@@ -2481,12 +2505,15 @@ def _task_execution_components(
     runs_all: list[sqlite3.Row],
     agent_rows: list[sqlite3.Row],
     now_ms: int,
+    lease_expiry_lazy: bool,
 ) -> dict[str, Any]:
     """单个 Task 的执行投影 —— 专用读面与 Issue 摘要**共用这一套**（避免两套判定漂移）。
 
     ``claims_all`` 必须按 ``fence`` / ``claim_id`` 升序；``agent_rows`` 必须按
     ``(started_at_ms, run_id)`` 倒序。过期只做投影（``effective_state`` /
     ``lease_expired``）：不写库、不调用 ``_expire_claims``、不发 ``domain_events``。
+    ``lease_expiry_lazy``：该 Task 所属项目是否 ``claim_lease_expiry='lazy'``
+    （0.6.0 · #408；``off`` ⇒ 不投影 ``expired``，同写侧判据）。
     """
     now = int(now_ms)
     attempt_no_of = {
@@ -2527,7 +2554,11 @@ def _task_execution_components(
         )
 
     latest_claim = (
-        _task_execution_claim(claims_all[-1], now_ms=now) if claims_all else None
+        _task_execution_claim(
+            claims_all[-1], now_ms=now, lease_expiry_lazy=lease_expiry_lazy
+        )
+        if claims_all
+        else None
     )
     lease_failure: dict[str, Any] | None = None
     if latest_claim is not None and latest_claim["effective_state"] == "expired":
@@ -2594,6 +2625,7 @@ def _task_execution_summaries(
     task_ids: Iterable[str],
     *,
     now_ms: int | None = None,
+    lease_expiry_lazy: bool | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Issue 详情每个 Task 的 ``execution`` 摘要（0.5.0 · #315C，**整页批量读**）。
 
@@ -2603,9 +2635,17 @@ def _task_execution_summaries(
     ``now_ms`` 一次请求只取一次（不传时取一次 ``guard.now_ms()``），同页所有 Task
     的过期投影与 ``heartbeat_age_ms`` 用同一个 now。老库缺表 / 缺列 ⇒
     空 ``claim`` / ``0`` / ``null``（不 500）。
+
+    ``lease_expiry_lazy``（0.6.0 · #408）：调用方已知项目模式就直接传（Issue 详情
+    传项目级判定，0 额外查询）；不传时用一条 ``IN`` 查询批量判（
+    :func:`...claim_lease_expiry.lazy_task_ids`），不制造 N+1。
     """
     ids = list(dict.fromkeys(str(task_id) for task_id in task_ids if str(task_id)))
     now = int(now_ms if now_ms is not None else guard.now_ms())
+    if lease_expiry_lazy is None:
+        lazy_ids = claim_lease_store.lazy_task_ids(conn, ids)
+    else:
+        lazy_ids = set(ids) if bool(lease_expiry_lazy) else set()
     claims_by_task = _task_execution_claims_by_task(conn, ids)
     runs_by_task = _task_execution_runs_by_task(conn, ids)
     agents_by_task = _task_execution_agent_rows_by_task(conn, ids)
@@ -2616,6 +2656,7 @@ def _task_execution_summaries(
                 runs_all=runs_by_task.get(task_id, []),
                 agent_rows=agents_by_task.get(task_id, []),
                 now_ms=now,
+                lease_expiry_lazy=task_id in lazy_ids,
             )
         )
         for task_id in ids
@@ -2679,17 +2720,25 @@ def get_task_execution(
     agent_rows = _task_execution_agent_rows_by_task(conn, (task_id,)).get(task_id, [])
 
     # ④ 失败候选 / 当前执行 / 最新 claim：与 Issue 详情的 execution 摘要共用投影
+    lease_expiry_lazy = (
+        claim_lease_store.project_lease_expires_implicitly(conn, _project_id)
+        if _project_id
+        else claim_lease_store.task_lease_expires_implicitly(conn, task_id)
+    )
     components = _task_execution_components(
         claims_all=claims_all,
         runs_all=runs_all,
         agent_rows=agent_rows,
         now_ms=now,
+        lease_expiry_lazy=lease_expiry_lazy,
     )
     failures_by_claim = components["failures_by_claim"]
 
     attempts: list[dict[str, Any]] = []
     for row in page_rows:
-        claim_projection = _task_execution_claim(row, now_ms=now)
+        claim_projection = _task_execution_claim(
+            row, now_ms=now, lease_expiry_lazy=lease_expiry_lazy
+        )
         claim_id = claim_projection["claim_id"]
         claim_runs = sorted(
             runs_by_claim.get(claim_id, []),

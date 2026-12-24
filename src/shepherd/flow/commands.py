@@ -76,6 +76,7 @@ from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import business_line as business_line_store
 from shepherd.flow import claim_identity as claim_identity_store
+from shepherd.flow import claim_lease_expiry as claim_lease_store
 from shepherd.flow import grant_policy
 from shepherd.flow import issue_gates
 from shepherd.flow import completion as flow_completion
@@ -2439,6 +2440,8 @@ TASK_SETTINGS_FIELDS: tuple[str, ...] = (
     "auto_resolve_on_last_task",
     # 0.5.1 · #378：项目级 claim 身份策略（agent 默认 / owner 代领）
     "claim_identity",
+    # 0.6.0 · #408：项目级 claim 租约过期开关（off 默认 / lazy 懒清理）
+    "claim_lease_expiry",
 )
 
 
@@ -2453,24 +2456,33 @@ def update_task_settings(
     task_required: bool | None = None,
     auto_resolve_on_last_task: bool | None = None,
     claim_identity: str | None = None,
+    claim_lease_expiry: str | None = None,
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """改项目级 Task 编号 / 必填 / 自动收口 / claim 身份设置（``PATCH /v1/projects/{projectId}/task-settings``）。
+    """改项目级 Task 编号 / 必填 / 自动收口 / claim 身份 / 租约过期设置（``PATCH /v1/projects/{projectId}/task-settings``）。
 
-    只写这七列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
+    只写这八列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
     ``task_key_padding``（默认 3；批次段开启时 1–6，关闭时 0–6）、
     ``task_key_batch_segment``（默认 ON · 057 · #359：关闭 ⇒ 无批次段
     ``{prefix}-{seq}``）、``task_required``（默认 ON）、
     ``auto_resolve_on_last_task``（默认 ON，0.4.0 · #284）、
-    ``claim_identity``（``agent`` 默认 / ``owner`` 代领，0.5.1 · #378）。权限
+    ``claim_identity``（``agent`` 默认 / ``owner`` 代领，0.5.1 · #378）、
+    ``claim_lease_expiry``（``off`` 默认 / ``lazy`` 懒清理，0.6.0 · #408）。权限
     ``project:update`` (= maintainer)。至少给一个字段；未给的字段不动；全部同值 ⇒ 200
     且不写事件。切换 ``claim_identity`` 不改写存量 Task 的 ``assignee``：已有 active
     claim 的 fence 身份不变，新 claim 按新策略；``owner -> agent`` 后已写为 owner 的
     Task 需 maintainer 改派或先切回 ``owner``（见 docs/design/agent-ownership.md）。
+
+    ``claim_lease_expiry=off``（默认）：claim 不因 ``lease_expires_at_ms`` 到期被任何
+    命令隐式转 ``expired``（释放只走显式 ``release_claim`` / ``revoke_claims``；
+    ``claim`` / ``reassign`` / ``decline`` 遇到它仍 409 ``already_claimed``），读面
+    ``effective_state`` 恒等于存储的 ``state``；``lazy``：保留 0.6.0 之前的懒清理
+    行为，仅显式 opt-in 的项目启用。切换不改写存量 active 行（不把已过租的行落
+    expired，也不复活 expired 行）。
 
     ``task_key_mode=off`` 只表示「不发号、不建 sequence 行」，**不影响建 Task**；
     ``task_required`` 只约束**新建** Issue，存量零 Task Issue 照常可读（不追溯失败）。
@@ -2519,18 +2531,24 @@ def update_task_settings(
             updates["claim_identity"] = claim_identity_store.normalize_claim_identity(
                 claim_identity
             )
+        if claim_lease_expiry is not None:
+            updates["claim_lease_expiry"] = claim_lease_store.normalize_claim_lease_expiry(
+                claim_lease_expiry
+            )
     except task_key_store.TaskKeyError as exc:
         return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
     except task_lifecycle_store.TaskLifecycleError as exc:
         return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
     except claim_identity_store.ClaimIdentityError as exc:
         return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
+    except claim_lease_store.ClaimLeaseExpiryError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
     if not updates:
         return _fail(
             CODE_INVALID_ARGUMENT,
             "至少要给一个 Task 设置字段（task_key_mode / task_key_prefix / "
             "task_key_padding / task_key_batch_segment / task_required / "
-            "auto_resolve_on_last_task / claim_identity）",
+            "auto_resolve_on_last_task / claim_identity / claim_lease_expiry）",
             reason="no_task_settings",
         )
     now = _now(now_ms)
@@ -2549,7 +2567,7 @@ def update_task_settings(
             row = work.execute(
                 "SELECT id, name, project_key, created_at, display_name,"
                 " task_key_mode, task_key_prefix, task_key_padding, task_key_batch_segment,"
-                " task_required, auto_resolve_on_last_task, claim_identity"
+                " task_required, auto_resolve_on_last_task, claim_identity, claim_lease_expiry"
                 " FROM projects WHERE id = ?",
                 (project_s,),
             ).fetchone()
@@ -2592,6 +2610,7 @@ def update_task_settings(
                     1 if task_lifecycle_store.auto_resolve_on_last_task_of(row) else 0
                 ),
                 "claim_identity": claim_identity_store.claim_identity_of(row),
+                "claim_lease_expiry": claim_lease_store.claim_lease_expiry_of(row),
             }
             changed_fields = [name for name, value in updates.items() if before[name] != value]
             changed = bool(changed_fields)
@@ -2635,6 +2654,7 @@ def update_task_settings(
                     "task_required": bool(int(after["task_required"])),
                     "auto_resolve_on_last_task": bool(int(after["auto_resolve_on_last_task"])),
                     "claim_identity": str(after["claim_identity"]),
+                    "claim_lease_expiry": str(after["claim_lease_expiry"]),
                     "changed": changed,
                     "created_at": str(row["created_at"] or ""),
                 },
@@ -8563,9 +8583,13 @@ def start_run(
                 return _fail(
                     CODE_NO_ACTIVE_CLAIM, f"claim={claim_s} 已不是 active（state={state}）"
                 )
-            if int(claim_row["lease_expires_at_ms"] or 0) <= now:
+            if int(claim_row["lease_expires_at_ms"] or 0) <= now and (
+                claim_lease_store.task_lease_expires_implicitly(conn, task_s)
+            ):
                 # 过期就先落终态：否则这条 claim 一直「看起来 active」，
                 # 下一个接单者只能靠 _expire_claims 顺带清理。
+                # 0.6.0 · #408：``claim_lease_expiry=off``（默认）下租约到期不是拒绝
+                # 依据 —— 否则一条「一直有效」的 claim 永远开不了 run（死锁）。
                 _expire_claims(conn, task_s, now=now, subject=subject, project=project)
                 return _fail(CODE_LEASE_EXPIRED, "租约已过期，不能开始新的 Run")
             # 🔴 fence 先于归属：旧租约的写必须是 409 stale_fence（设计 §7.4），
@@ -8960,7 +8984,12 @@ def _guard_run_write(
             current_fence=int(claim["fence"] or 0),
         )
     lease = int(claim["lease_expires_at_ms"] or 0)
-    if lease <= now:
+    # 0.6.0 · #408：租约到期只在项目 ``claim_lease_expiry='lazy'`` 时构成拒绝依据。
+    # ``off``（默认）下租约不是隐式过期依据 —— 否则「claim 一直有效」的持有者会连
+    # 心跳 / stop-confirm 都做不了（row 有效但无权的死锁）。
+    if lease <= now and claim_lease_store.task_lease_expires_implicitly(
+        conn, str(run["task_id"] or "")
+    ):
         return None, _fail(
             CODE_LEASE_EXPIRED,
             "租约已过期，本次执行不能再写",
@@ -9819,7 +9848,16 @@ def _expire_claims(
     「过期」是**服务端**按 ``lease_expires_at_ms`` 判的（设计 §7.1/§7.4）：
     客户端时钟、执行体是否还连着都不参与。解锁后 fence 继续单调（下一个是 MAX+1），
     所以旧持有者拿着旧 fence 写一律 409 ``stale_fence``。
+
+    🔴 0.6.0 · #408：只有项目 ``claim_lease_expiry='lazy'`` 才走这条懒清理。
+    ``off``（默认）⇒ **什么都不做**（不写 ``task_claims``、不改
+    ``flow_tasks.status`` / ``assignee`` / ``revision``、不发 ``claim.expired``）：
+    claim 只由显式 ``release_claim`` / ``revoke_claims`` 释放（``claim`` / ``reassign`` /
+    ``decline`` 遇到它仍 409 ``already_claimed``）。判据与读面 / ``subjects.active_claim`` 同源
+    （``flow/claim_lease_expiry.py`` 按 task → issue → project 读模式）。
     """
+    if not claim_lease_store.task_lease_expires_implicitly(conn, str(task_id)):
+        return []
     rows = conn.execute(
         "SELECT claim_id, uid, fence FROM task_claims "
         "WHERE task_id = ? AND state = 'active' AND lease_expires_at_ms <= ?",

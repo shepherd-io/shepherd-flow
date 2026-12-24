@@ -38,6 +38,10 @@ def world(tmp_path, monkeypatch):
     path = tmp_path / "own-condition.db"
     conn = fx.make_db(path)
     fx.add_project(conn, PRJ)
+    # 0.6.0 · #408：本文件既有用例断言「过租 claim 不再满足 authorize」的旧语义 —— 现为
+    # 显式 opt-in 的 claim_lease_expiry='lazy'；默认 off 见 tests/test_claim_lease_expiry.py
+    conn.execute("UPDATE projects SET claim_lease_expiry = 'lazy' WHERE id = ?", (PRJ,))
+    conn.commit()
     fx.add_account(conn, DEV, owner_uid=OWNER)
     fx.add_account(conn, DEV2, owner_uid=OWNER)
     fx.add_account(conn, DEV3, owner_uid=OWNER)

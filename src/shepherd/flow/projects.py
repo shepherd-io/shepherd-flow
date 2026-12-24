@@ -47,6 +47,7 @@ from typing import Optional
 from .. import paths as _paths
 from . import db as _flow_db
 from . import claim_identity as _claim_identity
+from . import claim_lease_expiry as _claim_lease_expiry
 from . import task_keys as _task_keys
 from . import task_lifecycle as _task_lifecycle
 
@@ -181,6 +182,10 @@ class Project:
     #: 0.5.1 · #378：项目级 claim 身份策略 —— ``agent``（默认，旧行为）/ ``owner`` 代领。
     #: 老行 / 缺列 / 非法值读侧兜底为 ``agent``。
     claim_identity: str = "agent"
+    #: 0.6.0 · #408：项目级 claim 租约过期开关 —— ``off``（默认，租约到期不作为隐式过期
+    #: 依据，claim 只由显式命令释放）/ ``lazy``（保留 0.6.0 之前的懒清理行为）。老行 /
+    #: 缺列 / 非法值读侧兜底为 ``off``。
+    claim_lease_expiry: str = _claim_lease_expiry.DEFAULT_CLAIM_LEASE_EXPIRY
 
     @property
     def label(self) -> str:
@@ -459,6 +464,7 @@ def _row_to_project(row: sqlite3.Row) -> Project:
         task_required=_task_keys.task_required_of(row),
         auto_resolve_on_last_task=_task_lifecycle.auto_resolve_on_last_task_of(row),
         claim_identity=_claim_identity.claim_identity_of(row),
+        claim_lease_expiry=_claim_lease_expiry.claim_lease_expiry_of(row),
     )
 
 

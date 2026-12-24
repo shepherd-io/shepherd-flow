@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import claim_lease_expiry as claim_lease_store
 from shepherd.flow import credentials as credential_store
 from shepherd.flow import events as flow_events
 
@@ -649,19 +650,24 @@ def _holds_active_claim(
 ) -> bool:
     """``uid`` 是否持有该 Issue 下任一**活跃** Task claim（租约未过期）。
 
-    与 :func:`shepherd.flow.subjects.active_claim` 同一口径：只看
-    ``task_claims.state='active'`` 且 ``lease_expires_at_ms > now``。
+    与 :func:`shepherd.flow.subjects.active_claim` 同一口径（同一份 SQL 片段
+    :func:`shepherd.flow.claim_lease_expiry.active_claim_where`）：``state='active'``，
+    ``claim_lease_expiry='lazy'`` 时还要 ``lease_expires_at_ms > now``；
+    ``off``（默认）时租约不参与判定。
     """
     if conn is None or not issue_id or not uid:
         return False
     if not guard.has_table(conn, "task_claims") or not guard.has_table(conn, "flow_tasks"):
         return False
     try:
+        lazy = claim_lease_store.issue_lease_expires_implicitly(conn, str(issue_id))
+        clause, clause_args = claim_lease_store.active_claim_where(
+            lazy=lazy, alias="c", now_ms=int(now_ms)
+        )
         row = conn.execute(
             "SELECT 1 FROM task_claims c JOIN flow_tasks t ON t.id = c.task_id "
-            "WHERE t.issue_id = ? AND c.uid = ? AND c.state = 'active' "
-            "AND c.lease_expires_at_ms > ? LIMIT 1",
-            (str(issue_id), str(uid), int(now_ms)),
+            f"WHERE t.issue_id = ? AND c.uid = ? AND {clause} LIMIT 1",
+            (str(issue_id), str(uid), *clause_args),
         ).fetchone()
     except Exception:  # noqa: BLE001 - 脏表按「没有有效 claim」（fail closed）
         return False

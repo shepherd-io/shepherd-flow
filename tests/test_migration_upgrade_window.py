@@ -104,6 +104,8 @@ REQUIRED_LATEST_COLUMNS = {
     # 062 · 0.6.0 / #407 M1a：Issue 策略 key（默认 default）/ Task 角色 key（默认 handler）
     ("issues", "workflow_policy_key"),
     ("flow_tasks", "role_key"),
+    # 063 · 0.6.0 / #408：项目级 claim 租约过期开关（默认 off = claim 不隐式过期）
+    ("projects", "claim_lease_expiry"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。
@@ -331,6 +333,10 @@ def _assert_seeded_rows_preserved(db_path: str) -> None:
         "handler",
     )
     assert _row(db_path, "SELECT count(*) FROM issue_roles") == (0,)
+    # 063：存量项目升级后 claim_lease_expiry='off'（默认 —— 租约到期不作为隐式过期依据）
+    assert _row(
+        db_path, "SELECT claim_lease_expiry FROM projects WHERE id = 'prj-upgrade'"
+    ) == ("off",)
 
 
 # ── 1. 升级窗口：043 / 049 → latest ────────────────────────────────────────

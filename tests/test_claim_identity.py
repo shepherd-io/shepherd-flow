@@ -587,9 +587,11 @@ def test_migration_060_columns_exist_and_legacy_db_self_heals(world: World):
     assert (migrations / "061_phase_revision.sql").is_file()
     # 0.6.0 · #407 M1a：062_workflow_foundation.sql 新增 workflow 数据模型 ⇒ latest 到 62
     assert (migrations / "062_workflow_foundation.sql").is_file()
+    # 0.6.0 · #408：063_claim_lease_expiry.sql 新增项目级 claim 租约过期开关 ⇒ latest 到 63
+    assert (migrations / "063_claim_lease_expiry.sql").is_file()
     from shepherd import schema_baseline as sb
 
-    assert sb.latest_schema_version(migrations) == 62
+    assert sb.latest_schema_version(migrations) == 63
 
 
 # ── ⑧ 纯函数：normalize / 读侧兜底 ────────────────────────────────────────
