@@ -64,6 +64,94 @@ STORY_ACTIONS: tuple[str, ...] = (
 )
 
 
+# ── 身份维度 · Identity dimension（#398 · ``acting_as``）─────────────────
+#
+# HTTP 的 ``X-Shepherd-Acting-As: self|owner``（#51 P5a）是**凭据随行**的身份维度：
+# 决定授权查哪一组（``:owner`` 作用域 / ``owner:delegate`` 开关）、项目角色按谁算。
+# 内建工具过去恒以 ``self`` 构造凭据 ⇒ 拿到 ``owner:delegate`` 的智能体在对话里用不上
+# 它。这里给工具加同名可选参数，把同一个维度递进**同一套**六级 gate：
+#
+#   * 取 ``self``（默认）⇒ 逐字走原有路径（构造、判定、审计一个字不变）；
+#   * 取 ``owner`` ⇒ 凭据带 ``acting_as=owner`` 进 ``flow.commands``（grant / 角色 /
+#     owner 天花板照旧判 —— 授权级、项目级、永不授予清单全部不跳过）；
+#   * 取值非法（空 / 未知 / ``agent:<uid>`` 这类多余格式）⇒ **结构化工具错误**，
+#     不静默回落 ``self``（回落会让调用方以为它声明的维度生效了）。
+
+#: 身份维度缺省值（与 ``grant_policy.ACTING_AS_SELF`` / HTTP header 缺省同源）。
+ACTING_AS_DEFAULT: str = "self"
+
+#: **真的走凭据 / 命令层**的动作才支持 ``owner``：判据是「这条路径有没有把维度交给
+#: 命令层的授权级」，不是「这个动作想不想以 owner 身份做」。其余动作（create /
+#: list / view / bind / flow_bind / owner）没有凭据层可判 ⇒ 显式拒绝并给出支持清单，
+#: 而不是「参数收了但什么也没变」。
+ACTING_AS_OWNER_ACTIONS: tuple[str, ...] = ("assign", "update")
+
+
+def normalize_acting_as(
+    raw: Any,
+    *,
+    action: str = "",
+    supported: tuple[str, ...] = ACTING_AS_OWNER_ACTIONS,
+) -> tuple[str, str]:
+    """解析工具的 ``acting_as`` 入参 ⇒ ``(dimension, "")`` / ``("", 拒绝 JSON)``.
+
+    取值只认 ``self`` / ``owner``（去空白、大小写不敏感，与 HTTP header 同一口径）；
+    空 / 未知 / ``agent:<uid>`` 一律 400 语义的结构化工具错误（``invalid_acting_as``）。
+    ``action`` 给了且该动作没有凭据层可判 ⇒ ``acting_as=owner`` 返回
+    ``acting_as_not_supported``（附可用动作清单，便于模型自纠）。``supported`` 是
+    「本工具里真的走凭据层的动作」—— 两个工具各自的清单不同，所以由调用方传入。
+
+    ⚠️ 这个函数是**唯一**的维度校验点（``story`` 与 ``story_flow`` 共用）：两个工具
+    校验口径必须一致，否则同一个参数在两个工具上语义不同。
+    """
+    from ..flow import subjects as flow_subjects
+
+    value = str(raw or "").strip().lower()
+    if value not in flow_subjects.grant_policy.ACTING_AS_VALUES:
+        return "", json.dumps(
+            {
+                "ok": False,
+                "error": flow_subjects.CODE_INVALID_ACTING_AS,
+                "message": (
+                    f"acting_as 只接受 'self' | 'owner'（收到 {raw!r}）——"
+                    "不回落 self，本次**未执行** · invalid acting_as; nothing was executed"
+                ),
+                "acting_as": raw,
+                "allowed": list(flow_subjects.grant_policy.ACTING_AS_VALUES),
+                "hint": (
+                    "省略 acting_as 就是 'self'；只有要以 owner（责任主体）身份行动时"
+                    "才显式传 acting_as='owner' · omit acting_as for 'self'."
+                ),
+            },
+            ensure_ascii=False,
+        )
+    if (
+        value == flow_subjects.grant_policy.ACTING_AS_OWNER
+        and action
+        and action not in supported
+    ):
+        return "", json.dumps(
+            {
+                "ok": False,
+                "rejected": True,
+                "error": flow_subjects.CODE_ACTING_AS_NOT_SUPPORTED,
+                "action": action,
+                "message": (
+                    f"action='{action}' 没有凭据 / 命令层可判身份维度 ⇒ "
+                    "acting_as=owner 不支持（不静默当 self）· this action has no "
+                    "credential/command path, so acting_as=owner cannot take effect"
+                ),
+                "supported_actions": list(supported),
+                "hint": (
+                    f"acting_as=owner 只在这些动作上生效：{', '.join(supported)}；"
+                    "其余动作省略 acting_as（= self）即可 · omit acting_as for other actions."
+                ),
+            },
+            ensure_ascii=False,
+        )
+    return value, ""
+
+
 # ── action=create ────────────────────────────────────────────────
 # ── P-Story · 项目上下文（设计 §4.2 P3）· Project context at creation ──
 
@@ -82,7 +170,7 @@ def _create_caller() -> str:
         return ""
 
 
-def _caller_credential(profile_id: str):
+def _caller_credential(profile_id: str, acting_as: str = ACTING_AS_DEFAULT):
     """调用方 profile id ⇒ **完整**凭据（uid 走 identity，归属字段取自 ledger · #74）。
 
     ``_create_caller()`` 返回的是 profile id（审计/日志用），**不是** uid：拿它当
@@ -90,11 +178,15 @@ def _caller_credential(profile_id: str):
     ⇒ 工具层写操作在归属级被判 ``agent_not_bound``。这里统一走
     :func:`shepherd.flow.subjects.credential_for_profile`，与 HTTP 路径同一套构造。
     身份解析失败（如 agent.json 损坏）⇒ ``None``（调用方 fail closed）。
+
+    ``acting_as`` 原样交给凭据（``self`` / ``owner``，#398）：维度是**凭据随行**的
+    事实，与 uid / 归属字段一起进判定链 —— 这一层不判它是否合法（那是
+    :func:`normalize_acting_as` 在工具入口做的事），也不在这里猜 owner。
     """
     from ..flow import subjects as flow_subjects
 
     try:
-        return flow_subjects.credential_for_profile(profile_id)
+        return flow_subjects.credential_for_profile(profile_id, acting_as=acting_as)
     except Exception as exc:  # noqa: BLE001 - 身份不可得 ⇒ 不猜
         logger.warning("story: caller credential unavailable for %s: %s", profile_id, exc)
         return None
@@ -186,6 +278,36 @@ def _resolve_caller(verb: str) -> tuple[Any, str]:
             verb, reason=REASON_CALLER_PROFILE_MISSING
         )
     credential = _caller_credential(caller)
+    if credential is None or not credential.normalized_uid:
+        return None, _caller_unknown_error(
+            verb,
+            reason=REASON_IDENTITY_UNRESOLVED,
+            profile=caller,
+            detail=_caller_identity_detail(caller),
+        )
+    return credential, ""
+
+
+def _resolve_caller_for(verb: str, acting_as: str = ACTING_AS_DEFAULT) -> tuple[Any, str]:
+    """按**身份维度**解析调用者（#398）· Caller credential in the requested dimension.
+
+    ``self``（默认）⇒ 逐字走 :func:`_resolve_caller`（既有调用点 / 桩的形状不变）；
+    ``owner`` ⇒ 同一条构造入口，只是凭据带 ``acting_as=owner`` —— 维度不是「另一套
+    鉴权」，它随凭据进同一套六级 gate（授权查 ``:owner`` 组、项目角色按 owner 算、
+    审计 ``on_behalf`` 记 owner）。
+
+    ``owner`` 维度下「责任主体可得」由**门自己**判：``verified_subject`` 的归属级
+    （``agent_not_bound`` / ``owner_inactive``）与授权级会给出规范码 —— 这里不另造
+    一个新错误码去抢在门前面判同一个问题。
+    """
+    from ..flow import grant_policy
+
+    if grant_policy.normalize_acting_as(acting_as) != grant_policy.ACTING_AS_OWNER:
+        return _resolve_caller(verb)
+    caller = _create_caller()
+    if not caller:
+        return None, _caller_unknown_error(verb, reason=REASON_CALLER_PROFILE_MISSING)
+    credential = _caller_credential(caller, acting_as=acting_as)
     if credential is None or not credential.normalized_uid:
         return None, _caller_unknown_error(
             verb,
@@ -1029,6 +1151,7 @@ async def assign_handler(
     story_id: str = "",
     assignee: str = "",
     reason: str = "",
+    acting_as: str = ACTING_AS_DEFAULT,
 ) -> str:
     """指派 / 撤销需求或缺陷的负责人 · Assign the issue owner-of-work.
 
@@ -1042,6 +1165,9 @@ async def assign_handler(
         story_id: 目标 Issue（需求 / 缺陷同一张表；内部 id 或 ``KEY-123``，内部 id 优先）
         assignee: 新负责人 profile id；空串 = 撤销
         reason: 可选原因（进事件 payload）
+        acting_as: ``self``（默认）| ``owner`` —— 身份维度（#398）：``owner`` 时凭据带
+            ``acting_as=owner`` 进同一条命令（授权查 ``:owner`` 组、项目角色按 owner
+            算、审计 ``on_behalf`` 记 owner）；非法取值 ⇒ 结构化错误、不回落 self。
 
     Returns:
         JSON 结果；被拒时带 ``code``（命令层的机器可读码，如 ``forbidden_role``）。
@@ -1049,13 +1175,17 @@ async def assign_handler(
     from ..flow import commands as flow_commands
     from ..flow import subjects as flow_subjects
 
+    dimension, acting_as_error = normalize_acting_as(acting_as, action="assign")
+    if acting_as_error:
+        return acting_as_error
+
     sid = (story_id or "").strip()
     if not sid:
         return json.dumps({"error": "story_id is required"}, ensure_ascii=False)
 
     # 身份不可得 ⇒ 不猜（与 owner 转让同一条纪律：拿不到主体就 fail closed）；
     # 诊断带结构化 reason / profile / detail / next_action（update 共用同一 helper）。
-    credential, caller_error = _resolve_caller("指派")
+    credential, caller_error = _resolve_caller_for("指派", dimension)
     if caller_error:
         return caller_error
 
@@ -1093,6 +1223,7 @@ async def update_handler(
     type: Optional[str] = None,
     reason: str = "",
     expected_revision: Optional[int] = None,
+    acting_as: str = ACTING_AS_DEFAULT,
 ) -> str:
     """编辑 Issue 的标题 / 描述 / 类型 · Edit an issue's title / content / type.
 
@@ -1114,6 +1245,9 @@ async def update_handler(
         reason: 变更原因（写进事件；``type`` 变更时必填）
         expected_revision: 期望的当前版本（乐观锁）。给了且不符 ⇒ ``version_conflict``；
             不给 = 不校验（但要清楚：不校验就可能覆盖别人的改动）
+        acting_as: ``self``（默认）| ``owner`` —— 身份维度（#398）：``owner`` 时凭据带
+            ``acting_as=owner`` 进同一条命令（授权查 ``:owner`` 组、项目角色按 owner
+            算、审计 ``on_behalf`` 记 owner）；非法取值 ⇒ 结构化错误、不回落 self。
 
     Returns:
         JSON 结果（``changed=false`` = 同值 no-op，版本不涨）；被拒时带 ``code``。
@@ -1121,13 +1255,17 @@ async def update_handler(
     from ..flow import commands as flow_commands
     from ..flow import subjects as flow_subjects
 
+    dimension, acting_as_error = normalize_acting_as(acting_as, action="update")
+    if acting_as_error:
+        return acting_as_error
+
     sid = (story_id or "").strip()
     if not sid:
         return json.dumps({"error": "story_id is required"}, ensure_ascii=False)
 
     # 身份不可得 ⇒ 不猜（与 assign / owner 转让同一条纪律：拿不到主体就 fail closed）；
     # 诊断带结构化 reason / profile / detail / next_action（与 assign 共用同一 helper）。
-    credential, caller_error = _resolve_caller("修改")
+    credential, caller_error = _resolve_caller_for("修改", dimension)
     if caller_error:
         return caller_error
 
@@ -1183,6 +1321,7 @@ async def handler(
     type: Optional[str] = None,
     expected_revision: Optional[int] = None,
     business_line_key: str = "",
+    acting_as: str = ACTING_AS_DEFAULT,
 ) -> str:
     """需求工具入口 · The single entry point of the ``story`` tool.
 
@@ -1209,8 +1348,19 @@ async def handler(
         type: create / update —— 'story'（默认）| 'bug'。**仅 create 的 entity='story'
             与 update 有效**；create 的 entity='phase'/'task' 传了也回落 story
         expected_revision: update —— 期望的当前版本（乐观锁；缺省 = 不校验）
+        acting_as: ``self``（默认）| ``owner`` —— 身份维度（#398）：``owner`` 时把
+            effective dimension 递进凭据 / 命令层（授权查 ``:owner`` 组、项目角色按
+            owner 算、审计 ``on_behalf`` 记 owner）。只对走凭据层的动作生效
+            （``assign`` / ``update``）；其余动作传 ``owner`` ⇒ 结构化错误
+            （``acting_as_not_supported``），非法值 ⇒ ``invalid_acting_as``。
     """
     act = (action or "").strip().lower()
+
+    # ── 🚫 身份维度校验（#398）：先判再动 —— 非法取值 / 不支持的动作都**不执行**
+    #    任何写入，也不静默回落 ``self``（回落会让调用方以为维度生效了）。
+    dimension, acting_as_error = normalize_acting_as(acting_as, action=act)
+    if acting_as_error:
+        return acting_as_error
 
     if act == "create":
         return await create_handler(
@@ -1240,12 +1390,12 @@ async def handler(
         )
     if act == "assign":
         return await assign_handler(
-            story_id=story_id, assignee=assignee, reason=reason,
+            story_id=story_id, assignee=assignee, reason=reason, acting_as=dimension,
         )
     if act == "update":
         return await update_handler(
             story_id=story_id, title=title, content=content, type=type,
-            reason=reason, expected_revision=expected_revision,
+            reason=reason, expected_revision=expected_revision, acting_as=dimension,
         )
 
     if not act:
@@ -1319,6 +1469,11 @@ STORY_TOOL_DEF: dict[str, Any] = {
         "删了会丢编号 / 事件 / 绑定）。字段缺省 = 不改，content 空串 = 清空正文；"
         "改 type 必须给 reason；带 expected_revision 可做乐观锁（不符 ⇒ version_conflict）· "
         "edit an issue's title / content / type\n"
+        "acting_as（可选，缺省 'self'）：身份维度 —— 'self' 以智能体自己行动；"
+        "'owner' 代表责任主体（项目的 owner）行动（授权查 :owner 组 / owner:delegate 开关、"
+        "项目角色按 owner 算、审计 on_behalf=owner）。目前只有 assign / update 真的走凭据层，"
+        "其余动作传 'owner' 会返回 acting_as_not_supported；取值不认识 ⇒ invalid_acting_as"
+        "（不回落 self）。· identity dimension: self (default) | owner\n"
         "审批类动作（删除 / 归档 / 审批放行）不在本工具内："
         "story_delete / story_archive / story_approval 各自独立，风险不同档。"
     ),
@@ -1488,6 +1643,18 @@ STORY_TOOL_DEF: dict[str, Any] = {
                     "（转让，仅人类显式指定生效）"
                 ),
                 "default": "view",
+            },
+            "acting_as": {
+                "type": "string",
+                "enum": ["self", "owner"],
+                "description": (
+                    "身份维度（#398，可选，缺省 self）：self = 以智能体自己行动；"
+                    "owner = 代表责任主体（owner）行动（授权查 :owner 组 / owner:delegate、"
+                    "项目角色按 owner 算、审计 on_behalf=owner）。只有 assign / update 真的走"
+                    "凭据层，其余动作传 owner 会返回 acting_as_not_supported；"
+                    "取值不认识 ⇒ invalid_acting_as（不回落 self）· identity dimension"
+                ),
+                "default": "self",
             },
         },
         "required": ["action"],
