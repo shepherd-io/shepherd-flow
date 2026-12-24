@@ -556,6 +556,36 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.17 升级到 0.5.3
+
+0.5.3 是 0.5.2 之上的标题编辑与 owner 代理版本：Task / Phase 标题可就地编辑并带乐观锁（`PATCH /v1/tasks/{taskId}` / `PATCH /v1/phases/{phaseId}`，#401）、`owner:delegate` 默认授权开关与 `PUT /v1/agents/{agentUid}/ownership/default-authorization`（#395）、人类所有者以绑定智能体身份行动（`X-Shepherd-Acting-As: agent:<uid>`，#393）、内置 `story` / `story flow` 工具的 `acting_as=owner`（#398）、身份读面新增 `owner_nickname`（#397）。**有 schema 增量**：flow.db 新增迁移 **061**（`flow_phases.revision`，默认 1），latest 从 **060** 变为 **061**；runtime.db 无新迁移（latest 仍是 **035**），升级支持基线仍是 **043**（0.2.0）。不新增 `config.yaml` 键、环境变量或 Python 依赖。完整说明见 [releases/v0.5.3.md](releases/v0.5.3.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.5.2 = 060，0.5.3 = 061。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径。可在只读副本上用 `scripts/flow-db-migration-rehearsal.py` 演练。
+3. **跑 flow 迁移（写侧）。** 061 给 `flow_phases` 加 `revision`（`INTEGER NOT NULL DEFAULT 1`，Phase 标题编辑的乐观锁版本号）；只加一列、不加索引、不带 CHECK、不回填，可重放、幂等：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   060 → 061 在同一命令里补齐；runtime.db **不用**跑（0.5.3 没有 runtime 迁移）。生产 `flow.db` 不跑 `MigrationRunner` 时，写侧进程启动的 `ensure_schema()` 会按 `flow/db.py::_RUNTIME_COLUMN_DDL` 自愈（与 `flow_tasks.revision` 同构，**改一处要改两处**）。存量阶段不回填：默认 **1** 即正确起点（与 `flow_tasks.revision` 的 0 各自不动），首次成功编辑后为 2；老库缺列时读面按 1 兜底。升级窗口与真实 tag 复验见 [migration-baseline.md](design/migration-baseline.md)。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.5.3`。
+5. **不需要新配置。** 无新增 `config.yaml` 键、无新增环境变量、无新增 Python 依赖。
+6. **新 API 面与新参数（升级前知会）：**
+   - `PATCH /v1/tasks/{taskId}`（改标题）：body 白名单只认 `title`（未知字段 400 `unknown_body_field`；缺 ⇒ `title_required`；显式 `null` ⇒ `null_not_allowed`；trim 后须 1–200 字符，否则 `title_too_long`）；`Idempotency-Key` 与 `If-Match` **都必填**；`If-Match` 不合约 ⇒ 409 `version_conflict`（`details.current_revision`）；同值 ⇒ 200 `changed=false`（不涨版本、不写事件）；有变化 ⇒ `revision+1` + `task.updated`；响应带 `ETag`（`"rev=N"`）。权限：`task:update_status`（maintainer）或 `task:update_own`（developer 档，条件 = 该 Task 当前 assignee / Issue 经办人 / 持有该 Issue 下活跃 claim 的 holder），不过 ⇒ 403 `forbidden_role`。`taskId` 收内部 id 或 `task_key`；不存在 ⇒ 404 `task_not_found`。
+   - `PATCH /v1/phases/{phaseId}`（改阶段标题）：与 Task 同一传输口径与 body 校验；权限复用 `issue:update`（developer 并集 Issue 创建者，与 `PATCH /v1/issues/{issueId}` 逐字同判）；`If-Match` 判 061 的 `flow_phases.revision`；不存在 / 所属 Issue 不可见 ⇒ 404 `flow_phase_not_found`。`IssueDetail.phases[].revision` 已投影（老库缺列读 1）。
+   - `PUT /v1/agents/{agentUid}/ownership/default-authorization`（当前 owner 本人 · 人类凭据）：body 严格白名单只认必填布尔 `enabled`（缺 ⇒ 400 `enabled_required`、非布尔含 `0`/`1` ⇒ 400 `enabled_not_bool`、多字段 ⇒ 400 `unknown_body_field`）；`true` 只加一行 `(owner:delegate, owner)`、`false` **只**删这一行，其余授权原样保留；状态已是目标值 ⇒ 200 幂等（`revision` 不涨、不写事件）；无 active 绑定 ⇒ 404 `agent_not_bound`；非人类 ⇒ 403 `kind_not_human`、非本人 ⇒ 403 `not_owner`、超 owner 天花板 ⇒ 403 `grant_exceeds_owner`。`OwnershipBinding` 投影（`GET /v1/agents/{agentUid}/ownership` 与 PUT 响应同形状）新增 `default_authorization_enabled`。
+   - `X-Shepherd-Acting-As` 认第三个取值 `agent:<uid>`（**仅人类凭据**）：生效身份切成该智能体（授权 / 项目角色 / 任务与 Issue 条件 / `assignee` / `creator` / `claim.uid` 都按它判），审计 `domain_events.actor_uid` 记真实人类、payload 另带 `effective_uid`。目标未知 / 非智能体 / 非调用者的 active 绑定 / 已撤销 ⇒ 一律 403 `not_owner`（不区分，避免探测）；非人类凭据用它 ⇒ 400 `acting_as_not_supported`；形状不合约 ⇒ 400 `invalid_acting_as`。
+   - 身份读面（`GET /v1/identities/{uid}`、`POST /v1/identities/resolve`）新增 `owner_nickname`（恒存在，含 `exists:false` 最小投影；仅 active 归属的 agent 有值，其余空串）；`owner_display_name` 语义不变。
+   - 内置工具 `story` / `story flow` 新增 `acting_as`（`self` | `owner`，默认 `self`）：`owner` 时走 owner 身份并把 `on_behalf=owner` 写进审计；所有权门仍在前（非 owner 即便声明 `acting_as=owner` 也被拒）；调用者 profile 解析不了 ⇒ fail closed（不静默回落 `self`）。
+7. **行为变化：** `owner:delegate` 打开后只回答「`acting_as=owner` 时授权够不够」—— 身份仍要每次请求显式声明 `X-Shepherd-Acting-As: owner`；永不授予的动作照拒，项目角色与 owner 天花板照旧逐条判；`acting_as=self` 行为不变。人类用 `agent:<uid>` 时人类专属动作（ownership / grant 管理、owner-tier 审批）仍按生效智能体被拒（要用 `self`）；`claim_identity` 语义不变（`task_claims.uid` 写生效智能体，`owner` 模式下 `assignee` / `first_owner` / `on_behalf_uid` 仍写 owner）。标题改成同值 = 200 `changed=false`（不涨版本、不写事件）。0.5.2 的边界不变。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.5.3；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
