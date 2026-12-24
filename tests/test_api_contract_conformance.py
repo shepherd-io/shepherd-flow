@@ -1134,6 +1134,7 @@ def test_identity_resolve_is_a_read_route_with_owner_projection(world: World):
             "bindings": [],
             "owner_uid": "",
             "owner_display_name": "",
+            "owner_nickname": "",
             "nickname": "",
         }
     ]

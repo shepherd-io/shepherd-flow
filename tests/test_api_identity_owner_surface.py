@@ -241,6 +241,7 @@ def test_unknown_and_malformed_uid_minimal_projection_carries_owner_fields(world
             "bindings": [],
             "owner_uid": "",
             "owner_display_name": "",
+            "owner_nickname": "",
             "nickname": "",
         }
 
@@ -386,6 +387,7 @@ def test_resolve_never_creates_a_missing_identity_ledger(tmp_path, monkeypatch):
                 "bindings": [],
                 "owner_uid": "",
                 "owner_display_name": "",
+                "owner_nickname": "",
                 "nickname": "",
             },
             {
@@ -395,6 +397,7 @@ def test_resolve_never_creates_a_missing_identity_ledger(tmp_path, monkeypatch):
                 "bindings": [],
                 "owner_uid": "",
                 "owner_display_name": "",
+                "owner_nickname": "",
                 "nickname": "",
             },
         ]

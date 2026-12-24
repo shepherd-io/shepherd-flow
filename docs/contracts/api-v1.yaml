@@ -294,8 +294,9 @@ paths:
           `uids_too_many` / `uid_invalid` / `unknown_body_field` / `malformed_json_body`）
         - 重复 uid 去重并**保留首次出现顺序**
         - 响应 `{"identities": [...]}` 与请求去重后顺序逐项对齐；每项与
-          `GET /v1/identities/{uid}` 同形状（含 `owner_uid` / `owner_display_name`）；
-          不存在者返回 `exists:false` 最小投影（`status: never_provisioned`）
+          `GET /v1/identities/{uid}` 同形状（含 `owner_uid` / `owner_display_name` /
+          `owner_nickname`）；不存在者返回 `exists:false` 最小投影
+          （`status: never_provisioned`）
         - 只读：不建库、不创建身份、不写库
       requestBody:
         required: true
@@ -341,6 +342,11 @@ paths:
         无 active 绑定 / revoked / unbound / 不存在 / 人类 / app ⇒ 两者都是空串。
         响应形状**始终带这两个字段**（含 `exists:false` 的最小投影）。
 
+        #397：同一投影还带 `owner_nickname`（owner 的 `identities.nickname`），
+        与 `owner_display_name` 同一行、同一次查询取回；无 active 绑定 / revoked /
+        unbound / 不存在 / 人类 / app ⇒ 空串，键恒定存在。客户端标签回落顺序
+        `owner_nickname` → `owner_display_name`；`owner_display_name` 语义不变。
+
         任意已登录调用者可读（owner 归属是责任关系，不按项目或调用者裁剪）；
         归属申请明细与 grants 仍在原有的 owner-only 端点
         （`GET /v1/agents/{agentUid}/ownership`、`GET /v1/owners/{ownerUid}/agents`）。
@@ -356,7 +362,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [exists, uid, owner_uid, owner_display_name, nickname]
+                required: [exists, uid, owner_uid, owner_display_name, owner_nickname, nickname]
                 properties:
                   exists: {type: boolean}
                   uid: {type: string}
@@ -376,6 +382,13 @@ paths:
                   owner_display_name:
                     type: string
                     description: owner 的 `identities.display_name`（查不到 ⇒ 空串，不伪造）
+                  owner_nickname:
+                    type: string
+                    description: |
+                      owner 的 `identities.nickname`（#397；与 `owner_display_name` 同一行、
+                      同一次查询取回）。仅 kind=agent 且有 active 归属绑定时有值，其余空串；
+                      与 `owner_display_name` 的分工同 `nickname` / `display_name`：
+                      展示优先 `owner_nickname`，为空回落 `owner_display_name`。
                   bindings:
                     type: array
                     items:
@@ -6435,15 +6448,18 @@ components:
 
     IdentityProjection:
       type: object
-      required: [exists, uid, owner_uid, owner_display_name, nickname]
+      required: [exists, uid, owner_uid, owner_display_name, owner_nickname, nickname]
       description: |
         身份只读投影（`GET /v1/identities/{uid}` 与 `POST /v1/identities/resolve`
         的数组项同形状）。`exists:false` 是最小投影（只有 `exists` / `uid` /
-        `status: never_provisioned` / 空 `bindings` / 两个空 owner 字段 / 空
-        `nickname`）；`owner_uid` 只取 active `agent_ownership`，
-        `owner_display_name` 取 owner 的 `identities.display_name`（查不到 ⇒ 空串，
-        不伪造）。`nickname`（#386）是用户自选展示名，展示优先它、为空回落
-        `display_name`（后者仍是 IdP / enrollment 真源）。
+        `status: never_provisioned` / 空 `bindings` / 三个空 owner 字段（`owner_uid` /
+        `owner_display_name` / `owner_nickname`）/ 空 `nickname`）；`owner_uid` 只取
+        active `agent_ownership`，`owner_display_name` 取 owner 的
+        `identities.display_name`、`owner_nickname` 取 owner 的
+        `identities.nickname`（#397；两者同一行、同一次查询取回；查不到 ⇒ 空串，不伪造）。
+        `nickname`（#386）是用户自选展示名，展示优先它、为空回落 `display_name`
+        （后者仍是 IdP / enrollment 真源）；owner 标签同理：
+        `owner_nickname` → `owner_display_name`。
       properties:
         exists: {type: boolean}
         uid: {type: string}
@@ -6460,6 +6476,12 @@ components:
         owner_display_name:
           type: string
           description: owner 的 `identities.display_name`（查不到 ⇒ 空串，不伪造）
+        owner_nickname:
+          type: string
+          description: |
+            owner 的 `identities.nickname`（#397；未设置 / 老库缺列 ⇒ 空串；无 active
+            绑定 / 非 agent / 不存在 ⇒ 空串）。与 owner_display_name 同一次查询取回，
+            不按 agent 或 owner 数量增加查询次数。
         bindings:
           type: array
           items:

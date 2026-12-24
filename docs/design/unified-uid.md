@@ -80,6 +80,12 @@ created_at / updated_at
 （`exists:false` 最小投影也给空串）。身份账本没有迁移号：旧库在写侧 `_ensure_schema`
 幂等 `ALTER TABLE` 补列，**只读路由不得建库 / 建表 / ALTER**（缺列按空串读）。
 
+**owner 的昵称（#397）**：同一投影还恒带 `owner_nickname`（owner 的
+`identities.nickname`，与 `owner_display_name` 同一行、同一次查询取回），让客户端
+一次读就能拼出「owner 昵称 + agent 昵称」的标签，不再按 owner 逐个补查
+（见 [agent-ownership](agent-ownership.md) §六.1）。取值条件与 `owner_display_name`
+逐字相同（active 归属的 agent 才有值，其余空串）；`owner_display_name` 语义不变。
+
 ### 4.2 绑定表 `account_bindings`
 
 ```

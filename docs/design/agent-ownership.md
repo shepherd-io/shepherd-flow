@@ -217,6 +217,12 @@ P2b 两条的可见性与语义：
   - 只有 `kind == "agent"` 且 `agent_ownership` 为 **active** 才有值；revoked /
     unbound / 不存在 / 人类 / app ⇒ 两个字段都是空串（响应形状始终带这两个字段，
     含 `exists:false` 最小投影）。
+  - **owner 昵称（#397）**：同一投影还恒带 `owner_nickname`（owner 的
+    `identities.nickname`），与 `owner_display_name` 同一行、同一次查询取回
+    （`identity_ownership.identity_names_of`，每批一条 `SELECT`，不按 agent / owner
+    数量增加查询）。取值条件与 `owner_display_name` 逐字相同，其余空串（含老库缺
+    `nickname` 列：按空串读，不建列、不 ALTER）。`owner_display_name` 语义不变；
+    客户端 owner 标签展示顺序 `owner_nickname` → `owner_display_name`。
   - 数据源是 active `agent_ownership`（只读 helper），**不回退**到 legacy
     `agent_keys.owner_uid` 自述；读面只读、不建库、不建身份。
   - 批量解析 `POST /v1/identities/resolve`：请求体只认 `{"uids": [...]}`（非空数组、
