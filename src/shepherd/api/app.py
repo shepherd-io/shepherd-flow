@@ -53,7 +53,7 @@ from shepherd.flow import status_policy as flow_status_policy
 from shepherd.flow import workflow_config
 
 SERVICE_NAME = "shepherd-api"
-SERVICE_VERSION = "0.5.4"
+SERVICE_VERSION = "0.6.0"
 
 #: 客户端**不得**用这些参数表达身份或范围（身份只来自凭据，范围只来自授权）。
 FORBIDDEN_PARAMS: tuple[str, ...] = (

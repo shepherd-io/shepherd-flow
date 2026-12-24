@@ -610,6 +610,35 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.19 升级到 0.6.0
+
+0.6.0 是 0.5.4 之上的工作流配置版本：Issue 的状态 / 角色 / 迁移策略从写死的规则变成**数据层全局目录**（#407、四个里程碑 M1a–M2）。全局状态目录与 Issue 角色目录、角色预设、迁移策略（状态图 + 权限矩阵）、项目策略绑定、Issue 角色分配落库；单一策略引擎 `flow/status_policy.py` 判定每一次 Issue 状态迁移（默认策略与 0.5.4 逐项一致）；HTTP 面新增配置读面与 10 条写路由；Task 新增 `role_key` 与业务线角色预设带入经办人；Task 状态机与 Task 状态权限**未改**（0.6.0 不开放 Task 状态策略）。**有 schema 增量**：flow.db 新增迁移 **062**（8 张 workflow 表 + 2 列），latest 从 **061** 变为 **062**；runtime.db 无新迁移（latest 仍是 **035**），升级支持基线仍是 **043**（0.2.0）。不新增 `config.yaml` 键、环境变量或 Python 依赖。完整说明见 [releases/v0.6.0.md](releases/v0.6.0.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.5.4 = 061，0.6.0 = 062。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚只需换回 0.5.4 包）。
+3. **跑 flow 迁移（写侧）。** 062 建 8 张 workflow 表（`workflow_statuses` / `workflow_roles` / `workflow_role_presets` / `workflow_policies` / `workflow_transitions` / `workflow_transition_roles` / `project_workflow_bindings` / `issue_roles`）与索引 `idx_wf_trans_from` / `idx_issue_roles_role` / `idx_pwb_policy`，加两列 `issues.workflow_policy_key TEXT NOT NULL DEFAULT 'default'` 与 `flow_tasks.role_key TEXT NOT NULL DEFAULT 'handler'`，seed 内置 7 状态 / 5 角色 / 只读默认策略 `default`（14 条迁移边），并回填存量行的策略 key、角色 key 与 `issue_roles`；**不改** `issues.status` 既有值。只加不删、可重放、幂等：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   061 → 062 在同一命令里补齐；runtime.db **不用**跑（0.6.0 没有 runtime 迁移）。生产 `flow.db` 不跑 `MigrationRunner` 时，写侧进程启动的 `ensure_schema()` 会自愈同形（`flow/db.py::RUNTIME_REQUIRED_TABLES` / `_RUNTIME_COLUMN_DDL` 与迁移同构，一次性 seed / 回填由 `schema_flags` 的 `workflow_foundation_v1` 标记守住）——**改一处要改两处**。升级窗口与真实 tag 复验见 [migration-baseline.md](design/migration-baseline.md)。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.6.0`。
+5. **不需要新配置。** 无新增 `config.yaml` 键、无新增环境变量、无新增 Python 依赖；`workflow:manage` 沿用既有 `task:manage` 授权域、最低 `maintainer` 档，不新增权限档。
+6. **新 API 面与新参数（升级前知会）：**
+   - 读面：`GET /v1/workflow`（全局目录：状态 / 角色 / 预设 / 策略，各带 `builtin` 标记；任意已认证调用者；老库缺表回落内置 7 状态 / 5 角色 / 默认策略）；`GET /v1/issues/{issueId}/workflow`（生效策略、当前状态可用迁移、与 Issue 详情同一真源的 `available_actions`、Issue 角色分配；策略坏配置 ⇒ 409 `workflow_config_invalid`）；`GET` / `PUT /v1/projects/{projectId}/workflow-bindings`（绑定清单与 upsert，可见性同项目读）。
+   - 10 条写路由：`POST /v1/workflow/statuses`、`PATCH` / `DELETE /v1/workflow/statuses/{key}`、`POST /v1/workflow/roles`、`PATCH` / `DELETE /v1/workflow/roles/{key}`、`POST /v1/workflow/policies`、`PATCH /v1/workflow/policies/{policyKey}`、`PUT /v1/workflow/role-presets/{businessLineKey}/{roleKey}`、`PUT /v1/projects/{projectId}/workflow-bindings`。统一要求 `Idempotency-Key` + `If-Match` + `reason`（缺头 ⇒ 400），统一判 `workflow:manage`（`maintainer` / `owner`，含持该角色的智能体；`developer` / `reporter` ⇒ 403），`If-Match` 过期 ⇒ 409 `version_conflict`，同值 ⇒ 200 `changed=false`（不涨 `revision`、不写事件），变更写 `workflow.*` 事件。
+   - 状态生命周期：自定义状态 key 形态 `^[a-z][a-z0-9_]{1,39}$`、`category` 只认 `todo` / `in_progress`（不开放自定义终态），内置 key 不可重建、内置状态只可改 `label`；删状态必须带 `migrate_to`，同事务迁移存量 Issue 并从策略里剪掉该状态。角色生命周期：自定义角色可带 `business_line_key`，删角色要 `unassign` 或 `migrate` + `migrate_to_role`。策略：自定义策略整表替换迁移表，内置 `default` 只读。绑定优先级 exact×exact > exact×`*` > `*`×exact > `*`×`*` > 内置默认；Issue 创建时解析并**落库** `workflow_policy_key`，绑定变更不追溯已有 Issue。
+   - `POST /v1/issues` 接受显式 `roles` 并返回生效角色映射；迁移回执新增 `transition_key`（自定义 `effect=normal` 迁移的可寻址 key），`actionKey` 接受自定义迁移 key；Task 读面（`IssueDetail.tasks` / `AppendedTask` / `task.appended` payload / `GET /v1/tasks/{taskId}/execution`）新增 `role_key`。
+   - doctor 新增 **F5 工作流配置**：只读盘点，坏行（坏策略 / 悬空绑定 / 悬空预设角色 / 悬空 `issue_roles` 角色 / 自建终态）⇒ `WARN` 点名 + 一条修法；库或表不存在 ⇒ `OK`（内置默认），永不 `FAIL`。
+7. **行为变化：** 默认安装与 0.5.4 逐项一致（seed 的 `default` 策略等于 0.5.4 的矩阵，迁移不改任何 `issues.status` 值）。变的是矩阵现在是数据：自定义策略可加迁移（`effect=normal` 到自定义状态）、把某条迁移授予另一个角色（`allowed_roles`）、或向任意 developer 开放（`allow_any_developer=1`）——但完成守卫、Review / QA 门禁、独立性、自审自验仍在每条迁移之前跑，项目 `maintainer` / `owner` 的旁路永久且不可配置，`reopen_accepted` 仍是固定 Verifier / 人类 Issue owner 路径。坏配置改为 fail closed：读面 409 `workflow_config_invalid`、Issue 详情 `available_actions` 为空（不回落更宽松的默认）。Task 状态机、`task:update_status` 与 Task 经办人路径未改；0.6.0 不开放 Task 状态策略。0.5.4 的边界不变。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.6.0；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
