@@ -652,6 +652,218 @@ def notify_suspended_now(
         return False
 
 
+# ── 执行额度通知（#120）—— 耗尽前提醒（需要人决定是否续期）+ 耗尽停用（状态通知）
+
+
+def _limit_action_hint(job_id: str) -> list[str]:
+    """续期指引（人走 CLI / 审批卡）—— 智能体不能给自己续期。"""
+    return [
+        "",
+        "续期 · Renew（需**人类批准**，智能体不能给自己续期）:",
+        f"  `shepherd cron renew {job_id} --kind extend --add-runs <N> --reason \"…\"`",
+        f"  `shepherd cron renew {job_id} --kind persistent --review-days 30 --reason \"…\"`",
+        f"审批轨迹 · Approval trail: `shepherd cron grants {job_id}`",
+    ]
+
+
+def build_exhausting_notice(
+    job: dict[str, Any],
+    *,
+    remaining: int,
+    max_runs: Any,
+    estimated_exhaustion_at: str | None = None,
+) -> tuple[str, str, dict]:
+    """耗尽前提醒（剩余执行次数 ≤ 阈值）—— 请求输入（要不要续期，归人决定）。"""
+    job_id = str(job.get("id") or "")
+    title = f"⚠️ 定时任务即将用完执行额度 · Cron job running low on runs — {job_id}"
+    lines = [
+        f"任务 · Job: `{job_id}` {job.get('name')}",
+        f"归属 · Owner: `{job.get('owner')}`",
+        f"已执行 / 上限 · Runs: {job.get('run_count')}/{max_runs} · 剩余 · remaining: {remaining}",
+    ]
+    if estimated_exhaustion_at:
+        lines.append(f"预计耗尽 · Estimated exhaustion: {estimated_exhaustion_at}")
+    if job.get("next_run_at"):
+        lines.append(f"下一轮 · Next run: {job.get('next_run_at')}")
+    lines += [
+        "",
+        "用完最后一次后任务会**自动停用**（`status=disabled`，`stop_reason=max_runs_exhausted`），"
+        "不会自动续期、也不会自动重建。",
+        "这是一条**额度提醒**：需要继续跑就由人批准续期；不需要 → 忽略即可。",
+    ]
+    lines += _limit_action_hint(job_id)
+    fields = {
+        "任务 · Job": job_id,
+        "归属 · Owner": str(job.get("owner")),
+        "已执行 / 上限 · Runs": f"{job.get('run_count')}/{max_runs}",
+        "剩余 · Remaining": remaining,
+        "预计耗尽 · Estimated exhaustion": estimated_exhaustion_at or "-",
+    }
+    if estimated_exhaustion_at:
+        fields["预计耗尽 · Estimated exhaustion"] = estimated_exhaustion_at
+    return title, "\n".join(lines), fields
+
+
+async def notify_exhausting(
+    job: dict[str, Any],
+    *,
+    remaining: int,
+    max_runs: Any,
+    estimated_exhaustion_at: str | None = None,
+    delivery: CronDelivery | None = None,
+) -> DeliveryResult:
+    """耗尽前提醒 —— 走既有统一交付入口（``_hub_deliver``）。"""
+    title, markdown, fields = build_exhausting_notice(
+        job, remaining=remaining, max_runs=max_runs,
+        estimated_exhaustion_at=estimated_exhaustion_at,
+    )
+    dl, _target, _err = await _hub_deliver(
+        job,
+        title=title,
+        markdown=markdown,
+        fields=fields,
+        status="exhausting",
+        final_status="blocked",
+        summary=(
+            f"定时任务 {job.get('id')} 即将用完执行额度（剩余 {remaining} 次）"
+            " · runs running low"
+        ),
+        detail=f"remaining={remaining} max_runs={max_runs}",
+        subject_marker=f"limit-warning-{max_runs}",
+        channel=delivery,
+    )
+    return dl
+
+
+def notify_exhausting_now(
+    job: dict[str, Any],
+    *,
+    remaining: int,
+    max_runs: Any,
+    estimated_exhaustion_at: str | None = None,
+    channel: CronDelivery | None = None,
+) -> bool:
+    """同步上下文里的耗尽前提醒（有事件循环 → 调度任务；无 → ``asyncio.run``）。"""
+    async def _run() -> DeliveryResult:
+        return await notify_exhausting(
+            job, remaining=remaining, max_runs=max_runs,
+            estimated_exhaustion_at=estimated_exhaustion_at, delivery=channel,
+        )
+
+    target, target_error = resolve_delivery_target(job)
+    if not target:
+        logger.info(
+            "额度提醒无投递目标，跳过 · limit warning skipped (no target): job=%s (%s)",
+            job.get("id"), target_error,
+        )
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    try:
+        if loop is not None:
+            loop.create_task(_run())
+        else:
+            asyncio.run(_run())
+        return True
+    except Exception as exc:  # noqa: BLE001 - 通知失败不影响任务状态
+        logger.warning("额度提醒投递失败 · limit warning failed: %s", exc)
+        return False
+
+
+def build_exhausted_notice(
+    job: dict[str, Any], *, run_count: int, max_runs: Any
+) -> tuple[str, str, dict]:
+    """耗尽停用通知 —— **说明为什么停**（stop_reason）+ 怎么继续（人批准续期）。"""
+    job_id = str(job.get("id") or "")
+    title = f"🛑 定时任务执行额度已用尽并停用 · Cron job stopped: runs exhausted — {job_id}"
+    lines = [
+        f"任务 · Job: `{job_id}` {job.get('name')}",
+        f"归属 · Owner: `{job.get('owner')}`",
+        f"已执行 / 上限 · Runs: {run_count}/{max_runs}",
+        "控制态 · Control state: `disabled`",
+        "停止原因 · Stop reason: `max_runs_exhausted`（执行次数用尽 · run allowance exhausted）",
+        f"上一轮 · Last run: {job.get('last_run_at') or '-'}",
+        "",
+        "任务**已停用**，不再自动触发；任务 id、累计执行次数、运行历史与审批轨迹全部保留。",
+        "这是一条**状态通知**：它说明为什么停了 —— 不是失败、不是被删。",
+    ]
+    lines += _limit_action_hint(job_id)
+    fields = {
+        "任务 · Job": job_id,
+        "归属 · Owner": str(job.get("owner")),
+        "已执行 / 上限 · Runs": f"{run_count}/{max_runs}",
+        "控制态 · State": "disabled",
+        "停止原因 · Stop reason": "max_runs_exhausted",
+    }
+    return title, "\n".join(lines), fields
+
+
+async def notify_exhausted(
+    job: dict[str, Any],
+    *,
+    run_count: int,
+    max_runs: Any,
+    delivery: CronDelivery | None = None,
+) -> DeliveryResult:
+    """耗尽停用通知 —— 走既有统一交付入口（``_hub_deliver``）。"""
+    title, markdown, fields = build_exhausted_notice(
+        job, run_count=run_count, max_runs=max_runs
+    )
+    dl, _target, _err = await _hub_deliver(
+        job,
+        title=title,
+        markdown=markdown,
+        fields=fields,
+        status="exhausted",
+        final_status="cancelled",
+        summary=(
+            f"定时任务 {job.get('id')} 执行额度用尽并停用"
+            "（stop_reason=max_runs_exhausted）· runs exhausted"
+        ),
+        detail=f"run_count={run_count} max_runs={max_runs}",
+        subject_marker=f"limit-exhausted-{max_runs}",
+        channel=delivery,
+    )
+    return dl
+
+
+def notify_exhausted_now(
+    job: dict[str, Any],
+    *,
+    run_count: int,
+    max_runs: Any,
+    channel: CronDelivery | None = None,
+) -> bool:
+    """同步上下文里的耗尽停用通知（有事件循环 → 调度任务；无 → ``asyncio.run``）。"""
+    async def _run() -> DeliveryResult:
+        return await notify_exhausted(
+            job, run_count=run_count, max_runs=max_runs, delivery=channel,
+        )
+
+    target, target_error = resolve_delivery_target(job)
+    if not target:
+        logger.info(
+            "耗尽通知无投递目标，跳过 · exhaustion notice skipped (no target): job=%s (%s)",
+            job.get("id"), target_error,
+        )
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    try:
+        if loop is not None:
+            loop.create_task(_run())
+        else:
+            asyncio.run(_run())
+        return True
+    except Exception as exc:  # noqa: BLE001 - 通知失败不影响任务状态
+        logger.warning("耗尽通知投递失败 · exhaustion notice failed: %s", exc)
+        return False
+
+
 def _result_body(job: dict[str, Any], result: dict[str, Any]) -> str:
     lines = [
         f"任务 · Job: `{job.get('id')}` {job.get('name')}",
