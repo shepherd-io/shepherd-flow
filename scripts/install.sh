@@ -2573,6 +2573,46 @@ print(",".join(snap.get("enforced_projects") or []))
           fi ;;
       esac
     done
+
+    # ── F5 工作流配置（flow.db 专项，0.6.0 #407）────────────────────────
+    # 为什么单列一项：状态 / 角色 / 策略是**数据行**配置（迁移 062 seed）。写侧
+    # 校验拦不住的坏配置（手工改库 / 半截事务 / 悬空引用）会让读侧 fail closed
+    # （``workflow_config_invalid``），但报错只在调用时出现。这里只读点名坏配置项，
+    # 不替人改库；判据唯一真源是 ``shepherd.flow.workflow_config.config_inventory``。
+    for db in "${dbs[@]}"; do
+      case "${db##*/}" in
+        flow.db)
+          if [ -z "$py" ]; then
+            doctor_warn "$(bi "F5 工作流配置" "F5 workflow config")" \
+              "$(bi "${db##*/}: 无框架解释器 ⇒ 盘不出工作流配置（取不到）" "${db##*/}: no framework interpreter ⇒ cannot inventory the workflow config (unavailable)")" ""
+          else
+            f5="$("$py" -c '
+import sys
+from shepherd.flow.workflow_config import config_inventory
+report = config_inventory(sys.argv[1])
+print(str(report.get("state") or "unavailable"))
+print("; ".join(report.get("problems") or []))
+' "$db" 2>/dev/null || true)"
+            f5_state="$(printf '%s\n' "$f5" | sed -n '1p')"
+            f5_detail="$(printf '%s\n' "$f5" | sed -n '2p')"
+            case "$f5_state" in
+              absent)
+                doctor_ok "$(bi "F5 工作流配置" "F5 workflow config")" \
+                  "$(bi "${db##*/}: workflow 表尚未建立（未迁移）⇒ 内置默认策略" "${db##*/}: workflow tables are not installed yet ⇒ built-in default policy")" ;;
+              ok)
+                doctor_ok "$(bi "F5 工作流配置" "F5 workflow config")" \
+                  "$(bi "${db##*/}: 状态/角色/策略/预设/绑定全部合法（读侧不会 fail closed）" "${db##*/}: statuses/roles/policies/presets/bindings are all valid (reads will not fail closed)")" ;;
+              warn)
+                doctor_warn "$(bi "F5 工作流配置" "F5 workflow config")" \
+                  "$(bi "${db##*/}: workflow_config_invalid — $f5_detail（读侧会拒绝相关迁移，不回落宽松默认）" "${db##*/}: workflow_config_invalid — $f5_detail (affected transitions are refused; no fallback to a looser default)")" \
+                  "$(bi "修好配置行（POST /v1/workflow/policies 重新保存该策略；或 DELETE 坏绑定）后 doctor 复查" "fix the bad rows (re-save the policy via POST /v1/workflow/policies, or delete the bad binding) and re-run doctor")" ;;
+              *)
+                doctor_warn "$(bi "F5 工作流配置" "F5 workflow config")" \
+                  "$(bi "${db##*/}: 盘不出工作流配置（取不到）" "${db##*/}: the workflow config is unreadable (unavailable)")" "" ;;
+            esac
+          fi ;;
+      esac
+    done
   fi
 
   # ── G 出站可达性（只握手、不调用）────────────────────────────────────

@@ -49,6 +49,8 @@ from shepherd.flow import grant_ceiling
 from shepherd.flow import gate_results as flow_gate_results
 from shepherd.flow import subjects as flow_subjects
 from shepherd.flow import subscriptions as flow_subscriptions
+from shepherd.flow import status_policy as flow_status_policy
+from shepherd.flow import workflow_config
 
 SERVICE_NAME = "shepherd-api"
 SERVICE_VERSION = "0.5.4"
@@ -288,6 +290,16 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/projects/{projectId}/subscriptions/{subscriptionId}",
         "project_subscription_detail",
     ),
+    # 0.6.0 · #407 M1c · 全局工作流配置读面（状态 / 角色 / 预设 / 策略目录）
+    RouteSpec("GET", "/v1/workflow", "workflow_catalog"),
+    # 0.6.0 · #407 M1c · 项目策略绑定清单（可见性同项目读）
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/workflow-bindings",
+        "project_workflow_bindings",
+    ),
+    # 0.6.0 · #407 M1c · 单 Issue 的工作流投影（策略 / 可用迁移 / Issue 角色）
+    RouteSpec("GET", "/v1/issues/{issueId}/workflow", "issue_workflow"),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -677,6 +689,47 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "DELETE",
         "/v1/projects/{projectId}/subscriptions/{subscriptionId}",
         "delete_subscription",
+    ),
+    # 0.6.0 · #407 M1c · 全局工作流配置：状态目录（新增 / 改 / 删）
+    RouteSpec("POST", "/v1/workflow/statuses", "create_workflow_status", body_required=True),
+    RouteSpec(
+        "PATCH", "/v1/workflow/statuses/{key}", "update_workflow_status", body_required=True
+    ),
+    RouteSpec(
+        "DELETE",
+        "/v1/workflow/statuses/{key}",
+        "delete_workflow_status",
+        body_required=True,
+    ),
+    # 0.6.0 · #407 M1c · 全局工作流配置：Issue 角色目录（新增 / 改 / 删）
+    RouteSpec("POST", "/v1/workflow/roles", "create_workflow_role", body_required=True),
+    RouteSpec(
+        "PATCH", "/v1/workflow/roles/{key}", "update_workflow_role", body_required=True
+    ),
+    RouteSpec(
+        "DELETE", "/v1/workflow/roles/{key}", "delete_workflow_role", body_required=True
+    ),
+    # 0.6.0 · #407 M1c · 全局工作流配置：迁移策略（新增 / 改）
+    RouteSpec("POST", "/v1/workflow/policies", "create_workflow_policy", body_required=True),
+    RouteSpec(
+        "PATCH",
+        "/v1/workflow/policies/{policyKey}",
+        "update_workflow_policy",
+        body_required=True,
+    ),
+    # 0.6.0 · #407 M1c · 全局工作流配置：业务线角色预设（upsert）
+    RouteSpec(
+        "PUT",
+        "/v1/workflow/role-presets/{businessLineKey}/{roleKey}",
+        "set_workflow_role_preset",
+        body_required=True,
+    ),
+    # 0.6.0 · #407 M1c · 项目策略绑定（upsert）
+    RouteSpec(
+        "PUT",
+        "/v1/projects/{projectId}/workflow-bindings",
+        "set_project_workflow_binding",
+        body_required=True,
     ),
 )
 
@@ -1089,6 +1142,24 @@ class ApiApp:
                         state=_single(query, "state"),
                     ),
                 )
+            if spec.handler == "workflow_catalog":
+                # 0.6.0 · #407 M1c：全局配置读面 —— 任意已认证调用者（配置是全局公共
+                # 目录，不是某个项目的数据；写侧才按 workflow:manage 判）。
+                self._authenticate(conn, headers)
+                _reject_unknown(query, ())
+                return self._workflow_catalog(conn)
+            if spec.handler == "project_workflow_bindings":
+                # 可见性同项目读：非成员 / 项目不存在 ⇒ 404（落拒绝审计）
+                self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_PROJECT_READ,
+                )
+                _reject_unknown(query, ())
+                return self._workflow_bindings(conn, params.get("projectId", ""))
             return self._story_route(conn, who_headers=headers, route=spec.handler,
                                      ident=(params.get("storyId") or params.get("issueId")
                                         or params.get("projectId", "")),
@@ -1096,6 +1167,287 @@ class ApiApp:
                                      query=query, path=path, request_id=request_id)
         finally:
             db_access.close_quietly(conn)
+
+    # -- 0.6.0 | #407 M1c | 全局工作流配置（状态 / 角色 / 策略 / 预设 / 项目绑定）--
+
+    @staticmethod
+    def _require_workflow_write_headers(request: WriteRequest) -> None:
+        """全局工作流配置写入：``Idempotency-Key`` 与 ``If-Match`` 两个头都必填。
+
+        缺 ``If-Match`` 不当作「不校验版本」：配置写入是「读一版、改一版」，
+        没有版本前提就只能靠覆盖（设计 §6.2：所有写入必须带 reason + If-Match）。
+        """
+        if not request.idempotency_key:
+            raise errors.invalid_argument("idempotency_key_required", header="Idempotency-Key")
+        if not request.if_match:
+            raise errors.invalid_argument("if_match_required", header="If-Match")
+        if request.expected_revision is None:
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+
+    def _workflow_catalog(self, conn: sqlite3.Connection) -> Response:
+        """``GET /v1/workflow`` —— 全局配置读面：状态 / 角色 / 预设 / 策略目录。"""
+        return _json(200, workflow_config.catalog(conn))
+
+    def _workflow_bindings(self, conn: sqlite3.Connection, project_id: str) -> Response:
+        """``GET /v1/projects/{projectId}/workflow-bindings`` —— 项目策略绑定清单。"""
+        return _json(
+            200,
+            {
+                "project_id": project_id,
+                "bindings": workflow_config.list_bindings(conn, project_id),
+            },
+        )
+
+    def _issue_workflow(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        ident: str,
+        *,
+        path: str,
+        request_id: str,
+    ) -> Response:
+        """``GET /v1/issues/{issueId}/workflow`` —— 策略 / 可用迁移 / Issue 角色。
+
+        可见性同 ``GET /v1/issues/{issueId}``（看不见 ⇒ 404 ``story_not_found``）。
+        策略坏配置 ⇒ 409 ``workflow_config_invalid``（读侧 fail closed，不回落宽松默认）。
+        """
+        detail = reads.get_issue(conn, ident, who.uid, now_ms=self._now())
+        if detail is None:
+            self._deny_story(conn, ident, who, path, request_id)
+        issue_id = str(detail.get("issue_id") or ident)
+        row = conn.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
+        if row is None:
+            self._deny_story(conn, issue_id, who, path, request_id)
+        try:
+            payload = workflow_config.issue_workflow_view(conn, row, issue_id=issue_id)
+        except flow_status_policy.PolicyError as exc:
+            raise errors.ApiError(
+                code=errors.CODE_WORKFLOW_CONFIG_INVALID,
+                http_status=409,
+                details={"reason": exc.code, **exc.detail},
+            ) from exc
+        return _json(200, payload)
+
+    def _create_workflow_status(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.create_workflow_status(
+            credential,
+            key=_optional_text(body, "key") or "",
+            label=_optional_text(body, "label") or "",
+            category=_optional_text(body, "category") or "",
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_STATUS_RESULT_FIELDS
+        )
+
+    def _update_workflow_status(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.update_workflow_status(
+            credential,
+            key=request.path_params.get("key", ""),
+            label=_optional_text(body, "label") if "label" in body else None,
+            category=_optional_text(body, "category") if "category" in body else None,
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_STATUS_RESULT_FIELDS
+        )
+
+    def _delete_workflow_status(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.delete_workflow_status(
+            credential,
+            key=request.path_params.get("key", ""),
+            migrate_to=_optional_text(body, "migrate_to") or "",
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_STATUS_DELETE_FIELDS
+        )
+
+    def _create_workflow_role(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.create_workflow_role(
+            credential,
+            key=_optional_text(body, "key") or "",
+            label=_optional_text(body, "label") or "",
+            business_line_key=_optional_text(body, "business_line_key") or "",
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_ROLE_RESULT_FIELDS
+        )
+
+    def _update_workflow_role(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.update_workflow_role(
+            credential,
+            key=request.path_params.get("key", ""),
+            label=_optional_text(body, "label") if "label" in body else None,
+            business_line_key=(
+                _optional_text(body, "business_line_key")
+                if "business_line_key" in body
+                else None
+            ),
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_ROLE_RESULT_FIELDS
+        )
+
+    def _delete_workflow_role(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.delete_workflow_role(
+            credential,
+            key=request.path_params.get("key", ""),
+            mode=_optional_text(body, "mode") or "",
+            migrate_to_role=_optional_text(body, "migrate_to_role") or "",
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_ROLE_DELETE_FIELDS
+        )
+
+    def _create_workflow_policy(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.create_workflow_policy(
+            credential,
+            policy_key=_optional_text(body, "policy_key") or "",
+            name=_optional_text(body, "name") or "",
+            initial_status=_optional_text(body, "initial_status") or "open",
+            transitions=body.get("transitions"),
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_POLICY_RESULT_FIELDS
+        )
+
+    def _update_workflow_policy(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.update_workflow_policy(
+            credential,
+            policy_key=request.path_params.get("policyKey", ""),
+            name=_optional_text(body, "name") if "name" in body else None,
+            initial_status=(
+                _optional_text(body, "initial_status")
+                if "initial_status" in body
+                else None
+            ),
+            transitions=body.get("transitions"),
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_POLICY_RESULT_FIELDS
+        )
+
+    def _set_workflow_role_preset(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.set_workflow_role_preset(
+            credential,
+            business_line_key=request.path_params.get("businessLineKey", ""),
+            role_key=request.path_params.get("roleKey", ""),
+            assignee_uid=_optional_text(body, "assignee_uid") or "",
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_ROLE_PRESET_RESULT_FIELDS
+        )
+
+    def _set_project_workflow_binding(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.set_project_workflow_binding(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            issue_type=_optional_text(body, "issue_type") or "",
+            business_line_key=_optional_text(body, "business_line_key") or "",
+            policy_key=_optional_text(body, "policy_key") or "",
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_BINDING_RESULT_FIELDS
+        )
 
     def _identity_lookup(self, query: dict[str, list[str]], request_id: str) -> Response:
         """``GET /v1/identities/lookup?issuer=&tenant=&sub=`` → uid，**纯读**；三参缺一不可。
@@ -2974,6 +3326,10 @@ class ApiApp:
                 self._deny_story(conn, ident, who, path, request_id)
             etag = f'"rev={detail["revision"]}"'
             return _json(200, detail, headers={"ETag": etag})
+        if route == "issue_workflow":
+            # 0.6.0 · #407 M1c：成员可读（同一可见性口径：看不见 ⇒ 404 story_not_found）
+            _reject_unknown(query, ())
+            return self._issue_workflow(conn, who, ident, path=path, request_id=request_id)
         if route == "story_flow":
             _reject_unknown(query, ())
             ident = reads.resolve_issue_id(conn, ident)
@@ -3232,6 +3588,7 @@ class ApiApp:
             reviewer_uid=_optional_text(body, "reviewer_uid") or "",
             qa_uid=_optional_text(body, "qa_uid") or "",
             business_line_key=_optional_text(body, "business_line_key") or "",
+            roles=body.get("roles"),
             source_type="api",
             source_ref=_optional_text(body, "source_ref") or "",
             request_id=request.request_id,
@@ -3263,6 +3620,9 @@ class ApiApp:
                 # 0.4.0 · 卡 8 / #267：业务线分类 + 绑定时刻定义摘要
                 "business_line_key",
                 "business_line_digest",
+                # 0.6.0 · #407 M1c：Issue 创建落库的策略 key + 生效的 Issue 角色
+                "workflow_policy_key",
+                "roles",
                 "phases",
                 "tasks",
             ),
@@ -6812,6 +7172,41 @@ _BINDING_FIELDS: tuple[str, ...] = (
 )
 
 #: 生命周期迁移回执（200）：动作 + 落点状态 + 生效策略/证据（按命令实际给出的键）。
+#: ``POST /v1/workflow/statuses`` / ``PATCH /v1/workflow/statuses/{key}`` 的 200 schema。
+_WORKFLOW_STATUS_RESULT_FIELDS: tuple[str, ...] = ("status", "revision", "changed")
+#: ``DELETE /v1/workflow/statuses/{key}`` 的 200 schema（迁了多少 Issue / 摘了哪些策略）。
+_WORKFLOW_STATUS_DELETE_FIELDS: tuple[str, ...] = (
+    "deleted",
+    "migrate_to",
+    "migrated_issues",
+    "affected_policies",
+    "revision",
+    "changed",
+)
+#: 角色目录写操作的 200 schema。
+_WORKFLOW_ROLE_RESULT_FIELDS: tuple[str, ...] = ("role", "revision", "changed")
+#: 角色删除（unassign / migrate）的 200 schema。
+_WORKFLOW_ROLE_DELETE_FIELDS: tuple[str, ...] = (
+    "deleted",
+    "mode",
+    "migrate_to_role",
+    "migrated_issues",
+    "removed_presets",
+    "affected_policies",
+    "revision",
+    "changed",
+)
+#: 策略写操作的 200 schema（含整张迁移表）。
+_WORKFLOW_POLICY_RESULT_FIELDS: tuple[str, ...] = ("policy", "revision", "changed")
+#: 角色预设 upsert 的 200 schema。
+_WORKFLOW_ROLE_PRESET_RESULT_FIELDS: tuple[str, ...] = (
+    "role_preset",
+    "revision",
+    "changed",
+)
+#: 项目策略绑定 upsert 的 200 schema。
+_WORKFLOW_BINDING_RESULT_FIELDS: tuple[str, ...] = ("binding", "revision", "changed")
+
 _TRANSITION_FIELDS: tuple[str, ...] = (
     "action",
     "issue_id",
@@ -6826,6 +7221,8 @@ _TRANSITION_FIELDS: tuple[str, ...] = (
     "decision",
     "note",
     "gate_mode",
+    # 0.6.0 · #407 M1c：自定义迁移（effect=normal）按稳定 transition_key 执行时的回执字段
+    "transition_key",
     # 0.5.4 · #406：本次授权走的是哪条动作（责任身份分支可审计）
     "authz_action",
     "revision",
@@ -7412,6 +7809,14 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(
             code=errors.CODE_INVALID_ARGUMENT, http_status=400, details=details
         )
+    # 0.6.0 · #407 M1c · 全局工作流配置：校验失败 400 / 不存在 404
+    if code in (
+        flow_commands.CODE_INVALID_WORKFLOW_CONFIG,
+        flow_commands.CODE_WORKFLOW_NOT_FOUND,
+    ):
+        return errors.ApiError(
+            code=code, http_status=flow_commands.http_status_for(code), details=details
+        )
     if code in _BINDING_SCOPE_CODES:
         return errors.ApiError(code=code, http_status=400, details=details)
     if code in _CONFLICT_CODES:
@@ -7435,6 +7840,9 @@ _WRITE_RESOURCE_PARAMS: tuple[tuple[str, str], ...] = (
     ("subscriptionId", "subscription"),
     ("issueId", "issue"),
     ("storyId", "story"),
+    # 0.6.0 · #407 M1c · 全局工作流配置的资源键（路径参数 `key` / `policyKey`）
+    ("policyKey", "workflow_policy"),
+    ("key", "workflow_config"),
 )
 
 
@@ -7523,6 +7931,17 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "bind_flow": ApiApp._bind_flow,
     "supersede_binding": ApiApp._supersede_binding,
     "transition_issue": ApiApp._transition_issue,
+    # 0.6.0 · #407 M1c · 全局工作流配置（状态 / 角色 / 策略 / 预设 / 项目绑定）
+    "create_workflow_status": ApiApp._create_workflow_status,
+    "update_workflow_status": ApiApp._update_workflow_status,
+    "delete_workflow_status": ApiApp._delete_workflow_status,
+    "create_workflow_role": ApiApp._create_workflow_role,
+    "update_workflow_role": ApiApp._update_workflow_role,
+    "delete_workflow_role": ApiApp._delete_workflow_role,
+    "create_workflow_policy": ApiApp._create_workflow_policy,
+    "update_workflow_policy": ApiApp._update_workflow_policy,
+    "set_workflow_role_preset": ApiApp._set_workflow_role_preset,
+    "set_project_workflow_binding": ApiApp._set_project_workflow_binding,
     # 054（0.4.0）· Issue 级 Review / QA 门禁判定
     "issue_review": ApiApp._issue_review,
     "issue_qa": ApiApp._issue_qa,

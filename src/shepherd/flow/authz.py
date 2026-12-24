@@ -124,6 +124,11 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "issue:archive": "maintainer",
     "issue:override_gate": "maintainer",
     "project:update": "maintainer",
+    # 0.6.0 · #407 M1c · 全局工作流配置（状态 / 角色 / 策略 / 预设 / 项目绑定）。
+    # 与派发、验收同档（maintainer / owner，含持有该角色的智能体）：改的是
+    # 「工作流怎么走」，不是某一条活怎么干 —— 不新增权限档，也不降低
+    # ``task:update_status``。
+    "workflow:manage": "maintainer",
     # owner
     # 批量删除 Issue 是项目清理动作（删数据、非可逆展示字段）：仍为 owner。
     "issue:delete": "owner",
