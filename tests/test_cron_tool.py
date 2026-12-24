@@ -186,9 +186,11 @@ class TestOwnerIsCaller:
         assert rows and rows[0]["changed_by"] == f"agent:{CALLER}"
         assert rows[0]["reason"] == "unit test"
 
-    def test_owner_and_created_by_not_exposed_as_params(self):
+    def test_owner_is_approval_gated_and_created_by_not_exposed(self):
+        """#173：``owner`` 现在可选暴露（跨归属需人类审批）；``created_by`` 仍不可伪造."""
         props = C.CRON_TOOL_DEF["input_schema"]["properties"]
-        assert "owner" not in props
+        assert "owner" in props
+        assert "approval" in props["owner"]["description"].lower()
         assert "created_by" not in props
 
     async def test_caller_comes_from_security_roles(self, monkeypatch):
@@ -767,7 +769,8 @@ class TestSurface:
         assert "run-once" not in C.ACTIONS
         props = C.CRON_TOOL_DEF["input_schema"]["properties"]
         assert "steps" not in props
-        assert "owner" not in props and "created_by" not in props
+        # ``owner`` 是可选参数（边界 8 / #173：跨归属需人类审批），身份参数仍不可伪造
+        assert "created_by" not in props
         assert "changed_by" not in props
         assert sorted(C.ACTIONS) == sorted(
             ["list", "show", "create", "update", "enable", "disable", "remove", "renew"]

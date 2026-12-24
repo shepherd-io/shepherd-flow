@@ -196,6 +196,7 @@
 ### 3.3 越权与边界防护
 
 - **智能体不得创建"以其他智能体身份执行"的任务**——否则等于借用他人权限（需要时走显式授权，而非默认允许）
+- **跨归属登记的显式授权路径（#173）**——`cron` 工具的 `create` 接受可选 `owner`：省略或等于调用者时走原路径（无审批）；`owner != 调用者` 时**必须先经人类审批**（既有 P0 审批卡，`action='cron.create.cross_owner'`，与 `cron.remove` 同档，**不能自批**），批准后调度层才接受 `owner=<他人>` + `created_by=agent:<caller>` 的落库，并把审批单 id 写进 `cron_job_audit`（一次性消费，重放拒绝）。**没有审批证明时**调度层照旧拒绝跨 owner 的 agent `created_by`；SelfGuard 的 `cron_bypass` 仍硬拒原始 CLI 形态。校验与一次性消费见 `cron/cross_owner.py`
 - 归属智能体被停用/迁移时，其名下任务必须被显式处理（转移或停用），不能静默成为一个"无人认领但仍会执行"的孤儿
 - 审计需区分两个维度：**由谁创建**（`created_by`）与**以谁的身份执行**（`owner`）
 
@@ -524,19 +525,20 @@ cron_jobs.id
 
 上列边界**在工具层强制**，不依赖调用方自觉（工具与后门拦截必须同时存在——只加工具不堵后门，这条通道就只是「建议性」的）：
 
-- **归属自锁**——`owner` 恒为调用者（`security/roles.py` 的 `current_profile_id()`），不作参数暴露，杜绝代他人登记
+- **归属自锁**——`owner` 默认恒为调用者（`security/roles.py` 的 `current_profile_id()`），杜绝代他人登记；**唯一例外**是显式 `owner` 且 `owner != 调用者`（#173）——此时先经人类审批（P0，`cron.create.cross_owner`），批准后才由调度层放行并记审计（见 §3.3）
 - **执行体白名单**——`FORBIDDEN_JOB_TYPES` 禁 `backup` / `cleanup` / `curator` 等会删数据的维护类
 - **上限强制**——`max_runs` 必填且 ≤ 60（`MAX_RUNS_LIMIT`）、`timeout_seconds` ≤ 1800
 - **投递目标**——复用既有闸门（`cron/delivery.py` 的 `validate_delivery_target`），不在工具层另造一套
 - **递归防护**——定时执行上下文内（`cron/executor.py` 的 `CRON_CONTEXT_ENV` 非空）不得再登记任务
 - **表达式校验**——复用 `cron/scheduler.py` 的 `validate_schedule`，解析失败明确报错、不落库
 - **移除需审批**——`remove` 经审批引擎发卡，拒绝 / 超时 fail-closed 不删
+- **跨归属登记需审批**——`create` 带 `owner != 调用者` 时先发人类审批卡（`action='cron.create.cross_owner'`，P0），拒绝 / 超时 fail-closed 不落库；批准后 `created_by=agent:<caller>` + `owner=<他人>` 才被调度层接受，审批单 id 记入 cron 变更审计（一次性消费）
 - **CLI 绕过后门已堵**——`terminal` 直调 `shepherd cron create/update/remove` 由 `src/shepherd/security/self_guard.py` 同步拦截（只读的 `list` / `show` / `audit` / `wakes` / `stories` 放行）
 
 **智能体侧的权限边界**（重要）：智能体创建任务等于获得**持续执行权**——一次性动作变成会重复发生的动作。因此：
 
 - 必须设置上限（最大执行次数、单次超时）
-- **归属智能体只能是创建者自己**（不得代他人登记，见 §3.3）
+- **归属智能体只能是创建者自己**（不得代他人登记，见 §3.3；经人类审批的跨归属登记是唯一例外，#173）
 - 不得创建会删除数据的维护类任务
 - 禁止由定时任务生成新的定时任务（递归）
 - 结果投递目标受约束，避免把内容投递到无权限的会话
