@@ -52,6 +52,10 @@ def world(tmp_path, monkeypatch):
 
 def _project(world: World) -> None:
     world.add_project(PRJ)
+    # 0.6.0 · #408：本文件「过租即 409 lease_expired」的用例断言的是懒清理旧语义
+    # （现已 opt-in）；默认 off 下租约不参与判定，见 tests/test_claim_lease_expiry.py
+    world._conn.execute("UPDATE projects SET claim_lease_expiry = 'lazy' WHERE id = ?", (PRJ,))
+    world._conn.commit()
     world.add_story(STORY, PRJ)
     world.add_phase(PHASE, STORY)
     world.add_task(TASK, phase_id=PHASE, story_id=STORY)

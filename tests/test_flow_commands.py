@@ -94,6 +94,13 @@ class SimpleWorld:
     def claim(self, uid: str, task_id: str, **kwargs) -> commands.CommandResult:
         return commands.claim(self.cred[uid], task_id=task_id, lease_seconds=120, **kwargs)
 
+    def lease_expiry(self, mode: str = "lazy") -> None:
+        """项目级 claim_lease_expiry 开关（0.6.0 · #408：``off`` 默认 / ``lazy`` 懒清理）。"""
+        self.conn.execute(
+            "UPDATE projects SET claim_lease_expiry = ? WHERE id = ?", (mode, PRJ)
+        )
+        self.conn.commit()
+
     def start(self, story_id: str, *, uid: str = "agent-b") -> commands.CommandResult:
         """绑主 Flow 后把 Story 推进到 in_progress（#46 之后 complete 的前置）。"""
         bound = commands.bind_flow(
@@ -322,6 +329,9 @@ def test_idempotent_delivery_replay_five_times(world):
 
 
 def test_old_fence_is_rejected_and_new_holder_untouched(world):
+    # 0.6.0 · #408：本例断言「租约过期 ⇒ 换人领取时旧 claim 落 expired」的懒清理旧语义，
+    # 现为显式 opt-in 的 claim_lease_expiry='lazy'（默认 off 见 tests/test_claim_lease_expiry.py）
+    world.lease_expiry("lazy")
     story_id = world.story("旧 fence")
     task_id = world.task(story_id)
     t0 = 1_800_000_000_000
@@ -353,6 +363,9 @@ def test_old_fence_is_rejected_and_new_holder_untouched(world):
 
 
 def test_expired_lease_blocks_delivery_and_reopens_task(world):
+    # 0.6.0 · #408：本例断言「过租交付 409 lease_expired + 任务解锁」的懒清理旧语义，
+    # 现为显式 opt-in 的 claim_lease_expiry='lazy'（默认 off 见 tests/test_claim_lease_expiry.py）
+    world.lease_expiry("lazy")
     story_id = world.story("租约过期")
     task_id = world.task(story_id)
     t0 = 1_800_000_000_000
@@ -689,6 +702,9 @@ def test_start_run_with_stale_fence_writes_nothing(world):
 
 
 def test_start_run_after_lease_expiry_is_lease_expired(world):
+    # 0.6.0 · #408：本例断言「租约过期 ⇒ start_run 409 lease_expired」的懒清理旧语义，
+    # 现为显式 opt-in 的 claim_lease_expiry='lazy'（默认 off 见 tests/test_claim_lease_expiry.py）
+    world.lease_expiry("lazy")
     story_id = world.story("开跑过期")
     task_id = world.task(story_id)
     t0 = 1_900_000_000_000

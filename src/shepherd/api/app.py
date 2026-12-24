@@ -4932,7 +4932,8 @@ class ApiApp:
         ``task_key_prefix``（1–8 位大写字母/数字）、``task_key_padding``（批次段开启
         1–6 / 关闭 0–6）、``task_key_batch_segment``（bool，默认 true；057 · #359）、
         ``task_required``（bool）、``auto_resolve_on_last_task``（bool）、
-        ``claim_identity``（``agent`` 默认 / ``owner`` 代领；0.5.1 · #378）。
+        ``claim_identity``（``agent`` 默认 / ``owner`` 代领；0.5.1 · #378）、
+        ``claim_lease_expiry``（``off`` 默认 / ``lazy`` 懒清理；0.6.0 · #408）。
         至少一个；未知字段 400 ``unknown_body_field``。权限 ``project:update`` = maintainer。
         """
         body = dict(request.body or {})
@@ -4967,6 +4968,9 @@ class ApiApp:
             claim_identity=(
                 body["claim_identity"] if "claim_identity" in body else None
             ),
+            claim_lease_expiry=(
+                body["claim_lease_expiry"] if "claim_lease_expiry" in body else None
+            ),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
@@ -4995,6 +4999,7 @@ class ApiApp:
                 "task_required": bool(data.get("task_required")),
                 "auto_resolve_on_last_task": bool(data.get("auto_resolve_on_last_task")),
                 "claim_identity": str(data.get("claim_identity") or "agent"),
+                "claim_lease_expiry": str(data.get("claim_lease_expiry") or "off"),
                 "changed": bool(data.get("changed")),
                 "created_at_ms": db_access.local_ms(str(data.get("created_at") or "")),
             },

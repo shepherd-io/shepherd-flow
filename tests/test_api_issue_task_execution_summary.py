@@ -73,6 +73,10 @@ def world(tmp_path, monkeypatch):
 
 def _seed(world: World, *, task_ids: tuple[str, ...] = ("task-1",)) -> None:
     world.add_project(PRJ)
+    # 0.6.0 · #408：本文件既有用例断言的是「租约到期即投影 expired」的旧语义 —— 现在是
+    # 显式 opt-in 的 claim_lease_expiry='lazy'；默认 off 的读面见 tests/test_claim_lease_expiry.py
+    world._conn.execute("UPDATE projects SET claim_lease_expiry = 'lazy' WHERE id = ?", (PRJ,))
+    world._conn.commit()
     world.add_story(STORY, PRJ)
     world.add_phase(PHASE, STORY)
     for index, task_id in enumerate(task_ids, start=1):
@@ -625,6 +629,8 @@ def test_get_issue_accepts_explicit_now_ms():
         conn = make_db(db_path)
         conn.execute("INSERT INTO projects (id, name, description, created_by, project_key)"
                      " VALUES ('prj-1', 'p', '', 'x', 'PRJ')")
+        # 0.6.0 · #408：本用例断言的是「租约到期即投影 expired」的旧语义 = claim_lease_expiry='lazy'
+        conn.execute("UPDATE projects SET claim_lease_expiry = 'lazy' WHERE id = 'prj-1'")
         conn.execute("INSERT INTO project_members (project_id, uid, role, granted_by,"
                      " granted_at_ms, revoked_at_ms, revoked_by)"
                      " VALUES ('prj-1', 'uid-a', 'developer', 'x', 1, NULL, '')")
@@ -661,6 +667,9 @@ def test_get_issue_accepts_explicit_now_ms():
 
 def test_project_number_route_carries_execution_and_uses_app_now(world: World):
     world.add_project(PRJ, project_key="ABC")
+    # 0.6.0 · #408：本用例断言「租约到期即投影 expired」的旧语义 = claim_lease_expiry='lazy'
+    world._conn.execute("UPDATE projects SET claim_lease_expiry = 'lazy' WHERE id = ?", (PRJ,))
+    world._conn.commit()
     world.add_story(STORY, PRJ)
     world.add_phase(PHASE, STORY)
     world.add_task("task-1", phase_id=PHASE, story_id=STORY)

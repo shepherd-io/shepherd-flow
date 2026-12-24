@@ -41,6 +41,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
     conn = fx.make_db(tmp_path / "flow-subjects.db")
     fx.add_project(conn, PRJ)
+    # 0.6.0 · #408：本文件「过租 active claim 不再是 responsible」的用例断言旧语义 ——
+    # 现为显式 opt-in 的 claim_lease_expiry='lazy'；默认 off 见 tests/test_claim_lease_expiry.py
+    conn.execute("UPDATE projects SET claim_lease_expiry = 'lazy' WHERE id = ?", (PRJ,))
+    conn.commit()
     fx.add_account(conn, "agent-a", owner_uid="human-h1")
     fx.add_account(conn, "agent-same-owner", owner_uid="human-h1")
     fx.add_account(conn, "agent-b", owner_uid="human-h2")

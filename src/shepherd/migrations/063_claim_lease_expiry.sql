@@ -1,0 +1,45 @@
+-- 063: 项目级 claim 租约过期策略（0.6.0 · #408）
+-- Project-level claim lease expiry switch · projects.claim_lease_expiry
+--
+-- 对应设计：docs/design/api-and-state-integrity.md（claim 租约与过期策略，0.6.0 · #408）
+--           docs/contracts/api-v1.yaml（Project / ProjectTaskSettings* / TaskExecutionClaim）
+-- 对应代码：src/shepherd/flow/claim_lease_expiry.py（合法值 / 读侧兜底 / 同源判据）
+--           src/shepherd/flow/commands.py（_expire_claims / claim / reassign / decline /
+--             start_run / submit_delivery / _guard_run_write / update_task_settings）
+--           src/shepherd/flow/subjects.py（active_claim）
+--           src/shepherd/flow/authz.py（_holds_active_claim）
+--           src/shepherd/flow/db.py（_RUNTIME_COLUMN_DDL 自愈同构）
+--           src/shepherd/api/app.py（task-settings 写入）
+--           src/shepherd/api/reads.py（Project / TaskExecutionClaim 投影）
+--
+-- requires-table: projects
+--
+-- 为什么需要：
+--   * 0.6.0 之前 ``task_claims.lease_expires_at_ms`` 只在**下一个无关命令**触碰任务时
+--     才被落成 ``expired``（懒清理）—— 那条命令同时改写 ``flow_tasks.status`` /
+--     ``assignee`` / ``revision``，并以调用者身份写 ``claim.expired``。两个生产项目里
+--     有 152 条已过租期的 active 行，它们会在下一次无关命令上「引爆」。
+--   * 0.6.0 起设为项目级开关：默认 ``off``（claim 只由显式命令释放），
+--     ``lazy`` 保留旧行为，仅显式 opt-in 的项目启用。
+--
+-- 口径：
+--   * ``projects.claim_lease_expiry``：``off``（默认）/ ``lazy``。缺列 / 脏值读侧兜底
+--     ``off``（不猜 lazy）。写入口 = PATCH /v1/projects/{projectId}/task-settings
+--     （maintainer · project:update），事件复用 project.task_settings_changed。
+--   * ``off``：``lease_expires_at_ms`` 不作为隐式过期依据；读面 ``effective_state`` /
+--     ``lease_expired`` 与写侧判定（active_claim / holds_active_claim / claim() /
+--     start_run / run 写闸门）同源 —— active 行在显式释放前一直有效。
+--   * ``lazy``：保留 0.6.0 之前的懒清理行为（读面投影 expired、无关命令落 expired 并
+--     解锁任务）。
+--   * 🔴 不带 CHECK（与 052 / 053 / 060 同纪律：ALTER TABLE 只补列、不重跑表级约束）
+--     ⇒ 合法值由 flow/claim_lease_expiry.py 写侧校验、读侧兜底。
+--   * 不新增索引：claim 判定按项目 id 点查 projects 主键；task_claims 查询不按项目过滤。
+--   * 存量行不回填：历史项目升级后 claim_lease_expiry='off'（行为变化，见升级说明）。
+--
+-- 旧库兼容：ADD COLUMN 重复执行会 duplicate column ⇒ 由 flow/db.py 的「先查列再
+--   ALTER」闸门（_RUNTIME_COLUMN_DDL）与 MigrationRunner 的存在性预检挡住。
+--   🔴 生产 flow.db 不跑 MigrationRunner：运行时由 flow/db.py::ensure_schema() 自愈
+--     （老库与新鲜库都走 _RUNTIME_COLUMN_DDL ALTER 补列，列序一致）。本文件是同一件事的
+--     可审阅契约与 repair 基线 —— **改一处要改两处**（两处 DDL 逐列一致）。
+
+ALTER TABLE projects ADD COLUMN claim_lease_expiry TEXT NOT NULL DEFAULT 'off';

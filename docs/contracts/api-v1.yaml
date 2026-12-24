@@ -595,6 +595,14 @@ paths:
           fail closed）。切换设置不改写存量 Task 的 `assignee`：已有 active claim 保持
           fence 身份，新 claim 按新策略；`owner -> agent` 后已写为 owner 的 Task 需
           maintainer 改派或先切回 `owner`。
+        - `claim_lease_expiry` —— `off`（默认，0.6.0 · #408）：`lease_expires_at_ms`
+          **不是**隐式过期依据 —— `state='active'` 的 claim 在显式释放（持有者
+          `release_claim` / 运维 `revoke_claims`）前一直有效，任何命令都不得把它转
+          `expired` / 解锁任务 / 写 `claim.expired`（`claim` / `reassign` / `decline`
+          遇到它仍 409 `already_claimed`）；读面 `effective_state` / `lease_expired`
+          恒等于存储的 `state` / false。`lazy`：保留 0.6.0 之前的懒清理行为（下一个
+          触碰任务的命令把过租 active 行落 `expired` 并解锁任务）。切换设置不改写存量
+          active 行（不把已过租的行落 expired，也不复活 expired 行）。
 
 
         body 至少给一个字段，白名单之外 ⇒ 400 `unknown_body_field`；与当前值全部相同 ⇒
@@ -7320,6 +7328,19 @@ components:
             `task_claims.on_behalf_uid` 记 owner 快照，同一 owner 下任意 active 绑定
             智能体都可代领 / 代完成。缺列 / 脏值读侧兜底为 `agent`。切换不改写存量
             Task 的 `assignee`（`owner -> agent` 后需改派或切回 `owner`）。
+        claim_lease_expiry:
+          type: string
+          enum: [off, lazy]
+          default: off
+          description: >-
+            项目级 claim 租约过期开关（0.6.0 · #408）—— `off`（默认）：`task_claims.
+            lease_expires_at_ms` **不是**隐式过期依据，一条 `state='active'` 的领取在显式
+            释放（持有者 `release_claim` / 运维 `revoke_claims`）前一直有效；
+            任何无关命令都不得把它转 `expired`（`claim` / `reassign` / `decline` 遇到它
+            仍 409 `already_claimed`），读面 `effective_state` / `lease_expired`
+            恒等于存储的 `state` / false。`lazy`：保留 0.6.0 之前的懒清理行为（下一个
+            触碰任务的命令把过租 active 行落 `expired`、解锁任务并写 `claim.expired`）。
+            缺列 / 脏值读侧兜底为 `off`（不猜 `lazy`）。
 
     ProjectTaskSettingsInput:
       type: object
@@ -7349,6 +7370,12 @@ components:
           enum: [agent, owner]
           description: >-
             0.5.1 · #378：项目级 claim 身份策略 —— `agent`（默认）/ `owner`（代领）。
+        claim_lease_expiry:
+          type: string
+          enum: [off, lazy]
+          description: >-
+            0.6.0 · #408：项目级 claim 租约过期开关 —— `off`（默认，claim 不因租约到期
+            被隐式转 `expired`）/ `lazy`（保留 0.6.0 之前的懒清理行为）。
         review_required:
           type: boolean
           description: >-
@@ -7376,6 +7403,7 @@ components:
         - task_required
         - auto_resolve_on_last_task
         - claim_identity
+        - claim_lease_expiry
         - changed
       properties:
         id: {type: string}
@@ -7390,6 +7418,7 @@ components:
         task_required: {type: boolean}
         auto_resolve_on_last_task: {type: boolean}
         claim_identity: {type: string, enum: [agent, owner]}
+        claim_lease_expiry: {type: string, enum: [off, lazy]}
         changed: {type: boolean}
         created_at_ms: {type: integer}
 
@@ -8795,7 +8824,11 @@ components:
 
     TaskExecutionClaim:
       type: object
-      description: 一条 claim 的读面投影；`state` 保持 DB 原值，过期只体现在 `effective_state`
+      description: >-
+        一条 claim 的读面投影；`state` 保持 DB 原值，过期只体现在 `effective_state`。
+        0.6.0 · #408：`effective_state='expired'` / `lease_expired=true` **只在**项目
+        `claim_lease_expiry='lazy'` 时按租约到期投影；`off`（默认）下 `effective_state`
+        恒等于 `state`、`lease_expired` 恒为 false（同写侧判据）
       properties:
         claim_id: {type: string}
         fence: {type: integer}

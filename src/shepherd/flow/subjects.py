@@ -55,6 +55,7 @@ from typing import Any, Callable
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import authz
+from shepherd.flow import claim_lease_expiry as claim_lease_store
 from shepherd.flow import credentials as credential_store
 from shepherd.flow import grant_policy
 
@@ -1464,15 +1465,22 @@ def active_claim(
     """该任务**未过期**的 active 领取（``uid`` 给了就只看这个人的）。
 
     时间判定用服务端时间（设计 §7.1）：调用方把「现在」传进来，本函数不读时钟。
+
+    🔴 0.6.0 · #408：租约到期只在项目 ``claim_lease_expiry='lazy'`` 时才算过期。
+    ``off``（默认）⇒ 只看 ``state='active'``（claim 在显式释放前一直有效）。
+    判据与写侧 ``_expire_claims`` / 读面 ``effective_state`` 同源
+    （``flow/claim_lease_expiry.py``）。
     """
     if conn is None or not task_id or not guard.has_table(conn, "task_claims"):
         return None
     now = int(now_ms or guard.now_ms())
+    lazy = claim_lease_store.task_lease_expires_implicitly(conn, str(task_id))
+    clause, clause_args = claim_lease_store.active_claim_where(lazy=lazy, now_ms=now)
     sql = (
         "SELECT claim_id, task_id, uid, agent_id, fence, lease_expires_at_ms, state "
-        "FROM task_claims WHERE task_id = ? AND state = 'active' AND lease_expires_at_ms > ?"
+        f"FROM task_claims WHERE task_id = ? AND {clause}"
     )
-    params: list[Any] = [str(task_id), now]
+    params: list[Any] = [str(task_id), *clause_args]
     if uid:
         sql += " AND uid = ?"
         params.append(str(uid))

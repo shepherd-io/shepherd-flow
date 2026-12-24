@@ -197,6 +197,59 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
 - 读侧缺列 / 脏值 / 未知项目一律回落 `agent`（`flow/claim_identity.py`）；不带 CHECK
   （与 052 / 053 / 058 同纪律），写侧校验、读侧兜底。
 
+### 6.5 项目级 claim 租约过期开关（0.6.0 · #408 · 迁移 063）
+
+`projects.claim_lease_expiry`：`off`（**默认**）/ `lazy`。写入口同 §6.4
+（`PATCH /v1/projects/{projectId}/task-settings`，maintainer · `project:update`，事件复用
+`project.task_settings_changed`）。
+
+**为什么改默认**：0.6.0 之前 `task_claims.lease_expires_at_ms` 只在**下一个无关命令**
+碰到任务时才落终态（懒清理）—— 那条命令同时改写 `flow_tasks.status` / `assignee` /
+`revision`，并以调用者身份写 `claim.expired`。一个很久没人动的过期 claim 会在
+「别人来领取 / 改派 / 拒绝」的那一刻「引爆」，把任务的行在不相干的操作里改掉。
+`off` 的意思就是：**租约到期不是隐式过期依据**。
+
+- **`off`（默认）**：`state='active'` 的 claim 在显式释放之前**一直有效**。
+  - 写侧：`_expire_claims()` 直接返回（不写 `task_claims`、不改任务行、不发
+    `claim.expired`）；`claim` / `reassign` / `decline` 遇到它仍 409 `already_claimed`；
+    `start_run` / run 写闸门（heartbeat / block / stop-confirm / submit-delivery）不再因
+    `lease_expires_at_ms` 拒绝（否则会出现「claim 是当前持有者但无权写」的死锁）。
+    释放只走显式命令：持有者 `release_claim`（`DELETE /v1/claims/{claimId}`）或运维
+    `revoke_claims`。
+  - 读面：`effective_state` 恒等于存储的 `state`、`lease_expired` 恒为 `false`；
+    `last_failure` / attempt `failure` 不出现 `lease_expired` 候选。`lease_expires_at_ms`
+    仍然投影（客户端可据它提示续租），但**不再决定有效性**。
+  - `subjects.active_claim` / `authz.holds_active_claim` 只看 `state='active'`：
+    `claim` 身份判定、`task:claim` 等 `own_condition` 授权、运行写闸门同源。
+- **`lazy`（显式 opt-in）**：0.6.0 之前的懒清理行为逐字保留 —— 下一个触碰任务的命令
+  把过租 active 行落 `expired`、解锁任务（`in_progress -> open`、assignee 归还）、
+  以调用者身份写 `claim.expired`；读面按租约投影 `effective_state='expired'` /
+  `lease_expired=true`（§7.6 / §7.7 的投影在 `lazy` 下与旧版一致）；run 写闸门与
+  `start_run` 在 `expired_lease` 时回 409 `lease_expired`。
+  - **run-less claim 在 `lazy` 下没有续租入口（已知限制，非本轮修复）**：租约续期只发生在
+    `heartbeat`（`POST /v1/runs/{runId}/heartbeat`，`_renew_lease`）里，而心跳按 `run_id`
+    寻址；一条**还没开过 run**的 claim 没有任何 API 能续租它。`lazy` 下这样的 claim 一旦过租
+    就会被下一个无关命令落 `expired`（任务解锁、claim 失效），持有者只能重新 `claim`；
+    `off`（默认）下租约不参与判定，run-less claim 在显式释放前一直有效，因此不受影响。
+    本次**不新增**续租 API（例如 `POST /v1/claims/{claimId}/renew`）—— 需要续租入口另开
+    issue 讨论。
+- **同源**：模式只在 `flow/claim_lease_expiry.py` 判定，读面 `effective_claim_state` /
+  写侧 SQL 片段 `active_claim_where` / 写侧判据 `task_lease_expires_implicitly` 共用
+  一份口径，不在调用点各自复算。
+- **切换语义**：切换设置**不改写**存量 active 行（不把已过租的行落 `expired`、也不复活
+  已 `expired` 的历史行）。`lazy -> off` 后，原本「看起来过期」的 active claim 在显式释放
+  前重新有效（持有者重新能写自己的 run）；`off -> lazy` 后，过租行立刻在读面投影为
+  `expired`，并在下一个无关命令上落终态。
+- **升级影响（⚠️ 行为变化）**：存量项目升级后 `claim_lease_expiry='off'`。要让某个项目
+  保留旧的懒清理行为，需 maintainer 显式 PATCH 为 `lazy`；不设的项目里，曾经「过租即自动
+  失效」的 claim 会一直有效直到 `release_claim` / `revoke_claims`（运维可用
+  `revoke_claims` 批量收掉停用账号名下的在途 claim）。
+- 读侧缺列 / 脏值 / 未知项目一律回落 `off`（不猜 `lazy`）；不带 CHECK（同 052 / 053 / 060
+  纪律），写侧校验、读侧兜底；不新增索引（按项目 id 点查 projects 主键）。
+- 测试：`tests/test_claim_lease_expiry.py`（含 off / lazy 双向、读面同源、PATCH 往返、
+  切换不重写存量行、迁移 063 自愈）。既有断言懒清理语义的用例显式把项目设为 `lazy`
+  （各文件造数处注明）。
+
 ---
 
 ## 七、Run 与接管
@@ -263,7 +316,9 @@ CREATE UNIQUE INDEX idx_tc_active ON task_claims(task_id) WHERE state = 'active'
   `task_not_found`。
 - **只读**：不调用 `_expire_claims`、不写任何表、不产生 `domain_events`。过期只是投影：
   `claim.state` 保持 DB 原值，`effective_state='expired'` 仅当 `state='active'` 且
-  `lease_expires_at_ms <= now_ms`，`lease_expired` 与之一致。
+  `lease_expires_at_ms <= now_ms` **且项目 `claim_lease_expiry='lazy'`**（0.6.0 · #408 ·
+  §6.5）；`off`（默认）下 `effective_state` 恒等于 `state`、`lease_expired` 恒为 `false`。
+  `lease_expired` 与 `effective_state=='expired'` 一致。
 - `current_run` 取最近一条非终态 run（`running` / `blocked` / `cancel_requested`），
   按 `started_at_ms` 倒序；可能属于已过期 claim，不表示仍可写。`heartbeat_age_ms =
   max(0, now_ms - heartbeat_at_ms)`。

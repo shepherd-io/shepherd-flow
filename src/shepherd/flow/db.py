@@ -635,6 +635,13 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #   升级窗口测试守住。
     ("issues", "workflow_policy_key", "TEXT NOT NULL DEFAULT 'default'"),
     ("flow_tasks", "role_key", "TEXT NOT NULL DEFAULT 'handler'"),
+    # 063（0.6.0 · #408 claim 租约过期开关）：项目级 claim_lease_expiry —— off（默认，
+    #   claim 不因 lease 到期被任何无关命令隐式转 expired，释放只走显式命令）/ lazy（保留
+    #   0.6.0 之前的懒清理行为，仅显式 opt-in 的项目启用）。
+    #   🔴 不带 CHECK（理由同 operating_mode：ALTER TABLE 只补列、不重跑表级约束）；
+    #   合法值由 flow/claim_lease_expiry.py 写侧校验、读侧 claim_lease_expiry_of 兜底
+    #   （缺列 / 脏值 ⇒ off）。本清单与迁移 063 逐列一致（新鲜库与老库列序一致）。
+    ("projects", "claim_lease_expiry", "TEXT NOT NULL DEFAULT 'off'"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：

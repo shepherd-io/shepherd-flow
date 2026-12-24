@@ -76,7 +76,10 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # ⚠️ 契约变更（0.6.0 · #407 M1a）：062_workflow_foundation.sql 新增 workflow_* /
     # issue_roles 等表与 issues.workflow_policy_key / flow_tasks.role_key 两列
     # ⇒ latest 从 61 前进到 62。基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 62  # 062_workflow_foundation.sql
+    # ⚠️ 契约变更（0.6.0 · #408）：063_claim_lease_expiry.sql 为 projects 加
+    # `claim_lease_expiry`（off 默认 / lazy 懒清理）⇒ latest 从 62 前进到 63。
+    # 基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 63  # 063_claim_lease_expiry.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():
