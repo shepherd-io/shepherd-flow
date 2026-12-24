@@ -782,6 +782,32 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
   `CREATE TABLE` ⇒ 新老列序一致，照 023 `flow_tasks.revision` 先例）；读面
   `IssueDetail.phases[].revision` 缺列兜底 1。
 
+### 8.11 Task 角色（`flow_tasks.role_key`）与角色预设（0.6.0 · 已落地，#407 M2）
+
+- **列与默认值**：`flow_tasks.role_key` 由迁移 **062**（M1a）建列，`TEXT NOT NULL DEFAULT
+  'handler'`；老库 `ensure_schema()` 补列时存量行落 `handler`（`schema_flags`
+  `workflow_foundation_v1` 再一次回填空值）。`handler` 就是 0.5.4 的「经办人」。
+- **角色来源优先级**：显式（`phases[].tasks[].role_key` / `POST /v1/issues/{issueId}/tasks`
+  的 `role_key`） > Issue 主 Flow 模板声明（`SKILL.md` frontmatter
+  `process_contract.task_role`，顶层 `task_role` 兜底） > `handler`。角色必须在
+  `workflow_roles` 目录里（未软删）；未知 / 形态非法 ⇒ 400 `invalid_workflow_config`
+  （`reason=unknown_role` / `invalid_role_key`），整笔创建回滚，不留半成品 Issue / Phase。
+- **预设带入 assignee**：`workflow_role_presets` 按 `(business_line_key, role_key)` 唯一
+  （0.6.0 M1c 配置面 `PUT /v1/workflow/role-presets/{businessLineKey}/{roleKey}`）；
+  Task 创建时按 **Issue 的业务线** + 该 Task 的 `role_key` 查预设，业务线优先于通用
+  （`business_line_key=''`）。**显式 `assignee` 优先**（`create_issue` 里显式 Task
+  `assignee` 与 Issue 级 `assignee` 兜底都算「显式传入」）。预设人员已不是项目成员 ⇒
+  400 `invalid_workflow_config`（`reason=preset_member_required`）—— fail closed，不落
+  非成员负责人、也不静默留空。预设带入后新 Task 直接 `assigned`（否则 `open`）。
+- **业务线 flow 预留**：当前 Flow 模板与业务线定义（`business_line.py`）都**没有** role
+  字段 ⇒ 两层都读不出 ⇒ 回落 `handler`。扩展点已就位：`flow/templates.py::resolve_flow_task_role_key`
+  读 `process_contract.task_role`；将来声明即自动生效，**不改** flow schema。业务线只决定
+  骨架 flow（`skeleton`），所以「业务线的 Task 角色」这条预留路径就是骨架模板的声明。
+- **读面**：`Task.role_key`（`GET /v1/issues/{issueId}`、`/flow`、`POST .../tasks` 的
+  `AppendedTask`、`GET /v1/tasks/{taskId}/execution`）。
+- **不做**：Task 状态机与经办人操作语义**不变**（`task:update_status` 等判定不动）；
+  0.6.0 不开放 Task 状态策略；不改 `flow_tasks` 其它列。
+
 ## 九、验收标准
 
 - 需求与 Bug 各自绑定独立生命周期家族；修改需求生命周期不影响 Bug。

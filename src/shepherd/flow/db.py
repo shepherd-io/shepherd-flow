@@ -109,6 +109,8 @@ class FlowTask:
     assignee: str
     #: 项目内可读编号（052 · task_key）；空串 = 未发号（``task_key_mode=off`` / 存量行）
     task_key: str = ""
+    #: Task 角色（0.6.0 · #407 M2）：默认 ``handler`` = 0.5.4 的「经办人」；为业务线 flow 预留
+    role_key: str = ""
 
 @dataclass
 class ProgressReport:
@@ -4887,12 +4889,22 @@ def _row_to_phase(row: sqlite3.Row) -> FlowPhase:
 
 # ── Task CRUD ──
 
-def create_task(phase_id: str, story_id: str, title: str, sequence: int = 1, assignee: str = "") -> FlowTask:
+def create_task(
+    phase_id: str,
+    story_id: str,
+    title: str,
+    sequence: int = 1,
+    assignee: str = "",
+    role_key: str = "",
+) -> FlowTask:
     """建 Task。**有负责人 ⇒ ``assigned``**（四态：有主未开工 != ``open`` 无主）。
 
     052（0.4.0 · #246/#283）：项目 ``task_key_mode=auto``（默认）时在同一事务里从
     ``project_task_seq`` 取号并落 ``task_key``；``off`` 时只不发号（不建 sequence 行），
     仍照常建 Task。取号与 INSERT 同事务 ⇒ 失败不消耗号。
+
+    0.6.0 · #407 M2：``role_key`` 缺省落 ``handler``（= 0.5.4 的「经办人」）。老库缺列 ⇒
+    不写这一列（列自愈由 ``ensure_schema`` 负责），不炸「no such column」。
     """
     import uuid
 
@@ -4910,21 +4922,35 @@ def create_task(phase_id: str, story_id: str, title: str, sequence: int = 1, ass
         task_key = (
             task_key_store.allocate_task_key(conn, project_id).strip() if project_id else ""
         )
+        insert_columns = [
+            "id",
+            "phase_id",
+            "issue_id",
+            "title",
+            "sequence",
+            "assignee",
+            "status",
+            "task_key",
+            "project_id",
+        ]
+        insert_values: list[str | int | None] = [
+            task_id,
+            phase_id,
+            story_id,
+            title,
+            sequence,
+            assignee,
+            status,
+            task_key or None,
+            project_id,
+        ]
+        if "role_key" in _table_columns(conn, "flow_tasks"):
+            insert_columns.append("role_key")
+            insert_values.append(str(role_key or "").strip() or WORKFLOW_DEFAULT_TASK_ROLE_KEY)
         conn.execute(
-            "INSERT INTO flow_tasks"
-            " (id, phase_id, issue_id, title, sequence, assignee, status, task_key, project_id)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                task_id,
-                phase_id,
-                story_id,
-                title,
-                sequence,
-                assignee,
-                status,
-                task_key or None,
-                project_id,
-            ),
+            f"INSERT INTO flow_tasks ({', '.join(insert_columns)})"
+            f" VALUES ({', '.join('?' for _ in insert_values)})",
+            tuple(insert_values),
         )
         conn.commit()
     except Exception:
@@ -5045,6 +5071,9 @@ def _row_to_task(row: sqlite3.Row) -> FlowTask:
         title=row["title"], sequence=row["sequence"], status=row["status"],
         assignee=row["assignee"],
         task_key=str(row["task_key"] or "") if "task_key" in keys else "",
+        role_key=(
+            str(row["role_key"] or "") if "role_key" in keys and row["role_key"] else "handler"
+        ),
     )
 
 
