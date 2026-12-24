@@ -394,7 +394,7 @@ def test_reopen_requires_reason(env):
     assert env.status(iid) == "resolved"
 
 
-def test_reopen_returns_to_in_progress_and_keeps_history(env):
+def test_reopen_lands_in_reopen_and_keeps_history(env):
     iid = env.issue(revision=3)
     env.conn.execute(
         "UPDATE issues SET resolved_at_ms = 1699999999000 WHERE id = ?", (iid,)
@@ -409,11 +409,11 @@ def test_reopen_returns_to_in_progress_and_keeps_history(env):
         reason="联调回归失败：接口返回 500",
         evidence={"log": "run-42"},
     )
-    assert result["status"] == "in_progress"
+    assert result["status"] == "reopen"
     assert result["reopen_count"] == 1
 
     row = env.row(iid)
-    assert row["status"] == "in_progress"
+    assert row["status"] == "reopen"
     assert row["reopen_count"] == 1
     # 历史结论保留：解决时间与既有事件一行不改
     assert row["resolved_at_ms"] == 1699999999000
@@ -429,7 +429,7 @@ def test_reopen_returns_to_in_progress_and_keeps_history(env):
 def test_reopen_then_confirm_again(env):
     iid = env.issue()
     la.reopen_resolved(env.conn, iid, actor_uid=VERIFIER, actor_owner_uid=HUMAN2, reason="返工")
-    assert env.status(iid) == "in_progress"
+    assert env.status(iid) == "reopen"
     # 经办人重新做完 ⇒ 再次提交解决（执行侧收口，等价于 completion.resolve_issue 的落点）
     env.conn.execute("UPDATE issues SET status = 'resolved' WHERE id = ?", (iid,))
     env.conn.commit()
@@ -649,8 +649,8 @@ def test_command_verify_reopen_requires_reason_then_bounces(env):
         path=env.path,
     )
     assert bounced.ok, bounced.to_dict()
-    assert bounced.data["status"] == "in_progress"
-    assert env.status(iid) == "in_progress"
+    assert bounced.data["status"] == "reopen"
+    assert env.status(iid) == "reopen"
 
 
 def test_command_archive_requires_human_authorization(env):

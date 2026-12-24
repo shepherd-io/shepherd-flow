@@ -95,6 +95,11 @@ ACTION_MIN_ROLE: dict[str, str] = {
     # 域（task:work）；条件是「这个 Task 是不是你的」（该 Task 的 assignee / 活跃 claim
     # 持有者 / Issue 经办人），维护者走 ``task:update_status`` 原路径。
     "task:update_own": "developer",
+    # 0.5.4 · #406：Issue 级门禁判定的责任身份条件层 —— 条件是该 Issue 当前的
+    # ``issues.reviewer_uid`` / ``issues.qa_uid``。维护者及以上走原动作
+    # （``issue:gate_decide``，不受责任身份限制）；developer 只在是当前判定人时放行。
+    "issue:review_own": "developer",
+    "issue:qa_own": "developer",
     # maintainer
     "task:read": "maintainer",
     "task:dispatch": "maintainer",
@@ -141,8 +146,21 @@ OWN_CONDITION_ACTIONS: frozenset[str] = frozenset(
         "task:refuse_own",
         # 0.5.3 · #401 Task 标题编辑（条件同 task:cancel_own，另加「该 Task 的 assignee」）
         "task:update_own",
+        # 0.5.4 · #406 Issue 级门禁判定的责任身份（当前 reviewer_uid / qa_uid）
+        "issue:review_own",
+        "issue:qa_own",
     }
 )
+
+#: 0.5.4 · #406：**责任槽位**条件动作 —— 动作 → ``issues`` 上承载责任身份的列。
+#:
+#: 与 ``CLAIM_GRANTED_ACTIONS`` / ``TASK_ASSIGNEE_GRANTED_ACTIONS`` 都不同：这里不看
+#: 经办人、不看 Task claim，只看「这条 Issue 当前把这道门禁 / 这一步交给谁」。
+#: 维护者及以上不受这张表约束（走各自的原动作，如 ``issue:gate_decide``）。
+SLOT_RESPONSIBILITY_ACTIONS: dict[str, str] = {
+    "issue:review_own": "reviewer_uid",
+    "issue:qa_own": "qa_uid",
+}
 
 #: 条件口径：这些动作额外接受「持有该 Issue 下任一活跃 Task claim」的人；
 #: ``issue:assign_own`` 只认当前 Assignee（转交）。
@@ -674,6 +692,39 @@ def _is_task_assignee(
     return bool(assignee) and assignee == str(uid).strip()
 
 
+def _issue_slot_uid(
+    conn: sqlite3.Connection | None,
+    issue_id: str,
+    project_id: str,
+    column: str,
+) -> str:
+    """读 Issue 上的一个**责任槽位**（``reviewer_uid`` / ``qa_uid`` / ``owner``）。
+
+    三条 fail closed 纪律（与 :func:`own_condition` 同一口径）：槽位列不存在 /
+    Issue 不存在 / Issue 不在 ``project_id`` 里 ⇒ 返回空串（判「不是你的」，
+    不猜「大概是你」）。``column`` 只允许来自 :data:`SLOT_RESPONSIBILITY_ACTIONS`
+    的取值，不接调用方自由文本。
+    """
+    if conn is None or not issue_id or not column:
+        return ""
+    if not guard.has_table(conn, "issues"):
+        return ""
+    columns = guard.table_columns(conn, "issues")
+    if column not in columns:
+        return ""
+    alive = " AND deleted_at_ms IS NULL" if "deleted_at_ms" in columns else ""
+    row = _query_one(
+        conn,
+        f"SELECT {column}, project_id FROM issues WHERE id = ?{alive}",
+        (str(issue_id),),
+    )
+    if row is None:
+        return ""
+    if project_id and str(row[1] or "").strip() != str(project_id):
+        return ""
+    return str(row[0] or "").strip()
+
+
 def own_condition(
     uid: str,
     project_id: str,
@@ -695,6 +746,9 @@ def own_condition(
     - ``task:update_own``（0.5.3 · #401，改 Task 的 title）：同上，**另加**
       「``task_id`` 那条 Task 的当前 assignee」（``TASK_ASSIGNEE_GRANTED_ACTIONS``）——
       派给自己的活自己改字，不必等 Issue 经办人换人；
+    - ``issue:review_own`` / ``issue:qa_own``（0.5.4 · #406）：只看**责任槽位** ——
+      当前 ``issues.reviewer_uid`` / ``issues.qa_uid`` 是不是我（``SLOT_RESPONSIBILITY_ACTIONS``）。
+      不看经办人、不看 Task claim（维护者及以上不走这里，走 ``issue:gate_decide``）；
     - ``issue:assign_own``：当前 Issue Assignee（转交）。
 
     只判条件，不判角色（角色门槛由 :func:`may` / ``ACTION_MIN_ROLE`` 判，
@@ -716,6 +770,17 @@ def own_condition(
         if not visible:
             return Decision(
                 False, CODE_FORBIDDEN_ROLE, "", f"action={act} issue 不在该项目"
+            )
+        slot_column = SLOT_RESPONSIBILITY_ACTIONS.get(act)
+        if slot_column is not None:
+            holder = _issue_slot_uid(conn, issue_s, str(project_id or ""), slot_column)
+            if holder and holder == target:
+                return Decision(True, "", "", f"action={act} {slot_column}")
+            return Decision(
+                False,
+                CODE_FORBIDDEN_ROLE,
+                "",
+                f"action={act} 非当前 {slot_column}",
             )
         if assignee and assignee == target:
             return Decision(True, "", "", f"action={act} assignee")
@@ -1726,6 +1791,7 @@ __all__ = [
     "ACTION_MIN_ROLE",
     "CLAIM_GRANTED_ACTIONS",
     "OWN_CONDITION_ACTIONS",
+    "SLOT_RESPONSIBILITY_ACTIONS",
     "TASK_ASSIGNEE_GRANTED_ACTIONS",
     "ROLE_ORDER",
     "AuthzError",

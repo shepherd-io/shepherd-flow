@@ -37,6 +37,9 @@ RESOURCES: dict[str, dict[str, Any]] = {
         "values": {
             "open": _value("可开工（尚未有人接手）"),
             "in_progress": _value("进行中"),
+            "reopen": _value(
+                "打回待返工（0.5.4 起的独立状态：Review / QA rework、完成确认打回、追加 Task 自动重开）"
+            ),
             "resolved": _value(
                 "执行完成，等待验收",
                 note="resolved ≠ done：done 由人类验收产生；resolved ≠ archived",

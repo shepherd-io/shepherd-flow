@@ -471,7 +471,7 @@ def _unfinished_archive_note(story_id: str, story, t) -> str:
     from shepherd.flow.db import recent_progress_logs
     try:
         status = (getattr(story, "status", "") or "").strip()
-        if status not in ("open", "in_progress"):
+        if status not in ("open", "in_progress", "reopen"):
             return ""
         zero_progress = not recent_progress_logs(story_id, limit=1)
     except Exception:

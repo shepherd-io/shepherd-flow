@@ -362,9 +362,13 @@ def test_available_actions_follow_status(world: World):
         detail = _call(world, "GET", f"/v1/issues/{STORY}", token=token)
         return [item["action"] for item in detail.payload["available_actions"]]
 
-    assert actions() == ["start"]
+    # 0.5.4 · #406：open 直接收口（direct resolve）进词表。
+    assert actions() == ["start", "resolve"]
     _set_issue(world, status="assigned")
     assert actions() == []
+    _set_issue(world, status="reopen")
+    # 0.5.4 · #406：独立 reopen 状态 —— 可 start（回 in_progress）或直接 resolve。
+    assert actions() == ["start", "resolve"]
     _set_issue(world, status="in_progress")
     assert actions() == ["resolve"]
     _set_issue(world, status="resolved")
@@ -420,15 +424,30 @@ def test_start_requires_maintainer_role(world: World):
     assert row["status"] == "open"
 
 
-def test_resolve_from_open_is_rejected_without_writing(world: World):
+def test_resolve_from_open_is_allowed(world: World):
+    """0.5.4 · #406：open 可以直接收口到 resolved（完成守卫照旧）。"""
     maintainer = _token(world, MAINTAINER)
+    before = _rows(world, "SELECT status, revision FROM issues WHERE id = ?", (STORY,))[0]
+
+    response = _transition(world, maintainer, "resolve")
+    assert response.status == 200, response.payload
+    assert response.payload["status"] == "resolved"
+    after = _rows(world, "SELECT status, revision FROM issues WHERE id = ?", (STORY,))[0]
+    assert after["status"] == "resolved"
+    assert after["revision"] == before["revision"] + 1
+
+
+def test_resolve_from_assigned_is_rejected_without_writing(world: World):
+    """``assigned`` 没有 resolve 动作（词表没承诺）⇒ 409 且不写库。"""
+    maintainer = _token(world, MAINTAINER)
+    _set_issue(world, status="assigned")
     before = _rows(world, "SELECT status, revision FROM issues WHERE id = ?", (STORY,))[0]
 
     response = _transition(world, maintainer, "resolve")
     assert response.status == 409, response.payload
     assert response.payload["code"] == "invalid_transition"
     after = _rows(world, "SELECT status, revision FROM issues WHERE id = ?", (STORY,))[0]
-    assert after["status"] == before["status"] == "open"
+    assert after["status"] == before["status"] == "assigned"
     assert after["revision"] == before["revision"]
 
 
@@ -454,7 +473,7 @@ def test_resolve_confirm_reopen_round_trip(world: World):
     assert "deadbeef" in row["verification_evidence"]
 
 
-def test_reopen_requires_reason_and_lands_in_progress(world: World):
+def test_reopen_requires_reason_and_lands_in_reopen(world: World):
     human = _token(world, OWNER, kind="human")
     _set_issue(world, status="resolved", owner=OWNER, completion_policy="human_confirm")
 
@@ -464,7 +483,7 @@ def test_reopen_requires_reason_and_lands_in_progress(world: World):
 
     reopened = _transition(world, human, "reopen", reason="联调未过")
     assert reopened.status == 200, reopened.payload
-    assert reopened.payload["status"] == "in_progress"
+    assert reopened.payload["status"] == "reopen"
     assert reopened.payload["reopen_count"] == 1
 
 
@@ -482,6 +501,16 @@ def test_transition_rejections(world: World):
     assert early.payload["code"] == "invalid_transition"
 
     _set_issue(world, status="resolved")
+    # 0.5.4 · #406：maintainer 不受责任身份限制 —— human_confirm 也能确认
+    # （原路径先判：人类 owner 确认人 ≠ 这个 agent ⇒ human_confirmation_required，
+    #  再由 maintainer 责任身份分支兜底，事件里记 authz_action）。
     agent = _transition(world, maintainer, "confirm")
-    assert agent.status == 403, agent.payload
-    assert agent.payload["code"] == "human_confirmation_required"
+    assert agent.status == 200, agent.payload
+    assert agent.payload["status"] == "done"
+    assert agent.payload["authz_action"] == "issue:confirm_maintainer"
+
+    # 不在确认链上的 developer：不是 issues.owner（owner 是人类）⇒ 原路径拒绝，403。
+    _set_issue(world, status="resolved", owner=OWNER, completion_policy="human_confirm")
+    dev = _transition(world, _token(world, DEVELOPER), "confirm")
+    assert dev.status == 403, dev.payload
+    assert dev.payload["code"] == "human_confirmation_required"

@@ -401,7 +401,8 @@ class TestStatusClasses:
     """状态集合与分类（纯函数口径）—— `resolved` 不再算「未完成」."""
 
     def test_status_sets_split(self):
-        assert sa.UNFINISHED_STATUSES == ("open", "assigned", "in_progress")
+        # 0.5.4 · #406：新增独立 reopen（打回待返工）⇒ 归未完成档（工作回到经办人手上）。
+        assert sa.UNFINISHED_STATUSES == ("open", "assigned", "in_progress", "reopen")
         assert sa.HANDOFF_PENDING_STATUSES == ("resolved", "reviewed", "accepted")
         assert "resolved" not in sa.UNFINISHED_STATUSES
         assert set(sa.UNFINISHED_STATUSES).isdisjoint(sa.HANDOFF_PENDING_STATUSES)
@@ -410,7 +411,7 @@ class TestStatusClasses:
     def test_handoff_statuses_classify_as_handoff(self, status: str):
         assert sa.archive_status_class(status) == sa.ARCHIVE_CLASS_HANDOFF
 
-    @pytest.mark.parametrize("status", ["open", "assigned", "in_progress"])
+    @pytest.mark.parametrize("status", ["open", "assigned", "in_progress", "reopen"])
     def test_unfinished_statuses_classify_as_unfinished(self, status: str):
         assert sa.archive_status_class(status) == sa.ARCHIVE_CLASS_UNFINISHED
 

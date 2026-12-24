@@ -207,7 +207,7 @@
   个人模式（`human_confirm`，含未快照的历史行）只认**人类** Issue owner，
   owner 不是人类 ⇒ `human_owner_required`，智能体 ⇒ `human_confirmation_required`。
   写 `verifier_uid` / `verified_at_ms` / `verification_evidence`，同人同证据重复确认幂等。
-- **`resolved -> in_progress`**（打回）：必须给原因（`reason_required`），
+- **`resolved|reviewed|accepted -> reopen`**（打回；0.5.4 · #406 起落点是独立 `reopen` 状态）：必须给原因（`reason_required`），
   `reopen_count + 1`，`resolved_at_ms` 与既有事件一行不改（历史结论）。
 - **归档 = 收纳，不代表完成**：`archive_issue` **不写** `done`，只写
   `archived_from_status` / `archive_reason` / `archived_by`。`done` 可显式归档（终态，
@@ -310,8 +310,8 @@
 - `POST /v1/issues/{issueId}/refuse`：经办人拒绝处理。
 - `POST /v1/issues/{issueId}/close`：确认拒绝或人工关闭。
 - `POST /v1/issues/{issueId}/reopen`：完成确认打回或重新打开。
-- `POST /v1/issues/{issueId}/review`（0.4.0 · 已落地）：Review 门禁判定，body 为 `decision`（`pass` / `rework`）、`evidence`、`reason`（`rework` 必填）、`idempotency_key`；仅当前 `reviewer_uid`，要求状态 `resolved`。`pass` ⇒ `reviewed`；`rework` ⇒ `reopen`。
-- `POST /v1/issues/{issueId}/qa`（0.4.0 · 已落地）：QA 门禁判定，body 同上；仅当前 `qa_uid`，要求状态 `reviewed`，或 `resolved` 且 Review 未生效。`pass` ⇒ `accepted`；`rework` ⇒ `reopen`。
+- `POST /v1/issues/{issueId}/review`（0.4.0 · 已落地）：Review 门禁判定，body 为 `decision`（`pass` / `rework`）、`evidence`、`reason`（`rework` 必填）、`idempotency_key`；当前 `reviewer_uid`（0.5.4 起项目 `maintainer` / `owner` 不受责任身份限制，见 §七「责任身份」），要求状态 `resolved`。`pass` ⇒ `reviewed`；`rework` ⇒ `reopen`。
+- `POST /v1/issues/{issueId}/qa`（0.4.0 · 已落地）：QA 门禁判定，body 同上；当前 `qa_uid`（0.5.4 起项目 `maintainer` / `owner` 不受责任身份限制），要求状态 `reviewed`，或 `resolved` 且 Review 未生效。`pass` ⇒ `accepted`；`rework` ⇒ `reopen`。
 - `PATCH /v1/issues/{issueId}/gate-policy`（0.4.0 · 已落地）：修改 Issue 级 `review_policy` / `qa_policy`（`inherit` / `require` / `skip`），body 带 `reason`；仅项目管理员（`maintainer` / `owner`）；写 `issue.gate_policy_changed`。
 - `POST /v1/issues/{issueId}/assignments` 扩展：body 可带 `reviewer_uid` / `qa_uid`（仅项目管理员），与 `verifier_uid` 同口径落槽位并写 `issue_role_events`。
 - 项目级 `PATCH /v1/projects/{projectId}` 扩展：可设 `review_required` / `qa_required`（布尔，默认 `false`），仅 `maintainer` / `owner`；写 `project.gate_policy_changed`。
@@ -328,7 +328,8 @@
 - 换绑可以不先调 `supersede`：给 `POST .../flow-bindings` 带 `supersede_binding_id`，
   同一事务里旧行停用、新行落库。
 - `transitions` 的 `actionKey` 目前有 `start` / `resolve` / `confirm` / `reopen` 四个，分派到
-  `start` / `complete` / `verify` 三个既有命令，没有另写一套判定。
+  `start` / `complete` / `verify` 三个既有命令，没有另写一套判定。0.5.4 起 `open` 上
+  多一个 `resolve`（直接收口，守卫照旧），见 §七「责任身份」。
 - `GET` 读面的 `available_actions` 是状态级清单（`action` / `to_status` /
   `requires_reason` / `requires_evidence`），不含授权结论。
 - **0.4.0 设计基线落地现状（全量已落地）**：`reviewed` / `accepted` 状态与
@@ -368,8 +369,8 @@
 
 Issue 级门禁判定能力（0.4.0 · 已落地）：
 
-- Review 判定：只有当前 `reviewer_uid` 可以 `pass` / `rework`（否则 `not_reviewer`）。
-- QA 判定：只有当前 `qa_uid` 可以 `pass` / `rework`（否则 `not_qa`）。
+- Review 判定：当前 `reviewer_uid` 可以 `pass` / `rework`（否则 `not_reviewer`）；0.5.4 起项目 `maintainer` / `owner` 不受责任身份限制（见下「责任身份」）。
+- QA 判定：当前 `qa_uid` 可以 `pass` / `rework`（否则 `not_qa`）；0.5.4 起项目 `maintainer` / `owner` 不受责任身份限制。
 - 两者都必须在有效策略下与经办人**不同责任主体**（与 `acceptance_independence` 同判据，owner 级），否则 `self_review` / `self_qa`。
 - 设置 `reviewer_uid` / `qa_uid`、修改项目级或 Issue 级门禁策略、跳过门禁：仅项目管理员（`maintainer` / `owner`）；普通经办人 403 `forbidden_role`；`skip` 必须带 `reason`。
 - 完成确认仍只由 Verifier / 人类 Issue owner 执行；Reviewer / QA 不能代确认，门禁 `pass` 不等于 `done`。
@@ -384,6 +385,25 @@ Issue 级门禁判定能力（0.4.0 · 已落地）：
 - 撤销指派（`assignee_uid=""`）仍归 `maintainer`：`issue:assign_own` 只允许转交给项目成员。
 - 不绕过任何守卫：start 仍判生命周期迁移，resolve 仍要求 Task 全部 `resolved` + 必需联调 Gate `pass`，archive / done 等动作不接受 own 通道。
 - 审计：`issue.started` / `issue.resolved` / `issue.assigned` 事件的 payload 带 `authz_action`，标明这一次是哪条动作授权的（`task:update_status` / `issue:assign` 角色通道，或 `issue:start_own` / `issue:resolve_own` / `issue:assign_own` own 条件通道）。
+
+Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局规则，无项目级开关）：
+
+- `open -> in_progress`（start）/ `in_progress -> resolved` / `open -> resolved`（resolve）：`developer` 且是当前 `issues.assignee` 或持该 Issue 下任一活跃 Task claim（沿用 `issue:start_own` / `issue:resolve_own`）；`maintainer` / `owner` 不受责任身份限制。`open` 直接 `resolve` 仍走全部完成守卫（Task 全 `resolved` + 必需联调 Gate `pass`）。
+- `resolved -> reviewed`（review）：`developer` 且是当前 `issues.reviewer_uid`（条件动作 `issue:review_own`）；`maintainer` / `owner` 走 `issue:gate_decide`。门禁策略与 `self_review` 不变。
+- `reviewed -> accepted`（qa）：`developer` 且是当前 `issues.qa_uid`（条件动作 `issue:qa_own`）；`maintainer` 及以上同 review。`self_qa` 不变。
+- `resolved | reviewed | accepted -> done`（confirm）：**先**走原 Verifier / 人类 Issue owner 路径（`issue:confirm_verifier`，逐字不变）；只有原路径因「你不是这条确认链上的人」（`verifier_required` / `not_verifier` / `human_owner_required` / `human_confirmation_required`）拒绝时，才由责任身份分支兜底 —— 项目 `maintainer` / `owner`（`issue:confirm_maintainer`）或 `developer` 且是 `issues.owner`（`issue:confirm_owner`）。兜底分支覆盖门禁顺序（可跳过 `reviewed` / `accepted` 直接 done），不强制 actor 等于 `verifier_uid`（该列按既有值保留，不伪造）；`self_acceptance` / `owner_unknown` 不放宽；`open` / `in_progress` / `reopen` 不能直接 done（`invalid_transition`）。
+- 独立性与槽位：门禁判定人槽位仍必须存在（`reviewer_uid_required` / `qa_uid_required`），`maintainer` 旁路判定时 `decided_by` 记实际下判人，不冒用槽位持有人。
+- **独立 `reopen` 状态（0.5.4 新增）**：`issues.status='reopen'` 是一个独立持久化状态（与 §3.2.1 既定目标模型一致）。Review / QA `rework`、完成确认打回、`append_task` 自动重开的落点统一是 `reopen`（不再直接落 `in_progress`）；`reopen_count + 1`、旧门禁 `pass` 失效、`resolved_at_ms` 保留等既有语义不变。`reopen` 不能直接 `done`。
+  - `reopen -> in_progress`（start）与 `reopen -> resolved`（resolve）：`developer` 且是当前 `issues.assignee` 或持该 Issue 下任一活跃 Task claim（沿用 `issue:start_own` / `issue:resolve_own`）；`maintainer` / `owner` 不受限；`resolve` 仍走完成守卫（Task 全 `resolved` + 必需联调 Gate `pass`）。
+  - **打回（reopen）**（同样先原路径、后被「你不是这条确认链上的人」拒绝时兜底）：
+    - `resolved -> reopen`：`developer` 且是当前 `issues.reviewer_uid`（`issue:reopen_reviewer`）；`maintainer` / `owner` 不受限（`issue:reopen_maintainer`）；`reason` 仍必填。
+    - `reviewed -> reopen`：`developer` 且是当前 `issues.qa_uid`（`issue:reopen_qa`）；`maintainer` / `owner` 不受限；`reason` 仍必填。
+    - `accepted -> reopen`：保持现有 Verifier / 人类 Issue owner 路径不变（**不**开放责任身份分支）。
+  - 审计：`issue.reopened` 事件的 payload 与回执带 `authz_action`（`issue:confirm_verifier` / `issue:reopen_reviewer` / `issue:reopen_qa` / `issue:reopen_maintainer`）与 `reopened_by`。
+- 比较的是**生效身份**（`acting_as` 生效后的 subject uid）；`acting_as` 的授权 / owner 天花板校验仍先走。`refused` / `archive` 不在本次范围。
+- 词表：`open` 的 `available_actions` 增加 `resolve`（`lifecycle_vocabulary`）；新增 `reopen` 状态（`start` / `resolve`，无 `confirm`）；`resolved` / `reviewed` / `accepted` 上 `reopen` 动作的目标状态改为 `reopen`；仍不按授权过滤（读面不预判）。
+- 审计：门禁判定 200 回执与事件 payload 带 `authz_action`（`issue:gate_decide` / `issue:review_own` / `issue:qa_own`）；完成确认事件带 `authz_action`（`issue:confirm_verifier` / `issue:confirm_owner` / `issue:confirm_maintainer`）与 `confirmed_by`。
+- 授权穷尽性：`issue:review_own` / `issue:qa_own` 进 `ACTION_MIN_ROLE`（developer）、`OWN_CONDITION_ACTIONS`、`SLOT_RESPONSIBILITY_ACTIONS`（`issues.reviewer_uid` / `issues.qa_uid`）与 `grant_policy`（`task:work` / `task:work:owner`）。
 
 错误码：
 
@@ -654,7 +674,7 @@ maintainer；body 白名单六字段，未知字段 400 `unknown_body_field`，�
   的 holder；developer 档、授权域 `task:work`(+`:owner`)，与 `issue:resolve_own` 同口径）。
 - **只有非终态 Issue 可追加**：`done` / `closed` / `archived` ⇒ 409 `issue_terminal`
   （hint：新建 Issue 并引用原 Issue）。`resolved` 可追加，且**同事务**
-  `resolved -> in_progress` 自动重开：`reopen_count + 1`、`revision + 1`、
+  `resolved -> reopen` 自动重开：`reopen_count + 1`、`revision + 1`、
   **保留**历史 `resolved_at_ms`（历史事实不改写），事件 `issue.reopened`
   （payload `reason="task_appended"` + 新 task id/key），响应 `reopened=true`。
 - Task 编号走 052 的 `allocate_task_key`（同事务取号，失败整笔回滚不占号；
@@ -663,7 +683,7 @@ maintainer；body 白名单六字段，未知字段 400 `unknown_body_field`，�
   `title` / `assignee` / `depends_on` / `issue_status_before` / `issue_reopened` /
   `authz_action`）。
 - **`reviewed` / `accepted` 上追加同样自动重开（054 落地后已接线）**：与 `resolved` 相同
-  在同一事务回 `in_progress`（`reopen_count + 1`、`revision + 1`）⇒ 交付快照前进、旧快照上的
+  在同一事务回 `reopen`（`reopen_count + 1`、`revision + 1`）⇒ 交付快照前进、旧快照上的
   Review / QA `pass` 全部失效（不删结论行，见 `commands.append_task` 内注记）；
   `done` / `closed` / `archived` 仍是 409 `issue_terminal`。
 

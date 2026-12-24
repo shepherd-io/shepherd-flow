@@ -47,8 +47,15 @@ from . import gate_results
 from . import issue_gates
 from .lifecycle_actions import CODE_INVALID_TRANSITION
 
-#: 执行完成的前置状态（``open`` / ``assigned`` 不得直接跳到 ``resolved``）。
+#: 执行完成的常驻前置状态。
 STATUS_IN_PROGRESS = "in_progress"
+#: 0.5.4 · #406：``open`` 也可以直接收口到 ``resolved``（仍是「direct resolve」，
+#: 但完成守卫一字不放宽 —— Task 未完成 / 联调 Gate 未过照样拒）。``assigned`` 不在内。
+STATUS_OPEN = "open"
+#: 0.5.4 · #406：库中若存在独立的 ``reopen`` 状态（历史 / 自定义生命周期），按
+#: ``in_progress`` 同语义处理 —— 也能被 assignee / claim 持有人 / maintainer 收口。
+STATUS_REOPEN = "reopen"
+_RESOLVE_FROM_STATUSES: tuple[str, ...] = (STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_REOPEN)
 #: 执行完成的落点（**不是** ``done``）。
 STATUS_RESOLVED = "resolved"
 #: 历史完成态：只读保留，本模块不再写它。
@@ -225,12 +232,12 @@ def _resolve_body(
             legacy=current == STATUS_LEGACY_DONE,
         )
 
-    if current != STATUS_IN_PROGRESS:
-        # 写面必须遵守读面承诺的 available_actions：open / assigned 只能先 start，
-        # 不能凭“没有 Task 就空真满足”直接跳到 resolved。
+    if current not in _RESOLVE_FROM_STATUSES:
+        # 写面必须遵守读面承诺的 available_actions：``open`` / ``in_progress`` 可以收口；
+        # ``assigned`` 等其它状态没有 resolve 动作，不能凭「没有 Task 就空真满足」跳过去。
         raise CompletionError(
             CODE_INVALID_TRANSITION,
-            f"只有 in_progress 能收口为 resolved（当前 {current or '-'}）",
+            f"只有 {'/'.join(_RESOLVE_FROM_STATUSES)} 能收口为 resolved（当前 {current or '-'}）",
             story_id=sid,
             status=current,
             surface=surface,

@@ -308,8 +308,15 @@ def authorize_decider(
     *,
     actor_uid: str,
     actor_owner_uid: str = "",
+    maintainer_bypass: bool = False,
 ) -> str:
     """判「这个人能不能判这道门禁」；返回该门禁的判定人 uid。
+
+    ``maintainer_bypass``（0.5.4 · #406）：调用方已确认 actor 在项目里是
+    **maintainer / owner 角色** —— 门禁判定的责任身份对维护者及以上不设限
+    （不必是当前 ``reviewer_uid`` / ``qa_uid``）；此时 ``decided_by`` 记 actor 本人，
+    **不**冒用槽位上那个人的身份。槽位本身仍必须存在（``*_uid_required`` 不变），
+    与经办人的独立性判据（``self_review`` / ``self_qa``）也不变。
 
     Raises:
         IssueGateError: ``reviewer_uid_required`` / ``qa_uid_required`` /
@@ -325,12 +332,14 @@ def authorize_decider(
             f"门禁没有指定判定人（{slot_column(gate_key)} 为空）",
             gate_key=gate_key,
         )
-    if slot != actor:
+    if not maintainer_bypass and slot != actor:
         code = CODE_NOT_REVIEWER if gate_key == GATE_REVIEW else CODE_NOT_QA
         label = "Review" if gate_key == GATE_REVIEW else "QA"
         raise IssueGateError(
             code, f"只有当前 {label} 判定人能判这道门禁", gate_key=gate_key, decider_uid=slot
         )
+    # 谁在判：责任身份分支（槽位持有人）记槽位；维护者旁路记 actor 本人。
+    decider = actor if maintainer_bypass else slot
 
     assignee_uid = _text(row, "assignee")
     if not assignee_uid:
@@ -341,10 +350,10 @@ def authorize_decider(
             missing="assignee",
         )
     submitter_owner = authz.owner_uid_of(assignee_uid, conn=conn)
-    decider_owner = str(actor_owner_uid or "").strip() or authz.owner_uid_of(slot, conn=conn)
+    decider_owner = str(actor_owner_uid or "").strip() or authz.owner_uid_of(decider, conn=conn)
     decision = authz.acceptance_independence(
         subjects.AuthzSubject(assignee_uid, submitter_owner),
-        subjects.AuthzSubject(slot, decider_owner),
+        subjects.AuthzSubject(decider, decider_owner),
     )
     if not decision.allowed:
         if decision.code == authz.CODE_SELF_ACCEPTANCE_DENIED:
@@ -358,10 +367,10 @@ def authorize_decider(
             message,
             gate_key=gate_key,
             assignee_uid=assignee_uid,
-            decider_uid=slot,
+            decider_uid=decider,
             reason=decision.detail,
         )
-    return slot
+    return decider
 
 
 # ── 结论存储（只追加）────────────────────────────────────────────────────
