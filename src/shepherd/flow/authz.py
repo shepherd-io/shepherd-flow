@@ -663,6 +663,10 @@ def _holds_active_claim(
     return row is not None
 
 
+#: 公开别名（0.6.0 · #407 M1b）：``controller`` 的 ``handler`` 角色判定复用同一口径。
+holds_active_claim = _holds_active_claim
+
+
 def _is_task_assignee(
     conn: sqlite3.Connection | None, task_id: str, issue_id: str, uid: str
 ) -> bool:

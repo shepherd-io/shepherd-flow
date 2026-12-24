@@ -3645,6 +3645,20 @@ def set_story_owner(story_id: str, owner: str) -> bool:
         ((owner or "").strip(), story_id),
     )
     changed = cur.rowcount > 0
+    if changed:
+        # 0.6.0 · #407 M1b：``issue_owner`` 角色双写（转让 = 单值覆盖）
+        from . import _sqlite_guard as _guard
+        from . import status_policy as _status_policy
+
+        _status_policy.set_role(
+            conn,
+            str(story_id),
+            _status_policy.ROLE_ISSUE_OWNER,
+            str(owner or "").strip(),
+            source="explicit",
+            assigned_by=str(owner or "").strip(),
+            assigned_at_ms=_guard.now_ms(),
+        )
     conn.commit()
     conn.close()
     return changed

@@ -38,6 +38,7 @@ from shepherd.flow import pagination
 from shepherd.flow import task_keys as task_key_store
 from shepherd.flow import task_lifecycle as task_lifecycle_store
 from shepherd.flow import phase_graph
+from shepherd.flow import status_policy
 from shepherd.flow import subscriptions as subscription_policy
 from shepherd.flow import versions as version_store
 
@@ -337,8 +338,9 @@ def _issue_row(
         "business_line_digest": _text("business_line_digest"),
         # 该状态允许的迁移动作（状态级；能不能由**这个人**做，由写入时判）。
         # 054：新增 review / qa：门禁动作挂状态，能不能判由写路径按策略判。
-        "available_actions": lifecycle_vocab.actions_for_status(
-            str(row["status"] or "")
+        # 0.6.0 · #407 M1b：可执行动作取自该 Issue 的**迁移策略**（默认策略 = 词表）。
+        "available_actions": _available_actions(
+            conn, issue_id, str(row["status"] or "")
         ),
         # 036：active 主 Flow 投影（没有 ⇒ None）。调用方**不需要**自己从绑定历史里
         # 猜主次 —— 「谁最后写的谁就是主」正是要被消灭的歧义。
@@ -349,6 +351,42 @@ def _issue_row(
             _gate_view_fields(conn, row, issue_id) if conn is not None else {}
         ),
     }
+
+
+def _workflow_policy_key_of(conn: sqlite3.Connection, issue_id: str) -> str:
+    """Issue 的 ``workflow_policy_key``（老库缺列 / 查不到 ⇒ ``default``）。"""
+    if "workflow_policy_key" not in guard.table_columns(conn, "issues"):
+        return "default"
+    try:
+        found = conn.execute(
+            "SELECT workflow_policy_key FROM issues WHERE id = ?", (str(issue_id or ""),)
+        ).fetchone()
+    except sqlite3.Error:
+        return "default"
+    if found is None:
+        return "default"
+    return str(found[0] or "").strip() or "default"
+
+
+def _available_actions(
+    conn: sqlite3.Connection | None, issue_id: str, status: str
+) -> list[dict[str, Any]]:
+    """``available_actions``：该状态在该 Issue 策略下的可用动作（0.6.0 · #407 M1b）。
+
+    没有连接 ⇒ 退回静态词表（老读路径）；策略坏配置 ⇒ 空清单（fail closed：读面不
+    承诺任何写不进去的动作）。默认策略下逐项等于 ``lifecycle_vocabulary``。
+    """
+    if conn is None:
+        return lifecycle_vocab.actions_for_status(status)
+    row = {
+        "id": str(issue_id or ""),
+        "status": status,
+        "workflow_policy_key": _workflow_policy_key_of(conn, issue_id),
+    }
+    try:
+        return status_policy.actions_for_row(conn, row)
+    except status_policy.PolicyError:
+        return []
 
 
 def _gate_row_view(row: sqlite3.Row) -> dict[str, Any]:
