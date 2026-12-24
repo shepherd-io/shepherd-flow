@@ -309,6 +309,7 @@ def authorize_decider(
     actor_uid: str,
     actor_owner_uid: str = "",
     maintainer_bypass: bool = False,
+    role_authorized: bool | None = None,
 ) -> str:
     """判「这个人能不能判这道门禁」；返回该门禁的判定人 uid。
 
@@ -317,6 +318,11 @@ def authorize_decider(
     （不必是当前 ``reviewer_uid`` / ``qa_uid``）；此时 ``decided_by`` 记 actor 本人，
     **不**冒用槽位上那个人的身份。槽位本身仍必须存在（``*_uid_required`` 不变），
     与经办人的独立性判据（``self_review`` / ``self_qa``）也不变。
+
+    ``role_authorized``（0.6.0 · #407 M1b）：调用方（``status_policy`` 策略引擎）
+    已判过**角色矩阵**（``issue_roles`` 的 OR 匹配 / ``allow_any_developer`` /
+    maintainer 旁路）。给 ``None`` = 没有策略上下文（直接调用生命周期服务的老
+    调用点）⇒ 逐字保持 0.5.4 口径：只认槽位持有人（或 ``maintainer_bypass``）。
 
     Raises:
         IssueGateError: ``reviewer_uid_required`` / ``qa_uid_required`` /
@@ -332,14 +338,19 @@ def authorize_decider(
             f"门禁没有指定判定人（{slot_column(gate_key)} 为空）",
             gate_key=gate_key,
         )
-    if not maintainer_bypass and slot != actor:
+    if role_authorized is None:
+        allowed = bool(maintainer_bypass) or slot == actor
+    else:
+        allowed = bool(role_authorized) or bool(maintainer_bypass)
+    if not allowed:
         code = CODE_NOT_REVIEWER if gate_key == GATE_REVIEW else CODE_NOT_QA
         label = "Review" if gate_key == GATE_REVIEW else "QA"
         raise IssueGateError(
             code, f"只有当前 {label} 判定人能判这道门禁", gate_key=gate_key, decider_uid=slot
         )
-    # 谁在判：责任身份分支（槽位持有人）记槽位；维护者旁路记 actor 本人。
-    decider = actor if maintainer_bypass else slot
+    # 谁在判：策略引擎放行（角色持有人 / 维护者旁路）记 actor 本人 —— 默认矩阵里
+    # 角色持有人就是槽位持有人，与 0.5.4 的 ``slot`` 逐字相同；不冒用别人的身份。
+    decider = actor if (maintainer_bypass or role_authorized is not None) else slot
 
     assignee_uid = _text(row, "assignee")
     if not assignee_uid:

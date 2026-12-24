@@ -86,6 +86,7 @@ from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import phase_graph
 from shepherd.flow import projects as project_store
+from shepherd.flow import status_policy
 from shepherd.flow import story_switch
 from shepherd.flow import subscriptions as subscription_policy
 from shepherd.flow import task_keys as task_key_store
@@ -756,6 +757,9 @@ _HTTP_STATUS: dict[str, int] = {
     flow_lifecycle.CODE_REVIEWER_UID_REQUIRED: 409,
     flow_lifecycle.CODE_QA_UID_REQUIRED: 409,
     flow_lifecycle.CODE_REVIEW_NOT_PASSED: 409,
+    # 0.6.0 · #407 M1b · 状态迁移策略引擎
+    status_policy.CODE_FORBIDDEN_ROLE: 403,
+    status_policy.CODE_WORKFLOW_CONFIG_INVALID: 409,
     CODE_INTERNAL_ERROR: 500,
 }
 
@@ -1100,6 +1104,93 @@ def _effective_uid(subject: subjects.Subject) -> str:
     return subject.uid
 
 
+def _apply_policy_condition(
+    conn: sqlite3.Connection,
+    own: subjects.Subject,
+    own_action: str,
+    *,
+    issue_id: str,
+    condition_uid: str,
+    effect: str,
+    to_status: str,
+    now_ms: int,
+) -> tuple[subjects.Subject, str]:
+    """developer 通道的 Issue 角色条件（0.6.0 · #407 M1b）：**只问策略引擎**。
+
+    默认矩阵下逐项等于 0.5.4 的 ``authz.own_condition``：``handler``（assignee /
+    活跃 claim）→ start / resolve；``reviewer``（reviewer_uid）→ review；``qa``
+    （qa_uid）→ qa。自定义策略下的角色 OR 匹配（``issue_roles`` 优先）与
+    ``allow_any_developer`` 在这里生效；坏配置 ⇒ ``workflow_config_invalid``（fail
+    closed，不回落旧条件层）。
+    """
+    try:
+        row = conn.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row is None:
+        # 行不存在：这之后的 404 才是它的拒绝；这里不假造「角色不匹配」。
+        return own, own_action
+    try:
+        decision = status_policy.decide_developer(
+            conn,
+            row,
+            effect=effect,
+            to_status=to_status,
+            effective_uid=condition_uid,
+            project_role="developer",
+            now_ms=now_ms,
+            union_on_missing=True,
+        )
+    except status_policy.PolicyError as exc:
+        denied = replace(
+            own,
+            checks=own.checks
+            + (
+                subjects.Check(
+                    subjects.LEVEL_PROJECT_AUTHORIZED,
+                    False,
+                    exc.code,
+                    str(exc) or "workflow policy config invalid",
+                    # 可定位：`condition` 指明失败的是 Issue 角色条件层，
+                    # `policy_error` 保留策略校验细节（fail closed，不回落旧条件）。
+                    {
+                        "action": own_action,
+                        "condition": "issue_role",
+                        "policy_condition": "issue_role",
+                        "policy_error": exc.detail,
+                    },
+                ),
+            ),
+        )
+        return denied, ""
+    if decision.allowed:
+        return own, decision.authz_action or own_action
+    denied = replace(
+        own,
+        checks=own.checks
+        + (
+            subjects.Check(
+                subjects.LEVEL_PROJECT_AUTHORIZED,
+                False,
+                decision.code or subjects.CODE_FORBIDDEN_ROLE,
+                decision.message or f"action={own_action} 的 Issue 角色条件不满足",
+                # 拒绝审计细节与 0.5.4 兼容：`condition` 仍是 own_or_assignee
+                # （消费方按它检索拒绝理由）；策略层的细分信息另挂在
+                # policy_condition / decision.detail（policy_key / transition_key /
+                # allowed_roles / role_key 等）。
+                {
+                    **decision.detail,
+                    "action": own_action,
+                    "condition": "own_or_assignee",
+                    "policy_condition": "issue_role",
+                    **({"role_key": decision.role_key} if decision.role_key else {}),
+                },
+            ),
+        ),
+    )
+    return denied, ""
+
+
 def _verify_role_or_own(
     credential: subjects.Credential | None,
     conn: sqlite3.Connection,
@@ -1111,6 +1202,8 @@ def _verify_role_or_own(
     own_action: str,
     account: subjects.Account | None = None,
     task_id: str = "",
+    policy_effect: str = "",
+    policy_to_status: str = "",
 ) -> tuple[subjects.Subject, str]:
     """角色门槛优先；角色不足时回落到 own/assignee 条件层（#265）。
 
@@ -1151,6 +1244,19 @@ def _verify_role_or_own(
     condition_uid = own.uid
     if own.acting_as == grant_policy.ACTING_AS_OWNER and own.owner_uid:
         condition_uid = own.owner_uid
+    if policy_effect:
+        # 0.6.0 · #407 M1b：状态迁移的 Issue 角色条件改由**策略引擎**判（唯一判定面）；
+        # 非状态迁移（assign / 标题 / append_task / cancel）仍走 authz.own_condition。
+        return _apply_policy_condition(
+            conn,
+            own,
+            own_action,
+            issue_id=issue_id,
+            condition_uid=condition_uid,
+            effect=policy_effect,
+            to_status=policy_to_status,
+            now_ms=now_ms,
+        )
     decision = authz.own_condition(
         condition_uid, project_id, own_action, issue_id=issue_id, conn=conn,
         now_ms=now_ms, task_id=task_id,
@@ -1693,6 +1799,18 @@ def create_issue(
                 ),
             )
             issue_key = issue_store.assign_issue_key(conn, story_id, project_s)
+
+            # 0.6.0 · #407 M1b：Issue 角色双写（``issue_roles`` 是读面优先源，旧列保留）
+            status_policy.sync_created_issue_roles(
+                conn,
+                story_id,
+                assignee=str(assignee or ""),
+                owner=owner_s,
+                reviewer=role_targets.get("reviewer_uid", ""),
+                qa=role_targets.get("qa_uid", ""),
+                assigned_by=subject.uid,
+                assigned_at_ms=now,
+            )
 
             # 🔴 主绑定与 Issue **同一事务**（036 · 阶段 2）：传了 flow 就必须恰好一条
             # ``primary`` 绑定。任一步失败 ⇒ 整笔 ROLLBACK（_transaction 负责），
@@ -5308,6 +5426,16 @@ def assign_issue(
             )
             if int(updated.rowcount or 0) == 0:
                 return _fail(CODE_VERSION_CONFLICT, "Issue 在判定后被改动", current_revision=current)
+            # 0.6.0 · #407 M1b：handler 角色双写（空 target ⇒ 清角色行）
+            status_policy.set_role(
+                conn,
+                issue_s,
+                status_policy.ROLE_HANDLER,
+                target,
+                source="explicit",
+                assigned_by=str(getattr(subject, "uid", "") or ""),
+                assigned_at_ms=now if target else 0,
+            )
             _emit(
                 conn,
                 "issue.assigned" if target else "issue.unassigned",
@@ -5349,6 +5477,14 @@ def assign_issue(
 # ══════════════════════════════════════════════════════════════════════════
 # ①c update_issue（Issue 内容 / 类型编辑 —— #43 + #47）
 # ══════════════════════════════════════════════════════════════════════════
+
+
+#: 0.6.0 · #407 M1b：Issue 责任槽位列 → ``workflow_roles.key``（双写映射；没有对应
+#: 内置角色的字段（``verifier_uid``）不在表内 ⇒ ``set_role`` 忽略）。
+_WORKFLOW_ROLE_BY_SLOT_FIELD: dict[str, str] = {
+    "reviewer_uid": status_policy.ROLE_REVIEWER,
+    "qa_uid": status_policy.ROLE_QA,
+}
 
 
 def update_issue(
@@ -5683,6 +5819,19 @@ def update_issue(
             if int(updated.rowcount or 0) == 0:
                 return _fail(
                     CODE_VERSION_CONFLICT, "Issue 在判定后被改动", current_revision=current
+                )
+
+            # 0.6.0 · #407 M1b：责任槽位 → ``issue_roles`` 双写（reviewer_uid / qa_uid 是
+            # ``workflow_roles`` 的内置角色；``verifier_uid`` 不是角色，set_role 自行跳过）
+            for field, (_before, target) in role_changes.items():
+                status_policy.set_role(
+                    work,
+                    internal_id,
+                    _WORKFLOW_ROLE_BY_SLOT_FIELD.get(field, ""),
+                    target,
+                    source="explicit",
+                    assigned_by=subject.uid,
+                    assigned_at_ms=now,
                 )
 
             if type_changed:
@@ -10499,6 +10648,9 @@ def start(
                 issue_id=story_s,
                 role_action="task:update_status",
                 own_action="issue:start_own",
+                # 0.6.0 · #407 M1b：developer 通道的 Issue 角色条件走策略引擎（start 迁移）
+                policy_effect=status_policy.EFFECT_START,
+                policy_to_status="in_progress",
             )
             if not subject.verified:
                 return _from_subject(subject)
@@ -10639,6 +10791,9 @@ def complete(
                 issue_id=story_s,
                 role_action="task:update_status",
                 own_action="issue:resolve_own",
+                # 0.6.0 · #407 M1b：developer 通道的 Issue 角色条件走策略引擎（resolve 迁移）
+                policy_effect=status_policy.EFFECT_RESOLVE,
+                policy_to_status="resolved",
             )
             if not subject.verified:
                 return _from_subject(subject)
@@ -10997,6 +11152,13 @@ def gate_decision(
                     issue_id=story_s,
                     role_action="issue:gate_decide",
                     own_action=f"issue:{key}_own",
+                    # 0.6.0 · #407 M1b：门禁角色条件走策略引擎（review_pass / qa_pass）
+                    policy_effect=(
+                        status_policy.EFFECT_REVIEW_PASS
+                        if key == "review"
+                        else status_policy.EFFECT_QA_PASS
+                    ),
+                    policy_to_status="reviewed" if key == "review" else "accepted",
                 )
             else:
                 subject, authz_action = _verify(

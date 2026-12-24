@@ -45,6 +45,7 @@ from . import _sqlite_guard as guard
 from . import gate as _gate
 from . import gate_results
 from . import issue_gates
+from . import status_policy
 from .lifecycle_actions import CODE_INVALID_TRANSITION
 
 #: 执行完成的常驻前置状态。
@@ -232,16 +233,24 @@ def _resolve_body(
             legacy=current == STATUS_LEGACY_DONE,
         )
 
-    if current not in _RESOLVE_FROM_STATUSES:
-        # 写面必须遵守读面承诺的 available_actions：``open`` / ``in_progress`` 可以收口；
-        # ``assigned`` 等其它状态没有 resolve 动作，不能凭「没有 Task 就空真满足」跳过去。
+    # 0.6.0 · #407 M1b：能收口的状态**只问策略引擎**（默认矩阵 = open/in_progress/reopen；
+    # `assigned` 等其它状态没有 resolve 边 ⇒ invalid_transition）。坏配置 fail closed。
+    try:
+        status_policy.require_transition(
+            conn,
+            _gate_row(conn, sid),
+            effect=status_policy.EFFECT_RESOLVE,
+            to_status=STATUS_RESOLVED,
+        )
+    except status_policy.PolicyError as exc:
         raise CompletionError(
-            CODE_INVALID_TRANSITION,
-            f"只有 {'/'.join(_RESOLVE_FROM_STATUSES)} 能收口为 resolved（当前 {current or '-'}）",
+            exc.code,
+            str(exc),
             story_id=sid,
             status=current,
             surface=surface,
-        )
+            **exc.detail,
+        ) from exc
 
     # ① 进 resolved 守卫（036 阶段 4）：Task 全完成 + 必需联调 Gate 全 pass。
     #    **必须先问它**：下面 release_gate 通过时会签发一次性 token，凭证只该为

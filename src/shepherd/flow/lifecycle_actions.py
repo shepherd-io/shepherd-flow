@@ -50,6 +50,7 @@ from . import gate as _gate
 from . import gate_results
 from . import issue_gates
 from . import lifecycle_policy
+from . import status_policy
 from . import subjects
 
 # ── 状态名（默认生命周期版本的 state_key；历史 done/archived 兼容）──────────
@@ -147,6 +148,8 @@ _ROW_COLUMNS: tuple[tuple[str, str], ...] = (
     ("owner", "'' AS owner"),
     ("user_id", "'' AS user_id"),
     ("project_id", "'' AS project_id"),
+    # 062（0.6.0 · #407 M1a/M1b）：Issue 级迁移策略 key（老库缺列 ⇒ 空串 ⇒ 默认策略）
+    ("workflow_policy_key", "'' AS workflow_policy_key"),
     ("completion_policy", "'' AS completion_policy"),
     ("verifier_uid", "'' AS verifier_uid"),
     # 054（0.4.0）：Issue 级 Review / QA 门禁槽位与策略覆盖（老库缺列 ⇒ 空串 / inherit）
@@ -490,23 +493,56 @@ _CONFIRM_IDENTITY_CODES: frozenset[str] = frozenset(
 
 
 def confirmation_responsibility(
-    row: sqlite3.Row, *, effective_uid: str, project_role: str
-) -> str:
-    """完成确认的**责任身份**分支（0.5.4 · #406）：返回 authz_action，空串 = 不走这一支。
+    conn: sqlite3.Connection | None,
+    row: sqlite3.Row,
+    *,
+    effective_uid: str,
+    project_role: str,
+    status: str = "",
+) -> tuple[str, bool]:
+    """完成确认的**责任身份**分支：返回 ``(authz_action, cross_gate)``，空串 = 不走这一支。
 
-    - maintainer / owner 项目角色 → ``issue:confirm_maintainer``（不受责任身份限制）；
-    - developer 且是 ``issues.owner``（需求所有者）→ ``issue:confirm_owner``；
+    判定读**唯一**的策略引擎（0.6.0 · #407 M1b）：默认矩阵逐项等于 0.5.4。
+
+    - maintainer / owner 项目角色 → ``issue:confirm_maintainer``（``cross_gate=True``，
+      不受责任身份与门禁顺序限制；不可配置关闭）；
+    - developer 且是 ``issues.owner``（需求所有者）→ ``issue:confirm_owner``
+      （``cross_gate=True``：0.5.4 既有路径，逐字保留）；
+    - developer 且持有当前 confirm 迁移边配置的任一角色（``issue_roles`` 优先，兼容旧列
+      / 活跃 claim；默认矩阵是 ``issue_owner`` / ``pm``）→ 角色命中的 ``authz_action``
+      （``cross_gate=False``：**不越闸**，仍须过 ``_confirm_ready_statuses``）；
+    - ``allow_any_developer=1`` 的 confirm 边同理（``cross_gate=False``，不越闸）；
     - 其余（含 reporter / 空 project_role）→ 空串：退回原 Verifier / 人类 owner 路径。
     """
     role = str(project_role or "").strip().lower()
     if authz.ROLE_ORDER.get(role, 0) >= authz.ROLE_ORDER["maintainer"]:
-        return AUTHZ_CONFIRM_MAINTAINER
-    if role == "developer":
-        owner = _text(row, "owner")
-        target = str(effective_uid or "").strip()
-        if owner and target and owner == target:
-            return AUTHZ_CONFIRM_OWNER
-    return ""
+        return AUTHZ_CONFIRM_MAINTAINER, True
+    if role != "developer":
+        return "", False
+    target = str(effective_uid or "").strip()
+    if not target:
+        return "", False
+    owner = _text(row, "owner")
+    if owner and owner == target:
+        return AUTHZ_CONFIRM_OWNER, True
+    current = str(status or _status_of(row)).strip().lower()
+    transitions = status_policy.transitions_for_effect(conn, row, status_policy.EFFECT_CONFIRM)
+    if current and current not in TERMINAL_STATUSES:
+        matched = tuple(t for t in transitions if t.from_status == current)
+        if matched:
+            transitions = matched
+    for transition in transitions:
+        decision = status_policy.evaluate_transition(
+            conn,
+            row,
+            transition,
+            effective_uid=target,
+            project_role=role,
+            now_ms=guard.now_ms(),
+        )
+        if decision.allowed:
+            return decision.authz_action, False
+    return "", False
 
 
 #: 完成确认可以打回（``-> reopen``）的三个**完成前**状态（0.4.0 · 054；
@@ -629,14 +665,12 @@ def start_issue(
 
     row = _require_row(conn, sid)
     status = _status_of(row)
-    if status not in (STATUS_OPEN, STATUS_REOPEN):
-        raise LifecycleError(
-            CODE_INVALID_TRANSITION,
-            f"只有 open / reopen 能开始执行（当前 {status or '-'}）",
-            story_id=sid,
-            status=status,
-            allowed=[STATUS_OPEN, STATUS_REOPEN],
+    try:
+        transition = status_policy.require_transition(
+            conn, row, effect=status_policy.EFFECT_START, to_status=STATUS_IN_PROGRESS
         )
+    except status_policy.PolicyError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
     current_rev = _check_expected_revision(row, expected_revision, sid=sid)
 
     # 主 Flow 不是「开始」的前置条件；有就记进事件，没有就留空。
@@ -672,6 +706,8 @@ def start_issue(
             "primary_flow": str(primary.get("flow") or ""),
             "primary_binding_id": primary.get("id"),
             "authz_action": str(authz_action or ""),
+            "policy_key": transition.policy_key,
+            "transition_key": transition.transition_key,
         },
         now_ms=when,
         audit_actor_uid=actor_audit_uid,
@@ -737,9 +773,12 @@ def confirm_done(
     current_rev = _check_expected_revision(row, expected_revision, sid=sid)
     verified_at = int(now_ms if now_ms is not None else guard.now_ms())
     effective = str(effective_uid or "").strip() or actor
-    branch = confirmation_responsibility(
-        row, effective_uid=effective, project_role=project_role
-    )
+    try:
+        branch, cross_gate = confirmation_responsibility(
+            conn, row, effective_uid=effective, project_role=project_role, status=status
+        )
+    except status_policy.PolicyError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
 
     if status == STATUS_DONE:
         if _same_confirmation(
@@ -766,6 +805,23 @@ def confirm_done(
         )
     _guard_not_terminal(row, action="done")
 
+    # 0.6.0 · #407 M1b：确认迁移边必须存在于该 Issue 的策略（默认矩阵与 0.5.4 一致：
+    # resolved / reviewed / accepted 各有一条 confirm）。坏了 ⇒ fail closed。
+    try:
+        confirm_transition = status_policy.find_transition(
+            conn, row, effect=status_policy.EFFECT_CONFIRM, to_status=STATUS_DONE
+        )
+    except status_policy.PolicyError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+    if confirm_transition is None and not (branch and cross_gate):
+        raise LifecycleError(
+            CODE_INVALID_TRANSITION,
+            f"策略里当前状态 {status or '-'} 没有 confirm 迁移边",
+            status=status,
+            policy_key=status_policy.policy_key_of(row),
+            effect=status_policy.EFFECT_CONFIRM,
+        )
+
     # 授权顺序（0.5.4 · #406）：**先原路径**（Verifier / 人类 owner，语义逐字不变），
     # 被「你不是这个确认人」挡下时才用责任身份分支（owner / maintainer）兜底 ——
     # 与 commands._verify_role_or_own 的「角色档优先、条件层兜底」同一风格。
@@ -789,8 +845,10 @@ def confirm_done(
             policy = effective_completion_policy(row)
             verifier = _text(row, "verifier_uid")
             authz_action = branch
-    elif branch and status in _PRE_TERMINAL_STATUSES:
+    elif branch and cross_gate and status in _PRE_TERMINAL_STATUSES:
         # 责任身份分支覆盖门禁顺序：owner / maintainer 可直接从任一完成前状态进 done。
+        # 0.6.0：跨门禁只给固定保留的 issue_owner / maintainer；配置来的角色（pm /
+        # allow_any_developer）**不越闸**（cross_gate=False）。
         policy = effective_completion_policy(row)
         verifier = _text(row, "verifier_uid")
         authz_action = branch
@@ -894,29 +952,51 @@ def confirm_done(
 # ── ② 打回：resolved|reviewed|accepted -> reopen ────────────────────────
 
 def reopen_responsibility(
-    row: sqlite3.Row, *, effective_uid: str, project_role: str, status: str
+    conn: sqlite3.Connection | None,
+    row: sqlite3.Row,
+    *,
+    effective_uid: str,
+    project_role: str,
+    status: str,
 ) -> str:
-    """打回（reopen）的**责任身份**分支（0.5.4 · #406）：返回 authz_action，空串 = 不走这一支。
+    """打回（reopen）的**责任身份**分支：返回 authz_action，空串 = 不走这一支。
 
-    - ``accepted -> reopen``：**不走**责任身份分支（保持原 Verifier / 人类 owner 路径）；
+    判定读**唯一**的策略引擎（0.6.0 · #407 M1b），默认矩阵逐项等于 0.5.4：
+
+    - ``accepted -> reopen``：**固定原路径**（不读取任何配置 —— 安全边界）；
     - maintainer / owner 项目角色 ⇒ ``issue:reopen_maintainer``（不受责任身份限制）；
-    - ``resolved`` 上 developer 且是当前 ``reviewer_uid`` ⇒ ``issue:reopen_reviewer``；
-    - ``reviewed`` 上 developer 且是当前 ``qa_uid`` ⇒ ``issue:reopen_qa``。
+    - ``resolved`` / ``reviewed`` 上 developer 按当前 ``reopen`` 迁移边配置的角色 OR
+      匹配（默认：``resolved`` → ``reviewer``、``reviewed`` → ``qa``；``issue_roles``
+      优先，兼容旧列 / 活跃 claim）。
     """
     if status == STATUS_ACCEPTED:
         return ""
     role = str(project_role or "").strip().lower()
     if authz.ROLE_ORDER.get(role, 0) >= authz.ROLE_ORDER["maintainer"]:
         return AUTHZ_REOPEN_MAINTAINER
-    if role == "developer":
-        target = str(effective_uid or "").strip()
-        if not target:
-            return ""
-        if status == STATUS_RESOLVED and _text(row, "reviewer_uid") == target:
-            return AUTHZ_REOPEN_REVIEWER
-        if status == STATUS_REVIEWED and _text(row, "qa_uid") == target:
-            return AUTHZ_REOPEN_QA
-    return ""
+    if role != "developer":
+        return ""
+    target = str(effective_uid or "").strip()
+    if not target:
+        return ""
+    transition = status_policy.find_transition(
+        conn,
+        row,
+        effect=status_policy.EFFECT_REOPEN,
+        to_status=STATUS_REOPEN,
+        from_status=status,
+    )
+    if transition is None:
+        return ""
+    decision = status_policy.evaluate_transition(
+        conn,
+        row,
+        transition,
+        effective_uid=target,
+        project_role=role,
+        now_ms=guard.now_ms(),
+    )
+    return decision.authz_action if decision.allowed else ""
 
 
 def reopen_resolved(
@@ -963,21 +1043,32 @@ def reopen_resolved(
     row = _require_row(conn, sid)
     status = _status_of(row)
     _guard_not_terminal(row, action="reopen")
-    if status not in _PRE_TERMINAL_STATUSES:
-        raise LifecycleError(
-            CODE_INVALID_TRANSITION,
-            f"只有 {'/'.join(_PRE_TERMINAL_STATUSES)} 能打回（当前 {status or '-'}）",
-            status=status,
-        )
+    if status == STATUS_ACCEPTED:
+        # ``accepted -> reopen``：固定原路径（不读取配置角色 / any_developer）。
+        pass
+    else:
+        try:
+            status_policy.require_transition(
+                conn, row, effect=status_policy.EFFECT_REOPEN, to_status=STATUS_REOPEN
+            )
+        except status_policy.PolicyError as exc:
+            raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
     current_rev = _check_expected_revision(row, expected_revision, sid=sid)
     evidence_ref = _evidence_ref(evidence)
     when = int(now_ms if now_ms is not None else guard.now_ms())
     snapshot_before = issue_gates.snapshot_ref_of(row)
 
     effective = str(effective_uid or "").strip() or actor
-    branch = reopen_responsibility(
-        row, effective_uid=effective, project_role=project_role, status=status
-    )
+    try:
+        branch = reopen_responsibility(
+            conn,
+            row,
+            effective_uid=effective,
+            project_role=project_role,
+            status=status,
+        )
+    except status_policy.PolicyError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
     authz_action = AUTHZ_CONFIRM_VERIFIER
     try:
         policy, verifier = _authorize_confirmation(
@@ -1146,15 +1237,18 @@ def gate_decision(
             policy=info["policy"],
             source=info["source"],
         )
-    allowed = issue_gates.GATE_ENTRY_STATUSES[key]
-    if status not in allowed:
-        raise LifecycleError(
-            CODE_INVALID_TRANSITION,
-            f"{label} 门禁要求状态 {'/'.join(allowed)}（当前 {status or '-'}）",
-            gate_key=key,
-            status=status,
-            allowed=list(allowed),
+    # 0.6.0 · #407 M1b：入口状态 / 目标状态都来自**策略引擎**（唯一判定面）。
+    # 默认矩阵下逐项等价：review 只从 resolved 出发；qa 从 resolved / reviewed 出发。
+    gate_effect = (
+        status_policy.EFFECT_REVIEW_PASS if key == issue_gates.GATE_REVIEW else status_policy.EFFECT_QA_PASS
+    )
+    gate_target = STATUS_REVIEWED if key == issue_gates.GATE_REVIEW else STATUS_ACCEPTED
+    try:
+        transition = status_policy.require_transition(
+            conn, row, effect=gate_effect, to_status=gate_target
         )
+    except status_policy.PolicyError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
     if key == issue_gates.GATE_QA and status == STATUS_RESOLVED and plan["review"]["required"]:
         # 顺序门禁：Review 生效时不能跳过它直接判 QA（设计 §3.2 不允许的迁移）。
         raise LifecycleError(
@@ -1171,13 +1265,43 @@ def gate_decision(
     try:
         # 责任身份比对的是**生效身份**（acting_as=owner ⇒ 归属人），审计 actor 仍是原主体。
         responder = str(effective_uid or "").strip() or actor
+        role_authorized: bool | None = None
+        if str(project_role or "").strip():
+            access = status_policy.evaluate_transition(
+                conn,
+                row,
+                transition,
+                effective_uid=responder,
+                project_role=project_role,
+                now_ms=when,
+            )
+            if not access.allowed:
+                deny_code = (
+                    CODE_NOT_REVIEWER if key == issue_gates.GATE_REVIEW else CODE_NOT_QA
+                )
+                raise LifecycleError(
+                    access.code or deny_code,
+                    access.message or "当前 Issue 角色不允许这道门禁判定",
+                    gate_key=key,
+                    transition_key=transition.transition_key,
+                    policy_key=transition.policy_key,
+                    **access.detail,
+                )
+            role_authorized = True
+            if not act_authz:
+                act_authz = access.authz_action
+            maintainer_bypass = access.via == "maintainer"
+        else:
+            # 老调用点（拿不到 project_role）：逐字保持 0.5.4 口径 —— 只认槽位持有人。
+            maintainer_bypass = _is_maintainer_role(project_role)
         decider = issue_gates.authorize_decider(
             conn,
             row,
             key,
             actor_uid=responder,
             actor_owner_uid=actor_owner_uid,
-            maintainer_bypass=_is_maintainer_role(project_role),
+            maintainer_bypass=maintainer_bypass,
+            role_authorized=role_authorized,
         )
     except issue_gates.IssueGateError as exc:
         raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
