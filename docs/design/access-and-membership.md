@@ -84,8 +84,8 @@ curl -X POST http://127.0.0.1:8767/v1/auth/exchange \
 
 ```bash
 curl http://127.0.0.1:8767/v1/identities/<uid> -H "Authorization: Bearer ***"
-# 已开通 → {exists:true, kind, status, handle, display_name, nickname, owner_uid, owner_display_name, bindings:[...]}
-# 从未开通 → {exists:false, status:"never_provisioned", owner_uid:"", owner_display_name:"", nickname:""}
+# 已开通 → {exists:true, kind, status, handle, display_name, nickname, owner_uid, owner_display_name, owner_nickname, bindings:[...]}
+# 从未开通 → {exists:false, status:"never_provisioned", owner_uid:"", owner_display_name:"", owner_nickname:"", nickname:""}
 ```
 
 **纯读**：不创建身份、绑定、凭据或会话（账本缺失 / 无表按 `exists:false` 处理，
@@ -97,6 +97,13 @@ curl http://127.0.0.1:8767/v1/identities/<uid> -H "Authorization: Bearer ***"
 revoked / unbound / 人类 / app / 不存在 ⇒ 两个字段都是空串，且响应形状始终带这两个字段。
 数据源是 active `agent_ownership`，不回退到 legacy `agent_keys.owner_uid` 自述。
 归属申请明细与 `grants` 仍是 owner-only（见 [agent-ownership](agent-ownership.md) §六.1）。
+
+**owner 展示名 `owner_nickname`（#397）**：同一投影恒带 `owner_nickname`（owner 的
+`identities.nickname`），与 `owner_display_name` 同一行、**同一次查询**取回（不为每个
+agent / owner 再读一次）。有 active owner 的 agent 才有值，其余（无 active owner /
+revoked / unbound / 人类 / app / 不存在 / 老库缺 `nickname` 列）都是空串，键恒定存在。
+`owner_display_name` 语义不变；客户端 owner 标签的展示顺序是
+**`owner_nickname` → `owner_display_name`**（与 `nickname` → `display_name` 同一条规则）。
 
 **展示名 `nickname`（#386）**：`GET /v1/identities/{uid}` 与批量解析每项恒带
 `nickname`（`exists:false` 最小投影也给空串）。消费语义：**展示优先 `nickname`，为空

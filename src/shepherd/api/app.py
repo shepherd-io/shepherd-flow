@@ -1138,8 +1138,12 @@ class ApiApp:
         #377（D2）：``kind == "agent"`` 且 ``agent_ownership`` 为 **active** 时，
         响应带 ``owner_uid`` 与 ``owner_display_name``（owner 的
         ``identities.display_name``）；其余情况两者都是空串。**所有已登录调用者**
-        都可读（不按项目 / 调用者裁剪），但只有这两个字段 —— 归属申请明细、
+        都可读（不按项目 / 调用者裁剪），但只有这几个字段 —— 归属申请明细、
         grants 仍在原有的 owner-only 端点上。
+
+        #397：同一投影还带 ``owner_nickname``（owner 的 ``identities.nickname``，
+        与 ``owner_display_name`` **同一次查询**取回）；无 active owner / 非 agent
+        ⇒ 空串，键恒定存在。``owner_display_name`` 语义不变。
         """
         del request_id
         return _json(200, self._identity_projections([uid])[0])
@@ -1151,7 +1155,11 @@ class ApiApp:
         字符串；重复 uid 去重并保留首次出现顺序；非法输入一律 400。响应
         ``{"identities": [...]}`` 与请求去重后顺序逐项对齐，每项与
         ``GET /v1/identities/{uid}`` 同形状（含 ``owner_uid`` /
-        ``owner_display_name``），不存在者给 ``exists:false`` 最小投影。
+        ``owner_display_name`` / ``owner_nickname``），不存在者给 ``exists:false``
+        最小投影。
+
+        #397：owner 的 ``display_name`` + ``nickname`` 一次查回（每批一条查询，
+        不随 agent / owner 数增长）。
 
         只读：不建库、不建身份、不写库；不走写侧审批 / 幂等。
         """
@@ -1184,10 +1192,13 @@ class ApiApp:
 
         数据源全部**只读**（不建库、不建表、不写库）：身份行 + 有效账号绑定来自
         身份账本；``owner_uid`` 只取 active ``agent_ownership``（``bindings_of``），
-        ``owner_display_name`` 取 owner 的 ``identities.display_name``。**不回退**
+        ``owner_display_name`` 取 owner 的 ``identities.display_name``、``owner_nickname``
+        取 owner 的 ``identities.nickname``（#397；两者由
+        :func:`identity_ownership.identity_names_of` **一次查询**取回）。**不回退**
         到 legacy ``agent_keys.owner_uid`` 自述。账本 / 表 / uid 缺失一律按
-        ``exists:false`` 最小投影，不猜不伪造。``nickname``（#386）每项恒带
-        （最小投影给空串）：展示优先 nickname，为空回落 ``display_name``。
+        ``exists:false`` 最小投影，不猜不伪造。``nickname``（#386）与
+        ``owner_nickname``（#397）每项恒带（最小投影给空串）：展示优先 nickname，
+        为空回落 display_name。
         """
         from shepherd import identity
         from shepherd import identity_store as id_store
@@ -1216,7 +1227,7 @@ class ApiApp:
             for uid, binding in ownerships.items()
             if str(binding.status or "").lower() == "active" and binding.owner_uid
         }
-        owner_names = ownership.display_names_of(owners.values()) if owners else {}
+        owner_names = ownership.identity_names_of(owners.values()) if owners else {}
 
         projections: list[dict[str, Any]] = []
         for raw in uids:
@@ -1230,12 +1241,15 @@ class ApiApp:
                         "bindings": [],
                         "owner_uid": "",
                         "owner_display_name": "",
+                        # #397：最小投影也带 owner_nickname（空串）—— 形状恒定。
+                        "owner_nickname": "",
                         # #386：最小投影也带 nickname（空串）—— 形状恒定。
                         "nickname": "",
                     }
                 )
                 continue
             owner_uid = owners.get(ident.uid, "")
+            owner_named = owner_names.get(owner_uid) if owner_uid else None
             projections.append(
                 {
                     "exists": True,
@@ -1256,7 +1270,8 @@ class ApiApp:
                         for b in bindings.get(ident.uid, [])
                     ],
                     "owner_uid": owner_uid,
-                    "owner_display_name": owner_names.get(owner_uid, "") if owner_uid else "",
+                    "owner_display_name": owner_named.display_name if owner_named else "",
+                    "owner_nickname": owner_named.nickname if owner_named else "",
                 }
             )
         return projections

@@ -499,11 +499,28 @@ def _request_matches_status(request: OwnershipRequest, wanted: str, now: str) ->
     return effective == wanted
 
 
-def display_names_of(uids: Iterable[str], *, path: str | None = None) -> dict[str, str]:
-    """一批 uid 在身份账本里的 ``identities.display_name``（只读；查不到的**不在结果里**）。
+@dataclass(frozen=True)
+class IdentityNames:
+    """身份账本一行的两种展示名（``display_name`` + ``nickname``）。
 
-    #321：请求投影的 ``display_name`` 来源。只读且不建库 —— 账本 / 表 / 列 / uid
-    任一缺失都按「查不到」处理，调用方投影空串，**不伪造**一个看起来像名字的值。
+    #397：身份投影要同时给 owner 的 ``display_name`` 与 ``nickname``，两者都来自
+    ``identities`` 的**同一行** —— 一次查询取回，不为每个 agent 补读一次。
+    空串 = 该列缺失 / 值未设置，调用方照原样投影，不伪造。
+    """
+
+    display_name: str = ""
+    nickname: str = ""
+
+
+def identity_names_of(
+    uids: Iterable[str], *, path: str | None = None
+) -> dict[str, IdentityNames]:
+    """一批 uid 在身份账本里的 ``display_name`` + ``nickname``（只读；查不到的**不在结果里**）。
+
+    #397：:func:`display_names_of` 的 sibling —— 仍是一条 ``SELECT uid, … FROM
+    identities WHERE uid IN (…)``，只多读一列（不被调用的列不读）。列存在性逐列走
+    ``guard.table_columns``：老库缺 ``nickname`` ⇒ 按空串读（不建列、不 ALTER）；
+    账本 / 表 / 列 / uid 任一缺失都按「查不到」处理，调用方投影空串，**不伪造**。
     """
     from shepherd.flow import _sqlite_guard as guard
 
@@ -518,18 +535,40 @@ def display_names_of(uids: Iterable[str], *, path: str | None = None) -> dict[st
         if "uid" not in columns:
             return {}
         name_expr = "display_name" if "display_name" in columns else "''"
+        nick_expr = "nickname" if "nickname" in columns else "''"
         placeholders = ", ".join("?" for _ in wanted)
         try:
             rows = conn.execute(
-                f"SELECT uid, {name_expr} AS display_name FROM identities"
-                f" WHERE uid IN ({placeholders})",
+                f"SELECT uid, {name_expr} AS display_name, {nick_expr} AS nickname"
+                f" FROM identities WHERE uid IN ({placeholders})",
                 tuple(wanted),
             ).fetchall()
         except sqlite3.Error:  # 脏表按「查不到」处理，不打断读面
             return {}
-        return {str(row["uid"]): str(row["display_name"] or "") for row in rows}
+        return {
+            str(row["uid"]): IdentityNames(
+                display_name=str(row["display_name"] or ""),
+                nickname=str(row["nickname"] or ""),
+            )
+            for row in rows
+        }
     finally:
         guard.close_quietly(conn)
+
+
+def display_names_of(uids: Iterable[str], *, path: str | None = None) -> dict[str, str]:
+    """一批 uid 在身份账本里的 ``identities.display_name``（只读；查不到的**不在结果里**）。
+
+    #321：请求投影的 ``display_name`` 来源。只读且不建库 —— 账本 / 表 / 列 / uid
+    任一缺失都按「查不到」处理，调用方投影空串，**不伪造**一个看起来像名字的值。
+
+    #397：实现委托 :func:`identity_names_of`（同一次查询顺手读 ``nickname``），
+    入参、返回形状与语义逐字不变。
+    """
+    return {
+        uid: names.display_name
+        for uid, names in identity_names_of(uids, path=path).items()
+    }
 
 
 def display_name_of(uid: str, *, path: str | None = None) -> str:
@@ -1769,6 +1808,7 @@ __all__ = [
     "SYSTEM_ACTOR_KIND",
     "WRITE_IMPLIES_READ",
     "Grant",
+    "IdentityNames",
     "Ownership",
     "OwnershipError",
     "OwnershipRequest",
@@ -1781,6 +1821,7 @@ __all__ = [
     "grant_rows_of",
     "grants_of",
     "hash_token",
+    "identity_names_of",
     "is_agent",
     "load_binding",
     "load_grants",
