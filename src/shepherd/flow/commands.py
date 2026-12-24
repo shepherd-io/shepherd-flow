@@ -7107,6 +7107,7 @@ def record_task_resolved(
     actor_uid: str = "",
     actor_kind: str = "",
     actor_audit_uid: str = "",
+    actor_owner_uid: str = "",
     source: str = "progress",
     authz_action: str = "",
     request_id: str = "",
@@ -7155,6 +7156,9 @@ def record_task_resolved(
         handle=kind,
         # #393：真实操作者（代理调用时是 human；非代理时为空 ⇒ 审计列回落 uid）。
         actor_uid=str(actor_audit_uid or "").strip(),
+        # #398：责任主体（``acting_as=owner`` 时是 owner 的 uid）—— 事件列
+        # ``on_behalf`` 取它；空串 = 未登记（既有调用逐字不变）。
+        owner_uid=str(actor_owner_uid or "").strip(),
     )
     now = _now(now_ms)
     outcome: dict[str, Any] = {

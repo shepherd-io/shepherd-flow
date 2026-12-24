@@ -18,6 +18,7 @@ Actions:
 from __future__ import annotations
 
 from .tool_policy import CLASS_DISPATCH, CLASS_EXECUTE, RISK_RISKY_WRITE, declare
+from .issue import ACTING_AS_DEFAULT
 
 import json
 import logging
@@ -47,12 +48,26 @@ STORY_FLOW_ACTIONS: tuple[str, ...] = ("start", "progress", "advance", "complete
 
 
 # ── action=start ────────────────────────────────────────────────────
-async def start_handler(story_id: str) -> str:
+async def start_handler(story_id: str, acting_as: str = ACTING_AS_DEFAULT) -> str:
     """把 Issue 从待办推进到执行态（``open -> in_progress``）。
 
     与 ``advance`` 的所有权闸一致：开始执行是调度动作，只随 Story 所有权。
     Flow 不是「开始」的前置条件：没有主 Flow 也可以表示「已开始」。
+
+    Args:
+        story_id: Story ID 或 ``KEY-123``
+        acting_as: ``self``（默认）| ``owner`` —— 身份维度（#398）。``owner`` 时整条
+            ``start`` 转交命令层 ``flow.commands.start``（同一条命令、同一个授权 /
+            项目角色 / owner 天花板判据、同一套审计）；被拒不回落 self。
     """
+    from .issue import normalize_acting_as
+
+    dimension, acting_as_error = normalize_acting_as(
+        acting_as, action="start", supported=STORY_FLOW_ACTIONS,
+    )
+    if acting_as_error:
+        return acting_as_error
+
     try:
         ensure_schema()
     except Exception:
@@ -70,6 +85,9 @@ async def start_handler(story_id: str) -> str:
     refusal = _owner_gate(story_id)
     if refusal is not None:
         return refusal
+
+    if dimension == "owner":
+        return _start_as_owner(story_id)
 
     from ..flow import db as _db
     from ..flow import lifecycle_actions as _lifecycle
@@ -120,6 +138,7 @@ async def progress_handler(
     blockers: list[str] | None = None,
     artifacts: list[str] | None = None,
     estimated_remaining_minutes: int = 0,
+    acting_as: str = ACTING_AS_DEFAULT,
 ) -> str:
     """汇报 Task 进度 · Report task progress.
 
@@ -136,10 +155,21 @@ async def progress_handler(
         blockers: 阻塞项列表（非空时 Task 自动标 Blocked）
         artifacts: 产出物路径列表
         estimated_remaining_minutes: 预计剩余时间（分钟）
+        acting_as: ``self``（默认）| ``owner`` —— 身份维度（#398）：``owner`` 时先过
+            ``verified_subject(action='task:update_status')``（授权查 ``:owner`` 列 /
+            ``owner:delegate`` 开关、项目角色按 owner 算），落库时 ``on_behalf`` 记 owner
 
     Returns:
         JSON: ProgressReport {report_id, checkpoint_status, warnings}
     """
+    from .issue import normalize_acting_as
+
+    dimension, acting_as_error = normalize_acting_as(
+        acting_as, action="progress", supported=STORY_FLOW_ACTIONS,
+    )
+    if acting_as_error:
+        return acting_as_error
+
     try:
         ensure_schema()
     except Exception:
@@ -179,6 +209,19 @@ async def progress_handler(
     if len(summary) > 200:
         summary = summary[:197] + "..."
 
+    # ── 身份维度（#398）：owner ⇒ 先过命令层同一道门（授权 / 项目角色 / owner 天花板）
+    actor_owner_uid = ""
+    if dimension == "owner":
+        credential, owner_error = _owner_credential("汇报进度")
+        if owner_error:
+            return owner_error
+        _subject, owner_error = _owner_authorized(
+            credential, action="task:update_status", story_id=story_id,
+        )
+        if owner_error:
+            return owner_error
+        actor_owner_uid = _owner_on_behalf(credential)
+
     # Write progress log
     try:
         report = write_progress_log(
@@ -194,6 +237,8 @@ async def progress_handler(
             # 0.4.2 · #311：完成事件用汇报者作 actor（没身份时由命令层落 system）。
             actor_uid=_PROFILE or "agent",
             actor_kind="agent",
+            # #398：acting_as=owner ⇒ 事件列 on_behalf 记责任主体（self 时为空串）。
+            actor_owner_uid=actor_owner_uid,
         )
     except Exception as e:
         return json.dumps({"error": f"Failed to write progress: {e}"})
@@ -536,6 +581,193 @@ def _release_focus_after_resolve(story_id: str) -> bool:
     return True
 
 
+# ── 身份维度 · acting_as=owner（#398）──────────────────────────────────
+# 与 ``story`` 工具**共用同一个校验点**（``issue.normalize_acting_as``）与**同一个
+# 凭据构造入口**（``subjects.credential_for_profile``）：维度随凭据进同一套六级 gate
+# （凭据 → 账号 → 归属 → 授权（``:owner`` 列 / ``owner:delegate`` 开关）→ 项目角色
+# （按 owner 算）→ 任务级）。这里**不**跳过任何一级，也不复制「哪些 scope 够格」的表。
+#
+# 四个动作都走「凭据 → gate」：start / complete 直接转交命令层（``flow.commands.start``
+# / ``complete`` —— 同一条命令、同一个判据、同一套审计与幂等）；advance / progress 没有
+# 对应命令 ⇒ 用 ``verified_subject(action='task:update_status')`` 判同一道门，并把
+# ``on_behalf``（责任主体）随写入递下去。
+#
+# ⚠️ ``_owner_gate``（Story 所有权 / 分身不得调度）与这里**互相独立**：owner 维度
+# 说的是「授权按谁算」，不是「这条 Story 归谁调度」—— 两个门都要过。
+
+
+def _owner_refusal(code: str, reason: str, **extra: Any) -> str:
+    """owner 维度下的拒绝壳（与 ``_owner_gate`` 的回话同族：``refused`` + ``reason``）。"""
+    payload: dict[str, Any] = {
+        "rejected": True,
+        "refused": True,
+        "error": code,
+        "reason": reason,
+        "acting_as": "owner",
+    }
+    payload.update(extra)
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _owner_credential(verb: str) -> tuple[Any, str]:
+    """``acting_as=owner`` 的凭据 · owner-dimension credential for this tool.
+
+    身份取自本工具既有来源（``_PROFILE``，网关 ``set_profile`` 注入）—— 与留痕 actor
+    同一来源，**不取**工具参数；凭据构造走 ``subjects.credential_for_profile(...,
+    acting_as='owner')``（与 HTTP ``X-Shepherd-Acting-As: owner`` / ``story`` 工具
+    同一个入口）。任一步不成立 ⇒ fail closed（不猜 owner）。
+
+    Returns:
+        ``(credential, "")`` 或 ``(None, 拒绝 JSON)``。
+    """
+    from ..flow import subjects as flow_subjects
+
+    profile = (_PROFILE or "").strip()
+    if not profile:
+        return None, _owner_refusal(
+            "caller_unknown",
+            "caller_profile_missing",
+            message=(
+                f"无法确定调用者身份（{verb}）：acting_as=owner 需要可核对的调用方 "
+                "⇒ 不猜、不执行 · caller profile unknown, owner dimension unavailable"
+            ),
+            hint=(
+                "让网关注入 profile（set_profile）或改用默认 acting_as='self' · "
+                "use acting_as='self' when the caller profile is not declared."
+            ),
+        )
+    try:
+        credential = flow_subjects.credential_for_profile(profile, acting_as="owner")
+    except Exception as exc:  # noqa: BLE001 - 身份不可得 ⇒ 不猜
+        logger.warning("story_flow(owner): credential unavailable for %s: %s", profile, exc)
+        return None, _owner_refusal(
+            "identity_unresolved",
+            str(exc),
+            profile=profile,
+            message=f"调用者身份不可解析（profile={profile}）⇒ 不猜、不执行",
+        )
+    if credential is None or not credential.normalized_uid:
+        return None, _owner_refusal(
+            "identity_unresolved",
+            "identity_unresolved",
+            profile=profile,
+            message=f"调用者身份不可解析（profile={profile}）⇒ 不猜、不执行",
+        )
+    return credential, ""
+
+
+def _owner_authorized(
+    credential: Any,
+    *,
+    action: str,
+    story_id: str,
+) -> tuple[Any, str]:
+    """owner 维度 + 命令层同一个 action ⇒ ``(subject, "")`` / ``(None, 拒绝 JSON)``.
+
+    判据只有 ``subjects.verified_subject``（六级 gate 的唯一入口）：授权查 ``:owner``
+    列 / ``owner:delegate`` 开关、项目角色按 **owner** 算、owner 天花板照旧（``owner``
+    维度下角色本来就按 owner 判）、永不授予清单仍然生效。被拒不回落 ``self`` 重试。
+
+    只给 advance / progress 用 —— start / complete 直接转交命令层，判据由命令层自己走。
+    """
+    from ..flow import db as _flow_db
+    from ..flow import subjects as flow_subjects
+
+    try:
+        conn = _flow_db._connect()
+    except Exception as exc:  # noqa: BLE001 - 判不了 ⇒ fail closed
+        return None, _owner_refusal(
+            "authz_unavailable", str(exc), story_id=story_id, action=action,
+        )
+    try:
+        project = flow_subjects.project_of_story(conn, story_id)
+        subject = flow_subjects.verified_subject(
+            credential, conn=conn, project_id=project, action=action,
+        )
+    except Exception as exc:  # noqa: BLE001 - 同上
+        logger.warning("story_flow(owner): subject verification failed: %s", exc)
+        return None, _owner_refusal(
+            "authz_unavailable", str(exc), story_id=story_id, action=action,
+        )
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    if not subject.verified:
+        failed = subject.failed
+        return None, _owner_refusal(
+            subject.code or "unauthorized",
+            (failed.detail if failed is not None else "主体未通过核验"),
+            story_id=story_id,
+            action=action,
+            failed_level=subject.failed_level,
+            checks=[check.to_dict() for check in subject.checks],
+            hint=(
+                "acting_as=owner 仍然需要有效授权（:owner 作用域或 owner:delegate）、"
+                "项目角色与 owner 天花板；被拒不回落 self 重试 · "
+                "the owner dimension still needs a valid grant; no silent fallback to self."
+            ),
+        )
+    return subject, ""
+
+
+def _owner_on_behalf(credential: Any) -> str:
+    """留痕用的责任主体 uid（``on_behalf``）· the owner uid recorded on the event."""
+    return str(getattr(credential, "owner_uid", "") or "").strip()
+
+
+def _start_as_owner(story_id: str) -> str:
+    """``acting_as=owner`` 的 start · owner-dimension start = the command itself.
+
+    转交命令层 ``flow.commands.start``：授权 / 项目角色 / owner 天花板 / 幂等 / 审计
+    全部由那一条命令判，工具层不自己拼第二套（也不会绕过它）。
+    """
+    from ..flow import commands as flow_commands
+    from ..flow import db as _flow_db
+
+    credential, owner_error = _owner_credential("开始执行")
+    if owner_error:
+        return owner_error
+    result = flow_commands.start(credential, story_id=story_id)
+    if not result.ok:
+        data = dict(result.data or {})
+        return _owner_refusal(
+            result.code or "rejected",
+            str(data.get("message") or result.code or "start rejected"),
+            story_id=story_id,
+            http_status=result.http_status,
+            failed_level=data.get("failed_level", ""),
+            checks=data.get("checks"),
+            details=data,
+            hint=(
+                "acting_as=owner 仍然要过命令层的授权 / 项目角色 / owner 天花板；"
+                "被拒不回落 self 重试 · the owner dimension still goes through the "
+                "command's grant checks; no silent fallback to self."
+            ),
+        )
+    data = dict(result.data or {})
+    try:
+        primary = _flow_db.get_primary_flow(story_id)
+    except Exception:  # noqa: BLE001 - 读取失败不影响「已开始」这一事实
+        primary = None
+    return json.dumps(
+        {
+            "started": True,
+            "story_id": story_id,
+            "status": data.get("status", "in_progress"),
+            "previous_status": data.get("previous_status", ""),
+            "revision": data.get("revision", 0),
+            "changed": data.get("changed", True),
+            "primary_flow": primary,
+            "acting_as": "owner",
+            "on_behalf": _owner_on_behalf(credential),
+            "message": "▶️ 已开始执行 · now in progress",
+        },
+        ensure_ascii=False,
+    )
+
+
 def _owner_gate(story_id: str) -> str | None:
     """所有权闸（P0 · 设计 §L2.5）· Ownership gate for start / advance / complete.
 
@@ -573,7 +805,7 @@ def _notify(kind: str, story_id: str, data: dict | None = None) -> None:
 
 # ── action=advance ────────────────────────────────────
 
-async def advance_handler(story_id: str) -> str:
+async def advance_handler(story_id: str, acting_as: str = ACTING_AS_DEFAULT) -> str:
     """申请推进阶段 · Request phase advancement.
 
     LLM 完成当前 Phase 所有 Task 后调用。
@@ -585,10 +817,21 @@ async def advance_handler(story_id: str) -> str:
 
     Args:
         story_id: Story ID
+        acting_as: ``self``（默认）| ``owner`` —— 身份维度（#398）：``owner`` 时先过
+            ``verified_subject(action='task:update_status')``（授权 / 项目角色按 owner 算），
+            顺带开始时的留痕 ``on_behalf`` 记 owner；被拒不回落 self
 
     Returns:
         JSON: {advanced, from_phase, to_phase, ...} or {rejected, reason, missing}
     """
+    from .issue import normalize_acting_as
+
+    dimension, acting_as_error = normalize_acting_as(
+        acting_as, action="advance", supported=STORY_FLOW_ACTIONS,
+    )
+    if acting_as_error:
+        return acting_as_error
+
     try:
         ensure_schema()
     except Exception:
@@ -611,7 +854,18 @@ async def advance_handler(story_id: str) -> str:
     if refusal is not None:
         return refusal
 
-    # Save phase states BEFORE refresh to detect which phase just completed
+    # ── 身份维度（#398）：owner ⇒ 过命令层同一道门（授权 / 项目角色 / owner 天花板）
+    actor_owner_uid = ""
+    if dimension == "owner":
+        credential, owner_error = _owner_credential("推进阶段")
+        if owner_error:
+            return owner_error
+        _subject, owner_error = _owner_authorized(
+            credential, action="task:update_status", story_id=story_id,
+        )
+        if owner_error:
+            return owner_error
+        actor_owner_uid = _owner_on_behalf(credential)
     phases_before = get_story_phases(story_id)
     if not phases_before:
         return json.dumps({"error": f"Story {story_id} has no phases", "hint": "Create phases first"})
@@ -710,6 +964,7 @@ async def advance_handler(story_id: str) -> str:
                 story_id,
                 actor_uid=_PROFILE or "agent",
                 actor_kind="agent",
+                actor_owner_uid=actor_owner_uid,
                 surface="tools.story_flow.advance",
             )
 
@@ -842,6 +1097,7 @@ def _send_knocks(
 async def complete_handler(
     story_id: str,
     final_summary: str = "",
+    acting_as: str = ACTING_AS_DEFAULT,
 ) -> str:
     """申请完成 Story · Request story completion (L3 硬拦截).
 
@@ -863,10 +1119,21 @@ async def complete_handler(
     Args:
         story_id: Story ID
         final_summary: 最终总结（可选，≤500 字符）
+        acting_as: ``self``（默认）| ``owner`` —— 身份维度（#398）：``owner`` 时收口
+            转交命令层 ``flow.commands.complete``（同一条命令、同一个授权 / 项目角色 /
+            owner 天花板判据、同一套审计）；被拒不回落 self
 
     Returns:
         JSON: {completed, story_id, status: resolved, note} or {rejected|blocked, ...}
     """
+    from .issue import normalize_acting_as
+
+    dimension, acting_as_error = normalize_acting_as(
+        acting_as, action="complete", supported=STORY_FLOW_ACTIONS,
+    )
+    if acting_as_error:
+        return acting_as_error
+
     try:
         ensure_schema()
     except Exception:
@@ -887,6 +1154,13 @@ async def complete_handler(
     refusal = _owner_gate(story_id)
     if refusal is not None:
         return refusal
+
+    # ── 身份维度（#398）：owner ⇒ 收口转交命令层（凭据带 acting_as=owner）
+    credential = None
+    if dimension == "owner":
+        credential, owner_error = _owner_credential("完成")
+        if owner_error:
+            return owner_error
 
     refresh_phase_statuses(story_id)
 
@@ -929,68 +1203,114 @@ async def complete_handler(
             ensure_ascii=False,
         )
 
-    try:
-        resolved = _completion.resolve_issue(
-            story_id, surface="tools.story_flow.complete"
-        )
-    except _GateBlocked as blocked:
-        # 🚪 门禁（**阻断态**）：已完成但门禁不通过（missing_evidence / open_bug / …）。
-        # 智能体路径**不给覆盖口子** —— 覆盖是人类的动作（飞书 /archive <id> <原因>）。
-        gate_result = blocked.result
-        return json.dumps({
-            "completed": False,
-            "blocked": True,
-            "error": "gate_blocked",
-            "story_id": story_id,
-            "story_title": story.title,
-            "blocker_codes": list(gate_result.codes),
-            "blockers": [b.to_dict() for b in gate_result.blockers],
-            "can_override": bool(gate_result.can_override),
-            "hint": (
-                "A human can handle this explicitly (archive with a recorded reason). "
-                "AI cannot override the gate."
-            ),
-        }, ensure_ascii=False)
-    except _completion.CompletionError as e:
-        # 完成服务的前置条件不成立（story_not_found / issue_archived / version_conflict）
-        return json.dumps({
-            "completed": False,
-            "blocked": True,
-            "error": e.code,
-            "story_id": story_id,
-            "detail": e.detail,
-            "hint": (
-                "Re-read the issue before completing; an archived issue must be reopened "
-                "first. No AI override."
-            ),
-        }, ensure_ascii=False)
-    except Exception as e:
-        # 036 阶段 4：进 ``resolved`` 被守卫拒绝（Task 未全完成 / 联调 Gate 未过）。
-        # 结构化返回，不把「执行没做完」伪装成「系统出错」——智能体的下一步不同。
-        blocked_code = getattr(e, "code", "")
-        if isinstance(blocked_code, str) and blocked_code in (
-            "tasks_not_resolved",
-            "integration_gate_required",
-            "integration_gate_failed",
-            "flow_binding_unresolved",
-        ):
+    if credential is not None:
+        # ── acting_as=owner（#398）：收口走命令层 ``flow.commands.complete`` ——
+        #    与 ``_completion.resolve_issue`` 同一个完成服务 + 命令层的授权 / 项目
+        #    角色 / owner 天花板 / 幂等 / 审计（on_behalf=owner）。被拒不回落 self。
+        from ..flow import commands as flow_commands
+
+        result = flow_commands.complete(credential, story_id=story_id)
+        if not result.ok:
+            data = dict(result.data or {})
+            code = result.code or "rejected"
+            if code == "gate_blocked":
+                return json.dumps({
+                    "completed": False,
+                    "blocked": True,
+                    "error": "gate_blocked",
+                    "story_id": story_id,
+                    "story_title": story.title,
+                    "blocker_codes": list(data.get("blocker_codes") or []),
+                    "blockers": list(data.get("blockers") or []),
+                    "can_override": bool(data.get("can_override", False)),
+                    "acting_as": "owner",
+                    "hint": (
+                        "A human can handle this explicitly (archive with a recorded reason). "
+                        "AI cannot override the gate."
+                    ),
+                }, ensure_ascii=False)
             return json.dumps({
                 "completed": False,
                 "blocked": True,
-                "error": blocked_code,
+                "rejected": True,
+                "refused": True,
+                "error": code,
                 "story_id": story_id,
-                "detail": getattr(e, "detail", {}) or {},
+                "story_title": story.title,
+                "failed_level": data.get("failed_level", ""),
+                "checks": data.get("checks"),
+                "detail": data,
+                "acting_as": "owner",
                 "hint": (
-                    "The bound flow version's gate declarations cannot be resolved "
-                    "(template missing / unparsable / digest drift); fail-closed. "
-                    "Fix the template or rebind the primary flow. No AI override."
-                    if blocked_code == "flow_binding_unresolved"
-                    else "Execution is not finished yet. Resolve every task, then get the "
-                    "flow's integration gate decided (pass) before resolving the issue. "
-                    "No AI override."
+                    "acting_as=owner 仍然要过命令层的授权 / 项目角色 / owner 天花板与完成"
+                    "守卫；被拒不回落 self 重试 · the owner dimension still goes through "
+                    "the command's grant checks and completion guards; no fallback to self."
                 ),
             }, ensure_ascii=False)
-        return json.dumps({"error": f"Failed to update story status: {e}"})
+        resolved = dict(result.data or {})
+    else:
+        try:
+            resolved = _completion.resolve_issue(
+                story_id, surface="tools.story_flow.complete"
+            )
+        except _GateBlocked as blocked:
+            # 🚪 门禁（**阻断态**）：已完成但门禁不通过（missing_evidence / open_bug / …）。
+            # 智能体路径**不给覆盖口子** —— 覆盖是人类的动作（飞书 /archive <id> <原因>）。
+            gate_result = blocked.result
+            return json.dumps({
+                "completed": False,
+                "blocked": True,
+                "error": "gate_blocked",
+                "story_id": story_id,
+                "story_title": story.title,
+                "blocker_codes": list(gate_result.codes),
+                "blockers": [b.to_dict() for b in gate_result.blockers],
+                "can_override": bool(gate_result.can_override),
+                "hint": (
+                    "A human can handle this explicitly (archive with a recorded reason). "
+                    "AI cannot override the gate."
+                ),
+            }, ensure_ascii=False)
+        except _completion.CompletionError as e:
+            # 完成服务的前置条件不成立（story_not_found / issue_archived / version_conflict）
+            return json.dumps({
+                "completed": False,
+                "blocked": True,
+                "error": e.code,
+                "story_id": story_id,
+                "detail": e.detail,
+                "hint": (
+                    "Re-read the issue before completing; an archived issue must be reopened "
+                    "first. No AI override."
+                ),
+            }, ensure_ascii=False)
+        except Exception as e:
+            # 036 阶段 4：进 ``resolved`` 被守卫拒绝（Task 未全完成 / 联调 Gate 未过）。
+            # 结构化返回，不把「执行没做完」伪装成「系统出错」——智能体的下一步不同。
+            blocked_code = getattr(e, "code", "")
+            if isinstance(blocked_code, str) and blocked_code in (
+                "tasks_not_resolved",
+                "integration_gate_required",
+                "integration_gate_failed",
+                "flow_binding_unresolved",
+            ):
+                return json.dumps({
+                    "completed": False,
+                    "blocked": True,
+                    "error": blocked_code,
+                    "story_id": story_id,
+                    "detail": getattr(e, "detail", {}) or {},
+                    "hint": (
+                        "The bound flow version's gate declarations cannot be resolved "
+                        "(template missing / unparsable / digest drift); fail-closed. "
+                        "Fix the template or rebind the primary flow. No AI override."
+                        if blocked_code == "flow_binding_unresolved"
+                        else "Execution is not finished yet. Resolve every task, then get the "
+                        "flow's integration gate decided (pass) before resolving the issue. "
+                        "No AI override."
+                    ),
+                }, ensure_ascii=False)
+            return json.dumps({"error": f"Failed to update story status: {e}"})
 
     if len(final_summary) > 500:
         final_summary = final_summary[:497] + "..."
@@ -1077,6 +1397,7 @@ async def handler(
     artifacts: list[str] | None = None,
     estimated_remaining_minutes: int = 0,
     final_summary: str = "",
+    acting_as: str = ACTING_AS_DEFAULT,
 ) -> str:
     """需求流程推进工具入口 · The single entry point of the ``story_flow`` tool.
 
@@ -1091,22 +1412,28 @@ async def handler(
         artifacts: progress —— 产出物路径列表
         estimated_remaining_minutes: progress —— 预计剩余时间
         final_summary: complete —— 最终总结（≤500 字符）
+        acting_as: ``self``（默认）| ``owner`` —— 身份维度（#398）。四个动作都真的走
+            凭据 / 命令层 ⇒ 都支持 ``owner``；非法取值 ⇒ ``invalid_acting_as``（不回落
+            self）。各 handler 自己校验（单一校验点，见 ``issue.normalize_acting_as``）。
     """
     act = (action or "").strip().lower()
 
     if act == "start":
-        return await start_handler(story_id=story_id)
+        return await start_handler(story_id=story_id, acting_as=acting_as)
     if act == "progress":
         return await progress_handler(
             story_id=story_id, task_id=task_id, status=status, summary=summary,
             completed_items=completed_items, current_item=current_item,
             blockers=blockers, artifacts=artifacts,
             estimated_remaining_minutes=estimated_remaining_minutes,
+            acting_as=acting_as,
         )
     if act == "advance":
-        return await advance_handler(story_id=story_id)
+        return await advance_handler(story_id=story_id, acting_as=acting_as)
     if act == "complete":
-        return await complete_handler(story_id=story_id, final_summary=final_summary)
+        return await complete_handler(
+            story_id=story_id, final_summary=final_summary, acting_as=acting_as,
+        )
 
     if not act:
         return f"[story_flow] ❌ 缺少 action · action is required（{' / '.join(STORY_FLOW_ACTIONS)}）"
@@ -1156,7 +1483,12 @@ STORY_FLOW_TOOL_DEF: dict[str, Any] = {
         "next phase\n"
         "- complete: 申请完成 Story（L3 硬拦截：所有 Task done + 有 progress_log "
         "+ 无未处理 Bug；不通过硬拒绝）· complete the Story\n\n"
-        "推进 / 完成属于**调度动作**：只有 Story 所有者（且必须是本体）可以做。"
+        "推进 / 完成属于**调度动作**：只有 Story 所有者（且必须是本体）可以做。\n\n"
+        "IDENTITY DIMENSION:\n"
+        "acting_as（可选，缺省 'self'）：'self' 以智能体自己行动；'owner' 代表责任主体"
+        "（项目的 owner）行动 —— 凭据带 acting_as=owner 进同一套六级 gate（授权查 :owner "
+        "组 / owner:delegate 开关、项目角色按 owner 算、审计 on_behalf=owner）。"
+        "四个动作都支持；取值不认识 ⇒ invalid_acting_as（不回落 self）。"
     ),
     "input_schema": {
         "type": "object",
@@ -1213,6 +1545,17 @@ STORY_FLOW_TOOL_DEF: dict[str, Any] = {
             "final_summary": {
                 "type": "string",
                 "description": "complete：最终总结（≤500 字符）· final summary",
+            },
+            "acting_as": {
+                "type": "string",
+                "enum": ["self", "owner"],
+                "description": (
+                    "身份维度（#398，可选，缺省 self）：self = 以智能体自己行动；"
+                    "owner = 代表责任主体（owner）行动（授权查 :owner 组 / owner:delegate、"
+                    "项目角色按 owner 算、审计 on_behalf=owner）。四个动作都支持；"
+                    "取值不认识 ⇒ invalid_acting_as（不回落 self）· identity dimension"
+                ),
+                "default": "self",
             },
         },
         "required": ["action"],

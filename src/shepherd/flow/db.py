@@ -4950,6 +4950,7 @@ def write_progress_log(
     estimated_remaining_minutes: int = 0,
     actor_uid: str = "",
     actor_kind: str = "",
+    actor_owner_uid: str = "",
 ) -> ProgressReport:
     """Write a progress report entry. Returns the created ProgressReport.
 
@@ -5040,6 +5041,8 @@ def write_progress_log(
                 summary=summary,
                 actor_uid=actor_uid,
                 actor_kind=actor_kind,
+                # #398：``acting_as=owner`` 时事件列 ``on_behalf`` 记责任主体。
+                actor_owner_uid=actor_owner_uid,
             )
             auto_resolved = bool(completion.get("auto_resolved"))
             auto_skipped = str(completion.get("auto_resolve_skipped") or "")

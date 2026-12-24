@@ -372,10 +372,31 @@ def profile_binding_facts(profile_id: str | None = None) -> tuple[str, str, int]
     )
 
 
-def credential_for_profile(profile_id: str | None = None) -> Credential:
-    """profile id → 完整 :class:`Credential`（① → ② 的组合，工具层用）。"""
+def credential_for_profile(
+    profile_id: str | None = None,
+    *,
+    acting_as: str = grant_policy.ACTING_AS_SELF,
+) -> Credential:
+    """profile id → 完整 :class:`Credential`（① → ② 的组合，工具层用）。
+
+    ``acting_as`` 是本次调用的**身份维度**（``self`` / ``owner``，缺省 ``self`` ——
+    与 HTTP 的 ``X-Shepherd-Acting-As`` 同一个语义，见 ``api/auth.py`` 与
+    docs/design/agent-ownership.md）：工具层（内建 story / story_flow 工具）以
+    ``owner`` 行动时把它随凭据递进同一套六级 gate，**不**另造一条判定路径。
+
+    ⚠️ 这里**只**做归一（去空白 / 小写），**不**拒非法取值 —— 「取值不认识 ⇒ 结构化
+    错误、不默默当 self」是调用方（工具参数校验）的责任：凭据层的
+    :attr:`Credential.normalized_acting_as` 会把空 / 未知归到 ``self``（不猜 owner，
+    那是提权方向），所以工具层必须先拒、再构造凭据。
+    """
     uid, owner_uid, revision = profile_binding_facts(profile_id)
-    return build_credential(uid=uid, owner_uid=owner_uid, authz_revision=revision)
+    return build_credential(
+        uid=uid,
+        owner_uid=owner_uid,
+        authz_revision=revision,
+        acting_as=grant_policy.normalize_acting_as(acting_as)
+        or grant_policy.ACTING_AS_SELF,
+    )
 
 
 @dataclass(frozen=True)
