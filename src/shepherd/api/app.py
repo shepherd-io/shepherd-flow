@@ -4072,7 +4072,8 @@ class ApiApp:
         """``POST /v1/issues/{issueId}/tasks`` —— 给非终态 Issue 追加 Task（201 / 400 / 403 / 404 / 409）。
 
         body 白名单：``title``（必填）/ ``phase``（可选，缺省用 / 建默认 ``Execution``
-        阶段）/ ``assignee`` / ``depends_on`` / ``idempotency_key``（请求头另有）。
+        阶段）/ ``assignee`` / ``role_key``（0.6.0 · #407 M2：Task 角色；缺省走 Issue 主
+        Flow 模板声明 / ``handler``）/ ``depends_on`` / ``idempotency_key``（请求头另有）.
         ``done`` / ``closed`` / ``archived`` ⇒ 409 ``issue_terminal``（提示新建 Issue
         并引用原 Issue）；``resolved`` / ``reviewed`` / ``accepted`` ⇒ 同事务自动
         reopen 到 ``reopen``。
@@ -4094,6 +4095,7 @@ class ApiApp:
             title=str(body.get("title") or ""),
             phase=str(body.get("phase") or ""),
             assignee=str(body.get("assignee") or ""),
+            role_key=str(body.get("role_key") or ""),
             depends_on=deps,
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
@@ -6970,6 +6972,8 @@ _APPENDED_TASK_FIELDS: tuple[str, ...] = (
     "sequence",
     "status",
     "assignee",
+    # 0.6.0 · #407 M2：Task 角色（缺省 handler；预设带入时 assignee 一并生效）
+    "role_key",
     "depends_on",
     "issue_status",
     "reopened",

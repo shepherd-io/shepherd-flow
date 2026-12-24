@@ -3072,8 +3072,13 @@ paths:
 
         - body：`title` 必填（≤ 200 字符）；`phase` 可选（按 id 或标题在**该 Issue 内**解析，
           缺省时复用 / 新建默认 `Execution` 阶段）；`assignee` 可选（非空 ⇒ 新 Task 直接
-          `assigned`，否则 `open`）；`depends_on` 可选（本 Issue 内的 task id / task_key，
+          `assigned`，否则 `open`）；`role_key` 可选（0.6.0 · #407 M2：缺省走 Issue 主 Flow
+          模板声明，再缺省 `handler`；未知角色 ⇒ 400 `invalid_workflow_config` /
+          `reason=unknown_role`）；`depends_on` 可选（本 Issue 内的 task id / task_key，
           未知或跨 Issue ⇒ 400 `depends_on_unknown`）；`Idempotency-Key` 走请求头。
+        - 预设带入（0.6.0 · #407 M2）：`assignee` 没传时按 `(Issue 业务线, role_key)` 的
+          角色预设带入（业务线优先于通用）；显式 `assignee` 优先；预设人员已不是项目成员
+          ⇒ 400 `invalid_workflow_config` / `reason=preset_member_required`（不落非成员）。
         - 权限：`task:update_status`（maintainer）**或** own 条件
           （`issue:append_task_own`：当前 Issue Assignee，或持有该 Issue 下任一活跃
           Task claim 的人；developer 档）。
@@ -3105,7 +3110,8 @@ paths:
         "400":
           description: >-
             参数非法（title_required / phase_not_found / depends_on_unknown /
-            unknown_body_field）
+            unknown_body_field / invalid_workflow_config：Task 角色未知 `unknown_role` 或
+            预设人员非项目成员 `preset_member_required`）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -7867,6 +7873,13 @@ components:
                     title: {type: string}
                     key: {type: string, description: 任务引用名（不填 = 序号）}
                     assignee: {type: string}
+                    role_key:
+                      type: string
+                      description: >-
+                        0.6.0 · #407 M2：Task 角色（可选；缺省走 flow 模板声明，再缺省
+                        `handler`）。`assignee` 缺省时按 `(business_line_key, role_key)`
+                        的角色预设带入；预设人员非项目成员 ⇒ 400 `invalid_workflow_config`
+                        （`reason=preset_member_required`）。
                     depends_on:
                       type: array
                       description: >-
@@ -8369,6 +8382,12 @@ components:
             resolve**）。历史 `done` 读作 `legacy_done`。终态不可再 claim、不可被交付
             验收改回 `resolved`（409 `task_terminal`）。
         assignee: {type: string}
+        role_key:
+          type: string
+          description: >-
+            Task 角色（0.6.0 · #407 M2）：缺省 `handler`（= 0.5.4 的「经办人」）。
+            按 `(business_line_key, role_key)` 的角色预设带入 assignee；0.6.0 不开放
+            Task 状态策略（Task 状态迁移仍走经办人路径）。
         revision: {type: integer}
         verified_delivery_id: {type: string}
         metadata: {type: object, additionalProperties: true}
@@ -8401,6 +8420,14 @@ components:
         assignee:
           type: string
           description: 可选的执行人 uid；非空 ⇒ 新 Task 直接 `assigned`，否则 `open`。
+        role_key:
+          type: string
+          description: >-
+            0.6.0 · #407 M2：Task 角色（缺省走 Issue 主 Flow 模板声明的
+            `process_contract.task_role`，再缺省 `handler`）。未知角色 ⇒ 400
+            `invalid_workflow_config`（`reason=unknown_role`）。没传 `assignee` 时按
+            `(Issue 业务线, role_key)` 的角色预设带入（业务线优先于通用）；预设人员已
+            不是项目成员 ⇒ 400 `invalid_workflow_config`（`reason=preset_member_required`）。
         depends_on:
           type: array
           items: {type: string}
@@ -8457,7 +8484,7 @@ components:
     AppendedTask:
       type: object
       required: [issue_id, task_id, task_key, phase_id, title, sequence, status, assignee,
-                 depends_on, issue_status, reopened, revision]
+                 role_key, depends_on, issue_status, reopened, revision]
       properties:
         issue_id: {type: string}
         task_id: {type: string}
@@ -8470,6 +8497,11 @@ components:
           enum: [open, assigned]
           description: 新 Task 的初始状态（给了 assignee ⇒ `assigned`，否则 `open`）
         assignee: {type: string}
+        role_key:
+          type: string
+          description: >-
+            0.6.0 · #407 M2：Task 角色（显式 > 主 Flow 模板声明 > `handler`）。
+            `assignee` 为空时按 `(业务线, role_key)` 的角色预设带入（带入后 `status=assigned`）。
         depends_on:
           type: array
           items: {type: string}
@@ -8735,6 +8767,9 @@ components:
         task_key: {type: string}
         status: {type: string}
         assignee: {type: string}
+        role_key:
+          type: string
+          description: "0.6.0 · #407 M2：Task 角色（缺省 handler）"
         now_ms: {type: integer}
         attempt_count: {type: integer}
         claim:
