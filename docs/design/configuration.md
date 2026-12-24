@@ -1195,6 +1195,14 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
   `service_unit install --profile <第一个漂移的> … --dry-run` 预览命令；`missing`
   （这个身份没有网关单元）只计数，不算漂移（是否该有归 `D1` 判）。**只读**，不改任何 unit。
 
+- **工作流配置单独成项**：`F5 工作流配置`（0.6.0 · #407）—— 读侧 fail closed 的告警面。
+  状态 / 角色 / 迁移策略是**数据行**配置，写侧校验拦不住的坏行（手工改库 / 半截事务 /
+  悬空引用）会让相关迁移全被 409 `workflow_config_invalid` 拒掉，但报错只在调用时出现。
+  判据委托 `shepherd.flow.workflow_config.config_inventory`（只读盘点：每份策略走一遍
+  `status_policy.load_policy`，再查预设 / 绑定 / `issue_roles` 的悬空引用与自建终态）；
+  发现坏行 ⇒ **WARN** + 点名 `<种类> <key>: <原因>` + 一条修法（重新保存策略 / 删坏绑定），
+  **不替人改库、永不 FAIL**；库或表不存在 ⇒ OK（内置默认策略即唯一口径）。
+
 验证：`pytest tests/test_install_doctor.py -q`（隔离 `HOME` + 临时 `--unit-dir` + 假 `systemctl`/`journalctl`；含「只读零足迹」「不打印凭据值」「缺 venv 也跑完」用例，以及 `B5 CLI 入口` 的 OK / WARN 两态）；`D8 部署与仓库` 的四态（一致 / 落后一个提交 / 部署目录非 git / `--repo` 显式）在 `tests/test_install_doctor_deploy_sync.py`（用例自己 clone 出「独立副本」，含「只读、不 fetch / merge」断言）；`D5b 播报解释器` 的四态（系统解释器 ⇒ WARN + 修法 / drop-in 覆盖 ⇒ OK / venv ⇒ OK / 判完 unit 逐字节不变）在 `tests/test_install_doctor_notify.py`；`D5c 单元产物` 的五态（一致 ⇒ OK / 历史命名 ⇒ WARN + `--dry-run` / **另一个 profile 的漂移也看得见** / 解释器漂移 / 逐字节不变）在 `tests/test_install_doctor_unit_drift.py`；`C11 明文凭据` 的六态（命中 ⇒ WARN 且值一个字都不打印 / `*_env` 引用键不算明文 / **另一个 profile 的明文也看得见** / 无框架解释器时降级仍给结论 / `model.max_tokens` 这类预算数字**不**误报（有解释器 + 降级两条路径各一态））在 `tests/test_install_doctor.py`。
 
 ### 7.7 工具输出的显示模式：`gateway.feishu.tool_display.mode`

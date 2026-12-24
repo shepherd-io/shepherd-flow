@@ -1038,16 +1038,31 @@ def actions_for_row(conn: sqlite3.Connection | None, row: Any) -> list[dict[str,
         if transition.from_status != current:
             continue
         action = ACTION_BY_EFFECT.get(transition.effect)
-        if not action:
+        if action:
+            out.append(
+                {
+                    "action": action,
+                    "to_status": transition.to_status,
+                    "requires_reason": bool(transition.require_reason),
+                    "requires_evidence": False,
+                }
+            )
             continue
-        out.append(
-            {
-                "action": action,
-                "to_status": transition.to_status,
-                "requires_reason": bool(transition.require_reason),
-                "requires_evidence": False,
-            }
-        )
+        if transition.effect == EFFECT_NORMAL:
+            # 0.6.0 · #407 M1c：``effect=normal`` 的自定义中间态迁移以**稳定
+            # ``transition_key`` 作为可执行 action 暴露（写入口：
+            # ``POST /v1/issues/{issueId}/transitions/{transition_key}``）。
+            # 默认策略没有 normal 边 ⇒ 读面仍逐项等于 ``lifecycle_vocabulary``。
+            out.append(
+                {
+                    "action": transition.transition_key,
+                    "to_status": transition.to_status,
+                    "requires_reason": bool(transition.require_reason),
+                    "requires_evidence": False,
+                    "effect": EFFECT_NORMAL,
+                    "custom": True,
+                }
+            )
     return out
 
 

@@ -176,6 +176,17 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/projects/{projectId}/subscriptions/{subscriptionId}/resume",
         "POST /v1/projects/{projectId}/subscriptions/{subscriptionId}/reset-cursor",
         "DELETE /v1/projects/{projectId}/subscriptions/{subscriptionId}",
+        # 0.6.0 · #407 M1c · 全局工作流配置（状态目录 / 角色目录 / 迁移策略 / 预设 / 项目绑定）
+        "POST /v1/workflow/statuses",
+        "PATCH /v1/workflow/statuses/{key}",
+        "DELETE /v1/workflow/statuses/{key}",
+        "POST /v1/workflow/roles",
+        "PATCH /v1/workflow/roles/{key}",
+        "DELETE /v1/workflow/roles/{key}",
+        "POST /v1/workflow/policies",
+        "PATCH /v1/workflow/policies/{policyKey}",
+        "PUT /v1/workflow/role-presets/{businessLineKey}/{roleKey}",
+        "PUT /v1/projects/{projectId}/workflow-bindings",
     }
 )
 
@@ -746,6 +757,58 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "DELETE",
         "/v1/projects/prj-missing/subscriptions/sub-1",
         None,
+    ),
+    # 0.6.0 · #407 M1c · 全局工作流配置：样例不带 If-Match ⇒ 400 if_match_required
+    # （不是 501）；正面语义由 tests/test_workflow_config_api.py 覆盖
+    "POST /v1/workflow/statuses": (
+        "POST",
+        "/v1/workflow/statuses",
+        {"key": "triage", "label": "Triage", "category": "todo", "reason": "sample"},
+    ),
+    "PATCH /v1/workflow/statuses/{key}": (
+        "PATCH",
+        "/v1/workflow/statuses/open",
+        {"label": "Open again", "reason": "sample"},
+    ),
+    "DELETE /v1/workflow/statuses/{key}": (
+        "DELETE",
+        "/v1/workflow/statuses/triage",
+        {"migrate_to": "open", "reason": "sample"},
+    ),
+    "POST /v1/workflow/roles": (
+        "POST",
+        "/v1/workflow/roles",
+        {"key": "tester", "label": "Tester", "reason": "sample"},
+    ),
+    "PATCH /v1/workflow/roles/{key}": (
+        "PATCH",
+        "/v1/workflow/roles/tester",
+        {"label": "Tester 2", "reason": "sample"},
+    ),
+    "DELETE /v1/workflow/roles/{key}": (
+        "DELETE",
+        "/v1/workflow/roles/tester",
+        {"mode": "unassign", "reason": "sample"},
+    ),
+    "POST /v1/workflow/policies": (
+        "POST",
+        "/v1/workflow/policies",
+        {"policy_key": "p1", "name": "P1", "transitions": [], "reason": "sample"},
+    ),
+    "PATCH /v1/workflow/policies/{policyKey}": (
+        "PATCH",
+        "/v1/workflow/policies/p1",
+        {"name": "P1 again", "reason": "sample"},
+    ),
+    "PUT /v1/workflow/role-presets/{businessLineKey}/{roleKey}": (
+        "PUT",
+        "/v1/workflow/role-presets/ops-check/reviewer",
+        {"assignee_uid": "uid-1", "reason": "sample"},
+    ),
+    "PUT /v1/projects/{projectId}/workflow-bindings": (
+        "PUT",
+        "/v1/projects/prj-1/workflow-bindings",
+        {"policy_key": "default", "reason": "sample"},
     ),
 }
 

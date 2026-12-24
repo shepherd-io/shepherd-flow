@@ -2621,7 +2621,11 @@ paths:
         - name: actionKey
           in: path
           required: true
-          schema: {type: string, enum: [start, resolve, confirm, reopen, review, qa]}
+          description: >-
+            内置动作（start / resolve / confirm / reopen / review / qa），或 0.6.0 ·
+            #407 M1c 起该项目策略里 `effect=normal` 自定义迁移的稳定 `transition_key`
+            （读面 `available_actions` 会把它列出来，带 `custom=true`）。
+          schema: {type: string}
         - $ref: "#/components/parameters/IdempotencyKey"
         - $ref: "#/components/parameters/IfMatch"
       requestBody:
@@ -5949,6 +5953,500 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/workflow:
+    get:
+      tags: [read]
+      summary: 全局工作流配置目录（状态 / 角色 / 预设 / 策略；0.6.0 · #407 M1c）
+      description: >-
+        全局配置**读面**（任意已认证调用者；配置是全局公共目录，不是某个项目的数据）。
+        返回状态目录、Issue 角色目录、角色预设与迁移策略（各带 `builtin` 标记）。
+        策略/状态表缺失的老库 ⇒ 回落内置 7 状态 / 5 角色 / 内置默认策略。
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowCatalog"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /v1/projects/{projectId}/workflow-bindings:
+    get:
+      tags: [read]
+      summary: 项目策略绑定清单（`issue_type × business_line_key → policy_key`）
+      description: >-
+        可见性同项目读（`issue:read`）：非成员 / 项目不存在 ⇒ 404 `project_not_found`
+        （不区分，避免探测）。绑定按 `issue_type` → `business_line_key` 排序。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectWorkflowBindings"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    put:
+      tags: [lifecycle]
+      summary: 项目策略绑定 upsert（maintainer / owner；0.6.0 · #407 M1c）
+      description: >-
+        只**选择**全局策略（不复制策略正文）：`issue_type × business_line_key → policy_key`。
+        `issue_type` 可写 `story` / `bug` / `*`；`business_line_key` 可写已定义业务线或 `*`
+        （解析优先级：exact×exact > exact×`*` > `*`×exact > `*`×`*` > 内置默认）。
+        Issue 创建时解析并**落库** `workflow_policy_key`；绑定变更不追溯已有 Issue。
+        权限：本项目 `maintainer` / `owner`（含持有该角色的智能体）；非成员 404。
+        `policy_key` 不存在 ⇒ 400 `invalid_workflow_config`（`details.reason=unknown_policy`）。
+        同值 ⇒ 200 `changed=false`（不涨 revision、不写事件）；变更写
+        `workflow.binding_changed`（before / after / revision / actor / effective）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectWorkflowBindingInput"}
+      responses:
+        "200":
+          description: 绑定已写入（同值 / 幂等重放 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectWorkflowBindingResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/issues/{issueId}/workflow:
+    get:
+      tags: [read]
+      summary: 单 Issue 的工作流投影（策略 / 当前状态可用迁移 / Issue 角色）
+      description: >-
+        可见性同 `GET /v1/issues/{issueId}`（看不见 ⇒ 404 `story_not_found`，不区分）。
+        返回：当前生效策略（整张迁移表）、当前状态出发的可用迁移、与
+        `GET /v1/issues/{issueId}` 同一真源的 `available_actions`（**不含授权结论**）、
+        Issue 角色分配。策略坏配置 ⇒ 409 `workflow_config_invalid`（读侧 fail closed，
+        不回落更宽松默认）。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          description: Issue 内部 id 或 `KEY-123`
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueWorkflow"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: 策略坏配置（`workflow_config_invalid`，fail closed）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/workflow/statuses:
+    post:
+      tags: [lifecycle]
+      summary: 新增自定义工作流状态（maintainer / owner；0.6.0 · #407 M1c）
+      description: >-
+        新增**自定义**中间状态（`builtin=false`，`semantic=""`）。内置 7 状态 key 保留，
+        不可重建（400 `invalid_workflow_config` / `details.reason=builtin_status_immutable`）。
+        key 形态 `^[a-z][a-z0-9_]{1,39}$`；`category` ∈ `todo` / `in_progress`
+        （`done` 不开放给自定义状态）。权限 `workflow:manage` = maintainer / owner
+        （含持有该角色的智能体）。新建须 `If-Match: "rev=0"`。
+        写入 `workflow.status_changed`（before / after / revision / actor / effective）。
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowStatusCreateInput"}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowStatusResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409":
+          description: 版本 / key 冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/workflow/statuses/{key}:
+    patch:
+      tags: [lifecycle]
+      summary: 改工作流状态的 label / category（maintainer / owner）
+      description: >-
+        改自定义状态的 `label` / `category`；**内置状态只可改 label**（改 category ⇒ 400
+        `invalid_workflow_config` / `details.reason=builtin_status_immutable`）。
+        同值 ⇒ 200 `changed=false`。写入 `workflow.status_changed`。
+      parameters:
+        - name: key
+          in: path
+          required: true
+          description: 状态 key
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowStatusUpdateInput"}
+      responses:
+        "200":
+          description: 已更新（同值 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowStatusResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 状态不存在或已删除（`workflow_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    delete:
+      tags: [lifecycle]
+      summary: 删自定义工作流状态（必须 `migrate_to`；事务迁移存量 Issue）
+      description: >-
+        删自定义状态（内置状态不可删 ⇒ 400 `invalid_workflow_config`）。`migrate_to`
+        **必填**（不能是被删状态自己、不能是 `done`：唯一完成终态只经完成确认进入），
+        且必须是现存状态。同一事务内：存量 Issue 的 `status` 迁到 `migrate_to`（每个
+        Issue 一条 `issue.status_migrated` 事件，带 reason / from / to / actor）；从所有
+        引用该状态的策略移除对应迁移边（受影响策略 revision 递增，写 `workflow.policy_changed`）；
+        状态软删（revision 递增，写 `workflow.status_changed`）。被策略用作
+        `initial_status` 的状态拒绝删除（400 `status_initial_status_reference`）。
+      parameters:
+        - name: key
+          in: path
+          required: true
+          description: 状态 key
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowStatusDeleteInput"}
+      responses:
+        "200":
+          description: 已删除并完成迁移
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowStatusDeleteResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 状态不存在或已删除（`workflow_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/workflow/roles:
+    post:
+      tags: [lifecycle]
+      summary: 新增自定义 Issue 角色（maintainer / owner；0.6.0 · #407 M1c）
+      description: >-
+        新增自定义角色（`builtin=false`）。内置 5 角色（handler / reviewer / qa / pm /
+        issue_owner）key 保留，不可重建。`business_line_key` 可空（通用角色）或引用已定义
+        业务线（未知 ⇒ 400 `unknown_business_line`）。权限 `workflow:manage`。
+        新建须 `If-Match: "rev=0"`；写入 `workflow.role_changed`。
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowRoleCreateInput"}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowRoleResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409":
+          description: 版本 / key 冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/workflow/roles/{key}:
+    patch:
+      tags: [lifecycle]
+      summary: 改 Issue 角色的 label / business_line_key（maintainer / owner）
+      description: >-
+        改自定义角色的 `label` / `business_line_key`（内置角色只可改 label）。
+        同值 ⇒ 200 `changed=false`；写入 `workflow.role_changed`。
+      parameters:
+        - name: key
+          in: path
+          required: true
+          description: 角色 key
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowRoleUpdateInput"}
+      responses:
+        "200":
+          description: 已更新（同值 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowRoleResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 角色不存在或已删除（`workflow_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    delete:
+      tags: [lifecycle]
+      summary: 删自定义 Issue 角色（`unassign` 或 `migrate` + `migrate_to_role`）
+      description: >-
+        内置 5 角色不可删（400 `builtin_role_immutable`）。自定义角色仍在使用（策略引用 /
+        Issue 分配 / 角色预设）时：不给 `mode` ⇒ 400 `role_in_use`；`mode=unassign` 时若仍
+        被策略引用 ⇒ 400 `role_referenced_by_policy`（禁止悬空策略引用）；`mode=migrate`
+        必须给 `migrate_to_role`（现存角色）：策略引用改写到目标角色（受影响策略 revision
+        递增，写 `workflow.policy_changed`）、Issue 分配改写到目标角色（写
+        `issue.role_migrated`）、预设删除；`unassign` 删 Issue 分配（写
+        `issue.role_cleared`）并删预设。写入 `workflow.role_changed`。
+      parameters:
+        - name: key
+          in: path
+          required: true
+          description: 角色 key
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowRoleDeleteInput"}
+      responses:
+        "200":
+          description: 已删除并完成迁移 / 解绑
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowRoleDeleteResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 角色不存在或已删除（`workflow_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/workflow/policies:
+    post:
+      tags: [lifecycle]
+      summary: 新增全局迁移策略（maintainer / owner；0.6.0 · #407 M1c）
+      description: >-
+        新增一份全局策略（`builtin=false`，`If-Match: "rev=0"`）。内置 `default` 只读
+        （不可重建 / 不可编辑）。`transitions` 整表校验（fail closed，400
+        `invalid_workflow_config`）：结构 / 状态引用 / 角色引用（禁止悬空）/ `effect`
+        合法且与目标状态绑定（进入 `done` 只有 `confirm`、`normal` 只能落到自定义中间态）/
+        `reopen` 类 `require_reason` 必须为 true / 重复边 / 从 `initial_status` 出发的
+        可达性。写入 `workflow.policy_changed`。
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowPolicyCreateInput"}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowPolicyResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409":
+          description: 版本 / key 冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/workflow/policies/{policyKey}:
+    patch:
+      tags: [lifecycle]
+      summary: 改全局迁移策略（name / initial_status / transitions 整表替换）
+      description: >-
+        内置默认策略只读（400 `invalid_workflow_config` / `details.reason=
+        builtin_policy_immutable`）。`transitions` 给了就**整表替换**（同一套校验）。
+        同值 ⇒ 200 `changed=false`（不涨 revision、不写事件）。写入
+        `workflow.policy_changed`（before / after / revision / actor / effective）。
+      parameters:
+        - name: policyKey
+          in: path
+          required: true
+          description: 策略 key
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowPolicyUpdateInput"}
+      responses:
+        "200":
+          description: 已更新（同值 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowPolicyResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 策略不存在（`workflow_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/workflow/role-presets/{businessLineKey}/{roleKey}:
+    put:
+      tags: [lifecycle]
+      summary: 配 `(business_line_key, role_key)` 角色预设人员（upsert）
+      description: >-
+        PUT upsert：给某业务线的某 Issue 角色配预设人员。创建 Issue 时按
+        `(business_line_key, role)` → `("", role)` 取预设自动填充 `issue_roles`（显式
+        `roles` 传入优先）。预设人员必须是本项目成员且至少 developer，否则 400
+        `invalid_workflow_config`（`details.reason=preset_member_required`）。
+        `business_line_key` 必须引用已定义业务线（不接受 `*`）；角色必须存在（404
+        `workflow_not_found`）。同值 ⇒ 200 `changed=false`；写入
+        `workflow.role_preset_changed`。
+      parameters:
+        - name: businessLineKey
+          in: path
+          required: true
+          description: 业务线 key（已定义）
+          schema: {type: string}
+        - name: roleKey
+          in: path
+          required: true
+          description: Issue 角色 key
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowRolePresetInput"}
+      responses:
+        "200":
+          description: 预设已写入（同值 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowRolePresetResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 角色不存在（`workflow_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+
 components:
   securitySchemes:
     bearerAuth:
@@ -6375,6 +6873,10 @@ components:
             - wake_requires_agent
             - invalid_event_types
             - invalid_filters
+            # 0.6.0 · #407 M1c · 全局工作流配置（写侧校验失败 / 不存在 / 读侧坏配置）
+            - invalid_workflow_config
+            - workflow_not_found
+            - workflow_config_invalid
             - forbidden
             - rate_limited
             - internal_error
@@ -7191,6 +7693,19 @@ components:
           description: >-
             绑定那一刻的业务线定义内容指纹（sha256 前 16 位，审计用摘要快照）。
             读侧**不现算** —— 定义事后改了，已有 Issue 的摘要不变。
+        # 0.6.0 · #407 M1c · Issue 创建时落库的工作流策略 + 生效的 Issue 角色
+        workflow_policy_key:
+          type: string
+          description: >-
+            创建时按项目绑定（`issue_type × business_line_key` 优先级）解析并**落库**的
+            全局策略 key；条件事后变化不静默换策略。
+        roles:
+          type: object
+          description: >-
+            Issue 角色分配（规范化后的生效结果：显式传入 + 预设自动填充）
+            `{role_key: assignee_uid}`。逐项带 `source` 的明细读
+            `GET /v1/issues/{issueId}/workflow`。
+          additionalProperties: {type: string}
         gate_policy:
           type: object
           description: >-
@@ -7379,6 +7894,14 @@ components:
             Issue 的业务线分类（0.4.0 · #267；单值）。须为已定义业务线 —— 未知 key ⇒
             400 `invalid_argument`（`details.reason=unknown_business_line`）。没给 `flow`
             时用该业务线的骨架（skeleton）当默认流程（显式 `flow` 优先）。
+        roles:
+          type: object
+          description: >-
+            0.6.0 · #407 M1c：Issue 角色映射 `{role_key: uid}`（如 `{"reviewer": "uid-x"}`）。
+            显式传入优先于 `(business_line_key, role_key)` 角色预设；未知角色 / 非本项目成员
+            ⇒ 400 `invalid_workflow_config`。写入后旧槽位列（assignee / reviewer_uid /
+            qa_uid / owner）双写。
+          additionalProperties: {type: string}
 
     IssueUpdateInput:
       type: object
@@ -8055,6 +8578,11 @@ components:
             Issue owner 路径）、`issue:confirm_owner`（developer 且是 `issues.owner`）、
             `issue:confirm_maintainer`（`maintainer` / `owner` 项目角色不受责任身份限制）。
         revision: {type: integer}
+        transition_key:
+          type: string
+          description: >-
+            0.6.0 · #407 M1c：本次执行的迁移稳定 key（内置动作 = 对应 effect 的边
+            transition_key；自定义 `effect=normal` 迁移 = 请求里的 `transition_key`）。
 
     IssueGateDecision:
       type: object
@@ -9808,3 +10336,346 @@ components:
         message_id: {type: string}
         status: {type: string, enum: [queued, delivered, acked]}
         created: {type: boolean}
+
+    # 0.6.0 · #407 M1c · 全局工作流配置（状态 / 角色 / 预设 / 策略 / 绑定）
+    WorkflowStatus:
+      type: object
+      required: [key, label, category, semantic, builtin, revision]
+      properties:
+        key: {type: string}
+        label: {type: string}
+        category: {type: string, enum: [todo, in_progress, done]}
+        semantic:
+          type: string
+          description: 内置语义（open / in_progress / resolved / reviewed / accepted / reopen / done）；自定义状态为空串
+        builtin: {type: boolean}
+        revision: {type: integer}
+
+    WorkflowRole:
+      type: object
+      required: [key, label, builtin, business_line_key, revision]
+      properties:
+        key: {type: string}
+        label: {type: string}
+        builtin: {type: boolean}
+        business_line_key: {type: string, description: 空串 = 通用角色；非空 = 该业务线专用}
+        revision: {type: integer}
+
+    WorkflowRolePreset:
+      type: object
+      required: [business_line_key, role_key, assignee_uid, assigned_by, assigned_at_ms, revision]
+      properties:
+        business_line_key: {type: string}
+        role_key: {type: string}
+        assignee_uid: {type: string}
+        assigned_by: {type: string}
+        assigned_at_ms: {type: integer}
+        revision: {type: integer}
+
+    WorkflowTransition:
+      type: object
+      required:
+        - transition_key
+        - from_status
+        - to_status
+        - effect
+        - allow_any_developer
+        - require_reason
+        - allowed_roles
+      properties:
+        transition_key: {type: string, description: 稳定迁移标识（自定义 migration 的可执行 actionKey）}
+        from_status: {type: string}
+        to_status: {type: string}
+        effect:
+          type: string
+          enum: [start, resolve, review_pass, qa_pass, confirm, reopen, normal]
+        allow_any_developer: {type: boolean}
+        require_reason: {type: boolean}
+        allowed_roles:
+          type: array
+          description: Issue 角色 key 数组（OR 语义）
+          items: {type: string}
+
+    WorkflowPolicy:
+      type: object
+      required: [policy_key, name, initial_status, builtin, revision, transitions]
+      properties:
+        policy_key: {type: string}
+        name: {type: string}
+        initial_status: {type: string}
+        builtin: {type: boolean, description: 内置默认策略（只读）}
+        revision: {type: integer}
+        transitions:
+          type: array
+          items: {$ref: "#/components/schemas/WorkflowTransition"}
+
+    WorkflowCatalog:
+      type: object
+      required: [statuses, roles, role_presets, policies]
+      properties:
+        statuses:
+          type: array
+          items: {$ref: "#/components/schemas/WorkflowStatus"}
+        roles:
+          type: array
+          items: {$ref: "#/components/schemas/WorkflowRole"}
+        role_presets:
+          type: array
+          items: {$ref: "#/components/schemas/WorkflowRolePreset"}
+        policies:
+          type: array
+          items: {$ref: "#/components/schemas/WorkflowPolicy"}
+
+    ProjectWorkflowBinding:
+      type: object
+      required:
+        - project_id
+        - issue_type
+        - business_line_key
+        - policy_key
+        - bound_by
+        - bound_at_ms
+        - revision
+      properties:
+        project_id: {type: string}
+        issue_type: {type: string, description: '`story` | `bug` | `*`（通配）'}
+        business_line_key: {type: string, description: '已定义业务线 key 或 `*`（通配）'}
+        policy_key: {type: string}
+        bound_by: {type: string}
+        bound_at_ms: {type: integer}
+        revision: {type: integer}
+
+    ProjectWorkflowBindings:
+      type: object
+      required: [project_id, bindings]
+      properties:
+        project_id: {type: string}
+        bindings:
+          type: array
+          items: {$ref: "#/components/schemas/ProjectWorkflowBinding"}
+
+    IssueRole:
+      type: object
+      required: [role_key, assignee_uid, source, assigned_by, assigned_at_ms]
+      properties:
+        role_key: {type: string}
+        assignee_uid: {type: string}
+        source: {type: string, enum: [explicit, preset, migration], description: 该分配从哪来（显式传入 / 角色预设 / 删除迁移）}
+        assigned_by: {type: string}
+        assigned_at_ms: {type: integer}
+
+    IssueWorkflowAction:
+      type: object
+      description: >-
+        读面可用动作（与 `GET /v1/issues/{issueId}` 的 `available_actions` 同一真源；
+        **不含授权结论** —— 谁能执行由策略矩阵与项目角色在写入时判定）。
+      required: [action, to_status, requires_reason, requires_evidence]
+      properties:
+        action: {type: string, description: 内置词表动作名，或自定义迁移的 `transition_key`}
+        to_status: {type: string}
+        requires_reason: {type: boolean}
+        requires_evidence: {type: boolean}
+        effect: {type: string, description: 仅自定义 `effect=normal` 动作带此字段}
+        custom: {type: boolean, description: 仅自定义动作：true}
+
+    IssueWorkflow:
+      type: object
+      required:
+        - issue_id
+        - status
+        - workflow_policy_key
+        - policy
+        - available_transitions
+        - available_actions
+        - roles
+      properties:
+        issue_id: {type: string}
+        status: {type: string}
+        workflow_policy_key: {type: string}
+        policy: {$ref: "#/components/schemas/WorkflowPolicy"}
+        available_transitions:
+          type: array
+          description: 当前状态出发的迁移边（整表）
+          items: {$ref: "#/components/schemas/WorkflowTransition"}
+        available_actions:
+          type: array
+          items: {$ref: "#/components/schemas/IssueWorkflowAction"}
+        roles:
+          type: array
+          items: {$ref: "#/components/schemas/IssueRole"}
+
+    WorkflowStatusCreateInput:
+      type: object
+      additionalProperties: false
+      required: [key, label, category, reason]
+      properties:
+        key: {type: string, description: 状态 key（小写字母开头，2–40 位字母数字下划线）}
+        label: {type: string, maxLength: 80}
+        category: {type: string, enum: [todo, in_progress]}
+        reason: {type: string, minLength: 1}
+
+    WorkflowStatusUpdateInput:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        label: {type: string, maxLength: 80}
+        category: {type: string, enum: [todo, in_progress]}
+        reason: {type: string, minLength: 1}
+
+    WorkflowStatusDeleteInput:
+      type: object
+      additionalProperties: false
+      required: [migrate_to, reason]
+      properties:
+        migrate_to: {type: string, description: 存量 Issue 迁往的现存非 done 状态 key}
+        reason: {type: string, minLength: 1}
+
+    WorkflowStatusResult:
+      type: object
+      required: [status, revision, changed]
+      properties:
+        status: {$ref: "#/components/schemas/WorkflowStatus"}
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    WorkflowStatusDeleteResult:
+      type: object
+      required: [deleted, migrate_to, migrated_issues, affected_policies, revision, changed]
+      properties:
+        deleted: {type: string}
+        migrate_to: {type: string}
+        migrated_issues: {type: integer, description: 存量 Issue 迁移条数}
+        affected_policies:
+          type: array
+          description: 被摘掉引用边并 revision 递增的策略 key
+          items: {type: string}
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    WorkflowRoleCreateInput:
+      type: object
+      additionalProperties: false
+      required: [key, label, reason]
+      properties:
+        key: {type: string}
+        label: {type: string, maxLength: 80}
+        business_line_key: {type: string, description: 空 = 通用角色；非空 = 已定义业务线}
+        reason: {type: string, minLength: 1}
+
+    WorkflowRoleUpdateInput:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        label: {type: string, maxLength: 80}
+        business_line_key: {type: string}
+        reason: {type: string, minLength: 1}
+
+    WorkflowRoleDeleteInput:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        mode: {type: string, enum: [unassign, migrate]}
+        migrate_to_role: {type: string, description: '`mode=migrate` 必填：现存角色 key'}
+        reason: {type: string, minLength: 1}
+
+    WorkflowRoleResult:
+      type: object
+      required: [role, revision, changed]
+      properties:
+        role: {$ref: "#/components/schemas/WorkflowRole"}
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    WorkflowRoleDeleteResult:
+      type: object
+      required:
+        - deleted
+        - mode
+        - migrate_to_role
+        - migrated_issues
+        - removed_presets
+        - affected_policies
+        - revision
+        - changed
+      properties:
+        deleted: {type: string}
+        mode: {type: string, enum: [unassign, migrate]}
+        migrate_to_role: {type: string}
+        migrated_issues: {type: integer}
+        removed_presets: {type: integer}
+        affected_policies:
+          type: array
+          items: {type: string}
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    WorkflowPolicyCreateInput:
+      type: object
+      additionalProperties: false
+      required: [policy_key, name, transitions, reason]
+      properties:
+        policy_key: {type: string}
+        name: {type: string}
+        initial_status: {type: string, default: open}
+        transitions:
+          type: array
+          items: {$ref: "#/components/schemas/WorkflowTransition"}
+        reason: {type: string, minLength: 1}
+
+    WorkflowPolicyUpdateInput:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        name: {type: string}
+        initial_status: {type: string}
+        transitions:
+          type: array
+          description: 给了就整表替换
+          items: {$ref: "#/components/schemas/WorkflowTransition"}
+        reason: {type: string, minLength: 1}
+
+    WorkflowPolicyResult:
+      type: object
+      required: [policy, revision, changed]
+      properties:
+        policy: {$ref: "#/components/schemas/WorkflowPolicy"}
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    WorkflowRolePresetInput:
+      type: object
+      additionalProperties: false
+      required: [assignee_uid, reason]
+      properties:
+        assignee_uid: {type: string, description: 预设人员（须为本项目成员且至少 developer）}
+        reason: {type: string, minLength: 1}
+
+    WorkflowRolePresetResult:
+      type: object
+      required: [role_preset, revision, changed]
+      properties:
+        role_preset: {$ref: "#/components/schemas/WorkflowRolePreset"}
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    ProjectWorkflowBindingInput:
+      type: object
+      additionalProperties: false
+      required: [policy_key, reason]
+      properties:
+        issue_type: {type: string, description: '`story` | `bug` | `*`（缺省 / 空 = `*`）'}
+        business_line_key: {type: string, description: '已定义业务线 key 或 `*`（缺省 / 空 = `*`）'}
+        policy_key: {type: string, description: 现存全局策略 key}
+        reason: {type: string, minLength: 1}
+
+    ProjectWorkflowBindingResult:
+      type: object
+      required: [binding, revision, changed]
+      properties:
+        binding: {$ref: "#/components/schemas/ProjectWorkflowBinding"}
+        revision: {type: integer}
+        changed: {type: boolean}

@@ -194,6 +194,8 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     "story:archive": "issue:archive",  # deprecated：新名 issue:archive
     "issue:archive": "issue:archive",
     "project:update": "project:write",
+    # 0.6.0 · #407 M1c · 全局工作流配置：管理面权限，与 task:manage 同域
+    "workflow:manage": "task:manage",
     # ── owner 档 / 永不授予（销毁项目 / 删 Issue / 管成员）──
     "issue:delete": None,
     # 永不授予清单（``identity_ownership.NEVER_GRANTABLE_SCOPES``）里就有这两项：
@@ -255,6 +257,7 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     "story:archive": "issue:archive",
     "issue:archive": "issue:archive",
     "project:update": "project:write",
+    "workflow:manage": "task:manage",
     # 永不授予（与 self 表同判：换身份不能把人类裁定变成智能体授权）
     "issue:delete": None,
     "project:delete": None,

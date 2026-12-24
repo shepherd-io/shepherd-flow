@@ -92,6 +92,7 @@ from shepherd.flow import subscriptions as subscription_policy
 from shepherd.flow import task_keys as task_key_store
 from shepherd.flow import task_lifecycle as task_lifecycle_store
 from shepherd.flow import versions as version_store
+from shepherd.flow import workflow_config
 
 # ── 稳定错误码（批 1 的 authz/subjects 已有的码直接复用，不另起名字）──
 
@@ -102,6 +103,13 @@ CODE_TASK_NOT_FOUND = "task_not_found"
 #: 码的真源在 ``flow/phase_graph.py``（`flow_phase_not_found`），这里复用同一个串，
 #: 不给同一件事起第二个名字。
 CODE_PHASE_NOT_FOUND = phase_graph.CODE_PHASE_NOT_FOUND
+
+#: 全局配置写动作（最低 maintainer；``authz.ACTION_MIN_ROLE`` 有登记）。
+WORKFLOW_ACTION_MANAGE = "workflow:manage"
+
+#: 稳定错误码（真源在 ``flow.workflow_config``；命令层原样透传）。
+CODE_INVALID_WORKFLOW_CONFIG = workflow_config.CODE_INVALID_WORKFLOW_CONFIG
+CODE_WORKFLOW_NOT_FOUND = workflow_config.CODE_WORKFLOW_NOT_FOUND
 CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
 CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
 CODE_PROJECT_NOT_FOUND = "project_not_found"
@@ -192,6 +200,18 @@ CODE_INVALID_FILTERS = subscription_policy.CODE_INVALID_FILTERS
 #: 命令名 → 幂等作用域的 path（改名字等于换作用域，老键自然失效）
 _IDEM_PATH = {
     "create_issue": "flow.commands.create_issue",
+    # 0.6.0 · #407 M1c · 全局工作流配置（状态 / 角色 / 策略 / 预设 / 项目绑定）
+    "create_workflow_status": "flow.commands.create_workflow_status",
+    "update_workflow_status": "flow.commands.update_workflow_status",
+    "delete_workflow_status": "flow.commands.delete_workflow_status",
+    "create_workflow_role": "flow.commands.create_workflow_role",
+    "update_workflow_role": "flow.commands.update_workflow_role",
+    "delete_workflow_role": "flow.commands.delete_workflow_role",
+    "create_workflow_policy": "flow.commands.create_workflow_policy",
+    "update_workflow_policy": "flow.commands.update_workflow_policy",
+    "set_workflow_role_preset": "flow.commands.set_workflow_role_preset",
+    "set_project_workflow_binding": "flow.commands.set_project_workflow_binding",
+    "normal_transition": "flow.commands.normal_transition",
     # Issue 内容 / 类型编辑（#43 + #47）：改 title / content / type
     "update_issue": "flow.commands.update_issue",
     "update_project": "flow.commands.update_project",
@@ -296,6 +316,64 @@ _IDEM_PATH = {
 #: 每条命令**至少**需要哪些表（缺 = 迁移没装，显式失败，不静默绕过）
 _REQUIRED_TABLES = {
     "create_issue": ("project_members", "domain_events"),
+    # 0.6.0 · #407 M1c · 全局工作流配置（表由 062 建）
+    "create_workflow_status": ("workflow_statuses", "domain_events"),
+    "update_workflow_status": ("workflow_statuses", "domain_events"),
+    "delete_workflow_status": (
+        "workflow_statuses",
+        "workflow_policies",
+        "workflow_transitions",
+        "workflow_transition_roles",
+        "issues",
+        "domain_events",
+    ),
+    "create_workflow_role": ("workflow_roles", "domain_events"),
+    "update_workflow_role": ("workflow_roles", "domain_events"),
+    "delete_workflow_role": (
+        "workflow_roles",
+        "workflow_transitions",
+        "workflow_transition_roles",
+        "workflow_role_presets",
+        "issue_roles",
+        "domain_events",
+    ),
+    "create_workflow_policy": (
+        "workflow_policies",
+        "workflow_statuses",
+        "workflow_roles",
+        "workflow_transitions",
+        "workflow_transition_roles",
+        "domain_events",
+    ),
+    "update_workflow_policy": (
+        "workflow_policies",
+        "workflow_statuses",
+        "workflow_roles",
+        "workflow_transitions",
+        "workflow_transition_roles",
+        "domain_events",
+    ),
+    "set_workflow_role_preset": (
+        "workflow_role_presets",
+        "workflow_roles",
+        "project_members",
+        "domain_events",
+    ),
+    "set_project_workflow_binding": (
+        "project_workflow_bindings",
+        "workflow_policies",
+        "projects",
+        "project_members",
+        "domain_events",
+    ),
+    "normal_transition": (
+        "issues",
+        "workflow_policies",
+        "workflow_transitions",
+        "workflow_statuses",
+        "project_members",
+        "domain_events",
+    ),
     # 0.4.0（054）· Issue 级 Review / QA 门禁判定：结论表必须已迁出
     "gate_decision": ("issues", "project_members", "issue_gate_results"),
     # Issue 编辑：读 / 写 ``issues`` 本体 + 项目角色判定 + 审计流水
@@ -615,6 +693,9 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_LEASE_EXPIRED: 409,
     CODE_DEPENDENCY_UNMET: 409,
     CODE_VERSION_CONFLICT: 409,
+    # 0.6.0 · #407 M1c · 全局工作流配置
+    CODE_INVALID_WORKFLOW_CONFIG: 400,
+    CODE_WORKFLOW_NOT_FOUND: 404,
     CODE_SELF_ACCEPTANCE_DENIED: 403,
     CODE_OWNER_UNKNOWN: 403,
     CODE_GATE_BLOCKED: 409,
@@ -1600,6 +1681,7 @@ def create_issue(
     reviewer_uid: str = "",
     qa_uid: str = "",
     business_line_key: str = "",
+    roles: Any = None,
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
@@ -1683,6 +1765,7 @@ def create_issue(
         "reviewer_uid": reviewer_s,
         "qa_uid": qa_s,
         "business_line_key": branch_key,
+        "roles": roles,
     }
     # 事务里**不做**迁移（补列/回填自成事务）⇒ 先按**本次要写的那个库**自愈
     # （``path`` 可能是 App 显式指定的库，不是模块默认库）。
@@ -1699,6 +1782,47 @@ def create_issue(
                 return _from_subject(subject)
             if not _project_exists(conn, project_s):
                 return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            # 0.6.0 · #407 M1c：显式 Issue 角色（``roles`` 映射）优先于角色预设；
+            # 只认现存角色，人员必须是本项目成员（最低 developer）。
+            explicit_roles: dict[str, str] = {}
+            if roles is not None:
+                if not isinstance(roles, dict):
+                    return _fail(
+                        CODE_INVALID_WORKFLOW_CONFIG,
+                        "roles 必须是 {role_key: uid} 对象",
+                        reason="invalid_roles",
+                    )
+                for raw_role, raw_uid in roles.items():
+                    role_key = str(raw_role or "").strip().lower()
+                    if not workflow_config.role_exists(conn, role_key):
+                        return _fail(
+                            CODE_INVALID_WORKFLOW_CONFIG,
+                            f"未知角色：{role_key!r}",
+                            reason="unknown_role",
+                            role_key=role_key,
+                        )
+                    target_uid_raw = str(raw_uid or "").strip()
+                    if not target_uid_raw:
+                        continue  # 空值 = 不指定（交给预设兜底）
+                    resolution = subjects.resolve_identity(target_uid_raw, conn=conn)
+                    if not resolution.ok:
+                        return _fail(
+                            resolution.code,
+                            resolution.detail or f"无法解析角色人员：{target_uid_raw}",
+                            role_key=role_key,
+                        )
+                    if authz.role_of(resolution.uid, project_s, conn=conn) is None:
+                        return _fail(
+                            CODE_INVALID_WORKFLOW_CONFIG,
+                            f"角色人员不是项目成员：{resolution.uid}",
+                            reason="role_member_required",
+                            role_key=role_key,
+                        )
+                    explicit_roles[role_key] = resolution.uid
+            # 0.6.0 · #407 M1c：策略解析（issue_type × business_line_key → 全局策略；
+            # 没有绑定 ⇒ 内置 default）。解析结果落在 Issue 上，之后分类变化**不**
+            # 静默换策略（换策略要显式 rebind）。
+            policy_key_s = _resolve_issue_policy_key(conn, project_s, type_s, branch_key)
             # 0.4.0 · #261：Issue 级责任槽位（完成确认人 / 门禁判定人）在创建时
             # 也能落库。权限与 ``issue:assign`` 同档（maintainer），目标必须是成员。
             role_targets: dict[str, str] = {}
@@ -1811,6 +1935,23 @@ def create_issue(
                 assigned_by=subject.uid,
                 assigned_at_ms=now,
             )
+            if "workflow_policy_key" in guard.table_columns(conn, "issues"):
+                conn.execute(
+                    "UPDATE issues SET workflow_policy_key = ? WHERE id = ?",
+                    (policy_key_s, story_id),
+                )
+            applied_roles: dict[str, str] = {}
+            if guard.has_table(conn, "workflow_role_presets"):
+                applied_roles = _apply_issue_role_presets(
+                    conn,
+                    story_id,
+                    project_s,
+                    policy_key=policy_key_s,
+                    business_line_key=branch_key,
+                    explicit=explicit_roles,
+                    assigned_by=subject.uid,
+                    now_ms=now,
+                )
 
             # 🔴 主绑定与 Issue **同一事务**（036 · 阶段 2）：传了 flow 就必须恰好一条
             # ``primary`` 绑定。任一步失败 ⇒ 整笔 ROLLBACK（_transaction 负责），
@@ -2005,6 +2146,9 @@ def create_issue(
                     # 0.4.0 · 卡 8 / #267：业务线分类 + 绑定时刻定义摘要（空串 = 未分类）
                     "business_line_key": branch_key,
                     "business_line_digest": branch_digest,
+                    # 0.6.0 · #407 M1c：创建时解析出的工作流策略 + 落库的 Issue 角色
+                    "workflow_policy_key": policy_key_s,
+                    "roles": applied_roles,
                     "primary_flow": (
                         {
                             "binding_id": primary_binding.get("binding_id"),
@@ -11960,11 +12104,21 @@ def transition_issue(
     """生命周期迁移的唯一入口：按 ``actionKey`` 分派到 ``complete`` / ``verify`` / 门禁判定。"""
     act = str(action or "").strip().lower()
     if not lifecycle_vocab.is_known_action(act):
-        return _fail(
-            CODE_INVALID_ARGUMENT,
-            f"未登记的迁移动作：{action!r}",
-            action=action,
-            allowed=list(lifecycle_vocab.ALL_ACTIONS),
+        # 0.6.0 · #407 M1c：词表外的 actionKey 允许是**自定义迁移**的稳定
+        # ``transition_key``（``effect=normal``，读面 ``actions_for_row`` 与
+        # ``GET /v1/issues/{id}/workflow`` 会把它们列出来）。不是任何策略里的
+        # 迁移 key ⇒ 仍然 400（``reason=unknown_transition`` + 可用动作清单）。
+        return normal_transition(
+            credential,
+            issue_id=issue_id,
+            transition_key=act,
+            reason=reason,
+            expected_revision=expected_revision,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            conn=conn,
+            path=path,
+            now_ms=now_ms,
         )
     common = {
         "story_id": issue_id,
@@ -15818,7 +15972,2050 @@ def decide_story_switch(
                 store.close()
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# ⑪ 0.6.0 · #407 M1c · 全局工作流配置（状态 / 角色 / 策略 / 预设 / 项目绑定）
+# ══════════════════════════════════════════════════════════════════════════
+# 依据：0.6.0 设计《可编辑的状态、角色与迁移策略》§2–§8。
+#
+# 口径（每条都在代码里落成一个判据，不靠文档记性）：
+#
+#   * **谁能改**：有效项目角色 maintainer / owner（含智能体），动作
+#     ``workflow:manage``（最低 maintainer，不新增权限档）。全局目录类写入
+#     （不带 ``project_id``）要求「在任意一个项目里够 maintainer / owner」；
+#     项目绑定类写入按该项目的 gate 判（``acting_as`` 生效身份 + owner 天花板
+#     原样生效）。
+#   * **必带参数**：``reason``（缺 ⇒ 400 ``reason_required``）与 ``If-Match``
+#     revision（乐观锁；``expected_revision`` 与当前不符 ⇒ 409 ``version_conflict``）。
+#   * **失败关闭**：校验失败一律 400 ``invalid_workflow_config``（不落库）。
+#   * **同值重放**：``changed=false``，不涨 revision、不写事件。
+#   * **内置不可删**：7 个内置状态 / 5 个内置角色 / 内置 ``default`` 策略。
+
+
+
+def _workflow_config_fail(exc: workflow_config.ConfigError) -> CommandResult:
+    """配置校验失败 ⇒ 400 ``invalid_workflow_config`` + ``details.reason``。"""
+    return _fail(CODE_INVALID_WORKFLOW_CONFIG, str(exc), reason=exc.reason, **exc.detail)
+
+
+def _require_reason(reason: str) -> tuple[str, CommandResult | None]:
+    text = str(reason or "").strip()
+    if not text:
+        return "", _fail(
+            flow_lifecycle.CODE_REASON_REQUIRED,
+            "全局配置写入必须给出 reason",
+            reason="reason_required",
+        )
+    return text, None
+
+
+def _expected_revision_or(
+    expected_revision: int | None, current: int
+) -> tuple[int, CommandResult | None]:
+    """乐观锁：``None`` ⇒ 用当前 revision（与既有命令同一口径）；不符 ⇒ 409。"""
+    expected = current if expected_revision is None else int(expected_revision)
+    if expected != current:
+        return expected, _fail(
+            CODE_VERSION_CONFLICT,
+            f"revision {expected} != {current}",
+            current_revision=current,
+        )
+    return expected, None
+
+
+def _verify_workflow_manage(
+    credential: subjects.Credential | None,
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int,
+    project_id: str = "",
+) -> tuple[subjects.Subject | None, CommandResult | None]:
+    """全局配置写权限：有效项目角色 ``maintainer`` / ``owner``（**含智能体**）。
+
+    - 给了 ``project_id``（项目绑定类写操作）：走与项目内动作同一条 gate
+      （``workflow:manage``，最低 maintainer）；``acting_as`` 的生效身份与 owner
+      天花板原样生效 —— 不新增权限档，也不放宽一次实际调用。
+    - 没给（全局目录类写操作）：在**调用者是成员**的项目里逐个试同一条 gate。
+      任意一个项目里够 maintainer / owner 即可改全局配置；一个都不够 ⇒ 403
+      ``forbidden_role``（成员身份成立但角色不足）。一个项目都不是成员 ⇒ 先跑
+      账号级核验把真实拒因报出来（未认证 / 账号停用 / 未绑定 / 缺授权）。
+    """
+    if project_id:
+        subject = _verify(
+            credential,
+            conn,
+            now_ms=now_ms,
+            project_id=project_id,
+            action=WORKFLOW_ACTION_MANAGE,
+        )
+        if subject.verified:
+            return subject, None
+        return None, _from_subject(subject)
+
+    #: 候选项目：生效身份（智能体自己 / 被代理的 owner）在成员表里的非撤销行。
+    uids: list[str] = []
+    if isinstance(credential, subjects.Credential):
+        for value in (credential.normalized_uid, str(credential.owner_uid or "")):
+            text = str(value or "").strip()
+            if text and text not in uids:
+                uids.append(text)
+    candidates: list[tuple[int, str]] = []
+    if uids and guard.has_table(conn, "project_members"):
+        marks = ",".join("?" for _ in uids)
+        rows = conn.execute(
+            "SELECT project_id, role FROM project_members"
+            f" WHERE uid IN ({marks}) AND revoked_at_ms IS NULL",
+            tuple(uids),
+        ).fetchall()
+        for row in rows:
+            pid = str(row[0] or "").strip()
+            if not pid:
+                continue
+            rank = authz.ROLE_ORDER.get(str(row[1] or "").strip().lower(), 0)
+            candidates.append((rank, pid))
+    # 角色高的先试：owner 项目里也能过，但先试权限高的少一次判定。
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    denied: CommandResult | None = None
+    for _rank, pid in candidates:
+        subject = _verify(
+            credential,
+            conn,
+            now_ms=now_ms,
+            project_id=pid,
+            action=WORKFLOW_ACTION_MANAGE,
+        )
+        if subject.verified:
+            return subject, None
+        if denied is None:
+            denied = _from_subject(subject)
+    if denied is not None:
+        return None, denied
+    subject = _verify(credential, conn, now_ms=now_ms, action=WORKFLOW_ACTION_MANAGE)
+    if not subject.verified:
+        return None, _from_subject(subject)
+    return None, _fail(
+        subjects.CODE_FORBIDDEN_ROLE,
+        "全局工作流配置需要至少一个项目的 maintainer / owner 角色",
+        failed_level=subjects.LEVEL_PROJECT_AUTHORIZED,
+    )
+
+
+def _workflow_event(
+    conn: sqlite3.Connection,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    *,
+    subject: subjects.Subject,
+    operation: str,
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+    revision: int,
+    reason: str,
+    project_id: str = "",
+    extra: dict[str, Any] | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    now_ms: int = 0,
+) -> int | None:
+    """配置变更审计事件：``before / after / revision / actor / effective`` 恒在。"""
+    payload: dict[str, Any] = {
+        "operation": operation,
+        "before": before,
+        "after": after,
+        "revision": revision,
+        "reason": reason,
+        "actor": subject.uid,
+    }
+    if extra:
+        payload.update(extra)
+    return _emit(
+        conn,
+        action,
+        resource_type,
+        resource_id,
+        subject=subject,
+        project_id=project_id,
+        before_rev=revision - 1 if revision > 0 else None,
+        after_rev=revision,
+        payload=payload,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        now_ms=now_ms,
+    )
+
+
+# ── 状态目录：新增 / 修改 / 删除 ────────────────────────────────────────────
+
+
+def create_workflow_status(
+    credential: subjects.Credential | None,
+    *,
+    key: str,
+    label: str,
+    category: str,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """新增自定义中间状态（201；``If-Match: rev=0``）。"""
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    if expected_revision is not None and int(expected_revision) != 0:
+        return _fail(
+            CODE_VERSION_CONFLICT,
+            f"新建状态必须用 If-Match: rev=0（收到 rev={expected_revision}）",
+            current_revision=0,
+        )
+    try:
+        key_s = workflow_config.validate_status_key(key)
+        if key_s in workflow_config.BUILTIN_STATUS_KEYS:
+            raise workflow_config.ConfigError(
+                "builtin_status_immutable",
+                f"内置状态不可重建（保留 key）：{key_s}",
+                key=key_s,
+            )
+        label_s = workflow_config.validate_label(label)
+        category_s = workflow_config.validate_status_category(category)
+    except workflow_config.ConfigError as exc:
+        return _workflow_config_fail(exc)
+    body = {"key": key_s, "label": label_s, "category": category_s, "reason": reason_s}
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "create_workflow_status")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            idem, early = _idem_begin(
+                work, credential, "create_workflow_status", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            existing = workflow_config.record_stat(work, "workflow_statuses", "key", key_s)
+            if existing is not None:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"状态 key 已存在：{key_s}",
+                    current_revision=_revision_of(existing),
+                    reason="duplicate_key",
+                    key=key_s,
+                )
+            work.execute(
+                "INSERT INTO workflow_statuses"
+                " (key, label, category, semantic, builtin, revision)"
+                " VALUES (?, ?, ?, '', 0, 1)",
+                (key_s, label_s, category_s),
+            )
+            after = {
+                "key": key_s,
+                "label": label_s,
+                "category": category_s,
+                "semantic": "",
+                "builtin": False,
+                "revision": 1,
+            }
+            _workflow_event(
+                work,
+                "workflow.status_changed",
+                "workflow_status",
+                key_s,
+                subject=subject,
+                operation="create",
+                before=None,
+                after=after,
+                revision=1,
+                reason=reason_s,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True, "", 201, {"status": after, "revision": 1, "changed": True}, revision=1
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG, f"写入被存储层拒绝：{exc}", reason="integrity_error"
+        )
+
+
+def update_workflow_status(
+    credential: subjects.Credential | None,
+    *,
+    key: str,
+    label: str | None = None,
+    category: str | None = None,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改状态 label / category（内置状态不可改 key、不可改 category）。"""
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    key_s = str(key or "").strip().lower()
+    body = {
+        "key": key_s,
+        "label": label,
+        "category": category,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_workflow_status")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            row = workflow_config.record_stat(work, "workflow_statuses", "key", key_s)
+            if row is None or row["deleted_at_ms"] is not None:
+                return _fail(
+                    CODE_WORKFLOW_NOT_FOUND, f"状态不存在或已删除：{key_s}", key=key_s
+                )
+            idem, early = _idem_begin(
+                work, credential, "update_workflow_status", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            current = _revision_of(row)
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return conflict
+            before = workflow_config.status_view(row)
+            try:
+                new_label = (
+                    before["label"] if label is None else workflow_config.validate_label(label)
+                )
+                if category is None:
+                    new_category = before["category"]
+                else:
+                    new_category = workflow_config.validate_status_category(category)
+                    if before["builtin"] and new_category != before["category"]:
+                        raise workflow_config.ConfigError(
+                            "builtin_status_immutable",
+                            f"内置状态的 category 不可改：{key_s}",
+                            key=key_s,
+                        )
+            except workflow_config.ConfigError as exc:
+                return _workflow_config_fail(exc)
+            if new_label == before["label"] and new_category == before["category"]:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"status": before, "revision": current, "changed": False},
+                    revision=current,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+            new_revision = current + 1
+            work.execute(
+                "UPDATE workflow_statuses SET label = ?, category = ?, revision = ?"
+                " WHERE key = ? AND revision = ?",
+                (new_label, new_category, new_revision, key_s, current),
+            )
+            after = dict(before)
+            after["label"] = new_label
+            after["category"] = new_category
+            after["revision"] = new_revision
+            _workflow_event(
+                work,
+                "workflow.status_changed",
+                "workflow_status",
+                key_s,
+                subject=subject,
+                operation="update",
+                before=before,
+                after=after,
+                revision=new_revision,
+                reason=reason_s,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"status": after, "revision": new_revision, "changed": True},
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def delete_workflow_status(
+    credential: subjects.Credential | None,
+    *,
+    key: str,
+    migrate_to: str,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """删自定义状态：必须 ``migrate_to``（非 ``done`` 的现存状态）。
+
+    同一事务内三件事：存量 Issue 的 ``status`` 迁到 ``migrate_to``（每个 Issue 一条
+    ``issue.status_migrated`` 事件，带 reason / from / to / 配置操作人）、从所有策略
+    移除引用该状态的迁移边（受影响策略 revision 递增）、状态软删（revision 递增）。
+    """
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    key_s = str(key or "").strip().lower()
+    target_raw = str(migrate_to or "").strip().lower()
+    if not target_raw:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG,
+            "删除状态必须给出 migrate_to（存量 Issue 迁去哪）",
+            reason="migrate_to_required",
+        )
+    if target_raw == key_s:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG,
+            "migrate_to 不能是被删除的状态自己",
+            reason="migrate_to_self",
+            migrate_to=target_raw,
+        )
+    body = {"key": key_s, "migrate_to": target_raw, "reason": reason_s}
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "delete_workflow_status")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            row = workflow_config.record_stat(work, "workflow_statuses", "key", key_s)
+            if row is None or row["deleted_at_ms"] is not None:
+                return _fail(
+                    CODE_WORKFLOW_NOT_FOUND, f"状态不存在或已删除：{key_s}", key=key_s
+                )
+            if bool(row["builtin"]):
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    f"内置状态不可删除：{key_s}",
+                    reason="builtin_status_immutable",
+                    key=key_s,
+                )
+            idem, early = _idem_begin(
+                work, credential, "delete_workflow_status", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            current = _revision_of(row)
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return conflict
+            target = workflow_config.status_exists(work, target_raw)
+            if target is None:
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    f"migrate_to 指向的状态不存在或已删除：{target_raw}",
+                    reason="unknown_migrate_to_status",
+                    migrate_to=target_raw,
+                )
+            if target["category"] == "done":
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    "migrate_to 不能是 done（唯一完成终态只能经完成确认进入）",
+                    reason="migrate_to_done",
+                    migrate_to=target_raw,
+                )
+            # 受影响策略：把引用该状态的边删掉之后还必须是合法策略（fail closed 先算
+            # 再写 —— 写了一半才发现策略不可达就晚了）。
+            affected: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+            policy_rows = work.execute(
+                "SELECT DISTINCT policy_key FROM workflow_transitions"
+                " WHERE from_status = ? OR to_status = ?",
+                (key_s, key_s),
+            ).fetchall()
+            for pr in policy_rows:
+                policy_key = str(pr[0] or "").strip()
+                policy_row = workflow_config.record_stat(
+                    work, "workflow_policies", "policy_key", policy_key
+                )
+                if policy_row is None:
+                    continue
+                view = workflow_config.policy_view(work, policy_row)
+                if view["initial_status"] == key_s:
+                    return _fail(
+                        CODE_INVALID_WORKFLOW_CONFIG,
+                        f"状态被策略 {policy_key} 用作 initial_status，不能直接删"
+                        "（先改策略的初始状态）",
+                        reason="status_initial_status_reference",
+                        key=key_s,
+                        policy_key=policy_key,
+                    )
+                remaining = [
+                    t
+                    for t in view["transitions"]
+                    if t["from_status"] != key_s and t["to_status"] != key_s
+                ]
+                try:
+                    if not remaining:
+                        raise workflow_config.ConfigError(
+                            "policy_transitions_required",
+                            f"删除状态 {key_s} 会让策略 {policy_key} 没有任何迁移边",
+                            policy_key=policy_key,
+                        )
+                    workflow_config.validate_reachability(view["initial_status"], remaining)
+                except workflow_config.ConfigError as exc:
+                    return _workflow_config_fail(exc)
+                affected.append((view, remaining))
+
+            before = workflow_config.status_view(row)
+            # 1) 存量 Issue 迁移（逐个留事件）
+            issue_rows = work.execute(
+                "SELECT id, status, revision, project_id FROM issues WHERE status = ?",
+                (key_s,),
+            ).fetchall()
+            migrated_issues = 0
+            for issue in issue_rows:
+                issue_id = str(issue["id"] or "")
+                issue_revision = _revision_of(issue)
+                updated = work.execute(
+                    "UPDATE issues SET status = ?, revision = ?,"
+                    " updated_at = datetime('now', 'localtime')"
+                    " WHERE id = ? AND revision = ?",
+                    (target_raw, issue_revision + 1, issue_id, issue_revision),
+                )
+                if int(updated.rowcount or 0) == 0:
+                    return _fail(
+                        CODE_VERSION_CONFLICT,
+                        "Issue 在迁移过程中被改动",
+                        current_revision=issue_revision,
+                        issue_id=issue_id,
+                    )
+                migrated_issues += 1
+                _emit(
+                    work,
+                    "issue.status_migrated",
+                    "issue",
+                    issue_id,
+                    subject=subject,
+                    project_id=str(issue["project_id"] or ""),
+                    before_rev=issue_revision,
+                    after_rev=issue_revision + 1,
+                    payload={
+                        "from": key_s,
+                        "to": target_raw,
+                        "reason": reason_s,
+                        "actor": subject.uid,
+                        "config_operation": "workflow.status_deleted",
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            # 2) 从策略里摘掉引用该状态的迁移边（受影响策略 revision +1）
+            affected_policies: list[str] = []
+            for view, remaining in affected:
+                policy_key = view["policy_key"]
+                work.execute(
+                    "DELETE FROM workflow_transition_roles WHERE policy_key = ?",
+                    (policy_key,),
+                )
+                work.execute(
+                    "DELETE FROM workflow_transitions WHERE policy_key = ?", (policy_key,)
+                )
+                for transition in remaining:
+                    work.execute(
+                        "INSERT INTO workflow_transitions"
+                        " (policy_key, transition_key, from_status, to_status, effect,"
+                        " allow_any_developer, require_reason)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            policy_key,
+                            transition["transition_key"],
+                            transition["from_status"],
+                            transition["to_status"],
+                            transition["effect"],
+                            1 if transition["allow_any_developer"] else 0,
+                            1 if transition["require_reason"] else 0,
+                        ),
+                    )
+                    for role_key in transition["allowed_roles"]:
+                        work.execute(
+                            "INSERT INTO workflow_transition_roles"
+                            " (policy_key, transition_key, role_key) VALUES (?, ?, ?)",
+                            (policy_key, transition["transition_key"], role_key),
+                        )
+                policy_revision = int(view["revision"]) + 1
+                work.execute(
+                    "UPDATE workflow_policies SET revision = ? WHERE policy_key = ?",
+                    (policy_revision, policy_key),
+                )
+                after_policy = dict(view)
+                after_policy["transitions"] = remaining
+                after_policy["revision"] = policy_revision
+                _workflow_event(
+                    work,
+                    "workflow.policy_changed",
+                    "workflow_policy",
+                    policy_key,
+                    subject=subject,
+                    operation="transitions_pruned",
+                    before=view,
+                    after=after_policy,
+                    revision=policy_revision,
+                    reason=reason_s,
+                    extra={"removed_status": key_s},
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+                affected_policies.append(policy_key)
+            # 3) 状态软删
+            new_revision = current + 1
+            work.execute(
+                "UPDATE workflow_statuses SET deleted_at_ms = ?, revision = ?"
+                " WHERE key = ? AND revision = ?",
+                (now, new_revision, key_s, current),
+            )
+            after = dict(before)
+            after["revision"] = new_revision
+            _workflow_event(
+                work,
+                "workflow.status_changed",
+                "workflow_status",
+                key_s,
+                subject=subject,
+                operation="delete",
+                before=before,
+                after=after,
+                revision=new_revision,
+                reason=reason_s,
+                extra={"migrate_to": target_raw, "migrated_issues": migrated_issues},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "deleted": key_s,
+                    "migrate_to": target_raw,
+                    "migrated_issues": migrated_issues,
+                    "affected_policies": affected_policies,
+                    "revision": new_revision,
+                    "changed": True,
+                },
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ── 角色目录：新增 / 修改 / 删除 ────────────────────────────────────────────
+
+
+def create_workflow_role(
+    credential: subjects.Credential | None,
+    *,
+    key: str,
+    label: str,
+    business_line_key: str = "",
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """新增自定义 Issue 角色（201；``If-Match: rev=0``）。"""
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    if expected_revision is not None and int(expected_revision) != 0:
+        return _fail(
+            CODE_VERSION_CONFLICT,
+            f"新建角色必须用 If-Match: rev=0（收到 rev={expected_revision}）",
+            current_revision=0,
+        )
+    try:
+        key_s = workflow_config.validate_role_key(key)
+        if key_s in workflow_config.BUILTIN_ROLE_KEYS:
+            raise workflow_config.ConfigError(
+                "builtin_role_immutable", f"内置角色不可重建（保留 key）：{key_s}", key=key_s
+            )
+        label_s = workflow_config.validate_label(label)
+        bl_s = workflow_config.validate_business_line_ref(
+            business_line_key, allow_wildcard=False
+        )
+    except workflow_config.ConfigError as exc:
+        return _workflow_config_fail(exc)
+    body = {"key": key_s, "label": label_s, "business_line_key": bl_s, "reason": reason_s}
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "create_workflow_role")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            idem, early = _idem_begin(
+                work, credential, "create_workflow_role", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            existing = workflow_config.record_stat(work, "workflow_roles", "key", key_s)
+            if existing is not None:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"角色 key 已存在：{key_s}",
+                    current_revision=_revision_of(existing),
+                    reason="duplicate_key",
+                    key=key_s,
+                )
+            work.execute(
+                "INSERT INTO workflow_roles"
+                " (key, label, builtin, business_line_key, revision) VALUES (?, ?, 0, ?, 1)",
+                (key_s, label_s, bl_s),
+            )
+            after = {
+                "key": key_s,
+                "label": label_s,
+                "builtin": False,
+                "business_line_key": bl_s,
+                "revision": 1,
+            }
+            _workflow_event(
+                work,
+                "workflow.role_changed",
+                "workflow_role",
+                key_s,
+                subject=subject,
+                operation="create",
+                before=None,
+                after=after,
+                revision=1,
+                reason=reason_s,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True, "", 201, {"role": after, "revision": 1, "changed": True}, revision=1
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG, f"写入被存储层拒绝：{exc}", reason="integrity_error"
+        )
+
+
+def update_workflow_role(
+    credential: subjects.Credential | None,
+    *,
+    key: str,
+    label: str | None = None,
+    business_line_key: str | None = None,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改角色 label / business_line_key（内置角色只可改 label）。"""
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    key_s = str(key or "").strip().lower()
+    body = {
+        "key": key_s,
+        "label": label,
+        "business_line_key": business_line_key,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_workflow_role")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            row = workflow_config.record_stat(work, "workflow_roles", "key", key_s)
+            if row is None or row["deleted_at_ms"] is not None:
+                return _fail(
+                    CODE_WORKFLOW_NOT_FOUND, f"角色不存在或已删除：{key_s}", key=key_s
+                )
+            idem, early = _idem_begin(
+                work, credential, "update_workflow_role", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            current = _revision_of(row)
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return conflict
+            before = workflow_config.role_view(row)
+            try:
+                new_label = (
+                    before["label"] if label is None else workflow_config.validate_label(label)
+                )
+                if business_line_key is None:
+                    new_bl = before["business_line_key"]
+                else:
+                    new_bl = workflow_config.validate_business_line_ref(
+                        business_line_key, allow_wildcard=False
+                    )
+                    if before["builtin"] and new_bl != before["business_line_key"]:
+                        raise workflow_config.ConfigError(
+                            "builtin_role_immutable",
+                            f"内置角色的 business_line_key 不可改：{key_s}",
+                            key=key_s,
+                        )
+            except workflow_config.ConfigError as exc:
+                return _workflow_config_fail(exc)
+            if new_label == before["label"] and new_bl == before["business_line_key"]:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"role": before, "revision": current, "changed": False},
+                    revision=current,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+            new_revision = current + 1
+            work.execute(
+                "UPDATE workflow_roles SET label = ?, business_line_key = ?, revision = ?"
+                " WHERE key = ? AND revision = ?",
+                (new_label, new_bl, new_revision, key_s, current),
+            )
+            after = dict(before)
+            after["label"] = new_label
+            after["business_line_key"] = new_bl
+            after["revision"] = new_revision
+            _workflow_event(
+                work,
+                "workflow.role_changed",
+                "workflow_role",
+                key_s,
+                subject=subject,
+                operation="update",
+                before=before,
+                after=after,
+                revision=new_revision,
+                reason=reason_s,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"role": after, "revision": new_revision, "changed": True},
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def delete_workflow_role(
+    credential: subjects.Credential | None,
+    *,
+    key: str,
+    mode: str = "",
+    migrate_to_role: str = "",
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """删自定义角色：``mode`` ∈ ``unassign`` / ``migrate``（``migrate`` 要 ``migrate_to_role``）。
+
+    - 内置 5 角色不可删（400 ``builtin_role_immutable``）。
+    - 角色被策略引用（``workflow_transition_roles``）：``migrate`` 把引用改写到目标
+      角色（受影响策略 revision 递增）；``unassign`` 直接拒绝（禁止悬空策略引用）。
+    - Issue 角色分配（``issue_roles``）：``unassign`` 删行；``migrate`` 改写到目标角色
+      （该 Issue 已有目标角色行时合并成一行并删源行）。
+    - 该角色的预设一并删除，不留悬空预设。
+    """
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    key_s = str(key or "").strip().lower()
+    mode_s = str(mode or "").strip().lower()
+    target_s = str(migrate_to_role or "").strip().lower()
+    body = {
+        "key": key_s,
+        "mode": mode_s,
+        "migrate_to_role": target_s,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "delete_workflow_role")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            row = workflow_config.record_stat(work, "workflow_roles", "key", key_s)
+            if row is None or row["deleted_at_ms"] is not None:
+                return _fail(
+                    CODE_WORKFLOW_NOT_FOUND, f"角色不存在或已删除：{key_s}", key=key_s
+                )
+            if bool(row["builtin"]):
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    f"内置角色不可删除：{key_s}",
+                    reason="builtin_role_immutable",
+                    key=key_s,
+                )
+            idem, early = _idem_begin(
+                work, credential, "delete_workflow_role", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            current = _revision_of(row)
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return conflict
+            if mode_s not in ("", "unassign", "migrate"):
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    "mode 只能是 unassign 或 migrate",
+                    reason="invalid_delete_mode",
+                    mode=mode_s,
+                )
+            policy_refs = work.execute(
+                "SELECT DISTINCT policy_key, transition_key FROM workflow_transition_roles"
+                " WHERE role_key = ?",
+                (key_s,),
+            ).fetchall()
+            issue_refs = work.execute(
+                "SELECT issue_id, assignee_uid FROM issue_roles WHERE role_key = ?",
+                (key_s,),
+            ).fetchall()
+            preset_count = 0
+            if guard.has_table(work, "workflow_role_presets"):
+                preset_count = int(
+                    work.execute(
+                        "SELECT COUNT(*) FROM workflow_role_presets WHERE role_key = ?",
+                        (key_s,),
+                    ).fetchone()[0]
+                )
+            if not mode_s:
+                if policy_refs or issue_refs or preset_count:
+                    return _fail(
+                        CODE_INVALID_WORKFLOW_CONFIG,
+                        "角色仍在使用：请给出 unassign 或 migrate + migrate_to_role",
+                        reason="role_in_use",
+                        key=key_s,
+                        policy_references=len(policy_refs),
+                        issue_assignments=len(issue_refs),
+                        preset_count=preset_count,
+                    )
+                mode_s = "unassign"
+            if mode_s == "migrate":
+                if not target_s:
+                    return _fail(
+                        CODE_INVALID_WORKFLOW_CONFIG,
+                        "mode=migrate 必须给出 migrate_to_role",
+                        reason="migrate_to_role_required",
+                    )
+                if target_s == key_s:
+                    return _fail(
+                        CODE_INVALID_WORKFLOW_CONFIG,
+                        "migrate_to_role 不能是被删除的角色自己",
+                        reason="migrate_to_self",
+                        migrate_to_role=target_s,
+                    )
+                if not workflow_config.role_exists(work, target_s):
+                    return _fail(
+                        CODE_INVALID_WORKFLOW_CONFIG,
+                        f"migrate_to_role 指向的角色不存在或已删除：{target_s}",
+                        reason="unknown_migrate_to_role",
+                        migrate_to_role=target_s,
+                    )
+            elif policy_refs:
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    f"角色 {key_s} 仍被 {len(policy_refs)} 条策略迁移引用："
+                    "先改策略，或用 mode=migrate + migrate_to_role 改写引用",
+                    reason="role_referenced_by_policy",
+                    key=key_s,
+                    policy_references=len(policy_refs),
+                )
+
+            before = workflow_config.role_view(row)
+            policy_revisions: list[str] = []
+            if mode_s == "migrate" and policy_refs:
+                touched = sorted({str(r[0] or "") for r in policy_refs})
+                for policy_key in touched:
+                    policy_row = workflow_config.record_stat(
+                        work, "workflow_policies", "policy_key", policy_key
+                    )
+                    if policy_row is None:
+                        continue
+                    policy_before = workflow_config.policy_view(work, policy_row)
+                    work.execute(
+                        "DELETE FROM workflow_transition_roles"
+                        " WHERE policy_key = ? AND role_key = ?",
+                        (policy_key, key_s),
+                    )
+                    for link in policy_refs:
+                        if str(link[0] or "") != policy_key:
+                            continue
+                        work.execute(
+                            "INSERT OR IGNORE INTO workflow_transition_roles"
+                            " (policy_key, transition_key, role_key) VALUES (?, ?, ?)",
+                            (policy_key, str(link[1] or ""), target_s),
+                        )
+                    policy_revision = int(policy_before["revision"]) + 1
+                    work.execute(
+                        "UPDATE workflow_policies SET revision = ? WHERE policy_key = ?",
+                        (policy_revision, policy_key),
+                    )
+                    policy_after = workflow_config.policy_view(work, policy_row)
+                    policy_after["revision"] = policy_revision
+                    _workflow_event(
+                        work,
+                        "workflow.policy_changed",
+                        "workflow_policy",
+                        policy_key,
+                        subject=subject,
+                        operation="role_renamed",
+                        before=policy_before,
+                        after=policy_after,
+                        revision=policy_revision,
+                        reason=reason_s,
+                        extra={"from_role": key_s, "to_role": target_s},
+                        request_id=request_id,
+                        idempotency_key=idempotency_key,
+                        now_ms=now,
+                    )
+                    policy_revisions.append(policy_key)
+
+            migrated_issues = 0
+            if issue_refs:
+                for ref in issue_refs:
+                    issue_id = str(ref[0] or "")
+                    if mode_s == "unassign":
+                        work.execute(
+                            "DELETE FROM issue_roles WHERE issue_id = ? AND role_key = ?",
+                            (issue_id, key_s),
+                        )
+                    else:
+                        clash = work.execute(
+                            "SELECT 1 FROM issue_roles WHERE issue_id = ? AND role_key = ?",
+                            (issue_id, target_s),
+                        ).fetchone()
+                        if clash is not None:
+                            work.execute(
+                                "DELETE FROM issue_roles WHERE issue_id = ? AND role_key = ?",
+                                (issue_id, key_s),
+                            )
+                        else:
+                            work.execute(
+                                "UPDATE issue_roles SET role_key = ?, source = 'migrated'"
+                                " WHERE issue_id = ? AND role_key = ?",
+                                (target_s, issue_id, key_s),
+                            )
+                    migrated_issues += 1
+                    _emit(
+                        work,
+                        "issue.role_migrated" if mode_s == "migrate" else "issue.role_cleared",
+                        "issue",
+                        issue_id,
+                        subject=subject,
+                        project_id=str(
+                            subjects.project_of_story(work, issue_id) or ""
+                        ),
+                        payload={
+                            "role": key_s,
+                            "to_role": target_s if mode_s == "migrate" else "",
+                            "reason": reason_s,
+                            "actor": subject.uid,
+                            "config_operation": "workflow.role_deleted",
+                        },
+                        request_id=request_id,
+                        idempotency_key=idempotency_key,
+                        now_ms=now,
+                    )
+            if preset_count:
+                work.execute(
+                    "DELETE FROM workflow_role_presets WHERE role_key = ?", (key_s,)
+                )
+            new_revision = current + 1
+            work.execute(
+                "UPDATE workflow_roles SET deleted_at_ms = ?, revision = ?"
+                " WHERE key = ? AND revision = ?",
+                (now, new_revision, key_s, current),
+            )
+            after = dict(before)
+            after["revision"] = new_revision
+            _workflow_event(
+                work,
+                "workflow.role_changed",
+                "workflow_role",
+                key_s,
+                subject=subject,
+                operation="delete",
+                before=before,
+                after=after,
+                revision=new_revision,
+                reason=reason_s,
+                extra={
+                    "mode": mode_s,
+                    "migrate_to_role": target_s,
+                    "migrated_issues": migrated_issues,
+                    "removed_presets": preset_count,
+                    "affected_policies": policy_revisions,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "deleted": key_s,
+                    "mode": mode_s,
+                    "migrate_to_role": target_s,
+                    "migrated_issues": migrated_issues,
+                    "removed_presets": preset_count,
+                    "affected_policies": policy_revisions,
+                    "revision": new_revision,
+                    "changed": True,
+                },
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ── 策略：新增 / 修改 ───────────────────────────────────────────────────────
+
+
+def _validate_policy_payload(
+    conn: sqlite3.Connection,
+    *,
+    name: Any,
+    initial_status: Any,
+    transitions: Any,
+) -> dict[str, Any]:
+    """策略正文校验（fail closed）：名称 / 初始状态 / 迁移边 / 可达性。"""
+    name_s = workflow_config.validate_label(name, field="name")
+    initial_s = workflow_config.validate_initial_status(conn, initial_status)
+    edges = workflow_config.validate_transitions(conn, transitions)
+    workflow_config.validate_reachability(initial_s, edges)
+    return {"name": name_s, "initial_status": initial_s, "transitions": edges}
+
+
+def _write_policy_transitions(
+    conn: sqlite3.Connection, policy_key: str, transitions: list[dict[str, Any]]
+) -> None:
+    conn.execute("DELETE FROM workflow_transition_roles WHERE policy_key = ?", (policy_key,))
+    conn.execute("DELETE FROM workflow_transitions WHERE policy_key = ?", (policy_key,))
+    for transition in transitions:
+        conn.execute(
+            "INSERT INTO workflow_transitions"
+            " (policy_key, transition_key, from_status, to_status, effect,"
+            " allow_any_developer, require_reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                policy_key,
+                transition["transition_key"],
+                transition["from_status"],
+                transition["to_status"],
+                transition["effect"],
+                1 if transition["allow_any_developer"] else 0,
+                1 if transition["require_reason"] else 0,
+            ),
+        )
+        for role_key in transition["allowed_roles"]:
+            conn.execute(
+                "INSERT INTO workflow_transition_roles"
+                " (policy_key, transition_key, role_key) VALUES (?, ?, ?)",
+                (policy_key, transition["transition_key"], role_key),
+            )
+
+
+def create_workflow_policy(
+    credential: subjects.Credential | None,
+    *,
+    policy_key: str,
+    name: str,
+    transitions: Any,
+    initial_status: str = "open",
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """新增全局策略（201；``If-Match: rev=0``）。内置 ``default`` 不可重建。"""
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    if expected_revision is not None and int(expected_revision) != 0:
+        return _fail(
+            CODE_VERSION_CONFLICT,
+            f"新建策略必须用 If-Match: rev=0（收到 rev={expected_revision}）",
+            current_revision=0,
+        )
+    try:
+        key_s = workflow_config.validate_policy_key(policy_key)
+        if key_s == status_policy.DEFAULT_POLICY_KEY:
+            raise workflow_config.ConfigError(
+                "builtin_policy_immutable",
+                f"内置策略 key 保留，不可重建：{key_s}",
+                policy_key=key_s,
+            )
+    except workflow_config.ConfigError as exc:
+        return _workflow_config_fail(exc)
+    body = {
+        "policy_key": key_s,
+        "name": name,
+        "initial_status": initial_status,
+        "transitions": transitions,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "create_workflow_policy")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            idem, early = _idem_begin(
+                work, credential, "create_workflow_policy", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            existing = workflow_config.record_stat(
+                work, "workflow_policies", "policy_key", key_s
+            )
+            if existing is not None:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"策略 key 已存在：{key_s}",
+                    current_revision=_revision_of(existing),
+                    reason="duplicate_key",
+                    policy_key=key_s,
+                )
+            try:
+                normalized = _validate_policy_payload(
+                    work, name=name, initial_status=initial_status, transitions=transitions
+                )
+            except workflow_config.ConfigError as exc:
+                return _workflow_config_fail(exc)
+            work.execute(
+                "INSERT INTO workflow_policies"
+                " (policy_key, name, initial_status, builtin, revision) VALUES (?, ?, ?, 0, 1)",
+                (key_s, normalized["name"], normalized["initial_status"]),
+            )
+            _write_policy_transitions(work, key_s, normalized["transitions"])
+            after = {
+                "policy_key": key_s,
+                "name": normalized["name"],
+                "initial_status": normalized["initial_status"],
+                "builtin": False,
+                "revision": 1,
+                "transitions": normalized["transitions"],
+            }
+            _workflow_event(
+                work,
+                "workflow.policy_changed",
+                "workflow_policy",
+                key_s,
+                subject=subject,
+                operation="create",
+                before=None,
+                after=after,
+                revision=1,
+                reason=reason_s,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True, "", 201, {"policy": after, "revision": 1, "changed": True}, revision=1
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG, f"写入被存储层拒绝：{exc}", reason="integrity_error"
+        )
+
+
+def update_workflow_policy(
+    credential: subjects.Credential | None,
+    *,
+    policy_key: str,
+    name: str | None = None,
+    initial_status: str | None = None,
+    transitions: Any = None,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改策略（name / initial_status / transitions 整表替换）。内置策略只读（400）。"""
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    key_s = str(policy_key or "").strip().lower()
+    body = {
+        "policy_key": key_s,
+        "name": name,
+        "initial_status": initial_status,
+        "transitions": transitions,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_workflow_policy")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            row = workflow_config.record_stat(work, "workflow_policies", "policy_key", key_s)
+            if row is None:
+                return _fail(
+                    CODE_WORKFLOW_NOT_FOUND, f"策略不存在：{key_s}", policy_key=key_s
+                )
+            if bool(row["builtin"]) or key_s == status_policy.DEFAULT_POLICY_KEY:
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    f"内置策略只读（不可编辑）：{key_s}",
+                    reason="builtin_policy_immutable",
+                    policy_key=key_s,
+                )
+            idem, early = _idem_begin(
+                work, credential, "update_workflow_policy", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            current = _revision_of(row)
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return conflict
+            before = workflow_config.policy_view(work, row)
+            try:
+                normalized = _validate_policy_payload(
+                    work,
+                    name=before["name"] if name is None else name,
+                    initial_status=(
+                        before["initial_status"] if initial_status is None else initial_status
+                    ),
+                    transitions=(
+                        before["transitions"] if transitions is None else transitions
+                    ),
+                )
+            except workflow_config.ConfigError as exc:
+                return _workflow_config_fail(exc)
+            if (
+                normalized["name"] == before["name"]
+                and normalized["initial_status"] == before["initial_status"]
+                and normalized["transitions"] == before["transitions"]
+            ):
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"policy": before, "revision": current, "changed": False},
+                    revision=current,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+            new_revision = current + 1
+            work.execute(
+                "UPDATE workflow_policies SET name = ?, initial_status = ?, revision = ?"
+                " WHERE policy_key = ? AND revision = ?",
+                (
+                    normalized["name"],
+                    normalized["initial_status"],
+                    new_revision,
+                    key_s,
+                    current,
+                ),
+            )
+            _write_policy_transitions(work, key_s, normalized["transitions"])
+            after = {
+                "policy_key": key_s,
+                "name": normalized["name"],
+                "initial_status": normalized["initial_status"],
+                "builtin": False,
+                "revision": new_revision,
+                "transitions": normalized["transitions"],
+            }
+            _workflow_event(
+                work,
+                "workflow.policy_changed",
+                "workflow_policy",
+                key_s,
+                subject=subject,
+                operation="update",
+                before=before,
+                after=after,
+                revision=new_revision,
+                reason=reason_s,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"policy": after, "revision": new_revision, "changed": True},
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ── 角色预设 / 项目策略绑定 ─────────────────────────────────────────────────
+
+
+def set_workflow_role_preset(
+    credential: subjects.Credential | None,
+    *,
+    business_line_key: str,
+    role_key: str,
+    assignee_uid: str,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """配 ``(business_line_key, role_key)`` 的预设人员（PUT，upsert）。
+
+    预设人员必须是**项目成员（最低 developer）**：非成员 ⇒ 400
+    ``invalid_workflow_config``（reason=``preset_member_required``），不静默留空。
+    """
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    role_s = str(role_key or "").strip().lower()
+    uid_s = str(assignee_uid or "").strip()
+    try:
+        bl_s = workflow_config.validate_business_line_ref(
+            business_line_key, allow_wildcard=False
+        )
+    except workflow_config.ConfigError as exc:
+        return _workflow_config_fail(exc)
+    if not uid_s:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG,
+            "assignee_uid 必填",
+            reason="preset_member_required",
+            role_key=role_s,
+        )
+    body = {
+        "business_line_key": bl_s,
+        "role_key": role_s,
+        "assignee_uid": uid_s,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "set_workflow_role_preset")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            if not workflow_config.role_exists(work, role_s):
+                return _fail(
+                    CODE_WORKFLOW_NOT_FOUND,
+                    f"角色不存在或已删除：{role_s}",
+                    role_key=role_s,
+                )
+            idem, early = _idem_begin(
+                work, credential, "set_workflow_role_preset", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            resolution = subjects.resolve_identity(uid_s, conn=work)
+            if not resolution.ok:
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    resolution.detail or f"无法解析预设人员：{uid_s}",
+                    reason="preset_member_required",
+                    role_key=role_s,
+                    assignee_uid=uid_s,
+                )
+            target_uid = resolution.uid
+            member_rank = 0
+            for row in work.execute(
+                "SELECT role FROM project_members WHERE uid = ? AND revoked_at_ms IS NULL",
+                (target_uid,),
+            ).fetchall():
+                member_rank = max(
+                    member_rank, authz.ROLE_ORDER.get(str(row[0] or "").strip().lower(), 0)
+                )
+            if member_rank < authz.ROLE_ORDER["developer"]:
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    f"预设人员必须是项目成员且至少 developer：{target_uid}",
+                    reason="preset_member_required",
+                    role_key=role_s,
+                    assignee_uid=target_uid,
+                )
+            existing = work.execute(
+                "SELECT business_line_key, role_key, assignee_uid, assigned_by,"
+                " assigned_at_ms, revision FROM workflow_role_presets"
+                " WHERE business_line_key = ? AND role_key = ?",
+                (bl_s, role_s),
+            ).fetchone()
+            current = _revision_of(existing) if existing is not None else 0
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return conflict
+            before = workflow_config.preset_view(existing) if existing is not None else None
+            if before is not None and before["assignee_uid"] == target_uid:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"role_preset": before, "revision": current, "changed": False},
+                    revision=current,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+            new_revision = current + 1
+            work.execute(
+                "INSERT INTO workflow_role_presets"
+                " (business_line_key, role_key, assignee_uid, assigned_by, assigned_at_ms,"
+                " revision) VALUES (?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(business_line_key, role_key) DO UPDATE SET"
+                " assignee_uid = excluded.assignee_uid,"
+                " assigned_by = excluded.assigned_by,"
+                " assigned_at_ms = excluded.assigned_at_ms,"
+                " revision = excluded.revision",
+                (bl_s, role_s, target_uid, subject.uid, now, new_revision),
+            )
+            after = {
+                "business_line_key": bl_s,
+                "role_key": role_s,
+                "assignee_uid": target_uid,
+                "assigned_by": subject.uid,
+                "assigned_at_ms": now,
+                "revision": new_revision,
+            }
+            _workflow_event(
+                work,
+                "workflow.role_preset_changed",
+                "workflow_role_preset",
+                f"{bl_s}:{role_s}",
+                subject=subject,
+                operation="upsert",
+                before=before,
+                after=after,
+                revision=new_revision,
+                reason=reason_s,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"role_preset": after, "revision": new_revision, "changed": True},
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def set_project_workflow_binding(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    issue_type: str,
+    business_line_key: str,
+    policy_key: str,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """项目策略绑定（PUT，upsert）：``issue_type × business_line_key → policy_key``。
+
+    只**选择**全局策略，不复制策略正文；``issue_type`` / ``business_line_key`` 可写
+    ``*``（未指定时的确定性回落）。绑定变更不追溯已有 Issue（创建时已把
+    ``workflow_policy_key`` 落在 Issue 上）。
+    """
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填")
+    try:
+        type_s = workflow_config.validate_issue_type(issue_type)
+        bl_s = workflow_config.validate_business_line_ref(business_line_key, allow_wildcard=True)
+    except workflow_config.ConfigError as exc:
+        return _workflow_config_fail(exc)
+    policy_s = str(policy_key or "").strip().lower()
+    if not policy_s:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG,
+            "policy_key 必填",
+            reason="unknown_policy",
+        )
+    body = {
+        "project_id": project_s,
+        "issue_type": type_s,
+        "business_line_key": bl_s,
+        "policy_key": policy_s,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "set_project_workflow_binding")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(
+                credential, work, now_ms=now, project_id=project_s
+            )
+            if denied is not None:
+                return denied
+            policy_row = workflow_config.record_stat(
+                work, "workflow_policies", "policy_key", policy_s
+            )
+            if policy_row is None:
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    f"policy_key 不存在：{policy_s}",
+                    reason="unknown_policy",
+                    policy_key=policy_s,
+                )
+            idem, early = _idem_begin(
+                work, credential, "set_project_workflow_binding", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            existing = workflow_config.read_binding(work, project_s, type_s, bl_s)
+            current = int(existing["revision"]) if existing is not None else 0
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return conflict
+            if existing is not None and existing["policy_key"] == policy_s:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"binding": existing, "revision": current, "changed": False},
+                    revision=current,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+            new_revision = current + 1
+            work.execute(
+                "INSERT INTO project_workflow_bindings"
+                " (project_id, issue_type, business_line_key, policy_key, bound_by,"
+                " bound_at_ms, revision) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(project_id, issue_type, business_line_key) DO UPDATE SET"
+                " policy_key = excluded.policy_key, bound_by = excluded.bound_by,"
+                " bound_at_ms = excluded.bound_at_ms, revision = excluded.revision",
+                (project_s, type_s, bl_s, policy_s, subject.uid, now, new_revision),
+            )
+            after = {
+                "project_id": project_s,
+                "issue_type": type_s,
+                "business_line_key": bl_s,
+                "policy_key": policy_s,
+                "bound_by": subject.uid,
+                "bound_at_ms": now,
+                "revision": new_revision,
+            }
+            _workflow_event(
+                work,
+                "workflow.binding_changed",
+                "project_workflow_binding",
+                f"{project_s}:{type_s}:{bl_s}",
+                subject=subject,
+                operation="upsert",
+                before=existing,
+                after=after,
+                revision=new_revision,
+                reason=reason_s,
+                project_id=project_s,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"binding": after, "revision": new_revision, "changed": True},
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ── 自定义迁移入口（``effect=normal``）──────────────────────────────────────
+
+
+def normal_transition(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    transition_key: str,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """按稳定 ``transition_key`` 执行**自定义**迁移（``POST /v1/issues/{id}/transitions/{key}``）。
+
+    词表里的 7 个内置 action（``start`` / ``resolve`` / …）继续走
+    :func:`transition_issue`（各自的完成守卫 / Review / QA / confirm / reopen 门禁）；
+    这里只接 ``effect=normal`` 的自定义迁移 —— 它们没有内置语义，因此不套任何门禁，
+    但**权限**仍按策略矩阵判（``status_policy.evaluate_transition``：maintainer /
+    owner 永久旁路、Issue 角色 OR 匹配、``allow_any_developer``）。
+    """
+    issue_s = str(issue_id or "").strip()
+    key_s = str(transition_key or "").strip()
+    if not issue_s:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填")
+    if not key_s:
+        return _fail(CODE_INVALID_ARGUMENT, "transition_key 必填")
+    reason_s = str(reason or "").strip()
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "normal_transition")
+            if broken is not None:
+                return broken
+            story, outcome = _read_story_ref(work, issue_s)
+            if story is None:
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"issue={_story_not_found_text(issue_s, outcome)}",
+                )
+            story_s = str(story["id"] or issue_s)
+            project = subjects.project_of_story(work, story_s)
+            transition = status_policy.transition_by_key(work, story, key_s)
+            if transition is None or transition.effect != status_policy.EFFECT_NORMAL:
+                current_status = str(story["status"] or "").strip().lower()
+                available = [
+                    item["action"]
+                    for item in status_policy.actions_for_row(work, story)
+                    if item.get("effect") == status_policy.EFFECT_NORMAL
+                ]
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    f"未登记的自定义迁移：{key_s!r}（当前状态 {current_status or '-'}）",
+                    reason="unknown_transition",
+                    actual_status=current_status,
+                    allowed=list(lifecycle_vocab.ALL_ACTIONS) + available,
+                )
+            # 权限：先试维护者档（永久旁路），不够再按策略角色矩阵判 developer 通道。
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project,
+                action="task:update_status",
+            )
+            if not subject.verified:
+                dev = _verify(
+                    credential,
+                    work,
+                    now_ms=now,
+                    project_id=project,
+                    action="issue:update",
+                )
+                if not dev.verified:
+                    return _from_subject(subject)
+                decision = status_policy.evaluate_transition(
+                    work,
+                    story,
+                    transition,
+                    effective_uid=dev.uid,
+                    project_role=str(authz.role_of(dev.uid, project, conn=work) or ""),
+                    now_ms=now,
+                )
+                if not decision.allowed:
+                    return _fail(
+                        subjects.CODE_FORBIDDEN_ROLE,
+                        decision.message,
+                        failed_level=subjects.LEVEL_PROJECT_AUTHORIZED,
+                        project_id=project,
+                        policy_key=transition.policy_key,
+                        transition_key=transition.transition_key,
+                        allowed_roles=list(transition.roles),
+                        allow_any_developer=transition.allow_any_developer,
+                    )
+                subject = dev
+            idem, early = _idem_begin(
+                work,
+                credential,
+                "normal_transition",
+                {"issue_id": story_s, "transition_key": key_s, "reason": reason_s},
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+            current = _revision_of(story)
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return conflict
+            current_status = str(story["status"] or "").strip().lower()
+            if current_status != transition.from_status:
+                return _fail(
+                    flow_lifecycle.CODE_INVALID_TRANSITION,
+                    f"当前状态 {current_status} 不能走迁移 {transition.transition_key}"
+                    f"（要求 from_status={transition.from_status}）",
+                    actual_status=current_status,
+                    transition_key=transition.transition_key,
+                    from_status=transition.from_status,
+                    to_status=transition.to_status,
+                )
+            if transition.require_reason and not reason_s:
+                return _fail(
+                    flow_lifecycle.CODE_REASON_REQUIRED,
+                    f"迁移 {transition.transition_key} 要求给出 reason",
+                    transition_key=transition.transition_key,
+                )
+            new_revision = current + 1
+            updated = work.execute(
+                "UPDATE issues SET status = ?, revision = ?,"
+                " updated_at = datetime('now', 'localtime')"
+                " WHERE id = ? AND revision = ?",
+                (transition.to_status, new_revision, story_s, current),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(
+                    CODE_VERSION_CONFLICT, "Issue 在判定后被改动", current_revision=current
+                )
+            _emit(
+                work,
+                "issue.transitioned",
+                "issue",
+                story_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current,
+                after_rev=new_revision,
+                payload={
+                    "from": current_status,
+                    "to": transition.to_status,
+                    "transition_key": transition.transition_key,
+                    "effect": transition.effect,
+                    "policy_key": transition.policy_key,
+                    "reason": reason_s,
+                    "actor": subject.uid,
+                    "action": transition.transition_key,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "story_id": story_s,
+                    "issue_id": story_s,
+                    "status": transition.to_status,
+                    "previous_status": current_status,
+                    "transition_key": transition.transition_key,
+                    "revision": new_revision,
+                    "changed": True,
+                    "action": transition.transition_key,
+                },
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ── Issue 创建：策略解析 + 角色预设自动填充 ─────────────────────────────────
+
+
+def _resolve_issue_policy_key(
+    conn: sqlite3.Connection, project_id: str, issue_type: str, business_line_key: str
+) -> str:
+    """创建 Issue 时解析策略：``issue_type × business_line_key`` 绑定 → 内置默认。"""
+    try:
+        return workflow_config.resolve_policy_key(
+            conn, project_id, issue_type, business_line_key
+        )
+    except sqlite3.Error:
+        return status_policy.DEFAULT_POLICY_KEY
+
+
+def _apply_issue_role_presets(
+    conn: sqlite3.Connection,
+    issue_id: str,
+    project_id: str,
+    *,
+    policy_key: str,
+    business_line_key: str,
+    explicit: dict[str, str],
+    assigned_by: str,
+    now_ms: int,
+) -> dict[str, str]:
+    """角色预设自动填充（显式优先，预设兜底）。
+
+    填充范围：策略里出现的角色 ∪ 该业务线配了预设的角色。优先级
+    ``(business_line_key, role)`` 优先于通用 ``("", role)``。预设人员已不是项目
+    成员（最低 developer）时**跳过**（不把 Issue 创建打挂，也不写一个非成员）。
+    返回实际写入的 ``role_key → assignee_uid``。
+    """
+    written: dict[str, str] = {}
+    if not guard.has_table(conn, "workflow_role_presets"):
+        return written
+    roles: list[str] = []
+    try:
+        policy = status_policy.load_policy(conn, policy_key)
+        roles.extend(sorted({role for t in policy.transitions for role in t.roles}))
+    except status_policy.PolicyError:
+        pass
+    presets: dict[str, str] = {}
+    for row in conn.execute(
+        "SELECT role_key, business_line_key, assignee_uid FROM workflow_role_presets"
+        " WHERE business_line_key IN (?, '') ORDER BY business_line_key DESC",
+        (str(business_line_key or ""),),
+    ).fetchall():
+        role_key = str(row[0] or "").strip()
+        uid = str(row[2] or "").strip()
+        if role_key and uid and role_key not in presets:
+            presets[role_key] = uid
+    for role_key in list(presets):
+        if role_key not in roles:
+            roles.append(role_key)
+    for role_key in roles:
+        explicit_uid = str(explicit.get(role_key) or "").strip()
+        uid = explicit_uid or str(presets.get(role_key) or "").strip()
+        if not uid:
+            continue
+        if not explicit_uid and authz.role_of(uid, project_id, conn=conn) is None:
+            continue
+        status_policy.set_role(
+            conn,
+            issue_id,
+            role_key,
+            uid,
+            source="explicit" if explicit_uid else "preset",
+            assigned_by=assigned_by,
+            assigned_at_ms=now_ms,
+        )
+        # 双写旧列（0.6.0 · 设计 §4.3：写入路径双写角色表与旧列，直到旧列废弃）
+        column = _ROLE_LEGACY_SLOT.get(role_key)
+        if column:
+            conn.execute(
+                f"UPDATE issues SET {column} = ? WHERE id = ?",  # noqa: S608 - 列名是内部常量
+                (uid, issue_id),
+            )
+        written[role_key] = uid
+    return written
+
+
+#: Issue 角色 → 旧列（写 Issue 角色时的双写映射；读面仍是 ``issue_roles`` 优先）。
+_ROLE_LEGACY_SLOT: dict[str, str] = {
+    status_policy.ROLE_HANDLER: "assignee",
+    status_policy.ROLE_REVIEWER: "reviewer_uid",
+    status_policy.ROLE_QA: "qa_uid",
+    status_policy.ROLE_ISSUE_OWNER: "owner",
+}
+
+
 __all__ = [
+    "CODE_INVALID_WORKFLOW_CONFIG",
+    "CODE_WORKFLOW_NOT_FOUND",
+    "WORKFLOW_ACTION_MANAGE",
+    "create_workflow_policy",
+    "create_workflow_role",
+    "create_workflow_status",
+    "delete_workflow_role",
+    "delete_workflow_status",
+    "normal_transition",
+    "set_project_workflow_binding",
+    "set_workflow_role_preset",
+    "update_workflow_policy",
+    "update_workflow_role",
+    "update_workflow_status",
     "CODE_ACCEPTANCE_CLOSED",
     "CODE_ACCEPTANCE_NOT_FOUND",
     "CODE_ALREADY_CLAIMED",

@@ -226,6 +226,12 @@ ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
     ("flow/lifecycle_actions.py", "_apply_update"),
     # 0.4.0 卡 5（#284）：resolved 追加 Task 同事务自动 reopened -> in_progress
     ("flow/commands.py", "append_task"),
+    # 0.6.0（#407 M1c）· 全局配置：删自定义状态时同事务把存量 Issue 迁到 migrate_to
+    # （守卫：migrate_to 必须是非 done 的现存状态 + workflow:manage + 每条一条事件）
+    ("flow/commands.py", "delete_workflow_status"),
+    # 0.6.0（#407 M1c）· 自定义 effect=normal 迁移的唯一入口（守卫：策略矩阵判定
+    # evaluate_transition + 只接 effect=normal 的边；内置 7 个 action 仍走 transition_issue）
+    ("flow/commands.py", "normal_transition"),
 }
 
 _ISSUE_STATUS_SQL = re.compile(r"UPDATE issues SET status\s*=")
