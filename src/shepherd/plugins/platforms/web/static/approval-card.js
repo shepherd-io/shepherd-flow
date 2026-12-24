@@ -32,6 +32,7 @@
     "project.delete": "删除项目",
     "cron.remove": "删除定时任务",
     "cron.renew": "续期定时任务",
+    "cron.create.cross_owner": "跨归属创建定时任务",
     "self.process": "终止进程"
   };
 

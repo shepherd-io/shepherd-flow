@@ -13,7 +13,7 @@
 
 为什么必须强边界：智能体创建任务等于获得**持续执行权** —— 一次性动作变成会重复发生的动作。
 
-七条边界（逐条可测 · each testable）:
+八条边界（逐条可测 · each testable；1–7 为基础边界，8 为跨归属登记新增 · #173）:
 
   1. 归属强制 = 调用者自己（``security.roles.current_profile_id()``；**不用**
      ``Profile.tools`` —— 该字段全仓无消费点，是悬空字段），``created_by = agent:<profile>``
@@ -26,8 +26,13 @@
   6. 表达式校验复用 ``cron.scheduler.validate_schedule`` —— 解析失败**明确报错、不落库**
   7. 移除需审批 —— ``remove`` 经审批引擎发卡（``action='cron.remove'``，
      ``risk_level='P0'``）：approve 才移除；reject / 超时 fail-closed 不删
+  8. 跨归属登记需审批（#173）—— ``create`` 可选传 ``owner``：不传 / 等于调用者 ⇒ 仍是
+     边界 1 的原路径（**无审批**）；``owner != caller`` ⇒ 必须走既有 P0 人类审批
+     （``action='cron.create.cross_owner'``），**不能自批**；批准后 scheduler 才接受
+     ``owner=<他人>`` 的 ``created_by=agent:<caller>`` 落库，并把审批单 id 写进
+     cron 变更审计（一次性消费，重放拒绝）。校验细节在 ``cron/cross_owner.py``
 
-审批层 · Approval layer（仅 ``remove``）:
+审批层 · Approval layer（``remove`` + 跨归属 ``create``）:
 
 引擎 + 适配器由 Gateway 注入（``set_approval_deps``），当前会话上下文由
 ``set_cron_remove_context`` 逐消息更新 —— 与 ``tools/story_delete.py`` 同一条链路，
@@ -62,6 +67,12 @@ from typing import Any
 
 from ..approval.guard import approval_guard
 from ..cron import limits as _limits
+from ..cron.cross_owner import (
+    CROSS_OWNER_APPROVAL_ACTION,
+    CROSS_OWNER_RISK_LEVEL,
+    approval_target as _cross_owner_target,
+    is_valid_owner as _valid_owner_name,
+)
 from ..cron.executor import CRON_CONTEXT_ENV
 from ..cron.scheduler import (
     CronError,
@@ -215,17 +226,23 @@ def _check_limits(max_runs: Any, timeout_seconds: Any) -> str | None:
     return None
 
 
-def _approval_unavailable() -> str | None:
-    """边界 7 前置：审批引擎 / 适配器未注入 → 明确报错。
+def _approval_deps_unavailable(engine_key: str, adapter_key: str) -> str | None:
+    """审批前置（三条审批路径共用）：引擎 / 适配器未注入 → 明确报错。
 
     绝不静默等待超时（那会让智能体以为「申请已发出」，实则永远不会有人决策）。
-    返回拒绝消息或 None。
+    文案按路径各给各的（``engine_key`` / ``adapter_key``：移除说「未移除」、跨归属
+    登记说「未创建」、续期说「续期未生效」），判据只有这一处。
     """
     if _engine is None:
-        return _reject("approval_engine_missing", _t("engine_not_configured"))
+        return _reject("approval_engine_missing", _t(engine_key))
     if _adapter is None:
-        return _reject("approval_adapter_missing", _t("adapter_not_configured"))
+        return _reject("approval_adapter_missing", _t(adapter_key))
     return None
+
+
+def _approval_unavailable() -> str | None:
+    """边界 7 前置：移除审批的引擎 / 适配器未注入 → 明确报错。"""
+    return _approval_deps_unavailable("engine_not_configured", "adapter_not_configured")
 
 
 def _summary(job: dict[str, Any], *, latest_run_id: str | None = None) -> dict[str, Any]:
@@ -287,6 +304,7 @@ async def handler(
     add_runs: int | None = None,
     review_days: int | None = None,
     request_id: str = "",
+    owner: str = "",
 ) -> str:
     """登记 / 管理本智能体自己的周期任务 · Manage this agent's own periodic jobs.
 
@@ -312,11 +330,14 @@ async def handler(
         max_runs: 最大执行次数（create 必填，≤ 60）
         timeout_seconds: 单次超时秒数（默认 600，≤ 1800）
         reason: 变更理由（审计留痕）
+        owner: 目标归属 profile（**仅 create**；省略 / 等于调用者 ⇒ 原路径无审批；
+            跨归属 ⇒ 需人类审批，批准后才落库，见边界 8）
 
     Returns:
         JSON 字符串：``status`` = 落库结果 / ``rejected``（边界或校验拒绝）/
         ``remove_rejected`` / ``remove_timeout``（审批未通过，fail-closed）/
-        ``error``（框架侧异常）。**拒绝路径不落库。**
+        ``cross_owner_rejected`` / ``cross_owner_timeout``（跨归属登记审批未通过，
+        fail-closed，不落库）/ ``error``（框架侧异常）。**拒绝路径不落库。**
     """
     action = (action or "").strip().lower()
     if action not in ACTIONS:
@@ -327,6 +348,11 @@ async def handler(
 
     caller = _caller()
     changed_by = f"agent:{caller}"
+
+    # ``owner`` 只对登记（create）有意义；改/停/删他人任务没有审批通道 ⇒ 明确拒绝
+    # （放在读分支之前：带了 owner 的读请求同样拒，规则只认动作，不看先后）
+    if action != "create" and _provided(owner):
+        return _reject("owner_only_for_create", _t("owner_only_for_create", action=action))
 
     # ── 只读：list / show（读不受归属限制 —— 读操作永远放行）─────────
     if action == "list":
@@ -391,9 +417,10 @@ async def handler(
         job_id = job_id.strip()
 
     if action == "create":
-        return _create(
+        return await _create(
             caller=caller,
             changed_by=changed_by,
+            owner=owner,
             name=name,
             schedule=schedule,
             job_type=job_type,
@@ -539,10 +566,22 @@ async def handler(
     return _reject("remove_unexpected_state", _t("unexpected_state", job_id=job_id))
 
 
-def _create(
+def _cross_owner_approval_unavailable() -> str | None:
+    """边界 8 前置：审批引擎 / 适配器未注入 ⇒ 明确报错、**不落库**。
+
+    与另外两条审批路径同一判据（``_approval_deps_unavailable``：引擎 + 适配器
+    必须都在），只是文案说「未创建」而不是「未移除」/「续期未生效」。
+    """
+    return _approval_deps_unavailable(
+        "cross_owner_engine_not_configured", "cross_owner_adapter_not_configured"
+    )
+
+
+async def _create(
     *,
     caller: str,
     changed_by: str,
+    owner: str,
     name: str,
     schedule: str,
     job_type: str,
@@ -562,7 +601,12 @@ def _create(
     timeout_seconds: int | None,
     reason: str,
 ) -> str:
-    """create 分支 —— 边界逐条前置，全部通过才落库。"""
+    """create 分支 —— 边界逐条前置，全部通过才落库。
+
+    边界 8（#173）：``owner`` 显式给出且 ``!= caller`` ⇒ **先审批再落库**（既有 P0
+    人类审批，approve 才 ``create_job(owner=..., cross_owner_approval=<id>)``；
+    reject / 超时 fail-closed，不落库）。不传 / 等于调用者 ⇒ 边界 1 原路径，无审批。
+    """
     # 边界 2：执行体白名单（维护类会删数据，只能由人从命令行登记）
     jt = (job_type or "").strip().lower()
     if jt not in AGENT_JOB_TYPES:
@@ -589,13 +633,72 @@ def _create(
     except CronError as exc:
         return _reject("invalid_schedule", _t("invalid_schedule", error=str(exc)))
 
+    # ── 边界 8：跨归属登记 ⇒ 人类审批门禁（卡先弹，批准才落库）──────────
+    owner_eff = owner.strip() if _provided(owner) else caller
+    approval_id: str | None = None
+    if owner_eff != caller:
+        if not _valid_owner_name(owner_eff):
+            # 归属名非法 ⇒ 连卡都不该弹（卡上的 owner 必须是能对应到 profile 的名字）
+            return _reject(
+                "owner_invalid", _t("owner_invalid", owner=owner_eff), owner=owner_eff
+            )
+        unavailable = _cross_owner_approval_unavailable()
+        if unavailable:
+            return unavailable
+        target = _cross_owner_target((name or "").strip(), owner_eff)
+        # 防重复申请（同 action + 同 target 未决）· Prevent duplicate pending requests
+        if _engine.has_pending(CROSS_OWNER_APPROVAL_ACTION, target):
+            return _reject(
+                "duplicate_pending",
+                _t("cross_owner_duplicate_pending", owner=owner_eff, name=name),
+                owner=owner_eff,
+            )
+        async with approval_guard(
+            action=CROSS_OWNER_APPROVAL_ACTION,
+            target=target,
+            # P0：借用他人持续执行权，与 cron.remove 同档（不新增权限档）
+            risk_level=CROSS_OWNER_RISK_LEVEL,
+            requester=changed_by,          # agent:<caller>（与 created_by 同源）
+            chat_id=_chat_id,
+            context={
+                "reason": _t(
+                    "cross_owner_card_reason", caller=caller, owner=owner_eff, name=name
+                ),
+                "job_name": (name or "").strip(),
+                "owner": owner_eff,
+                "caller": caller,
+                "schedule": expr,
+                "job_type": jt,
+                "max_runs": _as_int(max_runs),
+                "change_reason": reason,
+            },
+            timeout=APPROVAL_TTL_SECONDS,
+            engine=_engine,
+            adapter=_adapter,
+        ) as req:
+            if not req.approved():
+                # 拒绝 / 超时 ⇒ fail-closed：**不落库**（绝不拿未批准的凭据创建）
+                rejected = req.rejected()
+                return _ok(
+                    "cross_owner_rejected" if rejected else "cross_owner_timeout",
+                    _t(
+                        "cross_owner_rejected" if rejected else "cross_owner_timeout",
+                        owner=owner_eff,
+                        name=name,
+                    ),
+                    owner=owner_eff,
+                    approval_id=req.id,
+                )
+            approval_id = req.id
+
     try:
         job = create_job(
             name=name,
             schedule=expr,
             job_type=jt,
-            owner=caller,                  # 边界 1：归属强制 = 调用者（参数不暴露 owner）
+            owner=owner_eff,               # 边界 1：默认 = 调用者；跨归属已过审批门禁
             created_by=changed_by,         # 审计身份：agent:<profile>
+            cross_owner_approval=approval_id,  # 边界 8：一次性审批凭据（无 / 同 owner ⇒ None）
             participation=participation or None,
             agent_segment=agent_segment or None,
             handoff_format=handoff_format or None,
@@ -620,6 +723,9 @@ def _create(
     except Exception as exc:  # noqa: BLE001 - 框架侧异常如实回报，不静默
         return _dumps({"status": "error", "error": type(exc).__name__, "message": str(exc)})
 
+    extra: dict[str, Any] = {}
+    if approval_id:
+        extra = {"cross_owner_approval_id": approval_id}
     return _ok(
         "created",
         _t(
@@ -632,6 +738,7 @@ def _create(
         job=_summary(job),
         owner=job["owner"],
         created_by=job["created_by"],
+        **extra,
     )
 
 
@@ -899,11 +1006,9 @@ async def _renew(
 
 def _renew_approval_unavailable() -> str | None:
     """续期审批前置：引擎 / 适配器未注入 → 明确报错（绝不静默等待超时）。"""
-    if _engine is None:
-        return _reject("approval_engine_missing", _t("renew_engine_not_configured"))
-    if _adapter is None:
-        return _reject("approval_adapter_missing", _t("renew_adapter_not_configured"))
-    return None
+    return _approval_deps_unavailable(
+        "renew_engine_not_configured", "renew_adapter_not_configured"
+    )
 
 
 def _renew_detail(applied: dict[str, Any]) -> str:
@@ -972,7 +1077,9 @@ def _renew_replay(grant: dict[str, Any], *, job_id: str) -> str:
 CRON_TOOL_DEF: dict[str, Any] = {
     "name": "cron",
     # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
-    # 七个动作风险不同档；🔴 只有 ``remove`` 要人类审批（P0）——
+    # 七个动作风险不同档；🔴 ``remove`` 无条件要人类审批（P0）；
+    #    ``create`` 只在**跨归属**（owner != caller）时要审批（P0，条件式 ⇒ 动作级
+    #    声明仍是免审批，判定在 handler 内，见边界 8 / #173）——
     #    这正是「工具 × 动作」的第二个样板：整条工具进 APPROVAL_TOOLS 会让
     #    「建一条定时」也被拖进审批（2026-09-27 已把 cron 移出播报的审批类）。
     # 汇总回合：七个一律不给（定时 = 派活，不是本轮的收敛动作）。
@@ -1016,6 +1123,9 @@ CRON_TOOL_DEF: dict[str, Any] = {
         "由定时任务唤起的运行不得续期（自续期被拒）。同 request_id 重放只落地一次。\n"
         "  - show / list 返回 runs_remaining 与 estimated_exhaustion_at；"
         "stop_reason 说明为什么停（max_runs_exhausted / grant_revoked）\n"
+        "  - 跨归属登记（create 可选 owner）：不传 / 等于调用者 = 原路径（无审批）；"
+        "owner != 调用者 → 必须先经人类审批（不能自批），批准后才落库并记审计，"
+        "reject / 超时 fail-closed 不落库\n"
         "命令行绕过后门已被 SelfGuard 拦截 —— 请用本工具，不要用 terminal 直调 "
         "`shepherd cron create/update/remove/renew`。\n"
         "No run-once / steps / audit actions (CLI-only by design)."
@@ -1112,6 +1222,14 @@ CRON_TOOL_DEF: dict[str, Any] = {
                 "description": (
                     "幂等键 · Idempotency key (renew): same request_id replays the same "
                     "result and applies at most one extension"
+                ),
+            },
+            "owner": {
+                "type": "string",
+                "description": (
+                    "目标归属 profile · Target owner profile (create only; omit or pass the "
+                    "caller = normal path with no approval; a different owner requires a "
+                    "human approval first and is recorded in the cron audit)"
                 ),
             },
         },
