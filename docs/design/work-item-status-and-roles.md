@@ -808,6 +808,42 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 - **不做**：Task 状态机与经办人操作语义**不变**（`task:update_status` 等判定不动）；
   0.6.0 不开放 Task 状态策略；不改 `flow_tasks` 其它列。
 
+### 8.12 跨 Issue 移动 Task（0.6.0 · 已落地，#411）
+
+- **入口**：`POST /v1/tasks/{taskId}/move`（body：`issue_id` 必填、`phase_id` /
+  `reason` / `drop_dependencies` 可选；`Idempotency-Key` 必填、`If-Match` 可选）。
+  命令层 `flow.commands.move_task`。**不新增迁移**（改的是行归属，不是 schema）。
+- **权限**：`task:reassign`（maintainer 档；不新增权限档，**不加 own 变体** —— 移动
+  会影响两个 Issue 的交付语义，只给维护者）。
+- **同项目 only（v1）**：目标 Issue 的项目与 Task 当前项目不一致 ⇒ 409
+  `cross_project_move_unsupported`（`task_key` 按项目发号且不可变，跨项目要重新发号）。
+- **目标 Issue 状态**：`done` / `closed` / `archived` ⇒ 409 `issue_terminal`；
+  `resolved` / `reviewed` / `accepted` ⇒ **同一事务**重开为 `reopen`
+  （`reopen_count + 1`、`revision + 1`，事件 `issue.reopened` + `reason="task_moved"`，
+  `gates_invalidated` 与 `append_task` 同口径）。
+- **目标 Phase**：`phase_id` 可选，按 id 或标题在**目标 Issue 内**解析（不属于目标
+  Issue ⇒ 400 `invalid_argument` / `details.reason=phase_not_found`）；缺省复用 /
+  新建默认 `Execution` 阶段（与 `append_task` 共用 `_resolve_phase_for_append`）。
+  移动后在目标 Phase 内的 `sequence = MAX(sequence) + 1`。
+- **保留 Task 身份**：`task_key` / `role_key` / `assignee` / `title` / `status` /
+  `completed_at` 一律不改；**不**重放目标业务线的角色预设；**不**改 Task 状态机。
+- **拒绝（409）**：活跃 claim（共享谓词 `subjects.active_claim`，遵守
+  `claim_lease_expiry` 开关）⇒ `task_has_active_claim`；任何交付 / 验收 / 完成记录
+  （`delivery_manifests` 任一行、`verified_delivery_id`、`completed_at`）⇒
+  `task_has_delivery`；移动会产生跨 Issue 依赖 ⇒ `task_has_dependencies`
+  （`drop_dependencies=true` 时只删**跨 Issue** 的依赖边，同目标 Issue 内的边保留，
+  被删的边记入事件 `dropped_dependencies`）。
+- **一致性**：同事务更新 `flow_progress_log.issue_id`（denormalized copy）；
+  `agent_branches.issue_id` 是来源快照，**不改**；源 Issue 的 status / revision 不变
+  （移走最后一个 Task 也不自动收口）。
+- **事件**：`task.moved`（`from_issue_id` / `to_issue_id` / `from_phase_id` /
+  `to_phase_id` / `previous_sequence` / `sequence` / `reason` / `task_key` /
+  `role_key` / `assignee` / `dropped_dependencies` / `progress_rows_rehomed` /
+  `target_issue_reopened` / `revision` / `authz_action`）。
+- **幂等 / 版本 / no-op**：`Idempotency-Key` 同键重放回原回执；`expected_revision`
+  不符 ⇒ 409 `version_conflict`；同 Issue 同 Phase ⇒ 200 `changed=false`（不涨
+  revision、不写事件）。
+
 ## 九、验收标准
 
 - 需求与 Bug 各自绑定独立生命周期家族；修改需求生命周期不影响 Bug。

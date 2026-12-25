@@ -141,6 +141,12 @@ CODE_ISSUE_ARCHIVED = "issue_archived"
 #: 0.4.0 · #284 · Task 生命周期：终态 Task（``cancelled`` / ``refused``）不可再 claim、
 #: 不可被交付验收改回 ``resolved``；对终态做状态推进同样是这一个码（409）。
 CODE_TASK_TERMINAL = "task_terminal"
+#: 0.6.0 · #411 · 跨 Issue 移动 Task：跨项目不在 v1 支持范围（task_key 按项目发号）。
+CODE_CROSS_PROJECT_MOVE_UNSUPPORTED = "cross_project_move_unsupported"
+#: 0.6.0 · #411 · 有活跃 claim 的 Task 不能移动（先显式 release / 转派）。
+CODE_TASK_HAS_ACTIVE_CLAIM = "task_has_active_claim"
+#: 0.6.0 · #411 · 移动会产生跨 Issue 依赖（除非显式 drop_dependencies）。
+CODE_TASK_HAS_DEPENDENCIES = "task_has_dependencies"
 #: 0.4.0 · #284 · 终态 Issue（``done`` / ``closed`` / ``archived``）不能追加 Task
 #: （提示新建 Issue 并引用原 Issue）。
 CODE_ISSUE_TERMINAL = "issue_terminal"
@@ -253,6 +259,8 @@ _IDEM_PATH = {
     # 0.5.3 · #401 · Task / Phase 标题编辑
     "update_task_title": "flow.commands.update_task_title",
     "update_phase_title": "flow.commands.update_phase_title",
+    # 0.6.0 · #411 · Task 同项目跨 Issue 移动
+    "move_task": "flow.commands.move_task",
     # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）
     "complete_task": "flow.commands.complete_task",
     "submit_delivery": "flow.commands.submit_delivery",
@@ -430,6 +438,14 @@ _REQUIRED_TABLES = {
     # 0.5.3 · #401 · 标题编辑：Task 写 flow_tasks（+ 审计）；Phase 读 issues 判权 + 写 flow_phases
     "update_task_title": ("project_members", "flow_tasks", "domain_events"),
     "update_phase_title": ("project_members", "issues", "flow_phases", "domain_events"),
+    # 0.6.0 · #411 · 跨 Issue 移动 Task：改归属 + 目标 Issue 可能重开（issues）+ 事件
+    "move_task": (
+        "project_members",
+        "issues",
+        "flow_tasks",
+        "flow_phases",
+        "domain_events",
+    ),
     # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）：写 flow_tasks + 事件；
     # `record_task_resolved` 会调 `_maybe_auto_resolve_issue()` 读 `issues`（自动收口
     # 最后一条 Task）⇒ 缺表时报迁移前置错误，而不是运行到收口才 500。
@@ -670,6 +686,9 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_VERSION_RELEASE_BLOCKED: 409,
     CODE_ISSUE_BATCH_COUNT_MISMATCH: 409,
     CODE_TASK_HAS_DELIVERY: 409,
+    CODE_CROSS_PROJECT_MOVE_UNSUPPORTED: 409,
+    CODE_TASK_HAS_ACTIVE_CLAIM: 409,
+    CODE_TASK_HAS_DEPENDENCIES: 409,
     CODE_PROJECT_NOT_EMPTY: 409,
     CODE_MEMBER_NOT_FOUND: 404,
     CODE_INVALID_ROLE: 400,
@@ -7529,6 +7548,20 @@ ACTION_TASK_REFUSED = "task.refused"
 #: 命名与 ``task.claimed`` / ``task.appended`` / ``task.cancelled`` / ``task.refused``
 #: 同一族（``task.<动作>``），不是另一套；验收路径的对外留痕仍是 ``acceptance.decided``。
 ACTION_TASK_RESOLVED = "task.resolved"
+#: 0.6.0 · #411 · 同项目跨 Issue 移动 Task（保留 task_key / role_key / assignee）。
+ACTION_TASK_MOVED = "task.moved"
+
+#: ``move_task`` 的 body 允许的键（接口层白名单用同一份；``expected_revision`` 走
+#: ``If-Match`` 头或 body，同 ``PUT /v1/projects/{projectId}/members/{uid}`` 口径）。
+MOVE_TASK_BODY_FIELDS: tuple[str, ...] = (
+    "issue_id",
+    "phase_id",
+    "reason",
+    "drop_dependencies",
+)
+
+#: ``move_task`` 的 ``reason`` 长度上限（契约 ``TaskMoveInput.reason.maxLength``）。
+TASK_MOVE_REASON_MAX = 500
 
 #: 系统 actor（自动收口写的事件：不是任何凭据持有者做的决定）
 SYSTEM_SUBJECT = subjects.Subject(uid="system", kind="system", handle="auto_resolve_on_last_task")
@@ -7861,6 +7894,374 @@ def append_task(
                     "revision": after_rev if after_rev is not None else issue_rev,
                 },
                 revision=after_rev if after_rev is not None else issue_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def move_task(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    issue_id: str,
+    phase_id: str = "",
+    reason: str = "",
+    drop_dependencies: bool = False,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """同项目内把 Task 改挂到另一个 Issue / Phase（``POST /v1/tasks/{taskId}/move``）。
+
+    0.6.0 · #411（设计：docs/design/work-item-status-and-roles.md §8.12）：
+
+    - **权限**：``task:reassign``（maintainer 档；不新增权限档、不加 own 变体）。
+    - **同项目 only（v1）**：目标 Issue 的项目必须与 Task 当前项目一致，
+      否则 409 ``cross_project_move_unsupported``（``task_key`` 按项目发号且不可变）。
+    - **目标 Issue**：``done`` / ``closed`` / ``archived`` ⇒ 409 ``issue_terminal``；
+      ``resolved`` / ``reviewed`` / ``accepted`` ⇒ 同事务重开为 ``reopen``
+      （``reopen_count + 1``、``revision + 1``、事件 ``issue.reopened``
+      ``reason="task_moved"``），与 ``append_task`` 同一口径。
+    - **目标 Phase**：复用 ``_resolve_phase_for_append``（id 或标题在目标 Issue 内解析；
+      缺省复用 / 建默认 ``Execution``）；不属于目标 Issue ⇒ 400 ``phase_not_found``。
+    - **保留 Task 身份**：``task_key`` / ``role_key`` / ``assignee`` / ``title`` /
+      ``status`` 一律不动；**不**走角色预设代入（不重放目标业务线的预设）。
+    - **拒绝**：活跃 claim（共享谓词：``subjects.active_claim``，含 ``claim_lease_expiry``
+      开关）⇒ 409 ``task_has_active_claim``；任何交付 / 验收 / 完成记录 ⇒ 409
+      ``task_has_delivery``；会产生跨 Issue 依赖 ⇒ 409 ``task_has_dependencies``
+      （显式 ``drop_dependencies=true`` 时只删跨 Issue 的边并在事件里留痕）。
+    - **一致性**：同事务更新 ``flow_progress_log.issue_id``；``agent_branches.issue_id``
+      是来源快照，不改；源 Issue 状态 / revision 不变（移走最后一个 Task 也不自动收口）。
+    - **幂等 / 版本**：``Idempotency-Key`` 走 ``_idem_begin``；``expected_revision``
+      与当前不符 ⇒ 409 ``version_conflict``；同值（同 Issue 同 Phase）⇒ 200
+      ``changed=false``（不涨 revision、不写事件）。
+    """
+    task_ref = str(task_id or "").strip()
+    target_ref = str(issue_id or "").strip()
+    if not task_ref:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 必填", reason="task_id_required")
+    if not target_ref:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填", reason="issue_id_required")
+    phase_ref = str(phase_id or "").strip()
+    reason_s = str(reason or "").strip()
+    if len(reason_s) > TASK_MOVE_REASON_MAX:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"reason 超过 {TASK_MOVE_REASON_MAX} 字符（收到 {len(reason_s)}）",
+            reason="reason_too_long",
+            max_length=TASK_MOVE_REASON_MAX,
+        )
+    drop = bool(drop_dependencies)
+    now = _now(now_ms)
+    try:
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "move_task")
+            if broken is not None:
+                return broken
+            task = _read_task(work, task_ref)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_ref}")
+            task_s = str(task["id"])
+            from_issue_id = str(task["issue_id"] or "")
+            from_phase_id = str(task["phase_id"] or "")
+            from_sequence = int(task["sequence"] or 0)
+            task_keys = set(task.keys())
+            project = subjects.project_of_story(work, from_issue_id)
+            if not project:
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "Task 所属 Issue 未挂项目：无法按项目角色判定移动权",
+                    task_id=task_s,
+                )
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project, action="task:reassign"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            target_row, target_outcome = flow_db.resolve_issue_ref(
+                work, target_ref, alive_only=True
+            )
+            if target_row is None:
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    "issue="
+                    + flow_db.issue_ref_missing_detail(target_ref, target_outcome),
+                )
+            to_issue_id = str(target_row["id"] or "")
+            to_project = str(target_row["project_id"] or "") or subjects.project_of_story(
+                work, to_issue_id
+            )
+            if to_project != project:
+                return _fail(
+                    CODE_CROSS_PROJECT_MOVE_UNSUPPORTED,
+                    "v1 只支持同项目内的 Task 移动（跨项目需重新发号 task_key）",
+                    from_project_id=project,
+                    to_project_id=to_project,
+                )
+
+            body = {
+                "task_id": task_ref,
+                "issue_id": to_issue_id,
+                "phase_id": phase_ref,
+                "reason": reason_s,
+                "drop_dependencies": drop,
+            }
+            key, early = _idem_begin(work, credential, "move_task", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current_rev = _revision_of(task)
+            expected = current_rev if expected_revision is None else int(expected_revision)
+            if expected != current_rev:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current_rev}",
+                    current_revision=current_rev,
+                )
+
+            status_now = str(target_row["status"] or "").strip().lower()
+            if not task_lifecycle_store.issue_accepts_appended_task(status_now):
+                return _fail(
+                    CODE_ISSUE_TERMINAL,
+                    f"目标 Issue 是终态（{status_now}），不能接收移动的 Task",
+                    status=status_now,
+                    reason="issue_terminal",
+                    to_issue_id=to_issue_id,
+                )
+
+            to_phase_id, phase_error = _resolve_phase_for_append(
+                work, issue_id=to_issue_id, phase_ref=phase_ref
+            )
+            if phase_error:
+                return _fail(CODE_INVALID_ARGUMENT, phase_error, reason="phase_not_found")
+
+            # 活跃 claim（共享谓词：含 claim_lease_expiry 开关，不写裸租约判定）
+            claim_row = subjects.active_claim(work, task_s, now_ms=now)
+            if claim_row is not None:
+                return _fail(
+                    CODE_TASK_HAS_ACTIVE_CLAIM,
+                    "Task 上还有活跃 claim：先显式 release / 转派再移动",
+                    claim_id=str(claim_row["claim_id"]),
+                    uid=str(claim_row["uid"] or ""),
+                )
+
+            # 交付 / 验收 / 完成记录：搬过去等于把验收历史挂到没做过的 Issue 上
+            delivery_ids: list[str] = []
+            if guard.has_table(work, "delivery_manifests"):
+                delivery_ids = [
+                    str(row["delivery_id"])
+                    for row in work.execute(
+                        "SELECT delivery_id FROM delivery_manifests WHERE task_id = ?"
+                        " ORDER BY delivery_id",
+                        (task_s,),
+                    ).fetchall()
+                ]
+            verified = (
+                str(task["verified_delivery_id"] or "")
+                if "verified_delivery_id" in task_keys
+                else ""
+            )
+            completed_at = task["completed_at"] if "completed_at" in task_keys else None
+            if delivery_ids or verified or completed_at:
+                return _fail(
+                    CODE_TASK_HAS_DELIVERY,
+                    "Task 已有交付 / 验收 / 完成记录：不能移动到别的 Issue",
+                    delivery_ids=delivery_ids,
+                    verified_delivery_id=verified,
+                    completed_at=completed_at,
+                )
+
+            # 跨 Issue 依赖：移动后两端不在同一个 Issue 的边
+            cross_out: list[str] = []
+            cross_in: list[str] = []
+            if guard.has_table(work, "task_dependencies"):
+                cross_out = [
+                    str(row[0])
+                    for row in work.execute(
+                        "SELECT d.depends_on FROM task_dependencies d"
+                        " JOIN flow_tasks t ON t.id = d.depends_on"
+                        " WHERE d.task_id = ? AND t.issue_id != ? ORDER BY d.depends_on",
+                        (task_s, to_issue_id),
+                    ).fetchall()
+                ]
+                cross_in = [
+                    str(row[0])
+                    for row in work.execute(
+                        "SELECT d.task_id FROM task_dependencies d"
+                        " JOIN flow_tasks t ON t.id = d.task_id"
+                        " WHERE d.depends_on = ? AND t.issue_id != ? ORDER BY d.task_id",
+                        (task_s, to_issue_id),
+                    ).fetchall()
+                ]
+            if (cross_out or cross_in) and not drop:
+                return _fail(
+                    CODE_TASK_HAS_DEPENDENCIES,
+                    "移动会产生跨 Issue 依赖：显式 drop_dependencies=true 或先清依赖",
+                    depends_on=cross_out,
+                    depended_by=cross_in,
+                )
+
+            if to_issue_id == from_issue_id and to_phase_id == from_phase_id:
+                # 同值 no-op：不涨 revision、不写事件。
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "task_id": task_s,
+                        "issue_id": to_issue_id,
+                        "phase_id": to_phase_id,
+                        "sequence": from_sequence,
+                        "previous_issue_id": from_issue_id,
+                        "previous_phase_id": from_phase_id,
+                        "previous_sequence": from_sequence,
+                        "changed": False,
+                        "revision": current_rev,
+                    },
+                    revision=current_rev,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            to_sequence = int(
+                work.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1 FROM flow_tasks WHERE phase_id = ?",
+                    (to_phase_id,),
+                ).fetchone()[0]
+                or 1
+            )
+            updated = work.execute(
+                "UPDATE flow_tasks SET issue_id = ?, phase_id = ?, sequence = ?,"
+                " project_id = ?, revision = revision + 1"
+                " WHERE id = ? AND revision = ?",
+                (to_issue_id, to_phase_id, to_sequence, to_project, task_s, current_rev),
+            )
+            if int(updated.rowcount or 0) == 0:
+                return _fail(
+                    CODE_VERSION_CONFLICT, "Task 在判定后被改动", current_revision=current_rev
+                )
+
+            # flow_progress_log.issue_id 是 denormalized copy（读面按 issue 查）⇒ 同事务改
+            progress_rows = 0
+            if guard.has_table(work, "flow_progress_log"):
+                cur = work.execute(
+                    "UPDATE flow_progress_log SET issue_id = ?"
+                    " WHERE task_id = ? AND issue_id != ?",
+                    (to_issue_id, task_s, to_issue_id),
+                )
+                progress_rows = int(cur.rowcount or 0)
+
+            dropped = {"depends_on": cross_out, "depended_by": cross_in}
+            if drop and (cross_out or cross_in):
+                if cross_out:
+                    marks = ",".join("?" for _ in cross_out)
+                    work.execute(
+                        f"DELETE FROM task_dependencies WHERE task_id = ?"
+                        f" AND depends_on IN ({marks})",
+                        (task_s, *cross_out),
+                    )
+                if cross_in:
+                    marks = ",".join("?" for _ in cross_in)
+                    work.execute(
+                        f"DELETE FROM task_dependencies WHERE depends_on = ?"
+                        f" AND task_id IN ({marks})",
+                        (task_s, *cross_in),
+                    )
+
+            # 目标 Issue 处于 pre-terminal（resolved / reviewed / accepted）⇒ 同事务重开
+            issue_rev = _revision_of(target_row)
+            reopened = status_now in flow_lifecycle.PRE_TERMINAL_STATUSES
+            if reopened:
+                work.execute(
+                    "UPDATE issues SET status = ?, reopen_count = reopen_count + 1,"
+                    " revision = revision + 1, updated_at = datetime('now', 'localtime')"
+                    " WHERE id = ? AND status = ?",
+                    (flow_lifecycle.STATUS_REOPEN, to_issue_id, status_now),
+                )
+                _emit(
+                    work,
+                    flow_lifecycle.ACTION_REOPENED,
+                    "issue",
+                    to_issue_id,
+                    subject=subject,
+                    project_id=to_project,
+                    before_rev=issue_rev,
+                    after_rev=issue_rev + 1,
+                    payload={
+                        "reason": "task_moved",
+                        "from": status_now,
+                        "to": flow_lifecycle.STATUS_REOPEN,
+                        "task_id": task_s,
+                        "task_key": _task_key_value(task),
+                        "from_issue_id": from_issue_id,
+                        "gates_invalidated": status_now
+                        in (flow_lifecycle.STATUS_REVIEWED, flow_lifecycle.STATUS_ACCEPTED),
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+
+            task_role_key = (
+                str(task["role_key"] or "")
+                if "role_key" in task_keys
+                else task_roles.TASK_DEFAULT_ROLE_KEY
+            )
+            _emit(
+                work,
+                ACTION_TASK_MOVED,
+                "task",
+                task_s,
+                subject=subject,
+                project_id=to_project,
+                before_rev=current_rev,
+                after_rev=current_rev + 1,
+                payload={
+                    "task_id": task_s,
+                    "task_key": _task_key_value(task),
+                    "from_issue_id": from_issue_id,
+                    "to_issue_id": to_issue_id,
+                    "from_phase_id": from_phase_id,
+                    "to_phase_id": to_phase_id,
+                    "previous_sequence": from_sequence,
+                    "sequence": to_sequence,
+                    "reason": reason_s,
+                    "role_key": task_role_key,
+                    "assignee": str(task["assignee"] or ""),
+                    "dropped_dependencies": dropped,
+                    "progress_rows_rehomed": progress_rows,
+                    "target_issue_reopened": reopened,
+                    "target_issue_status_before": status_now,
+                    "revision": current_rev + 1,
+                    "authz_action": "task:reassign",
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "task_id": task_s,
+                    "issue_id": to_issue_id,
+                    "phase_id": to_phase_id,
+                    "sequence": to_sequence,
+                    "previous_issue_id": from_issue_id,
+                    "previous_phase_id": from_phase_id,
+                    "previous_sequence": from_sequence,
+                    "changed": True,
+                    "revision": current_rev + 1,
+                },
+                revision=current_rev + 1,
             )
             _idem_finish(work, credential, key, result)
             return result

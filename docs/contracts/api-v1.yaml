@@ -3281,6 +3281,76 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/tasks/{taskId}/move:
+    post:
+      tags: [claim]
+      summary: 同项目跨 Issue 移动 Task（保留 task_key / role_key / assignee；0.6.0；#411）
+      description: |+
+        把 Task 改挂到**同一项目内**的另一个 Issue（可选同时改 Phase）。用于
+        「Task 建错单 / 拆分错了 / 复盘时发现 Task 属于另一个 Issue」的纠正（设计 §8.12）。
+
+        - **权限**：`task:reassign`（maintainer 档；不新增权限档，不加 own 变体）。
+        - **同项目 only（v1）**：目标 Issue 的项目与 Task 当前项目不一致 ⇒ 409
+          `cross_project_move_unsupported`（`task_key` 按项目发号且不可变）。
+        - **目标 Issue**：`done` / `closed` / `archived` ⇒ 409 `issue_terminal`；
+          `resolved` / `reviewed` / `accepted` ⇒ **同一事务**自动重开为 `reopen`
+          （`reopen_count + 1`、`revision + 1`，事件 `issue.reopened`
+          `reason="task_moved"`），口径同 `POST /v1/issues/{issueId}/tasks`。
+        - **目标 Phase**：`phase_id` 可选（内部 id 或标题在目标 Issue 内解析；缺省复用
+          / 新建默认 `Execution` 阶段）；不属于目标 Issue ⇒ 400 `invalid_argument`
+          （`details.reason=phase_not_found`）。
+        - **保留 Task 身份**：`task_key` / `role_key` / `assignee` / `title` / `status`
+          一律不改；**不**重放目标业务线的角色预设。
+        - **拒绝**：有活跃 claim（共享谓词：含 `claim_lease_expiry` 开关）⇒ 409
+          `task_has_active_claim`；任何交付 / 验收 / 完成记录 ⇒ 409 `task_has_delivery`；
+          移动会产生跨 Issue 依赖 ⇒ 409 `task_has_dependencies`（显式
+          `drop_dependencies=true` 时只删跨 Issue 的依赖边，并在事件里记
+          `dropped_dependencies`）。
+        - **一致性**：同事务更新 `flow_progress_log.issue_id` 副本；`agent_branches.issue_id`
+          是来源快照，不改；源 Issue 状态 / revision 不变（移走最后一个 Task 也不自动收口）。
+        - **幂等 / 版本**：`Idempotency-Key` 必填；`If-Match: "rev=N"` 可选，给了且与当前
+          Task revision 不符 ⇒ 409 `version_conflict`；同值（同 Issue 同 Phase）⇒ 200
+          `changed=false`（不涨 revision、不写事件）。
+        - **事件**：`task.moved`（payload 带 from/to issue、from/to phase、previous/新
+          sequence、reason、role_key、assignee、dropped_dependencies、revision）。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TaskMoveInput"}
+      responses:
+        "200":
+          description: 已移动（同值 no-op ⇒ `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TaskMoved"}
+        "400":
+          description: 参数非法（unknown_body_field / null_not_allowed / issue_id_required / reason_too_long / phase_not_found / idempotency_key_required / if_match_invalid）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 角色不足（forbidden_role —— 需要 `task:reassign`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Task / 目标 Issue 不存在（task_not_found / story_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: >
+            目标 Issue 终态（issue_terminal）/ 跨项目（cross_project_move_unsupported）/
+            活跃 claim（task_has_active_claim）/ 已有交付（task_has_delivery）/
+            跨 Issue 依赖（task_has_dependencies）/ 版本冲突（version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/tasks/{taskId}/complete:
     post:
       tags: [claim]
@@ -6688,6 +6758,10 @@ components:
             - version_release_blocked
             - issue_batch_count_mismatch
             - task_has_delivery
+            # 0.6.0 · #411：同项目跨 Issue 移动 Task
+            - cross_project_move_unsupported
+            - task_has_active_claim
+            - task_has_dependencies
             - project_not_empty
             - story_not_found
             - task_not_found
@@ -8613,6 +8687,45 @@ components:
           type: boolean
           description: 是否因追加而自动把 Issue 从 `resolved` / `reviewed` / `accepted` 重开为 `reopen`
         revision: {type: integer}
+
+    TaskMoveInput:
+      type: object
+      required: [issue_id]
+      additionalProperties: false
+      properties:
+        issue_id:
+          type: string
+          description: 目标 Issue（内部 id 或 issue_key）；必须属于同一项目。
+        phase_id:
+          type: string
+          description: >-
+            可选 —— 目标 Phase（内部 id 或标题，在目标 Issue 内解析）；缺省复用 / 新建目标
+            Issue 的默认 `Execution` 阶段。
+        reason:
+          type: string
+          maxLength: 500
+          description: 可选 —— 移动原因（落 `task.moved` 事件 payload）。
+        drop_dependencies:
+          type: boolean
+          default: false
+          description: >-
+            显式允许删除「移动后会变成跨 Issue」的依赖边（只删跨 Issue 的边；同目标 Issue
+            内存留）。缺省 false：存在这类边时 409 `task_has_dependencies`。
+
+    TaskMoved:
+      type: object
+      required: [task_id, issue_id, phase_id, sequence, previous_issue_id,
+                 previous_phase_id, previous_sequence, changed, revision]
+      properties:
+        task_id: {type: string}
+        issue_id: {type: string, description: 移动后的 Issue id}
+        phase_id: {type: string, description: 移动后的 Phase id}
+        sequence: {type: integer, description: 移动后在目标 Phase 内的序号（MAX+1）}
+        previous_issue_id: {type: string, description: 移动前的 Issue id（同值 no-op 时即当前）}
+        previous_phase_id: {type: string}
+        previous_sequence: {type: integer}
+        changed: {type: boolean, description: false = 同 Issue 同 Phase 的 no-op（不涨 revision、不写事件）}
+        revision: {type: integer, description: 移动后的 Task revision（no-op 时不涨）}
 
     TaskStopInput:
       type: object
