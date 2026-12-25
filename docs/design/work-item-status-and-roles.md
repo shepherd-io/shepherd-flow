@@ -871,6 +871,74 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
   不符 ⇒ 409 `version_conflict`；同 Issue 同 Phase ⇒ 200 `changed=false`（不涨
   revision、不写事件）。
 
+### 8.13 项目启用哪些全局自定义 Issue 角色（0.6.0 · 已落地，#419，迁移 066）
+
+- **目录仍是全局的**：角色定义只有 `workflow_roles` 一份；项目**不**新增本地角色词表，
+  只保存「启用哪些全局自定义角色」的选择。项目选择是**过滤器**不是授权：可用角色 =
+  内置 5 角色 ∪ (自定义角色 ∩ 已选) ∩ 业务线适用范围（`business_line_key=''` 通用；
+  非空只对该业务线可用）。不扩大 `business_line_key` 作用域，不改 `ROLE_ORDER` /
+  `authz` / `project_members`，不新增权限档。
+- **存储（迁移 066）**：`project_role_selections`（头行，一项目一行：`project_id` 主键、
+  `selection_mode IN ('all','selected')` 默认 `all`、`updated_by`、`updated_at_ms`、
+  `revision` 默认 1）+ `project_role_selection_items`（`(project_id, role_key)` 主键；
+  只装自定义角色；`FOREIGN KEY (role_key) REFERENCES workflow_roles(key)`）+ 索引
+  `idx_prsi_role`。`flow/db.py::RUNTIME_REQUIRED_TABLES` 与 `_ensure_state_integrity_schema`
+  DDL 与迁移同构。**不回填**存量项目。
+- **默认兼容**：没有选择头行 = 未启用选择 = 全部全局自定义角色可用（存量 / 新项目同一
+  口径）；头行 `mode='all'` = 显式恢复全量；头行 `mode='selected'` = 只有 items 里的
+  自定义角色可用（items 为空 = 显式一个都不用）。内置角色始终可用、不参与选择。
+- **唯一读真源**：`flow/role_selection.py` —— `effective_roles` / `effective_role_keys` /
+  `role_state`（`selected` / `available` / `reason`，reason ∈ `not_selected` /
+  `business_line_mismatch` / `unknown_role`）、`split_transition_roles`（策略
+  `allowed_roles` ∩ 项目可用角色 ∩ 业务线适用范围）、`unavailable_references`、
+  `issue_roles_in_use`、`project_view`。所有读面（`GET /v1/projects/{projectId}/workflow-roles`、
+  `GET /v1/issues/{issueId}/workflow`）与写路径校验（Issue 显式 `roles`、Task `role_key`、
+  预设填充、策略迁移判定）都调这里，不各自拼 SQL。
+- **读面**：
+  - `GET /v1/projects/{projectId}/workflow-roles`（可见性同项目读，非成员 / 不存在 ⇒
+    404 `project_not_found`）：`selection`（头行；无头行 ⇒ `mode: all` / `explicit: false` /
+    `revision: 0`）+ `roles`（按项目过滤并标 `selected` / `available` / `reason`）+
+    `unavailable_references`（策略迁移 `allowed_roles` / 角色预设 / Issue 的 `issue_roles`
+    里引用了不可用角色的项；`kind` ∈ `policy_transition` / `role_preset` / `issue_role`）。
+  - 全局 `GET /v1/workflow` **不变**（仍返回完整全局目录，不按项目选择过滤）。
+  - `GET /v1/issues/{issueId}/workflow`：`available_transitions` 每条带 `role_states`
+    （每个 allowed_role 的 `selected` / `available` / `reason`）、`effective_allowed_roles`、
+    `executable`（有效角色非空 或 `allow_any_developer`）；`roles`（Issue 角色分配）逐项
+    带 `selected` / `available` / `reason`；顶层新增 `unavailable_references`。迁移**照常
+    显示不隐藏**（与 `available_actions` 同一真源；`available_actions` 不变）。
+- **写面**：`PUT /v1/projects/{projectId}/workflow-roles/selection`（body：`mode` ∈
+  `all` / `selected`、`role_keys`、`reason`）→ `flow.commands.set_project_role_selection`。
+  - 权限：`workflow:manage` + `project_id`（最低 maintainer / owner，含智能体；
+    `acting_as` 的生效身份与 owner 天花板原样生效）；非成员 404，developer / reporter
+    403 `forbidden_role`。
+  - 校验（400 `invalid_workflow_config`）：`mode` 非法（`invalid_selection_mode`）；
+    `mode=all` 同时给 `role_keys`（`role_keys_not_allowed_with_mode_all`）；未知 / 已删除
+    角色（`unknown_role`）；内置角色出现在 `role_keys`（`builtin_role_not_selectable`）。
+  - 移除保护：要移除的自定义角色在本项目内仍有**未删除 Issue** 的 `issue_roles` 分配
+    ⇒ 409 `role_in_use`（`details.in_use` 列出 `role_key` / `count` / `issue_ids` /
+    `truncated`），要求先迁移或取消分配；不静默丢责任。被策略 / 预设引用**不**阻止收窄
+    （读面 `unavailable_references` 显式暴露）。
+  - `reason` 必填、`Idempotency-Key` 必填、`If-Match` 必填（首次写入 `rev=0`；不符 ⇒ 409
+    `version_conflict`）；同值 ⇒ 200 `changed=false`（不涨 revision、不写事件）；
+    变更写 `workflow.project_role_selection_changed`（`operation=set_selection`，
+    before / after / revision / actor / reason / mode / role_keys / `added_role_keys` /
+    `removed_role_keys`）。
+- **策略 / 预设一致性**：全局策略与预设仍可引用未选中角色；有效迁移
+  allowed_roles = 策略 allowed_roles ∩ 项目可用角色 ∩ 业务线适用范围。过滤后为空且
+  `allow_any_developer=false` ⇒ 该迁移**不可执行**，稳定拒绝 `forbidden_role` +
+  `details.reason = allowed_roles_unavailable`（带 `effective_allowed_roles: []` /
+  `unavailable_roles`），不自动放宽、不静默忽略；`allow_any_developer=true` 照旧放行任意
+  developer。未选中（或业务线不适用）角色的预设**不自动填充**；显式 `roles` 传入未选中
+  角色 ⇒ 409 `role_not_selected_in_project`（`reason` 为 `not_selected` /
+  `business_line_mismatch`）。Task 角色（`flow_tasks.role_key`）解析同样校验项目可用性
+  （未选中 ⇒ 409 `role_not_selected_in_project`）。
+- **全局删除**：`DELETE /v1/workflow/roles/{key}`（现有 `unassign` / `migrate` 约束不变）
+  在同一事务删除所有项目选择里对该角色的引用、同步递增受影响项目选择头行 `revision`，
+  并为每个受影响项目写一条 `workflow.project_role_selection_changed`
+  （`operation=role_deleted_cleanup`、`deleted_role`）；`WorkflowRoleDeleteResult` 增加
+  `removed_role_selections` / `affected_projects`。不留悬挂选择。
+- **不做**：项目本地角色定义、多负责人、权限档、`ROLE_ORDER` 改动、Task 状态机扩展。
+
 ## 九、验收标准
 
 - 需求与 Bug 各自绑定独立生命周期家族；修改需求生命周期不影响 Bug。

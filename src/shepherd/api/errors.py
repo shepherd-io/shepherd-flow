@@ -39,6 +39,12 @@ CODE_WORKFLOW_NOT_FOUND = "workflow_not_found"
 #: 0.6.0 · #407 M1c · 读侧遇到损坏的工作流配置（409，fail closed，不回落更宽松默认）。
 #: 与 :data:`shepherd.flow.status_policy.CODE_WORKFLOW_CONFIG_INVALID` 同一串。
 CODE_WORKFLOW_CONFIG_INVALID = "workflow_config_invalid"
+#: 0.6.0 · #419 · 项目角色选择：移除的角色在项目内仍有未删除 Issue 的 ``issue_roles`` 引用 ⇒ 409。
+#: 与 :data:`shepherd.flow.role_selection.CODE_ROLE_IN_USE` 同一串。
+CODE_ROLE_IN_USE = "role_in_use"
+#: 0.6.0 · #419 · 分配 / 应用了未被项目选中（或业务线不适用）的角色 ⇒ 409。
+#: 与 :data:`shepherd.flow.role_selection.CODE_ROLE_NOT_SELECTED_IN_PROJECT` 同一串。
+CODE_ROLE_NOT_SELECTED_IN_PROJECT = "role_not_selected_in_project"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
@@ -469,6 +475,8 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_INVALID_WORKFLOW_CONFIG,
         CODE_WORKFLOW_NOT_FOUND,
         CODE_WORKFLOW_CONFIG_INVALID,
+        CODE_ROLE_IN_USE,
+        CODE_ROLE_NOT_SELECTED_IN_PROJECT,
         CODE_ISSUE_BATCH_COUNT_MISMATCH,
         CODE_TASK_HAS_DELIVERY,
         # 0.6.0 · #411 · 同项目跨 Issue 移动 Task

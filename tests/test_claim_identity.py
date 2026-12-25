@@ -593,9 +593,11 @@ def test_migration_060_columns_exist_and_legacy_db_self_heals(world: World):
     assert (migrations / "064_version_release_guard.sql").is_file()
     # 0.6.0 · #326：065_task_key_rekey.sql 新增守卫表并重建 trg_task_key_immutable ⇒ latest 到 65
     assert (migrations / "065_task_key_rekey.sql").is_file()
+    # 0.6.0 · #419：066_project_role_selection.sql 新增项目角色启用选择两表 ⇒ latest 到 66
+    assert (migrations / "066_project_role_selection.sql").is_file()
     from shepherd import schema_baseline as sb
 
-    assert sb.latest_schema_version(migrations) == 65
+    assert sb.latest_schema_version(migrations) == 66
 
 
 # ── ⑧ 纯函数：normalize / 读侧兜底 ────────────────────────────────────────

@@ -193,6 +193,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "PATCH /v1/workflow/policies/{policyKey}",
         "PUT /v1/workflow/role-presets/{businessLineKey}/{roleKey}",
         "PUT /v1/projects/{projectId}/workflow-bindings",
+        # 0.6.0 · #419 · 项目自定义角色启用选择
+        "PUT /v1/projects/{projectId}/workflow-roles/selection",
     }
 )
 
@@ -833,6 +835,12 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PUT",
         "/v1/projects/prj-1/workflow-bindings",
         {"policy_key": "default", "reason": "sample"},
+    ),
+    # 0.6.0 · #419 · 项目角色启用选择：样例不带 If-Match ⇒ 400 if_match_required
+    "PUT /v1/projects/{projectId}/workflow-roles/selection": (
+        "PUT",
+        "/v1/projects/prj-1/workflow-roles/selection",
+        {"mode": "all", "reason": "sample"},
     ),
 }
 

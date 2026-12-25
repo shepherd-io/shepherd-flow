@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import _sqlite_guard as guard
-from . import authz
+from . import authz, role_selection
 
 # ── 稳定标识 ────────────────────────────────────────────────────────────────
 
@@ -81,6 +81,10 @@ ROLE_LEGACY_COLUMN: dict[str, str] = {
 CODE_WORKFLOW_CONFIG_INVALID = "workflow_config_invalid"
 CODE_INVALID_TRANSITION = "invalid_transition"
 CODE_FORBIDDEN_ROLE = "forbidden_role"
+
+#: 0.6.0 · #419：迁移的 ``allowed_roles`` 被项目选择 / 业务线适用范围过滤后为空
+#: （且 ``allow_any_developer=0``）⇒ 该迁移**不可执行**的稳定拒绝原因（不自动放宽）。
+REASON_ALLOWED_ROLES_UNAVAILABLE = "allowed_roles_unavailable"
 
 #: 固定原路径的迁移：``accepted -> reopen`` 不读取配置角色/any_developer（安全边界）。
 FIXED_REOPEN_ACCEPTED = "reopen_accepted"
@@ -847,6 +851,27 @@ def _any_developer_action(transition: Transition) -> str:
     return f"workflow:{transition.effect}:any_developer"
 
 
+def _transition_effective_roles(
+    conn: sqlite3.Connection | None, row: Any, transition: Transition
+) -> tuple[list[str], list[dict[str, str]]]:
+    """#419 · 迁移的**有效角色**：``allowed_roles`` ∩ 项目可用角色 ∩ 业务线适用范围。
+
+    可用角色真源是 :mod:`shepherd.flow.role_selection`（项目选择只是过滤器，
+    不是授权）。降级口径：老库没有选择表 / row 上没有 ``project_id``（生命周期
+    服务的老调用点）⇒ 不裁剪（等价于「未启用选择」= 全部角色可用，升级兼容）。
+    """
+    raw = [str(item or "").strip() for item in transition.roles if str(item or "").strip()]
+    if not raw:
+        return [], []
+    project_id = _text(row, "project_id")
+    if not project_id or not role_selection.tables_present(conn):
+        return raw, []
+    business_line_key = _text(row, "business_line_key")
+    return role_selection.split_transition_roles(
+        conn, project_id, business_line_key, raw
+    )
+
+
 def evaluate_transition(
     conn: sqlite3.Connection | None,
     row: Any,
@@ -895,7 +920,10 @@ def evaluate_transition(
                 "transition_key": transition.transition_key,
             },
         )
-    for role_key in transition.roles:
+    # 0.6.0 · #419：有效迁移角色 = 策略 allowed_roles ∩ 项目可用角色 ∩ 业务线适用范围。
+    # 选择只做过滤：被剔掉的角色不自动放宽、也不静默忽略（拒绝细节带原因）。
+    effective_roles, unavailable_roles = _transition_effective_roles(conn, row, transition)
+    for role_key in effective_roles:
         if holds_role(conn, row, role_key, target, now_ms=now_ms):
             return AccessDecision(
                 True,
@@ -919,19 +947,43 @@ def evaluate_transition(
                 "allow_any_developer": True,
             },
         )
+    if unavailable_roles and not effective_roles:
+        # 过滤后为空 ⇒ 迁移**不可执行**（稳定拒绝），绝不自动放宽成 any_developer。
+        return AccessDecision(
+            False,
+            code=CODE_FORBIDDEN_ROLE,
+            message=(
+                f"迁移 {transition.transition_key} 的允许角色在本项目均不可用"
+                "（未选中或业务线不适用）："
+                + "/".join(str(item["role_key"]) for item in unavailable_roles)
+            ),
+            detail={
+                "policy_key": transition.policy_key,
+                "transition_key": transition.transition_key,
+                "allowed_roles": list(transition.roles),
+                "effective_allowed_roles": [],
+                "unavailable_roles": unavailable_roles,
+                "allow_any_developer": transition.allow_any_developer,
+                "reason": REASON_ALLOWED_ROLES_UNAVAILABLE,
+            },
+        )
+    detail: dict[str, Any] = {
+        "policy_key": transition.policy_key,
+        "transition_key": transition.transition_key,
+        "allowed_roles": list(transition.roles),
+        "allow_any_developer": transition.allow_any_developer,
+    }
+    if unavailable_roles:
+        detail["effective_allowed_roles"] = list(effective_roles)
+        detail["unavailable_roles"] = unavailable_roles
     return AccessDecision(
         False,
         code=CODE_FORBIDDEN_ROLE,
         message=(
             f"当前 Issue 角色不匹配迁移 {transition.transition_key} 允许的角色"
-            f"（{'/'.join(transition.roles) or '无配置角色'}）"
+            f"（{'/'.join(effective_roles) or ('无可用角色' if unavailable_roles else '无配置角色')}）"
         ),
-        detail={
-            "policy_key": transition.policy_key,
-            "transition_key": transition.transition_key,
-            "allowed_roles": list(transition.roles),
-            "allow_any_developer": transition.allow_any_developer,
-        },
+        detail=detail,
     )
 
 

@@ -87,6 +87,7 @@ from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import phase_graph
 from shepherd.flow import projects as project_store
+from shepherd.flow import role_selection
 from shepherd.flow import status_policy
 from shepherd.flow import story_switch
 from shepherd.flow import subscriptions as subscription_policy
@@ -112,6 +113,10 @@ WORKFLOW_ACTION_MANAGE = "workflow:manage"
 #: 稳定错误码（真源在 ``flow.workflow_config``；命令层原样透传）。
 CODE_INVALID_WORKFLOW_CONFIG = workflow_config.CODE_INVALID_WORKFLOW_CONFIG
 CODE_WORKFLOW_NOT_FOUND = workflow_config.CODE_WORKFLOW_NOT_FOUND
+#: 0.6.0 · #419 · 项目角色选择：移除的角色在项目内仍有未删除 Issue 引用 ⇒ 409。
+CODE_ROLE_IN_USE = role_selection.CODE_ROLE_IN_USE
+#: 0.6.0 · #419 · 分配 / 应用了未选中（或业务线不适用）的角色 ⇒ 409。
+CODE_ROLE_NOT_SELECTED_IN_PROJECT = role_selection.CODE_ROLE_NOT_SELECTED_IN_PROJECT
 CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
 CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
 CODE_PROJECT_NOT_FOUND = "project_not_found"
@@ -224,6 +229,8 @@ _IDEM_PATH = {
     "update_workflow_policy": "flow.commands.update_workflow_policy",
     "set_workflow_role_preset": "flow.commands.set_workflow_role_preset",
     "set_project_workflow_binding": "flow.commands.set_project_workflow_binding",
+    # 0.6.0 · #419 · 项目自定义角色启用选择
+    "set_project_role_selection": "flow.commands.set_project_role_selection",
     "normal_transition": "flow.commands.normal_transition",
     # Issue 内容 / 类型编辑（#43 + #47）：改 title / content / type
     "update_issue": "flow.commands.update_issue",
@@ -732,6 +739,9 @@ _HTTP_STATUS: dict[str, int] = {
     # 0.6.0 · #407 M1c · 全局工作流配置
     CODE_INVALID_WORKFLOW_CONFIG: 400,
     CODE_WORKFLOW_NOT_FOUND: 404,
+    # 0.6.0 · #419 · 项目角色选择（冲突族）
+    CODE_ROLE_IN_USE: 409,
+    CODE_ROLE_NOT_SELECTED_IN_PROJECT: 409,
     CODE_SELF_ACCEPTANCE_DENIED: 403,
     CODE_OWNER_UNKNOWN: 403,
     CODE_GATE_BLOCKED: 409,
@@ -1838,6 +1848,24 @@ def create_issue(
                             f"未知角色：{role_key!r}",
                             reason="unknown_role",
                             role_key=role_key,
+                        )
+                    # 0.6.0 · #419：项目选择 / 业务线适用范围过滤 —— 未选中的角色不得新分配。
+                    state = role_selection.role_state(
+                        conn, project_s, role_key, business_line_key=branch_key
+                    )
+                    if state is None or not state["available"]:
+                        reason = (
+                            state["reason"]
+                            if state is not None
+                            else role_selection.REASON_UNKNOWN_ROLE
+                        )
+                        return _fail(
+                            CODE_ROLE_NOT_SELECTED_IN_PROJECT,
+                            f"角色 {role_key!r} 在项目 {project_s} 不可用（{reason}）",
+                            reason=reason,
+                            project_id=project_s,
+                            role_key=role_key,
+                            business_line_key=branch_key,
                         )
                     target_uid_raw = str(raw_uid or "").strip()
                     if not target_uid_raw:
@@ -18085,6 +18113,26 @@ def delete_workflow_role(
                 work.execute(
                     "DELETE FROM workflow_role_presets WHERE role_key = ?", (key_s,)
                 )
+            # 0.6.0 · #419：退役角色在同一事务清理所有项目的选择明细（软删不吃 FK 级联，
+            # 不显式清理就会留下悬挂选择）；每个受影响项目写一条选择变更审计。
+            selection_before: list[tuple[str, dict[str, Any]]] = []
+            if guard.has_table(work, "project_role_selection_items"):
+                for sel_row in work.execute(
+                    "SELECT DISTINCT project_id FROM project_role_selection_items"
+                    " WHERE role_key = ? ORDER BY project_id",
+                    (key_s,),
+                ).fetchall():
+                    sel_pid = str(sel_row[0] or "").strip()
+                    if sel_pid:
+                        selection_before.append(
+                            (sel_pid, role_selection.read_selection(work, sel_pid))
+                        )
+                if selection_before:
+                    work.execute(
+                        "DELETE FROM project_role_selection_items WHERE role_key = ?",
+                        (key_s,),
+                    )
+            removed_role_selections = len(selection_before)
             new_revision = current + 1
             work.execute(
                 "UPDATE workflow_roles SET deleted_at_ms = ?, revision = ?"
@@ -18110,11 +18158,39 @@ def delete_workflow_role(
                     "migrated_issues": migrated_issues,
                     "removed_presets": preset_count,
                     "affected_policies": policy_revisions,
+                    "removed_role_selections": removed_role_selections,
+                    "affected_projects": [pid for pid, _ in selection_before],
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            # 0.6.0 · #419 · 每个受影响项目一条选择变更审计（before/after 角色集合）；
+            # 选择头行 revision 同步 +1（内容变了 ⇒ 乐观锁要能看见）。
+            for sel_pid, before_sel in selection_before:
+                sel_revision = int(before_sel.get("revision") or 0) + 1
+                work.execute(
+                    "UPDATE project_role_selections SET revision = ?, updated_by = ?,"
+                    " updated_at_ms = ? WHERE project_id = ?",
+                    (sel_revision, subject.uid, now, sel_pid),
+                )
+                _workflow_event(
+                    work,
+                    "workflow.project_role_selection_changed",
+                    "project_role_selection",
+                    sel_pid,
+                    subject=subject,
+                    operation="role_deleted_cleanup",
+                    before=before_sel,
+                    after=role_selection.read_selection(work, sel_pid),
+                    revision=sel_revision,
+                    reason=reason_s,
+                    project_id=sel_pid,
+                    extra={"deleted_role": key_s},
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
             result = CommandResult(
                 True,
                 "",
@@ -18126,6 +18202,8 @@ def delete_workflow_role(
                     "migrated_issues": migrated_issues,
                     "removed_presets": preset_count,
                     "affected_policies": policy_revisions,
+                    "removed_role_selections": removed_role_selections,
+                    "affected_projects": [pid for pid, _ in selection_before],
                     "revision": new_revision,
                     "changed": True,
                 },
@@ -18728,6 +18806,216 @@ def set_project_workflow_binding(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+# ── 项目 × 自定义角色启用选择（0.6.0 · #419）──────────────────────────────────
+
+
+def set_project_role_selection(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    mode: str,
+    role_keys: Any = None,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """项目启用哪些全局自定义 Issue 角色（``PUT /v1/projects/{id}/workflow-roles/selection``）。
+
+    口径（#419 / 设计边界 §「#419 的设计边界」逐条对应）：
+
+    - ``mode='all'`` = 显式恢复全量（缺头行也等价于全量，升级默认兼容）；
+      ``mode='selected'`` = 只启用 ``role_keys`` 里的自定义角色（空列表 = 一个都不用）。
+    - 内置角色不参与选择（传入 ⇒ 400 ``builtin_role_not_selectable``）；key 必须存在
+      且未软删（否则 400 ``unknown_role``）。
+    - **选择不拒绝引用者**：策略 / 预设仍可引用未选中角色（读面 ``unavailable_references``
+      暴露）；但**移除一个项目内仍有未删除 Issue 在用的角色** ⇒ 409 ``role_in_use``
+      （带 issue 证据），避免责任静默消失。
+    - 权限：``workflow:manage``（``project_id`` 维度，最低 maintainer）；reason /
+      ``If-Match`` / ``Idempotency-Key`` / 审计事件与全局配置写入同一套。
+    """
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填")
+    mode_s = str(mode or "").strip().lower()
+    if mode_s not in role_selection.SELECTION_MODES:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG,
+            "mode 只能是 all 或 selected",
+            reason="invalid_selection_mode",
+            mode=str(mode or ""),
+        )
+    raw_keys = role_keys if role_keys is not None else []
+    if not isinstance(raw_keys, (list, tuple)):
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG,
+            "role_keys 必须是角色 key 数组",
+            reason="invalid_role_keys",
+        )
+    keys: list[str] = []
+    for raw in raw_keys:
+        try:
+            key_s = workflow_config.validate_role_key(raw, field="role_keys")
+        except workflow_config.ConfigError as exc:
+            return _workflow_config_fail(exc)
+        if key_s not in keys:
+            keys.append(key_s)
+    keys.sort()
+    if mode_s == role_selection.MODE_ALL and keys:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG,
+            "mode=all 时不能同时给出 role_keys（恢复全量不需要列举）",
+            reason="role_keys_not_allowed_with_mode_all",
+            role_keys=keys,
+        )
+    body = {
+        "project_id": project_s,
+        "mode": mode_s,
+        "role_keys": keys,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "set_project_role_selection")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(
+                credential, work, now_ms=now, project_id=project_s
+            )
+            if denied is not None:
+                return denied
+            # 每个 key 必须是现存（未软删）的**自定义**角色。
+            for key_s in keys:
+                entry = role_selection.role_state(work, project_s, key_s)
+                if entry is None:
+                    return _fail(
+                        CODE_INVALID_WORKFLOW_CONFIG,
+                        f"角色不存在或已删除：{key_s}",
+                        reason="unknown_role",
+                        role_key=key_s,
+                    )
+                if entry["builtin"]:
+                    return _fail(
+                        CODE_INVALID_WORKFLOW_CONFIG,
+                        f"内置角色不可选择（永远可用）：{key_s}",
+                        reason="builtin_role_not_selectable",
+                        role_key=key_s,
+                    )
+            idem, early = _idem_begin(
+                work, credential, "set_project_role_selection", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            before = role_selection.read_selection(work, project_s)
+            current = int(before["revision"])
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return conflict
+            if before["mode"] == mode_s and list(before["role_keys"]) == keys:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"selection": before, "revision": current, "changed": False},
+                    revision=current,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+            custom_rows = [
+                row for row in role_selection.role_rows(work) if not row["builtin"]
+            ]
+            before_available = role_selection.effective_role_keys(work, project_s)
+            before_custom = {row["key"] for row in custom_rows if row["key"] in before_available}
+            after_custom = (
+                {row["key"] for row in custom_rows}
+                if mode_s == role_selection.MODE_ALL
+                else set(keys)
+            )
+            removed = sorted(before_custom - after_custom)
+            added = sorted(after_custom - before_custom)
+            if removed:
+                in_use = role_selection.issue_roles_in_use(work, project_s, removed)
+                if in_use:
+                    return _fail(
+                        CODE_ROLE_IN_USE,
+                        "移除的角色在项目内仍有未删除 Issue 在使用：先迁移或取消分配"
+                        "（"
+                        + ", ".join(
+                            f"{item['role_key']}×{item['count']}" for item in in_use
+                        )
+                        + "）",
+                        reason="role_in_use",
+                        project_id=project_s,
+                        role_keys=removed,
+                        in_use=in_use,
+                    )
+            new_revision = current + 1
+            work.execute(
+                "INSERT INTO project_role_selections"
+                " (project_id, selection_mode, updated_by, updated_at_ms, revision)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(project_id) DO UPDATE SET"
+                " selection_mode = excluded.selection_mode,"
+                " updated_by = excluded.updated_by,"
+                " updated_at_ms = excluded.updated_at_ms,"
+                " revision = excluded.revision",
+                (project_s, mode_s, subject.uid, now, new_revision),
+            )
+            work.execute(
+                "DELETE FROM project_role_selection_items WHERE project_id = ?",
+                (project_s,),
+            )
+            if mode_s == role_selection.MODE_SELECTED:
+                for key_s in keys:
+                    work.execute(
+                        "INSERT INTO project_role_selection_items"
+                        " (project_id, role_key, selected_by, selected_at_ms)"
+                        " VALUES (?, ?, ?, ?)",
+                        (project_s, key_s, subject.uid, now),
+                    )
+            after = role_selection.read_selection(work, project_s)
+            _workflow_event(
+                work,
+                "workflow.project_role_selection_changed",
+                "project_role_selection",
+                project_s,
+                subject=subject,
+                operation="set_selection",
+                before=before,
+                after=after,
+                revision=new_revision,
+                reason=reason_s,
+                project_id=project_s,
+                extra={
+                    "mode": mode_s,
+                    "role_keys": keys,
+                    "added_role_keys": added,
+                    "removed_role_keys": removed,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"selection": after, "revision": new_revision, "changed": True},
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
 # ── 自定义迁移入口（``effect=normal``）──────────────────────────────────────
 
 
@@ -18815,16 +19103,26 @@ def normal_transition(
                     now_ms=now,
                 )
                 if not decision.allowed:
-                    return _fail(
-                        subjects.CODE_FORBIDDEN_ROLE,
-                        decision.message,
-                        failed_level=subjects.LEVEL_PROJECT_AUTHORIZED,
-                        project_id=project,
-                        policy_key=transition.policy_key,
-                        transition_key=transition.transition_key,
-                        allowed_roles=list(transition.roles),
-                        allow_any_developer=transition.allow_any_developer,
-                    )
+                    # 0.6.0 · #419：把判定细节里的稳定拒绝原因带出来（如
+                    # reason=allowed_roles_unavailable / effective_allowed_roles /
+                    # unavailable_roles）—— 策略矩阵被项目选择过滤为空时不静默降级。
+                    decision_detail = dict(decision.detail or {})
+                    extra: dict[str, Any] = {
+                        "failed_level": subjects.LEVEL_PROJECT_AUTHORIZED,
+                        "project_id": project,
+                        "policy_key": transition.policy_key,
+                        "transition_key": transition.transition_key,
+                        "allowed_roles": list(transition.roles),
+                        "allow_any_developer": transition.allow_any_developer,
+                    }
+                    for key in (
+                        "reason",
+                        "effective_allowed_roles",
+                        "unavailable_roles",
+                    ):
+                        if key in decision_detail:
+                            extra[key] = decision_detail[key]
+                    return _fail(subjects.CODE_FORBIDDEN_ROLE, decision.message, **extra)
                 subject = dev
             idem, early = _idem_begin(
                 work,
@@ -18967,6 +19265,17 @@ def _apply_issue_role_presets(
     for role_key in list(presets):
         if role_key not in roles:
             roles.append(role_key)
+    # 0.6.0 · #419：未选中（或业务线不适用）角色的预设**不自动填充**；
+    # 显式 roles 映射已在上游校验过可用性，这里只裁预设兜底这一路。
+    available = role_selection.effective_role_keys(
+        conn, project_id, business_line_key=str(business_line_key or "")
+    )
+    explicit_keys = {str(k or "").strip().lower() for k in explicit}
+    roles = [
+        role_key
+        for role_key in roles
+        if role_key in available or role_key in explicit_keys
+    ]
     for role_key in roles:
         explicit_uid = str(explicit.get(role_key) or "").strip()
         uid = explicit_uid or str(presets.get(role_key) or "").strip()
@@ -19013,6 +19322,7 @@ __all__ = [
     "delete_workflow_role",
     "delete_workflow_status",
     "normal_transition",
+    "set_project_role_selection",
     "set_project_workflow_binding",
     "set_workflow_role_preset",
     "update_workflow_policy",
