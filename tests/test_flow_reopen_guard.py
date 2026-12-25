@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+from shepherd.flow import commands as flow_commands
 from shepherd.flow import db as flow_db
 from shepherd.tools import issue_archive as archive_tool
 from shepherd.tools import story_flow as story_flow_tool
@@ -226,6 +227,12 @@ ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
     ("flow/lifecycle_actions.py", "_apply_update"),
     # 0.4.0 卡 5（#284）：resolved 追加 Task 同事务自动 reopened -> in_progress
     ("flow/commands.py", "append_task"),
+    # 0.6.0（#411）· 同项目跨 Issue 移动 Task：目标 Issue 在 pre-terminal
+    # （resolved / reviewed / accepted）⇒ 同事务重开为 reopen。守卫四件（与 append_task 同一口径）：
+    # ① 权限 maintainer 档 task:reassign（无 own 变体）；② 终态先由 issue_accepts_appended_task 拒，
+    # 只对 PRE_TERMINAL_STATUSES 重开；③ 状态判定与写入同事务同连接（UPDATE 自带 AND status = ?）；
+    # ④ 落点是 reopen（不是 assigned / in_progress）⇒ 不触发主 Flow 启动守卫、不动主绑定。
+    ("flow/commands.py", "move_task"),
     # 0.6.0（#407 M1c）· 全局配置：删自定义状态时同事务把存量 Issue 迁到 migrate_to
     # （守卫：migrate_to 必须是非 done 的现存状态 + workflow:manage + 每条一条事件）
     ("flow/commands.py", "delete_workflow_status"),
@@ -273,6 +280,27 @@ def test_execution_state_writers_are_guarded():
 
     # 守卫判据与写入必须是同一个连接（另开库 = 判了空库）
     assert "conn=working" in reopen_body
+
+
+def test_move_task_reopen_writer_keeps_its_guard_rationale():
+    """``move_task`` 的 ``issues.status`` 写入（pre-terminal 目标 Issue ⇒ ``reopen``）没绕开守卫。
+
+    登记理由的四条必须同时为真（改掉任一条 ⇒ 这条审计先红，逼着重写理由）：
+    1. 权限是对项目判的 maintainer 档 ``task:reassign``（无 own 变体）；
+    2. 终态先由 ``issue_accepts_appended_task`` 拒，只对 ``PRE_TERMINAL_STATUSES`` 重开；
+    3. 状态判定与写入同一个事务同一个连接，UPDATE 自带 ``AND status = ?``（乐观条件）；
+    4. 落点是 ``reopen``（不是 assigned / in_progress）⇒ 不触发主 Flow 启动守卫、不动主绑定。
+    """
+    body = inspect.getsource(flow_commands.move_task)
+    assert 'action="task:reassign"' in body
+    assert "issue_accepts_appended_task" in body
+    assert "flow_lifecycle.PRE_TERMINAL_STATUSES" in body
+    assert "with _transaction(conn, path=path) as work:" in body
+    assert "WHERE id = ? AND status = ?" in body
+    assert "flow_lifecycle.STATUS_REOPEN" in body
+    # 不走「按主 Flow 二分」那条路（那是 archived 恢复的落点，不是移动重开）
+    assert "reopen_story_detail" not in body
+    assert "get_primary_flow" not in body
 
 
 def test_archived_reopen_reaches_db_layer_only_through_detail():

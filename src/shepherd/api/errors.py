@@ -48,6 +48,12 @@ CODE_VERSION_RELEASE_BLOCKED = "version_release_blocked"
 CODE_ISSUE_BATCH_COUNT_MISMATCH = "issue_batch_count_mismatch"
 #: 物理删除被拒：Issue 有未被顶替的交付证据（只能归档或软删）。
 CODE_TASK_HAS_DELIVERY = "task_has_delivery"
+#: 0.6.0 · #411 · 同项目跨 Issue 移动 Task：v1 不支持跨项目（task_key 按项目发号）。
+CODE_CROSS_PROJECT_MOVE_UNSUPPORTED = "cross_project_move_unsupported"
+#: 0.6.0 · #411 · 有活跃 claim 的 Task 不能移动（先 release / 转派）。
+CODE_TASK_HAS_ACTIVE_CLAIM = "task_has_active_claim"
+#: 0.6.0 · #411 · 移动会产生跨 Issue 依赖（显式 drop_dependencies=true 才删边）。
+CODE_TASK_HAS_DEPENDENCIES = "task_has_dependencies"
 #: 删除项目前置条件：项目内仍有未删除 Issue。
 CODE_PROJECT_NOT_EMPTY = "project_not_empty"
 CODE_STORY_NOT_FOUND = "story_not_found"
@@ -462,6 +468,10 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_WORKFLOW_CONFIG_INVALID,
         CODE_ISSUE_BATCH_COUNT_MISMATCH,
         CODE_TASK_HAS_DELIVERY,
+        # 0.6.0 · #411 · 同项目跨 Issue 移动 Task
+        CODE_CROSS_PROJECT_MOVE_UNSUPPORTED,
+        CODE_TASK_HAS_ACTIVE_CLAIM,
+        CODE_TASK_HAS_DEPENDENCIES,
         CODE_PROJECT_NOT_EMPTY,
         CODE_STORY_NOT_FOUND,
         CODE_TASK_NOT_FOUND,
@@ -738,6 +748,9 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_PROJECT_NOT_FOUND: "project not found",
     CODE_ISSUE_BATCH_COUNT_MISMATCH: "issue count changed; re-read the project before deleting",
     CODE_TASK_HAS_DELIVERY: "issue has delivery evidence and can only be archived",
+    CODE_CROSS_PROJECT_MOVE_UNSUPPORTED: "moving a task across projects is not supported",
+    CODE_TASK_HAS_ACTIVE_CLAIM: "task has an active claim; release or reassign it before moving",
+    CODE_TASK_HAS_DEPENDENCIES: "move would create cross-issue dependencies; pass drop_dependencies=true or clear them first",
     CODE_PROJECT_NOT_EMPTY: "project still has issues; delete them before deleting the project",
     CODE_STORY_NOT_FOUND: "story not found",
     CODE_TASK_NOT_FOUND: "task not found",
@@ -1417,6 +1430,9 @@ __all__ = [
     "CODE_VERSION_CONFLICT",
     "CODE_ISSUE_BATCH_COUNT_MISMATCH",
     "CODE_TASK_HAS_DELIVERY",
+    "CODE_CROSS_PROJECT_MOVE_UNSUPPORTED",
+    "CODE_TASK_HAS_ACTIVE_CLAIM",
+    "CODE_TASK_HAS_DEPENDENCIES",
     "CODE_PROJECT_NOT_EMPTY",
     "CODE_ALREADY_DECIDED",
     "CODE_EXPECTED_REVISION_REQUIRED",

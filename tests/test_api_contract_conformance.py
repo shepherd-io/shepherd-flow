@@ -84,6 +84,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/issues/{issueId}/tasks",
         "POST /v1/tasks/{taskId}/cancel",
         "POST /v1/tasks/{taskId}/refuse",
+        # 0.6.0 · #411：同项目跨 Issue 移动 Task
+        "POST /v1/tasks/{taskId}/move",
         # 0.4.5 · #362 Task 自完成（assignee 自测完成；复用 progress 收口）
         "POST /v1/tasks/{taskId}/complete",
         # 0.5.3 · #401：Task / Phase 标题编辑（PATCH，If-Match 乐观锁）
@@ -373,6 +375,12 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/tasks/task-missing/refuse",
         {"reason": "与架构冲突"},
+    ),
+    # 0.6.0 · #411 跨 Issue 移动 Task：task-missing 不存在 ⇒ 404 task_not_found，不是 501
+    "POST /v1/tasks/{taskId}/move": (
+        "POST",
+        "/v1/tasks/task-missing/move",
+        {"issue_id": "story-missing"},
     ),
     # 0.4.5 · #362 Task 自完成：task-missing 不存在 ⇒ 404 task_not_found，不是 501；
     # 正面语义由 tests/test_api_task_complete.py 覆盖

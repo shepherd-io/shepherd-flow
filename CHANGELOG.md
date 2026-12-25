@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **Move a Task across Issues inside the same project (#411).** `POST /v1/tasks/{taskId}/move` re-homes a Task onto another Issue (optionally into a specific Phase) without touching its identity: `task_key`, `role_key`, `assignee`, `title` and `status` are preserved and role presets are not replayed. Requires `task:reassign` (maintainer) and is same-project only — a cross-project target answers `409 cross_project_move_unsupported` because `task_key` is allocated per project. A terminal target Issue (`done` / `closed` / `archived`) answers `409 issue_terminal`; a pre-terminal target (`resolved` / `reviewed` / `accepted`) is reopened to `reopen` in the same transaction (`reopen_count + 1`, `revision + 1`, `issue.reopened` with `reason="task_moved"`), matching `append_task`. The move is refused while the Task has an active claim (`409 task_has_active_claim`), any delivery / acceptance / completion record (`409 task_has_delivery`), or when it would create cross-issue dependencies (`409 task_has_dependencies`; `drop_dependencies=true` drops only the cross-issue edges and records them in the event). `flow_progress_log.issue_id` is re-homed in the same transaction; the source Issue status and revision stay untouched. `Idempotency-Key` is required, `If-Match` is optional (`409 version_conflict` when stale), and a same-value move answers `200 changed=false` with no revision bump and no event. New event: `task.moved`. Contract `docs/contracts/api-v1.yaml` gains the route, `TaskMoveInput` / `TaskMoved` and three error codes; `docs/design/work-item-status-and-roles.md` gains §8.12. No schema migration.
+
+_Nothing else yet._
 
 ## [0.6.0] - 2026-12-25
 
