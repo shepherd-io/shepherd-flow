@@ -17,6 +17,7 @@ import logging
 import os
 import sqlite3
 import threading
+from datetime import datetime
 
 import _flow_foundation_db as fx
 import pytest
@@ -172,22 +173,68 @@ def test_claim_first_login_activates_membership_once(flow, store):
 
 def test_repeated_import_updates_instead_of_new_row(flow, store):
     """D6：重复导入是更新角色/有效期，不长新行；完全同参 ⇒ skipped_duplicate。"""
-    # 固定绝对有效期：默认 7d 会按当前秒生成，跨秒重放会被判成「参数变了」。
-    _import(store, expires_at="2026-12-24")
+    # 相对未来有效期 + 注入时钟：两次解析出同一个 expires_at，
+    # 既不依赖墙钟（跨秒），也不写死绝对日期（过期后变成时间炸弹）。
+    now = datetime(2026, 12, 25, 12, 0, 0)
+    _import(store, expires_at="7d", now=now)
     first = inv.list_invitations(store, tenant=TENANT)[0]
+    assert first.expires_at == "2027-01-01 12:00:00"
 
-    again = _import(store, expires_at="2026-12-24")
+    again = _import(store, expires_at="7d", now=now)
     assert len(again["skipped_duplicate"]) == 1
     assert again["created"] == []
     assert len(inv.list_invitations(store, tenant=TENANT)) == 1
 
-    changed = _import(store, expires_at="2026-12-24", role="maintainer")
+    changed = _import(store, expires_at="7d", role="maintainer", now=now)
     assert len(changed["updated"]) == 1
     rows = inv.list_invitations(store, tenant=TENANT)
     assert len(rows) == 1
     assert rows[0].id == first.id
     assert rows[0].role == "maintainer"
     assert rows[0].uid == first.uid  # uid 稳定（D2）
+
+
+def test_reimport_after_expiry_creates_new_pending_and_keeps_expired_history(flow, store):
+    """过期后重新导入：旧 pending 先惰性置 expired（终态不复活），新邀请不撞唯一索引。"""
+    now = datetime(2026, 12, 25, 12, 0, 0)
+    # 一条已过期、但尚未被惰性判定的 pending（state 仍是 pending，仍占着部分唯一索引）
+    _import(store, expires_at="2000-01-01")
+    [stale] = inv.list_invitations(store, tenant=TENANT)
+    assert stale.state == "pending"
+
+    report = _import(store, expires_at="7d", now=now)
+    assert len(report["created"]) == 1
+    assert report["created"][0]["invitation_id"] != stale.id
+
+    rows = inv.list_invitations(store, tenant=TENANT)
+    assert sorted(item.state for item in rows) == ["expired", "pending"]
+    old = next(item for item in rows if item.id == stale.id)
+    new = next(item for item in rows if item.id != stale.id)
+    assert old.state == "expired"
+    assert old.expires_at == "2000-01-01 23:59:59"
+    assert new.state == "pending"
+    assert new.expires_at == "2027-01-01 12:00:00"
+    assert new.uid == stale.uid  # 同一邮箱同一个 uid（D2）
+    assert [row["event"] for row in inv.events_for(store, stale.id)] == ["imported", "expired"]
+
+    # 同参再导一次：命中新的 pending ⇒ skipped_duplicate，不再长行
+    again = _import(store, expires_at="7d", now=now)
+    assert len(again["skipped_duplicate"]) == 1
+    assert len(inv.list_invitations(store, tenant=TENANT)) == 2
+
+
+def test_dry_run_reimport_of_expired_invitation_writes_nothing(flow, store):
+    """dry-run 下的惰性过期走 SAVEPOINT 回滚：旧行状态与事件都不动。"""
+    now = datetime(2026, 12, 25, 12, 0, 0)
+    _import(store, expires_at="2000-01-01")
+    [stale] = inv.list_invitations(store, tenant=TENANT)
+
+    report = _import(store, expires_at="7d", now=now, dry_run=True)
+    assert report["dry_run"] is True and len(report["created"]) == 1
+
+    [after] = inv.list_invitations(store, tenant=TENANT)
+    assert after.id == stale.id and after.state == "pending"
+    assert [row["event"] for row in inv.events_for(store, stale.id)] == ["imported"]
 
 
 def test_repeated_claim_is_idempotent(flow, store):

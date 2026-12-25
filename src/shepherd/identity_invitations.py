@@ -361,17 +361,49 @@ def _row_by_id(conn: sqlite3.Connection, invitation_id: str) -> Invitation | Non
     return _invitation_from_row(row) if row is not None else None
 
 
-def _pending_rows(conn: sqlite3.Connection, tenant: str, email_norm: str) -> list[Invitation]:
+def _pending_rows(
+    conn: sqlite3.Connection, tenant: str, email_norm: str, *, now: str | None = None
+) -> list[Invitation]:
     """该租户该邮箱**未过期**的 pending 邀请（按创建顺序）。"""
-    now = _now()
+    now_ts = now or _now()
     rows = conn.execute(
         "SELECT * FROM identity_invitations"
         " WHERE tenant = ? AND email_norm = ? AND state = 'pending'"
         "   AND (expires_at = '' OR expires_at > ?)"
         " ORDER BY created_at, id",
-        (tenant, email_norm, now),
+        (tenant, email_norm, now_ts),
     ).fetchall()
     return [_invitation_from_row(r) for r in rows]
+
+
+def _expire_stale_rows(
+    conn: sqlite3.Connection, tenant: str, email_norm: str, *, now: str | None = None
+) -> list[Invitation]:
+    """在**调用方已持有的写事务**里把该邮箱已过期的 pending 行置 ``expired`` 并留痕。
+
+    与 :func:`_expire_stale` / :func:`_pending_rows` 同一判据（``expires_at <= now``）。
+    导入路径必须先过期再找 pending：部分唯一索引 ``idx_identity_invitations_pending``
+    只看 ``state='pending'``、不看 ``expires_at``，过期但尚未被惰性判定的行仍占着索引，
+    直接 INSERT 新邀请会撞 UNIQUE。
+    """
+    now_ts = now or _now()
+    rows = conn.execute(
+        "SELECT * FROM identity_invitations"
+        " WHERE tenant = ? AND email_norm = ? AND state = 'pending'"
+        "   AND expires_at <> '' AND expires_at <= ?",
+        (tenant, email_norm, now_ts),
+    ).fetchall()
+    expired: list[Invitation] = []
+    for row in rows:
+        invitation = _invitation_from_row(row)
+        conn.execute(
+            "UPDATE identity_invitations SET state = 'expired', updated_at = ?"
+            " WHERE id = ? AND state = 'pending'",
+            (now_ts, invitation.id),
+        )
+        _event(conn, invitation.id, "expired", detail=f"expires_at={invitation.expires_at}")
+        expired.append(invitation)
+    return expired
 
 
 def _expire_stale(store: IdentityStore, tenant: str, email_norm: str) -> list[Invitation]:
@@ -391,23 +423,8 @@ def _expire_stale(store: IdentityStore, tenant: str, email_norm: str) -> list[In
     ).fetchall()
     if not stale:
         return []
-    expired: list[Invitation] = []
     with store.transaction() as tx:
-        rows = tx.execute(
-            "SELECT * FROM identity_invitations"
-            " WHERE tenant = ? AND email_norm = ? AND state = 'pending'"
-            "   AND expires_at <> '' AND expires_at <= ?",
-            (tenant, email_norm, now),
-        ).fetchall()
-        for row in rows:
-            invitation = _invitation_from_row(row)
-            tx.execute(
-                "UPDATE identity_invitations SET state = 'expired', updated_at = ?"
-                " WHERE id = ? AND state = 'pending'",
-                (now, invitation.id),
-            )
-            _event(tx, invitation.id, "expired", detail=f"expires_at={invitation.expires_at}")
-            expired.append(invitation)
+        expired = _expire_stale_rows(tx, tenant, email_norm, now=now)
     if expired:
         logger.info(
             "[invite] %d 条邀请已过期（%s / %s）",
@@ -670,6 +687,7 @@ def import_invitations(
                     roles=authz.ROLE_ORDER,
                     dry_run=dry_run,
                     ceiling_cache=ceiling_cache,
+                    now=now,
                 )
                 bucket = entry.pop("bucket")
                 report[bucket].append(entry)
@@ -706,6 +724,7 @@ def _import_one(
     roles: dict[str, int],
     dry_run: bool,
     ceiling_cache: dict[tuple[str, str], InvitationError | None] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """处理一行：解析 → 校验 → （非 dry-run）落库。返回带 ``bucket`` 的条目。"""
     raw_email = row.get("email")
@@ -745,7 +764,7 @@ def _import_one(
 
     try:
         row_expires = parse_expires(
-            str(row.get("expires_at") or "").strip() or default_expires
+            str(row.get("expires_at") or "").strip() or default_expires, now=now
         )
     except InvitationError as exc:
         return _invalid(exc.message)
@@ -774,8 +793,18 @@ def _import_one(
     if uid == invited_by:  # authz.grant 的自提权约束：导入阶段就拦（别等到认领）
         return _conflict("不能邀请自己（authz：不可自我提权）", CODE_SELF_ESCALATION)
 
+    # 注入时钟（测试用）统一到时间串口径；``None`` ⇒ 当前墙钟。
+    now_ts = now.strftime(TIME_FMT) if now is not None else _now()
+
+    # 先惰性过期再找 pending（与登录认领同一判据）：部分唯一索引只看 ``state='pending'``、
+    # 不看 ``expires_at``，过期但尚未判定成 expired 的行仍占着索引；不先置 expired，
+    # 新邀请的 INSERT 会撞 UNIQUE(tenant, email_norm, project_id)。
+    # 过期是终态、不复活（与撤销后重新邀请同一语义）⇒ 旧行留痕 expired，长一条新 pending。
+    # dry-run 走 SAVEPOINT，这部分写会被回滚，不留痕。
+    _expire_stale_rows(conn, tenant, email_norm, now=now_ts)
+
     # 已有一条 pending ⇒ 更新角色 / 有效期，不长新行（D6）
-    pending = _pending_rows(conn, tenant, email_norm)
+    pending = _pending_rows(conn, tenant, email_norm, now=now_ts)
     existing = next((item for item in pending if item.project_id == project), None)
     if existing is not None:
         if existing.role == row_role and existing.expires_at == row_expires:
@@ -814,7 +843,7 @@ def _import_one(
                     _idempotency_base(tenant, email_norm, project, row_role, row_expires),
                     own_id=existing.id,
                 ),
-                _now(),
+                now_ts,
                 existing.id,
             ),
         )
@@ -834,7 +863,6 @@ def _import_one(
 
     invitation_id = uuid.uuid4().hex
     if not dry_run:
-        now_ts = _now()
         conn.execute(
             "INSERT INTO identity_invitations"
             " (id, tenant, email_norm, email_raw, uid, project_id, role, invited_by,"
