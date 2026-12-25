@@ -54,6 +54,9 @@ CODE_CROSS_PROJECT_MOVE_UNSUPPORTED = "cross_project_move_unsupported"
 CODE_TASK_HAS_ACTIVE_CLAIM = "task_has_active_claim"
 #: 0.6.0 · #411 · 移动会产生跨 Issue 依赖（显式 drop_dependencies=true 才删边）。
 CODE_TASK_HAS_DEPENDENCIES = "task_has_dependencies"
+CODE_TASK_KEY_INVALID = "task_key_invalid"
+#: 0.6.0 · #326 · 受审计改号：新 ``task_key`` 已被别的 Task 占用（项目内 / 遗留命名空间）。
+CODE_TASK_KEY_CONFLICT = "task_key_conflict"
 #: 删除项目前置条件：项目内仍有未删除 Issue。
 CODE_PROJECT_NOT_EMPTY = "project_not_empty"
 CODE_STORY_NOT_FOUND = "story_not_found"
@@ -472,6 +475,8 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_CROSS_PROJECT_MOVE_UNSUPPORTED,
         CODE_TASK_HAS_ACTIVE_CLAIM,
         CODE_TASK_HAS_DEPENDENCIES,
+        CODE_TASK_KEY_INVALID,
+        CODE_TASK_KEY_CONFLICT,
         CODE_PROJECT_NOT_EMPTY,
         CODE_STORY_NOT_FOUND,
         CODE_TASK_NOT_FOUND,
@@ -751,6 +756,7 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     CODE_CROSS_PROJECT_MOVE_UNSUPPORTED: "moving a task across projects is not supported",
     CODE_TASK_HAS_ACTIVE_CLAIM: "task has an active claim; release or reassign it before moving",
     CODE_TASK_HAS_DEPENDENCIES: "move would create cross-issue dependencies; pass drop_dependencies=true or clear them first",
+    CODE_TASK_KEY_CONFLICT: "task_key is already used by another task",
     CODE_PROJECT_NOT_EMPTY: "project still has issues; delete them before deleting the project",
     CODE_STORY_NOT_FOUND: "story not found",
     CODE_TASK_NOT_FOUND: "task not found",
@@ -1433,6 +1439,7 @@ __all__ = [
     "CODE_CROSS_PROJECT_MOVE_UNSUPPORTED",
     "CODE_TASK_HAS_ACTIVE_CLAIM",
     "CODE_TASK_HAS_DEPENDENCIES",
+    "CODE_TASK_KEY_CONFLICT",
     "CODE_PROJECT_NOT_EMPTY",
     "CODE_ALREADY_DECIDED",
     "CODE_EXPECTED_REVISION_REQUIRED",

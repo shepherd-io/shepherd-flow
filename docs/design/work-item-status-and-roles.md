@@ -639,6 +639,33 @@ maintainer；body 白名单六字段，未知字段 400 `unknown_body_field`，�
 编号 ⇒ 93；现有行 `task_key` 保持 NULL）；底层
 `flow/task_keys.py::seed_project_next_value`。
 
+**受审计改号通道（0.6.0 · #326 · 已落地）** —— 「编号撞了 / 发号发错」不再靠「删 Task 再
+重建」（会丢 claim / 交付 / 依赖 / 历史），但**不可变仍然成立**：
+
+- **触发器不拆，加守卫例外**：迁移 `065_task_key_rekey.sql` 新增**瞬时**守卫表
+  `task_key_rekey_guard(task_id PK, actor_uid, reason, created_at_ms)`，并**重建**
+  `trg_task_key_immutable` —— 值 → 别的值 / 值 → NULL 仍 abort，**除非**该 Task 在守卫表有行。
+  守卫表正常恒为空；残行 = 白名单常开（测试断言成功 / 失败 / 回滚后都为空）。
+- **一条命令、一个事务**：`POST /v1/tasks/{taskId}/task-key` →
+  `flow/commands.py::rekey_task` 在同一事务里 `INSERT` 守卫行 → `UPDATE flow_tasks SET task_key
+  = …, revision = revision + 1` → 消费（DELETE）守卫行 → 写 `task.task_key_changed`。任何一步
+  失败整笔回滚（守卫行不留残渣）。
+- **权限** `task:reassign`（maintainer 档；不新增权限档、不加 own 变体）；`reason` 必填非空；
+  `Idempotency-Key` 与 `If-Match`（乐观锁）都必填。
+- **格式**按项目编号设置（prefix / padding / batch_segment）校验，与 `format_task_key()`
+  同源（`flow/task_keys.py::validate_task_key_value`）：非法 / 空 / 非规范补零 ⇒ 400
+  `task_key_invalid`；`NULL → 值`（补号）允许；**不支持清空为 NULL**。
+- **唯一性**：项目内 + 遗留 `project_id=''` 命名空间都算占用 ⇒ 409 `task_key_conflict`
+  （`details.conflicts`）；并发撞号由 `idx_ft_task_key` 兜底，同样映射 409。同值 ⇒ 200
+  `changed=false`（不涨 revision、不写事件）。
+- **不改别的**：Task `id` / `status` / `assignee` / 活跃 claim / 依赖 / 交付 / 历史一律不动。
+- **寻址漂移**：`_read_task` 按 `id = ? OR task_key = ?` 解析 —— 改号后旧 key 不再指向本 Task；
+  调用方需同步更新外部记录（仓库 `AI/TASKS/` 等）。
+- **两份触发器副本同改**：`flow/db.py::ensure_task_key_rekey_schema`（运行时自愈）与迁移 065
+  必须同构；健康库只读两条 `sqlite_master`、零写。
+- **未做（显式后置）**：CLI `shepherd project rekey-task`（含 `--dry-run` / `--advance-sequence`）、
+  序列游标联动、`doctor` 守卫表残留自检 —— 见 #326 issue 评审。
+
 ### 8.9 Task 生命周期：追加 / 取消 / 拒绝 / 自动收口（0.4.0 · 已落地，#284）
 
 **六态与终态**：`open` / `assigned` / `in_progress` / `resolved` 为工作态（

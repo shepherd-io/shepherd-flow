@@ -381,6 +381,8 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     # 0.6.0 · #411：同项目跨 Issue 移动 Task（task:reassign；保留 task_key / role_key /
     # assignee；phase_id 可选；Idempotency-Key 必填，If-Match 可选）
     RouteSpec("POST", "/v1/tasks/{taskId}/move", "move_task", body_required=True),
+    # Idempotency-Key + If-Match 都必填；格式/唯一性在命令层校验）
+    RouteSpec("POST", "/v1/tasks/{taskId}/task-key", "rekey_task", body_required=True),
     # 0.5.3 · #401：Task / Phase 标题编辑（body 白名单只认 title；If-Match 必填）
     RouteSpec("PATCH", "/v1/tasks/{taskId}", "update_task_title", body_required=True),
     RouteSpec("PATCH", "/v1/phases/{phaseId}", "update_phase_title", body_required=True),
@@ -4210,6 +4212,63 @@ class ApiApp:
         )
         return self._command_result(request, credential, result, _TASK_MOVE_FIELDS)
 
+    # ── 0.6.0 · #326 · task_key 受审计改号 ────────────────────────────────
+
+    def _rekey_task(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/tasks/{taskId}/task-key`` —— 受审计改号（200 / 400 / 403 / 404 / 409）。
+
+        传输层判据（**先于业务**）：
+
+        1. body 白名单 ``{task_key, reason}``：未知字段 ⇒ 400 ``invalid_argument``
+           （``unknown_body_field``）。
+        2. ``task_key`` / ``reason`` 显式 ``null`` ⇒ 400 ``null_not_allowed``；
+           缺 ``task_key`` ⇒ 400 ``task_key_required``；缺 ``reason`` ⇒ 400
+           ``reason_required``。
+        3. ``Idempotency-Key`` 必填；``If-Match`` 必填（改的是外部寻址键，乐观锁不省）。
+        4. ``reason`` 超长 ⇒ 400 ``reason_too_long``。
+
+        「新 key 格式 / 唯一性（含遗留 ``project_id=''`` 命名空间）/ 同值 no-op /
+        权限（``task:reassign`` = maintainer）」全在
+        :func:`shepherd.flow.commands.rekey_task`。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - set(flow_commands.REKEY_TASK_BODY_FIELDS))
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        for name in flow_commands.REKEY_TASK_BODY_FIELDS:
+            if name in body and body[name] is None:
+                raise errors.invalid_argument("null_not_allowed", field=name)
+        if "task_key" not in body:
+            raise errors.invalid_argument("task_key_required", field="task_key")
+        if "reason" not in body:
+            raise errors.invalid_argument("reason_required", field="reason")
+        if not request.idempotency_key:
+            raise errors.invalid_argument("idempotency_key_required", header="Idempotency-Key")
+        if not request.if_match:
+            raise errors.invalid_argument("if_match_required", header="If-Match")
+        if request.expected_revision is None:
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+        reason_text = _optional_text(body, "reason")
+        if len(reason_text.strip()) > flow_commands.TASK_REKEY_REASON_MAX:
+            raise errors.invalid_argument(
+                "reason_too_long",
+                field="reason",
+                max_length=flow_commands.TASK_REKEY_REASON_MAX,
+            )
+        result = flow_commands.rekey_task(
+            credential,
+            task_id=request.path_params.get("taskId", ""),
+            task_key=_optional_text(body, "task_key"),
+            reason=reason_text,
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _TASK_REKEY_FIELDS)
+
     # ── 0.5.3 · #401 · Task / Phase 标题编辑 ──────────────────────────────
 
     def _update_task(
@@ -7110,6 +7169,16 @@ _TASK_MOVE_FIELDS: tuple[str, ...] = (
     "revision",
 )
 
+#: 0.6.0 · #326 · ``POST /v1/tasks/{taskId}/task-key`` 的 200 schema（契约
+#: ``components.schemas.TaskKeyRekeyResult``，逐字段对应）。
+_TASK_REKEY_FIELDS: tuple[str, ...] = (
+    "task_id",
+    "task_key",
+    "previous_task_key",
+    "changed",
+    "revision",
+)
+
 #: 0.5.3 · #401 · ``PATCH /v1/tasks/{taskId}`` 的响应投影（契约
 #: ``components.schemas.TaskTitleUpdateResult`` 的字段，逐字段对应）。
 _TASK_TITLE_FIELDS: tuple[str, ...] = (
@@ -7586,6 +7655,8 @@ _LIFECYCLE_CODES: frozenset[str] = frozenset(
         flow_commands.CODE_CROSS_PROJECT_MOVE_UNSUPPORTED,
         flow_commands.CODE_TASK_HAS_ACTIVE_CLAIM,
         flow_commands.CODE_TASK_HAS_DEPENDENCIES,
+        flow_commands.CODE_TASK_KEY_INVALID,
+        flow_commands.CODE_TASK_KEY_CONFLICT,
         flow_gate_results.CODE_TASKS_NOT_RESOLVED,
         flow_gate_results.CODE_TASKS_REFUSED,
         flow_gate_results.CODE_TASKS_ALL_CANCELLED,
@@ -8068,6 +8139,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "refuse_task": ApiApp._refuse_task,
     # 0.6.0 · #411 · 同项目跨 Issue 移动 Task
     "move_task": ApiApp._move_task,
+    "rekey_task": ApiApp._rekey_task,
     # 0.5.3 · #401 · Task / Phase 标题编辑（PATCH）
     "update_task_title": ApiApp._update_task,
     "update_phase_title": ApiApp._update_phase,

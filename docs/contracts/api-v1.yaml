@@ -3351,6 +3351,75 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/tasks/{taskId}/task-key:
+    post:
+      tags: [claim]
+      summary: task_key 受审计改号（不可变触发器的唯一受控例外；0.6.0；#326）
+      description: |+
+        给既有 Task 换一个 `task_key`（**不改 Task 身份**），给「编号撞了 / 发号发错」一条
+        **受审计**的纠正路径，替代过去「删 Task 再重建」（会丢 claim / 交付 / 依赖 / 历史）。
+        设计：`docs/design/work-item-status-and-roles.md §8.8`。
+
+        - **不可变仍然成立**：迁移 052 的触发器 `trg_task_key_immutable` 照旧拦住任何直接
+          `UPDATE flow_tasks SET task_key = …`（值 → 别的值 / 值 → NULL 都 abort）。本路由在
+          **同一个事务**里 INSERT 守卫行 `task_key_rekey_guard` → `UPDATE task_key` →
+          消费（DELETE）守卫行 → 写事件 `task.task_key_changed`。守卫表正常恒为空；
+          残行 = 白名单常开（测试断言成功 / 失败 / 回滚后都为空）。
+        - **权限**：`task:reassign`（maintainer 档；不新增权限档，不加 own 变体）。
+        - **`task_key` 必须是项目编号格式下的有效值**：按项目设置（`task_key_prefix` /
+          `task_key_padding` / `task_key_batch_segment`）校验并与 `format_task_key`
+          逐字比对（`null→值` 补号允许）；非法 / 空 / 非规范补零 ⇒ 400
+          `task_key_invalid`。**本版不支持清空为 NULL**（清空会把 key 退回「未发号」语义
+          且不可回滚）。
+        - **唯一性**：项目内 + 遗留 `project_id=''` 命名空间都算占用 ⇒ 409
+          `task_key_conflict`（`details.conflicts` 列出占用者）；并发撞号由唯一索引
+          `idx_ft_task_key` 兜底，同样映射 409。
+        - **不改别的**：Task `id` / `status` / `assignee` / 活跃 claim / 依赖 / 交付 /
+          历史一律不动；`revision` +1（乐观锁 CAS）。
+        - **寻址漂移提醒**：`task_key` 是 `GET /v1/tasks/{taskId}` 等接口的寻址入口之一
+          （`_read_task` 按 `id` 优先、否则按 `task_key` 解析）—— 改号后旧 key 不再指向
+          本 Task；调用方需同步更新外部记录。
+        - **幂等 / 版本**：`Idempotency-Key` 必填；`If-Match: "rev=N"` 必填（缺 ⇒ 400
+          `if_match_required`；与当前 Task revision 不符 ⇒ 409 `version_conflict`）；
+          目标 key == 当前 key ⇒ 200 `changed=false`（不涨 revision、不写事件）。
+        - **事件**：`task.task_key_changed`（payload：`task_id` / `issue_id` /
+          `old_task_key` / `new_task_key` / `actor_uid` / `reason` / `revision` /
+          `changed_at_ms` / `authz_action`）。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TaskKeyRekeyInput"}
+      responses:
+        "200":
+          description: 已改号（同值 no-op ⇒ `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TaskKeyRekeyResult"}
+        "400":
+          description: 参数非法（unknown_body_field / null_not_allowed / task_key_required / reason_required / reason_too_long / idempotency_key_required / if_match_required / if_match_invalid / task_key_invalid）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 角色不足（forbidden_role —— 需要 `task:reassign`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Task 不存在（task_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 新 key 已被占用（task_key_conflict / conflicts）/ 版本冲突（version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/tasks/{taskId}/complete:
     post:
       tags: [claim]
@@ -6762,6 +6831,8 @@ components:
             - cross_project_move_unsupported
             - task_has_active_claim
             - task_has_dependencies
+            - task_key_invalid
+            - task_key_conflict
             - project_not_empty
             - story_not_found
             - task_not_found
@@ -8726,6 +8797,30 @@ components:
         previous_sequence: {type: integer}
         changed: {type: boolean, description: false = 同 Issue 同 Phase 的 no-op（不涨 revision、不写事件）}
         revision: {type: integer, description: 移动后的 Task revision（no-op 时不涨）}
+      type: object
+      required: [task_key, reason]
+      additionalProperties: false
+      properties:
+        task_key:
+          type: string
+          maxLength: 64
+          description: >-
+            新的 task_key（必填；必须是项目编号格式下的规范值；本版**不支持**清空为 NULL）。
+            格式非法 / 非规范补零 ⇒ 400 `task_key_invalid`。
+        reason:
+          type: string
+          maxLength: 500
+          description: 必填非空 —— 改号原因（唯一的「为什么」记录，落 `task.task_key_changed` payload）。
+
+    TaskKeyRekeyResult:
+      type: object
+      required: [task_id, task_key, previous_task_key, changed, revision]
+      properties:
+        task_id: {type: string}
+        task_key: {type: string, description: 改号后的 task_key（同值 no-op 时即当前值）}
+        previous_task_key: {type: string, description: 改号前的 task_key（存量未发号行 ⇒ 空串）}
+        changed: {type: boolean, description: false = 目标 key 与当前相同（不涨 revision、不写事件）}
+        revision: {type: integer, description: 改号后的 Task revision（no-op 时不涨）}
 
     TaskStopInput:
       type: object
