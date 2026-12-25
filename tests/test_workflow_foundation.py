@@ -202,7 +202,8 @@ def _seed_legacy_rows(db_path) -> None:
 def test_migration_062_exists_and_is_latest():
     assert MIGRATION_062.is_file()
     # 0.6.0 · #408：063_claim_lease_expiry.sql 起 latest 前进到 63（062 仍在，不是最新）
-    assert sb.latest_schema_version(MIGRATIONS) == 63
+    # 0.6.0 · #269：064_version_release_guard.sql 起 latest 前进到 64
+    assert sb.latest_schema_version(MIGRATIONS) == 64
     assert sb.MIN_SUPPORTED_SCHEMA == 43  # 升级支持基线不变
 
 

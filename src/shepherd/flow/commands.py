@@ -119,6 +119,8 @@ CODE_VERSION_NOT_FOUND = "version_not_found"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
+#: 064 · 版本发布被守卫拦下：目标 Issue 未全部 done，或完成门禁未解决（响应带阻塞详情）。
+CODE_VERSION_RELEASE_BLOCKED = "version_release_blocked"
 #: 批量删除 Issue（项目清理的前置步骤）：显式 ID 集合与 `all=true` 的快照计数不一致。
 CODE_ISSUE_BATCH_COUNT_MISMATCH = "issue_batch_count_mismatch"
 #: 物理删除会被拒绝：该 Issue 已有未被顶替的交付证据（只能归档/软删）。
@@ -665,6 +667,7 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_VERSION_ARCHIVED: 409,
     CODE_VERSION_STATE_CONFLICT: 409,
     CODE_VERSION_HAS_OPEN_ISSUES: 409,
+    CODE_VERSION_RELEASE_BLOCKED: 409,
     CODE_ISSUE_BATCH_COUNT_MISMATCH: 409,
     CODE_TASK_HAS_DELIVERY: 409,
     CODE_PROJECT_NOT_EMPTY: 409,
@@ -3046,10 +3049,8 @@ def update_version(
     owner_uid: str | None = None,
     starts_at_ms: int | None = None,
     ends_at_ms: int | None = None,
-    released_at_ms: int | None = None,
     clear_starts_at_ms: bool = False,
     clear_ends_at_ms: bool = False,
-    clear_released_at_ms: bool = False,
     expected_revision: int | None = None,
     request_id: str = "",
     idempotency_key: str = "",
@@ -3060,7 +3061,8 @@ def update_version(
     """改版本的计划字段（``PATCH``，``version:manage``）。
 
     状态、``archived_at_ms`` 不在这里改：状态只走 ``start`` / ``archive``。
-    ``released_at_ms`` 是独立事实，可随 PATCH 写入或清空（与 state 无关）。
+    ``released_at_ms`` / ``released_by`` 也不在这里改：发布必须走
+    :func:`release_version`（``POST .../release``）—— 守卫、留痕与审计只能有一个写入口。
     """
     project_s = str(project_id or "").strip()
     version_s = str(version_id or "").strip()
@@ -3071,7 +3073,6 @@ def update_version(
     try:
         start_arg = _version_ms(starts_at_ms, "starts_at_ms")
         end_arg = _version_ms(ends_at_ms, "ends_at_ms")
-        released_arg = _version_ms(released_at_ms, "released_at_ms")
     except ValueError as exc:
         return _fail(CODE_INVALID_ARGUMENT, str(exc))
 
@@ -3085,10 +3086,8 @@ def update_version(
         "owner_uid": owner_uid,
         "starts_at_ms": start_arg,
         "ends_at_ms": end_arg,
-        "released_at_ms": released_arg,
         "clear_starts_at_ms": bool(clear_starts_at_ms),
         "clear_ends_at_ms": bool(clear_ends_at_ms),
-        "clear_released_at_ms": bool(clear_released_at_ms),
     }
     flow_db.ensure_schema(path)
     try:
@@ -3166,10 +3165,6 @@ def update_version(
                 _set("ends_at_ms", None, "ends_at_ms")
             elif end_arg is not None:
                 _set("ends_at_ms", end_arg, "ends_at_ms")
-            if clear_released_at_ms:
-                _set("released_at_ms", None, "released_at_ms")
-            elif released_arg is not None:
-                _set("released_at_ms", released_arg, "released_at_ms")
 
             if not changed_fields:
                 result = CommandResult(
@@ -3459,6 +3454,269 @@ def archive_version(
                     "open_issue_count": open_count,
                     "forced": bool(force),
                     "reason": reason_s,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            updated = _read_project_version(work, project_s, version_s)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"version": _version_projection(work, updated), "changed": True},
+                revision=next_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+#: 版本发布阻塞码：目标 Issue 未全部完成（仅 status=done 算完成）。完成门禁自身
+#: 的阻塞码（``unfinished_task`` / ``pending_human_approval`` 等）直接沿用 ``gate``。
+_RELEASE_BLOCKER_NOT_DONE = "target_issue_not_done"
+
+
+def _version_target_issues(
+    conn: sqlite3.Connection, project_id: str, version_id: str
+) -> list[sqlite3.Row]:
+    """版本当前有效的 target Issue（未移除 / 未删除 / 同项目），按 id 稳定排序。"""
+    return conn.execute(
+        "SELECT s.id AS issue_id, s.issue_key AS issue_key, s.title AS title,"
+        " s.status AS status"
+        " FROM issue_versions iv JOIN issues s ON s.id = iv.issue_id"
+        " WHERE iv.version_id = ? AND iv.relation = 'target'"
+        "   AND iv.removed_at_ms IS NULL"
+        "   AND s.project_id = ? AND s.deleted_at_ms IS NULL"
+        " ORDER BY s.id",
+        (str(version_id), str(project_id)),
+    ).fetchall()
+
+
+def _release_blockers(
+    conn: sqlite3.Connection, target_rows: list[sqlite3.Row], now_ms: int
+) -> list[dict[str, Any]]:
+    """版本发布守卫：目标 Issue 全部 ``done`` + 无未解决的完成门禁。
+
+    已归档的 target Issue 不参与（与 ``progress.total`` 口径一致：归档单列）。
+    完成门禁按 ``gate.release_gate(action='complete')`` 逐个 Issue 求值 ——
+    ``issue_token=False``（判闸不签一次性凭证，避免留下未兑现的 token）。
+    返回**全部**阻塞项（不是遇到第一条就停），每项带 ``code`` / ``detail`` /
+    ``items`` / ``refs``；完成门禁类另带 ``issue_id``。
+    """
+    blockers: list[dict[str, Any]] = []
+    scope = [
+        row
+        for row in target_rows
+        if str(row["status"] or "").strip().lower() != version_store.VERSION_STATE_ARCHIVED
+    ]
+    unfinished = [
+        row for row in scope if str(row["status"] or "").strip().lower() != "done"
+    ]
+    if unfinished:
+        blockers.append(
+            {
+                "code": _RELEASE_BLOCKER_NOT_DONE,
+                "detail": f"{len(unfinished)} 个目标 Issue 未完成（status 必须为 done）",
+                "items": [
+                    f"{row['issue_id']} — {str(row['status'] or '')}" for row in unfinished
+                ],
+                "refs": [str(row["issue_id"]) for row in unfinished],
+            }
+        )
+    for row in scope:
+        issue_id = str(row["issue_id"])
+        result = gate.release_gate(
+            issue_id,
+            gate.ACTION_COMPLETE,
+            conn=conn,
+            issue_token=False,
+            now_ms=now_ms,
+        )
+        if result.ok:
+            continue
+        for blocker in result.blockers:
+            blockers.append(
+                {
+                    "code": blocker.code,
+                    "issue_id": issue_id,
+                    "detail": blocker.detail,
+                    "items": list(blocker.items),
+                    "refs": list(blocker.refs),
+                }
+            )
+    return blockers
+
+
+def _release_blocker_codes(blockers: list[dict[str, Any]]) -> list[str]:
+    """阻塞码去重且保序（客户端按 codes 分支，不用扫 details）。"""
+    return list(dict.fromkeys(str(item.get("code") or "") for item in blockers))
+
+
+def release_version(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    version_id: str,
+    force: bool = False,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """发布版本（``POST .../release``，``version:manage``）。
+
+    守卫（不满足 ⇒ ``version_release_blocked`` + 可识别的阻塞详情）：
+
+    - 目标 Issue 全部 ``done``（已归档的不计，口径同 ``progress.total``）；
+    - 目标 Issue 无未解决的完成门禁（``gate.release_gate(action='complete')``）。
+
+    ``force=True`` 只在同时给出非空 ``reason`` 时允许，并记录 ``release_forced_by``
+    / ``release_reason``。**不改版本状态**（``state`` 不动）；只写 ``released_at_ms``
+    / ``released_by`` / 目标 Issue 快照与审计事件 ``version.released``。
+    已发布版本重复 release ⇒ 200 ``changed=False``（保留首次时间与操作者，幂等）。
+    """
+    project_s = str(project_id or "").strip()
+    version_s = str(version_id or "").strip()
+    reason_s = str(reason or "").strip()
+    if not project_s or not version_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 version_id 必填")
+    if force and not reason_s:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "强制发布必须填写 reason",
+            reason="release_reason_required",
+        )
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "version_id": version_s,
+        "force": bool(force),
+        "reason": reason_s,
+    }
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "release_version")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="version:manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = _read_project_version(work, project_s, version_s)
+            if row is None:
+                return _fail(CODE_VERSION_NOT_FOUND, f"version={version_s}")
+            key, early = _idem_begin(work, credential, "release_version", body, idempotency_key)
+            if early is not None:
+                return early
+            if str(row["state"] or "") == version_store.VERSION_STATE_ARCHIVED:
+                return _fail(
+                    CODE_VERSION_ARCHIVED,
+                    "已归档版本不能发布",
+                    reason="version_archived",
+                )
+            current_rev = _revision_of(row)
+            expected = current_rev if expected_revision is None else int(expected_revision)
+            if expected != current_rev:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current_rev}",
+                    current_revision=current_rev,
+                )
+            # 已发布 ⇒ 幂等读回首次事实（不覆盖 released_at_ms / released_by，不重复写事件）。
+            if row["released_at_ms"] is not None:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"version": _version_projection(work, row), "changed": False},
+                    revision=current_rev,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            target_rows = _version_target_issues(work, project_s, version_s)
+            blockers = _release_blockers(work, target_rows, now)
+            blocker_codes = _release_blocker_codes(blockers)
+            if blockers and not force:
+                return _fail(
+                    CODE_VERSION_RELEASE_BLOCKED,
+                    "版本发布被守卫拦下",
+                    blocker_codes=blocker_codes,
+                    blockers=blockers,
+                )
+
+            counts = version_store.counts_for(work, project_s, [version_s]).get(
+                version_s
+            ) or version_store.empty_counts()
+            snapshot = {
+                "captured_at_ms": now,
+                "version_id": version_s,
+                "project_id": project_s,
+                "counts": counts,
+                "progress": version_store.progress_of(counts),
+                "issues": [
+                    {
+                        "issue_id": str(item["issue_id"]),
+                        "issue_key": str(item["issue_key"] or ""),
+                        "title": str(item["title"] or ""),
+                        "status": str(item["status"] or ""),
+                    }
+                    for item in target_rows
+                ],
+                "blockers": blockers,
+            }
+            forced = bool(force)
+            forced_by = subject.uid if forced else ""
+            forced_reason = reason_s if forced else ""
+            next_rev = current_rev + 1
+            work.execute(
+                "UPDATE project_versions SET released_at_ms = ?, released_by = ?,"
+                " release_forced_by = ?, release_reason = ?, release_snapshot_json = ?,"
+                " updated_at_ms = ?, revision = ?"
+                " WHERE project_id = ? AND version_id = ?",
+                (
+                    now,
+                    subject.uid,
+                    forced_by,
+                    forced_reason,
+                    guard.dumps(snapshot),
+                    now,
+                    next_rev,
+                    project_s,
+                    version_s,
+                ),
+            )
+            _emit(
+                work,
+                "version.released",
+                "version",
+                version_s,
+                subject=subject,
+                project_id=project_s,
+                before_rev=current_rev,
+                after_rev=next_rev,
+                payload={
+                    "released_at_ms": now,
+                    "released_by": subject.uid,
+                    "forced": forced,
+                    "forced_by": forced_by,
+                    "reason": forced_reason,
+                    "blocker_codes": blocker_codes,
+                    "blockers": blockers,
+                    "target_issues": snapshot["issues"],
+                    "counts": counts,
+                    "progress": snapshot["progress"],
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,

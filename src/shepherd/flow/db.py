@@ -642,6 +642,13 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #   合法值由 flow/claim_lease_expiry.py 写侧校验、读侧 claim_lease_expiry_of 兜底
     #   （缺列 / 脏值 ⇒ off）。本清单与迁移 063 逐列一致（新鲜库与老库列序一致）。
     ("projects", "claim_lease_expiry", "TEXT NOT NULL DEFAULT 'off'"),
+    # 064 · #269 · 版本发布守卫：记录发布者 / 强制发布者与原因 / 发布时目标 Issue 快照。
+    # 默认空串 = 尚未通过 release 动作发布（老行不回填，保持「未发布」语义）。
+    # 与迁移 064 逐列一致（列序放在表尾：老库由 ALTER 追加，新鲜库同序）。
+    ("project_versions", "released_by", "TEXT NOT NULL DEFAULT ''"),
+    ("project_versions", "release_forced_by", "TEXT NOT NULL DEFAULT ''"),
+    ("project_versions", "release_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("project_versions", "release_snapshot_json", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -1153,6 +1160,11 @@ def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> No
             created_at_ms    INTEGER NOT NULL,
             updated_at_ms    INTEGER NOT NULL,
             revision         INTEGER NOT NULL DEFAULT 0,
+            -- 064 · #269 · 版本发布守卫（列序放在表尾：与 _RUNTIME_COLUMN_DDL 的 ALTER 同序）。
+            released_by          TEXT NOT NULL DEFAULT '',   -- 通过 release 动作发布的主体
+            release_forced_by    TEXT NOT NULL DEFAULT '',   -- 强制发布时的操作者（空 = 非强制）
+            release_reason       TEXT NOT NULL DEFAULT '',   -- 强制发布原因（空 = 未填写）
+            release_snapshot_json TEXT NOT NULL DEFAULT '',  -- 发布时目标 Issue 快照（JSON）
             CHECK (starts_at_ms IS NULL OR ends_at_ms IS NULL OR ends_at_ms >= starts_at_ms),
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         );

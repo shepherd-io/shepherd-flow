@@ -435,6 +435,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "archive_version",
         body_required=False,
     ),
+    # 064 · 版本发布动作：受守卫（目标 Issue 全 done + 无完成门禁），写 released_by 等
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/versions/{versionId}/release",
+        "release_version",
+        body_required=False,
+    ),
     # Issue 的目标版本：PUT 设置、DELETE 清空；历史关系不删除。
     RouteSpec(
         "PUT", "/v1/issues/{issueId}/target-version", "set_target_version", body_required=True
@@ -5851,8 +5858,14 @@ class ApiApp:
             "owner_uid",
             "starts_at_ms",
             "ends_at_ms",
-            "released_at_ms",
         }
+        if "released_at_ms" in body:
+            # 发布信息不再是 PATCH 可写字段：必须走 POST .../release（有守卫 + 留痕）
+            raise errors.invalid_argument(
+                "released_at_field_forbidden",
+                field="released_at_ms",
+                action="POST /v1/projects/{projectId}/versions/{versionId}/release",
+            )
         extra = sorted(set(body) - allowed)
         if extra:
             raise errors.invalid_argument("unknown_body_field", field=extra[0])
@@ -5870,14 +5883,31 @@ class ApiApp:
             owner_uid=_optional_text(body, "owner_uid") if "owner_uid" in body else None,
             starts_at_ms=_optional_int(body, "starts_at_ms"),
             ends_at_ms=_optional_int(body, "ends_at_ms"),
-            released_at_ms=_optional_int(body, "released_at_ms"),
             clear_starts_at_ms=(
                 "starts_at_ms" in body and body.get("starts_at_ms") is None
             ),
             clear_ends_at_ms="ends_at_ms" in body and body.get("ends_at_ms") is None,
-            clear_released_at_ms=(
-                "released_at_ms" in body and body.get("released_at_ms") is None
-            ),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, ("version", "changed"))
+
+    def _release_version(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../versions/{versionId}/release`` —— 受守卫的发布动作。"""
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"force", "reason"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.release_version(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            version_id=request.path_params.get("versionId", ""),
+            force=_optional_bool(body, "force"),
+            reason=_optional_text(body, "reason"),
             expected_revision=request.expected_revision,
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
@@ -7435,6 +7465,7 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         errors.CODE_VERSION_ARCHIVED,
         errors.CODE_VERSION_STATE_CONFLICT,
         errors.CODE_VERSION_HAS_OPEN_ISSUES,
+        errors.CODE_VERSION_RELEASE_BLOCKED,
         errors.CODE_ISSUE_BATCH_COUNT_MISMATCH,
         errors.CODE_TASK_HAS_DELIVERY,
         errors.CODE_PROJECT_NOT_EMPTY,
@@ -7976,6 +8007,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "update_version": ApiApp._update_version,
     "start_version": ApiApp._start_version,
     "archive_version": ApiApp._archive_version,
+    "release_version": ApiApp._release_version,
     "set_target_version": ApiApp._set_target_version,
     "clear_target_version": ApiApp._clear_target_version,
     # #128 项目成员管理

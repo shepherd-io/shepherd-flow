@@ -357,3 +357,340 @@ def test_version_validation_state_filter_and_revision_conflict(world: World):
     bad_state = world.get("/v1/projects/prj-1/versions?state=released", token=token)
     assert bad_state.status == 400, bad_state.payload
     assert bad_state.payload["code"] == "invalid_argument"
+
+
+# ── 064 · #269 · 版本发布守卫（POST .../release） ──────────────────────────────
+
+
+def _set_target(world: World, token: str, issue_id: str, version_id: str) -> None:
+    response = _call(
+        world,
+        "PUT",
+        f"/v1/issues/{issue_id}/target-version",
+        token=token,
+        body={"version_id": version_id},
+    )
+    assert response.status == 200, response.payload
+
+
+def _release_events(world: World) -> list[dict[str, Any]]:
+    rows = world._conn.execute(
+        "SELECT actor_uid, payload_json, before_rev, after_rev FROM domain_events"
+        " WHERE action = 'version.released' ORDER BY id"
+    ).fetchall()
+    return [
+        {
+            "actor_uid": str(row["actor_uid"]),
+            "payload": json.loads(row["payload_json"] or "{}"),
+            "before_rev": row["before_rev"],
+            "after_rev": row["after_rev"],
+        }
+        for row in rows
+    ]
+
+
+def test_release_guard_pass_records_metadata_snapshot_and_event(world: World):
+    _seed(world)
+    token = _mint(world, "uid-maint")
+    world.add_story("story-1", "prj-1", title="做完的需求", status="done")
+    version = _create_version(world, token, "v1.0")
+    version_id = version["version_id"]
+    _set_target(world, token, "story-1", version_id)
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+    )
+    assert response.status == 200, response.payload
+    assert response.payload["changed"] is True
+    released = response.payload["version"]
+    assert released["released_at_ms"] is not None
+    assert released["released_by"] == "uid-maint"
+    assert released["release_forced_by"] == ""
+    assert released["release_reason"] == ""
+    # 发布不改状态：planned 仍是 planned
+    assert released["state"] == version["state"] == "planned"
+    assert released["revision"] == version["revision"] + 1
+    # 读面持久化
+    fetched = world.get(f"/v1/projects/prj-1/versions/{version_id}", token=token)
+    assert fetched.status == 200, fetched.payload
+    assert fetched.payload["released_by"] == "uid-maint"
+    assert fetched.payload["released_at_ms"] == released["released_at_ms"]
+
+    # 快照落库（目标 Issue 摘要）
+    row = world._conn.execute(
+        "SELECT release_snapshot_json FROM project_versions WHERE version_id = ?",
+        (version_id,),
+    ).fetchone()
+    snapshot = json.loads(row["release_snapshot_json"])
+    assert snapshot["version_id"] == version_id
+    assert [item["issue_id"] for item in snapshot["issues"]] == ["story-1"]
+    assert snapshot["issues"][0]["status"] == "done"
+    assert snapshot["issues"][0]["title"] == "做完的需求"
+    assert snapshot["progress"] == {"done": 1, "total": 1, "percent": 100}
+    assert snapshot["blockers"] == []
+
+    events = _release_events(world)
+    assert len(events) == 1
+    payload = events[0]["payload"]
+    assert events[0]["actor_uid"] == "uid-maint"
+    assert payload["released_by"] == "uid-maint"
+    assert payload["forced"] is False
+    assert payload["blocker_codes"] == []
+    assert payload["target_issues"][0]["issue_id"] == "story-1"
+    assert payload["progress"] == {"done": 1, "total": 1, "percent": 100}
+    assert events[0]["after_rev"] == released["revision"]
+
+    # 重复 release（无幂等键）⇒ 200 changed=False，保留首次时间与操作者
+    again = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+    )
+    assert again.status == 200, again.payload
+    assert again.payload["changed"] is False
+    assert again.payload["version"]["released_at_ms"] == released["released_at_ms"]
+    assert again.payload["version"]["released_by"] == "uid-maint"
+    assert again.payload["version"]["revision"] == released["revision"]
+    assert len(_release_events(world)) == 1
+
+
+def test_release_guard_blocks_open_issue_and_force_requires_reason(world: World):
+    _seed(world)
+    token = _mint(world, "uid-maint")
+    world.add_story("story-1", "prj-1", status="in_progress")
+    version = _create_version(world, token, "v1.0")
+    version_id = version["version_id"]
+    _set_target(world, token, "story-1", version_id)
+
+    blocked = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+    )
+    assert blocked.status == 409, blocked.payload
+    assert blocked.payload["code"] == "version_release_blocked"
+    details = blocked.payload["details"]
+    assert details["blocker_codes"] == ["target_issue_not_done"]
+    assert details["blockers"][0]["refs"] == ["story-1"]
+    assert "in_progress" in details["blockers"][0]["items"][0]
+
+    # 被拒后：未写发布事实 / 未写事件
+    row = world._conn.execute(
+        "SELECT released_at_ms, released_by, revision FROM project_versions"
+        " WHERE version_id = ?",
+        (version_id,),
+    ).fetchone()
+    assert row["released_at_ms"] is None
+    assert row["released_by"] == ""
+    assert row["revision"] == version["revision"]
+    assert _release_events(world) == []
+
+    # force 但无 reason ⇒ 400
+    no_reason = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+        body={"force": True},
+    )
+    assert no_reason.status == 400, no_reason.payload
+    assert no_reason.payload["details"]["reason"] == "release_reason_required"
+
+    # 带 reason 的 force ⇒ 200，记录 forced_by / reason，状态不变
+    forced = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+        body={"force": True, "reason": "紧急修复已确认"},
+    )
+    assert forced.status == 200, forced.payload
+    assert forced.payload["changed"] is True
+    released = forced.payload["version"]
+    assert released["released_by"] == "uid-maint"
+    assert released["release_forced_by"] == "uid-maint"
+    assert released["release_reason"] == "紧急修复已确认"
+    assert released["state"] == "planned"
+
+    events = _release_events(world)
+    assert len(events) == 1
+    assert events[0]["payload"]["forced"] is True
+    assert events[0]["payload"]["forced_by"] == "uid-maint"
+    assert events[0]["payload"]["reason"] == "紧急修复已确认"
+    assert events[0]["payload"]["blocker_codes"] == ["target_issue_not_done"]
+
+
+def test_release_guard_blocks_on_unresolved_completion_gate(world: World):
+    _seed(world)
+    token = _mint(world, "uid-maint")
+    # Issue 本身 done，但还有未完成阶段 ⇒ 完成门禁未过
+    world.add_story("story-1", "prj-1", status="done")
+    world.add_phase("phase-1", "story-1", status="open")
+    world._conn.execute(
+        "INSERT OR REPLACE INTO gate_policy (project_id, enforce, updated_at_ms, updated_by)"
+        " VALUES ('prj-1', 1, 1, 'tester')"
+    )
+    world._conn.commit()
+    version = _create_version(world, token, "v1.0")
+    version_id = version["version_id"]
+    _set_target(world, token, "story-1", version_id)
+
+    blocked = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+    )
+    assert blocked.status == 409, blocked.payload
+    assert blocked.payload["code"] == "version_release_blocked"
+    details = blocked.payload["details"]
+    assert "unfinished_phase" in details["blocker_codes"]
+    assert "target_issue_not_done" not in details["blocker_codes"]
+    gate_block = next(
+        item for item in details["blockers"] if item["code"] == "unfinished_phase"
+    )
+    assert gate_block["issue_id"] == "story-1"
+    assert gate_block["refs"] == ["phase-1"]
+
+    # 关掉门禁后同一版本可正常发布（守卫只拦未解决项）
+    world._conn.execute("DELETE FROM gate_policy")
+    world._conn.commit()
+    passed = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+    )
+    assert passed.status == 200, passed.payload
+    assert passed.payload["changed"] is True
+
+
+def test_release_permissions_and_patch_bypass_rejected(world: World):
+    _seed(world)
+    token = _mint(world, "uid-maint")
+    dev_token = _mint(world, "uid-dev")
+    reporter_token = _mint(world, "uid-reporter")
+    world.add_story("story-1", "prj-1", status="open")
+    version = _create_version(world, token, "v1.0")
+    version_id = version["version_id"]
+    _set_target(world, token, "story-1", version_id)
+
+    forbidden = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=dev_token,
+    )
+    assert forbidden.status == 403, forbidden.payload
+    assert forbidden.payload["code"] == "forbidden_role"
+
+    forbidden_reporter = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=reporter_token,
+    )
+    assert forbidden_reporter.status == 403, forbidden_reporter.payload
+
+    # 旁路：PATCH released_at_ms 一律拒绝（非空 / null 都不行）
+    for value in (1_700_000_000_000, None):
+        bypass = _call(
+            world,
+            "PATCH",
+            f"/v1/projects/prj-1/versions/{version_id}",
+            token=token,
+            body={"released_at_ms": value},
+        )
+        assert bypass.status == 400, bypass.payload
+        assert bypass.payload["code"] == "invalid_argument"
+        assert bypass.payload["details"]["reason"] == "released_at_field_forbidden"
+        assert bypass.payload["details"]["field"] == "released_at_ms"
+
+    row = world._conn.execute(
+        "SELECT released_at_ms, released_by, revision FROM project_versions"
+        " WHERE version_id = ?",
+        (version_id,),
+    ).fetchone()
+    assert row["released_at_ms"] is None
+    assert row["released_by"] == ""
+    assert row["revision"] == version["revision"]
+    assert _release_events(world) == []
+
+
+def test_release_idempotency_conflict_archived_and_not_found(world: World):
+    _seed(world)
+    token = _mint(world, "uid-maint")
+    world.add_story("story-1", "prj-1", status="done")
+    version = _create_version(world, token, "v1.0")
+    version_id = version["version_id"]
+    _set_target(world, token, "story-1", version_id)
+
+    # 不存在 ⇒ 404
+    missing = _call(
+        world,
+        "POST",
+        "/v1/projects/prj-1/versions/ver-missing/release",
+        token=token,
+    )
+    assert missing.status == 404, missing.payload
+    assert missing.payload["code"] == "version_not_found"
+
+    # 陈旧 If-Match ⇒ 409 version_conflict，不写发布事实
+    stale = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+        headers={"If-Match": '"rev=99"'},
+    )
+    assert stale.status == 409, stale.payload
+    assert stale.payload["code"] == "version_conflict"
+
+    # 同 Idempotency-Key 重放：返回同一结果，不重复写事件 / 不推进 revision
+    first = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+        body={},
+        headers={"Idempotency-Key": "release-key-1"},
+    )
+    assert first.status == 200, first.payload
+    assert first.payload["changed"] is True
+    replay = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{version_id}/release",
+        token=token,
+        body={},
+        headers={"Idempotency-Key": "release-key-1"},
+    )
+    assert replay.status == 200, replay.payload
+    assert replay.payload["version"]["released_at_ms"] == first.payload["version"]["released_at_ms"]
+    assert replay.payload["version"]["revision"] == first.payload["version"]["revision"]
+    assert len(_release_events(world)) == 1
+
+    # 已归档版本不能发布 ⇒ 409 version_archived
+    archived_version = _create_version(world, token, "v2.0")
+    archived_id = archived_version["version_id"]
+    archived = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{archived_id}/archive",
+        token=token,
+    )
+    assert archived.status == 200, archived.payload
+    rejected = _call(
+        world,
+        "POST",
+        f"/v1/projects/prj-1/versions/{archived_id}/release",
+        token=token,
+    )
+    assert rejected.status == 409, rejected.payload
+    assert rejected.payload["code"] == "version_archived"
+    assert len(_release_events(world)) == 1

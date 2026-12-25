@@ -102,6 +102,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "PATCH /v1/projects/{projectId}/versions/{versionId}",
         "POST /v1/projects/{projectId}/versions/{versionId}/start",
         "POST /v1/projects/{projectId}/versions/{versionId}/archive",
+        # 064 · #269 · 版本发布动作（受守卫；权限 version:manage）
+        "POST /v1/projects/{projectId}/versions/{versionId}/release",
         "PUT /v1/issues/{issueId}/target-version",
         "DELETE /v1/issues/{issueId}/target-version",
         # #28 P2a · 归属请求 / 确认 / 拒绝（申请端点开 bootstrap 例外，其余走完整 gate）
@@ -432,6 +434,11 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
     "POST /v1/projects/{projectId}/versions/{versionId}/archive": (
         "POST",
         "/v1/projects/prj-1/versions/ver-1/archive",
+        {"force": False},
+    ),
+    "POST /v1/projects/{projectId}/versions/{versionId}/release": (
+        "POST",
+        "/v1/projects/prj-1/versions/ver-1/release",
         {"force": False},
     ),
     "PUT /v1/issues/{issueId}/target-version": (

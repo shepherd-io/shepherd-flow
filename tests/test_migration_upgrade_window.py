@@ -106,6 +106,11 @@ REQUIRED_LATEST_COLUMNS = {
     ("flow_tasks", "role_key"),
     # 063 · 0.6.0 / #408：项目级 claim 租约过期开关（默认 off = claim 不隐式过期）
     ("projects", "claim_lease_expiry"),
+    # 064 · 0.6.0 / #269：版本发布守卫留痕（默认空串 = 尚未通过 release 动作发布）
+    ("project_versions", "released_by"),
+    ("project_versions", "release_forced_by"),
+    ("project_versions", "release_reason"),
+    ("project_versions", "release_snapshot_json"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。

@@ -1275,6 +1275,44 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {$ref: "#/components/responses/Conflict"}
 
+  /v1/projects/{projectId}/versions/{versionId}/release:
+    post:
+      tags: [delivery]
+      summary: 发布版本（守卫：目标 Issue 全部 done 且无未解决完成门禁；force 需 reason）
+      description: >-
+        受守卫的发布动作（权限 `version:manage`）。写 `released_at_ms` / `released_by` /
+        发布时目标 Issue 快照与审计事件 `version.released`；**不改 `state`**。
+        守卫不通过 ⇒ 409 `version_release_blocked`，`details.blocker_codes` /
+        `details.blockers` 给出可识别的阻塞项。`force=true` 必须同时给非空 `reason`，
+        记录 `release_forced_by` / `release_reason`。已发布版本重复调用 ⇒ 200 且
+        `changed=false`（保留首次时间与操作者；幂等）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: versionId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VersionReleaseInput"}
+      responses:
+        "200":
+          description: 已发布（或已发布过 ⇒ changed=false）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VersionReleaseResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
   /v1/issues/{issueId}/target-version:
     put:
       tags: [delivery]
@@ -6647,6 +6685,7 @@ components:
             - version_archived
             - version_state_conflict
             - version_has_open_issues
+            - version_release_blocked
             - issue_batch_count_mismatch
             - task_has_delivery
             - project_not_empty
@@ -7525,6 +7564,8 @@ components:
       description: >-
         项目级目标版本（target version）。`state` 只有 planned/current/archived；
         `released_at_ms` 是独立可空事实，**不是状态**（目标版本可能从未发布）。
+        发布只能通过 `POST .../versions/{versionId}/release`（受守卫 + 留痕）；
+        PATCH 不接受 `released_at_ms`。
       properties:
         version_id: {type: string}
         project_id: {type: string}
@@ -7545,7 +7586,16 @@ components:
           description: 计划结束时间；null = 未计划
         released_at_ms:
           type: [integer, "null"]
-          description: 正式发布事实；与 state 独立
+          description: 正式发布事实；与 state 独立；只由 release 动作写入
+        released_by:
+          type: string
+          description: 通过 release 动作发布的主体 uid；空串 = 尚未通过 release 发布
+        release_forced_by:
+          type: string
+          description: 强制发布（force=true）时的操作者 uid；空串 = 未强制
+        release_reason:
+          type: string
+          description: 强制发布时必须填写的原因；空串 = 未强制
         archived_at_ms:
           type: [integer, "null"]
         archive_reason: {type: string}
@@ -7596,7 +7646,9 @@ components:
       type: object
       additionalProperties: false
       description: >-
-        只改计划字段；状态只走 start/archive。时间字段显式传 null = 清空。
+        只改计划字段；状态只走 start/archive；发布只走 release
+        （`released_at_ms` 不是 PATCH 字段：传它 ⇒ 400 `released_at_field_forbidden`）。
+        时间字段显式传 null = 清空。
       properties:
         name: {type: string}
         semantic_version: {type: string}
@@ -7604,7 +7656,27 @@ components:
         owner_uid: {type: string}
         starts_at_ms: {type: [integer, "null"]}
         ends_at_ms: {type: [integer, "null"]}
-        released_at_ms: {type: [integer, "null"], description: 正式发布事实，可置空}
+
+    VersionReleaseInput:
+      type: object
+      additionalProperties: false
+      description: >-
+        发布版本的可选参数。`force=true` 时必须同时给非空 `reason`（否则 400）。
+      properties:
+        force:
+          type: boolean
+          description: 守卫未满足时强制发布；必须同时给非空 reason
+        reason:
+          type: string
+          description: 强制发布原因（非强制时可省略）
+
+    VersionReleaseResult:
+      type: object
+      properties:
+        version: {$ref: "#/components/schemas/Version"}
+        changed:
+          type: boolean
+          description: true = 本次写入发布事实；false = 已发布过（幂等读回，保留首次时间与操作者）
 
     VersionArchiveInput:
       type: object
