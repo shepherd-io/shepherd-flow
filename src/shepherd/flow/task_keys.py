@@ -389,6 +389,48 @@ def seed_next_value(conn: sqlite3.Connection, project_id: str, next_value: int) 
     return number
 
 
+def current_next_value(conn: sqlite3.Connection, project_id: str) -> int:
+    """项目序列当前「下一条将发出的号」。
+
+    无序列行 / 脏值 ⇒ ``_FIRST_NUMBER``（1）：与 :func:`allocate_task_key` 首次发号
+    的默认一致（第一次取号建行并发出 1）。只读，不建行。
+    """
+    try:
+        row = conn.execute(
+            "SELECT next_value FROM project_task_seq WHERE project_id = ?",
+            (str(project_id),),
+        ).fetchone()
+    except sqlite3.Error:
+        return _FIRST_NUMBER
+    if row is None:
+        return _FIRST_NUMBER
+    try:
+        number = int(row[0])
+    except (TypeError, ValueError):
+        return _FIRST_NUMBER
+    return max(number, _FIRST_NUMBER)
+
+
+def raise_next_value_to(conn: sqlite3.Connection, project_id: str, next_value: int) -> int:
+    """把 ``project_task_seq.next_value`` 抬到**至少** ``next_value``（绝不回退）。
+
+    批量回填用（0.6.1 · #312）：回填 ``from..from+n-1`` 之后把游标抬到 ``from+n``，
+    后续 ``append_task`` 的 ``allocate_task_key`` 就不会再发出已回填的号；已有游标
+    更高时原样保留（只抬不降）。返回落库后的 ``next_value``。
+    """
+    number = int(next_value)
+    if number < _FIRST_NUMBER:
+        raise TaskKeyError(f"next_value 必须 >= {_FIRST_NUMBER}: {next_value!r}")
+    conn.execute(
+        "INSERT INTO project_task_seq (project_id, next_value) VALUES (?, ?) "
+        "ON CONFLICT(project_id) DO UPDATE SET next_value = "
+        "CASE WHEN COALESCE(project_task_seq.next_value, 0) < excluded.next_value "
+        "THEN excluded.next_value ELSE project_task_seq.next_value END",
+        (str(project_id), number),
+    )
+    return current_next_value(conn, project_id)
+
+
 def seed_project_next_value(project_id: str, next_value: int) -> dict[str, object]:
     """CLI 用的一次性 seed：给项目序列设 ``next_value``，并回报现场计数。
 

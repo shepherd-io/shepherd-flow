@@ -663,8 +663,31 @@ maintainer；body 白名单六字段，未知字段 400 `unknown_body_field`，�
   调用方需同步更新外部记录（仓库 `AI/TASKS/` 等）。
 - **两份触发器副本同改**：`flow/db.py::ensure_task_key_rekey_schema`（运行时自愈）与迁移 065
   必须同构；健康库只读两条 `sqlite_master`、零写。
-- **未做（显式后置）**：CLI `shepherd project rekey-task`（含 `--dry-run` / `--advance-sequence`）、
-  序列游标联动、`doctor` 守卫表残留自检 —— 见 #326 issue 评审。
+- **未做（显式后置）**：CLI `shepherd project rekey-task`、`doctor` 守卫表残留自检 —— 见 #326 issue 评审。
+
+**批量回填（0.6.1 · #312 · 已落地）** —— 给「`task_key_mode` 上线之前就存在、`task_key IS NULL`」
+的存量 Task 补号；不新增权限档、无 schema 迁移，复用上面那条受守卫的改号通道：
+
+- **命令**：`shepherd project backfill-task-keys <项目> --from N [--dry-run] [--as <uid>]`
+  → `flow/commands.py::backfill_task_keys`（`--dry-run` 只打印 `task → task_key` 映射，
+  不写库、不动游标）。**只补 `task_key IS NULL` 的行**；已有 key 的行一字不动、不重号。
+- **顺序**：按创建顺序分配（`flow_tasks` 没有 `created_at` 列 ⇒ 用 `rowid` = INSERT 顺序
+  作代理，`id` 作次键），序号从 `--from N` 起逐条 +1；**999 进位**（`T-00-999` → `T-01-001`）
+  与格式校验都走 `format_task_key()` / `validate_task_key_value()`（prefix / padding /
+  batch_segment 与项目设置同源）。
+- **每项走 `_apply_rekey_task_row`（与 `rekey_task` 同一核心）**：守卫行 INSERT → `UPDATE`
+  （`project_id` 归位到本项目的命名空间、`revision + 1`）→ 消费守卫行 → 写
+  `task.task_key_changed`（`reason=backfill-task-keys`）；不碰 Task 身份（status / assignee /
+  claim / 依赖 / 交付 / 历史）。
+- **整批单事务**：先全量预检格式与撞号（项目内 + 遗留 `project_id=''` 命名空间 ⇒ 409
+  `task_key_conflict`，带 `conflicts`，一行都不写）；写入阶段任何一项失败整笔回滚
+  （先前已改的行回到 NULL、无事件、守卫表为空、游标不动）。
+- **游标联动**：成功后 `project_task_seq.next_value` 抬到 `max(当前值, from + n)`（`task_keys.py::
+  raise_next_value_to`，只抬不降）⇒ 后续 `append_task` 不会再与回填的号撞号；`task_key_mode=off`
+  的项目同样回填（切回 `auto` 时游标已越过回填段）。
+- **权限**：`task:reassign`（maintainer 档，owner 也可以）；`--as` 缺省取项目唯一 owner。
+- **仍未做**：单条 `shepherd project rekey-task` CLI、HTTP 批量入口（本卡只做 CLI）、
+  `doctor` 守卫表残留自检。
 
 ### 8.9 Task 生命周期：追加 / 取消 / 拒绝 / 自动收口（0.4.0 · 已落地，#284）
 

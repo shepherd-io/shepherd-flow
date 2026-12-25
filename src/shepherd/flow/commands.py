@@ -8519,6 +8519,97 @@ def refuse_task(
 # ══════════════════════════════════════════════════════════════════════════
 
 
+def _apply_rekey_task_row(
+    work: sqlite3.Connection,
+    *,
+    task_s: str,
+    issue_s: str,
+    project: str,
+    old_key: str,
+    new_key: str,
+    current_rev: int,
+    reason_s: str,
+    subject: subjects.Subject,
+    now: int,
+    request_id: str = "",
+    idempotency_key: str = "",
+) -> tuple[int | None, CommandResult | None]:
+    """受守卫改号的核心：INSERT 守卫行 → UPDATE → 消费守卫行 → 写事件。
+
+    单条改号（:func:`rekey_task`）与批量回填（:func:`backfill_task_keys`）**共用
+    这一段**：守卫表 ``task_key_rekey_guard`` 在同事务 INSERT / DELETE，
+    ``trg_task_key_immutable`` 只在守卫行存在时放行，事件恒为
+    ``task.task_key_changed``（带 reason）。调用方负责鉴权、格式 / 冲突校验以及
+    事务边界 —— 本函数失败时返回 ``(None, failure)`` 且**不回滚**外层事务
+    （失败时已把守卫行删掉；批量调用方必须回滚整笔，绝不能留下半截改号）。
+    """
+    # 守卫行：同事务 INSERT → UPDATE → DELETE（残留 = 白名单常开）。
+    work.execute(
+        "INSERT INTO task_key_rekey_guard (task_id, actor_uid, reason, created_at_ms)"
+        " VALUES (?, ?, ?, ?)"
+        " ON CONFLICT(task_id) DO UPDATE SET actor_uid = excluded.actor_uid,"
+        " reason = excluded.reason, created_at_ms = excluded.created_at_ms",
+        (task_s, subject.audit_uid, reason_s, now),
+    )
+    try:
+        updated = work.execute(
+            "UPDATE flow_tasks SET task_key = ?, project_id = ?,"
+            " revision = revision + 1 WHERE id = ? AND revision = ?",
+            (new_key, project, task_s, current_rev),
+        )
+    except sqlite3.IntegrityError as exc:
+        work.execute("DELETE FROM task_key_rekey_guard WHERE task_id = ?", (task_s,))
+        if "task_key_immutable" in str(exc):
+            # 守卫行没生效（不应发生；触发器仍是最后一道）⇒ 不是冲突，是内部错
+            return None, _fail(
+                CODE_INTERNAL_ERROR,
+                f"不可变触发器拒绝了受审计改号（守卫行未生效）：{exc}",
+            )
+        return None, _fail(
+            CODE_TASK_KEY_CONFLICT,
+            f"task_key 已被占用：{new_key}",
+            task_key=new_key,
+        )
+    if int(updated.rowcount or 0) == 0:
+        work.execute("DELETE FROM task_key_rekey_guard WHERE task_id = ?", (task_s,))
+        return None, _fail(
+            CODE_VERSION_CONFLICT, "Task 在判定后被改动", current_revision=current_rev
+        )
+    consumed = work.execute(
+        "DELETE FROM task_key_rekey_guard WHERE task_id = ?", (task_s,)
+    )
+    if int(consumed.rowcount or 0) != 1:
+        # 守卫行没能被消费 ⇒ 整笔回滚（绝不提交一个「守卫表留行」的状态）
+        raise _Unavailable("改号守卫行未能原子消费（守卫表状态异常）")
+
+    new_rev = current_rev + 1
+    _emit(
+        work,
+        ACTION_TASK_KEY_CHANGED,
+        "task",
+        task_s,
+        subject=subject,
+        project_id=project,
+        before_rev=current_rev,
+        after_rev=new_rev,
+        payload={
+            "task_id": task_s,
+            "issue_id": issue_s,
+            "old_task_key": old_key,
+            "new_task_key": new_key,
+            "actor_uid": subject.audit_uid,
+            "reason": reason_s,
+            "revision": new_rev,
+            "changed_at_ms": now,
+            "authz_action": "task:reassign",
+        },
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        now_ms=now,
+    )
+    return new_rev, None
+
+
 def rekey_task(
     credential: subjects.Credential | None,
     *,
@@ -8655,70 +8746,24 @@ def rekey_task(
                     conflicts=conflicts,
                 )
 
-            # 守卫行：同事务 INSERT → UPDATE → DELETE（残留 = 白名单常开）。
-            work.execute(
-                "INSERT INTO task_key_rekey_guard (task_id, actor_uid, reason, created_at_ms)"
-                " VALUES (?, ?, ?, ?)"
-                " ON CONFLICT(task_id) DO UPDATE SET actor_uid = excluded.actor_uid,"
-                " reason = excluded.reason, created_at_ms = excluded.created_at_ms",
-                (task_s, subject.audit_uid, reason_s, now),
-            )
-            try:
-                updated = work.execute(
-                    "UPDATE flow_tasks SET task_key = ?, project_id = ?,"
-                    " revision = revision + 1 WHERE id = ? AND revision = ?",
-                    (new_key, project, task_s, current_rev),
-                )
-            except sqlite3.IntegrityError as exc:
-                work.execute("DELETE FROM task_key_rekey_guard WHERE task_id = ?", (task_s,))
-                if "task_key_immutable" in str(exc):
-                    # 守卫行没生效（不应发生；触发器仍是最后一道）⇒ 不是冲突，是内部错
-                    return _fail(
-                        CODE_INTERNAL_ERROR,
-                        f"不可变触发器拒绝了受审计改号（守卫行未生效）：{exc}",
-                    )
-                return _fail(
-                    CODE_TASK_KEY_CONFLICT,
-                    f"task_key 已被占用：{new_key}",
-                    task_key=new_key,
-                )
-            if int(updated.rowcount or 0) == 0:
-                work.execute("DELETE FROM task_key_rekey_guard WHERE task_id = ?", (task_s,))
-                return _fail(
-                    CODE_VERSION_CONFLICT, "Task 在判定后被改动", current_revision=current_rev
-                )
-            consumed = work.execute(
-                "DELETE FROM task_key_rekey_guard WHERE task_id = ?", (task_s,)
-            )
-            if int(consumed.rowcount or 0) != 1:
-                # 守卫行没能被消费 ⇒ 整笔回滚（绝不提交一个「守卫表留行」的状态）
-                raise _Unavailable("改号守卫行未能原子消费（守卫表状态异常）")
-
-            new_rev = current_rev + 1
-            _emit(
+            # 守卫行 + UPDATE + 消费 + 事件：与批量回填共用同一段核心。
+            new_rev, failure = _apply_rekey_task_row(
                 work,
-                ACTION_TASK_KEY_CHANGED,
-                "task",
-                task_s,
+                task_s=task_s,
+                issue_s=issue_s,
+                project=project,
+                old_key=old_key,
+                new_key=new_key,
+                current_rev=current_rev,
+                reason_s=reason_s,
                 subject=subject,
-                project_id=project,
-                before_rev=current_rev,
-                after_rev=new_rev,
-                payload={
-                    "task_id": task_s,
-                    "issue_id": issue_s,
-                    "old_task_key": old_key,
-                    "new_task_key": new_key,
-                    "actor_uid": subject.audit_uid,
-                    "reason": reason_s,
-                    "revision": new_rev,
-                    "changed_at_ms": now,
-                    "authz_action": "task:reassign",
-                },
+                now=now,
                 request_id=request_id,
                 idempotency_key=idempotency_key,
-                now_ms=now,
             )
+            if failure is not None:
+                return failure
+            assert new_rev is not None  # noqa: S101 - failure is None ⇒ new_rev 已赋值
             result = CommandResult(
                 True,
                 "",
@@ -8736,6 +8781,230 @@ def rekey_task(
             return result
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑥d task_key 批量回填（0.6.1 · #312）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 批量回填写进 ``task.task_key_changed`` 的统一 ``reason``（审计可检索）。
+BACKFILL_TASK_KEYS_REASON = "backfill-task-keys"
+
+
+class _BackfillAbort(Exception):
+    """回填中途失败 ⇒ 抛出让 ``_transaction`` 整笔回滚，并带回失败结果。"""
+
+    def __init__(self, result: CommandResult) -> None:
+        super().__init__(result.code)
+        self.result = result
+
+
+def backfill_task_keys(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    from_number: int,
+    dry_run: bool = False,
+    reason: str = BACKFILL_TASK_KEYS_REASON,
+    account: subjects.Account | None = None,
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """批量给项目的 ``task_key IS NULL`` Task 补号（``shepherd project backfill-task-keys``）。
+
+    0.6.1 · #312（设计：docs/design/work-item-status-and-roles.md §8.8）。复用 #326
+    的受审计改号通道（不新增权限档、无 schema 迁移）：
+
+    - **权限**：``task:reassign``（maintainer 档；owner 也可以）—— 只在开跑前判一次。
+    - **候选**：所属 Issue 挂在该项目下、且 ``task_key IS NULL`` 的 Task，按创建顺序
+      分配（``flow_tasks`` 没有 ``created_at`` 列 ⇒ 用 ``rowid`` = INSERT 顺序作代理，
+      ``id`` 作次要排序键保证确定性）。已有 key 的行一律不动、不重号。
+    - **格式**：与 ``format_task_key`` / ``validate_task_key_value`` **同源**（项目
+      的 prefix / padding / batch_segment；999 进位）；序号从 ``from_number`` 起逐条
+      递增 +1。
+    - **整批单事务**：先全量预检格式与撞号（项目内 + 遗留 ``project_id=''`` 命名空间
+      ⇒ 409 ``task_key_conflict``，带 ``conflicts``，**一行都不写**）；再逐条走
+      ``_apply_rekey_task_row``（守卫行 → UPDATE → 消费守卫行 → 写
+      ``task.task_key_changed``，``reason=backfill-task-keys``）。任何一步失败整笔回滚
+      （不留半截状态，``task_key_rekey_guard`` 最终为空）。
+    - **游标联动**：成功后把 ``project_task_seq.next_value`` 抬到
+      ``max(当前值, from + n)``（只抬不降）⇒ 后续 ``append_task`` 不会与本次回填撞号。
+      整批在同一 ``BEGIN IMMEDIATE`` 事务里 ⇒ 与既有 allocator 串行化（并发写排队，
+      不会交错取号）。
+    - **dry-run**：同样的鉴权 + 校验 + 冲突预检，只返回将分配的映射，不写库、不动游标。
+    - 不改 Task 身份（status / assignee / claim / 依赖 / 历史），``revision`` 逐条 +1
+      （与单条改号同一语义）。
+    """
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填", reason="project_id_required")
+    if isinstance(from_number, bool):
+        return _fail(CODE_INVALID_ARGUMENT, "--from 必须是 >= 1 的整数", reason="from_invalid")
+    try:
+        from_n = int(from_number)
+    except (TypeError, ValueError):
+        return _fail(CODE_INVALID_ARGUMENT, "--from 必须是 >= 1 的整数", reason="from_invalid")
+    if from_n < 1:
+        return _fail(CODE_INVALID_ARGUMENT, "--from 必须 >= 1", reason="from_invalid")
+    reason_s = str(reason or "").strip() or BACKFILL_TASK_KEYS_REASON
+    if len(reason_s) > TASK_REKEY_REASON_MAX:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"reason 超过 {TASK_REKEY_REASON_MAX} 字符（收到 {len(reason_s)}）",
+            reason="reason_too_long",
+            max_length=TASK_REKEY_REASON_MAX,
+        )
+    now = _now(now_ms)
+    try:
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "rekey_task")
+            if broken is not None:
+                return broken
+            if not _project_exists(work, project_s):
+                return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="task:reassign",
+                account=account,
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            settings = task_key_store.project_task_settings(work, project_s)
+            rows = work.execute(
+                "SELECT t.id, t.task_key, t.issue_id, t.revision"
+                " FROM flow_tasks t JOIN issues i ON i.id = t.issue_id"
+                " WHERE t.task_key IS NULL AND i.project_id = ?"
+                " ORDER BY t.rowid, t.id",
+                (project_s,),
+            ).fetchall()
+
+            planned: list[tuple[sqlite3.Row, str]] = []
+            for offset, row in enumerate(rows):
+                candidate = task_key_store.format_task_key(
+                    from_n + offset,
+                    prefix=str(settings["prefix"]),
+                    padding=int(str(settings["padding"])),
+                    batch_segment=bool(settings["batch_segment"]),
+                )
+                try:
+                    key = task_key_store.validate_task_key_value(candidate, settings)
+                except task_key_store.TaskKeyError as exc:
+                    return _fail(
+                        CODE_TASK_KEY_INVALID,
+                        str(exc),
+                        task_id=str(row["id"]),
+                        task_key=candidate,
+                    )
+                planned.append((row, key))
+
+            # 冲突全量预检：任何一条撞号 ⇒ 整批失败（不写任何一行、不动游标）。
+            conflicts: list[dict[str, str]] = []
+            for row, key in planned:
+                for hit in task_key_store.find_task_key_conflicts(
+                    work,
+                    project_id=project_s,
+                    task_key=key,
+                    exclude_task_id=str(row["id"]),
+                ):
+                    conflicts.append(
+                        {
+                            "task_id": str(row["id"]),
+                            "task_key": key,
+                            "conflict_task_id": hit["task_id"],
+                            "conflict_project_id": hit["project_id"],
+                        }
+                    )
+            if conflicts:
+                distinct = len({item["task_key"] for item in conflicts})
+                return _fail(
+                    CODE_TASK_KEY_CONFLICT,
+                    f"回填计划有 {distinct} 个 task_key 已被占用（整体未执行）",
+                    conflicts=conflicts,
+                )
+
+            current_next = task_key_store.current_next_value(work, project_s)
+            final_next = max(current_next, from_n + len(planned)) if planned else current_next
+
+            if dry_run:
+                return CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "project_id": project_s,
+                        "from": from_n,
+                        "dry_run": True,
+                        "count": len(planned),
+                        "changed": 0,
+                        "items": [
+                            {
+                                "task_id": str(row["id"]),
+                                "task_key": key,
+                                "previous_task_key": "",
+                                "revision": _revision_of(row),
+                            }
+                            for row, key in planned
+                        ],
+                        "next_value": final_next,
+                        "mode": str(settings["mode"]),
+                    },
+                )
+
+            items: list[dict[str, Any]] = []
+            for row, key in planned:
+                task_s = str(row["id"])
+                new_rev, failure = _apply_rekey_task_row(
+                    work,
+                    task_s=task_s,
+                    issue_s=str(row["issue_id"] or ""),
+                    project=project_s,
+                    old_key="",
+                    new_key=key,
+                    current_rev=_revision_of(row),
+                    reason_s=reason_s,
+                    subject=subject,
+                    now=now,
+                )
+                if failure is not None:
+                    raise _BackfillAbort(failure)
+                items.append(
+                    {
+                        "task_id": task_s,
+                        "task_key": key,
+                        "previous_task_key": "",
+                        "revision": new_rev,
+                    }
+                )
+
+            if planned:
+                final_next = task_key_store.raise_next_value_to(work, project_s, final_next)
+
+            return CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "project_id": project_s,
+                    "from": from_n,
+                    "dry_run": False,
+                    "count": len(planned),
+                    "changed": len(planned),
+                    "items": items,
+                    "next_value": final_next,
+                    "mode": str(settings["mode"]),
+                },
+            )
+    except _BackfillAbort as exc:
+        return exc.result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
 
 def _maybe_auto_resolve_issue(
     conn: sqlite3.Connection,
