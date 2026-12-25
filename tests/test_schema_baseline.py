@@ -80,8 +80,10 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # `claim_lease_expiry`（off 默认 / lazy 懒清理）⇒ latest 从 62 前进到 63。
     # ⚠️ 契约变更（0.6.0 · #269）：064_version_release_guard.sql 为 project_versions 加
     # released_by / release_forced_by / release_reason / release_snapshot_json ⇒ latest 63 → 64。
-    # 基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 64  # 064_version_release_guard.sql
+    # ⚠️ 契约变更（0.6.0 · #326）：065_task_key_rekey.sql 新增守卫表
+    # `task_key_rekey_guard` 并**重建** `trg_task_key_immutable`（守卫行存在才放行）
+    # ⇒ latest 从 64 前进到 65。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 65  # 065_task_key_rekey.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():

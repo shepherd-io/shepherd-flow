@@ -34,6 +34,21 @@
 
 ---
 
+## 2026-12-25: `task_key` 的不可变 + 受审计改号通道（守卫表例外，#326）
+
+- **Status**：accepted（落地 [work-item-status-and-roles](design/work-item-status-and-roles.md) §8.8、[migration-baseline](design/migration-baseline.md)、[api-v1.yaml](contracts/api-v1.yaml)、`src/shepherd/migrations/065_task_key_rekey.sql`、`src/shepherd/flow/db.py`、`src/shepherd/flow/task_keys.py`、`src/shepherd/flow/commands.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py`、`tests/test_task_key_rekey.py`）
+- **Context**：0.6.0 · #326。`flow_tasks.task_key` 写入后永久不可改：迁移 052 的触发器 `trg_task_key_immutable` 对「值 → 别的值」与「值 → NULL」都 abort，且没有任何 API / CLI 能指定 key（发号永远走 `allocate_task_key`）。生产上一个项目的 5 个 Task 被发到与仓库 `AI/TASKS/` 撞号的 key，唯一修法是**删 Task 再重建**（claim / 交付 / 依赖 / 历史全丢，只是当时恰好为空）。备选：(1) 直接删掉触发器 —— 否决：不可变是防误改的**数据库层最后一道**，全砍等于把规则交给应用层约定；(2) 扩展 `PATCH /v1/tasks/{taskId}` 允许改 `task_key` —— 否决：标题编辑是 developer 档的窄端点，改号是维护者级的寻址变更，权限档与审计口径都不同；(3) 原样拆触发器、同事务 `DROP TRIGGER → UPDATE → CREATE TRIGGER` —— 否决：规则「靠编排维持」，事务里看不出来；(4) 守卫表 + 触发器谓词加例外（本决定）。
+- **Decision**：
+  1. **不可变不改，触发器加守卫例外**：迁移 `065_task_key_rekey.sql` 新增**瞬时**守卫表 `task_key_rekey_guard(task_id PK, actor_uid, reason, created_at_ms)`，并**重建** `trg_task_key_immutable` —— 值 → 别的值 / 值 → NULL 仍 abort，**除非**该 Task 在守卫表有行：`BEFORE UPDATE OF task_key … WHEN (OLD.task_key IS NOT NULL AND NEW.task_key IS NULL) OR (OLD.task_key IS NOT NULL AND NEW.task_key IS NOT OLD.task_key AND NOT EXISTS (SELECT 1 FROM task_key_rekey_guard WHERE task_id = OLD.id))`。守卫表正常**恒为空**（残行 = 白名单常开，测试断言成功 / 失败 / 回滚后都为空）。
+  2. **两份副本同改**：`flow/db.py::ensure_task_key_rekey_schema` 是运行时自愈的同构实现（`RUNTIME_REQUIRED_TABLES` 加 `task_key_rekey_guard`；触发器**必须重建**而不是 `CREATE TRIGGER IF NOT EXISTS`，否则 052 的旧谓词在既有库上静默留着）；健康库只读两条 `sqlite_master`、零写。
+  3. **一个事务收口**：`POST /v1/tasks/{taskId}/task-key` → `flow.commands.rekey_task` 在同一事务里 `INSERT` 守卫行 → `UPDATE flow_tasks SET task_key = …, project_id = …, revision = revision + 1 WHERE id = ? AND revision = ?`（乐观锁 CAS）→ 消费（DELETE）守卫行（`rowcount != 1` ⇒ 整笔回滚）→ 写事件 `task.task_key_changed`（payload：old/new key、actor_uid、reason、revision、时间、`authz_action`）。
+  4. **权限沿用 `task:reassign`（maintainer 档）**：不新增权限档、不加 own 变体（改的是外部寻址键）。`reason` 必填非空（≤500）；`Idempotency-Key` 与 `If-Match` 都必填；同值 ⇒ 200 `changed=false`（不涨 revision、不写事件）。
+  5. **格式与唯一性在命令层**：`task_keys.validate_task_key_value` 与 `format_task_key` **同源**（形状匹配 + 按序号 round-trip 逐字比对，不 strip）⇒ 400 `task_key_invalid`；`NULL → 值` 补号允许，**不支持清空为 NULL**。冲突检查把遗留 `project_id=''` 行按全局命名空间一起算（`find_task_key_conflicts`）⇒ 409 `task_key_conflict`（带 `conflicts`）；并发撞号由 `idx_ft_task_key` 兜底，`IntegrityError` 同样映射 409（不 500）。
+  6. **不改 Task 身份**：`id` / `status` / `assignee` / 活跃 claim / 依赖 / 交付 / 历史一律不动；只动 `task_key` + `revision`（+ `project_id` 同步成 Issue 归属项目，唯一索引的命名空间）。
+  7. **显式后置（不在本卡）**：CLI `shepherd project rekey-task`（`--dry-run` / `--advance-sequence`）、序列游标联动、守卫表残留的 `doctor` 自检。
+- **Consequences**：撞号 / 发号错的 Task 不再需要删了重建；任何绕过命令的直接 SQL 改写（含清空为 NULL）照旧被数据库拦住，只有带 reason 与 actor 的单事务通道能过。代价：多了一张「应该永远是空」的表和一条必须重建的触发器；触发器有两个副本（迁移 + 运行时自愈）需要同步改；`task_key` 是 `_read_task` 的寻址入口，改号后旧 key 不再指向本 Task，调用方需同步更新外部记录；序列游标不联动（下次发号仍可能撞号，靠唯一索引曝光）。
+- **相关**：[work-item-status-and-roles](design/work-item-status-and-roles.md)、[migration-baseline](design/migration-baseline.md)、[api-v1.yaml](contracts/api-v1.yaml)、`src/shepherd/migrations/052_task_key.sql`、`src/shepherd/migrations/065_task_key_rekey.sql`、`src/shepherd/flow/db.py`、`src/shepherd/flow/task_keys.py`、`src/shepherd/flow/commands.py`、`src/shepherd/api/app.py`、`tests/test_task_key_rekey.py`
+
 ## 2026-12-24: Task / Phase 标题可编辑 —— `PATCH /v1/tasks/{taskId}` 与 `/v1/phases/{phaseId}`（#401）
 
 - **Status**：accepted（落地 [work-item-status-and-roles](design/work-item-status-and-roles.md) §6 / §8.10、[lifecycle-and-execution-flow](design/lifecycle-and-execution-flow.md) §6、[flow-phase-graph](design/flow-phase-graph.md) §3、[migration-baseline](design/migration-baseline.md)、[api-v1.yaml](contracts/api-v1.yaml)、`src/shepherd/flow/commands.py`、`src/shepherd/flow/authz.py`、`src/shepherd/flow/grant_policy.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/061_phase_revision.sql`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py`、`src/shepherd/api/reads.py`、`tests/test_title_update.py`）

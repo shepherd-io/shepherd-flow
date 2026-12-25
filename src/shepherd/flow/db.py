@@ -416,6 +416,8 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "agent_run_messages",
     # 052 · 项目级 Task 序列（0.4.0 · #246/#283：task_key 的取号账本）
     "project_task_seq",
+    # 065 · 0.6.0 / #326 · task_key 受审计改号的瞬时守卫表（缺它 ⇒ rekey_task 会 no such table）
+    "task_key_rekey_guard",
     # 054 · Issue 级门禁结论（0.4.0 · Review / QA；只追加，快照变化让旧结论失效）
     "issue_gate_results",
     # 059 · 内核事件订阅定义（0.5.0 · #317 4B；只存策略，不存投递游标 / 通道目标）
@@ -807,6 +809,52 @@ def _migrate_issue_parent_column(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE issues ADD COLUMN parent_issue_id TEXT NOT NULL DEFAULT ''"
         )
+
+
+#: 065（0.6.0 · #326）守卫表 DDL —— 与 ``migrations/065_task_key_rekey.sql`` 逐字一致。
+_TASK_KEY_REKEY_GUARD_DDL = (
+    "CREATE TABLE IF NOT EXISTS task_key_rekey_guard ("
+    " task_id TEXT PRIMARY KEY,"
+    " actor_uid TEXT NOT NULL DEFAULT '',"
+    " reason TEXT NOT NULL DEFAULT '',"
+    " created_at_ms INTEGER NOT NULL DEFAULT 0)"
+)
+
+#: 065（0.6.0 · #326）不可变触发器（带守卫例外）—— 与迁移 065 逐字一致。
+_TASK_KEY_IMMUTABLE_TRIGGER_SQL = """CREATE TRIGGER trg_task_key_immutable
+BEFORE UPDATE OF task_key ON flow_tasks
+WHEN (OLD.task_key IS NOT NULL AND NEW.task_key IS NULL)
+   OR (OLD.task_key IS NOT NULL AND NEW.task_key IS NOT OLD.task_key
+       AND NOT EXISTS (SELECT 1 FROM task_key_rekey_guard WHERE task_id = OLD.id))
+BEGIN
+    SELECT RAISE(ABORT, 'task_key_immutable');
+END"""
+
+
+def ensure_task_key_rekey_schema(conn: sqlite3.Connection) -> None:
+    """065（0.6.0 · #326）：task_key 受审计改号的守卫表 + 重建不可变触发器。
+
+    守卫表 ``task_key_rekey_guard`` 是**瞬时**表（正常恒为空）：受审计改号在同一事务里
+    INSERT 守卫 → UPDATE ``task_key`` → DELETE 守卫，触发器只在那行守卫存在时放行。
+
+    - 触发器必须**重建**而不是 ``CREATE TRIGGER IF NOT EXISTS``：052 的旧谓词
+      （值 → 别的 / 清空一律 abort）在既有库上已经存在，IF NOT EXISTS 会静默留着旧版本。
+    - 健康库只读两条 ``sqlite_master``（守卫表在 + 触发器 SQL 提到守卫表）⇒ 零写不拿锁。
+    - ``UPDATE … SET task_key = NULL`` 即使有守卫行也被拦（本版不支持清空为 NULL）。
+    """
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_key_rekey_guard'"
+    ).fetchone()
+    trigger_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_task_key_immutable'"
+    ).fetchone()
+    trigger_sql = str(trigger_row[0] or "") if trigger_row is not None else ""
+    if table is not None and "task_key_rekey_guard" in trigger_sql:
+        return
+    if table is None:
+        conn.execute(_TASK_KEY_REKEY_GUARD_DDL)
+    conn.execute("DROP TRIGGER IF EXISTS trg_task_key_immutable")
+    conn.execute(_TASK_KEY_IMMUTABLE_TRIGGER_SQL)
 
 
 def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> None:
@@ -1422,6 +1470,10 @@ def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> No
     # 044：新表/索引在上一段已落地；这里只在**旧形态**的 delivery_manifests /
     # acceptance_tasks 上做整表重建（健康库零写、只读 sqlite_master/PRAGMA）。
     _ensure_agent_branch_schema(conn)
+    # 065（0.6.0 · #326）：task_key 受审计改号的守卫表 + 不可变触发器（带守卫例外）。
+    # 052 的旧谓词「值 → 别的 / 清空一律 abort」要**重建**才能换成带守卫的版本；
+    # 健康库只读两条 sqlite_master、零写。
+    ensure_task_key_rekey_schema(conn)
     # 036：把「无主次」的老绑定行分类（primary/issue/active/legacy）。
     # 只在真有未分类行时才写；有歧义的 Issue **不自动选一条**（留作未分类并告警）。
     _migrate_flow_binding_roles(conn)
@@ -2529,12 +2581,15 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         CREATE UNIQUE INDEX IF NOT EXISTS idx_ft_task_key
             ON flow_tasks(project_id, task_key)
             WHERE task_key IS NOT NULL;
-        CREATE TRIGGER IF NOT EXISTS trg_task_key_immutable
-        BEFORE UPDATE OF task_key ON flow_tasks
-        WHEN OLD.task_key IS NOT NULL AND NEW.task_key IS NOT OLD.task_key
-        BEGIN
-            SELECT RAISE(ABORT, 'task_key_immutable');
-        END;
+        -- 065（0.6.0 · #326）：task_key 受审计改号的**瞬时**守卫表（正常恒为空）。
+        -- 守卫表 + 触发器由 ``ensure_task_key_rekey_schema`` 落地（触发器要按现状重建，
+        -- 不能靠 IF NOT EXISTS，否则 052 的旧谓词会静默留着）。
+        CREATE TABLE IF NOT EXISTS task_key_rekey_guard (
+            task_id       TEXT PRIMARY KEY,
+            actor_uid     TEXT NOT NULL DEFAULT '',
+            reason        TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL DEFAULT 0
+        );
         """
     )
 

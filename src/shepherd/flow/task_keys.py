@@ -17,7 +17,10 @@
   **没有**自由文本 ``external_task_key`` 列。
 - 项目开关 ``task_key_mode``：``auto``（默认）每次建 Task 都发号；``off`` 只不发号
   （不建 sequence 行），**不影响建 Task**。
-- 号一经写入不可改（触发器 ``trg_task_key_immutable`` 兜底）。
+- 号一经写入不可改（触发器 ``trg_task_key_immutable`` 兜底）；唯一的例外是**受审计的改号通道**
+  （065 · #326）：``POST /v1/tasks/{taskId}/task-key`` → ``flow.commands.rekey_task``，
+  在同一个事务里写守卫行 ``task_key_rekey_guard`` → UPDATE → 消费守卫行 → 记
+  ``task.task_key_changed`` 事件。直接改表照旧 abort；清空为 NULL 一律拒绝。
 - 失败不消耗号：序列自增与 Task INSERT 在同一事务，整笔回滚时号也不涨。
 """
 
@@ -290,6 +293,83 @@ def task_key_of(row: sqlite3.Row) -> str:
     if "task_key" not in keys:
         return ""
     return str(row["task_key"] or "")
+
+
+#: 受审计改号时 ``task_key`` 文本的长度上限（``POST /v1/tasks/{taskId}/task-key``）。
+TASK_KEY_VALUE_MAX_LEN = 64
+
+
+def _task_key_pattern(prefix: str, padding: int, batch_segment: bool) -> re.Pattern[str]:
+    """项目编号的形状正则（与 :func:`format_task_key` 同一套格式）。"""
+    head = re.escape(prefix)
+    if batch_segment:
+        return re.compile(rf"^{head}-(\d{{2}})-(\d{{{padding}}})$")
+    if padding == 0:
+        return re.compile(rf"^{head}-(\d+)$")
+    return re.compile(rf"^{head}-(\d{{{padding},}})$")
+
+
+def validate_task_key_value(value: object, settings: dict[str, object]) -> str:
+    """校验「要改成的新 task_key」是否符合项目编号格式；返回规范化后的 key。
+
+    口径与 :func:`format_task_key` **同源**：先按项目设置（prefix / padding /
+    batch_segment）做形状匹配，再按序号 round-trip 回 ``format_task_key`` 逐字比对 ——
+    ``T-00-000``（序号 0）、``T-00-1000``（padding=3 容不下 4 位）、补零不规范
+    （``T-00-1``）都会在 round-trip 处被拒。空串 / ``None`` 一律拒（本版不支持清空为
+    NULL）。非法 ⇒ :class:`TaskKeyError`。
+    """
+    raw = str(value) if value is not None else ""
+    if not raw:
+        raise TaskKeyError("task_key 必填且不能为空（本版不支持清空为 NULL）")
+    if len(raw) > TASK_KEY_VALUE_MAX_LEN:
+        raise TaskKeyError(f"task_key 超过 {TASK_KEY_VALUE_MAX_LEN} 字符: {value!r}")
+    prefix = str(settings.get("prefix", DEFAULT_TASK_KEY_PREFIX))
+    try:
+        padding = int(str(settings.get("padding", DEFAULT_TASK_KEY_PADDING)))
+    except (TypeError, ValueError):
+        padding = DEFAULT_TASK_KEY_PADDING
+    batch_segment = bool(
+        settings.get("batch_segment", DEFAULT_TASK_KEY_BATCH_SEGMENT)
+    )
+    match = _task_key_pattern(prefix, padding, batch_segment).match(raw)
+    if match is None:
+        raise TaskKeyError(
+            f"task_key 不符合项目编号格式（prefix={prefix} / padding={padding} / "
+            f"batch_segment={'on' if batch_segment else 'off'}）: {value!r}"
+        )
+    number = (
+        int(match.group(1)) * TASK_KEY_BATCH + int(match.group(2))
+        if batch_segment
+        else int(match.group(1))
+    )
+    canonical = format_task_key(
+        number, prefix=prefix, padding=padding, batch_segment=batch_segment
+    )
+    if canonical != raw:
+        raise TaskKeyError(f"task_key 不是规范格式（应为 {canonical!r}）: {value!r}")
+    return raw
+
+
+def find_task_key_conflicts(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    task_key: str,
+    exclude_task_id: str = "",
+) -> list[dict[str, str]]:
+    """同一命名空间里已占用该 key 的**其它** Task（项目内 + 遗留 ``project_id=''`` 命名空间）。
+
+    唯一索引 ``idx_ft_task_key(project_id, task_key)`` 只约束同项目；052 没回填的遗留行
+    ``project_id=''`` 与项目行互不冲突（索引含 project_id）⇒ 这里把遗留行按**全局命名空间**
+    一起算（同一串在 ``_read_task`` 会解析不唯一）。返回 ``[{"task_id", "project_id"}]``。
+    """
+    rows = conn.execute(
+        "SELECT id, project_id FROM flow_tasks"
+        " WHERE task_key = ? AND id != ? AND (project_id = ? OR project_id = '')"
+        " ORDER BY id",
+        (str(task_key), str(exclude_task_id), str(project_id)),
+    ).fetchall()
+    return [{"task_id": str(row[0]), "project_id": str(row[1] or "")} for row in rows]
 
 
 def seed_next_value(conn: sqlite3.Connection, project_id: str, next_value: int) -> int:

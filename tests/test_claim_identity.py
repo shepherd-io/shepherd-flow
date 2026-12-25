@@ -591,9 +591,11 @@ def test_migration_060_columns_exist_and_legacy_db_self_heals(world: World):
     assert (migrations / "063_claim_lease_expiry.sql").is_file()
     # 0.6.0 · #269：064_version_release_guard.sql 新增版本发布留痕列 ⇒ latest 到 64
     assert (migrations / "064_version_release_guard.sql").is_file()
+    # 0.6.0 · #326：065_task_key_rekey.sql 新增守卫表并重建 trg_task_key_immutable ⇒ latest 到 65
+    assert (migrations / "065_task_key_rekey.sql").is_file()
     from shepherd import schema_baseline as sb
 
-    assert sb.latest_schema_version(migrations) == 64
+    assert sb.latest_schema_version(migrations) == 65
 
 
 # ── ⑧ 纯函数：normalize / 读侧兜底 ────────────────────────────────────────

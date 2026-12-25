@@ -147,6 +147,9 @@ CODE_CROSS_PROJECT_MOVE_UNSUPPORTED = "cross_project_move_unsupported"
 CODE_TASK_HAS_ACTIVE_CLAIM = "task_has_active_claim"
 #: 0.6.0 · #411 · 移动会产生跨 Issue 依赖（除非显式 drop_dependencies）。
 CODE_TASK_HAS_DEPENDENCIES = "task_has_dependencies"
+CODE_TASK_KEY_INVALID = "task_key_invalid"
+#: 0.6.0 · #326 · 受审计改号：新 task_key 已被别的 Task 占用（项目内或遗留命名空间）⇒ 409。
+CODE_TASK_KEY_CONFLICT = "task_key_conflict"
 #: 0.4.0 · #284 · 终态 Issue（``done`` / ``closed`` / ``archived``）不能追加 Task
 #: （提示新建 Issue 并引用原 Issue）。
 CODE_ISSUE_TERMINAL = "issue_terminal"
@@ -261,6 +264,7 @@ _IDEM_PATH = {
     "update_phase_title": "flow.commands.update_phase_title",
     # 0.6.0 · #411 · Task 同项目跨 Issue 移动
     "move_task": "flow.commands.move_task",
+    "rekey_task": "flow.commands.rekey_task",
     # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）
     "complete_task": "flow.commands.complete_task",
     "submit_delivery": "flow.commands.submit_delivery",
@@ -444,6 +448,13 @@ _REQUIRED_TABLES = {
         "issues",
         "flow_tasks",
         "flow_phases",
+        "domain_events",
+    ),
+    # 0.6.0 · #326 · 受审计改号：写守卫行（task_key_rekey_guard）+ flow_tasks + 事件
+    "rekey_task": (
+        "project_members",
+        "flow_tasks",
+        "task_key_rekey_guard",
         "domain_events",
     ),
     # 0.4.5 · #362 · assignee 自完成（HTTP / MCP 入口）：写 flow_tasks + 事件；
@@ -689,6 +700,7 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_CROSS_PROJECT_MOVE_UNSUPPORTED: 409,
     CODE_TASK_HAS_ACTIVE_CLAIM: 409,
     CODE_TASK_HAS_DEPENDENCIES: 409,
+    CODE_TASK_KEY_CONFLICT: 409,
     CODE_PROJECT_NOT_EMPTY: 409,
     CODE_MEMBER_NOT_FOUND: 404,
     CODE_INVALID_ROLE: 400,
@@ -7562,6 +7574,14 @@ MOVE_TASK_BODY_FIELDS: tuple[str, ...] = (
 
 #: ``move_task`` 的 ``reason`` 长度上限（契约 ``TaskMoveInput.reason.maxLength``）。
 TASK_MOVE_REASON_MAX = 500
+#: 命名与 ``task.appended`` / ``task.resolved`` 同族（``task.<动作>``）。
+ACTION_TASK_KEY_CHANGED = "task.task_key_changed"
+
+#: ``rekey_task`` 的 body 允许的键（接口层白名单用同一份）。
+REKEY_TASK_BODY_FIELDS: tuple[str, ...] = ("task_key", "reason")
+
+#: ``rekey_task`` 的 ``reason`` 长度上限（契约 ``TaskKeyRekeyInput.reason.maxLength``）。
+TASK_REKEY_REASON_MAX = 500
 
 #: 系统 actor（自动收口写的事件：不是任何凭据持有者做的决定）
 SYSTEM_SUBJECT = subjects.Subject(uid="system", kind="system", handle="auto_resolve_on_last_task")
@@ -8465,6 +8485,229 @@ def refuse_task(
         now_ms=now_ms,
     )
 
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑥c task_key 受审计改号（0.6.0 · #326）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def rekey_task(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str,
+    task_key: str,
+    reason: str,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """给既有 Task 改 ``task_key``（``POST /v1/tasks/{taskId}/task-key``）。
+
+    0.6.0 · #326（设计：docs/design/work-item-status-and-roles.md §8.8）：
+
+    - **权限**：``task:reassign``（maintainer 档；不新增权限档、不加 own 变体）。
+    - **只走受审计通道**：052 的 ``trg_task_key_immutable`` 照旧拦住直接
+      ``UPDATE flow_tasks SET task_key = …``；本命令在**同一个事务**里
+      INSERT 守卫行 ``task_key_rekey_guard`` → UPDATE ``task_key`` →
+      DELETE 守卫行 → 写 ``task.task_key_changed`` 事件。任何一步失败整笔回滚
+      （守卫行不留残渣，否则等于白名单常开）。
+    - **格式**：按项目编号设置（prefix / padding / batch_segment）校验，与
+      ``format_task_key`` 同源（``flow/task_keys.py::validate_task_key_value``）；
+      空 / 清空为 NULL ⇒ 400 ``task_key_invalid``（本版**不支持**清空为 NULL）。
+    - **唯一**：项目内 + 遗留 ``project_id=''`` 命名空间都算占用 ⇒ 409
+      ``task_key_conflict``（并发撞号由 ``idx_ft_task_key`` 兜底，同样映射 409）。
+    - **幂等 / 版本**：``Idempotency-Key`` 走 ``_idem_begin``；``expected_revision``
+      与当前不符 ⇒ 409 ``version_conflict``；目标 key == 当前 key ⇒ 200
+      ``changed=false``（不涨 revision、不写事件）。
+    - **不改别的**：Task id / status / assignee / 活跃 claim / 依赖 / 历史一律不动；
+      ``revision`` +1（乐观锁 CAS ``WHERE id = ? AND revision = ?``）；``project_id``
+      同步成 Issue 归属项目（唯一索引的命名空间）。
+    """
+    task_ref = str(task_id or "").strip()
+    if not task_ref:
+        return _fail(CODE_INVALID_ARGUMENT, "task_id 必填", reason="task_id_required")
+    reason_s = str(reason or "").strip()
+    if not reason_s:
+        return _fail(
+            flow_lifecycle.CODE_REASON_REQUIRED,
+            "task_key 改号必须给 reason",
+            reason="reason_required",
+        )
+    if len(reason_s) > TASK_REKEY_REASON_MAX:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"reason 超过 {TASK_REKEY_REASON_MAX} 字符（收到 {len(reason_s)}）",
+            reason="reason_too_long",
+            max_length=TASK_REKEY_REASON_MAX,
+        )
+    # 不 strip：task_key 是外部寻址键，带空白 / 换行的值必须原样被格式校验拒掉
+    # （「看着像 T-00-001 的脏串」不能被悄悄规范成另一个号）。
+    new_key_raw = str(task_key) if task_key is not None else ""
+    now = _now(now_ms)
+    try:
+        flow_db.ensure_schema(path)
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "rekey_task")
+            if broken is not None:
+                return broken
+            task = _read_task(work, task_ref)
+            if task is None:
+                return _fail(CODE_TASK_NOT_FOUND, f"task={task_ref}")
+            task_s = str(task["id"])
+            issue_s = str(task["issue_id"] or "")
+            project = subjects.project_of_story(work, issue_s)
+            if not project:
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "Task 所属 Issue 未挂项目：无法按项目角色判定改号权",
+                    task_id=task_s,
+                )
+            subject = _verify(
+                credential, work, now_ms=now, project_id=project, action="task:reassign"
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            body = {"task_id": task_ref, "task_key": new_key_raw, "reason": reason_s}
+            key, early = _idem_begin(work, credential, "rekey_task", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current_rev = _revision_of(task)
+            expected = current_rev if expected_revision is None else int(expected_revision)
+            if expected != current_rev:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current_rev}",
+                    current_revision=current_rev,
+                )
+
+            old_key = _task_key_value(task)
+            settings = task_key_store.project_task_settings(work, project)
+            try:
+                new_key = task_key_store.validate_task_key_value(new_key_raw, settings)
+            except task_key_store.TaskKeyError as exc:
+                return _fail(
+                    CODE_TASK_KEY_INVALID,
+                    str(exc),
+                    field="task_key",
+                    reason="task_key_invalid",
+                    task_key=new_key_raw,
+                )
+
+            if new_key == old_key:
+                # 同值 no-op：不涨 revision、不写事件（幂等读回）。
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "task_id": task_s,
+                        "task_key": old_key,
+                        "previous_task_key": old_key,
+                        "changed": False,
+                        "revision": current_rev,
+                    },
+                    revision=current_rev,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            conflicts = task_key_store.find_task_key_conflicts(
+                work, project_id=project, task_key=new_key, exclude_task_id=task_s
+            )
+            if conflicts:
+                return _fail(
+                    CODE_TASK_KEY_CONFLICT,
+                    f"task_key 已被占用：{new_key}",
+                    task_key=new_key,
+                    conflicts=conflicts,
+                )
+
+            # 守卫行：同事务 INSERT → UPDATE → DELETE（残留 = 白名单常开）。
+            work.execute(
+                "INSERT INTO task_key_rekey_guard (task_id, actor_uid, reason, created_at_ms)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(task_id) DO UPDATE SET actor_uid = excluded.actor_uid,"
+                " reason = excluded.reason, created_at_ms = excluded.created_at_ms",
+                (task_s, subject.audit_uid, reason_s, now),
+            )
+            try:
+                updated = work.execute(
+                    "UPDATE flow_tasks SET task_key = ?, project_id = ?,"
+                    " revision = revision + 1 WHERE id = ? AND revision = ?",
+                    (new_key, project, task_s, current_rev),
+                )
+            except sqlite3.IntegrityError as exc:
+                work.execute("DELETE FROM task_key_rekey_guard WHERE task_id = ?", (task_s,))
+                if "task_key_immutable" in str(exc):
+                    # 守卫行没生效（不应发生；触发器仍是最后一道）⇒ 不是冲突，是内部错
+                    return _fail(
+                        CODE_INTERNAL_ERROR,
+                        f"不可变触发器拒绝了受审计改号（守卫行未生效）：{exc}",
+                    )
+                return _fail(
+                    CODE_TASK_KEY_CONFLICT,
+                    f"task_key 已被占用：{new_key}",
+                    task_key=new_key,
+                )
+            if int(updated.rowcount or 0) == 0:
+                work.execute("DELETE FROM task_key_rekey_guard WHERE task_id = ?", (task_s,))
+                return _fail(
+                    CODE_VERSION_CONFLICT, "Task 在判定后被改动", current_revision=current_rev
+                )
+            consumed = work.execute(
+                "DELETE FROM task_key_rekey_guard WHERE task_id = ?", (task_s,)
+            )
+            if int(consumed.rowcount or 0) != 1:
+                # 守卫行没能被消费 ⇒ 整笔回滚（绝不提交一个「守卫表留行」的状态）
+                raise _Unavailable("改号守卫行未能原子消费（守卫表状态异常）")
+
+            new_rev = current_rev + 1
+            _emit(
+                work,
+                ACTION_TASK_KEY_CHANGED,
+                "task",
+                task_s,
+                subject=subject,
+                project_id=project,
+                before_rev=current_rev,
+                after_rev=new_rev,
+                payload={
+                    "task_id": task_s,
+                    "issue_id": issue_s,
+                    "old_task_key": old_key,
+                    "new_task_key": new_key,
+                    "actor_uid": subject.audit_uid,
+                    "reason": reason_s,
+                    "revision": new_rev,
+                    "changed_at_ms": now,
+                    "authz_action": "task:reassign",
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "task_id": task_s,
+                    "task_key": new_key,
+                    "previous_task_key": old_key,
+                    "changed": True,
+                    "revision": new_rev,
+                },
+                revision=new_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 def _maybe_auto_resolve_issue(
     conn: sqlite3.Connection,
