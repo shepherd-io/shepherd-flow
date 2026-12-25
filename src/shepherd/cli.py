@@ -407,6 +407,27 @@ def _parse_args():
         help="下一条 Task 将发出的序号（如已有 92 条手工编号 ⇒ 93）· Next Task number to issue",
     )
 
+    # 0.6.1 · #312：批量回填存量 Task 的 task_key（NULL → 值）。复用 #326 的受审计
+    # 改号通道（task:reassign = maintainer 档）；整批单事务 + 可 --dry-run。
+    prj_backfill = project_sub.add_parser(
+        "backfill-task-keys",
+        help="Backfill NULL task_key on a project's Tasks (audited re-key; dry-run supported)",
+    )
+    prj_backfill.add_argument("name", help="项目名或 id · Project name or id")
+    prj_backfill.add_argument(
+        "--from", dest="from_number", type=int, required=True, metavar="N",
+        help="起始序号（>= 1；按创建顺序依次分配）· First Task number to assign",
+    )
+    prj_backfill.add_argument(
+        "--dry-run", dest="dry_run", action="store_true",
+        help="只打印将分配的 task → task_key 映射，不写库 · Print the mapping without writing",
+    )
+    prj_backfill.add_argument(
+        "--as", dest="actor", default=None, metavar="UID",
+        help="操作者 uid（默认：项目里恰好只有一个 owner 时取它）· Acting uid "
+             "(default: the project's sole owner)",
+    )
+
     prj_add = project_sub.add_parser("add-path", help="Add a path to a project")
     prj_add.add_argument("name", help="项目名或 id · Project name or id")
     prj_add.add_argument("path", help="绝对路径 · Absolute path")
@@ -1353,6 +1374,69 @@ def _handle_project_seed_task_seq(args) -> int:
     return 0
 
 
+def _handle_project_backfill_task_keys(args) -> int:
+    """``project backfill-task-keys`` —— 批量给项目里 ``task_key IS NULL`` 的 Task 补号（0.6.1 · #312）。
+
+    每项改号都走 #326 的受守卫通道（``task_key_rekey_guard`` + ``task.task_key_changed``
+    审计事件，``reason=backfill-task-keys``），整批**单事务**：任何一项冲突 / 失败
+    整笔回滚（不留半截状态、守卫表不留行）。``--dry-run`` 只打印 ``task -> task_key``
+    映射，不写库、不动游标。
+
+    退出码 · Exit codes:
+      0 成功（含 0 条待补 / dry-run）/ 1 项目不存在、权限不足、撞号或执行失败
+      （**未落库**）/ 2 参数非法（**未落库**）
+    """
+    from .flow import commands as flow_commands
+    from .flow import projects as project_mod
+    from .flow import subjects as flow_subjects
+
+    ref = (getattr(args, "name", "") or "").strip()
+    if not ref:
+        print("Error: 项目名或 id 必填 · project name or id is required", file=sys.stderr)
+        return 2
+    try:
+        from_number = int(args.from_number)
+    except (TypeError, ValueError):
+        print("Error: --from 必须是 >= 1 的整数", file=sys.stderr)
+        return 2
+    if from_number < 1:
+        print("Error: --from 必须 >= 1", file=sys.stderr)
+        return 2
+    project = project_mod.get_project_opt(ref)
+    if project is None:
+        print(f"Error: project not found: {ref}", file=sys.stderr)
+        return 1
+    actor = (args.actor or "").strip() or _sole_owner_uid(project.id)
+    if not actor:
+        print(
+            "Error: 需要 --as <uid>（项目里有多个或没有 owner 时无法自动判断操作者）"
+            " · pass --as <uid>",
+            file=sys.stderr,
+        )
+        return 2
+    result = flow_commands.backfill_task_keys(
+        flow_subjects.Credential(uid=actor),
+        project_id=project.id,
+        from_number=from_number,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        account=flow_subjects.Account(uid=actor, kind="human", status="active", source="cli"),
+    )
+    if not result.ok:
+        payload = result.data if isinstance(result.data, dict) else {}
+        detail = str(payload.get("message") or payload.get("reason") or "")
+        print(f"Error: [{result.code or 'unknown'}] {detail}", file=sys.stderr)
+        return 2 if result.http_status in (400, 415, 422) else 1
+    data = dict(result.data)
+    head = "dry-run" if data.get("dry_run") else "ok"
+    print(
+        f"{head} project={data.get('project_id')} name={project.name} from={data.get('from')} "
+        f"count={data.get('count')} next_value={data.get('next_value')} mode={data.get('mode')}"
+    )
+    for item in data.get("items") or []:
+        print(f"  {item['task_id']} -> {item['task_key']}")
+    return 0
+
+
 def _handle_project_rename(args) -> int:
     """``project rename`` —— 改项目**显示名**（``display_name``），稳定键 ``name`` 不动。
 
@@ -1732,6 +1816,9 @@ def _handle_project(args) -> int:
 
     if action == "seed-task-seq":
         return _handle_project_seed_task_seq(args)
+
+    if action == "backfill-task-keys":
+        return _handle_project_backfill_task_keys(args)
 
     if action == "invite":
         return _handle_project_invite(args)
