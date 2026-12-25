@@ -26,6 +26,9 @@ shepherd project member list <项目>
 
 # 4) 处置历史不可认证 owner（cli:<OS user> / 非 active 账号）
 shepherd project owner repair <项目> --from <旧 owner uid> --to <新 owner uid> --by <人类 uid>
+
+# 5) break-glass owner 任命（**仅在项目没有任何活跃人类 owner 时**；#130）
+shepherd project owner claim <项目> --to <active human uid> --reason <必填理由>
 ```
 
 规则：
@@ -59,6 +62,52 @@ shepherd project owner repair <项目> --from <旧 owner uid> --to <新 owner ui
 - `approve_grant` 落地时同时写成员变更事件（带 `grant_id`）与 `member.approved`；
   非 owner 路径复用 `grant`，不重复发两条成员变更事件
 - `bootstrap_members` / `bootstrap_owner` 的初始成员也写 `member.granted`（`source=bootstrap`）
+
+### 1.2 break-glass owner 任命（#130）
+
+项目只剩智能体 owner（或没有任何活跃人类 owner）时，管理权可能彻底无法恢复。`#130`
+提供**一个本地受证明的 CLI 动作** —— 它不是平台管理员的常设审批权，也不绕过 owner-tier
+审批：
+
+```bash
+shepherd project owner claim <项目> --to <active human uid> --reason <必填理由>
+```
+
+判据：
+
+- **操作者证明在进程内**：`profile_cli.operator.resolve_operator` 同时验证
+  `profile.yaml` 的 `role: platform-admin` 与 `/proc/self/cgroup` 单元证明；不是已证明
+  的 `admin` 一律拒（`platform_admin_required`）。**不新增 HTTP 端点**：HTTP 凭据证明
+  不了调用进程的 unit。**没有 `--by`** —— 身份只取证明结果，argparse 直接拒未知参数。
+- **操作者身份映射 fail closed**：证明出来的 profile 经 `subjects.resolve_identity`
+  映射到 canonical uid（`agent.json` / 别名）；映射失败 / 歧义 / 账号状态不可得一律拒
+  （`operator_identity_unresolved`）。
+- **只在无活跃人类 owner 时可用**：复用
+  `approval.project_actions.active_human_owner_uids`；只要项目里还有任一活跃人类 owner
+  就拒（`409 active_human_owner_exists`）。任命完成后该人类 owner 立即生效，入口随即
+  关闭 —— 不会变成常设旁路。
+- **目标必须是 active human 账号**（`target_not_active_human`）：非成员可以（写入即成为
+  owner），已在项目里的成员被提升为 owner。平台管理员是智能体时只能指定**另一个** active
+  human（不能自设，`self_claim_forbidden`）；只有已证明的平台管理员本人映射到同一
+  active human 账号时才允许 `--to` 自己。不撤销现有 agent owner。
+- **单事务**：`BEGIN IMMEDIATE` → 校验 → 受守卫写入 `project_members`（复用
+  `authz._guarded_upsert_membership`，成为/提升为 `owner`）→ 成员变更事件
+  （`member.granted` / `member.role_changed`，`source=owner_breakglass_claim`）→
+  **专用审计事件** `owner.breakglass_claimed`（`actor_uid` = 操作者 canonical uid，
+  `actor_agent` = 操作者 profile；payload 含 `operator_profile` / `operator_uid` /
+  `operator_role` / `operator_unit` / `operator_proven` / `operator_proof` /
+  `target_uid` / `previous_role` / `reason` /
+  `active_human_owner_uids`（无活跃人类 owner 的证据快照）/ `claimed_at_ms` /
+  `self_claim`）→ `COMMIT`。审计事件写不进去 ⇒ 整笔回滚
+  （`audit_event_unavailable`），不留无痕任命。`reason` 必填（`reason_required`）。
+- **零 schema 变更**：复用 `project_members` 与 `domain_events`，不新增表/迁移
+  （`066` 留给 #419）；`platform-admin` 不进 `ROLE_ORDER`；普通 `owner` 授予仍走
+  `member propose` + 人类 `member approve`（`pending_human_approval` 不变）。
+- 退出码：`0` 成功 / `1` 项目不存在或内部失败 / `2` 拒绝 / `3` 操作者身份证不出来。
+  稳定错误码：`active_human_owner_exists`、`target_not_active_human`、
+  `self_claim_forbidden`、`platform_admin_required`、`operator_identity_unresolved`、
+  `reason_required`、`invalid_argument`、`project_not_found`、
+  `audit_event_unavailable`、`project_members_unavailable`。
 
 ## 二、门户换票（POST /v1/auth/exchange）
 

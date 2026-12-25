@@ -9,6 +9,7 @@ Usage:
     python -m shepherd.cli project create <name> --key KEY --path /abs/path [--path ...] [--primary N]
     python -m shepherd.cli project create <name> --key KEY --workspace-mode none  # 管理型项目
     python -m shepherd.cli project list | show <name> | add-path <name> <path> [--primary]
+    python -m shepherd.cli project owner claim <name> --to <active human uid> --reason <text>
 """
 
 from __future__ import annotations
@@ -463,7 +464,9 @@ def _parse_args():
         "--by", required=True, help="批准人 uid（必须是身份账本中的 active human）"
     )
 
-    owner_p = project_sub.add_parser("owner", help="First owner bootstrap — init / repair")
+    owner_p = project_sub.add_parser(
+        "owner", help="First owner bootstrap — init / repair / claim (break-glass)"
+    )
     owner_sub = owner_p.add_subparsers(dest="owner_action")
     o_init = owner_sub.add_parser("init", help="Set the first owner (empty project only)")
     o_init.add_argument("name", help="项目名或 id")
@@ -484,6 +487,28 @@ def _parse_args():
     o_repair.add_argument(
         "--by", required=True,
         help="操作人 uid（身份账本中的 active human）",
+    )
+    # break-glass owner claim（#130）：**只在没有活跃人类 owner 时**可用，且操作者
+    # 必须由进程内证明（profile.yaml role: platform-admin + cgroup/unit）。刻意
+    # **不提供 --by**：身份只来自 resolve_operator，argparse 见到 --by 即拒绝。
+    o_claim = owner_sub.add_parser(
+        "claim",
+        help="Break-glass owner claim — only when the project has no active human owner",
+        description=(
+            "Assign an active human account as project owner when the project has no "
+            "active human owner. 操作者必须是已被证明的 platform-admin（profile.yaml "
+            "role: platform-admin + cgroup/unit 证明）；--reason 必填，写进专用审计事件 "
+            "owner.breakglass_claimed。项目一旦有活跃人类 owner，本入口即拒绝。"
+        ),
+    )
+    o_claim.add_argument("name", help="项目名或 id · Project name or id")
+    o_claim.add_argument(
+        "--to", dest="to_uid", required=True, metavar="UID",
+        help="目标 owner：身份账本中的 active human uid · Target active human uid",
+    )
+    o_claim.add_argument(
+        "--reason", required=True,
+        help="break-glass 理由（必填，进审计事件）· Reason (required)",
     )
 
     # 邮箱预置 · Email invitations（#18 MVP）—— 人用入口：导入 / 列 / 撤销 / 补偿
@@ -1624,6 +1649,63 @@ def _print_member_scope_hint(uid: str, role: str) -> None:
     print("  note             scope 是全局授权：其他项目同样生效（见 docs/design/agent-ownership.md）")
 
 
+def _handle_project_owner_claim(args) -> int:
+    """``project owner claim`` —— 无活跃人类 owner 时的 break-glass 任命（#130）。
+
+    操作者身份**只**来自 :func:`shepherd.profile_cli.operator.resolve_operator`
+    的进程内证明（``profile.yaml`` ``role: platform-admin`` + cgroup/unit 证明）——
+    没有 ``--by``，用户无法自述身份。判定与落库都在
+    :func:`shepherd.flow.owner_claim.claim_owner_breakglass`（单事务）。
+
+    退出码 · Exit codes:
+      0 成功 / 1 项目不存在或内部失败（未落库）/ 2 拒绝（未落库）；
+      3 操作者身份证不出来（fail closed）
+    """
+    from .flow import db as flow_db
+    from .flow import owner_claim as claim_mod
+    from .flow import projects as project_mod
+    from .paths import get_shepherd_home
+    from .profile_cli.operator import resolve_operator
+
+    ref = (getattr(args, "name", "") or "").strip()
+    if not ref:
+        print("Error: 项目名或 id 必填 · project name or id is required", file=sys.stderr)
+        return claim_mod.EXIT_REFUSED
+    project = project_mod.get_project_opt(ref)
+    if project is None:
+        print(
+            f"Error: [{claim_mod.CODE_PROJECT_NOT_FOUND}] project not found: {ref}",
+            file=sys.stderr,
+        )
+        return claim_mod.EXIT_FAILED
+
+    operator = resolve_operator(get_shepherd_home())
+
+    conn = flow_db._connect()
+    try:
+        result = claim_mod.claim_owner_breakglass(
+            conn,
+            project_id=project.id,
+            target_uid=(getattr(args, "to_uid", "") or "").strip(),
+            reason=(getattr(args, "reason", "") or "").strip(),
+            operator=operator,
+        )
+    except claim_mod.OwnerClaimError as exc:
+        print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+        return exc.exit_code
+    finally:
+        from .flow import _sqlite_guard as guard
+
+        guard.close_quietly(conn)
+    print(
+        f"ok project={result.project_id} owner={result.target_uid}"
+        f" previous_role={result.previous_role or 'none'}"
+        f" by_profile={result.operator_profile} operator_uid={result.operator_uid}"
+        f" unit={result.operator_unit} event_id={result.event_id}"
+    )
+    return claim_mod.EXIT_OK
+
+
 def _handle_project(args) -> int:
     """project 子命令 —— 建 / 列 / 看 / 加路径（**人用**，复用 ``flow/projects.py``）。
 
@@ -1644,6 +1726,9 @@ def _handle_project(args) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if action == "owner" and getattr(args, "owner_action", None) == "claim":
+        return _handle_project_owner_claim(args)
 
     if action == "seed-task-seq":
         return _handle_project_seed_task_seq(args)
@@ -1708,7 +1793,7 @@ def _handle_project(args) -> int:
                 )
                 return 0
             if owner_action != "init":
-                print("Error: missing owner action (init|repair)", file=sys.stderr)
+                print("Error: missing owner action (init|repair|claim)", file=sys.stderr)
                 return 2
             by = (args.by or "").strip() or _operator_identity()
             try:
