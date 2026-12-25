@@ -28,7 +28,7 @@ import sqlite3
 from typing import Any
 
 from . import _sqlite_guard as guard
-from . import status_policy
+from . import role_selection, status_policy
 
 # ── 稳定标识 ────────────────────────────────────────────────────────────────
 
@@ -888,18 +888,56 @@ def issue_workflow_view(
     policy_key = status_policy.policy_key_of(issue_row)
     policy = status_policy.load_policy(conn, policy_key)
     current = _text(issue_row, "status").lower()
-    transitions = [
-        {
-            "transition_key": t.transition_key,
-            "from_status": t.from_status,
-            "to_status": t.to_status,
-            "effect": t.effect,
-            "allowed_roles": list(t.roles),
-            "allow_any_developer": t.allow_any_developer,
-            "require_reason": t.require_reason,
+    project_id = _text(issue_row, "project_id")
+    business_line_key = _text(issue_row, "business_line_key")
+    # 0.6.0 · #419：项目选择是**过滤器**（不是授权）—— 逐角色标 selected / available / 原因，
+    # 迁移照常显示不隐藏（保证与 ``actions_for_row`` 同源），但给出有效角色与可执行性。
+    role_states = {
+        entry["key"]: entry
+        for entry in role_selection.effective_roles(
+            conn, project_id, business_line_key=business_line_key
+        )
+    }
+
+    def _state(role_key: str) -> dict[str, Any]:
+        entry = role_states.get(role_key)
+        if entry is None:
+            return {
+                "role_key": role_key,
+                "selected": False,
+                "available": False,
+                "reason": role_selection.REASON_UNKNOWN_ROLE,
+            }
+        return {
+            "role_key": role_key,
+            "selected": bool(entry["selected"]),
+            "available": bool(entry["available"]),
+            "reason": entry["reason"],
         }
-        for t in policy.transitions
-        if t.from_status == current
+
+    transitions = []
+    for t in policy.transitions:
+        if t.from_status != current:
+            continue
+        states = [_state(str(r or "").strip()) for r in t.roles if str(r or "").strip()]
+        effective = [s["role_key"] for s in states if s["available"]]
+        transitions.append(
+            {
+                "transition_key": t.transition_key,
+                "from_status": t.from_status,
+                "to_status": t.to_status,
+                "effect": t.effect,
+                "allowed_roles": list(t.roles),
+                "role_states": states,
+                "effective_allowed_roles": effective,
+                "executable": bool(effective) or bool(t.allow_any_developer),
+                "allow_any_developer": t.allow_any_developer,
+                "require_reason": t.require_reason,
+            }
+        )
+    issue_roles = [
+        {**item, **_state(item["role_key"])}
+        for item in list_issue_roles(conn, iid)
     ]
     return {
         "issue_id": iid,
@@ -915,8 +953,47 @@ def issue_workflow_view(
         },
         "available_transitions": transitions,
         "available_actions": status_policy.actions_for_row(conn, issue_row),
-        "roles": list_issue_roles(conn, iid),
+        "roles": issue_roles,
+        "unavailable_references": role_selection.unavailable_references(
+            conn,
+            project_id,
+            business_line_key=business_line_key,
+            issue_id=iid,
+            policy_key=policy.policy_key,
+        ),
     }
+
+
+# ── 读面：项目 × 角色选择（0.6.0 · #419）────────────────────────────────────
+
+
+def project_workflow_roles_view(
+    conn: sqlite3.Connection | None, project_id: str
+) -> dict[str, Any]:
+    """``GET /v1/projects/{projectId}/workflow-roles`` 的投影。
+
+    选择头行 + 按项目过滤后的角色条目（``selected`` / ``available`` / 原因）+
+    显式暴露的 ``unavailable_references``；实现在 :mod:`shepherd.flow.role_selection`
+    （唯一真源，读面不各自拼 SQL）。
+    """
+    return role_selection.project_view(conn, project_id)
+
+
+def effective_roles(
+    conn: sqlite3.Connection | None,
+    *,
+    project_id: str,
+    business_line_key: str | None = None,
+) -> list[dict[str, Any]]:
+    """项目可用角色清单（``workflow_config`` 里的薄入口）。
+
+    可用角色 = 内置 ∪ (自定义 ∩ 项目已选)，给了 ``business_line_key`` 时再交业务线
+    适用范围（``business_line_key=''`` 的角色对任何业务线都可用）。这是 #419 的
+    **唯一可用角色真源**，实现见 :func:`shepherd.flow.role_selection.effective_roles`。
+    """
+    return role_selection.effective_roles(
+        conn, project_id, business_line_key=business_line_key
+    )
 
 
 # ── doctor 读侧盘点：坏配置告警（``workflow_config_invalid``）─────────────────

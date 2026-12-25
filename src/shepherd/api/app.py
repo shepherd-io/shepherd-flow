@@ -300,6 +300,12 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     ),
     # 0.6.0 · #407 M1c · 单 Issue 的工作流投影（策略 / 可用迁移 / Issue 角色）
     RouteSpec("GET", "/v1/issues/{issueId}/workflow", "issue_workflow"),
+    # 0.6.0 · #419 · 项目角色启用选择读面（selection + 有效角色 + unavailable_references）
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/workflow-roles",
+        "project_workflow_roles",
+    ),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -743,6 +749,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "set_project_workflow_binding",
         body_required=True,
     ),
+    # 0.6.0 · #419 · 项目自定义角色启用选择（upsert：mode=all 全量 / selected 白名单）
+    RouteSpec(
+        "PUT",
+        "/v1/projects/{projectId}/workflow-roles/selection",
+        "set_project_role_selection",
+        body_required=True,
+    ),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -1172,6 +1185,18 @@ class ApiApp:
                 )
                 _reject_unknown(query, ())
                 return self._workflow_bindings(conn, params.get("projectId", ""))
+            if spec.handler == "project_workflow_roles":
+                # 0.6.0 · #419：项目角色启用选择读面（权限同项目读：非成员 / 不存在 ⇒ 404）
+                self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_PROJECT_READ,
+                )
+                _reject_unknown(query, ())
+                return self._project_workflow_roles(conn, params.get("projectId", ""))
             return self._story_route(conn, who_headers=headers, route=spec.handler,
                                      ident=(params.get("storyId") or params.get("issueId")
                                         or params.get("projectId", "")),
@@ -1209,6 +1234,17 @@ class ApiApp:
                 "bindings": workflow_config.list_bindings(conn, project_id),
             },
         )
+
+    def _project_workflow_roles(
+        self, conn: sqlite3.Connection, project_id: str
+    ) -> Response:
+        """``GET /v1/projects/{projectId}/workflow-roles`` —— 项目角色启用选择读面。
+
+        ``selection``（头行 / 缺行默认 all）+ ``roles``（按项目过滤并标 selected /
+        available / 原因）+ ``unavailable_references``（策略迁移 / 预设 / issue_roles
+        里引用了不可用角色的项，显式暴露不静默忽略）。
+        """
+        return _json(200, workflow_config.project_workflow_roles_view(conn, project_id))
 
     def _issue_workflow(
         self,
@@ -1459,6 +1495,32 @@ class ApiApp:
         )
         return self._command_result(
             request, credential, result, _WORKFLOW_BINDING_RESULT_FIELDS
+        )
+
+    def _set_project_role_selection(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PUT /v1/projects/{projectId}/workflow-roles/selection`` —— 项目角色启用选择。
+
+        body：``{mode: "all" | "selected", role_keys: [...], reason}``；必须带
+        ``Idempotency-Key`` + ``If-Match``（与其余全局配置写入同一套头要求）。
+        """
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        result = flow_commands.set_project_role_selection(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            mode=_optional_text(body, "mode") or "",
+            role_keys=body.get("role_keys"),
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _PROJECT_ROLE_SELECTION_RESULT_FIELDS
         )
 
     def _identity_lookup(self, query: dict[str, list[str]], request_id: str) -> Response:
@@ -7371,6 +7433,9 @@ _WORKFLOW_ROLE_DELETE_FIELDS: tuple[str, ...] = (
     "migrated_issues",
     "removed_presets",
     "affected_policies",
+    # 0.6.0 · #419：退役角色时清理了多少个项目的角色启用选择（及受影响的 project_id）
+    "removed_role_selections",
+    "affected_projects",
     "revision",
     "changed",
 )
@@ -7379,6 +7444,12 @@ _WORKFLOW_POLICY_RESULT_FIELDS: tuple[str, ...] = ("policy", "revision", "change
 #: 角色预设 upsert 的 200 schema。
 _WORKFLOW_ROLE_PRESET_RESULT_FIELDS: tuple[str, ...] = (
     "role_preset",
+    "revision",
+    "changed",
+)
+#: 项目角色启用选择（0.6.0 · #419）写操作的 200 schema。
+_PROJECT_ROLE_SELECTION_RESULT_FIELDS: tuple[str, ...] = (
+    "selection",
     "revision",
     "changed",
 )
@@ -7670,6 +7741,9 @@ _LIFECYCLE_CODES: frozenset[str] = frozenset(
         flow_lifecycle.CODE_REVIEW_NOT_PASSED,
         flow_lifecycle.CODE_SELF_REVIEW,
         flow_lifecycle.CODE_SELF_QA,
+        # 0.6.0 · #419：项目角色启用选择的两个 409（状态码取 commands._HTTP_STATUS）
+        flow_commands.CODE_ROLE_IN_USE,
+        flow_commands.CODE_ROLE_NOT_SELECTED_IN_PROJECT,
     }
 )
 #: 0.5.0 · #317 4B · 内核事件订阅拒绝码（状态码取 ``commands._HTTP_STATUS``）：
@@ -8127,6 +8201,8 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "update_workflow_policy": ApiApp._update_workflow_policy,
     "set_workflow_role_preset": ApiApp._set_workflow_role_preset,
     "set_project_workflow_binding": ApiApp._set_project_workflow_binding,
+    # 0.6.0 · #419 · 项目自定义角色启用选择
+    "set_project_role_selection": ApiApp._set_project_role_selection,
     # 054（0.4.0）· Issue 级 Review / QA 门禁判定
     "issue_review": ApiApp._issue_review,
     "issue_qa": ApiApp._issue_qa,

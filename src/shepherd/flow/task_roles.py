@@ -27,7 +27,7 @@ import sqlite3
 from typing import Any
 
 from shepherd.flow import _sqlite_guard as guard
-from shepherd.flow import authz, templates, workflow_config
+from shepherd.flow import authz, role_selection, templates, workflow_config
 
 #: Task 角色默认值 —— 与迁移 062 的 ``flow_tasks.role_key`` 列默认同一口径（0.5.4 的「经办人」）
 TASK_DEFAULT_ROLE_KEY = "handler"
@@ -36,9 +36,16 @@ TASK_DEFAULT_ROLE_KEY = "handler"
 class TaskRoleError(Exception):
     """Task 角色 / 预设解析失败（写侧 fail closed：调用方必须转成 ``_fail`` 而不是忽略）。"""
 
-    def __init__(self, message: str, *, reason: str = "", **detail: Any) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "",
+        code: str = "",
+        **detail: Any,
+    ) -> None:
         super().__init__(message)
-        self.code = workflow_config.CODE_INVALID_WORKFLOW_CONFIG
+        self.code = code or workflow_config.CODE_INVALID_WORKFLOW_CONFIG
         self.message = message
         self.reason = str(reason or "")
         self.detail: dict[str, Any] = ({"reason": self.reason} if self.reason else {}) | dict(detail)
@@ -118,6 +125,21 @@ def resolve_task_assignment(
     if not workflow_config.role_exists(conn, role_key):
         raise TaskRoleError(
             f"未知 Task 角色：{role_key!r}", reason="unknown_role", role_key=role_key
+        )
+    # 0.6.0 · #419：项目选择是过滤面 —— 未选中（或业务线不适用）的角色不得新分配。
+    line = str(business_line_key or "").strip()
+    state = role_selection.role_state(
+        conn, str(project_id or "").strip(), role_key, business_line_key=line
+    )
+    if state is None or not state["available"]:
+        reason = state["reason"] if state is not None else role_selection.REASON_UNKNOWN_ROLE
+        raise TaskRoleError(
+            f"Task 角色 {role_key!r} 在该项目不可用（{reason}）",
+            reason=reason,
+            code=role_selection.CODE_ROLE_NOT_SELECTED_IN_PROJECT,
+            role_key=role_key,
+            project_id=str(project_id or "").strip(),
+            business_line_key=line,
         )
 
     assignee = str(explicit_assignee or "").strip()

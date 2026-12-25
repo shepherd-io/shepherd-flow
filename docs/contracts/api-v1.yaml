@@ -6222,6 +6222,97 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/projects/{projectId}/workflow-roles:
+    get:
+      tags: [read]
+      summary: 项目可用的 Issue 角色（项目选择过滤 + 不可用引用；0.6.0 · #419）
+      description: >-
+        项目角色启用选择**读面**：`selection`（项目选择头行；没有头行 = 未启用选择 =
+        全部全局自定义角色可用 ⇒ `mode: all` / `explicit: false` / `revision: 0`）、
+        `roles`（全局角色目录按本项目选择过滤后的条目，逐项带 `selected` / `available` /
+        `reason`；内置角色始终 `selected: true` / `available: true`，不参与选择）、
+        `unavailable_references`（策略迁移 `allowed_roles` / 角色预设 / Issue 的
+        `issue_roles` 里引用了不可用角色的项；显式暴露，不静默忽略）。
+        选择是**过滤器**不是授权：不扩大 `business_line_key` 作用域，不改 `ROLE_ORDER`
+        与 `project_members`。可见性同项目读（`issue:read`）：非成员 / 项目不存在 ⇒
+        404 `project_not_found`（不区分，避免探测）。全局 `GET /v1/workflow` 仍返回完整
+        全局目录（不受项目选择影响）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectWorkflowRoles"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/workflow-roles/selection:
+    put:
+      tags: [lifecycle]
+      summary: 项目全局自定义 Issue 角色启用选择（allow-list / mode=all；0.6.0 · #419）
+      description: >-
+        项目只保存「启用哪些**全局自定义** Issue 角色」的选择（角色定义仍在全局
+        `workflow_roles`，不复制词表）。`mode=all`（或没有选择头行）= 全部自定义角色
+        可用；`mode=selected` = 只有 `role_keys` 里的自定义角色可用（空数组 = 显式一个
+        都不用）。内置角色始终可用、不参与选择：出现在 `role_keys` ⇒ 400
+        `invalid_workflow_config`（`details.reason=builtin_role_not_selectable`）。
+        未知 / 已删除角色 ⇒ 400 `invalid_workflow_config`（`details.reason=unknown_role`）。
+        `mode=all` 同时给 `role_keys` ⇒ 400（`details.reason=role_keys_not_allowed_with_mode_all`）。
+        - **权限**：本项目 `workflow:manage`（最低 maintainer / owner，含智能体）；
+          `acting_as` 的生效身份与 owner 天花板原样生效；非成员 404，developer /
+          reporter 403 `forbidden_role`。
+        - **移除保护**：要移除的自定义角色在本项目内仍有**未删除 Issue** 的 `issue_roles`
+          分配 ⇒ 409 `role_in_use`（`details.in_use` 列出 `role_key` / `count` /
+          `issue_ids` / `truncated`），要求先迁移或取消分配，不静默丢责任。
+        - **选择不是授权**：不扩大带 `business_line_key` 的角色作用域（读面会给
+          `business_line_mismatch`），不改 `ROLE_ORDER`、不新增权限档、不改 `project_members`。
+        - **策略 / 预设不被静默忽略**：全局策略 / 角色预设仍可引用未选中的角色；项目读面
+          `unavailable_references` 显式暴露。有效迁移 allowed_roles = 策略 allowed_roles ∩
+          项目可用角色 ∩ 业务线适用范围；过滤后为空且 `allow_any_developer=false` ⇒ 该迁移
+          稳定拒绝 `forbidden_role`（`details.reason=allowed_roles_unavailable`），不自动放宽；
+          未选中角色的预设不自动填充。
+        - **幂等 / 版本 / 审计**：`reason` 必填、`Idempotency-Key` 与 `If-Match: "rev=N"`
+          必填（首次写入 `rev=0`；不符 ⇒ 409 `version_conflict`）；同值 ⇒ 200
+          `changed=false`（不涨 revision、不写事件）；变更写
+          `workflow.project_role_selection_changed`（before / after / revision / actor /
+          effective / mode / role_keys / added_role_keys / removed_role_keys）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectRoleSelectionInput"}
+      responses:
+        "200":
+          description: 选择已写入（同值 / 幂等重放 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectRoleSelectionResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `reason_required` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: >-
+            移除的角色仍在本项目未删除 Issue 的 issue_roles 中使用（`role_in_use`，
+            `details.in_use` 带 issue 证据）/ If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/issues/{issueId}/workflow:
     get:
       tags: [read]
@@ -7075,6 +7166,9 @@ components:
             - invalid_workflow_config
             - workflow_not_found
             - workflow_config_invalid
+            # 0.6.0 · #419 · 项目角色启用选择（409 冲突族）
+            - role_in_use
+            - role_not_selected_in_project
             - forbidden
             - rate_limited
             - internal_error
@@ -10826,6 +10920,76 @@ components:
         effect: {type: string, description: 仅自定义 `effect=normal` 动作带此字段}
         custom: {type: boolean, description: 仅自定义动作：true}
 
+    IssueWorkflowRoleState:
+      type: object
+      required: [role_key, selected, available, reason]
+      properties:
+        role_key: {type: string}
+        selected: {type: boolean}
+        available: {type: boolean}
+        reason:
+          type: string
+          description: 空串 = 可用；`not_selected` / `business_line_mismatch` / `unknown_role`
+
+    IssueWorkflowTransition:
+      type: object
+      required:
+        - transition_key
+        - from_status
+        - to_status
+        - effect
+        - allow_any_developer
+        - require_reason
+        - allowed_roles
+        - role_states
+        - effective_allowed_roles
+        - executable
+      properties:
+        transition_key: {type: string}
+        from_status: {type: string}
+        to_status: {type: string}
+        effect: {type: string, enum: [start, resolve, review_pass, qa_pass, confirm, reopen, normal]}
+        allow_any_developer: {type: boolean}
+        require_reason: {type: boolean}
+        allowed_roles:
+          type: array
+          description: 策略原文的 allowed_roles（OR 语义，不随项目选择改写）
+          items: {type: string}
+        role_states:
+          type: array
+          description: 0.6.0 · #419 · 每个 allowed_role 在本项目（本业务线）的可用状态与原因
+          items: {$ref: "#/components/schemas/IssueWorkflowRoleState"}
+        effective_allowed_roles:
+          type: array
+          description: 有效角色 = allowed_roles ∩ 项目可用角色 ∩ 业务线适用范围（保持原顺序）
+          items: {type: string}
+        executable:
+          type: boolean
+          description: 有效角色非空或 allow_any_developer；false 时执行迁移稳定拒绝 forbidden_role（details.reason=allowed_roles_unavailable）
+
+    IssueWorkflowRole:
+      type: object
+      required:
+        - role_key
+        - assignee_uid
+        - source
+        - assigned_by
+        - assigned_at_ms
+        - selected
+        - available
+        - reason
+      properties:
+        role_key: {type: string}
+        assignee_uid: {type: string}
+        source: {type: string, enum: [explicit, preset, migration]}
+        assigned_by: {type: string}
+        assigned_at_ms: {type: integer}
+        selected: {type: boolean, description: 该角色在项目选择下是否被启用（内置恒 true）}
+        available: {type: boolean, description: 该角色在本 Issue 的业务线上下文下是否可用}
+        reason:
+          type: string
+          description: 不可用原因（空串 = 可用；`not_selected` / `business_line_mismatch` / `unknown_role`）
+
     IssueWorkflow:
       type: object
       required:
@@ -10836,6 +11000,7 @@ components:
         - available_transitions
         - available_actions
         - roles
+        - unavailable_references
       properties:
         issue_id: {type: string}
         status: {type: string}
@@ -10843,14 +11008,18 @@ components:
         policy: {$ref: "#/components/schemas/WorkflowPolicy"}
         available_transitions:
           type: array
-          description: 当前状态出发的迁移边（整表）
-          items: {$ref: "#/components/schemas/WorkflowTransition"}
+          description: 当前状态出发的迁移边（整表；不隐藏不可执行的迁移，逐条带 effective_allowed_roles / executable）
+          items: {$ref: "#/components/schemas/IssueWorkflowTransition"}
         available_actions:
           type: array
           items: {$ref: "#/components/schemas/IssueWorkflowAction"}
         roles:
           type: array
-          items: {$ref: "#/components/schemas/IssueRole"}
+          items: {$ref: "#/components/schemas/IssueWorkflowRole"}
+        unavailable_references:
+          type: array
+          description: 0.6.0 · #419 · 本项目 / 本 Issue 引用了不可用角色的项（策略迁移 / 预设 / issue_roles），显式暴露
+          items: {$ref: "#/components/schemas/ProjectRoleUnavailableReference"}
 
     WorkflowStatusCreateInput:
       type: object
@@ -10946,6 +11115,8 @@ components:
         - migrated_issues
         - removed_presets
         - affected_policies
+        - removed_role_selections
+        - affected_projects
         - revision
         - changed
       properties:
@@ -10956,6 +11127,13 @@ components:
         removed_presets: {type: integer}
         affected_policies:
           type: array
+          items: {type: string}
+        removed_role_selections:
+          type: integer
+          description: 0.6.0 · #419 · 被清理掉该角色引用（及选择头行 revision 递增）的项目选择数
+        affected_projects:
+          type: array
+          description: 0.6.0 · #419 · 受影响的项目 id（按 id 排序）
           items: {type: string}
         revision: {type: integer}
         changed: {type: boolean}
@@ -11025,5 +11203,88 @@ components:
       required: [binding, revision, changed]
       properties:
         binding: {$ref: "#/components/schemas/ProjectWorkflowBinding"}
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    # 0.6.0 · #419 · 项目 × 全局自定义 Issue 角色的启用选择
+    ProjectRoleSelection:
+      type: object
+      required: [project_id, mode, role_keys, explicit, updated_by, updated_at_ms, revision]
+      properties:
+        project_id: {type: string}
+        mode: {type: string, enum: [all, selected]}
+        role_keys:
+          type: array
+          description: 仅 `mode=selected` 时列出的自定义角色 key（已排序）；`mode=all` 时为空数组
+          items: {type: string}
+        explicit: {type: boolean, description: false = 没有选择头行（升级默认兼容 = 全部自定义角色可用）}
+        updated_by: {type: string}
+        updated_at_ms: {type: integer}
+        revision: {type: integer, description: 选择 revision（没有头行 = 0；首次写入 rev=1）}
+
+    ProjectWorkflowRole:
+      type: object
+      required:
+        - key
+        - label
+        - builtin
+        - business_line_key
+        - selected
+        - available
+        - reason
+      properties:
+        key: {type: string}
+        label: {type: string}
+        builtin: {type: boolean}
+        business_line_key: {type: string}
+        selected: {type: boolean, description: 内置角色恒 true；自定义角色按项目选择判定}
+        available: {type: boolean, description: 内置 ∪ (自定义 ∩ 已选) ∩ 业务线适用范围}
+        reason:
+          type: string
+          description: 不可用原因（空串 = 可用；`not_selected` / `business_line_mismatch` / `unknown_role`）
+
+    ProjectRoleUnavailableReference:
+      type: object
+      required: [kind, role_key, reason]
+      properties:
+        kind: {type: string, enum: [policy_transition, role_preset, issue_role]}
+        role_key: {type: string}
+        reason: {type: string}
+        policy_key: {type: string, description: 仅 `policy_transition`}
+        transition_key: {type: string, description: 仅 `policy_transition`}
+        business_line_key: {type: string, description: 仅 `role_preset`}
+        issue_id: {type: string, description: 仅 `issue_role`}
+        assignee_uid: {type: string, description: 仅 `role_preset` / `issue_role`}
+
+    ProjectWorkflowRoles:
+      type: object
+      required: [project_id, selection, roles, unavailable_references]
+      properties:
+        project_id: {type: string}
+        selection: {$ref: "#/components/schemas/ProjectRoleSelection"}
+        roles:
+          type: array
+          items: {$ref: "#/components/schemas/ProjectWorkflowRole"}
+        unavailable_references:
+          type: array
+          items: {$ref: "#/components/schemas/ProjectRoleUnavailableReference"}
+
+    ProjectRoleSelectionInput:
+      type: object
+      additionalProperties: false
+      required: [mode, reason]
+      properties:
+        mode: {type: string, enum: [all, selected]}
+        role_keys:
+          type: array
+          description: '`mode=selected` 时的启用白名单（全局**自定义**角色 key；内置角色不可选、未知/已删除角色拒绝）'
+          items: {type: string}
+        reason: {type: string, minLength: 1}
+
+    ProjectRoleSelectionResult:
+      type: object
+      required: [selection, revision, changed]
+      properties:
+        selection: {$ref: "#/components/schemas/ProjectRoleSelection"}
         revision: {type: integer}
         changed: {type: boolean}

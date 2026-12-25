@@ -432,6 +432,9 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "workflow_transition_roles",
     "project_workflow_bindings",
     "issue_roles",
+    # 066 · 0.6.0 / #419 · 项目 × 全局自定义角色启用选择（缺表 ⇒ 读 helper 退化为「未启用」= 全量可用）
+    "project_role_selections",
+    "project_role_selection_items",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -3436,6 +3439,26 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           ON issue_roles(role_key);
         CREATE INDEX IF NOT EXISTS idx_pwb_policy
           ON project_workflow_bindings(policy_key);
+        -- 066 · 0.6.0 / #419 · 项目 × 全局自定义角色启用选择（与迁移 066 逐字同构）
+        CREATE TABLE IF NOT EXISTS project_role_selections (
+          project_id      TEXT PRIMARY KEY,
+          selection_mode  TEXT NOT NULL DEFAULT 'all' CHECK (selection_mode IN ('all', 'selected')),
+          updated_by      TEXT NOT NULL DEFAULT '',
+          updated_at_ms   INTEGER NOT NULL DEFAULT 0,
+          revision        INTEGER NOT NULL DEFAULT 1,
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS project_role_selection_items (
+          project_id      TEXT NOT NULL,
+          role_key        TEXT NOT NULL,
+          selected_by     TEXT NOT NULL DEFAULT '',
+          selected_at_ms  INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (project_id, role_key),
+          FOREIGN KEY (project_id) REFERENCES project_role_selections(project_id) ON DELETE CASCADE,
+          FOREIGN KEY (role_key) REFERENCES workflow_roles(key) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_prsi_role
+          ON project_role_selection_items(role_key);
         """
     )
     # jscpd:ignore-end

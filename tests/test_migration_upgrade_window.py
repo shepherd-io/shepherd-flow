@@ -63,6 +63,9 @@ REQUIRED_LATEST_TABLES = {
     "workflow_transition_roles",
     "project_workflow_bindings",
     "issue_roles",
+    # 066 · 0.6.0 / #419 · 项目 × 自定义角色启用选择
+    "project_role_selections",
+    "project_role_selection_items",
 }
 
 #: latest 必须具备的列（迁移 045/048/049/050/051/052/053 等的落点）。
