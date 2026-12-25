@@ -2605,7 +2605,7 @@ print("; ".join(report.get("problems") or []))
               warn)
                 doctor_warn "$(bi "F5 工作流配置" "F5 workflow config")" \
                   "$(bi "${db##*/}: workflow_config_invalid — $f5_detail（读侧会拒绝相关迁移，不回落宽松默认）" "${db##*/}: workflow_config_invalid — $f5_detail (affected transitions are refused; no fallback to a looser default)")" \
-                  "$(bi "修好配置行（POST /v1/workflow/policies 重新保存该策略；或 DELETE 坏绑定）后 doctor 复查" "fix the bad rows (re-save the policy via POST /v1/workflow/policies, or delete the bad binding) and re-run doctor")" ;;
+                  "$(bi "修好配置行（重新保存该策略并删掉 from_status=done 的终态出边；或 DELETE 坏绑定）后 doctor 复查" "fix the bad rows (re-save the policy without any from_status=done terminal edge, or delete the bad binding) and re-run doctor")" ;;
               *)
                 doctor_warn "$(bi "F5 工作流配置" "F5 workflow config")" \
                   "$(bi "${db##*/}: 盘不出工作流配置（取不到）" "${db##*/}: the workflow config is unreadable (unavailable)")" "" ;;

@@ -797,6 +797,153 @@ def test_normal_transition_unknown_key_rejected(world: World):
     assert response.payload["details"]["reason"] == "unknown_transition"
 
 
+# ── ③-b 终态不可作为迁移源（0.6.1 · #436）──────────────────────────────────
+
+
+def _terminal_edge(effect: str) -> dict[str, Any]:
+    """一条「除 from_status=done 外全都合法」的边：目标状态按 effect 内核语义绑定。"""
+    target = {
+        "start": "in_progress",
+        "resolve": "resolved",
+        "review_pass": "reviewed",
+        "qa_pass": "accepted",
+        "confirm": "done",
+        "reopen": "reopen",
+        "normal": "triage",
+    }[effect]
+    edge = {
+        "transition_key": f"done_out_{effect}",
+        "from_status": "done",
+        "to_status": target,
+        "effect": effect,
+        "allowed_roles": ["issue_owner"],
+    }
+    if effect == "reopen":
+        edge["require_reason"] = True
+    return edge
+
+
+@pytest.mark.parametrize(
+    "effect",
+    ["start", "resolve", "review_pass", "qa_pass", "confirm", "reopen", "normal"],
+)
+def test_terminal_from_status_edge_rejected_for_every_effect(world: World, effect: str):
+    """任何 effect 的 `from_status=done` 边都拒：`invalid_workflow_config` +
+    `reason=terminal_from_status`，一行不落库（`done` 是唯一终态，不能被常规迁移改回）。"""
+    tokens = _seed(world)
+    assert _create_status(world, tokens["maintainer"], STATUS_BODY).status == 201
+
+    created = _call(
+        world,
+        "POST",
+        "/v1/workflow/policies",
+        token=tokens["maintainer"],
+        body=_policy("p1", extra_edges=[_terminal_edge(effect)]),
+        rev=0,
+        key=f"idem-bad-terminal-{effect}"[:60],
+    )
+    assert created.status == 400, created.payload
+    assert created.payload["code"] == "invalid_workflow_config"
+    assert created.payload["details"]["reason"] == "terminal_from_status"
+    assert (
+        _raw(world, "SELECT COUNT(*) AS n FROM workflow_policies WHERE policy_key = 'p1'")[0]["n"]
+        == 0
+    )
+    assert _raw(
+        world, "SELECT COUNT(*) AS n FROM workflow_transitions WHERE from_status = 'done'"
+    )[0]["n"] == 0
+    assert _events(world, "workflow.policy_changed") == []
+
+
+def test_terminal_from_status_edge_rejected_on_update(world: World):
+    """PATCH 整表替换同一套校验：带终态出边的更新被拒，策略保持原样（revision 不变）。"""
+    tokens = _seed(world)
+    assert _create_status(world, tokens["maintainer"], STATUS_BODY).status == 201
+    _create_policy(world, tokens["maintainer"], _policy("p1"), key="idem-policy-t1")
+
+    patched = _call(
+        world,
+        "PATCH",
+        "/v1/workflow/policies/p1",
+        token=tokens["maintainer"],
+        body={
+            "transitions": _policy("p1", extra_edges=[_terminal_edge("normal")])["transitions"],
+            "reason": "add done edge",
+        },
+        rev=1,
+        key="idem-policy-t2",
+    )
+    assert patched.status == 400, patched.payload
+    assert patched.payload["code"] == "invalid_workflow_config"
+    assert patched.payload["details"]["reason"] == "terminal_from_status"
+    # 原策略一行未改：revision 仍是 1，仍只有三条默认边
+    assert (
+        _raw(world, "SELECT revision FROM workflow_policies WHERE policy_key = 'p1'")[0][0] == 1
+    )
+    keys = sorted(
+        row["transition_key"]
+        for row in _raw(
+            world, "SELECT transition_key FROM workflow_transitions WHERE policy_key = 'p1'"
+        )
+    )
+    assert keys == ["p1_confirm", "p1_resolve", "p1_start"]
+
+
+def test_legacy_terminal_edge_is_refused_at_execution(world: World):
+    """存量坏策略（手工改库塞进来的 `done` 出边）：执行时被终态守卫拒，绝不离开 `done`。
+
+    写侧拦不住的手工改库边在运行期仍有写路径守卫：`already_terminal`（409），
+    且不留 revision / 事件 / 状态脏数据。
+    """
+    tokens = _seed(world)
+    assert _create_status(world, tokens["maintainer"], STATUS_BODY).status == 201
+    _exec(
+        world,
+        "INSERT INTO workflow_policies"
+        " (policy_key, name, initial_status, builtin, revision) VALUES ('legacy', 'Legacy', 'open', 0, 1)",
+    )
+    for tkey, src, dst, effect, roles in (
+        ("legacy_start", "open", "in_progress", "start", ("handler",)),
+        ("legacy_resolve", "in_progress", "resolved", "resolve", ("handler",)),
+        ("legacy_confirm", "resolved", "done", "confirm", ("issue_owner",)),
+        ("legacy_done_out", "done", "triage", "normal", ("issue_owner",)),
+    ):
+        _exec(
+            world,
+            "INSERT INTO workflow_transitions"
+            " (policy_key, transition_key, from_status, to_status, effect,"
+            "  allow_any_developer, require_reason) VALUES ('legacy', ?, ?, ?, ?, 0, 0)",
+            (tkey, src, dst, effect),
+        )
+        for role in roles:
+            _exec(
+                world,
+                "INSERT INTO workflow_transition_roles (policy_key, transition_key, role_key)"
+                " VALUES ('legacy', ?, ?)",
+                (tkey, role),
+            )
+
+    world.add_story("story-done-1", PRJ, status="done")
+    _exec(world, "UPDATE issues SET workflow_policy_key = 'legacy' WHERE id = 'story-done-1'")
+    before = _raw(world, "SELECT status, revision FROM issues WHERE id = 'story-done-1'")[0]
+
+    response = _call(
+        world,
+        "POST",
+        "/v1/issues/story-done-1/transitions/legacy_done_out",
+        token=tokens["maintainer"],
+        body={"reason": "move out of done"},
+        key="idem-trans-terminal-01",
+    )
+    assert response.status == 409, response.payload
+    assert response.payload["code"] == "already_terminal"
+
+    after = _raw(world, "SELECT status, revision FROM issues WHERE id = 'story-done-1'")[0]
+    assert after["status"] == "done"
+    assert after["revision"] == before["revision"]
+    assert _events(world, "issue.transitioned") == []
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # ④ 角色目录：内置不可删 / 自定义删除必须 unassign 或 migrate
 # ══════════════════════════════════════════════════════════════════════════

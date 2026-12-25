@@ -19039,6 +19039,8 @@ def normal_transition(
     这里只接 ``effect=normal`` 的自定义迁移 —— 它们没有内置语义，因此不套任何门禁，
     但**权限**仍按策略矩阵判（``status_policy.evaluate_transition``：maintainer /
     owner 永久旁路、Issue 角色 OR 匹配、``allow_any_developer``）。
+    0.6.1 · #436：终态（``done``）上的自定义迁移同样被终态守卫拒
+    （``already_terminal``，409）—— 判在策略查找之前，早于任何写入。
     """
     issue_s = str(issue_id or "").strip()
     key_s = str(transition_key or "").strip()
@@ -19061,7 +19063,20 @@ def normal_transition(
                 )
             story_s = str(story["id"] or issue_s)
             project = subjects.project_of_story(work, story_s)
-            transition = status_policy.transition_by_key(work, story, key_s)
+            # 0.6.1 · #436：终态守卫 —— `done` 是唯一终态，任何常规迁移（含自定义
+            # effect=normal 边）都不得把 Issue 移出终态（设计《工作项状态与角色》§3.2）。
+            # 先于策略查找判：存量坏策略（手工改库塞进来的 from_status=done 边）也
+            # 改不了答案；返回早于任何写入（无 revision / 事件 / 幂等记录残留）。
+            try:
+                flow_lifecycle._guard_not_terminal(story, action=key_s)
+            except flow_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
+            try:
+                transition = status_policy.transition_by_key(work, story, key_s)
+            except status_policy.PolicyError as exc:
+                # 策略坏配置（读侧 fail closed，0.6.1 · #436 起含终态出边）⇒ 409
+                # workflow_config_invalid，不回落更宽松的默认、不写任何行。
+                return _fail(exc.code, str(exc), **exc.detail)
             if transition is None or transition.effect != status_policy.EFFECT_NORMAL:
                 current_status = str(story["status"] or "").strip().lower()
                 available = [

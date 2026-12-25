@@ -137,6 +137,51 @@ def test_custom_terminal_status_is_warn(flow_db):
     assert any("custom status may not be terminal" in p for p in report["problems"]), report
 
 
+def test_terminal_from_status_edge_is_warn(flow_db):
+    """存量 `from_status='done'` 的出边（写侧已拒，只可能来自手工改库）⇒ WARN + 点名 + 修法。
+
+    0.6.1 · #436：不自动清理已有策略，doctor 只读点名；读侧 load_policy 同源拒绝
+    （``terminal_from_status``），所以这里还会另有一条 ``policy …: terminal_from_status``。
+    """
+    _write(
+        flow_db,
+        "INSERT INTO workflow_statuses (key, label, category, semantic, builtin, revision)"
+        " VALUES ('triage', 'Triage', 'todo', '', 0, 1)",
+    )
+    _write(
+        flow_db,
+        "INSERT INTO workflow_policies (policy_key, name, initial_status, builtin, revision)"
+        " VALUES ('legacy', 'Legacy', 'open', 0, 1)",
+    )
+    _write(
+        flow_db,
+        "INSERT INTO workflow_transitions"
+        " (policy_key, transition_key, from_status, to_status, effect,"
+        "  allow_any_developer, require_reason)"
+        " VALUES ('legacy', 'legacy_done_out', 'done', 'triage', 'normal', 0, 0)",
+    )
+    report = config_inventory(str(flow_db))
+    assert report["state"] == "warn", report
+    edge_problem = next(
+        (p for p in report["problems"] if "policy legacy transition legacy_done_out:" in p), ""
+    )
+    assert "terminal_from_status" in edge_problem, report["problems"]
+    assert "may not be a transition source" in edge_problem, edge_problem
+    # 读侧同源：load_policy 也拒这份策略（fail closed，不回落更宽松的默认）
+    assert any(
+        p == "policy legacy: terminal_from_status" for p in report["problems"]
+    ), report["problems"]
+    # 不自动清理：那行边还在库里
+    conn = sqlite3.connect(str(flow_db))
+    try:
+        rows = conn.execute(
+            "SELECT COUNT(*) FROM workflow_transitions WHERE from_status = 'done'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert rows == 1
+
+
 def test_inventory_is_read_only(flow_db, tmp_path):
     before = sorted(p.name for p in tmp_path.iterdir())
     config_inventory(str(flow_db))

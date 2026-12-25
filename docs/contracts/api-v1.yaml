@@ -2659,6 +2659,10 @@ paths:
           `accepted` 保持原 Verifier / 人类 Issue owner 路径。
 
         接口只做迁移，不承载业务规则；`done` 只能由 `confirm` 写入，没有任何旁路。
+        终态 `done` 上不允许任何迁移：自定义迁移（`effect=normal` 的 `transition_key`）
+        同样进终态守卫 ⇒ 409 `already_terminal`（策略里即便有手工写进库的
+        `from_status=done` 边也不生效 —— 写侧与读侧都拒这样的边，见
+        `invalid_workflow_config` / `reason=terminal_from_status`）。
       parameters:
         - name: issueId
           in: path
@@ -6603,7 +6607,8 @@ paths:
         `invalid_workflow_config`）：结构 / 状态引用 / 角色引用（禁止悬空）/ `effect`
         合法且与目标状态绑定（进入 `done` 只有 `confirm`、`normal` 只能落到自定义中间态）/
         `reopen` 类 `require_reason` 必须为 true / 重复边 / 从 `initial_status` 出发的
-        可达性。写入 `workflow.policy_changed`。
+        可达性。**终态 `done` 不得作为 `from_status`**（所有 effect 都拒：`reason=
+        terminal_from_status`，0.6.1 · #436）。写入 `workflow.policy_changed`。
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
         - $ref: "#/components/parameters/IfMatch"
