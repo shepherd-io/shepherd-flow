@@ -513,3 +513,78 @@ def test_create_issue_dual_writes_all_roles(world: World):
     assert rows["reviewer"] == REVIEWER
     assert rows["qa"] == QA_DEV
     assert rows["issue_owner"] == MAINT  # story_owner 缺省 = 创建者
+
+
+# ── ⑨ 终态不可作为迁移源（0.6.1 · #436）────────────────────────────────────
+
+#: 一份「合法 + 一条 done 出边」的存量坏策略：open→triaged→resolved→done，
+#: 另有一条 done→triaged 的自定义边（写侧已拒，只有手工改库才塞得进来）。
+_DONE_EDGE_TRANSITIONS: tuple[tuple[str, str, str, str, int, int, tuple[str, ...]], ...] = (
+    ("to_triaged", "open", "triaged", "normal", 0, 0, ("handler",)),
+    ("resolve_triaged", "triaged", "resolved", "resolve", 0, 0, ("handler",)),
+    ("confirm_resolved", "resolved", "done", "confirm", 0, 0, ("issue_owner",)),
+    ("done_back_to_triaged", "done", "triaged", "normal", 0, 0, ("handler",)),
+)
+
+
+def _done_edge_policy(world: World, key: str) -> str:
+    return world.policy(
+        key,
+        _DONE_EDGE_TRANSITIONS,
+        statuses=(("triaged", "Triaged", "todo", 0),),
+    )
+
+
+def test_terminal_from_status_edge_is_rejected_on_load(world: World):
+    """读侧同源校验：库里有 `from_status=done` 的边 ⇒ `terminal_from_status`（fail closed）。"""
+    key = _done_edge_policy(world, "done-edge")
+    iid = world.issue(status="done", policy_key=key)
+    with pytest.raises(status_policy.PolicyError) as excinfo:
+        status_policy.load_policy_for_row(world.conn, world.row(iid))
+    assert excinfo.value.code == status_policy.CODE_WORKFLOW_CONFIG_INVALID
+    assert excinfo.value.detail["reason"] == "terminal_from_status"
+    assert excinfo.value.detail["from_status"] == "done"
+
+
+def test_normal_transition_from_done_is_already_terminal(world: World):
+    """写路径守卫：存量坏策略在 `done` 上执行自定义迁移 ⇒ `already_terminal`（409）。
+
+    先于策略查找判（坏策略也改不了答案），且早于任何写入：状态 / revision / 事件零变化。
+    """
+    key = _done_edge_policy(world, "done-edge-2")
+    iid = world.issue(status="done", policy_key=key, assignee=DEV)
+    before = world.row(iid)
+
+    result = commands.normal_transition(
+        world.cred[DEV], issue_id=iid, transition_key="done_back_to_triaged", reason="undo"
+    )
+    assert not result.ok, result.to_dict()
+    assert result.code == "already_terminal"
+    assert result.http_status == 409
+
+    after = world.row(iid)
+    assert after["status"] == "done"
+    assert int(after["revision"]) == int(before["revision"])
+    assert world.conn.execute("SELECT COUNT(*) FROM domain_events").fetchone()[0] == 0
+
+
+def test_normal_transition_still_works_from_non_terminal_status(world: World):
+    """守卫只挡终态：非终态上的自定义 `effect=normal` 迁移照旧可执行（不回归）。"""
+    key = world.policy(
+        "good-normal",
+        (
+            ("to_triaged", "open", "triaged", "normal", 0, 0, ("handler",)),
+            ("resolve_triaged", "triaged", "resolved", "resolve", 0, 0, ("handler",)),
+            ("confirm_resolved", "resolved", "done", "confirm", 0, 0, ("issue_owner",)),
+        ),
+        statuses=(("triaged", "Triaged", "todo", 0),),
+    )
+    iid = world.issue(status="open", policy_key=key, assignee=DEV)
+
+    result = commands.normal_transition(
+        world.cred[DEV], issue_id=iid, transition_key="to_triaged", reason="triage it"
+    )
+    assert result.ok, result.to_dict()
+    assert result.data["status"] == "triaged"
+    assert world.status(iid) == "triaged"
+

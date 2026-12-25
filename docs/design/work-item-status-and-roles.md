@@ -164,6 +164,7 @@
 不允许的迁移：
 
 - `done -> reopen` 常规路径。回归应新建工作项，避免已完成记录被反复改写。
+- **任何从 `done` 出发的迁移**（含自定义策略里的 `effect=normal` / `reopen` 边）：`done` 是唯一终态，不得作为迁移源 —— 写侧校验拒（`invalid_workflow_config` / `reason=terminal_from_status`），读侧 fail closed，写路径另有终态守卫（`already_terminal`，409）。
 - `closed -> *`。关闭是终态；需要重新处理时新建工作项，并引用原工作项。
 - 跳过 `resolved`，从 `in_progress` 直接到 `reviewed` / `accepted` / `done`。
 - Review 既未通过也未被跳过，就从 `resolved` 到 `accepted`（`review_not_passed`）。

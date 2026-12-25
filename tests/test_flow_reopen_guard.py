@@ -238,6 +238,8 @@ ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
     ("flow/commands.py", "delete_workflow_status"),
     # 0.6.0（#407 M1c）· 自定义 effect=normal 迁移的唯一入口（守卫：策略矩阵判定
     # evaluate_transition + 只接 effect=normal 的边；内置 7 个 action 仍走 transition_issue）
+    # 0.6.1（#436）· 终态守卫：写库前先调 _guard_not_terminal（done 上的自定义迁移
+    # ⇒ already_terminal，判在策略查找之前）
     ("flow/commands.py", "normal_transition"),
 }
 
@@ -301,6 +303,18 @@ def test_move_task_reopen_writer_keeps_its_guard_rationale():
     # 不走「按主 Flow 二分」那条路（那是 archived 恢复的落点，不是移动重开）
     assert "reopen_story_detail" not in body
     assert "get_primary_flow" not in body
+
+
+def test_normal_transition_writer_keeps_terminal_guard():
+    """0.6.1 · #436：``normal_transition`` 写 ``issues.status`` 前先过终态守卫。
+
+    调用点断言（不是「函数存在」）：守卫必须**在策略查找之前**、且在写库语句之前 ——
+    存量坏策略（手工改库塞的 ``from_status=done`` 边）改不了答案，异常路径不留任何写入。
+    """
+    body = inspect.getsource(flow_commands.normal_transition)
+    assert "_guard_not_terminal" in body
+    assert body.index("_guard_not_terminal") < body.index("transition_by_key(")
+    assert body.index("_guard_not_terminal") < body.index("UPDATE issues SET status")
 
 
 def test_archived_reopen_reaches_db_layer_only_through_detail():

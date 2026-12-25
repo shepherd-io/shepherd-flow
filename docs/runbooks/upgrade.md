@@ -176,6 +176,18 @@ bash scripts/upgrade.sh
 git stash pop
 ```
 
+**自定义工作流策略从终态 `done` 出发（0.6.1 起读侧拒）** —— `done` 是唯一终态，不能作为
+迁移边的 `from_status`（写侧保存时已拒 `invalid_workflow_config` / `reason=terminal_from_status`，
+读侧 fail closed）。升级前手工建过的这类边**不会自动清理**，doctor F5 会 `WARN` 点名；
+先查出存量行：
+
+```bash
+sqlite3 "$SHEPHERD_HOME/data/flow.db" "SELECT policy_key, transition_key, from_status, to_status, effect FROM workflow_transitions WHERE from_status = 'done';"
+```
+
+修法：`PATCH /v1/workflow/policies/{policyKey}` 整表重保存该策略（去掉终态出边），或直接删掉那几行
+`workflow_transitions` 后跑 `scripts/install.sh doctor` 复查。
+
 **分叉** —— 都不合并、不 rebase。自己来：
 
 ```bash

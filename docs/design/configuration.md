@@ -1199,7 +1199,8 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
   状态 / 角色 / 迁移策略是**数据行**配置，写侧校验拦不住的坏行（手工改库 / 半截事务 /
   悬空引用）会让相关迁移全被 409 `workflow_config_invalid` 拒掉，但报错只在调用时出现。
   判据委托 `shepherd.flow.workflow_config.config_inventory`（只读盘点：每份策略走一遍
-  `status_policy.load_policy`，再查预设 / 绑定 / `issue_roles` 的悬空引用与自建终态）；
+  `status_policy.load_policy`，再查预设 / 绑定 / `issue_roles` 的悬空引用、自建终态与
+  **终态出边**（`from_status='done'`，0.6.1 · #436：不自动清理，逐条点名）；
   发现坏行 ⇒ **WARN** + 点名 `<种类> <key>: <原因>` + 一条修法（重新保存策略 / 删坏绑定），
   **不替人改库、永不 FAIL**；库或表不存在 ⇒ OK（内置默认策略即唯一口径）。
 

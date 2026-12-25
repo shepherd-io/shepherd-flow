@@ -594,7 +594,8 @@ def validate_transitions(
 
     1. 结构：``transition_key / from_status / to_status / effect / allowed_roles``；
        未知字段 ⇒ 400；``allow_any_developer`` / ``require_reason`` 只认布尔。
-    2. 状态引用：``from_status`` / ``to_status`` 存在且未删除。
+    2. 状态引用：``from_status`` / ``to_status`` 存在且未删除；``from_status`` 不得是
+       终态（``category='done'``，即 ``done`` —— 上游 0.6.1 · #436）。
     3. effect 合法且与目标状态内核语义绑定（进入 ``done`` 只有 ``confirm``；
        ``normal`` 只能落到**自定义中间态**，不得顶替内置语义）。
     4. ``reopen`` 类 ``require_reason`` 必须为 1；``allow_any_developer`` 默认 0。
@@ -677,6 +678,19 @@ def validate_transitions(
                 f"迁移 {key} 的 from_status 不存在或已删除：{from_status!r}",
                 transition_key=key,
                 from_status=from_status,
+            )
+        # 0.6.1 · #436：终态（category=done，即 done）**不可作为迁移源** —— 所有
+        # effect 都拒（设计《工作项状态与角色》§3.2：done 是唯一终态，常规迁移
+        # 不得把它改回来）。同一条规则在 status_policy._load_transitions 再判一次。
+        if from_info["category"] == status_policy.TERMINAL_STATUS_CATEGORY:
+            raise ConfigError(
+                "terminal_from_status",
+                f"迁移 {key} 的 from_status 是终态：{from_status!r}"
+                "（终态不可作为迁移源，回归请新建工作项）",
+                transition_key=key,
+                from_status=from_status,
+                to_status=to_status,
+                effect=effect,
             )
         to_info = statuses.get(to_status)
         if to_info is None or to_info["deleted"]:
@@ -1013,7 +1027,7 @@ def config_inventory(path: str) -> dict[str, Any]:
     """只读盘点 ``flow.db`` 的全局工作流配置（doctor **F5** 的唯一真源）。
 
     读侧 fail closed 的告警面：写侧校验拦不住的坏配置（手工改库 / 半截事务 /
-    悬空引用）在这里被逐项点名，doctor 据此报 ``workflow_config_invalid``。
+    悬空引用 / 终态出边）在这里被逐项点名，doctor 据此报 ``workflow_config_invalid``。
 
     Returns:
         ``{"state", "problems", "counts"}`` —— ``state`` 取值：
@@ -1090,6 +1104,38 @@ def config_inventory(path: str) -> dict[str, Any]:
             except status_policy.PolicyError as exc:
                 reason = str(exc.detail.get("reason") or exc.code or "invalid")
                 problems.append(f"policy {policy_key}: {reason}")
+
+        # 2b) 存量「终态出边」（0.6.1 · #436）：终态（category=done，即 done）不得作为
+        #     迁移源。写侧已拒绝新建 / 更新这类边；**已在库里的存量边不自动清理**
+        #     （属数据修复，交人决定）—— 这里逐条点名并给出查询 / 修法。
+        terminal_keys = {
+            key
+            for key, (category, _builtin, alive) in status_index.items()
+            if alive and category == status_policy.TERMINAL_STATUS_CATEGORY
+        }
+        if terminal_keys and guard.has_table(conn, "workflow_transitions"):
+            try:
+                edges = conn.execute(
+                    "SELECT policy_key, transition_key, from_status, to_status, effect"
+                    " FROM workflow_transitions ORDER BY policy_key, transition_key"
+                ).fetchall()
+            except sqlite3.Error as exc:
+                report["state"] = "unavailable"
+                problems.append(f"transitions: {exc}")
+                return report
+            for edge in edges:
+                pk = str(edge[0] or "").strip()
+                tk = str(edge[1] or "").strip()
+                src = str(edge[2] or "").strip().lower()
+                if src not in terminal_keys:
+                    continue
+                problems.append(
+                    f"policy {pk} transition {tk}: terminal_from_status"
+                    f" (from={src} to={str(edge[3] or '').strip()} "
+                    f"effect={str(edge[4] or '').strip()}); {src} is terminal and may"
+                    " not be a transition source — drop the edge (re-save the policy"
+                    " without it)"
+                )
 
         # 3) 角色预设：引用的业务线角色必须存在且未删除。
         if guard.has_table(conn, "workflow_role_presets"):

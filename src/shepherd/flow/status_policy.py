@@ -62,6 +62,10 @@ EFFECT_TARGET_STATUS: dict[str, str] = {
     EFFECT_REOPEN: "reopen",
 }
 
+#: 0.6.1 · #436：终态的 ``category``（``done`` 是**唯一**终态；自定义状态不得取该
+#: category）。终态不可作为任何迁移边的 ``from_status``（所有 effect 都拒）。
+TERMINAL_STATUS_CATEGORY = "done"
+
 #: 内置角色（迁移 062 seed 的 5 个）。
 ROLE_HANDLER = "handler"
 ROLE_REVIEWER = "reviewer"
@@ -350,6 +354,20 @@ def _load_transitions(
                 policy_key=policy_key,
                 transition_key=key,
                 from_status=from_status,
+            )
+        # 0.6.1 · #436：终态（category=done，即 done）**不可作为迁移源** —— 所有
+        # effect 都拒（设计《工作项状态与角色》§3.2）。写侧（workflow_config 校验）
+        # 同一条规则；这里在读侧再判一次（存量坏边手工改库塞进来的，fail closed）。
+        if from_info["category"] == TERMINAL_STATUS_CATEGORY:
+            raise _config_invalid(
+                "terminal_from_status",
+                f"迁移 {key} 的 from_status 是终态：{from_status!r}"
+                "（终态不可作为迁移源，回归请新建工作项）",
+                policy_key=policy_key,
+                transition_key=key,
+                from_status=from_status,
+                to_status=to_status,
+                effect=effect,
             )
         to_info = statuses.get(to_status)
         if to_info is None or to_info["deleted"]:
@@ -1140,6 +1158,7 @@ __all__ = [
     "ROLE_PM",
     "ROLE_QA",
     "ROLE_REVIEWER",
+    "TERMINAL_STATUS_CATEGORY",
     "VALID_EFFECTS",
     "AccessDecision",
     "Policy",
