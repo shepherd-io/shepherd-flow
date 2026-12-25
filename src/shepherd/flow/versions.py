@@ -56,6 +56,14 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
+def _text_or_empty(row: sqlite3.Row, key: str) -> str:
+    """缺列（老库尚未自愈）⇒ 空串：读面如实说「没有记录」，不报 IndexError。"""
+    try:
+        return str(row[key] or "")
+    except (IndexError, KeyError):
+        return ""
+
+
 def empty_counts() -> dict[str, int]:
     """一份全零计数（没有 Issue 的版本与「查不到」长得不一样，但都要有形状）。"""
     return {key: 0 for key in COUNT_KEYS}
@@ -86,6 +94,10 @@ def version_row(row: sqlite3.Row, counts: dict[str, int] | None = None) -> dict[
         "starts_at_ms": _int_or_none(row["starts_at_ms"]),
         "ends_at_ms": _int_or_none(row["ends_at_ms"]),
         "released_at_ms": _int_or_none(row["released_at_ms"]),
+        # 064 · 版本发布守卫留痕：发布者 / 强制发布者与原因（空串 = 未经 release 动作发布）
+        "released_by": _text_or_empty(row, "released_by"),
+        "release_forced_by": _text_or_empty(row, "release_forced_by"),
+        "release_reason": _text_or_empty(row, "release_reason"),
         "archived_at_ms": _int_or_none(row["archived_at_ms"]),
         "archive_reason": str(row["archive_reason"] or ""),
         "created_by": str(row["created_by"] or ""),

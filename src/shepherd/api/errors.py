@@ -42,6 +42,8 @@ CODE_WORKFLOW_CONFIG_INVALID = "workflow_config_invalid"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
+#: 064 · 版本发布被守卫拦下（目标 Issue 未全部 done / 完成门禁未解决）⇒ 409。
+CODE_VERSION_RELEASE_BLOCKED = "version_release_blocked"
 #: 批量删除 Issue：`all=true` 的快照计数与事务内实际数不一致（有并发新建/删除）。
 CODE_ISSUE_BATCH_COUNT_MISMATCH = "issue_batch_count_mismatch"
 #: 物理删除被拒：Issue 有未被顶替的交付证据（只能归档或软删）。
@@ -453,6 +455,7 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_VERSION_ARCHIVED,
         CODE_VERSION_STATE_CONFLICT,
         CODE_VERSION_HAS_OPEN_ISSUES,
+        CODE_VERSION_RELEASE_BLOCKED,
         # 0.6.0 · #407 M1c · 全局工作流配置
         CODE_INVALID_WORKFLOW_CONFIG,
         CODE_WORKFLOW_NOT_FOUND,

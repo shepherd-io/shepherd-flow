@@ -45,7 +45,10 @@ Task 通过所属 Issue 继承目标版本，不重复存字段。第一版不�
 - `semantic_version`：可空，仅用于展示和排序，不强制校验格式。
 - `state`：`planned` / `current` / `archived`。
 - `starts_at_ms`、`ends_at_ms`：**计划**开始 / 结束时间，可空。
-- `released_at_ms`：正式发布事实，可空；**不是状态**。
+- `released_at_ms`：正式发布事实，可空；**不是状态**。只能由 `POST .../release` 写入（PATCH 不接受该字段）。
+- `released_by`：通过 release 动作发布的主体 uid；空串 = 尚未通过 release 发布。
+- `release_forced_by`、`release_reason`：强制发布（`force=true` 且给了 `reason`）时的操作者与原因；空串 = 未强制。
+- `release_snapshot_json`：发布时目标 Issue 的快照（issues / counts / progress / blockers，JSON）。
 - `archived_at_ms`、`archive_reason`：归档事实与原因。
 - `description`、`owner_uid`、`sequence`。
 - `created_by`、`created_at_ms`、`updated_at_ms`、`revision`。
@@ -62,7 +65,9 @@ Task 通过所属 Issue 继承目标版本，不重复存字段。第一版不�
 - 同项目最多一个 `current`（部分唯一索引兜底）。
 - `ends_at_ms` 不得早于 `starts_at_ms`。
 - 状态只由显式 `start` / `archive` 迁移，**不按时间自动跳**。
-- `released_at_ms` 与 `state` 独立：`current` 可以尚未发布，`archived` 也可能已经发布。
+- `released_at_ms` 与 `state` 独立：`current` 可以尚未发布，`archived` 也能已经发布（发布不改 `state`）。
+- 发布只走 `POST .../release`：守卫要求目标 Issue 全部 `done` 且无未解决完成门禁；`force=true` 必须带 `reason`。
+- 已发布版本重复 release ⇒ `changed=false`（保留首次 `released_at_ms` / `released_by`）。
 
 ### 2.2 `issue_versions`
 
@@ -89,6 +94,7 @@ Issue 与版本的关系：
 - 同一项目最多一个 `current`。
 - `archived` 版本只读；已有历史关联仍可读。
 - 归档默认要求「没有未完成的 target Issue」；强制归档必须带原因，并记录当时计数。
+- 发布要求「目标 Issue 全部 `done` 且无未解决完成门禁」；强制发布必须带 `reason`；发布不改 `state`，写 `released_by` / 快照 / 审计事件。
 - `resolved` / `reviewed` / `accepted` 都是「等待门禁或完成确认」，**不算完成**。
 - 删除一律用归档，不物理删除版本或关系历史。
 
@@ -103,9 +109,10 @@ Issue 与版本的关系：
 - `GET /v1/projects/{projectId}/versions`：列表，支持 `state=planned|current|archived`。
 - `POST /v1/projects/{projectId}/versions`：创建，默认 `planned`。
 - `GET /v1/projects/{projectId}/versions/{versionId}`：详情。
-- `PATCH /v1/projects/{projectId}/versions/{versionId}`：改计划字段。
+- `PATCH /v1/projects/{projectId}/versions/{versionId}`：改计划字段（不接受 `released_at_ms` ⇒ 400 `released_at_field_forbidden`）。
 - `POST /v1/projects/{projectId}/versions/{versionId}/start`：`planned → current`。
 - `POST /v1/projects/{projectId}/versions/{versionId}/archive`：归档；有未完成 target Issue 时需要 `force=true` 且给 `reason`。
+- `POST /v1/projects/{projectId}/versions/{versionId}/release`：受守卫的发布（`version:manage`）——目标 Issue 全部 `done` 且无未解决完成门禁；否则 409 `version_release_blocked`，`details.blocker_codes` / `details.blockers` 给出阻塞详情。`force=true` 仅在同时给出非空 `reason` 时允许（记录 `release_forced_by` / `release_reason`）。写 `released_at_ms` / `released_by` / `release_snapshot_json` 与审计事件 `version.released`；不改 `state`。重复 release ⇒ 200 `changed=false`。
 
 ### 4.2 Issue 关联
 
@@ -177,6 +184,9 @@ Issue 与版本的关系：
 - 同项目第二个 `current` 被拒绝，并返回当前版本 id。
 - `ends_at_ms < starts_at_ms` 被拒绝。
 - 归档有未完成 target Issue 的版本时，未带 `force` 被拒绝；`force` 无 `reason` 被拒绝。
+- 发布时目标 Issue 未全部 `done` 或无未解决完成门禁时被拒绝（409 `version_release_blocked`，带 `blocker_codes` / `blockers`）；`force` 无 `reason` 被拒绝；`force` + `reason` 记录 `release_forced_by` / `release_reason`。
+- 直接 `PATCH released_at_ms` 被拒绝（400 `released_at_field_forbidden`），不能绕过 release 守卫。
+- 已发布版本重复 release ⇒ 200 `changed=false`，保留首次 `released_at_ms` / `released_by`；`PATCH` 不再能改发布事实。
 - 已归档版本不能再被设置为目标版本。
 - 换目标版本后，旧关系仍有 `removed_at_ms`，新关系是唯一 active target。
 - Issue 详情返回目标版本摘要；未分配返回 `null`。

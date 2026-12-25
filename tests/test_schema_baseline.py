@@ -78,8 +78,10 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # ⇒ latest 从 61 前进到 62。基线 MIN_SUPPORTED 不动（仍 043）。
     # ⚠️ 契约变更（0.6.0 · #408）：063_claim_lease_expiry.sql 为 projects 加
     # `claim_lease_expiry`（off 默认 / lazy 懒清理）⇒ latest 从 62 前进到 63。
+    # ⚠️ 契约变更（0.6.0 · #269）：064_version_release_guard.sql 为 project_versions 加
+    # released_by / release_forced_by / release_reason / release_snapshot_json ⇒ latest 63 → 64。
     # 基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 63  # 063_claim_lease_expiry.sql
+    assert latest == 64  # 064_version_release_guard.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():
