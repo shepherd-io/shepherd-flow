@@ -687,6 +687,44 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.21 升级到 0.7.0
+
+0.7.0 是 0.6.1 之上的事件自动化 + 状态纠错版本：项目级事件自动化（#432，M0–M4）—— 规则落库（迁移 067，4 张表）、配置 API 与触发事件目录（6 端点 + dry-run）、单一单活 runner（`deployment.automation.*` 内嵌网关线程 与 `shepherd automation run` 共用一把 lease）、六个 v1 动作（`set_target_version` / `assign` / `transition` / `append_task` / `notify` / `archive`）、`shepherd automation` CLI、doctor **F6** 与只读运维盘点；管理员状态纠错（#434 M5）—— `POST /v1/issues/{issueId}/status-corrections` 是唯一的管理员越权通道（`issue:correct_status`，最低 `maintainer`，任意合法目标状态、只追加审计事件、不改 gate results）。**有 schema 增量**：flow.db 新增迁移 **067**（`067_automation_foundation.sql`，仅加 4 张表 + 2 索引，无 seed、无回填、不 ALTER 既有表），latest 从 **066** 变为 **067**；runtime.db 无新迁移（latest 仍是 **036**），升级支持基线仍是 **043**（0.2.0）。新增 **4 个** `config.yaml` 键（`deployment.automation.enabled` / `.mode` / `.poll_interval` / `.batch_size`，默认 `true` / `embedded` / `2.0` / `100`）；不新增环境变量或 Python 依赖。完整说明见 [releases/v0.7.0.md](releases/v0.7.0.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.6.1 = 066，0.7.0 = 067。0.7.0 的 M1–M5 均不占迁移号（只有 M0 的 067）。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚只需换回 0.6.1 包）。
+3. **跑 flow 迁移（写侧）。** 067 只建 4 张事件自动化表 —— `automation_rules`（规则：JSON 触发 / 条件 / 动作 + `rule_revision`、`start_after_event_id`、`disabled_reason`、`consecutive_failures`、`deleted_at_ms`）、`automation_runs`（只追加的终态 run 日志，`UNIQUE(rule_id, event_id)`，**不挂外键**）、`automation_runner_state`（游标 `runner_name` 主键）与 `automation_runner_lease`（单活租约，租约名固定 `automation`）—— 加索引 `idx_automation_rules_project` / `idx_automation_runs_project`；**无 seed、无回填、不 ALTER 任何既有表**（空表 = 没有规则 = 0.6 行为零变化），只加不删、可重放、幂等：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   066 → 067 在同一命令里补齐；runtime.db **不用**跑（0.7.0 没有 runtime 迁移）。生产 `flow.db` 不跑 `MigrationRunner` 时，写侧进程启动的 `ensure_schema()` 会自愈同形（`flow/db.py::RUNTIME_REQUIRED_TABLES` / `_ensure_state_integrity_schema` 与迁移逐字同构）——**改一处要改两处**。升级窗口与真实 tag 复验见 [migration-baseline.md](design/migration-baseline.md)。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.7.0`。
+5. **4 个新配置键（都有可用默认值，无需必改）：**
+   - `deployment.automation.enabled`（bool，默认 `true`）：网关内嵌事件自动化 runner 开关；不想让网关起内嵌线程就显式 `false`。
+   - `deployment.automation.mode`（str，默认 `embedded`）：`embedded` = 网关进程内守护线程；`standalone` = 网关不起内嵌线程，由 `shepherd automation run` 常驻进程跑。两种模式共用同一把 `automation` lease，不会双跑。
+   - `deployment.automation.poll_interval`（float，默认 `2.0`，合法 ≥ 0.2）：runner 轮询间隔秒。
+   - `deployment.automation.batch_size`（int，默认 `100`，合法 ≥ 1）：每轮最多消费的事件数。
+   四个键都在网关启动期由 `flow/automation_runner.py::start_automation_runner` 读取（改了要重启网关）；类型 / 越界 / 未知键由 doctor F6 与 `shepherd automation status` 点名。
+6. **新 API 面 / 新 CLI / 新 doctor 检查（升级前知会）：**
+   - 规则配置（`workflow:manage`，最低 `maintainer` / `owner`，含持该角色的智能体；写侧统一要求 `Idempotency-Key` + `If-Match`，缺头 ⇒ 400，过期 ⇒ 409 `version_conflict`，同值 ⇒ 200 `changed=false` 不涨 `revision` 不写事件）：`GET` / `POST /v1/projects/{projectId}/automation-rules`、`GET` / `PATCH` / `DELETE /v1/projects/{projectId}/automation-rules/{ruleId}`（DELETE 为软删，不动 `automation_runs`）、`GET /v1/automation/event-types`（触发事件目录，与校验器同一真源，任意已认证调用者）、`GET /v1/projects/{projectId}/automation-rules/{ruleId}/dry-run`（`event_id` / `limit`，只读推演，不写 run、不动游标）。校验失败 ⇒ 400 `automation_rule_invalid`（`details.reason` / `details.field`）且零写入；未知 / 软删 / 别项目规则 ⇒ 404 `automation_rule_not_found`（不区分）。无 067 的老库读面退化为空列表 / 404 而不是 500。
+   - 状态纠错：`POST /v1/issues/{issueId}/status-corrections`，新授权动作 `issue:correct_status`（`ACTION_MIN_ROLE = maintainer`，授权域沿用 `task:manage`，owner 也允许；`developer` / `reporter` ⇒ 403；自动化凭据无该白名单项 ⇒ `403 automation_principal_denied`）。必填 `reason`（缺 ⇒ 400 `reason_required`），`target_status` 必须在项目生效状态目录里（内置 7 个状态，不含 `archived`，+ 未软删自定义状态；否则 400 `invalid_status` 带 `allowed`）；同状态 ⇒ 200 `changed=false` 零写入；`If-Match` 过期 ⇒ 409 `version_conflict`。
+   - CLI：`shepherd automation list|show|create|update|enable|disable|delete|dry-run|run|run-once|status`（配置写走 `flow.commands`，权限 / 校验 / 审计 / revision 与 API 同一套；每个子命令都接受 `--db`）。
+   - doctor：`scripts/install.sh doctor` 在 F5 之后新增 **F6 事件自动化**（只读盘点 `flow.db` 与 `deployment.automation.*`；`state` ∈ `absent`（无库 / 无 067 四表 = 未启用，OK）/ `ok` / `warn` / `unavailable`；WARN 不阻断主路径、退出码仍 0；坏规则 JSON、悬空 0.6 引用、连续失败自动停用、60 秒内限流 run、游标未初始化 / 落后 / 过久未 tick、过期 lease、半建表、配置越界或未知键等逐条点名）。`shepherd automation status` 复用同一盘点（规则总数 / 启用 / 自动停用、游标落后、生效运行模式、`inventory{state, problems, counts}`）。doctor 与 status **只报告不修**，修复走 `shepherd automation show|update|delete` 与配置键。
+   - 契约：`docs/contracts/api-v1.yaml` 增加 6 条规则配置操作、dry-run、状态纠错路由、`AutomationRuleDryRun` / `IssueStatusCorrection` 以及错误码 `automation_rule_invalid` / `automation_rule_not_found` / `automation_reference_conflict` / `invalid_status`；`info.version` 为 `0.7.0`。
+7. **行为变化：**
+   - 没配规则时什么都不触发（空表 = 0.6 行为零变化）；一旦有规则，网关下次启动后内嵌 runner 开始走游标，新建 / 改过的规则只看自己 `start_after_event_id` 之后的事件（不回放历史）。运行期口径：每条规则每个事件一个事务（动作与 `succeeded` run 同提交，失败整条回滚并在事务外记一条 `failed` run）；`actor_uid` 以 `automation:` 开头的事件被跳过（防环）；限流 60/min per rule、300/min per project（记 `failed` 但不算失败）；连续 5 次失败自动停用规则（`disabled_reason=too_many_failures`）；v1 不重试。
+   - 删除 0.6 的自定义状态 / 角色时，若被未软删的规则引用（条件 `issue.status` / `issue.status ne` / `issue.roles.<key>` / `transition.to_status` / `append_task.role_key`）⇒ `409 automation_reference_conflict`（`details.rule_ids`）且零写入；`migrate_to` / `mode=migrate` 不能绕过，软删的规则不挡清理，无 067 的老库行为同 0.7.0 之前。
+   - 状态纠错是**新增的管理员通道**，不改任何既有迁移语义：`transitions/reopen` 对 `done` 仍返回 409 `already_terminal`。纠错为一次守卫 UPDATE（`AND status = <old>` + revision 锁），同时 `reopen_count + 1`（交付快照 `cycle:N → cycle:N+1`，旧 gate 判定不带入新状态）、`revision + 1`；离开 `archived` 时清 `archived_at`，`archived_from_status` / `archive_reason` / `archived_by` 留作审计。**不动** `issue_gate_results`（不伪造 pass / rework）、`reviewer_uid` / `qa_uid` / `verifier_uid`、`resolved_at_ms` / `verified_at_ms`、Task、Flow 绑定与版本；回到 `resolved` 后 Review → QA → confirm 照常在新快照上跑。审计为一条只追加的 `domain_events` 行 `issue.status_corrected`（`before_rev` / `after_rev` + `from_status` / `to_status` / `reason` / `evidence_ref` / `corrected_by` / `authz_action` / `snapshot_before` / `snapshot_after` / `correction: true`）加一条同源应用日志（`shepherd.flow.lifecycle_actions`, `issue.status_corrected {json}`）。
+   - 无新迁移（flow latest 仍 067，runtime 仍 036）；无新权限档（`issue:correct_status` 沿用 `task:manage` 授权域、按 `maintainer` 下限裁；自动化为独立 principal `automation:<rule_id>`，不是项目成员、不继承 `workflow_roles` / `issue_roles`、不能冒充人类或 owner）。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.7.0；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）

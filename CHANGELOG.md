@@ -4,7 +4,9 @@ All notable changes to Shepherd are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-27
+
+Event-automation and status-correction release: project-level **event automation** (#432, milestones M0–M4) — rules stored in the data layer, a configuration API with the trigger event catalog, one single-live runner shared by the gateway-embedded host and `shepherd automation run`, six v1 actions (`set_target_version` / `assign` / `transition` / `append_task` / `notify` / `archive`), dry-run, the `shepherd automation` CLI and doctor **F6** — and an audited **admin status correction** for an Issue whose status went wrong (#434 M5). **Flow migration 067** (`067_automation_foundation.sql`) adds 4 tables (`automation_rules` / `automation_runs` / `automation_runner_state` / `automation_runner_lease`) and 2 indexes, with no seed, no backfill and no `ALTER` on existing tables; M1–M5 add no migration. **Flow latest = 067**; runtime latest stays **036**; upgrade support baseline stays **043** (0.2.0). Four new `config.yaml` keys under `deployment.automation.*` (`enabled=true` / `mode=embedded` / `poll_interval=2.0` / `batch_size=100`); no new environment variables or Python dependencies. Full release narrative: [docs/releases/v0.7.0.md](docs/releases/v0.7.0.md).
 
 ### Added
 
