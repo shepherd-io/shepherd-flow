@@ -67,6 +67,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/issues/{issueId}/flow-bindings",
         "POST /v1/issues/{issueId}/flow-bindings/{bindingId}/supersede",
         "POST /v1/issues/{issueId}/transitions/{actionKey}",
+        # 0.7.0 · #434 M5 · 管理员状态纠错（maintainer+；强制 reason + 审计；不是 reopen）
+        "POST /v1/issues/{issueId}/status-corrections",
         # 054 · Issue 级 Review / QA 门禁判定（0.4.0）
         "POST /v1/issues/{issueId}/review",
         "POST /v1/issues/{issueId}/qa",
@@ -313,6 +315,14 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/issues/issue-1/transitions/resolve",
         {},
+    ),
+    # 0.7.0 · #434 M5 · 管理员状态纠错：样例打不存在的 Issue（缺 reason 先 400 reason_required，
+    # 带上 reason 才走到 404 story_not_found）—— 只证明「不是 501」；正面语义由
+    # tests/test_issue_status_correction.py 覆盖
+    "POST /v1/issues/{issueId}/status-corrections": (
+        "POST",
+        "/v1/issues/issue-1/status-corrections",
+        {"target_status": "resolved", "reason": "状态记错了，纠回 resolved"},
     ),
     # 054 · Issue 级门禁判定：issue-1 不存在 ⇒ 404 story_not_found（不是 501）；
     # 正面语义（顺序门禁 / 越权 / 自评 / 快照失效）由 tests/test_issue_gates.py 覆盖

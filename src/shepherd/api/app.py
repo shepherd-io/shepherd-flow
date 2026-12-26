@@ -382,6 +382,14 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "transition_issue",
         body_required=True,
     ),
+    # 0.7.0 · #434 M5：管理员状态纠错（maintainer+；任意来源 → 项目有效目录内任意状态；
+    # 强制 reason + 审计；不是 reopen 语义、不走迁移矩阵）
+    RouteSpec(
+        "POST",
+        "/v1/issues/{issueId}/status-corrections",
+        "correct_issue_status",
+        body_required=True,
+    ),
     # 054（0.4.0）· Issue 级 Review / QA 门禁判定（设计 §3.2.1 / §六）。
     # pass ⇒ reviewed / accepted；rework ⇒ reopen（reopen_count + 1，旧 pass 失效）。
     RouteSpec("POST", "/v1/issues/{issueId}/review", "issue_review", body_required=True),
@@ -4299,6 +4307,39 @@ class ApiApp:
         )
         return self._command_result(request, credential, result, _TRANSITION_FIELDS)
 
+    # ── 写操作 · 管理员状态纠错（0.7.0 · #434 M5）─────────────────────────
+    def _correct_issue_status(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/issues/{issueId}/status-corrections`` —— 状态纠错（200）。"""
+        body = dict(request.body or {})
+        # 条件版本：If-Match 或 body expected_revision（都可选；都给必须一致）。
+        body_rev = _optional_int(body, "expected_revision") if "expected_revision" in body else None
+        if body_rev is not None and body_rev < 0:
+            raise errors.invalid_argument(
+                "expected_revision_invalid", field="expected_revision"
+            )
+        if request.if_match and request.expected_revision is None:
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+        header_rev = request.expected_revision if request.if_match else None
+        if body_rev is not None and header_rev is not None and body_rev != header_rev:
+            raise errors.invalid_argument(
+                "expected_revision_mismatch", field="expected_revision"
+            )
+        expected_revision = body_rev if body_rev is not None else header_rev
+        result = flow_commands.correct_issue_status(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            target_status=_optional_text(body, "target_status"),
+            reason=_optional_text(body, "reason"),
+            evidence=_optional_evidence(body, "evidence"),
+            expected_revision=expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _STATUS_CORRECTION_FIELDS)
+
     # ── 写操作 · Issue 级 Review / QA 门禁判定（054 · 0.4.0）──────────────
     def _issue_review(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -7743,6 +7784,23 @@ _TRANSITION_FIELDS: tuple[str, ...] = (
     "revision",
 )
 
+#: 0.7.0 · #434 M5 · 状态纠错（``POST /v1/issues/{issueId}/status-corrections``）
+#: 的 200 schema —— ``IssueStatusCorrection``（契约同名）。
+_STATUS_CORRECTION_FIELDS: tuple[str, ...] = (
+    "issue_id",
+    "story_id",
+    "status",
+    "previous_status",
+    "changed",
+    "reason",
+    "evidence_ref",
+    "corrected_by",
+    "authz_action",
+    "reopen_count",
+    "snapshot_ref",
+    "revision",
+)
+
 #: 契约 ``lease_seconds`` 的边界（命令层还有一道，两道都要）。
 LEASE_SECONDS_MIN = 60
 LEASE_SECONDS_MAX = 3600
@@ -7982,6 +8040,8 @@ _LIFECYCLE_CODES: frozenset[str] = frozenset(
         flow_lifecycle.CODE_REASON_REQUIRED,
         flow_lifecycle.CODE_ALREADY_TERMINAL,
         flow_lifecycle.CODE_INVALID_TRANSITION,
+        # 0.7.0 · #434 M5 · 状态纠错的目标状态不在当前有效状态目录（400 invalid_status）
+        flow_lifecycle.CODE_INVALID_STATUS,
         flow_lifecycle.CODE_HUMAN_AUTHORIZATION_REQUIRED,
         flow_commands.CODE_FLOW_TEMPLATE_NOT_FOUND,
         flow_commands.CODE_FLOW_VERSION_MISMATCH,
@@ -8475,6 +8535,8 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "bind_flow": ApiApp._bind_flow,
     "supersede_binding": ApiApp._supersede_binding,
     "transition_issue": ApiApp._transition_issue,
+    # 0.7.0 · #434 M5 · 管理员状态纠错（maintainer+）
+    "correct_issue_status": ApiApp._correct_issue_status,
     # 0.6.0 · #407 M1c · 全局工作流配置（状态 / 角色 / 策略 / 预设 / 项目绑定）
     "create_workflow_status": ApiApp._create_workflow_status,
     "update_workflow_status": ApiApp._update_workflow_status,

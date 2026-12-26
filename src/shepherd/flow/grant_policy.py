@@ -187,6 +187,8 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     "acceptance:accept": "task:manage",
     "acceptance:verdict": "task:manage",
     "issue:gate_decide": "task:manage",
+    # 0.7.0 · #434 M5 · 管理员状态纠错：管理面动作，与 task:manage 同域（maintainer 档）
+    "issue:correct_status": "task:manage",
     "issue:bind_flow": "task:manage",
     "story:override_gate": "task:manage",  # deprecated：新名 issue:override_gate
     "issue:override_gate": "task:manage",
@@ -251,6 +253,8 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     "acceptance:accept": "task:manage",
     "acceptance:verdict": "task:manage",
     "issue:gate_decide": "task:manage",
+    # 0.7.0 · #434 M5 · 状态纠错的 owner 身份维度（无 owner 变体 ⇒ 退回 self 作用域）
+    "issue:correct_status": "task:manage",
     "issue:bind_flow": "task:manage",
     "story:override_gate": "task:manage",
     "issue:override_gate": "task:manage",
