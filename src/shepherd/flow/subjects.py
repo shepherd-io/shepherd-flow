@@ -222,6 +222,10 @@ class Credential:
     aud: str = ""
     #: 真实操作者（凭据持有人）；空串 = 与 ``uid`` 同一人（非代理调用）。
     actor_uid: str = ""
+    #: 0.7.0 · #432 M2 · 自动化执行授权快照（:class:`shepherd.flow.automation_principal.AutomationGrant`）。
+    #: 🔴 只有 runner 直接构造的自动化主体凭据才有它；HTTP 身份链**从不**填这一格，
+    #: 因此任何以 ``automation:`` 开头、却不带 grant 的凭据都会被命令层拒（fail closed）。
+    automation_grant: Any = None
 
     @property
     def normalized_uid(self) -> str:

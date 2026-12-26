@@ -873,6 +873,126 @@ def _parse_args():
         "--project", default="", help="项目 id（对比项目知识库）· Project id"
     )
 
+    # automation subcommand —— 事件自动化（0.7.0 · #432 M2）：规则配置 CLI + runner 入口。
+    # 配置面（list/show/create/update/enable/disable/delete）与执行面（dry-run / run /
+    # run-once / status）**共用同一个 `shepherd automation` 入口**，不另起第二套语法。
+    auto_parser = subparsers.add_parser(
+        "automation",
+        help="事件自动化：规则配置 + runner（list/show/create/update/enable/disable/"
+             "delete/dry-run/run/run-once/status）",
+    )
+    auto_sub = auto_parser.add_subparsers(dest="automation_action")
+
+    a_list = auto_sub.add_parser("list", help="列出项目里的自动化规则 · List rules")
+    a_list.add_argument("project", help="项目名或 id · Project name or id")
+    a_list.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+    a_list.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+
+    a_show = auto_sub.add_parser("show", help="单条规则详情 · Show one rule")
+    a_show.add_argument("project", help="项目名或 id · Project name or id")
+    a_show.add_argument("rule_id", help="规则 id（rule_...）")
+    a_show.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+    a_show.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+
+    a_create = auto_sub.add_parser("create", help="新建规则 · Create a rule")
+    a_create.add_argument("project", help="项目名或 id · Project name or id")
+    a_create.add_argument("--name", required=True, help="规则名（<=120）")
+    a_create.add_argument("--description", default="", help="规则说明（<=500）")
+    a_create.add_argument(
+        "--trigger", required=True,
+        help='触发：JSON 或 @file，如 \'{"events":["story.created"]}\'',
+    )
+    a_create.add_argument(
+        "--condition", default="{}", help='条件：JSON 或 @file（"{}" = 恒真）'
+    )
+    a_create.add_argument(
+        "--actions", required=True,
+        help='动作数组：JSON 或 @file，如 \'[{"type":"assign","assignee_uid":"u1"}]\'',
+    )
+    a_create.add_argument(
+        "--disabled", action="store_true", help="建出来就是停用状态（enabled=false）"
+    )
+    a_create.add_argument(
+        "--as", dest="actor", default=None,
+        help="操作者 uid（默认：项目里恰好只有一个 owner 时取它）· Acting uid",
+    )
+    a_create.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+    a_create.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+
+    a_update = auto_sub.add_parser("update", help="修改规则（整体重新校验）· Update a rule")
+    a_update.add_argument("project", help="项目名或 id · Project name or id")
+    a_update.add_argument("rule_id", help="规则 id（rule_...）")
+    a_update.add_argument("--name", default=None, help="新规则名")
+    a_update.add_argument("--description", default=None, help="新说明")
+    a_update.add_argument("--trigger", default=None, help="新触发（JSON 或 @file）")
+    a_update.add_argument("--condition", default=None, help="新条件（JSON 或 @file）")
+    a_update.add_argument("--actions", default=None, help="新动作数组（JSON 或 @file）")
+    a_update.add_argument(
+        "--if-match", dest="if_match", type=int, default=None, metavar="N",
+        help="当前 revision（不给则先读当前值再改，读一版改一版）",
+    )
+    a_update.add_argument(
+        "--as", dest="actor", default=None,
+        help="操作者 uid（默认：项目里恰好只有一个 owner 时取它）· Acting uid",
+    )
+    a_update.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+    a_update.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+
+    for _verb, _help in (
+        ("enable", "启用规则（0→1：清失败计数并刷新激活边界）· Enable"),
+        ("disable", "停用规则（1→0：不动激活边界）· Disable"),
+        ("delete", "软删除规则（不碰 run 历史）· Soft delete"),
+    ):
+        _p = auto_sub.add_parser(_verb, help=_help)
+        _p.add_argument("project", help="项目名或 id · Project name or id")
+        _p.add_argument("rule_id", help="规则 id（rule_...）")
+        _p.add_argument(
+            "--as", dest="actor", default=None,
+            help="操作者 uid（默认：项目里恰好只有一个 owner 时取它）· Acting uid",
+        )
+        _p.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+        _p.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+
+    a_dry = auto_sub.add_parser(
+        "dry-run", help="只读预览：这条规则会对哪些事件命中、会执行什么动作"
+    )
+    a_dry.add_argument("project", help="项目名或 id · Project name or id")
+    a_dry.add_argument("rule_id", help="规则 id（rule_...）")
+    a_dry.add_argument(
+        "--event-id", dest="event_id", type=int, default=None,
+        help="只看指定事件（不给：最近 N 条该项目事件）",
+    )
+    a_dry.add_argument(
+        "--limit", type=int, default=20, help="最近 N 条事件（默认 20，上限 100）"
+    )
+    a_dry.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+    a_dry.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+
+    a_run = auto_sub.add_parser(
+        "run", help="standalone runner：常驻消费事件（与网关内嵌 runner 共用同一租约）"
+    )
+    a_run.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+    a_run.add_argument(
+        "--poll-interval", dest="poll_interval", type=float, default=None,
+        help="轮询间隔秒（默认 2.0）",
+    )
+
+    a_once = auto_sub.add_parser(
+        "run-once", help="跑一轮（最多一个 batch）后退出 —— 适合 cron / 脚本"
+    )
+    a_once.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+    a_once.add_argument(
+        "--max-events", dest="max_events", type=int, default=None,
+        help="本轮最多处理多少条事件（默认 batch_size=100）",
+    )
+    a_once.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+
+    a_status = auto_sub.add_parser(
+        "status", help="runner 可观测：游标 / 最近 tick / 租约持有者 / run 计数"
+    )
+    a_status.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+    a_status.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+
     return p.parse_args()
 
 
@@ -3038,6 +3158,426 @@ def _handle_workspace(args) -> int:
     return 2
 
 
+def _handle_automation(args) -> int:
+    """``automation`` 子命令 —— 事件自动化的**唯一**人手入口（0.7.0 · #432 M2）。
+
+    配置面（list / show / create / update / enable / disable / delete）与执行面
+    （dry-run / run / run-once / status）共用同一入口。配置写路径一律走
+    :mod:`shepherd.flow.commands`（与 API 同一套授权、校验、审计与幂等），CLI 不自
+    己写表。
+
+    ``--db <path>`` 是**统一选项**（所有子命令都认）：项目解析、读面、配置写
+    （``path=``）与 runner 全部走同一个库 —— 不会出现「读 A 库、写默认库」的错位。
+
+    退出码 · Exit codes:
+      0 成功 / 1 未找到、权限不足或执行失败 / 2 参数非法（**未落库**）
+    """
+    from .flow import _sqlite_guard as guard
+    from .flow import automation_config as config_mod
+    from .flow import automation_runner as runner_mod
+    from .flow import commands as flow_commands
+    from .flow import subjects as flow_subjects
+
+    action = getattr(args, "automation_action", None)
+    if not action:
+        print(
+            "Error: 缺少自动化动作（list | show | create | update | enable | disable | "
+            "delete | dry-run | run | run-once | status）",
+            file=sys.stderr,
+        )
+        return 2
+
+    db = (getattr(args, "db", None) or "").strip() or None
+
+    def _open_conn():
+        """打开 ``--db``（缺省按部署解析）指向的 flow.db；不可用 ⇒ ``None``（已打印错误）。"""
+        conn = guard.connect_existing(db or guard.flow_db_path())
+        if conn is None:
+            print("Error: flow.db 不可用 · flow.db not available", file=sys.stderr)
+        return conn
+
+    def _resolve_project_id(conn, ref: str) -> str | None:
+        """在**同一个连接**上按 id 或 name 解析项目（``--db`` 口径一致，不回落默认库）。"""
+        import sqlite3
+
+        key = str(ref or "").strip()
+        if not key:
+            return None
+        try:
+            row = conn.execute("SELECT id FROM projects WHERE id = ?", (key,)).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT id FROM projects WHERE name = ?", (key,)
+                ).fetchone()
+        except sqlite3.Error:
+            return None
+        return str(row["id"]) if row is not None else None
+
+    def _sole_owner_uid_on(conn, project_id: str) -> str:
+        """同一个库里的唯一 owner uid（0 个或多个 ⇒ 空串，不猜谁在操作）。"""
+        from .flow import authz as authz_mod
+
+        try:
+            members = authz_mod.list_members(project_id, conn=conn)
+        except Exception:  # noqa: BLE001 - 读不到成员 ⇒ 当作没有唯一 owner
+            return ""
+        owners = [m["uid"] for m in members if m.get("role") == "owner"]
+        return owners[0] if len(owners) == 1 else ""
+
+    def _emit(payload: dict, text: str) -> int:
+        if getattr(args, "as_json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        else:
+            print(text)
+        return 0
+
+    def _fail(result) -> int:
+        payload = result.data if isinstance(result.data, dict) else {}
+        detail = str(payload.get("message") or payload.get("reason") or "")
+        reason = str(payload.get("reason") or "")
+        extra = f" (reason={reason})" if reason and reason != detail else ""
+        print(f"Error: [{result.code or 'unknown'}] {detail}{extra}", file=sys.stderr)
+        return 2 if result.http_status in (400, 415, 422) else 1
+
+    # ── runner 可观测 / 单轮 ──────────────────────────────────────────────
+
+    if action == "status":
+        conn = guard.connect_existing(db or guard.flow_db_path())
+        if conn is None:
+            print("Error: flow.db 不可用 · flow.db not available", file=sys.stderr)
+            return 1
+        try:
+            state = runner_mod.runner_state(conn)
+            now = guard.now_ms()
+            holder = runner_mod.lease_holder(conn, now_ms=now)
+            counts: dict[str, int] = {}
+            try:
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM automation_runs GROUP BY status"
+                ).fetchall():
+                    counts[str(row["status"])] = int(row["n"] or 0)
+            except Exception:  # noqa: BLE001 - 缺表（067 未装）⇒ 0
+                counts = {}
+            payload = {
+                "runner": state,
+                "lease_holder": holder,
+                "runs": counts,
+                "checked_at_ms": now,
+            }
+            text = "\n".join(
+                [
+                    "自动化 runner 状态 · automation runner status",
+                    f"  游标 · cursor          {state['last_event_id']}",
+                    f"  最近 tick · last_tick  {state['last_tick_at_ms']}",
+                    f"  最近错误 · last_error  {state['last_error'] or '—'}",
+                    f"  租约持有者 · lease     {holder or '—（空闲 ./ idle）'}",
+                    f"  run 计数 · runs        成功 {counts.get('succeeded', 0)} / "
+                    f"失败 {counts.get('failed', 0)}",
+                ]
+            )
+            return _emit(payload, text)
+        finally:
+            guard.close_quietly(conn)
+
+    if action == "run-once":
+        runner = runner_mod.AutomationRunner(db_path=db or guard.flow_db_path())
+        try:
+            stats = runner.run_once(max_events=getattr(args, "max_events", None))
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except Exception as exc:  # noqa: BLE001 - CLI 边界：打印错误而不是堆栈
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if stats.get("acquired") is False:
+            print(
+                f"skipped: 租约被占用（holder={stats.get('holder') or '-'}）"
+                " · lease held by another runner"
+            )
+            return 0
+        text = (
+            f"run-once cursor {stats.get('cursor_before')} -> {stats.get('cursor_after')} "
+            f"events={stats.get('processed_events', 0)} "
+            f"skipped={stats.get('skipped_events', 0)} "
+            f"succeeded={stats.get('runs_succeeded', 0)} failed={stats.get('runs_failed', 0)}"
+        )
+        return _emit(stats, text)
+
+    if action == "run":
+        settings = runner_mod.RunnerSettings()
+        interval = getattr(args, "poll_interval", None)
+        if interval is not None:
+            if interval <= 0:
+                print("Error: --poll-interval 必须 > 0", file=sys.stderr)
+                return 2
+            settings = runner_mod.RunnerSettings(poll_interval=float(interval))
+        runner = runner_mod.AutomationRunner(
+            db_path=db or guard.flow_db_path(), settings=settings
+        )
+        print(
+            f"automation runner 启动 · starting — owner={runner.owner} "
+            f"poll_interval={settings.poll_interval}s db={runner.db_path}",
+            flush=True,
+        )
+        try:
+            runner.run_forever()
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:  # pragma: no cover - 交互式中断
+            print("automation runner 已停止 · stopped", flush=True)
+        return 0
+
+    # ── 只读预览（dry-run）────────────────────────────────────────────────
+
+    if action == "dry-run":
+        conn = _open_conn()
+        if conn is None:
+            return 1
+        try:
+            project_id = _resolve_project_id(conn, args.project)
+            if project_id is None:
+                print(f"Error: project not found: {args.project}", file=sys.stderr)
+                return 1
+            try:
+                result = runner_mod.dry_run_rule(
+                    conn,
+                    project_id=project_id,
+                    rule_id=args.rule_id,
+                    event_id=getattr(args, "event_id", None),
+                    limit=int(getattr(args, "limit", 20) or 20),
+                )
+            except LookupError:
+                print(
+                    f"Error: automation_rule_not_found: {args.rule_id}", file=sys.stderr
+                )
+                return 1
+        finally:
+            guard.close_quietly(conn)
+        lines = [
+            f"dry-run rule={result['rule_id']} name={result['rule_name']} "
+            f"revision={result['rule_revision']} enabled={result['rule_enabled']}",
+            f"  evaluated_events={result['evaluated_events']} "
+            f"would_run={sum(1 for m in result['matched'] if m['would_run'])}",
+        ]
+        for item in result["matched"]:
+            head = (
+                f"  event#{item['event_id']} {item['event_action']} "
+                f"trigger={'yes' if item['trigger_matched'] else 'no'} "
+                f"condition={'true' if item['condition_result'] else 'false'} "
+                f"would_run={'yes' if item['would_run'] else 'no'}"
+            )
+            if item.get("skip_reason"):
+                head += f" skip={item['skip_reason']}"
+            lines.append(head)
+            for plan in item.get("actions") or []:
+                lines.append(
+                    f"      [{plan.get('index')}] {plan.get('type')} "
+                    f"executable={'yes' if plan.get('executable') else 'no'}"
+                    + (f" reason={plan.get('reason')}" if plan.get("reason") else "")
+                )
+        return _emit(result, "\n".join(lines))
+
+    # ── 配置面（走命令层）──────────────────────────────────────────────────
+
+    _proj_conn = _open_conn()
+    if _proj_conn is None:
+        return 1
+    try:
+        project_id = _resolve_project_id(_proj_conn, args.project)
+    finally:
+        guard.close_quietly(_proj_conn)
+    if project_id is None:
+        print(f"Error: project not found: {args.project}", file=sys.stderr)
+        return 1
+
+    if action == "list":
+        conn = _open_conn()
+        if conn is None:
+            return 1
+        try:
+            data = config_mod.list_rules(conn, project_id)
+        finally:
+            guard.close_quietly(conn)
+        items = list(data.get("items") or [])
+        lines = [f"automation rules project={project_id} count={len(items)}"]
+        for rule in items:
+            lines.append(
+                f"  {rule.get('id')} enabled={'yes' if rule.get('enabled') else 'no'} "
+                f"rev={rule.get('revision')} name={rule.get('name')}"
+            )
+        return _emit(data, "\n".join(lines))
+
+    if action == "show":
+        conn = _open_conn()
+        if conn is None:
+            return 1
+        try:
+            rule = config_mod.get_rule(conn, project_id, args.rule_id)
+        finally:
+            guard.close_quietly(conn)
+        if rule is None:
+            print(f"Error: automation_rule_not_found: {args.rule_id}", file=sys.stderr)
+            return 1
+        text = "\n".join(
+            [
+                f"rule {rule.get('id')} name={rule.get('name')} "
+                f"enabled={rule.get('enabled')} rev={rule.get('revision')}",
+                f"  start_after_event_id={rule.get('start_after_event_id')}",
+                f"  trigger={json.dumps(rule.get('trigger'), ensure_ascii=False)}",
+                f"  condition={json.dumps(rule.get('condition'), ensure_ascii=False)}",
+                f"  actions={json.dumps(rule.get('actions'), ensure_ascii=False)}",
+                f"  disabled_reason={rule.get('disabled_reason') or '—'} "
+                f"consecutive_failures={rule.get('consecutive_failures')}",
+            ]
+        )
+        return _emit(rule, text)
+
+    actor = (getattr(args, "actor", None) or "").strip()
+    if not actor:
+        conn = _open_conn()
+        if conn is None:
+            return 1
+        try:
+            actor = _sole_owner_uid_on(conn, project_id)
+        finally:
+            guard.close_quietly(conn)
+    if not actor:
+        print(
+            "Error: 需要 --as <uid>（项目里有多个或没有 owner 时无法自动判断操作者）"
+            " · pass --as <uid>",
+            file=sys.stderr,
+        )
+        return 2
+    credential = flow_subjects.Credential(uid=actor)
+
+    if action == "create":
+        try:
+            trigger = _load_json_arg(args.trigger)
+            condition = _load_json_arg(getattr(args, "condition", None) or "{}")
+            actions = _load_json_arg(args.actions)
+        except Exception as exc:  # noqa: BLE001 - 参数解析失败即 2
+            print(f"Error: JSON 参数无法解析 · bad JSON argument: {exc}", file=sys.stderr)
+            return 2
+        payload = {
+            "name": args.name,
+            "description": getattr(args, "description", "") or "",
+            "enabled": not bool(getattr(args, "disabled", False)),
+            "trigger": trigger,
+            "condition": condition if condition is not None else {},
+            "actions": actions,
+        }
+        result = flow_commands.create_automation_rule(
+            credential,
+            project_id=project_id,
+            payload=payload,
+            expected_revision=0,
+            idempotency_key=f"cli:{uuid.uuid4().hex}",
+            path=db,
+        )
+        if not result.ok:
+            return _fail(result)
+        data = dict(result.data or {})
+        return _emit(
+            data,
+            f"created rule={data.get('rule', {}).get('id')} "
+            f"revision={data.get('revision')} changed={data.get('changed')}",
+        )
+
+    if action in ("update", "enable", "disable"):
+        conn = _open_conn()
+        if conn is None:
+            return 1
+        try:
+            current = config_mod.get_rule(conn, project_id, args.rule_id)
+        finally:
+            guard.close_quietly(conn)
+        if current is None:
+            print(f"Error: automation_rule_not_found: {args.rule_id}", file=sys.stderr)
+            return 1
+        expected = getattr(args, "if_match", None)
+        if expected is None:
+            expected = int(current.get("revision") or 0)
+        if action == "update":
+            patch: dict[str, Any] = {}
+            for field_name in ("name", "description"):
+                value = getattr(args, field_name, None)
+                if value is not None:
+                    patch[field_name] = value
+            for field_name in ("trigger", "condition", "actions"):
+                raw = getattr(args, field_name, None)
+                if raw is not None:
+                    try:
+                        patch[field_name] = _load_json_arg(raw)
+                    except Exception as exc:  # noqa: BLE001
+                        print(
+                            f"Error: JSON 参数无法解析 · bad JSON argument: {exc}",
+                            file=sys.stderr,
+                        )
+                        return 2
+            if not patch:
+                print("Error: 没有任何要改的字段 · nothing to update", file=sys.stderr)
+                return 2
+            result = flow_commands.update_automation_rule(
+                credential,
+                project_id=project_id,
+                rule_id=args.rule_id,
+                payload=patch,
+                expected_revision=expected,
+                idempotency_key=f"cli:{uuid.uuid4().hex}",
+                path=db,
+            )
+        else:
+            result = flow_commands.update_automation_rule(
+                credential,
+                project_id=project_id,
+                rule_id=args.rule_id,
+                payload={"enabled": action == "enable"},
+                expected_revision=expected,
+                idempotency_key=f"cli:{uuid.uuid4().hex}",
+                path=db,
+            )
+        if not result.ok:
+            return _fail(result)
+        data = dict(result.data or {})
+        return _emit(
+            data,
+            f"{action} rule={data.get('rule', {}).get('id') or args.rule_id} "
+            f"revision={data.get('revision')} changed={data.get('changed')}",
+        )
+
+    if action == "delete":
+        conn = _open_conn()
+        if conn is None:
+            return 1
+        try:
+            current = config_mod.get_rule(conn, project_id, args.rule_id)
+        finally:
+            guard.close_quietly(conn)
+        if current is None:
+            print(f"Error: automation_rule_not_found: {args.rule_id}", file=sys.stderr)
+            return 1
+        result = flow_commands.delete_automation_rule(
+            credential,
+            project_id=project_id,
+            rule_id=args.rule_id,
+            expected_revision=int(current.get("revision") or 0),
+            idempotency_key=f"cli:{uuid.uuid4().hex}",
+            path=db,
+        )
+        if not result.ok:
+            return _fail(result)
+        data = dict(result.data or {})
+        return _emit(
+            data,
+            f"deleted rule={data.get('rule_id')} revision={data.get('revision')} "
+            f"deleted_at_ms={data.get('deleted_at_ms')}",
+        )
+
+    print(f"Error: 未知自动化动作 · unknown automation action: {action}", file=sys.stderr)
+    return 2
+
+
 def _handle_subcommand(args) -> int | None:
     """Handle subcommands that don't need the agent event loop.
 
@@ -3059,6 +3599,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_project(args)
     if args.command == "gate":
         return _handle_gate(args)
+    if args.command == "automation":
+        return _handle_automation(args)
     if args.command == "ownership":
         return _handle_ownership(args)
     if args.command == "soul":

@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-12-26 11:05 | 模块 25 | 工具 25 | 技能 34
+> 生成时间：2026-12-26 12:15 | 模块 25 | 工具 25 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -88,10 +88,14 @@
 - flow/automation_actions.py: `ParamSpec`、`ActionSpec`、`get_action_spec`、`action_specs`、`validate_action`、`validate_actions`、`referenced_status_keys`、`referenced_role_keys`
 - flow/automation_condition.py: `ConditionContext`、`validate_path`、`role_key_of_path`、`custom_field_key_of_path`、`validate_condition`、`evaluate`、`evaluate_with_reason`、`condition_paths`
 - flow/automation_config.py: `list_rules`、`read_rule_row`、`get_rule`、`event_catalog`
+- flow/automation_context.py: `EventContext`、`read_issue_row`、`read_task_row`、`issue_projection`、`task_projection`、`project_projection`、`resolve_resource`、`build_event_context`
 - flow/automation_errors.py: `AutomationRuleError`、`dumps_canonical`、`loads_json`、`is_scalar`、`scalar_of`
 - flow/automation_events.py: `PayloadField`、`EventType`、`list_event_types`、`get_event_type`、`is_registered`、`catalog`、`matching_event_types`、`normalize_event`、`is_automation_actor`、`payload_field_names`、`actions_matching`
+- flow/automation_exec.py: `ActionError`、`ActionContext`、`register_action`、`handler_for`、`registered_actions`、`resolve_transition_edge`、`execute_action`、`plan_action`
+- flow/automation_principal.py: `AutomationGrant`、`is_automation_uid`、`rule_id_of`、`principal_uid`、`credential_for`、`is_automation_credential`、`verify`、`denial_details`
 - flow/automation_refs.py: `ReferenceChecker`、`ProjectReferenceChecker`、`referenced_status_keys`、`referenced_role_keys`、`referenced_custom_field_keys`、`validate_references`、`find_rule_ids_referencing`、`reference_conflict_error`
 - flow/automation_rules.py: `new_rule_id`、`new_run_id`、`is_rule_id`、`is_run_id`、`validate_trigger`、`ValidatedRule`、`validate_rule_input`、`merge_rule_patch`、`is_enable_transition`、`rule_from_row`、`dumps_trigger`、`dumps_condition`、`dumps_actions`、`dumps_rule_components`、`loads_trigger`、`loads_condition`、`loads_actions`、`activate_cursor`
+- flow/automation_runner.py: `RunnerSettings`、`default_owner`、`acquire_lease`、`release_lease`、`lease_holder`、`read_cursor`、`ensure_cursor`、`runner_state`、`fetch_events_after`、`fetch_event_by_id`、`trigger_matches`、`AutomationRunner`、`runner_settings_from_config`、`start_automation_runner`、`dry_run_rule`
 - flow/avatar.py: `AvatarIncarnation`、`avatar_name`、`is_avatar_name`、`host_of`、`number_of`、`display_name`、`allocate`、`release`、`release_session`、`get`、`lookup`、`list_incarnations`、`AvatarLimits`、`load_limits`、`load_enabled`、`QuotaDecision`、`count_active`、`count_suspended`、`quota_snapshot`、`acquire`、`suspend`、`resume`、`set_locale`
 - flow/avatar_handoff.py: `enabled`、`ensure_schema`、`derive_todo`、`build_summary`、`record_handoff`、`record_from_delivery`、`record_recovery`、`set_verdict`、`list_handoffs`、`lookup_by_scene`、`pending_count`、`claim_handoff`、`anchor_of`、`continuation_target`、`build_continuation`、`HandoffInboxPoller`、`wait_for_idle`
 - flow/avatar_lifecycle.py: `is_managed_channel`、`StartOutcome`、`clear_toggle_freeze`、`read_toggle`、`session_enabled`、`open_incarnations`、`waiting_entry`、`has_pending_approval`、`on_session_start`、`on_session_end`、`on_session_failed`、`reclaim_orphans`

@@ -703,3 +703,130 @@ def test_read_degrades_when_automation_tables_missing(world):
     )
     assert detail.status == 404
     assert detail.payload["code"] == "automation_rule_not_found"
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 0.7.0 · #432 M2 · 只读预览 dry-run（只评估、不写 run、不动游标、不执行动作）
+# ══════════════════════════════════════════════════════════════════════════
+
+DRY_RUN_RULE_BODY: dict[str, Any] = {
+    "name": "自动指派",
+    "description": "story.created 时指派给 developer",
+    "enabled": True,
+    "trigger": {"events": ["story.created"]},
+    "condition": {},
+    "actions": [{"type": "assign", "assignee_uid": DEVELOPER_UID}],
+}
+
+
+def _dry_run(world: World, token: str, rule_id: str, query: str = ""):
+    target = f"/v1/projects/{PRJ}/automation-rules/{rule_id}/dry-run"
+    if query:
+        target = f"{target}?{query}"
+    return _call(world, "GET", target, token=token)
+
+
+def test_dry_run_returns_plan_and_has_no_side_effects(world):
+    tokens = _seed(world)
+    created = _create(world, tokens["maintainer"], body=DRY_RUN_RULE_BODY, key="idem-dry-01")
+    assert created.status == 201, created.payload
+    rule_id = created.payload["rule"]["id"]
+
+    world.add_story("story-dry-1", PRJ, title="dry")
+    world.add_event(
+        "story.created",
+        resource_type="story",
+        resource_id="story-dry-1",
+        project_id=PRJ,
+        actor_uid=DEVELOPER_UID,
+    )
+    runs_before = _raw(world, "SELECT COUNT(*) AS n FROM automation_runs")[0]["n"]
+    cursor_before = _raw(
+        world, "SELECT COUNT(*) AS n FROM automation_runner_state"
+    )[0]["n"]
+
+    response = _dry_run(world, tokens["developer"], rule_id)
+    assert response.status == 200, response.payload
+    payload = response.payload
+    assert payload["dry_run"] is True
+    assert payload["rule_id"] == rule_id
+    assert payload["rule_revision"] == 1
+    assert payload["rule_enabled"] is True
+    assert payload["evaluated_events"] >= 1
+    hit = [m for m in payload["matched"] if m["would_run"]]
+    assert len(hit) == 1
+    assert hit[0]["event_action"] == "story.created"
+    assert hit[0]["trigger_matched"] is True
+    assert hit[0]["condition_result"] is True
+    assert hit[0]["actions"][0]["type"] == "assign"
+    assert hit[0]["actions"][0]["executable"] is True
+
+    # 只读：不写 run、不动游标、不改 Issue
+    assert _raw(world, "SELECT COUNT(*) AS n FROM automation_runs")[0]["n"] == runs_before
+    assert (
+        _raw(world, "SELECT COUNT(*) AS n FROM automation_runner_state")[0]["n"]
+        == cursor_before
+    )
+    assignee = _raw(world, "SELECT assignee FROM issues WHERE id = 'story-dry-1'")[0][
+        "assignee"
+    ]
+    assert assignee == ""
+
+
+def test_dry_run_single_event_and_non_matching_event(world):
+    tokens = _seed(world)
+    rule_id = _create(world, tokens["maintainer"], body=DRY_RUN_RULE_BODY, key="idem-dry-02").payload["rule"]["id"]
+    world.add_story("story-dry-2", PRJ)
+    matched_event = world.add_event(
+        "story.created",
+        resource_type="story",
+        resource_id="story-dry-2",
+        project_id=PRJ,
+        actor_uid=DEVELOPER_UID,
+    )
+    other_event = world.add_event(
+        "issue.assigned",
+        resource_type="issue",
+        resource_id="story-dry-2",
+        project_id=PRJ,
+        actor_uid=DEVELOPER_UID,
+    )
+
+    matched = _dry_run(world, tokens["developer"], rule_id, query=f"event_id={matched_event}")
+    assert matched.status == 200, matched.payload
+    assert [m["event_id"] for m in matched.payload["matched"]] == [matched_event]
+    assert matched.payload["matched"][0]["would_run"] is True
+
+    skipped = _dry_run(world, tokens["developer"], rule_id, query=f"event_id={other_event}")
+    assert skipped.status == 200, skipped.payload
+    entry = skipped.payload["matched"][0]
+    assert entry["trigger_matched"] is False
+    assert entry["would_run"] is False
+    assert entry["skip_reason"] == "trigger_not_matched"
+
+
+def test_dry_run_validation_and_visibility(world):
+    tokens = _seed(world)
+    rule_id = _create(world, tokens["maintainer"], body=DRY_RUN_RULE_BODY, key="idem-dry-03").payload["rule"]["id"]
+
+    # 权限同项目读：非成员 ⇒ 404（不泄露存在性）；无 token ⇒ 401
+    outsider = _dry_run(world, tokens["outsider"], rule_id)
+    assert outsider.status == 404
+    anonymous = _call(
+        world, "GET", f"/v1/projects/{PRJ}/automation-rules/{rule_id}/dry-run"
+    )
+    assert anonymous.status == 401
+    # 规则不存在 ⇒ 404 automation_rule_not_found
+    missing = _dry_run(world, tokens["developer"], "rule_0123456789abcdef")
+    assert missing.status == 404
+    assert missing.payload["code"] == "automation_rule_not_found"
+    # 非法参数 ⇒ 400 invalid_argument
+    bad_limit = _dry_run(world, tokens["developer"], rule_id, query="limit=0")
+    assert bad_limit.status == 400
+    assert bad_limit.payload["code"] == "invalid_argument"
+    bad_event = _dry_run(world, tokens["developer"], rule_id, query="event_id=abc")
+    assert bad_event.status == 400
+    # 指定事件不存在 / 属于别的项目 ⇒ 404（reason=automation_event_not_found）
+    unknown_event = _dry_run(world, tokens["developer"], rule_id, query="event_id=999999")
+    assert unknown_event.status == 404
+    assert unknown_event.payload["details"]["reason"] == "automation_event_not_found"

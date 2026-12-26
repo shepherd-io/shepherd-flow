@@ -6917,6 +6917,15 @@ from shepherd.cron.scheduler import start_cron_scheduler as _start_cron_schedule
 
 _start_cron_scheduler(PROFILE, _profile_config)
 
+# ── 事件自动化 runner（进程内消费，单活 DB 租约排他 · 0.7.0 · #432 M2）──
+# 开关：profile.yaml 的 deployment.automation.enabled（默认 true）+ mode（embedded /
+# standalone）。embedded ⇒ 起守护线程；standalone ⇒ 网关不起（由
+# `shepherd automation run` 常驻进程消费）。两个入口共用同一 lease 名，单活仍由
+# flow.db 的 automation_runner_lease 保证。
+from shepherd.flow.automation_runner import start_automation_runner as _start_automation_runner
+
+_start_automation_runner(PROFILE, _profile_config)
+
 # ── Subagent worker（进程内后台 worker · #231-b）──
 # 开关：profile.yaml 的 deployment.subagent_worker.enabled（默认 true）。
 # 与 cron scheduler 同一生命周期语义：daemon 线程随网关进程生灭；gateway 重启时
