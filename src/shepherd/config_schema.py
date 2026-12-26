@@ -502,6 +502,30 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
             "start_subagent_worker 启动期读"
         ),
     ),
+    # ── 事件自动化 runner · Event automation runner（0.7.0 · #432 M2）──
+    "deployment.automation.enabled": _S(
+        "bool", writable_by="human",
+        note=(
+            "gateway 内事件自动化 runner 开关（缺省开）；"
+            "flow/automation_runner.py::start_automation_runner 启动期读"
+            "（后台守护线程随网关进程生灭）"
+        ),
+    ),
+    "deployment.automation.mode": _S(
+        "str", enum=("embedded", "standalone"), writable_by="human",
+        note=(
+            "runner 宿主：embedded=网关内嵌线程 / standalone=shepherd automation run "
+            "常驻进程；两种模式共用同一 lease，standalone 下网关不起内嵌线程"
+        ),
+    ),
+    "deployment.automation.poll_interval": _S(
+        "float", min=0.2, writable_by="human",
+        note="runner 轮询间隔秒（缺省 2.0）；start_automation_runner 启动期读",
+    ),
+    "deployment.automation.batch_size": _S(
+        "int", min=1, writable_by="human",
+        note="runner 每轮最多消费的事件数（缺省 100）；start_automation_runner 启动期读",
+    ),
     # ── knock 消费 · Knock consumer（docs/contracts/a2a-contract.md）──
     "deployment.knock.enabled": _S(
         "bool", writable_by="human",

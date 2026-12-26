@@ -76,6 +76,7 @@ from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
 from shepherd.flow import automation_config
 from shepherd.flow import automation_errors
+from shepherd.flow import automation_principal
 from shepherd.flow import automation_refs
 from shepherd.flow import automation_rules as automation_rule_model
 from shepherd.flow import business_line as business_line_store
@@ -760,6 +761,9 @@ _HTTP_STATUS: dict[str, int] = {
     # 0.7.0 · #432 M1 · 事件自动化规则配置（校验失败 400 / 不存在 404）
     CODE_AUTOMATION_RULE_INVALID: 400,
     CODE_AUTOMATION_RULE_NOT_FOUND: 404,
+    # 0.7.0 · #432 M2 · 自动化执行：门禁类 effect 拒绝 / 自动化主体授权拒绝
+    automation_errors.CODE_AUTOMATION_EFFECT_FORBIDDEN: 403,
+    automation_principal.CODE_AUTOMATION_PRINCIPAL_DENIED: 403,
     CODE_SELF_ACCEPTANCE_DENIED: 403,
     CODE_OWNER_UNKNOWN: 403,
     CODE_GATE_BLOCKED: 409,
@@ -958,12 +962,18 @@ def _from_subject(subject: subjects.Subject) -> CommandResult:
     """
     failed = subject.failed
     code = subject.code or subjects.CODE_UNAUTHORIZED
+    extra: dict[str, Any] = {}
+    if failed is not None and isinstance(failed.details, dict) and failed.details.get("reason"):
+        # 自动化主体的拒绝带机读 reason（``automation_principal_denied`` + reason=...）——
+        # 原样带到结果里，runner 写进 run log / 失败原因，不靠解析 message。
+        extra["reason"] = str(failed.details["reason"])
     return _fail(
         code,
         failed.detail if failed is not None else "主体未通过核验",
         failed_level=subject.failed_level,
         project_id=subject.project_id,
         checks=[check.to_dict() for check in subject.checks],
+        **extra,
     )
 
 
@@ -1207,7 +1217,20 @@ def _verify(
     #51 P5a）、``owner_uid``（归属）与 ``authz_revision``（绑定版本）——缺一样，判定
     就会在错误的级别上拒绝（丢了 acting_as 会把 owner 模式悄悄降级成 self 模式，
     那正是提权方向）。
+
+    0.7.0 · #432 M2：``automation:`` 前缀的凭据走**独立授权分支**
+    （:func:`shepherd.flow.automation_principal.verify`）—— 自动化不是项目成员、不继承
+    任何角色，判据是「规则存在且启用 + revision 一致 + 动作在规则声明里 + 项目一致 +
+    命令动作在窄表内」。没有 grant 的 ``automation:`` 凭据一律拒（不回落普通主体判定）。
     """
+    if automation_principal.is_automation_credential(credential):
+        return automation_principal.verify(
+            credential,
+            conn,
+            now_ms=now_ms,
+            project_id=project_id,
+            action=action,
+        )
     return subjects.verified_subject(
         credential,
         conn=conn,

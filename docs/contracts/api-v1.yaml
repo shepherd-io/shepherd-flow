@@ -6523,6 +6523,56 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/projects/{projectId}/automation-rules/{ruleId}/dry-run:
+    get:
+      tags: [read]
+      summary: 自动化规则只读预览 · dry-run（0.7.0 · #432 M2）
+      description: >-
+        只读预览：这条规则会对哪些事件命中、会执行什么动作。**不写 run、不动游标、
+        不执行动作**（可以安全地打到生产库）。可见性同项目读（`project:read`）。
+        - `event_id`：只看指定事件（缺省：最近 `limit` 条该项目事件）；给了却取不到
+          （不存在 / 属于别的项目）⇒ 404 `automation_rule_not_found`
+          （`details.reason=automation_event_not_found`）。
+        - `limit`：最近 N 条，默认 20、上限 100。
+        每条事件返回 `trigger_matched` / `condition_result` / `would_run` /
+        `skip_reason`（未触发原因机读码）/ `actions`（动作计划 + 是否可执行）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: ruleId
+          in: path
+          required: true
+          description: 规则 id（`rule_<16 hex>`）
+          schema: {type: string}
+        - name: event_id
+          in: query
+          required: false
+          description: 只看指定事件（正整数）
+          schema: {type: integer}
+        - name: limit
+          in: query
+          required: false
+          description: 最近 N 条事件（默认 20，上限 100）
+          schema: {type: integer}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AutomationRuleDryRun"}
+        "400":
+          description: 参数非法（`invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 规则不存在 / 已软删（`automation_rule_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/automation/event-types:
     get:
       tags: [read]
@@ -11638,6 +11688,50 @@ components:
         deleted_at_ms: {type: integer}
         revision: {type: integer}
         changed: {type: boolean}
+
+    AutomationRuleDryRun:
+      type: object
+      required:
+        - project_id
+        - rule_id
+        - rule_name
+        - rule_revision
+        - rule_enabled
+        - dry_run
+        - evaluated_events
+        - matched
+      properties:
+        project_id: {type: string}
+        rule_id: {type: string}
+        rule_name: {type: string}
+        rule_revision: {type: integer}
+        rule_enabled: {type: boolean}
+        dry_run: {type: boolean}
+        evaluated_events: {type: integer}
+        matched:
+          type: array
+          items:
+            type: object
+            required:
+              - event_id
+              - event_action
+              - occurred_at_ms
+              - trigger_matched
+              - condition_result
+              - would_run
+              - skip_reason
+              - actions
+            properties:
+              event_id: {type: integer}
+              event_action: {type: string}
+              occurred_at_ms: {type: integer}
+              trigger_matched: {type: boolean}
+              condition_result: {type: boolean}
+              would_run: {type: boolean}
+              skip_reason: {type: string}
+              actions:
+                type: array
+                items: {type: object}
 
     AutomationEventType:
       type: object

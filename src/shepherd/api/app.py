@@ -313,6 +313,12 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/projects/{projectId}/automation-rules",
         "project_automation_rules",
     ),
+    # 0.7.0 · #432 M2 · 规则只读预览（dry-run）：只评估、不写 run、不动游标、不执行动作
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/automation-rules/{ruleId}/dry-run",
+        "project_automation_rule_dry_run",
+    ),
     RouteSpec(
         "GET",
         "/v1/projects/{projectId}/automation-rules/{ruleId}",
@@ -1217,9 +1223,13 @@ class ApiApp:
                 )
                 _reject_unknown(query, ())
                 return self._workflow_bindings(conn, params.get("projectId", ""))
-            if spec.handler in ("project_automation_rules", "project_automation_rule_detail"):
-                # 0.7.0 · #432 M1：自动化规则配置读面（权限同项目读：非成员 / 项目
-                # 不存在 ⇒ 404，落拒绝审计）。
+            if spec.handler in (
+                "project_automation_rules",
+                "project_automation_rule_detail",
+                "project_automation_rule_dry_run",
+            ):
+                # 0.7.0 · #432 M1/M2：自动化规则配置读面 + 只读预览（权限同项目读：
+                # 非成员 / 项目不存在 ⇒ 404，落拒绝审计）。
                 self._authenticate_project(
                     conn,
                     headers,
@@ -1228,6 +1238,9 @@ class ApiApp:
                     request_id=request_id,
                     action=reads.ACTION_PROJECT_READ,
                 )
+                if spec.handler == "project_automation_rule_dry_run":
+                    _reject_unknown(query, ("event_id", "limit"))
+                    return self._automation_rule_dry_run(conn, params, query)
                 _reject_unknown(query, ())
                 return self._project_automation_rules_route(conn, spec.handler, params)
             if spec.handler == "automation_event_types":
@@ -1328,6 +1341,70 @@ class ApiApp:
                 details={"reason": "automation_rule_not_found"},
             )
         return _json(200, rule)
+
+    def _automation_rule_dry_run(
+        self,
+        conn: sqlite3.Connection,
+        params: dict[str, str],
+        query: dict[str, list[str]],
+    ) -> Response:
+        """``GET /v1/projects/{projectId}/automation-rules/{ruleId}/dry-run``（0.7.0 · #432 M2）。
+
+        **只读预览**：按 :func:`shepherd.flow.automation_runner.dry_run_rule` 评估「这条规则
+        会对哪些事件命中、会执行什么动作」—— **不写 run、不动游标、不执行动作**（可以
+        安全地打到生产库）。
+
+        参数：
+
+        - ``event_id``：只看指定事件（缺省：最近 ``limit`` 条该项目事件）；
+        - ``limit``：最近 N 条，默认 20、上限 100（超出上限按上限截断，不报错）。
+
+        错误：规则不存在 / 已软删 / 属于别的项目 ⇒ 404 ``automation_rule_not_found``（与
+        详情同口径，不泄露存在性）；``event_id`` / ``limit`` 非法 ⇒ 400 ``invalid_argument``。
+        """
+        from shepherd.flow import automation_runner as flow_automation_runner
+
+        project_id = params.get("projectId", "")
+        rule_id = params.get("ruleId", "")
+        raw_event_id = _single(query, "event_id").strip()
+        raw_limit = _single(query, "limit").strip()
+        event_id: int | None = None
+        limit = flow_automation_runner.DRY_RUN_DEFAULT_LIMIT
+        if raw_event_id:
+            try:
+                event_id = int(raw_event_id)
+            except ValueError as exc:
+                raise errors.invalid_argument("invalid_event_id", param="event_id") from exc
+            if event_id <= 0:
+                raise errors.invalid_argument("invalid_event_id", param="event_id")
+        if raw_limit:
+            try:
+                limit = int(raw_limit)
+            except ValueError as exc:
+                raise errors.invalid_argument("invalid_limit", param="limit") from exc
+            if limit <= 0:
+                raise errors.invalid_argument("invalid_limit", param="limit")
+        try:
+            result = flow_automation_runner.dry_run_rule(
+                conn,
+                project_id=project_id,
+                rule_id=rule_id,
+                event_id=event_id,
+                limit=limit,
+            )
+        except LookupError as exc:
+            raise errors.ApiError(
+                code=errors.CODE_AUTOMATION_RULE_NOT_FOUND,
+                http_status=404,
+                details={"reason": "automation_rule_not_found"},
+            ) from exc
+        if event_id is not None and not result.get("evaluated_events"):
+            raise errors.ApiError(
+                code=errors.CODE_AUTOMATION_RULE_NOT_FOUND,
+                http_status=404,
+                details={"reason": "automation_event_not_found", "event_id": event_id},
+            )
+        return _json(200, result)
 
     def _automation_event_types(self) -> Response:
         """``GET /v1/automation/event-types`` —— 事件目录（0.7.0 · #432 M1）。

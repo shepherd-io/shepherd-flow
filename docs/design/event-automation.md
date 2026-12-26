@@ -14,8 +14,8 @@
 |---|---|---|
 | M0 | 数据模型（迁移 067）+ 事件目录 + 规则校验 + 条件求值纯模块 | 已落地 |
 | M1 | 规则**配置面**：6 个 API 端点（清单 / 详情 / 创建 / 修改 / 软删 + 事件目录）、授权与 `workflow:manage`、`Idempotency-Key` + `If-Match` 乐观锁、`start_after_event_id` 激活边界、审计事件 | 已落地（**仅配置面**，无 runner / 无执行） |
-| M2 | runner（event-driven / standalone）+ run log + 租约与游标 + 配置 CLI（`shepherd automation ...`） | 未落地 |
-| M3 | 六个动作的执行（含门禁类 effect 拦截与限流） | 未落地 |
+| M2 | runner（event-driven / standalone）+ run log + 租约与游标 + 配置 CLI（`shepherd automation ...`） | 已落地（runner 核心 + v1 三动作 + dry-run + CLI） |
+| M3 | 六个动作的执行（含门禁类 effect 拦截与限流） | 未落地（剩余三动作 `append_task` / `notify` / `archive`） |
 
 M0 的交付物是**零行为变化**：迁移只加 4 张空表，没有任何调用方读它们；不 seed、
 不回填、不改任何既有表。
@@ -29,6 +29,41 @@ M0 的交付物是**零行为变化**：迁移只加 4 张空表，没有任何�
   与 M2 的 `shepherd automation` CLI（dry-run / run / run-once）共用**同一套**
   入口语法，在 M2 一并交付；M1 不起第二套命令语法，也没有只读 CLI 兜底。
 - 不改 `workflow_*` 表与迁移 067 的列形态；规则不写 `workflow_roles` / `issue_roles`。
+
+**M2 已落地（runner 核心 + 核心三动作 + dry-run + CLI）**：
+
+- **runner 核心**（`flow/automation_runner.py`）：单活 DB 租约 `automation_runner_lease`
+  （lease 名 `automation`）＋ `automation_runner_state` 游标（按 `domain_events.id`
+  升序 batch；首次启动从当前 `max(domain_events.id)` 起步，不重放历史）；规则
+  `start_after_event_id` 边界。`embedded`（网关内嵌守护线程，`deployment.automation.*`，
+  默认 `enabled=true` / `mode=embedded`）与 `standalone`（`shepherd automation run`）
+  共用同一核心与同一租约 —— 同时跑也只有一个在动。
+- **单规则单事务**：动作执行 + `succeeded` run 同事务提交；任一动作失败整笔回滚并
+  在事务外另写一条 `failed` run（v1 不自动重试）；唯一 `(rule_id, event_id)`；失败
+  不拖垮同事件的其他规则。
+- **防循环 / 限流 / 自动停用**：`actor_uid` 以 `automation:` 开头的事件跳过；单规则
+  60/min、项目 300/min 命中 ⇒ 写 `failed` run（`error_code=automation_rate_limited`）
+  且不计失败数；连续失败 5 次自动停用（`disabled_reason=too_many_failures`）并写
+  `automation.rule_disabled` 审计事件，成功清零失败计数（§十）。
+- **自动化主体 `automation:<rule_id>`**（`flow/automation_principal.py`）：命令层独立
+  授权分支；不是项目成员、不继承 `workflow_roles` / `issue_roles`、不冒充 human/owner
+  （`project_role` 恒空）。判据 = 规则存在且启用 + revision 与凭据快照一致 + 动作在
+  规则 `actions` 声明里 + 项目一致 + 命令动作在窄表内（`issue:set_target_version` /
+  `issue:assign` / `task:update_status` / `issue:update`）；无 grant 的同前缀凭据一律
+  拒（`automation_principal_denied`，fail closed）。**规则启用本身就是授权来源**：
+  被启用规则声明的非门禁迁移（`start` / `normal` / `resolve`）按独立 grant 在
+  `task:update_status` 一级通过，不查策略矩阵的 `allowed_roles` / `allow_any_developer`
+  （见 §3.3）；门禁类 effect 仍被 `automation_effect_forbidden` 拒绝（见 §12）。
+- **v1 核心三动作**（`flow/automation_exec.py`）：`set_target_version` / `assign` /
+  `transition`。动作走现有命令层（传外部 `conn`，同事务），不直接写表；`transition`
+  仅允许 `start` / `normal` / `resolve` effect（门禁类 effect ⇒
+  `automation_effect_forbidden`），按目标 Issue 的 `workflow_policy_key` 快照解析迁移
+  边，不回落项目当前 binding。M3 扩展点：`register_action` / `ACTION_HANDLERS`。
+- **dry-run**：`GET /v1/projects/{projectId}/automation-rules/{ruleId}/dry-run` 与
+  `shepherd automation dry-run` —— 只评估、返回匹配与动作计划，不写 run、不动游标、
+  不执行动作。
+- **CLI**：`shepherd automation list|show|create|update|enable|disable|delete|dry-run|run|run-once|status`
+  统一入口（配置写路径走命令层，审计与 revision 同 API）。
 
 ## 二、第一性原理与边界
 
@@ -62,9 +97,16 @@ glob 必须至少命中一个已登记事件；精确名必须已登记。
 
 ### 3.3 动作执行
 
-执行通过既有命令层入口完成（与人类调用同一套授权与事务边界）；自动化执行主体为
-`automation:<rule_id>`，不是 Issue 角色，也不能扩大任何权限 —— 只做命令层本来就
-允许的事。
+执行通过既有命令层入口完成（与人类调用同一套命令层校验与事务边界）；自动化执行主体为
+`automation:<rule_id>`，不是项目成员、不继承项目 / Issue 角色（`project_role` 恒空），
+也不能扩大任何权限 —— 只做规则声明、项目管理员已启用的那件事。
+
+**授权口径（M2 定稿）**：被启用规则声明的**非门禁迁移**（`start` / `normal` /
+`resolve`）以**规则启用本身作为独立 grant** 执行 —— 命令层的 `task:update_status` 一级
+由自动化主体的独立分支通过（等价维护者档），**不再查策略矩阵的 `allowed_roles` /
+`allow_any_developer`**（自动化不是 Issue 角色，没有 `issue_roles` 可匹配）。门禁类
+effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec` 的 effect
+门禁被拒（`automation_effect_forbidden`），命令层也不授权 `issue:gate_decide`（第二道门）。
 
 ### 3.4 runner 游标与单活租约
 
@@ -244,14 +286,14 @@ append-only 终态 run log（不更新、不删除）：
 - `error_code` / `error_message`、`started_at_ms` / `finished_at_ms` / `duration_ms`
 - 唯一 `(rule_id, event_id)`；**不挂外键** —— run 历史比规则 / 项目活得久。
 
-## 十、限流与自动停用（M3）
+## 十、限流与自动停用（M2 已落地）
 
 - 单规则 / 单项目限流命中 ⇒ 该次 run 记 `error_code='automation_rate_limited'`。
 - 连续失败达到阈值（默认 5）⇒ 规则自动停用，`disabled_reason='too_many_failures'`；
   重新启用（0 → 1）清空 `consecutive_failures` / `disabled_reason` 并刷新
   `start_after_event_id`。
 
-## 十一、API 面（M1 已落地 · 仅配置面）
+## 十一、API 面（M1 配置面 + M2 dry-run）
 
 实现：`src/shepherd/api/app.py`（路由与头校验）+ `src/shepherd/flow/commands.py`
 （`create_automation_rule` / `update_automation_rule` / `delete_automation_rule`）+
@@ -260,7 +302,8 @@ append-only 终态 run log（不更新、不删除）：
 
 > **范围**：只做**配置面** —— 规则的读 / 写 / 启停 / 软删与事件目录。**没有 runner、
 > 没有条件求值执行、没有动作执行**（见 §一 的范围红线）；也**没有 CLI**（配置 CLI
-> 由 M2 的 `shepherd automation` CLI 一并交付）。
+> 由 M2 的 `shepherd automation` CLI 一并交付）。M2 在配置面之上加了一条只读
+> `dry-run` 端点（与 `shepherd automation dry-run` 同源）与 runner / 三动作 / CLI，见 §一。
 
 ### 11.1 六个端点
 
@@ -272,6 +315,7 @@ append-only 终态 run log（不更新、不删除）：
 | `PATCH /v1/projects/{projectId}/automation-rules/{ruleId}` | 修改 / 启停（200）；同值 ⇒ `changed=false` | `workflow:manage` |
 | `DELETE /v1/projects/{projectId}/automation-rules/{ruleId}` | 软删除（200）；`{"rule_id", "deleted_at_ms", "revision"}` | `workflow:manage` |
 | `GET /v1/automation/event-types` | 事件目录（可作为 `trigger.events` 的事件 + 动作闭集） | 任意已认证调用者（全局公共目录） |
+| `GET /v1/projects/{projectId}/automation-rules/{ruleId}/dry-run` | **M2** 只读预览（`event_id` / `limit`）：返回匹配与动作计划，不写 run、不动游标、不执行动作 | 项目读（`project:read`） |
 
 - **读面可见性**同项目读：非成员 / 项目不存在 ⇒ 404 `project_not_found`（不区分）。
   读面只投影规则本体（`id` / `project_id` / `name` / `description` / `enabled` /
@@ -332,8 +376,12 @@ append-only 终态 run log（不更新、不删除）：
 
 - 状态 / 角色 / 迁移边 / 门禁策略仍由 0.6 的 `workflow_*` 表与
   `src/shepherd/flow/workflow_config.py` 定义；本机制只**读**它们做引用校验。
-- 规则的 `transition` 走 0.6 的迁移策略（effect / 所需角色 / 允许角色按目标 Issue
-  解析），自动化不绕过、不放宽。
+- 规则的 `transition` 读 0.6 的迁移策略快照（effect 与目标状态按目标 Issue 的
+  `workflow_policy_key` 解析，`normal` 边按稳定 `transition_key` 执行），但**授权来源
+  是规则启用**而不是策略矩阵的 `allowed_roles`：非门禁 effect（`start` / `normal` /
+  `resolve`）由自动化主体独立 grant 在 `task:update_status` 一级通过（见 §3.3），
+  自动化不继承任何项目 / Issue 角色，也不改写它们；门禁类 effect 仍被两道门拒绝
+  （`automation_effect_forbidden` + 命令层不授权 `issue:gate_decide`）。
 - 删除自定义状态 / 角色、删除版本、撤销成员都可能让规则引用悬空：写入前校验 + 删除
   前冲突扫描（5.3）双保险。
 
@@ -349,6 +397,8 @@ python3 scripts/flow-db-migration-audit-001.py
 python -m pytest tests/test_automation_rules_api.py tests/test_api_contract_conformance.py -q
 python -m pytest tests/test_config_facts_table.py -q
 python3 scripts/gen-config-table.py --check
+# M2（runner + 三动作 + dry-run + CLI）
+python -m pytest tests/test_automation_runner.py tests/test_automation_cli.py -q
 ```
 
 - `tests/test_automation_foundation.py` —— 迁移 067 与 `ensure_schema()` DDL 逐字同构、
@@ -367,4 +417,23 @@ python3 scripts/gen-config-table.py --check
   启用 / 停用不动）、同值 `changed=false`、软删不可见、审计事件 `automation.rule_*`、
   校验失败不落库、缺表降级。
 - `tests/test_api_contract_conformance.py` —— 契约操作账本与已接业务路由的一致性
-  （M1 的 6 个操作 / 8 个 schema / 2 个错误码已入账）。
+  （M1 的 6 个操作 / 8 个 schema / 2 个错误码已入账；M2 追加 dry-run 操作与 schema）。
+- `tests/test_automation_runner.py`（M2）—— runner 核心：单活租约与过期接管、游标
+  首次基线 / 重启续跑、`(rule_id, event_id)` 幂等、单规则单事务整笔回滚、failed run
+  不拖垮其他规则、`automation:` 事件跳过（防循环）、限流写 failed run 不执行动作、
+  连续 5 次失败自动停用 + 审计事件 + 成功清零、条件在真实投影上求值、dry-run 只读
+  与门禁 effect 预报、三动作走命令层（`assign` / `transition` / `set_target_version`）、
+  自动化主体授权（无 grant 拒 / revision 不一致 / 未声明动作 / 项目不一致 / 禁用 /
+  门禁命令动作拒绝 / 独立 principal 无项目角色）、策略快照解析（项目当前 binding 不
+  影响老 Issue 的 `workflow_policy_key`；未知策略 key fail closed）、`deployment.automation`
+  embedded / standalone 配置解析；M2-fix 追加：run_id == `automation_runs.id` == 动作幂等键
+  前缀（成功 / 失败 run）、单规则异常隔离（RuntimeError 不阻塞同事件其他规则且游标前进）、
+  `run_forever` 单轮异常不退出、`normal`（自定义迁移）与 `resolve` 两条成功路径 + 审计
+  主体 `automation:<rule_id>`、门禁 effect 仍被拒。
+- `tests/test_automation_cli.py`（M2）—— `shepherd automation` 单一入口：配置全生命周期
+  走命令层（审计与 revision）、非 owner 拒绝、坏 JSON 退出码 2 不落库、`dry-run` 只读、
+  `run-once` 消费事件并生效、`status` 报告游标 / 租约 / run 计数；`--db` 统一（所有子命令
+  同一个库：项目解析 / 读面 / 配置写 / dry-run / delete 不串库）。
+- `tests/test_automation_rules_api.py`（M2 追加）—— `GET .../{ruleId}/dry-run`：
+  返回匹配与动作计划、无副作用（不写 run / 不动游标 / 不改 Issue）、`event_id` /
+  `limit` 校验、权限同项目读、404 `automation_rule_not_found`（含事件不存在）。

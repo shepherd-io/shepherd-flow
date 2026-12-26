@@ -246,6 +246,18 @@ DEFAULT_CONFIG: dict = {
             "enabled": True,
             "max_concurrent": 3,
         },
+        # ── 事件自动化 runner · Event automation runner（0.7.0 · #432 M2）──
+        # 默认开后（与 cron_enabled 同一决策口径）：gateway 进程内的守护线程按
+        # domain_events 游标消费规则（docs/design/event-automation.md §3.4）。
+        # mode=standalone ⇒ 网关**不**起内嵌线程，由 `shepherd automation run` 常驻
+        # 进程消费；两个入口共用同一核心与同一个租约名（automation_runner_lease）。
+        # 不需要自动化能力的部署显式设 enabled=false 即可（关得掉）。
+        "automation": {
+            "enabled": True,
+            "mode": "embedded",
+            "poll_interval": 2.0,
+            "batch_size": 100,
+        },
         # ── knock 消费 · Knock consumer（docs/contracts/a2a-contract.md）──
         # gateway 进程内的 knock 轮询线程：缺省开、30s；enabled=false ⇒ 不起线程。
         "knock": {
