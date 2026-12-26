@@ -241,6 +241,17 @@ ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
     # 0.6.1（#436）· 终态守卫：写库前先调 _guard_not_terminal（done 上的自定义迁移
     # ⇒ already_terminal，判在策略查找之前）
     ("flow/commands.py", "normal_transition"),
+    # 0.7.0 · #434 M5 · 管理员状态纠错（maintainer+ 任意来源状态 → 项目有效状态目录内
+    # 任意状态）：唯一新增的管理员覆盖入口。守卫四件：
+    # ① 权限 maintainer 及以上（issue:correct_status，与 issue:gate_decide 同档；
+    #    own / developer 通道不存在，自动化窄表里也没有它）；
+    # ② 强制 reason（缺 ⇒ reason_required）＋ 目标状态必须在项目当前有效状态目录
+    #    （valid_status_catalog：内置 7 个 + 未软删自定义状态；archived 永不是目标）；
+    # ③ 写库语句自带 ``AND status = ?``（来源状态乐观条件）＋ revision 乐观锁；
+    # ④ 落点可为任意状态（含 archived 行离开归档时清 archived_at），只写
+    #    domain_events（issue.status_corrected）不写 issue_gate_results、不伪造门禁结论；
+    #    状态真变化时同语句 reopen_count += 1（交付快照前进 cycle:N -> N+1）。
+    ("flow/lifecycle_actions.py", "correct_status"),
 }
 
 _ISSUE_STATUS_SQL = re.compile(r"UPDATE issues SET status\s*=")

@@ -116,6 +116,10 @@ ACTION_MIN_ROLE: dict[str, str] = {
     # 036 阶段 4 · 联调 Gate：Flow 角色上的 Integrator（**不是**完成确认人）。
     # 与验收同档（maintainer）：判的是「多角色产出能不能协同工作」，不是自己的活。
     "issue:gate_decide": "maintainer",
+    # 0.7.0 · #434 M5 · 管理员状态纠错：任意来源状态 → 项目当前有效状态目录里的任意状态。
+    # 与门禁判定同档（maintainer / owner，含持该角色的智能体）；不新增权限档，
+    # 不给 own / developer 通道，也不开放给自动化（自动化窄表里没有它）。
+    "issue:correct_status": "maintainer",
     # 绑定 / 停用 Flow：改的是工作结构（阶段树的来源），与派发同档。
     "issue:bind_flow": "maintainer",
     # 归档（可 reopen，未完成目标仍需人类授权）/ 越闸（与验收同档）/ 项目设置

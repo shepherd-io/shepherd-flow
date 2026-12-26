@@ -191,6 +191,8 @@ CODE_SELF_ACCEPTANCE = "self_acceptance"
 CODE_HUMAN_CONFIRMATION_REQUIRED = "human_confirmation_required"
 CODE_HUMAN_OWNER_REQUIRED = "human_owner_required"
 CODE_REASON_REQUIRED = "reason_required"
+#: 0.7.0 · #434 M5 · 状态纠错的目标状态不在项目当前有效状态目录里（或试图纠错到归档）。
+CODE_INVALID_STATUS = "invalid_status"
 CODE_ALREADY_TERMINAL = "already_terminal"
 CODE_INVALID_TRANSITION = "invalid_transition"
 CODE_HUMAN_AUTHORIZATION_REQUIRED = "human_authorization_required"
@@ -505,6 +507,8 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_PHASE_NOT_FOUND,
         CODE_INTERNAL_ERROR,
         CODE_INVALID_ARGUMENT,
+        # 0.7.0 · #434 M5 · 状态纠错的目标状态不在项目当前有效状态目录
+        CODE_INVALID_STATUS,
         CODE_INVALID_CURSOR,
         CODE_OFFSET_NOT_SUPPORTED,
         CODE_NOT_IMPLEMENTED,

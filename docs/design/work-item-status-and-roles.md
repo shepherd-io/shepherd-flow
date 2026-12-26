@@ -316,6 +316,7 @@
 - `PATCH /v1/issues/{issueId}/gate-policy`（0.4.0 · 已落地）：修改 Issue 级 `review_policy` / `qa_policy`（`inherit` / `require` / `skip`），body 带 `reason`；仅项目管理员（`maintainer` / `owner`）；写 `issue.gate_policy_changed`。
 - `POST /v1/issues/{issueId}/assignments` 扩展：body 可带 `reviewer_uid` / `qa_uid`（仅项目管理员），与 `verifier_uid` 同口径落槽位并写 `issue_role_events`。
 - 项目级 `PATCH /v1/projects/{projectId}` 扩展：可设 `review_required` / `qa_required`（布尔，默认 `false`），仅 `maintainer` / `owner`；写 `project.gate_policy_changed`。
+- `POST /v1/issues/{issueId}/status-corrections`（0.7.0 · #434 M5 · 已落地）：**管理员状态纠错** —— 任意来源状态（含 `done`、含 `archived`）→ 项目当前有效状态目录里的任意状态。body 必填 `target_status` + `reason`，可选 `evidence`；仅 `maintainer` / `owner`（`issue:correct_status`，与 `issue:gate_decide` 同档），`developer` / `reporter` ⇒ 403，自动化主体 ⇒ 403 `automation_principal_denied`。**不是 `reopen`**：不走迁移矩阵、不复用任何正常迁移入口；`archived` 永不是目标（`invalid_status`）；目标 == 当前 ⇒ 200 `changed=false`。状态真变化 ⇒ `reopen_count + 1`（快照 `cycle:N -> N+1`）、`revision + 1`、只追加 `issue.status_corrected` 事件 + 一条同名结构化应用日志；不写 `issue_gate_results`、不伪造 pass / rework、不动 `resolved_at_ms` / `verified_at_ms`。详见 §8.14。
 - `PATCH /v1/tasks/{taskId}` / `PATCH /v1/phases/{phaseId}`（0.5.3 · 已落地）：只改 `title`（body 白名单只认它）；`Idempotency-Key` 与 `If-Match` 必填；同值 ⇒ 200 `changed=false`（不涨版本、不写事件）、有变化 ⇒ `revision+1` + `task.updated` / `phase.updated`。Task 权限 = `task:update_status`（maintainer）或 `task:update_own`（own 条件层）；Phase 权限 = `issue:update`（developer 并集创建者本人）。详见 §8.10。
 
 旧的具体动作端点可以保留为 `transitions` 的别名；新客户端只依赖 `available_actions`。
@@ -439,6 +440,7 @@ Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局
 - `review_not_passed`：QA 判定时 Review 既未 `pass` 也未按策略 `skip`。
 - `self_review`：`reviewer_uid` 与经办人同一责任主体。
 - `self_qa`：`qa_uid` 与经办人同一责任主体。
+- `invalid_status`（0.7.0 · #434 M5）：状态纠错的 `target_status` 不在项目当前有效状态目录里（内置 7 个状态，不含 `archived` + 未软删自定义状态），或试图纠错到 `archived`（`archived` 不是状态目录项、永远不是 target）。`allowed` 列出当前有效目录。
 
 ---
 
@@ -506,6 +508,7 @@ Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局
 
 - 状态进入事件：`issue.reviewed`（`resolved -> reviewed`）、`issue.accepted`（`-> accepted`）。
 - 门禁判定事件：`issue.review_passed`、`issue.review_rework`、`issue.qa_passed`、`issue.qa_rework`、`issue.gate_skipped`（payload 带 `gate_key`、`decision`、`decided_by`、`snapshot_ref`、`reason`）。
+- 管理员状态纠错事件（0.7.0 · #434 M5）：`issue.status_corrected` —— 每次有效纠错只追加一条，payload 带 `from_status` / `to_status` / `reason` / `evidence_ref` / `corrected_by` / `authz_action` / `previous_revision` / `revision` / `reopen_count_before` / `reopen_count_after` / `snapshot_before` / `snapshot_after` / `correction`（见 §8.14）。它不是自动化触发目录里的条目。
 - 策略与归属事件：`issue.gate_policy_changed`、`project.gate_policy_changed`（actor、old/new、reason、effective policy）、`issue.first_owner_set`（`first_owner_uid`、`first_owner_at_ms`、`task_id`）。
 
 **事件名迁移（0.1.4）**：`in_progress -> resolved`（`flow.commands.complete`）的正式事件名是
@@ -963,6 +966,47 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
   `removed_role_selections` / `affected_projects`。不留悬挂选择。
 - **不做**：项目本地角色定义、多负责人、权限档、`ROLE_ORDER` 改动、Task 状态机扩展。
 
+### 8.14 管理员状态纠错（0.7.0 · 已落地，#434 M5）
+
+**问题**：状态迁移只往前推（`done` 是唯一终态、不允许任何迁移边），一旦状态记错
+（误点确认 / 误判门禁 / 历史数据修正）就没有合法出口 —— 老办法是手工改库，没有审计、
+没有权限、没有快照，也绕开了「终态不可常规迁移」的守卫。
+
+**方案**：新增**唯一**的管理员覆盖入口，与 `reopen` 并列但语义完全不同 —— 它是**纠错**，
+不是回归流程。**不加迁移、不新增表**（复用 `issues` + `domain_events`）。
+
+- **端点**：`POST /v1/issues/{issueId}/status-corrections`（契约 `IssueStatusCorrection`）。
+- **权限**：`issue:correct_status` = `maintainer` 档（与 `issue:gate_decide` 同档；`owner`
+  同放行）。**没有** own / developer 条件通道 —— `developer` / `reporter` ⇒ 403
+  （`forbidden_role` / `grant_missing`）。**不开放给自动化**：`ALLOWED_COMMAND_ACTIONS`
+  （自动化窄表）里没有这个动作 ⇒ 合法自动化凭据也 403（`automation_principal_denied`
+  / `reason=action_not_allowed`），伪造的 `automation:` 凭据 ⇒ `grant_missing`。
+- **守卫**：`reason` 必填（缺 ⇒ 400 `reason_required`）；`target_status` 必须是项目当前
+  有效状态目录里的 key（内置 7 个状态（不含 `archived`）+ 未软删自定义状态；`deleted_at_ms`
+  非空的不算）⇒ 否则 400 `invalid_status`（`allowed` 列出当前目录）。`archived` 不是状态
+  目录项、永远不是纠错目标 —— 归档 / 出归档走既有 archive / reopen 语义。
+- **幂等 / 乐观锁**：目标 == 当前状态 ⇒ 200 `changed=false`：不写库、不写事件、不前进快照、
+  不涨 `revision`。否则同一 UPDATE 里 `status = target`、`reopen_count = reopen_count + 1`
+  （写谓词带 `AND status = <旧状态>`）、`revision = revision + 1`；`If-Match` 过期 ⇒ 409
+  `version_conflict`；`Idempotency-Key` 重放 ⇒ 只落一条事件。
+- **快照**：状态真变化 ⇒ 交付快照前进 `cycle:N -> cycle:N+1`。旧 `skipped` / `pass` 结论
+  仍留在 `issue_gate_results`（只追加），但它们绑的是旧快照 ⇒ 不套到新状态上；纠错到
+  `resolved` 后照常走 Review → QA → 完成确认（新快照是干净的）。
+- **不动的东西**：不写 `issue_gate_results`、不伪造 `pass` / `rework`、不自动补
+  `reviewer_uid` / `qa_uid` / `verifier_uid`、不改写 Task / Flow / 版本；不清空也不回填
+  `resolved_at_ms` / `verified_at_ms`（历史是历史）。离开归档时清 `archived_at`，
+  `archived_from_status` / `archive_reason` / `archived_by` 保留。
+- **审计**：只追加一条 `domain_events`（`action = issue.status_corrected`，`before_rev` /
+  `after_rev` 带版本），payload 固定字段：`from_status` / `to_status` / `reason` /
+  `evidence_ref` / `corrected_by` / `authz_action` / `previous_revision` / `revision` /
+  `reopen_count_before` / `reopen_count_after` / `snapshot_before` / `snapshot_after` /
+  `correction: true`。同时写一条同源结构化应用日志（logger `shepherd.flow.lifecycle_actions`，
+  `issue.status_corrected <json>`），供运维检索。
+- **不改的东西**：`transitions/reopen` 对 `done` 仍 409 `already_terminal`（#436 守卫原样）；
+  不新增迁移文件；`available_actions` 清单不变（纠错是管理员动作，不是状态级可选项）。
+- **写入者登记**：`lifecycle_actions.correct_status` 已登记进
+  `tests/test_flow_reopen_guard.py::ISSUE_STATUS_WRITERS`（带守卫四条理由）。
+
 ## 九、验收标准
 
 - 需求与 Bug 各自绑定独立生命周期家族；修改需求生命周期不影响 Bug。
@@ -994,6 +1038,7 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 - Issue `resolved` 前所有 Task 必须 `resolved` 或历史 `done`，且所有必需联调 Gate 已 `pass`。
 - Issue 列表按 `status`、`assignee_uid`、`verifier_uid`、`include_archived` 过滤稳定。
 - 历史 `done`、`archived` 不被新校验误伤。
+- 管理员（`maintainer` / `owner`）可通过 `POST /v1/issues/{issueId}/status-corrections` 把任意状态（含 `done` / `archived`）纠错到有效状态目录里的任意状态：`reason` 必填、`target_status` 非法 ⇒ `invalid_status`、目标 == 当前 ⇒ `changed=false`、状态真变化 ⇒ `reopen_count + 1` + `revision + 1` + 一条 `issue.status_corrected` 事件（不动门禁结论、不动 `resolved_at_ms` / `verified_at_ms`）；`developer` / `reporter` / 自动化 ⇒ 403；`done` 上 `transitions/reopen` 仍 `already_terminal`。
 
 ---
 
@@ -1001,6 +1046,6 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 
 - **历史 `archived` 映射**：当前生产库 119 条，49 条任务全完成、65 条部分完成、5 条无任务。是先只读 `legacy_archived` 等人工分类，还是按任务完成度批量映射？本文建议前者，至少不把部分完成算成 `done`。
 - **未完成工作项的人工收口**：`done` 是终态、归档是另一个显式动作（`done ≠ archived`），未完成项不能靠“归档”伪装完成。是新增 `cancelled` 状态，还是只做可见性归档、不改状态？
-- **`done -> reopen`**：本文不提供常规路径；回归应新建工作项并引用原单。如果实际需要特批重开，要定义审计和权限。
+- **`done -> reopen`**：本文不提供常规路径；回归应新建工作项并引用原单。如果实际需要特批重开，要定义审计和权限。——**已定案（0.7.0 · #434 M5）**：不改常规路径，新增管理员**状态纠错**入口 `POST /v1/issues/{issueId}/status-corrections`（`maintainer` 档 + 强制 `reason` + 只追加 `issue.status_corrected` 审计事件，见 §8.14）；常规 `transitions/reopen` 对 `done` 仍 `already_terminal`。
 - **Task 历史 `done` 的展示**：读模型显示“已收口”还是“已解决”？新流程不再写任务级 `done`。
 - **`team` 的 `human_confirm` 例外**：当前设计完全不允许；如果确需例外，必须单独审批并记录，不能只改配置。

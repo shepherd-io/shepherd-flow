@@ -2727,6 +2727,95 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/issues/{issueId}/status-corrections:
+    post:
+      tags: [lifecycle]
+      summary: 管理员状态纠错（0.7.0 · #434 M5）
+      description: |
+        **唯一**的管理员覆盖入口：把一条 Issue 从**任意**来源状态（含终态 `done`、
+        含 `archived`）纠正到项目当前有效状态目录里的**任意**状态。
+
+        这不是 `reopen`：不按状态迁移矩阵走、不复用任何正常迁移入口，也不做「先
+        reopen 再迁移」的组合。语义：
+
+        - 权限固定在 `maintainer` 及以上（`issue:correct_status`；`owner` 同样放行）；
+          `reporter` / `developer` ⇒ 403；自动化主体（`automation:`）⇒ 403
+          `automation_principal_denied` —— 自动化窄表里没有这个动作。
+        - `reason` **必填**（缺 ⇒ 400 `reason_required`）。
+        - `target_status` 必须是项目当前有效状态目录里的 key（内置 7 个状态（不含
+          `archived`）+ 未软删自定义状态）⇒ 否则 400 `invalid_status`；`archived` 不是
+          状态目录项、永远不是纠错目标（归档 / 恢复走既有 archive / reopen 语义）。
+        - 目标状态 == 当前状态 ⇒ 200 `changed=false`：不写库、不写事件、不前进快照。
+        - 状态真的变化：`status = target_status`、`reopen_count += 1`（交付快照
+          `cycle:N -> cycle:N+1`，旧 `skipped` / `pass` 结论不套到新状态上）、
+          `revision += 1`；`resolved_at_ms` / `verified_at_ms` 不清空不回填；
+          离开归档时清 `archived_at`（归档审计字段保留）。
+        - 不写 `issue_gate_results`、不伪造 `pass` / `rework`、不自动补 `reviewer_uid` /
+          `qa_uid`、不改写 Task / Flow / 版本。纠错到 `resolved` 之后由正常流程与读面
+        按真实门禁结论展示。
+        - 审计：只追加一条 `domain_events`（`action = issue.status_corrected`，payload
+          带 `from_status` / `to_status` / `reason` / `evidence_ref` / `corrected_by` /
+          `authz_action` / `reopen_count_before` / `reopen_count_after` /
+          `snapshot_before` / `snapshot_after`），并写一条同源的结构化应用日志
+        `issue.status_corrected {json}`。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_status, reason]
+              properties:
+                target_status:
+                  type: string
+                  description: 项目当前有效状态目录里的状态 key（如 `open` / `in_progress` / `resolved` / `done` 或自定义状态）
+                reason:
+                  type: string
+                  description: 纠错原因（必填；缺 ⇒ 400 `reason_required`）
+                evidence:
+                  oneOf:
+                    - type: object
+                      additionalProperties: true
+                    - type: string
+                  description: 证据引用 / 摘要（落事件 payload 的 `evidence_ref`；不传全文）
+                expected_revision:
+                  type: integer
+                  minimum: 0
+                  description: 可选 · 条件版本（与 `If-Match` 等价，至少一个；都给必须一致，不一致 ⇒ 400 invalid_argument）
+      responses:
+        "200":
+          description: 纠错已落库（或幂等重放）；`changed=false` 表示目标状态 == 当前状态
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueStatusCorrection"}
+        "400":
+          description: 参数非法 / 缺原因 / 目标状态不在有效状态目录（invalid_argument / reason_required / invalid_status）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 调用方低于 maintainer / 自动化主体（forbidden_role / grant_missing / automation_principal_denied）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 不存在（story_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 版本冲突（version_conflict）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/issues/{issueId}/review:
     post:
       tags: [lifecycle]
@@ -7365,6 +7454,8 @@ components:
             - reason_required
             - already_terminal
             - invalid_transition
+            # 0.7.0 · #434 M5 · 状态纠错的目标状态不在项目当前有效状态目录（或试图纠错到 archived）
+            - invalid_status
             - human_authorization_required
             # 0.4.0 · 054 · Issue 级 Review / QA 门禁
             - reviewer_uid_required
@@ -9331,6 +9422,28 @@ components:
         reason: {type: string}
         reopen_count: {type: integer}
         revision: {type: integer}
+
+    IssueStatusCorrection:
+      type: object
+      description: >-
+        管理员状态纠错（`POST /v1/issues/{issueId}/status-corrections`，0.7.0 · #434 M5）
+        的回执。`status` 是落点状态；`changed=false` 表示目标状态 == 当前状态（没写库、
+        没写事件、没前进快照）。
+      properties:
+        issue_id: {type: string}
+        story_id: {type: string}
+        status: {type: string, description: 落点状态（= 请求的 target_status）}
+        previous_status: {type: string, description: 纠错前的来源状态}
+        changed: {type: boolean}
+        reason: {type: string, description: 纠错原因（回执回显）}
+        evidence_ref:
+          type: string
+          description: 证据引用 / 摘要（`evidence` 归一化后的单行文本；没传则是空串）
+        corrected_by: {type: string, description: 生效的纠正人 uid（maintainer / owner 或 acting_as 生效身份）}
+        authz_action: {type: string, description: 本次授权动作，固定 `issue:correct_status`}
+        reopen_count: {type: integer, description: 纠错后的 reopen_count（状态变化时 +1，快照前进）}
+        snapshot_ref: {type: string, description: 纠错后的交付快照（cycle:<reopen_count>）}
+        revision: {type: integer, description: 纠错后的 revision}
 
     IssueGateDecisionList:
       type: object

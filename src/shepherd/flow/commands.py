@@ -246,6 +246,8 @@ _IDEM_PATH = {
     "update_automation_rule": "flow.commands.update_automation_rule",
     "delete_automation_rule": "flow.commands.delete_automation_rule",
     "normal_transition": "flow.commands.normal_transition",
+    # 0.7.0 · #434 M5 · 管理员状态纠错（maintainer+；任意来源 → 有效目录内任意状态）
+    "correct_issue_status": "flow.commands.correct_issue_status",
     # Issue 内容 / 类型编辑（#43 + #47）：改 title / content / type
     "update_issue": "flow.commands.update_issue",
     "update_project": "flow.commands.update_project",
@@ -411,6 +413,8 @@ _REQUIRED_TABLES = {
         "project_members",
         "domain_events",
     ),
+    # 0.7.0 · #434 M5 · Issue 状态纠错：不改表 / 不新增迁移；状态目录表可缺（回落内置 7 个）
+    "correct_issue_status": ("issues", "project_members", "domain_events"),
     # 0.4.0（054）· Issue 级 Review / QA 门禁判定：结论表必须已迁出
     "gate_decision": ("issues", "project_members", "issue_gate_results"),
     # Issue 编辑：读 / 写 ``issues`` 本体 + 项目角色判定 + 审计流水
@@ -910,6 +914,8 @@ _HTTP_STATUS: dict[str, int] = {
     flow_lifecycle.CODE_REVIEWER_UID_REQUIRED: 409,
     flow_lifecycle.CODE_QA_UID_REQUIRED: 409,
     flow_lifecycle.CODE_REVIEW_NOT_PASSED: 409,
+    # 0.7.0 · #434 M5 · Issue 状态纠错（maintainer+）：目标状态不在有效状态目录 ⇒ 400
+    flow_lifecycle.CODE_INVALID_STATUS: 400,
     # 0.6.0 · #407 M1b · 状态迁移策略引擎
     status_policy.CODE_FORBIDDEN_ROLE: 403,
     status_policy.CODE_WORKFLOW_CONFIG_INVALID: 409,
@@ -12594,6 +12600,130 @@ def verify(
                 revision=int(data.get("revision") or current),
             )
             _idem_finish(conn, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑦a 0.7.0 · #434 M5 · 管理员状态纠错（maintainer+ 任意状态 → 有效目录内任意状态）
+# ══════════════════════════════════════════════════════════════════════════
+
+def correct_issue_status(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    target_status: str,
+    reason: str = "",
+    evidence: Any = None,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """Issue 状态纠错（``POST /v1/issues/{issueId}/status-corrections``）。
+
+    判定与写入都在 :func:`shepherd.flow.lifecycle_actions.correct_status`
+    （本函数不写 SQL）：纠错**不是** ``reopen``，不按迁移矩阵走、不复用任何正常
+    迁移入口，它是唯一新增的管理员覆盖入口。
+
+    权限面：项目 ``maintainer`` 及以上（``issue:correct_status``；``owner`` 同样放行），
+    ``reporter`` / ``developer`` ⇒ 403（``forbidden_role`` / ``grant_missing``）；
+    自动化主体 ⇒ 拒（自动化窄表 ``ALLOWED_COMMAND_ACTIONS`` 里没有这个动作，
+    ``automation_principal_denied``）。``reason`` 必填（缺 ⇒ 400 ``reason_required``）；
+    ``target_status`` 不在当前有效状态目录 ⇒ 400 ``invalid_status``。
+    """
+    issue_s = str(issue_id or "").strip()
+    if not issue_s:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填")
+    target_s = str(target_status or "").strip().lower()
+    if not target_s:
+        return _fail(CODE_INVALID_ARGUMENT, "target_status 必填", field="target_status")
+    reason_s = str(reason or "").strip()
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "correct_issue_status")
+            if broken is not None:
+                return broken
+            story, outcome = _read_story_ref(work, issue_s)
+            if story is None:
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"issue={_story_not_found_text(issue_s, outcome)}",
+                )
+            story_s = str(story["id"] or issue_s)
+            project = subjects.project_of_story(work, story_s)
+            # 纠错只开给 maintainer 及以上（含 owner）；自动化主体走 automation_principal
+            # 分支，窄表里没有 ``issue:correct_status`` ⇒ 一律拒（403）。
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project,
+                action=flow_lifecycle.AUTHZ_CORRECT_STATUS,
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+
+            idem, early = _idem_begin(
+                work,
+                credential,
+                "correct_issue_status",
+                {
+                    "issue_id": story_s,
+                    "target_status": target_s,
+                    "reason": reason_s,
+                    "evidence": evidence,
+                },
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(story)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+
+            try:
+                data = flow_lifecycle.correct_status(
+                    work,
+                    story_s,
+                    target_status=target_s,
+                    reason=reason_s,
+                    actor_uid=subject.uid,
+                    actor_owner_uid=subject.owner_uid,
+                    actor_kind=subject.kind,
+                    actor_audit_uid=subject.audit_uid,
+                    project_role=subject.project_role,
+                    effective_uid=_effective_uid(subject),
+                    evidence=evidence,
+                    expected_revision=current,
+                    authz_action=flow_lifecycle.AUTHZ_CORRECT_STATUS,
+                    now_ms=now,
+                )
+            except flow_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
+
+            data = dict(data)
+            data["issue_id"] = story_s
+            data["story_id"] = story_s
+            data["request_id"] = request_id
+            result = CommandResult(
+                True,
+                "",
+                200,
+                data,
+                revision=int(data.get("revision") or current),
+            )
+            _idem_finish(work, credential, idem, result)
             return result
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))

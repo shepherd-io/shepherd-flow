@@ -39,6 +39,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 from typing import Any, Mapping
@@ -52,6 +53,9 @@ from . import issue_gates
 from . import lifecycle_policy
 from . import status_policy
 from . import subjects
+from . import workflow_config
+
+logger = logging.getLogger(__name__)
 
 # ── 状态名（默认生命周期版本的 state_key；历史 done/archived 兼容）──────────
 
@@ -94,6 +98,8 @@ CODE_SELF_ACCEPTANCE = "self_acceptance"
 CODE_HUMAN_CONFIRMATION_REQUIRED = "human_confirmation_required"
 CODE_HUMAN_OWNER_REQUIRED = "human_owner_required"
 CODE_REASON_REQUIRED = "reason_required"
+#: 0.7.0 · #434 M5：状态纠错的目标状态不在项目当前有效状态目录里（或试图纠错到归档）。
+CODE_INVALID_STATUS = "invalid_status"
 #: 归属不可得（经办人没登记 / 验收任一方 owner 查不到）—— fail closed。
 CODE_OWNER_UNKNOWN = "owner_unknown"
 #: 非终态提前归档但没有人类授权（智能体不能自己收口未了结的工作项）。
@@ -109,6 +115,10 @@ ACTION_STARTED = "issue.started"
 #: 0.4.0（054）· 状态进入事件：`resolved -> reviewed` / `-> accepted`。
 ACTION_REVIEWED = "issue.reviewed"
 ACTION_ACCEPTED = "issue.accepted"
+#: 0.7.0 · #434 M5 · 管理员状态纠错（maintainer+ 任意状态 → 项目有效状态；强制 reason + 审计）。
+ACTION_STATUS_CORRECTED = "issue.status_corrected"
+#: 状态纠错唯一授权的动作（maintainer 及以上；记进事件 payload 的 ``authz_action``）。
+AUTHZ_CORRECT_STATUS = "issue:correct_status"
 
 # ── 054（0.4.0）· Issue 级门禁拒绝码（转发 issue_gates 的字面量，一处定义）────
 CODE_REVIEWER_UID_REQUIRED = issue_gates.CODE_REVIEWER_UID_REQUIRED
@@ -597,7 +607,7 @@ def _emit(
     payload: dict[str, Any],
     now_ms: int,
     audit_actor_uid: str = "",
-) -> None:
+) -> int | None:
     """写一条 Issue 级审计事件（不提交事务）。
 
     ``actor_uid`` 是**生效身份**（授权/任务条件的判定对象，0.5.3 · #393）；
@@ -610,7 +620,7 @@ def _emit(
     body = dict(payload)
     if real and real != effective:
         body.setdefault("effective_uid", effective)
-    events.append(
+    return events.append(
         events.DomainEvent(
             action=action,
             resource_type=events.RESOURCE_TYPE_ISSUE,
@@ -1513,6 +1523,227 @@ def gate_decision(
     }
 
 
+# ── ②b2 管理员状态纠错（0.7.0 · #434 M5）──────────────────────────────────
+
+def valid_status_catalog(conn: sqlite3.Connection | None) -> tuple[str, ...]:
+    """当前有效状态目录的 key 列表（内置 7 个 + 未软删的自定义状态）。
+
+    真源是 :func:`workflow_config.list_statuses`（老库缺表 ⇒ 内置 7 个）；
+    这里只投影 key，并**显式去掉 ``archived``** —— 归档不是纠错的目标状态
+    （归档 / 恢复走既有 archive / reopen 语义）。``closed`` 不在目录里，自然被拒。
+    """
+    try:
+        rows = workflow_config.list_statuses(conn)
+    except sqlite3.Error:
+        rows = []
+    keys = [str(item.get("key") or "").strip().lower() for item in rows]
+    return tuple(key for key in keys if key and key != STATUS_ARCHIVED)
+
+
+def correct_status(
+    conn: sqlite3.Connection,
+    story_id: str,
+    *,
+    target_status: str,
+    reason: str,
+    actor_uid: str,
+    actor_owner_uid: str = "",
+    actor_kind: str = "",
+    actor_audit_uid: str = "",
+    project_role: str = "",
+    effective_uid: str = "",
+    evidence: Any = None,
+    expected_revision: int | None = None,
+    authz_action: str = AUTHZ_CORRECT_STATUS,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """管理员状态纠错：**任意来源状态 → 项目当前有效的任意状态**（0.7.0 · #434 M5）。
+
+    纠错不是 ``reopen``：它不按状态迁移矩阵走，也不复用任何正常迁移入口。
+    它是**唯一**新增的管理员覆盖入口，固定 ``maintainer`` 及以上、强制 ``reason``、
+    强制审计（只追加 ``domain_events``，事件动作 :data:`ACTION_STATUS_CORRECTED`）。
+
+    语义（设计《#434 状态纠错方案 v3》§三）：
+
+    - 来源状态任意：含 ``done``，以及 ``status='archived'`` 的归档行（离开归档时清
+      ``archived_at``，``archived_from_status`` / ``archive_reason`` 等审计字段保留）；
+    - 目标状态必须是项目当前有效状态目录里的 key（内置 7 个 + 未软删自定义状态）；
+      ``archived`` 永远不是目标；合法但等于当前状态 ⇒ ``changed=False``（不写库、
+      不写事件、不前进快照）；
+    - 状态真的变化时：``status = target_status``、``reopen_count += 1``（交付快照
+      ``cycle:N -> cycle:N+1``，避免旧 ``skipped`` / ``pass`` 套到新状态上）、
+      ``revision += 1``；不清空 / 不回填 ``resolved_at_ms`` / ``verified_at_ms``；
+    - 不写 ``issue_gate_results``、不伪造 pass / rework、不自动补 reviewer / qa、
+      不改写 Task / Flow / 版本 —— 纠正到 ``resolved`` 之后由正常流程与读面按真实
+      门禁结论展示。
+
+    Raises:
+        LifecycleError: ``story_not_found`` / ``invalid_argument`` /
+            ``reason_required`` / ``invalid_status`` / ``forbidden_role`` /
+            ``version_conflict``。
+    """
+    sid = str(story_id or "").strip()
+    if not sid:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "story_id 必填")
+    actor = str(actor_uid or "").strip()
+    if not actor:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "actor_uid 必填（状态纠错必须有主体）")
+    target = str(target_status or "").strip().lower()
+    if not target:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "target_status 必填")
+    why = str(reason or "").strip()
+    if not why:
+        raise LifecycleError(CODE_REASON_REQUIRED, "状态纠错必须给出原因（reason）")
+    if not _is_maintainer_role(project_role):
+        raise LifecycleError(
+            authz.CODE_FORBIDDEN_ROLE,
+            "状态纠错只对项目 maintainer 及以上开放",
+            project_role=str(project_role or ""),
+            required_role="maintainer",
+        )
+
+    row = _require_row(conn, sid)
+    status = _status_of(row)
+    catalog = valid_status_catalog(conn)
+    if target not in catalog:
+        raise LifecycleError(
+            CODE_INVALID_STATUS,
+            f"目标状态不在当前有效状态目录里：{target!r}",
+            target_status=target,
+            allowed=list(catalog),
+        )
+    current_rev = _check_expected_revision(row, expected_revision, sid=sid)
+    reopen_before = _int(row, "reopen_count")
+    snapshot_before = issue_gates.snapshot_ref_of(row)
+    effective = str(effective_uid or "").strip() or actor
+    when = int(now_ms if now_ms is not None else guard.now_ms())
+
+    if target == status:
+        return {
+            "story_id": sid,
+            "issue_id": sid,
+            "status": status,
+            "from_status": status,
+            "to_status": target,
+            "previous_status": status,
+            "changed": False,
+            "reason": why,
+            "evidence_ref": "",
+            "corrected_by": effective,
+            "authz_action": str(authz_action or AUTHZ_CORRECT_STATUS),
+            "reopen_count": reopen_before,
+            "reopen_count_before": reopen_before,
+            "reopen_count_after": reopen_before,
+            "snapshot_before": snapshot_before,
+            "snapshot_ref": snapshot_before,
+            "revision": current_rev,
+        }
+
+    evidence_ref = _evidence_ref(evidence)
+
+    columns = guard.table_columns(conn, "issues")
+    sets: list[str] = []
+    params: list[Any] = [target]
+    if "archived_at" in columns:
+        # 离开归档：清 archived_at；归档审计字段（archived_from_status 等）保留。
+        sets.append("archived_at = NULL")
+    if "reopen_count" in columns:
+        # 状态变化 ⇒ 交付快照前进（旧 skipped / pass 不套到纠错后的状态上）。
+        sets.append("reopen_count = reopen_count + 1")
+    _apply_update(
+        conn,
+        sid,
+        # 状态字面量写的是占位符：目标是数据（项目状态目录里的任意 key），
+        # 不是固定落点。这条语句仍是「写 issues.status」的入口，登记在
+        # tests/test_flow_reopen_guard.py::ISSUE_STATUS_WRITERS。
+        statement="UPDATE issues SET status = ?",
+        sets=sets,
+        params=params,
+        expected_status=status,
+        expected_revision=current_rev if "revision" in columns else None,
+    )
+    new_rev = current_rev + 1 if "revision" in columns else current_rev
+    reopen_after = reopen_before + (1 if "reopen_count" in columns else 0)
+    snapshot_after = f"cycle:{reopen_after}"
+    event_id = _emit(
+        conn,
+        action=ACTION_STATUS_CORRECTED,
+        sid=sid,
+        actor_uid=effective,
+        actor_kind=actor_kind,
+        owner_uid=str(actor_owner_uid or "").strip(),
+        project_id=_text(row, "project_id"),
+        before_rev=current_rev,
+        after_rev=new_rev,
+        payload={
+            "from_status": status,
+            "to_status": target,
+            "reason": why,
+            "evidence_ref": evidence_ref,
+            "corrected_by": effective,
+            "authz_action": str(authz_action or AUTHZ_CORRECT_STATUS),
+            "previous_revision": current_rev,
+            "revision": new_rev,
+            "reopen_count_before": reopen_before,
+            "reopen_count_after": reopen_after,
+            "snapshot_before": snapshot_before,
+            "snapshot_after": snapshot_after,
+            "correction": True,
+        },
+        now_ms=when,
+        audit_actor_uid=actor_audit_uid,
+    )
+    # 结构化应用日志（运维检索用）：一条 JSON 行，字段与事件 payload 同源。
+    logger.info(
+        "issue.status_corrected %s",
+        json.dumps(
+            {
+                "action": ACTION_STATUS_CORRECTED,
+                "issue_id": sid,
+                "project_id": _text(row, "project_id"),
+                "from_status": status,
+                "to_status": target,
+                "reason": why,
+                "evidence_ref": evidence_ref,
+                "corrected_by": effective,
+                "authz_action": str(authz_action or AUTHZ_CORRECT_STATUS),
+                "previous_revision": current_rev,
+                "revision": new_rev,
+                "reopen_count_before": reopen_before,
+                "reopen_count_after": reopen_after,
+                "snapshot_before": snapshot_before,
+                "snapshot_after": snapshot_after,
+                "correction": True,
+                "event_id": event_id,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
+    return {
+        "story_id": sid,
+        "issue_id": sid,
+        "status": target,
+        "from_status": status,
+        "to_status": target,
+        "previous_status": status,
+        "changed": True,
+        "reason": why,
+        "evidence_ref": evidence_ref,
+        "corrected_by": effective,
+        "authz_action": str(authz_action or AUTHZ_CORRECT_STATUS),
+        "reopen_count": reopen_after,
+        "reopen_count_before": reopen_before,
+        "reopen_count_after": reopen_after,
+        "snapshot_before": snapshot_before,
+        "snapshot_ref": snapshot_after,
+        "snapshot_after": snapshot_after,
+        "event_id": event_id,
+        "revision": new_rev,
+    }
+
+
 # ── ②c 当前负责人（只读投影，不落独立表）──────────────────────────────────
 
 def _slot_projection(uid: str, role: str) -> dict[str, Any]:
@@ -1859,12 +2090,15 @@ __all__ = [
     "ACTION_REOPENED",
     "ACTION_REVIEWED",
     "ACTION_STARTED",
+    "ACTION_STATUS_CORRECTED",
+    "AUTHZ_CORRECT_STATUS",
     "AUTO_ARCHIVE_STATUSES",
     "CODE_ALREADY_TERMINAL",
     "CODE_HUMAN_AUTHORIZATION_REQUIRED",
     "CODE_HUMAN_CONFIRMATION_REQUIRED",
     "CODE_HUMAN_OWNER_REQUIRED",
     "CODE_INVALID_ARGUMENT",
+    "CODE_INVALID_STATUS",
     "CODE_INVALID_TRANSITION",
     "CODE_NOT_VERIFIER",
     "CODE_OWNER_UNKNOWN",
@@ -1887,6 +2121,7 @@ __all__ = [
     "TERMINAL_STATUSES",
     "archive_issue",
     "confirm_done",
+    "correct_status",
     "current_responsible",
     "current_responsible_for",
     "effective_completion_policy",
@@ -1896,4 +2131,5 @@ __all__ = [
     "PRE_TERMINAL_STATUSES",
     "reopen_resolved",
     "start_issue",
+    "valid_status_catalog",
 ]
