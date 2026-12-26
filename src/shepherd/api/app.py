@@ -43,6 +43,7 @@ from shepherd.flow import agent_run_messages as run_messages
 from shepherd.flow import agent_run_routes
 from shepherd.flow import agent_wake_inbox as wake_inbox
 from shepherd.flow import commands as flow_commands
+from shepherd.flow import automation_config as flow_automation_config
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import pagination
 from shepherd.flow import grant_ceiling
@@ -306,6 +307,19 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/projects/{projectId}/workflow-roles",
         "project_workflow_roles",
     ),
+    # 0.7.0 · #432 M1 · 事件自动化规则配置读面（项目内规则清单 / 单条规则详情）
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/automation-rules",
+        "project_automation_rules",
+    ),
+    RouteSpec(
+        "GET",
+        "/v1/projects/{projectId}/automation-rules/{ruleId}",
+        "project_automation_rule_detail",
+    ),
+    # 0.7.0 · #432 M1 · 自动化事件目录（全局公共目录，任意已认证调用者；只读）
+    RouteSpec("GET", "/v1/automation/event-types", "automation_event_types"),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -756,6 +770,24 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "set_project_role_selection",
         body_required=True,
     ),
+    # 0.7.0 · #432 M1 · 事件自动化规则配置（创建 / 修改或启停 / 软删）
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/automation-rules",
+        "create_automation_rule",
+        body_required=True,
+    ),
+    RouteSpec(
+        "PATCH",
+        "/v1/projects/{projectId}/automation-rules/{ruleId}",
+        "update_automation_rule",
+        body_required=True,
+    ),
+    RouteSpec(
+        "DELETE",
+        "/v1/projects/{projectId}/automation-rules/{ruleId}",
+        "delete_automation_rule",
+    ),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -1185,6 +1217,25 @@ class ApiApp:
                 )
                 _reject_unknown(query, ())
                 return self._workflow_bindings(conn, params.get("projectId", ""))
+            if spec.handler in ("project_automation_rules", "project_automation_rule_detail"):
+                # 0.7.0 · #432 M1：自动化规则配置读面（权限同项目读：非成员 / 项目
+                # 不存在 ⇒ 404，落拒绝审计）。
+                self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_PROJECT_READ,
+                )
+                _reject_unknown(query, ())
+                return self._project_automation_rules_route(conn, spec.handler, params)
+            if spec.handler == "automation_event_types":
+                # 0.7.0 · #432 M1：自动化事件目录 —— 全局公共目录（与 ``/v1/workflow``
+                # 同口径：任意已认证调用者；它不是某个项目的数据）。
+                self._authenticate(conn, headers)
+                _reject_unknown(query, ())
+                return self._automation_event_types()
             if spec.handler == "project_workflow_roles":
                 # 0.6.0 · #419：项目角色启用选择读面（权限同项目读：非成员 / 不存在 ⇒ 404）
                 self._authenticate_project(
@@ -1245,6 +1296,47 @@ class ApiApp:
         里引用了不可用角色的项，显式暴露不静默忽略）。
         """
         return _json(200, workflow_config.project_workflow_roles_view(conn, project_id))
+
+    # -- 0.7.0 | #432 M1 | 事件自动化规则配置（读面）--
+
+    def _project_automation_rules_route(
+        self,
+        conn: sqlite3.Connection,
+        handler: str,
+        params: dict[str, str],
+    ) -> Response:
+        """``GET /v1/projects/{projectId}/automation-rules`` 与单条详情（0.7.0 · #432 M1）。
+
+        权限在调用方按项目读（``project:read``）校验。只投影规则本体（读侧函数在
+        :mod:`shepherd.flow.automation_config`）：
+
+        - 清单：``{"project_id", "items"}`` —— 只含未软删规则，按 ``created_at_ms, id``
+          升序（读面确定性）；缺表（067 之前）⇒ 空清单，不 500；
+        - 详情：规则视图；不存在 / 已软删 / 属于别的项目 ⇒ 404
+          ``automation_rule_not_found``（对外不区分，不泄露存在性）。
+        """
+        project_id = params.get("projectId", "")
+        if handler == "project_automation_rules":
+            return _json(200, flow_automation_config.list_rules(conn, project_id))
+        rule = flow_automation_config.get_rule(
+            conn, project_id, params.get("ruleId", "")
+        )
+        if rule is None:
+            raise errors.ApiError(
+                code=errors.CODE_AUTOMATION_RULE_NOT_FOUND,
+                http_status=404,
+                details={"reason": "automation_rule_not_found"},
+            )
+        return _json(200, rule)
+
+    def _automation_event_types(self) -> Response:
+        """``GET /v1/automation/event-types`` —— 事件目录（0.7.0 · #432 M1）。
+
+        数据源只有 :func:`shepherd.flow.automation_events.catalog`（经
+        :func:`shepherd.flow.automation_config.event_catalog`），不手抄第二套目录 ——
+        目录漂移会让「校验通过的事件」与「能配出来的事件」分家。
+        """
+        return _json(200, flow_automation_config.event_catalog())
 
     def _issue_workflow(
         self,
@@ -1521,6 +1613,94 @@ class ApiApp:
         )
         return self._command_result(
             request, credential, result, _PROJECT_ROLE_SELECTION_RESULT_FIELDS
+        )
+
+    # -- 0.7.0 | #432 M1 | 事件自动化规则配置（写面）--
+
+    @staticmethod
+    def _require_automation_write_headers(request: WriteRequest) -> None:
+        """自动化规则配置写入：与 0.6 全局配置**同一套**头要求。
+
+        ``Idempotency-Key``（写操作必须可重放）与 ``If-Match``（读一版改一版，
+        缺了就是覆盖写）两个头都必填 —— 缺 ``If-Match`` 不当作「不校验版本」。
+        """
+        ApiApp._require_workflow_write_headers(request)
+
+    def _create_automation_rule(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/projects/{projectId}/automation-rules``（201）。
+
+        body：``name`` / ``description`` / ``enabled`` / ``trigger`` / ``condition`` /
+        ``actions``；校验（含 0.6 引用校验）、权限（``workflow:manage``，最低
+        maintainer / owner）、幂等、审计全在命令层
+        （:func:`shepherd.flow.commands.create_automation_rule`）。校验失败 ⇒ 400
+        ``automation_rule_invalid``（``details.reason`` / ``details.field``）。
+        ``If-Match`` 对新规则是 ``rev=0``（给别的值 ⇒ 409 ``version_conflict``）。
+        """
+        self._require_automation_write_headers(request)
+        result = flow_commands.create_automation_rule(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            payload=dict(request.body or {}),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AUTOMATION_RULE_RESULT_FIELDS
+        )
+
+    def _update_automation_rule(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/projects/{projectId}/automation-rules/{ruleId}``（200）。
+
+        body：``RULE_INPUT_FIELDS`` 的**子集**（同值 PATCH ⇒ 200 ``changed=false``）；
+        语义是整体重新校验（补丁叠到当前规则上重跑校验）。``If-Match`` 必须是当前
+        ``revision``（不符 ⇒ 409 ``version_conflict``，不落库）；不存在 / 已软删 ⇒
+        404 ``automation_rule_not_found``。启用（0→1）刷新激活边界并清空失败计数。
+        """
+        self._require_automation_write_headers(request)
+        result = flow_commands.update_automation_rule(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            rule_id=request.path_params.get("ruleId", ""),
+            payload=dict(request.body or {}),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AUTOMATION_RULE_RESULT_FIELDS
+        )
+
+    def _delete_automation_rule(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``DELETE /v1/projects/{projectId}/automation-rules/{ruleId}``（200）。
+
+        软删除（写 ``deleted_at_ms`` + ``revision + 1``）：**不碰** ``automation_runs``，
+        run 历史保留（§9.2）。无请求体；``If-Match`` 必须是当前 revision（不符 ⇒ 409），
+        不存在 / 已软删 ⇒ 404 ``automation_rule_not_found``。
+        """
+        self._require_automation_write_headers(request)
+        result = flow_commands.delete_automation_rule(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            rule_id=request.path_params.get("ruleId", ""),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _AUTOMATION_RULE_DELETE_FIELDS
         )
 
     def _identity_lookup(self, query: dict[str, list[str]], request_id: str) -> Response:
@@ -7455,6 +7635,15 @@ _PROJECT_ROLE_SELECTION_RESULT_FIELDS: tuple[str, ...] = (
 )
 #: 项目策略绑定 upsert 的 200 schema。
 _WORKFLOW_BINDING_RESULT_FIELDS: tuple[str, ...] = ("binding", "revision", "changed")
+#: 0.7.0 · #432 M1 · 自动化规则写操作（创建 / 修改 / 启停）的 200 schema。
+_AUTOMATION_RULE_RESULT_FIELDS: tuple[str, ...] = ("rule", "revision", "changed")
+#: 0.7.0 · #432 M1 · 自动化规则软删的 200 schema（规则本体已不可见，回 id + 删除时刻）。
+_AUTOMATION_RULE_DELETE_FIELDS: tuple[str, ...] = (
+    "rule_id",
+    "deleted_at_ms",
+    "revision",
+    "changed",
+)
 
 _TRANSITION_FIELDS: tuple[str, ...] = (
     "action",
@@ -7760,6 +7949,15 @@ _SUBSCRIPTION_CODES: frozenset[str] = frozenset(
     }
 )
 
+#: 0.7.0 · #432 M1 · 事件自动化规则配置拒绝码（状态码取 ``commands._HTTP_STATUS``）：
+#: 400 校验失败（``details.reason`` / ``details.field``）/ 404 规则不存在或已软删。
+_AUTOMATION_RULE_CODES: frozenset[str] = frozenset(
+    {
+        flow_commands.CODE_AUTOMATION_RULE_INVALID,
+        flow_commands.CODE_AUTOMATION_RULE_NOT_FOUND,
+    }
+)
+
 #: 0.3.0 · S1a · agent run 生命周期拒绝码（404 不存在/不可见；409 stale_attempt；
 #: 400 provider_unsupported）—— 状态码同样取 ``commands._HTTP_STATUS`` 的单表。
 _AGENT_RUN_CODES: frozenset[str] = frozenset(
@@ -8047,6 +8245,11 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(
             code=code, http_status=flow_commands.http_status_for(code), details=details
         )
+    if code in _AUTOMATION_RULE_CODES:
+        # 0.7.0 · #432 M1：自动化规则配置码（400 校验失败 / 404 不存在或已软删）
+        return errors.ApiError(
+            code=code, http_status=flow_commands.http_status_for(code), details=details
+        )
     # 批次 D：交付 / 验收资源不存在（404 与「不支持这个动作」严格区分）
     if code == flow_commands.CODE_DELIVERY_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_DELIVERY_NOT_FOUND, http_status=404)
@@ -8097,6 +8300,8 @@ _WRITE_RESOURCE_PARAMS: tuple[tuple[str, str], ...] = (
     ("runId", "run"),
     ("claimId", "claim"),
     ("subscriptionId", "subscription"),
+    # 0.7.0 · #432 M1 · 自动化规则（路径参数 `ruleId`）
+    ("ruleId", "automation_rule"),
     ("issueId", "issue"),
     ("storyId", "story"),
     # 0.6.0 · #407 M1c · 全局工作流配置的资源键（路径参数 `key` / `policyKey`）
@@ -8203,6 +8408,10 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "set_project_workflow_binding": ApiApp._set_project_workflow_binding,
     # 0.6.0 · #419 · 项目自定义角色启用选择
     "set_project_role_selection": ApiApp._set_project_role_selection,
+    # 0.7.0 · #432 M1 · 事件自动化规则配置（创建 / 修改或启停 / 软删）
+    "create_automation_rule": ApiApp._create_automation_rule,
+    "update_automation_rule": ApiApp._update_automation_rule,
+    "delete_automation_rule": ApiApp._delete_automation_rule,
     # 054（0.4.0）· Issue 级 Review / QA 门禁判定
     "issue_review": ApiApp._issue_review,
     "issue_qa": ApiApp._issue_qa,

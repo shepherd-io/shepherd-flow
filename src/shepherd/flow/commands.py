@@ -74,6 +74,10 @@ from shepherd.flow import agent_branch_discard
 from shepherd.flow import agent_run_context, agent_run_handoff, agent_run_lifecycle, agent_run_messages, agent_run_routes
 from shepherd.flow import agent_wake_inbox
 from shepherd.flow import authz, events, gate, gate_results, idempotency, subjects
+from shepherd.flow import automation_config
+from shepherd.flow import automation_errors
+from shepherd.flow import automation_refs
+from shepherd.flow import automation_rules as automation_rule_model
 from shepherd.flow import business_line as business_line_store
 from shepherd.flow import claim_identity as claim_identity_store
 from shepherd.flow import claim_lease_expiry as claim_lease_store
@@ -117,6 +121,9 @@ CODE_WORKFLOW_NOT_FOUND = workflow_config.CODE_WORKFLOW_NOT_FOUND
 CODE_ROLE_IN_USE = role_selection.CODE_ROLE_IN_USE
 #: 0.6.0 · #419 · 分配 / 应用了未选中（或业务线不适用）的角色 ⇒ 409。
 CODE_ROLE_NOT_SELECTED_IN_PROJECT = role_selection.CODE_ROLE_NOT_SELECTED_IN_PROJECT
+#: 0.7.0 · #432 M1 · 事件自动化规则配置（码的真源在 ``flow/automation_errors.py``）
+CODE_AUTOMATION_RULE_INVALID = automation_errors.CODE_AUTOMATION_RULE_INVALID
+CODE_AUTOMATION_RULE_NOT_FOUND = automation_errors.CODE_AUTOMATION_RULE_NOT_FOUND
 CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
 CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
 CODE_PROJECT_NOT_FOUND = "project_not_found"
@@ -231,6 +238,10 @@ _IDEM_PATH = {
     "set_project_workflow_binding": "flow.commands.set_project_workflow_binding",
     # 0.6.0 · #419 · 项目自定义角色启用选择
     "set_project_role_selection": "flow.commands.set_project_role_selection",
+    # 0.7.0 · #432 M1 · 事件自动化规则配置（创建 / 修改 / 软删）
+    "create_automation_rule": "flow.commands.create_automation_rule",
+    "update_automation_rule": "flow.commands.update_automation_rule",
+    "delete_automation_rule": "flow.commands.delete_automation_rule",
     "normal_transition": "flow.commands.normal_transition",
     # Issue 内容 / 类型编辑（#43 + #47）：改 title / content / type
     "update_issue": "flow.commands.update_issue",
@@ -425,6 +436,10 @@ _REQUIRED_TABLES = {
     "delete_project": ("projects", "project_members", "issues", "domain_events"),
     # 0.5.0 · #317 4B · 内核事件订阅定义（表由 059 建；只存策略，不存投递游标）
     "create_subscription": ("project_members", "domain_events", "event_subscriptions"),
+    # 0.7.0 · #432 M1 · 事件自动化规则配置（表由 067 建）
+    "create_automation_rule": ("automation_rules", "domain_events"),
+    "update_automation_rule": ("automation_rules", "domain_events"),
+    "delete_automation_rule": ("automation_rules", "domain_events"),
     "update_subscription": ("project_members", "domain_events", "event_subscriptions"),
     "pause_subscription": ("project_members", "domain_events", "event_subscriptions"),
     "resume_subscription": ("project_members", "domain_events", "event_subscriptions"),
@@ -742,6 +757,9 @@ _HTTP_STATUS: dict[str, int] = {
     # 0.6.0 · #419 · 项目角色选择（冲突族）
     CODE_ROLE_IN_USE: 409,
     CODE_ROLE_NOT_SELECTED_IN_PROJECT: 409,
+    # 0.7.0 · #432 M1 · 事件自动化规则配置（校验失败 400 / 不存在 404）
+    CODE_AUTOMATION_RULE_INVALID: 400,
+    CODE_AUTOMATION_RULE_NOT_FOUND: 404,
     CODE_SELF_ACCEPTANCE_DENIED: 403,
     CODE_OWNER_UNKNOWN: 403,
     CODE_GATE_BLOCKED: 409,
@@ -19596,19 +19614,555 @@ _ROLE_LEGACY_SLOT: dict[str, str] = {
 }
 
 
+# ── 事件自动化规则配置（0.7.0 · #432 M1）───────────────────────────────────
+
+#: 规则输入字段（创建 / 修改请求体允许的键；与 ``automation_rules.RULE_INPUT_FIELDS``
+#: 同源 —— 两处各写一份就会「校验拒绝的字段 API 却允许传」）。
+AUTOMATION_RULE_INPUT_FIELDS = automation_rule_model.RULE_INPUT_FIELDS
+
+
+def _automation_rule_fail(exc: automation_errors.AutomationRuleError) -> CommandResult:
+    """规则配置校验失败 ⇒ ``automation_rule_invalid``（400）+ 结构化 detail。
+
+    ``details.reason`` 是稳定机读码、``details.field`` 是字段路径（§5.2 / §11.3）——
+    原样从 :class:`AutomationRuleError` 带出，调用方不必解析 message。
+    """
+    return _fail(
+        exc.code or CODE_AUTOMATION_RULE_INVALID, exc.message, **exc.to_detail()
+    )
+
+
+def _automation_rule_event(
+    conn: sqlite3.Connection,
+    action: str,
+    rule_id: str,
+    *,
+    subject: subjects.Subject,
+    operation: str,
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+    revision: int,
+    project_id: str,
+    extra: dict[str, Any] | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    now_ms: int = 0,
+) -> int | None:
+    """自动化规则配置审计事件（设计 §8）：``automation.rule_*`` / ``automation_rule``。
+
+    payload 恒含 ``operation`` / ``before`` / ``after`` / ``revision`` / ``actor``；
+    操作者身份走 :func:`_emit` 的 subject / acting_as 机制（``actor_uid`` 记真实
+    操作者，代理调用另带 ``effective_uid``）。
+    """
+    payload: dict[str, Any] = {
+        "operation": operation,
+        "before": before,
+        "after": after,
+        "revision": revision,
+        "actor": subject.uid,
+    }
+    if extra:
+        payload.update(extra)
+    return _emit(
+        conn,
+        action,
+        automation_rule_model.RESOURCE_TYPE_AUTOMATION_RULE,
+        rule_id,
+        subject=subject,
+        project_id=project_id,
+        before_rev=revision - 1 if revision > 0 else None,
+        after_rev=revision,
+        payload=payload,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        now_ms=now_ms,
+    )
+
+
+def _automation_rule_changed_fields(
+    current: dict[str, Any], validated: automation_rule_model.ValidatedRule
+) -> list[str]:
+    """规则**内容**字段里哪些真的变了（``name`` / ``description`` / ``trigger`` /
+    ``condition`` / ``actions``）。
+
+    比的是**规范化序列化**（与落库同一口径）：字段顺序不同但语义相同的条件 /
+    动作不算变化 ⇒ 同值 PATCH 走 ``changed=false``，不涨 revision、不写事件。
+    """
+    changed: list[str] = []
+    if str(current.get("name") or "") != validated.name:
+        changed.append("name")
+    if str(current.get("description") or "") != validated.description:
+        changed.append("description")
+    if automation_rule_model.dumps_trigger(
+        current.get("trigger") or {}
+    ) != automation_rule_model.dumps_trigger(validated.trigger):
+        changed.append("trigger")
+    if automation_rule_model.dumps_condition(
+        current.get("condition") or {}
+    ) != automation_rule_model.dumps_condition(validated.condition):
+        changed.append("condition")
+    if automation_rule_model.dumps_actions(
+        current.get("actions") or []
+    ) != automation_rule_model.dumps_actions(validated.actions):
+        changed.append("actions")
+    return changed
+
+
+def create_automation_rule(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    payload: Any,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """创建项目级自动化规则（``POST /v1/projects/{projectId}/automation-rules``，201）。
+
+    口径（设计 §5.1 / §5.2 / §11.3）：
+
+    - **权限**：``workflow:manage``（最低 maintainer / owner，含持该角色的智能体，
+      ``acting_as`` 与 owner 天花板原样生效；非成员 404 / developer 403）；
+    - **校验**：``automation_rules.validate_rule_input``（trigger / condition / actions
+      + :class:`ProjectReferenceChecker` 的 0.6 引用校验，一次跑全），失败 400
+      ``automation_rule_invalid`` + ``details.reason`` / ``details.field``，**不落库**；
+    - **revision**：新建即 ``revision=1``；``If-Match`` 必须是 ``rev=0``
+      （给别的值 ⇒ 409 ``version_conflict``）；
+    - **启用边界**：``start_after_event_id = max(domain_events.id)``（§5.1：不对创建前
+      的历史事件补跑）；
+    - **审计**：``automation.rule_created``（``resource_type=automation_rule``；
+      payload before/after/revision/actor）；
+    - **幂等**：同一 ``Idempotency-Key`` 重放直接回放首次响应，不新建第二条规则。
+    """
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填")
+    if expected_revision is not None and int(expected_revision) != 0:
+        return _fail(
+            CODE_VERSION_CONFLICT,
+            f"新建规则必须用 If-Match: rev=0（收到 rev={expected_revision}）",
+            current_revision=0,
+        )
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "create_automation_rule")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(
+                credential, work, now_ms=now, project_id=project_s
+            )
+            if denied is not None:
+                return denied
+            idem, early = _idem_begin(
+                work,
+                credential,
+                "create_automation_rule",
+                {"project_id": project_s, "payload": payload},
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+            try:
+                validated = automation_rule_model.validate_rule_input(
+                    payload,
+                    checker=automation_refs.ProjectReferenceChecker(work, project_s),
+                )
+            except automation_errors.AutomationRuleError as exc:
+                return _automation_rule_fail(exc)
+            trigger_json, condition_json, actions_json = (
+                automation_rule_model.dumps_rule_components(validated)
+            )
+            rule_id = automation_rule_model.new_rule_id()
+            start_after = automation_rule_model.activate_cursor(work)
+            work.execute(
+                "INSERT INTO automation_rules (id, project_id, name, description, enabled,"
+                " rule_revision, trigger_json, condition_json, actions_json,"
+                " start_after_event_id, disabled_reason, consecutive_failures, created_by,"
+                " created_at_ms, updated_by, updated_at_ms, deleted_at_ms)"
+                " VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, '', 0, ?, ?, ?, ?, NULL)",
+                (
+                    rule_id,
+                    project_s,
+                    validated.name,
+                    validated.description,
+                    1 if validated.enabled else 0,
+                    trigger_json,
+                    condition_json,
+                    actions_json,
+                    start_after,
+                    subject.uid,
+                    now,
+                    subject.uid,
+                    now,
+                ),
+            )
+            after = automation_config.get_rule(work, project_s, rule_id) or {}
+            _automation_rule_event(
+                work,
+                automation_rule_model.ACTION_RULE_CREATED,
+                rule_id,
+                subject=subject,
+                operation="create",
+                before=None,
+                after=after,
+                revision=1,
+                project_id=project_s,
+                extra={"start_after_event_id": start_after},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {"rule": after, "revision": 1, "changed": True},
+                revision=1,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.Error as exc:
+        return _fail(CODE_INTERNAL_ERROR, f"规则写入被存储层拒绝：{exc}")
+
+
+def update_automation_rule(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    rule_id: str,
+    payload: Any,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """修改 / 启停项目级自动化规则（``PATCH .../automation-rules/{ruleId}``）。
+
+    - body 是 :data:`RULE_INPUT_FIELDS` 的子集（未知字段 ⇒ 400 ``unknown_field``）；
+      语义是**整体重新校验**（``merge_rule_patch``：把补丁叠到当前规则上重跑
+      trigger / condition / actions + 0.6 引用校验），不是局部放过；
+    - **revision 乐观锁**：``If-Match: "rev=N"`` 必须等于当前 ``rule_revision``，
+      否则 409 ``version_conflict``；不存在 / 已软删 ⇒ 404 ``automation_rule_not_found``；
+    - **同值**（内容与 ``enabled`` 都没变）⇒ 200 ``changed=false``，不涨 revision、
+      不写事件；
+    - **启用（0→1）**：清空 ``disabled_reason`` / ``consecutive_failures`` 并刷新
+      ``start_after_event_id = max(domain_events.id)``；**内容修改**（name / description /
+      trigger / condition / actions 任一变化）也刷新边界 —— 避免改完规则追溯旧事件；
+      1→0（停用）只改 ``enabled``，不动边界；
+    - **审计**：内容变化写 ``automation.rule_updated``；0→1 写 ``automation.rule_enabled``；
+      1→0 写 ``automation.rule_disabled``（内容与启停同时变 ⇒ 两条事件同一 revision，
+      先 updated 再 enabled / disabled）。
+    """
+    project_s = str(project_id or "").strip()
+    rule_s = str(rule_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填")
+    if not rule_s:
+        return _fail(CODE_INVALID_ARGUMENT, "rule_id 必填")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_automation_rule")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(
+                credential, work, now_ms=now, project_id=project_s
+            )
+            if denied is not None:
+                return denied
+            current = automation_config.get_rule(work, project_s, rule_s)
+            if current is None:
+                return _fail(
+                    CODE_AUTOMATION_RULE_NOT_FOUND,
+                    f"自动化规则不存在或已删除：{rule_s}",
+                    rule_id=rule_s,
+                )
+            # 幂等在版本检查**之前**：重放同一把键必须回放首次的 200，而不是被
+            # 自己刚涨过的 revision 判成 409 version_conflict。
+            idem, early = _idem_begin(
+                work,
+                credential,
+                "update_automation_rule",
+                {"project_id": project_s, "rule_id": rule_s, "payload": payload},
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+            try:
+                validated = automation_rule_model.merge_rule_patch(
+                    current,
+                    payload,
+                    checker=automation_refs.ProjectReferenceChecker(work, project_s),
+                )
+            except automation_errors.AutomationRuleError as exc:
+                return _automation_rule_fail(exc)
+            current_revision = int(current["revision"])
+            _expected, conflict = _expected_revision_or(expected_revision, current_revision)
+            if conflict is not None:
+                return conflict
+            changed_fields = _automation_rule_changed_fields(current, validated)
+            enabling = automation_rule_model.is_enable_transition(
+                bool(current["enabled"]), validated.enabled
+            )
+            disabling = bool(current["enabled"]) and not validated.enabled
+            if not changed_fields and not enabling and not disabling:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"rule": current, "revision": current_revision, "changed": False},
+                    revision=current_revision,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+            new_revision = current_revision + 1
+            start_after = int(current["start_after_event_id"])
+            if changed_fields or enabling:
+                # 内容修改或重新启用都刷新激活边界：新边界之后的事件才触发（§5.1）。
+                start_after = automation_rule_model.activate_cursor(work)
+            disabled_reason = str(current["disabled_reason"])
+            consecutive = int(current["consecutive_failures"])
+            if enabling:
+                disabled_reason = ""
+                consecutive = 0
+            trigger_json, condition_json, actions_json = (
+                automation_rule_model.dumps_rule_components(validated)
+            )
+            cursor = work.execute(
+                "UPDATE automation_rules SET name = ?, description = ?, enabled = ?,"
+                " rule_revision = ?, trigger_json = ?, condition_json = ?, actions_json = ?,"
+                " start_after_event_id = ?, disabled_reason = ?, consecutive_failures = ?,"
+                " updated_by = ?, updated_at_ms = ?"
+                " WHERE id = ? AND project_id = ? AND rule_revision = ?"
+                " AND deleted_at_ms IS NULL",
+                (
+                    validated.name,
+                    validated.description,
+                    1 if validated.enabled else 0,
+                    new_revision,
+                    trigger_json,
+                    condition_json,
+                    actions_json,
+                    start_after,
+                    disabled_reason,
+                    consecutive,
+                    subject.uid,
+                    now,
+                    rule_s,
+                    project_s,
+                    current_revision,
+                ),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {current_revision} 已被其他写入推进",
+                    current_revision=current_revision,
+                )
+            after = automation_config.get_rule(work, project_s, rule_s) or {}
+            if changed_fields:
+                _automation_rule_event(
+                    work,
+                    automation_rule_model.ACTION_RULE_UPDATED,
+                    rule_s,
+                    subject=subject,
+                    operation="update",
+                    before=current,
+                    after=after,
+                    revision=new_revision,
+                    project_id=project_s,
+                    extra={"changed_fields": changed_fields},
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            if enabling:
+                _automation_rule_event(
+                    work,
+                    automation_rule_model.ACTION_RULE_ENABLED,
+                    rule_s,
+                    subject=subject,
+                    operation="enable",
+                    before=current,
+                    after=after,
+                    revision=new_revision,
+                    project_id=project_s,
+                    extra={
+                        "changed_fields": ["enabled"],
+                        "start_after_event_id": start_after,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            elif disabling:
+                _automation_rule_event(
+                    work,
+                    automation_rule_model.ACTION_RULE_DISABLED,
+                    rule_s,
+                    subject=subject,
+                    operation="disable",
+                    before=current,
+                    after=after,
+                    revision=new_revision,
+                    project_id=project_s,
+                    extra={"changed_fields": ["enabled"]},
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"rule": after, "revision": new_revision, "changed": True},
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.Error as exc:
+        return _fail(CODE_INTERNAL_ERROR, f"规则写入被存储层拒绝：{exc}")
+
+
+def delete_automation_rule(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    rule_id: str,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """软删除项目级自动化规则（``DELETE .../automation-rules/{ruleId}``）。
+
+    - 写 ``deleted_at_ms`` + ``rule_revision + 1``（**不物理删行**）；**不碰
+      ``automation_runs``** —— run 历史比规则活得久（§9.2）；
+    - 不存在 / 已软删 ⇒ 404 ``automation_rule_not_found``（删除后不可恢复启用）；
+    - ``If-Match`` 必须是当前 revision（否则 409 ``version_conflict``）；
+    - 审计：``automation.rule_deleted``（before=删除前视图，after 带 ``deleted_at_ms``）。
+    """
+    project_s = str(project_id or "").strip()
+    rule_s = str(rule_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填")
+    if not rule_s:
+        return _fail(CODE_INVALID_ARGUMENT, "rule_id 必填")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "delete_automation_rule")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(
+                credential, work, now_ms=now, project_id=project_s
+            )
+            if denied is not None:
+                return denied
+            current = automation_config.get_rule(work, project_s, rule_s)
+            if current is None:
+                return _fail(
+                    CODE_AUTOMATION_RULE_NOT_FOUND,
+                    f"自动化规则不存在或已删除：{rule_s}",
+                    rule_id=rule_s,
+                )
+            idem, early = _idem_begin(
+                work,
+                credential,
+                "delete_automation_rule",
+                {"project_id": project_s, "rule_id": rule_s},
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+            current_revision = int(current["revision"])
+            _expected, conflict = _expected_revision_or(expected_revision, current_revision)
+            if conflict is not None:
+                return conflict
+            new_revision = current_revision + 1
+            cursor = work.execute(
+                "UPDATE automation_rules SET deleted_at_ms = ?, rule_revision = ?,"
+                " updated_by = ?, updated_at_ms = ?"
+                " WHERE id = ? AND project_id = ? AND rule_revision = ?"
+                " AND deleted_at_ms IS NULL",
+                (now, new_revision, subject.uid, now, rule_s, project_s, current_revision),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {current_revision} 已被其他写入推进",
+                    current_revision=current_revision,
+                )
+            row_after = work.execute(
+                "SELECT * FROM automation_rules WHERE id = ? AND project_id = ?",
+                (rule_s, project_s),
+            ).fetchone()
+            after = automation_rule_model.rule_from_row(row_after) if row_after else None
+            _automation_rule_event(
+                work,
+                automation_rule_model.ACTION_RULE_DELETED,
+                rule_s,
+                subject=subject,
+                operation="delete",
+                before=current,
+                after=after,
+                revision=new_revision,
+                project_id=project_s,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "rule_id": rule_s,
+                    "deleted_at_ms": now,
+                    "revision": new_revision,
+                    "changed": True,
+                },
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.Error as exc:
+        return _fail(CODE_INTERNAL_ERROR, f"规则删除被存储层拒绝：{exc}")
+
+
 __all__ = [
+    "CODE_AUTOMATION_RULE_INVALID",
+    "CODE_AUTOMATION_RULE_NOT_FOUND",
+    "AUTOMATION_RULE_INPUT_FIELDS",
     "CODE_INVALID_WORKFLOW_CONFIG",
     "CODE_WORKFLOW_NOT_FOUND",
     "WORKFLOW_ACTION_MANAGE",
+    "create_automation_rule",
     "create_workflow_policy",
     "create_workflow_role",
     "create_workflow_status",
+    "delete_automation_rule",
     "delete_workflow_role",
     "delete_workflow_status",
     "normal_transition",
     "set_project_role_selection",
     "set_project_workflow_binding",
     "set_workflow_role_preset",
+    "update_automation_rule",
     "update_workflow_policy",
     "update_workflow_role",
     "update_workflow_status",

@@ -13,12 +13,22 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | M0 | 数据模型（迁移 067）+ 事件目录 + 规则校验 + 条件求值纯模块 | 已落地 |
-| M1 | 规则 CRUD 的 API / CLI 与授权、启用游标、审计事件 | 未落地 |
-| M2 | runner（event-driven / standalone）+ run log + 租约与游标 | 未落地 |
+| M1 | 规则**配置面**：6 个 API 端点（清单 / 详情 / 创建 / 修改 / 软删 + 事件目录）、授权与 `workflow:manage`、`Idempotency-Key` + `If-Match` 乐观锁、`start_after_event_id` 激活边界、审计事件 | 已落地（**仅配置面**，无 runner / 无执行） |
+| M2 | runner（event-driven / standalone）+ run log + 租约与游标 + 配置 CLI（`shepherd automation ...`） | 未落地 |
 | M3 | 六个动作的执行（含门禁类 effect 拦截与限流） | 未落地 |
 
 M0 的交付物是**零行为变化**：迁移只加 4 张空表，没有任何调用方读它们；不 seed、
 不回填、不改任何既有表。
+
+**M1 的范围红线（只做配置面）**：
+
+- 只落**规则的读 / 写 / 启停 / 软删**与**事件目录**（§十一）。**不含 runner、
+  不含条件求值执行、不含动作执行** —— 配好的规则当前没有任何进程消费
+  （`automation_runs` 仍是空表），条件 DSL 与动作闭集仍只有 M0 的纯模块与校验。
+- **M1 不含 CLI**。配置 CLI（`shepherd automation list|create|update|enable|disable|delete`）
+  与 M2 的 `shepherd automation` CLI（dry-run / run / run-once）共用**同一套**
+  入口语法，在 M2 一并交付；M1 不起第二套命令语法，也没有只读 CLI 兜底。
+- 不改 `workflow_*` 表与迁移 067 的列形态；规则不写 `workflow_roles` / `issue_roles`。
 
 ## 二、第一性原理与边界
 
@@ -154,10 +164,11 @@ glob 必须至少命中一个已登记事件；精确名必须已登记。
 
 - 规则、条件引用的状态 / 角色 / 版本 / 成员全部按项目隔离：版本必须属于同一项目，
   成员资格来自 `project_members`，状态 / 角色来自全局目录。
-- 0.6 删除自定义状态 / 角色前调用
-  `automation_refs.find_rule_ids_referencing`；命中未删除规则 ⇒ 409
-  `automation_reference_conflict`（`rule_ids` 列表）。本机制不改 0.6 删除命令本身，
-  只在 M1 接线时调用。
+- 0.6 删除自定义状态 / 角色前的冲突扫描 `automation_refs.find_rule_ids_referencing`
+  已经存在（纯模块，可单测），**但 M1 尚未把它接进 0.6 的删除命令** —— 目前
+  生效的只有写入前引用校验（`ProjectReferenceChecker`，`create` / `update` 都跑）。
+  「删掉一个仍被规则引用的状态 / 角色」在扫描接线之前不会被 `automation_reference_conflict`
+  （409）挡住，属于已知缺口，接线留给后续里程碑；本机制不改 0.6 删除命令本身。
 
 ## 六、条件 DSL
 
@@ -240,21 +251,82 @@ append-only 终态 run log（不更新、不删除）：
   重新启用（0 → 1）清空 `consecutive_failures` / `disabled_reason` 并刷新
   `start_after_event_id`。
 
-## 十一、API 面（M1 规划）
+## 十一、API 面（M1 已落地 · 仅配置面）
 
-### 11.1 端点轮廓
+实现：`src/shepherd/api/app.py`（路由与头校验）+ `src/shepherd/flow/commands.py`
+（`create_automation_rule` / `update_automation_rule` / `delete_automation_rule`）+
+`src/shepherd/flow/automation_config.py`（只读投影）+ `src/shepherd/api/errors.py`
+（2 个错误码）。契约：`docs/contracts/api-v1.yaml`（6 操作 / 8 schema / 2 错误码）。
 
-- `GET /v1/projects/{projectId}/automation-rules`（列表）
-- `POST /v1/projects/{projectId}/automation-rules`（创建）
-- `GET /v1/automation/event-types`（事件目录）
+> **范围**：只做**配置面** —— 规则的读 / 写 / 启停 / 软删与事件目录。**没有 runner、
+> 没有条件求值执行、没有动作执行**（见 §一 的范围红线）；也**没有 CLI**（配置 CLI
+> 由 M2 的 `shepherd automation` CLI 一并交付）。
+
+### 11.1 六个端点
+
+| 方法与路径 | 用途 | 权限 |
+|---|---|---|
+| `GET /v1/projects/{projectId}/automation-rules` | 规则清单（未软删，按 `created_at_ms, id` 升序）；`{"project_id", "items"}` | 项目读（`project:read`，成员可读） |
+| `POST /v1/projects/{projectId}/automation-rules` | 新建规则（201）；`{"rule", "revision", "changed"}` | `workflow:manage`（最低 maintainer / owner，含智能体） |
+| `GET /v1/projects/{projectId}/automation-rules/{ruleId}` | 单条规则详情（规则视图本体） | 项目读（`project:read`） |
+| `PATCH /v1/projects/{projectId}/automation-rules/{ruleId}` | 修改 / 启停（200）；同值 ⇒ `changed=false` | `workflow:manage` |
+| `DELETE /v1/projects/{projectId}/automation-rules/{ruleId}` | 软删除（200）；`{"rule_id", "deleted_at_ms", "revision"}` | `workflow:manage` |
+| `GET /v1/automation/event-types` | 事件目录（可作为 `trigger.events` 的事件 + 动作闭集） | 任意已认证调用者（全局公共目录） |
+
+- **读面可见性**同项目读：非成员 / 项目不存在 ⇒ 404 `project_not_found`（不区分）。
+  读面只投影规则本体（`id` / `project_id` / `name` / `description` / `enabled` /
+  `revision` / `trigger` / `condition` / `actions` / `start_after_event_id` /
+  `disabled_reason` / `consecutive_failures` / 创建与更新信息），**不返回 run 历史**。
+  `revision` 取 `rule_revision` 列（与 0.6 配置读面同名）⇒ 读到的值可直接回填
+  `If-Match`。
+- **写权限**走与 0.6 全局配置同一条 gate（`workflow:manage`，action 复用既有
+  `task:manage` 授权范围，不新增权限档）：`acting_as` 的生效身份与 owner 天花板原样
+  生效；非成员 404，developer / reporter 403 `forbidden_role`。
+- **降级**：缺表（067 未装）⇒ 清单 200 + 空数组、详情 404 `automation_rule_not_found`
+  （不 500）。
+- 事件目录与配置校验**同源**（`automation_events.catalog()`，经
+  `automation_config.event_catalog()`），客户端不需手抄第二套目录。
+
+### 11.2 `Idempotency-Key` / `If-Match` / 边界刷新
+
+- **`Idempotency-Key` 必填**：三个写端点都要（含无请求体的 DELETE）；缺 ⇒ 400
+  `invalid_argument`（`details.reason=idempotency_key_required`）。同一把键重放
+  直接回放首次响应（含状态码），不新建第二条规则、不重复改写；幂等登记在版本检查
+  之前 —— 重放不会被自己刚涨过的 revision 判成 409。
+- **`If-Match: "rev=N"` 必填**：缺 ⇒ 400 `invalid_argument`（`reason=if_match_required`），
+  不可解析 ⇒ `reason=if_match_invalid`。
+  - 新建：必须是 `rev=0`，给别的值 ⇒ 409 `version_conflict`；
+  - 修改 / 软删：必须等于当前 `revision`，不符 ⇒ 409 `version_conflict` 且**不落库**。
+- **同值 PATCH**（内容与 `enabled` 都没变，按规范化序列化比较）⇒ 200
+  `changed=false`，不涨 revision、不写事件。
+- **PATCH 语义是整体重新校验**：body 是创建字段（`name` / `description` / `enabled` /
+  `trigger` / `condition` / `actions`）的子集，补丁叠到当前规则上**重跑** trigger /
+  condition / actions + 0.6 引用校验，不是局部放过。
+- **`start_after_event_id` 激活边界刷新**：
+  - 新建 ⇒ `max(domain_events.id)`（不对创建前的历史事件补跑）；
+  - 内容修改（`name` / `description` / `trigger` / `condition` / `actions` 任一变化）
+    或重新启用（`enabled` 0→1）⇒ 刷新为当前 `max(domain_events.id)`；
+  - 0→1 同时清空 `disabled_reason` / `consecutive_failures`；
+  - 停用（1→0）与同值 PATCH **不动**边界。
+- **软删除**：写 `deleted_at_ms` + `revision + 1`，不物理删行、**不碰**
+  `automation_runs`（run 历史比规则活得久）；删除后读面一律不可见，不可恢复启用。
+- **审计**：每个写操作写一条 `domain_events`（`resource_type=automation_rule`，
+  payload 含 `operation` / `before` / `after` / `revision` / `actor`；`automation.rule_created`
+  / `updated` / `enabled` / `disabled` / `deleted`，见 §八）。内容与启停同时变 ⇒
+  两条事件同一 revision（先 `updated`，再 `enabled` / `disabled`）。
+- **校验失败一律不落库**：未知字段 / 未知动作 / 未知事件 / 未知路径 / 悬空引用 ⇒
+  400 `automation_rule_invalid`（`details.reason` 机读码、`details.field` 字段路径）。
 
 ### 11.3 错误码
 
-- `automation_rule_invalid`（400；`details.reason` 指明具体校验失败）
-- `automation_rule_not_found`（404）
-- `automation_effect_forbidden`（403；门禁类 effect 不可自动执行）
-- `automation_reference_conflict`（409；删除状态 / 角色命中规则引用）
-- `automation_rate_limited`（run log `error_code`）
+- `automation_rule_invalid`（400；`details.reason` 指明具体校验失败、`details.field` 字段路径）
+- `automation_rule_not_found`（404；规则不存在 / 已软删 / 属于别的项目，对外不区分）
+- `version_conflict`（409；`If-Match` 与当前 revision 不符）
+- `forbidden_role`（403；成员身份成立但不足 `workflow:manage`）
+- `project_not_found`（404；非成员 / 项目不存在，读写面同口径）
+- `automation_effect_forbidden`（403；门禁类 effect 不可自动执行 —— M3 运行时产生）
+- `automation_reference_conflict`（409；删除状态 / 角色命中规则引用 —— 扫描尚未接入 0.6 删除命令，见 §5.3）
+- `automation_rate_limited`（run log `error_code` —— M3）
 
 ## 十二、与 0.6 workflow 配置的衔接
 
@@ -273,6 +345,10 @@ python -m pytest tests/test_automation_validation.py tests/test_automation_condi
 python -m pytest tests/test_automation_refs.py -q
 python -m pytest tests/test_migration_upgrade_window.py tests/test_schema_baseline.py -q
 python3 scripts/flow-db-migration-audit-001.py
+# M1（配置面 API）：规则配置 6 端点 + 契约一致性 + 派生的配置事实表
+python -m pytest tests/test_automation_rules_api.py tests/test_api_contract_conformance.py -q
+python -m pytest tests/test_config_facts_table.py -q
+python3 scripts/gen-config-table.py --check
 ```
 
 - `tests/test_automation_foundation.py` —— 迁移 067 与 `ensure_schema()` DDL 逐字同构、
@@ -285,3 +361,10 @@ python3 scripts/flow-db-migration-audit-001.py
   `contains`、`exists`、fail-closed 与投影语义。
 - `tests/test_automation_refs.py` —— 状态 / 角色 / 版本 / 成员 / 自定义字段引用校验、
   删除冲突扫描、只读性。
+- `tests/test_automation_rules_api.py`（M1）—— 6 端点：权限（成员可读 / `workflow:manage`
+  写 / 非成员 404 / developer 403）、`Idempotency-Key` 重放、`If-Match` 乐观锁（`rev=0`
+  新建 / 陈旧 revision 409）、`start_after_event_id` 边界刷新（新建 / 内容修改 / 重新
+  启用 / 停用不动）、同值 `changed=false`、软删不可见、审计事件 `automation.rule_*`、
+  校验失败不落库、缺表降级。
+- `tests/test_api_contract_conformance.py` —— 契约操作账本与已接业务路由的一致性
+  （M1 的 6 个操作 / 8 个 schema / 2 个错误码已入账）。

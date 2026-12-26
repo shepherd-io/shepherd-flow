@@ -359,6 +359,49 @@ def is_enable_transition(previous_enabled: bool, next_enabled: bool) -> bool:
     return (not bool(previous_enabled)) and bool(next_enabled)
 
 
+# ── 读侧序列化（API / CLI 共用同一个形状）──────────────────────────────
+
+def _cell(row: Any, name: str, default: Any = None) -> Any:
+    """安全取一列（``sqlite3.Row`` / ``Mapping`` 皆可；缺列 ⇒ ``default``）。"""
+    if isinstance(row, Mapping):
+        return row.get(name, default)
+    try:
+        return row[name]
+    except (KeyError, IndexError):
+        return default
+
+
+def rule_from_row(row: Any) -> dict[str, Any]:
+    """``automation_rules`` 行 ⇒ 对外规则视图（§5.1 全字段；M1 API / CLI 共用）。
+
+    - ``revision`` 取 ``rule_revision`` 列 —— 与 0.6 配置读面（``revision``）同一命名，
+      客户端把 ``If-Match: "rev=N"`` 与读到的 ``revision`` 直接对齐；
+    - ``trigger`` / ``condition`` / ``actions`` 解析回对象；坏 JSON 读侧 fail-safe
+      回落空对象 / 空数组（不抛 500 —— 损坏规则由 runner / doctor 报
+      ``automation_rule_invalid`` 并跳过，读面只如实投影库里的值）。
+    """
+    deleted = _cell(row, "deleted_at_ms")
+    return {
+        "id": str(_cell(row, "id", "") or ""),
+        "project_id": str(_cell(row, "project_id", "") or ""),
+        "name": str(_cell(row, "name", "") or ""),
+        "description": str(_cell(row, "description", "") or ""),
+        "enabled": bool(int(_cell(row, "enabled", 0) or 0)),
+        "revision": int(_cell(row, "rule_revision", 0) or 0),
+        "trigger": loads_trigger(_cell(row, "trigger_json", "")),
+        "condition": loads_condition(_cell(row, "condition_json", "")),
+        "actions": loads_actions(_cell(row, "actions_json", "")),
+        "start_after_event_id": int(_cell(row, "start_after_event_id", 0) or 0),
+        "disabled_reason": str(_cell(row, "disabled_reason", "") or ""),
+        "consecutive_failures": int(_cell(row, "consecutive_failures", 0) or 0),
+        "created_by": str(_cell(row, "created_by", "") or ""),
+        "created_at_ms": int(_cell(row, "created_at_ms", 0) or 0),
+        "updated_by": str(_cell(row, "updated_by", "") or ""),
+        "updated_at_ms": int(_cell(row, "updated_at_ms", 0) or 0),
+        "deleted_at_ms": int(deleted) if deleted is not None else None,
+    }
+
+
 # ── 存储序列化（确定性 JSON：落库 / 比对 / 大小上限）────────────────────
 
 def dumps_trigger(trigger: Mapping[str, Any]) -> str:
@@ -456,6 +499,7 @@ __all__ = [
     "merge_rule_patch",
     "new_rule_id",
     "new_run_id",
+    "rule_from_row",
     "validate_rule_input",
     "validate_trigger",
 ]
