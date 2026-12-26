@@ -8028,10 +8028,13 @@ _SUBSCRIPTION_CODES: frozenset[str] = frozenset(
 
 #: 0.7.0 · #432 M1 · 事件自动化规则配置拒绝码（状态码取 ``commands._HTTP_STATUS``）：
 #: 400 校验失败（``details.reason`` / ``details.field``）/ 404 规则不存在或已软删。
+#: 0.7.0 · #432 M3 追加：409 ``automation_reference_conflict``（删被规则引用的状态 / 角色，
+#: ``details.rule_ids`` 列出命中的未软删规则）。
 _AUTOMATION_RULE_CODES: frozenset[str] = frozenset(
     {
         flow_commands.CODE_AUTOMATION_RULE_INVALID,
         flow_commands.CODE_AUTOMATION_RULE_NOT_FOUND,
+        flow_commands.CODE_AUTOMATION_REFERENCE_CONFLICT,
     }
 )
 

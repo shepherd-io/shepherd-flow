@@ -690,6 +690,11 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """:func:`_table_columns` 的公开别名（跨模块判断「这一列在不在」用它，别摸下划线）。"""
+    return _table_columns(conn, table)
+
+
 def _missing_runtime_schema(conn: sqlite3.Connection) -> dict[str, list[str]]:
     """在**已打开的连接**上盘点缺哪些本版本必需的表/列。
 

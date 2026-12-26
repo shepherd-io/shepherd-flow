@@ -50,6 +50,9 @@ CODE_ROLE_NOT_SELECTED_IN_PROJECT = "role_not_selected_in_project"
 CODE_AUTOMATION_RULE_INVALID = "automation_rule_invalid"
 #: 0.7.0 · #432 M1 · 自动化规则不存在 / 已软删（404；对外不区分，已删不可恢复）。
 CODE_AUTOMATION_RULE_NOT_FOUND = "automation_rule_not_found"
+#: 0.7.0 · #432 M3 · 删除自定义状态 / 角色命中自动化规则引用（409；``details.rule_ids``
+#: 列出命中的未软删规则，**不自动改写规则**）。与 :mod:`shepherd.flow.automation_errors` 同一串。
+CODE_AUTOMATION_REFERENCE_CONFLICT = "automation_reference_conflict"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
@@ -485,6 +488,8 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         # 0.7.0 · #432 M1 · 事件自动化规则配置
         CODE_AUTOMATION_RULE_INVALID,
         CODE_AUTOMATION_RULE_NOT_FOUND,
+        # 0.7.0 · #432 M3 · 删除自定义状态 / 角色命中自动化规则引用（409）
+        CODE_AUTOMATION_REFERENCE_CONFLICT,
         CODE_ISSUE_BATCH_COUNT_MISMATCH,
         CODE_TASK_HAS_DELIVERY,
         # 0.6.0 · #411 · 同项目跨 Issue 移动 Task

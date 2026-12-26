@@ -1,4 +1,4 @@
-"""0.7.0 · #432 M2 · 自动化执行主体 ``automation:<rule_id>`` 的命令层识别与授权。
+"""0.7.0 · #432 M2 / M3 · 自动化执行主体 ``automation:<rule_id>`` 的命令层识别与授权。
 
 真源：``docs/design/event-automation.md`` §3.3 / §8 与 ``docs/design/event-automation-v1.md``
 §8.2。本模块只做一件事：**让命令层认得出自动化主体，并按规则授权**。
@@ -17,8 +17,8 @@ Issue 角色，也不在 ``project_members`` / ``workflow_roles`` / ``issue_role
 2. ``rule_revision`` 与凭据里的快照一致（规则在两次读之间被改过 ⇒ 拒，不拿旧动作打新规则）；
 3. 这次要执行的动作类型在规则声明的 ``actions`` 数组里（且位置对得上）；
 4. 目标 Issue 属于规则所在项目（``project_id`` 一致）；
-5. 命令层的 authz 动作在**该自动化动作的允许集合**内（``start`` / ``normal`` / ``resolve``
-   三条迁移路径，绝不放宽到 ``issue:gate_decide`` 这类门禁动作）。
+5. 命令层的 authz 动作在**该自动化动作的允许集合**内（窄表 ``ALLOWED_COMMAND_ACTIONS``：
+   六个 v1 动作各有自己那一档，绝不放宽到 ``issue:gate_decide`` 这类门禁动作）。
 
 🔴 **不是 maintainer/owner 旁路**：自动化拿不到 ``project_role``（``project_role`` 恒为空串），
 不继承项目角色，也不继承 Issue 角色（``issue_roles`` 的 ``handler`` / ``reviewer`` / …）。
@@ -66,21 +66,35 @@ REASON_ACTION_NOT_DECLARED = "action_not_declared"
 REASON_ACTION_NOT_ALLOWED = "action_not_allowed"
 REASON_CORRUPT_RULE = "rule_corrupt"
 
-#: 自动化动作类型 → 命令层允许它调用的 authz 动作名。
+#: 自动化动作类型 → 命令层允许它调用的 authz 动作名（**六个动作全部登记**，M2 三动作 +
+#: M3 三动作）。
 #:
 #: 🔴 这是一张**窄表**：自动化不能调 ``issue:gate_decide``（Review / QA / confirm / reopen）、
 #: 不能调 ``workflow:manage``、不能调 ``project:update``。``transition`` 只列了迁移需要的
 #: 两个动作（``task:update_status`` = start / resolve / 自定义迁移的门槛；``issue:update``
 #: 是自定义迁移的回落通道），两者都在 ``normal_transition`` / ``start`` / ``complete`` 内部
 #: 的既有判定面里，自动化拿不到任何额外通道。
+#:
+#: 三个 M3 动作的口径：
+#:
+#: - ``append_task``：``task:update_status``（``commands.append_task`` 的 role 档；角色预设
+#:   与「每次追加都重新解析角色 / 成员」的既有判定原样跑，自动化不跳过任何一道）。
+#: - ``notify``：**空集合** —— 该动作不调任何命令层入口，只写一条 ``automation.*`` 内核事件
+#:   （事件账本，不是业务表）。空集合 = 任何命令动作都不授权；类型本身已登记（可执行）。
+#: - ``archive``：``story:archive`` / ``issue:archive``（同一权限的新旧两个名字，见
+#:   ``grant_policy``）—— 归档守卫（非 ``done`` 提前归档要人类授权）与完成条件在命令层原样生效，
+#:   自动化只能归档 ``done`` 的 Issue。
 ALLOWED_COMMAND_ACTIONS: dict[str, frozenset[str]] = {
     action_model.ACTION_SET_TARGET_VERSION: frozenset({"issue:set_target_version"}),
     action_model.ACTION_ASSIGN: frozenset({"issue:assign"}),
     action_model.ACTION_TRANSITION: frozenset({"task:update_status", "issue:update"}),
+    action_model.ACTION_APPEND_TASK: frozenset({"task:update_status"}),
+    action_model.ACTION_NOTIFY: frozenset(),
+    action_model.ACTION_ARCHIVE: frozenset({"story:archive", "issue:archive"}),
 }
 
-#: runner 允许执行的动作类型（v1 三条；M3 的 ``append_task`` / ``notify`` / ``archive``
-#: 落进这里之前，它们在命令层**不会被授权**）。
+#: runner 允许执行的动作类型（v1 闭集六个）。**不在**这张表里的动作类型在命令层一律
+#: 拒绝（``automation_principal_denied`` / ``reason=action_not_allowed``），fail closed。
 EXECUTABLE_ACTIONS: frozenset[str] = frozenset(ALLOWED_COMMAND_ACTIONS)
 
 
@@ -299,8 +313,7 @@ def verify(
             ),
             level=subjects.LEVEL_PROJECT_AUTHORIZED,
         )
-    allowed = ALLOWED_COMMAND_ACTIONS.get(grant.action_type, frozenset())
-    if not allowed:
+    if grant.action_type not in ALLOWED_COMMAND_ACTIONS:
         return _deny(
             uid,
             project_id=project_id,
@@ -308,8 +321,29 @@ def verify(
             detail=f"该动作类型尚未开放自动化执行：{grant.action_type or '-'}",
             level=subjects.LEVEL_PROJECT_AUTHORIZED,
         )
+    # 🔴 fail closed 的两个方向都要卡，不能只靠调用点「记得传 action」：
+    #
+    # - 有允许集合的动作（``assign`` / ``transition`` / ``append_task`` / ``archive`` /
+    #   ``set_target_version``）⇒ ``command_action`` 必须**非空**且命中集合。调用方把
+    #   ``action`` 传空（``_verify(credential, conn, now_ms=now)`` 的默认值 ``""``）时，
+    #   凭据不能因此放行任何命令入口 —— 空 action 不等于「绕过窄表」。
+    # - 空集合的动作（只有 ``notify``，它不调任何命令层入口）⇒ ``command_action`` 必须
+    #   **为空**；一旦传了命令动作就拒（空集合本身就一个都不允许，显式写出来是为了读得清楚）。
+    allowed = ALLOWED_COMMAND_ACTIONS[grant.action_type]
     command_action = str(action or "").strip()
-    if command_action and command_action not in allowed:
+    if allowed:
+        if not command_action or command_action not in allowed:
+            return _deny(
+                uid,
+                project_id=project_id,
+                reason=REASON_ACTION_NOT_ALLOWED,
+                detail=(
+                    f"自动化动作 {grant.action_type} 不允许调用命令动作 "
+                    f"{command_action or '-'}"
+                ),
+                level=subjects.LEVEL_PROJECT_AUTHORIZED,
+            )
+    elif command_action:
         return _deny(
             uid,
             project_id=project_id,
