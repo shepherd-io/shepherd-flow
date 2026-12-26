@@ -988,7 +988,11 @@ def _parse_args():
     a_once.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
 
     a_status = auto_sub.add_parser(
-        "status", help="runner 可观测：游标 / 最近 tick / 租约持有者 / run 计数"
+        "status",
+        help=(
+            "runner 可观测：游标 / 最近 tick / 租约持有者 / run 计数"
+            " + 规则计数 / 游标落后 / 运行模式 / 体检（与 doctor F6 同一份只读盘点）"
+        ),
     )
     a_status.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
     a_status.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
@@ -3258,24 +3262,58 @@ def _handle_automation(args) -> int:
                     counts[str(row["status"])] = int(row["n"] or 0)
             except Exception:  # noqa: BLE001 - 缺表（067 未装）⇒ 0
                 counts = {}
+            # M4：把 doctor F6 的同一份只读盘点搬进 status —— runner 配置
+            # （embedded / standalone 写错会被静默按 embedded 跑）、规则问题、
+            # 游标落后 / 租约过期 / 自动停用 / 限流都能一眼看见。
+            from .config_loader import load_profile_config
+            from .flow import automation_doctor as doctor_mod
+
+            profile = (os.environ.get("SHEPHERD_PROFILE") or "default").strip() or "default"
+            profile_config = None
+            try:
+                profile_config = load_profile_config(profile, None)
+            except Exception:  # noqa: BLE001 - 无 profile.yaml ⇒ 不猜配置，只盘库
+                profile_config = None
+            inventory = doctor_mod.automation_inventory(
+                str(db or guard.flow_db_path() or ""), now_ms=now, config=profile_config
+            )
             payload = {
                 "runner": state,
                 "lease_holder": holder,
                 "runs": counts,
                 "checked_at_ms": now,
+                "config": inventory.get("config") or {},
+                "inventory": {
+                    "state": inventory.get("state"),
+                    "problems": list(inventory.get("problems") or []),
+                    "counts": dict(inventory.get("counts") or {}),
+                },
             }
-            text = "\n".join(
-                [
-                    "自动化 runner 状态 · automation runner status",
-                    f"  游标 · cursor          {state['last_event_id']}",
-                    f"  最近 tick · last_tick  {state['last_tick_at_ms']}",
-                    f"  最近错误 · last_error  {state['last_error'] or '—'}",
-                    f"  租约持有者 · lease     {holder or '—（空闲 ./ idle）'}",
-                    f"  run 计数 · runs        成功 {counts.get('succeeded', 0)} / "
-                    f"失败 {counts.get('failed', 0)}",
-                ]
+            cfg_view = payload["config"]
+            cfg_mode = (
+                f"{cfg_view.get('mode', '-')} / enabled={'yes' if cfg_view.get('enabled') else 'no'}"
+                if cfg_view.get("present")
+                else "—（配置未读取 / no config loaded）"
             )
-            return _emit(payload, text)
+            inv_counts = payload["inventory"]["counts"]
+            text_lines = [
+                "自动化 runner 状态 · automation runner status",
+                f"  游标 · cursor          {state['last_event_id']}",
+                f"  最近 tick · last_tick  {state['last_tick_at_ms']}",
+                f"  最近错误 · last_error  {state['last_error'] or '—'}",
+                f"  租约持有者 · lease     {holder or '—（空闲 ./ idle）'}",
+                f"  run 计数 · runs        成功 {counts.get('succeeded', 0)} / "
+                f"失败 {counts.get('failed', 0)}",
+                f"  规则 · rules           共 {inv_counts.get('rules', 0)} / "
+                f"启用 {inv_counts.get('enabled_rules', 0)} / "
+                f"自动停用 {inv_counts.get('auto_disabled_rules', 0)}",
+                f"  游标落后 · lag         {inv_counts.get('cursor_lag', 0)} event(s)",
+                f"  运行模式 · mode        {cfg_mode}",
+                f"  体检 · inventory       {payload['inventory']['state']}",
+            ]
+            for problem in payload["inventory"]["problems"]:
+                text_lines.append(f"    - {problem}")
+            return _emit(payload, "\n".join(text_lines))
         finally:
             guard.close_quietly(conn)
 
