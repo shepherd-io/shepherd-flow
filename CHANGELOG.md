@@ -6,9 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.6.1] - 2026-12-26
+
+Bug-fix patch for 0.6.0 closing #436 and #312. **No schema migration:** flow latest stays **066**, runtime latest stays **036**, upgrade support baseline stays **043** (0.2.0); no new configuration keys, environment variables or Python dependencies. Full release narrative: [docs/releases/v0.6.1.md](docs/releases/v0.6.1.md).
+
 ### Added
 
 - **Bulk `task_key` backfill CLI (#312).** New `shepherd project backfill-task-keys <project> --from N [--dry-run] [--as <uid>]` → `flow.commands.backfill_task_keys` closes the gap left by `seed-task-seq` (which only moves the cursor and leaves pre-`task_key_mode=auto` rows with `task_key IS NULL`, unaddressable by key and invisible to the kernel so a seeded cursor can collide with repository-kept numbers). It assigns keys to **`task_key IS NULL` rows only**, in creation order (`flow_tasks` has no `created_at` column ⇒ `rowid` — INSERT order — as the proxy, `id` as the tie-break), numbering from `--from N` through the same `format_task_key` / `validate_task_key_value` path as allocation (project prefix / padding / batch segment, 999 → next-letter carry); rows that already have a key are untouched and never re-keyed. Every assignment goes through the #326 guarded re-key core (`_apply_rekey_task_row`, shared with `rekey_task`): guard row INSERT → `UPDATE` (project namespace restored, `revision + 1`) → consume guard row → `task.task_key_changed` event with `reason=backfill-task-keys`; `status` / `assignee` / claims / dependencies / deliveries / history are untouched. The whole batch is **one transaction**: format and collision checks run for the entire plan first (project + legacy `project_id=''` namespace; any collision ⇒ 409 `task_key_conflict` with `conflicts` and **no row written**), and a failure in the write phase rolls the batch back completely (earlier rows back to NULL, no events, guard table empty, cursor untouched). On success `project_task_seq.next_value` is raised to `max(current, from + n)` (`raise_next_value_to`, only ever forward) so later `append_task` allocations cannot collide with backfilled numbers. Permission reuses `task:reassign` (maintainer; owner also allowed); `--as` defaults to the project's sole owner; `--dry-run` runs the same authz + validation + collision pre-check and reports the mapping (and `next_value`) without writing. No schema migration, no new permission tier, no HTTP route (CLI only — HTTP batch is explicitly deferred). Design: `docs/design/work-item-status-and-roles.md` §8.8; tests: `tests/test_task_key_backfill.py`.
+
+
+### Fixed
+
+- **Terminal `done` is never a transition source (#436, PR #437).** Custom workflow policies could carry a `from_status='done'` edge and move an Issue out of the terminal state through `normal_transition`, bypassing the lifecycle terminal guard and the completion / gate semantics. Write side: `flow/workflow_config.py::validate_transitions` rejects every transition whose `from_status` is a terminal status (`category='done'`, i.e. `done`) for all effects, returning `400 invalid_workflow_config` with `reason=terminal_from_status`. Read side: `flow/status_policy.py::_load_transitions` applies the same rule so an existing bad edge fails closed with `409 workflow_config_invalid` instead of being loaded. Execution: `flow/commands.py::normal_transition` calls `_guard_not_terminal` before the policy lookup and returns the existing `409 already_terminal`; that path writes nothing (no revision, event or idempotency residue), and a policy lookup failure now maps to `409 workflow_config_invalid`. Doctor F5 (`config_inventory`) reports existing `from_status='done'` edges as `WARN` with a repair hint; existing policies are never cleaned up automatically. Default installations and the built-in `default` policy are unaffected. This is not a workaround for #434 — gate verdict backfill on a `done` Issue still needs its own designed and audited path.
+
+### Upgrade notes
+
+- **No migration to apply:** flow latest **066**, runtime latest **036**, upgrade support baseline **043** (0.2.0), unchanged from 0.6.0. #312 reuses the 065 guard table and audit event; #436 adds validation only.
+- **Existing terminal edges are not auto-cleaned.** Check `SELECT policy_key, transition_key, from_status, to_status, effect FROM workflow_transitions WHERE from_status = 'done';`, re-save the policy without those edges (or delete the rows) and re-run `scripts/install.sh doctor`; doctor F5 warns with a repair hint.
+- **Backup first; restart API, MCP server and gateway**; `--check` / `/ready` reports `version: "0.6.1"`. No configuration edits, environment variables or Python dependencies.
 
 ## [0.6.0] - 2026-12-25
 

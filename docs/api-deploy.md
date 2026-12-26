@@ -662,6 +662,31 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.20 升级到 0.6.1
+
+0.6.1 是 0.6.0 的补丁版本：修复自定义工作流策略可从终态 `done` 出发、`normal_transition` 缺少终态守卫的漏洞（#436）；新增批量 `task_key` backfill CLI（#312，复用 065 守卫表与审计事件，只补 `task_key IS NULL` 行，单事务、防撞号、支持 `--dry-run`）。**无 schema 增量**：flow latest 仍 **066**，runtime latest 仍 **036**，升级支持基线仍 **043**（0.2.0）。不新增 `config.yaml` 键、环境变量或 Python 依赖。完整说明见 [releases/v0.6.1.md](releases/v0.6.1.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.6.0 与 0.6.1 都是 flow **066** / runtime **036**。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚只需换回 0.6.0 包）。
+3. **不用跑新迁移。** 0.6.1 没有新增迁移文件、不改 `schema_baseline` 常量；已升级到 0.6.0 的库无需改表。
+4. **升级前检查存量终态出边。** 0.6.0 期间手工建过的 `from_status='done'` 迁移边**不会自动清理**，doctor F5 会 `WARN` 点名；先查出：
+
+   ```bash
+   sqlite3 "$SHEPHERD_HOME/data/flow.db" "SELECT policy_key, transition_key, from_status, to_status, effect FROM workflow_transitions WHERE from_status = 'done';"
+   ```
+
+   修法：`PATCH /v1/workflow/policies/{policyKey}` 整表重保存该策略（去掉终态出边），或直接删掉那几行后跑 `scripts/install.sh doctor` 复查。
+5. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.6.1`。
+6. **不需要新配置。** 无新增 `config.yaml` 键、无新增环境变量、无新增 Python 依赖；权限口径不变。
+7. **行为变化：** 终态 `done` 不再是任何自定义迁移边的 `from_status`：写侧保存 ⇒ 400 `invalid_workflow_config` / `reason=terminal_from_status`，存量坏边读侧 fail closed（409 `workflow_config_invalid`），`normal_transition` 对 `done` Issue 返回 409 `already_terminal`。默认策略与正常迁移不受影响。`task_key` 批量补号是新增 CLI：`shepherd project backfill-task-keys <project> --from N [--dry-run] [--as uid]`（`task:reassign`，只补 NULL 行，整批单事务，撞号 409 且零写入）。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.6.1；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
