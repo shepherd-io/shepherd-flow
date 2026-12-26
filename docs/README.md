@@ -93,6 +93,7 @@
 - [design/custom-fields.md](design/custom-fields.md) — 自定义字段的定义层、值层、事件层、类型校验、权限与变更记录
 - [design/agent-hooks.md](design/agent-hooks.md) — 内核工具钩子（v1）：管理员注册表 + Profile 只选 id/matcher、`pre_tool_call` 守卫与 `post_tool_call` 审计、fail_closed/fail_open、进程组超时清理与只记摘要的审计表
 - [design/agent-branches.md](design/agent-branches.md) — 子智能体分支与可恢复运行（0.3.0 · S0–S2f 已落地）：七张新表（分支 / 运行 / 尝试 / 检查点 / 副作用 / 事件 / 合并）、`delivery_manifests` 与 `acceptance_tasks` 两表泛化（整表重建）、DDL 双写与 `ensure_schema()` 老库自愈、repository 层的 CAS 与 append-only 约束、分支/运行/恢复/路线/上下文/环境/观测/消息/handoff/验收/返工/合回/放弃/审计面与 Story 解绑归档守卫
+- [design/event-automation.md](design/event-automation.md) — 事件自动化（0.7.0）：项目级「事件 → 条件 → 动作」规则的数据模型（迁移 067）、v1 事件目录与规范化信封、条件 DSL 与 fail-closed 求值、六个动作闭集与参数 schema、配置校验与错误码；规则是 0.6 workflow 配置的上层消费者，不改状态 / 角色 / 迁移语义
 - [design/migration-baseline.md](design/migration-baseline.md) — 迁移支持基线：产品 schema 号 = 迁移目录最大号（不是 memory 账本）、四态只读检测（fresh / supported / unsupported / unknown）、0.2.0 标记与 0.3.x 结构、043/049 冻结快照与生成命令
 
 ## 文档 ↔ 代码映射
@@ -111,6 +112,7 @@
 | [design/work-item-status-and-roles.md](design/work-item-status-and-roles.md) | `src/shepherd/flow/commands.py`、`src/shepherd/flow/db.py`、`src/shepherd/flow/task_lifecycle.py`、`src/shepherd/api/reads.py`、`src/shepherd/migrations/051_issue_first_owner.sql`、`src/shepherd/migrations/052_task_key.sql`、`src/shepherd/migrations/053_task_lifecycle.sql` |
 | [design/lifecycle-and-execution-flow.md](design/lifecycle-and-execution-flow.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/flow/gate_results.py`、`src/shepherd/api/reads.py` |
 | [design/flow-binding-roles.md](design/flow-binding-roles.md) | `src/shepherd/flow/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/flow/authz.py`、`src/shepherd/api/reads.py` |
+| [design/event-automation.md](design/event-automation.md) | `src/shepherd/flow/automation_events.py`、`src/shepherd/flow/automation_condition.py`、`src/shepherd/flow/automation_actions.py`、`src/shepherd/flow/automation_rules.py`、`src/shepherd/flow/automation_refs.py`、`src/shepherd/flow/automation_errors.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/067_automation_foundation.sql` |
 | [design/flow-phase-graph.md](design/flow-phase-graph.md) | `src/shepherd/flow/phase_graph.py`、`src/shepherd/flow/templates.py`、`src/shepherd/migrations/037_flow_phase_edges.sql`、`src/shepherd/migrations/038_flow_gate_results.sql` |
 | [design/project-roles-and-kb.md](design/project-roles-and-kb.md) | `src/shepherd/flow/project_store.py`、`src/shepherd/flow/db.py`、`src/shepherd/migrations/039_project_roles.sql` |
 | [design/project-kb-scaffold.md](design/project-kb-scaffold.md) | `src/shepherd/knowledge/scaffold.py`、`src/shepherd/paths.py` |

@@ -435,6 +435,11 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     # 066 · 0.6.0 / #419 · 项目 × 全局自定义角色启用选择（缺表 ⇒ 读 helper 退化为「未启用」= 全量可用）
     "project_role_selections",
     "project_role_selection_items",
+    # 067 · 0.7.0 / #432 M0 · 事件自动化基础层（规则 / 终态 run log / runner 游标与租约）
+    "automation_rules",
+    "automation_runs",
+    "automation_runner_state",
+    "automation_runner_lease",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -3459,6 +3464,66 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_prsi_role
           ON project_role_selection_items(role_key);
+        -- 067 · 0.7.0 / #432 M0 · 事件自动化基础层（与迁移 067 逐字同构）
+        CREATE TABLE IF NOT EXISTS automation_rules (
+          id                    TEXT PRIMARY KEY,
+          project_id            TEXT NOT NULL,
+          name                  TEXT NOT NULL DEFAULT '',
+          description           TEXT NOT NULL DEFAULT '',
+          enabled               INTEGER NOT NULL DEFAULT 1,
+          rule_revision         INTEGER NOT NULL DEFAULT 1,
+          trigger_json          TEXT NOT NULL DEFAULT '{}',
+          condition_json        TEXT NOT NULL DEFAULT '{}',
+          actions_json          TEXT NOT NULL DEFAULT '[]',
+          start_after_event_id  INTEGER NOT NULL DEFAULT 0,
+          disabled_reason       TEXT NOT NULL DEFAULT '',
+          consecutive_failures  INTEGER NOT NULL DEFAULT 0,
+          created_by            TEXT NOT NULL DEFAULT '',
+          created_at_ms         INTEGER NOT NULL DEFAULT 0,
+          updated_by            TEXT NOT NULL DEFAULT '',
+          updated_at_ms         INTEGER NOT NULL DEFAULT 0,
+          deleted_at_ms         INTEGER,
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_automation_rules_project
+          ON automation_rules(project_id, created_at_ms, id);
+        CREATE TABLE IF NOT EXISTS automation_runs (
+          id                 TEXT PRIMARY KEY,
+          project_id         TEXT NOT NULL DEFAULT '',
+          rule_id            TEXT NOT NULL,
+          rule_revision      INTEGER NOT NULL DEFAULT 0,
+          rule_name          TEXT NOT NULL DEFAULT '',
+          event_id           INTEGER NOT NULL,
+          event_action       TEXT NOT NULL DEFAULT '',
+          trigger_actor_uid  TEXT NOT NULL DEFAULT '',
+          resource_type      TEXT NOT NULL DEFAULT '',
+          resource_id        TEXT NOT NULL DEFAULT '',
+          issue_id           TEXT NOT NULL DEFAULT '',
+          status             TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
+          actions_json       TEXT NOT NULL DEFAULT '[]',
+          error_code         TEXT NOT NULL DEFAULT '',
+          error_message      TEXT NOT NULL DEFAULT '',
+          started_at_ms      INTEGER NOT NULL DEFAULT 0,
+          finished_at_ms     INTEGER NOT NULL DEFAULT 0,
+          duration_ms        INTEGER NOT NULL DEFAULT 0,
+          UNIQUE (rule_id, event_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_automation_runs_project
+          ON automation_runs(project_id, event_id);
+        CREATE TABLE IF NOT EXISTS automation_runner_state (
+          runner_name      TEXT PRIMARY KEY,
+          last_event_id    INTEGER NOT NULL DEFAULT 0,
+          last_tick_at_ms  INTEGER NOT NULL DEFAULT 0,
+          last_error       TEXT NOT NULL DEFAULT '',
+          updated_at_ms    INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS automation_runner_lease (
+          lease_name     TEXT PRIMARY KEY,
+          owner          TEXT NOT NULL DEFAULT '',
+          expires_at_ms  INTEGER NOT NULL DEFAULT 0,
+          acquired_at_ms INTEGER NOT NULL DEFAULT 0,
+          renewed_at_ms  INTEGER NOT NULL DEFAULT 0
+        );
         """
     )
     # jscpd:ignore-end

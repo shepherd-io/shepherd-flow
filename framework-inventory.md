@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-12-26 02:39 | 模块 25 | 工具 25 | 技能 34
+> 生成时间：2026-12-26 09:31 | 模块 25 | 工具 25 | 技能 34
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -85,6 +85,12 @@
 - flow/agent_run_routes.py: `RouteError`、`RouteDef`、`RouteCatalog`、`route_authorized`、`load_profile_routes`、`load_route_catalog`、`builtin_catalog`、`normalize_overrides`、`RouteResolution`、`resolve_route`、`verify_snapshot`
 - flow/agent_wake_inbox.py: `is_wake_state`、`sanitize_payload`、`visible_run`、`deliver_for_run`、`backfill_for_parent`、`inbox`、`ack`、`mark_consumed`
 - flow/authz.py: `AuthzError`、`Decision`、`role_of`、`has_role`、`may`、`own_condition`、`may_own`、`owner_uid_of`、`is_sub_agent`、`owns_agent`、`role_exceeds_owner`、`acceptance_independence`、`permitted_actions_for_role`、`list_members`、`revoke_member`、`bootstrap_members`、`bootstrap_owner`、`grant`、`propose_grant`、`approve_grant`、`repair_owner`
+- flow/automation_actions.py: `ParamSpec`、`ActionSpec`、`get_action_spec`、`action_specs`、`validate_action`、`validate_actions`、`referenced_status_keys`、`referenced_role_keys`
+- flow/automation_condition.py: `ConditionContext`、`validate_path`、`role_key_of_path`、`custom_field_key_of_path`、`validate_condition`、`evaluate`、`evaluate_with_reason`、`condition_paths`
+- flow/automation_errors.py: `AutomationRuleError`、`dumps_canonical`、`loads_json`、`is_scalar`、`scalar_of`
+- flow/automation_events.py: `PayloadField`、`EventType`、`list_event_types`、`get_event_type`、`is_registered`、`catalog`、`matching_event_types`、`normalize_event`、`is_automation_actor`、`payload_field_names`、`actions_matching`
+- flow/automation_refs.py: `ReferenceChecker`、`ProjectReferenceChecker`、`referenced_status_keys`、`referenced_role_keys`、`referenced_custom_field_keys`、`validate_references`、`find_rule_ids_referencing`、`reference_conflict_error`
+- flow/automation_rules.py: `new_rule_id`、`new_run_id`、`is_rule_id`、`is_run_id`、`validate_trigger`、`ValidatedRule`、`validate_rule_input`、`merge_rule_patch`、`is_enable_transition`、`dumps_trigger`、`dumps_condition`、`dumps_actions`、`dumps_rule_components`、`loads_trigger`、`loads_condition`、`loads_actions`、`activate_cursor`
 - flow/avatar.py: `AvatarIncarnation`、`avatar_name`、`is_avatar_name`、`host_of`、`number_of`、`display_name`、`allocate`、`release`、`release_session`、`get`、`lookup`、`list_incarnations`、`AvatarLimits`、`load_limits`、`load_enabled`、`QuotaDecision`、`count_active`、`count_suspended`、`quota_snapshot`、`acquire`、`suspend`、`resume`、`set_locale`
 - flow/avatar_handoff.py: `enabled`、`ensure_schema`、`derive_todo`、`build_summary`、`record_handoff`、`record_from_delivery`、`record_recovery`、`set_verdict`、`list_handoffs`、`lookup_by_scene`、`pending_count`、`claim_handoff`、`anchor_of`、`continuation_target`、`build_continuation`、`HandoffInboxPoller`、`wait_for_idle`
 - flow/avatar_lifecycle.py: `is_managed_channel`、`StartOutcome`、`clear_toggle_freeze`、`read_toggle`、`session_enabled`、`open_incarnations`、`waiting_entry`、`has_pending_approval`、`on_session_start`、`on_session_end`、`on_session_failed`、`reclaim_orphans`
@@ -535,7 +541,7 @@
 ### test-flow · process
 - 独立测试与验证 · Independent Testing & Verification. 验证已有功能是否按预期工作，只报告不修改生产代码。用户说「测试」「验证」「验收」「回归」时触发。 Verify existing functionality against expectations. Report only — never change production code.
 
-## 迁移 · Migrations（60）
+## 迁移 · Migrations（61）
 
 > 载体 · Carrier: `memory.db` / `flow.db`（默认迁移目录 `src/shepherd/migrations/`）
 
@@ -599,6 +605,7 @@
 - 064_version_release_guard.sql
 - 065_task_key_rekey.sql
 - 066_project_role_selection.sql
+- 067_automation_foundation.sql
 
 ## 运行时迁移 · Runtime Migrations（10）
 

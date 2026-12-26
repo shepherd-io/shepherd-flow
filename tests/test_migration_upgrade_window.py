@@ -66,6 +66,11 @@ REQUIRED_LATEST_TABLES = {
     # 066 · 0.6.0 / #419 · 项目 × 自定义角色启用选择
     "project_role_selections",
     "project_role_selection_items",
+    # 067 · 0.7.0 / #432 M0 · 事件自动化基础层（规则 / run log / runner 游标与租约）
+    "automation_rules",
+    "automation_runs",
+    "automation_runner_state",
+    "automation_runner_lease",
 }
 
 #: latest 必须具备的列（迁移 045/048/049/050/051/052/053 等的落点）。
@@ -124,6 +129,9 @@ REQUIRED_LATEST_INDEXES = {
     "idx_arm_run_request",
     "idx_awi_run_acked",
     "idx_ft_task_key",
+    # 067 · 0.7.0 / #432 M0 · 事件自动化基础层
+    "idx_automation_rules_project",
+    "idx_automation_runs_project",
 }
 
 #: 存量业务行——写进两个历史快照，升级后必须原样可读。

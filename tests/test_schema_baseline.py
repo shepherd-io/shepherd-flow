@@ -86,7 +86,10 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # ⚠️ 契约变更（0.6.0 · #419）：066_project_role_selection.sql 新增项目角色启用选择
     # 两张表 `project_role_selections` / `project_role_selection_items` ⇒ latest 65 → 66。
     # 基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 66  # 066_project_role_selection.sql
+    # ⚠️ 契约变更（0.7.0 · #432 M0）：067_automation_foundation.sql 新增事件自动化基础层
+    # 四张表 `automation_rules` / `automation_runs` / `automation_runner_state` /
+    # `automation_runner_lease` ⇒ latest 66 → 67。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 67  # 067_automation_foundation.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():

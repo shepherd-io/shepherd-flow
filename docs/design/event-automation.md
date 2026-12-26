@@ -1,0 +1,287 @@
+# 事件自动化（Event Automation）· 0.7.0
+
+一句话定位：项目级「事件 → 条件 → 动作」声明式自动化 —— 规则是 0.6 workflow 配置的
+**上层消费者**，不新造事件总线、不改既有状态 / 角色 / 迁移语义。
+
+> 面向读者：维护 Flow 命令层、API 与事件消费的开发者 · 前置阅读：
+> [生命周期与执行 Flow](lifecycle-and-execution-flow.md)、
+> [默认生命周期：状态、角色与迁移](work-item-status-and-roles.md)、
+> [迁移支持基线](migration-baseline.md)
+
+## 一、范围与落地状态
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| M0 | 数据模型（迁移 067）+ 事件目录 + 规则校验 + 条件求值纯模块 | 已落地 |
+| M1 | 规则 CRUD 的 API / CLI 与授权、启用游标、审计事件 | 未落地 |
+| M2 | runner（event-driven / standalone）+ run log + 租约与游标 | 未落地 |
+| M3 | 六个动作的执行（含门禁类 effect 拦截与限流） | 未落地 |
+
+M0 的交付物是**零行为变化**：迁移只加 4 张空表，没有任何调用方读它们；不 seed、
+不回填、不改任何既有表。
+
+## 二、第一性原理与边界
+
+- **事件不另造**：事件类型就是 `domain_events.action`。目录只是「哪些 action 可以
+  作为 trigger」的白名单，以及 payload 公开字段说明。
+- **规则是消费者**：规则不进 `workflow_*` 表，不新增状态 / 角色 / 迁移边，不把
+  `automation` 写进 `workflow_roles`。
+- **不发明事件**：目录里每条 action 都对应代码里真实写入 `domain_events` 的一处；
+  Issue 创建事件的真实 action 是 `story.created`（兼容期保留的旧名），
+  `issue.created` 从未被写入 —— 写 `issue.created` 的规则在配置校验时被拒。
+- **声明式、无模板变量**：动作参数是静态配置值，不接受 `{{event.payload.x}}`
+  这类插值，动作之间不共享临时返回值。
+- **fail-closed**：条件求值遇到缺失路径 / 类型错误 / 投影缺失一律 `false`；
+  配置校验遇到未知字段 / 未知事件 / 未知路径一律拒绝。
+
+## 三、运行模型（M1 / M2 落地；M0 只定契约）
+
+### 3.1 触发匹配
+
+规则的 `trigger.events` 复用订阅（`src/shepherd/flow/subscriptions.py`）的 glob
+语义：`*` 任意长度、`?` 单字符、大小写不敏感、去重保序；「精确事件 + glob」混用。
+glob 必须至少命中一个已登记事件；精确名必须已登记。
+
+### 3.2 求值流程
+
+1. 读 `domain_events` 新行（事件 id > 规则 `start_after_event_id`，> runner 游标）。
+2. action 命中规则的 `trigger.events` ⇒ 继续；否则跳过。
+3. 读 issue / task / project 当前投影，按条件树求值（`evaluate`）；`{}` = 恒真。
+4. 条件为真 ⇒ 按 `actions` 数组顺序执行动作；任何一步失败 ⇒ 整条 run 记为
+   `failed`，不再执行后续动作。
+
+### 3.3 动作执行
+
+执行通过既有命令层入口完成（与人类调用同一套授权与事务边界）；自动化执行主体为
+`automation:<rule_id>`，不是 Issue 角色，也不能扩大任何权限 —— 只做命令层本来就
+允许的事。
+
+### 3.4 runner 游标与单活租约
+
+- 游标：`automation_runner_state` 单行（`runner_name='automation'`），
+  `last_event_id` 单调前进；`last_tick_at_ms` / `last_error` 用于可观测。
+- 租约：`automation_runner_lease` 单行（`lease_name='automation'`），
+  `embedded` 与 `standalone` 两种宿主共用同一个租约名，靠数据库写锁串行化，
+  保证同一时刻只有一个 runner。
+- run log 唯一键 `(rule_id, event_id)` 兼作幂等闸门：同一规则对同一事件最多一条
+  终态 run，失败也占位（v1 不自动重试）。
+
+## 四、事件契约
+
+### 4.1 事件目录
+
+实现：`src/shepherd/flow/automation_events.py`（`EVENT_TYPES` / `catalog()`）。
+每条条目含 `action`、`resource_type`、`description`、`schema_version`（v1 固定 1）
+与 `payload_fields`（名称 / 类型 / 是否必填 / 说明）。覆盖范围：
+
+- Issue：`story.created`、`issue.transitioned`、`issue.assigned`、
+  `issue.unassigned`、`issue.role_assigned`、`issue.role_cleared`、
+  `issue.target_version_changed`、`issue.updated`、`issue.type_changed`、
+  `issue.business_line_changed`、`issue.first_owner_set`、`issue.started`、
+  `issue.resolved`、`issue.reviewed`、`issue.accepted`、`issue.review_passed`、
+  `issue.review_rework`、`issue.qa_passed`、`issue.qa_rework`、`issue.reopened`、
+  `issue.done`、`issue.gate_policy_changed`、`story.archived`
+- Task：`task.appended`、`task.claimed`、`task.resolved`、`task.cancelled`、
+  `task.refused`、`task.dispatched`、`task.reassigned`、`task.declined`、
+  `task.updated`、`claim.expired`、`claim.released`、`claim.revoked`
+- 交付与验收：`delivery.submitted`、`acceptance.created`、`acceptance.decided`、
+  `acceptance.superseded`
+- 版本：`version.created`、`version.updated`、`version.started`、
+  `version.released`、`version.archived`
+- 项目：`project.operating_mode_changed`、`project.gate_policy_changed`、
+  `project.task_settings_changed`、`project.display_name_changed`
+
+### 4.2 规范化事件信封
+
+`normalize_event()` 把一条 `domain_events` 行翻成只读信封：
+`event_id` / `event_type` / `schema_version` / `occurred_at_ms` / `project_id` /
+`actor_uid` / `actor_agent` / `on_behalf` / `resource_type` / `resource_id` /
+`before_rev` / `after_rev` / `payload`（深拷贝副本）。未知 action 也照样成信封，
+是否可触发由目录判断。
+
+### 4.3 只读资源投影（路径白名单）
+
+条件只能读以下路径（`validate_path` 强制）：
+
+- `event.<信封字段>`（标量）与 `event.payload.<key>`（payload 顶层标量 / 数组）
+- `issue.id` / `issue.status` / `issue.issue_type` / `issue.business_line_key` /
+  `issue.workflow_policy_key` / `issue.target_version` / `issue.assignee` /
+  `issue.owner` / `issue.archived`
+- `issue.roles.<role_key>`（该角色当前 uid；不存在 / 空串视为缺失）
+- `issue.custom_fields.<key>`
+- `task.id` / `task.issue_id` / `task.status` / `task.role_key` / `task.assignee`
+- `project.id`
+
+**语义约束**：投影是**求值时刻的当前状态**，不是事件发生时的历史快照。需要「事件
+当时的值」用 `event.payload.*`（如 `event.payload.to`）；不要拿 `issue.status`
+去猜历史状态。
+
+## 五、规则模型与配置校验
+
+### 5.1 `automation_rules` 字段
+
+迁移 `067_automation_foundation.sql`（`src/shepherd/migrations/`）：
+
+- `id`（主键，`rule_<16 hex>`，服务端生成）
+- `project_id`（外键 → `projects(id) ON DELETE CASCADE`）
+- `name`（≤120）/ `description`（≤500）
+- `enabled`（0/1，默认 1）
+- `rule_revision`（首次 1，每次成功修改 +1）
+- `trigger_json` / `condition_json` / `actions_json`（规范化 JSON）
+- `start_after_event_id`（规则激活边界：只处理其后的事件，防历史补跑）
+- `disabled_reason` / `consecutive_failures`（自动停用）
+- `created_by` / `created_at_ms` / `updated_by` / `updated_at_ms` / `deleted_at_ms`
+
+### 5.2 校验与限制
+
+实现：`src/shepherd/flow/automation_rules.py::validate_rule_input`。失败一律抛
+`AutomationRuleError`（code `automation_rule_invalid`，`details.reason` 稳定机读码、
+`details.field` 字段路径）：
+
+- `name` 必填、≤120；`description` ≤500；`enabled` 必须布尔；未知顶层字段拒绝。
+- `trigger.events`：1–20 项；事件模式字符只允许字母数字与 `_ . - :` 与 glob `* ?`；
+  精确事件必须登记在目录；glob 必须至少命中一个目录事件；去重保序。
+- `condition`：结构 / 操作符 / 路径白名单；深度 ≤5；节点 ≤50；未知字段拒绝；
+  `{}` 或省略 = 恒真。
+- `actions`：1–10 项；动作类型属于闭集；参数闭集字段、未知字段拒绝；必填项缺失 /
+  类型不符 / 超长 / 非法格式各给独立 reason；`actions_json` 序列化后 ≤32KB；
+  `transition.to_status` 不得为 `done`。
+- 引用（需 DB，经 `ReferenceChecker` 注入）：状态 / 角色 key 存在且未删除、版本属于
+  本项目且未归档、成员资格（`assign` / `append_task` 至少 developer，`notify`
+  只要求成员）、`issue.custom_fields.<key>` 已在本项目启用。
+
+### 5.3 项目隔离与删除冲突
+
+- 规则、条件引用的状态 / 角色 / 版本 / 成员全部按项目隔离：版本必须属于同一项目，
+  成员资格来自 `project_members`，状态 / 角色来自全局目录。
+- 0.6 删除自定义状态 / 角色前调用
+  `automation_refs.find_rule_ids_referencing`；命中未删除规则 ⇒ 409
+  `automation_reference_conflict`（`rule_ids` 列表）。本机制不改 0.6 删除命令本身，
+  只在 M1 接线时调用。
+
+## 六、条件 DSL
+
+实现：`src/shepherd/flow/automation_condition.py`。
+
+### 6.1 语法
+
+- 组合节点：`{"all": [...]}` / `{"any": [...]}` / `{"not": <节点或单元素数组>}`；
+  每个节点必须有且只有一个组合键或叶子结构；`all` / `any` 的数组非空。
+- 叶子：`{"path": "...", "op": "...", "value": ...}`。
+- 操作符闭集：`eq` / `ne` / `in` / `contains` / `exists` / `gt` / `gte` / `lt` / `lte`。
+  没有正则、没有 `eval`、没有函数调用。
+- 值边界：字符串 ≤512；`in` / 列表型 `contains` ≤20 项；`exists` 的值必须布尔；
+  `gt` / `gte` / `lt` / `lte` 只接受数字或字符串（ISO 时间字符串）。
+
+### 6.2 求值语义（纯函数，fail-closed）
+
+- 缺失路径 / 投影不可用 ⇒ `false`；`ne` 对缺失路径也为 `false`（缺失不满足任何
+  正向断言），「不存在」只能用 `exists: false` 表达。
+- 同类型严格比较：数字与字符串不隐式转换；`bool` 与数字不混（`true` ≠ `1`）。
+- `contains`：字符串 ⇒ 子串；数组 ⇒ 元素严格相等命中（值可为标量或标量数组）。
+- 任何运行期异常 ⇒ `false`，`evaluate_with_reason` 返回原因码。
+- 投影缺失（例如事件没有 issue 投影时评估 `issue.*`）⇒ 该路径视为缺失。
+
+## 七、动作闭集
+
+实现：`src/shepherd/flow/automation_actions.py`（`ACTION_SPECS` / `action_specs()`）。
+新增动作类型必须改代码 + 契约 + 测试 + 文档，不能通过配置动态注册。
+
+### 7.1 六个动作
+
+- `set_target_version`：`{version_id}` —— 设置事件对应 Issue 的 target version
+  （本项目、未归档）。
+- `assign`：`{assignee_uid}` —— 指派 Issue 经办人（项目有效成员、至少 developer；
+  v1 不允许撤销）。
+- `transition`：`{to_status, reason}` —— 发起一次生命周期迁移；只允许
+  `start` / `normal` / `resolve` 类 effect；门禁类 effect 在运行时被拒
+  （code `automation_effect_forbidden`）；不得指向 `done`。
+- `append_task`：`{title, description?, role_key?, assignee_uid?}` —— 追加一个 Task。
+- `notify`：`{recipient_uids, title, message}` —— 见 7.2。
+- `archive`：`{reason}` —— 归档 Issue（仍受归档守卫与完成条件约束）。
+
+### 7.2 `notify`
+
+产生一条内核事件 `automation.notify_requested`（只写事件账本，不做网络发送）：
+`recipient_uids` 1–20 个项目成员；`title` ≤200；`message` ≤2000。真正的投递由通知桥
+按事件白名单决定（见 [notify-bridge.md](notify-bridge.md)）。
+
+### 7.3 执行顺序与失败语义
+
+- 按 `actions` 数组顺序执行，不并行；动作之间不共享临时返回值。
+- 动作失败 ⇒ 记 `error_code` / `error_message`，run 终态 `failed`，后续动作不执行。
+- 自动化执行主体 `automation:<rule_id>` 产生的事件**不再触发规则**（防级联）。
+
+## 八、审计事件（M1）
+
+规则写操作写 `domain_events`：`resource_type='automation_rule'`，action 为
+`automation.rule_created` / `automation.rule_updated` / `automation.rule_enabled` /
+`automation.rule_disabled` / `automation.rule_deleted`（常量登记在
+`automation_rules.py`）。
+
+## 九、执行与 run log
+
+### 9.1 `automation_runs` 字段
+
+append-only 终态 run log（不更新、不删除）：
+
+- `id`（主键，`run_<16 hex>`）、`project_id`、`rule_id`、`rule_revision`、
+  `rule_name`（快照，改名 / 软删后仍自解释）
+- `event_id` / `event_action` / `trigger_actor_uid`
+- `resource_type` / `resource_id` / `issue_id`
+- `status`（`succeeded` / `failed`）、`actions_json`（动作计划与逐动作结果）
+- `error_code` / `error_message`、`started_at_ms` / `finished_at_ms` / `duration_ms`
+- 唯一 `(rule_id, event_id)`；**不挂外键** —— run 历史比规则 / 项目活得久。
+
+## 十、限流与自动停用（M3）
+
+- 单规则 / 单项目限流命中 ⇒ 该次 run 记 `error_code='automation_rate_limited'`。
+- 连续失败达到阈值（默认 5）⇒ 规则自动停用，`disabled_reason='too_many_failures'`；
+  重新启用（0 → 1）清空 `consecutive_failures` / `disabled_reason` 并刷新
+  `start_after_event_id`。
+
+## 十一、API 面（M1 规划）
+
+### 11.1 端点轮廓
+
+- `GET /v1/projects/{projectId}/automation-rules`（列表）
+- `POST /v1/projects/{projectId}/automation-rules`（创建）
+- `GET /v1/automation/event-types`（事件目录）
+
+### 11.3 错误码
+
+- `automation_rule_invalid`（400；`details.reason` 指明具体校验失败）
+- `automation_rule_not_found`（404）
+- `automation_effect_forbidden`（403；门禁类 effect 不可自动执行）
+- `automation_reference_conflict`（409；删除状态 / 角色命中规则引用）
+- `automation_rate_limited`（run log `error_code`）
+
+## 十二、与 0.6 workflow 配置的衔接
+
+- 状态 / 角色 / 迁移边 / 门禁策略仍由 0.6 的 `workflow_*` 表与
+  `src/shepherd/flow/workflow_config.py` 定义；本机制只**读**它们做引用校验。
+- 规则的 `transition` 走 0.6 的迁移策略（effect / 所需角色 / 允许角色按目标 Issue
+  解析），自动化不绕过、不放宽。
+- 删除自定义状态 / 角色、删除版本、撤销成员都可能让规则引用悬空：写入前校验 + 删除
+  前冲突扫描（5.3）双保险。
+
+## 十三、验证
+
+```bash
+python -m pytest tests/test_automation_foundation.py tests/test_automation_events.py -q
+python -m pytest tests/test_automation_validation.py tests/test_automation_condition.py -q
+python -m pytest tests/test_automation_refs.py -q
+python -m pytest tests/test_migration_upgrade_window.py tests/test_schema_baseline.py -q
+python3 scripts/flow-db-migration-audit-001.py
+```
+
+- `tests/test_automation_foundation.py` —— 迁移 067 与 `ensure_schema()` DDL 逐字同构、
+  幂等、缺表自愈、唯一约束与 CHECK、项目删除级联规则但保留 run、不碰 0.6 表。
+- `tests/test_automation_events.py` —— 关键事件已登记、目录 action 都出现在源码里、
+  信封字段、glob 与订阅同源。
+- `tests/test_automation_validation.py` —— 每个动作 / 每个操作符 / 边界 / 未知字段 /
+  未知事件 / 非法 glob / 未知路径 / 缺失值 / 类型不匹配。
+- `tests/test_automation_condition.py` —— `all` / `any` / `not`、比较、`in`、
+  `contains`、`exists`、fail-closed 与投影语义。
+- `tests/test_automation_refs.py` —— 状态 / 角色 / 版本 / 成员 / 自定义字段引用校验、
+  删除冲突扫描、只读性。
