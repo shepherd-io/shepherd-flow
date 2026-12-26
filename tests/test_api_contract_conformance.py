@@ -195,6 +195,10 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "PUT /v1/projects/{projectId}/workflow-bindings",
         # 0.6.0 · #419 · 项目自定义角色启用选择
         "PUT /v1/projects/{projectId}/workflow-roles/selection",
+        # 0.7.0 · #432 M1 · 事件自动化规则配置（创建 / 修改或启停 / 软删）
+        "POST /v1/projects/{projectId}/automation-rules",
+        "PATCH /v1/projects/{projectId}/automation-rules/{ruleId}",
+        "DELETE /v1/projects/{projectId}/automation-rules/{ruleId}",
     }
 )
 
@@ -841,6 +845,27 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PUT",
         "/v1/projects/prj-1/workflow-roles/selection",
         {"mode": "all", "reason": "sample"},
+    ),
+    # 0.7.0 · #432 M1 · 事件自动化规则配置：样例不带 If-Match ⇒ 400 if_match_required
+    # （不是 501）；正面语义由 tests/test_automation_rules_api.py 覆盖
+    "POST /v1/projects/{projectId}/automation-rules": (
+        "POST",
+        "/v1/projects/prj-1/automation-rules",
+        {
+            "name": "sample rule",
+            "trigger": {"events": ["story.created"]},
+            "actions": [{"type": "archive", "reason": "sample"}],
+        },
+    ),
+    "PATCH /v1/projects/{projectId}/automation-rules/{ruleId}": (
+        "PATCH",
+        "/v1/projects/prj-1/automation-rules/rule_0123456789abcdef",
+        {"name": "sample rename"},
+    ),
+    "DELETE /v1/projects/{projectId}/automation-rules/{ruleId}": (
+        "DELETE",
+        "/v1/projects/prj-1/automation-rules/rule_0123456789abcdef",
+        None,
     ),
 }
 

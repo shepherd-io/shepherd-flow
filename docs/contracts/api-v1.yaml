@@ -6317,6 +6317,230 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/projects/{projectId}/automation-rules:
+    get:
+      tags: [read]
+      summary: 项目自动化规则清单（未软删；0.7.0 · #432 M1）
+      description: >-
+        项目级事件自动化规则**读面**：只投影规则本体（`id` / `name` /
+        `description` / `enabled` / `revision` / `trigger` / `condition` /
+        `actions` / `start_after_event_id` / `disabled_reason` /
+        `consecutive_failures` / 创建与更新信息），不返回 run 历史（run log 由
+        `automation_runs` 单独承载，M2 起才有读面）。
+        只含**未软删**规则（`deleted_at_ms IS NULL`），按 `created_at_ms, id`
+        升序（读面确定性）。可见性同项目读（`project:read`）：非成员 / 项目不存在
+        ⇒ 404 `project_not_found`（不区分，避免探测）。
+        067 迁移未装（缺表）⇒ 200 + 空清单（降级不 500）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AutomationRuleList"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+    post:
+      tags: [lifecycle]
+      summary: 新建项目自动化规则（maintainer / owner；0.7.0 · #432 M1）
+      description: >-
+        新建**项目级**事件自动化规则。body 字段闭集：`name`（≤120，必填）/
+        `description`（≤500）/ `enabled`（布尔，缺省 true）/ `trigger`
+        （`{"events": [...]}`，1–20 项，精确事件须登记在
+        `GET /v1/automation/event-types` 目录，glob 须至少命中一个目录事件）/
+        `condition`（条件 DSL，`{}` 或省略 = 恒真）/ `actions`（1–10 项，闭集动作）。
+        - **校验**：未知顶层字段 / 未知动作 / 未知操作符 / 悬空引用（状态 / 角色 /
+          版本 / 成员 / 自定义字段，按本项目隔离）⇒ 400 `automation_rule_invalid`
+          （`details.reason` 稳定机读码、`details.field` 字段路径），**不落库**。
+        - **权限**：本项目 `workflow:manage`（最低 maintainer / owner，含智能体）；
+          `acting_as` 的生效身份与 owner 天花板原样生效；非成员 404，developer /
+          reporter 403 `forbidden_role`。
+        - **启用边界**：新建即 `start_after_event_id = max(domain_events.id)` ——
+          不对创建前的历史事件补跑。
+        - **幂等 / 版本 / 审计**：`Idempotency-Key` 与 `If-Match: "rev=0"` 必填
+          （首次写入 `rev=0`，给别的值 ⇒ 409 `version_conflict`）；同键重放回放
+          首次响应、不新建第二条规则；写入 `automation.rule_created`
+          （`resource_type=automation_rule`，payload before / after / revision / actor）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AutomationRuleCreateInput"}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AutomationRuleResult"}
+        "400":
+          description: 校验失败（`automation_rule_invalid` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/projects/{projectId}/automation-rules/{ruleId}:
+    get:
+      tags: [read]
+      summary: 单条自动化规则详情（0.7.0 · #432 M1）
+      description: >-
+        可见性同项目读（`project:read`）。规则不存在 / 已软删 / 属于别的项目 ⇒
+        一律 404 `automation_rule_not_found`（对外不区分，不泄露存在性）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: ruleId
+          in: path
+          required: true
+          description: 规则 id（`rule_<16 hex>`）
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AutomationRule"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+    patch:
+      tags: [lifecycle]
+      summary: 修改 / 启停自动化规则（maintainer / owner；0.7.0 · #432 M1）
+      description: >-
+        body 是创建字段（`name` / `description` / `enabled` / `trigger` /
+        `condition` / `actions`）的**子集**；语义是**整体重新校验**（补丁叠到当前
+        规则上重跑 trigger / condition / actions + 引用校验），不是局部放过。
+        - **revision 乐观锁**：`If-Match: "rev=N"` 必须等于当前 `revision`，不符 ⇒
+          409 `version_conflict` 且不落库；不存在 / 已软删 ⇒ 404
+          `automation_rule_not_found`。
+        - **同值**（内容与 `enabled` 都没变）⇒ 200 `changed=false`，不涨 revision、
+          不写事件。
+        - **启用（0→1）**：清空 `disabled_reason` / `consecutive_failures` 并刷新
+          `start_after_event_id = max(domain_events.id)`；**内容修改**（name /
+          description / trigger / condition / actions 任一变化）也刷新边界 —— 避免
+          改完规则追溯旧事件；停用（1→0）不动边界。
+        - **权限**：同创建（`workflow:manage`，最低 maintainer / owner）。
+        - **审计**：内容变化写 `automation.rule_updated`；0→1 写
+          `automation.rule_enabled`；1→0 写 `automation.rule_disabled`（内容与启停
+          同时变 ⇒ 两条事件同一 revision）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: ruleId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AutomationRuleUpdateInput"}
+      responses:
+        "200":
+          description: 已更新（同值 / 幂等重放 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AutomationRuleResult"}
+        "400":
+          description: 校验失败（`automation_rule_invalid` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 规则不存在或已软删（`automation_rule_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+    delete:
+      tags: [lifecycle]
+      summary: 软删除自动化规则（maintainer / owner；0.7.0 · #432 M1）
+      description: >-
+        **软删除**：写 `deleted_at_ms` 并 `revision + 1`，不物理删行、不改
+        `automation_runs`（run 历史必须比规则活得久）。删除后规则在读面一律不可见
+        （清单不含 / 详情 404）；已软删 / 不存在 ⇒ 404 `automation_rule_not_found`。
+        无请求体；`Idempotency-Key` 与 `If-Match: "rev=N"` 必填（不符 ⇒ 409
+        `version_conflict`）。写入 `automation.rule_deleted`。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: ruleId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: 已软删（同键重放回放首次响应）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AutomationRuleDeleteResult"}
+        "400":
+          description: 传输 / 头校验失败（`invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 规则不存在或已软删（`automation_rule_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/automation/event-types:
+    get:
+      tags: [read]
+      summary: 自动化事件目录（可作为 trigger.events 的事件 + 动作闭集；0.7.0 · #432 M1）
+      description: >-
+        自动化**触发事件目录**：每项 `action` / `resource_type` / `description` /
+        `schema_version` / `payload_fields`（payload 字段声明，含
+        `name` / `type` / `required` / `description`）。数据源与配置校验**同源**
+        （`automation_events.catalog()`）—— 客户端不需手抄第二套目录。
+        全局公共目录（不是某个项目的数据）：任意已认证调用者都可读，写侧才按
+        `workflow:manage` 判。只做**配置面**说明，不代表已支持规则执行。
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AutomationEventTypes"}
+
   /v1/issues/{issueId}/workflow:
     get:
       tags: [read]
@@ -7174,6 +7398,9 @@ components:
             # 0.6.0 · #419 · 项目角色启用选择（409 冲突族）
             - role_in_use
             - role_not_selected_in_project
+            # 0.7.0 · #432 M1 · 事件自动化规则配置（400 校验失败 / 404 不存在或已软删）
+            - automation_rule_invalid
+            - automation_rule_not_found
             - forbidden
             - rate_limited
             - internal_error
@@ -11293,3 +11520,150 @@ components:
         selection: {$ref: "#/components/schemas/ProjectRoleSelection"}
         revision: {type: integer}
         changed: {type: boolean}
+
+    AutomationRule:
+      type: object
+      required:
+        - id
+        - project_id
+        - name
+        - description
+        - enabled
+        - revision
+        - trigger
+        - condition
+        - actions
+        - start_after_event_id
+        - disabled_reason
+        - consecutive_failures
+        - created_by
+        - created_at_ms
+        - updated_by
+        - updated_at_ms
+        - deleted_at_ms
+      properties:
+        id: {type: string}
+        project_id: {type: string}
+        name: {type: string}
+        description: {type: string}
+        enabled: {type: boolean}
+        revision:
+          type: integer
+          description: '与 `If-Match: "rev=N"` 对齐（列 `rule_revision`）'
+        trigger: {type: object, additionalProperties: true}
+        condition: {type: object, additionalProperties: true}
+        actions:
+          type: array
+          items: {type: object, additionalProperties: true}
+        start_after_event_id:
+          type: integer
+          description: '规则激活边界：只处理 id > 此值的事件（防历史补跑）'
+        disabled_reason: {type: string}
+        consecutive_failures: {type: integer}
+        created_by: {type: string}
+        created_at_ms: {type: integer}
+        updated_by: {type: string}
+        updated_at_ms: {type: integer}
+        deleted_at_ms: {type: ["integer", "null"]}
+
+    AutomationRuleList:
+      type: object
+      required: [project_id, items]
+      properties:
+        project_id: {type: string}
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/AutomationRule"}
+
+    AutomationRuleCreateInput:
+      type: object
+      additionalProperties: false
+      required: [name, trigger, actions]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 120}
+        description: {type: string, maxLength: 500}
+        enabled: {type: boolean}
+        trigger:
+          type: object
+          additionalProperties: false
+          required: [events]
+          properties:
+            events:
+              type: array
+              description: '事件模式（精确事件或 glob，1–20 项；须登记在事件目录）'
+              items: {type: string}
+        condition:
+          type: object
+          additionalProperties: true
+          description: '条件 DSL；`{}` 或省略 = 恒真'
+        actions:
+          type: array
+          description: '1–10 个闭集动作（set_target_version / assign / transition / append_task / notify / archive）'
+          items: {type: object, additionalProperties: true}
+
+    AutomationRuleUpdateInput:
+      type: object
+      additionalProperties: false
+      description: 'AutomationRuleCreateInput 字段的子集（补丁语义：叠到当前规则上整体重新校验）'
+      properties:
+        name: {type: string, minLength: 1, maxLength: 120}
+        description: {type: string, maxLength: 500}
+        enabled: {type: boolean}
+        trigger:
+          type: object
+          additionalProperties: false
+          required: [events]
+          properties:
+            events:
+              type: array
+              items: {type: string}
+        condition: {type: object, additionalProperties: true}
+        actions:
+          type: array
+          items: {type: object, additionalProperties: true}
+
+    AutomationRuleResult:
+      type: object
+      required: [rule, revision, changed]
+      properties:
+        rule: {$ref: "#/components/schemas/AutomationRule"}
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    AutomationRuleDeleteResult:
+      type: object
+      required: [rule_id, deleted_at_ms, revision, changed]
+      properties:
+        rule_id: {type: string}
+        deleted_at_ms: {type: integer}
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    AutomationEventType:
+      type: object
+      required: [action, resource_type, description, schema_version, payload_fields]
+      properties:
+        action: {type: string}
+        resource_type: {type: string}
+        description: {type: string}
+        schema_version: {type: integer}
+        payload_fields:
+          type: array
+          items:
+            type: object
+            required: [name, type, required, description]
+            properties:
+              name: {type: string}
+              type: {type: string}
+              required: {type: boolean}
+              description: {type: string}
+
+    AutomationEventTypes:
+      type: object
+      required: [schema_version, items]
+      properties:
+        schema_version: {type: integer}
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/AutomationEventType"}
+

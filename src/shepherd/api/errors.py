@@ -45,6 +45,11 @@ CODE_ROLE_IN_USE = "role_in_use"
 #: 0.6.0 · #419 · 分配 / 应用了未被项目选中（或业务线不适用）的角色 ⇒ 409。
 #: 与 :data:`shepherd.flow.role_selection.CODE_ROLE_NOT_SELECTED_IN_PROJECT` 同一串。
 CODE_ROLE_NOT_SELECTED_IN_PROJECT = "role_not_selected_in_project"
+#: 0.7.0 · #432 M1 · 事件自动化规则校验失败（400；``details.reason`` 指明具体失败，
+#: ``details.field`` 是字段路径）。与 :mod:`shepherd.flow.automation_errors` 同一串。
+CODE_AUTOMATION_RULE_INVALID = "automation_rule_invalid"
+#: 0.7.0 · #432 M1 · 自动化规则不存在 / 已软删（404；对外不区分，已删不可恢复）。
+CODE_AUTOMATION_RULE_NOT_FOUND = "automation_rule_not_found"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
@@ -477,6 +482,9 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_WORKFLOW_CONFIG_INVALID,
         CODE_ROLE_IN_USE,
         CODE_ROLE_NOT_SELECTED_IN_PROJECT,
+        # 0.7.0 · #432 M1 · 事件自动化规则配置
+        CODE_AUTOMATION_RULE_INVALID,
+        CODE_AUTOMATION_RULE_NOT_FOUND,
         CODE_ISSUE_BATCH_COUNT_MISMATCH,
         CODE_TASK_HAS_DELIVERY,
         # 0.6.0 · #411 · 同项目跨 Issue 移动 Task
