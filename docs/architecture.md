@@ -79,6 +79,7 @@ Shepherd Flow 是一个**多平台、多 Profile、流程优先**的 Agent 框�
 - **`gateway/post_loop_guard.py`** — Agent 循环后的产出守卫（含审计拦截）
 - **`process/`** — 流程引擎：模板解析（`template.py`）、实例化（`instantiator.py`）、执行（`engine.py`）、审批（`approval.py`）、需求日志（`requirement_log.py`）
 - **`flow/`** — Story / Phase / Task 数据层与进度报告（`db.py`、`templates.py`）
+- **`flow/automation_*`** — 事件自动化（[设计](design/event-automation.md)）：规则模型 / 校验 / 事件目录 / 条件 DSL（`automation_rules.py`、`automation_condition.py`、`automation_events.py`、`automation_refs.py`）、runner 游标 / 租约 / 限流（`automation_runner.py`）、动作执行与自动化主体（`automation_exec.py`、`automation_principal.py`）、只读运维盘点 `automation_inventory`（`automation_doctor.py`，doctor F6 与 `shepherd automation status` 共用）
 - **`kanban/`** — ⚠️ **已废弃**：任务看板实现（数据 / 调度 / 执行进程 / 工具面）保留在仓库中，但**从未接线到工具注册表**，数据表恒空。任务分派走 `flow/`（Story → Task）+ 牧笛通道。见 [看板协作](design/kanban-collaboration.md) 头部说明
 - **`cron/`** — 定时调度与同步委派（`scheduler.py`、`delegate.py`）
 - **`core/`** — Agent 循环与 LLM 调用（`loop.py`、`llm.py`）
@@ -135,6 +136,7 @@ Shepherd Flow 是一个**多平台、多 Profile、流程优先**的 Agent 框�
 | 新增流程模板 | 定义 Story/Phase/Task 结构 | `flow/templates.py`、`process/template.py` |
 | 新增模型厂商 | 实现 provider adapter | `providers/adapters.py` |
 | 新增定时任务 | 声明式调度 | `cron/scheduler.py` |
+| 新增事件自动化动作 | `register_action` 注册处理器（走命令层，不直接写表）+ 在自动化主体窄表加命令动作白名单 | `flow/automation_exec.py`、`flow/automation_principal.py`（[事件自动化](design/event-automation.md) §7.1） |
 
 ---
 

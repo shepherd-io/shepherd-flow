@@ -15,7 +15,8 @@
 | M0 | 数据模型（迁移 067）+ 事件目录 + 规则校验 + 条件求值纯模块 | 已落地 |
 | M1 | 规则**配置面**：6 个 API 端点（清单 / 详情 / 创建 / 修改 / 软删 + 事件目录）、授权与 `workflow:manage`、`Idempotency-Key` + `If-Match` 乐观锁、`start_after_event_id` 激活边界、审计事件 | 已落地（**仅配置面**，无 runner / 无执行） |
 | M2 | runner（event-driven / standalone）+ run log + 租约与游标 + 配置 CLI（`shepherd automation ...`） | 已落地（runner 核心 + v1 三动作 + dry-run + CLI） |
-| M3 | 六个动作的执行（含门禁类 effect 拦截与限流） | 未落地（剩余三动作 `append_task` / `notify` / `archive`） |
+| M3 | 六个动作的执行（含门禁类 effect 拦截与限流） | 已落地（v1 动作闭集齐 + 0.6 删除路径引用冲突） |
+| M4 | 运维与可观测：doctor F6 自动化体检、`shepherd automation status` 体检段、验收测试与试点规则 | 已落地 |
 
 M0 的交付物是**零行为变化**：迁移只加 4 张空表，没有任何调用方读它们；不 seed、
 不回填、不改任何既有表。
@@ -64,6 +65,23 @@ M0 的交付物是**零行为变化**：迁移只加 4 张空表，没有任何�
   不执行动作。
 - **CLI**：`shepherd automation list|show|create|update|enable|disable|delete|dry-run|run|run-once|status`
   统一入口（配置写路径走命令层，审计与 revision 同 API）。
+
+**M4 已落地（运维 / 可观测 / 验收）**：
+
+- **读侧盘点 `flow/automation_doctor.py::automation_inventory(path, config=...)`** ——
+  doctor F6 与 `shepherd automation status` 的**唯一真源**（只读，不改库、不修配置；
+  详见 §13）。缺表（067 未迁移）判 `absent` 且视为 OK。
+- **`scripts/install.sh doctor` F6 事件自动化**：对 `flow.db` 逐项点名坏规则 / 配置
+  问题（`ok` / `warn` 两态，WARN 不挡主通道，退出码仍 0）。
+- **`shepherd automation status` 增加体检段**：除游标 / 租约 / run 计数外，再报
+  `规则总数 / 启用 / 自动停用`、`游标落后`、`运行模式（deployment.automation）`、
+  `inventory` 状态与 `problems`。
+- **配置体检 `automation_config_view(config)`**：`deployment.automation.*` 类型 / 取值 /
+  未知键 + `standalone` 却没有任何 runner 持租约 ⇒ 点名（非法 `mode` 的生效后果是网关
+  按 `embedded` 跑，不报错）。
+- **验收测试与试点规则**：`tests/test_automation_acceptance.py` 按 §14 十项逐条跑，
+  另含三条试点规则端到端（新 Issue 自动 target version；Task claimed 后 Issue start；
+  Issue resolved 后 append_task + notify）。
 
 ## 二、第一性原理与边界
 
@@ -393,7 +411,48 @@ append-only 终态 run log（不更新、不删除）：
 - 删除自定义状态 / 角色、删除版本、撤销成员都可能让规则引用悬空：写入前校验 + 删除
   前冲突扫描（5.3）双保险。
 
-## 十三、验证
+## 十三、运维与可观测（M4 已落地）
+
+- **单一真源**：`flow/automation_doctor.py::automation_inventory(path, config=...)` 只读盘点
+  `flow.db` + `deployment.automation` 配置，返回
+  `{state, problems[], counts{...}, runner{...}, lease{...}, config{...}, checked_at_ms}`
+  （`checked_at_ms` = 本次盘点判据所用的 `now`，与 tick 过旧 / 租约过期同一时钟；
+  `runner.tick_stale_ms` = 本次生效的 tick 过旧阈值）。
+  `state`：`absent`（库 / 自动化表不存在，未启用能力 = OK）/ `ok` / `warn`（有
+  `problems`）/ `unavailable`（只读连接打不开）。**只报告，不改库、不修配置**。
+- **doctor F6**：`scripts/install.sh doctor` 在 F5 工作流配置之后对 `flow.db` 跑同一份
+  盘点，`[OK] F6 事件自动化` / `[WARN] F6 事件自动化`（WARN 不挡主通道，退出码仍 0），
+  无框架解释器或读不了 ⇒ WARN「取不到」不静默。
+- **`shepherd automation status`**：在游标 / 最近 tick / `last_error` / 租约 / run 计数
+  之外，追加 `规则总数 / 启用 / 自动停用`、`游标落后（event 数）`、`运行模式`、
+  `体检（inventory）` 与逐条 `problems`；`--json` 里是 `runner` / `lease_holder` /
+  `runs` / `config` / `inventory{state, problems, counts}`。
+- **盘点项**（判据与 runner 读侧一致，fail-closed）：
+  - 规则 JSON 损坏 / 未知 action / 无效 trigger / 无效 condition / 无效 actions ⇒ 该
+    规则在 runner 会被跳过 ⇒ 逐条点名 `rule <id>: ...`；
+  - 0.6 引用悬空（状态 / 角色 / 版本 / 成员 / 自定义字段 / 低于 developer 的成员）⇒ 逐条
+    点名（自定义字段的定义行在 `project_field_defs`，停用 / 删除后 `issue.custom_fields.<key>`
+    永远取不到 ⇒ 规则静默不触发；写侧 `validate_references` 已拦，读侧点名兜底）；
+  - `disabled_reason=too_many_failures` 的自动停用规则 ⇒ 点名；
+  - 最近 60s 内的 `automation_rate_limited` run ⇒ 点名；
+  - runner 游标未初始化 / 落后于 `max(domain_events.id)` / 最近 tick 过旧且仍有启用规则 /
+    `last_error` 非空 ⇒ 点名；**tick 过旧阈值 = `max(60s, 2 × poll_interval)`**（默认
+    `poll_interval=2` ⇒ 60s 不变；`poll_interval > 30s` 时按 2×poll_interval 放宽，合法
+    大间隔配置不再被持续误报「no runner is ticking」）；`standalone` 的「没人消费」判据
+    用同一阈值；
+  - 读侧查询失败（`automation_runs` / `automation_runner_state` / `automation_runner_lease`
+    / `domain_events` 表损坏或查询报错）⇒ 向 `problems` 追加 `runs: <exc>` /
+    `runner state: <exc>` / `runner lease: <exc>` / `events: <exc>`，**不吞成「无数据」**
+    （返回结构不变、不抛异常，由 `problems` 统一置 `state=warn`）；
+  - 租约过期残留（`expires_at_ms <= now`）⇒ 点名（上一个 runner 没正常释放）；
+  - `deployment.automation.`* 类型 / 取值错误、未知键（非法 `mode` 会被网关静默按
+    `embedded` 跑）、`standalone` 却没人持租约 ⇒ 点名；
+  - 四张自动化表只存在一部分（迁移半截）⇒ 点名缺失表。
+- **不在盘点范围（只读约束）**：不改规则、不修游标、不删租约、不改 profile 配置、
+  不触发 runner；修复路径仍是既有 CLI / API（`shepherd automation show|update|delete`
+  与 `deployment.automation.*` 配置）。
+
+## 十四、验证
 
 ```bash
 python -m pytest tests/test_automation_foundation.py tests/test_automation_events.py -q
@@ -410,6 +469,9 @@ python -m pytest tests/test_automation_runner.py tests/test_automation_cli.py -q
 # M3（六个动作齐 + 六动作端到端 + 0.6 删除路径引用冲突）
 python -m pytest tests/test_automation_m3_actions.py -q
 python -m pytest tests/test_automation_reference_conflict.py -q
+# M4（doctor F6 + 运维体检 + 验收/试点）
+python -m pytest tests/test_automation_doctor.py tests/test_automation_acceptance.py -q
+bash scripts/check-docs.sh && bash scripts/prepush-redline-check.sh
 ```
 
 - `tests/test_automation_foundation.py` —— 迁移 067 与 `ensure_schema()` DDL 逐字同构、
@@ -448,3 +510,17 @@ python -m pytest tests/test_automation_reference_conflict.py -q
 - `tests/test_automation_rules_api.py`（M2 追加）—— `GET .../{ruleId}/dry-run`：
   返回匹配与动作计划、无副作用（不写 run / 不动游标 / 不改 Issue）、`event_id` /
   `limit` 校验、权限同项目读、404 `automation_rule_not_found`（含事件不存在）。
+- `tests/test_automation_m3_actions.py`（M3）—— 六个动作走命令层：`append_task`（角色 /
+  预设 / 终态拒绝 / 重开）、`notify`（只写账本、收件人运行时校验）、`archive`（门禁
+  守卫）、`transition` 门禁 effect 拒绝、端到端两轮扫描、run log 审计、dry-run 计划。
+- `tests/test_automation_reference_conflict.py`（M3）—— 删除被规则引用的状态 / 角色
+  ⇒ 409 `automation_reference_conflict` + `rule_ids`，规则 JSON 原样不动；软删规则不
+  阻塞清理；缺 067 时行为与 0.7.0 前一致。
+- `tests/test_automation_doctor.py`（M4）—— `automation_inventory` / `automation_config_view`：
+  新鲜库 `ok`、缺表 `absent` / 半截表 `warn`、规则 JSON 损坏 / 未知 action / 无效 trigger /
+  无效 condition、状态 / 角色 / 版本 / 成员引用悬空、自动停用、限流 run、游标未初始化 /
+  落后 / tick 过旧、租约过期残留、配置类型与取值错误 / 未知键 / standalone 无 runner；
+  只读（不建 `-wal`）；并真跑 `install.sh doctor` 断言 F6 的 OK / WARN 两态。
+- `tests/test_automation_acceptance.py`（M4）—— §14 十项逐条在真实命令层 + 真实
+  `flow.db` 上跑（触发 / 条件 / 动作与门禁 / 幂等与回滚 / 恢复 / 防循环 / 审计 / 权限 /
+  0.6 兼容与删除冲突 / dry-run）+ 三条试点规则端到端。

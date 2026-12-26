@@ -272,12 +272,28 @@ def test_cli_run_once_consumes_events_and_status_reports(cli_env, monkeypatch, c
         "assignee"
     ] == DEV
 
+    # 动作自己产生的 issue.assigned 事件还在游标后面 ⇒ 再 tick 一次追平（会被防循环跳过）
+    settle = runner_mod.AutomationRunner(db_path=cli_env).run_once()
     rc, out, _ = run_cli(monkeypatch, capsys, "automation", "status", "--db", cli_env, "--json")
     assert rc == 0
     status = json.loads(out)
-    assert status["runner"]["last_event_id"] == stats["cursor_after"]
+    assert status["runner"]["last_event_id"] == settle["cursor_after"]
     assert status["lease_holder"] == ""
     assert status["runs"]["succeeded"] == 1
+    # M4：status 复用 doctor F6 的同一份只读盘点
+    assert status["inventory"]["state"] == "ok"
+    assert status["inventory"]["counts"]["rules"] == 1
+    assert status["inventory"]["counts"]["enabled_rules"] == 1
+    assert status["inventory"]["problems"] == []
+    assert status["config"]["present"] is False  # 无 profile 配置 ⇒ 不猜模式
+    # checked_at_ms 只在外层（盘点内部的同名键不与它冲突）
+    assert isinstance(status["checked_at_ms"], int) and status["checked_at_ms"] > 0
+    assert "checked_at_ms" not in status["inventory"]
+
+    # 文本形态也给人看：多出规则计数 / 游标落后 / 运行模式 / 体检
+    rc, out, _ = run_cli(monkeypatch, capsys, "automation", "status", "--db", cli_env)
+    assert rc == 0
+    assert "规则 · rules" in out and "体检 · inventory" in out
 
 
 # ── 4. --db 统一（所有子命令同一个库，不出现「读 A 库写默认库」）─────────────

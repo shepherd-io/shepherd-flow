@@ -2613,6 +2613,57 @@ print("; ".join(report.get("problems") or []))
           fi ;;
       esac
     done
+
+    # ── F6 事件自动化（flow.db 专项，0.7.0 #432 M4）────────────────────
+    # 为什么单列一项：规则是**数据行**配置（手工改库 / 0.6 目录被删后留下的悬空引用 /
+    # 规则 JSON 损坏 / 未知动作 / 无效 trigger / 自动停用 / 限流 / runner 游标落后 /
+    # 租约过期残留 / deployment.automation 写错）—— 写侧校验拦不住「写进去之后才坏
+    # 的东西」，runner 读侧 fail-closed 会跳过该规则，但报错只在运行期日志里。这里只读
+    # 点名，不替人改库、不替人改配置；判据唯一真源是
+    # ``shepherd.flow.automation_doctor.automation_inventory``。
+    for db in "${dbs[@]}"; do
+      case "${db##*/}" in
+        flow.db)
+          if [ -z "$py" ]; then
+            doctor_warn "$(bi "F6 事件自动化" "F6 event automation")" \
+              "$(bi "${db##*/}: 无框架解释器 ⇒ 盘不出事件自动化（取不到）" "${db##*/}: no framework interpreter ⇒ cannot inventory event automation (unavailable)")" "" 
+          else
+            f6="$("$py" -c '
+import sys
+
+from shepherd.flow.automation_doctor import automation_inventory
+
+cfg = None
+try:
+    from shepherd.config_loader import load_profile_config
+
+    cfg = load_profile_config(sys.argv[2] or "default", sys.argv[3] or None)
+except Exception:
+    cfg = None
+report = automation_inventory(sys.argv[1], config=cfg)
+print(str(report.get("state") or "unavailable"))
+print("; ".join(str(p) for p in (report.get("problems") or [])))
+' "$db" "$PROFILE" "$SHEPHERD_HOME" 2>/dev/null || true)"
+            f6_state="$(printf '%s\n' "$f6" | sed -n '1p')"
+            f6_detail="$(printf '%s\n' "$f6" | sed -n '2p')"
+            case "$f6_state" in
+              absent)
+                doctor_ok "$(bi "F6 事件自动化" "F6 event automation")" \
+                  "$(bi "${db##*/}: 自动化表尚未建立（未迁移）⇒ 无自动化规则" "${db##*/}: automation tables are not installed yet (not migrated) ⇒ no automation rules")" ;;
+              ok)
+                doctor_ok "$(bi "F6 事件自动化" "F6 event automation")" \
+                  "$(bi "${db##*/}: 规则 / 引用 / runner 游标与租约 / 配置全部正常（runner 不会跳过规则）" "${db##*/}: rules / references / runner cursor and lease / config are all valid (the runner will not skip rules)")" ;;
+              warn)
+                doctor_warn "$(bi "F6 事件自动化" "F6 event automation")" \
+                  "$(bi "${db##*/}: automation_invalid — $f6_detail（有问题的规则会被 runner 跳过；配置 / 游标 / 租约问题按上面逐条点名，均不回落宽松行为）" "${db##*/}: automation_invalid — $f6_detail (broken rules are skipped by the runner; config / cursor / lease problems are listed above; nothing falls back to looser behaviour)")" \
+                  "$(bi "按上面逐条修好规则（shepherd automation show/update/delete）或 deployment.automation 配置 / runner 状态后复查；doctor 只读，不改库" "fix the items listed above — rules (shepherd automation show/update/delete), deployment.automation config, or runner state — and re-run doctor; doctor is read-only and never writes")" ;;
+              *)
+                doctor_warn "$(bi "F6 事件自动化" "F6 event automation")" \
+                  "$(bi "${db##*/}: 盘不出事件自动化（取不到）" "${db##*/}: the event automation is unreadable (unavailable)")" "" ;;
+            esac
+          fi ;;
+      esac
+    done
   fi
 
   # ── G 出站可达性（只握手、不调用）────────────────────────────────────
