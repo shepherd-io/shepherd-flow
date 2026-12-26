@@ -7451,6 +7451,8 @@ components:
             # 0.7.0 · #432 M1 · 事件自动化规则配置（400 校验失败 / 404 不存在或已软删）
             - automation_rule_invalid
             - automation_rule_not_found
+            # 0.7.0 · #432 M3 · 删除自定义状态 / 角色命中自动化规则引用（409，`details.rule_ids`）
+            - automation_reference_conflict
             - forbidden
             - rate_limited
             - internal_error

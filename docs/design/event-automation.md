@@ -206,11 +206,19 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
 
 - 规则、条件引用的状态 / 角色 / 版本 / 成员全部按项目隔离：版本必须属于同一项目，
   成员资格来自 `project_members`，状态 / 角色来自全局目录。
-- 0.6 删除自定义状态 / 角色前的冲突扫描 `automation_refs.find_rule_ids_referencing`
-  已经存在（纯模块，可单测），**但 M1 尚未把它接进 0.6 的删除命令** —— 目前
-  生效的只有写入前引用校验（`ProjectReferenceChecker`，`create` / `update` 都跑）。
-  「删掉一个仍被规则引用的状态 / 角色」在扫描接线之前不会被 `automation_reference_conflict`
-  （409）挡住，属于已知缺口，接线留给后续里程碑；本机制不改 0.6 删除命令本身。
+- 0.6 删除自定义状态 / 角色前的冲突扫描已接线（0.7.0 · #432 M3）：
+  `automation_refs.find_rule_ids_referencing` 由 M3 的删除命令直接调用 —— 命中 ⇒ `409 automation_reference_conflict`、
+  `details.rule_ids` 列出命中的未软删规则、**拒删且不改写规则**（`migrate_to` / `mode=migrate`
+  也一样）；读不出引用清单（`sqlite3.Error`）同样 fail closed；软删规则不挡清理；
+  缺 067 表时行为与 0.7.0 之前逐字一致。写入前引用校验（`ProjectReferenceChecker`，
+  `create` / `update` 都跑）仍是第一道门。编辑路径只改 label / category /
+  business_line_key，不改 key，所以不会制造悬空引用。
+  已知边界：`delete_version` / 撤销成员目前只有写入前校验（删除后会让版本 / 成员
+  引用悬空），没有 409 挡板，留给后续里程碑。
+- 状态引用收集范围（`automation_refs.referenced_status_keys`）：条件里 `issue.status` 的
+  `eq` / `in` 与 `ne`（标量值 —— `ne triage` 引用着 `triage`，删了它条件语义会静默改变），
+  以及动作的 `transition.to_status`。`exists` 不看 value、`contains` 是子串语义，两者都不计入
+  （避免误报）。
 
 ## 六、条件 DSL
 
@@ -369,7 +377,7 @@ append-only 终态 run log（不更新、不删除）：
 - `forbidden_role`（403；成员身份成立但不足 `workflow:manage`）
 - `project_not_found`（404；非成员 / 项目不存在，读写面同口径）
 - `automation_effect_forbidden`（403；门禁类 effect 不可自动执行 —— M3 运行时产生）
-- `automation_reference_conflict`（409；删除状态 / 角色命中规则引用 —— 扫描尚未接入 0.6 删除命令，见 §5.3）
+- `automation_reference_conflict`（409；删除状态 / 角色命中规则引用，`details.rule_ids` 列出命中的未软删规则 —— M3 已接进 0.6 删除命令，见 §5.3）
 - `automation_rate_limited`（run log `error_code` —— M3）
 
 ## 十二、与 0.6 workflow 配置的衔接
@@ -399,6 +407,9 @@ python -m pytest tests/test_config_facts_table.py -q
 python3 scripts/gen-config-table.py --check
 # M2（runner + 三动作 + dry-run + CLI）
 python -m pytest tests/test_automation_runner.py tests/test_automation_cli.py -q
+# M3（六个动作齐 + 六动作端到端 + 0.6 删除路径引用冲突）
+python -m pytest tests/test_automation_m3_actions.py -q
+python -m pytest tests/test_automation_reference_conflict.py -q
 ```
 
 - `tests/test_automation_foundation.py` —— 迁移 067 与 `ensure_schema()` DDL 逐字同构、

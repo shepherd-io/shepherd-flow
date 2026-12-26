@@ -125,6 +125,8 @@ CODE_ROLE_NOT_SELECTED_IN_PROJECT = role_selection.CODE_ROLE_NOT_SELECTED_IN_PRO
 #: 0.7.0 · #432 M1 · 事件自动化规则配置（码的真源在 ``flow/automation_errors.py``）
 CODE_AUTOMATION_RULE_INVALID = automation_errors.CODE_AUTOMATION_RULE_INVALID
 CODE_AUTOMATION_RULE_NOT_FOUND = automation_errors.CODE_AUTOMATION_RULE_NOT_FOUND
+#: 0.7.0 · #432 M3 · 删自定义状态 / 角色命中自动化规则引用（409，冲突族；真源同上游）
+CODE_AUTOMATION_REFERENCE_CONFLICT = automation_errors.CODE_AUTOMATION_REFERENCE_CONFLICT
 CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
 CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
 CODE_PROJECT_NOT_FOUND = "project_not_found"
@@ -761,6 +763,8 @@ _HTTP_STATUS: dict[str, int] = {
     # 0.7.0 · #432 M1 · 事件自动化规则配置（校验失败 400 / 不存在 404）
     CODE_AUTOMATION_RULE_INVALID: 400,
     CODE_AUTOMATION_RULE_NOT_FOUND: 404,
+    # 0.7.0 · #432 M3 · 删自定义状态 / 角色命中自动化规则引用（冲突族 409）
+    CODE_AUTOMATION_REFERENCE_CONFLICT: 409,
     # 0.7.0 · #432 M2 · 自动化执行：门禁类 effect 拒绝 / 自动化主体授权拒绝
     automation_errors.CODE_AUTOMATION_EFFECT_FORBIDDEN: 403,
     automation_principal.CODE_AUTOMATION_PRINCIPAL_DENIED: 403,
@@ -7716,6 +7720,7 @@ def append_task(
     *,
     issue_id: str,
     title: str,
+    description: str = "",
     phase: str = "",
     assignee: str = "",
     role_key: str = "",
@@ -7749,10 +7754,17 @@ def append_task(
       （业务线优先于通用 ``''``）；预设人员已不是项目成员 ⇒ 400
       ``invalid_workflow_config``（``reason=preset_member_required``），不落非成员负责人。
     - Task 状态机与经办人操作语义**不变**（不开放 Task 状态策略）。
+
+    0.7.0 · #432 M3（``description`` 可选参数，自动化 ``append_task`` 动作用）：
+
+    - ``description`` ≤ 2000 字符；落 ``flow_tasks.metadata`` 的 ``description`` 键
+      （``flow_tasks`` 没有独立正文列，``metadata`` 是既有的扩展 JSON，任务读面本来就投影它）。
+      HTTP 面（``POST /v1/issues/{issueId}/tasks``）不开这个字段 —— 只有命令层 / 自动化动作能传。
     """
     issue_ref = str(issue_id or "").strip()
     issue_s = issue_ref
     title_s = str(title or "").strip()
+    description_s = str(description or "").strip()
     if not issue_ref:
         return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填", reason="issue_id_required")
     if not title_s:
@@ -7760,6 +7772,13 @@ def append_task(
     if len(title_s) > 200:
         return _fail(
             CODE_INVALID_ARGUMENT, "title 超过 200 字符上限", reason="title_too_long", max_length=200
+        )
+    if len(description_s) > 2000:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "description 超过 2000 字符上限",
+            reason="description_too_long",
+            max_length=2000,
         )
     deps_in = depends_on
     if isinstance(deps_in, str):
@@ -7776,6 +7795,10 @@ def append_task(
         "role_key": role_key_s,
         "depends_on": deps_refs,
     }
+    # 幂等体只在真有 description 时多这一格 —— 老调用方（HTTP 面不传 description）的
+    # 幂等哈希逐字不变，重放不会因为多了一个空字段被判成「同键不同体」。
+    if description_s:
+        body["description"] = description_s
     now = _now(now_ms)
     try:
         with _transaction(conn, path=path) as work:
@@ -7889,6 +7912,13 @@ def append_task(
                     task_role_key,
                 ),
             )
+            # 0.7.0 · #432 M3：可选 description 落 ``flow_tasks.metadata``（扩展 JSON；任务读面
+            # 本就投影它）。只在给了 description 时才写 —— 不传的调用方 metadata 仍是 ''{}''。
+            if description_s and "metadata" in flow_db.table_columns(work, "flow_tasks"):
+                work.execute(
+                    "UPDATE flow_tasks SET metadata = ? WHERE id = ?",
+                    (guard.dumps({"description": description_s}), task_id),
+                )
             if dep_ids:
                 flow_db.phase_graph.record_task_dependencies(work, task_id, dep_ids, now_ms=now)
 
@@ -7954,6 +7984,8 @@ def append_task(
                     "issue_status_before": status_now,
                     "issue_reopened": reopened,
                     "authz_action": authz_action,
+                    # 0.7.0 · #432 M3：只在给了 description 时才多这一格（老事件逐字不变）
+                    **({"description": description_s} if description_s else {}),
                 },
                 request_id=request_id,
                 idempotency_key=idempotency_key,
@@ -7981,6 +8013,8 @@ def append_task(
                     "reopened": reopened,
                     "authz_action": authz_action,
                     "revision": after_rev if after_rev is not None else issue_rev,
+                    # 0.7.0 · #432 M3（同样只在给了 description 时；HTTP 响应字段白名单不含它）
+                    **({"description": description_s} if description_s else {}),
                 },
                 revision=after_rev if after_rev is not None else issue_rev,
             )
@@ -12769,9 +12803,21 @@ def archive(
                 )
             story_s = str(story["id"] or story_s)
             project = subjects.project_of_story(conn, story_s)
-            subject = _verify(credential, conn, now_ms=now)
-            if not subject.verified:
-                return _from_subject(subject)
+            # 0.7.0 · #432 M3：自动化主体（``automation:<rule_id>``）走**单级**核验 ——
+            # 它的授权判据绑定规则所属项目（``project_id`` 一致），没有「无项目」这一档：
+            # 无项目归属的存量 Story 用自动化凭据归档一律拒（``project_mismatch``，fail closed）。
+            # 普通主体的两级判定（先验身份，再按项目验 ``story:archive``）**逐字不变**。
+            is_automation = automation_principal.is_automation_credential(credential)
+            if is_automation:
+                subject = _verify(
+                    credential, conn, now_ms=now, project_id=project, action="story:archive"
+                )
+                if not subject.verified:
+                    return _from_subject(subject)
+            else:
+                subject = _verify(credential, conn, now_ms=now)
+                if not subject.verified:
+                    return _from_subject(subject)
             # 0.3.0 · S2f：子 run / 分支上下文禁止 session 级归档
             try:
                 story_switch.assert_session_level_context(
@@ -12779,7 +12825,7 @@ def archive(
                 )
             except story_switch.StorySwitchError as exc:
                 return _fail(exc.code, exc.message, **exc.details)
-            if project:
+            if project and not is_automation:
                 subject = _verify(
                     credential,
                     conn,
@@ -17487,6 +17533,54 @@ def _workflow_event(
 # ── 状态目录：新增 / 修改 / 删除 ────────────────────────────────────────────
 
 
+# ── 0.7.0 · #432 M3 · 0.6 删除路径的自动化引用完整性（设计 §5.3 / §12.2）───────
+
+
+def _automation_reference_conflict(
+    conn: sqlite3.Connection,
+    *,
+    status_key: str = "",
+    role_key: str = "",
+) -> CommandResult | None:
+    """删自定义状态 / 角色前的自动化引用扫描：命中 ⇒ 409 ``automation_reference_conflict``。
+
+    规则把状态 key（``condition`` 的 ``issue.status`` / ``transition.to_status``）与角色 key
+    （``condition`` 的 ``issue.roles.<key>`` / ``append_task.role_key``）当**逻辑引用**用；
+    删掉被引用的状态 / 角色就会留下悬空引用 —— 这里 fail closed：**拒删**、把引用它的
+    未软删规则 id 列进 ``details.rule_ids``，**不自动改写规则**（怎么改是人的决定）。
+
+    - 缺表（067 未装）⇒ ``find_rule_ids_referencing`` 返回 ``[]`` ⇒ 与 0.7.0 之前逐字一致；
+    - 只算未软删规则（软删的规则不再生效，不该挡住清理）；
+    - 与 0.6 自己的引用检查（内置不可删 / 初始状态被引用 / 角色被策略引用）各管一摊：
+      本检查在那些之后、任何写入之前跑。
+    """
+    try:
+        rule_ids = automation_refs.find_rule_ids_referencing(
+            conn, status_key=str(status_key or ""), role_key=str(role_key or "")
+        )
+    except sqlite3.Error as exc:  # 读不出引用清单 ⇒ 同样 fail closed（宁可拒删）
+        return _fail(
+            CODE_AUTOMATION_REFERENCE_CONFLICT,
+            f"自动化规则引用扫描失败，拒绝删除；先修库或重试：{exc}",
+            reason="automation_reference_scan_failed",
+            status_key=str(status_key or ""),
+            role_key=str(role_key or ""),
+        )
+    if not rule_ids:
+        return None
+    target = f"status={status_key}" if status_key else f"role={role_key}"
+    return _fail(
+        CODE_AUTOMATION_REFERENCE_CONFLICT,
+        f"{target} 仍被 {len(rule_ids)} 条自动化规则引用：{', '.join(rule_ids)}"
+        "（先改规则再去掉引用，系统不自动改写规则）",
+        reason="automation_reference_conflict",
+        status_key=str(status_key or ""),
+        role_key=str(role_key or ""),
+        rule_ids=list(rule_ids),
+        referenced_by=list(rule_ids),
+    )
+
+
 def create_workflow_status(
     credential: subjects.Credential | None,
     *,
@@ -17761,6 +17855,10 @@ def delete_workflow_status(
                     reason="builtin_status_immutable",
                     key=key_s,
                 )
+            # 0.7.0 · #432 M3：被自动化规则引用的状态不能删（409，列出 rule_id；不改写规则）
+            conflict = _automation_reference_conflict(work, status_key=key_s)
+            if conflict is not None:
+                return conflict
             idem, early = _idem_begin(
                 work, credential, "delete_workflow_status", body, idempotency_key
             )
@@ -18248,6 +18346,11 @@ def delete_workflow_role(
                     reason="builtin_role_immutable",
                     key=key_s,
                 )
+            # 0.7.0 · #432 M3：被自动化规则引用的角色不能删（409，列出 rule_id；即使
+            # ``mode=migrate`` 也不改写规则 —— 规则引用是逻辑 key，悬空就是悬空）
+            conflict = _automation_reference_conflict(work, role_key=key_s)
+            if conflict is not None:
+                return conflict
             idem, early = _idem_begin(
                 work, credential, "delete_workflow_role", body, idempotency_key
             )

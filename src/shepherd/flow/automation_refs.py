@@ -40,6 +40,7 @@ from shepherd.flow.automation_actions import (
 from shepherd.flow.automation_condition import (
     OP_EQ,
     OP_IN,
+    OP_NE,
     condition_paths,
     custom_field_key_of_path,
     role_key_of_path,
@@ -47,6 +48,7 @@ from shepherd.flow.automation_condition import (
 from shepherd.flow.automation_errors import (
     CODE_AUTOMATION_REFERENCE_CONFLICT,
     AutomationRuleError,
+    is_scalar,
     loads_json,
 )
 
@@ -164,7 +166,13 @@ def _role_rank(role: str) -> int:
 # ── 引用收集（纯函数：条件 + 动作里引用了哪些状态 / 角色 / 自定义字段）──────
 
 def referenced_status_keys(condition: Any, actions: Sequence[Mapping[str, Any]]) -> list[str]:
-    """条件（``issue.status`` 的 ``eq`` / ``in``）与动作（``transition.to_status``）引用到的状态 key。"""
+    """条件（``issue.status`` 的 ``eq`` / ``ne`` / ``in``）与动作（``transition.to_status``）引用到的状态 key。
+
+    ``ne`` 也计入：``{"path": "issue.status", "op": "ne", "value": "triage"}`` 里的
+    ``triage`` 是一个**被引用的状态 key** —— 删掉它这条条件就静默改变语义（永远不会再有
+    「不是 triage」的反面参照）。只收标量值（``exists`` 不看 value；``contains`` 是子串
+    语义，不按状态 key 匹配，避免误报）。
+    """
     out: list[str] = []
 
     def add(value: Any) -> None:
@@ -186,6 +194,8 @@ def referenced_status_keys(condition: Any, actions: Sequence[Mapping[str, Any]])
             return
         op = str(node.get("op") or "")
         if op == OP_EQ:
+            add(node.get("value"))
+        elif op == OP_NE and is_scalar(node.get("value")):
             add(node.get("value"))
         elif op == OP_IN and isinstance(node.get("value"), (list, tuple)):
             for item in node["value"]:

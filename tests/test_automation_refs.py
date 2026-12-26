@@ -410,6 +410,15 @@ def test_reference_extraction_helpers():
 
     in_condition = {"path": "issue.status", "op": "in", "value": ["open", "resolved"]}
     assert refs.referenced_status_keys(in_condition, []) == ["open", "resolved"]
+    # ne 也引用状态（标量值）；exists 不看 value，contains 是子串语义 ⇒ 都不计入
+    ne_condition = {"not": {"path": "issue.status", "op": "ne", "value": "triage"}}
+    assert refs.referenced_status_keys(ne_condition, []) == ["triage"]
+    assert refs.referenced_status_keys(
+        {"path": "issue.status", "op": "exists", "value": "triage"}, []
+    ) == []
+    assert refs.referenced_status_keys(
+        {"path": "issue.status", "op": "contains", "value": "triage"}, []
+    ) == []
     custom = {"path": "issue.custom_fields.size", "op": "exists", "value": True}
     assert refs.referenced_custom_field_keys(custom) == ["size"]
 
