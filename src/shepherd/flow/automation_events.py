@@ -43,6 +43,7 @@ RESOURCE_TYPE_ISSUE = "issue"
 RESOURCE_TYPE_TASK = "task"
 RESOURCE_TYPE_DELIVERY = "delivery"
 RESOURCE_TYPE_VERSION = "version"
+RESOURCE_TYPE_SPRINT = "sprint"
 RESOURCE_TYPE_PROJECT = "project"
 
 
@@ -216,6 +217,15 @@ EVENT_TYPES: tuple[EventType, ...] = (
         action="issue.target_version_changed",
         resource_type=RESOURCE_TYPE_ISSUE,
         description="Issue 目标版本变更（设置或清空）",
+        payload_fields=(
+            _f("from", "string"),
+            _f("to", "string", required=True),
+        ),
+    ),
+    EventType(
+        action="issue.sprint_changed",
+        resource_type=RESOURCE_TYPE_ISSUE,
+        description="Issue 的 Sprint 归属变更（设置或清空）",
         payload_fields=(
             _f("from", "string"),
             _f("to", "string", required=True),
@@ -631,6 +641,46 @@ EVENT_TYPES: tuple[EventType, ...] = (
             _f("reason", "string"),
         ),
     ),
+    # ── Sprint（resource_type='sprint'；时间承诺轴，与 Version 交付轴不合并）──
+    EventType(
+        action="sprint.created",
+        resource_type=RESOURCE_TYPE_SPRINT,
+        description="项目 Sprint 创建（一律从 planned 开始）",
+        payload_fields=(
+            _f("name", "string", required=True),
+            _f("state", "string"),
+            _f("starts_at_ms", "integer"),
+            _f("ends_at_ms", "integer"),
+            _f("goal", "string"),
+        ),
+    ),
+    EventType(
+        action="sprint.updated",
+        resource_type=RESOURCE_TYPE_SPRINT,
+        description="项目 Sprint 计划字段更新",
+        payload_fields=(_f("fields", "array"),),
+    ),
+    EventType(
+        action="sprint.started",
+        resource_type=RESOURCE_TYPE_SPRINT,
+        description="项目 Sprint 开始（state -> active）",
+        payload_fields=(
+            _f("from", "string"),
+            _f("to", "string"),
+        ),
+    ),
+    EventType(
+        action="sprint.closed",
+        resource_type=RESOURCE_TYPE_SPRINT,
+        description="项目 Sprint 关闭（时间窗收口，不是发布 / 归档）",
+        payload_fields=(
+            _f("from", "string"),
+            _f("to", "string"),
+            _f("open_issue_count", "integer"),
+            _f("forced", "boolean"),
+            _f("reason", "string"),
+        ),
+    ),
     # ── 项目（resource_type='project'）───────────────────────────────────
     EventType(
         action="project.operating_mode_changed",
@@ -832,6 +882,7 @@ __all__ = [
     "RESOURCE_TYPE_DELIVERY",
     "RESOURCE_TYPE_ISSUE",
     "RESOURCE_TYPE_PROJECT",
+    "RESOURCE_TYPE_SPRINT",
     "RESOURCE_TYPE_TASK",
     "RESOURCE_TYPE_VERSION",
     "SCHEMA_VERSION",

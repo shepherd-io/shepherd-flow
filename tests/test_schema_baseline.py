@@ -95,7 +95,10 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # ⚠️ 契约变更（0.7.2 · #461-A）：069_avatar_gateway_session_id.sql 为
     # `avatar_incarnations` 加 `gateway_session_id`（真实 runtime 会话 id）+ 索引
     # `idx_av_gateway_session` ⇒ latest 68 → 69。基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 69  # 069_avatar_gateway_session_id.sql
+    # ⚠️ 契约变更（0.7.2 · 迁移 070）：070_project_sprints.sql 新增 Sprint 两张表
+    # `project_sprints` / `issue_sprints` + 项目开关列 `projects.sprint_mode`
+    # ⇒ latest 69 → 70。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 70  # 070_project_sprints.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():

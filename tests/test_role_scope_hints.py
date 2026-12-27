@@ -3,7 +3,7 @@
 覆盖：
 
 1. ``flow/grant_policy.py`` 的角色 → required self scopes 推导（唯一推导源；
-   maintainer 额外 4 项 opt-in、developer 恰为默认 7 项、owner 不产出建议、
+   maintainer 额外 5 项 opt-in、developer 恰为默认 7 项、owner 不产出建议、
    永不混入 ``:owner`` 组）；
 2. ``role_scope_hint`` 的适用性 / fail-closed 口径（human 不误报、读取失败不声称
    ``all held``）；
@@ -43,7 +43,13 @@ AGENT = "agent-1"
 H_DEV = "human-dev"
 H_MAINT = "human-maint"
 
-OPT_IN_4 = ("issue:archive", "project:write", "task:manage", "version:manage")
+OPT_IN_5 = (
+    "issue:archive",
+    "project:write",
+    "task:manage",
+    "version:manage",
+    "sprint:manage",
+)
 
 
 def _call(
@@ -72,11 +78,11 @@ def _grant_scopes(uid: str) -> list[str]:
 # ── 1. 角色 → required scopes 推导（纯函数）────────────────────────────────
 
 
-def test_required_scopes_derivation_and_opt_in_four():
+def test_required_scopes_derivation_and_opt_in_five():
     maint = grant_policy.required_scopes_for_role("maintainer")
     assert set(maint) == set(ownership.SELF_SCOPES)
-    assert len(maint) == 11
-    assert set(OPT_IN_4) <= set(maint)
+    assert len(maint) == 12
+    assert set(OPT_IN_5) <= set(maint)
 
     dev = grant_policy.required_scopes_for_role("developer")
     assert set(dev) == set(ownership.DEFAULT_SELF_GRANTS)
@@ -143,14 +149,14 @@ def test_hint_points_at_opt_in_four_and_command_with_full_set(hint_env):
 
     assert hint.applicable is True
     assert hint.grants_status == grant_policy.GRANTS_STATUS_OK
-    assert set(hint.missing_scopes or ()) == set(OPT_IN_4)
+    assert set(hint.missing_scopes or ()) == set(OPT_IN_5)
     assert hint.all_held is False
     cmd = hint.next_step
     assert cmd.startswith("shepherd ownership grants set --agent agent-hint --actor human-hint")
     # grants set 是完整替换：命令里必须带上现有全部授权 + 缺失项
     for scope in before:
         assert f"--grant {scope}" in cmd
-    for scope in OPT_IN_4:
+    for scope in OPT_IN_5:
         assert f"--grant {scope}" in cmd
     # 只读提示，绝不写授权行
     assert _grant_scopes("agent-hint") == before
@@ -167,7 +173,7 @@ def test_hint_developer_defaults_are_all_held_and_reporter_quiet(hint_env):
     assert grant_policy.missing_scopes_for_role("agent-hint", "developer", conn=hint_env) == ()
     assert set(
         grant_policy.missing_scopes_for_role("agent-hint", "maintainer", conn=hint_env)
-    ) == set(OPT_IN_4)
+    ) == set(OPT_IN_5)
 
 
 def test_hint_owner_and_human_are_not_applicable(hint_env):
@@ -237,7 +243,7 @@ def test_api_put_member_carries_scope_hints_and_never_grants(world):
     assert created.payload["uid"] == AGENT and created.payload["role"] == "maintainer"
     assert "permitted_actions" in created.payload
     assert set(created.payload["required_scopes"]) == set(ownership.SELF_SCOPES)
-    assert set(created.payload["missing_scopes"]) == set(OPT_IN_4)
+    assert set(created.payload["missing_scopes"]) == set(OPT_IN_5)
     hint = created.payload["permission_hint"]
     assert hint["applicable"] is True and hint["all_held"] is False
     assert hint["grants_status"] == "ok"
@@ -263,7 +269,7 @@ def test_api_put_member_carries_scope_hints_and_never_grants(world):
         body={"role": "maintainer", "expected_revision": rev},
     )
     assert noop.status == 200, noop.payload
-    assert set(noop.payload["missing_scopes"]) == set(OPT_IN_4)
+    assert set(noop.payload["missing_scopes"]) == set(OPT_IN_5)
     assert noop.payload["permission_hint"]["applicable"] is True
     assert _grant_scopes(AGENT) == before
 
@@ -475,7 +481,7 @@ def test_cli_member_add_prints_missing_scopes_and_next_step(cli_env, monkeypatch
     assert f"ok {A_MAINT} role=maintainer project={project.id}" in out
     assert "required_scopes" in out
     assert "missing_scopes" in out
-    for scope in OPT_IN_4:
+    for scope in OPT_IN_5:
         assert scope in out
     assert f"shepherd ownership grants set --agent {A_MAINT} --actor {H_OTHER}" in out
     assert "--grant task:manage" in out
