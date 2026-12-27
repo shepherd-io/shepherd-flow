@@ -1389,6 +1389,34 @@ def test_issue_task_counts_is_a_read_route_served_from_the_contract(world: World
     }
 
 
+# ── 4d. 0.7.2 · Issue 按 ID 批量解析读面（只读 POST 路由）────────────────────
+
+
+def test_issue_resolve_is_a_read_route_served_from_the_contract(world: World):
+    """新路由在契约 / 实现位里，走读侧鉴权，其它方法 405 read_only。"""
+    operation = "POST /v1/issues/resolve"
+    assert operation in app_module.contract_operations()
+    assert operation in app_module.served_operations()
+    assert operation in app_module.routed_operations()
+    assert operation not in app_module.pending_operations()
+    assert operation not in app_module.implemented_write_operations()
+
+    token = _seed(world)
+    response = _call(
+        world,
+        "POST",
+        "/v1/issues/resolve",
+        token=token,
+        body={"issue_ids": ["story-ghost"]},
+    )
+    assert response.status == 200, response.payload
+    assert response.payload == {"items": [], "missing_ids": ["story-ghost"]}
+
+    get = _call(world, "GET", "/v1/issues/resolve", token=token)
+    assert get.status == 404, get.payload
+    assert get.payload["code"] == "story_not_found"
+
+
 # ── 5. 读侧零回归（本批只允许「加」，不允许「改」）────────────────────────
 
 

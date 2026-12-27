@@ -39,7 +39,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from . import _sqlite_guard as guard
 from . import authz
@@ -237,6 +237,32 @@ def project_switch_of(row: Any, gate_key: str) -> bool:
     return bool(_int(row, column)) if column in _keys(row) else False
 
 
+def _effective_gate_from(
+    row: Any,
+    gate_key: str,
+    *,
+    switch_on: Callable[[str], bool],
+    latest: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """``effective_gate`` 的纯计算部分（数据由调用方备好：批量读面复用同一份口径）。"""
+    policy = policy_of(row, gate_key)
+    if policy == POLICY_REQUIRE:
+        info: dict[str, Any] = {
+            "gate_key": gate_key, "required": True, "source": "issue", "policy": policy,
+        }
+    elif policy == POLICY_SKIP:
+        info = {"gate_key": gate_key, "required": False, "source": "issue", "policy": policy}
+    else:
+        on = bool(switch_on(gate_key))
+        info = {"gate_key": gate_key, "required": on, "source": "project", "policy": policy}
+    info["skipped"] = False
+    if latest is not None and latest.get("decision") == DECISION_SKIPPED:
+        info["required"] = False
+        info["skipped"] = True
+        info["skip_reason"] = str(latest.get("reason") or "")
+    return info
+
+
 def effective_gate(conn: sqlite3.Connection, row: Any, gate_key: str) -> dict[str, Any]:
     """这一道门禁**现在**是否生效 + 来源（``issue`` / ``project``）。
 
@@ -247,34 +273,48 @@ def effective_gate(conn: sqlite3.Connection, row: Any, gate_key: str) -> dict[st
     覆盖改成 ``require`` 都**不追溯**（只对新 Issue 或显式 reopen 之后的快照生效）。
     ``skipped`` 标记由 :func:`record_skips` 写入（门禁被越过的那一刻）。
     """
-    policy = policy_of(row, gate_key)
-    if policy == POLICY_REQUIRE:
-        info: dict[str, Any] = {
-            "gate_key": gate_key, "required": True, "source": "issue", "policy": policy,
-        }
-    elif policy == POLICY_SKIP:
-        info = {"gate_key": gate_key, "required": False, "source": "issue", "policy": policy}
-    else:
-        on = project_switch_on(conn, _text(row, "project_id"), gate_key)
-        info = {"gate_key": gate_key, "required": on, "source": "project", "policy": policy}
-    info["skipped"] = False
     issue_id = _text(row, "id")
+    latest: dict[str, Any] | None = None
     if issue_id and _has_table(conn):
         latest = current_decision(conn, issue_id, gate_key, snapshot_ref_of(row))
-        if latest is not None and latest.get("decision") == DECISION_SKIPPED:
-            info["required"] = False
-            info["skipped"] = True
-            info["skip_reason"] = str(latest.get("reason") or "")
-    return info
+    return _effective_gate_from(
+        row,
+        gate_key,
+        switch_on=lambda key: project_switch_on(conn, _text(row, "project_id"), key),
+        latest=latest,
+    )
+
+
+def _gate_plan_from(
+    row: Any,
+    *,
+    switch_on_of: Callable[[str], bool],
+    latest_of: Callable[[str], Mapping[str, Any] | None],
+) -> dict[str, Any]:
+    """``gate_plan`` 的纯计算部分：项目开关与快照结论由调用方提供。"""
+    return {
+        "snapshot_ref": snapshot_ref_of(row),
+        "review": _effective_gate_from(
+            row, GATE_REVIEW, switch_on=switch_on_of, latest=latest_of(GATE_REVIEW)
+        ),
+        "qa": _effective_gate_from(
+            row, GATE_QA, switch_on=switch_on_of, latest=latest_of(GATE_QA)
+        ),
+    }
 
 
 def gate_plan(conn: sqlite3.Connection, row: Any) -> dict[str, Any]:
     """两道门禁的有效策略 + 当前交付快照。"""
-    return {
-        "snapshot_ref": snapshot_ref_of(row),
-        "review": effective_gate(conn, row, GATE_REVIEW),
-        "qa": effective_gate(conn, row, GATE_QA),
-    }
+    issue_id = _text(row, "id")
+    table_ok = bool(issue_id and _has_table(conn))
+    snapshot = snapshot_ref_of(row)
+    return _gate_plan_from(
+        row,
+        switch_on_of=lambda key: project_switch_on(conn, _text(row, "project_id"), key),
+        latest_of=lambda key: (
+            current_decision(conn, issue_id, key, snapshot) if table_ok else None
+        ),
+    )
 
 
 def require_deciders(conn: sqlite3.Connection, row: Any) -> None:
@@ -479,6 +519,24 @@ def append_result(
     return rid
 
 
+def _results_item(row: sqlite3.Row) -> dict[str, Any]:
+    """``issue_gate_results`` 一行的投影（单条与批量读面共用同一解析）。"""
+    try:
+        evidence = json.loads(row["evidence_json"] or "{}")
+    except (TypeError, ValueError):
+        evidence = {}
+    return {
+        "gate_result_id": str(row["gate_result_id"] or ""),
+        "gate_key": str(row["gate_key"] or ""),
+        "decision": str(row["decision"] or ""),
+        "decided_by": str(row["decided_by"] or ""),
+        "reason": str(row["reason"] or ""),
+        "evidence": evidence,
+        "snapshot_ref": str(row["snapshot_ref"] or ""),
+        "created_at_ms": _int(row, "created_at_ms"),
+    }
+
+
 def results_for(
     conn: sqlite3.Connection, issue_id: str, gate_key: str | None = None
 ) -> list[dict[str, Any]]:
@@ -496,25 +554,7 @@ def results_for(
         params.append(str(gate_key))
     sql += " ORDER BY created_at_ms DESC, rowid DESC"
     rows = conn.execute(sql, params).fetchall()
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        try:
-            evidence = json.loads(row["evidence_json"] or "{}")
-        except (TypeError, ValueError):
-            evidence = {}
-        out.append(
-            {
-                "gate_result_id": str(row["gate_result_id"] or ""),
-                "gate_key": str(row["gate_key"] or ""),
-                "decision": str(row["decision"] or ""),
-                "decided_by": str(row["decided_by"] or ""),
-                "reason": str(row["reason"] or ""),
-                "evidence": evidence,
-                "snapshot_ref": str(row["snapshot_ref"] or ""),
-                "created_at_ms": _int(row, "created_at_ms"),
-            }
-        )
-    return out
+    return [_results_item(row) for row in rows]
 
 
 def current_decision(
@@ -522,6 +562,14 @@ def current_decision(
 ) -> dict[str, Any] | None:
     """当前快照上该门禁的**最新**结论（没有 ⇒ ``None``；旧快照的 pass 不算）。"""
     for item in results_for(conn, issue_id, gate_key):
+        if item["snapshot_ref"] == snapshot_ref:
+            return item
+    return None
+
+
+def _latest_in(results: list[dict[str, Any]], snapshot_ref: str) -> dict[str, Any] | None:
+    """``current_decision`` 的纯计算部分：结论列表已由调用方备好。"""
+    for item in results:
         if item["snapshot_ref"] == snapshot_ref:
             return item
     return None
@@ -703,10 +751,15 @@ def record_skips(
     return recorded
 
 
-def gate_projection(conn: sqlite3.Connection, issue_id: str, row: Any) -> dict[str, Any]:
-    """读面投影：``gate_policy``（有效策略 + 来源）与 ``issue_gates``（当前结论）。"""
-    plan = gate_plan(conn, row)
-    snapshot = plan["snapshot_ref"]
+def _projection_from_plan(
+    row: Any,
+    plan: Mapping[str, Any],
+    *,
+    latest_of: Callable[[str], Mapping[str, Any] | None],
+    history_of: Callable[[str], int],
+) -> dict[str, Any]:
+    """``gate_projection`` 的纯计算部分（单条与批量读面共用同一投影形状）。"""
+    snapshot = str(plan["snapshot_ref"])
     policy: dict[str, Any] = {}
     gates: dict[str, Any] = {}
     for gate_key in GATE_KEYS:
@@ -718,7 +771,7 @@ def gate_projection(conn: sqlite3.Connection, issue_id: str, row: Any) -> dict[s
             "skipped": bool(info.get("skipped")),
             "decider_uid": decider_of(row, gate_key),
         }
-        latest = current_decision(conn, issue_id, gate_key, snapshot)
+        latest = latest_of(gate_key)
         gates[gate_key] = {
             "required": bool(info["required"]),
             "snapshot_ref": snapshot,
@@ -727,13 +780,122 @@ def gate_projection(conn: sqlite3.Connection, issue_id: str, row: Any) -> dict[s
             "reason": (latest or {}).get("reason", ""),
             "decided_at_ms": (latest or {}).get("created_at_ms", 0),
             "evidence": (latest or {}).get("evidence", {}) if latest else {},
-            "history": len(results_for(conn, issue_id, gate_key)),
+            "history": history_of(gate_key),
         }
     return {
         "snapshot_ref": snapshot,
         "gate_policy": policy,
         "issue_gates": gates,
     }
+
+
+def gate_projection(conn: sqlite3.Connection, issue_id: str, row: Any) -> dict[str, Any]:
+    """读面投影：``gate_policy``（有效策略 + 来源）与 ``issue_gates``（当前结论）。"""
+    plan = gate_plan(conn, row)
+    snapshot = plan["snapshot_ref"]
+    results = {gate_key: results_for(conn, issue_id, gate_key) for gate_key in GATE_KEYS}
+    return _projection_from_plan(
+        row,
+        plan,
+        latest_of=lambda gate_key: _latest_in(results[gate_key], snapshot),
+        history_of=lambda gate_key: len(results[gate_key]),
+    )
+
+
+def _batch_gate_inputs(
+    conn: sqlite3.Connection, rows: list[Any]
+) -> tuple[dict[str, dict[str, bool]], dict[str, dict[str, list[dict[str, Any]]]]]:
+    """整批预取：项目门禁开关（1 条 SQL）+ 整批门禁结论（1 条 SQL）。"""
+    project_ids: list[str] = []
+    seen_projects: set[str] = set()
+    issue_ids: list[str] = []
+    seen_issues: set[str] = set()
+    for row in rows:
+        pid = _text(row, "project_id")
+        if pid and pid not in seen_projects:
+            seen_projects.add(pid)
+            project_ids.append(pid)
+        issue_id = _text(row, "id")
+        if issue_id and issue_id not in seen_issues:
+            seen_issues.add(issue_id)
+            issue_ids.append(issue_id)
+
+    switches: dict[str, dict[str, bool]] = {}
+    if project_ids and guard.has_table(conn, "projects"):
+        columns = guard.table_columns(conn, "projects")
+        wanted = [name for name in ("review_required", "qa_required") if name in columns]
+        if wanted:
+            marks = ",".join("?" for _ in project_ids)
+            select = ", ".join(["id", *wanted])
+            try:
+                for raw in conn.execute(
+                    f"SELECT {select} FROM projects WHERE id IN ({marks})",
+                    tuple(project_ids),
+                ).fetchall():
+                    pid = str(raw["id"] or "")
+                    switches[pid] = {
+                        GATE_REVIEW: bool(_int(raw, "review_required")),
+                        GATE_QA: bool(_int(raw, "qa_required")),
+                    }
+            except sqlite3.Error:
+                switches = {}
+
+    results: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    if issue_ids and _has_table(conn):
+        marks = ",".join("?" for _ in issue_ids)
+        try:
+            raw_rows = conn.execute(
+                "SELECT gate_result_id, issue_id, gate_key, decision, decided_by, reason,"
+                " evidence_json, snapshot_ref, created_at_ms FROM issue_gate_results"
+                f" WHERE issue_id IN ({marks})"
+                " ORDER BY created_at_ms DESC, rowid DESC",
+                tuple(issue_ids),
+            ).fetchall()
+        except sqlite3.Error:
+            raw_rows = []
+        for raw in raw_rows:
+            iid = str(raw["issue_id"] or "")
+            gate_key = str(raw["gate_key"] or "")
+            results.setdefault(iid, {}).setdefault(gate_key, []).append(_results_item(raw))
+    return switches, results
+
+
+def batch_gate_projections(
+    conn: sqlite3.Connection, rows: list[Any]
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """整批 ``gate_projection``（同形状）+ 有效策略计划（供 ``current_responsible`` 复用）。
+
+    查询次数不随 Issue 条数增长：项目开关 1 条 SQL + 门禁结论 1 条 SQL（两条都按
+    整批 id 列表 ``IN`` 一次取全）。缺表 / 缺列 / 脏库 ⇒ 与单条读面同一口径（空结论、
+    开关按关）。
+    """
+    switches, results = _batch_gate_inputs(conn, list(rows))
+    plans: dict[str, dict[str, Any]] = {}
+    projections: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        issue_id = _text(row, "id")
+        project_id = _text(row, "project_id")
+        found = results.get(issue_id, {})
+        snapshot = snapshot_ref_of(row)
+        plan = _gate_plan_from(
+            row,
+            switch_on_of=lambda gate_key, _pid=project_id: bool(
+                switches.get(_pid, {}).get(gate_key, False)
+            ),
+            latest_of=lambda gate_key, _found=found, _snapshot=snapshot: _latest_in(
+                _found.get(gate_key, []), _snapshot
+            ),
+        )
+        plans[issue_id] = plan
+        projections[issue_id] = _projection_from_plan(
+            row,
+            plan,
+            latest_of=lambda gate_key, _found=found, _snapshot=snapshot: _latest_in(
+                _found.get(gate_key, []), _snapshot
+            ),
+            history_of=lambda gate_key, _found=found: len(_found.get(gate_key, [])),
+        )
+    return plans, projections
 
 
 __all__ = [
@@ -774,6 +936,7 @@ __all__ = [
     "STATUS_REVIEWED",
     "append_result",
     "authorize_decider",
+    "batch_gate_projections",
     "current_decision",
     "decider_of",
     "effective_gate",

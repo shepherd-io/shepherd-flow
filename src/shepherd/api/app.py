@@ -83,6 +83,9 @@ IDENTITY_RESOLVE_MAX = 200
 #: ``GET /v1/projects/{projectId}/issue-task-counts`` 的 ``issueIds`` 原始项上限（#384）。
 ISSUE_TASK_COUNTS_MAX = 200
 
+#: ``POST /v1/issues/resolve`` 单次最多解析的 Issue id 数（0.7.2）。
+ISSUE_RESOLVE_MAX = 200
+
 #: 0.7.2 · #425 · 项目范围身份枚举可收窄的身份种类。``identity_store.KINDS`` 里的
 #: ``app``（应用型主体：内核通知 / MCP 工具面）不属于「项目成员目录」，不开放过滤。
 PROJECT_IDENTITY_KINDS: tuple[str, ...] = ("human", "agent")
@@ -195,6 +198,10 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
         "GET", "/v1/projects/{projectId}/versions/{versionId}", "project_version_detail"
     ),
     RouteSpec("GET", "/v1/projects/{projectId}/stories", "project_stories"),
+    #: 0.7.2 · Issue 按 ID 批量只读解析（**读路由**，不走写侧审批 / 幂等）：
+    #: ``{"issue_ids": [...], "include"?: "fields"}`` → ``{"items", "missing_ids"}``。
+    #: 对齐 `POST /v1/identities/resolve`，排在 `/v1/issues/{issueId}` 之前。
+    RouteSpec("POST", "/v1/issues/resolve", "issue_resolve", body_required=True),
     RouteSpec("GET", "/v1/issues/{issueId}", "story_detail"),
     RouteSpec("GET", "/v1/stories/{storyId}", "story_detail"),
     RouteSpec("GET", "/v1/issues/{issueId}/flow", "story_flow"),
@@ -1102,6 +1109,11 @@ class ApiApp:
                 # D2 全局可见），不走写侧审批 / 幂等。
                 who = self._authenticate(conn, headers)
                 return self._identity_resolve(body, who, request_id)
+            if spec.handler == "issue_resolve":
+                # 0.7.2 · Issue 按 ID 批量只读解析：任意已登录调用者可用，逐条复用
+                # 项目读权限（可见性在 SQL 里）；不走写侧审批 / 幂等。
+                who = self._authenticate(conn, headers)
+                return self._issue_resolve(conn, body, who, query, request_id)
             if spec.handler == "get_identity_attributes":
                 # 0.7.1 · #442 M6：鉴权与 identity_detail 同级（任意已认证）；可见性裁剪
                 # 在 flow/identity_attributes.py（§9.2 三档，不可见 / 无值一律缺失）。
@@ -4456,6 +4468,74 @@ class ApiApp:
                 who.uid,
                 issue_ids,
                 action=reads.ACTION_ISSUE_READ,
+            ),
+        )
+
+    def _issue_resolve(
+        self,
+        conn: sqlite3.Connection,
+        body: bytes | None,
+        who: auth.Authenticated,
+        query: dict[str, list[str]],
+        request_id: str,
+    ) -> Response:
+        """``POST /v1/issues/resolve`` —— Issue 按 ID 批量只读解析（0.7.2）。
+
+        请求体只认 ``{"issue_ids": [...], "include"?: "fields"}``：``issue_ids`` 必须
+        是非空数组、最多 200 项、每项非空字符串；重复 ID 去重并保留首次出现顺序；
+        ``include`` 只允许空 / ``"fields"``；未知字段 / 非法形状一律 400
+        ``invalid_argument``。响应 ``{"items": [...], "missing_ids": [...]}``：``items``
+        与去重后请求顺序对齐，形状与 Issue 列表投影相同（**不含 content**）；不可见 /
+        不存在 / 无权 / 已软删一律进 ``missing_ids``，不区分、不泄露存在性。
+
+        只读：不写库、不走写侧审批 / 幂等；未知 query 参数 400（批量请求无分页）。
+        """
+        del request_id
+        _reject_unknown(query, ())
+        payload = _require_json_object(body or b"")
+        unknown = sorted(
+            field for field in payload if field not in ("issue_ids", "include")
+        )
+        if unknown:
+            raise errors.invalid_argument("unknown_body_field", field=unknown[0])
+        raw_ids = payload.get("issue_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise errors.invalid_argument("issue_ids_required")
+        if len(raw_ids) > ISSUE_RESOLVE_MAX:
+            raise errors.invalid_argument(
+                "issue_ids_too_many",
+                max=ISSUE_RESOLVE_MAX,
+                count=len(raw_ids),
+            )
+        issue_ids: list[str] = []
+        seen: set[str] = set()
+        for item in raw_ids:
+            if not isinstance(item, str) or not item.strip():
+                raise errors.invalid_argument("issue_id_invalid")
+            issue_id = item.strip()
+            if issue_id in seen:
+                continue
+            seen.add(issue_id)
+            issue_ids.append(issue_id)
+        raw_include = payload.get("include", "")
+        if raw_include is None:
+            raw_include = ""
+        if not isinstance(raw_include, str):
+            raise errors.invalid_argument(
+                "invalid_include", param="include", allowed=["fields"]
+            )
+        include_raw = raw_include.strip().lower()
+        if include_raw not in ("", "fields"):
+            raise errors.invalid_argument(
+                "invalid_include", param="include", allowed=["fields"]
+            )
+        return _json(
+            200,
+            reads.resolve_issues(
+                conn,
+                issue_ids,
+                who.uid,
+                include_fields=(include_raw == "fields"),
             ),
         )
 

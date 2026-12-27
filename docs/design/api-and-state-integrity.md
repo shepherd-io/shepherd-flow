@@ -379,6 +379,39 @@ Issue 列表页每行调一次 detail GET 取任务进度是 N+1。新增一个 
 - 实现：`reads.issue_task_counts` + `app.ApiApp._issue_task_counts`；
   契约 `IssueTaskCount` / `IssueTaskCountsPage`；测试 `tests/test_api_issue_task_counts.py`。
 
+### 7.9 Issue 按 ID 批量解析读面 `POST /v1/issues/resolve`（0.7.2）
+
+已知 Issue ID 集合的消费方（队列 / 看板 / 跨项目汇总）此前只能逐条
+`GET /v1/issues/{issueId}`（N+1）。新增一个批量只读路由，形状对齐 #377 的
+`POST /v1/identities/resolve`：
+
+- **端点**：`POST /v1/issues/resolve`（**读路由**：不走写侧审批 / 幂等，未知 query 参数 400、
+  无分页 / 不返回 cursor）。请求体 `{"issue_ids": [...], "include"?: "fields"}`：
+  `issue_ids` 非空、最多 200 项、每项非空字符串（内部 Issue id，不是 `KEY-123`）；
+  重复 ID 去重并保留首次出现顺序；未知 body 字段 / 非法形状一律 400 `invalid_argument`
+  （`issue_ids_required` / `issue_ids_too_many` / `issue_id_invalid` /
+  `unknown_body_field` / `invalid_include`）。`include` 只允许空 / `fields`。
+- **响应**：`{"items": [...], "missing_ids": [...]}`。`items` 与去重后请求顺序对齐，
+  形状与 `list_issues` 的列表投影**相同**（**不含 `content`** —— 正文仍走详情）；
+  每条带 `project_id` 以区分跨项目结果。默认不带 `fields`；`include=fields` 时带与
+  M3/M5 同源（`field_values.value_map_for_entities`）的可见且已选择字段值。
+  `missing_ids` 包含不存在 / 不可见 / 无权限 / 已软删的 ID，四者不区分（不泄露存在性）。
+- **可见性不新增档**：任意已登录调用者可用；每个 Issue 在**同一条 SQL** 里复用项目读
+  权限（`EXISTS (project_members …)` + `_role_placeholders(action)`，action =
+  `issue:read`，与 `list_issues` 同一道门）—— 批量端点不因「一次读很多」放开跨项目
+  可见性。软删（`deleted_at_ms IS NOT NULL`）与不存在同义。
+- **查询次数不随条数增长**：主查询 1 条（`s.id IN (...)` 绑定参数）+ 主 Flow 1 条
+  （`_primary_flows_for`）+ 目标版本 1 条（`versions.target_versions_for`）+ 整批门禁
+  （`issue_gates.batch_gate_projections`：项目开关 1 条 + 门禁结论 1 条）+ 策略按不同
+  `policy_key` 各加载一次（`status_policy.actions_for_policy` 跨行复用）+ 人类主体批量
+  （`subjects.resolve_accounts`：`IN` 查表 + 账本至多 1 次连接，不逐条开连接）；自定义
+  字段值按项目一次（项目数可接受）。投影复用 `reads._issue_row`（同一投影函数，不第二套
+  字段解码）。
+- **只读**：零写 SQL、不写库、不走写侧审批 / 幂等、不新增迁移、不改 `issues` 表。
+- 实现：`reads.resolve_issues` + `app.ApiApp._issue_resolve`；
+  契约 `IssueResolveResult`（`/v1/issues/resolve`）；测试
+  `tests/test_api_issue_resolve.py`；配套 `tests/test_api_contract_conformance.py` 登记。
+
 ---
 
 ## 八、交付与验收
