@@ -4330,8 +4330,20 @@ class ApiApp:
             who = self._authenticate_project(
                 conn, who_headers, ident, path=path, request_id=request_id
             )
+            # 端点级白名单（0.7.2）：本列表自己声明契约里的过滤参数，公共层只剩
+            # limit/cursor —— 带上 ``business_line_key``（契约 / design §4.4 早就声明，
+            # 却曾漏在公共白名单外 ⇒ 带过滤就 400），projects / members 也不再吞别人的键。
             limit, cursor = _paging_params(
-                query, extra=("include", "sort"), prefixes=("field.",)
+                query,
+                extra=(
+                    "status",
+                    "type",
+                    "target_version_id",
+                    "business_line_key",
+                    "include",
+                    "sort",
+                ),
+                prefixes=("field.",),
             )
             status = _single(query, "status")
             # 0.7.1 - #260 M3 - list does not carry custom fields by default;
@@ -7417,17 +7429,17 @@ def _paging_params(
     extra: tuple[str, ...] = (),
     prefixes: tuple[str, ...] = (),
 ) -> tuple[str, str]:
-    """列表接口的公共参数：``limit`` / ``cursor``（**没有** offset、没有身份参数）。
+    """列表接口的公共参数：**只有** ``limit`` / ``cursor``（没有 offset、没有身份参数）。
 
-    ``extra``：该列表自己的附加参数（如 0.7.1 · #260 M3 Issue / Task 列表的
-    ``include=fields``、M5 的 ``sort``）—— 白名单仍是单张表，调用点只追加自己认识的键。
+    🔴 这里只放「所有列表共享且契约里真的声明了」的参数。业务过滤参数（``status`` /
+    ``type`` / ``target_version_id`` / ``business_line_key`` …）一律由**端点自己**在
+    ``extra`` 里声明 —— 放进公共层就是两头错：端点漏声明自己的过滤参数（带过滤就 400），
+    同时别的列表会静默吞下与它无关的键（静默忽略等于偷偷支持）。
+    ``extra``：该列表自己的附加参数（如 0.7.1 · #260 M3 Issue 列表的 ``include=fields``、
+    M5 的 ``sort``）—— 白名单仍是单张表，调用点只追加自己认识的键。
     ``prefixes``：前缀规则白名单（M5：``field.`` 交给字段过滤器校验，不按未知参数拒）。
     """
-    _reject_unknown(
-        query,
-        ("limit", "cursor", "status", "type", "target_version_id", *extra),
-        prefixes=prefixes,
-    )
+    _reject_unknown(query, ("limit", "cursor", *extra), prefixes=prefixes)
     limit = _single(query, "limit") or pagination.LIMIT_DEFAULT
     cursor = _single(query, "cursor")
     return limit, cursor
