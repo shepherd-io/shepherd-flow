@@ -718,6 +718,13 @@ paths:
           schema:
             type: string
             description: "按业务线分类过滤（0.4.0 · #267）；空 = 不过滤"
+        - name: include
+          in: query
+          schema: {type: string}
+          description: >-
+            0.7.1 · #260 M3：列表**默认不带** `fields`；`include=fields` 时每项携带解码值
+            映射 `key -> value`（只含本项目已选择且对调用者可见、且有值的字段）。其它取值 ⇒
+            400 `invalid_argument`（`details.reason=invalid_include`）。
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
@@ -7445,6 +7452,339 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
 
 
+  /v1/issues/{issueId}/fields:
+    get:
+      tags: [read]
+      summary: Issue 自定义字段值（本项目已选且可见的字段逐个 key；0.7.1 · #260 M3）
+      description: >-
+        项目成员（`issue:read`）；`visibility=managers` 字段仅 `maintainer` / `owner`
+        可见（不可见字段**整条不出现**，按不存在处理，不泄漏存在性）。项目外 / 不存在的
+        Issue ⇒ 404 `story_not_found`（不区分）。
+
+        响应 `fields` 是本项目**已选择且对调用者可见**的字段逐个 key（按 key 升序）：
+
+        - 无值（没有 `field_values` 行）也给：`{value: null, revision: 0, value_type,
+          source: ""}` —— 空值**不是** `0` / 空串；
+        - 有值：解码后的值、`revision`、`value_type`、`source`、`updated_at_ms`；
+        - 未选择 / 已归档 / `applies_to` 不覆盖本实体 / 不可见的字段**不出现**。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          description: Issue 内部 id 或 `KEY-123`
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldValuesView"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    patch:
+      tags: [lifecycle]
+      summary: 写 Issue 自定义字段值（原子批量；0.7.1 · #260 M3）
+      description: >-
+        body：`{values: {key: value}, expected_revisions?: {key: N}}`。单次 1..50 个 key；
+        `values` 必须是对象。
+
+        - **权限**：项目 `maintainer` / `owner` 无条件可写；否则须是 Issue `owner` /
+          `assignee` **且**其项目角色在字段 `editable_roles_json` 内（`reporter` 默认不在
+          缺省集 ⇒ 不可写；不混用 0.6 Issue 角色）。无权 ⇒ 403 `field_readonly`。
+        - **字段可用性**：先判可见性 —— 不存在 / 不可见（`visibility=managers` 的非管理者）⇒
+          400 `unknown_field`（两者同码，防侧信道）；**可见但不可用**（已归档 / 未在本项目
+          选择 / `applies_to` 错配）⇒ 400 `field_not_selected_in_project`（不区分具体原因；
+          `details.reason` 给出内部原因）。
+        - **值校验**：`value=null` 不在 PATCH 中清除 ⇒ 400 `field_value_not_allowed`
+          （清除用 `DELETE .../fields/{key}`）；类型不符 ⇒ 400 `field_type_mismatch`；
+          枚举 / 约束失败（含 `disabled=true` 选项）⇒ 400 `field_value_not_allowed`。
+        - **`expected_revisions`**：出现某 key 时与当前 `field_values.revision`（无行 = 0）
+          比较，不符 ⇒ 409 `version_conflict`（`details.field_key` / `current_revision`）；
+          **批量整笔原子回滚**；未出现在 `values` 里的 key 不校验。
+        - **同值写入**：`changed=false`，不涨 revision、不写事件。
+        - **`source`**：M3 API 写默认 `manual`；集成 principal（应用型主体）写 `api`。
+        - **事件**：同一事务写 `field_events`（`action=set`）与 `domain_events`
+          `issue.custom_field_changed`（payload：`field_id` / `field_key` / `value_type` /
+          `old_value` / `new_value` / `value_revision` / `cleared: false` / `source` /
+          `request_id`；每个变化字段一条、按 key 排序）。**M3 只写事件，不注册自动化触发**。
+        - **幂等**：`Idempotency-Key` 必填；幂等登记先于可变状态检查（含
+          `expected_revisions`）；重放返回首次结果、不重复写事件；失败释放占位键。
+        - 并发冲突走 `expected_revisions`，不用 `If-Match`；值写不要求 `reason`。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          description: Issue 内部 id 或 `KEY-123`
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CustomFieldValueWriteInput"}
+      responses:
+        "200":
+          description: 已写入（同值 / 幂等重放 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldValueWriteResult"}
+        "400":
+          description: >-
+            `unknown_field` / `field_not_selected_in_project` / `field_type_mismatch` /
+            `field_value_not_allowed` / `invalid_argument` / `idempotency_key_required`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 无权写该字段值（`field_readonly`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: 值版本冲突（`version_conflict`，带 `field_key` / `current_revision`）/ `idempotency_mismatch`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/issues/{issueId}/fields/{key}:
+    delete:
+      tags: [lifecycle]
+      summary: 清除 Issue 自定义字段值（0.7.1 · #260 M3）
+      description: >-
+        **清除 = 空值 = 删除 `field_values` 行**：该字段此后的当前值 revision 回到 0
+        （下次 set 从 1 计）；项目选择移除保护也随之解除。
+
+        - **权限**：同 `PATCH .../fields`（项目 maintainer / owner，或 Issue owner /
+          assignee 且项目角色在 `editable_roles_json` 内）；无权 ⇒ 403 `field_readonly`。
+        - **字段可用性**：同 PATCH 口径 ⇒ 不存在 / 不可见 `400 unknown_field`；可见但已归档 /
+          未选 / `applies_to` 错配 `400 field_not_selected_in_project`。
+        - **无值** ⇒ 200 `changed=false`（不写事件、不涨 revision）。
+        - **有值** ⇒ 删行，写 `field_events`（`action=clear`：old = 旧值、new 为空）与
+          `domain_events` `issue.custom_field_changed`（`cleared: true`、`new_value: null`、
+          `value_revision` 记旧 revision + 1），响应 `{fields: {key: {value: null,
+          revision: N, changed: true}}, changed: true}`。
+        - **幂等**：`Idempotency-Key` 必填；重放返回首次结果、不重复写事件。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          description: Issue 内部 id 或 `KEY-123`
+          schema: {type: string}
+        - name: key
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 已清除（或本来无值 / 幂等重放 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldValueWriteResult"}
+        "400":
+          description: >-
+            `field_not_selected_in_project` / `invalid_argument` / `idempotency_key_required`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 无权写该字段值（`field_readonly`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: "`idempotency_mismatch`"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/issues/{issueId}/fields/{key}/history:
+    get:
+      tags: [read]
+      summary: Issue 自定义字段值历史（set / clear 事件，按 event_id 升序；0.7.1 · #260 M3）
+      description: >-
+        读取权限同 `GET .../fields`（项目成员；`visibility=managers` 仅管理员可见，
+        不可见按不存在处理）。字段必须**已在本项目选择且对调用者可见**，否则 400：不存在 /
+        不可见按不存在处理 ⇒ `unknown_field`；可见但已归档 / 未选 / `applies_to` 错配 ⇒
+        `field_not_selected_in_project`（同 PATCH 口径）。
+
+        返回该 `field_id` + 该实体在 `field_events` 的 `set` / `clear` 事件（按 `event_id`
+        升序；不混入 `def_*` 定义事件或其它实体事件），每条含 `action` / `old_value` /
+        `new_value`（解码后；无值为 null）/ `source` / `actor_uid` / `actor_kind` /
+        `request_id` / `created_at_ms`。历史值按**当前定义**解码（历史数据不追溯）。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          description: Issue 内部 id 或 `KEY-123`
+          schema: {type: string}
+        - name: key
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldHistory"}
+        "400":
+          description: >-
+            不存在 / 不可见（`unknown_field`）或可见但未选择 / 已归档 / `applies_to` 错配
+            （`field_not_selected_in_project`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/tasks/{taskId}/fields:
+    get:
+      tags: [read]
+      summary: Task 自定义字段值（与 Issue 同口径；0.7.1 · #260 M3）
+      description: >-
+        与 `GET /v1/issues/{issueId}/fields` 同口径（项目成员；`visibility=managers`
+        仅 maintainer / owner；只含本项目已选且可见字段；无值也给
+        `{value: null, revision: 0, value_type, source: ""}`，按 key 升序）。
+        项目外 / 不存在的 Task ⇒ 404 `task_not_found`（`taskId` 接受内部 id 或 `task_key`）。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldValuesView"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    patch:
+      tags: [lifecycle]
+      summary: 写 Task 自定义字段值（原子批量；0.7.1 · #260 M3）
+      description: >-
+        与 `PATCH /v1/issues/{issueId}/fields` 同口径，差异只有两条：
+
+        - **权限**：项目 `maintainer` / `owner`，或 **Task `assignee`** 且其项目角色在
+          字段 `editable_roles_json` 内（不含 Issue 经办人通道）；无权 ⇒ 403
+          `field_readonly`。
+        - **事件**：`domain_events` `task.custom_field_changed`（`resource_type=task`，
+          其余 payload 同 Issue）。
+
+        其余（字段可用性 400（不存在 / 不可见 `unknown_field`；可见但已归档 / 未选 / `applies_to` 错配 `field_not_selected_in_project`）/ `value=null` 拒绝 /
+        `expected_revisions` 409 `version_conflict` 整笔回滚 / 同值 no-op / `source` /
+        `Idempotency-Key` 必填与重放）完全相同。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CustomFieldValueWriteInput"}
+      responses:
+        "200":
+          description: 已写入（同值 / 幂等重放 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldValueWriteResult"}
+        "400":
+          description: >-
+            `unknown_field` / `field_not_selected_in_project` / `field_type_mismatch` /
+            `field_value_not_allowed` / `invalid_argument` / `idempotency_key_required`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 无权写该字段值（`field_readonly`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: 值版本冲突（`version_conflict`）/ `idempotency_mismatch`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/tasks/{taskId}/fields/{key}:
+    delete:
+      tags: [lifecycle]
+      summary: 清除 Task 自定义字段值（0.7.1 · #260 M3）
+      description: >-
+        与 `DELETE /v1/issues/{issueId}/fields/{key}` 同口径：权限 = 项目 maintainer /
+        owner，或 Task assignee 且项目角色在 `editable_roles_json` 内；字段不可用 ⇒ 400
+        （不存在 / 不可见 `unknown_field`；可见但已归档 / 未选 / `applies_to` 错配
+        `field_not_selected_in_project`）；无值 ⇒ 200 `changed=false`；有值 ⇒ 删行 + 写
+        `field_events`（`clear`）+ `task.custom_field_changed`（`cleared: true`）。
+        `Idempotency-Key` 必填。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - name: key
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 已清除（或本来无值 / 幂等重放 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldValueWriteResult"}
+        "400":
+          description: >-
+            `field_not_selected_in_project` / `invalid_argument` / `idempotency_key_required`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 无权写该字段值（`field_readonly`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: "`idempotency_mismatch`"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/tasks/{taskId}/fields/{key}/history:
+    get:
+      tags: [read]
+      summary: Task 自定义字段值历史（与 Issue 同口径；0.7.1 · #260 M3）
+      description: >-
+        读权限同 `GET /v1/tasks/{taskId}/fields`；字段须已选择且可见，否则 400（不存在 /
+        不可见 `unknown_field`；可见但未选择 / 已归档 / `applies_to` 错配
+        `field_not_selected_in_project`）；返回该 Task 上该字段的 `set` / `clear` 事件（按
+        `event_id` 升序、解码后值），不混入 `def_*` 或其它实体事件。
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+        - name: key
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldHistory"}
+        "400":
+          description: >-
+            不存在 / 不可见（`unknown_field`）或可见但未选择 / 已归档 / `applies_to` 错配
+            （`field_not_selected_in_project`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+
 components:
   securitySchemes:
     bearerAuth:
@@ -7905,6 +8245,12 @@ components:
             - field_type_locked
             - field_entities_in_use
             - field_in_use
+            # 0.7.1 · #260 M3：自定义字段值面（读写 / 清除 / history / required_at）
+            - field_not_selected_in_project
+            - field_required
+            - field_readonly
+            - field_type_mismatch
+            - field_value_not_allowed
             - forbidden
             - rate_limited
             - internal_error
@@ -8694,6 +9040,13 @@ components:
     Issue:
       type: object
       properties:
+        fields:
+          type: object
+          additionalProperties: true
+          description: >-
+            0.7.1 · #260 M3：自定义字段解码值映射 `key -> value` —— 只含本项目已选择且对
+            调用者可见的字段；详情**默认带**，列表**默认不带**（`include=fields` 才带）；
+            空值不出现；`visibility=managers` 对非管理者整字段缺失。
         issue_id: {type: string, description: 工作项主键（内部 id）；兼容别名见 story_id}
         issue_key: {type: string, description: 项目级编号，如 PAY-12；空 = 尚未分配}
         type:
@@ -8991,6 +9344,19 @@ components:
             ⇒ 400 `invalid_workflow_config`。写入后旧槽位列（assignee / reviewer_uid /
             qa_uid / owner）双写。
           additionalProperties: {type: string}
+        custom_fields:
+          type: object
+          description: >-
+            0.7.1 · #260 M3：创建时的自定义字段初始值 `{field_key: value}`（可选；最多 50 个
+            key；`null` 不接受 ⇒ 400 `field_value_not_allowed`）。与 Issue **同一事务**校验
+            并写值：字段可用性（不存在 / 不可见 ⇒ 400 `unknown_field`；未选 / 归档 / `applies_to`
+            错配 ⇒ 400 `field_not_selected_in_project`）；类型 / 约束失败 400 `field_type_mismatch` /
+            `field_value_not_allowed`；无权（创建者对该字段的角色不在 `editable_roles_json`
+            内且非项目管理员）⇒ 403 `field_readonly`；任何失败整笔回滚、不留半成品 Issue。
+            已选字段带 `default_json` 且本次没给 ⇒ 自动写入默认值（`source=manual`，写 set
+            事件）。随后检查 `required_at='create'`：仍缺失 ⇒ 400 `field_required` +
+            `details.missing_fields`（按 key 排序，整笔回滚）。响应回显 `fields`（解码值映射）。
+          additionalProperties: true
 
     IssueUpdateInput:
       type: object
@@ -9218,6 +9584,13 @@ components:
             tasks:
               type: array
               items: {$ref: "#/components/schemas/Task"}
+            fields:
+              type: object
+              additionalProperties: true
+              description: >-
+                0.7.1 · #260 M3：Issue 详情**默认**携带的自定义字段解码值映射（只含本项目
+                已选择且对调用者可见、且有值的字段；空值不出现；非管理者看不到
+                `visibility=managers` 字段）。
             flow_bindings:
               type: array
               description: >-
@@ -9439,6 +9812,12 @@ components:
     Task:
       type: object
       properties:
+        fields:
+          type: object
+          additionalProperties: true
+          description: >-
+            0.7.1 · #260 M3：Task（详情 / Issue 详情内 `tasks[]`）**默认**携带的自定义字段
+            解码值映射（只含本项目已选择且对调用者可见、且有值的字段）。
         id: {type: string}
         task_key:
           type: string
@@ -9508,6 +9887,14 @@ components:
           type: array
           items: {type: string}
           description: 依赖的前置 Task（本 Issue 内的 id / task_key）；未知或跨 Issue ⇒ 400。
+        custom_fields:
+          type: object
+          description: >-
+            0.7.1 · #260 M3：追加 Task 时的自定义字段初始值 `{field_key: value}`（与
+            `create_issue` 同口径：同一事务校验并写值、默认值、`required_at='create'` 守卫；
+            失败整笔回滚、Task 不落库；权限按创建者，Task 创建者按 `owns_entity=True` 走
+            `editable_roles_json`）。响应回显 `fields`。
+          additionalProperties: true
 
     TaskTitleUpdateInput:
       type: object
@@ -12434,6 +12821,88 @@ components:
           description: '`mode=all` 的项目（它们自动启用该字段）'
         values_count: {$ref: "#/components/schemas/CustomFieldValuesCount"}
         automation_references: {$ref: "#/components/schemas/CustomFieldAutomationReferences"}
+
+    CustomFieldValueState:
+      type: object
+      description: >-
+        `GET .../fields` 的单个字段值投影（0.7.1 · #260 M3）。空值（无 `field_values` 行）
+        不给 0 / 空串：`value: null`、`revision: 0`、`source: ""`。
+      properties:
+        value:
+          description: 解码后的值（按 `value_type`）；空值 = null
+        revision: {type: integer, minimum: 0, description: 当前值版本（无行 = 0）}
+        value_type: {type: string}
+        source: {type: string, description: 写入来源（`manual` / `api`）；空值 = ""}
+        updated_at_ms: {type: integer, description: 最近写入时刻（有值才有）}
+
+    CustomFieldValuesView:
+      type: object
+      required: [fields]
+      description: >-
+        值是「本项目已选择且对调用者可见」的字段逐个 key（升序）；未选择 / 已归档 /
+        `applies_to` 错配 / 不可见的字段不出现（0.7.1 · #260 M3）。
+      properties:
+        fields:
+          type: object
+          additionalProperties: {$ref: "#/components/schemas/CustomFieldValueState"}
+
+    CustomFieldValueWriteInput:
+      type: object
+      required: [values]
+      additionalProperties: false
+      description: >-
+        `PATCH .../fields` 的 body（0.7.1 · #260 M3）。`values` 1..50 个 key、必须是对象；
+        `null` 不在 PATCH 中清除（400 `field_value_not_allowed`）。
+      properties:
+        values:
+          type: object
+          additionalProperties: true
+          description: "`field_key -> value`（1..50 个）"
+        expected_revisions:
+          type: object
+          additionalProperties: {type: integer, minimum: 0}
+          description: >-
+            可选的乐观锁：出现某 key 时与当前 `field_values.revision`（无行 = 0）比较，不符 ⇒
+            409 `version_conflict`（批量整笔回滚）；未出现在 `values` 里的 key 不校验。
+
+    CustomFieldValueWriteResult:
+      type: object
+      required: [fields, changed]
+      properties:
+        fields:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              value: {}
+              revision: {type: integer, minimum: 0}
+              changed: {type: boolean}
+        changed: {type: boolean}
+
+    CustomFieldHistoryEvent:
+      type: object
+      properties:
+        event_id: {type: integer}
+        action: {type: string, enum: [set, clear]}
+        old_value: {description: 旧值（解码后；无值 = null）}
+        new_value: {description: 新值（解码后；clear / 无值 = null）}
+        source: {type: string}
+        actor_uid: {type: string}
+        actor_kind: {type: string}
+        request_id: {type: string}
+        created_at_ms: {type: integer}
+
+    CustomFieldHistory:
+      type: object
+      required: [field_key, field_id, entity_type, entity_id, events]
+      properties:
+        field_key: {type: string}
+        field_id: {type: string}
+        entity_type: {type: string, enum: [issue, task]}
+        entity_id: {type: string}
+        events:
+          type: array
+          items: {$ref: "#/components/schemas/CustomFieldHistoryEvent"}
 
     ProjectFieldSelection:
       type: object

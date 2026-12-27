@@ -206,6 +206,11 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "PATCH /v1/custom-fields/{fieldId}",
         "POST /v1/custom-fields/{fieldId}/archive",
         "PUT /v1/projects/{projectId}/fields/selection",
+        # 0.7.1 · #260 M3 · 自定义字段值（Issue / Task 写值 + 清除）
+        "PATCH /v1/issues/{issueId}/fields",
+        "DELETE /v1/issues/{issueId}/fields/{key}",
+        "PATCH /v1/tasks/{taskId}/fields",
+        "DELETE /v1/tasks/{taskId}/fields/{key}",
     }
 )
 
@@ -903,6 +908,28 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PUT",
         "/v1/projects/prj-missing/fields/selection",
         {"mode": "selected", "field_keys": [], "reason": "sample"},
+    ),
+    # 0.7.1 · #260 M3 · 自定义字段值：样例指不存在的实体 ⇒ 404（不是 501）；正面语义由
+    # tests/test_custom_fields_values.py 覆盖
+    "PATCH /v1/issues/{issueId}/fields": (
+        "PATCH",
+        "/v1/issues/issue-missing/fields",
+        {"values": {"severity": "high"}},
+    ),
+    "DELETE /v1/issues/{issueId}/fields/{key}": (
+        "DELETE",
+        "/v1/issues/issue-missing/fields/severity",
+        None,
+    ),
+    "PATCH /v1/tasks/{taskId}/fields": (
+        "PATCH",
+        "/v1/tasks/task-missing/fields",
+        {"values": {"severity": "high"}},
+    ),
+    "DELETE /v1/tasks/{taskId}/fields/{key}": (
+        "DELETE",
+        "/v1/tasks/task-missing/fields/severity",
+        None,
     ),
 }
 

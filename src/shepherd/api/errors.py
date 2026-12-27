@@ -78,6 +78,16 @@ CODE_FIELD_TYPE_LOCKED = "field_type_locked"
 CODE_FIELD_ENTITIES_IN_USE = "field_entities_in_use"
 #: 0.7.1 · #260 M2 · 项目选择移除某字段，但本项目 Issue / Task 上仍有值 ⇒ 409。
 CODE_FIELD_IN_USE = "field_in_use"
+#: 0.7.1 · #260 M3 · 字段值面：字段未在本项目选择 / 已归档 / ``applies_to`` 错配 ⇒ 400。
+CODE_FIELD_NOT_SELECTED_IN_PROJECT = "field_not_selected_in_project"
+#: 0.7.1 · #260 M3 · ``required_at`` 守卫：迁移 / 创建入口必填字段未填 ⇒ 400（``details.missing_fields``）。
+CODE_FIELD_REQUIRED = "field_required"
+#: 0.7.1 · #260 M3 · 当前主体没有写该字段值的权限 ⇒ 403。
+CODE_FIELD_READONLY = "field_readonly"
+#: 0.7.1 · #260 M3 · 值的类型与字段 ``value_type`` 不符 ⇒ 400（``validate_and_encode`` 单表）。
+CODE_FIELD_TYPE_MISMATCH = "field_type_mismatch"
+#: 0.7.1 · #260 M3 · 值违反字段约束 / 枚举外值 ⇒ 400。
+CODE_FIELD_VALUE_NOT_ALLOWED = "field_value_not_allowed"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
@@ -530,6 +540,12 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_FIELD_TYPE_LOCKED,
         CODE_FIELD_ENTITIES_IN_USE,
         CODE_FIELD_IN_USE,
+        # 0.7.1 · #260 M3 · 自定义字段值面（值读写 / 清除 / history / required_at）
+        CODE_FIELD_NOT_SELECTED_IN_PROJECT,
+        CODE_FIELD_REQUIRED,
+        CODE_FIELD_READONLY,
+        CODE_FIELD_TYPE_MISMATCH,
+        CODE_FIELD_VALUE_NOT_ALLOWED,
         CODE_ISSUE_BATCH_COUNT_MISMATCH,
         CODE_TASK_HAS_DELIVERY,
         # 0.6.0 · #411 · 同项目跨 Issue 移动 Task
