@@ -116,6 +116,13 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/projects/{projectId}/versions/{versionId}/release",
         "PUT /v1/issues/{issueId}/target-version",
         "DELETE /v1/issues/{issueId}/target-version",
+        # 0.7.2 · 迁移 070 · 项目 Sprint（时间承诺轴；§8.5）
+        "POST /v1/projects/{projectId}/sprints",
+        "PATCH /v1/projects/{projectId}/sprints/{sprintId}",
+        "POST /v1/projects/{projectId}/sprints/{sprintId}/start",
+        "POST /v1/projects/{projectId}/sprints/{sprintId}/close",
+        "PUT /v1/issues/{issueId}/sprint",
+        "DELETE /v1/issues/{issueId}/sprint",
         # #28 P2a · 归属请求 / 确认 / 拒绝（申请端点开 bootstrap 例外，其余走完整 gate）
         "POST /v1/agents/{agentUid}/ownership-requests",
         "POST /v1/agent-ownership/requests/{requestId}/confirm",
@@ -503,6 +510,38 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
     "DELETE /v1/issues/{issueId}/target-version": (
         "DELETE",
         "/v1/issues/issue-1/target-version",
+        None,
+    ),
+    # 0.7.2 · 迁移 070 · Sprint 写面：样例主体是 developer（非 maintainer）⇒ 403
+    # forbidden_role（不是 501）；issue-1 不存在 ⇒ 404。语义详见 test_project_sprints.py。
+    "POST /v1/projects/{projectId}/sprints": (
+        "POST",
+        "/v1/projects/prj-1/sprints",
+        {"name": "sprint-1"},
+    ),
+    "PATCH /v1/projects/{projectId}/sprints/{sprintId}": (
+        "PATCH",
+        "/v1/projects/prj-1/sprints/spr-1",
+        {"name": "sprint-1b"},
+    ),
+    "POST /v1/projects/{projectId}/sprints/{sprintId}/start": (
+        "POST",
+        "/v1/projects/prj-1/sprints/spr-1/start",
+        None,
+    ),
+    "POST /v1/projects/{projectId}/sprints/{sprintId}/close": (
+        "POST",
+        "/v1/projects/prj-1/sprints/spr-1/close",
+        {"force": False},
+    ),
+    "PUT /v1/issues/{issueId}/sprint": (
+        "PUT",
+        "/v1/issues/issue-1/sprint",
+        {"sprint_id": "spr-1"},
+    ),
+    "DELETE /v1/issues/{issueId}/sprint": (
+        "DELETE",
+        "/v1/issues/issue-1/sprint",
         None,
     ),
     # #28 P2a · 归属：样例里路径 uid ≠ 凭据 uid ⇒ 403 forbidden（不是 501）；

@@ -77,6 +77,9 @@ REQUIRED_LATEST_TABLES = {
     "field_events",
     "project_field_selections",
     "project_field_selection_items",
+    # 070 · 0.7.2 · Sprint（时间承诺轴）：Sprint 实体 + Issue ↔ Sprint 成员关系
+    "project_sprints",
+    "issue_sprints",
 }
 
 #: latest 必须具备的列（迁移 045/048/049/050/051/052/053 等的落点）。
@@ -127,6 +130,8 @@ REQUIRED_LATEST_COLUMNS = {
     ("project_versions", "release_snapshot_json"),
     # 069 · 0.7.2 / #461-A：分身具现 ↔ 真实 runtime 会话（默认空串 = 未知，历史行不回填）
     ("avatar_incarnations", "gateway_session_id"),
+    # 070 · 0.7.2 · Sprint：项目开关列（off 默认；Sprint 写面 403 sprint_disabled）
+    ("projects", "sprint_mode"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。
@@ -152,6 +157,14 @@ REQUIRED_LATEST_INDEXES = {
     "idx_pfsi_field",
     # 069 · 0.7.2 / #461-A：按真实 runtime 会话反查具现
     "idx_av_gateway_session",
+    # 070 · 0.7.2 · Sprint：项目名唯一 / 唯一 active 部分唯一索引 / 列表顺序 /
+    # Issue 唯一有效成员关系 / 按 Sprint 取成员 / 按 Issue 读历史
+    "idx_ps_project_name",
+    "idx_ps_one_active",
+    "idx_ps_project_order",
+    "idx_is_one_active",
+    "idx_is_sprint_active",
+    "idx_is_issue_history",
 }
 
 #: 存量业务行——写进两个历史快照，升级后必须原样可读。
@@ -373,6 +386,15 @@ def _assert_seeded_rows_preserved(db_path: str) -> None:
     assert _row(
         db_path, "SELECT claim_lease_expiry FROM projects WHERE id = 'prj-upgrade'"
     ) == ("off",)
+    # 070：存量项目升级后 sprint_mode='off'（默认 —— 既有 Issue 行为零变化）；
+    # 两张 Sprint 表为空（不 seed / 不回填）；issues 上**不**预埋 sprint_id 列。
+    assert _row(
+        db_path, "SELECT sprint_mode FROM projects WHERE id = 'prj-upgrade'"
+    ) == ("off",)
+    assert _row(db_path, "SELECT count(*) FROM project_sprints") == (0,)
+    assert _row(db_path, "SELECT count(*) FROM issue_sprints") == (0,)
+    assert "sprint_id" not in _columns(db_path, "issues")
+    assert "sprint_id" not in _columns(db_path, "flow_tasks")
 
 
 # ── 1. 升级窗口：043 / 049 → latest ────────────────────────────────────────

@@ -447,6 +447,10 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "field_events",
     "project_field_selections",
     "project_field_selection_items",
+    # 070 · 0.7.2 · 项目 Sprint（时间承诺轴）：Sprint 实体 + Issue ↔ Sprint 成员关系
+    # 缺任一张 ⇒ 写命令 / 读模型一调就 no such table，所以纳入「缺表」判据。
+    "project_sprints",
+    "issue_sprints",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -669,6 +673,11 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     # 069 · #461-A · 分身具现 ↔ 真实 runtime 会话（默认空串 = 未知；历史行不回填）。
     # 与迁移 069 逐列一致（列序放在表尾：老库由 ALTER 追加，新鲜库同序）。
     ("avatar_incarnations", "gateway_session_id", "TEXT NOT NULL DEFAULT ''"),
+    # 070 · 0.7.2 · 项目 Sprint 开关：projects.sprint_mode —— off（默认，写命令 403
+    #   sprint_disabled，读面照常）/ on（显式 opt-in）。不加 CHECK（理由同
+    #   claim_lease_expiry：合法值由 flow/sprints.py 写侧校验、读侧 sprint_mode_of 兜底，
+    #   缺列 / 脏值 ⇒ off）。本清单与迁移 070 逐列一致（新鲜库与老库列序一致）。
+    ("projects", "sprint_mode", "TEXT NOT NULL DEFAULT 'off'"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -1268,6 +1277,57 @@ def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> No
             ON issue_versions(version_id, relation, removed_at_ms);
         CREATE INDEX IF NOT EXISTS idx_iv_issue_history
             ON issue_versions(issue_id, id);
+
+        -- 070 · 0.7.2 · 项目 Sprint（时间承诺轴；与 Version 交付轴是两个维度，不合并）。
+        -- 成员关系保留历史（换 Sprint 写 removed_at_ms，不物理删除）；不在 issues 上预埋
+        -- sprint_id（同 project_versions 的结论）。状态只由显式 start / close 迁移。
+        CREATE TABLE IF NOT EXISTS project_sprints (
+            sprint_id      TEXT PRIMARY KEY,                 -- spr-xxxxxxxx
+            project_id     TEXT NOT NULL,
+            name           TEXT NOT NULL,                    -- 项目内展示名（同项目唯一）
+            goal           TEXT NOT NULL DEFAULT '',         -- 承诺目标（可空）
+            state          TEXT NOT NULL DEFAULT 'planned'
+                           CHECK (state IN ('planned', 'active', 'closed')),
+            starts_at_ms   INTEGER,                          -- 计划开始（可空）
+            ends_at_ms     INTEGER,                          -- 计划结束（可空）
+            sequence       INTEGER NOT NULL DEFAULT 0,       -- 项目内稳定排序
+            created_by     TEXT NOT NULL DEFAULT '',
+            created_at_ms  INTEGER NOT NULL,
+            updated_at_ms  INTEGER NOT NULL,
+            revision       INTEGER NOT NULL DEFAULT 0,
+            closed_at_ms   INTEGER,                          -- 关闭事实（可空）
+            closed_by      TEXT NOT NULL DEFAULT '',
+            close_reason   TEXT NOT NULL DEFAULT '',         -- 强关必填（正常关闭可空）
+            CHECK (starts_at_ms IS NULL OR ends_at_ms IS NULL OR ends_at_ms >= starts_at_ms),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ps_project_name
+            ON project_sprints(project_id, name);
+        -- 同一项目最多一个 active：状态迁移由命令层校验，索引做并发兜底。
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ps_one_active
+            ON project_sprints(project_id) WHERE state = 'active';
+        CREATE INDEX IF NOT EXISTS idx_ps_project_order
+            ON project_sprints(project_id, state, starts_at_ms, sequence, sprint_id);
+
+        -- Issue ↔ Sprint 成员关系：v1 只有「属于这个 Sprint」一种语义（没有 relation 列）。
+        -- 同一 Issue 最多一条有效关系（部分唯一索引），换 Sprint = 先写移除再新增。
+        CREATE TABLE IF NOT EXISTS issue_sprints (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            issue_id      TEXT NOT NULL,
+            sprint_id     TEXT NOT NULL,
+            added_at_ms   INTEGER NOT NULL,
+            added_by      TEXT NOT NULL DEFAULT '',
+            removed_at_ms INTEGER,                           -- NULL = 当前有效成员
+            removed_by    TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (issue_id) REFERENCES issues(id) ON DELETE CASCADE,
+            FOREIGN KEY (sprint_id) REFERENCES project_sprints(sprint_id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_is_one_active
+            ON issue_sprints(issue_id) WHERE removed_at_ms IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_is_sprint_active
+            ON issue_sprints(sprint_id, removed_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_is_issue_history
+            ON issue_sprints(issue_id, id);
 
         -- idx_issue_key 同理：等 issue_key 补列后再建（034 块）
         -- ⚠️ 旧绑定表 legacy_story_project_bindings 已退役：新库不再建表。

@@ -181,6 +181,15 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
   `acceptance.superseded`
 - 版本：`version.created`、`version.updated`、`version.started`、
   `version.released`、`version.archived`
+- Sprint（**0.7.2 · 迁移 070 已落地**）：`sprint.created`（`name` 必填 / `state` /
+  `starts_at_ms` / `ends_at_ms` / `goal`）、`sprint.updated`（`fields` 数组）、
+  `sprint.started`（`from` / `to`）、`sprint.closed`（`from` / `to` /
+  `open_issue_count` / `forced` / `reason`）—— `resource_type='sprint'`；
+  `issue.sprint_changed`（`from` / `to` 必填；清空时 `to` 为空串）——
+  `resource_type='issue'`。五条均进 trigger 目录，但**不新增** `issue.sprint` /
+  `sprint.*` 条件投影路径（条件只用 `event.*` 与 §4.3 既有路径）；`sprint.*` 事件没有
+  Issue 落点，需要落点的动作按既有语义显式失败（`automation_resource_unresolved`），
+  不猜 Issue。不新增 Sprint 动作类型，也不借用 `set_custom_field`。
 - 项目：`project.operating_mode_changed`、`project.gate_policy_changed`、
   `project.task_settings_changed`、`project.display_name_changed`
 - 自定义字段（**0.7.1 · #260 M4a 已落地**）：`issue.custom_field_changed`、

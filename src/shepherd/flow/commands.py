@@ -99,6 +99,7 @@ from shepherd.flow import lifecycle_vocabulary as lifecycle_vocab
 from shepherd.flow import phase_graph
 from shepherd.flow import projects as project_store
 from shepherd.flow import role_selection
+from shepherd.flow import sprints as sprint_store
 from shepherd.flow import status_policy
 from shepherd.flow import story_switch
 from shepherd.flow import subscriptions as subscription_policy
@@ -192,6 +193,18 @@ CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
 #: 064 · 版本发布被守卫拦下：目标 Issue 未全部 done，或完成门禁未解决（响应带阻塞详情）。
 CODE_VERSION_RELEASE_BLOCKED = "version_release_blocked"
+#: 0.7.2 · 迁移 070 · Sprint（§8.5 错误码）：与 Version 同一档，码名换成 sprint_*。
+CODE_SPRINT_NOT_FOUND = "sprint_not_found"
+#: 项目未启用 Sprint（``projects.sprint_mode='off'``）的写命令 ⇒ 403（读面不分叉）。
+CODE_SPRINT_DISABLED = "sprint_disabled"
+#: ``closed`` Sprint 只读（update / start / PUT 指向它）。
+CODE_SPRINT_CLOSED = "sprint_closed"
+#: start 时项目已有 active Sprint（details.current_sprint_id）/ 并发撞唯一索引。
+CODE_SPRINT_STATE_CONFLICT = "sprint_state_conflict"
+#: 关闭守卫：有效成员里还有未完成 Issue（details.open_issue_count）；强关需 force+reason。
+CODE_SPRINT_HAS_OPEN_ISSUES = "sprint_has_open_issues"
+#: ``If-Match`` / ``revision`` 不符（details.current_revision）。
+CODE_SPRINT_CONFLICT = "sprint_conflict"
 #: 批量删除 Issue（项目清理的前置步骤）：显式 ID 集合与 `all=true` 的快照计数不一致。
 CODE_ISSUE_BATCH_COUNT_MISMATCH = "issue_batch_count_mismatch"
 #: 物理删除会被拒绝：该 Issue 已有未被顶替的交付证据（只能归档/软删）。
@@ -330,6 +343,13 @@ _IDEM_PATH = {
     "archive_version": "flow.commands.archive_version",
     "set_target_version": "flow.commands.set_target_version",
     "clear_target_version": "flow.commands.clear_target_version",
+    # 0.7.2 · 迁移 070 · 项目 Sprint（建 / 改 / 启动 / 关闭 + Issue 归属）
+    "create_sprint": "flow.commands.create_sprint",
+    "update_sprint": "flow.commands.update_sprint",
+    "start_sprint": "flow.commands.start_sprint",
+    "close_sprint": "flow.commands.close_sprint",
+    "set_issue_sprint": "flow.commands.set_issue_sprint",
+    "clear_issue_sprint": "flow.commands.clear_issue_sprint",
     "batch_delete_issues": "flow.commands.batch_delete_issues",
     "delete_project": "flow.commands.delete_project",
     # 0.5.0 · #317 4B · 内核事件订阅（创建 / 更新 / 暂停 / 恢复 / 重置游标 / 删除）
@@ -506,6 +526,25 @@ _REQUIRED_TABLES = {
         "project_members",
         "project_versions",
         "issue_versions",
+        "domain_events",
+    ),
+    # 0.7.2 · 迁移 070 · 项目 Sprint（时间承诺轴；表由 070 建）
+    "create_sprint": ("projects", "project_members", "project_sprints", "domain_events"),
+    "update_sprint": ("projects", "project_members", "project_sprints", "domain_events"),
+    "start_sprint": ("projects", "project_members", "project_sprints", "domain_events"),
+    "close_sprint": ("projects", "project_members", "project_sprints", "domain_events"),
+    "set_issue_sprint": (
+        "projects",
+        "project_members",
+        "project_sprints",
+        "issue_sprints",
+        "domain_events",
+    ),
+    "clear_issue_sprint": (
+        "projects",
+        "project_members",
+        "project_sprints",
+        "issue_sprints",
         "domain_events",
     ),
     "batch_delete_issues": ("projects", "project_members", "issues", "domain_events"),
@@ -852,6 +891,13 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_VERSION_STATE_CONFLICT: 409,
     CODE_VERSION_HAS_OPEN_ISSUES: 409,
     CODE_VERSION_RELEASE_BLOCKED: 409,
+    # 0.7.2 · 迁移 070 · Sprint（404 / 403 开关 / 409 冲突族）
+    CODE_SPRINT_NOT_FOUND: 404,
+    CODE_SPRINT_DISABLED: 403,
+    CODE_SPRINT_CLOSED: 409,
+    CODE_SPRINT_STATE_CONFLICT: 409,
+    CODE_SPRINT_HAS_OPEN_ISSUES: 409,
+    CODE_SPRINT_CONFLICT: 409,
     CODE_ISSUE_BATCH_COUNT_MISMATCH: 409,
     CODE_TASK_HAS_DELIVERY: 409,
     CODE_CROSS_PROJECT_MOVE_UNSUPPORTED: 409,
@@ -2779,6 +2825,8 @@ TASK_SETTINGS_FIELDS: tuple[str, ...] = (
     "claim_identity",
     # 0.6.0 · #408：项目级 claim 租约过期开关（off 默认 / lazy 懒清理）
     "claim_lease_expiry",
+    # 0.7.2 · 迁移 070 · 项目 Sprint 开关（off 默认 / on 显式 opt-in；§8.3）
+    "sprint_mode",
 )
 
 
@@ -2794,13 +2842,14 @@ def update_task_settings(
     auto_resolve_on_last_task: bool | None = None,
     claim_identity: str | None = None,
     claim_lease_expiry: str | None = None,
+    sprint_mode: str | None = None,
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """改项目级 Task 编号 / 必填 / 自动收口 / claim 身份 / 租约过期设置（``PATCH /v1/projects/{projectId}/task-settings``）。
+    """改项目级 Task 编号 / 必填 / 自动收口 / claim 身份 / 租约过期 / Sprint 开关设置（``PATCH /v1/projects/{projectId}/task-settings``）。
 
     只写这八列：``task_key_mode``（``auto`` 默认 / ``off``）、``task_key_prefix``（默认 ``T``）、
     ``task_key_padding``（默认 3；批次段开启时 1–6，关闭时 0–6）、
@@ -2872,6 +2921,8 @@ def update_task_settings(
             updates["claim_lease_expiry"] = claim_lease_store.normalize_claim_lease_expiry(
                 claim_lease_expiry
             )
+        if sprint_mode is not None:
+            updates["sprint_mode"] = sprint_store.normalize_sprint_mode(sprint_mode)
     except task_key_store.TaskKeyError as exc:
         return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
     except task_lifecycle_store.TaskLifecycleError as exc:
@@ -2880,12 +2931,15 @@ def update_task_settings(
         return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
     except claim_lease_store.ClaimLeaseExpiryError as exc:
         return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
+    except sprint_store.SprintModeError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc), reason="invalid_task_settings")
     if not updates:
         return _fail(
             CODE_INVALID_ARGUMENT,
             "至少要给一个 Task 设置字段（task_key_mode / task_key_prefix / "
             "task_key_padding / task_key_batch_segment / task_required / "
-            "auto_resolve_on_last_task / claim_identity / claim_lease_expiry）",
+            "auto_resolve_on_last_task / claim_identity / claim_lease_expiry / "
+            "sprint_mode）",
             reason="no_task_settings",
         )
     now = _now(now_ms)
@@ -2904,7 +2958,8 @@ def update_task_settings(
             row = work.execute(
                 "SELECT id, name, project_key, created_at, display_name,"
                 " task_key_mode, task_key_prefix, task_key_padding, task_key_batch_segment,"
-                " task_required, auto_resolve_on_last_task, claim_identity, claim_lease_expiry"
+                " task_required, auto_resolve_on_last_task, claim_identity, claim_lease_expiry,"
+                " sprint_mode"
                 " FROM projects WHERE id = ?",
                 (project_s,),
             ).fetchone()
@@ -2948,6 +3003,7 @@ def update_task_settings(
                 ),
                 "claim_identity": claim_identity_store.claim_identity_of(row),
                 "claim_lease_expiry": claim_lease_store.claim_lease_expiry_of(row),
+                "sprint_mode": sprint_store.sprint_mode_of(row),
             }
             changed_fields = [name for name, value in updates.items() if before[name] != value]
             changed = bool(changed_fields)
@@ -2992,6 +3048,7 @@ def update_task_settings(
                     "auto_resolve_on_last_task": bool(int(after["auto_resolve_on_last_task"])),
                     "claim_identity": str(after["claim_identity"]),
                     "claim_lease_expiry": str(after["claim_lease_expiry"]),
+                    "sprint_mode": str(after["sprint_mode"]),
                     "changed": changed,
                     "created_at": str(row["created_at"] or ""),
                 },
@@ -4263,6 +4320,887 @@ def clear_target_version(
                 "",
                 200,
                 {"issue_id": str(issue["id"]), "target_version": None, "changed": True},
+                revision=0,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ①c project sprints（0.7.2 · 迁移 070 · §八：时间承诺轴，与 Version 交付轴分开）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 换 Sprint / 清空 Sprint 时写事件的名字（与 automation 目录逐字一致）。
+ACTION_ISSUE_SPRINT_CHANGED = "issue.sprint_changed"
+
+
+def _read_sprint(
+    conn: sqlite3.Connection, project_id: str, sprint_id: str
+) -> sqlite3.Row | None:
+    """``project_sprints`` 单行（**按项目限定**：别的项目的 Sprint 查不到 ⇒ 404）。"""
+    return conn.execute(
+        "SELECT * FROM project_sprints WHERE project_id = ? AND sprint_id = ?",
+        (str(project_id), str(sprint_id)),
+    ).fetchone()
+
+
+def _sprint_projection(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    """Sprint 行 + 实时计数 → 对外投影（列表与详情同一份）。"""
+    counts = sprint_store.counts_for(
+        conn, str(row["project_id"]), [str(row["sprint_id"])]
+    )
+    return sprint_store.sprint_row(row, counts.get(str(row["sprint_id"])))
+
+
+def _sprint_summary(row: sqlite3.Row) -> dict[str, Any]:
+    """Issue 响应里的 Sprint 摘要（与详情投影同源，字段子集）。"""
+    return {
+        "sprint_id": str(row["sprint_id"] or ""),
+        "name": str(row["name"] or ""),
+        "state": str(row["state"] or sprint_store.SPRINT_STATE_PLANNED),
+        "starts_at_ms": int(row["starts_at_ms"]) if row["starts_at_ms"] is not None else None,
+        "ends_at_ms": int(row["ends_at_ms"]) if row["ends_at_ms"] is not None else None,
+        "goal": str(row["goal"] or ""),
+    }
+
+
+def _current_issue_sprint(conn: sqlite3.Connection, issue_id: str) -> sqlite3.Row | None:
+    """Issue 当前有效的 Sprint 成员关系（``removed_at_ms IS NULL`` 至多一条）。"""
+    return conn.execute(
+        "SELECT isp.id AS link_id, sp.sprint_id AS sprint_id, sp.name AS name,"
+        " sp.state AS state, sp.starts_at_ms AS starts_at_ms,"
+        " sp.ends_at_ms AS ends_at_ms, sp.goal AS goal"
+        " FROM issue_sprints isp"
+        " JOIN project_sprints sp ON sp.sprint_id = isp.sprint_id"
+        " WHERE isp.issue_id = ? AND isp.removed_at_ms IS NULL"
+        " LIMIT 1",
+        (str(issue_id),),
+    ).fetchone()
+
+
+def _sprint_writes_disabled(conn: sqlite3.Connection, project_id: str) -> CommandResult | None:
+    """项目开关 ``off`` ⇒ 403 ``sprint_disabled``（读面不分叉，只有写命令被拦）。
+
+    判定顺序纪律（§8.5）：调用点必须先做完成员 / 角色核验（404 / 403
+    ``forbidden_role``）再调本函数 —— 不让非成员借错误码探测开关状态。
+    """
+    if sprint_store.project_sprint_mode(conn, project_id) == sprint_store.SPRINT_MODE_ON:
+        return None
+    return _fail(
+        CODE_SPRINT_DISABLED,
+        "项目未启用 Sprint（projects.sprint_mode=off）",
+        reason="sprint_disabled",
+    )
+
+
+def create_sprint(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    name: str,
+    goal: str = "",
+    starts_at_ms: int | None = None,
+    ends_at_ms: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """建项目 Sprint（``POST /v1/projects/{projectId}/sprints``，``sprint:manage``）。
+
+    一律从 ``planned`` 开始（``active`` 只能由显式 ``start`` 产生）。
+    同项目重名 ⇒ 400 ``invalid_argument`` + ``details.reason=duplicate_sprint_name``
+    （部分唯一索引兜底并发）；时间窗 ``ends_at_ms >= starts_at_ms``，违反 ⇒ 400
+    ``invalid_sprint_window``。项目开关 ``off`` ⇒ 403 ``sprint_disabled``。
+    """
+    project_s = str(project_id or "").strip()
+    name_s = str(name or "").strip()
+    goal_s = str(goal or "")
+    if not project_s or not name_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 name 必填")
+    try:
+        start_ms = _version_ms(starts_at_ms, "starts_at_ms")
+        end_ms = _version_ms(ends_at_ms, "ends_at_ms")
+    except ValueError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc))
+    if start_ms is not None and end_ms is not None and end_ms < start_ms:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "ends_at_ms 不能早于 starts_at_ms",
+            reason="invalid_sprint_window",
+        )
+
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "name": name_s,
+        "goal": goal_s,
+        "starts_at_ms": start_ms,
+        "ends_at_ms": end_ms,
+    }
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "create_sprint")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="sprint:manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            if not _project_exists(work, project_s):
+                return _fail(CODE_PROJECT_NOT_FOUND, f"project={project_s}")
+            disabled = _sprint_writes_disabled(work, project_s)
+            if disabled is not None:
+                return disabled
+            key, early = _idem_begin(work, credential, "create_sprint", body, idempotency_key)
+            if early is not None:
+                return early
+            if work.execute(
+                "SELECT 1 FROM project_sprints WHERE project_id = ? AND name = ?",
+                (project_s, name_s),
+            ).fetchone() is not None:
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    f"同名 Sprint 已存在：{name_s}",
+                    reason="duplicate_sprint_name",
+                )
+
+            sprint_id = f"spr-{uuid.uuid4().hex[:8]}"
+            sequence = int(
+                work.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1 FROM project_sprints"
+                    " WHERE project_id = ?",
+                    (project_s,),
+                ).fetchone()[0]
+                or 1
+            )
+            work.execute(
+                "INSERT INTO project_sprints"
+                " (sprint_id, project_id, name, goal, state, starts_at_ms, ends_at_ms,"
+                "  sequence, created_by, created_at_ms, updated_at_ms, revision)"
+                " VALUES (?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, 0)",
+                (
+                    sprint_id,
+                    project_s,
+                    name_s,
+                    goal_s,
+                    start_ms,
+                    end_ms,
+                    sequence,
+                    subject.uid,
+                    now,
+                    now,
+                ),
+            )
+            _emit(
+                work,
+                "sprint.created",
+                "sprint",
+                sprint_id,
+                subject=subject,
+                project_id=project_s,
+                after_rev=0,
+                payload={
+                    "name": name_s,
+                    "state": sprint_store.SPRINT_STATE_PLANNED,
+                    "starts_at_ms": start_ms,
+                    "ends_at_ms": end_ms,
+                    "goal": goal_s,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            row = _read_sprint(work, project_s, sprint_id)
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {"sprint": _sprint_projection(work, row), "changed": True},
+                revision=0,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"Sprint 约束冲突：{exc}",
+            reason="duplicate_sprint_name",
+        )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def update_sprint(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    sprint_id: str,
+    name: str | None = None,
+    goal: str | None = None,
+    starts_at_ms: int | None = None,
+    ends_at_ms: int | None = None,
+    clear_starts_at_ms: bool = False,
+    clear_ends_at_ms: bool = False,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """改 Sprint 的计划字段（``PATCH .../sprints/{sprintId}``，``sprint:manage``）。
+
+    只改 ``name`` / ``goal`` / 时间窗（清空走 ``clear_starts_at_ms`` /
+    ``clear_ends_at_ms``，同一请求同时给值又给 clear ⇒ 400）。状态与
+    ``closed_at_ms`` / ``closed_by`` / ``close_reason`` 不在这里改：状态只走
+    ``start`` / ``close``；``closed`` 的 Sprint 只读 ⇒ 409 ``sprint_closed``。
+    """
+    project_s = str(project_id or "").strip()
+    sprint_s = str(sprint_id or "").strip()
+    if not project_s or not sprint_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 sprint_id 必填")
+    if name is not None and not str(name).strip():
+        return _fail(CODE_INVALID_ARGUMENT, "name 不能为空")
+    if clear_starts_at_ms and starts_at_ms is not None:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "starts_at_ms 与 clear_starts_at_ms 不能同时给出",
+            reason="sprint_window_conflict",
+        )
+    if clear_ends_at_ms and ends_at_ms is not None:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "ends_at_ms 与 clear_ends_at_ms 不能同时给出",
+            reason="sprint_window_conflict",
+        )
+    try:
+        start_arg = _version_ms(starts_at_ms, "starts_at_ms")
+        end_arg = _version_ms(ends_at_ms, "ends_at_ms")
+    except ValueError as exc:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc))
+
+    now = _now(now_ms)
+    body = {
+        "project_id": project_s,
+        "sprint_id": sprint_s,
+        "name": name,
+        "goal": goal,
+        "starts_at_ms": start_arg,
+        "ends_at_ms": end_arg,
+        "clear_starts_at_ms": bool(clear_starts_at_ms),
+        "clear_ends_at_ms": bool(clear_ends_at_ms),
+    }
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_sprint")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="sprint:manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = _read_sprint(work, project_s, sprint_s)
+            if row is None:
+                return _fail(CODE_SPRINT_NOT_FOUND, f"sprint={sprint_s}")
+            disabled = _sprint_writes_disabled(work, project_s)
+            if disabled is not None:
+                return disabled
+            key, early = _idem_begin(work, credential, "update_sprint", body, idempotency_key)
+            if early is not None:
+                return early
+            if str(row["state"] or "") == sprint_store.SPRINT_STATE_CLOSED:
+                return _fail(
+                    CODE_SPRINT_CLOSED,
+                    "已关闭 Sprint 只读",
+                    reason="sprint_closed",
+                )
+
+            current_rev = _revision_of(row)
+            expected = current_rev if expected_revision is None else int(expected_revision)
+            if expected != current_rev:
+                return _fail(
+                    CODE_SPRINT_CONFLICT,
+                    f"revision {expected} != {current_rev}",
+                    current_revision=current_rev,
+                )
+
+            sets: list[str] = []
+            params: list[Any] = []
+            changed_fields: list[str] = []
+
+            def _set(column: str, value: Any, field: str) -> None:
+                if value != row[column]:
+                    sets.append(f"{column} = ?")
+                    params.append(value)
+                    changed_fields.append(field)
+
+            if name is not None:
+                _set("name", str(name).strip(), "name")
+            if goal is not None:
+                _set("goal", str(goal), "goal")
+
+            new_start = None if clear_starts_at_ms else (
+                start_arg if start_arg is not None else row["starts_at_ms"]
+            )
+            new_end = None if clear_ends_at_ms else (
+                end_arg if end_arg is not None else row["ends_at_ms"]
+            )
+            if new_start is not None and new_end is not None and int(new_end) < int(new_start):
+                return _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "ends_at_ms 不能早于 starts_at_ms",
+                    reason="invalid_sprint_window",
+                )
+            if clear_starts_at_ms:
+                _set("starts_at_ms", None, "starts_at_ms")
+            elif start_arg is not None:
+                _set("starts_at_ms", start_arg, "starts_at_ms")
+            if clear_ends_at_ms:
+                _set("ends_at_ms", None, "ends_at_ms")
+            elif end_arg is not None:
+                _set("ends_at_ms", end_arg, "ends_at_ms")
+
+            if not changed_fields:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"sprint": _sprint_projection(work, row), "changed": False},
+                    revision=current_rev,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            next_rev = current_rev + 1
+            work.execute(
+                f"UPDATE project_sprints SET {', '.join(sets)},"
+                " updated_at_ms = ?, revision = ?"
+                " WHERE project_id = ? AND sprint_id = ?",
+                (*params, now, next_rev, project_s, sprint_s),
+            )
+            _emit(
+                work,
+                "sprint.updated",
+                "sprint",
+                sprint_s,
+                subject=subject,
+                project_id=project_s,
+                before_rev=current_rev,
+                after_rev=next_rev,
+                payload={"fields": changed_fields},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            updated = _read_sprint(work, project_s, sprint_s)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"sprint": _sprint_projection(work, updated), "changed": True},
+                revision=next_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"Sprint 约束冲突：{exc}",
+            reason="duplicate_sprint_name",
+        )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def start_sprint(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    sprint_id: str,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """把 Sprint 从 ``planned`` 迁到 ``active``（``POST .../start``）。
+
+    不做时间自动迁移（到了 ``starts_at_ms`` 也要有人显式启动）。同项目最多一个
+    ``active``：已有别的 active ⇒ 409 ``sprint_state_conflict`` +
+    ``details.current_sprint_id``；并发两个 start 由 ``idx_ps_one_active`` 兜底，
+    失败方拿同一个 409。已经 active ⇒ 200 ``changed=false``（幂等，不写事件）。
+    """
+    project_s = str(project_id or "").strip()
+    sprint_s = str(sprint_id or "").strip()
+    if not project_s or not sprint_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 sprint_id 必填")
+    now = _now(now_ms)
+    body = {"project_id": project_s, "sprint_id": sprint_s}
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "start_sprint")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="sprint:manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = _read_sprint(work, project_s, sprint_s)
+            if row is None:
+                return _fail(CODE_SPRINT_NOT_FOUND, f"sprint={sprint_s}")
+            disabled = _sprint_writes_disabled(work, project_s)
+            if disabled is not None:
+                return disabled
+            key, early = _idem_begin(work, credential, "start_sprint", body, idempotency_key)
+            if early is not None:
+                return early
+            state = str(row["state"] or "")
+            if state == sprint_store.SPRINT_STATE_CLOSED:
+                return _fail(
+                    CODE_SPRINT_CLOSED,
+                    "已关闭 Sprint 不能启动",
+                    reason="sprint_closed",
+                )
+            current_rev = _revision_of(row)
+            expected = current_rev if expected_revision is None else int(expected_revision)
+            if expected != current_rev:
+                return _fail(
+                    CODE_SPRINT_CONFLICT,
+                    f"revision {expected} != {current_rev}",
+                    current_revision=current_rev,
+                )
+            if state == sprint_store.SPRINT_STATE_ACTIVE:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"sprint": _sprint_projection(work, row), "changed": False},
+                    revision=current_rev,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            active = work.execute(
+                "SELECT sprint_id FROM project_sprints"
+                " WHERE project_id = ? AND state = 'active' LIMIT 1",
+                (project_s,),
+            ).fetchone()
+            if active is not None and str(active["sprint_id"]) != sprint_s:
+                return _fail(
+                    CODE_SPRINT_STATE_CONFLICT,
+                    "项目已有进行中的 Sprint；请先关闭它",
+                    reason="active_exists",
+                    current_sprint_id=str(active["sprint_id"]),
+                )
+
+            next_rev = current_rev + 1
+            work.execute(
+                "UPDATE project_sprints SET state = 'active', updated_at_ms = ?,"
+                " revision = ? WHERE project_id = ? AND sprint_id = ?",
+                (now, next_rev, project_s, sprint_s),
+            )
+            _emit(
+                work,
+                "sprint.started",
+                "sprint",
+                sprint_s,
+                subject=subject,
+                project_id=project_s,
+                before_rev=current_rev,
+                after_rev=next_rev,
+                payload={"from": state, "to": sprint_store.SPRINT_STATE_ACTIVE},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            updated = _read_sprint(work, project_s, sprint_s)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"sprint": _sprint_projection(work, updated), "changed": True},
+                revision=next_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_SPRINT_STATE_CONFLICT,
+            f"进行中 Sprint 唯一约束冲突：{exc}",
+            reason="active_exists",
+        )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def close_sprint(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    sprint_id: str,
+    force: bool = False,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """关闭 Sprint（``POST .../close``，``sprint:manage``）。
+
+    允许 ``planned → closed`` 与 ``active → closed``；已经 closed ⇒ 200
+    ``changed=false``（保留首次 ``closed_at_ms`` / ``closed_by``）。守卫与 Version
+    归档同口径：有效成员里还有未完成 Issue（``status NOT IN ('done','archived')``
+    且未软删）⇒ 409 ``sprint_has_open_issues``；``force=true`` 必须同时给非空
+    ``reason``（否则 400 ``close_reason_required``）。**关闭不批量移除成员关系**
+    （``issue_sprints.removed_at_ms`` 保持 ``NULL``）。
+    """
+    project_s = str(project_id or "").strip()
+    sprint_s = str(sprint_id or "").strip()
+    reason_s = str(reason or "").strip()
+    if not project_s or not sprint_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 与 sprint_id 必填")
+    if force and not reason_s:
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "强制关闭必须填写 reason",
+            reason="close_reason_required",
+        )
+    now = _now(now_ms)
+    body = {"project_id": project_s, "sprint_id": sprint_s, "force": bool(force)}
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "close_sprint")
+            if broken is not None:
+                return broken
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="sprint:manage",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            row = _read_sprint(work, project_s, sprint_s)
+            if row is None:
+                return _fail(CODE_SPRINT_NOT_FOUND, f"sprint={sprint_s}")
+            disabled = _sprint_writes_disabled(work, project_s)
+            if disabled is not None:
+                return disabled
+            key, early = _idem_begin(work, credential, "close_sprint", body, idempotency_key)
+            if early is not None:
+                return early
+            current_rev = _revision_of(row)
+            expected = current_rev if expected_revision is None else int(expected_revision)
+            if expected != current_rev:
+                return _fail(
+                    CODE_SPRINT_CONFLICT,
+                    f"revision {expected} != {current_rev}",
+                    current_revision=current_rev,
+                )
+            if str(row["state"] or "") == sprint_store.SPRINT_STATE_CLOSED:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"sprint": _sprint_projection(work, row), "changed": False},
+                    revision=current_rev,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            open_count = int(
+                work.execute(
+                    "SELECT COUNT(*) FROM issue_sprints isp"
+                    " JOIN issues s ON s.id = isp.issue_id"
+                    " WHERE isp.sprint_id = ? AND isp.removed_at_ms IS NULL"
+                    "   AND s.deleted_at_ms IS NULL"
+                    "   AND s.status NOT IN ('done', 'archived')",
+                    (sprint_s,),
+                ).fetchone()[0]
+                or 0
+            )
+            if open_count and not force:
+                return _fail(
+                    CODE_SPRINT_HAS_OPEN_ISSUES,
+                    "Sprint 还有未完成的成员 Issue",
+                    open_issue_count=open_count,
+                )
+
+            next_rev = current_rev + 1
+            work.execute(
+                "UPDATE project_sprints SET state = 'closed', closed_at_ms = ?,"
+                " closed_by = ?, close_reason = ?, updated_at_ms = ?, revision = ?"
+                " WHERE project_id = ? AND sprint_id = ?",
+                (now, subject.uid, reason_s, now, next_rev, project_s, sprint_s),
+            )
+            _emit(
+                work,
+                "sprint.closed",
+                "sprint",
+                sprint_s,
+                subject=subject,
+                project_id=project_s,
+                before_rev=current_rev,
+                after_rev=next_rev,
+                payload={
+                    "from": str(row["state"] or ""),
+                    "to": sprint_store.SPRINT_STATE_CLOSED,
+                    "open_issue_count": open_count,
+                    "forced": bool(force),
+                    "reason": reason_s,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            updated = _read_sprint(work, project_s, sprint_s)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"sprint": _sprint_projection(work, updated), "changed": True},
+                revision=next_rev,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def set_issue_sprint(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    sprint_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """设置 Issue 的 Sprint（``PUT /v1/issues/{issueId}/sprint``，``issue:set_sprint``）。
+
+    按 **Issue 所属项目**查 Sprint（别的项目的 / 不存在 ⇒ 404 ``sprint_not_found``，
+    不泄露存在性）；已 closed ⇒ 409 ``sprint_closed``；Issue 已归档 ⇒ 409
+    ``issue_archived``；项目开关 ``off`` ⇒ 403 ``sprint_disabled``。已经是当前
+    Sprint ⇒ 200 ``changed=false``（不写新行、不写事件）；换 Sprint 时旧行写
+    ``removed_at_ms`` / ``removed_by`` + 新增一行 + 事件 ``issue.sprint_changed``。
+    """
+    issue_ref = str(issue_id or "").strip()
+    sprint_s = str(sprint_id or "").strip()
+    if not issue_ref or not sprint_s:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 与 sprint_id 必填")
+    now = _now(now_ms)
+    body = {"issue_id": issue_ref, "sprint_id": sprint_s}
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "set_issue_sprint")
+            if broken is not None:
+                return broken
+            issue = _read_issue_ref(work, issue_ref)
+            if issue is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_ref}")
+            project_s = str(issue["project_id"] or "")
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="issue:set_sprint",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            if str(issue["status"] or "") == "archived":
+                return _fail(CODE_ISSUE_ARCHIVED, "已归档 Issue 不能改 Sprint")
+            sprint = _read_sprint(work, project_s, sprint_s)
+            if sprint is None:
+                return _fail(CODE_SPRINT_NOT_FOUND, f"sprint={sprint_s}")
+            if str(sprint["state"] or "") == sprint_store.SPRINT_STATE_CLOSED:
+                return _fail(
+                    CODE_SPRINT_CLOSED,
+                    "已关闭 Sprint 不能作为归属目标",
+                    reason="sprint_closed",
+                )
+            disabled = _sprint_writes_disabled(work, project_s)
+            if disabled is not None:
+                return disabled
+            key, early = _idem_begin(work, credential, "set_issue_sprint", body, idempotency_key)
+            if early is not None:
+                return early
+
+            current = _current_issue_sprint(work, str(issue["id"]))
+            if current is not None and str(current["sprint_id"]) == sprint_s:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "issue_id": str(issue["id"]),
+                        "sprint": _sprint_summary(current),
+                        "changed": False,
+                    },
+                    revision=0,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+
+            old_sprint_id = str(current["sprint_id"]) if current is not None else ""
+            if current is not None:
+                work.execute(
+                    "UPDATE issue_sprints SET removed_at_ms = ?, removed_by = ?"
+                    " WHERE id = ?",
+                    (now, subject.uid, int(current["link_id"])),
+                )
+            work.execute(
+                "INSERT INTO issue_sprints"
+                " (issue_id, sprint_id, added_at_ms, added_by)"
+                " VALUES (?, ?, ?, ?)",
+                (str(issue["id"]), sprint_s, now, subject.uid),
+            )
+            _emit(
+                work,
+                ACTION_ISSUE_SPRINT_CHANGED,
+                "issue",
+                str(issue["id"]),
+                subject=subject,
+                project_id=project_s,
+                payload={"from": old_sprint_id, "to": sprint_s},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "issue_id": str(issue["id"]),
+                    "sprint": _sprint_summary(sprint),
+                    "changed": True,
+                },
+                revision=0,
+            )
+            _idem_finish(work, credential, key, result)
+            return result
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_SPRINT_STATE_CONFLICT,
+            f"Sprint 成员关系约束冲突：{exc}",
+            reason="sprint_link_conflict",
+        )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def clear_issue_sprint(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """清空 Issue 的 Sprint（``DELETE /v1/issues/{issueId}/sprint``）。
+
+    没有有效成员 ⇒ 200 ``changed=false``；否则写 ``removed_at_ms`` / ``removed_by``
+    并写事件 ``issue.sprint_changed``（``to`` 为空串）。已关闭 Sprint 的成员关系
+    仍可清空（清的是 Issue 的当前归属）。项目开关 ``off`` ⇒ 403 ``sprint_disabled``。
+    """
+    issue_ref = str(issue_id or "").strip()
+    if not issue_ref:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填")
+    now = _now(now_ms)
+    body = {"issue_id": issue_ref}
+    flow_db.ensure_schema(path)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "clear_issue_sprint")
+            if broken is not None:
+                return broken
+            issue = _read_issue_ref(work, issue_ref)
+            if issue is None:
+                return _fail(CODE_STORY_NOT_FOUND, f"issue={issue_ref}")
+            project_s = str(issue["project_id"] or "")
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_s,
+                action="issue:set_sprint",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            if str(issue["status"] or "") == "archived":
+                return _fail(CODE_ISSUE_ARCHIVED, "已归档 Issue 不能改 Sprint")
+            disabled = _sprint_writes_disabled(work, project_s)
+            if disabled is not None:
+                return disabled
+            key, early = _idem_begin(work, credential, "clear_issue_sprint", body, idempotency_key)
+            if early is not None:
+                return early
+            current = _current_issue_sprint(work, str(issue["id"]))
+            if current is None:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"issue_id": str(issue["id"]), "sprint": None, "changed": False},
+                    revision=0,
+                )
+                _idem_finish(work, credential, key, result)
+                return result
+            work.execute(
+                "UPDATE issue_sprints SET removed_at_ms = ?, removed_by = ?"
+                " WHERE id = ?",
+                (now, subject.uid, int(current["link_id"])),
+            )
+            _emit(
+                work,
+                ACTION_ISSUE_SPRINT_CHANGED,
+                "issue",
+                str(issue["id"]),
+                subject=subject,
+                project_id=project_s,
+                payload={"from": str(current["sprint_id"]), "to": ""},
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"issue_id": str(issue["id"]), "sprint": None, "changed": True},
                 revision=0,
             )
             _idem_finish(work, credential, key, result)
@@ -24080,6 +25018,20 @@ __all__ = [
     "IDENTITY_ATTRIBUTE_BODY_FIELDS",
     "set_identity_app_scopes",
     "set_identity_attributes",
+    # 0.7.2 · 迁移 070 · 项目 Sprint
+    "ACTION_ISSUE_SPRINT_CHANGED",
+    "CODE_SPRINT_CLOSED",
+    "CODE_SPRINT_CONFLICT",
+    "CODE_SPRINT_DISABLED",
+    "CODE_SPRINT_HAS_OPEN_ISSUES",
+    "CODE_SPRINT_NOT_FOUND",
+    "CODE_SPRINT_STATE_CONFLICT",
+    "clear_issue_sprint",
+    "close_sprint",
+    "create_sprint",
+    "set_issue_sprint",
+    "start_sprint",
+    "update_sprint",
 ]
 
 
