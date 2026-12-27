@@ -760,6 +760,40 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.23 升级到 0.7.2
+
+0.7.2 是 0.7.1 之上的 Sprint + 读面补齐版本：项目级 **Sprint**（#264，时间承诺轴，与 Version 交付轴分开）—— `project_sprints` / `issue_sprints`（成员关系保留移除历史，`removed_at_ms`）、项目开关 `projects.sprint_mode`（`off` 默认，`off` 时 Sprint 写命令 `403 sprint_disabled`、读面不分叉）、`planned → active → closed` 显式 `start` / `close` 生命周期（同项目最多一个 active，`closed` 只读，关闭不是发布）、8 条路由（Sprint 列表 / 建 / 详情 / 改 / start / close 与 `PUT` / `DELETE /v1/issues/{issueId}/sprint`）、Issue 列表原生 `sprint_id` 过滤（带独立 cursor scope）、Issue 列表 / 详情的 `sprint_id` + `sprint` 投影、五条审计事件（`sprint.created` / `updated` / `started` / `closed`、`issue.sprint_changed`）进 automation trigger 目录、新权限 `sprint:read` / `sprint:manage` / `issue:set_sprint`。同版还有读面修复与新增：列表 query 白名单下沉到端点级（恢复 Issue 列表 `business_line_key` 过滤，项目 / 成员列表不再静默吞键，#267）、项目范围身份枚举 `GET /v1/projects/{projectId}/identities`（#425）、Issue 批量解析 `POST /v1/issues/resolve`（#471）、Zone 3 日期锚点与 `session_search` 相对时间（#459）、`avatar_incarnations.gateway_session_id` 关联真实 runtime 会话 id（#461-A）、`session_search` 的 `session_id` 过滤与 `mode=sessions` 会话列表（#461-B）。**有 schema 增量（两个新迁移）**：flow.db 新增迁移 **069**（`069_avatar_gateway_session_id.sql`，只加一列 `avatar_incarnations.gateway_session_id` + 索引 `idx_av_gateway_session`）与 **070**（`070_project_sprints.sql`，两张表 `project_sprints` / `issue_sprints` + 索引 + 一列 `projects.sprint_mode`）；**两者均无 seed、无回填、不 ALTER `issues`**；latest 从 **068** 变为 **070**；runtime.db 无新迁移（latest 仍是 **036**），升级支持基线仍是 **043**（0.2.0）。不新增 `config.yaml` 键、环境变量或 Python 依赖（`sprint_mode` 是项目设置，走既有 `PATCH /v1/projects/{projectId}/task-settings`）。完整说明见 [releases/v0.7.2.md](releases/v0.7.2.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.7.1 = 068，0.7.2 = 070（069 与 070 都在本版）。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚只需换回 0.7.1 包）。
+3. **跑 flow 迁移（写侧）。** 068 → 070 一次补齐：069 给 `avatar_incarnations` 加 `gateway_session_id TEXT NOT NULL DEFAULT ''` 并建索引 `idx_av_gateway_session`（历史行不回填 = 未知）；070 建 `project_sprints`（`idx_ps_project_name` 名字唯一、`idx_ps_one_active` 同项目唯一 active 的部分唯一索引、`idx_ps_project_order` 列表顺序）与 `issue_sprints`（`idx_is_one_active` 每 Issue 唯一有效成员、`idx_is_sprint_active` / `idx_is_issue_history`），并给 `projects` 加 `sprint_mode TEXT NOT NULL DEFAULT 'off'`。**无 seed、无回填、不 ALTER `issues`**。
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   runtime.db **不用**跑（0.7.2 没有 runtime 迁移）。生产 `flow.db` 不跑 `MigrationRunner` 时，写侧进程启动的 `ensure_schema()` 会自愈同形（`flow/db.py::RUNTIME_REQUIRED_TABLES` / `_RUNTIME_COLUMN_DDL` 与迁移逐字同构）——**改一处要改两处**。升级窗口与真实 tag 复验见 [migration-baseline.md](design/migration-baseline.md)。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.7.2`。
+5. **无新配置键（无需改配置）：** `config.yaml` 与 `deployment.automation.*` 原样可用；`sprint_mode` 不是配置键，是项目设置（`PATCH /v1/projects/{projectId}/task-settings`，`project:update`）。无新环境变量 / 依赖。
+6. **新 API 面 / 新权限（升级前知会）：**
+   - Sprint：`GET` / `POST /v1/projects/{projectId}/sprints`、`GET` / `PATCH /v1/projects/{projectId}/sprints/{sprintId}`、`POST .../sprints/{sprintId}/start`、`POST .../sprints/{sprintId}/close`、`PUT` / `DELETE /v1/issues/{issueId}/sprint`；Issue 列表新增 `?sprint_id=` 原生参数（端点级白名单，空值不过滤、未知 id 给空页）。
+   - 身份枚举：`GET /v1/projects/{projectId}/identities`（`project:read`；非成员 / 项目不存在同为 `404 project_not_found`；单次扫描上限 200 成员行 ⇒ 短页可带 `next_cursor`）。
+   - Issue 批量解析：`POST /v1/issues/resolve`（≤200 个 id、去重保序、闭集 body、`missing_ids` 不区分缺失 / 不可见 / 无权限 / 已软删；不分页无 cursor）。
+   - 权限：新增 `sprint:read`（`reporter` 及以上）、`sprint:manage`（`maintainer` 及以上，**独立 grant 作用域、不在智能体默认授予里** —— 需要管 Sprint 的智能体要显式授权）、`issue:set_sprint`（`developer` 及以上，映射 `issue:write`）。非成员 / 项目不存在 ⇒ 404；角色不足 ⇒ `403 forbidden_role`。
+   - 契约：`docs/contracts/api-v1.yaml` 增加 7 条 path / 10 个操作（共 **195** 个操作）及新错误码（`sprint_not_found` / `sprint_disabled` / `sprint_closed` / `sprint_state_conflict` / `sprint_has_open_issues` / `sprint_conflict` / `issue_archived` 等）；`info.version` 为 `0.7.2`。
+7. **行为变化：**
+   - **Sprint 默认关闭**：升级后所有既有项目 `sprint_mode='off'`，Sprint 写命令一律 `403 sprint_disabled`（先判成员与角色再判开关）；读面不分叉 —— Issue 列表 / 详情新增的 `sprint_id`（`""`）/ `sprint`（`null`）字段恒存在，`sprint_id` 过滤在从未启用的项目恒为空页。开关切换不改数据。
+   - **不回填**：`avatar_incarnations.gateway_session_id` 历史行为空串 = 未知（不按时间窗口猜）；此后有真实 runtime 会话 id 的新唤起会带上它。
+   - **列表参数白名单收紧**：公共分页层只剩 `limit` / `cursor`；Issue 列表自己声明 `status` / `type` / `target_version_id` / `business_line_key` / `include` / `sort`（`business_line_key` 恢复可用并进 cursor scope，换过滤条件旧游标 `400 invalid_cursor`）。项目 / 成员列表对 `status` / `type` / `target_version_id` 不再静默忽略，改为 `400 invalid_argument` / `details.reason=unknown_parameter`。
+   - **`session_search` 时间边界显式报错**：不可解析的 `since` / `until`（`0d` / `-1d` / `1.5d` / `1m` / 不可能日期等）返回列出可接受格式的错误，不再静默变成无过滤查询。新增 `session_id` 过滤与 `mode=sessions` 会话列表（`mode` 缺省仍是 `messages`）；`mode=sessions` 下带 `query` / `role` / `session_id` ⇒ 显式拒绝。
+   - **上下文日期锚点**：Zone 3 头部注入 `Today: YYYY-MM-DD (ddd) · <tz> (UTC+HH:MM)`，日内字节稳定、跨日翻转；Zone 1 / 2 与前缀缓存逐字不变，无分钟级时间戳。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.7.2；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）

@@ -3,7 +3,7 @@
 > 面向读者：内核贡献者、API 实现者、项目管理界面开发者
 > 前置阅读：[术语表](glossary.md)、[工作项状态与角色](work-item-status-and-roles.md)、[流程引擎](flow-engine.md)
 
-版本回答「这个东西计划随哪个版本交付」。本文的 **Version 第一版已经落地**；Sprint 的设计于 0.7.2 定稿（§八，迁移号 070 留给实现卡），实现尚未合并。
+版本回答「这个东西计划随哪个版本交付」。本文的 **Version 第一版已经落地**；**Sprint 第一版已于 0.7.2 落地**（§八：迁移 070、八条路由、`sprint_mode` 项目开关与五条自动化事件）。
 
 ---
 
@@ -195,11 +195,11 @@ Issue 与版本的关系：
 
 ---
 
-## 八、Sprint（0.7.2 设计定稿 · 迁移 070）
+## 八、Sprint（0.7.2 已落地 · 迁移 070）
 
 Sprint 回答「这一段时间团队承诺做什么」，与 Version 是两个维度，不合并。
 
-本章是 Sprint 第一版的设计定稿：**数据模型（迁移 070）与接口按本章实现**，迁移文件与实现代码由后续实现卡交付。沿用 §1.1 的结论——不要把 Sprint 塞进 `project_versions`，也不要在 `issues` 上预埋一个永远为空的 `sprint_id`。
+本章是 Sprint 第一版的设计（**0.7.2 已实现**：数据模型（迁移 070）与接口按本章落地，真源是 `src/shepherd/migrations/070_project_sprints.sql`、`src/shepherd/flow/sprints.py`、`src/shepherd/flow/commands.py`、`src/shepherd/api/reads.py`、`src/shepherd/api/app.py` 与 `docs/contracts/api-v1.yaml`）。沿用 §1.1 的结论——不要把 Sprint 塞进 `project_versions`，也不要在 `issues` 上预埋一个永远为空的 `sprint_id`。
 
 ### 8.1 与 Version 的边界
 
@@ -359,7 +359,7 @@ Issue 列表与详情投影（同一份投影，字段**恒存在**；列表按�
 - 400 `invalid_argument`：字段 / 语义校验失败（`details.reason`：`duplicate_sprint_name` / `invalid_sprint_window` / `close_reason_required` / `unknown_parameter` 等）。
 - 400 `unknown_body_field`：body 出现未声明字段（含 PATCH 里的 `state` / `closed_at_ms` 等）。
 
-契约对象（实现卡写进 `docs/contracts/api-v1.yaml`）：`Sprint`、`SprintPage`（`items` + `unassigned_count`）、`SprintCreateInput`、`SprintUpdateInput`、`SprintCloseInput`、`IssueSprintInput`、`IssueSprintResult`；Issue 详情的 `sprint` 摘要复用同一 `SprintSummary` 形状。写路由沿用 Version 的 `Idempotency-Key`（写操作幂等，作用域 `(subject_uid, method, path, key)`，TTL 24 小时）与 `If-Match`（PATCH / start / close 的乐观锁）。
+契约对象（已写进 `docs/contracts/api-v1.yaml`）：`Sprint`、`SprintPage`（`items` + `unassigned_count`）、`SprintCreateInput`、`SprintUpdateInput`、`SprintCloseInput`、`IssueSprintInput`、`IssueSprintResult`；Issue 详情的 `sprint` 摘要复用同一 `SprintSummary` 形状。写路由沿用 Version 的 `Idempotency-Key`（写操作幂等，作用域 `(subject_uid, method, path, key)`，TTL 24 小时）与 `If-Match`（PATCH / start / close 的乐观锁）。
 
 ### 8.6 事件与自动化
 
@@ -391,11 +391,11 @@ Issue 列表与详情投影（同一份投影，字段**恒存在**；列表按�
 
 ### 8.8 迁移与上线
 
-- **迁移号 070 留给实现卡**：本章（设计定稿）不写迁移文件、不改 `docs/contracts/api-v1.yaml`；实现卡落地时先确认 flow latest 是 **069**（0.7.2 · `069_avatar_gateway_session_id.sql` 已落地），不是 069 就停止回派，禁止撞号。不产生 069 / 070 之外的新迁移号。
+- **迁移号 070（已落地）**：设计定稿时本章不写迁移文件、不改 `docs/contracts/api-v1.yaml`；实现落地前确认 flow latest 是 **069**（0.7.2 · `069_avatar_gateway_session_id.sql` 先落地），不撞号。0.7.2 不产生 069 / 070 之外的新迁移号。
 - 迁移 070 内容：`project_sprints` + `issue_sprints` + 三组索引 + `ALTER TABLE projects ADD COLUMN sprint_mode TEXT NOT NULL DEFAULT 'off'`；纯加表加列，不回填、不 seed、不改 `issues` 现有列。
-- `flow/db.py` 同构：两表 `CREATE TABLE` + 索引；`_RUNTIME_COLUMN_DDL` 登记 `projects.sprint_mode`（老库自愈补列）；`RUNTIME_REQUIRED_TABLES` 加 `project_sprints` / `issue_sprints`（doctor 检查缺表）；同步 [迁移支持基线](migration-baseline.md) 的 0.7.2 schema 增量条目与升级窗口断言（实现卡承担）。
+- `flow/db.py` 同构：两表 `CREATE TABLE` + 索引；`_RUNTIME_COLUMN_DDL` 登记 `projects.sprint_mode`（老库自愈补列）；`RUNTIME_REQUIRED_TABLES` 加 `project_sprints` / `issue_sprints`（doctor 检查缺表）；同步 [迁移支持基线](migration-baseline.md) 的 0.7.2 schema 增量条目与升级窗口断言（已随实现交付）。
 - 升级窗口：043 / 049 快照 → 当前 `ensure_schema()` → latest 070；升级后所有既有项目 `sprint_mode='off'`（无既有行为变化）、两张 Sprint 表为空、Issue 列表与详情新字段为空值。不需要回填历史。
-- 契约与文档（实现卡同 PR）：更新 `docs/contracts/api-v1.yaml`（8 条路由、§8.5 的 schema、新错误码、Issue 列表 `sprint_id` 参数、Issue 详情字段）、`docs/README.md` 操作计数、[迁移支持基线](migration-baseline.md) 的 0.7.2 schema 增量条目，以及[事件自动化](event-automation.md) §4.1 事件目录（新增 `sprint.*` 五条）。
+- 契约与文档（已随实现同 PR 交付）：`docs/contracts/api-v1.yaml`（8 条路由、§8.5 的 schema、新错误码、Issue 列表 `sprint_id` 参数、Issue 详情字段）、`docs/README.md` 操作计数、[迁移支持基线](migration-baseline.md) 的 0.7.2 schema 增量条目，以及[事件自动化](event-automation.md) §4.1 事件目录（新增 `sprint.*` 五条）。
 - 上线顺序：迁移 + 表 → 项目开关与写命令 → 读模型与 Issue 列表 / 详情投影 → `sprint_id` 过滤与游标 scope → 事件与 automation 目录。
 
 ### 8.9 验收清单
@@ -416,4 +416,4 @@ Issue 列表与详情投影（同一份投影，字段**恒存在**；列表按�
 - 计数 / 进度：分桶与 `progress` 与 Version 同口径；`archived` 不进分母、`resolved` 不计 `done`；读侧计算（无存储列）；`unassigned_count` 统计未归入任何 Sprint 的未归档 Issue。
 - 事件：`sprint.created` / `sprint.updated` / `sprint.started` / `sprint.closed` / `issue.sprint_changed` 写入 `domain_events`，payload 与 §8.6 一致；五条均在 automation 目录且可触发规则；`automation:` 主体事件不级联。
 
-验证方式（实现后）：`tests/test_project_sprints.py`（逐条覆盖 §8.9）、`tests/test_api_contract_conformance.py`、`tests/test_migration_upgrade_window.py`、`tests/test_api_list_param_whitelist.py`（Issue 列表参数白名单回归）。
+验证方式：`tests/test_project_sprints.py`（逐条覆盖 §8.9）、`tests/test_api_contract_conformance.py`、`tests/test_migration_upgrade_window.py`、`tests/test_api_list_param_whitelist.py`（Issue 列表参数白名单回归）。
