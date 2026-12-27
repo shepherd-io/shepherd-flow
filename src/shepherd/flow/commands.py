@@ -57,12 +57,14 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
@@ -85,7 +87,9 @@ from shepherd.flow import claim_lease_expiry as claim_lease_store
 from shepherd.flow import grant_policy
 from shepherd.flow import issue_gates
 from shepherd.flow import completion as flow_completion
+from shepherd.flow import custom_fields as custom_fields_core
 from shepherd.flow import db as flow_db
+from shepherd.flow import field_selection
 from shepherd.flow import issues as issue_store
 from shepherd.flow import lifecycle_policy
 from shepherd.flow import lifecycle_actions as flow_lifecycle
@@ -127,6 +131,22 @@ CODE_AUTOMATION_RULE_INVALID = automation_errors.CODE_AUTOMATION_RULE_INVALID
 CODE_AUTOMATION_RULE_NOT_FOUND = automation_errors.CODE_AUTOMATION_RULE_NOT_FOUND
 #: 0.7.0 · #432 M3 · 删自定义状态 / 角色命中自动化规则引用（409，冲突族；真源同上游）
 CODE_AUTOMATION_REFERENCE_CONFLICT = automation_errors.CODE_AUTOMATION_REFERENCE_CONFLICT
+#: 0.7.1 · #260 M2 · 自定义字段（码的真源在 ``flow/custom_fields.py`` / ``flow/field_selection.py``）
+CODE_INVALID_CUSTOM_FIELD_CONFIG = custom_fields_core.INVALID_CUSTOM_FIELD_CONFIG
+CODE_INVALID_FIELD_DEFINITION = custom_fields_core.INVALID_FIELD_DEFINITION
+CODE_FIELD_LABEL_CONFLICT = custom_fields_core.FIELD_LABEL_CONFLICT
+CODE_FIELD_OPTION_IN_USE = custom_fields_core.FIELD_OPTION_IN_USE
+CODE_FIELD_VALUE_IN_USE = custom_fields_core.FIELD_VALUE_IN_USE
+CODE_ALL_PROJECTS_IMPACT_REQUIRES_ACK = custom_fields_core.ALL_PROJECTS_IMPACT_REQUIRES_ACK
+CODE_FIELD_KEY_IMMUTABLE = custom_fields_core.FIELD_KEY_IMMUTABLE
+CODE_FIELD_TYPE_LOCKED = custom_fields_core.FIELD_TYPE_LOCKED
+CODE_FIELD_ENTITIES_IN_USE = custom_fields_core.FIELD_ENTITIES_IN_USE
+CODE_FIELD_IN_USE = custom_fields_core.FIELD_IN_USE
+CODE_FIELD_NOT_PROJECT_SELECTABLE = custom_fields_core.FIELD_NOT_PROJECT_SELECTABLE
+CODE_UNKNOWN_FIELD = custom_fields_core.UNKNOWN_FIELD
+#: 0.7.1 · #260 M2 · 全局活跃字段定义上限 / 单次 selection 的 field_keys 上限（§6.5）
+CUSTOM_FIELD_LIMIT = 200
+SELECTION_FIELD_KEYS_LIMIT = 200
 CODE_DELIVERY_NOT_FOUND = "delivery_not_found"
 CODE_ACCEPTANCE_NOT_FOUND = "acceptance_not_found"
 CODE_PROJECT_NOT_FOUND = "project_not_found"
@@ -241,6 +261,11 @@ _IDEM_PATH = {
     "set_project_workflow_binding": "flow.commands.set_project_workflow_binding",
     # 0.6.0 · #419 · 项目自定义角色启用选择
     "set_project_role_selection": "flow.commands.set_project_role_selection",
+    # 0.7.1 · #260 M2 · 自定义字段（全局定义 CRUD / 归档 / 项目字段选择）
+    "create_custom_field": "flow.commands.create_custom_field",
+    "update_custom_field": "flow.commands.update_custom_field",
+    "archive_custom_field": "flow.commands.archive_custom_field",
+    "set_project_field_selection": "flow.commands.set_project_field_selection",
     # 0.7.0 · #432 M1 · 事件自动化规则配置（创建 / 修改 / 软删）
     "create_automation_rule": "flow.commands.create_automation_rule",
     "update_automation_rule": "flow.commands.update_automation_rule",
@@ -443,6 +468,23 @@ _REQUIRED_TABLES = {
     "delete_project": ("projects", "project_members", "issues", "domain_events"),
     # 0.5.0 · #317 4B · 内核事件订阅定义（表由 059 建；只存策略，不存投递游标）
     "create_subscription": ("project_members", "domain_events", "event_subscriptions"),
+    # 0.7.1 · #260 M2 · 自定义字段（表由 068 建）
+    "create_custom_field": ("field_defs", "field_events", "domain_events"),
+    "update_custom_field": ("field_defs", "field_events", "domain_events"),
+    "archive_custom_field": (
+        "field_defs",
+        "field_events",
+        "project_field_selections",
+        "project_field_selection_items",
+        "domain_events",
+    ),
+    "set_project_field_selection": (
+        "field_defs",
+        "project_field_selections",
+        "project_field_selection_items",
+        "project_members",
+        "domain_events",
+    ),
     # 0.7.0 · #432 M1 · 事件自动化规则配置（表由 067 建）
     "create_automation_rule": ("automation_rules", "domain_events"),
     "update_automation_rule": ("automation_rules", "domain_events"),
@@ -769,6 +811,19 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_AUTOMATION_RULE_NOT_FOUND: 404,
     # 0.7.0 · #432 M3 · 删自定义状态 / 角色命中自动化规则引用（冲突族 409）
     CODE_AUTOMATION_REFERENCE_CONFLICT: 409,
+    # 0.7.1 · #260 M2 · 自定义字段（定义 / 项目选择 / 治理）
+    CODE_INVALID_CUSTOM_FIELD_CONFIG: 400,
+    CODE_INVALID_FIELD_DEFINITION: 400,
+    CODE_UNKNOWN_FIELD: 400,
+    CODE_FIELD_NOT_PROJECT_SELECTABLE: 400,
+    CODE_FIELD_LABEL_CONFLICT: 409,
+    CODE_FIELD_OPTION_IN_USE: 409,
+    CODE_FIELD_VALUE_IN_USE: 409,
+    CODE_ALL_PROJECTS_IMPACT_REQUIRES_ACK: 409,
+    CODE_FIELD_KEY_IMMUTABLE: 409,
+    CODE_FIELD_TYPE_LOCKED: 409,
+    CODE_FIELD_ENTITIES_IN_USE: 409,
+    CODE_FIELD_IN_USE: 409,
     # 0.7.0 · #432 M2 · 自动化执行：门禁类 effect 拒绝 / 自动化主体授权拒绝
     automation_errors.CODE_AUTOMATION_EFFECT_FORBIDDEN: 403,
     automation_principal.CODE_AUTOMATION_PRINCIPAL_DENIED: 403,
@@ -1560,6 +1615,34 @@ def _idem_finish(
         return
     uid = credential.normalized_uid if isinstance(credential, subjects.Credential) else ""
     idempotency.finish(key, result.http_status or 200, result.to_dict(), subject_uid=uid, conn=conn)
+
+
+def _idem_guard(
+    conn: sqlite3.Connection,
+    credential: subjects.Credential | None,
+    command: str,
+    body: dict[str, Any],
+    key: str,
+) -> tuple[str, CommandResult | None, Callable[[CommandResult], CommandResult]]:
+    """幂等登记 + 「失败即释放占位」闭包 ⇒ ``(idem_key, early_result, fail)``。
+
+    - 首次请求：``(key, None, fail)``。之后任一校验失败都写 ``return fail(结果)`` ——
+      ``fail`` 先 :func:`_idem_abort` 删掉 ``status_code=0`` 占位再原样返回结果，客户端
+      用同一个 key 重试会重新得到同样的判定（而不是 ``idempotency_in_progress``）；
+    - 重放 / 冲突：``(key, CommandResult, fail)`` —— 调用方 ``if early is not None:
+      return early`` 直接收工，不再写业务表；此时 ``fail`` 是恒等函数（不会被调用）。
+
+    ``idem_key`` 仍与 :func:`_idem_finish` 配对（成功落库后回写响应）。
+    """
+    idem, early = _idem_begin(conn, credential, command, body, key)
+    if early is not None:
+        return idem, early, lambda result: result
+
+    def fail(result: CommandResult) -> CommandResult:
+        _idem_abort(conn, credential, idem)
+        return result
+
+    return idem, None, fail
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -20420,6 +20503,1717 @@ def delete_automation_rule(
         return _fail(CODE_INTERNAL_ERROR, f"规则删除被存储层拒绝：{exc}")
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# 0.7.1 · #260 M2 · 自定义字段：全局定义 API / 项目字段选择 API / 治理
+# ══════════════════════════════════════════════════════════════════════════
+#
+# 真源：``docs/design/custom-fields.md`` §6（权限与写纪律）/ §7（API 面）/ §2
+# （数据模型）。与 0.6 全局配置面同一套写纪律：
+#
+#   * 定义管理 / 项目选择都走 ``workflow:manage``（不新增权限档）；
+#   * 写要求 ``Idempotency-Key`` + ``If-Match``（新建 ``rev=0``）；同值 200
+#     ``changed=false`` 不涨 revision、不写事件；不符 409 ``version_conflict``；
+#   * 定义写 ``field_events``（append-only；``entity_type='field'`` /
+#     ``entity_id=field_id``）+ ``domain_events`` ``field.def_*``；
+#     项目选择写 ``domain_events`` ``field.project_selection_changed``（**不写**
+#     ``field_events``）；
+#   * 失败关闭：读不出引用清单（归档前自动化规则扫描）⇒ 409，不静默放行。
+
+#: ``POST /v1/custom-fields`` / ``PATCH /v1/custom-fields/{fieldId}`` 的 body 字段闭集。
+FIELD_DEFINITION_BODY_FIELDS: tuple[str, ...] = (
+    "key",
+    "label",
+    "description",
+    "value_type",
+    "applies_to",
+    "required_at",
+    "visibility",
+    "editable_roles_json",
+    "default_json",
+    "validation_json",
+    "enum_options",
+    "reason",
+    "acknowledge_all_projects",
+)
+
+#: ``PUT /v1/projects/{projectId}/fields/selection`` 的 body 字段闭集。
+FIELD_SELECTION_BODY_FIELDS: tuple[str, ...] = ("mode", "field_keys", "reason")
+
+
+def _fail_status(code: str, http_status: int, message: str = "", **extra: Any) -> CommandResult:
+    """显式状态码的失败结果（同一个码在不同面可有不同状态：``unknown_field`` 定义面 404）。"""
+    payload: dict[str, Any] = {"message": message or code}
+    payload.update(extra)
+    return CommandResult(False, code, int(http_status), payload)
+
+
+def _field_config_fail(reason: str, message: str, **details: Any) -> CommandResult:
+    """定义 / 选择校验失败 ⇒ 400 ``invalid_custom_field_config`` + ``details.reason``。"""
+    return _fail(CODE_INVALID_CUSTOM_FIELD_CONFIG, message, reason=reason, **details)
+
+
+def _custom_field_error_result(exc: custom_fields_core.CustomFieldError) -> CommandResult:
+    """``CustomFieldError`` ⇒ 命令结果（``invalid_field_definition`` 等 M1 码原样透传）。"""
+    payload = dict(exc.details or {})
+    payload.setdefault("reason", str(payload.get("column") or exc.code))
+    return _fail(exc.code, str(exc), **payload)
+
+
+def _custom_field_of_row(row: Any) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return custom_fields_core.definition_view(row)
+
+
+def _json_text_column(
+    value: Any,
+    *,
+    column: str,
+    kind: type,
+    default: str,
+    reason: str,
+) -> str:
+    """JSON 列入参规范化（接受 JSON 串或已解析的 dict / list；``None`` / 空串 ⇒ 默认值）。"""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "":
+            return default
+        try:
+            parsed: Any = json.loads(text)
+        except ValueError as exc:
+            raise custom_fields_core.CustomFieldError(
+                CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                f"{column} must be valid JSON: {exc}",
+                reason=reason,
+                column=column,
+            ) from exc
+    elif isinstance(value, kind):
+        parsed = value
+    else:
+        raise custom_fields_core.CustomFieldError(
+            CODE_INVALID_CUSTOM_FIELD_CONFIG,
+            f"{column} must be a JSON {kind.__name__}",
+            reason=reason,
+            column=column,
+        )
+    if not isinstance(parsed, kind):
+        raise custom_fields_core.CustomFieldError(
+            CODE_INVALID_CUSTOM_FIELD_CONFIG,
+            f"{column} must be a JSON {kind.__name__}",
+            reason=reason,
+            column=column,
+        )
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+
+
+def _editable_roles_text(value: Any) -> str:
+    """``editable_roles_json``：项目成员角色数组（``owner|maintainer|developer|reporter``）。"""
+    text = _json_text_column(
+        value,
+        column="editable_roles_json",
+        kind=list,
+        default=custom_fields_core.DEFAULT_EDITABLE_ROLES_JSON,
+        reason="invalid_editable_roles",
+    )
+    roles = json.loads(text)
+    allowed = {"owner", "maintainer", "developer", "reporter"}
+    for item in roles:
+        if not isinstance(item, str) or item not in allowed:
+            raise custom_fields_core.CustomFieldError(
+                CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                f"editable_roles_json 只能包含项目成员角色：{sorted(allowed)}",
+                reason="invalid_editable_roles",
+                column="editable_roles_json",
+                value=str(item),
+            )
+    # 去重 + 稳定排序（owner > maintainer > developer > reporter 的既定顺序）
+    ordered = [role for role in ("owner", "maintainer", "developer", "reporter") if role in roles]
+    return json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+
+
+def _validation_json_text(value: Any) -> str:
+    """``validation_json``：JSON 对象；已知键做轻校验（未知键不解释、原样保留）。"""
+    text = _json_text_column(
+        value,
+        column="validation_json",
+        kind=dict,
+        default="{}",
+        reason="invalid_validation_json",
+    )
+    parsed = json.loads(text)
+    if "max_length" in parsed:
+        limit = parsed["max_length"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise custom_fields_core.CustomFieldError(
+                CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                "validation_json.max_length must be a positive integer",
+                reason="invalid_validation_json",
+                column="validation_json",
+            )
+    for name in ("min", "max"):
+        if name in parsed:
+            bound = parsed[name]
+            if isinstance(bound, bool) or not isinstance(bound, (int, float)):
+                raise custom_fields_core.CustomFieldError(
+                    CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                    f"validation_json.{name} must be a number",
+                    reason="invalid_validation_json",
+                    column="validation_json",
+                )
+    if "pattern" in parsed:
+        pattern = parsed["pattern"]
+        if not isinstance(pattern, str):
+            raise custom_fields_core.CustomFieldError(
+                CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                "validation_json.pattern must be a string",
+                reason="invalid_validation_json",
+                column="validation_json",
+            )
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise custom_fields_core.CustomFieldError(
+                CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                f"validation_json.pattern is not a valid regex: {exc}",
+                reason="invalid_validation_json",
+                column="validation_json",
+            ) from exc
+    return text
+
+
+def _default_json_text(value: Any) -> str:
+    """``default_json``：空串 = 无默认值；否则必须是合法 JSON（类型校验在调用方）。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "":
+            return ""
+        try:
+            parsed: Any = json.loads(text)
+        except ValueError as exc:
+            raise custom_fields_core.CustomFieldError(
+                CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                f"default_json must be valid JSON: {exc}",
+                reason="invalid_default_value",
+                column="default_json",
+            ) from exc
+    else:
+        parsed = value
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+
+
+def _assemble_field_definition(
+    *,
+    key: Any,
+    label: Any,
+    description: Any,
+    value_type: Any,
+    applies_to: Any,
+    required_at: Any,
+    visibility: Any,
+    editable_roles_json: str,
+    default_json: str,
+    validation_json: str,
+    enum_options: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """组装并校验一个字段定义（create / update 共用；不含 DB 依赖）。"""
+    value_type_s = str(value_type or "").strip()
+    if value_type_s not in custom_fields_core.VALUE_TYPES:
+        raise custom_fields_core.CustomFieldError(
+            CODE_INVALID_CUSTOM_FIELD_CONFIG,
+            f"unknown value_type: {value_type_s!r}",
+            reason="invalid_value_type",
+            value_type=value_type_s,
+        )
+    applies_s = str(applies_to or "").strip()
+    if applies_s not in custom_fields_core.APPLIES_TO_VALUES:
+        raise custom_fields_core.CustomFieldError(
+            CODE_INVALID_CUSTOM_FIELD_CONFIG,
+            f"unknown applies_to: {applies_s!r}",
+            reason="invalid_applies_to",
+            applies_to=applies_s,
+        )
+    required_s = str(required_at or "none").strip()
+    if required_s not in custom_fields_core.REQUIRED_AT_VALUES:
+        raise custom_fields_core.CustomFieldError(
+            CODE_INVALID_CUSTOM_FIELD_CONFIG,
+            f"unknown required_at: {required_s!r}",
+            reason="invalid_required_at",
+            required_at=required_s,
+        )
+    visibility_s = str(visibility or "project").strip()
+    if visibility_s not in custom_fields_core.VISIBILITY_VALUES:
+        raise custom_fields_core.CustomFieldError(
+            CODE_INVALID_CUSTOM_FIELD_CONFIG,
+            f"unknown visibility: {visibility_s!r}",
+            reason="invalid_visibility",
+            visibility=visibility_s,
+        )
+    if applies_s == "identity":
+        # §2.1 / §9.1：identity 字段没有创建 / 迁移 effect ⇒ required_at 强制 none
+        required_s = "none"
+    elif visibility_s == "public":
+        raise custom_fields_core.CustomFieldError(
+            CODE_INVALID_CUSTOM_FIELD_CONFIG,
+            "visibility='public' 仅 identity 字段可用",
+            reason="invalid_visibility",
+            visibility=visibility_s,
+            applies_to=applies_s,
+        )
+    label_s = str(label or "").strip()
+    if not label_s:
+        raise custom_fields_core.CustomFieldError(
+            CODE_INVALID_CUSTOM_FIELD_CONFIG,
+            "label 不能为空",
+            reason="invalid_field_label",
+        )
+    probe: dict[str, Any] = {
+        "key": str(key or "").strip(),
+        "label": label_s,
+        "description": str(description or ""),
+        "value_type": value_type_s,
+        "applies_to": applies_s,
+        "required_at": required_s,
+        "visibility": visibility_s,
+        "editable_roles_json": editable_roles_json,
+        "default_json": default_json,
+        "validation_json": validation_json,
+        "enum_json": json.dumps(enum_options, ensure_ascii=False, separators=(",", ":")),
+    }
+    # M1 唯一不变量入口（identity required_at / public 可见性 / enum 选项形状）
+    custom_fields_core.validate_definition_invariants(probe)
+    if default_json != "":
+        try:
+            value = json.loads(default_json)
+            custom_fields_core.validate_and_encode(probe, value)
+        except custom_fields_core.CustomFieldError as exc:
+            raise custom_fields_core.CustomFieldError(
+                CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                f"default 值不符合字段类型 / 校验：{exc}",
+                reason="invalid_default_value",
+                detail_reason=exc.code,
+            ) from exc
+        except ValueError as exc:
+            raise custom_fields_core.CustomFieldError(
+                CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                f"default_json 不是合法 JSON：{exc}",
+                reason="invalid_default_value",
+            ) from exc
+    return probe
+
+
+def _definition_columns(definition: dict[str, Any]) -> dict[str, Any]:
+    """定义 dict ⇒ ``field_defs`` 的可写列（不含 id / created_* / archived_at_ms）。"""
+    return {
+        "key": str(definition["key"]),
+        "label": str(definition["label"]),
+        "description": str(definition.get("description") or ""),
+        "value_type": str(definition["value_type"]),
+        "applies_to": str(definition["applies_to"]),
+        "required_at": str(definition["required_at"]),
+        "default_json": str(definition.get("default_json") or ""),
+        "validation_json": str(definition.get("validation_json") or "{}"),
+        "enum_json": str(definition.get("enum_json") or "[]"),
+        "visibility": str(definition["visibility"]),
+        "editable_roles_json": str(definition["editable_roles_json"]),
+    }
+
+
+def _label_conflict_row(
+    conn: sqlite3.Connection, label: str, *, exclude_field_id: str = ""
+) -> sqlite3.Row | None:
+    """活跃定义间 label 全局唯一（与库级索引同一口径：``lower(trim(label))``）。"""
+    return conn.execute(
+        "SELECT field_id, key FROM field_defs"
+        " WHERE archived_at_ms IS NULL"
+        " AND lower(trim(label)) = lower(trim(?)) AND field_id <> ?",
+        (label, str(exclude_field_id or "")),
+    ).fetchone()
+
+
+def _label_conflict_result(
+    row: sqlite3.Row, label: str, *, requested_key: str = ""
+) -> CommandResult:
+    """409 ``field_label_conflict``：只带冲突字段的标识，不泄露其它内容。"""
+    details: dict[str, Any] = {
+        "reason": "field_label_conflict",
+        "label": str(label),
+        "conflicting_field_id": str(row["field_id"] or ""),
+        "conflicting_field_key": str(row["key"] or ""),
+    }
+    if requested_key:
+        details["field_key"] = requested_key
+    return _fail(
+        CODE_FIELD_LABEL_CONFLICT,
+        f"label 已被另一活跃字段占用：{label!r}（活跃 label 全局唯一，大小写 / 首尾空白视为同一个）",
+        **details,
+    )
+
+
+def _field_event_append(
+    conn: sqlite3.Connection,
+    *,
+    field_id: str,
+    action: str,
+    entity_type: str,
+    entity_id: str,
+    old_value_json: str = "",
+    new_value_json: str = "",
+    subject: subjects.Subject,
+    request_id: str = "",
+    now_ms: int = 0,
+) -> None:
+    """``field_events`` 追加（append-only；定义事件 ``entity_type='field'``）."""
+    if not guard.has_table(conn, "field_events"):
+        return
+    conn.execute(
+        "INSERT INTO field_events"
+        " (field_id, entity_type, entity_id, action, old_value_json, new_value_json,"
+        "  source, actor_uid, actor_kind, request_id, created_at_ms)"
+        " VALUES (?, ?, ?, ?, ?, ?, 'api', ?, ?, ?, ?)",
+        (
+            field_id,
+            entity_type,
+            entity_id,
+            action,
+            old_value_json,
+            new_value_json,
+            subject.uid,
+            subject.kind or "",
+            request_id,
+            now_ms,
+        ),
+    )
+
+
+def _field_def_relation(conn: sqlite3.Connection, field_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM field_defs WHERE field_id = ?", (str(field_id or ""),)
+    ).fetchone()
+
+
+def _active_field_def_row(
+    conn: sqlite3.Connection, field_id: str
+) -> tuple[sqlite3.Row | None, CommandResult | None]:
+    """读取**活跃**字段定义行：不存在 / 已归档 ⇒ ``(None, 404 失败结果)``。
+
+    update / archive 共用的存在性守卫（同码 ``unknown_field``，定义面 404）。
+    """
+    row = _field_def_relation(conn, field_id)
+    if row is None:
+        return None, _fail_status(
+            CODE_UNKNOWN_FIELD,
+            404,
+            f"自定义字段不存在：{field_id}",
+            reason="custom_field_not_found",
+            field_id=field_id,
+        )
+    if row["archived_at_ms"] is not None:
+        return None, _fail_status(
+            CODE_UNKNOWN_FIELD,
+            404,
+            f"自定义字段已归档：{field_id}",
+            reason="field_archived",
+            field_id=field_id,
+            field_key=str(row["key"] or ""),
+        )
+    return row, None
+
+
+def _field_values_rows(conn: sqlite3.Connection, field_id: str) -> list[sqlite3.Row]:
+    if not guard.has_table(conn, "field_values"):
+        return []
+    return list(
+        conn.execute(
+            "SELECT entity_type, entity_id, value_json, value_text FROM field_values"
+            " WHERE field_id = ? ORDER BY entity_type, entity_id",
+            (str(field_id or ""),),
+        ).fetchall()
+    )
+
+
+def _enum_label_usage(
+    rows: list[sqlite3.Row], value_type: str, label: str
+) -> list[str]:
+    """存量值里引用了该 label 的 entity id 列表（enum 比 ``value_text``，multi_enum 比数组）。"""
+    hits: list[str] = []
+    for row in rows:
+        if value_type == "enum":
+            if str(row["value_text"] or "") == label:
+                hits.append(str(row["entity_id"] or ""))
+            continue
+        try:
+            values = json.loads(str(row["value_json"] or "[]"))
+        except ValueError:
+            continue
+        if isinstance(values, list) and label in values:
+            hits.append(str(row["entity_id"] or ""))
+    return hits
+
+
+def _all_projects_ack_result(
+    projects: list[dict[str, str]], *, field_key: str, required_at: str
+) -> CommandResult:
+    return _fail(
+        CODE_ALL_PROJECTS_IMPACT_REQUIRES_ACK,
+        f"全局必填字段会立刻作用于 {len(projects)} 个 mode=all 项目；"
+        "请显式 acknowledge_all_projects=true 后再写",
+        reason="all_projects_impact_requires_ack",
+        field_key=field_key,
+        required_at=required_at,
+        projects=projects,
+    )
+
+
+def _required_at_scope(definition: dict[str, Any]) -> set[str]:
+    """该定义在哪些实体类型上「会产生必填影响」（identity 不进）。"""
+    applies_to = str(definition.get("applies_to") or "")
+    if applies_to == "issue":
+        return {"issue"}
+    if applies_to == "task":
+        return {"task"}
+    if applies_to == "both":
+        return {"issue", "task"}
+    return set()
+
+
+def _covered_entities(applies_to: str) -> set[str]:
+    if applies_to == "issue":
+        return {"issue"}
+    if applies_to == "task":
+        return {"task"}
+    if applies_to == "both":
+        return {"issue", "task"}
+    if applies_to == "identity":
+        return {"identity"}
+    return set()
+
+
+# ── 全局定义：新增 ────────────────────────────────────────────────────────────
+
+
+def create_custom_field(
+    credential: subjects.Credential | None,
+    *,
+    key: str = "",
+    label: str = "",
+    description: str = "",
+    value_type: str = "",
+    applies_to: str = "issue",
+    required_at: str = "none",
+    visibility: str = "project",
+    editable_roles_json: Any = None,
+    default_json: Any = None,
+    validation_json: Any = None,
+    enum_options: Any = None,
+    acknowledge_all_projects: bool = False,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``POST /v1/custom-fields`` —— 新增全局字段定义（201，``If-Match: rev=0``）。
+
+    ``acknowledge_all_projects`` 必须是 JSON 布尔（缺省 ``false``；出现非布尔值 ⇒
+    400 ``invalid_argument``，不把 ``"false"`` 这类字符串当真）；幂等登记在权限与
+    body 形状校验之后、可变状态检查（重复 key / label / 上限 / 影响预警）之前。
+    """
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    if not isinstance(acknowledge_all_projects, bool):
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "acknowledge_all_projects 必须是 JSON 布尔（true / false）",
+            field="acknowledge_all_projects",
+            reason="acknowledge_all_projects_not_boolean",
+        )
+    if expected_revision is not None and int(expected_revision) != 0:
+        return _fail(
+            CODE_VERSION_CONFLICT,
+            f"新建字段必须用 If-Match: rev=0（收到 rev={expected_revision}）",
+            current_revision=0,
+        )
+    key_s = str(key or "").strip()
+    if not custom_fields_core.is_valid_field_key(key_s):
+        return _field_config_fail(
+            "invalid_field_key",
+            "key 形态必须是 ^[a-z][a-z0-9_]{1,39}$",
+            field_key=key_s,
+        )
+    try:
+        roles_text = _editable_roles_text(editable_roles_json)
+        default_text = _default_json_text(default_json)
+        validation_text = _validation_json_text(validation_json)
+        options = custom_fields_core.build_enum_options(
+            enum_options, value_type=str(value_type or "").strip(), existing=None
+        )
+        definition = _assemble_field_definition(
+            key=key_s,
+            label=label,
+            description=description,
+            value_type=value_type,
+            applies_to=applies_to,
+            required_at=required_at,
+            visibility=visibility,
+            editable_roles_json=roles_text,
+            default_json=default_text,
+            validation_json=validation_text,
+            enum_options=options,
+        )
+    except custom_fields_core.CustomFieldError as exc:
+        return _custom_field_error_result(exc)
+    columns = _definition_columns(definition)
+    body = {
+        "key": key_s,
+        "label": columns["label"],
+        "description": columns["description"],
+        "value_type": columns["value_type"],
+        "applies_to": columns["applies_to"],
+        "required_at": columns["required_at"],
+        "visibility": columns["visibility"],
+        "editable_roles_json": columns["editable_roles_json"],
+        "default_json": columns["default_json"],
+        "validation_json": columns["validation_json"],
+        "enum_json": columns["enum_json"],
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "create_custom_field")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            idem, early, fail = _idem_guard(
+                work, credential, "create_custom_field", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            duplicate = work.execute(
+                "SELECT field_id, revision FROM field_defs"
+                " WHERE key = ? AND archived_at_ms IS NULL",
+                (key_s,),
+            ).fetchone()
+            if duplicate is not None:
+                return fail(
+                    _fail(
+                        CODE_VERSION_CONFLICT,
+                        f"字段 key 已存在（活跃 key 全局唯一）：{key_s}",
+                        reason="duplicate_key",
+                        field_key=key_s,
+                        current_revision=int(duplicate["revision"] or 0),
+                    )
+                )
+            conflict_row = _label_conflict_row(work, columns["label"])
+            if conflict_row is not None:
+                return fail(
+                    _label_conflict_result(conflict_row, columns["label"], requested_key=key_s)
+                )
+            active_count = int(
+                work.execute(
+                    "SELECT COUNT(*) FROM field_defs WHERE archived_at_ms IS NULL"
+                ).fetchone()[0]
+                or 0
+            )
+            if active_count >= CUSTOM_FIELD_LIMIT:
+                return fail(
+                    _field_config_fail(
+                        "field_limit_exceeded",
+                        f"活跃字段定义上限 {CUSTOM_FIELD_LIMIT} 已满；先归档不用的字段",
+                        limit=CUSTOM_FIELD_LIMIT,
+                        active_count=active_count,
+                    )
+                )
+            if columns["required_at"] != "none" and columns["applies_to"] != "identity":
+                all_projects = field_selection.all_mode_projects(work)
+                if all_projects and not acknowledge_all_projects:
+                    return fail(
+                        _all_projects_ack_result(
+                            all_projects,
+                            field_key=key_s,
+                            required_at=columns["required_at"],
+                        )
+                    )
+            field_id = custom_fields_core.new_field_id()
+            try:
+                work.execute(
+                    "INSERT INTO field_defs"
+                    " (field_id, key, label, description, value_type, applies_to,"
+                    "  required_at, default_json, validation_json, enum_json, visibility,"
+                    "  editable_roles_json, archived_at_ms, created_by, created_at_ms,"
+                    "  updated_by, updated_at_ms, revision)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 1)",
+                    (
+                        field_id,
+                        key_s,
+                        columns["label"],
+                        columns["description"],
+                        columns["value_type"],
+                        columns["applies_to"],
+                        columns["required_at"],
+                        columns["default_json"],
+                        columns["validation_json"],
+                        columns["enum_json"],
+                        columns["visibility"],
+                        columns["editable_roles_json"],
+                        subject.uid,
+                        now,
+                        subject.uid,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                text = str(exc)
+                if "idx_field_defs_label_active" in text or "label" in text:
+                    row = _label_conflict_row(work, columns["label"])
+                    if row is not None:
+                        return fail(
+                            _label_conflict_result(
+                                row, columns["label"], requested_key=key_s
+                            )
+                        )
+                    return fail(
+                        _fail(
+                            CODE_FIELD_LABEL_CONFLICT,
+                            f"label 已被另一活跃字段占用：{columns['label']!r}",
+                            reason="field_label_conflict",
+                            label=columns["label"],
+                            field_key=key_s,
+                        )
+                    )
+                return fail(
+                    _fail(
+                        CODE_VERSION_CONFLICT,
+                        f"写入被存储层拒绝（key 可能已存在）：{exc}",
+                        reason="duplicate_key",
+                        field_key=key_s,
+                        current_revision=0,
+                    )
+                )
+            row_after = _field_def_relation(work, field_id)
+            view = custom_fields_core.definition_view(row_after)
+            snapshot = custom_fields_core.definition_snapshot(row_after)
+            _field_event_append(
+                work,
+                field_id=field_id,
+                action="def_create",
+                entity_type="field",
+                entity_id=field_id,
+                old_value_json="",
+                new_value_json=snapshot,
+                subject=subject,
+                request_id=request_id,
+                now_ms=now,
+            )
+            _emit(
+                work,
+                "field.def_created",
+                "field",
+                field_id,
+                subject=subject,
+                after_rev=1,
+                payload={
+                    "operation": "create",
+                    "before": None,
+                    "after": view,
+                    "revision": 1,
+                    "reason": reason_s,
+                    "actor": subject.uid,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True, "", 201, {"field": view, "revision": 1, "changed": True}, revision=1
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ── 全局定义：修改 ────────────────────────────────────────────────────────────
+
+
+def update_custom_field(
+    credential: subjects.Credential | None,
+    *,
+    field_id: str = "",
+    key: str | None = None,
+    label: str | None = None,
+    description: str | None = None,
+    value_type: str | None = None,
+    applies_to: str | None = None,
+    required_at: str | None = None,
+    visibility: str | None = None,
+    editable_roles_json: Any = None,
+    default_json: Any = None,
+    validation_json: Any = None,
+    enum_options: Any = None,
+    acknowledge_all_projects: bool = False,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``PATCH /v1/custom-fields/{fieldId}`` —— 改全局字段定义（同值 200 ``changed=false``）。
+
+    不可变 / 冲突口径（§2.1 / §6.1）：
+    ``key`` 不可变（409 ``field_key_immutable``）；有值锁 ``value_type``（409
+    ``field_type_locked``）；``applies_to`` 不得让已有选择 / 值失效（409
+    ``field_entities_in_use``）；enum 选项删除 / 改名为已被值引用的 label ⇒ 409
+    ``field_option_in_use``；``validation_json`` 使存量值非法 ⇒ 409
+    ``field_value_in_use``；label 冲突 ⇒ 409 ``field_label_conflict``。
+    """
+    field_s = str(field_id or "").strip()
+    if not field_s:
+        return _fail(CODE_INVALID_ARGUMENT, "field_id 必填")
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    if not isinstance(acknowledge_all_projects, bool):
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            "acknowledge_all_projects 必须是 JSON 布尔（true / false）",
+            field="acknowledge_all_projects",
+            reason="acknowledge_all_projects_not_boolean",
+        )
+    body: dict[str, Any] = {
+        "field_id": field_s,
+        "key": key,
+        "label": label,
+        "description": description,
+        "value_type": value_type,
+        "applies_to": applies_to,
+        "required_at": required_at,
+        "visibility": visibility,
+        "editable_roles_json": editable_roles_json,
+        "default_json": default_json,
+        "validation_json": validation_json,
+        "enum_options": enum_options,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "update_custom_field")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            idem, early, fail = _idem_guard(
+                work, credential, "update_custom_field", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            row, missing = _active_field_def_row(work, field_s)
+            if missing is not None:
+                return fail(missing)
+            assert row is not None  # 只有 (行, None) / (None, 失败) 两种返回
+            current = custom_fields_core.definition_view(row)
+            current_revision = int(current["revision"] or 0)
+            _expected, conflict = _expected_revision_or(expected_revision, current_revision)
+            if conflict is not None:
+                return fail(conflict)
+
+            current_key = str(current["key"])
+            # key 不可变（同值允许，视为 no-op）
+            if key is not None:
+                requested_key = str(key or "").strip()
+                if requested_key != current_key:
+                    return fail(
+                        _fail(
+                            CODE_FIELD_KEY_IMMUTABLE,
+                            f"字段 key 创建后不可变：当前 {current_key!r}，请求 {requested_key!r}",
+                            reason="field_key_immutable",
+                            field_key=current_key,
+                            requested_key=requested_key,
+                        )
+                    )
+            current_type = str(current["value_type"] or "")
+            new_type = current_type if value_type is None else str(value_type or "").strip()
+            if new_type != current_type:
+                values = _field_values_rows(work, field_s)
+                if values:
+                    return fail(
+                        _fail(
+                            CODE_FIELD_TYPE_LOCKED,
+                            f"字段已有 {len(values)} 条值，value_type 已锁（{current_type}）；"
+                            "要改类型请新建字段并迁移取值",
+                            reason="field_type_locked",
+                            field_key=current_key,
+                            current_value_type=current_type,
+                            requested_value_type=new_type,
+                            values_count=len(values),
+                        )
+                    )
+            current_applies = str(current["applies_to"] or "")
+            new_applies = current_applies if applies_to is None else str(applies_to or "").strip()
+            if new_applies != current_applies:
+                removed_entities = sorted(
+                    _covered_entities(current_applies) - _covered_entities(new_applies)
+                )
+                if removed_entities:
+                    evidence = _applies_to_removal_evidence(work, field_s, removed_entities)
+                    if evidence is not None:
+                        return fail(
+                            _fail(
+                                CODE_FIELD_ENTITIES_IN_USE,
+                                "applies_to 修改会让已有选择或值失效："
+                                + ", ".join(removed_entities),
+                                reason="field_entities_in_use",
+                                field_key=current_key,
+                                entities=removed_entities,
+                                **evidence,
+                            )
+                        )
+            new_required = (
+                str(current["required_at"] or "none")
+                if required_at is None
+                else str(required_at or "none").strip()
+            )
+            if new_applies == "identity":
+                new_required = "none"
+            new_visibility = (
+                str(current["visibility"] or "project")
+                if visibility is None
+                else str(visibility or "project").strip()
+            )
+            if new_applies != "identity" and new_visibility == "public":
+                # 从 identity 切回 issue/task 且没显式给新 visibility ⇒ 回落默认 project
+                if visibility is None:
+                    new_visibility = "project"
+                else:
+                    return fail(
+                        _field_config_fail(
+                            "invalid_visibility",
+                            "visibility='public' 仅 identity 字段可用",
+                            visibility=new_visibility,
+                            applies_to=new_applies,
+                        )
+                    )
+            new_description = (
+                str(current["description"] or "")
+                if description is None
+                else str(description or "")
+            )
+            try:
+                new_roles_text = (
+                    str(current["editable_roles_json"])
+                    if editable_roles_json is None
+                    else _editable_roles_text(editable_roles_json)
+                )
+                new_validation_text = (
+                    str(current["validation_json"] or "{}")
+                    if validation_json is None
+                    else _validation_json_text(validation_json)
+                )
+                new_default_text = (
+                    str(current["default_json"] or "")
+                    if default_json is None
+                    else _default_json_text(default_json)
+                )
+                new_label = (
+                    str(current["label"])
+                    if label is None
+                    else str(label or "").strip()
+                )
+                if not new_label:
+                    raise custom_fields_core.CustomFieldError(
+                        CODE_INVALID_CUSTOM_FIELD_CONFIG,
+                        "label 不能为空",
+                        reason="invalid_field_label",
+                    )
+                current_options = custom_fields_core.resolve_enum_options(row) if current_type in (
+                    "enum",
+                    "multi_enum",
+                ) else []
+                if enum_options is None:
+                    if new_type == current_type:
+                        new_options = list(current_options)
+                    else:
+                        new_options = []
+                else:
+                    new_options = custom_fields_core.build_enum_options(
+                        enum_options,
+                        value_type=new_type,
+                        existing=current_options if new_type == current_type and current_options else None,
+                    )
+                definition = _assemble_field_definition(
+                    key=current_key,
+                    label=new_label,
+                    description=new_description,
+                    value_type=new_type,
+                    applies_to=new_applies,
+                    required_at=new_required,
+                    visibility=new_visibility,
+                    editable_roles_json=new_roles_text,
+                    default_json=new_default_text,
+                    validation_json=new_validation_text,
+                    enum_options=new_options,
+                )
+            except custom_fields_core.CustomFieldError as exc:
+                return fail(_custom_field_error_result(exc))
+            columns = _definition_columns(definition)
+
+            # enum 选项：删除 / 改名被已有值引用的 label ⇒ 409 field_option_in_use
+            if new_type in ("enum", "multi_enum"):
+                old_by_id = {option["id"]: option["label"] for option in current_options}
+                new_by_id = {option["id"]: option["label"] for option in new_options}
+                removed_labels: list[tuple[str, str, str]] = []
+                for option_id, old_label in old_by_id.items():
+                    if option_id not in new_by_id:
+                        removed_labels.append((option_id, old_label, "removed"))
+                    elif new_by_id[option_id] != old_label:
+                        removed_labels.append((option_id, old_label, "renamed"))
+                if removed_labels:
+                    value_rows = _field_values_rows(work, field_s)
+                    for option_id, old_label, change in removed_labels:
+                        hits = _enum_label_usage(value_rows, new_type, old_label)
+                        if hits:
+                            return fail(
+                                _fail(
+                                    CODE_FIELD_OPTION_IN_USE,
+                                    f"枚举选项 {old_label!r} 仍被 {len(hits)} 条存量值引用："
+                                    f"不能{'删除' if change == 'removed' else '改名'}（可先迁移值或禁用它）",
+                                    reason="field_option_in_use",
+                                    field_key=current_key,
+                                    option_id=option_id,
+                                    option_label=old_label,
+                                    change=change,
+                                    count=len(hits),
+                                    entity_ids=hits[: field_selection.IN_USE_EVIDENCE_LIMIT],
+                                    truncated=len(hits) > field_selection.IN_USE_EVIDENCE_LIMIT,
+                                )
+                            )
+            # validation_json 收紧不得让存量值非法 ⇒ 409 field_value_in_use
+            if columns["validation_json"] != str(current["validation_json"] or "{}"):
+                bad = _values_invalid_under(work, field_s, definition)
+                if bad:
+                    return fail(
+                        _fail(
+                            CODE_FIELD_VALUE_IN_USE,
+                            f"validation_json 修改会让 {len(bad)} 条存量值非法，拒绝保存",
+                            reason="validation_in_use",
+                            field_key=current_key,
+                            invalid_count=len(bad),
+                            entity_ids=bad[: field_selection.IN_USE_EVIDENCE_LIMIT],
+                            truncated=len(bad) > field_selection.IN_USE_EVIDENCE_LIMIT,
+                        )
+                    )
+
+            # 同值 ⇒ 200 changed=false（不涨 revision、不写事件）
+            same = (
+                columns["label"] == current["label"]
+                and columns["description"] == current["description"]
+                and columns["value_type"] == current["value_type"]
+                and columns["applies_to"] == current["applies_to"]
+                and columns["required_at"] == current["required_at"]
+                and columns["visibility"] == current["visibility"]
+                and columns["editable_roles_json"] == current["editable_roles_json"]
+                and columns["default_json"] == current["default_json"]
+                and columns["validation_json"] == current["validation_json"]
+                and columns["enum_json"] == json.dumps(
+                    current_options, ensure_ascii=False, separators=(",", ":")
+                )
+            )
+            if same:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {"field": current, "revision": current_revision, "changed": False},
+                    revision=current_revision,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+
+            # 全局必填字段「新建 / 扩到更多实体」影响 mode=all 项目 ⇒ 需显式 ack
+            before_scope = _required_at_scope(current) if current["required_at"] != "none" else set()
+            after_scope = (
+                _required_at_scope(columns)
+                if columns["required_at"] != "none" and columns["applies_to"] != "identity"
+                else set()
+            )
+            needs_ack = bool(after_scope) and (
+                columns["required_at"] != current["required_at"]
+                or bool(after_scope - before_scope)
+            )
+            if needs_ack:
+                all_projects = field_selection.all_mode_projects(work)
+                if all_projects and not acknowledge_all_projects:
+                    return fail(
+                        _all_projects_ack_result(
+                            all_projects,
+                            field_key=current_key,
+                            required_at=columns["required_at"],
+                        )
+                    )
+
+            conflict_row = _label_conflict_row(work, columns["label"], exclude_field_id=field_s)
+            if conflict_row is not None:
+                return fail(
+                    _label_conflict_result(
+                        conflict_row, columns["label"], requested_key=current_key
+                    )
+                )
+            new_revision = current_revision + 1
+            try:
+                cursor = work.execute(
+                    "UPDATE field_defs SET label = ?, description = ?, value_type = ?,"
+                    " applies_to = ?, required_at = ?, default_json = ?, validation_json = ?,"
+                    " enum_json = ?, visibility = ?, editable_roles_json = ?,"
+                    " updated_by = ?, updated_at_ms = ?, revision = ?"
+                    " WHERE field_id = ? AND revision = ? AND archived_at_ms IS NULL",
+                    (
+                        columns["label"],
+                        columns["description"],
+                        columns["value_type"],
+                        columns["applies_to"],
+                        columns["required_at"],
+                        columns["default_json"],
+                        columns["validation_json"],
+                        columns["enum_json"],
+                        columns["visibility"],
+                        columns["editable_roles_json"],
+                        subject.uid,
+                        now,
+                        new_revision,
+                        field_s,
+                        current_revision,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                text = str(exc)
+                if "idx_field_defs_label_active" in text or "label" in text:
+                    row2 = _label_conflict_row(work, columns["label"], exclude_field_id=field_s)
+                    if row2 is not None:
+                        return fail(
+                            _label_conflict_result(
+                                row2, columns["label"], requested_key=current_key
+                            )
+                        )
+                    return fail(
+                        _fail(
+                            CODE_FIELD_LABEL_CONFLICT,
+                            f"label 已被另一活跃字段占用：{columns['label']!r}",
+                            reason="field_label_conflict",
+                            label=columns["label"],
+                            field_key=current_key,
+                        )
+                    )
+                raise
+            if int(cursor.rowcount or 0) != 1:
+                return fail(
+                    _fail(
+                        CODE_VERSION_CONFLICT,
+                        f"revision {current_revision} 已被其他写入推进",
+                        current_revision=current_revision,
+                    )
+                )
+            row_after = _field_def_relation(work, field_s)
+            view = custom_fields_core.definition_view(row_after)
+            _field_event_append(
+                work,
+                field_id=field_s,
+                action="def_update",
+                entity_type="field",
+                entity_id=field_s,
+                old_value_json=custom_fields_core.definition_snapshot(row),
+                new_value_json=custom_fields_core.definition_snapshot(row_after),
+                subject=subject,
+                request_id=request_id,
+                now_ms=now,
+            )
+            _emit(
+                work,
+                "field.def_updated",
+                "field",
+                field_s,
+                subject=subject,
+                before_rev=current_revision,
+                after_rev=new_revision,
+                payload={
+                    "operation": "update",
+                    "before": current,
+                    "after": view,
+                    "revision": new_revision,
+                    "reason": reason_s,
+                    "actor": subject.uid,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"field": view, "revision": new_revision, "changed": True},
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def _applies_to_removal_evidence(
+    conn: sqlite3.Connection, field_id: str, removed_entities: list[str]
+) -> dict[str, Any] | None:
+    """``applies_to`` 移除的实体类型上是否还有选择 / 值（有 ⇒ 返回证据，无 ⇒ None）。"""
+    values_counts: dict[str, int] = {}
+    for entity in removed_entities:
+        if not guard.has_table(conn, "field_values"):
+            break
+        row = conn.execute(
+            "SELECT COUNT(*) FROM field_values WHERE field_id = ? AND entity_type = ?",
+            (field_id, entity),
+        ).fetchone()
+        count = int(row[0] or 0) if row is not None else 0
+        if count:
+            values_counts[entity] = count
+    selected_projects = 0
+    if any(entity in ("issue", "task") for entity in removed_entities):
+        if guard.has_table(conn, "project_field_selection_items"):
+            row = conn.execute(
+                "SELECT COUNT(DISTINCT project_id) FROM project_field_selection_items"
+                " WHERE field_id = ?",
+                (field_id,),
+            ).fetchone()
+            selected_projects = int(row[0] or 0) if row is not None else 0
+    all_projects = 0
+    if any(entity in ("issue", "task") for entity in removed_entities):
+        all_projects = len(field_selection.all_mode_projects(conn))
+    if not values_counts and not selected_projects and not all_projects:
+        return None
+    return {
+        "values_count": values_counts,
+        "selected_projects": selected_projects,
+        "all_projects": all_projects,
+    }
+
+
+def _values_invalid_under(
+    conn: sqlite3.Connection, field_id: str, definition: dict[str, Any]
+) -> list[str]:
+    """现有值在新定义（validation / enum / 类型）下不合法的 entity id 列表。"""
+    bad: list[str] = []
+    for row in _field_values_rows(conn, field_id):
+        try:
+            value = custom_fields_core.decode(definition, str(row["value_json"] or ""))
+            custom_fields_core.validate_and_encode(definition, value, include_disabled=True)
+        except custom_fields_core.CustomFieldError:
+            bad.append(str(row["entity_id"] or ""))
+    return bad
+
+
+# ── 全局定义：归档 ────────────────────────────────────────────────────────────
+
+
+def archive_custom_field(
+    credential: subjects.Credential | None,
+    *,
+    field_id: str = "",
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``POST /v1/custom-fields/{fieldId}/archive`` —— 归档全局字段（不硬删）。
+
+    幂等登记在权限与 body 形状校验之后、可变状态检查（已归档 / revision）之前：
+    首次归档成功后再用同一 ``Idempotency-Key`` 重放 ⇒ 返回首次的 200 结果（原
+    ``affected_projects`` / ``revision``），不重复递增 selection revision、不新增事件。
+
+    1. 跨**全部项目**扫描未软删 automation 规则（条件双前缀 + 动作 ``field_key``）：
+       命中 ⇒ 409 ``automation_reference_conflict`` + ``details.rule_ids`` /
+       ``details.project_ids``；软删规则不挡；读不出引用清单（数据库错误 / 规则
+       JSON 损坏或形状非法）fail-closed ⇒ 409 同码 +
+       ``reason='automation_reference_scan_failed'``；
+    2. 置 ``archived_at_ms``；受影响项目 = 有该字段选择明细的项目 ∪ 所有 ``mode=all``
+       项目 —— 清理明细、递增 selection revision、逐项目写
+       ``field.project_selection_changed``（all 项目 ``mode='all'`` /
+       ``removed=[key]``，``affected_projects`` 含它们）；
+    3. 保留 ``field_values`` / ``field_events``；活跃读面不再返回；不硬删定义。
+    """
+    field_s = str(field_id or "").strip()
+    if not field_s:
+        return _fail(CODE_INVALID_ARGUMENT, "field_id 必填")
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    body = {"field_id": field_s, "reason": reason_s}
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "archive_custom_field")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            idem, early, fail = _idem_guard(
+                work, credential, "archive_custom_field", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            row, missing = _active_field_def_row(work, field_s)
+            if missing is not None:
+                return fail(missing)
+            assert row is not None  # 只有 (行, None) / (None, 失败) 两种返回
+            key_s = str(row["key"] or "")
+            current_revision = int(row["revision"] or 0)
+            _expected, conflict = _expected_revision_or(expected_revision, current_revision)
+            if conflict is not None:
+                return fail(conflict)
+            # 跨全部项目扫描未软删 automation 规则引用（命中即 409；读失败 / 坏 JSON fail-closed）
+            try:
+                refs = automation_refs.find_field_rule_references(work, key_s)
+            except (sqlite3.Error, automation_refs.FieldReferenceScanError) as exc:
+                return fail(
+                    _fail(
+                        CODE_AUTOMATION_REFERENCE_CONFLICT,
+                        f"自动化规则引用扫描失败，拒绝归档：{exc}",
+                        reason="automation_reference_scan_failed",
+                        field_key=key_s,
+                    )
+                )
+            if refs:
+                rule_ids = sorted({item["rule_id"] for item in refs})
+                project_ids = sorted({item["project_id"] for item in refs if item["project_id"]})
+                return fail(
+                    _fail(
+                        CODE_AUTOMATION_REFERENCE_CONFLICT,
+                        f"字段 {key_s} 仍被 {len(rule_ids)} 条自动化规则引用：{', '.join(rule_ids)}"
+                        "（先改规则再去掉引用，系统不自动改写规则）",
+                        reason="automation_reference_conflict",
+                        field_key=key_s,
+                        rule_ids=rule_ids,
+                        project_ids=project_ids,
+                        references=refs,
+                    )
+                )
+            # 先置 archived_at_ms（revision CAS）—— 之后读到的选择投影里该字段已离开活跃可选集
+            new_revision = current_revision + 1
+            cursor = work.execute(
+                "UPDATE field_defs SET archived_at_ms = ?, updated_by = ?,"
+                " updated_at_ms = ?, revision = ?"
+                " WHERE field_id = ? AND revision = ? AND archived_at_ms IS NULL",
+                (now, subject.uid, now, new_revision, field_s, current_revision),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                return fail(
+                    _fail(
+                        CODE_VERSION_CONFLICT,
+                        f"revision {current_revision} 已被其他写入推进",
+                        current_revision=current_revision,
+                    )
+                )
+            row_after = _field_def_relation(work, field_s)
+            view = custom_fields_core.definition_view(row_after)
+            # 受影响项目 = 有该字段选择明细的项目 ∪ 所有 mode=all 项目（all 无明细，
+            # 但字段从可选集消失同样改变它们的启用面 ⇒ revision 也要递增并写审计）
+            affected_project_ids: set[str] = set()
+            if guard.has_table(work, "project_field_selection_items"):
+                project_rows = work.execute(
+                    "SELECT DISTINCT project_id FROM project_field_selection_items"
+                    " WHERE field_id = ? ORDER BY project_id ASC",
+                    (field_s,),
+                ).fetchall()
+                for item in project_rows:
+                    pid = str(item[0] or "")
+                    if pid:
+                        affected_project_ids.add(pid)
+            for item in field_selection.all_mode_projects(work):
+                pid = str(item.get("project_id") or "")
+                if pid:
+                    affected_project_ids.add(pid)
+            affected: list[dict[str, Any]] = []
+            for pid in sorted(affected_project_ids):
+                before_sel = field_selection.read_selection(work, pid)
+                work.execute(
+                    "DELETE FROM project_field_selection_items"
+                    " WHERE project_id = ? AND field_id = ?",
+                    (pid, field_s),
+                )
+                new_sel_revision = int(before_sel["revision"] or 0) + 1
+                work.execute(
+                    "UPDATE project_field_selections SET revision = ?,"
+                    " updated_by = ?, updated_at_ms = ? WHERE project_id = ?",
+                    (new_sel_revision, subject.uid, now, pid),
+                )
+                after_sel = field_selection.read_selection(work, pid)
+                _emit(
+                    work,
+                    "field.project_selection_changed",
+                    "project",
+                    pid,
+                    subject=subject,
+                    project_id=pid,
+                    before_rev=int(before_sel["revision"] or 0),
+                    after_rev=new_sel_revision,
+                    payload={
+                        "project_id": pid,
+                        "before": before_sel,
+                        "after": after_sel,
+                        "revision": new_sel_revision,
+                        "added": [],
+                        "removed": [key_s],
+                        "mode": before_sel["mode"],
+                        "reason": reason_s or "field_archived",
+                        "actor": subject.uid,
+                        "authz_action": WORKFLOW_ACTION_MANAGE,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+                affected.append({"project_id": pid, "revision": new_sel_revision})
+            _field_event_append(
+                work,
+                field_id=field_s,
+                action="def_archive",
+                entity_type="field",
+                entity_id=field_s,
+                old_value_json=custom_fields_core.definition_snapshot(row),
+                new_value_json=custom_fields_core.definition_snapshot(row_after),
+                subject=subject,
+                request_id=request_id,
+                now_ms=now,
+            )
+            _emit(
+                work,
+                "field.def_archived",
+                "field",
+                field_s,
+                subject=subject,
+                before_rev=current_revision,
+                after_rev=new_revision,
+                payload={
+                    "operation": "archive",
+                    "before": custom_fields_core.definition_view(row),
+                    "after": view,
+                    "revision": new_revision,
+                    "reason": reason_s,
+                    "actor": subject.uid,
+                    "cleared_projects": affected,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "field": view,
+                    "affected_projects": affected,
+                    "revision": new_revision,
+                    "changed": True,
+                },
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+# ── 项目字段选择 ──────────────────────────────────────────────────────────────
+
+
+def set_project_field_selection(
+    credential: subjects.Credential | None,
+    *,
+    project_id: str,
+    mode: str,
+    field_keys: Any = None,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``PUT /v1/projects/{projectId}/fields/selection`` —— 项目启用哪些全局字段。
+
+    口径（§6.2 / §7.2）：
+
+    - ``mode='all'`` = 显式全量（当前及未来匹配 ``applies_to`` 的未归档字段）；
+      ``mode='selected'`` = 只启用 ``field_keys``（空数组 = 一个都不用）；
+    - 权限 ``workflow:manage`` + ``project_id``（最低 maintainer / owner，含智能体）；
+      非成员 404 ``project_not_found``，developer / reporter 403 ``forbidden_role``；
+    - ``reason`` / ``Idempotency-Key`` / ``If-Match`` 必填；同值 200 ``changed=false``；
+    - 校验（统一 400 ``invalid_custom_field_config`` + ``details.reason``）：``mode``
+      非法 ``invalid_selection_mode``、``all`` 带 ``field_keys``
+      ``field_keys_not_allowed_with_mode_all``、未知 / 已归档 ``unknown_field``；
+      ``applies_to='identity'`` 字段 ⇒ 独立 400 ``field_not_project_selectable``；
+    - 移除保护：移除（或 ``all→selected`` 未保留）的字段在本项目 Issue / Task 上仍有
+      ``field_values`` ⇒ 409 ``field_in_use``（``field_key`` / ``count`` / 样例
+      ``entity_ids`` / ``truncated``）；identity 值不计入；
+    - 变更写 ``field.project_selection_changed``（**不写** ``field_events``），
+      不自动改规则；``mode='all'`` 时响应带 ``impact.field_count``。
+    """
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    project_s = str(project_id or "").strip()
+    if not project_s:
+        return _fail(CODE_INVALID_ARGUMENT, "project_id 必填")
+    mode_s = str(mode or "").strip().lower()
+    if mode_s not in field_selection.SELECTION_MODES:
+        return _field_config_fail(
+            "invalid_selection_mode",
+            "mode 只能是 all 或 selected",
+            mode=str(mode or ""),
+        )
+    raw_keys = field_keys if field_keys is not None else []
+    if not isinstance(raw_keys, (list, tuple)):
+        return _field_config_fail("invalid_field_keys", "field_keys 必须是字段 key 数组")
+    keys: list[str] = []
+    for raw in raw_keys:
+        if not isinstance(raw, str):
+            return _field_config_fail(
+                "invalid_field_keys", "field_keys 必须全部是字符串", value=str(raw)
+            )
+        key_s = raw.strip()
+        if key_s and key_s not in keys:
+            keys.append(key_s)
+    keys.sort()
+    if len(keys) > SELECTION_FIELD_KEYS_LIMIT:
+        return _field_config_fail(
+            "too_many_field_keys",
+            f"field_keys 上限 {SELECTION_FIELD_KEYS_LIMIT}",
+            limit=SELECTION_FIELD_KEYS_LIMIT,
+            count=len(keys),
+        )
+    if mode_s == field_selection.MODE_ALL and keys:
+        return _field_config_fail(
+            "field_keys_not_allowed_with_mode_all",
+            "mode=all 时不能同时给出 field_keys（恢复全量不需要列举）",
+            field_keys=keys,
+        )
+    body = {
+        "project_id": project_s,
+        "mode": mode_s,
+        "field_keys": keys,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "set_project_field_selection")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(
+                credential, work, now_ms=now, project_id=project_s
+            )
+            if denied is not None:
+                return denied
+            idem, early, fail = _idem_guard(
+                work, credential, "set_project_field_selection", body, idempotency_key
+            )
+            if early is not None:
+                return early
+
+            for key_s in keys:
+                row = field_selection.active_field_by_key(work, key_s)
+                if row is None:
+                    return fail(
+                        _field_config_fail(
+                            "unknown_field",
+                            f"字段不存在或已归档：{key_s}",
+                            field_key=key_s,
+                        )
+                    )
+                if str(row["applies_to"] or "") == "identity":
+                    return fail(
+                        _fail(
+                            CODE_FIELD_NOT_PROJECT_SELECTABLE,
+                            f"identity 字段不可被项目选择：{key_s}",
+                            reason="field_not_project_selectable",
+                            field_key=key_s,
+                        )
+                    )
+            before = field_selection.read_selection(work, project_s)
+            current = int(before["revision"])
+            _expected, conflict = _expected_revision_or(expected_revision, current)
+            if conflict is not None:
+                return fail(conflict)
+            active_keys = [
+                str(row["key"] or "")
+                for row in field_selection.field_def_rows(
+                    work, applies_to=list(field_selection.SELECTABLE_APPLIES_TO)
+                )
+            ]
+            before_keys = set(active_keys) if before["mode"] == field_selection.MODE_ALL else set(
+                before["field_keys"]
+            )
+            same = before["mode"] == mode_s and (
+                mode_s == field_selection.MODE_ALL or list(before["field_keys"]) == keys
+            )
+            if same:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "selection": before,
+                        "revision": current,
+                        "changed": False,
+                        "impact": {
+                            "field_count": len(active_keys) if mode_s == field_selection.MODE_ALL else len(keys)
+                        },
+                    },
+                    revision=current,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+            after_keys = (
+                set(active_keys)
+                if mode_s == field_selection.MODE_ALL
+                else set(keys)
+            )
+            added = sorted(after_keys - before_keys)
+            removed = sorted(before_keys - after_keys)
+            if removed:
+                in_use = field_selection.fields_in_use(work, project_s, removed)
+                if in_use:
+                    first = in_use[0]
+                    return fail(
+                        _fail(
+                            CODE_FIELD_IN_USE,
+                            f"移除的字段在本项目 Issue / Task 上仍有值：{first['field_key']}×{first['count']}"
+                            "（先清除值或归档字段）",
+                            reason="field_in_use",
+                            field_key=first["field_key"],
+                            count=first["count"],
+                            entity_ids=first["entity_ids"],
+                            truncated=first["truncated"],
+                            in_use=in_use,
+                        )
+                    )
+            new_revision = current + 1
+            work.execute(
+                "INSERT INTO project_field_selections"
+                " (project_id, selection_mode, updated_by, updated_at_ms, revision)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(project_id) DO UPDATE SET"
+                " selection_mode = excluded.selection_mode,"
+                " updated_by = excluded.updated_by,"
+                " updated_at_ms = excluded.updated_at_ms,"
+                " revision = excluded.revision",
+                (project_s, mode_s, subject.uid, now, new_revision),
+            )
+            work.execute(
+                "DELETE FROM project_field_selection_items WHERE project_id = ?",
+                (project_s,),
+            )
+            if mode_s == field_selection.MODE_SELECTED:
+                for key_s in keys:
+                    row = work.execute(
+                        "SELECT field_id FROM field_defs WHERE key = ? AND archived_at_ms IS NULL",
+                        (key_s,),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    work.execute(
+                        "INSERT INTO project_field_selection_items"
+                        " (project_id, field_id, selected_by, selected_at_ms)"
+                        " VALUES (?, ?, ?, ?)",
+                        (project_s, str(row[0]), subject.uid, now),
+                    )
+            after = field_selection.read_selection(work, project_s)
+            _emit(
+                work,
+                "field.project_selection_changed",
+                "project",
+                project_s,
+                subject=subject,
+                project_id=project_s,
+                before_rev=current,
+                after_rev=new_revision,
+                payload={
+                    "project_id": project_s,
+                    "before": before,
+                    "after": after,
+                    "revision": new_revision,
+                    "added": added,
+                    "removed": removed,
+                    "mode": mode_s,
+                    "reason": reason_s,
+                    "actor": subject.uid,
+                    "authz_action": WORKFLOW_ACTION_MANAGE,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "selection": after,
+                    "revision": new_revision,
+                    "changed": True,
+                    "impact": {
+                        "field_count": len(active_keys)
+                        if mode_s == field_selection.MODE_ALL
+                        else len(keys)
+                    },
+                },
+                revision=new_revision,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def require_workflow_manage(
+    credential: subjects.Credential | None,
+    *,
+    conn: sqlite3.Connection | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """只读入口的 ``workflow:manage`` 判定（``GET /v1/custom-fields/{fieldId}/usage``）。
+
+    与全局配置写共用 :func:`_verify_workflow_manage`（任意一个成员项目里够
+    maintainer / owner；``acting_as`` 与 owner 天花板原样生效）。
+    """
+    now = _now(now_ms)
+    if conn is None:
+        return _fail(CODE_INTERNAL_ERROR, "flow_db_unavailable")
+    subject, denied = _verify_workflow_manage(credential, conn, now_ms=now)
+    if denied is not None:
+        return denied
+    return CommandResult(True, "", 200, {"uid": subject.uid})
+
+
 __all__ = [
     "CODE_AUTOMATION_RULE_INVALID",
     "CODE_AUTOMATION_RULE_NOT_FOUND",
@@ -20473,6 +22267,8 @@ __all__ = [
     "accept",
     "ack_agent_wake_inbox",
     "archive",
+    "archive_custom_field",
+    "create_custom_field",
     "attach_agent_run_context",
     "bind_flow",
     "claim",
@@ -20487,6 +22283,7 @@ __all__ = [
     "reassign",
     "record_gate_decision",
     "record_verdict",
+    "require_workflow_manage",
     "release_claim",
     "request_story_switch",
     "revoke_claims",
@@ -20497,8 +22294,10 @@ __all__ = [
     "review_agent_branch",
     "rework_agent_branch",
     "submit_delivery",
+    "set_project_field_selection",
     "supersede_binding",
     "transition_issue",
+    "update_custom_field",
     "update_issue",
     "update_phase_title",
     "update_task_title",

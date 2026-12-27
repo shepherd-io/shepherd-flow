@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
@@ -231,6 +232,156 @@ def referenced_custom_field_keys(condition: Any) -> list[str]:
     return out
 
 
+# ── 0.7.1 · #260 M2：自定义字段引用面（条件双前缀 + 动作 field_key）────────
+
+
+def _custom_field_key_any_prefix(path: str) -> tuple[str, str]:
+    """``issue.custom_fields.<key>`` / ``task.custom_fields.<key>`` → ``(entity_type, key)``."""
+    parts = str(path or "").split(".")
+    if (
+        len(parts) == 3
+        and parts[0] in ("issue", "task")
+        and parts[1] == "custom_fields"
+        and parts[2]
+    ):
+        return (parts[0], parts[2])
+    return ("", "")
+
+
+def referenced_custom_field_refs(
+    condition: Any, actions: Sequence[Mapping[str, Any]] = ()
+) -> list[dict[str, str]]:
+    """条件（双前缀）与动作（``set_custom_field`` 的 ``field_key``）里的字段引用点。
+
+    返回 ``[{"field_key", "surface", "path", "entity_type"}]``：
+
+    - ``surface="condition"``：路径 ``issue.custom_fields.<key>`` 或
+      ``task.custom_fields.<key>``（``entity_type`` 是前缀，实体错配由调用方判）；
+    - ``surface="action"``：动作对象带非空 ``field_key``（M4 的 ``set_custom_field``；
+      落点实体由触发事件决定，这里 ``entity_type=""``）。
+
+    排序稳定（条件在前、按路径；动作在后、按 ``field_key``）；同一 ``(field_key,
+    surface, path)`` 去重。
+    """
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for path in condition_paths(condition):
+        entity_type, key = _custom_field_key_any_prefix(path)
+        if not key:
+            continue
+        signature = (key, "condition", path)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        out.append(
+            {
+                "field_key": key,
+                "surface": "condition",
+                "path": path,
+                "entity_type": entity_type,
+            }
+        )
+    for action in actions or ():
+        if not isinstance(action, Mapping):
+            continue
+        key = str(action.get("field_key") or "").strip()
+        if not key:
+            continue
+        signature = (key, "action", "")
+        if signature in seen:
+            continue
+        seen.add(signature)
+        out.append(
+            {
+                "field_key": key,
+                "surface": "action",
+                "path": str(action.get("type") or ""),
+                "entity_type": "",
+            }
+        )
+    return out
+
+
+class FieldReferenceScanError(RuntimeError):
+    """读不出规则里的字段引用清单（规则 JSON 损坏 / 形状非法）—— 归档必须 fail-closed。
+
+    :func:`find_field_rule_references` 只对**未软删**规则抛这个异常：读面（usage）
+    可以降级成空清单，但写面（字段归档）必须拒绝，不能因为「读不出来」就放行。
+    """
+
+    def __init__(self, rule_id: str, column: str, reason: str = "malformed_json"):
+        self.rule_id = str(rule_id or "")
+        self.column = str(column or "")
+        self.reason = str(reason or "malformed_json")
+        super().__init__(
+            f"automation rule {self.rule_id or '?'} has invalid {self.column or '?'} "
+            f"({self.reason})"
+        )
+
+
+def _rule_json_for_scan(
+    text: Any, *, rule_id: str, column: str, expected: type
+) -> Any:
+    """扫描用严格 JSON 读取：空文本 ⇒ 空值；解析失败 / 形状不对 ⇒ 抛错（fail-closed）。
+
+    与读面的 :func:`loads_json`（坏值 ⇒ 默认值）刻意不同：conflict scan 宁可拒绝，
+    也不能把「读不出来的规则」当成「没有引用」。
+    """
+    if not isinstance(text, str) or not text.strip():
+        return expected()
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise FieldReferenceScanError(rule_id, column, "malformed_json") from exc
+    if not isinstance(parsed, expected):
+        raise FieldReferenceScanError(rule_id, column, "invalid_json_shape")
+    return parsed
+
+
+def find_field_rule_references(
+    conn: sqlite3.Connection, field_key: str
+) -> list[dict[str, str]]:
+    """跨**全部项目**扫描未软删 automation 规则对该字段 key 的引用（M2 归档冲突 / usage）.
+
+    按 key 命中（不因实体错配 / 未选择放过）；软删规则不挡；缺表 ⇒ ``[]``。
+    未软删规则的 ``condition_json`` / ``actions_json`` **读不出来**（非空 JSON 解析
+    失败、``condition_json`` 不是对象、``actions_json`` 不是数组）⇒ 抛
+    :class:`FieldReferenceScanError`（fail-closed：调用方不得把「读不出来」当成
+    「没有引用」）。
+    """
+    text = str(field_key or "").strip()
+    if not text or not guard.has_table(conn, TABLE_RULES):
+        return []
+    rows = conn.execute(
+        f"SELECT id, project_id, name, condition_json, actions_json FROM {TABLE_RULES}"
+        " WHERE deleted_at_ms IS NULL ORDER BY created_at_ms ASC, id ASC"
+    ).fetchall()
+    out: list[dict[str, str]] = []
+    for row in rows:
+        rule_id = str(row["id"] or "")
+        condition = _rule_json_for_scan(
+            row["condition_json"], rule_id=rule_id, column="condition_json", expected=dict
+        )
+        actions = _rule_json_for_scan(
+            row["actions_json"], rule_id=rule_id, column="actions_json", expected=list
+        )
+        for ref in referenced_custom_field_refs(condition, actions):
+            if ref["field_key"] != text:
+                continue
+            out.append(
+                {
+                    "rule_id": str(row["id"] or ""),
+                    "project_id": str(row["project_id"] or ""),
+                    "rule_name": str(row["name"] or ""),
+                    "field_key": text,
+                    "surface": ref["surface"],
+                    "path": ref["path"],
+                    "entity_type": ref["entity_type"],
+                }
+            )
+    return out
+
+
 # ── 引用校验（DB 依赖，checker 提供）────────────────────────────────────
 
 def validate_references(
@@ -358,15 +509,22 @@ def find_rule_ids_referencing(
     *,
     status_key: str = "",
     role_key: str = "",
+    field_key: str = "",
 ) -> list[str]:
-    """返回引用指定状态 / 角色的**未删除**规则 id 列表（按 ``created_at_ms, id`` 升序）。
+    """返回引用指定状态 / 角色 / 自定义字段的**未删除**规则 id 列表（按 ``created_at_ms, id`` 升序）。
 
     读法：扫 ``automation_rules`` 的 ``condition_json`` / ``actions_json``，用
-    :func:`referenced_status_keys` / :func:`referenced_role_keys` 做结构化匹配
-    （不靠字符串包含，避免误报）。缺表（067 之前）⇒ ``[]``。
+    :func:`referenced_status_keys` / :func:`referenced_role_keys` /
+    :func:`referenced_custom_field_refs` 做结构化匹配（不靠字符串包含，避免误报）。
+    缺表（067 之前）⇒ ``[]``。
 
-    冲突响应由 M1 的删除命令接线：命中即 409 ``automation_reference_conflict``，
-    payload 列出 ``rule_ids``；本函数**不改**任何规则语义。
+    ``field_key``：0.7.1 · #260 M2 起覆盖条件双前缀（``issue.custom_fields.<key>`` /
+    ``task.custom_fields.<key>``）与动作 ``field_key``（``set_custom_field``），按 key
+    命中（不因实体错配 / 未选择放过；宁可多拦，不错放）。
+
+    冲突响应由删除命令 / 全局字段归档命令接线：命中即 409
+    ``automation_reference_conflict``，payload 列出 ``rule_ids``；本函数**不改**任何
+    规则语义。
     """
     if not guard.has_table(conn, TABLE_RULES):
         return []
@@ -384,6 +542,10 @@ def find_rule_ids_referencing(
         if status_key and status_key in referenced_status_keys(condition, actions):
             hit = True
         if role_key and role_key in referenced_role_keys(condition, actions):
+            hit = True
+        if field_key and field_key in {
+            ref["field_key"] for ref in referenced_custom_field_refs(condition, actions)
+        }:
             hit = True
         if hit:
             matched.append(str(row["id"]))
@@ -412,11 +574,14 @@ def reference_conflict_error(
 __all__ = [
     "MEMBER_ROLES",
     "VERSION_STATE_ARCHIVED",
+    "FieldReferenceScanError",
     "ProjectReferenceChecker",
     "ReferenceChecker",
+    "find_field_rule_references",
     "find_rule_ids_referencing",
     "reference_conflict_error",
     "referenced_custom_field_keys",
+    "referenced_custom_field_refs",
     "referenced_role_keys",
     "referenced_status_keys",
     "validate_references",

@@ -7096,6 +7096,354 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  # ══════════════════════════════════════════════════════════════════════
+  # 0.7.1 · #260 M2 · 自定义字段：全局定义目录 + 项目字段选择
+  # ══════════════════════════════════════════════════════════════════════
+  /v1/custom-fields:
+    get:
+      tags: [read]
+      summary: 全局自定义字段定义目录（完整词表，不按项目过滤；0.7.1 · #260 M2）
+      description: >-
+        全局字段定义**目录**：始终返回完整全局定义，**不按项目过滤**（与 `GET /v1/workflow`
+        同思路；项目只看自己启用了哪些 —— `GET /v1/projects/{projectId}/fields`）。
+        默认只返回未归档定义；`include=archived` 连已归档一起返回（归档定义带
+        `archived: true`，仍可查历史）；`applies_to` 可按落点过滤。响应带
+        `definitions`（按 `key` 升序）与 `revisions`（`field_id → revision` 映射）。
+        任意已认证调用者（配置是全局公共目录，不是某个项目的数据）。
+      parameters:
+        - name: include
+          in: query
+          required: false
+          schema: {type: string}
+          description: '`archived` = 连已归档定义一起返回（缺省只返回未归档）'
+        - name: applies_to
+          in: query
+          required: false
+          schema: {type: string}
+          description: '按落点过滤：`issue` / `task` / `both` / `identity`（可用逗号给多个）'
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldCatalog"}
+        "400":
+          description: 参数非法（`invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [lifecycle]
+      summary: 新增全局自定义字段定义（201；0.7.1 · #260 M2）
+      description: >-
+        新增一条**全局**字段定义（定义只走 `/v1/custom-fields`，没有「项目内定义」写路径）。
+
+        - **权限**：`workflow:manage`（全局配置口径，与全局状态 / 角色一致；最低
+          maintainer / owner，含智能体；`acting_as` 的生效身份与 owner 天花板原样生效）；
+          不足 ⇒ 403 `forbidden_role`。不新增权限档。
+        - **头**：`Idempotency-Key` 必填；`If-Match` 必填且新建必须是 `"rev=0"`（给别的值 ⇒
+          409 `version_conflict`）；`reason` 必填（缺 ⇒ 400 `reason_required`）。
+        - **校验**（统一 400 `invalid_custom_field_config` + `details.reason`）：
+          `key` 形态 `^[a-z][a-z0-9_]{1,39}$`（`invalid_field_key`）且活跃 key 全局唯一
+          （重复 ⇒ 409 `version_conflict`，`details.reason=duplicate_key`）；`label` trim 后
+          非空且活跃定义间**全局唯一**（大小写 / 首尾空白变体冲突 ⇒ 409 `field_label_conflict`）；
+          `value_type` / `applies_to` / `required_at` / `visibility` 闭集
+          （`invalid_value_type` / `invalid_applies_to` / `invalid_required_at` /
+          `invalid_visibility`）；`visibility=public` 仅 `applies_to=identity` 可用；
+          `identity` 字段 `required_at` 强制 `none`；`editable_roles_json` 只含项目角色
+          （`invalid_editable_roles`）；`validation_json` 形状（`invalid_validation_json`）；
+          `default_json` 必须通过该字段的类型 / 校验（`invalid_default_value`）。
+        - **枚举选项**：`enum_options` 是选项对象数组；缺 `id` 由服务端生成稳定 id
+          （`opt_<8 hex>`）；重复 id / 重复 label / 非 enum 类型带选项 ⇒ 400
+          `invalid_field_definition`（`details.column=enum_json`）。
+        - **上限**：活跃定义全局 ≤ 200（超 ⇒ 400 `invalid_custom_field_config`，
+          `details.reason=field_limit_exceeded`）。
+        - **`mode=all` 影响预警**：新建全局必填字段（`required_at != none` 且非 identity）会
+          立刻作用于所有 `mode=all` 项目 ⇒ 未带 `acknowledge_all_projects: true` 时 409
+          `all_projects_impact_requires_ack`（`details.projects` 列出受影响项目）。
+          `acknowledge_all_projects` 缺省 `false`；出现时必须是 JSON 布尔（`"false"` /
+          数字 / null ⇒ 400 `invalid_argument`，`details.field=acknowledge_all_projects`、
+          `details.reason=acknowledge_all_projects_not_boolean`）。
+        - **审计**：写 `field_events`（`def_create`，`entity_type=field`、`entity_id=field_id`）
+          与 `domain_events` `field.def_created`（before / after / revision / reason / actor）。
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CustomFieldDefinitionInput"}
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldDefinitionResult"}
+        "400":
+          description: 校验失败（`invalid_custom_field_config` / `invalid_field_definition` / `reason_required` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409":
+          description: >-
+            `field_label_conflict`（活跃 label 冲突）/ `all_projects_impact_requires_ack` /
+            `version_conflict`（key 重复或 If-Match 不是 `rev=0`）/ `idempotency_mismatch`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/custom-fields/{fieldId}:
+    get:
+      tags: [read]
+      summary: 单个全局自定义字段定义（含已归档，带 `archived`；0.7.1 · #260 M2）
+      description: >-
+        读一条全局字段定义（归档后仍可查，带 `archived: true`）。任意已认证调用者。
+        不存在 ⇒ 404 `unknown_field`（`details.reason=custom_field_not_found`）。
+      parameters:
+        - name: fieldId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomField"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    patch:
+      tags: [lifecycle]
+      summary: 修改全局自定义字段定义（同值 200 `changed=false`；0.7.1 · #260 M2）
+      description: >-
+        只改出现的键（缺省 = 保持原值）。权限 `workflow:manage`；`Idempotency-Key` +
+        `If-Match`（当前 revision）+ `reason` 必填。
+
+        - **同值 ⇒ 200 `changed=false`**：不涨 revision、不写事件。
+        - **不可变 / 锁定**：`key` 改不得 ⇒ 409 `field_key_immutable`（同值视为 no-op）；
+          字段**已有值**时 `value_type` 锁定 ⇒ 409 `field_type_locked`；`applies_to` 修改不得
+          让已有选择或值失效 ⇒ 409 `field_entities_in_use`（`details.entities` 点名被移除的
+          实体类型，附 `values_count` / `selected_projects` / `all_projects` 证据）。
+        - **enum 选项**：客户端**必须**用既有 `id` 引用要被改的选项（未知 id ⇒ 400
+          `invalid_field_definition`）；删除 / 改名被存量值引用的选项 ⇒ 409
+          `field_option_in_use`（`details.option_id` / `option_label` / `change` /
+          `count` / `entity_ids` / `truncated`）；`disabled=true` 的存量值不算非法。
+        - **`validation_json` / 默认值收紧**不得让存量值非法 ⇒ 409 `field_value_in_use`
+          （`details.invalid_count` / `entity_ids` / `truncated`）。
+        - **label 冲突** ⇒ 409 `field_label_conflict`；`mode=all` 影响预警（新增 / 扩大全局必填
+          范围）⇒ 409 `all_projects_impact_requires_ack`，带 `acknowledge_all_projects: true` 放行
+          （`acknowledge_all_projects` 出现时必须是 JSON 布尔，否则 400 `invalid_argument` +
+          `details.reason=acknowledge_all_projects_not_boolean`）。
+        - **审计**：写 `field_events`（`def_update`）与 `domain_events` `field.def_updated`。
+      parameters:
+        - name: fieldId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CustomFieldDefinitionPatch"}
+      responses:
+        "200":
+          description: 已写入（同值 / 幂等重放 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldDefinitionResult"}
+        "400":
+          description: 校验失败（`invalid_custom_field_config` / `invalid_field_definition` / `reason_required` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: >-
+            `field_key_immutable` / `field_type_locked` / `field_entities_in_use` /
+            `field_option_in_use` / `field_value_in_use` / `field_label_conflict` /
+            `all_projects_impact_requires_ack` / `version_conflict` / `idempotency_mismatch`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/custom-fields/{fieldId}/archive:
+    post:
+      tags: [lifecycle]
+      summary: 归档全局自定义字段（没有硬删除；跨全部项目扫描规则引用；0.7.1 · #260 M2）
+      description: >-
+        归档一条全局字段定义（不硬删）：保留 `field_values` / `field_events` 供历史与审计；
+        活跃读面不再返回，不能再写值 / 新选择，key 与 label 可被新字段复用。
+
+        - **权限**：`workflow:manage`；`Idempotency-Key` + `If-Match`（当前 revision）+
+          `reason` 必填。
+        - **先扫描全部项目**未软删 automation 规则（条件 `issue.custom_fields.<key>` /
+          `task.custom_fields.<key>` 与动作 `set_custom_field` 的 `field_key`）：命中 ⇒ 409
+          `automation_reference_conflict`（`details.rule_ids` + `details.project_ids`），
+          拒归档且**不改写规则**；软删规则不挡；扫描读不出引用清单同样 fail-closed ——
+          未软删规则的 `condition_json` / `actions_json` 非空 JSON 解析失败（或
+          `condition_json` 不是对象 / `actions_json` 不是数组）⇒ 409 同码 +
+          `details.reason=automation_reference_scan_failed`，字段不归档（usage 读面降级为
+          空引用，不 500）。
+        - **通过后**：置 `archived_at_ms`；受影响项目 = 有该字段选择明细的项目 ∪ 所有
+          `mode=all` 项目 —— 清理明细、逐个递增 selection revision 并写
+          `field.project_selection_changed`（all 项目 `mode=all` / `removed=[key]`，
+          `affected_projects` 含它们）。
+        - **幂等**：`Idempotency-Key` 登记先于已归档 / revision 检查 —— 首次成功后再用同一
+          key 重放返回首次结果（原 `affected_projects` / `revision`），不重复递增选择
+          revision、不新增事件；校验失败 / 冲突的请求释放占位键可重试。
+        - **审计**：写 `field_events`（`def_archive`）与 `domain_events` `field.def_archived`
+          （附 `cleared_projects`）。
+      parameters:
+        - name: fieldId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CustomFieldArchiveInput"}
+      responses:
+        "200":
+          description: 已归档
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldArchiveResult"}
+        "400":
+          description: 校验失败（`reason_required` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: >-
+            `automation_reference_conflict`（`details.rule_ids` / `project_ids`）/
+            `version_conflict` / `idempotency_mismatch`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /v1/custom-fields/{fieldId}/usage:
+    get:
+      tags: [read]
+      summary: 字段使用情况（引用 / 值计数 / 项目选择分布；0.7.1 · #260 M2）
+      description: >-
+        治理读面：这条字段定义被多少项目选中、有多少存量值、被哪些自动化规则引用。
+        归档后仍可查（带 `archived: true`）。**权限**：`workflow:manage`（跨项目的使用情况，
+        与定义写同一权限档）；不足 ⇒ 403 `forbidden_role`。不存在 ⇒ 404 `unknown_field`。
+      parameters:
+        - name: fieldId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CustomFieldUsage"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/fields:
+    get:
+      tags: [read]
+      summary: 项目字段选择读面（selection + 逐字段 selected/available + 不可用引用；0.7.1 · #260 M2）
+      description: >-
+        项目**启用了哪些**全局字段（与 0.6 项目角色选择同思路）：`selection`（项目选择头行；
+        没有头行 = 默认 opt-in = `mode: selected` / `field_keys: []` / `explicit: false` /
+        `revision: 0`，即一个字段都不启用）、`fields`（全局 `issue` / `task` / `both`
+        未归档字段逐项带 `selected` / `available` / `reason`；`identity` 字段**不出现**）、
+        `unavailable_references`（本项目 automation 规则引用了未选择 / 已归档 / `applies_to`
+        错配字段的项 —— 只暴露，不自动改规则）。可见性同项目读（`project:read`）：非成员 /
+        项目不存在 ⇒ 404 `project_not_found`（不区分，避免探测）。选择是**过滤器**不是授权。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectFieldSelectionView"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /v1/projects/{projectId}/fields/selection:
+    put:
+      tags: [lifecycle]
+      summary: 项目字段选择（mode=all 全量 / selected 白名单；0.7.1 · #260 M2）
+      description: >-
+        项目只保存「启用哪些全局字段」的选择（定义仍在 `/v1/custom-fields`，不复制词表）。
+        `mode=all` = 全部当前及未来匹配 `applies_to` 的未归档字段；`mode=selected` = 只启用
+        `field_keys`（空数组 = 一个都不用）。
+
+        - **权限**：`workflow:manage` + `project_id`（最低 maintainer / owner，含智能体）；
+          非成员 404 `project_not_found`；developer / reporter 403 `forbidden_role`。
+        - **头**：`reason` 必填、`Idempotency-Key` 必填、`If-Match` 必填（首次写入 `rev=0`）；
+          同值 ⇒ 200 `changed=false`（不涨 revision、不写事件）。
+        - **校验**（400 `invalid_custom_field_config` + `details.reason`）：`mode` 非法
+          （`invalid_selection_mode`）、`all` 同时给 `field_keys`
+          （`field_keys_not_allowed_with_mode_all`）、未知或已归档字段（`unknown_field`）、
+          `field_keys` 超 200（`too_many_field_keys`）；`identity` 字段不可选 ⇒ 独立 400
+          `field_not_project_selectable`。
+        - **移除保护**：移除（或 `all → selected` 未保留）的字段在本项目 Issue / Task 上仍有
+          `field_values` ⇒ 409 `field_in_use`（`details.field_key` / `count` / `entity_ids` /
+          `truncated` / `in_use`），要求先清除值或归档字段；identity 值不计入。
+        - **被 automation 规则引用不阻止收窄**：规则不自动改，读面 `unavailable_references`
+          点名，运行期 fail-closed。
+        - **审计**：写 `domain_events` `field.project_selection_changed`（before / after /
+          revision / added / removed / mode / reason / actor / authz_action）——**不写**
+          `field_events`。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProjectFieldSelectionInput"}
+      responses:
+        "200":
+          description: 选择已写入（同值 / 幂等重放 `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectFieldSelectionResult"}
+        "400":
+          description: 校验失败（`invalid_custom_field_config` / `field_not_project_selectable` / `reason_required` / `invalid_argument`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: >-
+            移除的字段在本项目仍有值（`field_in_use`）/ If-Match 版本冲突（`version_conflict`）
+            / `idempotency_mismatch`
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
 
 components:
   securitySchemes:
@@ -7544,6 +7892,19 @@ components:
             - automation_rule_not_found
             # 0.7.0 · #432 M3 · 删除自定义状态 / 角色命中自动化规则引用（409，`details.rule_ids`）
             - automation_reference_conflict
+            # 0.7.1 · #260 M2 · 自定义字段（全局定义 / 项目字段选择）
+            - invalid_custom_field_config
+            - invalid_field_definition
+            - unknown_field
+            - field_not_project_selectable
+            - field_label_conflict
+            - field_option_in_use
+            - field_value_in_use
+            - all_projects_impact_requires_ack
+            - field_key_immutable
+            - field_type_locked
+            - field_entities_in_use
+            - field_in_use
             - forbidden
             - rate_limited
             - internal_error
@@ -11875,4 +12236,281 @@ components:
         items:
           type: array
           items: {$ref: "#/components/schemas/AutomationEventType"}
+
+    CustomFieldEnumOption:
+      type: object
+      required: [id, label, disabled, order]
+      properties:
+        id: {type: string, description: '选项稳定标识（`opt_<8 hex>`；创建时服务端生成，改名不变）'}
+        label: {type: string}
+        disabled: {type: boolean, description: '禁用只拦新写入；存量值仍可读 / 过滤'}
+        order: {type: integer}
+
+    CustomField:
+      type: object
+      description: 全局字段定义的对外读面（目录 / 详情 / 项目字段视图共用同一投影）
+      required:
+        - field_id
+        - key
+        - label
+        - description
+        - value_type
+        - applies_to
+        - required_at
+        - visibility
+        - editable_roles_json
+        - editable_roles
+        - default_json
+        - default
+        - validation_json
+        - validation
+        - enum_options
+        - archived_at_ms
+        - archived
+        - created_by
+        - created_at_ms
+        - updated_by
+        - updated_at_ms
+        - revision
+      properties:
+        field_id: {type: string, description: '服务端生成（`fld_<16 hex>`）'}
+        key: {type: string, description: '稳定引用键；创建后不可变'}
+        label: {type: string}
+        description: {type: string}
+        value_type: {type: string, enum: [string, text, integer, number, bool, date, datetime, enum, multi_enum, user, url]}
+        applies_to: {type: string, enum: [issue, task, both, identity]}
+        required_at: {type: string, enum: [none, create, start, resolve, confirm]}
+        visibility: {type: string, enum: [project, managers, public]}
+        editable_roles_json: {type: string}
+        editable_roles: {type: array, items: {type: string}}
+        default_json: {type: string}
+        default: {}
+        validation_json: {type: string}
+        validation: {type: object, additionalProperties: true}
+        enum_options: {type: array, items: {$ref: "#/components/schemas/CustomFieldEnumOption"}}
+        archived_at_ms: {type: integer, nullable: true}
+        archived: {type: boolean}
+        created_by: {type: string}
+        created_at_ms: {type: integer}
+        updated_by: {type: string}
+        updated_at_ms: {type: integer}
+        revision: {type: integer}
+
+    CustomFieldCatalog:
+      type: object
+      required: [definitions, revisions]
+      properties:
+        definitions:
+          type: array
+          items: {$ref: "#/components/schemas/CustomField"}
+        revisions:
+          type: object
+          additionalProperties: {type: integer}
+          description: '`field_id → revision`（与每条 definition 的 `revision` 同值）'
+
+    CustomFieldDefinitionInput:
+      type: object
+      additionalProperties: false
+      required: [key, label, value_type, reason]
+      properties:
+        key: {type: string, pattern: '^[a-z][a-z0-9_]{1,39}$'}
+        label: {type: string, minLength: 1}
+        description: {type: string}
+        value_type: {type: string, enum: [string, text, integer, number, bool, date, datetime, enum, multi_enum, user, url]}
+        applies_to: {type: string, enum: [issue, task, both, identity], default: issue}
+        required_at: {type: string, enum: [none, create, start, resolve, confirm], default: none}
+        visibility: {type: string, enum: [project, managers, public], default: project}
+        editable_roles_json: {type: string}
+        default_json: {type: string}
+        validation_json: {type: string}
+        enum_options:
+          type: array
+          items: {type: object, additionalProperties: true, required: [label], properties: {id: {type: string}, label: {type: string}, disabled: {type: boolean}, order: {type: integer}}}
+        acknowledge_all_projects: {type: boolean, description: '全局必填字段的 `mode=all` 影响确认'}
+        reason: {type: string, minLength: 1}
+
+    CustomFieldDefinitionPatch:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        key: {type: string, description: '只能给当前值（改 key ⇒ 409 field_key_immutable）'}
+        label: {type: string}
+        description: {type: string}
+        value_type: {type: string}
+        applies_to: {type: string}
+        required_at: {type: string}
+        visibility: {type: string}
+        editable_roles_json: {type: string}
+        default_json: {type: string}
+        validation_json: {type: string}
+        enum_options:
+          type: array
+          items: {type: object, additionalProperties: true, required: [label], properties: {id: {type: string}, label: {type: string}, disabled: {type: boolean}, order: {type: integer}}}
+        acknowledge_all_projects: {type: boolean}
+        reason: {type: string, minLength: 1}
+
+    CustomFieldDefinitionResult:
+      type: object
+      required: [field, revision, changed]
+      properties:
+        field: {$ref: "#/components/schemas/CustomField"}
+        revision: {type: integer}
+        changed: {type: boolean, description: '同值写入 / 幂等重放时为 false'}
+
+    CustomFieldArchiveInput:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: {type: string, minLength: 1}
+
+    CustomFieldArchiveResult:
+      type: object
+      required: [field, affected_projects, revision, changed]
+      properties:
+        field: {$ref: "#/components/schemas/CustomField"}
+        affected_projects:
+          type: array
+          items:
+            type: object
+            required: [project_id, revision]
+            properties:
+              project_id: {type: string}
+              revision: {type: integer}
+          description: '因归档而被清理选择明细的项目（selection revision 已递增）'
+        revision: {type: integer}
+        changed: {type: boolean}
+
+    CustomFieldProjectRef:
+      type: object
+      required: [project_id, name]
+      properties:
+        project_id: {type: string}
+        name: {type: string}
+
+    CustomFieldAutomationReferenceProject:
+      type: object
+      required: [project_id, name, rule_ids]
+      properties:
+        project_id: {type: string}
+        name: {type: string}
+        rule_ids: {type: array, items: {type: string}}
+
+    CustomFieldAutomationReferences:
+      type: object
+      required: [rule_ids, projects]
+      properties:
+        rule_ids: {type: array, items: {type: string}}
+        projects:
+          type: array
+          items: {$ref: "#/components/schemas/CustomFieldAutomationReferenceProject"}
+
+    CustomFieldValuesCount:
+      type: object
+      required: [issue, task, identity, total]
+      properties:
+        issue: {type: integer}
+        task: {type: integer}
+        identity: {type: integer}
+        total: {type: integer}
+
+    CustomFieldUsage:
+      type: object
+      required: [field_id, field_key, label, applies_to, archived, selected_projects, all_projects, values_count, automation_references]
+      properties:
+        field_id: {type: string}
+        field_key: {type: string}
+        label: {type: string}
+        applies_to: {type: string}
+        archived: {type: boolean}
+        selected_projects:
+          type: array
+          items: {$ref: "#/components/schemas/CustomFieldProjectRef"}
+          description: '显式 `selected` 启用了该字段的项目'
+        all_projects:
+          type: array
+          items: {$ref: "#/components/schemas/CustomFieldProjectRef"}
+          description: '`mode=all` 的项目（它们自动启用该字段）'
+        values_count: {$ref: "#/components/schemas/CustomFieldValuesCount"}
+        automation_references: {$ref: "#/components/schemas/CustomFieldAutomationReferences"}
+
+    ProjectFieldSelection:
+      type: object
+      required: [project_id, mode, field_keys, explicit, updated_by, updated_at_ms, revision]
+      properties:
+        project_id: {type: string}
+        mode: {type: string, enum: [all, selected]}
+        field_keys: {type: array, items: {type: string}}
+        explicit: {type: boolean, description: 'false = 没有选择头行（默认 opt-in：mode=selected + 空清单）'}
+        updated_by: {type: string}
+        updated_at_ms: {type: integer}
+        revision: {type: integer}
+
+    ProjectFieldEntry:
+      type: object
+      description: 全局字段定义 + 本项目的选择状态（`selected` / `available` / `reason`）
+      additionalProperties: true
+      required: [field_id, key, label, value_type, applies_to, selected, available, reason]
+      properties:
+        field_id: {type: string}
+        key: {type: string}
+        label: {type: string}
+        selected: {type: boolean}
+        available: {type: boolean}
+        reason: {type: string, description: '空串 = 可用；`not_selected` 等'}
+
+    ProjectFieldUnavailableReference:
+      type: object
+      required: [kind, rule_id, rule_name, field_key, surface, path, entity_type, reason]
+      properties:
+        kind: {type: string, enum: [automation_rule]}
+        rule_id: {type: string}
+        rule_name: {type: string}
+        field_key: {type: string}
+        surface: {type: string, enum: [condition, action]}
+        path: {type: string}
+        entity_type: {type: string}
+        reason: {type: string, description: '`not_selected` / `field_archived` / `applies_to_mismatch` / `unknown_field`'}
+
+    ProjectFieldSelectionView:
+      type: object
+      required: [project_id, selection, fields, unavailable_references]
+      properties:
+        project_id: {type: string}
+        selection: {$ref: "#/components/schemas/ProjectFieldSelection"}
+        fields:
+          type: array
+          items: {$ref: "#/components/schemas/ProjectFieldEntry"}
+        unavailable_references:
+          type: array
+          items: {$ref: "#/components/schemas/ProjectFieldUnavailableReference"}
+
+    ProjectFieldSelectionInput:
+      type: object
+      additionalProperties: false
+      required: [mode, reason]
+      properties:
+        mode: {type: string, enum: [all, selected]}
+        field_keys:
+          type: array
+          description: '`mode=selected` 时启用的字段 key 白名单（≤ 200；`mode=all` 时不得出现）'
+          items: {type: string}
+        reason: {type: string, minLength: 1}
+
+    ProjectFieldSelectionImpact:
+      type: object
+      required: [field_count]
+      properties:
+        field_count: {type: integer, description: '本次选择之后项目启用的字段数（mode=all 时 = 当前活跃可选字段数）'}
+
+    ProjectFieldSelectionResult:
+      type: object
+      required: [selection, revision, changed, impact]
+      properties:
+        selection: {$ref: "#/components/schemas/ProjectFieldSelection"}
+        revision: {type: integer}
+        changed: {type: boolean}
+        impact: {$ref: "#/components/schemas/ProjectFieldSelectionImpact"}
+
 

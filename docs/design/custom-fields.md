@@ -112,7 +112,7 @@
 - 068 一次建**五张表**：`field_defs` / `field_values` / `field_events` / `project_field_selections` / `project_field_selection_items`（`field_values` 含 `source` 列）。
 - `schema_flags.custom_fields_v1` 守住一次性迁移（已置位 ⇒ 不重放复制）。
 - 五张新表同步登记进：`flow/db.py` 的表清单（`RUNTIME_REQUIRED_TABLES`）、删项目清理清单、`cron/scheduler.py` 的备份核对表清单 —— 漏登记会出现静默缺表或删项目留孤儿行。
-- **删项目清理**：issue / task 的 `field_values` 属于项目数据 —— 项目删除时清理本项目工作项的字段值与两张选择表（级联）；**identity 值不受项目删除影响**（全局身份，无项目作用域）。M1 / M2 要写删项目测试。
+- **删项目清理**：issue / task 的 `field_values` 属于项目数据 —— 项目删除时清理本项目工作项的值与两张选择表（级联）；**identity 值不受项目删除影响**（全局身份，无项目作用域）。M1 / M2 要写删项目测试（M1：`tests/test_api_project_delete.py`；M2：`tests/test_custom_fields_api.py::TestProjectDeleteCleanup` —— issue / task 值 + `project_field_selections` / `project_field_selection_items` 清空，`field_defs` / `field_events` / identity 值保留，另一项目的 `mode=all` 选择不动）。
 
 **legacy `project_field_defs` 迁移（按 key 全局合并）**：
 
@@ -183,6 +183,9 @@
 - `field_label_conflict`：新建 / 改名与某**活跃**字段 `label` 冲突（大小写 / 首尾空白变体视为同一个 label；归档定义不占位）—— M1 落库级部分唯一索引 `idx_field_defs_label_active` 并定义常量（`flow/custom_fields.py::FIELD_LABEL_CONFLICT`），M2 API 映射 409。
 - `field_type_locked`：字段已有值（存在 `field_values` 行），试图改 `value_type`。
 - `field_entities_in_use`：试图改 `applies_to` 移除仍被某项目选择或有值的实体类型（§2.1）。
+- `field_option_in_use`（409）：PATCH 删除 / 改名被存量值引用的 enum 选项（`details.option_id` / `option_label` / `change` / `count` / `entity_ids` / `truncated`；`disabled=true` 的存量值不算非法）。
+- `field_value_in_use`（409）：PATCH 收紧 `validation_json` / 默认值会让存量值非法（`details.invalid_count` / `entity_ids` / `truncated`）。
+- `all_projects_impact_requires_ack`（409）：新建全局必填字段或 PATCH 变更 `required_at` / 扩大必填范围，而存在 `mode=all` 项目且未带 `acknowledge_all_projects: true`（§5.1；`acknowledge_all_projects` 出现时必须 JSON 布尔，否则 400 `invalid_argument` + `details.reason=acknowledge_all_projects_not_boolean`）。
 - `field_in_use`（409）：项目选择收窄时，待移除字段在本项目 Issue / Task 上仍有 `field_values`（§6.2）。
 - `attribute_source_conflict`（409）：identity 属性的低优先级 `source` 试图覆盖高优先级值或清除（§9.4）。
 - `automation_reference_conflict`（409）：全局字段归档时被未软删 automation 规则引用（§8.5；错误码定义在 [事件自动化](event-automation.md) §11.3）。
@@ -266,6 +269,13 @@
 - 自动化 `transition` 也走同一 `normal_transition`，因此同样受 `required_at` 守卫（动作无法满足 ⇒ failed run，按现有失败回滚）。
 - 状态机侧的接点说明见 [工作项状态与角色](work-item-status-and-roles.md) §3.6。
 
+### 5.1 `mode=all` 影响预警（M2 已落地）
+
+- 触发：**新建** `required_at != none` 的 issue / task 字段，或 PATCH 使 `required_at` 变更 / 必填范围（`applies_to` 覆盖的实体类型）扩大，而存在 `selection_mode='all'` 的项目 ⇒ 必须带 `acknowledge_all_projects: true`；否则 409 `all_projects_impact_requires_ack`（`details.projects` 列出受影响项目，附 `field_key` / `required_at`）。
+- `acknowledge_all_projects` 缺省 `false`；出现时必须是 JSON 布尔 —— 字符串 `"false"` / `"true"`、数字 `1` / `0`、`null` 一律 400 `invalid_argument`（`details.field='acknowledge_all_projects'`、`details.reason='acknowledge_all_projects_not_boolean'`）。
+- `PUT /v1/projects/{projectId}/fields/selection` 显式切 `mode='all'` **不需要** ack，但响应带 `impact.field_count`（立刻生效的全局未归档 issue / task 字段数）。
+- `required_at` 改 `none` 不追溯历史，也不需要 ack。契约：`docs/contracts/api-v1.yaml` 的 `POST /v1/custom-fields` / `PATCH /v1/custom-fields/{fieldId}`。
+
 ---
 
 ## 六、权限与写纪律
@@ -274,8 +284,10 @@
 
 - 全局定义管理复用 **`workflow:manage`**（全局配置口径，与全局状态 / 角色一致；**不新增权限档**；`acting_as` 与 owner 天花板原样生效）。不足 `workflow:manage` ⇒ 403 `forbidden_role`。定义是全局目录，**没有「项目内定义」写路径**（v2 的 `POST/PATCH /v1/projects/{projectId}/fields` 取消）。
 - 定义写要求 `Idempotency-Key` + `If-Match`（与 0.6 配置面一致）：新建用 `If-Match: "rev=0"`；同值 `200 changed=false` 不涨 revision、不写事件；归档需要 `If-Match`。
-- `key` 全局唯一且改不得（`field_key_immutable`）；`label` trim 后非空且**活跃定义间全局唯一**（大小写 / 首尾空白变体冲突，库级部分唯一索引 `idx_field_defs_label_active`，归档后同名可重建；冲突 ⇒ 409 `field_label_conflict`，M1 已落 schema 与常量、M2 映射）；`value_type` 有值即锁（`field_type_locked`）；enum / validation 修改不得让现有值非法（409，契约登记；`disabled=true` 的存量值不算非法）；`applies_to` 修改不得让已有选择或值失效（`field_entities_in_use`）。
-- **归档（没有硬删除）**：先扫描**所有项目**未软删 automation 规则（条件 `issue.custom_fields.*` / `task.custom_fields.*` 与动作 `field_key`）；命中 ⇒ `409 automation_reference_conflict` + `details.rule_ids`（可附 `project_ids`）。通过后置 `archived_at_ms`，清理**所有项目**的选择明细（递增受影响项目 selection revision，写清理审计），保留 `field_values` / `field_events` 供历史与审计；活跃读面不再返回，不能再写值 / 新选择。全局字段被规则引用时，删除 / 归档口径与 0.6 删除状态 / 角色一致：宁可多拦，不静默改变规则语义；软删规则不挡，读不出引用 fail-closed。
+- `key` 全局唯一且改不得（`field_key_immutable`）；`label` trim 后非空且**活跃定义间全局唯一**（大小写 / 首尾空白变体冲突，库级部分唯一索引 `idx_field_defs_label_active`，归档后同名可重建；冲突 ⇒ 409 `field_label_conflict`，M1 已落 schema 与常量、M2 映射）；`value_type` 有值即锁（`field_type_locked`）；enum / validation 修改不得让现有值非法（409 `field_option_in_use` / `field_value_in_use`，`disabled=true` 的存量值不算非法）；`applies_to` 修改不得让已有选择或值失效（`field_entities_in_use`）；`required_at` 变更 / 必填范围扩大且存在 `mode=all` 项目 ⇒ `all_projects_impact_requires_ack`（§5.1）。全部在契约登记（`docs/contracts/api-v1.yaml` 的 409 说明）。
+- **错误码分面**：`unknown_field` 在**定义面**（`PATCH /v1/custom-fields/{fieldId}`、`archive`）是 404 `unknown_field`（`details.reason='custom_field_not_found'` / `'field_archived'`）；在**选择面**（`PUT .../fields/selection` 的 `field_keys`）是 400 `invalid_custom_field_config` + `details.reason='unknown_field'`（同一实现内统一，不混状态）。
+- **枚举选项 API 口径（M2 已落地）**：`POST /v1/custom-fields` 的 `enum_options` 缺 `id` 时由服务端生成稳定 `opt_<8 hex>`（`id` 字段内唯一）；`PATCH` **必须**用既有 `id` 引用要被改的选项（未知 id ⇒ 400 `invalid_field_definition`）；删除 / 改名被存量 `field_values` 引用的选项 ⇒ 409 `field_option_in_use`（`details.option_id` / `option_label` / `change` / `count` / `entity_ids` / `truncated`）；`disabled=true` 的选项存量值仍合法（只拦新写入）。
+- **归档（没有硬删除）**：先扫描**所有项目**未软删 automation 规则（条件 `issue.custom_fields.*` / `task.custom_fields.*` 与动作 `set_custom_field` 的 `field_key`）；命中 ⇒ `409 automation_reference_conflict` + `details.rule_ids`（可附 `project_ids`）。**读不出引用清单同样 fail-closed**：数据库错误或未软删规则的 `condition_json` / `actions_json` 非空 JSON 解析失败（或 `condition_json` 不是对象、`actions_json` 不是数组）⇒ 409 `automation_reference_conflict` + `details.reason='automation_reference_scan_failed'`，字段不归档（usage 读面降级为空清单、不 500，但归档路径绝不复用这个降级）。通过后置 `archived_at_ms`，清理**所有项目**的选择明细；**受影响项目 = 有该字段选择明细的 selected 项目 ∪ 所有 `mode=all` 项目**（all 项目无明细，但字段离开活跃可选集同样改变启用面）—— 逐个递增 `project_field_selections.revision` 并写 `field.project_selection_changed`（all 项目 `mode='all'` / `removed=[key]`，`after` 仍是 `all`），`affected_projects` 含它们；保留 `field_values` / `field_events` 供历史与审计；活跃读面不再返回，不能再写值 / 新选择。全局字段被规则引用时，删除 / 归档口径与 0.6 删除状态 / 角色一致：宁可多拦，不静默改变规则语义；软删规则不挡，读不出引用 fail-closed。
 
 ### 6.2 项目字段选择
 
@@ -304,8 +316,8 @@
 
 ### 6.5 上限
 
-- 活跃字段定义上限从「每项目 ≤ 50」改为**全局 ≤ 200**（全局一份词表，不再按项目计数；具体数值在 M2 契约登记）。
-- 单次批量写字段 ≤ 50；单次 `PUT .../fields/selection` 的 `field_keys` ≤ 200；`key` 形态 `^[a-z][a-z0-9_]{1,39}$`。
+- 活跃字段定义上限从「每项目 ≤ 50」改为**全局 ≤ 200**（全局一份词表，不再按项目计数）；已由 M2 落为常量 `CUSTOM_FIELD_LIMIT = 200`（`flow/commands.py`），超 ⇒ 400 `invalid_custom_field_config` + `details.reason='field_limit_exceeded'`（契约见 `POST /v1/custom-fields`）。
+- 单次批量写字段 ≤ 50；单次 `PUT .../fields/selection` 的 `field_keys` ≤ 200（M2 常量 `SELECTION_FIELD_KEYS_LIMIT = 200`，超 ⇒ 400 `invalid_custom_field_config` + `details.reason='too_many_field_keys'`）；`key` 形态 `^[a-z][a-z0-9_]{1,39}$`。
 - 单项目可选字段数不单独设限（受全局活跃定义数约束）。
 
 ---
@@ -314,15 +326,18 @@
 
 ### 7.1 全局定义（`/v1/custom-fields`）
 
-- `GET /v1/custom-fields`（全局读；默认只返回未归档；`include=archived=true` 可看归档；可带 `applies_to` 过滤；返回 definitions + revisions）。**始终返回完整全局定义，不按项目过滤**（与 `GET /v1/workflow` 同思路）。
+- `GET /v1/custom-fields`（全局读，**任意已认证**；默认只返回未归档；`include=archived` 可看归档；可带 `applies_to` 过滤；返回 `definitions` + `revisions`）。**始终返回完整全局定义，不按项目过滤**（与 `GET /v1/workflow` 同思路）。
+- `GET /v1/custom-fields/{fieldId}`（**任意已认证**；含已归档定义，带 `archived: true`；不存在 ⇒ 404 `unknown_field`，`details.reason='custom_field_not_found'`）。
+- `GET /v1/custom-fields/{fieldId}/usage`（**`workflow:manage`**，跨项目使用情况与定义写同一权限档；响应 `field_id` / `field_key` / `label` / `applies_to` / `archived` / `selected_projects` / `all_projects` / `values_count`（`issue` / `task` / `identity` / `total`）/ `automation_references`（`rule_ids` + `projects[].rule_ids`）；归档后仍可查且 `archived: true`；规则 JSON 损坏时读面降级为空引用、不 500）。
 - `POST /v1/custom-fields`（`workflow:manage`，`Idempotency-Key` + `If-Match: "rev=0"`）
 - `PATCH /v1/custom-fields/{fieldId}`（`workflow:manage`，`Idempotency-Key` + `If-Match`；同值 `changed=false`）
-- `POST /v1/custom-fields/{fieldId}/archive`（`workflow:manage`，`Idempotency-Key` + `If-Match`；跨全部项目扫描未软删 automation 规则 ⇒ `409 automation_reference_conflict` + `details.rule_ids`（附 `project_ids`））
+- `POST /v1/custom-fields/{fieldId}/archive`（`workflow:manage`，`Idempotency-Key` + `If-Match`；跨全部项目扫描未软删 automation 规则 ⇒ `409 automation_reference_conflict` + `details.rule_ids`（附 `project_ids`）；规则读不出来 / JSON 损坏同样 409 + `details.reason='automation_reference_scan_failed'`；响应 `field` / `affected_projects` / `revision` / `changed`）
+- 契约总览：`/v1/custom-fields` 族（目录 / 单条 / usage / archive）与 `/v1/projects/{projectId}/fields` 族共 **6 条 path / 8 个操作**，见 `docs/contracts/api-v1.yaml`。
 - **取消** v2 的 `POST /v1/projects/{projectId}/fields` 与 `PATCH /v1/projects/{projectId}/fields/{fieldId}`：定义只走 `/v1/custom-fields`。
 
 ### 7.2 项目字段选择
 
-- `GET /v1/projects/{projectId}/fields`（项目读，可见性同项目读，非成员 / 不存在 ⇒ 404 `project_not_found`）：
+- `GET /v1/projects/{projectId}/fields`（**项目读** `project:read`：成员可读，非成员 / 不存在 ⇒ 404 `project_not_found`）：
   - `selection`：头行（无头行 ⇒ `mode: selected` / `explicit: false` / `revision: 0`）；
   - `fields`：全局 `issue` / `task` / `both` 未归档字段逐项标 `selected` / `available` / `reason`（`not_selected` 等）；`identity` 字段**不出现**；
   - `unavailable_references`：本项目 automation 规则引用了未选择 / 已归档 / `applies_to` 错配字段的项（只暴露，不自动改规则；覆盖条件路径与 `set_custom_field` 动作）。
@@ -345,6 +360,7 @@
 ### 7.5 幂等与并发
 
 - 所有写接口要求 `Idempotency-Key`；重复请求返回首次结果，**不重复写 `field_events` 与 `domain_events`**。
+- M2 四个写命令（`create_custom_field` / `update_custom_field` / `archive_custom_field` / `set_project_field_selection`）的**幂等登记顺序**：认证 / 权限与必要 body 形状校验通过后**先登记 `Idempotency-Key`**，再做「已归档 / revision / 当前 key 状态 / 影响预警」等**可变状态**检查 —— 否则首次归档成功后再用同一 key 重放会撞上 `field_archived` 404 / `version_conflict` 409，而不是返回首次的 200 结果（含原 `affected_projects` / `revision`）。重放命中返回缓存结果、不新增 `field_events` / `domain_events`、不二次递增 selection revision；校验失败 / 冲突的请求会释放占位键（同一 key 修正后可重试）。
 - 批量写入以整个请求为一个幂等单元，不做逐字段幂等。
 - 值写入的并发冲突走 `expected_revisions`（§6.3）；定义写入与项目选择写入的并发冲突走 `If-Match`（§6.1 / §6.2）。
 
@@ -454,7 +470,7 @@
 |---|---|---|
 | D1 设计修订（文档） | 本文 v3 + [事件自动化](event-automation.md) selection-aware 修订 + [工作项状态与角色](work-item-status-and-roles.md) 全局字段配置权限一句 + ADR / README | D1 评审通过 |
 | M1 Schema / 类型核心 | 迁移 068（五表 + `field_values.source`）；legacy `project_field_defs` 按 key 全局合并 / 冲突 fail-closed + 项目选择回填；`flow/custom_fields.py` 11 类型校验 / 编码；选择表登记 / 清理；类型 / 迁移测试 | D1 |
-| M2 全局定义 + 项目选择 API | `/v1/custom-fields` 全局 CRUD / 归档；`GET /v1/projects/{id}/fields` 选择视图；`PUT .../fields/selection`（mode / field_keys / reason / If-Match / 幂等、`field_in_use`、key 校验、label 唯一冲突 `field_label_conflict`）；字段 usage API（引用 / 值计数）与 `mode=all` 影响预警（切 `all` 或排除字段前提示受影响项目与存量值）；`flow/field_selection.py` 单一读真源；契约与测试 | M1 |
+| M2 全局定义 + 项目选择 API | `/v1/custom-fields` 全局 CRUD / 归档；`GET /v1/projects/{id}/fields` 选择视图；`PUT .../fields/selection`（mode / field_keys / reason / If-Match / 幂等、`field_in_use`、key 校验、label 唯一冲突 `field_label_conflict`）；字段 usage API（引用 / 值计数）与 `mode=all` 影响预警（切 `all` 或排除字段前提示受影响项目与存量值）；`flow/field_selection.py` 单一读真源；契约与测试。**已落地口径**：6 条 path / 8 个操作（目录 / 单条 / usage / 原 archive / 项目字段视图 / 选择写面）；上限 `CUSTOM_FIELD_LIMIT = 200` 与 `SELECTION_FIELD_KEYS_LIMIT = 200`（§6.5 指向契约）；定义写错误码 `field_key_immutable` / `field_type_locked` / `field_entities_in_use` / `field_option_in_use` / `field_value_in_use` / `field_label_conflict` / `all_projects_impact_requires_ack`，`unknown_field` 定义面 404、选择面 400；`acknowledge_all_projects` 缺省 `false` 且必须 JSON 布尔（§5.1）；归档跨全部项目扫描（坏 JSON fail-closed → `automation_reference_scan_failed`）、受影响项目 = 有明细的 selected 项目 ∪ 所有 `mode=all` 项目（§6.1）；四写命令幂等登记先于可变状态检查（§7.5）；删项目清理测试（§2.5） | M1 |
 | M3 值 API / 读模型 / `required_at` | 全局 + 项目选择校验；值读写 / 清除 / history；详情 / 列表 `include=fields`；`required_at` 只对已选字段；权限 / 批量 / 幂等 / `expected_revisions` | M2 |
 | M4 事件 / 自动化 / doctor | 值事件 / 定义事件 / 选择事件；catalog；`custom_fields` 投影按 selection；refs / doctor F3 / F6（按项目 + 实体）；`set_custom_field`；全局归档冲突跨项目；selection 收窄 `unavailable_references` | M3 |
 | M5 过滤 / 排序 | `field.<key>` 过滤 + 数值 / 时间排序 + cursor scope，只对已选字段；未选字段稳定错误 | M3 |
