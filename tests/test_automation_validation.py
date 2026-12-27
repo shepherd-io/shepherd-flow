@@ -4,7 +4,8 @@
 
 覆盖：
 
-- 六个动作各一条 happy path + 未知动作 / 未知字段 / 缺必填 / 类型不符 / 超长 / 非法格式；
+- 七个动作的 happy path（0.7.1 · #260 M4b 加 ``set_custom_field``）+ 未知动作 /
+  未知字段 / 缺必填 / 类型不符 / 超长 / 非法格式；
 - 每个操作符一条合法叶子（结构校验）；
 - 边界：触发事件 20 / 21、动作 10 / 11、深度 5 / 6、节点 50 / 51、动作总序列化 ≤32KB；
 - 未知事件、非法 glob、未命中目录的 glob、未知顶层字段、缺失值；
@@ -290,12 +291,24 @@ def test_action_specs_expose_closed_set_and_schema():
         "append_task",
         "notify",
         "archive",
+        "set_custom_field",
     )
     for spec in specs:
         assert spec["description"]
         assert spec["params"]
         for param in spec["params"]:
-            assert param["type"] in {"string", "string_list"}
+            assert param["type"] in {"string", "string_list", "any"}
+    # 0.7.1 · #260 M4b：只有 set_custom_field.value 可空（null = 清除）
+    by_name = {spec["type"]: spec for spec in specs}
+    nullable = {
+        param["name"]
+        for spec in specs
+        for param in spec["params"]
+        if param.get("nullable")
+    }
+    assert nullable == {"value"}
+    assert actions_mod.get_action_spec("set_custom_field") is not None
+    assert by_name["set_custom_field"]["params"][1]["type"] == "any"
 
 
 def test_referenced_keys_helpers():

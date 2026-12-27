@@ -34,6 +34,7 @@ from shepherd.flow.automation_actions import (
     ACTION_APPEND_TASK,
     ACTION_ASSIGN,
     ACTION_NOTIFY,
+    ACTION_SET_CUSTOM_FIELD,
     ACTION_SET_TARGET_VERSION,
     ACTION_TRANSITION,
 )
@@ -41,6 +42,7 @@ from shepherd.flow.automation_actions import (
     referenced_role_keys as _action_role_keys,
 )
 from shepherd.flow.automation_condition import (
+    OP_CONTAINS,
     OP_EQ,
     OP_IN,
     OP_NE,
@@ -48,6 +50,7 @@ from shepherd.flow.automation_condition import (
     condition_paths,
     custom_field_key_of_path,
     custom_field_ref_of_path,
+    custom_field_value_type,
     role_key_of_path,
     validate_custom_field_literal,
 )
@@ -462,6 +465,35 @@ def _require_custom_field(
     return row
 
 
+def _validate_set_custom_field_value(
+    field_def: Any, *, value: Any, field: str, path: str
+) -> None:
+    """``set_custom_field.value`` 非空值的保存期校验（§8.4；复用条件 literal 同一入口）。
+
+    - ``value_type == 'multi_enum'``：整体必须是数组（否则按类型不符拒），逐项按选项校验
+      （禁用 / 枚举外的选项同样被拒）；值本身允许空数组（写入侧 ``validate_and_encode`` 同源）；
+    - 其它类型：单值 literal 校验（类型 / enum 禁用选项 / ``validation_json`` / ``datetime``
+      规范 UTC）。失败 reason 与条件叶子同一族（``custom_field_value_*`` /
+      ``custom_field_literal_not_canonical``），code 仍是 ``automation_rule_invalid``。
+    """
+    value_type = custom_field_value_type(field_def)
+    if value_type == "multi_enum" and not isinstance(value, (list, tuple)):
+        raise _fail(
+            "custom_field_value_type_mismatch",
+            f"{field}.value: multi_enum 字段的值必须是数组",
+            field=f"{field}.value",
+            path=path,
+            value_type=value_type,
+        )
+    validate_custom_field_literal(
+        field_def,
+        path=path,
+        op=OP_CONTAINS if value_type == "multi_enum" else OP_EQ,
+        value=value,
+        field=field,
+    )
+
+
 def validate_references(
     condition: Any,
     actions: Sequence[Mapping[str, Any]],
@@ -508,10 +540,11 @@ def validate_references(
         if not isinstance(action, Mapping):
             continue
         field = f"actions[{index}]"
-        # ``set_custom_field`` 的 ``field_key``（M4b 接点）：落点实体来自触发事件
+        # ``set_custom_field`` 的 ``field_key``（M4b）：落点实体来自触发事件
         action_field_key = str(action.get("field_key") or "").strip()
+        action_field_def: Any = None
         if action_field_key:
-            _require_custom_field(
+            action_field_def = _require_custom_field(
                 checker,
                 project_id,
                 action_field_key,
@@ -520,6 +553,19 @@ def validate_references(
                 path="",
             )
         action_type = action.get("type")
+        if (
+            action_type == ACTION_SET_CUSTOM_FIELD
+            and action_field_def is not None
+            and action.get("value") is not None
+        ):
+            # ``value: null`` = 清除（合法，不校验 literal）；非空值按字段类型 / 选项 /
+            # validation_json / datetime 规范 UTC 走同一入口（M4b，§8.4）。
+            _validate_set_custom_field_value(
+                action_field_def,
+                value=action.get("value"),
+                field=field,
+                path=f"{field}.value",
+            )
         if action_type == ACTION_TRANSITION:
             to_status = str(action.get("to_status") or "")
             if not checker.status_exists(to_status):

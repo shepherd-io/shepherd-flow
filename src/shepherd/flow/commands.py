@@ -285,6 +285,9 @@ _IDEM_PATH = {
     # 0.7.1 · #260 M3 · 自定义字段值（Issue / Task 值写面）
     "set_custom_field_values": "flow.commands.set_custom_field_values",
     "clear_custom_field_value": "flow.commands.clear_custom_field_value",
+    # 0.7.1 · #260 M4b · 自动化主体写自定义字段值（按落点实体二选一）
+    "set_issue_custom_field": "flow.commands.set_issue_custom_field",
+    "set_task_custom_field": "flow.commands.set_task_custom_field",
     # 0.7.0 · #432 M1 · 事件自动化规则配置（创建 / 修改 / 软删）
     "create_automation_rule": "flow.commands.create_automation_rule",
     "update_automation_rule": "flow.commands.update_automation_rule",
@@ -520,6 +523,24 @@ _REQUIRED_TABLES = {
         "project_field_selections",
         "project_members",
         "domain_events",
+    ),
+    # 0.7.1 · #260 M4b · 自动化主体写值（规则是它的授权来源 ⇒ automation_rules 必在；
+    # 自动化不继承项目角色 ⇒ 不要求 project_members）
+    "set_issue_custom_field": (
+        "field_defs",
+        "field_values",
+        "field_events",
+        "project_field_selections",
+        "domain_events",
+        "automation_rules",
+    ),
+    "set_task_custom_field": (
+        "field_defs",
+        "field_values",
+        "field_events",
+        "project_field_selections",
+        "domain_events",
+        "automation_rules",
     ),
     # 0.7.0 · #432 M1 · 事件自动化规则配置（表由 067 建）
     "create_automation_rule": ("automation_rules", "domain_events"),
@@ -22946,6 +22967,81 @@ def set_custom_field_values(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+def _clear_field_value_rows(
+    work: sqlite3.Connection,
+    *,
+    field_def: sqlite3.Row,
+    key_s: str,
+    entity: dict[str, Any],
+    project_id: str,
+    subject: subjects.Subject,
+    source: str,
+    request_id: str,
+    idempotency_key: str,
+    now: int,
+) -> dict[str, Any]:
+    """删值行 + ``clear`` 值事件 + 领域事件（同一事务；clear 两个入口共用）。
+
+    调用方：人类值 API ``DELETE .../fields/{key}``（:func:`clear_custom_field_value`）与
+    自动化 ``set_custom_field`` 的 ``value=null`` 分支（:func:`_set_automation_custom_field`）。
+    返回该字段的结果条目 ``{value, revision, changed}``；本来没有值 ⇒ ``changed=False``
+    （不写任何事件，revision 归 0 口径；§6.3 的加一歧义）。
+    """
+    entity_kind = str(entity["entity_type"])
+    entity_id = str(entity["id"])
+    field_id = str(field_def["field_id"])
+    row = work.execute(
+        "SELECT value_json, revision FROM field_values"
+        " WHERE field_id = ? AND entity_type = ? AND entity_id = ?",
+        (field_id, entity_kind, entity_id),
+    ).fetchone()
+    if row is None:
+        return {"value": None, "revision": 0, "changed": False}
+    old_json = str(row["value_json"] or "")
+    new_revision = int(row["revision"] or 0) + 1
+    work.execute(
+        "DELETE FROM field_values WHERE field_id = ? AND entity_type = ? AND entity_id = ?",
+        (field_id, entity_kind, entity_id),
+    )
+    _field_event_append(
+        work,
+        field_id=field_id,
+        action="clear",
+        entity_type=entity_kind,
+        entity_id=entity_id,
+        old_value_json=old_json,
+        new_value_json="",
+        subject=subject,
+        request_id=request_id,
+        now_ms=now,
+        source=source,
+    )
+    _emit(
+        work,
+        _FIELD_VALUE_EVENT_ACTIONS.get(entity_kind)
+        or f"{entity_kind}.custom_field_changed",
+        entity_kind,
+        entity_id,
+        subject=subject,
+        project_id=project_id,
+        payload={
+            "field_id": field_id,
+            "field_key": key_s,
+            "value_type": str(field_def["value_type"] or ""),
+            "old_value": _safe_decode(field_def, old_json) if old_json else None,
+            "new_value": None,
+            "value_revision": new_revision,
+            "cleared": True,
+            "source": source,
+            "request_id": request_id,
+        },
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        now_ms=now,
+    )
+    return {"value": None, "revision": new_revision, "changed": True}
+
+
 def clear_custom_field_value(
     credential: subjects.Credential | None,
     *,
@@ -23013,86 +23109,244 @@ def clear_custom_field_value(
                         field_key=key_s,
                     )
                 )
-            field_id = str(field_def["field_id"])
-            row = work.execute(
-                "SELECT value_json, revision FROM field_values"
-                " WHERE field_id = ? AND entity_type = ? AND entity_id = ?",
-                (field_id, entity_kind, str(entity["id"])),
-            ).fetchone()
-            if row is None:
-                result = CommandResult(
-                    True,
-                    "",
-                    200,
-                    {
-                        "fields": {
-                            key_s: {"value": None, "revision": 0, "changed": False}
-                        },
-                        "changed": False,
-                    },
-                    revision=None,
-                )
-                _idem_finish(work, credential, idem, result)
-                return result
-            old_json = str(row["value_json"] or "")
-            new_revision = int(row["revision"] or 0) + 1
-            source = _value_write_source(subject)
-            work.execute(
-                "DELETE FROM field_values WHERE field_id = ? AND entity_type = ? AND entity_id = ?",
-                (field_id, entity_kind, str(entity["id"])),
-            )
-            _field_event_append(
+            entry = _clear_field_value_rows(
                 work,
-                field_id=field_id,
-                action="clear",
-                entity_type=entity_kind,
-                entity_id=str(entity["id"]),
-                old_value_json=old_json,
-                new_value_json="",
-                subject=subject,
-                request_id=request_id,
-                now_ms=now,
-                source=source,
-            )
-            _emit(
-                work,
-                _FIELD_VALUE_EVENT_ACTIONS.get(entity_kind)
-                or f"{entity_kind}.custom_field_changed",
-                entity_kind,
-                str(entity["id"]),
-                subject=subject,
+                field_def=field_def,
+                key_s=key_s,
+                entity=entity,
                 project_id=project_id,
-                payload={
-                    "field_id": field_id,
-                    "field_key": key_s,
-                    "value_type": str(field_def["value_type"] or ""),
-                    "old_value": _safe_decode(field_def, old_json) if old_json else None,
-                    "new_value": None,
-                    "value_revision": new_revision,
-                    "cleared": True,
-                    "source": source,
-                    "request_id": request_id,
-                },
+                subject=subject,
+                source=_value_write_source(subject),
                 request_id=request_id,
                 idempotency_key=idempotency_key,
-                now_ms=now,
+                now=now,
             )
             result = CommandResult(
                 True,
                 "",
                 200,
-                {
-                    "fields": {
-                        key_s: {"value": None, "revision": new_revision, "changed": True}
-                    },
-                    "changed": True,
-                },
+                {"fields": {key_s: entry}, "changed": bool(entry["changed"])},
                 revision=None,
             )
             _idem_finish(work, credential, idem, result)
             return result
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+#: 自动化主体写自定义字段值的 ``source``（§3.4；issue / task 可用，identity 不接受）。
+_AUTOMATION_VALUE_SOURCE = "automation"
+
+
+def _resolve_automation_field(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    entity_type: str,
+    key: str,
+) -> tuple[sqlite3.Row | None, CommandResult | None]:
+    """自动化写字段的可用性判据（§8.4）：「全局未归档 + ``applies_to`` 覆盖落点 + 本项目已选择」。
+
+    🔴 与人类值 API 的 :func:`field_values.usable_field` 差一件事：**不判可见性**
+    （``visibility=managers`` 也不挡自动化）。自动化主体不是项目成员、不继承项目角色，
+    设计 §8.4 定的判据只有「规则动作授权 + 类型校验 + 字段活跃性 + 项目已选择」；
+    ``editable_roles_json`` / ``visibility`` 是**人类成员**口径，不套用于自动化。
+    判据本身与 :func:`field_selection.reference_reason` 同源（fail-closed：读失败 ⇒
+    按未知字段）。
+    """
+    reason = field_selection.reference_reason(conn, project_id, key, entity_type)
+    if not reason:
+        row = field_selection.active_field_by_key(conn, key)
+        if row is not None:
+            return row, None
+        reason = field_selection.REASON_UNKNOWN_FIELD
+    if reason == field_selection.REASON_UNKNOWN_FIELD:
+        return None, _field_value_fail(
+            CODE_UNKNOWN_FIELD,
+            400,
+            f"未知字段：{key}",
+            reason=reason,
+            field_key=key,
+        )
+    return None, _field_value_fail(
+        CODE_FIELD_NOT_SELECTED_IN_PROJECT,
+        400,
+        f"字段在本项目不可用：{key}（{reason}）",
+        reason=reason,
+        field_key=key,
+    )
+
+
+def _set_automation_custom_field(
+    credential: subjects.Credential | None,
+    *,
+    command: str,
+    entity_type: str,
+    entity_id: str,
+    field_key: str,
+    value: Any,
+    request_id: str,
+    idempotency_key: str,
+    conn: sqlite3.Connection | None,
+    path: str | None,
+    now_ms: int | None,
+) -> CommandResult:
+    """``set_issue_custom_field`` / ``set_task_custom_field`` 的共用实现（0.7.1 · #260 M4b）。"""
+    key_s = str(field_key or "").strip()
+    if not key_s:
+        return _fail(CODE_INVALID_ARGUMENT, "field_key 必填", field="field_key")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, command)
+            if broken is not None:
+                return broken
+            entity, entity_error = _value_entity_ref(work, entity_type, entity_id)
+            if entity_error is not None:
+                return entity_error
+            assert entity is not None
+            project_id = str(entity.get("project_id") or "")
+            # 自动化凭据走 automation_principal.verify（窄白名单）；人类 / 智能体凭据走到
+            # 普通分支会因为 ``issue:set_custom_field`` 不在 authz.ACTION_MIN_ROLE 里被
+            # ``unknown_action`` 拒（fail closed）—— 人类值 API 的 editable_roles 收窄不受影响。
+            subject = _verify(
+                credential,
+                work,
+                now_ms=now,
+                project_id=project_id,
+                action=f"{entity_type}:set_custom_field",
+            )
+            if not subject.verified:
+                return _from_subject(subject)
+            body = {
+                "entity_type": entity_type,
+                "entity_id": str(entity["id"]),
+                "field_key": key_s,
+                "value": value,
+            }
+            idem, early, fail = _idem_guard(work, credential, command, body, idempotency_key)
+            if early is not None:
+                return early
+            field_def, field_error = _resolve_automation_field(
+                work, project_id=project_id, entity_type=entity_type, key=key_s
+            )
+            if field_error is not None:
+                return fail(field_error)
+            assert field_def is not None
+            if value is None:
+                entry = _clear_field_value_rows(
+                    work,
+                    field_def=field_def,
+                    key_s=key_s,
+                    entity=entity,
+                    project_id=project_id,
+                    subject=subject,
+                    source=_AUTOMATION_VALUE_SOURCE,
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now=now,
+                )
+                fields_out: dict[str, dict[str, Any]] = {key_s: entry}
+                changed = bool(entry["changed"])
+            else:
+                fields_out, changed, store_error = _store_field_values(
+                    work,
+                    subject=subject,
+                    entity=entity,
+                    items=[(key_s, field_def, value)],
+                    source=_AUTOMATION_VALUE_SOURCE,
+                    now=now,
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                )
+                if store_error is not None:
+                    return fail(store_error)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"fields": fields_out, "changed": changed},
+                revision=None,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def set_issue_custom_field(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str = "",
+    field_key: str = "",
+    value: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``issue:set_custom_field`` —— 自动化主体对 Issue 写（或清除）一个自定义字段值（§8.4）。
+
+    - 只服务自动化主体（``automation:<rule_id>`` 凭据 + grant）。人类 / 智能体走
+      :func:`set_custom_field_values` / :func:`clear_custom_field_value`
+      （``editable_roles_json`` 收窄照旧；本命令名不在 ``authz.ACTION_MIN_ROLE`` 里 ⇒ 人类
+      凭据走到 :func:`_verify` 的普通分支按 ``unknown_action`` 拒，fail closed）。
+    - 校验 / 写入全部复用值层同源实现（:func:`_store_field_values` /
+      :func:`_clear_field_value_rows`），不直接写 ``field_values`` / ``field_events`` /
+      ``domain_events``；``value=None`` 走清除（删行 + ``clear`` 事件 + 领域事件
+      ``cleared=true``），非空走 set；``source='automation'``；actor 是
+      ``automation:<rule_id>``（事件侧防环，不级联触发新规则）。
+    - 可用性在写事务内**再判一次**（字段未归档 + ``applies_to`` 覆盖落点 + 本项目已选择）
+      —— 规则保存之后字段可能被归档 / 移出选择 / 改 ``applies_to``。
+    - 幂等键来自 runner 的 run / action 边界（``automation:<run_id>:<index>``）；同事务写值 +
+      值事件 + 领域事件，失败整笔回滚不留半成品。
+    """
+    return _set_automation_custom_field(
+        credential,
+        command="set_issue_custom_field",
+        entity_type="issue",
+        entity_id=issue_id,
+        field_key=field_key,
+        value=value,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        conn=conn,
+        path=path,
+        now_ms=now_ms,
+    )
+
+
+def set_task_custom_field(
+    credential: subjects.Credential | None,
+    *,
+    task_id: str = "",
+    field_key: str = "",
+    value: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``task:set_custom_field`` —— 自动化主体对 Task 写（或清除）一个自定义字段值（§8.4）。
+
+    与 :func:`set_issue_custom_field` 同一实现（共用 :func:`_set_automation_custom_field`）；
+    仅落点实体不同：字段的 ``applies_to`` 必须覆盖 ``task`` 且本项目已选择。
+    """
+    return _set_automation_custom_field(
+        credential,
+        command="set_task_custom_field",
+        entity_type="task",
+        entity_id=task_id,
+        field_key=field_key,
+        value=value,
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        conn=conn,
+        path=path,
+        now_ms=now_ms,
+    )
 
 
 def _create_field_values(

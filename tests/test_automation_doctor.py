@@ -394,6 +394,37 @@ def test_task_prefix_condition_uses_task_entity(tmp_path):
     assert report["state"] == "ok", report
 
 
+def test_set_custom_field_action_reference_uses_trigger_landing(tmp_path):
+    """M4b：动作 ``set_custom_field.field_key`` 的落点由触发事件资源类型推导（doctor F6）。
+
+    ``task.appended`` 触发 + issue-only 字段 ⇒ 落点为 task ⇒ ``applies_to`` 错配点名；
+    同一字段换 Issue 侧触发 ⇒ 不点名。归档 / 未选同样走 F6 点名（M4a 的同一判据）。
+    """
+    path = _flow_db(tmp_path)
+    _setup_base(path)
+    _add_field_def(path, "size", applies_to="issue")
+    action = [{"type": "set_custom_field", "field_key": "size", "value": "L"}]
+    _insert_rule(path, trigger={"events": ["task.appended"]}, actions=action)
+    _mark_runner_healthy(path)
+    report = automation_inventory(str(path), now_ms=NOW_MS)
+    assert report["state"] == "warn", report
+    joined = "\n".join(report["problems"])
+    assert "dangling custom field 'size' [action (set_custom_field)]" in joined, joined
+    assert "applies_to does not cover task" in joined, joined
+
+    # 换 Issue 侧触发（落点 issue）⇒ 同一字段可用，不点名
+    sub = tmp_path / "issue-side"
+    sub.mkdir()
+    path2 = _flow_db(sub)
+    _setup_base(path2)
+    _add_field_def(path2, "size", applies_to="issue")
+    _insert_rule(path2, trigger={"events": ["story.created"]}, actions=action)
+    _mark_runner_healthy(path2)
+    ok = automation_inventory(str(path2), now_ms=NOW_MS)
+    assert ok["state"] == "ok", ok
+    assert not any("custom field" in p for p in ok["problems"]), ok
+
+
 def test_report_exposes_checked_at_ms(tmp_path):
     """文档 §13 的返回契约里有 ``checked_at_ms``（= 判据所用的 now）。"""
     path = _flow_db(tmp_path)

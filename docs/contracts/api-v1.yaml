@@ -6457,6 +6457,13 @@ paths:
           + 本项目已选择」，否则 `automation_rule_invalid`（`details.reason=custom_field_not_enabled`）；
           条件叶子另按字段 `value_type` 校验操作符闭集与 literal（enum 选项按 `label` 匹配、
           `disabled=true` 不得作新 literal、`validation_json`；`datetime` 需规范 UTC）。
+          0.7.1 · #260 M4b 起动作 `set_custom_field`（`{field_key, value}`，`value: null` = 清除）
+          的 `field_key` 同样要求「全局未归档 + `applies_to` 覆盖**落点实体** + 本项目已选择」——
+          落点由触发事件的资源类型推导（`task` ⇒ Task、Issue 侧 ⇒ Issue；混合 / 未登记事件按
+          「任一可选实体 + 已选」），非空 `value` 复用同一字面量校验（`multi_enum` 须为数组）；
+          不满足 ⇒ 仍 `automation_rule_invalid`（`details.reason` 为 `custom_field_not_enabled` /
+          `custom_field_value_type_mismatch` / `custom_field_value_not_allowed` /
+          `custom_field_literal_not_canonical` / `action_field_*`）。
         - **权限**：本项目 `workflow:manage`（最低 maintainer / owner，含智能体）；
           `acting_as` 的生效身份与 owner 天花板原样生效；非成员 404，developer /
           reporter 403 `forbidden_role`。
@@ -12519,7 +12526,7 @@ components:
           description: '条件 DSL；`{}` 或省略 = 恒真'
         actions:
           type: array
-          description: '1–10 个闭集动作（set_target_version / assign / transition / append_task / notify / archive）'
+          description: '1–10 个闭集动作（set_target_version / assign / transition / append_task / notify / archive / set_custom_field）'
           items: {type: object, additionalProperties: true}
 
     AutomationRuleUpdateInput:

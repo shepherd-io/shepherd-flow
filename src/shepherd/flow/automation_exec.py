@@ -62,6 +62,7 @@ from shepherd.flow import automation_errors as auto_errors
 from shepherd.flow import automation_principal as principal_model
 from shepherd.flow import automation_rules as rule_model
 from shepherd.flow import events as flow_events
+from shepherd.flow import field_selection
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import status_policy
 from shepherd.flow import task_lifecycle as task_lifecycle_store
@@ -191,6 +192,7 @@ def _command_failure(result: Any, action_type: str) -> ActionError:
         "reason",
         "failed_level",
         "field",
+        "field_key",
         "policy_key",
         "transition_key",
         "issue_id",
@@ -635,6 +637,94 @@ register_action(action_model.ACTION_NOTIFY, _run_notify)
 register_action(action_model.ACTION_ARCHIVE, _run_archive)
 
 
+# ── 0.7.1 · #260 M4b：set_custom_field ────────────────────────────────────
+
+
+def _custom_field_landing(
+    event: Mapping[str, Any], *, issue_id: str, task_id: str
+) -> tuple[str, str]:
+    """触发事件 ⇒ ``set_custom_field`` 落点 ``(entity_type, entity_id)``（§8.4）。
+
+    落点由**触发事件的资源类型**决定：``task`` ⇒ Task；Issue 侧（``issue`` / ``story``）⇒
+    Issue。其余资源类型（``delivery`` / ``version`` / ``project`` / 未知）推不出唯一落点 ⇒
+    fail closed（``automation_resource_unresolved``），不猜一个「随便哪个实体」。
+    """
+    resource_type = str(event.get("resource_type") or "").strip().lower()
+    resource_id = str(event.get("resource_id") or "").strip()
+    if resource_type == "task":
+        if task_id:
+            return "task", task_id
+    elif resource_type in ("issue", "story"):
+        if issue_id:
+            return "issue", issue_id
+    else:
+        raise ActionError(
+            CODE_AUTOMATION_RESOURCE_UNRESOLVED,
+            f"set_custom_field 无法从事件资源类型推导落点：resource_type="
+            f"{resource_type or '-'}（只有 issue / task 侧事件支持）",
+            resource_type=resource_type,
+            resource_id=resource_id,
+        )
+    raise ActionError(
+        CODE_AUTOMATION_RESOURCE_UNRESOLVED,
+        f"set_custom_field 的落点实体不存在（resource_type={resource_type!r} "
+        f"resource_id={resource_id!r}）",
+        resource_type=resource_type,
+        resource_id=resource_id,
+    )
+
+
+def _run_set_custom_field(ctx: ActionContext, action: Mapping[str, Any]) -> dict[str, Any]:
+    """``set_custom_field``：按落点实体调 ``set_issue_custom_field`` / ``set_task_custom_field``。
+
+    - 落点由 ``ctx.event['resource_type']`` 推导（``task`` ⇒ Task；Issue 侧 ⇒ Issue）；
+    - 只走命令层（不直接写 ``field_values`` / ``field_events`` / ``domain_events``）：命令层在
+      同一事务内再判一次字段可用性（未归档 + ``applies_to`` 覆盖落点 + 项目已选择）与值的
+      类型 / 枚举 / ``validation_json``；任何一项不满足 ⇒ 动作失败、整笔回滚（不部分写）；
+    - ``value: null`` ⇒ 清除（删行 + ``clear`` 值事件 + 领域事件 ``cleared=true``）；
+    - 写值 ``source='automation'``，actor 是 ``automation:<rule_id>`` ⇒ 事件不级联触发规则。
+    """
+    from shepherd.flow import commands as flow_commands
+
+    entity_type, entity_id = _custom_field_landing(
+        ctx.event, issue_id=ctx.issue_id, task_id=ctx.task_id
+    )
+    field_key = str(action.get("field_key") or "").strip()
+    value = action.get("value")
+    credential = _credential(ctx, action_model.ACTION_SET_CUSTOM_FIELD)
+    common: dict[str, Any] = {
+        "field_key": field_key,
+        "value": value,
+        "idempotency_key": _idempotency_key(ctx),
+        "conn": ctx.conn,
+        "now_ms": ctx.now_ms,
+    }
+    if entity_type == "task":
+        result = flow_commands.set_task_custom_field(credential, task_id=entity_id, **common)
+    else:
+        result = flow_commands.set_issue_custom_field(credential, issue_id=entity_id, **common)
+    if not result.ok:
+        raise _command_failure(result, action_model.ACTION_SET_CUSTOM_FIELD)
+    data = result.data if isinstance(result.data, dict) else {}
+    entry = (data.get("fields") or {}).get(field_key)
+    entry = entry if isinstance(entry, dict) else {}
+    return {
+        "type": action_model.ACTION_SET_CUSTOM_FIELD,
+        "ok": True,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "field_key": field_key,
+        "cleared": value is None,
+        "value": entry.get("value"),
+        "value_revision": int(entry.get("revision") or 0),
+        "source": "automation",
+        **_result_summary(result),
+    }
+
+
+register_action(action_model.ACTION_SET_CUSTOM_FIELD, _run_set_custom_field)
+
+
 # ── 分发接口 ─────────────────────────────────────────────────────────────
 
 
@@ -779,6 +869,46 @@ def plan_action(
             plan["detail"] = (
                 f"Issue 状态 {status_now} 提前归档需要人类授权（自动化只能自动归档 done）"
             )
+            return plan
+        return plan
+    if action_type == action_model.ACTION_SET_CUSTOM_FIELD:
+        # 只读预判：落点（触发事件资源类型）+ 字段可用性（未归档 / applies_to / 项目选择）
+        resolved_issue, resolved_task = context_model.resolve_resource(conn, event)
+        plan["field_key"] = str(action.get("field_key") or "").strip()
+        plan["cleared"] = action.get("value") is None
+        try:
+            entity_type, entity_id = _custom_field_landing(
+                event,
+                issue_id=issue_id or resolved_issue,
+                task_id=str(resolved_task or ""),
+            )
+        except ActionError as exc:
+            plan["executable"] = False
+            plan["reason"] = exc.code
+            plan["detail"] = exc.message
+            plan["details"] = dict(exc.details)
+            return plan
+        plan["entity_type"] = entity_type
+        plan["target_id"] = entity_id
+        field_key = str(action.get("field_key") or "").strip()
+        reason = field_selection.reference_reason(
+            conn, project_id, field_key, entity_type
+        )
+        if reason:
+            plan["executable"] = False
+            plan["reason"] = (
+                "unknown_field"
+                if reason == field_selection.REASON_UNKNOWN_FIELD
+                else "field_not_selected_in_project"
+            )
+            plan["detail"] = (
+                f"字段 {field_key!r} 在项目 {project_id} 的 {entity_type} 落点不可用（{reason}）"
+            )
+            plan["details"] = {
+                "reason": reason,
+                "field_key": field_key,
+                "entity_type": entity_type,
+            }
             return plan
         return plan
     plan["project_id"] = project_id
