@@ -203,6 +203,40 @@ POST /api/v1/messages/to          Authorization: Bearer <发送方 agent_key>
 
 解析顺序：uid → handle → 别名表。**不查 display_name**；查不到就 404 并附一句「用 uid 或 handle 寻址」。
 
+### 6.2 集合读面与授权边界（项目范围身份枚举）
+
+身份读面此前只有点读（`GET /v1/identities/{uid}`）、批量解析（`POST /v1/identities/resolve`）
+与外部解析（`GET /v1/identities/lookup`）—— **没有集合枚举**。补的是**项目范围**的枚举，
+不是整库目录：`GET /v1/identities`（无项目范围）**不存在**，整库目录需要一个尚不存在的
+系统级授权模型，属另一件事。
+
+```
+GET /v1/projects/{projectId}/identities?kind=&status=&limit=&cursor=
+```
+
+- **只返回该项目的当前有效成员**（`project_members.revoked_at_ms IS NULL`）：先按
+  `project_members` 既有 keyset `(granted_at_ms, id)` 取一页，再**批量**取身份投影 ——
+  身份账本与 `flow.db` 分库，**不能跨库 JOIN**。单次请求最多扫描 200 个成员行（扫描
+  上限），整窗一次批量投影（查询次数不随条目数增长）。
+- **权限复用 `project:read`**（与 `/v1/projects/{projectId}/members` 同一口径）：非成员、
+  项目不存在 ⇒ 404 `project_not_found`，两者响应逐字相同（不泄露存在性）。不新造
+  `identity:read`、不新造 platform-admin。
+- **条目形状**：`GET /v1/identities/{uid}` 的投影（含可见 `attributes`）+ `project_role`
+  （当前有效成员角色）。成员在 `project_members` 里但账本还没有行的，照旧出现
+  （`exists:false` 最小投影 + `project_role`）。**不返回** `last_seen_at` —— 内核目前
+  也不记录任何「最新认证活动」，加列 + 认证热路径写库是另一件事。
+- **查询参数闭集** `limit` / `cursor` / `kind` / `status`（未知参数 400
+  `unknown_parameter`；`offset` 400 `offset_not_supported`）。`kind` 只认 `human` /
+  `agent`（`app` 等其余取值 400 `invalid_kind`）；`status` 只认身份账本的合法枚举
+  `active` / `disabled`（其余 400 `invalid_status`）；空值等同不过滤。
+- **游标**：签名 scope 绑定 `(projectId, viewer_uid, kind, status)` —— 跨项目 / 跨主体 /
+  换过滤条件复用游标 ⇒ 400 `invalid_cursor`。过滤 `kind` / `status` 命中率低或扫描窗口
+  用尽时，页可能不足 `limit`（可为空）并照旧带 `next_cursor`：按游标继续翻即可，
+  不重复、不漏行；`next_cursor` 为 null 才是真的翻完。
+
+验证：`tests/test_api_project_identities.py`；契约见
+[api-v1.yaml](../contracts/api-v1.yaml) 的 `/v1/projects/{projectId}/identities`。
+
 ---
 
 ## 七、客户端
