@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -27,9 +28,12 @@ from typing import Any
 
 import pytest
 
+from shepherd.flow import automation_actions as actions_mod
 from shepherd.flow import automation_condition as cond_mod
 from shepherd.flow import automation_context as ctx_mod
+from shepherd.flow import automation_errors as errors_mod
 from shepherd.flow import automation_events as events_mod
+from shepherd.flow import automation_principal as principal_mod
 from shepherd.flow import automation_runner as runner_mod
 from shepherd.flow import commands, subjects
 from tests import _flow_foundation_db as fx
@@ -657,3 +661,418 @@ def test_new_logic_ignores_legacy_project_field_defs(world: World) -> None:
     world.conn.commit()
     assert checker.custom_field_enabled(PRJ, "size", "issue") is True
     assert _save(world, "issue.custom_fields.size").ok
+
+
+# ══ 5. 0.7.1 · #260 M4b —— set_custom_field 动作 ═══════════════════════════════
+
+
+def _cf(key: str, value: Any) -> dict[str, Any]:
+    return {"type": "set_custom_field", "field_key": key, "value": value}
+
+
+def _value_row(world: World, entity_type: str, entity_id: str, key: str):
+    return world.conn.execute(
+        "SELECT v.* FROM field_values v JOIN field_defs d ON d.field_id = v.field_id"
+        " WHERE v.entity_type = ? AND v.entity_id = ? AND d.key = ?",
+        (entity_type, entity_id, key),
+    ).fetchone()
+
+
+def _field_events(world: World, entity_id: str, key: str) -> list[sqlite3.Row]:
+    return world.conn.execute(
+        "SELECT e.* FROM field_events e JOIN field_defs d ON d.field_id = e.field_id"
+        " WHERE e.entity_id = ? AND d.key = ? AND e.action IN ('set','clear')"
+        " ORDER BY e.event_id ASC",
+        (entity_id, key),
+    ).fetchall()
+
+
+def _runs(world: World) -> list[sqlite3.Row]:
+    return world.conn.execute(
+        "SELECT * FROM automation_runs ORDER BY started_at_ms ASC, id ASC"
+    ).fetchall()
+
+
+def _value_payloads(world: World, action: str) -> list[dict[str, Any]]:
+    rows = world.conn.execute(
+        "SELECT payload_json FROM domain_events WHERE action = ? ORDER BY id ASC", (action,)
+    ).fetchall()
+    return [json.loads(row["payload_json"]) for row in rows]
+
+
+def test_set_custom_field_action_spec_and_static_validation() -> None:
+    """动作目录第 7 项：``{field_key, value}``；``value`` 是唯一可空参数（null = 清除）。"""
+    spec = actions_mod.get_action_spec(actions_mod.ACTION_SET_CUSTOM_FIELD)
+    assert spec is not None and spec.action == "set_custom_field"
+    assert [p.name for p in spec.params] == ["field_key", "value"]
+    assert spec.params[0].type == "string" and spec.params[0].nullable is False
+    assert spec.params[1].type == "any" and spec.params[1].nullable is True
+    assert actions_mod.ACTION_SET_CUSTOM_FIELD in actions_mod.ACTION_TYPES
+    assert len(actions_mod.ACTION_TYPES) == 7
+
+    ok = actions_mod.validate_action(_cf("size", "L"), index=0)
+    assert ok == {"type": "set_custom_field", "field_key": "size", "value": "L"}
+    cleared = actions_mod.validate_action(_cf("size", None), index=0)
+    assert "value" in cleared and cleared["value"] is None
+    for value in (0, True, 3.5, ["a"], {"k": "v"}):
+        assert actions_mod.validate_action(_cf("size", value))["value"] == value
+
+    def reason(raw: dict[str, Any]) -> str:
+        with pytest.raises(errors_mod.AutomationRuleError) as caught:
+            actions_mod.validate_action(raw, index=0)
+        return caught.value.reason
+
+    assert reason({"type": "set_custom_field", "field_key": "size"}) == "missing_action_field"
+    assert reason({"type": "set_custom_field", "value": "L"}) == "missing_action_field"
+    assert (
+        reason({"type": "set_custom_field", "field_key": "size", "value": "L", "issue_id": "i"})
+        == "unknown_action_field"
+    )
+    assert reason(_cf("", "L")) == "action_field_empty"
+    assert reason(_cf("a" * 41, "L")) == "action_field_too_long"
+    assert reason(_cf("Bad-Key", "L")) == "action_field_invalid"
+    assert reason(_cf("a", "L")) == "action_field_invalid"  # 至少 2 字符
+    assert reason(_cf("size", 1) | {"field_key": 5}) == "action_field_type_mismatch"
+    # 体积上限：超长 value 撑爆 actions_json 32KB 上限
+    with pytest.raises(errors_mod.AutomationRuleError) as caught:
+        actions_mod.validate_actions([_cf("size", "x" * 40000)])
+    assert caught.value.reason == "actions_too_large"
+
+
+def test_set_custom_field_save_checks_landing_entity_and_selection(world: World) -> None:
+    """保存期：落点 = 触发事件资源类型（issue / task）；未知 / 未选 / 归档 / 错配 ⇒ 拒。"""
+    _field(world, "issue_only", applies_to="issue")
+    _field(world, "task_only", applies_to="task")
+    _field(world, "both_f", applies_to="both")
+    _field(world, "unselected", applies_to="issue", select=False)
+    _field(world, "arch", applies_to="issue")
+    world.conn.execute("UPDATE field_defs SET archived_at_ms = 1 WHERE key = 'arch'")
+    world.conn.commit()
+
+    def save(events: list[str], key: str, value: Any = "L"):
+        return _rule(world, events=list(events), actions=[_cf(key, value)])
+
+    # Issue 侧事件（story.created / issue.custom_field_changed）⇒ 落点 issue
+    assert save(["story.created"], "issue_only").ok
+    assert save(["story.created"], "both_f").ok
+    assert save(["issue.custom_field_changed"], "issue_only").ok
+    bad = save(["story.created"], "task_only")
+    assert not bad.ok and bad.code == "automation_rule_invalid"
+    assert bad.data["reason"] == "custom_field_not_enabled"
+    for key in ("unselected", "arch", "nope"):
+        res = save(["story.created"], key)
+        assert not res.ok and res.code == "automation_rule_invalid", (key, res.data)
+    # Task 侧事件 ⇒ 落点 task
+    assert save(["task.custom_field_changed"], "task_only").ok
+    assert save(["task.custom_field_changed"], "both_f").ok
+    bad_task = save(["task.custom_field_changed"], "issue_only")
+    assert not bad_task.ok and bad_task.data["reason"] == "custom_field_not_enabled"
+    # 混合触发（issue + task 事件）⇒ 不细分落点：任一可选实体 + 已选即可
+    assert save(["task.custom_field_changed", "story.created"], "issue_only").ok
+    assert save(["task.custom_field_changed", "story.created"], "task_only").ok
+    assert not save(["task.custom_field_changed", "story.created"], "unselected").ok
+    # value: null 不校验字面量（清除合法）
+    assert save(["story.created"], "issue_only", None).ok
+
+
+def test_set_custom_field_save_validates_value_literal(world: World) -> None:
+    """保存期：值的类型 / enum 停用选项 / multi_enum 数组形态 / validation_json / datetime 规范 UTC。"""
+    _field(world, "points", value_type="integer", applies_to="issue")
+    _field(world, "size", applies_to="issue", validation_json={"max_length": 2})
+    env = _field(
+        world, "env", value_type="enum", applies_to="issue",
+        enum_options=[{"label": "生产"}, {"label": "开发"}],
+    )
+    tags = _field(
+        world, "tags", value_type="multi_enum", applies_to="issue",
+        enum_options=[{"label": "a"}, {"label": "b"}],
+    )
+    _field(world, "due", value_type="datetime", applies_to="issue")
+    # 停用 env 的「开发」与 tags 的「b」
+    for field, label in ((env, "开发"), (tags, "b")):
+        row = world.conn.execute(
+            "SELECT enum_json FROM field_defs WHERE field_id = ?", (field["field_id"],)
+        ).fetchone()
+        opts = json.loads(row["enum_json"] or "[]")
+        for o in opts:
+            if o["label"] == label:
+                o["disabled"] = True
+        world.conn.execute(
+            "UPDATE field_defs SET enum_json = ? WHERE field_id = ?",
+            (json.dumps(opts, ensure_ascii=False), field["field_id"]),
+        )
+    world.conn.commit()
+
+    def save(key: str, value: Any):
+        return _rule(world, events=["story.created"], actions=[_cf(key, value)])
+
+    assert save("points", 5).ok
+    bad = save("points", "five")
+    assert not bad.ok and bad.data["reason"] == "custom_field_value_type_mismatch"
+    assert save("size", "ab").ok
+    bad = save("size", "abc")
+    assert not bad.ok and bad.data["reason"] == "custom_field_value_not_allowed"
+    assert save("env", "生产").ok
+    bad = save("env", "开发")
+    assert not bad.ok and bad.data["reason"] == "custom_field_value_not_allowed"
+    assert not save("env", "不存在").ok
+    assert save("tags", ["a"]).ok
+    assert save("tags", []).ok
+    bad = save("tags", ["a", "b"]  )
+    assert not bad.ok and bad.data["reason"] == "custom_field_value_not_allowed"
+    bad = save("tags", "a")
+    assert not bad.ok and bad.data["reason"] == "custom_field_value_type_mismatch"
+    assert save("due", "2026-01-01T00:00:00.000Z").ok
+    bad = save("due", "2026-01-01T08:00:00+08:00")
+    assert not bad.ok and bad.data["reason"] == "custom_field_literal_not_canonical"
+
+
+def test_runner_set_custom_field_writes_value_and_events_on_issue(world: World) -> None:
+    """运行期：Issue 落点写值，``source='automation'``、actor=``automation:<rule_id>``、事件 payload 完整。"""
+    _runner(world).run_once()
+    _field(world, "size", applies_to="issue")
+    rule_id = _rule_ok(world, events=["story.created"], actions=[_cf("size", "L")])
+    issue_id = _issue(world)
+    stats = _runner(world).run_once()
+    assert stats["runs_succeeded"] == 1, _runs(world)
+    run = _runs(world)[-1]
+    assert run["status"] == "succeeded", dict(run)
+    entry = json.loads(run["actions_json"])[0]
+    assert entry["type"] == "set_custom_field" and entry["status"] == "succeeded", entry
+    result = entry["result"]
+    assert result["entity_type"] == "issue" and result["entity_id"] == issue_id
+    assert result["field_key"] == "size" and result["cleared"] is False
+    assert result["value"] == "L" and result["value_revision"] == 1
+    assert result["source"] == "automation"
+
+    row = _value_row(world, "issue", issue_id, "size")
+    assert row is not None
+    assert json.loads(row["value_json"]) == "L" and row["revision"] == 1
+    assert row["source"] == "automation" and row["updated_by"] == f"automation:{rule_id}"
+
+    events = _field_events(world, issue_id, "size")
+    assert len(events) == 1 and events[0]["action"] == "set"
+    assert events[0]["source"] == "automation"
+    assert events[0]["actor_uid"] == f"automation:{rule_id}"
+    assert events[0]["actor_kind"] == "automation"
+
+    payload = _value_payloads(world, "issue.custom_field_changed")[-1]
+    assert payload["field_key"] == "size" and payload["cleared"] is False
+    assert payload["old_value"] is None and payload["new_value"] == "L"
+    assert payload["value_revision"] == 1 and payload["source"] == "automation"
+    # 投影能读到自动化写入的值
+    proj = ctx_mod.issue_projection(world.conn, issue_id)
+    assert proj is not None and proj["custom_fields"]["size"] == "L"
+
+
+def test_runner_set_custom_field_null_clears_value(world: World) -> None:
+    """运行期 ``value: null`` ⇒ 清除（删行 + clear 值事件 + 领域事件 cleared=true）。"""
+    _runner(world).run_once()
+    _field(world, "size", applies_to="issue")
+    issue_id = _issue(world)
+    assert _set_values(world, "issue", issue_id, {"size": "L"}).ok
+    rule_id = _rule_ok(world, events=["issue.updated"], actions=[_cf("size", None)])
+    res = commands.update_issue(_dev(), issue_id=issue_id, title="清除触发")
+    assert res.ok, res.data
+    stats = _runner(world).run_once()
+    assert stats["runs_succeeded"] == 1, _runs(world)
+
+    assert _value_row(world, "issue", issue_id, "size") is None
+    events = _field_events(world, issue_id, "size")
+    assert [e["action"] for e in events] == ["set", "clear"]
+    assert events[-1]["source"] == "automation" and events[-1]["actor_uid"] == f"automation:{rule_id}"
+    payload = _value_payloads(world, "issue.custom_field_changed")[-1]
+    assert payload["cleared"] is True and payload["new_value"] is None
+    assert payload["old_value"] == "L" and payload["source"] == "automation"
+    assert payload["value_revision"] == 2
+    proj = ctx_mod.issue_projection(world.conn, issue_id)
+    assert proj is not None and "size" not in proj["custom_fields"]
+    run = _runs(world)[-1]
+    result = json.loads(run["actions_json"])[0]["result"]
+    assert result["cleared"] is True and result["value"] is None
+    assert result["value_revision"] == 2
+
+
+def test_runner_set_custom_field_lands_on_task_for_task_events(world: World) -> None:
+    """Task 侧事件（``task.appended``）⇒ 落点 Task（不是 Issue）；两条动作各自写一个字段。"""
+    _runner(world).run_once()
+    _field(world, "estimate", value_type="integer", applies_to="task")
+    _field(world, "both_f", applies_to="both")
+    issue_id = _issue(world)
+    _rule_ok(
+        world,
+        events=["task.appended"],
+        actions=[_cf("estimate", 5), _cf("both_f", "t")],
+    )
+    res = commands.append_task(_owner(), issue_id=issue_id, title="子任务")
+    assert res.ok, res.data
+    data = res.data if isinstance(res.data, dict) else {}
+    task_id = str(data.get("task_id") or "")
+    if not task_id and isinstance(data.get("task"), dict):
+        task_id = str(data["task"].get("id") or "")
+    assert task_id, data
+    stats = _runner(world).run_once()
+    assert stats["runs_succeeded"] == 1, _runs(world)
+
+    est = _value_row(world, "task", task_id, "estimate")
+    assert est is not None and json.loads(est["value_json"]) == 5
+    assert est["source"] == "automation"
+    both = _value_row(world, "task", task_id, "both_f")
+    assert both is not None and json.loads(both["value_json"]) == "t"
+    # Issue 侧没有被误写
+    assert _value_row(world, "issue", issue_id, "estimate") is None
+    assert _value_row(world, "issue", issue_id, "both_f") is None
+    payload = _value_payloads(world, "task.custom_field_changed")[-1]
+    assert payload["field_key"] == "both_f" and payload["source"] == "automation"
+
+
+def test_runner_set_custom_field_fails_closed_when_field_becomes_unavailable(world: World) -> None:
+    """规则保存后字段被移出选择 / 归档 / 改 applies_to / 收紧约束 ⇒ 运行期失败、零写入。"""
+    _runner(world).run_once()
+    _field(world, "f_unsel", applies_to="issue")
+    _field(world, "f_arch", applies_to="issue")
+    _field(world, "f_mismatch", applies_to="issue")
+    _field(world, "f_tight", applies_to="issue", validation_json={"max_length": 10})
+    rules = {}
+    for key in ("f_unsel", "f_arch", "f_mismatch", "f_tight"):
+        rules[key] = _rule_ok(world, events=["story.created"], actions=[_cf(key, "L")])
+    # 保存后篡改（模拟字段侧变化 / 并发）
+    _select(world, ["f_arch", "f_mismatch", "f_tight"], merge=False)  # f_unsel 被移出项目选择
+    world.conn.execute("UPDATE field_defs SET archived_at_ms = 1 WHERE key = 'f_arch'")
+    world.conn.execute("UPDATE field_defs SET applies_to = 'task' WHERE key = 'f_mismatch'")
+    world.conn.execute(
+        "UPDATE field_defs SET validation_json = ? WHERE key = 'f_tight'",
+        (json.dumps({"max_length": 0}),),
+    )
+    world.conn.commit()
+    issue_id = _issue(world)
+    stats = _runner(world).run_once()
+    assert stats["runs_succeeded"] == 0 and stats["runs_failed"] == 4, stats
+    for key in ("f_unsel", "f_arch", "f_mismatch", "f_tight"):
+        assert _value_row(world, "issue", issue_id, key) is None, key
+    runs_by_rule = {r["rule_id"]: r for r in _runs(world)}
+    for key in ("f_unsel", "f_arch", "f_mismatch"):
+        run = runs_by_rule[rules[key]]
+        assert run["status"] == "failed"
+        assert run["error_code"] == "field_not_selected_in_project", (key, dict(run))
+    tight = runs_by_rule[rules["f_tight"]]
+    assert tight["status"] == "failed"
+    assert tight["error_code"] == "field_value_not_allowed", dict(tight)
+    assert _field_events(world, issue_id, "f_tight") == []
+
+
+def test_automation_ignores_editable_roles_and_visibility(world: World) -> None:
+    """自动化授权不含 ``editable_roles_json`` / ``visibility``（§8.4）；人类按 editable_roles 照旧被拦。"""
+    _runner(world).run_once()
+    _field(world, "secret_note", applies_to="issue")
+    _field(world, "hidden", applies_to="issue", visibility="managers")
+    world.conn.execute(
+        "UPDATE field_defs SET editable_roles_json = ? WHERE key = 'secret_note'",
+        (json.dumps(["owner"]),),
+    )
+    world.conn.commit()
+    _rule_ok(
+        world,
+        events=["story.created"],
+        actions=[_cf("secret_note", "auto"), _cf("hidden", "auto-hidden")],
+    )
+    issue_id = _issue(world)
+    stats = _runner(world).run_once()
+    assert stats["runs_succeeded"] == 1, _runs(world)
+    row = _value_row(world, "issue", issue_id, "secret_note")
+    assert row is not None and json.loads(row["value_json"]) == "auto"
+    assert row["source"] == "automation"
+    hidden = _value_row(world, "issue", issue_id, "hidden")
+    assert hidden is not None and json.loads(hidden["value_json"]) == "auto-hidden"
+
+    # 人类 developer 不在 editable_roles → 仍被 400 field_readonly 拦（自动化口径不改人类口径）
+    human = _set_values(world, "issue", issue_id, {"secret_note": "human"})
+    assert not human.ok
+    assert human.code == "field_readonly", human.data
+    row = _value_row(world, "issue", issue_id, "secret_note")
+    assert json.loads(row["value_json"]) == "auto"
+
+
+def test_human_credential_cannot_call_automation_set_custom_field(world: World) -> None:
+    """人类 / 智能体凭据直接调 ``set_issue_custom_field`` ⇒ fail closed ``unknown_action``、零写入。"""
+    _field(world, "size", applies_to="issue")
+    issue_id = _issue(world)
+    for cred in (_owner(), _dev()):
+        res = commands.set_issue_custom_field(
+            cred, issue_id=issue_id, field_key="size", value="x",
+            idempotency_key=f"k-{uuid.uuid4().hex}",
+        )
+        assert not res.ok
+        assert res.code == "unknown_action", res.data
+    assert _value_row(world, "issue", issue_id, "size") is None
+    assert _field_events(world, issue_id, "size") == []
+
+
+def _principal_for(
+    world: World, rule_id: str, action_type: str, action: str, *, index: int = 0
+):
+    credential = principal_mod.credential_for(
+        rule_id, rule_revision=1, action_type=action_type, action_index=index
+    )
+    return principal_mod.verify(
+        credential, world.conn, now_ms=1000, project_id=PRJ, action=action
+    )
+
+
+def test_principal_allows_set_custom_field_commands_only(world: World) -> None:
+    """窄白名单：``issue:set_custom_field`` / ``task:set_custom_field`` 放行；其余动作/命令/无 grant 拒。"""
+    _field(world, "size", applies_to="issue")
+    rule_id = _rule_ok(world, events=["story.created"], actions=[_cf("size", "L")])
+    assign_rule = _rule_ok(
+        world, events=["story.created"], actions=[{"type": "assign", "assignee_uid": DEV}]
+    )
+    allowed = principal_mod.ALLOWED_COMMAND_ACTIONS[actions_mod.ACTION_SET_CUSTOM_FIELD]
+    assert allowed == frozenset({"issue:set_custom_field", "task:set_custom_field"})
+
+    for command in ("issue:set_custom_field", "task:set_custom_field"):
+        subject = _principal_for(world, rule_id, "set_custom_field", command)
+        assert subject.verified, subject.checks
+        assert subject.kind == "automation"
+
+    for command in ("", "issue:assign", "issue:gate_decide", "story:archive"):
+        subject = _principal_for(world, rule_id, "set_custom_field", command)
+        assert not subject.verified, command
+        assert subject.failed.details["reason"] == principal_mod.REASON_ACTION_NOT_ALLOWED
+
+    wrong_type = _principal_for(world, assign_rule, "assign", "issue:set_custom_field")
+    assert not wrong_type.verified
+    assert wrong_type.failed.details["reason"] == principal_mod.REASON_ACTION_NOT_ALLOWED
+
+    bare = subjects.Credential(
+        uid=f"automation:{rule_id}", key_label="k", verified=True
+    )
+    missing = principal_mod.verify(
+        bare, world.conn, now_ms=1000, project_id=PRJ, action="issue:set_custom_field"
+    )
+    assert not missing.verified
+    assert missing.failed.details["reason"] == principal_mod.REASON_GRANT_MISSING
+
+    undeclared = _principal_for(world, rule_id, "set_custom_field", "issue:set_custom_field", index=2)
+    assert not undeclared.verified
+    assert undeclared.failed.details["reason"] == principal_mod.REASON_ACTION_NOT_DECLARED
+
+
+def test_archiving_field_referenced_only_by_action_is_409(world: World) -> None:
+    """只被 ``set_custom_field.field_key`` 引用的字段归档 ⇒ 409 ``automation_reference_conflict``。"""
+    field = _field(world, "size", applies_to="issue")
+    rule_id = _rule_ok(world, events=["story.created"], actions=[_cf("size", "L")])
+    res = commands.archive_custom_field(
+        _owner(),
+        field_id=field["field_id"],
+        reason="归档",
+        expected_revision=field["revision"],
+        idempotency_key=f"k-{uuid.uuid4().hex}",
+    )
+    assert not res.ok
+    assert res.code == "automation_reference_conflict", res.data
+    assert res.data["rule_ids"] == [rule_id]
+    assert res.data["references"][0]["surface"] == "action"
+    row = world.conn.execute(
+        "SELECT archived_at_ms FROM field_defs WHERE field_id = ?", (field["field_id"],)
+    ).fetchone()
+    assert row["archived_at_ms"] is None

@@ -431,6 +431,15 @@ def _field_column(field_def: Any, name: str, default: Any = None) -> Any:
         return default
 
 
+def custom_field_value_type(field_def: Any) -> str:
+    """字段定义行的 ``value_type``（缺列 ⇒ 空串）。
+
+    公开的薄封装：``set_custom_field.value`` 的保存期校验（``automation_refs``）按
+    ``value_type`` 选择字面量校验形态（``multi_enum`` 整体数组 vs 其它单值）。
+    """
+    return str(_field_column(field_def, "value_type", "") or "")
+
+
 def _literal_detail(exc: Any) -> dict[str, Any]:
     """把 ``CustomFieldError.details`` 摊进 reason 载荷（不覆盖 reason / field）。"""
     out: dict[str, Any] = {"detail_code": str(getattr(exc, "code", "") or "")}
@@ -795,6 +804,7 @@ __all__ = [
     "condition_paths",
     "custom_field_key_of_path",
     "custom_field_ref_of_path",
+    "custom_field_value_type",
     "evaluate",
     "evaluate_with_reason",
     "role_key_of_path",

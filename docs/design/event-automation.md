@@ -8,7 +8,7 @@
 > [默认生命周期：状态、角色与迁移](work-item-status-and-roles.md)、
 > [迁移支持基线](migration-baseline.md)
 
-> **0.7.1 增补（#260 自定义字段 v3：全局定义 + 项目选择 · M4a 已落地 / M4b 待落地）**：`issue.custom_fields.<key>` 与 `task.custom_fields.<key>` 不再恒缺失（改由**全局** `field_defs` + `field_values` 按 `applies_to` 分实体投影，并叠加**本项目字段选择**）；`issue.custom_field_changed` / `task.custom_field_changed` 事件已登记并可触发规则（payload 带 `source`），`set_custom_field` 动作属 M4b 待落地；`automation_refs` 已覆盖两种条件前缀与动作参数的扫描；refs / doctor F6 已切到全局 `field_defs`，并同时校验 `applies_to` 与**项目是否选择**该字段（`custom_field_enabled(project_id, key, entity_type)`）；**全局字段归档跨全部项目扫规则**，项目选择收窄**不**自动禁规则（`unavailable_references` / doctor 点名 + 运行期 fail-closed）；identity 属性（§九）**不进** trigger 目录。真源见 [自定义字段（v3）](custom-fields.md) §八；本文对应处以「0.7.1」标注。0.7.0 现网行为以 §一 的落地状态为准。
+> **0.7.1 增补（#260 自定义字段 v3：全局定义 + 项目选择 · M4a / M4b 已落地）**：`issue.custom_fields.<key>` 与 `task.custom_fields.<key>` 不再恒缺失（改由**全局** `field_defs` + `field_values` 按 `applies_to` 分实体投影，并叠加**本项目字段选择**）；`issue.custom_field_changed` / `task.custom_field_changed` 事件已登记并可触发规则（payload 带 `source`），`set_custom_field` 动作（M4b）已可保存与执行；`automation_refs` 已覆盖两种条件前缀与动作参数的扫描；refs / doctor F6 已切到全局 `field_defs`，并同时校验 `applies_to` 与**项目是否选择**该字段（`custom_field_enabled(project_id, key, entity_type)`）；**全局字段归档跨全部项目扫规则**，项目选择收窄**不**自动禁规则（`unavailable_references` / doctor 点名 + 运行期 fail-closed）；identity 属性（§九）**不进** trigger 目录。真源见 [自定义字段（v3）](custom-fields.md) §八；本文对应处以「0.7.1」标注。0.7.0 现网行为以 §一 的落地状态为准。
 
 ## 一、范围与落地状态
 
@@ -85,19 +85,20 @@ M0 的交付物是**零行为变化**：迁移只加 4 张空表，没有任何�
   另含三条试点规则端到端（新 Issue 自动 target version；Task claimed 后 Issue start；
   Issue resolved 后 append_task + notify）。
 
-**0.7.1 增补（#260 自定义字段 v3 · M4a 已落地，M4b 待落地）**：
+**0.7.1 增补（#260 自定义字段 v3 · M4a / M4b 已落地）**：
 
-**状态（M4a 已落地，2026-12-27）**：条件投影、值事件目录 / 触发、refs / 规则保存 / doctor F6 切新表、
-全局字段归档跨项目冲突、选择收窄读面提示均已上线（`automation_context` / `automation_events` /
+**状态（M4a · M4b 已落地，2026-12-27）**：条件投影、值事件目录 / 触发、refs / 规则保存 / doctor F6
+切新表、全局字段归档跨项目冲突、选择收窄读面提示均已上线（`automation_context` / `automation_events` /
 `automation_condition` / `automation_refs` / `automation_doctor` / `field_selection`）。
-**仍待实施（M4b）**：`set_custom_field` 动作（保存 / 执行 + 自动化命令层 + `automation_principal`
-白名单）—— 本节下方「写入动作」与 §7.1 的同名条目仍是设计基线，refs / 归档扫描 / doctor 已先
-识别其 `field_key` 引用形态。
+**M4b 已落地**：`set_custom_field` 动作的保存 / 执行（`automation_actions` 第 7 项、`automation_refs`
+落点实体推导 + literal 校验、`automation_exec._run_set_custom_field` / `plan_action`）、自动化命令层
+`set_issue_custom_field` / `set_task_custom_field`（`commands.py`）、`automation_principal`
+窄白名单（`issue:set_custom_field` / `task:set_custom_field`）—— 口径见下方「写入动作」与 §7.1。
 
 - **条件投影落地（selection-aware）**：`issue.custom_fields.<key>` 与 `task.custom_fields.<key>` 由**全局** `field_defs` + `field_values` + 项目选择读并 decode，按 `applies_to` 分实体（issue 投影只含 `applies_to` 覆盖 `issue` 的字段，task 投影只含覆盖 `task` 的字段），且**只投影本项目已选择的字段**；缺失 / 归档 / **未选择** / 读失败 fail-closed；`visibility=managers` 运行时按缺失（投影按普通成员 `developer` 口径读，见 `automation_context.RUNTIME_FIELD_ROLE`）。0.7.0 现网 issue 侧恒为空映射（无取值存储）、`task_projection()` 尚无 `custom_fields` 键，详见
   [自定义字段（v3）](custom-fields.md) §8.3。
 - **值事件**：`issue.custom_field_changed` / `task.custom_field_changed` 已登记进事件目录并可触发规则（§4.1）；定义 / 选择事件仍不进目录。
-- **写入动作**：动作闭集**将**增加 `set_custom_field`（§7.1），属 M4b 待落地；本卡不实现写动作。
+- **写入动作**：动作闭集第 7 项 `set_custom_field`（§7.1，M4b 已落地）；写值只走命令层 `set_issue_custom_field` / `set_task_custom_field`，保存期与运行期都按「触发事件落点 + `applies_to` + 本项目已选择」校验；人类值 API 语义不变。
 - **引用校验 / 删除冲突切新表**：`automation_refs` 的 `custom_field_enabled(project_id, key, entity_type=...)` 与 doctor F6
   改读全局 `field_defs`（只认 `archived_at_ms IS NULL`），且同时校验 `applies_to` 与**项目选择**
   （另提供 `custom_field_definition` / `custom_field_reference_reason`）；归档被引用字段 ⇒
@@ -347,17 +348,33 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
 - `append_task`：`{title, description?, role_key?, assignee_uid?}` —— 追加一个 Task。
 - `notify`：`{recipient_uids, title, message}` —— 见 7.2。
 - `archive`：`{reason}` —— 归档 Issue（仍受归档守卫与完成条件约束）。
-- **`set_custom_field`（0.7.1 · #260 M4b，待落地）**：`{field_key, value}` —— 写事件
+- **`set_custom_field`（0.7.1 · #260 M4b，已落地）**：`{field_key, value}` —— 写事件
   对应 Issue / Task 的自定义字段值；`value: null` 表示**清除**（不另设
-  `clear_custom_field`）。参数闭集、长度限制；保存时校验字段全局存在 / 未归档 / 类型可接受，
-  按落点实体类型校验 `applies_to`（写到 Task 须含 `task`，写到 Issue 须含 `issue`），
-  且**本项目已选择该字段**；运行期**再次**校验（字段可能已变更 / 归档 / 被移出选择）；
-  走命令层 `set_issue_custom_field` / `set_task_custom_field`，不直接写表；
-  写值 `source='automation'`。
+  `clear_custom_field`）。参数闭集：`field_key` 必填（形态同字段 key：`^[a-z][a-z0-9_]{1,39}$`，
+  `is_valid_field_key` 同源）、`value` 必填但**可空**（`ParamSpec.nullable` / `type="any"`，
+  体积上限沿用 `actions_too_large` 的 32KB 口径）；未知键 / 缺键 / 空 key / 超长 / 形态不合法
+  在动作校验期拒（`unknown_action_field` / `missing_action_field` / `action_field_empty` /
+  `action_field_too_long` / `action_field_invalid`）。保存时校验字段全局存在 / 未归档 /
+  类型可接受，按落点实体类型校验 `applies_to`（写到 Task 须含 `task`，写到 Issue 须含 `issue`），
+  且**本项目已选择该字段**；落点由 `automation_refs.action_entity_type(trigger)` 从**触发事件
+  资源类型**推导（全 `issue` ⇒ `issue`、全 `task` ⇒ `task`；混合 / 未登记 ⇒ 空，按「任一可选
+  实体 + 已选」查）；不可用 ⇒ `automation_rule_invalid`（`details.reason=custom_field_not_enabled`）。
+  非空 `value` 走 `automation_condition.validate_custom_field_literal` 同一入口
+  （`multi_enum` 先判整体数组再按 `OP_CONTAINS` 逐项校验；类型 / enum 停用选项 / `validation_json`
+  / `datetime` 规范 UTC；reason 仍是 `custom_field_value_type_mismatch` /
+  `custom_field_value_not_allowed` / `custom_field_literal_not_canonical`）；`value: null` 不校验
+  字面量。运行期**再次**校验（字段可能已变更 / 归档 / 被改 `applies_to` / 被移出选择 ⇒ 命令层
+  `field_not_selected_in_project` / `unknown_field` / `field_value_*` 拒，runner 记动作与 run
+  失败、零写入）；
+  走命令层 `set_issue_custom_field` / `set_task_custom_field`（runner 按落点二选一），不直接写表；
+  同一事务写值 + 值事件 + 领域事件，`value: null` ⇒ 删行 + `clear` 值事件 + 领域事件
+  `cleared=true` / `new_value=null`；写值 `source='automation'`、`actor_uid=automation:<rule_id>`。
   `automation_principal.ALLOWED_COMMAND_ACTIONS` 加窄白名单
   `issue:set_custom_field` / `task:set_custom_field`；不新增权限档，自动化主体按规则
   启用授权，不继承项目角色，字段的 `editable_roles_json`（人类角色收窄）**不套用**于
-  自动化。执行后产生 `issue.custom_field_changed` / `task.custom_field_changed`（§4.1），
+  自动化（`visibility` 同样不挡）；人类 / 智能体凭据调这两个命令名不在
+  `authz.ACTION_MIN_ROLE` ⇒ `unknown_action` fail closed。执行后产生
+  `issue.custom_field_changed` / `task.custom_field_changed`（§4.1），
   `actor` 以 `automation:` 开头 ⇒ runner 不级联触发（§7.3 防环）。详见
   [自定义字段（v3）](custom-fields.md) §8.4。
 
@@ -562,6 +579,8 @@ python -m pytest tests/test_automation_m3_actions.py -q
 python -m pytest tests/test_automation_reference_conflict.py -q
 # M4（doctor F6 + 运维体检 + 验收/试点）
 python -m pytest tests/test_automation_doctor.py tests/test_automation_acceptance.py -q
+# 0.7.1 · #260 M4a/M4b（自定义字段事件 / 投影 / refs / F6 / set_custom_field）
+python -m pytest tests/test_custom_fields_automation.py -q
 bash scripts/check-docs.sh && bash scripts/prepush-redline-check.sh
 ```
 

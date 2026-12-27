@@ -84,6 +84,13 @@ REASON_CORRUPT_RULE = "rule_corrupt"
 #: - ``archive``：``story:archive`` / ``issue:archive``（同一权限的新旧两个名字，见
 #:   ``grant_policy``）—— 归档守卫（非 ``done`` 提前归档要人类授权）与完成条件在命令层原样生效，
 #:   自动化只能归档 ``done`` 的 Issue。
+#: - ``set_custom_field``（0.7.1 · #260 M4b）：``issue:set_custom_field`` /
+#:   ``task:set_custom_field``（命令层 ``set_issue_custom_field`` / ``set_task_custom_field``，
+#:   由 runner 按触发事件资源类型二选一）—— 这两个名字**不是**人类 authz 动作
+#:   （不在 ``authz.ACTION_MIN_ROLE`` 里），人类 / 智能体凭据走到这里会被 ``_verify`` 的
+#:   普通分支按 ``unknown_action`` 拒（fail closed）；自动化写字段的判据是「规则动作授权 +
+#:   类型校验 + 字段活跃性 + 项目已选择」，字段的 ``editable_roles_json``（人类角色收窄）
+#:   **不套用**于自动化（设计 §8.4）。
 ALLOWED_COMMAND_ACTIONS: dict[str, frozenset[str]] = {
     action_model.ACTION_SET_TARGET_VERSION: frozenset({"issue:set_target_version"}),
     action_model.ACTION_ASSIGN: frozenset({"issue:assign"}),
@@ -91,10 +98,14 @@ ALLOWED_COMMAND_ACTIONS: dict[str, frozenset[str]] = {
     action_model.ACTION_APPEND_TASK: frozenset({"task:update_status"}),
     action_model.ACTION_NOTIFY: frozenset(),
     action_model.ACTION_ARCHIVE: frozenset({"story:archive", "issue:archive"}),
+    action_model.ACTION_SET_CUSTOM_FIELD: frozenset(
+        {"issue:set_custom_field", "task:set_custom_field"}
+    ),
 }
 
-#: runner 允许执行的动作类型（v1 闭集六个）。**不在**这张表里的动作类型在命令层一律
-#: 拒绝（``automation_principal_denied`` / ``reason=action_not_allowed``），fail closed。
+#: runner 允许执行的动作类型（v1 闭集六个 + 0.7.1 ``set_custom_field``）。**不在**这张表里
+#: 的动作类型在命令层一律拒绝（``automation_principal_denied`` / ``reason=action_not_allowed``），
+#: fail closed。
 EXECUTABLE_ACTIONS: frozenset[str] = frozenset(ALLOWED_COMMAND_ACTIONS)
 
 

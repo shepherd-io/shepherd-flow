@@ -4,9 +4,10 @@
 
 口径：
 
-1. **闭集**：v1 只有六个动作 —— ``set_target_version`` / ``assign`` / ``transition`` /
-   ``append_task`` / ``notify`` / ``archive``。新增动作类型必须改代码 + 契约 + 测试 +
-   文档，不能通过配置动态注册（§7 开头）。
+1. **闭集**：v1 六个动作 —— ``set_target_version`` / ``assign`` / ``transition`` /
+   ``append_task`` / ``notify`` / ``archive``；0.7.1 · #260 M4b 加第七个
+   ``set_custom_field``（``{field_key, value}``，``value=null`` 清除）。新增动作类型
+   必须改代码 + 契约 + 测试 + 文档，不能通过配置动态注册（§7 开头）。
 2. **参数是闭集字段**：每个动作只接受自己声明的参数；未知字段一律拒（400
    ``automation_rule_invalid`` / ``unknown_action_field``）。参数只能是静态配置值，
    不接受模板变量（§7.3 动作之间不共享临时返回值）。
@@ -25,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from shepherd.flow.automation_errors import AutomationRuleError, dumps_canonical
+from shepherd.flow.custom_fields import is_valid_field_key
 
 # ── 动作类型（闭集）─────────────────────────────────────────────────────
 ACTION_SET_TARGET_VERSION = "set_target_version"
@@ -33,6 +35,8 @@ ACTION_TRANSITION = "transition"
 ACTION_APPEND_TASK = "append_task"
 ACTION_NOTIFY = "notify"
 ACTION_ARCHIVE = "archive"
+#: 0.7.1 · #260 M4b：写事件落点实体的自定义字段值（``value=null`` 清除）。
+ACTION_SET_CUSTOM_FIELD = "set_custom_field"
 
 ACTION_TYPES: tuple[str, ...] = (
     ACTION_SET_TARGET_VERSION,
@@ -41,6 +45,7 @@ ACTION_TYPES: tuple[str, ...] = (
     ACTION_APPEND_TASK,
     ACTION_NOTIFY,
     ACTION_ARCHIVE,
+    ACTION_SET_CUSTOM_FIELD,
 )
 
 #: v1 ``transition`` 允许的 effect（§7.1 / §15.1）：只做非门禁类迁移。
@@ -64,6 +69,8 @@ NOTIFY_TITLE_MAX_LEN = 200
 NOTIFY_MESSAGE_MAX_LEN = 2000
 NOTIFY_RECIPIENTS_MIN = 1
 NOTIFY_RECIPIENTS_MAX = 20
+#: ``field_defs.key`` 形态上限（与 ``custom_fields.FIELD_KEY_RE`` 同源：2~40 字符）。
+FIELD_KEY_MAX_LEN = 40
 
 _UID_RE = re.compile(r"^\S+$")
 _ROLE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
@@ -72,15 +79,19 @@ _STATUS_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 
 @dataclass(frozen=True)
 class ParamSpec:
-    """一个动作参数的静态规格（必填 / 类型 / 长度 / 数量）。"""
+    """一个动作参数的静态规格（必填 / 类型 / 长度 / 数量 / 可空）。"""
 
     name: str
-    type: str  # "string" | "string_list"
+    type: str  # "string" | "string_list" | "any"
     required: bool = False
     max_length: int = 0
     min_items: int = 0
     max_items: int = 0
     description: str = ""
+    #: 0.7.1 · #260 M4b：``True`` 时显式 ``null`` 是合法值（``set_custom_field.value``：
+    #: null 表示清除）。键仍须在场（``required`` 语义 = 必须出现）；非 nullable 参数给
+    #: ``null`` 仍按缺失处理（既有口径不变）。
+    nullable: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +101,7 @@ class ParamSpec:
             "max_length": self.max_length,
             "min_items": self.min_items,
             "max_items": self.max_items,
+            "nullable": self.nullable,
             "description": self.description,
         }
 
@@ -243,6 +255,29 @@ ACTION_SPECS: tuple[ActionSpec, ...] = (
             ),
         ),
     ),
+    ActionSpec(
+        action=ACTION_SET_CUSTOM_FIELD,
+        description=(
+            "把事件落点实体（Issue / Task，由触发事件资源类型决定）的自定义字段值设为 value"
+            "（value=null 清除）；字段须全局未归档 + applies_to 覆盖落点 + 本项目已选择"
+        ),
+        params=(
+            ParamSpec(
+                name="field_key",
+                type="string",
+                required=True,
+                max_length=FIELD_KEY_MAX_LEN,
+                description="全局字段 key（^[a-z][a-z0-9_]{1,39}$；未归档 + applies_to 覆盖落点 + 本项目已选择）",
+            ),
+            ParamSpec(
+                name="value",
+                type="any",
+                required=True,
+                nullable=True,
+                description="字段值（按字段 value_type / enum 选项 / validation_json 校验）；null 表示清除",
+            ),
+        ),
+    ),
 )
 
 _BY_TYPE: dict[str, ActionSpec] = {spec.action: spec for spec in ACTION_SPECS}
@@ -348,6 +383,11 @@ def _check_string_list(
 
 
 def _validate_param(spec: ParamSpec, value: Any, *, field: str) -> Any:
+    if spec.type == "any":
+        # 0.7.1 · #260 M4b：``set_custom_field.value`` —— 任意 JSON 值；类型 / 枚举 /
+        # validation_json 的语义校验在 :mod:`shepherd.flow.automation_refs`（保存期，需要
+        # DB 里的字段定义行）。这里只做本模块力所能及的静态形状（体积上限见 validate_actions）。
+        return value
     if spec.type == "string":
         text = _check_string(value, field=field, spec=spec)
         if spec.name in ("assignee_uid",) and not _UID_RE.match(text):
@@ -356,6 +396,12 @@ def _validate_param(spec: ParamSpec, value: Any, *, field: str) -> Any:
             raise _fail("action_field_invalid", f"{field} 不是合法角色 key", field=field)
         if spec.name == "to_status" and not _STATUS_KEY_RE.match(text):
             raise _fail("action_field_invalid", f"{field} 不是合法状态 key", field=field)
+        if spec.name == "field_key" and not is_valid_field_key(text):
+            raise _fail(
+                "action_field_invalid",
+                f"{field} 不是合法字段 key（^[a-z][a-z0-9_]{{1,39}}$）",
+                field=field,
+            )
         return text
     return _check_string_list(value, field=field, spec=spec)
 
@@ -385,15 +431,20 @@ def validate_action(raw: Any, *, index: int = 0) -> dict[str, Any]:
     normalized: dict[str, Any] = {"type": spec.action}
     for param in spec.params:
         param_field = f"{field}.{param.name}"
-        if param.name not in raw or raw[param.name] is None:
-            if param.required:
+        present = param.name in raw
+        value = raw.get(param.name)
+        if value is None:
+            if param.required and not (present and param.nullable):
                 raise _fail(
                     "missing_action_field",
                     f"{field} 缺少必填参数：{param.name}",
                     field=param_field,
                 )
+            if present and param.nullable:
+                # 显式 null 是合法值（``set_custom_field.value``：null = 清除）。
+                normalized[param.name] = None
             continue
-        normalized[param.name] = _validate_param(param, raw[param.name], field=param_field)
+        normalized[param.name] = _validate_param(param, value, field=param_field)
 
     # 动作语义的静态约束（不做 DB 检查，那些在 automation_refs）。
     if spec.action == ACTION_TRANSITION:
@@ -468,6 +519,7 @@ __all__ = [
     "ACTION_ARCHIVE",
     "ACTION_ASSIGN",
     "ACTION_NOTIFY",
+    "ACTION_SET_CUSTOM_FIELD",
     "ACTION_SET_TARGET_VERSION",
     "ACTION_SPECS",
     "ACTION_TRANSITION",

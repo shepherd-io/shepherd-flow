@@ -167,7 +167,7 @@ def _ctx(
     )
 
 
-# ── 1. 注册表：六个 v1 动作全覆盖 ──────────────────────────────────────────────
+# ── 1. 注册表：动作闭集全覆盖 ─────────────────────────────────────────────
 
 
 def test_all_six_actions_are_registered() -> None:
@@ -178,6 +178,7 @@ def test_all_six_actions_are_registered() -> None:
         "append_task",
         "notify",
         "archive",
+        "set_custom_field",
     }
     for action_type in action_model.ACTION_TYPES:
         assert exec_mod.handler_for(action_type) is not None, action_type
@@ -637,16 +638,40 @@ def test_runner_end_to_end_all_six_actions_across_two_runs(world: World) -> None
     res = commands.create_version(_owner(), project_id=PRJ, name="v1")
     assert res.ok, res.data
     version_id = res.data["version"]["version_id"]
+    # 0.7.1 · #260 M4b：set_custom_field 也要在端到端里真跑一次 ⇒ 先建字段 + 选中
+    field_res = commands.create_custom_field(
+        _owner(),
+        key="auto_note",
+        label="auto_note",
+        value_type="string",
+        applies_to="issue",
+        visibility="project",
+        reason="端到端字段",
+        expected_revision=0,
+        idempotency_key=f"k-{uuid.uuid4().hex}",
+    )
+    assert field_res.ok, field_res.data
+    sel_res = commands.set_project_field_selection(
+        _owner(),
+        project_id=PRJ,
+        mode="selected",
+        field_keys=["auto_note"],
+        reason="端到端选择",
+        expected_revision=0,
+        idempotency_key=f"k-{uuid.uuid4().hex}",
+    )
+    assert sel_res.ok, sel_res.data
     issue_id = _issue(world)
 
     _rule(
         world,
-        name="五连",
+        name="六连",
         actions=[
             {"type": "set_target_version", "version_id": version_id},
             {"type": "assign", "assignee_uid": DEV},
             {"type": "append_task", "title": "跟进", "description": "端到端", "role_key": "handler"},
             {"type": "notify", "recipient_uids": [OWNER], "title": "已受理", "message": "ok"},
+            {"type": "set_custom_field", "field_key": "auto_note", "value": "自动写入"},
             {"type": "transition", "to_status": "in_progress", "reason": "自动开始"},
         ],
     )
@@ -659,6 +684,7 @@ def test_runner_end_to_end_all_six_actions_across_two_runs(world: World) -> None
         "assign",
         "append_task",
         "notify",
+        "set_custom_field",
         "transition",
     ]
     assert all(a["status"] == "succeeded" for a in first_actions)
