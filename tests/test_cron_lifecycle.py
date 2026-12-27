@@ -495,7 +495,7 @@ class TestExecutors:
         assert "runtime-marker" not in values
 
     async def test_backup_covers_flow_db_and_checks_new_tables(self, _isolated_dbs, tmp_path, monkeypatch):
-        """flow.db 也要备份，并**逐表核对**批次 1/2 加进库的 14 张状态表。
+        """flow.db 也要备份，并**逐表核对**备份清单（14 张状态表 + 068 的 5 张自定义字段表）。
 
         库要按生产形态造：先 ``ensure_schema()``（存量表），再跑版本化迁移 ——
         裸库上直接跑迁移会让带 ``requires-table`` 前置的文件整份跳过。
@@ -514,7 +514,10 @@ class TestExecutors:
         result = await S.CronScheduler()._run_backup()
         entry = result["dbs"]["flow"]
         assert entry["status"] == "ok", entry
-        assert entry["tables_checked"] == len(S.NEW_STATE_TABLES) == 14
+        # ⚠️ 契约变更（0.7.1 · #260 M1）：068 的自定义字段五表（field_defs / field_values /
+        # field_events / project_field_selections / project_field_selection_items）
+        # 登记进 NEW_STATE_TABLES ⇒ 14 → 19。
+        assert entry["tables_checked"] == len(S.NEW_STATE_TABLES) == 19
         assert entry["missing_tables"] == []
         # 副本本身真的带着这些表（不是只看文件名）
         conn = sqlite3.connect(entry["path"])

@@ -44,13 +44,18 @@
 
 - `field_id TEXT PRIMARY KEY`：服务端生成，建议 `fld_<16 hex>`。
 - `key TEXT NOT NULL`：小写字母 / 数字 / 下划线，`^[a-z][a-z0-9_]{1,39}$`；**全局唯一（仅未归档行）**、**创建后不可变**。
-- `label TEXT NOT NULL`、`description TEXT NOT NULL DEFAULT ''`。
+- `label TEXT NOT NULL`（DB CHECK：trim 后非空）、`description TEXT NOT NULL DEFAULT ''`。
 - `value_type TEXT NOT NULL`：`string|text|integer|number|bool|date|datetime|enum|multi_enum|user|url`（§3.1）。
 - `applies_to TEXT NOT NULL DEFAULT 'issue'`：`issue|task|both|identity`（`both` = Issue + Task；`identity` 仅 #442 使用）。四值闭集。
 - `required_at TEXT NOT NULL DEFAULT 'none'`：`none|create|start|resolve|confirm`，**绑定迁移 effect，不绑定内置状态名**（§五）；`applies_to='identity'` 的字段**强制 `none`**（无创建 / 迁移 effect）。
 - `default_json TEXT NOT NULL DEFAULT ''`：可为空的默认值。
 - `validation_json TEXT NOT NULL DEFAULT '{}'`：`min` / `max` / `max_length` / `pattern` 等；不解释未知键。
-- `enum_json TEXT NOT NULL DEFAULT '[]'`：枚举值数组；仅 `enum` / `multi_enum` 使用。
+- `enum_json TEXT NOT NULL DEFAULT '[]'`：枚举**选项对象**数组；仅 `enum` / `multi_enum` 使用，其他类型必须 `[]`。形状 `[{"id": "<稳定 id>", "label": "<显示名>", "disabled": false, "order": 0}, ...]`：
+  - `id` 非空字符串、同一字段内唯一（服务端生成的稳定选项标识；本版值编码不做 option id 化，见 §3.1）；
+  - `label` trim 后非空、同一字段内唯一（`value_json` / `value_text` 仍存 `label`）；
+  - `disabled` 必须是 bool（缺省按 `false` 读）—— `true` 的选项**不再接受新写入**，存量值仍可读 / decode / 过滤（§3.3）；
+  - `order` 非负整数、同一字段内唯一（缺省按数组下标读）；本片只落库 / 校验，API 排序由 M2 消费；
+  - 未知键不落库；非法定义报 `invalid_field_definition`。解析 / 校验的唯一入口是 `flow/custom_fields.py::resolve_enum_options`。
 - `visibility TEXT NOT NULL DEFAULT 'project'`：`issue/task/both` → `project|managers`；`identity` → `public|project|managers`（默认 `project`，见 §9.2）。
 - `editable_roles_json TEXT NOT NULL DEFAULT '["owner","maintainer","developer"]'`：可写值的**项目成员角色**数组（`project_members` 的项目角色，不是 0.6 Issue 角色）；**只对 issue / task 生效**；identity 忽略（空数组 / 不参与写权限）。
 - `archived_at_ms INTEGER`（NULL = 活跃）。
@@ -58,11 +63,11 @@
 - `updated_by TEXT NOT NULL DEFAULT ''`、`updated_at_ms INTEGER NOT NULL DEFAULT 0`。
 - `revision INTEGER NOT NULL DEFAULT 1`。
 
-唯一性：`CREATE UNIQUE INDEX ... ON field_defs(key) WHERE archived_at_ms IS NULL` —— **全局唯一**（key 不再按项目分区；归档后同 `key` 可重建，旧归档定义仍可读历史）。**文档级约束**（写侧强制，不是数据库 CHECK）：
+唯一性：`CREATE UNIQUE INDEX ... ON field_defs(key) WHERE archived_at_ms IS NULL` —— **全局唯一**（key 不再按项目分区；归档后同 `key` 可重建，旧归档定义仍可读历史）。`label` 同样**活跃定义间全局唯一**：`CREATE UNIQUE INDEX idx_field_defs_label_active ON field_defs(lower(trim(label))) WHERE archived_at_ms IS NULL` —— 大小写 / 首尾空白变体（SQLite `trim()` 口径）视为同一个 label，归档后同名可重建；冲突由 M2 映射为稳定错误 `field_label_conflict`（§3.3 / §6.1）。**文档级约束**（写侧强制，不是数据库 CHECK）：
 
 - `key` 不可变（`field_key_immutable`）。
 - `value_type` 在存在任何 `field_values` 行后不可变（`field_type_locked`）；要改类型就新建字段并迁移取值（§六）。
-- `enum_json` / `validation_json` 的修改必须保持**全部存量值**合法，否则 409（需在契约登记 reason / 错误码）。
+- `enum_json` / `validation_json` 的修改必须保持**全部存量值**合法，否则 409（需在契约登记 reason / 错误码）；`disabled=true` 的存量值**不算非法**（禁用只拦新写入，§3.3）。
 - `applies_to` 的修改不得让已有选择或值失效 —— 不能移除仍被某项目选择或有值的实体类型（`field_entities_in_use`，契约登记）。
 - `required_at` 改 `none` 不追溯历史（只影响之后的创建 / 迁移入口）。
 
@@ -79,7 +84,7 @@
 
 - `field_id TEXT NOT NULL`（FK → 全局 `field_defs(field_id)`）、`entity_type TEXT NOT NULL CHECK IN ('issue','task','identity')`、`entity_id TEXT NOT NULL`。
 - `value_json TEXT NOT NULL`：**稳定编码真源**。
-- `value_num NUMERIC`：`integer` / `number` / `date` / `datetime` 的类型化索引值（`date` / `datetime` 用 UTC 毫秒或规范 ISO 可比较值）；`bool` 落 0/1。
+- `value_num NUMERIC`：`integer` / `number` / `date` / `datetime` 的类型化索引值（**钉死**：`datetime` = UTC epoch 毫秒、亚毫秒截断，`2026-11-28T10:00:00+08:00` 与 `2026-11-28T02:00:00Z` 得同一毫秒值；`date` = 该日 UTC 00:00 的 epoch 毫秒，**不取**整数日序，也不落 ISO 串）；`bool` 落 0/1。
 - `value_text TEXT`：`string` / `text` / `enum` / `url` / `user` 的类型化索引值；`multi_enum` 存规范 JSON。
 - **`source TEXT NOT NULL DEFAULT 'manual' CHECK IN ('manual','automation','api','idp-sync')`**（v3 新增）：issue / task 值可用 `manual` / `automation` / `api`；identity 值可用 `manual` / `idp-sync` / `api`；同源 / 跨源覆盖规则见 §3.4 与 §9.4。
 - `revision INTEGER NOT NULL DEFAULT 1`、`updated_by TEXT NOT NULL DEFAULT ''`、`updated_at_ms INTEGER NOT NULL DEFAULT 0`。
@@ -114,7 +119,8 @@
 旧表定义按 `key` 分组：
 
 - 同 key 的所有旧行 `type` / `enum_json` / `required` 一致 ⇒ 合并为**一个**全局 `field_defs` 行（映射规则沿用 v2：`type` 五值 `string|number|bool|enum|date` 同名映射；`required=1 → required_at='create'`、`required=0 → required_at='none'`；`label=key`；`applies_to='issue'`；`visibility='project'`；默认 `editable_roles_json`；`created_by='migration'`；`default_json=''`）；**每个有该旧行的项目**写 selection 头行 `selected` + 明细（没有旧行的项目保持无头行 = 空）。旧布尔语义只映射 `create`，不追溯历史。
-- 同 key 出现**语义冲突**（`type` / `enum_json` / `required` 不一致）⇒ **fail-closed**：不自动改名、不静默选一个、不丢行；迁移明确报出冲突 key 与项目列表，升级停止，由管理员先清理旧表（旧表本来无值，清理成本低）。测试必须覆盖冲突路径；若后续实际生产数据为空则无影响。
+- 旧 `enum_json` 是**字符串数组** ⇒ 转换：`enum` 旧行按数组顺序把每个字符串转成选项对象 `{"id": "opt_<8 hex>", "label": <原字符串>, "disabled": false, "order": index}`（`id` 由下标确定 ⇒ 稳定、字段内唯一；`label` / `order` 与旧值一一对应）；非 `enum` 旧行 `enum_json` 落 `[]`（即使旧行带过值）。
+- 同 key 出现**语义冲突**（`type` / `enum_json` / `required` 不一致）⇒ **fail-closed**：不自动改名、不静默选一个、不丢行；迁移明确报出冲突 key 与项目列表，升级停止，由管理员先清理旧表（旧表本来无值，清理成本低）。冲突守卫仍按旧 `enum_json` **原值**比较（不看转换后形态，转换不改变不同 key 的冲突判定）。测试必须覆盖冲突路径；若后续实际生产数据为空则无影响。
 - 旧表**保留但不再写入**：不改名、不建同名只读视图（避免 SQLite 同名 view 与迁移歧义）；旧表在下一个大版本删除。
 - **代码、`automation_refs`、doctor F6 一律切新 `field_defs` + 项目选择**；0.7.0 现网仍读 `project_field_defs`（`automation_refs.ProjectReferenceChecker.custom_field_enabled` / `automation_doctor`）—— M4 随本模型切表（§8.3）。
 - 迁移不得假设旧表为空：即使当前没有任何字段定义，也按「有数据」写复制逻辑。
@@ -133,10 +139,10 @@
 | `integer` | 整数（不接受字符串隐式转换） | JSON 整数 / `value_num` | 是 |
 | `number` | 有限小数；拒绝 NaN / Infinity | JSON 数值 / `value_num` | 是 |
 | `bool` | `true` / `false` | JSON 布尔 / `value_num` 0/1 | 否 |
-| `date` | `YYYY-MM-DD` | 规范日期 / `value_num` | 是 |
+| `date` | `YYYY-MM-DD` | JSON `YYYY-MM-DD` / `value_num` = 该日 UTC 00:00 epoch 毫秒 | 是 |
 | `datetime` | ISO 8601，统一 UTC | UTC epoch ms / `value_num` | 是 |
-| `enum` | 单选，必须在 `enum_json` 内 | JSON 字符串 / `value_text` | 否（后续可按选项序） |
-| `multi_enum` | 多选，去重，元素在 `enum_json` 内 | JSON 数组 / `value_text` 存规范 JSON | 否 |
+| `enum` | 单选，值必须命中 `enum_json` 选项的 `label` 且该选项 `disabled=false`（存量值不因后置禁用失效） | JSON 字符串（存 `label`，本版不做 option id 化）/ `value_text` | 否（后续可按选项 `order`） |
+| `multi_enum` | 多选，去重，每一项都命中启用选项的 `label`（任一项 `disabled=true` ⇒ 拒） | JSON 数组 / `value_text` 存规范 JSON | 否 |
 | `user` | uid 字符串（只校验格式，不跨服务确认账号存在） | JSON 字符串 / `value_text` | 否 |
 | `url` | 只允许 `http` / `https` | JSON 字符串 / `value_text` | 否 |
 
@@ -156,10 +162,11 @@
 - `integer`：必须是整数；不接受字符串静默转换。
 - `number`：有限数值；拒绝 NaN / Infinity。
 - `bool`：只接受布尔值（`true` ≠ `1`）。
-- `date`：ISO 日期，例如 `2026-11-28`；非法日期拒绝。
-- `datetime`：ISO 8601，带时区或统一按 UTC。
-- `enum`：值必须在 `enum_json` 中。
-- `multi_enum`：数组、去重、每一项都在枚举中。
+- `date`：ISO 日期，例如 `2026-11-28`；非法日期拒绝；`value_json` 为该 `YYYY-MM-DD` 字符串，`value_num` 固定为该日 UTC 00:00 的 epoch 毫秒（不取整数日序）。
+- `datetime`：ISO 8601，必须带时区（`Z` 或 `+HH:MM` / `-HH:MM`；裸本地时间拒绝）；`value_json` 规范化为 UTC 毫秒精度 `YYYY-MM-DDTHH:MM:SS.mmmZ`，`value_num` 为同一 UTC epoch 毫秒。
+- `enum` / `multi_enum` 定义侧：`enum_json` 必须是选项对象数组（`id` / `label` / `order` 字段内唯一、`label` trim 后非空、`disabled` 为 bool、`order` 为非负整数；非 `enum` / `multi_enum` 类型必须 `[]`），违规报 `invalid_field_definition`（`details.column = "enum_json"`）。
+- `enum`：值必须命中 `enum_json` 中某个选项的 `label`（值仍按 `label` 存 / 比，不做 option id 化）；该选项 `disabled=true` ⇒ 拒新写入 `field_value_not_allowed`（`details.option_id` / `details.disabled`）。存量值（禁用前写入的）仍可读、可 `decode`、可过滤（`canonical_filter_value` 对 disabled 值照常工作）。
+- `multi_enum`：数组、去重、每一项都命中启用选项的 `label`；**任一项 `disabled=true` ⇒ 整笔拒** `field_value_not_allowed`；存量值同样可读 / 可过滤。
 - `user`：非空 uid 字符串；只校验格式，不跨服务确认存在。
 - `url`：只允许 `http` / `https`。
 
@@ -173,6 +180,7 @@
 - `field_required`：`required_at` 检查点缺失必填字段；`details.missing_fields` 列出缺失字段 key。
 - `field_readonly`：当前主体没有写权限。
 - `field_key_immutable`：试图修改字段 `key`。
+- `field_label_conflict`：新建 / 改名与某**活跃**字段 `label` 冲突（大小写 / 首尾空白变体视为同一个 label；归档定义不占位）—— M1 落库级部分唯一索引 `idx_field_defs_label_active` 并定义常量（`flow/custom_fields.py::FIELD_LABEL_CONFLICT`），M2 API 映射 409。
 - `field_type_locked`：字段已有值（存在 `field_values` 行），试图改 `value_type`。
 - `field_entities_in_use`：试图改 `applies_to` 移除仍被某项目选择或有值的实体类型（§2.1）。
 - `field_in_use`（409）：项目选择收窄时，待移除字段在本项目 Issue / Task 上仍有 `field_values`（§6.2）。
@@ -266,7 +274,7 @@
 
 - 全局定义管理复用 **`workflow:manage`**（全局配置口径，与全局状态 / 角色一致；**不新增权限档**；`acting_as` 与 owner 天花板原样生效）。不足 `workflow:manage` ⇒ 403 `forbidden_role`。定义是全局目录，**没有「项目内定义」写路径**（v2 的 `POST/PATCH /v1/projects/{projectId}/fields` 取消）。
 - 定义写要求 `Idempotency-Key` + `If-Match`（与 0.6 配置面一致）：新建用 `If-Match: "rev=0"`；同值 `200 changed=false` 不涨 revision、不写事件；归档需要 `If-Match`。
-- `key` 全局唯一且改不得（`field_key_immutable`）；`value_type` 有值即锁（`field_type_locked`）；enum / validation 修改不得让现有值非法（409，契约登记）；`applies_to` 修改不得让已有选择或值失效（`field_entities_in_use`）。
+- `key` 全局唯一且改不得（`field_key_immutable`）；`label` trim 后非空且**活跃定义间全局唯一**（大小写 / 首尾空白变体冲突，库级部分唯一索引 `idx_field_defs_label_active`，归档后同名可重建；冲突 ⇒ 409 `field_label_conflict`，M1 已落 schema 与常量、M2 映射）；`value_type` 有值即锁（`field_type_locked`）；enum / validation 修改不得让现有值非法（409，契约登记；`disabled=true` 的存量值不算非法）；`applies_to` 修改不得让已有选择或值失效（`field_entities_in_use`）。
 - **归档（没有硬删除）**：先扫描**所有项目**未软删 automation 规则（条件 `issue.custom_fields.*` / `task.custom_fields.*` 与动作 `field_key`）；命中 ⇒ `409 automation_reference_conflict` + `details.rule_ids`（可附 `project_ids`）。通过后置 `archived_at_ms`，清理**所有项目**的选择明细（递增受影响项目 selection revision，写清理审计），保留 `field_values` / `field_events` 供历史与审计；活跃读面不再返回，不能再写值 / 新选择。全局字段被规则引用时，删除 / 归档口径与 0.6 删除状态 / 角色一致：宁可多拦，不静默改变规则语义；软删规则不挡，读不出引用 fail-closed。
 
 ### 6.2 项目字段选择
@@ -373,7 +381,7 @@
   - `task.custom_fields.<key>` 只接受 `applies_to` 含 `task` 的字段；
   - 错配（issue 字段写进 `task.custom_fields.*`，或 task 字段写进 `issue.custom_fields.*`）= 未启用：规则保存时被拒，运行期 fail-closed（不留「错配却照样求值」的缝）。
 - `automation_refs.ProjectReferenceChecker.custom_field_enabled()` 切到**全局 `field_defs` + 项目选择 + 实体类型**：签名扩展为 `custom_field_enabled(project_id, key, entity_type=...)`（或等价接口）—— 同时校验 ① `field_defs.key=key AND archived_at_ms IS NULL`、② `applies_to` 覆盖 `entity_type`、③ 项目选择（`selection_mode='all'` 或 `project_field_selection_items` 有行；issue / task 专属）。调用方从条件路径前缀推导 `entity_type`（`issue` / `task`）；`automation_doctor` F6 同步切换；不再读 legacy `project_field_defs`。
-- 规则保存时：项目内必须**已选择**该字段；条件路径（两种前缀）与 `set_custom_field` 的 `field_key` 都必须命中「全局未归档 + `applies_to` 覆盖其实体类型 + 本项目已选择」；操作符 / literal 按字段类型校验（`enum_json`、`validation_json`）；失败保持稳定 `automation_rule_invalid`（`details.reason` 按现有命名扩展）。
+- 规则保存时：项目内必须**已选择**该字段；条件路径（两种前缀）与 `set_custom_field` 的 `field_key` 都必须命中「全局未归档 + `applies_to` 覆盖其实体类型 + 本项目已选择」；操作符 / literal 按字段类型校验（`enum_json` 选项对象按 `label` 匹配，`disabled=true` 的选项不得作为**新** literal；`validation_json`；存量规则已引用后置禁用选项的 literal 在运行期仍按原值求值，不自动失效）；失败保持稳定 `automation_rule_invalid`（`details.reason` 按现有命名扩展）。
 
 ### 8.4 `set_custom_field` 动作（读写一起上）
 
@@ -446,7 +454,7 @@
 |---|---|---|
 | D1 设计修订（文档） | 本文 v3 + [事件自动化](event-automation.md) selection-aware 修订 + [工作项状态与角色](work-item-status-and-roles.md) 全局字段配置权限一句 + ADR / README | D1 评审通过 |
 | M1 Schema / 类型核心 | 迁移 068（五表 + `field_values.source`）；legacy `project_field_defs` 按 key 全局合并 / 冲突 fail-closed + 项目选择回填；`flow/custom_fields.py` 11 类型校验 / 编码；选择表登记 / 清理；类型 / 迁移测试 | D1 |
-| M2 全局定义 + 项目选择 API | `/v1/custom-fields` 全局 CRUD / 归档；`GET /v1/projects/{id}/fields` 选择视图；`PUT .../fields/selection`（mode / field_keys / reason / If-Match / 幂等、`field_in_use`、key 校验）；`flow/field_selection.py` 单一读真源；契约与测试 | M1 |
+| M2 全局定义 + 项目选择 API | `/v1/custom-fields` 全局 CRUD / 归档；`GET /v1/projects/{id}/fields` 选择视图；`PUT .../fields/selection`（mode / field_keys / reason / If-Match / 幂等、`field_in_use`、key 校验、label 唯一冲突 `field_label_conflict`）；字段 usage API（引用 / 值计数）与 `mode=all` 影响预警（切 `all` 或排除字段前提示受影响项目与存量值）；`flow/field_selection.py` 单一读真源；契约与测试 | M1 |
 | M3 值 API / 读模型 / `required_at` | 全局 + 项目选择校验；值读写 / 清除 / history；详情 / 列表 `include=fields`；`required_at` 只对已选字段；权限 / 批量 / 幂等 / `expected_revisions` | M2 |
 | M4 事件 / 自动化 / doctor | 值事件 / 定义事件 / 选择事件；catalog；`custom_fields` 投影按 selection；refs / doctor F3 / F6（按项目 + 实体）；`set_custom_field`；全局归档冲突跨项目；selection 收窄 `unavailable_references` | M3 |
 | M5 过滤 / 排序 | `field.<key>` 过滤 + 数值 / 时间排序 + cursor scope，只对已选字段；未选字段稳定错误 | M3 |

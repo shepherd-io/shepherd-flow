@@ -263,7 +263,9 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
   `issue` / `task` 前缀与动作落点各自推导，不能只查 key）—— `issue.custom_fields.<key>`
   只接受 `applies_to` 含 `issue` 且本项目已选择的字段，`task.custom_fields.<key>` 只接受含 `task`
   且本项目已选择的字段，错配 / 未选择按未启用 / 缺失处理；
-  操作符 / literal 按字段类型校验（`enum_json` / `validation_json`），失败保持
+  操作符 / literal 按字段类型校验（`enum_json` 的**选项对象**按 `label` 匹配 ——
+  `disabled=true` 的选项不得作为**新** literal；存量规则里已引用后置禁用选项的 literal
+  在运行期仍按原值求值、不自动失效；`validation_json`），失败保持
   `automation_rule_invalid`（`details.reason` 按现有命名扩展）；`visibility=managers`
   的字段要求规则作者可见。
 

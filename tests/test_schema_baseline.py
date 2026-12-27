@@ -89,7 +89,10 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # ⚠️ 契约变更（0.7.0 · #432 M0）：067_automation_foundation.sql 新增事件自动化基础层
     # 四张表 `automation_rules` / `automation_runs` / `automation_runner_state` /
     # `automation_runner_lease` ⇒ latest 66 → 67。基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 67  # 067_automation_foundation.sql
+    # ⚠️ 契约变更（0.7.1 · #260 M1）：068_custom_fields.sql 新增自定义字段 v3 五张表
+    # `field_defs` / `field_values` / `field_events` / `project_field_selections` /
+    # `project_field_selection_items` ⇒ latest 67 → 68。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 68  # 068_custom_fields.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():
