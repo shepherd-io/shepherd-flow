@@ -134,21 +134,25 @@ def web_search_is_concurrency_safe(args: Any) -> bool:
 # ── session_search ───────────────────────────────────────────────────────
 
 _SESSION_SEARCH_KEYS: frozenset[str] = frozenset(
-    {"query", "profile", "role", "since", "until", "limit"}
+    {"query", "profile", "role", "since", "until", "limit", "session_id", "mode"}
 )
 _SESSION_ROLES: frozenset[str] = frozenset({"user", "assistant", "tool", "system"})
+_SESSION_MODES: frozenset[str] = frozenset({"messages", "sessions"})
 
 
 def session_search_is_concurrency_safe(args: Any) -> bool:
     """``session_search``：只读会话检索（查询在线程池执行）；参数形状合法即安全。"""
     if not isinstance(args, dict) or not _only_known_keys(args, _SESSION_SEARCH_KEYS):
         return False
-    for key in ("query", "profile", "role", "since", "until"):
+    for key in ("query", "profile", "role", "since", "until", "session_id", "mode"):
         value = args.get(key)
         if value is not None and not isinstance(value, str):
             return False
     role = args.get("role")
     if isinstance(role, str) and role.strip() and role.strip().lower() not in _SESSION_ROLES:
+        return False
+    mode = args.get("mode")
+    if isinstance(mode, str) and mode.strip() and mode.strip().lower() not in _SESSION_MODES:
         return False
     limit = args.get("limit")
     if limit is not None and (not _is_int(limit) or limit < 1):

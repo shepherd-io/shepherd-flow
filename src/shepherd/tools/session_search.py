@@ -29,6 +29,25 @@ Profile 配置的 ``capabilities.session_search_allow`` 名单里（缺省 ``[]`
 🔴 强制 ``sessions.profile_id`` 过滤走 ``JOIN sessions``（不是只按
    ``messages.content LIKE`` 扫全表）：漏掉这一层就是跨 profile 泄露。
 
+## 两个维度：消息（缺省）与会话列表（``mode``）
+
+- ``mode="messages"``（**缺省**）—— 按关键词 / 时间列出**消息**（既有一切语义不变）
+- ``mode="sessions"`` —— 列出当前可见 profile 的**会话摘要**
+  （``session_id`` / ``profile_id`` / ``platform`` / ``title`` / ``message_count`` /
+  ``created_at`` / ``updated_at``），按最近活跃（``updated_at``）倒序；``since`` /
+  ``until`` 在这一模式下比的是 ``updated_at``。``mode=sessions`` **不接受** ``query`` /
+  ``role`` / ``session_id``（给了就**显式报错**，不静默忽略）；未知 ``mode`` 同样报错。
+
+缺省仍是 ``messages``：无 query 的既有「按时间列消息」语义**不**被改成会话列表
+（issue 里建议的「无 query 即 sessions」因兼容性保留为显式 mode）。
+
+## ``session_id`` 过滤（精确到一条会话）
+
+可选参数 ``session_id``：只返回该会话的消息。它**不改变**可见范围 ——
+``s.profile_id = ?`` 永远是第一条 WHERE 子句，别人 profile 的 session_id 不因「点名了」
+而可见（查询照样按调用者可见的 profile 过滤 ⇒ 返回**无匹配**，不泄露该会话的存在性）。
+``session_id`` 必须像会话 id（字母数字 + ``._:@-``，≤128 字符）；乱码显式报错。
+
 ## 输出裁剪
 
 单次 ≤ 50 条，``content`` 每条 ≤ 500 字符（超出打「已截断」），总输出 ≤ 8000 字符。
@@ -72,6 +91,8 @@ MAX_RESULTS = 50
 DEFAULT_RESULTS = 20
 #: 单条 ``content`` 字符上限 · Per-message content cap.
 CONTENT_LIMIT = 500
+#: 会话标题字符上限（mode=sessions 输出）· Per-session title cap.
+TITLE_LIMIT = 200
 #: 单次输出总字符上限 · Total output cap.
 MAX_OUTPUT_CHARS = 8000
 #: 查询超时（秒）· Query timeout in seconds.
@@ -79,6 +100,14 @@ QUERY_TIMEOUT_SECONDS = 5.0
 
 #: 合法角色取值 · Allowed ``role`` values (messages.role).
 ROLE_VALUES: tuple[str, ...] = ("user", "assistant", "tool", "system")
+
+#: 输出维度取值 · Allowed ``mode`` values.
+MODE_VALUES: tuple[str, ...] = ("messages", "sessions")
+#: 缺省维度 · Default mode (existing message-listing semantics).
+DEFAULT_MODE = "messages"
+
+#: session id 形状（字母数字开头 + 字母数字/``._:@-``，≤128 字符）· Session id shape.
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\Z")
 
 #: SQL 语句首词（输入文本以这些词开头 ⇒ 当成 SQL 通道来用，拒绝）
 #: Statement words — text starting with one of these is treated as SQL and refused.
@@ -272,11 +301,14 @@ def build_query(
     since: str | None,
     until: str | None,
     limit: int,
+    session_id: str | None = None,
 ) -> tuple[str, list[Any]]:
     """拼一条**只读**查询（占位符绑定 + 强制 JOIN 限定 profile）· Build the query.
 
     🔴 ``s.profile_id = ?`` 是**第一条** WHERE 子句，且永远在：可见范围是结构性的，
-       不是「调用方记得传」的。多取一条用于判定「是不是还有更多」。
+       不是「调用方记得传」的。``session_id`` 只是在它**之后**加一条精确等值条件 ——
+       点名别人的 session_id 不会放宽可见范围（查出来是无匹配，不是别人的消息）。
+       多取一条用于判定「是不是还有更多」。
     """
     sql = [
         "SELECT s.profile_id AS profile_id,",
@@ -292,6 +324,9 @@ def build_query(
         " WHERE s.profile_id = ?",
     ]
     params: list[Any] = [target]
+    if session_id:
+        sql.append("   AND s.id = ?")
+        params.append(session_id)
     if query:
         sql.append("   AND m.content LIKE ? ESCAPE '\\'")
         params.append(f"%{_like_escape(query)}%")
@@ -307,6 +342,44 @@ def build_query(
     sql.append(" ORDER BY m.created_at DESC, m.id DESC")
     sql.append(" LIMIT ?")
     params.append(limit + 1)  # +1 ⇒ 能判断「还有更多」
+    return "\n".join(sql), params
+
+
+def build_sessions_query(
+    *,
+    target: str,
+    since: str | None,
+    until: str | None,
+    limit: int,
+) -> tuple[str, list[Any]]:
+    """拼会话列表查询（mode=sessions）· Build the session-summary query.
+
+    🔴 ``s.profile_id = ?`` 同样是**第一条** WHERE 子句：会话列表也只看得见当前
+       可见范围里的 profile。``message_count`` 用相关子查询实算（不依赖可能漂移的
+       计数列）。``since`` / ``until`` 在这一模式下比的是 ``s.updated_at``（最近活跃）。
+    """
+    sql = [
+        "SELECT s.profile_id AS profile_id,",
+        "       s.id AS session_id,",
+        "       s.platform AS platform,",
+        "       s.title AS title,",
+        "       (SELECT COUNT(*) FROM messages AS m WHERE m.session_id = s.id)",
+        "           AS message_count,",
+        "       s.created_at AS created_at,",
+        "       s.updated_at AS updated_at",
+        "  FROM sessions AS s",
+        " WHERE s.profile_id = ?",
+    ]
+    params: list[Any] = [target]
+    if since:
+        sql.append("   AND s.updated_at >= ?")
+        params.append(since)
+    if until:
+        sql.append("   AND s.updated_at <= ?")
+        params.append(until)
+    sql.append(" ORDER BY s.updated_at DESC, s.id DESC")
+    sql.append(" LIMIT ?")
+    params.append(limit + 1)
     return "\n".join(sql), params
 
 
@@ -365,6 +438,67 @@ def _format_row(index: int, row: dict) -> tuple[str, bool]:
     return f"{head}\n    {content}", clipped
 
 
+def _format_session_row(index: int, row: dict) -> tuple[str, bool]:
+    """格式化一条会话摘要 · Format a session summary. Returns (text, title_clipped)."""
+    head = (
+        f"[{index}] profile={row['profile_id']} · session={row['session_id']}"
+        f" · platform={row['platform'] or '-'}"
+        f" · msgs={row['message_count']}"
+        f" · created={row['created_at']} · updated={row['updated_at']}"
+    )
+    title = _one_line(row.get("title") or "") or "-"
+    clipped = len(title) > TITLE_LIMIT
+    if clipped:
+        title = title[:TITLE_LIMIT] + " …（已截断 · truncated）"
+    return f"{head}\n    title: {title}", clipped
+
+
+def _render_output(
+    lead: list[str],
+    blocks: list[str],
+    notes: list[str],
+    *,
+    no_match_note: str | None = None,
+    output_truncated: bool = False,
+) -> str:
+    """逐块累加，超 8000 字符即停（裁剪一律明说）· Pack blocks under the output cap."""
+    lines: list[str] = list(lead)
+    used = sum(len(line) + 1 for line in lines)
+    shown = 0
+    cut = output_truncated
+    for block in blocks:
+        if used + len(block) + 1 > MAX_OUTPUT_CHARS:
+            cut = True
+            break
+        lines.append(block)
+        used += len(block) + 1
+        shown += 1
+
+    def compose() -> str:
+        tail = list(notes)
+        if not shown and no_match_note:
+            tail.append(no_match_note)
+        if cut:
+            tail.append(
+                f"（总输出已达 {MAX_OUTPUT_CHARS} 字符上限，已截断：仅显示前 {shown} 条"
+                " · output truncated）"
+            )
+        return "\n".join(lines + tail)
+
+    text = compose()
+    # 硬上限 ≤ 8000 字符：先丢条目（条目可再生），说明行（「已截断」）必须留下 ——
+    # 静默截断是这里最坏的失败方向。
+    while len(text) > MAX_OUTPUT_CHARS and len(lines) > len(lead):
+        lines.pop()
+        shown -= 1
+        cut = True
+        text = compose()
+    if len(text) > MAX_OUTPUT_CHARS:  # 极端：表头 + 说明本身已超
+        marker = "\n…（输出已截断 · output truncated）"
+        text = text[: MAX_OUTPUT_CHARS - len(marker)] + marker
+    return text
+
+
 def format_results(
     *,
     caller: str,
@@ -390,18 +524,7 @@ def format_results(
     if caller != target:
         head += " · 跨 profile 只读（授权自 capabilities.session_search_allow）"
     lead = ([prefix] if prefix else []) + [head]
-    lines: list[str] = list(lead)
-    used = sum(len(line) + 1 for line in lead)
-    shown = 0
-    cut = output_truncated
-    for i, row in enumerate(rows, start=1):
-        block, _ = _format_row(i, row)
-        if used + len(block) + 1 > MAX_OUTPUT_CHARS:
-            cut = True
-            break
-        lines.append(block)
-        used += len(block) + 1
-        shown += 1
+    blocks = [_format_row(i, row)[0] for i, row in enumerate(rows, start=1)]
 
     base_notes: list[str] = []
     if more:
@@ -414,30 +537,57 @@ def format_results(
             f"（{content_truncated} 条 content 超过 {CONTENT_LIMIT} 字符，已截断 · "
             "content truncated）"
         )
-    if not shown:
-        base_notes.append("（无匹配 · no matches — 换关键词或放宽时间范围）")
+    return _render_output(
+        lead,
+        blocks,
+        base_notes,
+        no_match_note="（无匹配 · no matches — 换关键词或放宽时间范围）",
+        output_truncated=output_truncated,
+    )
 
-    def compose() -> str:
-        notes = list(base_notes)
-        if cut:
-            notes.append(
-                f"（总输出已达 {MAX_OUTPUT_CHARS} 字符上限，已截断：仅显示前 {shown} 条"
-                " · output truncated）"
-            )
-        return "\n".join(lines + notes)
 
-    text = compose()
-    # 硬上限 ≤ 8000 字符：先丢条目（条目可再生），说明行（「已截断」）必须留下 ——
-    # 静默截断是这里最坏的失败方向。
-    while len(text) > MAX_OUTPUT_CHARS and len(lines) > len(lead):
-        lines.pop()
-        shown -= 1
-        cut = True
-        text = compose()
-    if len(text) > MAX_OUTPUT_CHARS:  # 极端：表头 + 说明本身已超
-        marker = "\n…（输出已截断 · output truncated）"
-        text = text[: MAX_OUTPUT_CHARS - len(marker)] + marker
-    return text
+def format_sessions(
+    *,
+    caller: str,
+    target: str,
+    rows: list[dict],
+    more: bool,
+    title_truncated: int,
+    output_truncated: bool = False,
+    prefix: str = "",
+) -> str:
+    """组装会话列表输出（mode=sessions）· Compose the session-list output.
+
+    与 :func:`format_results` 同一套上限纪律：单条 title ≤ ``TITLE_LIMIT``、
+    总输出 ≤ ``MAX_OUTPUT_CHARS``，裁剪一律明说。
+    """
+    head = (
+        f"[session_search] mode=sessions · caller={caller} · scope={target}"
+        f" · sessions={len(rows)}（最近活跃倒序）"
+    )
+    if caller != target:
+        head += " · 跨 profile 只读（授权自 capabilities.session_search_allow）"
+    lead = ([prefix] if prefix else []) + [head]
+    blocks = [
+        _format_session_row(i, row)[0] for i, row in enumerate(rows, start=1)
+    ]
+
+    notes: list[str] = []
+    if more:
+        notes.append(
+            "…（还有更多会话，已截断到本次 limit 条 · more sessions exist, raise limit）"
+        )
+    if title_truncated:
+        notes.append(
+            f"（{title_truncated} 条 title 超过 {TITLE_LIMIT} 字符，已截断 · title truncated）"
+        )
+    return _render_output(
+        lead,
+        blocks,
+        notes,
+        no_match_note="（无会话 · no sessions — 检查 profile 或时间范围）",
+        output_truncated=output_truncated,
+    )
 
 
 # ── handler 工厂 · Handler factory ──────────────────────────────────────
@@ -475,17 +625,23 @@ def create_session_search_tool(
         since: str = "",
         until: str = "",
         limit: int = DEFAULT_RESULTS,
+        session_id: str = "",
+        mode: str = DEFAULT_MODE,
     ) -> str:
         """在可见范围内检索历史会话（只读）。
 
         Args:
-            query: 关键词（子串匹配 messages.content；可空 = 按时间列出）
+            query: 关键词（子串匹配 messages.content；可空 = 按时间列出）。仅 mode=messages
             profile: 要查的 profile 名（缺省 = 自己；他人须在 session_search_allow 里）
-            role: 角色过滤（user/assistant/tool/system，可空）
+            role: 角色过滤（user/assistant/tool/system，可空）。仅 mode=messages
             since: 起始时间（含端点）。YYYY-MM-DD / YYYY-MM-DD HH:MM[:SS] /
                 today / yesterday / Nh / Nd / Nw（如 24h、7d、2w）
             until: 截止时间（含端点）。格式同上；只给日期或日历词 ⇒ 当天 23:59:59
             limit: 返回条数（1..50，缺省 20）
+            session_id: 只返回该会话的消息（精确匹配；仍受 profile 可见范围约束）。
+                仅 mode=messages
+            mode: "messages"（缺省，按关键词/时间列消息）| "sessions"
+                （会话摘要列表，按最近活跃倒序）
         """
         from ..paths import get_runtime_db_path
 
@@ -507,17 +663,49 @@ def create_session_search_tool(
             )
 
         # ── 2. 输入闸门 · Input gates ──────────────────────────────────
+        mode_text = str(mode or DEFAULT_MODE).strip().lower()
+        if mode_text not in MODE_VALUES:
+            return (
+                f"[session_search] ❌ 非法 mode: {mode!r}（可用："
+                f"{'/'.join(MODE_VALUES)}；缺省 {DEFAULT_MODE}）· invalid mode"
+            )
+
         query_text = str(query or "")
+        if mode_text == "sessions" and query_text.strip():
+            return (
+                "[session_search] ❌ mode=sessions 不接受 query —— 会话列表只按 "
+                "profile / 时间列出；关键词检索请用 mode=messages（缺省）· "
+                "sessions mode takes no query"
+            )
+
         err = reject_sql_text(query_text)
         if err:
             return f"[session_search] {err}"
 
         if role:
+            if mode_text == "sessions":
+                return (
+                    "[session_search] ❌ mode=sessions 不接受 role（role 只作用于 "
+                    "messages）· sessions mode takes no role"
+                )
             role = str(role).strip().lower()
             if role not in ROLE_VALUES:
                 return (
                     f"[session_search] ❌ 非法 role: {role!r}（可用："
                     f"{'/'.join(ROLE_VALUES)}）"
+                )
+
+        session_text = str(session_id or "").strip()
+        if session_text:
+            if mode_text == "sessions":
+                return (
+                    "[session_search] ❌ mode=sessions 不接受 session_id（session_id 只"
+                    "作用于 messages）· sessions mode takes no session_id"
+                )
+            if not _SESSION_ID_RE.match(session_text):
+                return (
+                    f"[session_search] ❌ 非法 session_id: {session_id!r} —— 会话 id 形如"
+                    "字母数字 + ._:-@（≤128 字符，不支持通配符 / 空白）"
                 )
 
         since_bound = None
@@ -544,14 +732,29 @@ def create_session_search_tool(
                 f"[session_search] ❌ 运行库不存在 · runtime db not found: {db_path}"
             )
 
-        sql, params = build_query(
-            target=target,
-            query=query_text.strip(),
-            role=role,
-            since=since_bound,
-            until=until_bound,
-            limit=clipped_limit,
-        )
+        notes_prefix = ""
+        if wanted > MAX_RESULTS:
+            notes_prefix = (
+                f"[session_search] ⚠️ limit={wanted} 超过上限，已按 {MAX_RESULTS} 条执行"
+            )
+
+        if mode_text == "sessions":
+            sql, params = build_sessions_query(
+                target=target,
+                since=since_bound,
+                until=until_bound,
+                limit=clipped_limit,
+            )
+        else:
+            sql, params = build_query(
+                target=target,
+                query=query_text.strip(),
+                role=role,
+                since=since_bound,
+                until=until_bound,
+                limit=clipped_limit,
+                session_id=session_text or None,
+            )
         try:
             rows, more = await _run_query(db_path, sql, params, clipped_limit)
         except TimeoutError as exc:
@@ -559,15 +762,25 @@ def create_session_search_tool(
         except sqlite3.Error as exc:
             return f"[session_search] ❌ SQL 执行失败 · SQL error: {exc}"
 
+        if mode_text == "sessions":
+            title_truncated = sum(
+                1 for row in rows
+                if len(_one_line(row.get("title") or "")) > TITLE_LIMIT
+            )
+            return format_sessions(
+                caller=owner,
+                target=target,
+                rows=rows,
+                prefix=notes_prefix,
+                more=more,
+                title_truncated=title_truncated,
+                output_truncated=False,
+            )
+
         content_truncated = sum(
             1 for row in rows
             if len(_one_line(row["content"])) > CONTENT_LIMIT
         )
-        notes_prefix = ""
-        if wanted > MAX_RESULTS:
-            notes_prefix = (
-                f"[session_search] ⚠️ limit={wanted} 超过上限，已按 {MAX_RESULTS} 条执行"
-            )
         return format_results(
             caller=owner,
             target=target,
@@ -603,11 +816,24 @@ SESSION_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
         "检索历史会话（只读）· Read-only session history search.\n\n"
         "WHEN TO USE:\n"
         "- 周期性回看自己最近的会话做归纳（定期巡检）\n"
-        "- 需要引用「之前某次对话里说过什么」时先查，而不是猜\n\n"
+        "- 需要引用「之前某次对话里说过什么」时先查，而不是猜\n"
+        "- 先列会话再读消息：mode=sessions 看会话摘要，再按 session_id 读该会话的消息\n\n"
         "SCOPE（默认最小）:\n"
         "- 缺省只能查**你自己**；profile 参数只在调用者的 "
         "capabilities.session_search_allow 显式授权时才生效，否则本条拒绝\n"
-        "- 不传 profile ⇒ 查自己\n\n"
+        "- 不传 profile ⇒ 查自己\n"
+        "- session_id 不放宽可见范围：别人 profile 的 session_id 只会得到「无匹配」，"
+        "不泄露该会话是否存在\n\n"
+        "MODE（两个维度，缺省 messages）:\n"
+        "- mode=messages（缺省）—— 按关键词 / 时间列出**消息**；"
+        "可配 query / role / session_id / since / until / limit\n"
+        "- mode=sessions —— 列出可见 profile 的**会话摘要**：session_id / profile_id / "
+        "platform / title / message_count / created_at / updated_at，按最近活跃"
+        "（updated_at）倒序；since / until 在这一模式比的是 updated_at\n"
+        "- mode=sessions **不接受** query / role / session_id（给了直接报错，不静默忽略）；"
+        "未知 mode 同样报错\n"
+        "- session_id（仅 mode=messages）—— 只返回该会话的消息（精确匹配）；"
+        "空 query + session_id ⇒ 该会话最近的消息\n\n"
         "NOT FOR:\n"
         "- 任意 SQL 查询 —— 那是 db_query；本工具不接受 SQL 文本\n"
         "- 找文件 / 找代码 —— 用 search_files\n\n"
@@ -620,9 +846,10 @@ SESSION_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
         "since=7d ⇒ 过去 7 天起点 00:00:00，until=7d ⇒ 7 天前那天 23:59:59\n"
         "- 解析不了的写法（0d / 1m / 负号 / 小数）直接报错并列出可用格式\n\n"
         "OUTPUT:\n"
-        "- 单次 ≤ 50 条，content 每条 ≤ 500 字符，总输出 ≤ 8000 字符；"
-        "被裁剪时会明说（「已截断」）\n"
-        "- 每条带 profile / session_id / 时间 / 角色 / 片段"
+        "- 单次 ≤ 50 条，content 每条 ≤ 500 字符，title 每条 ≤ 200 字符，"
+        "总输出 ≤ 8000 字符；被裁剪时会明说（「已截断」）\n"
+        "- 每条消息带 profile / session_id / 时间 / 角色 / 片段；"
+        "每条会话带 profile / session_id / platform / msgs / created / updated / title"
     ),
     "input_schema": {
         "type": "object",
@@ -644,7 +871,29 @@ SESSION_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
             "role": {
                 "type": "string",
                 "enum": list(ROLE_VALUES),
-                "description": "角色过滤（可省）· Optional role filter",
+                "description": "角色过滤（可省；仅 mode=messages）· Optional role filter",
+            },
+            "session_id": {
+                "type": "string",
+                "description": (
+                    "只返回该会话的消息（精确匹配；仅 mode=messages；空 query + session_id "
+                    "⇒ 该会话最近的消息）。仍受 profile 可见范围约束：别人 profile 的 "
+                    "session_id 只会得到「无匹配」· Only this session's messages "
+                    "(messages mode only; still bounded by profile visibility)"
+                ),
+            },
+            "mode": {
+                "type": "string",
+                "enum": list(MODE_VALUES),
+                "default": DEFAULT_MODE,
+                "description": (
+                    "输出维度：messages（缺省）= 按关键词/时间列**消息**；"
+                    "sessions = 列可见 profile 的**会话摘要**（session_id / profile_id / "
+                    "platform / title / message_count / created_at / updated_at），"
+                    "按最近活跃（updated_at）倒序，since/until 比 updated_at，"
+                    "不接受 query / role / session_id · messages (default) = message "
+                    "search/listing; sessions = session summary list"
+                ),
             },
             "since": {
                 "type": "string",
