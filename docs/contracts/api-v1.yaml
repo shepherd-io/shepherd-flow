@@ -702,6 +702,13 @@ paths:
         翻页投影（keyset 游标，默认 50 条 / 上限 200 条）。**不含 `content`**（正文走详情：
         `GET /v1/issues/{issueId}` 或 `GET /v1/projects/{projectId}/issues/{issueNumber}`）——
         列表按条数放大响应体，正文不跟着翻页走。
+
+        0.7.1 · #260 M5：可按自定义字段过滤（`field.<key>` / 后缀操作符，多条 AND）与排序
+        （`sort=±field.<key>`），只对本项目**已选择**的字段生效。带字段过滤或排序时，游标
+        scope 绑定**规范化过滤指纹 + 排序指纹 + 查看者 + 项目字段选择版本**
+        （`project_field_selections.revision`）：任一变化用旧 cursor ⇒ 400 `invalid_cursor`
+        （`details.reason=scope_mismatch`），不串页；不带字段参数时 scope 与既有行为一字
+        不改（旧 cursor 照旧可用）。
       parameters:
         - name: projectId
           in: path
@@ -725,6 +732,42 @@ paths:
             0.7.1 · #260 M3：列表**默认不带** `fields`；`include=fields` 时每项携带解码值
             映射 `key -> value`（只含本项目已选择且对调用者可见、且有值的字段）。其它取值 ⇒
             400 `invalid_argument`（`details.reason=invalid_include`）。
+        - name: sort
+          in: query
+          schema: {type: string}
+          description: >-
+            0.7.1 · #260 M5（design `custom-fields.md` §4.3）：自定义字段排序。
+            `sort=field.<key>`（升序）/ `sort=-field.<key>`（降序）；**单排序键**
+            （复合排序 `field.a,field.b` ⇒ `invalid_argument` /
+            `details.reason=composite_sort_not_supported`；多个 `sort` 参数同样拒）。
+            仅 `integer` / `number` / `date` / `datetime` 字段可排序（其余 ⇒
+            `invalid_argument` / `field_type_not_sortable`）。缺失值统一排最后
+            （`NULLS LAST`），次键固定 `id`。只看本项目**已选择**的字段：可见但未选 /
+            已归档 / `applies_to` 错配 ⇒ 400 `field_not_selected_in_project`；不存在或
+            `visibility=managers` 对非管理者 ⇒ 400 `unknown_field`（同码，防侧信道）。
+            排序生效时 keyset 游标存 `(has_value, sort_value, id)`。
+        - name: field.<key>
+          in: query
+          schema: {type: string}
+          description: >-
+            0.7.1 · #260 M5（§4.2）：**前缀规则**的自定义字段过滤参数族（`field.` 前缀的
+            query 参数不再按「未知参数」拒，交给字段过滤器校验；非 `field.` 的未知参数照旧
+            400 `invalid_argument` / `unknown_parameter`）。等值：`field.<key>=value`；
+            后缀操作符：`field.<key>.ne=` / `.in=`（逗号分隔**或**重复参数） /
+            `.contains=` / `.exists=` / `.gt=` / `.gte=` / `.lt=` / `.lte=`；多条件之间
+            AND。操作符闭集按值类型复用 0.7 条件 DSL（§4.1）：`string`/`text`/`url` 有
+            `contains`（子串）与 `eq`/`ne`/`in`/`exists`；`integer`/`number`/`date`/
+            `datetime` 另有比较型；`bool`/`enum`/`user` 只 `eq`/`ne`/`in`/`exists`；
+            `multi_enum` 只 `contains`（标量 = 任一命中，列表 = 全部包含）与 `exists`。
+            缺失值不满足任何正向断言（`ne` 对缺失为 false；「不存在」只能 `exists=false`）。
+            值按类型严格解析（`bool` 与数字不混、`number` 拒 NaN/Infinity、`date` /
+            `datetime` 按规范值比较）⇒ 类型不符 400 `field_type_mismatch`，值 / 选项非法 400
+            `field_value_not_allowed`，未知后缀 / 非法 key / 操作符不被该类型接受 ⇒ 400
+            `invalid_argument`（`details.reason` 分别为 `unknown_field_operator` /
+            `invalid_field_key` / `custom_field_operator_not_allowed`）。字段可用性：不存在
+            或 `visibility=managers` 对非管理者 ⇒ 400 `unknown_field`（先判可见性，与不存在
+            响应一致，防侧信道）；可见但未选 / 已归档 / `applies_to` 错配 ⇒ 400
+            `field_not_selected_in_project`。
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
