@@ -83,6 +83,10 @@ IDENTITY_RESOLVE_MAX = 200
 #: ``GET /v1/projects/{projectId}/issue-task-counts`` 的 ``issueIds`` 原始项上限（#384）。
 ISSUE_TASK_COUNTS_MAX = 200
 
+#: 0.7.2 · #425 · 项目范围身份枚举可收窄的身份种类。``identity_store.KINDS`` 里的
+#: ``app``（应用型主体：内核通知 / MCP 工具面）不属于「项目成员目录」，不开放过滤。
+PROJECT_IDENTITY_KINDS: tuple[str, ...] = ("human", "agent")
+
 #: OpenAPI ``paths`` 下允许出现的方法键（用来从契约里枚举操作）。
 _HTTP_METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 
@@ -275,6 +279,9 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     ),
     # #128 项目成员查询（可见性同项目读：非成员 404，不泄露其他项目成员）
     RouteSpec("GET", "/v1/projects/{projectId}/members", "project_members"),
+    # 0.7.2 · #425 · 项目范围身份枚举：有效成员 × 身份投影 + ``project_role``
+    # （``project:read``；非成员 / 项目不存在 ⇒ 404 project_not_found）。
+    RouteSpec("GET", "/v1/projects/{projectId}/identities", "project_identities"),
     # 成员变更事件读回：必须排在 /members/{subjectUid} 之前，
     # 否则 events 会被当成一个成员 uid。
     RouteSpec(
@@ -1229,6 +1236,20 @@ class ApiApp:
                     query,
                     path=path,
                     request_id=request_id,
+                )
+            if spec.handler == "project_identities":
+                # 0.7.2 · #425 · 权限复用 ``project:read``（与 members 同口径）：
+                # 非成员 / 项目不存在 ⇒ 404 project_not_found（不区分，不泄露存在性）。
+                who = self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_PROJECT_READ,
+                )
+                return self._project_identities(
+                    conn, who, params.get("projectId", ""), query
                 )
             if spec.handler in (
                 "project_members",
@@ -6567,6 +6588,61 @@ class ApiApp:
             project_id,
             after=_single(query, "after") or 0,
             limit=limit,
+        )
+        return _json(200, payload)
+
+    # ── 0.7.2 · #425 项目范围身份枚举 ───────────────────────────────────
+
+    def _project_identities(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        project_id: str,
+        query: dict[str, list[str]],
+    ) -> Response:
+        """``GET /v1/projects/{projectId}/identities`` —— 项目有效成员的身份目录（只读）。
+
+        权限复用 ``project:read``（与 ``/members`` 同口径）：非成员 / 项目不存在
+        ⇒ 404 ``project_not_found``（调用方已在分派处过 ``_authenticate_project``）。
+
+        查询参数闭集 ``limit`` / ``cursor`` / ``kind`` / ``status``（未知参数 400
+        ``unknown_parameter``；``offset`` 照旧 400 ``offset_not_supported``）：
+
+        - ``kind`` ∈ ``human`` / ``agent``（可选；``app`` 等其余取值 400 ``invalid_kind``）
+        - ``status`` ∈ identity 账本的合法状态（``identity_store.STATUSES``：``active`` /
+          ``disabled``；其余 400 ``invalid_status``）
+        - 空值等同不过滤。
+
+        每条 ``items[i]`` = 与 ``GET /v1/identities/{uid}`` 同形状的投影（含 #442 M6 的
+        可见 ``attributes``；**恒不带** ``last_seen_at``）+ ``project_role``（当前有效
+        成员角色）。分页以 ``project_members`` 的既有 keyset 为主游标（排除已撤销成员），
+        整窗一次批量投影（查询次数不随条目数增长）；扫描上限
+        ``reads.IDENTITY_ENUM_SCAN_MAX`` 行 / 请求，过滤命中率低时页可能不足 ``limit``
+        并带 ``next_cursor``。
+        """
+        limit, cursor = _paging_params(query, extra=("kind", "status"))
+        kind = _single(query, "kind").strip().lower()
+        if kind and kind not in PROJECT_IDENTITY_KINDS:
+            raise errors.invalid_argument(
+                "invalid_kind", param="kind", allowed=list(PROJECT_IDENTITY_KINDS)
+            )
+        from shepherd import identity_store as id_store
+
+        status = _single(query, "status").strip().lower()
+        if status and status not in id_store.STATUSES:
+            raise errors.invalid_argument(
+                "invalid_status", param="status", allowed=list(id_store.STATUSES)
+            )
+        payload = reads.list_project_identities(
+            conn,
+            project_id,
+            viewer_uid=who.uid,
+            kind=kind,
+            status=status,
+            limit=limit,
+            cursor=cursor,
+            secret=self.config.cursor_secret,
+            projector=lambda uids: self._identity_projections(uids, caller_uid=who.uid),
         )
         return _json(200, payload)
 

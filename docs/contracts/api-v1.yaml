@@ -1177,6 +1177,56 @@ paths:
         "400": {$ref: "#/components/responses/BadRequest"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /v1/projects/{projectId}/identities:
+    get:
+      tags: [delivery]
+      summary: 项目范围身份枚举（有效成员 × 身份投影 + project_role；keyset 分页）
+      description: >-
+        只枚举**本项目的当前有效成员**（`project_members.revoked_at_ms IS NULL`），不做
+        整库枚举。每条 `items[i]` = 与 `GET /v1/identities/{uid}` 同形状的投影（含 #442
+        的可见 `attributes`；**恒不带** `last_seen_at`）+ `project_role`（当前有效成员
+        角色）。权限复用 `project:read`（与 `/members` 同口径）：非成员 / 项目不存在
+        ⇒ 404 `project_not_found`（不区分，不泄露存在性）。跨项目严格隔离：只可能返回
+        路径项目自己的有效成员。
+
+        分页：主游标是 `project_members` 的既有 keyset `(granted_at_ms, id)`；游标签名
+        scope 绑定 `(projectId, viewer_uid, kind, status)` —— 跨项目 / 跨主体 / 换过滤
+        条件复用游标 ⇒ 400 `invalid_cursor`。身份账本与 flow.db 分库（不能跨库 JOIN）⇒
+        「成员行分页 → 一次批量投影」：单次请求最多扫描 200 个成员行（扫描上限，不做
+        无界续扫），整窗一次批量取投影（查询次数不随条目数 / `limit` 增长）。过滤 `kind` /
+        `status` 命中率低或扫描窗口用尽时，`items` 可能少于 `limit`（可为空）但照旧带
+        `next_cursor`：按 `next_cursor` 继续翻页即可，不重复、不漏行；`next_cursor` 为
+        null 才表示已翻完。
+
+        查询参数闭集 `limit` / `cursor` / `kind` / `status`：未知参数 400
+        `invalid_argument`（`details.reason=unknown_parameter`），`offset` 400
+        `offset_not_supported`。`kind` 只接受 `human` / `agent`（其余含 `app` ⇒ 400
+        `invalid_kind`）；`status` 只接受 identity 账本的合法状态 `active` / `disabled`
+        （其余 ⇒ 400 `invalid_status`）；空值等同不过滤。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: kind
+          in: query
+          description: 身份种类过滤（human / agent）；缺省或空串 = 不过滤
+          schema: {type: string, enum: [human, agent]}
+        - name: status
+          in: query
+          description: identity 状态过滤（identity 账本合法枚举 active / disabled）；缺省或空串 = 不过滤
+          schema: {type: string, enum: [active, disabled]}
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProjectIdentityPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/projects/{projectId}/members/events:
     get:
       tags: [delivery]
@@ -8564,6 +8614,31 @@ components:
           items: {$ref: "#/components/schemas/ProjectMember"}
         next_cursor: {type: [string, "null"]}
 
+    ProjectIdentity:
+      allOf:
+        - $ref: "#/components/schemas/IdentityProjection"
+        - type: object
+          description: >-
+            项目范围身份枚举的数组项（`GET /v1/projects/{projectId}/identities`）：
+            与 `IdentityProjection` 同形状（含可见 `attributes`；**不含**
+            `last_seen_at`）+ `project_role`。`exists:false` 的最小投影照旧出现
+            （成员在 `project_members` 里但身份账本里还没有行），带 `project_role`。
+          required: [project_role]
+          properties:
+            project_role:
+              type: string
+              description: >-
+                该项目当前有效成员角色（`reporter` / `developer` / `maintainer` /
+                `owner`）；与 `GET /v1/projects/{projectId}/members` 的 `role` 同源
+
+    ProjectIdentityPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/ProjectIdentity"}
+        next_cursor: {type: [string, "null"]}
+
     Subscription:
       type: object
       description: >-
@@ -8771,18 +8846,21 @@ components:
 
     IdentityProjection:
       type: object
-      required: [exists, uid, owner_uid, owner_display_name, owner_nickname, nickname]
+      required: [exists, uid, owner_uid, owner_display_name, owner_nickname, nickname, attributes]
       description: |
         身份只读投影（`GET /v1/identities/{uid}` 与 `POST /v1/identities/resolve`
         的数组项同形状）。`exists:false` 是最小投影（只有 `exists` / `uid` /
         `status: never_provisioned` / 空 `bindings` / 三个空 owner 字段（`owner_uid` /
-        `owner_display_name` / `owner_nickname`）/ 空 `nickname`）；`owner_uid` 只取
+        `owner_display_name` / `owner_nickname`）/ 空 `nickname` / 空 `attributes`）；`owner_uid` 只取
         active `agent_ownership`，`owner_display_name` 取 owner 的
         `identities.display_name`、`owner_nickname` 取 owner 的
         `identities.nickname`（#397；两者同一行、同一次查询取回；查不到 ⇒ 空串，不伪造）。
         `nickname`（#386）是用户自选展示名，展示优先它、为空回落 `display_name`
         （后者仍是 IdP / enrollment 真源）；owner 标签同理：
         `owner_nickname` → `owner_display_name`。
+        `attributes`（#442 M6）是恒定键：`{key: value}`（只有值，不带元数据），按 §9.2
+        三档可见性裁剪；不可见 / 无值 / 目标停用 / 不存在 ⇒ `{}`（键缺失，不是 `null`）；
+        批量共享项目用一条 SQL，不 N+1。
       properties:
         exists: {type: boolean}
         uid: {type: string}
@@ -8793,6 +8871,13 @@ components:
         nickname:
           type: string
           description: 用户自选展示名（#386；未设置 / 被清除 ⇒ 空串）
+        attributes:
+          type: object
+          description: |-
+            #442 M6 · identity 全局属性的可见投影 `{key: value}`（只有值，不带元数据）。
+            恒定键：最小投影（`exists:false`）为空对象；对调用者不可见 / 无值 / 停用的字段
+            不出现
+          additionalProperties: true
         owner_uid:
           type: string
           description: agent 的当前 active owner uid；无 active 绑定 / 非 agent / 不存在 ⇒ 空串
