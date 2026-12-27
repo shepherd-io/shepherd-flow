@@ -66,7 +66,7 @@
 
 - `field_id TEXT NOT NULL`、`entity_type TEXT NOT NULL CHECK IN ('issue','task','identity')`、`entity_id TEXT NOT NULL`。
 - `value_json TEXT NOT NULL`：**稳定编码真源**。
-- `value_num NUMERIC`：`integer` / `number` / `date` / `datetime` 的类型化索引值（`date` / `datetime` 用 UTC 毫秒或规范 ISO 可比较值）；`bool` 落 0/1。
+- `value_num NUMERIC`：`integer` / `number` / `date` / `datetime` 的类型化索引值（`date` / `datetime` 一律用 UTC epoch 毫秒，钉死口径见 §3.2）；`bool` 落 0/1。
 - `value_text TEXT`：`string` / `text` / `enum` / `url` / `user` 的类型化索引值；`multi_enum` 存规范 JSON。
 - `revision INTEGER NOT NULL DEFAULT 1`、`updated_by TEXT NOT NULL DEFAULT ''`、`updated_at_ms INTEGER NOT NULL DEFAULT 0`。
 - 主键 / 唯一：`PRIMARY KEY (field_id, entity_type, entity_id)`。
@@ -116,8 +116,8 @@
 | `integer` | 整数（不接受字符串隐式转换） | JSON 整数 / `value_num` | 是 |
 | `number` | 有限小数；拒绝 NaN / Infinity | JSON 数值 / `value_num` | 是 |
 | `bool` | `true` / `false` | JSON 布尔 / `value_num` 0/1 | 否 |
-| `date` | `YYYY-MM-DD` | 规范日期 / `value_num` | 是 |
-| `datetime` | ISO 8601，统一 UTC | UTC epoch ms / `value_num` | 是 |
+| `date` | `YYYY-MM-DD`（非法日历日拒绝） | JSON 字符串 / `value_num` = UTC 00:00 的 epoch 毫秒 | 是 |
+| `datetime` | ISO 8601 且必须带时区（`Z` 或 `±HH:MM`） | 规范 ISO `YYYY-MM-DDTHH:MM:SS.mmmZ` / `value_num` = UTC epoch 毫秒（毫秒精度，亚毫秒截断） | 是 |
 | `enum` | 单选，必须在 `enum_json` 内 | JSON 字符串 / `value_text` | 否（后续可按选项序） |
 | `multi_enum` | 多选，去重，元素在 `enum_json` 内 | JSON 数组 / `value_text` 存规范 JSON | 否 |
 | `user` | uid 字符串（v1 校验格式，不跨服务确认账号存在） | JSON 字符串 / `value_text` | 否 |
@@ -129,6 +129,10 @@
 - `value_json` 使用稳定编码：对象键排序、数组保持输入顺序、数字不转字符串。同一语义值不会因编码差异产生两条记录。
 - 编码 / 校验 / 过滤值规范化共用**同一编码函数**：写侧 `validate_and_encode`、读侧 `decode`、过滤侧 `canonical_filter_value`。
 - 空值表示清除，不存 `null` 行；清除也写事件。
+- **日期时间比较值钉死（不留二义）**：`date` 的 `value_num` = 该日 **UTC 00:00 的 epoch 毫秒**（不取整数日序、不存 ISO 串）；`datetime` 的 `value_num` = **UTC epoch 毫秒**（毫秒精度，亚毫秒截断），`value_json` = 规范 ISO `YYYY-MM-DDTHH:MM:SS.mmmZ`（`+08:00` 与 `Z` 表达同一时刻 ⇒ 同一编码，不产生两条记录）。两者因此与 `integer` / `number` 共用 `value_num` 的比较语义（同一个 `idx_field_values_num`）。
+- **数值归一化**：`number` 的 `3` 与 `3.0` 是同一语义值 ⇒ 一律编码 `3.0`（`value_json` 稳定）；`integer` 保留整数形态；`integer` 不接受 `float` / 字符串隐式转换，`bool` 不接受 `0` / `1`（`true` ≠ `1`）。
+- **类型化索引列**：`value_num` ← `integer` / `number` / `bool`(0/1) / `date` / `datetime`；`value_text` ← `string` / `text` / `enum` / `url` / `user` / `multi_enum`（后者的 `value_text` 与 `value_json` 是同一串规范 JSON：去重 + 保持输入顺序）；其余列为 `NULL`。
+- **读侧 `decode` 只校验形状、不重跑约束**：历史值不因定义后续收紧（枚举删项、`max_length` 调小、`min`/`max` 收窄）而读不回来（同「历史数据不追溯」口径）。
 
 ### 3.3 校验与错误码
 
@@ -139,12 +143,13 @@
 - `integer`：必须是整数；不接受字符串静默转换。
 - `number`：有限数值；拒绝 NaN / Infinity。
 - `bool`：只接受布尔值（`true` ≠ `1`）。
-- `date`：ISO 日期，例如 `2026-11-28`；非法日期拒绝。
-- `datetime`：ISO 8601，带时区或统一按 UTC。
+- `date`：ISO 日期 `YYYY-MM-DD`；非法日历日（如 `2026-02-30`）与非该形态的输入（`20261128`、`2026-1-1`、带时间的串）一律拒绝。
+- `datetime`：ISO 8601 **必须带时区**（`Z` 或 `±HH:MM`）；不带时区的裸时间拒绝（歧义不猜），统一折算 UTC 后按毫秒编码。
 - `enum`：值必须在 `enum_json` 中。
 - `multi_enum`：数组、去重、每一项都在枚举中。
 - `user`：非空 uid 字符串；只校验格式，不跨服务确认存在。
 - `url`：只允许 `http` / `https`。
+- `validation_json`（M1 基础校验，未知键不解释）：`max_length`（`string` 默认 500 / `text` 默认 20000 / `url` 默认 2000）、`min` / `max`（`integer` / `number` / `date` / `datetime`）、`pattern`（`string` / `text` / `url`，整串 `fullmatch`）。
 
 错误码（稳定机读码）：
 

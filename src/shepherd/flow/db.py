@@ -440,6 +440,10 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "automation_runs",
     "automation_runner_state",
     "automation_runner_lease",
+    # 068 · 0.7.1 / #260 M1 · 自定义字段三层模型（定义 / 值 / append-only 事件）
+    "field_defs",
+    "field_values",
+    "field_events",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -1506,6 +1510,9 @@ def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> No
     _migrate_project_workspace_mode(conn)
     # 062：全局状态 / 角色 / 迁移策略 seed + 存量回填（一次性，schema_flags 标记）。
     _ensure_workflow_foundation(conn)
+    # 068：自定义字段三层模型（0.7.1 · #260 M1）—— legacy project_field_defs 一次性
+    # 复制进 field_defs（schema_flags.custom_fields_v1 标记；已置位只读一行标记）。
+    _ensure_custom_fields(conn)
     conn.commit()
     conn.close()
 
@@ -1803,6 +1810,56 @@ def _ensure_workflow_foundation(conn: sqlite3.Connection) -> None:
         return
     conn.executescript(_WORKFLOW_FOUNDATION_SEED_SQL)
     conn.execute("INSERT INTO schema_flags(name) VALUES ('workflow_foundation_v1')")
+
+
+#: 068 · 0.7.1 / #260 M1 · 自定义字段默认可写角色（设计 §2.1 ``editable_roles_json`` 默认值）
+CUSTOM_FIELD_DEFAULT_EDITABLE_ROLES_JSON = '["owner","maintainer","developer"]'
+
+
+def _ensure_custom_fields(conn: sqlite3.Connection) -> None:
+    """一次性把 legacy ``project_field_defs`` 复制进 ``field_defs``（幂等 · schema_flags）。
+
+    对应迁移 068 尾段（legacy 映射 · 设计 §2.5）：``type`` 五值同名映射为 ``value_type``；
+    ``required=1 → required_at='create'`` / ``0 → 'none'``；``label = key``；
+    ``applies_to='issue'``；``visibility='project'``；``editable_roles_json`` 取默认；
+    ``created_by='migration'``；``default_json=''``；``enum_json`` / ``created_at_ms``
+    原样带过（``updated_at_ms=0`` / ``updated_by=''`` / ``revision=1``）。
+
+    - 幂等靠 ``schema_flags`` 标记（``custom_fields_v1``）：跑过一次之后每次
+      ``ensure_schema()`` 只读一行标记，不再对每个读写路径抢写锁。
+    - 复制语句自带 ``NOT EXISTS`` 守卫（标记未置位但行已在 ⇒ 不重复插入、不撞唯一索引）；
+      只搬 ``type`` 五值闭集内的行（脏值不阻断迁移）。
+    - 失败不写标记，下次重跑。
+    - legacy 旧表**只读、不改写、不删**（设计 §2.5）。
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_flags ("
+        " name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))"
+    )
+    done = conn.execute(
+        "SELECT 1 FROM schema_flags WHERE name = 'custom_fields_v1'"
+    ).fetchone()
+    if done is not None:
+        return
+    conn.execute(
+        "INSERT INTO field_defs ("
+        " field_id, project_id, key, label, description, value_type, applies_to,"
+        " required_at, default_json, validation_json, enum_json, visibility,"
+        " editable_roles_json, archived_at_ms, created_by, created_at_ms,"
+        " updated_by, updated_at_ms, revision)"
+        " SELECT 'fld_' || lower(hex(randomblob(8))), p.project_id, p.key, p.key, '',"
+        " p.type, 'issue', CASE WHEN p.required = 1 THEN 'create' ELSE 'none' END, '',"
+        " '{}', COALESCE(p.enum_json, '[]'), 'project', ?, NULL, 'migration',"
+        " COALESCE(p.created_at_ms, 0), '', 0, 1"
+        " FROM project_field_defs p"
+        " WHERE p.type IN ('string','number','bool','enum','date')"
+        " AND NOT EXISTS (SELECT 1 FROM schema_flags WHERE name = 'custom_fields_v1')"
+        " AND NOT EXISTS (SELECT 1 FROM field_defs f"
+        " WHERE f.project_id = p.project_id AND f.key = p.key"
+        " AND f.archived_at_ms IS NULL)",
+        (CUSTOM_FIELD_DEFAULT_EDITABLE_ROLES_JSON,),
+    )
+    conn.execute("INSERT INTO schema_flags(name) VALUES ('custom_fields_v1')")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -3529,6 +3586,77 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           acquired_at_ms INTEGER NOT NULL DEFAULT 0,
           renewed_at_ms  INTEGER NOT NULL DEFAULT 0
         );
+        -- 068 · 0.7.1 / #260 M1 · 自定义字段（与迁移 068 逐字同构）
+        CREATE TABLE IF NOT EXISTS field_defs (
+          field_id            TEXT PRIMARY KEY,
+          project_id          TEXT NOT NULL,
+          key                 TEXT NOT NULL,
+          label               TEXT NOT NULL,
+          description         TEXT NOT NULL DEFAULT '',
+          value_type          TEXT NOT NULL CHECK (value_type IN ('string','text','integer','number','bool','date','datetime','enum','multi_enum','user','url')),
+          applies_to          TEXT NOT NULL DEFAULT 'issue' CHECK (applies_to IN ('issue','task','both','identity')),
+          required_at         TEXT NOT NULL DEFAULT 'none' CHECK (required_at IN ('none','create','start','resolve','confirm')),
+          default_json        TEXT NOT NULL DEFAULT '',
+          validation_json     TEXT NOT NULL DEFAULT '{}',
+          enum_json           TEXT NOT NULL DEFAULT '[]',
+          visibility          TEXT NOT NULL DEFAULT 'project' CHECK (visibility IN ('project','managers')),
+          editable_roles_json TEXT NOT NULL DEFAULT '["owner","maintainer","developer"]',
+          archived_at_ms      INTEGER,
+          created_by          TEXT NOT NULL DEFAULT '',
+          created_at_ms       INTEGER NOT NULL DEFAULT 0,
+          updated_by          TEXT NOT NULL DEFAULT '',
+          updated_at_ms       INTEGER NOT NULL DEFAULT 0,
+          revision            INTEGER NOT NULL DEFAULT 1,
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_field_defs_active_key
+          ON field_defs(project_id, key) WHERE archived_at_ms IS NULL;
+        CREATE TABLE IF NOT EXISTS field_values (
+          field_id      TEXT NOT NULL,
+          entity_type   TEXT NOT NULL CHECK (entity_type IN ('issue','task','identity')),
+          entity_id     TEXT NOT NULL,
+          value_json    TEXT NOT NULL,
+          value_num     NUMERIC,
+          value_text    TEXT,
+          revision      INTEGER NOT NULL DEFAULT 1,
+          updated_by    TEXT NOT NULL DEFAULT '',
+          updated_at_ms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (field_id, entity_type, entity_id),
+          FOREIGN KEY (field_id) REFERENCES field_defs(field_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_field_values_num
+          ON field_values(field_id, value_num);
+        CREATE INDEX IF NOT EXISTS idx_field_values_text
+          ON field_values(field_id, value_text);
+        CREATE INDEX IF NOT EXISTS idx_field_values_entity
+          ON field_values(entity_type, entity_id);
+        CREATE TABLE IF NOT EXISTS field_events (
+          event_id        TEXT PRIMARY KEY,
+          field_id        TEXT NOT NULL,
+          entity_type     TEXT NOT NULL DEFAULT '' CHECK (entity_type IN ('','issue','task','identity')),
+          entity_id       TEXT NOT NULL DEFAULT '',
+          action          TEXT NOT NULL CHECK (action IN ('def_create','def_update','def_archive','set','clear')),
+          old_value_json  TEXT NOT NULL DEFAULT '',
+          new_value_json  TEXT NOT NULL DEFAULT '',
+          actor_uid       TEXT NOT NULL DEFAULT '',
+          actor_kind      TEXT NOT NULL DEFAULT '',
+          request_id      TEXT NOT NULL DEFAULT '',
+          created_at_ms   INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_field_events_entity
+          ON field_events(entity_type, entity_id, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_field_events_field
+          ON field_events(field_id, created_at_ms);
+        CREATE TRIGGER IF NOT EXISTS trg_field_events_append_only_update
+        BEFORE UPDATE ON field_events
+        BEGIN
+          SELECT RAISE(ABORT, 'field_events is append-only');
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_field_events_append_only_delete
+        BEFORE DELETE ON field_events
+        BEGIN
+          SELECT RAISE(ABORT, 'field_events is append-only');
+        END;
         """
     )
     # jscpd:ignore-end

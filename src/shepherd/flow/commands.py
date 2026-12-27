@@ -4425,6 +4425,16 @@ def delete_project(
             ).fetchall()
             for issue_row in issue_rows:
                 _purge_issue_rows(work, str(issue_row["id"]))
+            # 0.7.1 · #260 M1：自定义字段的项目级清理。``field_defs`` 随项目删；``field_values``
+            # 没有 project_id 列（按 field_id 反查清理，FK ON DELETE CASCADE 也兜一层）。
+            # ``field_events`` 是 append-only 审计历史（触发器拒 DELETE），与 ``domain_events``
+            # / ``automation_runs`` 同口径**故意保留**，不是孤儿。
+            if guard.has_table(work, "field_values") and guard.has_table(work, "field_defs"):
+                work.execute(
+                    "DELETE FROM field_values WHERE field_id IN"
+                    " (SELECT field_id FROM field_defs WHERE project_id = ?)",
+                    (project_s,),
+                )
             for table in (
                 "project_versions",
                 "project_issue_seq",
@@ -4432,6 +4442,8 @@ def delete_project(
                 "project_paths",
                 "pending_grants",
                 "project_field_defs",
+                # 0.7.1 · #260 M1：自定义字段定义层（新真源；值层已先按 field_id 清理）
+                "field_defs",
                 # 0.5.0 · #317 4B：项目删除时一并清理订阅定义（避免孤儿行；事件账本保留）
                 "event_subscriptions",
                 "project_members",

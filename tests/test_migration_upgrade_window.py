@@ -71,6 +71,10 @@ REQUIRED_LATEST_TABLES = {
     "automation_runs",
     "automation_runner_state",
     "automation_runner_lease",
+    # 068 · 0.7.1 / #260 M1 · 自定义字段三层模型（定义 / 值 / append-only 事件）
+    "field_defs",
+    "field_values",
+    "field_events",
 }
 
 #: latest 必须具备的列（迁移 045/048/049/050/051/052/053 等的落点）。
@@ -132,6 +136,13 @@ REQUIRED_LATEST_INDEXES = {
     # 067 · 0.7.0 / #432 M0 · 事件自动化基础层
     "idx_automation_rules_project",
     "idx_automation_runs_project",
+    # 068 · 0.7.1 / #260 M1 · 自定义字段（活跃 key 部分唯一索引 + 类型化索引）
+    "idx_field_defs_active_key",
+    "idx_field_values_num",
+    "idx_field_values_text",
+    "idx_field_values_entity",
+    "idx_field_events_entity",
+    "idx_field_events_field",
 }
 
 #: 存量业务行——写进两个历史快照，升级后必须原样可读。

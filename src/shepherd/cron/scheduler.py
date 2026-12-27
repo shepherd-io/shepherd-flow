@@ -102,6 +102,11 @@ NEW_STATE_TABLES: tuple[str, ...] = (
     "idempotency_keys",
     "gate_policy",
     "gate_tokens",
+    # 0.7.1 · #260 M1：自定义字段三层模型（定义 / 值 / append-only 事件）——
+    # 只备份、不补 DDL；缺任一张即「装不全」响铃（同 023/024 的逐表核对口径）。
+    "field_defs",
+    "field_values",
+    "field_events",
 )
 
 

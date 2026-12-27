@@ -597,9 +597,11 @@ def test_migration_060_columns_exist_and_legacy_db_self_heals(world: World):
     assert (migrations / "066_project_role_selection.sql").is_file()
     # 0.7.0 · #432 M0：067_automation_foundation.sql 新增事件自动化基础层四表 ⇒ latest 到 67
     assert (migrations / "067_automation_foundation.sql").is_file()
+    # 0.7.1 · #260 M1：068_custom_fields.sql 新增自定义字段三层模型三表 ⇒ latest 到 68
+    assert (migrations / "068_custom_fields.sql").is_file()
     from shepherd import schema_baseline as sb
 
-    assert sb.latest_schema_version(migrations) == 67
+    assert sb.latest_schema_version(migrations) == 68
 
 
 # ── ⑧ 纯函数：normalize / 读侧兜底 ────────────────────────────────────────
