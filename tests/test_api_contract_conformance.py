@@ -40,7 +40,14 @@ from shepherd.api.app import Config
 #: 🔴 未实现清单（显式账本）。差集与它必须**逐字相等**：
 #: 契约新加操作 ⇒ 这里少一条 ⇒ 红；实现已接上 ⇒ 这里多一条 ⇒ 也红。
 #: 批次 E 之后为空集：契约里的每个操作都有实现位（指派三态补齐再加一个 decline）。
-PENDING_WRITE_OPS: frozenset[str] = frozenset()
+#: 0.7.1 · #442 D2 重新非空：identity attributes 的两条操作契约草案先登记、实现见 M6。
+PENDING_WRITE_OPS: frozenset[str] = frozenset(
+    {
+        # 0.7.1 · #442 identity attributes（Stage 2 设计定稿 D2 登记契约草案，实现见 M6）
+        "GET /v1/identities/{uid}/attributes",
+        "PUT /v1/identities/{uid}/attributes",
+    }
+)
 
 #: 批次 B **已销账**的 claims 三件 + 批次 C **已销账**的 run 四件 + 批次 D
 #: **已销账**的交付 / 建验收 / 落结论三件 + 批次 E **已销账**的改派
@@ -237,7 +244,14 @@ UNCONTRACTED_SERVED: frozenset[str] = frozenset(
 
 #: 每个待实现操作一条样例请求：``(具体路径, body)``。``body=None`` ⇒ 契约里没有
 #: ``requestBody``（本批只校验传输形状，不校验业务字段）。
-SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {}
+SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {
+    # 0.7.1 · #442 identity attributes（读面无 requestBody；写面样例带一个属性键）
+    "GET /v1/identities/{uid}/attributes": ("/v1/identities/uid-1/attributes", None),
+    "PUT /v1/identities/{uid}/attributes": (
+        "/v1/identities/uid-1/attributes",
+        {"attributes": {"team": "core"}},
+    ),
+}
 
 #: 已销账的十一个操作各自的「契约合法」样例（用来证明它们**不再是 501**）。
 IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
@@ -935,8 +949,12 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
 
 #: 待实现操作在 ``_PENDING_WRITE_ROUTES`` / ``_PENDING_READ_ROUTES`` 里的 handler 名
 #: （501 的 ``details.operation`` 必须点名到它，便于客户端与日志定位）。
-#: 批次 E 之后没有待实现操作 ⇒ 空表。
-HANDLERS: dict[str, str] = {}
+#: 批次 E 之后没有待实现操作；0.7.1 · #442 D2 起有两条（identity attributes）。
+HANDLERS: dict[str, str] = {
+    # 0.7.1 · #442 identity attributes（501 的 details.operation 点名到它）
+    "GET /v1/identities/{uid}/attributes": "get_identity_attributes",
+    "PUT /v1/identities/{uid}/attributes": "set_identity_attributes",
+}
 
 
 @pytest.fixture()
@@ -1098,7 +1116,7 @@ def test_envelope_codes_are_contract_codes_or_registered_drift():
     assert errors.CONTRACT_DRIFT_CODES == {"not_implemented", "idempotency_in_progress"}
 
 
-# ── 2. 2 个未实现操作：稳定 501、错误信封、库里零写入 ──────────────────
+# ── 2. 待实现操作（账本 PENDING_WRITE_OPS）：稳定 501、错误信封、库里零写入 ──
 
 
 @pytest.mark.parametrize("operation", sorted(PENDING_WRITE_OPS))

@@ -463,6 +463,190 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/identities/{uid}/attributes:
+    get:
+      tags: [read]
+      summary: 读某个身份的全局属性（#442；按 visibility 裁剪，有值才出现）
+      description: |
+        #442 identity attributes（全局属性 + 全局定义；设计口径见
+        `docs/design/custom-fields.md` §9，**本节即该设计的契约草案**）。
+
+        ⚠️ **契约已登记、实现未落**（Stage 2 设计定稿 D2 于 2026-12-27 登记）：命中 ⇒ 稳定
+        501 `not_implemented`（`details.operation=get_identity_attributes`）。鉴权仍先于
+        一切（未认证 ⇒ 401，不是 501）。
+
+        - 鉴权：任意已认证主体（与 `GET /v1/identities/{uid}` 同级；不按项目 / kind 裁剪，
+          裁剪在可见性层）。
+        - 可见性（§9.2）：
+          - `public` = 任意已认证主体；
+          - `project` = 调用者与该身份**至少共有一个项目**，且双方在该项目都是 active
+            成员（`project_members.revoked_at_ms IS NULL`）；行的 `role` **不参与**
+            （`reporter` 与 `owner` 同权）；项目 `selection_mode=all` **不**授予可见性；
+          - `managers` = 本人（`caller == {uid}`）**或** active `agent_ownership.owner_uid`
+            （仅当目标 `kind=agent`）；**项目 `maintainer` / `owner` 不因项目关系获得
+            managers 读权**。
+        - 只返回**有值且可见**的字段（按 `key` 升序）；无值 / 不可见 / 已归档 / 非 identity
+          字段**不出现**。不可见与不存在**同形**（都是缺失），不返回「无权」，不区分两者。
+        - 目标已停用（`status != active`）⇒ 同缺失。
+        - 未知 uid / 畸形 uid ⇒ **200** + `attributes: {}`（按缺失，**不 404**）。
+        - 不枚举字段目录：目录走 `GET /v1/custom-fields?applies_to=identity`。
+      parameters:
+        - name: uid
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok（只含有值且对调用者可见的字段；未知 uid 给空 attributes）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [uid, attributes]
+                properties:
+                  uid: {type: string}
+                  attributes:
+                    type: object
+                    additionalProperties:
+                      $ref: "#/components/schemas/IdentityAttributeValue"
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "501":
+          description: 实现未落（not_implemented；details.operation=get_identity_attributes）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    put:
+      tags: [ownership]
+      summary: 写 / 清除某个身份的全局属性（#442；source 由主体推导，不由请求体自报）
+      description: |
+        #442 identity attributes 写面（设计口径见 `docs/design/custom-fields.md` §9.3 / §9.4；
+        **本节即该设计的契约草案**）。
+
+        ⚠️ **契约已登记、实现未落**（Stage 2 设计定稿 D2 于 2026-12-27 登记）：命中 ⇒ 稳定
+        501 `not_implemented`（`details.operation=set_identity_attributes`）。鉴权与传输层
+        校验（415 / 400 / `Idempotency-Key`）仍先于 501。
+
+        写权与 `source`（**完全由主体推导**，请求体没有 `source` 字段）：
+        - 本人（`caller == {uid}`）或目标 agent 的 active owner（human，或本人凭据）⇒
+          `source=manual`；项目角色（含项目 owner / maintainer）**不授予**写权（403
+          `field_readonly`，`details.reason=identity_attribute_forbidden`）；
+        - `kind=app` 且 `app_profiles.scopes` 含 `identity:attributes:sync` ⇒
+          `source=idp-sync`；只含 `identity:attributes:write` ⇒ `source=api`；两者都有 ⇒
+          `idp-sync` 优先；无 scope / 坏数据 ⇒ 403 `field_readonly`
+          （`identity_attributes_scope_required`）；
+        - `override: true` 在 HTTP 面**一律 403** `platform_admin_required`（API 证明不了
+          platform-admin；override 只在进程内 CLI 入口）。
+
+        覆盖优先级 `idp-sync(3) > manual(2) > api(1)`（§9.4）：
+        - 同源同值 ⇒ 200 `changed=false`（no-op，revision 不涨、不写事件）；
+        - 高源覆盖低源 ⇒ 200，`revision+1`、`source` 改写 —— **值相同也算变更**；
+        - 低源覆盖 / 清除高源 ⇒ **409 `attribute_source_conflict`**（**值相同也 409**：
+          不做「猜当前值」的预言机）；`details` 带 `field_key` / `current_source` /
+          `attempted_source` / `action`（`set` / `clear`）。
+
+        请求体闭集：`attributes`（必填、非空对象、1..50 个 key；`value: null` = 清除）、
+        `expected_revisions`（可选，key → 非负整数）、`override`（布尔，缺省 false）、
+        `reason`（仅 override 时允许非空）。未知键 ⇒ 400 `invalid_argument`
+        （`unknown_body_field`）。
+
+        校验顺序（每步失败整批零写入）：传输层 → body 形状 → 幂等登记 → 目标身份存在
+        （404 `identity_not_found`）→ 写权 / source 推导（403）→ 字段可用性（400
+        `unknown_field`，不存在 / 已归档 / 非 identity 三者同码）→ `expected_revisions`
+        （409 `version_conflict`）→ source 优先级（409 `attribute_source_conflict`）→
+        类型 / 约束（400 `field_type_mismatch` / `field_value_not_allowed`）→ 写入。
+
+        - 写面**不判可见性**（§9.3.5）：写权只由主体关系 / scope 决定 ⇒ 可能出现
+          「写得进读不出」（如 sync app 写 `managers` 字段）。
+        - 整批原子；`Idempotency-Key` 必填且幂等单元 = 整个请求（同 key 同体 ⇒ 首次结果，
+          不重复写库 / 不重复写事件；同 key 不同体 ⇒ 409 `idempotency_mismatch`；失败不占键）。
+        - 事件：每个变化的 key 一条 `identity.attribute_changed`（`project_id=''`；payload
+          字段与 `issue.custom_field_changed` 同一套 + `override` / `reason`；**不进**
+          automation trigger 目录）+ `field_events`（`entity_type='identity'`）。
+        - 与 `PATCH /v1/identities/{uid}` 的边界：昵称专用端点**不接受** `attributes`；
+          本端点也**不碰** `identities` 表（不写 `nickname` / `display_name` / `handle` /
+          `status`）。
+      parameters:
+        - name: uid
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [attributes]
+              properties:
+                attributes:
+                  type: object
+                  minProperties: 1
+                  maxProperties: 50
+                  additionalProperties: true
+                  description: key → 值；`null` = 清除该字段值
+                expected_revisions:
+                  type: object
+                  additionalProperties:
+                    type: integer
+                    minimum: 0
+                  description: key → 期望当前 revision（无值 = 0）；不符 ⇒ 409 version_conflict
+                override:
+                  type: boolean
+                  default: false
+                  description: HTTP 面 `true` ⇒ 403 platform_admin_required（override 只在进程内 CLI）
+                reason:
+                  type: string
+                  default: ""
+                  description: 仅 override 时允许非空（trim 后 ≤500）；否则 400 reason_without_override
+      responses:
+        "200":
+          description: ok（attributes 的 key 集 == 请求的 key 集，按 key 升序）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [attributes, changed]
+                properties:
+                  attributes:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      required: [value, revision, changed]
+                      properties:
+                        value:
+                          description: 写入后的值（清除 ⇒ null）
+                        revision: {type: integer}
+                        changed: {type: boolean}
+                  changed: {type: boolean}
+        "400":
+          description: 请求体 / 字段校验失败（unknown_field / field_type_mismatch / field_value_not_allowed / invalid_argument / idempotency_key_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 无写权（field_readonly；details.reason=identity_attribute_forbidden / identity_attributes_scope_required）或 HTTP override（platform_admin_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 目标身份不存在（identity_not_found；不创建身份）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 版本 / source 优先级 / 幂等冲突（version_conflict / attribute_source_conflict / idempotency_mismatch）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "501":
+          description: 实现未落（not_implemented；details.operation=set_identity_attributes）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/projects:
     get:
       tags: [read]
@@ -8051,6 +8235,9 @@ components:
             - dependency_unmet
             - version_conflict
             - idempotency_mismatch
+            # 0.7.1 · #442：identity attributes（source 优先级冲突 / HTTP 面 override 拒绝）
+            - attribute_source_conflict
+            - platform_admin_required
             - self_acceptance_denied
             - owner_unknown
             - gate_blocked
@@ -8640,6 +8827,21 @@ components:
               external_id: {type: string}
               label: {type: string}
               scope: {type: string}
+
+    IdentityAttributeValue:
+      type: object
+      required: [value, revision, value_type, source, updated_at_ms]
+      description: |
+        #442 identity attribute 的单个值（`GET /v1/identities/{uid}/attributes` 的
+        `attributes.<key>`）。**只有有值且对调用者可见**的字段才出现（无值 ⇒ 键缺失，
+        不是 `{value: null}`）；`source` 由写面主体推导（`manual` / `api` / `idp-sync`）。
+      properties:
+        value:
+          description: 解码后的取值（类型见 value_type）
+        revision: {type: integer, minimum: 1}
+        value_type: {type: string, enum: [string, text, integer, number, bool, date, datetime, enum, multi_enum, user, url]}
+        source: {type: string, enum: [manual, api, idp-sync]}
+        updated_at_ms: {type: integer}
 
     AgentEnrollment:
       type: object
