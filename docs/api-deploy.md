@@ -725,6 +725,41 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.22 升级到 0.7.1
+
+0.7.1 是 0.7.0 之上的自定义字段 + 身份属性版本：自定义字段 v3（#260，M1–M5）—— 全局定义目录 + 项目显式选择、11 种值类型、类型化索引、值 / 读模型 / 历史 API、`required_at` 在 `create` / `start` / `resolve` / `confirm` 四个 effect 点守卫、selection-aware 自动化投影与引用校验、`set_custom_field` 动作、列表过滤 / 排序 / cursor scope；身份属性（#442 Stage 2 定稿 + M6）—— 全局 identity 属性、`public|project|managers` 可见性、按 principal 推导 `source`（`idp-sync > manual > api`）、只限进程内 CLI 的管理员 override 与审计、`identity.attribute_changed` 事件、`GET /v1/identities/{uid}` 与 `resolve` 的 `attributes` 投影。**有 schema 增量**：flow.db 新增迁移 **068**（`068_custom_fields.sql`，五张表 `field_defs` / `project_field_selections` / `project_field_selection_items` / `field_values` / `field_events` + 索引 + append-only 触发器），并做一次性 legacy `project_field_defs` 按 key 的全局合并 + 项目选择回填（语义冲突 fail-closed，升级停止）；latest 从 **067** 变为 **068**；runtime.db 无新迁移（latest 仍是 **036**），升级支持基线仍是 **043**（0.2.0）。不新增 `config.yaml` 键、环境变量或 Python 依赖。完整说明见 [releases/v0.7.1.md](releases/v0.7.1.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.7.0 = 067，0.7.1 = 068。0.7.1 的 M2–M6 均不占迁移号（只有 M1 的 068）；#442 identity attributes 不新增 069。
+2. **备份照旧。** 换包前备份 `flow.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚只需换回 0.7.0 包）。
+3. **跑 flow 迁移（写侧）。** 068 建五张表：`field_defs`（全局定义目录，无 `project_id`；活跃 key 全局唯一索引 `idx_field_defs_key_active`、活跃 label 大小写不敏感唯一索引 `idx_field_defs_label_active`）、`project_field_selections`（项目选择头行，默认 `selection_mode='selected'` 显式 opt-in）、`project_field_selection_items`、`field_values`（`value_json` + `value_num` / `value_text` 类型化索引列 + `source` + `revision`）与 `field_events`（append-only 触发器拒 UPDATE / DELETE，不挂外键）—— 加索引与触发器，并把 legacy `project_field_defs` 同 key 同语义的行合并为一个全局定义、为有旧行的项目写 `selected` 选择头行与明细；**无 seed、不 ALTER 既有表**。同 key 语义冲突会让迁移中止（不自动改名、不丢行），升级前先清理冲突的 `project_field_defs`：
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -c \
+     'from shepherd.migration_runner import MigrationRunner; MigrationRunner("/var/lib/shepherd/data/flow.db").run_all()'
+   ```
+   067 → 068 在同一命令里补齐；runtime.db **不用**跑（0.7.1 没有 runtime 迁移）。生产 `flow.db` 不跑 `MigrationRunner` 时，写侧进程启动的 `ensure_schema()` 会自愈同形（含 `schema_flags.custom_fields_v1` 守住的一次性 legacy 合并；`flow/db.py` 与迁移逐字同构）。升级窗口与真实 tag 复验见 [migration-baseline.md](design/migration-baseline.md)。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.7.1`。
+5. **无新配置键（无需改配置）：** `config.yaml` 与 `deployment.automation.*` 原样可用；无新环境变量 / 依赖。
+6. **新 API 面 / 新 CLI（升级前知会）：**
+   - 全局定义 / 选择：`GET` / `POST /v1/custom-fields`、`GET` / `PATCH /v1/custom-fields/{fieldId}`、`POST /v1/custom-fields/{fieldId}/archive`、`GET /v1/custom-fields/{fieldId}/usage`、`GET /v1/projects/{projectId}/fields`、`PUT /v1/projects/{projectId}/fields/selection`（`workflow:manage`，写侧要求 `reason` / `Idempotency-Key` / `If-Match`）。
+   - 值：`GET` / `PATCH /v1/issues/{issueId}/fields`、`DELETE /v1/issues/{issueId}/fields/{key}`、`GET .../fields/{key}/history`，以及 `/tasks/{taskId}` 下同样四条。
+   - 身份属性：`GET` / `PUT /v1/identities/{uid}/attributes`；`GET /v1/identities/{uid}` 与 `POST /v1/identities/resolve` 响应新增恒定键 `attributes`（最小投影也是 `{}`）。
+   - CLI：`shepherd identity attribute set <uid> --key <key> (--value <json> | --clear) [--expected-revision N] --reason <text>`（唯一 override 入口，进程内证明 platform-admin）与 `shepherd identity app-scope set <app-uid> --scopes identity:attributes:sync[,identity:attributes:write]`（写 `app_profiles.scopes` + 审计事件）。
+   - 契约：`docs/contracts/api-v1.yaml` 增加 13 条 path / 16 个操作（共 185 个操作）及新错误码（`invalid_custom_field_config` / `unknown_field` / `field_*` / `attribute_source_conflict` / `platform_admin_required` 等）；`info.version` 为 `0.7.1`。
+7. **行为变化：**
+   - **默认 opt-in**：没有选择头行的项目不启用任何字段（读面空、写 / 过滤 / 排序 `400 field_not_selected_in_project`）；新建全局字段不会自动出现在 `selected` 项目，`mode=all` 项目自动获得。legacy 合并会为有旧定义的项目写 `selected` 选择，原有字段继续可用。
+   - **必填守卫**：`required_at` 只在 `create` / `start` / `resolve` / `confirm` 对已选字段校验，失败整笔回滚并返回 `400 field_required` + `details.missing_fields`；历史数据不追溯；管理员状态纠错不阻断。向 `mode=all` 项目引入 / 扩大必填字段需要 `acknowledge_all_projects: true`。
+   - **可见性与侧信道**：`visibility=managers` 仅项目 `maintainer` / `owner` 可读，非管理者在所有读面（详情 / 列表 / 过滤 / 排序 / 投影）按不存在处理。
+   - **自动化**：值事件 `issue.custom_field_changed` / `task.custom_field_changed` 可触发规则；`set_custom_field` 为第 7 个动作（`value: null` 清除，`source='automation'`）；规则引用未选 / 归档字段在运行期 fail-closed；全局归档被未软删规则引用时 `409 automation_reference_conflict`。
+   - **身份属性**：`public` 任意已认证可读；`project` 需双方为共享项目 active 成员（项目角色与 `mode=all` 不参与）；`managers` 仅本人 / agent 的 active owner / 进程内 platform-admin（HTTP 无 admin 通道）。写 `source` 由 principal 推导（本人 / active owner → `manual`；app scope `identity:attributes:sync` → `idp-sync`、`identity:attributes:write` → `api`）；低源覆盖 / 清除一律 `409 attribute_source_conflict`（同值也拒）；HTTP `override: true` 一律 `403 platform_admin_required`。`identity.attribute_changed` 不进 trigger 目录。
+   - 无新迁移 069；无新权限档（全局定义 / 选择沿用 `workflow:manage`，字段写按项目角色 + `editable_roles_json`，identity 写按 §9.3 的 principal × 关系矩阵）。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.7.1；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）

@@ -36,7 +36,7 @@
 
 ## 2026-12-27: #442 identity attributes Stage 2 —— 可见性矩阵、写权 × `source` 推导、`platform-admin` override 只在进程内、不需要 069
 
-- **Status**：proposed（Stage 2 设计定稿；实现见 M6。是 2026-12-27「自定义字段 v3」条目第 7 点的**实现级细化** —— 归属域 / 可见性三档 / `source` 优先级已在 v3 定死，本条目只补「怎么落地」并定死 v3 留白的四处：读面 SQL、`source` 由谁推导、`idp-sync` 的 principal 载体、管理员 override 在 API 面能不能证明）
+- **Status**：accepted（0.7.1 已落地；Stage 2 设计定稿，实现见 M6。是 2026-12-27「自定义字段 v3」条目第 7 点的**实现级细化** —— 归属域 / 可见性三档 / `source` 优先级已在 v3 定死，本条目只补「怎么落地」并定死 v3 留白的四处：读面 SQL、`source` 由谁推导、`idp-sync` 的 principal 载体、管理员 override 在 API 面能不能证明）
 - **Context**：#442 的 v3 定下了「全局属性 + 全局定义、`public|project|managers`、`idp-sync > manual > api`、override 需 reason / audit、不进 trigger、不参与项目选择」，但实现卡 M6 之前有四处悬空：① `project` 档的「共享项目」用哪张表、`role` 算不算、`selection_mode='all'` 要不要叠加；② 写面 `source` 到底从哪读（`identities.kind` / `agent_ownership` / 项目角色？）；③ `idp-sync` 同步 principal 的身份从哪来 —— 全仓没有任何 IdP 主体模型（`app_profiles.scopes` 只写不读）；④ `platform-admin` 的 override 如果在 HTTP 面放行，靠什么证明调用者是管理员（现有 `resolve_operator` 要 `profile.yaml` + `/proc/self/cgroup` 单元证明，HTTP 凭据证明不了）；再加一个待答：要不要迁移 069。备选：(a) `project` 档用「项目 `maintainer`/`owner`」而不是成员关系 —— 否决：可见性会退化成角色可见性，普通成员读不到自己项目里的同事属性；(b) `source` 从请求体 `source` 字段读 —— 否决：自报即可伪装成 `idp-sync` 抢到最高优先级，优先级形同虚设；(c) 为同步主体新建 `role` / 全局角色表 —— 否决：第二套授权模型（v3 已否决「新增全局角色」）；(d) HTTP 面接受 `override: true` 加 `X-Admin` 头 —— 否决：自述 header 不是证明；(e) 本决定。
 - **Decision**：
   1. **`project` 档 = `project_members` 共享项目**：调用者与目标 uid 至少共有一个项目、且双方在该项目都是 active 成员（`revoked_at_ms IS NULL`）；行的 `role` **不参与**（`reporter` 与 `owner` 同权）；`selection_mode='all'` **不**授予 identity 可见性。`managers` 档 = 本人，或目标 `kind=agent` 的 active `agent_ownership.owner_uid`，或进程内证明的 platform-admin —— **与 #386 昵称写权同一口径**（M6 合并成一个 helper）；**项目 `maintainer` / `owner` 不因项目关系获得 `managers` 读权**。
@@ -52,7 +52,7 @@
 
 ## 2026-12-27: 自定义字段 v3 —— 全局定义目录 + 项目选择、identity 全局属性与 `source` 优先级（#260 / #442）
 
-- **Status**：proposed（0.7.1 设计基线；落地后置为 accepted。取代 2026-12-27「自定义字段 v2」条目中 `field_defs.project_id` 与项目内定义 CRUD 的口径；v2 的三层模型 / 类型化索引 / effect 绑定必填 / 过滤排序 / 与自动化闭环继续有效）
+- **Status**：accepted（0.7.1 已落地；取代 2026-12-27「自定义字段 v2」条目中 `field_defs.project_id` 与项目内定义 CRUD 的口径；v2 的三层模型 / 类型化索引 / effect 绑定必填 / 过滤排序 / 与自动化闭环继续有效）
 - **Context**：用户 2026-12-27 裁定「自定义字段按全局自定义，Issue / Task 这类自定义字段归属项目时用项目可选方案，跟之前的角色自定义思路类似，全局但项目可选」—— 0.6 已是「全局自定义 Issue 角色目录 + `project_role_selections` 项目选择」。v2 草案把 `field_defs` 做成项目级（`project_id` 外键 + 项目内定义 CRUD），会造出 N 份同名 key 的词表：同名 key 语义分叉、自动化规则引用按项目各写一遍、#442 的 identity 属性无处安放。备选：(a) 维持每项目定义（v2 现状）—— 否决：多份词表、跨项目对不齐；(b) 全局定义 + 项目选择（本决定，沿用角色选择的成熟模式）；(c) 全局定义 + per-project 覆盖（Jira context 式）—— 否决：本版不做差异覆盖，项目只选字段。identity attributes 的三项待拍板（归属域 / 可见性 / `source`）按推荐方案一并定死。
 - **Decision**：
   1. **定义全局化**：`field_defs` 去掉 `project_id`，唯一索引改 `UNIQUE(key) WHERE archived_at_ms IS NULL`；全局目录一份词表，`GET /v1/custom-fields` 不按项目过滤（与 `GET /v1/workflow` 同思路）。
@@ -68,7 +68,7 @@
 
 ## 2026-12-27: 自定义字段 v2 —— 类型化索引、effect 绑定必填、与事件自动化读写闭环（#260）
 
-- **Status**：proposed（0.7.1 设计基线；落地后置为 accepted。取代 2026-11-28「自定义字段采用定义 / 值 / 事件三层」的五处口径：`applies_to` 取值、`required_at` 语义、排序能力、旧表视图、与自动化闭环）；**部分被 2026-12-27「自定义字段 v3」取代**：`field_defs.project_id`、项目内定义 CRUD（`POST/PATCH /v1/projects/{projectId}/fields`）、旧表按项目独立定义的口径 —— 现行为全局定义 + 项目选择
+- **Status**：accepted（0.7.1 已落地；核心三层模型 / 类型化索引 / effect 绑定必填 / 过滤排序 / 与自动化闭环继续有效；**部分被 2026-12-27「自定义字段 v3」取代**：`field_defs.project_id`、项目内定义 CRUD（`POST/PATCH /v1/projects/{projectId}/fields`）、旧表按项目独立定义的口径 —— 现行为全局定义 + 项目选择）
 - **Context**：2026-11-28 的三层模型（定义 / 值 / 事件）确定后，0.6 落地了可编辑工作流与管理员状态纠错、0.7 落地了事件自动化（迁移 067）。v1 草案的五处口径与现状冲突：① `required_at` 用 `create` / `start` / `done` 绑内置状态名，自定义工作流改名 / 加中间状态后失效；② `applies_to` 只有三种取值，缺 #442（identity attributes）的入口；③ 值层只有 `value_json`，列表不能按数值 / 时间字段排序，过滤靠字符串比较；④ 旧表「保留只读视图」的计划在 SQLite 同名 view + 迁移判定上会造歧义；⑤ 0.7.0 预留的 `issue.custom_fields.<key>` 条件投影恒为空（无取值存储），自动化不能读也不能写。备选：(a) 只补 v1 的缺项、不改 `required_at` —— 否决：必然给自定义工作流埋下「改状态名即静默失效」的坑；(b) 另起一套「自动化专用字段表」—— 否决：第二套真源，权限与可见性会分叉；(c) 在 v1 三层模型上做 v2 收敛（本决定）。
 - **Decision**：
   1. **三层模型不变，值层加类型化索引**：`value_json` 仍是唯一真源，另落 `value_num`（`integer` / `number` / `date` / `datetime`，`bool` 0/1）与 `value_text`（`string` / `text` / `enum` / `url` / `user`，`multi_enum` 规范 JSON）；空值不存行、清除也写事件。
