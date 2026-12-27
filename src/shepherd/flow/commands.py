@@ -4423,6 +4423,23 @@ def delete_project(
             issue_rows = work.execute(
                 "SELECT id FROM issues WHERE project_id = ?", (project_s,)
             ).fetchall()
+            # 0.7.1 · #260 M1：自定义字段值随项目清理 —— issue / task 的 ``field_values``
+            # 属于项目数据（按本项目的 issue / task 实体 id 清；``field_defs`` 是全局词表，
+            # **不删**；``identity`` 值不随项目删）。``field_events`` 是 append-only 审计
+            # 历史（触发器拒 DELETE），与 ``domain_events`` 同口径**故意保留**。
+            if guard.has_table(work, "field_values") and issue_rows:
+                issue_ids = [str(r["id"]) for r in issue_rows]
+                holders = ",".join("?" for _ in issue_ids)
+                work.execute(
+                    f"DELETE FROM field_values WHERE entity_type = 'issue'"
+                    f" AND entity_id IN ({holders})",
+                    issue_ids,
+                )
+                work.execute(
+                    f"DELETE FROM field_values WHERE entity_type = 'task'"
+                    f" AND entity_id IN (SELECT id FROM flow_tasks WHERE issue_id IN ({holders}))",
+                    issue_ids,
+                )
             for issue_row in issue_rows:
                 _purge_issue_rows(work, str(issue_row["id"]))
             for table in (
@@ -4432,6 +4449,9 @@ def delete_project(
                 "project_paths",
                 "pending_grants",
                 "project_field_defs",
+                # 0.7.1 · #260 M1：项目字段选择（明细先于头行；FK ON DELETE CASCADE 也兜一层）
+                "project_field_selection_items",
+                "project_field_selections",
                 # 0.5.0 · #317 4B：项目删除时一并清理订阅定义（避免孤儿行；事件账本保留）
                 "event_subscriptions",
                 "project_members",

@@ -79,7 +79,7 @@
 
 - `field_id TEXT NOT NULL`（FK → 全局 `field_defs(field_id)`）、`entity_type TEXT NOT NULL CHECK IN ('issue','task','identity')`、`entity_id TEXT NOT NULL`。
 - `value_json TEXT NOT NULL`：**稳定编码真源**。
-- `value_num NUMERIC`：`integer` / `number` / `date` / `datetime` 的类型化索引值（`date` / `datetime` 用 UTC 毫秒或规范 ISO 可比较值）；`bool` 落 0/1。
+- `value_num NUMERIC`：`integer` / `number` / `date` / `datetime` 的类型化索引值（**钉死**：`datetime` = UTC epoch 毫秒、亚毫秒截断，`2026-11-28T10:00:00+08:00` 与 `2026-11-28T02:00:00Z` 得同一毫秒值；`date` = 该日 UTC 00:00 的 epoch 毫秒，**不取**整数日序，也不落 ISO 串）；`bool` 落 0/1。
 - `value_text TEXT`：`string` / `text` / `enum` / `url` / `user` 的类型化索引值；`multi_enum` 存规范 JSON。
 - **`source TEXT NOT NULL DEFAULT 'manual' CHECK IN ('manual','automation','api','idp-sync')`**（v3 新增）：issue / task 值可用 `manual` / `automation` / `api`；identity 值可用 `manual` / `idp-sync` / `api`；同源 / 跨源覆盖规则见 §3.4 与 §9.4。
 - `revision INTEGER NOT NULL DEFAULT 1`、`updated_by TEXT NOT NULL DEFAULT ''`、`updated_at_ms INTEGER NOT NULL DEFAULT 0`。
@@ -133,7 +133,7 @@
 | `integer` | 整数（不接受字符串隐式转换） | JSON 整数 / `value_num` | 是 |
 | `number` | 有限小数；拒绝 NaN / Infinity | JSON 数值 / `value_num` | 是 |
 | `bool` | `true` / `false` | JSON 布尔 / `value_num` 0/1 | 否 |
-| `date` | `YYYY-MM-DD` | 规范日期 / `value_num` | 是 |
+| `date` | `YYYY-MM-DD` | JSON `YYYY-MM-DD` / `value_num` = 该日 UTC 00:00 epoch 毫秒 | 是 |
 | `datetime` | ISO 8601，统一 UTC | UTC epoch ms / `value_num` | 是 |
 | `enum` | 单选，必须在 `enum_json` 内 | JSON 字符串 / `value_text` | 否（后续可按选项序） |
 | `multi_enum` | 多选，去重，元素在 `enum_json` 内 | JSON 数组 / `value_text` 存规范 JSON | 否 |
@@ -156,8 +156,8 @@
 - `integer`：必须是整数；不接受字符串静默转换。
 - `number`：有限数值；拒绝 NaN / Infinity。
 - `bool`：只接受布尔值（`true` ≠ `1`）。
-- `date`：ISO 日期，例如 `2026-11-28`；非法日期拒绝。
-- `datetime`：ISO 8601，带时区或统一按 UTC。
+- `date`：ISO 日期，例如 `2026-11-28`；非法日期拒绝；`value_json` 为该 `YYYY-MM-DD` 字符串，`value_num` 固定为该日 UTC 00:00 的 epoch 毫秒（不取整数日序）。
+- `datetime`：ISO 8601，必须带时区（`Z` 或 `+HH:MM` / `-HH:MM`；裸本地时间拒绝）；`value_json` 规范化为 UTC 毫秒精度 `YYYY-MM-DDTHH:MM:SS.mmmZ`，`value_num` 为同一 UTC epoch 毫秒。
 - `enum`：值必须在 `enum_json` 中。
 - `multi_enum`：数组、去重、每一项都在枚举中。
 - `user`：非空 uid 字符串；只校验格式，不跨服务确认存在。
