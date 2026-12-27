@@ -402,7 +402,8 @@ class TestDefinitionCatalog:
         assert bad.status == 400
         assert bad.payload["details"]["reason"] == "invalid_visibility"
 
-        identity = _create(
+        # §9.1 / §9.8：identity 字段没有创建 / 迁移 effect ⇒ required_at 非 none 拒
+        bad_required = _create(
             world,
             tokens,
             key="github_handle",
@@ -410,6 +411,18 @@ class TestDefinitionCatalog:
             applies_to="identity",
             visibility="public",
             required_at="create",
+        )
+        assert bad_required.status == 400
+        assert bad_required.payload["code"] == "invalid_field_definition"
+        assert bad_required.payload["details"]["reason"] == "invalid_required_at"
+
+        identity = _create(
+            world,
+            tokens,
+            key="github_handle",
+            label="GitHub 账号",
+            applies_to="identity",
+            visibility="public",
         )
         field = _field_of(identity)
         assert field["applies_to"] == "identity"

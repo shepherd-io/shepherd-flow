@@ -110,6 +110,9 @@ FIELD_NOT_SELECTED_IN_PROJECT = "field_not_selected_in_project"
 FIELD_NOT_PROJECT_SELECTABLE = "field_not_project_selectable"
 UNKNOWN_FIELD = "unknown_field"
 ATTRIBUTE_SOURCE_CONFLICT = "attribute_source_conflict"
+#: #442 · identity 属性 ``source`` 覆盖优先级（数值越大越权威；§9.4）：
+#: ``idp-sync(3) > manual(2) > api(1)``。低源写高源 ⇒ 409 ``attribute_source_conflict``。
+ATTRIBUTE_SOURCE_PRIORITY: dict[str, int] = {"idp-sync": 3, "manual": 2, "api": 1}
 AUTOMATION_REFERENCE_CONFLICT = "automation_reference_conflict"
 INVALID_CUSTOM_FIELD_CONFIG = "invalid_custom_field_config"
 
@@ -862,12 +865,14 @@ def validate_definition_invariants(field_def: Any) -> None:
         if required_at != "none":
             raise _err(
                 INVALID_FIELD_DEFINITION, field_def,
-                "identity fields must use required_at='none'", required_at=required_at,
+                "identity fields must use required_at='none'",
+                required_at=required_at, reason="invalid_required_at",
             )
     elif visibility == "public":
         raise _err(
             INVALID_FIELD_DEFINITION, field_def,
-            "visibility='public' is only allowed for identity fields", visibility=visibility,
+            "visibility='public' is only allowed for identity fields",
+            visibility=visibility, reason="invalid_visibility",
         )
     resolve_enum_options(field_def)
 

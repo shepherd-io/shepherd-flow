@@ -40,14 +40,8 @@ from shepherd.api.app import Config
 #: 🔴 未实现清单（显式账本）。差集与它必须**逐字相等**：
 #: 契约新加操作 ⇒ 这里少一条 ⇒ 红；实现已接上 ⇒ 这里多一条 ⇒ 也红。
 #: 批次 E 之后为空集：契约里的每个操作都有实现位（指派三态补齐再加一个 decline）。
-#: 0.7.1 · #442 D2 重新非空：identity attributes 的两条操作契约草案先登记、实现见 M6。
-PENDING_WRITE_OPS: frozenset[str] = frozenset(
-    {
-        # 0.7.1 · #442 identity attributes（Stage 2 设计定稿 D2 登记契约草案，实现见 M6）
-        "GET /v1/identities/{uid}/attributes",
-        "PUT /v1/identities/{uid}/attributes",
-    }
-)
+#: 0.7.1 · #442 M6 已销账：identity attributes 两条操作已进实现账本（空集）。
+PENDING_WRITE_OPS: frozenset[str] = frozenset()
 
 #: 批次 B **已销账**的 claims 三件 + 批次 C **已销账**的 run 四件 + 批次 D
 #: **已销账**的交付 / 建验收 / 落结论三件 + 批次 E **已销账**的改派
@@ -110,6 +104,9 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "DELETE /v1/projects/{projectId}",
         # #386 · 身份昵称（用户自选展示名）
         "PATCH /v1/identities/{uid}",
+        # 0.7.1 · #442 M6 · identity 全局属性写面（D2 登记的契约草案已销账；
+        # 读面 GET 走 `_READ_ROUTES`，在 `served_operations()` 里，不计入本集合）
+        "PUT /v1/identities/{uid}/attributes",
         # 项目版本（target version）
         "POST /v1/projects/{projectId}/versions",
         "PATCH /v1/projects/{projectId}/versions/{versionId}",
@@ -244,17 +241,17 @@ UNCONTRACTED_SERVED: frozenset[str] = frozenset(
 
 #: 每个待实现操作一条样例请求：``(具体路径, body)``。``body=None`` ⇒ 契约里没有
 #: ``requestBody``（本批只校验传输形状，不校验业务字段）。
-SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {
-    # 0.7.1 · #442 identity attributes（读面无 requestBody；写面样例带一个属性键）
-    "GET /v1/identities/{uid}/attributes": ("/v1/identities/uid-1/attributes", None),
-    "PUT /v1/identities/{uid}/attributes": (
-        "/v1/identities/uid-1/attributes",
-        {"attributes": {"team": "core"}},
-    ),
-}
+SAMPLES: dict[str, tuple[str, dict[str, Any] | None]] = {}
 
 #: 已销账的十一个操作各自的「契约合法」样例（用来证明它们**不再是 501**）。
 IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
+    # 0.7.1 · #442 M6 · identity attributes 写面（样例身份不存在 / body 合法 ⇒
+    # 走命令层业务判定，不是 501）
+    "PUT /v1/identities/{uid}/attributes": (
+        "PUT",
+        "/v1/identities/GHSTYA0000000001/attributes",
+        {"attributes": {"team": "core"}},
+    ),
     # #386 · 身份昵称（样例 uid 不存在 ⇒ 404 identity_not_found，不是 501；
     # 正面语义由 tests/test_api_identity_nickname.py 覆盖）
     "PATCH /v1/identities/{uid}": (
@@ -949,12 +946,8 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
 
 #: 待实现操作在 ``_PENDING_WRITE_ROUTES`` / ``_PENDING_READ_ROUTES`` 里的 handler 名
 #: （501 的 ``details.operation`` 必须点名到它，便于客户端与日志定位）。
-#: 批次 E 之后没有待实现操作；0.7.1 · #442 D2 起有两条（identity attributes）。
-HANDLERS: dict[str, str] = {
-    # 0.7.1 · #442 identity attributes（501 的 details.operation 点名到它）
-    "GET /v1/identities/{uid}/attributes": "get_identity_attributes",
-    "PUT /v1/identities/{uid}/attributes": "set_identity_attributes",
-}
+#: 批次 E 之后没有待实现操作；0.7.1 · #442 M6 起亦为空集（identity attributes 已销账）。
+HANDLERS: dict[str, str] = {}
 
 
 @pytest.fixture()
@@ -1363,6 +1356,8 @@ def test_identity_resolve_is_a_read_route_with_owner_projection(world: World):
             "owner_display_name": "",
             "owner_nickname": "",
             "nickname": "",
+            # 0.7.1 · #442 M6：投影恒带 attributes（最小投影 = {}）
+            "attributes": {},
         }
     ]
 

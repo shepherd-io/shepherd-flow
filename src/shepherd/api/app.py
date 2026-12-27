@@ -170,6 +170,10 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/v1/identities/resolve", "identity_resolve", body_required=True),
     #: 身份只读查询（**绝不建号**）：门户用它确认「这个人开通了没有」。
     RouteSpec("GET", "/v1/identities/{uid}", "identity_detail"),
+    #: 0.7.1 · #442 identity 全局属性（M6）：任意已认证可读，可见性在 §9.2 裁剪层。
+    RouteSpec(
+        "GET", "/v1/identities/{uid}/attributes", "get_identity_attributes"
+    ),
     # 契约外（未进 api-v1.yaml）：状态语义自查表。刻意保留，并在一致性测试里
     # 显式登记为 UNCONTRACTED_SERVED ——「实现多出来的接口」也必须留痕。
     RouteSpec("GET", "/v1/meta/status-semantics", "status_semantics"),
@@ -351,6 +355,14 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     # ``identities.nickname``，不碰 ``display_name`` / ``handle``。
     RouteSpec("PATCH", "/v1/identities/{uid}", "update_identity_nickname",
               body_required=True),
+    # 0.7.1 · #442 identity 全局属性写面（M6）：body 闭集 + Idempotency-Key 必填；
+    # source 由主体推导；HTTP 面 override: true 一律 403 platform_admin_required。
+    RouteSpec(
+        "PUT",
+        "/v1/identities/{uid}/attributes",
+        "set_identity_attributes",
+        body_required=True,
+    ),
     RouteSpec(
         "POST", "/v1/projects/{projectId}/issues", "create_issue", body_required=True
     ),
@@ -859,16 +871,7 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
 #: 还要继续用 —— 契约以后新增操作，差集立刻非空，那时才又有东西要登记。
 #: 命中后：鉴权 → 传输解析（Content-Type / JSON body / Idempotency-Key / If-Match）
 #: → 统一 501 ``not_implemented``。
-_PENDING_WRITE_ROUTES: tuple[RouteSpec, ...] = (
-    # 0.7.1 · #442（Stage 2 设计定稿 D2）：identity 全局属性写面。契约草案已登记
-    # （docs/contracts/api-v1.yaml），实现见 M6 —— 路由在、业务不在 ⇒ 稳定 501。
-    RouteSpec(
-        "PUT",
-        "/v1/identities/{uid}/attributes",
-        "set_identity_attributes",
-        body_required=True,
-    ),
-)
+_PENDING_WRITE_ROUTES: tuple[RouteSpec, ...] = ()
 
 #: 全部写路由（已实现 + 占位）——路由匹配只认这一张表。
 _WRITE_ROUTES: tuple[RouteSpec, ...] = _IMPLEMENTED_WRITE_ROUTES + _PENDING_WRITE_ROUTES
@@ -876,15 +879,7 @@ _WRITE_ROUTES: tuple[RouteSpec, ...] = _IMPLEMENTED_WRITE_ROUTES + _PENDING_WRIT
 #: 契约里已声明、实现里还没有的读操作。批次 A 的「12 个未实现」里它是第 12 个
 #: （11 个写 + 这 1 个读）；批次 B/C/D 落掉 10 个写操作、批次 E 落掉改派之后，
 #: 只剩它 —— 它读的正是写侧落的那本幂等账，所以与写侧同批落地（批次 E）。
-_PENDING_READ_ROUTES: tuple[RouteSpec, ...] = (
-    # 0.7.1 · #442（Stage 2 设计定稿 D2）：identity 全局属性读面。契约草案已登记
-    # （docs/contracts/api-v1.yaml），实现见 M6 —— 路由在、业务不在 ⇒ 稳定 501。
-    RouteSpec(
-        "GET",
-        "/v1/identities/{uid}/attributes",
-        "get_identity_attributes",
-    ),
-)
+_PENDING_READ_ROUTES: tuple[RouteSpec, ...] = ()
 
 #: 全部已进路由表的操作（读侧实现 + 写侧：已实现 / 占位）。
 _ROUTES: tuple[RouteSpec, ...] = _READ_ROUTES + _WRITE_ROUTES + _PENDING_READ_ROUTES
@@ -1093,13 +1088,20 @@ class ApiApp:
                 self._authenticate(conn, headers)
                 return self._identity_lookup(query, request_id)
             if spec.handler == "identity_detail":
-                self._authenticate(conn, headers)
-                return self._identity_detail(params.get("uid", ""), request_id)
+                who = self._authenticate(conn, headers)
+                return self._identity_detail(params.get("uid", ""), who, request_id)
             if spec.handler == "identity_resolve":
                 # #377 · 只读路由：鉴权与 identity_detail 同级（任意已登录调用者，
                 # D2 全局可见），不走写侧审批 / 幂等。
-                self._authenticate(conn, headers)
-                return self._identity_resolve(body, request_id)
+                who = self._authenticate(conn, headers)
+                return self._identity_resolve(body, who, request_id)
+            if spec.handler == "get_identity_attributes":
+                # 0.7.1 · #442 M6：鉴权与 identity_detail 同级（任意已认证）；可见性裁剪
+                # 在 flow/identity_attributes.py（§9.2 三档，不可见 / 无值一律缺失）。
+                who = self._authenticate(conn, headers)
+                return self._identity_attributes_get(
+                    conn, who, params.get("uid", ""), request_id
+                )
             if spec.handler == "status_semantics":
                 self._authenticate(conn, headers)
                 return _json(200, status_semantics.payload())
@@ -2371,7 +2373,7 @@ class ApiApp:
             ) from exc
         return _json(200, result.to_payload())
 
-    def _identity_detail(self, uid: str, request_id: str) -> Response:
+    def _identity_detail(self, uid: str, who: auth.Authenticated, request_id: str) -> Response:
         """``GET /v1/identities/{uid}`` —— 纯读：身份状态 + 通信绑定 + 当前归属。
 
         #377（D2）：``kind == "agent"`` 且 ``agent_ownership`` 为 **active** 时，
@@ -2383,22 +2385,30 @@ class ApiApp:
         #397：同一投影还带 ``owner_nickname``（owner 的 ``identities.nickname``，
         与 ``owner_display_name`` **同一次查询**取回）；无 active owner / 非 agent
         ⇒ 空串，键恒定存在。``owner_display_name`` 语义不变。
+
+        #442（M6）：同一投影还带**恒定键** ``attributes: {key: value}``（只有值，
+        不带元数据；按 §9.2 可见性裁剪；不存在的最小投影也是 ``{}``）。
         """
         del request_id
-        return _json(200, self._identity_projections([uid])[0])
+        return _json(200, self._identity_projections([uid], caller_uid=who.uid)[0])
 
-    def _identity_resolve(self, body: bytes | None, request_id: str) -> Response:
+    def _identity_resolve(
+        self, body: bytes | None, who: auth.Authenticated, request_id: str
+    ) -> Response:
         """``POST /v1/identities/resolve`` —— 批量只读解析（#377）。
 
         请求体只认 ``{"uids": [...]}``：必须是非空数组、最多 200 项、每项非空
         字符串；重复 uid 去重并保留首次出现顺序；非法输入一律 400。响应
         ``{"identities": [...]}`` 与请求去重后顺序逐项对齐，每项与
         ``GET /v1/identities/{uid}`` 同形状（含 ``owner_uid`` /
-        ``owner_display_name`` / ``owner_nickname``），不存在者给 ``exists:false``
-        最小投影。
+        ``owner_display_name`` / ``owner_nickname`` / ``attributes``），不存在者
+        给 ``exists:false`` 最小投影。
 
         #397：owner 的 ``display_name`` + ``nickname`` 一次查回（每批一条查询，
         不随 agent / owner 数增长）。
+
+        #442（M6）：``attributes`` 一次批量取值（定义 1 次 + 值 1 次 + 共享项目
+        至多 1 次，不随 uid 数增长，§9.2.3）。
 
         只读：不建库、不建身份、不写库；不走写侧审批 / 幂等。
         """
@@ -2424,9 +2434,68 @@ class ApiApp:
                 continue
             seen.add(uid)
             uids.append(uid)
-        return _json(200, {"identities": self._identity_projections(uids)})
+        return _json(
+            200, {"identities": self._identity_projections(uids, caller_uid=who.uid)}
+        )
 
-    def _identity_projections(self, uids: list[str]) -> list[dict[str, Any]]:
+    def _identity_attributes_get(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        raw_uid: str,
+        request_id: str,
+    ) -> Response:
+        """``GET /v1/identities/{uid}/attributes``（#442 · M6，§9.5.1）。
+
+        任意已认证主体（与 ``identity_detail`` 同级）。只返回**有值且可见**的字段
+        （按 key 升序，无元数据以外的键）；无可见值 / 未知 uid / 畸形 uid / 目标
+        已停用 ⇒ 200 + ``attributes: {}``（按缺失，**不 404**）。
+        """
+        del request_id
+        from shepherd import identity
+        from shepherd import identity_store as id_store
+        from shepherd.flow import identity_attributes as identity_attrs
+
+        try:
+            normalized = identity.normalize_uid(raw_uid)
+        except identity.IdentityError:
+            return _json(200, {"uid": raw_uid, "attributes": {}})
+
+        ledger = id_store.open_ledger_readonly()
+        try:
+            identities = id_store.read_identities(ledger, [normalized])
+            ident = identities.get(normalized)
+            binding = None
+            if (
+                ident is not None
+                and ledger is not None
+                and str(ident.kind or "").lower() == "agent"
+            ):
+                binding = ownership.load_binding(ledger, normalized)
+        finally:
+            if ledger is not None:
+                guard.close_quietly(ledger)
+
+        if ident is None or str(ident.status or "").lower() != "active":
+            return _json(200, {"uid": normalized, "attributes": {}})
+        is_manager = identity_attrs.is_identity_owner(
+            who.uid,
+            normalized,
+            caller_kind=who.kind,
+            target_kind=ident.kind,
+            binding=binding,
+        )
+        attributes = identity_attrs.read_attributes(
+            conn,
+            caller_uid=who.uid,
+            target_uid=normalized,
+            is_manager=is_manager,
+        )
+        return _json(200, {"uid": normalized, "attributes": attributes})
+
+    def _identity_projections(
+        self, uids: list[str], *, caller_uid: str = ""
+    ) -> list[dict[str, Any]]:
         """按请求顺序返回身份投影（读端点与昵称写回共用的唯一投影）。
 
         数据源全部**只读**（不建库、不建表、不写库）：身份行 + 有效账号绑定来自
@@ -2438,9 +2507,14 @@ class ApiApp:
         ``exists:false`` 最小投影，不猜不伪造。``nickname``（#386）与
         ``owner_nickname``（#397）每项恒带（最小投影给空串）：展示优先 nickname，
         为空回落 display_name。
+
+        #442（M6）：恒定键 ``attributes: {key: value}``（只值，不带元数据）——
+        一次批量取值（定义 1 次 + 值 1 次 + 共享项目至多 1 次，不随 uid 数增长），
+        可见性按 §9.2 同一裁剪（不可见 / 无值 / 停用 / 不存在 ⇒ ``{}``）。
         """
         from shepherd import identity
         from shepherd import identity_store as id_store
+        from shepherd.flow import identity_attributes as identity_attrs
 
         normalized: dict[str, str] = {}
         for raw in uids:
@@ -2468,6 +2542,32 @@ class ApiApp:
         }
         owner_names = ownership.identity_names_of(owners.values()) if owners else {}
 
+        # 0.7.1 · #442 M6：一次批量取 identity 属性（只值），可见性按 §9.2 裁剪。
+        attributes_by_uid: dict[str, dict[str, Any]] = {}
+        active_uids = [
+            uid
+            for uid, ident in identities.items()
+            if str(ident.status or "").lower() == "active"
+        ]
+        if active_uids:
+            flow_conn, _readonly = db_access.connect_readonly(self.config.resolved_db_path())
+            try:
+                if flow_conn is not None:
+                    managers = [
+                        uid
+                        for uid in active_uids
+                        if uid == caller_uid or owners.get(uid) == caller_uid
+                    ]
+                    attributes_by_uid = identity_attrs.attribute_value_maps(
+                        flow_conn,
+                        caller_uid=caller_uid,
+                        target_uids=active_uids,
+                        manager_uids=managers,
+                    )
+            finally:
+                if flow_conn is not None:
+                    db_access.close_quietly(flow_conn)
+
         projections: list[dict[str, Any]] = []
         for raw in uids:
             ident = identities.get(normalized.get(raw, ""))
@@ -2484,6 +2584,8 @@ class ApiApp:
                         "owner_nickname": "",
                         # #386：最小投影也带 nickname（空串）—— 形状恒定。
                         "nickname": "",
+                        # #442：最小投影也带 attributes（空对象）—— 形状恒定。
+                        "attributes": {},
                     }
                 )
                 continue
@@ -2498,6 +2600,7 @@ class ApiApp:
                     "handle": ident.handle,
                     "display_name": ident.display_name,
                     "nickname": ident.nickname,
+                    "attributes": attributes_by_uid.get(ident.uid, {}),
                     "bindings": [
                         {
                             "channel": b.channel,
@@ -2579,17 +2682,16 @@ class ApiApp:
         if ident is None:
             raise errors.identity_not_found()
 
-        allowed = who.uid == normalized
-        if (
-            not allowed
-            and str(who.kind or "").lower() == "human"
-            and str(ident.kind or "").lower() == "agent"
-        ):
-            allowed = (
-                binding is not None
-                and str(binding.status or "").lower() == "active"
-                and str(binding.owner_uid or "") == who.uid
-            )
+        # #442：与 identity 属性的「owner 关系」同一 helper（§9.2.1 单一判据）。
+        from shepherd.flow import identity_attributes as identity_attrs
+
+        allowed = identity_attrs.is_identity_owner(
+            who.uid,
+            normalized,
+            caller_kind=who.kind,
+            target_kind=ident.kind,
+            binding=binding,
+        )
         if not allowed:
             raise _forbidden("identity_nickname_forbidden")
 
@@ -2597,7 +2699,58 @@ class ApiApp:
             updated = store.set_nickname(normalized, nickname)
         if not updated:
             raise errors.identity_not_found()
-        return _json(200, self._identity_projections([normalized])[0])
+        return _json(
+            200, self._identity_projections([normalized], caller_uid=who.uid)[0]
+        )
+
+    def _set_identity_attributes(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PUT /v1/identities/{uid}/attributes``（#442 · M6，§9.5.2）。
+
+        传输层（Content-Type / JSON / ``Idempotency-Key``）→ body 闭集与形状 →
+        HTTP ``override: true`` 一律 403 ``platform_admin_required``（handler
+        **恒传** ``override=False`` 给命令层 —— API 证明不了 platform-admin）→
+        命令 :func:`shepherd.flow.commands.set_identity_attributes`。整批原子；
+        响应只回显请求里出现过的 key 集（按 key 升序）。
+        """
+        self._require_idempotency_key(request)
+        body = dict(request.body or {})
+        allowed = flow_commands.IDENTITY_ATTRIBUTE_BODY_FIELDS
+        unknown = sorted(str(key) for key in body if str(key) not in allowed)
+        if unknown:
+            raise errors.invalid_argument(
+                "unknown_body_field", field=unknown[0], allowed=list(allowed)
+            )
+        cleaned, expected, override_flag, reason_text, shape_error = (
+            flow_commands._normalize_identity_attribute_batch(
+                body.get("attributes"),
+                body.get("expected_revisions"),
+                body.get("override", False),
+                body.get("reason", ""),
+            )
+        )
+        if shape_error is not None:
+            raise _command_error(shape_error)
+        if override_flag:
+            # HTTP 面不承认自称的管理员（override 只在进程内 CLI，§9.3.4）。
+            raise errors.ApiError(
+                code=errors.CODE_PLATFORM_ADMIN_REQUIRED, http_status=403
+            )
+        result = flow_commands.set_identity_attributes(
+            credential,
+            uid=request.path_params.get("uid", ""),
+            attributes=cleaned,
+            expected_revisions=expected,
+            override=False,
+            reason=reason_text,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(
+            request, credential, result, _IDENTITY_ATTRIBUTES_RESULT_FIELDS
+        )
 
     def _portal_exchange(
         self,
@@ -8352,6 +8505,8 @@ _PROJECT_FIELD_SELECTION_RESULT_FIELDS: tuple[str, ...] = (
 )
 #: 0.7.1 - #260 M3 - custom field value write (PATCH / DELETE) 200 schema.
 _CUSTOM_FIELD_VALUES_RESULT_FIELDS: tuple[str, ...] = ("fields", "changed")
+# 0.7.1 · #442 M6 · identity 属性写响应（只回显请求 key 集）
+_IDENTITY_ATTRIBUTES_RESULT_FIELDS: tuple[str, ...] = ("attributes", "changed")
 #: 0.7.0 · #432 M1 · 自动化规则写操作（创建 / 修改 / 启停）的 200 schema。
 _AUTOMATION_RULE_RESULT_FIELDS: tuple[str, ...] = ("rule", "revision", "changed")
 #: 0.7.0 · #432 M1 · 自动化规则软删的 200 schema（规则本体已不可见，回 id + 删除时刻）。
@@ -8605,6 +8760,8 @@ _CONFLICT_CODES: frozenset[str] = frozenset(
         errors.CODE_IDEMPOTENCY_MISMATCH,
         errors.CODE_IDEMPOTENCY_IN_PROGRESS,
         errors.CODE_REVISION_CONFLICT,
+        # 0.7.1 · #442 M6 · identity 属性 source 优先级冲突（409）
+        errors.CODE_ATTRIBUTE_SOURCE_CONFLICT,
         errors.CODE_TAKEOVER_UNCONFIRMED,
         # 验收还开着、但它挂着的交付已被新版本取代 ⇒ 409（不是 403：人没问题，
         # 这张验收的前提没了；客户端要换最新交付而不是换人）
@@ -8979,6 +9136,15 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         )
     if code == flow_commands.CODE_STORY_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_STORY_NOT_FOUND, http_status=404)
+    # 0.7.1 · #442 M6 · identity 属性写面：目标身份不存在 / HTTP override
+    if code == flow_commands.CODE_IDENTITY_NOT_FOUND:
+        return errors.ApiError(code=errors.CODE_IDENTITY_NOT_FOUND, http_status=404)
+    if code == flow_commands.CODE_PLATFORM_ADMIN_REQUIRED:
+        return errors.ApiError(
+            code=errors.CODE_PLATFORM_ADMIN_REQUIRED,
+            http_status=403,
+            details=details,
+        )
     if code == flow_commands.CODE_VERSION_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_VERSION_NOT_FOUND, http_status=404)
     # 036 阶段 4 · 联调 Gate：绑定不存在 / 非 Integrator / 返工目标缺失
@@ -9153,6 +9319,8 @@ def _record_write_denial(
 #: 已接上命令服务的 handler（**唯一**注册点：路由表里的 handler 名 → 方法）。
 _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "create_issue": ApiApp._create_issue,
+    # 0.7.1 · #442 M6 · identity 全局属性（PUT /v1/identities/{uid}/attributes）
+    "set_identity_attributes": ApiApp._set_identity_attributes,
     # Issue 编辑（#43 + #47）：PATCH /v1/issues/{issueId}
     "update_issue": ApiApp._update_issue,
     "claim_task": ApiApp._claim_task,

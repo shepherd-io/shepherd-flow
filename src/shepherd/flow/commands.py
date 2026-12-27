@@ -91,6 +91,7 @@ from shepherd.flow import custom_fields as custom_fields_core
 from shepherd.flow import db as flow_db
 from shepherd.flow import field_selection
 from shepherd.flow import field_values
+from shepherd.flow import identity_attributes as identity_attrs
 from shepherd.flow import issues as issue_store
 from shepherd.flow import lifecycle_policy
 from shepherd.flow import lifecycle_actions as flow_lifecycle
@@ -151,6 +152,25 @@ CODE_FIELD_REQUIRED = custom_fields_core.FIELD_REQUIRED
 CODE_FIELD_READONLY = custom_fields_core.FIELD_READONLY
 CODE_FIELD_TYPE_MISMATCH = custom_fields_core.FIELD_TYPE_MISMATCH
 CODE_FIELD_VALUE_NOT_ALLOWED = custom_fields_core.FIELD_VALUE_NOT_ALLOWED
+#: 0.7.1 · #442 · identity 全局属性（M6）：码真源同 ``flow/custom_fields.py`` /
+#: ``flow/identity_attributes.py`` / ``flow/owner_claim.py``。
+CODE_ATTRIBUTE_SOURCE_CONFLICT = custom_fields_core.ATTRIBUTE_SOURCE_CONFLICT
+CODE_IDENTITY_NOT_FOUND = "identity_not_found"
+CODE_PLATFORM_ADMIN_REQUIRED = "platform_admin_required"
+CODE_OPERATOR_IDENTITY_UNRESOLVED = "operator_identity_unresolved"
+CODE_REASON_REQUIRED = "reason_required"
+#: ``identity.attribute_changed``（**不进** 0.7.1 automation trigger 目录，§9.6）。
+ACTION_IDENTITY_ATTRIBUTE_CHANGED = "identity.attribute_changed"
+#: ``identity.app_scope_changed``（同上；§9.3.3）。
+ACTION_IDENTITY_APP_SCOPE_CHANGED = "identity.app_scope_changed"
+#: ``PUT /v1/identities/{uid}/attributes`` 的 body 闭集（§9.5.2）。
+IDENTITY_ATTRIBUTE_BODY_FIELDS: tuple[str, ...] = (
+    "attributes",
+    "expected_revisions",
+    "override",
+    "reason",
+)
+IDENTITY_ATTRIBUTE_REASON_MAX = 500
 #: 0.7.1 · #260 M4 · 自定义字段值变更领域事件（与 ``automation_events.EVENT_TYPES`` 目录
 #: 逐字一致：值事件可触发规则；这里用字面量常量，避免 f-string 拼名让目录/源码对不上）
 ACTION_ISSUE_CUSTOM_FIELD_CHANGED = "issue.custom_field_changed"
@@ -285,6 +305,8 @@ _IDEM_PATH = {
     # 0.7.1 · #260 M3 · 自定义字段值（Issue / Task 值写面）
     "set_custom_field_values": "flow.commands.set_custom_field_values",
     "clear_custom_field_value": "flow.commands.clear_custom_field_value",
+    # 0.7.1 · #442 · identity 全局属性（M6）
+    "set_identity_attributes": "flow.commands.set_identity_attributes",
     # 0.7.1 · #260 M4b · 自动化主体写自定义字段值（按落点实体二选一）
     "set_issue_custom_field": "flow.commands.set_issue_custom_field",
     "set_task_custom_field": "flow.commands.set_task_custom_field",
@@ -522,6 +544,13 @@ _REQUIRED_TABLES = {
         "field_events",
         "project_field_selections",
         "project_members",
+        "domain_events",
+    ),
+    # 0.7.1 · #442 · identity 全局属性（表由 068 建；不参与项目选择 ⇒ 不要求 selection 表）
+    "set_identity_attributes": (
+        "field_defs",
+        "field_values",
+        "field_events",
         "domain_events",
     ),
     # 0.7.1 · #260 M4b · 自动化主体写值（规则是它的授权来源 ⇒ automation_rules 必在；
@@ -887,6 +916,12 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_FIELD_TYPE_MISMATCH: 400,
     CODE_FIELD_VALUE_NOT_ALLOWED: 400,
     CODE_FIELD_READONLY: 403,
+    # 0.7.1 · #442 · identity 全局属性（M6）
+    CODE_ATTRIBUTE_SOURCE_CONFLICT: 409,
+    CODE_IDENTITY_NOT_FOUND: 404,
+    CODE_PLATFORM_ADMIN_REQUIRED: 403,
+    CODE_OPERATOR_IDENTITY_UNRESOLVED: 403,
+    CODE_REASON_REQUIRED: 400,
     # 0.7.0 · #432 M2 · 自动化执行：门禁类 effect 拒绝 / 自动化主体授权拒绝
     automation_errors.CODE_AUTOMATION_EFFECT_FORBIDDEN: 403,
     automation_principal.CODE_AUTOMATION_PRINCIPAL_DENIED: 403,
@@ -20931,17 +20966,6 @@ def _assemble_field_definition(
             reason="invalid_visibility",
             visibility=visibility_s,
         )
-    if applies_s == "identity":
-        # §2.1 / §9.1：identity 字段没有创建 / 迁移 effect ⇒ required_at 强制 none
-        required_s = "none"
-    elif visibility_s == "public":
-        raise custom_fields_core.CustomFieldError(
-            CODE_INVALID_CUSTOM_FIELD_CONFIG,
-            "visibility='public' 仅 identity 字段可用",
-            reason="invalid_visibility",
-            visibility=visibility_s,
-            applies_to=applies_s,
-        )
     label_s = str(label or "").strip()
     if not label_s:
         raise custom_fields_core.CustomFieldError(
@@ -23500,6 +23524,469 @@ def require_workflow_manage(
     return CommandResult(True, "", 200, {"uid": subject.uid})
 
 
+# ── 0.7.1 · #442 M6 · identity 全局属性（读面的可见性裁剪在 flow/identity_attributes.py）──
+
+
+def _normalize_identity_attribute_batch(
+    attributes: Any,
+    expected_revisions: Any,
+    override: Any,
+    reason: Any,
+) -> tuple[dict[str, Any] | None, dict[str, int], bool, str, CommandResult | None]:
+    """``PUT /v1/identities/{uid}/attributes`` 的 body 形状（§9.4.4 第 2 步）。
+
+    纯计算、不碰库：``attributes`` 非空对象 / 1..50 key / key 形态合法 → ``override``
+    布尔 → ``reason`` 规则 → ``expected_revisions`` 形状。任一失败整批零写入。
+    """
+    if attributes is None:
+        return None, {}, False, "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "attributes 必填（{field_key: value}）",
+            field="attributes",
+            reason="attributes_required",
+        )
+    if not isinstance(attributes, dict):
+        return None, {}, False, "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "attributes 必须是对象（{field_key: value}）",
+            field="attributes",
+            reason="attributes_not_object",
+        )
+    if not attributes:
+        return None, {}, False, "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "attributes 不能为空",
+            field="attributes",
+            reason="attributes_required",
+        )
+    cleaned: dict[str, Any] = {}
+    for raw_key, value in attributes.items():
+        key_s = str(raw_key or "").strip() if isinstance(raw_key, str) else ""
+        if not isinstance(raw_key, str) or not custom_fields_core.is_valid_field_key(key_s):
+            return None, {}, False, "", _fail(
+                CODE_INVALID_ARGUMENT,
+                f"字段 key 形态非法：{raw_key!r}",
+                field="attributes",
+                reason="invalid_field_key",
+                field_key=key_s,
+            )
+        cleaned[key_s] = value
+    if len(cleaned) > field_values.VALUE_BATCH_LIMIT:
+        return None, {}, False, "", _fail(
+            CODE_INVALID_ARGUMENT,
+            f"单次批量写属性上限 {field_values.VALUE_BATCH_LIMIT}",
+            field="attributes",
+            reason="too_many_attributes",
+            limit=field_values.VALUE_BATCH_LIMIT,
+            count=len(cleaned),
+        )
+
+    override_flag = False if override is None else override
+    if not isinstance(override_flag, bool):
+        return None, {}, False, "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "override 必须是布尔值",
+            field="override",
+            reason="override_not_boolean",
+        )
+
+    reason_raw = "" if reason is None else reason
+    if not isinstance(reason_raw, str):
+        return None, {}, False, "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "reason 必须是字符串",
+            field="reason",
+            reason="reason_not_string",
+        )
+    reason_text = reason_raw.strip()
+    if not override_flag and reason_text:
+        return None, {}, False, "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "override=false 时不允许给 reason（override 只在进程内 CLI 入口）",
+            field="reason",
+            reason="reason_without_override",
+        )
+    if len(reason_text) > IDENTITY_ATTRIBUTE_REASON_MAX:
+        return None, {}, False, "", _fail(
+            CODE_INVALID_ARGUMENT,
+            f"reason 不得超过 {IDENTITY_ATTRIBUTE_REASON_MAX} 字符",
+            field="reason",
+            reason="reason_too_long",
+            max_length=IDENTITY_ATTRIBUTE_REASON_MAX,
+        )
+
+    expected: dict[str, int] = {}
+    if expected_revisions is not None:
+        if not isinstance(expected_revisions, dict):
+            return None, {}, False, "", _fail(
+                CODE_INVALID_ARGUMENT,
+                "expected_revisions 必须是对象（{field_key: revision}）",
+                field="expected_revisions",
+                reason="expected_revisions_not_object",
+            )
+        for raw_key, raw in expected_revisions.items():
+            key_s = str(raw_key or "").strip() if isinstance(raw_key, str) else ""
+            if key_s not in cleaned:
+                return None, {}, False, "", _fail(
+                    CODE_INVALID_ARGUMENT,
+                    f"expected_revisions 的 key 不在 attributes 内：{key_s}",
+                    field="expected_revisions",
+                    reason="expected_revisions_key_not_in_values",
+                    field_key=key_s,
+                )
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+                return None, {}, False, "", _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "expected_revisions 的值必须是非负整数",
+                    field="expected_revisions",
+                    reason="invalid_expected_revision",
+                    field_key=key_s,
+                )
+            expected[key_s] = int(raw)
+    return cleaned, expected, override_flag, reason_text, None
+
+
+#: CLI 管理员 override 入口写进 ``domain_events.payload_json`` 的证明字段（§9.6）。
+IDENTITY_OVERRIDE_OPERATOR_FIELDS: tuple[str, ...] = (
+    "operator_profile",
+    "operator_unit",
+    "operator_proven",
+    "operator_proof",
+)
+
+
+def set_identity_attributes(
+    credential: subjects.Credential | None,
+    *,
+    uid: str = "",
+    attributes: Any = None,
+    expected_revisions: Any = None,
+    override: bool = False,
+    reason: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    operator: dict[str, Any] | None = None,
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``PUT /v1/identities/{uid}/attributes`` / ``shepherd identity attribute set``。
+
+    单一写命令（HTTP handler 与 CLI 共用）；顺序与原子性按 §9.4.4：
+
+    传输层（调用方校验）→ body 形状 → 幂等登记 → 目标身份存在（404
+    ``identity_not_found``）→ 写权 / ``source`` 推导（403 ``field_readonly``）→
+    字段可用性（400 ``unknown_field``）→ ``expected_revisions``（409
+    ``version_conflict``）→ source 优先级（409 ``attribute_source_conflict``）→
+    整批 ``validate_and_encode``（400）→ 写入 → 幂等 finish。
+
+    ``override`` 只给**进程内** CLI 入口（HTTP handler 恒传 ``False``，且
+    ``override: true`` 在 handler 层一律 403 ``platform_admin_required``）；
+    ``operator`` 是 CLI 证明出来的操作者字段（写进 override 的领域事件 payload）。
+    """
+    cleaned, expected, override_flag, reason_text, shape_error = (
+        _normalize_identity_attribute_batch(attributes, expected_revisions, override, reason)
+    )
+    if shape_error is not None:
+        return shape_error
+    if cleaned is None:  # pragma: no cover - 形状校验通过后必有 dict
+        return _fail(CODE_INVALID_ARGUMENT, "attributes 形状非法")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "set_identity_attributes")
+            if broken is not None:
+                return broken
+            subject = _verify(credential, work, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            uid_raw = str(uid or "").strip()
+            idem, early, fail = _idem_guard(
+                work,
+                credential,
+                "set_identity_attributes",
+                {
+                    "uid": uid_raw,
+                    "attributes": cleaned,
+                    "expected_revisions": expected,
+                    "override": override_flag,
+                    "reason": reason_text,
+                },
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+
+            from shepherd import identity as identity_mod
+            from shepherd import identity_ownership as id_ownership
+            from shepherd import identity_store as id_store
+
+            try:
+                normalized = identity_mod.normalize_uid(uid_raw)
+            except identity_mod.IdentityError:
+                return fail(
+                    _fail_status(
+                        CODE_IDENTITY_NOT_FOUND,
+                        404,
+                        f"身份不存在：{uid_raw}",
+                        reason=CODE_IDENTITY_NOT_FOUND,
+                    )
+                )
+
+            ledger = id_store.open_ledger_readonly()
+            try:
+                found = id_store.read_identities(ledger, [normalized]) if ledger else {}
+                ident = found.get(normalized)
+                binding = None
+                raw_scopes: Any = ""
+                if ident is not None and ledger is not None:
+                    if str(ident.kind or "").lower() == "agent":
+                        binding = id_ownership.load_binding(ledger, normalized)
+                    if str(subject.kind or "").lower() == "app":
+                        raw_scopes = identity_attrs.app_scopes(ledger, subject.uid)
+            finally:
+                if ledger is not None:
+                    guard.close_quietly(ledger)
+
+            if ident is None or str(ident.status or "").lower() != "active":
+                return fail(
+                    _fail_status(
+                        CODE_IDENTITY_NOT_FOUND,
+                        404,
+                        f"身份不存在或未启用：{uid_raw}",
+                        reason=CODE_IDENTITY_NOT_FOUND,
+                    )
+                )
+
+            # 写权 × source 推导（§9.3.2）：override 入口恒 manual（CLI 已证明管理员）
+            if override_flag:
+                source = "manual"
+            else:
+                source, deny_reason = identity_attrs.derive_write_source(
+                    caller_uid=subject.uid,
+                    caller_kind=subject.kind,
+                    target_uid=normalized,
+                    target_kind=ident.kind,
+                    binding=binding,
+                    raw_scopes=raw_scopes,
+                )
+                if not source:
+                    return fail(
+                        _field_value_fail(
+                            CODE_FIELD_READONLY,
+                            403,
+                            f"当前主体无权写该身份的属性：{normalized}",
+                            reason=deny_reason,
+                        )
+                    )
+
+            try:
+                attributes_out, changed, changes = identity_attrs.write_attributes(
+                    work,
+                    target_uid=normalized,
+                    attributes=cleaned,
+                    expected_revisions=expected,
+                    source=source,
+                    override=override_flag,
+                    now_ms=now,
+                    updated_by=subject.uid,
+                )
+            except identity_attrs.AttributeWriteError as exc:
+                details = dict(exc.details or {})
+                return fail(
+                    _fail_status(
+                        exc.code, int(exc.http_status or 400), str(exc.message or exc.code),
+                        **details,
+                    )
+                )
+
+            for change in changes:
+                _field_event_append(
+                    work,
+                    field_id=change.field_id,
+                    action=change.action,
+                    entity_type=identity_attrs.ENTITY_TYPE,
+                    entity_id=normalized,
+                    old_value_json=change.old_value_json,
+                    new_value_json=change.new_value_json,
+                    subject=subject,
+                    request_id=request_id,
+                    now_ms=now,
+                    source=source,
+                )
+                payload: dict[str, Any] = {
+                    "field_id": change.field_id,
+                    "field_key": change.key,
+                    "value_type": change.value_type,
+                    "old_value": change.old_value,
+                    "new_value": change.new_value,
+                    "value_revision": change.revision,
+                    "cleared": bool(change.cleared),
+                    "source": source,
+                    "request_id": request_id,
+                    "override": bool(override_flag),
+                    "reason": reason_text,
+                }
+                if override_flag and operator:
+                    for field_name in IDENTITY_OVERRIDE_OPERATOR_FIELDS:
+                        payload[field_name] = operator.get(field_name)
+                _emit(
+                    work,
+                    ACTION_IDENTITY_ATTRIBUTE_CHANGED,
+                    "identity",
+                    normalized,
+                    subject=subject,
+                    project_id="",
+                    payload=payload,
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"attributes": attributes_out, "changed": bool(changed)},
+                revision=None,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def set_identity_app_scopes(
+    credential: subjects.Credential | None,
+    *,
+    uid: str = "",
+    scopes: Any = None,
+    operator: dict[str, Any] | None = None,
+    request_id: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``shepherd identity app-scope set``（#442 · M6，§9.3.3 运营入口）。
+
+    写 ``app_profiles.scopes``（identity.db）+ 审计事件 ``identity.app_scope_changed``
+    （``resource_type='identity'`` / ``resource_id=<app uid>``、payload：``before`` /
+    ``after`` / ``actor`` + operator 证明字段）。scope 闭集 = ``IDENTITY_APP_SCOPES``；
+    ``--scopes ""`` ⇒ 收回（空集）。目标必须是 active ``kind='app'`` 且已有
+    ``app_profiles`` 行（不建 app、不猜）。
+    """
+    now = _now(now_ms)
+    target = str(uid or "").strip()
+    if not target:
+        return _fail_status(
+            CODE_INVALID_ARGUMENT, 400, "app uid 必填", reason="invalid_argument"
+        )
+    parsed = sorted(identity_attrs.parse_scopes(scopes))
+    for scope in parsed:
+        if scope not in identity_attrs.IDENTITY_APP_SCOPES:
+            return _fail_status(
+                CODE_INVALID_ARGUMENT,
+                400,
+                f"未知 scope：{scope}",
+                reason="unknown_scope",
+                scope=scope,
+                allowed=list(identity_attrs.IDENTITY_APP_SCOPES),
+            )
+    from shepherd import identity as identity_mod
+    from shepherd import identity_store as id_store
+
+    try:
+        normalized = identity_mod.normalize_uid(target)
+    except identity_mod.IdentityError:
+        return _fail_status(
+            CODE_IDENTITY_NOT_FOUND,
+            404,
+            f"身份不存在：{target}",
+            reason=CODE_IDENTITY_NOT_FOUND,
+        )
+    try:
+        with _transaction(conn, path=path) as work:
+            subject = _verify(credential, work, now_ms=now)
+            if not subject.verified:
+                return _from_subject(subject)
+            ledger = id_store.open_ledger_readonly()
+            try:
+                found = id_store.read_identities(ledger, [normalized]) if ledger else {}
+                ident = found.get(normalized)
+                before = identity_attrs.app_scopes(ledger, normalized)
+                has_profile = False
+                if ledger is not None and guard.has_table(ledger, "app_profiles"):
+                    try:
+                        has_profile = (
+                            ledger.execute(
+                                "SELECT 1 FROM app_profiles WHERE uid = ?", (normalized,)
+                            ).fetchone()
+                            is not None
+                        )
+                    except sqlite3.Error:
+                        has_profile = False
+            finally:
+                if ledger is not None:
+                    guard.close_quietly(ledger)
+            if ident is None or str(ident.status or "").lower() != "active":
+                return _fail_status(
+                    CODE_IDENTITY_NOT_FOUND,
+                    404,
+                    f"身份不存在或未启用：{normalized}",
+                    reason=CODE_IDENTITY_NOT_FOUND,
+                )
+            if str(ident.kind or "").lower() != "app":
+                return _fail_status(
+                    CODE_INVALID_ARGUMENT,
+                    400,
+                    f"目标不是 app 身份：{normalized}",
+                    reason="not_app_identity",
+                )
+            if not has_profile:
+                return _fail_status(
+                    CODE_INVALID_ARGUMENT,
+                    400,
+                    f"app 没有 app_profiles 行（不建 app）：{normalized}",
+                    reason="app_profile_missing",
+                )
+            store = id_store.IdentityStore()
+            try:
+                store.connection.execute(
+                    "UPDATE app_profiles SET scopes = ?, updated_at = ? WHERE uid = ?",
+                    (",".join(parsed), id_store._now(), normalized),
+                )
+                store.connection.commit()
+            finally:
+                store.close()
+            payload: dict[str, Any] = {
+                "before": sorted(before),
+                "after": parsed,
+                "actor": subject.uid,
+            }
+            if operator:
+                for field_name in IDENTITY_OVERRIDE_OPERATOR_FIELDS:
+                    payload[field_name] = operator.get(field_name)
+            _emit(
+                work,
+                ACTION_IDENTITY_APP_SCOPE_CHANGED,
+                "identity",
+                normalized,
+                subject=subject,
+                project_id="",
+                payload=payload,
+                request_id=request_id,
+                now_ms=now,
+            )
+            return CommandResult(
+                True,
+                "",
+                200,
+                {"uid": normalized, "scopes": parsed, "before": sorted(before)},
+            )
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
 __all__ = [
     "CODE_AUTOMATION_RULE_INVALID",
     "CODE_AUTOMATION_RULE_NOT_FOUND",
@@ -23587,6 +24074,12 @@ __all__ = [
     "update_issue",
     "update_phase_title",
     "update_task_title",
+    # 0.7.1 · #442 M6 · identity 全局属性
+    "ACTION_IDENTITY_APP_SCOPE_CHANGED",
+    "ACTION_IDENTITY_ATTRIBUTE_CHANGED",
+    "IDENTITY_ATTRIBUTE_BODY_FIELDS",
+    "set_identity_app_scopes",
+    "set_identity_attributes",
 ]
 
 
