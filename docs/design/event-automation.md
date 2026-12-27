@@ -8,6 +8,8 @@
 > [默认生命周期：状态、角色与迁移](work-item-status-and-roles.md)、
 > [迁移支持基线](migration-baseline.md)
 
+> **0.7.1 增补（#260 自定义字段 v2 设计基线，M4 待落地）**：`issue.custom_fields.<key>` 与 `task.custom_fields.<key>` 不再恒缺失（改由 `field_defs` + `field_values` 按 `applies_to` 分实体投影）；新增 `issue.custom_field_changed` / `task.custom_field_changed` 事件、`set_custom_field` 动作、`automation_refs` 对两种条件前缀与动作参数的扫描，且 refs / doctor F6 切到 `field_defs` 并按实体类型判启用。真源见 [自定义字段（v2）](custom-fields.md) §八；本文对应处以「0.7.1」标注。0.7.0 现网行为以 §一 的落地状态为准。
+
 ## 一、范围与落地状态
 
 | 阶段 | 内容 | 状态 |
@@ -82,6 +84,17 @@ M0 的交付物是**零行为变化**：迁移只加 4 张空表，没有任何�
 - **验收测试与试点规则**：`tests/test_automation_acceptance.py` 按 §14 十项逐条跑，
   另含三条试点规则端到端（新 Issue 自动 target version；Task claimed 后 Issue start；
   Issue resolved 后 append_task + notify）。
+
+**0.7.1 增补（设计基线 · #260 M4，尚未落地）**：
+
+- **条件投影落地**：`issue.custom_fields.<key>` 与 `task.custom_fields.<key>` 由 `field_defs` + `field_values` 读并 decode，按 `applies_to` 分实体（issue 投影只含 `applies_to` 覆盖 `issue` 的字段，task 投影只含覆盖 `task` 的字段）；缺失 / 归档 / 读失败 fail-closed。0.7.0 现网 issue 侧恒为空映射（无取值存储）、`task_projection()` 尚无 `custom_fields` 键，详见
+  [自定义字段（v2）](custom-fields.md) §8.3。
+- **值事件**：`issue.custom_field_changed` / `task.custom_field_changed` 登记进事件目录（§4.1）。
+- **写入动作**：动作闭集增加 `set_custom_field`（§7.1），自动化**读写一起上**。
+- **引用校验 / 删除冲突切新表**：`automation_refs` 的 `custom_field_enabled` 与 doctor F6
+  改读 `field_defs`（只认 `archived_at_ms IS NULL`），且**按实体类型**判 `applies_to`
+  （`custom_field_enabled(key, entity_type=...)` 或等价接口，不能只查 key）；归档被引用字段 ⇒
+  `409 automation_reference_conflict`（§5.3）。
 
 ## 二、第一性原理与边界
 
@@ -160,6 +173,13 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
   `version.released`、`version.archived`
 - 项目：`project.operating_mode_changed`、`project.gate_policy_changed`、
   `project.task_settings_changed`、`project.display_name_changed`
+- 自定义字段（**0.7.1 · #260 M4，待落地**）：`issue.custom_field_changed`、
+  `task.custom_field_changed` —— 字段值 set / clear 时写入（payload：
+  `field_id` / `field_key` / `value_type` / `old_value` / `new_value` /
+  `value_revision` / `cleared` / `request_id`，见 [自定义字段（v2）](custom-fields.md) §8.1）。
+  两条事件的 `resource_type` 分别是 `issue` / `task`，对应的条件路径分别是
+  `issue.custom_fields.<key>` / `task.custom_fields.<key>`（§4.3）。
+  0.7.0 现网目录尚未包含这两条记录。
 
 ### 4.2 规范化事件信封
 
@@ -178,8 +198,20 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
   `issue.workflow_policy_key` / `issue.target_version` / `issue.assignee` /
   `issue.owner` / `issue.archived`
 - `issue.roles.<role_key>`（该角色当前 uid；不存在 / 空串视为缺失）
-- `issue.custom_fields.<key>`
+- `issue.custom_fields.<key>` —— **0.7.1 · #260 起**由 `field_defs` + `field_values`
+  读并 decode 成当前值映射（缺失字段不出现），只含 `applies_to` 含 `issue` 的字段
+  （`issue` / `both`）。缺失 / 归档 / 读失败一律 fail-closed
+  （路径缺失 ⇒ 条件 `false`）。0.7.0 现状：只有字段定义、没有取值存储 ⇒ 该投影恒为空
+  映射（`issue_projection()` 里写死 `{}`）。`visibility=managers` 的字段在条件运行时
+  按缺失处理（fail-closed，不让普通成员借条件推断取值）。
 - `task.id` / `task.issue_id` / `task.status` / `task.role_key` / `task.assignee`
+- `task.custom_fields.<key>` —— **0.7.1 · #260 起**，与 `issue.custom_fields.<key>` 同源
+  （`field_defs` + `field_values`，`task_projection()["custom_fields"]`），只含
+  `applies_to` 含 `task` 的字段（`task` / `both`）。值类型、操作符闭集、缺失语义与
+  issue 路径完全一致；缺失 / 归档 / 读失败 fail-closed；`visibility=managers` 同规则。
+  实体错配按「字段未启用 / 路径缺失」处理：`applies_to` 不含 `task` 的字段被
+  `task.custom_fields.<key>` 引用 ⇒ 保存期拒绝、运行期 fail-closed。详见
+  [自定义字段（v2）](custom-fields.md) §8.3。
 - `project.id`
 
 **语义约束**：投影是**求值时刻的当前状态**，不是事件发生时的历史快照。需要「事件
@@ -218,7 +250,17 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
   `transition.to_status` 不得为 `done`。
 - 引用（需 DB，经 `ReferenceChecker` 注入）：状态 / 角色 key 存在且未删除、版本属于
   本项目且未归档、成员资格（`assign` / `append_task` 至少 developer，`notify`
-  只要求成员）、`issue.custom_fields.<key>` 已在本项目启用。
+  只要求成员）、自定义字段引用已在本项目启用（**0.7.1 · #260 起**查
+  `field_defs` 未归档行；0.7.0 现网查 legacy `project_field_defs`）。0.7.1 追加：
+  **两种条件路径前缀** `issue.custom_fields.<key>` 与 `task.custom_fields.<key>` 以及
+  `set_custom_field` 动作的 `field_key` 都走本项引用校验，并**按实体类型**校验字段启用
+  （checker 需区分实体：`custom_field_enabled(key, entity_type=...)` 或等价接口，
+  `issue` / `task` 前缀与动作落点各自推导，不能只查 key）—— `issue.custom_fields.<key>`
+  只接受 `applies_to` 含 `issue` 的字段，`task.custom_fields.<key>` 只接受含 `task`
+  的字段，错配按未启用 / 缺失处理；
+  操作符 / literal 按字段类型校验（`enum_json` / `validation_json`），失败保持
+  `automation_rule_invalid`（`details.reason` 按现有命名扩展）；`visibility=managers`
+  的字段要求规则作者可见。
 
 ### 5.3 项目隔离与删除冲突
 
@@ -237,6 +279,12 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
   `eq` / `in` 与 `ne`（标量值 —— `ne triage` 引用着 `triage`，删了它条件语义会静默改变），
   以及动作的 `transition.to_status`。`exists` 不看 value、`contains` 是子串语义，两者都不计入
   （避免误报）。
+- **归档自定义字段（0.7.1 · #260 M4，待落地）**：`POST .../fields/{fieldId}/archive` 前用
+  同一套 `automation_refs.find_rule_ids_referencing` 扫描引用，扫描面必须覆盖**两种条件
+  前缀**（`issue.custom_fields.<key>` 与 `task.custom_fields.<key>`），以及 `set_custom_field`
+  动作的 `field_key` 参数。命中未软删规则 ⇒ `409 automation_reference_conflict` + `details.rule_ids`，
+  拒归档且不改写规则；软删规则不挡；读不出引用清单同样 fail-closed。扫描按 key 命中
+  （不因实体错配 / 规则本身不合法而放过：宁可多拦，不错放）。
 
 ## 六、条件 DSL
 
@@ -266,7 +314,7 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
 实现：`src/shepherd/flow/automation_actions.py`（`ACTION_SPECS` / `action_specs()`）。
 新增动作类型必须改代码 + 契约 + 测试 + 文档，不能通过配置动态注册。
 
-### 7.1 六个动作
+### 7.1 六个 v1 动作（0.7.0）+ 0.7.1 新增 `set_custom_field`
 
 - `set_target_version`：`{version_id}` —— 设置事件对应 Issue 的 target version
   （本项目、未归档）。
@@ -278,6 +326,18 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
 - `append_task`：`{title, description?, role_key?, assignee_uid?}` —— 追加一个 Task。
 - `notify`：`{recipient_uids, title, message}` —— 见 7.2。
 - `archive`：`{reason}` —— 归档 Issue（仍受归档守卫与完成条件约束）。
+- **`set_custom_field`（0.7.1 · #260 M4，待落地）**：`{field_key, value}` —— 写事件
+  对应 Issue / Task 的自定义字段值；`value: null` 表示**清除**（不另设
+  `clear_custom_field`）。参数闭集、长度限制；保存时校验字段存在 / 未归档 / 类型可接受，
+  且按落点实体类型校验 `applies_to`（写到 Task 须含 `task`，写到 Issue 须含 `issue`），
+  运行期**再次**校验（字段可能已变更 / 归档）；走命令层
+  `set_issue_custom_field` / `set_task_custom_field`，不直接写表。
+  `automation_principal.ALLOWED_COMMAND_ACTIONS` 加窄白名单
+  `issue:set_custom_field` / `task:set_custom_field`；不新增权限档，自动化主体按规则
+  启用授权，不继承项目角色，字段的 `editable_roles_json`（人类角色收窄）**不套用**于
+  自动化。执行后产生 `issue.custom_field_changed` / `task.custom_field_changed`（§4.1），
+  `actor` 以 `automation:` 开头 ⇒ runner 不级联触发（§7.3 防环）。详见
+  [自定义字段（v2）](custom-fields.md) §8.4。
 
 ### 7.2 `notify`
 
@@ -395,7 +455,7 @@ append-only 终态 run log（不更新、不删除）：
 - `forbidden_role`（403；成员身份成立但不足 `workflow:manage`）
 - `project_not_found`（404；非成员 / 项目不存在，读写面同口径）
 - `automation_effect_forbidden`（403；门禁类 effect 不可自动执行 —— M3 运行时产生）
-- `automation_reference_conflict`（409；删除状态 / 角色命中规则引用，`details.rule_ids` 列出命中的未软删规则 —— M3 已接进 0.6 删除命令，见 §5.3）
+- `automation_reference_conflict`（409；删除状态 / 角色命中规则引用，`details.rule_ids` 列出命中的未软删规则 —— M3 已接进 0.6 删除命令，见 §5.3；0.7.1 起同样用于**归档被引用的自定义字段**，扫描覆盖条件与 `set_custom_field` 动作参数）
 - `automation_rate_limited`（run log `error_code` —— M3）
 
 ## 十二、与 0.6 workflow 配置的衔接
@@ -431,8 +491,12 @@ append-only 终态 run log（不更新、不删除）：
   - 规则 JSON 损坏 / 未知 action / 无效 trigger / 无效 condition / 无效 actions ⇒ 该
     规则在 runner 会被跳过 ⇒ 逐条点名 `rule <id>: ...`；
   - 0.6 引用悬空（状态 / 角色 / 版本 / 成员 / 自定义字段 / 低于 developer 的成员）⇒ 逐条
-    点名（自定义字段的定义行在 `project_field_defs`，停用 / 删除后 `issue.custom_fields.<key>`
-    永远取不到 ⇒ 规则静默不触发；写侧 `validate_references` 已拦，读侧点名兜底）；
+    点名（自定义字段的定义行 **0.7.1 起在 `field_defs`（只认 `archived_at_ms IS NULL`）**，
+    0.7.0 现网还在 legacy `project_field_defs`；字段归档 / 删除后 `issue.custom_fields.<key>`
+    / `task.custom_fields.<key>` 取不到 ⇒ 规则静默不触发；写侧 `validate_references` 已拦，
+    读侧点名兜底。0.7.1 起按**实体类型**判启用：`issue.custom_fields.*` 查
+    `applies_to` 含 `issue`，`task.custom_fields.*` 含 `task`，`set_custom_field` 按动作
+    落点查，实体错配与归档 / 缺失同口径点名）；
   - `disabled_reason=too_many_failures` 的自动停用规则 ⇒ 点名；
   - 最近 60s 内的 `automation_rate_limited` run ⇒ 点名；
   - runner 游标未初始化 / 落后于 `max(domain_events.id)` / 最近 tick 过旧且仍有启用规则 /

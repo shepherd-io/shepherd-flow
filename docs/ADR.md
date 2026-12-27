@@ -34,6 +34,20 @@
 
 ---
 
+## 2026-12-27: 自定义字段 v2 —— 类型化索引、effect 绑定必填、与事件自动化读写闭环（#260）
+
+- **Status**：proposed（0.7.1 设计基线；落地后置为 accepted。取代 2026-11-28「自定义字段采用定义 / 值 / 事件三层」的五处口径：`applies_to` 取值、`required_at` 语义、排序能力、旧表视图、与自动化闭环）
+- **Context**：2026-11-28 的三层模型（定义 / 值 / 事件）确定后，0.6 落地了可编辑工作流与管理员状态纠错、0.7 落地了事件自动化（迁移 067）。v1 草案的五处口径与现状冲突：① `required_at` 用 `create` / `start` / `done` 绑内置状态名，自定义工作流改名 / 加中间状态后失效；② `applies_to` 只有三种取值，缺 #442（identity attributes）的入口；③ 值层只有 `value_json`，列表不能按数值 / 时间字段排序，过滤靠字符串比较；④ 旧表「保留只读视图」的计划在 SQLite 同名 view + 迁移判定上会造歧义；⑤ 0.7.0 预留的 `issue.custom_fields.<key>` 条件投影恒为空（无取值存储），自动化不能读也不能写。备选：(a) 只补 v1 的缺项、不改 `required_at` —— 否决：必然给自定义工作流埋下「改状态名即静默失效」的坑；(b) 另起一套「自动化专用字段表」—— 否决：第二套真源，权限与可见性会分叉；(c) 在 v1 三层模型上做 v2 收敛（本决定）。
+- **Decision**：
+  1. **三层模型不变，值层加类型化索引**：`value_json` 仍是唯一真源，另落 `value_num`（`integer` / `number` / `date` / `datetime`，`bool` 0/1）与 `value_text`（`string` / `text` / `enum` / `url` / `user`，`multi_enum` 规范 JSON）；空值不存行、清除也写事件。
+  2. **`applies_to` 四值闭集 `issue|task|both|identity`**；`required_at` 改为 `none|create|start|resolve|confirm`，绑定迁移 **effect** 而不是状态名，只有 `start` / `resolve` / `confirm` 三种 effect 上报，其它 effect（`normal` / `review_pass` / `qa_pass` / `reopen`）不上报；历史不追溯，管理员状态纠错不被阻断；`field_required` + `details.missing_fields` 同事务回滚。
+  3. **列表过滤走 `field.<key>` 前缀（等值 + 后缀操作符），排序 `sort=field.<key>` 只允许 `integer` / `number` / `date` / `datetime`、单排序键、缺失值最后**；操作符逐字复用 0.7 automation condition DSL 的词表与缺失语义，不造第二套；cursor scope 含规范化过滤指纹 + 排序指纹 + 查看者。
+  4. **旧表 `project_field_defs` 迁移映射后保留不写**：不建同名只读视图；代码、`automation_refs`、doctor F6 一律切 `field_defs`（只认 `archived_at_ms IS NULL`，并按实体类型判 `applies_to`：`custom_field_enabled(key, entity_type=...)` 或等价接口，不能只查 key）；`required=1` 只映射 `required_at='create'`。
+  5. **与 0.7 自动化读写闭环**：值变更写 `issue.custom_field_changed` / `task.custom_field_changed`；`custom_fields` 投影由 `field_defs` + `field_values` 供数，按 `applies_to` 分 issue / task 两份（各自只含覆盖本实体的字段），条件路径 `issue.custom_fields.<key>` 与 `task.custom_fields.<key>` 各自只认对应实体（错配按未启用 / 缺失处理）；新增 `set_custom_field` 动作（`value: null` 清除），按落点实体校验 `applies_to`，走命令层 + 自动化窄白名单，`editable_roles_json` 不套用于自动化；归档被引用字段（两种前缀的条件路径或动作 `field_key`）⇒ `409 automation_reference_conflict`。
+  6. **权限不新开档**：定义管理复用 `workflow:manage`；`editable_roles_json` 是项目成员角色（`project_members`），不混用 0.6 Issue 角色；`visibility=managers` 在投影 / 过滤 / 排序 / 自动化条件四个面都按「不存在」处理（防侧信道）；定义写 `Idempotency-Key` + `If-Match`，值写 `Idempotency-Key` + `expected_revisions`。
+- **Consequences**：迁移 068 新增三张表（`flow.db::ensure_schema()` 同构双写 + `schema_flags.custom_fields_v1`）；过滤 / 排序从字符串比较改为类型化列比较；Issue / Task 两份 `custom_fields` 投影与两种条件前缀共用同一份 `applies_to` 约束与同一 checker（按实体类型判启用，旧引用无法只凭 key 蒙过）；`applies_to='identity'` 与迁移 069 留给 #442 Stage 2（归属域 / 可见性 / `source` 三项待拍板）。代价：多两列索引（写放大可接受）、`multi_enum` 包含过滤依赖 JSON1（性能不足再加 item 表）、旧的「只读视图」方案作废（旧表保留一版后删除）。
+- **相关**：[custom-fields](design/custom-fields.md)（v2 全文）、[event-automation](design/event-automation.md)（§4.1 / §4.3 / §5.2 / §5.3 / §7.1 / §13）、[work-item-status-and-roles](design/work-item-status-and-roles.md)（§3.6 必填接点）
+
 ## 2026-12-25: `task_key` 的不可变 + 受审计改号通道（守卫表例外，#326）
 
 - **Status**：accepted（落地 [work-item-status-and-roles](design/work-item-status-and-roles.md) §8.8、[migration-baseline](design/migration-baseline.md)、[api-v1.yaml](contracts/api-v1.yaml)、`src/shepherd/migrations/065_task_key_rekey.sql`、`src/shepherd/flow/db.py`、`src/shepherd/flow/task_keys.py`、`src/shepherd/flow/commands.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py`、`tests/test_task_key_rekey.py`）
@@ -706,7 +720,7 @@
 
 ## 2026-11-28: 自定义字段采用定义 / 值 / 事件三层
 
-- **Status**：proposed（待评审）
+- **Status**：proposed（待评审；部分决策由 2026-12-27「自定义字段 v2」条目取代：`applies_to` 取值、`required_at` 语义、排序能力、旧表视图、与自动化闭环）
 - **Context**：现有字段定义表只有定义，没有值、校验、权限和审计；继续把结构化信息塞进 `metadata` 会让查询和授权继续分叉。备选：① 继续用自由 JSON；② 纯 EAV 表；③ 定义、值、事件三层。自由 JSON 无校验，纯 EAV 难约束类型；三层模型能把类型、权限和审计各自放在正确位置。
 - **Decision**：`field_defs` 存定义与约束，`field_values` 存按类型编码的值，`field_events` 追加记录定义与值变更；字段有值后锁类型；定义由 owner/maintainer 管理，值由 Issue owner/assignee 或 Task assignee 写；第一版只支持展示和按定义过滤，不支持任意字段排序。
 - **Consequences**：新增三张表和迁移；旧 `project_field_defs` 保留只读视图一版；批量写入单事务；字段数量需要项目级上限；JSON 查询能力有限，复杂筛选留到后续投影列或索引表。

@@ -3,7 +3,7 @@
 > 面向读者：内核贡献者、API 实现者、工作台客户端开发者
 > 前置阅读：[术语表](glossary.md)、[对外接口与状态完整性](api-and-state-integrity.md)、[流程引擎](flow-engine.md)、[生命周期与执行 Flow](lifecycle-and-execution-flow.md)
 
-> 状态：proposed（2026-11-28；2026-12-20 增补 0.4.0 设计基线；2026-12-21 收口 0.4.0 落地注记）。本文的十个状态是默认生命周期版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个生命周期家族，任务状态属于 Task 生命周期，具体定义与版本规则见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。**0.4.0 设计基线已全部落地**：`reviewed` / `accepted` 与 Issue 级 Review / QA 顺序门禁、`reviewer_uid` / `qa_uid` / `verifier_uid` 槽位（迁移 `054_issue_review_qa_gates.sql`）、项目级与 Issue 级门禁开关（迁移 `055_project_gate_switches.sql`）、First Owner（迁移 `051_issue_first_owner.sql`，见 §2.1）、`own/assignee` 条件层（§七）、Task key 与任务必填（迁移 `052_task_key.sql`，§8.8）、Task 生命周期（迁移 `053_task_lifecycle.sql`，§8.9）与 Issue 业务线分类（迁移 `056_issue_business_line.sql`，见 [业务线](business-line.md) §4.4）。PR 不托管 API：只作为 Issue 级门禁结论 `evidence` 里的 `pr` / `prs` 引用被校验与留痕。**0.6.0 工作流配置模型也已落地**（#407，迁移 `062_workflow_foundation.sql`）：全局状态 / Issue 角色目录、单一迁移策略引擎（`flow/status_policy.py`）与配置 API（`/v1/workflow`、项目绑定、Issue workflow 读面）—— 默认策略与 0.5.4 逐项一致，Task 状态机未改（0.6.0 不开放 Task 状态策略）；Task 角色见 §8.11。各节标注的「实现现状」是有效口径。
+> 状态：proposed（2026-11-28；2026-12-20 增补 0.4.0 设计基线；2026-12-21 收口 0.4.0 落地注记；2026-12-27 增补 0.7.1 自定义字段 `required_at` 接点 §3.6）。本文的十个状态是默认生命周期版本的一个状态 schema，不是全局固定枚举；需求、Bug 是两个生命周期家族，任务状态属于 Task 生命周期，具体定义与版本规则见 [生命周期与执行 Flow](lifecycle-and-execution-flow.md)。**0.4.0 设计基线已全部落地**：`reviewed` / `accepted` 与 Issue 级 Review / QA 顺序门禁、`reviewer_uid` / `qa_uid` / `verifier_uid` 槽位（迁移 `054_issue_review_qa_gates.sql`）、项目级与 Issue 级门禁开关（迁移 `055_project_gate_switches.sql`）、First Owner（迁移 `051_issue_first_owner.sql`，见 §2.1）、`own/assignee` 条件层（§七）、Task key 与任务必填（迁移 `052_task_key.sql`，§8.8）、Task 生命周期（迁移 `053_task_lifecycle.sql`，§8.9）与 Issue 业务线分类（迁移 `056_issue_business_line.sql`，见 [业务线](business-line.md) §4.4）。PR 不托管 API：只作为 Issue 级门禁结论 `evidence` 里的 `pr` / `prs` 引用被校验与留痕。**0.6.0 工作流配置模型也已落地**（#407，迁移 `062_workflow_foundation.sql`）：全局状态 / Issue 角色目录、单一迁移策略引擎（`flow/status_policy.py`）与配置 API（`/v1/workflow`、项目绑定、Issue workflow 读面）—— 默认策略与 0.5.4 逐项一致，Task 状态机未改（0.6.0 不开放 Task 状态策略）；Task 角色见 §8.11。各节标注的「实现现状」是有效口径。
 
 状态是工作项唯一的分类。内核只提供基础状态、角色和迁移规则；「我的待办」「待完成确认」这类视图由使用方按状态和角色自行组合，内核不再定义个人队列分类。
 
@@ -246,6 +246,18 @@
 4. **不追溯开启**：已越过的门禁后续再开启不追溯；只对新 Issue 或显式 `reopen` 之后的流程生效。
 5. **事件留痕**：策略变更写 domain event（actor、old/new、reason、effective policy）：项目级 `project.gate_policy_changed`，Issue 级 `issue.gate_policy_changed`，跳过写 `issue.gate_skipped`。
 
+### 3.6 自定义字段 `required_at` 的迁移 effect 接点（0.7.1 · #260 设计基线）
+
+自定义字段的必填时点绑定**迁移 effect**，不绑定内置状态名 —— 因此自定义工作流把状态改名或加中间状态后语义仍成立。字段模型见 [自定义字段（v2）](custom-fields.md) §五。
+
+- 取值与检查点：`none`（不检查）/ `create`（`create_issue` / `append_task` 事务内）/ `start`（`normal_transition` 中 effect=`start` 的迁移前）/ `resolve`（effect=`resolve` 的迁移前）/ `confirm`（effect=`confirm` 的迁移前，即进入 `done` 之前）。
+- 失败：`400 field_required` + `details.missing_fields`，**同事务回滚**；只在创建 / 迁移入口检查，读路径不懒校验。
+- **历史不追溯**：新增必填字段不使存量工作项立即非法；legacy `project_field_defs.required=1` 只映射 `required_at='create'`，不追溯历史语义。
+- **状态纠错不被阻断**：管理员状态纠错 `POST /v1/issues/{issueId}/status-corrections`（§8.14）**不**被 `required_at` 阻断；审计日志保留纠错原因，可附一条非阻断的 `missing_fields` 记录（只记不拦）。
+- 归档与 `reopen` 不做 `required_at` 检查；`reopen` 之后的**新**迁移仍按正常 effect 守卫。
+- **只认四种 effect**：`start` / `resolve` / `confirm`（加 `create`）。自定义策略里其它 effect（`normal` / `review_pass` / `qa_pass` / `reopen`）不上报 `required_at` —— 字段要求不能挂在门禁类 effect 上。
+- 自动化 `transition`（只允许 `start` / `normal` / `resolve`）走同一 `normal_transition`，因此同样受 `required_at` 守卫：动作无法满足 ⇒ run 记 `failed`，按现有失败回滚。
+
 ---
 
 ## 四、当前负责人
@@ -441,6 +453,7 @@ Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局
 - `self_review`：`reviewer_uid` 与经办人同一责任主体。
 - `self_qa`：`qa_uid` 与经办人同一责任主体。
 - `invalid_status`（0.7.0 · #434 M5）：状态纠错的 `target_status` 不在项目当前有效状态目录里（内置 7 个状态，不含 `archived` + 未软删自定义状态），或试图纠错到 `archived`（`archived` 不是状态目录项、永远不是 target）。`allowed` 列出当前有效目录。
+- `field_required`（0.7.1 · #260 设计基线）：`required_at` 检查点上必填自定义字段缺失；`details.missing_fields` 列出缺失 key，同事务回滚（§3.6）。
 
 ---
 
@@ -1004,6 +1017,9 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
   `issue.status_corrected <json>`），供运维检索。
 - **不改的东西**：`transitions/reopen` 对 `done` 仍 409 `already_terminal`（#436 守卫原样）；
   不新增迁移文件；`available_actions` 清单不变（纠错是管理员动作，不是状态级可选项）。
+- **与自定义字段的关系（0.7.1 · #260）**：状态纠错**不**被自定义字段 `required_at` 阻断（§3.6）；
+  `reason` 与 `from_status` / `to_status` 原样留痕，可另附一条非阻断的 `missing_fields`
+  记录（只记不拦）。纠错后的新迁移仍按正常 effect 守卫。
 - **写入者登记**：`lifecycle_actions.correct_status` 已登记进
   `tests/test_flow_reopen_guard.py::ISSUE_STATUS_WRITERS`（带守卫四条理由）。
 
@@ -1039,6 +1055,7 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 - Issue 列表按 `status`、`assignee_uid`、`verifier_uid`、`include_archived` 过滤稳定。
 - 历史 `done`、`archived` 不被新校验误伤。
 - 管理员（`maintainer` / `owner`）可通过 `POST /v1/issues/{issueId}/status-corrections` 把任意状态（含 `done` / `archived`）纠错到有效状态目录里的任意状态：`reason` 必填、`target_status` 非法 ⇒ `invalid_status`、目标 == 当前 ⇒ `changed=false`、状态真变化 ⇒ `reopen_count + 1` + `revision + 1` + 一条 `issue.status_corrected` 事件（不动门禁结论、不动 `resolved_at_ms` / `verified_at_ms`）；`developer` / `reporter` / 自动化 ⇒ 403；`done` 上 `transitions/reopen` 仍 `already_terminal`。
+- 0.7.1 · #260：自定义字段 `required_at` 在 `create` / `start` / `resolve` / `confirm` 四个 effect 点生效（绑定 effect，不绑状态名），失败 `400 field_required` + `details.missing_fields` 且同事务回滚；历史数据不追溯；管理员状态纠错不被阻断；归档 / `reopen` 不做检查，`reopen` 后的新迁移仍按 effect 守卫；其它 effect（`normal` / `review_pass` / `qa_pass` / `reopen`）不上报 `required_at`（§3.6）。
 
 ---
 
