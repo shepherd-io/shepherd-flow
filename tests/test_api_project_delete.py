@@ -175,6 +175,80 @@ def test_soft_deleted_issues_are_purged_with_project(world: World):
     assert _count(world, "projects") == 0
 
 
+def test_delete_project_clears_custom_field_values_and_selection(world: World):
+    """删项目：清 issue 的 ``field_values`` + 项目字段选择；全局定义 / 事件 / identity 值保留.
+
+    0.7.1 · #260 M1（迁移 068）。``field_defs`` 是全局词表 → 不删；``field_events`` 是
+    append-only 审计（触发器拒 DELETE）→ 保留；``identity`` 值不随项目删。
+    """
+    conn = sqlite3.connect(world.db_path)
+    try:
+        # 两张已软删 Issue 所属项目才能删（与 test_soft_deleted_issues_are_purged_with_project 同法）
+        conn.execute(
+            "UPDATE issues SET deleted_at_ms = 1700000001000, status = 'deleted'"
+            " WHERE project_id = ?",
+            (PRJ,),
+        )
+        conn.execute(
+            "INSERT INTO field_defs (field_id, key, label, value_type) SELECT"
+            " 'fld_00000000000000aa', 'story_points', 'story_points', 'integer'"
+            " WHERE NOT EXISTS (SELECT 1 FROM field_defs WHERE field_id = 'fld_00000000000000aa')"
+        )
+        conn.execute(
+            "INSERT INTO field_values (field_id, entity_type, entity_id, value_json, value_num)"
+            " VALUES ('fld_00000000000000aa', 'issue', 'story-1', '3', 3)"
+        )
+        conn.execute(
+            "INSERT INTO field_values (field_id, entity_type, entity_id, value_json, value_text)"
+            " VALUES ('fld_00000000000000aa', 'identity', 'uid-1', '\"abc\"', 'abc')"
+        )
+        conn.execute(
+            "INSERT INTO project_field_selections (project_id, updated_by)"
+            " VALUES (?, 'test')",
+            (PRJ,),
+        )
+        conn.execute(
+            "INSERT INTO project_field_selection_items (project_id, field_id)"
+            " VALUES (?, 'fld_00000000000000aa')",
+            (PRJ,),
+        )
+        conn.execute(
+            "INSERT INTO field_events (field_id, entity_type, entity_id, action)"
+            " VALUES ('fld_00000000000000aa', 'issue', 'story-1', 'set')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    response = _call(
+        world,
+        "DELETE",
+        f"/v1/projects/{PRJ}",
+        token=_token(world, OWNER),
+        body={"reason": "清理自定义字段数据"},
+    )
+    assert response.status == 200, response.payload
+
+    conn = sqlite3.connect(world.db_path)
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM field_values WHERE entity_type IN ('issue', 'task')"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM field_values WHERE entity_type = 'identity'"
+        ).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM project_field_selections").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM project_field_selection_items"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM field_defs WHERE field_id = 'fld_00000000000000aa'"
+        ).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM field_events").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
 def test_developer_cannot_delete_project(world: World):
     response = _call(
         world,

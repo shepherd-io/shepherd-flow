@@ -440,6 +440,13 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     "automation_runs",
     "automation_runner_state",
     "automation_runner_lease",
+    # 068 · 0.7.1 / #260 M1 · 自定义字段 v3：全局定义 + 项目选择 + 值 + 事件（五表）
+    # 缺任一张 ⇒ 读 helper / API 一调就 no such table，所以纳入「缺表」判据。
+    "field_defs",
+    "field_values",
+    "field_events",
+    "project_field_selections",
+    "project_field_selection_items",
 )
 
 #: 新增列的声明（表, 列, DDL）—— 023 / 026 / 037 的增量。
@@ -1506,6 +1513,9 @@ def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> No
     _migrate_project_workspace_mode(conn)
     # 062：全局状态 / 角色 / 迁移策略 seed + 存量回填（一次性，schema_flags 标记）。
     _ensure_workflow_foundation(conn)
+    # 068：legacy ``project_field_defs`` 按 key 全局合并进 ``field_defs`` + 项目选择回填
+    # （一次性，schema_flags.custom_fields_v1 守住；同 key 语义冲突 fail-closed）。
+    _ensure_custom_fields(conn)
     conn.commit()
     conn.close()
 
@@ -1863,6 +1873,127 @@ ERR_PRIMARY_FLOW_SCOPE_INVALID = "primary_flow_scope_invalid"
 ERR_SUB_FLOW_SCOPE_INVALID = "sub_flow_scope_invalid"
 ERR_SUB_FLOW_CONFLICT = "sub_flow_conflict"
 ERR_FLOW_BINDING_SUPERSEDED = "flow_binding_superseded"
+
+
+def _ensure_custom_fields(conn: sqlite3.Connection) -> None:
+    """一次性迁移：legacy ``project_field_defs`` 按 key 全局合并 + 项目选择回填。
+
+    068 · 0.7.1 / #260 M1（设计 docs/design/custom-fields.md §2.5）：
+    同 key 的旧行 ``type`` / ``enum_json`` / ``required`` 一致 ⇒ 合并为**一个**全局
+    ``field_defs`` 行（映射规则与迁移 068 逐条同口径），并在每个有旧行的项目写
+    selection 头行 ``selected`` + 明细；没有旧行的项目保持无头行（默认 ``selected`` 空）。
+    旧 ``enum_json`` 是字符串数组 ⇒ 仅 ``enum`` 行转为选项对象数组
+    （``legacy_enum_json_to_options``），非 ``enum`` 行落 ``[]``。
+
+    幂等靠 ``schema_flags.custom_fields_v1``（已置位 ⇒ 不重放）。
+    同 key 语义冲突 ⇒ **fail-closed**：抛
+    :class:`~shepherd.flow.custom_fields.CustomFieldLegacyConflict`（带冲突 key 与
+    项目列表），不自动改名、不静默选一个、不丢行，升级停止，由管理员先清理旧表。
+
+    旧表 ``project_field_defs`` **保留但不写**（不改名、不建同名视图）。
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_flags ("
+        " name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))"
+    )
+    if (
+        conn.execute(
+            "SELECT 1 FROM schema_flags WHERE name = 'custom_fields_v1'"
+        ).fetchone()
+        is not None
+    ):
+        return
+
+    has_legacy = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_field_defs'"
+        ).fetchone()
+        is not None
+    )
+    rows: list[sqlite3.Row] = []
+    if has_legacy:
+        rows = conn.execute(
+            "SELECT project_id, key, type, enum_json, required, created_at_ms"
+            " FROM project_field_defs ORDER BY key, project_id, id"
+        ).fetchall()
+
+    groups: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        groups.setdefault(str(row["key"]), []).append(row)
+
+    conflicts: dict[str, list[str]] = {}
+    for key, group in groups.items():
+        signatures = {
+            (str(r["type"]), str(r["enum_json"]), int(r["required"] or 0)) for r in group
+        }
+        if len(signatures) > 1:
+            conflicts[key] = sorted({str(r["project_id"]) for r in group})
+    if conflicts:
+        from shepherd.flow.custom_fields import CustomFieldLegacyConflict
+
+        raise CustomFieldLegacyConflict(conflicts)
+
+    if groups:
+        from shepherd.flow.custom_fields import (
+            DEFAULT_EDITABLE_ROLES_JSON,
+            legacy_enum_json_to_options,
+        )
+
+        for key in sorted(groups):
+            group = groups[key]
+            first = group[0]
+            if (
+                conn.execute(
+                    "SELECT 1 FROM field_defs WHERE key = ? AND archived_at_ms IS NULL",
+                    (key,),
+                ).fetchone()
+                is not None
+            ):
+                continue
+            value_type = str(first["type"])
+            # 旧 ``enum_json`` 是字符串数组：仅 ``enum`` 行转选项对象数组，其余落 ``[]``。
+            enum_json = (
+                legacy_enum_json_to_options(first["enum_json"])
+                if value_type == "enum"
+                else "[]"
+            )
+            conn.execute(
+                "INSERT INTO field_defs (field_id, key, label, description, value_type,"
+                " applies_to, required_at, default_json, validation_json, enum_json,"
+                " visibility, editable_roles_json, archived_at_ms, created_by,"
+                " created_at_ms, updated_by, updated_at_ms, revision)"
+                " VALUES (?, ?, ?, '', ?, 'issue', ?, '', '{}', ?, 'project', ?, NULL,"
+                " 'migration', ?, '', 0, 1)",
+                (
+                    "fld_" + os.urandom(8).hex(),
+                    key,
+                    key,
+                    value_type,
+                    "create" if int(first["required"] or 0) == 1 else "none",
+                    enum_json,
+                    DEFAULT_EDITABLE_ROLES_JSON,
+                    min(int(r["created_at_ms"] or 0) for r in group),
+                ),
+            )
+        for project_id in sorted({str(r["project_id"]) for r in rows}):
+            conn.execute(
+                "INSERT OR IGNORE INTO project_field_selections (project_id, selection_mode,"
+                " updated_by, updated_at_ms, revision) VALUES (?, 'selected', 'migration', 0, 1)",
+                (project_id,),
+            )
+        for row in rows:
+            field_row = conn.execute(
+                "SELECT field_id FROM field_defs WHERE key = ? AND archived_at_ms IS NULL",
+                (str(row["key"]),),
+            ).fetchone()
+            if field_row is None:
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO project_field_selection_items"
+                " (project_id, field_id, selected_by, selected_at_ms) VALUES (?, ?, 'migration', 0)",
+                (str(row["project_id"]), str(field_row["field_id"])),
+            )
+    conn.execute("INSERT OR IGNORE INTO schema_flags (name) VALUES ('custom_fields_v1')")
 
 
 class FlowBindingError(Exception):
@@ -3529,6 +3660,108 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
           acquired_at_ms INTEGER NOT NULL DEFAULT 0,
           renewed_at_ms  INTEGER NOT NULL DEFAULT 0
         );
+        -- 068 · 0.7.1 / #260 M1 · 自定义字段 v3：全局定义 + 项目选择 + 值 + 事件（与迁移 068 逐字同构）
+        -- ── 全局定义层 · field_defs（一份词表；没有 project_id）───────────────
+        CREATE TABLE IF NOT EXISTS field_defs (
+          field_id            TEXT PRIMARY KEY,
+          key                 TEXT NOT NULL,
+          label               TEXT NOT NULL CHECK (trim(label) <> ''),
+          description         TEXT NOT NULL DEFAULT '',
+          value_type          TEXT NOT NULL CHECK (value_type IN ('string','text','integer','number','bool','date','datetime','enum','multi_enum','user','url')),
+          applies_to          TEXT NOT NULL DEFAULT 'issue' CHECK (applies_to IN ('issue','task','both','identity')),
+          required_at         TEXT NOT NULL DEFAULT 'none' CHECK (required_at IN ('none','create','start','resolve','confirm')),
+          default_json        TEXT NOT NULL DEFAULT '',
+          validation_json     TEXT NOT NULL DEFAULT '{}',
+          enum_json           TEXT NOT NULL DEFAULT '[]',
+          visibility          TEXT NOT NULL DEFAULT 'project' CHECK (visibility IN ('project','managers','public')),
+          editable_roles_json TEXT NOT NULL DEFAULT '["owner","maintainer","developer"]',
+          archived_at_ms      INTEGER,
+          created_by          TEXT NOT NULL DEFAULT '',
+          created_at_ms       INTEGER NOT NULL DEFAULT 0,
+          updated_by          TEXT NOT NULL DEFAULT '',
+          updated_at_ms       INTEGER NOT NULL DEFAULT 0,
+          revision            INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_field_defs_key_active
+          ON field_defs(key) WHERE archived_at_ms IS NULL;
+        -- 活跃字段 label 全局唯一（大小写 / 首尾空白变体视为同一个 label；归档后同名可重建）
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_field_defs_label_active
+          ON field_defs(lower(trim(label))) WHERE archived_at_ms IS NULL;
+
+        -- ── 值层 · field_values（类型化索引 + source）─────────────────────────
+        CREATE TABLE IF NOT EXISTS field_values (
+          field_id      TEXT NOT NULL,
+          entity_type   TEXT NOT NULL CHECK (entity_type IN ('issue','task','identity')),
+          entity_id     TEXT NOT NULL,
+          value_json    TEXT NOT NULL,
+          value_num     NUMERIC,
+          value_text    TEXT,
+          source        TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual','automation','api','idp-sync')),
+          revision      INTEGER NOT NULL DEFAULT 1,
+          updated_by    TEXT NOT NULL DEFAULT '',
+          updated_at_ms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (field_id, entity_type, entity_id),
+          FOREIGN KEY (field_id) REFERENCES field_defs(field_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_field_values_num
+          ON field_values(field_id, value_num);
+        CREATE INDEX IF NOT EXISTS idx_field_values_text
+          ON field_values(field_id, value_text);
+        CREATE INDEX IF NOT EXISTS idx_field_values_entity
+          ON field_values(entity_type, entity_id);
+
+        -- ── 事件层 · field_events（append-only）───────────────────────────────
+        CREATE TABLE IF NOT EXISTS field_events (
+          event_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+          field_id       TEXT NOT NULL,
+          entity_type    TEXT NOT NULL CHECK (entity_type IN ('issue','task','identity','field')),
+          entity_id      TEXT NOT NULL,
+          action         TEXT NOT NULL CHECK (action IN ('def_create','def_update','def_archive','set','clear')),
+          old_value_json TEXT NOT NULL DEFAULT '',
+          new_value_json TEXT NOT NULL DEFAULT '',
+          source         TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual','automation','api','idp-sync')),
+          actor_uid      TEXT NOT NULL DEFAULT '',
+          actor_kind     TEXT NOT NULL DEFAULT '',
+          request_id     TEXT NOT NULL DEFAULT '',
+          created_at_ms  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_field_events_entity
+          ON field_events(entity_type, entity_id, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_field_events_field
+          ON field_events(field_id, created_at_ms);
+        CREATE TRIGGER IF NOT EXISTS trg_field_events_append_only_update
+          BEFORE UPDATE ON field_events
+        BEGIN
+          SELECT RAISE(ABORT, 'field_events is append-only');
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_field_events_append_only_delete
+          BEFORE DELETE ON field_events
+        BEGIN
+          SELECT RAISE(ABORT, 'field_events is append-only');
+        END;
+
+        -- ── 项目选择层 · 头行（一项目一行；默认 selected 空 = opt-in）──────────
+        CREATE TABLE IF NOT EXISTS project_field_selections (
+          project_id      TEXT PRIMARY KEY,
+          selection_mode  TEXT NOT NULL DEFAULT 'selected' CHECK (selection_mode IN ('all','selected')),
+          updated_by      TEXT NOT NULL DEFAULT '',
+          updated_at_ms   INTEGER NOT NULL DEFAULT 0,
+          revision        INTEGER NOT NULL DEFAULT 1,
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+
+        -- ── 项目选择层 · 明细（(project_id, field_id) 主键）───────────────────
+        CREATE TABLE IF NOT EXISTS project_field_selection_items (
+          project_id     TEXT NOT NULL,
+          field_id       TEXT NOT NULL,
+          selected_by    TEXT NOT NULL DEFAULT '',
+          selected_at_ms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (project_id, field_id),
+          FOREIGN KEY (project_id) REFERENCES project_field_selections(project_id) ON DELETE CASCADE,
+          FOREIGN KEY (field_id) REFERENCES field_defs(field_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_pfsi_field
+          ON project_field_selection_items(field_id);
         """
     )
     # jscpd:ignore-end

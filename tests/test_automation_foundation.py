@@ -165,7 +165,8 @@ def _drop_automation_tables(path: str) -> None:
 
 def test_migration_067_exists_and_is_latest():
     assert MIGRATION_067.is_file()
-    assert sb.latest_schema_version(MIGRATIONS) == 67
+    # 0.7.1 · #260 M1：068_custom_fields.sql 起 latest 前进到 68（067 仍在，不是最新）
+    assert sb.latest_schema_version(MIGRATIONS) == 68
     assert sb.MIN_SUPPORTED_SCHEMA == 43  # 升级支持基线不变（0.2.0）
 
 
