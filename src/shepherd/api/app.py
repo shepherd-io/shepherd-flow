@@ -45,6 +45,7 @@ from shepherd.flow import agent_wake_inbox as wake_inbox
 from shepherd.flow import commands as flow_commands
 from shepherd.flow import custom_fields as flow_custom_fields
 from shepherd.flow import field_selection as flow_field_selection
+from shepherd.flow import field_values as flow_field_values
 from shepherd.flow import automation_config as flow_automation_config
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import pagination
@@ -303,6 +304,11 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     ),
     # 0.6.0 · #407 M1c · 单 Issue 的工作流投影（策略 / 可用迁移 / Issue 角色）
     RouteSpec("GET", "/v1/issues/{issueId}/workflow", "issue_workflow"),
+    # 0.7.1 - #260 M3 - custom field value read surface (values + history; Issue / Task)
+    RouteSpec("GET", "/v1/issues/{issueId}/fields", "issue_fields"),
+    RouteSpec("GET", "/v1/issues/{issueId}/fields/{key}/history", "issue_field_history"),
+    RouteSpec("GET", "/v1/tasks/{taskId}/fields", "task_fields"),
+    RouteSpec("GET", "/v1/tasks/{taskId}/fields/{key}/history", "task_field_history"),
     # 0.6.0 · #419 · 项目角色启用选择读面（selection + 有效角色 + unavailable_references）
     RouteSpec(
         "GET",
@@ -831,6 +837,21 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "set_project_field_selection",
         body_required=True,
     ),
+    # 0.7.1 - #260 M3 - custom field value write surface (Issue / Task share handlers)
+    RouteSpec(
+        "PATCH",
+        "/v1/issues/{issueId}/fields",
+        "set_issue_custom_fields",
+        body_required=True,
+    ),
+    RouteSpec("DELETE", "/v1/issues/{issueId}/fields/{key}", "clear_issue_custom_field"),
+    RouteSpec(
+        "PATCH",
+        "/v1/tasks/{taskId}/fields",
+        "set_task_custom_fields",
+        body_required=True,
+    ),
+    RouteSpec("DELETE", "/v1/tasks/{taskId}/fields/{key}", "clear_task_custom_field"),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -1322,6 +1343,23 @@ class ApiApp:
                     return self._custom_field_usage(conn, params.get("fieldId", ""))
                 _reject_unknown(query, ())
                 return self._custom_field_detail(conn, params.get("fieldId", ""))
+            if spec.handler in (
+                "issue_fields",
+                "issue_field_history",
+                "task_fields",
+                "task_field_history",
+            ):
+                # 0.7.1 - #260 M3 - custom field value read surface (values + history).
+                who = self._authenticate(conn, headers)
+                return self._entity_fields_route(
+                    conn,
+                    who,
+                    spec.handler,
+                    params,
+                    query,
+                    path=path,
+                    request_id=request_id,
+                )
             if spec.handler == "project_fields":
                 # 0.7.1 · #260 M2 · 项目字段选择读面（权限同项目读：非成员 / 不存在 ⇒ 404）
                 self._authenticate_project(
@@ -1988,6 +2026,198 @@ class ApiApp:
         return self._command_result(
             request, credential, result, _PROJECT_FIELD_SELECTION_RESULT_FIELDS
         )
+
+    # -- 0.7.1 | #260 M3 | custom field values (issue / task read + write surface) --
+
+    @staticmethod
+    def _require_idempotency_key(request: WriteRequest) -> None:
+        """Value writes require ``Idempotency-Key`` only (conflicts use ``expected_revisions``)."""
+        if not request.idempotency_key:
+            raise errors.invalid_argument(
+                "idempotency_key_required", header="Idempotency-Key"
+            )
+
+    def _set_custom_fields(
+        self,
+        request: WriteRequest,
+        credential: flow_subjects.Credential,
+        *,
+        entity_type: str,
+    ) -> flow_commands.CommandResult:
+        """``PATCH /v1/issues/{issueId}/fields`` / ``PATCH /v1/tasks/{taskId}/fields``.
+
+        校验与命令执行在此共享；结果写审计由 4 个入口 handler 各自走
+        ``self._command_result``（审计静态检查按 handler 源码取函数体）。
+        """
+        self._require_idempotency_key(request)
+        body = dict(request.body or {})
+        allowed = flow_field_values.FIELD_VALUE_BODY_FIELDS
+        unknown = sorted(str(key) for key in body if str(key) not in allowed)
+        if unknown:
+            raise errors.invalid_argument(
+                "unknown_body_field", field=unknown[0], allowed=list(allowed)
+            )
+        param = "issueId" if entity_type == "issue" else "taskId"
+        return flow_field_values.write_values(
+            credential,
+            entity_type=entity_type,
+            entity_id=request.path_params.get(param, ""),
+            values=body.get("values"),
+            expected_revisions=body.get("expected_revisions"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+
+    def _clear_custom_field(
+        self,
+        request: WriteRequest,
+        credential: flow_subjects.Credential,
+        *,
+        entity_type: str,
+    ) -> flow_commands.CommandResult:
+        """``DELETE /v1/issues/{issueId}/fields/{key}`` / Task twin.
+
+        同 ``_set_custom_fields``：校验与命令执行共享，结果由入口 handler 走
+        ``self._command_result``。
+        """
+        self._require_idempotency_key(request)
+        param = "issueId" if entity_type == "issue" else "taskId"
+        return flow_field_values.clear_value(
+            credential,
+            entity_type=entity_type,
+            entity_id=request.path_params.get(param, ""),
+            field_key=request.path_params.get("key", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+
+    def _set_issue_custom_fields(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        result = self._set_custom_fields(request, credential, entity_type="issue")
+        return self._command_result(
+            request, credential, result, _CUSTOM_FIELD_VALUES_RESULT_FIELDS
+        )
+
+    def _set_task_custom_fields(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        result = self._set_custom_fields(request, credential, entity_type="task")
+        return self._command_result(
+            request, credential, result, _CUSTOM_FIELD_VALUES_RESULT_FIELDS
+        )
+
+    def _clear_issue_custom_field(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        result = self._clear_custom_field(request, credential, entity_type="issue")
+        return self._command_result(
+            request, credential, result, _CUSTOM_FIELD_VALUES_RESULT_FIELDS
+        )
+
+    def _clear_task_custom_field(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        result = self._clear_custom_field(request, credential, entity_type="task")
+        return self._command_result(
+            request, credential, result, _CUSTOM_FIELD_VALUES_RESULT_FIELDS
+        )
+
+    def _entity_fields_route(
+        self,
+        conn: sqlite3.Connection,
+        who: auth.Authenticated,
+        handler: str,
+        params: dict[str, str],
+        query: dict[str, list[str]],
+        *,
+        path: str,
+        request_id: str,
+    ) -> Response:
+        """``GET /v1/{issues/{issueId}|tasks/{taskId}}/fields[/{key}/history]``."""
+        _reject_unknown(query, ())
+        entity_type = "issue" if handler.startswith("issue_") else "task"
+        history = handler.endswith("_history")
+        project_id = ""
+        entity_id = ""
+        if entity_type == "issue":
+            ident = params.get("issueId", "")
+            ctx = reads.issue_field_context(conn, ident, who.uid)
+            if ctx is None:
+                self._deny_story(conn, ident, who, path, request_id)
+            assert ctx is not None
+            entity_id, project_id = ctx
+        else:
+            ident = params.get("taskId", "")
+            row = reads._task_execution_row_by_ref(conn, ident)
+            visible = False
+            if row is not None:
+                visible, _reason, project_id = reads._task_execution_visible(
+                    conn, row, who.uid
+                )
+            if not visible:
+                self._deny_task_execution(conn, ident, who, path, request_id)
+            assert row is not None
+            entity_id = str(row["id"])
+        role = reads.role_in_project(conn, who.uid, project_id)
+        if history:
+            return _json(
+                200,
+                self._field_history_payload(
+                    conn, entity_type, entity_id, project_id, role, params.get("key", "")
+                ),
+            )
+        return _json(
+            200,
+            {
+                "fields": flow_field_values.read_values(
+                    conn, entity_type, entity_id, project_id, context=role
+                )
+            },
+        )
+
+    @staticmethod
+    def _field_history_payload(
+        conn: sqlite3.Connection,
+        entity_type: str,
+        entity_id: str,
+        project_id: str,
+        role: str,
+        key: str,
+    ) -> dict[str, Any]:
+        """History for one field on one entity (set / clear events, chronological)."""
+        field_def, reason = flow_field_values.usable_field(
+            conn,
+            project_id=project_id,
+            entity_type=entity_type,
+            project_role=role,
+            key=key,
+        )
+        if field_def is None:
+            code = (
+                errors.CODE_UNKNOWN_FIELD
+                if reason == "unknown_field"
+                else errors.CODE_FIELD_NOT_SELECTED_IN_PROJECT
+            )
+            raise errors.ApiError(
+                code=code, http_status=400, details={"reason": reason, "field_key": key}
+            )
+        return {
+            "field_key": str(field_def["key"]),
+            "field_id": str(field_def["field_id"]),
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "events": flow_field_values.history(
+                conn,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                field_def=field_def,
+            ),
+        }
 
     # -- 0.7.0 | #432 M1 | 事件自动化规则配置（写面）--
 
@@ -3930,8 +4160,15 @@ class ApiApp:
             who = self._authenticate_project(
                 conn, who_headers, ident, path=path, request_id=request_id
             )
-            limit, cursor = _paging_params(query)
+            limit, cursor = _paging_params(query, extra=("include",))
             status = _single(query, "status")
+            # 0.7.1 - #260 M3 - list does not carry custom fields by default;
+            # include=fields opts in (section 7.4 of the design doc).
+            include_raw = _single(query, "include").strip().lower()
+            if include_raw not in ("", "fields"):
+                raise errors.invalid_argument(
+                    "invalid_include", param="include", allowed=["fields"]
+                )
             payload = reads.list_issues(
                 conn,
                 ident,
@@ -3943,6 +4180,7 @@ class ApiApp:
                 cursor=cursor,
                 limit=limit,
                 secret=self.config.cursor_secret,
+                include_fields=(include_raw == "fields"),
             )
             return _json(200, payload)
 
@@ -4217,6 +4455,7 @@ class ApiApp:
             qa_uid=_optional_text(body, "qa_uid") or "",
             business_line_key=_optional_text(body, "business_line_key") or "",
             roles=body.get("roles"),
+            custom_fields=body.get("custom_fields"),
             source_type="api",
             source_ref=_optional_text(body, "source_ref") or "",
             request_id=request.request_id,
@@ -4253,6 +4492,8 @@ class ApiApp:
                 "roles",
                 "phases",
                 "tasks",
+                # 0.7.1 - #260 M3 - custom field values echoed on create
+                "fields",
             ),
         )
 
@@ -4758,6 +4999,7 @@ class ApiApp:
             assignee=str(body.get("assignee") or ""),
             role_key=str(body.get("role_key") or ""),
             depends_on=deps,
+            custom_fields=body.get("custom_fields"),
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
@@ -6982,9 +7224,17 @@ def _include_revoked(query: dict[str, list[str]]) -> bool:
     raise errors.invalid_argument(errors.REASON_INVALID_INCLUDE_REVOKED, param="include_revoked")
 
 
-def _paging_params(query: dict[str, list[str]]) -> tuple[str, str]:
-    """列表接口的公共参数：``limit`` / ``cursor``（**没有** offset、没有身份参数）。"""
-    _reject_unknown(query, ("limit", "cursor", "status", "type", "target_version_id"))
+def _paging_params(
+    query: dict[str, list[str]], *, extra: tuple[str, ...] = ()
+) -> tuple[str, str]:
+    """列表接口的公共参数：``limit`` / ``cursor``（**没有** offset、没有身份参数）。
+
+    ``extra``：该列表自己的附加参数（如 0.7.1 · #260 M3 Issue / Task 列表的
+    ``include=fields``）—— 白名单仍是单张表，调用点只追加自己认识的键。
+    """
+    _reject_unknown(
+        query, ("limit", "cursor", "status", "type", "target_version_id", *extra)
+    )
     limit = _single(query, "limit") or pagination.LIMIT_DEFAULT
     cursor = _single(query, "cursor")
     return limit, cursor
@@ -7774,6 +8024,8 @@ _APPENDED_TASK_FIELDS: tuple[str, ...] = (
     # 0.6.0 · #407 M2：Task 角色（缺省 handler；预设带入时 assignee 一并生效）
     "role_key",
     "depends_on",
+    # 0.7.1 - #260 M3 - custom field values echoed on append_task
+    "fields",
     "issue_status",
     "reopened",
     "revision",
@@ -8058,6 +8310,8 @@ _PROJECT_FIELD_SELECTION_RESULT_FIELDS: tuple[str, ...] = (
     "changed",
     "impact",
 )
+#: 0.7.1 - #260 M3 - custom field value write (PATCH / DELETE) 200 schema.
+_CUSTOM_FIELD_VALUES_RESULT_FIELDS: tuple[str, ...] = ("fields", "changed")
 #: 0.7.0 · #432 M1 · 自动化规则写操作（创建 / 修改 / 启停）的 200 schema。
 _AUTOMATION_RULE_RESULT_FIELDS: tuple[str, ...] = ("rule", "revision", "changed")
 #: 0.7.0 · #432 M1 · 自动化规则软删的 200 schema（规则本体已不可见，回 id + 删除时刻）。
@@ -8409,6 +8663,12 @@ _CUSTOM_FIELD_CODES: frozenset[str] = frozenset(
         flow_commands.CODE_FIELD_TYPE_LOCKED,
         flow_commands.CODE_FIELD_ENTITIES_IN_USE,
         flow_commands.CODE_FIELD_IN_USE,
+        # 0.7.1 - #260 M3 - value surface codes
+        flow_commands.CODE_FIELD_NOT_SELECTED_IN_PROJECT,
+        flow_commands.CODE_FIELD_REQUIRED,
+        flow_commands.CODE_FIELD_READONLY,
+        flow_commands.CODE_FIELD_TYPE_MISMATCH,
+        flow_commands.CODE_FIELD_VALUE_NOT_ALLOWED,
     }
 )
 
@@ -8893,6 +9153,11 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "update_custom_field": ApiApp._update_custom_field,
     "archive_custom_field": ApiApp._archive_custom_field,
     "set_project_field_selection": ApiApp._set_project_field_selection,
+    # 0.7.1 - #260 M3 - custom field values (issue / task write surface)
+    "set_issue_custom_fields": ApiApp._set_issue_custom_fields,
+    "set_task_custom_fields": ApiApp._set_task_custom_fields,
+    "clear_issue_custom_field": ApiApp._clear_issue_custom_field,
+    "clear_task_custom_field": ApiApp._clear_task_custom_field,
     # 054（0.4.0）· Issue 级 Review / QA 门禁判定
     "issue_review": ApiApp._issue_review,
     "issue_qa": ApiApp._issue_qa,

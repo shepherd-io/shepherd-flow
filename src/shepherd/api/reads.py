@@ -29,6 +29,7 @@ from shepherd.flow import authz
 from shepherd.flow import claim_identity as claim_identity_store
 from shepherd.flow import claim_lease_expiry as claim_lease_store
 from shepherd.flow import events as event_store
+from shepherd.flow import field_values as field_value_store
 from shepherd.flow import grant_policy
 from shepherd.flow import gate_results as gate_store
 from shepherd.flow import idempotency
@@ -1070,12 +1071,16 @@ def list_issues(
     limit: Any = pagination.LIMIT_DEFAULT,
     action: str = ACTION_STORY_READ,
     secret: str | bytes | None = None,
+    include_fields: bool = False,
 ) -> dict[str, Any]:
     """项目内 Story。成员判定与筛选**都在一条 SQL 里**（无「拉全量再筛」）。
 
     ⚠️ 列表投影**不带 ``content``**（正文只走详情 / 创建回显）：一页默认 50、上限 200
     条，而 ``issues.content`` 是完整需求正文且无长度上限 —— 带进列表就是把响应体按条数
     放大。调用方要正文用 ``GET /v1/issues/{id}`` 或短的 ``/v1/projects/{id}/issues/{n}``。
+
+    ``include_fields``（0.7.1 · #260 M3 · §7.4）：列表**默认不带**自定义字段（避免队列
+    变重）；``include=fields`` 时才带 —— 只含本项目已选择且对调用者可见、且有值的字段。
     """
     status_filter = (status or "").strip()
     target_filter = (target_version_id or "").strip()
@@ -1133,15 +1138,34 @@ def list_issues(
     targets = version_store.target_versions_for(
         conn, [str(row["id"] or "") for row in rows]
     )
-    return _paginate(
-        rows,
-        limit=page_size,
-        item_fn=lambda row: _issue_row(
+    # 0.7.1 · #260 M3 · ``include=fields``：一页一次批量取（不逐行 N+1）。
+    field_maps = (
+        field_value_store.value_map_for_entities(
+            conn,
+            entity_type="issue",
+            entity_ids=[str(row["id"] or "") for row in rows],
+            project_id=project_id,
+            project_role=role_in_project(conn, uid, project_id),
+        )
+        if include_fields
+        else {}
+    )
+
+    def _item(row: sqlite3.Row) -> dict[str, Any]:
+        item = _issue_row(
             row,
             primaries.get(str(row["id"] or "")),
             targets.get(str(row["id"] or "")),
             conn=conn,
-        ),
+        )
+        if include_fields:
+            item["fields"] = field_maps.get(str(row["id"] or ""), {})
+        return item
+
+    return _paginate(
+        rows,
+        limit=page_size,
+        item_fn=_item,
         key_fn=lambda row: (row["updated_at"], row["id"]),
         scope=scope,
         secret=secret,
@@ -1291,6 +1315,16 @@ def get_issue(
 
     detail = _issue_row(row, include_content=True, conn=conn)
     resolved = str(row["id"])
+    # 0.7.1 · #260 M3 · §7.4：详情**默认**带自定义字段（只含已选且可见、且有值的）。
+    detail_project = str(row["project_id"] or "")
+    detail_role = role_in_project(conn, uid, detail_project)
+    detail["fields"] = field_value_store.value_map_for_entity(
+        conn,
+        entity_type="issue",
+        entity_id=resolved,
+        project_id=detail_project,
+        project_role=detail_role,
+    )
     detail["target_version"] = version_store.target_version_for(conn, resolved)
     detail["target_version_id"] = (
         str(detail["target_version"].get("version_id") or "")
@@ -1378,15 +1412,24 @@ def get_issue(
             conn, str(row["project_id"] or "")
         ),
     )
-    detail["tasks"] = [
-        _task_row(
+    # 0.7.1 · #260 M3 · §7.4：详情里的 Task 同样默认带 ``fields``（一页一次批量取）。
+    task_field_maps = field_value_store.value_map_for_entities(
+        conn,
+        entity_type="task",
+        entity_ids=[str(item["id"] or "") for item in task_rows],
+        project_id=detail_project,
+        project_role=detail_role,
+    )
+    detail["tasks"] = []
+    for item in task_rows:
+        task_view = _task_row(
             item,
             deps.get(str(item["id"] or ""), []),
             task_blocked.get(str(item["id"] or ""), []),
             execution_summaries.get(str(item["id"] or "")),
         )
-        for item in task_rows
-    ]
+        task_view["fields"] = task_field_maps.get(str(item["id"] or ""), {})
+        detail["tasks"].append(task_view)
     # 036 · 阶段 4：联调 Gate 结论 + 「进 resolved 是否就绪」。
     # 🔴 没有 Gate 的 Flow 如实给 ``gate_mode='none'`` / ``gates=[]`` —— 空真放行，
     #    但**不伪造一条 pass**（读方分得清「验过了」和「这 Flow 没有验收门」）。
@@ -2823,6 +2866,7 @@ __all__ = [
     "roles_at_least",
     "story_events",
     "issue_exists",
+    "issue_field_context",
 ]
 
 
@@ -2831,3 +2875,26 @@ get_story = get_issue
 list_stories = list_issues
 story_exists = issue_exists
 _issue_row = _issue_row
+
+
+def issue_field_context(
+    conn: sqlite3.Connection, ident: str, uid: str, *, action: str = ACTION_ISSUE_READ
+) -> tuple[str, str] | None:
+    """自定义字段值读面的轻量可见性判定：返回 ``(issue_id, project_id)`` 或 ``None``。
+
+    与 :func:`get_issue` 同一道门（项目成员 ``issue:read``）；Issue 不存在 / 不可见 /
+    无项目归属一律 ``None``（调用方按 404 ``story_not_found`` 拒，不泄露存在性）。
+    """
+    placeholder, roles = _role_placeholders(action)
+    row = conn.execute(
+        "SELECT s.id AS id, s.project_id AS project_id FROM issues s"
+        " WHERE (s.id = ? OR s.issue_key = ?)"
+        "   AND EXISTS (SELECT 1 FROM project_members pm"
+        "               WHERE pm.project_id = s.project_id AND pm.uid = ?"
+        f"                 AND pm.revoked_at_ms IS NULL AND pm.role IN ({placeholder}))"
+        " LIMIT 1",
+        (str(ident or ""), str(ident or "").strip().upper(), str(uid or ""), *roles),
+    ).fetchone()
+    if row is None:
+        return None
+    return str(row["id"] or ""), str(row["project_id"] or "")

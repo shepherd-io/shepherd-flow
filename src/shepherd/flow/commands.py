@@ -90,6 +90,7 @@ from shepherd.flow import completion as flow_completion
 from shepherd.flow import custom_fields as custom_fields_core
 from shepherd.flow import db as flow_db
 from shepherd.flow import field_selection
+from shepherd.flow import field_values
 from shepherd.flow import issues as issue_store
 from shepherd.flow import lifecycle_policy
 from shepherd.flow import lifecycle_actions as flow_lifecycle
@@ -144,6 +145,12 @@ CODE_FIELD_ENTITIES_IN_USE = custom_fields_core.FIELD_ENTITIES_IN_USE
 CODE_FIELD_IN_USE = custom_fields_core.FIELD_IN_USE
 CODE_FIELD_NOT_PROJECT_SELECTABLE = custom_fields_core.FIELD_NOT_PROJECT_SELECTABLE
 CODE_UNKNOWN_FIELD = custom_fields_core.UNKNOWN_FIELD
+#: 0.7.1 · #260 M3 · 自定义字段**值**面（码真源同在 ``flow/custom_fields.py``）
+CODE_FIELD_NOT_SELECTED_IN_PROJECT = custom_fields_core.FIELD_NOT_SELECTED_IN_PROJECT
+CODE_FIELD_REQUIRED = custom_fields_core.FIELD_REQUIRED
+CODE_FIELD_READONLY = custom_fields_core.FIELD_READONLY
+CODE_FIELD_TYPE_MISMATCH = custom_fields_core.FIELD_TYPE_MISMATCH
+CODE_FIELD_VALUE_NOT_ALLOWED = custom_fields_core.FIELD_VALUE_NOT_ALLOWED
 #: 0.7.1 · #260 M2 · 全局活跃字段定义上限 / 单次 selection 的 field_keys 上限（§6.5）
 CUSTOM_FIELD_LIMIT = 200
 SELECTION_FIELD_KEYS_LIMIT = 200
@@ -266,6 +273,9 @@ _IDEM_PATH = {
     "update_custom_field": "flow.commands.update_custom_field",
     "archive_custom_field": "flow.commands.archive_custom_field",
     "set_project_field_selection": "flow.commands.set_project_field_selection",
+    # 0.7.1 · #260 M3 · 自定义字段值（Issue / Task 值写面）
+    "set_custom_field_values": "flow.commands.set_custom_field_values",
+    "clear_custom_field_value": "flow.commands.clear_custom_field_value",
     # 0.7.0 · #432 M1 · 事件自动化规则配置（创建 / 修改 / 软删）
     "create_automation_rule": "flow.commands.create_automation_rule",
     "update_automation_rule": "flow.commands.update_automation_rule",
@@ -482,6 +492,23 @@ _REQUIRED_TABLES = {
         "field_defs",
         "project_field_selections",
         "project_field_selection_items",
+        "project_members",
+        "domain_events",
+    ),
+    # 0.7.1 · #260 M3 · 自定义字段值（表由 068 建）
+    "set_custom_field_values": (
+        "field_defs",
+        "field_values",
+        "field_events",
+        "project_field_selections",
+        "project_members",
+        "domain_events",
+    ),
+    "clear_custom_field_value": (
+        "field_defs",
+        "field_values",
+        "field_events",
+        "project_field_selections",
         "project_members",
         "domain_events",
     ),
@@ -824,6 +851,12 @@ _HTTP_STATUS: dict[str, int] = {
     CODE_FIELD_TYPE_LOCKED: 409,
     CODE_FIELD_ENTITIES_IN_USE: 409,
     CODE_FIELD_IN_USE: 409,
+    # 0.7.1 · #260 M3 · 自定义字段值（400 校验 / 403 字段只读 / 409 版本冲突）
+    CODE_FIELD_NOT_SELECTED_IN_PROJECT: 400,
+    CODE_FIELD_REQUIRED: 400,
+    CODE_FIELD_TYPE_MISMATCH: 400,
+    CODE_FIELD_VALUE_NOT_ALLOWED: 400,
+    CODE_FIELD_READONLY: 403,
     # 0.7.0 · #432 M2 · 自动化执行：门禁类 effect 拒绝 / 自动化主体授权拒绝
     automation_errors.CODE_AUTOMATION_EFFECT_FORBIDDEN: 403,
     automation_principal.CODE_AUTOMATION_PRINCIPAL_DENIED: 403,
@@ -1010,6 +1043,21 @@ class CommandResult:
             "replayed": self.replayed,
             "data": self.data,
         }
+
+
+class _Rollback(Exception):
+    """命令内部信号：把当前写事务**整笔回滚**，并把 ``result`` 原样作为命令结果。
+
+    为什么需要它：``with _transaction(...)`` 是上下文管理器，块内 ``return`` 会走
+    正常退出分支（COMMIT）。在**已经写了一些行之后**才发现要拒绝的路径（如
+    ``create_issue`` 的 ``required_at='create'`` 守卫）不能 ``return`` —— 那会把半
+    成品留在库里。抛这个信号让 :func:`_transaction` 的 ``except BaseException``
+    分支执行 ROLLBACK，再由命令入口的 ``except _Rollback`` 把结果取回来。
+    """
+
+    def __init__(self, result: CommandResult) -> None:
+        super().__init__(result.code)
+        self.result = result
 
 
 def _fail(code: str, message: str = "", **extra: Any) -> CommandResult:
@@ -1864,6 +1912,7 @@ def create_issue(
     qa_uid: str = "",
     business_line_key: str = "",
     roles: Any = None,
+    custom_fields: Any = None,
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
@@ -1948,6 +1997,8 @@ def create_issue(
         "qa_uid": qa_s,
         "business_line_key": branch_key,
         "roles": roles,
+        # 0.7.1 · #260 M3：自定义字段初始值（同一事务；进幂等摘要，改值等于不同请求）
+        "custom_fields": custom_fields,
     }
     # 事务里**不做**迁移（补列/回填自成事务）⇒ 先按**本次要写的那个库**自愈
     # （``path`` 可能是 App 显式指定的库，不是模块默认库）。
@@ -2340,6 +2391,27 @@ def create_issue(
                     idempotency_key=idempotency_key,
                     now_ms=now,
                 )
+            # 0.7.1 · #260 M3 · 自定义字段：显式 ``custom_fields`` + 默认值 + ``required_at=create``
+            # 守卫，全部在**同一事务**（失败整笔回滚、不留半成品 Issue）。
+            created_fields, field_error = _create_field_values(
+                conn,
+                subject=subject,
+                entity={
+                    "entity_type": "issue",
+                    "id": story_id,
+                    "project_id": project_s,
+                    "owner": owner_s,
+                    "assignee": str(assignee or ""),
+                },
+                custom_fields=custom_fields,
+                now=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+            )
+            if field_error is not None:
+                _idem_abort(conn, credential, key)
+                # 已写入 Issue 行 ⇒ 必须抛 _Rollback 走事务回滚（return 会 COMMIT）。
+                raise _Rollback(field_error)
             result = CommandResult(
                 True,
                 "",
@@ -2386,6 +2458,7 @@ def create_issue(
                     ),
                     "phases": phase_results,
                     "tasks": task_results,
+                    "fields": created_fields,
                     "revision": 0,
                 },
                 revision=0,
@@ -2396,6 +2469,9 @@ def create_issue(
     except flow_db.FlowBindingError as exc:
         # 绑定模型拒绝（作用域非法 / 唯一性冲突）：事务已 ROLLBACK，Issue 未落库。
         return _fail(exc.code, str(exc), **exc.detail)
+    except _Rollback as exc:
+        # 已写入业务行后的拒绝（``required_at`` 守卫等）：事务已 ROLLBACK，结果照带。
+        return exc.result
     except flow_db.FlowPhaseGraphError as exc:
         # 阶段图拒绝（引用非法 / depends_on 成环）：整笔回滚，不留半个阶段树。
         return _fail(exc.code, str(exc), **exc.detail)
@@ -7769,7 +7845,15 @@ TASK_REKEY_REASON_MAX = 500
 SYSTEM_SUBJECT = subjects.Subject(uid="system", kind="system", handle="auto_resolve_on_last_task")
 
 #: ``append_task`` 的 body 允许的键（接口层白名单用同一份）
-APPEND_TASK_BODY_FIELDS: tuple[str, ...] = ("title", "phase", "assignee", "role_key", "depends_on")
+APPEND_TASK_BODY_FIELDS: tuple[str, ...] = (
+    "title",
+    "phase",
+    "assignee",
+    "role_key",
+    "depends_on",
+    # 0.7.1 · #260 M3：追加 Task 时可带自定义字段初始值
+    "custom_fields",
+)
 
 #: ``cancel_task`` / ``refuse_task`` 的 body 允许的键
 TASK_STOP_BODY_FIELDS: tuple[str, ...] = ("reason", "evidence")
@@ -7834,6 +7918,7 @@ def append_task(
     assignee: str = "",
     role_key: str = "",
     depends_on: list[str] | str | None = None,
+    custom_fields: Any = None,
     request_id: str = "",
     idempotency_key: str = "",
     conn: sqlite3.Connection | None = None,
@@ -7908,6 +7993,9 @@ def append_task(
     # 幂等哈希逐字不变，重放不会因为多了一个空字段被判成「同键不同体」。
     if description_s:
         body["description"] = description_s
+    # 0.7.1 · #260 M3：同 append_task 口径 —— 只在真给了 custom_fields 时才进幂等摘要。
+    if custom_fields is not None:
+        body["custom_fields"] = custom_fields
     now = _now(now_ms)
     try:
         with _transaction(conn, path=path) as work:
@@ -8100,6 +8188,27 @@ def append_task(
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            # 0.7.1 · #260 M3 · 自定义字段：显式 ``custom_fields`` + 默认值 + ``required_at=create``
+            # 守卫，全在同一事务（失败整笔回滚，Task 不落库）。
+            task_fields, field_error = _create_field_values(
+                work,
+                subject=subject,
+                entity={
+                    "entity_type": "task",
+                    "id": task_id,
+                    "project_id": project,
+                    "owner": "",
+                    "assignee": str(task_assignee or ""),
+                },
+                custom_fields=custom_fields,
+                now=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+            )
+            if field_error is not None:
+                _idem_abort(work, credential, key)
+                # 已写入 Task 行 ⇒ 抛 _Rollback 走事务回滚（return 会 COMMIT）。
+                raise _Rollback(field_error)
             result = CommandResult(
                 True,
                 "",
@@ -8116,6 +8225,7 @@ def append_task(
                     "assignee": task_assignee,
                     "role_key": task_role_key,
                     "depends_on": dep_ids,
+                    "fields": task_fields,
                     "issue_status": (
                         flow_lifecycle.STATUS_REOPEN if reopened else status_now
                     ),
@@ -8129,6 +8239,9 @@ def append_task(
             )
             _idem_finish(work, credential, key, result)
             return result
+    except _Rollback as exc:
+        # 已写入 Task 行后的拒绝（``required_at='create'`` 守卫）：事务已 ROLLBACK。
+        return exc.result
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
@@ -12318,6 +12431,18 @@ def start(
                 _idem_finish(conn, credential, key, result)
                 return result
 
+            # 0.7.1 · #260 M3 · ``required_at='start'`` 守卫（§5）：effect 应用前；
+            # 只对已选字段；失败的占位键释放，重试得到同一判定。
+            guard_error = _required_fields_guard(
+                conn,
+                entity_type="issue",
+                entity_id=story_s,
+                project_id=project,
+                effect="start",
+            )
+            if guard_error is not None:
+                _idem_abort(conn, credential, key)
+                return guard_error
             try:
                 started = flow_lifecycle.start_issue(
                     conn,
@@ -12461,6 +12586,17 @@ def complete(
                 _idem_finish(conn, credential, key, result)
                 return result
 
+            # 0.7.1 · #260 M3 · ``required_at='resolve'`` 守卫（§5）：effect 应用前。
+            guard_error = _required_fields_guard(
+                conn,
+                entity_type="issue",
+                entity_id=story_s,
+                project_id=project,
+                effect="resolve",
+            )
+            if guard_error is not None:
+                _idem_abort(conn, credential, key)
+                return guard_error
             # 🚪 完成收口（036 上线前补口）：守卫 + 唯一写入 ``resolved`` 都在
             #    ``flow.completion`` 里 —— 与工具层同一服务，命令层不写 SQL。
             try:
@@ -12659,6 +12795,19 @@ def verify(
                     actor_uid=subject.uid,
                 )
 
+            # 0.7.1 · #260 M3 · ``required_at='confirm'`` 守卫（§5）：只在 ``decision='pass'``
+            # （进入 ``done`` 的 effect=confirm）前检查；``reopen`` 不检查。
+            if verdict == "pass":
+                guard_error = _required_fields_guard(
+                    conn,
+                    entity_type="issue",
+                    entity_id=story_s,
+                    project_id=project,
+                    effect="confirm",
+                )
+                if guard_error is not None:
+                    _idem_abort(conn, credential, key)
+                    return guard_error
             try:
                 if verdict == "pass":
                     data = flow_lifecycle.confirm_done(
@@ -20865,15 +21014,20 @@ def _field_event_append(
     subject: subjects.Subject,
     request_id: str = "",
     now_ms: int = 0,
+    source: str = "api",
 ) -> None:
-    """``field_events`` 追加（append-only；定义事件 ``entity_type='field'``）."""
+    """``field_events`` 追加（append-only；定义事件 ``entity_type='field'``）。
+
+    ``source``：定义 / 选择事件恒 ``api``（配置面），**值事件**按 §3.4 传
+    ``manual`` / ``automation`` / ``api``（四值闭集）。
+    """
     if not guard.has_table(conn, "field_events"):
         return
     conn.execute(
         "INSERT INTO field_events"
         " (field_id, entity_type, entity_id, action, old_value_json, new_value_json,"
         "  source, actor_uid, actor_kind, request_id, created_at_ms)"
-        " VALUES (?, ?, ?, ?, ?, ?, 'api', ?, ?, ?, ?)",
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             field_id,
             entity_type,
@@ -20881,6 +21035,7 @@ def _field_event_append(
             action,
             old_value_json,
             new_value_json,
+            str(source or "api"),
             subject.uid,
             subject.kind or "",
             request_id,
@@ -22192,6 +22347,873 @@ def set_project_field_selection(
             return result
     except _Unavailable as exc:
         return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+#: 值落点实体类型闭集（值层 + 值事件；``identity`` 属 M6 / #442，不在本卡）。
+_VALUE_ENTITY_TYPES: tuple[str, ...] = ("issue", "task")
+
+
+def _field_value_fail(
+    code: str,
+    http_status: int,
+    message: str,
+    *,
+    reason: str = "",
+    field_key: str = "",
+    **extra: Any,
+) -> CommandResult:
+    """自定义字段值面的失败结果（同一码在不同面可有不同细节）。"""
+    details: dict[str, Any] = {}
+    if reason:
+        details["reason"] = reason
+    if field_key:
+        details["field_key"] = field_key
+    details.update(extra)
+    return _fail_status(code, http_status, message, **details)
+
+
+def _value_entity_ref(
+    conn: sqlite3.Connection, entity_type: str, entity_id: str
+) -> tuple[dict[str, Any] | None, CommandResult | None]:
+    """读值落点实体（Issue / Task）：``{entity_type, id, project_id, owner, assignee}``。
+
+    不存在 / 已软删 ⇒ 404（Issue ``story_not_found``、Task ``task_not_found``）；
+    与读面同一口径（软删 ≡ 不存在）。
+    """
+    ref = str(entity_id or "").strip()
+    if entity_type == "issue":
+        if not ref:
+            return None, _fail(CODE_INVALID_ARGUMENT, "issue_id 必填")
+        row, outcome = flow_db.resolve_issue_ref(conn, ref, alive_only=True)
+        if row is None:
+            return None, _fail(
+                CODE_STORY_NOT_FOUND, f"issue={_story_not_found_text(ref, outcome)}"
+            )
+        columns = set(row.keys())
+        project_id = str(row["project_id"] or "") if "project_id" in columns else ""
+        if not project_id:
+            project_id = subjects.project_of_story(conn, str(row["id"]))
+        return (
+            {
+                "entity_type": "issue",
+                "id": str(row["id"]),
+                "project_id": project_id,
+                "owner": str(row["owner"] or "") if "owner" in columns else "",
+                "assignee": str(row["assignee"] or "") if "assignee" in columns else "",
+            },
+            None,
+        )
+    if entity_type == "task":
+        if not ref:
+            return None, _fail(CODE_INVALID_ARGUMENT, "task_id 必填")
+        row = _read_task(conn, ref)
+        if row is None:
+            return None, _fail(
+                CODE_TASK_NOT_FOUND,
+                f"task={ref} (no task matches this internal id or task_key)",
+            )
+        columns = set(row.keys())
+        project_id = str(row["project_id"] or "") if "project_id" in columns else ""
+        if not project_id:
+            issue_id = str(row["issue_id"] or "") if "issue_id" in columns else ""
+            project_id = subjects.project_of_story(conn, issue_id) if issue_id else ""
+        return (
+            {
+                "entity_type": "task",
+                "id": str(row["id"]),
+                "project_id": project_id,
+                "owner": "",
+                "assignee": str(row["assignee"] or "") if "assignee" in columns else "",
+            },
+            None,
+        )
+    return None, _fail(
+        CODE_INVALID_ARGUMENT, f"unsupported entity_type: {entity_type!r}"
+    )
+
+
+def _entity_owns(entity: dict[str, Any], uid: str) -> bool:
+    """主体对实体有没有「责任关系」（§6.3 的 own/assignee 通道）。
+
+    Issue：``owner`` / ``assignee``；Task：``assignee``（不含 Issue 经办人 —— 设计
+    §6.3 对 Task 只列了 Task assignee）。
+    """
+    actor = str(uid or "").strip()
+    if not actor:
+        return False
+    if entity.get("entity_type") == "issue":
+        return actor in (
+            str(entity.get("owner") or "").strip(),
+            str(entity.get("assignee") or "").strip(),
+        )
+    return actor == str(entity.get("assignee") or "").strip()
+
+
+def _resolve_value_fields(
+    conn: sqlite3.Connection,
+    *,
+    entity: dict[str, Any],
+    project_role: str,
+    keys: list[str],
+) -> tuple[list[tuple[str, sqlite3.Row]], CommandResult | None]:
+    """把 ``key`` 列表解析成可用字段定义行（顺序同入参；任一不可用 ⇒ 整笔失败）。"""
+    resolved: list[tuple[str, sqlite3.Row]] = []
+    for key in keys:
+        row, reason = field_values.usable_field(
+            conn,
+            project_id=str(entity.get("project_id") or ""),
+            entity_type=str(entity.get("entity_type") or ""),
+            project_role=project_role,
+            key=key,
+        )
+        if row is None:
+            if reason == "unknown_field":
+                # 不存在 **或** 对调用者不可见（``visibility=managers``）：响应同形。
+                return [], _field_value_fail(
+                    CODE_UNKNOWN_FIELD,
+                    400,
+                    f"未知字段：{key}",
+                    reason="unknown_field",
+                    field_key=key,
+                )
+            return [], _field_value_fail(
+                CODE_FIELD_NOT_SELECTED_IN_PROJECT,
+                400,
+                f"字段在本项目不可用：{key}（{reason}）",
+                reason=reason,
+                field_key=key,
+            )
+        resolved.append((key, row))
+    return resolved, None
+
+
+def _encode_field_value(
+    field_def: sqlite3.Row, value: Any
+) -> tuple[str, int | float | None, str | None, CommandResult | None]:
+    """``validate_and_encode`` 唯一入口 ⇒ ``(value_json, value_num, value_text, error)``。"""
+    try:
+        value_json, value_num, value_text = custom_fields_core.validate_and_encode(
+            field_def, value
+        )
+    except custom_fields_core.CustomFieldError as exc:
+        payload = dict(exc.details or {})
+        payload.setdefault("field_key", str(field_def["key"] or ""))
+        return "", None, None, _fail_status(exc.code, 400, str(exc), **payload)
+    return value_json, value_num, value_text, None
+
+
+def _store_field_values(
+    conn: sqlite3.Connection,
+    *,
+    subject: subjects.Subject,
+    entity: dict[str, Any],
+    items: list[tuple[str, sqlite3.Row, Any]],
+    source: str,
+    now: int,
+    request_id: str,
+    idempotency_key: str,
+) -> tuple[dict[str, dict[str, Any]], bool, CommandResult | None]:
+    """逐字段写值 + 值事件 + 领域事件（同一事务）。
+
+    返回 ``(fields, changed, error)``：``fields`` 是 ``{key: {"value", "revision",
+    "changed"}}``；同值写入按无变化处理（不涨 revision、不写任何事件）。
+
+    🔴 **批量原子性**：先把**整批** ``validate_and_encode`` 跑完（纯计算、不碰库），
+    任一 key 失败立即返回 —— 调用方拿到 ``error`` 走 ``fail(...)`` 正常退出
+    ``with _transaction`` ⇒ 会被 COMMIT，所以**不能**依赖回滚，只能靠「校验全部
+    通过之后才进写库循环」来保证失败的那一批**一行都不落**（旧实现在循环里逐 key
+    编码+写，第 1 个 key 合法、第 2 个 key 类型错时会留下第 1 个 key 的值 / revision /
+    事件）。
+    """
+    entity_type = str(entity["entity_type"])
+    entity_id = str(entity["id"])
+    project_id = str(entity.get("project_id") or "")
+    action_name = f"{entity_type}.custom_field_changed"
+    out: dict[str, dict[str, Any]] = {}
+    changed_any = False
+    ordered = sorted(items, key=lambda item: item[0])
+    encoded: list[tuple[str, sqlite3.Row, str, int | float | None, str | None]] = []
+    for key, field_def, raw_value in ordered:
+        value_json, value_num, value_text, err = _encode_field_value(field_def, raw_value)
+        if err is not None:
+            return {}, False, err
+        encoded.append((key, field_def, value_json, value_num, value_text))
+    for key, field_def, value_json, value_num, value_text in encoded:
+        field_id = str(field_def["field_id"])
+        old_row = conn.execute(
+            "SELECT value_json, revision FROM field_values"
+            " WHERE field_id = ? AND entity_type = ? AND entity_id = ?",
+            (field_id, entity_type, entity_id),
+        ).fetchone()
+        old_json = str(old_row["value_json"] or "") if old_row is not None else ""
+        old_revision = int(old_row["revision"] or 0) if old_row is not None else 0
+        if old_row is not None and old_json == value_json:
+            out[key] = {
+                "value": _safe_decode(field_def, value_json),
+                "revision": old_revision,
+                "changed": False,
+            }
+            continue
+        new_revision = old_revision + 1
+        if old_row is None:
+            conn.execute(
+                "INSERT INTO field_values"
+                " (field_id, entity_type, entity_id, value_json, value_num, value_text,"
+                "  source, revision, updated_by, updated_at_ms)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    field_id,
+                    entity_type,
+                    entity_id,
+                    value_json,
+                    value_num,
+                    value_text,
+                    source,
+                    new_revision,
+                    subject.uid,
+                    now,
+                ),
+            )
+        else:
+            conn.execute(
+                "UPDATE field_values SET value_json = ?, value_num = ?, value_text = ?,"
+                " source = ?, revision = ?, updated_by = ?, updated_at_ms = ?"
+                " WHERE field_id = ? AND entity_type = ? AND entity_id = ?",
+                (
+                    value_json,
+                    value_num,
+                    value_text,
+                    source,
+                    new_revision,
+                    subject.uid,
+                    now,
+                    field_id,
+                    entity_type,
+                    entity_id,
+                ),
+            )
+        _field_event_append(
+            conn,
+            field_id=field_id,
+            action="set",
+            entity_type=entity_type,
+            entity_id=entity_id,
+            old_value_json=old_json,
+            new_value_json=value_json,
+            subject=subject,
+            request_id=request_id,
+            now_ms=now,
+            source=source,
+        )
+        old_value = _safe_decode(field_def, old_json) if old_json else None
+        new_value = _safe_decode(field_def, value_json)
+        _emit(
+            conn,
+            action_name,
+            entity_type,
+            entity_id,
+            subject=subject,
+            project_id=project_id,
+            payload={
+                "field_id": field_id,
+                "field_key": key,
+                "value_type": str(field_def["value_type"] or ""),
+                "old_value": old_value,
+                "new_value": new_value,
+                "value_revision": new_revision,
+                "cleared": False,
+                "source": source,
+                "request_id": request_id,
+            },
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            now_ms=now,
+        )
+        out[key] = {"value": new_value, "revision": new_revision, "changed": True}
+        changed_any = True
+    return out, changed_any, None
+
+
+def _safe_decode(field_def: Any, value_json: str) -> Any:
+    """解码已落库的值（形状校验；坏值 ⇒ ``None``，不让写面因回显失败 500）。"""
+    if not value_json:
+        return None
+    try:
+        return custom_fields_core.decode(field_def, value_json)
+    except custom_fields_core.CustomFieldError:
+        return None
+    except Exception:  # pragma: no cover - 防御
+        return None
+
+
+def _missing_required_keys(
+    conn: sqlite3.Connection,
+    *,
+    entity_type: str,
+    entity_id: str,
+    project_id: str,
+    effect: str,
+) -> list[str]:
+    """本项目已选、``required_at == effect`` 且该实体**没有值**的字段 key（升序）。
+
+    判据在 :func:`shepherd.flow.field_values.missing_required`（值服务唯一入口）；
+    这里保留薄封装只是为了贴住历史调用点。
+    """
+    return field_values.missing_required(
+        conn,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        project_id=project_id,
+        effect=effect,
+    )
+
+
+def _required_fields_guard(
+    conn: sqlite3.Connection,
+    *,
+    entity_type: str,
+    entity_id: str,
+    project_id: str,
+    effect: str,
+) -> CommandResult | None:
+    """``required_at`` 守卫（§5）：只对**已选**字段、只对 ``create|start|resolve|confirm``。
+
+    历史数据不追溯：只在对应的创建 / 迁移入口调用，读路径不做懒校验。
+    """
+    if not field_values.tables_present(conn) or not project_id:
+        return None
+    missing = _missing_required_keys(
+        conn,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        project_id=project_id,
+        effect=effect,
+    )
+    if not missing:
+        return None
+    return _field_value_fail(
+        CODE_FIELD_REQUIRED,
+        400,
+        f"必填自定义字段未填：{', '.join(missing)}",
+        reason="field_required",
+        effect=effect,
+        entity_type=entity_type,
+        missing_fields=missing,
+    )
+
+
+def _normalize_value_batch(
+    values: Any, expected_revisions: Any = None
+) -> tuple[dict[str, Any] | None, dict[str, int], CommandResult | None]:
+    """``PATCH .../fields`` 的 body 形状校验（先于一切可变状态检查）。"""
+    if not isinstance(values, dict):
+        return None, {}, _fail(
+            CODE_INVALID_ARGUMENT, "values 必须是对象（{field_key: value}）", field="values"
+        )
+    if not values:
+        return None, {}, _fail(
+            CODE_INVALID_ARGUMENT, "values 不能为空", field="values", reason="values_required"
+        )
+    cleaned: dict[str, Any] = {}
+    for key, value in values.items():
+        key_s = str(key or "").strip()
+        if not key_s:
+            return None, {}, _fail(CODE_INVALID_ARGUMENT, "values 的 key 不能为空", field="values")
+        if value is None:
+            # ``value=null`` 不在 PATCH 中清除（清除走 ``DELETE .../fields/{key}``）。
+            return None, {}, _field_value_fail(
+                CODE_FIELD_VALUE_NOT_ALLOWED,
+                400,
+                f"PATCH 不能用 null 清除字段：{key_s}（用 DELETE .../fields/{{key}}）",
+                reason="null_value",
+                field_key=key_s,
+            )
+        cleaned[key_s] = value
+    if len(cleaned) > field_values.VALUE_BATCH_LIMIT:
+        return None, {}, _fail(
+            CODE_INVALID_ARGUMENT,
+            f"单次批量写字段上限 {field_values.VALUE_BATCH_LIMIT}",
+            field="values",
+            reason="too_many_values",
+            limit=field_values.VALUE_BATCH_LIMIT,
+            count=len(cleaned),
+        )
+    expected: dict[str, int] = {}
+    if expected_revisions is not None:
+        if not isinstance(expected_revisions, dict):
+            return None, {}, _fail(
+                CODE_INVALID_ARGUMENT,
+                "expected_revisions 必须是对象（{field_key: revision}）",
+                field="expected_revisions",
+            )
+        for key, raw in expected_revisions.items():
+            key_s = str(key or "").strip()
+            if key_s not in cleaned:
+                return None, {}, _fail(
+                    CODE_INVALID_ARGUMENT,
+                    f"expected_revisions 的 key 不在 values 内：{key_s}",
+                    field="expected_revisions",
+                    reason="expected_revisions_key_not_in_values",
+                    field_key=key_s,
+                )
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+                return None, {}, _fail(
+                    CODE_INVALID_ARGUMENT,
+                    "expected_revisions 的值必须是非负整数",
+                    field="expected_revisions",
+                    reason="invalid_expected_revision",
+                    field_key=key_s,
+                )
+            expected[key_s] = int(raw)
+    return cleaned, expected, None
+
+
+def _value_write_source(subject: subjects.Subject) -> str:
+    """值写入的 ``source``（§3.4 / §6.3）—— 自动化主体由调用方显式给。"""
+    return field_values.source_for_subject(subject)
+
+
+def _value_write_bootstrap(
+    work: sqlite3.Connection,
+    *,
+    credential: subjects.Credential | None,
+    command: str,
+    entity_type: str,
+    entity_id: str,
+    now: int,
+    body_extra: dict[str, Any],
+    idempotency_key: str,
+) -> tuple[tuple[dict[str, Any], str, Any, Any, Any] | None, CommandResult | None]:
+    """值写命令（PATCH / DELETE）的公共前段：可用性 → 实体归属 → 鉴权 → 幂等登记。
+
+    顺序定死（§7.5）：幂等登记**先于**任何可变状态检查（字段可用性 / 权限 /
+    ``expected_revisions`` / 行存在性），这样首次成功后用同一 ``Idempotency-Key``
+    重放会拿到首次结果而不是 409 / 400。返回 ``(ctx, error)``；``ctx`` 是
+    ``(entity, project_id, subject, idem, fail)``。
+
+    🔴 鉴权动作必须是**写类动作**：``issue:comment`` —— 智能体的 grant scope 是
+    ``issue:write``（owner 维度为 ``issue:write:owner``），同时最低项目角色仍是
+    ``reporter``。为什么不是 ``issue:read``：grant 只查「读」作用域时，持
+    ``issue:read:owner`` 的智能体在 ``acting_as=owner`` 下会过得了这一关，而
+    ``field_values.can_edit`` 见 ``project_role in ('owner','maintainer')`` 直接放行
+    ⇒ 只读 grant 也能写字段。为什么不是 ``issue:update``：它的最低角色是
+    ``developer``，会把 ``editable_roles_json`` 里显式给了 ``reporter`` 的人类/
+    非管理者一刀切拒掉（违反 editable_roles 可配口径）。issue / task 两条值写路径
+    共用本函数。
+    """
+    broken = _precondition(work, command)
+    if broken is not None:
+        return None, broken
+    entity, entity_error = _value_entity_ref(work, entity_type, entity_id)
+    if entity_error is not None:
+        return None, entity_error
+    assert entity is not None
+    project_id = str(entity.get("project_id") or "")
+    subject = _verify(
+        credential, work, now_ms=now, project_id=project_id, action="issue:comment"
+    )
+    if not subject.verified:
+        return None, _from_subject(subject)
+    body = {"entity_type": entity_type, "entity_id": str(entity["id"]), **body_extra}
+    idem, early, fail = _idem_guard(work, credential, command, body, idempotency_key)
+    if early is not None:
+        return None, early
+    return (entity, project_id, subject, idem, fail), None
+
+
+def set_custom_field_values(
+    credential: subjects.Credential | None,
+    *,
+    entity_type: str = "issue",
+    entity_id: str = "",
+    values: Any = None,
+    expected_revisions: Any = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``PATCH /v1/issues/{issueId}/fields`` / ``PATCH /v1/tasks/{taskId}/fields``。
+
+    body：``{values: {key: value}, expected_revisions?: {key: N}}``。
+
+    - 原子批量：任一字段校验失败 / 权限不足 / ``expected_revisions`` 冲突 ⇒ 整笔回滚；
+    - 同值写入 ⇒ 200 ``changed=false``（不涨 revision、不写事件）；
+    - 幂等登记在**认证 + body 形状**之后、**可变状态检查**之前（§7.5）：重放返回首次
+      结果，不重复写 ``field_events`` / ``domain_events``；失败释放占位键。
+    """
+    entity_kind = str(entity_type or "").strip().lower()
+    if entity_kind not in _VALUE_ENTITY_TYPES:
+        return _fail(CODE_INVALID_ARGUMENT, f"unsupported entity_type: {entity_type!r}")
+    cleaned, expected, shape_error = _normalize_value_batch(values, expected_revisions)
+    if shape_error is not None:
+        return shape_error
+    keys = sorted(cleaned or {})
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            ctx, gate_error = _value_write_bootstrap(
+                work,
+                credential=credential,
+                command="set_custom_field_values",
+                entity_type=entity_kind,
+                entity_id=str(entity_id or ""),
+                now=now,
+                body_extra={"values": cleaned, "expected_revisions": expected},
+                idempotency_key=idempotency_key,
+            )
+            if gate_error is not None:
+                return gate_error
+            assert ctx is not None
+            entity, project_id, subject, idem, fail = ctx
+            resolved, resolve_error = _resolve_value_fields(
+                work,
+                entity=entity,
+                project_role=subject.project_role,
+                keys=keys,
+            )
+            if resolve_error is not None:
+                return fail(resolve_error)
+            project_role = str(subject.project_role or "")
+            owns = _entity_owns(entity, subject.uid)
+            items: list[tuple[str, sqlite3.Row, Any]] = []
+            for key, field_def in resolved:
+                if not field_values.can_edit(field_def, project_role, owns_entity=owns):
+                    return fail(
+                        _field_value_fail(
+                            CODE_FIELD_READONLY,
+                            403,
+                            f"当前主体无权写字段：{key}",
+                            reason="field_readonly",
+                            field_key=key,
+                        )
+                    )
+                items.append((key, field_def, cleaned[key]))
+            # ``expected_revisions``：缺省视作 0（无值）；冲突 ⇒ 409，整笔不写。
+            by_key = {key: field_def for key, field_def, _value in items}
+            for key in sorted(expected):
+                field_id = str(by_key[key]["field_id"])
+                row = work.execute(
+                    "SELECT revision FROM field_values"
+                    " WHERE field_id = ? AND entity_type = ? AND entity_id = ?",
+                    (field_id, entity_kind, str(entity["id"])),
+                ).fetchone()
+                current_revision = int(row["revision"] or 0) if row is not None else 0
+                if current_revision != expected[key]:
+                    return fail(
+                        _field_value_fail(
+                            CODE_VERSION_CONFLICT,
+                            409,
+                            f"字段 {key} 的值版本 {expected[key]} != {current_revision}",
+                            reason="version_conflict",
+                            field_key=key,
+                            expected_revision=expected[key],
+                            current_revision=current_revision,
+                        )
+                    )
+            fields_out, changed, store_error = _store_field_values(
+                work,
+                subject=subject,
+                entity=entity,
+                items=items,
+                source=_value_write_source(subject),
+                now=now,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+            )
+            if store_error is not None:
+                return fail(store_error)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {"fields": fields_out, "changed": changed},
+                revision=None,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def clear_custom_field_value(
+    credential: subjects.Credential | None,
+    *,
+    entity_type: str = "issue",
+    entity_id: str = "",
+    field_key: str = "",
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``DELETE /v1/issues/{issueId}/fields/{key}`` / Task 同 —— 清除一个字段值。
+
+    写 ``field_events``（``action='clear'``）与领域事件（``cleared=true``、
+    ``new_value=null``）；``field_values`` 行被删除 ⇒ 之后 ``current revision``
+    重新从 0 起算（§6.3 的加一歧义在此定死：clear 的 ``value_revision`` 只记在
+    事件与响应里）。本来没有值 ⇒ 200 ``changed=false``（不写事件、不涨 revision）。
+    """
+    entity_kind = str(entity_type or "").strip().lower()
+    if entity_kind not in _VALUE_ENTITY_TYPES:
+        return _fail(CODE_INVALID_ARGUMENT, f"unsupported entity_type: {entity_type!r}")
+    key_s = str(field_key or "").strip()
+    if not key_s:
+        return _fail(CODE_INVALID_ARGUMENT, "field key 必填", field="key")
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            ctx, gate_error = _value_write_bootstrap(
+                work,
+                credential=credential,
+                command="clear_custom_field_value",
+                entity_type=entity_kind,
+                entity_id=str(entity_id or ""),
+                now=now,
+                body_extra={"field_key": key_s},
+                idempotency_key=idempotency_key,
+            )
+            if gate_error is not None:
+                return gate_error
+            assert ctx is not None
+            entity, project_id, subject, idem, fail = ctx
+            resolved, resolve_error = _resolve_value_fields(
+                work,
+                entity=entity,
+                project_role=subject.project_role,
+                keys=[key_s],
+            )
+            if resolve_error is not None:
+                return fail(resolve_error)
+            if not resolved:
+                return fail(_fail(CODE_UNKNOWN_FIELD, f"未知字段：{key_s}", field_key=key_s))
+            field_def = resolved[0][1]
+            if not field_values.can_edit(
+                field_def,
+                str(subject.project_role or ""),
+                owns_entity=_entity_owns(entity, subject.uid),
+            ):
+                return fail(
+                    _field_value_fail(
+                        CODE_FIELD_READONLY,
+                        403,
+                        f"当前主体无权写字段：{key_s}",
+                        reason="field_readonly",
+                        field_key=key_s,
+                    )
+                )
+            field_id = str(field_def["field_id"])
+            row = work.execute(
+                "SELECT value_json, revision FROM field_values"
+                " WHERE field_id = ? AND entity_type = ? AND entity_id = ?",
+                (field_id, entity_kind, str(entity["id"])),
+            ).fetchone()
+            if row is None:
+                result = CommandResult(
+                    True,
+                    "",
+                    200,
+                    {
+                        "fields": {
+                            key_s: {"value": None, "revision": 0, "changed": False}
+                        },
+                        "changed": False,
+                    },
+                    revision=None,
+                )
+                _idem_finish(work, credential, idem, result)
+                return result
+            old_json = str(row["value_json"] or "")
+            new_revision = int(row["revision"] or 0) + 1
+            source = _value_write_source(subject)
+            work.execute(
+                "DELETE FROM field_values WHERE field_id = ? AND entity_type = ? AND entity_id = ?",
+                (field_id, entity_kind, str(entity["id"])),
+            )
+            _field_event_append(
+                work,
+                field_id=field_id,
+                action="clear",
+                entity_type=entity_kind,
+                entity_id=str(entity["id"]),
+                old_value_json=old_json,
+                new_value_json="",
+                subject=subject,
+                request_id=request_id,
+                now_ms=now,
+                source=source,
+            )
+            _emit(
+                work,
+                f"{entity_kind}.custom_field_changed",
+                entity_kind,
+                str(entity["id"]),
+                subject=subject,
+                project_id=project_id,
+                payload={
+                    "field_id": field_id,
+                    "field_key": key_s,
+                    "value_type": str(field_def["value_type"] or ""),
+                    "old_value": _safe_decode(field_def, old_json) if old_json else None,
+                    "new_value": None,
+                    "value_revision": new_revision,
+                    "cleared": True,
+                    "source": source,
+                    "request_id": request_id,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "fields": {
+                        key_s: {"value": None, "revision": new_revision, "changed": True}
+                    },
+                    "changed": True,
+                },
+                revision=None,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
+def _create_field_values(
+    conn: sqlite3.Connection,
+    *,
+    subject: subjects.Subject,
+    entity: dict[str, Any],
+    custom_fields: Any,
+    now: int,
+    request_id: str,
+    idempotency_key: str,
+) -> tuple[dict[str, Any], CommandResult | None]:
+    """创建入口（``create_issue`` / ``append_task``）的字段值处理（同一事务）。
+
+    1. 显式 ``custom_fields``（可缺省 / ``None``）：形状校验 → 权限 → 校验编码 → 写值；
+    2. 已选字段带 ``default_json`` 且本次没给 ⇒ 落默认值（默认值是定义期决定，
+       不受 ``editable_roles_json`` 收窄）；
+    3. ``required_at == 'create'`` 且仍无值 ⇒ 400 ``field_required``（整笔回滚）。
+
+    返回 ``(fields, error)``；``fields`` 是 ``{key: 解码后的值}``（读模型同形）。
+    """
+    if not field_values.tables_present(conn):
+        if custom_fields in (None, {}, []):
+            return {}, None
+        return {}, _fail(
+            CODE_INVALID_ARGUMENT,
+            "自定义字段表未迁移（068），不能用 custom_fields",
+            field="custom_fields",
+        )
+    project_id = str(entity.get("project_id") or "")
+    entity_kind = str(entity.get("entity_type") or "")
+    entity_id = str(entity.get("id") or "")
+    explicit: dict[str, Any] = {}
+    if custom_fields is not None:
+        if not isinstance(custom_fields, dict):
+            return {}, _fail(
+                CODE_INVALID_ARGUMENT,
+                "custom_fields 必须是对象（{field_key: value}）",
+                field="custom_fields",
+            )
+        for key, value in custom_fields.items():
+            key_s = str(key or "").strip()
+            if not key_s:
+                return {}, _fail(
+                    CODE_INVALID_ARGUMENT, "custom_fields 的 key 不能为空", field="custom_fields"
+                )
+            if value is None:
+                return {}, _field_value_fail(
+                    CODE_FIELD_VALUE_NOT_ALLOWED,
+                    400,
+                    f"创建时不能把字段写成 null：{key_s}",
+                    reason="null_value",
+                    field_key=key_s,
+                )
+            explicit[key_s] = value
+        if len(explicit) > field_values.VALUE_BATCH_LIMIT:
+            return {}, _fail(
+                CODE_INVALID_ARGUMENT,
+                f"单次批量写字段上限 {field_values.VALUE_BATCH_LIMIT}",
+                field="custom_fields",
+                reason="too_many_values",
+                limit=field_values.VALUE_BATCH_LIMIT,
+                count=len(explicit),
+            )
+    project_role = str(subject.project_role or "")
+    items: list[tuple[str, sqlite3.Row, Any]] = []
+    if explicit:
+        resolved, resolve_error = _resolve_value_fields(
+            conn,
+            entity=entity,
+            project_role=project_role,
+            keys=sorted(explicit),
+        )
+        if resolve_error is not None:
+            return {}, resolve_error
+        for key, field_def in resolved:
+            # 创建者对该实体有写权限（与创建动作同档）⇒ 走 ``owns_entity=True``。
+            if not field_values.can_edit(field_def, project_role, owns_entity=True):
+                return {}, _field_value_fail(
+                    CODE_FIELD_READONLY,
+                    403,
+                    f"当前主体无权写字段：{key}",
+                    reason="field_readonly",
+                    field_key=key,
+                )
+            items.append((key, field_def, explicit[key]))
+    # 默认值：已选字段带 ``default_json`` 且本次没给 ⇒ 自动落值（写同一条 set 事件）。
+    for field_row in field_selection.enabled_field_rows(conn, project_id, entity_kind):
+        key = str(field_row["key"] or "")
+        if key in explicit:
+            continue
+        default_raw = str(field_row["default_json"] or "").strip()
+        if not default_raw:
+            continue
+        try:
+            default_value = json.loads(default_raw)
+        except ValueError:
+            continue  # 定义坏了（M1 校验已拦）—— 创建路径不因历史坏定义失败
+        items.append((key, field_row, default_value))
+    if items:
+        _fields, _changed, store_error = _store_field_values(
+            conn,
+            subject=subject,
+            entity=entity,
+            items=items,
+            source=_value_write_source(subject),
+            now=now,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+        )
+        if store_error is not None:
+            return {}, store_error
+    guard_error = _required_fields_guard(
+        conn,
+        entity_type=entity_kind,
+        entity_id=entity_id,
+        project_id=project_id,
+        effect="create",
+    )
+    if guard_error is not None:
+        return {}, guard_error
+    return (
+        field_values.value_map_for_entity(
+            conn,
+            entity_type=entity_kind,
+            entity_id=entity_id,
+            project_id=project_id,
+            project_role=project_role,
+        ),
+        None,
+    )
 
 
 def require_workflow_manage(
