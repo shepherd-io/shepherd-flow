@@ -359,6 +359,8 @@ def test_icon_and_labels_exist_in_both_languages():
         assert lm.t("tool.label.knowledge") != "tool.label.knowledge"
         for key in (
             "knowledge.tool_project_required",
+            "knowledge.tool_project_not_found",
+            "knowledge.tool_project_ambiguous",
             "knowledge.tool_query_required",
             "knowledge.tool_unknown_action",
             "knowledge.tool_disabled",
@@ -511,3 +513,92 @@ def test_default_config_is_off_so_no_flag_file_means_disabled(tmp_path, monkeypa
     monkeypatch.setenv("SHEPHERD_PROFILE", "test-agent")
 
     _assert_disabled(_call(action="view", project="prj-a"), action="view")
+
+
+# ── 8. 项目引用解析：id / project_key / name（#255）──────────────────────
+
+
+def _insert_project(pid: str, name: str, key: str) -> None:
+    """往测试库再插一个项目（同一个临时 flow.db）."""
+    conn = sqlite3.connect(flow_db.DB_PATH)
+    try:
+        conn.execute(
+            "INSERT INTO projects (id, name, project_key) VALUES (?, ?, ?)",
+            (pid, name, key),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_view_and_search_accept_project_key_and_name(bound, kb, project):
+    """⭐ `project` 接受内部 id / `project_key` / 项目名 —— 都走 KB 解析读到同一个库."""
+    by_id = _call(action="view", project=project)
+    assert by_id["status"] == "ok" and by_id["project"] == project
+
+    by_key = _call(action="view", project="PA")
+    assert by_key["status"] == "ok", "项目 KEY 必须能解析（不再落进 knowledge_unavailable）"
+    assert by_key["project"] == project, "返回体里的 project 是规范 id"
+    assert by_key["project_ref"] == "PA", "project_ref 回显调用方原文"
+    assert by_key["root"] == str(kb.resolve())
+
+    by_name = _call(action="view", project="项目A")
+    assert by_name["status"] == "ok" and by_name["project"] == project
+    assert by_name["project_ref"] == "项目A"
+
+    # KEY 大小写不敏感（存的是大写；人手输小写也应命中）
+    assert _call(action="view", project="pa")["project"] == project
+
+    hits = _call(action="search", project="PA", query="部署")
+    assert hits["status"] == "ok" and hits["count"] >= 1
+    assert hits["project"] == project and hits["project_ref"] == "PA"
+
+
+def test_unknown_project_reference_is_not_a_missing_kb(project, monkeypatch):
+    """⭐ 引用不存在 ⇒ `project_not_found`（**不是**「项目没建知识库」，不邀请建库）."""
+    monkeypatch.setenv("SHEPHERD_LANGUAGE", "zh")
+    missing_kb = LocaleManager("zh").t("knowledge.search_missing_kb")
+
+    for action, extra in (("view", {}), ("search", {"query": "部署"})):
+        result = _call(action=action, project="no-such-project-xyz", **extra)
+        assert result["status"] == "error"
+        assert result["error"] == KT.ERROR_PROJECT_NOT_FOUND == "project_not_found"
+        assert result["project"] == "no-such-project-xyz"
+        assert "root" not in result
+        assert result["message"] != missing_kb
+        assert "知识库" not in result["message"] or "不是" in result["message"]
+        assert "创建" not in result["message"], "未知引用不得邀请「创建知识库」"
+
+
+def test_ambiguous_project_reference_lists_candidates(project, monkeypatch):
+    """⭐ 引用同时命中多个项目（A 的 KEY 撞 B 的名字）⇒ `project_ambiguous` + 候选."""
+    monkeypatch.setenv("SHEPHERD_LANGUAGE", "zh")
+    _insert_project("prj-b", "PA", "PB")   # name == 项目 A 的 project_key
+
+    result = _call(action="view", project="PA")
+
+    assert result["status"] == "error"
+    assert result["error"] == KT.ERROR_PROJECT_AMBIGUOUS == "project_ambiguous"
+    assert result["project"] == "PA"
+    assert "root" not in result
+    candidates = result["candidates"]
+    assert {c["id"] for c in candidates} == {"prj-a", "prj-b"}
+    for candidate in candidates:
+        assert set(candidate) == {"id", "name", "project_key"}
+    assert "2" in result["message"]
+    assert "创建" not in result["message"]
+
+
+def test_existing_project_without_kb_still_reports_missing_kb_by_key(project, monkeypatch):
+    """⭐ 项目存在但没建库（用 KEY 引用）⇒ 仍是 `knowledge_unavailable` + 本地化建库提示."""
+    monkeypatch.setenv("SHEPHERD_LANGUAGE", "zh")
+    expected = LocaleManager("zh").t("knowledge.search_missing_kb")
+
+    result = _call(action="view", project="PA")
+
+    assert result["status"] == "error"
+    assert result["error"] == KT.ERROR_KB_UNAVAILABLE
+    assert result["project"] == project
+    assert result["project_ref"] == "PA"
+    assert result["message"] == expected
+    assert "root" not in result

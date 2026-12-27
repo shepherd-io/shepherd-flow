@@ -43,6 +43,7 @@ from shepherd.flow import pagination
 from shepherd.flow import task_keys as task_key_store
 from shepherd.flow import task_lifecycle as task_lifecycle_store
 from shepherd.flow import phase_graph
+from shepherd.flow import projects as project_store
 from shepherd.flow import status_policy
 from shepherd.flow import subjects as subject_store
 from shepherd.flow import subscriptions as subscription_policy
@@ -1984,9 +1985,10 @@ def get_issue_by_project_number(
 ) -> dict[str, Any] | None:
     """``/v1/projects/{projectRef}/issues/{n}`` —— 项目内短路径。
 
-    ``projectRef`` 可以是项目 id、``project_key`` 或项目名；``number`` 是项目内序号。
-    解析成 ``<KEY>-<n>`` 后复用 :func:`get_issue`，可见性判定与全局路径完全一致。
-    ``now_ms`` 原样透传（整页 Task 的 ``execution`` 摘要共用同一个 now）。
+    ``projectRef`` 可以是项目 id、``project_key`` 或项目名（走唯一解析点
+    ``flow/projects.py::resolve_project_ref``；歧义 / 不存在 ⇒ ``None``）；``number``
+    是项目内序号。解析成 ``<KEY>-<n>`` 后复用 :func:`get_issue`，可见性判定与全局路径
+    完全一致。``now_ms`` 原样透传（整页 Task 的 ``execution`` 摘要共用同一个 now）。
     """
     raw_ref = str(project_ref or "").strip()
     if not raw_ref:
@@ -1997,13 +1999,10 @@ def get_issue_by_project_number(
         return None
     if seq <= 0:
         return None
-    project = conn.execute(
-        "SELECT project_key FROM projects WHERE id = ? OR project_key = ? OR name = ? LIMIT 1",
-        (raw_ref, raw_ref.upper(), raw_ref),
-    ).fetchone()
+    project = project_store.resolve_project_ref(raw_ref, conn=conn).project
     if project is None:
         return None
-    key = str(project["project_key"] or "").strip()
+    key = str(project.project_key or "").strip()
     if not key:
         return None
     return get_issue(conn, f"{key}-{seq}", uid, now_ms=now_ms)

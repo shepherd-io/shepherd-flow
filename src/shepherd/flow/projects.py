@@ -688,20 +688,122 @@ def create_project(
     return get_project(pid)
 
 
-def get_project_opt(ref: str) -> Optional[Project]:
-    """按 **id 或 name** 查项目；查无 ⇒ ``None``（正向对照：不报错）."""
-    key = (ref or "").strip()
-    if not key:
-        return None
-    _ensure_schema()
-    conn = _connect()
+#: 项目引用解析结果 · How a project reference resolved (see :func:`resolve_project_ref`).
+PROJECT_REF_ID = "id"
+PROJECT_REF_PROJECT_KEY = "project_key"
+PROJECT_REF_NAME = "name"
+PROJECT_REF_AMBIGUOUS = "ambiguous"
+PROJECT_REF_NOT_FOUND = "not_found"
+
+
+@dataclass(frozen=True)
+class ProjectRefResolution:
+    """一次「项目引用」解析的结果 · Resolution of one project reference.
+
+    - ``project is not None`` ⇒ 唯一命中；``outcome`` 说明命中形态（``id`` / ``project_key`` /
+      ``name``）；
+    - ``outcome == "ambiguous"`` ⇒ 同时命中多个不同项目，``candidates`` 给出全部候选 ——
+      **绝不**替调用方挑一个；
+    - ``outcome == "not_found"`` ⇒ 三种形态都没命中（``project`` is None）。
+    """
+
+    project: Optional[Project]
+    outcome: str
+    candidates: tuple[Project, ...] = ()
+
+
+def _row_to_project_safe(row: sqlite3.Row) -> Project:
+    """把一行 ``projects`` 映射成 :class:`Project`；缺基础列的最小 / 老表按默认值兜底.
+
+    只读路径（``gate.resolve_project_id`` / API 短路径）会拿到「只有 id、name」的
+    老式 / 合成表 —— 那里只需要 id / name，不该因为缺 ``description`` 等列而查不到。
+    """
+    keys = set(row.keys())
+    if {"description", "created_by", "created_at"} <= keys:
+        return _row_to_project(row)
+    return Project(
+        id=str(row["id"] or ""),
+        name=str(row["name"] or ""),
+        project_key=str(row["project_key"] or "") if "project_key" in keys else "",
+    )
+
+
+def resolve_project_ref(
+    ref: str, *, conn: Optional[sqlite3.Connection] = None
+) -> ProjectRefResolution:
+    """把项目引用（内部 id / ``project_key`` / ``name``）解析成**唯一**项目.
+
+    全仓**唯一**的项目引用解析点（``get_project_opt`` / knowledge 工具 / gate /
+    API 短路径都走这里）：三种形态**同时**比对，不按优先级偷偷挑一个 ——
+
+    1. 命中恰好一个项目 ⇒ ``project`` 非空，``outcome`` 为命中形态（同一项目被两种
+       形态同时命中按项目 id 去重，不算歧义）；
+    2. 命中多个**不同**项目（例：A 的 ``project_key`` 与 B 的 ``name`` 同串，或脏数据
+       重名）⇒ ``outcome="ambiguous"`` + ``candidates``，**fail closed**，不挑第一条；
+    3. 三种形态都没命中（含空串）⇒ ``outcome="not_found"``。
+
+    ``project_key`` 按大写比对（KEY 只能是大写字母 / 数字；人手输 ``xl`` 也应命中
+    ``XL``）。``conn`` 由调用方给时**不** ``ensure_schema``（只读路径不该建库；表不存在
+    ⇒ 当作 ``not_found``）；没给 ⇒ 照常确保 schema 并自开自关连接。
+    """
+    raw = (ref or "").strip()
+    if not raw:
+        return ProjectRefResolution(None, PROJECT_REF_NOT_FOUND)
+    own = conn is None
+    if own:
+        _ensure_schema()
+        conn = _connect()
     try:
-        row = conn.execute("SELECT * FROM projects WHERE id = ?", (key,)).fetchone()
-        if row is None:
-            row = conn.execute("SELECT * FROM projects WHERE name = ?", (key,)).fetchone()
+        try:
+            cols = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(projects)").fetchall()
+            }
+            if not cols:
+                return ProjectRefResolution(None, PROJECT_REF_NOT_FOUND)
+            if "project_key" in cols:
+                rows = conn.execute(
+                    "SELECT * FROM projects WHERE id = ? OR name = ? OR project_key = ?",
+                    (raw, raw, raw.upper()),
+                ).fetchall()
+            else:
+                # 老库（没有 project_key 列）：只能按 id / name 解析，不报错
+                rows = conn.execute(
+                    "SELECT * FROM projects WHERE id = ? OR name = ?", (raw, raw)
+                ).fetchall()
+        except sqlite3.Error:
+            # 只读调用方给的旧库 / 没有 projects 表 ⇒ 当作没命中（不替它建表）
+            return ProjectRefResolution(None, PROJECT_REF_NOT_FOUND)
     finally:
-        conn.close()
-    return _row_to_project(row) if row is not None else None
+        if own:
+            conn.close()
+    by_id: dict[str, Project] = {}
+    for row in rows:
+        project = _row_to_project_safe(row)
+        by_id.setdefault(project.id, project)
+    if not by_id:
+        return ProjectRefResolution(None, PROJECT_REF_NOT_FOUND)
+    if len(by_id) > 1:
+        return ProjectRefResolution(
+            None, PROJECT_REF_AMBIGUOUS, tuple(by_id.values())
+        )
+    project = next(iter(by_id.values()))
+    if project.id == raw:
+        outcome = PROJECT_REF_ID
+    elif project.project_key and project.project_key == raw.upper():
+        outcome = PROJECT_REF_PROJECT_KEY
+    else:
+        outcome = PROJECT_REF_NAME
+    return ProjectRefResolution(project, outcome)
+
+
+def get_project_opt(ref: str) -> Optional[Project]:
+    """按 **id / project_key / name** 查项目；查无或歧义 ⇒ ``None``（正向对照：不报错）.
+
+    解析统一走 :func:`resolve_project_ref`（全仓唯一解析点）；歧义时 fail closed 返回
+    ``None`` —— 需要区分「不存在 / 歧义」的调用方请直接用 :func:`resolve_project_ref`。
+    """
+    return resolve_project_ref(ref).project
 
 
 def get_project(ref: str) -> Project:

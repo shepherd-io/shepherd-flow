@@ -17,9 +17,11 @@
 
   * **只读** —— 不写知识库、不建目录、不碰 ``project_kb`` 绑定：本模块**只有**
     调用 ``search`` 的三个读函数，没有任何写路径；
-  * **不猜项目** —— 没有 project id ⇒ 直接报错；没有 ``project_kb.repo_path``
-    ⇒ 走 ``search.resolve_kb_root`` 的本地化报错。**绝不**拿当前 CWD 或团队知识库
-    顶替项目知识库：猜错等于把别人的知识当本项目的答案；
+  * **不猜项目** —— 没有 project ⇒ 直接报错；**引用**（内部 id / ``project_key`` / 项目名）
+    统一走 ``flow/projects.py::resolve_project_ref``，歧义（命中多个项目）或未知各自显式
+    报错 —— 未知 ≠「项目存在但没建库」；没有 ``project_kb.repo_path`` ⇒ 走
+    ``search.resolve_kb_root`` 的本地化报错。**绝不**拿当前 CWD 或团队知识库顶替项目
+    知识库：猜错等于把别人的知识当本项目的答案；
   * **不给半截** —— ``PROJECT.md`` 超硬上限 / 缺失 ⇒ 该字段 ``null`` + 原因进
     ``warnings``（截断后的入口会缺索引条目，读它的人以为自己看全了）。
 
@@ -47,6 +49,10 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..flow.projects import (
+    PROJECT_REF_AMBIGUOUS,
+    resolve_project_ref,
+)
 from ..locales import LocaleManager
 from ..tools.tool_policy import (
     CLASS_READ,
@@ -65,6 +71,10 @@ STATUS_ERROR = "error"      # 什么都没读到 / 调用非法
 
 #: 机器码 · Machine-readable error codes（调用方按它分支，不解析文案）.
 ERROR_PROJECT_REQUIRED = "project_required"
+#: 项目引用（id / project_key / name）解析不到任何项目 —— **不是**「项目没建库」.
+ERROR_PROJECT_NOT_FOUND = "project_not_found"
+#: 项目引用同时命中多个不同项目 —— fail closed，列出候选，绝不替调用方挑一个.
+ERROR_PROJECT_AMBIGUOUS = "project_ambiguous"
 ERROR_QUERY_REQUIRED = "query_required"
 ERROR_UNKNOWN_ACTION = "unknown_action"
 ERROR_KB_UNAVAILABLE = "knowledge_unavailable"   # 未建库 / 目录不存在 / 检索失败
@@ -131,7 +141,8 @@ async def _handler(
 
     Args:
         action: ``view``（入口 + 事实表）/ ``search``（全文检索）。
-        project: 项目 id（**必填**；不接受项目名，也不猜当前项目）。
+        project: 项目引用（**必填**）—— 内部 id / ``project_key`` / 项目名，解析成唯一项目；
+            歧义或未知显式报错（不猜当前项目）。
         query: ``search`` 的**字面**检索词（不做正则解释）。
         glob: ``search`` 的路径过滤（如 ``decisions/*.md``；空 = 整库）。
         limit: ``search`` 的结果条数上限（``0`` = 默认 20）。
@@ -153,8 +164,8 @@ async def _handler(
             locales.t("knowledge.tool_unknown_action", action=(action or "(empty)")),
         )
 
-    pid = (project or "").strip()
-    if not pid:
+    ref = (project or "").strip()
+    if not ref:
         # 🔴 不猜项目：CWD / 团队知识库都不是「这个项目的知识库」
         return _error(
             ERROR_PROJECT_REQUIRED,
@@ -162,17 +173,58 @@ async def _handler(
             action=name,
         )
 
+    # 项目引用解析（docs/design/project-kb-search.md §十）：接受内部 id / project_key /
+    # 项目名 —— 统一走 ``flow/projects.py::resolve_project_ref``（全仓唯一解析点：
+    # 三种形态同时比对，歧义 fail closed，未知 ≠「项目存在但没建库」）。
+    resolved = resolve_project_ref(ref)
+    if resolved.outcome == PROJECT_REF_AMBIGUOUS:
+        return _error(
+            ERROR_PROJECT_AMBIGUOUS,
+            locales.t(
+                "knowledge.tool_project_ambiguous",
+                project=ref,
+                count=len(resolved.candidates),
+            ),
+            action=name,
+            project=ref,
+            candidates=[_candidate(p) for p in resolved.candidates],
+        )
+    if resolved.project is None:
+        return _error(
+            ERROR_PROJECT_NOT_FOUND,
+            locales.t("knowledge.tool_project_not_found", project=ref),
+            action=name,
+            project=ref,
+        )
+    pid = resolved.project.id
+
     if name == "view":
-        return _view(pid, locales)
-    return _search(pid, query, glob, limit, context, locales)
+        return _view(pid, locales, project_ref=ref)
+    return _search(pid, query, glob, limit, context, locales, project_ref=ref)
 
 
-def _view(project_id: str, locales: LocaleManager) -> str:
+def _candidate(project: Any) -> dict[str, str]:
+    """歧义候选（机器可读，足以让调用方自己改对）—— id / name / project_key."""
+    return {
+        "id": str(getattr(project, "id", "") or ""),
+        "name": str(getattr(project, "name", "") or ""),
+        "project_key": str(getattr(project, "project_key", "") or ""),
+    }
+
+
+def _view(project_id: str, locales: LocaleManager, *, project_ref: str = "") -> str:
     """``view`` —— 入口 MOC + 机器事实（各自失败各自进 ``warnings``）."""
+    echoed_ref = project_ref or project_id
     try:
         root = kb_search.resolve_kb_root(project_id=project_id)
     except kb_search.KnowledgeError as exc:
-        return _error(ERROR_KB_UNAVAILABLE, str(exc), action="view", project=project_id)
+        return _error(
+            ERROR_KB_UNAVAILABLE,
+            str(exc),
+            action="view",
+            project=project_id,
+            project_ref=echoed_ref,
+        )
 
     warnings: list[str] = []
     doc: kb_search.ProjectDoc | None = None
@@ -192,6 +244,7 @@ def _view(project_id: str, locales: LocaleManager) -> str:
         "status": STATUS_OK if not warnings else (STATUS_PARTIAL if loaded else STATUS_ERROR),
         "action": "view",
         "project": project_id,
+        "project_ref": echoed_ref,
         "root": str(root),
         "project_md": doc.as_dict() if doc is not None else None,
         "facts": facts,
@@ -214,8 +267,11 @@ def _search(
     limit: int,
     context: int,
     locales: LocaleManager,
+    *,
+    project_ref: str = "",
 ) -> str:
     """``search`` —— 全文检索（命中必须带 ``path`` + ``line`` + ``snippet``）."""
+    echoed_ref = project_ref or project_id
     text = (query or "").strip()
     if not text:
         return _error(
@@ -223,6 +279,7 @@ def _search(
             locales.t("knowledge.tool_query_required"),
             action="search",
             project=project_id,
+            project_ref=echoed_ref,
         )
     globs = (path_glob or "").strip() or None
     # 模型偶尔把数字写成字符串（"5"）—— 解析不了就按缺省走，不因为一个类型偏差
@@ -246,11 +303,18 @@ def _search(
             root=root,
         )
     except kb_search.KnowledgeError as exc:
-        return _error(ERROR_KB_UNAVAILABLE, str(exc), action="search", project=project_id)
+        return _error(
+            ERROR_KB_UNAVAILABLE,
+            str(exc),
+            action="search",
+            project=project_id,
+            project_ref=echoed_ref,
+        )
     return _json({
         "status": STATUS_OK,
         "action": "search",
         "project": project_id,
+        "project_ref": echoed_ref,
         "root": str(root),
         "query": text,
         "glob": globs or "",
@@ -275,21 +339,26 @@ knowledge: dict[str, Any] = {
     "description": (
         "读**某个项目**已有知识库的只读入口 · Read-only entry to a project's "
         "knowledge base (one tool, two actions).\n\n"
-        "ACTION view: 按 project id 加载入口文件 PROJECT.md 与机器事实 facts.yaml。"
+        "ACTION view: 按项目引用（id / 项目 KEY / 项目名均可）加载入口文件 PROJECT.md 与"
+        "机器事实 facts.yaml。"
         "入口有 2000 token 硬上限：超限/缺失时对应字段为 null，原因写进 warnings"
         "（不返回半截入口）。\n"
-        "ACTION search: 按 project id + query 做**字面**全文检索（中文两字词可命中），"
+        "ACTION search: 按项目引用 + query 做**字面**全文检索（中文两字词可命中），"
         "可选 glob 过滤路径、limit 限条数、context 定上下文行数；每条命中都带 "
         "path + line + snippet（引用必须能指回原文，不许说「文档里提到过」）。\n\n"
         "🔒 只读：不写知识库、不建目录、不改 project_kb 绑定；建成知识库要人显式确认"
         "（workspace 工具的 knowledge 落点写候选知识，见 inbox）。\n"
-        "❗ 不猜项目：没有 project id、或该项目没建知识库 ⇒ 直接报错，绝不拿当前目录"
-        "或团队知识库顶替项目知识库。\n"
+        "❗ 不猜项目：没有 project、引用不存在或同时命中多个项目 ⇒ 直接报错"
+        "（project_required / project_not_found / project_ambiguous，后者带候选清单），"
+        "绝不拿当前目录或团队知识库顶替项目知识库。项目存在但没建库才是 "
+        "knowledge_unavailable。"
         "⚙️ 灰度门禁：knowledge.enabled 关着时本工具不读任何文件，直接返回 "
         "error=knowledge_disabled（开开关后再调）。\n"
         "Read-only: never writes the KB, never creates directories, never touches the "
-        "project_kb binding. It never guesses a project: no project id, or no KB bound "
-        "to that project, is an error — the CWD and the team knowledge base are NOT "
+        "project_kb binding. Accepts a project id, project_key or project name (resolved "
+        "to one project; ambiguous references fail closed with candidates). It never "
+        "guesses a project: no project, an unknown reference, or a reference matching "
+        "several projects is an error — the CWD and the team knowledge base are NOT "
         "substitutes for a project KB."
     ),
     "input_schema": {
@@ -305,8 +374,10 @@ knowledge: dict[str, Any] = {
             "project": {
                 "type": "string",
                 "description": (
-                    "项目 id（必填；先用 project_list 查）· Project id (required; "
-                    "find it with project_list) —— 不接受项目名，也不猜当前项目"
+                    "项目引用（必填）：项目 id、项目 KEY（如 XL）或项目名 —— 解析为唯一"
+                    "项目后读它的知识库；歧义或未知会显式报错（先用 project_list 查）· "
+                    "Project reference (required): internal id, project_key or name; "
+                    "resolved to one project (ambiguous/unknown ⇒ explicit error)"
                 ),
             },
             "query": {

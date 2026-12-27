@@ -728,7 +728,9 @@ knowledge:
   no_curator_notice: "该项目还没有指定知识库整理者：候选知识只进不出，已积压 {pending} 条。请指派整理者，或在配置里指定整理者智能体。"
   # 只读入口（knowledge/tool.py · 查看 / 检索）：两个动作都只读。错误文案直接说
   # 该修什么；本工具不猜项目 —— 当前目录与团队知识库都**不是**项目知识库的替身。
-  tool_project_required: "必须给项目编号：本工具不猜当前项目，也不拿当前目录或团队知识库顶替项目知识库。"
+  tool_project_required: "必须给项目（项目 id、项目编号或项目名均可）：本工具不猜当前项目，也不拿当前目录或团队知识库顶替项目知识库。"
+  tool_project_not_found: "项目不存在：{project} —— 按项目 id、项目编号、项目名都没找到。这不是「项目还没建知识库」：先确认项目引用，再重试。"
+  tool_project_ambiguous: "项目引用 {project} 同时匹配 {count} 个项目，无法确定要读哪一个 —— 请改用完整项目 id 重试（候选见返回体）。"
   tool_query_required: "检索动作必须给检索词，不能为空。"
   tool_unknown_action: "未知动作：{action}。可选「查看」（加载入口文件与事实表）或「检索」（全文检索）。"
   tool_kb_unreadable: "知识库目录在，但入口文件与事实表都读不出来：{details}"

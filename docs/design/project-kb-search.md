@@ -143,14 +143,25 @@ databases: [{engine: "sqlite", path: "data/example.db"}]
 - `partial` —— 有 `warnings`，但仍有东西可读（**入口超 2000 token / 缺失**就在这里：
   `project_md=null`，事实表照常给）；
 - `error` —— 什么都没读到或调用非法，带机器码 `error` + 可读 `message`
-  （`project_required` / `query_required` / `unknown_action` / `knowledge_unavailable` /
-  `kb_unreadable`）。
+  （`project_required` / `project_not_found` / `project_ambiguous` / `query_required` /
+  `unknown_action` / `knowledge_unavailable` / `kb_unreadable`）。
+
+**项目引用（#255）**：`project` 接受**内部 id / `project_key` / 项目名**（如
+`project-1a2b3c4d` / `PAY` / `示例项目`），由 `flow/projects.py::resolve_project_ref`
+（全仓唯一解析点）解析成唯一项目后，才用它去查 `project_kb`。三种形态**同时**比对：
+
+- 恰好命中一个 ⇒ 用规范 id 走 KB 解析，返回体带 `project`（规范 id）与 `project_ref`（调用方原文）；
+- 命中多个不同项目（跨形态撞名 / 脏数据）⇒ `project_ambiguous` + `candidates`
+  （`id` / `name` / `project_key`），**绝不**替调用方挑一个；
+- 三种都没命中 ⇒ `project_not_found`（"不是项目"，**不**邀请建库）；
+- 项目存在但没 `project_kb` 行 / 目录不存在 ⇒ 仍是 `knowledge_unavailable`
+  （"项目存在但没建库"）。两类拒绝**不混用**同一提示。
 
 三条硬边界：
 
 - **只读**：模块里只有 `resolve_kb_root` / `load_project_md` / `load_facts` /
   `search_project` 四个调用，没有任何写盘原语（`tests/test_kb_tool.py` 用 AST 守）；
-- **不猜项目**：`project` 必填；未建库 / 目录不存在 ⇒ 报错，**不回落**当前目录，
+- **不猜项目**：`project` 必填；未知 / 歧义 / 未建库 / 目录不存在 ⇒ 各自报错，**不回落**当前目录，
   也不拿团队知识库顶替 —— 猜错等于把别人的知识当本项目的答案；
 - **不给半截**：超限入口整份拒绝（截断后的 MOC 会缺索引条目，读它的人以为自己看全了）。
 
@@ -168,6 +179,7 @@ python -m shepherd.locales check
 - 超时 ⇒ 空列表；`rg` 缺失 ⇒ 降级扫描，与 rg 路径的 `(path, line)` 逐条一致；
 - `PROJECT.md` 超限 ⇒ 拒绝加载 + 告警，检索仍然可用；
 - `facts.yaml` 形状不对 ⇒ 明确报错；未知分区保留；
-- 按 `project_id` 能找到绑定库；未建库 ⇒ 本地化提示（不自动建库）；
+- 按 `project_id`（以及 `project_key` / 项目名引用）能找到绑定库；未建库 ⇒ 本地化提示
+  （不自动建库）；未知引用 ⇒ `project_not_found`；歧义引用 ⇒ `project_ambiguous` + 候选；
 - 工具层：`view` / `search` 各一条正向用例，入口超限与缺失各一条降级用例，
   加「跑完目录树逐文件不变 + `project_kb` 绑定不变」的只读判据。

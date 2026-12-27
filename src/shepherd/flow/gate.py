@@ -1165,11 +1165,13 @@ def policy_view(
 def resolve_project_id(
     ref: str | None, *, conn: sqlite3.Connection | None = None, path: str | None = None
 ) -> str | None:
-    """项目 **id 或 name** ⇒ id（只读；``projects`` 表不存在 / 查不到 / 读失败 ⇒ ``None``）。
+    """项目 **id / project_key / name** ⇒ id（只读；``projects`` 表不存在 / 查不到 /
+    歧义 / 读失败 ⇒ ``None``）。
 
-    为什么在这里：开闸写的是 ``gate_policy.project_id``，而人记得的是项目**名**。
-    让 CLI 自己拼 ``SELECT`` 就等于给「项目怎么查」造第二份实现（``flow/projects.py``
-    已有一份，但它会 ``ensure_schema`` —— 读状态时**不该建库**）。这里只读、不建。
+    解析统一走 ``flow/projects.py::resolve_project_ref``（全仓唯一解析点，传 ``conn``
+    即不 ``ensure_schema`` —— 读状态时**不该建库**；表不存在它按 ``not_found`` 处理）。
+    为什么只读、不建：开闸写的是 ``gate_policy.project_id``，而人记得的是项目的
+    KEY / 名；让 CLI 自己拼 ``SELECT`` 就等于给「项目怎么查」造第二份实现。
     """
     raw = str(ref or "").strip()
     if not raw:
@@ -1178,10 +1180,10 @@ def resolve_project_id(
     try:
         if conn is None or not guard.has_table(conn, "projects"):
             return None
-        row = conn.execute("SELECT id FROM projects WHERE id = ?", (raw,)).fetchone()
-        if row is None:
-            row = conn.execute("SELECT id FROM projects WHERE name = ?", (raw,)).fetchone()
-        return str(row[0] or "") if row is not None else None
+        from shepherd.flow import projects as _projects
+
+        found = _projects.resolve_project_ref(raw, conn=conn).project
+        return str(found.id or "") if found is not None else None
     except Exception:
         return None
     finally:

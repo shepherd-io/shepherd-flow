@@ -737,7 +737,9 @@ knowledge:
   # Read-only entry (knowledge/tool.py · view / search): both actions only read.
   # Errors name what to fix; the tool never guesses a project — the current
   # directory and the team knowledge base are NOT substitutes for a project KB.
-  tool_project_required: "A project id is required (project=...). This tool does not guess the current project, and neither the current directory nor the team knowledge base substitutes for a project knowledge base."
+  tool_project_required: "A project is required (project=...): an internal project id, a project_key or a project name. This tool does not guess the current project, and neither the current directory nor the team knowledge base substitutes for a project knowledge base."
+  tool_project_not_found: "No such project: {project} — no project matches that id, project_key or name. This is NOT a missing knowledge base; look the reference up with project_list and retry."
+  tool_project_ambiguous: "The project reference {project} matches {count} different projects, so it is ambiguous — retry with the full project id (candidates are listed in this response)."
   tool_query_required: "The search action needs a search term; it cannot be empty."
   tool_unknown_action: "Unknown action: {action}. Use view (load PROJECT.md and the fact table) or search (full-text search)."
   tool_kb_unreadable: "The knowledge base exists, but neither PROJECT.md nor facts.yaml could be read: {details}"

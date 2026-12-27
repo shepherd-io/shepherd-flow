@@ -3246,21 +3246,12 @@ def _handle_automation(args) -> int:
         return conn
 
     def _resolve_project_id(conn, ref: str) -> str | None:
-        """在**同一个连接**上按 id 或 name 解析项目（``--db`` 口径一致，不回落默认库）。"""
-        import sqlite3
+        """在**同一个连接**上按 id / project_key / name 解析项目（唯一解析点；
+        ``--db`` 口径一致，不回落默认库）."""
+        from .flow import projects as project_mod
 
-        key = str(ref or "").strip()
-        if not key:
-            return None
-        try:
-            row = conn.execute("SELECT id FROM projects WHERE id = ?", (key,)).fetchone()
-            if row is None:
-                row = conn.execute(
-                    "SELECT id FROM projects WHERE name = ?", (key,)
-                ).fetchone()
-        except sqlite3.Error:
-            return None
-        return str(row["id"]) if row is not None else None
+        found = project_mod.resolve_project_ref(ref, conn=conn).project
+        return found.id if found is not None else None
 
     def _sole_owner_uid_on(conn, project_id: str) -> str:
         """同一个库里的唯一 owner uid（0 个或多个 ⇒ 空串，不猜谁在操作）。"""
