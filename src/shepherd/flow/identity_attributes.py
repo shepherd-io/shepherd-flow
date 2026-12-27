@@ -31,8 +31,11 @@ from shepherd.flow import field_selection
 SCOPE_WRITE = "identity:attributes:write"
 #: 集成 scope：允许 ``source='idp-sync'``（app 主体；同时持有时优先）。
 SCOPE_SYNC = "identity:attributes:sync"
+#: 集成 scope：允许读**全局身份目录** ``GET /v1/identities``（0.7.3 · #425；只读，
+#: 不是写权 —— :func:`scope_source` 不认它）。
+SCOPE_DIRECTORY = "identity:directory:read"
 #: identity 属性相关的 app scope 闭集（精确匹配，大小写敏感）。
-IDENTITY_APP_SCOPES: tuple[str, ...] = (SCOPE_WRITE, SCOPE_SYNC)
+IDENTITY_APP_SCOPES: tuple[str, ...] = (SCOPE_WRITE, SCOPE_SYNC, SCOPE_DIRECTORY)
 
 # ── 稳定错误码 / reason（对外与 §9.5.3 同码；reason 只作细分）──────────────
 
@@ -43,6 +46,9 @@ CODE_ATTRIBUTE_SOURCE_CONFLICT = cf.ATTRIBUTE_SOURCE_CONFLICT
 
 REASON_IDENTITY_ATTRIBUTE_FORBIDDEN = "identity_attribute_forbidden"
 REASON_IDENTITY_ATTRIBUTES_SCOPE_REQUIRED = "identity_attributes_scope_required"
+#: 全局身份目录 ``GET /v1/identities`` 的拒绝细分（0.7.3 · #425）：人类 / agent /
+#: 无 scope 的 app / 缺 ``app_profiles`` 表一律同码（不区分「你是不是 app」）。
+REASON_IDENTITY_DIRECTORY_SCOPE_REQUIRED = "identity_directory_scope_required"
 REASON_UNKNOWN_FIELD = "custom_field_not_found"
 REASON_FIELD_ARCHIVED = "field_archived"
 REASON_APPLIES_TO_MISMATCH = "applies_to_mismatch"
@@ -280,6 +286,56 @@ def _shared_project_members(
         except (IndexError, sqlite3.Error):
             continue
     return out
+
+
+def last_seen_visible(
+    *,
+    caller_uid: Any,
+    target_uid: Any,
+    caller_kind: Any = "",
+    target_kind: Any = "",
+    target_status: Any = "active",
+    binding: Any = None,
+    flow_conn: sqlite3.Connection | None = None,
+    shared_project: bool | None = None,
+    has_directory_scope: bool = False,
+    is_platform_admin: bool = False,
+) -> bool:
+    """``last_seen_at`` 的可见判据（0.7.3 · #425，§6.4.4）——「给值」返回 ``True``。
+
+    以下任一成立 ⇒ 可见（否则 ``None`` 投影）：
+
+    - 本人 / 目标是 agent 且调用者是它的 active owner —— 复用 :func:`is_identity_owner`
+      （与 #386 昵称写权同一口径）；
+    - 调用者持 ``identity:directory:read``（全局目录的消费者）；
+    - 调用者与目标共享至少一个 active 项目 —— :func:`_shared_project_members` 同一条
+      SQL（批量调用方可先算好传入 ``shared_project``，避免 N+1）；
+    - 进程内 platform-admin（CLI 读；HTTP 没有这个通道）。
+
+    **停用身份 ⇒ 不可见**（``target_status != 'active'``，与 §9.2「目标停用按缺失」
+    同口径）。本 helper 只决定「交不交出值」，不参与任何授权判定。
+    """
+    caller = _text(caller_uid)
+    target = _text(target_uid)
+    if not caller or not target:
+        return False
+    if _text(target_status).lower() != "active":
+        return False
+    if is_platform_admin or has_directory_scope:
+        return True
+    if is_identity_owner(
+        caller,
+        target,
+        caller_kind=caller_kind,
+        target_kind=target_kind,
+        binding=binding,
+    ):
+        return True
+    if shared_project is not None:
+        return bool(shared_project)
+    if flow_conn is None:
+        return False
+    return target in _shared_project_members(flow_conn, caller, [target])
 
 
 def visible_identity_fields(

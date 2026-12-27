@@ -277,7 +277,9 @@ def test_item_shape_is_the_identity_projection_plus_project_role(world):
     ):
         item = by_uid[uid]
         assert item["project_role"] == role
-        assert "last_seen_at" not in item, "本卡不做 last_seen_at"
+        # 0.7.3 · #425：投影恒带 last_seen_at_ms（不再是「恒不带」的年代）
+        assert "last_seen_at_ms" in item
+        assert "last_seen_at" not in item
 
     # 已开通的 agent：与点读投影逐键相同（+ project_role）
     agent_item = dict(by_uid[AGENT])
@@ -655,10 +657,12 @@ def test_contract_declares_the_route_and_write_method_is_405_read_only(world):
     assert names == {"projectId", "kind", "status"}
     assert refs == {"Cursor", "Limit"}
 
-    # 🔴 契约里没有 last_seen_at 字段（本卡明确不做活跃时间）
+    # 0.7.3 · #425：投影的「最近露面」字段叫 `last_seen_at_ms`（恒定键、进 required）；
+    # 旧名（裸 `last_seen_at`）从不在契约里，口径见 §6.4.1
     projection = document["components"]["schemas"]["IdentityProjection"]
     assert "last_seen_at" not in projection["properties"]
-    assert "last_seen_at" not in projection.get("required", [])
+    assert "last_seen_at_ms" in projection["properties"]
+    assert "last_seen_at_ms" in projection.get("required", [])
 
     page_schema = document["components"]["schemas"]["ProjectIdentityPage"]
     assert page_schema["properties"]["items"]["items"]["$ref"].endswith("/ProjectIdentity")
@@ -699,10 +703,12 @@ def test_existing_identity_read_surfaces_are_unchanged(world):
     assert [item["uid"] for item in resolved.payload["identities"]] == [AGENT, GHOST]
     assert resolved.payload["identities"][1]["exists"] is False
 
-    # 整库集合路由不存在（没有 GET /v1/identities）
+    # 0.7.3 · #425：整库目录路由已存在，但只对持 `identity:directory:read` 的 app 开放
+    # —— 人类 owner（非 app）调用 ⇒ 403 forbidden（reason 与「无 scope 的 app」逐字相同）
     whole = world.get("/v1/identities", token=tokens["owner"])
-    assert whole.status == 404, whole.payload
-    assert whole.payload["details"]["reason"] == "unknown_route"
+    assert whole.status == 403, whole.payload
+    assert whole.payload["code"] == "forbidden"
+    assert whole.payload["details"]["reason"] == "identity_directory_scope_required"
 
     # 空项目（无成员）⇒ 空页
     world.add_project("prj-empty", name="空项目", project_key="IDEE")

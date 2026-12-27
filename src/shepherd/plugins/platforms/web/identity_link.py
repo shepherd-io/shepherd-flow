@@ -37,7 +37,7 @@ from typing import Any
 
 from shepherd.feishu import resolve_feishu_base
 from shepherd.feishu_credentials import resolve_feishu_credentials
-from shepherd.identity_store import BindingConflict, IdentityStore
+from shepherd.identity_store import BindingConflict, IdentityStore, touch_last_seen
 from shepherd.uid_res import UIDRes
 
 logger = logging.getLogger(__name__)
@@ -230,6 +230,8 @@ async def ensure_uid(
             return ""
         current = str(row["uid"] or "")
         if current:
+            # 0.7.3 · #425：已有 uid 的登录照旧要盖 last_seen_at（幂等返回不等于不露面）。
+            touch_last_seen(current)
             return current
 
         identity_id = str(row["identity_id"] or "")
@@ -246,6 +248,8 @@ async def ensure_uid(
                 "有" if identity_id else "无",
                 "有" if union_id else "无",
             )
+        # 0.7.3 · #425：拿到 uid = 这个人露面，盖 last_seen_at（与是否本次写入列无关）。
+        touch_last_seen(uid)
         return uid
     except Exception as exc:  # noqa: BLE001 - 身份解析失败不许挡登录
         logger.warning(
