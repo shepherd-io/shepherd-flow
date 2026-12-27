@@ -471,9 +471,7 @@ paths:
         #442 identity attributes（全局属性 + 全局定义；设计口径见
         `docs/design/custom-fields.md` §9，**本节即该设计的契约草案**）。
 
-        ⚠️ **契约已登记、实现未落**（Stage 2 设计定稿 D2 于 2026-12-27 登记）：命中 ⇒ 稳定
-        501 `not_implemented`（`details.operation=get_identity_attributes`）。鉴权仍先于
-        一切（未认证 ⇒ 401，不是 501）。
+        已落地（M6）：实现见 `src/shepherd/flow/identity_attributes.py`。
 
         - 鉴权：任意已认证主体（与 `GET /v1/identities/{uid}` 同级；不按项目 / kind 裁剪，
           裁剪在可见性层）。
@@ -510,11 +508,6 @@ paths:
                     additionalProperties:
                       $ref: "#/components/schemas/IdentityAttributeValue"
         "401": {$ref: "#/components/responses/Unauthorized"}
-        "501":
-          description: 实现未落（not_implemented；details.operation=get_identity_attributes）
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/Error"}
     put:
       tags: [ownership]
       summary: 写 / 清除某个身份的全局属性（#442；source 由主体推导，不由请求体自报）
@@ -522,9 +515,9 @@ paths:
         #442 identity attributes 写面（设计口径见 `docs/design/custom-fields.md` §9.3 / §9.4；
         **本节即该设计的契约草案**）。
 
-        ⚠️ **契约已登记、实现未落**（Stage 2 设计定稿 D2 于 2026-12-27 登记）：命中 ⇒ 稳定
-        501 `not_implemented`（`details.operation=set_identity_attributes`）。鉴权与传输层
-        校验（415 / 400 / `Idempotency-Key`）仍先于 501。
+        已落地（M6）：实现见 `flow/identity_attributes.py::write_attributes`（命令层
+        `commands.set_identity_attributes`；CLI 管理员 override 入口
+        `shepherd identity attribute set`）。
 
         写权与 `source`（**完全由主体推导**，请求体没有 `source` 字段）：
         - 本人（`caller == {uid}`）或目标 agent 的 active owner（human，或本人凭据）⇒
@@ -638,11 +631,6 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "409":
           description: 版本 / source 优先级 / 幂等冲突（version_conflict / attribute_source_conflict / idempotency_mismatch）
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/Error"}
-        "501":
-          description: 实现未落（not_implemented；details.operation=set_identity_attributes）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}

@@ -58,6 +58,8 @@ FULL_PROJECTION_KEYS = {
     "owner_uid",
     "owner_display_name",
     "owner_nickname",
+    # 0.7.1 · #442 M6：投影恒带 attributes（只值，不带元数据）
+    "attributes",
 }
 #: ``exists:false`` 最小投影的键（形状恒定）。
 MINIMAL_PROJECTION_KEYS = {
@@ -69,6 +71,7 @@ MINIMAL_PROJECTION_KEYS = {
     "owner_display_name",
     "owner_nickname",
     "nickname",
+    "attributes",
 }
 
 

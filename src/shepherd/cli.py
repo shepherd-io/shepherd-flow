@@ -786,6 +786,51 @@ def _parse_args():
         help="identity.db 路径（默认 SHEPHERD_IDENTITY_DB / $SHEPHERD_HOME/data/identity.db）",
     )
 
+    # 0.7.1 · #442 M6 · identity 全局属性 / 集成 scope（进程内管理员入口）
+    idn_parser = subparsers.add_parser(
+        "identity",
+        help="Identity attributes / app scopes — 身份全局属性与集成 scope（管理员入口）",
+    )
+    idn_sub = idn_parser.add_subparsers(dest="identity_action")
+
+    idn_attr = idn_sub.add_parser(
+        "attribute", help="identity 全局属性 · Identity attributes"
+    )
+    idn_attr_sub = idn_attr.add_subparsers(dest="identity_attribute_action")
+    idn_attr_set = idn_attr_sub.add_parser(
+        "set",
+        help="管理员 override 写 / 清除一个 identity 属性（进程内，恒 override=true）· Set",
+    )
+    idn_attr_set.add_argument("uid", help="目标身份 uid · Target uid")
+    idn_attr_set.add_argument("--key", dest="field_key", required=True, help="字段 key · Field key")
+    idn_attr_set.add_argument(
+        "--value", default=None, help="JSON 值（字符串要带引号）· JSON value"
+    )
+    idn_attr_set.add_argument(
+        "--clear", action="store_true", help="清除该字段值（与 --value 二选一）· Clear"
+    )
+    idn_attr_set.add_argument(
+        "--expected-revision", dest="expected_revision", type=int, default=None,
+        help="期望当前 revision（给了就做丢失更新防护）· Expected revision",
+    )
+    idn_attr_set.add_argument(
+        "--reason", required=True, help="必填：为什么 override（写进审计事件，≤500）· Reason"
+    )
+
+    idn_scope = idn_sub.add_parser(
+        "app-scope", help="app 集成 scope 运营入口 · App integration scopes"
+    )
+    idn_scope_sub = idn_scope.add_subparsers(dest="identity_app_scope_action")
+    idn_scope_set = idn_scope_sub.add_parser(
+        "set",
+        help="完整替换某 app 的 identity 属性 scope（--scopes '' = 收回）· Replace scopes",
+    )
+    idn_scope_set.add_argument("uid", help="app uid · App uid")
+    idn_scope_set.add_argument(
+        "--scopes", required=True,
+        help="逗号分隔 scope（身份属性闭集：identity:attributes:write / identity:attributes:sync；空串 = 收回）",
+    )
+
     # soul subcommand — 框架内置 SOUL 的**只读**查看入口
     # 「人能看，改不了」：写保护在 security/self_guard.py（souls/*.md = 铁底线），
     # 本入口只有 list / show —— 没有任何写入形态。
@@ -3616,6 +3661,194 @@ def _handle_automation(args) -> int:
     return 2
 
 
+def _handle_identity(args) -> int:
+    """``identity`` 子命令 · Identity attributes / app scopes（#442 · M6）。
+
+    两个入口都是**进程内管理员入口**（§9.3.4）：操作者证明复用
+    ``profile_cli.operator.resolve_operator`` + ``owner_claim._require_proven_admin``
+    （``kind=admin`` ∧ ``proven`` ∧ ``role=platform-admin``）；无 ``--by``。
+    """
+    action = getattr(args, "identity_action", None)
+    if action == "attribute":
+        if getattr(args, "identity_attribute_action", None) == "set":
+            return _handle_identity_attribute_set(args)
+        print("Error: missing identity action (attribute set)", file=sys.stderr)
+        return 2
+    if action == "app-scope":
+        if getattr(args, "identity_app_scope_action", None) == "set":
+            return _handle_identity_app_scope_set(args)
+        print("Error: missing identity action (app-scope set)", file=sys.stderr)
+        return 2
+    print("Error: missing identity action (attribute|app-scope)", file=sys.stderr)
+    return 2
+
+
+def _identity_operator_and_credential():
+    """resolve_operator + 证明 + profile→uid 映射 ⇒ ``(operator, credential, conn)`` 或 ``(None, exit_code)``。
+
+    没有 ``--by``：操作者 uid 只能由 ``subjects.resolve_identity(operator.profile)`` 解析；
+    不确定 ⇒ fail closed（``operator_identity_unresolved``，退出码 3）。
+    """
+    from .flow import owner_claim as claim_mod
+    from .flow import subjects
+    from .flow import db as flow_db
+    from .flow import _sqlite_guard as guard
+    from .paths import get_shepherd_home
+    from .profile_cli.operator import resolve_operator
+
+    operator = resolve_operator(get_shepherd_home())
+    try:
+        claim_mod._require_proven_admin(operator)
+    except claim_mod.OwnerClaimError as exc:
+        print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+        return None, int(exc.exit_code)
+
+    conn = flow_db._connect()
+    try:
+        resolution = subjects.resolve_identity(operator.profile, conn=conn)
+        if not resolution.ok or not resolution.uid:
+            print(
+                "Error: [operator_identity_unresolved] 操作者身份映射不确定（fail closed）："
+                f"profile={operator.profile!r} status={resolution.status} "
+                f"via={resolution.via} {resolution.detail}".rstrip(),
+                file=sys.stderr,
+            )
+            guard.close_quietly(conn)
+            return None, 3
+        account = subjects.resolve_account(resolution.uid, conn=conn)
+        if account is None or not account.status_known:
+            print(
+                "Error: [operator_identity_unresolved] 操作者身份映射不确定（fail closed）："
+                f"profile={operator.profile!r} → uid={resolution.uid} 查不到账号状态",
+                file=sys.stderr,
+            )
+            guard.close_quietly(conn)
+            return None, 3
+    except Exception:
+        guard.close_quietly(conn)
+        raise
+    credential = subjects.Credential(uid=resolution.uid)
+    return (operator, credential, conn), 0
+
+
+def _identity_operator_payload(operator) -> dict:
+    """写进 override / app-scope 审计事件的 operator 证明字段（§9.6）。"""
+    return {
+        "operator_profile": operator.profile,
+        "operator_unit": operator.unit,
+        "operator_proven": bool(operator.proven),
+        "operator_proof": operator.detail,
+    }
+
+
+def _handle_identity_attribute_set(args) -> int:
+    """``shepherd identity attribute set`` —— 管理员 override 入口（§9.3.4）。
+
+    恒 ``override=True``；``--reason`` 必填（缺 ⇒ ``reason_required``）；值 / 清除
+    二选一；仍走字段活跃性、类型约束与 ``--expected-revision``。
+    """
+    import json
+    import uuid
+
+    from .flow import commands as flow_commands
+    from .flow import _sqlite_guard as guard
+
+    reason = (getattr(args, "reason", "") or "").strip()
+    if not reason:
+        print(
+            f"Error: [{flow_commands.CODE_REASON_REQUIRED}] --reason 必填（会写进审计事件）",
+            file=sys.stderr,
+        )
+        return 2
+    has_value = getattr(args, "value", None) is not None
+    clear = bool(getattr(args, "clear", False))
+    if has_value == clear:
+        print("Error: [invalid_argument] --value 与 --clear 必须二选一", file=sys.stderr)
+        return 2
+    if clear:
+        value = None
+    else:
+        try:
+            value = json.loads(args.value)
+        except (TypeError, ValueError):
+            print(f"Error: [invalid_argument] --value 不是合法 JSON：{args.value!r}", file=sys.stderr)
+            return 2
+
+    resolved, code = _identity_operator_and_credential()
+    if resolved is None:
+        return code
+    operator, credential, conn = resolved
+    key = (args.field_key or "").strip()
+    expected = (
+        {key: int(args.expected_revision)}
+        if getattr(args, "expected_revision", None) is not None
+        else None
+    )
+    try:
+        result = flow_commands.set_identity_attributes(
+            credential,
+            uid=(args.uid or "").strip(),
+            attributes={key: value},
+            expected_revisions=expected,
+            override=True,
+            reason=reason,
+            request_id=f"cli:{uuid.uuid4()}",
+            idempotency_key="",
+            operator=_identity_operator_payload(operator),
+            conn=conn,
+        )
+    finally:
+        guard.close_quietly(conn)
+    if not result.ok:
+        print(
+            f"Error: [{result.code}] {result.data.get('message', result.code)}",
+            file=sys.stderr,
+        )
+        return 2 if int(result.http_status or 0) < 500 else 1
+    entry = (result.data.get("attributes") or {}).get(key) or {}
+    print(
+        f"ok uid={(args.uid or '').strip()} key={key} override=true"
+        f" changed={'true' if result.data.get('changed') else 'false'}"
+        f" revision={entry.get('revision', 0)}"
+    )
+    return 0
+
+
+def _handle_identity_app_scope_set(args) -> int:
+    """``shepherd identity app-scope set`` —— 写 ``app_profiles.scopes`` + 审计事件（§9.3.3）。"""
+    import uuid
+
+    from .flow import commands as flow_commands
+    from .flow import _sqlite_guard as guard
+
+    resolved, code = _identity_operator_and_credential()
+    if resolved is None:
+        return code
+    operator, credential, conn = resolved
+    try:
+        result = flow_commands.set_identity_app_scopes(
+            credential,
+            uid=(args.uid or "").strip(),
+            scopes=(args.scopes or ""),
+            operator=_identity_operator_payload(operator),
+            request_id=f"cli:{uuid.uuid4()}",
+            conn=conn,
+        )
+    finally:
+        guard.close_quietly(conn)
+    if not result.ok:
+        print(
+            f"Error: [{result.code}] {result.data.get('message', result.code)}",
+            file=sys.stderr,
+        )
+        return 2 if int(result.http_status or 0) < 500 else 1
+    print(
+        f"ok uid={result.data.get('uid', '')} scopes={','.join(result.data.get('scopes') or [])}"
+        f" before={','.join(result.data.get('before') or [])}"
+    )
+    return 0
+
+
 def _handle_subcommand(args) -> int | None:
     """Handle subcommands that don't need the agent event loop.
 
@@ -3641,6 +3874,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_automation(args)
     if args.command == "ownership":
         return _handle_ownership(args)
+    if args.command == "identity":
+        return _handle_identity(args)
     if args.command == "soul":
         return _handle_soul(args)
     if args.command == "workspace":
