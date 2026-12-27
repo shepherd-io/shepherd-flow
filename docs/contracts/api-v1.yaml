@@ -775,6 +775,12 @@ paths:
           恒等于存储的 `state` / false。`lazy`：保留 0.6.0 之前的懒清理行为（下一个
           触碰任务的命令把过租 active 行落 `expired` 并解锁任务）。切换设置不改写存量
           active 行（不把已过租的行落 expired，也不复活 expired 行）。
+        - `sprint_mode` —— `off`（默认，0.7.2 · 迁移 070）：项目未启用 Sprint —— 所有
+          Sprint 写命令（`create` / `update` / `start` / `close` 与 `PUT|DELETE
+          /v1/issues/{issueId}/sprint`）一律 403 `sprint_disabled`；**读面不分叉**
+          （Sprint 列表 / 详情 / 计数 / Issue 详情摘要照常返回既有数据）；`on`：显式
+          opt-in。切换**不删除、不改写**任何既有数据（已有 `active` Sprint 仍是
+          `active`，重新 `on` 后原样继续使用）。缺列 / 脏值读侧兜底为 `off`。
 
 
         body 至少给一个字段，白名单之外 ⇒ 400 `unknown_body_field`；与当前值全部相同 ⇒
@@ -897,6 +903,16 @@ paths:
           schema:
             type: string
             description: "按业务线分类过滤（0.4.0 · #267）；空 = 不过滤"
+        - name: sprint_id
+          in: query
+          schema:
+            type: string
+            description: >-
+              0.7.2 · 迁移 070 · 按 Sprint 归属过滤（**原生参数，不走 `field.*`**）。
+              空 = 不过滤；只匹配有效成员关系（`removed_at_ms IS NULL`）；未知 `sprint_id` ⇒
+              空页（不 404）；不按项目开关 `sprint_mode` 分叉（`off` 项目恒空页）。非空时
+              追加到 cursor scope（`:sp=<sprint_id>`）⇒ 换过滤条件旧游标 400
+              `invalid_cursor`；为空时 scope 字符串一字不改（旧游标继续有效）。
         - name: include
           in: query
           schema: {type: string}
@@ -1625,6 +1641,257 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/IssueTargetVersionResult"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /v1/projects/{projectId}/sprints:
+    get:
+      tags: [read]
+      summary: 项目 Sprint 列表（时间承诺轴；含成员计数与进度）
+      description: >-
+        0.7.2 · 迁移 070（design `version-and-sprint.md` §八）。排序固定
+        `active → planned → closed`，同状态内按 `starts_at_ms`、`sequence`、`sprint_id`。
+        每项带 `counts` / `progress`（读侧实时计算，不存会过期的列）+ 项目级
+        `unassigned_count`（还没有 Sprint 的未归档 Issue 数）。**读面不分叉**：项目开关
+        `sprint_mode=off` 也照常返回既有数据（不按开关隐藏 / 不 403）。未声明的 query
+        参数 ⇒ 400 `invalid_argument`（`details.reason=unknown_parameter`）；缺表
+        （未迁移的老库）⇒ 空页 + 0（不报错）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: state
+          in: query
+          schema:
+            type: string
+            enum: [planned, active, closed]
+            description: 不传 = 全部；active → planned → closed 排序
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SprintPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    post:
+      tags: [delivery]
+      summary: 建项目 Sprint（一律从 planned 开始；sprint:manage）
+      description: >-
+        0.7.2 · 迁移 070。`name` 必填且项目内唯一（重名 ⇒ 400 `invalid_argument`，
+        `details.reason=duplicate_sprint_name`）；时间窗 `ends_at_ms >= starts_at_ms`
+        （违反 ⇒ 400，`details.reason=invalid_sprint_window`）；`goal` 可空。项目开关
+        `sprint_mode=off` ⇒ 403 `sprint_disabled`。未知 body 字段 ⇒ 400
+        `unknown_body_field`。权限 `sprint:manage`（maintainer 及以上）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SprintCreateInput"}
+      responses:
+        "201":
+          description: 已创建（state=planned）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SprintResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /v1/projects/{projectId}/sprints/{sprintId}:
+    get:
+      tags: [read]
+      summary: 单个项目 Sprint（含成员计数与进度）
+      description: >-
+        0.7.2 · 迁移 070。Sprint 不在该项目 / 不存在 ⇒ 404 `sprint_not_found`（不区分，
+        不泄露别的项目是否有这个 Sprint）。权限 `sprint:read`（reporter 及以上）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: sprintId
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sprint"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    patch:
+      tags: [delivery]
+      summary: 改 Sprint 计划字段（name / goal / 时间窗；状态只走 start/close）
+      description: >-
+        0.7.2 · 迁移 070。只认 `name` / `goal` / `starts_at_ms` / `ends_at_ms` /
+        `clear_starts_at_ms` / `clear_ends_at_ms`；`state` / `closed_at_ms` /
+        `closed_by` / `close_reason` 等未声明字段 ⇒ 400 `unknown_body_field`。
+        `If-Match` 必填（不符当前 `revision` ⇒ 409 `sprint_conflict`，
+        `details.current_revision`）。`closed` 的 Sprint 只读 ⇒ 409 `sprint_closed`。
+        同时给值与 clear ⇒ 400 `invalid_argument`。权限 `sprint:manage`。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: sprintId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SprintUpdateInput"}
+      responses:
+        "200":
+          description: 已更新（同值也返回 200，不写事件）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SprintResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /v1/projects/{projectId}/sprints/{sprintId}/start:
+    post:
+      tags: [delivery]
+      summary: 启动 Sprint（planned → active；同项目最多一个 active）
+      description: >-
+        0.7.2 · 迁移 070。只允许 `planned → active`：已经是 `active` ⇒ 200
+        `changed=false`（幂等，不写事件）；`closed` ⇒ 409 `sprint_closed`；同项目已有别的
+        `active` ⇒ 409 `sprint_state_conflict`（`details.current_sprint_id` 指向占用者）；
+        并发两个 `start` 由部分唯一索引 `idx_ps_one_active` 兜底，失败方拿同一个 409。
+        状态不按时间自动跳（到了 `starts_at_ms` 也要有人显式启动）。`If-Match` 必填
+        （乐观锁）；权限 `sprint:manage`；项目开关 `off` ⇒ 403 `sprint_disabled`。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: sprintId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: 已启动（或已 active ⇒ changed=false）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SprintResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /v1/projects/{projectId}/sprints/{sprintId}/close:
+    post:
+      tags: [delivery]
+      summary: 关闭 Sprint（时间窗收口；不是发布 / 归档；有未完成成员需 force + reason）
+      description: >-
+        0.7.2 · 迁移 070。允许 `planned → closed` 与 `active → closed`；已经 `closed` ⇒
+        200 `changed=false`（保留首次 `closed_at_ms` / `closed_by`）。守卫：有效成员里还有
+        未完成 Issue（`status NOT IN ('done','archived')` 且未软删；`resolved` 不算完成）⇒
+        409 `sprint_has_open_issues`（`details.open_issue_count`）；`force=true` 必须同时给
+        非空 `reason`（否则 400 `invalid_argument`、`details.reason=close_reason_required`）。
+        **关闭不批量移除成员关系**（`removed_at_ms` 保持 `NULL`）。`If-Match` 必填
+        （乐观锁）；权限 `sprint:manage`；项目开关 `off` ⇒ 403 `sprint_disabled`。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: sprintId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SprintCloseInput"}
+      responses:
+        "200":
+          description: 已关闭（或已 closed ⇒ changed=false）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SprintResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /v1/issues/{issueId}/sprint:
+    put:
+      tags: [delivery]
+      summary: 设置 Issue 的 Sprint（按 Issue 所属项目查 Sprint；换 Sprint 保留历史）
+      description: >-
+        0.7.2 · 迁移 070。按 **Issue 所属项目**查 Sprint（同项目不匹配 / 不存在 ⇒ 404
+        `sprint_not_found`，不泄露别的项目是否有这个 Sprint）；Sprint 已 `closed` ⇒ 409
+        `sprint_closed`；Issue 已归档 ⇒ 409 `issue_archived`；项目开关 `off` ⇒ 403
+        `sprint_disabled`（先判成员与角色，再判开关）。已经是当前 Sprint ⇒ 200
+        `changed=false`（不写新行、不写事件）；换 Sprint：旧行写 `removed_at_ms` /
+        `removed_by` + 新增一行，写事件 `issue.sprint_changed`。部分唯一索引
+        `idx_is_one_active` 兜底并发。权限 `issue:set_sprint`（developer 及以上）。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/IssueSprintInput"}
+      responses:
+        "200":
+          description: 已设置（或已是当前 Sprint ⇒ changed=false）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueSprintResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+    delete:
+      tags: [delivery]
+      summary: 清空 Issue 的 Sprint（写 removed_at；历史关系保留）
+      description: >-
+        0.7.2 · 迁移 070。没有有效成员 ⇒ 200 `changed=false`；否则写 `removed_at_ms` /
+        `removed_by` 并写事件 `issue.sprint_changed`（`to` 为空串）。已关闭 Sprint 的成员
+        关系仍可清空（清的是 Issue 的当前归属）。项目开关 `off` ⇒ 403 `sprint_disabled`。
+        权限 `issue:set_sprint`。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 已清空（原本没有 Sprint 也返回 200）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueSprintResult"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {$ref: "#/components/responses/Conflict"}
@@ -8315,6 +8582,15 @@ components:
             - version_state_conflict
             - version_has_open_issues
             - version_release_blocked
+            # 0.7.2 · §8.5 · 已归档 Issue 不能改 Sprint / 目标版本
+            - issue_archived
+            # 0.7.2 · 迁移 070 · Sprint（与 Version 同一档，码名换成 sprint_*）
+            - sprint_not_found
+            - sprint_disabled
+            - sprint_closed
+            - sprint_state_conflict
+            - sprint_has_open_issues
+            - sprint_conflict
             - issue_batch_count_mismatch
             - task_has_delivery
             # 0.6.0 · #411：同项目跨 Issue 移动 Task
@@ -9132,6 +9408,12 @@ components:
           description: >-
             0.6.0 · #408：项目级 claim 租约过期开关 —— `off`（默认，claim 不因租约到期
             被隐式转 `expired`）/ `lazy`（保留 0.6.0 之前的懒清理行为）。
+        sprint_mode:
+          type: string
+          enum: [off, on]
+          description: >-
+            0.7.2 · 迁移 070：项目级 Sprint 开关 —— `off`（默认，Sprint 写命令 403
+            `sprint_disabled`；读面不分叉）/ `on`（显式 opt-in）。切换不改写既有数据。
         review_required:
           type: boolean
           description: >-
@@ -9160,6 +9442,7 @@ components:
         - auto_resolve_on_last_task
         - claim_identity
         - claim_lease_expiry
+        - sprint_mode
         - changed
       properties:
         id: {type: string}
@@ -9175,6 +9458,7 @@ components:
         auto_resolve_on_last_task: {type: boolean}
         claim_identity: {type: string, enum: [agent, owner]}
         claim_lease_expiry: {type: string, enum: [off, lazy]}
+        sprint_mode: {type: string, enum: [off, on]}
         changed: {type: boolean}
         created_at_ms: {type: integer}
 
@@ -9433,6 +9717,148 @@ components:
         ends_at_ms: {type: [integer, "null"]}
         released_at_ms: {type: [integer, "null"]}
 
+    Sprint:
+      type: object
+      description: >-
+        项目 Sprint（时间承诺轴；0.7.2 · 迁移 070）。`state` 只有 planned/active/closed，
+        只由显式 `start` / `close` 迁移（不按时间自动跳）；`closed_at_ms` / `closed_by` /
+        `close_reason` 是关闭事实，不是发布事实（Sprint 没有 release 语义）。
+        `counts` / `progress` 由读侧实时计算（不存会过期的列）。
+      properties:
+        sprint_id: {type: string, description: "spr-xxxxxxxx"}
+        project_id: {type: string}
+        name: {type: string, description: 项目内唯一展示名}
+        goal: {type: string, description: 承诺目标（可空）}
+        state:
+          type: string
+          enum: [planned, active, closed]
+          description: planned=未开始 / active=当前 / closed=已关闭（只读）
+        sequence: {type: integer, description: 项目内稳定排序}
+        starts_at_ms:
+          type: [integer, "null"]
+          description: 计划开始时间（UTC epoch 毫秒）；null = 未排期
+        ends_at_ms:
+          type: [integer, "null"]
+          description: 计划结束时间；null = 未排期；不得早于 starts_at_ms
+        closed_at_ms:
+          type: [integer, "null"]
+          description: 关闭事实时间；独立可空
+        closed_by:
+          type: string
+          description: 关闭操作者 uid；空串 = 未关闭
+        close_reason:
+          type: string
+          description: 强关必填的原因；空串 = 正常关闭 / 未关闭
+        created_by: {type: string}
+        created_at_ms: {type: integer}
+        updated_at_ms: {type: integer}
+        revision: {type: integer}
+        counts:
+          type: object
+          description: 有效成员 Issue 按状态计数；resolved 是等待验收，不算完成
+          properties:
+            open: {type: integer}
+            in_progress: {type: integer}
+            resolved: {type: integer}
+            done: {type: integer}
+            archived: {type: integer, description: 单列，不计入完成率分母}
+            other: {type: integer, description: 历史未知状态的防御位}
+        progress:
+          type: object
+          properties:
+            done: {type: integer}
+            total: {type: integer, description: 非归档成员总数}
+            percent: {type: integer, description: done / total 四舍五入；total=0 时为 0}
+
+    SprintPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Sprint"}
+        unassigned_count:
+          type: integer
+          description: 项目内还没有 Sprint 的未归档、未软删 Issue 数（看板 backlog 桶）
+
+    SprintSummary:
+      type: object
+      description: >-
+        Issue 列表 / 详情里的 Sprint 摘要（issue_sprints 有效成员关系投影；同一份投影
+        供列表批量取与详情单取，缺表 ⇒ null）。
+      properties:
+        sprint_id: {type: string}
+        name: {type: string}
+        state: {type: string, enum: [planned, active, closed]}
+        starts_at_ms: {type: [integer, "null"]}
+        ends_at_ms: {type: [integer, "null"]}
+        goal: {type: string}
+
+    SprintCreateInput:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: {type: string, description: 项目内唯一；必填}
+        goal: {type: string, description: 承诺目标（可空）}
+        starts_at_ms: {type: [integer, "null"], description: 计划开始（UTC 毫秒）}
+        ends_at_ms: {type: [integer, "null"], description: 计划结束；不得早于 starts_at_ms}
+
+    SprintUpdateInput:
+      type: object
+      additionalProperties: false
+      description: >-
+        只改计划字段；状态只走 start/close（`state` / `closed_at_ms` / `closed_by` /
+        `close_reason` 不在 PATCH 白名单里：传 ⇒ 400 `unknown_body_field`）。
+        时间窗用显式 `clear_starts_at_ms` / `clear_ends_at_ms` 清空；同一请求里同时给值
+        又给 clear ⇒ 400 `invalid_argument`。
+      properties:
+        name: {type: string}
+        goal: {type: string}
+        starts_at_ms: {type: [integer, "null"]}
+        ends_at_ms: {type: [integer, "null"]}
+        clear_starts_at_ms: {type: boolean}
+        clear_ends_at_ms: {type: boolean}
+
+    SprintCloseInput:
+      type: object
+      additionalProperties: false
+      description: >-
+        关闭 Sprint 的可选参数。`force=true` 时必须同时给非空 `reason`（否则 400
+        `invalid_argument`，`details.reason=close_reason_required`）。
+      properties:
+        force:
+          type: boolean
+          description: 守卫未满足时强制关闭；必须同时给非空 reason
+        reason:
+          type: string
+          description: 强制关闭原因（写入 `close_reason`；非强制时可省略）
+
+    SprintResult:
+      type: object
+      description: Sprint 写命令（create / update / start / close）的统一回执。
+      properties:
+        sprint: {$ref: "#/components/schemas/Sprint"}
+        changed:
+          type: boolean
+          description: true = 本次写入；false = 幂等读回（已 active / 已 closed / 同值，不写事件）
+
+    IssueSprintInput:
+      type: object
+      required: [sprint_id]
+      additionalProperties: false
+      properties:
+        sprint_id: {type: string, description: 目标 Sprint（必须属于该 Issue 的项目）}
+
+    IssueSprintResult:
+      type: object
+      properties:
+        issue_id: {type: string}
+        sprint:
+          oneOf:
+            - $ref: "#/components/schemas/SprintSummary"
+            - type: "null"
+        changed: {type: boolean}
+
     Issue:
       type: object
       properties:
@@ -9619,6 +10045,16 @@ components:
             - $ref: "#/components/schemas/IssueTargetVersion"
             - type: "null"
           description: 目标版本摘要；没有 ⇒ null（不伪造「未分配」对象）
+        sprint_id:
+          type: string
+          description: >-
+            0.7.2 · 迁移 070 · 当前 Sprint id（`issue_sprints` 有效成员关系投影）；
+            空串 = 未分配。字段**恒存在**（不因项目开关 `sprint_mode` 缺字段）。
+        sprint:
+          oneOf:
+            - $ref: "#/components/schemas/SprintSummary"
+            - type: "null"
+          description: Sprint 摘要（与列表投影同源，一页一条 SQL，不做 N+1）；未分配 ⇒ `null`。
         updated_at_ms: {type: integer}
         created_at_ms: {type: integer}
         gates:

@@ -65,6 +65,8 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "issue:comment": "reporter",
     # 版本读：项目成员都能看目标版本与进度
     "version:read": "reporter",
+    # 0.7.2 · Sprint 读（§8.7）：与 version:read 同档 —— 项目成员都能看 Sprint 与进度
+    "sprint:read": "reporter",
     # developer
     "task:read_own": "developer",
     "task:claim": "developer",
@@ -75,6 +77,8 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "agent_branch:env": "developer",
     # Issue 关联目标版本：改的是工作项的计划归属，与交付同档
     "issue:set_target_version": "developer",
+    # 0.7.2 · Issue 关联 Sprint（§8.7）：与 issue:set_target_version 同档
+    "issue:set_sprint": "developer",
     # Issue 内容 / 类型编辑（#43 + #47）：创建 / 描述写错时**开发者自己能改**，
     # 不必删了重建（删了会丢编号、事件与绑定）。与「交付」同档而不是 maintainer：
     # 编辑的是自己写下的字，不是别人的活。换人仍是 ``issue:assign``（maintainer）。
@@ -113,6 +117,8 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "acceptance:verdict": "maintainer",
     # 版本创建 / 修改 / 启动 / 归档：与派发、验收同档
     "version:manage": "maintainer",
+    # 0.7.2 · Sprint 建 / 改 / 启动 / 关闭：与 version:manage 同档（独立 grant 作用域）
+    "sprint:manage": "maintainer",
     # 036 阶段 4 · 联调 Gate：Flow 角色上的 Integrator（**不是**完成确认人）。
     # 与验收同档（maintainer）：判的是「多角色产出能不能协同工作」，不是自己的活。
     "issue:gate_decide": "maintainer",

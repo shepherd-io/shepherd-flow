@@ -46,12 +46,15 @@ from shepherd.flow import phase_graph
 from shepherd.flow import status_policy
 from shepherd.flow import subjects as subject_store
 from shepherd.flow import subscriptions as subscription_policy
+from shepherd.flow import sprints as sprint_store
 from shepherd.flow import versions as version_store
 
 #: 读动作名（与 ``authz.ACTION_MIN_ROLE`` 对应）。
 ACTION_PROJECT_READ = "project:read"
 ACTION_ISSUE_READ = "issue:read"
 ACTION_VERSION_READ = "version:read"
+#: 0.7.2 · 迁移 070 · Sprint 读（§8.7）：与 version:read 同档（reporter 及以上）
+ACTION_SPRINT_READ = "sprint:read"
 ACTION_STORY_READ = ACTION_ISSUE_READ  # 兼容别名（deprecated）
 
 
@@ -266,6 +269,7 @@ def _issue_row(
     row: Any,
     primary_flow: dict[str, Any] | None = None,
     target_version: dict[str, Any] | None = None,
+    sprint: dict[str, Any] | None = None,
     *,
     include_content: bool = False,
     conn: sqlite3.Connection | None = None,
@@ -349,6 +353,9 @@ def _issue_row(
             str(target_version.get("version_id") or "") if target_version else ""
         ),
         "target_version": target_version,
+        # 0.7.2 · 迁移 070 · Sprint 归属（§8.5）：字段**恒存在**；未分配 ⇒ ``""`` / None。
+        "sprint_id": str(sprint.get("sprint_id") or "") if sprint else "",
+        "sprint": sprint,
         # 054（0.4.0）· Issue 级门禁槽位与策略覆盖（design §五 的 0.4.0 追加投影）。
         # 老库缺列 ⇒ 空串 / ``inherit``（读面不猜、不回填）。
         "reviewer_uid": _text("reviewer_uid"),
@@ -1170,6 +1177,65 @@ def get_version(
     return version_store.version_row(row, counts.get(str(row["version_id"] or "")))
 
 
+# ── /v1/projects/{id}/sprints（0.7.2 · 迁移 070 · §8.5）────────────────────
+
+def list_sprints(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    state: str | None = None,
+) -> dict[str, Any]:
+    """项目 Sprint 列表（每项带 ``counts`` / ``progress`` + 「未分配」桶）。
+
+    排序固定「active → planned → closed」，同状态内按 ``starts_at_ms``、
+    ``sequence``、``sprint_id``。缺表（未迁移）/ 旧库 ⇒ 空页 + 0，不报错。
+    """
+    state_filter = str(state or "").strip()
+    if state_filter and state_filter not in sprint_store.SPRINT_STATES:
+        raise errors.invalid_argument("invalid_sprint_state", state=state_filter)
+    if not guard.has_table(conn, "project_sprints"):
+        return {"items": [], "unassigned_count": 0}
+    params: list[Any] = [project_id]
+    clause = ""
+    if state_filter:
+        clause = " AND state = ?"
+        params.append(state_filter)
+    rows = conn.execute(
+        "SELECT * FROM project_sprints WHERE project_id = ?" + clause +
+        " ORDER BY CASE state"
+        "   WHEN 'active' THEN 0 WHEN 'planned' THEN 1 ELSE 2 END,"
+        "   CASE WHEN starts_at_ms IS NULL THEN 1 ELSE 0 END,"
+        "   starts_at_ms, sequence, sprint_id",
+        tuple(params),
+    ).fetchall()
+    counts = sprint_store.counts_for(
+        conn, project_id, [str(row["sprint_id"] or "") for row in rows]
+    )
+    return {
+        "items": [
+            sprint_store.sprint_row(row, counts.get(str(row["sprint_id"] or "")))
+            for row in rows
+        ],
+        "unassigned_count": sprint_store.unassigned_count(conn, project_id),
+    }
+
+
+def get_sprint(
+    conn: sqlite3.Connection, project_id: str, sprint_id: str
+) -> dict[str, Any] | None:
+    """单个 Sprint（含 counts / progress）。不存在 / 不属于该项目 ⇒ ``None``。"""
+    if not guard.has_table(conn, "project_sprints"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM project_sprints WHERE project_id = ? AND sprint_id = ?",
+        (project_id, sprint_id),
+    ).fetchone()
+    if row is None:
+        return None
+    counts = sprint_store.counts_for(conn, project_id, [str(row["sprint_id"] or "")])
+    return sprint_store.sprint_row(row, counts.get(str(row["sprint_id"] or "")))
+
+
 # ── /v1/projects/{id}/stories ────────────────────────────────────────────
 
 def list_issues(
@@ -1181,6 +1247,7 @@ def list_issues(
     issue_type: str | None = None,
     target_version_id: str | None = None,
     business_line_key: str | None = None,
+    sprint_id: str | None = None,
     cursor: str | None = None,
     limit: Any = pagination.LIMIT_DEFAULT,
     action: str = ACTION_STORY_READ,
@@ -1207,6 +1274,9 @@ def list_issues(
     # 056（0.4.0 · 卡 8 / #267）：按业务线分类过滤（空 = 不过滤）。进 scope ⇒ 换过滤条件
     # 后游标失效（不会把两个过滤集的翻页位置串起来）。
     branch_filter = (business_line_key or "").strip()
+    # 0.7.2 · Sprint 归属过滤（§8.5）：原生参数，不走 ``field.*``；空 = 不过滤。
+    # 只匹配有效成员关系（``removed_at_ms IS NULL``）；未知 ``sprint_id`` ⇒ 空页（不 404）。
+    sprint_filter = (sprint_id or "").strip()
     role = role_in_project(conn, uid, project_id) if (include_fields or field_query) else ""
     try:
         plan = field_query_store.build_plan(
@@ -1220,6 +1290,10 @@ def list_issues(
     except field_query_store.FieldQueryError as exc:
         raise errors.ApiError(code=exc.code, http_status=400, details=dict(exc.details)) from exc
     legacy_scope = f"stories:{project_id}:{status_filter}:{target_filter}:{branch_filter}:{uid}"
+    # 0.7.2 · Sprint 过滤进 cursor scope（§8.5）：**为空时 scope 字符串一字不改**
+    # （SQL、排序、旧游标全部兼容）；非空 ⇒ 追加 ``:sp=<sprint_id>``。
+    if sprint_filter:
+        legacy_scope = f"{legacy_scope}:sp={sprint_filter}"
     if plan.active:
         # §4.4：过滤指纹 + 排序指纹 + 查看者 + **项目字段选择版本**（选择变了旧游标失效）。
         scope = (
@@ -1266,6 +1340,14 @@ def list_issues(
             "               AND iv.relation = 'target' AND iv.removed_at_ms IS NULL)"
         )
         status_params.append(target_filter)
+    if sprint_filter:
+        # 0.7.2 · Sprint 归属过滤：只认有效成员关系（removed_at_ms IS NULL）。
+        status_clause += (
+            " AND EXISTS (SELECT 1 FROM issue_sprints isp"
+            "             WHERE isp.issue_id = s.id AND isp.sprint_id = ?"
+            "               AND isp.removed_at_ms IS NULL)"
+        )
+        status_params.append(sprint_filter)
     filter_clause = "".join(f" AND ({sql})" for sql, _ in plan.where)
     params: list[Any] = [
         *plan.join_params,
@@ -1307,6 +1389,8 @@ def list_issues(
     targets = version_store.target_versions_for(
         conn, [str(row["id"] or "") for row in rows]
     )
+    # 0.7.2 · 迁移 070 · Sprint 摘要：一页一条 SQL（缺表 ⇒ 空映射 ⇒ 恒为空值）。
+    sprints = sprint_store.sprints_for(conn, [str(row["id"] or "") for row in rows])
     # 0.7.1 · #260 M3 · ``include=fields``：一页一次批量取（不逐行 N+1）。
     field_maps = (
         field_value_store.value_map_for_entities(
@@ -1325,6 +1409,7 @@ def list_issues(
             row,
             primaries.get(str(row["id"] or "")),
             targets.get(str(row["id"] or "")),
+            sprints.get(str(row["id"] or "")),
             conn=conn,
         )
         if include_fields:
@@ -1510,6 +1595,7 @@ def resolve_issues(
 
     primaries = _primary_flows_for(conn, visible_ids)
     targets = version_store.target_versions_for(conn, visible_ids)
+    sprints = sprint_store.sprints_for(conn, visible_ids)
 
     # 0.7.1 · #260 M3：与 list_issues 同源的字段可见性/解码（每个项目一次批量取值）。
     field_maps: dict[str, dict[str, Any]] = {}
@@ -1601,6 +1687,7 @@ def resolve_issues(
             row,
             primaries.get(issue_id),
             targets.get(issue_id),
+            sprints.get(issue_id),
             conn=None,
             available_actions=_actions_for(row),
             gate_fields=gate_fields_by_id.get(issue_id, {}),
@@ -1695,6 +1782,11 @@ def get_issue(
         str(detail["target_version"].get("version_id") or "")
         if detail["target_version"]
         else ""
+    )
+    # 0.7.2 · 迁移 070 · Sprint 摘要（与列表投影同一份 sprints_for，缺表 ⇒ None / ""）
+    detail["sprint"] = sprint_store.sprint_for(conn, resolved)
+    detail["sprint_id"] = (
+        str(detail["sprint"].get("sprint_id") or "") if detail["sprint"] else ""
     )
     # 036：绑定历史 + 主 Flow 投影一起给出 —— 调用方不必自己从历史里猜主次。
     binding_rows = _select_binding_rows(conn, resolved)

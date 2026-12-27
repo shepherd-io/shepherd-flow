@@ -197,6 +197,11 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec(
         "GET", "/v1/projects/{projectId}/versions/{versionId}", "project_version_detail"
     ),
+    #: 0.7.2 · 迁移 070 · Sprint（时间承诺轴，与 Version 交付轴分开）：只读列表 + 详情。
+    RouteSpec("GET", "/v1/projects/{projectId}/sprints", "project_sprints"),
+    RouteSpec(
+        "GET", "/v1/projects/{projectId}/sprints/{sprintId}", "project_sprint_detail"
+    ),
     RouteSpec("GET", "/v1/projects/{projectId}/stories", "project_stories"),
     #: 0.7.2 · Issue 按 ID 批量只读解析（**读路由**，不走写侧审批 / 幂等）：
     #: ``{"issue_ids": [...], "include"?: "fields"}`` → ``{"items", "missing_ids"}``。
@@ -529,6 +534,38 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "DELETE",
         "/v1/issues/{issueId}/target-version",
         "clear_target_version",
+        body_required=False,
+    ),
+    # 0.7.2 · 迁移 070 · 项目 Sprint 写面（§8.5）：建 / 改计划字段 / start / close。
+    RouteSpec(
+        "POST", "/v1/projects/{projectId}/sprints", "create_sprint", body_required=True
+    ),
+    RouteSpec(
+        "PATCH",
+        "/v1/projects/{projectId}/sprints/{sprintId}",
+        "update_sprint",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/sprints/{sprintId}/start",
+        "start_sprint",
+        body_required=False,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/projects/{projectId}/sprints/{sprintId}/close",
+        "close_sprint",
+        body_required=False,
+    ),
+    # Issue 的 Sprint 归属：PUT 设置、DELETE 清空；换 Sprint 保留历史关系。
+    RouteSpec(
+        "PUT", "/v1/issues/{issueId}/sprint", "set_sprint", body_required=True
+    ),
+    RouteSpec(
+        "DELETE",
+        "/v1/issues/{issueId}/sprint",
+        "clear_sprint",
         body_required=False,
     ),
     # #28 P2a · 归属请求 / 确认 / 拒绝（revoke 与 owner 反查留 P2b）。
@@ -1310,6 +1347,38 @@ class ApiApp:
                 return _json(
                     200,
                     reads.list_versions(
+                        conn,
+                        params.get("projectId", ""),
+                        state=_single(query, "state"),
+                    ),
+                )
+            if spec.handler in ("project_sprints", "project_sprint_detail"):
+                # 0.7.2 · 迁移 070 · Sprint 读面（§8.5）：sprint:read（reporter 及以上）。
+                # 读面不分叉：项目开关 off 也照常返回既有数据（不 403、不藏）。
+                self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_SPRINT_READ,
+                )
+                if spec.handler == "project_sprint_detail":
+                    _reject_unknown(query, ())
+                    sprint = reads.get_sprint(
+                        conn,
+                        params.get("projectId", ""),
+                        params.get("sprintId", ""),
+                    )
+                    if sprint is None:
+                        raise errors.ApiError(
+                            code=errors.CODE_SPRINT_NOT_FOUND, http_status=404
+                        )
+                    return _json(200, sprint)
+                _reject_unknown(query, ("state",))
+                return _json(
+                    200,
+                    reads.list_sprints(
                         conn,
                         params.get("projectId", ""),
                         state=_single(query, "state"),
@@ -4373,6 +4442,8 @@ class ApiApp:
                     "type",
                     "target_version_id",
                     "business_line_key",
+                    # 0.7.2 · 迁移 070 · Sprint 归属过滤（原生参数，不走 field.*；§8.5）
+                    "sprint_id",
                     "include",
                     "sort",
                 ),
@@ -4394,6 +4465,8 @@ class ApiApp:
                 issue_type=_single(query, "type"),
                 target_version_id=_single(query, "target_version_id"),
                 business_line_key=_single(query, "business_line_key"),
+                # 0.7.2 · 迁移 070 · Sprint 过滤：空值不过滤；非空进 cursor scope
+                sprint_id=_single(query, "sprint_id"),
                 cursor=cursor,
                 limit=limit,
                 secret=self.config.cursor_secret,
@@ -6272,6 +6345,8 @@ class ApiApp:
             claim_lease_expiry=(
                 body["claim_lease_expiry"] if "claim_lease_expiry" in body else None
             ),
+            # 0.7.2 · 迁移 070 · 项目 Sprint 开关（§8.3：off 默认 / on 显式 opt-in）
+            sprint_mode=body["sprint_mode"] if "sprint_mode" in body else None,
             request_id=request.request_id,
             idempotency_key=request.idempotency_key,
             path=self.config.resolved_db_path(),
@@ -6301,6 +6376,8 @@ class ApiApp:
                 "auto_resolve_on_last_task": bool(data.get("auto_resolve_on_last_task")),
                 "claim_identity": str(data.get("claim_identity") or "agent"),
                 "claim_lease_expiry": str(data.get("claim_lease_expiry") or "off"),
+                # 0.7.2 · 迁移 070 · 项目 Sprint 开关（off 默认）——读侧兜底，缺列/脏值 = off
+                "sprint_mode": str(data.get("sprint_mode") or "off"),
                 "changed": bool(data.get("changed")),
                 "created_at_ms": db_access.local_ms(str(data.get("created_at") or "")),
             },
@@ -7333,6 +7410,177 @@ class ApiApp:
         )
         return self._command_result(
             request, credential, result, ("issue_id", "target_version", "changed")
+        )
+
+    # ── 写操作（项目 Sprint · 0.7.2 · 迁移 070 · §8.4 / §8.5）────────────
+
+    def _require_sprint_if_match(self, request: WriteRequest) -> None:
+        """PATCH / start / close 的 ``If-Match`` 必填（乐观锁，§8.5）。
+
+        缺头 ⇒ 400 ``if_match_required``；头在、形状不合约 ⇒ 400 ``if_match_invalid``
+        （不当作 rev=0 —— 那会把「没看懂」变成「按旧版本覆盖」）。
+        """
+        if not request.if_match:
+            raise errors.invalid_argument("if_match_required", header="If-Match")
+        if request.expected_revision is None:
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+
+    def _create_sprint(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/projects/{projectId}/sprints`` —— 建 Sprint（201，一律 planned）。
+
+        body 闭集 ``{name, goal, starts_at_ms, ends_at_ms}``；未知字段 ⇒ 400
+        ``unknown_body_field``。权限 ``sprint:manage`` / 重名 / 时间窗 / 项目开关全在
+        命令层（:func:`shepherd.flow.commands.create_sprint`）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"name", "goal", "starts_at_ms", "ends_at_ms"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.create_sprint(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            name=_require_text(body, "name"),
+            goal=_optional_text(body, "goal"),
+            starts_at_ms=_optional_int(body, "starts_at_ms"),
+            ends_at_ms=_optional_int(body, "ends_at_ms"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, ("sprint", "changed"))
+
+    def _update_sprint(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/projects/{projectId}/sprints/{sprintId}`` —— 改计划字段。
+
+        只认 ``name`` / ``goal`` / ``starts_at_ms`` / ``ends_at_ms`` /
+        ``clear_starts_at_ms`` / ``clear_ends_at_ms``；``state`` / ``closed_at_ms`` /
+        ``closed_by`` / ``close_reason`` 等未知字段 ⇒ 400 ``unknown_body_field``。
+        ``If-Match`` 必填（乐观锁，不符当前 ``revision`` ⇒ 409 ``sprint_conflict``）；
+        ``closed`` 的 Sprint 只读 ⇒ 409 ``sprint_closed``。
+        """
+        body = dict(request.body or {})
+        allowed = {
+            "name",
+            "goal",
+            "starts_at_ms",
+            "ends_at_ms",
+            "clear_starts_at_ms",
+            "clear_ends_at_ms",
+        }
+        extra = sorted(set(body) - allowed)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        self._require_sprint_if_match(request)
+        result = flow_commands.update_sprint(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            sprint_id=request.path_params.get("sprintId", ""),
+            name=_require_text(body, "name") if "name" in body else None,
+            goal=_optional_text(body, "goal") if "goal" in body else None,
+            starts_at_ms=_optional_int(body, "starts_at_ms"),
+            ends_at_ms=_optional_int(body, "ends_at_ms"),
+            clear_starts_at_ms=_optional_bool(body, "clear_starts_at_ms"),
+            clear_ends_at_ms=_optional_bool(body, "clear_ends_at_ms"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, ("sprint", "changed"))
+
+    def _start_sprint(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../sprints/{sprintId}/start`` —— ``planned -> active``（唯一 active）。
+
+        ``If-Match`` 必填（乐观锁）；已 active ⇒ 200 ``changed=false``；
+        同项目已有别的 active ⇒ 409 ``sprint_state_conflict``（``details.current_sprint_id``）。
+        """
+        self._require_sprint_if_match(request)
+        result = flow_commands.start_sprint(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            sprint_id=request.path_params.get("sprintId", ""),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, ("sprint", "changed"))
+
+    def _close_sprint(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST .../sprints/{sprintId}/close`` —— 关闭（时间窗收口，不是发布 / 归档）。
+
+        body 可选闭集 ``{force, reason}``；有未完成成员且未 ``force`` ⇒ 409
+        ``sprint_has_open_issues``；``force=true`` 必须带非空 ``reason``（否则 400
+        ``close_reason_required``）。``If-Match`` 必填（乐观锁）；已 closed ⇒ 200
+        ``changed=false``（保留首次关闭事实）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"force", "reason"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        self._require_sprint_if_match(request)
+        result = flow_commands.close_sprint(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            sprint_id=request.path_params.get("sprintId", ""),
+            force=_optional_bool(body, "force"),
+            reason=_optional_text(body, "reason"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, ("sprint", "changed"))
+
+    def _set_sprint(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PUT /v1/issues/{issueId}/sprint`` —— 把 Issue 归到某个 Sprint（§8.4）。
+
+        body 闭集 ``{sprint_id}``；按 **Issue 所属项目**查 Sprint（跨项目 / 不存在 ⇒
+        404 ``sprint_not_found``，不泄露别的项目是否有这个 Sprint）。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - {"sprint_id"})
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        result = flow_commands.set_issue_sprint(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            sprint_id=_require_text(body, "sprint_id"),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(
+            request, credential, result, ("issue_id", "sprint", "changed")
+        )
+
+    def _clear_sprint(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``DELETE /v1/issues/{issueId}/sprint`` —— 清空 Issue 的 Sprint 归属。
+
+        没有有效成员 ⇒ 200 ``changed=false``；否则写 ``removed_at_ms`` / ``removed_by``
+        并写 ``issue.sprint_changed``（``to`` 为空串）。已关闭 Sprint 的成员关系仍可清空。
+        """
+        result = flow_commands.clear_issue_sprint(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(
+            request, credential, result, ("issue_id", "sprint", "changed")
         )
 
     # ── 拒绝与审计 ──────────────────────────────────────────────────────
@@ -9010,6 +9258,20 @@ _SUBSCRIPTION_CODES: frozenset[str] = frozenset(
     }
 )
 
+#: 0.7.2 · 迁移 070 · 项目 Sprint 的命令码（§8.5）：
+#: 404 ``sprint_not_found`` / 403 ``sprint_disabled`` / 409 ``sprint_closed`` /
+#: ``sprint_state_conflict`` / ``sprint_has_open_issues`` / ``sprint_conflict``。
+_SPRINT_CODES: frozenset[str] = frozenset(
+    {
+        flow_commands.CODE_SPRINT_NOT_FOUND,
+        flow_commands.CODE_SPRINT_DISABLED,
+        flow_commands.CODE_SPRINT_CLOSED,
+        flow_commands.CODE_SPRINT_STATE_CONFLICT,
+        flow_commands.CODE_SPRINT_HAS_OPEN_ISSUES,
+        flow_commands.CODE_SPRINT_CONFLICT,
+    }
+)
+
 #: 0.7.1 · #260 M2 · 自定义字段拒绝码（状态码取 ``commands._HTTP_STATUS``）：
 #: 400 校验失败（定义体 / 选择体 / 枚举形状）；404 / 400 ``unknown_field``；
 #: 409 冲突族（label 冲突 / 选项在用 / 值在用 / 类型锁定 / key 不可变 /
@@ -9358,6 +9620,17 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(
             code=code, http_status=flow_commands.http_status_for(code), details=details
         )
+    if code in _SPRINT_CODES:
+        # 0.7.2 · 迁移 070 · Sprint 码（404 sprint_not_found / 403 sprint_disabled /
+        # 409 sprint_closed / sprint_state_conflict / sprint_has_open_issues / sprint_conflict）
+        return errors.ApiError(
+            code=code,
+            http_status=int(result.http_status or flow_commands.http_status_for(code)),
+            details=details,
+        )
+    if code == flow_commands.CODE_ISSUE_ARCHIVED:
+        # 0.7.2 · §8.5：已归档 Issue 不能改 Sprint（与「改目标版本」同码同状态）
+        return errors.ApiError(code=code, http_status=409, details=details)
     # 批次 D：交付 / 验收资源不存在（404 与「不支持这个动作」严格区分）
     if code == flow_commands.CODE_DELIVERY_NOT_FOUND:
         return errors.ApiError(code=errors.CODE_DELIVERY_NOT_FOUND, http_status=404)
@@ -9565,6 +9838,13 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "release_version": ApiApp._release_version,
     "set_target_version": ApiApp._set_target_version,
     "clear_target_version": ApiApp._clear_target_version,
+    # 0.7.2 · 迁移 070 · Sprint（§8.5）
+    "create_sprint": ApiApp._create_sprint,
+    "update_sprint": ApiApp._update_sprint,
+    "start_sprint": ApiApp._start_sprint,
+    "close_sprint": ApiApp._close_sprint,
+    "set_sprint": ApiApp._set_sprint,
+    "clear_sprint": ApiApp._clear_sprint,
     # #128 项目成员管理
     "put_project_member": ApiApp._put_project_member,
     "delete_project_member": ApiApp._delete_project_member,

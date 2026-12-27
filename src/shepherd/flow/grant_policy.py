@@ -139,6 +139,9 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     # 版本是项目元数据：没有独立的 version:read 作用域，读版本归 project:read
     # （version:manage 管的是创建/启动/归档，不是读）。
     "version:read": "project:read",
+    # 0.7.2 · Sprint 读：与 version:read 同档（读 Sprint 归 project:read；
+    # sprint:manage 管的是建 / 改 / 启动 / 关闭，不是读）。
+    "sprint:read": "project:read",
     # ── developer 档：领活 / 交付 ──
     "task:read_own": "task:read_own",
     # 领任务与交交付都是「干活」本身
@@ -150,6 +153,8 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     "agent_branch:env": "task:work",
     # 改的是 Issue 的计划归属（内容字段），与写 Issue 同域
     "issue:set_target_version": "issue:write",
+    # 0.7.2 · Issue 关联 Sprint：与 issue:set_target_version 同域（改的是 Issue 的计划归属）
+    "issue:set_sprint": "issue:write",
     # 编辑 Issue 的 title / content / type（#43 + #47）—— 改的是 Issue 自己写下的
     # 内容，与写入同域；创建者本人这条并集由命令层判（见 update_issue），
     # 不在这里开新作用域：多一个作用域就多一条要显式授给存量智能体的债。
@@ -180,6 +185,9 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     "task:update_status": "task:manage",
     "delivery:reject": "task:manage",
     "version:manage": "version:manage",
+    # 0.7.2 · Sprint 管理：独立 grant 作用域（与 version:manage 同纪律：
+    # 列入 SELF_SCOPES 但不在默认授予里，智能体需显式授予）。
+    "sprint:manage": "sprint:manage",
     # 验收结论 / 联调 Gate / 绑定 Flow / 越闸都属于「管理任务流」的能力；
     # 它们不是人类专属的裁定权，而是 task:manage 这个显式授权的具体动作。
     # 把这几项直接写死 None 会静默收掉既有智能体的能力（P5a 只做「让授权生效」，
@@ -226,6 +234,8 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     # 0.3.0 S2b3：分支环境 verify / cleanup 与创建同域（有 owner 变体）
     "agent_branch:env": "task:work:owner",
     "issue:set_target_version": "issue:write:owner",
+    # 0.7.2 · Issue 关联 Sprint：owner 变体与 self 同域（issue:write:owner）
+    "issue:set_sprint": "issue:write:owner",
     # 编辑 Issue 内容：owner 变体与 self 同域（有 ``issue:write:owner`` 就够）
     "issue:update": "issue:write:owner",
     # own / assignee 条件动作：owner 变体与 self 同域（有 ``task:work:owner`` 就够）
@@ -243,6 +253,7 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     # 无 owner 变体 ⇒ 退回 self 作用域
     "project:read": "project:read",
     "version:read": "project:read",
+    "sprint:read": "project:read",
     "task:read": "task:manage",
     "task:dispatch": "task:manage",
     "issue:assign": "task:manage",
@@ -250,6 +261,7 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     "task:update_status": "task:manage",
     "delivery:reject": "task:manage",
     "version:manage": "version:manage",
+    "sprint:manage": "sprint:manage",
     "acceptance:accept": "task:manage",
     "acceptance:verdict": "task:manage",
     "issue:gate_decide": "task:manage",
@@ -285,6 +297,7 @@ SCOPE_MIN_ROLE: dict[str, str] = {
     "file:write": "developer",
     "task:manage": "maintainer",
     "version:manage": "maintainer",
+    "sprint:manage": "maintainer",
     "project:write": "maintainer",
     "issue:archive": "maintainer",
     # owner 组（``ownership.OWNER_SCOPES`` 6 项）：与同名 self 作用域同档

@@ -103,7 +103,7 @@ EVENT_ACTIONS = (
     "regrant",
 )
 
-#: 以智能体身份（self）可选的全部授权（11 项）。
+#: 以智能体身份（self）可选的全部授权（12 项）。
 SELF_SCOPES = (
     "issue:read",
     "issue:write",
@@ -114,6 +114,8 @@ SELF_SCOPES = (
     "file:write",
     "task:manage",
     "version:manage",
+    # 0.7.2 · Sprint 管理（独立作用域，与 version:manage 同纪律：不在 DEFAULT_SELF_GRANTS 里）
+    "sprint:manage",
     "project:write",
     "issue:archive",
 )

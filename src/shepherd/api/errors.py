@@ -91,8 +91,17 @@ CODE_FIELD_VALUE_NOT_ALLOWED = "field_value_not_allowed"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
+#: 0.7.2 · §8.5 · 已归档 Issue 不能再改 Sprint / 目标版本 ⇒ 409。
+CODE_ISSUE_ARCHIVED = "issue_archived"
 #: 064 · 版本发布被守卫拦下（目标 Issue 未全部 done / 完成门禁未解决）⇒ 409。
 CODE_VERSION_RELEASE_BLOCKED = "version_release_blocked"
+#: 0.7.2 · 迁移 070 · Sprint（§8.5 错误码）：与 Version 同一档，码名换成 sprint_*。
+CODE_SPRINT_NOT_FOUND = "sprint_not_found"
+CODE_SPRINT_DISABLED = "sprint_disabled"
+CODE_SPRINT_CLOSED = "sprint_closed"
+CODE_SPRINT_STATE_CONFLICT = "sprint_state_conflict"
+CODE_SPRINT_HAS_OPEN_ISSUES = "sprint_has_open_issues"
+CODE_SPRINT_CONFLICT = "sprint_conflict"
 #: 批量删除 Issue：`all=true` 的快照计数与事务内实际数不一致（有并发新建/删除）。
 CODE_ISSUE_BATCH_COUNT_MISMATCH = "issue_batch_count_mismatch"
 #: 物理删除被拒：Issue 有未被顶替的交付证据（只能归档或软删）。
@@ -518,9 +527,16 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_PROJECT_NOT_FOUND,
         CODE_VERSION_NOT_FOUND,
         CODE_VERSION_ARCHIVED,
+        CODE_ISSUE_ARCHIVED,
         CODE_VERSION_STATE_CONFLICT,
         CODE_VERSION_HAS_OPEN_ISSUES,
         CODE_VERSION_RELEASE_BLOCKED,
+        CODE_SPRINT_NOT_FOUND,
+        CODE_SPRINT_DISABLED,
+        CODE_SPRINT_CLOSED,
+        CODE_SPRINT_STATE_CONFLICT,
+        CODE_SPRINT_HAS_OPEN_ISSUES,
+        CODE_SPRINT_CONFLICT,
         # 0.6.0 · #407 M1c · 全局工作流配置
         CODE_INVALID_WORKFLOW_CONFIG,
         CODE_WORKFLOW_NOT_FOUND,
@@ -1517,6 +1533,12 @@ __all__ = [
     "CODE_PROJECT_NOT_FOUND",
     "CODE_REWORK_TARGET_REQUIRED",
     "CODE_STALE_FENCE",
+    "CODE_SPRINT_CLOSED",
+    "CODE_SPRINT_CONFLICT",
+    "CODE_SPRINT_DISABLED",
+    "CODE_SPRINT_HAS_OPEN_ISSUES",
+    "CODE_SPRINT_NOT_FOUND",
+    "CODE_SPRINT_STATE_CONFLICT",
     "CODE_STORY_NOT_FOUND",
     "CODE_TASK_NOT_FOUND",
     "CODE_TASKS_NOT_RESOLVED",
