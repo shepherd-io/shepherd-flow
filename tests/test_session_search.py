@@ -139,7 +139,9 @@ def test_cross_profile_with_grant_is_allowed(runtime_db):
 def test_profile_argument_is_not_in_schema_and_wildcard_refused(runtime_db):
     """归属/名单不进 schema；profile 名不支持通配符。"""
     schema = SESSION_SEARCH_TOOL_DEF_TEMPLATE["input_schema"]
-    assert set(schema["properties"]) == {"query", "profile", "role", "since", "until", "limit"}
+    assert set(schema["properties"]) == {
+        "query", "profile", "role", "since", "until", "limit", "session_id", "mode",
+    }
     # 没有 SQL / db 通道
     assert "sql" not in schema["properties"] and "db" not in schema["properties"]
 
@@ -529,3 +531,301 @@ def test_description_and_schema_advertise_relative_bounds():
     assert "23:59:59" in props["until"]["description"]
     assert "since=7d" in props["since"]["description"]
     assert "本地时区" in props["since"]["description"]
+
+
+# ── ⑥ session 维度（session_id 过滤 + mode=sessions 会话列表）───────────
+
+
+def _add_session(
+    runtime_db: str,
+    session_id: str,
+    profile_id: str,
+    *,
+    title: str | None = None,
+    platform: str = "feishu",
+    created_at: str = "2026-12-01 00:00:00",
+    updated_at: str = "2026-12-01 00:00:00",
+    messages: tuple[tuple[str, str, str], ...] = (),
+) -> None:
+    """塞一条会话（可选带消息）· Insert a session row (+messages) for tests."""
+    conn = sqlite3.connect(runtime_db)
+    conn.execute(
+        "INSERT INTO sessions(id, profile_id, platform, title, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?)",
+        (session_id, profile_id, platform, title, created_at, updated_at),
+    )
+    if messages:
+        conn.executemany(
+            "INSERT INTO messages(session_id, role, content, created_at) VALUES (?,?,?,?)",
+            [(session_id, role, content, stamp) for role, content, stamp in messages],
+        )
+    conn.commit()
+    conn.close()
+
+
+def _blocks(out: str) -> list[str]:
+    """取输出里的 ``[N] ...`` 行（按顺序）· Extract numbered block heads."""
+    return [
+        ln for ln in out.splitlines()
+        if ln.startswith("[") and len(ln) > 1 and ln[1].isdigit()
+    ]
+
+
+def test_session_id_filters_exactly_to_that_session(runtime_db):
+    """验收 1：``session_id`` 精确过滤 —— 只返回该会话的消息（别的会话不混入）。"""
+    _add_session(
+        runtime_db, "s-alpha-2", CALLER, title="同 profile 的另一条",
+        messages=(("user", "另一条会话里的备份记录", "2026-12-01 12:00:00"),),
+    )
+    tool = create_session_search_tool(CALLER, [])
+
+    out = _run(tool, query="备份", session_id="s-alpha")
+    assert "session=s-alpha" in out
+    assert "上线前记得备份" in out and "已备份，生产走裸机" in out
+    assert "s-alpha-2" not in out and "另一条会话里的备份记录" not in out
+    assert "hits=2" in out
+
+    # 空 query + session_id ⇒ 该会话最近的消息
+    only = _run(tool, session_id="s-alpha-2")
+    assert "另一条会话里的备份记录" in only and "hits=1" in only
+    assert "上线前记得备份" not in only
+
+
+def test_session_id_cannot_widen_visibility_and_never_leaks_presence(runtime_db):
+    """验收 4：跨 profile 的 session_id 不能点名绕过 —— 无匹配、不泄露其存在。"""
+    tool = create_session_search_tool(CALLER, [])
+
+    out = _run(tool, query="备份", session_id="s-beta")
+    assert "无匹配" in out
+    assert "别人的秘密" not in out and "s-beta" not in out
+    assert "hits=0" in out
+
+    # 别人的 profile 名 + session_id ⇒ 与既有拒绝策略一致（点名 session_id 不改拒绝）
+    refused = _run(tool, profile=OTHER, session_id="s-beta")
+    assert "拒绝" in refused and "session_search_allow" in refused
+    assert "别人的秘密" not in refused and "s-beta" not in refused
+
+    # 有授权：缺省目标仍是自己 ⇒ 别人的 session_id 依然看不到；显式 profile 才看得到
+    granted = create_session_search_tool(CALLER, [OTHER])
+    still_self = _run(granted, session_id="s-beta")
+    assert "别人的秘密" not in still_self and "hits=0" in still_self
+    cross = _run(granted, profile=OTHER, session_id="s-beta")
+    assert f"scope={OTHER}" in cross and "别人的秘密" in cross and "hits=1" in cross
+
+
+def test_session_id_combines_with_relative_time_bound(runtime_db, monkeypatch):
+    """验收 5：``session_id`` 与 #459 相对时间（since=7d）可组合。"""
+    monkeypatch.setattr(SS, "_local_now", lambda: NOW)
+    _insert(runtime_db, [
+        ("会话内 7 天内 巡检样本", "2026-12-22 00:00:00"),
+        ("会话内 已出界 巡检样本", "2026-12-21 23:59:59"),
+    ])
+    _add_session(
+        runtime_db, "s-alpha-2", CALLER, title="另一条",
+        messages=(("user", "另一会话 7 天内 巡检样本", "2026-12-27 09:00:00"),),
+    )
+    out = _run(
+        create_session_search_tool(CALLER, []),
+        query="巡检样本", session_id="s-alpha", since="7d",
+    )
+    assert "会话内 7 天内 巡检样本" in out and "hits=1" in out
+    assert "会话内 已出界 巡检样本" not in out
+    assert "另一会话 7 天内 巡检样本" not in out
+
+
+def test_invalid_session_id_errors_out(runtime_db):
+    """验收 6：非法 session_id 显式报错（不偷偷当成无过滤）。"""
+    tool = create_session_search_tool(CALLER, [])
+    for bad in ("s-alpha 2", "bad\nid", "%", "s-alpha*", "' OR 1=1 --", "9" * 200):
+        out = _run(tool, session_id=bad)
+        assert "非法 session_id" in out, (bad, out)
+        assert "hits=" not in out
+
+
+def test_default_mode_is_messages_and_explicit_messages_is_identical(runtime_db):
+    """验收 3：缺省仍是 messages（无 query 仍按时间列消息），mode=messages 等价。"""
+    tool = create_session_search_tool(CALLER, [])
+    default_out = _run(tool)
+    explicit_out = _run(tool, mode="messages")
+    assert default_out == explicit_out
+    assert "mode=sessions" not in default_out
+    assert "hits=2" in default_out and "上线前记得备份" in default_out
+    # 无 query 的既有语义没被改成会话列表
+    assert "[1] profile=alpha · session=s-alpha · msg=" in default_out
+
+
+def test_sessions_mode_lists_visible_profile_summaries_sorted_by_recent_activity(runtime_db):
+    """验收 2：sessions 列表形状 / 字段 / 按最近活跃倒序 / 只含可见 profile。"""
+    conn = sqlite3.connect(runtime_db)
+    conn.execute(
+        "UPDATE sessions SET updated_at=? WHERE id='s-alpha'",
+        ("2026-12-05 12:00:00",),
+    )
+    conn.commit()
+    conn.close()
+    _add_session(
+        runtime_db, "s-alpha-2", CALLER, title="最近的会话", platform="flute",
+        created_at="2026-12-04 09:00:00", updated_at="2026-12-09 08:00:00",
+        messages=(
+            ("user", "a", "2026-12-09 08:00:00"),
+            ("assistant", "b", "2026-12-09 08:01:00"),
+        ),
+    )
+    _add_session(
+        runtime_db, "s-alpha-3", CALLER, title=None, platform="cli",
+        created_at="2026-12-02 09:00:00", updated_at="2026-12-03 08:00:00",
+    )
+
+    out = _run(create_session_search_tool(CALLER, []), mode="sessions")
+
+    assert "mode=sessions" in out and f"scope={CALLER}" in out
+    assert "sessions=3" in out
+    heads = _blocks(out)
+    assert len(heads) == 3
+    # 最近活跃倒序：s-alpha-2 (12-09) → s-alpha (12-05) → s-alpha-3 (12-03)
+    assert "session=s-alpha-2" in heads[0]
+    assert "session=s-alpha ·" in heads[1]
+    assert "session=s-alpha-3" in heads[2]
+    # 字段：profile_id / platform / message_count / created_at / updated_at / title
+    assert f"profile={CALLER}" in heads[0] and "platform=flute" in heads[0]
+    assert "msgs=2" in heads[0]
+    assert "created=2026-12-04 09:00:00" in heads[0]
+    assert "updated=2026-12-09 08:00:00" in heads[0]
+    assert "title: 最近的会话" in out
+    assert "msgs=0" in heads[2] and "title: -" in out
+    # 别人的会话不在列表里
+    assert "s-beta" not in out and "别人的会话" not in out
+
+
+def test_sessions_mode_respects_limit_and_caps_at_50(runtime_db):
+    """验收 2：limit 生效 + 超上限夹取到 50 且明说「还有更多会话」。"""
+    conn = sqlite3.connect(runtime_db)
+    conn.execute(
+        "UPDATE sessions SET updated_at=? WHERE id='s-alpha'",
+        ("2026-12-01 10:00:00",),
+    )
+    conn.commit()
+    conn.close()
+    for i in range(5):
+        _add_session(
+            runtime_db, f"s-many-{i}", CALLER, title=f"批量会话 {i}",
+            updated_at=f"2026-12-10 09:0{i}:00",
+        )
+    tool = create_session_search_tool(CALLER, [])
+
+    limited = _run(tool, mode="sessions", limit=2)
+    assert "sessions=2" in limited
+    assert "还有更多会话" in limited
+    heads = _blocks(limited)
+    assert len(heads) == 2
+    assert "session=s-many-4" in heads[0] and "session=s-many-3" in heads[1]
+    assert "s-many-0" not in limited
+
+    capped = _run(tool, mode="sessions", limit=999)
+    assert f"已按 {MAX_RESULTS} 条执行" in capped
+    assert len(_blocks(capped)) == 6          # 6 = 5 新增 + s-alpha（fixture）
+    assert len(capped) <= MAX_OUTPUT_CHARS
+
+
+def test_sessions_mode_follows_profile_visibility_rules(runtime_db):
+    """验收 2：sessions 列表同样受 session_search_allow 门禁（拒绝 + 零泄露）。"""
+    refused = _run(create_session_search_tool(CALLER, []), mode="sessions", profile=OTHER)
+    assert "拒绝" in refused and "session_search_allow" in refused
+    assert "s-beta" not in refused and "别人的会话" not in refused
+    assert "sessions=" not in refused
+
+    granted = create_session_search_tool(CALLER, [OTHER])
+    out = _run(granted, mode="sessions", profile=OTHER)
+    assert f"scope={OTHER}" in out and "s-beta" in out and "别人的会话" in out
+
+
+def test_sessions_mode_rejects_query_role_session_id_and_unknown_mode(runtime_db):
+    """验收 3：mode=sessions 与 query/role/session_id 同给 ⇒ 按契约拒绝；未知 mode 报错。"""
+    tool = create_session_search_tool(CALLER, [])
+
+    for kwargs, expected in (
+        ({"mode": "sessions", "query": "备份"}, "不接受 query"),
+        ({"mode": "sessions", "role": "user"}, "不接受 role"),
+        ({"mode": "sessions", "session_id": "s-alpha"}, "不接受 session_id"),
+        ({"mode": "all"}, "非法 mode"),
+        ({"mode": "session"}, "非法 mode"),
+    ):
+        out = _run(tool, **kwargs)
+        assert expected in out, (kwargs, out)
+        assert "sessions=" not in out and "hits=" not in out
+
+
+def test_sessions_mode_time_bounds_compare_updated_at(runtime_db, monkeypatch):
+    """验收 5：sessions 模式的 since/until 比 updated_at（相对时间同样可组合）。"""
+    monkeypatch.setattr(SS, "_local_now", lambda: NOW)
+    conn = sqlite3.connect(runtime_db)
+    conn.execute(
+        "UPDATE sessions SET updated_at=? WHERE id='s-alpha'",
+        ("2026-12-27 10:00:00",),
+    )
+    conn.commit()
+    conn.close()
+    _add_session(runtime_db, "s-old", CALLER, title="老会话", updated_at="2026-12-21 23:59:59")
+    _add_session(runtime_db, "s-new", CALLER, title="新会话", updated_at="2026-12-22 00:00:00")
+    _add_session(runtime_db, "s-off", OTHER, title="别人的", updated_at="2026-12-27 11:00:00")
+
+    out = _run(create_session_search_tool(CALLER, []), mode="sessions", since="7d")
+    assert "sessions=2" in out
+    assert "s-new" in out and "s-alpha" in out
+    assert "s-old" not in out and "s-off" not in out
+
+
+def test_sessions_mode_long_title_is_truncated_and_says_so(runtime_db):
+    """验收 4：title 超 TITLE_LIMIT ⇒ 截断且明说。"""
+    conn = sqlite3.connect(runtime_db)
+    conn.execute(
+        "UPDATE sessions SET updated_at=? WHERE id='s-alpha'",
+        ("2026-12-01 10:00:00",),
+    )
+    conn.commit()
+    conn.close()
+    _add_session(
+        runtime_db, "s-long", CALLER, title="长标题" + "很长" * 200,
+        updated_at="2026-12-15 09:00:00",
+    )
+    out = _run(create_session_search_tool(CALLER, []), mode="sessions", limit=1)
+    assert "已截断" in out and "title truncated" in out
+    title_line = next(ln for ln in out.splitlines() if ln.strip().startswith("title:"))
+    assert len(title_line) <= SS.TITLE_LIMIT + 40
+    assert "长标题" in title_line
+
+
+def test_sessions_mode_output_capped_at_8000_chars(runtime_db):
+    """验收 4：sessions 输出总长同样 ≤ 8000 字符（裁剪明说）。"""
+    for i in range(40):
+        _add_session(
+            runtime_db, f"s-bulk-{i}", CALLER, title=f"批量标题 {i} " + "内容" * 60,
+            updated_at=f"2026-12-11 09:{i:02d}:00",
+        )
+    out = _run(create_session_search_tool(CALLER, []), mode="sessions", limit=50)
+    assert len(out) <= MAX_OUTPUT_CHARS
+    assert "上限" in out and "截断" in out
+
+
+def test_description_and_schema_advertise_session_id_and_mode():
+    """验收 4：description + input_schema 同步说明 session_id 与 mode。"""
+    desc = SESSION_SEARCH_TOOL_DEF_TEMPLATE["description"]
+    assert "session_id" in desc and "mode=sessions" in desc
+    assert "updated_at" in desc
+
+    props = SESSION_SEARCH_TOOL_DEF_TEMPLATE["input_schema"]["properties"]
+    assert props["mode"]["enum"] == ["messages", "sessions"]
+    assert props["mode"]["default"] == "messages"
+    assert "updated_at" in props["mode"]["description"]
+    assert "messages" in props["session_id"]["description"]
+    assert "可见范围" in props["session_id"]["description"]
+
+
+def test_concurrency_classifier_knows_the_new_arguments():
+    """新参数进并发分类器的白名单（形状非法 ⇒ 独占，不乐观并行）。"""
+    from shepherd.tools.concurrency import session_search_is_concurrency_safe as safe
+
+    assert safe({"mode": "sessions"})
+    assert safe({"session_id": "s-alpha", "mode": "messages"})
+    assert not safe({"mode": "all"})
+    assert not safe({"session_id": 5})

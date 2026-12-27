@@ -149,7 +149,8 @@
 「定时巡检型」成员需要周期性回看自己（或指定范围）的历史会话做归纳。这条读通道由工具
 `session_search` 提供（`src/shepherd/tools/session_search.py`）。
 
-**形状：关键词检索，不是 SQL 通道。** 参数只有关键词 / 目标 profile / 角色 / 时间范围 / 条数；
+**形状：关键词检索，不是 SQL 通道。** 参数只有关键词 / 目标 profile / 角色 / 时间范围 / 条数 /
+`session_id` / `mode`（两个维度见下）；
 不接受 SQL 文本，也不接受库路径（库路径走 `paths.get_runtime_db_path()` 这一条出口），
 查询语句由工具自己拼并且全部走占位符绑定。与 `db_query` 的分工：后者是「白名单库 + 任意只读 SQL」
 的通用勘探工具，本工具是**只能查会话**的窄面。输入文本像 SQL（首词是语句词、或引号外出现 `;`）
@@ -166,9 +167,27 @@
 （不是只按 `messages.content LIKE` 扫全表）——漏掉这一层就是跨 profile 泄露。连接用
 `file:…?mode=ro` 打开：只读是**连接级事实**，不是「本工具承诺不写」。
 
+**两个维度：`session_id` 过滤 + `mode=sessions` 会话列表。** 缺省仍是 `mode="messages"`
+（按关键词 / 时间列**消息**，既有语义不变 —— issue 里「无 query 即 sessions」的建议因兼容性
+不采用：会话列表需要显式点名 `mode`）。
+
+- **`session_id`（仅 `messages`）** —— 精确到一条会话，只返回该会话的消息；空 `query` +
+  `session_id` ⇒ 该会话最近的消息。它**不放宽可见范围**：`s.profile_id = ?` 仍是第一条 WHERE
+  子句，点名别人 profile 的 `session_id` 查出来是**无匹配**（与既有拒绝/无可见策略一致，不泄露
+  该会话是否存在）；`session_id` 也不可能绕过 `capabilities.session_search_allow`。形状不合法
+  （空白 / 通配符 / 超 128 字符）显式报错。可与 `since` / `until`、`role` 自由组合。
+- **`mode="sessions"`** —— 返回当前可见 profile 的**会话摘要**：`session_id`、`profile_id`、
+  `platform`、`title`、`message_count`（相关子查询实算，不依赖可能漂移的计数列）、
+  `created_at`、`updated_at`；按最近活跃（`updated_at`）倒序，`limit` 沿用工具上限（≤ 50，
+  缺省 20）。`since` / `until` 在这一模式下比的是 `s.updated_at`。`query` / `role` /
+  `session_id` 与 `mode=sessions` 同时给 ⇒ **显式报错**（不静默忽略）；未知 `mode` 同样报错。
+  `profile` 可见性规则与 `messages` 完全相同（`session_search_allow` 门禁先行）。
+
 **输出裁剪（一律明说）。** 单次 ≤ 50 条、`content` 每条 ≤ 500 字符（标注「已截断」）、
-总输出 ≤ 8000 字符（标注「仅显示前 N 条」）；超出 limit 时额外提示「还有更多命中」。
-每条命中带 `profile_id / session_id / 消息 id / 时间 / role / 片段`。
+`title` 每条 ≤ 200 字符（同样标注）、总输出 ≤ 8000 字符（标注「仅显示前 N 条」）；超出 limit
+时额外提示「还有更多命中 / 还有更多会话」。每条消息命中带
+`profile_id / session_id / 消息 id / 时间 / role / 片段`；每条会话带
+`profile_id / session_id / platform / message_count / created_at / updated_at / title`。
 
 **时间边界（`since` / `until`）。** 两端都**含端点**（SQL 用 `>=` / `<=`），按**服务器本地时区**
 解析（与 `messages.created_at` 的 `datetime('now','localtime')` 同一基准）。三种写法：
