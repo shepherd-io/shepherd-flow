@@ -601,7 +601,8 @@ def test_migration_060_columns_exist_and_legacy_db_self_heals(world: World):
     assert (migrations / "068_custom_fields.sql").is_file()
     from shepherd import schema_baseline as sb
 
-    assert sb.latest_schema_version(migrations) == 68
+    # 后续合法迁移（如 069）可继续推进 latest —— 只守「序号不倒退」。
+    assert sb.latest_schema_version(migrations) >= 68
 
 
 # ── ⑧ 纯函数：normalize / 读侧兜底 ────────────────────────────────────────

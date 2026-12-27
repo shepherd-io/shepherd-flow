@@ -121,7 +121,9 @@ def _rows(db_path: str, sql: str, params: tuple = ()) -> list[tuple]:
 
 def test_migration_068_exists_and_is_latest():
     assert MIGRATION_068.is_file()
-    assert sb.latest_schema_version(MIGRATIONS) == 68
+    # 合法的新迁移会把 latest 往前推（069 起 > 68）；本判据只守「068 仍在 +
+    # 序号不倒退」（水位指纹写成 == 会变成下一位作者的回归）。
+    assert sb.latest_schema_version(MIGRATIONS) >= 68
 
 
 def test_runtime_required_tables_include_custom_fields():

@@ -413,6 +413,43 @@ def test_handoff_has_four_elements_and_topic_anchors(env):
     print("\n[实测] 本体收到的回注结论：\n" + summary)
 
 
+def test_handoff_carries_scene_id_and_runtime_session_id(env):
+    """#461-A · 回注文本 / metadata 同时给出**两个指针**：现场 id 与 runtime 会话 id.
+
+    宿主据此直接定位那次真实会话；旧行没有 runtime id 时保持现有文案（只给现场 id）。
+    """
+    awakening = _wake(scene="flute:gw-scene-1")
+    awakening.gateway_session_id = "rt-session-77"
+    deliver(awakening, summary=BODY)
+
+    rec = H.lookup_by_scene("flute:gw-scene-1")
+    assert rec is not None
+    # metadata：机器可读指针
+    assert rec["metadata"]["gateway_session_id"] == "rt-session-77"
+    # summary（人类可读结论）：现场 id + runtime 会话 id 同在
+    assert "现场 flute:gw-scene-1" in rec["summary"]
+    assert "runtime 会话 rt-session-77" in rec["summary"]
+    # 接续注入文案同样带两项指针
+    text = H.build_continuation(rec, home_channel=HOME)
+    assert "现场 flute:gw-scene-1" in text
+    assert "runtime 会话 rt-session-77" in text
+
+    # 按现场 id 的既有 lookup 保持兼容（幂等键没变）
+    assert rec["scene_id"] == "flute:gw-scene-1"
+
+
+def test_handoff_without_runtime_session_id_keeps_scene_pointer_only(env):
+    """未提供 runtime 会话 id（旧数据 / cron / internal）⇒ 只给现场 id，不伪造."""
+    deliver(_wake(scene="cron:no-runtime-id"), summary=BODY)
+    rec = H.lookup_by_scene("cron:no-runtime-id")
+    assert rec is not None
+    assert "gateway_session_id" not in rec["metadata"]
+    assert "现场 cron:no-runtime-id" in rec["summary"]
+    assert "runtime 会话" not in rec["summary"]
+    text = H.build_continuation(rec, home_channel=HOME)
+    assert "现场 cron:no-runtime-id" in text and "runtime 会话" not in text
+
+
 def test_late_verdict_backfills_the_same_record(env):
     """④「是否需经验归档」的判据（记忆闸门）在交付**之后**才到 ⇒ 补写同一条。"""
     hid = deliver(_wake(scene="flute:late"), summary=BODY)

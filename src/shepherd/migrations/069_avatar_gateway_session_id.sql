@@ -1,0 +1,40 @@
+-- 069: 分身具现与真实 gateway session 关联（#461-A）
+-- Avatar incarnation ↔ real gateway session linkage
+--
+-- 对应设计：docs/design/migration-baseline.md §四（0.7.2 schema 增量）
+--           docs/design/gateway.md §8.1（出站身份）· docs/design/scheduling.md
+-- 对应代码：src/shepherd/flow/db.py（CREATE TABLE + _RUNTIME_COLUMN_DDL 自愈同构）
+--           src/shepherd/flow/avatar.py（AvatarIncarnation.gateway_session_id / allocate / acquire）
+--           src/shepherd/flow/avatar_lifecycle.py（on_session_start）
+--           src/shepherd/flow/avatar_wake.py（wake / WakeResult）
+--           src/shepherd/flow/avatar_handoff.py（回注文本 + metadata）
+--           src/shepherd/gateway/core.py（_wake_avatar_incarnation）
+--
+-- requires-table: avatar_incarnations
+--
+-- 为什么需要：
+--   * ``avatar_incarnations.session_id`` 存的是**现场 id**（``flute:<uuid>`` /
+--     ``cron:<uuid>`` 形态的唤醒现场），**不是** runtime 会话表 ``sessions.id``。
+--     旧注释把它写成「``sessions.id`` 口径」，导致按构造无法与 ``sessions`` JOIN。
+--   * 网关在唤醒载荷里已经给出了真实的 runtime 会话 id（``payload["gateway_session_id"]``），
+--     但它没有被一路传进 ``avatar_incarnations``；回注 / 宿主定位时只有现场 id。
+--   * 本迁移只加一列存**真实 runtime session id**（只有已知时才写），
+--     **不改** ``session_id`` 的既有语义（现场 id）。
+--
+-- 口径：
+--   * ``gateway_session_id TEXT NOT NULL DEFAULT ''``；默认空串 = **未知**
+--     （cron / internal 等通道没有真实 runtime session id，或历史行）。
+--   * **历史行不回填**：空串如实表达「当时没记」，禁止按时间窗口猜或伪造。
+--   * 索引 ``idx_av_gateway_session``：按 runtime 会话反查该次具现（定位 / 审计）。
+--   * 不加 CHECK / 触发器：列语义由写侧校验，读侧空串兜底（与 052 / 053 / 060 同纪律）。
+--
+-- 与 runtime.db 的关系：本迁移属于 flow.db 载体（``avatar_incarnations`` 是 flow 业务表）。
+-- 生产 flow.db 不跑 MigrationRunner，运行时由 flow/db.py::ensure_schema() 自愈：
+-- ``_RUNTIME_COLUMN_DDL`` 里登记同名列（老库先 ``PRAGMA table_info`` 再 ``ALTER``），
+-- 索引在补列之后（``idx_av_state`` 同处）以 ``IF NOT EXISTS`` 建出；
+-- 本文件是同一件事的可审阅契约与 repair 基线 —— 改一处要改两处（逐列一致）。
+-- 旧库兼容：ALTER TABLE ADD COLUMN 重复执行会 duplicate column ⇒ 由 MigrationRunner 的
+-- 存在性预检与 flow/db.py 的列检查闸门挡住。
+
+ALTER TABLE avatar_incarnations ADD COLUMN gateway_session_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_av_gateway_session ON avatar_incarnations(gateway_session_id);

@@ -202,6 +202,21 @@ def derive_todo(
     return ""
 
 
+def _gateway_session_of(record: Mapping[str, Any]) -> str:
+    """取记录里的**真实 runtime 会话 id**（``sessions.id``；空串 = 未知）.
+
+    两个来源：行内 / record 字典的 ``gateway_session_id``，以及 ``metadata`` 里的同名
+    键（历史行 / 老形态回注可能只有 metadata）。**都没有就空串** —— 不猜、不伪造。
+    """
+    direct = str(record.get("gateway_session_id") or "").strip()
+    if direct:
+        return direct
+    meta = record.get("metadata") or {}
+    if isinstance(meta, Mapping):
+        return str(meta.get("gateway_session_id") or "").strip()
+    return ""
+
+
 def build_summary(record: Mapping[str, Any]) -> str:
     """结论**人类可读**形态（四要素 ＋ bug 上报 ＋ 话题锚点）· Human-readable verdict.
 
@@ -233,6 +248,11 @@ def build_summary(record: Mapping[str, Any]) -> str:
     anchor_line = " · ".join(anchors) if anchors else "（无锚点 ⇒ 只能当新话题处理）"
 
     scene = record.get("scene_id") or "-"
+    gateway_session = _gateway_session_of(record)
+    # 两个指针（现场 id + 真实 runtime 会话 id，若已知）—— 宿主据此直接定位
+    where = f"{record.get('waker') or '-'} 唤醒，现场 {scene}"
+    if gateway_session:
+        where += f"，runtime 会话 {gateway_session}"
     return (
         f"① 做了什么：{record.get('did') or '-'}\n"
         f"② 结果：{record.get('result') or '-'}\n"
@@ -241,7 +261,7 @@ def build_summary(record: Mapping[str, Any]) -> str:
         f"⑤ 是否发现 bug：{bug_line}\n"
         f"📌 话题锚点：{anchor_line}\n"
         f"🧭 来源：{record.get('by') or record.get('owner') or '-'}"
-        f"（{record.get('waker') or '-'} 唤醒，现场 {scene}）"
+        f"（{where}）"
     )
 
 
@@ -272,6 +292,7 @@ def record_handoff(
     deliverable: str = "",
     metadata: Optional[Mapping[str, Any]] = None,
     note: str = "",
+    gateway_session_id: str = "",
 ) -> int:
     """把一份**分身结论**写进本体收件箱 · Record one handoff into the host inbox.
 
@@ -290,6 +311,8 @@ def record_handoff(
         archive_evidence / deliverable: 判定证据 / 交付物摘要（进 ``result`` 与 evidence）。
         metadata: 机器可读附加事实（锚点、事件、耗时…）。
         note: 人类可读缘由（交付原因等）。
+        gateway_session_id: **真实 runtime 会话 id**（``sessions.id``；与现场 id
+            ``scene_id`` 是两个标识）。空串 = 未知 —— 不进 metadata、不写进文案。
 
     Returns:
         收件箱行 id；**重复现场** ⇒ 返回既有行 id（幂等）；写库失败 ⇒ ``0``
@@ -317,6 +340,7 @@ def record_handoff(
         return 0
 
     scene_id = (scene_id or "").strip()
+    gateway_session_id = (gateway_session_id or "").strip()
     if outcome not in VALID_OUTCOMES:
         logger.warning("回注 outcome=%r 不在取值域 ⇒ 按 %s 记", outcome, OUTCOME_OK)
         outcome = OUTCOME_OK
@@ -334,6 +358,9 @@ def record_handoff(
         meta.setdefault("archive_evidence", _clip(archive_evidence, 200))
     if note:
         meta.setdefault("note", _clip(note, 200))
+    if gateway_session_id:
+        # 只在已知时落键：空串 = 未知，不制造一个「好像知道」的空字段
+        meta.setdefault("gateway_session_id", gateway_session_id)
 
     record = {
         "needs_archive": needs_archive,
@@ -345,6 +372,7 @@ def record_handoff(
         "owner": owner,
         "waker": waker or "",
         "scene_id": scene_id,
+        "gateway_session_id": gateway_session_id,
         "story_id": story_id or "",
         "conversation_id": conversation_id or "",
         "message_id": message_id or "",
@@ -456,6 +484,11 @@ def record_from_delivery(
     if not isinstance(payload, Mapping):
         payload = {}
 
+    gateway_session_id = str(
+        getattr(awakening, "gateway_session_id", "")
+        or payload.get("gateway_session_id")
+        or ""
+    ).strip()
     conversation_id = str(
         payload.get("conversation_id") or getattr(awakening, "flute_conv_id", "") or ""
     )
@@ -493,6 +526,7 @@ def record_from_delivery(
             needs_archive=False,
             metadata=dict(metadata or {}, wake_outcome=getattr(awakening, "outcome", "")),
             note=note or "no incarnation",
+            gateway_session_id=gateway_session_id,
         )
 
     suspended = (mode or "").strip().lower() == "suspend" or (
@@ -563,6 +597,7 @@ def record_from_delivery(
         deliverable=deliverable_text,
         metadata=meta,
         note=note,
+        gateway_session_id=gateway_session_id,
     )
 
 
@@ -593,6 +628,7 @@ def record_recovery(
     scene_id = (getattr(incarnation, "session_id", "") or "").strip()
     story_id = (getattr(incarnation, "story_id", "") or "").strip()
     conversation_id = (getattr(incarnation, "flute_conv_id", "") or "").strip()
+    gateway_session_id = (getattr(incarnation, "gateway_session_id", "") or "").strip()
     if not agent:
         logger.error(
             "孤儿回收回注缺归属（incarnation 没带 agent）· recovery handoff skipped "
@@ -626,6 +662,7 @@ def record_recovery(
         needs_archive=VERDICT_UNKNOWN,  # 未判：回收现场没有唤醒段产物，不替本体下结论
         metadata={"on_recovery": True, "reason": reason or "recovered"},
         note=note or "orphan reclaim",
+        gateway_session_id=gateway_session_id,
     )
 
 
@@ -887,9 +924,13 @@ def build_continuation(record: Mapping[str, Any], *, home_channel: str = "") -> 
     )
     anchors = anchor_of(record)
     anchor_line = " · ".join(f"{k}={v}" for k, v in anchors.items() if v) or "（无）"
+    gateway_session = _gateway_session_of(record)
+    where = f"唤醒源 {waker or '-'}，现场 {record.get('scene_id') or '-'}"
+    if gateway_session:
+        where += f"，runtime 会话 {gateway_session}"
     return (
         f"[框架注入 · 分身回注 / Handoff] {by or owner} 的**这一轮已结束**"
-        f"（唤醒源 {waker or '-'}，现场 {record.get('scene_id') or '-'}）。\n"
+        f"（{where}）。\n"
         f"⚠️ 它是**你的分身**（执行手）：**归属仍是你**（{owner}），署名才是 "
         f"{by or '(本体)'} —— 不是你之外的第二个人。\n\n"
         f"{record.get('summary') or ''}\n\n"

@@ -666,6 +666,9 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("project_versions", "release_forced_by", "TEXT NOT NULL DEFAULT ''"),
     ("project_versions", "release_reason", "TEXT NOT NULL DEFAULT ''"),
     ("project_versions", "release_snapshot_json", "TEXT NOT NULL DEFAULT ''"),
+    # 069 · #461-A · 分身具现 ↔ 真实 runtime 会话（默认空串 = 未知；历史行不回填）。
+    # 与迁移 069 逐列一致（列序放在表尾：老库由 ALTER 追加，新鲜库同序）。
+    ("avatar_incarnations", "gateway_session_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -1299,13 +1302,17 @@ def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> No
             agent         TEXT NOT NULL,                 -- 本体 agent（profile id）
             number        INTEGER NOT NULL,              -- 号数 N（唯一、单调递增、用完即弃）
             issue_id      TEXT NOT NULL DEFAULT '',      -- 脉络 · Story（任务的身份在脉络上）
-            session_id    TEXT NOT NULL DEFAULT '',      -- 具现 · 会话（sessions.id 口径）
+            session_id    TEXT NOT NULL DEFAULT '',      -- 具现 · **现场 id**（flute:<uuid> / cron:<uuid>；不是 runtime 会话表 sessions.id）
             scope         TEXT NOT NULL DEFAULT 'internal', -- internal | flute（沿用 016 词汇）
             flute_conv_id TEXT NOT NULL DEFAULT '',      -- 跨体系协作时的 flute conversation id
             state         TEXT NOT NULL DEFAULT 'active', -- active | suspended | released
             started_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
             ended_at      TEXT,                          -- NULL = 在用（起止时间 · 止）
             end_reason    TEXT NOT NULL DEFAULT '',      -- released | failed | ...（空 = 未结束）
+            -- 069 · 真实 runtime 会话 id（sessions.id）；空串 = 未知（cron / internal 通道
+            -- 没有真实 runtime session id，历史行也不回填 —— 不猜、不伪造）。
+            -- 与 session_id（现场 id）是两个不同的标识，不要混用。
+            gateway_session_id TEXT NOT NULL DEFAULT '',
             UNIQUE(agent, number)
         );
         CREATE INDEX IF NOT EXISTS idx_av_open ON avatar_incarnations(agent, ended_at);
@@ -1504,6 +1511,12 @@ def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> No
     #    `CREATE TABLE IF NOT EXISTS` 不会补列，索引语句却会立刻引用它。
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_av_state ON avatar_incarnations(agent, state, ended_at)"
+    )
+    # 069：索引同样必须在**补列之后**（老库刚拿到 gateway_session_id 列）——
+    #    与 idx_av_state 同处，理由见上方注释。
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_av_gateway_session "
+        "ON avatar_incarnations(gateway_session_id)"
     )
     # 批 E · project_id 成为 Issue 项目归属的唯一真相（回填 + 去触发器 + 唯一索引）
     _ensure_issue_project_truth(conn)
