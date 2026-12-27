@@ -35,7 +35,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ..identity_store import get_identity_db_path
+from ..identity_store import get_identity_db_path, touch_last_seen
 from ..uid_res import UIDRes
 
 logger = logging.getLogger(__name__)
@@ -204,6 +204,10 @@ def resolve_sender_id(
     key = _cache_key(pairs)
     cached = _cached(key)
     if cached is not None:
+        # 0.7.3 · #425：**缓存命中**也要盖戳 —— 否则高频对话里第二次起再也不更新
+        # （``resolve_sender_id`` 的两个「uid 非空」出口都要写 ``last_seen_at``）。
+        if cached.uid:
+            touch_last_seen(cached.uid)
         return cached
 
     try:
@@ -231,6 +235,8 @@ def resolve_sender_id(
     )
     if identity.uid:
         _remember(key, identity)
+        # 0.7.3 · #425：飞书入站解析出 uid = 这个人露面，盖戳（失败吞在写入口里）。
+        touch_last_seen(identity.uid)
         if identity.created:
             logger.info(
                 "[feishu_identity] 首次出现 ⇒ 铸号 uid=%s（union_id=%s open_id=%s）",

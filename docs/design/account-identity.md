@@ -240,6 +240,8 @@ GET /v1/projects/{projectId}/identities?kind=&status=&limit=&cursor=
 
 ### 6.3 全局身份目录（`GET /v1/identities`，0.7.3 · #425）
 
+> **已落地（0.7.3 · M1，基于 `main = bdc5f42c`）**：`src/shepherd/api/app.py`（路由 `GET /v1/identities` → `_identity_directory`、`_identity_projections` 的 `last_seen_at_ms`）、`api/reads.py::list_directory_identities`、`flow/identity_attributes.py`（`SCOPE_DIRECTORY` / `IDENTITY_APP_SCOPES` 三值）、`docs/contracts/api-v1.yaml`（新 path + `IdentityDirectoryPage`，195 → 196 操作）；测试 `tests/test_api_identity_directory.py`。
+
 0.7.2 只做了 §6.2 的**项目范围**枚举，整库目录留白（当时结论：需要一个尚不存在的系统级
 授权模型）。本节把它补完 —— 不新造人类角色、不引入可伪造 header，把「实例级目录读」做成
 **已在用的 app 能力标签**多一个取值（`app_profiles.scopes`）。本节是 0.7.3 · #425 的
@@ -351,6 +353,8 @@ Authorization: Bearer <持 identity:directory:read 的 app 凭据>
 - 批量一次（定义 1 次 + 值 1 次 + 共享项目至多 1 次，不随条目数增长），与点读逐项一致。
 
 ### 6.4 `last_seen_at`：最近一次露面（0.7.3 · #425）
+
+> **已落地（0.7.3 · M1，基于 `main = bdc5f42c`）**：`identity_store.py`（`last_seen_at` 列 + `_ensure_schema` 幂等补列 + `touch_last_seen` + 300 秒限频）、`flow/identity_attributes.py::last_seen_visible`、写入入口（`api/auth.py::authenticate` 持有人在 `agent:<uid>` 派生之前；`_portal_exchange` / `_agent_exchange` / `_agent_enrollment`；`gateway/feishu_identity.py::resolve_sender_id`（含缓存命中）；`plugins/platforms/web/identity_link.py::ensure_uid`；`plugins/platforms/web/embed.py::_resolve_or_error`；`plugins/platforms/flute/adapter.py::sender_uid_of`）；测试 `tests/test_identity_last_seen.py`。
 
 #### 6.4.1 语义与字段
 
@@ -500,6 +504,8 @@ Authorization: Bearer <持 identity:directory:read 的 app 凭据>
 
 ### 6.6 实现拆分、最小测试与风险
 
+> **已落地（0.7.3 · M1）**：清单逐条已实现（见 §6.3 / §6.4 顶部落地标注与下面「落地回填」）。最小测试：`tests/test_api_identity_directory.py`（14 用例）与`tests/test_identity_last_seen.py`（6 用例），并同步了 `test_api_project_identities.py` / `test_api_identity_owner_surface.py` / `test_api_identity_owner_nickname.py` / `test_api_contract_conformance.py` 的投影键断言。
+
 #### 6.6.1 实现清单（一张实现卡）
 
 - `src/shepherd/identity_store.py`：`_SCHEMA.identities` 表尾加 `last_seen_at`；
@@ -529,6 +535,14 @@ Authorization: Bearer <持 identity:directory:read 的 app 凭据>
   `test_identity_attributes` 补 scope 闭集三值。
 - 文档：本节与 §6.3 / §6.4 标「已落地」（实现回填）；§6.2 的「不返回 `last_seen_at`」
   改口已完成。
+
+**落地回填（0.7.3 · M1）**：以上清单全部实现。两处实现细节与清单的字面差别：①
+`identity_store` 进程内合并表命名 `_LAST_SEEN_MEMO` / `_LAST_SEEN_MEMO_MAX = 4096`
+（LRU，`move_to_end`），并配套 `_last_seen_cutoff`（条件 UPDATE 的时间下界）与
+`_last_seen_recently_attempted` / `_remember_last_seen_attempt`；账本还没建 / 路径不对
+时不占位（否则账本刚建好的 300 秒里该 uid 盖不上）。② 目录授权判据抽在
+`api/app.py::_identity_directory_allowed`（app + active + `app_profiles.scopes` 精确含
+`identity:directory:read`，任一不满足同一 403）。
 - 不新开模块（`src/shepherd` 顶层模块映射不变，`scripts/check-docs.sh` 无新增登记）。
 
 #### 6.6.2 最小测试

@@ -257,6 +257,10 @@ def authenticate(
             else acting_as
         ),
     )
+    #: 0.7.3 · #425：``last_seen_at`` 只盖**凭据持有人** —— 必须在 ``agent:<uid>``
+    #: 派生把 ``credential`` 换成 effective 身份**之前**捕获（代理调用记的是那次
+    #: 露面的人；智能体没有出示自己的凭据）。
+    holder_uid = str(credential.uid or "").strip()
     if dimension != grant_policy.ACTING_AS_SELF:
         account = subjects.resolve_account(credential.uid, conn=conn)
         kind = str(account.kind if account is not None else "").strip().lower()
@@ -300,6 +304,12 @@ def authenticate(
             level=subject.failed_level or subjects.LEVEL_AUTHENTICATED,
             project_id=subject.project_id,
         )
+    if holder_uid:
+        # 0.7.3 · #425：所有 bearer 路由（读 + 写）共用这一次盖章 —— 只盖已证明的
+        # 凭据持有人；失败吞在 ``touch_last_seen`` 里（不许让认证变慢变会失败）。
+        from shepherd import identity_store as identity_ledger
+
+        identity_ledger.touch_last_seen(holder_uid)
     return Authenticated(
         uid=subject.uid,
         key_label=credential.key_label,
