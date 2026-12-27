@@ -12,6 +12,8 @@
 ③ **裁剪** —— 单次 ≤ 50 条、content ≤ 500 字符（标「已截断」）、总输出 ≤ 8000 字符
 ④ **装配** —— 归属与名单闭包持有（不进 schema）；声明标 ``conditional``，
    两个注册表都不因它报漂移
+⑤ **时间边界** —— 相对时间（today / yesterday / Nh / Nd / Nw）按服务器本地时区解析、
+   两端含端点；解析不了的写法**报错并列出可用格式**（不得静默丢成「无过滤」）
 """
 
 from __future__ import annotations
@@ -19,9 +21,12 @@ from __future__ import annotations
 import asyncio
 import importlib
 import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
+from shepherd.tools import session_search as SS
 from shepherd.tools import tool_policy as TP
 from shepherd.tools.session_search import (
     CONTENT_LIMIT,
@@ -337,3 +342,190 @@ def test_no_drift_in_base_or_review_registry():
     review.register(create_skill_manage_tool(lambda: None))
     problems = TP.validate(review.tool_defs())
     assert not [p for p in problems if "session_search" in p], problems
+
+
+# ── ⑤ 时间边界（相对时间 · 失败显式化）────────────────────────────────
+
+
+#: 钉死的一次「现在」（周一 10:30:45，带微秒 —— 微秒必须被截掉）
+NOW = datetime(2026, 12, 28, 10, 30, 45, 123456)  # noqa: DTZ001 - 服务器本地朴素口径
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _bound(value, *, end_of_day=False, now=NOW):
+    return SS._time_bound(value, end_of_day=end_of_day, now=now)
+
+
+def test_calendar_words_resolve_to_whole_local_days():
+    """today / yesterday：since = 当天 00:00:00，until = 当天 23:59:59（含端点）。"""
+    assert _bound("today") == "2026-12-28 00:00:00"
+    assert _bound("today", end_of_day=True) == "2026-12-28 23:59:59"
+    assert _bound("yesterday") == "2026-12-27 00:00:00"
+    assert _bound("yesterday", end_of_day=True) == "2026-12-27 23:59:59"
+
+
+def test_calendar_words_are_case_insensitive_and_trimmed():
+    assert _bound("  TODAY  ") == "2026-12-28 00:00:00"
+    assert _bound("\tYesterday\n", end_of_day=True) == "2026-12-27 23:59:59"
+    assert _bound(" 7D ") == "2026-12-22 00:00:00"
+
+
+def test_relative_hours_are_exact_to_the_second():
+    """Nh 精确到秒（now - N 小时，截掉微秒）；since / until 取同一刻。"""
+    assert _bound("24h") == "2026-12-27 10:30:45"
+    assert _bound("24h", end_of_day=True) == "2026-12-27 10:30:45"
+    assert _bound("1h") == "2026-12-28 09:30:45"
+    assert _bound(" 1H ") == "2026-12-28 09:30:45"
+
+
+def test_relative_days_and_weeks_align_to_natural_days_including_today():
+    """Nd / Nw 按自然日对齐且含今天；since=Nd 与 until=Nd 不重叠也不留缝。"""
+    assert _bound("7d") == "2026-12-22 00:00:00"          # 含今天的过去 7 天起点
+    assert _bound("7d", end_of_day=True) == "2026-12-21 23:59:59"
+    assert _bound(" 7D ") == "2026-12-22 00:00:00"
+    # 1d ≡ today（since） / yesterday（until）
+    assert _bound("1d") == _bound("today")
+    assert _bound("1d", end_of_day=True) == _bound("yesterday", end_of_day=True)
+    # 1w = 7d；2w = 14d
+    assert _bound("1w") == _bound("7d") == "2026-12-22 00:00:00"
+    assert _bound("2w") == "2026-12-15 00:00:00"
+    assert _bound("2w", end_of_day=True) == "2026-12-14 23:59:59"
+    # 相邻两格：since=7d 的前一秒正落在 until=7d 的端点上
+    assert _bound("7d") > _bound("7d", end_of_day=True)
+
+
+def test_relative_forms_follow_the_injected_clock_across_midnight():
+    """跨日：同一写法在不同「现在」下解析到不同日期（时钟注入即验）。"""
+    before = datetime(2026, 12, 28, 23, 59, 59)  # noqa: DTZ001 - 同上
+    after = datetime(2026, 12, 29, 0, 0, 0)  # noqa: DTZ001
+    assert SS._time_bound("today", end_of_day=False, now=before) == "2026-12-28 00:00:00"
+    assert SS._time_bound("today", end_of_day=False, now=after) == "2026-12-29 00:00:00"
+    assert SS._time_bound("yesterday", end_of_day=True, now=after) == "2026-12-28 23:59:59"
+
+
+def test_relative_forms_resolve_in_the_given_timezone():
+    """时区按传入时钟的时区解析（生产路径取服务器本地时区）。"""
+    late = datetime(2026, 12, 29, 0, 30, 0, tzinfo=SHANGHAI)
+    assert SS._time_bound("yesterday", end_of_day=True, now=late) == "2026-12-28 23:59:59"
+    assert SS._time_bound("24h", end_of_day=False, now=late) == "2026-12-28 00:30:00"
+
+
+def test_absolute_bounds_unchanged_and_impossible_dates_now_refused():
+    """既有绝对写法不回归；不存在的日期 ⇒ None（不再静默当成有效过滤）。"""
+    assert _bound("2026-12-01") == "2026-12-01 00:00:00"
+    assert _bound("2026-12-01", end_of_day=True) == "2026-12-01 23:59:59"
+    assert _bound("2026-12-01 08:30") == "2026-12-01 08:30:00"
+    assert _bound("2026-12-01T08:30:15", end_of_day=True) == "2026-12-01 08:30:15"
+    assert _bound("2026-02-30") is None
+    assert _bound("2026-13-01") is None
+    assert _bound("2026-12-01 24:00") is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "0d", "0h", "0w",          # 0 不算时间范围
+        "-1d", "-24h",             # 负号
+        "1.5d", "0.5h",            # 小数
+        "1m", "30s", "1y",         # 不支持的单位
+        "7", "d", "d7", "7days",   # 形状不对
+        "tomorrow", "昨天", "上周",  # 未知词（中文词不在契约里）
+        "", "   ",                 # 空
+        "2026/12/01", "2026-12-01 8:30",  # 绝对写法不合规
+        "9" * 30 + "d",            # 大得离谱 ⇒ 溢出当作解析不了
+    ],
+)
+def test_unparseable_bounds_return_none_never_silently_ignored(bad):
+    assert _bound(bad) is None
+    assert _bound(bad, end_of_day=True) is None
+
+
+def test_invalid_relative_bounds_error_out_with_the_format_list(runtime_db):
+    """失败显式化：非法 since/until ⇒ 报错 + 列可用格式，**不是**静默无过滤。"""
+    tool = create_session_search_tool(CALLER, [])
+    for bad in ("0d", "1m", "-1d", "1.5d", "7", "tomorrow", "2026-02-30"):
+        out = _run(tool, since=bad)
+        assert f"非法 since: {bad!r}" in out, out
+        assert "可用格式" in out and "today" in out and "Nw" in out
+        assert "hits=" not in out            # 没有偷偷执行查询
+        out_until = _run(tool, until=bad)
+        assert f"非法 until: {bad!r}" in out_until
+        assert "hits=" not in out_until
+
+
+def _insert(runtime_db: str, rows: list[tuple[str, str]]) -> None:
+    """往临时库塞消息（session=s-alpha）· Insert fixture rows."""
+    conn = sqlite3.connect(runtime_db)
+    conn.executemany(
+        "INSERT INTO messages(session_id, role, content, created_at) VALUES (?,?,?,?)",
+        [("s-alpha", "user", content, stamp) for content, stamp in rows],
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_since_7d_selects_the_last_seven_calendar_days_inclusive(runtime_db, monkeypatch):
+    """since="7d"（相对今天含 7 天）把 7 天以内的都命中；边界日 00:00:00 含、前一秒不含。"""
+    monkeypatch.setattr(SS, "_local_now", lambda: NOW)
+    _insert(runtime_db, [
+        ("边界内 巡检样本", "2026-12-22 00:00:00"),
+        ("刚出界 巡检样本", "2026-12-21 23:59:59"),
+        ("今天 巡检样本", "2026-12-28 09:00:00"),
+    ])
+    out = _run(create_session_search_tool(CALLER, []), query="巡检样本", since="7d")
+
+    assert "边界内 巡检样本" in out and "今天 巡检样本" in out
+    assert "刚出界 巡检样本" not in out
+    assert "hits=2" in out
+
+
+def test_yesterday_and_today_bracket_the_calendar_day(runtime_db, monkeypatch):
+    """since=yesterday + until=yesterday ⇒ 只要昨天一整天（两端含端点）。"""
+    monkeypatch.setattr(SS, "_local_now", lambda: NOW)
+    _insert(runtime_db, [
+        ("昨天零点 巡检样本", "2026-12-27 00:00:00"),
+        ("昨天末尾 巡检样本", "2026-12-27 23:59:59"),
+        ("前天末尾 巡检样本", "2026-12-26 23:59:59"),
+        ("今天零点 巡检样本", "2026-12-28 00:00:00"),
+    ])
+    tool = create_session_search_tool(CALLER, [])
+
+    only_yesterday = _run(tool, query="巡检样本", since="yesterday", until="yesterday")
+    assert "昨天零点 巡检样本" in only_yesterday
+    assert "昨天末尾 巡检样本" in only_yesterday
+    assert "前天末尾 巡检样本" not in only_yesterday
+    assert "今天零点 巡检样本" not in only_yesterday
+    assert "hits=2" in only_yesterday
+
+    since_today = _run(tool, query="巡检样本", since="today")
+    assert "今天零点 巡检样本" in since_today
+    assert "昨天末尾 巡检样本" not in since_today
+
+
+def test_since_24h_is_exact_to_the_second(runtime_db, monkeypatch):
+    """since="24h" 精确到秒：恰好 24 小时前（含端点）命中，早 1 秒不命中。"""
+    monkeypatch.setattr(SS, "_local_now", lambda: NOW)
+    _insert(runtime_db, [
+        ("正好24小时 巡检样本", "2026-12-27 10:30:45"),
+        ("早了1秒 巡检样本", "2026-12-27 10:30:44"),
+    ])
+    out = _run(create_session_search_tool(CALLER, []), query="巡检样本", since="24h")
+
+    assert "正好24小时 巡检样本" in out
+    assert "早了1秒 巡检样本" not in out
+    assert "hits=1" in out
+
+
+def test_description_and_schema_advertise_relative_bounds():
+    """工具描述 + schema 都要告诉模型「可以直传相对时间」，并写清边界语义。"""
+    desc = SESSION_SEARCH_TOOL_DEF_TEMPLATE["description"]
+    for token in ("today", "yesterday", "Nh", "Nd", "Nw", "23:59:59"):
+        assert token in desc, token
+
+    props = SESSION_SEARCH_TOOL_DEF_TEMPLATE["input_schema"]["properties"]
+    for key in ("since", "until"):
+        for token in ("today", "yesterday", "Nh", "Nd", "Nw"):
+            assert token in props[key]["description"], (key, token)
+    assert "23:59:59" in props["until"]["description"]
+    assert "since=7d" in props["since"]["description"]
+    assert "本地时区" in props["since"]["description"]

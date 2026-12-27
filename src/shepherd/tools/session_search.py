@@ -33,6 +33,21 @@ Profile 配置的 ``capabilities.session_search_allow`` 名单里（缺省 ``[]`
 
 单次 ≤ 50 条，``content`` 每条 ≤ 500 字符（超出打「已截断」），总输出 ≤ 8000 字符。
 裁剪一律**明说**，不静默。
+
+## 时间边界（since / until）
+
+两端都**含端点**（SQL 用 ``>=`` / ``<=``），按**服务器本地时区**解析：
+
+- 绝对：``YYYY-MM-DD`` / ``YYYY-MM-DD HH:MM[:SS]``（``T`` 分隔也认）
+- 日历词：``today``、``yesterday``（``since=yesterday`` ⇒ 昨天 00:00:00；
+  ``until=yesterday`` ⇒ 昨天 23:59:59）
+- 相对时长：``Nh`` / ``Nd`` / ``Nw``（正整数 + 单位，大小写不敏感）——
+  ``Nh`` 精确到秒（``now - N 小时``）；``Nd`` / ``Nw`` 按自然日对齐且**含今天**
+  （``since=7d`` ⇒ 含今天的过去 7 天起点；``until=7d`` ⇒ 7 天前那天的 23:59:59）
+
+解析不了的值（``0d`` / 负号 / 小数 / ``1m`` 之类未知单位 / 乱码）**返回错误并列出可用格式**，
+绝不静默丢弃成「无过滤」—— 事故现场（#459）的形态正是「猜错日期 ⇒ 0 命中却看着正常」，
+静默是这类误判的共犯。
 """
 
 from __future__ import annotations
@@ -42,6 +57,7 @@ import re
 import sqlite3
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +94,18 @@ _PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 #: 时间参数形状：``YYYY-MM-DD`` 或 ``YYYY-MM-DD HH:MM[:SS]``（``T`` 分隔也认）
 _DATE_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}(?::\d{2})?))?\Z"
+)
+
+#: 相对时长形状：正整数 + 单位 h/d/w（大小写不敏感；0 / 负号 / 小数 / 其它单位都不认）
+_RELATIVE_RE = re.compile(r"(\d+)\s*([hdw])\Z", re.IGNORECASE)
+
+#: 日历词（相对「今天」回退的天数）· Calendar words → days back from today.
+_RELATIVE_DAY_WORDS: dict[str, int] = {"today": 0, "yesterday": 1}
+
+#: 非法值错误文案里列出的可用格式（失败显式化 —— 只说「非法」模型改不对）
+_TIME_FORMAT_HINT = (
+    "可用格式：YYYY-MM-DD | YYYY-MM-DD HH:MM[:SS] | today | yesterday | "
+    "Nh | Nd | Nw（正整数 + h/d/w，如 24h、7d、2w）"
 )
 
 #: 常驻线程池（超时不泄漏线程）· Resident pool (timeout doesn't leak threads).
@@ -131,20 +159,106 @@ def _like_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _time_bound(value: str, *, end_of_day: bool) -> str | None:
-    """归一化时间参数 · Normalise a time bound to ``YYYY-MM-DD HH:MM:SS``."""
-    match = _DATE_RE.match(value.strip())
+def _local_now() -> datetime:
+    """服务器本地时间（朴素）· Server-local now.
+
+    与库内 ``created_at`` 同一时间基准（``datetime('now','localtime')``）。
+    相对时间（today / yesterday / Nh / Nd / Nw）全部按它解析 —— 单独抽成函数
+    是为了测试可注入（monkeypatch 即可钉死「今天」）。
+    """
+    return datetime.now()  # noqa: DTZ005 - 故意取服务器本地朴素时间（与库内口径一致）
+
+
+def _relative_bound(lowered: str, *, end_of_day: bool, now: datetime) -> str | None:
+    """相对写法 → ``YYYY-MM-DD HH:MM:SS`` · Resolve a relative bound.
+
+    *lowered* 已 trim + 小写（调用方保证）。语义见 :func:`_time_bound`。
+    """
+    back_days = _RELATIVE_DAY_WORDS.get(lowered)
+    if back_days is not None:
+        day = (now - timedelta(days=back_days)).date()
+        return f"{day.isoformat()} {'23:59:59' if end_of_day else '00:00:00'}"
+
+    match = _RELATIVE_RE.match(lowered)
+    if not match:
+        return None
+    count = int(match.group(1))
+    unit = match.group(2).lower()
+    if count <= 0:                    # 0d / 0h —— 「最近 0 天」不是时间范围，拒绝
+        return None
+    try:
+        if unit == "h":               # 小时：精确到秒（截掉微秒）
+            stamp = now.replace(microsecond=0) - timedelta(hours=count)
+            return stamp.strftime("%Y-%m-%d %H:%M:%S")
+        days = count if unit == "d" else count * 7      # 1w = 7d
+        if end_of_day:                # until：第 N 天前那一天的末尾（含当天）
+            day = (now - timedelta(days=days)).date()
+            return f"{day.isoformat()} 23:59:59"
+        day = (now - timedelta(days=days - 1)).date()   # since：含今天的 N 天起点
+        return f"{day.isoformat()} 00:00:00"
+    except (OverflowError, ValueError):                 # N 大得离谱 ⇒ 当成解析不了
+        return None
+
+
+def _time_bound(
+    value: str,
+    *,
+    end_of_day: bool,
+    now: datetime | None = None,
+) -> str | None:
+    """归一化时间参数 · Normalise a time bound to ``YYYY-MM-DD HH:MM:SS``.
+
+    三种形态（**大小写不敏感**、首尾空白忽略），一律按**服务器本地时区**解析，
+    ``since`` / ``until`` 两端都**含端点**（SQL 用 ``>=`` / ``<=``）：
+
+    1. **绝对时间** —— ``YYYY-MM-DD`` / ``YYYY-MM-DD HH:MM`` / ``YYYY-MM-DD HH:MM:SS``
+       （``T`` 分隔也认）。只给日期时：``since`` ⇒ 当天 00:00:00，
+       ``until`` ⇒ 当天 23:59:59。日期不存在（``2026-02-30``）⇒ 解析不了。
+    2. **日历词** —— ``today`` / ``yesterday``（按自然日）：
+       - ``since=today`` ⇒ 今天 00:00:00；``until=today`` ⇒ 今天 23:59:59
+       - ``since=yesterday`` ⇒ 昨天 00:00:00；``until=yesterday`` ⇒ 昨天 23:59:59
+    3. **相对时长** —— ``Nh`` / ``Nd`` / ``Nw``（``N`` **正整数**；``0`` / 负号 /
+       小数 / 其它单位一律不认）：
+       - ``Nh``（小时 · **精确到秒**）：``now - N 小时``（截掉微秒）；
+         ``since=24h`` 与 ``until=24h`` 取的是同一刻
+       - ``Nd`` / ``Nw``（自然日 · ``1w = 7d`` · **按自然日对齐且含今天**）：
+         ``since=7d`` ⇒ 含今天在内的过去 7 天起点（``today-6`` 的 00:00:00）；
+         ``until=7d`` ⇒ 第 7 天前那一天的末尾（``today-7`` 的 23:59:59）。
+         于是 ``since=1d`` ≡ ``since=today``、``until=1d`` ≡ ``until=yesterday``，
+         且 ``since=Nd`` 与 ``until=Nd`` 两份结果不重叠也不留缝。
+
+    Returns:
+        归一化后的 ``YYYY-MM-DD HH:MM:SS``；解析不了 ⇒ ``None``
+        （调用方**必须报错**，不得静默当成「无过滤」）。
+    """
+    text = (value or "").strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    if lowered in _RELATIVE_DAY_WORDS or _RELATIVE_RE.match(lowered):
+        return _relative_bound(
+            lowered,
+            end_of_day=end_of_day,
+            now=now if now is not None else _local_now(),
+        )
+    match = _DATE_RE.match(text)
     if not match:
         return None
     day, clock = match.group(1), match.group(2)
     if clock is None:
-        return f"{day} {'23:59:59' if end_of_day else '00:00:00'}"
-    if len(clock) == 5:  # HH:MM
-        clock = f"{clock}:{'59' if end_of_day else '00'}"
-    hour, minute, second = (int(part) for part in clock.split(":"))
-    if hour > 23 or minute > 59 or second > 59:
+        bound = f"{day} {'23:59:59' if end_of_day else '00:00:00'}"
+    else:
+        if len(clock) == 5:  # HH:MM
+            clock = f"{clock}:{'59' if end_of_day else '00'}"
+        hour, minute, second = (int(part) for part in clock.split(":"))
+        if hour > 23 or minute > 59 or second > 59:
+            return None
+        bound = f"{day} {clock}"
+    try:
+        datetime.strptime(bound, "%Y-%m-%d %H:%M:%S")  # noqa: DTZ007 - 只验日期存在性，不参与比较
+    except ValueError:                 # 2026-02-30 / 2026-13-01 之类：日期不存在
         return None
-    return f"{day} {clock}"
+    return bound
 
 
 # ── 查询 · Query ────────────────────────────────────────────────────────
@@ -368,8 +482,9 @@ def create_session_search_tool(
             query: 关键词（子串匹配 messages.content；可空 = 按时间列出）
             profile: 要查的 profile 名（缺省 = 自己；他人须在 session_search_allow 里）
             role: 角色过滤（user/assistant/tool/system，可空）
-            since: 起始时间（YYYY-MM-DD 或 YYYY-MM-DD HH:MM[:SS]，含端点）
-            until: 截止时间（同上；只给日期则含当天整天）
+            since: 起始时间（含端点）。YYYY-MM-DD / YYYY-MM-DD HH:MM[:SS] /
+                today / yesterday / Nh / Nd / Nw（如 24h、7d、2w）
+            until: 截止时间（含端点）。格式同上；只给日期或日历词 ⇒ 当天 23:59:59
             limit: 返回条数（1..50，缺省 20）
         """
         from ..paths import get_runtime_db_path
@@ -409,12 +524,12 @@ def create_session_search_tool(
         if str(since or "").strip():
             since_bound = _time_bound(str(since), end_of_day=False)
             if since_bound is None:
-                return f"[session_search] ❌ 非法 since: {since!r}（用 YYYY-MM-DD）"
+                return f"[session_search] ❌ 非法 since: {since!r} —— {_TIME_FORMAT_HINT}"
         until_bound = None
         if str(until or "").strip():
             until_bound = _time_bound(str(until), end_of_day=True)
             if until_bound is None:
-                return f"[session_search] ❌ 非法 until: {until!r}（用 YYYY-MM-DD）"
+                return f"[session_search] ❌ 非法 until: {until!r} —— {_TIME_FORMAT_HINT}"
 
         try:
             wanted = int(limit)
@@ -496,6 +611,14 @@ SESSION_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
         "NOT FOR:\n"
         "- 任意 SQL 查询 —— 那是 db_query；本工具不接受 SQL 文本\n"
         "- 找文件 / 找代码 —— 用 search_files\n\n"
+        "TIME BOUNDS（since / until，两端都含端点，按服务器本地时区解析）:\n"
+        "- 绝对时间：YYYY-MM-DD | YYYY-MM-DD HH:MM[:SS]\n"
+        "- 相对时间（不用自己算日期，直接传）：\n"
+        "  · today / yesterday —— 自然日；since=yesterday ⇒ 昨天 00:00:00，"
+        "until=yesterday ⇒ 昨天 23:59:59\n"
+        "  · Nh —— 精确到秒（now - N 小时）；Nd / Nw（1w=7d）—— 按自然日对齐且含今天："
+        "since=7d ⇒ 过去 7 天起点 00:00:00，until=7d ⇒ 7 天前那天 23:59:59\n"
+        "- 解析不了的写法（0d / 1m / 负号 / 小数）直接报错并列出可用格式\n\n"
         "OUTPUT:\n"
         "- 单次 ≤ 50 条，content 每条 ≤ 500 字符，总输出 ≤ 8000 字符；"
         "被裁剪时会明说（「已截断」）\n"
@@ -525,11 +648,23 @@ SESSION_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
             },
             "since": {
                 "type": "string",
-                "description": "起始时间 YYYY-MM-DD（含端点）· Lower time bound",
+                "description": (
+                    "起始时间（含端点 · inclusive）· Lower time bound: "
+                    "YYYY-MM-DD | YYYY-MM-DD HH:MM[:SS] | today | yesterday | "
+                    "Nh | Nd | Nw（如 24h、7d、2w）。按服务器本地时区解析；"
+                    "Nd/Nw 按自然日对齐且含今天（since=7d ⇒ 过去 7 天起点 00:00:00），"
+                    "Nh 精确到秒（now - N 小时）"
+                ),
             },
             "until": {
                 "type": "string",
-                "description": "截止时间 YYYY-MM-DD（含当天）· Upper time bound",
+                "description": (
+                    "截止时间（含端点 · inclusive）· Upper time bound: "
+                    "YYYY-MM-DD | YYYY-MM-DD HH:MM[:SS] | today | yesterday | "
+                    "Nh | Nd | Nw。只给日期或 today/yesterday ⇒ 当天 23:59:59"
+                    "（yesterday 的 until 是昨天 23:59:59）；until=7d ⇒ 7 天前那天 23:59:59；"
+                    "Nh 精确到秒（now - N 小时）"
+                ),
             },
             "limit": {
                 "type": "integer",
