@@ -859,7 +859,16 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
 #: 还要继续用 —— 契约以后新增操作，差集立刻非空，那时才又有东西要登记。
 #: 命中后：鉴权 → 传输解析（Content-Type / JSON body / Idempotency-Key / If-Match）
 #: → 统一 501 ``not_implemented``。
-_PENDING_WRITE_ROUTES: tuple[RouteSpec, ...] = ()
+_PENDING_WRITE_ROUTES: tuple[RouteSpec, ...] = (
+    # 0.7.1 · #442（Stage 2 设计定稿 D2）：identity 全局属性写面。契约草案已登记
+    # （docs/contracts/api-v1.yaml），实现见 M6 —— 路由在、业务不在 ⇒ 稳定 501。
+    RouteSpec(
+        "PUT",
+        "/v1/identities/{uid}/attributes",
+        "set_identity_attributes",
+        body_required=True,
+    ),
+)
 
 #: 全部写路由（已实现 + 占位）——路由匹配只认这一张表。
 _WRITE_ROUTES: tuple[RouteSpec, ...] = _IMPLEMENTED_WRITE_ROUTES + _PENDING_WRITE_ROUTES
@@ -867,7 +876,15 @@ _WRITE_ROUTES: tuple[RouteSpec, ...] = _IMPLEMENTED_WRITE_ROUTES + _PENDING_WRIT
 #: 契约里已声明、实现里还没有的读操作。批次 A 的「12 个未实现」里它是第 12 个
 #: （11 个写 + 这 1 个读）；批次 B/C/D 落掉 10 个写操作、批次 E 落掉改派之后，
 #: 只剩它 —— 它读的正是写侧落的那本幂等账，所以与写侧同批落地（批次 E）。
-_PENDING_READ_ROUTES: tuple[RouteSpec, ...] = ()
+_PENDING_READ_ROUTES: tuple[RouteSpec, ...] = (
+    # 0.7.1 · #442（Stage 2 设计定稿 D2）：identity 全局属性读面。契约草案已登记
+    # （docs/contracts/api-v1.yaml），实现见 M6 —— 路由在、业务不在 ⇒ 稳定 501。
+    RouteSpec(
+        "GET",
+        "/v1/identities/{uid}/attributes",
+        "get_identity_attributes",
+    ),
+)
 
 #: 全部已进路由表的操作（读侧实现 + 写侧：已实现 / 占位）。
 _ROUTES: tuple[RouteSpec, ...] = _READ_ROUTES + _WRITE_ROUTES + _PENDING_READ_ROUTES

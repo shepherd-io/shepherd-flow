@@ -3,7 +3,7 @@
 > 面向读者：内核贡献者、API 实现者、项目配置界面开发者
 > 前置阅读：[术语表](glossary.md)、[工作项状态与角色](work-item-status-and-roles.md)、[事件自动化](event-automation.md)、[对外接口与状态完整性](api-and-state-integrity.md)
 
-> 状态：**v3 设计基线（0.7.1 · #260 + #442，2026-12-27 用户裁定）**。本文取代 2026-12-27 的 v2 草案：**字段定义全部提升为全局目录（一份词表），Issue / Task 字段通过「项目选择」启用（与 0.6 全局自定义 Issue 角色 + 项目选择同一思路），identity attributes 按全局属性 + 全局定义落地**；v2 的 `field_defs.project_id`、项目内定义 CRUD（`POST/PATCH /v1/projects/{projectId}/fields`）与「全局 vs 项目」待拍板口径作废。当前主仓（0.7.0，迁移 067）只有 legacy `project_field_defs`（定义行、无取值、无 API、无事件），`issue.custom_fields.<key>` 投影恒缺失；v3 在 M1 起把五表模型落进 `flow.db`（迁移 068，含 `field_values.source`），并让自动化**读写一起上**（条件投影与引用校验均为 selection-aware）。各节标注「0.7.0 现状」的句子是实现事实；未标注的按 0.7.1 设计基线执行。**落地进度**：M1（schema / 类型核心）、M2（全局定义 + 项目选择 API）、M3（值 API / 读模型 / `required_at`）已合并 `main`（`8f4bc465`）；**M4a 已落地**（事件目录、selection-aware 条件投影、refs / 规则保存 / doctor F6 切新表、全局字段归档跨项目冲突 —— 见 §8.1–§8.3 / §8.5 的「M4a 已落地」标注）；**M4b 已落地**（`set_custom_field` 动作保存 / 执行 + 自动化命令层 `set_issue_custom_field` / `set_task_custom_field` + `automation_principal` 窄白名单 —— 见 §8.4 的「M4b 已落地」标注）。
+> 状态：**v3 设计基线（0.7.1 · #260 + #442，2026-12-27 用户裁定）**。本文取代 2026-12-27 的 v2 草案：**字段定义全部提升为全局目录（一份词表），Issue / Task 字段通过「项目选择」启用（与 0.6 全局自定义 Issue 角色 + 项目选择同一思路），identity attributes 按全局属性 + 全局定义落地**；v2 的 `field_defs.project_id`、项目内定义 CRUD（`POST/PATCH /v1/projects/{projectId}/fields`）与「全局 vs 项目」待拍板口径作废。当前主仓（0.7.0，迁移 067）只有 legacy `project_field_defs`（定义行、无取值、无 API、无事件），`issue.custom_fields.<key>` 投影恒缺失；v3 在 M1 起把五表模型落进 `flow.db`（迁移 068，含 `field_values.source`），并让自动化**读写一起上**（条件投影与引用校验均为 selection-aware）。各节标注「0.7.0 现状」的句子是实现事实；未标注的按 0.7.1 设计基线执行。**落地进度**：M1（schema / 类型核心）、M2（全局定义 + 项目选择 API）、M3（值 API / 读模型 / `required_at`）已合并 `main`（`8f4bc465`）；**M4a 已落地**（事件目录、selection-aware 条件投影、refs / 规则保存 / doctor F6 切新表、全局字段归档跨项目冲突 —— 见 §8.1–§8.3 / §8.5 的「M4a 已落地」标注）；**M4b 已落地**（`set_custom_field` 动作保存 / 执行 + 自动化命令层 `set_issue_custom_field` / `set_task_custom_field` + `automation_principal` 窄白名单 —— 见 §8.4 的「M4b 已落地」标注）；**M5 已落地**（列表过滤 / 排序 / cursor scope —— 见 §4.2–§4.4 的「M5 已落地」标注，`main = 9ccd9831`）。**#442 Stage 2 设计定稿（D2）**：§九 落到实现可执行粒度（可见性判定矩阵含 SQL、写权与 `source` 推导矩阵、`idp-sync` 承接 `app_profiles.scopes`、`platform-admin` override 只在进程内入口、`source` 覆盖 / 冲突矩阵、契约草案已登记 `docs/contracts/api-v1.yaml`、**结论：不需要迁移 069**、M6 验收清单）；实现见 M6。
 
 自定义字段解决「不同项目需要不同的结构化信息」：故事点、验收口径、影响版本、客户等级、环境、合规标记。它不替代 `issues.metadata` 的临时扩展，而是把**可校验、可授权、可审计**的字段收进一层统一模型：**全局目录**统一「字段叫什么、什么类型、谁能改、何时必填、谁能看」，**项目只决定「本项目启用哪些字段」**；identity 字段是全局属性，不参与项目选择。
 
@@ -187,14 +187,15 @@
 - `field_value_in_use`（409）：PATCH 收紧 `validation_json` / 默认值会让存量值非法（`details.invalid_count` / `entity_ids` / `truncated`）。
 - `all_projects_impact_requires_ack`（409）：新建全局必填字段或 PATCH 变更 `required_at` / 扩大必填范围，而存在 `mode=all` 项目且未带 `acknowledge_all_projects: true`（§5.1；`acknowledge_all_projects` 出现时必须 JSON 布尔，否则 400 `invalid_argument` + `details.reason=acknowledge_all_projects_not_boolean`）。
 - `field_in_use`（409）：项目选择收窄时，待移除字段在本项目 Issue / Task 上仍有 `field_values`（§6.2）。
-- `attribute_source_conflict`（409）：identity 属性的低优先级 `source` 试图覆盖高优先级值或清除（§9.4）。
+- `attribute_source_conflict`（409）：identity 属性的低优先级 `source` 试图覆盖高优先级值或清除（**值相同也 409** —— 不做取值预言机；§9.4.1 / §9.4.2）。`details`：`field_key` / `current_source` / `attempted_source` / `action` ∈ `set` / `clear`。
+- `platform_admin_required`（403）：HTTP API 面出现 `override: true`（API 证明不了 platform-admin；override 只在进程内 CLI 入口，§9.3.4）。
 - `automation_reference_conflict`（409）：全局字段归档时被未软删 automation 规则引用（§8.5；错误码定义在 [事件自动化](event-automation.md) §11.3）。
 
 ### 3.4 值来源 `source`
 
 - `field_values.source` 四值闭集 `manual|automation|api|idp-sync`，默认 `manual`。
 - **按实体类型的可用来源**：issue / task 值 ∈ `manual|automation|api`（`idp-sync` 不接受）；identity 值 ∈ `manual|idp-sync|api`（`automation` 不接受 —— 本版 identity 属性不进自动化）。
-- 来源由**入口 / 主体推导**，不由请求体自报：人类交互写值 = `manual`；自动化 `set_custom_field` = `automation`；其他 API 集成路径 = `api`；身份同步 principal = `idp-sync`。
+- 来源由**入口 / 主体推导**，不由请求体自报：人类交互写值 = `manual`；自动化 `set_custom_field` = `automation`；其他 API 集成路径 = `api`；身份同步 principal = `idp-sync`。identity 属性的完整推导矩阵见 §9.3.2（本人 / active owner ⇒ `manual`；`kind=app` 持 `identity:attributes:sync` ⇒ `idp-sync`、持 `identity:attributes:write` ⇒ `api`；`platform-admin` 的 override 只跳过优先级判定、不改 `source`）。
 - issue / task 值：`source` 作审计与事件 payload 标注，**不设覆盖优先级**（仍按 `expected_revisions` / 权限判定；同值写入不涨 revision）。
 - identity 值：`source` 参与覆盖优先级判定（`idp-sync > manual > api`，§9.4）。
 
@@ -309,7 +310,7 @@
   - Issue：项目 `maintainer` / `owner`，或 Issue `owner` / `assignee`（且其项目角色在 `editable_roles_json` 内）。
   - Task：项目 `maintainer` / `owner`，或 Task `assignee`（且其项目角色在 `editable_roles_json` 内）。
   - 自动化写值走规则动作授权（§8.4），不继承项目角色，`editable_roles_json` 不套用于自动化；`source='automation'`。
-- **Identity**：写权限按 §9.3（身份 owner / `platform-admin` 写 `manual`；`idp-sync` 同步 principal；`api` 集成 principal）；项目关系不授予全局属性写权限。
+- **Identity**：写权限按 §9.3（principal × 关系矩阵，§9.3.2：本人 / active owner（human 或本人凭据）⇒ `manual`；`kind=app` 持 `identity:attributes:sync` ⇒ `idp-sync`、持 `identity:attributes:write` ⇒ `api`；`platform-admin` 的 override 只在进程内 CLI 入口，HTTP `override: true` ⇒ 403 `platform_admin_required`）；**项目关系（含项目 owner / maintainer）不授予全局属性写权限**；`source` 覆盖 / 清除 / 冲突见 §9.4。
 - `editable_roles_json` 只按 `project_members` 的**项目角色**收窄，不混用 0.6 Issue 角色（`workflow_roles`）；`reporter` 默认不可写。
 - 写值要求 `Idempotency-Key`；`PATCH` 支持可选 `expected_revisions`（key → revision，缺失视为 0 / 无）；冲突 ⇒ `409 version_conflict`（带 `field_key` / `current_revision`），**批量请求整笔原子回滚**；未出现在 `values` 里的 key 不校验。
 - 单次 `PATCH` 的 `values` 1..50 个 key（超 ⇒ `400 invalid_argument`，`details.reason=too_many_values`）；`values` 必须是对象。
@@ -322,7 +323,7 @@
 ### 6.4 读可见性
 
 - **Issue / Task 字段**：`visibility=project` → 项目成员可读；`visibility=managers` → 仅 `maintainer` / `owner` 可读（非管理者按不存在处理）。
-- **Identity 字段**：`public|project|managers`，见 §9.2。
+- **Identity 字段**：`public|project|managers` 三档，判定矩阵（表 / 列 / SQL 语义 + 五个读面共用同一裁剪）见 §9.2。
 - 读投影、列表 `include=fields`、列表过滤、排序、自动化条件都执行**同一可见性**；不可见字段按**不存在**处理（`unknown_field` / 投影缺失），不得通过差异（404 vs 403、过滤命中数）推断其存在或取值。项目选择只作叠加：先判可见性，再判是否已选。
 
 ### 6.5 上限
@@ -364,7 +365,7 @@
 - `PATCH /v1/issues/{issueId}/fields`（body `{values: {key: value}, expected_revisions?: {key: N}}`；原子批量；`Idempotency-Key`；Task 同 handler；字段不可用 400（不存在 / 不可见 ⇒ `unknown_field`；可见但已归档 / 未选 / `applies_to` 错配 ⇒ `field_not_selected_in_project`）；`null` ⇒ 400 `field_value_not_allowed`；类型 / 约束 ⇒ `field_type_mismatch` / `field_value_not_allowed`）。响应 `{fields: {key: {value, revision, changed}}, changed}`。
 - `DELETE /v1/issues/{issueId}/fields/{key}`（清除；`Idempotency-Key` 必填；无值 `200 changed=false`；有值删行并写 `clear` 事件；响应 `{fields: {key: {value: null, revision, changed}}, changed}`；Task 同）。
 - `GET /v1/issues/{issueId}/fields/{key}/history`（该 `field_id` + 该实体的 `set` / `clear` 事件，按 `event_id` 升序；字段须已选择且可见，否则 400（不存在 / 不可见 ⇒ `unknown_field`，可见但不可用 ⇒ `field_not_selected_in_project`）；每条含 `action` / `old_value` / `new_value`（解码后；无值 null）/ `source` / `actor_uid` / `actor_kind` / `request_id` / `created_at_ms`；不混入 `def_*` 或其它实体事件；Task 同）。
-- identity 属性 API 另见 §9.5（`/v1/identities/{uid}/attributes`）。
+- identity 属性 API 另见 §9.5（`/v1/identities/{uid}/attributes`；契约草案已登记 **1 条 path / 2 个操作**（GET + PUT），实现见 M6）。
 
 `docs/contracts/api-v1.yaml` 登记该族 **6 条 path / 8 个操作**（issue / task 的 `fields` GET + PATCH、`fields/{key}` DELETE、`fields/{key}/history` GET）。
 
@@ -396,6 +397,7 @@
 - 批量 `PATCH` 对每个变化的字段写一条事件（同一 `request_id`，按 key 排序）。
 - `automation_events.EVENT_TYPES` 登记这两个事件及 payload 字段（目录清单见 [事件自动化](event-automation.md) §4.1）—— **M4a 已落地**：`issue.custom_field_changed`（`resource_type=issue`，直接资源 = issue）与 `task.custom_field_changed`（`resource_type=task`）已登记，payload 字段 `field_id` / `field_key` / `value_type` / `old_value` / `new_value` / `value_revision` / `cleared` / `source` / `request_id`（必填 `field_id` / `field_key` / `value_revision` / `cleared`；`old_value` / `new_value` 为 `any`）；值事件可触发规则，actor 以 `automation:` 开头不级联（沿用现有防环）。M3 阶段只写 `domain_events` 与 `field_events`。
 - payload（M3 实际形状）：`field_id`、`field_key`、`value_type`、`old_value`、`new_value`、`value_revision`、`cleared`、`source`、`request_id`；`clear` 事件 `cleared: true`、`new_value: null`、`value_revision` 记旧 revision + 1；`field_events` 的 `source` 与 `field_values.source` 一致。
+- identity 属性值事件 `identity.attribute_changed` 见 §9.6：字段名与本节两条值事件**同一套**（`old_value` / `new_value` / `cleared` / `value_revision` / `source` / `request_id`），另带 `override` / `reason`；`project_id=''`（全局，不挂项目）；**不进** trigger 目录。
 
 ### 8.2 定义事件与选择事件
 
@@ -443,46 +445,343 @@
 
 ## 九、#442 Identity attributes（全局属性 + 全局定义）
 
-按用户 2026-12-27 裁定「其他按推荐方案执行」，本稿把 Stage 2 决策定为：
+> 状态：**Stage 2 设计定稿（D2 · 2026-12-27）**。本节把 v3 的用户裁定（全局属性 + 全局定义、`public|project|managers`、`source` 优先级 `idp-sync > manual > api`、`platform-admin` override 需 reason / audit、`identity.attribute_changed` 不进 trigger、不参与项目选择）落到**实现可执行粒度**：读面裁剪（表 / 列 / SQL）、写面授权与 `source` 推导（principal × 关系 → source）、`source` 覆盖 / 清除 / 冲突矩阵、API 契约草案（已登记 `docs/contracts/api-v1.yaml` 的 path + 待实现账本登记）、事件与审计、**无新迁移**的逐条核对，以及 M6 实现卡的验收清单。**实现卡按本节执行**；本节与 §3.4 / §6.3 / §8.1 的通用口径冲突时以本节为准（那三层只写 issue / task 的通用规则）。
 
 ### 9.1 定义
 
-- `field_defs.applies_to='identity'`，**全局定义**，**不参与项目选择**；所有未归档 identity 字段对身份账本可用（按 visibility 裁剪）。
-- 定义管理沿用全局 `workflow:manage`（§6.1）。
-- `required_at` **强制 `none`**（无创建 / 迁移 effect）；`editable_roles_json` 不适用 identity（忽略）。
+- `field_defs.applies_to='identity'`，**全局定义**（全局一份词表）、**不参与项目选择**：所有未归档 identity 字段对身份账本里**所有**身份可用（再按 §9.2 的可见性裁剪）。没有「项目作用域的身份属性」；项目选择层（`project_field_selections` / `project_field_selection_items`）**不进** identity 的任何判据。
+- 定义管理沿用全局 `workflow:manage`（§6.1）；`key` / `value_type` / `enum_json` / `validation_json` 的约束与 issue / task 字段同源（`flow/custom_fields.py::validate_and_encode` 是唯一校验 / 编码入口）。
+- `required_at` **强制 `none`**（M1 已落：`validate_definition_invariants` 对 `applies_to='identity'` 且 `required_at != 'none'` 报 `invalid_field_definition`）；identity 字段**不参与** `required_at` 守卫（§五 的 `create` / `start` / `resolve` / `confirm` 四个检查点只看 issue / task 字段）。
+- `editable_roles_json` **对 identity 忽略**（不读、不参与写权，§9.3）：identity 写权由「principal 关系 / 集成 scope」决定，不由项目角色决定。
+- `visibility` 对 identity 取 `public|project|managers`（缺省 `project`）；`public` **仅** identity 字段可用（M1 已落：issue / task 字段 `visibility='public'` ⇒ `invalid_field_definition`）。
+- 非 identity 字段**不得**被属性路径读 / 写：`applies_to != 'identity'` 的 key 在属性面一律按「不存在」处理（§9.3.6）。
 
-### 9.2 可见性（identity 字段）
+### 9.2 可见性判定矩阵（读面唯一判据）
 
-- `public`：任意已认证主体可读；
-- `project`：调用者与身份至少共享一个项目成员关系时可读（**默认**，最小合理可见）；
-- `managers`：`platform-admin` 或该身份 owner 可读；不新增全局角色。
+判据输入（全部来自凭据 + 账本，**不从请求体 / 自述 header 读**）：
 
-列表 / 投影按调用者可见性裁剪；不可见字段按**缺失**，不泄漏存在性。`public` **仅 identity 字段可用**（issue / task 字段用 `project` / `managers`）。
+- 调用者：`caller_uid`（effective uid；`X-Shepherd-Acting-As` 不改变它）。
+- 目标：`target_uid`（`identity.normalize_uid` 规范化后）+ 目标在身份账本里的 `kind` / `status`。
+- 共享项目：`project_members`（flow.db，与 `field_values` **同库**）。
+- owner 关系：`agent_ownership`（identity.db）。
 
-### 9.3 写权限（值）
+读面**不看 `who.kind`**（`human` / `agent` / `app` 一视同仁，只认 uid 与上述关系）。
 
-- 身份 owner（本人 / 其 owner）与 `platform-admin` 可写 `manual`；`idp-sync` 由同步 principal 按来源写；`api` 由集成 principal 写。
-- 项目 `maintainer` / `owner` **不因项目关系**获得全局属性写权限（项目上下文等后续另议）。
+#### 9.2.1 三档（钉死）
 
-### 9.4 `source` 冲突
+| `visibility` | 判为真的条件 | 备注 |
+|---|---|---|
+| `public` | 通过 `_authenticate` 的**任意**已认证主体 | 不要求项目关系、不要求 kind |
+| `project` | 调用者与目标 uid **至少共有一个项目**，且双方在该项目都是 **active** 成员（`project_members.revoked_at_ms IS NULL`） | 行的 `role` **不参与**（`reporter` 与 `owner` 同权）；**缺省档** |
+| `managers` | 目标身份的 owner：`caller_uid == target_uid`（本人）**或**（目标 `kind='agent'` 且 `agent_ownership` 行 `status='active'` 且 `owner_uid == caller_uid`）；**或**已证明的 platform-admin（仅进程内入口，§9.3.4） | **项目 `maintainer` / `owner` 不因项目关系获得 managers 读权**；**不新增全局角色** |
 
-- 确定性优先级：`idp-sync > manual > api`。
-- 同源重复写按 `Idempotency-Key` / revision；
-- 低优先级来源试图覆盖高优先级值或清除 ⇒ `409 attribute_source_conflict`；
-- `platform-admin` 显式 override 需 `reason` 并写审计（`override=true`）；
-- 高优先级覆盖低优先级允许并记 source 变化。
+「目标身份的 owner」的精确口径：**human 本人即 owner**；**agent 的 owner 取 `agent_ownership.owner_uid`（仅 `status='active'`）**；`app` 身份没有 owner 通道（`app_profiles.owner_uid` 本版不参与任何读 / 写权）；智能体自身（`caller_uid == target_uid`）算「本人」。
 
-### 9.5 API
+该「owner 关系」判据与 #386 昵称写权（`api/app.py::_update_identity_nickname`：本人，或 `who.kind == human` ∧ 目标 `kind == agent` ∧ active `agent_ownership.owner_uid == who.uid`）**同一口径**：M6 抽成一个 helper，两处共用，不造第二套定义。
 
-- `GET /v1/identities/{uid}/attributes`（可见性裁剪）
-- `PUT /v1/identities/{uid}/attributes`（`Idempotency-Key`；`source` 由 principal / 入口推导；`expected_revisions`；`override` 仅 `platform-admin` 且需 `reason`）
-- 列表 / 过滤按属性另行在 Stage 2 设计（#442 console 需要时补 `GET /v1/identities?attribute.<key>=...`）。
+#### 9.2.2 SQL 语义（`project` 档）
 
-### 9.6 事件与迁移
+单查（`GET /v1/identities/{uid}/attributes`）：
 
-- identity 值写 `identity.attribute_changed`（`resource_type='identity'`、`resource_id=uid`；payload 带 `field_id` / `field_key` / `old` / `new` / `source` / `value_revision` / `request_id`）；登记 `field_events`（`entity_type='identity'`、`entity_id=uid`）。
-- **不进** 0.7.1 automation trigger 目录（本版 identity 属性只做读 / 写 / 可见性；automation 对 issue / task 自定义字段的读写已覆盖）。
-- 迁移 069：若 068 已含 `source` 与 identity 所需索引，Stage 2 **预计不需要新迁移**；如 Stage 2 发现 identity 专属索引 / 表，再申请 069，不预先占号。不得把项目作用域泄漏进全局身份。
+```sql
+SELECT 1
+  FROM project_members me
+  JOIN project_members other ON other.project_id = me.project_id
+ WHERE me.uid    = :caller_uid  AND me.revoked_at_ms    IS NULL
+   AND other.uid = :target_uid  AND other.revoked_at_ms IS NULL
+ LIMIT 1;
+```
+
+批量（`resolve` / 投影一次取全，**不 N+1**）：
+
+```sql
+SELECT DISTINCT other.uid
+  FROM project_members other
+ WHERE other.revoked_at_ms IS NULL
+   AND other.uid IN (:target_uids)
+   AND other.project_id IN (
+         SELECT project_id FROM project_members
+          WHERE uid = :caller_uid AND revoked_at_ms IS NULL);
+```
+
+- 索引依据：`idx_pm_active (project_id, uid) WHERE revoked_at_ms IS NULL`（唯一部分索引）、`idx_pm_uid (uid, revoked_at_ms)`。
+- 两张表都在 flow.db ⇒ 与 `field_values` 同库，identity 读面可在同一条 SQL 里写成 `EXISTS` 子查询，**不跨库**（身份账本在 identity.db，只用来取 `kind` / `status` / owner 关系，不与 `project_members` 联表）。
+- **目标不存在 / 无共享项目 / 目标已停用（`identities.status != 'active'`）：一律按缺失** —— 该字段不出现在任何读面里，不返回「无权」错误，不区分「字段不存在」与「字段不可见」。
+- **不得**把项目 `mode=all` 字段选择混进 identity 可见性：`project_field_selections.selection_mode='all'` 与 `project_field_selection_items` **不读**（既不授予也不收回 identity 可见性）。identity 字段本来就进不了项目选择（`flow/field_selection.py::field_enabled` 对 identity 恒 `False`；`PUT /v1/projects/{projectId}/fields/selection` 引用 identity 字段 ⇒ 400 `field_not_project_selectable`，M2 已落地）。
+
+#### 9.2.3 五个读面共用同一裁剪
+
+裁剪判据集中在一个函数（M6 落 `flow/identity_attributes.py`：`visible_identity_fields(conn, *, caller_uid, target_uid, is_manager)`，`is_manager` = 9.2.1 的 owner 关系）：
+
+| 读面 | 形状 | 无值 / 不可见 / 未知 uid |
+|---|---|---|
+| `GET /v1/identities/{uid}/attributes` | `{uid, attributes: {key: {value, revision, value_type, source, updated_at_ms}}}`，**有值才出现**，按 `key` 升序 | 无可见值 ⇒ `attributes: {}`；未知 / 畸形 uid ⇒ 200 + `attributes: {}`（**不 404**，按缺失） |
+| `GET /v1/identities/{uid}` 投影 | 新增**恒定键** `attributes: {key: value}`（只有值，不带元数据） | 恒 `{}`（含 `exists:false` 最小投影） |
+| `POST /v1/identities/resolve` 批量 | 每项同形（`attributes: {key: value}`） | 同上；一次批量取值，**不 N+1**（§9.5.5） |
+| `PUT /v1/identities/{uid}/attributes` 响应 | **只回显请求里出现过的 key**（`{value, revision, changed}`） | 不回显其它属性、不回显目录（§9.5.2） |
+| （后续）`GET /v1/identities?attribute.<key>=…` | 本版**不做**（#442 控制台需要时另立卡；语义必须先可见性后过滤，避免侧信道） | — |
+
+「有值才出现」与 issue / task 的 `GET .../fields`（无值也给 `{value:null, revision:0, source:""}`）**刻意不同**：那边枚举的是「本项目已选字段」（小集合）；这边若枚举可见定义，等于把全局词表（≤200）乘上 `resolve` 的 200 个 uid = 4 万条。字段目录请走 `GET /v1/custom-fields?applies_to=identity`（§7.1，任意已认证可读）。
+
+**投影的取数次数**（`resolve` ≤200 uid 同价）：`field_defs`（identity 活跃定义）1 次 + `field_values`（`entity_type='identity' AND entity_id IN (…)`）1 次 + 共享项目 1 次（仅当有任一可见字段是 `project` 档）+ owner 关系复用 `_identity_projections` 现有的 `bindings_of` 批量读数。**不随 uid 数增长**。
+
+### 9.3 写权限与 `source` 推导（唯一真源，不由请求体自报）
+
+#### 9.3.1 principal 事实
+
+写面用到的全部事实（都从凭据 + 账本推导）：
+
+- `who.uid`（effective uid）、`who.kind` ∈ `human|agent|app`（身份账本 `identities.kind`）、`who.actor_uid`（真实操作者，**只进审计**，不参与判定）。
+- 目标：`identities.kind` / `status`（identity.db）。
+- 目标为 agent 时的 `agent_ownership (owner_uid, status)`（identity.db）。
+- `who.kind == 'app'` 时的 `app_profiles.scopes`（identity.db，§9.3.3）。
+- 已证明的 platform-admin：**只有进程内入口**（§9.3.4）。
+
+`X-Shepherd-Acting-As` 的 `owner` 维度**不改变** identity 属性判据 —— 判据一律按 **effective uid**：以 `acting_as: owner` 行动的智能体（effective uid 仍是该智能体）**不能**写它 owner 的人类身份属性（403）。人类以 `agent:<uid>` 反代自己的智能体时 effective uid = 该智能体 = 目标 ⇒ 走「本人」通道（`manual`）。
+
+#### 9.3.2 写权限 × `source` 矩阵（唯一真源）
+
+| 调用者 principal | 与目标的关系 | 允许的 `source` | 允许写 | 拒绝码（`details.reason`） |
+|---|---|---|---|---|
+| human | `caller == target`（本人） | `manual` | ✅ | — |
+| human | 目标是 agent 且 active `agent_ownership.owner_uid == caller` | `manual` | ✅ | — |
+| human | 其他（含**项目 owner / maintainer**、陌生人） | — | ❌ | 403 `field_readonly`（`identity_attribute_forbidden`） |
+| agent | `caller == target`（本人凭据，或人类的 `agent:<uid>` 反代） | `manual` | ✅ | — |
+| agent | 其他（含它 owner 的人类身份） | — | ❌ | 403 `field_readonly`（`identity_attribute_forbidden`） |
+| app | `scopes` 含 `identity:attributes:sync` | `idp-sync` | ✅ | — |
+| app | 无 sync、含 `identity:attributes:write` | `api` | ✅ | — |
+| app | 两者都无 / 无 `app_profiles` 行 / scopes 坏数据 | — | ❌ | 403 `field_readonly`（`identity_attributes_scope_required`） |
+| platform-admin（进程内证明，§9.3.4） | operator 证明通过 | `manual`（+ `override`） | ✅ | — |
+| 任何自称管理员（HTTP 任意形态） | — | — | ❌ | 403 `platform_admin_required` |
+
+钉死：
+
+- `source` **完全由 principal 推导**；请求体里**没有** `source` 字段（出现即 400 `invalid_argument` / `unknown_body_field`）。
+- app 同时持有两个 scope ⇒ **`idp-sync` 优先**（确定性规则；不做「per-request 选 source」—— 那等于把 source 变回自报）。
+- 项目角色（`project_members.role`）与 `editable_roles_json` **完全不参与** identity 写权（§6.3 的「项目 maintainer / owner 无条件可写」只对 issue / task 值生效）。
+- `app_profiles.owner_uid` **不**授予写权（app 自己的身份属性走集成 scope 写）。
+- 目标不存在 ⇒ **404 `identity_not_found`**（写面绝不创建身份）。404 先于 403，口径同 #386 昵称写面（身份存在性本来就对任意已认证调用者公开：`GET /v1/identities/{uid}`）。
+
+#### 9.3.3 `idp-sync` 同步 principal 的承载：`app_profiles.scopes`
+
+- **载体**：`app_profiles.scopes`（identity.db，`TEXT`，逗号分隔；写入口现成：`IdentityStore.upsert_app(uid, scopes=(...))`）。**本版是它的第一个读取点** —— 目前全仓只写不读（无任何 enforcement）；M6 新增的解析器是唯一读点，不引入第二套角色模型。
+- **scope 名（闭集；M6 落常量 `flow/identity_attributes.py::SCOPE_WRITE` / `SCOPE_SYNC`）**：
+  - `identity:attributes:write` ⇒ 允许 `source='api'`；
+  - `identity:attributes:sync` ⇒ 允许 `source='idp-sync'`。
+- **解析**：`scopes.split(",")` → `strip()` → 去空 → **精确匹配**（大小写敏感、不认前缀 / 通配）；NULL / 缺行 / 坏数据 ⇒ **按空集**（fail-closed ⇒ 403）。
+- **默认关闭**：`upsert_app` 缺省 `scopes=()`，**没有任何内置 app 带这两个 scope** ⇒ 不显式写 identity.db 就永远 403。
+- **运营入口**（M6 CLI，进程内，证明同 §9.3.4）：`shepherd identity app-scope set <app-uid> --scopes identity:attributes:sync[,identity:attributes:write]`（`--scopes ""` = 收回）；写 `app_profiles.scopes` 并写审计事件 `identity.app_scope_changed`（`resource_type='identity'`、`resource_id=<app uid>`、payload：`before` / `after` / actor / operator 证明）。该事件同样**不进** trigger 目录。
+- **不新增全局角色**：scope 是「单个 app 的能力标签」（账本数据），不进 `ROLE_ORDER`、不进 `project_members`、与 `workflow:manage` 无关。
+- **配置事实表影响：无**。不引入任何 `config.yaml` 键（`scripts/gen-config-table.py --check` 结果不变；`docs/design/configuration-facts.md` 是生成物，不改）。
+
+#### 9.3.4 `platform-admin` 在 API 面的已证明识别（override 只在一个入口）
+
+实现现状（已核实）：`platform-admin` 只有**进程内**证明 —— `profile_cli.operator.resolve_operator` 要求 `profile.yaml` 显式 `role: platform-admin` **且** `/proc/self/cgroup` 单元证明；`flow/owner_claim.py` 因此明文写「**不新增 HTTP 端点** —— HTTP 凭据证明不了调用进程的 unit」；`src/shepherd/api/` 内没有任何 platform-admin 判定。
+
+**定稿**：
+
+- **override 入口唯一**：进程内 CLI（M6）
+  `shepherd identity attribute set <uid> --key <key> (--value <json> | --clear) [--expected-revision N] --reason <text>`
+  - 操作者判定**复用 `resolve_operator`**，与 `owner_claim._require_proven_admin` 同一判据：`kind == "admin"` ∧ `proven` ∧ `role == "platform-admin"`；不通过 ⇒ 拒（`platform_admin_required`，退出码 2）。
+  - **没有 `--by`**：操作者 uid 由 `subjects.resolve_identity(operator.profile)` 解析；解析不确定 ⇒ fail closed（`operator_identity_unresolved`，退出码 3）。
+  - `--reason` **必填**（缺 ⇒ `reason_required`）；trim 后非空、≤500 字符。
+  - 该入口**恒为 override**（写 `override: true`）：管理员入口即 override 入口，不设第二个「管理员非 override」写法。
+  - 仍要走字段活跃性（`unknown_field`）、类型 / 约束校验（`validate_and_encode`）、`--expected-revision`（如给）；进程内入口不写 HTTP 幂等账（无 `Idempotency-Key` 概念，与 owner claim 同口径），`request_id` 由 CLI 生成 `cli:<uuid4>` 以便与事件对齐。
+- **HTTP 面不承认自称的管理员**：
+  - `PUT /v1/identities/{uid}/attributes` 的 body 接受 `override`（JSON 布尔）与 `reason`，但 **`override: true` 一律 403 `platform_admin_required`** —— 不看调用者是谁、不看 profile、不读任何自述字段（`acting_as` 只有 `self` / `owner` / `agent:<uid>` 三个取值，**没有管理员维度**）。
+  - `override` 缺省 `false`；`override: false` 时 `reason` 必须缺省或空串，非空 ⇒ 400 `invalid_argument`（`reason_without_override`）。
+  - 因此普通 API 调用者**无法**获得「跳过优先级」的能力：它既不在 HTTP 分支里，也不在 scope 里，也没有 header 维度。
+- **`managers` 档的管理员读**同理：HTTP 面证明不了 platform-admin ⇒ 读面 `managers` 在 HTTP 实际是「本人 / active owner」两通道；管理员读走进程内入口（CLI 输出 JSON）或运维直读。这是**刻意**口径，不假装 API 能证明管理员。
+
+#### 9.3.5 写面不判可见性（与读面口径分离）
+
+写权只由「principal 关系 / 集成 scope + 字段活跃 + `applies_to='identity'`」决定；`visibility` **只在读面裁剪**（与 §8.4 自动化写值不套用 `editable_roles_json` / `visibility` 同一纪律）。理由：`idp-sync` 的业务就是填 `managers` 可见的权威属性；若写面套可见性，同步 principal 会被自己的读权限卡死。
+⇒ 结果：一个主体可能**写得进读不出**（`field_readonly` 只在真的无写权时出现）。`field_events` / `domain_events` 留痕可审计（§9.6）；M6 必须显式测这条（§9.8 场景「app 能写 `managers` 字段」）。
+
+#### 9.3.6 字段判定（写面「可用性」）
+
+| 情形 | 结果 |
+|---|---|
+| `key` 形态非法（空 / 不匹配 `^[a-z][a-z0-9_]{1,39}$`） | 400 `invalid_argument`（`invalid_field_key`） |
+| 没有该 `key` 的活跃定义 | 400 `unknown_field`（`custom_field_not_found`） |
+| 只有归档行 | 400 `unknown_field`（`field_archived`） |
+| 活跃定义但 `applies_to != 'identity'` | 400 `unknown_field`（`applies_to_mismatch`） |
+
+三者**同码** `unknown_field`（`details.reason` 只作日志 / 调试细分，不构成可区分的对外语义差）：属性路径只认 identity 词表，不泄漏 issue / task 字段名空间。归档字段不可写；归档前的历史值与事件仍可读（§2.4）。
+
+### 9.4 `source` 覆盖 / 清除 / 冲突矩阵与 revision
+
+优先级（M6 落常量 `flow/custom_fields.py::ATTRIBUTE_SOURCE_PRIORITY`）：`idp-sync(3) > manual(2) > api(1)`。
+
+#### 9.4.1 判定表
+
+| 当前状态 | 写者 source `Sc` | 动作 | 结果 |
+|---|---|---|---|
+| 无行（当前 revision 0） | 任意允许的 `Sc` | set | 行 `revision=1`、`source=Sc`、`field_events set`（old 空）、`identity.attribute_changed`（`cleared:false`） |
+| 有行（值 `V`、源 `S`） | `Sc == S`，值相同 | set | **no-op**：`changed=false`、revision 不涨、不写任何事件 |
+| 有行 | `Sc == S`，值不同 | set | `revision+1`、覆盖值、`source` 不变、事件 `set`（old `V` → new） |
+| 有行 | `Sc > S`（高源覆盖低源） | set | `revision+1`、覆盖值、`source` 改写为 `Sc`、事件 `set` —— **值相同也照样 `revision+1` + 改写 source + 写事件** |
+| 有行 | `Sc < S` | set | **409 `attribute_source_conflict`**（`details`: `field_key` / `current_source` / `attempted_source` / `action="set"`），**值相同也拒**（9.4.2） |
+| 无行 | 任意允许的 `Sc` | clear（`value: null`） | **no-op**：`changed=false`（M3 口径，不写事件） |
+| 有行 | `Sc >= S` | clear | 删 `field_values` 行；`field_events clear`（old 旧值、new 空、`value_revision`=旧+1）；`identity.attribute_changed`（`cleared:true`、`new_value:null`）；此后「当前 revision」= 0（下次 set 从 1 起，§6.3 同口径） |
+| 有行 | `Sc < S` | clear | **409 `attribute_source_conflict`**（`action="clear"`） |
+| 任意 | **override**（仅进程内，§9.3.4） | set / clear | **跳过**本表 `Sc` 与 `S` 的优先级两列；字段活跃 / key 形态 / 类型约束 / `expected_revisions` 照旧全文生效 |
+
+#### 9.4.2 两条钉死口径
+
+1. **「无变化」的判据是 `(value_json, source)` 二元组**，不是只看值（清除看行是否存在）。所以「同源同值」才 no-op；**高源覆盖低源即使值相同也是变更**（`revision+1`、source 改写、写事件）—— 否则 `idp-sync` 的权威永远落不进 `field_values.source`，下一步 `manual` 仍能覆盖它，优先级形同虚设。这是 §6.3「同值写入按无变化处理」在 identity 上的**精确化**（issue / task 的 `source` 不参与优先级，原口径不变）。
+2. **低源写入一律 409，即使值相同**：若做成「值相同回 200 no-op、值不同回 409」，低源主体就得到一个「猜当前值」的预言机（200 / 409 二值即可逐字探测高源当前值）。fail-closed 拒绝，不提供取值侧信道。
+
+#### 9.4.3 `expected_revisions`
+
+- 请求可带 `expected_revisions: {key: N}`：出现某 key 时与当前 `field_values.revision`（无行 = 0）比对；不符 ⇒ **409 `version_conflict`**（`details`: `field_key` / `expected_revision` / `current_revision`），**整批原子回滚**。
+- `expected_revisions` 的 key 必须出现在 `attributes` 内（否则 400 `invalid_argument` / `expected_revisions_key_not_in_values`，与 M3 同一 reason）；值必须是非负整数（`invalid_expected_revision`）。
+- 冲突码用**既有** `version_conflict`（M3 同码）；契约里不新造 `revision_conflict` 这套第二词汇。
+
+#### 9.4.4 校验顺序（定死；每步失败都整批零写入）
+
+传输层（Content-Type / JSON 对象 / `Idempotency-Key` 必填）→ body 形状（`_normalize_attribute_batch`：`attributes` 非空对象、1..50 key、`override` 布尔、`reason` 规则、`expected_revisions` 形状）→ **幂等登记**（先于一切可变状态检查）→ 目标身份存在（404 `identity_not_found`）→ 写权与 `source` 推导（403）→ 字段可用性（400 `unknown_field`）→ `expected_revisions` 比对（409 `version_conflict`）→ source 优先级（409 `attribute_source_conflict`）→ 类型 / 约束校验（`validate_and_encode` **整批先跑完**，400）→ 写入（`(value_json, source)` 与当前行相同则跳过该 key）→ 幂等 finish。任一失败走 `fail(...)` 释放幂等占位（§7.5 同口径）。
+
+#### 9.4.5 幂等
+
+- `Idempotency-Key` **必填**（HTTP 面）：缺 ⇒ 400 `idempotency_key_required`。
+- 幂等单元 = **整个 PUT 请求**；body hash 覆盖 `uid` + `attributes` + `expected_revisions` + `override` + `reason`（**不含**派生 source —— 它由 principal 推导，不来自 body）。
+- 同 key 同体 ⇒ 返回首次结果（`changed` / `revision` 原样），**不重复写** `field_values` / `field_events` / `domain_events`。
+- 同 key 不同体 ⇒ 409 `idempotency_mismatch`。
+- 失败（任何 4xx）**不占键**：占位删除，同 key 修正后可重试。
+- TTL 沿用 `idempotency` 表现有 `TTL_SECONDS`；批量请求以整批为一个幂等单元，不做逐字段幂等（§7.5）。
+- CLI（进程内 override 入口）不写幂等账（无 `Idempotency-Key` 概念）。
+
+### 9.5 API 契约（草案 · 已登记 `docs/contracts/api-v1.yaml`；本卡不写实现代码）
+
+**1 条 path / 2 个操作**（`GET` + `PUT`），与 §7.3 的值族同形不同面；不设 `DELETE`（清除 = `value: null`，一个语义一个写法，与 §8.4 `set_custom_field` 的 `value: null` 一致）。
+
+#### 9.5.1 `GET /v1/identities/{uid}/attributes`
+
+- 鉴权：**任意已认证主体**（与 `GET /v1/identities/{uid}` 同级：不按项目 / kind 裁剪，裁剪在可见性层 §9.2）。
+- 200：
+
+```json
+{
+  "uid": "<规范化 uid；不可规范化时为原样输入>",
+  "attributes": {
+    "<key>": {"value": "<decoded>", "revision": 1, "value_type": "string",
+              "source": "manual", "updated_at_ms": 1798363782000}
+  }
+}
+```
+
+- 只含**有值且对调用者可见**的字段，按 `key` 升序；无值 / 不可见 / 已归档 / 非 identity 字段**不出现**。
+- 未知 uid / 畸形 uid ⇒ **200** + `attributes: {}`（按缺失，不 404）。
+- 401 `unauthorized`（未认证）。无 404。
+
+#### 9.5.2 `PUT /v1/identities/{uid}/attributes`
+
+请求体（闭集 `attributes` / `expected_revisions` / `override` / `reason`；未知键 ⇒ 400 `invalid_argument` / `unknown_body_field`）：
+
+```json
+{
+  "attributes": {"<key>": "<value|null>"},
+  "expected_revisions": {"<key>": 3},
+  "override": false,
+  "reason": ""
+}
+```
+
+- `attributes`：必填、非空对象、1..50 个 key（`field_values.VALUE_BATCH_LIMIT`）；**`value: null` = 清除**。
+- `override` / `reason`：见 §9.3.4（HTTP 面 `override: true` ⇒ 403）。
+- 200：
+
+```json
+{"attributes": {"<key>": {"value": "<decoded|null>", "revision": 4, "changed": true}}, "changed": true}
+```
+
+  - `attributes` 的 key 集 **== 请求的 key 集**（按 key 升序）；**不回显**其它属性、不回显目录（调用者已经给了值，回显其它字段只会重造一次读面裁剪）。
+  - 清除时 `revision` = 旧 revision + 1（M3 §6.3 同口径：只记在响应与事件里；行已删 ⇒ 之后的当前 revision 是 0）。
+  - `changed`：任一 key 有变更即 `true`；同源同值 / 清空无值字段 ⇒ `false`。
+- **整批原子**：任一 key 失败（字段 / 权限 / 冲突 / 类型）⇒ 整笔 0 行写入（`field_values` / `field_events` / `domain_events` / revision 全不变）。必须整批校验通过后才进写库循环（同 M3 `commands._store_field_values` 的纪律）。
+- **与 `PATCH /v1/identities/{uid}` 的边界（昵称不动）**：`PATCH /v1/identities/{uid}` 仍是昵称专用（body 白名单 `nickname`、写 `identities.nickname`、#386 权限），**不接受** `attributes`；`PUT .../attributes` **不碰** `identities` 表（不写 `nickname` / `display_name` / `handle` / `status`）。两个端点互不代管、不合并。
+
+#### 9.5.3 错误码闭集（契约登记）
+
+| HTTP | code | `details.reason`（闭集） |
+|---|---|---|
+| 400 | `unknown_field` | `custom_field_not_found` / `field_archived` / `applies_to_mismatch`（**对外同码**，§9.3.6） |
+| 400 | `field_type_mismatch` | 复用 `custom_fields.validate_and_encode`（details 带 `field_key` / `value_type`） |
+| 400 | `field_value_not_allowed` | 枚举外 / `disabled` 选项 / 约束不满足（同 `validate_and_encode`） |
+| 400 | `invalid_argument` | `unknown_body_field` / `attributes_required` / `attributes_not_object` / `too_many_attributes` / `invalid_field_key` / `override_not_boolean` / `reason_without_override` / `reason_not_string` / `reason_too_long` / `expected_revisions_not_object` / `expected_revisions_key_not_in_values` / `invalid_expected_revision` |
+| 400 | `idempotency_key_required` | —（缺 `Idempotency-Key`） |
+| 403 | `field_readonly` | `identity_attribute_forbidden` / `identity_attributes_scope_required` |
+| 403 | `platform_admin_required` | —（HTTP 面 `override: true`） |
+| 404 | `identity_not_found` | —（写面：目标不在账本 / uid 形状不合格） |
+| 409 | `version_conflict` | `version_conflict`（`field_key` / `expected_revision` / `current_revision`） |
+| 409 | `attribute_source_conflict` | `attribute_source_conflict`（`field_key` / `current_source` / `attempted_source` / `action` ∈ `set` / `clear`） |
+| 409 | `idempotency_mismatch` | —（同 key 不同体） |
+
+新进契约 `Error.code` enum 的只有两个：`attribute_source_conflict`（`flow/custom_fields.py::ATTRIBUTE_SOURCE_CONFLICT` 已是常量）与 `platform_admin_required`（与 `flow/owner_claim.py::CODE_PLATFORM_ADMIN_REQUIRED` 同名）。M6 把它们补进 `api/errors.py::ENVELOPE_CODES`。
+
+#### 9.5.4 契约状态与门禁
+
+- 本卡把这条 path 的**契约草案**写进 `docs/contracts/api-v1.yaml`，并按仓内既有「契约先行 → 待实现账本」机制登记：`api/app.py` 的 `_PENDING_WRITE_ROUTES` / `_PENDING_READ_ROUTES` + `tests/test_api_contract_conformance.py` 的 `PENDING_WRITE_OPS` / `HANDLERS` / `SAMPLES`（契约里有、实现里还没有的操作 ⇒ 稳定 501 `not_implemented`，`details.operation` 点名 handler，鉴权仍先于一切）。**本卡不写实现代码**；M6 落 handler 时同批销账（移出 pending、进 `_IMPLEMENTED_WRITE_ROUTES` / `_WRITE_HANDLERS`）。
+- 门禁：`scripts/check-docs.sh .`、`tests/test_api_contract_conformance.py`、`scripts/gen-config-table.py --check`、`scripts/prepush-redline-check.sh`。
+
+### 9.6 事件 / 审计
+
+- **`field_events`（append-only，同一事务）**：`entity_type='identity'`、`entity_id=uid`、`action ∈ {set, clear}`、`old_value_json` / `new_value_json`（稳定编码；clear 的 `new_value_json=''`）、`source`（`manual|api|idp-sync`）、`actor_uid=subject.uid`、`actor_kind=subject.kind`、`request_id`。写入复用 `commands._field_event_append`。`field_events` **没有** `override` / `reason` 列（068 不为审计字段加列，不建 069）。
+- **`domain_events`（同一事务）**：action `identity.attribute_changed`，`resource_type='identity'`、`resource_id=uid`、**`project_id=''`**（全局资源，不挂项目 ⇒ 不出现在 `GET /v1/projects/{projectId}/events` 的项目流里，也不随项目删除消失）。payload（钉死）：
+
+```json
+{
+  "field_id": "fld_…", "field_key": "<key>", "value_type": "string",
+  "old_value": null, "new_value": "…",
+  "value_revision": 1, "cleared": false,
+  "source": "manual", "request_id": "req_…",
+  "override": false, "reason": ""
+}
+```
+
+  - 与 §8.1 的两条值事件**同一套字段名**：`old_value` / `new_value`（本节初稿的 `old` / `new` 作废 —— 三族值事件一个词表）、`cleared`、`value_revision`、`source`、`request_id`、`field_id`、`field_key`、`value_type`。
+  - `override: true` 的写事件**另外**带 `operator_profile` / `operator_unit` / `operator_proven` / `operator_proof`（与 `owner.breakglass_claimed` 同名字段），`reason` 为管理员给的理由（trim 后 ≤500）。
+  - 批量：每个**发生变化**的 key 一条（按 key 升序），同一 `request_id`；no-op 的 key 不写。
+  - actor 列：`actor_uid = subject.audit_uid`（代理调用记真实操作者）、`actor_agent`、`on_behalf = subject.owner_uid`（走 `_emit` 现成口径）。
+- **不进 0.7.1 automation trigger 目录（钉死）**：`automation_events.EVENT_TYPES` **不登记** `identity.attribute_changed` ⇒ 规则保存期不能以它作 trigger（按现有 `unknown_event` 类拒绝）、runner 运行期不匹配、identity 值写入**不触发**任何规则；自动化条件路径也只有 `issue.custom_fields.*` / `task.custom_fields.*`（`field_enabled()` 对 identity 恒 `False`、`applies_to` 错配同口径）。`identity.app_scope_changed`（§9.3.3）同口径不进目录。
+- **谁可读**：`override` / `reason` 与全部审计事实只在 `domain_events.payload_json`；**本版不新增** identity 属性历史 HTTP 端点（#442 控制台提出需求时再补，语义同 §7.3 的 `history` 但可见性按 §9.2）；普通调用者经任何读面都**看不到** `override` / `reason` / 事件；运维与平台管理员直读 flow.db 事件流水。
+
+### 9.7 迁移（结论：**不新增**，069 不占号）
+
+逐条核对 068 已足（M6 只写代码与测试，不动 schema）：
+
+- `field_values`：`entity_type CHECK IN ('issue','task','identity')` ✓、`source CHECK IN ('manual','automation','api','idp-sync')` ✓、`PRIMARY KEY (field_id, entity_type, entity_id)` ✓、索引 `idx_field_values_entity (entity_type, entity_id)` ✓（identity 读面 `entity_type='identity' AND entity_id IN (…)` 走它）。
+- `field_events`：`entity_type CHECK IN (…, 'identity', 'field')` ✓、`source` 同 ✓、索引 `(entity_type, entity_id, created_at_ms)` ✓、append-only 触发器 ✓。
+- `field_defs`：`applies_to CHECK IN (…, 'identity')` ✓、`visibility CHECK IN ('project','managers','public')` ✓（`public` 仅 identity 由写侧 M1 强制）。
+- 无 `project_id` 列 ⇒ identity 值与项目删除天然解耦（`delete_project` 只按 `entity_type IN ('issue','task')` 清值，identity 值与事件保留，M1 / M2 已测）。
+- 无 `reason` / `override` 列需求（审计字段落 `domain_events.payload_json`）⇒ 不出 069。若 M6 实现时发现确实需要新索引（例如按 `entity_id` 反查 identity 值的新形状），先在本节登记再申请号，不预先占号。
+
+### 9.8 M6 实施验收清单（给下一张实现卡）
+
+**实现面**：
+
+1. `flow/identity_attributes.py`（新）：判据唯一入口 —— `is_identity_owner(...)`（与 #386 昵称判据合并成一处，`api/app.py::_update_identity_nickname` 改为调用它）、`visible_identity_fields(...)`、`read_attributes(...)`、`write_attributes(...)`、常量 `SCOPE_WRITE` / `SCOPE_SYNC` / `ATTRIBUTE_SOURCE_PRIORITY` / `IDENTITY_APP_SCOPES`。
+2. `commands.set_identity_attributes(credential, *, uid, attributes, expected_revisions, override, reason, request_id, idempotency_key, conn/path, now_ms)`：单一写命令（HTTP handler 与 CLI 共用）；顺序与原子性按 §9.4.4；复用 `validate_and_encode`（不改校验）、`_field_event_append`、`_emit`、`_idem_guard` / `_idem_finish`。
+3. GET 面读函数：一次定义读 + 一次取值读 + 至多一次共享项目读（§9.2.3）。
+4. API：`GET /v1/identities/{uid}/attributes`（读侧鉴权同 `identity_detail`）与 `PUT ...`（写侧 `RouteSpec(..., body_required=True)` + `_WRITE_HANDLERS`）；`override: true` ⇒ 403 `platform_admin_required`（HTTP handler **恒传** `override=False` 给命令层）；`api/errors.py` 补 `attribute_source_conflict` / `platform_admin_required` 进 `ENVELOPE_CODES`。
+5. `_identity_projections`：加恒定键 `attributes: {key: value}`（`exists:false` 最小投影也 `{}`）；`resolve` 批量一次取值（§9.2.2 批量 SQL；用 `conn.set_trace_callback` 计数断言不随 uid 数增长，口径同 `tests/test_api_identity_owner_nickname.py`）。
+6. CLI：`shepherd identity attribute set …`（override 入口，证明复用 `resolve_operator` + 与 `_require_proven_admin` 同判据）与 `shepherd identity app-scope set …`（写 `app_profiles.scopes` + 审计 `identity.app_scope_changed`）。
+7. 既有实现回归（**无需改代码**，但要断言）：`applies_to='identity'` 定义创建（M1 不变量：`required_at` 非 `none` 拒、issue 字段 `public` 拒）、`PUT .../fields/selection` 引用 identity key ⇒ 400 `field_not_project_selectable`、`GET /v1/projects/{id}/fields` 不列 identity 字段、删项目保留 identity 值。
+8. 需**同步更新**的既有断言（形状断言，可预期）：`tests/test_api_contract_conformance.py::test_identity_resolve_is_a_read_route_with_owner_projection`、`tests/test_api_identity_owner_surface.py`（逐字投影的两处）补 `"attributes": {}`。
+9. 契约销账：移出 `_PENDING_*` / `PENDING_WRITE_OPS` / `HANDLERS` / `SAMPLES`，进 `_IMPLEMENTED_WRITE_ROUTES` 与 `IMPLEMENTED_SAMPLES`；实现若与本契约草案有偏差，同批改契约（**以本节语义为准**，不许反向：改实现去迁就草稿字面）。
+
+**`tests/test_identity_attributes.py` 场景清单**（至少这些，名字即判据）：
+
+- 定义与边界：identity 字段创建（`visibility` 缺省 `project`、`public` 合法、`required_at != none` ⇒ 400 `invalid_field_definition`）；issue 字段 `public` ⇒ 400；`field_not_project_selectable` 回归；identity 字段不进 `required_at` 守卫；`editable_roles_json` 对 identity 无效。
+- 可见性：`public` 任意已认证可读 / 未认证 401；`project` 共享项目（双方 active）可读、单方 revoked 不可读、无共享项目不可读、`role` 不参与、`selection_mode='all'` 项目**不**授予可见性；`managers` 本人可读、active owner 可读、项目 owner / maintainer **不可**读、owner 撤销后不可读；不可见字段在 GET / 投影 / resolve 三面**同样缺失**且形状不因可见性变化；未知 / 畸形 uid ⇒ GET 200 + `{}`，投影 `exists:false` + `{}`。
+- 写权与 source：本人 human ⇒ `manual`；agent 本人 ⇒ `manual`；active owner 写自己 agent ⇒ `manual`；无关系 human（含项目 owner / maintainer）⇒ 403 `field_readonly`；`acting_as: owner` 的智能体写 owner 身份 ⇒ 403；app 无 scope ⇒ 403、只有 write ⇒ `api`、有 sync ⇒ `idp-sync`、两者都有 ⇒ `idp-sync`；app 能写 `managers` 字段（写面不判可见性）且随后读不到。
+- 字段判定与类型：不存在 / 归档 / 非 identity 字段 ⇒ 400 `unknown_field`（三者同码）；`field_type_mismatch`；`field_value_not_allowed`（枚举外 / disabled / 超长）；`value: null` 清除；清空无值字段 ⇒ `changed=false` 无事件。
+- source 冲突：`idp-sync` 值被 `manual` / `api` 覆盖或清除 ⇒ 409 `attribute_source_conflict`（**值相同也 409**）；`manual` 值被 `api` 覆盖 ⇒ 409；`manual` 覆盖 `api` ⇒ 200、`source` 改 `manual`、`revision+1`；高源覆盖低源值相同也 `revision+1` + 写事件；同源同值 no-op；清除后当前 revision 归 0、再 set 从 1 起。
+- override / 管理员：HTTP `override: true` ⇒ 403 `platform_admin_required`（任何凭据 / 带 reason 都一样）；`override: false` + 非空 `reason` ⇒ 400 `reason_without_override`；CLI 非管理员 profile / 无 unit 证明 ⇒ 拒；CLI 通过 ⇒ 可覆盖 `idp-sync` 值、`override: true` + `reason` + operator 证明字段进 `domain_events.payload_json`、`source` 仍 `manual`；CLI 缺 `--reason` ⇒ `reason_required`；CLI 仍校验字段活跃与类型。
+- revision / 幂等 / 原子 / 并发：`expected_revisions` 不符 409 `version_conflict`（整批不写）；`expected_revisions` 的 key 不在 `attributes` ⇒ 400；缺 `Idempotency-Key` ⇒ 400；同 key 同体重放 ⇒ 首次结果且事件不重复；同 key 不同体 ⇒ 409 `idempotency_mismatch`；失败不占键（同 key 修正后重试成功）；批量第 2 个 key 失败 ⇒ 第 1 个 key 的值 / revision / 事件全不变；两写者按 `expected_revisions` 串行化（A 读 3、B 写 4、A 带 3 ⇒ 409）。
+- 事件 / 审计：`identity.attribute_changed` 的 `resource_type` / `resource_id` / `project_id=''` / payload 键集精确（`field_id` / `field_key` / `value_type` / `old_value` / `new_value` / `value_revision` / `cleared` / `source` / `request_id` / `override` / `reason`）；批量一 key 一条、按 key 升序、同 `request_id`；`field_events` 行 `entity_type='identity'` / `action` / `source` / `actor_uid` / `actor_kind` / `request_id`；append-only 触发器仍拦 UPDATE / DELETE；`identity.attribute_changed` **不在** `automation_events.EVENT_TYPES`，以它作 trigger 的规则保存被拒、运行期不触发；identity 事件不出现在 `GET /v1/projects/{projectId}/events`；删项目不动 identity 值与事件。
+- 投影 / 批量：`GET /v1/identities/{uid}` 与 `resolve` 恒带 `attributes`（只 `{key: value}`、无元数据）；`resolve` 批量 SQL 计数不随 uid 数增长；`managers` 字段在投影里对 owner 有、对他人无。
 
 ---
 
@@ -496,7 +795,7 @@
 | M3 值 API / 读模型 / `required_at` | 全局 + 项目选择校验；值读写 / 清除 / history；详情 / 列表 `include=fields`；`required_at` 只对已选字段；权限 / 批量 / 幂等 / `expected_revisions`。**已落地口径**：`flow/field_values.py` 值服务门面（`read_values` / `write_values` / `clear_value` / `history` / `missing_required`）；6 path / 8 操作（issue / task 的 fields GET + PATCH、fields/{key} DELETE、fields/{key}/history GET）；错误码 `field_not_selected_in_project`（可见但已归档 / 未选 / `applies_to` 错配统一 400）与 `unknown_field`（不存在 / 不可见同码，先判可见性，防侧信道）、`field_required`（`details.missing_fields`）、`field_readonly`（403）、`field_type_mismatch`、`field_value_not_allowed`（含 `null` 拒绝）；`DELETE` = 删行、当前 revision 归 0、事件 `value_revision` 记旧 + 1；详情默认 `fields`（Issue 与 `tasks[]`），列表默认无、`include=fields` 才带；`summary_fields` 不做；Task 只应用 `required_at=create`；M3 只写 `field_events` / `domain_events`，不做自动化触发 / 投影 / 事件目录 | M2 |
 | M4 事件 / 自动化 / doctor | 值事件 / 定义事件 / 选择事件；catalog；`custom_fields` 投影按 selection；refs / doctor F3 / F6（按项目 + 实体）；`set_custom_field`；全局归档冲突跨项目；selection 收窄 `unavailable_references`。**M4a 已落地**：两条值事件进目录并可触发、selection-aware 投影（`applies_to` / 项目选择 / `visibility=managers` / fail-closed）、refs / 规则保存 / doctor F6 切全局 `field_defs`（含字面量校验）、全局归档跨项目 409（`rule_ids` + `project_ids`）、选择收窄读面提示 + 运行期 fail-closed。**M4b 已落地**：`set_custom_field` 动作保存 / 执行（`automation_actions` 第 7 项、`automation_refs` 落点实体推导 + literal 校验、`automation_exec` / `plan_action`）、自动化命令层 `set_issue_custom_field` / `set_task_custom_field`（同事务 + 运行期再校验 + `source='automation'` + `automation:<rule_id>` actor）、`automation_principal` 窄白名单（`issue:set_custom_field` / `task:set_custom_field`，不套用 `editable_roles_json`）；refs / 归档扫描 / doctor F6 对动作 `field_key` 全链路生效 | M3 |
 | M5 过滤 / 排序 | `field.<key>` 过滤 + 数值 / 时间排序 + cursor scope，只对已选字段；未选字段稳定错误。**已落地口径**：`flow/field_query.py`（`parse_filters` / `parse_sort` / `build_plan` / `sort_keyset_sql`；操作符闭集复用 `CUSTOM_FIELD_OPERATORS`、规范化复用 `canonical_filter_value`、可用性复用 `field_values.usable_field`）；`_paging_params(..., extra=("include","sort"), prefixes=("field.",))`；过滤 AND、`in` 逗号或重复参数、`contains` 文本子串 / `multi_enum` `json_each`、`exists` 不泄露可见性；排序仅可排序类型 + `NULLS LAST` + `id` 次键 + keyset `(has_value, sort_value, id)`；cursor scope 追加 `fq`（规范化过滤指纹）+ `so`（排序指纹）+ `sr`（`project_field_selections.revision`），无字段参数时 scope 与 SQL 一字不改。读面只有 Issue 列表（契约无 Task 列表读端点） | M3 |
-| M6 #442 | identity attributes 读 / 写 / 可见性 / source / 事件；复用 `field_defs` / `field_values` / `field_events` / `source`；无新迁移（除非需要） | M4 |
+| M6 #442 | identity attributes 读 / 写 / 可见性 / source / 事件。**Stage 2 设计定稿（D2）口径见 §九**（本行为索引，冲突以 §9 为准）：`flow/identity_attributes.py` 唯一判据（可见性三档 + owner 关系 + app scopes）；`GET` / `PUT /v1/identities/{uid}/attributes`（契约草案已登记，**1 path / 2 操作**，待实现账本已挂：现返回 501 `not_implemented`）；`source` 由 principal 推导（`app_profiles.scopes` 的 `identity:attributes:sync` ⇒ `idp-sync`、`identity:attributes:write` ⇒ `api`、本人 / active owner ⇒ `manual`）；`idp-sync(3) > manual(2) > api(1)` 覆盖优先级 + 低源 409 `attribute_source_conflict`（同值也 409）；override 只在进程内 CLI（HTTP `override: true` ⇒ 403 `platform_admin_required`）；恒定键 `attributes` 进 `GET /v1/identities/{uid}` 与 `resolve` 投影（批量不 N+1）；`identity.attribute_changed`（`project_id=''`、`override` / `reason` / operator 证明字段、不进 trigger 目录）；**无新迁移（§9.7 逐条核对，069 不占号）**；验收清单见 §9.8 | M4 |
 
 每个里程碑一个**单 commit 线性 PR**（rebase-only）、契约 / 文档 / 测试随 PR；CI 16/16；不建 tag、不改版本号 / CHANGELOG（版本号与 CHANGELOG 由发布准备单独处理）。
 
@@ -511,7 +810,7 @@
 - `required_at` 在 `create` / `start` / `resolve` / `confirm` 四个 effect 点生效；只对已选字段；历史数据不追溯；管理员状态纠错不被阻断；失败整笔回滚且带 `details.missing_fields`。
 - 字段值详情默认带、列表默认不带 / `include=fields` 才带（都只含已选且可见字段）；`visibility=managers` 字段对非管理者不可见（含过滤 / 排序侧信道）。
 - 批量写原子；`Idempotency-Key` 重放不写第二条事件；`expected_revisions` 冲突 409（带 `field_key`）。
-- `source` 落库四值闭集 + 按实体类型可用的来源；identity 优先级 `idp-sync > manual > api`、低优先级覆盖 409 `attribute_source_conflict`、`platform-admin` override 需 reason / audit；`identity.attribute_changed` 不进 trigger 目录。
+- `source` 落库四值闭集 + 按实体类型可用的来源；identity 优先级 `idp-sync > manual > api`、低优先级覆盖 409 `attribute_source_conflict`（**值相同也 409** —— 不做取值预言机）、`platform-admin` override 需 reason / audit 且**只在进程内 CLI**（HTTP `override: true` ⇒ 403 `platform_admin_required`）；`identity.attribute_changed` 不进 trigger 目录。§9.8 的 `tests/test_identity_attributes.py` 场景清单即本条的验收粒度。
 - 数值 / 日期字段升序 / 降序排序正确、缺失值最后、cursor 稳定（含选择版本指纹）；文本 / 多选 `contains` 正确；过滤 + 排序 + 分页 scope 不串。
 - `issue.custom_fields.<key>` 与 `task.custom_fields.<key>` 条件在真实取值上求值正确（各只认 `applies_to` 覆盖本实体且**本项目已选择**的字段，错配 / 未选按未启用 / 缺失）；值变更写 `issue.custom_field_changed` / `task.custom_field_changed`（带 `source`）且可触发规则；`set_custom_field` 走命令层、可写、`value: null` 清除、`source='automation'`；全局字段归档跨全部项目扫描引用 ⇒ 409 `automation_reference_conflict`（`rule_ids` + `project_ids`）；选择收窄不自动禁规则、doctor / `unavailable_references` 点名、运行期 fail-closed。
 - 删项目无孤儿行（清选择 + 本项目工作项值，identity 值不动）；legacy 映射按 key 全局合并、冲突 fail-closed 报 key / 项目且升级停止；红线检查 / 文档检查 / `gen-config-table --check` 通过。
@@ -544,7 +843,7 @@
 - `tests/test_custom_fields_api.py` —— 全局定义 CRUD / 归档（跨项目引用 409）、项目选择读面（`selection` / `fields` 逐项 / `unavailable_references`）与写面（mode / keys / `field_in_use` / `If-Match` / 同值 `changed=false` / 事件）、默认 opt-in 与 `mode=all`、值读写 / 清除 / history、`Idempotency-Key` 重放、`expected_revisions`、可见性与读模型、未选字段稳定错误。
 - `tests/test_custom_fields_query.py` —— 过滤 / 排序 / 缺失值最后 / cursor scope（含选择版本指纹）/ 未选字段 400 / 非管理者 `unknown_field` 侧信道。
 - `tests/test_custom_fields_automation.py` —— `custom_fields` 投影（issue / task 两份，只含 `applies_to` 覆盖该实体**且本项目已选择**的字段；缺失 / 归档 / 未选 / 读失败 fail-closed）、两个值事件（含 `source`）、`set_custom_field`（含 `applies_to` 与已选校验、`value: null` 清除、`source='automation'`）、refs / doctor F6 切新表并按项目 + 实体类型校验、全局归档跨项目冲突 409、选择收窄 → `unavailable_references` / doctor 点名 / 运行期 fail-closed；**Task 条件投影与 `applies_to` 错配**：Task 字段经 `task.custom_fields.<key>` 求值正确、issue 字段被 `task.custom_fields.<key>` 引用应不启用（保存期 `automation_rule_invalid`，运行期 fail-closed），引用扫描覆盖两种前缀（`issue.custom_fields.*` / `task.custom_fields.*`）+ 动作 `field_key`。
-- `tests/test_identity_attributes.py`（M6）—— identity 字段全局定义 / 不参与项目选择 / 可见性 `public|project|managers` / 写权限 / `source` 优先级与 `attribute_source_conflict` / `platform-admin` override 审计 / `required_at` 强制 `none` / `identity.attribute_changed` 不进 trigger 目录。
+- `tests/test_identity_attributes.py`（M6）—— identity 字段全局定义 / 不参与项目选择 / 可见性 `public|project|managers`（判定矩阵 §9.2：共享项目 SQL、`role` 不参与、`selection_mode='all'` 不授予、不可见按缺失）/ 写权限 × `source` 推导（§9.3.2：本人、active owner、`app_profiles.scopes` 两个 scope、app 写得进读不出）/ `source` 覆盖 / 清除 / 冲突矩阵与 revision（§9.4：同源同值 no-op、高源覆盖低源同值也 `revision+1`、低源同值也 409 `attribute_source_conflict`）/ `expected_revisions` / 幂等 / 整批原子 / `platform-admin` override 审计（HTTP `override: true` ⇒ 403 `platform_admin_required`；CLI 进程内 override + `reason` + operator 证明进 payload）/ `required_at` 强制 `none` / `identity.attribute_changed`（`project_id=''`、payload 键集、不进 trigger 目录）/ 投影与 `resolve` 批量不 N+1 —— 完整场景清单见 §9.8。
 
 文档与配置门禁（当前可跑）：
 
