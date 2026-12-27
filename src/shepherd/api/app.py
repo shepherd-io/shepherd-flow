@@ -4160,7 +4160,9 @@ class ApiApp:
             who = self._authenticate_project(
                 conn, who_headers, ident, path=path, request_id=request_id
             )
-            limit, cursor = _paging_params(query, extra=("include",))
+            limit, cursor = _paging_params(
+                query, extra=("include", "sort"), prefixes=("field.",)
+            )
             status = _single(query, "status")
             # 0.7.1 - #260 M3 - list does not carry custom fields by default;
             # include=fields opts in (section 7.4 of the design doc).
@@ -4181,6 +4183,9 @@ class ApiApp:
                 limit=limit,
                 secret=self.config.cursor_secret,
                 include_fields=(include_raw == "fields"),
+                # 0.7.1 · #260 M5 · §4.2–§4.4：``field.<key>[.<op>]`` 过滤 + ``sort=±field.<key>``
+                # 排序 + 游标 scope（整个 query 传下去，只消费这两族参数）。
+                field_query=query,
             )
             return _json(200, payload)
 
@@ -7196,14 +7201,26 @@ def _single(query: dict[str, list[str]], name: str) -> str:
     return str(values[0] or "")
 
 
-def _reject_unknown(query: dict[str, list[str]], allowed: tuple[str, ...]) -> None:
-    """白名单之外的参数一律 400（含 ``offset``）—— 静默忽略等于偷偷支持。"""
+def _reject_unknown(
+    query: dict[str, list[str]],
+    allowed: tuple[str, ...],
+    *,
+    prefixes: tuple[str, ...] = (),
+) -> None:
+    """白名单之外的参数一律 400（含 ``offset``）—— 静默忽略等于偷偷支持。
+
+    ``prefixes``：**前缀规则**（0.7.1 · #260 M5 · §4.2）。``field.`` 前缀的参数不按
+    「未知参数」拒，交给字段过滤器校验（未知后缀 / 非法 key / 未知字段在那里出稳定
+    400）；非 ``field.`` 的未知参数照旧拒。
+    """
     try:
         pagination.reject_offset(query)
     except pagination.PageError as exc:
         raise errors.offset_not_supported() from exc
     for name in query:
         if name in allowed:
+            continue
+        if prefixes and isinstance(name, str) and name.startswith(prefixes):
             continue
         if name in FORBIDDEN_PARAMS:
             raise errors.invalid_argument("client_supplied_identity", param=name)
@@ -7225,15 +7242,21 @@ def _include_revoked(query: dict[str, list[str]]) -> bool:
 
 
 def _paging_params(
-    query: dict[str, list[str]], *, extra: tuple[str, ...] = ()
+    query: dict[str, list[str]],
+    *,
+    extra: tuple[str, ...] = (),
+    prefixes: tuple[str, ...] = (),
 ) -> tuple[str, str]:
     """列表接口的公共参数：``limit`` / ``cursor``（**没有** offset、没有身份参数）。
 
     ``extra``：该列表自己的附加参数（如 0.7.1 · #260 M3 Issue / Task 列表的
-    ``include=fields``）—— 白名单仍是单张表，调用点只追加自己认识的键。
+    ``include=fields``、M5 的 ``sort``）—— 白名单仍是单张表，调用点只追加自己认识的键。
+    ``prefixes``：前缀规则白名单（M5：``field.`` 交给字段过滤器校验，不按未知参数拒）。
     """
     _reject_unknown(
-        query, ("limit", "cursor", "status", "type", "target_version_id", *extra)
+        query,
+        ("limit", "cursor", "status", "type", "target_version_id", *extra),
+        prefixes=prefixes,
     )
     limit = _single(query, "limit") or pagination.LIMIT_DEFAULT
     cursor = _single(query, "cursor")

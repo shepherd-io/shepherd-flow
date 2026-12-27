@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping, Sequence
 from typing import Any, Iterable
 
 from shepherd.api import branch_audit
@@ -29,6 +30,8 @@ from shepherd.flow import authz
 from shepherd.flow import claim_identity as claim_identity_store
 from shepherd.flow import claim_lease_expiry as claim_lease_store
 from shepherd.flow import events as event_store
+from shepherd.flow import field_query as field_query_store
+from shepherd.flow import field_selection
 from shepherd.flow import field_values as field_value_store
 from shepherd.flow import grant_policy
 from shepherd.flow import gate_results as gate_store
@@ -67,11 +70,21 @@ def _role_placeholders(action: str) -> tuple[str, tuple[str, ...]]:
 
 # ── 游标 ─────────────────────────────────────────────────────────────────
 
-def decode_keyset(cursor: str | None, *, scope: str, secret: str | bytes | None) -> list[Any]:
+def decode_keyset(
+    cursor: str | None,
+    *,
+    scope: str,
+    secret: str | bytes | None,
+    key_len: int = 2,
+) -> list[Any]:
     """解游标并校验作用域；任何异常形态 ⇒ 400 ``invalid_cursor``。
 
     ``scope`` 绑进签名内容：游标不是「万能的 whence」，它是**这一次查询**的位置。
     把 A 项目的游标拿去查 B 项目必须被拒 —— 否则越权者能借游标推断别的项目有多少条。
+
+    ``key_len``：该查询的 keyset 键个数。既有列表是 2（``updated_at`` / ``id`` 或
+    对应排序键 + ``id``）；0.7.1 · #260 M5 的字段排序是 3
+    （``(has_value, sort_value, id)``）—— 形状不对同样 400（不猜测缺哪个键）。
     """
     if not cursor:
         return []
@@ -82,7 +95,7 @@ def decode_keyset(cursor: str | None, *, scope: str, secret: str | bytes | None)
     if str(payload.get("s") or "") != scope:
         raise errors.invalid_cursor("scope_mismatch")
     keys = payload.get("k")
-    if not isinstance(keys, list) or len(keys) != 2:
+    if not isinstance(keys, list) or len(keys) != key_len:
         raise errors.invalid_cursor("keyset_shape")
     return keys
 
@@ -1072,6 +1085,7 @@ def list_issues(
     action: str = ACTION_STORY_READ,
     secret: str | bytes | None = None,
     include_fields: bool = False,
+    field_query: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """项目内 Story。成员判定与筛选**都在一条 SQL 里**（无「拉全量再筛」）。
 
@@ -1081,39 +1095,90 @@ def list_issues(
 
     ``include_fields``（0.7.1 · #260 M3 · §7.4）：列表**默认不带**自定义字段（避免队列
     变重）；``include=fields`` 时才带 —— 只含本项目已选择且对调用者可见、且有值的字段。
+
+    ``field_query``（0.7.1 · #260 M5 · §4.2–§4.4）：整份 query 字典。解析 ``field.<key>``
+    过滤（AND）与 ``sort=±field.<key>`` 排序 —— 只对已选字段生效，未选 / 不可见稳定 400；
+    游标 scope 绑规范化过滤指纹 + 排序指纹 + 查看者 + 项目字段选择版本。无 ``field.*`` /
+    ``sort`` 时 SQL 与游标 scope **一字不改**（既有顺序 / 性能 / 旧游标兼容）。
     """
     status_filter = (status or "").strip()
     target_filter = (target_version_id or "").strip()
     # 056（0.4.0 · 卡 8 / #267）：按业务线分类过滤（空 = 不过滤）。进 scope ⇒ 换过滤条件
     # 后游标失效（不会把两个过滤集的翻页位置串起来）。
     branch_filter = (business_line_key or "").strip()
-    scope = f"stories:{project_id}:{status_filter}:{target_filter}:{branch_filter}:{uid}"
-    keys = decode_keyset(cursor, scope=scope, secret=secret)
-    after_updated = str(keys[0]) if keys else ""
-    after_id = str(keys[1]) if keys else ""
+    role = role_in_project(conn, uid, project_id) if (include_fields or field_query) else ""
+    try:
+        plan = field_query_store.build_plan(
+            conn,
+            project_id=project_id,
+            entity_type="issue",
+            project_role=role,
+            query=field_query,
+            entity_alias="s",
+        )
+    except field_query_store.FieldQueryError as exc:
+        raise errors.ApiError(code=exc.code, http_status=400, details=dict(exc.details)) from exc
+    legacy_scope = f"stories:{project_id}:{status_filter}:{target_filter}:{branch_filter}:{uid}"
+    if plan.active:
+        # §4.4：过滤指纹 + 排序指纹 + 查看者 + **项目字段选择版本**（选择变了旧游标失效）。
+        scope = (
+            f"{legacy_scope}:fq={plan.filter_fingerprint}"
+            f":so={plan.sort_fingerprint}:sr={field_selection.selection_revision(conn, project_id)}"
+        )
+    else:
+        scope = legacy_scope
+    keys = decode_keyset(
+        cursor, scope=scope, secret=secret, key_len=3 if plan.sort is not None else 2
+    )
+    keyset_clause = ""
+    keyset_params: tuple[Any, ...] = ()
+    if plan.sort is not None:
+        if keys:
+            keyset_clause, keyset_params = field_query_store.sort_keyset_sql(plan.sort, keys)
+            keyset_clause = f" AND {keyset_clause}"
+    else:
+        after_updated = str(keys[0]) if keys else ""
+        after_id = str(keys[1]) if keys else ""
+        keyset_clause = "   AND (s.updated_at > ? OR (s.updated_at = ? AND s.id > ?))"
+        keyset_params = (after_updated, after_updated, after_id)
     placeholder, roles = _role_placeholders(action)
     page_size = pagination.clamp_limit(limit)
 
-    params: list[Any] = [project_id, uid, *roles]
+    # 参数顺序 = SQL 文本里 ``?`` 的出现顺序：JOIN 片段（在 FROM 之后、WHERE 之前）
+    # → 项目 / 成员 → 既有过滤 → 字段过滤 → keyset → LIMIT。
     status_clause = ""
+    status_params: list[Any] = []
     if status_filter:
         status_clause = " AND s.status = ?"
-        params.append(status_filter)
+        status_params.append(status_filter)
     type_filter = (issue_type or "").strip().lower()
     if type_filter:
         status_clause += " AND s.type = ?"
-        params.append(type_filter)
+        status_params.append(type_filter)
     if branch_filter:
         status_clause += " AND s.business_line_key = ?"
-        params.append(branch_filter)
+        status_params.append(branch_filter)
     if target_filter:
         status_clause += (
             " AND EXISTS (SELECT 1 FROM issue_versions iv"
             "             WHERE iv.issue_id = s.id AND iv.version_id = ?"
             "               AND iv.relation = 'target' AND iv.removed_at_ms IS NULL)"
         )
-        params.append(target_filter)
-    params.extend([after_updated, after_updated, after_id, page_size + 1])
+        status_params.append(target_filter)
+    filter_clause = "".join(f" AND ({sql})" for sql, _ in plan.where)
+    params: list[Any] = [
+        *plan.join_params,
+        project_id,
+        uid,
+        *roles,
+        *status_params,
+        *plan.where_params,
+        *keyset_params,
+        page_size + 1,
+    ]
+    select_extra = "".join(f", {col}" for col in plan.select_columns)
+    joins_sql = "".join(f" {sql}" for sql, _ in plan.joins)
+    order_by = f" ORDER BY {plan.order_by}" if plan.order_by else " ORDER BY s.updated_at, s.id"
 
     rows = conn.execute(
         "SELECT s.id AS id, s.project_id AS project_id, s.title AS title,"
@@ -1123,14 +1188,17 @@ def list_issues(
         " s.parent_issue_id AS parent_issue_id,"
         f"{_issue_lifecycle_select(conn)},"
         " s.updated_at AS updated_at, s.created_at AS created_at"
+        f"{select_extra}"
         " FROM issues s"
+        f"{joins_sql}"
         " WHERE s.project_id = ?"
         "   AND EXISTS (SELECT 1 FROM project_members pm"
         "               WHERE pm.project_id = s.project_id AND pm.uid = ?"
         f"                 AND pm.revoked_at_ms IS NULL AND pm.role IN ({placeholder}))"
         f"{status_clause}"
-        "   AND (s.updated_at > ? OR (s.updated_at = ? AND s.id > ?))"
-        " ORDER BY s.updated_at, s.id LIMIT ?",
+        f"{filter_clause}"
+        f"{keyset_clause}"
+        f"{order_by} LIMIT ?",
         tuple(params),
     ).fetchall()
 
@@ -1145,7 +1213,7 @@ def list_issues(
             entity_type="issue",
             entity_ids=[str(row["id"] or "") for row in rows],
             project_id=project_id,
-            project_role=role_in_project(conn, uid, project_id),
+            project_role=role,
         )
         if include_fields
         else {}
@@ -1166,7 +1234,7 @@ def list_issues(
         rows,
         limit=page_size,
         item_fn=_item,
-        key_fn=lambda row: (row["updated_at"], row["id"]),
+        key_fn=lambda row: field_query_store.sort_key_of_row(row, sort=plan.sort),
         scope=scope,
         secret=secret,
     )
