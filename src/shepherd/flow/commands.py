@@ -151,6 +151,15 @@ CODE_FIELD_REQUIRED = custom_fields_core.FIELD_REQUIRED
 CODE_FIELD_READONLY = custom_fields_core.FIELD_READONLY
 CODE_FIELD_TYPE_MISMATCH = custom_fields_core.FIELD_TYPE_MISMATCH
 CODE_FIELD_VALUE_NOT_ALLOWED = custom_fields_core.FIELD_VALUE_NOT_ALLOWED
+#: 0.7.1 · #260 M4 · 自定义字段值变更领域事件（与 ``automation_events.EVENT_TYPES`` 目录
+#: 逐字一致：值事件可触发规则；这里用字面量常量，避免 f-string 拼名让目录/源码对不上）
+ACTION_ISSUE_CUSTOM_FIELD_CHANGED = "issue.custom_field_changed"
+ACTION_TASK_CUSTOM_FIELD_CHANGED = "task.custom_field_changed"
+#: ``entity_type``（写入点只会是 issue / task）⇒ 值变更事件的 action 名。
+_FIELD_VALUE_EVENT_ACTIONS: dict[str, str] = {
+    "issue": ACTION_ISSUE_CUSTOM_FIELD_CHANGED,
+    "task": ACTION_TASK_CUSTOM_FIELD_CHANGED,
+}
 #: 0.7.1 · #260 M2 · 全局活跃字段定义上限 / 单次 selection 的 field_keys 上限（§6.5）
 CUSTOM_FIELD_LIMIT = 200
 SELECTION_FIELD_KEYS_LIMIT = 200
@@ -22528,7 +22537,7 @@ def _store_field_values(
     entity_type = str(entity["entity_type"])
     entity_id = str(entity["id"])
     project_id = str(entity.get("project_id") or "")
-    action_name = f"{entity_type}.custom_field_changed"
+    action_name = _FIELD_VALUE_EVENT_ACTIONS.get(entity_type) or f"{entity_type}.custom_field_changed"
     out: dict[str, dict[str, Any]] = {}
     changed_any = False
     ordered = sorted(items, key=lambda item: item[0])
@@ -23047,7 +23056,8 @@ def clear_custom_field_value(
             )
             _emit(
                 work,
-                f"{entity_kind}.custom_field_changed",
+                _FIELD_VALUE_EVENT_ACTIONS.get(entity_kind)
+                or f"{entity_kind}.custom_field_changed",
                 entity_kind,
                 str(entity["id"]),
                 subject=subject,

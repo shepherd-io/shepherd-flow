@@ -10,8 +10,9 @@
 用例：
   · 刚迁移完的库 ⇒ ``ok``；未建自动化表的库 / 不存在的路径 ⇒ ``absent``；
   · 规则 JSON 损坏 / 未知动作 / 无效 trigger ⇒ ``warn`` 且点名 rule id；
-  · 状态 / 角色 / 版本 / 成员 / 自定义字段引用悬空 ⇒ ``warn``（自定义字段被删 / 未启用 ⇒
-    点名 ``dangling custom field <key>``；缺 ``project_field_defs`` 表 ⇒ fail-closed）；
+  · 状态 / 角色 / 版本 / 成员 / 自定义字段引用悬空 ⇒ ``warn``（自定义字段按全局
+    ``field_defs`` + 本项目选择 + 实体类型查：未选 / 归档 / applies_to 错配 / 未启用 ⇒
+    点名 ``dangling custom field <key>``；缺 ``field_defs`` 表 ⇒ fail-closed）；
   · 自动停用规则、限流 run、游标落后、tick 过旧、租约过期 ⇒ ``warn``；tick 过旧阈值 =
     ``max(60s, 2 × poll_interval)``（大间隔合法配置不误报，真过旧照样点名）；
   · 读侧查询失败（runs / runner state / runner lease / domain events 表损坏）⇒ 点名
@@ -252,13 +253,42 @@ def test_dangling_references_are_warn(tmp_path):
 
 
 FIELD_DEF_INSERT = (
-    "INSERT INTO project_field_defs (project_id, key, type, created_at_ms)"
-    " VALUES (?, ?, 'string', 1)"
+    "INSERT INTO field_defs (field_id, key, label, value_type, applies_to, archived_at_ms)"
+    " VALUES (?, ?, ?, 'string', ?, ?)"
 )
 
 
-def _add_field_def(path: Path, key: str, *, project_id: str = "prj-a") -> None:
-    _write(path, FIELD_DEF_INSERT, (project_id, key))
+def _add_field_def(
+    path: Path,
+    key: str,
+    *,
+    field_id: str = "",
+    applies_to: str = "issue",
+    archived_at_ms: int | None = None,
+    selected: bool = True,
+    project_id: str = "prj-a",
+) -> str:
+    """写一条**全局**字段定义（0.7.1 · #260 M4 起 doctor 读 ``field_defs`` + 项目选择）。
+
+    默认在 ``prj-a`` 已选择；``selected=False`` 用来造「项目未选 / 选择收窄」。
+    """
+    fid = field_id or f"fd-{key}"
+    _write(path, FIELD_DEF_INSERT, (fid, key, key.title(), applies_to, archived_at_ms))
+    if selected:
+        _write(
+            path,
+            "INSERT OR IGNORE INTO project_field_selections (project_id, selection_mode, revision)"
+            " VALUES (?, 'selected', 1)",
+            (project_id,),
+        )
+        _write(
+            path,
+            "INSERT OR IGNORE INTO project_field_selection_items"
+            " (project_id, field_id, selected_by, selected_at_ms)"
+            " VALUES (?, ?, 'uid-owner', 1)",
+            (project_id, fid),
+        )
+    return fid
 
 
 SIZE_CONDITION = {"all": [{"path": "issue.custom_fields.size", "op": "eq", "value": "L"}]}
@@ -283,28 +313,85 @@ def test_deleted_custom_field_reference_is_dangling_warn(tmp_path):
     _add_field_def(path, "size")
     _insert_rule(path, condition=SIZE_CONDITION)
     _mark_runner_healthy(path)
+    _write(path, "DELETE FROM field_defs WHERE key = ?", ("size",))
+    report = automation_inventory(str(path), now_ms=NOW_MS)
+    assert report["state"] == "warn", report
+    joined = "\n".join(report["problems"])
+    assert "rule rule_aaaaaaaaaaaaaaaa: dangling custom field 'size'" in joined, joined
+    assert "not enabled in this project" in joined, joined
+
+
+def test_missing_field_defs_table_points_at_dangling_custom_field(tmp_path):
+    """缺 ``field_defs`` 表 ⇒ fail-closed（照样点名，不静默放过）。"""
+    path = _flow_db(tmp_path)
+    _setup_base(path)
+    _insert_rule(path, condition=SIZE_CONDITION)
+    _mark_runner_healthy(path)
+    _write(path, "DROP TABLE field_defs")
+    report = automation_inventory(str(path), now_ms=NOW_MS)
+    assert report["state"] == "warn", report
+    assert any("dangling custom field 'size'" in p for p in report["problems"]), report
+
+
+def test_unselected_custom_field_reference_is_named(tmp_path):
+    """字段全局未归档但**本项目没选**（选择收窄）⇒ 点名 ``not selected``（不自动改规则）。"""
+    path = _flow_db(tmp_path)
+    _setup_base(path)
+    _add_field_def(path, "size")
+    _insert_rule(path, condition=SIZE_CONDITION)
+    _mark_runner_healthy(path)
     _write(
         path,
-        "DELETE FROM project_field_defs WHERE project_id = ? AND key = ?",
-        ("prj-a", "size"),
+        "DELETE FROM project_field_selection_items WHERE project_id = ? AND field_id = ?",
+        ("prj-a", "fd-size"),
     )
     report = automation_inventory(str(path), now_ms=NOW_MS)
     assert report["state"] == "warn", report
     joined = "\n".join(report["problems"])
     assert "rule rule_aaaaaaaaaaaaaaaa: dangling custom field 'size'" in joined, joined
-    assert "(not enabled in this project)" in joined, joined
+    assert "not selected in this project (issue)" in joined, joined
 
 
-def test_missing_field_defs_table_points_at_dangling_custom_field(tmp_path):
-    """缺 ``project_field_defs`` 表 ⇒ fail-closed（照样点名，不静默放过）。"""
+def test_archived_custom_field_reference_is_named(tmp_path):
+    """全局字段归档（未硬删，选择题删了）⇒ 点名 ``field archived``。"""
     path = _flow_db(tmp_path)
     _setup_base(path)
+    _add_field_def(path, "size", archived_at_ms=123)
     _insert_rule(path, condition=SIZE_CONDITION)
     _mark_runner_healthy(path)
-    _write(path, "DROP TABLE project_field_defs")
     report = automation_inventory(str(path), now_ms=NOW_MS)
     assert report["state"] == "warn", report
-    assert any("dangling custom field 'size'" in p for p in report["problems"]), report
+    joined = "\n".join(report["problems"])
+    assert "dangling custom field 'size'" in joined, joined
+    assert "field archived" in joined, joined
+
+
+def test_applies_to_mismatched_prefix_is_named(tmp_path):
+    """``issue.custom_fields.*`` 引用了 task-only 字段 ⇒ applies_to 错配点名。"""
+    path = _flow_db(tmp_path)
+    _setup_base(path)
+    _add_field_def(path, "size", applies_to="task")
+    _insert_rule(path, condition=SIZE_CONDITION)
+    _mark_runner_healthy(path)
+    report = automation_inventory(str(path), now_ms=NOW_MS)
+    assert report["state"] == "warn", report
+    joined = "\n".join(report["problems"])
+    assert "dangling custom field 'size'" in joined, joined
+    assert "applies_to does not cover issue" in joined, joined
+
+
+def test_task_prefix_condition_uses_task_entity(tmp_path):
+    """``task.custom_fields.<key>`` 只接受 applies_to 含 task 且已选的字段。"""
+    path = _flow_db(tmp_path)
+    _setup_base(path)
+    _add_field_def(path, "estimate", applies_to="both")
+    _insert_rule(
+        path,
+        condition={"all": [{"path": "task.custom_fields.estimate", "op": "exists", "value": True}]},
+    )
+    _mark_runner_healthy(path)
+    report = automation_inventory(str(path), now_ms=NOW_MS)
+    assert report["state"] == "ok", report
 
 
 def test_report_exposes_checked_at_ms(tmp_path):

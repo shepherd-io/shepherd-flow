@@ -6452,6 +6452,11 @@ paths:
         - **校验**：未知顶层字段 / 未知动作 / 未知操作符 / 悬空引用（状态 / 角色 /
           版本 / 成员 / 自定义字段，按本项目隔离）⇒ 400 `automation_rule_invalid`
           （`details.reason` 稳定机读码、`details.field` 字段路径），**不落库**。
+          0.7.1 · #260 M4a 起自定义字段引用必须命中「全局 `field_defs` 未归档 +
+          `applies_to` 覆盖实体（由 `issue.custom_fields.*` / `task.custom_fields.*` 前缀推导）
+          + 本项目已选择」，否则 `automation_rule_invalid`（`details.reason=custom_field_not_enabled`）；
+          条件叶子另按字段 `value_type` 校验操作符闭集与 literal（enum 选项按 `label` 匹配、
+          `disabled=true` 不得作新 literal、`validation_json`；`datetime` 需规范 UTC）。
         - **权限**：本项目 `workflow:manage`（最低 maintainer / owner，含智能体）；
           `acting_as` 的生效身份与 owner 天花板原样生效；非成员 404，developer /
           reporter 403 `forbidden_role`。
@@ -6680,6 +6685,9 @@ paths:
         （`automation_events.catalog()`）—— 客户端不需手抄第二套目录。
         全局公共目录（不是某个项目的数据）：任意已认证调用者都可读，写侧才按
         `workflow:manage` 判。只做**配置面**说明，不代表已支持规则执行。
+        0.7.1 · #260 M4a 起目录含 `issue.custom_field_changed` / `task.custom_field_changed`
+        （自定义字段值 set / clear；payload 带 `source` / `request_id`，`cleared=true` 为清除；
+        定义 / 选择事件 `field.def_*` / `field.project_selection_changed` 不进目录）。
       responses:
         "200":
           description: ok

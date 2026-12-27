@@ -3,7 +3,7 @@
 > 面向读者：内核贡献者、API 实现者、项目配置界面开发者
 > 前置阅读：[术语表](glossary.md)、[工作项状态与角色](work-item-status-and-roles.md)、[事件自动化](event-automation.md)、[对外接口与状态完整性](api-and-state-integrity.md)
 
-> 状态：**v3 设计基线（0.7.1 · #260 + #442，2026-12-27 用户裁定）**。本文取代 2026-12-27 的 v2 草案：**字段定义全部提升为全局目录（一份词表），Issue / Task 字段通过「项目选择」启用（与 0.6 全局自定义 Issue 角色 + 项目选择同一思路），identity attributes 按全局属性 + 全局定义落地**；v2 的 `field_defs.project_id`、项目内定义 CRUD（`POST/PATCH /v1/projects/{projectId}/fields`）与「全局 vs 项目」待拍板口径作废。当前主仓（0.7.0，迁移 067）只有 legacy `project_field_defs`（定义行、无取值、无 API、无事件），`issue.custom_fields.<key>` 投影恒缺失；v3 在 M1 起把五表模型落进 `flow.db`（迁移 068，含 `field_values.source`），并让自动化**读写一起上**（条件投影与引用校验均为 selection-aware）。各节标注「0.7.0 现状」的句子是实现事实；未标注的按 0.7.1 设计基线执行。
+> 状态：**v3 设计基线（0.7.1 · #260 + #442，2026-12-27 用户裁定）**。本文取代 2026-12-27 的 v2 草案：**字段定义全部提升为全局目录（一份词表），Issue / Task 字段通过「项目选择」启用（与 0.6 全局自定义 Issue 角色 + 项目选择同一思路），identity attributes 按全局属性 + 全局定义落地**；v2 的 `field_defs.project_id`、项目内定义 CRUD（`POST/PATCH /v1/projects/{projectId}/fields`）与「全局 vs 项目」待拍板口径作废。当前主仓（0.7.0，迁移 067）只有 legacy `project_field_defs`（定义行、无取值、无 API、无事件），`issue.custom_fields.<key>` 投影恒缺失；v3 在 M1 起把五表模型落进 `flow.db`（迁移 068，含 `field_values.source`），并让自动化**读写一起上**（条件投影与引用校验均为 selection-aware）。各节标注「0.7.0 现状」的句子是实现事实；未标注的按 0.7.1 设计基线执行。**落地进度**：M1（schema / 类型核心）、M2（全局定义 + 项目选择 API）、M3（值 API / 读模型 / `required_at`）已合并 `main`（`8f4bc465`）；**M4a 已落地**（事件目录、selection-aware 条件投影、refs / 规则保存 / doctor F6 切新表、全局字段归档跨项目冲突 —— 见 §8.1–§8.3 / §8.5 的「M4a 已落地」标注）；`set_custom_field` 动作与 `automation_principal` 白名单属 **M4b**，仍按设计基线待实施。
 
 自定义字段解决「不同项目需要不同的结构化信息」：故事点、验收口径、影响版本、客户等级、环境、合规标记。它不替代 `issues.metadata` 的临时扩展，而是把**可校验、可授权、可审计**的字段收进一层统一模型：**全局目录**统一「字段叫什么、什么类型、谁能改、何时必填、谁能看」，**项目只决定「本项目启用哪些字段」**；identity 字段是全局属性，不参与项目选择。
 
@@ -122,7 +122,7 @@
 - 旧 `enum_json` 是**字符串数组** ⇒ 转换：`enum` 旧行按数组顺序把每个字符串转成选项对象 `{"id": "opt_<8 hex>", "label": <原字符串>, "disabled": false, "order": index}`（`id` 由下标确定 ⇒ 稳定、字段内唯一；`label` / `order` 与旧值一一对应）；非 `enum` 旧行 `enum_json` 落 `[]`（即使旧行带过值）。
 - 同 key 出现**语义冲突**（`type` / `enum_json` / `required` 不一致）⇒ **fail-closed**：不自动改名、不静默选一个、不丢行；迁移明确报出冲突 key 与项目列表，升级停止，由管理员先清理旧表（旧表本来无值，清理成本低）。冲突守卫仍按旧 `enum_json` **原值**比较（不看转换后形态，转换不改变不同 key 的冲突判定）。测试必须覆盖冲突路径；若后续实际生产数据为空则无影响。
 - 旧表**保留但不再写入**：不改名、不建同名只读视图（避免 SQLite 同名 view 与迁移歧义）；旧表在下一个大版本删除。
-- **代码、`automation_refs`、doctor F6 一律切新 `field_defs` + 项目选择**；0.7.0 现网仍读 `project_field_defs`（`automation_refs.ProjectReferenceChecker.custom_field_enabled` / `automation_doctor`）—— M4 随本模型切表（§8.3）。
+- **代码、`automation_refs`、doctor F6 一律切新 `field_defs` + 项目选择**；**M4a 已落地**：`automation_refs.ProjectReferenceChecker.custom_field_enabled(project_id, key, entity_type="")` / `custom_field_definition` / `automation_doctor` F6 均已读全局 `field_defs` + 项目选择 + 实体类型（`field_selection.reference_reason` 单一判据），不再读 legacy `project_field_defs`（§8.3）。
 - 迁移不得假设旧表为空：即使当前没有任何字段定义，也按「有数据」写复制逻辑。
 - `issues.metadata` 的自由 JSON 不自动转成字段。
 
@@ -390,14 +390,14 @@
 - Task：`task.custom_field_changed`（`resource_type='task'`，`resource_id=taskId`）。
 - payload（初稿）：`field_id`、`field_key`、`value_type`、`old_value`、`new_value`、`value_revision`、`cleared`、`source`、`request_id`。
 - 批量 `PATCH` 对每个变化的字段写一条事件（同一 `request_id`，按 key 排序）。
-- `automation_events.EVENT_TYPES` 登记这两个事件及 payload 字段（目录清单见 [事件自动化](event-automation.md) §4.1）—— **登记属 M4**：M3 只写 `domain_events` 与 `field_events`（`set` / `clear`），不注册自动化触发、不做条件投影、不写事件目录。
+- `automation_events.EVENT_TYPES` 登记这两个事件及 payload 字段（目录清单见 [事件自动化](event-automation.md) §4.1）—— **M4a 已落地**：`issue.custom_field_changed`（`resource_type=issue`，直接资源 = issue）与 `task.custom_field_changed`（`resource_type=task`）已登记，payload 字段 `field_id` / `field_key` / `value_type` / `old_value` / `new_value` / `value_revision` / `cleared` / `source` / `request_id`（必填 `field_id` / `field_key` / `value_revision` / `cleared`；`old_value` / `new_value` 为 `any`）；值事件可触发规则，actor 以 `automation:` 开头不级联（沿用现有防环）。M3 阶段只写 `domain_events` 与 `field_events`。
 - payload（M3 实际形状）：`field_id`、`field_key`、`value_type`、`old_value`、`new_value`、`value_revision`、`cleared`、`source`、`request_id`；`clear` 事件 `cleared: true`、`new_value: null`、`value_revision` 记旧 revision + 1；`field_events` 的 `source` 与 `field_values.source` 一致。
 
 ### 8.2 定义事件与选择事件
 
 - 定义变更写 `field_events`（`def_create` / `def_update` / `def_archive`，`entity_type='field'`、`entity_id=field_id`）并写 `domain_events`：`field.def_created` / `field.def_updated` / `field.def_archived`（资源挂全局 `field`）。
 - 选择变更写 `domain_events`：`field.project_selection_changed`（`resource_type='project'`，`resource_id=projectId`；payload：before / after / revision / `added` / `removed` / mode / reason / actor / authz_action；`project` 审计事件）。
-- 初版**都不进** automation trigger 目录（避免 untyped 事件污染条件求值）；是否开放由后续版本评审。identity 值事件 `identity.attribute_changed` 同样不进（§9.6）。
+- 初版**都不进** automation trigger 目录（避免 untyped 事件污染条件求值）；是否开放由后续版本评审。identity 值事件 `identity.attribute_changed` 同样不进（§9.6）。**M4a 已落地**：四条事件仍未登记 trigger 目录（目录只含两条值事件），它们照常写 `field_events` / `domain_events`，规则无法以它们作 trigger（保存期 `unknown_event` 相类拒绝，运行期 runner 不匹配）。
 
 ### 8.3 条件投影与引用校验（切新表，selection-aware）
 
@@ -413,6 +413,7 @@
   - 错配（issue 字段写进 `task.custom_fields.*`，或 task 字段写进 `issue.custom_fields.*`）= 未启用：规则保存时被拒，运行期 fail-closed（不留「错配却照样求值」的缝）。
 - `automation_refs.ProjectReferenceChecker.custom_field_enabled()` 切到**全局 `field_defs` + 项目选择 + 实体类型**：签名扩展为 `custom_field_enabled(project_id, key, entity_type=...)`（或等价接口）—— 同时校验 ① `field_defs.key=key AND archived_at_ms IS NULL`、② `applies_to` 覆盖 `entity_type`、③ 项目选择（`selection_mode='all'` 或 `project_field_selection_items` 有行；issue / task 专属）。调用方从条件路径前缀推导 `entity_type`（`issue` / `task`）；`automation_doctor` F6 同步切换；不再读 legacy `project_field_defs`。
 - 规则保存时：项目内必须**已选择**该字段；条件路径（两种前缀）与 `set_custom_field` 的 `field_key` 都必须命中「全局未归档 + `applies_to` 覆盖其实体类型 + 本项目已选择」；操作符 / literal 按字段类型校验（`enum_json` 选项对象按 `label` 匹配，`disabled=true` 的选项不得作为**新** literal；`validation_json`；存量规则已引用后置禁用选项的 literal 在运行期仍按原值求值，不自动失效）；失败保持稳定 `automation_rule_invalid`（`details.reason` 按现有命名扩展）。
+- **M4a 已落地**：投影由 `field_values.value_map_for_entity(entity_type, entity_id, project_id, project_role="developer")` 供数（一次选择读 + 一次定义读 + 一次取值读，按字段数不放大查询），`visibility=managers` 因此在运行时恒缺失（普通成员口径 fail-closed）；读失败 → 空映射。`automation_refs.ProjectReferenceChecker` 实现 `custom_field_enabled(project_id, key, entity_type="")` / `custom_field_definition(project_id, key, entity_type="")` / `custom_field_reference_reason(...)`，判据统一走 `field_selection.reference_reason(conn, project_id, key, entity_type)`（未知 / 归档 / `applies_to` 错配 / 未选；空 `entity_type` 只要求项目可选实体且已选）。`custom_field_enabled` 的旧单参签名（`key`）已移除，调用方一律传 `project_id` + 前缀推导的 `entity_type`。保存期字面量校验入口 `automation_condition.validate_custom_field_literal(field_def, path, op, value, field)`（操作符闭集 `CUSTOM_FIELD_OPERATORS`；`enum` / `multi_enum` 按 **label** 匹配、禁用选项拒新 literal；`datetime` 要求规范 UTC）；`set_custom_field` 动作的落点实体由 `automation_refs.action_entity_type(trigger)` 从触发事件资源类型推导（混合 / 未登记 ⇒ 空，按「任一可选实体」查）。**偏差**：设计文档「规则保存要求作者可见」未另加显式 visibility 检查 —— 规则写面本身要求 `workflow:manage`（最低 maintainer / owner），而这两档对 `managers` 字段天然可见，故按「隐式满足」落地；`set_custom_field` 的保存 / 执行与 literal 校验复用留给 M4b（`validate_custom_field_literal` 可单点调用）。
 
 ### 8.4 `set_custom_field` 动作（读写一起上）
 
@@ -430,6 +431,7 @@
 - **全局字段归档 = 跨全部项目扫描**：`POST /v1/custom-fields/{fieldId}/archive` 前用同一套 `automation_refs.find_rule_ids_referencing` 扫描**所有项目**的未软删规则（两种条件前缀 + `set_custom_field` 的 `field_key`）；任一命中 ⇒ `409 automation_reference_conflict` + `details.rule_ids`（附 `project_ids`），拒归档且不改写规则；软删规则不挡；读不出引用清单同样 fail-closed。扫描按 key 命中（宁可多拦，不错放）。
 - **项目选择收窄不自动禁规则、不改规则**：收窄后 `GET /v1/projects/{projectId}/fields` 的 `unavailable_references` 与 doctor 点名；运行期该引用 fail-closed（与 0.6 角色选择同口径）；需要时管理员改规则或重选。
 - **doctor F6**：按项目逐条检查引用，未选择 / 已归档 / `applies_to` 错配逐条点名（与归档 / 缺失同口径）；读侧兜底。
+- **M4a 已落地**：归档冲突扫描（`find_field_rule_references`，跨全部项目、按 key 命中、软删不挡、坏 JSON / 形状非法 ⇒ `automation_reference_scan_failed`）、`unavailable_references`（`field_selection.unavailable_references`）与 doctor F6（`automation_doctor._check_rule_references`，条件双前缀 + 动作 `field_key` 逐条点名，未选 / 归档 / `applies_to` 错配分措辞）均已是现网行为；选择收窄仍**不**自动禁 / 改规则，运行期该引用 fail-closed（路径不出现 ⇒ false）。
 - 0.7.0 预留的 `issue.custom_fields.<key>` 条件路径不再恒 `false`；`task.custom_fields.<key>` 与它同批生效（仅覆盖 `applies_to` 含 `task` 且本项目已选的字段）。
 
 ---
@@ -487,7 +489,7 @@
 | M1 Schema / 类型核心 | 迁移 068（五表 + `field_values.source`）；legacy `project_field_defs` 按 key 全局合并 / 冲突 fail-closed + 项目选择回填；`flow/custom_fields.py` 11 类型校验 / 编码；选择表登记 / 清理；类型 / 迁移测试 | D1 |
 | M2 全局定义 + 项目选择 API | `/v1/custom-fields` 全局 CRUD / 归档；`GET /v1/projects/{id}/fields` 选择视图；`PUT .../fields/selection`（mode / field_keys / reason / If-Match / 幂等、`field_in_use`、key 校验、label 唯一冲突 `field_label_conflict`）；字段 usage API（引用 / 值计数）与 `mode=all` 影响预警（切 `all` 或排除字段前提示受影响项目与存量值）；`flow/field_selection.py` 单一读真源；契约与测试。**已落地口径**：6 条 path / 8 个操作（目录 / 单条 / usage / 原 archive / 项目字段视图 / 选择写面）；上限 `CUSTOM_FIELD_LIMIT = 200` 与 `SELECTION_FIELD_KEYS_LIMIT = 200`（§6.5 指向契约）；定义写错误码 `field_key_immutable` / `field_type_locked` / `field_entities_in_use` / `field_option_in_use` / `field_value_in_use` / `field_label_conflict` / `all_projects_impact_requires_ack`，`unknown_field` 定义面 404、选择面 400；`acknowledge_all_projects` 缺省 `false` 且必须 JSON 布尔（§5.1）；归档跨全部项目扫描（坏 JSON fail-closed → `automation_reference_scan_failed`）、受影响项目 = 有明细的 selected 项目 ∪ 所有 `mode=all` 项目（§6.1）；四写命令幂等登记先于可变状态检查（§7.5）；删项目清理测试（§2.5） | M1 |
 | M3 值 API / 读模型 / `required_at` | 全局 + 项目选择校验；值读写 / 清除 / history；详情 / 列表 `include=fields`；`required_at` 只对已选字段；权限 / 批量 / 幂等 / `expected_revisions`。**已落地口径**：`flow/field_values.py` 值服务门面（`read_values` / `write_values` / `clear_value` / `history` / `missing_required`）；6 path / 8 操作（issue / task 的 fields GET + PATCH、fields/{key} DELETE、fields/{key}/history GET）；错误码 `field_not_selected_in_project`（可见但已归档 / 未选 / `applies_to` 错配统一 400）与 `unknown_field`（不存在 / 不可见同码，先判可见性，防侧信道）、`field_required`（`details.missing_fields`）、`field_readonly`（403）、`field_type_mismatch`、`field_value_not_allowed`（含 `null` 拒绝）；`DELETE` = 删行、当前 revision 归 0、事件 `value_revision` 记旧 + 1；详情默认 `fields`（Issue 与 `tasks[]`），列表默认无、`include=fields` 才带；`summary_fields` 不做；Task 只应用 `required_at=create`；M3 只写 `field_events` / `domain_events`，不做自动化触发 / 投影 / 事件目录 | M2 |
-| M4 事件 / 自动化 / doctor | 值事件 / 定义事件 / 选择事件；catalog；`custom_fields` 投影按 selection；refs / doctor F3 / F6（按项目 + 实体）；`set_custom_field`；全局归档冲突跨项目；selection 收窄 `unavailable_references` | M3 |
+| M4 事件 / 自动化 / doctor | 值事件 / 定义事件 / 选择事件；catalog；`custom_fields` 投影按 selection；refs / doctor F3 / F6（按项目 + 实体）；`set_custom_field`；全局归档冲突跨项目；selection 收窄 `unavailable_references`。**M4a 已落地**：两条值事件进目录并可触发、selection-aware 投影（`applies_to` / 项目选择 / `visibility=managers` / fail-closed）、refs / 规则保存 / doctor F6 切全局 `field_defs`（含字面量校验）、全局归档跨项目 409（`rule_ids` + `project_ids`）、选择收窄读面提示 + 运行期 fail-closed。**M4b 待实施**：`set_custom_field` 动作保存 / 执行 + 自动化命令层 + `automation_principal` 白名单（refs / 归档扫描 / doctor 已识别 `field_key` 引用形态） | M3 |
 | M5 过滤 / 排序 | `field.<key>` 过滤 + 数值 / 时间排序 + cursor scope，只对已选字段；未选字段稳定错误 | M3 |
 | M6 #442 | identity attributes 读 / 写 / 可见性 / source / 事件；复用 `field_defs` / `field_values` / `field_events` / `source`；无新迁移（除非需要） | M4 |
 

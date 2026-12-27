@@ -6,10 +6,12 @@
 两条边界：
 
 1. **不改 0.6 语义**：这里只**读** ``workflow_statuses`` / ``workflow_roles`` /
-   ``project_versions`` / ``project_members`` / ``project_field_defs``；不写任何
-   0.6 表、不复制状态图、不新增 Issue 角色（``automation`` 不进 ``workflow_roles``）。
+   ``project_versions`` / ``project_members`` / 全局 ``field_defs``（0.7.1 · #260 起；
+   不再读 legacy ``project_field_defs``）；不写任何 0.6 表、不复制状态图、不新增
+   Issue 角色（``automation`` 不进 ``workflow_roles``）。
 2. **依赖 DB 的校验留接口**：状态 key / 角色 key 的存在与未删除、版本归属与归档、
-   成员资格、自定义字段是否启用，都要读库 —— 统一走 :class:`ReferenceChecker`
+   成员资格、自定义字段是否在**本项目 + 该实体类型**上可用（全局未归档 +
+   ``applies_to`` 覆盖 + 项目已选择），都要读库 —— 统一走 :class:`ReferenceChecker`
    协议，M0 提供 :class:`ProjectReferenceChecker`（只读 SQLite 实现）与「不传
    checker ⇒ 跳过 DB 检查、只做静态形状校验」两种用法，M1 写 API 时直接传入连接。
 
@@ -26,7 +28,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 from shepherd.flow import _sqlite_guard as guard
-from shepherd.flow import workflow_config
+from shepherd.flow import automation_events, field_selection, workflow_config
 from shepherd.flow.authz import ROLE_ORDER
 from shepherd.flow.automation_actions import (
     ACTION_APPEND_TASK,
@@ -42,9 +44,12 @@ from shepherd.flow.automation_condition import (
     OP_EQ,
     OP_IN,
     OP_NE,
+    condition_leaves,
     condition_paths,
     custom_field_key_of_path,
+    custom_field_ref_of_path,
     role_key_of_path,
+    validate_custom_field_literal,
 )
 from shepherd.flow.automation_errors import (
     CODE_AUTOMATION_REFERENCE_CONFLICT,
@@ -61,8 +66,9 @@ TABLE_ROLES = "workflow_roles"
 TABLE_VERSIONS = "project_versions"
 #: 项目成员。
 TABLE_MEMBERS = "project_members"
-#: 项目自定义字段定义。
-TABLE_FIELD_DEFS = "project_field_defs"
+#: 项目自定义字段定义（0.7.1 · #260 M4 起改读**全局**表；legacy ``project_field_defs``
+#: 不再参与自动化引用校验）。
+TABLE_FIELD_DEFS = "field_defs"
 #: 本模块读取的规则表（删除冲突扫描）。
 TABLE_RULES = "automation_rules"
 
@@ -76,11 +82,19 @@ VERSION_STATE_ARCHIVED = "archived"
 class ReferenceChecker(Protocol):
     """引用校验的 DB 依赖接口（M1 写 API 时传 :class:`ProjectReferenceChecker`）。"""
 
+    project_id: str
+
     def status_exists(self, key: str) -> bool: ...
 
     def role_exists(self, key: str) -> bool: ...
 
-    def custom_field_enabled(self, key: str) -> bool: ...
+    def custom_field_enabled(
+        self, project_id: str, key: str, entity_type: str = ""
+    ) -> bool: ...
+
+    def custom_field_definition(
+        self, project_id: str, key: str, entity_type: str = ""
+    ) -> Any | None: ...
 
     def version_state(self, version_id: str) -> str: ...
 
@@ -115,18 +129,34 @@ class ProjectReferenceChecker:
         except sqlite3.Error:
             return False
 
-    def custom_field_enabled(self, key: str) -> bool:
+    def custom_field_reference_reason(
+        self, project_id: str, key: str, entity_type: str = ""
+    ) -> str:
+        """字段在该项目 / 实体落点上的不可用原因（空串 = 可用；见 §8.3）。
+
+        判据全部走 :mod:`shepherd.flow.field_selection`（selected = 全局 ``field_defs``
+        未归档 + ``applies_to`` 覆盖实体 + 本项目已选择）；legacy ``project_field_defs``
+        不再参与。``entity_type`` 空串 ⇒ 不细分落点（只要求是项目可选实体且已选）。
+        """
+        pid = str(project_id or "").strip() or self.project_id
         text = str(key or "").strip()
-        if not text or not guard.has_table(self.conn, TABLE_FIELD_DEFS):
-            return False
-        try:
-            row = self.conn.execute(
-                f"SELECT 1 FROM {TABLE_FIELD_DEFS} WHERE project_id = ? AND key = ?",
-                (self.project_id, text),
-            ).fetchone()
-        except sqlite3.Error:
-            return False
-        return row is not None
+        if not text:
+            return field_selection.REASON_UNKNOWN_FIELD
+        return field_selection.reference_reason(self.conn, pid, text, entity_type)
+
+    def custom_field_definition(
+        self, project_id: str, key: str, entity_type: str = ""
+    ) -> Any | None:
+        """字段在本项目 / 该实体落点**可用** ⇒ 返回定义行；否则 ``None``。"""
+        if self.custom_field_reference_reason(project_id, key, entity_type):
+            return None
+        return field_selection.active_field_by_key(self.conn, str(key or "").strip())
+
+    def custom_field_enabled(
+        self, project_id: str, key: str, entity_type: str = ""
+    ) -> bool:
+        """见 §8.3：① 未归档 ② ``applies_to`` 覆盖 ``entity_type`` ③ 本项目已选择。"""
+        return not self.custom_field_reference_reason(project_id, key, entity_type)
 
     def version_state(self, version_id: str) -> str:
         text = str(version_id or "").strip()
@@ -223,7 +253,11 @@ def referenced_role_keys(condition: Any, actions: Sequence[Mapping[str, Any]]) -
 
 
 def referenced_custom_field_keys(condition: Any) -> list[str]:
-    """条件（``issue.custom_fields.<key>`` 路径）引用到的自定义字段 key。"""
+    """条件（``issue`` / ``task.custom_fields.<key>`` 路径）引用到的自定义字段 key（不分实体）。
+
+    要实体类型 / 原始路径用 :func:`referenced_custom_field_refs`（写侧校验与 doctor
+    按它逐条点名）。
+    """
     out: list[str] = []
     for path in condition_paths(condition):
         key = custom_field_key_of_path(path)
@@ -233,19 +267,6 @@ def referenced_custom_field_keys(condition: Any) -> list[str]:
 
 
 # ── 0.7.1 · #260 M2：自定义字段引用面（条件双前缀 + 动作 field_key）────────
-
-
-def _custom_field_key_any_prefix(path: str) -> tuple[str, str]:
-    """``issue.custom_fields.<key>`` / ``task.custom_fields.<key>`` → ``(entity_type, key)``."""
-    parts = str(path or "").split(".")
-    if (
-        len(parts) == 3
-        and parts[0] in ("issue", "task")
-        and parts[1] == "custom_fields"
-        and parts[2]
-    ):
-        return (parts[0], parts[2])
-    return ("", "")
 
 
 def referenced_custom_field_refs(
@@ -266,7 +287,7 @@ def referenced_custom_field_refs(
     out: list[dict[str, str]] = []
     seen: set[tuple[str, str, str]] = set()
     for path in condition_paths(condition):
-        entity_type, key = _custom_field_key_any_prefix(path)
+        entity_type, key = custom_field_ref_of_path(path)
         if not key:
             continue
         signature = (key, "condition", path)
@@ -384,14 +405,78 @@ def find_field_rule_references(
 
 # ── 引用校验（DB 依赖，checker 提供）────────────────────────────────────
 
+def action_entity_type(trigger: Any) -> str:
+    """``set_custom_field`` 动作的落点实体类型（由触发事件的资源类型决定，§8.4）。
+
+    把 ``trigger.events`` 展开成目录事件，收集其 ``resource_type``：全是 ``issue`` ⇒
+    ``"issue"``，全是 ``task`` ⇒ ``"task"``；混合 / 未登记 / ``trigger`` 缺失 ⇒ ``""``
+    （不细分落点：只要求字段是项目可选实体且已选）。落点判定与运行期
+    ``automation_context.resolve_resource`` 同一前提（事件指向哪个资源）。
+    """
+    events: list[str] = []
+    if isinstance(trigger, Mapping):
+        raw = trigger.get("events")
+        if isinstance(raw, (list, tuple)):
+            events = [str(item) for item in raw if str(item or "").strip()]
+    if not events:
+        return ""
+    kinds = set()
+    for action in automation_events.actions_matching(events):
+        entry = automation_events.get_event_type(action)
+        if entry is not None:
+            kinds.add(entry.resource_type)
+    if kinds == {automation_events.RESOURCE_TYPE_ISSUE}:
+        return "issue"
+    if kinds == {automation_events.RESOURCE_TYPE_TASK}:
+        return "task"
+    return ""
+
+
+def _require_custom_field(
+    checker: ReferenceChecker,
+    project_id: str,
+    key: str,
+    entity_type: str,
+    *,
+    field: str,
+    path: str,
+) -> Any:
+    """字段必须在「全局未归档 + ``applies_to`` 覆盖实体 + 本项目已选择」；返回定义行。
+
+    失败 reason 沿用 :mod:`shepherd.flow.automation_refs` 既有稳定码
+    ``custom_field_not_enabled``（``details`` 追加 ``custom_field_key`` /
+    ``entity_type`` / ``path``，不新造宽码）。
+    """
+    row = checker.custom_field_definition(project_id, key, entity_type)
+    if row is None:
+        where = entity_type or "issue/task"
+        raise _fail(
+            "custom_field_not_enabled",
+            f"自定义字段 {key!r} 未在本项目 {project_id!r} 的 {where} 落点启用"
+            "（未归档 + applies_to + 项目选择缺一不可）",
+            field=field,
+            custom_field_key=key,
+            entity_type=entity_type,
+            path=path,
+        )
+    return row
+
+
 def validate_references(
     condition: Any,
     actions: Sequence[Mapping[str, Any]],
     checker: ReferenceChecker | None,
+    *,
+    trigger: Mapping[str, Any] | None = None,
 ) -> None:
-    """按 checker 核对条件与动作里的 DB 引用；``checker is None`` ⇒ 全部跳过（M0 纯校验）。"""
+    """按 checker 核对条件与动作里的 DB 引用；``checker is None`` ⇒ 全部跳过（M0 纯校验）。
+
+    ``trigger`` 只用于推导 ``set_custom_field`` 动作的落点实体类型（§8.4）；不传时按
+    「任一可选实体」查字段可用性。
+    """
     if checker is None:
         return
+    project_id = str(getattr(checker, "project_id", "") or "")
 
     for key in referenced_role_keys(condition, actions):
         if not checker.role_exists(key):
@@ -402,19 +487,38 @@ def validate_references(
                 field="condition" if in_condition else "actions",
                 role_key=key,
             )
-    for key in referenced_custom_field_keys(condition):
-        if not checker.custom_field_enabled(key):
-            raise _fail(
-                "custom_field_not_enabled",
-                f"自定义字段 {key!r} 未在本项目启用",
-                field="condition",
-                custom_field_key=key,
-            )
+    for leaf in condition_leaves(condition):
+        path = str(leaf.get("path") or "")
+        entity_type, key = custom_field_ref_of_path(path)
+        if not key:
+            continue
+        field_def = _require_custom_field(
+            checker, project_id, key, entity_type, field="condition", path=path
+        )
+        validate_custom_field_literal(
+            field_def,
+            path=path,
+            op=str(leaf.get("op") or ""),
+            value=leaf.get("value"),
+            field="condition",
+        )
 
+    action_entity = action_entity_type(trigger)
     for index, action in enumerate(actions or ()):
         if not isinstance(action, Mapping):
             continue
         field = f"actions[{index}]"
+        # ``set_custom_field`` 的 ``field_key``（M4b 接点）：落点实体来自触发事件
+        action_field_key = str(action.get("field_key") or "").strip()
+        if action_field_key:
+            _require_custom_field(
+                checker,
+                project_id,
+                action_field_key,
+                action_entity,
+                field=f"{field}.field_key",
+                path="",
+            )
         action_type = action.get("type")
         if action_type == ACTION_TRANSITION:
             to_status = str(action.get("to_status") or "")
@@ -577,6 +681,7 @@ __all__ = [
     "FieldReferenceScanError",
     "ProjectReferenceChecker",
     "ReferenceChecker",
+    "action_entity_type",
     "find_field_rule_references",
     "find_rule_ids_referencing",
     "reference_conflict_error",

@@ -18,10 +18,15 @@
    需要事件当时的精确值时用 ``event.payload.*`` —— 本模块不把投影伪装成历史快照。
 6. 限制（§5.2）：深度 ≤5、节点 ≤50、路径 ≤128 字符；每节点未知字段拒绝；
    路径必须在白名单命名空间内。
+7. 自定义字段路径（0.7.1 · #260 M4）：``issue.custom_fields.<key>`` 与
+   ``task.custom_fields.<key>`` 同词表；字段类型相关的操作符闭集与 literal 校验由
+   :func:`validate_custom_field_literal` 在**规则保存期**执行（需要字段定义行），
+   运行期求值不重跑这些约束（存量规则不自动失效）。
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -54,6 +59,23 @@ OP_LT = "lt"
 OP_LTE = "lte"
 OPERATORS: tuple[str, ...] = (OP_EQ, OP_NE, OP_IN, OP_CONTAINS, OP_EXISTS, OP_GT, OP_GTE, OP_LT, OP_LTE)
 COMPARE_OPS: frozenset[str] = frozenset({OP_GT, OP_GTE, OP_LT, OP_LTE})
+
+#: 自定义字段条件的操作符闭集（§4.1 / custom-fields.md §8.3）：字段 ``value_type`` →
+#: 允许的操作符。字符串族含 ``contains``（子串）；有序族（数字 / 日期 / 时间）含比较型；
+#: ``multi_enum`` 只认 ``contains``（标量 = 任一命中，数组 = 全部包含）与 ``exists``。
+CUSTOM_FIELD_OPERATORS: dict[str, frozenset[str]] = {
+    "string": frozenset({OP_EQ, OP_NE, OP_IN, OP_CONTAINS, OP_EXISTS}),
+    "text": frozenset({OP_EQ, OP_NE, OP_IN, OP_CONTAINS, OP_EXISTS}),
+    "url": frozenset({OP_EQ, OP_NE, OP_IN, OP_CONTAINS, OP_EXISTS}),
+    "integer": frozenset({OP_EQ, OP_NE, OP_IN, OP_EXISTS, OP_GT, OP_GTE, OP_LT, OP_LTE}),
+    "number": frozenset({OP_EQ, OP_NE, OP_IN, OP_EXISTS, OP_GT, OP_GTE, OP_LT, OP_LTE}),
+    "date": frozenset({OP_EQ, OP_NE, OP_IN, OP_EXISTS, OP_GT, OP_GTE, OP_LT, OP_LTE}),
+    "datetime": frozenset({OP_EQ, OP_NE, OP_IN, OP_EXISTS, OP_GT, OP_GTE, OP_LT, OP_LTE}),
+    "bool": frozenset({OP_EQ, OP_NE, OP_IN, OP_EXISTS}),
+    "enum": frozenset({OP_EQ, OP_NE, OP_IN, OP_EXISTS}),
+    "user": frozenset({OP_EQ, OP_NE, OP_IN, OP_EXISTS}),
+    "multi_enum": frozenset({OP_CONTAINS, OP_EXISTS}),
+}
 
 #: 叶子允许的键（闭集）。
 LEAF_KEYS: tuple[str, ...] = ("path", "op", "value")
@@ -147,6 +169,8 @@ def validate_path(path: Any, *, field: str = "condition.path") -> str:
     elif root == "task":
         if len(parts) == 2 and parts[1] in TASK_PROJECTION_FIELDS:
             return text
+        if len(parts) == 3 and parts[1] == "custom_fields" and _CUSTOM_FIELD_KEY_RE.match(parts[2]):
+            return text
     elif root == "project":
         if len(parts) == 2 and parts[1] == "id":
             return text
@@ -166,12 +190,26 @@ def role_key_of_path(path: str) -> str:
     return ""
 
 
-def custom_field_key_of_path(path: str) -> str:
-    """若路径是 ``issue.custom_fields.<key>`` 则返回字段 key，否则空串。"""
+def custom_field_ref_of_path(path: str) -> tuple[str, str]:
+    """``issue.custom_fields.<key>`` / ``task.custom_fields.<key>`` → ``(entity_type, key)``。
+
+    不是自定义字段路径 ⇒ ``("", "")``。实体类型取自路径前缀（引用校验 / doctor 用），
+    实体是否错配由调用方按字段 ``applies_to`` 与项目选择判（§8.3）。
+    """
     parts = str(path or "").split(".")
-    if len(parts) == 3 and parts[0] == "issue" and parts[1] == "custom_fields":
-        return parts[2]
-    return ""
+    if (
+        len(parts) == 3
+        and parts[0] in ("issue", "task")
+        and parts[1] == "custom_fields"
+        and parts[2]
+    ):
+        return (parts[0], parts[2])
+    return ("", "")
+
+
+def custom_field_key_of_path(path: str) -> str:
+    """若路径是 ``issue.custom_fields.<key>`` / ``task.custom_fields.<key>`` 则返回字段 key，否则空串。"""
+    return custom_field_ref_of_path(path)[1]
 
 
 # ── 值校验 ──────────────────────────────────────────────────────────────
@@ -378,6 +416,166 @@ def validate_condition(raw: Any) -> dict[str, Any]:
     return _validate_node(raw, field="condition", depth=1, counter=counter)
 
 
+# ── 自定义字段条件：字段类型相关的操作符闭集 + literal 校验（保存期）──────
+# 运行期求值**不**重跑这里的约束：存量规则在字段定义后续收紧（选项禁用 / min-max /
+# max_length 变化）后仍按原 literal 求值，不自动失效（custom-fields.md §8.3）。
+
+
+def _field_column(field_def: Any, name: str, default: Any = None) -> Any:
+    """字段定义行（``sqlite3.Row`` / Mapping）取列；缺列 ⇒ ``default``。"""
+    if isinstance(field_def, Mapping):
+        return field_def.get(name, default)
+    try:
+        return field_def[name]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def _literal_detail(exc: Any) -> dict[str, Any]:
+    """把 ``CustomFieldError.details`` 摊进 reason 载荷（不覆盖 reason / field）。"""
+    out: dict[str, Any] = {"detail_code": str(getattr(exc, "code", "") or "")}
+    raw = getattr(exc, "details", None)
+    if isinstance(raw, Mapping):
+        for name, value in raw.items():
+            if name in ("reason", "field", "field_key", "custom_field_key", "value_type", "op", "path"):
+                continue
+            out["literal" if name == "value" else str(name)] = value
+    return out
+
+
+def _check_custom_field_literal(
+    field_def: Any, literal: Any, *, value_type: str, field: str, path: str, op: str
+) -> None:
+    """一个 literal 过 ``validate_and_encode``（类型 / 枚举选项 / validation_json）。"""
+    from shepherd.flow import custom_fields as cf
+
+    key = str(_field_column(field_def, "key", "") or "")
+    try:
+        value_json, _num, _text = cf.validate_and_encode(field_def, literal)
+    except cf.CustomFieldError as exc:
+        reason = (
+            "custom_field_value_type_mismatch"
+            if exc.code == cf.FIELD_TYPE_MISMATCH
+            else "custom_field_value_not_allowed"
+        )
+        raise _fail(
+            reason,
+            f"{field}: literal 不符合字段 {key!r}（{value_type}）的约束：{exc}",
+            field=field,
+            path=path,
+            op=op,
+            custom_field_key=key,
+            value_type=value_type,
+            **_literal_detail(exc),
+        ) from exc
+    if value_type == "datetime":
+        # 运行期比较的是投影里的**规范 UTC 串**（YYYY-MM-DDTHH:MM:SS.mmmZ）。非规范
+        # 时区偏移（+08:00）存下来会「保存成功但永不命中 / 字符串比较语义漂移」⇒
+        # 保存期就拒，要求写成规范 UTC（custom-fields.md §8.3）。
+        expected = json.dumps(literal, ensure_ascii=False, separators=(",", ":"))
+        if value_json != expected:
+            raise _fail(
+                "custom_field_literal_not_canonical",
+                f"{field}: datetime literal 必须是规范 UTC 形态 "
+                f"{json.loads(value_json)}（收到 {literal!r}）",
+                field=field,
+                path=path,
+                op=op,
+                custom_field_key=key,
+                value_type=value_type,
+                expected=json.loads(value_json),
+            )
+
+
+def validate_custom_field_literal(
+    field_def: Any, *, path: str, op: str, value: Any, field: str
+) -> None:
+    """按字段类型校验自定义字段条件叶子的操作符闭集与 literal（§4.1 / §8.3）。
+
+    规则保存期由 :func:`shepherd.flow.automation_refs.validate_references` 调用
+    （需要 DB 里的字段定义行）。失败一律 :class:`AutomationRuleError`（稳定
+    reason，code 仍为 ``automation_rule_invalid``）：
+
+    - ``custom_field_operator_not_allowed``：操作符不在该 ``value_type`` 闭集内；
+    - ``custom_field_value_type_mismatch``：literal 类型不符（如整数给字符串）；
+    - ``custom_field_value_not_allowed``：枚举外值 / 禁用选项 / ``validation_json`` 不过；
+    - ``custom_field_literal_not_canonical``：``datetime`` 非规范 UTC 串。
+    """
+    value_type = str(_field_column(field_def, "value_type", "") or "")
+    key = str(_field_column(field_def, "key", "") or "")
+    allowed = CUSTOM_FIELD_OPERATORS.get(value_type)
+    if allowed is None:
+        raise _fail(
+            "custom_field_value_type_unknown",
+            f"{field}: 字段 {key!r} 的 value_type {value_type!r} 不在闭集内",
+            field=field,
+            path=path,
+            custom_field_key=key,
+            value_type=value_type,
+        )
+    if op not in allowed:
+        raise _fail(
+            "custom_field_operator_not_allowed",
+            f"{field}: 字段 {key!r}（{value_type}）不接受操作符 {op!r}"
+            f"（允许：{', '.join(sorted(allowed))}）",
+            field=field,
+            path=path,
+            op=op,
+            custom_field_key=key,
+            value_type=value_type,
+            allowed_ops=sorted(allowed),
+        )
+    if op == OP_EXISTS:
+        return
+    if op in (OP_EQ, OP_NE):
+        _check_custom_field_literal(
+            field_def, value, value_type=value_type, field=f"{field}.value", path=path, op=op
+        )
+        return
+    if op == OP_IN:
+        items = value if isinstance(value, (list, tuple)) else []
+        for position, item in enumerate(items):
+            _check_custom_field_literal(
+                field_def,
+                item,
+                value_type=value_type,
+                field=f"{field}.value[{position}]",
+                path=path,
+                op=op,
+            )
+        return
+    if op == OP_CONTAINS:
+        if value_type == "multi_enum":
+            items = value if isinstance(value, (list, tuple)) else [value]
+            for position, item in enumerate(items):
+                # 单个选项按 label 走同一入口（单元素数组）：禁用 / 枚举外的选项同样被拒
+                _check_custom_field_literal(
+                    field_def,
+                    [item],
+                    value_type=value_type,
+                    field=f"{field}.value[{position}]",
+                    path=path,
+                    op=op,
+                )
+            return
+        # string / text / url：子串断言，不要求子串本身是合法字段值（可短于 min_length）
+        if not isinstance(value, str):
+            raise _fail(
+                "custom_field_value_type_mismatch",
+                f"{field}.value: {value_type} 的 contains 只接受字符串子串",
+                field=f"{field}.value",
+                path=path,
+                op=op,
+                custom_field_key=key,
+                value_type=value_type,
+            )
+        return
+    # gt / gte / lt / lte（只有有序族能走到这里；操作符闭集已挡）
+    _check_custom_field_literal(
+        field_def, value, value_type=value_type, field=f"{field}.value", path=path, op=op
+    )
+
+
 # ── 求值（纯函数，fail-closed）───────────────────────────────────────────
 
 def _resolve(path: str, context: ConditionContext) -> Any:
@@ -407,7 +605,13 @@ def _resolve(path: str, context: ConditionContext) -> Any:
     if root == "task":
         if not isinstance(context.task, Mapping):
             return None
-        return _get(context.task, parts[1])
+        if len(parts) == 2:
+            return _get(context.task, parts[1])
+        # ``task.custom_fields.<key>``（0.7.1 · #260 M4）：与 issue 同形的桶结构
+        bucket = context.task.get(parts[1])
+        if not isinstance(bucket, Mapping):
+            return None
+        return _get(bucket, parts[2])
     if root == "project":
         if not isinstance(context.project, Mapping):
             return None
@@ -539,9 +743,9 @@ def _evaluate(node: Any, context: ConditionContext) -> bool:
     return False
 
 
-def condition_paths(condition: Any) -> list[str]:
-    """条件树里引用的全部路径（按出现顺序；引用校验 / 冲突扫描用）。"""
-    out: list[str] = []
+def condition_leaves(condition: Any) -> list[dict[str, Any]]:
+    """条件树里的全部叶子（按出现顺序，浅拷贝；保存期按字段类型校验用）。"""
+    out: list[dict[str, Any]] = []
 
     def walk(node: Any) -> None:
         if not isinstance(node, Mapping):
@@ -549,21 +753,24 @@ def condition_paths(condition: Any) -> list[str]:
         for key in COMBO_KEYS:
             if key in node:
                 operand = node[key]
-                if key == COMBO_NOT:
-                    if isinstance(operand, (list, tuple)):
-                        for item in operand:
-                            walk(item)
-                    else:
-                        walk(operand)
-                elif isinstance(operand, (list, tuple)):
-                    for item in operand:
-                        walk(item)
+                items = operand if isinstance(operand, (list, tuple)) else [operand]
+                for item in items:
+                    walk(item)
                 return
-        if _is_leaf(node) and isinstance(node.get("path"), str):
-            out.append(str(node["path"]))
+        if _is_leaf(node):
+            out.append(dict(node))
 
     walk(condition)
     return out
+
+
+def condition_paths(condition: Any) -> list[str]:
+    """条件树里引用的全部路径（按出现顺序；引用校验 / 冲突扫描用）。"""
+    return [
+        str(leaf["path"])
+        for leaf in condition_leaves(condition)
+        if isinstance(leaf.get("path"), str)
+    ]
 
 
 __all__ = [
@@ -572,6 +779,7 @@ __all__ = [
     "COMBO_KEYS",
     "COMBO_NOT",
     "COMPARE_OPS",
+    "CUSTOM_FIELD_OPERATORS",
     "EVENT_ENVELOPE_FIELDS",
     "ISSUE_PROJECTION_FIELDS",
     "LEAF_KEYS",
@@ -583,11 +791,14 @@ __all__ = [
     "OPERATORS",
     "TASK_PROJECTION_FIELDS",
     "ConditionContext",
+    "condition_leaves",
     "condition_paths",
     "custom_field_key_of_path",
+    "custom_field_ref_of_path",
     "evaluate",
     "evaluate_with_reason",
     "role_key_of_path",
     "validate_condition",
+    "validate_custom_field_literal",
     "validate_path",
 ]
