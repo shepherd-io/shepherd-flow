@@ -34,9 +34,25 @@
 
 ---
 
+## 2026-12-27: 自定义字段 v3 —— 全局定义目录 + 项目选择、identity 全局属性与 `source` 优先级（#260 / #442）
+
+- **Status**：proposed（0.7.1 设计基线；落地后置为 accepted。取代 2026-12-27「自定义字段 v2」条目中 `field_defs.project_id` 与项目内定义 CRUD 的口径；v2 的三层模型 / 类型化索引 / effect 绑定必填 / 过滤排序 / 与自动化闭环继续有效）
+- **Context**：用户 2026-12-27 裁定「自定义字段按全局自定义，Issue / Task 这类自定义字段归属项目时用项目可选方案，跟之前的角色自定义思路类似，全局但项目可选」—— 0.6 已是「全局自定义 Issue 角色目录 + `project_role_selections` 项目选择」。v2 草案把 `field_defs` 做成项目级（`project_id` 外键 + 项目内定义 CRUD），会造出 N 份同名 key 的词表：同名 key 语义分叉、自动化规则引用按项目各写一遍、#442 的 identity 属性无处安放。备选：(a) 维持每项目定义（v2 现状）—— 否决：多份词表、跨项目对不齐；(b) 全局定义 + 项目选择（本决定，沿用角色选择的成熟模式）；(c) 全局定义 + per-project 覆盖（Jira context 式）—— 否决：本版不做差异覆盖，项目只选字段。identity attributes 的三项待拍板（归属域 / 可见性 / `source`）按推荐方案一并定死。
+- **Decision**：
+  1. **定义全局化**：`field_defs` 去掉 `project_id`，唯一索引改 `UNIQUE(key) WHERE archived_at_ms IS NULL`；全局目录一份词表，`GET /v1/custom-fields` 不按项目过滤（与 `GET /v1/workflow` 同思路）。
+  2. **项目选择层（Issue / Task 专属）**：新增 `project_field_selections`（`project_id` PK、`selection_mode` 默认 `selected`、`updated_by` / `updated_at_ms` / `revision`）+ `project_field_selection_items`（`(project_id, field_id)` PK、`selected_by` / `selected_at_ms`、索引 `field_id`）。**默认与角色选择相反**：角色无头行 = `all`；字段无头行 = `selected` 空 = 一个都不启用（显式 opt-in）；`mode='all'` 是显式全量（新建的全局字段自动加入）。选择是过滤器不是授权；`identity` 字段不可被项目选择（400 `field_not_project_selectable`）。
+  3. **取消项目内定义 CRUD**：`POST/PATCH /v1/projects/{projectId}/fields` 取消；定义走 `/v1/custom-fields`（list / create / patch / archive）；`GET /v1/projects/{projectId}/fields` 改为选择视图（`selection` + 逐项 `selected` / `available` / `reason` + `unavailable_references`）；新增 `PUT /v1/projects/{projectId}/fields/selection`（`mode` / `field_keys` / `reason`、`Idempotency-Key` + `If-Match`、同值 `changed=false`、移除保护 `409 field_in_use`、automation 引用只暴露不阻止）。
+  4. **legacy `project_field_defs` 按 key 全局合并**：同 key 的 `type` / `enum_json` / `required` 一致 ⇒ 合并为一个全局定义，有旧行的项目回填 selection 头行 `selected` + 明细；同 key 语义冲突 **fail-closed**（报冲突 key / 项目、升级停止，不自动改名、不静默选一个）；旧表保留只读、不建 view。
+  5. **`field_values.source` 四值闭集**：`manual|automation|api|idp-sync`（默认 `manual`）；issue / task 用 `manual|automation|api`，identity 用 `manual|idp-sync|api`；来源由入口 / 主体推导，不由请求体自报。`field_events` 定义事件统一 `entity_type='field'` / `entity_id=field_id`。
+  6. **自动化 selection-aware**：`custom_fields` 投影按「项目选择 + `applies_to`」；`custom_field_enabled(project_id, key, entity_type)`；规则保存 / 运行期都校验已选；全局字段归档跨**全部项目**扫描规则 ⇒ 409（`rule_ids` + `project_ids`）；选择收窄不自动禁规则（`unavailable_references` / doctor 点名 + 运行期 fail-closed）；`set_custom_field` 校验已选并写 `source='automation'`。
+  7. **#442 identity attributes 定为全局属性 + 全局定义**：`applies_to='identity'`、不参与项目选择；visibility `public|project|managers`（默认 `project`，`public` 仅 identity）；值写 owner / `platform-admin`（manual）与同步 principal（idp-sync）；`source` 优先级 `idp-sync > manual > api`，低优先级覆盖 409 `attribute_source_conflict`，`platform-admin` override 需 reason / audit；`required_at` 强制 `none`；`identity.attribute_changed` 不进 trigger 目录；API `/v1/identities/{uid}/attributes`；068 已含 `source`，预计不需要 069。
+  8. **权限不新开档**：全局定义管理复用 `workflow:manage`（与全局状态 / 角色一致）；项目选择 = `workflow:manage` + 项目角色（最低 maintainer / owner，与 [work-item-status-and-roles](design/work-item-status-and-roles.md) §8.13 角色选择同口径）。
+- **Consequences**：迁移 068 建五张表（含 `field_values.source`）；项目默认不启用任何字段（必须显式 opt-in，避免全局必填字段突袭存量项目），存量 legacy 项目由迁移回填；全局归档是跨项目操作（一次归档影响所有项目，冲突扫描也跨项目）；legacy 冲突 fail-closed 可能挡住升级，先清旧表即可（旧表本来无值）；identity 复用同一引擎，068 已含 `source` ⇒ 预计不需要 069。代价：`key` 成为全局命名空间（不同项目想用同名不同语义的 key 必须先起不同 key）；项目界面要多一步「选字段」。
+- **相关**：[custom-fields](design/custom-fields.md)（v3 全文）、[event-automation](design/event-automation.md)（文首 0.7.1 增补 / §一 / §4.1 / §4.3 / §5.2 / §5.3 / §7.1 / §11.3 / §13）、[work-item-status-and-roles](design/work-item-status-and-roles.md)（§3.6 必填接点 / §8.13 角色选择同构）
+
 ## 2026-12-27: 自定义字段 v2 —— 类型化索引、effect 绑定必填、与事件自动化读写闭环（#260）
 
-- **Status**：proposed（0.7.1 设计基线；落地后置为 accepted。取代 2026-11-28「自定义字段采用定义 / 值 / 事件三层」的五处口径：`applies_to` 取值、`required_at` 语义、排序能力、旧表视图、与自动化闭环）
+- **Status**：proposed（0.7.1 设计基线；落地后置为 accepted。取代 2026-11-28「自定义字段采用定义 / 值 / 事件三层」的五处口径：`applies_to` 取值、`required_at` 语义、排序能力、旧表视图、与自动化闭环）；**部分被 2026-12-27「自定义字段 v3」取代**：`field_defs.project_id`、项目内定义 CRUD（`POST/PATCH /v1/projects/{projectId}/fields`）、旧表按项目独立定义的口径 —— 现行为全局定义 + 项目选择
 - **Context**：2026-11-28 的三层模型（定义 / 值 / 事件）确定后，0.6 落地了可编辑工作流与管理员状态纠错、0.7 落地了事件自动化（迁移 067）。v1 草案的五处口径与现状冲突：① `required_at` 用 `create` / `start` / `done` 绑内置状态名，自定义工作流改名 / 加中间状态后失效；② `applies_to` 只有三种取值，缺 #442（identity attributes）的入口；③ 值层只有 `value_json`，列表不能按数值 / 时间字段排序，过滤靠字符串比较；④ 旧表「保留只读视图」的计划在 SQLite 同名 view + 迁移判定上会造歧义；⑤ 0.7.0 预留的 `issue.custom_fields.<key>` 条件投影恒为空（无取值存储），自动化不能读也不能写。备选：(a) 只补 v1 的缺项、不改 `required_at` —— 否决：必然给自定义工作流埋下「改状态名即静默失效」的坑；(b) 另起一套「自动化专用字段表」—— 否决：第二套真源，权限与可见性会分叉；(c) 在 v1 三层模型上做 v2 收敛（本决定）。
 - **Decision**：
   1. **三层模型不变，值层加类型化索引**：`value_json` 仍是唯一真源，另落 `value_num`（`integer` / `number` / `date` / `datetime`，`bool` 0/1）与 `value_text`（`string` / `text` / `enum` / `url` / `user`，`multi_enum` 规范 JSON）；空值不存行、清除也写事件。
@@ -46,7 +62,7 @@
   5. **与 0.7 自动化读写闭环**：值变更写 `issue.custom_field_changed` / `task.custom_field_changed`；`custom_fields` 投影由 `field_defs` + `field_values` 供数，按 `applies_to` 分 issue / task 两份（各自只含覆盖本实体的字段），条件路径 `issue.custom_fields.<key>` 与 `task.custom_fields.<key>` 各自只认对应实体（错配按未启用 / 缺失处理）；新增 `set_custom_field` 动作（`value: null` 清除），按落点实体校验 `applies_to`，走命令层 + 自动化窄白名单，`editable_roles_json` 不套用于自动化；归档被引用字段（两种前缀的条件路径或动作 `field_key`）⇒ `409 automation_reference_conflict`。
   6. **权限不新开档**：定义管理复用 `workflow:manage`；`editable_roles_json` 是项目成员角色（`project_members`），不混用 0.6 Issue 角色；`visibility=managers` 在投影 / 过滤 / 排序 / 自动化条件四个面都按「不存在」处理（防侧信道）；定义写 `Idempotency-Key` + `If-Match`，值写 `Idempotency-Key` + `expected_revisions`。
 - **Consequences**：迁移 068 新增三张表（`flow.db::ensure_schema()` 同构双写 + `schema_flags.custom_fields_v1`）；过滤 / 排序从字符串比较改为类型化列比较；Issue / Task 两份 `custom_fields` 投影与两种条件前缀共用同一份 `applies_to` 约束与同一 checker（按实体类型判启用，旧引用无法只凭 key 蒙过）；`applies_to='identity'` 与迁移 069 留给 #442 Stage 2（归属域 / 可见性 / `source` 三项待拍板）。代价：多两列索引（写放大可接受）、`multi_enum` 包含过滤依赖 JSON1（性能不足再加 item 表）、旧的「只读视图」方案作废（旧表保留一版后删除）。
-- **相关**：[custom-fields](design/custom-fields.md)（v2 全文）、[event-automation](design/event-automation.md)（§4.1 / §4.3 / §5.2 / §5.3 / §7.1 / §13）、[work-item-status-and-roles](design/work-item-status-and-roles.md)（§3.6 必填接点）
+- **相关**：[custom-fields](design/custom-fields.md)（v3 全文；本条目口径以 v3 未改动部分为准）、[event-automation](design/event-automation.md)（§4.1 / §4.3 / §5.2 / §5.3 / §7.1 / §13）、[work-item-status-and-roles](design/work-item-status-and-roles.md)（§3.6 必填接点）
 
 ## 2026-12-25: `task_key` 的不可变 + 受审计改号通道（守卫表例外，#326）
 

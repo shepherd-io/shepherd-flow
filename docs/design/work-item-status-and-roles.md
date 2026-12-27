@@ -248,8 +248,10 @@
 
 ### 3.6 自定义字段 `required_at` 的迁移 effect 接点（0.7.1 · #260 设计基线）
 
-自定义字段的必填时点绑定**迁移 effect**，不绑定内置状态名 —— 因此自定义工作流把状态改名或加中间状态后语义仍成立。字段模型见 [自定义字段（v2）](custom-fields.md) §五。
+自定义字段的必填时点绑定**迁移 effect**，不绑定内置状态名 —— 因此自定义工作流把状态改名或加中间状态后语义仍成立。字段模型见 [自定义字段（v3）](custom-fields.md) §五。
 
+- **权限口径**：全局字段定义管理复用 `workflow:manage`（全局配置口径，与全局状态 / 角色一致）；项目字段选择 = `workflow:manage` + 项目角色（最低 maintainer / owner，与 §8.13 角色选择同口径）。定义是全局目录，**没有项目内定义 CRUD**（见 [自定义字段（v3）](custom-fields.md) §六）。
+- **生效范围**：`required_at` 只对 issue / task 字段、且只对**本项目已选择**的字段生效；`applies_to='identity'` 的字段（#442）强制 `none`，不参与项目选择与 effect 守卫。
 - 取值与检查点：`none`（不检查）/ `create`（`create_issue` / `append_task` 事务内）/ `start`（`normal_transition` 中 effect=`start` 的迁移前）/ `resolve`（effect=`resolve` 的迁移前）/ `confirm`（effect=`confirm` 的迁移前，即进入 `done` 之前）。
 - 失败：`400 field_required` + `details.missing_fields`，**同事务回滚**；只在创建 / 迁移入口检查，读路径不懒校验。
 - **历史不追溯**：新增必填字段不使存量工作项立即非法；legacy `project_field_defs.required=1` 只映射 `required_at='create'`，不追溯历史语义。
