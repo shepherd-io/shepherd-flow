@@ -55,10 +55,13 @@ import json
 import logging
 import os
 import sqlite3
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Self
 
 from . import identity, paths
@@ -195,6 +198,9 @@ class Identity:
     #: 用户自选展示名（#386）：与 ``display_name`` 分开 —— 后者仍是 IdP / enrollment
     #: 真源，本列只由用户 / owner 通过 ``set_nickname`` 改写。空串 = 未设置。
     nickname: str = ""
+    #: 最近一次露面（0.7.3 · #425）：本地时间串（``YYYY-MM-DD HH:MM:SS``），空串 =
+    #: 从未记录（未知）。**只由** :func:`touch_last_seen` 写，覆盖式、无历史轨迹。
+    last_seen_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -236,6 +242,7 @@ def _identity_from_row(row: sqlite3.Row) -> Identity:
         created_at=row["created_at"] or "",
         updated_at=row["updated_at"] or "",
         nickname=str(_row_value(row, "nickname") or ""),
+        last_seen_at=str(_row_value(row, "last_seen_at") or ""),
     )
 
 
@@ -347,6 +354,119 @@ def read_account_bindings(
     return grouped
 
 
+# ── 最近露面 · last_seen_at（0.7.3 · #425）────────────────────────────
+#
+# 语义（``docs/design/account-identity.md`` §6.4）：该 uid **最近一次通过认证 / 被解析
+# 成身份**的时刻，best-effort 记录，**不是**在线状态，也不是「最后一次业务动作」。
+# 唯一数据源 = ``identities.last_seen_at`` 一列（本地时间串，空串 = 未知）；
+# 唯一写入口 = :func:`touch_last_seen`（HTTP / 渠道入口只在成功之后调它）。
+#
+# 两道限频（缺一不可）：
+#   1. 进程内合并（本模块的 ``_LAST_SEEN_MEMO``）：同一进程 300 秒内同一 uid 只**尝试**
+#      写一次 —— 命中直接返回，连 sqlite 连接都不开（认证热路径的主要保护）；
+#   2. 条件 ``UPDATE``（跨进程 / 多实例兜底）：节流窗内 ``rowcount`` 为 0。
+# 失败一律吞（改 debug 日志）：presence 是 best-effort 事实，绝不让认证 / 消息处理失败。
+
+#: 同一 uid 两次落账的最小间隔（秒）。模块常量 —— 不设配置键、无环境变量。
+LAST_SEEN_THROTTLE_SECONDS = 300
+#: 进程内合并表上限（LRU 淘汰）。
+_LAST_SEEN_MEMO_MAX = 4096
+
+_LAST_SEEN_MEMO: "OrderedDict[str, float]" = OrderedDict()
+_LAST_SEEN_MEMO_LOCK = threading.Lock()
+
+
+def _last_seen_cutoff(now_value: str) -> str:
+    """条件 ``UPDATE`` 的第三参：``now_value - LAST_SEEN_THROTTLE_SECONDS`` 的本地时间串。"""
+    try:
+        base = datetime.strptime(now_value, "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        base = datetime.strptime(_now(), "%Y-%m-%d %H:%M:%S")
+    return (base - timedelta(seconds=LAST_SEEN_THROTTLE_SECONDS)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+def _last_seen_recently_attempted(uid: str, *, stamp: float) -> bool:
+    """进程内合并：该 uid 在节流窗内已尝试过写 ⇒ 直接返回（不打库）。"""
+    with _LAST_SEEN_MEMO_LOCK:
+        seen = _LAST_SEEN_MEMO.get(uid)
+        if seen is None or stamp - seen >= LAST_SEEN_THROTTLE_SECONDS:
+            return False
+        _LAST_SEEN_MEMO.move_to_end(uid)
+        return True
+
+
+def _remember_last_seen_attempt(uid: str, stamp: float) -> None:
+    with _LAST_SEEN_MEMO_LOCK:
+        _LAST_SEEN_MEMO[uid] = stamp
+        _LAST_SEEN_MEMO.move_to_end(uid)
+        while len(_LAST_SEEN_MEMO) > _LAST_SEEN_MEMO_MAX:
+            _LAST_SEEN_MEMO.popitem(last=False)
+
+
+def touch_last_seen(uid: str, *, now: str = "") -> bool:
+    """把 ``identities.last_seen_at`` 盖成 ``now``（唯一写入口；best-effort）。
+
+    只写 ``last_seen_at`` 一列：**不动** ``updated_at``、不写事件、不写绑定历史。
+
+    纪律：
+
+    - 形状不合格的 uid ⇒ ``False``（不抛）；uid 不在账本里 ⇒ ``UPDATE`` 0 行 ⇒ ``False``；
+    - **不建库、不建表、不 ALTER**：账本文件不存在 ⇒ ``False``；``mode=rw`` 只开已存在
+      的库（``busy_timeout`` 200ms）；老库缺列 ⇒ 捕获 ``sqlite3.OperationalError`` ⇒
+      ``False``（补列归写侧 :meth:`IdentityStore._ensure_schema`）；
+    - 进程内 300 秒合并 ⇒ 命中连连接都不开；条件 ``UPDATE``（``last_seen_at = ''``
+      或早于 ``now - 300s``）⇒ 窗内 0 行更新；
+    - 失败（``sqlite3.Error`` / ``OSError``）一律吞掉只记 debug —— 认证不许因此失败。
+
+    Returns:
+        ``True`` = 真的更新了账本那一行；``False`` = 被节流 / 未知 uid / 账本不可写。
+    """
+    text = str(uid or "").strip()
+    if not text:
+        return False
+    try:
+        normalized = identity.normalize_uid(text)
+    except identity.IdentityError:
+        return False
+
+    stamp = time.monotonic()
+    if _last_seen_recently_attempted(normalized, stamp=stamp):
+        return False
+
+    path = os.path.abspath(os.path.expanduser(get_identity_db_path()))
+    if not os.path.isfile(path):
+        return False
+
+    now_value = str(now or "").strip() or _now()
+    cutoff = _last_seen_cutoff(now_value)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=0.2)
+        conn.execute("PRAGMA busy_timeout=200")
+        cursor = conn.execute(
+            "UPDATE identities SET last_seen_at = ?"
+            " WHERE uid = ? AND (last_seen_at = '' OR last_seen_at < ?)",
+            (now_value, normalized, cutoff),
+        )
+        conn.commit()
+        wrote = int(cursor.rowcount or 0) > 0
+    except (sqlite3.Error, OSError) as exc:
+        logger.debug("[identity] last_seen_at 写失败（忽略）：uid=%s err=%s", normalized, exc)
+        wrote = False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    # 只有真的尝试过写库才记进程内合并（账本还没建 / 路径不对时不占位，
+    # 否则账本刚建好的那 300 秒里该 uid 会一直盖不上）。
+    _remember_last_seen_attempt(normalized, stamp)
+    return wrote
+
+
 # ── Schema ────────────────────────────────────────────────────────────
 
 _SCHEMA = (
@@ -360,7 +480,8 @@ _SCHEMA = (
         framework    TEXT NOT NULL DEFAULT '',
         created_at   TEXT NOT NULL,
         updated_at   TEXT NOT NULL,
-        nickname     TEXT NOT NULL DEFAULT ''
+        nickname     TEXT NOT NULL DEFAULT '',
+        last_seen_at TEXT NOT NULL DEFAULT ''
     )
     """,
     # handle 唯一 —— 但「没有 handle」是合法状态（人类可能只有 uid）。
@@ -666,18 +787,21 @@ class IdentityStore:
     def _ensure_schema(conn: sqlite3.Connection) -> None:
         for statement in _SCHEMA:
             conn.execute(statement)
-        # 老库自愈（#386）：身份账本没有 flow 迁移号 —— 新列只能在这里按列存在性
-        # 幂等补。只读路径（``open_ledger_readonly`` / ``read_identities``）不经过
+        # 老库自愈（#386 / 0.7.3 · #425）：身份账本没有 flow 迁移号 —— 新列只能在这里按
+        # 列存在性幂等补。只读路径（``open_ledger_readonly`` / ``read_identities``）不经过
         # 本函数，因此永远不会建库 / 建表 / ALTER。
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(identities)")}
-        if "nickname" not in columns:
+        for column, definition in (
+            ("nickname", "nickname TEXT NOT NULL DEFAULT ''"),
+            ("last_seen_at", "last_seen_at TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column in columns:
+                continue
             try:
-                conn.execute(
-                    "ALTER TABLE identities ADD COLUMN nickname TEXT NOT NULL DEFAULT ''"
-                )
+                conn.execute(f"ALTER TABLE identities ADD COLUMN {definition}")
             except sqlite3.OperationalError as exc:
                 # 并发自愈（#386）：「查列 → 加列」不在同一把写锁里，两个写连接同时
-                # 首次打开老库时，后到者会撞 ``duplicate column name: nickname``
+                # 首次打开老库时，后到者会撞 ``duplicate column name: <列>``
                 # —— 列已被对方加好，等价成功。
                 # 其他 DB 错误（锁超时 / 磁盘满 / 只读库）照旧抛出，不吞。
                 if "duplicate column name" not in str(exc).lower():

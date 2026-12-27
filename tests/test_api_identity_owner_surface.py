@@ -244,6 +244,8 @@ def test_unknown_and_malformed_uid_minimal_projection_carries_owner_fields(world
             "owner_nickname": "",
             "nickname": "",
             "attributes": {},
+            # 0.7.3 · #425：投影恒带 last_seen_at_ms（最小投影 = null）
+            "last_seen_at_ms": None,
         }
 
 
@@ -391,6 +393,8 @@ def test_resolve_never_creates_a_missing_identity_ledger(tmp_path, monkeypatch):
                 "owner_nickname": "",
                 "nickname": "",
                 "attributes": {},
+                # 0.7.3 · #425：投影恒带 last_seen_at_ms（最小投影 = null）
+                "last_seen_at_ms": None,
             },
             {
                 "exists": False,
@@ -402,6 +406,8 @@ def test_resolve_never_creates_a_missing_identity_ledger(tmp_path, monkeypatch):
                 "owner_nickname": "",
                 "nickname": "",
                 "attributes": {},
+                # 0.7.3 · #425：投影恒带 last_seen_at_ms（最小投影 = null）
+                "last_seen_at_ms": None,
             },
         ]
         detail = _detail(world, AGENT, caller)

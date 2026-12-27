@@ -1015,6 +1015,71 @@ def list_project_identities(
     return {"items": [item for _, item in kept], "next_cursor": next_cursor}
 
 
+def list_directory_identities(
+    conn: sqlite3.Connection | None,
+    *,
+    viewer_uid: str,
+    kind: str = "",
+    status: str = "",
+    limit: Any = pagination.LIMIT_DEFAULT,
+    cursor: str | None = None,
+    secret: str | bytes | None = None,
+    projector: Callable[[list[str]], list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """全局身份目录（0.7.3 · #425 · ``GET /v1/identities``）：账本 keyset 一页 + 批量投影。
+
+    与 :func:`list_project_identities` 的分界：这里是**整库**目录（``identities`` 单表
+    单库），过滤直接落 SQL ``WHERE`` ⇒ 页**恒满**（一次取 ``limit + 1`` 行判断是否还有
+    下一页），短页只可能出现在最后一页 —— 没有项目枚举那套扫描窗口 / 空页。
+
+    排序 ``ORDER BY created_at ASC, uid ASC``，主游标 ``(created_at, uid)``；游标签名
+    scope 绑定 ``(kind, status, viewer_uid)`` —— 换过滤条件 / 换调用者 / 跨路由复用
+    ⇒ 400 ``invalid_cursor``。存量 ``created_at`` 为空串的行排最前（稳定性不受影响）。
+    身份不删除（只有 ``disabled``）⇒ 翻页期间不漏行；新身份追加在尾部 ⇒ 不重复。
+
+    ``conn`` 是身份账本连接（``open_ledger_readonly()``）；缺失 ⇒ 空页（调用方已在
+    鉴权层保证账本可读，这里只是 fail closed）。整窗一次交给 ``projector``
+    （``ApiApp._identity_projections``）⇒ 查询次数不随条目数 / ``limit`` 增长。
+    """
+    scope = f"identity-directory:{kind}:{status}:{viewer_uid}"
+    keys = decode_keyset(cursor, scope=scope, secret=secret)
+    after_created = str(keys[0] or "") if keys else ""
+    after_uid = str(keys[1] or "") if keys else ""
+    page_size = pagination.clamp_limit(limit)
+    if conn is None:
+        return {"items": [], "next_cursor": None}
+
+    sql = "SELECT uid, created_at FROM identities WHERE 1=1"
+    params: list[Any] = []
+    if kind:
+        sql += " AND kind = ?"
+        params.append(kind)
+    if status:
+        sql += " AND status = ?"
+        params.append(status)
+    if keys:
+        sql += " AND (created_at > ? OR (created_at = ? AND uid > ?))"
+        params.extend((after_created, after_created, after_uid))
+    sql += " ORDER BY created_at ASC, uid ASC LIMIT ?"
+    params.append(page_size + 1)
+    rows = conn.execute(sql, params).fetchall()
+    has_more = len(rows) > page_size
+    rows = rows[:page_size]
+    if not rows:
+        return {"items": [], "next_cursor": None}
+
+    projections = projector([str(row["uid"] or "") for row in rows])
+    items = [dict(projection) for projection in projections]
+    next_cursor = None
+    if has_more:
+        last = rows[-1]
+        next_cursor = pagination.encode_cursor(
+            {"k": [str(last["created_at"] or ""), str(last["uid"] or "")], "s": scope},
+            secret=secret,
+        )
+    return {"items": items, "next_cursor": next_cursor}
+
+
 def member_events(
     conn: sqlite3.Connection,
     project_id: str,

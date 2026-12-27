@@ -458,6 +458,24 @@ def note_inbound_receipt(
         print(f"[flute] inbound receipt audit failed: {exc}", flush=True)
 
 
+def sender_uid_of(data: dict) -> str:
+    """入站帧的 ``sender_uid`` ⇒ 归一化后的 uid（形状不合格 ⇒ 空串）。
+
+    只做「归一化 + 形状校验」（0.7.3 · #425 从 :meth:`FluteAdapter.is_self_sender` 里
+    内联的解析抽出来，逻辑不变）。**不由 handle 猜 uid** —— legacy 文本（只有
+    ``sender = shepherd:<handle>``）没有 uid ⇒ 空串，与「解析不到就不认」同纪律。
+    """
+    from .... import identity as _identity
+
+    raw = str((data or {}).get("sender_uid") or "").strip()
+    if not raw:
+        return ""
+    try:
+        return _identity.normalize_uid(raw)
+    except Exception:  # noqa: BLE001 - 形状不合格 ⇒ 当 legacy 处理
+        return ""
+
+
 class FluteAdapter(PlatformAdapter):
     """牧笛平台适配器 · Flute Post adapter. v3.1: WebSocket + built-in Feishu bridge."""
 
@@ -676,19 +694,12 @@ class FluteAdapter(PlatformAdapter):
         local_uid, local_handles = self._local_identity()
         msg_id = data.get("id", "?")
 
-        sender_uid_raw = str(data.get("sender_uid") or "").strip()
-        if sender_uid_raw:
-            from .... import identity as _identity
-
-            try:
-                sender_uid = _identity.normalize_uid(sender_uid_raw)
-            except Exception:  # noqa: BLE001 - 形状不合格 ⇒ 当 legacy 处理
-                sender_uid = ""
-            if sender_uid and local_uid:
-                if sender_uid == local_uid:
-                    self._log_dropped_self_echo(msg_id, f"sender_uid={sender_uid}")
-                    return True
-                return False  # uid 身份明确且不等 ⇒ 对端（legacy 文本不再参与）
+        sender_uid = sender_uid_of(data)
+        if sender_uid and local_uid:
+            if sender_uid == local_uid:
+                self._log_dropped_self_echo(msg_id, f"sender_uid={sender_uid}")
+                return True
+            return False  # uid 身份明确且不等 ⇒ 对端（legacy 文本不再参与）
 
         sender = str(data.get("sender") or "").strip()
         if sender and _normalize_handle(sender) in local_handles:
@@ -708,6 +719,13 @@ class FluteAdapter(PlatformAdapter):
         channel_id = raw.get("channel_id", "dm")
         sender = raw.get("sender", "unknown")
         content = raw.get("content", "")
+        # 0.7.3 · #425：牧笛入站消息归一化处盖**发送方**的 last_seen_at —— 只认形状
+        # 合格的 ``sender_uid``（legacy 文本 / handle 不猜 uid ⇒ 不盖戳）。
+        _sender_uid = sender_uid_of(raw)
+        if _sender_uid:
+            from .... import identity_store as _identity_store
+
+            _identity_store.touch_last_seen(_sender_uid)
         # v4.4: 协议协商异常时，在正文前注入一行状态（正常态为空串 → 零 token 成本；
         # 同一条差异只注入一次）。与 Hermes 侧 _build_message_event 的被动腿对齐。
         _neg_notice = self.negotiation_notice()

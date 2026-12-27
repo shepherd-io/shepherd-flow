@@ -910,7 +910,13 @@ def _resolve_or_error(
     principal: EmbedPrincipal,
 ) -> tuple[str, web.Response | None]:
     try:
-        return resolve_uid(principal), None
+        uid = resolve_uid(principal)
+        if uid:
+            # 0.7.3 · #425：嵌入窗请求级入口 —— 解析出 uid = 这个人露面，盖 last_seen_at。
+            from shepherd.identity_store import touch_last_seen
+
+            touch_last_seen(uid)
+        return uid, None
     except EmbedEmailVerificationRequired as exc:
         # 邮箱未验证：**不铸号、不绑 sub、不激活**，把原因原样交回门户（D4）。
         logger.info("[embed] 邮箱未验证（租户 %s）：%s", principal.tenant, exc)

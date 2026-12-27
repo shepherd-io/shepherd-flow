@@ -167,6 +167,11 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     #: 凭断言头与 ``SHEPHERD_AGENT_ENROLLMENT_SECRETS`` 验签；未配置 ⇒ 503。
     RouteSpec("POST", "/v1/agent-enrollments", "agent_enrollment", public=True),
     RouteSpec("GET", "/v1/projects", "projects"),
+    #: 0.7.3 · #425 · 全局身份目录（**整库**枚举）：只对「``kind='app'`` active 且
+    #: ``app_profiles.scopes`` 精确含 ``identity:directory:read``」的凭据开放（其余一律
+    #: 403 ``forbidden`` / ``identity_directory_scope_required``）。静态路径、比
+    #: ``/v1/identities/{uid}`` 少一段 ⇒ 排在单段通配之前（与 lookup / resolve 同层）。
+    RouteSpec("GET", "/v1/identities", "identity_directory"),
     #: 外部身份只读解析（issuer/tenant/sub → uid）：门户在**没有 uid** 时问
     #: 「这个人开通了没有」。排在 ``/v1/identities/{uid}`` 之前 —— 后者是单段通配，
     #: 放前面会把 ``lookup`` 当成一个 uid（静默 200 exists:false，比报错更坏）。
@@ -1135,6 +1140,10 @@ class ApiApp:
                     path=path,
                     request_id=request_id,
                 )
+            if spec.handler == "identity_directory":
+                # 0.7.3 · #425：鉴权（任何有效 bearer）→ 能力标签 scope 判据 → 参数闭集。
+                who = self._authenticate(conn, headers)
+                return self._identity_directory(who, query, request_id)
             if spec.handler == "identity_lookup":
                 self._authenticate(conn, headers)
                 return self._identity_lookup(query, request_id)
@@ -2475,6 +2484,68 @@ class ApiApp:
             ) from exc
         return _json(200, result.to_payload())
 
+    # ── 0.7.3 · #425 全局身份目录 ────────────────────────────────────────
+
+    def _identity_directory(
+        self, who: auth.Authenticated, query: dict[str, list[str]], request_id: str
+    ) -> Response:
+        """``GET /v1/identities`` —— 整库身份目录（只读；0.7.3 · #425）。
+
+        鉴权（§6.3.1 唯一判据）：有效 bearer 凭据 + 凭据的 **effective uid** 是账本里
+        ``kind='app'`` 且 ``status='active'`` 的身份 + 该 uid 的 ``app_profiles.scopes``
+        精确含 ``identity:directory:read``。三条件任一不满足 ⇒ 403 ``forbidden``
+        （``details.reason=identity_directory_scope_required``）—— 人类 / agent / 无 scope
+        的 app / 老库缺 ``app_profiles`` 表 **响应逐字相同**（不区分「你是不是 app」）。
+        无凭据 / 凭据无效照旧 401（``_authenticate`` 已判）。不加人类角色、不读任何自述
+        header、不接受 query 口令。
+
+        查询参数闭集 ``kind`` ∈ ``human`` / ``agent`` / ``app``（其余 400 ``invalid_kind``）、
+        ``status`` ∈ ``active`` / ``disabled``（其余 400 ``invalid_status``）、``limit``
+        （默认 50 / 上限 200）、``cursor``；``offset`` 400 ``offset_not_supported``、
+        未知 / 重复参数 400。**没有** ``project_id`` 过滤（项目维度走
+        ``GET /v1/projects/{projectId}/identities``）。
+
+        条目 = ``IdentityProjection``（含可见 ``attributes`` 与 ``last_seen_at_ms``），
+        不带 ``project_role``、不会出现 ``exists:false``（行来自账本本身）。
+        游标签名 scope 绑 ``(kind, status, viewer_uid)``：换过滤 / 换主体 / 跨路由复用
+        ⇒ 400 ``invalid_cursor``。枚举调用本身**不写事件**（读面与点读同节奏）。
+        """
+        del request_id
+        from shepherd import identity_store as id_store
+        from shepherd.flow import identity_attributes as identity_attrs
+
+        ledger = id_store.open_ledger_readonly()
+        try:
+            if not _identity_directory_allowed(ledger, who):
+                raise _forbidden(identity_attrs.REASON_IDENTITY_DIRECTORY_SCOPE_REQUIRED)
+            limit, cursor = _paging_params(query, extra=("kind", "status"))
+            kind = _single(query, "kind").strip().lower()
+            if kind and kind not in id_store.KINDS:
+                raise errors.invalid_argument(
+                    "invalid_kind", param="kind", allowed=list(id_store.KINDS)
+                )
+            status = _single(query, "status").strip().lower()
+            if status and status not in id_store.STATUSES:
+                raise errors.invalid_argument(
+                    "invalid_status", param="status", allowed=list(id_store.STATUSES)
+                )
+            payload = reads.list_directory_identities(
+                ledger,
+                viewer_uid=who.uid,
+                kind=kind,
+                status=status,
+                limit=limit,
+                cursor=cursor,
+                secret=self.config.cursor_secret,
+                projector=lambda uids: self._identity_projections(
+                    uids, caller_uid=who.uid, caller_kind=who.kind
+                ),
+            )
+        finally:
+            if ledger is not None:
+                guard.close_quietly(ledger)
+        return _json(200, payload)
+
     def _identity_detail(self, uid: str, who: auth.Authenticated, request_id: str) -> Response:
         """``GET /v1/identities/{uid}`` —— 纯读：身份状态 + 通信绑定 + 当前归属。
 
@@ -2492,7 +2563,9 @@ class ApiApp:
         不带元数据；按 §9.2 可见性裁剪；不存在的最小投影也是 ``{}``）。
         """
         del request_id
-        return _json(200, self._identity_projections([uid], caller_uid=who.uid)[0])
+        return _json(
+            200, self._identity_projections([uid], caller_uid=who.uid, caller_kind=who.kind)[0]
+        )
 
     def _identity_resolve(
         self, body: bytes | None, who: auth.Authenticated, request_id: str
@@ -2537,7 +2610,12 @@ class ApiApp:
             seen.add(uid)
             uids.append(uid)
         return _json(
-            200, {"identities": self._identity_projections(uids, caller_uid=who.uid)}
+            200,
+            {
+                "identities": self._identity_projections(
+                    uids, caller_uid=who.uid, caller_kind=who.kind
+                )
+            },
         )
 
     def _identity_attributes_get(
@@ -2596,7 +2674,7 @@ class ApiApp:
         return _json(200, {"uid": normalized, "attributes": attributes})
 
     def _identity_projections(
-        self, uids: list[str], *, caller_uid: str = ""
+        self, uids: list[str], *, caller_uid: str = "", caller_kind: str = ""
     ) -> list[dict[str, Any]]:
         """按请求顺序返回身份投影（读端点与昵称写回共用的唯一投影）。
 
@@ -2613,6 +2691,12 @@ class ApiApp:
         #442（M6）：恒定键 ``attributes: {key: value}``（只值，不带元数据）——
         一次批量取值（定义 1 次 + 值 1 次 + 共享项目至多 1 次，不随 uid 数增长），
         可见性按 §9.2 同一裁剪（不可见 / 无值 / 停用 / 不存在 ⇒ ``{}``）。
+
+        0.7.3 · #425：恒定键 ``last_seen_at_ms``（``integer|null``）—— 只读账本的
+        ``identities.last_seen_at`` 列（不盖章、不写库）；可见性走 §6.4.4 同一判据
+        （:func:`identity_attributes.last_seen_visible`：本人 / active owner / 共享 active
+        项目 / 持 ``identity:directory:read`` 的 app / 进程内 platform-admin；停用目标
+        与未知 / 不可见一律 ``null``，刻意不区分）。
         """
         from shepherd import identity
         from shepherd import identity_store as id_store
@@ -2629,6 +2713,12 @@ class ApiApp:
         try:
             identities = id_store.read_identities(conn, normalized.values())
             bindings = id_store.read_account_bindings(conn, identities.keys())
+            # 0.7.3 · #425：调用者是否持全局目录 scope（app 能力标签，读账本即得）。
+            directory_scope = bool(
+                caller_uid
+                and identity_attrs.SCOPE_DIRECTORY
+                in identity_attrs.app_scopes(conn, caller_uid)
+            )
         finally:
             if conn is not None:
                 guard.close_quietly(conn)
@@ -2646,6 +2736,8 @@ class ApiApp:
 
         # 0.7.1 · #442 M6：一次批量取 identity 属性（只值），可见性按 §9.2 裁剪。
         attributes_by_uid: dict[str, dict[str, Any]] = {}
+        # 0.7.3 · #425：与调用者共享 active 项目的目标 uid（同一条 SQL，批量一次）。
+        shared_members: set[str] = set()
         active_uids = [
             uid
             for uid, ident in identities.items()
@@ -2666,6 +2758,10 @@ class ApiApp:
                         target_uids=active_uids,
                         manager_uids=managers,
                     )
+                    if caller_uid and not directory_scope:
+                        shared_members = identity_attrs._shared_project_members(
+                            flow_conn, caller_uid, active_uids
+                        )
             finally:
                 if flow_conn is not None:
                     db_access.close_quietly(flow_conn)
@@ -2688,11 +2784,25 @@ class ApiApp:
                         "nickname": "",
                         # #442：最小投影也带 attributes（空对象）—— 形状恒定。
                         "attributes": {},
+                        # 0.7.3 · #425：最小投影也带 last_seen_at_ms（null）—— 形状恒定。
+                        "last_seen_at_ms": None,
                     }
                 )
                 continue
             owner_uid = owners.get(ident.uid, "")
             owner_named = owner_names.get(owner_uid) if owner_uid else None
+            last_seen_ms: int | None = None
+            if ident.last_seen_at and identity_attrs.last_seen_visible(
+                caller_uid=caller_uid,
+                target_uid=ident.uid,
+                caller_kind=caller_kind,
+                target_kind=ident.kind,
+                target_status=ident.status,
+                binding=ownerships.get(ident.uid),
+                shared_project=ident.uid in shared_members,
+                has_directory_scope=directory_scope,
+            ):
+                last_seen_ms = db_access.local_ms(ident.last_seen_at) or None
             projections.append(
                 {
                     "exists": True,
@@ -2703,6 +2813,7 @@ class ApiApp:
                     "display_name": ident.display_name,
                     "nickname": ident.nickname,
                     "attributes": attributes_by_uid.get(ident.uid, {}),
+                    "last_seen_at_ms": last_seen_ms,
                     "bindings": [
                         {
                             "channel": b.channel,
@@ -2802,7 +2913,8 @@ class ApiApp:
         if not updated:
             raise errors.identity_not_found()
         return _json(
-            200, self._identity_projections([normalized], caller_uid=who.uid)[0]
+            200,
+            self._identity_projections([normalized], caller_uid=who.uid, caller_kind=who.kind)[0],
         )
 
     def _set_identity_attributes(
@@ -2866,7 +2978,11 @@ class ApiApp:
         绝不在此铸号）；有效期夹在 60 秒到 1 小时之间。
         """
         from shepherd.flow import credentials as credential_store
-        from shepherd.identity_store import IdentityStore, get_identity_db_path
+        from shepherd.identity_store import (
+            IdentityStore,
+            get_identity_db_path,
+            touch_last_seen,
+        )
 
         secret = (os.environ.get("SHEPHERD_PORTAL_SECRET") or "").strip()
         if not secret:
@@ -2910,6 +3026,8 @@ class ApiApp:
             raise errors.ApiError(
                 "flow_db_unavailable", "业务库不可写，无法换票", 503
             ) from exc
+        # 0.7.3 · #425：门户换票成功 = 该人通过门户登录，盖它的 last_seen_at。
+        touch_last_seen(ident.uid)
         return _json(200, {
             "token": token,
             "token_type": "Bearer",
@@ -2934,7 +3052,12 @@ class ApiApp:
         from shepherd import agent_enrollment as enrollment
         from shepherd import identity_lookup
         from shepherd.flow import credentials as credential_store
-        from shepherd.identity_store import EnrollmentRejected, IdentityStore, get_identity_db_path
+        from shepherd.identity_store import (
+            EnrollmentRejected,
+            IdentityStore,
+            get_identity_db_path,
+            touch_last_seen,
+        )
 
         if not enrollment.enrollment_configured():
             raise errors.ApiError(
@@ -3016,6 +3139,8 @@ class ApiApp:
             guard.close_quietly(conn)
 
         ident = result.identity
+        # 0.7.3 · #425：自助注册成功 = 该 agent 身份露面，盖它的 last_seen_at。
+        touch_last_seen(ident.uid)
         return _json(200, {
             "uid": ident.uid,
             "kind": ident.kind,
@@ -3130,6 +3255,10 @@ class ApiApp:
         finally:
             guard.close_quietly(conn)
 
+        # 0.7.3 · #425：智能体换票成功 = 出示凭据的 agent 露面，盖它的 last_seen_at。
+        from shepherd import identity_store as identity_ledger
+
+        identity_ledger.touch_last_seen(uid)
         return _json(200, {
             "token": fresh,
             "token_type": "Bearer",
@@ -6771,7 +6900,8 @@ class ApiApp:
         - 空值等同不过滤。
 
         每条 ``items[i]`` = 与 ``GET /v1/identities/{uid}`` 同形状的投影（含 #442 M6 的
-        可见 ``attributes``；**恒不带** ``last_seen_at``）+ ``project_role``（当前有效
+        可见 ``attributes`` 与 0.7.3 起的恒定键 ``last_seen_at_ms`` —— 共享 active 项目
+        的读者拿得到值，可见性见 §6.4.4）+ ``project_role``（当前有效
         成员角色）。分页以 ``project_members`` 的既有 keyset 为主游标（排除已撤销成员），
         整窗一次批量投影（查询次数不随条目数增长）；扫描上限
         ``reads.IDENTITY_ENUM_SCAN_MAX`` 行 / 请求，过滤命中率低时页可能不足 ``limit``
@@ -6799,7 +6929,9 @@ class ApiApp:
             limit=limit,
             cursor=cursor,
             secret=self.config.cursor_secret,
-            projector=lambda uids: self._identity_projections(uids, caller_uid=who.uid),
+            projector=lambda uids: self._identity_projections(
+                uids, caller_uid=who.uid, caller_kind=who.kind
+            ),
         )
         return _json(200, payload)
 
@@ -8745,6 +8877,35 @@ def _forbidden(reason: str) -> errors.ApiError:
     """已认证但身份资格不对 ⇒ 403 ``forbidden``（``details.reason`` 说明是哪一种）。"""
     return errors.ApiError(
         code=errors.CODE_FORBIDDEN, http_status=403, details={"reason": reason}
+    )
+
+
+def _identity_directory_allowed(ledger: sqlite3.Connection | None, who: auth.Authenticated) -> bool:
+    """全局身份目录的唯一授权判据（0.7.3 · #425，§6.3.1）。
+
+    三个条件全满足才放行：① 有效 bearer 凭据（``who`` 已由 ``_authenticate`` 证明）；
+    ② 该 uid 是身份账本里 ``kind='app'`` 且 ``status='active'`` 的身份；
+    ③ ``app_profiles.scopes`` **精确**含 ``identity:directory:read``（缺行 / 缺表 /
+    坏数据 ⇒ 空集 ⇒ fail closed）。scope 按 **effective uid** 判 ——
+    ``X-Shepherd-Acting-As: agent:<uid>`` 的 effective 是 agent（``kind != app``）⇒ 不满足。
+    账本不可读 / 身份缺行 ⇒ 同一 ``False``（调用方一律 403 同码，不区分原因）。
+    """
+    from shepherd import identity_store as id_store
+    from shepherd.flow import identity_attributes as identity_attrs
+
+    uid = str(who.uid or "").strip()
+    if ledger is None or not uid:
+        return False
+    ident = id_store.read_identities(ledger, [uid]).get(uid)
+    if ident is None:
+        return False
+    if str(ident.kind or "").strip().lower() != "app":
+        return False
+    if str(ident.status or "").strip().lower() != "active":
+        return False
+    return (
+        identity_attrs.SCOPE_DIRECTORY
+        in identity_attrs.app_scopes(ledger, ident.uid)
     )
 
 

@@ -1397,6 +1397,8 @@ def test_identity_resolve_is_a_read_route_with_owner_projection(world: World):
             "nickname": "",
             # 0.7.1 · #442 M6：投影恒带 attributes（最小投影 = {}）
             "attributes": {},
+            # 0.7.3 · #425：投影恒带 last_seen_at_ms（最小投影 = null）
+            "last_seen_at_ms": None,
         }
     ]
 
