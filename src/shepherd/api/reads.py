@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Iterable
 
 from shepherd.api import branch_audit
@@ -873,13 +873,9 @@ def list_members(
     after_ms = _int(keys[0]) if keys else 0
     after_id = _int(keys[1]) if keys else 0
     page_size = pagination.clamp_limit(limit)
-    rows = conn.execute(
-        "SELECT id, uid, role, granted_by, granted_at_ms FROM project_members"
-        " WHERE project_id = ? AND revoked_at_ms IS NULL"
-        "   AND (granted_at_ms > ? OR (granted_at_ms = ? AND id > ?))"
-        " ORDER BY granted_at_ms, id LIMIT ?",
-        (str(project_id), after_ms, after_ms, after_id, page_size + 1),
-    ).fetchall()
+    rows = _member_page_rows(
+        conn, project_id, after_ms=after_ms, after_id=after_id, limit=page_size + 1
+    )
     return _paginate(
         rows,
         limit=page_size,
@@ -905,6 +901,101 @@ def get_member(
     if row is None:
         return None
     return _member_view(row, project_id, conn=conn)
+
+
+# ── /v1/projects/{id}/identities（0.7.2 · #425）─────────────────────────
+
+#: 身份枚举单次请求最多**扫描**的成员行数（扫描上限）。``kind`` / ``status`` 命中有
+#: 选择性时，页可能不足 ``limit``（甚至为空）—— 只要还有未扫的成员行，响应就带
+#: ``next_cursor`` 让调用方继续；**绝不**在一次请求里无界续扫。
+IDENTITY_ENUM_SCAN_MAX = 200
+#: 身份枚举的最小扫描窗口：``limit`` 很小时仍扫这么多行，给过滤留出填页余量；
+#: 整窗一次批量投影 ⇒ 查询次数不随命中条数 / ``limit`` 增长。
+IDENTITY_ENUM_SCAN_MIN = 50
+
+
+def _member_page_rows(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    after_ms: int,
+    after_id: int,
+    limit: int,
+) -> list[sqlite3.Row]:
+    """有效成员行（``revoked_at_ms IS NULL``）的 keyset 一页：``(granted_at_ms, id)`` 升序。"""
+    return conn.execute(
+        "SELECT id, uid, role, granted_by, granted_at_ms FROM project_members"
+        " WHERE project_id = ? AND revoked_at_ms IS NULL"
+        "   AND (granted_at_ms > ? OR (granted_at_ms = ? AND id > ?))"
+        " ORDER BY granted_at_ms, id LIMIT ?",
+        (str(project_id), after_ms, after_ms, after_id, limit),
+    ).fetchall()
+
+
+def list_project_identities(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    viewer_uid: str,
+    kind: str = "",
+    status: str = "",
+    limit: Any = pagination.LIMIT_DEFAULT,
+    cursor: str | None = None,
+    secret: str | bytes | None = None,
+    projector: Callable[[list[str]], list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """项目范围的身份枚举（0.7.2 · #425）：当前有效成员 → 身份投影 + ``project_role``。
+
+    主游标是 ``project_members`` 的既有 keyset（``granted_at_ms, id``），**排除已撤销
+    成员**。身份账本在另一个库，不能跨库 JOIN ⇒「成员行分页 → 一次批量投影」：
+    单次请求最多扫描 :data:`IDENTITY_ENUM_SCAN_MAX` 行，整窗交给 ``projector``
+    （``ApiApp._identity_projections``，含可见 ``attributes``）**一次**取完
+    —— 查询次数不随命中条数 / ``limit`` 增长。
+
+    游标作用域绑定 ``(project_id, viewer_uid, kind, status)``：跨项目 / 跨主体 /
+    换过滤条件复用游标一律 400 ``invalid_cursor``。
+
+    ``kind`` / ``status`` 在投影上判：``exists:false`` 的最小投影没有 ``kind`` 且
+    ``status`` 为 ``never_provisioned`` ⇒ 带 ``kind`` 或 ``active``/``disabled``
+    过滤时自然不命中。游标永远指向**本页最后一条已检查的成员行**：过滤命中率低 /
+    扫描窗口用尽时页会不足 ``limit``（可为空）但照旧带 ``next_cursor``，下一页从
+    该行之后继续 ⇒ 不重复、不漏行；没有未扫成员时 ``next_cursor`` 才为 ``None``。
+    """
+    scope = f"project-identities:{project_id}:{viewer_uid}:{kind}:{status}"
+    keys = decode_keyset(cursor, scope=scope, secret=secret)
+    after_ms = _int(keys[0]) if keys else 0
+    after_id = _int(keys[1]) if keys else 0
+    page_size = pagination.clamp_limit(limit)
+    window = min(IDENTITY_ENUM_SCAN_MAX, max(page_size, IDENTITY_ENUM_SCAN_MIN))
+    rows = _member_page_rows(
+        conn, project_id, after_ms=after_ms, after_id=after_id, limit=window + 1
+    )
+    more_rows = len(rows) > window
+    rows = rows[:window]
+    if not rows:
+        return {"items": [], "next_cursor": None}
+    projections = projector([str(row["uid"] or "") for row in rows])
+    matched: list[tuple[int, dict[str, Any]]] = []
+    for index, (row, projection) in enumerate(zip(rows, projections)):
+        seen_kind = str(projection.get("kind") or "").strip().lower()
+        seen_status = str(projection.get("status") or "").strip().lower()
+        if kind and seen_kind != kind:
+            continue
+        if status and seen_status != status:
+            continue
+        item = dict(projection)
+        item["project_role"] = str(row["role"] or "")
+        matched.append((index, item))
+    truncated = len(matched) > page_size
+    kept = matched[:page_size]
+    cursor_index = kept[-1][0] if truncated else len(rows) - 1
+    next_cursor = None
+    if truncated or more_rows:
+        last = rows[cursor_index]
+        next_cursor = pagination.encode_cursor(
+            {"k": [last["granted_at_ms"], last["id"]], "s": scope}, secret=secret
+        )
+    return {"items": [item for _, item in kept], "next_cursor": next_cursor}
 
 
 def member_events(

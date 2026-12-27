@@ -208,6 +208,37 @@ SHEPHERD_IDENTITY_ISSUERS='{"workbench": ["acme", "globex"]}'
 **鉴权**：与 §三 同级（有效凭据即可读，不额外授予任何权力）。本接口**不**校验
 「谁可以查哪个租户」的角色 —— 租户隔离靠键空间与登记表，不靠调用方的角色表。
 
+### 3.2 项目范围身份枚举（GET /v1/projects/{projectId}/identities）
+
+上面几条都是「已知 uid / 已知外部键」的点读；**没有集合枚举**。补的是**项目范围**的
+枚举（不是整库目录 —— `GET /v1/identities` 不存在），消费方是项目成员 / 智能体列表页：
+
+```bash
+curl "http://127.0.0.1:8767/v1/projects/prj-1/identities?kind=agent&status=active&limit=50" \
+  -H "Authorization: Bearer ***"
+# → {items: [{...与 GET /v1/identities/{uid} 同形状的投影（含可见 attributes）, project_role}],
+#    next_cursor: "<opaque>" | null}
+```
+
+- **权限 `project:read`**（与 `/v1/projects/{projectId}/members` 同口径）：非成员 /
+  项目不存在 ⇒ 404 `project_not_found`（两者响应逐字相同，不泄露存在性）。不新造
+  `identity:read`、不新造 platform-admin。
+- **只列当前有效成员**（`project_members.revoked_at_ms IS NULL`，撤销历史不出现）；
+  每条 + `project_role`（当前有效成员角色）。**不返回** `last_seen_at`（内核不记录
+  认证活动，属另一件事）。
+- **`kind` / `status` 过滤**：`kind` ∈ `human` / `agent`；`status` ∈ 身份账本合法枚举
+  `active` / `disabled`（其余 400 `invalid_kind` / `invalid_status`）；空值 = 不过滤。
+  未知参数 400 `unknown_parameter`，`offset` 400 `offset_not_supported`。
+- **分页**：主游标 = `project_members` 既有 keyset `(granted_at_ms, id)`；签名 scope
+  绑 `(projectId, viewer_uid, kind, status)`（跨项目 / 跨主体 / 换过滤 ⇒ 400
+  `invalid_cursor`）。身份账本与 `flow.db` 分库，单次请求最多扫描 200 个成员行、整窗
+  一次批量投影（查询次数不随条目数增长）；过滤命中率低时页可能不足 `limit`（可为空）
+  并照旧带 `next_cursor` —— 按游标继续，不重复不漏行。
+- `attributes` 是 §9.2 三档可见性的**同一套裁剪**（与点读逐项一致）：`public` 谁都能看，
+  `project` 要求与目标共享 active 项目，`managers` 只有本人 / agent 的 active owner。
+- 语义完整说明见 [account-identity](account-identity.md) §6.2；契约见
+  [api-v1.yaml](../contracts/api-v1.yaml)；测试 `tests/test_api_project_identities.py`。
+
 ## 四、交付冻结（提交即冻结）
 
 - **交付一进待验收就冻结**：同一任务再交 ⇒ 409 `delivery_frozen`（`details.status = awaiting_acceptance`）
