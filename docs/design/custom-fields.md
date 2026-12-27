@@ -568,6 +568,11 @@ SELECT DISTINCT other.uid
 - **scope 名（闭集；M6 落常量 `flow/identity_attributes.py::SCOPE_WRITE` / `SCOPE_SYNC`）**：
   - `identity:attributes:write` ⇒ 允许 `source='api'`；
   - `identity:attributes:sync` ⇒ 允许 `source='idp-sync'`。
+- **0.7.3 扩集（#425）**：同一闭集 `IDENTITY_APP_SCOPES` 再加一个 `SCOPE_DIRECTORY =
+  "identity:directory:read"`（全局身份目录读，见 [account-identity](account-identity.md)
+  §6.3）—— 同一个常量、同一个 `shepherd identity app-scope set` CLI、同一个审计事件
+  `identity.app_scope_changed`。它**不是写权**：`scope_source()` 只认上面两个写 scope，
+  只有 `identity:directory:read` 时仍返回空 source（写属性照旧 403）。
 - **解析**：`scopes.split(",")` → `strip()` → 去空 → **精确匹配**（大小写敏感、不认前缀 / 通配）；NULL / 缺行 / 坏数据 ⇒ **按空集**（fail-closed ⇒ 403）。
 - **默认关闭**：`upsert_app` 缺省 `scopes=()`，**没有任何内置 app 带这两个 scope** ⇒ 不显式写 identity.db 就永远 403。
 - **运营入口**（M6 CLI，进程内，证明同 §9.3.4）：`shepherd identity app-scope set <app-uid> --scopes identity:attributes:sync[,identity:attributes:write]`（`--scopes ""` = 收回）；写 `app_profiles.scopes` 并写审计事件 `identity.app_scope_changed`（`resource_type='identity'`、`resource_id=<app uid>`、payload：`before` / `after` / actor / operator 证明）。该事件同样**不进** trigger 目录。
