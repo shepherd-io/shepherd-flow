@@ -388,16 +388,56 @@ class TestCriterion2WiringPointIsTheWakeEntry:
     def test_wake_call_carries_no_caller_made_scene_id(self):
         """🔴 调用方**不该、也不能**自己造现场 id（D1 的模块注释原话）.
 
-        ⇒ 断言：网关调 ``wake`` 时**没有** ``session_id`` 这个关键字参数，
+        ⇒ 断言：网关调 ``wake`` 时**没有** ``session_id`` / ``scene*`` 这类现场参数，
           且函数体里**没有** ``<唤醒源>:`` 形态的硬编码串。
+
+        ⚠️ 口径修正（0.7.2 · #461-A）：``gateway_session_id`` 是**真实 runtime 会话 id**
+        （不是现场 id），网关**必须**显式把它传给唤醒入口并落库 —— 因此它从「禁名清单」
+        里精确豁免，其余含 ``session_id`` / ``scene`` 的关键字名一律仍被挡住；
+        它的**取值来源**另由下一条用例钉住（= 网关自己的 ``session_id`` 变量）。
         """
         kwargs = _call_kwargs(GATEWAY_CORE_PY, "_wake_avatar_incarnation", "wake")
         assert kwargs, "没有找到唤醒调用 —— 断言失效（不能静默通过）"
         for names in kwargs:
-            assert "session_id" not in names, "调用方在给唤醒入口塞现场 id（越权）"
-            assert "scene" not in " ".join(names)
+            for name in names:
+                if name == "gateway_session_id":
+                    continue  # 真实 runtime 会话 id（不是现场 id）—— 见下条用例
+                assert "session_id" not in name, "调用方在给唤醒入口塞现场 id（越权）"
+                assert "scene" not in name
         for literal in _string_constants(GATEWAY_CORE_PY, "_wake_avatar_incarnation"):
             assert not _SCENE_LITERAL.match(literal), f"网关自造现场 id 字面量：{literal!r}"
+
+    def test_wake_call_forwards_the_gateway_session_id(self):
+        """#461-A · 网关把**自己的会话 id** 显式交给 ``wake``（真实 runtime 会话关联）.
+
+        判据落在**实参 AST** 上：``wake(..., gateway_session_id=session_id)`` ——
+        不是「有这个名字的 kwarg 就行」，取值必须来自网关方法自身的 ``session_id`` 形参
+        （防有人塞空串 / 常量 / 自造 id）。
+        """
+        targets: list[ast.expr] = []
+        for node in _funcs(GATEWAY_CORE_PY):
+            if node.name != "_wake_avatar_incarnation":
+                continue
+            for inner in ast.walk(node):
+                if not isinstance(inner, ast.Call):
+                    continue
+                func = inner.func
+                hit = (
+                    (isinstance(func, ast.Attribute) and func.attr == "wake")
+                    or (isinstance(func, ast.Name) and func.id == "wake")
+                )
+                if not hit:
+                    continue
+                for kw in inner.keywords:
+                    if kw.arg == "gateway_session_id":
+                        targets.append(kw.value)
+        assert targets, "网关没把 gateway_session_id 传给 wake —— 写入链断了"
+        assert len(targets) == 1
+        value = targets[0]
+        assert isinstance(value, ast.Name) and value.id == "session_id", (
+            "gateway_session_id 的实参必须来自网关自己的 session_id，"
+            f"实际是 {ast.dump(value)}"
+        )
 
     def test_deliver_is_always_attempted(self):
         """交付的形态：``deliver(..., failed=...)`` —— **失败也是交付**（术语表 §9）."""
@@ -425,6 +465,9 @@ class TestCriterion2WiringPointIsTheWakeEntry:
         assert row["session_id"].startswith("flute:"), row["session_id"]
         assert row["session_id"] != gateway_session_id, \
             "现场 id == 网关会话 id ⇒ 接线点没搬家（还是老形态）"
+        # #461-A：两个指针分别落库 —— 现场 id 在上，**真实 runtime 会话 id** 在下
+        assert row["gateway_session_id"] == gateway_session_id, \
+            "网关会话 id 没有落到 avatar_incarnations.gateway_session_id"
 
     @pytest.mark.asyncio
     async def test_wake_is_live_during_the_run_and_delivered_at_the_end(self, gateway_env, env):

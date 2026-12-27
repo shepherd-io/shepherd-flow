@@ -15,7 +15,7 @@
 实现：`src/shepherd/schema_baseline.py`
 
 - `MIN_SUPPORTED_SCHEMA = 43` —— 升级支持窗口的下限。
-- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 068）。
+- `latest_schema_version()` —— 迁移目录的最大迁移号（当前 069）。
 - `detect_flow_schema(path=None)` —— 返回 `FlowSchemaDetection(state, reason, missing_markers, detail)`；`path` 省略时取 `paths.py::get_flow_db_path`。
 
 四态（`state` / `reason`）：
@@ -97,6 +97,8 @@ python3 scripts/dump-flow-schema-snapshot.py v0.3.0 tests/fixtures/flow_schema/v
   - **0.6.1 无 schema 增量（已落地）**：flow latest 仍 **066**、runtime latest 仍 **036**、升级支持基线仍 **043**（0.2.0）；不加 flow 迁移文件、不改 `schema_baseline` 常量。#436 是策略校验 / 终态读侧 fail-closed / `normal_transition` 守卫与 doctor F5 提示；#312 是批量 `task_key` backfill CLI（复用 065 守卫表与 `task.task_key_changed` 审计事件，只处理 `task_key IS NULL` 行），均不占迁移号。
   - **0.7.0 收口**：flow latest **067**、runtime latest **036**、升级支持基线 **043**（0.2.0）；与 [releases/v0.7.0.md](../releases/v0.7.0.md) 一致。067（`067_automation_foundation.sql`，见上条 #432 M0）是 0.7.0 唯一的新迁移 —— 只加 4 张事件自动化表（`automation_rules` / `automation_runs` / `automation_runner_state` / `automation_runner_lease`）+ 2 索引，无 seed、无回填、不 ALTER 既有表。**0.7.0 的 M1–M5 均不占迁移号**：M1（规则配置 API）、M2（runner + CLI + dry-run）、M3（六个 v1 动作 + 引用完整性）、M4（doctor F6 + 运维盘点 + 验收）都不加迁移文件、不改 `schema_baseline` 常量；M5（#434 管理员状态纠错）同样无新表无新迁移 —— 纠错只写 `issues` 行（`status` / `reopen_count` / `revision`，守卫 UPDATE）并追加一条 `issue.status_corrected` 领域事件，`issue_gate_results` 由既有触发器保护、不被改写。4 个 `deployment.automation.*` 配置键（`enabled` / `mode` / `poll_interval` / `batch_size`，默认 `true` / `embedded` / `2.0` / `100`）是配置面增量，不改 schema；无新环境变量、无新 Python 依赖。上文「0.7.0 schema 增量（#432 M0 已落地）」条目的历史事实不改写。
   - **0.7.1 收口**：flow latest **068**、runtime latest **036**、升级支持基线 **043**（0.2.0）；与 [releases/v0.7.1.md](../releases/v0.7.1.md) 一致。068（`068_custom_fields.sql`，见上条 #260 M1）是 0.7.1 唯一的新迁移 —— 五张自定义字段表（`field_defs` / `project_field_selections` / `project_field_selection_items` / `field_values` / `field_events`）+ 索引 + append-only 触发器，并做一次 legacy `project_field_defs` 按 key 的全局合并与项目选择回填（冲突 fail-closed）；无 seed、不 ALTER 既有表。**0.7.1 的 M2–M6 均不占迁移号**：M2（全局定义 + 项目选择 API）、M3（值 API / 读模型 / `required_at`）、M4a/M4b（事件 / 投影 / refs / doctor / `set_custom_field`）、M5（过滤 / 排序 / cursor scope）与 #442 D2/M6（identity attributes）都不加迁移文件、不改 `schema_baseline` 常量；#442 的权限 / 审计 / 可见性全部落在 068 的既有表与 `domain_events` 上，**069 不占号**。无新配置键、无新环境变量、无新 Python 依赖。上文「0.7.1 schema 增量（#260 M1 已落地）」条目的历史事实不改写。
+  - **0.7.2 schema 增量（#461-A 已落地）**：flow.db 迁移 `069_avatar_gateway_session_id.sql` —— 为 `avatar_incarnations` 加一列 `gateway_session_id TEXT NOT NULL DEFAULT ''`（**真实 runtime 会话 id**，即运行库 `sessions.id`），并建索引 `idx_av_gateway_session`。**只加一列 + 一个索引**，不改既有列、不回填历史行、不加 CHECK / 触发器。口径：`session_id` 仍是**现场 id**（唤起现场 `flute:<uuid>` / `cron:<uuid>`），**不是** `sessions.id`（旧注释的「`sessions.id` 口径」是误称，已更正）；`gateway_session_id` 是**真实 runtime 会话 id**，只在调用方已知时写入 —— 写入链：`gateway/core.py::_wake_avatar_incarnation`（`session_id`）→ `avatar_wake.wake(gateway_session_id=...)`（也认 `payload["gateway_session_id"]`，显式参数优先）→ `avatar_lifecycle.on_session_start` → `avatar.acquire` → `avatar.allocate` 落库。cron / internal 等通道没有真实 runtime session id ⇒ 留空串 = **未知**；历史行同样不回填（空串如实表达「当时没记」，禁止按时间窗口猜或伪造）。回注（`avatar_handoff`）的结论文案与 `metadata.gateway_session_id` 同时给出「现场 id」与「runtime 会话 id（若已知）」；按现场 id 的 `lookup_by_scene` 保持兼容。`flow/db.py` 同步：`CREATE TABLE avatar_incarnations` 表尾带列、`_RUNTIME_COLUMN_DDL` 登记同名列（老库自愈补列）、`idx_av_gateway_session` 在补列之后 `IF NOT EXISTS` 建出（改一处要改两处）。flow latest **068 → 069**；runtime latest 仍 **036**、升级支持基线仍 **043**（0.2.0）。
+
 
 ## 五、验证
 

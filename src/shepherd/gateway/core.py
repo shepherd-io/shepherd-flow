@@ -3947,12 +3947,15 @@ class GatewayCore:
                 story_id = self.session_manager.session_story_id(session_id)
             flute_conv_id = _flute_conv_id(msg, flute_original) if flute_original else ""
             # 🔴 载荷 = 唤醒源提供的那份（可复现原则：现场只从确定输入开始，
-            #    不继承上一个现场）。带上网关会话 id 只为溯源（不是现场 id）。
+            #    不继承上一个现场）。网关会话 id 是**真实 runtime 会话**
+            #    （``sessions.id``）：显式传给唤醒入口并落库到
+            #    ``avatar_incarnations.gateway_session_id``（不是现场 id）。
             awakening = avatar_wake.wake(
                 waker,
                 source=flute_conv_id or msg.chat_id or "",
                 agent=agent,
                 story_id=story_id or "",
+                gateway_session_id=session_id,
                 payload={
                     "gateway_session_id": session_id,
                     "message_id": msg.message_id,
