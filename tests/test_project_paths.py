@@ -454,3 +454,54 @@ def test_bind_requires_existing_story_and_project(env, story):
     with pytest.raises(P.ProjectError):
         P.unbind_story("")
     assert P.list_bindings(story.id) == []            # 失败的绑定一条都没落库
+
+
+# ══ 项目引用解析 · 全仓唯一解析点（#255）══════════════════════════════════
+
+def test_resolve_project_ref_accepts_id_key_and_name(env):
+    """`resolve_project_ref` 同时接受 id / project_key / name，并如实报告命中形态."""
+    project = P.create_project("示例项目", project_key="XL")
+
+    for ref in (project.id, "XL", "xl", "示例项目"):
+        resolved = P.resolve_project_ref(ref)
+        assert resolved.project is not None and resolved.project.id == project.id
+
+    assert P.resolve_project_ref(project.id).outcome == P.PROJECT_REF_ID
+    assert P.resolve_project_ref("XL").outcome == P.PROJECT_REF_PROJECT_KEY
+    assert P.resolve_project_ref("示例项目").outcome == P.PROJECT_REF_NAME
+
+    # 未知 / 空引用 ⇒ not_found（不带候选、不抛）
+    for ref in ("no-such-project", "", "   "):
+        resolved = P.resolve_project_ref(ref)
+        assert resolved.project is None
+        assert resolved.outcome == P.PROJECT_REF_NOT_FOUND
+        assert resolved.candidates == ()
+
+    # get_project_opt 走同一解析点（KEY 现在也能查到）
+    assert P.get_project_opt("XL").id == project.id
+    assert P.get_project_opt("示例项目").id == project.id
+    assert P.get_project_opt("no-such-project") is None
+
+
+def test_resolve_project_ref_reports_ambiguity(env):
+    """跨形态撞名（A 的 project_key == B 的 name）⇒ ambiguous + 全部候选，**不挑一个**."""
+    first = P.create_project("项目甲", project_key="XL")
+    second = P.create_project("XL", project_key="B2")
+
+    resolved = P.resolve_project_ref("XL")
+
+    assert resolved.project is None
+    assert resolved.outcome == P.PROJECT_REF_AMBIGUOUS
+    assert {candidate.id for candidate in resolved.candidates} == {first.id, second.id}
+    # 歧义的 fail-closed：get_project_opt 不猜，返回 None
+    assert P.get_project_opt("XL") is None
+
+
+def test_resolve_project_ref_is_the_one_shared_resolver(env):
+    """gate / API 短路径与数据层共用同一解析结果（同一 ref 得到同一 id）."""
+    from shepherd.flow import gate as G
+
+    project = P.create_project("示例项目", project_key="XL")
+    for ref in (project.id, "XL", "示例项目"):
+        assert G.resolve_project_id(ref) == project.id
+    assert G.resolve_project_id("no-such-project") is None
