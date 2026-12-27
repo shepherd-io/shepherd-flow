@@ -42,7 +42,7 @@ import json
 import logging
 import os
 import sqlite3
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from . import _sqlite_guard as guard
 from . import authz
@@ -274,19 +274,26 @@ def _evidence_ref(evidence: Any) -> str:
 
 # ── 完成确认权的判定（done 与 reopen 共用）───────────────────────────────
 
+def _resolve_human_confirmer_with(
+    row: sqlite3.Row, human_of: Callable[[str], bool]
+) -> str:
+    """``_resolve_human_confirmer`` 的纯计算部分（人类判定由调用方提供）。"""
+    for column in ("verifier_uid", "user_id", "owner"):
+        if column not in row.keys():
+            continue
+        uid = _text(row, column)
+        if uid and human_of(uid):
+            return uid
+    return ""
+
+
 def _resolve_human_confirmer(row: sqlite3.Row, conn: sqlite3.Connection) -> str:
     """个人模式的**人类确认人**：显式 verifier → 提出者 user_id → 人类 owner。
 
     只认人类主体；agent 永远不能成为确认人。``owner`` 在这里是**兜底**，
     不是首选 —— 它通常就是执行这条 Story 的 agent。
     """
-    for column in ("verifier_uid", "user_id", "owner"):
-        if column not in row.keys():
-            continue
-        uid = _text(row, column)
-        if uid and is_human_uid(uid, conn=conn):
-            return uid
-    return ""
+    return _resolve_human_confirmer_with(row, lambda uid: is_human_uid(uid, conn=conn))
 
 
 def _authorize_confirmation(
@@ -1754,24 +1761,29 @@ def _slot_projection(uid: str, role: str) -> dict[str, Any]:
     return {"kind": "role", "role": role}
 
 
-def _verifier_projection(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    """完成确认人投影：协作模式 ⇒ ``verifier``（verifier_uid）；个人模式 ⇒ ``human_owner``。"""
+def _verifier_projection_from(
+    row: Any, human_of: Callable[[str], bool]
+) -> dict[str, Any]:
+    """完成确认人投影（人类判定由调用方提供：批量读面一次判完整批）。"""
     policy = effective_completion_policy(row)
     if policy == lifecycle_policy.COMPLETION_POLICY_INDEPENDENT:
         return _slot_projection(_text(row, "verifier_uid"), "verifier")
-    uid = _resolve_human_confirmer(row, conn)
+    uid = _resolve_human_confirmer_with(row, human_of)
     return _slot_projection(uid, "human_owner")
 
 
-def current_responsible(conn: sqlite3.Connection, row: Any) -> dict[str, Any]:
-    """「当前负责人」只读投影（设计 §四 · 三种固定形状）。
+def _verifier_projection(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    """完成确认人投影：协作模式 ⇒ ``verifier``（verifier_uid）；个人模式 ⇒ ``human_owner``。"""
+    return _verifier_projection_from(row, lambda uid: is_human_uid(uid, conn=conn))
 
-    - ``resolved``：下一道尚未判定且生效的门禁判定人 —— Review 生效 ⇒ ``reviewer``；
-      否则 QA 生效 ⇒ ``qa``；都不生效 ⇒ 完成确认人。
-    - ``reviewed``：QA 生效 ⇒ ``qa``；否则完成确认人。
-    - ``accepted`` / ``refused``：完成确认人（个人模式投影为 ``human_owner``）。
-    - ``done`` / ``closed`` / ``archived``：``none``。
-    """
+
+def current_responsible_from(
+    row: Any,
+    *,
+    gate_plan_of: Callable[[Any], Mapping[str, Any]],
+    human_of: Callable[[str], bool],
+) -> dict[str, Any]:
+    """``current_responsible`` 的纯计算部分：门禁计划与人类判定由调用方提供。"""
     status = _status_of(row)
     if status in (STATUS_DONE, "closed", "archived"):
         return {"kind": "none"}
@@ -1783,22 +1795,38 @@ def current_responsible(conn: sqlite3.Connection, row: Any) -> dict[str, Any]:
     if status in (STATUS_IN_PROGRESS, "assigned", "reopen"):
         return _slot_projection(_text(row, "assignee"), "assignee")
     if status == STATUS_RESOLVED:
-        plan = issue_gates.gate_plan(conn, row)
+        plan = gate_plan_of(row)
         if plan[issue_gates.GATE_REVIEW]["required"]:
             return _slot_projection(
                 issue_gates.decider_of(row, issue_gates.GATE_REVIEW), "reviewer"
             )
         if plan[issue_gates.GATE_QA]["required"]:
             return _slot_projection(issue_gates.decider_of(row, issue_gates.GATE_QA), "qa")
-        return _verifier_projection(conn, row)
+        return _verifier_projection_from(row, human_of)
     if status == STATUS_REVIEWED:
-        plan = issue_gates.gate_plan(conn, row)
+        plan = gate_plan_of(row)
         if plan[issue_gates.GATE_QA]["required"]:
             return _slot_projection(issue_gates.decider_of(row, issue_gates.GATE_QA), "qa")
-        return _verifier_projection(conn, row)
+        return _verifier_projection_from(row, human_of)
     if status in (STATUS_ACCEPTED, "refused"):
-        return _verifier_projection(conn, row)
+        return _verifier_projection_from(row, human_of)
     return {"kind": "none"}
+
+
+def current_responsible(conn: sqlite3.Connection, row: Any) -> dict[str, Any]:
+    """「当前负责人」只读投影（设计 §四 · 三种固定形状）。
+
+    - ``resolved``：下一道尚未判定且生效的门禁判定人 —— Review 生效 ⇒ ``reviewer``；
+      否则 QA 生效 ⇒ ``qa``；都不生效 ⇒ 完成确认人。
+    - ``reviewed``：QA 生效 ⇒ ``qa``；否则完成确认人。
+    - ``accepted`` / ``refused``：完成确认人（个人模式投影为 ``human_owner``）。
+    - ``done`` / ``closed`` / ``archived``：``none``。
+    """
+    return current_responsible_from(
+        row,
+        gate_plan_of=lambda current: issue_gates.gate_plan(conn, current),
+        human_of=lambda uid: is_human_uid(uid, conn=conn),
+    )
 
 
 def current_responsible_for(

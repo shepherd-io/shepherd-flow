@@ -44,6 +44,7 @@ from shepherd.flow import task_keys as task_key_store
 from shepherd.flow import task_lifecycle as task_lifecycle_store
 from shepherd.flow import phase_graph
 from shepherd.flow import status_policy
+from shepherd.flow import subjects as subject_store
 from shepherd.flow import subscriptions as subscription_policy
 from shepherd.flow import versions as version_store
 
@@ -262,12 +263,14 @@ def _issue_lifecycle_select(conn: sqlite3.Connection) -> str:
 
 
 def _issue_row(
-    row: sqlite3.Row,
+    row: Any,
     primary_flow: dict[str, Any] | None = None,
     target_version: dict[str, Any] | None = None,
     *,
     include_content: bool = False,
     conn: sqlite3.Connection | None = None,
+    available_actions: list[dict[str, Any]] | None = None,
+    gate_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Issue 的对外投影。
 
@@ -275,6 +278,9 @@ def _issue_row(
     正文（``issues.content``）是可写不可省的大文本字段，列表是翻页投影（默认 50、
     上限 200 条）⇒ 列表不带正文，要正文走详情。与工具层
     ``flow.db.list_stories``（「不含 content，控上下文」）同一口径。
+
+    ``available_actions`` / ``gate_fields``：批量读面（``resolve_issues``）把整批预取
+    好的行级派生值传进来 —— 不传时保持原行为（按 ``conn`` 现算）。
     """
     keys = row.keys()
     issue_id = str(row["id"] or "")
@@ -356,8 +362,10 @@ def _issue_row(
         # 该状态允许的迁移动作（状态级；能不能由**这个人**做，由写入时判）。
         # 054：新增 review / qa：门禁动作挂状态，能不能判由写路径按策略判。
         # 0.6.0 · #407 M1b：可执行动作取自该 Issue 的**迁移策略**（默认策略 = 词表）。
-        "available_actions": _available_actions(
-            conn, issue_id, str(row["status"] or "")
+        "available_actions": (
+            available_actions
+            if available_actions is not None
+            else _available_actions(conn, issue_id, str(row["status"] or ""))
         ),
         # 036：active 主 Flow 投影（没有 ⇒ None）。调用方**不需要**自己从绑定历史里
         # 猜主次 —— 「谁最后写的谁就是主」正是要被消灭的歧义。
@@ -365,7 +373,9 @@ def _issue_row(
         "updated_at_ms": db_access.local_ms(row["updated_at"]),
         "created_at_ms": db_access.local_ms(row["created_at"]),
         **(
-            _gate_view_fields(conn, row, issue_id) if conn is not None else {}
+            gate_fields
+            if gate_fields is not None
+            else (_gate_view_fields(conn, row, issue_id) if conn is not None else {})
         ),
     }
 
@@ -406,7 +416,7 @@ def _available_actions(
         return []
 
 
-def _gate_row_view(row: sqlite3.Row) -> dict[str, Any]:
+def _gate_row_view(row: Any) -> dict[str, Any]:
     """把详情投影行折成「门禁/负责人判定」要的字段视图。
 
     ``lifecycle_actions`` / ``issue_gates`` 读的是 ``issues`` 整行（``owner`` /
@@ -429,7 +439,7 @@ def _gate_row_view(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _gate_view_fields(
-    conn: sqlite3.Connection, row: sqlite3.Row, issue_id: str
+    conn: sqlite3.Connection, row: Any, issue_id: str
 ) -> dict[str, Any]:
     """054（0.4.0）· 门禁投影三件套：``gate_policy`` / ``issue_gates`` / ``current_responsible``。
 
@@ -1403,6 +1413,202 @@ def issue_task_counts(
             }
         )
     return {"items": items, "missing_ids": missing}
+
+
+def resolve_issues(
+    conn: sqlite3.Connection,
+    issue_ids: Sequence[str],
+    uid: str,
+    *,
+    include_fields: bool = False,
+    action: str = ACTION_ISSUE_READ,
+) -> dict[str, Any]:
+    """``POST /v1/issues/resolve`` —— 按 ID 集合批量只读解析（0.7.2）。
+
+    供已知 Issue ID 集合的消费方一次取回列表同形投影（消除逐条
+    ``GET /v1/issues/{issueId}`` 的 N+1）。语义与 ``reads.list_issues`` 同源：
+
+    - **投影**：每项走同一个 :func:`_issue_row`（默认**不含 content**）；``include_fields``
+      时按项目批量取 :func:`field_value_store.value_map_for_entities`（只含本项目已选择且
+      对调用者可见、且有值的字段，**不第二套解码**）。默认不带 ``fields``。
+    - **可见性**：对每个 Issue 复用既有项目读权限 —— 查询内 ``EXISTS (project_members)``
+      + ``_role_placeholders(action)``（action 默认 ``issue:read``，与 ``list_issues``
+      同一道门）；非成员 / 角色不足 / 别的项目 / 已软删 / 不存在一律进 ``missing_ids``，
+      三者不区分、不泄露存在性。每条都带 ``project_id`` 以区分跨项目结果。
+    - **顺序**：``items`` 与 ``missing_ids`` 都按去重后的请求顺序（去重在 handler 做），
+      两集合不交、并集 = 请求去重后的 id 集合。
+    - **查询次数有限**：主查询 1 条（``s.id IN (...)`` 绑定参数）＋主 Flow 1 条 + 目标
+      版本 1 条 + 整批门禁（项目开关 1 + 门禁结论 1）+ 策略按**不同 policy_key** 各一份
+      + 人类主体批量 1 批（账本连接至多 1 次）；自定义字段值按项目一次（项目数可接受，
+      不随条数增长）。不按条查库、不逐条开连接。
+    """
+    requested = [str(item) for item in issue_ids]
+    if not requested:
+        return {"items": [], "missing_ids": []}
+
+    placeholder, roles = _role_placeholders(action)
+    marks = ",".join("?" for _ in requested)
+    issue_columns = guard.table_columns(conn, "issues")
+    policy_select = (
+        " s.workflow_policy_key AS workflow_policy_key,"
+        if "workflow_policy_key" in issue_columns
+        else " '' AS workflow_policy_key,"
+    )
+    deleted_clause = (
+        " AND s.deleted_at_ms IS NULL" if "deleted_at_ms" in issue_columns else ""
+    )
+    raw_rows = conn.execute(
+        "SELECT s.id AS id, s.project_id AS project_id, s.title AS title,"
+        " s.status AS status, s.revision AS revision, s.owner AS story_owner,"
+        " s.assignee AS assignee, s.flow AS flow, s.type AS type,"
+        " s.issue_key AS issue_key, s.issue_number AS issue_number,"
+        " s.parent_issue_id AS parent_issue_id,"
+        f" {_issue_lifecycle_select(conn)},"
+        f"{policy_select}"
+        " s.updated_at AS updated_at, s.created_at AS created_at"
+        " FROM issues s"
+        f" WHERE s.id IN ({marks})"
+        "   AND EXISTS (SELECT 1 FROM project_members pm"
+        "               WHERE pm.project_id = s.project_id AND pm.uid = ?"
+        f"                 AND pm.revoked_at_ms IS NULL AND pm.role IN ({placeholder}))"
+        f"{deleted_clause}",
+        (*requested, uid, *roles),
+    ).fetchall()
+
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    for row in raw_rows:
+        item = dict(row)
+        rows_by_id[str(item.get("id") or "")] = item
+    visible_ids = [issue_id for issue_id in requested if issue_id in rows_by_id]
+    missing_ids = [issue_id for issue_id in requested if issue_id not in rows_by_id]
+    if not visible_ids:
+        return {"items": [], "missing_ids": missing_ids}
+
+    visible_rows = [rows_by_id[issue_id] for issue_id in visible_ids]
+
+    # 每个项目一次：调用者在该项目的有效角色（与 role_in_project 同口径：最新授予）。
+    project_ids: list[str] = []
+    seen_projects: set[str] = set()
+    for row in visible_rows:
+        pid = str(row.get("project_id") or "")
+        if pid and pid not in seen_projects:
+            seen_projects.add(pid)
+            project_ids.append(pid)
+    project_roles: dict[str, str] = {}
+    if project_ids:
+        role_marks = ",".join("?" for _ in project_ids)
+        for role_row in conn.execute(
+            "SELECT project_id, role FROM project_members WHERE uid = ?"
+            "   AND revoked_at_ms IS NULL"
+            f"   AND project_id IN ({role_marks})"
+            " ORDER BY granted_at_ms DESC, id DESC",
+            (uid, *project_ids),
+        ).fetchall():
+            project_roles.setdefault(
+                str(role_row["project_id"] or ""), str(role_row["role"] or "")
+            )
+
+    primaries = _primary_flows_for(conn, visible_ids)
+    targets = version_store.target_versions_for(conn, visible_ids)
+
+    # 0.7.1 · #260 M3：与 list_issues 同源的字段可见性/解码（每个项目一次批量取值）。
+    field_maps: dict[str, dict[str, Any]] = {}
+    if include_fields:
+        by_project: dict[str, list[str]] = {}
+        for issue_id in visible_ids:
+            pid = str(rows_by_id[issue_id].get("project_id") or "")
+            by_project.setdefault(pid, []).append(issue_id)
+        for pid, ids in by_project.items():
+            field_maps.update(
+                field_value_store.value_map_for_entities(
+                    conn,
+                    entity_type="issue",
+                    entity_ids=ids,
+                    project_id=pid,
+                    project_role=project_roles.get(pid, ""),
+                )
+            )
+
+    # 整批门禁投影 + 当前负责人（项目开关 1 条 + 门禁结论 1 条 + 人类主体批量 1 批）。
+    views = {issue_id: _gate_row_view(rows_by_id[issue_id]) for issue_id in visible_ids}
+    gate_fields_by_id: dict[str, dict[str, Any]] = {}
+    try:
+        gate_plans, gate_projections = issue_gate_store.batch_gate_projections(
+            conn, visible_rows
+        )
+        candidates: list[str] = []
+        seen_candidates: set[str] = set()
+        for issue_id in visible_ids:
+            view = views[issue_id]
+            for column in ("verifier_uid", "user_id", "owner"):
+                if column not in view:
+                    continue
+                candidate = str(view[column] or "").strip()
+                if candidate and candidate not in seen_candidates:
+                    seen_candidates.add(candidate)
+                    candidates.append(candidate)
+        accounts = subject_store.resolve_accounts(conn, candidates)
+        human_uids = {
+            candidate
+            for candidate, account in accounts.items()
+            if str(account.kind or "").strip().lower() == "human"
+        }
+        for issue_id in visible_ids:
+            projection = gate_projections.get(issue_id) or {}
+            plan = gate_plans.get(issue_id) or {}
+
+            def _human_of(candidate: str) -> bool:
+                return str(candidate or "").strip() in human_uids
+
+            gate_fields_by_id[issue_id] = {
+                "gate_policy": projection.get("gate_policy", {}),
+                "issue_gates": projection.get("issue_gates", {}),
+                "gate_snapshot_ref": str(projection.get("snapshot_ref", "")),
+                "current_responsible": lifecycle_actions_store.current_responsible_from(
+                    views[issue_id],
+                    gate_plan_of=lambda _row, _plan=plan: _plan,
+                    human_of=_human_of,
+                ),
+            }
+    except sqlite3.Error:  # 与单条读面同口径：投影炸了不 500
+        gate_fields_by_id = {
+            issue_id: _gate_view_fields(conn, views[issue_id], issue_id)
+            for issue_id in visible_ids
+        }
+
+    # available_actions：按**不同 policy_key** 各加载一次策略，跨行复用（不逐行 load_policy）。
+    policy_cache: dict[str, status_policy.Policy | None] = {}
+
+    def _actions_for(row: dict[str, Any]) -> list[dict[str, Any]]:
+        key = status_policy.policy_key_of(row)
+        if key not in policy_cache:
+            try:
+                policy_cache[key] = status_policy.load_policy(conn, key)
+            except status_policy.PolicyError:
+                policy_cache[key] = None
+        policy = policy_cache[key]
+        if policy is None:
+            return []
+        try:
+            return status_policy.actions_for_policy(policy, row)
+        except status_policy.PolicyError:
+            return []
+
+    items: list[dict[str, Any]] = []
+    for issue_id in visible_ids:
+        row = rows_by_id[issue_id]
+        item = _issue_row(
+            row,
+            primaries.get(issue_id),
+            targets.get(issue_id),
+            conn=None,
+            available_actions=_actions_for(row),
+            gate_fields=gate_fields_by_id.get(issue_id, {}),
+        )
+        if include_fields:
+            item["fields"] = field_maps.get(issue_id, {})
+        items.append(item)
+    return {"items": items, "missing_ids": missing_ids}
 
 
 def _primary_flows_for(

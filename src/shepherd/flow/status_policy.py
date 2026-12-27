@@ -1094,14 +1094,12 @@ ACTION_BY_EFFECT: dict[str, str] = {
 }
 
 
-def actions_for_row(conn: sqlite3.Connection | None, row: Any) -> list[dict[str, Any]]:
-    """该 Issue 当前状态在当前策略下允许的动作（读面 ``available_actions`` 的唯一来源）。
+def actions_for_policy(policy: Policy, row: Any) -> list[dict[str, Any]]:
+    """按**已加载**策略计算该行可用动作（不查库：批量读面一次加载策略跨行复用）。
 
     形状与 :mod:`shepherd.flow.lifecycle_vocabulary` 一致（``action`` / ``to_status`` /
-    ``requires_reason`` / ``requires_evidence``），默认策略下逐项等于词表。坏配置 ⇒
-    :class:`PolicyError`（fail closed：读面不猜、不退回静态词表）。
+    ``requires_reason`` / ``requires_evidence``），默认策略下逐项等于词表。
     """
-    policy = load_policy_for_row(conn, row)
     current = _text(row, "status").lower()
     out: list[dict[str, Any]] = []
     for transition in policy.transitions:
@@ -1136,6 +1134,15 @@ def actions_for_row(conn: sqlite3.Connection | None, row: Any) -> list[dict[str,
     return out
 
 
+def actions_for_row(conn: sqlite3.Connection | None, row: Any) -> list[dict[str, Any]]:
+    """该 Issue 当前状态在当前策略下允许的动作（读面 ``available_actions`` 的唯一来源）。
+
+    坏配置 ⇒ :class:`PolicyError`（fail closed：读面不猜、不退回静态词表）。
+    """
+    policy = load_policy_for_row(conn, row)
+    return actions_for_policy(policy, row)
+
+
 __all__ = [
     "ACTION_BY_EFFECT",
     "BUILTIN_POLICY_KEY",
@@ -1165,6 +1172,7 @@ __all__ = [
     "PolicyError",
     "Transition",
     "actions_for_row",
+    "actions_for_policy",
     "decide_developer",
     "evaluate_transition",
     "find_transition",

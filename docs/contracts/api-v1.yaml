@@ -1652,6 +1652,69 @@ paths:
               schema: {$ref: "#/components/schemas/IssueDetail"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /v1/issues/resolve:
+    post:
+      tags: [read]
+      summary: Issue 按 ID 批量只读解析（列表同形投影；不含 content）
+      description: |
+        0.7.2：给已知 Issue ID 集合的消费方一次批量读取，消除逐条
+        `GET /v1/issues/{issueId}` 的 N+1。形状对齐 `POST /v1/identities/resolve`：
+        请求体 `{"issue_ids": [...], "include"?: "fields"}`，响应
+        `{"items": [...], "missing_ids": [...]}`。任意已登录调用者可用（鉴权与
+        `GET /v1/issues/{issueId}` 同级），可见性对每个 Issue 复用既有项目读权限
+        （`issue:read`，调用者须是 Issue 所属项目的有效成员）—— 批量端点不因
+        「一次读很多」放开跨项目可见性，也不新增权限档。
+
+        - `issue_ids`：非空数组、最多 **200** 项、每项为非空字符串（Issue 内部 id，不是
+          `KEY-123`）；重复 ID 去重并**保留首次出现顺序**。
+        - 未知 body 字段 / 缺 `issue_ids` / 空数组 / 超过 200 项 / 项非法 / `include`
+          非空且非 `fields` 一律 400 `invalid_argument`（`details.reason` 依次为
+          `unknown_body_field` / `issue_ids_required` / `issue_ids_too_many` /
+          `issue_id_invalid` / `invalid_include`；畸形 JSON 为 `malformed_json_body` /
+          `json_body_not_object`）。未知或重复 query 参数同样 400（批量无分页，不返回
+          cursor）。
+        - `items` 与去重后请求顺序对齐，形状与 `GET /v1/projects/{projectId}/issues` 的
+          列表投影**相同**（**不含 `content`** —— 正文仍走详情）；每条带 `project_id` 以
+          区分跨项目结果。默认不带 `fields`；`include=fields` 时每项带与列表同源的
+          `fields`（只含本项目已选择且对调用者可见、且有值的自定义字段值）。
+        - `missing_ids` 包含不存在、不可见、无权限、已软删的 ID，四者不区分（不泄露
+          存在性）；两集合不交，并集 = 请求去重后的 id 集合。
+        - 只读：零写 SQL、不写库、不走写侧审批 / 幂等、不新增迁移。查询次数不随
+          `issue_ids` 条数增长（主查 `s.id IN (...)` 一条 + 批量投影；自定义字段值按项目
+          一次）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [issue_ids]
+              additionalProperties: false
+              properties:
+                issue_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items: {type: string}
+                  description: 待解析的 Issue 内部 id 列表（非空字符串；重复项去重并保留首次出现顺序）
+                include:
+                  type: string
+                  description: 缺省空（不带自定义字段）；只允许 `fields`（与列表 `include=fields` 同源），其它取值 400 `invalid_include`
+      responses:
+        "200":
+          description: ok（items 与 missing_ids 按去重后请求顺序）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueResolveResult"}
+        "400":
+          description: >-
+            请求体不是 JSON 对象 / 缺 issue_ids / 空数组 / 超过 200 项 / 项不是非空字符串 /
+            未知 body 字段 / include 非法 / 未知 query 参数（均 invalid_argument）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
   /v1/issues/{issueId}:
     get:
       tags: [read]
@@ -9805,6 +9868,22 @@ components:
           type: array
           items: {$ref: "#/components/schemas/Issue"}
         next_cursor: {type: [string, "null"]}
+
+    IssueResolveResult:
+      type: object
+      required: [items, missing_ids]
+      description: >-
+        `POST /v1/issues/resolve` 的响应（0.7.2）。`items` 与 `missing_ids` 都按请求去重后
+        顺序；不可见 / 不存在 / 无权限 / 已软删一律进 `missing_ids`，不区分、不泄露存在性。
+        `items` 每项与 Issue 列表投影同形（默认不含 `content`；`include=fields` 才带
+        `fields`），每条带 `project_id` 以区分跨项目结果。批量请求**无分页**（不返回 cursor）。
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Issue"}
+        missing_ids:
+          type: array
+          items: {type: string}
 
     IssueTaskCount:
       type: object

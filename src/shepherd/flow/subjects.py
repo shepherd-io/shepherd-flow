@@ -50,7 +50,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from shepherd import identity_ownership as ownership
 from shepherd.flow import _sqlite_guard as guard
@@ -617,6 +617,77 @@ def _identity_ledger_conn() -> sqlite3.Connection | None:
     return guard.connect_existing(path)
 
 
+def _read_accounts(
+    conn: sqlite3.Connection, uids: list[str], table: str
+) -> dict[str, Account]:
+    """``_read_account`` 的批量版：一条 ``IN`` 查询取整批（列不存在 / 脏表 ⇒ 空）。"""
+    columns = guard.table_columns(conn, table)
+    if not columns or "uid" not in columns or not uids:
+        return {}
+    marks = ",".join("?" for _ in uids)
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM {table} WHERE uid IN ({marks})", tuple(uids)
+        ).fetchall()
+    except Exception:  # noqa: BLE001 - 与 _read_account 同口径：脏 schema 按「查不到」
+        return {}
+    out: dict[str, Account] = {}
+    for row in rows:
+        account = _row_to_account(row, table, columns)
+        uid = str(account.uid or "").strip()
+        if uid and uid not in out:
+            out[uid] = account
+    return out
+
+
+def resolve_accounts(
+    conn: sqlite3.Connection | None, uids: Iterable[str]
+) -> dict[str, Account]:
+    """``resolve_account`` 的批量版：一次请求一批 uid，账本**至多开一次连接**。
+
+    口径与 :func:`resolve_account` 完全一致：先 ``conn`` 上按 ``_ACCOUNT_TABLES``
+    顺序命中即止，未命中的再查内核身份账本（只读、已存在）；查不到 ⇒ 不在返回映射里。
+    批量查表用 ``uid IN (...)``，查询次数不随 uid 数增长（不逐条开账本连接）。
+    """
+    targets: list[str] = []
+    seen: set[str] = set()
+    for raw in uids:
+        uid = str(raw or "").strip()
+        if uid and uid not in seen:
+            seen.add(uid)
+            targets.append(uid)
+    resolved: dict[str, Account] = {}
+    if not targets:
+        return resolved
+    pending = list(targets)
+    if conn is not None:
+        for table in _ACCOUNT_TABLES:
+            if not pending:
+                break
+            found = _read_accounts(conn, pending, table)
+            for uid in list(pending):
+                account = found.get(uid)
+                if account is not None:
+                    resolved[uid] = account
+                    pending.remove(uid)
+    if pending:
+        ledger = _identity_ledger_conn()
+        try:
+            if ledger is not None:
+                for table in _ACCOUNT_TABLES:
+                    if not pending:
+                        break
+                    found = _read_accounts(ledger, pending, table)
+                    for uid in list(pending):
+                        account = found.get(uid)
+                        if account is not None:
+                            resolved[uid] = account
+                            pending.remove(uid)
+        finally:
+            guard.close_quietly(ledger)
+    return resolved
+
+
 def resolve_account(uid: str, *, conn: sqlite3.Connection | None = None) -> Account | None:
     """账号事实：``accounts`` → ``identities``（同一连接）→ 内核身份账本。
 
@@ -625,21 +696,7 @@ def resolve_account(uid: str, *, conn: sqlite3.Connection | None = None) -> Acco
     target = str(uid or "").strip()
     if not target:
         return None
-    if conn is not None:
-        for table in _ACCOUNT_TABLES:
-            account = _read_account(conn, target, table)
-            if account is not None:
-                return account
-    ledger = _identity_ledger_conn()
-    try:
-        if ledger is not None:
-            for table in _ACCOUNT_TABLES:
-                account = _read_account(ledger, target, table)
-                if account is not None:
-                    return account
-        return None
-    finally:
-        guard.close_quietly(ledger)
+    return resolve_accounts(conn, [target]).get(target)
 
 
 @dataclass(frozen=True)
