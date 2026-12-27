@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import secrets
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from datetime import date as _date
@@ -117,6 +118,13 @@ INVALID_FIELD_DEFINITION = "invalid_field_definition"
 #: 活跃字段 ``label`` 全局唯一冲突（库级部分唯一索引
 #: ``idx_field_defs_label_active``；M1 只定义常量 + 迁移，M2 API 映射 409）。
 FIELD_LABEL_CONFLICT = "field_label_conflict"
+#: 枚举选项被已有值引用（删除或改名）⇒ 409 ``field_option_in_use``（M2 · §2.1 / §6.1）。
+FIELD_OPTION_IN_USE = "field_option_in_use"
+#: ``validation_json`` 修改会让存量值非法 ⇒ 409 ``field_value_in_use``（M2 · §2.1）。
+FIELD_VALUE_IN_USE = "field_value_in_use"
+#: 全局必填字段（或扩到更多实体）会立刻影响 ``mode='all'`` 项目 ⇒ 409
+#: ``all_projects_impact_requires_ack``，必须显式 ``acknowledge_all_projects: true``。
+ALL_PROJECTS_IMPACT_REQUIRES_ACK = "all_projects_impact_requires_ack"
 #: legacy ``project_field_defs.enum_json`` 迁移出的选项 id 形态：``opt_<8 hex>``。
 ENUM_OPTION_ID_FORMAT = "opt_{:08x}"
 
@@ -864,7 +872,158 @@ def validate_definition_invariants(field_def: Any) -> None:
     resolve_enum_options(field_def)
 
 
+# ── M2：定义 API 辅助（id 生成 / 选项规范化 / 读面视图）────────────────────
+
+
+def new_field_id() -> str:
+    """生成 ``field_defs.field_id``（``fld_<16 hex>``，服务端生成）。"""
+    return f"fld_{secrets.token_hex(8)}"
+
+
+def new_option_id(taken: set[str] | None = None) -> str:
+    """生成枚举选项稳定 id（``opt_<8 hex>``），避开已占用的 id。"""
+    used = taken or set()
+    while True:
+        candidate = "opt_" + secrets.token_hex(4)
+        if candidate not in used:
+            return candidate
+
+
+def build_enum_options(
+    raw: Any,
+    *,
+    value_type: str,
+    existing: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """把客户端提交的 ``enum_options`` 规范成选项对象数组（POST / PATCH 共用）。
+
+    - 客户端提交 ``{label, disabled?, order?}``（``id`` 可省）：缺 ``id`` ⇒ 服务端生成
+      ``opt_<8 hex>``（稳定、字段内唯一）；
+    - ``existing`` 给定时（PATCH）：客户端**必须**用既有 ``id`` 引用要被改的选项；
+      给了未知 ``id`` ⇒ ``invalid_field_definition``（``details.column=enum_json``）；
+    - 重复 id / 重复 label / 非法形状由 :func:`resolve_enum_options` 统一校验（M1 口径）；
+      未知键丢弃不落库；返回按 ``order`` 升序。
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise CustomFieldError(
+            INVALID_FIELD_DEFINITION, "enum_options must be an array", column="enum_json"
+        )
+    existing_ids = {str(option.get("id")) for option in (existing or [])}
+    taken: set[str] = set(existing_ids)
+    items: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise CustomFieldError(
+                INVALID_FIELD_DEFINITION,
+                f"enum_options[{index}] must be an object",
+                column="enum_json",
+                index=index,
+            )
+        label = item.get("label")
+        if not isinstance(label, str):
+            raise CustomFieldError(
+                INVALID_FIELD_DEFINITION,
+                f"enum_options[{index}].label must be a string",
+                column="enum_json",
+                index=index,
+            )
+        raw_id = item.get("id")
+        if raw_id is None or raw_id == "":
+            option_id = new_option_id(taken)
+            taken.add(option_id)
+        else:
+            if not isinstance(raw_id, str) or raw_id.strip() == "":
+                raise CustomFieldError(
+                    INVALID_FIELD_DEFINITION,
+                    f"enum_options[{index}].id must be a non-empty string",
+                    column="enum_json",
+                    index=index,
+                )
+            option_id = raw_id
+            if existing is not None and option_id not in existing_ids:
+                raise CustomFieldError(
+                    INVALID_FIELD_DEFINITION,
+                    f"enum_options[{index}].id unknown: {option_id}",
+                    column="enum_json",
+                    index=index,
+                    option_id=option_id,
+                )
+            taken.add(option_id)
+        option: dict[str, Any] = {"id": option_id, "label": label}
+        if "disabled" in item:
+            option["disabled"] = item["disabled"]
+        if "order" in item:
+            option["order"] = item["order"]
+        items.append(option)
+    probe = {"value_type": value_type, "enum_json": _dump(items)}
+    return resolve_enum_options(probe)
+
+
+def definition_view(field_def: Any) -> dict[str, Any]:
+    """字段定义的对外读面视图（GET /v1/custom-fields、项目字段视图共用）。"""
+    value_type = str(_field_attr(field_def, "value_type", "") or "")
+    try:
+        enum_options = resolve_enum_options(field_def)
+    except CustomFieldError:
+        enum_options = []
+    try:
+        validation = _validation_of(field_def)
+    except CustomFieldError:
+        validation = {}
+    editable_roles_raw = str(
+        _field_attr(field_def, "editable_roles_json", "") or "[]"
+    )
+    try:
+        editable_roles = json.loads(editable_roles_raw)
+    except ValueError:
+        editable_roles = []
+    if not isinstance(editable_roles, list):
+        editable_roles = []
+    default_raw = str(_field_attr(field_def, "default_json", "") or "")
+    default_value: Any = None
+    if default_raw != "":
+        try:
+            default_value = json.loads(default_raw)
+        except ValueError:
+            default_value = None
+    archived_at = _field_attr(field_def, "archived_at_ms", None)
+    return {
+        "field_id": str(_field_attr(field_def, "field_id", "") or ""),
+        "key": str(_field_attr(field_def, "key", "") or ""),
+        "label": str(_field_attr(field_def, "label", "") or ""),
+        "description": str(_field_attr(field_def, "description", "") or ""),
+        "value_type": value_type,
+        "applies_to": str(_field_attr(field_def, "applies_to", "") or ""),
+        "required_at": str(_field_attr(field_def, "required_at", "") or "none"),
+        "visibility": str(_field_attr(field_def, "visibility", "") or ""),
+        "editable_roles_json": editable_roles_raw,
+        "editable_roles": editable_roles,
+        "default_json": default_raw,
+        "default": default_value,
+        "validation_json": str(_field_attr(field_def, "validation_json", "") or "{}"),
+        "validation": validation,
+        "enum_options": enum_options,
+        "archived_at_ms": int(archived_at) if archived_at is not None else None,
+        "archived": archived_at is not None,
+        "created_by": str(_field_attr(field_def, "created_by", "") or ""),
+        "created_at_ms": int(_field_attr(field_def, "created_at_ms", 0) or 0),
+        "updated_by": str(_field_attr(field_def, "updated_by", "") or ""),
+        "updated_at_ms": int(_field_attr(field_def, "updated_at_ms", 0) or 0),
+        "revision": int(_field_attr(field_def, "revision", 0) or 0),
+    }
+
+
+def definition_snapshot(field_def: Any) -> str:
+    """定义快照（``field_events`` 的 ``old_value_json`` / ``new_value_json`` 用）。"""
+    return json.dumps(
+        definition_view(field_def), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+
+
 __all__ = [
+    "ALL_PROJECTS_IMPACT_REQUIRES_ACK",
     "APPLIES_TO_VALUES",
     "ATTRIBUTE_SOURCE_CONFLICT",
     "AUTOMATION_REFERENCE_CONFLICT",
@@ -883,10 +1042,12 @@ __all__ = [
     "FIELD_LABEL_CONFLICT",
     "FIELD_NOT_PROJECT_SELECTABLE",
     "FIELD_NOT_SELECTED_IN_PROJECT",
+    "FIELD_OPTION_IN_USE",
     "FIELD_READONLY",
     "FIELD_REQUIRED",
     "FIELD_SOURCES",
     "FIELD_SOURCE_NOT_ALLOWED",
+    "FIELD_VALUE_IN_USE",
     "FIELD_TYPE_LOCKED",
     "FIELD_TYPE_MISMATCH",
     "FIELD_VALUE_NOT_ALLOWED",
@@ -899,11 +1060,16 @@ __all__ = [
     "VISIBILITY_VALUES",
     "CustomFieldError",
     "CustomFieldLegacyConflict",
+    "build_enum_options",
     "canonical_filter_value",
     "decode",
+    "definition_snapshot",
+    "definition_view",
     "enum_options_by_label",
     "is_valid_field_key",
     "legacy_enum_json_to_options",
+    "new_field_id",
+    "new_option_id",
     "resolve_enum_options",
     "validate_and_encode",
     "validate_definition_invariants",

@@ -201,6 +201,11 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/projects/{projectId}/automation-rules",
         "PATCH /v1/projects/{projectId}/automation-rules/{ruleId}",
         "DELETE /v1/projects/{projectId}/automation-rules/{ruleId}",
+        # 0.7.1 · #260 M2 · 自定义字段（全局定义写入 / 归档 / 项目字段选择）
+        "POST /v1/custom-fields",
+        "PATCH /v1/custom-fields/{fieldId}",
+        "POST /v1/custom-fields/{fieldId}/archive",
+        "PUT /v1/projects/{projectId}/fields/selection",
     }
 )
 
@@ -876,6 +881,28 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "DELETE",
         "/v1/projects/prj-1/automation-rules/rule_0123456789abcdef",
         None,
+    ),
+    # 0.7.1 · #260 M2 · 自定义字段：样例不带 If-Match ⇒ 400 if_match_required（不是 501）；
+    # 正面语义由 tests/test_custom_fields_api.py 覆盖
+    "POST /v1/custom-fields": (
+        "POST",
+        "/v1/custom-fields",
+        {"key": "sample_field", "label": "样例字段", "value_type": "text", "reason": "sample"},
+    ),
+    "PATCH /v1/custom-fields/{fieldId}": (
+        "PATCH",
+        "/v1/custom-fields/fld_0123456789abcdef",
+        {"label": "样例字段改名", "reason": "sample"},
+    ),
+    "POST /v1/custom-fields/{fieldId}/archive": (
+        "POST",
+        "/v1/custom-fields/fld_0123456789abcdef/archive",
+        {"reason": "sample"},
+    ),
+    "PUT /v1/projects/{projectId}/fields/selection": (
+        "PUT",
+        "/v1/projects/prj-missing/fields/selection",
+        {"mode": "selected", "field_keys": [], "reason": "sample"},
     ),
 }
 

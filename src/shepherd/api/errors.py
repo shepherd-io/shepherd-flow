@@ -53,6 +53,31 @@ CODE_AUTOMATION_RULE_NOT_FOUND = "automation_rule_not_found"
 #: 0.7.0 · #432 M3 · 删除自定义状态 / 角色命中自动化规则引用（409；``details.rule_ids``
 #: 列出命中的未软删规则，**不自动改写规则**）。与 :mod:`shepherd.flow.automation_errors` 同一串。
 CODE_AUTOMATION_REFERENCE_CONFLICT = "automation_reference_conflict"
+#: 0.7.1 · #260 M2 · 自定义字段：定义体 / 项目选择体校验失败（400；``details.reason`` 指明
+#: 具体失败）。与 :data:`shepherd.flow.custom_fields.INVALID_CUSTOM_FIELD_CONFIG` 同一串。
+CODE_INVALID_CUSTOM_FIELD_CONFIG = "invalid_custom_field_config"
+#: 0.7.1 · #260 M2 · 单个字段定义形状错误（枚举选项 id / label 等；400）。
+CODE_INVALID_FIELD_DEFINITION = "invalid_field_definition"
+#: 0.7.1 · #260 M2 · 字段不存在（定义详情 / usage 面 404）或选择里给了未知 / 已归档字段（400）。
+CODE_UNKNOWN_FIELD = "unknown_field"
+#: 0.7.1 · #260 M2 · ``identity`` 字段不可被项目选择（独立码，400）。
+CODE_FIELD_NOT_PROJECT_SELECTABLE = "field_not_project_selectable"
+#: 0.7.1 · #260 M2 · label 在活跃定义间强制唯一（大小写 / 首尾空白同一口径）⇒ 409。
+CODE_FIELD_LABEL_CONFLICT = "field_label_conflict"
+#: 0.7.1 · #260 M2 · 枚举选项删除 / 改名仍被存量值引用 ⇒ 409。
+CODE_FIELD_OPTION_IN_USE = "field_option_in_use"
+#: 0.7.1 · #260 M2 · ``validation_json`` 收紧会让存量值非法 ⇒ 409。
+CODE_FIELD_VALUE_IN_USE = "field_value_in_use"
+#: 0.7.1 · #260 M2 · 全局必填字段的新增 / 扩大影响 ``mode=all`` 项目，必须显式 ack ⇒ 409。
+CODE_ALL_PROJECTS_IMPACT_REQUIRES_ACK = "all_projects_impact_requires_ack"
+#: 0.7.1 · #260 M2 · 字段 ``key`` 创建后不可变 ⇒ 409。
+CODE_FIELD_KEY_IMMUTABLE = "field_key_immutable"
+#: 0.7.1 · #260 M2 · 字段已有值，``value_type`` 锁定 ⇒ 409。
+CODE_FIELD_TYPE_LOCKED = "field_type_locked"
+#: 0.7.1 · #260 M2 · ``applies_to`` 修改会让已有选择 / 值失效 ⇒ 409。
+CODE_FIELD_ENTITIES_IN_USE = "field_entities_in_use"
+#: 0.7.1 · #260 M2 · 项目选择移除某字段，但本项目 Issue / Task 上仍有值 ⇒ 409。
+CODE_FIELD_IN_USE = "field_in_use"
 CODE_VERSION_ARCHIVED = "version_archived"
 CODE_VERSION_STATE_CONFLICT = "version_state_conflict"
 CODE_VERSION_HAS_OPEN_ISSUES = "version_has_open_issues"
@@ -492,6 +517,19 @@ ENVELOPE_CODES: frozenset[str] = frozenset(
         CODE_AUTOMATION_RULE_NOT_FOUND,
         # 0.7.0 · #432 M3 · 删除自定义状态 / 角色命中自动化规则引用（409）
         CODE_AUTOMATION_REFERENCE_CONFLICT,
+        # 0.7.1 · #260 M2 · 自定义字段（全局定义 / 项目字段选择 / 治理）
+        CODE_INVALID_CUSTOM_FIELD_CONFIG,
+        CODE_INVALID_FIELD_DEFINITION,
+        CODE_UNKNOWN_FIELD,
+        CODE_FIELD_NOT_PROJECT_SELECTABLE,
+        CODE_FIELD_LABEL_CONFLICT,
+        CODE_FIELD_OPTION_IN_USE,
+        CODE_FIELD_VALUE_IN_USE,
+        CODE_ALL_PROJECTS_IMPACT_REQUIRES_ACK,
+        CODE_FIELD_KEY_IMMUTABLE,
+        CODE_FIELD_TYPE_LOCKED,
+        CODE_FIELD_ENTITIES_IN_USE,
+        CODE_FIELD_IN_USE,
         CODE_ISSUE_BATCH_COUNT_MISMATCH,
         CODE_TASK_HAS_DELIVERY,
         # 0.6.0 · #411 · 同项目跨 Issue 移动 Task

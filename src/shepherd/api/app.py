@@ -43,6 +43,8 @@ from shepherd.flow import agent_run_messages as run_messages
 from shepherd.flow import agent_run_routes
 from shepherd.flow import agent_wake_inbox as wake_inbox
 from shepherd.flow import commands as flow_commands
+from shepherd.flow import custom_fields as flow_custom_fields
+from shepherd.flow import field_selection as flow_field_selection
 from shepherd.flow import automation_config as flow_automation_config
 from shepherd.flow import lifecycle_actions as flow_lifecycle
 from shepherd.flow import pagination
@@ -326,6 +328,12 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     ),
     # 0.7.0 · #432 M1 · 自动化事件目录（全局公共目录，任意已认证调用者；只读）
     RouteSpec("GET", "/v1/automation/event-types", "automation_event_types"),
+    # 0.7.1 · #260 M2 · 自定义字段：全局定义目录 / 单条定义 / usage（治理读面）
+    RouteSpec("GET", "/v1/custom-fields", "custom_fields_catalog"),
+    RouteSpec("GET", "/v1/custom-fields/{fieldId}", "custom_field_detail"),
+    RouteSpec("GET", "/v1/custom-fields/{fieldId}/usage", "custom_field_usage"),
+    # 0.7.1 · #260 M2 · 项目字段选择读面（selection + 逐字段 selected/available + 不可用引用）
+    RouteSpec("GET", "/v1/projects/{projectId}/fields", "project_fields"),
 )
 
 #: 写侧**已接业务**的路由（批次 B：claims 三个操作；批次 C：run 生命周期四个；
@@ -802,6 +810,27 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "/v1/projects/{projectId}/automation-rules/{ruleId}",
         "delete_automation_rule",
     ),
+    # 0.7.1 · #260 M2 · 自定义字段：全局定义写入（新增 / 修改 / 归档）
+    RouteSpec("POST", "/v1/custom-fields", "create_custom_field", body_required=True),
+    RouteSpec(
+        "PATCH",
+        "/v1/custom-fields/{fieldId}",
+        "update_custom_field",
+        body_required=True,
+    ),
+    RouteSpec(
+        "POST",
+        "/v1/custom-fields/{fieldId}/archive",
+        "archive_custom_field",
+        body_required=True,
+    ),
+    # 0.7.1 · #260 M2 · 项目字段选择（upsert：mode=all 全量 / selected 白名单）
+    RouteSpec(
+        "PUT",
+        "/v1/projects/{projectId}/fields/selection",
+        "set_project_field_selection",
+        body_required=True,
+    ),
 )
 
 #: 写侧骨架（批次 A 遗留）：路由**在**、业务**不在** ⇒ 稳定 501。
@@ -1269,6 +1298,45 @@ class ApiApp:
                 )
                 _reject_unknown(query, ())
                 return self._project_workflow_roles(conn, params.get("projectId", ""))
+            if spec.handler in (
+                "custom_fields_catalog",
+                "custom_field_detail",
+                "custom_field_usage",
+            ):
+                # 0.7.1 · #260 M2 · 自定义字段全局定义读面：
+                # - 目录 / 详情：全局公共目录（与 ``GET /v1/workflow`` 同口径：任意已认证
+                #   调用者；写侧才按 ``workflow:manage`` 判）；**不按项目过滤**。
+                # - usage（引用 / 值计数 / 选择分布）：治理读面，要 ``workflow:manage``
+                #   （能读全部项目的使用情况），与定义写同一权限档。
+                who = self._authenticate(conn, headers)
+                if spec.handler == "custom_fields_catalog":
+                    _reject_unknown(query, ("include", "applies_to"))
+                    return self._custom_fields_catalog(conn, query)
+                if spec.handler == "custom_field_usage":
+                    _reject_unknown(query, ())
+                    gate = flow_commands.require_workflow_manage(
+                        _credential_of(who), conn=conn, now_ms=self._now()
+                    )
+                    if not gate.ok:
+                        raise _command_error(gate)
+                    return self._custom_field_usage(conn, params.get("fieldId", ""))
+                _reject_unknown(query, ())
+                return self._custom_field_detail(conn, params.get("fieldId", ""))
+            if spec.handler == "project_fields":
+                # 0.7.1 · #260 M2 · 项目字段选择读面（权限同项目读：非成员 / 不存在 ⇒ 404）
+                self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_PROJECT_READ,
+                )
+                _reject_unknown(query, ())
+                return _json(
+                    200,
+                    flow_field_selection.project_view(conn, params.get("projectId", "")),
+                )
             return self._story_route(conn, who_headers=headers, route=spec.handler,
                                      ident=(params.get("storyId") or params.get("issueId")
                                         or params.get("projectId", "")),
@@ -1698,6 +1766,227 @@ class ApiApp:
         )
         return self._command_result(
             request, credential, result, _PROJECT_ROLE_SELECTION_RESULT_FIELDS
+        )
+
+    # -- 0.7.1 | #260 M2 | 自定义字段：全局定义读面 / 治理读面 --
+
+    def _custom_fields_catalog(
+        self, conn: sqlite3.Connection, query: dict[str, list[str]]
+    ) -> Response:
+        """``GET /v1/custom-fields`` —— 全局字段定义目录（完整定义，**不按项目过滤**）。
+
+        query：
+
+        - ``include=archived``：连已归档定义一起返回（缺省只返回未归档）；
+        - ``applies_to=issue|task|both|identity``（可逗号给多个）：按落点过滤。
+
+        参数非法 ⇒ 400 ``invalid_argument``（``details.reason`` 点名）。
+        """
+        raw_include = _single(query, "include").strip().lower()
+        include_archived = False
+        if raw_include:
+            if raw_include in ("archived", "archived=true", "true"):
+                include_archived = True
+            elif raw_include not in ("active", "false"):
+                raise errors.invalid_argument(
+                    "invalid_include", param="include", allowed=["archived"]
+                )
+        raw_applies = _single(query, "applies_to").strip()
+        applies_to: list[str] | None = None
+        if raw_applies:
+            parts = [part.strip() for part in raw_applies.split(",") if part.strip()]
+            invalid = [
+                part for part in parts if part not in flow_custom_fields.APPLIES_TO_VALUES
+            ]
+            if invalid or not parts:
+                raise errors.invalid_argument(
+                    "invalid_applies_to",
+                    param="applies_to",
+                    allowed=list(flow_custom_fields.APPLIES_TO_VALUES),
+                )
+            applies_to = parts
+        return _json(
+            200,
+            flow_field_selection.definitions_list(
+                conn, include_archived=include_archived, applies_to=applies_to
+            ),
+        )
+
+    def _custom_field_detail(self, conn: sqlite3.Connection, field_id: str) -> Response:
+        """``GET /v1/custom-fields/{fieldId}`` —— 单个字段定义（含已归档，带 ``archived``）。"""
+        fid = str(field_id or "").strip()
+        row = flow_field_selection.field_def_by_id(conn, fid) if fid else None
+        if row is None:
+            raise errors.ApiError(
+                code=errors.CODE_UNKNOWN_FIELD,
+                http_status=404,
+                details={"reason": "custom_field_not_found", "field_id": fid},
+            )
+        return _json(200, flow_custom_fields.definition_view(row))
+
+    def _custom_field_usage(self, conn: sqlite3.Connection, field_id: str) -> Response:
+        """``GET /v1/custom-fields/{fieldId}/usage`` —— 引用 / 值计数 / 选择分布。
+
+        归档后仍可查（带 ``archived: true``）；不存在 ⇒ 404 ``unknown_field``。
+        权限：``workflow:manage``（能看全部项目的使用情况；见读分发处）。
+        """
+        fid = str(field_id or "").strip()
+        usage = flow_field_selection.usage_view(conn, fid) if fid else None
+        if usage is None:
+            raise errors.ApiError(
+                code=errors.CODE_UNKNOWN_FIELD,
+                http_status=404,
+                details={"reason": "custom_field_not_found", "field_id": fid},
+            )
+        return _json(200, usage)
+
+    # -- 0.7.1 | #260 M2 | 自定义字段：全局定义写面 + 项目字段选择（写面）--
+
+    @staticmethod
+    def _reject_unknown_custom_field_body(body: Mapping[str, Any]) -> None:
+        """定义写 body 闭集（未知键 400，不静默忽略）。"""
+        allowed = flow_commands.FIELD_DEFINITION_BODY_FIELDS
+        unknown = sorted(str(key) for key in body if str(key) not in allowed)
+        if unknown:
+            raise errors.invalid_argument(
+                "unknown_body_field", field=unknown[0], allowed=list(allowed)
+            )
+
+    def _create_custom_field(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/custom-fields``（201）—— 新增全局字段定义。
+
+        body：``key`` / ``label`` / ``description`` / ``value_type`` / ``applies_to`` /
+        ``required_at`` / ``visibility`` / ``editable_roles_json`` / ``default_json`` /
+        ``validation_json`` / ``enum_options`` / ``acknowledge_all_projects`` / ``reason``。
+        头：``Idempotency-Key`` + ``If-Match: rev=0``。权限 / 校验 / 事件 / 幂等全在
+        :func:`shepherd.flow.commands.create_custom_field`。
+        """
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        self._reject_unknown_custom_field_body(body)
+        result = flow_commands.create_custom_field(
+            credential,
+            key=_optional_text(body, "key"),
+            label=_optional_text(body, "label"),
+            description=_optional_text(body, "description"),
+            value_type=_optional_text(body, "value_type"),
+            applies_to=_optional_text(body, "applies_to") or "issue",
+            required_at=_optional_text(body, "required_at") or "none",
+            visibility=_optional_text(body, "visibility") or "project",
+            editable_roles_json=body.get("editable_roles_json"),
+            default_json=body.get("default_json"),
+            validation_json=body.get("validation_json"),
+            enum_options=body.get("enum_options"),
+            acknowledge_all_projects=body.get("acknowledge_all_projects", False),
+            reason=_optional_text(body, "reason"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(request, credential, result, _CUSTOM_FIELD_RESULT_FIELDS)
+
+    def _update_custom_field(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PATCH /v1/custom-fields/{fieldId}``（200，同值 ``changed=false``）。
+
+        只改出现的键（缺省 = 保持原值）；``key`` 不可变（409 ``field_key_immutable``）。
+        ``reason`` 必填、``Idempotency-Key`` + ``If-Match`` 必填。
+        """
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        self._reject_unknown_custom_field_body(body)
+        optional: dict[str, Any] = {}
+        for name in ("key", "label", "description", "value_type", "applies_to", "required_at", "visibility"):
+            if name in body:
+                value = body[name]
+                if value is not None and not isinstance(value, str):
+                    raise errors.invalid_argument(f"{name}_not_string", field=name)
+                optional[name] = "" if value is None else value
+        result = flow_commands.update_custom_field(
+            credential,
+            field_id=request.path_params.get("fieldId", ""),
+            editable_roles_json=body.get("editable_roles_json") if "editable_roles_json" in body else None,
+            default_json=body.get("default_json") if "default_json" in body else None,
+            validation_json=body.get("validation_json") if "validation_json" in body else None,
+            enum_options=body.get("enum_options") if "enum_options" in body else None,
+            acknowledge_all_projects=body.get("acknowledge_all_projects", False),
+            reason=_optional_text(body, "reason"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+            **optional,
+        )
+        return self._command_result(request, credential, result, _CUSTOM_FIELD_RESULT_FIELDS)
+
+    def _archive_custom_field(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/custom-fields/{fieldId}/archive``（200，没有硬删除）。
+
+        跨**全部项目**扫描未软删 automation 规则引用：命中 ⇒ 409
+        ``automation_reference_conflict``（``details.rule_ids`` / ``project_ids``）；
+        通过后置 ``archived_at_ms`` 并清理所有项目的选择明细。
+        """
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        unknown = sorted(str(key) for key in body if str(key) not in ("reason",))
+        if unknown:
+            raise errors.invalid_argument(
+                "unknown_body_field", field=unknown[0], allowed=["reason"]
+            )
+        result = flow_commands.archive_custom_field(
+            credential,
+            field_id=request.path_params.get("fieldId", ""),
+            reason=_optional_text(body, "reason"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _CUSTOM_FIELD_ARCHIVE_RESULT_FIELDS
+        )
+
+    def _set_project_field_selection(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``PUT /v1/projects/{projectId}/fields/selection`` —— 项目启用哪些全局字段。
+
+        body：``{mode: "all" | "selected", field_keys: [...], reason}``；必须带
+        ``Idempotency-Key`` + ``If-Match``（与其余全局配置写入同一套头要求）。
+        校验 / 移除保护 / 事件全在
+        :func:`shepherd.flow.commands.set_project_field_selection`。
+        """
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        allowed = flow_commands.FIELD_SELECTION_BODY_FIELDS
+        unknown = sorted(str(key) for key in body if str(key) not in allowed)
+        if unknown:
+            raise errors.invalid_argument(
+                "unknown_body_field", field=unknown[0], allowed=list(allowed)
+            )
+        result = flow_commands.set_project_field_selection(
+            credential,
+            project_id=request.path_params.get("projectId", ""),
+            mode=_optional_text(body, "mode"),
+            field_keys=body.get("field_keys"),
+            reason=_optional_text(body, "reason"),
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _PROJECT_FIELD_SELECTION_RESULT_FIELDS
         )
 
     # -- 0.7.0 | #432 M1 | 事件自动化规则配置（写面）--
@@ -7753,6 +8042,22 @@ _PROJECT_ROLE_SELECTION_RESULT_FIELDS: tuple[str, ...] = (
 )
 #: 项目策略绑定 upsert 的 200 schema。
 _WORKFLOW_BINDING_RESULT_FIELDS: tuple[str, ...] = ("binding", "revision", "changed")
+#: 0.7.1 · #260 M2 · 自定义字段定义写操作（创建 / 修改）的 200 schema。
+_CUSTOM_FIELD_RESULT_FIELDS: tuple[str, ...] = ("field", "revision", "changed")
+#: 0.7.1 · #260 M2 · 自定义字段归档的 200 schema（多带被清理的项目选择 revision）。
+_CUSTOM_FIELD_ARCHIVE_RESULT_FIELDS: tuple[str, ...] = (
+    "field",
+    "affected_projects",
+    "revision",
+    "changed",
+)
+#: 0.7.1 · #260 M2 · 项目字段选择写操作的 200 schema（``impact`` 给 mode=all 的影响面）。
+_PROJECT_FIELD_SELECTION_RESULT_FIELDS: tuple[str, ...] = (
+    "selection",
+    "revision",
+    "changed",
+    "impact",
+)
 #: 0.7.0 · #432 M1 · 自动化规则写操作（创建 / 修改 / 启停）的 200 schema。
 _AUTOMATION_RULE_RESULT_FIELDS: tuple[str, ...] = ("rule", "revision", "changed")
 #: 0.7.0 · #432 M1 · 自动化规则软删的 200 schema（规则本体已不可见，回 id + 删除时刻）。
@@ -8086,6 +8391,27 @@ _SUBSCRIPTION_CODES: frozenset[str] = frozenset(
     }
 )
 
+#: 0.7.1 · #260 M2 · 自定义字段拒绝码（状态码取 ``commands._HTTP_STATUS``）：
+#: 400 校验失败（定义体 / 选择体 / 枚举形状）；404 / 400 ``unknown_field``；
+#: 409 冲突族（label 冲突 / 选项在用 / 值在用 / 类型锁定 / key 不可变 /
+#: 实体在用 / 移除保护 / mode=all 影响需 ack）。
+_CUSTOM_FIELD_CODES: frozenset[str] = frozenset(
+    {
+        flow_commands.CODE_INVALID_CUSTOM_FIELD_CONFIG,
+        flow_commands.CODE_INVALID_FIELD_DEFINITION,
+        flow_commands.CODE_UNKNOWN_FIELD,
+        flow_commands.CODE_FIELD_NOT_PROJECT_SELECTABLE,
+        flow_commands.CODE_FIELD_LABEL_CONFLICT,
+        flow_commands.CODE_FIELD_OPTION_IN_USE,
+        flow_commands.CODE_FIELD_VALUE_IN_USE,
+        flow_commands.CODE_ALL_PROJECTS_IMPACT_REQUIRES_ACK,
+        flow_commands.CODE_FIELD_KEY_IMMUTABLE,
+        flow_commands.CODE_FIELD_TYPE_LOCKED,
+        flow_commands.CODE_FIELD_ENTITIES_IN_USE,
+        flow_commands.CODE_FIELD_IN_USE,
+    }
+)
+
 #: 0.7.0 · #432 M1 · 事件自动化规则配置拒绝码（状态码取 ``commands._HTTP_STATUS``）：
 #: 400 校验失败（``details.reason`` / ``details.field``）/ 404 规则不存在或已软删。
 #: 0.7.0 · #432 M3 追加：409 ``automation_reference_conflict``（删被规则引用的状态 / 角色，
@@ -8385,6 +8711,14 @@ def _command_error(result: flow_commands.CommandResult) -> errors.ApiError:
         return errors.ApiError(
             code=code, http_status=flow_commands.http_status_for(code), details=details
         )
+    if code in _CUSTOM_FIELD_CODES:
+        # 0.7.1 · #260 M2：自定义字段码（400 校验 / 404 unknown_field / 409 冲突族）。
+        # 状态取命令结果给的（同一个 unknown_field 在定义面 404、在选择面 400）。
+        return errors.ApiError(
+            code=code,
+            http_status=int(result.http_status or flow_commands.http_status_for(code)),
+            details=details,
+        )
     if code in _AUTOMATION_RULE_CODES:
         # 0.7.0 · #432 M1：自动化规则配置码（400 校验失败 / 404 不存在或已软删）
         return errors.ApiError(
@@ -8554,6 +8888,11 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "create_automation_rule": ApiApp._create_automation_rule,
     "update_automation_rule": ApiApp._update_automation_rule,
     "delete_automation_rule": ApiApp._delete_automation_rule,
+    # 0.7.1 · #260 M2 · 自定义字段（全局定义写入 / 项目字段选择）
+    "create_custom_field": ApiApp._create_custom_field,
+    "update_custom_field": ApiApp._update_custom_field,
+    "archive_custom_field": ApiApp._archive_custom_field,
+    "set_project_field_selection": ApiApp._set_project_field_selection,
     # 054（0.4.0）· Issue 级 Review / QA 门禁判定
     "issue_review": ApiApp._issue_review,
     "issue_qa": ApiApp._issue_qa,
