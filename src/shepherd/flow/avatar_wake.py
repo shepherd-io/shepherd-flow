@@ -276,7 +276,10 @@ class WakeResult:
 
     字段即设计原文的三件事：
 
-    - **现场 id** —— ``session_id``（具现 = ``sessions.id`` 口径，C1 沿用）
+    - **现场 id** —— ``session_id``（**唤醒现场**，``<唤醒源>:<uuid>``；不是 runtime
+      会话表 ``sessions.id``）
+    - **真实 runtime 会话 id** —— ``gateway_session_id``（``sessions.id``；只在调用方
+      已知时写入，未知为空串 = 不猜）
     - **号数** —— ``number``（0 = **没有具现**：推迟 / 关闭 / 缺身份）
     - **初始绑定** —— ``agent``（本体）+ ``story_id``（脉络）+ ``scope`` / ``flute_conv_id``
       （跨体系字段，沿用 016 词汇）
@@ -291,6 +294,7 @@ class WakeResult:
 
     session_id: str                     # 现场 id（本次唤醒专属 · 永不复用）
     waker: str                          # 唤醒源 · 谁唤醒的
+    gateway_session_id: str = ""        # 真实 runtime 会话 id（sessions.id；空串 = 未知）
     agent: str = ""                     # 本体 agent（号数按本体分配）
     source: str = ""                    # 唤醒来源的具体标识（cron job id / 委托任务 id …）
     story_id: str = ""                  # 脉络 · Story（初始绑定之一）
@@ -329,6 +333,7 @@ class WakeResult:
         """序列化（审计 / 只读展示 / 调试）· Serialize for audit & read-only display."""
         return {
             "session_id": self.session_id,
+            "gateway_session_id": self.gateway_session_id,
             "waker": self.waker,
             "source": self.source,
             "agent": self.agent,
@@ -360,6 +365,7 @@ def wake(
     payload: Mapping[str, Any] | None = None,
     scope: str = _avatar.SCOPE_INTERNAL,
     flute_conv_id: str = "",
+    gateway_session_id: str = "",
     parent_scene_id: str = "",
     limits: Any = None,
     tree_limits: WakeTreeLimits | None = None,
@@ -414,6 +420,10 @@ def wake(
             它是一次性具现的**确定输入**（可复现原则 §13）。本模块只留指纹，不改内容。
         scope: ``internal`` | ``flute``（沿用 016 口径）
         flute_conv_id: 跨体系协作时的 flute conversation id
+        gateway_session_id: **真实 runtime 会话 id**（``sessions.id``，例如网关系统入站
+            当前的会话 id）。只在调用方**已知**时传入；cron / internal 等通道没有就留空
+            （空串 = 未知）—— 与 ``session_id``（现场 id）是两个标识，不要混用。
+            也接受放在 ``payload["gateway_session_id"]``（网关的载荷口径）；显式参数优先。
         parent_scene_id: **唤醒它的那个具现的现场 id**（D6 的树边）——
             树根（定时 / 外部系统 / 本体委派）**留空**。
             ⚠️ 与本函数**自己生成**的 ``session_id`` 完全是两回事：这里是「我从哪来」，
@@ -433,6 +443,12 @@ def wake(
     source = (source or "").strip()
     parent_scene_id = (parent_scene_id or "").strip()
     payload_dict = dict(payload or {})
+    # 真实 runtime 会话 id：显式参数优先，其次读载荷里的同名事实（网关既有口径）。
+    # 两者都没有 ⇒ 空串 = **未知**（不按时间窗口猜、不伪造）。
+    gateway_session_id = (
+        (gateway_session_id or "").strip()
+        or str(payload_dict.get("gateway_session_id") or "").strip()
+    )
 
     # ── ① 唤醒源树准入（D6）—— 必须发生在**生成现场之前** ──────────────
     #    理由：拒绝 = 这次唤醒不存在 ⇒ **连现场都不能生成**（见函数注释）。
@@ -458,6 +474,7 @@ def wake(
             return WakeResult(
                 session_id="",              # 🔴 拒绝 = 连现场都不给
                 waker=waker,
+                gateway_session_id=gateway_session_id,
                 agent=agent,
                 source=source,
                 story_id=story_id,
@@ -495,6 +512,7 @@ def wake(
             story_id=story_id,
             scope=scope,
             flute_conv_id=flute_conv_id or "",
+            gateway_session_id=gateway_session_id,
             limits=limits,
             emit=emit,
         )
@@ -510,6 +528,7 @@ def wake(
     result = WakeResult(
         session_id=session_id,
         waker=waker,
+        gateway_session_id=gateway_session_id,
         agent=agent,
         source=source,
         story_id=story_id,
@@ -527,10 +546,10 @@ def wake(
     )
     logger.info(
         "唤醒 · wake: waker=%s source=%s agent=%s scene=%s number=%s story=%s "
-        "outcome=%s payload=%s（可复现：输入指纹固定，现场与号数每次全新）",
+        "outcome=%s gateway_session=%s payload=%s（可复现：输入指纹固定，现场与号数每次全新）",
         result.waker, result.source or "-", result.agent or "-", result.session_id,
         result.number or "-", result.story_id or "-", result.outcome,
-        _payload_fingerprint(payload_dict),
+        result.gateway_session_id or "-", _payload_fingerprint(payload_dict),
     )
     return result
 

@@ -58,8 +58,8 @@ C2 四件事（并发额度与挂起语义）· Scope C2 (quotas — 本模块�
   **本体永远无号，分身永远有号** —— 「有号」这件事本身就表示「这是一次性的」。
 
 复用既有基础（不另起一套）· Reuse, don't reinvent:
-  - 「**具现**」= ``session_id``（沿用 ``sessions.id`` 口径，见
-    ``migrations/016_session_lineage.sql``）
+  - 「**具现**」= ``session_id``（**现场 id**：唤醒现场，不是 runtime 会话表
+    ``sessions.id``；真实 runtime 会话 id 另存 ``gateway_session_id``，未知为空串）
   - 「**脉络**」= ``story_id``（沿用 flow story id 口径，同 ``story_session_bindings``）
   - 跨体系字段沿用 016 的 ``scope`` / ``flute_conv_id``
   - 本体**显示名**取自既有 ``profile_registry.name``（memory.db），不新建名字表
@@ -166,8 +166,10 @@ class AvatarIncarnation:
     """一次分身具现 · One avatar incarnation.
 
     字段对齐设计文档附录 C（① 号数分配器 + ② 归属标识）：
-    ``{本体 agent, 号数, Story, 起止时间}``，另带**具现标识**（``session_id``）
+    ``{本体 agent, 号数, Story, 起止时间}``，另带**具现标识**（``session_id`` = 现场 id）
     与跨体系字段（``scope`` / ``flute_conv_id`` —— 沿用 016 词汇）。
+    ``gateway_session_id`` 是**真实 runtime 会话 id**（``sessions.id``，只在已知时
+    写入；cron / internal 等通道没有就留空串 = 未知）；两者**不是**同一个标识。
 
     ``state`` 是 C2 补入的**生命周期**字段（``active`` / ``suspended`` / ``released``）：
     **挂起 = 一条记录，不是一个活着的进程** → 挂起态不占并发额度。
@@ -180,7 +182,8 @@ class AvatarIncarnation:
     number: int                   # 号数 N（唯一 · 单调递增 · 用完即弃）
     record_id: int = 0            # 行号（同号数的历史留痕可查）
     story_id: str = ""            # 脉络 · Story
-    session_id: str = ""          # 具现 · 会话（sessions.id 口径）
+    session_id: str = ""          # 具现 · 现场 id（不是 sessions.id）
+    gateway_session_id: str = ""  # 真实 runtime 会话 id（sessions.id；空串 = 未知）
     scope: str = SCOPE_INTERNAL   # internal | flute（沿用 016 词汇）
     flute_conv_id: str = ""       # 跨体系协作时的 flute conversation id
     state: str = STATE_ACTIVE     # active | suspended | released（C2）
@@ -234,6 +237,7 @@ class AvatarIncarnation:
             "record_id": self.record_id,
             "story_id": self.story_id,      # Story
             "session_id": self.session_id,
+            "gateway_session_id": self.gateway_session_id,
             "scope": self.scope,
             "flute_conv_id": self.flute_conv_id,
             "state": self.state,            # active | suspended | released（C2）
@@ -378,6 +382,8 @@ def _row_to_avatar(row: sqlite3.Row) -> AvatarIncarnation:
         record_id=int(col("id", 0) or 0),
         story_id=col("issue_id"),
         session_id=col("session_id"),
+        # 069：老库（没有该列）回退空串 = 未知（不猜）。
+        gateway_session_id=col("gateway_session_id"),
         scope=col("scope", SCOPE_INTERNAL) or SCOPE_INTERNAL,
         flute_conv_id=col("flute_conv_id"),
         # 老库（C1 建表）无 state 列时回退「按有无「止」推断」——不回退成恒定
@@ -398,6 +404,7 @@ def allocate(
     session_id: str = "",
     scope: str = SCOPE_INTERNAL,
     flute_conv_id: str = "",
+    gateway_session_id: str = "",
     started_at: str = "",
     _conn: sqlite3.Connection | None = None,
 ) -> AvatarIncarnation:
@@ -420,9 +427,10 @@ def allocate(
     Args:
         agent: 本体 agent（profile id）· host identity
         story_id: 脉络 · Story（任务的身份在脉络上）
-        session_id: 具现 · 会话 id（``sessions.id`` 口径）
+        session_id: 具现 · 现场 id（唤醒现场；**不是** ``sessions.id``）
         scope: ``internal`` | ``flute``（沿用 016 词汇）
         flute_conv_id: 跨体系协作时的 flute conversation id
+        gateway_session_id: 真实 runtime 会话 id（``sessions.id``；未知留空，不猜）
         started_at: 起（默认取当前本地时间）
         _conn: 🔒 内部参数（C2 用）—— 传入一个**已持有写事务**的连接时，
             本函数在**该事务内**插入（不自开事务、不提交、不关闭，也不重试）。
@@ -452,6 +460,7 @@ def allocate(
     story_id = (story_id or "").strip()
     session_id = (session_id or "").strip()
     flute_conv_id = (flute_conv_id or "").strip()
+    gateway_session_id = (gateway_session_id or "").strip()
 
     last_exc: Exception | None = None
     for _attempt in range(_ALLOC_MAX_ATTEMPTS):
@@ -467,10 +476,11 @@ def allocate(
             number = int(row["mx"]) + 1
             cur = conn.execute(
                 "INSERT INTO avatar_incarnations "
-                "(agent, number, issue_id, session_id, scope, flute_conv_id, state, started_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(agent, number, issue_id, session_id, scope, flute_conv_id, state, "
+                "started_at, gateway_session_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (agent, number, story_id, session_id, scope, flute_conv_id,
-                 STATE_ACTIVE, started),
+                 STATE_ACTIVE, started, gateway_session_id),
             )
             record_id = int(cur.lastrowid or 0)
             if owns_conn:
@@ -498,14 +508,16 @@ def allocate(
             record_id=record_id,
             story_id=story_id,
             session_id=session_id,
+            gateway_session_id=gateway_session_id,
             scope=scope,
             flute_conv_id=flute_conv_id,
             state=STATE_ACTIVE,
             started_at=started,
         )
         logger.info(
-            "Avatar incarnated: %s (agent=%s number=%s story=%s session=%s)",
+            "Avatar incarnated: %s (agent=%s number=%s story=%s scene=%s gateway_session=%s)",
             incarnation.name, agent, number, story_id or "-", session_id or "-",
+            gateway_session_id or "-",
         )
         return incarnation
 
@@ -1139,6 +1151,7 @@ def acquire(
     session_id: str = "",
     scope: str = SCOPE_INTERNAL,
     flute_conv_id: str = "",
+    gateway_session_id: str = "",
     limits: AvatarLimits | None = None,
     emit: bool = True,
 ) -> QuotaDecision:
@@ -1162,9 +1175,10 @@ def acquire(
     Args:
         agent: 本体 agent（profile id）
         story_id: 脉络 · Story
-        session_id: 具现 · 会话 id
+        session_id: 具现 · 现场 id（唤醒现场；**不是** ``sessions.id``）
         scope: ``internal`` | ``flute``
         flute_conv_id: 跨体系协作时的 flute conversation id
+        gateway_session_id: 真实 runtime 会话 id（``sessions.id``；未知留空，不猜）
         limits: 上限（缺省 = :func:`load_limits` 现读配置）
         emit: 是否写告警信号（测试可关）
 
@@ -1223,6 +1237,7 @@ def acquire(
                 session_id=session_id,
                 scope=scope,
                 flute_conv_id=flute_conv_id,
+                gateway_session_id=gateway_session_id,
                 _conn=conn,
             )
             conn.commit()

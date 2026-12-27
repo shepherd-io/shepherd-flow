@@ -125,6 +125,8 @@ REQUIRED_LATEST_COLUMNS = {
     ("project_versions", "release_forced_by"),
     ("project_versions", "release_reason"),
     ("project_versions", "release_snapshot_json"),
+    # 069 · 0.7.2 / #461-A：分身具现 ↔ 真实 runtime 会话（默认空串 = 未知，历史行不回填）
+    ("avatar_incarnations", "gateway_session_id"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。
@@ -148,6 +150,8 @@ REQUIRED_LATEST_INDEXES = {
     "idx_field_events_entity",
     "idx_field_events_field",
     "idx_pfsi_field",
+    # 069 · 0.7.2 / #461-A：按真实 runtime 会话反查具现
+    "idx_av_gateway_session",
 }
 
 #: 存量业务行——写进两个历史快照，升级后必须原样可读。
