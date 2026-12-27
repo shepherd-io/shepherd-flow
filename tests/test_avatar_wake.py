@@ -301,6 +301,52 @@ class TestWakePrimitive:
         unrelated = W.wake(W.WAKER_CRON, "job-777", agent=HOST)
         assert unrelated.payload == {}, "新现场**不继承**上一次的载荷"
 
+    def test_gateway_session_id_is_persisted_when_known(self, env):
+        """#461-A · 系统唤醒给出真实 runtime 会话 id ⇒ 落库到 ``gateway_session_id``.
+
+        两个标识各归各位：``session_id`` 仍是现场 id（``flute:<uuid>``），
+        ``gateway_session_id`` 是 ``sessions.id``（真实 runtime 会话）。
+        """
+        gateway_session = "5f2c4d8e-runtime-session"
+        result = W.wake(
+            W.WAKER_FLUTE, "conv-1", agent=HOST, scope=AV.SCOPE_FLUTE,
+            gateway_session_id=gateway_session,
+        )
+        assert result.session_id.startswith("flute:")
+        assert result.gateway_session_id == gateway_session
+        assert result.incarnation is not None
+        assert result.incarnation.gateway_session_id == gateway_session
+
+        row = _rows(env.flow)[0]
+        assert row["session_id"] == result.session_id
+        assert row["gateway_session_id"] == gateway_session
+        # 读面（AvatarIncarnation）也带得回来
+        assert _record(HOST, 1).gateway_session_id == gateway_session
+        assert result.to_dict()["gateway_session_id"] == gateway_session
+
+    def test_gateway_session_id_is_empty_when_unknown(self, env):
+        """未提供 ⇒ 空串 = 未知（不按时间窗口猜、不伪造）."""
+        result = W.wake(W.WAKER_CRON, "job-777", agent=HOST)
+        assert result.gateway_session_id == ""
+        assert _rows(env.flow)[0]["gateway_session_id"] == ""
+        assert _record(HOST, 1).gateway_session_id == ""
+
+    def test_gateway_session_id_can_come_from_payload(self, env):
+        """网关的载荷口径 ``payload["gateway_session_id"]`` 也认（显式参数优先）."""
+        result = W.wake(
+            W.WAKER_FLUTE, "conv-2", agent=HOST, scope=AV.SCOPE_FLUTE,
+            payload={"gateway_session_id": "from-payload"},
+        )
+        assert result.gateway_session_id == "from-payload"
+        assert _rows(env.flow)[0]["gateway_session_id"] == "from-payload"
+
+        explicit = W.wake(
+            W.WAKER_FLUTE, "conv-3", agent=HOST, scope=AV.SCOPE_FLUTE,
+            gateway_session_id="from-arg",
+            payload={"gateway_session_id": "from-payload"},
+        )
+        assert explicit.gateway_session_id == "from-arg"
+
 
 class TestWakeIsFailSoft:
 
@@ -458,6 +504,8 @@ class TestCronRunEndToEnd:
         assert [int(r["number"]) for r in rows] == [1, 2]
         assert [r["session_id"] for r in rows] == scene_ids
         assert [r["issue_id"] for r in rows] == ["", ""]
+        # #461-A · cron 通道没有真实 runtime session id ⇒ 留空 = 未知（不猜）
+        assert [r["gateway_session_id"] for r in rows] == ["", ""]
 
         # 交付即收尾：跑完额度**不残留**（只唤醒不交付 = 永久泄漏）
         assert all(r["ended_at"] for r in rows)

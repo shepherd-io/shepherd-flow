@@ -19,7 +19,8 @@
 
 ── 「分身」到底是谁 · What an incarnation actually is ──
 
-  「**具现**」= ``session_id``（C1 模块自己写死的口径，沿用 ``sessions.id``）。
+  「**具现**」= ``session_id``（**现场 id**：唤醒现场，不是 runtime 会话表
+  ``sessions.id``；真实 runtime 会话 id 另存 ``gateway_session_id``，未知为空串）。
   ⚠️ 但**不是每个会话都是具现**：只有**被唤醒产生**的现场才是（D2 收窄，见下）——
   **人类会话是「本体」**（长期具现）：**无号**、不纳管。
   对照 ``设计文档「审批与分身衔接」`` 断点 2 的原文——
@@ -426,6 +427,7 @@ def on_session_start(
     story_id: str = "",
     scope: str = SCOPE_INTERNAL,
     flute_conv_id: str = "",
+    gateway_session_id: str = "",
     limits: Any = None,
     emit: bool = True,
 ) -> StartOutcome:
@@ -448,11 +450,14 @@ def on_session_start(
         既不重复分配号数，也不重复入队 —— 否则队列会被同一个任务灌满。
 
     Args:
-        session_id: 具现 · 会话 id（必填 —— 没有它就无法把分身接回脉络）
+        session_id: 具现 · 现场 id（必填 —— 没有它就无法把分身接回脉络；
+            **不是** runtime 会话表 ``sessions.id``）
         agent: 本体 agent（profile id；**号数按本体分配，本体不可匿名**）
         story_id: 脉络 · Story（可空；队列项与归属记录都会带上）
         scope: ``internal`` | ``flute``（沿用 016 口径）
         flute_conv_id: 跨体系协作时的 flute conversation id
+        gateway_session_id: 真实 runtime 会话 id（``sessions.id``；只在已知时传，
+            没有就留空 = 未知 —— 不猜、不伪造）
         limits: C2 额度上限（缺省 = C2 现读配置；测试注入用）
         emit: 是否写告警信号（测试可关）
 
@@ -505,6 +510,7 @@ def on_session_start(
             session_id=session_id,
             scope=scope,
             flute_conv_id=flute_conv_id or "",
+            gateway_session_id=gateway_session_id or "",
             limits=limits,
             emit=emit,
         )

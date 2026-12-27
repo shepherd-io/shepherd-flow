@@ -422,10 +422,19 @@ def test_existing_session_and_story_bindings_still_intact(env):
 
 
 def test_no_versioned_migration_added_by_c1(env):
-    """C1 的表由 ``flow/db.py::ensure_schema()`` 自愈，**不新增版本化迁移**
-    （flow.db 既有表皆如此；避免与 A 系列 / 其他 worker 撞 migrations 文件）。"""
+    """C1 的表由 ``flow/db.py::ensure_schema()`` 自愈 —— **C1 本身没有新增版本化迁移**
+    （flow.db 既有表皆如此；避免与 A 系列 / 其他 worker 撞 migrations 文件）。
+
+    ⚠️ 口径修正（0.7.2 · #461-A）：为 `avatar_incarnations` 补列的那次改动**同时**落了
+    版本化迁移 `069_avatar_gateway_session_id.sql`（可审阅契约 + repair 基线，与
+    `flow/db.py` 自愈**逐列同构**；`-- requires-table` 让 migration-only 库跳过）——
+    因此「文件名含 avatar 的迁移」不再要求为空，而是**精确**只允许 069 这一条
+    （仍挡住「给 avatar 表另起一套迁移」的旁路）。
+    """
     migration_files = sorted(p.name for p in Path(MIGRATIONS_DIR).glob("*.sql"))
-    assert not any("avatar" in n for n in migration_files)
+    assert [n for n in migration_files if "avatar" in n] == [
+        "069_avatar_gateway_session_id.sql"
+    ]
     # C1 落地时最高版本是 019。后续批次会继续新增（020 执行体槽位、021…），
     # 所以这里只钉「C1 没插队新增迁移」（上面那条）与「序号仍在递增、不倒退」，
     # **不再钉死当时的最高水位** —— 钉死水位会让每一次合法的新迁移都变成别人的回归。
