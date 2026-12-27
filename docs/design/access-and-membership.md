@@ -211,7 +211,7 @@ SHEPHERD_IDENTITY_ISSUERS='{"workbench": ["acme", "globex"]}'
 ### 3.2 项目范围身份枚举（GET /v1/projects/{projectId}/identities）
 
 上面几条都是「已知 uid / 已知外部键」的点读；**没有集合枚举**。补的是**项目范围**的
-枚举（不是整库目录 —— `GET /v1/identities` 不存在），消费方是项目成员 / 智能体列表页：
+枚举（整库目录是另一条路由，见下面 §3.3），消费方是项目成员 / 智能体列表页：
 
 ```bash
 curl "http://127.0.0.1:8767/v1/projects/prj-1/identities?kind=agent&status=active&limit=50" \
@@ -224,8 +224,9 @@ curl "http://127.0.0.1:8767/v1/projects/prj-1/identities?kind=agent&status=activ
   项目不存在 ⇒ 404 `project_not_found`（两者响应逐字相同，不泄露存在性）。不新造
   `identity:read`、不新造 platform-admin。
 - **只列当前有效成员**（`project_members.revoked_at_ms IS NULL`，撤销历史不出现）；
-  每条 + `project_role`（当前有效成员角色）。**不返回** `last_seen_at`（内核不记录
-  认证活动，属另一件事）。
+  每条 + `project_role`（当前有效成员角色）。条目还带 `last_seen_at_ms`（0.7.3 起；
+  可见性见 §3.3 与 [account-identity](account-identity.md) §6.4 —— 共享项目的读者拿
+  得到值）。
 - **`kind` / `status` 过滤**：`kind` ∈ `human` / `agent`；`status` ∈ 身份账本合法枚举
   `active` / `disabled`（其余 400 `invalid_kind` / `invalid_status`）；空值 = 不过滤。
   未知参数 400 `unknown_parameter`，`offset` 400 `offset_not_supported`。
@@ -238,6 +239,42 @@ curl "http://127.0.0.1:8767/v1/projects/prj-1/identities?kind=agent&status=activ
   `project` 要求与目标共享 active 项目，`managers` 只有本人 / agent 的 active owner。
 - 语义完整说明见 [account-identity](account-identity.md) §6.2；契约见
   [api-v1.yaml](../contracts/api-v1.yaml)；测试 `tests/test_api_project_identities.py`。
+
+### 3.3 全局身份目录（GET /v1/identities，0.7.3 · #425）
+
+项目范围枚举之外的另一半：**实例级**身份目录，供运维 / 控制面 app 一次性翻全库。
+
+```bash
+curl "http://127.0.0.1:8767/v1/identities?kind=agent&status=active&limit=50" \
+  -H "Authorization: Bearer <持 identity:directory:read 的 app 凭据>"
+# 未授权 → 403 {"code":"forbidden","details":{"reason":"identity_directory_scope_required"}}
+# 已授权 → {items: [...IdentityProjection], next_cursor: "<opaque>" | null}
+```
+
+- **权限 = app 能力标签 `identity:directory:read`**（`app_profiles.scopes`，默认关闭）：
+  凭据必须属于 `kind='app'` 的 active 身份，且该 app 的 scope 精确含此值（缺表 / 缺行
+  / 坏数据 ⇒ 空集 ⇒ 403）。人类 / 智能体 / 无 scope 的 app ⇒ **同一** 403；不新造人类
+  角色、不引入可伪造 header。授予 / 收回走
+  `shepherd identity app-scope set <app-uid> --scopes identity:directory:read`（写
+  `app_profiles.scopes` + 审计 `identity.app_scope_changed`；枚举调用本身不写事件）。
+- **参数闭集** `kind` ∈ `human|agent|app`、`status` ∈ `active|disabled`、`limit`
+  （默认 50 / 上限 200）、`cursor`；未知参数 400 `unknown_parameter`、`offset` 400
+  `offset_not_supported`。**没有 `project_id` 过滤**（项目维度用 §3.2 的项目路由）。
+- **排序 / 游标**：`(created_at, uid)` 升序 keyset；游标签名 scope 绑
+  `(kind, status, viewer_uid)`，跨过滤 / 跨主体 / 跨路由复用 ⇒ 400 `invalid_cursor`。
+  每页恒满，仅末页可短。
+- **条目**：`IdentityProjection`（含可见 `attributes` 与 `last_seen_at_ms`），不带
+  `project_role`，也不会出现 `exists:false`。`attributes` 复用 §9.2 三档裁剪（app 通常
+  只读得到 `public` 档）。
+- **与点读面的关系**：`GET /v1/identities/{uid}` / `resolve` / `lookup` 仍对任何已认
+  证主体开放（要求已知 uid / 外部键）；枚举是唯一能发现未知 uid 的读面，只有它挂授权。
+- **`last_seen_at_ms`**（同批）：`IdentityProjection` 的恒定键（`integer|null`），值 =
+  该 uid 最近一次认证 / 被解析为身份的露面时刻（5 分钟节流粒度，不代表在线）。给值：
+  本人 / active owner / 共享 active 项目成员 / 持 `identity:directory:read` 的 app /
+  进程内 platform-admin；其余、停用目标、老库存量行均为 `null`（不区分「不可见」与
+  「从未记录」）。不参与任何授权判定。
+- 完整规格见 [account-identity](account-identity.md) §6.3（目录）与 §6.4（`last_seen_at`
+  数据源 / 写入链 / 可见性）；契约见 [api-v1.yaml](../contracts/api-v1.yaml)。
 
 ## 四、交付冻结（提交即冻结）
 
