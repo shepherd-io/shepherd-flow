@@ -3,9 +3,16 @@
 三区注入管线（按稳定度递减）：
   Zone 1 · Identity（★★★★★）: soul → tool_use_enforcement → output_rules → 边界 → agents_md
   Zone 2 · Environment（★★★☆☆）: skill_index → tool_defs → db_map → memories → user_profile → shared_memory
-  Zone 3 · Task（★☆☆☆☆）: perceived_signals → flow_instructions
+  Zone 3 · Task（★☆☆☆☆）: date_anchor → perceived_signals → flow_instructions
 
 设计文档 · Design: 三区框架 (Three-Zone Architecture)
+
+## 日期锚为什么在 Zone 3
+
+模型没有任何「今天几号」的来源（#459）：Zone 1/2 全是稳定前缀，放进去会在跨日时
+击穿 prompt-cache；放分钟级时间戳更糟（每分钟一次）。所以日期锚落在**易变区 Zone 3**，
+**日粒度**（`Today: YYYY-MM-DD (ddd) · <tz> (UTC±HH:MM)`），同一天内逐字节稳定、
+只在日期翻转时变化。时钟可注入（`ContextBuilder(clock=...)`），测试据此验跨日切换。
 
 Usage:
     builder = ContextBuilder(backend=backend, db_path=db_path, llm_callable=llm_fn)
@@ -21,8 +28,11 @@ Usage:
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..memory_backend import MemoryBackend
@@ -97,6 +107,62 @@ DEVELOPER_BOUNDARIES = """## 边界 · Boundaries（开发者模式）
 注意：开发者模式是 `profile.yaml` 的**显式配置**（可审计、可随时撤销），
       与「当前处于什么流程」无关；本轮的修改请及时提交到 Git。
 """
+
+
+# ── 日期锚 · Date anchor（日粒度 · Zone 3）───────────────────
+
+#: 星期缩写（与 ``strftime("%a")`` 同形，但不依赖 locale / 平台）
+_WEEKDAY_ABBR: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _default_clock() -> datetime:
+    """服务器本地时间（tz-aware）· Server-local now."""
+    return datetime.now().astimezone()
+
+
+def _timezone_label(moment: datetime) -> str:
+    """时区标签：IANA 名优先，兜底 tzname · Zone label, IANA name first."""
+    key = getattr(moment.tzinfo, "key", None)      # zoneinfo.ZoneInfo
+    if key:
+        return str(key)
+    env_tz = os.environ.get("TZ", "").strip()
+    if env_tz:
+        return env_tz
+    try:
+        parts = Path("/etc/localtime").resolve().parts
+        if "zoneinfo" in parts:
+            tail = parts[parts.index("zoneinfo") + 1:]
+            if tail:
+                return "/".join(tail)
+    except OSError:                                # 读不到就退回 tzname，不抛
+        pass
+    return moment.tzname() or "local"
+
+
+def _utc_offset_label(moment: datetime) -> str:
+    """``UTC+08:00`` 形态的偏移 · UTC offset as ``UTC±HH:MM``."""
+    stamp = moment.strftime("%z") or "+0000"
+    return f"UTC{stamp[0]}{stamp[1:3]}:{stamp[3:5]}"
+
+
+def render_date_anchor(moment: datetime | None = None) -> str:
+    """渲染日期锚块 · Render the day-granular date anchor.
+
+    一个数：``Today: YYYY-MM-DD (ddd) · <tz> (UTC±HH:MM)``。日粒度 ⇒ 同一天内
+    逐字节稳定（prompt-cache 友好），**只在日期翻转时变化**；不放分钟级时间戳。
+    朴素时间按服务器本地时区解释；tz-aware 时间按自身时区渲染（测试注入用）。
+    """
+    current = moment if moment is not None else _default_clock()
+    if current.tzinfo is None:
+        current = current.astimezone()
+    weekday = _WEEKDAY_ABBR[current.weekday()]
+    return (
+        "## 日期锚 · Date anchor\n\n"
+        f"Today: {current.strftime('%Y-%m-%d')} ({weekday})"
+        f" · {_timezone_label(current)} ({_utc_offset_label(current)})\n"
+        "需要相对时间范围时（如「昨天」「最近 7 天」）直接把 today / yesterday / Nh / Nd / "
+        "Nw 传给支持时间参数的工具（例如 session_search 的 since/until），不要自己推算日期。"
+    )
 
 
 # ── context data model ────────────────────────
@@ -207,6 +273,7 @@ class ContextBuilder:
         compression: "CompressionPolicy | None" = None,
         tool_use_enforcer: Optional["ToolUseEnforcer"] = None,
         injection_limits: MemoryInjectionLimits | None = None,
+        clock: Callable[[], datetime] | None = None,
     ):
         import os
 
@@ -247,6 +314,10 @@ class ContextBuilder:
         self.injection_limits = injection_limits
         self.injector = MemoryInjector(backend, limits=injection_limits)
         self.group_injector = GroupAwareInjector(backend, limits=injection_limits)
+
+        # ── 日期锚时钟（可注入 · 测试据此验跨日切换）──
+        #    默认 = 服务器本地时区；注入的 callable 返回 tz-aware / 朴素时间都可。
+        self._clock: Callable[[], datetime] = clock or _default_clock
 
         # ── Perception signals (set by Gateway before each build) ──
         self._perceived_signals_text: str = ""
@@ -482,7 +553,7 @@ class ContextBuilder:
         三区注入管线（按稳定度递减）：
         Zone 1 · Identity: soul → tool_use_enforcement → output_rules → 边界 → agents_md
         Zone 2 · Environment: skill_index → tool_defs → db_map → memories → user_profile → shared_memory
-        Zone 3 · Task: perceived_signals → flow_instructions
+        Zone 3 · Task: date_anchor → perceived_signals → flow_instructions
         非注入区: mode_classify → history → token_budget/compress
         """
         ctx = AgentContext()
@@ -676,7 +747,14 @@ class ContextBuilder:
         # Zone 3: 你要做什么 · Task（稳定度 ★☆☆☆☆）
         # ═══════════════════════════════════════════════════════════
 
-        # [10] 共享感知信号──────────────
+        # [10] 日期锚 · Date anchor（日粒度 · #459）──────────────
+        #      位置即语义：只有易变区可以带「会变的东西」。Zone 1/2 是 prompt-cache
+        #      的稳定前缀（跨日不许变），分钟级时间戳更是每轮击穿 ⇒ 都不放。
+        #      这里放的是**日**粒度：「今天几号」是模型自己拿不到的那一个数，
+        #      同一天内逐字节稳定，跨日翻转。
+        ctx.system_parts.append(render_date_anchor(self._clock()))
+
+        # [11] 共享感知信号──────────────
         if self._perceived_signals_text:
             ctx.system_parts.append(self._perceived_signals_text)
             self._perceived_signals_text = ""  # consumed

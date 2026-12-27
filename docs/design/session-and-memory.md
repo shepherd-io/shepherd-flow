@@ -170,6 +170,24 @@
 总输出 ≤ 8000 字符（标注「仅显示前 N 条」）；超出 limit 时额外提示「还有更多命中」。
 每条命中带 `profile_id / session_id / 消息 id / 时间 / role / 片段`。
 
+**时间边界（`since` / `until`）。** 两端都**含端点**（SQL 用 `>=` / `<=`），按**服务器本地时区**
+解析（与 `messages.created_at` 的 `datetime('now','localtime')` 同一基准）。三种写法：
+
+- **绝对**：`YYYY-MM-DD`、`YYYY-MM-DD HH:MM[:SS]`（`T` 分隔也认）。只给日期时 `since` ⇒
+  当天 `00:00:00`、`until` ⇒ 当天 `23:59:59`；不存在的日期（`2026-02-30`）算解析不了。
+- **日历词**：`today` / `yesterday` —— `since=yesterday` ⇒ 昨天 `00:00:00`，
+  `until=yesterday` ⇒ 昨天 `23:59:59`。
+- **相对时长**：`Nh` / `Nd` / `Nw`（正整数 + 单位，大小写不敏感）。
+  `Nh` **精确到秒**（`now - N 小时`，截掉微秒）；`Nd` / `Nw`（`1w = 7d`）**按自然日对齐且含今天**：
+  `since=7d` ⇒ 含今天的过去 7 天起点（`today-6` 的 `00:00:00`），`until=7d` ⇒ 第 7 天前那一天的末尾
+  （`today-7` 的 `23:59:59`）。于是 `since=1d` ≡ `since=today`、`until=1d` ≡ `until=yesterday`，
+  且 `since=Nd` 与 `until=Nd` 两份结果不重叠也不留缝。
+
+**解析不了就报错，不静默。** `0d`、负号、小数、未知单位（`1m`）、乱码、不合规的绝对写法
+都返回 `❌ 非法 since/until: <原值> —— 可用格式：…`（逐条列出可用格式），**绝不**丢掉参数变成
+「无过滤」。这一条不是洁癖：事故现场（#459）的形态正是「猜错日期 ⇒ 0 命中却看着像正常结果」，
+静默把这种误判变成无法自证的假阴性。schema 与工具 description 同步写明相对写法（模型不用自己算日期）。
+
 **装配点。** `src/shepherd/core/loop.py` 的装配段：`_apply_allowed_tools` 在**白名单早退之前**
 调用 `_register_session_search`（唯一同时拿得到「调用者归属」与「Profile 配置」的地方），
 归属与名单在那里绑定一次。声明标 `conditional=True`（`src/shepherd/tools/session_search.py`）：
@@ -214,6 +232,31 @@
 - 结构规则：必要段落存在、顺序正确
 - **轮次-步骤配对**：工具调用与结果必须成对出现，不允许出现孤立的调用或结果
 - 校验失败会记录并可拦截，用于排查「模型行为异常其实源于上下文残缺」这类问题
+
+### 3.5 日期锚（今天几号）
+
+上下文里**必须有绝对日期**：模型自己拿不到「今天几号」，只能猜，猜错时时间过滤查询会返回一个
+看起来正常的 0 命中（[#459](https://github.com/shepherd-io/shepherd-flow/issues/459)：agent 猜
+`2026-12-30`，`session_search` 回「无匹配」，没人知道范围是错的）。记忆块里的相对标签
+（`(今天)` / `(昨天)` / `(N 天前)`）不给绝对日期，不能当锚点。
+
+`ContextBuilder` 在 **Zone 3（易变区）开头**注入一行日粒度锚点
+（`src/shepherd/context/builder.py::render_date_anchor`）：
+
+```text
+## 日期锚 · Date anchor
+
+Today: 2026-12-27 (Sun) · Asia/Shanghai (UTC+08:00)
+```
+
+三条纪律：
+
+- **只在 Zone 3**。Zone 1/2 是稳定 prompt-cache 前缀 —— 日期（以及任何每轮会变的东西）
+  放进去等于每天、甚至每分钟击穿一次缓存。Zone 1/2 里**一个日期字符都没有**。
+- **日粒度，不是时间戳**。同一天内逐字节稳定，**只在日期翻转时变化**；不给分钟级时间。
+- **时钟可注入**（`ContextBuilder(clock=...)`，默认服务器本地时区）；测试用它验「同日稳定 /
+  跨日翻转 / 只有锚点变」。日期锚随之附带一句指引：需要相对时间范围时直接用
+  `today` / `yesterday` / `Nh` / `Nd` / `Nw`（见 §2.6），不要自己推算日期。
 
 ---
 

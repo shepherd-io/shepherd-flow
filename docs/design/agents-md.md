@@ -58,7 +58,7 @@ $SHEPHERD_HOME/projects/<project_id>/
 ```text
 Zone 1 · Identity: soul → tool_use_enforcement → output_rules → 语言 → 边界 → agents_md
 Zone 2 · Environment: skill_index → tool_defs → db_map → memories → user_profile → shared_memory
-Zone 3 · Task: perceived_signals → flow_instructions
+Zone 3 · Task: date_anchor → perceived_signals → flow_instructions
 ```
 
 理由：团队规范管的是"你是谁、你要遵守什么"，与 `SOUL.md` 同一层（稳定度最高），
