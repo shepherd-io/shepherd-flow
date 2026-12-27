@@ -295,10 +295,8 @@ def _rule_field_refs(
 
 def _reference_reason(
     conn: sqlite3.Connection,
-    project_id: str,
     field_key: str,
     entity_type: str,
-    selection: dict[str, Any],
     selected_keys: set[str],
 ) -> str:
     """单个引用点在项目里的不可用原因（空串 = 可用）。"""
@@ -323,9 +321,36 @@ def _reference_reason(
         return REASON_APPLIES_TO_MISMATCH
     if field_key not in selected_keys:
         return REASON_NOT_SELECTED
-    # selection 只用于文档化「已选」口径；selected_keys 已按选择模式算好
-    del selection
     return ""
+
+
+def reference_reason(
+    conn: sqlite3.Connection | None,
+    project_id: str,
+    field_key: str,
+    entity_type: str = "",
+) -> str:
+    """单个字段引用点在项目里的不可用原因（空串 = 可用）：未知 / 归档 / 实体错配 / 未选。
+
+    与 :func:`unavailable_references` 同一判据（那边是「本项目全部引用点」的批量读面，
+    这里给写侧 checker 与 doctor F6 逐条点名用）。``entity_type`` 为空 ⇒ 只要求
+    ``applies_to`` 是项目可选实体（issue / task / both）且已选，不细分落点。
+    读失败一律 fail-closed（按未知字段）。
+    """
+    if conn is None:
+        return REASON_UNKNOWN_FIELD
+    try:
+        selection = read_selection(conn, project_id)
+        if selection["mode"] == MODE_ALL:
+            selected_keys = {
+                str(row["key"] or "")
+                for row in field_def_rows(conn, applies_to=SELECTABLE_APPLIES_TO)
+            }
+        else:
+            selected_keys = set(selection["field_keys"])
+        return _reference_reason(conn, field_key, entity_type, selected_keys)
+    except sqlite3.Error:
+        return REASON_UNKNOWN_FIELD
 
 
 def unavailable_references(
@@ -351,10 +376,8 @@ def unavailable_references(
     for ref in refs:
         reason = _reference_reason(
             conn,
-            project_id,
             ref["field_key"],
             ref["entity_type"],
-            selection,
             selected_keys,
         )
         if not reason:
@@ -651,6 +674,7 @@ __all__ = [
     "fields_in_use",
     "project_view",
     "read_selection",
+    "reference_reason",
     "selected_field_ids",
     "selected_projects",
     "selection_revision",

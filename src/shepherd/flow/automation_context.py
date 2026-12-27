@@ -12,8 +12,14 @@
   ``event.payload.*``。
 - 任何读失败（缺表 / SQL 错误 / 行不存在）⇒ 该投影为 ``None``（条件里对应路径视为
   缺失，求值为 ``false``）—— fail closed，绝不回落「更宽松的默认」。
-- ``issue.custom_fields.<key>``：当前数据模型只有字段**定义**（``project_field_defs``），
-  没有字段**取值**的存储 ⇒ v1 一律视为缺失（条件恒 false）。不为了这个路径凭空造表。
+- ``issue.custom_fields.<key>`` / ``task.custom_fields.<key>``（0.7.1 · #260 M4）：
+  由全局 ``field_defs`` + ``field_values`` + 项目字段选择读并 decode 成当前值映射
+  （走 M3 读模型入口 :func:`shepherd.flow.field_values.value_map_for_entity`：一次
+  项目选择读 + 一次定义读 + 一次取值读，字段数不放大查询数，不做逐字段 / 逐规则
+  叶子查询）。只投影**本项目已选择**且对该实体可见的字段：issue 只含 ``applies_to``
+  为 ``issue`` / ``both``，task 只含 ``task`` / ``both``，``identity`` 不投影，
+  ``visibility=managers`` 运行时按缺失（按普通成员口径 fail-closed，不让普通成员借
+  条件推断取值）。缺失 / 归档 / 未选择 / 读失败一律 fail-closed（路径不出现 ⇒ false）。
 """
 
 from __future__ import annotations
@@ -24,13 +30,18 @@ from typing import Any, Mapping
 
 from shepherd.flow import _sqlite_guard as guard
 from shepherd.flow import automation_condition as condition_model
-from shepherd.flow import status_policy
+from shepherd.flow import field_values, status_policy
 
 TABLE_ISSUES = "issues"
 TABLE_TASKS = "flow_tasks"
 TABLE_ISSUE_ROLES = "issue_roles"
 TABLE_ISSUE_VERSIONS = "issue_versions"
 TABLE_DELIVERIES = "delivery_manifests"
+
+#: 运行期条件投影的字段可见性口径：按**普通项目成员**读 ``field_visible``。
+#: ``visibility=managers`` 的字段因此恒不出现（fail-closed：条件求值没有「查看者」，
+#: 不能让普通成员通过规则 / 事件反推 managers 字段的值）。见 custom-fields.md §8.3。
+RUNTIME_FIELD_ROLE = "developer"
 
 #: ``resource_type`` → 该事件直接指向的 Issue / Task 资源族。
 _RESOURCE_ISSUE = ("issue", "story")
@@ -118,6 +129,28 @@ def _issue_roles(conn: sqlite3.Connection, issue_id: str) -> dict[str, str]:
     return out
 
 
+def _custom_fields_projection(
+    conn: sqlite3.Connection, entity_type: str, entity_id: str, project_id: str
+) -> dict[str, Any]:
+    """``custom_fields`` 投影：``{key: 解码值}``（§4.3 / §8.3）。
+
+    只含本项目已选择、覆盖该实体类型、对该实体可见（非 ``managers``）且有值的字段。
+    任何读失败（缺表 / SQL 错 / 选择表损坏）⇒ 空映射（fail-closed，路径不出现）。
+    """
+    if not project_id:
+        return {}
+    try:
+        return field_values.value_map_for_entity(
+            conn,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            project_id=project_id,
+            project_role=RUNTIME_FIELD_ROLE,
+        )
+    except Exception:  # noqa: BLE001 - 读失败一律按缺失（fail closed）
+        return {}
+
+
 def issue_projection(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any] | None:
     """``issue.*`` 只读投影（§4.3 白名单字段）；Issue 不存在 ⇒ ``None``。"""
     row = read_issue_row(conn, issue_id)
@@ -140,8 +173,9 @@ def issue_projection(conn: sqlite3.Connection, issue_id: str) -> dict[str, Any] 
         "owner": str(_cell(row, "owner", "") or ""),
         "archived": bool(archived_raw) or str(_cell(row, "status", "") or "") == "archived",
         "roles": _issue_roles(conn, key),
-        # 当前数据模型只有自定义字段定义、没有取值存储 ⇒ v1 一律缺失（见模块 docstring）。
-        "custom_fields": {},
+        "custom_fields": _custom_fields_projection(
+            conn, "issue", key, str(_cell(row, "project_id", "") or "")
+        ),
     }
 
 
@@ -150,12 +184,17 @@ def task_projection(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | 
     row = read_task_row(conn, task_id)
     if row is None:
         return None
+    key = str(_cell(row, "id", "") or "")
+    issue_id = str(_cell(row, "issue_id", "") or "")
+    issue_row = read_issue_row(conn, issue_id) if issue_id else None
+    project_id = str(_cell(issue_row, "project_id", "") or "") if issue_row is not None else ""
     return {
-        "id": str(_cell(row, "id", "") or ""),
-        "issue_id": str(_cell(row, "issue_id", "") or ""),
+        "id": key,
+        "issue_id": issue_id,
         "status": str(_cell(row, "status", "") or ""),
         "role_key": str(_cell(row, "role_key", "") or ""),
         "assignee": str(_cell(row, "assignee", "") or ""),
+        "custom_fields": _custom_fields_projection(conn, "task", key, project_id),
     }
 
 
@@ -243,6 +282,7 @@ def build_event_context(
 
 
 __all__ = [
+    "RUNTIME_FIELD_ROLE",
     "EventContext",
     "build_event_context",
     "issue_projection",

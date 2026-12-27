@@ -312,7 +312,7 @@ def validate_rule_input(
         raise _fail("actions_required", "actions 必填", field="actions")
     actions = validate_actions(raw["actions"])
 
-    validate_references(condition, actions, checker)
+    validate_references(condition, actions, checker, trigger=trigger)
 
     return ValidatedRule(
         name=name,

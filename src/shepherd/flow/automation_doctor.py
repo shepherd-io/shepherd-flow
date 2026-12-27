@@ -20,6 +20,9 @@ doctor``（F6）与 ``shepherd automation status`` 共用 —— **只报告，�
 - 规则 JSON 损坏 / 未知动作 / 无效 trigger / 无效 condition / 无效 actions：
   该规则在 runner 里会被跳过 ⇒ 逐条点名（``rule <id>: ...``）；
 - 0.6 引用悬空（状态 / 角色 / 版本 / 成员 / 自定义字段）⇒ 逐条点名（运行时动作会 fail-closed）；
+  自定义字段按 **0.7.1 · #260 M4** 口径查全局 ``field_defs`` + 本项目字段选择 + 实体类型
+  （``issue.custom_fields.*`` / ``task.custom_fields.*`` 按前缀，动作 ``field_key`` 按触发
+  事件资源类型）：未选择 / 已归档 / ``applies_to`` 错配逐条点名；
 - 自动停用（``disabled_reason=too_many_failures``）⇒ 点名；
 - 限流（最近 60s 内的 ``automation_rate_limited`` run）⇒ 点名；
 - runner 游标落后（``max(domain_events.id) - last_event_id``）/ 最近 tick 过旧 /
@@ -51,7 +54,7 @@ from shepherd.flow import automation_errors as auto_errors
 from shepherd.flow import automation_refs as refs_model
 from shepherd.flow import automation_rules as rule_model
 from shepherd.flow import automation_runner as runner_model
-from shepherd.flow import workflow_config
+from shepherd.flow import field_selection, workflow_config
 
 TABLE_RULES = rule_model.TABLE_RULES
 TABLE_RUNS = rule_model.TABLE_RUNS
@@ -262,11 +265,24 @@ def _member_rank(role: str) -> int:
     return int(ROLE_ORDER.get(str(role or "").strip().lower(), 0))
 
 
+def _custom_field_problem_text(reason: str, entity_type: str) -> str:
+    """F6 的不可用原因措辞（与 ``field_selection`` 稳定原因串一一对应）。"""
+    where = entity_type or "issue/task"
+    if reason == field_selection.REASON_FIELD_ARCHIVED:
+        return f"field archived (applies_to {where})"
+    if reason == field_selection.REASON_APPLIES_TO_MISMATCH:
+        return f"applies_to does not cover {where}"
+    if reason == field_selection.REASON_NOT_SELECTED:
+        return f"not selected in this project ({where})"
+    return f"not enabled in this project ({where})"
+
+
 def _check_rule_references(
     conn: sqlite3.Connection,
     *,
     rule_id: str,
     project_id: str,
+    trigger: Any = None,
     condition: Any,
     actions: list[dict[str, Any]],
     problems: list[str],
@@ -291,16 +307,22 @@ def _check_rule_references(
             problems.append(
                 f"rule {rule_id}: dangling role {role_key!r} (not in workflow_roles or deleted)"
             )
-    # 自定义字段（``issue.custom_fields.<key>``）：定义行在 ``project_field_defs`` 里，
-    # 停用 / 删除后条件里的取值路径永远取不到 ⇒ 规则静默不触发。写侧校验
-    # ``validate_references`` 已拦，但写进去之后被删掉只有读侧能点名；
-    # ``custom_field_enabled`` 对缺表 / 读失败 fail-closed（返回 False ⇒ 照样点名）。
-    for field_key in refs_model.referenced_custom_field_keys(condition):
-        if not checker.custom_field_enabled(field_key):
-            problems.append(
-                f"rule {rule_id}: dangling custom field {field_key!r} "
-                "(not enabled in this project)"
-            )
+    # F6 · 自定义字段（0.7.1 · #260 M4）：全局 ``field_defs`` + 本项目选择 + 实体类型。
+    # 条件双前缀（``issue.`` / ``task.custom_fields.<key>``）按前缀推导落点；动作
+    # ``field_key``（``set_custom_field``）按触发事件的资源类型推导落点。
+    # 未选 / 归档 / applies_to 错配逐条点名；读失败 fail-closed（reason=unknown）。
+    action_entity = refs_model.action_entity_type(trigger)
+    for ref in refs_model.referenced_custom_field_refs(condition, actions):
+        entity_type = ref["entity_type"] or action_entity
+        reason = checker.custom_field_reference_reason(project_id, ref["field_key"], entity_type)
+        if not reason:
+            continue
+        surface = "condition" if ref["surface"] == "condition" else "action"
+        where = f" ({ref['path']})" if ref["path"] else ""
+        problems.append(
+            f"rule {rule_id}: dangling custom field {ref['field_key']!r} "
+            f"[{surface}{where}] — {_custom_field_problem_text(reason, entity_type)}"
+        )
     for index, action in enumerate(actions):
         if not isinstance(action, Mapping):
             continue
@@ -421,6 +443,7 @@ def _inspect_rules(
             conn,
             rule_id=rule_id,
             project_id=str(row["project_id"] or ""),
+            trigger=trigger,
             condition=condition,
             actions=list(actions or []),
             problems=problems,

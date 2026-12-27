@@ -62,8 +62,16 @@ def _seed(db_path: str) -> None:
                 (version_id, project_id, version_id, state),
             )
         conn.execute(
-            "INSERT INTO project_field_defs (project_id, key, type, created_at_ms)"
-            " VALUES ('prj-1', 'size', 'string', 1)"
+            "INSERT INTO field_defs (field_id, key, label, value_type, applies_to)"
+            " VALUES ('fd-size', 'size', 'Size', 'string', 'issue')"
+        )
+        conn.execute(
+            "INSERT INTO project_field_selections (project_id, selection_mode, revision)"
+            " VALUES ('prj-1', 'selected', 1)"
+        )
+        conn.execute(
+            "INSERT INTO project_field_selection_items (project_id, field_id, selected_by,"
+            " selected_at_ms) VALUES ('prj-1', 'fd-size', 'uid-owner', 1)"
         )
         conn.execute(
             "INSERT INTO workflow_statuses (key, label, category, builtin, deleted_at_ms)"
@@ -121,8 +129,19 @@ def test_checker_status_and_role_lookup(checker):
 
 
 def test_checker_custom_field_version_and_member_lookup(checker):
-    assert checker.custom_field_enabled("size") is True
-    assert checker.custom_field_enabled("missing") is False
+    assert checker.custom_field_enabled("prj-1", "size", "issue") is True
+    assert checker.custom_field_enabled("prj-1", "missing") is False
+    # 实体错配（size 只 applies_to=issue）⇒ 未启用
+    assert checker.custom_field_enabled("prj-1", "size", "task") is False
+    # 别的项目没选这个字段 ⇒ 未启用（field_defs 全局未归档也不算数）
+    assert checker.custom_field_enabled("prj-2", "size", "issue") is False
+    # 定义行只在可用时返回（literal 校验要读 value_type / enum / validation）
+    assert checker.custom_field_definition("prj-1", "size", "issue")["value_type"] == "string"
+    assert checker.custom_field_definition("prj-1", "size", "task") is None
+    assert (
+        checker.custom_field_reference_reason("prj-1", "size", "task") == "applies_to_mismatch"
+    )
+    assert checker.custom_field_reference_reason("prj-2", "size", "issue") == "not_selected"
 
     assert checker.version_state("ver-planned") == "planned"
     assert checker.version_state("ver-current") == "current"
@@ -143,7 +162,8 @@ def test_checker_fail_closed_on_missing_tables(tmp_path):
         conn.execute("CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT)")
         checker = refs.ProjectReferenceChecker(conn, "prj-1")
         assert checker.status_exists("open") is False
-        assert checker.custom_field_enabled("size") is False
+        assert checker.custom_field_enabled("prj-1", "size") is False
+        assert checker.custom_field_enabled("prj-1", "size", "issue") is False
         assert checker.version_state("ver-1") == ""
         assert checker.member_role("uid-1") == ""
     finally:
@@ -530,7 +550,9 @@ def test_zero_six_config_is_not_mutated_by_reference_checks(db_path):
             "workflow_binding_roles" if False else "project_workflow_bindings",
             "project_versions",
             "project_members",
-            "project_field_defs",
+            "field_defs",
+            "project_field_selections",
+            "project_field_selection_items",
         )
     }
     checker = refs.ProjectReferenceChecker(conn, "prj-1")

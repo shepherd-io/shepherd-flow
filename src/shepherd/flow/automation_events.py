@@ -104,6 +104,23 @@ _GATE_PAYLOAD: tuple[PayloadField, ...] = (
     _f("pr_refs", "array"),
 )
 
+#: 自定义字段值事件（``issue.custom_field_changed`` / ``task.custom_field_changed``）共用
+#: 同一份 payload 形状（0.7.1 · #260 M4）。写入点：``commands._store_field_values``（set）
+#: 与 ``clear_issue_custom_field`` / ``clear_task_custom_field``（clear：``cleared=true`` /
+#: ``new_value=null``）。畸形 / 旧事件缺字段时 ``normalize_event`` 照样出信封，条件读到
+#: 缺失路径 ⇒ false（与其它事件同口径，不抛 500）。
+_CUSTOM_FIELD_CHANGED_PAYLOAD: tuple[PayloadField, ...] = (
+    _f("field_id", "string", required=True),
+    _f("field_key", "string", required=True),
+    _f("value_type", "string"),
+    _f("old_value", "any"),
+    _f("new_value", "any"),
+    _f("value_revision", "integer", required=True),
+    _f("cleared", "boolean", required=True),
+    _f("source", "string"),
+    _f("request_id", "string"),
+)
+
 #: Task 终态事件（``task.cancelled`` / ``task.refused``）共用同一份 payload 形状。
 _TASK_STOP_PAYLOAD: tuple[PayloadField, ...] = (
     _f("task_id", "string", required=True),
@@ -658,6 +675,23 @@ EVENT_TYPES: tuple[EventType, ...] = (
             _f("new_display_name", "string"),
             _f("reason", "string"),
         ),
+    ),
+    # ── 自定义字段值事件（0.7.1 · #260 M4）─────────────────────────────────
+    # 值事件可触发规则（写入点 commands.py）；下面这些**刻意不登记**，它们仍写
+    # domain_events / 审计，但不是规则触发器（custom-fields.md §8.2 / §9.6）：
+    #   field.def_created / field.def_updated / field.def_archived
+    #   field.project_selection_changed / identity.attribute_changed
+    EventType(
+        action="issue.custom_field_changed",
+        resource_type=RESOURCE_TYPE_ISSUE,
+        description="Issue 自定义字段值变更（set / clear，payload 带 source；0.7.1 · #260 M4）",
+        payload_fields=_CUSTOM_FIELD_CHANGED_PAYLOAD,
+    ),
+    EventType(
+        action="task.custom_field_changed",
+        resource_type=RESOURCE_TYPE_TASK,
+        description="Task 自定义字段值变更（set / clear，payload 带 source；0.7.1 · #260 M4）",
+        payload_fields=_CUSTOM_FIELD_CHANGED_PAYLOAD,
     ),
 )
 
