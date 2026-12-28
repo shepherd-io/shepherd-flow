@@ -1,6 +1,6 @@
-"""主张验证、价值评分与「确定性检查优先」 · Evidence review (#134 · M2).
+"""主张验证、价值评分、归属判定与「比较后再写」 · Evidence review (#134 · M2 + M3).
 
-``docs/design/learning-review-evidence.md`` §4 / §5 / §6 判定顺序的**第一优先项** / §十一 M2。
+``docs/design/learning-review-evidence.md`` §4 / §5 / §6 / §7 / §十一 M2–M3。
 输入是「信号 + 主张 + 证据引用」，输出是**提案候选**（尚未落库、未进收件箱）：
 
 1. 🔴 **主张拆分**（§4.1）：``preference`` / ``design_intent``（人想要什么）与 ``behavioral``
@@ -20,10 +20,18 @@
    之前，``provisional`` 的证据质量维度封顶；缺证据（行为断言无任何证据引用）⇒ **不出提案**
    （分数不能补偿）。**确定性检查优先**：能被 preflight / 回归测试可靠防住的失败 ⇒
    ``destination=check`` 优先。
+6. 🔴 **归属判定**（§6，M3）：稳定引用 ``ref`` 六种形态解析 / 校验（``memory:`` / ``skill:`` /
+   ``kb:`` / ``task:`` / ``check:`` / ``proposal:``）；``destination`` 判定顺序
+   （check → task_record → skill → memory → kb → none）——**瞬时进度永不进记忆 / 技能**。
+7. 🔴 **比较后再写**（§7，M3）：只搜**调用者可见**材料（本 profile 记忆 / 技能 L3+L2+L1 /
+   已绑定项目 KB / task record / 已存在检查）；空 profile 或无项目绑定 ⇒ 不搜不写（fail closed），
+   跨 profile / 跨项目材料过滤掉，``scope_limited`` 时**不出 create**；六动作闭集
+   （``create`` / ``update`` / ``merge`` / ``reference`` / ``supersede`` / ``decline``）+
+   有界 ``proposed_change`` + ``requires_approval``（L3→L2 / 私有→项目 KB）；
+   共享目的地只带脱敏摘要 + 稳定引用。
 
-边界：归属判定（§6 全表）与「比较后再写」的六动作（§7）由 **M3** 在
-:func:`resolve_destination` / :func:`review` 的 override 之上补齐 —— 本模块只做
-「确定性检查优先」这一条 + 显式 override 透传，不搜索任何资产、不写库。
+边界：本模块只产提案候选，不写库、不改任何长期资产（落库在 M1 的
+:mod:`proposal_store`，接线与收件箱在 M5）。
 
 Design: docs/design/learning-review-evidence.md
 """
@@ -34,7 +42,7 @@ import datetime as _dt
 import math
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,34 +73,64 @@ from .proposal_store import (
 
 __all__ = [
     "CLAIM_INTENT_KINDS",
+    "DECLINE_REASONS",
+    "DESTINATION_ORDER",
+    "EQUIVALENT_THRESHOLD",
     "EVIDENCE_KINDS",
     "EVIDENCE_RESULTS",
+    "PRIVATE_EVIDENCE_KINDS",
+    "PROJECT_SCOPED_DESTINATIONS",
     "RECHECK_TYPES",
+    "REF_KINDS",
+    "SIMILARITY_THRESHOLD",
+    "SKILL_LAYERS",
     "VALUE_DIMENSIONS",
     "VALUE_WEIGHTS",
     "VERIFICATION_RANK",
     "Claim",
     "ClaimReview",
+    "Comparison",
+    "Match",
+    "Ref",
     "ReviewResult",
     "ValueScore",
+    "VisibleIndex",
     "build_candidate",
+    "check_ref_for",
+    "choose_canonical",
     "classify_claim_kind",
+    "collect_visible",
+    "compare",
     "default_value_dims",
     "derive_verification",
     "evidence_quality_score",
+    "find_matches",
+    "infer_destination",
+    "kb_ref",
+    "lexical_similarity",
+    "lexical_tokens",
+    "make_visible_index",
+    "memory_ref",
     "normalize_counterexamples",
     "normalize_evidence",
     "normalize_recheck_condition",
     "normalize_versions",
+    "parse_ref",
     "prefers_deterministic_check",
+    "proposal_ref",
+    "public_evidence_item",
     "rank_proposals",
+    "redact_for_shared",
     "resolve_destination",
     "review",
     "review_claim",
     "score_value",
+    "skill_ref",
     "split_claims",
+    "task_ref",
     "validate_counterexample",
     "validate_evidence_ref",
+    "validate_ref",
 ]
 
 # ── 闭集 · Closed sets（§4）─────────────────────────────────────────────
@@ -1111,6 +1149,7 @@ def review(
     ttl_days: Any = DEFAULT_TTL_DAYS,
     max_suggestions: Any = 3,
     now: float | None = None,
+    index: VisibleIndex | None = None,
 ) -> ReviewResult:
     """一轮证据化复盘：门槛 → 拆主张 → 验证据 → 评分 → 落点 → 排序（纯函数，不写库）.
 
@@ -1122,15 +1161,20 @@ def review(
     "destination"?, "action"?, "value"?, "checkable"?, "check_ref"?, ...}],
     "evidence"?, "counterexamples"?, "versions"?, "recheck_condition"?, ...}``
 
+    ``index``（M3）：调用者可见材料快照（:func:`collect_visible` / :func:`make_visible_index`）。
+    给了 ⇒ 逐条走 :func:`compare`（归属判定 + 六动作 + 审批标记 + 共享目的地脱敏）；
+    不给 ⇒ 行为与 M2 逐字一致（只做确定性检查优先 + 显式 override）。
+
     - 信号不在闭集 / 未达门槛 / 无主张 ⇒ **安静**（进 ``gated``，不出提案）；
     - 行为断言**没有任何证据引用** ⇒ 门在前（进 ``gated``，分数不能补偿）；
-    - 其余逐条 :func:`review_claim` → 评分 → :func:`resolve_destination` →
-      :func:`build_candidate`；``action='decline'`` 进 ``declined``（拒绝也是结果），
-      其余按 :func:`rank_proposals` 取 Top N 进 ``proposals``；超出上限的只记计数。
+    - 其余逐条 :func:`review_claim` → 评分 → :func:`resolve_destination` /
+      :func:`compare` → :func:`build_candidate`；``action='decline'`` 进 ``declined``
+      （拒绝也是结果），其余按 :func:`rank_proposals` 取 Top N 进 ``proposals``；
+      超出上限的只记计数。
     - ``quiet=True`` ⇔ 本轮没有任何提案（``proposals`` / ``declined`` 都空）。
 
     Raises:
-        ProfileScopeError: ``profile_id`` 为空（fail closed）。
+        ProfileScopeError: ``profile_id`` 为空（fail closed）或索引属于别的 profile。
         ValueError: ``source`` / 信号项形状非法。
     """
     pid = clean_profile_id(profile_id)
@@ -1209,21 +1253,72 @@ def review(
             check_ref = str(
                 claim_map.get("check_ref") or signal.get("check_ref") or ""
             ).strip()
-            dest, act = resolve_destination(
-                claim_kind=reviewed.claim_kind,
-                signal_kind=verdict.signal_kind,
-                verification=reviewed.verification,
-                checkable=claim_map.get("checkable", signal.get("checkable")),
-                check_ref=check_ref,
-                override=str(
-                    claim_map.get("destination") or signal.get("destination") or ""
-                ),
-            )
             action_override = str(
                 claim_map.get("action") or signal.get("action") or ""
             ).strip()
-            if action_override:
-                act = _choice("action", action_override, ACTIONS)
+            destination_override = str(
+                claim_map.get("destination") or signal.get("destination") or ""
+            )
+            requested_scope = str(
+                claim_map.get("requested_scope") or signal.get("requested_scope") or ""
+            )
+            proposed_change = str(
+                claim_map.get("proposed_change") or signal.get("proposed_change") or ""
+            )
+            comparison: Comparison | None = None
+            if index is not None:
+                try:
+                    comparison = compare(
+                        profile_id=pid,
+                        review=reviewed,
+                        signal_kind=verdict.signal_kind,
+                        index=index,
+                        destination=destination_override,
+                        action=action_override,
+                        checkable=claim_map.get("checkable", signal.get("checkable")),
+                        check_ref=check_ref,
+                        procedure=claim_map.get("procedure", signal.get("procedure")),
+                        decision_premise=claim_map.get(
+                            "decision_premise", signal.get("decision_premise")
+                        ),
+                        case_based=claim_map.get("case_based", signal.get("case_based")),
+                        transient=claim_map.get("transient", signal.get("transient")),
+                        explicit_remember=bool(
+                            claim_map.get(
+                                "explicit_remember", signal.get("explicit_remember", False)
+                            )
+                        ),
+                        requested_scope=requested_scope,
+                        proposed_change=proposed_change,
+                        summary=str(claim_map.get("summary") or signal.get("summary") or ""),
+                        rationale=str(claim_map.get("rationale") or signal.get("rationale") or ""),
+                        target_ref=str(
+                            claim_map.get("target_ref") or signal.get("target_ref") or ""
+                        ),
+                    )
+                except ProfileScopeError:
+                    raise
+                except ValueError as exc:
+                    gated.append(
+                        {
+                            "signal_kind": verdict.signal_kind,
+                            "reason": "invalid_comparison",
+                            "detail": _clip(str(exc), 160),
+                        }
+                    )
+                    continue
+                dest, act = comparison.destination, comparison.action
+            else:
+                dest, act = resolve_destination(
+                    claim_kind=reviewed.claim_kind,
+                    signal_kind=verdict.signal_kind,
+                    verification=reviewed.verification,
+                    checkable=claim_map.get("checkable", signal.get("checkable")),
+                    check_ref=check_ref,
+                    override=destination_override,
+                )
+                if action_override:
+                    act = _choice("action", action_override, ACTIONS)
             dims: dict[str, Any] = {}
             for layer in (signal.get("value"), claim_map.get("value")):
                 if isinstance(layer, Mapping):
@@ -1236,17 +1331,16 @@ def review(
                     authoritative_evidence=(
                         reviewed.authoritative_supports + reviewed.authoritative_contradicts
                     ),
-                    version_limited=bool(reviewed.versions),
+                    version_limited=bool(comparison.versions if comparison else reviewed.versions),
                 ),
                 **dims,
             }
             scoring = score_value(dims, verification=reviewed.verification)
             rationale = str(claim_map.get("rationale") or signal.get("rationale") or "")
+            if comparison is not None:
+                rationale = comparison.rationale or rationale
             if not rationale:
                 rationale = f"{verdict.signal_kind} · {reviewed.verification} · {dest}"
-            proposed_change = str(
-                claim_map.get("proposed_change") or signal.get("proposed_change") or ""
-            )
             if not proposed_change:
                 if dest == "check":
                     proposed_change = f"add a deterministic check to cover: {reviewed.claim_text}"
@@ -1261,27 +1355,52 @@ def review(
                 action=act,
                 project_id=project_id,
                 source_ref=str(claim_map.get("source_ref") or signal.get("source_ref") or ""),
-                target_ref=str(claim_map.get("target_ref") or signal.get("target_ref") or ""),
-                target_refs=claim_map.get("target_refs") or signal.get("target_refs") or (),
+                target_ref=str(
+                    (comparison.target_ref if comparison else "")
+                    or claim_map.get("target_ref")
+                    or signal.get("target_ref")
+                    or ""
+                ),
+                target_refs=(comparison.target_refs if comparison else ())
+                or claim_map.get("target_refs")
+                or signal.get("target_refs")
+                or (),
                 rationale=rationale,
                 expected_change=str(
                     claim_map.get("expected_change") or signal.get("expected_change") or ""
                 ),
-                proposed_change=proposed_change,
+                proposed_change=(
+                    comparison.proposed_change if comparison is not None else ""
+                )
+                or proposed_change,
                 value=scoring,
                 risk=str(claim_map.get("risk") or signal.get("risk") or "low"),
                 requires_approval=bool(
-                    claim_map.get(
+                    comparison.requires_approval
+                    if comparison is not None
+                    else claim_map.get(
                         "requires_approval", signal.get("requires_approval", False)
                     )
                 ),
-                requested_scope=str(
-                    claim_map.get("requested_scope")
-                    or signal.get("requested_scope")
-                    or "private"
+                requested_scope=(
+                    comparison.requested_scope
+                    if comparison is not None
+                    else str(
+                        claim_map.get("requested_scope")
+                        or signal.get("requested_scope")
+                        or "private"
+                    )
                 ),
             )
             candidate["check_ref"] = check_ref
+            if comparison is not None:
+                if comparison.versions:
+                    candidate["versions"] = dict(comparison.versions)
+                candidate["references"] = list(comparison.references)
+                candidate["scope_limited"] = comparison.scope_limited
+                candidate["approval_kind"] = comparison.approval_kind
+                candidate["sanitized"] = comparison.sanitized
+                candidate["comparison"] = comparison.to_dict()
             if act == "decline":
                 declined.append(candidate)
             else:
@@ -1303,3 +1422,1521 @@ def review(
         quiet=not top and not declined,
         counts=counts,
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# M3 · 归属判定与「比较后再写」（§6 / §7 / §十一 M3）
+# ═══════════════════════════════════════════════════════════════════════
+#
+# 三段式：① 稳定引用 ``ref`` 解析 / 校验（§6 表下六行）；② 四类长期资产 + 一个优先项的
+# ``destination`` 判定（§6 的判定顺序）；③ 只搜**调用者可见**材料的「比较后再写」——
+# 六动作闭集 + ``proposed_change``（有界）+ ``requires_approval``（L3→L2 / 私有→项目 KB）。
+#
+# 硬边界（§7.1 / §8.2）：
+#   - 空 ``profile_id`` ⇒ fail closed（不搜、不写，``scope_limited=True``）；
+#   - 无项目绑定 ⇒ KB 不搜（``decline`` + ``no_project_binding``）；
+#   - 跨 profile / 跨项目材料一律过滤掉（读不到），过滤到过就记 ``scope_limited``；
+#   - ``scope_limited`` 且搜不到等价物 ⇒ **不出 create**（``decline`` + 原因）；
+#   - 共享目的地（``kb`` / ``skill`` 非私有）只带**脱敏摘要 + 稳定引用**，私有证据降级成
+#     ``private:<digest8>`` 引用，不带原文。
+
+#: 稳定引用的种类（闭集）· The only stable ref kinds (§6).
+REF_KINDS: tuple[str, ...] = ("memory", "skill", "kb", "task", "check", "proposal")
+
+#: 技能分层（高优先级在前）· Skill layers, positionally paired with ``resolve_skill_dirs``.
+SKILL_LAYERS: tuple[str, ...] = ("L3-profile", "L2-shared", "L1-builtin", "L1-engine")
+
+#: 只有归属 profile 自己看得见的证据类型 · Evidence kinds that are private to the profile.
+PRIVATE_EVIDENCE_KINDS: tuple[str, ...] = ("memory", "conversation")
+
+#: 私有目的地（不进共享层）· Destinations that stay profile-private by default.
+PROJECT_SCOPED_DESTINATIONS: tuple[str, ...] = ("kb", "task_record")
+
+#: ``decline`` 的原因（闭集）· The only decline reasons (§7.2).
+DECLINE_REASONS: tuple[str, ...] = (
+    "no_evidence",
+    "equivalent_exists",
+    "duplicate",
+    "scope_limited",
+    "no_project_binding",
+    "no_value",
+    "unclear_destination",
+    "not_actionable",
+)
+
+#: 词面匹配门槛（重叠系数，不引向量）· Lexical match thresholds (overlap coefficient).
+SIMILARITY_THRESHOLD = 0.5
+EQUIVALENT_THRESHOLD = 0.75
+
+#: 技能分层排序：canonical 首选共享层（可编辑、受众广），L1 只读排最后。
+_LAYER_RANK: dict[str, int] = {
+    "L2-shared": 0,
+    "L3-profile": 1,
+    "L1-builtin": 2,
+    "L1-engine": 2,
+}
+
+_REF_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_REF_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+_REF_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+_REF_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{0,62}[a-z0-9]$")
+_REF_DIGEST_RE = re.compile(r"^[0-9a-f]{6,64}$")
+_REF_PATH_RE = re.compile(r"^[A-Za-z0-9._/+\-@$]{1,300}$")
+_REF_CHECK_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,120}$")
+
+
+@dataclass(frozen=True)
+class Ref:
+    """解析后的稳定引用 · A parsed stable ref (§6)."""
+
+    kind: str
+    raw: str
+    id: str = ""
+    name: str = ""
+    revision: str = ""
+    project_id: str = ""
+    path: str = ""
+    line: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"kind": self.kind, "raw": self.raw}
+        for key in ("id", "name", "revision", "project_id", "path"):
+            value = getattr(self, key)
+            if value:
+                out[key] = value
+        if self.line is not None:
+            out["line"] = self.line
+        return out
+
+
+def _ref_text(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _check_ref_path(path: Any) -> str:
+    text = _ref_text(path)
+    if not text or not _REF_PATH_RE.match(text):
+        raise ValueError(f"invalid ref path: {path!r}")
+    return text
+
+
+def memory_ref(memory_id: Any) -> str:
+    """``memory:<id>``（同一 profile 内）· Build a memory ref."""
+    text = str(memory_id if memory_id is not None else "").strip()
+    if not _REF_ID_RE.match(text):
+        raise ValueError(f"invalid memory id: {memory_id!r}")
+    return f"memory:{text}"
+
+
+def skill_ref(name: Any, revision_digest: Any) -> str:
+    """``skill:<name>@<revision_digest>`` · Build a skill ref."""
+    skill_name = str(name or "").strip()
+    digest = str(revision_digest or "").strip().lower()
+    if not _REF_SKILL_NAME_RE.match(skill_name):
+        raise ValueError(f"invalid skill name: {name!r}")
+    if not _REF_DIGEST_RE.match(digest):
+        raise ValueError(f"invalid skill revision digest: {revision_digest!r}")
+    return f"skill:{skill_name}@{digest}"
+
+
+def kb_ref(project_id: Any, path: Any, line: Any = None) -> str:
+    """``kb:<project_id>:<path>[:line]`` · Build a KB ref."""
+    project = str(project_id or "").strip()
+    rel_path = str(path or "").strip()
+    if not _REF_PROJECT_RE.match(project):
+        raise ValueError(f"invalid project id: {project_id!r}")
+    if not rel_path or not _REF_PATH_RE.match(rel_path):
+        raise ValueError(f"invalid kb path: {path!r}")
+    if line in (None, ""):
+        return f"kb:{project}:{rel_path}"
+    line_no = _as_int(line, -1)
+    if line_no <= 0:
+        raise ValueError(f"invalid kb line: {line!r}")
+    return f"kb:{project}:{rel_path}:{line_no}"
+
+
+def task_ref(task_id: Any) -> str:
+    """``task:<issue_id>`` / ``task:<task_id>`` · Build a task ref."""
+    text = str(task_id or "").strip()
+    if not _REF_TASK_RE.match(text):
+        raise ValueError(f"invalid task id: {task_id!r}")
+    return f"task:{text}"
+
+
+def check_ref_for(path: Any, name: Any) -> str:
+    """``check:<path>::<test_or_check_name>`` · Build a check ref."""
+    rel_path = _check_ref_path(path)
+    check_name = str(name or "").strip()
+    if not _REF_CHECK_NAME_RE.match(check_name):
+        raise ValueError(f"invalid check name: {name!r}")
+    return f"check:{rel_path}::{check_name}"
+
+
+def proposal_ref(proposal_id: Any) -> str:
+    """``proposal:<id>`` · Build a proposal ref."""
+    text = str(proposal_id if proposal_id is not None else "").strip()
+    if not _REF_ID_RE.match(text):
+        raise ValueError(f"invalid proposal id: {proposal_id!r}")
+    return f"proposal:{text}"
+
+
+def parse_ref(ref: Any) -> Ref:
+    """解析稳定引用（六种闭集形态）· Parse one stable ref.
+
+    Raises:
+        ValueError: 形态非法 / 种类不在闭集 / 缺字段 / 超长。
+    """
+    text = _ref_text(ref)
+    if not text:
+        raise ValueError("ref is required")
+    if len(text) > LIMIT_REF:
+        raise ValueError(f"ref too long: {len(text)} > {LIMIT_REF}")
+    kind, sep, rest = text.partition(":")
+    if not sep:
+        raise ValueError(f"invalid ref (missing kind prefix): {ref!r}")
+    kind = kind.strip().lower()
+    if kind not in REF_KINDS:
+        raise ValueError(f"invalid ref kind: {kind!r} (valid: {', '.join(REF_KINDS)})")
+    if not rest:
+        raise ValueError(f"invalid ref (empty body): {ref!r}")
+    if kind in ("memory", "proposal"):
+        if not _REF_ID_RE.match(rest):
+            raise ValueError(f"invalid {kind} ref id: {ref!r}")
+        return Ref(kind=kind, raw=f"{kind}:{rest}", id=rest)
+    if kind == "task":
+        if not _REF_TASK_RE.match(rest):
+            raise ValueError(f"invalid task ref: {ref!r}")
+        return Ref(kind=kind, raw=f"task:{rest}", id=rest)
+    if kind == "skill":
+        name, at, digest = rest.partition("@")
+        if not at or not digest:
+            raise ValueError(f"skill ref must be skill:<name>@<revision_digest>: {ref!r}")
+        if not _REF_SKILL_NAME_RE.match(name):
+            raise ValueError(f"invalid skill name in ref: {ref!r}")
+        if not _REF_DIGEST_RE.match(digest.lower()):
+            raise ValueError(f"invalid skill revision digest in ref: {ref!r}")
+        return Ref(kind="skill", raw=f"skill:{name}@{digest.lower()}", name=name, revision=digest.lower())
+    if kind == "kb":
+        project, psep, remainder = rest.partition(":")
+        if not psep or not remainder:
+            raise ValueError(f"kb ref must be kb:<project_id>:<path>[:line]: {ref!r}")
+        if not _REF_PROJECT_RE.match(project):
+            raise ValueError(f"invalid project id in kb ref: {ref!r}")
+        rel_path, line = remainder, None
+        head, lsep, tail = remainder.rpartition(":")
+        if lsep and _REF_ID_RE.match(tail):
+            rel_path, line = head, int(tail)
+            if line <= 0:
+                raise ValueError(f"invalid kb line in ref: {ref!r}")
+        if not rel_path or not _REF_PATH_RE.match(rel_path):
+            raise ValueError(f"invalid kb path in ref: {ref!r}")
+        normalized = f"kb:{project}:{rel_path}"
+        if line is not None:
+            normalized += f":{line}"
+        return Ref(kind="kb", raw=normalized, project_id=project, path=rel_path, line=line)
+    # kind == "check"
+    rel_path, csep, name = rest.partition("::")
+    if not csep or not name:
+        raise ValueError(f"check ref must be check:<path>::<name>: {ref!r}")
+    if not _REF_PATH_RE.match(rel_path):
+        raise ValueError(f"invalid check path in ref: {ref!r}")
+    if not _REF_CHECK_NAME_RE.match(name):
+        raise ValueError(f"invalid check name in ref: {ref!r}")
+    return Ref(kind="check", raw=f"check:{rel_path}::{name}", path=rel_path, name=name)
+
+
+def validate_ref(ref: Any) -> str:
+    """校验并归一化一条稳定引用，返回规范化文本 · Validate one stable ref.
+
+    Raises:
+        ValueError: 形态非法（见 :func:`parse_ref`）。
+    """
+    return parse_ref(ref).raw
+
+
+# ── 归属判定（§6 判定顺序）· Destination resolution ───────────────────────
+
+#: 判定顺序（先便宜后昂贵、先确定性后文本）· Judgement order (§6).
+DESTINATION_ORDER: tuple[str, ...] = (
+    "check",
+    "task_record",
+    "skill",
+    "memory",
+    "kb",
+    "none",
+)
+
+#: 可复用程序标记 · Reusable-procedure markers.
+_PROCEDURE_MARKERS: tuple[str, ...] = (
+    "步骤",
+    "流程",
+    "分支",
+    "停止条件",
+    "验证步骤",
+    "复核步骤",
+    "按序",
+    "preflight",
+    "checklist",
+    "step-by-step",
+    "procedure",
+    "workflow",
+    "fallback",
+    "if ",
+    " otherwise",
+)
+_PROCEDURE_SEQUENCE_RE = re.compile(r"先.{1,40}再")
+
+#: 瞬时进度 / 本轮结果标记 · Transient progress markers.
+_TRANSIENT_MARKERS: tuple[str, ...] = (
+    "刚刚",
+    "刚才",
+    "本轮",
+    "本次任务",
+    "这次任务",
+    "当前任务",
+    "进度",
+    "已完成",
+    "已完成一半",
+    "待办",
+    "剩余",
+    "下一步",
+    "in progress",
+    "next step",
+    "currently",
+    "wip",
+    "%",
+)
+
+#: 稳定决策前提标记 · Stable decision-premise markers.
+_PREMISE_MARKERS: tuple[str, ...] = (
+    "偏好",
+    "更喜欢",
+    "不要用",
+    "别再",
+    "以后都",
+    "长期约束",
+    "约定",
+    "一律",
+    "prefer",
+    "always use",
+    "never use",
+    "by convention",
+)
+
+
+def _looks_procedure(text: str) -> bool:
+    low = " ".join(str(text or "").lower().split())
+    if any(marker in low for marker in _PROCEDURE_MARKERS):
+        return True
+    return bool(_PROCEDURE_SEQUENCE_RE.search(low))
+
+
+def _looks_transient(text: str) -> bool:
+    low = " ".join(str(text or "").lower().split())
+    return any(marker in low for marker in _TRANSIENT_MARKERS)
+
+
+def _looks_premise(text: str) -> bool:
+    low = " ".join(str(text or "").lower().split())
+    return any(marker in low for marker in _PREMISE_MARKERS)
+
+
+def infer_destination(
+    *,
+    claim_kind: Any = "behavioral",
+    signal_kind: Any = "correction",
+    verification: Any = "provisional",
+    checkable: Any = None,
+    check_ref: str = "",
+    procedure: Any = None,
+    decision_premise: Any = None,
+    case_based: Any = None,
+    transient: Any = None,
+    text: str = "",
+) -> str:
+    """按 §6 判定顺序定 ``destination`` · Resolve the destination in §6 order.
+
+    判定顺序（先便宜后昂贵、先确定性后文本）::
+
+        ① 能被确定性检查可靠防住？      → check（除非已有等价 check → reference，由 compare 做）
+        ② 只是本轮进度 / 结果？          → task_record（**永不**进记忆 / 技能）
+        ③ 可复用程序（分支 / 停止 / 验证）→ skill
+        ④ 稳定、短、跨回合的前提（意图 / 偏好 / 约定）→ memory
+        ⑤ 案例 / 理由 / 被否决假设 / 证据 → kb
+        ⑥ 以上都不是 / 无价值            → none（decline，留痕）
+
+    ``procedure`` / ``decision_premise`` / ``case_based`` / ``transient`` 显式给出时优先；
+    否则按文本做保守的确定性启发式。``case_based=False`` 是「以上都不是」的显式信号 ⇒ ``none``。
+
+    Raises:
+        ValueError: ``claim_kind`` / ``signal_kind`` / ``verification`` 不在闭集内。
+    """
+    kind = _choice("claim_kind", claim_kind, CLAIM_KINDS)
+    sig = _choice("signal_kind", signal_kind, SIGNAL_KINDS)
+    ver = _choice("verification", verification, VERIFICATION_VALUES)
+    body = str(text or "")
+    if str(check_ref or "").strip():
+        return "check"
+    if kind == "behavioral" and prefers_deterministic_check(
+        signal_kind=sig,
+        verification=ver,
+        checkable=checkable,
+        check_ref=check_ref,
+    ):
+        return "check"
+    is_transient = _looks_transient(body) if transient is None else bool(transient)
+    if is_transient:
+        return "task_record"
+    is_procedure = _looks_procedure(body) if procedure is None else bool(procedure)
+    if is_procedure:
+        return "skill"
+    if kind in CLAIM_INTENT_KINDS:
+        return "memory"
+    is_premise = _looks_premise(body) if decision_premise is None else bool(decision_premise)
+    if is_premise:
+        return "memory"
+    is_case = True if case_based is None else bool(case_based)
+    if not is_case:
+        return "none"
+    if not body.strip():
+        return "none"
+    return "kb"
+
+
+# ── 可见材料索引（§7.1）· Visible index ──────────────────────────────────
+
+
+def _normalize_project_ids(project_ids: Sequence[Any] | None) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in project_ids or ():
+        text = str(raw or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return tuple(out)
+
+
+def _visible_memory_row(row: Mapping[str, Any], profile_id: str) -> dict[str, Any] | None:
+    """本 profile 的一条记忆；别的 profile ⇒ ``None``（读不到）."""
+    owner = clean_profile_id(row.get("profile_id") or row.get("agent_profile"))
+    if owner != profile_id:
+        return None
+    raw_id = row.get("id")
+    if raw_id is None or str(raw_id).strip() == "":
+        return None
+    mem_id = str(raw_id).strip()
+    if not _REF_ID_RE.match(mem_id):
+        return None
+    return {
+        "id": mem_id,
+        "ref": f"memory:{mem_id}",
+        "predicate": str(row.get("predicate") or "").strip()[:120],
+        "object": str(row.get("object") or "").strip()[:200],
+        "text": str(row.get("text") or "").strip()[:300],
+        "scope": str(row.get("scope") or "agent").strip().lower(),
+        "status": str(row.get("status") or "active").strip().lower(),
+    }
+
+
+def _visible_skill_row(row: Mapping[str, Any], profile_id: str) -> dict[str, Any] | None:
+    """本 profile 可见的一条技能（L3 私有 / L2 共享 / L1 内置只读）."""
+    layer = str(row.get("layer") or "").strip()
+    if layer not in SKILL_LAYERS:
+        raise ValueError(f"invalid skill layer: {row.get('layer')!r} (valid: {', '.join(SKILL_LAYERS)})")
+    owner = clean_profile_id(row.get("profile_id"))
+    # 只有 L3 私有层受归属 profile 限制；L2 共享 / L1 内置是各 profile 都能读的只读面
+    if layer == "L3-profile" and owner and owner != profile_id:
+        return None
+    name = str(row.get("name") or "").strip()
+    digest = str(row.get("revision_digest") or row.get("digest") or "").strip().lower()
+    if not name:
+        raise ValueError("skill row requires name")
+    if not _REF_DIGEST_RE.match(digest):
+        raise ValueError(f"skill row {name!r} requires revision_digest")
+    summary = str(row.get("summary") or row.get("description") or "").strip()
+    triggers = [str(item) for item in (row.get("triggers") or ()) if str(item).strip()]
+    steps = [str(item) for item in (row.get("steps") or ()) if str(item).strip()]
+    return {
+        "name": name,
+        "layer": layer,
+        "ref": f"skill:{name}@{digest}",
+        "summary": summary[:300],
+        "triggers": tuple(triggers),
+        "steps": tuple(steps),
+        "revision_digest": digest,
+        "versions": normalize_versions(row.get("versions") or row.get("applicable_versions") or {}),
+        "status": str(row.get("status") or "active").strip().lower(),
+    }
+
+
+def _visible_kb_hit(hit: Mapping[str, Any], project_ids: tuple[str, ...]) -> dict[str, Any] | None:
+    """已绑定项目的一条 KB 命中；别的项目 ⇒ ``None``（跨项目读不到）."""
+    project = str(hit.get("project_id") or "").strip()
+    path = str(hit.get("path") or "").strip()
+    if not project or project not in project_ids or not path:
+        return None
+    line = hit.get("line")
+    line_no = _as_int(line, 0) if line not in (None, "") else 0
+    ref = f"kb:{project}:{path}" + (f":{line_no}" if line_no > 0 else "")
+    return {
+        "project_id": project,
+        "path": path,
+        "line": line_no if line_no > 0 else None,
+        "ref": ref,
+        "text": str(hit.get("text") or hit.get("snippet") or hit.get("title") or "").strip()[:300],
+        "updated_at": hit.get("updated_at") or "",
+    }
+
+
+def _visible_task_row(task: Mapping[str, Any], profile_id: str, project_ids: tuple[str, ...]) -> dict[str, Any] | None:
+    """当前任务 / 已绑定项目的任务记录；其他 ⇒ ``None``."""
+    raw_id = task.get("task_id") or task.get("issue_id") or task.get("id")
+    ref = str(task.get("ref") or "").strip()
+    if not ref:
+        if raw_id in (None, ""):
+            return None
+        ref = f"task:{str(raw_id).strip()}"
+    if not _REF_TASK_RE.match(ref.partition(":")[2]):
+        return None
+    project = str(task.get("project_id") or "").strip()
+    owner = clean_profile_id(task.get("profile_id"))
+    visible = bool(project and project in project_ids) or (not project and owner == profile_id)
+    if not visible:
+        return None
+    return {
+        "task_id": str(raw_id or ref).strip(),
+        "ref": ref,
+        "project_id": project,
+        "text": str(task.get("summary") or task.get("text") or task.get("comment") or "").strip()[:300],
+        "status": str(task.get("status") or "").strip().lower(),
+    }
+
+
+def _visible_check_row(check: Mapping[str, Any]) -> dict[str, Any] | None:
+    """一条可引用的确定性检查（测试 / preflight）."""
+    ref = str(check.get("ref") or "").strip()
+    if not ref:
+        path = check.get("path")
+        name = check.get("name")
+        if not path or not name:
+            return None
+        ref = check_ref_for(path, name)
+    parsed = parse_ref(ref)
+    if parsed.kind != "check":
+        raise ValueError(f"check entry must use a check: ref, got {ref!r}")
+    return {
+        "ref": parsed.raw,
+        "path": parsed.path,
+        "name": parsed.name,
+        "text": str(check.get("summary") or check.get("text") or "").strip()[:300],
+    }
+
+
+@dataclass(frozen=True)
+class VisibleIndex:
+    """调用者可见材料快照（只带引用 + 短摘要，无原文）· Visible materials snapshot."""
+
+    profile_id: str
+    project_ids: tuple[str, ...] = ()
+    memories: tuple[dict[str, Any], ...] = ()
+    skills: tuple[dict[str, Any], ...] = ()
+    kb_hits: tuple[dict[str, Any], ...] = ()
+    tasks: tuple[dict[str, Any], ...] = ()
+    checks: tuple[dict[str, Any], ...] = ()
+    scope_limited: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "profile_id": self.profile_id,
+            "project_ids": list(self.project_ids),
+            "memories": [dict(m) for m in self.memories],
+            "skills": [dict(s) for s in self.skills],
+            "kb_hits": [dict(h) for h in self.kb_hits],
+            "tasks": [dict(t) for t in self.tasks],
+            "checks": [dict(c) for c in self.checks],
+            "scope_limited": self.scope_limited,
+        }
+
+
+def make_visible_index(
+    profile_id: Any,
+    *,
+    project_ids: Sequence[Any] = (),
+    memories: Sequence[Mapping[str, Any]] = (),
+    skills: Sequence[Mapping[str, Any]] = (),
+    kb_hits: Sequence[Mapping[str, Any]] = (),
+    tasks: Sequence[Mapping[str, Any]] = (),
+    checks: Sequence[Mapping[str, Any]] = (),
+    scope_limited: bool = False,
+) -> VisibleIndex:
+    """把原材料行过滤成「调用者可见」索引（纯函数）· Filter rows into a visible index.
+
+    - 空 ``profile_id`` ⇒ 什么都不看得见（``scope_limited=True``，fail closed）；
+    - 记忆 / L3 技能只留本 profile 的；KB 只留已绑定项目的；task 只留已绑定项目 / 本 profile 的；
+    - 过滤掉过任何别处材料 ⇒ ``scope_limited=True``（「可能已有、但对调用者不可见」）。
+    """
+    pid = clean_profile_id(profile_id)
+    if not pid:
+        return VisibleIndex(profile_id="", scope_limited=True)
+    projects = _normalize_project_ids(project_ids)
+    dropped = 0
+    visible_memories: list[dict[str, Any]] = []
+    for row in memories or ():
+        entry = _visible_memory_row(row, pid)
+        if entry is None:
+            dropped += 1
+        else:
+            visible_memories.append(entry)
+    visible_skills: list[dict[str, Any]] = []
+    for row in skills or ():
+        entry = _visible_skill_row(row, pid)
+        if entry is None:
+            dropped += 1
+        else:
+            visible_skills.append(entry)
+    visible_kb: list[dict[str, Any]] = []
+    for hit in kb_hits or ():
+        entry = _visible_kb_hit(hit, projects)
+        if entry is None:
+            dropped += 1
+        else:
+            visible_kb.append(entry)
+    visible_tasks: list[dict[str, Any]] = []
+    for task in tasks or ():
+        entry = _visible_task_row(task, pid, projects)
+        if entry is None:
+            dropped += 1
+        else:
+            visible_tasks.append(entry)
+    visible_checks: list[dict[str, Any]] = []
+    for check in checks or ():
+        entry = _visible_check_row(check)
+        if entry is None:
+            dropped += 1
+        else:
+            visible_checks.append(entry)
+    return VisibleIndex(
+        profile_id=pid,
+        project_ids=projects,
+        memories=tuple(visible_memories),
+        skills=tuple(visible_skills),
+        kb_hits=tuple(visible_kb),
+        tasks=tuple(visible_tasks),
+        checks=tuple(visible_checks),
+        scope_limited=bool(scope_limited) or dropped > 0,
+    )
+
+
+def collect_visible(
+    profile_id: Any,
+    *,
+    query: str = "",
+    project_ids: Sequence[Any] = (),
+    memories: Sequence[Mapping[str, Any]] = (),
+    skills: Sequence[Mapping[str, Any]] = (),
+    kb_hits: Sequence[Mapping[str, Any]] = (),
+    tasks: Sequence[Mapping[str, Any]] = (),
+    checks: Sequence[Mapping[str, Any]] = (),
+    scope_limited: bool = False,
+    searchers: Mapping[str, Callable[[str], Sequence[Mapping[str, Any]]]] | None = None,
+) -> VisibleIndex:
+    """可见搜索：调用方给的行 + 可选 ``searchers`` 回调，统一过 :func:`make_visible_index`.
+
+    ``searchers`` 键闭集 ``memory | skills | kb | tasks | checks``，签名 ``fn(query) -> rows``。
+    **空 profile ⇒ 一个 searcher 都不调**（fail closed）；**无项目绑定 ⇒
+    ``kb`` / ``tasks`` / ``checks`` 的 searcher 不调**（不搜不写）。
+    """
+    pid = clean_profile_id(profile_id)
+    if not pid:
+        return VisibleIndex(profile_id="", scope_limited=True)
+    projects = _normalize_project_ids(project_ids)
+    extra_memories = list(memories or ())
+    extra_skills = list(skills or ())
+    extra_kb = list(kb_hits or ())
+    extra_tasks = list(tasks or ())
+    extra_checks = list(checks or ())
+    hooks = dict(searchers or {})
+    unknown = set(hooks) - {"memory", "skills", "kb", "tasks", "checks"}
+    if unknown:
+        raise ValueError(f"unknown searcher(s): {', '.join(sorted(unknown))}")
+    if "memory" in hooks:
+        extra_memories.extend(hooks["memory"](query) or ())
+    if "skills" in hooks:
+        extra_skills.extend(hooks["skills"](query) or ())
+    if projects:
+        if "kb" in hooks:
+            extra_kb.extend(hooks["kb"](query) or ())
+        if "tasks" in hooks:
+            extra_tasks.extend(hooks["tasks"](query) or ())
+        if "checks" in hooks:
+            extra_checks.extend(hooks["checks"](query) or ())
+    return make_visible_index(
+        pid,
+        project_ids=projects,
+        memories=extra_memories,
+        skills=extra_skills,
+        kb_hits=extra_kb,
+        tasks=extra_tasks,
+        checks=extra_checks,
+        scope_limited=scope_limited,
+    )
+
+
+# ── 词面匹配（廉价、不引向量 / 不引新依赖）· Lexical matching ─────────────
+
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_\-]{1,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+_LEXICAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "you", "your", "this", "that", "are", "was",
+        "were", "not", "but", "into", "from", "have", "has", "had", "will", "shall",
+        "should", "can", "could", "then", "than", "them", "they", "its", "our",
+        "out", "use", "using", "when", "what", "which", "who", "how", "all", "any",
+        "each", "one", "two", "via", "per", "no", "yes", "过", "的",
+    }
+)
+
+_CJK_STOP_BIGRAMS: frozenset[str] = frozenset(
+    {
+        "我们", "你们", "他们", "这个", "那个", "一个", "以及", "或者", "但是",
+        "如果", "因为", "所以", "可以", "需要", "应该", "已经", "还是", "并且",
+        "然后", "就是", "不是", "没有", "什么", "怎么", "这样", "那样",
+    }
+)
+
+
+def lexical_tokens(text: Any) -> frozenset[str]:
+    """词面 token 集：ASCII 词 + 中文二元组（不保留原文，只作匹配）."""
+    raw = str(text or "").lower()
+    tokens: set[str] = set()
+    for tok in _ASCII_TOKEN_RE.findall(raw):
+        if tok not in _LEXICAL_STOPWORDS:
+            tokens.add(tok)
+    for run in _CJK_RUN_RE.findall(raw):
+        if len(run) == 1:
+            tokens.add(run)
+            continue
+        for i in range(len(run) - 1):
+            bigram = run[i : i + 2]
+            if bigram not in _CJK_STOP_BIGRAMS:
+                tokens.add(bigram)
+    return frozenset(tokens)
+
+
+def lexical_similarity(left: Any, right: Any) -> float:
+    """词面重叠系数（``|A∩B| / min(|A|,|B|)``）· Overlap coefficient, cheap and deterministic."""
+    a = left if isinstance(left, frozenset) else lexical_tokens(left)
+    b = right if isinstance(right, frozenset) else lexical_tokens(right)
+    if not a or not b:
+        return 0.0
+    overlap = len(a & b)
+    if not overlap:
+        return 0.0
+    return round(overlap / min(len(a), len(b)), 4)
+
+
+def _skill_entry_text(row: Mapping[str, Any]) -> str:
+    parts = [
+        str(row.get("name") or "").replace("-", " "),
+        str(row.get("summary") or ""),
+        " ".join(str(item) for item in (row.get("triggers") or ())),
+        " ".join(str(item) for item in (row.get("steps") or ())),
+    ]
+    return " ".join(part for part in parts if part)
+
+
+def _memory_entry_text(row: Mapping[str, Any]) -> str:
+    parts = [str(row.get("predicate") or ""), str(row.get("object") or ""), str(row.get("text") or "")]
+    return " ".join(part for part in parts if part)
+
+
+def _kb_entry_text(hit: Mapping[str, Any]) -> str:
+    parts = [str(hit.get("path") or "").replace("/", " ").replace(".md", " "), str(hit.get("text") or "")]
+    return " ".join(part for part in parts if part)
+
+
+def _task_entry_text(task: Mapping[str, Any]) -> str:
+    parts = [str(task.get("ref") or ""), str(task.get("text") or "")]
+    return " ".join(part for part in parts if part)
+
+
+def _check_entry_text(check: Mapping[str, Any]) -> str:
+    parts = [
+        str(check.get("name") or "").replace("_", " ").replace("-", " "),
+        str(check.get("path") or "").replace("/", " "),
+        str(check.get("text") or ""),
+    ]
+    return " ".join(part for part in parts if part)
+
+
+@dataclass(frozen=True)
+class Match:
+    """一条可见材料命中 · One visible-material match."""
+
+    kind: str
+    ref: str
+    score: float
+    name: str = ""
+    layer: str = ""
+    summary: str = ""
+    status: str = "active"
+    versions: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "ref": self.ref,
+            "score": self.score,
+            "name": self.name,
+            "layer": self.layer,
+            "summary": self.summary,
+            "status": self.status,
+            "versions": dict(self.versions),
+        }
+
+
+def _iter_candidates(
+    index: VisibleIndex, kinds: Sequence[str]
+) -> list[tuple[str, str, str, Mapping[str, Any]]]:
+    rows: list[tuple[str, str, str, Mapping[str, Any]]] = []
+    if "memory" in kinds:
+        for row in index.memories:
+            rows.append(("memory", row["ref"], _memory_entry_text(row), row))
+    if "skill" in kinds:
+        for row in index.skills:
+            rows.append(("skill", row["ref"], _skill_entry_text(row), row))
+    if "kb" in kinds:
+        for hit in index.kb_hits:
+            rows.append(("kb", hit["ref"], _kb_entry_text(hit), hit))
+    if "task" in kinds:
+        for task in index.tasks:
+            rows.append(("task", task["ref"], _task_entry_text(task), task))
+    if "check" in kinds:
+        for check in index.checks:
+            rows.append(("check", check["ref"], _check_entry_text(check), check))
+    return rows
+
+
+def find_matches(
+    index: VisibleIndex,
+    *,
+    claim_text: str,
+    kinds: Sequence[str] = ("memory", "skill", "kb", "task", "check"),
+    threshold: float = SIMILARITY_THRESHOLD,
+) -> list[Match]:
+    """在可见材料里找词面近重复（按分数降序）· Lexical near-duplicate search.
+
+    只返回 ``score >= threshold`` 的命中；没有向量、没有新依赖 —— 释义可能漏检
+    （代价是多一条提案，而不是引一个外部依赖，见 §十二）。
+    """
+    if not isinstance(index, VisibleIndex):
+        raise ValueError("index must be a VisibleIndex")  # noqa: TRY004
+    query = lexical_tokens(claim_text)
+    if not query:
+        return []
+    out: list[Match] = []
+    for kind, ref, text, row in _iter_candidates(index, kinds):
+        score = lexical_similarity(query, lexical_tokens(text))
+        if score < threshold:
+            continue
+        if kind == "memory":
+            summary = f"{row.get('predicate') or ''}={row.get('object') or ''}".strip("=")
+            out.append(
+                Match(
+                    kind="memory",
+                    ref=ref,
+                    score=score,
+                    name=str(row.get("predicate") or ""),
+                    summary=_clip(summary, 120),
+                    status=str(row.get("status") or "active"),
+                )
+            )
+        elif kind == "skill":
+            out.append(
+                Match(
+                    kind="skill",
+                    ref=ref,
+                    score=score,
+                    name=str(row.get("name") or ""),
+                    layer=str(row.get("layer") or ""),
+                    summary=_clip(str(row.get("summary") or ""), 120),
+                    status=str(row.get("status") or "active"),
+                    versions=dict(row.get("versions") or {}),
+                )
+            )
+        elif kind == "kb":
+            out.append(
+                Match(
+                    kind="kb",
+                    ref=ref,
+                    score=score,
+                    name=str(row.get("path") or ""),
+                    summary=_clip(f"{row.get('path')}:{row.get('line') or 1}", 120),
+                    status="active",
+                )
+            )
+        elif kind == "task":
+            out.append(
+                Match(
+                    kind="task",
+                    ref=ref,
+                    score=score,
+                    name=str(row.get("task_id") or ""),
+                    summary=_clip(str(row.get("text") or ""), 120),
+                    status=str(row.get("status") or "active"),
+                )
+            )
+        else:  # check
+            out.append(
+                Match(
+                    kind="check",
+                    ref=ref,
+                    score=score,
+                    name=str(row.get("name") or ""),
+                    summary=_clip(str(row.get("text") or ""), 120),
+                    status="active",
+                )
+            )
+    out.sort(key=lambda item: (-item.score, REF_KINDS.index(item.kind) if item.kind in REF_KINDS else 9, item.ref))
+    return out
+
+
+def _canonical_key(match: Match) -> tuple[Any, ...]:
+    """canonical 选择序：通用（无版本限定）优先 → 共享层优先 → 高分 → 引用字典序."""
+    return (
+        1 if match.versions else 0,
+        _LAYER_RANK.get(match.layer, 9),
+        -match.score,
+        match.ref,
+    )
+
+
+def choose_canonical(matches: Sequence[Match]) -> tuple[Match, list[Match]]:
+    """挑 canonical 与「改为引用 / 待合并」的其余项 · Pick the canonical match."""
+    ordered = sorted(matches, key=_canonical_key)
+    if not ordered:
+        raise ValueError("choose_canonical requires at least one match")
+    return ordered[0], ordered[1:]
+
+
+# ── 共享目的地脱敏（§8.2）· Redaction for shared destinations ────────────
+
+_FENCE_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
+_LONG_EXCERPT_RE = re.compile(r"「[^」]{40,}」|“[^”]{40,}”")
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"sk-[A-Za-z0-9_\-]{6,}"), "<secret>"),
+    (
+        re.compile(r"(?i)\b(bearer|token|secret|password|passwd|api[_-]?key)\b\s*[:=]\s*\S+"),
+        r"\1=<redacted>",
+    ),
+    (re.compile(r"\b[A-Fa-f0-9]{24,}\b"), "<hex>"),
+    (re.compile(r"\b[A-Za-z0-9+/]{32,}={0,2}"), "<token>"),
+)
+
+
+def redact_for_shared(text: Any) -> str:
+    """把一段文本脱敏成「可进共享目的地」的摘要（去代码块 / 长引用 / 密钥形态）."""
+    raw = _FENCE_RE.sub(" ", str(text or ""))
+    raw = _LONG_EXCERPT_RE.sub("<excerpt>", raw)
+    for pattern, replacement in _SECRET_PATTERNS:
+        raw = pattern.sub(replacement, raw)
+    return _clip(" ".join(raw.split()), LIMIT_PROPOSED_CHANGE)
+
+
+def public_evidence_item(ref: Mapping[str, Any]) -> dict[str, Any]:
+    """共享目的地用的证据条：只留引用 + 摘要，私有证据降级成 ``private:<digest8>``."""
+    kind = str(ref.get("kind") or "")
+    digest = str(ref.get("digest") or "")[:200]
+    item: dict[str, Any] = {
+        "kind": kind,
+        "result": str(ref.get("result") or "inconclusive"),
+        "authoritative": bool(ref.get("authoritative")),
+        "digest": digest,
+    }
+    observed_at = ref.get("observed_at")
+    if observed_at:
+        item["observed_at"] = str(observed_at)
+    version = ref.get("version")
+    if isinstance(version, Mapping) and version:
+        item["version"] = dict(version)
+    if kind in PRIVATE_EVIDENCE_KINDS:
+        item["kind"] = "private"
+        item["ref"] = f"private:{digest[:8]}"
+        return item
+    item["ref"] = str(ref.get("ref") or "")[:LIMIT_REF]
+    if kind == "command":
+        item["operation"] = str(ref.get("operation") or "")[:LIMIT_REF]
+        item["exit_code"] = ref.get("exit_code")
+    return item
+
+
+def _approval_requirement(
+    destination: str,
+    requested_scope: str,
+    evidence: Sequence[Mapping[str, Any]],
+) -> tuple[bool, str]:
+    """扩权必须明示（§7.2 / I6）：返回 ``(requires_approval, approval_kind)``."""
+    has_private = any(str(ref.get("kind") or "") in PRIVATE_EVIDENCE_KINDS for ref in evidence or ())
+    if destination == "skill" and requested_scope in ("shared", "project"):
+        return True, "skill_promotion"  # L3 → L2：owner 显式审批
+    if destination == "kb" and (requested_scope in ("project", "shared") or has_private):
+        return True, "kb_inbox"  # 私有 → 项目 KB：KB 收件箱 + 整理者
+    if requested_scope == "shared":
+        return True, "shared_layer"  # 共享层不在本通道开口子
+    if requested_scope == "audit":
+        return True, "platform_admin"
+    return False, ""
+
+
+# ── 比较结论 · Comparison result ─────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """「比较后再写」的结论 · The outcome of compare-then-write (§7)."""
+
+    action: str
+    destination: str
+    target_ref: str
+    target_refs: tuple[str, ...]
+    references: tuple[str, ...]
+    rationale: str
+    proposed_change: str
+    requires_approval: bool
+    approval_kind: str
+    requested_scope: str
+    scope_limited: bool
+    reason: str
+    versions: dict[str, str]
+    matches: tuple[Match, ...]
+    sanitized: bool
+    shared: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "destination": self.destination,
+            "target_ref": self.target_ref,
+            "target_refs": list(self.target_refs),
+            "references": list(self.references),
+            "rationale": self.rationale,
+            "proposed_change": self.proposed_change,
+            "requires_approval": self.requires_approval,
+            "approval_kind": self.approval_kind,
+            "requested_scope": self.requested_scope,
+            "scope_limited": self.scope_limited,
+            "reason": self.reason,
+            "versions": dict(self.versions),
+            "matches": [match.to_dict() for match in self.matches],
+            "sanitized": self.sanitized,
+            "shared": dict(self.shared),
+        }
+
+
+def _scope_for(destination: str, requested_scope: Any) -> str:
+    text = str(requested_scope or "").strip().lower()
+    if text:
+        return _choice("requested_scope", text, SCOPES)
+    return "project" if destination in PROJECT_SCOPED_DESTINATIONS else "private"
+
+
+def _finish_comparison(
+    *,
+    review: ClaimReview,
+    destination: str,
+    action: str,
+    requested_scope: str,
+    scope_limited: bool,
+    target_ref: str = "",
+    target_refs: Sequence[str] = (),
+    references: Sequence[str] = (),
+    rationale: str,
+    proposed_change: str = "",
+    reason: str = "",
+    versions: Mapping[str, str] | None = None,
+    matches: Sequence[Match] = (),
+    summary: str = "",
+) -> Comparison:
+    """收口一条比较结论（有界截断 + 审批标记 + 共享目的地脱敏）."""
+    dest = _choice("destination", destination, DESTINATIONS)
+    act = _choice("action", action, ACTIONS)
+    scope = _choice("requested_scope", requested_scope, SCOPES)
+    requires_approval, approval_kind = _approval_requirement(dest, scope, review.evidence)
+    if act == "decline":
+        # 拒绝不产生任何写入 ⇒ 没有要批的扩权
+        requires_approval, approval_kind = False, ""
+    change = _clip(proposed_change, LIMIT_PROPOSED_CHANGE)
+    why = _clip(rationale, LIMIT_RATIONALE)
+    shared_payload: dict[str, Any] = {}
+    sanitized = False
+    shared_destination = (
+        act != "decline"
+        and dest in ("kb", "skill")
+        and (requires_approval or scope in ("project", "shared"))
+    )
+    if shared_destination:
+        sanitized = True
+        basis = summary or change or review.claim_text
+        change = redact_for_shared(change) if change else ""
+        why = redact_for_shared(why)
+        shared_payload = {
+            "summary": redact_for_shared(basis),
+            "evidence": [public_evidence_item(ref) for ref in review.evidence],
+            "refs": [ref for ref in [target_ref, *target_refs] if ref],
+            "versions": dict(versions or {}),
+        }
+    return Comparison(
+        action=act,
+        destination=dest,
+        target_ref=_clip(str(target_ref or ""), LIMIT_REF),
+        target_refs=tuple(str(ref) for ref in target_refs if ref),
+        references=tuple(str(ref) for ref in references if ref),
+        rationale=why,
+        proposed_change=change,
+        requires_approval=requires_approval,
+        approval_kind=approval_kind,
+        requested_scope=scope,
+        scope_limited=bool(scope_limited),
+        reason=str(reason or ""),
+        versions=dict(versions or {}),
+        matches=tuple(matches),
+        sanitized=sanitized,
+        shared=shared_payload,
+    )
+
+
+def compare(
+    *,
+    profile_id: Any,
+    review: ClaimReview | Mapping[str, Any],
+    signal_kind: Any,
+    index: VisibleIndex | None = None,
+    destination: str = "",
+    action: str = "",
+    checkable: Any = None,
+    check_ref: str = "",
+    procedure: Any = None,
+    decision_premise: Any = None,
+    case_based: Any = None,
+    transient: Any = None,
+    explicit_remember: bool = False,
+    requested_scope: str = "",
+    proposed_change: str = "",
+    summary: str = "",
+    rationale: str = "",
+    target_ref: str = "",
+) -> Comparison:
+    """比较可见材料后选六动作之一（§7.2 / §7.3）· Compare visible materials, then decide.
+
+    规则（§7.3 比较优先级）::
+
+        ① 同一条程序已有 canonical skill？ → merge / update / reference（绝不 create 第二份）
+        ② 已有等价的确定性检查？            → reference / update（比记忆更可靠）
+        ③ 已有资产被新证据证伪？            → supersede / update
+        ④ 与现有资产不冲突、归属清楚？      → create（或按 §6 判定为 none → decline）
+        ⑤ 只是重复 / 可见性受限 / 无证据？  → decline（带闭集原因）
+
+    ``scope_limited=True`` 且搜不到等价物 ⇒ **不出 create**（decline + ``scope_limited``）。
+
+    Raises:
+        ProfileScopeError: ``profile_id`` 为空 / 索引属于别的 profile（跨 profile 读被拒）。
+        ValueError: 闭集字段 / 引用形态非法。
+    """
+    pid = clean_profile_id(profile_id)
+    if not pid:
+        raise ProfileScopeError("profile_id is required to compare visible materials")
+    if isinstance(review, Mapping):
+        review = _coerce_review_map(review)
+    if not isinstance(review, ClaimReview):
+        raise ValueError("review must be a ClaimReview")  # noqa: TRY004
+    sig = _choice("signal_kind", signal_kind, SIGNAL_KINDS)
+    idx = index if index is not None else VisibleIndex(profile_id=pid)
+    if not isinstance(idx, VisibleIndex):
+        raise ValueError("index must be a VisibleIndex")  # noqa: TRY004
+    if idx.profile_id and idx.profile_id != pid:
+        raise ProfileScopeError("visible index belongs to another profile (cross-profile read refused)")
+    if not idx.profile_id:
+        idx = VisibleIndex(profile_id=pid, scope_limited=True)
+    text = review.claim_text
+    explicit_action = str(action or "").strip().lower()
+    if explicit_action:
+        _choice("action", explicit_action, ACTIONS)
+    dest = str(destination or "").strip().lower()
+    if dest:
+        dest = _choice("destination", dest, DESTINATIONS)
+    else:
+        dest = infer_destination(
+            claim_kind=review.claim_kind,
+            signal_kind=sig,
+            verification=review.verification,
+            checkable=checkable,
+            check_ref=check_ref,
+            procedure=procedure,
+            decision_premise=decision_premise,
+            case_based=case_based,
+            transient=transient,
+            text=text,
+        )
+    scope = _scope_for(dest, requested_scope)
+    scope_limited = idx.scope_limited
+    change = str(proposed_change or "").strip()
+    explicit_target = str(target_ref or "").strip()
+    if explicit_target:
+        explicit_target = validate_ref(explicit_target)
+
+    def done(**kwargs: Any) -> Comparison:
+        payload = {
+            "review": review,
+            "destination": dest,
+            "requested_scope": scope,
+            "scope_limited": scope_limited,
+            "rationale": rationale or "",
+            "proposed_change": change,
+        }
+        payload.update(kwargs)
+        if explicit_action:
+            payload["action"] = explicit_action
+        if rationale:
+            payload["rationale"] = rationale
+        if summary:
+            payload["summary"] = summary
+        return _finish_comparison(**payload)
+
+    # 门 0：行为断言没有任何证据引用 ⇒ 门在前（分数不能补偿）
+    if review.claim_kind == "behavioral" and not review.evidence:
+        return done(
+            action="decline",
+            reason="no_evidence",
+            rationale="行为断言没有任何证据引用 —— 不出提案",
+        )
+
+    # 显式「记住 X」：先看可见材料 / 检查是否**已有等价物** ⇒ decline + reference
+    if explicit_remember:
+        equivalents = find_matches(
+            idx, claim_text=text, kinds=("check", "kb", "skill", "memory")
+        )
+        if equivalents and equivalents[0].score >= EQUIVALENT_THRESHOLD:
+            best = equivalents[0]
+            refs = tuple(dict.fromkeys(match.ref for match in equivalents))
+            return done(
+                action="decline",
+                reason="equivalent_exists",
+                target_ref=best.ref,
+                target_refs=refs,
+                references=refs,
+                matches=equivalents,
+                rationale=(
+                    f"用户显式要求记住，但可见材料里已有等价 {best.kind}：{best.ref}"
+                    " —— 改为引用该资产，不新建第二份"
+                ),
+            )
+
+    # ① none：没有值得写的资产（留痕）
+    if dest == "none":
+        return done(
+            action="decline",
+            reason="no_value",
+            rationale="归属判定为 none —— 没有值得写的长期资产，只留决策记录",
+        )
+
+    # ② task_record：瞬时进度 / 本轮结果（永不进记忆或技能）
+    if dest == "task_record":
+        return done(
+            action="create",
+            target_ref=explicit_target,
+            rationale="瞬时进度 / 本轮结果只进 task record —— 不进记忆，也不进技能",
+            proposed_change=change or f"record task progress: {text}",
+        )
+
+    # ③ check：确定性检查优先（已有等价 check ⇒ reference；部分覆盖 ⇒ update）
+    if dest == "check":
+        explicit_check = validate_ref(check_ref) if str(check_ref or "").strip() else ""
+        matches = find_matches(idx, claim_text=text, kinds=("check",))
+        if explicit_check and any(match.ref == explicit_check for match in matches):
+            best = next(match for match in matches if match.ref == explicit_check)
+            return done(
+                action="reference",
+                target_ref=explicit_check,
+                target_refs=(explicit_check,),
+                references=(explicit_check,),
+                matches=matches,
+                rationale=f"等价确定性检查已存在：{explicit_check} —— 改为引用，不新建",
+            )
+        if matches:
+            best = matches[0]
+            refs = tuple(match.ref for match in matches)
+            if best.score >= EQUIVALENT_THRESHOLD:
+                return done(
+                    action="reference",
+                    target_ref=best.ref,
+                    target_refs=refs,
+                    references=(best.ref,),
+                    matches=matches,
+                    rationale=f"已有等价确定性检查 {best.ref} —— 改为引用，不新建",
+                )
+            return done(
+                action="update",
+                target_ref=best.ref,
+                target_refs=refs,
+                matches=matches,
+                rationale=f"已有部分覆盖的检查 {best.ref} —— 补强同一条检查，不新建",
+                proposed_change=change or f"extend check {best.ref}: {text}",
+            )
+        if scope_limited:
+            return done(
+                action="decline",
+                reason="scope_limited",
+                rationale="可见范围内搜不到等价检查，但可能已有对调用者不可见的检查（scope_limited）—— 不出 create",
+            )
+        return done(
+            action="create",
+            target_ref=explicit_target or explicit_check,
+            rationale="可被确定性检查可靠防住 —— 归属 check（优先项）",
+            proposed_change=change or f"add a deterministic check to cover: {text}",
+        )
+
+    # ④ skill：同程序已有 canonical ⇒ merge / update / reference（绝不 create 第二份）
+    if dest == "skill":
+        skill_matches = find_matches(idx, claim_text=text, kinds=("skill",))
+        check_matches = find_matches(idx, claim_text=text, kinds=("check",))
+        if not skill_matches and check_matches and check_matches[0].score >= EQUIVALENT_THRESHOLD:
+            best = check_matches[0]
+            return done(
+                action="reference",
+                target_ref=best.ref,
+                target_refs=(best.ref,),
+                references=(best.ref,),
+                matches=check_matches,
+                rationale=f"等价确定性检查 {best.ref} 已覆盖同一程序 —— 比技能更可靠，改为引用",
+            )
+        if len(skill_matches) >= 2:
+            canonical, others = choose_canonical(skill_matches)
+            variant_versions: dict[str, str] = {}
+            for match in skill_matches:
+                if match.versions:
+                    variant_versions.update(match.versions)
+            refs = tuple(match.ref for match in skill_matches)
+            versions = dict(review.versions) or variant_versions
+            keep = ""
+            if variant_versions and canonical.versions:
+                keep = f"（版本限定保留在 applicable_versions: {variant_versions}）"
+            elif variant_versions:
+                keep = f"（版本特例保留 applicable_versions: {variant_versions}，不扩散为通用规则）"
+            return done(
+                action="merge",
+                target_ref=canonical.ref,
+                target_refs=refs,
+                references=tuple(match.ref for match in others),
+                matches=skill_matches,
+                versions=versions,
+                rationale=(
+                    f"{len(skill_matches)} 个技能描述同一程序 —— 以 {canonical.ref} 为 canonical，"
+                    f"其余改为引用{keep}"
+                ),
+                proposed_change=change
+                or (
+                    f"merge {', '.join(match.ref for match in others)} into {canonical.ref}; "
+                    "merged entries become reference"
+                ),
+            )
+        if skill_matches:
+            best = skill_matches[0]
+            versions = dict(review.versions) or dict(best.versions)
+            if review.verification == "contradicted" or sig == "obsolete_assumption":
+                return done(
+                    action="supersede",
+                    target_ref=best.ref,
+                    target_refs=(best.ref,),
+                    matches=skill_matches,
+                    versions=versions,
+                    rationale=f"{best.ref} 被新证据证伪 / 假设过时 —— 提议取代（保留旧记录）",
+                    proposed_change=change or f"supersede {best.ref} with: {text}",
+                )
+            if best.score >= EQUIVALENT_THRESHOLD and not change:
+                return done(
+                    action="reference",
+                    target_ref=best.ref,
+                    target_refs=(best.ref,),
+                    references=(best.ref,),
+                    matches=skill_matches,
+                    versions=versions,
+                    rationale=f"已有等价技能 {best.ref} —— 改为引用，不新建",
+                )
+            keep = ""
+            if best.versions:
+                keep = f"（保留版本限定 applicable_versions: {best.versions}）"
+            return done(
+                action="update",
+                target_ref=best.ref,
+                target_refs=(best.ref,),
+                matches=skill_matches,
+                versions=versions,
+                rationale=f"已有技能 {best.ref} 需更新 —— 更新同一处 canonical{keep}",
+                proposed_change=change or f"update {best.ref}: {text}",
+            )
+        if scope_limited:
+            return done(
+                action="decline",
+                reason="scope_limited",
+                rationale="可见范围内搜不到等价技能，但可能已有对调用者不可见的技能（scope_limited）—— 不出 create",
+            )
+        return done(
+            action="create",
+            target_ref=explicit_target,
+            rationale="可复用程序（步骤 / 分支 / 停止条件 / 验证）—— 归属 skill 新建",
+            proposed_change=change or f"create skill for: {text}",
+        )
+
+    # ⑤ kb：只对已绑定项目搜；无绑定 ⇒ 不搜不写（fail closed）
+    if dest == "kb":
+        if not idx.project_ids:
+            return done(
+                action="decline",
+                reason="no_project_binding",
+                scope_limited=True,
+                rationale="无已绑定项目 —— KB 不搜不写（fail closed）",
+            )
+        kb_matches = find_matches(idx, claim_text=text, kinds=("kb",))
+        if kb_matches:
+            best = kb_matches[0]
+            refs = tuple(match.ref for match in kb_matches)
+            if review.verification == "contradicted" or sig == "obsolete_assumption":
+                return done(
+                    action="supersede",
+                    target_ref=best.ref,
+                    target_refs=refs,
+                    matches=kb_matches,
+                    rationale=f"KB 条目 {best.ref} 已过时 / 被证伪 —— 提议取代（保留旧记录）",
+                    proposed_change=change or f"supersede {best.ref} with: {text}",
+                )
+            if best.score >= EQUIVALENT_THRESHOLD and not change:
+                return done(
+                    action="reference",
+                    target_ref=best.ref,
+                    target_refs=refs,
+                    references=(best.ref,),
+                    matches=kb_matches,
+                    rationale=f"已有等价 KB 条目 {best.ref} —— 改为引用，不新建",
+                )
+            return done(
+                action="update",
+                target_ref=best.ref,
+                target_refs=refs,
+                matches=kb_matches,
+                rationale=f"已有 KB 条目 {best.ref} 需更新 —— 更新同一处",
+                proposed_change=change or f"update {best.ref}: {text}",
+            )
+        if scope_limited:
+            return done(
+                action="decline",
+                reason="scope_limited",
+                rationale="可见范围内搜不到等价 KB 条目，但可能已有对调用者不可见的内容（scope_limited）—— 不出 create",
+            )
+        return done(
+            action="create",
+            target_ref=explicit_target,
+            rationale="案例 / 理由 / 被否决假设 / 证据 —— 归属已绑定项目的 KB",
+            proposed_change=change or f"add kb note for: {text}",
+        )
+
+    # ⑥ memory：稳定决策前提（含 intent / 偏好）
+    memory_matches = find_matches(idx, claim_text=text, kinds=("memory",))
+    if memory_matches:
+        best = memory_matches[0]
+        refs = tuple(match.ref for match in memory_matches)
+        if best.status in ("superseded", "archived"):
+            if scope_limited:
+                return done(
+                    action="decline",
+                    reason="scope_limited",
+                    matches=memory_matches,
+                    rationale="旧记忆已退役，但可见性受限（scope_limited）—— 不出 create",
+                )
+            return done(
+                action="create",
+                target_ref=explicit_target,
+                matches=memory_matches,
+                rationale=f"旧记忆 {best.ref} 已退役（{best.status}）—— 新建稳定前提",
+                proposed_change=change or f"create memory: {text}",
+            )
+        if review.verification == "contradicted" or sig == "obsolete_assumption":
+            return done(
+                action="supersede",
+                target_ref=best.ref,
+                target_refs=refs,
+                matches=memory_matches,
+                rationale=f"记忆 {best.ref} 被新证据证伪 / 假设过时 —— 提议取代（保留旧记录）",
+                proposed_change=change or f"supersede {best.ref} with: {text}",
+            )
+        if best.score >= EQUIVALENT_THRESHOLD and not change:
+            return done(
+                action="reference",
+                target_ref=best.ref,
+                target_refs=refs,
+                references=(best.ref,),
+                matches=memory_matches,
+                rationale=f"已有等价记忆 {best.ref} —— 改为引用，不新建",
+            )
+        return done(
+            action="update",
+            target_ref=best.ref,
+            target_refs=refs,
+            matches=memory_matches,
+            rationale=f"已有记忆 {best.ref} 需更新 —— 更新同一条，不新建",
+            proposed_change=change or f"update {best.ref}: {text}",
+        )
+    if scope_limited:
+        return done(
+            action="decline",
+            reason="scope_limited",
+            rationale="可见范围内搜不到等价记忆，但可能已有对调用者不可见的条目（scope_limited）—— 不出 create",
+        )
+    return done(
+        action="create",
+        target_ref=explicit_target,
+        rationale="稳定的决策前提（意图 / 偏好 / 约定）—— 归属 memory",
+        proposed_change=change or f"remember: {text}",
+    )
+
+
+def _coerce_review_map(data: Mapping[str, Any]) -> ClaimReview:
+    """把 ``review_claim`` 的字典形态还原成 :class:`ClaimReview`（便于跨进程传递）."""
+    claim_kind = _choice("claim_kind", data.get("claim_kind") or "behavioral", CLAIM_KINDS)
+    text = _clip(str(data.get("claim_text") or data.get("text") or ""), LIMIT_CLAIM_TEXT)
+    if not text:
+        raise ValueError("claim text is required")
+    refs = normalize_evidence(data.get("evidence") or ())
+    cex = normalize_counterexamples(data.get("counterexamples") or ())
+    verification = str(data.get("verification") or "").strip().lower()
+    if verification:
+        verification = _choice("verification", verification, VERIFICATION_VALUES)
+    else:
+        verification = "intent" if claim_kind in CLAIM_INTENT_KINDS else "provisional"
+    assessment = _assess_behavioral(refs, cex)
+    return ClaimReview(
+        claim_kind=claim_kind,
+        claim_text=text,
+        verification=verification,
+        evidence=tuple(dict(ref) for ref in refs),
+        counterexamples=tuple(dict(item) for item in cex),
+        versions=normalize_versions(data.get("versions") or {}),
+        recheck_condition=normalize_recheck_condition(
+            data.get("recheck_condition"),
+            ttl_days=data.get("ttl_days", DEFAULT_TTL_DAYS),
+            required=claim_kind not in CLAIM_INTENT_KINDS,
+        ),
+        implementation_status=str(data.get("implementation_status") or verification),
+        difference=str(data.get("difference") or ""),
+        reasons=tuple(str(item) for item in (data.get("reasons") or ())),
+        authoritative_supports=_as_int(
+            data.get("authoritative_supports"), int(assessment["authoritative_supports"])
+        ),
+        authoritative_contradicts=_as_int(
+            data.get("authoritative_contradicts"), int(assessment["authoritative_contradicts"])
+        ),
+        unresolved_counterexamples=_as_int(
+            data.get("unresolved_counterexamples"), int(assessment["unresolved_counterexamples"])
+        ),
+        is_current_fact=bool(data.get("is_current_fact", verification == "verified")),
+    )
+
