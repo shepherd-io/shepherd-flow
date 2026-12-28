@@ -222,13 +222,13 @@ def test_config_is_parsed_once_then_cached(tmp_path, monkeypatch):
     """同一文件重复取只解析一次（进程内缓存命中的硬证据：数读取次数）。"""
     home = _home(tmp_path, monkeypatch, "alpha", "阿尔法")
     calls: list[Path] = []
-    real = PF._read_yaml
+    real = PF.read_yaml_file
 
     def _counting(path):
         calls.append(Path(path))
         return real(path)
 
-    monkeypatch.setattr(PF, "_read_yaml", _counting)
+    monkeypatch.setattr(PF, "read_yaml_file", _counting)
     assert PF.declared_name("alpha") == "阿尔法"
     assert PF.display_name("alpha") == "阿尔法"
     assert PF.declared_name("alpha") == "阿尔法"
@@ -250,13 +250,13 @@ def test_cache_invalidates_on_touch_only(tmp_path, monkeypatch):
     """同内容但 mtime 变（git checkout / 还原）⇒ 目录键里的 mtime_ns 让它重新解析。"""
     home = _home(tmp_path, monkeypatch, "alpha", "阿尔法")
     calls: list[str] = []
-    real = PF._read_yaml
+    real = PF.read_yaml_file
 
     def _counting(path):
         calls.append(str(path))
         return real(path)
 
-    monkeypatch.setattr(PF, "_read_yaml", _counting)
+    monkeypatch.setattr(PF, "read_yaml_file", _counting)
     assert PF.declared_name("alpha") == "阿尔法"
     cfg = home / "profiles" / "alpha" / "profile.yaml"
     stat = cfg.stat()

@@ -1,4 +1,4 @@
-"""配置读面 · ``shepherd profile get / list / show / registry sync``（本卡验收）.
+"""配置读面 · ``shepherd profile get / list / show / registry rebuild``（本卡验收）.
 
 钉住五件事：
 
@@ -7,8 +7,9 @@
 2. **来源层是真的**：值来自五层合并，`origin` 是最后一层，之前都在 `shadowed[]`
    里且带 `value`；``SHEPHERD_OVERRIDE_*`` 生效时 L4 在最前、L3 进 shadowed。
 3. **`get` 不读 registry**：身份判据是 ``profiles/<id>/profile.yaml`` 存在。
-4. **`list` / `show` 以文件为准**：三区列表、registry orphan、`PROFILE_METADATA_STALE`。
-5. **`registry sync --dry-run` 只打印计划**：不建库、不写行。
+4. **`list` / `show` 以文件为准**：三区列表、索引 orphan（``memory.db::profile_registry``）、
+   `PROFILE_METADATA_STALE`。
+5. **`registry rebuild --dry-run`（缺省）只打印计划**：不建库、不写行。
 6. **旧键别名不说反话**：值来自 ``model.compress_threshold`` 时，新键那一行的
    `value` / `origin` / `deprecated_alias` 都指向旧键那一层；只有旧键 / 只有新键 /
    两者都有 三种态的单测；schema 认得但没写的键不报「键不存在」。
@@ -72,7 +73,7 @@ def home(tmp_path) -> Path:
     (base / "profiles" / "dev-only").mkdir(parents=True)
     (base / "profiles" / "dev-only" / "device_id").write_text("dev-1", encoding="utf-8")
     _dump(base / "shared.yaml", SHARED)
-    _write_registry(
+    _write_index(
         base,
         [
             {
@@ -87,16 +88,19 @@ def home(tmp_path) -> Path:
     return base
 
 
-def _write_registry(base: Path, rows: list[dict]) -> None:
-    base.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(base / "registry.db")
+def _write_index(base: Path, rows: list[dict]) -> None:
+    """写派生索引（``memory.db::profile_registry``）的登记行 · Seed the index snapshot."""
+    db = base / "data" / "memory.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db)
     conn.execute(
         """CREATE TABLE IF NOT EXISTS profile_registry (
                id TEXT PRIMARY KEY, name TEXT NOT NULL, icon TEXT DEFAULT '🐑',
                description TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'draft',
                inherits TEXT DEFAULT 'default', model TEXT NOT NULL,
                gateway_mode TEXT DEFAULT 'shared', created_at TEXT DEFAULT '',
-               updated_at TEXT DEFAULT '', config_hash TEXT, soul_hash TEXT)"""
+               updated_at TEXT DEFAULT '', config_hash TEXT, soul_hash TEXT,
+               capability_domains TEXT)"""
     )
     for row in rows:
         conn.execute(
@@ -269,16 +273,16 @@ def test_list_has_three_sections(home, capsys):
 
 
 def test_list_does_not_create_registry(home, capsys):
-    (home / "registry.db").unlink()
+    (home / "data" / "memory.db").unlink()
     assert profile_cmd.handle_command(
         _ns(profile_action="list", base_dir=str(home))
     ) == 0
     assert "registry orphans（有登记、无配置 · 共 0 个）" in capsys.readouterr().out
-    assert not (home / "registry.db").exists(), "只读命令不得建库"
+    assert not (home / "data" / "memory.db").exists(), "只读命令不得建库"
 
 
 def test_show_uses_yaml_and_flags_stale_registry(home, capsys):
-    _write_registry(
+    _write_index(
         home,
         [{"id": "alpha", "name": "旧名", "status": "active", "model": "old-model"}],
     )
@@ -290,6 +294,7 @@ def test_show_uses_yaml_and_flags_stale_registry(home, capsys):
     assert "模型:        test-model (deepseek)" in captured.out
     assert "PROFILE_METADATA_STALE" in captured.err
     assert "old-model" in captured.err
+    assert "profile registry rebuild" in captured.err  # 指路改 rebuild（sync 已删）
 
 
 def test_show_missing_profile_exits_3(home, capsys):
@@ -301,47 +306,38 @@ def test_show_missing_profile_exits_3(home, capsys):
     assert "orphan" in err
 
 
-# ── 3. registry sync 只打印计划 ────────────────────────────────────
+# ── 3. registry rebuild 缺省只打印计划 ──────────────────────────────
 
 
-def test_registry_sync_dry_run_plans_and_does_not_write(home, capsys):
-    (home / "registry.db").unlink()
+def test_registry_rebuild_dry_run_plans_and_does_not_write(home, capsys):
+    """``rebuild --dry-run``（缺省）：只打印计划，不写一字节、不建归档."""
+    db = home / "data" / "memory.db"
+    before = db.read_bytes()
     assert profile_cmd.handle_command(
-        _ns(profile_action="registry", registry_action="sync", dry_run=True,
+        _ns(profile_action="registry", registry_action="rebuild", apply=False,
             base_dir=str(home))
     ) == 0
     out = capsys.readouterr().out
-    assert "将插入 1 条" in out
-    assert "id=alpha" in out
-    assert not (home / "registry.db").exists(), "dry-run 不得建库"
+    assert "insert=1 update=0 delete=1 capability_purge=0 unreadable=0" in out
+    assert "id=alpha" in out and "ghost" in out
+    assert db.read_bytes() == before, "dry-run 不得写一个字节"
+    assert not (home / "data" / "backups").exists()
 
 
-def test_registry_sync_reports_orphans(home, capsys):
-    # 登记的 alpha 与 ghost：alpha 文件与登记都在 ⇒ 不插；ghost 只有登记 ⇒ orphan
-    _write_registry(
-        home,
-        [
-            {"id": "alpha", "name": "阿尔法", "status": "active", "model": "test-model"},
-            {"id": "ghost", "name": "幽灵", "status": "draft", "model": "ghost-model"},
-        ],
-    )
+def test_registry_rebuild_apply_writes_the_index(home, capsys):
+    """``rebuild --apply`` 是索引的唯一写手：孤儿行被清、真 profile 全部入索引."""
     assert profile_cmd.handle_command(
-        _ns(profile_action="registry", registry_action="sync", dry_run=True,
+        _ns(profile_action="registry", registry_action="rebuild", apply=True,
             base_dir=str(home))
     ) == 0
     out = capsys.readouterr().out
-    assert "orphans 1 条" in out
-    assert "ghost" in out
-    # 文件已有配置且已登记 ⇒ 不再计划插入（只报 orphan）
-    assert "将插入 0 条" in out
-
-
-def test_registry_sync_write_path_is_refused(home, capsys):
-    assert profile_cmd.handle_command(
-        _ns(profile_action="registry", registry_action="sync", dry_run=False,
-            base_dir=str(home))
-    ) == 2
-    assert "未落地" in capsys.readouterr().err
+    assert "inserted=1 updated=0 deleted=1 capability_purged=0" in out
+    conn = sqlite3.connect(home / "data" / "memory.db")
+    try:
+        ids = {row[0] for row in conn.execute("SELECT id FROM profile_registry")}
+    finally:
+        conn.close()
+    assert ids == {"alpha"}
 
 
 # ── 4. 旧键别名（弃用键）在 get 上不说反话 ─────────────────────────

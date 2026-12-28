@@ -149,60 +149,6 @@ class TestMigrationExecution:
         assert 1 in applied
 
 
-class TestMergeRegistry:
-
-    def test_merge_no_registry_file(self, tmp_db, migrations_dir):
-        """9. registry.db 不存在时 merge 返回 0。"""
-        runner = make_runner(tmp_db, migrations_dir)
-        runner.run_all()
-        count = runner.merge_registry_if_exists(
-            "/tmp/nonexistent_registry.db"
-        )
-        assert count == 0
-
-    def test_merge_with_data(self, tmp_db, migrations_dir):
-        """10. 有 registry.db 时正确合并。"""
-        # 先创建 registry.db
-        fd, reg_path = tempfile.mkstemp(suffix=".db")
-        os.close(fd)
-        try:
-            src = sqlite3.connect(reg_path)
-            src.execute("""
-                CREATE TABLE profile_registry (
-                    id TEXT PRIMARY KEY, name TEXT, icon TEXT,
-                    description TEXT, status TEXT, inherits TEXT,
-                    model TEXT, gateway_mode TEXT,
-                    created_at TEXT, updated_at TEXT,
-                    config_hash TEXT, soul_hash TEXT
-                )
-            """)
-            src.execute(
-                "INSERT INTO profile_registry (id, name, model) VALUES (?, ?, ?)",
-                ("test-profile", "Test", "deepseek-v4"),
-            )
-            src.commit()
-            src.close()
-
-            runner = make_runner(tmp_db, migrations_dir)
-            runner.run_all()
-            count = runner.merge_registry_if_exists(reg_path)
-            assert count == 1
-
-            # 验证合并 — 使用 WAL 模式连接
-            conn = sqlite3.connect(tmp_db)
-            conn.execute("PRAGMA journal_mode=WAL")
-            row = conn.execute(
-                "SELECT id, name FROM profile_registry WHERE id = ?",
-                ("test-profile",),
-            ).fetchone()
-            conn.close()
-            assert row is not None
-            assert row[1] == "Test"
-        finally:
-            if os.path.exists(reg_path):
-                os.unlink(reg_path)
-
-
 class TestMigrationContent:
 
     def test_sessions_table_columns(self, tmp_db, migrations_dir):

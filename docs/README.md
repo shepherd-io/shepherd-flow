@@ -113,7 +113,7 @@
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
 | [design/approval-identity.md](design/approval-identity.md) | `src/shepherd/approval/`、`src/shepherd/identity_store.py`、`src/shepherd/gateway/run_feishu.py`、`src/shepherd/gateway/people_lookup.py`、`src/shepherd/tools/project_tool.py`、`src/shepherd/flow/authz.py` |
 | [design/approval-scope.md](design/approval-scope.md) | `src/shepherd/approval/engine.py`、`src/shepherd/security/self_guard.py`、`src/shepherd/approval/adapters.py`、`src/shepherd/gateway/run_feishu.py`、`src/shepherd/approval/guard.py` |
-| [design/profile-registry.md](design/profile-registry.md) | `src/shepherd/profile_files.py`、`src/shepherd/profile_cli/`、`src/shepherd/flow/avatar.py`、`src/shepherd/perception/capability_matrix.py`、`src/shepherd/tools/db_query.py`、`src/shepherd/registry.py`、`src/shepherd/identity.py`、`src/shepherd/config_loader.py`、`src/shepherd/config_schema.py` |
+| [design/profile-registry.md](design/profile-registry.md) | `src/shepherd/profile_files.py`、`src/shepherd/profile_index.py`、`src/shepherd/profile_cli/`、`src/shepherd/flow/avatar.py`、`src/shepherd/perception/capability_matrix.py`、`src/shepherd/tools/db_query.py`、`src/shepherd/identity.py`、`src/shepherd/config_loader.py`、`src/shepherd/config_schema.py` |
 | [design/terminal-alternatives.md](design/terminal-alternatives.md) | `src/shepherd/tools/search_tool.py`、`src/shepherd/tools/tool_limits.py`、`src/shepherd/tools/concurrency.py`、`src/shepherd/tools/tool_policy.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/self_guard.py`、`scripts/tool_visibility_snapshot.py` |
 | [design/learning-review-evidence.md](design/learning-review-evidence.md) | `src/shepherd/learning/`、`src/shepherd/gateway/learning_task.py`、`src/shepherd/gateway/review_agent.py`、`src/shepherd/gateway/review_insight_inbox.py`、`src/shepherd/memory_backend.py`、`src/shepherd/tools/remember.py`、`src/shepherd/knowledge/inbox.py` |
 | [design/adr-stable-id.md](design/adr-stable-id.md) | `scripts/check-docs.sh`、`.github/workflows/docs-check.yml`、`.githooks/pre-push` |
@@ -203,7 +203,7 @@
 | [vertical.md](vertical.md) | `src/shepherd/vertical.py` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/_feishu_bridge.py` |
 | [design/workspace-scratch-lifecycle.md](design/workspace-scratch-lifecycle.md) | `src/shepherd/workspace/`（layout / lifecycle / gate / tool） |
-| 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py`、`src/shepherd/registry.py` |
+| 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py` |
 | 无（原因：来源追踪（return-to-origin）是网关附属能力，暂无独立文档） | `src/shepherd/origin.py` |
 
 **机器校验**：`bash scripts/check-docs.sh` —— A 相对链接零死链 / B 映射完整性（顶层模块未登记即失败） / C 反向指针可解析 / D ADR 条目顺序（倒序累积 · 最新在上）；

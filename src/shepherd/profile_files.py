@@ -99,7 +99,7 @@ class ProfileDir:
         return self.has_config
 
 
-def _read_yaml(path: Path) -> tuple[dict | None, str | None]:
+def read_yaml_file(path: Path) -> tuple[dict | None, str | None]:
     try:
         with open(path, "r", encoding="utf-8") as handle:
             data = yaml.safe_load(handle) or {}
@@ -121,7 +121,7 @@ def scan_dirs(base_dir: str | None = None) -> list[ProfileDir]:
             continue
         cfg_path = entry / PROFILE_CONFIG_NAME
         has_config = cfg_path.is_file()
-        config, error = _read_yaml(cfg_path) if has_config else (None, None)
+        config, error = read_yaml_file(cfg_path) if has_config else (None, None)
         found.append(
             ProfileDir(
                 id=entry.name,
@@ -186,7 +186,7 @@ def _cached_config(path: Path) -> dict[str, Any] | None:
     key = (str(path), stat.st_mtime_ns, stat.st_size)
     if key in _CONFIG_CACHE:
         return _CONFIG_CACHE[key]
-    data, error = _read_yaml(path)
+    data, error = read_yaml_file(path)
     if error:
         logger.debug("profile_files: 读不了 %s：%s", path, error)
     if len(_CONFIG_CACHE) >= _CONFIG_CACHE_MAX:
