@@ -4455,18 +4455,32 @@ def _ensure_audit_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE self_guard_events ADD COLUMN {name} {decl}")
 
 
-def _audit_insert(tool_name: str, target: str, result: GuardResult, decision: str) -> int:
+def _audit_insert(
+    tool_name: str,
+    target: str,
+    result: GuardResult,
+    decision: str,
+    *,
+    matched_override: str | None = None,
+    reason_override: str | None = None,
+) -> int:
     """写一条 self_guard_events · Insert one self_guard_events row.
 
     记录完整审计上下文：谁（operator_profile）× 什么身份（operator_role）+
     什么模式（mode：production / developer）× 目标分类（target_class）× 目标 ×
     原因 × 决策。身份放行（如「开发者模式」改框架源码）**必留痕**。
+
+    0.8.0 · #213：``matched_override`` / ``reason_override`` 给 grant 复用行用
+    （``matched='grant:<grant_id>'``、``reason='grant reused: <pattern_key>'``）——
+    仍然是同一条插入路径，``decision`` 仍是 ``deny|allow|approval`` 闭集。
     """
     db_path = audit_db_path()
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     try:
         _ensure_audit_schema(conn)
+        matched = result.matched if matched_override is None else matched_override
+        reason = result.reason if reason_override is None else reason_override
         cur = conn.execute(
             """INSERT INTO self_guard_events
                (tool_name, target, category, reason, decision, mode, matched,
@@ -4476,10 +4490,10 @@ def _audit_insert(tool_name: str, target: str, result: GuardResult, decision: st
                 tool_name,
                 target[:2000],
                 result.category,
-                result.reason[:1000],
+                reason[:1000],
                 decision or result.decision,
                 result.mode or _actor_mode(),
-                result.matched[:500],
+                matched[:500],
                 result.operator,
                 result.operator_role,
                 result.target_class,
@@ -4501,13 +4515,55 @@ def audit_block(tool_name: str, target: str, result: GuardResult) -> int:
     return _audit_insert(tool_name, target, result, result.decision or "deny")
 
 
-def audit_allow(tool_name: str, target: str, result: GuardResult) -> int:
+def audit_allow(
+    tool_name: str,
+    target: str,
+    result: GuardResult,
+    *,
+    matched: str | None = None,
+    reason: str | None = None,
+) -> int:
     """记录一次「身份放行」事件 · Record an identity-granted pass-through.
 
     管理员改配置 / 开发者模式改框架源码必须留痕（否则「身份放行」成了无痕操作）：
     行内含 operator_profile / operator_role / mode / target_class / target。
+
+    0.8.0 · #213：grant 复用走同一条插入路径（``decision='allow'``、
+    ``matched='grant:<grant_id>'``、``reason='grant reused: <pattern_key>'``）。
     """
-    return _audit_insert(tool_name, target, result, "allow")
+    return _audit_insert(
+        tool_name, target, result, "allow",
+        matched_override=matched, reason_override=reason,
+    )
+
+
+def audit_grant_event(
+    *,
+    matched: str,
+    reason: str,
+    tool_name: str = "approval.grants",
+    target: str = "",
+    decision: str = "allow",
+) -> int:
+    """写一行 grant 审计（降级 / 拒绝授予 / 撤销）· One grant audit row.
+
+    0.8.0 · #213（设计 §7.4）：``decision`` 仍是 ``allow``（本次照批）/ 闭集三值，
+    ``matched='grant_refused:<reason>'`` 或 ``grant_revoked:<grant_id>``。
+    失败不抛（调用方已批的结果不得因为审计缺失而翻转）。
+    """
+    operator, role = _actor_identity()
+    carrier = GuardResult(
+        category="",
+        decision=decision,
+        reason=reason,
+        mode=_actor_mode(),
+        operator=operator,
+        operator_role=role,
+    )
+    return _audit_insert(
+        tool_name, target, carrier, decision,
+        matched_override=matched, reason_override=reason,
+    )
 
 
 def _record_admin_pass(tool_name: str, target: str, result: GuardResult) -> GuardResult:
@@ -4645,6 +4701,88 @@ def approval_requests_suppressed() -> bool:
     return bool(_APPROVAL_REQUESTS_SUPPRESSED.get())
 
 
+def _scope_context(hint: Any) -> dict:
+    """把 :class:`approval.pattern.ScopeHint` 变成 ``context["scope"]``（设计 §3.4 ③）.
+
+    不可记忆 / 判不出来 ⇒ ``{"eligible": False}``（卡片照今天的样子，2 按钮 ·
+    ``once``）。可记忆 ⇒ 闭集字段 + ``session_id`` / ``profile`` op 值 ——
+    ``approval/engine.py::resolve`` 落库前会再判一次 ``eligible``（伪造 scope 不生效）。
+    """
+    if hint is None:
+        return {"eligible": False}
+    return {
+        "eligible": True,
+        "pattern_key": hint.pattern_key,
+        "pattern_label": hint.pattern_label,
+        "category": str(hint.pattern_key).split("|", 1)[0],
+        "verb": hint.verb,
+        "form": hint.form,
+        "target": hint.target,
+        "evidence": hint.evidence,
+        "session_id": hint.session_id,
+        "profile": hint.profile,
+    }
+
+
+def _grant_covers(
+    hint: Any,
+    *,
+    tool_name: str,
+    command: str,
+    action: str,
+    target: str,
+    requester: str,
+    chat_id: str,
+    context: dict,
+    result: GuardResult,
+) -> bool:
+    """查 grant；命中 ⇒ ``record_grant_covered`` + ``audit_allow(matched='grant:<id>')``.
+
+    0.8.0 · #213（设计 §3.4 ④⑤ / §10.1）：只在「已经走到审批这一步」的请求上调用
+    （``allow`` / ``deny`` 两档永不查 grant · I2；``suppress_approval_requests()``
+    作用域在调用前已直接拒，同样不查 grant）。
+    - 读不到 / 库坏 / 缺表 ⇒ 当「没有 grant」照常发卡（**绝不**因为读不到而放行）。
+    - 写审计行失败 ⇒ 照常放行（已经命中有效授权，审计缺失不翻转判定）。
+    """
+    from ..approval import grants as _grants
+
+    try:
+        grant = _grants.lookup(hint.profile, hint.pattern_key, hint.session_id)
+    except Exception as exc:  # noqa: BLE001 - §10.1 读失败 ⇒ 当没有 grant
+        print(f"[approval-grants] read failed — asking as usual: {exc}", flush=True)
+        return False
+    if grant is None:
+        return False
+    try:
+        _engine.record_grant_covered(
+            action,
+            target,
+            grant=grant,
+            risk_level="P0",
+            requester=requester,
+            chat_id=chat_id,
+            context=context,
+        )
+    except Exception as exc:  # noqa: BLE001 - 记不上账 ⇒ 照常发卡（fail-closed 到问人）
+        print(f"[approval-grants] record failed — asking as usual: {exc}", flush=True)
+        return False
+    try:
+        audit_allow(
+            tool_name,
+            command,
+            result,
+            matched=f"grant:{grant.grant_id}",
+            reason=f"grant reused: {grant.pattern_key}",
+        )
+    except Exception as exc:  # noqa: BLE001 - 审计失败不翻转已命中授权的判定
+        print(f"[self_guard] ⚠️ grant audit failed: {exc}", flush=True)
+    print(
+        f"[self_guard] grant reused: {grant.grant_id} ({grant.scope}) {grant.pattern_key}",
+        flush=True,
+    )
+    return True
+
+
 async def request_code_modify_approval(
     tool_name: str,
     target: str,
@@ -4655,12 +4793,21 @@ async def request_code_modify_approval(
     触发条件：判据结论为 ``decision="approval"``（框架源码在生产模式 / 人格 SOUL /
     其他保护对象的授权档）—— 与「当时处于什么流程」无关（旧 flow 机制已废弃）。
 
+    0.8.0 · #213（审批作用域 · docs/design/approval-scope.md §3.4）：
+      ③ 算 scope hint（``approval.pattern.derive_scope_hint``）⇒ 写进
+         ``context["scope"]``（不可记忆 ⇒ ``{"eligible": False}``）。
+      ④ 可记忆 ⇒ 查 grant（session → always）；命中 ⇒ ⑤ 不等待、不发卡。
+      ⑤ 命中 ⇒ ``record_grant_covered``（审批行 ``decided_by='grant:<id>'``）+ 一行
+         ``self_guard_events``（``decision='allow'``、``matched='grant:<id>'``）⇒ True。
+      ⑥ 没命中 ⇒ 照常发卡（按钮 / 作用域选择由适配器决定 · M3）。
+
     Returns: 是否批准执行（拒绝/超时 → False，fail-closed）。
     """
     from ..approval.guard import approval_guard
 
     if approval_requests_suppressed():
         # 子智能体作用域：不等待人类输入（可恢复失败）—— 不发卡、不轮询、直接拒。
+        # 0.8.0 · #213：这里也**不查 grant**（grant 不得越过这道 fail-closed 闸门）。
         print(
             "[self_guard] approval requests suppressed in this scope — denied (fail-closed)",
             flush=True,
@@ -4673,24 +4820,55 @@ async def request_code_modify_approval(
 
     chat_id = session_chat_id()
     mode = result.mode or _actor_mode()
+    action = approval_action_name(result)
+    requester = session_agent_profile() or "agent:unknown"
     approved = False
+
+    context: dict[str, Any] = {
+        "tool": tool_name,
+        "category": result.category,
+        "mode": mode,
+        "operator": result.operator,
+        "operator_role": result.operator_role,
+        "target_class": result.target_class,
+        "reason": result.reason[:300],
+    }
+
+    # ③ 模式键与可记忆判定（纯函数 + fail-closed：判不出来 ⇒ 今天的行为，两按钮）。
+    hint: Any = None
+    try:
+        from ..approval.pattern import derive_scope_hint
+
+        hint = derive_scope_hint(tool_name, target, result)
+    except Exception as exc:  # noqa: BLE001 - 作用域逻辑抛错绝不能放行或卡死
+        print(f"[self_guard] scope hint failed — once only: {exc}", flush=True)
+        hint = None
+    context["scope"] = _scope_context(hint)
+
+    # ④⑤ 查 grant：命中就记账放行（不等待、不发卡）。
+    if hint is not None:
+        if _grant_covers(
+            hint,
+            tool_name=tool_name,
+            command=target,
+            action=action,
+            target=f"{tool_name}: {target}",
+            requester=requester,
+            chat_id=chat_id,
+            context=context,
+            result=result,
+        ):
+            return True
+
     async with approval_guard(
-        action=approval_action_name(result),
+        action=action,
         # 目标**落全长**：截断发生在写入侧就再也找不回来（审批人看不到长命令的
         # 关键尾部参数 ⇒ 只能盲批）。展示层的截断由适配器负责，且必须**明说**。
         target=f"{tool_name}: {target}",
         risk_level="P0",
-        requester=session_agent_profile() or "agent:unknown",
+        requester=requester,
         chat_id=chat_id,
-        context={
-            "tool": tool_name,
-            "category": result.category,
-            "mode": mode,
-            "operator": result.operator,
-            "operator_role": result.operator_role,
-            "target_class": result.target_class,
-            "reason": result.reason[:300],
-        },
+        context=context,
         timeout=APPROVAL_TTL_SECONDS,
         engine=_engine,
         adapter=_adapter,

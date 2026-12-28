@@ -80,6 +80,8 @@ REQUIRED_LATEST_TABLES = {
     # 070 · 0.7.2 · Sprint（时间承诺轴）：Sprint 实体 + Issue ↔ Sprint 成员关系
     "project_sprints",
     "issue_sprints",
+    # 072 · 0.8.0 · #213 M2 · 审批作用域 always 授权表（30 天 TTL、可撤销、不跨 profile）
+    "approval_grants",
 }
 
 #: latest 必须具备的列（迁移 045/048/049/050/051/052/053 等的落点）。
@@ -134,6 +136,8 @@ REQUIRED_LATEST_COLUMNS = {
     ("projects", "sprint_mode"),
     # 071 · 0.8.0 · #405 M1：审批决策人规范人类 uid 快照（'' = 未解析 / 机器键 / 歧义）
     ("approval_requests", "decided_by_uid"),
+    # 072 · 0.8.0 · #213 M2：审批作用域（once / session / always；老行默认 once、不回填）
+    ("approval_requests", "scope"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。
@@ -167,6 +171,8 @@ REQUIRED_LATEST_INDEXES = {
     "idx_is_one_active",
     "idx_is_sprint_active",
     "idx_is_issue_history",
+    # 072 · 0.8.0 · #213 M2 · 审批作用域 always 授权的唯一键
+    "idx_approval_grants_key",
 }
 
 #: 存量业务行——写进两个历史快照，升级后必须原样可读。
@@ -362,6 +368,12 @@ def _assert_seeded_rows_preserved(db_path: str) -> None:
         db_path,
         "SELECT decided_by_uid FROM approval_requests WHERE id = 'apr-upgrade-1'",
     ) == ("",)
+    # 072：存量审批行升级后 scope='once'（默认 = 当时语义，不回填）；授权表为空。
+    assert _row(
+        db_path,
+        "SELECT scope FROM approval_requests WHERE id = 'apr-upgrade-1'",
+    ) == ("once",)
+    assert _row(db_path, "SELECT count(*) FROM approval_grants") == (0,)
     assert _row(
         db_path,
         "SELECT flow, state FROM issue_flow_bindings WHERE issue_id = 'iss-upgrade-1'",

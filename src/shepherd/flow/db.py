@@ -402,6 +402,10 @@ RUNTIME_REQUIRED_TABLES: tuple[str, ...] = (
     # 缺了它「必需列全部就位」判据会在全新库上永远差一列（假红），而不列就会让
     # 老库（表在、列缺）的缺口看不见（假绿）。
     "approval_requests",
+    # 072 · 0.8.0 · #213 · 审批作用域 always 授权表（`approval/grants.py` 建表；
+    # `_ensure_approval_schema` 请引擎自愈时一并落地）。缺表 ⇒ always grant
+    # 查不到（lookup 失败按「没有 grant」照常发卡）—— 缺表判据要能提前看见。
+    "approval_grants",
     # 044 · 子智能体分支与可恢复运行（docs/design/agent-branches.md）
     "agent_branches",
     "agent_runs",
@@ -529,6 +533,12 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #    engine SCHEMA_SQL / _ensure_schema_on / 本行 /
     #    ``migrations/071_approval_decided_by_uid.sql``。
     ("approval_requests", "decided_by_uid", "TEXT NOT NULL DEFAULT ''"),
+    # 072（0.8.0 · #213 · 审批作用域）：人类对这张卡的作用域选择（once / session /
+    # always；老行默认 'once' = 当时语义，不回填）。纯增量列，无 CHECK（合法值由
+    # approval/engine.py::resolve 校验、读侧缺列 / 脏值兜底 once）。
+    # 🔴 表由 ``approval/engine.py`` 建；四处同一 DDL：engine SCHEMA_SQL /
+    #    _ensure_schema_on / 本行 / ``migrations/072_approval_grants.sql``。
+    ("approval_requests", "scope", "TEXT NOT NULL DEFAULT 'once'"),
     # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
     ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
     # 036 · 阶段 3（阶段图的两条非图元数据；存量行默认 = 「无并行批次 / 汇合口径 all」）
@@ -2714,11 +2724,12 @@ def _ensure_agent_branch_schema(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_approval_schema(conn: sqlite3.Connection) -> None:
-    """审批表 + 043 增量列 · Let the approval engine land its own schema.
+    """审批表 + 增量列 + 授权表 · Let the approval engine land its own schema.
 
     ``approval_requests`` 与 flow.db **同库**（:func:`shepherd.paths.get_flow_db_path`），
     但 DDL 住在 ``approval/engine.py`` —— 那里是唯一真源。本函数只**请引擎自愈**
-    （``CREATE TABLE IF NOT EXISTS`` + 补 ``decided_by_name``），不在这里抄第二份
+    （``CREATE TABLE IF NOT EXISTS`` + 补 ``decided_by_name`` / ``decided_by_uid`` /
+    ``scope`` + ``approval_grants`` 表 · #213），不在这里抄第二份
     ``CREATE TABLE``：抄一份就多一个漂移面，且漂移只在生产暴露。
 
     为什么 flow.db 要管这件事：``RUNTIME_REQUIRED_COLUMNS`` 里有
