@@ -44,7 +44,9 @@ __all__ = [
     "clear_session_grants",
     "ensure_schema",
     "forget_session",
+    "grant_usage_by_scope",
     "list_active",
+    "list_by_use_count",
     "lookup",
     "prune",
     "revoke",
@@ -450,6 +452,68 @@ def list_active(
         if own:
             conn.close()
     return [_row_to_grant(row) for row in rows]
+
+
+def list_by_use_count(
+    *,
+    conn: sqlite3.Connection | None = None,
+    db_path: str | None = None,
+) -> list[Grant]:
+    """每条 ``always`` 授权的实际收益（§7.4 第 3 条 SQL）· Every grant by reuse count.
+
+    ``SELECT grant_id, profile_id, pattern_key, use_count, last_used_at
+       FROM approval_grants ORDER BY use_count DESC``
+
+    **不过滤**过期 / 已撤销：收益读数要能看见「这条授权曾经省掉多少张卡」。
+    """
+    own = conn is None
+    if own:
+        conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT * FROM approval_grants "
+            "ORDER BY use_count DESC, granted_at DESC, grant_id DESC"
+        ).fetchall()
+    finally:
+        if own:
+            conn.close()
+    return [_row_to_grant(row) for row in rows]
+
+
+def grant_usage_by_scope(
+    days: int = 7,
+    *,
+    conn: sqlite3.Connection | None = None,
+    db_path: str | None = None,
+    now: datetime | str | None = None,
+) -> dict[str, int]:
+    """被 grant 省掉的卡按作用域计数（§7.4 第 2 条 SQL）· Grant-covered cards by scope.
+
+    ``SELECT scope, COUNT(*) FROM approval_requests
+       WHERE decided_by LIKE 'grant:%' AND created_at >= now - N days
+       GROUP BY scope``
+
+    返回 ``{scope: n}``（只含命中行；窗口内没有覆盖 ⇒ ``{}``）。读的是
+    ``approval_requests`` —— 与授权表同库（flow.db）。``days`` 窗口按**本地时间**
+    字符串比较（与 ``created_at`` 的 ``datetime('now','localtime')`` 同形）。
+    """
+    window = int(days)
+    if window < 0:
+        raise ValueError("days must be >= 0")
+    cutoff = _fmt(_now_dt(now) - timedelta(days=window))
+    own = conn is None
+    if own:
+        conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT scope, COUNT(*) FROM approval_requests "
+            "WHERE decided_by LIKE 'grant:%' AND created_at >= ? GROUP BY scope",
+            (cutoff,),
+        ).fetchall()
+    finally:
+        if own:
+            conn.close()
+    return {str(row[0] or ""): int(row[1] or 0) for row in rows}
 
 
 def prune(

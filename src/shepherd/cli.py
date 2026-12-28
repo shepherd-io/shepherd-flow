@@ -1115,6 +1115,54 @@ def _parse_args():
     a_status.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
     a_status.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
 
+    # approval subcommand —— 审批作用域 grant 运维入口（0.8.0 · #213 · M4）。
+    # 设计 · Design: docs/design/approval-scope.md §7.2 / §7.4。
+    # 只有 always 落库（flow.db::approval_grants）；session 在网关进程内存里（CLI 撤不了）。
+    # 无 HTTP 端点、无 agent 工具 —— 本组命令是**人**的本地入口。
+    approval_parser = subparsers.add_parser(
+        "approval",
+        help="审批作用域授权运维（grants list|revoke|prune|stats）· Approval scope grants",
+    )
+    approval_sub = approval_parser.add_subparsers(dest="approval_action")
+
+    approval_grants = approval_sub.add_parser(
+        "grants", help="审批作用域授权（always）· Approval scope grants"
+    )
+    ag_sub = approval_grants.add_subparsers(dest="grants_action")
+
+    ag_list = ag_sub.add_parser(
+        "list", help="当前有效的 always 授权（未撤销、未过期）· List active grants"
+    )
+    ag_list.add_argument("--profile", default=None, help="只看某个 profile · Filter by profile")
+    ag_list.add_argument(
+        "--json", dest="as_json", action="store_true", help="以 JSON 输出读面 · JSON output"
+    )
+
+    ag_revoke = ag_sub.add_parser(
+        "revoke",
+        help="撤销一条 always 授权（写 revoked_at/revoked_by/reason，不删行）· Revoke a grant",
+    )
+    ag_revoke.add_argument("grant_id", help="授权 id（agr-…）· Grant id")
+    ag_revoke.add_argument("--reason", default="", help="撤销原因（写库并写进审计）· Reason")
+
+    ag_prune = ag_sub.add_parser(
+        "prune", help="显式清理：删 expires_at 早于阈值的行 · Prune long-expired rows"
+    )
+    ag_prune.add_argument(
+        "--older-than", dest="older_than", default="90d",
+        help="阈值，如 90d（默认 90d）· Older-than threshold, e.g. 90d",
+    )
+
+    ag_stats = ag_sub.add_parser(
+        "stats", help="§7.4 可观测读面（作用域计数 / 每条授权收益）· Usage read surface"
+    )
+    ag_stats.add_argument(
+        "--days", type=int, default=7, help="作用域计数窗口天数（默认 7）· Window in days"
+    )
+    ag_stats.add_argument(
+        "--json", dest="as_json", action="store_true", help="以 JSON 输出读面 · JSON output"
+    )
+
     return p.parse_args()
 
 
@@ -4390,6 +4438,232 @@ def _handle_identity_repair_approval_ownership(args) -> int:
     return int(repair.EXIT_OK)
 
 
+def _grant_row_dict(grant) -> dict:
+    """一条 ``always`` 授权的 JSON 读面（列名与 §7.4 第 1 条 SQL 同口径）· JSON row."""
+    return {
+        "grant_id": grant.grant_id,
+        "profile_id": grant.profile_id,
+        "pattern_key": grant.pattern_key,
+        "pattern_label": grant.pattern_label,
+        "category": grant.category,
+        "verb": grant.verb,
+        "form": grant.form,
+        "target": grant.target,
+        "evidence": grant.evidence,
+        "source_approval_id": grant.source_approval_id,
+        "granted_by": grant.granted_by,
+        "granted_by_name": grant.granted_by_name,
+        "granted_by_uid": grant.granted_by_uid,
+        "granted_at": grant.granted_at,
+        "expires_at": grant.expires_at,
+        "revoked_at": grant.revoked_at,
+        "revoked_by": grant.revoked_by,
+        "revoke_reason": grant.revoke_reason,
+        "use_count": int(grant.use_count or 0),
+        "last_used_at": grant.last_used_at,
+    }
+
+
+def _sqlite_table_exists(db_path: str, table: str) -> bool:
+    """只读探针：库里有没有这张表（**不建库、不建表**）· Read-only table probe."""
+    import sqlite3 as _sqlite3
+
+    if not os.path.isfile(db_path):
+        return False
+    conn = _sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row is not None
+
+
+def _parse_day_threshold(raw: Any, *, flag: str = "--older-than") -> int:
+    """解析 ``90d`` / ``90`` 形态的天数阈值 · Parse a day threshold."""
+    text = str(raw if raw is not None else "").strip().lower()
+    if text.endswith("d"):
+        text = text[:-1].strip()
+    if not text:
+        raise ValueError(f"{flag} 需要 <N>d 形式（如 90d）· expected e.g. 90d, got: {raw!r}")
+    try:
+        days = int(text)
+    except ValueError:
+        raise ValueError(
+            f"{flag} 需要 <N>d 形式（如 90d）· expected e.g. 90d, got: {raw!r}"
+        ) from None
+    if days < 0:
+        raise ValueError(f"{flag} 必须 >= 0 · must be >= 0, got: {raw!r}")
+    return days
+
+
+def _handle_approval(args) -> int:
+    """``shepherd approval grants …`` —— 审批作用域授权的运维入口（0.8.0 · #213 · M4）。
+
+    设计 · Design: docs/design/approval-scope.md §7.2 / §7.4。
+
+    只有 ``always`` 落库（``flow.db::approval_grants``）；``session`` 授权在网关进程的
+    内存表里，**CLI 撤不了**（结束会话 / 重启网关 —— 设计 §7.2）。
+
+    - ``grants list [--profile <id>] [--json]``
+      当前有效的 always 授权（未撤销且未过期）—— §7.4 第 1 条 SQL 的读面。
+    - ``grants revoke <grant-id> [--reason <text>]``
+      写 ``revoked_at`` / ``revoked_by``（``cli:<OS user>``，经 ``_operator_identity()``）
+      / ``revoke_reason``，**不物理删行**；成功一行 ``grant_revoked:<id>`` 审计。
+    - ``grants prune --older-than 90d``
+      只删 ``expires_at`` 早于阈值的行，打印删除数。
+    - ``grants stats [--days N] [--json]``
+      §7.4 第 2 / 3 条 SQL 的读面（按作用域的覆盖计数 + 每条授权收益）。
+
+    退出码 · Exit codes: 0 成功 / 1 未命中、库不可读 / 2 参数非法。
+    只读命令在库或表不存在时**不建库、不建表**（报告空读面）。
+    """
+    from .approval import engine as approval_engine
+    from .approval import grants as grants_store
+
+    action = getattr(args, "approval_action", None)
+    sub = getattr(args, "grants_action", None)
+    if action != "grants" or sub not in ("list", "revoke", "prune", "stats"):
+        print(
+            "Error: usage: shepherd approval grants {list|revoke|prune|stats} ...",
+            file=sys.stderr,
+        )
+        return 2
+
+    import sqlite3 as _sqlite3
+
+    db_path = approval_engine.default_db_path()
+
+    try:
+        # ── list ──
+        if sub == "list":
+            profile = (getattr(args, "profile", None) or "").strip() or None
+            items: list = []
+            if _sqlite_table_exists(db_path, "approval_grants"):
+                try:
+                    items = grants_store.list_active(profile, db_path=db_path)
+                except _sqlite3.Error as exc:
+                    print(f"Error: [grants_unreadable] {exc}", file=sys.stderr)
+                    return 1
+            if getattr(args, "as_json", False):
+                print(json.dumps(
+                    [_grant_row_dict(g) for g in items], ensure_ascii=False, indent=2
+                ))
+                return 0
+            if not items:
+                print("(no active approval grants)")
+                return 0
+            print(
+                f"审批作用域授权 · approval grants  profile={profile or '*'}  active={len(items)}"
+            )
+            for g in items:
+                print(
+                    f"  {g.grant_id}  profile={g.profile_id}"
+                    f"  by={g.granted_by_name or g.granted_by or '-'}"
+                    f"  granted_at={g.granted_at or '-'}  expires_at={g.expires_at or '-'}"
+                    f"  use_count={g.use_count}  last_used_at={g.last_used_at or '-'}"
+                )
+                print(f"     {g.pattern_label or '-'} · {g.pattern_key}")
+            return 0
+
+        # ── revoke ──
+        if sub == "revoke":
+            gid = (getattr(args, "grant_id", "") or "").strip()
+            if not gid:
+                print("Error: grant-id is required", file=sys.stderr)
+                return 2
+            reason = (getattr(args, "reason", "") or "").strip()
+            who = _operator_identity()
+            changed = False
+            if _sqlite_table_exists(db_path, "approval_grants"):
+                try:
+                    changed = grants_store.revoke(gid, by=who, reason=reason, db_path=db_path)
+                except _sqlite3.Error as exc:
+                    print(f"Error: [grants_unreadable] {exc}", file=sys.stderr)
+                    return 1
+            if not changed:
+                print(
+                    f"Error: grant not found or already revoked: {gid}", file=sys.stderr
+                )
+                return 1
+            # §7.4 撤销行：decision='allow' + matched='grant_revoked:<id>' +
+            # tool_name='approval.grants'。审计失败不翻转已落库的撤销。
+            try:
+                from .security import self_guard as _sg
+
+                _sg.audit_grant_event(
+                    matched=f"grant_revoked:{gid}",
+                    reason=f"grant revoked by {who}" + (f": {reason}" if reason else ""),
+                    target=gid,
+                )
+            except Exception as exc:  # noqa: BLE001 - 审计缺失不得翻转已提交的撤销
+                print(
+                    f"[approval-grants] audit grant_revoked failed: {exc}",
+                    file=sys.stderr,
+                )
+            print(f"ok revoked {gid}  by={who}  reason={reason or '-'}")
+            return 0
+
+        # ── prune ──
+        if sub == "prune":
+            try:
+                days = _parse_day_threshold(getattr(args, "older_than", "90d"))
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            deleted = 0
+            if _sqlite_table_exists(db_path, "approval_grants"):
+                try:
+                    deleted = grants_store.prune(days, db_path=db_path)
+                except _sqlite3.Error as exc:
+                    print(f"Error: [grants_unreadable] {exc}", file=sys.stderr)
+                    return 1
+            print(f"ok pruned {deleted} row(s)  older-than={days}d")
+            return 0
+
+        # ── stats（§7.4 第 2 / 3 条 SQL 的读面）──
+        days = int(getattr(args, "days", 7) if getattr(args, "days", 7) is not None else 7)
+        if days < 0:
+            print("Error: --days must be >= 0", file=sys.stderr)
+            return 2
+        scope_counts: dict[str, int] = {}
+        grants_by_use: list = []
+        try:
+            if _sqlite_table_exists(db_path, "approval_requests"):
+                scope_counts = grants_store.grant_usage_by_scope(days, db_path=db_path)
+            if _sqlite_table_exists(db_path, "approval_grants"):
+                grants_by_use = grants_store.list_by_use_count(db_path=db_path)
+        except _sqlite3.Error as exc:
+            print(f"Error: [grants_unreadable] {exc}", file=sys.stderr)
+            return 1
+        if getattr(args, "as_json", False):
+            print(json.dumps(
+                {
+                    "window_days": days,
+                    "grant_covered_by_scope": scope_counts,
+                    "grants_by_use_count": [_grant_row_dict(g) for g in grants_by_use],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ))
+            return 0
+        summary = " ".join(f"{k}={v}" for k, v in sorted(scope_counts.items())) or "(none)"
+        print(
+            f"grant 覆盖的卡（近 {days} 天）· grant-covered cards, last {days}d: {summary}"
+        )
+        print(f"always 授权收益 · per-grant reuse  total={len(grants_by_use)}")
+        for g in grants_by_use:
+            print(
+                f"  {g.grant_id}  profile={g.profile_id}  use_count={g.use_count}"
+                f"  last_used_at={g.last_used_at or '-'}  {g.pattern_key}"
+            )
+        return 0
+    except _sqlite3.Error as exc:
+        print(f"Error: [grants_unreadable] {exc}", file=sys.stderr)
+        return 1
+
+
 def _handle_subcommand(args) -> int | None:
     """Handle subcommands that don't need the agent event loop.
 
@@ -4421,6 +4695,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_soul(args)
     if args.command == "workspace":
         return _handle_workspace(args)
+    if args.command == "approval":
+        return _handle_approval(args)
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli
