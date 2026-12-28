@@ -543,7 +543,12 @@ def test_m5_1_three_same_shape_readonly_calls_in_one_session_share_one_card(_env
 
     rows = _request_rows(_env["flow_db"])
     assert len(rows) == 3
-    first = rows[0]
+    # 不取 rows[0]：created_at 是秒级，三次调用常落在同一秒里，而 ORDER BY created_at, id
+    # 的平局项 id 是随机 uuid ⇒ 首行顺序不确定（约 2/3 概率落到 grant: 覆盖行）。
+    # 按 decided_by 定位那一条「首次人工批准」行，并断言它恰好唯一存在。
+    human_rows = [r for r in rows if r["decided_by"] == HUMAN]
+    assert len(human_rows) == 1
+    first = human_rows[0]
     assert first["scope"] == "session" and first["decided_by"] == HUMAN
     covered = [r for r in rows if r["decided_by"].startswith("grant:")]
     assert len(covered) == 2
