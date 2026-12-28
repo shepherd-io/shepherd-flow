@@ -447,6 +447,11 @@ Today: 2026-12-27 (Sun) · Asia/Shanghai (UTC+08:00)
 那是独立的归属梳理任务。运行期先钉住「memory 载体建到 015」这一条实测事实：
 `MEMORY_SCHEMA_MAX` 上调必须与文件头一起改。
 
+> `profile_registry`（`006` 建表、`013` 补 `capability_domains`）住在 `memory.db` 里，
+> 但它是**派生索引**：真源是 `profiles/<id>/profile.yaml`，唯一写手是
+> `profile registry rebuild --apply`；`memory.db` 承载它，**不因此**成为 profile 的主数据
+> （见 [profile registry](profile-registry.md) §四）。
+
 **为什么不给「已有账本」的库补跑迁移**：账本记的是「这个载体已经是什么形态」。生产
 `memory.db` 账本停在 015，而 `sessions` / `cron_jobs` 后来搬去了 sessions.db /
 runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_session_bindings`
