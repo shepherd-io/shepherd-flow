@@ -82,6 +82,8 @@
 
 风险等级不占新段落：头部配色与等级标签已有，P0 才在正文里多给一句短警示（「P0 高危 · 强制审批」），P1/P2 不重复。
 
+**作用域行（0.8.0 · #213）**：**可记忆**的请求（`context.scope.eligible=true`，见 [审批作用域](approval-scope.md) §五）在正文与灰色脚注之间多一行「将记住：`<pattern_label>` · 仅限本 profile · 30 天可撤销 / 本会话有效」—— 操作者点按钮之前就能看到自己授权的是哪一类；**不可记忆**的卡没有这一行、也没有 scope 按钮。
+
 `story.delete` / `story.complete` 有各自的专用渲染（用户已习惯的文案与按钮），**不走**这套通用四段式；通用卡改动后必须跑它们的回归。
 
 **截断纪律 · Truncation discipline**：
@@ -120,6 +122,19 @@
 - `deep=True` = **后台线程**（`_CARD_EXECUTOR` 里的 `_resolve_approval_and_notify`）：补上第 4 步，解析结果**同时**用于 `resolve(decided_by_name=…)` 落快照与卡片回执。浅链解析到的名字会回填进程缓存，所以两条路径在常见情形下给出同一个名字。浅链 miss（回执只能打掩码）时，后台深链仍会把解析到的名字写进 `decided_by_name`；全都解析不到时快照留空，绝不把掩码固化成名字。
 - 落库路径：`resolve(approval_id, decision, decided_by=…, decided_by_name=…)` —— 两个参数分开传，机器键由适配器给（原始 `open_id`），名字由解析链给。
 
+### 4.6 审批作用域：once / session / always（0.8.0 · #213）
+
+决策带**作用域**，不再是一次性：`once`（默认，今天的行为）· `session`（本会话，进程内）· `always`（跨会话，30 天，可撤销）。卡片在**可记忆**的请求上给三枚作用域按钮 + 拒绝，其余请求仍是今天的两枚按钮。
+
+- **作用域落在哪**：`approval_requests.scope`（纯加列，默认 `once`）；`always` 落 `flow.db::approval_grants`（`(profile_id, pattern_key)` 唯一、30 天 TTL、CLI 可撤销）；`session` **不落库**（进程内 `(profile, session_id, pattern_key)`，换会话 / 进程退出即失效）。
+- **可记忆 = 闭集**：`category=self_modify` × `target_class=other`（data / 自定义保护目录）× `tool=terminal` × 只读证据（`SELECT` / `.tables` / `.schema` / `mode=ro` / 只读 shell 动词）× 扫描完整。写、无证据的未知、扫描不完整、不可逆（`remote` / `soul` / `framework` / `shared_skills` / `git_destructive` / `self_process`）、非 guard 动作（`story.*` / `project.*` / `cron.*`）一律 `once`。
+- **pattern key**：`{category}|{verb}|{form}|{target}|{evidence}`（不含命令正文 / SQL 全文）。
+- **不放松判据**：能证明只读的命令直接 `allow`（不查 grant）；`write` / `deny` 永不参与；`session` 与 `always` 都不跨 profile；子智能体作用域（`suppress_approval_requests()`）不查 grant。每次 grant 复用留一条 `approval_requests`（`decided_by='grant:<id>'`）+ 一行 `self_guard_events`。
+- **卡片**：可记忆的卡在正文与灰色脚注之间多一行「将记住：`<pattern_label>`（仅限本 profile · 30 天可撤销）」；按钮为 批准·仅本次（主）/ 本会话允许 / 始终允许（30 天）/ 拒绝，`shepherd_action` 取 `approve_once` / `approve_session` / `approve_always` / `reject`（旧值 `approve` 仍等价 `approve_once`）。
+- **管理**：`shepherd approval grants list|revoke|prune`（本地 CLI；无 HTTP 端点、无 agent 工具）。
+
+完整规格（归一化规则、闭集门槛、数据模型、失败语义、安全测试、实施拆解）见 [审批作用域](approval-scope.md)。
+
 ---
 
 ## 五、接入方式：观察者模式
@@ -156,6 +171,7 @@
 | 审批走观察者模式挂接工具注册表 | 不侵入工具实现，可整体开关，适配器可替换 |
 | 审批期间执行方阻塞 | 后续步骤可能依赖该操作结果；阻塞的代价由「事件循环不阻塞」吸收 |
 | 防重复申请 | 同一目标多个挂起请求会让用户困惑且可能重复批准 |
+| 决策带作用域（`once` / `session` / `always`），但只对闭集可记忆类别开口 | 一次性决策让同一条只读查询反复弹卡（实测 117 张卡 / 14 超时）；但「能记住」是安全判据的放松 ⇒ 只给带只读证据、扫描完整、非写、不可逆之外的那一小口，且 `always` 有 30 天 TTL 与撤销、每次复用留痕（[审批作用域](approval-scope.md)） |
 
 ---
 
@@ -166,6 +182,8 @@
 - `src/shepherd/approval/decider_identity.py` — 审批人规范身份解析（`resolve_decider`；0.8.0 · #405）
 - `src/shepherd/approval/identity_repair.py` — 审批驱动归属的清点 / 修复（0.8.0 · #405）
 - `src/shepherd/approval/adapters.py` — 平台审批适配器（交互卡片）
+- `src/shepherd/approval/pattern.py` — 审批作用域的模式键与可记忆判定（`derive_scope_hint`；0.8.0 · #213 起）
+- `src/shepherd/approval/grants.py` — 审批作用域 grant 存储：`approval_grants` 表、session 内存表、lookup / revoke / prune（0.8.0 · #213 起）
 - `src/shepherd/approval/guard.py` — 工具侧审批守卫（挂接与拦截）
 - `src/shepherd/tools/` — 工具声明风险等级与目标
 
@@ -191,6 +209,9 @@ python3 -m pytest tests/test_approval_identity.py -q
 
 # 审批卡 UX 收尾（#371）：标题/原因模板/唯一命令块/脚注去重/审批人姓名
 python3 -m pytest tests/test_approval_card_ux.py -q
+
+# 审批作用域（#213）：模式键/可记忆闭集/session 与 always grant/伪造 scope/跨 profile
+python3 -m pytest tests/test_approval_scope.py -q
 
 # 全量（含风险分级相关）
 python3 -m pytest tests/ -k approval -q
