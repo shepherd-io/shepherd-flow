@@ -6762,7 +6762,7 @@ class ApiApp:
                 )
             check: dict[str, Any] | None
             if not role:
-                if str(view.get("requester") or "") == who.uid:
+                if flow_subjects.same_human(who.uid, str(view.get("requester") or "")):
                     check = {"verdict": "self_approval", "reason": "self_approval"}
                 else:
                     # 已决定人的回放：成员关系可能已随项目删除消失；只允许

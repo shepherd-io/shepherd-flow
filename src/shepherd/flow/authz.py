@@ -1589,9 +1589,16 @@ def approve_grant(
         )
         if state != "pending":
             raise AuthzError(CODE_GRANT_CLOSED, f"state={state}")
-        approver_canonical = _canonical_or_raw(str(approved_by), conn)
+        raw_approver = str(approved_by)
+        approver_canonical = _canonical_or_raw(raw_approver, conn)
         proposer_canonical = _canonical_or_raw(proposed_by, conn)
-        if str(approved_by) == proposed_by or approver_canonical == proposer_canonical:
+        from . import subjects as _subjects
+
+        if (
+            raw_approver == proposed_by
+            or approver_canonical == proposer_canonical
+            or _subjects.same_human(approver_canonical, proposer_canonical)
+        ):
             raise AuthzError(CODE_SELF_APPROVAL, "提议者不得自批")
 
         target = _resolve_member_subject(subject_uid, conn)

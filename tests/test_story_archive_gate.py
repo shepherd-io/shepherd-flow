@@ -64,11 +64,30 @@ class FakeChannel(FakeAdapter):
         self.engine = engine
 
 
+#: 审批卡决策人 ``ou_user`` 在身份账本里的 uid。
+#:
+#: 契约变更（#405 · 0.8.0）：归档回执 ``approved_by`` 写**规范人类 uid**（不再回显
+#: 原始渠道键）；解析不到 ⇒ 留空。这里给 ``ou_user`` 落一条绑定（无链接 ⇒ 聊天 uid）。
+APPROVER_UID = "0000000000000043"
+
+
 @pytest.fixture
 def engine(tmp_path):
     from shepherd.approval.engine import ApprovalEngine
 
     return ApprovalEngine(db_path=str(tmp_path / "approval.db"))
+
+
+@pytest.fixture(autouse=True)
+def archive_approver_ledger(tmp_path, monkeypatch):
+    """#405 · 0.8.0：回执 approved_by 解析走身份账本（ou_user → 人类 uid）."""
+    from shepherd.identity_store import IdentityStore
+
+    identity_path = str(tmp_path / "identity.db")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", identity_path)
+    with IdentityStore(identity_path) as store:
+        store.create_identity("human", uid=APPROVER_UID, handle="archive-approver")
+        store.bind("feishu", "open_id", "ou_user", APPROVER_UID)
 
 
 @pytest.fixture
@@ -193,7 +212,7 @@ class TestStatusGateUnfinished:
         assert out["status"] == "archived"
         assert out["gate"] == [sa.GATE_UNFINISHED]
         assert out["approval_id"] == req.id
-        assert out["approved_by"] == "ou_user"
+        assert out["approved_by"] == APPROVER_UID
         assert _status("story-open2") == "archived"
 
     @pytest.mark.asyncio

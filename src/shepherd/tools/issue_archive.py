@@ -457,9 +457,15 @@ async def _request_archive_approval(story, story_id: str, gate: list[str]) -> st
         adapter=_adapter,
     ) as req:
         if req.approved():
+            # #405 · 0.8.0：归档回执 approved_by 写**规范人类 uid**（仅回执；
+            # ``_archive_now`` 不写归属列）。解析不到 ⇒ 留空（不回显原始渠道键）。
+            from ..approval.decider_identity import resolve_approval_actor
+
+            actor = resolve_approval_actor(req)
             return _archive_now(
                 story, story_id, gate=gate,
-                approval_id=req.id, approved_by=getattr(req, "decided_by", "") or "",
+                approval_id=req.id,
+                approved_by=actor.uid if actor.ok else "",
             )
         if req.rejected():
             return json.dumps({

@@ -630,6 +630,7 @@ cron:
   max_runs_raise_denied: "Cannot raise max_runs: job {job_id} is capped at {current} (lowering only). Use action=renew — it needs human approval."
   self_extension_denied: "Refused: this agent run was launched by scheduled job {job_id}; a scheduled job may not request renewal for itself"
   renew_kind_invalid: "Unknown renewal kind: {kind} (valid: {valid})"
+  renew_approver_identity_unresolved: "Renewal approver identity could not be resolved ({outcome}: {detail}); nothing was renewed"
   add_runs_out_of_range: "add_runs out of range: {value} (must be a positive integer <= {limit})"
   review_days_out_of_range: "review_days out of range: {value} (must be a positive integer <= {limit})"
   request_id_invalid: "Invalid request_id: max length is {limit}"

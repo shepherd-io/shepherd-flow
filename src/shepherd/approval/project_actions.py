@@ -329,7 +329,7 @@ def decider_check(
     返回 ``{"verdict": "ok"|"self_approval"|"approval_decider_unavailable"|
     "forbidden_role", "name": ...}``。
     """
-    if requester_uid and actor_uid == requester_uid:
+    if requester_uid and subjects.same_human(actor_uid, requester_uid):
         return {"verdict": "self_approval", "reason": "self_approval"}
     human_owners = active_human_owner_uids(conn, project_id)
     if not human_owners:
@@ -760,6 +760,45 @@ def _execute_action(
     )
 
 
+def _decider_snapshot(actor: str) -> tuple[str, dict[str, Any]]:
+    """HTTP 审批人（已认证 uid）→ canonical uid（跟随 active 链接，只读）+ 证据.
+
+    ``decided_by_uid`` 是决策时快照（0.8.0 · #405）：只读身份账本；账本读不动 /
+    链接断 ⇒ 空串（不写归属），决策本身照常落库。
+    """
+    from shepherd import identity as _identity
+    from shepherd import identity_store as _identity_store
+
+    raw = str(actor or "").strip()
+    evidence: dict[str, Any] = {
+        "raw": raw, "channel": "", "outcome": "", "via": "",
+        "chat_uid": raw, "canonical_uid": "", "link_id": "", "detail": "",
+    }
+    if not raw:
+        evidence["outcome"] = "machine_key"
+        return "", evidence
+    if not _identity.is_uid(raw):
+        evidence["outcome"] = "invalid"
+        evidence["detail"] = "actor_not_uid"
+        return "", evidence
+    try:
+        lookup = _identity_store.canonical_human_uid(_identity.normalize_uid(raw))
+    except Exception as exc:  # noqa: BLE001 - 账本故障 fail closed（不写归属）
+        evidence["outcome"] = "unavailable"
+        evidence["detail"] = str(exc)[:200]
+        return "", evidence
+    if lookup.outcome in ("self", "linked"):
+        evidence["outcome"] = "resolved"
+        evidence["via"] = "credential"
+        evidence["canonical_uid"] = lookup.uid
+        evidence["link_id"] = lookup.link_id
+        return lookup.uid, evidence
+    evidence["outcome"] = "unavailable" if lookup.outcome == "unavailable" else "invalid"
+    evidence["link_id"] = lookup.link_id
+    evidence["detail"] = lookup.detail
+    return "", evidence
+
+
 def _update_decision(
     conn: sqlite3.Connection,
     *,
@@ -767,18 +806,20 @@ def _update_decision(
     status: str,
     decision: str,
     decided_by: str,
+    decided_by_uid: str,
     decided_by_name: str,
     resolved_at: str,
     context: dict[str, Any],
 ) -> bool:
     cursor = conn.execute(
         "UPDATE approval_requests SET status = ?, decision = ?, decided_by = ?,"
-        " decided_by_name = ?, resolved_at = ?, context = ?"
+        " decided_by_uid = ?, decided_by_name = ?, resolved_at = ?, context = ?"
         " WHERE id = ? AND status = 'pending'",
         (
             status,
             decision,
             decided_by,
+            str(decided_by_uid or ""),
             decided_by_name,
             resolved_at,
             json.dumps(context, ensure_ascii=False),
@@ -837,7 +878,7 @@ def decide_request(
             )
         row, ctx = found
         requester = str(row["requester"] or "")
-        if actor_uid and actor_uid == requester:
+        if actor_uid and subjects.same_human(actor_uid, requester):
             raise ApprovalError(
                 "self_approval",
                 403,
@@ -906,8 +947,10 @@ def decide_request(
 
         actor = str(actor_uid or "")
         actor_label = str(actor_name or actor_uid or "")
+        decided_by_uid, decided_evidence = _decider_snapshot(actor)
         if decision_s == "reject":
             new_ctx = dict(ctx)
+            new_ctx["decided_identity"] = decided_evidence
             if reason:
                 new_ctx["decision_reason"] = str(reason)
             changed = _update_decision(
@@ -916,6 +959,7 @@ def decide_request(
                 status=STATUS_REJECTED,
                 decision="reject",
                 decided_by=actor,
+                decided_by_uid=decided_by_uid,
                 decided_by_name=actor_label,
                 resolved_at=_text_time(now),
                 context=new_ctx,
@@ -956,12 +1000,14 @@ def decide_request(
         if result.ok:
             new_ctx = dict(ctx)
             new_ctx["result"] = dict(result.data or {})
+            new_ctx["decided_identity"] = decided_evidence
             changed = _update_decision(
                 conn,
                 approval_id=approval_id,
                 status=STATUS_APPROVED,
                 decision="approve",
                 decided_by=actor,
+                decided_by_uid=decided_by_uid,
                 decided_by_name=actor_label,
                 resolved_at=_text_time(now),
                 context=new_ctx,
@@ -987,12 +1033,14 @@ def decide_request(
         new_ctx = dict(ctx)
         new_ctx["execution_error"] = error_info
         new_ctx["decision_reason"] = str(reason or "")
+        new_ctx["decided_identity"] = decided_evidence
         _update_decision(
             conn,
             approval_id=approval_id,
             status=STATUS_FAILED,
             decision="approve",
             decided_by=actor,
+            decided_by_uid=decided_by_uid,
             decided_by_name=actor_label,
             resolved_at=_text_time(now),
             context=new_ctx,
