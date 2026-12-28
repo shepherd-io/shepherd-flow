@@ -13,7 +13,11 @@
 6. **FK 顺序**：先清 ``capability_matrix`` 的子行，再删 ``profile_registry`` 的父行。
 7. 失败不落盘：``unreadable`` / 无表 / 拿不到写锁 ⇒ exit 2，索引逐字节不变。
 8. 命令面：``registry sync`` 与 ``list --status`` 都不再存在（argparse 未知参数 ⇒ exit 2）；
-   ``profile create`` 只写 ``profile.yaml``（不再落 ``registry.db``）。
+   ``profile create`` 只写 ``profile.yaml``（不再落 ``registry.db``），下一步提示补
+   ``profile registry rebuild --apply``。
+9. 退役旧文件的提示（设计 §7.4）：``--apply`` 发现 ``registry.db`` / 边车 /
+   ``data/registry.db`` 还在时打一条提示（行数 → 归档快照、``rm -f`` 命令），**只指路不删**
+   （工具不代劳）；都不在 ⇒ 不打；0 变化的 ``--apply`` 也照样提示（不写新快照）。
 """
 
 from __future__ import annotations
@@ -774,3 +778,94 @@ def test_profile_create_writes_no_registry_db(tmp_path):
     assert (base / "profiles" / "demo" / "profile.yaml").is_file()
     assert not (base / "registry.db").exists(), "create 不得再写 registry.db"
     assert not _memory_db(base).exists(), "create 不得写派生索引（唯一写手是 rebuild）"
+    assert "shepherd profile registry rebuild --apply" in proc.stdout, (
+        "create 的成功输出必须指路 rebuild（索引不再由 create 写）"
+    )
+
+
+# ── 9. 退役旧文件的提示（设计 §7.4）────────────────────────────────────
+
+
+def _make_legacy_db(base: Path, rows: int = 1) -> Path:
+    """造一份旧的 ``registry.db``（``profile create`` 当年写的那份形状）."""
+    legacy = base / "registry.db"
+    conn = sqlite3.connect(legacy)
+    try:
+        conn.execute(
+            "CREATE TABLE profile_registry (id TEXT PRIMARY KEY, name TEXT, model TEXT)"
+        )
+        for i in range(rows):
+            conn.execute(
+                "INSERT INTO profile_registry (id, name, model) VALUES (?, ?, ?)",
+                (f"old-{i}", f"旧-{i}", "m"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return legacy
+
+
+def test_apply_prints_retired_hint_with_rows_archive_and_rm_line(home, capsys):
+    """旧 ``registry.db`` 还在 ⇒ 打提示（行数 → 刚写的归档快照、待确认的 rm），**不删**."""
+    legacy = _make_legacy_db(home, rows=2)
+
+    rc, out, err = _run(home, capsys, apply=True)
+
+    assert rc == 0, err
+    assert "! 已退役的旧文件仍在（无代码读取）：" in out
+    assert "$SHEPHERD_HOME/registry.db（2 行）→ 归档快照：" in out
+    assert str(_archive_files(home)[0]) in out
+    assert "确认后删除：rm -f " in out
+    assert f"{home}/registry.db " in out
+    assert f"{home}/data/registry.db" in out
+    assert legacy.exists(), "提示只指路，旧文件由人显式删（工具不代劳）"
+
+
+def test_retired_hint_lists_sidecars_and_legacy_data_copy(home, capsys):
+    _make_legacy_db(home)
+    (home / "registry.db-wal").write_bytes(b"x" * 8)
+    (home / "data" / "registry.db").write_bytes(b"")
+
+    rc, out, _err = _run(home, capsys, apply=True)
+
+    assert rc == 0
+    assert "$SHEPHERD_HOME/registry.db-wal（8 字节）" in out
+    assert "$SHEPHERD_HOME/data/registry.db（0 字节）" in out
+
+
+def test_apply_without_legacy_files_prints_no_retired_hint(home, capsys):
+    rc, out, _err = _run(home, capsys, apply=True)
+
+    assert rc == 0
+    assert "已退役的旧文件" not in out
+
+
+def test_apply_hint_survives_a_no_change_rerun(home, capsys):
+    """0 变化的 ``--apply`` 不写新快照，但旧文件还在 ⇒ 仍要提示（如实说没新快照）."""
+    _make_legacy_db(home)
+    _run(home, capsys, apply=True)
+    before = _archive_files(home)
+
+    rc, out, _err = _run(home, capsys, apply=True)
+
+    assert rc == 0
+    assert "inserted=0 updated=0 deleted=0 capability_purged=0" in out
+    assert "! 已退役的旧文件仍在（无代码读取）：" in out
+    assert "本次无变化 ⇒ 未写新快照" in out
+    assert _archive_files(home) == before
+
+
+def test_retired_probe_is_read_only_and_skips_absent_files(home):
+    assert index.retired_legacy_files(home) == []
+    _make_legacy_db(home, rows=1)
+    (home / "registry.db-shm").write_bytes(b"")
+    before = _snapshot(home)
+
+    found = index.retired_legacy_files(home)
+
+    assert [(item.relative, item.rows) for item in found] == [
+        ("registry.db", 1),
+        ("registry.db-shm", None),
+    ]
+    assert all(Path(item.path).exists() for item in found)
+    assert _snapshot(home) == before, "探测不写 memory.db"

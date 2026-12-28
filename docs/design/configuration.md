@@ -554,7 +554,7 @@ issue）时落盘，内容不一致才原子重写；落盘失败只记 warning�
    不据此判死
 
 **为什么先只开 warning**：存量实例里还有 schema 未登记的键（`mode`、
-`capabilities.capability_domains`、`model.providers.<id>.base_url`、守卫阈值块
+`model.providers.<id>.base_url`、守卫阈值块
 `runtime.tool_loop_guardrails.*` 等）。一上来就 error，`profile validate` 会一片红，
 `profile set` 的写前校验还会因此拒绝写入存量配置。因此上线顺序是**先 warning 档、
 baseline 清完再升 error 档**：升级只需把 `config_validator.TYPO_SEVERITY` 改成
@@ -1181,7 +1181,7 @@ python -m shepherd.deploy.service_unit finalize --profile <id> --repo <路径> -
 - **分层**（按「起不来」的因果）：A 环境 → B 检出与运行环境 → C 身份与配置 → D 服务 → E 日志特征（给出**最后一次 `WS connected` 时间**）→ F 数据面 → G 出站可达性（只握手、不调用）→ H 框架校验。
 - **只读**：env 文件只报「空 / 非空」，**绝不打印值**；DB 用只读 URI + 2s 超时。库旁**无** `-wal` 时用 `immutable=1` 读 —— 普通 `mode=ro` 读一个 WAL 模式的库会**新建** `-shm`/`-wal` 副文件（实测），doctor 必须零足迹。
 - **F 迁移一致怎么判**：迁移 016–020 的文件头注明「本文件是新鲜安装与测试的权威 schema；生产 `runtime.db` 由各模块 `ensure_schema()` 自愈补齐」。所以「`schema_version` < 迁移文件数」分两种含义：后续迁移要改的表**本库已有** ⇒ FAIL（真滞后，缺列/表）；载体表**不在本库** ⇒ WARN（早期单库时代的基线残留），且此时**不能**建议 `run_all()`（会 `ALTER` 一张本库没有的表而直接报错）。台账不连续、或库超前于检出 ⇒ FAIL。
-- **委托既有真源**：单元名与角色一致性 ⇒ `deploy/service_unit.py name-check`（`ok` / `legacy` / `mismatch`；历史 `-gateway` 后缀算 `legacy`，不算错位）；逐 profile 的产物漂移 ⇒ `service_unit audit`；飞书长连接判据 ⇒ 与 `readiness.is_lark_connected_line` 同源；配置校验 ⇒ `config_validator.validate_config`（与 `shepherd profile validate` **同一校验器**；不调那个 CLI，因为它会构造 `Registry` ⇒ 在 `$SHEPHERD_HOME` 下落 `registry.db`，违反只读）。
+- **委托既有真源**：单元名与角色一致性 ⇒ `deploy/service_unit.py name-check`（`ok` / `legacy` / `mismatch`；历史 `-gateway` 后缀算 `legacy`，不算错位）；逐 profile 的产物漂移 ⇒ `service_unit audit`；飞书长连接判据 ⇒ 与 `readiness.is_lark_connected_line` 同源；配置校验 ⇒ `config_validator.validate_config`（与 `shepherd profile validate` **同一校验器**；不调那个 CLI，因为 doctor 逐项收集、单点调校验器就已同源，不必再起一个进程枚举全部 profile）。
 - **可选组件单独成项**：牧笛（A2A 消息总线）⇒ `C5 牧笛`。三态（`platforms` 未含 flute ⇒ 未部署 / 端点不通 ⇒ 未连接 / 端点可达 ⇒ OK）只取 **WARN 与 OK**，**不升级为 FAIL**（§7.3）；端点按**运行期同一口径**解析（插件清单默认值参与），把「默认端点」与「未部署」分开。
 - **明文凭据单独成项**：`C11 明文凭据`（§2.4 / §7.3）—— 扫**所有** `profiles/*/profile.yaml`（泄漏面跨 profile：明文随备份 / `git diff` / 一次 `cat` 外泄），命中「值即密钥」的键（`deployment.flute.flute_token` / `*.app_secret` / `*.api_key` / `*.password` …）且值非空 ⇒ **WARN**，结论里只写 `profile:键路径` + 一条改法（`<key>_env: <变量名>` + 值放 `profile.env`），**一个字的值都不打印**。判据委托 `config_schema.is_secret_value_key`（与读面脱敏**同一份**判断；`*_env` 引用键不算明文；匹配是**词段级**，`model.max_tokens` 这类预算数字不算凭据面）；无框架解释器时降级为同词表的行扫描（只报叶子键名，如实标注「降级」），**不许崩、不许假装扫过**。**永不 FAIL**（不挡主通道）。
 - **CLI 入口单独成项**：`B5 CLI 入口`（`command -v shepherd`）。解析不到 ⇒ **WARN + 一句可复制的修正命令**（建链 + PATH，与安装器 `link` 那段**同源**），**不升级为 FAIL** —— 缺它不挡网关（主通道照常），与 `C5` 同一分级哲学；但它**必须被看见**（「装了却找不到命令」正是本节要消灭的形态）。

@@ -447,6 +447,59 @@ def _instance_home(base_dir: str | None) -> Path:
     return fs.resolve_home(base_dir)
 
 
+#: 已退役的旧文件（相对实例根）· Retired legacy files, relative to the instance home.
+#: 顺序即提示顺序（``registry.db`` 在前，其余是它的边车与 v0.3.1 前的遗留）。
+RETIRED_FILES: tuple[str, ...] = (
+    "registry.db",
+    "registry.db-wal",
+    "registry.db-shm",
+    "data/registry.db",
+)
+
+
+@dataclass(frozen=True)
+class RetiredFile:
+    """一份仍在磁盘上的已退役旧文件（只读探测结果）· A retired legacy file still on disk."""
+
+    path: str
+    relative: str
+    rows: int | None = None
+    size: int = 0
+    detail: str = ""
+
+
+def retired_legacy_files(base_dir: str | None = None) -> list[RetiredFile]:
+    """探测已退役的旧文件（**只读、不删、不改**；设计 §7.4）· Retired legacy files on disk.
+
+    返回空列表 = 四份旧文件都不在了。``registry.db`` 能读出行数就带上（读不了 ⇒
+    ``rows=None`` + ``detail``）；其余只报字节数（``data/registry.db`` 是 v0.3.1 前的
+    遗留：0 字节、无表）。本函数不决定任何事 —— 提示由调用方渲染。
+    """
+    home = _instance_home(base_dir)
+    found: list[RetiredFile] = []
+    for relative in RETIRED_FILES:
+        path = home / relative
+        if not path.is_file():
+            continue
+        if relative == "registry.db":
+            probe = _read_legacy_registry(base_dir)
+            present = bool(probe.get("present"))
+            found.append(
+                RetiredFile(
+                    path=str(path),
+                    relative=relative,
+                    rows=len(probe["rows"]) if present else None,
+                    size=path.stat().st_size,
+                    detail="" if present else str(probe.get("error") or ""),
+                )
+            )
+        else:
+            found.append(
+                RetiredFile(path=str(path), relative=relative, size=path.stat().st_size)
+            )
+    return found
+
+
 def build_archive_payload(base_dir: str | None, plan: RebuildPlan) -> dict[str, Any]:
     """归档快照的内容（§7.2 的 ``schema: 1``）· Archive payload (no IO)."""
     return {

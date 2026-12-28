@@ -2824,10 +2824,11 @@ else:
   fi
 
   # ── H 框架校验（与 `shepherd profile validate` **同一个校验器**）──────
-  # 为什么走库函数而不是 CLI：`shepherd profile validate` 会先构造 Registry
-  # ⇒ 在 $SHEPHERD_HOME 下落 registry.db（**副作用**，且隔离 HOME 下就是新建文件）。
-  # doctor 的只读契约优先 ⇒ 直接委托同一个 `config_validator.validate_config`
-  # （CLI 内部就是调它）+ `format_errors`（同一渲染），诊断与措辞逐字一致。
+  # 为什么走库函数而不是 CLI：doctor 的只读契约优先 —— 直接委托同一个
+  # `config_validator.validate_config`（CLI 内部就是调它）+ `format_errors`
+  # （同一渲染），诊断与措辞逐字一致，也不用为一条校验再起一个进程逐份枚举。
+  # 注：`profile validate` 自 0.8.0 起不再构造 Registry、也不落 registry.db
+  # （登记表退役，真源是 profiles/<id>/profile.yaml；见 docs/design/profile-registry.md）。
   if [ -n "$py" ] && [ -f "$pyaml" ]; then
     vout="$("$py" -c '
 import sys
