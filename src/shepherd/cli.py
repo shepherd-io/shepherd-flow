@@ -831,6 +831,54 @@ def _parse_args():
         help="逗号分隔 scope（身份属性闭集：identity:attributes:write / identity:attributes:sync；空串 = 收回）",
     )
 
+    # 0.8.0 · #405 M3 · 显式身份链接（alias → canonical）—— 唯一入口 proven platform-admin。
+    # 默认 dry-run（只读预览）；--apply 才落库。刻意**没有** --by：操作者只来自
+    # profile_cli.operator.resolve_operator 的进程内证明（§4.3）。
+    idn_link = idn_sub.add_parser(
+        "link",
+        help="显式身份链接 alias → canonical（默认 dry-run；--apply 才写）· Link alias to canonical",
+        description=(
+            "把聊天侧 / 弱侧 uid（alias）显式链接到 IdP 登录侧规范 uid（canonical）。"
+            "默认 dry-run（只读预览，跑完全部前置校验并列出双方绑定与受影响归属计数）；"
+            "--apply 需要进程内已证明的 platform-admin（无 --by），写 identity_links 行 + "
+            "domain_events（identity.link_created）。"
+        ),
+    )
+    idn_link.add_argument("alias_uid", help="被指向方（聊天侧 / 弱侧 uid）· Alias uid")
+    idn_link.add_argument(
+        "--to", dest="canonical_uid", required=True, metavar="UID",
+        help="规范 uid（IdP 登录侧，须持 active 登录侧绑定）· Canonical uid",
+    )
+    idn_link.add_argument(
+        "--reason", required=True, help="必填：为什么链接（写进审计事件）· Reason (required)"
+    )
+    idn_link.add_argument(
+        "--apply", action="store_true", help="真的落库（默认 dry-run）· Apply the write"
+    )
+    idn_link.add_argument("--json", action="store_true", help="输出 JSON · Print JSON")
+
+    idn_links = idn_sub.add_parser(
+        "links", help="列出显式身份链接（只读）· List identity links (read-only)"
+    )
+    idn_links.add_argument(
+        "--all", dest="include_revoked", action="store_true",
+        help="包含已撤销（revoked）行 · Include revoked links",
+    )
+    idn_links.add_argument("--json", action="store_true", help="输出 JSON · Print JSON")
+
+    idn_unlink = idn_sub.add_parser(
+        "unlink",
+        help="撤销显式身份链接（默认 dry-run；--apply 才写）· Revoke an identity link",
+    )
+    idn_unlink.add_argument("alias_uid", help="alias uid · Alias uid")
+    idn_unlink.add_argument(
+        "--reason", required=True, help="必填：为什么撤销（写进审计事件）· Reason (required)"
+    )
+    idn_unlink.add_argument(
+        "--apply", action="store_true", help="真的落库（默认 dry-run）· Apply the write"
+    )
+    idn_unlink.add_argument("--json", action="store_true", help="输出 JSON · Print JSON")
+
     # soul subcommand — 框架内置 SOUL 的**只读**查看入口
     # 「人能看，改不了」：写保护在 security/self_guard.py（souls/*.md = 铁底线），
     # 本入口只有 list / show —— 没有任何写入形态。
@@ -3670,7 +3718,16 @@ def _handle_identity(args) -> int:
             return _handle_identity_app_scope_set(args)
         print("Error: missing identity action (app-scope set)", file=sys.stderr)
         return 2
-    print("Error: missing identity action (attribute|app-scope)", file=sys.stderr)
+    if action == "link":
+        return _handle_identity_link(args)
+    if action == "links":
+        return _handle_identity_links(args)
+    if action == "unlink":
+        return _handle_identity_unlink(args)
+    print(
+        "Error: missing identity action (attribute|app-scope|link|links|unlink)",
+        file=sys.stderr,
+    )
     return 2
 
 
@@ -3838,6 +3895,362 @@ def _handle_identity_app_scope_set(args) -> int:
         f" before={','.join(result.data.get('before') or [])}"
     )
     return 0
+
+
+# ── 0.8.0 · #405 M3 · 显式身份链接 CLI（唯一入口：进程内已证明的 platform-admin）──────
+
+
+def _identity_link_operator():
+    """证明操作者 = 已证明的 platform-admin，并映射到规范 uid（§4.3）。
+
+    与 :func:`_identity_operator_and_credential` 同一条证明链
+    （``profile_cli.operator.resolve_operator`` + ``owner_claim._require_proven_admin``），
+    但**失败一律退出码 3**（§4.4：证明不出 3 —— 含 ``platform_admin_required`` 与
+    ``operator_identity_unresolved``）。没有 ``--by``：操作者只来自证明结果。
+
+    返回 ``(payload, 0)`` 或 ``(None, 3)``；payload 字段：
+    ``operator_uid``（规范 uid）/ ``operator_profile`` / ``operator_proven`` / ``operator_proof``。
+    """
+    from . import identity_store as id_store
+    from .flow import owner_claim as claim_mod
+    from .flow import subjects
+    from .paths import get_shepherd_home
+    from .profile_cli.operator import resolve_operator
+
+    operator = resolve_operator(get_shepherd_home())
+    try:
+        claim_mod._require_proven_admin(operator)
+    except claim_mod.OwnerClaimError as exc:
+        print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+        return None, id_store.EXIT_LINK_IDENTITY_UNKNOWN
+
+    try:
+        resolution = subjects.resolve_identity(operator.profile)
+    except Exception as exc:  # noqa: BLE001 - 解析失败一律按「证明不出」fail closed
+        print(
+            f"Error: [{id_store.CODE_LINK_OPERATOR_UNRESOLVED}] 操作者身份映射失败（fail closed）："
+            f"profile={operator.profile!r} {exc}".rstrip(),
+            file=sys.stderr,
+        )
+        return None, id_store.EXIT_LINK_IDENTITY_UNKNOWN
+    if not resolution.ok or not resolution.uid:
+        print(
+            f"Error: [{id_store.CODE_LINK_OPERATOR_UNRESOLVED}] 操作者身份映射不确定（fail closed）："
+            f"profile={operator.profile!r} status={resolution.status} via={resolution.via} "
+            f"{resolution.detail}".rstrip(),
+            file=sys.stderr,
+        )
+        return None, id_store.EXIT_LINK_IDENTITY_UNKNOWN
+
+    # 规范 uid：操作者自己若是 active 链接的 alias 则跟到 canonical（§4.6 actor_uid）
+    lookup = id_store.canonical_human_uid(resolution.uid)
+    if lookup.outcome not in ("self", "linked") or not lookup.uid:
+        print(
+            f"Error: [{id_store.CODE_LINK_OPERATOR_UNRESOLVED}] 操作者规范 uid 不可用（fail closed）："
+            f"profile={operator.profile!r} uid={resolution.uid} "
+            f"outcome={lookup.outcome} {lookup.detail}".rstrip(),
+            file=sys.stderr,
+        )
+        return None, id_store.EXIT_LINK_IDENTITY_UNKNOWN
+    return (
+        {
+            "operator_uid": lookup.uid,
+            "operator_profile": operator.profile,
+            "operator_proven": bool(operator.proven),
+            "operator_proof": operator.detail,
+        },
+        id_store.EXIT_LINK_OK,
+    )
+
+
+def _identity_link_affected(alias_uid: str, external_ids: list) -> dict:
+    """dry-run 预览的「受影响的归属计数」（§4.4 ``affected``；只读）。
+
+    - ``projects_created_by``：``projects.created_by = alias``
+    - ``owner_rows``：alias 的 active ``owner`` 成员行（``revoked_at_ms IS NULL``）
+    - ``approval_rows``：``decided_by_uid = alias`` 或 ``decided_by`` 命中 alias 绑定的
+      external_id（含 ``human:<external_id>`` 旧拼法）的审批行
+    """
+    import os
+
+    from .flow import _sqlite_guard as guard
+    from .flow import db as flow_db
+
+    counts = {"projects_created_by": 0, "owner_rows": 0, "approval_rows": 0}
+    path = str(getattr(flow_db, "DB_PATH", "") or "")
+    if path and not os.path.exists(path):
+        return counts
+    conn = flow_db._connect()
+    try:
+        if guard.has_table(conn, "projects"):
+            row = conn.execute(
+                "SELECT COUNT(*) FROM projects WHERE created_by = ?", (alias_uid,)
+            ).fetchone()
+            counts["projects_created_by"] = int(row[0] or 0)
+        if guard.has_table(conn, "project_members"):
+            row = conn.execute(
+                "SELECT COUNT(*) FROM project_members"
+                " WHERE uid = ? AND role = 'owner' AND revoked_at_ms IS NULL",
+                (alias_uid,),
+            ).fetchone()
+            counts["owner_rows"] = int(row[0] or 0)
+        if guard.has_table(conn, "approval_requests"):
+            columns = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(approval_requests)")
+            }
+            keys: list[str] = [alias_uid, ""]
+            for ext in external_ids:
+                text = str(ext or "")
+                if not text:
+                    continue
+                keys.append(text)
+                keys.append(f"human:{text}")
+            marks = ",".join("?" for _ in keys)
+            clauses = [f"decided_by IN ({marks})"]
+            params: list[str] = list(keys)
+            if "decided_by_uid" in columns:
+                clauses.insert(0, "decided_by_uid = ?")
+                params.insert(0, alias_uid)
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM approval_requests WHERE {' OR '.join(clauses)}",
+                tuple(params),
+            ).fetchone()
+            counts["approval_rows"] = int(row[0] or 0)
+    finally:
+        guard.close_quietly(conn)
+    return counts
+
+
+def _link_binding_label(binding) -> str:
+    return f"{binding.channel}/{binding.claim}/{binding.external_id} (scope={binding.scope})"
+
+
+def _print_identity_link_outcome(outcome, affected=None) -> None:
+    """人读摘要（link / unlink 共用）· Human-readable summary."""
+    if outcome.action == "link":
+        if outcome.idempotent:
+            print(
+                f"idempotent: alias={outcome.alias_uid} already linked to"
+                f" canonical={outcome.canonical_uid} link_id={outcome.link_id}"
+                " (no new row, no new event)"
+            )
+        elif not outcome.applied:
+            print(
+                f"dry-run: would link alias={outcome.alias_uid} ->"
+                f" canonical={outcome.canonical_uid} would_write=true"
+                " (re-run with --apply to write)"
+            )
+        else:
+            print(
+                f"ok link_id={outcome.link_id} alias={outcome.alias_uid}"
+                f" canonical={outcome.canonical_uid} event_id={outcome.event_id}"
+                f" created_at={outcome.created_at}"
+            )
+        print(
+            "  alias_bindings: "
+            + ("; ".join(_link_binding_label(b) for b in outcome.alias_bindings) or "none")
+        )
+        print(
+            "  canonical_login_bindings: "
+            + (
+                "; ".join(_link_binding_label(b) for b in outcome.canonical_login_bindings)
+                or "none"
+            )
+        )
+        if affected is not None:
+            print(
+                "  affected: "
+                f"projects_created_by={affected.get('projects_created_by', 0)}"
+                f" owner_rows={affected.get('owner_rows', 0)}"
+                f" approval_rows={affected.get('approval_rows', 0)}"
+            )
+        return
+
+    # unlink
+    if outcome.idempotent:
+        print(f"idempotent: alias={outcome.alias_uid} has no active link (nothing to revoke)")
+        return
+    if not outcome.applied:
+        print(
+            f"dry-run: would revoke link_id={outcome.link_id} alias={outcome.alias_uid}"
+            f" canonical={outcome.canonical_uid} would_write=true"
+            " (re-run with --apply to write)"
+        )
+        return
+    print(
+        f"ok revoked link_id={outcome.link_id} alias={outcome.alias_uid}"
+        f" canonical={outcome.canonical_uid} event_id={outcome.event_id}"
+        f" revoked_at={outcome.link.revoked_at if outcome.link is not None else ''}"
+    )
+
+
+def _handle_identity_link(args) -> int:
+    """``shepherd identity link <alias_uid> --to <canonical_uid> --reason … [--apply] [--json]``.
+
+    默认 dry-run（只读预览：跑完全部前置校验 + 双方绑定 + 受影响归属计数）；
+    ``--apply`` 才落库，且必须由进程内已证明的 platform-admin 执行（§4.3 / §4.4；无 ``--by``）。
+    写 identity.db 的 ``identity_links`` 行 + flow.db 的 ``identity.link_created`` 审计事件
+    （事件写不进去 ⇒ 整笔回滚，不留无痕链接）。
+
+    退出码 · Exit codes: 0 成功（含幂等 no-op）／1 内部失败（事件写不进 / 账本不可写）／
+    2 参数或前置校验拒绝／3 操作者证明不出。
+    """
+    import json
+
+    from . import identity_store as id_store
+    from .flow import commands as flow_commands
+
+    apply = bool(getattr(args, "apply", False))
+    alias_raw = (getattr(args, "alias_uid", "") or "").strip()
+    canonical_raw = (getattr(args, "canonical_uid", "") or "").strip()
+    reason = (getattr(args, "reason", "") or "").strip()
+
+    operator = None
+    if apply:
+        operator, code = _identity_link_operator()
+        if operator is None:
+            return code
+
+    def _audit(link) -> int | None:
+        who = operator or {}
+        return flow_commands.emit_identity_link_event(
+            flow_commands.ACTION_IDENTITY_LINK_CREATED,
+            alias_uid=link.alias_uid,
+            canonical_uid=link.canonical_uid,
+            link_id=link.link_id,
+            reason=reason,
+            actor_uid=who.get("operator_uid", ""),
+            operator_profile=who.get("operator_profile", ""),
+            operator_proven=bool(who.get("operator_proven", False)),
+            operator_proof=who.get("operator_proof", ""),
+        )
+
+    try:
+        outcome = id_store.link_identity(
+            alias_raw,
+            canonical_raw,
+            reason=reason,
+            created_by=(operator or {}).get("operator_uid", ""),
+            operator_profile=(operator or {}).get("operator_profile", ""),
+            apply=apply,
+            audit=_audit if apply else None,
+        )
+    except id_store.LinkError as exc:
+        print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+        return exc.exit_code
+
+    affected = _identity_link_affected(
+        outcome.alias_uid, [b.external_id for b in outcome.alias_bindings]
+    )
+    if getattr(args, "json", False):
+        payload = id_store.outcome_to_dict(outcome)
+        payload["affected"] = affected
+        print(json.dumps(payload, ensure_ascii=False))
+        return id_store.EXIT_LINK_OK
+    _print_identity_link_outcome(outcome, affected)
+    return id_store.EXIT_LINK_OK
+
+
+def _handle_identity_links(args) -> int:
+    """``shepherd identity links [--all] [--json]`` —— 只读列出链接（默认只看 active）。"""
+    import json
+
+    from . import identity_store as id_store
+
+    include_revoked = bool(getattr(args, "include_revoked", False))
+    try:
+        links = id_store.list_links(include_revoked=include_revoked)
+    except id_store.LinkError as exc:
+        print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+        return exc.exit_code
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "links": [id_store.link_to_dict(link) for link in links],
+                    "count": len(links),
+                    "include_revoked": include_revoked,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return id_store.EXIT_LINK_OK
+    if not links:
+        suffix = "" if include_revoked else " (active only; use --all for revoked)"
+        print(f"no identity links{suffix}")
+        return id_store.EXIT_LINK_OK
+    for link in links:
+        line = (
+            f"{link.link_id} {link.status} alias={link.alias_uid}"
+            f" canonical={link.canonical_uid} created_at={link.created_at}"
+            f" created_by={link.created_by} operator_profile={link.operator_profile}"
+            f" reason={link.reason!r}"
+        )
+        if link.status != "active":
+            line += (
+                f" revoked_at={link.revoked_at} revoked_by={link.revoked_by}"
+                f" revoked_reason={link.revoked_reason!r}"
+            )
+        print(line)
+    return id_store.EXIT_LINK_OK
+
+
+def _handle_identity_unlink(args) -> int:
+    """``shepherd identity unlink <alias_uid> --reason … [--apply] [--json]``.
+
+    默认 dry-run；``--apply`` 需要进程内已证明的 platform-admin（无 ``--by``）。
+    幂等：没有 active 链接 ⇒ 成功 no-op（不新行、不新事件，退出码 0）。
+    撤销是 ``status='revoked'``（历史行保留）+ ``identity.link_revoked`` 审计事件
+    （事件写不进去 ⇒ 整笔回滚）。
+
+    退出码 · Exit codes: 同 ``identity link``（0 / 1 / 2 / 3）。
+    """
+    import json
+
+    from . import identity_store as id_store
+    from .flow import commands as flow_commands
+
+    apply = bool(getattr(args, "apply", False))
+    alias_raw = (getattr(args, "alias_uid", "") or "").strip()
+    reason = (getattr(args, "reason", "") or "").strip()
+
+    operator = None
+    if apply:
+        operator, code = _identity_link_operator()
+        if operator is None:
+            return code
+
+    def _audit(link) -> int | None:
+        who = operator or {}
+        return flow_commands.emit_identity_link_event(
+            flow_commands.ACTION_IDENTITY_LINK_REVOKED,
+            alias_uid=link.alias_uid,
+            canonical_uid=link.canonical_uid,
+            link_id=link.link_id,
+            reason=link.revoked_reason or reason,
+            actor_uid=who.get("operator_uid", ""),
+            operator_profile=who.get("operator_profile", ""),
+            operator_proven=bool(who.get("operator_proven", False)),
+            operator_proof=who.get("operator_proof", ""),
+        )
+
+    try:
+        outcome = id_store.unlink_identity(
+            alias_raw,
+            reason=reason,
+            revoked_by=(operator or {}).get("operator_uid", ""),
+            operator_profile=(operator or {}).get("operator_profile", ""),
+            apply=apply,
+            audit=_audit if apply else None,
+        )
+    except id_store.LinkError as exc:
+        print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+        return exc.exit_code
+    if getattr(args, "json", False):
+        print(json.dumps(id_store.outcome_to_dict(outcome), ensure_ascii=False))
+        return id_store.EXIT_LINK_OK
+    _print_identity_link_outcome(outcome)
+    return id_store.EXIT_LINK_OK
 
 
 def _handle_subcommand(args) -> int | None:

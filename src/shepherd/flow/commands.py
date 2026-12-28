@@ -164,6 +164,14 @@ CODE_REASON_REQUIRED = "reason_required"
 ACTION_IDENTITY_ATTRIBUTE_CHANGED = "identity.attribute_changed"
 #: ``identity.app_scope_changed``（同上；§9.3.3）。
 ACTION_IDENTITY_APP_SCOPE_CHANGED = "identity.app_scope_changed"
+#: ``identity.link_created`` / ``identity.link_revoked``（0.8.0 · #405 · M3；审批人规范
+#: 身份设计 §4.6）。**不进** automation trigger 目录（不是可订阅业务事件）。
+ACTION_IDENTITY_LINK_CREATED = "identity.link_created"
+ACTION_IDENTITY_LINK_REVOKED = "identity.link_revoked"
+IDENTITY_LINK_AUDIT_ACTIONS: tuple[str, ...] = (
+    ACTION_IDENTITY_LINK_CREATED,
+    ACTION_IDENTITY_LINK_REVOKED,
+)
 #: ``PUT /v1/identities/{uid}/attributes`` 的 body 闭集（§9.5.2）。
 IDENTITY_ATTRIBUTE_BODY_FIELDS: tuple[str, ...] = (
     "attributes",
@@ -24948,6 +24956,70 @@ def set_identity_attributes(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+def emit_identity_link_event(
+    action: str,
+    *,
+    alias_uid: str,
+    canonical_uid: str,
+    link_id: str,
+    reason: str,
+    actor_uid: str,
+    operator_profile: str = "",
+    operator_proven: bool = False,
+    operator_proof: str = "",
+    conn: sqlite3.Connection | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """``identity.link_created`` / ``identity.link_revoked`` 审计事件（0.8.0 · #405 · M3）。
+
+    真源：``docs/design/approval-identity.md`` §4.6。落点与 ``identity.app_scope_changed``
+    相同：走本模块 ``_emit`` → ``domain_events``（``resource_type='identity'`` /
+    ``resource_id=alias_uid`` / ``project_id=''`` / ``actor_uid`` = 操作者规范 uid）；
+    payload：``alias_uid`` / ``canonical_uid`` / ``link_id`` / ``reason`` /
+    ``operator_profile`` / ``operator_proven`` / ``operator_proof``。
+
+    返回事件 id；**写不进去返回 ``None``**（不抛）—— 调用方必须回滚 identity.db 那一笔：
+    不留无痕链接。事件在独立 flow.db 连接里提交（跨库无分布式事务；顺序由调用方保证）。
+    """
+    if action not in IDENTITY_LINK_AUDIT_ACTIONS:
+        raise ValueError(f"unknown identity link audit action: {action!r}")
+    now = int(guard.now_ms() if now_ms is None else now_ms)
+    actor = str(actor_uid or "").strip()
+    subject = subjects.Subject(
+        uid=actor, kind="human", handle=str(operator_profile or "")
+    )
+    payload: dict[str, Any] = {
+        "alias_uid": str(alias_uid or ""),
+        "canonical_uid": str(canonical_uid or ""),
+        "link_id": str(link_id or ""),
+        "reason": str(reason or ""),
+        "operator_profile": str(operator_profile or ""),
+        "operator_proven": bool(operator_proven),
+        "operator_proof": str(operator_proof or ""),
+    }
+    owned = conn is None
+    work = flow_db._connect() if owned else conn
+    try:
+        event_id = _emit(
+            work,
+            action,
+            "identity",
+            str(alias_uid or ""),
+            subject=subject,
+            project_id="",
+            payload=payload,
+            now_ms=now,
+        )
+        if owned:
+            work.commit()
+        return event_id
+    except Exception:  # noqa: BLE001 - 「写不进去」统一用 None 表达（调用方回滚）
+        return None
+    finally:
+        if owned:
+            guard.close_quietly(work)
+
+
 def set_identity_app_scopes(
     credential: subjects.Credential | None,
     *,
@@ -25172,6 +25244,11 @@ __all__ = [
     "IDENTITY_ATTRIBUTE_BODY_FIELDS",
     "set_identity_app_scopes",
     "set_identity_attributes",
+    # 0.8.0 · #405 M3 · 显式身份链接审计事件
+    "ACTION_IDENTITY_LINK_CREATED",
+    "ACTION_IDENTITY_LINK_REVOKED",
+    "IDENTITY_LINK_AUDIT_ACTIONS",
+    "emit_identity_link_event",
     # 0.7.2 · 迁移 070 · 项目 Sprint
     "ACTION_ISSUE_SPRINT_CHANGED",
     "CODE_SPRINT_CLOSED",
