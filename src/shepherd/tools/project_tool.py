@@ -358,8 +358,9 @@ def _create_now(
 ) -> str:
     """授权通过 ⇒ 落库 · Approved ⇒ persist（**先建项目，再逐条挂路径**）.
 
-    ``created_by`` = **授权人**（``human:<open_id>``）；拿不到决策人 ⇒
-    ``human:unknown``（**不编造**，审计侧如实体现）。
+    ``created_by`` = **授权人的规范人类 uid**（0.8.0 · #405：``resolve_approval_actor``
+    优先复核 ``req.decided_by_uid``，否则按 ``decided_by`` 现解析；解析不到 ⇒ 零写入）。
+    ``owner`` 同 uid（``create_project`` 既有逻辑：人是 owner + 调用方 AI maintainer）。
 
     ``workspace_mode='none'`` ⇒ **不挂任何路径**（校验阶段已保证 ``paths`` 为空）：
     管理型项目的「没有工作区」是创建时的事实，不是事后补出来的。
@@ -386,24 +387,22 @@ def _create_now(
             payload_fail["code"] = code
         return _dumps(payload_fail)
 
-    # #149：成员写边界统一解析（走 #141 resolver）—— 授权人 human:<id> 与调用方
-    # profile id 都先归一到 canonical UID 再落库；解析失败显式 create_failed，不静默写 legacy。
-    from ..flow import subjects as _subjects
+    # #405 · 0.8.0：授权人归属 = **规范人类 uid**（``req.decided_by_uid`` 优先复核；
+    # 老行 / 直接构造的 req 按 ``decided_by`` 现解析）。解析不到 / 歧义 / 链接断 ⇒
+    # fail closed（稳定错误码 + **零写入**：不建项目、不写成员、不挂路径）。
+    from ..approval.decider_identity import resolve_approval_actor
 
-    try:
-        approved_res = _subjects.resolve_member_identity(raw_approved_by)
-    except Exception as exc:  # noqa: BLE001 - resolver 异常单独成码
+    actor = resolve_approval_actor(req)
+    if not actor.ok:
         return _fail_create(
-            f"授权人身份解析异常 · approver resolution failed: {exc}",
-            _subjects.CODE_IDENTITY_RESOLUTION_FAILED,
+            f"授权人身份无法解析 · approver identity unresolved: {raw_approved_by} "
+            f"({actor.code}) {actor.detail}".strip(),
+            actor.code,
         )
-    if not approved_res.ok:
-        return _fail_create(
-            f"授权人身份无法解析 · approver identity unresolvable: "
-            f"{raw_approved_by} ({approved_res.code}) {approved_res.detail}".strip(),
-            approved_res.code,
-        )
-    approved_by = approved_res.uid
+    approved_by = actor.uid
+
+    # #149：调用方（AI）profile id 仍走成员写边界解析（与授权人两套口径，不混用）。
+    from ..flow import subjects as _subjects
 
     caller = _caller()
     agent_uid = ""

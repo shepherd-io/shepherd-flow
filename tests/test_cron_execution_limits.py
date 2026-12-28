@@ -31,6 +31,13 @@ CALLER = "test-owner"
 CONTRACT = "* * * * *"
 HOME = Path(__file__).resolve().parents[1]
 
+#: 审批卡决策人 ``ou_user`` 在身份账本里的 uid。
+#:
+#: 契约变更（#405 · 0.8.0）：续期批准人写**规范人类 uid**（``cron_grants.approved_by``
+#: + 审计 ``changed_by='human:<uid>'``），不再是原始渠道键 ``ou_user``；解析不到
+#: ⇒ fail closed。本文件的夹具因此给 ``ou_user`` 落一条绑定（无链接 ⇒ 保留聊天 uid）。
+APPROVER_UID = "0000000000000042"
+
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path):
@@ -50,6 +57,14 @@ def _isolated(monkeypatch, tmp_path):
         encoding="utf-8",
     )
     (pdir / "profile.env").write_text("FAKE_API_KEY=k\n", encoding="utf-8")
+    # #405 · 0.8.0：续期批准人解析走身份账本（ou_user → 人类 uid）
+    from shepherd.identity_store import IdentityStore
+
+    identity_path = str(tmp_path / "identity.db")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", identity_path)
+    with IdentityStore(identity_path) as store:
+        store.create_identity("human", uid=APPROVER_UID, handle="renew-approver")
+        store.bind("feishu", "open_id", "ou_user", APPROVER_UID)
     S.ensure_schema()
     yield
 
@@ -196,7 +211,7 @@ class TestRenewApproval:
         assert job["max_runs"] == 15 and job["base_max_runs"] == 5
         assert job["run_count"] == run_count_before        # 累计计数保留
         assert out["grant"]["status"] == "active"
-        assert out["grant"]["approved_by"] == "ou_user"
+        assert out["grant"]["approved_by"] == APPROVER_UID
         assert out["grant"]["request_id"] == "req-1"
         assert out["grant"]["review_at"]
         assert out["grant"]["approval_id"] == out["approval_id"]

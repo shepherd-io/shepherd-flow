@@ -947,11 +947,32 @@ async def _renew(
             adapter=_adapter,
         ) as req:
             if req.approved():
+                # #405 · 0.8.0：续期批准人写**规范人类 uid**（cron_grants.approved_by +
+                # 审计 changed_by='human:<uid>'）。解析不到 / 歧义 / 链接断 ⇒ fail closed：
+                # 不落地续期（grant 落 timeout、approved_by 留空），稳定错误码。
+                from ..approval.decider_identity import resolve_approval_actor
+
+                actor = resolve_approval_actor(req)
+                if not actor.ok:
+                    # 不写归属：grant 落 timeout，approved_by 留空（原始渠道键留在
+                    # approval_requests.decided_by 可回查，不铸进归属列）。
+                    _limits.finalize_request(
+                        grant["id"], approval_id=req.id, status=_limits.STATUS_TIMEOUT,
+                        decided_by="", decided_by_name=req.decided_by_name,
+                    )
+                    return _reject(
+                        actor.code,
+                        _t(
+                            "renew_approver_identity_unresolved",
+                            outcome=actor.outcome,
+                            detail=actor.detail,
+                        ),
+                    )
                 try:
                     applied = _limits.apply_grant(
                         grant["id"],
                         approval_id=req.id,
-                        approved_by=req.decided_by,
+                        approved_by=actor.uid,
                         approved_by_name=req.decided_by_name,
                     )
                 except CronError as exc:

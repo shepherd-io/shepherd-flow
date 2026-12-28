@@ -623,6 +623,7 @@ cron:
   max_runs_raise_denied: "不能提高上限：任务 {job_id} 当前上限为 {current}（只能下调）；续期请走续期申请（需人类批准）"
   self_extension_denied: "拒绝：本智能体运行由定时任务 {job_id} 唤起，定时任务不得为自己申请续期（自续期）"
   renew_kind_invalid: "续期种类非法：{kind}（可选：{valid}）"
+  renew_approver_identity_unresolved: "续期批准人身份无法解析（{outcome}：{detail}）；续期未落地"
   add_runs_out_of_range: "追加执行次数非法：{value}（需为正整数且不超过 {limit}）"
   review_days_out_of_range: "复核天数非法：{value}（需为正整数且不超过 {limit}）"
   request_id_invalid: "请求编号非法：长度不得超过 {limit}"

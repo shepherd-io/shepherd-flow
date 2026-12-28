@@ -42,6 +42,18 @@ MACHINE_KEY_PREFIXES = ("audit:", "system:", "agent:")
 HUMAN_KEY_PREFIX = "human:"
 #: outcome 闭集 · Closed outcome set.
 OUTCOMES = ("resolved", "unresolved", "ambiguous", "invalid", "machine_key", "unavailable")
+#: 审批驱动写入的稳定失败码（``create_failed`` 等）· Stable codes for fail-closed writes.
+ACTOR_ERROR_CODES = {
+    "unresolved": "approver_identity_unresolved",
+    "machine_key": "approver_identity_unresolved",
+    "ambiguous": "approver_identity_ambiguous",
+    "invalid": "approver_identity_invalid",
+    "unavailable": "approver_identity_unavailable",
+}
+
+
+def _actor_error_code(outcome: str) -> str:
+    return ACTOR_ERROR_CODES.get(outcome, "approver_identity_unresolved")
 
 
 @dataclass(frozen=True)
@@ -285,9 +297,84 @@ def resolve_decider(
         )
 
 
+@dataclass(frozen=True)
+class ApprovalActor:
+    """审批驱动写入可用的审批人归属（``docs/design/approval-identity.md`` §6.1）."""
+
+    uid: str                # canonical 人类 uid；'' = 不可写归属
+    outcome: str            # resolved | unresolved | ambiguous | invalid | machine_key | unavailable
+    via: str = ""           # credential | binding | binding+link
+    code: str = ""          # 稳定失败码（outcome != resolved 时非空）
+    detail: str = ""
+    link_id: str = ""
+    source: str = ""        # decided_by_uid（复核）| decided_by（现解析）
+    identity: DeciderIdentity | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome == "resolved" and bool(self.uid)
+
+
+def _check_uid(uid_text: str, *, source: str) -> ApprovalActor:
+    """已解析 uid 的复核：仍须是 active human，并跟随 active 链接."""
+    try:
+        normalized = identity.normalize_uid(uid_text)
+    except identity.IdentityError:
+        return ApprovalActor(
+            uid="", outcome="invalid", code=_actor_error_code("invalid"),
+            detail="decided_by_uid_invalid", source=source,
+        )
+    try:
+        lookup = canonical_human_uid(normalized)
+    except Exception as exc:  # noqa: BLE001 - 账本读不动一律 fail closed
+        return ApprovalActor(
+            uid="", outcome="unavailable", code=_actor_error_code("unavailable"),
+            detail=str(exc)[:200], source=source,
+        )
+    if lookup.outcome in ("self", "linked"):
+        return ApprovalActor(
+            uid=lookup.uid, outcome="resolved", via="credential",
+            link_id=lookup.link_id, detail=lookup.detail, source=source,
+        )
+    outcome = "unavailable" if lookup.outcome == "unavailable" else "invalid"
+    return ApprovalActor(
+        uid="", outcome=outcome, code=_actor_error_code(outcome),
+        link_id=lookup.link_id, detail=lookup.detail, source=source,
+    )
+
+
+def resolve_approval_actor(req) -> ApprovalActor:
+    """把已决审批请求的审批人解析成可写归属的 canonical uid（§6.1，只读）.
+
+    1. ``req.decided_by_uid`` 非空 ⇒ 复核它（仍是 active human；跟随 active 链接）；
+    2. 否则（老行 / 直接构造的 req）⇒ :func:`resolve_decider` 按原始 ``decided_by`` 现解析；
+    3. 任一失败 ⇒ 返回非 ``resolved`` 的 :class:`ApprovalActor`（带稳定失败码），
+       调用方 **fail closed**（不写归属、零半截）。
+    """
+    decided_uid = str(getattr(req, "decided_by_uid", "") or "").strip()
+    if decided_uid:
+        return _check_uid(decided_uid, source="decided_by_uid")
+    raw = str(getattr(req, "decided_by", "") or "").strip()
+    decider = resolve_decider(raw, channel="feishu")
+    if decider.outcome == "resolved" and decider.uid:
+        return ApprovalActor(
+            uid=decider.uid, outcome="resolved", via=decider.via,
+            link_id=decider.link_id, detail=decider.detail,
+            source="decided_by", identity=decider,
+        )
+    return ApprovalActor(
+        uid="", outcome=decider.outcome, code=_actor_error_code(decider.outcome),
+        link_id=decider.link_id, detail=decider.detail,
+        source="decided_by", identity=decider,
+    )
+
+
 __all__ = [
+    "ACTOR_ERROR_CODES",
     "MACHINE_KEY_PREFIXES",
     "OUTCOMES",
+    "ApprovalActor",
     "DeciderIdentity",
+    "resolve_approval_actor",
     "resolve_decider",
 ]

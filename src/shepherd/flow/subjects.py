@@ -1027,6 +1027,52 @@ def canonical_uid(identifier: str, *, conn: sqlite3.Connection | None = None) ->
     return resolution.uid if resolution.ok else ""
 
 
+def _linked_human_uid(value: str) -> str:
+    """同人比较用的规范 uid：只认 uid 形态，经 ``canonical_human_uid`` 跟随 active 链接.
+
+    非 uid 形态 / 账本读不动 / ``invalid`` / ``unavailable`` ⇒ 空串（调用方按字面比较）。
+    """
+    from shepherd import identity as _identity
+    from shepherd import identity_store as _identity_store
+
+    text = str(value or "").strip()
+    if not text or not _identity.is_uid(text):
+        return ""
+    try:
+        lookup = _identity_store.canonical_human_uid(_identity.normalize_uid(text))
+    except Exception:  # noqa: BLE001 - 账本故障按字面比较，不放宽
+        return ""
+    if lookup.outcome in ("self", "linked"):
+        return lookup.uid
+    return ""
+
+
+def same_human(a: Any, b: Any) -> bool:
+    """同人比较（#405 · 0.8.0）：两边经 ``canonical_human_uid`` 归一后比较（跟随 active 链接）.
+
+    只用于「是不是同一人」（自批 / 提议者 ≠ 批准者 / 验收独立性这类**同人**判定）；
+    **授权判定仍按 uid 字面**（链接不是授权，``acting_as`` 不跟随链接）。
+
+    口径（``docs/design/approval-identity.md`` §6.4）：
+
+    - 字面相同 ⇒ ``True``；
+    - 一方是 active 链接的 alias、另一方是其 canonical ⇒ ``True``；
+    - 无链接 ⇒ canonical 归一后仍是各自 uid（与今天的字面比较等价）；
+    - 账本读不动 / 链接断 / ``invalid`` ⇒ 按**原字面**比较（不因账本故障放宽）。
+    """
+    left = str(a or "").strip()
+    right = str(b or "").strip()
+    if not left or not right:
+        return left == right
+    if left == right:
+        return True
+    left_uid = _linked_human_uid(left)
+    right_uid = _linked_human_uid(right)
+    if not left_uid or not right_uid:
+        return False
+    return left_uid == right_uid
+
+
 def _owner_from_relations(conn: sqlite3.Connection, uid: str) -> str:
     """``agent_relations`` 里指向某人的父账号（``relation='owner'`` 优先）。
 
