@@ -628,6 +628,30 @@ Authorization: Bearer <持 identity:directory:read 的 app 凭据>
 - **(j) 给 presence 单开 `identity:presence:read` scope** —— 否决：可见性已有上下文判
   据（本人 / owner / 共享项目 / 目录 scope）；再开一个 scope 会多一套会漂移的授权。
 
+### 6.8 显式身份链接（`identity_links`，0.8.0 · #405）
+
+同一个人的两个 active human uid（聊天侧 A、IdP 登录侧 B）之间**没有共同键**，不能靠
+启发式自动归一（[unified-uid.md](unified-uid.md) §3.3 弱标识不合并）。0.8.0 新增**显式链接** `alias_uid → canonical_uid`
+（纯加表 `identity_links`，`identity_store._ensure_schema()` 自愈，**不占 flow 迁移号**）：
+
+- **唯一写入口**：进程内已证明的 platform-admin CLI（`shepherd identity link|unlink|links`，
+  与 owner claim / 身份属性 override 同一证明链）。**不提供 HTTP 端点**，不新增 app scope
+  —— 合并人类身份是信任根动作，HTTP 凭据证明不了调用进程。
+- **仅改归属解析**：`account_bindings` 原封不动（飞书消息路由、会话 / 记忆归属不变）；
+  不合并行、不停用、不删。`canonical_human_uid()` 只在**审批归属解析**（`decided_by_uid`）
+  与**同人比较**（自批判定）里被跟随；**授权判定仍按 uid 字面**（[approval-identity.md](approval-identity.md) §二 I3「链接不是授权」）。
+- **canonical 资格**：`kind='human'` + `status='active'` + 至少一条 active 登录侧绑定
+  （`scope ∈ {tenant, global}` 且 `channel` 形如 `<issuer>:<tenant>`）。无 IdP 的部署
+  没有链接，行为与今天一致。
+- **前置校验全部 fail closed**：同 uid / 非 human / 停用 / 无登录侧绑定 / 一 alias 多链接
+  / 成链 / 缺 reason 一律拒绝；重复 link、重复 unlink 幂等；撤销是 `status='revoked'`
+  （历史行保留）；每次写 `domain_events`（`identity.link_created` / `identity.link_revoked`），
+  事件写失败整笔回滚。
+- **旧数据修复**：`shepherd identity repair-approval-ownership`（默认 dry-run；`--apply`
+  强制备份 + 单事务 + 幂等 + 审计事件）只修「active link 的 alias 且 `created_by=alias`
+  且 alias 仍是 active owner」的审批误铸项目；歧义只报告不改。
+- 规格、判定表、测试与风险见 [审批人规范身份](approval-identity.md)。
+
 ---
 
 ## 七、客户端
