@@ -794,6 +794,34 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.24 升级到 0.7.3
+
+0.7.3 是 0.7.2 之上的身份读面收口版本：**全局身份目录** `GET /v1/identities`（#425）—— 授权不是新角色，而是 app 能力标签 `identity:directory:read`（`app_profiles.scopes` 闭集 2 → 3 值、默认关闭、生成 / 收回走 CLI `shepherd identity app-scope set <app-uid> --scopes identity:directory:read` 并写 `identity.app_scope_changed` 审计；人类 / 智能体 / 无 scope 的 app 一律同一 `403 forbidden` + `details.reason=identity_directory_scope_required`，`acting_as` 借不到），闭集参数 `kind` / `status` / `limit` / `cursor`、`(created_at, uid)` keyset 分页、游标 scope `(kind, status, viewer_uid)`、`IdentityDirectoryPage`、投影新增 `last_seen_at_ms`；同版还有 `identities.last_seen_at`（身份账本一列，唯一写入口 `touch_last_seen` + 300 秒进程内合并 + 条件 `UPDATE`，API / 飞书 / web / embed / 牧笛全入口覆盖，可见性：本人 / active owner / 共享 active 项目读者 / 持目录 scope 的 app / 进程内 platform-admin，其余 `null`，不回填）与三个快修：`knowledge` 工具的 `project` 按内部 id / `project_key` / 项目名解析（#255，全仓唯一解析点 `flow/projects.py::resolve_project_ref`，未知 ⇒ `project_not_found`、歧义 ⇒ `project_ambiguous` + 候选、项目存在无库仍 `knowledge_unavailable`）、`parent_issue_id` 支持 `PATCH /v1/issues/{issueId}` 重挂 / 清空（空串 = 顶层，`null` 仍 `400 null_not_allowed`）与 Issue 列表原生过滤并写 `issue.parent_changed` 事件（#268）、内置能力型技能 `model-config-guide`（#101，纯文档 / 技能，无运行期变更）。**本版无新迁移**：flow latest 仍是 **070**（**071 不占号** —— `identities.last_seen_at` 由身份账本 `identity_store._ensure_schema()` 幂等自愈补列，`#386` 同纪律），runtime.db 无新迁移（latest 仍是 **036**），升级支持基线仍是 **043**（0.2.0）。不新增 `config.yaml` 键、环境变量或 Python 依赖（新 app scope 是 `app_profiles.scopes` 数据，走 CLI 授予，不是配置键）。完整说明见 [releases/v0.7.3.md](releases/v0.7.3.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.7.2 = 070，0.7.3 = 070（无新迁移，071 不占号）。
+2. **备份照旧。** 换包前备份 `flow.db`、`identity.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚只需换回 0.7.2 包）。
+3. **无 flow 迁移要跑。** 本版没有新迁移文件：`migrations/`、`flow/db.py`、`schema_baseline` 与升级窗口零改动。身份账本新增列 `identities.last_seen_at TEXT NOT NULL DEFAULT ''` 由 `identity_store._ensure_schema()` 幂等 `ALTER` 补上（新库在建表语句表尾带列；并发 `duplicate column name` 兜底沿用 #386），**老库无需手工迁移**，历史行留空串 = 未知（不回填、不从 sessions / audit 猜）。runtime.db 同样不用跑（0.7.3 没有 runtime 迁移）。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.7.3`。
+5. **无新配置键（无需改配置）：** `config.yaml` 与 `deployment.automation.*` 原样可用；新 app scope 不是配置键（见下条，走 CLI 授予）。无新环境变量 / 依赖。
+6. **新 API 面 / 新权限（升级前知会）：**
+   - 全局身份目录：`GET /v1/identities?kind=&status=&limit=&cursor=`（只读；`kind` ∈ `human|agent|app`、`status` ∈ `active|disabled`、`limit` 默认 50 上限 200；**没有 `project_id` 过滤**，项目维度走既有的 `GET /v1/projects/{projectId}/identities`；`limit`+1 keyset 页恒满、仅末页可短；写方法 `405`）。**授权 = app 能力标签**：只有 `kind='app'` 的 active 身份且 `app_profiles.scopes` 精确含 `identity:directory:read` 才能调；其余一律同一 `403 forbidden`（`details.reason=identity_directory_scope_required`），未带凭据仍 `401`。没有新角色、没有新 header、HTTP 面不能自授。
+   - 授予 / 收回（运营）：`shepherd identity app-scope set <app-uid> --scopes identity:directory:read`（写 `app_profiles.scopes` 同事务写 `identity.app_scope_changed` 审计；`--scopes ''` = 收回）。**默认关闭** —— 升级后没有任何 app 带此 scope。
+   - 其它读面 / 写面变化：`GET /v1/identities` 是唯一新操作（契约 195 → **196** 操作）；`PATCH /v1/issues/{issueId}` 的 body 白名单新增 `parent_issue_id`（缺省 = 不改、空串 = 清回顶层、`null` 仍 `400 null_not_allowed`）；`GET /v1/projects/{projectId}/issues` 新增原生 `parent_issue_id` 过滤（端点级参数，空 = 不过滤、`KEY-123` 不解析、未知 / 跨项目 ⇒ 空页、非空进 cursor scope `:parent=`）。无新错误码；新 `invalid_argument` reasons：`parent_issue_id_not_found` / `parent_issue_id_other_project` / `parent_issue_id_self` / `parent_issue_id_cycle`。
+   - 契约：`docs/contracts/api-v1.yaml` 增加 1 条 path / 1 个操作（`GET /v1/identities`，共 **196** 个操作）、`IdentityDirectoryPage`、`IdentityProjection.last_seen_at_ms`（进 `required`）与 `ProjectIdentity` 措辞翻转；`info.version` 为 `0.7.3`。
+7. **行为变化：**
+   - **全局目录默认不可用**：升级后所有凭据对 `GET /v1/identities` 都得到 `403 forbidden`（`reason=identity_directory_scope_required`），运营按需 `app-scope set` 授权；`app_profiles.scopes` 闭集变三值（`identity:attributes:write` / `identity:attributes:sync` / `identity:directory:read`），不是写 scope，`acting_as` 借不到。枚举调用本身不写事件。
+   - **身份投影多一个恒定键 `last_seen_at_ms`**（`integer|null`）：`null` 不区分「不可见」与「从未记录」；停用目标与历史行 `null`；不参与任何授权判定、不是排序键；粒度 5 分钟，不当在线。客户端若做严格字段白名单需同步（`ProjectIdentity` 同）。`identities` 表多一列（`DEFAULT ''`，旧代码忽略）；`updated_at` 不动、不写事件。既有「读面账本逐字节不变」类断言在调用者本身在账本里时按 `last_seen_at` 列放宽。
+   - **`knowledge` 项目引用三分**：`project` 接受内部 id / `project_key` / 项目名（同时比对、按 id 去重）；未知 ⇒ `project_not_found`（**不是**「没建知识库」、不邀请建库），歧义 ⇒ `project_ambiguous` + 结构化 `candidates`，项目存在但无 `project_kb` 行 / 目录 ⇒ 仍是 `knowledge_unavailable`；返回体带 `project`（规范 id）与 `project_ref`（调用方原文）。`get_project_opt` / gate / API 项目短路径 / CLI 解析全部改走同一解析器。
+   - **`parent_issue_id` 可重挂**：新写 `issue.parent_changed`（`from` / `to` / `reason` / `actor`；清空时 `to` 为空串）进 automation trigger 目录，不新增条件投影路径；列表过滤只认规范化内部 id。
+   - **新内置技能 `model-config-guide`**（能力型，`src/shepherd/skills/model-config-guide/SKILL.md`）：只给 model / provider 配置判据并指回 `docs/design/configuration.md`；无运行期变更、无配置键。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.7.3；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）

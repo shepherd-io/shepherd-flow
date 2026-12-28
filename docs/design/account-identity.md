@@ -339,8 +339,8 @@ Authorization: Bearer <持 identity:directory:read 的 app 凭据>
   §6.2 同口径）。
 - **契约新增**：**1 条 path / 1 个操作**（`GET /v1/identities`）；契约操作总数
   **195 → 196**；**无新错误码**（复用 `forbidden` / `invalid_kind` / `invalid_status` /
-  `invalid_cursor` / `unknown_parameter` / `offset_not_supported`）。`info.version` 升
-  0.7.3 与 `docs/README.md` 的操作数留给发布准备，本版不动。
+  `invalid_cursor` / `unknown_parameter` / `offset_not_supported`）。`info.version` 已由
+  0.7.3 发布准备升为 0.7.3，`docs/README.md` 的操作数（196）已与契约逐条对账。
 
 #### 6.3.3 可见属性裁剪
 
