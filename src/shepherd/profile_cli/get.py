@@ -26,12 +26,12 @@ from typing import Any
 
 import yaml
 
+from .. import profile_files as fs
 from ..config_consumers import scan_consumers
 from ..config_loader import EnvOverrideError, load_profile_config_with_origin
 from ..config_schema import CONFIG_SCHEMA, KeySpec, is_exempt, schema_version
 from ..config_validator import format_errors, validate_config
 from ..context.window import declared_config_paths
-from . import filesystem as fs
 from .derived import derived_facts, derived_under, find_derived
 from .facts import (
     KeyFact,

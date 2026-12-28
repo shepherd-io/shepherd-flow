@@ -253,23 +253,22 @@ def display_name(profile_id: str | None = None) -> str:
 
 
 def profile_display_name(profile_id: str | None = None) -> str:
-    """profile 配置里的显示名（``profile.name``；读不到 ⇒ profile id 本身）。
+    """profile 配置里的显示名（真源 ``profiles/<id>/profile.yaml`` 的 ``profile.name``）.
 
-    **永不抛错**：展示层不该因为配置读失败而挂（查不到就显示 id，
+    一条实现：委托 :func:`shepherd.profile_files.display_name`（``mtime`` 缓存、不碰 DB）；
+    读不到 ⇒ profile id 本身。**永不抛错**：展示层不该因为配置读失败而挂（查不到就显示 id，
     这是「可发现的缺失」而不是「静默的错误值」）。
+
+    ⚠️ 旧别名 ``profile.display_name`` **不再读**（0.8.0 #102：一个字段一个名字，别名是第二份真相）。
     """
     pid = profile_id or current_profile()
     try:
-        from .config_loader import load_profile_config
+        from .profile_files import display_name as _profile_display_name
 
-        block = (load_profile_config(pid) or {}).get("profile") or {}
-        for key in ("name", "display_name"):
-            value = str(block.get(key) or "").strip()
-            if value:
-                return value
+        return _profile_display_name(pid)
     except Exception as exc:  # noqa: BLE001 - 展示层失败只降级成 id
         logger.debug("identity: 读不到 profile %s 的显示名：%s", pid, exc)
-    return pid
+        return pid
 
 
 def configured_agent_id(profile_id: str | None = None) -> str:

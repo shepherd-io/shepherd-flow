@@ -48,11 +48,11 @@ from typing import Any
 
 import yaml
 
+from .. import profile_files as fs
 from ..config_loader import EnvOverrideError, _deep_merge, load_profile_config_with_origin
 from ..config_schema import CONFIG_SCHEMA, KeySpec, is_credential_key, is_exempt, matches_type
 from ..config_validator import format_errors, validate_config
 from ..deploy.service_unit import resolve_unit_name
-from . import filesystem as fs
 from . import yaml_edit
 from .operator import (
     EXIT_IDENTITY_UNKNOWN,

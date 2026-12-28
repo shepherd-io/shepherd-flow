@@ -39,8 +39,8 @@ import subprocess
 import sys
 import time
 
+from .. import profile_files as fs
 from ..deploy.service_unit import resolve_unit_candidates
-from . import filesystem as fs
 from .operator import (
     EXIT_IDENTITY_UNKNOWN,
     judge,

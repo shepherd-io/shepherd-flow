@@ -15,7 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import filesystem as fs
+from .. import profile_files as fs
 
 EXIT_OK = 0
 EXIT_BAD = 2

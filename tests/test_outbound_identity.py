@@ -66,7 +66,7 @@ IDENTITY_PY = GATEWAY / "outbound_identity.py"
 MIGRATIONS_DIR = str(ROOT / "src" / "shepherd" / "migrations")
 
 HOST = "muyangren"          # 本体 agent（profile id）
-HOST_NAME = "牧羊人"         # 本体显示名（来自既有 profile_registry.name）
+HOST_NAME = "牧羊人"         # 本体显示名（profile 真源 profile.yaml 的 profile.name）
 FLUTE_CHAT = "flute:dm:shepherd:muyangren:shepherd:agent-c"
 
 
@@ -146,7 +146,7 @@ def _reset_identity_register():
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """临时 flow.db ＋ 临时 memory.db（含 ``profile_registry``）＋ 临时 SHEPHERD_HOME."""
+    """临时 flow.db ＋ 临时 memory.db（含 ``profile.yaml`` 真源）＋ 临时 SHEPHERD_HOME."""
     flow_path = str(tmp_path / "flow.db")
     monkeypatch.setattr(flow_db, "DB_PATH", flow_path)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", flow_path)
@@ -154,20 +154,14 @@ def env(tmp_path, monkeypatch):
     memory_path = str(tmp_path / "memory.db")
     monkeypatch.setenv("SHEPHERD_DB_PATH", memory_path)
     MigrationRunner(db_path=memory_path, migrations_dir=MIGRATIONS_DIR).run_all()
-    conn = sqlite3.connect(memory_path)
-    try:
-        conn.execute(
-            "INSERT INTO profile_registry (id, name, model, status) "
-            "VALUES (?, ?, 'stub-model', 'active')",
-            (HOST, HOST_NAME),
-        )
-        conn.commit()
-    finally:
-        conn.close()
 
     home = tmp_path / "home"
     (home / "profiles").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("SHEPHERD_HOME", str(home))
+    # 本体显示名取 profile 真源（⚠️ 契约变更 0.8.0 #102 M1：不再写 memory.db::profile_registry）
+    cfg_path = home / "profiles" / HOST / "profile.yaml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(f"profile:\n  name: {HOST_NAME}\n", encoding="utf-8")
 
     flow_db.ensure_schema()
     return SimpleNamespace(flow=flow_path, memory=memory_path, home=home, tmp=tmp_path)
@@ -181,7 +175,7 @@ def env(tmp_path, monkeypatch):
 class TestBuildIdentity:
 
     def test_host_name_from_profile_registry(self, env):
-        """本体名取既有 ``profile_registry.name``（不新建名字表）。"""
+        """本体名取 profile 真源 ``profile.yaml`` 的 ``profile.name``（不新建名字表）。"""
         assert OI.build_identity(HOST, 6) == "牧羊人·6号"
 
     def test_falls_back_to_agent_id(self, env):

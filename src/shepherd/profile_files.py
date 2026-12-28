@@ -1,6 +1,9 @@
-"""Profile 的文件系统事实 · Profile facts read from the filesystem.
+"""Profile 真源访问层 · Shared access layer for the profile source of truth.
 
-口径（``docs/design/configuration.md`` §7.1 / 本卡验收）：
+真源是 ``profiles/<id>/profile.yaml``（身份 = 文件），本模块是**运行时与 CLI 共用的
+唯一读面** —— 由 ``profile_cli/filesystem.py`` 上移而来（不保留旧模块：一个实现）。
+
+口径（``docs/design/configuration.md`` §7.1 / ``docs/design/profile-registry.md`` §五）：
 
 - ``profiles/<id>/profile.yaml`` 存在 ⇒ **这是身份**（身份真源 = 文件）
 - 只有 ``device_id`` ⇒ **设备目录**，不是身份（同名目录不等于同名 Profile）
@@ -8,10 +11,21 @@
 
 registry 只在 ``list`` 的 orphan 区与 ``show`` 的元数据注解里出现，
 ``get`` 完全不读它。
+
+名字解析（一条实现 · one implementation for every display name）：
+
+- :func:`declared_name` —— ``profile.name`` 的**声明值**（没声明 / 读不到 ⇒ ``""``）
+- :func:`display_name` —— ``declared_name(...) or profile_id``（展示用，永不抛错、永不返回空）
+- 两者都按 ``(path, mtime_ns, size)`` 进程内缓存解析结果（YAML 坏 ⇒ 当未声明 + debug 日志）；
+  **不触碰任何数据库** —— 旧展示名实现读 ``memory.db::profile_registry``，库不存在时还会
+  顺手建出一个 0 字节 ``memory.db``，那是被本层取代的副作用。
+
+Design: docs/design/profile-registry.md
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +35,9 @@ import yaml
 
 # 路径唯一出口 · The single path exit: ``SHEPHERD_HOME`` / ``SHEPHERD_PROFILES_DIR``
 # 只在这里解析，本模块**不再**手写 ``~/.shepherd``（双源 → get 读错实例 / set 写错实例）。
-from .. import paths
+from . import paths
+
+logger = logging.getLogger(__name__)
 
 #: 判定「这是一个 Profile」的唯一文件名 · The one file that makes a directory a Profile.
 PROFILE_CONFIG_NAME = "profile.yaml"
@@ -149,6 +165,73 @@ def load_yaml(profile_id: str, base_dir: str | None = None) -> dict:
             f"profile.yaml 顶层不是对象 · top level is {type(data).__name__}: {path}"
         )
     return data
+
+
+# ── 名字解析 · Names（一条实现）─────────────────────────────────────
+
+#: 解析结果缓存键 = ``(path, mtime_ns, size)`` ⇒ 文件一改键就变（自然失效，无需手工清）。
+#: 值 = 解析出的映射；读不了 / YAML 坏 / 顶层不是对象 ⇒ ``None``（缓存「没有」也是缓存）。
+_CONFIG_CACHE: dict[tuple[str, int, int], dict[str, Any] | None] = {}
+
+#: 缓存上限（进程内常驻；超了就清掉**同一文件**的旧键 —— 数量级 = profile 数，不是请求数）。
+_CONFIG_CACHE_MAX = 256
+
+
+def _cached_config(path: Path) -> dict[str, Any] | None:
+    """按 ``(path, mtime_ns, size)`` 缓存 ``profile.yaml`` 的解析结果（不碰 DB）."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None  # 文件不存在 / 读不到 ⇒ 未声明（不进缓存，别把缺文件记成「空配置」）
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    if key in _CONFIG_CACHE:
+        return _CONFIG_CACHE[key]
+    data, error = _read_yaml(path)
+    if error:
+        logger.debug("profile_files: 读不了 %s：%s", path, error)
+    if len(_CONFIG_CACHE) >= _CONFIG_CACHE_MAX:
+        for stale in [k for k in _CONFIG_CACHE if k[0] == key[0]]:
+            _CONFIG_CACHE.pop(stale, None)
+    _CONFIG_CACHE[key] = data
+    return data
+
+
+def declared_name(profile_id: str, base_dir: str | None = None) -> str:
+    """``profile.name`` 的**声明值**（没声明 / 读不到 / YAML 坏 ⇒ ``""``）· Declared name.
+
+    要区分「没有名字」的调用方用它（systemd ``Description=``、``profile show``）；
+    只要展示就用 :func:`display_name`。**永不抛错、不创建任何文件、不碰任何数据库**。
+    """
+    pid = (profile_id or "").strip()
+    if not pid:
+        return ""
+    data = _cached_config(config_path(pid, base_dir))
+    if not isinstance(data, dict):
+        return ""
+    block = data.get("profile")
+    if not isinstance(block, dict):
+        return ""
+    name = block.get("name")
+    if not isinstance(name, str):  # 类型不对 ⇒ 不猜（`123` / `[1, 2]` 都不是名字）
+        return ""
+    return name.strip()
+
+
+def display_name(profile_id: str, base_dir: str | None = None) -> str:
+    """展示用名字：``declared_name(...) or profile_id`` · Display name (never raises).
+
+    永不抛错、永不返回空（空 id ⇒ 空串）；读不到声明就显示 id —— 这是「可发现的缺失」，
+    不是「静默的错误值」。**不碰任何数据库**（旧实现读 ``memory.db::profile_registry``，
+    库不存在时会顺手建出一个 0 字节 ``memory.db``）。
+    """
+    pid = (profile_id or "").strip()
+    if not pid:
+        return ""
+    try:
+        return declared_name(pid, base_dir) or pid
+    except Exception as exc:  # noqa: BLE001 - 展示层绝不因为读不到名字而挂
+        logger.debug("profile_files: display_name 回退 id (%s): %s", pid, exc)
+        return pid
 
 
 @dataclass(frozen=True)
