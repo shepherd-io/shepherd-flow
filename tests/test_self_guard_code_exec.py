@@ -23,6 +23,7 @@ import pytest
 from shepherd.locales import LocaleManager
 from shepherd.paths import get_framework_root
 from shepherd.security.self_guard import (
+    _code_exec_single_unit,
     _command_summary,
     _extract_code_exec_source,
     check_command,
@@ -544,3 +545,266 @@ def test_read_pass_locale_key_exists_in_both_languages():
         for placeholder in ("{form}", "{basis}", "{summary}"):
             assert placeholder not in text, f"{lang} 占位符未替换: {placeholder}"
         assert ("ro URI" in text) and ("SELECT" in text)
+
+
+# ── E.9 惯用壳层写法进入只读证明（v4.2 · #170）· Idiomatic shell shapes ─────
+# 现场观察（#170）：`cd <dir> && python3 -c '…'` 与 `… 2>&1 | tail -40` 这类**不落盘**
+# 的写法把整条命令挡在只读证明之外。判据放宽的是**壳层形状**，不是证明本身：
+# 只有「一次代码执行 + 中性前缀/尾部」才进入 ② 的 AST 证明。
+
+
+def _assert_read_audit(r) -> None:
+    """只读放行 + 留痕的不变式 · Read-only pass + audit invariants."""
+    assert r.blocked is False, r.reason
+    assert r.decision == "allow"
+    assert r.category == "self_modify", "命中保护范围的只读放行必须留一行审计"
+    assert "ro URI" in r.reason, "放行理由要说清依据（只读 URI）"
+    assert "SELECT" in r.reason, "放行理由要点名 SQL 动词"
+
+
+@pytest.mark.parametrize("form", ["-c", "heredoc", "echo|python3 -"])
+def test_read_only_query_with_cd_prefix_passes_with_audit(tmp_path, form):
+    """``cd <dir> && python3 …``：中性 cwd 前缀不否掉只读证明（#170）."""
+    protected = str(tmp_path / "protected")
+    cmd = f"cd {tmp_path} && {_forms(_read_sql(f'{protected}/audit.db'))[form]}"
+    assert _code_exec_single_unit(cmd), "``cd … &&`` 前缀应被视为中性"
+    _assert_read_audit(check_command(cmd))
+
+
+@pytest.mark.parametrize("prefix", ["cd {d} &&", "pushd {d} &&", "cd {d};", "cd {d}\n"])
+def test_neutral_prefix_spellings_do_not_block_the_proof(tmp_path, prefix):
+    """``cd`` / ``pushd`` + ``&&`` / ``;`` / 换行：都是只影响 cwd 的中性前缀."""
+    protected = str(tmp_path / "protected")
+    cmd = prefix.format(d=tmp_path) + _forms(_read_sql(f"{protected}/audit.db"))["-c"]
+    assert _code_exec_single_unit(cmd), prefix
+    _assert_read_audit(check_command(cmd))
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "| tail -40",
+        "2>&1 | tail -40",
+        "2>&1|tail -40",
+        "| tail -n 20",
+        "| head -3",
+        "| wc -l",
+        "|& tail -5",
+        "| sort",
+        "| cut -c 1-80",
+        "| grep -c SELECT",
+        "> /dev/null",
+        "2>/dev/null",
+        "> /dev/null 2>&1",
+        "2>&1",
+    ],
+)
+def test_read_only_query_with_neutral_tail_passes_with_audit(tmp_path, tail):
+    """只读管道消费者与不落盘的重定向（``2>&1`` / ``> /dev/null``）不否掉证明（#170）."""
+    protected = str(tmp_path / "protected")
+    cmd = f"{_forms(_read_sql(f'{protected}/audit.db'))['-c']} {tail}"
+    assert _code_exec_single_unit(cmd), tail
+    _assert_read_audit(check_command(cmd))
+
+
+def test_cd_heredoc_pipeline_combined_is_a_read_pass(tmp_path):
+    """现场最常见的那一条：``cd <dir> && python3 - <<'PY' … PY 2>&1 | tail -40``."""
+    protected = str(tmp_path / "protected")
+    code = _read_sql(f"{protected}/audit.db")
+    cmd = f"cd {tmp_path} && python3 - <<'PY' 2>&1 | tail -40\n{code}\nPY"
+    assert _code_exec_single_unit(cmd)
+    _assert_read_audit(check_command(cmd))
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        " ; touch {p}/x",
+        " && rm -f {p}/x",
+        " || touch {p}/x",
+        " & touch {p}/x",
+        " | tee {p}/x",
+        " > {p}/x",
+        " >> {p}/x",
+        " 2>&1 > {p}/x",
+        " | sort -o {p}/x",
+        " | sed -i 's/a/b/' {p}/x",
+        " | python3 -c 'print(1)'",
+        " | head -5 ; touch {p}/x",
+    ],
+)
+def test_read_only_proof_does_not_cover_writes_after_it(tmp_path, suffix):
+    """只读证明只覆盖那一次代码执行：任何写操作 / 第二个执行段 ⇒ 不满足，仍升级."""
+    protected = str(tmp_path / "protected")
+    cmd = _forms(_read_sql(f"{protected}/audit.db"))["-c"] + suffix.format(p=protected)
+    assert not _code_exec_single_unit(cmd), suffix
+    r = check_command(cmd)
+    assert r.blocked and r.category == "self_modify", suffix
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["cd $(echo {d}) &&", "cd `echo {d}` &&", "cd {d} {p} &&", "cd - &&", "cd {p} && touch {p}/x &&"],
+)
+def test_non_neutral_cd_prefix_does_not_enter_the_proof(tmp_path, prefix):
+    """带展开 / 多操作数 / 附带写操作的「cd 前缀」不是中性前缀 ⇒ 不满足."""
+    protected = str(tmp_path / "protected")
+    cmd = prefix.format(d=tmp_path, p=protected) + _forms(
+        _read_sql(f"{protected}/audit.db")
+    )["-c"]
+    assert not _code_exec_single_unit(cmd), prefix
+    r = check_command(cmd)
+    assert r.blocked and r.category == "self_modify", prefix
+
+
+def test_write_redirect_after_heredoc_marker_is_not_a_read_pass(tmp_path):
+    """``<<'PY' > <保护目录>/out``：marker 之后的尾文本不能丢 —— 丢了就是 fail-open."""
+    protected = str(tmp_path / "protected")
+    code = _read_sql(f"{protected}/audit.db")
+    cmd = f"python3 - <<'PY' > {protected}/out.txt\n{code}\nPY"
+    assert not _code_exec_single_unit(cmd)
+    r = check_command(cmd)
+    assert r.blocked and r.category == "self_modify"
+
+
+def test_nohup_is_still_not_a_read_proof(tmp_path):
+    """``nohup`` 默认会写 nohup.out ⇒ 即便只是只读查询也不给证明."""
+    protected = str(tmp_path / "protected")
+    cmd = f"nohup {_forms(_read_sql(f'{protected}/audit.db'))['-c']}"
+    assert not _code_exec_single_unit(cmd)
+    r = check_command(cmd)
+    assert r.blocked and r.category == "self_modify"
+
+
+def _issue_170_cases(p: str, d: str) -> list[tuple[str, str, bool]]:
+    """#170 现场 9 类命令形态 → ``(说明, 命令, 是否应放行)``.
+
+    只有**能证明只读**的那一类（只读 URI + 常量只读 SQL）放行 + 留痕；库调用 /
+    普通连接 / 内省证明不了 ⇒ 保持拦截（fail-closed）。
+    """
+    introspect = (
+        "import sys\n"
+        f'sys.path.insert(0, "{p}")\n'
+        "import shepherd\n"
+        'print("ok")\n'
+    )
+    injector = (
+        f'sys_path = "{p}"\n'
+        "from shepherd.memory.injector import MemoryInjector\n"
+        'print(MemoryInjector.build_injection("x"))\n'
+    )
+    injector_from = (
+        f'sys_path = "{p}"\n'
+        "from shepherd.memory import injector\n"
+        'print(injector.MemoryInjector.build_injection("x"))\n'
+    )
+    injector_as = (
+        f'sys_path = "{p}"\n'
+        "import shepherd.memory.injector as inj\n"
+        'print(inj.MemoryInjector.build_injection("x"))\n'
+    )
+    injector_async = (
+        f'sys_path = "{p}"\n'
+        "import asyncio\n"
+        "from shepherd.memory.injector import MemoryInjector\n"
+        'print(asyncio.run(MemoryInjector.build_injection("x")))\n'
+    )
+    injector_limits = (
+        f'sys_path = "{p}"\n'
+        "from shepherd.memory.injector import MemoryInjector, MemoryInjectionLimits\n"
+        'print(MemoryInjector.build_injection("x", limits=MemoryInjectionLimits(max_items=3)))\n'
+    )
+    three_dbs = (
+        "import sqlite3\n"
+        f'con = sqlite3.connect("file:{p}/a.db?mode=ro", uri=True)\n'
+        'print(con.execute("SELECT count(*) FROM m").fetchone()[0])\n'
+        f'con = sqlite3.connect("file:{p}/b.db?mode=ro", uri=True)\n'
+        'print(con.execute("SELECT count(*) FROM m").fetchone()[0])\n'
+    )
+    update = (
+        "import sqlite3\n"
+        f'con = sqlite3.connect("file:{p}/a.db?mode=ro", uri=True)\n'
+        'con.execute("UPDATE t SET x = 1")\n'
+        "con.commit()\n"
+    )
+    return [
+        ("内省 + sys.path.insert", f"python3 -c {shlex.quote(introspect)}", False),
+        ("域函数（heredoc）", f"python3 - <<'PY'\n{injector}\nPY", False),
+        (
+            "三库 SELECT count(*)（cd + heredoc 2>&1 | tail）",
+            f"cd {d} && python3 - <<'PY' 2>&1 | tail -40\n{three_dbs}\nPY",
+            True,
+        ),
+        ("UPDATE … commit()", f"python3 - <<'PY'\n{update}\nPY", False),
+        ("域函数（-c + cd + tail）", f"cd {d} && python3 -c {shlex.quote(injector)} 2>&1 | tail -40", False),
+        ("import 变体（from … import memory）", f"python3 - <<'PY'\n{injector_from}\nPY", False),
+        ("import 变体（import … as）", f"python3 - <<'PY'\n{injector_as}\nPY", False),
+        ("asyncio.run 变体", f"python3 - <<'PY'\n{injector_async}\nPY", False),
+        ("MemoryInjectionLimits 实验", f"python3 - <<'PY'\n{injector_limits}\nPY", False),
+    ]
+
+
+@pytest.mark.parametrize("label,command,passes", _issue_170_cases("/PATH", "/DIR"))
+def test_issue_170_reported_shapes(tmp_path, label, command, passes):
+    """#170 报告的 9 类形态：能证明只读的放行 + 留痕，证明不了的仍然拦."""
+    protected = str(tmp_path / "protected")
+    cmd = command.replace("/PATH", protected).replace("/DIR", str(tmp_path))
+    r = check_command(cmd)
+    if passes:
+        _assert_read_audit(r)
+    else:
+        assert r.blocked and r.category == "self_modify", f"{label}: {r.reason}"
+
+
+# ── E.10 纯表达式写法进入只读证明（v4.2 · #170）· Pure read-only expressions ──
+
+_PURE_HEAD = (
+    "import sqlite3\n"
+    'con = sqlite3.connect("file:/tmp/a.db?mode=ro", uri=True)\n'
+)
+_PURE_ROWS = 'rows = con.execute("SELECT a FROM t").fetchall()\n'
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'print(con.execute("SELECT 1").fetchone()[0])',
+        _PURE_ROWS + "print(len(rows))",
+        _PURE_ROWS + "print(rows[:3])",
+        _PURE_ROWS + "print([r[0] for r in rows])",
+        _PURE_ROWS + 'print("\\n".join(str(r[0]) for r in rows))',
+        _PURE_ROWS + "for i, r in enumerate(rows):\n    print(i, r[0])",
+        _PURE_ROWS + "print(dict(rows[0]))",
+        _PURE_ROWS + "print(rows[0].keys())",
+        _PURE_ROWS + "print(sorted(rows, key=str))",
+        _PURE_ROWS + "for r in rows[:5]:\n    print(r[0])",
+        'x = "a,b"\nprint(x.split(",")[0], x.upper())',
+        'import os\nprint(os.path.expanduser("~/x"))',
+    ],
+)
+def test_pure_expression_spellings_are_read(body):
+    """只读值的纯表达式（下标 / 切片 / 推导式 / 纯函数 / 纯方法）不再掉进 unknown."""
+    source = body if body.startswith("import os") else _PURE_HEAD + body
+    assert classify_code_exec(source) == "read", body
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ('print(eval("1"))', "unknown"),
+        ('eval("1")', "unknown"),
+        ('open("/tmp/x", "w").write("x")', "unknown"),
+        ('print(open("/tmp/x").read())', "unknown"),
+        ('from os import system\nsystem("true")', "unknown"),
+        ('import subprocess\nsubprocess.run(["ls"])', "unknown"),
+        (_PURE_ROWS + "print(sorted(rows, key=lambda r: r[0]))", "unknown"),
+        (_PURE_ROWS + "print(getattr(rows, '__len__'))", "unknown"),
+        (_PURE_ROWS + '[r for r in rows]\nr.execute("SELECT 1")', "unknown"),
+        (_PURE_ROWS + 'con.execute("DELETE FROM t")', "write"),
+        (_PURE_ROWS + '[con.execute("DELETE FROM t") for _ in rows]', "write"),
+    ],
+)
+def test_pure_expression_widening_keeps_writes_and_dynamics_out(body, expected):
+    """放宽纯表达式不许把写 / 动态执行 / 绑定泄漏带进来."""
+    verdict = classify_code_exec(_PURE_HEAD + body)
+    assert verdict == expected, f"{body} → {verdict}"
