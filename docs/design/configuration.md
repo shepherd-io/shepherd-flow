@@ -380,15 +380,18 @@ L4 是**部署期的显式意图声明**（临时调试、容器编排），因�
 整组搬迁；Profile 侧只写 `hooks.enabled` + hook id + matcher，不写命令。详见
 [运行时事件钩子](agent-hooks.md)。
 
-**团队规范 `AGENTS.md` 的三份路径**同样全部由本模块出口解析（改 `SHEPHERD_HOME`
+**团队规范 `AGENTS.md` 的三个固定路径**同样全部由本模块出口解析（改 `SHEPHERD_HOME`
 就整组跟着走，不在调用方拼路径）：
 
 - `paths.get_instance_agents_path()` → `$SHEPHERD_HOME/AGENTS.md` —— 实例级，本实例所有智能体都遵守
 - `paths.get_profile_agents_path(<profile_id>)` → `$SHEPHERD_HOME/profiles/<id>/AGENTS.md` —— 该智能体专属
 - `paths.get_project_agents_path(<project_id>)` → `$SHEPHERD_HOME/projects/<id>/AGENTS.md` —— 该项目专属
 
-三份文件都**只是路径**：解析函数不建目录、不建文件。加载顺序、更新语义与大小上限
-见 [团队规范 AGENTS.md](agents-md.md)。
+三个函数都**只是路径**：解析函数不建目录、不建文件。另外两个发现域（**仓库根**与**嵌套目录**）
+**不经本模块**：它们的根来自 `flow.projects.list_paths(<project_id>)`（`project_paths` 表，
+primary 在前），在运行时现扫（深度 ≤3 层、跳过隐藏 / 噪音目录）—— 工程路径的真源是
+flow.db，不是实例数据目录。加载顺序、优先级、更新语义与大小上限见
+[团队规范 AGENTS.md](agents-md.md)。
 
 **项目家（`projects/<id>/`）** 的元数据清单同样只经本模块出土：
 

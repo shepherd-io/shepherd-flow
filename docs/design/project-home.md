@@ -123,8 +123,12 @@ YAML 用 `safe_dump(allow_unicode=True, sort_keys=False)` 渲染 —— **同样
 |---|---|---|
 | `projects/<id>/` 目录 | 本模块（`ensure_project_home`） | 首次使用（加路径 / 建 issue） |
 | `projects/<id>/project.yaml` | 本模块（生成物） | 同上，且内容变化时重写 |
-| `projects/<id>/AGENTS.md` | 管理员手写（`paths.get_project_agents_path` 只给路径） | 与项目清单无关，永不自动创建 |
+| `projects/<id>/AGENTS.md` | 管理员手写（`paths.get_project_agents_path` 只给路径）；加载与仓库 / 嵌套层发现见 [团队规范 AGENTS.md](agents-md.md) | 与项目清单无关，永不自动创建 |
 | `projects/<id>/knowledge/` | [`knowledge/scaffold.py`](project-kb-scaffold.md) | 人工确认后建库（独立 git 仓库 + vault + 库内绑定） |
+
+**`project.yaml` 不是规范来源**：`AGENTS.md` 加载器不读它（它是 DB 事实的生成物）——
+0.7.x 设计里「项目级 `AGENTS.md` 等项目清单一起接线」的 gating 已在
+[团队规范 AGENTS.md](agents-md.md) 里作废；清单落盘与 `AGENTS.md` 注入是两件事。
 
 一句话：**本模块只负责「项目在盘上有个身份」，不负责「项目在盘上有什么内容」**。
 

@@ -59,6 +59,7 @@
 41. [design/profile-registry.md](design/profile-registry.md) — Profile 元数据唯一真源与派生索引（0.8.0 · #102 设计）：真源 `profiles/<id>/profile.yaml`、唯一派生索引 `memory.db::profile_registry`、`registry rebuild` 唯一写手、`registry.db` / `data/registry.db` 退役、`display_name` / `db_query` / 能力矩阵声明源收敛
 42. [design/terminal-alternatives.md](design/terminal-alternatives.md) — terminal 的分类与替代工具（0.8.0 · #232 设计）：可复算的调用分类法与形状信号、只读替代工具契约（`list_dir` / `search_files` 参数补齐 / 只读 `git`）、优先级与「不做」清单、与 #170 的分工与成功度量
 43. [design/learning-review-evidence.md](design/learning-review-evidence.md) — 学习审查：基于证据的改进决策（0.8.0 · #134 设计）：信号识别与观测去重、偏好/意图 vs 行为断言验证、证据引用/反例/版本/复查条件、价值评估只排序、scoped memory / skill / KB / task record / check 归属边界、比较后六动作（create/update/merge/reference/supersede/decline）、隐私可见范围、结果追踪与抑制、灰度回滚与 M1–M6 拆解
+44. [design/agents-md.md](design/agents-md.md) — 团队规范 `AGENTS.md`：五个发现域（instance / profile / repo / nested / project）、管理员层高于仓库层、64/128 KiB 预算按优先级分配（0.8.0 · #296 设计：项目层接上线 + 仓库 / 嵌套发现）
 
 ## 对外接口与状态完整性
 
@@ -151,7 +152,7 @@
 | [design/coding-flow.md](design/coding-flow.md) | `src/shepherd/skills/coding-flow/`、`coding-philosophy/`、`code-review-flow/`、`src/shepherd/gateway/flow_enforcer.py` |
 | [design/i18n.md](design/i18n.md) | `src/shepherd/locales.py`、`locales/` |
 | [design/session-and-memory.md](design/session-and-memory.md) | `src/shepherd/memory/`、`src/shepherd/context/`、`src/shepherd/tools/session_search.py` |
-| [design/agents-md.md](design/agents-md.md) | `src/shepherd/context/agents_md.py`、`src/shepherd/paths.py`、`src/shepherd/context/builder.py`、`src/shepherd/gateway/core.py` |
+| [design/agents-md.md](design/agents-md.md) | `src/shepherd/context/agents_md.py`、`src/shepherd/paths.py`、`src/shepherd/flow/projects.py`、`src/shepherd/context/builder.py`、`src/shepherd/gateway/core.py`、`src/shepherd/gateway/tool_use_enforcer.py` |
 | [design/memory-write-channel.md](design/memory-write-channel.md) | `src/shepherd/tools/memory.py`、`src/shepherd/context/injector.py`、`src/shepherd/memory_backend.py`、`src/shepherd/learning/conflict_detector.py` |
 | [design/kanban-collaboration.md](design/kanban-collaboration.md) | `src/shepherd/kanban/` |
 | [design/perception.md](design/perception.md) | `src/shepherd/perception/`、`src/shepherd/memory/` |
