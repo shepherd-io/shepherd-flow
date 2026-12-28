@@ -17,6 +17,12 @@
 13. 非法 ``profile_id`` / ``project_id`` ⇒ 该层跳过 + warning（不打正文；``..`` 不再
     把实例级那份文件当项目规范读第二遍）—— design §3.1 / §七
 14. ``repo_paths=`` keyword-only 契约（0.8.0 M1 只收下参数，输出与 0.7.x 逐字一致）
+15. 仓库根层（0.8.0 M2 · design §3.2/§七）：``<path>/AGENTS.md`` 注入与
+    ``repo:<绝对路径>`` 标签、instance → profile → repo → project 顺序、
+    多路径按传入顺序（primary 在前）、不存在 / 相对 / 是文件跳过、
+    符号链接文件 / 同名目录跳过、``realpath`` 越界跳过、
+    ``REPO_MAX_ROOTS`` 上限（超出进未注入清单 + 日志，不静默丢弃）、
+    空项目上下文 / 非法 ``project_id`` ⇒ 仓库层不读
 """
 
 from __future__ import annotations
@@ -334,4 +340,190 @@ def test_repo_paths_kwarg_leaves_output_unchanged(home, tmp_path):
 
     with pytest.raises(TypeError):
         load_agents_md("alpha", "shepherd", [missing_repo])  # type: ignore[misc]
+
+
+# ── 15. 仓库根层 repo（0.8.0 M2 · design §3.2 / §七）────────────
+
+
+def _make_repo(path, body: str = "REPO-BODY\n"):
+    """建一个带 ``AGENTS.md`` 的工程目录，返回其绝对路径。"""
+    path.mkdir(parents=True, exist_ok=True)
+    _write(path / "AGENTS.md", body)
+    return str(path)
+
+
+def test_repo_root_injected_with_tag_and_order(home, tmp_path):
+    """仓库根层候选 ``<path>/AGENTS.md`` ⇒ ``repo:<绝对路径>``，顺序在 profile 之后、project 之前."""
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+    _write(home / "profiles" / "alpha" / "AGENTS.md", "PROFILE-BODY\n")
+    _write(home / "projects" / "shepherd" / "AGENTS.md", "PROJECT-BODY\n")
+    repo = _make_repo(tmp_path / "repo-primary")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+
+    heading = f"## 团队规范 · AGENTS.md（repo:{repo}）"
+    assert heading in text
+    order = [
+        text.index("（instance）"),
+        text.index("（profile:alpha）"),
+        text.index(f"（repo:{repo}）"),
+        text.index("（project:shepherd）"),
+    ]
+    assert order == sorted(order), "顺序必须是 instance → profile → repo → project"
+    assert (
+        text.index("INSTANCE-BODY")
+        < text.index("PROFILE-BODY")
+        < text.index("REPO-BODY")
+        < text.index("PROJECT-BODY")
+    )
+
+
+def test_repo_root_only_with_project_context(home, tmp_path, caplog):
+    """``project_id`` 为空 ⇒ 仓库层不成立（仓库层只在项目上下文里读取，design §六）."""
+    repo = _make_repo(tmp_path / "repo-primary")
+
+    assert load_agents_md("alpha", repo_paths=[repo]) == ""
+
+    with caplog.at_level(logging.WARNING, logger="shepherd.context.agents_md"):
+        text = load_agents_md("alpha", project_id="..", repo_paths=[repo])
+    assert "REPO-BODY" not in text
+    assert "（repo:" not in text
+    assert "非法 project_id" in caplog.text, "非法 project_id 同样按「没有项目上下文」处理"
+
+
+def test_repo_paths_follow_passed_order_primary_first(home, tmp_path):
+    """多工程路径按传入顺序（primary 在前）—— 不是按名字或 id 排序."""
+    primary = _make_repo(tmp_path / "zz-primary", "PRIMARY-BODY\n")
+    secondary = _make_repo(tmp_path / "aa-secondary", "SECONDARY-BODY\n")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[primary, secondary])
+    assert text.index(f"（repo:{primary}）") < text.index(f"（repo:{secondary}）")
+    assert text.index("PRIMARY-BODY") < text.index("SECONDARY-BODY")
+
+    swapped = load_agents_md("alpha", project_id="shepherd", repo_paths=[secondary, primary])
+    assert swapped.index(f"（repo:{secondary}）") < swapped.index(f"（repo:{primary}）")
+    assert swapped.index("SECONDARY-BODY") < swapped.index("PRIMARY-BODY")
+
+
+def test_repo_path_not_absolute_missing_or_not_dir_skipped(home, tmp_path, caplog):
+    """不存在 / 相对路径 / 是文件（不是目录）的工程路径 ⇒ 跳过（输出与不传逐字相同）."""
+    missing = str(tmp_path / "no-such-repo")
+    a_file = tmp_path / "not-a-dir.txt"
+    _write(a_file, "just a file\n")
+    blank = ""
+
+    legacy = load_agents_md("alpha", project_id="shepherd")
+    assert legacy == ""
+    with caplog.at_level(logging.DEBUG, logger="shepherd.context.agents_md"):
+        text = load_agents_md(
+            "alpha",
+            project_id="shepherd",
+            repo_paths=[missing, "relative/repo", str(a_file), blank],
+        )
+    assert text == legacy
+    assert "跳过" in caplog.text
+
+
+def test_repo_root_agents_md_missing_or_blank_keeps_output_unchanged(home, tmp_path):
+    """工程目录存在但没有 AGENTS.md / 空白文件 ⇒ 不产生空标题，输出逐字不变."""
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+    empty_repo = tmp_path / "empty-repo"
+    empty_repo.mkdir(parents=True)
+    blank_repo = _make_repo(tmp_path / "blank-repo", "  \n\t\n")
+
+    baseline = load_agents_md("alpha", project_id="shepherd")
+    text = load_agents_md(
+        "alpha", project_id="shepherd", repo_paths=[str(empty_repo), blank_repo]
+    )
+    assert text == baseline
+    assert "（repo:" not in text
+
+
+def test_repo_root_symlink_agents_md_skipped(home, tmp_path):
+    """仓库里 ``AGENTS.md`` 是符号链接 ⇒ 不读（``os.lstat`` 普通文件判定，design §七.2）.
+
+    两种形态都钉住：① 指向**仓库外**的凭据文件（lstat + realpath 越界双重拦住）；
+    ② 指向**仓库内**的普通文件 —— realpath 仍在工程路径之内，**只有** lstat
+    普通文件判定挡得住（反证：把 ``_is_regular_file`` 换成跟随软链的判定 ⇒ 这条必红）。
+    """
+    outside = tmp_path / "outside-secret.md"
+    _write(outside, "OUTSIDE-SECRET\n")
+    repo_out = tmp_path / "repo-symlink-out"
+    repo_out.mkdir()
+    (repo_out / "AGENTS.md").symlink_to(outside)
+    assert load_agents_md("alpha", project_id="shepherd", repo_paths=[str(repo_out)]) == ""
+
+    repo_in = tmp_path / "repo-symlink-in"
+    repo_in.mkdir()
+    _write(repo_in / "notes.md", "IN-REPO-TARGET\n")
+    (repo_in / "AGENTS.md").symlink_to(repo_in / "notes.md")
+    assert load_agents_md("alpha", project_id="shepherd", repo_paths=[str(repo_in)]) == ""
+
+
+def test_repo_root_agents_md_directory_skipped(home, tmp_path):
+    """仓库里 ``AGENTS.md`` 是同名目录 ⇒ 跳过，其余层照常."""
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+    repo = tmp_path / "repo-dir"
+    (repo / "AGENTS.md").mkdir(parents=True)
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[str(repo)])
+    assert "（repo:" not in text
+    assert "INSTANCE-BODY" in text
+
+
+def test_repo_root_candidate_outside_realpath_skipped(home, tmp_path, monkeypatch):
+    """候选的 ``realpath`` 不落在工程路径之内 ⇒ 跳过（纵深防御，design §七.3）."""
+    repo = _make_repo(tmp_path / "repo-escape")
+    real_realpath = os.path.realpath
+    candidate = os.path.join(repo, "AGENTS.md")
+    escaped = str(tmp_path / "elsewhere" / "AGENTS.md")
+
+    def fake_realpath(path):
+        if os.path.abspath(str(path)) == os.path.abspath(candidate):
+            return escaped
+        return real_realpath(path)
+
+    monkeypatch.setattr("shepherd.context.agents_md.os.path.realpath", fake_realpath)
+
+    assert load_agents_md("alpha", project_id="shepherd", repo_paths=[repo]) == ""
+
+
+def test_repo_roots_capped_at_repo_max_roots(home, tmp_path, caplog):
+    """``REPO_MAX_ROOTS`` 上限：只注入前 8 条工程路径；超出部分进未注入清单 + 日志."""
+    from shepherd.context.agents_md import REPO_MAX_ROOTS, _discover_repo_candidates
+
+    assert REPO_MAX_ROOTS == 8, "硬上限冻结为 8（design §3.4：不是配置项）"
+    repos = [
+        _make_repo(tmp_path / f"repo-{i:02d}", f"REPO-BODY-{i:02d}\n")
+        for i in range(REPO_MAX_ROOTS + 2)
+    ]
+
+    with caplog.at_level(logging.INFO, logger="shepherd.context.agents_md"):
+        text = load_agents_md("alpha", project_id="shepherd", repo_paths=repos)
+
+    for i in range(REPO_MAX_ROOTS):
+        assert f"（repo:{repos[i]}）" in text
+        assert f"REPO-BODY-{i:02d}" in text
+    for overflow in repos[REPO_MAX_ROOTS:]:
+        assert f"（repo:{overflow}）" not in text
+        assert overflow in caplog.text, "超上限的工程路径不得静默丢弃（至少落日志）"
+
+    candidates, dropped = _discover_repo_candidates(repos)
+    assert len(candidates) == REPO_MAX_ROOTS
+    assert dropped == [f"repo:{p}" for p in repos[REPO_MAX_ROOTS:]]
+
+
+def test_bad_repo_paths_do_not_consume_root_quota(home, tmp_path):
+    """不存在的工程路径不算「已发现」—— 不占用 ``REPO_MAX_ROOTS`` 配额."""
+    from shepherd.context.agents_md import REPO_MAX_ROOTS
+
+    repos = [
+        _make_repo(tmp_path / f"repo-{i:02d}", f"REPO-BODY-{i:02d}\n")
+        for i in range(REPO_MAX_ROOTS)
+    ]
+
+    noise = [str(tmp_path / f"missing-{i}") for i in range(3)]
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=noise + repos)
+    assert f"REPO-BODY-{REPO_MAX_ROOTS - 1:02d}" in text
 
