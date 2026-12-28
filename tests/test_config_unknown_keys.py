@@ -13,8 +13,10 @@
    有没有消费者看 ``config_consumers.scan_consumers``，近似键看 ``difflib``。
    这里只测「组合出来的结论」，不重复测那四个真源本身。
 
-另有一条**回归闸门**：存量实例里 schema 未登记的四个键（baseline）不得被判成
+另有一条**回归闸门**：存量实例里 schema 未登记的三个键（baseline）不得被判成
 「疑似拼写错误」—— 否则后续卡把近似键升成 error 时，存量 profile 会一开就红。
+
+``capabilities.capability_domains`` 已随 #102 M4 登记进 ``CONFIG_SCHEMA``，从 baseline 里移除 —— 现在它是**已知键**（不再是 UNKNOWN_KEY）。
 """
 
 from __future__ import annotations
@@ -40,10 +42,12 @@ _BASE: dict = {
 #: 存量实例的基线：真实 profile.yaml / shared.yaml 里 schema 未登记的键。
 BASELINE_UNKNOWN = (
     "mode",
-    "capabilities.capability_domains",
     "model.providers.deepseek.base_url",
     "model.providers.doubao.base_url",
 )
+
+#: #102 M4 起登记进 schema 的能力域声明键（原属 baseline）。
+CAPABILITY_DOMAINS_KEY = "capabilities.capability_domains"
 
 
 def _unknown_issues(config: dict, declared_keys=None):
@@ -162,6 +166,11 @@ def test_null_valued_typo_is_reported():
     )
     assert [issue.code for issue in issues] == [TYPO_KEY_CODE]
     assert "model.context_length" in issues[0].message
+
+
+def test_capability_domains_is_a_known_key():
+    """#102 M4：``capabilities.capability_domains`` 已登记 ⇒ 不再是 UNKNOWN_KEY."""
+    assert _unknown_issues(_with(CAPABILITY_DOMAINS_KEY, ["devops"])) == []
 
 
 def test_clean_config_has_no_unknown_keys():

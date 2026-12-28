@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from shepherd.config_loader import DEFAULT_CONFIG, DEFAULT_MAX_TURNS
 from shepherd.config_validator import (
+    CAPABILITY_DOMAINS_INVALID_CODE,
     MAX_TURNS_MAX,
     MAX_TURNS_MIN,
     MAX_TURNS_WARN_ABOVE,
@@ -203,3 +204,36 @@ def test_deprecated_report_needs_the_key_to_be_written():
     cfg = _cfg()
     cfg["capabilities"] = {"allowed_tools": []}
     assert [e for e in validate_config(cfg, declared_keys=[]) if e.code == "DEPRECATED_KEY"] == []
+
+
+# ── capabilities.capability_domains 形态（warning，不阻断）──────────
+
+def _capability_domains_issues(value) -> list:
+    """只取 capabilities.capability_domains 这一档的条目."""
+    cfg = _cfg()
+    cfg["capabilities"] = {"capability_domains": value}
+    return [e for e in validate_config(cfg) if e.path == "capabilities.capability_domains"]
+
+
+def test_capability_domains_valid_list_is_silent():
+    assert _capability_domains_issues(["devops", "code-review"]) == []
+    assert _capability_domains_issues([]) == []
+
+
+def test_capability_domains_non_list_is_warning():
+    """非 list ⇒ warning（不阻断：读侧按无声明处理，投影记 NULL）."""
+    issues = _capability_domains_issues("devops")
+    assert [e.code for e in issues] == [CAPABILITY_DOMAINS_INVALID_CODE]
+    assert issues[0].severity == "warning"
+
+
+def test_capability_domains_non_string_member_is_warning():
+    issues = _capability_domains_issues(["devops", 7])
+    assert [e.code for e in issues] == [CAPABILITY_DOMAINS_INVALID_CODE]
+    assert issues[0].severity == "warning"
+    assert "7" in issues[0].message
+
+
+def test_capability_domains_null_is_warning():
+    issues = _capability_domains_issues(None)
+    assert [e.severity for e in issues] == ["warning"]

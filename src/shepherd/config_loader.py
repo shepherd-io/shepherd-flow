@@ -226,6 +226,14 @@ DEFAULT_CONFIG: dict = {
         "session_search_allow": [],
         "skills_dirs": ["skills/"],
         "preload_skills": [],
+        # ── 能力域声明 · Capability domains（docs/design/profile-registry.md §5.4）──
+        # 本 Profile 声明自己「会什么」的域名清单（``list[str]``）。
+        # 缺省 ``[]`` = **无声明** —— 不是「全部能力」。
+        # 真源是 ``profiles/<id>/profile.yaml`` 里的这份声明；派生索引
+        # ``memory.db::profile_registry.capability_domains`` 只是它的投影。
+        # 消费方：``perception/capability_matrix.py::_build_from_declarations``
+        # （每次 build 经 ``load_config_value`` 现读 ⇒ 生效时机 live）。
+        "capability_domains": [],
     },
     # ── 部署默认值 ──
     "deployment": {
