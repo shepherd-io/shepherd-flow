@@ -403,7 +403,7 @@ issue）时落盘，内容不一致才原子重写；落盘失败只记 warning�
 > 之后进程照跑、数据却分了家 —— 没有任何一处会报错，只是"数据看起来不见了"。
 > 所以新增任何落盘路径都必须经过本模块的出口，**不得在调用方拼路径**。
 
-**`profile` 命令面曾经是第二个源**（已修）：`profile_cli/filesystem.py` 自己写死
+**`profile` 命令面曾经是第二个源**（已修）：`profile_cli/filesystem.py`（现 `src/shepherd/profile_files.py`）自己写死
 `os.path.expanduser("~/.shepherd")`，而每个子命令的 `--base-dir` 缺省又是**字面量**
 `"~/.shepherd"` —— 后者更隐蔽：它让命令行**永远**传一个非空 `base_dir`，把「缺省 =
 `$SHEPHERD_HOME`」的分支整个旁路掉。于是同一进程里 `paths.get_shepherd_home()` 说

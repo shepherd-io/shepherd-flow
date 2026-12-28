@@ -19,10 +19,10 @@ from copy import deepcopy
 
 import yaml
 
+from .. import profile_files as fs
 from ..config_loader import load_defaults
 from ..config_validator import format_errors, validate_config
 from ..registry import DuplicateError, ProfileRecord, Registry
-from . import filesystem as fs
 from . import get as get_cmd
 from . import registry_sync
 from . import restart as restart_cmd
@@ -37,7 +37,7 @@ def _add_base_dir(parser) -> None:
     以前每个子命令都把字面量 ``~/.shepherd`` 当缺省 ⇒ 命令行**永远**传一个非空
     ``base_dir``，把路径唯一出口（``paths.get_shepherd_home``）整个旁路掉：设了
     ``SHEPHERD_HOME`` 也照样读写 ``$HOME/.shepherd``。缺省给 ``None``，解析权归
-    :func:`shepherd.profile_cli.filesystem.resolve_home`（``get`` 读错实例 / ``set``
+    :func:`shepherd.profile_files.resolve_home`（``get`` 读错实例 / ``set``
     写错实例的那一格就在这里）。
     """
     parser.add_argument(

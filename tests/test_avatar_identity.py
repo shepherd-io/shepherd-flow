@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from shepherd.flow import avatar as AV
 from shepherd.flow import db as flow_db
@@ -33,7 +34,7 @@ MIGRATIONS_DIR = str(FRAMEWORK_ROOT / "src" / "shepherd" / "migrations")
 
 HOST = "agent-a"        # 本体（分身与本体同一个 agent 标识）
 OTHER_HOST = "promo-sheep"   # 另一个本体（号数序列彼此独立）
-HOST_NAME = "本体A"          # 本体显示名（来自既有 profile_registry.name）
+HOST_NAME = "本体A"          # 本体显示名（来自 profile 真源 profile.yaml 的 profile.name）
 
 
 # ── helpers ──────────────────────────────────────────────────────────
@@ -74,24 +75,25 @@ def _tables(db_path: str) -> set[str]:
     return {r["name"] for r in _raw(db_path, "SELECT name FROM sqlite_master WHERE type='table'")}
 
 
-def _seed_registry(memory_path: str, agent: str, name: str) -> None:
-    """写既有 profile_registry（memory.db）——本体显示名的权威源。"""
-    conn = sqlite3.connect(memory_path)
-    try:
-        conn.execute(
-            "INSERT INTO profile_registry (id, name, model) VALUES (?, ?, 'stub-model')",
-            (agent, name),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+def _seed_registry(home, agent: str, name: str) -> None:
+    """写 profile 真源（``profiles/<id>/profile.yaml``）——本体显示名的唯一真源。
+
+    ⚠️ 契约变更（0.8.0 #102 M1）：``avatar.display_name`` 改读 profile 配置，
+    不再读派生索引 ``memory.db::profile_registry``（旧夹具会写出 0 字节 memory.db 的副作用）。
+    """
+    cfg = Path(home) / "profiles" / agent / "profile.yaml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        yaml.safe_dump({"profile": {"name": name}}, allow_unicode=True),
+        encoding="utf-8",
+    )
 
 
 # ── fixtures ─────────────────────────────────────────────────────────
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """临时 flow.db（号数 + 归属）+ 临时 memory.db（registry）——不碰生产。"""
+    """临时 flow.db + 临时 memory.db + 隔离 SHEPHERD_HOME（profile 真源）——不碰生产。"""
     flow_path = str(tmp_path / "flow.db")
     monkeypatch.setattr(flow_db, "DB_PATH", flow_path)
     monkeypatch.setattr(flow_db, "FLOW_DB_PATH", flow_path)
@@ -100,8 +102,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEPHERD_DB_PATH", memory_path)
     MigrationRunner(db_path=memory_path, migrations_dir=MIGRATIONS_DIR).run_all()
 
+    home = tmp_path / "home"
+    (home / "profiles").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SHEPHERD_HOME", str(home))
+
     flow_db.ensure_schema()
-    return SimpleNamespace(flow=flow_path, memory=memory_path, tmp=tmp_path)
+    return SimpleNamespace(flow=flow_path, memory=memory_path, home=home, tmp=tmp_path)
 
 
 # ── 验收 1 · 唯一 / 单调递增 / 不复用 ────────────────────────────────
@@ -337,17 +343,20 @@ def test_avatar_name_generation_and_host_has_no_number(env):
 
 
 def test_display_name_uses_registry_and_falls_back(env):
-    """本体名复用既有 ``profile_registry.name``；查不到回退 id，但**不抛错**。"""
+    """本体名取 profile 真源（``profiles/<id>/profile.yaml`` 的 ``profile.name``）；查不到回退 id，但**不抛错**。
+
+    ⚠️ 契约变更（0.8.0 #102 M1）：旧实现读派生索引 ``memory.db::profile_registry``。
+    """
     assert AV.display_name("no-such-agent") == "no-such-agent"
     assert AV.display_name("") == ""
 
-    _seed_registry(env.memory, HOST, HOST_NAME)
+    _seed_registry(env.home, HOST, HOST_NAME)
     assert AV.display_name(HOST) == HOST_NAME
 
 
 def test_avatar_records_carry_host_number_name(env):
     """分身名 = ``<本体名>·<N>号``；**本体无号**。"""
-    _seed_registry(env.memory, HOST, HOST_NAME)
+    _seed_registry(env.home, HOST, HOST_NAME)
 
     a1 = AV.allocate(HOST)
     a2 = AV.allocate(HOST)

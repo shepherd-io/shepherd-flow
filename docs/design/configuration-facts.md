@@ -6,7 +6,7 @@
 
 ## 摘要
 
-- 扫描文件: 379（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 扫描文件: 380（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
 - 登记键: 151（有消费者 141 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
@@ -14,7 +14,7 @@
 
 | 键 | 类型 | 默认值 | 消费者（文件:行） | 生效时机 | writable_by | 备注 |
 |---|---|---|---|---|---|---|
-| `agent.handle_suffix` | str | — | src/shepherd/identity.py:458 | startup | human | 本机 handle 后缀（安装器写入） |
+| `agent.handle_suffix` | str | — | src/shepherd/identity.py:457 | startup | human | 本机 handle 后缀（安装器写入） |
 | `agent.tool_use_enforcement` | str | auto | src/shepherd/gateway/tool_use_enforcer.py:60 | startup | agent | gateway/tool_use_enforcer.py 会话构造期读 |
 | `business_line.analyzer.agent` | str | muyangren | src/shepherd/learning/business_line_analyzer.py:130 | live | agent | learning/business_line_analyzer.py:130 每次经 load_config_value 读 |
 | `business_line.analyzer.enabled` | bool | true | src/shepherd/learning/business_line_analyzer.py:135 | live | agent | learning/business_line_analyzer.py 每次经 load_feature_flag 读 |
@@ -43,7 +43,7 @@
 | `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:2387 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
-| `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:547, src/shepherd/config_validator.py:588 | startup | human | 启动期读（决定部署形态） |
+| `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:547, src/shepherd/config_validator.py:588, src/shepherd/profile_files.py:270 | startup | human | 启动期读（决定部署形态） |
 | `deployment.knock.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6744 | startup | human | gateway 内 knock 轮询线程开关（缺省开）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
 | `deployment.knock.poll_interval` | int | 30 | src/shepherd/gateway/run_feishu.py:6750 | startup | human | knock 轮询间隔秒数（缺省 30）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
 | `deployment.learning_review.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6361 | live | agent | 整块学习复盘开关（缺省开）；gateway/run_feishu.py 启动时读，learning_task 循环见 false 则不跑 |
@@ -54,14 +54,14 @@
 | `deployment.learning_review.team.enabled` | bool | false | src/shepherd/learning/team_review.py:155 | live | agent | 团队复盘（scope=team）开关（缺省关）；learning/team_review.py 每次经 load_feature_flag 读 ⇒ 关 ⇒ 回到既有 personal-only 路径 |
 | `deployment.learning_review.team.interval_hours` | int | 24 | src/shepherd/learning/team_review.py:158 | live | agent | 团队复盘最小间隔小时数（缺省 24，按天最多一次）；team_review.should_run 读 |
 | `deployment.learning_review.team.min_evidence` | int | 2 | src/shepherd/learning/skill_promotion.py:589, src/shepherd/learning/team_review.py:164 | live | agent | 升 L2 证据门槛（缺省 2：独立 profile 数或独立验收证据数）；skill_promotion 读 |
-| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:183, src/shepherd/gateway/run_feishu.py:5846, src/shepherd/identity.py:527 | startup | human | 启动期读（平台装配） |
+| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:183, src/shepherd/gateway/run_feishu.py:5846, src/shepherd/identity.py:526 | startup | human | 启动期读（平台装配） |
 | `deployment.subagent_worker.enabled` | bool | true | src/shepherd/gateway/subagent_worker.py:1324 | startup | human | gateway 内 subagent worker 开关（缺省开）；gateway/subagent_worker.py::start_subagent_worker 启动期读（后台循环随网关进程生灭） |
 | `deployment.subagent_worker.max_concurrent` | int | 3 | src/shepherd/gateway/subagent_worker.py:1325 | startup | human | subagent worker 并发上限（缺省 3，与同一父 run 最多 3 个活跃子 run 对齐）；start_subagent_worker 启动期读 |
 | `deployment.wake_subscriptions.cooldown` | int | 60 | src/shepherd/gateway/run_feishu.py:6874 | startup | human | 每次唤醒后按订阅冷却秒数（缺省 60）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
 | `deployment.wake_subscriptions.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6866 | startup | human | gateway 内 wake 订阅轮询线程开关（缺省开；与 deployment.knock.enabled 无关）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
 | `deployment.wake_subscriptions.max_batch` | int | 20 | src/shepherd/gateway/run_feishu.py:6875 | startup | human | 一次合并唤醒最多带几条事件（缺省 20）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
 | `deployment.wake_subscriptions.poll_interval` | int | 30 | src/shepherd/gateway/run_feishu.py:6873 | startup | human | wake 订阅轮询间隔秒数（缺省 30）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
-| `developer_mode` | bool | — | src/shepherd/security/roles.py:216 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
+| `developer_mode` | bool | — | src/shepherd/security/roles.py:197 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
 | `flow.avatar.enabled` | bool | true | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py:870 经 load_feature_flag 每次读 |
 | `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6465 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
 | `flow.avatar.handoff_enabled` | bool | true | src/shepherd/flow/avatar_handoff.py:122 | live | agent | flow/avatar_handoff.py:122 经 load_feature_flag 每次读 |
@@ -120,11 +120,11 @@
 | `model.compress_threshold` | float | — | src/shepherd/config_validator.py:995, src/shepherd/context/window.py:438 | startup | none | 只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set |
 | `model.context_length` | int\|null | null | src/shepherd/config_validator.py:1011, src/shepherd/context/window.py:245 | startup | human | 内置默认 null（窗口是模型属性，不由框架编一个数）；消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析 |
 | `model.context_length_verified` | bool | — | src/shepherd/config_validator.py:1010, src/shepherd/context/window.py:244 | startup | human | 人工核验标记；context/window.py::resolve_context_window 只认显式 true，为 true 时 validate 把窗口提示降为 info 并注明「人工声明」 |
-| `model.default` | str | — | src/shepherd/config_validator.py:1031, src/shepherd/config_validator.py:1043, src/shepherd/config_validator.py:1075, src/shepherd/config_validator.py:274（另 10 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
+| `model.default` | str | — | src/shepherd/config_validator.py:1031, src/shepherd/config_validator.py:1043, src/shepherd/config_validator.py:1075, src/shepherd/config_validator.py:274（另 11 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
 | `model.fallback` | list | [] | src/shepherd/core/llm.py:657, src/shepherd/providers/model_catalog.py:697 | startup | human | core/llm.py 构造期读：同 provider / endpoint / api_key 下的 fallback 模型 id 列表（主模型可重试错误耗尽重试预算后按序各尝试一次；显式 model= 调用不走 fallback）；providers/model_catalog.py 亦作候选来源 |
 | `model.max_retries` | int | 3 | src/shepherd/core/llm.py:644 | startup | human | core/llm.py 构造期读（额外重试次数；0 = 完全不重试，行为与改动前一致） |
 | `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:434, src/shepherd/core/llm.py:637 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
-| `model.provider` | str | deepseek | src/shepherd/config_validator.py:368, src/shepherd/context/window.py:241, src/shepherd/process/execution_body.py:368, src/shepherd/providers/model_catalog.py:696 | startup | human | core/llm.py 构造期解析 provider |
+| `model.provider` | str | deepseek | src/shepherd/config_validator.py:368, src/shepherd/context/window.py:241, src/shepherd/process/execution_body.py:368, src/shepherd/profile_files.py:269（另 1 处） | startup | human | core/llm.py 构造期解析 provider |
 | `model.reasoning_effort` | str | medium | src/shepherd/core/llm.py:641 | startup | human | core/llm.py 构造期读；只有 GPT-6.x / DeepSeek V4.1 发送 reasoning_effort（DeepSeek none = 关闭 thinking），映射在 providers/provider_dialect.py；其余模型忽略 |
 | `model.retry_base_delay` | float | 2.0 | src/shepherd/core/llm.py:647 | startup | human | core/llm.py 构造期读（指数退避基数秒） |
 | `model.retry_max_delay` | float | 60.0 | src/shepherd/core/llm.py:650 | startup | human | core/llm.py 构造期读（指数退避上限秒） |
@@ -137,7 +137,7 @@
 | `providers.doubao.api_key_env` | str | DOUBAO_API_KEY | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.doubao.base_url` | str | https://ark.cn-beijing.volces.com/api/v3 | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.doubao.type` | str | openai_chat | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
-| `role` | str | — | src/shepherd/security/roles.py:137 | startup | human | security/roles.py::_declared_role_in 现读 profile.yaml 顶层（未知值不扩权） |
+| `role` | str | — | src/shepherd/profile_files.py:271, src/shepherd/security/roles.py:137 | startup | human | security/roles.py::_declared_role_in 现读 profile.yaml 顶层（未知值不扩权） |
 | `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:5147 | startup | agent | gateway/core.py 启动期读 |
 | `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3395 | startup | agent | gateway 启动期读（回执策略） |
 | `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3418 | startup | agent | gateway 启动期读 |

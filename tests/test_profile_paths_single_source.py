@@ -2,9 +2,10 @@
 
 钉住三件事：
 
-1. **缺省根 = paths 出口**：``filesystem.profiles_root()`` 与
+1. **缺省根 = paths 出口**：``profile_files.profiles_root()`` 与
    ``paths.get_shepherd_home() + "/profiles"``（以及 ``get_profiles_dir()``）逐字相等。
-   以前 ``filesystem.py`` 自己写死 ``os.path.expanduser("~/.shepherd")``，于是
+   以前 ``filesystem.py``（已上移为 ``profile_files.py``）自己写死
+   ``os.path.expanduser("~/.shepherd")``，于是
    ``paths`` 说 ``$SHEPHERD_HOME``、``profile_cli`` 说 ``$HOME/.shepherd`` —— 两个源。
 2. **``--base-dir`` 的 argparse 缺省不再是字面量 ``~/.shepherd``**：那会让命令行
    **永远**传一个非空 base_dir，把「缺省 = ``$SHEPHERD_HOME``」的分支彻底旁路掉
@@ -25,7 +26,7 @@ from pathlib import Path
 import yaml
 
 from shepherd import paths
-from shepherd.profile_cli import filesystem as fs
+from shepherd import profile_files as fs
 from shepherd.profile_cli import profile as profile_cmd
 
 #: 一份能过校验的最小 profile（``get`` 会先跑 error 档校验）。
@@ -69,7 +70,7 @@ def _ns(**kwargs) -> argparse.Namespace:
 
 
 def test_profiles_root_equals_paths_exit(tmp_path, monkeypatch):
-    """``filesystem.profiles_root()`` == ``paths`` 的两个出口（同一个根，不是两份）。"""
+    """``profile_files.profiles_root()`` == ``paths`` 的两个出口（同一个根，不是两份）。"""
     home = tmp_path / "inst"
     monkeypatch.setenv("SHEPHERD_HOME", str(home))
     monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)

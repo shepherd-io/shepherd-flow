@@ -88,10 +88,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from ..paths import get_framework_root, get_shepherd_home
+from ..profile_files import declared_name
 from ..security.roles import (
     ROLE_PLATFORM_ADMIN,
     read_declared_role_at,
-    read_profile_name_at,
 )
 from .extensions import VERTICAL_EXTENSION, WEB_EXTENSION, extensions_dir
 
@@ -211,9 +211,11 @@ def read_profile_display_name(profile: str, shepherd_home: str) -> str | None:
     给 ``Description=`` 用：``systemctl status`` 里「演示」比 ``demo`` 可读。
     读不到 / 没名字 ⇒ ``None``（调用方回落 profile id）—— 生成器不凭空造名字，
     也不把缺失写成 ``None`` 字面量。
+
+    一条实现：委托 :func:`shepherd.profile_files.declared_name`（显式 ``base_dir`` ⇒
+    不用 ``$SHEPHERD_HOME`` 环境版：``--shepherd-home`` 被重定向时读的仍是那个实例）。
     """
-    config_path = os.path.join(shepherd_home, "profiles", profile, "profile.yaml")
-    return read_profile_name_at(config_path)
+    return declared_name(profile, base_dir=shepherd_home) or None
 
 
 def check_unit_name(profile: str, shepherd_home: str, actual: str) -> tuple[str, str]:

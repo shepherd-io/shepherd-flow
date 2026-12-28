@@ -26,10 +26,10 @@ from dataclasses import dataclass, field
 
 import yaml
 
+from .. import profile_files as fs
 from ..config_loader import EnvOverrideError, load_profile_config_with_origin
 from ..config_validator import ValidationError, validate_config
 from ..context.window import declared_config_paths
-from . import filesystem as fs
 from .registry_sync import read_registry_records
 
 EXIT_OK = 0

@@ -62,7 +62,8 @@ C2 四件事（并发额度与挂起语义）· Scope C2 (quotas — 本模块�
     ``sessions.id``；真实 runtime 会话 id 另存 ``gateway_session_id``，未知为空串）
   - 「**脉络**」= ``story_id``（沿用 flow story id 口径，同 ``story_session_bindings``）
   - 跨体系字段沿用 016 的 ``scope`` / ``flute_conv_id``
-  - 本体**显示名**取自既有 ``profile_registry.name``（memory.db），不新建名字表
+  - 本体**显示名**取 profile 真源（``profiles/<id>/profile.yaml`` 的 ``profile.name``，
+    经 ``profile_files.display_name``；不新建名字表、不读派生索引）
   - 落库位置沿用 B 类审批先例（``flow/phase_approval.py``）：**flow.db**，
     ``flow/db.py::ensure_schema()`` 幂等自愈（flow.db 表不走版本化迁移）
   - **上限**取 ``config_loader``（内置默认 + shared.yaml + profile.yaml 三层）
@@ -311,28 +312,18 @@ def number_of(name: str) -> int:
 
 
 def display_name(agent: str) -> str:
-    """本体显示名 · Host display name（复用既有 ``profile_registry.name``）.
+    """本体显示名 · Host display name（真源 ``profiles/<id>/profile.yaml``）.
 
-    解析顺序：``profile_registry.name`` → 回退 ``agent`` id。
+    解析：委托 :func:`shepherd.profile_files.display_name` —— ``profile.name`` → 回退 ``agent`` id。
     **永不抛错** —— 展示层不该因为查不到名字而失败（查不到就显示 id，
     这是「可发现的缺失」而不是「静默的错误值」）。
+
+    以前这里读 ``memory.db::profile_registry.name``：那是**派生索引**（会漂移，且库不存在时
+    ``sqlite3.connect`` 还会顺手建出一个 0 字节 ``memory.db``）。名字的真源是 profile 配置。
     """
-    agent = (agent or "").strip()
-    if not agent:
-        return ""
-    name = ""
-    try:
-        conn = sqlite3.connect(_memory_db_path(), timeout=5)
-        try:
-            row = conn.execute(
-                "SELECT name FROM profile_registry WHERE id = ?", (agent,)
-            ).fetchone()
-        finally:
-            conn.close()
-        name = (row[0] or "").strip() if row else ""
-    except sqlite3.Error as exc:  # 库不存在 / 表不存在 / 锁 → 回退 id
-        logger.debug("display_name fallback to agent id (%s): %s", agent, exc)
-    return name or agent
+    from ..profile_files import display_name as _profile_display_name
+
+    return _profile_display_name(agent)
 
 
 # ── 连接 · Connection ────────────────────────────────────────────────
