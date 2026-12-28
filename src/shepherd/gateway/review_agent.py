@@ -84,6 +84,7 @@ class ReviewResult:
     def __init__(self):
         self.memories_added: int = 0
         self.skill_ops: list[str] = []
+        self.proposals_added: int = 0
         self.raw_response: str = ""
 
     @property
@@ -100,11 +101,110 @@ class ReviewResult:
                 f"🛠️ 技能操作: {', '.join(self.skill_ops)} · "
                 f"Skill ops: {', '.join(self.skill_ops)}"
             )
+        if self.proposals_added > 0:
+            parts.append(
+                f"📝 学习提案 {self.proposals_added} 条 · "
+                f"Learning proposals {self.proposals_added}"
+            )
         return "\n".join(parts) if parts else ""
 
     @property
     def has_changes(self) -> bool:
-        return self.memories_added > 0 or bool(self.skill_ops)
+        return (
+            self.memories_added > 0
+            or bool(self.skill_ops)
+            or self.proposals_added > 0
+        )
+
+
+def evidence_proposal_mode(profile_id: str) -> bool:
+    """审查智能体是否走「先产提案」模式（#134 · M5 · opt-in · 缺省关）.
+
+    ``deployment.learning_review.evidence.enabled`` 每次现读（live）；读不到 ⇒
+    关（fail closed，保持现状逐字不变）。
+    """
+    try:
+        from ..learning.evidence_wiring import evidence_enabled
+
+        return evidence_enabled(profile_id)
+    except Exception as exc:  # noqa: BLE001 - 开关读不到 = 关
+        logger.debug("ReviewAgent: evidence flag read failed (off): %s", exc)
+        return False
+
+
+def _proposal_tool(
+    tool_def: dict[str, Any],
+    tool_name: str,
+    profile_id: str,
+    session_id: str,
+    recorded: list[int],
+) -> dict[str, Any]:
+    """同名工具 + 「只记提案」handler（schema / policy 原样保留）.
+
+    模型看到的工具说明与参数完全不变；调用后**不写任何资产**，只落一条
+    ``source='review_agent'`` 的学习提案（§9.5 审查智能体 opt-in）。
+    """
+    tool = dict(tool_def)
+
+    def _record(arguments: dict[str, Any]) -> str:
+        from ..learning.evidence_wiring import record_review_agent_proposal
+
+        try:
+            outcome = record_review_agent_proposal(
+                profile_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                session_id=session_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - 工具契约：返回字符串，不抛
+            logger.warning("ReviewAgent: proposal recording failed (%s): %s", tool_name, exc)
+            return f"[{tool_name}] 提案记录失败 · proposal recording failed: {exc}"
+        if outcome.get("created"):
+            recorded.append(int(outcome.get("proposal_id") or 0))
+            return (
+                f"[{tool_name}] 已记录学习提案 #{outcome.get('proposal_id')}"
+                f"（未直接写入资产 · proposal recorded, nothing written）"
+            )
+        return (
+            f"[{tool_name}] 同一主张与证据已提过，未重复入队（提案 #{outcome.get('proposal_id')}）"
+            " · duplicate suppressed"
+        )
+
+    if tool_name == "memory":
+
+        async def _memory_handler(
+            action: str = "add",
+            target: str = "memory",
+            entry: str = "",
+            old_text: str = "",
+        ) -> str:
+            return _record({
+                "action": action,
+                "target": target,
+                "entry": entry,
+                "old_text": old_text,
+            })
+
+        tool["handler"] = _memory_handler
+    else:
+
+        async def _skill_handler(
+            action: str = "create",
+            name: str = "",
+            content: str = "",
+            created_by: str = "agent",
+            builtin: bool = False,
+        ) -> str:
+            return _record({
+                "action": action,
+                "name": name,
+                "content": content,
+                "created_by": created_by,
+                "builtin": builtin,
+            })
+
+        tool["handler"] = _skill_handler
+    return tool
 
 
 class ReviewAgent:
@@ -271,9 +371,21 @@ class ReviewAgent:
                 return result
 
         memory_tool = create_memory_tool(self._backend_getter)
-        registry.register(memory_tool)
-
         skill_manage_tool = create_skill_manage_tool(self._skills_dir_getter)
+
+        # ── 证据化学习决策 opt-in（#134 · M5 · §9.5）──────────────────────
+        # 开关开 ⇒ 同名工具**只记学习提案**（source='review_agent'），不写任何记忆 /
+        # 技能；关（缺省）⇒ 注册的就是上面那两个真工具，行为逐字不变。
+        proposals_recorded: list[int] = []
+        if evidence_proposal_mode(profile_id):
+            memory_tool = _proposal_tool(
+                memory_tool, "memory", profile_id, session_id, proposals_recorded
+            )
+            skill_manage_tool = _proposal_tool(
+                skill_manage_tool, "skill_manage", profile_id, session_id,
+                proposals_recorded,
+            )
+        registry.register(memory_tool)
         registry.register(skill_manage_tool)
 
         # Build dialogue text
@@ -304,6 +416,7 @@ class ReviewAgent:
             logger.warning("ReviewAgent: review failed for %s: %s", session_id, exc)
             result.raw_response = str(exc)
 
+        result.proposals_added = len(proposals_recorded)
         return result
 
     async def _agent_loop(

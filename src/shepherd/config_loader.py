@@ -297,6 +297,16 @@ DEFAULT_CONFIG: dict = {
                 "interval_hours": 24,
                 "min_evidence": 2,
             },
+            # 证据化学习决策（#134 · M5 · §9.3 五键）—— 缺省关：关 ⇒ 现有路径逐字不变。
+            # 消费方：learning/evidence_wiring.py（经 load_feature_flag /
+            # load_config_value **每次现读** ⇒ 开关 live 生效）。
+            "evidence": {
+                "enabled": False,
+                "max_suggestions_per_tick": 3,
+                "min_observations": 2,
+                "provisional_ttl_days": 30,
+                "recheck_default_days": 30,
+            },
         },
     },
     # ── 上下文默认值 ──

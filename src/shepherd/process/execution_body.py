@@ -805,6 +805,29 @@ def cycle_lines(name: str, outcome: dict) -> list[str]:
 # ═══════════════════════════════════════════════════════════
 
 
+async def _maybe_run_evidence_step(profile: str) -> Optional[dict]:
+    """复盘槽位跑完后**同路径**跑证据化学习决策（#134 · M5 · opt-in 旁路）.
+
+    ``shepherd-body review`` 接管复盘后，``run_learning_loop`` 整轮不跑（职责移交，
+    见 docs/design/learning-loop.md §6.3）—— 证据化决策这一步骤随复盘执行体一起跑
+    （learning-review-evidence.md §9.5）：开关关 ⇒ ``run_evidence_step`` 返回
+    ``{"enabled": False}``，一步不跑；失败只记日志，绝不影响槽位留痕。
+    """
+    try:
+        from ..learning.evidence_wiring import run_evidence_step
+
+        outcome = run_evidence_step(profile)
+        if not outcome.get("enabled"):
+            return None
+        return outcome
+    except Exception as exc:  # noqa: BLE001 - 旁路：失败不影响复盘执行体
+        logger.warning(
+            "执行体 review 的证据化决策步骤失败（槽位不受影响）· evidence step failed: %s",
+            exc,
+        )
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 async def run_slot(
     cfg: BodyConfig,
     slot_at: datetime,
@@ -828,6 +851,10 @@ async def run_slot(
         if not isinstance(outcome, dict):
             outcome = {"status": "error", "reason": f"非法返回类型: {type(outcome).__name__}"}
         status = str(outcome.get("status") or "ok")
+        if status == "ok" and cfg.name == BODY_REVIEW:
+            evidence = await _maybe_run_evidence_step(cfg.profile)
+            if evidence:
+                outcome["evidence_decisions"] = evidence
     except BodyError as exc:
         outcome = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"[:300]}
     except Exception as exc:  # noqa: BLE001 - 驱动器崩溃 ⇒ 明确失败，不静默

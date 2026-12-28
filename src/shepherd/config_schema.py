@@ -622,6 +622,32 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "int", min=1, reload="live", writable_by="agent",
         note="升 L2 证据门槛（缺省 2：独立 profile 数或独立验收证据数）；skill_promotion 读",
     ),
+    # 证据化学习决策 · Evidence-based learning review（#134 · M5 · §9.3 五键）
+    # 消费方 learning/evidence_wiring.py 每次经 load_feature_flag / load_config_value
+    # 现读（live）⇒ 关掉下一步不跑；改数值下一 tick 生效。
+    "deployment.learning_review.evidence.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note=(
+            "证据化学习决策开关（缺省关）；evidence_wiring.load_settings 每次经 "
+            "load_feature_flag 读 ⇒ 关 ⇒ Step 2.7 一步不跑、不读额外数据"
+        ),
+    ),
+    "deployment.learning_review.evidence.max_suggestions_per_tick": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="每 tick 最多几提案进收件箱（缺省 3）；evidence_wiring.run_evidence_step 读",
+    ),
+    "deployment.learning_review.evidence.min_observations": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="repeated_failure 独立观测门槛（缺省 2；下限 1，不设零门槛）；evidence_wiring 读",
+    ),
+    "deployment.learning_review.evidence.provisional_ttl_days": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="provisional 默认有效期天数（缺省 30）；evidence_wiring 传 review_claim 的 ttl_days",
+    ),
+    "deployment.learning_review.evidence.recheck_default_days": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note="复查找不到具体条件时的缺省 TTL 天数（缺省 30）；evidence_wiring 读",
+    ),
 
     # ── 牧笛凭据 · Flute credential（明文弃用，只许写 *_env 引用）──
     # 🔴 这是「凭据只许写引用」这条规则在**豁免命名空间**里唯一的落地：platforms 块

@@ -702,6 +702,31 @@ async def run_learning_loop(
                     exc,
                 )
 
+            # ── Step 2.7: 证据化学习决策（#134 · M5 · opt-in 旁路）──────────────
+            # 证据化决策（提案，不是写入）：读本轮信号 → 落 learning_proposals →
+            # Top N 进复盘结论收件箱（kind='suggestion'，≤300 字）。缺省关 ⇒ 一步不跑、
+            # 不读额外数据（evidence_run = {"enabled": False}，trace 不加任何键）。
+            # 旁路纪律（同 Step 2.5 / 2.6）：整段失败只记日志（evidence_decisions_error
+            # 进 trace），绝不影响复盘主链路。
+            evidence_run: Optional[dict] = None
+            evidence_error = ""
+            try:
+                from shepherd.learning.evidence_wiring import run_evidence_step
+                from shepherd.paths import get_memory_db_path
+
+                evidence_run = run_evidence_step(
+                    profile_id,
+                    since=last_review_at,
+                    memory_db_path=get_memory_db_path(),
+                    runtime_db_path=RUNTIME_DB_PATH,
+                )
+            except Exception as exc:
+                evidence_error = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Evidence decisions step failed (review main path unaffected): %s",
+                    exc,
+                )
+
             # ── Step 3: Build bilingual summary (guard: only if substantive) ────────
             # 内容分两类收集，理由见 docs/design/learning-loop.md 6.1：
             #   stat_parts    = 指标（会话数 / 平均轮次）—— 只是数字
@@ -869,6 +894,18 @@ async def run_learning_loop(
                 promo_extra["skill_promotion"] = promotion_report.counts
             if promotion_error:
                 promo_extra["skill_promotion_error"] = promotion_error
+            ev_extra: dict = {}
+            if evidence_run is not None and evidence_run.get("enabled"):
+                ev_extra["evidence_decisions"] = {
+                    key: evidence_run.get(key)
+                    for key in (
+                        "signals", "eligible", "observations_new",
+                        "proposals_created", "proposals_suppressed",
+                        "inbox_items", "rechecks", "expired", "superseded",
+                    )
+                }
+            if evidence_error:
+                ev_extra["evidence_decisions_error"] = evidence_error
             if not parts:
                 trace_review_outcome(
                     profile_id, outcome=OUTCOME_NO_INSIGHT, row_id=tick_row,
@@ -876,7 +913,7 @@ async def run_learning_loop(
                     extra={"interval_hours": interval_hours,
                            "stats": len(stat_parts),
                            "duplicates": duplicate_items,
-                           **bl_extra, **promo_extra},
+                           **bl_extra, **promo_extra, **ev_extra},
                 )
             elif delivered:
                 trace_review_outcome(
@@ -887,7 +924,7 @@ async def run_learning_loop(
                     extra={"interval_hours": interval_hours,
                            "stats": len(stat_parts),
                            "duplicates": duplicate_items,
-                           **bl_extra, **promo_extra},
+                           **bl_extra, **promo_extra, **ev_extra},
                 )
             else:
                 trace_review_outcome(
@@ -899,7 +936,7 @@ async def run_learning_loop(
                     extra={"interval_hours": interval_hours,
                            "stats": len(stat_parts),
                            "duplicates": duplicate_items,
-                           **bl_extra, **promo_extra},
+                           **bl_extra, **promo_extra, **ev_extra},
                 )
 
             # 同一 review 执行体内的 team 步骤（personal 之后执行；独立每日闸门；

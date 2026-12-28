@@ -800,3 +800,21 @@ security:
   code_exec_read_pass: "read-only query allowed: form {form}; basis {basis}; command summary {summary}"
   code_exec_unproven_pass: "code exec unproven (not provably read-only) and no protected target, allowed with audit: form {form}; verdict {verdict}; command summary {summary}"
   code_exec_write_pass: "code exec write outside protected scope, allowed with audit: form {form}; verdict {verdict}; command summary {summary}"
+
+
+# ── Evidence-based learning decisions · learning/evidence_wiring.py + cli.py (#134 · M5) ──
+# Inbox suggestion text (re-injected into context) + local operator CLI receipts.
+learning:
+  proposal_suggestion: "Learning proposal #{id} [{destination}] {claim} — {rationale}"
+  cli_no_proposals: "(no learning proposals)"
+  cli_list_header: "Learning proposals · profile {profile} status {status} total {count}"
+  cli_show_header: "Learning proposal {id}"
+  cli_events_header: "events: {count}"
+  cli_not_found: "proposal not found or not owned by this profile: {id}"
+  cli_decided: "Decision recorded · proposal {id} status {status}"
+  cli_edit_requires_note: "--edit requires --note stating the edited content summary"
+  cli_applied: "Applied recorded · proposal {id}"
+  cli_outcome: "Outcome recorded · proposal {id} recurred={recurred}"
+  cli_recheck: "Recheck · proposal {id} result {result} status {status}"
+  cli_profile_required: "a profile is required (--profile or SHEPHERD_PROFILE)"
+  cli_usage: "usage: learning proposals list | show | decide | mark-applied | outcome | recheck"

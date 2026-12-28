@@ -791,3 +791,21 @@ security:
   code_exec_read_pass: "只读查询已放行：形态 {form}；依据 {basis}；命令摘要 {summary}"
   code_exec_unproven_pass: "代码执行无法证明只读且未命中保护范围，放行并留痕：形态 {form}；判定 {verdict}；命令摘要 {summary}"
   code_exec_write_pass: "代码执行写操作未命中保护范围，放行并留痕：形态 {form}；判定 {verdict}；命令摘要 {summary}"
+
+
+# ── 证据化学习决策 · learning/evidence_wiring.py + cli.py（#134 · M5）─────────
+# 收件箱建议文本（回注上下文）+ 本地运维入口的回执文案。
+learning:
+  proposal_suggestion: "学习提案 #{id}（{destination}）{claim} —— {rationale}"
+  cli_no_proposals: "（没有学习提案）"
+  cli_list_header: "学习提案 · 档案 {profile} 状态 {status} 共 {count} 条"
+  cli_show_header: "学习提案 {id}"
+  cli_events_header: "事件 {count} 条"
+  cli_not_found: "提案不存在或不属于该档案：{id}"
+  cli_decided: "已记录决定 · 提案 {id} 状态 {status}"
+  cli_edit_requires_note: "「编辑」需要附带说明，写明编辑后的内容摘要"
+  cli_applied: "已记录应用 · 提案 {id}"
+  cli_outcome: "已记录结果 · 提案 {id} 复现={recurred}"
+  cli_recheck: "复查 · 提案 {id} 结论 {result} 状态 {status}"
+  cli_profile_required: "需要指定档案参数或档案环境变量"
+  cli_usage: "用法：学习提案 列表 / 展示 / 决定 / 标记应用 / 结果 / 复查"
