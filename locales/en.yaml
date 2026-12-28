@@ -122,6 +122,7 @@ tool:
     read_file: "read_file"
     write_file: "write_file"
     search_files: "search_files"
+    list_dir: "list dir"
     patch: "patch"
     terminal: "terminal"
     process: "process"
@@ -222,6 +223,7 @@ tool:
     read_file: "{path}"
     write_file: "{path}"
     search_files: "{pattern}"
+    list_dir: "{path}"
     story_approval:                    # multi-action tool · 单工具多动作（按 args[action] 分支）
       request: "request approval {story_id}"
       decide: "decide {approval_id}"

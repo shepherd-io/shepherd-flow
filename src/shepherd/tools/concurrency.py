@@ -18,6 +18,7 @@
 
   - ``read_file``       —— 阻塞文件 IO 在 handler 内走 ``asyncio.to_thread``
   - ``search_files``    —— 阻塞子进程在 handler 内走 ``asyncio.to_thread``
+  - ``list_dir``        —— 阻塞目录遍历在 handler 内走 ``asyncio.to_thread``
   - ``web_search``      —— 真 async httpx（页面抓取工具，历史上的名字）
   - ``session_search``  —— 查询已在专用线程池里执行
 
@@ -36,9 +37,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from . import tool_limits
+
 __all__ = [
     "read_file_is_concurrency_safe",
     "search_files_is_concurrency_safe",
+    "list_dir_is_concurrency_safe",
     "web_search_is_concurrency_safe",
     "session_search_is_concurrency_safe",
 ]
@@ -109,6 +113,48 @@ def search_files_is_concurrency_safe(args: Any) -> bool:
         return False
     timeout = args.get("timeout")
     if timeout is not None and (not _is_int(timeout) or timeout < 1):
+        return False
+    return True
+
+
+# ── list_dir ─────────────────────────────────────────────────────────────
+
+_LIST_DIR_KEYS: frozenset[str] = frozenset(
+    {"path", "depth", "kind", "sort", "limit", "show_hidden"}
+)
+_LIST_DIR_KINDS: frozenset[str] = frozenset({"all", "files", "dirs"})
+_LIST_DIR_SORTS: frozenset[str] = frozenset({"name", "mtime", "size"})
+
+
+def list_dir_is_concurrency_safe(args: Any) -> bool:
+    """``list_dir``：纯只读目录清单（阻塞遍历在 handler 内走 to_thread）；参数形状合法即安全.
+
+    上界从 :mod:`tool_limits` 取（**一处登记，别处引用**）：超上限的调用判 False
+    ⇒ 回落独占（非法调用由 ``registry`` / handler 按原样拒绝）。
+    """
+    if not isinstance(args, dict) or not _only_known_keys(args, _LIST_DIR_KEYS):
+        return False
+    path = args.get("path")
+    if path is not None and not isinstance(path, str):
+        return False
+    depth = args.get("depth")
+    if depth is not None and (
+        not _is_int(depth) or depth < 0 or depth > tool_limits.LIST_DIR_MAX_DEPTH
+    ):
+        return False
+    kind = args.get("kind")
+    if kind is not None and kind not in _LIST_DIR_KINDS:
+        return False
+    sort = args.get("sort")
+    if sort is not None and sort not in _LIST_DIR_SORTS:
+        return False
+    limit = args.get("limit")
+    if limit is not None and (
+        not _is_int(limit) or limit < 1 or limit > tool_limits.LIST_DIR_MAX_LIMIT
+    ):
+        return False
+    show_hidden = args.get("show_hidden")
+    if show_hidden is not None and not isinstance(show_hidden, bool):
         return False
     return True
 

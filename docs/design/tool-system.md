@@ -51,7 +51,7 @@
 
 | 分组 | 工具 |
 |---|---|
-| **文件与检索** | `read_file`、`write_file`、`patch`、`search_files`、`syntax_check`、`write_doc`（条件工具，见下） |
+| **文件与检索** | `read_file`、`write_file`、`patch`、`search_files`、`list_dir`、`syntax_check`、`write_doc`（条件工具，见下） |
 | **执行** | `terminal` |
 | **网络** | `web_search` |
 | **通信与协作** | `send_message`、`list_flute_agents`、`write_signal` |
@@ -63,8 +63,8 @@
 
 > **工具面增删的实测依据（0.8.0 · #232 设计）**：terminal 占全部工具调用近一半的实证、
 > 可复算的分类法与形状信号、以及「哪些替代工具先做 / 哪些不做」见
-> [terminal 的分类与替代工具](terminal-alternatives.md)。本表在 `list_dir` 与只读 `git`
-> 落地时同步增补（当前只定规格，工具尚未注册）。
+> [terminal 的分类与替代工具](terminal-alternatives.md)。本表同步增补：
+> `list_dir` **已落地**（M2 · 单动作 · 只读 · 汇总回合可用）；只读 `git`（M4）仍只定规格、尚未注册。
 
 ### 3.2.1 条件工具（按 Profile 授予）· Conditional tools
 
@@ -258,6 +258,10 @@ unchanged tool surface.
 | `terminal` | 前台时间预算 | 180s | 600s | `SHEPHERD_TERMINAL_TIMEOUT` / `SHEPHERD_TERMINAL_MAX_TIMEOUT` |
 | `search_files` | 子进程超时 | 30s | 300s | 工具参数 `timeout`（schema 已暴露） |
 | `search_files` | 单条结果行 / 总输出 | — | 2000 字符 / 50 KB | 代码常量（只读） |
+| `list_dir` | 返回条目数 `limit` | 200 | 500 | 工具参数 `limit`（超上限拒绝，不静默截断） |
+| `list_dir` | 向下层数 `depth` | 1 | 3 | 工具参数 `depth`（0–3；超 3 拒绝） |
+| `list_dir` | 输出字节 / 遍历访问数 | — | 50,000 字节 / 20,000 条 | 代码常量（只读；截断与上限都写进输出） |
+| `list_dir` | 墙钟预算 | — | 5s | 代码常量（只读；超时写明结果不完整） |
 
 **五条规则**（`terminal` 是本轮落地样板）：
 
@@ -795,6 +799,8 @@ Profile 只在「有理由」时出手：要拿掉用 `disabled_tools`，要额�
 - `src/shepherd/tools/tool_limits.py` — **工具边界登记表**（时间预算 / 输出上限 / 后台进程边界，§5.1、§5.2）
 - `src/shepherd/tools/proc_registry.py` — **后台进程句柄登记表**（句柄 / 状态 / 退出码 / 有界读取 / 杀进程组，§5.2）
 - `src/shepherd/tools/process_tool.py` — `process` 工具（`list` / `poll` / `log` / `wait` / `kill`，§5.2）
+- `src/shepherd/tools/list_dir.py` — **`list_dir` 工具**（只读目录清单 · 单动作 · 替代 `ls` / `ls -la` / `find`；
+  [terminal 的分类与替代工具](terminal-alternatives.md) §4.1 / §7 M2）
 - `src/shepherd/tools/skill.py` — **`skill` 工具**（单工具五动作：`view` / `list` / `create` /
   `patch` / `archive`；§3.4 合并实例 —— 读无门禁，发布动作走工具内角色门禁 + 审计留痕）
 - `src/shepherd/tools/proc_notify.py` — **通知与事件限速**（完成通知的组装、命中冷却与降级、
@@ -838,6 +844,10 @@ python3 -m pytest tests/test_status_reporter.py::TestProcessToolActionLabelsIcon
 
 # 技能工具（单工具五动作 · 读/写 · 角色门禁与审计留痕 · 旧名不再暴露）
 python3 -m pytest tests/test_skill_tool.py tests/test_skill_layer_wiring.py -q
+
+# 只读目录清单 list_dir（depth / sort / limit / show_hidden / 剪枝放宽 / 符号链接不跟随 /
+#   三种 Error / 项目别名与越界标注 / 遍历上限与墙钟预算 / 输出字节上限 / 策略与并发分类器）
+python3 -m pytest tests/test_list_dir.py -q
 
 # 动作级策略（工具 × 动作）：三态 / fail-closed / 动作级与二级动作粒度 / 防漂移守卫咬人
 #   （含「人为造错必须被检出」：声明里有未注册动作、schema 里有未声明动作、

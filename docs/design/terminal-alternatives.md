@@ -8,6 +8,8 @@
 
 > 状态：**0.8.0 设计定稿（docs-only）** —— 本文只定规格，不含代码改动、契约改动或迁移；实施拆解见 §七。
 
+> **落地状态（0.8.0 实施）**：**M2 `list_dir` 已落地** —— 新工具 `src/shepherd/tools/list_dir.py`（§4.1 契约 / §8.2 验收），`core/loop.py::_build_registry` 注册，六常量在 `tool_limits.py`，并发分类器 `list_dir_is_concurrency_safe` 在 `concurrency.py`，`TOOL_ICONS["list_dir"] = "📂"`，语言包 `tool.label.list_dir` / `tool.preview.list_dir`（中英），单测 `tests/test_list_dir.py`。**M1（度量脚本）/ M3（`search_files` 三参数）/ M4（只读 `git`）/ M5（采纳报告）尚未落地。**
+
 ---
 
 ## 零、结论（TL;DR）

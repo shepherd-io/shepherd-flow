@@ -29,7 +29,7 @@ from ..skills.injector import inject_skills
 from ..tools.registry import ToolRegistry
 from ..tools import (
     read_file, write_file, terminal, process, web_search, send_message,
-    patch_tool, todo_tool, search_files_tool, write_signal,
+    patch_tool, todo_tool, search_files_tool, list_dir_tool, write_signal,
     STORY_TOOL_DEF,
     STORY_FLOW_TOOL_DEF,
     STORY_DELETE_TOOL_DEF,
@@ -132,6 +132,14 @@ def _build_registry() -> ToolRegistry:
     registry.register(patch_tool)
     registry.register(todo_tool)
     registry.register(search_files_tool)
+    # list_dir: 只读目录清单（单动作 · 设计 docs/design/terminal-alternatives.md §4.1）。
+    #   替代 terminal 里的 ls / ls -la / find：无命令文本 ⇒ 不走 SelfGuard 命令闸门，
+    #   无写动作 ⇒ 不新增审批档；边界（limit / depth / 输出字节 / 遍历上限 / 时间预算）
+    #   全部登记在 tool_limits.py。
+    # list_dir: read-only directory listing (single action, replaces ls/find in
+    #   terminal). No command text ⇒ never enters the SelfGuard command gate; no
+    #   write action ⇒ no new approval tier; bounds live in tool_limits.py.
+    registry.register(list_dir_tool)
     registry.register(write_signal)
     registry.register(db_query_tool)
     # skill: 技能工具（单工具五动作 · §3.4 合并判据 1 —— 五动作全部非审批）。
