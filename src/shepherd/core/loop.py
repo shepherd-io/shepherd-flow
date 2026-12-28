@@ -1278,8 +1278,8 @@ def _summarize_tool_error(tool_name: str, result: Any) -> str:
 # 这类标签写在代码块里 —— 那不是在发作），剩下的文本里出现：
 #   · 伪工具调用 XML：标签名属「当前可用工具名」或常见伪标签
 #     （``tool_call`` / ``tool_use`` / ``function_call`` …），并且
-#     ① 有配对闭标签；或 ② 开标签形状畸形（属性位出现引号 / 裸词 / 自闭合）；
-#     或 ③ 常见伪标签出现在行首；或
+#     ① 有配对闭标签；或 ② 开标签形状畸形（属性位出现引号 / 裸词 / 自闭合 /
+#     工具名后带冒号后缀，见 ``_tool_tag_name``）；或 ③ 常见伪标签出现在行首；或
 #   · 整段包装形态（#253）：整段内容（剥掉代码后）**只**由成对 XML-ish 标签块
 #     组成，且 ① 块标签属结构包装标签（``<analysis>`` / ``<summary>`` /
 #     ``<plan>`` / ``<reflection>`` —— 会话压缩摘要 / 计划 / 反思），或
@@ -1405,6 +1405,25 @@ def _unclosed_nested_tool_tag_kind(scan: str, known: set[str]) -> str:
     return f"pseudo_tool_call:<{name}>"
 
 
+def _tool_tag_name(raw_name: str) -> tuple[str, bool]:
+    """把开标签捕获的标签名归一成工具名 · Normalize a pseudo-call tag name.
+
+    ``_TAG_RE`` 允许 ``:`` / ``.`` 进标签名（``<mcp:tool>`` 这类命名空间标签要靠
+    它），于是 Anthropic 风格的伪调用 ``<terminal: invoke name="terminal">`` 会被
+    捕获成 ``terminal:``（带冒号）—— 不在已知工具名集合里，三个形状判据全部跳过，
+    原始 XML 被当最终答复交付（GitHub #513）。
+
+    这里剥掉工具名后的冒号（``terminal:`` / ``terminal:invoke``）再按已知工具名
+    匹配；冒号后缀本身不是合法的属性位，命中时同时算「开标签畸形」。
+
+    Returns:
+        ``(工具名, 是否带冒号后缀)``。
+    """
+    name = raw_name.lower()
+    head, sep, _tail = name.partition(":")
+    return (head, True) if sep else (name, False)
+
+
 def _pseudo_tool_call_kind(scan: str, known: set[str]) -> str:
     """伪工具调用 XML 判据（对已剥代码的文本）· Pseudo tool-call shape check.
 
@@ -1415,7 +1434,7 @@ def _pseudo_tool_call_kind(scan: str, known: set[str]) -> str:
         return "pseudo_tool_call:dsml"
     lower = scan.lower()
     for m in _TAG_RE.finditer(scan):
-        name = m.group(1).lower()
+        name, colon_suffix = _tool_tag_name(m.group(1))
         if name not in known:
             continue
         rest = m.group(2)
@@ -1423,7 +1442,8 @@ def _pseudo_tool_call_kind(scan: str, known: set[str]) -> str:
         at_line_start = not scan[line_start:m.start()].strip()
         closed = re.search(rf"<\s*/\s*{re.escape(name)}\s*>", lower) is not None
         malformed_open = (
-            rest.strip().startswith(("\"", "'"))
+            colon_suffix
+            or rest.strip().startswith(("\"", "'", ":"))
             or rest.strip().endswith("/")
             or bool(re.fullmatch(r"\s+[A-Za-z_][\w.-]*\s*", rest))
         )

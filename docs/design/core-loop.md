@@ -362,8 +362,12 @@ XML**（`<read_file">…</read_file>`、`<terminal command>…</terminal>`）放
    `<thought>` 任一标签）⇒ 命中；
 3. 或出现伪工具调用 XML：标签名属**当前可用工具名**（来源 `registry.get_schemas()`，
    与策略收窄同源）或常见伪标签（`tool_call` / `tool_use` / `function_call` …），
-   且 ① 有配对闭标签；或 ② 开标签形状畸形（属性位引号 / 裸词 / 自闭合）；
-   或 ③ 常见伪标签出现在行首；
+   且 ① 有配对闭标签；或 ② 开标签形状畸形（属性位引号 / 裸词 / 自闭合）；或 ③ 常见伪标签出现在行首；
+   - **Anthropic 风格冒号后缀（GitHub #513）**：`<terminal: invoke name="terminal">`
+     这类伪调用把冒号紧跟在工具名后；`_TAG_RE` 允许 `:` 进标签名，捕获到的是
+     `terminal:`（带冒号）⇒ 不在已知工具名集合 ⇒ 三个形状判据全部跳过。判据先剥掉
+     冒号后缀再按已知工具名匹配，且冒号后缀本身算「开标签畸形」⇒
+     `pseudo_tool_call:<terminal>`（正常 `<terminal>` / `<terminal …>` 形状不变）；
    - **DSML 伪调用（GitHub #286）**：剥代码后的文本里出现 `｜｜DSML｜｜`（或
      `<|DSML|>` 形态）标记 ⇒ `pseudo_tool_call:dsml` —— DeepSeek DSML 片段的
      开标签前缀被服务端吃掉后只剩裸 `<terminal>` / `<command>`，收尾标记仍在，
