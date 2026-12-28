@@ -57,6 +57,7 @@
 39. [design/approval-identity.md](design/approval-identity.md) — 审批人规范身份与旧数据修复（0.8.0 · #405 设计）：显式身份链接 `identity_links`、`decided_by_uid` 双键、审批驱动写入归 canonical uid、旧归属清点与修复命令
 40. [design/approval-scope.md](design/approval-scope.md) — 审批作用域 once / session / always（0.8.0 · #213 设计）：闭集可记忆类别、模式键归一化、`approval_grants` 账本与 30 天 TTL、卡片按钮与回调、撤销 CLI、失败语义与安全测试
 41. [design/profile-registry.md](design/profile-registry.md) — Profile 元数据唯一真源与派生索引（0.8.0 · #102 设计）：真源 `profiles/<id>/profile.yaml`、唯一派生索引 `memory.db::profile_registry`、`registry rebuild` 唯一写手、`registry.db` / `data/registry.db` 退役、`display_name` / `db_query` / 能力矩阵声明源收敛
+42. [design/terminal-alternatives.md](design/terminal-alternatives.md) — terminal 的分类与替代工具（0.8.0 · #232 设计）：可复算的调用分类法与形状信号、只读替代工具契约（`list_dir` / `search_files` 参数补齐 / 只读 `git`）、优先级与「不做」清单、与 #170 的分工与成功度量
 
 ## 对外接口与状态完整性
 
@@ -110,6 +111,7 @@
 | [design/approval-identity.md](design/approval-identity.md) | `src/shepherd/approval/`、`src/shepherd/identity_store.py`、`src/shepherd/gateway/run_feishu.py`、`src/shepherd/gateway/people_lookup.py`、`src/shepherd/tools/project_tool.py`、`src/shepherd/flow/authz.py` |
 | [design/approval-scope.md](design/approval-scope.md) | `src/shepherd/approval/engine.py`、`src/shepherd/security/self_guard.py`、`src/shepherd/approval/adapters.py`、`src/shepherd/gateway/run_feishu.py`、`src/shepherd/approval/guard.py` |
 | [design/profile-registry.md](design/profile-registry.md) | `src/shepherd/profile_cli/`、`src/shepherd/flow/avatar.py`、`src/shepherd/perception/capability_matrix.py`、`src/shepherd/tools/db_query.py`、`src/shepherd/registry.py`、`src/shepherd/identity.py`、`src/shepherd/config_loader.py`、`src/shepherd/config_schema.py` |
+| [design/terminal-alternatives.md](design/terminal-alternatives.md) | `src/shepherd/tools/search_tool.py`、`src/shepherd/tools/tool_limits.py`、`src/shepherd/tools/concurrency.py`、`src/shepherd/tools/tool_policy.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/self_guard.py`、`scripts/tool_visibility_snapshot.py` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/migration-baseline.md](design/migration-baseline.md) | `src/shepherd/schema_baseline.py`、`scripts/dump-flow-schema-snapshot.py`、`scripts/flow-db-migration-audit-001.py`、`scripts/flow-db-upgrade-reverify.py`、`tests/fixtures/flow_schema/`、`tests/test_migration_upgrade_window.py` |
 | [design/notify-bridge.md](design/notify-bridge.md) | `src/shepherd/notify/` |
