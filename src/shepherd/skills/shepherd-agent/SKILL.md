@@ -21,6 +21,7 @@ capabilities, and boundaries are defined by:
 - **Soul**: `~/.shepherd/profiles/<profile-id>/soul.md` — personality, character, behavior
 - **Registry**: `~/.shepherd/registry.db` — metadata in the registry
 - **Defaults**: `~/.shepherd/defaults.yaml` — global defaults for unset fields
+- **Model / provider config**: load the `model-config-guide` skill (provider registry, `model.fallback`, `api_style`, endpoint env vars)
 
 ## Capabilities
 
