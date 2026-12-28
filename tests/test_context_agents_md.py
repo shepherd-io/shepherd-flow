@@ -23,6 +23,11 @@
     符号链接文件 / 同名目录跳过、``realpath`` 越界跳过、
     ``REPO_MAX_ROOTS`` 上限（超出进未注入清单 + 日志，不静默丢弃）、
     空项目上下文 / 非法 ``project_id`` ⇒ 仓库层不读
+16. 嵌套层 nested（0.8.0 M3 · design §3.3/§3.4/§七）：标签 ``nested:<绝对路径>``、
+    深度与同层相对路径排序（浅→深）、1–3 层可发现 / 第 4 层不可发现、
+    隐藏与噪音目录跳过、符号链接文件与目录不读、``realpath`` 越界跳过、
+    ``AGENTS.md`` 同名目录跳过、``NESTED_MAX_DIRS`` / ``REPO_MAX_ROOTS`` 触发的
+    发现上限声明页脚与未注入清单、无项目上下文 ⇒ 不读嵌套层
 """
 
 from __future__ import annotations
@@ -527,3 +532,222 @@ def test_bad_repo_paths_do_not_consume_root_quota(home, tmp_path):
     text = load_agents_md("alpha", project_id="shepherd", repo_paths=noise + repos)
     assert f"REPO-BODY-{REPO_MAX_ROOTS - 1:02d}" in text
 
+
+
+# ── 16. 嵌套层 nested（0.8.0 M3 · design §3.3 / §3.4 / §七）────────────
+
+
+def test_nested_depth_order_shallow_to_deep(home, tmp_path):
+    """嵌套层读序 = (相对深度升序, 相对路径字典序)：浅→深、同层按名；标签 nested:<绝对路径>."""
+    repo = _make_repo(tmp_path / "repo-nested", "REPO-BODY\n")
+    _write(tmp_path / "repo-nested" / "z" / "AGENTS.md", "NESTED-Z\n")
+    _write(tmp_path / "repo-nested" / "a" / "AGENTS.md", "NESTED-A\n")
+    _write(tmp_path / "repo-nested" / "b" / "AGENTS.md", "NESTED-B\n")
+    _write(tmp_path / "repo-nested" / "a" / "b" / "AGENTS.md", "NESTED-AB\n")
+    _write(tmp_path / "repo-nested" / "a" / "b" / "c" / "AGENTS.md", "NESTED-ABC\n")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+
+    base = tmp_path / "repo-nested"
+    expected = [
+        f"nested:{base / 'a' / 'AGENTS.md'}",
+        f"nested:{base / 'b' / 'AGENTS.md'}",
+        f"nested:{base / 'z' / 'AGENTS.md'}",
+        f"nested:{base / 'a' / 'b' / 'AGENTS.md'}",
+        f"nested:{base / 'a' / 'b' / 'c' / 'AGENTS.md'}",
+    ]
+    positions = [text.index(label) for label in expected]
+    assert positions == sorted(positions), "nested 必须浅→深、同层按相对路径字典序"
+    assert text.index(f"（repo:{repo}）") < positions[0], "repo 根必须在 nested 之前"
+    assert (
+        text.index("REPO-BODY")
+        < text.index("NESTED-A")
+        < text.index("NESTED-B")
+        < text.index("NESTED-Z")
+        < text.index("NESTED-AB")
+        < text.index("NESTED-ABC")
+    )
+
+
+def test_nested_depth_limit_three_layers(home, tmp_path):
+    """1–3 层可发现，第 4 层不可发现（NESTED_MAX_DEPTH=3，根自身是 repo 层）."""
+    from shepherd.context.agents_md import NESTED_MAX_DEPTH
+
+    assert NESTED_MAX_DEPTH == 3, "深度上限冻结为 3（design §3.4：不是配置项）"
+
+    repo = _make_repo(tmp_path / "repo-depth", "REPO-BODY\n")
+    base = tmp_path / "repo-depth"
+    _write(base / "l1" / "AGENTS.md", "DEPTH-1\n")
+    _write(base / "l1" / "l2" / "AGENTS.md", "DEPTH-2\n")
+    _write(base / "l1" / "l2" / "l3" / "AGENTS.md", "DEPTH-3\n")
+    _write(base / "l1" / "l2" / "l3" / "l4" / "AGENTS.md", "DEPTH-4\n")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+
+    assert "DEPTH-1" in text and "DEPTH-2" in text and "DEPTH-3" in text
+    assert "DEPTH-4" not in text, "第 4 层目录不可发现"
+    assert str(base / "l1" / "l2" / "l3" / "l4" / "AGENTS.md") not in text
+
+
+def test_nested_skips_hidden_and_noise_directories(home, tmp_path):
+    """隐藏目录与噪音目录（node_modules / __pycache__ / dist / build / target / coverage）不进入."""
+    repo = _make_repo(tmp_path / "repo-skip", "REPO-BODY\n")
+    base = tmp_path / "repo-skip"
+    skipped = [
+        ".hidden",
+        ".git",
+        ".venv",
+        "node_modules",
+        "__pycache__",
+        "dist",
+        "build",
+        "target",
+        "coverage",
+    ]
+    for name in skipped:
+        _write(base / name / "AGENTS.md", f"SKIPPED-{name}\n")
+    _write(base / "services" / "AGENTS.md", "VISIBLE-NESTED\n")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+
+    assert "VISIBLE-NESTED" in text
+    for name in skipped:
+        assert f"SKIPPED-{name}" not in text, f"不得进入 {name}/"
+        assert str(base / name / "AGENTS.md") not in text
+
+
+def test_nested_symlink_file_and_directory_skipped(home, tmp_path):
+    """符号链接 AGENTS.md 不读；符号链接目录不进入（含指向仓库内的软链目录）."""
+    outside_dir = tmp_path / "outside-dir"
+    _write(outside_dir / "AGENTS.md", "OUTSIDE-DIR-BODY\n")
+    outside_file = tmp_path / "outside-secret.md"
+    _write(outside_file, "OUTSIDE-FILE-BODY\n")
+
+    repo = _make_repo(tmp_path / "repo-symlink", "REPO-BODY\n")
+    base = tmp_path / "repo-symlink"
+    # 符号链接文件 → 仓库外 / 仓库内：两种都不得读
+    (base / "sym-file").mkdir()
+    (base / "sym-file" / "AGENTS.md").symlink_to(outside_file)
+    (base / "sym-inner").mkdir()
+    _write(base / "sym-inner" / "notes.md", "INNER-TARGET-BODY\n")
+    (base / "sym-inner" / "AGENTS.md").symlink_to(base / "sym-inner" / "notes.md")
+    # 符号链接目录 → 仓库外 / 仓库内：都不得进入
+    (base / "link-dir-out").symlink_to(outside_dir)
+    _write(base / "real-dir" / "AGENTS.md", "REAL-DIR-BODY\n")
+    (base / "link-dir-in").symlink_to(base / "real-dir")
+    _write(base / "ok" / "AGENTS.md", "OK-NESTED\n")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+
+    assert "OUTSIDE-FILE-BODY" not in text
+    assert "OUTSIDE-DIR-BODY" not in text
+    assert "INNER-TARGET-BODY" not in text
+    assert str(base / "sym-file" / "AGENTS.md") not in text
+    assert str(base / "sym-inner" / "AGENTS.md") not in text
+    assert str(base / "link-dir-out") not in text
+    assert "OK-NESTED" in text and "REAL-DIR-BODY" in text
+    # 仓库内软链目录不得造成 real-dir 的 AGENTS.md 被注入两次
+    assert text.count("REAL-DIR-BODY") == 1
+
+
+def test_nested_candidate_outside_realpath_skipped(home, tmp_path, monkeypatch):
+    """嵌套候选的 realpath 不落在工程路径内 ⇒ 跳过（纵深防御，design §七.3）."""
+    repo = _make_repo(tmp_path / "repo-nested-escape", "REPO-BODY\n")
+    _write(tmp_path / "repo-nested-escape" / "sub" / "AGENTS.md", "ESCAPED-BODY\n")
+    _write(tmp_path / "repo-nested-escape" / "ok" / "AGENTS.md", "OK-BODY\n")
+
+    real_realpath = os.path.realpath
+    candidate = os.path.join(repo, "sub", "AGENTS.md")
+    escaped = str(tmp_path / "elsewhere" / "AGENTS.md")
+
+    def fake_realpath(path):
+        if os.path.abspath(str(path)) == os.path.abspath(candidate):
+            return escaped
+        return real_realpath(path)
+
+    monkeypatch.setattr("shepherd.context.agents_md.os.path.realpath", fake_realpath)
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+    assert "ESCAPED-BODY" not in text
+    assert "OK-BODY" in text
+
+
+def test_nested_agents_md_directory_skipped(home, tmp_path, caplog):
+    """嵌套目录里 ``AGENTS.md`` 是同名目录 ⇒ 跳过，其余嵌套照常."""
+    repo = _make_repo(tmp_path / "repo-nested-dir", "REPO-BODY\n")
+    base = tmp_path / "repo-nested-dir"
+    (base / "sub" / "AGENTS.md").mkdir(parents=True)
+    _write(base / "other" / "AGENTS.md", "OTHER-NESTED\n")
+
+    with caplog.at_level(logging.DEBUG, logger="shepherd.context.agents_md"):
+        text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+
+    assert "OTHER-NESTED" in text
+    assert str(base / "sub" / "AGENTS.md") not in text
+
+
+def test_nested_max_dirs_footer_declares_limit(home, tmp_path):
+    """``NESTED_MAX_DIRS`` 触发：扫描到顶即停，页脚含发现上限声明与未注入清单."""
+    from shepherd.context.agents_md import NESTED_MAX_DIRS
+
+    assert NESTED_MAX_DIRS == 200, "目录数上限冻结为 200（design §3.4：不是配置项）"
+
+    repo = _make_repo(tmp_path / "repo-wide", "REPO-BODY\n")
+    base = tmp_path / "repo-wide"
+    total = NESTED_MAX_DIRS + 5
+    for i in range(total):
+        _write(base / f"dir-{i:03d}" / "AGENTS.md", f"WIDE-{i:03d}\n")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+
+    assert "团队规范发现上限" in text
+    assert f"≤{NESTED_MAX_DIRS} 目录" in text
+    assert f"以下文件未注入：nested:{repo}" in text
+    # 根目录本身占 1 个检查名额 ⇒ 前 199 个子目录进、后面的目录不被扫描
+    assert "WIDE-000" in text
+    assert f"（nested:{base / 'dir-000' / 'AGENTS.md'}）" in text
+    assert f"WIDE-{NESTED_MAX_DIRS - 2:03d}" in text
+    assert f"WIDE-{NESTED_MAX_DIRS - 1:03d}" not in text
+    assert f"WIDE-{total - 1:03d}" not in text
+
+
+def test_repo_max_roots_footer_declares_limit(home, tmp_path):
+    """``REPO_MAX_ROOTS`` 触发：页脚含发现上限声明与未注入清单（与 repo 层对齐）."""
+    from shepherd.context.agents_md import REPO_MAX_ROOTS
+
+    repos = [
+        _make_repo(tmp_path / f"repo-cap-{i:02d}", f"CAP-REPO-{i:02d}\n")
+        for i in range(REPO_MAX_ROOTS + 2)
+    ]
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=repos)
+
+    assert "团队规范发现上限" in text
+    assert f"≤{REPO_MAX_ROOTS} 个仓库路径" in text
+    assert f"以下文件未注入：repo:{repos[REPO_MAX_ROOTS]}、repo:{repos[REPO_MAX_ROOTS + 1]}" in text
+    for overflow in repos[REPO_MAX_ROOTS:]:
+        assert f"CAP-REPO-{overflow[-2:]}" not in text
+
+
+def test_nested_not_read_without_project_context(home, tmp_path, caplog):
+    """没有项目上下文（project_id 空 / 非法）⇒ ③ repo 与 ④ nested 都不读."""
+    repo = _make_repo(tmp_path / "repo-no-project", "REPO-BODY\n")
+    _write(tmp_path / "repo-no-project" / "sub" / "AGENTS.md", "NESTED-BODY\n")
+
+    assert load_agents_md("alpha", repo_paths=[repo]) == ""
+
+    with caplog.at_level(logging.WARNING, logger="shepherd.context.agents_md"):
+        text = load_agents_md("alpha", project_id="..", repo_paths=[repo])
+    assert "NESTED-BODY" not in text
+    assert "（nested:" not in text
+    assert "非法 project_id" in caplog.text
+
+
+def test_nested_reads_only_inside_project_path_boundary(home, tmp_path):
+    """同级前缀兄弟目录（``repo2`` 对 ``repo``）不在扫描范围内，绝不越出工程路径."""
+    repo = _make_repo(tmp_path / "repo", "REPO-BODY\n")
+    _make_repo(tmp_path / "repo2" / "sub", "SIBLING-BODY\n")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+    assert "SIBLING-BODY" not in text
+    assert str(tmp_path / "repo2") not in text
