@@ -229,3 +229,52 @@
   必须配 `git status --porcelain` 单独读文件内容。
 - 行号要按新侧（`+`）计数并让**上下文行也推进**，否则 hunk 里的行号会整体偏移
   （自测用例已锁死这一点）。
+
+---
+
+# terminal 调用分类与度量（scripts/tool_call_audit.py）
+
+设计：[docs/design/terminal-alternatives.md](../docs/design/terminal-alternatives.md)
+§二（分类法）/ §六（度量定义）/ §七（M1）。**只读**打开 `audit.db`
+（`mode=ro`，无 `-wal` 时用 `immutable=1`：零足迹，不建 `-shm` / `-wal`）。
+
+## 快速开始
+
+    # 默认 7 天窗口 + 默认库 $SHEPHERD_HOME/data/audit.db → Markdown 报告
+    python3 scripts/tool_call_audit.py
+
+    # 指定窗口 / 右端 T（Unix 秒或 ISO 时间）
+    python3 scripts/tool_call_audit.py --window 30d
+    python3 scripts/tool_call_audit.py --window 7d --end 1760000000 --json
+
+    # 全库 + 指定库；flow.db 只用于 approval_requests 护栏（缺失即报缺失，不猜）
+    python3 scripts/tool_call_audit.py --db /path/to/audit.db --window all
+    python3 scripts/tool_call_audit.py --flow-db /path/to/flow.db
+
+退出码：`0` 报告已出（含空库 / 缺表 / 旧库——报告里写清状态）；
+`2` 用法错误 / 库不存在 / 窗口写法不合法（人话报错，不抛 traceback）。
+
+## 口径（与 §二 逐条对应）
+
+- **R1 切段** `&&` / `||` / `;` / 换行；**R2 剥前缀** 环境变量赋值 + 包装词 + 跳过词
+  （整段只有跳过词 ⇒ 本段无承重动词）；**R3 首个承重动词**（横幅动词吃掉本段剩余部分、
+  `timeout DURATION CMD` 取 `CMD`、块关键字 ⇒ `shellkw`）；**R4 桶映射**（§2.3 的 `bucket`
+  闭集，表外 ⇒ `other`）；**R5 双粒度**（命令级桶 + 段级动词直方图分开报）。
+- 七个形状信号（§2.4）：`cd_prefix` / `pipe` / `tail_or_err` / `heredoc` / `gt500` /
+  `ge5seg` / `simple_readonly`。
+- `unparsed`（`params_json` 缺 `command`）**单列报数**；每个百分比都带分母 `(窗口, n)`。
+- 两处**校准**（为复现 §2.5 的表而写死，脚本模块文档里有记录）：
+  `if` / `elif` 按条件前缀剥掉（取条件里的命令当承重动词）；
+  环境变量赋值按文本级正则剥（引号值不含 `$` 时整段算一个赋值，含 `$(…)` 时按空白切词）。
+
+## 指标（§6.3）
+
+`terminal_share`、`bucket_share(b)`、`readonly_direct_rate`
+（`(search_files + list_dir + git)` / 该数 + terminal 的 `file_inspect` + `git` 两桶）、
+`cd_prefix_share`、`tail_or_err_share`、`simple_readonly_share`；
+护栏：`self_guard_events` 的 `decision='approval'` 周计数（audit.db）、
+`approval_requests` 的 `action='code.modify'` 周计数（flow.db，缺则报缺失）、
+新工具（`git` / `list_dir`）失败率。
+
+> 桶占比**跨实例不可移植**（只有规则可移植）；只比同实例的时间序列。
+> 桶是「这条命令主要在干什么」，**不是风险判定**（风险只走 SelfGuard）。
