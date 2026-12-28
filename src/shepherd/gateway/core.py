@@ -3115,6 +3115,8 @@ class ContextAssembler:
         session_history: Optional[list[dict[str, str]]] = None,
         tool_defs: Optional[list[dict[str, Any]]] = None,
         model_name: str = "",           # 模型名（用于 ToolUseEnforcer）
+        project_id: str = "",           # 本回合项目域（focus Story 或群绑定）
+        repo_paths: tuple[str, ...] | list[str] = (),  # 项目的工程路径（primary 在前）
     ) -> Any:
         """Build the full agent context for one profile.
 
@@ -3124,6 +3126,10 @@ class ContextAssembler:
             profile_id: Agent profile name (e.g. ``'<agent-profile>'``).
             session_history: Previous messages from persistent store.
             tool_defs: Tool schemas to inject.
+            model_name: Model name (ToolUseEnforcer pack selection).
+            project_id: 本回合项目域（``GatewayCore._turn_project_scope``）——
+                空串 ⇒ 不读项目级 / 仓库级 ``AGENTS.md``（与 0.7.x 逐字一致）。
+            repo_paths: 上述项目的工程路径（``project_paths``，primary 在前）。
 
         Returns:
             An ``AgentContext`` instance, or a simple dict fallback if
@@ -3148,14 +3154,16 @@ class ContextAssembler:
                     # Profile layer — uppercase SOUL.md first, lowercase soul.md legacy fallback
                     soul_md = _load_profile_soul(profile_id)
 
-                # 团队规范 · AGENTS.md（实例 → profile）——
+                # 团队规范 · AGENTS.md（实例 → profile → 项目 → 仓库）——
                 # 加载器自己吞掉所有异常（缺失 / 非普通文件 / 读失败 ⇒ 跳过），
                 # 这里再兜一层：**绝不让** AGENTS.md 的问题把上下文拖进 fallback。
                 agents_md = ""
                 try:
                     from shepherd.context.agents_md import load_agents_md
 
-                    agents_md = load_agents_md(profile_id)
+                    agents_md = load_agents_md(
+                        profile_id, project_id, repo_paths=repo_paths
+                    )
                 except Exception as exc:  # noqa: BLE001 - 团队规范注入失败不得降级上下文
                     logger.warning(
                         "ContextAssembler: AGENTS.md load failed for %s: %s",
@@ -3756,6 +3764,89 @@ class GatewayCore:
         except Exception:  # noqa: BLE001 - 解析失败 = 未绑定，不拦消息
             logger.debug("GatewayCore: project resolve failed", exc_info=True)
             return ""
+
+    def _group_project_id(self, msg: InboundMessage, profile_id: str = "") -> str:
+        """群 → 项目绑定的**生效**项目域（受 ``projects.enabled`` 门禁）· Group-bound project.
+
+        读 ``SessionManager.resolve_project``（**本库** ``project_groups``，与会话同库），
+        再走 :func:`shepherd.rollout.project_domain` —— 与建会话时**同一个**判据
+        （开关关 ⇒ ``''`` ⇒ 与 0.7.x 逐字一致）。
+        """
+        try:
+            bound = self.session_manager.resolve_project(msg.chat_id)
+        except Exception:  # noqa: BLE001 - 解析失败 = 未绑定，不挡消息
+            logger.debug("GatewayCore: group project resolve failed", exc_info=True)
+            return ""
+        if not bound:
+            return ""
+        return rollout_flags.project_domain(bound, agent=profile_id)
+
+    def _turn_project_scope(
+        self, msg: InboundMessage, session_id: str, profile_id: str = ""
+    ) -> tuple[str, list[str]]:
+        """本回合的**项目域** ``(project_id, repo_paths)`` · Project scope of this turn.
+
+        与路径工具**同源**（docs/design/agents-md.md §六：唯一解析入口，不做第二套）——
+        真源是 ``flow/projects``（flow.db），`read_file` / `patch` / `search_files` /
+        `terminal` 经 ``flow/project_context`` 解析出的项目就是这里这一个：
+
+        ① **会话焦点 Story**（优先，无开关）：``session_manager.session_story_id``
+           → ``flow.projects.resolve_story_project`` → ``(project.id, all_paths)``。
+           有焦点 Story 就**只**看它的项目 —— 未绑定 / 解析失败都返回 ``('', [])``，
+           **不**回落群绑定（同一 Story 上工具也解析不到项目，两边不许分叉）。
+        ② **群话题 → 项目绑定**（回落，受 ``projects.enabled`` 门禁）：没有焦点 Story
+           时才用；开关关 ⇒ :func:`_group_project_id` 返回 ``''`` ⇒ 0.7.x 逐字不变。
+
+        解析失败 / 库打不开 / 表不存在 ⇒ ``('', [])``（「没有项目上下文」）——
+        绝不让一条坏库把上下文拖进 fallback。
+        """
+        story_id = ""
+        try:
+            story_id = str(
+                self.session_manager.session_story_id(session_id) or ""
+            ).strip()
+        except Exception:  # noqa: BLE001 - 查焦点失败 = 没有焦点
+            logger.debug(
+                "GatewayCore: session_story_id failed (session=%s)", session_id, exc_info=True
+            )
+
+        if story_id:
+            try:
+                from shepherd.flow import projects as flow_projects
+
+                story_ctx = flow_projects.resolve_story_project(story_id)
+            except Exception:  # noqa: BLE001 - 坏库 ⇒ 没有项目上下文（不 fallback）
+                logger.debug(
+                    "GatewayCore: resolve_story_project failed (story=%s)",
+                    story_id, exc_info=True,
+                )
+                story_ctx = None
+            if story_ctx is None:
+                logger.debug(
+                    "GatewayCore: 焦点 Story %s 未绑定项目 ⇒ 本回合不注入项目/仓库层", story_id
+                )
+                return "", []
+            bound = self._group_project_id(msg, profile_id)
+            if bound and bound != story_ctx.project_id:
+                logger.debug(
+                    "GatewayCore: 焦点 Story 项目 %s 与群绑定项目 %s 不同 ⇒ 以 Story 为准",
+                    story_ctx.project_id, bound,
+                )
+            return story_ctx.project_id, list(story_ctx.all_paths)
+
+        project_id = self._group_project_id(msg, profile_id)
+        if not project_id:
+            return "", []
+        try:
+            from shepherd.flow import projects as flow_projects
+
+            repo_paths = [p.path for p in flow_projects.list_paths(project_id)]
+        except Exception:  # noqa: BLE001 - 解析失败 ⇒ 没有项目上下文
+            logger.debug(
+                "GatewayCore: list_paths failed (project=%s)", project_id, exc_info=True
+            )
+            return "", []
+        return project_id, repo_paths
 
     async def process(
         self,
@@ -4643,11 +4734,18 @@ class GatewayCore:
         profile_config = await self._load_config(profile_id)
         model_name = profile_config.get("model", {}).get("default", "")
 
+        # ── 回合项目域（docs/design/agents-md.md §六）──────────────────────────
+        # 焦点 Story 优先、群绑定回落（尊重 ``projects.enabled``）—— 一轮调一次，
+        # 同一份 (project_id, repo_paths) 交给 assemble() → load_agents_md()。
+        _project_id, _repo_paths = self._turn_project_scope(msg, session_id, profile_id)
+
         ctx = await self.context_assembler.assemble(
             msg, session_id, profile_id,
             session_history=session_history if session_history else None,
             tool_defs=None,  # loaded by agent_fn from config
             model_name=model_name,
+            project_id=_project_id,
+            repo_paths=_repo_paths,
         )
 
         # ── 重启后的中断回合提示（GitHub #172）───────────────────────────────

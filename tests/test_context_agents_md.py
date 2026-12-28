@@ -13,10 +13,15 @@
 9. 非普通文件（同名目录）⇒ 跳过
 10. 只认大写 ``AGENTS.md``，不做 ``agents.md`` 小写兜底
 11. 三份都超限 ⇒ 总注入受 128 KiB 约束
+12. 零副作用：不建目录、不建文件
+13. 非法 ``profile_id`` / ``project_id`` ⇒ 该层跳过 + warning（不打正文；``..`` 不再
+    把实例级那份文件当项目规范读第二遍）—— design §3.1 / §七
+14. ``repo_paths=`` keyword-only 契约（0.8.0 M1 只收下参数，输出与 0.7.x 逐字一致）
 """
 
 from __future__ import annotations
 
+import logging
 import os
 
 import pytest
@@ -228,3 +233,105 @@ def test_loading_creates_nothing(home):
     assert "实例团队规范" in load_agents_md("alpha", project_id="shepherd")
     after = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
     assert after == before, "有文件时也不得创建目录/文件（项目级不存在就不建）"
+
+
+# ── 13. 非法 id：该层跳过 + warning ─────────────────────
+
+#: 能把路径拼到目录之外 / 拼出第二个名字的 id（design §3.1）。
+_BAD_IDS = ["..", ".", "a/b", "a\\b", "/abs", "../alpha", "x\x00y"]
+
+
+@pytest.mark.parametrize("bad", _BAD_IDS)
+def test_invalid_project_id_skips_project_layer(home, caplog, bad):
+    """非法 ``project_id`` ⇒ 项目层跳过 + ``logger.warning``（不打正文）."""
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+
+    with caplog.at_level(logging.WARNING, logger="shepherd.context.agents_md"):
+        text = load_agents_md("alpha", project_id=bad)
+
+    assert "（instance）" in text, "实例层不受影响（只有该层被跳过）"
+    assert "（project:" not in text, f"非法 project_id 仍被拼进路径: {bad!r}"
+    assert "非法 project_id" in caplog.text
+    assert "INSTANCE-BODY" not in caplog.text, "warning 不得打文件内容"
+
+
+@pytest.mark.parametrize("bad", _BAD_IDS)
+def test_invalid_profile_id_skips_profile_layer(home, caplog, bad):
+    """非法 ``profile_id`` ⇒ profile 层跳过 + ``logger.warning``（不打正文）."""
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+
+    with caplog.at_level(logging.WARNING, logger="shepherd.context.agents_md"):
+        text = load_agents_md(bad)
+
+    assert "（instance）" in text, "实例层不受影响（只有该层被跳过）"
+    assert "（profile:" not in text, f"非法 profile_id 仍被拼进路径: {bad!r}"
+    assert "非法 profile_id" in caplog.text
+    assert "INSTANCE-BODY" not in caplog.text, "warning 不得打文件内容"
+
+
+def test_dotdot_project_id_does_not_reread_instance_file(home, caplog):
+    """``project_id='..'``（= ``projects/../AGENTS.md``）不得把实例级那份读第二遍.
+
+    这是「非法 id 校验」要挡住的真实越界形态：修复前它会以
+    ``## 团队规范 · AGENTS.md（project:..）`` 再注一次实例文件正文。
+    """
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+
+    with caplog.at_level(logging.WARNING, logger="shepherd.context.agents_md"):
+        text = load_agents_md("alpha", project_id="..")
+
+    assert text.count("## 团队规范 · AGENTS.md（") == 1
+    assert "（project:..）" not in text
+    assert "INSTANCE-BODY" in text
+    assert "非法 project_id" in caplog.text
+
+
+def test_dotdot_profile_id_does_not_reread_instance_file(home, caplog):
+    """``profile_id='..'``（= ``profiles/../AGENTS.md``）同理：只留 instance 一段."""
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+
+    with caplog.at_level(logging.WARNING, logger="shepherd.context.agents_md"):
+        text = load_agents_md("..")
+
+    assert text.count("## 团队规范 · AGENTS.md（") == 1
+    assert "（profile:..）" not in text
+    assert "非法 profile_id" in caplog.text
+
+
+def test_valid_ids_emit_no_warning(home, caplog):
+    """正向对照：合法 id（含 ``-`` / 数字 / 字母）照常读，不产生非法 id 告警."""
+    _write(home / "profiles" / "agent-a1" / "AGENTS.md", "PROFILE-BODY\n")
+    _write(home / "projects" / "project-1a2b3c4d" / "AGENTS.md", "PROJECT-BODY\n")
+
+    with caplog.at_level(logging.WARNING, logger="shepherd.context.agents_md"):
+        text = load_agents_md("agent-a1", project_id="project-1a2b3c4d")
+
+    assert "PROFILE-BODY" in text and "PROJECT-BODY" in text
+    assert "非法" not in caplog.text
+
+
+# ── 14. repo_paths 参数（0.8.0 M1）──────────────────────
+
+
+def test_repo_paths_kwarg_leaves_output_unchanged(home, tmp_path):
+    """``repo_paths=`` 是 keyword-only 且 M1 只收下参数：输出与 0.7.x 逐字一致。
+
+    仓库层候选（``<path>/AGENTS.md``）在 0.8.0 M2 落地；这里用**不存在的路径**
+    钉住「空 project_id ⇒ 仓库层不成立」「参数收下但本步不改输出」两条契约
+    （M2 落地后这两条仍然成立）。
+    """
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+    _write(home / "profiles" / "alpha" / "AGENTS.md", "PROFILE-BODY\n")
+    missing_repo = str(tmp_path / "no-such-repo")
+
+    legacy = load_agents_md("alpha")
+    assert load_agents_md("alpha", repo_paths=[missing_repo]) == legacy
+
+    with_project = load_agents_md("alpha", project_id="shepherd")
+    assert load_agents_md(
+        "alpha", project_id="shepherd", repo_paths=(missing_repo,)
+    ) == with_project
+
+    with pytest.raises(TypeError):
+        load_agents_md("alpha", "shepherd", [missing_repo])  # type: ignore[misc]
+

@@ -42,6 +42,11 @@ from shepherd.gateway.core import (
 from shepherd.tools.registry import ToolCallRecord
 from tool_fixtures import probe_tool
 
+from shepherd.flow import db as flow_db
+from shepherd.flow import projects as P
+from shepherd.gateway import project_binding
+from shepherd.context.agents_md import load_agents_md
+
 
 # ═══════════════════════════════════════════════════════
 # MarkdownCompat tests
@@ -528,6 +533,88 @@ class TestContextAssembler:
 
         assert captured["agents_md"] == ""
         # 仍走 build（不是 _FallbackContext）
+        assert getattr(ctx, "is_recording_ctx", False) is True
+
+    @pytest.mark.asyncio
+    async def test_assemble_passes_project_id_to_load_agents_md(self, tmp_path, monkeypatch):
+        """``project_id=`` 透传到加载器 ⇒ ``agents_md`` 含 ``project:<id>`` 段（0.8.0 M1）."""
+        monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+        monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)
+        monkeypatch.delenv("SHEPHERD_PROJECTS_DIR", raising=False)
+        (tmp_path / "projects" / "prj-x").mkdir(parents=True)
+        (tmp_path / "projects" / "prj-x" / "AGENTS.md").write_text(
+            "项目规范：只改本仓库。\n", encoding="utf-8"
+        )
+
+        captured: dict = {}
+
+        class RecordingBuilder:
+            async def build(self, **kwargs):
+                captured.update(kwargs)
+                return type("Ctx", (), {"system_parts": [kwargs.get("agents_md", "")]})()
+
+        assembler = ContextAssembler(RecordingBuilder())
+        await assembler.assemble(
+            make_msg(), "s1", "agent-a",
+            project_id="prj-x", repo_paths=[str(tmp_path / "no-such-repo")],
+        )
+
+        assert "## 团队规范 · AGENTS.md（project:prj-x）" in captured["agents_md"]
+        assert "项目规范：只改本仓库。" in captured["agents_md"]
+
+    @pytest.mark.asyncio
+    async def test_assemble_without_project_scope_keeps_legacy_agents_md(
+        self, tmp_path, monkeypatch
+    ):
+        """不传 ``project_id`` ⇒ 输出与 0.7.x 逐字一致（只剩 instance / profile 层）."""
+        monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+        monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)
+        monkeypatch.delenv("SHEPHERD_PROJECTS_DIR", raising=False)
+        (tmp_path / "AGENTS.md").write_text("实例团队规范：先读文档\n", encoding="utf-8")
+        (tmp_path / "projects" / "prj-x").mkdir(parents=True)
+        (tmp_path / "projects" / "prj-x" / "AGENTS.md").write_text(
+            "项目规范：不该出现\n", encoding="utf-8"
+        )
+
+        captured: dict = {}
+
+        class RecordingBuilder:
+            async def build(self, **kwargs):
+                captured.update(kwargs)
+                return type("Ctx", (), {"system_parts": [kwargs.get("agents_md", "")]})()
+
+        assembler = ContextAssembler(RecordingBuilder())
+        await assembler.assemble(make_msg(), "s1", "agent-a")
+
+        assert captured["agents_md"] == load_agents_md("agent-a")
+        assert "项目规范：不该出现" not in captured["agents_md"]
+
+    @pytest.mark.asyncio
+    async def test_assemble_scope_failure_does_not_fall_back(self, tmp_path, monkeypatch):
+        """带 ``project_id`` 时加载器抛异常 ⇒ ``agents_md`` 空串、仍走 build（不 fallback）."""
+        monkeypatch.setenv("SHEPHERD_HOME", str(tmp_path))
+        monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)
+
+        captured: dict = {}
+
+        class RecordingCtx:
+            is_recording_ctx = True
+
+        class RecordingBuilder:
+            async def build(self, **kwargs):
+                captured.update(kwargs)
+                return RecordingCtx()
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("bad project scope")
+
+        with patch("shepherd.context.agents_md.load_agents_md", boom):
+            assembler = ContextAssembler(RecordingBuilder())
+            ctx = await assembler.assemble(
+                make_msg(), "s1", "agent-a", project_id="../escape", repo_paths=["/tmp/x"]
+            )
+
+        assert captured["agents_md"] == ""
         assert getattr(ctx, "is_recording_ctx", False) is True
 
 
@@ -1544,3 +1631,338 @@ def test_done_prefix_keeps_block_markdown_at_line_start(raw, expected):
     assert _ensure_done_prefix(raw) == expected
     # 幂等：再跑一次不应继续变化
     assert _ensure_done_prefix(expected) == expected
+
+
+# ═══════════════════════════════════════════════════════
+# 回合项目域 · Turn project scope（0.8.0 · #296 M1）
+# ═══════════════════════════════════════════════════════
+
+class TestTurnProjectScope:
+    """``GatewayCore._turn_project_scope`` + 传到 ``assemble`` 的接线.
+
+    Design: docs/design/agents-md.md §六（项目上下文从哪来）/ §十三（验证）.
+
+    判据：
+
+    - **焦点 Story 有项目** ⇒ ``(project_id, all_paths)``（primary 在前）；
+    - **Story 无绑定 / 解析抛异常 / 库坏** ⇒ ``('', [])``，**不**回落群绑定、
+      **不**把上下文降级成 fallback；
+    - **群绑定回落**：``projects.enabled`` 开 ⇒ 取到项目；关 ⇒ 不取（0.7.x 逐字不变）；
+    - **两者都命中且不同** ⇒ 以 Story 为准；
+    - ``_process_for_profile`` 把同一份 scope 传进 ``assemble(project_id=…,
+      repo_paths=…)``（一轮**调一次**）。
+    """
+
+    class _FixedRouter:
+        """最小路由替身：固定返回给定 profile 清单."""
+
+        def __init__(self, profiles=("agent-a",)):
+            self._profiles = list(profiles)
+
+        async def route(self, msg):
+            return list(self._profiles)
+
+    @staticmethod
+    def _sm(tmp_path):
+        sm = SessionManager(db_path=str(tmp_path / "runtime.db"), ttl=999999)
+        sm.ensure_schema()
+        return sm
+
+    @staticmethod
+    def _home(tmp_path, monkeypatch, shared_yaml=None):
+        """临时 ``SHEPHERD_HOME``（灰度开关的配置根）."""
+        home = tmp_path / "shepherd-home"
+        home.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("SHEPHERD_HOME", str(home))
+        monkeypatch.delenv("SHEPHERD_PROFILES_DIR", raising=False)
+        monkeypatch.delenv("SHEPHERD_PROJECTS_DIR", raising=False)
+        if shared_yaml is not None:
+            (home / "shared.yaml").write_text(shared_yaml, encoding="utf-8")
+        return home
+
+    @staticmethod
+    def _project_with_paths(tmp_path, name="scope-proj", key="SCOP"):
+        """临时 flow.db 上建项目 + 两条路径（primary 在前）."""
+        primary = tmp_path / f"repo-{key.lower()}-primary"
+        secondary = tmp_path / f"repo-{key.lower()}-secondary"
+        primary.mkdir(exist_ok=True)
+        secondary.mkdir(exist_ok=True)
+        project = P.create_project(name, project_key=key)
+        P.add_path(project.id, str(primary), name="main", role="primary")
+        P.add_path(project.id, str(secondary), name="lib", role="secondary")
+        return project, [str(primary), str(secondary)]
+
+    @staticmethod
+    def _bind_group(sm, chat_id, project_id):
+        """群 → 项目绑定（走**真实** 029 DDL，不手抄建表语句）."""
+        project_binding.ensure_schema(sm.db_path)
+        conn = sqlite3.connect(sm.db_path)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO project_groups "
+                "(chat_id, project_id, bound_by, note) VALUES (?,?,?,?)",
+                (chat_id, project_id, "human:probe", ""),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _core(self, sm, adapter=None, assembler=None):
+        async def fake_agent(user_message, config, **kwargs):
+            return f"回复 {user_message}"
+
+        def fake_config_loader(profile_id):
+            return {"model": {"default": "test"}}
+
+        return GatewayCore(
+            adapter=adapter if adapter is not None else MagicMock(spec=PlatformAdapter),
+            router=self._FixedRouter(),  # type: ignore[arg-type]
+            delivery=DeliveryEngine(),
+            session_manager=sm,
+            context_assembler=assembler if assembler is not None else ContextAssembler(),
+            agent_fn=fake_agent,
+            profile_config_loader=fake_config_loader,
+        )
+
+    def _focus_session(self, sm, story_id, *, chat_id="oc_chat1", chat_type="dm",
+                       topic_id=""):
+        sid = sm.get_or_create(
+            user_id="ou_user1", chat_id=chat_id, chat_type=chat_type,
+            profile_id="agent-a", topic_id=topic_id,
+        )
+        sm.bind_story(
+            story_id, sid, profile_id="agent-a", user_id="ou_user1", chat_id=chat_id,
+        )
+        return sid
+
+    # ── ① 焦点 Story ────────────────────────────────────
+
+    def test_story_scope_returns_project_and_repo_paths(self, tmp_path, monkeypatch):
+        """焦点 Story 有项目 ⇒ ``(project_id, all_paths)``，primary 在前."""
+        self._home(tmp_path, monkeypatch)
+        project, repo_paths = self._project_with_paths(tmp_path)
+        story = flow_db.create_story("焦点 Story", assignee="agent-a")
+        P.bind_story(story.id, project.id)
+        sm = self._sm(tmp_path)
+        sid = self._focus_session(sm, story.id)
+        core = self._core(sm)
+
+        assert core._turn_project_scope(make_msg(), sid, "agent-a") == (
+            project.id, repo_paths
+        )
+        # 设计里的签名（2 参）同样成立
+        assert core._turn_project_scope(make_msg(), sid) == (project.id, repo_paths)
+
+    def test_story_scope_wins_over_group_binding(self, tmp_path, monkeypatch):
+        """两者都命中且不同 ⇒ 以焦点 Story 的项目为准（工具与规范不许分叉）."""
+        self._home(tmp_path, monkeypatch, "projects:\n  enabled: true\n")
+        project_a, paths_a = self._project_with_paths(tmp_path, "proj-a", "PROJA")
+        project_b, _ = self._project_with_paths(tmp_path, "proj-b", "PROJB")
+        story = flow_db.create_story("焦点 Story", assignee="agent-a")
+        P.bind_story(story.id, project_a.id)
+
+        sm = self._sm(tmp_path)
+        self._bind_group(sm, "oc_group", project_b.id)
+        sid = self._focus_session(
+            sm, story.id, chat_id="oc_group", chat_type="group", topic_id="omt_1"
+        )
+        core = self._core(sm)
+        msg = make_msg(chat_id="oc_group", chat_type="group", topic_id="omt_1")
+
+        assert core._turn_project_scope(msg, sid, "agent-a") == (project_a.id, paths_a)
+
+    def test_story_without_project_does_not_fall_back_to_group(
+        self, tmp_path, monkeypatch
+    ):
+        """Story 无绑定 ⇒ ``('', [])`` —— **不**回落群绑定（§十三「不 fallback」）."""
+        self._home(tmp_path, monkeypatch, "projects:\n  enabled: true\n")
+        project_b, _ = self._project_with_paths(tmp_path, "proj-b", "PROJB")
+        story = flow_db.create_story("无项目 Story", assignee="agent-a")  # 未绑项目
+
+        sm = self._sm(tmp_path)
+        self._bind_group(sm, "oc_group", project_b.id)
+        sid = self._focus_session(
+            sm, story.id, chat_id="oc_group", chat_type="group", topic_id="omt_1"
+        )
+        core = self._core(sm)
+        msg = make_msg(chat_id="oc_group", chat_type="group", topic_id="omt_1")
+
+        assert core._turn_project_scope(msg, sid, "agent-a") == ("", [])
+
+    def test_story_resolution_exception_returns_empty(self, tmp_path, monkeypatch):
+        """解析抛异常 ⇒ ``('', [])``，不回落群绑定、不抛到管线."""
+        self._home(tmp_path, monkeypatch, "projects:\n  enabled: true\n")
+        project_b, _ = self._project_with_paths(tmp_path, "proj-b", "PROJB")
+        story = flow_db.create_story("焦点 Story", assignee="agent-a")
+        P.bind_story(story.id, project_b.id)
+
+        sm = self._sm(tmp_path)
+        self._bind_group(sm, "oc_group", project_b.id)
+        sid = self._focus_session(
+            sm, story.id, chat_id="oc_group", chat_type="group", topic_id="omt_1"
+        )
+        core = self._core(sm)
+        msg = make_msg(chat_id="oc_group", chat_type="group", topic_id="omt_1")
+
+        def boom(_story_id):
+            raise RuntimeError("flow.db is on fire")
+
+        monkeypatch.setattr(P, "resolve_story_project", boom)
+
+        assert core._turn_project_scope(msg, sid, "agent-a") == ("", [])
+
+    def test_corrupt_flow_db_returns_empty(self, tmp_path, monkeypatch):
+        """坏库（不是 sqlite 文件）⇒ ``('', [])``，不抛异常、不降级上下文."""
+        self._home(tmp_path, monkeypatch)
+        project, _ = self._project_with_paths(tmp_path)
+        story = flow_db.create_story("焦点 Story", assignee="agent-a")
+        P.bind_story(story.id, project.id)
+        sm = self._sm(tmp_path)
+        sid = self._focus_session(sm, story.id)
+        core = self._core(sm)
+
+        corrupt = tmp_path / "corrupt-flow.db"
+        corrupt.write_text("this is not a sqlite database", encoding="utf-8")
+        monkeypatch.setattr(flow_db, "DB_PATH", str(corrupt))
+        monkeypatch.setattr(flow_db, "FLOW_DB_PATH", str(corrupt))
+
+        assert core._turn_project_scope(make_msg(), sid, "agent-a") == ("", [])
+
+    # ── ② 群绑定回落 + projects.enabled ──────────────────
+
+    def test_group_binding_fallback_respects_projects_enabled(
+        self, tmp_path, monkeypatch
+    ):
+        """没有焦点 Story ⇒ 群绑定回落：开关**开**取到项目，**关**不取（0.7.x 口径）."""
+        home = self._home(tmp_path, monkeypatch)  # 默认：开关关
+        project, repo_paths = self._project_with_paths(tmp_path)
+        sm = self._sm(tmp_path)
+        self._bind_group(sm, "oc_group", project.id)
+        sid = sm.get_or_create(
+            user_id="ou_user1", chat_id="oc_group", chat_type="group",
+            profile_id="agent-a", topic_id="omt_1",
+        )
+        core = self._core(sm)
+        msg = make_msg(chat_id="oc_group", chat_type="group", topic_id="omt_1")
+
+        assert core._turn_project_scope(msg, sid, "agent-a") == ("", []), (
+            "projects.enabled 关 ⇒ 不得取群绑定项目（与 0.7.x 一致）"
+        )
+
+        (home / "shared.yaml").write_text("projects:\n  enabled: true\n", encoding="utf-8")
+
+        assert core._turn_project_scope(msg, sid, "agent-a") == (project.id, repo_paths)
+
+    def test_group_fallback_is_per_profile(self, tmp_path, monkeypatch):
+        """灰度维度是「哪只羊」：只给 agent-a 开 ⇒ agent-b 仍不取."""
+        home = self._home(tmp_path, monkeypatch)  # 实例层关
+        project, repo_paths = self._project_with_paths(tmp_path)
+        (home / "profiles" / "agent-a").mkdir(parents=True)
+        (home / "profiles" / "agent-a" / "profile.yaml").write_text(
+            "projects:\n  enabled: true\n", encoding="utf-8"
+        )
+        sm = self._sm(tmp_path)
+        self._bind_group(sm, "oc_group", project.id)
+        sid = sm.get_or_create(
+            user_id="ou_user1", chat_id="oc_group", chat_type="group",
+            profile_id="agent-a", topic_id="omt_1",
+        )
+        core = self._core(sm)
+        msg = make_msg(chat_id="oc_group", chat_type="group", topic_id="omt_1")
+
+        assert core._turn_project_scope(msg, sid, "agent-a") == (project.id, repo_paths)
+        assert core._turn_project_scope(msg, sid, "agent-b") == ("", [])
+
+    def test_no_story_no_group_binding_returns_empty(self, tmp_path, monkeypatch):
+        """没有 Story 也没有群绑定 ⇒ ``('', [])``（常态，不是故障）."""
+        self._home(tmp_path, monkeypatch, "projects:\n  enabled: true\n")
+        sm = self._sm(tmp_path)
+        sid = sm.get_or_create(
+            user_id="ou_user1", chat_id="oc_chat1", profile_id="agent-a"
+        )
+        core = self._core(sm)
+
+        assert core._turn_project_scope(make_msg(), sid, "agent-a") == ("", [])
+
+    # ── 传参：_process_for_profile → assemble ────────────
+
+    class _RecordingAssembler(ContextAssembler):
+        """记录 ``assemble`` 收到的 keyword 参数（其余照旧 ⇒ 走 _FallbackContext）."""
+
+        def __init__(self):
+            super().__init__()
+            self.calls: list[dict] = []
+
+        async def assemble(self, msg, session_id, profile_id, **kwargs):
+            self.calls.append({"profile_id": profile_id, **kwargs})
+            return await super().assemble(msg, session_id, profile_id, **kwargs)
+
+    @pytest.mark.asyncio
+    async def test_process_for_profile_passes_scope_to_assemble(
+        self, tmp_path, monkeypatch, full_mock_adapter
+    ):
+        """``_process_for_profile`` 调一次 scope，并把它原样传给 ``assemble``."""
+        self._home(tmp_path, monkeypatch)
+        project, repo_paths = self._project_with_paths(tmp_path)
+        story = flow_db.create_story("焦点 Story", assignee="agent-a")
+        P.bind_story(story.id, project.id)
+        sm = self._sm(tmp_path)
+        sid = self._focus_session(sm, story.id)
+        assembler = self._RecordingAssembler()
+        core = self._core(sm, adapter=full_mock_adapter, assembler=assembler)
+
+        results = await core.process({"event": {"message": {"message_id": "msg_test"}}})
+
+        assert len(results) == 1
+        assert results[0]["session_id"] == sid
+        assert len(assembler.calls) == 1, "一轮只应调一次 assemble（scope 传一次）"
+        assert assembler.calls[0]["profile_id"] == "agent-a"
+        assert assembler.calls[0]["project_id"] == project.id
+        assert assembler.calls[0]["repo_paths"] == repo_paths
+
+    @pytest.mark.asyncio
+    async def test_process_for_profile_without_project_passes_empty_scope(
+        self, tmp_path, monkeypatch, full_mock_adapter
+    ):
+        """Story 未绑定项目 ⇒ 传给 ``assemble`` 的是 ``project_id=''`` / 空序列."""
+        self._home(tmp_path, monkeypatch)
+        flow_db.ensure_schema()
+        story = flow_db.create_story("无项目 Story", assignee="agent-a")
+        sm = self._sm(tmp_path)
+        sid = self._focus_session(sm, story.id)
+        assembler = self._RecordingAssembler()
+        core = self._core(sm, adapter=full_mock_adapter, assembler=assembler)
+
+        results = await core.process({"event": {"message": {"message_id": "msg_test"}}})
+
+        assert len(results) == 1
+        assert results[0]["session_id"] == sid
+        assert assembler.calls[0]["project_id"] == ""
+        assert list(assembler.calls[0]["repo_paths"]) == []
+
+    @pytest.mark.asyncio
+    async def test_process_for_profile_survives_scope_resolution_error(
+        self, tmp_path, monkeypatch, full_mock_adapter
+    ):
+        """scope 解析抛异常 ⇒ 正常回复（project_id=''），不是 (Agent error: …)."""
+        self._home(tmp_path, monkeypatch)
+        project, _ = self._project_with_paths(tmp_path)
+        story = flow_db.create_story("焦点 Story", assignee="agent-a")
+        P.bind_story(story.id, project.id)
+        sm = self._sm(tmp_path)
+        sid = self._focus_session(sm, story.id)
+        assembler = self._RecordingAssembler()
+        core = self._core(sm, adapter=full_mock_adapter, assembler=assembler)
+
+        def boom(_story_id):
+            raise RuntimeError("flow.db is on fire")
+
+        monkeypatch.setattr(P, "resolve_story_project", boom)
+
+        results = await core.process({"event": {"message": {"message_id": "msg_test"}}})
+
+        assert len(results) == 1
+        assert results[0]["session_id"] == sid
+        assert "Agent error" not in results[0]["response"]
+        assert assembler.calls[0]["project_id"] == ""
+
