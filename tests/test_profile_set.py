@@ -499,11 +499,12 @@ def test_backups_kept_to_ten(home):
 
 
 def test_registry_is_not_synced(home):
-    (home / "registry.db").unlink(missing_ok=True)
+    (home / "data" / "memory.db").unlink(missing_ok=True)
     assert _set(home, "model.default=other-model", profile="alpha") == 0
     data = yaml.safe_load(_alpha(home).read_text())["model"]["default"]
     assert data == "other-model"
-    # 写面不建库、不写第二份真源
+    # 写面不建库、不写第二份真源（派生索引只有 `profile registry rebuild` 这一个写手）
+    assert not (home / "data" / "memory.db").exists()
     assert not (home / "registry.db").exists()
 
 

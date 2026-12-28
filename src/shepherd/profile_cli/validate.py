@@ -6,17 +6,23 @@
    registry **不是**枚举源 —— 它是派生索引，与文件长期不同步（真实实例里 7 个有配置
    的 Profile 全部没登记，唯一的登记是一条没有配置的 orphan ``chuyang``）。以 registry
    枚举时 ``--all`` 只会看到那条 orphan，真 profile 一个都校不到。
-2. **两段输出、互不牵连**：上面是「每 profile 一行」的配置校验结论；下面是 registry
-   卫生（``orphans`` 有登记无配置 / ``unmanaged`` 有配置无登记）。登记落后不是「这份
-   配置错」，所以**不参与退出码** —— 否则真实实例上 ``--all`` 恒红，人就会开始忽略它。
+2. **两段输出、互不牵连**：上面是「每 profile 一行」的配置校验结论；下面是索引
+   卫生（``orphans`` 有登记无配置 / ``unmanaged`` 有配置无登记 / ``drifted`` 两边都有
+   但内容列不全等）。登记落后不是「这份配置错」，所以**不参与退出码** —— 否则真实
+   实例上 ``--all`` 恒红，人就会开始忽略它。
 3. **全量收集，不首错即停**：一份 profile 坏了，其余仍然校完再给结论 —— 修配置的人要
    一次看到全部问题，而不是修一个跑一次。
 4. **``--strict`` 只收紧配置面**（warning ⇒ 失败，沿用 §2.1「``--strict`` 升为 error」
    的既有约定），**不**把 registry 卫生并入结论：给「登记落后」另发明一个失败档，会让
    同一个 ``--strict`` 在两段里有两种含义。
 
+卫生段的比对口径与实现都在 :mod:`shepherd.profile_index`（:func:`staleness`）—— 真源是
+``profiles/<id>/profile.yaml``，索引是 ``memory.db::profile_registry``（派生投影，可整表
+重建）。本模块**只渲染**，不做第二份比对。
+
 退出码：全部真 profile 通过 ⇒ ``0``；任一真 profile 有 error（或 ``--strict`` 下的
-warning）⇒ ``2``；仅存在 orphans / unmanaged ⇒ ``0`` + warning + 指路 ``registry sync``。
+warning）⇒ ``2``；仅存在 orphans / unmanaged / drifted ⇒ ``0`` + warning + 指路
+``registry rebuild --dry-run``。
 """
 
 from __future__ import annotations
@@ -30,7 +36,7 @@ from .. import profile_files as fs
 from ..config_loader import EnvOverrideError, load_profile_config_with_origin
 from ..config_validator import ValidationError, validate_config
 from ..context.window import declared_config_paths
-from .registry_sync import read_registry_records
+from ..profile_index import StaleReport, staleness
 
 EXIT_OK = 0
 EXIT_BAD = 2
@@ -39,8 +45,8 @@ MARK_OK = "✓"
 MARK_WARN = "⚠"
 MARK_BAD = "✗"
 
-#: registry 卫生的指路命令（只读计划；本命令从不写盘）
-SYNC_HINT = "shepherd profile registry sync --dry-run"
+#: 索引卫生的指路命令（只读计划；本命令从不写盘）
+REBUILD_HINT = "shepherd profile registry rebuild --dry-run"
 
 
 # ── 单个 profile 的校验结论 ───────────────────────────────────────
@@ -106,29 +112,12 @@ def validate_profile(profile_id: str, base_dir: str | None = None) -> ProfileRes
 # ── registry 卫生（独立一段，不动配置结论） ────────────────────────
 
 
-@dataclass(frozen=True)
-class Hygiene:
-    """registry 与文件的偏差 · Drift between the index and the files."""
+def registry_hygiene(base_dir: str | None = None) -> StaleReport:
+    """索引与文件的偏差（orphans / unmanaged / drifted）· Index drift.
 
-    orphans: list[str]          # 有登记、无配置
-    unmanaged: list[str]        # 有配置、无登记
-    records: dict[str, dict]
-    readable: bool
-
-
-def registry_hygiene(base_dir: str | None = None) -> Hygiene:
-    """比对「文件里的身份」与「registry 的登记」· Compute index drift."""
-    identities = [item.id for item in fs.identity_dirs(base_dir)]
-    records = read_registry_records(base_dir)
-    if records is None:
-        return Hygiene(orphans=[], unmanaged=[], records={}, readable=False)
-    identity_set = set(identities)
-    return Hygiene(
-        orphans=sorted(rid for rid in records if rid not in identity_set),
-        unmanaged=sorted(rid for rid in identities if rid not in records),
-        records=records,
-        readable=True,
-    )
+    委托 :func:`shepherd.profile_index.staleness` —— 比对只有一份实现。
+    """
+    return staleness(base_dir)
 
 
 # ── 渲染 ─────────────────────────────────────────────────────────
@@ -176,11 +165,11 @@ def result_lines(result: ProfileResult, strict: bool) -> list[str]:
     return lines
 
 
-def hygiene_lines(hygiene: Hygiene) -> list[str]:
+def hygiene_lines(hygiene: StaleReport) -> list[str]:
     """registry 卫生段（与上面的配置校验结论**分离**）· Render the index section."""
     lines = ["registry 卫生（登记是派生索引 —— 这一段的结论不计入上面的校验）"]
     if not hygiene.readable:
-        lines.append("  registry 读不了 —— 跳过比对（不影响配置校验结论）")
+        lines.append("  memory.db 索引读不了 —— 跳过比对（不影响配置校验结论）")
         return lines
 
     lines.append(f"  orphans {len(hygiene.orphans)} 个（有登记、无配置）:")
@@ -198,10 +187,16 @@ def hygiene_lines(hygiene: Hygiene) -> list[str]:
     for rid in hygiene.unmanaged:
         lines.append(f"    - {rid}")
 
-    if hygiene.orphans or hygiene.unmanaged:
+    lines.append(f"  drifted {len(hygiene.drifted)} 个（两边都有、内容列不全等）:")
+    if not hygiene.drifted:
+        lines.append("    （无）")
+    for rid in hygiene.drifted:
+        lines.append(f"    - {rid}")
+
+    if hygiene.orphans or hygiene.unmanaged or hygiene.drifted:
         lines.append(
             f"  {MARK_WARN} 登记落后于文件（不是配置错，退出码不受影响）"
-            f" —— 看计划：{SYNC_HINT}"
+            f" —— 看计划：{REBUILD_HINT}"
         )
     return lines
 

@@ -8,7 +8,7 @@
   shepherd profile list             列出 Profile（文件系统为准）
   shepherd profile show <id>        查看 Profile 详情（YAML 为准）
   shepherd profile validate [id]    校验 Profile 配置（文件为准 + registry 卫生分段）
-  shepherd profile registry sync    让登记跟上文件（--dry-run 只打印计划）
+  shepherd profile registry rebuild 重建派生索引（缺省只打印计划；--apply 才落盘）
 """
 
 from __future__ import annotations
@@ -22,13 +22,12 @@ import yaml
 from .. import profile_files as fs
 from ..config_loader import load_defaults
 from ..config_validator import format_errors, validate_config
-from ..registry import DuplicateError, ProfileRecord, Registry
+from ..profile_index import read_index
 from . import get as get_cmd
-from . import registry_sync
+from . import registry
 from . import restart as restart_cmd
 from . import set as set_cmd
 from . import validate as validate_cmd
-from .registry_sync import read_registry_records
 
 
 def _add_base_dir(parser) -> None:
@@ -134,7 +133,6 @@ def register_subparser(subparsers) -> None:
 
     # list
     list_p = sub.add_parser("list", help="List profiles (filesystem is the source of truth)")
-    list_p.add_argument("--status", default=None, help="Filter by registry status")
     _add_base_dir(list_p)
 
     # show
@@ -155,17 +153,22 @@ def register_subparser(subparsers) -> None:
                             help="配置面 warning 按失败计（registry 卫生不受影响）")
     _add_base_dir(validate_p)
 
-    # registry —— 登记只是派生索引；sync 让文件成为唯一真源
-    registry_p = sub.add_parser("registry", help="Registry index — sync with the filesystem")
+    # registry —— 登记只是派生索引；rebuild 是唯一写手（缺省只读）
+    registry_p = sub.add_parser("registry", help="Registry index (derived) — rebuild from profile files")
     registry_sub = registry_p.add_subparsers(dest="registry_action")
-    sync_p = registry_sub.add_parser(
-        "sync", help="Plan (and later apply) file → registry inserts"
+    rebuild_p = registry_sub.add_parser(
+        "rebuild", help="Rebuild the derived index from profiles/*/profile.yaml"
     )
-    sync_p.add_argument(
+    mode = rebuild_p.add_mutually_exclusive_group()
+    mode.add_argument(
         "--dry-run", dest="dry_run", action="store_true",
-        help="只打印计划，不写（本卡唯一可用形态）",
+        help="只打印计划，不写（缺省形态）",
     )
-    _add_base_dir(sync_p)
+    mode.add_argument(
+        "--apply", dest="apply", action="store_true",
+        help="单事务落盘（唯一写索引的入口；先写归档快照）",
+    )
+    _add_base_dir(rebuild_p)
 
 
 # ── 命令执行 ──
@@ -193,9 +196,9 @@ def handle_command(args) -> int:
     elif action == "validate":
         return validate_cmd.run(args)
     elif action == "registry":
-        if getattr(args, "registry_action", None) == "sync":
-            return registry_sync.run(args)
-        print("Error: unknown registry action. Available: sync", file=sys.stderr)
+        if getattr(args, "registry_action", None) == "rebuild":
+            return registry.run(args)
+        print("Error: unknown registry action. Available: rebuild", file=sys.stderr)
         return 2
     else:
         print("Error: unknown profile action. Available: create, set, restart, get, list, show, validate, registry",
@@ -332,27 +335,7 @@ def _cmd_create(args) -> int:
         print(f"Error: Failed to write config: {e}", file=sys.stderr)
         return 2
 
-    # 注册到数据库
-    registry = Registry(db_path=os.path.join(base_dir, "registry.db"))
-    try:
-        registry.insert(ProfileRecord(
-            id=profile_id,
-            name=name,
-            icon=icon,
-            description=description,
-            status="draft",
-            inherits=inherits,
-            model=model,
-            gateway_mode=gateway_mode,
-        ))
-    except DuplicateError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        print("Profile file has been written but registration failed. "
-              f"Run 'shepherd profile validate {profile_id}' to check status.",
-              file=sys.stderr)
-        return 2
-
-    # 成功输出
+    # 成功输出（只写 profile.yaml —— 派生索引由 `profile registry rebuild` 重建）
     print(f"✓ Profile \"{profile_id}\"（{name}）创建成功")
     print()
     print(f"文件位置：{config_path}")
@@ -369,8 +352,8 @@ def _cmd_create(args) -> int:
 def _cmd_list(args) -> int:
     """三区列表：身份（有 profile.yaml）/ 设备目录 / registry orphans.
 
-    身份区以**文件**为准（registry 是可重建的派生索引）；``--status`` 只是按
-    registry 状态**过滤**身份区 —— 状态本身没有别的来源。
+    身份区以**文件**为准（索引是可整表重建的派生投影）；orphans = 索引有、**没有
+    profile.yaml** 的 id（设备目录不是身份，所以登记里指向设备目录的 id 也算 orphan）。
     """
     base_dir = str(fs.resolve_home(getattr(args, "base_dir", None)))
     try:
@@ -381,14 +364,7 @@ def _cmd_list(args) -> int:
 
     identities = [item for item in dirs if item.has_config]
     devices = [item for item in dirs if not item.has_config and item.has_device_id]
-    records = read_registry_records(base_dir)
-
-    if args.status:
-        wanted = args.status
-        identities = [
-            item for item in identities
-            if (records or {}).get(item.id, {}).get("status") == wanted
-        ]
+    records = read_index(base_dir)
 
     print(f"profiles（身份 · 以 profile.yaml 为准 · 共 {len(identities)} 个）")
     if not identities:
@@ -413,11 +389,11 @@ def _cmd_list(args) -> int:
 
     orphans = sorted(
         rid for rid in (records or {})
-        if rid not in {item.id for item in dirs}
+        if rid not in {item.id for item in identities}
     )
     print()
     if records is None:
-        print("registry orphans（registry 读不了，无法比对）")
+        print("registry orphans（索引读不了，无法比对）")
         return 0
     print(f"registry orphans（有登记、无配置 · 共 {len(orphans)} 个）")
     if not orphans:
@@ -437,7 +413,7 @@ def _cmd_show(args) -> int:
     """详情以 **YAML 为准**；registry 只作派生元数据注解（不一致 ⇒ 打 STALE）."""
     profile_id: str = args.id
     base_dir = str(fs.resolve_home(getattr(args, "base_dir", None)))
-    records = read_registry_records(base_dir)
+    records = read_index(base_dir)
     record = (records or {}).get(profile_id)
 
     if not fs.profile_exists(profile_id, base_dir):
@@ -448,8 +424,8 @@ def _cmd_show(args) -> int:
         )
         if record is not None:
             print(
-                "  注：registry 里有登记但没有配置文件 —— orphan，登记不是真源"
-                "（shepherd profile registry sync --dry-run 可查看）",
+                "  注：索引里有登记但没有配置文件 —— orphan，登记不是真源"
+                "（shepherd profile registry rebuild --dry-run 可查看）",
                 file=sys.stderr,
             )
         return 3
@@ -487,7 +463,8 @@ def _cmd_show(args) -> int:
             print(
                 f"PROFILE_METADATA_STALE: registry.model={record.get('model') or '-'} "
                 f"≠ profile.yaml model={ident.model or '-'}"
-                "（事实以 YAML 为准；登记过期，不造第二份真相）",
+                "（事实以 YAML 为准；登记过期，不造第二份真相"
+                " —— 刷新索引：shepherd profile registry rebuild）",
                 file=sys.stderr,
             )
     print()
