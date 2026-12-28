@@ -123,6 +123,7 @@ tool:
     write_file: "write_file"
     search_files: "search_files"
     list_dir: "list dir"
+    git: "git"
     patch: "patch"
     terminal: "terminal"
     process: "process"
@@ -241,6 +242,13 @@ tool:
       log: "log {proc_id}"
       wait: "wait {proc_id}"
       kill: "force-close {proc_id}"
+    git:                              # multi-action tool · 单工具多动作（按 args[action] 分支）
+      status: "status"
+      log: "log"
+      diff: "diff"
+      show: "show {ref:HEAD}"
+      branch_list: "branches"
+      rev_parse: "rev-parse {ref:HEAD}"
   arg_list_count: "{n} items"            # list arg summary · list 参数摘要
   # Semantic words for argument values (docs/design/ack-and-status.md §2.8.3): humans read intent,
   # not field names. **Empty label = that value IS the default ⇒ not shown**

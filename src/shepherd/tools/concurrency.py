@@ -19,6 +19,7 @@
   - ``read_file``       —— 阻塞文件 IO 在 handler 内走 ``asyncio.to_thread``
   - ``search_files``    —— 阻塞子进程在 handler 内走 ``asyncio.to_thread``
   - ``list_dir``        —— 阻塞目录遍历在 handler 内走 ``asyncio.to_thread``
+  - ``git``             —— 只读 git 检查（真 async 子进程 ``create_subprocess_exec``）
   - ``web_search``      —— 真 async httpx（页面抓取工具，历史上的名字）
   - ``session_search``  —— 查询已在专用线程池里执行
 
@@ -35,6 +36,7 @@ MCP 工具（``mcp__*``）。写类工具一律独占 —— 没有路径级冲�
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from . import tool_limits
@@ -43,6 +45,7 @@ __all__ = [
     "read_file_is_concurrency_safe",
     "search_files_is_concurrency_safe",
     "list_dir_is_concurrency_safe",
+    "git_is_concurrency_safe",
     "web_search_is_concurrency_safe",
     "session_search_is_concurrency_safe",
 ]
@@ -181,6 +184,77 @@ def list_dir_is_concurrency_safe(args: Any) -> bool:
         return False
     show_hidden = args.get("show_hidden")
     if show_hidden is not None and not isinstance(show_hidden, bool):
+        return False
+    return True
+
+
+# ── git ──────────────────────────────────────────────────────────────────
+
+_GIT_KEYS: frozenset[str] = frozenset(
+    {
+        "action", "repo", "short", "limit", "ref", "stat", "staged", "range",
+        "path", "context", "all", "verbose", "timeout",
+    }
+)
+_GIT_ACTIONS: frozenset[str] = frozenset(
+    {"status", "log", "diff", "show", "branch_list", "rev_parse"}
+)
+
+
+def git_is_concurrency_safe(args: Any) -> bool:
+    """``git``：只读 git 检查（真 async 子进程）；参数形状合法且仓库目录存在即安全.
+
+    设计 §4.3.5：只读 + 参数合法 ⇒ True；**``repo`` 不存在也先判 False** 回落独占
+    （路径不存在是廉价 ``stat``，不改状态；``@别名`` 交给 handler 解析，不在此判）。
+    上界从 :mod:`tool_limits` 取（**一处登记，别处引用**）：超上限 / 非法枚举 ⇒ False
+    （非法调用由 handler / registry 按原样拒绝）。
+    """
+    if not isinstance(args, dict) or not _only_known_keys(args, _GIT_KEYS):
+        return False
+    action = args.get("action")
+    if action not in _GIT_ACTIONS:
+        return False
+    repo = args.get("repo")
+    if repo is not None:
+        if not isinstance(repo, str) or not repo.strip():
+            return False
+        raw = repo.strip()
+        if not raw.startswith("@") and not os.path.isdir(os.path.expanduser(raw)):
+            return False
+    for key in ("short", "stat", "staged", "all", "verbose"):
+        value = args.get(key)
+        if value is not None and not isinstance(value, bool):
+            return False
+    for key in ("ref", "range", "path"):
+        value = args.get(key)
+        if value is not None and not isinstance(value, str):
+            return False
+    limit = args.get("limit")
+    if limit is not None and (
+        not _is_int(limit) or limit < 1 or limit > tool_limits.GIT_LOG_MAX_LIMIT
+    ):
+        return False
+    context = args.get("context")
+    if context is not None and (
+        not _is_int(context) or context < 0 or context > tool_limits.GIT_DIFF_CONTEXT_MAX
+    ):
+        return False
+    timeout = args.get("timeout")
+    if timeout is not None and (
+        not _is_int(timeout) or timeout < 1 or timeout > tool_limits.GIT_TIMEOUT_MAX
+    ):
+        return False
+    # 形状与 handler 同源（以 '-' 开头的 ref/path/range 是注入形态 ⇒ 独占）
+    ref = args.get("ref")
+    if isinstance(ref, str) and ref.startswith("-"):
+        return False
+    rng = args.get("range")
+    if isinstance(rng, str) and (rng.startswith("-") or ".." not in rng):
+        return False
+    path = args.get("path")
+    if isinstance(path, str) and (
+        path.startswith("-") or any(ch in path for ch in ("\x00", "\n", "\r"))
+    ):
         return False
     return True
 

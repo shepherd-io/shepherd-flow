@@ -6,7 +6,7 @@
 
 ## 摘要
 
-- 扫描文件: 385（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 扫描文件: 386（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
 - 登记键: 152（有消费者 142 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
@@ -19,13 +19,13 @@
 | `business_line.analyzer.agent` | str | muyangren | src/shepherd/learning/business_line_analyzer.py:130 | live | agent | learning/business_line_analyzer.py:130 每次经 load_config_value 读 |
 | `business_line.analyzer.enabled` | bool | true | src/shepherd/learning/business_line_analyzer.py:135 | live | agent | learning/business_line_analyzer.py 每次经 load_feature_flag 读 |
 | `business_line.analyzer.min_samples` | int | 3 | src/shepherd/learning/business_line_analyzer.py:152 | live | agent | learning/business_line_analyzer.py:152 每次经 load_config_value 读 |
-| `capabilities.allowed_tools` | list | [] | src/shepherd/core/loop.py:463 | startup | human | 旧语义仍生效（写了 = 白名单，未列名 = 不可见）；core/loop.py::_apply_tool_visibility 会话构造期读。换算式：被裁掉的名字搬进 disabled_tools、默认隐藏但要保留的（含条件工具）搬进 enabled_tools，然后删掉本键 |
+| `capabilities.allowed_tools` | list | [] | src/shepherd/core/loop.py:471 | startup | human | 旧语义仍生效（写了 = 白名单，未列名 = 不可见）；core/loop.py::_apply_tool_visibility 会话构造期读。换算式：被裁掉的名字搬进 disabled_tools、默认隐藏但要保留的（含条件工具）搬进 enabled_tools，然后删掉本键 |
 | `capabilities.capability_domains` | list | [] | src/shepherd/config_validator.py:892, src/shepherd/perception/capability_matrix.py:254, src/shepherd/profile_index.py:162 | live | agent | perception/capability_matrix.py::_build_from_declarations 每次 build 经 ``load_config_value`` 现读（本 Profile 声明的能力域；缺省 [] = 无声明）。声明源口径与投影规则见 docs/design/profile-registry.md §5.4 / 感知层 docs/design/perception.md §六 |
-| `capabilities.disabled_tools` | list | [] | src/shepherd/config_validator.py:839, src/shepherd/core/loop.py:571 | startup | human | core/loop.py::_apply_tool_visibility 会话构造期读（可见性减法：默认全开，名单里的工具被切掉） |
-| `capabilities.enabled_tools` | list | [] | src/shepherd/config_validator.py:840, src/shepherd/core/loop.py:572 | startup | human | core/loop.py::_apply_tool_visibility 会话构造期读（可见性加法：打开默认隐藏的 dangerous 工具 / 点名装上条件工具） |
+| `capabilities.disabled_tools` | list | [] | src/shepherd/config_validator.py:839, src/shepherd/core/loop.py:579 | startup | human | core/loop.py::_apply_tool_visibility 会话构造期读（可见性减法：默认全开，名单里的工具被切掉） |
+| `capabilities.enabled_tools` | list | [] | src/shepherd/config_validator.py:840, src/shepherd/core/loop.py:580 | startup | human | core/loop.py::_apply_tool_visibility 会话构造期读（可见性加法：打开默认隐藏的 dangerous 工具 / 点名装上条件工具） |
 | `capabilities.preload_skills` | list | [] | src/shepherd/skills/skill_index.py:69 | live | human | skills/skill_index.py 每次扫描直接读 profile.yaml（现读） |
-| `capabilities.remember` | bool | false | src/shepherd/core/loop.py:319 | live | human | core/loop.py::_register_opt_in_tools 会话构造期读（灰度授予：装上自有长期记忆写入工具 remember，归属锁 = 本 Profile） |
-| `capabilities.session_search_allow` | list | [] | src/shepherd/core/loop.py:393 | live | human | core/loop.py::_register_session_search 会话构造期读（跨 profile 只读会话检索的可见范围：缺省 [] = 只能查自己；列出的 profile 名才可被查，不支持通配符） |
+| `capabilities.remember` | bool | false | src/shepherd/core/loop.py:327 | live | human | core/loop.py::_register_opt_in_tools 会话构造期读（灰度授予：装上自有长期记忆写入工具 remember，归属锁 = 本 Profile） |
+| `capabilities.session_search_allow` | list | [] | src/shepherd/core/loop.py:401 | live | human | core/loop.py::_register_session_search 会话构造期读（跨 profile 只读会话检索的可见范围：缺省 [] = 只能查自己；列出的 profile 名才可被查，不支持通配符） |
 | `capabilities.skills_dirs` | list | ["skills/"] | **—（无消费者）** | startup | human | 扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取 |
 | `capabilities.toolsets` | list | ["file", "terminal", "web", "messaging"] | **—（无消费者）** | never | human | 本仓 grep 零命中（历史形状声明；工具面由 disabled_tools / enabled_tools 决定） |
 | `context.compression.enabled` | bool | true | src/shepherd/config_validator.py:1110, src/shepherd/context/window.py:427, src/shepherd/context/window.py:468 | startup | agent | context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；false ⇒ 完全不压缩（不是换阈值）；默认 true（reasoning-replay 模型族默认同样开，只有显式 context.compression.preserve_reasoning_history: true 才跳过压缩）；与 threshold/target_ratio/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，运行时保守保持开（preserve_reasoning_history: true + reasoning 模型族会跳过压缩）；preserve_reasoning_history: true 时显式 true 仍优先 |
@@ -143,14 +143,14 @@
 | `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3395 | startup | agent | gateway 启动期读（回执策略） |
 | `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3418 | startup | agent | gateway 启动期读 |
 | `runtime.clarify_timeout` | int | 300 | **—（无消费者）** | never | agent | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |
-| `runtime.closeout_turns` | int | 1 | src/shepherd/config_validator.py:420, src/shepherd/core/loop.py:850 | startup | agent | core/loop.py 每会话读（最后 N 轮不给工具，强制产出文本） |
+| `runtime.closeout_turns` | int | 1 | src/shepherd/config_validator.py:420, src/shepherd/core/loop.py:858 | startup | agent | core/loop.py 每会话读（最后 N 轮不给工具，强制产出文本） |
 | `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:475, src/shepherd/gateway/run_feishu.py:5504, src/shepherd/gateway/run_feishu.py:6272, src/shepherd/gateway/run_feishu.py:6625 | startup | agent | gateway 启动期读 |
-| `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:820 | startup | agent | core/loop.py 每会话读 |
-| `runtime.max_parallel_tool_calls` | int | 4 | src/shepherd/config_validator.py:455, src/shepherd/core/loop.py:910 | startup | agent | core/loop.py 每轮调度读（并行工具组滚动池上限；1 = 串行） |
-| `runtime.max_turns` | int | 120 | src/shepherd/config_validator.py:1160, src/shepherd/config_validator.py:407, src/shepherd/core/loop.py:798, src/shepherd/core/loop.py:799 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
+| `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:828 | startup | agent | core/loop.py 每会话读 |
+| `runtime.max_parallel_tool_calls` | int | 4 | src/shepherd/config_validator.py:455, src/shepherd/core/loop.py:918 | startup | agent | core/loop.py 每轮调度读（并行工具组滚动池上限；1 = 串行） |
+| `runtime.max_turns` | int | 120 | src/shepherd/config_validator.py:1160, src/shepherd/config_validator.py:407, src/shepherd/core/loop.py:806, src/shepherd/core/loop.py:807 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
 | `runtime.streaming` | bool | true | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `runtime.temperature` | float\|null | null | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
-| `runtime.tool_result_max_chars` | int | 65536 | src/shepherd/config_validator.py:436, src/shepherd/core/loop.py:875 | startup | agent | core/loop.py 每会话读（单个 tool_result 进入 messages 前的字符上限） |
+| `runtime.tool_result_max_chars` | int | 65536 | src/shepherd/config_validator.py:436, src/shepherd/core/loop.py:883 | startup | agent | core/loop.py 每会话读（单个 tool_result 进入 messages 前的字符上限） |
 | `security.approval_mode` | str | smart | src/shepherd/config_validator.py:1151 | startup | human | config_validator 启动/校验期读（off ⇒ 告警） |
 | `security.command_allowlist` | list | [] | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `security.dangerous_tools_require_approval` | bool | true | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |

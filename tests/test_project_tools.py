@@ -62,6 +62,7 @@ PATH_TOOLS = {
     "patch": "src/shepherd/tools/patch_tool.py",
     "search_files": "src/shepherd/tools/search_tool.py",
     "list_dir": "src/shepherd/tools/list_dir.py",
+    "git": "src/shepherd/tools/git_tool.py",
     "terminal": "src/shepherd/tools/terminal.py",
 }
 

@@ -114,6 +114,8 @@ tool:
     search_files: "搜索"
     # 只读目录清单（list_dir · 0.8.0 · #232）—— 与 search_files 的「搜索」区分
     list_dir: "列目录"
+    # 只读 git 检查（git · 0.8.0 · #232）
+    git: "版本库"
     patch: "修复"
     terminal: "终端"
     process: "进程"
@@ -234,6 +236,13 @@ tool:
       log: "查看日志 {proc_id}"
       wait: "等待执行 {proc_id}"
       kill: "强制关闭 {proc_id}"
+    git:                              # 单工具多动作（按 args[action] 分支）· multi-action tool
+      status: "查看状态"
+      log: "查看日志"
+      diff: "查看差异"
+      show: "查看 {ref:最新提交}"
+      branch_list: "查看分支"
+      rev_parse: "解析 {ref:最新提交}"
   arg_list_count: "{n} 项"                # list 参数摘要 · list arg summary
   # 参数取值的语义词 · semantic words for argument values (docs/design/ack-and-status.md §2.8.3):
   # 人类读的是意图，不是字段名 ⇒ 技术值先查这张表，未登记才按原值显示。
