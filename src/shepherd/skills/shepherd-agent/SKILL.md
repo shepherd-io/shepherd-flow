@@ -19,7 +19,7 @@ capabilities, and boundaries are defined by:
 
 - **Profile**: `~/.shepherd/profiles/<profile-id>/profile.yaml` — model, toolsets, runtime
 - **Soul**: `~/.shepherd/profiles/<profile-id>/soul.md` — personality, character, behavior
-- **Registry**: `~/.shepherd/registry.db` — metadata in the registry
+- **Derived index (not truth)**: `~/.shepherd/data/memory.db` table `profile_registry` is only a rebuildable projection of the `profile.yaml` files (`shepherd profile registry rebuild --apply`); the legacy `~/.shepherd/registry.db` is retired
 - **Defaults**: `~/.shepherd/defaults.yaml` — global defaults for unset fields
 - **Model / provider config**: load the `model-config-guide` skill (provider registry, `model.fallback`, `api_style`, endpoint env vars)
 

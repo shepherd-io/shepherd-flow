@@ -343,6 +343,10 @@ def _cmd_create(args) -> int:
     print("下一步：")
     print(f"  shepherd profile show {profile_id}          # 查看详情")
     print(f"  shepherd profile validate {profile_id}      # 校验配置")
+    print(
+        "  shepherd profile registry rebuild --apply  "
+        "# 重建派生索引（memory.db::profile_registry，db_query 的 SQL 投影可见）"
+    )
 
     return 0
 

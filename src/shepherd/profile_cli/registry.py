@@ -11,7 +11,8 @@
   的孤儿行，再删 ``profile_registry`` 的孤儿行，再逐行 upsert）→ COMMIT。任何一步失败都
   **不落盘**（归档写不了 / ``memory.db`` 未初始化 / 拿不到写锁 ⇒ exit 2）。
 - **不建库、不建表**：建表是迁移 006 的事，rebuild 不兼职迁移；不碰其它表。
-- **不删旧文件**：``$SHEPHERD_HOME/registry.db`` 退役文件的清理是显式步骤（工具不代劳）。
+- **不删旧文件**：``$SHEPHERD_HOME/registry.db`` 等退役文件的清理是显式步骤（工具不代劳）；
+  ``--apply`` 发现它们还在时打一条退役提示（行数 / 归档快照 / 待确认的 ``rm -f`` 命令，§7.4）。
 
 本模块只负责**命令面**（参数 → 调用 :mod:`shepherd.profile_index` → 渲染）；投影 /
 比对 / 落盘的唯一实现都在 :mod:`shepherd.profile_index`。
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 from .. import profile_files as fs
 from .. import profile_index
@@ -81,8 +83,29 @@ def _print_plan(result: profile_index.RebuildResult, home: str) -> None:
             print(f"    ! {pid}: {reason}")
 
 
+def _print_retired(
+    files: list[profile_index.RetiredFile], home: str, archive: str | None
+) -> None:
+    """退役旧文件的提示（**不删、不改**；设计 §7.4）· Hint for retired legacy files."""
+    if not files:
+        return
+    print()
+    print("! 已退役的旧文件仍在（无代码读取）：")
+    for item in files:
+        if item.relative == "registry.db":
+            if item.rows is None:
+                print(f"  $SHEPHERD_HOME/registry.db（读不出行数：{item.detail or '-'}）")
+            else:
+                where = f"归档快照：{archive}" if archive else "本次无变化 ⇒ 未写新快照"
+                print(f"  $SHEPHERD_HOME/registry.db（{item.rows} 行）→ {where}")
+        else:
+            print(f"  $SHEPHERD_HOME/{item.relative}（{item.size} 字节）")
+    targets = " ".join(str(Path(home) / rel) for rel in profile_index.RETIRED_FILES)
+    print(f"  确认后删除：rm -f {targets}")
+
+
 def _print_applied(result: profile_index.RebuildResult, home: str) -> None:
-    """``--apply`` 的结果输出（计数 + 归档路径）· Render the apply outcome."""
+    """``--apply`` 的结果输出（计数 + 归档路径 + 退役提示）· Render the apply outcome."""
     print(f"profile registry rebuild --apply —— {os.path.expanduser(home)}")
     print(
         f"  inserted={result.inserted} updated={result.updated}"
@@ -92,6 +115,7 @@ def _print_applied(result: profile_index.RebuildResult, home: str) -> None:
         print(f"  归档快照: {result.archive_path}")
     else:
         print("  归档快照: （索引已等于文件，本次无变化 ⇒ 不写归档）")
+    _print_retired(profile_index.retired_legacy_files(home), home, result.archive_path)
 
 
 def run(args) -> int:
