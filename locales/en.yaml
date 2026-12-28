@@ -392,6 +392,15 @@ approval:
   requires_approval: "This operation requires your approval."
   approve_btn: "✅ Approve"
   reject_btn: "❌ Reject"
+  # ── Approval scope (0.8.0 · #213): 4-button memorizable cards + "Remembering" line ──
+  approve_once_btn: "✅ Approve · once"
+  approve_session_btn: "🔁 Allow · this session"
+  approve_always_btn: "♾ Always allow (30 days)"
+  scope_remember_label: "Remembering: `{pattern}`"
+  scope_remember_note: "This profile only · always-allow 30 days / valid this session"
+  evidence_ro: "read-only connection (mode=ro)"
+  evidence_select: "read-only query (SELECT)"
+  evidence_readverb: "read-only command"
   story_complete_title: "✅ Execution complete · awaiting acceptance"
   story_complete_result: "Execution complete (awaiting acceptance)"
   story_complete_result_accepted: "Accepted (done)"
@@ -422,6 +431,8 @@ approval:
   # 决策后的末段状态句（替换待决策卡的「This operation requires your approval.」）
   decision_sentence_approved: "This operation was approved."
   decision_sentence_rejected: "This operation was rejected."
+  decision_sentence_approved_session: "Approved. This pattern will not ask again in this session."
+  decision_sentence_approved_always: "Approved. This pattern will not ask again for 30 days."
   # B 类审批（人类决策 · 持久对象 + 事件）· Class-B approval (human decision)
   # 判据：这件事能不能等 —— 能等小时/天级走 B 类，秒级危险动作走 A 类。
   b_request_signal: "⏳ Class-B approval requested — story {story_id} / phase {phase}: {reason}"

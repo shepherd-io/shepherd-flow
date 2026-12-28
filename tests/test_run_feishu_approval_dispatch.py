@@ -304,3 +304,121 @@ def test_dispatch_order_shepherd_action_first():
     """_handle_card_action 中 shepherd_action 检查必须在旧逻辑之前."""
     body = SOURCE.split("def _handle_card_action")[1].split("def _handle_approval_engine_callback")[0]
     assert body.index("shepherd_action") < body.index("Story 删除审批")
+
+
+# ── 0.8.0 · #213 M3：作用域按钮分发 / scope 透传 / 回执降级 ──
+
+_PATTERN_KEY = "self_modify|python3|c|~/.shepherd/data|select"
+
+
+def _scope_context(*, eligible=True, session_id="ses-1"):
+    if not eligible:
+        return {"eligible": False}
+    return {
+        "eligible": True,
+        "pattern_key": _PATTERN_KEY,
+        "pattern_label": "python3 c · ~/.shepherd/data · 只读查询",
+        "category": "self_modify",
+        "verb": "python3",
+        "form": "c",
+        "target": "~/.shepherd/data",
+        "evidence": "select",
+        "session_id": session_id,
+        "profile": "muyangren",
+    }
+
+
+class _CtxReq(_FakeReq):
+    """带 context / requester 的审批请求（scope 预算要看 context.scope）."""
+
+    def __init__(self, approval_id, context):
+        super().__init__(approval_id)
+        self.action = "code.modify"
+        self.requester = "agent:muyangren"
+        self.context = json.dumps(context, ensure_ascii=False)
+
+    def context_dict(self):
+        return json.loads(self.context or "{}")
+
+
+class _RecordingEngine(_FakeEngine):
+    def __init__(self, req=None):
+        super().__init__(req)
+        self.resolve_kwargs = []
+
+    async def resolve(self, approval_id, decision, decided_by="", decided_by_name="", **kwargs):
+        self.resolve_kwargs.append(dict(kwargs))
+        return await super().resolve(approval_id, decision, decided_by, decided_by_name, **kwargs)
+
+
+def _card_raw(action_value):
+    return {
+        "event": {
+            "type": "card.action.trigger",
+            "action": {"value": action_value, "tag": "button"},
+            "operator": {"open_id": "ou_user1"},
+        }
+    }
+
+
+@pytest.mark.parametrize("shepherd_action", ["approve_once", "approve_session", "approve_always"])
+def test_scope_action_ids_route_to_engine(shepherd_action, capsys):
+    """§8.3：3 个新批准动作都进引擎分发（不是被丢弃 / 不算未知动作）."""
+    engine, _adapter = _call_handle(
+        {"shepherd_action": shepherd_action, "approval_id": f"apv-m3-{shepherd_action}"}
+    )
+    out = capsys.readouterr().out
+    assert f"[approval] approval not found: apv-m3-{shepherd_action}" in out
+    assert engine.resolved == []
+
+
+@pytest.mark.parametrize(
+    ("shepherd_action", "expected_scope"),
+    [
+        ("approve", "once"),
+        ("approve_once", "once"),
+        ("approve_session", "session"),
+        ("approve_always", "always"),
+        ("reject", "once"),
+    ],
+)
+def test_resolve_receives_scope_from_callback(shepherd_action, expected_scope):
+    """§8.3：callback.scope 透传 → engine.resolve(..., scope=…)（旧卡 approve ≡ once）."""
+    req = _CtxReq("apv-m3-scope", {"scope": _scope_context()})
+    eng = _RecordingEngine(req)
+    _resolve_approval_and_notify.__globals__.update({
+        "approval_engine": eng,
+        "feishu_approval_adapter": _FakeAdapter(),
+    })
+    cb = FeishuApprovalAdapter().parse_callback(
+        _card_raw({"shepherd_action": shepherd_action, "approval_id": "apv-m3-scope"})
+    )
+    asyncio.run(_resolve_approval_and_notify(cb))
+    assert eng.resolve_kwargs[-1]["scope"] == expected_scope
+
+
+def _callback_decision(shepherd_action, req):
+    eng = _FakeEngine(req)
+    _handle_approval_engine_callback.__globals__.update({
+        "feishu_approval_adapter": _FakeAdapter(),
+        "approval_engine": eng,
+    })
+    return _handle_approval_engine_callback(
+        _card_raw({"shepherd_action": shepherd_action, "approval_id": req.id}),
+        req.id,
+    )
+
+
+def test_card_receipt_scope_is_effective_scope():
+    """§8.4 / §10.1：伪造 scope 的卡回执按**生效**作用域（引擎会降级的不能谎报）."""
+    eligible = _CtxReq("apv-m3-r1", {"scope": _scope_context()})
+    assert _callback_decision("approve_always", eligible)["scope"] == "always"
+    assert _callback_decision("approve_session", eligible)["scope"] == "session"
+    assert _callback_decision("approve", eligible)["scope"] == "once"
+
+    ineligible = _CtxReq("apv-m3-r2", {"scope": _scope_context(eligible=False)})
+    assert _callback_decision("approve_always", ineligible)["scope"] == "once"
+
+    no_session = _CtxReq("apv-m3-r3", {"scope": _scope_context(session_id="")})
+    assert _callback_decision("approve_session", no_session)["scope"] == "once"
+    assert _callback_decision("approve_always", no_session)["scope"] == "always"

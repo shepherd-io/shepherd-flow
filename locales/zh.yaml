@@ -388,6 +388,15 @@ approval:
   requires_approval: "此操作需要您的授权。"
   approve_btn: "✅ 批准"
   reject_btn: "❌ 拒绝"
+  # ── 审批作用域（0.8.0 · #213）：可记忆卡 4 按钮 + 「将记住」行 + 决策状态句 ──
+  approve_once_btn: "✅ 批准 · 仅本次"
+  approve_session_btn: "🔁 本会话允许"
+  approve_always_btn: "♾ 始终允许（30 天）"
+  scope_remember_label: "将记住：`{pattern}`"
+  scope_remember_note: "仅限本档案 · 始终允许 30 天 / 本会话有效"
+  evidence_ro: "只读连接"
+  evidence_select: "只读查询"
+  evidence_readverb: "只读命令"
   story_complete_title: "✅ 执行完成 · 等待验收"
   story_complete_result: "执行完成（等待验收）"
   story_complete_result_accepted: "验收通过（done）"
@@ -418,6 +427,8 @@ approval:
   # 决策后的末段状态句（替换待决策卡的「此操作需要您的授权。」）
   decision_sentence_approved: "此操作已获批准。"
   decision_sentence_rejected: "此操作已被拒绝。"
+  decision_sentence_approved_session: "此操作已批准，本会话内同模式不再询问。"
+  decision_sentence_approved_always: "此操作已批准，同模式 30 天内不再询问。"
   # B 类审批（人类决策 · 持久对象 + 事件）· Class-B approval (human decision)
   # 判据：这件事能不能等 —— 能等小时/天级走 B 类，秒级危险动作走 A 类。
   b_request_signal: "⏳ 待人类放行 — story {story_id} / phase {phase}：{reason}"

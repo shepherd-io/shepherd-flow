@@ -260,6 +260,7 @@ def build_approval_resolved_card(
     decided_at: Any = "",
     locale: str | None = None,
     action: str = "",
+    scope: str = "once",
 ) -> dict:
     """已决策审批卡 · Resolved approval card（三段式 · 按钮移除）.
 
@@ -280,6 +281,7 @@ def build_approval_resolved_card(
         decided_by: 决策人标识（飞书 open_id 或用户名）
         decided_at: 审批时间（**卡片回调到达时刻**，字符串或 ``datetime``）
         locale: 语言（默认 env → en）
+        scope: 生效作用域（once / session / always）—— 批准类状态句按它换一句（设计 §8.4）
     """
     lm = LocaleManager(locale)
     t = lm.t
@@ -298,11 +300,14 @@ def build_approval_resolved_card(
         # 不再硬编码 icon 前缀，避免出现 "✅ ✅ 已批准"。
         label = t("approval.approved") if approved else t("approval.rejected")
         head_title = f"{label} · {title.strip()}" if title.strip() else label
-        sentence = (
-            t("approval.decision_sentence_approved")
-            if approved
-            else t("approval.decision_sentence_rejected")
-        )
+        if not approved:
+            sentence = t("approval.decision_sentence_rejected")
+        elif scope == "session":
+            sentence = t("approval.decision_sentence_approved_session")
+        elif scope == "always":
+            sentence = t("approval.decision_sentence_approved_always")
+        else:
+            sentence = t("approval.decision_sentence_approved")
 
     elements: list[dict[str, Any]] = []
     body = body_main if (body_main or "").strip() else ""
