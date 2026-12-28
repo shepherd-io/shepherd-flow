@@ -81,6 +81,7 @@ from .hooks import HookRunner
 from ..context.comparator import FRAMEWORK_INJECTION_PREFIX
 from ..locales import LocaleManager
 from .llm import FINISH_LENGTH, LLM
+from ..security.self_guard import set_session_id as _set_guard_session_id
 from ..gateway.status import APPROVAL_TOOLS, get_reporter
 # 群 → 项目绑定（网关语境工具：chat_id / 发言人由网关注入，缺上下文即拒绝）
 # Group → project binding: a gateway-context tool (chat_id / caller are injected;
@@ -2909,6 +2910,9 @@ async def _agent_loop_outcome_impl(
         )
     if session_id:
         registry.set_session_id(session_id)
+    # 0.8.0 · #213：审批作用域 ``session`` 的衰减边界 = 运行时 session id —— 与
+    # ``registry.set_session_id`` 同一处（run 起点）写入；空串 ⇒ 没有 session grant。
+    _set_guard_session_id(session_id or "")
 
     # ── 内核工具钩子（pre/post tool call · docs/design/agent-hooks.md）──────────
     # 🔴 构造即校验：``hooks.enabled: true`` 而配置非法 ⇒ **run 起点就失败**，
@@ -4502,6 +4506,8 @@ async def agent_loop_with_audit(
         )
     if session_id:
         registry.set_session_id(session_id)
+    # 0.8.0 · #213：审批作用域 ``session`` 的衰减边界 = 运行时 session id（同一 run 起点）。
+    _set_guard_session_id(session_id or "")
 
     content = await agent_loop(
         user_message,

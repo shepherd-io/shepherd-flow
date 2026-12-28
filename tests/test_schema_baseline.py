@@ -101,7 +101,11 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # ⚠️ 契约变更（0.8.0 · #405 M1 · 迁移 071）：071_approval_decided_by_uid.sql 为
     # `approval_requests` 加 `decided_by_uid`（规范人类 uid 快照，'' = 未解析；纯加列、
     # 无回填）⇒ latest 70 → 71。基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 71  # 071_approval_decided_by_uid.sql
+    # ⚠️ 契约变更（0.8.0 · #213 M2 · 迁移 072）：072_approval_grants.sql 新增审批
+    # 作用域授权表 `approval_grants`（(profile_id, pattern_key) 唯一索引）并为
+    # `approval_requests` 加 `scope`（once / session / always，默认 once、无回填）
+    # ⇒ latest 71 → 72。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 72  # 072_approval_grants.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():

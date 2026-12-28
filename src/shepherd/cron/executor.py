@@ -200,18 +200,25 @@ def noninteractive_execution_scope(owner: str) -> Iterator[None]:
         restore_approval_requests,
         session_agent_profile,
         session_chat_id,
+        session_id as current_session_id,
         set_session,
+        set_session_id,
         suppress_approval_requests,
     )
 
     previous_chat = session_chat_id()
     previous_profile = session_agent_profile()
+    previous_session_id = current_session_id()
     token = suppress_approval_requests()
     set_session("", owner)
+    # 0.8.0 · #213：非交互回合没有会话 ⇒ session id 显式清空（没有 session grant 命中；
+    # 同 profile 的 ``always`` grant 仍可命中 · 设计 §9.5）。
+    set_session_id("")
     try:
         yield
     finally:
         set_session(previous_chat, previous_profile)
+        set_session_id(previous_session_id)
         restore_approval_requests(token)
 
 
