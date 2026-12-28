@@ -353,7 +353,7 @@ npx jscpd src --min-tokens 100 --baseline-from-ref origin/main --fail-on-new-clo
 - **索引与编辑规范** — [docs/README.md](docs/README.md)（写文档前先读）
 - **设计机制** `docs/design/` — 机制是什么、为什么这样设计、如何验证
 - **契约** `docs/contracts/` — 扩展框架时实现的接口
-- **决策记录** — 影响架构边界 / 契约 / 跨模块行为的改动，追加 [docs/ADR.md](docs/ADR.md) 条目
+- **决策记录** — 影响架构边界 / 契约 / 跨模块行为的改动，在 `docs/adr/` 新增一条决策（`python3 scripts/adr.py new <slug>`；索引与写作规范见 [docs/ADR.md](docs/ADR.md)）
 - **复盘** `docs/postmortem/` — 事故的影响、根因、修复与防复发
 
 硬性纪律一句话：**改机制 = 同一个 PR 内更新对应设计文档**。引用能否解析、验证方式、命名、

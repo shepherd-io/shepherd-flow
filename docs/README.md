@@ -12,7 +12,7 @@
 - **维护** `maintenance/`：仓库级策略（提交历史规则等）
 - **Runbook** `runbooks/`：需要按步骤执行的运维动作（切换 / 回滚 / 观察期判据）
 - **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.7.3.md](releases/v0.7.3.md)；上一版 [releases/v0.7.2.md](releases/v0.7.2.md)）
-- **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）
+- **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）——**一文件一决策 + 索引**（条目在 `docs/adr/ADR-<ID>-<slug>.md`，`ADR.md` 是索引与写作规范）
 
 ## 推荐阅读顺序
 
@@ -116,7 +116,7 @@
 | [design/profile-registry.md](design/profile-registry.md) | `src/shepherd/profile_files.py`、`src/shepherd/profile_index.py`、`src/shepherd/profile_cli/`、`src/shepherd/flow/avatar.py`、`src/shepherd/perception/capability_matrix.py`、`src/shepherd/tools/db_query.py`、`src/shepherd/identity.py`、`src/shepherd/config_loader.py`、`src/shepherd/config_schema.py` |
 | [design/terminal-alternatives.md](design/terminal-alternatives.md) | `src/shepherd/tools/search_tool.py`、`src/shepherd/tools/list_dir.py`、`src/shepherd/tools/tool_limits.py`、`src/shepherd/tools/concurrency.py`、`src/shepherd/tools/tool_policy.py`、`src/shepherd/core/loop.py`、`src/shepherd/security/self_guard.py`、`scripts/tool_visibility_snapshot.py`、`scripts/tool_call_audit.py` |
 | [design/learning-review-evidence.md](design/learning-review-evidence.md) | `src/shepherd/learning/`、`src/shepherd/gateway/learning_task.py`、`src/shepherd/gateway/review_agent.py`、`src/shepherd/gateway/review_insight_inbox.py`、`src/shepherd/memory_backend.py`、`src/shepherd/tools/remember.py`、`src/shepherd/knowledge/inbox.py` |
-| [design/adr-stable-id.md](design/adr-stable-id.md) | `scripts/check-docs.sh`、`.github/workflows/docs-check.yml`、`.githooks/pre-push` |
+| [design/adr-stable-id.md](design/adr-stable-id.md) | `scripts/check-docs.sh`、`scripts/adr.py`、`tests/test_adr_tool.py`、`.github/workflows/docs-check.yml`、`.githooks/pre-push`、`.githooks/pre-commit` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/migration-baseline.md](design/migration-baseline.md) | `src/shepherd/schema_baseline.py`、`scripts/dump-flow-schema-snapshot.py`、`scripts/flow-db-migration-audit-001.py`、`scripts/flow-db-upgrade-reverify.py`、`tests/fixtures/flow_schema/`、`tests/test_migration_upgrade_window.py` |
 | [design/notify-bridge.md](design/notify-bridge.md) | `src/shepherd/notify/` |
@@ -206,20 +206,21 @@
 | 无（原因：CLI 入口与工具注册表属支撑实现，无独立机制） | `src/shepherd/cli.py` |
 | 无（原因：来源追踪（return-to-origin）是网关附属能力，暂无独立文档） | `src/shepherd/origin.py` |
 
-**机器校验**：`bash scripts/check-docs.sh` —— A 相对链接零死链 / B 映射完整性（顶层模块未登记即失败） / C 反向指针可解析 / D ADR 条目顺序（倒序累积 · 最新在上）；
+**机器校验**：`bash scripts/check-docs.sh` —— A 相对链接零死链 / B 映射完整性（顶层模块未登记即失败） / C 反向指针可解析 / D ADR 记录结构（ID · 唯一 · 序号 · 取代链 · 索引同步，委托 `scripts/adr.py check`）；
 CI 见 `.github/workflows/docs-check.yml`。
 
 ## 参与贡献
 
 见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
 
-**文档纪律**：改动框架机制时，**同一个 PR 内同步更新对应文档**；影响架构边界、契约或跨模块交互的决策，追加一条 [ADR](ADR.md)。写作规范见 [编辑规范](#编辑规范)。
+**文档纪律**：改动框架机制时，**同一个 PR 内同步更新对应文档**；影响架构边界、契约或跨模块交互的决策，在 `docs/adr/` 新增一条决策（`python3 scripts/adr.py new <slug>`，索引见 [ADR.md](ADR.md)）。写作规范见 [编辑规范](#编辑规范) 与 [ADR.md](ADR.md) 的「怎么写一条决策」。
 
 ## 编辑规范
 
 1. 文件命名 kebab-case，**不带版本号/日期**（版本交给 git）
    - **例外：`postmortem/` 用 `YYYY-MM-DD-` 日期前缀**——事故日期是复盘文档的**身份**而非版本：
      复盘不会被「新版本」取代，读者也按日期检索，与「版本交给 git」的立法理由不冲突
+   - **例外：`docs/adr/ADR-<ID>-<slug>.md` 的 ID 前缀是身份不是版本号**——`ADR-A001`…`Z999` 是冻结的稳定 ID（永不复用），与 postmortem 日期前缀同一理由；slug 才是人读提示词
 2. 每篇开头：`# 标题` + 一句话定位 + `> 面向读者 / 前置阅读`
 3. **引用仓库内文档必须可解析**（区分「引用」与「提及」）：
    - **引用**（指向某份具体文档）→ 用 Markdown **相对链接**，如 [流程引擎](design/flow-engine.md)；从子目录引用上级文档时加 `../` 前缀
@@ -239,3 +240,4 @@ CI 见 `.github/workflows/docs-check.yml`。
     - **不写**仅对内部维护者成立的阶段判断（如「私有阶段 / 公开前」）与内部实践史（如「本仓库已重写多次」）
     - **规则**写公开侧（面向所有贡献者）；**操作手册**写内部侧（不进仓库）
     - 判据：这句话对「只看到这个仓库的人」是否成立？不成立 → 不该写在这里
+11. **新增决策走 `adr.py`**——`python3 scripts/adr.py next` 看下一个号 → `python3 scripts/adr.py new <slug>` 建骨架 → 填 `Context / Decision / Consequences` → `python3 scripts/adr.py index` → `python3 scripts/adr.py check` → `bash scripts/check-docs.sh`。**不要**往 `docs/ADR.md` 追加条目（那是索引与写作规范）；取代旧决策用整条取代（新 ID + 旧条 `Status: superseded` + `Superseded by`，同一个 PR 内两边都改）

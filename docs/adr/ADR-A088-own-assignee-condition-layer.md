@@ -1,0 +1,9 @@
+# ADR-A088: own/assignee 条件层：developer 只在自己 Issue 上扩权，角色通道优先
+
+- **ID**：ADR-A088
+- **Date**：2026-12-20
+- **Status**：accepted（落地 `src/shepherd/flow/authz.py`（`OWN_CONDITION_ACTIONS` / `own_condition` / `may_own`）、`src/shepherd/flow/grant_policy.py`、`src/shepherd/flow/commands.py`（`_verify_role_or_own`）、`src/shepherd/flow/lifecycle_actions.py`（`start_issue` 的 `authz_action`）、`tests/test_authz_own_condition.py`）
+- **Context**：#265 要求「持有活跃 Task claim 的 developer 可 start / resolve 自己 Issue；当前 Assignee 可转交」，同时 maintainer 及以上原有权限不变、无关 developer 403。备选：(1) 直接把 `task:update_status` / `issue:assign` 的最低角色降到 developer —— 会把「改任何 Issue 状态 / 换任何经办人」一起放开，越权；(2) 在 `ROLE_ORDER` 里加第五档角色 —— 造出第二套角色比较模型；(3) 给两条原动作原地加条件 —— 改动原动作语义，所有既有调用方与授权映射一起受影响。
+- **Decision**：新增三个**并列**动作 `issue:start_own` / `issue:resolve_own` / `issue:assign_own`（最低 `developer`，授权作用域 `task:work`，不进入 `ROLE_ORDER`），条件由 `authz.own_condition` 单判（当前 Assignee，或该 Issue 下任一 `state='active'` 且租约未过期的 Task claim；`assign_own` 只认 Assignee，且只允许转交给项目成员，撤销指派仍归 maintainer）。命令层**先跑原动作**（`task:update_status` / `issue:assign`，判定逐字不变）；仅当失败码是「高档动作不足」（`forbidden_role` / `grant_missing` / `owner_forbidden_role`）且回落验证后的有效角色**恰好**是 `developer` 时，才按 own 动作 + 条件放行；条件不过的拒绝码仍是 `forbidden_role`（403），审计 `checks` 带 `condition=own_or_assignee`。成功事件 payload 记 `authz_action`。
+- **Consequences**：maintainer 及以上的判定路径（角色 / owner 天花板 / 授权 / 平台与既有拒绝码）保持不变；developer 只在「自己经办或持有该 Issue 活跃 claim」时多出 start / resolve / 转交三项能力，且生命周期守卫与联调 Gate 守卫照常执行（resolve 仍要求 Task 全 `resolved` + 必需 Gate `pass`）。代价：新增动作必须同时进 `ACTION_MIN_ROLE` 与 `grant_policy` 的两张映射表（既有穷尽性测试兜底）；条件按「本次实际授权的身份」判 —— `acting_as=self` 比智能体自己 uid，`acting_as=owner` 比责任主体（owner）的 uid，两种模式都不做额外换算。
+- **Related**：[工作项状态与角色](../design/work-item-status-and-roles.md) §七、[对外接口与状态完整性](../design/api-and-state-integrity.md) §五/§十二、[api-v1.yaml](../contracts/api-v1.yaml)、[接入指南](../api/接入指南.md) §2
