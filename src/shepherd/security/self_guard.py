@@ -251,6 +251,14 @@ _session_chat_id: contextvars.ContextVar[str] = contextvars.ContextVar(
 _session_agent_profile: contextvars.ContextVar[str] = contextvars.ContextVar(
     "shepherd_self_guard_session_agent_profile", default=""
 )
+#: 运行时 session id（0.8.0 · #213）· Runtime session id（sessions.db ``sessions.id``）。
+#: 审批作用域 ``session`` 的衰减边界 —— 换会话 / 会话重置 / 进程重启 ⇒ 失效
+#: （设计 docs/design/approval-scope.md §3.2）。未设置 / 非会话回合（CLI / cron）
+#: ⇒ 空串 ⇒ 不建 session grant（fail-closed）。与 chat / profile 同一条
+#: ``contextvars`` 跨线程交接路径。
+_session_id: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "shepherd_self_guard_session_id", default=""
+)
 
 
 # ── 自我识别 · Self Identity ────────────────────────────────────────
@@ -3955,6 +3963,277 @@ def _git_local_write_guard(command: str) -> Optional[GuardResult]:
     )
 
 
+# ══ 审批作用域 · 模式键探测小接口（0.8.0 · #213 · M1）══════════════════════
+# 设计 · Design: docs/design/approval-scope.md §4.2 / §5.
+# :func:`scope_probe` 是 self_guard 私有判据的**唯一对外小接口**：只读探测、不判
+# 权限、不改任何既有判据 —— 供 ``approval/pattern.py::derive_scope_hint`` 复用
+# ``_split_segments`` / ``_extract_code_exec_source`` / ``_code_exec_protected_hits``
+# / ``_scan_script_file`` / ``_extract_write_targets`` / ``_sqlite3_write_hit`` 等
+# 现有函数与词表（不另写第二份），把「承载段 / 形态 / 命中 / 写信号 / 扫描完整」
+# 一次性交给纯函数层。
+
+_RE_WSQL_WORDS = re.compile(
+    r"\b(?:" + "|".join(sorted(_WRITE_SQL_WORDS)) + r")\b", re.IGNORECASE
+)
+_RE_PRAGMA_ASSIGN = re.compile(
+    r"pragma\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?[A-Za-z_][A-Za-z0-9_]*\s*=",
+    re.IGNORECASE,
+)
+_RE_SQL_SELECT_WORD = re.compile(r"\bselect\b", re.IGNORECASE)
+_RE_SQLITE_DOT_CMD = re.compile(r"(?:^|[\s'\"])\.(?:tables|schema)\b", re.IGNORECASE)
+_RE_EVAL_WORD = re.compile(r"(?:^|[;&|(\s])eval(?:\s|$)")
+_UNRESOLVED_CHARS = ("$", "*", "?", "(", "`")
+_VERB_PREFIX_WORDS = frozenset({
+    "sudo", "nohup", "env", "nice", "stdbuf", "command", "exec", "time",
+})
+_RE_TIMEOUT_DURATION = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+
+
+@dataclass(frozen=True)
+class ScopeProbe:
+    """模式键派生所需的只读探测事实 · Read-only facts for scope-hint derivation.
+
+    字段全部来自既有判据函数的结论（不新增判据）：``approval/pattern.py`` 只做
+    闭集门槛与归一化，不再 import self_guard 的私有函数或词表。
+    """
+
+    verb: str = ""
+    form: str = ""
+    carrying: str = ""
+    source: str = ""
+    verdict: str = "unknown"
+    hits: tuple[tuple[str, str], ...] = ()
+    hit_roots: tuple[str, ...] = ()
+    unresolved_hit: bool = False
+    write_target: bool = False
+    sqlite3_write: bool = False
+    write_sql_word: bool = False
+    write_pragma: bool = False
+    ro_uri: bool = False
+    select_trace: bool = False
+    scan_complete: bool = True
+    scan_gaps: tuple[str, ...] = ()
+
+
+def _probe_verb(seg: str) -> str:
+    """承载段的程序名（basename，小写；跳过前导前缀词）· Carrying-segment verb."""
+    toks = _unit_tokens(seg)
+    if toks is None:
+        m = re.match(r"^\s*(?:sudo\s+)?([A-Za-z_][\w.-]*)", seg)
+        return (m.group(1) if m else "").lower()
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok == "timeout":
+            i += 1
+            if i < len(toks) and _RE_TIMEOUT_DURATION.match(toks[i]):
+                i += 1
+            continue
+        if tok == "nice":
+            i += 1
+            if i < len(toks) and toks[i] == "-n":
+                i += 2
+            elif i < len(toks) and re.fullmatch(r"-\d+", toks[i]):
+                i += 1
+            continue
+        if tok == "stdbuf":
+            i += 1
+            while i < len(toks) and toks[i].startswith("-"):
+                i += 1
+            continue
+        if tok in _VERB_PREFIX_WORDS or _RE_ENV_ASSIGN.fullmatch(tok):
+            i += 1
+            continue
+        name = os.path.basename(tok).lstrip("({!").lower()
+        return name or tok.lstrip("({!").lower()
+    return ""
+
+
+def _probe_heredoc_unclosed(command: str) -> bool:
+    """heredoc 未闭合（取源会被截断）· Unclosed heredoc ⇒ source truncated."""
+    lines = command.split("\n")
+    i = 0
+    while i < len(lines):
+        m = _RE_HEREDOC.search(lines[i])
+        if m is None:
+            i += 1
+            continue
+        strip_tabs = lines[i][m.start(): m.start() + 3] == "<<-"
+        delim = m.group("delim")
+        j = i + 1
+        closed = False
+        while j < len(lines):
+            cand = lines[j].lstrip("\t") if strip_tabs else lines[j]
+            if cand.strip() == delim:
+                closed = True
+                break
+            j += 1
+        if not closed:
+            return True
+        i = j + 1
+    return False
+
+
+def _probe_carrying(command: str, hits: list[tuple[str, str]]) -> str:
+    """承载段 = 正文里出现命中路径的第一段（跳过纯 ``cd``）；否则第一个代码执行
+    单元；再否则第一段（设计 §4.2 归一化细则 1）."""
+    segments: list[str] = []
+    for head, _body, _expanded in _split_heredoc_units(command):
+        segments.extend(_split_segments(head))
+    if not segments:
+        return command.strip()
+    for seg in segments:
+        if _probe_verb(seg) == "cd":
+            continue
+        if any(path and path in seg for path, _kind in hits):
+            return seg
+    for seg in segments:
+        toks = _unit_tokens(seg)
+        if toks and (
+            _interp_invocation(toks) is not None
+            or _other_exec_invocation(toks) is not None
+        ):
+            return seg
+    return segments[0]
+
+
+def _probe_hit_roots(hits: list[tuple[str, str]]) -> tuple[str, ...]:
+    """每个命中归属的保护根（去重）· Distinct protected roots among hits."""
+    roots: list[str] = []
+    protected = SelfIdentity.protected_dirs()
+    for path, _kind in hits:
+        resolved = _path_resolve(path)
+        r_str = str(resolved) if resolved is not None else path
+        root = r_str
+        for d in protected:
+            base = _path_resolve(d)
+            if base is None:
+                continue
+            b = str(base)
+            if r_str == b or r_str.startswith(b + os.sep):
+                root = b
+                break
+        if root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
+def _probe_hit_unresolved(command: str, hits: list[tuple[str, str]]) -> bool:
+    """命中路径来自 shell 未解析形态（``$`` / 通配 / ``$(…)``）."""
+    for path, _kind in hits:
+        if not path:
+            continue
+        if any(ch in path for ch in _UNRESOLVED_CHARS):
+            return True
+        start = 0
+        while True:
+            idx = command.find(path, start)
+            if idx < 0:
+                break
+            end = idx + len(path)
+            if end < len(command) and command[end] in _UNRESOLVED_CHARS:
+                return True
+            start = idx + 1
+    return False
+
+
+def _probe_write_pragma(command: str) -> bool:
+    """写型 PRAGMA 或 ``PRAGMA <name> = <value>`` 赋值形态（§5.1 #6）."""
+    if _RE_PRAGMA_ASSIGN.search(command):
+        return True
+    for m in _RE_PRAGMA_NAME.finditer(command):
+        if m.group(1).lower() in _WRITE_PRAGMAS:
+            return True
+    return False
+
+
+def _probe_select_trace(command: str) -> bool:
+    """只读 SQL 痕迹（§5.2 evidence ``select``）：``SELECT`` / ``.tables`` /
+    ``.schema`` / ``_READ_ONLY_PRAGMAS`` 白名单内的 PRAGMA（且无赋值）."""
+    if _RE_SQL_SELECT_WORD.search(command):
+        return True
+    if _RE_SQLITE_DOT_CMD.search(command):
+        return True
+    for m in _RE_PRAGMA_NAME.finditer(command):
+        name = m.group(1).lower()
+        if name not in _READ_ONLY_PRAGMAS:
+            continue
+        tail = command[m.end(): m.end() + 32]
+        if re.match(r"\s*=", tail):
+            continue
+        return True
+    return False
+
+
+def _probe_nested_inline(form: str, source: str) -> bool:
+    """嵌套内联代码承载段（``bash -c 'python3 -c …'`` / ``eval``）· Nested inline."""
+    if not source:
+        return False
+    shell_like = form.startswith(("shell:", "node:"))
+    if not (shell_like or form in ("c", "e")):
+        return False
+    inner_form, _inner_source = _extract_code_exec_source(source)
+    if inner_form:
+        return True
+    return bool(shell_like and _RE_EVAL_WORD.search(source))
+
+
+def scope_probe(command: str) -> ScopeProbe:
+    """只读探测命令（供审批作用域模式键派生）· Read-only probe for scope hints.
+
+    不判权限、不改判据、不写任何状态；只把既有私有函数的结论集中成一份
+    :class:`ScopeProbe`（设计 docs/design/approval-scope.md §4.2 / §5）。
+    唯一的文件系统接触是既有的脚本静态扫描 :func:`_scan_script_file`
+    ——「扫描完整」判据（§5.3）本来就要看它。
+    """
+    cmd = command or ""
+    source, form = _extract_code_exec_source(cmd)
+    cwd = _command_workdir(cmd)
+    hits = list(_code_exec_protected_hits(cmd))
+    gaps: list[str] = []
+    if len(cmd) > _SCRIPT_SCAN_MAX_BYTES:
+        gaps.append("command_too_long")
+    if _probe_heredoc_unclosed(cmd):
+        gaps.append("heredoc_unclosed")
+    if form:
+        if form == "unparsed" or not source:
+            gaps.append("source_unavailable")
+        if _probe_nested_inline(form, source):
+            gaps.append("nested_inline")
+        for script in _code_exec_script_targets(cmd):
+            s_hits, scanned = _scan_script_file(script, cwd)
+            if not scanned:
+                gaps.append("script_unscanned")
+            for hit in s_hits:
+                if hit not in hits:
+                    hits.append(hit)
+    hits.sort(key=lambda h: 0 if h[1] == "file" else 1)
+
+    verdict = "unknown"
+    if source and form in _PYTHON_INLINE_FORMS:
+        verdict, _basis = _classify_code_exec_detail(source)
+
+    carrying = _probe_carrying(cmd, hits)
+    return ScopeProbe(
+        verb=_probe_verb(carrying),
+        form=form,
+        carrying=carrying,
+        source=source,
+        verdict=verdict,
+        hits=tuple(hits),
+        hit_roots=_probe_hit_roots(hits),
+        unresolved_hit=_probe_hit_unresolved(cmd, hits),
+        write_target=bool(_extract_write_targets(cmd)),
+        sqlite3_write=_sqlite3_write_hit(cmd) is not None,
+        write_sql_word=bool(_RE_WSQL_WORDS.search(cmd)),
+        write_pragma=_probe_write_pragma(cmd),
+        ro_uri="mode=ro" in cmd.lower(),
+        select_trace=_probe_select_trace(cmd),
+        scan_complete=not gaps,
+        scan_gaps=tuple(gaps),
+    )
+
+
 # 判定档位强弱 · Verdict strength（合并两套判据时**强者胜出**）
 _VERDICT_RANK = {"allow": 1, "approval": 2, "deny": 3}
 
@@ -4324,6 +4603,21 @@ def session_chat_id() -> str:
 def session_agent_profile() -> str:
     """当前归因身份（未设置 ⇒ 空串）· Session agent profile ("" when unset)."""
     return _session_agent_profile.get() or ""
+
+
+def set_session_id(session_id: str = "") -> None:
+    """设置当前运行时 session id（``contextvars``，可跨线程 / 跨任务传播）。
+
+    0.8.0 · #213：审批作用域 ``session`` 以 ``(profile, session_id, pattern_key)``
+    为键；换会话 / 会话重置 / 进程重启 ⇒ 自然 miss（设计 §3.2）。
+    非会话回合（cron / CLI）显式传空串 ⇒ 不建 session grant（fail-closed）。
+    """
+    _session_id.set(session_id or "")
+
+
+def session_id() -> str:
+    """当前运行时 session id（未设置 ⇒ 空串）· Session id ("" when unset)."""
+    return _session_id.get() or ""
 
 
 #: 审批请求暂停（**执行作用域**，ContextVar）· No interactive approval in this scope.
