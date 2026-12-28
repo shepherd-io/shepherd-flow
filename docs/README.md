@@ -11,7 +11,7 @@
 - **复盘** `postmortem/`：事故根因、修复与防复发
 - **维护** `maintenance/`：仓库级策略（提交历史规则等）
 - **Runbook** `runbooks/`：需要按步骤执行的运维动作（切换 / 回滚 / 观察期判据）
-- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.7.3.md](releases/v0.7.3.md)；上一版 [releases/v0.7.2.md](releases/v0.7.2.md)）
+- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.8.0.md](releases/v0.8.0.md)；上一版 [releases/v0.7.3.md](releases/v0.7.3.md)）
 - **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）——**一文件一决策 + 索引**（条目在 `docs/adr/ADR-<ID>-<slug>.md`，`ADR.md` 是索引与写作规范）
 
 ## 推荐阅读顺序
@@ -41,7 +41,7 @@
 23. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
 24. [contracts/a2a-contract.md](contracts/a2a-contract.md) — 智能体间通信契约
 25. [design/flute-adapter.md](design/flute-adapter.md) — 牧笛平台适配器：投递归属（收尾归框架、模型只声明）
-26. [ADR.md](ADR.md) — 关键决策及其权衡
+26. [ADR.md](ADR.md) — 关键决策及其权衡（索引 + 写作规范；条目在 [`docs/adr/`](adr/)，一文件一决策、稳定 ID）
 27. [design/bundled-runtime.md](design/bundled-runtime.md) — 内置运行时（已实现）：解释器与依赖随包分发，安装不再依赖联网；§13 是**依赖契约**（只承诺运行期闭包 + `doctor --deps` 验证入口）
 28. [design/provider-endpoint.md](design/provider-endpoint.md) — 模型端点可配置：自建 / 第三方 base URL 与接口方言
 29. [design/account-identity.md](design/account-identity.md) — 智能体独立 ID（16 位）与主子关系：身份、寻址、注册与迁移（0.7.3 已落地全局身份目录 `GET /v1/identities` 与 `last_seen_at`，见 §6.3 / §6.4）
@@ -54,13 +54,13 @@
 36. [runbooks/git-hooks.md](runbooks/git-hooks.md) — 把红线检查挂成 pre-push：装一次，之后漏跑不再可能
 37. [postmortem/](postmortem/) — 事故复盘与防复发
 38. [design/llm-upstream-retry.md](design/llm-upstream-retry.md) — 模型上游错误分类、有界重试与 `model.fallback` 模型链
-39. [design/approval-identity.md](design/approval-identity.md) — 审批人规范身份与旧数据修复（0.8.0 · #405 设计）：显式身份链接 `identity_links`、`decided_by_uid` 双键、审批驱动写入归 canonical uid、旧归属清点与修复命令
-40. [design/approval-scope.md](design/approval-scope.md) — 审批作用域 once / session / always（0.8.0 · #213 设计）：闭集可记忆类别、模式键归一化、`approval_grants` 账本与 30 天 TTL、卡片按钮与回调、撤销 CLI、失败语义与安全测试
-41. [design/profile-registry.md](design/profile-registry.md) — Profile 元数据唯一真源与派生索引（0.8.0 · #102 设计）：真源 `profiles/<id>/profile.yaml`、唯一派生索引 `memory.db::profile_registry`、`registry rebuild` 唯一写手、`registry.db` / `data/registry.db` 退役、`display_name` / `db_query` / 能力矩阵声明源收敛
-42. [design/terminal-alternatives.md](design/terminal-alternatives.md) — terminal 的分类与替代工具（0.8.0 · #232 设计）：可复算的调用分类法与形状信号、只读替代工具契约（`list_dir` / `search_files` 参数补齐 / 只读 `git`）、优先级与「不做」清单、与 #170 的分工与成功度量
-43. [design/learning-review-evidence.md](design/learning-review-evidence.md) — 学习审查：基于证据的改进决策（0.8.0 · #134 设计）：信号识别与观测去重、偏好/意图 vs 行为断言验证、证据引用/反例/版本/复查条件、价值评估只排序、scoped memory / skill / KB / task record / check 归属边界、比较后六动作（create/update/merge/reference/supersede/decline）、隐私可见范围、结果追踪与抑制、灰度回滚与 M1–M6 拆解
-44. [design/agents-md.md](design/agents-md.md) — 团队规范 `AGENTS.md`：五个发现域（instance / profile / repo / nested / project）、管理员层高于仓库层、64/128 KiB 预算按优先级分配（0.8.0 · #296 设计：项目层接上线 + 仓库 / 嵌套发现）
-45. [design/adr-stable-id.md](design/adr-stable-id.md) — ADR 稳定 ID（`ADR-A001`…`Z999`，4 字符宽）与一文件一决策（0.8.0 · #339 设计）：`docs/adr/ADR-<ID>-<slug>.md`、ID 冻结与进位规则、取代链（`Supersedes` / `Superseded by` / `Related`）、最老优先确定性迁移与 mapping、`scripts/adr.py`（`next` / `check` / `index` / `migrate`）、`check-docs.sh` [D] 改写、`docs/ADR.md` 退役为索引
+39. [design/approval-identity.md](design/approval-identity.md) — 审批人规范身份与旧数据修复（0.8.0 · #405 设计）：显式身份链接 `identity_links`、`decided_by_uid` 双键、审批驱动写入归 canonical uid、旧归属清点与修复命令（0.8.0 已落地 M1–M4，迁移 071）
+40. [design/approval-scope.md](design/approval-scope.md) — 审批作用域 once / session / always（0.8.0 · #213 设计）：闭集可记忆类别、模式键归一化、`approval_grants` 账本与 30 天 TTL、卡片按钮与回调、撤销 CLI、失败语义与安全测试（0.8.0 已落地 M1–M4，迁移 072）
+41. [design/profile-registry.md](design/profile-registry.md) — Profile 元数据唯一真源与派生索引（0.8.0 · #102 设计）：真源 `profiles/<id>/profile.yaml`、唯一派生索引 `memory.db::profile_registry`、`registry rebuild` 唯一写手、`registry.db` / `data/registry.db` 退役、`display_name` / `db_query` / 能力矩阵声明源收敛（0.8.0 已落地 M1–M5）
+42. [design/terminal-alternatives.md](design/terminal-alternatives.md) — terminal 的分类与替代工具（0.8.0 · #232 设计）：可复算的调用分类法与形状信号、只读替代工具契约（`list_dir` / `search_files` 参数补齐 / 只读 `git`）、优先级与「不做」清单、与 #170 的分工与成功度量（0.8.0 已落地 M1–M4；M5 采纳报告待发布后）
+43. [design/learning-review-evidence.md](design/learning-review-evidence.md) — 学习审查：基于证据的改进决策（0.8.0 · #134 设计）：信号识别与观测去重、偏好/意图 vs 行为断言验证、证据引用/反例/版本/复查条件、价值评估只排序、scoped memory / skill / KB / task record / check 归属边界、比较后六动作（create/update/merge/reference/supersede/decline）、隐私可见范围、结果追踪与抑制、灰度回滚与 M1–M6 拆解（0.8.0 已落地 M1–M5，缺省关；M6 应用桥不在 0.8.0）
+44. [design/agents-md.md](design/agents-md.md) — 团队规范 `AGENTS.md`：五个发现域（instance / profile / repo / nested / project）、管理员层高于仓库层、64/128 KiB 预算按优先级分配（0.8.0 · #296 设计：项目层接上线 + 仓库 / 嵌套发现；0.8.0 已落地 M1–M4）
+45. [design/adr-stable-id.md](design/adr-stable-id.md) — ADR 稳定 ID（`ADR-A001`…`Z999`，4 字符宽）与一文件一决策（0.8.0 · #339 设计）：`docs/adr/ADR-<ID>-<slug>.md`、ID 冻结与进位规则、取代链（`Supersedes` / `Superseded by` / `Related`）、最老优先确定性迁移与 mapping、`scripts/adr.py`（`next` / `check` / `index` / `migrate`）、`check-docs.sh` [D] 改写、`docs/ADR.md` 退役为索引（0.8.0 已落地 M1–M5，111 条迁移）
 
 ## 对外接口与状态完整性
 
@@ -177,7 +177,7 @@
 | [runbooks/identity-uid-cutover.md](runbooks/identity-uid-cutover.md) | `scripts/verify_unified_identity.py`、`src/shepherd/identity_store.py`、`src/shepherd/uid_res.py`、牧笛仓（跨仓迁移与解析模块） |
 | [design/bundled-runtime.md](design/bundled-runtime.md) | `scripts/install.sh`（解释器与依赖阶段 + A8/A9/A10/A11/A11b 自检）、`scripts/bundle/build.sh`（产物 + 锁定清单 + uv-cache）、`tests/test_install_bundle.py`、`tests/test_install_doctor_deps.py` |
 | [design/provider-endpoint.md](design/provider-endpoint.md) | `src/shepherd/providers/provider_dialect.py`、`src/shepherd/providers/endpoint_checks.py`、`src/shepherd/core/llm.py`、`src/shepherd/config_validator.py`、`scripts/install.sh`（身份/doctor 阶段） |
-| [ADR.md](ADR.md) | 跨模块决策（全仓库） |
+| [ADR.md](ADR.md)、[docs/adr/](adr/) | 跨模块决策（全仓库；一文件一决策，索引在 `docs/ADR.md`） |
 | [postmortem/](postmortem/) | 事故相关模块 |
 
 ### 补充登记（模块逐一对标）

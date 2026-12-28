@@ -6,7 +6,7 @@
 >
 > **前置阅读**：[学习闭环](learning-loop.md)（§6 复盘 · §6.4 刻印双出口 · §6.5 候选沉淀 · §6.6 团队复盘 · §6.7 handoff delta）、[记忆写入通道](memory-write-channel.md)、[独立审查智能体](review-agent.md)、[项目知识库收件箱与整理者](project-kb-inbox-curator.md)。
 
-> 状态：**0.8.0 设计定稿（docs-only）** —— 本文只定规格，不含代码改动、迁移文件或契约改动；实施拆解与验收见 §十一。
+> 状态：**0.8.0 已落地（M1–M5；M6 应用桥 / 手工端到端不在 0.8.0）** —— 落地 `learning/proposal_store.py` / `evidence_signals.py` / `evidence_review.py` / `evidence_wiring.py`、`memory.db` 自愈三表、五个 `deployment.learning_review.evidence.*` 键（缺省关）、`gateway/learning_task.py` Step 2.7、`review_agent.py` opt-in、`cli.py` `learning proposals`；实施拆解与验收见 §十一。
 
 ---
 

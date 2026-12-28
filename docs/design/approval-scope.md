@@ -6,7 +6,7 @@
 >
 > **前置阅读**：[审批与风险分级](approval.md)（§4 流程 · §4.5 审批人身份 · §4.4 卡片正文）、[自我防护与审批](../security/self-guard.md) §4.5（code-exec 统一判据 · ④ 映射）与 §七（人工审批）、[审批人规范身份](approval-identity.md)（`decided_by_uid` 双键）。
 
-> 状态：**0.8.0 设计定稿（docs-only）** —— 本文只定规格，不含代码改动、迁移文件或契约改动；实施拆解见 §十一。
+> 状态：**0.8.0 已落地（M1–M4；M5 手工 Feishu 端到端待人工）** —— 落地 `approval/pattern.py`、`approval/grants.py`、迁移 `072_approval_grants.sql`、`approval/engine.py` / `security/self_guard.py` 接线、`approval/adapters.py` 四按钮与回调、`cli.py` `approval grants`；实施拆解见 §十一。
 
 ---
 

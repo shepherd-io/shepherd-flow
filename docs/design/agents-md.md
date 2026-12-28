@@ -18,6 +18,8 @@
 > 相关：[项目家](project-home.md)、[群 → 项目绑定](project-binding.md)、
 > [配置与实例](configuration.md)、[工具系统](tool-system.md)
 
+> 状态：**0.8.0 已落地（M1–M4）** —— 落地 `context/agents_md.py::load_agents_md` 五层发现域（instance / profile / repo / nested / project）、`paths.py` 固定路径 + `flow/projects.py` 工程路径来源、`gateway/core.py::_turn_project_scope` 接线、`gateway/tool_use_enforcer.py` 冲突顺序句；验收见 §十三。
+
 ## 一、要解决的问题
 
 一个实例里跑着若干智能体，它们必须遵守**同一套**团队规范（提交纪律、文档规范、
