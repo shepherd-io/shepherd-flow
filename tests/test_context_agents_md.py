@@ -28,6 +28,11 @@
     隐藏与噪音目录跳过、符号链接文件与目录不读、``realpath`` 越界跳过、
     ``AGENTS.md`` 同名目录跳过、``NESTED_MAX_DIRS`` / ``REPO_MAX_ROOTS`` 触发的
     发现上限声明页脚与未注入清单、无项目上下文 ⇒ 不读嵌套层
+17. 预算分配与文案（0.8.0 M4 · design §五/§八/§十二）：分配顺序倒置
+    （project → profile → instance → nested 深层先 → repo 根 primary 在前；输出仍按读序）、
+    既有「总量 128 KiB」用例按新契约改写、前言两档优先级文案（管理员层 > 仓库层，
+    与 ``tool_use_enforcer`` 同口径）、未注入清单 ≤8 条 + ``…等 N 份``、
+    同一棵树连读两轮逐字节相同、无文件 ⇒ 空串不变
 """
 
 from __future__ import annotations
@@ -208,22 +213,34 @@ def test_lowercase_agents_md_not_read(home):
     assert load_agents_md("alpha") == ""
 
 
-# ── 11. 总量 128 KiB ───────────────────────────────
+# ── 11. 总量 128 KiB（0.8.0 契约变更：分配顺序倒置）────────
 
-def test_total_cap(home):
+def test_total_cap_080_contract_change_allocates_project_first(home):
+    """0.8.0 **契约变更**（design §八）：总量 128 KiB 的分配顺序倒置，不是放宽或收紧.
+
+    旧行为（0.7.x）：按读序先到先得 ⇒ instance 先进、profile 被截、project 未注入。
+    新行为（0.8.0 M4）：按优先级从高到低发配额 ⇒ **project 进、profile 被截、
+    instance 未注入**（最具体的管理员层先拿预算，被挤掉的是最宽的层）。
+    """
     _write(home / "AGENTS.md", "i" * (MAX_FILE_BYTES - 100))
     _write(home / "profiles" / "alpha" / "AGENTS.md", "p" * (MAX_FILE_BYTES - 100))
     _write(home / "projects" / "shepherd" / "AGENTS.md", "r" * (MAX_FILE_BYTES - 100))
 
     text = load_agents_md("alpha", project_id="shepherd")
 
-    # 按顺序吃满：前两份进得来（第二份被总量截断），第三份必须**明说**未注入
-    assert "（instance）" in text
+    # 最高优先级 project 整份注入
+    assert "（project:shepherd）" in text
+    assert "r" * (MAX_FILE_BYTES - 100) in text
+    # 次高 profile 被总量截断
     assert "（profile:alpha）" in text
     assert "总注入上限" in text
-    assert "以下文件未注入：project:shepherd" in text
-    # 总量受 128 KiB 约束（标题/说明/截断标记只占几百字节余量）
+    # 最低优先级 instance 整份跳过，并在未注入清单里明说
+    assert "（instance）" not in text
+    assert "以下文件未注入：instance" in text
+    # 总量受 128 KiB 约束（标题/说明/截断标记/页脚只占几百字节余量）
     assert len(text.encode("utf-8")) <= MAX_TOTAL_BYTES + 1024
+    # 输出仍按读序（instance 缺席 ⇒ profile 在 project 之前）
+    assert text.index("（profile:alpha）") < text.index("（project:shepherd）")
 
 
 # ── 12. 零副作用 ───────────────────────────────────
@@ -751,3 +768,150 @@ def test_nested_reads_only_inside_project_path_boundary(home, tmp_path):
     text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
     assert "SIBLING-BODY" not in text
     assert str(tmp_path / "repo2") not in text
+
+
+# ── 17. 预算分配与文案（0.8.0 M4 · design §五 / §八 / §十二）────────────
+
+
+def test_preamble_two_tier_precedence(home):
+    """前言明写两档优先级（design §五）：管理员层 > 仓库层，同层内靠后更具体."""
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+
+    text = load_agents_md("alpha")
+
+    assert "instance → profile → repo → nested → project" in text
+    assert "**管理员层**（instance / profile / project）" in text
+    assert "**仓库层**（repo / nested，内容随仓库走）" in text
+    assert "管理员层 project > profile > instance" in text
+    assert "仓库层目录越深越具体（nested > repo）" in text
+    assert "越靠后越具体" in text
+
+
+def test_preamble_matches_tool_use_enforcer_two_tiers(home):
+    """冲突句与 ``tool_use_enforcer`` 同口径（design §五）：管理员规范排在仓库规范之前."""
+    from shepherd.gateway.tool_use_enforcer import ENFORCEMENT_OPENAI_GPT6
+
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+    text = load_agents_md("alpha")
+
+    assert "管理员规范（项目 / Profile / 实例 `AGENTS.md`）" in ENFORCEMENT_OPENAI_GPT6
+    assert "仓库规范（`repo` / `nested` `AGENTS.md`）" in ENFORCEMENT_OPENAI_GPT6
+    assert ENFORCEMENT_OPENAI_GPT6.index("管理员规范") < ENFORCEMENT_OPENAI_GPT6.index(
+        "仓库规范"
+    )
+    assert text.index("管理员层") < text.index("仓库层")
+
+
+def test_budget_allocates_nested_before_repo_and_deep_before_shallow(home, tmp_path):
+    """分配顺序 nested（深层先）> repo 根；输出仍按读序（浅→深，repo 在前）."""
+    _write(home / "AGENTS.md", "i" * (MAX_FILE_BYTES - 100))
+    repo = _make_repo(tmp_path / "repo-order", "R" * (MAX_FILE_BYTES - 100))
+    base = tmp_path / "repo-order"
+    _write(base / "services" / "AGENTS.md", "S" * (MAX_FILE_BYTES - 100))
+    _write(base / "services" / "api" / "AGENTS.md", "DEEP-BODY\n")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+
+    # 分配：instance（管理员层）→ nested 深度 2（小，整份进）→ nested 深度 1（被截）
+    #       → repo 根（配额已耗尽，整份跳过）
+    assert "DEEP-BODY" in text
+    assert "总注入上限" in text
+    assert "R" * (MAX_FILE_BYTES - 100) not in text
+    assert "（repo:" not in text
+    assert f"以下文件未注入：repo:{repo}" in text
+    # 输出仍按读序：repo 根在前、nested 浅→深
+    shallow_heading = f"（nested:{base / 'services' / 'AGENTS.md'}）"
+    deep_heading = f"（nested:{base / 'services' / 'api' / 'AGENTS.md'}）"
+    assert shallow_heading in text and deep_heading in text
+    assert text.index(shallow_heading) < text.index(deep_heading)
+
+
+def test_format_uninjected_caps_at_eight_and_reports_total():
+    """未注入清单 ≤8 条标签，超出写 ``…等 N 份``（N = 全部未注入份数，design §八.4）."""
+    from shepherd.context.agents_md import MAX_UNINJECTED_LISTED, _format_uninjected
+
+    assert MAX_UNINJECTED_LISTED == 8
+    labels = [f"repo:/srv/r{i}" for i in range(10)]
+
+    capped = _format_uninjected(labels)
+    for i in range(8):
+        assert f"repo:/srv/r{i}" in capped
+    assert "repo:/srv/r8" not in capped and "repo:/srv/r9" not in capped
+    assert capped.endswith("…等 10 份")
+    assert _format_uninjected(labels[:8]) == "、".join(labels[:8])
+
+
+def test_discovery_overflow_list_capped_at_eight_with_total_count(home, tmp_path):
+    """发现上限触发的未注入清单最多列 8 条，超出写 ``…等 N 份``."""
+    from shepherd.context.agents_md import REPO_MAX_ROOTS
+
+    repos = [
+        _make_repo(tmp_path / f"cap-{i:02d}", f"CAP-{i:02d}\n")
+        for i in range(REPO_MAX_ROOTS + 10)
+    ]
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=repos)
+
+    footer = next(ln for ln in text.splitlines() if "团队规范发现上限" in ln)
+    assert "以下文件未注入：" in footer
+    assert "…等 10 份" in footer
+    assert footer.count("repo:") == 8
+    # 溢出的是 repos[8..17] 共 10 条：列前 8 条（repos[8..15]），其余折叠成计数
+    assert f"repo:{repos[15]}" in footer
+    assert f"repo:{repos[16]}" not in footer
+
+
+def test_total_cap_skipped_list_capped_at_eight_with_total_count(home, tmp_path):
+    """总量上限触发的未注入清单同样 ≤8 条 + ``…等 N 份``（N = 全部未注入份数）."""
+    _write(home / "projects" / "shepherd" / "AGENTS.md", "p" * (MAX_FILE_BYTES - 100))
+    _write(home / "profiles" / "alpha" / "AGENTS.md", "q" * (MAX_FILE_BYTES - 100))
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+    repo = tmp_path / "repo-many"
+    repo.mkdir()
+    for i in range(10):
+        _write(repo / f"d{i:02d}" / "AGENTS.md", f"NESTED-{i:02d}\n")
+    _write(repo / "AGENTS.md", "REPO-BODY\n")
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[str(repo)])
+
+    # project 整份 + profile 被截 ⇒ 配额耗尽；instance + 10 nested + repo 根 = 12 份未注入
+    assert "（project:shepherd）" in text
+    assert "（profile:alpha）" in text
+    assert "（instance）" not in text
+    assert "NESTED-00" not in text
+    footer = next(ln for ln in text.splitlines() if "以下文件未注入：" in ln)
+    assert "…等 12 份" in footer
+    assert footer.count("nested:") == 7  # 8 条里第 1 条是 instance，余下 7 条 nested
+    assert str(repo / "d06" / "AGENTS.md") in footer
+    assert str(repo / "d07" / "AGENTS.md") not in footer
+    assert f"repo:{repo}" not in footer
+
+
+def test_same_tree_twice_is_byte_identical(home, tmp_path):
+    """同一棵树连读两轮 ⇒ 输出逐字节相同（前缀稳定性，design §十）."""
+    _write(home / "AGENTS.md", "INSTANCE-BODY\n")
+    _write(home / "profiles" / "alpha" / "AGENTS.md", "PROFILE-BODY\n")
+    _write(home / "projects" / "shepherd" / "AGENTS.md", "PROJECT-BODY\n")
+    repo = _make_repo(tmp_path / "repo-stable", "REPO-BODY\n")
+    base = tmp_path / "repo-stable"
+    _write(base / "b" / "AGENTS.md", "NESTED-B\n")
+    _write(base / "a" / "AGENTS.md", "NESTED-A\n")
+    _write(base / "a" / "deep" / "AGENTS.md", "NESTED-A-DEEP\n")
+
+    first = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+    second = load_agents_md("alpha", project_id="shepherd", repo_paths=[repo])
+
+    assert first == second
+    assert first.encode("utf-8") == second.encode("utf-8")
+    assert first != ""
+
+
+def test_no_files_with_repo_paths_returns_empty_string(home, tmp_path):
+    """没有任何文件（含给了 repo_paths）⇒ 仍返回空串（一个字节都不加）."""
+    repo = tmp_path / "empty-repo"
+    repo.mkdir()
+
+    text = load_agents_md("alpha", project_id="shepherd", repo_paths=[str(repo)])
+
+    assert text == ""
+    assert "管理员层" not in text
