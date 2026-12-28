@@ -8,7 +8,7 @@
 
 > 状态：**0.8.0 设计定稿（docs-only）** —— 本文只定规格，不含代码改动、契约改动或迁移；实施拆解见 §七。
 
-> **落地状态（0.8.0 实施）**：**M2 `list_dir` 已落地** —— 新工具 `src/shepherd/tools/list_dir.py`（§4.1 契约 / §8.2 验收），`core/loop.py::_build_registry` 注册，六常量在 `tool_limits.py`，并发分类器 `list_dir_is_concurrency_safe` 在 `concurrency.py`，`TOOL_ICONS["list_dir"] = "📂"`，语言包 `tool.label.list_dir` / `tool.preview.list_dir`（中英），单测 `tests/test_list_dir.py`。**M1（度量脚本）/ M3（`search_files` 三参数）/ M4（只读 `git`）/ M5（采纳报告）尚未落地。**
+> **落地状态（0.8.0 实施）**：**M2 `list_dir` 已落地** —— 新工具 `src/shepherd/tools/list_dir.py`（§4.1 契约 / §8.2 验收），`core/loop.py::_build_registry` 注册，六常量在 `tool_limits.py`，并发分类器 `list_dir_is_concurrency_safe` 在 `concurrency.py`，`TOOL_ICONS["list_dir"] = "📂"`，语言包 `tool.label.list_dir` / `tool.preview.list_dir`（中英），单测 `tests/test_list_dir.py`。**M3 `search_files` 三参数已落地** —— `search_tool.py`：`ignore_case` / `literal` / `context`（§4.2 语义），rg 与 grep 回退两条路径的 argv 映射（grep `-F` 与 `-E` 互斥 ⇒ **替换**匹配器旗标），非法组合**执行前拒绝**，`context` 上限 `SEARCH_CONTEXT_MAX = 5` 登记在 `tool_limits.py`，`context > 0` 的上下文行（`path-line-text` / `--`）走块解析（`_parse_context_blocks`），`concurrency.py::_SEARCH_FILES_KEYS` 同批加三键，单测 `tests/test_search_files_params.py`（§8.3 清单 · 缺省 argv 与输出 golden 对拍；`ignore_case` / `literal` 配 `target='files'` 亦按「不静默忽略」判非法组合）。**M1（度量脚本）/ M4（只读 `git`）/ M5（采纳报告）尚未落地。**
 
 ---
 

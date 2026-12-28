@@ -60,6 +60,9 @@ SEARCH_MAX_OUTPUT_BYTES = 50_000
 SEARCH_MAX_LINE_LENGTH = 2_000
 SEARCH_DEFAULT_LIMIT = 50
 SEARCH_MAX_RESULTS_TO_FETCH = 2_000
+#: `context` 上限（匹配行前后各 N 行）—— 0 = 关闭（默认）；**超上限拒绝**（不静默截断）。
+#: 设计：docs/design/terminal-alternatives.md §4.2 · 0.8.0 #232 M3。
+SEARCH_CONTEXT_MAX = 5
 
 
 # ── list_dir · 目录清单（0.8.0 · #232 M2 · 设计 §4.1.3）─────────────────────

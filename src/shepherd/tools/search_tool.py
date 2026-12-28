@@ -48,6 +48,17 @@ P-Story · 未绑定 + 大范围搜索 ⇒ **温和提示**（设计 §4.2 P3 / 
   + **怎么建**（一行）。🔴 **不阻断**：搜索照常跑完、结果照常返回，提示只是尾注；
   **已绑定 / 小范围 ⇒ 一个字都不加**（提示必须有边界，否则等于噪音）。见 :func:`unbound_scope_hint`。
 
+M3 · 三个 grep 开关（0.8.0 · #232 M3 · [terminal 的分类与替代工具](terminal-alternatives.md) §4.2）：
+  ``ignore_case``（grep -i / rg --ignore-case）· ``literal``（grep -F / rg --fixed-strings）·
+  ``context``（grep -C N / rg --context N，0–``SEARCH_CONTEXT_MAX``）。
+  ① **默认全给 False / 0 时 argv 与输出逐字节不变**（旗标只在为真时才追加）；
+  ② 非法组合**执行前拒绝**（一条说明文案，不静默忽略，见 :func:`_normalise_switches`）：
+     ``context > 0`` 而 ``target='files'`` 或 ``output_mode != 'content'``；
+     ``ignore_case`` / ``literal`` 而 ``target='files'``（glob 没有正则匹配）；``context`` 超上限；
+  ③ ``context > 0`` 时引擎把上下文行写成 ``path-line-text``（``-`` 分隔）、组间 ``--``
+     ⇒ 解析走 :func:`_parse_context_blocks`（块 = 一次匹配 + 上下 N 行；``limit``/``offset`` 按块计）；
+  ④ grep 的 ``-E`` 与 ``-F`` **互斥** ⇒ ``literal=True`` 时**替换**匹配器旗标（不是追加）。
+
 All output is bilingual: Chinese · English.
 """
 
@@ -90,6 +101,7 @@ DEFAULT_LIMIT = tool_limits.SEARCH_DEFAULT_LIMIT           # 结果条数默认�
 MAX_RESULTS_TO_FETCH = tool_limits.SEARCH_MAX_RESULTS_TO_FETCH   # 单次最多解析条数
 DEFAULT_TIMEOUT_SECONDS = tool_limits.SEARCH_TIMEOUT_DEFAULT     # 子进程超时（秒）
 MAX_TIMEOUT_SECONDS = tool_limits.SEARCH_TIMEOUT_MAX             # 超时参数上限
+MAX_CONTEXT_LINES = tool_limits.SEARCH_CONTEXT_MAX               # `context` 上限（前后各 N 行）
 MAX_STDOUT_CAPTURE_BYTES = 1_048_576   # 子进程 stdout 回读硬上界 1 MB · capture cap
 _MAX_DIAGNOSTIC_LINES = 20        # 引擎诊断行最多回显多少条 · diagnostics shown
 _NOTE_RESERVE_BYTES = 600         # 给尾部截断提示预留的字节 · reserve for tail notes
@@ -359,6 +371,9 @@ def _build_content_argv(
     output_mode: str,
     *,
     sort: bool = True,
+    ignore_case: bool = False,
+    literal: bool = False,
+    context: int = 0,
 ) -> list[str]:
     """构造内容搜索命令（argv 形式，不经 shell）· content-search argv.
 
@@ -366,6 +381,14 @@ def _build_content_argv(
     **稳定顺序**上：rg 默认**多线程**输出，同一目录两次调用顺序可能不同 ⇒ 分页会
     **重复/漏项**（实测：大批量用例同跑时 `test_offset_pagination`
     偶发 `isdisjoint` 失败）。旧版 rg（< 13）不认 ``--sort``，由调用方回退。
+
+    三个可选开关（0.8.0 · #232 M3 · 设计 §4.2）——**默认全给 False / 0 时 argv 与改动前
+    逐字节一致**（旗标只在为真时才追加，不改既有顺序）：
+      ``ignore_case`` ⇒ rg ``--ignore-case`` / grep ``-i``
+      ``literal``     ⇒ rg ``--fixed-strings`` / grep ``-F``（⚠️ grep ``-F`` 与 ``-E``
+                        互斥：同时给会 ``grep: conflicting matchers specified`` ⇒
+                        本函数**替换**匹配器旗标，而不是追加第二个）
+      ``context``     ⇒ rg ``--context N`` / grep ``-C N``（N > 0 才追加）
     """
     hidden_root, relaxed = _relaxed_filters(root)
 
@@ -373,6 +396,12 @@ def _build_content_argv(
         argv = ["rg", "--line-number", "--no-heading", "--with-filename", "--color=never"]
         if sort:
             argv += ["--sort", "path"]
+        if ignore_case:
+            argv.append("--ignore-case")
+        if literal:
+            argv.append("--fixed-strings")
+        if context:
+            argv += ["--context", str(context)]
         if output_mode == "files_only":
             argv.append("--files-with-matches")
         elif output_mode == "count":
@@ -387,7 +416,16 @@ def _build_content_argv(
         return argv
 
     # grep 回退 —— 仍在进程外（安全性不降级）；-I 跳二进制，-E 用 ERE 贴近 rg 语义
-    argv = ["grep", "-r", "-n", "-H", "-I", "-E", "--color=never"]
+    # （``literal=True`` ⇒ 换成 ``-F``：grep 的 -E 与 -F 互斥，不能同时出现）
+    argv = [
+        "grep", "-r", "-n", "-H", "-I",
+        "-F" if literal else "-E",
+        "--color=never",
+    ]
+    if ignore_case:
+        argv.append("-i")
+    if context:
+        argv += ["-C", str(context)]
     if not hidden_root:
         argv.append("--exclude-dir=.*")
     for name in EXCLUDED_DIRS:
@@ -527,6 +565,85 @@ def _parse_content_matches(
             # rg 的多行 regex parse error 块、grep/find 的报错都走这里
             diagnostics.append(line)
     return matches, diagnostics
+
+
+# ── 上下文行（`context` > 0）· match context blocks ────────────────────
+#
+# 引擎（rg ``--context N`` / grep ``-C N``）把上下文行写成 ``path-lineno-text``
+# （**分隔符是 `-`，不是 `:`**），匹配行仍是 ``path:lineno:text``，两组之间是 ``--``。
+# 实测 rg 14.1.1 与 GNU grep 3.11 输出形状**完全一致**：
+#
+#   ./a.txt-1-l1              ← 上文（- 分隔）
+#   ./a.txt:2:l2 cmatch here  ← 匹配行（: 分隔）
+#   ./a.txt-3-l3              ← 下文（- 分隔）
+#   --                        ← 组间分隔
+#
+# ⚠️ 旧的 ``_LINE_NUMBER_RE`` 只认 ``:`` ⇒ 上下文行会掉进「引擎诊断」，
+#    所以 context > 0 走本节的块解析（context == 0 仍走 ``_parse_content_matches``，
+#    输出**逐字节不变** —— 零回归的落点）。
+# ⚠️ 路径本身含 ``-<数字>-`` 时与上下文行形状同构（和 ``:`` 出现在路径里同类的
+#    固有歧义）—— 非贪婪取**第一个** ``-<数字>-`` 是既定取舍（与 ``:`` 同款）。
+_CONTEXT_LINE_RE = re.compile(r"^(?P<path>.+?)-(?P<line>\d+)-(?P<content>.*)$")
+_GROUP_SEPARATOR = "--"
+
+
+@dataclass
+class _ContextBlock:
+    """一组上下文（引擎的一次「匹配 + 上下 N 行」输出）· one context group."""
+
+    lines: list[str]   # 渲染后的行（匹配行 `p:l:c`，上下文行 `p-l-c`），保持引擎顺序
+    matches: int       # 组内匹配行条数（`limit` / 「找到 N 个匹配」按它计）
+
+
+def _parse_context_blocks(
+    text: str, root: Path, want: int
+) -> tuple[list[_ContextBlock], list[str]]:
+    """→ (上下文块列表, 诊断行列表)。累计 ``want`` 条匹配后**在组边界**收尾（早退）。"""
+    blocks: list[_ContextBlock] = []
+    diagnostics: list[str] = []
+    lines: list[str] = []
+    group_matches = 0
+    seen_matches = 0
+    stopped = False
+
+    def _flush() -> None:
+        nonlocal lines, group_matches
+        if lines:
+            blocks.append(_ContextBlock(lines=lines, matches=group_matches))
+        lines = []
+        group_matches = 0
+
+    for raw in io.StringIO(text):
+        line = raw.rstrip("\n")
+        if not line.strip():
+            continue
+        if line.strip() == _GROUP_SEPARATOR:
+            _flush()
+            if seen_matches >= want:          # 组边界 + 已够数 ⇒ 早退（不切半组）
+                stopped = True
+                break
+            continue
+        matched = _LINE_NUMBER_RE.match(line)
+        if matched:
+            lines.append(
+                f"{_relativize(matched.group('path'), root)}"
+                f":{matched.group('line')}:{matched.group('content').rstrip()}"
+            )
+            group_matches += 1
+            seen_matches += 1
+            continue
+        contextual = _CONTEXT_LINE_RE.match(line)
+        if contextual:
+            lines.append(
+                f"{_relativize(contextual.group('path'), root)}"
+                f"-{contextual.group('line')}-{contextual.group('content').rstrip()}"
+            )
+            continue
+        if len(diagnostics) < _MAX_DIAGNOSTIC_LINES:
+            diagnostics.append(line)
+    if not stopped:
+        _flush()
+    return blocks, diagnostics
 
 
 def _parse_file_list(text: str, root: Path, want: int) -> tuple[list[str], list[str]]:
@@ -678,6 +795,95 @@ def _pagination(limit: Any, offset: Any) -> tuple[int, int, int]:
     return norm_limit, norm_offset, want
 
 
+# ── 三个可选开关的归一化 / 校验（0.8.0 · #232 M3 · 设计 §4.2）───────────
+#
+# 纪律：**非法组合明确拒绝（执行前）** —— 一条说明文案，**不静默忽略**
+# （静默忽略 = 模型以为参数生效了，实际没有；与「静默跳过 = 正确性缺陷」同源）。
+# 拒绝文案以 ``Error:`` 开头 ⇒ ``registry.detect_failure_text`` 记失败（可观测）。
+
+
+def _as_int(value: Any) -> int | None:
+    """严格整数（bool 不算；数字字符串也认）· strict int, no bool."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in "+-" and text[1:].isdigit():
+            return int(text)
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def _as_bool(value: Any) -> bool | None:
+    """宽松取布尔（True/False 或 'true'/'false'/'1'/'0'）· lenient bool coercion."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return None
+
+
+def _normalise_switches(
+    target: str,
+    output_mode: str,
+    ignore_case: Any,
+    literal: Any,
+    context: Any,
+) -> tuple[bool, bool, int] | str:
+    """归一化并校验三开关 ⇒ 合法返回 ``(ignore_case, literal, context)``，非法返回 ``Error: …`` 文案.
+
+    非法组合（设计 §4.2）：
+      - ``context`` 非 0–``SEARCH_CONTEXT_MAX`` 的整数 ⇒ 拒绝（超上限**明确拒绝**，不静默截断）
+      - ``context > 0`` 而 ``target='files'`` 或 ``output_mode != 'content'`` ⇒ 拒绝
+        （上下文只对「内容搜索 + 全文输出」有意义；别的组合里给了就是**没用上**）
+      - ``ignore_case`` / ``literal`` 而 ``target='files'`` ⇒ 拒绝（文件名查找是 glob，
+        没有正则匹配 —— 静默忽略会让模型以为过滤生效了）
+    """
+    norm_ignore_case = False if ignore_case is None else _as_bool(ignore_case)
+    if norm_ignore_case is None:
+        return (
+            f"Error: invalid 'ignore_case': {ignore_case!r} — allowed true | false。"
+            "**本条未执行** · nothing was searched."
+        )
+    norm_literal = False if literal is None else _as_bool(literal)
+    if norm_literal is None:
+        return (
+            f"Error: invalid 'literal': {literal!r} — allowed true | false。"
+            "**本条未执行** · nothing was searched."
+        )
+
+    norm_context = 0 if context is None else _as_int(context)
+    if norm_context is None or norm_context < 0 or norm_context > MAX_CONTEXT_LINES:
+        return (
+            f"Error: invalid 'context': {context!r} — allowed 0..{MAX_CONTEXT_LINES}"
+            f"（匹配行前后各 N 行；0 = 关闭）。"
+            f"**本条未执行** · nothing was searched — pass an integer in 0..{MAX_CONTEXT_LINES}."
+        )
+
+    if target == "files" and (norm_ignore_case or norm_literal):
+        return (
+            "Error: 'ignore_case' / 'literal' only apply to target='content' "
+            "（target='files' 是按文件名 glob 查找，没有正则匹配）。"
+            "**本条未执行** · nothing was searched — drop them, or use target='content'."
+        )
+    if norm_context and (target == "files" or output_mode != "content"):
+        return (
+            f"Error: 'context={norm_context}' requires target='content' and "
+            f"output_mode='content' （当前 target={target!r}, output_mode={output_mode!r}）"
+            "—— 上下文行只随「全文 + 行号」输出返回。"
+            "**本条未执行** · nothing was searched — drop `context`, or set "
+            "target='content' + output_mode='content'."
+        )
+    return norm_ignore_case, norm_literal, norm_context
+
+
 # ── 文件名查找 · file-name search ────────────────────────────
 
 
@@ -813,6 +1019,9 @@ def _search_contents(
     rel_root: Path | None = None,
     path_note: str = "",
     path_label: str = "目录 · Directory",
+    ignore_case: bool = False,
+    literal: bool = False,
+    context: int = 0,
 ) -> str:
     """按内容搜索 · Search file contents.
 
@@ -839,7 +1048,10 @@ def _search_contents(
         )
 
     run = _run_engine(
-        _build_content_argv(engine, pattern, search_path, file_glob, output_mode),
+        _build_content_argv(
+            engine, pattern, search_path, file_glob, output_mode,
+            ignore_case=ignore_case, literal=literal, context=context,
+        ),
         timeout_s=timeout_s,
     )
 
@@ -854,7 +1066,8 @@ def _search_contents(
         # 同一处理：**顺序稳定是增强，不是前提**，不能因此让搜索整体失败）。
         run = _run_engine(
             _build_content_argv(
-                engine, pattern, search_path, file_glob, output_mode, sort=False
+                engine, pattern, search_path, file_glob, output_mode, sort=False,
+                ignore_case=ignore_case, literal=literal, context=context,
             ),
             timeout_s=timeout_s,
         )
@@ -882,15 +1095,34 @@ def _search_contents(
         body = [f"   {name}" for name in page]
         has_results = bool(page)
     else:
-        matches, diagnostics = _parse_content_matches(run.text, parse_root, want)
-        page = matches[offset:offset + limit]
-        truncated = len(matches) > offset + limit
-        head = (
-            f"🔍 找到 {len(page)} 个匹配 · Found {len(page)} matches"
-            f"  (引擎 · Engine: {engine})"
-        )
-        body = [f"   {match}" for match in page]
-        has_results = bool(page)
+        if context:
+            # `context > 0` ⇒ 引擎输出带 ``p-l-c`` 上下文行与 ``--`` 组分隔
+            # （见 :func:`_parse_context_blocks`）；`limit` / `offset` 在
+            # 上下文模式下按「块」计（一块 = 一次匹配 + 它的上下 N 行）。
+            blocks, diagnostics = _parse_context_blocks(run.text, parse_root, want)
+            page_blocks = blocks[offset:offset + limit]
+            truncated = len(blocks) > offset + limit
+            found = sum(block.matches for block in page_blocks)
+            head = (
+                f"🔍 找到 {found} 个匹配 · Found {found} matches"
+                f"  (引擎 · Engine: {engine})"
+            )
+            body = []
+            for index, block in enumerate(page_blocks):
+                if index:
+                    body.append(f"   {_GROUP_SEPARATOR}")
+                body.extend(f"   {line}" for line in block.lines)
+            has_results = bool(page_blocks)
+        else:
+            matches, diagnostics = _parse_content_matches(run.text, parse_root, want)
+            page = matches[offset:offset + limit]
+            truncated = len(matches) > offset + limit
+            head = (
+                f"🔍 找到 {len(page)} 个匹配 · Found {len(page)} matches"
+                f"  (引擎 · Engine: {engine})"
+            )
+            body = [f"   {match}" for match in page]
+            has_results = bool(page)
 
     # 引擎退出码语义 · exit-code semantics
     #
@@ -946,6 +1178,12 @@ def _search_contents(
              f"⏱️ 耗时 · elapsed: {run.elapsed:.2f}s"]
     if offset:
         notes.append(f"📄 分页 · offset={offset}, limit={limit}")
+    if context:
+        notes.append(
+            f"🧭 上下文 · context: ±{context} 行"
+            "（匹配行 ``path:line:…``；上下文行 ``path-line-…`` · "
+            "match lines use ':', context lines use '-'）"
+        )
     if truncated:
         notes.append("⚠️ 已达条数上限，可能还有更多 · result count capped; more may exist")
     if run.timed_out:
@@ -988,6 +1226,10 @@ def _search_multi_roots(
     limit: int,
     offset: int,
     timeout_s: int,
+    *,
+    ignore_case: bool = False,
+    literal: bool = False,
+    context: int = 0,
 ) -> str:
     """默认搜**全部项目路径** —— 多路径 = **多次子进程 + 合并**（§十）.
 
@@ -1019,7 +1261,8 @@ def _search_multi_roots(
             )
         else:
             section = _search_contents(
-                pattern, root_path, root, file_glob, output_mode, limit, offset, timeout_s
+                pattern, root_path, root, file_glob, output_mode, limit, offset, timeout_s,
+                ignore_case=ignore_case, literal=literal, context=context,
             )
         cost = len(section.encode("utf-8"))
         if sections and used + cost > MAX_OUTPUT_BYTES:
@@ -1146,13 +1389,24 @@ def _search_files_sync(
     limit: int = DEFAULT_LIMIT,
     offset: int = 0,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    ignore_case: Any = None,
+    literal: Any = None,
+    context: Any = None,
 ) -> str:
     """``search_files`` 的同步主体（在 ``asyncio.to_thread`` 里跑）。
 
     本工具声明了 ``is_concurrency_safe`` ⇒ 并行组里必须真的重叠；子进程
     ``subprocess.Popen`` 与产物解析都是阻塞调用，留在事件循环上会「假并发」
     （docs/design/tool-call-scheduling.md）。
+
+    三个可选开关（``ignore_case`` / ``literal`` / ``context``）**在执行前**归一化 + 校验：
+    非法取值 / 非法组合 ⇒ 直接返回 ``Error: …``（**本条未执行**，一条说明文案）。
     """
+    switches = _normalise_switches(target, output_mode, ignore_case, literal, context)
+    if isinstance(switches, str):
+        return switches                      # 参数非法 / 非法组合 ⇒ 执行前拒绝（本条未执行）
+    norm_ignore_case, norm_literal, norm_context = switches
+
     # ── 唯一入口：项目上下文解析（省略 ⇒ 全部项目路径）· The single resolution entry ──
     res = project_context.resolve_paths(path, tool="search_files", multiple=True)
     display = path or "."
@@ -1164,6 +1418,7 @@ def _search_files_sync(
             _search_multi_roots(
                 pattern, res.targets, target, file_glob, output_mode,
                 norm_limit, norm_offset, timeout_s,
+                ignore_case=norm_ignore_case, literal=norm_literal, context=norm_context,
             ),
             res,
         )
@@ -1202,6 +1457,7 @@ def _search_files_sync(
                 pattern, search_path, display, file_glob, output_mode,
                 norm_limit, norm_offset, timeout_s, rel_root=parent,
                 path_note=file_note, path_label="文件 · File",
+                ignore_case=norm_ignore_case, literal=norm_literal, context=norm_context,
             ),
             res,
         )
@@ -1226,6 +1482,7 @@ def _search_files_sync(
         _search_contents(
             pattern, search_path, display, file_glob, output_mode,
             norm_limit, norm_offset, timeout_s,
+            ignore_case=norm_ignore_case, literal=norm_literal, context=norm_context,
         ),
         res,
     )
@@ -1240,6 +1497,9 @@ async def search_files(
     limit: int = DEFAULT_LIMIT,
     offset: int = 0,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    ignore_case: Any = None,
+    literal: Any = None,
+    context: Any = None,
 ) -> str:
     """搜索文件内容或文件名 · Search file contents or filenames.
 
@@ -1263,6 +1523,9 @@ async def search_files(
         limit: 最大结果数 · Max results (default: 50).
         offset: 分页偏移 · Pagination offset (default: 0).
         timeout: 子进程超时（秒）· Subprocess timeout in seconds (default: 30).
+        ignore_case: 忽略大小写（grep -i）· Case-insensitive match (default: false).
+        literal: 字面量匹配（grep -F，不按正则解析）· Literal string, not regex.
+        context: 匹配行前后各 N 行（0–5，仅 target='content' + output_mode='content'）.
 
     Returns:
         Bilingual search results，末尾附「实际引擎 / 跳过了什么 / 是否超时截断」。
@@ -1278,6 +1541,9 @@ async def search_files(
         limit,
         offset,
         timeout,
+        ignore_case,
+        literal,
+        context,
     )
 
 
@@ -1293,6 +1559,7 @@ search_files_tool: dict[str, Any] = {
     ),
     "description": (
         "Use this instead of grep/rg/find in terminal. "
+        "Use this instead of grep / grep -rn / grep -i / grep -F / grep -C in terminal. "
         "搜索文件内容或文件名 · Search file contents or find files by name. "
         "`path` may be a directory OR a single file: passing a file searches that file "
         "only (the result says so); a missing path returns an actionable hint "
@@ -1306,7 +1573,19 @@ search_files_tool: dict[str, Any] = {
         "engine used, what was excluded, and any timeout/truncation. "
         "Returns bilingual (中文 · English) results. "
         "Supports output modes: content (full match with line number), "
-        "files_only (matched file paths), count (match count)."
+        "files_only (matched file paths), count (match count). "
+        "Three grep switches (design §4.2): `ignore_case` = grep -i / rg --ignore-case; "
+        "`literal` = grep -F / rg --fixed-strings (no regex parsing); "
+        "`context` = grep -C N / rg --context N (N lines before AND after each match; "
+        # ⚠️ 这里必须是**静态字面量**（不能 f-string 插值 `MAX_CONTEXT_LINES`）——
+        # `gen_inventory._dict_name_description` 只认顶层 `ast.Constant` 字符串：
+        # 隐式拼接里一旦混入 f-string，整个 description 变成 `ast.JoinedStr`，
+        # 该工具就会从 framework-inventory.md 里悄悄消失（CI test_gen_inventory 变红）。
+        "0-5, only with target='content' + output_mode='content'). "
+        "Invalid combinations are refused up front (nothing is searched) instead of "
+        "being silently ignored. "
+        "Not supported (use terminal): -v invert, -o only-matching, asymmetric -A/-B, "
+        "--multiline, awk/sed transforms."
     ),
     "input_schema": {
         "type": "object",
@@ -1315,7 +1594,8 @@ search_files_tool: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "搜索模式 · Search pattern. "
-                    "For target='content': regex pattern. "
+                    "For target='content': regex pattern "
+                    "(or a literal string when literal=true). "
                     "For target='files': glob pattern (e.g., '*.py', '*config*')."
                 ),
             },
@@ -1357,7 +1637,11 @@ search_files_tool: dict[str, Any] = {
             },
             "limit": {
                 "type": "integer",
-                "description": "最大结果数 · Maximum number of results (default: 50).",
+                "description": (
+                    "最大结果数 · Maximum number of results (default: 50). "
+                    "with context>0 时按「上下文块」计数 · counts context blocks when "
+                    "context > 0."
+                ),
                 "default": DEFAULT_LIMIT,
             },
             "offset": {
@@ -1375,6 +1659,36 @@ search_files_tool: dict[str, Any] = {
                     "Subprocess timeout in seconds (default: 30, max: 300)."
                 ),
                 "default": DEFAULT_TIMEOUT_SECONDS,
+            },
+            "ignore_case": {
+                "type": "boolean",
+                "description": (
+                    "忽略大小写（grep -i / rg --ignore-case；仅 target='content'）· "
+                    "Case-insensitive match — replaces `grep -i`."
+                ),
+                "default": False,
+            },
+            "literal": {
+                "type": "boolean",
+                "description": (
+                    "字面量匹配，不按正则解析（grep -F / rg --fixed-strings；"
+                    "仅 target='content'）· Treat `pattern` as a literal string, "
+                    "not a regex — replaces `grep -F`."
+                ),
+                "default": False,
+            },
+            "context": {
+                "type": "integer",
+                "description": (
+                    "匹配行前后各 N 行上下文（0–5，默认 0 = 关闭；"
+                    "grep -C N / rg --context N）· "
+                    "N lines of context before AND after each match — replaces `grep -C N`. "
+                    "仅 target='content' + output_mode='content' 合法；"
+                    f"超 {MAX_CONTEXT_LINES} 或与其它 target/output_mode 组合 ⇒ 拒绝（本条未执行）."
+                ),
+                "default": 0,
+                "minimum": 0,
+                "maximum": MAX_CONTEXT_LINES,
             },
         },
         "required": ["pattern"],

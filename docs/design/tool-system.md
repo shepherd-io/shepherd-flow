@@ -258,6 +258,7 @@ unchanged tool surface.
 | `terminal` | 前台时间预算 | 180s | 600s | `SHEPHERD_TERMINAL_TIMEOUT` / `SHEPHERD_TERMINAL_MAX_TIMEOUT` |
 | `search_files` | 子进程超时 | 30s | 300s | 工具参数 `timeout`（schema 已暴露） |
 | `search_files` | 单条结果行 / 总输出 | — | 2000 字符 / 50 KB | 代码常量（只读） |
+| `search_files` | 上下文行数 `context` | 0 | 5 | 工具参数 `context`（0–5；超上限**拒绝**，不静默截断） |
 | `list_dir` | 返回条目数 `limit` | 200 | 500 | 工具参数 `limit`（超上限拒绝，不静默截断） |
 | `list_dir` | 向下层数 `depth` | 1 | 3 | 工具参数 `depth`（0–3；超 3 拒绝） |
 | `list_dir` | 输出字节 / 遍历访问数 | — | 50,000 字节 / 20,000 条 | 代码常量（只读；截断与上限都写进输出） |
@@ -848,6 +849,11 @@ python3 -m pytest tests/test_skill_tool.py tests/test_skill_layer_wiring.py -q
 # 只读目录清单 list_dir（depth / sort / limit / show_hidden / 剪枝放宽 / 符号链接不跟随 /
 #   三种 Error / 项目别名与越界标注 / 遍历上限与墙钟预算 / 输出字节上限 / 策略与并发分类器）
 python3 -m pytest tests/test_list_dir.py -q
+
+# search_files 三参数（ignore_case / literal / context）：缺省 argv 与输出逐字节不变（golden）、
+#   两引擎 argv 映射、grep -F 替换 -E、非法组合执行前拒绝、上下文块解析与有界输出、
+#   并发分类器新键 + 边界登记同源
+python3 -m pytest tests/test_search_files_params.py -q
 
 # 动作级策略（工具 × 动作）：三态 / fail-closed / 动作级与二级动作粒度 / 防漂移守卫咬人
 #   （含「人为造错必须被检出」：声明里有未注册动作、schema 里有未声明动作、
