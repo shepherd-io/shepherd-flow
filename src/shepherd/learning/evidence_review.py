@@ -1,6 +1,6 @@
-"""主张验证、价值评分、归属判定与「比较后再写」 · Evidence review (#134 · M2 + M3).
+"""主张验证、价值评分、归属判定与「比较后再写」 · Evidence review (#134 · M2 + M3 + M4).
 
-``docs/design/learning-review-evidence.md`` §4 / §5 / §6 / §7 / §十一 M2–M3。
+``docs/design/learning-review-evidence.md`` §4 / §5 / §6 / §7 / §8.3 / §十一 M2–M4。
 输入是「信号 + 主张 + 证据引用」，输出是**提案候选**（尚未落库、未进收件箱）：
 
 1. 🔴 **主张拆分**（§4.1）：``preference`` / ``design_intent``（人想要什么）与 ``behavioral``
@@ -29,9 +29,14 @@
    （``create`` / ``update`` / ``merge`` / ``reference`` / ``supersede`` / ``decline``）+
    有界 ``proposed_change`` + ``requires_approval``（L3→L2 / 私有→项目 KB）；
    共享目的地只带脱敏摘要 + 稳定引用。
+8. 🔴 **结果追踪、复查与抑制**（§4.3 / §11 M4）：``recheck_due`` 判定四条复查触发
+   （``version_changed`` / ``content_changed`` / ``expires_at`` / ``before_apply``）；
+   ``recheck`` 结果闭集 ``still_valid`` | ``stale`` | ``superseded``（provisional 只到期
+   ⇒ 落 ``expired``；有新提案 ``supersedes_id`` 指向它 ⇒ ``superseded``）；
+   ``retrieved`` / ``applied`` / ``outcome_recorded`` 三态分开记账（在 :mod:`proposal_store`）。
 
-边界：本模块只产提案候选，不写库、不改任何长期资产（落库在 M1 的
-:mod:`proposal_store`，接线与收件箱在 M5）。
+边界：本模块只产提案候选与复查结论，落库 / 事件在 M1 的 :mod:`proposal_store`，
+接线与收件箱在 M5。
 
 Design: docs/design/learning-review-evidence.md
 """
@@ -67,8 +72,13 @@ from .proposal_store import (
     SCOPES,
     SIGNAL_KINDS,
     VERIFICATION_VALUES,
+    append_event,
     claim_fingerprint_of,
     evidence_digest_of,
+    expire_proposal,
+    get_proposal,
+    list_proposals,
+    mark_superseded,
 )
 
 __all__ = [
@@ -80,6 +90,8 @@ __all__ = [
     "EVIDENCE_RESULTS",
     "PRIVATE_EVIDENCE_KINDS",
     "PROJECT_SCOPED_DESTINATIONS",
+    "RECHECK_REASON_ORDER",
+    "RECHECK_RESULTS",
     "RECHECK_TYPES",
     "REF_KINDS",
     "SIMILARITY_THRESHOLD",
@@ -91,6 +103,8 @@ __all__ = [
     "ClaimReview",
     "Comparison",
     "Match",
+    "RecheckDue",
+    "RecheckOutcome",
     "Ref",
     "ReviewResult",
     "ValueScore",
@@ -103,6 +117,7 @@ __all__ = [
     "compare",
     "default_value_dims",
     "derive_verification",
+    "evaluate_recheck",
     "evidence_quality_score",
     "find_matches",
     "infer_destination",
@@ -120,6 +135,8 @@ __all__ = [
     "proposal_ref",
     "public_evidence_item",
     "rank_proposals",
+    "recheck",
+    "recheck_due",
     "redact_for_shared",
     "resolve_destination",
     "review",
@@ -131,6 +148,7 @@ __all__ = [
     "validate_counterexample",
     "validate_evidence_ref",
     "validate_ref",
+    "version_satisfies",
 ]
 
 # ── 闭集 · Closed sets（§4）─────────────────────────────────────────────
@@ -160,6 +178,17 @@ RECHECK_TYPES: tuple[str, ...] = (
     "before_apply",
     "manual",
 )
+
+#: 复查触发原因的固定顺序（``manual`` 不会自动触发）· Canonical order of trigger reasons.
+RECHECK_REASON_ORDER: tuple[str, ...] = (
+    "version_changed",
+    "content_changed",
+    "expires_at",
+    "before_apply",
+)
+
+#: 复查结论（闭集，§11 M4）· The only recheck outcomes.
+RECHECK_RESULTS: tuple[str, ...] = ("still_valid", "stale", "superseded")
 
 #: 「人想要什么」的主张 · Claims that express human intent, never current-state facts.
 CLAIM_INTENT_KINDS: tuple[str, ...] = ("preference", "design_intent")
@@ -2939,4 +2968,420 @@ def _coerce_review_map(data: Mapping[str, Any]) -> ClaimReview:
         ),
         is_current_fact=bool(data.get("is_current_fact", verification == "verified")),
     )
+
+
+# ═══════════════════════════════════════════════════════════════
+# 结果追踪与复查 · Recheck（§4.3 / §11 M4）
+# ═══════════════════════════════════════════════════════════════
+
+_VERSION_PART_RE = re.compile(r"^(>=|<=|!=|==|=|>|<)?\s*(.+)$")
+
+
+def _version_tuple(text: Any) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", str(text or ""))
+    return tuple(int(item) for item in nums[:6])
+
+
+def _compare_versions(left: Any, right: Any) -> int:
+    a = _version_tuple(left)
+    b = _version_tuple(right)
+    width = max(len(a), len(b), 1)
+    a = a + (0,) * (width - len(a))
+    b = b + (0,) * (width - len(b))
+    if a > b:
+        return 1
+    if a < b:
+        return -1
+    return 0
+
+
+def version_satisfies(version: Any, constraint: Any) -> bool:
+    """版本是否落在 ``applicable_versions`` 约束里 · Does a version satisfy a constraint?
+
+    务实子集：``>=0.7.0,<0.8.0`` / ``0.8.0`` / ``0.8.*`` / ``!=0.8.1`` / ``*``（空 = 未限定）。
+    支持 ``>=`` ``>`` ``<=`` ``<`` ``==`` ``=`` ``!=``；逗号 = AND。**解析不了的约束 ⇒ False**
+    （保守：宁可触发一次重验，也别漏检）。
+    """
+    raw = str(constraint or "").strip()
+    if not raw or raw == "*":
+        return True
+    current = str(version or "").strip().lstrip("vV")
+    if not current:
+        return False
+    for part in (chunk.strip() for chunk in raw.split(",")):
+        if not part or part == "*":
+            continue
+        matched = _VERSION_PART_RE.match(part)
+        if not matched:
+            return False
+        op = matched.group(1) or "=="
+        target = matched.group(2).strip().lstrip("vV")
+        if not target:
+            return False
+        if "*" in target:
+            prefix = target.split("*", 1)[0]
+            hits = current.startswith(prefix) if prefix else True
+            if op in (">=", "<=", "==", "="):
+                if not hits:
+                    return False
+            elif op == "!=":
+                if hits:
+                    return False
+            else:
+                return False
+            continue
+        cmp = _compare_versions(current, target)
+        if op == ">=" and cmp < 0:
+            return False
+        if op == ">" and cmp <= 0:
+            return False
+        if op == "<=" and cmp > 0:
+            return False
+        if op == "<" and cmp >= 0:
+            return False
+        if op in ("==", "=") and cmp != 0:
+            return False
+        if op == "!=" and cmp == 0:
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class RecheckDue:
+    """复查是否到期 + 命中的触发原因 · Whether a proposal needs a recheck."""
+
+    due: bool
+    reasons: tuple[str, ...] = ()
+    conditions: tuple[str, ...] = ()
+    expires_at: float | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "due": self.due,
+            "reasons": list(self.reasons),
+            "conditions": list(self.conditions),
+            "expires_at": self.expires_at,
+            "details": dict(self.details),
+        }
+
+
+@dataclass(frozen=True)
+class RecheckOutcome:
+    """一次复查的结论（三值闭集）· Verdict of a recheck: still_valid | stale | superseded."""
+
+    result: str
+    reasons: tuple[str, ...]
+    due: RecheckDue
+    verification: str = ""
+    superseded_by: int | None = None
+    expires: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "result": self.result,
+            "reasons": list(self.reasons),
+            "due": self.due.due,
+            "verification": self.verification,
+            "superseded_by": self.superseded_by,
+            "expires": self.expires,
+        }
+
+
+def _proposal_conditions(
+    proposal: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], float | None]:
+    """抽出提案的复查条件（已归一化）与到期时间 · Conditions + expires_at of a proposal."""
+    raw = proposal.get("recheck_condition")
+    items: list[Any] = []
+    if isinstance(raw, Mapping):
+        if isinstance(raw.get("conditions"), (list, tuple)):
+            items = list(raw["conditions"])
+        elif isinstance(raw.get("types"), (list, tuple)):
+            items = list(raw["types"])
+        elif raw:
+            items = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    elif isinstance(raw, str) and raw.strip():
+        items = [raw]
+    conditions: list[dict[str, Any]] = []
+    for item in items:
+        if item is None or (isinstance(item, str) and not item.strip()):
+            continue
+        try:
+            conditions.append(_normalize_condition(item))
+        except ValueError:
+            continue
+    expires: float | None = None
+    for cond in conditions:
+        if cond["type"] == "expires_at" and cond.get("expires_at") is not None:
+            ts = float(cond["expires_at"])
+            expires = ts if expires is None else min(expires, ts)
+    if expires is None and isinstance(raw, Mapping):
+        top = _as_ts(raw.get("expires_at"))
+        if top is not None:
+            expires = top
+    return conditions, expires
+
+
+def recheck_due(
+    proposal: Mapping[str, Any],
+    *,
+    now: float | None = None,
+    current_versions: Mapping[str, Any] | None = None,
+    current_digests: Mapping[str, Any] | None = None,
+    before_apply: bool = False,
+) -> RecheckDue:
+    """按 ``recheck_condition`` 判定要不要重验（§4.3）· Is a recheck due?
+
+    四条自动触发（原因闭集，按 :data:`RECHECK_REASON_ORDER` 排序）：
+
+      - ``version_changed``：当前版本（``current_versions``）离开提案的
+        ``applicable_versions``；未限定的槽位 / 没给当前版本 ⇒ 不触发；
+      - ``content_changed``：条件里 ``path`` + ``digest``，与 ``current_digests[path]``
+        不一致 ⇒ 触发；
+      - ``expires_at``：``now >= expires_at``；
+      - ``before_apply``：真正应用之前当场重验（调用方给 ``before_apply=True`` 且条件里
+        有 ``before_apply``）。
+
+    ``manual`` 只能显式触发，不会自动到期。空条件 / 不认识的形状 ⇒ ``due=False``。
+    """
+    if not isinstance(proposal, Mapping):
+        raise ValueError("proposal must be a mapping")  # noqa: TRY004
+    base = time.time() if now is None else float(now)
+    conditions, expires_at = _proposal_conditions(proposal)
+    types = {cond["type"] for cond in conditions}
+    current_versions = dict(current_versions or {})
+    current_digests = dict(current_digests or {})
+    try:
+        applicable = normalize_versions(proposal.get("versions") or {})
+    except ValueError:
+        applicable = {}
+    details: dict[str, Any] = {}
+
+    hits: dict[str, Any] = {}
+
+    if "version_changed" in types and applicable:
+        moved: list[dict[str, str]] = []
+        for slot, constraint in applicable.items():
+            current = current_versions.get(slot)
+            if current is None or not str(current).strip():
+                continue
+            if not version_satisfies(current, constraint):
+                moved.append(
+                    {
+                        "slot": slot,
+                        "constraint": _clip(constraint, LIMIT_REF),
+                        "current": _clip(str(current).strip(), LIMIT_REF),
+                    }
+                )
+        if moved:
+            hits["version_changed"] = moved
+
+    if "content_changed" in types and current_digests:
+        changed: list[dict[str, str]] = []
+        for cond in conditions:
+            if cond["type"] != "content_changed":
+                continue
+            path = str(cond.get("path") or "").strip()
+            expected = str(cond.get("digest") or "").strip()
+            if not path or not expected or path not in current_digests:
+                continue
+            actual = str(current_digests.get(path) or "").strip()
+            if actual != expected:
+                changed.append(
+                    {
+                        "path": _clip(path, LIMIT_REF),
+                        "expected": _clip(expected, LIMIT_REF),
+                        "current": _clip(actual, LIMIT_REF),
+                    }
+                )
+        if changed:
+            hits["content_changed"] = changed
+
+    if expires_at is not None and base >= expires_at:
+        hits["expires_at"] = {"expires_at": expires_at, "now": base}
+
+    if before_apply and "before_apply" in types:
+        hits["before_apply"] = {"requested": True}
+
+    reasons = tuple(reason for reason in RECHECK_REASON_ORDER if reason in hits)
+    for reason in RECHECK_REASON_ORDER:
+        if reason in hits:
+            details[reason] = hits[reason]
+    return RecheckDue(
+        due=bool(reasons),
+        reasons=reasons,
+        conditions=tuple(cond["type"] for cond in conditions),
+        expires_at=expires_at,
+        details=details,
+    )
+
+
+def evaluate_recheck(
+    proposal: Mapping[str, Any],
+    *,
+    superseded_by: Any = None,
+    now: float | None = None,
+    current_versions: Mapping[str, Any] | None = None,
+    current_digests: Mapping[str, Any] | None = None,
+    before_apply: bool = False,
+) -> RecheckOutcome:
+    """复查结论（纯函数）· Verdict: ``still_valid`` | ``stale`` | ``superseded``.
+
+    - 已被新提案取代（``superseded_by`` 给了，或自身 ``status == "superseded"``）
+      ⇒ ``superseded``（最高优先：取代了就不用再谈有效与否）；
+    - 否则 :func:`recheck_due` 到期 ⇒ ``stale``；**provisional 且只到期**
+      ⇒ ``expires=True``（没有新证据 ⇒ 落 ``expired``，§十二）；
+    - 否则 ⇒ ``still_valid``。
+    """
+    if not isinstance(proposal, Mapping):
+        raise ValueError("proposal must be a mapping")  # noqa: TRY004
+    status = str(proposal.get("status") or "")
+    verification = str(proposal.get("verification") or "provisional")
+    replacement: int | None = None
+    if superseded_by is not None:
+        try:
+            replacement = int(superseded_by)
+        except (TypeError, ValueError):
+            replacement = None
+    due = recheck_due(
+        proposal,
+        now=now,
+        current_versions=current_versions,
+        current_digests=current_digests,
+        before_apply=before_apply,
+    )
+    if replacement is not None or status == "superseded":
+        return RecheckOutcome(
+            result="superseded",
+            reasons=(),
+            due=due,
+            verification=verification,
+            superseded_by=replacement,
+            expires=False,
+        )
+    if not due.due:
+        return RecheckOutcome(
+            result="still_valid",
+            reasons=(),
+            due=due,
+            verification=verification,
+            superseded_by=None,
+            expires=False,
+        )
+    expires = verification == "provisional" and set(due.reasons) <= {"expires_at"}
+    return RecheckOutcome(
+        result="stale",
+        reasons=due.reasons,
+        due=due,
+        verification=verification,
+        superseded_by=None,
+        expires=expires,
+    )
+
+
+def recheck(
+    profile_id: Any,
+    proposal_id: Any,
+    *,
+    now: float | None = None,
+    current_versions: Mapping[str, Any] | None = None,
+    current_digests: Mapping[str, Any] | None = None,
+    before_apply: bool = False,
+    actor: str = "",
+    note: str = "",
+    db_path: str = "",
+) -> dict[str, Any]:
+    """按 ``recheck_condition`` 复查一条已落库提案，并追加 ``rechecked`` 事件（§9.5）.
+
+    - 有新提案的 ``supersedes_id`` 指向它 ⇒ ``result=superseded``（并把旧提案标
+      ``superseded``，替代链保留）；
+    - provisional 且只 TTL 到期、没有新证据 ⇒ ``result=stale`` + 落 ``expired``（状态改
+      ``expired``）；
+    - 其余到期 ⇒ ``result=stale``（状态不动，等重验 / 新证据）；
+    - 未到期 ⇒ ``result=still_valid``。
+
+    返回 ``{"proposal_id", "result", "reasons", "due", "expired", "superseded_by",
+    "status", "rechecked_at"}``。
+
+    Raises:
+        ProfileScopeError: ``profile_id`` 为空。
+        LookupError: 提案不存在或不属于该 profile。
+    """
+    pid = clean_profile_id(profile_id)
+    if not pid:
+        raise ProfileScopeError("profile_id is required for a recheck")
+    proposal = get_proposal(pid, proposal_id, db_path=db_path)
+    if proposal is None:
+        raise LookupError(f"learning proposal not found: {proposal_id}")
+    ident = int(proposal["id"])
+    replacement: int | None = None
+    for row in list_proposals(pid, limit=500, db_path=db_path):
+        if int(row.get("id") or 0) == ident:
+            continue
+        if row.get("supersedes_id") == ident:
+            other = int(row["id"])
+            replacement = other if replacement is None else min(replacement, other)
+    ts = time.time() if now is None else float(now)
+    outcome = evaluate_recheck(
+        proposal,
+        superseded_by=replacement,
+        now=ts,
+        current_versions=current_versions,
+        current_digests=current_digests,
+        before_apply=before_apply,
+    )
+    append_event(
+        pid,
+        ident,
+        "rechecked",
+        actor=actor,
+        payload={
+            "result": outcome.result,
+            "reasons": list(outcome.reasons),
+            "due": outcome.due.due,
+            "expires_at": outcome.due.expires_at,
+            "superseded_by": replacement,
+            "note": _clip(note, LIMIT_REF),
+            "before_apply": bool(before_apply),
+        },
+        created_at=ts,
+        db_path=db_path,
+    )
+    status = str(proposal.get("status") or "")
+    if outcome.result == "superseded":
+        if status not in ("superseded", "expired"):
+            updated = mark_superseded(
+                pid,
+                ident,
+                superseded_by=replacement,
+                actor=actor,
+                note=note,
+                created_at=ts,
+                db_path=db_path,
+            )
+            status = str(updated.get("status") or "")
+    elif outcome.expires and status != "expired":
+        updated = expire_proposal(
+            pid,
+            ident,
+            reason="expires_at",
+            actor=actor,
+            note=note,
+            created_at=ts,
+            db_path=db_path,
+        )
+        status = str(updated.get("status") or "")
+    return {
+        "proposal_id": ident,
+        "result": outcome.result,
+        "reasons": list(outcome.reasons),
+        "due": outcome.due.due,
+        "expired": outcome.expires,
+        "superseded_by": outcome.superseded_by,
+        "status": status,
+        "rechecked_at": ts,
+    }
 
