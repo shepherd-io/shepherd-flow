@@ -1163,6 +1163,88 @@ def _parse_args():
         "--json", dest="as_json", action="store_true", help="以 JSON 输出读面 · JSON output"
     )
 
+    # learning subcommand —— 证据化学习提案的本地运维入口（0.8.0 · #134 · M5）。
+    # 设计 · Design: docs/design/learning-review-evidence.md §9.4。
+    # 只有本地库（memory.db）读写，**不碰 HTTP**、不写任何记忆 / 技能 / KB：
+    # ``decide`` 只记决定，落盘仍由既有通道完成，之后用 ``mark-applied`` 记录。
+    learning_parser = subparsers.add_parser(
+        "learning",
+        help="学习提案运维（proposals list|show|decide|mark-applied|outcome|recheck）· Learning proposals",
+    )
+    learning_sub = learning_parser.add_subparsers(dest="learning_action")
+
+    learning_proposals = learning_sub.add_parser(
+        "proposals", help="证据化学习提案 · Evidence-based learning proposals"
+    )
+    lp_sub = learning_proposals.add_subparsers(dest="proposals_action")
+
+    lp_list = lp_sub.add_parser("list", help="列出本档案的提案 · List proposals")
+    lp_list.add_argument("--profile", default=None, help="档案（缺省读档案环境变量）· Profile")
+    lp_list.add_argument("--status", default="", help="按状态过滤 · Filter by status")
+    lp_list.add_argument(
+        "--json", dest="as_json", action="store_true", help="以 JSON 输出 · JSON output"
+    )
+
+    lp_show = lp_sub.add_parser("show", help="查看一条提案与事件 · Show one proposal")
+    lp_show.add_argument("proposal_id", type=int, help="提案 id · Proposal id")
+    lp_show.add_argument("--profile", default=None, help="档案 · Profile")
+    lp_show.add_argument(
+        "--json", dest="as_json", action="store_true", help="以 JSON 输出 · JSON output"
+    )
+
+    lp_decide = lp_sub.add_parser(
+        "decide", help="记录决定（只记决定，不改任何资产）· Record a decision"
+    )
+    lp_decide.add_argument("proposal_id", type=int, help="提案 id · Proposal id")
+    lp_decide.add_argument("--profile", default=None, help="档案 · Profile")
+    dec_group = lp_decide.add_mutually_exclusive_group(required=True)
+    dec_group.add_argument(
+        "--accept", dest="decision", action="store_const", const="accept",
+        help="接受 · Accept",
+    )
+    dec_group.add_argument(
+        "--edit", dest="decision", action="store_const", const="edit",
+        help="编辑后接受（用 --note 写编辑后的摘要）· Edited",
+    )
+    dec_group.add_argument(
+        "--reject", dest="decision", action="store_const", const="reject",
+        help="拒绝 · Reject",
+    )
+    dec_group.add_argument(
+        "--defer", dest="decision", action="store_const", const="defer",
+        help="暂缓 · Defer",
+    )
+    lp_decide.add_argument("--note", default="", help="说明 · Note")
+
+    lp_applied = lp_sub.add_parser(
+        "mark-applied", help="记录建议已被既有通道落盘 · Mark applied"
+    )
+    lp_applied.add_argument("proposal_id", type=int, help="提案 id · Proposal id")
+    lp_applied.add_argument("--profile", default=None, help="档案 · Profile")
+    lp_applied.add_argument("--note", default="", help="说明 · Note")
+
+    lp_outcome = lp_sub.add_parser(
+        "outcome", help="记录后续同类任务的结果 · Record an outcome"
+    )
+    lp_outcome.add_argument("proposal_id", type=int, help="提案 id · Proposal id")
+    lp_outcome.add_argument("--profile", default=None, help="档案 · Profile")
+    out_group = lp_outcome.add_mutually_exclusive_group(required=True)
+    out_group.add_argument(
+        "--recurred", dest="recurred", action="store_const", const=True,
+        help="同类问题再次出现 · Recurred",
+    )
+    out_group.add_argument(
+        "--not-recurred", dest="recurred", action="store_const", const=False,
+        help="同类问题未再出现 · Not recurred",
+    )
+    lp_outcome.add_argument("--note", default="", help="说明 · Note")
+
+    lp_recheck = lp_sub.add_parser(
+        "recheck", help="按复查条件判定到期 / 重验 · Recheck one proposal"
+    )
+    lp_recheck.add_argument("proposal_id", type=int, help="提案 id · Proposal id")
+    lp_recheck.add_argument("--profile", default=None, help="档案 · Profile")
+
     return p.parse_args()
 
 
@@ -4664,6 +4746,214 @@ def _handle_approval(args) -> int:
         return 1
 
 
+def _handle_learning(args) -> int:
+    """``shepherd learning proposals …`` —— 证据化学习提案的本地运维入口。
+
+    设计 · Design: docs/design/learning-review-evidence.md §9.4 / §十一 M5。
+
+    只读写本地 ``memory.db``（**不碰 HTTP**），且**不改任何长期资产**：
+
+    - ``list [--profile P] [--status S] [--json]``
+      列出本档案的提案（按 ``updated_at`` 倒序）。
+    - ``show <id> [--json]``
+      一条提案 + 全部事件（只读）。
+    - ``decide <id> --accept|--edit|--reject|--defer [--note TEXT]``
+      **只记决定**（写事件 + 改状态），不写记忆 / 技能 / KB；``--edit`` 用
+      ``--note`` 写编辑后的内容摘要（只记摘要，不覆盖原主张）。
+    - ``mark-applied <id> [--note TEXT]``
+      记录建议已被**既有通道**落盘 / 检查真的被跑了（``applied`` 事件）。
+    - ``outcome <id> --recurred|--not-recurred [--note TEXT]``
+      记录后续同类任务复现 / 未复现（``outcome_recorded`` 事件，可重复记）。
+    - ``recheck <id>``
+      按 ``recheck_condition`` 判定到期 / 重验（``rechecked`` 事件）。
+
+    退出码 · Exit codes: 0 成功 / 1 未命中、库不可读 / 2 参数非法。
+    只读命令在库或表不存在时**不建库、不建表**（报告空读面）。
+    """
+    from .learning import evidence_review as er
+    from .learning import proposal_store as ps
+    from .learning.profile_scope import ProfileScopeError
+    from .locales import LocaleManager
+
+    lm = LocaleManager()
+    action = getattr(args, "learning_action", None)
+    sub = getattr(args, "proposals_action", None)
+    if action != "proposals" or sub not in (
+        "list", "show", "decide", "mark-applied", "outcome", "recheck"
+    ):
+        print(f"Error: {lm.t('learning.cli_usage')}", file=sys.stderr)
+        return 2
+
+    profile = (
+        getattr(args, "profile", None) or os.environ.get("SHEPHERD_PROFILE") or ""
+    ).strip()
+    if not profile:
+        print(f"Error: {lm.t('learning.cli_profile_required')}", file=sys.stderr)
+        return 2
+
+    db_path = get_memory_db_path()
+    who = _operator_identity()
+
+    import sqlite3 as _sqlite3
+
+    try:
+        # ── list ──
+        if sub == "list":
+            rows: list = []
+            if _sqlite_table_exists(db_path, "learning_proposals"):
+                rows = ps.list_proposals(
+                    profile,
+                    status=(getattr(args, "status", "") or "").strip(),
+                    limit=100,
+                    db_path=db_path,
+                )
+            if getattr(args, "as_json", False):
+                print(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+                return 0
+            if not rows:
+                print(lm.t("learning.cli_no_proposals"))
+                return 0
+            status_label = (getattr(args, "status", "") or "").strip() or "*"
+            print(
+                lm.t(
+                    "learning.cli_list_header",
+                    profile=profile,
+                    status=status_label,
+                    count=len(rows),
+                )
+            )
+            for row in rows:
+                print(
+                    f"  #{row['id']}  [{row['status']}]"
+                    f"  {row['destination']}/{row['action']}"
+                    f"  score={row['value_score']}  {row['claim_text']}"
+                )
+            return 0
+
+        # ── show ──
+        if sub == "show":
+            row = None
+            if _sqlite_table_exists(db_path, "learning_proposals"):
+                row = ps.get_proposal(profile, args.proposal_id, db_path=db_path)
+            if row is None:
+                print(
+                    f"Error: {lm.t('learning.cli_not_found', id=args.proposal_id)}",
+                    file=sys.stderr,
+                )
+                return 1
+            events = ps.list_events(profile, args.proposal_id, db_path=db_path)
+            if getattr(args, "as_json", False):
+                print(
+                    json.dumps(
+                        {"proposal": row, "events": events},
+                        ensure_ascii=False,
+                        indent=2,
+                        default=str,
+                    )
+                )
+                return 0
+            print(lm.t("learning.cli_show_header", id=row["id"]))
+            print(f"  status={row['status']}  destination={row['destination']}")
+            print(f"  action={row['action']}  verification={row['verification']}")
+            print(f"  claim={row['claim_text']}")
+            print(f"  rationale={row['rationale']}")
+            print(f"  target_ref={row['target_ref']}  value_score={row['value_score']}")
+            print(lm.t("learning.cli_events_header", count=len(events)))
+            for event in events:
+                print(
+                    f"  {event.get('event_type')}  actor={event.get('actor') or '-'}"
+                    f"  at={event.get('created_at')}"
+                )
+            return 0
+
+        # ── decide（只记决定，不改任何资产）──
+        if sub == "decide":
+            decision = str(getattr(args, "decision", "") or "").strip()
+            note = (getattr(args, "note", "") or "").strip()
+            if decision == "edit" and not note:
+                print(
+                    f"Error: {lm.t('learning.cli_edit_requires_note')}", file=sys.stderr
+                )
+                return 2
+            edited_digest = ""
+            if decision == "edit":
+                import hashlib
+
+                edited_digest = hashlib.sha256(note.encode("utf-8")).hexdigest()[:16]
+            row = ps.decide(
+                profile,
+                args.proposal_id,
+                decision,
+                note=note,
+                actor=who,
+                edited_digest=edited_digest,
+                db_path=db_path,
+            )
+            print(lm.t("learning.cli_decided", id=row["id"], status=row["status"]))
+            return 0
+
+        # ── mark-applied ──
+        if sub == "mark-applied":
+            ps.mark_applied(
+                profile,
+                args.proposal_id,
+                actor=who,
+                note=(getattr(args, "note", "") or "").strip(),
+                db_path=db_path,
+            )
+            print(lm.t("learning.cli_applied", id=args.proposal_id))
+            return 0
+
+        # ── outcome ──
+        if sub == "outcome":
+            recurred = bool(getattr(args, "recurred", False))
+            ps.record_outcome(
+                profile,
+                args.proposal_id,
+                recurred=recurred,
+                note=(getattr(args, "note", "") or "").strip(),
+                actor=who,
+                db_path=db_path,
+            )
+            print(
+                lm.t(
+                    "learning.cli_outcome",
+                    id=args.proposal_id,
+                    recurred="true" if recurred else "false",
+                )
+            )
+            return 0
+
+        # ── recheck ──
+        outcome = er.recheck(
+            profile, args.proposal_id, actor=who, db_path=db_path
+        )
+        print(
+            lm.t(
+                "learning.cli_recheck",
+                id=args.proposal_id,
+                result=str(outcome.get("result") or "-"),
+                status=str(outcome.get("status") or "-"),
+            )
+        )
+        return 0
+    except LookupError:
+        print(
+            f"Error: {lm.t('learning.cli_not_found', id=getattr(args, 'proposal_id', '?'))}",
+            file=sys.stderr,
+        )
+        return 1
+    except ProfileScopeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except _sqlite3.Error as exc:
+        print(f"Error: [learning_proposals_unreadable] {exc}", file=sys.stderr)
+        return 1
+
+
 def _handle_subcommand(args) -> int | None:
     """Handle subcommands that don't need the agent event loop.
 
@@ -4697,6 +4987,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_workspace(args)
     if args.command == "approval":
         return _handle_approval(args)
+    if args.command == "learning":
+        return _handle_learning(args)
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli

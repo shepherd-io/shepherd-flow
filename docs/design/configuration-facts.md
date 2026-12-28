@@ -6,8 +6,8 @@
 
 ## 摘要
 
-- 扫描文件: 386（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 152（有消费者 142 / 死键 10）
+- 扫描文件: 387（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 登记键: 157（有消费者 147 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -48,6 +48,11 @@
 | `deployment.knock.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6782 | startup | human | gateway 内 knock 轮询线程开关（缺省开）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
 | `deployment.knock.poll_interval` | int | 30 | src/shepherd/gateway/run_feishu.py:6788 | startup | human | knock 轮询间隔秒数（缺省 30）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
 | `deployment.learning_review.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6399 | live | agent | 整块学习复盘开关（缺省开）；gateway/run_feishu.py 启动时读，learning_task 循环见 false 则不跑 |
+| `deployment.learning_review.evidence.enabled` | bool | false | src/shepherd/learning/evidence_wiring.py:128, src/shepherd/learning/evidence_wiring.py:164 | live | agent | 证据化学习决策开关（缺省关）；evidence_wiring.load_settings 每次经 load_feature_flag 读 ⇒ 关 ⇒ Step 2.7 一步不跑、不读额外数据 |
+| `deployment.learning_review.evidence.max_suggestions_per_tick` | int | 3 | src/shepherd/learning/evidence_wiring.py:132 | live | agent | 每 tick 最多几提案进收件箱（缺省 3）；evidence_wiring.run_evidence_step 读 |
+| `deployment.learning_review.evidence.min_observations` | int | 2 | src/shepherd/learning/evidence_wiring.py:138 | live | agent | repeated_failure 独立观测门槛（缺省 2；下限 1，不设零门槛）；evidence_wiring 读 |
+| `deployment.learning_review.evidence.provisional_ttl_days` | int | 30 | src/shepherd/learning/evidence_wiring.py:144 | live | agent | provisional 默认有效期天数（缺省 30）；evidence_wiring 传 review_claim 的 ttl_days |
+| `deployment.learning_review.evidence.recheck_default_days` | int | 30 | src/shepherd/learning/evidence_wiring.py:150 | live | agent | 复查找不到具体条件时的缺省 TTL 天数（缺省 30）；evidence_wiring 读 |
 | `deployment.learning_review.inject_insights` | bool | true | src/shepherd/gateway/run_feishu.py:2832, src/shepherd/gateway/run_feishu.py:6405 | live | agent | 复盘结论入收件箱开关（缺省开）；关 ⇒ 不写收件箱/不产出注入段 |
 | `deployment.learning_review.inject_top_n` | int | 3 | src/shepherd/gateway/run_feishu.py:2834 | live | agent | 结论回注条数上限（缺省 3）；只影响回注侧截断，写入侧始终有界落库 |
 | `deployment.learning_review.new_session_threshold` | int | 3 | src/shepherd/gateway/run_feishu.py:6400 | live | agent | 个人复盘触发阈值（缺省 3；<=0 关掉阈值层）；learning_task.decide_review 读 |
