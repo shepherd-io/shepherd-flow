@@ -1742,11 +1742,22 @@ def _strip_quotes(text: str) -> str:
     return _QUOTE_SPAN.sub(" ", text)
 
 
-def _split_segments(command: str) -> list[str]:
-    """引号感知的命令段切分 · Quote-aware split on ``&&`` / ``||`` / ``;`` / ``|`` / newline（cd 跨段持续生效）。"""
-    segs: list[str] = []
+def _split_shell_segments(
+    command: str, *, redirect_aware: bool = False,
+) -> list[tuple[Optional[str], str]]:
+    """引号感知的命令段切分（+ 每段之前的操作符）· Quote-aware split with per-segment operator.
+
+    切分符：``&&`` · ``||`` · ``;`` · ``|`` · 换行 · 单个 ``&``（``cd`` 跨段持续生效）。
+    返回 ``[(段前操作符, 段), …]``：首段的操作符是 ``None``。
+
+    ``redirect_aware=True`` 时**重定向里的 ``&`` 不是分隔符**（#170）：``2>&1`` /
+    ``>&2`` / ``&> file`` 留在段内（shell 语义），``|&`` 算一个管道符。默认 ``False``
+    保持既有归一化输出不变（被审批模式键复用 · §4.5 ③）。
+    """
+    pairs: list[tuple[Optional[str], str]] = []
     buf: list[str] = []
     quote: Optional[str] = None
+    op: Optional[str] = None
     i, n = 0, len(command)
     while i < n:
         ch = command[i]
@@ -1755,27 +1766,52 @@ def _split_segments(command: str) -> list[str]:
             if ch == quote:
                 quote = None
             i += 1
-        elif ch in "'\"":
+            continue
+        if ch in "'\"":
             quote = ch
             buf.append(ch)
             i += 1
-        elif command.startswith(("&&", "||"), i):
-            segs.append("".join(buf).strip())
-            buf, i = [], i + 2
-        elif ch in ";|\n":
-            segs.append("".join(buf).strip())
-            buf, i = [], i + 1
+            continue
+        sep: Optional[str] = None
+        width = 1
+        if command.startswith("&&", i):
+            sep, width = "&&", 2
+        elif command.startswith("||", i):
+            sep, width = "||", 2
+        elif ch == "|":
+            sep = "|"
+            if redirect_aware and i + 1 < n and command[i + 1] == "&":
+                width = 2                               # ``|&``：管道 + stderr
+        elif ch in ";\n":
+            sep = ch
         elif ch == "&":
-            # 单个 ``&`` 也是命令分隔符（``cmd & other``）；``&&`` 已在上面处理
-            segs.append("".join(buf).strip())
-            buf, i = [], i + 1
-        else:
-            buf.append(ch)
-            i += 1
+            if redirect_aware:
+                prev = command[i - 1] if i > 0 else ""
+                nxt = command[i + 1] if i + 1 < n else ""
+                if prev == ">" or nxt == ">":
+                    buf.append(ch)                      # ``2>&1`` / ``>&2`` / ``&> file``
+                    i += 1
+                    continue
+            sep = "&"
+        if sep is not None:
+            text = "".join(buf).strip()
+            if text:
+                pairs.append((op, text))
+            buf = []
+            op = sep
+            i += width
+            continue
+        buf.append(ch)
+        i += 1
     tail = "".join(buf).strip()
-    if tail or not segs:
-        segs.append(tail)
-    return [s for s in segs if s]
+    if tail:
+        pairs.append((op, tail))
+    return pairs
+
+
+def _split_segments(command: str) -> list[str]:
+    """引号感知的命令段切分 · Quote-aware split on ``&&`` / ``||`` / ``;`` / ``|`` / newline（cd 跨段持续生效）。"""
+    return [seg for _op, seg in _split_shell_segments(command)]
 
 
 def _segment_verb(seg: str) -> Optional[str]:
@@ -2287,6 +2323,10 @@ def _split_heredoc_units(command: str) -> list[tuple[str, Optional[str], bool]]:
     正文文本 ≠ 实际执行的源码 —— 这样的 heredoc 不能作为只读证明的输入。
     支持 ``<<'PY'``（单/双引号）· ``<<-PY``（正文允许前导 tab）· ``<<PY``。
     未闭合的 heredoc ⇒ 正文取到命令末尾（内容照样交给分类器，不吞证据）。
+
+    #170：marker **之后**的文本仍是这条命令的一部分（``<<'PY' 2>&1 | tail -5``、
+    ``<<'PY' > out.txt``）。只摘 marker、保留尾文本 —— 否则尾部的写重定向 / 管道会被
+    静默丢掉，只读证明就会给一条真正在写文件的命令开绿灯（fail-open）。
     """
     lines = command.split("\n")
     units: list[tuple[str, Optional[str], bool]] = []
@@ -2299,7 +2339,8 @@ def _split_heredoc_units(command: str) -> list[tuple[str, Optional[str], bool]]:
             buf.append(line)
             i += 1
             continue
-        buf.append(line[: m.start()])                 # 头行只留 marker 之前的部分
+        trailing = line[m.end():]                     # marker 之后的尾文本同样是命令
+        buf.append(line[: m.start()] + trailing)      # （同一行，不能断开：``| tail`` 是管道）
         strip_tabs = line[m.start(): m.start() + 3] == "<<-"
         delim = m.group("delim")
         expanded = m.group("q") == ""                 # 未加引号 ⇒ shell 会展开
@@ -2347,8 +2388,19 @@ def _literal_stdin_source(seg: str) -> str:
     return ""
 
 
-def _has_shell_write_redirect(seg: str) -> bool:
-    """段内是否有**未加引号**的写重定向（``>`` / ``>>``）· Unquoted write redirect."""
+def _write_redirect_targets(seg: str) -> list[str]:
+    """段内**未加引号**的写重定向目标 · Unquoted write-redirect targets.
+
+    只把「真的会落盘」的重定向算写（#170）：
+
+    - ``> /dev/null`` / ``2> /dev/null`` / ``&> /dev/null`` —— 丢弃输出，不落盘；
+    - ``2>&1`` / ``>&2`` / ``2>&-`` / ``>&-`` —— 文件描述符复制 / 关闭，不落盘；
+    - 其余 ``> file`` / ``>> file`` / ``>& file`` ⇒ 写目标。
+
+    返回**写目标列表**（空列表 = 没有写重定向）。畸形 / 空目标（如 ``> >(cmd)``）
+    记为空串，调用方照样按「有写」处理（fail-closed）。
+    """
+    targets: list[str] = []
     quote: Optional[str] = None
     i, n = 0, len(seg)
     while i < n:
@@ -2356,12 +2408,46 @@ def _has_shell_write_redirect(seg: str) -> bool:
         if quote:
             if ch == quote:
                 quote = None
-        elif ch in "'\"":
+            i += 1
+            continue
+        if ch in "'\"":
             quote = ch
-        elif ch == ">":
-            return True
-        i += 1
-    return False
+            i += 1
+            continue
+        if ch != ">":
+            i += 1
+            continue
+        j = i + 1
+        while j < n and seg[j] == ">":                # ``>>`` / ``>>>``（后者语法非法，同样按写）
+            j += 1
+        while j < n and seg[j] in " \t":
+            j += 1
+        if j < n and seg[j] == "&":
+            k = j + 1
+            while k < n and seg[k] in " \t":
+                k += 1
+            m = re.match(r"\d+|-", seg[k:])
+            if m and (k + m.end() >= n or seg[k + m.end()] in " \t;|&<>\"'"):
+                i = k + m.end()                       # ``2>&1`` / ``>&2`` / ``>&-``：描述符操作
+                continue
+            j = k                                     # ``>& file``：写到文件
+        start = j
+        while j < n and seg[j] not in " \t;|&<>\"'`":
+            j += 1
+        target = seg[start:j]
+        if target != "/dev/null":
+            targets.append(target)
+        i = max(j, i + 1)
+    return targets
+
+
+def _has_shell_write_redirect(seg: str) -> bool:
+    """段内是否有**会落盘**的写重定向 · Does the segment write to a file?
+
+    ``/dev/null``（丢弃输出）与 ``2>&1`` / ``>&2``（文件描述符操作）不算写（#170）；
+    其余 ``>`` / ``>>`` / ``>& file`` 仍算写。
+    """
+    return bool(_write_redirect_targets(seg))
 
 
 def _has_shell_expansion(seg: str) -> bool:
@@ -2386,43 +2472,138 @@ def _has_shell_expansion(seg: str) -> bool:
     return False
 
 
+#: 只读的管道下游消费者（v4.2 · #170）· Read-only pipeline consumers
+#: 紧跟代码执行段之后的 ``| <verb>`` 只影响 stdout 的**呈现**，不落盘 —— 这类惯用写法
+#: （``python3 -c '…' 2>&1 | tail -40``）此前整条命令被 ``_code_exec_single_unit`` 否掉。
+#: 白名单之外（``tee`` / ``sed -i`` / 另一个解释器 …）一律不认。
+_READ_ONLY_PIPE_VERBS = frozenset({
+    "head", "tail", "wc", "cat", "cut", "tr", "sort", "nl", "rev", "fold", "column",
+    "grep",
+})
+
+#: ``cd <dir>`` 前缀之后允许的操作符 · Operators allowed after a neutral ``cd`` prefix
+_CD_PREFIX_FOLLOW_OPS = frozenset({"&&", ";", "\n"})
+
+
+def _split_segments_with_ops(command: str) -> list[tuple[Optional[str], str]]:
+    """引号感知的段切分 + 每段之前的操作符 · Quote-aware split with per-segment operator.
+
+    与 :func:`_split_segments` 同一套规则，多回答一件事：这一段是被什么分隔符带出来的
+    （``None``（首段）/ ``|`` / ``&&`` / ``||`` / ``;`` / ``\\n`` / ``&``），并且
+    **重定向里的 ``&`` 不算分隔符**（``2>&1`` / ``>&2`` / ``&> file`` 留在段内 ·
+    ``redirect_aware``）。``_split_segments`` 默认不认重定向 —— 它的归一化输出被审批
+    模式键复用，不能顺手改。
+    """
+    return _split_shell_segments(command, redirect_aware=True)
+
+
+def _is_neutral_cd_prefix(seg: str) -> bool:
+    """段是否只是「切目录」的**中性前缀**（``cd <dir>`` / ``pushd <dir>``）· Neutral cd.
+
+    中性 = 不改文件、不含 shell 展开、无重定向、只有一个目录操作数。它为后面的相对路径
+    提供 cwd —— ``cd ~/.shepherd/data && python3 -c '…'`` 是最常见的写法，
+    不该把只读证明挡在门外（#170）。
+    """
+    if _has_shell_expansion(seg) or _has_shell_write_redirect(seg):
+        return False
+    toks = _unit_tokens(seg)
+    if not toks:
+        return False
+    i = 0
+    while i < len(toks) and toks[i] in _CMD_PREFIX_WORDS:
+        i += 1
+    if i >= len(toks):
+        return False
+    if os.path.basename(toks[i]) not in ("cd", "pushd"):
+        return False
+    rest = toks[i + 1:]
+    return len(rest) == 1 and not rest[0].startswith("-")
+
+
+def _is_read_only_pipeline_consumer(seg: str) -> bool:
+    """段是否是**只读**的管道下游消费者（``| tail -40`` / ``| head -3`` / ``| wc -l``）.
+
+    只认 :data:`_READ_ONLY_PIPE_VERBS` 里的过滤器词，且不得含 shell 展开、写重定向或
+    会落盘的输出选项（``sort -o file``）。
+    """
+    if _has_shell_expansion(seg) or _has_shell_write_redirect(seg):
+        return False
+    toks = _unit_tokens(seg)
+    if not toks:
+        return False
+    i = 0
+    while i < len(toks) and toks[i] in _CMD_PREFIX_WORDS:
+        i += 1
+    if i >= len(toks):
+        return False
+    verb = os.path.basename(toks[i])
+    if verb not in _READ_ONLY_PIPE_VERBS:
+        return False
+    if verb == "sort":
+        for tok in toks[i + 1:]:
+            if tok in ("-o", "--output") or tok.startswith("--output="):
+                return False
+            if tok.startswith("-") and not tok.startswith("--") and "o" in tok[1:]:
+                return False
+    return True
+
+
 def _code_exec_single_unit(command: str) -> bool:
-    """整条命令是否只有「一次代码执行 + 可选的 stdin 字面量生产者」.
+    """整条命令是否只有「一次代码执行」+ 不落盘的中性壳层写法（#170）.
 
     只读放行必须作用在**整条命令**上：``python3 -c '<只读>' ; rm -rf <保护目录>``
     里，源码本身是只读的，但 shell 后半段是写 —— 不能因为前半段能证明就放行。
-    因此只允许：
-    - 一个解释器调用段（``-c`` / heredoc / ``-``）；
-    - 它前面最多一个 ``echo`` / ``printf`` 字面量生产者（``echo … | python3 -``）。
 
-    其他任何段（``rm`` / ``touch`` / ``tee`` / ``cd`` …）或写重定向 ⇒ 不满足，
-    调用方回落到旧的文本兜底（命中保护范围就拦）。
+    允许的壳层写法（都不落盘，只影响 cwd / stdin / stdout）：
+
+    - 一个解释器调用段（``-c`` / heredoc / ``-``）；
+    - 它前面最多一个 ``echo`` / ``printf`` 字面量生产者（``echo … | python3 -``）；
+    - 最前面一个中性的 ``cd <dir> &&`` 前缀（``cd dir && python3 -c …``）；
+    - 后面若干**只读**管道消费者（``| tail -40`` / ``| head -3`` / ``| wc -l`` …）；
+    - 不落盘的重定向（``> /dev/null``）与文件描述符操作（``2>&1`` / ``>&2``）。
+
+    其他任何段（``rm`` / ``touch`` / ``tee`` / ``sed -i`` …）、写重定向（``> <文件>``）、
+    ``nohup``、第二个代码执行 ⇒ 不满足，调用方回落到 ``unknown``（命中保护范围就拦）。
     """
     for head, body, expanded in _split_heredoc_units(command):
-        segs = _split_segments(head)
-        exec_count = 0
-        for pos, seg in enumerate(segs):
-            if _has_shell_write_redirect(seg):
+        pairs = _split_segments_with_ops(head)
+        exec_idx: Optional[int] = None
+        for idx, (_op, seg) in enumerate(pairs):
+            toks = _unit_tokens(seg)
+            if toks is None:
                 return False
             if re.search(r"(?:^|\s)nohup\s", seg):
                 # ``nohup`` 默认会把 stdout 写进 nohup.out —— 只读代码也可能落一个文件
                 return False
-            toks = _unit_tokens(seg)
-            if toks is None:
+            if _interp_invocation(toks) is None and _other_exec_invocation(toks) is None:
+                continue
+            if exec_idx is not None:
+                return False                       # 两次代码执行 ⇒ 只读证明只覆盖一次
+            if _has_shell_expansion(seg) or _has_shell_write_redirect(seg):
+                # ``python3 -c "print('$X')"``：双引号/裸参数里的 $ 会被 shell 先展开，
+                # 源码 ≠ 实际执行内容 ⇒ 不能证明只读；写重定向同样不认
                 return False
-            if _interp_invocation(toks) is not None or _other_exec_invocation(toks) is not None:
-                if _has_shell_expansion(seg):
-                    # ``python3 -c "print('$X')"``：双引号/裸参数里的 $ 会被
-                    # shell 先展开，源码 ≠ 实际执行内容 ⇒ 不能证明只读
+            exec_idx = idx
+        if exec_idx is None:
+            return False
+        for idx in range(exec_idx):
+            _op, seg = pairs[idx]
+            if idx == 0 and _is_neutral_cd_prefix(seg):
+                if pairs[idx + 1][0] not in _CD_PREFIX_FOLLOW_OPS:
                     return False
-                exec_count += 1
                 continue
-            # 允许管道上游的纯字面量生产者（且必须紧邻解释器段）
-            if pos + 1 < len(segs) and _literal_stdin_source(seg):
+            # 允许管道上游的纯字面量生产者（且必须紧邻解释器段并由管道相连）
+            if (
+                idx == exec_idx - 1
+                and pairs[exec_idx][0] == "|"
+                and _literal_stdin_source(seg)
+            ):
                 continue
             return False
-        if exec_count != 1:
-            return False
+        for idx in range(exec_idx + 1, len(pairs)):
+            op, seg = pairs[idx]
+            if op != "|" or not _is_read_only_pipeline_consumer(seg):
+                return False
         if body is not None and expanded:
             # 未加引号的 heredoc 会被 shell 展开（含转义处理）：正文 ≠ 实际源码，
             # 一律不用于只读证明；需要放行请用 ``<<'PY'``。
@@ -2616,7 +2797,24 @@ _ALLOWED_CALL_ATTRS = frozenset({
 })
 
 #: 允许的**函数调用**（裸名字）· Allowed bare-name calls
-_ALLOWED_CALL_NAMES = frozenset({"print"})
+#: #170：除 ``print`` 外补一批**纯函数**（无 I/O、无副作用）—— 只读查询的常见收尾
+#: （``len(rows)`` / ``sorted(…)`` / ``dict(row)`` / ``enumerate(rows)`` …）。
+#: 仍然不放：``range`` / ``input`` / ``open`` / ``type`` / ``getattr`` / ``eval`` /
+#: ``exec`` / ``__import__`` / 任何库调用。
+_ALLOWED_CALL_NAMES = frozenset({
+    "print", "len", "str", "int", "float", "bool", "repr", "list", "tuple", "dict",
+    "set", "frozenset", "sorted", "reversed", "enumerate", "zip", "min", "max",
+    "sum", "any", "all", "round", "isinstance",
+})
+
+#: 纯方法（无 I/O、无副作用；接收者过白名单即可）· Pure method attributes
+#: sqlite3.Row 的 ``keys()`` · ``dict`` 的 ``get/items/values/keys`` · 字符串变换。
+#: 与连接方法（:data:`_ALLOWED_CALL_ATTRS`）分开：那些还要求接收者是只读连接 / 游标。
+_PURE_METHOD_ATTRS = frozenset({
+    "keys", "items", "values", "get", "split", "splitlines", "strip", "lstrip",
+    "rstrip", "join", "replace", "startswith", "endswith", "lower", "upper",
+    "format", "count", "find", "index", "zfill", "title", "center",
+})
 
 
 @dataclass
@@ -2813,11 +3011,17 @@ def _ce_root_name(node: ast.expr) -> str:
 
 
 def _ce_value_ok(node: ast.expr, state: _CodeExecState) -> bool:
-    """值表达式白名单（字面量 / 已绑定名字 / 常量容器 / 只读调用链）."""
+    """值表达式白名单（字面量 / 已绑定名字 / 纯表达式 / 常量容器 / 只读调用链）.
+
+    #170 扩到**纯表达式**（只读值的读取与变换，无 I/O 无副作用）：下标 / 切片、
+    一元与二元运算、比较 / 布尔组合、推导式。仍然是正向证明：任何一类不在名单里的
+    节点（属性访问 / lambda / 推导式里的 ``async`` …）⇒ ``False`` ⇒ ``unknown``。
+    """
     if isinstance(node, ast.Constant):
         return True
     if isinstance(node, ast.Name):
-        return node.id in state.kinds
+        # 已绑定的名字；或纯函数本身被当值用（``sorted(rows, key=str)``）
+        return node.id in state.kinds or node.id in _ALLOWED_CALL_NAMES
     if isinstance(node, (ast.Tuple, ast.List)):
         return all(_ce_value_ok(e, state) for e in node.elts)
     if isinstance(node, ast.Dict):
@@ -2826,6 +3030,40 @@ def _ce_value_ok(node: ast.expr, state: _CodeExecState) -> bool:
         return all(_ce_value_ok(k, state) for k in node.keys if k is not None) and all(
             _ce_value_ok(v, state) for v in node.values
         )
+    if isinstance(node, ast.Subscript):
+        return _ce_value_ok(node.value, state) and _ce_value_ok(node.slice, state)
+    if isinstance(node, ast.Slice):
+        return all(
+            p is None or _ce_value_ok(p, state)
+            for p in (node.lower, node.upper, node.step)
+        )
+    if isinstance(node, ast.UnaryOp):
+        return isinstance(node.op, (ast.UAdd, ast.USub, ast.Not, ast.Invert)) and (
+            _ce_value_ok(node.operand, state)
+        )
+    if isinstance(node, ast.BinOp):
+        if not isinstance(node.op, (
+            ast.Add, ast.Sub, ast.Mult, ast.Mod, ast.FloorDiv, ast.Div,
+            ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift,
+        )):
+            return False
+        return _ce_value_ok(node.left, state) and _ce_value_ok(node.right, state)
+    if isinstance(node, ast.Compare):
+        if not all(
+            isinstance(o, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+                           ast.In, ast.NotIn, ast.Is, ast.IsNot))
+            for o in node.ops
+        ):
+            return False
+        return _ce_value_ok(node.left, state) and all(
+            _ce_value_ok(c, state) for c in node.comparators
+        )
+    if isinstance(node, ast.BoolOp):
+        return isinstance(node.op, (ast.And, ast.Or)) and all(
+            _ce_value_ok(v, state) for v in node.values
+        )
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        return _ce_comprehension_ok(node.generators, node.elt, state)
     if isinstance(node, ast.Call):
         return _ce_call_ok(node, state)
     if isinstance(node, ast.JoinedStr):
@@ -2844,6 +3082,32 @@ def _ce_value_ok(node: ast.expr, state: _CodeExecState) -> bool:
     return False
 
 
+def _ce_comprehension_ok(
+    generators: list[ast.comprehension], elt: ast.expr, state: _CodeExecState,
+) -> bool:
+    """推导式（``[r[0] for r in rows]``）：可迭代表达式与元素表达式都过白名单.
+
+    绑定名只在**状态副本**里生效 —— 推导式变量不泄漏回外层
+    （``[x for x in rows]; x.execute(…)`` 不能借绑定的 value 蒙混）。
+    ``async`` 推导式一律证不出来。
+    """
+    child = _CodeExecState(
+        kinds=dict(state.kinds), consts=dict(state.consts),
+        readonly_connect=state.readonly_connect,
+    )
+    for gen in generators:
+        if gen.is_async or not _ce_value_ok(gen.iter, child):
+            return False
+        if not all(_ce_value_ok(cond, child) for cond in gen.ifs):
+            return False
+        if not _ce_bind_target(gen.target, child, "value"):
+            return False
+    ok = _ce_value_ok(elt, child)
+    state.verbs.extend(child.verbs)
+    state.write_hits.extend(child.write_hits)
+    return ok
+
+
 def _ce_call_ok(node: ast.Call, state: _CodeExecState) -> bool:
     """调用白名单 · Call whitelist（``print`` / ``sqlite3.connect`` / 连接方法链）.
 
@@ -2853,13 +3117,27 @@ def _ce_call_ok(node: ast.Call, state: _CodeExecState) -> bool:
     if isinstance(node.func, ast.Name):
         if node.func.id not in _ALLOWED_CALL_NAMES:
             return False
-        return not node.keywords and all(_ce_value_ok(a, state) for a in node.args)
+        if any(kw.arg is None for kw in node.keywords):        # **kwargs ⇒ 证不出来
+            return False
+        return all(_ce_value_ok(a, state) for a in node.args) and all(
+            _ce_value_ok(kw.value, state) for kw in node.keywords
+        )
     if not isinstance(node.func, ast.Attribute):
         return False
     attr = node.func.attr
+    receiver = node.func.value
+    if _ce_is_expanduser(node):
+        # ``os.path.expanduser("~/…")`` 是纯字符串变换（常量折叠里已放行，这里补表达式位置）
+        return not node.keywords and len(node.args) == 1 and _ce_value_ok(node.args[0], state)
+    if attr in _PURE_METHOD_ATTRS:
+        # 纯方法（``rows[0].keys()`` / ``x.split(",")``）：接收者与实参都过白名单即可
+        if any(kw.arg is None for kw in node.keywords):
+            return False
+        return _ce_value_ok(receiver, state) and all(
+            _ce_value_ok(a, state) for a in node.args
+        ) and all(_ce_value_ok(kw.value, state) for kw in node.keywords)
     if attr not in _ALLOWED_CALL_ATTRS:
         return False
-    receiver = node.func.value
     if attr == "connect":
         # 只认 ``sqlite3.connect``，而且**必须是只读 URI** —— 普通 connect
         # 在表达式里（如 ``print(sqlite3.connect(...))``）同样可能打开可写库，
@@ -2979,12 +3257,15 @@ def _ce_exc_type_ok(node: ast.expr) -> bool:
 
 
 def _ce_for_iter_ok(node: ast.expr, state: _CodeExecState) -> bool:
-    """``for … in`` 的可迭代对象：只读查询结果（execute 调用链或已绑定的游标/值）."""
+    """``for … in`` 的可迭代对象：只读查询结果（execute 调用链或已绑定的游标/值）.
+
+    #170：切片 / 推导式这类纯值表达式同样可迭代（``for r in rows[:5]:``）。
+    """
     if isinstance(node, ast.Name):
         return state.kinds.get(node.id) in ("cursor", "value")
     if isinstance(node, ast.Call):
         return _ce_call_ok(node, state)
-    return False
+    return _ce_value_ok(node, state)
 
 
 def _ce_with_ok(st: ast.stmt, state: _CodeExecState) -> bool:
@@ -3014,10 +3295,11 @@ def _ce_with_ok(st: ast.stmt, state: _CodeExecState) -> bool:
 
 
 def _ce_stmt_ok(st: ast.stmt, state: _CodeExecState) -> bool:
-    """语句白名单（v4.1 · #215 扩到惯用只读形态）.
+    """语句白名单（v4.1 · #215 扩到惯用只读形态 · #170 补纯表达式）.
 
-    允许：``import sqlite3/os`` · 赋值 · 调用表达式 · ``for``（遍历只读结果）·
-    ``with``（只读连接/游标）· ``try``（分支照过同一白名单）。
+    允许：``import sqlite3/os`` · 赋值 · 表达式语句（纯表达式白名单，见
+    :func:`_ce_value_ok`）· ``for``（遍历只读结果）· ``with``（只读连接/游标）·
+    ``try``（分支照过同一白名单）。
     **不放宽**：``if`` / ``def`` / ``class`` / ``lambda`` / 动态调用（``exec``/``eval``/
     ``__import__``/``getattr``）一律证不出来 ⇒ ``unknown``。
     """
@@ -3026,7 +3308,7 @@ def _ce_stmt_ok(st: ast.stmt, state: _CodeExecState) -> bool:
     if isinstance(st, ast.Assign):
         return _ce_assign_ok(st, state)
     if isinstance(st, ast.Expr):
-        return isinstance(st.value, ast.Call) and _ce_call_ok(st.value, state)
+        return _ce_value_ok(st.value, state)
     if isinstance(st, ast.For):
         if not _ce_for_iter_ok(st.iter, state):
             return False
