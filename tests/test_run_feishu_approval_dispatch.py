@@ -127,7 +127,7 @@ class _FakeEngine:
     def get(self, approval_id):
         return self._req
 
-    async def resolve(self, approval_id, decision, decided_by="", decided_by_name=""):
+    async def resolve(self, approval_id, decision, decided_by="", decided_by_name="", **kwargs):
         self.resolved.append((approval_id, decision, decided_by, decided_by_name))
         if self._req is not None and self._req.id == approval_id:
             self._req.status = "approved" if decision == "approve" else "rejected"

@@ -1,0 +1,39 @@
+-- 071: 审批决策人规范人类 uid（#405 M1 · 纯增量列，无回填）
+-- Approval decider · canonical human uid SNAPSHOT next to the machine key
+--
+-- 对应设计：docs/design/approval-identity.md §5.4 / §5.5
+-- 对应代码：src/shepherd/approval/engine.py::SCHEMA_SQL / _ensure_schema_on /
+--           ApprovalRequest.decided_by_uid / ApprovalEngine.resolve(decided_by_uid=…, decided_identity=…)
+--           src/shepherd/approval/decider_identity.py（解析：outcome 全表 / 精确三元组 / 只读）
+--           src/shepherd/identity_store.py（identity_links 只读 active_link_of / canonical_human_uid）
+--           src/shepherd/gateway/run_feishu.py::_resolve_approval_and_notify
+--           src/shepherd/gateway/people_lookup.py::_ledger_name（展示名跟随链接）
+--           src/shepherd/flow/db.py::_RUNTIME_COLUMN_DDL（运行时自愈同构）
+--
+-- requires-table: approval_requests
+--
+-- 为什么需要：
+--   * ``decided_by`` 是**渠道机器键**（飞书 open_id）：路由 / 审计按它精确回查，原样不动。
+--   * 但归属（owner / created_by）需要**规范人类 uid**（IdP / 登录侧那个带 display_name 的
+--     uid）。决策那一刻必须把解析结果落成快照 —— 否则历史决策会随链接变化而漂移、审计
+--     不可复现，也无法按规范 uid 查询。
+--   * 于是再加一列 ``decided_by_uid``：双键并存（机器键不变 + 规范 uid 快照）。
+--
+-- 口径：
+--   * ``decided_by_uid TEXT NOT NULL DEFAULT ''``；空串 = 未解析 / 机器键 / 歧义
+--     （fail closed：证据不足不得据此铸造归属）。
+--   * **不猜、不回填**：老行（本列之前决策的）留空，读侧需要时按 decided_by 现解析。
+--   * 决策时写，**永不改**（同 decided_by_name 快照）；重复 / 并发决策不覆盖
+--     （``UPDATE … WHERE id = ? AND status = 'pending'`` + rowcount 检查）。
+--   * 无 CHECK、无索引：uid 形状由解析层（canonical_human_uid）保证。
+--
+-- 与 runtime.db 的关系：本迁移属于 flow.db 载体（approval_requests 与 flow.db 同库）。
+-- 生产 flow.db 不跑 MigrationRunner，运行时由 flow/db.py::ensure_schema() 自愈：
+-- ``_ensure_approval_schema`` 请 approval/engine.py 自愈，``_RUNTIME_COLUMN_DDL`` 里
+-- 登记同名列（老库先 PRAGMA table_info 再 ALTER）。本文件是同一件事的可审阅契约与
+-- repair 基线 —— 改一处要改四处（engine SCHEMA_SQL / _ensure_schema_on / 本文件 /
+-- _RUNTIME_COLUMN_DDL 逐列一致）。
+-- 旧库兼容：ALTER TABLE ADD COLUMN 重复执行会 duplicate column ⇒ 由 MigrationRunner 的
+-- 存在性预检与 flow/db.py 的列检查闸门挡住。
+
+ALTER TABLE approval_requests ADD COLUMN decided_by_uid TEXT NOT NULL DEFAULT '';

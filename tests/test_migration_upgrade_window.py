@@ -132,6 +132,8 @@ REQUIRED_LATEST_COLUMNS = {
     ("avatar_incarnations", "gateway_session_id"),
     # 070 · 0.7.2 · Sprint：项目开关列（off 默认；Sprint 写面 403 sprint_disabled）
     ("projects", "sprint_mode"),
+    # 071 · 0.8.0 · #405 M1：审批决策人规范人类 uid 快照（'' = 未解析 / 机器键 / 歧义）
+    ("approval_requests", "decided_by_uid"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。
@@ -355,6 +357,11 @@ def _assert_seeded_rows_preserved(db_path: str) -> None:
         db_path,
         "SELECT action, decided_by_name FROM approval_requests WHERE id = 'apr-upgrade-1'",
     ) == ("review", "Legacy Approver")
+    # 071：存量审批行升级后 decided_by_uid 为空串（不回填；读侧按 decided_by 现解析）。
+    assert _row(
+        db_path,
+        "SELECT decided_by_uid FROM approval_requests WHERE id = 'apr-upgrade-1'",
+    ) == ("",)
     assert _row(
         db_path,
         "SELECT flow, state FROM issue_flow_bindings WHERE issue_id = 'iss-upgrade-1'",

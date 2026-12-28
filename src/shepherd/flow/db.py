@@ -523,6 +523,12 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #    「表还没建 ⇒ 直接 ADD COLUMN」）。三处同一 DDL：
     #    approvals 的 SCHEMA_SQL / 本行 / ``migrations/043_approval_decided_by_name.sql``。
     ("approval_requests", "decided_by_name", "TEXT NOT NULL DEFAULT ''"),
+    # 071（0.8.0 · #405 · 审批人规范人类 uid 快照：决策时解析到的 canonical uid）。
+    # 空串 = 未解析 / 机器键 / 歧义 —— 老行**不回填**（不按今天的链接改写当时的证据）。
+    # 🔴 表由 ``approval/engine.py`` 建；四处同一 DDL：
+    #    engine SCHEMA_SQL / _ensure_schema_on / 本行 /
+    #    ``migrations/071_approval_decided_by_uid.sql``。
+    ("approval_requests", "decided_by_uid", "TEXT NOT NULL DEFAULT ''"),
     # 032（执行侧自报的工作区标识；存量行默认空串 = 没申报过，读侧如实返回空串）
     ("runs", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
     # 036 · 阶段 3（阶段图的两条非图元数据；存量行默认 = 「无并行批次 / 汇合口径 all」）

@@ -231,6 +231,73 @@ class EnrollmentResult:
     created: bool
 
 
+@dataclass(frozen=True)
+class IdentityLink:
+    """一条显式身份链接（alias → canonical）· One explicit identity link row.
+
+    真源：``docs/design/approval-identity.md`` §四.1。M1 只有只读面
+    （:func:`active_link_of` / :func:`canonical_human_uid`）；写入（link / unlink）
+    由 M3 的 proven platform-admin CLI 负责。
+    """
+
+    link_id: str
+    alias_uid: str
+    canonical_uid: str
+    status: str = "active"
+    created_by: str = ""
+    operator_profile: str = ""
+    reason: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    revoked_at: str = ""
+    revoked_by: str = ""
+    revoked_reason: str = ""
+
+
+@dataclass(frozen=True)
+class CanonicalLookup:
+    """规范人类 uid 的只读查询结果 · Result of :func:`canonical_human_uid`.
+
+    ``outcome`` 取值：
+
+    - ``self``：没有任何 active 链接，``uid`` 原样（``via='self'``）；
+    - ``linked``：跟随 active 链接到 ``canonical_uid``（``via='link'``）；
+    - ``invalid``：链接断 / 成链 / 目标停用或非人类（**fail closed**，不回退 alias）；
+    - ``unavailable``：账本读不动（IO / 缺表）。
+    """
+
+    uid: str
+    via: str
+    link_id: str = ""
+    outcome: str = "self"
+    detail: str = ""
+
+
+def _link_from_row(row: sqlite3.Row) -> IdentityLink:
+    return IdentityLink(
+        link_id=str(row["link_id"] or ""),
+        alias_uid=str(row["alias_uid"] or ""),
+        canonical_uid=str(row["canonical_uid"] or ""),
+        status=str(_row_value(row, "status") or ""),
+        created_by=str(_row_value(row, "created_by") or ""),
+        operator_profile=str(_row_value(row, "operator_profile") or ""),
+        reason=str(_row_value(row, "reason") or ""),
+        created_at=str(_row_value(row, "created_at") or ""),
+        updated_at=str(_row_value(row, "updated_at") or ""),
+        revoked_at=str(_row_value(row, "revoked_at") or ""),
+        revoked_by=str(_row_value(row, "revoked_by") or ""),
+        revoked_reason=str(_row_value(row, "revoked_reason") or ""),
+    )
+
+
+def _lookup_uid(value: Any) -> str:
+    """归一化查询用 uid；形状不合格 ⇒ 空串（不抛错，按「查不到链接」处理）。"""
+    try:
+        return identity.normalize_uid(value)
+    except identity.IdentityError:
+        return ""
+
+
 def _identity_from_row(row: sqlite3.Row) -> Identity:
     return Identity(
         uid=row["uid"],
@@ -352,6 +419,134 @@ def read_account_bindings(
     for row in rows:
         grouped.setdefault(str(row["uid"]), []).append(_binding_from_row(row))
     return grouped
+
+
+# ── 显式身份链接的只读查询（0.8.0 · #405）───────────────────────────────
+# 只读：绝不建库 / 建表 / ALTER（走 open_ledger_readonly）；缺表 ⇒ 视为无链接。
+# 语义真源：docs/design/approval-identity.md §四.1 / §5.2。
+
+def _active_links_on(conn: sqlite3.Connection, alias_uid: str) -> list[IdentityLink]:
+    """读某 alias 的全部 active 链接（最多一条由部分唯一索引保证；>1 = 损坏）。"""
+    from shepherd.flow import _sqlite_guard as guard
+
+    if not guard.has_table(conn, "identity_links"):
+        return []
+    rows = conn.execute(
+        "SELECT * FROM identity_links WHERE alias_uid = ? AND status = 'active' "
+        "ORDER BY created_at DESC, link_id DESC",
+        (alias_uid,),
+    ).fetchall()
+    return [_link_from_row(row) for row in rows]
+
+
+def _human_state_on(conn: sqlite3.Connection, uid: str) -> tuple[bool, str]:
+    """账本里该 uid 是否 active human（只读）· ``(ok, detail)``."""
+    from shepherd.flow import _sqlite_guard as guard
+
+    if not guard.has_table(conn, "identities"):
+        raise sqlite3.OperationalError("no such table: identities")
+    row = conn.execute(
+        "SELECT kind, status FROM identities WHERE uid = ?", (uid,)
+    ).fetchone()
+    if row is None:
+        return False, "identity_missing"
+    if str(row["kind"] or "") != "human":
+        return False, "not_human"
+    if str(row["status"] or "") != "active":
+        return False, "not_active"
+    return True, ""
+
+
+def active_link_of(
+    alias_uid: str, *, conn: sqlite3.Connection | None = None
+) -> IdentityLink | None:
+    """alias 的 active 身份链接（只读）· Active link for *alias_uid*, else ``None``.
+
+    - 只读：``conn`` 省略时用 :func:`open_ledger_readonly`（绝不建库 / 建表）；
+    - 账本不存在 / 缺 ``identity_links`` 表 ⇒ ``None``（视为无链接 —— 老库兼容）；
+    - 其他 DB 错误（锁 / IO）**向上抛**，由调用方映射成 ``unavailable``。
+    """
+    uid = _lookup_uid(alias_uid)
+    if not uid:
+        return None
+    owned = conn is None
+    if owned:
+        conn = open_ledger_readonly()
+    if conn is None:
+        return None
+    try:
+        links = _active_links_on(conn, uid)
+    finally:
+        if owned:
+            conn.close()
+    return links[0] if links else None
+
+
+def canonical_human_uid(
+    uid: str, *, conn: sqlite3.Connection | None = None
+) -> CanonicalLookup:
+    """解析规范人类 uid（跟随 active 链接，只读）· Canonical human uid (fail closed).
+
+    规则（``docs/design/approval-identity.md`` §3.3 / §4.1）：
+
+    - 无 active 链接 ⇒ 该 uid 自己就是规范身份（校验其仍是 active human；
+      ``outcome='self'``，``via='self'``）；
+    - 有 active 链接 ⇒ 复核 canonical：存在 / ``kind='human'`` / ``status='active'``
+      / 本身**不是** alias（无链）；任一不满足 ⇒ ``outcome='invalid'``（**不回退
+      alias**）；
+    - 账本打不开 / 缺 ``identities`` 表 / 读失败 ⇒ ``outcome='unavailable'``；
+    - 缺 ``identity_links`` 表（老库）⇒ 按「无链接」处理。
+    """
+    normalized = _lookup_uid(uid)
+    if not normalized:
+        return CanonicalLookup(uid="", via="", outcome="invalid", detail="invalid_uid")
+    owned = conn is None
+    if owned:
+        conn = open_ledger_readonly()
+    if conn is None:
+        return CanonicalLookup(
+            uid="", via="", outcome="unavailable", detail="ledger_unavailable"
+        )
+    try:
+        links = _active_links_on(conn, normalized)
+        if not links:
+            ok, detail = _human_state_on(conn, normalized)
+            if not ok:
+                return CanonicalLookup(uid="", via="", outcome="invalid", detail=detail)
+            return CanonicalLookup(uid=normalized, via="self", outcome="self")
+        if len(links) > 1:
+            # 部分唯一索引下不该发生；数据损坏 ⇒ fail closed，不挑「第一条」。
+            return CanonicalLookup(
+                uid="", via="", outcome="invalid", detail="multiple_active_links"
+            )
+        link = links[0]
+        canonical = link.canonical_uid
+        if not canonical or canonical == normalized:
+            return CanonicalLookup(
+                uid="", via="", link_id=link.link_id, outcome="invalid",
+                detail="link_target_invalid",
+            )
+        ok, detail = _human_state_on(conn, canonical)
+        if not ok:
+            return CanonicalLookup(
+                uid="", via="", link_id=link.link_id, outcome="invalid",
+                detail=f"canonical_{detail}",
+            )
+        if _active_links_on(conn, canonical):
+            return CanonicalLookup(
+                uid="", via="", link_id=link.link_id, outcome="invalid",
+                detail="link_chain",
+            )
+        return CanonicalLookup(
+            uid=canonical, via="link", link_id=link.link_id, outcome="linked"
+        )
+    except sqlite3.Error as exc:
+        return CanonicalLookup(
+            uid="", via="", outcome="unavailable", detail=str(exc)[:200]
+        )
+    finally:
+        if owned:
+            conn.close()
 
 
 # ── 最近露面 · last_seen_at（0.7.3 · #425）────────────────────────────
@@ -713,6 +908,39 @@ _SCHEMA = (
         granted_at TEXT NOT NULL,
         PRIMARY KEY (agent_uid, scope, acting_as)
     )
+    """,
+    # ── 显式身份链接（0.8.0 · #405）· Explicit identity links ─────────────
+    # 真源：``docs/design/approval-identity.md`` §四。
+    # ``alias_uid → canonical_uid``：唯一合法的「两个人是同一人」证据 —— 只能由
+    # 已证明的 platform-admin 建立 / 撤销（M3 CLI 落地），不自动合并。
+    # 本表纯加表、**不占 flow 迁移号**（identity.db 走 ``_ensure_schema`` 的
+    # ``CREATE TABLE IF NOT EXISTS`` 自愈；只读路径缺表 ⇒ 视为无链接）。
+    # 行只追加不复用：撤销是 ``status='revoked'``；一个 alias 至多一条 active
+    # 链接（部分唯一索引），一个 canonical 可接收多条 alias。
+    """
+    CREATE TABLE IF NOT EXISTS identity_links (
+        link_id          TEXT PRIMARY KEY,
+        alias_uid        TEXT NOT NULL,
+        canonical_uid    TEXT NOT NULL,
+        status           TEXT NOT NULL DEFAULT 'active',
+        created_by       TEXT NOT NULL,
+        operator_profile TEXT NOT NULL DEFAULT '',
+        reason           TEXT NOT NULL,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL,
+        revoked_at       TEXT NOT NULL DEFAULT '',
+        revoked_by       TEXT NOT NULL DEFAULT '',
+        revoked_reason   TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_identity_link_active_alias
+        ON identity_links(alias_uid)
+        WHERE status = 'active'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_identity_link_canonical
+        ON identity_links(canonical_uid, status)
     """,
 )
 

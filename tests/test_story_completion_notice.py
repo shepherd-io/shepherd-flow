@@ -534,7 +534,7 @@ class _OrderEngine:
     def get(self, approval_id: str):
         return self._req
 
-    async def resolve(self, approval_id, decision, decided_by="", decided_by_name=""):
+    async def resolve(self, approval_id, decision, decided_by="", decided_by_name="", **kwargs):
         self._events.append("resolve")
         if self._raises:
             raise RuntimeError("resolve boom")
