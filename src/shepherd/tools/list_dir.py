@@ -74,7 +74,7 @@ from typing import Any
 from ..flow import project_context
 from . import tool_limits
 from .concurrency import list_dir_is_concurrency_safe
-from .search_tool import EXCLUDED_DIRS, _relaxed_filters
+from .search_tool import EXCLUDED_DIRS, _as_bool, _as_int, _relaxed_filters
 
 logger = logging.getLogger(__name__)
 
@@ -87,34 +87,10 @@ _DEADLINE_STRIDE = 256
 
 
 # ── 参数校验（执行前拒绝 · 不静默截断）──────────────────────────────────
-
-
-def _as_int(value: Any) -> int | None:
-    """宽松取整（数字字符串也认），排除 bool · lenient int coercion, bools excluded."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        text = value.strip()
-        if text[:1] in "+-" and text[1:].isdigit():
-            return int(text)
-        if text.isdigit():
-            return int(text)
-    return None
-
-
-def _as_bool(value: Any) -> bool | None:
-    """宽松取布尔（True/False 或 'true'/'false'/'1'/'0'）· lenient bool coercion."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        low = value.strip().lower()
-        if low in ("true", "1", "yes"):
-            return True
-        if low in ("false", "0", "no"):
-            return False
-    return None
+#
+# 参数取整 / 取布尔与 ``search_files`` **同源**（单一真源 =
+# ``search_tool._as_int`` / ``search_tool._as_bool``，见上面的 import）——
+# 非法值一律返回 ``None``（调用方转成 ``Error: …`` 文案）。
 
 
 def _normalise_params(

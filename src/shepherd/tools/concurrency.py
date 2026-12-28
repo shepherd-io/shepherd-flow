@@ -82,12 +82,23 @@ def read_file_is_concurrency_safe(args: Any) -> bool:
 # ── search_files ─────────────────────────────────────────────────────────
 
 _SEARCH_FILES_KEYS: frozenset[str] = frozenset(
-    {"pattern", "path", "target", "file_glob", "output_mode", "limit", "offset", "timeout"}
+    {
+        "pattern", "path", "target", "file_glob", "output_mode", "limit", "offset", "timeout",
+        # 0.8.0 · #232 M3（设计 §4.2）：三个 grep 开关
+        "ignore_case", "literal", "context",
+    }
 )
 
 
 def search_files_is_concurrency_safe(args: Any) -> bool:
-    """``search_files``：只读、进程外子进程执行；参数形状合法即安全。"""
+    """``search_files``：只读、进程外子进程执行；参数形状合法即安全。
+
+    三个新开关（``ignore_case`` / ``literal`` / ``context``）同批进来
+    （[terminal 的分类与替代工具](../design/terminal-alternatives.md) §4.2）：
+    类型/范围不对、或给了**本来就无意义的组合**（``context > 0`` 配 ``target='files'`` /
+    ``output_mode != 'content'``）⇒ 判 False（回落独占；非法调用由 handler 按原样拒绝）。
+    ``context`` 的上限从 :mod:`tool_limits` 取（**一处登记，别处引用**）。
+    """
     if not isinstance(args, dict) or not _only_known_keys(args, _SEARCH_FILES_KEYS):
         return False
     pattern = args.get("pattern")
@@ -113,6 +124,21 @@ def search_files_is_concurrency_safe(args: Any) -> bool:
         return False
     timeout = args.get("timeout")
     if timeout is not None and (not _is_int(timeout) or timeout < 1):
+        return False
+    ignore_case = args.get("ignore_case")
+    if ignore_case is not None and not isinstance(ignore_case, bool):
+        return False
+    literal = args.get("literal")
+    if literal is not None and not isinstance(literal, bool):
+        return False
+    context = args.get("context")
+    if context is not None and (
+        not _is_int(context) or context < 0 or context > tool_limits.SEARCH_CONTEXT_MAX
+    ):
+        return False
+    if target == "files" and (ignore_case or literal):
+        return False
+    if context and (target == "files" or output_mode != "content"):
         return False
     return True
 
