@@ -420,6 +420,15 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 「身份 × 开发者模式 × 目标」（见 [开发者模式](developer-mode.md)）——本节约定的
 只是「上下文怎么传」与「归因字段填什么」。
 
+### 7.3 审批作用域（0.8.0 · #213）
+
+审批决策带作用域：`once`（默认）/ `session`（本会话）/ `always`（跨 profile 内 30 天，可撤销）。落到自防护这一层只有两件事：
+
+- **`_session_id` 第三个 `ContextVar`**（与 `_session_chat_id` / `_session_agent_profile` 同批传递）——`session` 作用域按**运行时 session id** 衰减：换会话 / 会话重置 / 进程退出 ⇒ 旧 grant 不再命中。session id 未知（CLI 直连 / cron）⇒ 不出「本会话允许」按钮，收到该回调也降级为 `once`。`core/loop.py` 与 `cron/executor.py` 在 `set_session(...)` 处一并 `set_session_id(...)`。
+- **grant 只降低询问频率，不改判据**：`allow` / `deny` 两档的判定顺序与文案不动（能证明只读的命令本来就不弹卡，也不查 grant）；`approval` 档里**闭集可记忆**的那一小口（`category=self_modify` × `target_class=other` × 只读证据 × 扫描完整 × 非写）才会查 grant，命中即 `record_grant_covered` 并留一行 `decision='allow'`、`matched='grant:<id>'` 的审计，否则照常发卡。子智能体作用域（`suppress_approval_requests()`）**不查 grant**。
+
+完整规格见 [审批作用域](../design/approval-scope.md)。
+
 ---
 
 ## 八、代码位置
@@ -428,7 +437,7 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 - `src/shepherd/security/roles.py` — 角色与身份解析 + **开发者模式开关**（`get_profile_developer_mode`）+ **身份读取单点**（`env_profile_id` / `current_profile_id` / `profile_id_is_explicit`）
 - `src/shepherd/security/approval.py` — 风险等级与审批模式
 - `src/shepherd/security/audit.py` — 审计日志
-- `src/shepherd/approval/` — 审批引擎、平台审批适配器、审批守卫
+- `src/shepherd/approval/` — 审批引擎、平台审批适配器、审批守卫、**审批作用域**（`pattern.py` 模式键 / `grants.py` grant 存储）
 - `src/shepherd/_feishu_bridge.py` — home channel 解析（无会话上下文时的回落目标）
 - `src/shepherd/gateway/card_trace.py` — 卡片留痕（`agent=` 归因字段）
 - `src/shepherd/gateway/run_feishu.py` — 会话上下文写入（`set_session`）+ 跨线程交接（`_run_async` 的 `copy_context()`）+ 身份两轨
