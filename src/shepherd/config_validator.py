@@ -102,6 +102,13 @@ MCP_CONFIG_INVALID_CODE = "MCP_CONFIG_INVALID"
 #: （``context/injection_config.py``）也会 raise ValueError —— 不静默吞。
 MEMORY_INJECTION_INVALID_CODE = "MEMORY_INJECTION_INVALID"
 
+#: 能力域声明档 · Capability domains（``capabilities.capability_domains``）.
+#: 形态非法（非 ``list`` / 含非字符串）报 **warning**、不阻断：读侧
+#: （``perception/capability_matrix.py``）跳过坏项、派生索引投影
+#: （``profile_index._capability_domains_json``）整列记 ``NULL``。
+#: 报出来的目的只是「让人看见那行声明没生效」，不是把整份配置判红。
+CAPABILITY_DOMAINS_INVALID_CODE = "CAPABILITY_DOMAINS_INVALID"
+
 #: 模型 API Key 的环境变量引用未设置 / 为空（warning，不阻断）· Unset API-key env.
 API_KEY_ENV_UNSET_CODE = "API_KEY_ENV_UNSET"
 
@@ -164,6 +171,8 @@ def validate_config(
     errors.extend(_check_dead_config(declared_keys))
     # 工具可见性三键：冲突 / 别名拆半 / 弃用键（DEPRECATED）
     errors.extend(_check_tool_visibility_lists(config))
+    # 能力域声明形态（非 list / 含非字符串 ⇒ warning）
+    errors.extend(_check_capability_domains(config))
     errors.extend(_check_deprecated_keys(declared_keys))
 
     # MCP 客户端配置（server 条目 / transport / 凭据引用）· MCP client config.
@@ -864,6 +873,44 @@ def _check_tool_visibility_lists(config: dict) -> list[ValidationError]:
                         severity="warning",
                     ))
     return errors
+
+
+def _check_capability_domains(config: dict) -> list[ValidationError]:
+    """``capabilities.capability_domains`` 的形态 · Shape of the declared domains.
+
+    schema 声明的类型是 ``list``；本档多查一项「列表里是不是全是字符串」。
+
+    级别 ``warning`` 是刻意的（设计 docs/design/profile-registry.md §5.4）：
+    声明形态坏掉**不阻断**运行 —— 读侧跳过坏项、派生索引该列记 ``NULL``
+    （= 无声明）。但也不能一声不响：静默忽略正是「写了不生效」那种最难查的失败。
+    """
+    capabilities = config.get("capabilities")
+    if not isinstance(capabilities, Mapping):
+        return []
+    if "capability_domains" not in capabilities:
+        return []
+    raw = capabilities.get("capability_domains")
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        return []
+
+    if not isinstance(raw, list):
+        message = (
+            "capabilities.capability_domains 必须是字符串列表（list[str]），"
+            f"当前值: {raw!r}。不阻断运行：该声明按「无声明」处理"
+            "（派生索引该列记 NULL）"
+        )
+    else:
+        bad = [item for item in raw if not isinstance(item, str)]
+        message = (
+            "capabilities.capability_domains 只能含字符串，当前有非字符串成员: "
+            f"{bad!r}。非字符串成员会被忽略，派生索引该列记 NULL"
+        )
+    return [ValidationError(
+        path="capabilities.capability_domains",
+        code=CAPABILITY_DOMAINS_INVALID_CODE,
+        message=message,
+        severity="warning",
+    )]
 
 
 def _check_deprecated_keys(

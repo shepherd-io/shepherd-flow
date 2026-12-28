@@ -1,28 +1,35 @@
 """CapabilityMatrix — automatic capability derivation and agent routing.
 
 Builds a capability matrix from two sources:
-1. Profile declarations (profile_registry.capability_domains)
+1. Profile declarations (``profiles/<id>/profile.yaml`` 的
+   ``capabilities.capability_domains``，经 ``load_config_value`` 读 —— 真源是配置)
 2. Skill scanning (keyword-based domain extraction from skill directory names)
 
 Provides match_step() for matching step descriptions to the best agent
 based on keyword overlap with capability domains.
 
-Design: docs/design/perception.md
+Design: docs/design/perception.md；声明源与写入约束见
+docs/design/profile-registry.md §5.4
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
+from .. import profile_files as fs
+from ..config_loader import load_config_value
 from ..paths import get_memory_db_path, get_profiles_dir
 
 logger = logging.getLogger(__name__)
+
+#: 能力域声明的点分键 · Dotted key of the declared capability domains.
+#: 用**模块常量**（不是字面量，也不是类属性）：``config_consumers`` 的 AST 扫描认
+#: 本模块内的字符串常量，类属性 ``self.X`` 解析不出来 ⇒ 会被误判成死键。
+CAPABILITY_DOMAINS_KEY = "capabilities.capability_domains"
 
 
 # ── Domain keyword map ────────────────────────────────────
@@ -148,7 +155,8 @@ class CapabilityMatrix:
     """Automatic capability derivation and agent routing.
 
     Builds a capability → profile mapping from:
-    1. Profile declarations in profile_registry.capability_domains (JSON array)
+    1. Profile declarations: ``profiles/<id>/profile.yaml`` 的
+       ``capabilities.capability_domains``（经 :func:`load_config_value` 读；真源 = 配置）
     2. Skill scanning: keyword-based extraction from profile skill directories
 
     Caches results in the capability_matrix table for fast lookups.
@@ -165,6 +173,16 @@ class CapabilityMatrix:
     ):
         self.db_path: str = os.path.expanduser(db_path or get_memory_db_path())
         self.profiles_dir: str = os.path.expanduser(profiles_dir or get_profiles_dir())
+
+    @property
+    def _instance_home(self) -> str:
+        """实例根（``<home>/profiles`` 的上一级）· Instance home for ``base_dir=``.
+
+        ``profile_files.identity_dirs(base_dir=...)`` 与
+        ``load_config_value(base_dir=...)`` 的口径都是**实例根**
+        （``<home>/profiles/<id>/profile.yaml``），而本类持有的是 ``profiles`` 目录。
+        """
+        return str(Path(self.profiles_dir).parent)
 
     # ── Connection ─────────────────────────────────────
 
@@ -213,32 +231,46 @@ class CapabilityMatrix:
         return result
 
     def _build_from_declarations(self) -> list[CapabilityEntry]:
-        """Extract capabilities from profile_registry.capability_domains."""
-        entries: list[CapabilityEntry] = []
-        try:
-            with self._connect() as conn:
-                rows = conn.execute(
-                    "SELECT id, capability_domains FROM profile_registry "
-                    "WHERE capability_domains IS NOT NULL AND capability_domains != ''"
-                ).fetchall()
-        except sqlite3.OperationalError:
-            logger.warning("profile_registry table not found in %s", self.db_path)
-            return entries
+        """读各 Profile **配置里**声明的能力域（真源 = ``profile.yaml``）.
 
-        for row in rows:
-            profile_id = row["id"]
-            raw = row["capability_domains"]
+        对每个身份（:func:`profile_files.identity_dirs`：真有 ``profile.yaml`` 的目录）
+        调 :func:`load_config_value` —— 声明只从配置读，**不读派生索引**
+        （``memory.db::profile_registry.capability_domains`` 只是同一份声明的投影，
+        经过它读等于让投影反过来当事实来源）。
+
+        形态坏掉的声明（非 ``list`` / 含非字符串）在这里跳过；``validate`` 另有
+        ``CAPABILITY_DOMAINS_INVALID`` warning（设计 §5.4）。
+        """
+        entries: list[CapabilityEntry] = []
+        home = self._instance_home
+        for identity in fs.identity_dirs(home):
+            if identity.error:
+                logger.warning(
+                    "capability_matrix: profile %r 的 profile.yaml 读不了（%s）—— 跳过能力域声明",
+                    identity.id, identity.error,
+                )
+                continue
             try:
-                domains = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
+                raw = load_config_value(
+                    CAPABILITY_DOMAINS_KEY, agent=identity.id, base_dir=home,
+                )
+            except (ValueError, OSError) as exc:
+                logger.warning(
+                    "capability_matrix: profile %r 的 %s 读不出来（%s）—— 按无声明处理",
+                    identity.id, CAPABILITY_DOMAINS_KEY, exc,
+                )
                 continue
-            if not isinstance(domains, list):
+            if not isinstance(raw, list):
+                logger.warning(
+                    "capability_matrix: profile %r 的 %s 不是字符串列表（%r）—— 按无声明处理",
+                    identity.id, CAPABILITY_DOMAINS_KEY, raw,
+                )
                 continue
-            for domain in domains:
-                if domain and isinstance(domain, str):
+            for domain in raw:
+                if isinstance(domain, str) and domain.strip():
                     entries.append(CapabilityEntry(
                         domain=domain.strip(),
-                        profile_id=profile_id,
+                        profile_id=identity.id,
                         confidence=0.9,
                         source="profile_declared",
                     ))
@@ -324,39 +356,46 @@ class CapabilityMatrix:
         return False
 
     def _write_entries(self, entries: list[CapabilityEntry]) -> None:
-        """Write capability entries to the capability_matrix table.
+        """写 ``capability_matrix`` 缓存行（**只写这张表**）· Cache rows only.
 
-        Auto-registers any missing profiles in profile_registry before inserting.
+        索引里没有的 profile ⇒ **跳过**它的缓存行（FK 指向
+        ``profile_registry(id)``：硬写要么被拦、要么得造假行）+ 一条汇总 WARN
+        ``profile_index_missing``。**不重试、不写索引** —— 索引只有一个写手
+        （``shepherd profile registry rebuild``），这里不兼职登记。
+        ``build()`` 的返回值不受影响：答案在内存里已从真源算出。
         """
         if not entries:
             return
         with self._connect() as conn:
-            # Ensure all referenced profiles exist in profile_registry
-            profile_ids = {e.profile_id for e in entries}
-            existing = set(
-                r[0] for r in conn.execute(
-                    "SELECT id FROM profile_registry WHERE id IN ({})".format(
-                        ",".join("?" * len(profile_ids))
-                    ),
-                    list(profile_ids),
-                ).fetchall()
-            )
-            for pid in profile_ids - existing:
-                try:
-                    conn.execute(
-                        """INSERT INTO profile_registry (id, name, model, status)
-                           VALUES (?, ?, 'deepseek-v4-flash', 'active')""",
-                        (pid, pid),
-                    )
-                except sqlite3.IntegrityError:
-                    pass  # Race condition, profile already exists
+            try:
+                indexed = {
+                    row[0] for row in conn.execute("SELECT id FROM profile_registry").fetchall()
+                }
+            except sqlite3.OperationalError:
+                logger.warning(
+                    "profile_index_missing: profile_registry 在 %s 不存在 —— 跳过全部缓存行"
+                    "（先跑 `shepherd profile registry rebuild --apply`）",
+                    self.db_path,
+                )
+                return
+
+            missing = sorted({e.profile_id for e in entries} - indexed)
+            if missing:
+                logger.warning(
+                    "profile_index_missing: %d 个 profile 不在派生索引里（%s）—— 跳过它们的 "
+                    "capability_matrix 缓存行；先跑 `shepherd profile registry rebuild --apply`",
+                    len(missing), ", ".join(missing),
+                )
 
             conn.execute("DELETE FROM capability_matrix WHERE source != 'manual'")
             conn.executemany(
                 """INSERT OR REPLACE INTO capability_matrix
                    (domain, profile_id, confidence, source)
                    VALUES (?, ?, ?, ?)""",
-                [(e.domain, e.profile_id, e.confidence, e.source) for e in entries],
+                [
+                    (e.domain, e.profile_id, e.confidence, e.source)
+                    for e in entries if e.profile_id in indexed
+                ],
             )
             conn.commit()
 

@@ -478,6 +478,15 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         "list", reload="live", writable_by="human",
         note="skills/skill_index.py 每次扫描直接读 profile.yaml（现读）",
     ),
+    "capabilities.capability_domains": _S(
+        "list", reload="live", writable_by="agent",
+        note=(
+            "perception/capability_matrix.py::_build_from_declarations 每次 build 经 "
+            "``load_config_value`` 现读（本 Profile 声明的能力域；缺省 [] = 无声明）。"
+            "声明源口径与投影规则见 docs/design/profile-registry.md §5.4 / "
+            "感知层 docs/design/perception.md §六"
+        ),
+    ),
 
     # ── 部署默认值 · Deployment（部署边界 ⇒ human）──
     "deployment.gateway_mode": _S(
