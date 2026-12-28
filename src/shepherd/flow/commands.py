@@ -2004,6 +2004,86 @@ def _normalize_phases(raw: Any) -> tuple[list[dict[str, Any]], str]:
     return out, ""
 
 
+#: 0.7.3 · #268：父工作项重挂 —— 祖先链回溯的步数上限（脏数据也不会把请求挂死）。
+_PARENT_CHAIN_MAX_HOPS = 64
+
+
+def _resolve_parent_issue(
+    conn: sqlite3.Connection,
+    parent_ref: str,
+    *,
+    project_id: str,
+    self_id: str = "",
+) -> tuple[str, CommandResult | None]:
+    """``parent_issue_id`` 入参的**唯一**校验点（创建与改挂共用同一段判据；0.7.3 · #268）。
+
+    返回 ``(规范化的父项内部 id, 失败结果)``；失败结果非空时调用方直接 ``return`` 它。
+
+    ``self_id`` 空 = 创建路径（新单还没有 id）；非空 = 编辑路径，额外把「明显非法关系」
+    挡在这里：
+
+    1. 引用不存在 / 已软删 ⇒ 400 ``invalid_argument``（``reason=parent_issue_id_not_found``）
+       —— 文案与创建逐字一致（``issue_ref_missing_detail``）；
+    2. 父项不属于同一个项目 ⇒ 400（``parent_issue_id_other_project``）；
+    3. 父项就是自己 ⇒ 400（``parent_issue_id_self``）；
+    4. 父项的祖先链回到自己 ⇒ 400（``parent_issue_id_cycle``）—— 现有模型只有
+       ``issues.parent_issue_id`` 一列（没有子表、没有树约束），环一旦写进去祖先链
+       就是死循环；回溯带 ``seen`` 与步数上限，脏环只当「不是祖先」，不挂死请求。
+
+    创建路径为什么没有第 3 / 4 条：新单还没有 id，``parent_issue_id`` 只能指向已存在的
+    别人 —— 同一条判据在编辑路径才需要（#268 之前没有改挂出口，所以也没有这个需求）。
+    """
+    row, outcome = flow_db.resolve_issue_ref(conn, parent_ref, alive_only=True)
+    if row is None:
+        return "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "parent_issue_id 不存在：" + flow_db.issue_ref_missing_detail(parent_ref, outcome),
+            field="parent_issue_id",
+            reason="parent_issue_id_not_found",
+        )
+    if str(row["project_id"] or "") != project_id:
+        return "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "parent_issue_id 必须属于同一项目",
+            field="parent_issue_id",
+            reason="parent_issue_id_other_project",
+        )
+    parent_id = str(row["id"] or "")
+    if not self_id:
+        return parent_id, None
+    if parent_id == self_id:
+        return "", _fail(
+            CODE_INVALID_ARGUMENT,
+            "parent_issue_id 不能指向 Issue 自己",
+            field="parent_issue_id",
+            reason="parent_issue_id_self",
+        )
+    seen: set[str] = {self_id, parent_id}
+    cursor_id = parent_id
+    hops = 0
+    while hops < _PARENT_CHAIN_MAX_HOPS:
+        ancestor = conn.execute(
+            "SELECT parent_issue_id FROM issues WHERE id = ?", (cursor_id,)
+        ).fetchone()
+        if ancestor is None:
+            break
+        next_id = str(ancestor["parent_issue_id"] or "").strip()
+        if next_id == self_id:
+            return "", _fail(
+                CODE_INVALID_ARGUMENT,
+                f"parent_issue_id 会形成环：{parent_id} 是当前 Issue 的后代（祖先链回到自己）",
+                field="parent_issue_id",
+                reason="parent_issue_id_cycle",
+            )
+        if not next_id or next_id in seen:
+            # 到顶层，或撞上存量脏环（不在本次编辑的责任内）⇒ 本次写法不成环。
+            break
+        seen.add(next_id)
+        cursor_id = next_id
+        hops += 1
+    return parent_id, None
+
+
 def create_issue(
     credential: subjects.Credential | None,
     *,
@@ -2255,18 +2335,12 @@ def create_issue(
                         return _fail(exc.code, exc.message, **exc.detail)
 
             if parent_s:
-                parent_row, parent_outcome = flow_db.resolve_issue_ref(
-                    conn, parent_s, alive_only=True
+                parent_id, parent_error = _resolve_parent_issue(
+                    conn, parent_s, project_id=project_s
                 )
-                if parent_row is None:
-                    return _fail(
-                        CODE_INVALID_ARGUMENT,
-                        "parent_issue_id 不存在："
-                        + flow_db.issue_ref_missing_detail(parent_s, parent_outcome),
-                    )
-                if str(parent_row["project_id"] or "") != project_s:
-                    return _fail(CODE_INVALID_ARGUMENT, "parent_issue_id 必须属于同一项目")
-                parent_s = str(parent_row["id"] or "")
+                if parent_error is not None:
+                    return parent_error
+                parent_s = parent_id
 
             story_id = f"story-{uuid.uuid4().hex[:8]}"
             owner_s = str(story_owner or "").strip() or subject.uid
@@ -7233,6 +7307,7 @@ def update_issue(
     title: str | None = None,
     content: str | None = None,
     type: str | None = None,
+    parent_issue_id: str | None = None,
     verifier_uid: str | None = None,
     reviewer_uid: str | None = None,
     qa_uid: str | None = None,
@@ -7255,6 +7330,11 @@ def update_issue(
     🔴 为什么 ``type`` 也在这里（#47）：工具 / API 都能在创建时传 ``type`` 之后，
     「传错了改不了」就成了新的窗户纸 —— 两个单同批交付，不留「能传错但改不了」的窗口。
 
+    🔴 为什么 ``parent_issue_id`` 也在这里（0.7.3 · #268）：``create_issue`` 早就收它，
+    但改不了 ⇒ 挂错父项只能删了重建（丢编号 / 丢事件 / 丢绑定）。``None`` = 不改；
+    ``""`` = **清回顶层**；非空 = 挂到该父项（与创建同一套校验：存在、未软删、同项目，
+    见 :func:`_resolve_parent_issue`；另加编辑路径才有的自引用 / 成环判据）。
+
     判定顺序（顺序即判据）：
 
     1. 形状（**鉴权之前**）：空 ``title`` / 超 200 字符 / 非法 ``type`` ⇒ 400
@@ -7269,14 +7349,18 @@ def update_issue(
        改别人的仍需 developer。凭据 / 账号 / 归属 / 授权四级照旧，不免。
     5. ``type`` **真的变了**却没给 ``reason`` ⇒ 400 ``reason_required``
        （改判是审计事件，必须回答「为什么」）。
+    5b. ``parent_issue_id`` 非空 ⇒ :func:`_resolve_parent_issue`（存在 / 未软删 / 同项目，
+       以及编辑路径才判的自引用 / 成环）⇒ 400 ``invalid_argument`` + 各自 ``reason``
+       —— 与创建同一段判据（判据在**鉴权之后**跑：父项存在性不向无权者泄露）。
     6. 同值 ⇒ 200 ``changed=false``：不涨 ``revision``、不写 ``updated_at``、不写事件。
     7. 有变化 ⇒ 条件更新（``WHERE revision = 读到的版本``）``revision+1``；
        读后被别人改过（``rowcount == 0`` 或 ``expected_revision`` 不符）⇒ 409
        ``version_conflict`` —— 不静默覆盖别人的改动。
 
-    审计（同一 PATCH 可产生两条，按 ``revision`` / ``request_id`` 关联）：
+    审计（同一 PATCH 可产生多条，按 ``revision`` / ``request_id`` 关联）：
     ``type`` 变更写 ``issue.type_changed``（from / to / reason / actor），
-    ``title`` / ``content`` 变更写 ``issue.updated``（fields_changed / old / new / reason）。
+    ``title`` / ``content`` 变更写 ``issue.updated``（fields_changed / old / new / reason），
+    ``parent_issue_id`` 变更写 ``issue.parent_changed``（from / to / reason / actor）。
 
     ``None`` = **字段缺省 ⇒ 不改**。显式 ``null`` 在接口层就被拒成 400：
     「没提这个字段」与「把它清空」是两件事，``null`` 只表达前者的歧义，服务端不接受。
@@ -7334,6 +7418,9 @@ def update_issue(
         "title": title_s,
         "content": content_s,
         "type": type_s,
+        "parent_issue_id": (
+            str(parent_issue_id).strip() if parent_issue_id is not None else None
+        ),
         "verifier_uid": str(verifier_uid).strip() if verifier_uid is not None else None,
         "reviewer_uid": str(reviewer_uid).strip() if reviewer_uid is not None else None,
         "qa_uid": str(qa_uid).strip() if qa_uid is not None else None,
@@ -7473,6 +7560,22 @@ def update_issue(
                 if target_branch != before_branch:
                     branch_change = (before_branch, target_branch, target_digest)
 
+            # 0.7.3 · #268：重挂父工作项。``None`` = 不改；``""`` = 清回顶层；非空 = 挂到
+            # 该父项（与 ``create_issue`` 同一套校验：存在 / 未软删 / 同项目 + 不许自引用
+            # 或成环 —— 都收在 :func:`_resolve_parent_issue` 里，不在这里复制第二份判据）。
+            parent_change: tuple[str, str] | None = None
+            if parent_issue_id is not None:
+                before_parent = str(row["parent_issue_id"] or "").strip()
+                target_parent = str(parent_issue_id).strip()
+                if target_parent:
+                    target_parent, parent_error = _resolve_parent_issue(
+                        work, target_parent, project_id=project, self_id=internal_id
+                    )
+                    if parent_error is not None:
+                        return parent_error
+                if target_parent != before_parent:
+                    parent_change = (before_parent, target_parent)
+
             current = _revision_of(row)
             expected = current if expected_revision is None else int(expected_revision)
             if expected != current:
@@ -7511,7 +7614,13 @@ def update_issue(
                     issue_id=internal_id,
                 )
 
-            if not fields_changed and not type_changed and not role_changes and branch_change is None:
+            if (
+                not fields_changed
+                and not type_changed
+                and not role_changes
+                and branch_change is None
+                and parent_change is None
+            ):
                 # 同值 no-op：200 + changed=false。不涨 revision、不动 updated_at、不写事件。
                 result = CommandResult(
                     True,
@@ -7523,6 +7632,8 @@ def update_issue(
                         "title": old_title,
                         "content": old_content,
                         "type": old_type,
+                        # 0.7.3 · #268：父工作项回显（同值 no-op 也给当前值）
+                        "parent_issue_id": str(row["parent_issue_id"] or "").strip(),
                         "verifier_uid": str(row["verifier_uid"] or "").strip(),
                         "reviewer_uid": str(row["reviewer_uid"] or "").strip(),
                         "qa_uid": str(row["qa_uid"] or "").strip(),
@@ -7547,13 +7658,28 @@ def update_issue(
             if branch_change is not None:
                 branch_set_sql = ", business_line_key = ?, business_line_digest = ?"
                 branch_params = [branch_change[1], branch_change[2]]
+            parent_set_sql = ""
+            parent_params: list[Any] = []
+            if parent_change is not None:
+                parent_set_sql = ", parent_issue_id = ?"
+                parent_params = [parent_change[1]]
             updated = work.execute(
                 "UPDATE issues SET title = ?, content = ?, type = ?"
                 + role_set_sql
                 + branch_set_sql
+                + parent_set_sql
                 + ", revision = revision + 1, updated_at = datetime('now', 'localtime') "
                 "WHERE id = ? AND revision = ?",
-                (new_title, new_content, new_type, *role_params, *branch_params, internal_id, current),
+                (
+                    new_title,
+                    new_content,
+                    new_type,
+                    *role_params,
+                    *branch_params,
+                    *parent_params,
+                    internal_id,
+                    current,
+                ),
             )
             if int(updated.rowcount or 0) == 0:
                 return _fail(
@@ -7655,6 +7781,28 @@ def update_issue(
                     idempotency_key=idempotency_key,
                     now_ms=now,
                 )
+            if parent_change is not None:
+                # 0.7.3 · #268：重挂 / 清空父工作项 —— old→new 与既有 ``issue.sprint_changed``
+                # / ``issue.target_version_changed`` 同族（清空时 ``to`` 为空串）。
+                _emit(
+                    work,
+                    "issue.parent_changed",
+                    "issue",
+                    internal_id,
+                    subject=subject,
+                    project_id=project,
+                    before_rev=current,
+                    after_rev=current + 1,
+                    payload={
+                        "from": parent_change[0],
+                        "to": parent_change[1],
+                        "reason": reason_s,
+                        "actor": subject.uid,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
             result = CommandResult(
                 True,
                 "",
@@ -7665,6 +7813,12 @@ def update_issue(
                     "title": new_title,
                     "content": new_content,
                     "type": new_type,
+                    # 0.7.3 · #268：父工作项回显（未改动的字段返回当前值）
+                    "parent_issue_id": (
+                        parent_change[1]
+                        if parent_change is not None
+                        else str(row["parent_issue_id"] or "").strip()
+                    ),
                     # 0.4.0 · #261：责任槽位回显（未改动的字段返回当前值）
                     "verifier_uid": role_updates.get(
                         "verifier_uid", str(row["verifier_uid"] or "").strip()

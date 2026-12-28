@@ -131,3 +131,19 @@
 - 返回 `phases`（含各自 `tasks`）与扁平 `tasks`；`GET /v1/issues/{id}` 同步返回
   `parent_issue_id`，任务按 `phase.sequence, task.sequence` 排序
 - 补列由 `ensure_schema()` 幂等完成；只加列，不重写历史行
+
+### 已落地（0.7.3 · #268）：`parent_issue_id` 支持重挂与列表过滤
+
+- `PATCH /v1/issues/{issueId}`（`flow.commands.update_issue`）收 `parent_issue_id`：
+  缺省 = 不改；**空串 = 清回顶层**；非空 = 父 Issue 的内部 id 或 `KEY-123`。
+  校验与创建**共用同一段判据**（`commands._resolve_parent_issue`：存在、未软删、同项目），
+  编辑路径另加「明显非法关系」两条 —— 指向自己（`parent_issue_id_self`）、指向自己的后代
+  成环（`parent_issue_id_cycle`）；失败一律 400 `invalid_argument`，
+  `details.reason` 为 `parent_issue_id_not_found` / `parent_issue_id_other_project` /
+  `parent_issue_id_self` / `parent_issue_id_cycle`。变化写 `issue.parent_changed`
+  （`from` / `to` / `reason` / `actor`；清空时 `to` 为空串）。
+- `GET /v1/projects/{projectId}/issues` 收 `parent_issue_id` 过滤（**端点级白名单**，
+  不放回共享 `_paging_params`；原生参数，不走 `field.*`）：空 = 不过滤；精确匹配
+  `issues.parent_issue_id`（规范化内部 id；`KEY-123` 不解析）；未知 / 跨项目 id ⇒ 空页（不 404）；
+  非空进 cursor scope（`:parent=`），为空时 scope 一字不改。
+- 不新增迁移、不改 schema（列早已由 `ensure_schema()` 幂等补齐）。

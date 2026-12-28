@@ -1314,6 +1314,7 @@ def list_issues(
     target_version_id: str | None = None,
     business_line_key: str | None = None,
     sprint_id: str | None = None,
+    parent_issue_id: str | None = None,
     cursor: str | None = None,
     limit: Any = pagination.LIMIT_DEFAULT,
     action: str = ACTION_STORY_READ,
@@ -1330,6 +1331,10 @@ def list_issues(
     ``include_fields``（0.7.1 · #260 M3 · §7.4）：列表**默认不带**自定义字段（避免队列
     变重）；``include=fields`` 时才带 —— 只含本项目已选择且对调用者可见、且有值的字段。
 
+    ``parent_issue_id``（0.7.3 · #268）：原生过滤参数（**不走** ``field.*``）；空 = 不过滤；
+    精确匹配 ``issues.parent_issue_id``（规范化内部 id，空串 = 顶层）；非空时进游标 scope
+    （``:parent=``）⇒ 换过滤条件旧游标 `invalid_cursor`；为空时 scope 一字不改。
+
     ``field_query``（0.7.1 · #260 M5 · §4.2–§4.4）：整份 query 字典。解析 ``field.<key>``
     过滤（AND）与 ``sort=±field.<key>`` 排序 —— 只对已选字段生效，未选 / 不可见稳定 400；
     游标 scope 绑规范化过滤指纹 + 排序指纹 + 查看者 + 项目字段选择版本。无 ``field.*`` /
@@ -1343,6 +1348,10 @@ def list_issues(
     # 0.7.2 · Sprint 归属过滤（§8.5）：原生参数，不走 ``field.*``；空 = 不过滤。
     # 只匹配有效成员关系（``removed_at_ms IS NULL``）；未知 ``sprint_id`` ⇒ 空页（不 404）。
     sprint_filter = (sprint_id or "").strip()
+    # 0.7.3 · #268：父工作项过滤（原生参数，不走 ``field.*``）；空 = 不过滤。
+    # 值为父 Issue 的**规范化内部 id**（``issues.parent_issue_id`` 存的就是它）；
+    # 未知 / 非本项目的 id ⇒ 空页（不 404，与 ``sprint_id`` 同一口径）。
+    parent_filter = (parent_issue_id or "").strip()
     role = role_in_project(conn, uid, project_id) if (include_fields or field_query) else ""
     try:
         plan = field_query_store.build_plan(
@@ -1360,6 +1369,10 @@ def list_issues(
     # （SQL、排序、旧游标全部兼容）；非空 ⇒ 追加 ``:sp=<sprint_id>``。
     if sprint_filter:
         legacy_scope = f"{legacy_scope}:sp={sprint_filter}"
+    # 0.7.3 · #268：父工作项过滤进 cursor scope，**为空时 scope 字符串一字不改**
+    # （SQL、排序、旧游标全部兼容）；非空 ⇒ 追加 ``:parent=<parent_issue_id>``。
+    if parent_filter:
+        legacy_scope = f"{legacy_scope}:parent={parent_filter}"
     if plan.active:
         # §4.4：过滤指纹 + 排序指纹 + 查看者 + **项目字段选择版本**（选择变了旧游标失效）。
         scope = (
@@ -1414,6 +1427,11 @@ def list_issues(
             "               AND isp.removed_at_ms IS NULL)"
         )
         status_params.append(sprint_filter)
+    if parent_filter:
+        # 0.7.3 · #268：按父工作项过滤 —— 精确匹配 ``issues.parent_issue_id``
+        # （列上按原样存的规范化内部 id；空串 = 顶层，不等于任何非空过滤值）。
+        status_clause += " AND s.parent_issue_id = ?"
+        status_params.append(parent_filter)
     filter_clause = "".join(f" AND ({sql})" for sql, _ in plan.where)
     params: list[Any] = [
         *plan.join_params,
