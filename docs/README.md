@@ -11,7 +11,7 @@
 - **复盘** `postmortem/`：事故根因、修复与防复发
 - **维护** `maintenance/`：仓库级策略（提交历史规则等）
 - **Runbook** `runbooks/`：需要按步骤执行的运维动作（切换 / 回滚 / 观察期判据）
-- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.7.2.md](releases/v0.7.2.md)；上一版 [releases/v0.7.1.md](releases/v0.7.1.md)）
+- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.7.3.md](releases/v0.7.3.md)；上一版 [releases/v0.7.2.md](releases/v0.7.2.md)）
 - **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）
 
 ## 推荐阅读顺序
@@ -35,7 +35,7 @@
 17. [design/review-agent.md](design/review-agent.md) — 独立审查智能体（补记忆 / 改技能）
 18. [design/approval.md](design/approval.md) — 审批与风险分级
 19. [design/i18n.md](design/i18n.md) — 双语与本地化
-20. [design/configuration.md](design/configuration.md) — 配置与实例管理（五层配置 / 校验 / 预设）
+20. [design/configuration.md](design/configuration.md) — 配置与实例管理（五层配置 / 校验 / 预设）（0.7.3 起内置能力技能 `model-config-guide` 给 agent 侧 model / provider 速查，判据仍以本文为准）
 21. [security/self-guard.md](security/self-guard.md) — 自我防护与审批
 22. [security/git-destructive-gate.md](security/git-destructive-gate.md) — 丢弃 / 销毁类 git 闸门（别把工作弄没）
 23. [contracts/adapter-contract.md](contracts/adapter-contract.md) — 适配器契约（平台 + 模型 Provider）
@@ -44,7 +44,7 @@
 26. [ADR.md](ADR.md) — 关键决策及其权衡
 27. [design/bundled-runtime.md](design/bundled-runtime.md) — 内置运行时（已实现）：解释器与依赖随包分发，安装不再依赖联网；§13 是**依赖契约**（只承诺运行期闭包 + `doctor --deps` 验证入口）
 28. [design/provider-endpoint.md](design/provider-endpoint.md) — 模型端点可配置：自建 / 第三方 base URL 与接口方言
-29. [design/account-identity.md](design/account-identity.md) — 智能体独立 ID（16 位）与主子关系：身份、寻址、注册与迁移
+29. [design/account-identity.md](design/account-identity.md) — 智能体独立 ID（16 位）与主子关系：身份、寻址、注册与迁移（0.7.3 已落地全局身份目录 `GET /v1/identities` 与 `last_seen_at`，见 §6.3 / §6.4）
 30. [design/unified-uid.md](design/unified-uid.md) — 统一身份：内核铸币与渠道绑定（人 / 智能体同一账本，渠道 ID 只做绑定）
 31. [design/web-chat-multi-agent.md](design/web-chat-multi-agent.md) — 网页聊天多智能体入口：以牧笛客户端身份收发，联系人=活 agent，会话按 seq 增量
 32. [design/embed-chat.md](design/embed-chat.md) — 可嵌入对话窗：iframe + 租户签名令牌，工作台只提供入口
@@ -60,9 +60,9 @@
 面向「把 Story/Flow 通过接口开放出去」的一组文档。**只读读面已实现（部署件见 `deploy/` 与 [api-deploy.md](api-deploy.md)）；写面仍在设计阶段**。
 
 - [design/notify-bridge.md](design/notify-bridge.md) — 通知桥：事件白名单、收件人判定、游标与重试、应用身份
-- [design/db-issue-refactor.md](design/db-issue-refactor.md) — Issue 数据模型三步整改（project 列 / 组件改名 / 表改名）
+- [design/db-issue-refactor.md](design/db-issue-refactor.md) — Issue 数据模型三步整改（project 列 / 组件改名 / 表改名）（0.7.3 · #268 已落地：`parent_issue_id` 重挂 / 清空与 Issue 列表原生过滤）
 - [design/glossary.md](design/glossary.md) — 术语唯一真源：Issue / type=story|bug / Task / Phase，旧名映射与禁用词
-- [design/access-and-membership.md](design/access-and-membership.md) — 接入补口：成员与首 owner 初始化、门户短票交换、身份只读查询、外部身份只读解析、交付提交即冻结
+- [design/access-and-membership.md](design/access-and-membership.md) — 接入补口：成员与首 owner 初始化、门户短票交换、身份只读查询、外部身份只读解析、交付提交即冻结（0.7.2 已落地项目范围枚举；0.7.3 补全全局身份目录 §3.3）
 - [design/agent-enrollment.md](design/agent-enrollment.md) — 智能体自助注册：可信 issuer 断言（HS256 compact JWT、TTL ≤120s、进程内 jti 防重放）→ 同一事务建身份+映射（幂等、不合并、不复活）→ 绑定前 bootstrap 凭据 → bootstrap 最小权限路径 / 绑定后短票换取 / 撤销回收 → MCP 侧新旧映射双向解析与端到端示例
 - [design/email-invitations.md](design/email-invitations.md) — 邮箱预置与首次登录认领：邀请表（pending → claimed）、CLI 导入/撤销/补偿、嵌入令牌的 email / email_verified claim、跨库 saga 与 reconcile
 - [design/agent-ownership.md](design/agent-ownership.md) — 智能体归属绑定（P0 + P1a/P1b/P1c + P2a/P2b/P3 + P5a 已实现；P4 门户与 P5b 授权管理入口不在内核交付范围，集成方基于 API 自建）：`agent_ownership` / 请求 / 审计 / 授权四张表、request → confirm → revoke 状态机与 revision 版本线、17 项授权清单与「写隐含读」、领域层幂等与失败码、六级核验链的归属级与授权级（`X-Shepherd-Acting-As` + owner 天花板）、运维 CLI（含默认授权回填）、申请 / 查询 / 确认 / 拒绝 / 撤销 / owner 反查七个 HTTP 端点与「只给申请开 bootstrap 例外」的裁定、写路径的条件更新（`revision_conflict`）与快照导入边界
@@ -85,7 +85,7 @@
 - [design/flow-phase-graph.md](design/flow-phase-graph.md) — 阶段图（阶段 3 已落地）：`flow_phase_edges` 显式边、`depends_on` 无环参与解锁 / `rework` 允许有环、拓扑序推导阶段状态、任务依赖的 `blocked` 派生态与旧库 `sequence` 兼容
 - [design/project-roles-and-kb.md](design/project-roles-and-kb.md) — 项目角色 × 智能体（`conversation` / `answer` / `curator`，priority 取用、`answer` 回落、`curator` 空 ⇒ None）与项目知识库元数据（`project_kb` 单值主键、repo_path 绝对路径或空），含 DDL 双写纪律与老库自愈口径
 - [design/project-kb-scaffold.md](design/project-kb-scaffold.md) — 项目知识库脚手架：一键建 `projects/<id>/knowledge/`（独立 git 仓库 + 独立 vault）、脚手架文件、父仓库忽略、`project_kb` 绑定，含确认门、幂等与失败回滚三条不变量
-- [design/project-kb-search.md](design/project-kb-search.md) — 项目知识库检索：检索协议（PROJECT.md → facts.yaml → 全文检索 → 顺链接读原文）、ripgrep `--json` 解析与 2 秒超时、rg 缺失降级扫描、`PROJECT.md` 2k token 硬上限、`facts.yaml` 结构化，含「引用必须带路径」与不引入向量索引的理由
+- [design/project-kb-search.md](design/project-kb-search.md) — 项目知识库检索：检索协议（PROJECT.md → facts.yaml → 全文检索 → 顺链接读原文）、ripgrep `--json` 解析与 2 秒超时、rg 缺失降级扫描、`PROJECT.md` 2k token 硬上限、`facts.yaml` 结构化，含「引用必须带路径」与不引入向量索引的理由（0.7.3 · #255：`knowledge` 的 `project` 接受内部 id / `project_key` / 项目名，唯一解析点 `flow/projects.py::resolve_project_ref`）
 - [design/project-kb-inbox-curator.md](design/project-kb-inbox-curator.md) — 项目知识库收件箱与整理者：`inbox/` 提交模板与状态机（`proposed → accepted → merged / rejected`）、指纹去重、六件事（去重 / 分类 / 提炼 / 挂链 / 裁决 / 巡检）、触发判据与 `.curator.lock` 互斥、无整理者只进不出（不兜底），以及 `PROJECT.md` 追加失败逐字回滚
 - [design/kb-rollout-canary.md](design/kb-rollout-canary.md) — 项目知识库灰度：四个开关（`projects.enabled` / `knowledge.enabled` / `curator.enabled` / `gateway.topic_sync.enabled`，默认全关）、受门禁入口（关 = 不建目录 / 不检索 / 不整理）、指标口径（同步耗时 / 飞书 API 失败率 / truncated / inbox 积压 / 检索 p95 / `topic_sync.disabled_by_permission`）、单群灰度顺序与 < 5 分钟回滚程序
 - [design/project-binding.md](design/project-binding.md) — 群 → 项目绑定（runtime.db `project_groups`，一群一项目、`bound_by` 必填、解析失败 ⇒ None）：`bind_project` 工具的 owner/白名单判据、每消息上下文注入、审计复用 `decision_audit`，含迁移与运行时自愈 DDL 双写纪律
