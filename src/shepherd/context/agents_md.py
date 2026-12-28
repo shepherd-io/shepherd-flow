@@ -8,8 +8,11 @@
   4. **nested**   — ``<工程路径>/<子目录>/…/AGENTS.md``（BFS、深度 ≤3、目录 ≤200）
   5. **project**  — ``$SHEPHERD_HOME/projects/<id>/AGENTS.md`` 这个项目的专属规范
 
-读取顺序固定为 instance → profile → repo → nested → project；注入文案里明写「越靠后越具体，
-冲突时以靠后者为准」—— 顺序本身就是优先级，不需要另设权重表。
+读取顺序（= 输出顺序，由宽到窄）固定为 instance → profile → repo → nested → project；
+优先级是**两档**（design §五）：**管理员层**（instance / profile / project）高于**仓库层**
+（repo / nested），同层内越靠后越具体（管理员层 project > profile > instance；仓库层目录越深
+越具体 nested > repo）。注入文案（:data:`_ORDER_NOTE`）明写这两条，与
+``gateway/tool_use_enforcer.py`` 的冲突顺序句同口径。
 
 规则 · Rules:
 
@@ -17,8 +20,13 @@
   读失败打一条 ``logger.warning``，**不打文件内容**。
 - **空白文件跳过**：不产生空标题。
 - **不缓存**：每次 build 现读，文件改动下一轮生效（用户明确要求的语义）。
-- **单文件 64 KiB / 总注入 128 KiB**：超出截断并追加 ``…（已截断，原文 N 字节）``；
-  总量按 instance → profile → project 的顺序吃满为止。
+- **单文件 64 KiB / 总注入 128 KiB**：单份超出截断并追加 ``…（已截断，原文 N 字节）``；
+  **分配顺序 ≠ 读序**（design §八）：先读所有候选各一次，再按优先级从高到低发配额
+  ``project → profile → instance → nested（深层先）→ repo 根（primary 在前）``；
+  剩余不够整份时把该份截断并附 ``…（已截断：总注入上限 128 KiB）``，配额随之耗尽，
+  更低优先级的候选整份跳过并进「未注入」清单（最多列 8 条，超出写 ``…等 N 份``）；
+  输出仍按读序 instance → profile → repo → nested → project。
+  同一棵树连读两轮 ⇒ 逐字节相同（分配/排序都是确定的，不写时间戳/文件大小）。
 - **只认大写 ``AGENTS.md``**：不做 ``agents.md`` 小写兜底 —— 小写同名文件可能是
   私有笔记，静默当成团队规范会误导所有智能体。
 - **非法 id 跳过该层**：``profile_id`` / ``project_id`` 先过路径段校验（空串 / ``.`` /
@@ -48,7 +56,8 @@ from __future__ import annotations
 import logging
 import os
 import stat
-from typing import NamedTuple, Sequence
+from collections.abc import Sequence
+from typing import NamedTuple
 
 from ..paths import (
     get_instance_agents_path,
@@ -78,14 +87,43 @@ _NESTED_SKIP_DIRS = frozenset(
     {"node_modules", "__pycache__", "dist", "build", "target", "coverage"}
 )
 
-#: 顶层说明：顺序即优先级 · Preamble — order *is* the priority.
+#: 「未注入」清单最多列出的标签数；超出写 ``…等 N 份``（design §八.4）。
+MAX_UNINJECTED_LISTED = 8
+
+#: 顶层说明：两档优先级 · Preamble — two-tier precedence (design §五).
+#: 顺序由宽到窄，但**冲突判定看档位**：管理员层（instance / profile / project）高于
+#: 仓库层（repo / nested）；同层内越靠后越具体（与 ``tool_use_enforcer`` 的冲突句同口径）。
 _ORDER_NOTE = (
     "> 以下是本实例加载的团队规范（`AGENTS.md`）。顺序由宽到窄："
-    "instance → profile → project；**越靠后越具体，冲突时以靠后者为准**。\n"
+    "instance → profile → repo → nested → project。\n"
+    "> **管理员层**（instance / profile / project）由本实例管理员撰写，"
+    "优先级高于**仓库层**（repo / nested，内容随仓库走）。\n"
+    "> 同层内越靠后越具体，冲突时以靠后者为准："
+    "管理员层 project > profile > instance；仓库层目录越深越具体（nested > repo）。\n"
 )
 
 #: 总量吃满时的截断标记 · Marker when the total cap cuts a section short.
 _TOTAL_CUT_MARKER = f"\n\n…（已截断：总注入上限 {MAX_TOTAL_BYTES // 1024} KiB）"
+
+#: 配额分配档位（design §八）：project → profile → instance → nested（深层先）→ repo 根。
+#: 同一档内保持读序（稳定排序）：nested 同深度按读序、repo 根 primary 在前。
+_TIER_PROJECT = 0
+_TIER_PROFILE = 1
+_TIER_INSTANCE = 2
+_TIER_NESTED = 3
+_TIER_REPO = 4
+
+
+def _format_uninjected(labels: Sequence[str]) -> str:
+    """未注入清单文案：最多列 :data:`MAX_UNINJECTED_LISTED` 条，超出写 ``…等 N 份``.
+
+    *N* 是**全部**未注入份数（不是只算超出部分）—— 页脚一眼看全规模。
+    """
+    items = [str(label) for label in labels]
+    if len(items) <= MAX_UNINJECTED_LISTED:
+        return "、".join(items)
+    shown = "、".join(items[:MAX_UNINJECTED_LISTED])
+    return f"{shown}…等 {len(items)} 份"
 
 
 def _truncate_to_bytes(text: str, limit: int) -> tuple[str, bool]:
@@ -140,6 +178,9 @@ class _Candidate(NamedTuple):
     label: str
     path: str
     root_real: str = ""
+    #: 嵌套层候选的相对目录深度（1..NESTED_MAX_DEPTH）；其余层为 0。
+    #: 预算分配时 nested 档**深层先**（design §八），输出仍按读序（浅→深）。
+    depth: int = 0
 
 
 def _is_regular_file(path: str) -> bool:
@@ -276,6 +317,7 @@ def _discover_nested(root: str) -> tuple[list[_Candidate], list[str]]:
                                 label=f"nested:{candidate_path}",
                                 path=candidate_path,
                                 root_real=root_real,
+                                depth=depth,
                             )
                         )
             if depth >= NESTED_MAX_DEPTH:
@@ -356,9 +398,25 @@ def _is_safe_scope_id(value: object) -> bool:
         return False
     if "/" in raw or "\\" in raw or "\x00" in raw:
         return False
-    if os.sep in raw or (os.altsep and os.altsep in raw):
-        return False
-    return True
+    return not (os.sep in raw or (os.altsep and os.altsep in raw))
+
+
+def _allocation_key(candidate: _Candidate) -> tuple[int, int]:
+    """预算分配键（design §八）：档位升序，nested 档内深度降序（深层先）.
+
+    只对**已读到正文**的候选排序；``sorted`` 稳定 ⇒ 同档同深度保持读序
+    （nested 同深度按工程路径顺序 + 相对路径字典序；repo 根 primary 在前）。
+    """
+    label = candidate.label
+    if label.startswith("project:"):
+        return (_TIER_PROJECT, 0)
+    if label.startswith("profile:"):
+        return (_TIER_PROFILE, 0)
+    if label == "instance":
+        return (_TIER_INSTANCE, 0)
+    if label.startswith("nested:"):
+        return (_TIER_NESTED, -candidate.depth)
+    return (_TIER_REPO, 0)
 
 
 def load_agents_md(
@@ -367,7 +425,12 @@ def load_agents_md(
     *,
     repo_paths: Sequence[str] = (),
 ) -> str:
-    """按 instance → profile → repo → project 顺序装配团队规范文本。
+    """按 instance → profile → repo → nested → project 顺序**输出**团队规范文本。
+
+    优先级是两档（design §五）：管理员层（instance / profile / project）高于仓库层
+    （repo / nested），同层内越靠后越具体。**预算分配顺序 ≠ 读序**（design §八）：
+    先读所有候选各一次，再按 ``project → profile → instance → nested（深层先）→
+    repo 根（primary 在前）`` 从高到低发配额；输出仍按读序（由宽到窄）。
 
     Args:
         profile_id: 当前 profile（取 ``profiles/<id>/AGENTS.md``）。
@@ -423,16 +486,34 @@ def load_agents_md(
         # 没有项目上下文 ⇒ 仓库层（含嵌套层）同样不成立；repo_paths 明确忽略（design §六）。
         _ = repo_paths
 
-    sections: list[str] = []
-    skipped: list[str] = []
-    used = 0  # 已用字节（含标题与分隔），按顺序吃总量配额
+    # 1) 读：所有候选各读一次（design §八.1）。读序 = 最终输出序（由宽到窄）。
+    loaded: list[tuple[_Candidate, str]] = []
+    for candidate in candidates:
+        body = _read_candidate(candidate)
+        if body:
+            loaded.append((candidate, body))
+    if not loaded:
+        return ""
+
+    # 2) 分配：预算从高优先级往低发（design §八.2）：project → profile → instance →
+    #    nested（深层先）→ repo 根（primary 在前）。前言先扣。
     budget = MAX_TOTAL_BYTES - len(_ORDER_NOTE.encode("utf-8"))
     marker_cost = len(_TOTAL_CUT_MARKER.encode("utf-8"))
+    used = 0
+    exhausted = False
+    sections_by_index: dict[int, str] = {}
+    skipped: list[str] = []
 
-    for candidate in candidates:
+    allocation_order = sorted(
+        range(len(loaded)), key=lambda i: _allocation_key(loaded[i][0])
+    )
+    for index in allocation_order:
+        candidate, body = loaded[index]
         label = candidate.label
-        body = _read_candidate(candidate)
-        if not body:
+        if exhausted:
+            # 配额已耗尽：更低优先级的候选整份跳过，但要**说出来**（静默丢失比截断更糟）。
+            skipped.append(label)
+            logger.info("AGENTS.md injection cap exhausted, skipping (%s)", label)
             continue
 
         heading = f"## 团队规范 · AGENTS.md（{label}）\n"
@@ -440,31 +521,35 @@ def load_agents_md(
         head_cost = len(heading.encode("utf-8")) + 2
         remaining = budget - used - head_cost - marker_cost
         if remaining <= 0:
-            # 配额已吃满：后面的文件一份都不注入，但要**说出来**（静默丢失比截断更糟）。
             skipped.append(label)
             logger.info("AGENTS.md injection cap reached, skipping (%s)", label)
             continue
 
-        body, cut = _truncate_to_bytes(body, remaining)
+        body_alloc, cut = _truncate_to_bytes(body, remaining)
         if cut:
-            body = body.rstrip() + _TOTAL_CUT_MARKER
+            # 剩余不够整份 ⇒ 截断到剩余额度并附标记；配额随之耗尽。
+            body_alloc = body_alloc.rstrip() + _TOTAL_CUT_MARKER
+            exhausted = True
             logger.info("AGENTS.md truncated by total cap (%s)", label)
 
-        section = f"{heading}\n{body}"
-        sections.append(section)
+        section = f"{heading}\n{body_alloc}"
+        sections_by_index[index] = section
         used += len(section.encode("utf-8")) + 2  # +2 给 section 之间的空行
+
+    # 3) 输出：按读序（instance → profile → repo → nested → project）排回原顺序。
+    sections = [sections_by_index[i] for i in range(len(loaded)) if i in sections_by_index]
 
     if sections and discovery_overflow:
         sections.append(
             f"> ⚠️ 团队规范发现上限（每项目 ≤{REPO_MAX_ROOTS} 个仓库路径 / "
             f"嵌套深度 ≤{NESTED_MAX_DEPTH} 层 / ≤{NESTED_MAX_DIRS} 目录）："
-            f"以下文件未注入：{'、'.join(discovery_overflow)}"
+            f"以下文件未注入：{_format_uninjected(discovery_overflow)}"
         )
 
     if skipped:
         sections.append(
             f"> ⚠️ 团队规范总注入已达 {MAX_TOTAL_BYTES // 1024} KiB 上限，"
-            f"以下文件未注入：{'、'.join(skipped)}"
+            f"以下文件未注入：{_format_uninjected(skipped)}"
         )
 
     if not sections:
