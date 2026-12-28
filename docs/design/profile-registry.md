@@ -6,7 +6,7 @@
 >
 > **前置阅读**：[配置与实例管理](configuration.md) §2.1（读面）与 §7.1（创建）、[感知层](perception.md) §六（能力矩阵）、[会话与记忆](session-and-memory.md) §4.9（`memory.db` 首启与载体基线）、ADR《配置读面以文件与扫描为准》（2026-12-02）。
 
-> 状态：**0.8.0 设计定稿（docs-only）** —— 本文只定规格，不含代码改动、迁移文件或接口契约改动；实施拆解见 §十一。
+> 状态：**0.8.0 已落地（M1–M5）** —— 落地 `profile_files.py`、`profile_index.py`、`profile_cli/`（`registry rebuild` / `validate` / `profile`）、`flow/avatar.py` 与 `identity.py`（`display_name` 一条实现）、`perception/capability_matrix.py`（声明源回配置）、`config_loader.py` / `config_schema.py` / `config_validator.py`（`capabilities.capability_domains` 登记）、`tools/db_query.py`（移除 `registry`）；实施拆解见 §十一。
 
 ---
 
@@ -357,7 +357,7 @@ derive(profiles_dir) -> DeriveResult(
 | [docs/README.md](../README.md) | 目录第 41 条 + 「文档 ↔ 代码映射」新增一行 |
 | [ADR.md](../ADR.md) 索引 / [ADR-A108](../adr/ADR-A108-profile-yaml-single-source.md) | 新增 2026-12-28 条目（本设计，`ADR-A108`） |
 | `scripts/install.sh` 的过期注释 | 实现卡（M5）更正：`profile validate` 已不构造 `Registry` |
-| [configuration-facts.md](configuration-facts.md) | **生成物**：M4 落地 schema 条目后重跑 `scripts/gen-config-table.py`（本 PR 不动） |
+| [configuration-facts.md](configuration-facts.md) | **生成物**：M4 已落地 schema 条目并重跑 `scripts/gen-config-table.py`（`--check` 零 diff） |
 | [migration-baseline.md](migration-baseline.md) | 不改（无新迁移） |
 
 ---

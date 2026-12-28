@@ -6,7 +6,7 @@
 >
 > **前置阅读**：[审批与风险分级](approval.md) §4.5（审批人身份）、[统一身份](unified-uid.md)（binding 与 scope）、[智能体身份](account-identity.md)（uid / handle）、[接入补成员](access-and-membership.md) §1 / §8、[智能体归属](agent-ownership.md)（owner / `acting_as`）。
 
-> 状态：**0.8.0 设计定稿（docs-only）** —— 本文只定规格，不含代码改动、迁移文件或契约改动；实施拆解见 §八。
+> 状态：**0.8.0 已落地（M1–M4）** —— 落地 `approval/decider_identity.py`（`resolve_decider`）、`identity_store`（`identity_links` + `active_link_of` / `canonical_human_uid`）、`approval/engine.py` + 迁移 `071_approval_decided_by_uid.sql`（`decided_by_uid` 双键）、审批驱动写入 + `same_human()` 接线、`approval/identity_repair.py`（`repair-approval-ownership`）、`cli.py`（`identity link|unlink|links|repair-approval-ownership`）；实施拆解见 §八。
 
 ---
 

@@ -822,6 +822,54 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
    ```
 
+### 2.25 升级到 0.8.0
+
+0.8.0 是 0.7.3 之上的审批治理 / 上下文 / 学习版本：**审批作用域** once / session / always（#213）—— `approval_requests.scope` 一列 + `approval_grants` 表，作用域只落在闭集可记忆类别（`tool=terminal` × `category=self_modify` × `target_class=other` × 带只读证据 × 扫描完整），写 / 不可逆 / 未知一律 `once`，`always` 30 天 TTL（常量，不设配置键）、可撤销、不跨 profile，`session` 只在进程内（换会话 / 重启失效），本地 CLI `shepherd approval grants list|revoke|prune|stats`；**审批人规范身份**（#405）—— `identity.db` 新表 `identity_links`（显式 `alias_uid → canonical_uid`，仅 proven platform-admin CLI `shepherd identity link|unlink|links` 可写，不改绑 `account_bindings`、不合并 / 停用身份）、`approval_requests.decided_by_uid` 双键落库（决策时快照、永不改写、老行不回填）+ `context.decided_identity` 证据、审批驱动写入（`project_create` 的 `created_by` + owner、`cron renew` / 归档回执的 `approved_by`）一律写 canonical uid（解析失败 ⇒ `create_failed` / `approver_identity_*`，不落半截），授权判定仍按 uid 字面（链接不是授权，只有同人比较走 `same_human()`），旧归属修复命令 `shepherd identity repair-approval-ownership`（默认 dry-run）；**profile 元数据唯一真源**（#102）—— `profiles/<id>/profile.yaml` 是唯一真源、`memory.db::profile_registry` 是唯一派生索引（`shepherd profile registry rebuild [--dry-run|--apply]` 重建，`registry.db` / `data/registry.db` 退役，`profile registry sync` 与 `profile list --status` 删除，`db_query db="registry"` 给迁移报错）；**AGENTS.md 五层发现域**（#296，instance / profile / repo / nested / project，管理员层高于仓库层，预算 64 / 128 KiB 按优先级倒着发）；**证据化学习审查**（#134，`memory.db` 自愈三表 + 五个 `deployment.learning_review.evidence.*` 键，缺省关）；**terminal 的只读替代工具**（#232：新工具 `list_dir`、只读 `git` 六动作、`search_files` 的 `ignore_case` / `literal` / `context`）；**ADR 稳定 ID 与一文件一决策**（#339，`docs/adr/ADR-<ID>-<slug>.md`，111 条迁移）；以及 **code-exec 只读证明**放宽到惯用壳层写法（#170）与 `git reflog expire --expire=now --all` + `git gc --prune=now` 从 deny 改为 approval（#242）。**有 schema 增量（两个新迁移）**：flow.db 新增迁移 **071**（`071_approval_decided_by_uid.sql`，只给 `approval_requests` 加一列 `decided_by_uid TEXT NOT NULL DEFAULT ''`，无 CHECK、无索引、不回填）与 **072**（`072_approval_grants.sql`，新建 `approval_grants` 表 + 唯一索引 `idx_approval_grants_key(profile_id, pattern_key)`，并给 `approval_requests` 加一列 `scope TEXT NOT NULL DEFAULT 'once'`）；latest 从 **070** 变为 **072**；runtime.db 无新迁移（latest 仍是 **036**），升级支持基线仍是 **043**（0.2.0）。新增 **6 个配置登记**（`capabilities.capability_domains` + 五个 `deployment.learning_review.evidence.*`），不新增环境变量或 Python 依赖；HTTP 契约仍 **196** 个操作。完整说明见 [releases/v0.8.0.md](releases/v0.8.0.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.7.3 = 070，0.8.0 = 072（**071 与 072 都在本版**）。043 / 049 两个冻结快照 → latest（072）的路径仍由 PR 门禁 `migration-window` 验证。
+2. **备份照旧。** 换包前备份 `flow.db`、`identity.db`、`memory.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚 = 停进程 → 换回 0.7.3 包与备份，WAL 文件一并处理）。
+3. **flow 迁移要跑（071 + 072）。**
+   - **071**：`ALTER TABLE approval_requests ADD COLUMN decided_by_uid TEXT NOT NULL DEFAULT ''` —— 审批决策时的**规范人类 uid 快照**；`''` = 未解析 / 机器键 / 歧义 / 账本不可读（fail closed，不得据此铸造归属）。写到不改；重复 / 并发决策不覆盖（`UPDATE … WHERE id=? AND status='pending'`）。**老行不回填**（读侧需要时按 `decided_by` 现解析）。
+   - **072**：新建 `approval_grants`（`grant_id` `agr-<8 hex>` 主键、`profile_id`、`pattern_key`、`pattern_label`、`category` / `verb` / `form` / `target` / `evidence` 五段冗余列、`source_approval_id`、`granted_by` / `granted_by_name` / `granted_by_uid` 三键快照、`granted_at`、`expires_at`（`granted_at` + 30 天，常量 `APPROVAL_GRANT_TTL_DAYS`）、`revoked_at` / `revoked_by` / `revoke_reason`、`use_count` / `last_used_at`；无 CHECK、无外键；唯一索引 `idx_approval_grants_key(profile_id, pattern_key)` ⇒ 再次授予是 upsert、行只改不删）**并** `ALTER TABLE approval_requests ADD COLUMN scope TEXT NOT NULL DEFAULT 'once'`（`once` / `session` / `always`；老行默认 `once` = 当时语义，**不回填**）。`session` 作用域不落库（进程内表，64 pattern / 会话 × 128 会话，换会话 / 重启失效）。
+   - 四处同改：`approval/engine.py::SCHEMA_SQL` / `_ensure_schema_on`（072 另调 `approval/grants.py::ensure_schema`）/ `flow/db.py::RUNTIME_REQUIRED_TABLES`（加 `approval_grants`）+ `_RUNTIME_COLUMN_DDL` / 迁移文件。生产 `flow.db` 由 `ensure_schema()` 自愈。
+   - **不占迁移号的自愈对象**：`identity.db` 的 `identity_links`（`identity_store._ensure_schema()` 幂等建表）；`memory.db` 的 `learning_signal_observations` / `learning_proposals` / `learning_proposal_events`（`learning/proposal_store.py::ensure_schema()` 幂等建表）。`schema_baseline` 与冻结快照不改。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.8.0`。
+5. **配置面（6 个登记；均无需手工改配置）：** `capabilities.capability_domains`（`list`，缺省 `[]`，`live`，`writable_by=agent`——YAML 里早就写着但之前未登记，`validate` 不再报 `UNKNOWN_KEY`）；`deployment.learning_review.evidence.enabled`（`false`）/ `.max_suggestions_per_tick`（`3`）/ `.min_observations`（`2`）/ `.provisional_ttl_days`（`30`）/ `.recheck_default_days`（`30`），全部 `live`。没有新环境变量或 Python 依赖；`docs/design/configuration-facts.md` 已同步。
+6. **新 API 面 / 新权限：无。** HTTP 契约仍 **196** 个操作（`info.version` 为 `0.8.0`），没有新路由、没有新权限档。新增的是本地 CLI（`shepherd approval grants …`、`shepherd identity link|unlink|links|repair-approval-ownership`、`shepherd learning proposals …`、`shepherd profile registry rebuild`）与两个只读工具（`list_dir` / `git`）。
+7. **行为变化 / 默认值：**
+   - **审批作用域默认 `once`**；升级后没有任何 `approval_grants` 行；飞书卡上 `approve` 回调仍是 `once`，可记忆的只读形状多出 `approve_session` / `approve_always` 两枚按钮（会话未知时没有 session 按钮）；被 grant 覆盖的自动行写 `decided_by='grant:<id>'` + 一条 `self_guard_events`（`decision='allow'`）。写 / 不可逆动作永远两枚按钮、永远 `once`。grant 只降询问频率，不改任何安全判据。
+   - **审批人身份默认不变**：没有 active 链接的部署行为逐字不变；绑定命中而无链接 ⇒ 保留聊天 uid；证据不足 / 歧义 ⇒ `decided_by_uid=''` 且审批驱动写入 fail closed（`project_create` 落 `create_failed`，错误码 `approver_identity_unresolved` / `approver_identity_ambiguous` / `approver_identity_invalid` / `approver_identity_unavailable`）。
+   - **`profile registry` 退役**：`shepherd profile registry sync` 与 `profile list --status` 已删除（无别名）；`db_query db="registry"` 返回专用迁移提示（指向 `db="memory"` 的 `profile_registry`，真源 `profile.yaml`）；索引行 `status` 恒为派生常量 `active`。迁移步骤见 [profile-registry.md](design/profile-registry.md) §7.3：备份 `memory.db`（`.backup`）→ `profile registry rebuild --dry-run` → `--apply` → 核对（`profile_registry` 行数 == 有 `profile.yaml` 的目录数；无指向不存在身份的 `capability_matrix` 行；`profile validate --all` 卫生段 `orphans=0 unmanaged=0 drifted=0`）→ 手工 `rm -f` 两份退役文件（命令只打印提示，从不自己删）。
+   - **AGENTS.md**：`repo` / `nested` 两层开始被注入，`project` 层接线（五层，管理员层高于仓库层；只认大写 `AGENTS.md`；缺失文件时上下文逐字不变）。
+   - **学习审查默认关**：`deployment.learning_review.evidence.enabled=false` ⇒ Step 2.7 一步不跑、不建表、不读额外数据；打开后提案只进 `review_insight_inbox`（`kind='suggestion'`，≤300 字）与本地 CLI，不自动改任何记忆 / 技能 / KB。
+   - **新工具**：`list_dir` 与 `git`（只读六动作）默认可见、不弹审批卡；`search_files` 新参数 `ignore_case` / `literal` / `context`（上限 5）缺省关闭 ⇒ 现有调用逐字不变。可见工具快照需一次性重录（`scripts/tool_visibility_snapshot.py --write`）。
+   - **`git reflog expire --expire=now --all` + `git gc --prune=now`** 由 deny 改为 approval（仍不可逆、仍按任意身份审批、无干净仓豁免；`git filter-branch` 仍 deny）。
+   - **code-exec 只读证明**：`cd … && …`、`2>&1 | tail`、只读管道消费者与纯表达式现在可证为只读（少弹卡）；写 / 重定向落盘 / `tee` / `sed -i` 仍回落 `unknown`。
+8. **旧数据修复（#405 · 运维动作，不是升级自动步骤）。** 升级**不会**自动改任何 `projects.created_by` 或 `project_members` 行。要修复历史审批误铸的归属，由运维在维护窗口（`BEGIN IMMEDIATE` 会阻塞写者）按顺序执行：
+
+   ```bash
+   # 1) 建立显式链接（默认 dry-run；--apply 需要进程内已证明的 platform-admin，无 --by）
+   shepherd identity link <alias_uid> --to <canonical_uid> --reason "…" --apply
+   # 2) 只读清点：列出候选与歧义（零写入，可反复跑）
+   shepherd identity repair-approval-ownership [--alias <uid>] [--json]
+   # 3) 落地：强制备份 + 单事务 + 幂等 + 审计事件
+   shepherd identity repair-approval-ownership --apply --reason "…"
+   ```
+
+   - **只修可证明的**：active `identity_links` 的 alias A → active human canonical B，**且** `projects.created_by = A` **且** A 仍是该项目的 active `owner`。B 不是该项目 active 成员 ⇒ **rename**（原地改 uid，保留 role / granted_by / granted_at_ms）；B 已是 active 成员 ⇒ **merge**（先把 B 提到 owner，再撤销 A 的成员行；任何时刻至少保留一名 active owner，否则整个项目 skip `owner_guard`）。两者都追加 `ownership.decider_repaired`（`alias_uid` / `canonical_uid` / `link_id` / `before` / `after` / `action` / `approval_id` / `reason`）。
+   - **歧义只报告不修**：`not_approval_minted`（`created_by=A` 但无 A 的 owner 行）、`pending_grant_on_alias`（有 `pending_grants` 指向 A）、`canonical_not_active_human`、`multiple_owner_aliases`、`link_revoked`；`approval_unmatched` 只是警告，不阻止修复。
+   - **强制备份**：`--apply` 先用 SQLite Backup API 把 `flow.db`（含 WAL 一致快照）与 `identity.db` 复制到 `$SHEPHERD_HOME/backups/repair-approval-identity-<UTC ts>/`（`flow.db` / `identity.db` / `report.json`）；备份失败 ⇒ 中止、不写一字节。退出码：0 成功 / 1 IO 或事务失败 / 2 参数或前置校验拒绝 / 3 操作者无法证明。
+   - **绝不改**：`approval_requests`（含 `decided_by_uid`）、`domain_events` 老行、`project_members` revoked 行、`cron_grants`、`agent_ownership`、`project_paths`。修完二次 dry-run 必须 0 候选。设计与核对 SQL 见 [approval-identity.md](design/approval-identity.md) §七。
+9. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.8.0；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   python3 scripts/adr.py check
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
