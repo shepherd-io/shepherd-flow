@@ -3778,11 +3778,20 @@ async def _resolve_approval_and_notify(callback, done_notify: dict | None = None
             cache=_sender_name_cache,
             mask_fallback=False,
         )
+        # 0.8.0 · #405：审批人规范身份解析（只读）——
+        # open_id 只是证据：跟随显式身份链接归到规范人类 uid，落 decided_by_uid +
+        # context.decided_identity 证据（fail closed：解析不到就 ''，不猜）。
+        # 局部导入：本模块 import 期会起网关依赖，测试用 AST 提取本函数。
+        from shepherd.approval.decider_identity import resolve_decider
+
+        decider = resolve_decider(callback.decided_by, channel="feishu")
         await approval_engine.resolve(
             callback.approval_id,
             callback.action,
             decided_by=callback.decided_by,
             decided_by_name=name,
+            decided_by_uid=decider.uid,
+            decided_identity=decider.as_evidence(),
         )
     except Exception as exc:
         print(f"[approval] resolve failed: {callback.approval_id}: {exc}", flush=True)

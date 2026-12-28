@@ -208,10 +208,11 @@ def _events(world: World, action: str, resource_id: str = "") -> list[dict[str, 
 
 
 def test_migration_070_schema_shape(world: World):
-    """迁移 070：latest = 070；不预埋 issues.sprint_id；两张表在 RUNTIME_REQUIRED_TABLES。"""
+    """迁移 070：latest >= 070；不预埋 issues.sprint_id；两张表在 RUNTIME_REQUIRED_TABLES."""
     from shepherd import schema_baseline
 
-    assert schema_baseline.latest_schema_version() == 70
+    # 070 的判据是「070 已落地、latest 不倒退」；后续迁移（071 …）只增不改。
+    assert schema_baseline.latest_schema_version() >= 70
     assert "project_sprints" in flow_db.RUNTIME_REQUIRED_TABLES
     assert "issue_sprints" in flow_db.RUNTIME_REQUIRED_TABLES
 

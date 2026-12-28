@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     decided_by_name TEXT NOT NULL DEFAULT '',-- 决策人名字**快照**（展示用）
     context       TEXT NOT NULL DEFAULT '',-- JSON 扩展（业务上下文，用于执行或审计）
     created_at    TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-    resolved_at   TEXT
+    resolved_at   TEXT,
+    decided_by_uid TEXT NOT NULL DEFAULT ''-- 0.8.0 · #405 决策时规范人类 uid 快照（'' = 未解析 / 机器键 / 歧义）
 );
 CREATE INDEX IF NOT EXISTS idx_approval_status ON approval_requests(status, created_at);
 """
@@ -75,6 +76,24 @@ CREATE INDEX IF NOT EXISTS idx_approval_status ON approval_requests(status, crea
 def _now() -> str:
     """本地时间字符串 · Local time string (aligned with SQLite datetime('now','localtime'))."""
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _merge_decided_identity(context_text: str, decided_identity: dict) -> str:
+    """把 ``decided_identity`` 合并进 context JSON（既有 key 原样保留）.
+
+    0.8.0 · #405 §5.4：证据写 ``context.decided_identity``，不改任何既有 key；
+    原 context 不是对象 / JSON 坏了 ⇒ 从空对象起（不丢新证据）。
+    """
+    payload: dict[str, Any] = {}
+    if context_text:
+        try:
+            parsed = json.loads(context_text)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            payload = parsed
+    payload["decided_identity"] = decided_identity
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @dataclass
@@ -90,6 +109,7 @@ class ApprovalRequest:
     decision: str = ""
     decided_by: str = ""       # 机器键（open_id / 机器键），审计用
     decided_by_name: str = ""  # 名字快照（展示用）；空串 = 本列之前的老行
+    decided_by_uid: str = ""   # 规范人类 uid 快照（0.8.0 · #405）；空串 = 未解析 / 老行
     context: str = ""          # JSON string
     created_at: str = ""
     resolved_at: str = ""
@@ -169,18 +189,22 @@ def _connect(db_path: str | None = None) -> sqlite3.Connection:
 def _ensure_schema_on(conn: sqlite3.Connection) -> None:
     """建表 + **老库补列**（``CREATE TABLE IF NOT EXISTS`` 对已存在的表不补列）.
 
-    ``decided_by_name`` 是纯增量列：新库由 ``SCHEMA_SQL`` 直接带出来，老库靠这里的
-    ``ALTER TABLE ADD COLUMN``（幂等：先查 ``PRAGMA table_info``）。
+    ``decided_by_name``（043）与 ``decided_by_uid``（071）都是纯增量列：新库由
+    ``SCHEMA_SQL`` 直接带出来，老库靠这里的 ``ALTER TABLE ADD COLUMN``（幂等：先查
+    ``PRAGMA table_info``）。
     🔴 生产 flow.db 的**同一条 DDL** 还写在 ``flow/db.py::_RUNTIME_COLUMN_DDL``
-       与 ``migrations/043_approval_decided_by_name.sql`` —— 改一处要改三处。
+       与 ``migrations/043_approval_decided_by_name.sql`` /
+       ``migrations/071_approval_decided_by_uid.sql`` —— 改一处要改四处。
     """
     conn.executescript(SCHEMA_SQL)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(approval_requests)")}
-    if "decided_by_name" not in columns:
-        conn.execute(
-            "ALTER TABLE approval_requests "
-            "ADD COLUMN decided_by_name TEXT NOT NULL DEFAULT ''"
-        )
+    for column, ddl in (
+        ("decided_by_name", "decided_by_name TEXT NOT NULL DEFAULT ''"),
+        ("decided_by_uid", "decided_by_uid TEXT NOT NULL DEFAULT ''"),
+    ):
+        if column in columns:
+            continue
+        conn.execute(f"ALTER TABLE approval_requests ADD COLUMN {ddl}")
     conn.commit()
 
 
@@ -241,6 +265,9 @@ def _row_to_request(row: sqlite3.Row) -> ApprovalRequest:
         decided_by=row["decided_by"] if "decided_by" in row.keys() else "",
         decided_by_name=(
             row["decided_by_name"] if "decided_by_name" in row.keys() else ""
+        ),
+        decided_by_uid=(
+            row["decided_by_uid"] if "decided_by_uid" in row.keys() else ""
         ),
         context=row["context"] if "context" in row.keys() else "",
         created_at=row["created_at"] if "created_at" in row.keys() else "",
@@ -436,6 +463,8 @@ class ApprovalEngine:
         decision: str,
         decided_by: str = "",
         decided_by_name: str = "",
+        decided_by_uid: str = "",
+        decided_identity: dict | None = None,
     ) -> bool:
         """决策审批 · Resolve approval (approve/reject).
 
@@ -445,6 +474,12 @@ class ApprovalEngine:
         ``decided_by`` 是**机器键**（飞书 open_id / 机器键）：审计按它精确回查，
         语义不变、不回填。``decided_by_name`` 是决策当时的**名字快照**（展示用），
         解析不到名字时由调用方传掩码；老行没有它就是空串 ⇒ 渲染侧实时解析。
+
+        0.8.0 · #405：``decided_by_uid`` 是决策时的**规范人类 uid 快照**
+        （``''`` = 未解析 / 机器键 / 歧义 —— 不猜，调用方解析好再传）；
+        ``decided_identity`` 是解析证据 dict，合并进 ``context.decided_identity``
+        （既有 key 原样保留）。状态迁移是 ``UPDATE … WHERE id = ? AND status =
+        'pending'`` + rowcount 检查：重复 / 并发决策不会覆盖已落的双键。
         """
         if decision not in VALID_DECISIONS:
             raise ValueError(f"invalid decision: {decision!r} (valid: {VALID_DECISIONS})")
@@ -456,12 +491,29 @@ class ApprovalEngine:
             ).fetchone()
             if row is None or row["status"] != "pending":
                 return False
+            context_text = row["context"] if "context" in row.keys() else ""
+            if decided_identity is not None:
+                context_text = _merge_decided_identity(context_text, decided_identity)
             new_status = "approved" if decision == "approve" else "rejected"
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE approval_requests SET status = ?, decision = ?, decided_by = ?, "
-                "decided_by_name = ?, resolved_at = ? WHERE id = ?",
-                (new_status, decision, decided_by, decided_by_name, _now(), approval_id),
+                "decided_by_name = ?, decided_by_uid = ?, context = ?, resolved_at = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (
+                    new_status,
+                    decision,
+                    decided_by,
+                    decided_by_name,
+                    str(decided_by_uid or ""),
+                    context_text,
+                    _now(),
+                    approval_id,
+                ),
             )
+            if cur.rowcount == 0:
+                # 并发 / 重复决策：状态已被别人迁走 ⇒ 不覆盖它的双键、不 set event。
+                conn.rollback()
+                return False
             conn.commit()
         finally:
             conn.close()

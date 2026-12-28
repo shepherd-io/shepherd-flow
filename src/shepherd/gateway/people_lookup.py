@@ -270,18 +270,42 @@ def _ledger_name(
         return ""
     try:
         row = conn.execute(
-            "SELECT i.display_name AS display_name "
+            "SELECT b.uid AS uid, i.display_name AS display_name "
             "FROM account_bindings b JOIN identities i ON i.uid = b.uid "
             "WHERE b.channel = ? AND b.claim = ? AND b.external_id = ? "
             "AND (b.revoked_at IS NULL OR b.revoked_at = '') "
             "LIMIT 1",
             (channel, claim, key),
         ).fetchone()
+        if row is None:
+            return ""
+        name = str(row["display_name"] or "").strip()
+        if name:
+            return name
+        # 0.8.0 · #405：展示名跟随显式身份链接 —— 聊天侧 uid 没有 display_name 时，
+        # 看它 active 链接指向的 canonical uid 的 display_name（老卡也能读出名字）。
+        # 缺表（老库）⇒ 视为无链接；任何异常都回落到既有解析链（不阻断展示）。
+        uid = str(row["uid"] or "").strip()
+        if not uid:
+            return ""
+        try:
+            from ..identity_store import active_link_of
+
+            link = active_link_of(uid, conn=conn)
+            if link is not None:
+                canon = conn.execute(
+                    "SELECT display_name FROM identities WHERE uid = ? LIMIT 1",
+                    (link.canonical_uid,),
+                ).fetchone()
+                if canon is not None:
+                    return str(canon["display_name"] or "").strip()
+        except Exception:  # noqa: BLE001 - 展示增强失败不阻断既有解析链
+            return ""
+        return ""
     except sqlite3.Error:
         return ""
     finally:
         conn.close()
-    return str(row["display_name"] or "").strip() if row else ""
 
 
 def display_name(
