@@ -164,7 +164,7 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 |---|---|---|
 | 本地可回滚写：`add` / `commit` / `stash push\|pop` / `rm` / `mv` / `apply` / `am` / `merge` / `rebase`（以及只回退索引、不丢内容的裸 `reset`；`restore <file>` 在**脏**工作区会丢未提交改动 ⇒ 走销毁档按后果分档，见下） | **代码维度**：`developer_mode` ⇒ 免审批放行（必留痕）；管理员（生产模式）⇒ 审批；两者皆无 ⇒ 拒绝 | 只改仓库内状态，且有现成回滚通道（`reset` / `reflog` / `stash pop` / 重新 `apply`） |
 | `git push`（含 `--force` / `--delete`） | **任何身份一律审批**（绝不豁免） | 对外发布**不可逆** |
-| 会让内容无法从仓库内恢复：`reset --hard` / `checkout .` / `restore .` / `clean -f` / `stash drop\|clear` / `branch -D`（有未推送）/ `reflog expire` ＋ `gc --prune=now` / `filter-branch` | **状态层预检**按后果分档：会丢 ⇒ 审批；干净 ⇒ 放行；末两条 ⇒ **拒绝** | [丢弃 / 销毁类 git 闸门](git-destructive-gate.md)（v2.9） |
+| 会让内容无法从仓库内恢复：`reset --hard` / `checkout .` / `restore .` / `clean -f` / `stash drop\|clear` / `branch -D`（有未推送）/ `reflog expire` ＋ `gc --prune=now` / `filter-branch` | **状态层预检**按后果分档：会丢 ⇒ 审批；干净 ⇒ 放行；无日常用途的 `filter-branch` ⇒ **拒绝**（`reflog expire=now` ＋ `gc --prune=now` 的组合按 #242 走**审批**，不设干净豁免） | [丢弃 / 销毁类 git 闸门](git-destructive-gate.md)（v2.9） |
 | 命令文本命中**保护文件**（凭据 / 密钥 / 审计库 / 框架内置 SOUL） | **拒绝**（铁底线） | 与身份、模式、仓库归属**无关** |
 | **框架仓库之外**的 git 本地写 | 放行 ＋ 留痕（`target_class=other`） | 不归框架自我保护管辖 |
 

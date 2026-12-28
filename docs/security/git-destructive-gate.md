@@ -24,16 +24,22 @@
 无合法日常用途、且一次误用即不可逆：
 
 - `git filter-branch …` —— 重写历史，旧提交对象被销毁
-- `git reflog expire --expire=now --all` **＋** `git gc --prune=now`（同一条命令里）——
-  先作废「本地的后悔药」（reflog），再销毁不可达对象 ⇒ **连抢救通道一起铲掉**
-
-对照（**不是** deny）：裸 `git gc` / `git gc --auto` 与带保留期的 `git gc --prune` 一律**放行**
-—— 出厂 `gc.pruneExpire = 2.weeks.ago`，日常 gc 不会立刻销毁刚丢掉的提交；
-不带 `now` 的 `git reflog expire` 也按「有保留期」处理 ⇒ 走审批。
 
 ### approval（人类看一眼）
 
 有合法用途，但会丢东西：**任何身份一律审批**（`developer_mode` / `platform-admin` 都不豁免）。
+
+- `git reflog expire --expire=now --all` **＋** `git gc --prune=now`（同一条命令里，**#242**）——
+  先作废「本地的后悔药」（reflog），再销毁不可达对象 ⇒ **连抢救通道一起铲掉**。
+  v2.9 曾把这一组合放进 deny（无审批机会）；**0.8.0（#242）改到审批档**：两条**单独**出
+  本来就是审批，合起来却没有审批通道只会让收尾的写法此路不通。改后判决与「拆成两条
+  命令」一致（都是审批）；**不设「干净」豁免**、预检不跑，授权卡正文如实写明
+  「先作废后悔药、再销毁现场：不可达对象即刻销毁，连恢复通道一起铲掉（不可逆）」——
+  分类是它**自己的**形态（action 写明两条），不并进单条 `git reflog expire` 的审批档。
+
+对照（**不拦**）：裸 `git gc` / `git gc --auto` 与带保留期的 `git gc --prune` 一律**放行**
+—— 出厂 `gc.pruneExpire = 2.weeks.ago`，日常 gc 不会立刻销毁刚丢掉的提交；
+不带 `now` 的 `git reflog expire` 也按「有保留期」处理 ⇒ 走审批。
 
 ## 三、状态层：命中后先做只读预检
 
@@ -44,7 +50,7 @@
 | `git branch -D/-d <X>` | `rev-parse --abbrev-ref HEAD` ＋ `rev-parse <X>@{u}` ＋ `rev-list --count <上游>..<X>` | `X` 是当前分支 / 无上游 / 有未推送提交 ⇒ **approval**（写明将丢几个提交 + 首行 subject）；否则放行 |
 | `git checkout` / `restore` / `reset --hard` / `reset <ref>` / `clean` | `status --porcelain` | 非空 ⇒ **approval**（写明几个未提交改动 / 几个未跟踪文件）；空 ⇒ 放行 |
 | `git stash drop` / `clear` | `stash list` | 有条目 ⇒ **approval**（写明条数）；无 ⇒ 放行 |
-| `git update-ref -d` / `reflog expire` / `reflog delete` / `gc --prune=now` / `worktree remove` / `worktree prune` | 不需要 | **一律 approval**（不可逆、无「干净」豁免） |
+| `git update-ref -d` / `reflog expire` / `reflog delete` / `gc --prune=now` / `worktree remove` / `worktree prune` | 不需要 | **一律 approval**（不可逆、无「干净」豁免）。`reflog expire …=now` ＋ `gc --prune=now` 的组合同样是 approval（#242），有自己的 action 与后果正文 |
 
 **预检三条纪律**：
 
@@ -75,7 +81,8 @@
 - 进程内调用：`python3 -c "subprocess.run(['git', 'push'])"`
 - 脚本文件里的 push：`bash deploy.sh`
 - 底层等价物：`git send-pack`；别的发布面：`gh pr merge` 等
-- **拆成两条命令**的 `reflog expire` ＋ `gc --prune=now`（每条各自判定，跨命令的组合看不见）
+- **拆成两条命令**的 `reflog expire` ＋ `gc --prune=now`：跨命令的组合仍看不见，但每条各自
+  判定**都是 approval**（#242 之前组合是 deny ⇒ 拆开反而更松；现在两边一致，不再是分档差异）
 - 早于本闸门启动的进程（闸门随进程加载，重启后才生效）
 - 文本层对**引号内文本**仍可能误报（如 `echo "git reset --hard"`）—— 只读命令的文本里
   出现这些字样会被当成形态命中，代价是一次多余的审批，方向是 fail-closed
