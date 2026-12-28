@@ -112,6 +112,8 @@ tool:
     read_file: "读取"
     write_file: "写入"
     search_files: "搜索"
+    # 只读目录清单（list_dir · 0.8.0 · #232）—— 与 search_files 的「搜索」区分
+    list_dir: "列目录"
     patch: "修复"
     terminal: "终端"
     process: "进程"
@@ -214,6 +216,7 @@ tool:
     read_file: "{path}"
     write_file: "{path}"
     search_files: "{pattern}"
+    list_dir: "{path}"
     story_approval:                    # 单工具多动作（按 args[action] 分支）
       request: "申请放行 {story_id}"
       decide: "批复 {approval_id}"

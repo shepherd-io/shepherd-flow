@@ -62,6 +62,23 @@ SEARCH_DEFAULT_LIMIT = 50
 SEARCH_MAX_RESULTS_TO_FETCH = 2_000
 
 
+# ── list_dir · 目录清单（0.8.0 · #232 M2 · 设计 §4.1.3）─────────────────────
+# 与 search_files 同一纪律：**一处登记，别处引用** —— schema 默认值 / 上限校验 /
+# 截断文案都读这里，不许在 list_dir.py 里另写字面量。
+#: `limit` 默认值（模型可省参数 · 与 search_files 的 50 不同：目录清单看全一层更有用）
+LIST_DIR_DEFAULT_LIMIT = 200
+#: `limit` 上限（超限**拒绝**，不静默截断）；500 条 ≈ 一层目录的常规规模
+LIST_DIR_MAX_LIMIT = 500
+#: `depth` 上限（0 = 只列本层；超限拒绝）；再深就该换 path 逐个看了
+LIST_DIR_MAX_DEPTH = 3
+#: 总输出硬上限（字节）—— 与 ``SEARCH_MAX_OUTPUT_BYTES`` 同量级；截断保头 + 尾标
+LIST_DIR_MAX_OUTPUT_BYTES = 50_000
+#: 遍历访问上限（条目数）—— 防深树/大目录拖死（到上限即停并在结果里说明）
+LIST_DIR_MAX_VISIT = 20_000
+#: 墙钟预算（秒）—— 阻塞遍历跑在 ``asyncio.to_thread`` 里，但预算要按墙钟判
+LIST_DIR_TIMEOUT = 5
+
+
 # ── background processes · 后台进程（§5.2 长任务的三个承诺）────────────────────
 # 与 §5.1 同一纪律：**一处登记，别处引用** —— 工具 schema、拒绝文案、回收逻辑
 # 都从本表取值，任何一处都不许再写一遍字面量（否则又变成两处真相）。
