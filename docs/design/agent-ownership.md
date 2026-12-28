@@ -433,6 +433,7 @@ CLI **只做转接**：解析参数 → 调领域层 → 上屏，不写一行 S
 - ~~不提供 HTTP~~：**#28 P2a 已接入 5 个端点、P2b 已接入撤销与 owner 反查 2 个端点**（见 §6.1）；HTTP 层不写一条 SQL —— 七条路由全部走 `identity_ownership.OwnershipStore`（撤销与反查也一样）。
 - **不实现并发条件更新**：写方法已在 `BEGIN IMMEDIATE` 里，但「撤销与确认竞争」的显式用例与 `WHERE revision = ...` 的全面收紧属 P3；
 - **不碰 `identities` / `account_bindings`**：身份账本与渠道绑定维持原语义 —— 归属是**人与人之间的关系**，不是渠道绑定。
+- **不消费身份链接（0.8.0 · #405）**：显式身份链 `identity_links`（[审批人规范身份](approval-identity.md)）只影响**审批归属解析**与**同人比较**；本层的 `owner_uid`、`authz_revision`、授权集合与 `acting_as=owner` 一律按 uid 字面判定，**不跟随链接**。`agent_ownership.owner_uid` 是链接的 alias 时不会自动改写 —— 归属变更仍走显式 `ownership request → confirm`。
 
 已知限制：
 
@@ -745,7 +746,10 @@ shepherd ownership migrate-member-aliases --apply --by <human_uid>
 - 并发决定由写锁串行化，只会有一次真实执行。
 - 审计：`decided_by` / `decided_by_name` / `resolved_at`；批准后原动作的领域事件
   payload 追加 `requested_by` / `approved_by` / `approval_id`。凭据本身不写入审批
-  记录、响应或事件。
+  记录、响应或事件。0.8.0（#405）起同事务再写 `decided_by_uid`（actor uid 经
+  `identity_links` 归一后的规范 uid；[审批人规范身份](approval-identity.md)），
+  `self_approval` 判定改用 `same_human()`（A 提议、B 批准若 A→B 已链接仍是自批）；
+  响应投影不变。
 
 ### 9.4 验证
 

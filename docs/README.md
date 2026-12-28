@@ -54,6 +54,7 @@
 36. [runbooks/git-hooks.md](runbooks/git-hooks.md) — 把红线检查挂成 pre-push：装一次，之后漏跑不再可能
 37. [postmortem/](postmortem/) — 事故复盘与防复发
 38. [design/llm-upstream-retry.md](design/llm-upstream-retry.md) — 模型上游错误分类、有界重试与 `model.fallback` 模型链
+39. [design/approval-identity.md](design/approval-identity.md) — 审批人规范身份与旧数据修复（0.8.0 · #405 设计）：显式身份链接 `identity_links`、`decided_by_uid` 双键、审批驱动写入归 canonical uid、旧归属清点与修复命令
 
 ## 对外接口与状态完整性
 
@@ -104,6 +105,7 @@
 | [design/gateway.md](design/gateway.md) | `src/shepherd/gateway/`、`src/shepherd/readiness.py` |
 | [design/message-reliability.md](design/message-reliability.md) | `src/shepherd/gateway/run_feishu.py`、`core.py`、`router.py`、`turn_journal.py`、`src/shepherd/migrations-runtime/034_turn_journal.sql` |
 | [design/approval.md](design/approval.md) | `src/shepherd/security/approval.py`、`src/shepherd/approval/` |
+| [design/approval-identity.md](design/approval-identity.md) | `src/shepherd/approval/`、`src/shepherd/identity_store.py`、`src/shepherd/gateway/run_feishu.py`、`src/shepherd/gateway/people_lookup.py`、`src/shepherd/tools/project_tool.py`、`src/shepherd/flow/authz.py` |
 | [design/flow-engine.md](design/flow-engine.md) | `src/shepherd/process/`、`src/shepherd/flow/` |
 | [design/migration-baseline.md](design/migration-baseline.md) | `src/shepherd/schema_baseline.py`、`scripts/dump-flow-schema-snapshot.py`、`scripts/flow-db-migration-audit-001.py`、`scripts/flow-db-upgrade-reverify.py`、`tests/fixtures/flow_schema/`、`tests/test_migration_upgrade_window.py` |
 | [design/notify-bridge.md](design/notify-bridge.md) | `src/shepherd/notify/` |

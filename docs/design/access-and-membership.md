@@ -109,6 +109,22 @@ shepherd project owner claim <项目> --to <active human uid> --reason <必填�
   `reason_required`、`invalid_argument`、`project_not_found`、
   `audit_event_unavailable`、`project_members_unavailable`。
 
+### 1.3 审批驱动的 owner 归属与旧数据修复（0.8.0 · #405）
+
+- **审批建项目的 `created_by` / 首个 `owner`** 来自审批人解析结果 `decided_by_uid`（规范人类
+  uid），不再是 `human:<open_id>` 现拼再解析：渠道键只作证据，经显式 `identity_links`
+  归一；无链接保留聊天 uid；歧义 / 链接断 / 账本不可读 ⇒ `create_failed`（零项目、零成员、
+  零路径）。规格见 [审批人规范身份](approval-identity.md)。
+- **链接不是授权**：`member approve` / `grant` / `project owner repair` 的 uid 判定仍按字面；
+  只有同人比较（自批、提议者 ≠ 批准者）跟随 active 链接（`same_human`）。所以「A 提议、
+  B 批准」不会因为 A 已链接到 B 而被当成两个人。
+- **旧数据**：`shepherd identity repair-approval-ownership`（默认 dry-run；`--apply` 强制备份 +
+  单事务 + 幂等 + `ownership.decider_repaired` 事件）只修「active link 的 alias 且
+  `created_by=alias` 且 alias 仍是 active owner」的审批误铸项目（`rename` / `merge`，
+  保「至少一名 active owner」）；其余只列歧义清单，不动。
+- 不改 `project_members` 的既有权模型，不新增表 / 迁移（身份链接表在 `identity.db`，
+  `approval_requests.decided_by_uid` 走 flow 迁移 071）。
+
 ## 二、门户换票（POST /v1/auth/exchange）
 
 浏览器不直连内核。门户服务端持共享密钥，为主体换一把**短票据**：

@@ -97,14 +97,16 @@
 |---|---|---|
 | `decided_by` | **机器键**：飞书 `open_id` / 机器键（`audit:P2` …） | 决策时写入，**永不改写、不回填、不迁移** |
 | `decided_by_name` | **名字快照**：决策那一刻解析到的名字（拿不到名字时留空，不存掩码） | 决策时写入；老行为空串 |
+| `decided_by_uid` | **规范人类 uid 快照**（0.8.0 · [#405](approval-identity.md)）：决策时解析到的可归属 uid；`''` = 未解析 / 机器键 / 歧义 / 账本不可读 | 决策时写入，**永不改写、不回填**（老行为空串） |
 
 - **为什么不合并成一列**：机器键是**唯一可精确回查**的东西（审计、越权排查都靠它）；名字会重、会改，当键就是错的。反过来，36 位 `open_id` 印在卡片上既读不懂又撑破版面。两件事分两列，各司其职。
 - **为什么是快照而不是「渲染时实时查」**：实时查要依赖「此刻还查得到」，进程重启、成员缓存被清、消息被归档都会让它变成空；快照是那次决策的**证据**，重启后仍在（改名也不回改旧卡 —— 记录的是当时那个人）。
 - **老行 `decided_by_name=''`**：本列存在之前的记录**不回填**（回填等于按今天的名字改写历史决策人），渲染侧按 `decided_by` **实时解析**兜底，**不显示空**。
+- **`decided_by_uid` 与身份链接（0.8.0 · #405）**：渠道键（`open_id`，app 级）只是证据，不是归属。决策时经 `approval/decider_identity.py::resolve_decider` 解析：精确三元组命中绑定 → 有 active 身份链接则落到 **canonical uid**（IdP / 登录侧），无链接则**保留聊天 uid**（现行语义）；多候选 / 冲突 / 链接断 / 账本不可读 ⇒ fail closed（`decided_by_uid=''`，不铸造归属）。审批驱动的写入（`project_create` 的 `created_by` + owner、`cron renew` / 归档回执的 `approved_by`）一律用该 uid。链接受 `identity_links` 显式管理（仅 proven platform-admin CLI），**不是授权**：授权判定仍按 uid 字面比较，只有同人比较（自批 / 提议者 ≠ 批准者）跟随链接。完整规格见 [审批人规范身份](approval-identity.md)。
 
 解析顺序（`gateway/people_lookup.py::display_name`，命中即返回）：
 
-1. **身份账本**（`account_bindings(channel='feishu', claim='open_id', external_id=<open_id>)` → `identities.display_name`；只读 + 活绑定 + 主键查，O(1)；账本不存在 / 未绑 ⇒ 跳过）；
+1. **身份账本**（`account_bindings(channel='feishu', claim='open_id', external_id=<open_id>)` → `identities.display_name`；只读 + 活绑定 + 主键查，O(1)；账本不存在 / 未绑 ⇒ 跳过；0.8.0 起该 uid 若为 alias 且自身无 `display_name`，跟随 active 身份链接取 canonical 的 `display_name`）；
 2. 进程内 `_sender_name_cache`（消息事件 / 回调 operator 收集）；
 3. `chat_members_cache` 主键读（`chat_id` + `open_id`，O(1)）；
 4. `resolve_person(open_id, chat_id=…)` 里 `matched_by == "open_id"` 的那条 `name`（**会扫 `messages`**）；
@@ -161,6 +163,8 @@
 
 - `src/shepherd/security/approval.py` — 风险等级、审批模式、命令与路径判定
 - `src/shepherd/approval/engine.py` — 审批请求生命周期（申请 / 决策 / 超时 / 查询 / 迁移）
+- `src/shepherd/approval/decider_identity.py` — 审批人规范身份解析（`resolve_decider`；0.8.0 · #405）
+- `src/shepherd/approval/identity_repair.py` — 审批驱动归属的清点 / 修复（0.8.0 · #405）
 - `src/shepherd/approval/adapters.py` — 平台审批适配器（交互卡片）
 - `src/shepherd/approval/guard.py` — 工具侧审批守卫（挂接与拦截）
 - `src/shepherd/tools/` — 工具声明风险等级与目标
