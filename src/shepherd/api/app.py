@@ -4573,6 +4573,8 @@ class ApiApp:
                     "business_line_key",
                     # 0.7.2 · 迁移 070 · Sprint 归属过滤（原生参数，不走 field.*；§8.5）
                     "sprint_id",
+                    # 0.7.3 · #268：按父工作项过滤（原生参数，不走 field.*）
+                    "parent_issue_id",
                     "include",
                     "sort",
                 ),
@@ -4596,6 +4598,8 @@ class ApiApp:
                 business_line_key=_single(query, "business_line_key"),
                 # 0.7.2 · 迁移 070 · Sprint 过滤：空值不过滤；非空进 cursor scope
                 sprint_id=_single(query, "sprint_id"),
+                # 0.7.3 · #268 · 父工作项过滤：空值不过滤；非空进 cursor scope
+                parent_issue_id=_single(query, "parent_issue_id"),
                 cursor=cursor,
                 limit=limit,
                 secret=self.config.cursor_secret,
@@ -4992,15 +4996,17 @@ class ApiApp:
     def _update_issue(
         self, request: WriteRequest, credential: flow_subjects.Credential
     ) -> Response:
-        """``PATCH /v1/issues/{issueId}`` —— 编辑 title / content / type（200 / 400 / 403 / 404 / 409）。
+        """``PATCH /v1/issues/{issueId}`` —— 编辑 title / content / type / parent_issue_id（200 / 400 / 403 / 404 / 409）。
 
         三条传输判据（**先于业务**，顺序即判据）：
 
-        1. body 白名单 ``{title, content, type, reason}``：其余字段 ⇒ 400
+        1. body 白名单 ``_ISSUE_UPDATE_BODY_FIELDS``（``title`` / ``content`` / ``type`` /
+           ``parent_issue_id`` / ``reason`` + 责任槽位 + 业务线）：其余字段 ⇒ 400
            ``invalid_argument``（``details.reason=unknown_body_field``）——
            不新增错误码，客户端按 ``details`` 分支。
         2. 白名单字段**显式 `null`** ⇒ 400（``details.reason=null_not_allowed``）。
-           `null` 不表示清空：字段缺省才是「不改」。清空 content 用空串（明确定义的动作）。
+           `null` 不表示清空：字段缺省才是「不改」。清空 content / business_line_key /
+           parent_issue_id 用空串（明确定义的动作）。
         3. ``Idempotency-Key`` 与 ``If-Match`` **两个头都必填**（契约 ``required: true``）：
            编辑是「读一版、改一版」的动作，没有版本前提就只能靠覆盖。缺失 / 形状不合
            一律 400，**不**退化成「不校验版本」。
@@ -5012,10 +5018,10 @@ class ApiApp:
         stale ``If-Match`` ⇒ 409 ``version_conflict``。
         """
         body = dict(request.body or {})
-        extra = sorted(set(body) - {"title", "content", "type", "reason", "verifier_uid", "reviewer_uid", "qa_uid", "business_line_key"})
+        extra = sorted(set(body) - set(_ISSUE_UPDATE_BODY_FIELDS))
         if extra:
             raise errors.invalid_argument("unknown_body_field", field=extra[0])
-        for name in ("title", "content", "type", "reason", "verifier_uid", "reviewer_uid", "qa_uid", "business_line_key"):
+        for name in _ISSUE_UPDATE_BODY_FIELDS:
             if name in body and body[name] is None:
                 raise errors.invalid_argument("null_not_allowed", field=name)
         if not request.idempotency_key:
@@ -5033,6 +5039,9 @@ class ApiApp:
             title=_optional_text(body, "title") if "title" in body else None,
             content=_optional_text(body, "content") if "content" in body else None,
             type=_optional_text(body, "type") if "type" in body else None,
+            parent_issue_id=(
+                _optional_text(body, "parent_issue_id") if "parent_issue_id" in body else None
+            ),
             verifier_uid=_optional_text(body, "verifier_uid") if "verifier_uid" in body else None,
             reviewer_uid=_optional_text(body, "reviewer_uid") if "reviewer_uid" in body else None,
             qa_uid=_optional_text(body, "qa_uid") if "qa_uid" in body else None,
@@ -8249,6 +8258,8 @@ _ISSUE_UPDATE_FIELDS: tuple[str, ...] = (
     "title",
     "content",
     "type",
+    # 0.7.3 · #268：父工作项回显
+    "parent_issue_id",
     # 0.4.0 · #261：Issue 级责任槽位（完成确认人 / Review 判定人 / QA 判定人）
     "verifier_uid",
     "reviewer_uid",
@@ -8258,6 +8269,24 @@ _ISSUE_UPDATE_FIELDS: tuple[str, ...] = (
     "business_line_digest",
     "revision",
     "changed",
+)
+
+#: ``PATCH /v1/issues/{issueId}`` 的 **body 白名单**（契约 ``IssueUpdateInput`` 同一张表）。
+#: 缺省 = 不改；显式 ``null`` 一律 400（``null_not_allowed``）—— 清空用**空串**（0.4.0 的
+#: 责任槽位 / 业务线与 0.7.3 的 ``parent_issue_id`` 都是这个约定）。
+_ISSUE_UPDATE_BODY_FIELDS: tuple[str, ...] = (
+    "title",
+    "content",
+    "type",
+    # 0.7.3 · #268：父工作项重挂 / 清空
+    "parent_issue_id",
+    "reason",
+    # 0.4.0 · #261：Issue 级责任槽位（维护者档）
+    "verifier_uid",
+    "reviewer_uid",
+    "qa_uid",
+    # 0.4.0 · 卡 8 / #267：业务线分类
+    "business_line_key",
 )
 
 #: 契约 ``components.schemas.Claim`` 的字段。响应**只投影这些** —— 多一个字段就是

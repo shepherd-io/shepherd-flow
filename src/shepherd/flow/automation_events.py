@@ -232,6 +232,17 @@ EVENT_TYPES: tuple[EventType, ...] = (
         ),
     ),
     EventType(
+        action="issue.parent_changed",
+        resource_type=RESOURCE_TYPE_ISSUE,
+        description="Issue 的父工作项重挂 / 清空（0.7.3 · #268；清空时 to 为空串）",
+        payload_fields=(
+            _f("from", "string"),
+            _f("to", "string", required=True),
+            _f("reason", "string"),
+            _f("actor", "string"),
+        ),
+    ),
+    EventType(
         action="issue.updated",
         resource_type=RESOURCE_TYPE_ISSUE,
         description="Issue 内容编辑（标题 / 内容）",

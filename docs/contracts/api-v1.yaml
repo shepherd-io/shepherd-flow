@@ -987,6 +987,16 @@ paths:
               空页（不 404）；不按项目开关 `sprint_mode` 分叉（`off` 项目恒空页）。非空时
               追加到 cursor scope（`:sp=<sprint_id>`）⇒ 换过滤条件旧游标 400
               `invalid_cursor`；为空时 scope 字符串一字不改（旧游标继续有效）。
+        - name: parent_issue_id
+          in: query
+          schema:
+            type: string
+            description: >-
+              0.7.3 · #268 · 按父工作项过滤（**原生参数，不走 `field.*`**）。值为父 Issue 的
+              内部 id（与 `Issue.parent_issue_id` 同值；`KEY-123` 不解析 ⇒ 不命中）。
+              空 = 不过滤；未知 / 非本项目的 id ⇒ 空页（不 404）。非空时追加到 cursor scope
+              （`:parent=<parent_issue_id>`）⇒ 换过滤条件旧游标 400 `invalid_cursor`；
+              为空时 scope 字符串一字不改（旧游标继续有效）。
         - name: include
           in: query
           schema: {type: string}
@@ -2082,7 +2092,9 @@ paths:
         **编辑不是重建**：写错了改一个字即可，编号（`KEY-12`）、`domain_events`、
         Flow 绑定与项目上下文全都保留。
 
-        body 白名单只有四个字段 —— `title` / `content` / `type` / `reason`：
+        body 白名单见 `IssueUpdateInput`：`title` / `content` / `type` /
+        `parent_issue_id` / `reason`（0.4.0 起还有责任槽位 `verifier_uid` / `reviewer_uid` /
+        `qa_uid` 与业务线分类 `business_line_key`）：
 
         - **字段缺省 = 不改**。显式 `null` ⇒ 400 `invalid_argument`
           （`details.reason=null_not_allowed`）：`null` 不表示清空。要清空正文请传
@@ -2094,14 +2106,23 @@ paths:
           （⇒ 400 `invalid_type`，不回落 `story`）：显式给一个空 `type` 不是「不改」，
           更不允许把一条 bug 静默改判成需求。
           **改类型必须同时给 `reason`**（否则 400 `reason_required`）。
+        - `parent_issue_id`（0.7.3 · #268）：**重挂 / 清空父工作项**。缺省 = 不改；
+          **空串 = 清回顶层**；非空 = 父 Issue 的内部 id 或 `KEY-123`（与创建同一口径：
+          存在、未软删、**同项目**）。编辑路径另有两条「明显非法关系」判据：不许指向
+          自己（`parent_issue_id_self`），也不许指向自己的后代（会成环，
+          `parent_issue_id_cycle`）。校验失败一律 400 `invalid_argument`，
+          `details.reason` 为 `parent_issue_id_not_found` / `parent_issue_id_other_project` /
+          `parent_issue_id_self` / `parent_issue_id_cycle`。变化写 `issue.parent_changed`
+          事件（`from` / `to` / `reason` / `actor`；清空时 `to` 为空串）。
         - `reason`：写进审计事件；`title` / `content` 的变更可选，但建议填写。
 
         并发与幂等：`Idempotency-Key` 与 `If-Match` **两个头都必填**。
         `If-Match` 与当前版本不符 ⇒ 409 `version_conflict`（不静默覆盖别人的改动）。
         同值 ⇒ 200 + `changed=false`：`revision` 不涨、不写事件、不动 `updated_at`。
-        有变化 ⇒ `revision+1`；同一 PATCH 可落两条事件（按 `revision` / `request_id` 关联）：
+        有变化 ⇒ `revision+1`；同一 PATCH 可落多条事件（按 `revision` / `request_id` 关联）：
         `type` 变更写 `issue.type_changed`（from / to / reason / actor），
-        `title` / `content` 变更写 `issue.updated`（fields_changed / old / new / reason）。
+        `title` / `content` 变更写 `issue.updated`（fields_changed / old / new / reason），
+        `parent_issue_id` 变更写 `issue.parent_changed`（from / to / reason / actor）。
 
         权限 `issue:update` = **developer**（写错了自己能改）；非成员 / 不存在 / 已软删
         ⇒ 404 `story_not_found`（不区分），成员但角色不足 ⇒ 403 `forbidden_role`。
@@ -2129,8 +2150,9 @@ paths:
         "400":
           description: >-
             参数非法（unknown_body_field / null_not_allowed / title_required /
-            title_too_long / invalid_type / reason_required / if_match_required /
-            if_match_invalid / idempotency_key_required / missing_body）
+            title_too_long / invalid_type / reason_required / parent_issue_id_not_found /
+            parent_issue_id_other_project / parent_issue_id_self / parent_issue_id_cycle /
+            if_match_required / if_match_invalid / idempotency_key_required / missing_body）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -10312,6 +10334,14 @@ components:
           type: string
           enum: [story, bug]
           description: 新类型；**变更时必须同时给 reason**（否则 400 reason_required）
+        # 0.7.3 · #268 · 父工作项：缺省 = 不改；空串 = 清回顶层
+        parent_issue_id:
+          type: string
+          description: >-
+            父工作项（0.7.3 · #268）。缺省 = 不改；空串 = 清回顶层（不再挂在任何父项下）；
+            非空 = 父 Issue 的内部 id 或 `KEY-123`（与创建同一口径：存在、未软删、同项目）；
+            不许指向自己或自己的后代（会成环）。变化写 `issue.parent_changed` 事件
+            （{from, to, reason, actor}；清空时 to 为空串）。
         reason:
           type: string
           description: 变更原因（写进 issue.updated / issue.type_changed 事件）
@@ -10389,6 +10419,10 @@ components:
         title: {type: string}
         content: {type: string}
         type: {type: string, enum: [story, bug]}
+        # 0.7.3 · #268：父工作项回显（未改动的字段返回当前值）
+        parent_issue_id:
+          type: string
+          description: 父工作项内部 id（编辑后回显；空串 = 顶层）
         # 0.4.0 · #261：责任槽位回显（未改动的字段返回当前值）
         verifier_uid: {type: string, description: 完成确认人（编辑后回显）}
         reviewer_uid: {type: string, description: Issue 级 Review 门禁判定人（编辑后回显）}

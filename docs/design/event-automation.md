@@ -169,11 +169,16 @@ effect（`review_pass` / `qa_pass` / `confirm` / `reopen`）在 `automation_exec
 
 - Issue：`story.created`、`issue.transitioned`、`issue.assigned`、
   `issue.unassigned`、`issue.role_assigned`、`issue.role_cleared`、
-  `issue.target_version_changed`、`issue.updated`、`issue.type_changed`、
+  `issue.target_version_changed`、`issue.parent_changed`、`issue.updated`、`issue.type_changed`、
   `issue.business_line_changed`、`issue.first_owner_set`、`issue.started`、
   `issue.resolved`、`issue.reviewed`、`issue.accepted`、`issue.review_passed`、
   `issue.review_rework`、`issue.qa_passed`、`issue.qa_rework`、`issue.reopened`、
   `issue.done`、`issue.gate_policy_changed`、`story.archived`
+- 父工作项（**0.7.3 · #268 已落地**）：`issue.parent_changed` —— `resource_type='issue'`，
+  payload `from` / `to`（`to` 必填；清空时为空串）/ `reason` / `actor`；进 trigger 目录，
+  但**不新增**条件投影路径（条件照旧只用 `event.*` 与 §4.3 既有路径）。它由
+  `PATCH /v1/issues/{issueId}` 的 `parent_issue_id` 变更写入（同义见
+  [db-issue-refactor.md](db-issue-refactor.md)「快捷入口与父工作项」）。
 - Task：`task.appended`、`task.claimed`、`task.resolved`、`task.cancelled`、
   `task.refused`、`task.dispatched`、`task.reassigned`、`task.declined`、
   `task.updated`、`claim.expired`、`claim.released`、`claim.revoked`

@@ -231,6 +231,7 @@ def test_projects_list_rejects_params_only_issue_list_declares(world: World):
         ("target_version_id", "v1"),
         ("business_line_key", BL_OPS),
         ("sprint_id", "spr-1"),
+        ("parent_issue_id", "story-1"),
         ("include", "fields"),
         ("sort", "-field.x"),
         ("foo", "bar"),
@@ -248,6 +249,7 @@ def test_members_list_rejects_issue_list_params(world: World):
     for name, value in (
         ("business_line_key", BL_OPS),
         ("sprint_id", "spr-1"),
+        ("parent_issue_id", "story-1"),
         ("status", "open"),
         ("type", "bug"),
         ("target_version_id", "v1"),
