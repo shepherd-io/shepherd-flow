@@ -3565,9 +3565,15 @@ def _handle_card_action(raw: dict) -> dict | None:
         return None
 
     # ── 新分发：shepherd_action → 通用审批引擎 ──
+    # 0.8.0 · #213：可记忆卡的 3 个批准动作 + 旧卡 approve/reject 都走引擎
+    # （parse_callback 把 approve_once/session/always 译成 (approve, scope)）。
     shepherd_action = value.get("shepherd_action", "")
     approval_id = value.get("approval_id", "")
-    if shepherd_action in ("approve", "reject") and approval_id:
+    if (
+        shepherd_action
+        in ("approve", "reject", "approve_once", "approve_session", "approve_always")
+        and approval_id
+    ):
         return _handle_approval_engine_callback(raw, approval_id)
 
     # ── 旧逻辑：Story 删除审批（迁移前保持可用） ──
@@ -3735,6 +3741,29 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
     # fire-and-forget：提交后台线程执行 resolve；验收通过（done）时由后台在
     # resolve 成功之后再发完成提示（顺序 resolve → notice）。
     _CARD_EXECUTOR.submit(_run_resolve_background, callback, done_notify)
+    # 0.8.0 · #213：回执状态句按**生效**作用域 —— 伪造 scope（不可记忆的卡点了
+    # approve_always / 无 session id 点 approve_session）会被引擎降级成 once，
+    # 卡片不能谎报「已记住」（§8.3 / §10.1：resolve 侧还会再判一次 eligible）。
+    requested_scope = str(getattr(callback, "scope", "once") or "once")
+    effective_scope = "once"
+    if requested_scope != "once":
+        # 与 engine.resolve 的 _grant_plan 同一套判据（只读预算，不落库）：
+        # 不可记忆 / 无 pattern_key / profile 解析不到 / session 无 id ⇒ once。
+        from shepherd.approval.engine import effective_scope_for
+
+        context_text = str(getattr(req, "context", "") or "")
+        if not context_text:
+            ctx_fn = getattr(req, "context_dict", None)
+            req_ctx = ctx_fn() if callable(ctx_fn) else {}
+            try:
+                context_text = json.dumps(req_ctx or {}, ensure_ascii=False)
+            except (TypeError, ValueError):
+                context_text = ""
+        effective_scope = effective_scope_for(
+            requested_scope,
+            context_text=context_text,
+            requester=str(getattr(req, "requester", "") or ""),
+        )
     # 卡片回执上的审批人：**浅链**解析（缓存 + 成员缓存主键读，不扫 messages）。
     # 后台线程随后用深链解析**同一个名字**并落快照；浅链未命中 ⇒ 显示掩码，
     # 绝不放完整 open_id（审计用库里的机器键 decided_by）。
@@ -3746,6 +3775,7 @@ def _handle_approval_engine_callback(raw: dict, approval_id: str) -> dict | None
         # 三段式：主体逐字留存要靠 req（缓存未命中时重建）+ 回执底部要审批时间
         "req": req,
         "decided_at": callback_at,
+        "scope": effective_scope,
     }
 
 
@@ -3785,6 +3815,11 @@ async def _resolve_approval_and_notify(callback, done_notify: dict | None = None
         from shepherd.approval.decider_identity import resolve_decider
 
         decider = resolve_decider(callback.decided_by, channel="feishu")
+        # 0.8.0 · #213：作用域透传到引擎（resolve 侧再判 eligible / session id，
+        # 伪造 scope 会被降级 once + grant_refused 审计）。
+        scope = str(getattr(callback, "scope", "once") or "once")
+        if scope not in ("once", "session", "always"):
+            scope = "once"
         await approval_engine.resolve(
             callback.approval_id,
             callback.action,
@@ -3792,6 +3827,7 @@ async def _resolve_approval_and_notify(callback, done_notify: dict | None = None
             decided_by_name=name,
             decided_by_uid=decider.uid,
             decided_identity=decider.as_evidence(),
+            scope=scope,
         )
     except Exception as exc:
         print(f"[approval] resolve failed: {callback.approval_id}: {exc}", flush=True)
@@ -3848,6 +3884,8 @@ def on_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse:
                 req=decision.get("req"),
                 decided_at=decision.get("decided_at", ""),
                 action=getattr(decision.get("req"), "action", "") or "",
+                # 0.8.0 · #213：生效作用域 ⇒ 决策状态句（once/session/always）
+                scope=decision.get("scope", "once") or "once",
             )
             response.card = card
         except Exception as exc:

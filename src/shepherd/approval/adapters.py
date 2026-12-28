@@ -132,6 +132,8 @@ class ApprovalCallback:
     approval_id: str
     action: str          # approve / reject
     decided_by: str      # 平台用户标识（如飞书 open_id）
+    # 0.8.0 · #213 作用域选择（once / session / always）；旧卡 approve ⇒ once
+    scope: str = "once"
 
 
 class ApprovalAdapter:
@@ -256,21 +258,81 @@ def build_approval_intent(req: ApprovalRequest, locale: str | None = None) -> Ri
     return _generic_intent(req, lm)
 
 
-def _buttons(req: ApprovalRequest, lm: LocaleManager, *, story_delete: bool) -> tuple[Action, ...]:
+#: 回调 ``shepherd_action`` ⇒ (决策, 作用域) · Action id → (decision, scope).
+#: ``approve``（旧卡）等价 ``approve_once``（设计 §8.3 向后兼容）。
+_CALLBACK_ACTIONS: dict[str, tuple[str, str]] = {
+    "approve": ("approve", "once"),
+    "approve_once": ("approve", "once"),
+    "approve_session": ("approve", "session"),
+    "approve_always": ("approve", "always"),
+    "reject": ("reject", "once"),
+}
+
+
+def _scope_ctx(req: ApprovalRequest) -> dict:
+    """取 ``context.scope``（缺失 / 非对象 ⇒ 空 dict）· Read the request scope hint.
+
+    请求期由 ``security/self_guard.py::_scope_context`` 写入：可记忆 ⇒
+    ``{"eligible": True, pattern_key, pattern_label, verb, form, target, evidence,
+    session_id, profile}``；不可记忆 ⇒ ``{"eligible": False}``。卡片渲染是**只读**消费。
+    """
+    try:
+        ctx = req.context_dict() or {}
+    except Exception:  # noqa: BLE001 - 坏 context ⇒ 当不可记忆
+        return {}
+    if not isinstance(ctx, dict):
+        return {}
+    scope = ctx.get("scope")
+    return scope if isinstance(scope, dict) else {}
+
+
+def _buttons(
+    req: ApprovalRequest,
+    lm: LocaleManager,
+    *,
+    story_delete: bool,
+    scope_eligible: bool = False,
+    has_session: bool = False,
+) -> tuple[Action, ...]:
     """审批动作（按钮文案 + 语义主次 + ``approval_id`` 事实）· Approval actions.
 
     ``approval_id`` 是**事实**（哪张审批单）；把它编进回调 payload 是**平台**的事
     （飞书 = 按钮 value JSON，见 ``gateway/feishu_card._button``）。
+
+    0.8.0 · #213（设计 §8.1）：**可记忆**的请求（``scope_eligible``）给 4 枚按钮 ——
+    ``approve_once``（主）/ ``approve_session`` / ``approve_always`` / ``reject``；
+    session id 未知（``has_session=False``）⇒ 去掉 ``approve_session``。
+    **不可记忆**的请求保持 2 枚按钮**一字不改**（``approve`` + ``reject``，文案沿用
+    ``approval.approve_btn`` / ``approval.reject_btn``）。
+    ``story_delete=True`` 的专用渲染永远 2 枚按钮（不进可记忆闭集）。
     """
     t = lm.t
-    approve_label = (
-        t("approval.confirm_delete_btn") if story_delete else t("approval.approve_btn")
+    reject_default = t("approval.cancel_btn") if story_delete else t("approval.reject_btn")
+    if story_delete or not scope_eligible:
+        approve_label = (
+            t("approval.confirm_delete_btn") if story_delete else t("approval.approve_btn")
+        )
+        return (
+            Action("approve", approve_label, "primary", {"approval_id": req.id}),
+            Action("reject", reject_default, "default", {"approval_id": req.id}),
+        )
+    actions: list[Action] = [
+        Action("approve_once", t("approval.approve_once_btn"), "primary", {"approval_id": req.id}),
+    ]
+    if has_session:
+        actions.append(
+            Action(
+                "approve_session",
+                t("approval.approve_session_btn"),
+                "default",
+                {"approval_id": req.id},
+            )
+        )
+    actions.append(
+        Action("approve_always", t("approval.approve_always_btn"), "default", {"approval_id": req.id})
     )
-    reject_label = t("approval.cancel_btn") if story_delete else t("approval.reject_btn")
-    return (
-        Action("approve", approve_label, "primary", {"approval_id": req.id}),
-        Action("reject", reject_label, "default", {"approval_id": req.id}),
-    )
+    actions.append(Action("reject", t("approval.reject_btn"), "default", {"approval_id": req.id}))
+    return tuple(actions)
 
 
 def _story_delete_body(req: ApprovalRequest, lm: LocaleManager) -> tuple[str, str]:
@@ -507,6 +569,49 @@ def _body_target(req: ApprovalRequest, lm: LocaleManager) -> str:
     return f"{kept}\n{lm.t('approval.target_truncated', id=req.id)}"
 
 
+def _scope_pattern_text(scope_ctx: dict, lm: LocaleManager) -> str:
+    """「将记住」的 pattern 文本 · Pattern text shown on a memorizable card.
+
+    按设计 §8.2 用闭集字段重组：``{verb} {form} · {target} · {evidence_label}``，
+    证据标签走本地化（en/zh 各自的人话）；字段缺失时回退请求期写好的
+    ``pattern_label``。两条路径都**绝不含命令正文**（I7），长度守 ≤120。
+    """
+    verb = str(scope_ctx.get("verb") or "").strip()
+    form = str(scope_ctx.get("form") or "").strip()
+    target = str(scope_ctx.get("target") or "").strip()
+    evidence = str(scope_ctx.get("evidence") or "").strip()
+    evidence_label = ""
+    if evidence and evidence != "none":
+        evidence_label = lm.t_or_none(f"approval.evidence_{evidence}") or ""
+    head = f"{verb} {form}".strip()
+    text = " · ".join(part for part in (head, target, evidence_label) if part)
+    if not text:
+        text = str(scope_ctx.get("pattern_label") or "").strip()
+    if not text:
+        return ""
+    from .pattern import PATTERN_LABEL_MAX
+
+    if len(text) > PATTERN_LABEL_MAX:
+        text = text[: PATTERN_LABEL_MAX - 1] + "…"
+    return text
+
+
+def _scope_remember_block(scope_ctx: dict, lm: LocaleManager) -> str:
+    """可记忆卡正文的「将记住」行（设计 §8.2）· The "Remembering" line.
+
+    位置：正文第三段（命令/目标）之后、灰色脚注之前。不可记忆 / 取不到 pattern ⇒ 空串
+    （调用方 ⇒ 不插这一行，卡与今天逐字相同）。
+    """
+    if not scope_ctx.get("eligible"):
+        return ""
+    pattern = _scope_pattern_text(scope_ctx, lm)
+    if not pattern:
+        return ""
+    label = lm.t("approval.scope_remember_label", pattern=pattern)
+    note = lm.t("approval.scope_remember_note")
+    return f"{label} · {note}"
+
+
 def _generic_footnote(
     req: ApprovalRequest, lm: LocaleManager, ctx: dict, *, prose: str = ""
 ) -> str:
@@ -516,6 +621,10 @@ def _generic_footnote(
     ``target_class``）—— 审批人不需要它们在正文里抢版面，但排障时要能查到。
     ``reason`` 已在正文第一段 ⇒ 脚注**不重复**；``tool`` 已在命令块前缀里出现
     ⇒ 也不再重复；其余字段若取值已在正文出现则跳过（避免同一信息渲染两遍）。
+
+    0.8.0 · #213：``context.scope`` 是结构化对象（含 ``session_id``）⇒ **不整块 dump**；
+    可记忆时只给一行 ``scope: eligible=true pattern: <pattern_key>``（排障用，§8.2），
+    其余情况整块不出现（不可记忆卡与今天逐字相同）。
     """
     parts = [f"action: {req.action}"]
     for key in _FOOTNOTE_ENUM_KEYS:
@@ -526,11 +635,20 @@ def _generic_footnote(
         if key == "tool" and prose and text and f"{text}:" in prose:
             continue
         parts.append(f"{key}: {text}")
+    scope_raw = ctx.get("scope") if isinstance(ctx, dict) else None
+    scope_ctx = scope_raw if isinstance(scope_raw, dict) else {}
+    if scope_ctx.get("eligible"):
+        pattern_key = str(scope_ctx.get("pattern_key") or "").strip()
+        parts.append(
+            f"scope: eligible=true pattern: {pattern_key}"
+            if pattern_key
+            else "scope: eligible=true"
+        )
     parts.append(f"requester: {req.requester or lm.t('approval.unspecified')}")
     if req.created_at:
         parts.append(f"created: {req.created_at}")
     for key, value in ctx.items():
-        if key == "reason" or key in _FOOTNOTE_ENUM_KEYS:
+        if key == "reason" or key in _FOOTNOTE_ENUM_KEYS or key == "scope":
             continue
         text = _value_text(value)
         if not text:
@@ -579,6 +697,12 @@ def _generic_body(req: ApprovalRequest, lm: LocaleManager) -> tuple[str, str]:
     if req.risk_level == "P0":
         blocks.append(t("approval.risk_p0"))
 
+    # ④′ 「将记住」—— 可记忆的请求多一行（设计 §8.2）：审批人在**点之前**就知道授权了什么
+    scope_ctx = _scope_ctx(req)
+    remember_line = _scope_remember_block(scope_ctx, lm)
+    if remember_line:
+        blocks.append(remember_line)
+
     # ⑤ 脚注 —— 只保留正文未出现的内部枚举/上下文（不重复同一信息）
     prose = "\n\n".join(blocks)
     blocks.append(_generic_footnote(req, lm, ctx, prose=prose))
@@ -596,6 +720,7 @@ def _generic_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
     """
     t = lm.t
     ctx = req.context_dict() or {}
+    scope_ctx = _scope_ctx(req)
     body_main, status_sentence = _generic_body(req, lm)
     return RichForm(
         kind=KIND_APPROVAL,
@@ -606,7 +731,13 @@ def _generic_intent(req: ApprovalRequest, lm: LocaleManager) -> RichForm:
         ),
         body=_join_body(body_main, status_sentence),
         status=req.risk_level or "",
-        actions=_buttons(req, lm, story_delete=False),
+        actions=_buttons(
+            req,
+            lm,
+            story_delete=False,
+            scope_eligible=bool(scope_ctx.get("eligible")),
+            has_session=bool(str(scope_ctx.get("session_id") or "").strip()),
+        ),
     )
 
 
@@ -837,8 +968,10 @@ class FeishuApprovalAdapter(ApprovalAdapter):
 
         shepherd_action = value.get(self.VALUE_ACTION_KEY, "")
         approval_id = value.get(self.VALUE_ID_KEY, "")
-        if shepherd_action not in ("approve", "reject") or not approval_id:
+        mapped = _CALLBACK_ACTIONS.get(str(shepherd_action))
+        if mapped is None or not approval_id:
             return None
+        decision, scope = mapped
 
         operator = event.get("operator", {}) or {}
         decided_by = (
@@ -848,8 +981,9 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         )
         return ApprovalCallback(
             approval_id=str(approval_id),
-            action=shepherd_action,
+            action=decision,
             decided_by=decided_by,
+            scope=scope,
         )
 
     @staticmethod
@@ -900,6 +1034,7 @@ class FeishuApprovalAdapter(ApprovalAdapter):
         title: str = "",
         decided_at: Any = "",
         action: str = "",
+        scope: str = "once",
     ) -> dict:
         """构建已决策审批卡 · Build the resolved card（按钮移除 + 决策结果）.
 
@@ -924,9 +1059,11 @@ class FeishuApprovalAdapter(ApprovalAdapter):
             body_main: 已持有的主体正文（优先于缓存）
             title: 原标题（渲染在决策标签之后，便于同一会话里辨识是哪张卡）
             decided_at: 审批时间（**卡片回调到达时刻**，不是 DB 的 resolved_at）
+            scope: 生效作用域（once / session / always）—— 决定决策状态句（设计 §8.4）
         """
         from ..gateway.feishu_card import build_approval_resolved_card
 
+        effective_scope = scope if scope in ("session", "always") else "once"
         main = body_main if body_main.strip() else ""
         card_title = title.strip()
         if not main and req is not None:
@@ -972,6 +1109,7 @@ class FeishuApprovalAdapter(ApprovalAdapter):
             decided_at=decided_at,
             locale=locale,
             action=action,
+            scope=effective_scope,
         )
 
 

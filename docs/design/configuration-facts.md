@@ -6,7 +6,7 @@
 
 ## 摘要
 
-- 扫描文件: 380（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 扫描文件: 381（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
 - 登记键: 151（有消费者 141 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
@@ -44,26 +44,26 @@
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
 | `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:547, src/shepherd/config_validator.py:588, src/shepherd/profile_files.py:270 | startup | human | 启动期读（决定部署形态） |
-| `deployment.knock.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6744 | startup | human | gateway 内 knock 轮询线程开关（缺省开）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
-| `deployment.knock.poll_interval` | int | 30 | src/shepherd/gateway/run_feishu.py:6750 | startup | human | knock 轮询间隔秒数（缺省 30）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
-| `deployment.learning_review.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6361 | live | agent | 整块学习复盘开关（缺省开）；gateway/run_feishu.py 启动时读，learning_task 循环见 false 则不跑 |
-| `deployment.learning_review.inject_insights` | bool | true | src/shepherd/gateway/run_feishu.py:2832, src/shepherd/gateway/run_feishu.py:6367 | live | agent | 复盘结论入收件箱开关（缺省开）；关 ⇒ 不写收件箱/不产出注入段 |
+| `deployment.knock.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6782 | startup | human | gateway 内 knock 轮询线程开关（缺省开）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
+| `deployment.knock.poll_interval` | int | 30 | src/shepherd/gateway/run_feishu.py:6788 | startup | human | knock 轮询间隔秒数（缺省 30）；gateway/run_feishu.py::_start_knock_consumer 启动期读 |
+| `deployment.learning_review.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6399 | live | agent | 整块学习复盘开关（缺省开）；gateway/run_feishu.py 启动时读，learning_task 循环见 false 则不跑 |
+| `deployment.learning_review.inject_insights` | bool | true | src/shepherd/gateway/run_feishu.py:2832, src/shepherd/gateway/run_feishu.py:6405 | live | agent | 复盘结论入收件箱开关（缺省开）；关 ⇒ 不写收件箱/不产出注入段 |
 | `deployment.learning_review.inject_top_n` | int | 3 | src/shepherd/gateway/run_feishu.py:2834 | live | agent | 结论回注条数上限（缺省 3）；只影响回注侧截断，写入侧始终有界落库 |
-| `deployment.learning_review.new_session_threshold` | int | 3 | src/shepherd/gateway/run_feishu.py:6362 | live | agent | 个人复盘触发阈值（缺省 3；<=0 关掉阈值层）；learning_task.decide_review 读 |
+| `deployment.learning_review.new_session_threshold` | int | 3 | src/shepherd/gateway/run_feishu.py:6400 | live | agent | 个人复盘触发阈值（缺省 3；<=0 关掉阈值层）；learning_task.decide_review 读 |
 | `deployment.learning_review.team.controller_profile` | str | "" | src/shepherd/learning/skill_promotion.py:576, src/shepherd/learning/team_review.py:138, src/shepherd/learning/team_review.py:147 | live | human | 团队复盘唯一允许执行的主控 profile（显式指定；空串 ⇒ 任何 profile 调 team scope 都 fail closed）；learning/team_review.py 经 load_config_value 读 |
 | `deployment.learning_review.team.enabled` | bool | false | src/shepherd/learning/team_review.py:155 | live | agent | 团队复盘（scope=team）开关（缺省关）；learning/team_review.py 每次经 load_feature_flag 读 ⇒ 关 ⇒ 回到既有 personal-only 路径 |
 | `deployment.learning_review.team.interval_hours` | int | 24 | src/shepherd/learning/team_review.py:158 | live | agent | 团队复盘最小间隔小时数（缺省 24，按天最多一次）；team_review.should_run 读 |
 | `deployment.learning_review.team.min_evidence` | int | 2 | src/shepherd/learning/skill_promotion.py:589, src/shepherd/learning/team_review.py:164 | live | agent | 升 L2 证据门槛（缺省 2：独立 profile 数或独立验收证据数）；skill_promotion 读 |
-| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:183, src/shepherd/gateway/run_feishu.py:5846, src/shepherd/identity.py:526 | startup | human | 启动期读（平台装配） |
+| `deployment.platforms` | list | ["feishu"] | src/shepherd/config_validator.py:589, src/shepherd/feishu_credentials.py:183, src/shepherd/gateway/run_feishu.py:5884, src/shepherd/identity.py:526 | startup | human | 启动期读（平台装配） |
 | `deployment.subagent_worker.enabled` | bool | true | src/shepherd/gateway/subagent_worker.py:1324 | startup | human | gateway 内 subagent worker 开关（缺省开）；gateway/subagent_worker.py::start_subagent_worker 启动期读（后台循环随网关进程生灭） |
 | `deployment.subagent_worker.max_concurrent` | int | 3 | src/shepherd/gateway/subagent_worker.py:1325 | startup | human | subagent worker 并发上限（缺省 3，与同一父 run 最多 3 个活跃子 run 对齐）；start_subagent_worker 启动期读 |
-| `deployment.wake_subscriptions.cooldown` | int | 60 | src/shepherd/gateway/run_feishu.py:6874 | startup | human | 每次唤醒后按订阅冷却秒数（缺省 60）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
-| `deployment.wake_subscriptions.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6866 | startup | human | gateway 内 wake 订阅轮询线程开关（缺省开；与 deployment.knock.enabled 无关）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
-| `deployment.wake_subscriptions.max_batch` | int | 20 | src/shepherd/gateway/run_feishu.py:6875 | startup | human | 一次合并唤醒最多带几条事件（缺省 20）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
-| `deployment.wake_subscriptions.poll_interval` | int | 30 | src/shepherd/gateway/run_feishu.py:6873 | startup | human | wake 订阅轮询间隔秒数（缺省 30）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
+| `deployment.wake_subscriptions.cooldown` | int | 60 | src/shepherd/gateway/run_feishu.py:6912 | startup | human | 每次唤醒后按订阅冷却秒数（缺省 60）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
+| `deployment.wake_subscriptions.enabled` | bool | true | src/shepherd/gateway/run_feishu.py:6904 | startup | human | gateway 内 wake 订阅轮询线程开关（缺省开；与 deployment.knock.enabled 无关）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
+| `deployment.wake_subscriptions.max_batch` | int | 20 | src/shepherd/gateway/run_feishu.py:6913 | startup | human | 一次合并唤醒最多带几条事件（缺省 20）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
+| `deployment.wake_subscriptions.poll_interval` | int | 30 | src/shepherd/gateway/run_feishu.py:6911 | startup | human | wake 订阅轮询间隔秒数（缺省 30）；gateway/run_feishu.py::_start_wake_subscription_consumer 启动期读 |
 | `developer_mode` | bool | — | src/shepherd/security/roles.py:197 | startup | human | 只认显式 true（SelfGuard 开发者模式） |
 | `flow.avatar.enabled` | bool | true | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py:870 经 load_feature_flag 每次读 |
-| `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6465 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
+| `flow.avatar.handoff_channel_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:6503 | live | agent | gateway/run_feishu.py:6060 经 load_feature_flag 每次读 |
 | `flow.avatar.handoff_enabled` | bool | true | src/shepherd/flow/avatar_handoff.py:122 | live | agent | flow/avatar_handoff.py:122 经 load_feature_flag 每次读 |
 | `flow.avatar.max_active_global` | int | 12 | （块级变量键动态读取，无精确行号） | live | agent | 同上；全局语义只在实例层生效（单本体不得改写） |
 | `flow.avatar.max_active_per_agent` | int | 3 | （块级变量键动态读取，无精确行号） | live | agent | flow/avatar.py::load_limits 每次现读 loader（不缓存） |
@@ -143,7 +143,7 @@
 | `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3418 | startup | agent | gateway 启动期读 |
 | `runtime.clarify_timeout` | int | 300 | **—（无消费者）** | never | agent | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |
 | `runtime.closeout_turns` | int | 1 | src/shepherd/config_validator.py:411, src/shepherd/core/loop.py:842 | startup | agent | core/loop.py 每会话读（最后 N 轮不给工具，强制产出文本） |
-| `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:466, src/shepherd/gateway/run_feishu.py:5466, src/shepherd/gateway/run_feishu.py:6234, src/shepherd/gateway/run_feishu.py:6587 | startup | agent | gateway 启动期读 |
+| `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:466, src/shepherd/gateway/run_feishu.py:5504, src/shepherd/gateway/run_feishu.py:6272, src/shepherd/gateway/run_feishu.py:6625 | startup | agent | gateway 启动期读 |
 | `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:812 | startup | agent | core/loop.py 每会话读 |
 | `runtime.max_parallel_tool_calls` | int | 4 | src/shepherd/config_validator.py:446, src/shepherd/core/loop.py:902 | startup | agent | core/loop.py 每轮调度读（并行工具组滚动池上限；1 = 串行） |
 | `runtime.max_turns` | int | 120 | src/shepherd/config_validator.py:1113, src/shepherd/config_validator.py:398, src/shepherd/core/loop.py:790, src/shepherd/core/loop.py:791 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |

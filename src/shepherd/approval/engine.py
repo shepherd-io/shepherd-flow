@@ -392,6 +392,28 @@ def _grant_plan(
     return plan, None
 
 
+def effective_scope_for(scope: str, *, context_text: str, requester: str) -> str:
+    """实际会落库的作用域（只读预算 · §8.4 卡片回执用）· Effective scope preview.
+
+    ``resolve()`` 落库前会按 :func:`_grant_plan` 再判一次可记忆 / session id；
+    卡片回执要在 resolve 之前就给出正确的决策状态句，所以按**同一套判据**
+    预算一次：不可记忆 / 无 ``pattern_key`` / profile 解析不到 / ``session`` 无 id
+    ⇒ ``once``。不落库、不写审计。
+    """
+    if scope not in VALID_SCOPES or scope == "once":
+        return "once"
+    plan, _ = _grant_plan(
+        scope,
+        context_text=context_text,
+        requester=requester,
+        approval_id="",
+        decided_by="",
+        decided_by_name="",
+        decided_by_uid="",
+    )
+    return scope if plan is not None else "once"
+
+
 def _audit_grant_refused(reason: str, approval_id: str) -> None:
     """写一行 ``grant_refused:<reason>`` 审计（失败不阻断已批结果 · 设计 §7.4）."""
     try:

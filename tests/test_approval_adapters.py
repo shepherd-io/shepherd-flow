@@ -125,8 +125,9 @@ class TestParseCallback:
         assert cb.action == "reject"
 
     def test_parse_unknown_action_returns_none(self):
+        """闭集外的动作（approve_session 已是 0.8.0 合法动作）仍返回 None."""
         cb = FeishuApprovalAdapter().parse_callback(
-            self._raw({"shepherd_action": "approve_session", "approval_id": "apv-3"})
+            self._raw({"shepherd_action": "approve_everything", "approval_id": "apv-3"})
         )
         assert cb is None
 
