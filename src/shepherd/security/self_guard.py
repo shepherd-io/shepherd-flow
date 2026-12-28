@@ -117,8 +117,11 @@ v2.9 「丢弃 / 销毁」类 git 闸门（2026-09-29）：git 判据的**新维
 - **状态层**：命中后先跑**只读探针**（status --porcelain / branch -vv+rev-list / stash list），
   按后果分档：会丢东西 ⇒ approval（授权卡写明仓库/分支/丢几个提交/几个改动）；
   探针失败 ⇒ 回落 approval（fail-closed）。
-- **deny 档**（无合法日常用途、不可逆）：`git filter-branch` ·
-  `reflog expire …=now` **＋** `gc --prune=now`（连后悔药一起铲掉）⇒ 直接拒绝，不给审批机会。
+- **deny 档**（无合法日常用途、不可逆）：`git filter-branch` ⇒ 直接拒绝，不给审批机会。
+- **#242**：`reflog expire …=now` **＋** `gc --prune=now` 的组合从 **deny 挪到 approval** ——
+  仍是「不可逆 · 任何身份一律审批」（不豁免、无「干净」豁免），只是**把人点头的通道还回来**
+  （旧 deny 档把唯一能收尾的组合写成此路不通）；单独一条 `reflog expire` / `gc --prune=now`
+  原本就在 approval 档 ⇒ 改后「合起来 / 拆成两条」判决一致。`filter-branch` 逐字仍是 deny。
 - **合并原则**：与既有判据**只收紧**（`_stronger_verdict`：deny > approval > allow），
   既有 deny 逐字保留；既有判据一条都不放宽（push 闸门 / 保护文件 / 自服务 / 自进程禁止）。
 - 已知残留（挡意外与顺手，不挡蓄意绕过）与逐形态判据：docs/security/git-destructive-gate.md。
@@ -151,7 +154,7 @@ v3.1 git 本地写判据归位（2026-09-30 · 判据一致性修复）：git �
   - 会让内容无法从仓库内恢复的形态（``reset --hard`` / ``checkout .`` / ``restore .`` /
     ``clean -f`` / ``stash drop|clear`` / ``branch -D`` / ``reflog expire`` ＋
     ``gc --prune=now`` / ``filter-branch``）⇒ 由 v2.9 状态层预检按后果分档
-    （会丢 ⇒ approval；干净 ⇒ 放行；不可逆 ⇒ deny）
+    （会丢 ⇒ approval；干净 ⇒ 放行；无日常用途的 filter-branch ⇒ deny）
   - 兜底改由**状态预检 ＋ fail-closed** 承担；「路径敏感」不再作为独立兜底
     （它已证明失准：路径出现与否不改变可逆性）。
 - **改动**：
@@ -166,6 +169,14 @@ v3.1 git 本地写判据归位（2026-09-30 · 判据一致性修复）：git �
 - 三条铁律**一条不放宽**：``git push`` 任何身份一律审批 / 保护文件（凭据 · 密钥 · 审计库 ·
   框架内置 SOUL）铁底线 / 实例自有 SOUL 永不豁免。
 - 真源：docs/security/self-guard.md §Git 写判据。
+v3.2 组合破坏命令改走审批（#242）：``git reflog expire --expire=now --all && git gc --prune=now``
+从 **deny 挪到 approval**。原判据把「同时作废 reflog + 立刻 prune」写成无审批机会的 deny
+（连后悔药一起铲掉）；但这两条**单独**出本来就是 approval ⇒ 合起来没有审批通道只会让
+唯一能收尾的写法此路不通。改后：**仍是不可逆 · 任何身份一律审批**（不豁免、无「干净」
+豁免，预检不跑），只是由人点头；``git filter-branch`` 逐字保留 deny，其余破坏形态不动。
+- 分类：组合形态有**自己的** ``_GitDestructiveHit``（action 写明两条、detail 保留
+  「先作废后悔药、再销毁现场」的后果），不并进单条 ``git reflog expire`` 的审批档 ——
+  授权卡正文要如实说清「连恢复通道一起铲掉」。
 v4.0 code-exec 只读证明（2026-12-12）：代码执行的判定从「看字符串」改成
 「**取源 + 分类**」。旧判据只认 ``python3 -c`` / ``python3 -m`` 的文本形态，再拿全文找
 保护路径 —— ``python3 - <<'PY' … PY`` 与 ``echo … | python3 -`` **一种都不识别**（同一段
@@ -522,7 +533,7 @@ _GIT_STASH_DESTRUCTIVE = frozenset({"drop", "clear"})
 #     - ``push``（对外发布，不可逆）⇒ ``_git_push_gate``：任何身份一律审批
 #     - 「丢弃 / 销毁」形态（reset --hard / checkout . / restore . / clean -f /
 #       stash drop|clear / branch -D / reflog expire / gc --prune=now / filter-branch）
-#       ⇒ v2.9 状态层预检闸门（会丢 ⇒ approval；不可逆 ⇒ deny）
+#       ⇒ v2.9 状态层预检闸门（会丢 ⇒ approval；无日常用途的 filter-branch ⇒ deny）
 _GIT_LOCAL_WRITE_SUBCOMMANDS = frozenset({
     "commit", "add", "rm", "mv", "apply", "am", "merge", "rebase",
 })
@@ -694,9 +705,10 @@ def _git_write_action(command: str) -> Optional[str]:
 #     未提交的改动、stash、引用弄没（此前这一类 31 条形态里拦住 2 条、放行 29 条）
 #
 # 分档 · Tiers：
-#   - deny     ：``git filter-branch`` · ``reflog expire …=now`` **＋** ``gc --prune=now``
-#                —— 无合法日常用途、不可逆（连后悔药一起铲掉）⇒ 不给审批机会
-#   - approval ：其余「丢弃 / 销毁」形态 —— 有合法用途，人类看一眼
+#   - deny     ：``git filter-branch`` —— 无合法日常用途、不可逆 ⇒ 不给审批机会
+#   - approval ：其余「丢弃 / 销毁」形态（含 ``reflog expire …=now`` **＋** ``gc --prune=now``
+#                的组合 —— #242：从 deny 挪到 approval，那里「连后悔药一起铲掉」仍不可逆 ⇒
+#                任何身份一律审批、无「干净」豁免；只是把「此路不通」改回「人点头才做」）
 #   - allow    ：只读形态（读永远放行）＋ **状态层预检证明无损失**的形态
 #
 # 状态层预检三条纪律 · Preflight discipline：
@@ -709,8 +721,8 @@ def _git_write_action(command: str) -> Optional[str]:
 # 已知残留（挡意外与顺手，不挡蓄意绕过 —— 口径同 cron 后门；防线是审计 + 事后追责）：
 #   ``git -c alias.x=push x``（别名间接）· 进程内调用（``python3 -c "subprocess.run(…)"``）·
 #   ``bash deploy.sh``（脚本文件里的 push）· ``git send-pack``（底层等价物）·
-#   ``gh pr merge`` 等别的发布面 · 拆成**两条命令**的 reflog expire / gc 组合
-#   （每条各自判定，跨命令的组合看不见）。
+#   ``gh pr merge`` 等别的发布面。（原登记的「拆成两条命令的 reflog expire / gc 组合」
+#   在 #242 之后与合并写法**判决一致**（都是 approval）⇒ 不再是分档差异。）
 _GIT_DESTRUCTIVE_DENY = "deny"
 _GIT_DESTRUCTIVE_APPROVAL = "approval"
 _GIT_PROBE_TIMEOUT_SECONDS = 5
@@ -747,6 +759,23 @@ def _reflog_expire_now(args: list[str]) -> bool:
     if not args or args[0].lower() != "expire":
         return False
     return any(arg == "now" or arg.endswith("=now") for arg in args[1:])
+
+
+def _reflog_expire_now_plus_gc_prune_now(invs: list["_GitInvocation"]) -> bool:
+    """``reflog expire …=now`` **＋** ``gc --prune=now`` 同现 · recovery trail wiped in one command.
+
+    判据是**一对**：带 ``now`` 的 reflog expire（立刻作废后悔药）＋ ``prune=now`` 的 gc
+    （立刻销毁不可达对象）—— 两者同现才是「连恢复通道一起铲掉」的组合形态。
+    单独其中一条由 ② 档各按自己的判据走（原本就是 approval）；不带 ``now`` 的
+    reflog expire 有保留期 ⇒ 照旧不算这一形态。
+
+    v2.9 曾把该组合放 deny（无审批机会）；**#242 改到 approval**（见
+    ``_git_destructive_hit`` ①-bis 与 docs/security/git-destructive-gate.md §二）。
+    """
+    return (
+        any(i.sub == "reflog" and _reflog_expire_now(i.args) for i in invs)
+        and any(i.sub == "gc" and _gc_prune_now(i.args) for i in invs)
+    )
 
 
 def _git_probe(args: list[str], *, repo: str = "", git_dir: str = "") -> Optional[str]:
@@ -912,13 +941,15 @@ def _git_destructive_hit(command: str) -> Optional[_GitDestructiveHit]:
                 "重写历史（旧历史对象被销毁，无日常用途）"
                 " · history rewrite destroys the old history — no legitimate daily use",
             )
-    if (
-        any(i.sub == "reflog" and _reflog_expire_now(i.args) for i in invs)
-        and any(i.sub == "gc" and _gc_prune_now(i.args) for i in invs)
-    ):
+
+    # ①-bis approval 档（#242）：``reflog expire …=now`` **＋** ``gc --prune=now`` 的组合。
+    #   仍是不可逆、任何身份一律审批（不豁免、无「干净」豁免、预检不跑）—— 旧 deny 档把
+    #   「连后悔药一起铲掉」写成此路不通，而两条**单独**出本来就是 approval ⇒ 改由人点头。
+    #   它有**自己的** hit（action 写明两条、detail 保留后果原文），不并进单条 reflog 档。
+    if _reflog_expire_now_plus_gc_prune_now(invs):
         return _GitDestructiveHit(
             "git reflog expire --expire=now --all + git gc --prune=now",
-            _GIT_DESTRUCTIVE_DENY, _git_target_repo(command, invs[0])[0],
+            _GIT_DESTRUCTIVE_APPROVAL, _git_target_repo(command, invs[0])[0],
             "先作废后悔药、再销毁现场：不可达对象即刻销毁，连恢复通道一起铲掉（不可逆）"
             " · reflog expiry plus prune-now destroys unreachable objects and the recovery trail",
         )

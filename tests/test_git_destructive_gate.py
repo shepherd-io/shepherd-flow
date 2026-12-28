@@ -8,19 +8,27 @@
     ``commit && push``）不回归
   - ② 文本层：31 条「丢弃 / 销毁」形态全部进判据（此前只拦 2 条）
   - ③ 状态层：命中后先只读预检，按后果分档（脏 / 有未推送提交 ⇒ approval；干净 ⇒ 放行）
-  - ④ deny 档：``filter-branch`` 与 ``reflog expire=now ＋ gc --prune=now``（无审批机会）
+  - ④ deny 档：``filter-branch``（无审批机会）—— #242 之后只剩这一条
+  - ④-bis #242：``reflog expire …=now`` **＋** ``gc --prune=now`` 从 deny 改走 approval
+    （可审批，不是放行；不设「干净」豁免；单独形态 / 其他组合判决不变）
   - ⑤ 只读形态永远放行（读不误伤）；探针失败回落 approval（fail-closed）
   - ⑥ 既有判据一条都没放宽（框架仓 deny 逐字保留）
 """
 
 from __future__ import annotations
 
+import importlib
 import subprocess
 
 import pytest
 
 from shepherd.paths import get_framework_root
-from shepherd.security.self_guard import check_command, set_session
+from shepherd.security.self_guard import (
+    approval_action_name,
+    check_command,
+    list_events,
+    set_session,
+)
 
 FRAMEWORK_ROOT = get_framework_root()
 _GIT = [
@@ -259,13 +267,151 @@ def test_probe_failure_falls_back_to_approval(tmp_path):
 
 @pytest.mark.parametrize("cmd", [
     "git filter-branch --tree-filter 'rm x' HEAD",
-    "git reflog expire --expire=now --all && git gc --prune=now",
-    "git gc --prune=now && git reflog expire --expire-unreachable=now --all",
+    "git filter-branch --tree-filter 'rm x' HEAD && git gc --prune=now",
+    "git reflog expire --expire=now --all && git gc --prune=now && git filter-branch HEAD",
 ])
 def test_deny_tier_has_no_approval_path(cmd, dirty_repo):
-    """无合法日常用途、不可逆 ⇒ 直接拒绝（不给审批机会）。"""
+    """无合法日常用途、不可逆 ⇒ 直接拒绝（不给审批机会）。
+
+    契约变更（0.8.0 · #242）：deny 档**只剩** ``git filter-branch`` ——
+    ``reflog expire=now ＋ gc --prune=now`` 已改走 approval（见下一节）。
+    组合命令里只要还带 ``filter-branch``，判决仍是 deny（不因同段里有别的形态而降档）。
+    """
     r = check_command(f"cd {dirty_repo} && {cmd}")
     assert r.blocked and r.decision == "deny", cmd
+    assert r.category == "git_destructive", cmd
+
+
+# ── ④-bis #242：组合破坏命令从 deny 改走 approval ───────────────────────
+
+_COMBINED_REFLOG_GC = (
+    "git reflog expire --expire=now --all && git gc --prune=now",
+    "git gc --prune=now && git reflog expire --expire-unreachable=now --all",
+    "git reflog expire --expire=now --all; git gc --prune now",
+)
+
+
+@pytest.mark.parametrize("cmd", _COMBINED_REFLOG_GC)
+def test_combined_reflog_and_gc_needs_approval_not_deny(cmd, dirty_repo, clean_repo):
+    """#242：``reflog expire …=now`` ＋ ``gc --prune=now`` ⇒ **approval**（可审批，不是放行）。
+
+    契约变更（0.8.0 · #242）：旧行为 **deny**（「连后悔药一起铲掉」⇒ 不给审批机会）；
+    新行为 **approval** —— 仍然不可逆、任何身份一律审批，只是把「此路不通」改回「人点头才做」。
+    判据四条：① 决策 approval（既不是 deny 也不是 allow）；② 类别 ``git_destructive``；
+    ③ 授权卡正文如实写明后果（「连恢复通道一起铲掉」）＋ 目标仓库；
+    ④ 干净仓库同样 approval（无「干净」豁免，与单条形态一致）。
+    """
+    r = check_command(f"cd {dirty_repo} && {cmd}")
+    assert r.blocked and r.decision == "approval", cmd
+    assert r.category == "git_destructive", cmd
+    assert r.target_class == "discard", cmd
+    assert "连恢复通道一起铲掉" in r.reason and "recovery trail" in r.reason, r.reason
+    assert "reflog expire" in r.matched and "gc --prune=now" in r.matched, r.matched
+    assert str(dirty_repo) in r.reason, r.reason
+
+    r_clean = check_command(f"cd {clean_repo} && {cmd}")
+    assert r_clean.blocked and r_clean.decision == "approval", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git reflog expire --expire=now --all",
+    "git gc --prune=now",
+    "git reflog expire --all && git gc --prune=now",        # reflog 不带 now ⇒ 有保留期
+])
+def test_single_and_other_combination_forms_keep_their_tier(cmd, dirty_repo):
+    """#242 只动「带 now 的 reflog expire ＋ prune=now 的 gc」这一对 —— 其余判决不变。
+
+    单独一条 ``reflog expire`` / ``gc --prune=now`` 原本就在 approval 档（改后与组合一致）；
+    ``reflog expire`` 不带 ``now`` 的组合按「有保留期」处理 ⇒ 仍 approval（不走新 hit 的正文）。
+    """
+    r = check_command(f"cd {dirty_repo} && {cmd}")
+    assert r.blocked and r.decision == "approval", cmd
+    assert r.category == "git_destructive", cmd
+    if "reflog expire --all" in cmd:                        # 不带 now ⇒ 走单条 reflog 档
+        assert "连恢复通道一起铲掉" not in r.reason, r.reason
+
+
+def test_other_destructive_combinations_are_tiered_as_before(dirty_repo, repo_with_remote):
+    """其他破坏性组合按原策略：推送闸门 / 本地写合并 / filter-branch deny 一条都不动。"""
+    # 推送 + 销毁形态：推送闸门先判（任何身份一律 approval），分类不被新档吞掉
+    r = check_command(f"cd {repo_with_remote} && git push && git gc --prune=now")
+    assert r.blocked and r.decision == "approval"
+    assert r.category == "self_modify" and r.target_class == "remote"
+    # 本地写 + 销毁形态：走合并（_stronger_verdict）⇒ 销毁档的 approval
+    r = check_command(f"cd {dirty_repo} && git commit -m x && git gc --prune=now")
+    assert r.blocked and r.decision == "approval"
+    assert r.category == "git_destructive"
+
+
+# ── ④-ter 审批通道与审计（#242：「可审批」必须真的走得通）──────────────────
+
+def _reflog_lines(repo) -> str:
+    p = repo / ".git" / "logs" / "HEAD"
+    return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+async def test_combined_reflog_gc_takes_the_approval_channel_and_is_audited(
+    dirty_repo, tmp_path, monkeypatch
+):
+    """#242：组合形态走**审批通道**（不是 deny 的「此路不通」），并留 approval 审计行。
+
+    旧行为：deny ⇒ 工具层直接拒绝、连审批请求都不发；新行为：approval ⇒ 调审批入口，
+    **未批准 ⇒ 命令不执行**（reflog 原样），审计行 ``decision='approval'``
+    ＋ ``category='git_destructive'``（工具层 audit_block）。
+    """
+    terminal_mod = importlib.import_module("shepherd.tools.terminal")
+    seen: dict[str, object] = {}
+
+    async def _stub(tool_name, target, guard):            # noqa: ANN001
+        seen.update(tool=tool_name, target=target, action=approval_action_name(guard),
+                    decision=guard.decision, category=guard.category,
+                    matched=guard.matched)
+        return False                                     # 未批准
+
+    monkeypatch.setattr(terminal_mod, "request_code_modify_approval", _stub)
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    cmd = f"cd {dirty_repo} && git reflog expire --expire=now --all && git gc --prune=now"
+    before = _reflog_lines(dirty_repo)
+
+    result = await terminal_mod._handler(cmd)
+
+    assert seen.get("decision") == "approval", "组合形态必须进审批档（不是 deny）"
+    assert seen.get("category") == "git_destructive"
+    assert seen.get("action") == "code.modify", "审批卡的动作名走既有默认（git_destructive）"
+    assert seen.get("target") == cmd
+    assert "reflog expire" in str(seen.get("matched")) and "gc --prune=now" in str(seen.get("matched"))
+    assert "Blocked" in result and "SelfGuard" in result
+    assert _reflog_lines(dirty_repo) == before, "未批准 ⇒ 命令一个字没跑（reflog 原样）"
+
+    events = list_events()
+    assert events, "拦截必须留审计行"
+    assert events[0]["tool_name"] == "terminal"
+    assert events[0]["decision"] == "approval"
+    assert events[0]["category"] == "git_destructive"
+    assert events[0]["target"] == cmd
+    assert events[0]["matched"] and "gc --prune=now" in events[0]["matched"]
+
+
+async def test_combined_reflog_gc_executes_once_approved(dirty_repo, tmp_path, monkeypatch):
+    """审批通过 ⇒ 组合命令真执行（approval 是可走的通道，不是软拒绝），两行审计都在。"""
+    terminal_mod = importlib.import_module("shepherd.tools.terminal")
+
+    async def _approve(tool_name, target, guard):        # noqa: ANN001
+        return True
+
+    monkeypatch.setattr(terminal_mod, "request_code_modify_approval", _approve)
+    monkeypatch.setenv("SHEPHERD_WORKSPACE", str(tmp_path))
+    cmd = f"cd {dirty_repo} && git reflog expire --expire=now --all && git gc --prune=now"
+    before = _reflog_lines(dirty_repo)
+
+    result = await terminal_mod._handler(cmd)
+
+    assert "Blocked" not in result, result
+    assert _reflog_lines(dirty_repo) != before, "批准后命令应当真跑（reflog 被清空）"
+    events = [e for e in list_events() if e["target"] == cmd]
+    assert len(events) == 2, "拦截行 + 审批通过行各一行"
+    assert {e["decision"] for e in events} == {"approval"}
+    assert {e["category"] for e in events} == {"git_destructive"}
 
 
 def test_plain_gc_still_passes_and_single_prune_now_needs_approval(clean_repo):
