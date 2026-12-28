@@ -140,6 +140,8 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 
 ### 4.4 Git 写判据：按**仓库归属**判（v3.1 · 分类修正）
 
+> **只读 git 不在这里**：0.8.0 的只读 `git` 工具（[terminal 的分类与替代工具](../design/terminal-alternatives.md) §4.3）只有六个只读动作、不接受任意 git 选项 ⇒ 没有命令文本、不经过本节判据；写动作仍只能走 terminal 并在这里判（判据只有这一份实现）。
+
 **结论**：git 写操作的目标分类按**仓库归属**判 —— 作用于**框架仓库**（仓库根或其 `src/`）
 ⇒ `target_class=framework`，交**代码维度**判（只看 `developer_mode`），与「用 `write_file` /
 `patch` 改 `src/`」同一档表。
@@ -184,6 +186,8 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 机检：`python3 -m pytest tests/test_git_commit_exemption.py tests/test_developer_mode_exemption.py -q`
 
 ### 4.5 code-exec 只读证明（v4.0）
+
+> **与结构化只读工具的分工**：`read_file` / `search_files` / `list_dir` / 只读 `git` 不生成命令文本，因此**不经过本节证明**（与既有读工具同一条路）；本节只管 terminal 里的代码执行。两侧互补，见 [terminal 的分类与替代工具](../design/terminal-alternatives.md) §5.3。
 
 > **v4.1 更新（#233 / #241 / #215）**：下表 ①–③ 的取源与只读证明**保留并扩展**（② 扩到
 > 惯用只读形态、取源新增非 Python 解释器）；**④ 起改为统一映射**（行为结论 × 命中范围），
