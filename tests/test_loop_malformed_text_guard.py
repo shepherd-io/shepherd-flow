@@ -127,6 +127,20 @@ def _dsml_pseudo_call_response() -> dict:
     }
 
 
+def _anthropic_style_pseudo_call_text(tool: str = "terminal") -> str:
+    """GitHub #513 形态：Anthropic 风格伪调用，工具名后紧跟冒号。
+
+    ``<terminal: invoke name="terminal">``：``_TAG_RE`` 把 ``:`` 算进标签名，旧
+    实现捕获到的是 ``terminal:``（带冒号）⇒ 不在已知工具名集合 ⇒ 三个形状判据
+    全部跳过 ⇒ ``malformed_text_only_kind`` 返回 ``""``、原始 XML 被当最终答复。
+    """
+    return (
+        f'<{tool}: invoke name="{tool}">\n'
+        f'<parameter name="command">ls -la</parameter>\n'
+        f'</{tool}: invoke>'
+    )
+
+
 def _compaction_summary_response() -> dict:
     return {
         "content": _compaction_summary_text(),
@@ -355,6 +369,66 @@ class TestShapeDetector:
         text = "<terminal> is the tag the model emitted; it never closed it."
         assert malformed_text_only_kind(text, _TOOLS) == ""
 
+    # ── #513：Anthropic 风格 ``<tool: invoke …>`` 的冒号后缀 ──────────────────
+
+    def test_anthropic_style_colon_pseudo_call_hits(self):
+        """#513：``<terminal: invoke name="terminal">`` 必须命中。
+
+        反证：修复前 ``_TAG_RE`` 把标签名捕获成 ``terminal:``（带冒号）⇒ 不在
+        已知工具名集合 ⇒ 三个形状判据全部跳过 ⇒ 返回 ``""``（本条修前必红）。
+        """
+        kind = malformed_text_only_kind(
+            _anthropic_style_pseudo_call_text("terminal"), _TOOLS
+        )
+        assert kind == "pseudo_tool_call:<terminal>"
+
+    def test_anthropic_style_colon_pseudo_call_hits_for_other_tool_names(self):
+        """其它已知工具名走同一形状也要命中（不是给 terminal 开的后门）。"""
+        for tool in ("read_file", "echo"):
+            kind = malformed_text_only_kind(
+                _anthropic_style_pseudo_call_text(tool), _TOOLS
+            )
+            assert kind == f"pseudo_tool_call:<{tool}>", tool
+
+    def test_anthropic_style_colon_open_tag_alone_hits(self):
+        """裸的 ``<tool: invoke …>``（无嵌套标签 / 无闭标签）也要命中。"""
+        for text in (
+            '<terminal: invoke name="terminal">',
+            '<terminal:invoke name="terminal">',
+            '<terminal : invoke name="terminal">',
+        ):
+            assert malformed_text_only_kind(text, _TOOLS) == (
+                "pseudo_tool_call:<terminal>"
+            ), text
+
+    def test_plain_terminal_pseudo_call_still_hits(self):
+        """回归：正常 ``<terminal>`` / ``<terminal command>`` 形状照旧命中。"""
+        for text in (
+            "<terminal>\nls -la\n</terminal>",
+            "<terminal command>\nls -la\n</terminal>",
+        ):
+            assert malformed_text_only_kind(text, _TOOLS) == (
+                "pseudo_tool_call:<terminal>"
+            ), text
+
+    def test_anthropic_style_colon_pseudo_call_in_code_fence_is_not_misjudged(self):
+        """代码块里贴出的 ``<tool: invoke …>`` 示例不算发作（既有剥代码纪律）。"""
+        text = (
+            "模型会返回这样的伪调用：\n\n"
+            "```\n"
+            '<terminal: invoke name="terminal">\n'
+            '<parameter name="command">ls -la</parameter>\n'
+            '</terminal: invoke>\n'
+            "```\n\n"
+            "守卫按形状拦下它。"
+        )
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
+    def test_namespaced_markup_tags_are_not_misjudged(self):
+        """命名空间标签（``<ns:tag>``，工具名不在已知集合）不因冒号归一被误判。"""
+        text = '<svg:path d="M0 0"></svg:path>\n<ns:terminal>hello</ns:terminal>'
+        assert malformed_text_only_kind(text, _TOOLS) == ""
+
 
 # ══════════════════════════════════════════════════════════════════════
 # B/C. loop 出口行为
@@ -489,6 +563,30 @@ async def test_dsml_pseudo_call_is_retried_then_withheld(capsys):
     history = json.dumps(llm.calls[1]["messages"], ensure_ascii=False)
     assert "DSML" not in history, "DSML markup 不得写回上下文（in-context 范例）"
     assert "<terminal>" not in history
+
+
+@pytest.mark.asyncio
+async def test_anthropic_style_colon_pseudo_call_is_retried_then_withheld(capsys):
+    """#513：``<tool: invoke …>`` 伪调用不再当正文交付，也不写进上下文。"""
+    config = {**_CFG, "max_turns": 4}
+    response = {
+        "content": _anthropic_style_pseudo_call_text("terminal"),
+        "tool_calls": [],
+        "usage": {"input_tokens": 10, "output_tokens": 20},
+        "finish_reason": "stop",
+    }
+    outcome, llm = await _run(config, [response, response])
+    out = capsys.readouterr().out
+
+    assert len(llm.calls) == 2, "Anthropic 风格伪调用必须触发一次性 steer 重试"
+    assert outcome.exit_reason == EXIT_EMPTY_CONTENT
+    assert outcome.stop_reason == STOP_MODEL_MALFORMED_TEXT_ONLY
+    assert outcome.text == "", "原始伪调用 XML 不得作为最终答复交付"
+    assert "invoke" not in outcome.text
+    assert "raw text withheld" in out
+
+    history = json.dumps(llm.calls[1]["messages"], ensure_ascii=False)
+    assert "invoke" not in history, "伪调用 XML 不得写回上下文（in-context 范例）"
 
 
 @pytest.mark.asyncio
