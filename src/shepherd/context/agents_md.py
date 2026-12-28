@@ -1,13 +1,14 @@
 """团队规范加载器 · Instance / Profile / Repo / Project ``AGENTS.md`` loader.
 
-四份文件，从宽到窄 · Four files, broadest to narrowest:
+五份文件，从宽到窄 · Five files, broadest to narrowest:
 
   1. **instance** — ``$SHEPHERD_HOME/AGENTS.md``            本实例所有智能体都遵守
   2. **profile**  — ``$SHEPHERD_HOME/profiles/<id>/AGENTS.md`` 这个智能体的专属规范
   3. **repo**     — ``<工程路径>/AGENTS.md``（``repo_paths``，primary 在前）
-  4. **project**  — ``$SHEPHERD_HOME/projects/<id>/AGENTS.md`` 这个项目的专属规范
+  4. **nested**   — ``<工程路径>/<子目录>/…/AGENTS.md``（BFS、深度 ≤3、目录 ≤200）
+  5. **project**  — ``$SHEPHERD_HOME/projects/<id>/AGENTS.md`` 这个项目的专属规范
 
-读取顺序固定为 instance → profile → repo → project；注入文案里明写「越靠后越具体，
+读取顺序固定为 instance → profile → repo → nested → project；注入文案里明写「越靠后越具体，
 冲突时以靠后者为准」—— 顺序本身就是优先级，不需要另设权重表。
 
 规则 · Rules:
@@ -27,12 +28,17 @@
   也不把内容当成工具指令 —— 它只是被注入的文本。
 
 仓库根层（``repo``，design §3.2）：对 ``repo_paths`` 的每条工程路径只读
-``<path>/AGENTS.md`` 这一层（不向上找 ``.git``、不向下扫）；候选必须是**绝对路径 +
-存在的目录**，文件必须是 ``os.lstat`` 的**普通文件**且 ``realpath`` 仍在工程路径之内；
-每项目最多发现 ``REPO_MAX_ROOTS`` 条工程路径，超出部分记入未注入清单（不静默丢弃，
-页脚文案随嵌套层 / 预算里程碑统一落地）。仓库层只在 ``project_id`` 合法非空时读取。
+``<path>/AGENTS.md`` 这一层（不向上找 ``.git``；向下由嵌套层做有界扫描）；候选必须是
+**绝对路径 + 存在的目录**，文件必须是 ``os.lstat`` 的**普通文件**且 ``realpath`` 仍在
+工程路径之内；每项目最多发现 ``REPO_MAX_ROOTS`` 条工程路径，超出部分记入未注入清单
+（不静默丢弃，页脚声明发现上限）。仓库层（含嵌套层）只在 ``project_id`` 合法非空时读取。
 
-嵌套层（``nested``，design §3.3）在 0.8.0 M3 落地。
+嵌套层（``nested``，design §3.3）：对每条**已接受**的工程路径做有界 BFS —— 相对根
+最多下探 :data:`NESTED_MAX_DEPTH` 层、最多检查 :data:`NESTED_MAX_DIRS` 个目录；每层按名字
+排序（读序 = 浅→深、同层相对路径字典序）；不进入符号链接目录、跳过隐藏目录与噪音目录
+（``node_modules`` / ``__pycache__`` / ``dist`` / ``build`` / ``target`` / ``coverage``）；
+候选文件 ``os.lstat`` 必须是普通文件且 ``realpath`` 落在工程路径之内；标签
+``nested:<AGENTS.md 绝对路径>``。发现上限触发时在页脚声明（与外层未注入清单同一格式）。
 
 Design: docs/design/agents-md.md
 """
@@ -60,6 +66,17 @@ MAX_TOTAL_BYTES = 128 * 1024
 
 #: 每项目最多发现的工程路径数（硬上限，不是配置项）· Max repo roots per project (design §3.2).
 REPO_MAX_ROOTS = 8
+
+#: 嵌套下探深度上限：相对工程路径的目录层数（根自身是 repo 层，不算）· Max nested depth.
+NESTED_MAX_DEPTH = 3
+
+#: 每个工程路径的嵌套扫描目录数上限（含工程路径根目录）· Max dirs scanned per repo root.
+NESTED_MAX_DIRS = 200
+
+#: 嵌套扫描跳过的噪音目录（隐藏目录另按 ``.`` 前缀跳过）· Nested scan skip names.
+_NESTED_SKIP_DIRS = frozenset(
+    {"node_modules", "__pycache__", "dist", "build", "target", "coverage"}
+)
 
 #: 顶层说明：顺序即优先级 · Preamble — order *is* the priority.
 _ORDER_NOTE = (
@@ -201,6 +218,111 @@ def _discover_repo_candidates(
     return candidates, overflow
 
 
+def _discover_nested(root: str) -> tuple[list[_Candidate], list[str]]:
+    """在 ``root``（一条已接受的工程路径）之下有界发现嵌套层候选（design §3.3）。
+
+    返回 ``(候选列表, 未注入标签列表)``：
+
+    - **BFS，逐层按相对路径字典序**：读序 = (相对深度升序, 相对路径字典序) ——
+      浅的在前、深的在后（越靠后越具体）。根自身那一层是 ``repo``（③），不重复算；
+      ``root/<d>/AGENTS.md`` = 1 层，最多下探 :data:`NESTED_MAX_DEPTH` 层。
+    - **每个工程路径最多检查 :data:`NESTED_MAX_DIRS` 个目录**（含根目录）；到顶即停，
+      并把该根记为 ``nested:<root>`` 进未注入清单（页脚会声明，不静默丢失）。
+    - **不进入符号链接目录**（``DirEntry.is_dir(follow_symlinks=False)``）；跳过任何
+      ``.`` 开头的目录（``.git`` / ``.venv`` / ``.github`` …）与 :data:`_NESTED_SKIP_DIRS`。
+    - **文件判定**：``os.lstat`` 为普通文件才成为候选（符号链接 / 同名目录 / FIFO
+      跳过并 ``logger.debug``）；候选或子目录的 ``realpath`` 必须仍落在该工程路径的
+      ``realpath`` 之内（纵深防御）。
+    - 标签 ``nested:<AGENTS.md 绝对路径>``。
+
+    本函数不抛异常、不创建任何目录或文件，也不读取文件内容（读在后续统一进行）。
+    """
+    raw_path = str(root or "")
+    if not raw_path or not os.path.isabs(raw_path):
+        logger.debug("AGENTS.md: 跳过非绝对嵌套根路径: %r", root)
+        return [], []
+    root_path = os.path.normpath(raw_path)
+    if not os.path.isdir(root_path):
+        logger.debug("AGENTS.md: 跳过不存在或非目录的嵌套根路径: %s", root_path)
+        return [], []
+    root_real = os.path.realpath(root_path)
+
+    candidates: list[_Candidate] = []
+    checked = 0
+    truncated = False
+    frontier: list[tuple[str, str]] = [(root_path, "")]
+    depth = 0
+    while frontier and depth <= NESTED_MAX_DEPTH:
+        next_frontier: list[tuple[str, str]] = []
+        for dir_path, rel_dir in sorted(frontier, key=lambda item: item[1]):
+            if checked >= NESTED_MAX_DIRS:
+                truncated = True
+                break
+            checked += 1
+            if depth:
+                candidate_path = os.path.join(dir_path, "AGENTS.md")
+                if os.path.lexists(candidate_path):
+                    if not _is_regular_file(candidate_path):
+                        logger.debug(
+                            "AGENTS.md: 嵌套候选不是普通文件，跳过 (%s)", candidate_path
+                        )
+                    elif not _is_within(root_real, os.path.realpath(candidate_path)):
+                        logger.debug(
+                            "AGENTS.md: 嵌套候选越出工程路径，跳过 (%s)", candidate_path
+                        )
+                    else:
+                        candidates.append(
+                            _Candidate(
+                                label=f"nested:{candidate_path}",
+                                path=candidate_path,
+                                root_real=root_real,
+                            )
+                        )
+            if depth >= NESTED_MAX_DEPTH:
+                continue
+            try:
+                with os.scandir(dir_path) as iterator:
+                    entries = sorted(iterator, key=lambda entry: entry.name)
+                    for entry in entries:
+                        name = entry.name
+                        child_path = os.path.join(dir_path, name)
+                        try:
+                            if entry.is_symlink():
+                                logger.debug(
+                                    "AGENTS.md: 不进入符号链接目录，跳过 (%s)", child_path
+                                )
+                                continue
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:  # 竞态删除 / 权限
+                            continue
+                        if name.startswith(".") or name in _NESTED_SKIP_DIRS:
+                            continue
+                        if not _is_within(root_real, os.path.realpath(child_path)):
+                            logger.debug(
+                                "AGENTS.md: 嵌套目录越出工程路径，跳过 (%s)", child_path
+                            )
+                            continue
+                        rel = f"{rel_dir}/{name}" if rel_dir else name
+                        next_frontier.append((child_path, rel))
+            except OSError as exc:  # 权限 / 竞态删除
+                logger.debug("AGENTS.md: 嵌套目录扫描失败 (%s): %s", dir_path, exc)
+        if truncated:
+            break
+        frontier = next_frontier
+        depth += 1
+
+    overflow: list[str] = []
+    if truncated:
+        overflow.append(f"nested:{root_path}")
+        logger.info(
+            "AGENTS.md nested scan cap reached (%d dirs) at %s: remaining dirs not scanned",
+            NESTED_MAX_DIRS,
+            root_path,
+        )
+    return candidates, overflow
+
+
 def _read_candidate(candidate: _Candidate) -> str:
     """读取一份候选：仓库层先过「普通文件 + realpath 含于工程路径」两道关。"""
     if candidate.root_real:
@@ -252,8 +374,10 @@ def load_agents_md(
         project_id: 当前项目（取 ``projects/<id>/AGENTS.md``）；空串 ⇒ 不读项目级，
             也不读仓库层（仓库层只在项目上下文里成立，design §六）。
         repo_paths: 项目的工程路径（``project_paths``，primary 在前）。每条
-            ``<path>/AGENTS.md`` 作为 ``repo:<绝对路径>`` 候选（design §3.2）；
-            只认绝对路径 + 存在的目录，每项目最多 :data:`REPO_MAX_ROOTS` 条。
+            ``<path>/AGENTS.md`` 作为 ``repo:<绝对路径>`` 候选（design §3.2）；其子树里的
+            ``AGENTS.md`` 由 :func:`_discover_nested` 有界发现，标签
+            ``nested:<AGENTS.md 绝对路径>``（design §3.3）。只认绝对路径 + 存在的目录，
+            每项目最多 :data:`REPO_MAX_ROOTS` 条。
 
     Returns:
         可直接塞进 system prompt 的文本；一份文件都不可用时返回 **空串**
@@ -269,6 +393,7 @@ def load_agents_md(
     candidates: list[_Candidate] = [
         _Candidate("instance", get_instance_agents_path()),
     ]
+    discovery_overflow: list[str] = []
     if profile_id:
         if _is_safe_scope_id(profile_id):
             candidates.append(
@@ -278,16 +403,24 @@ def load_agents_md(
             logger.warning("AGENTS.md: 非法 profile_id，跳过 profile 层: %r", profile_id)
     if project_id:
         if _is_safe_scope_id(project_id):
-            # ③ repo：只在项目上下文里成立（§六）；④ nested 由 0.8.0 M3 落地。
-            repo_candidates, _overflow = _discover_repo_candidates(repo_paths)
+            # ③ repo：只在项目上下文里成立（§六）。
+            repo_candidates, repo_overflow = _discover_repo_candidates(repo_paths)
             candidates.extend(repo_candidates)
+            discovery_overflow.extend(repo_overflow)
+            # ④ nested：只对已接受的工程路径做有界 BFS，标签 nested:<绝对路径>。
+            for repo_candidate in repo_candidates:
+                nested_candidates, nested_overflow = _discover_nested(
+                    os.path.dirname(repo_candidate.path)
+                )
+                candidates.extend(nested_candidates)
+                discovery_overflow.extend(nested_overflow)
             candidates.append(
                 _Candidate(f"project:{project_id}", get_project_agents_path(project_id))
             )
         else:
             logger.warning("AGENTS.md: 非法 project_id，跳过 project 层: %r", project_id)
     else:
-        # 没有项目上下文 ⇒ 仓库层同样不成立；repo_paths 明确忽略（design §六）。
+        # 没有项目上下文 ⇒ 仓库层（含嵌套层）同样不成立；repo_paths 明确忽略（design §六）。
         _ = repo_paths
 
     sections: list[str] = []
@@ -320,6 +453,13 @@ def load_agents_md(
         section = f"{heading}\n{body}"
         sections.append(section)
         used += len(section.encode("utf-8")) + 2  # +2 给 section 之间的空行
+
+    if sections and discovery_overflow:
+        sections.append(
+            f"> ⚠️ 团队规范发现上限（每项目 ≤{REPO_MAX_ROOTS} 个仓库路径 / "
+            f"嵌套深度 ≤{NESTED_MAX_DEPTH} 层 / ≤{NESTED_MAX_DIRS} 目录）："
+            f"以下文件未注入：{'、'.join(discovery_overflow)}"
+        )
 
     if skipped:
         sections.append(
