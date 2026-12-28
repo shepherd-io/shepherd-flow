@@ -54,13 +54,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Self
 
@@ -547,6 +548,572 @@ def canonical_human_uid(
     finally:
         if owned:
             conn.close()
+
+
+# ── 显式身份链接的写操作（0.8.0 · #405 · M3）───────────────────────────
+# 唯一写入口 = 进程内已证明的 platform-admin CLI（``shepherd identity link|unlink``）。
+# 语义真源：docs/design/approval-identity.md §4.1–§4.6。
+#
+# 纪律：
+#   - 全部前置校验（§4.2）在同一 ``BEGIN IMMEDIATE`` 事务内（``IdentityStore.transaction``）；
+#   - 行只追加不复用：撤销 = ``status='revoked'``；重新链接新建一行；
+#   - 一个 alias 至多一条 active 链接（部分唯一索引兜底并发）；
+#   - 不改绑 ``account_bindings``、不合并 / 不停用 / 不删任何 uid；
+#   - 跨库顺序（identity.db 行 ↔ flow.db 审计事件）：先 INSERT（未提交）→ 写 flow.db 的
+#     ``identity.link_created`` / ``identity.link_revoked`` → 再 COMMIT identity.db。
+#     事件写不进去 ⇒ ROLLBACK ⇒ **绝不出现无审计的 active link**。反过来的顺序（先写
+#     事件再写行）会在 COMMIT 失败时留下「声称已建链接」的假审计，故不采用；本顺序的
+#     残余窗口只剩「事件已提交而 identity COMMIT 失败」的孤儿事件（有痕无链接，可查无害）。
+
+#: link_id 前缀 · link id prefix（§4.1）。
+LINK_ID_PREFIX = "lnk_"
+#: link_id 十六进制位数（``'lnk_' + 16 hex``）· hex chars in a link id.
+LINK_ID_HEX_CHARS = 16
+#: 登录侧绑定的 scope 闭集（§3.3）· Login-side binding scopes.
+LOGIN_SIDE_SCOPES = ("tenant", "global")
+
+#: 稳定码（直接进 CLI 报文）· Stable codes surfaced by the CLI.
+CODE_LINK_INVALID_ARGUMENT = "invalid_argument"
+CODE_LINK_REASON_REQUIRED = "reason_required"
+CODE_LINK_SELF_LINK_NOT_ALLOWED = "self_link_not_allowed"
+CODE_LINK_IDENTITY_NOT_FOUND = "identity_not_found"
+CODE_LINK_NOT_HUMAN = "not_human"
+CODE_LINK_NOT_ACTIVE = "not_active"
+CODE_LINK_ALIAS_BINDING_MISSING = "alias_binding_missing"
+CODE_LINK_CANONICAL_LOGIN_BINDING_MISSING = "canonical_login_binding_missing"
+CODE_LINK_ALIAS_ALREADY_LINKED = "alias_already_linked"
+CODE_LINK_CHAIN_NOT_ALLOWED = "link_chain_not_allowed"
+CODE_LINK_OPERATOR_UNRESOLVED = "operator_identity_unresolved"
+CODE_LINK_AUDIT_EVENT_UNAVAILABLE = "audit_event_unavailable"
+CODE_LINK_WRITE_FAILED = "link_write_failed"
+CODE_LINK_REVOKE_FAILED = "link_revoke_failed"
+CODE_LINK_LEDGER_UNAVAILABLE = "ledger_unavailable"
+CODE_LINK_LEDGER_CORRUPT = "ledger_corrupt"
+
+#: 退出码（§4.4）· CLI exit codes（与 ``profile_cli.operator`` 同语义）.
+EXIT_LINK_OK = 0
+EXIT_LINK_FAILED = 1
+EXIT_LINK_REFUSED = 2
+EXIT_LINK_IDENTITY_UNKNOWN = 3
+
+
+class LinkError(IdentityStoreError):
+    """显式身份链接的**稳定拒绝 / 失败**（``code`` 直接进 CLI 报文 + 退出码）。"""
+
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        *,
+        exit_code: int = EXIT_LINK_REFUSED,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message or code)
+        self.code = str(code or "")
+        self.exit_code = int(exit_code)
+        self.details = dict(details or {})
+
+
+@dataclass(frozen=True)
+class LinkOutcome:
+    """一次 link / unlink 的结论（dry-run 与 apply 同形，``applied`` / ``changed`` 区分）。"""
+
+    action: str  # 'link' | 'unlink'
+    applied: bool
+    would_write: bool
+    changed: bool
+    idempotent: bool
+    alias_uid: str
+    canonical_uid: str = ""
+    link_id: str = ""
+    link: IdentityLink | None = None
+    alias_bindings: tuple[Binding, ...] = ()
+    canonical_login_bindings: tuple[Binding, ...] = ()
+    event_id: int = 0
+    created_at: str = ""
+
+
+def link_to_dict(link: IdentityLink) -> dict[str, Any]:
+    """一条链接的 JSON 投影（``identity links --json``）· JSON projection of one link."""
+    return {
+        "link_id": link.link_id,
+        "alias_uid": link.alias_uid,
+        "canonical_uid": link.canonical_uid,
+        "status": link.status,
+        "created_by": link.created_by,
+        "operator_profile": link.operator_profile,
+        "reason": link.reason,
+        "created_at": link.created_at,
+        "updated_at": link.updated_at,
+        "revoked_at": link.revoked_at,
+        "revoked_by": link.revoked_by,
+        "revoked_reason": link.revoked_reason,
+    }
+
+
+def _binding_summary(binding: Binding) -> dict[str, Any]:
+    return {
+        "channel": binding.channel,
+        "claim": binding.claim,
+        "external_id": binding.external_id,
+        "scope": binding.scope,
+    }
+
+
+def outcome_to_dict(outcome: LinkOutcome) -> dict[str, Any]:
+    """一次 link / unlink 结果的 JSON 投影（CLI ``--json``）· JSON projection of an outcome."""
+    data: dict[str, Any] = {
+        "action": outcome.action,
+        "applied": outcome.applied,
+        "would_write": outcome.would_write,
+        "changed": outcome.changed,
+        "idempotent": outcome.idempotent,
+        "alias_uid": outcome.alias_uid,
+        "canonical_uid": outcome.canonical_uid,
+        "link_id": outcome.link_id,
+        "alias_bindings": [_binding_summary(b) for b in outcome.alias_bindings],
+        "canonical_login_bindings": [
+            _binding_summary(b) for b in outcome.canonical_login_bindings
+        ],
+        "event_id": outcome.event_id,
+    }
+    if outcome.created_at:
+        data["created_at"] = outcome.created_at
+    if outcome.link is not None and outcome.action == "unlink" and outcome.applied:
+        data["revoked_at"] = outcome.link.revoked_at
+    return data
+
+
+def mint_link_id() -> str:
+    """铸一个 link_id：``'lnk_' + 16 位十六进制``（§4.1）。"""
+    return LINK_ID_PREFIX + secrets.token_hex(LINK_ID_HEX_CHARS // 2)
+
+
+def is_login_side_binding(binding: Binding) -> bool:
+    """登录侧绑定资格（§3.3）：``scope ∈ {tenant, global}`` 且 ``channel`` 形如 ``<issuer>:<tenant>``.
+
+    纯 ``open_id``（app）/ ``local`` 绑定、以及飞书 ``union_id``（tenant 但不是 issuer 渠道）
+    都不能单独把一个人升格为 canonical —— 这是「IdP / 登录侧身份」的机器判据。
+    """
+    return (binding.scope or "") in LOGIN_SIDE_SCOPES and ":" in (binding.channel or "")
+
+
+def _bindings_on(conn: sqlite3.Connection, uid: str) -> list[Binding]:
+    """某 uid 的 active 绑定（事务内用；与 :meth:`IdentityStore.list_bindings` 同序）。"""
+    rows = conn.execute(
+        "SELECT * FROM account_bindings WHERE uid = ? AND revoked_at IS NULL"
+        " ORDER BY channel, claim, external_id",
+        (uid,),
+    ).fetchall()
+    return [_binding_from_row(row) for row in rows]
+
+
+def _is_active_canonical_on(conn: sqlite3.Connection, uid: str) -> bool:
+    """uid 是否是某条 active 链接的 ``canonical_uid``（「无链」校验的一半）。"""
+    row = conn.execute(
+        "SELECT 1 FROM identity_links WHERE canonical_uid = ? AND status = 'active' LIMIT 1",
+        (uid,),
+    ).fetchone()
+    return row is not None
+
+
+def _emit_link_audit(
+    audit: Callable[[IdentityLink], int | None] | None, link: IdentityLink
+) -> int:
+    """调审计回调；缺回调 / 抛错 / 返回空 ⇒ ``audit_event_unavailable``（调用方事务随之回滚）。"""
+    if audit is None:
+        raise LinkError(
+            CODE_LINK_AUDIT_EVENT_UNAVAILABLE,
+            "apply 必须提供审计回调（禁止无审计的 active link）⇒ 整笔回滚",
+            exit_code=EXIT_LINK_FAILED,
+        )
+    try:
+        event_id = audit(link)
+    except LinkError:
+        raise
+    except Exception as exc:  # 任何异常都按「事件写不进去」处理
+        raise LinkError(
+            CODE_LINK_AUDIT_EVENT_UNAVAILABLE,
+            f"审计事件写入失败 ⇒ 整笔回滚（不留无痕链接）：{exc}",
+            exit_code=EXIT_LINK_FAILED,
+        ) from exc
+    if not event_id:
+        raise LinkError(
+            CODE_LINK_AUDIT_EVENT_UNAVAILABLE,
+            "审计事件写不进去（domain_events 不可用）⇒ 整笔回滚，不留无痕链接",
+            exit_code=EXIT_LINK_FAILED,
+        )
+    return int(event_id)
+
+
+def _ledger_path(path: str | None) -> str:
+    """账本文件绝对路径（与 :class:`IdentityStore` 同口径）· Ledger file path."""
+    return os.path.abspath(os.path.expanduser(path or get_identity_db_path()))
+
+
+def link_identity(
+    alias_uid: str,
+    canonical_uid: str,
+    *,
+    reason: str,
+    created_by: str = "",
+    operator_profile: str = "",
+    apply: bool = False,
+    audit: Callable[[IdentityLink], int | None] | None = None,
+    path: str | None = None,
+    now: str = "",
+) -> LinkOutcome:
+    """建立显式身份链接 ``alias_uid → canonical_uid``（§4.2 前置校验 / 幂等 / 审计）。
+
+    - ``apply=False``（默认）= dry-run：跑完全部前置校验并返回将被写入的形状，**不写一行**；
+    - ``apply=True`` 需要 ``created_by``（操作者规范 uid）与 ``audit`` 回调：先 INSERT
+      （未提交）→ ``audit(link)`` 写 flow.db 审计事件 → COMMIT；事件失败 ⇒ 回滚
+      （``audit_event_unavailable``）—— 绝不出现「无审计的 active link」；
+    - 幂等（§4.5）：alias 已 active 链接**同一** canonical ⇒ 不新行、不新事件、
+      ``idempotent=True``；链接到别的 canonical ⇒ ``alias_already_linked``（必须先 unlink）。
+
+    前置校验（§4.2，全部 fail closed）：同 uid / 两者 active human / alias 有 active 绑定 /
+    canonical 有 active 登录侧绑定 / alias 无 active 链接 / 无链 / reason 非空。
+    """
+    alias = _lookup_uid(alias_uid)
+    if not alias:
+        raise LinkError(CODE_LINK_INVALID_ARGUMENT, f"alias_uid 不是合法 uid：{alias_uid!r}")
+    canonical = _lookup_uid(canonical_uid)
+    if not canonical:
+        raise LinkError(
+            CODE_LINK_INVALID_ARGUMENT, f"canonical_uid 不是合法 uid：{canonical_uid!r}"
+        )
+    if alias == canonical:
+        raise LinkError(
+            CODE_LINK_SELF_LINK_NOT_ALLOWED, f"alias_uid 与 canonical_uid 不能相同：{alias}"
+        )
+    why = str(reason or "").strip()
+    if not why:
+        raise LinkError(CODE_LINK_REASON_REQUIRED, "--reason 必填且非空（会写进审计事件）")
+    actor = str(created_by or "").strip()
+    if apply and not actor:
+        raise LinkError(
+            CODE_LINK_OPERATOR_UNRESOLVED,
+            "apply 需要操作者规范 uid（created_by）",
+            exit_code=EXIT_LINK_IDENTITY_UNKNOWN,
+        )
+    if not os.path.exists(_ledger_path(path)):
+        # 账本不存在 ⇒ 没有任何身份；且 dry-run 只读、绝不建空库（§4.1 只读纪律）
+        raise LinkError(
+            CODE_LINK_IDENTITY_NOT_FOUND, f"身份账本不存在，alias 不在账本：{alias}"
+        )
+
+    store = IdentityStore(path=path)
+    try:
+        with store.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM identities WHERE uid IN (?, ?)", (alias, canonical)
+            ).fetchall()
+            found = {str(row["uid"]): _identity_from_row(row) for row in rows}
+            for role, uid in (("alias", alias), ("canonical", canonical)):
+                ident = found.get(uid)
+                if ident is None:
+                    raise LinkError(CODE_LINK_IDENTITY_NOT_FOUND, f"{role} 不在身份账本：{uid}")
+                if str(ident.kind or "").lower() != "human":
+                    raise LinkError(
+                        CODE_LINK_NOT_HUMAN,
+                        f"{role} 不是人类身份（kind={ident.kind}）：{uid}",
+                    )
+                if str(ident.status or "").lower() != "active":
+                    raise LinkError(
+                        CODE_LINK_NOT_ACTIVE,
+                        f"{role} 不是 active（status={ident.status}）：{uid}",
+                    )
+
+            alias_bindings = _bindings_on(conn, alias)
+            if not alias_bindings:
+                raise LinkError(
+                    CODE_LINK_ALIAS_BINDING_MISSING,
+                    f"alias 没有任何 active 绑定（不是可达的渠道身份）：{alias}",
+                )
+            canonical_bindings = [
+                binding
+                for binding in _bindings_on(conn, canonical)
+                if is_login_side_binding(binding)
+            ]
+            if not canonical_bindings:
+                raise LinkError(
+                    CODE_LINK_CANONICAL_LOGIN_BINDING_MISSING,
+                    "canonical 没有 active 登录侧绑定"
+                    "（需 scope ∈ {tenant, global} 且 channel 形如 <issuer>:<tenant>）："
+                    f"{canonical}",
+                )
+
+            # ⑤ alias 已有 active 链接：同一对 ⇒ 幂等 no-op；不同对 ⇒ 拒绝
+            existing = _active_links_on(conn, alias)
+            if len(existing) > 1:
+                raise LinkError(
+                    CODE_LINK_LEDGER_CORRUPT,
+                    f"alias 有多条 active 链接（数据损坏）：{alias}",
+                    exit_code=EXIT_LINK_FAILED,
+                )
+            if existing:
+                current = existing[0]
+                if current.canonical_uid != canonical:
+                    raise LinkError(
+                        CODE_LINK_ALIAS_ALREADY_LINKED,
+                        f"alias 已链接到 {current.canonical_uid}"
+                        f"（link_id={current.link_id}）⇒ 先 unlink 再 link（不允许热切换）",
+                        details={
+                            "existing_canonical_uid": current.canonical_uid,
+                            "existing_link_id": current.link_id,
+                        },
+                    )
+                return LinkOutcome(
+                    action="link",
+                    applied=bool(apply),
+                    would_write=False,
+                    changed=False,
+                    idempotent=True,
+                    alias_uid=alias,
+                    canonical_uid=canonical,
+                    link_id=current.link_id,
+                    link=current,
+                    alias_bindings=tuple(alias_bindings),
+                    canonical_login_bindings=tuple(canonical_bindings),
+                    created_at=current.created_at,
+                )
+
+            # ⑥ 无链：canonical 不得是任何 active 链接的 alias；alias 不得是任何 active 链接的 canonical
+            if _active_links_on(conn, canonical):
+                raise LinkError(
+                    CODE_LINK_CHAIN_NOT_ALLOWED,
+                    f"canonical 本身已是某条 active 链接的 alias（成链不允许）：{canonical}",
+                )
+            if _is_active_canonical_on(conn, alias):
+                raise LinkError(
+                    CODE_LINK_CHAIN_NOT_ALLOWED,
+                    f"alias 本身已是某条 active 链接的 canonical（成链不允许）：{alias}",
+                )
+
+            stamp = str(now or "").strip() or _now()
+            if not apply:
+                return LinkOutcome(
+                    action="link",
+                    applied=False,
+                    would_write=True,
+                    changed=False,
+                    idempotent=False,
+                    alias_uid=alias,
+                    canonical_uid=canonical,
+                    alias_bindings=tuple(alias_bindings),
+                    canonical_login_bindings=tuple(canonical_bindings),
+                )
+
+            link = IdentityLink(
+                link_id=mint_link_id(),
+                alias_uid=alias,
+                canonical_uid=canonical,
+                status="active",
+                created_by=actor,
+                operator_profile=str(operator_profile or ""),
+                reason=why,
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            conn.execute(
+                "INSERT INTO identity_links (link_id, alias_uid, canonical_uid, status,"
+                " created_by, operator_profile, reason, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    link.link_id,
+                    link.alias_uid,
+                    link.canonical_uid,
+                    link.status,
+                    link.created_by,
+                    link.operator_profile,
+                    link.reason,
+                    link.created_at,
+                    link.updated_at,
+                ),
+            )
+            # 审计事件写进 flow.db（独立连接、自带提交）；失败 ⇒ 本事务 ROLLBACK。
+            event_id = _emit_link_audit(audit, link)
+            return LinkOutcome(
+                action="link",
+                applied=True,
+                would_write=True,
+                changed=True,
+                idempotent=False,
+                alias_uid=alias,
+                canonical_uid=canonical,
+                link_id=link.link_id,
+                link=link,
+                alias_bindings=tuple(alias_bindings),
+                canonical_login_bindings=tuple(canonical_bindings),
+                event_id=event_id,
+                created_at=stamp,
+            )
+    except LinkError:
+        raise
+    except sqlite3.IntegrityError as exc:
+        if "identity_link" in str(exc).lower():
+            raise LinkError(
+                CODE_LINK_ALIAS_ALREADY_LINKED,
+                f"并发写入：alias 已有 active 链接：{alias}",
+            ) from exc
+        raise LinkError(
+            CODE_LINK_WRITE_FAILED, f"写 identity_links 失败：{exc}", exit_code=EXIT_LINK_FAILED
+        ) from exc
+    except sqlite3.Error as exc:
+        raise LinkError(
+            CODE_LINK_LEDGER_UNAVAILABLE, f"身份账本不可用：{exc}", exit_code=EXIT_LINK_FAILED
+        ) from exc
+    finally:
+        store.close()
+
+
+def unlink_identity(
+    alias_uid: str,
+    *,
+    reason: str,
+    revoked_by: str = "",
+    operator_profile: str = "",
+    apply: bool = False,
+    audit: Callable[[IdentityLink], int | None] | None = None,
+    path: str | None = None,
+    now: str = "",
+) -> LinkOutcome:
+    """撤销 alias 的 active 链接（§4.5；幂等：无 active 链接 ⇒ 成功 no-op）。
+
+    只把 ``status`` 置 ``revoked`` 并记 ``revoked_at`` / ``revoked_by`` / ``revoked_reason``
+    / ``updated_at``（历史行保留；重新链接 = 新建一行）。``apply=False`` 只预览。
+    跨库顺序与 :func:`link_identity` 相同：UPDATE（未提交）→ 审计事件 → COMMIT。
+    """
+    alias = _lookup_uid(alias_uid)
+    if not alias:
+        raise LinkError(CODE_LINK_INVALID_ARGUMENT, f"alias_uid 不是合法 uid：{alias_uid!r}")
+    why = str(reason or "").strip()
+    if not why:
+        raise LinkError(CODE_LINK_REASON_REQUIRED, "--reason 必填且非空（会写进审计事件）")
+    actor = str(revoked_by or "").strip()
+    if apply and not actor:
+        raise LinkError(
+            CODE_LINK_OPERATOR_UNRESOLVED,
+            "apply 需要操作者规范 uid（revoked_by）",
+            exit_code=EXIT_LINK_IDENTITY_UNKNOWN,
+        )
+    if not os.path.exists(_ledger_path(path)):
+        # 账本不存在 ⇒ 没有链接可撤销（幂等 no-op），且绝不建空库
+        return LinkOutcome(
+            action="unlink",
+            applied=False,
+            would_write=False,
+            changed=False,
+            idempotent=True,
+            alias_uid=alias,
+        )
+
+    store = IdentityStore(path=path)
+    try:
+        with store.transaction() as conn:
+            links = _active_links_on(conn, alias)
+            if len(links) > 1:
+                raise LinkError(
+                    CODE_LINK_LEDGER_CORRUPT,
+                    f"alias 有多条 active 链接（数据损坏）：{alias}",
+                    exit_code=EXIT_LINK_FAILED,
+                )
+            if not links:
+                # 幂等：已撤销 / 从未链接 ⇒ 成功 no-op（不新行、不新事件）
+                return LinkOutcome(
+                    action="unlink",
+                    applied=bool(apply),
+                    would_write=False,
+                    changed=False,
+                    idempotent=True,
+                    alias_uid=alias,
+                )
+            current = links[0]
+            if not apply:
+                return LinkOutcome(
+                    action="unlink",
+                    applied=False,
+                    would_write=True,
+                    changed=False,
+                    idempotent=False,
+                    alias_uid=alias,
+                    canonical_uid=current.canonical_uid,
+                    link_id=current.link_id,
+                    link=current,
+                    created_at=current.created_at,
+                )
+            stamp = str(now or "").strip() or _now()
+            cursor = conn.execute(
+                "UPDATE identity_links SET status = 'revoked', revoked_at = ?, revoked_by = ?,"
+                " revoked_reason = ?, updated_at = ? WHERE link_id = ? AND status = 'active'",
+                (stamp, actor, why, stamp, current.link_id),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                raise LinkError(
+                    CODE_LINK_REVOKE_FAILED,
+                    f"撤销链接失败（并发变更）：link_id={current.link_id}",
+                    exit_code=EXIT_LINK_FAILED,
+                )
+            revoked = replace(
+                current,
+                status="revoked",
+                revoked_at=stamp,
+                revoked_by=actor,
+                revoked_reason=why,
+                updated_at=stamp,
+            )
+            event_id = _emit_link_audit(audit, revoked)
+            return LinkOutcome(
+                action="unlink",
+                applied=True,
+                would_write=True,
+                changed=True,
+                idempotent=False,
+                alias_uid=alias,
+                canonical_uid=revoked.canonical_uid,
+                link_id=revoked.link_id,
+                link=revoked,
+                event_id=event_id,
+                created_at=revoked.created_at,
+            )
+    except LinkError:
+        raise
+    except sqlite3.Error as exc:
+        raise LinkError(
+            CODE_LINK_LEDGER_UNAVAILABLE, f"身份账本不可用：{exc}", exit_code=EXIT_LINK_FAILED
+        ) from exc
+    finally:
+        store.close()
+
+
+def list_links(
+    *, include_revoked: bool = False, path: str | None = None
+) -> list[IdentityLink]:
+    """列出显式身份链接（只读；默认只看 active）· List identity links (read-only).
+
+    只读打开（``open_ledger_readonly``）：账本 / 表缺失 ⇒ ``[]``，绝不建表。
+    """
+    from shepherd.flow import _sqlite_guard as guard
+
+    conn = open_ledger_readonly(path)
+    if conn is None:
+        return []
+    try:
+        if not guard.has_table(conn, "identity_links"):
+            return []
+        sql = "SELECT * FROM identity_links"
+        if not include_revoked:
+            sql += " WHERE status = 'active'"
+        sql += " ORDER BY created_at DESC, link_id DESC"
+        rows = conn.execute(sql).fetchall()
+    except sqlite3.Error as exc:
+        raise LinkError(
+            CODE_LINK_LEDGER_UNAVAILABLE, f"读 identity_links 失败：{exc}", exit_code=EXIT_LINK_FAILED
+        ) from exc
+    finally:
+        conn.close()
+    return [_link_from_row(row) for row in rows]
 
 
 # ── 最近露面 · last_seen_at（0.7.3 · #425）────────────────────────────
