@@ -730,6 +730,9 @@ SHEPHERD_BASE_URL=
 SHEPHERD_API_STYLE=
 ```
 
+> **agent 侧速查**：内置技能 `model-config-guide`（`src/shepherd/skills/model-config-guide/SKILL.md`）
+> 汇总 model / provider 常用键与端点方言判据，并指回本文；详细规则仍以本文为准。
+
 空值 = 未设置（`resolve_base_url` 空串跳过、`config_validator.from_env = bool(value) and …`），
 所以生效空行与「没写」等价，用户不必先摘 `#` 就能填。**重装时**安装器还会比对一次期望键
 集合、把缺失的键追加到文件末尾的标记块里（只追加、不改任何已有行；幂等）——
@@ -1286,6 +1289,7 @@ gateway:
 - `src/shepherd/providers/` — 供应商注册与解析（包 `__init__` 是惰性再导出门面）
 - `src/shepherd/_lazy.py` — 模块级惰性再导出工厂（PEP 562；`providers` / `context` 两个门面共用，契约见 `docs/contracts/adapter-contract.md` §十二）
 - `src/shepherd/providers/model_catalog.py` — 模型预设定单（**模型名的唯一真源**：安装器的候选菜单与默认项都从这里问，维护方式见 §7.1）
+- `src/shepherd/skills/model-config-guide/SKILL.md` — agent-facing 模型/provider 配置速查（只列常用键与判据并指回本文，不复制全文；判据见 `tests/test_model_config_skill.py`）
 - `deploy/systemd/` — 执行体单元模板与启动器；网关单元不在此处（由 `src/shepherd/deploy/service_unit.py` 生成，§7.2）
 
 ---
