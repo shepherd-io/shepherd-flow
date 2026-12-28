@@ -19,8 +19,14 @@
   总量按 instance → profile → project 的顺序吃满为止。
 - **只认大写 ``AGENTS.md``**：不做 ``agents.md`` 小写兜底 —— 小写同名文件可能是
   私有笔记，静默当成团队规范会误导所有智能体。
+- **非法 id 跳过该层**：``profile_id`` / ``project_id`` 先过路径段校验（空串 / ``.`` /
+  ``..`` / 含 ``/`` ``\\`` 或 NUL ⇒ 拼不出目录之外的路径），非法 ⇒ 该层跳过 +
+  ``logger.warning``（与 ``flow/projects.get_project_home`` 同一套判据）。
 - **内容即信任**：与 SOUL 同级（本地管理员写的）。本模块**不解析、不执行**，
   也不把内容当成工具指令 —— 它只是被注入的文本。
+
+仓库层（``repo`` / ``nested``）的候选发现（``repo_paths`` → ``<path>/AGENTS.md``）
+在 0.8.0 M2 / M3 落地；本步（M1）先接住 ``repo_paths`` 参数，输出与 0.7.x 逐字一致。
 
 Design: docs/design/agents-md.md
 """
@@ -29,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import Sequence
 
 from ..paths import (
     get_instance_agents_path,
@@ -95,12 +102,38 @@ def _read_one(path: str, label: str) -> str:
     return body
 
 
-def load_agents_md(profile_id: str, project_id: str = "") -> str:
+def _is_safe_scope_id(value: object) -> bool:
+    """``profile_id`` / ``project_id`` 能否安全拼进 ``$SHEPHERD_HOME`` 下的路径。
+
+    判据与 :func:`shepherd.flow.projects.get_project_home` 同款（**同一套**，
+    不另立规矩）：空串 / ``.`` / ``..`` / 含 ``/`` ``\\`` 或 NUL ⇒ 非法
+    （``..`` 能拼出 ``projects/`` 之外的路径，例如 ``projects/../AGENTS.md``
+    正好是实例级那份文件 —— 同一份文件被当成项目规范读第二遍）。
+    """
+    raw = str(value or "")
+    if raw in ("", ".", ".."):
+        return False
+    if "/" in raw or "\\" in raw or "\x00" in raw:
+        return False
+    if os.sep in raw or (os.altsep and os.altsep in raw):
+        return False
+    return True
+
+
+def load_agents_md(
+    profile_id: str,
+    project_id: str = "",
+    *,
+    repo_paths: Sequence[str] = (),
+) -> str:
     """按 instance → profile → project 顺序装配团队规范文本。
 
     Args:
         profile_id: 当前 profile（取 ``profiles/<id>/AGENTS.md``）。
-        project_id: 当前项目；空串 ⇒ 不读项目级（项目上下文尚未接线的调用方用默认值）。
+        project_id: 当前项目（取 ``projects/<id>/AGENTS.md``）；空串 ⇒ 不读项目级。
+        repo_paths: 项目的工程路径（``project_paths``，primary 在前）。
+            **M1 只收下参数**：仓库层候选 ``<path>/AGENTS.md`` 在 0.8.0 M2 落地，
+            本步任何取值都不改变输出；``project_id`` 为空时本来也没有仓库层。
 
     Returns:
         可直接塞进 system prompt 的文本；一份文件都不可用时返回 **空串**
@@ -108,14 +141,26 @@ def load_agents_md(profile_id: str, project_id: str = "") -> str:
 
     本函数**不抛异常**：任何一份文件的读取问题都只影响那一份。
     路径全部来自 :mod:`shepherd.paths`，跟随 ``SHEPHERD_HOME`` 走。
+
+    ``profile_id`` / ``project_id`` 非法（见 :func:`_is_safe_scope_id`）⇒ **该层跳过**
+    并 ``logger.warning`` —— 不抛异常、不读层外路径、**不打文件内容**。
     """
+    # 仓库层候选（③ repo / ④ nested）由 0.8.0 M2 / M3 落地：M1 只收下参数，输出不变。
+    _ = repo_paths
+
     candidates: list[tuple[str, str]] = [
         ("instance", get_instance_agents_path()),
     ]
     if profile_id:
-        candidates.append((f"profile:{profile_id}", get_profile_agents_path(profile_id)))
+        if _is_safe_scope_id(profile_id):
+            candidates.append((f"profile:{profile_id}", get_profile_agents_path(profile_id)))
+        else:
+            logger.warning("AGENTS.md: 非法 profile_id，跳过 profile 层: %r", profile_id)
     if project_id:
-        candidates.append((f"project:{project_id}", get_project_agents_path(project_id)))
+        if _is_safe_scope_id(project_id):
+            candidates.append((f"project:{project_id}", get_project_agents_path(project_id)))
+        else:
+            logger.warning("AGENTS.md: 非法 project_id，跳过 project 层: %r", project_id)
 
     sections: list[str] = []
     skipped: list[str] = []
