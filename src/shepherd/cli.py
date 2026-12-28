@@ -879,6 +879,31 @@ def _parse_args():
     )
     idn_unlink.add_argument("--json", action="store_true", help="输出 JSON · Print JSON")
 
+    # 0.8.0 · #405 M4 · 旧审批归属清点与修复（默认 dry-run；--apply 需证明的 platform-admin）。
+    idn_repair = idn_sub.add_parser(
+        "repair-approval-ownership",
+        help="旧审批归属清点与修复（默认 dry-run；--apply 才写）· Repair approval-minted ownership",
+        description=(
+            "只清点 / 修复旧审批误铸的归属：active link alias A → canonical B + "
+            "projects.created_by=A + A 的 active owner 行 + 无 pending_grants 指向 A。"
+            "默认 dry-run（只读、零写入）；--apply 需要进程内已证明的 platform-admin + "
+            "--reason，先强制备份再单事务写入 + 审计事件。"
+        ),
+    )
+    idn_repair.add_argument(
+        "--alias", dest="alias_uid", default="",
+        help="只处理该 alias uid · Limit to one alias uid",
+    )
+    idn_repair.add_argument(
+        "--reason", default="",
+        help="--apply 必填：修复理由（写进审计事件）· Reason required with --apply",
+    )
+    idn_repair.add_argument(
+        "--apply", action="store_true",
+        help="真的落库（先备份，单事务写入）· Apply the repair",
+    )
+    idn_repair.add_argument("--json", action="store_true", help="输出 JSON · Print JSON")
+
     # soul subcommand — 框架内置 SOUL 的**只读**查看入口
     # 「人能看，改不了」：写保护在 security/self_guard.py（souls/*.md = 铁底线），
     # 本入口只有 list / show —— 没有任何写入形态。
@@ -3724,8 +3749,10 @@ def _handle_identity(args) -> int:
         return _handle_identity_links(args)
     if action == "unlink":
         return _handle_identity_unlink(args)
+    if action == "repair-approval-ownership":
+        return _handle_identity_repair_approval_ownership(args)
     print(
-        "Error: missing identity action (attribute|app-scope|link|links|unlink)",
+        "Error: missing identity action (attribute|app-scope|link|links|unlink|repair-approval-ownership)",
         file=sys.stderr,
     )
     return 2
@@ -4251,6 +4278,116 @@ def _handle_identity_unlink(args) -> int:
         return id_store.EXIT_LINK_OK
     _print_identity_link_outcome(outcome)
     return id_store.EXIT_LINK_OK
+
+
+# ── 0.8.0 · #405 M4 · 旧审批归属清点与修复 CLI ─────────────────────────────
+
+
+def _identity_repair_operator():
+    """证明操作者 = 已证明的 platform-admin（§7.3 / §4.3）。
+
+    M4 修复入口与 M3 链接入口共用同一条操作者证明链，实现见
+    :func:`_identity_link_operator`（证明失败一律退出码 3，
+    ``operator_identity_unresolved``）。
+    返回 ``(payload, 0)`` 或 ``(None, 3)``。
+    """
+    return _identity_link_operator()
+
+
+def _print_identity_repair_report(report: dict) -> None:
+    """人读摘要（repair-approval-ownership）· Human-readable summary."""
+    inventory_data = report.get("inventory") or {}
+    counts = report.get("counts") or {}
+    suspicious = inventory_data.get("suspicious_identities") or {}
+    print(f"mode={report.get('mode')} backup_dir={report.get('backup_dir') or '-'}")
+    print(
+        "inventory: links={} candidate_links={} suspicious(nameless={}, login_candidates={})"
+        " approval_rows={} projects={} active_members={} pending_grants={}".format(
+            len(inventory_data.get("identity_links") or []),
+            len(inventory_data.get("candidate_links") or []),
+            len(suspicious.get("nameless_active_humans") or []),
+            len(suspicious.get("named_login_candidates") or []),
+            len(inventory_data.get("approval_rows") or []),
+            (inventory_data.get("projects") or {}).get("total", 0),
+            (inventory_data.get("project_members") or {}).get("active_total", 0),
+            (inventory_data.get("pending_grants") or {}).get("pending_total", 0),
+        )
+    )
+    for key in ("applied", "would_apply"):
+        for item in report.get(key) or []:
+            print(
+                f"  {key}: project={item.get('project_id')} action={item.get('action')}"
+                f" alias={item.get('alias_uid')} canonical={item.get('canonical_uid')}"
+                f" approval_id={item.get('approval_id') or '-'}"
+            )
+            for warning in item.get("warnings") or []:
+                print(f"    warning={warning}")
+    for item in report.get("skipped") or []:
+        print(
+            f"  skipped: project={item.get('project_id')} reason={item.get('reason')}"
+            f" alias={item.get('alias_uid')} detail={item.get('detail', '')}"
+        )
+    for item in report.get("warnings") or []:
+        print(
+            f"  warning: project={item.get('project_id')} reason={item.get('reason')}"
+            f" alias={item.get('alias_uid')}"
+        )
+    print(
+        "counts: applied={} would_apply={} skipped={} ambiguous={} warnings={}".format(
+            counts.get("applied", 0),
+            counts.get("would_apply", 0),
+            counts.get("skipped", 0),
+            counts.get("ambiguous", 0),
+            counts.get("warnings", 0),
+        )
+    )
+
+
+def _handle_identity_repair_approval_ownership(args) -> int:
+    """``shepherd identity repair-approval-ownership [--alias UID] [--apply --reason …]``.
+
+    退出码（§7.3）：0 成功（dry-run 或 apply，含 0 候选）／1 失败（IO / 备份 / 事务）／
+    2 参数或前置校验拒绝（含 apply 缺 ``--reason``）／3 操作者证明不出。
+    """
+    import json
+
+    from .approval import identity_repair as repair
+
+    apply = bool(getattr(args, "apply", False))
+    reason = (getattr(args, "reason", "") or "").strip()
+    alias_raw = (getattr(args, "alias_uid", "") or "").strip()
+    if apply and not reason:
+        print(
+            f"Error: [{repair.CODE_REASON_REQUIRED}] --reason 必填（会写进审计事件）",
+            file=sys.stderr,
+        )
+        return int(repair.EXIT_REFUSED)
+
+    operator = None
+    if apply:
+        operator, code = _identity_repair_operator()
+        if operator is None:
+            return int(code)
+
+    try:
+        report = repair.repair_approval_ownership(
+            alias_uid=alias_raw,
+            apply=apply,
+            reason=reason,
+            operator=operator,
+        )
+    except repair.RepairError as exc:
+        print(f"Error: [{exc.code}] {exc}", file=sys.stderr)
+        return int(exc.exit_code)
+    except Exception as exc:  # noqa: BLE001 - 兜底：退出码 1
+        print(f"Error: [repair_failed] {exc}", file=sys.stderr)
+        return int(repair.EXIT_FAILED)
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        _print_identity_repair_report(report)
+    return int(repair.EXIT_OK)
 
 
 def _handle_subcommand(args) -> int | None:
