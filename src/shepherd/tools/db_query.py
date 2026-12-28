@@ -4,7 +4,8 @@
 
 替代终端裸 sqlite3 的只读查询工具：
   - 库名白名单（**裸名，不接受路径**）：flow / memory / runtime / audit / identity / web
-    → 数据目录 `<db>.db`；registry → $SHEPHERD_HOME/registry.db（与 registry.py 一致）
+    → 一律数据目录 `<db>.db`；`registry` 入口已移除（#102）：索引在
+    `memory.db` 的表 `profile_registry`，真源是 `profiles/<id>/profile.yaml`
   - SQL 只读强制：必须以 SELECT/WITH 开头，UPDATE/DELETE/INSERT/DROP/ALTER 等拒绝；
     只读 PRAGMA（table_info / index_list / foreign_key_list / integrity_check 等）放行，
     写/危险 PRAGMA 拒绝
@@ -15,7 +16,7 @@
     Auditing is handled by the framework registry (single unified tool_audit row).
   - 输出：表格格式（对齐 sqlite3 -header -column）
 
-白名单库路径可用 SHEPHERD_DATA_DIR（data 库）与 SHEPHERD_HOME（registry）环境变量覆盖（测试隔离用）；
+白名单库路径可用 SHEPHERD_DATA_DIR 环境变量覆盖（测试隔离用）；
 未设 SHEPHERD_DATA_DIR 时数据目录由 SHEPHERD_HOME 推导（paths.get_data_dir()）。
 """
 
@@ -42,14 +43,23 @@ from ..paths import get_data_dir, get_shepherd_home
 #: 上下文地图自动一致（四处各写一遍是上一版 ``identity`` / ``web`` 漏登记的原因）。
 DB_PURPOSES: dict[str, str] = {
     "flow": "需求单 / 项目 / 流程 · stories, projects, flow",
-    "memory": "刻印记忆与共享信号 · memories, context_signals",
+    "memory": (
+        "刻印记忆与共享信号（含 profile_registry 派生索引）· "
+        "memories, context_signals, profile_registry"
+    ),
     "runtime": "会话与定时任务 · sessions, messages, cron_jobs",
     "audit": "工具调用与守卫审计 · tool_audit, self_guard_events",
     "identity": "身份账本 · identities, account_bindings, agent_ownership",
     "web": "网页通道账户与会话 · web_users, web_sessions",
-    "registry": "智能体注册表（$SHEPHERD_HOME/registry.db）· profile_registry",
 }
 DB_WHITELIST = set(DB_PURPOSES)
+#: 已退役的库别名 → 专属迁移报文（#102 M3）。
+#: **不保留伪别名**（一个库两个名字 = 又一份口径，设计 §十四 (f) 已否决）：
+#: 命中即指路 ``db="memory"``，而不是笼统的「库名非法」。
+_REGISTRY_ALIAS_REMOVED_MESSAGE = (
+    "`registry` 入口已移除：profile 索引并入 `memory.db` 的表 `profile_registry`"
+    '（派生投影，真源是 `profiles/<id>/profile.yaml`）—— 请用 `db="memory"`。'
+)
 #: 数据库文件后缀（路径 → 裸名映射用）· DB file suffixes for path → name mapping
 _DB_FILE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3", ".db3"})
 _MAX_ROWS = 100
@@ -127,26 +137,22 @@ def _data_dir() -> Path:
 def _db_path(db: str) -> Path:
     """白名单库文件路径 · Path of a whitelisted DB file.
 
-    ``registry`` 不在 data/ 下 —— 与 registry.py 默认 ``~/.shepherd/registry.db``
-    （可被 ``SHEPHERD_HOME`` 覆盖）同一位置；其余库（flow / memory / runtime /
-    audit / identity / web）一律走**同一个数据目录出口** ``_data_dir()``：
-    ``SHEPHERD_DATA_DIR`` 优先，未设时回落 ``paths.get_data_dir()``（由 ``SHEPHERD_HOME``
-    推导）—— 不按库各拼一条路径。
+    所有白名单库（flow / memory / runtime / audit / identity / web）一律走
+    **同一个数据目录出口** ``_data_dir()``：``SHEPHERD_DATA_DIR`` 优先，未设时
+    回落 ``paths.get_data_dir()``（由 ``SHEPHERD_HOME`` 推导）—— 不按库各拼一条
+    路径（``registry`` 的 ``$SHEPHERD_HOME/registry.db`` 特判已随别名一起移除）。
     """
-    if db == "registry":
-        return Path(get_shepherd_home()) / "registry.db"
     return _data_dir() / f"{db}.db"
 
 
 def db_name_for_path(path: str | os.PathLike[str]) -> str | None:
     """库文件路径 → 白名单裸名 · Map a DB file path to its whitelist bare name.
 
-    ``<data_dir>/memory.db`` → ``"memory"``、``$SHEPHERD_HOME/registry.db`` → ``"registry"``。
-    给 ``None`` 的三种情况（**不猜**）：
+    ``<data_dir>/memory.db`` → ``"memory"``。给 ``None`` 的三种情况（**不猜**）：
 
     - 不是数据库后缀；
-    - 文件名不在白名单（如 ``notify.db``）；
-    - 同名但**父目录不是该库的数据目录**（项目自己的 ``flow.db`` 不能被指成框架的
+    - 文件名不在白名单（如 ``notify.db``，含已退役的 ``registry.db``）；
+    - 同名但**父目录不是数据目录**（项目自己的 ``flow.db`` 不能被指成框架的
       ``flow`` 库 —— 猜错库名比不说话更糟）。
 
     零 IO：只看路径与环境变量（read_file 第 3 层的拒绝路径要求零读取）。
@@ -162,9 +168,7 @@ def db_name_for_path(path: str | os.PathLike[str]) -> str | None:
         return None
     try:
         parent = p.parent.resolve()
-        expected = (
-            Path(get_shepherd_home()) if name == "registry" else _data_dir()
-        ).resolve()
+        expected = _data_dir().resolve()
     except OSError:
         return None
     return name if parent == expected else None
@@ -173,9 +177,10 @@ def db_name_for_path(path: str | os.PathLike[str]) -> str | None:
 def is_framework_db_location(path: str | os.PathLike[str]) -> bool:
     """路径是否落在框架数据目录 / 实例根下 · Is the path a framework-managed DB location?
 
-    只做路径比较（零 IO）。数据目录是 SelfGuard 保护目录；``$SHEPHERD_HOME`` 根下的
-    ``registry.db`` 同样不该由模型绕过 ``db_query`` 直连。给引导判「能不能建议
-    直接 ``sqlite3``」用 —— 保护目录里的一句 ``sqlite3 "<path>"`` 就是一张审批卡（#282）。
+    只做路径比较（零 IO）。数据目录是 SelfGuard 保护目录；``$SHEPHERD_HOME``
+    根下已退役的 ``registry.db`` 同样不该由模型绕过 ``db_query`` 直连（它已不在
+    白名单里，没有只读工具入口）。给引导判「能不能建议直接 ``sqlite3``」用 ——
+    保护目录里的一句 ``sqlite3 "<path>"`` 就是一张审批卡（#282）。
     """
     try:
         target = Path(path).expanduser().resolve()
@@ -199,11 +204,10 @@ def db_map_block() -> str:
     会撞 SelfGuard 保护目录（硬拒 / P0 审批卡）。渲染自 ``DB_PURPOSES``（唯一真源）。
     """
     data_dir = _data_dir()
-    registry = Path(get_shepherd_home()) / "registry.db"
     lines = [
         "## 数据库地图 · DB map",
         "",
-        f"- 数据目录 · Data dir: `{data_dir}`（`registry` 例外：`{registry}`）",
+        f"- 数据目录 · Data dir: `{data_dir}`",
         (
             "- 读库用 `db_query(db=\"<裸名>\", sql=\"…\")` —— **只吃裸名，不接受路径** · "
             "bare names only, never a path:"
@@ -557,7 +561,8 @@ async def db_query(
 
     Args:
         db: 库名（**裸名**，白名单 · bare whitelisted name）:
-            flow/memory/runtime/audit/identity/web/registry.
+            flow/memory/runtime/audit/identity/web（`registry` 入口已移除，指路
+            `memory` 的 `profile_registry` 表）。
         sql: 只读 SQL（SELECT/WITH 开头，或只读 PRAGMA）·
             Read-only SQL (SELECT/WITH, or a read-only PRAGMA).
         max_col_width: 可选单元格宽度上限；None 表示不按单元格截断（默认）。
@@ -568,6 +573,9 @@ async def db_query(
     """
 
     # 1. 库名白名单 · DB whitelist（只吃裸名，不接受路径 —— 传路径时给「该用哪个裸名」）
+    #    `registry` 不再是白名单库（#102 M3）：专属迁移报文，不是「库名非法」。
+    if (db or "").strip().strip("\"'") == "registry":
+        return _REGISTRY_ALIAS_REMOVED_MESSAGE
     if db not in DB_WHITELIST:
         allowed = ", ".join(sorted(DB_WHITELIST))
         hint = _invalid_db_hint(db)
@@ -619,9 +627,11 @@ db_query_tool: dict[str, Any] = {
     "description": (
         "Use this instead of sqlite3 in terminal. "
         "只读数据库查询 · Read-only SQLite query against whitelisted framework "
-        "databases (flow/memory/runtime/audit/identity/web/registry; bare names only — "
-        "never a path; registry lives at $SHEPHERD_HOME/registry.db, the others under "
-        "the data dir; pass a path and the error tells you the bare name to use). "
+        "databases (flow/memory/runtime/audit/identity/web; bare names only — "
+        "never a path; all live under the data dir; memory holds the derived "
+        "profile_registry index; pass a path and the error tells you the bare "
+        "name to use). The retired `registry` name returns a migration error "
+        "pointing at db=\"memory\". "
         "SQL must be a single SELECT/WITH statement or a read-only PRAGMA "
         "(table_info/table_xinfo/table_list/index_list/index_info/index_xinfo/"
         "foreign_key_list/database_list/collation_list/compile_options/"
@@ -645,7 +655,7 @@ db_query_tool: dict[str, Any] = {
                 "enum": sorted(DB_WHITELIST),
                 "description": (
                     "库名 · Database name (bare name, whitelist): "
-                    "flow/memory/runtime/audit/identity/web/registry. "
+                    "flow/memory/runtime/audit/identity/web. "
                     "只接受裸名，不接受路径 · bare name only, never a path."
                 ),
             },

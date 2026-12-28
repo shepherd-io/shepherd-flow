@@ -40,7 +40,7 @@ def _isolate_data_dir(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     data_dir.mkdir(exist_ok=True)
     monkeypatch.setenv("SHEPHERD_DATA_DIR", str(data_dir))
-    # registry 在 SHEPHERD_HOME 根下（与 registry.py 默认路径一致）→ 一并隔离
+    # SHEPHERD_HOME 仍要隔离：is_framework_db_location 会看实例根（退役的 registry.db 在那里）
     home_dir = tmp_path / "home"
     home_dir.mkdir(exist_ok=True)
     monkeypatch.setenv("SHEPHERD_HOME", str(home_dir))
@@ -152,45 +152,69 @@ async def test_invalid_db_rejected():
 
 
 async def test_db_not_found():
-    result = await db_query(db="registry", sql="SELECT * FROM x")
+    result = await db_query(db="memory", sql="SELECT * FROM x")
     assert "数据库不存在" in result
     assert "Database not found" in result
 
 
-# ── registry 路径语义 · registry path resolution ────────────────────
+# ── registry 别名已移除（#102 M3）· retired registry alias ────────────
 
 
-async def test_registry_resolves_to_shepherd_home_not_data_dir():
-    """db=registry 打开 $SHEPHERD_HOME/registry.db，而不是 data/registry.db 诱饵."""
-    from pathlib import Path
-
-    home = Path(os.environ["SHEPHERD_HOME"])
-    decoy = Path(os.environ["SHEPHERD_DATA_DIR"]) / "registry.db"
-    for path, marker in ((home / "registry.db", "real-registry"), (decoy, "decoy-registry")):
-        conn = sqlite3.connect(str(path))
-        conn.executescript(
-            "CREATE TABLE profile_registry (id TEXT);"
-            f"INSERT INTO profile_registry VALUES ('{marker}');"
-        )
-        conn.commit()
-        conn.close()
-
-    result = await db_query(db="registry", sql="SELECT id FROM profile_registry")
-    assert "real-registry" in result
-    assert "decoy-registry" not in result
+async def test_registry_alias_removed_with_dedicated_migration_message():
+    """db="registry" 给专属迁移报文（指路 memory），**不是**「库名非法」."""
+    result = await db_query(db="registry", sql="SELECT * FROM profile_registry")
+    assert "`registry` 入口已移除" in result
+    assert "memory.db" in result and "profile_registry" in result
+    assert 'db="memory"' in result
+    assert "非法数据库名" not in result           # 专属报文，不走笼统白名单拒绝
+    assert "白名单 · Whitelist" not in result
 
 
-async def test_registry_missing_reports_shepherd_home_path():
-    """registry 不存在时，报错路径是 $SHEPHERD_HOME/registry.db（不因 data/ 诱饵误判）."""
-    from pathlib import Path
+async def test_registry_alias_removed_even_when_sql_is_invalid():
+    """入口已移除 ⇒ 先给迁移报文（不先报 SQL 校验错，也不先找库文件）."""
+    result = await db_query(db="registry", sql="")
+    assert "`registry` 入口已移除" in result
+    assert "SQL 为空" not in result
 
-    decoy = Path(os.environ["SHEPHERD_DATA_DIR"]) / "registry.db"
-    decoy.write_bytes(b"")  # 生产实例存在同名 0 字节诱饵 · stale 0-byte decoy
 
-    result = await db_query(db="registry", sql="SELECT 1")
-    assert "数据库不存在" in result
-    expected = Path(os.environ["SHEPHERD_HOME"]) / "registry.db"
-    assert str(expected) in result
+def test_registry_is_not_a_whitelist_entry_nor_a_pseudo_alias():
+    """白名单 / enum / 描述 / 地图里都没有 registry 入口（**不得保留伪别名**）."""
+    from shepherd.tools.db_query import DB_PURPOSES, DB_WHITELIST, db_map_block
+
+    assert "registry" not in DB_WHITELIST
+    assert "registry" not in DB_PURPOSES
+    prop = db_query_tool["input_schema"]["properties"]["db"]
+    assert prop["enum"] == sorted(DB_PURPOSES)
+    assert "registry" not in prop["enum"]
+    assert "identity/web/registry" not in db_query_tool["description"]
+    assert "identity/web/registry" not in prop["description"]
+    # 地图里没有 registry 条目、也没有「例外路径」那句（`profile_registry` 不算）
+    assert "\n  - `registry`" not in db_map_block()
+    assert "registry.db" not in db_map_block()
+    # memory 的描述补了派生索引（设计 §5.3）
+    assert "profile_registry" in DB_PURPOSES["memory"]
+    assert "profile_registry" in db_query_tool["description"]
+    assert "profile_registry" in db_map_block()
+
+
+async def test_memory_holds_profile_registry_and_is_queryable():
+    """profile_registry 在 db="memory" 下可查（索引并入 memory.db 的表）."""
+    data_dir = os.environ["SHEPHERD_DATA_DIR"]
+    conn = sqlite3.connect(os.path.join(data_dir, "memory.db"))
+    conn.executescript(
+        "CREATE TABLE profile_registry (id TEXT, name TEXT);"
+        "INSERT INTO profile_registry VALUES ('alpha', 'Alpha 羊'),"
+        " ('beta', 'Beta 羊');"
+    )
+    conn.commit()
+    conn.close()
+
+    result = await db_query(
+        db="memory", sql="select id,name from profile_registry order by id"
+    )
+    assert "alpha" in result and "Alpha 羊" in result
+    assert "beta" in result
+    assert "SQL error" not in result
 
 
 # ── data 目录解析 · data dir resolution (#303) ──────────────────────
@@ -258,21 +282,22 @@ def test_shepherd_data_dir_override_still_wins(monkeypatch, tmp_path):
     assert _db_path("audit") == override / "audit.db"
 
 
-async def test_registry_needs_no_data_dir_when_home_overridden(monkeypatch, tmp_path):
-    """registry 不走 data 目录、也不回退 HOME：始终 $SHEPHERD_HOME/registry.db."""
+async def test_memory_needs_no_data_dir_when_home_overridden(monkeypatch, tmp_path):
+    """memory 与 flow 同一出口：HOME 被覆盖时走 SHEPHERD_HOME/data，不回退 HOME."""
     import sqlite3
     from pathlib import Path
 
     owner_home = tmp_path / "owner-home"
-    decoy = owner_home / ".shepherd" / "registry.db"
+    decoy = owner_home / ".shepherd" / "data" / "memory.db"
     decoy.parent.mkdir(parents=True)
-    real = Path(os.environ["SHEPHERD_HOME"]) / "registry.db"
+    real = Path(os.environ["SHEPHERD_HOME"]) / "data" / "memory.db"
+    real.parent.mkdir(parents=True, exist_ok=True)
 
-    for path, marker in ((real, "real-registry"), (decoy, "decoy-registry")):
+    for path, marker in ((real, "real-memory"), (decoy, "decoy-memory")):
         conn = sqlite3.connect(str(path))
         conn.executescript(
-            "CREATE TABLE marker (v TEXT);"
-            f"INSERT INTO marker VALUES ('{marker}');"
+            "CREATE TABLE profile_registry (name TEXT);"
+            f"INSERT INTO profile_registry VALUES ('{marker}');"
         )
         conn.commit()
         conn.close()
@@ -280,9 +305,9 @@ async def test_registry_needs_no_data_dir_when_home_overridden(monkeypatch, tmp_
     monkeypatch.setenv("HOME", str(owner_home))
     monkeypatch.delenv("SHEPHERD_DATA_DIR", raising=False)
 
-    result = await db_query(db="registry", sql="SELECT v FROM marker")
-    assert "real-registry" in result
-    assert "decoy-registry" not in result
+    result = await db_query(db="memory", sql="SELECT name FROM profile_registry")
+    assert "real-memory" in result
+    assert "decoy-memory" not in result
 
 
 # ── 安全 · Safety ───────────────────────────────────────────────────
@@ -494,6 +519,7 @@ def test_soft_prompt_write_patterns():
 def test_soft_prompt_sqlite_pattern():
     prompt = _soft_prompt("sqlite3 ~/.shepherd/data/flow.db 'SELECT 1'")[0]
     assert "db_query" in prompt
+    assert "registry" not in prompt            # 裸名列表里没有退役别名（#102 M3）
 
 
 def test_soft_prompt_clean_command_no_hint():
@@ -560,7 +586,7 @@ def test_registry_registers_db_query():
     assert "db_query" in names
     assert db_query_tool["name"] == "db_query"
     assert db_query_tool["input_schema"]["properties"]["db"]["enum"] == [
-        "audit", "flow", "identity", "memory", "registry", "runtime", "web",
+        "audit", "flow", "identity", "memory", "runtime", "web",
     ]
 
 
@@ -597,8 +623,8 @@ def test_identity_and_web_resolve_to_data_dir(monkeypatch, tmp_path):
     monkeypatch.delenv("SHEPHERD_DATA_DIR", raising=False)
     for name in ("identity", "web"):
         assert _db_path(name) == tmp_path / "some-home" / "data" / f"{name}.db"
-    # registry 仍是例外（$SHEPHERD_HOME/registry.db）
-    assert _db_path("registry") == tmp_path / "some-home" / "registry.db"
+    # 不再有例外库：registry 的 $SHEPHERD_HOME/registry.db 特判已随别名一起移除
+    assert _db_path("memory") == tmp_path / "some-home" / "data" / "memory.db"
 
 
 async def test_identity_and_web_are_queryable():
@@ -628,14 +654,15 @@ def test_db_name_for_path_maps_only_framework_locations(monkeypatch, tmp_path):
     assert db_name_for_path(data / "audit.db") == "audit"
     assert db_name_for_path(data / "identity.db") == "identity"
     assert db_name_for_path(data / "web.db") == "web"
-    assert db_name_for_path(home / "registry.db") == "registry"
+    assert db_name_for_path(data / "memory.db") == "memory"
 
     elsewhere = tmp_path / "project"
     elsewhere.mkdir()
     assert db_name_for_path(elsewhere / "flow.db") is None     # 同名但不在数据目录
     assert db_name_for_path(data / "notify.db") is None        # 非白名单库
     assert db_name_for_path(data / "flow.txt") is None         # 非库文件
-    assert db_name_for_path(data / "registry.db") is None      # registry 只在 home 根
+    assert db_name_for_path(home / "registry.db") is None      # 已退役别名：不再映射成裸名
+    assert db_name_for_path(data / "registry.db") is None      # 也不在数据目录白名单里
 
 
 def test_is_framework_db_location_covers_data_dir_and_home():
@@ -647,8 +674,23 @@ def test_is_framework_db_location_covers_data_dir_and_home():
     home = Path(os.environ["SHEPHERD_HOME"])
     assert is_framework_db_location(data / "notify.db")
     assert is_framework_db_location(data / "sub" / "x.db")
+    # 退役的 registry.db 仍在实例根下 ⇒ 依旧是受保护位置（无只读入口，也不教直连）
     assert is_framework_db_location(home / "registry.db")
     assert not is_framework_db_location(Path("/tmp") / "elsewhere.db")
+
+
+def test_read_file_guidance_for_retired_registry_db_no_longer_maps_to_db_query():
+    """read_file 的框架库映射走 db_name_for_path ⇒ registry.db 不再给 db="registry" 指路."""
+    from pathlib import Path
+
+    from shepherd.tools.read_file import _db_next_steps
+
+    home = Path(os.environ["SHEPHERD_HOME"])
+    steps = _db_next_steps(str(home / "registry.db"), home / "registry.db")
+    joined = "\n".join(steps)
+    assert 'db_query(db="registry"' not in joined
+    assert "不在 db_query 白名单" in joined
+    assert "profile_registry" not in joined  # 不再教模型去查退役库
 
 
 async def test_invalid_db_name_path_hint_suggests_bare_name():
@@ -712,6 +754,10 @@ def test_db_map_block_lists_names_purposes_and_rules():
     for name, purpose in DB_PURPOSES.items():
         assert f"`{name}`" in block, name
         assert purpose in block, name
+    # 退役别名不再出现在地图里（也没有「例外路径」那句）
+    assert "\n  - `registry`" not in block
+    assert "registry.db" not in block
+    assert "例外" not in block
 
 
 # ── 拒绝路径上的 sqlite 软提示（#282 defect 3）───────────────────────
@@ -724,6 +770,7 @@ def test_refusal_hints_sqlite_point_to_db_query_bare_name():
     assert hints and 'db_query(db="<裸名>"' in hints[0]
     assert "不接受路径" in hints[0]
     assert all(n in hints[0] for n in ("flow", "identity", "web"))
+    assert "registry" not in hints[0]          # 退役别名不再列在裸名里（#102 M3）
     # 非 sqlite 命令沿用一般软提示（无命中则空）
     assert _refusal_hints("echo hello") == []
     assert "read_file" in _refusal_hints("cat /tmp/a")[0]

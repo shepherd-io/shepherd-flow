@@ -326,7 +326,7 @@ def _db_next_steps(display_path: str, resolved: Path | None) -> list[str]:
 
     三条分支按「这个文件在不在框架数据目录」决定（#282 defect 1）：
 
-    ① 白名单库（``<data_dir>/<name>.db``、``$SHEPHERD_HOME/registry.db``）⇒
+    ① 白名单库（``<data_dir>/<name>.db``）⇒
        **只给** ``db_query(db="<裸名>", …)``。旧文案给的是 ``db_query(db="<绝对路径>")``
        （``db_query`` 只吃裸名，照抄必被拒）＋ ``terminal: sqlite3 "<路径>"``（数据目录
        是 SelfGuard 保护目录，照抄直奔 P0 审批卡）—— 两条捷径都通向墙；

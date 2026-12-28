@@ -75,7 +75,7 @@ _SOFT_PROMPTS = {
     "write": "[提示] 检测到文件写操作，建议使用 write_file / patch 工具（本操作已审计）",
     "sqlite": (
         "[提示] 检测到数据库查询，建议使用 db_query 工具（只读安全；db 只吃裸名 "
-        "flow/memory/runtime/audit/identity/web/registry，不接受路径）"
+        "flow/memory/runtime/audit/identity/web，不接受路径）"
     ),
 }
 
@@ -85,7 +85,7 @@ _SOFT_PROMPTS = {
 #: 「用 db_query(db="<裸名>")」而不是一句「你无权修改」。
 _SQLITE_BLOCK_HINT = (
     '[提示] 读库请用 db_query(db="<裸名>", sql="…") —— 裸名: '
-    "flow / memory / runtime / audit / identity / web / registry（**不接受路径**）；"
+    "flow / memory / runtime / audit / identity / web（**不接受路径**）；"
     "数据目录是 SelfGuard 保护目录，terminal 直连（sqlite3 / python3 -c / heredoc）"
     "⇒ 硬拒 / P0 审批卡 · use db_query for read-only DB access, never terminal sqlite3"
 )
