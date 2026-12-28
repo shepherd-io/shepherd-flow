@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# 提交前 ADR 结构检查 · pre-commit gate
+#
+# 为什么放在 hook 里：ADR 规则（ID 三处一致 / 唯一 / 取代链互指 / 索引同步）靠人记得
+# 手动跑 adr.py check，忘一次就漏一次。挂到 pre-commit 之后，只要暂存区碰到
+# docs/adr/** 或 docs/ADR.md，就会对「将要提交的内容」（git index 视图）跑结构检查。
+#
+# 分工：pre-commit 管结构（ADR ID / 唯一 / 取代链 / 索引）；
+#       pre-push   管内容合规（红线词表）。合并态 CI 才是最终判据。
+# 安装（每个仓库一次）：bash scripts/install-git-hooks.sh（或 git config core.hooksPath .githooks）
+# 临时绕过：git commit --no-verify
+set -u
+
+root=$(git rev-parse --show-toplevel)
+checker="$root/scripts/adr.py"
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR -- 'docs/adr' 'docs/ADR.md' 2>/dev/null || true)
+deleted=$(git diff --cached --name-only --diff-filter=D -- 'docs/adr' 'docs/ADR.md' 2>/dev/null || true)
+if [ -z "$staged" ] && [ -z "$deleted" ]; then
+    exit 0
+fi
+
+if [ ! -f "$checker" ]; then
+    echo "[pre-commit] 跳过 ADR 结构检查：仓库里没有 scripts/adr.py" >&2
+    exit 0
+fi
+
+echo "[pre-commit] 检测到 ADR 改动，跑 scripts/adr.py check --staged"
+python3 "$checker" check --staged --root "$root"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "✗ ADR 结构检查未通过（exit $rc）。修好后重新 git add；临时绕过：git commit --no-verify" >&2
+fi
+exit "$rc"

@@ -439,7 +439,7 @@
 ### M0 · 本文（docs-only，本 PR）
 
 - 新增 `docs/design/terminal-alternatives.md`（本文）。
-- 交叉引用：`docs/design/tool-system.md` §3.2 指向本文；`docs/security/self-guard.md` §4.4 / §4.5 各加一句「只读结构化工具不走这两条判据」的指针；`docs/README.md` 阅读清单 +「文档 ↔ 代码映射」行；`docs/ADR.md` 追加条目。
+- 交叉引用：`docs/design/tool-system.md` §3.2 指向本文；`docs/security/self-guard.md` §4.4 / §4.5 各加一句「只读结构化工具不走这两条判据」的指针；`docs/README.md` 阅读清单 +「文档 ↔ 代码映射」行；`docs/adr/` 新增条目（落地为 `ADR-A109`）。
 - 验收：`bash scripts/check-docs.sh` 绿；`bash scripts/prepush-redline-check.sh` 扫描行数 > 0 且绿；不改 `src/`、`locales/`、`contracts/`、`migrations/`；不建 tag / Release。
 
 ### M1 · 分类与度量脚本（无工具面变更）

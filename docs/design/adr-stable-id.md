@@ -6,7 +6,7 @@
 >
 > **前置阅读**：[文档索引与编辑规范](../README.md#编辑规范)、[提交历史策略](../maintenance/history-policy.md)、[检查器 `scripts/check-docs.sh`](../../scripts/check-docs.sh)（[D] 组现状）。
 
-> 状态：**0.8.0 设计定稿（docs-only）** —— 本文只定规格，**不含迁移产物、不含代码改动**；实施拆解与验收见 §十。
+> 状态：**0.8.0 已落地（一个 PR 内 M1–M5）** —— M1 `scripts/adr.py`（`next` / `new` / `check` / `index` / `dup` / `migrate` / `renumber`，纯函数 `check_tree`）+ `tests/test_adr_tool.py`；M2 一次迁移产物 `docs/adr/`（快照 111 条——设计期基线 107 条，期间新增 4 条；`legacy-mapping.md` / `tombstones.md` / `docs/ADR.md` 新骨架）；M3 `check-docs.sh` [D] 改薄壳委托 + `--selftest` D 组 11 例（4 正 7 负之外再含未迁移/墓碑补齐）+ `.githooks/pre-commit`；M4 文档口径（`docs/README.md`、`AGENTS.md`、`CONTRIBUTING.md`、`docs/ADR.md` 写作规范）；M5 收尾验证（`adr.py check` / `check-docs.sh` / 红线扫描全绿）。展开见 §十。
 
 ---
 

@@ -355,7 +355,7 @@ derive(profiles_dir) -> DeriveResult(
 | [perception.md](perception.md) §六 | 声明源写明为 `profile.yaml` 的 `capabilities.capability_domains`（经 `load_config_value`），并链接本篇 §5.4 |
 | [session-and-memory.md](session-and-memory.md) §4.9 | 一句注明：`006` / `013` 建出的 `profile_registry` 是**派生索引**（真源 `profiles/<id>/profile.yaml`），`memory.db` 不因承载它而成为 profile 主数据 |
 | [docs/README.md](../README.md) | 目录第 41 条 + 「文档 ↔ 代码映射」新增一行 |
-| [ADR.md](../ADR.md) | 新增 2026-12-28 条目（本设计） |
+| [ADR.md](../ADR.md) 索引 / [ADR-A108](../adr/ADR-A108-profile-yaml-single-source.md) | 新增 2026-12-28 条目（本设计，`ADR-A108`） |
 | `scripts/install.sh` 的过期注释 | 实现卡（M5）更正：`profile validate` 已不构造 `Registry` |
 | [configuration-facts.md](configuration-facts.md) | **生成物**：M4 落地 schema 条目后重跑 `scripts/gen-config-table.py`（本 PR 不动） |
 | [migration-baseline.md](migration-baseline.md) | 不改（无新迁移） |

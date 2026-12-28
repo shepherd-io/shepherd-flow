@@ -236,7 +236,8 @@ either. Report vulnerabilities per [SECURITY.md](SECURITY.md).
 
 Documentation is **part of the codebase** — same PR, same review. Changing a mechanism means
 updating its design doc in the same PR; decisions that move architecture boundaries, contracts or
-cross-module behavior get an ADR entry.
+cross-module behavior get a new decision file under `docs/adr/` (`python3 scripts/adr.py new <slug>`;
+index and writing guide in [docs/ADR.md](docs/ADR.md)).
 
 - Doc types, reading order, the document ↔ code map and the **writing rules** (resolvable
   citations, verification steps, no secrets / environment-specific paths / internal instance
