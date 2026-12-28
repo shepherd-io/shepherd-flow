@@ -34,6 +34,25 @@
 
 ---
 
+## 2026-12-28: #339 D0 —— ADR 改用稳定 ID（ADR-A001…Z999）与一文件一决策；旧条目最老优先映射，`docs/ADR.md` 退役为索引
+
+- **Status**：accepted（**0.8.0 设计定稿（docs-only）**；规格 [ADR 稳定 ID 与一文件一决策](design/adr-stable-id.md)，迁移产物与工具尚未落地。）
+- **Context**：`docs/ADR.md` 是单个 append-only 文件：二级标题只有日期（`## YYYY-MM-DD: 标题`）+ 自由标题，条目间 `---` 分隔，倒序累积（最新在上）。迁移前基线实测：306 KiB / 1,443 行 / 107 条（#339 立项时 89 条 / 约 222 KiB，7 天 +18 条），最挤一天 10 条同日；条目内相对链接 305 条；仓库内引用该文件 57 行，其中 34 处按「ADR <日期>」定位某条决策（代码与迁移头注释 15、文档 19）；`ADR.md#<锚点>` 引用 0 处。于是：决策没有稳定标识符（同日多条时日期指不到具体条目、改标题即改引用、代码注释里的日期串没法校验）；一份文件承载全部决策（冲突热点、体积、无法按条 review）；检查器只查「日期非递增」（ID 唯一性 / 取代链两端 / 引用可达性一个都查不了）。备选：(a) 单文件里给每条加 ID 字段 —— 否决：单文件三个病一个没治，也没有东西强制唯一与闭环；(b) 4 位数字 / 随机 8 位 / 标题哈希当 ID —— 否决：等宽与可排序性丢失、哈希撞号要额外处理、读者无法从号推年代；(c) 删除 `docs/ADR.md` —— 否决：57 行引用断、检查器映射表该行失效、还得再造重定向页；(d) 索引里嵌正文摘要 —— 否决：单文件体量复活；(e) 按类别分配字母段（审批 = A、身份 = B）—— 否决：类别会变、跨类条目遍地、读者会从字母反推语义；(f) 计数器文件 `.adr-next` 记下一个号 —— 否决：每条新 ADR 的 PR 都在同一行冲突；(g) 预分配（设计文档里先占号）—— 否决：空号永久浪费 + 「未落地的号」占位语义含糊；(h) 保留 `相关` 再加 `Related` 两个字段 —— 否决：同一概念两处早晚分叉；(i) 在 bash 里再写一套 ADR 解析 —— 否决：第二套难测的解析器；(j) 本决定。
+- **Decision**：
+  1. **稳定 ID** = `ADR-<字母><3 位数字>`，字母 + 编号恒 **4 字符宽**（`A001`…`A999` → `B001`…`Z999`，容量 26×999 = 25,974）；正则 `^ADR-[A-Z][0-9]{3}$`（编号部分 `^[A-Z][0-9]{3}$`），拒收 `AA001` / `a001` / `001` / `A000` / `A001.1` / `A01`。**不拓宽成 5 位、不回卷**；`Z999` 用掉 ⇒ 分配器退出 2 报错，届时另立新前缀设计。字母**无语义**（纯容量块）。
+  2. **一文件一决策** `docs/adr/ADR-A001-<slug>.md`（slug 小写 ASCII kebab、1–5 段、≤ 40 字符）；`docs/adr/` 目录**白名单**：只许 ADR 文件 + `legacy-mapping.md` + `tombstones.md`。
+  3. **ID 冻结**：上 `main` 即不改 / 不复用 / 不预分配 / 无子编号；分配 `next` = 「目录 ∪ 墓碑」里最大 `(字母, 编号)` + 1（空目录 `A001`），**无计数器文件**、不看时钟；并发拿同号由合并态 CI 判错 ⇒ 后到者**改号**（只允许改未上 `main` 的 ID）。序号连续（空洞须墓碑补齐）由检查器强制 —— 墓碑表是「永不复用」的唯一可验证机制。
+  4. **`docs/ADR.md` 保留并退役为「索引 + 写作规范」**：正文条目全部迁出，文件里只留生成式索引块（两标记夹住、倒序（新在上）沿用旧习惯、每行带 `<a id="d-<日期>">` 锚点）+ 重写的写作规范（怎么找 / 怎么写 / 格式 / 规则 / 拆分提示）。理由：57 行引用 + 34 处按日期引用继续可解析。
+  5. **迁移一次、确定性、oldest-first**：`key = (Date ASC, 原文件块序号 DESC)`（同日里位置靠下 = 写得越早）；`A001` 起顺发；mapping（源 sha256 + 条目数 + ID/日期/原标题/slug + 取代解析表）冻结在 `docs/adr/legacy-mapping.md`；`migrate --apply` 是 `(快照, mapping)` 的纯函数、幂等、失败不落盘。**只改壳**：H1 加 ID、拆 `ID` / `Date`、`Status` 首词归一（括号 note 逐字）、`相关` → `Related`（内容逐字）、相对链接统加一级 `../`（基线 305 条）、删条目间 `---`；`Context` / `Decision` / `Consequences` 与额外 bullet（`被否决的备选` / `后续…`，基线 5 条）一字不改。
+  6. **取代链只表达整条取代**：`Supersedes`（ID 列表）/ `Superseded by`（恰 1 个 ID）机器可验 —— `Superseded by` ⇔ `Status: superseded`、互指必双向、禁自指、禁环、目标必须存在；首词**照条目自身声明**归一（基线 4 条 `superseded by …` → `Status: superseded` + `Superseded by`，note 里「部分仍有效」逐字保留，不替它改判）；**部分取代**只在 note 里写的 8 条（7 条指向另一条 ADR）仍留原首词 + `Related`。`Related` 由 `相关` 改名而来（散文 + 链接 + 可选 ID token），单向允许。可选 `Tags`（开放词表）迁移**不回填**；未知 bullet 字段 pass-through 不报错。
+  7. **单实现 `scripts/adr.py`**（stdlib only、无状态）：`next`（= `--next`）/ `new` / `check`（规则 R1–R12：命名 · ID 三处一致 · 唯一与复制（标题归一 / 正文哈希）· 必填字段与 `<TODO` 哨兵 · Status 闭集 · 取代链互指无环 · 引用可解析 · 序号连续（空洞须墓碑补齐）· ID 升序 ⇒ 日期非递减 · 索引逐字节同步 · 墓碑格式 · >120 行 / >10 KB 仅提示）/ `index` / `dup`（近似重复报告，不改退出码）/ `migrate` / `renumber`。检查内核是纯函数 `check_tree(files)`，三种输入源（目录 / `--staged` index 视图 / 内存 fixture）。
+  8. **门禁**：`scripts/check-docs.sh` [D] 从「单文件日期非递增」改为「ADR 记录结构」并**委托** `python3 scripts/adr.py check`（旧判据退役；不改会让新索引树报「0 条通过」的假绿 ⇒ **必须与迁移同一个 PR**）；[A] 递归扫描本就覆盖 `docs/adr/`，[B] 映射表补一行，[C] 指针口径不变；`--selftest` 增补负样本；新增 `.githooks/pre-commit`（只查触及 `docs/adr/**` 或 `docs/ADR.md` 的暂存变更）；`.github/workflows/docs-check.yml` 不动。
+  9. **不碰** 运行时 / 迁移号 / 契约 / 配置 / 依赖；迁移是单 commit 文档改动，`git revert` 可还原（窗口 = 无新格式条目落地之前；此后走前向修正）。
+- **Consequences**：`docs/ADR.md` 从 107 条正文退成索引（107 行表）；`docs/adr/` 新增 107 个文件 + `legacy-mapping.md` + `tombstones.md`；`check-docs.sh` [D] 语义换了（旧「日期非递增」由「索引倒序 + R8/R9」机器保证）；新增 `scripts/adr.py` 与 `tests/test_adr_tool.py`；新 ADR 流程多两步（`adr.py next` / `check`）。已知限制：按日期的散文引用（34 处）本轮不改写、靠索引日期列与 mapping 兜底；`Tags` 开放词表会有同义词；`legacy-mapping.md` 冻结后不随新条目更新；旧 GitHub 标题锚点不保证可用（仓库内 0 处依赖）；容量约 27 年（按 7 天 18 条估算）。#339 的 non-goal（不归档 / 不删除 / 不截断、不改已 accepted 条目语义）由不变量 I4 与墓碑机制守住。
+- **相关**：[ADR 稳定 ID 与一文件一决策](design/adr-stable-id.md) · [文档索引与编辑规范](README.md#编辑规范) · [提交历史策略](maintenance/history-policy.md) · [docs/ADR.md](ADR.md) · `scripts/check-docs.sh`、`.github/workflows/docs-check.yml`、`.githooks/pre-push`
+
+---
+
 ## 2026-12-28: #134 D0 —— 学习审查走证据化决策：信号 ≠ 结论、意图 ≠ 事实、先比较后建议、评估只排序不越权
 
 - **Status**：accepted（**0.8.0 设计定稿（docs-only）**；规格 [学习审查：基于证据的改进决策](design/learning-review-evidence.md)，实施拆解 M1–M6 尚未落地。前置：`learning-loop.md` §6 的刻印双出口 / 候选队列 / L1 沉淀 / L2 晋升 / 团队复盘 / handoff delta 边界不变；新增 `memory.db` 自愈三表 `learning_signal_observations` / `learning_proposals` / `learning_proposal_events`。）
