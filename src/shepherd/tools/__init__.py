@@ -10,6 +10,7 @@ from .read_file import read_file
 from .send_message import send_message
 from .search_tool import search_files_tool
 from .list_dir import list_dir_tool
+from .git_tool import git_tool
 from .process_tool import process
 from .terminal import terminal
 from .web_search import web_search
@@ -66,7 +67,7 @@ from .project_tool import (
 )
 
 __all__ = [
-    "read_file", "search_files_tool", "list_dir_tool", "send_message", "terminal", "process",
+    "read_file", "search_files_tool", "list_dir_tool", "git_tool", "send_message", "terminal", "process",
     "web_search",
     "write_file", "write_signal", "write_signal_set_backend",
     "write_signal_require_bound", "write_signal_is_bound", "patch_tool",

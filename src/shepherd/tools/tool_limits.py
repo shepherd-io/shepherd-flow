@@ -82,6 +82,23 @@ LIST_DIR_MAX_VISIT = 20_000
 LIST_DIR_TIMEOUT = 5
 
 
+# ── git · 只读 git 检查（0.8.0 · #232 M4 · 设计 §4.3.2）─────────────────────
+# 与 search_files / list_dir 同一纪律：**一处登记，别处引用** —— schema 默认值 /
+# 上限校验 / 截断文案都读这里，不许在 git_tool.py 里另写字面量。
+#: 子进程超时默认值（秒）—— 只读命令，15s 足够看大多数仓库
+GIT_TIMEOUT_DEFAULT = 15
+#: 子进程超时上限（秒）—— 超限**执行前拒绝**（不静默截断）
+GIT_TIMEOUT_MAX = 60
+#: 输出硬上限（字节）—— 截断保头 + 尾标（与 SEARCH/LIST_DIR 同量级）
+GIT_MAX_OUTPUT_BYTES = 50_000
+#: `log` 条数默认值（模型可省参数）
+GIT_LOG_DEFAULT_LIMIT = 20
+#: `log` 条数上限（超限拒绝，不静默截断）
+GIT_LOG_MAX_LIMIT = 200
+#: `diff` 的 `-U` 上下文行数上限（超限拒绝）
+GIT_DIFF_CONTEXT_MAX = 10
+
+
 # ── background processes · 后台进程（§5.2 长任务的三个承诺）────────────────────
 # 与 §5.1 同一纪律：**一处登记，别处引用** —— 工具 schema、拒绝文案、回收逻辑
 # 都从本表取值，任何一处都不许再写一遍字面量（否则又变成两处真相）。

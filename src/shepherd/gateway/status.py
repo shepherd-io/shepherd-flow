@@ -170,6 +170,8 @@ TOOL_ICONS: dict[str, str] = {
     # 只读目录清单（list_dir · 0.8.0 · #232）：📂 空闲 —— 📁 属 project_list、🗂️ 属
     # story_archive / workspace，不共用（单动作 ⇒ 无动作级图标）。
     "list_dir": "📂",
+    # 只读 git 检查（git · 0.8.0 · #232）：🌿 空闲 —— 六动作共用工具级图标
+    "git": "🌿",
     "patch": "🩹",
     "terminal": "💻",
     "process": "⚙️",

@@ -29,7 +29,7 @@ from ..skills.injector import inject_skills
 from ..tools.registry import ToolRegistry
 from ..tools import (
     read_file, write_file, terminal, process, web_search, send_message,
-    patch_tool, todo_tool, search_files_tool, list_dir_tool, write_signal,
+    patch_tool, todo_tool, search_files_tool, list_dir_tool, git_tool, write_signal,
     STORY_TOOL_DEF,
     STORY_FLOW_TOOL_DEF,
     STORY_DELETE_TOOL_DEF,
@@ -140,6 +140,14 @@ def _build_registry() -> ToolRegistry:
     #   terminal). No command text ⇒ never enters the SelfGuard command gate; no
     #   write action ⇒ no new approval tier; bounds live in tool_limits.py.
     registry.register(list_dir_tool)
+    # git: 只读 git 检查（六动作 · 设计 docs/design/terminal-alternatives.md §4.3）。
+    #   替代 terminal 里的 git status / log / diff / show / rev-parse / branch：无命令文本
+    #   ⇒ 不走 SelfGuard 命令闸门；**写动作一律不进** —— 写路径仍只走 terminal（SelfGuard 的
+    #   git 三层判据一字不改）。固定 argv 前缀关掉仓库自带的执行钩子（fsmonitor / 外部 diff）。
+    # git: read-only git inspection (six actions, replaces git status/log/diff/show/
+    #   rev-parse/branch in terminal). No command text ⇒ never enters the SelfGuard
+    #   command gate; write actions are not exposed (writes still go through terminal).
+    registry.register(git_tool)
     registry.register(write_signal)
     registry.register(db_query_tool)
     # skill: 技能工具（单工具五动作 · §3.4 合并判据 1 —— 五动作全部非审批）。
