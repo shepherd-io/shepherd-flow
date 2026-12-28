@@ -1,12 +1,13 @@
-"""团队规范加载器 · Instance / Profile / Project ``AGENTS.md`` loader.
+"""团队规范加载器 · Instance / Profile / Repo / Project ``AGENTS.md`` loader.
 
-三份文件，从宽到窄 · Three files, broadest to narrowest:
+四份文件，从宽到窄 · Four files, broadest to narrowest:
 
   1. **instance** — ``$SHEPHERD_HOME/AGENTS.md``            本实例所有智能体都遵守
   2. **profile**  — ``$SHEPHERD_HOME/profiles/<id>/AGENTS.md`` 这个智能体的专属规范
-  3. **project**  — ``$SHEPHERD_HOME/projects/<id>/AGENTS.md`` 这个项目的专属规范
+  3. **repo**     — ``<工程路径>/AGENTS.md``（``repo_paths``，primary 在前）
+  4. **project**  — ``$SHEPHERD_HOME/projects/<id>/AGENTS.md`` 这个项目的专属规范
 
-读取顺序固定为 instance → profile → project；注入文案里明写「越靠后越具体，
+读取顺序固定为 instance → profile → repo → project；注入文案里明写「越靠后越具体，
 冲突时以靠后者为准」—— 顺序本身就是优先级，不需要另设权重表。
 
 规则 · Rules:
@@ -25,8 +26,13 @@
 - **内容即信任**：与 SOUL 同级（本地管理员写的）。本模块**不解析、不执行**，
   也不把内容当成工具指令 —— 它只是被注入的文本。
 
-仓库层（``repo`` / ``nested``）的候选发现（``repo_paths`` → ``<path>/AGENTS.md``）
-在 0.8.0 M2 / M3 落地；本步（M1）先接住 ``repo_paths`` 参数，输出与 0.7.x 逐字一致。
+仓库根层（``repo``，design §3.2）：对 ``repo_paths`` 的每条工程路径只读
+``<path>/AGENTS.md`` 这一层（不向上找 ``.git``、不向下扫）；候选必须是**绝对路径 +
+存在的目录**，文件必须是 ``os.lstat`` 的**普通文件**且 ``realpath`` 仍在工程路径之内；
+每项目最多发现 ``REPO_MAX_ROOTS`` 条工程路径，超出部分记入未注入清单（不静默丢弃，
+页脚文案随嵌套层 / 预算里程碑统一落地）。仓库层只在 ``project_id`` 合法非空时读取。
+
+嵌套层（``nested``，design §3.3）在 0.8.0 M3 落地。
 
 Design: docs/design/agents-md.md
 """
@@ -35,7 +41,8 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Sequence
+import stat
+from typing import NamedTuple, Sequence
 
 from ..paths import (
     get_instance_agents_path,
@@ -50,6 +57,9 @@ MAX_FILE_BYTES = 64 * 1024
 
 #: 一次注入的总上限 · Total injection cap (128 KiB).
 MAX_TOTAL_BYTES = 128 * 1024
+
+#: 每项目最多发现的工程路径数（硬上限，不是配置项）· Max repo roots per project (design §3.2).
+REPO_MAX_ROOTS = 8
 
 #: 顶层说明：顺序即优先级 · Preamble — order *is* the priority.
 _ORDER_NOTE = (
@@ -102,6 +112,115 @@ def _read_one(path: str, label: str) -> str:
     return body
 
 
+class _Candidate(NamedTuple):
+    """一份候选规范 · One candidate file before reading.
+
+    ``root_real`` 非空 ⇒ 仓库层（``repo`` / ``nested``）候选：读取前还要过
+    「``os.lstat`` 普通文件」+「``realpath`` 仍在工程路径之内」两道检查（design §七）。
+    固定路径层（instance / profile / project）留空串。
+    """
+
+    label: str
+    path: str
+    root_real: str = ""
+
+
+def _is_regular_file(path: str) -> bool:
+    """``os.lstat`` 判定为**普通文件**（符号链接 / 目录 / FIFO 一律 False）。
+
+    ``os.path.isfile`` 会跟随符号链接 —— 仓库里一个指向仓库外的软链
+    ``AGENTS.md`` 就能把凭据文件读进提示，所以仓库层必须用 ``lstat``。
+    """
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:  # 不存在 / 权限 / 竞态删除
+        return False
+
+
+def _is_within(root_real: str, target_real: str) -> bool:
+    """``target_real`` 是否落在 ``root_real`` 之内（纵深防御，design §七.3）。
+
+    ``os.path.commonpath`` 按路径段比较 —— 同名前缀的兄弟目录（``/srv/app2``
+    对 ``/srv/app``）**不算**在内。
+    """
+    try:
+        return os.path.commonpath([root_real, target_real]) == root_real
+    except ValueError:  # 跨盘符 / 绝对与相对混用
+        return False
+
+
+def _discover_repo_candidates(
+    repo_paths: Sequence[str],
+) -> tuple[list[_Candidate], list[str]]:
+    """从 ``repo_paths`` 发现仓库根层候选 ``<path>/AGENTS.md``（design §3.2）。
+
+    返回 ``(候选列表, 未注入标签列表)``：
+
+    - **只读路径本身那一层**：不向上找 ``.git``、不读父目录、不向下扫（向下属于 M3 嵌套层）。
+    - 只认**绝对路径 + 存在的目录**；空串 / 相对路径 / 不存在 / 是文件 ⇒ 跳过并 ``logger.debug``。
+    - 顺序 = ``repo_paths`` 传入顺序（``project_paths``，primary 在前）。
+    - 每个项目最多发现 :data:`REPO_MAX_ROOTS` 条**有效工程路径**；超出部分记入
+      「未注入」清单（``repo:<路径>``）并 ``logger.info`` —— 不静默丢弃。
+      发现上限声明页脚由 0.8.0 M3 / M4 统一渲染；本步先把清单交还给调用方。
+
+    本函数不抛异常、不创建任何目录或文件。
+    """
+    candidates: list[_Candidate] = []
+    overflow: list[str] = []
+    discovered = 0
+    for raw in repo_paths or ():
+        raw_path = str(raw or "")
+        if not raw_path or not os.path.isabs(raw_path):
+            logger.debug("AGENTS.md: 跳过非绝对工程路径: %r", raw)
+            continue
+        path = os.path.normpath(raw_path)
+        if not os.path.isdir(path):
+            logger.debug("AGENTS.md: 跳过不存在或非目录的工程路径: %s", path)
+            continue
+        label = f"repo:{path}"
+        if discovered >= REPO_MAX_ROOTS:
+            overflow.append(label)
+            logger.info(
+                "AGENTS.md repo roots cap reached (%d), not injected (%s)", REPO_MAX_ROOTS, label
+            )
+            continue
+        discovered += 1
+        candidates.append(
+            _Candidate(
+                label=label,
+                path=os.path.join(path, "AGENTS.md"),
+                root_real=os.path.realpath(path),
+            )
+        )
+    if overflow:
+        logger.info(
+            "AGENTS.md repo roots cap reached (%d): %d path(s) not injected",
+            REPO_MAX_ROOTS,
+            len(overflow),
+        )
+    return candidates, overflow
+
+
+def _read_candidate(candidate: _Candidate) -> str:
+    """读取一份候选：仓库层先过「普通文件 + realpath 含于工程路径」两道关。"""
+    if candidate.root_real:
+        if not _is_regular_file(candidate.path):
+            logger.debug(
+                "AGENTS.md: 仓库层候选不是普通文件，跳过 (%s, %s)",
+                candidate.label,
+                candidate.path,
+            )
+            return ""
+        if not _is_within(candidate.root_real, os.path.realpath(candidate.path)):
+            logger.debug(
+                "AGENTS.md: 仓库层候选越出工程路径，跳过 (%s, %s)",
+                candidate.label,
+                candidate.path,
+            )
+            return ""
+    return _read_one(candidate.path, candidate.label)
+
+
 def _is_safe_scope_id(value: object) -> bool:
     """``profile_id`` / ``project_id`` 能否安全拼进 ``$SHEPHERD_HOME`` 下的路径。
 
@@ -126,14 +245,15 @@ def load_agents_md(
     *,
     repo_paths: Sequence[str] = (),
 ) -> str:
-    """按 instance → profile → project 顺序装配团队规范文本。
+    """按 instance → profile → repo → project 顺序装配团队规范文本。
 
     Args:
         profile_id: 当前 profile（取 ``profiles/<id>/AGENTS.md``）。
-        project_id: 当前项目（取 ``projects/<id>/AGENTS.md``）；空串 ⇒ 不读项目级。
-        repo_paths: 项目的工程路径（``project_paths``，primary 在前）。
-            **M1 只收下参数**：仓库层候选 ``<path>/AGENTS.md`` 在 0.8.0 M2 落地，
-            本步任何取值都不改变输出；``project_id`` 为空时本来也没有仓库层。
+        project_id: 当前项目（取 ``projects/<id>/AGENTS.md``）；空串 ⇒ 不读项目级，
+            也不读仓库层（仓库层只在项目上下文里成立，design §六）。
+        repo_paths: 项目的工程路径（``project_paths``，primary 在前）。每条
+            ``<path>/AGENTS.md`` 作为 ``repo:<绝对路径>`` 候选（design §3.2）；
+            只认绝对路径 + 存在的目录，每项目最多 :data:`REPO_MAX_ROOTS` 条。
 
     Returns:
         可直接塞进 system prompt 的文本；一份文件都不可用时返回 **空串**
@@ -144,23 +264,31 @@ def load_agents_md(
 
     ``profile_id`` / ``project_id`` 非法（见 :func:`_is_safe_scope_id`）⇒ **该层跳过**
     并 ``logger.warning`` —— 不抛异常、不读层外路径、**不打文件内容**。
+    非法 ``project_id`` 同时意味着「没有项目上下文」⇒ 仓库层也不读。
     """
-    # 仓库层候选（③ repo / ④ nested）由 0.8.0 M2 / M3 落地：M1 只收下参数，输出不变。
-    _ = repo_paths
-
-    candidates: list[tuple[str, str]] = [
-        ("instance", get_instance_agents_path()),
+    candidates: list[_Candidate] = [
+        _Candidate("instance", get_instance_agents_path()),
     ]
     if profile_id:
         if _is_safe_scope_id(profile_id):
-            candidates.append((f"profile:{profile_id}", get_profile_agents_path(profile_id)))
+            candidates.append(
+                _Candidate(f"profile:{profile_id}", get_profile_agents_path(profile_id))
+            )
         else:
             logger.warning("AGENTS.md: 非法 profile_id，跳过 profile 层: %r", profile_id)
     if project_id:
         if _is_safe_scope_id(project_id):
-            candidates.append((f"project:{project_id}", get_project_agents_path(project_id)))
+            # ③ repo：只在项目上下文里成立（§六）；④ nested 由 0.8.0 M3 落地。
+            repo_candidates, _overflow = _discover_repo_candidates(repo_paths)
+            candidates.extend(repo_candidates)
+            candidates.append(
+                _Candidate(f"project:{project_id}", get_project_agents_path(project_id))
+            )
         else:
             logger.warning("AGENTS.md: 非法 project_id，跳过 project 层: %r", project_id)
+    else:
+        # 没有项目上下文 ⇒ 仓库层同样不成立；repo_paths 明确忽略（design §六）。
+        _ = repo_paths
 
     sections: list[str] = []
     skipped: list[str] = []
@@ -168,8 +296,9 @@ def load_agents_md(
     budget = MAX_TOTAL_BYTES - len(_ORDER_NOTE.encode("utf-8"))
     marker_cost = len(_TOTAL_CUT_MARKER.encode("utf-8"))
 
-    for label, path in candidates:
-        body = _read_one(path, label)
+    for candidate in candidates:
+        label = candidate.label
+        body = _read_candidate(candidate)
         if not body:
             continue
 
