@@ -180,9 +180,11 @@ memory:
 
 **截断信号**：每个 tier 查询时同时取总量（与检索**复用同一过滤条件**：scope / tier / is_shared / user_id / agent_profile / status）；当实际可注入条数 < 总量时，在该段块尾追加一行 `另有 N 条未注入`，N 是**精确剩余条数**（总量 − 已注入）。条数未超过上限时不出现该行。
 
+**截断指针行（0.8.2 · M1b）**：`hidden > 0` 时在 `另有 N 条未注入` 之后**追加**一句 `→ 用 memory_search(query=…) 检索`（同一行，旧句保持不动）；`hidden == 0`（含恰好等于上限）时该块**逐字节不变**。指针把「另有 N 条」从死胡同变成有出口的线索 —— 模型用它按关键词召回未注入的记忆（见[记忆检索与治理](memory-retrieval-governance.md) §2.2 / §2.4.2）。注入排序不动（0.8.2 不改排序；`last_accessed` 的写手语义见同一文档 §2.3）。
+
 **为什么必须带截断信号**：注入是框架对「模型能看见什么」的唯一控制面。静默截断会让 Agent 以为「没记住」，于是重复写入 —— 一个空间问题被放大成行为问题，而两次写入都会被计入容量。
 
-验证：`tests/test_injector_truncation.py`（上限 / 精确 N / 恰好等于上限无提示 / 四段 / 配置抬高上限）与 `tests/test_memory_injection_config.py`（默认值 / shared.yaml 覆盖 / profile 覆盖 / 非法值 / 构造点接线）。
+验证：`tests/test_injector_truncation.py`（上限 / 精确 N / 恰好等于上限无提示 / 四段 / 配置抬高上限 / 指针行只在截断时出现 / 未截断块字节不变 / 最坏 token 上界）与 `tests/test_memory_injection_config.py`（默认值 / shared.yaml 覆盖 / profile 覆盖 / 非法值 / 构造点接线）。
 
 ---
 

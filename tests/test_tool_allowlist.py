@@ -154,6 +154,21 @@ class TestApplyAtAssembly:
         for name in WRITE_SURFACE:
             assert name not in _visible(registry)
 
+    def test_profile_assembly_adds_the_caller_bound_search_tools(self):
+        """有归属 ⇒ 默认面多出 session_search / memory_search（无归属不装，白名单照旧收窄）。"""
+        with_profile = _apply_allowed_tools(_build_registry(), _cfg(), profile="probe")
+        without_profile = _apply_allowed_tools(_build_registry(), _cfg())
+
+        assert _visible(with_profile) - _visible(without_profile) == {
+            "session_search",
+            "memory_search",
+        }
+
+        narrowed = _apply_allowed_tools(
+            _build_registry(), _cfg(allowed_tools=["read_file"]), profile="probe"
+        )
+        assert _visible(narrowed) == {"read_file"}
+
     async def test_removed_tool_is_unexecutable_and_leaves_no_side_effect(self, tmp_path):
         """面②：模型硬调被挡的工具 ⇒ unknown guidance，**真的没执行**。"""
         marker = tmp_path / "should-not-exist.marker"

@@ -450,6 +450,49 @@ def _register_session_search(
     )
 
 
+# ── 按调用者归属的记忆检索（只读）· Caller-bound read-only memory search ────
+# 与 ``session_search`` 同一族：**每个 Profile 都有**（收窄的是范围不是有无），
+# 所以没有布尔开关也没有配置键；归属必须在装配处绑定（唯一同时拿得到调用者与
+# 配置的地方），模型不能给自己扩权。
+#
+# 🔴 懒 import + ``conditional=True``（见 ``tools/memory_search.py`` 的定义）：
+#    声明与注册压进同一个动作，避免「声明在进程里、注册表里没有」的每轮漂移告警。
+# 🔴 后端 getter 与 ``remember`` **同一份**（``tools/_memory_backend.py``）——
+#    各抄一份就是「两个工具各连各的库」的种子（设计 §2.2.5）。
+def _register_memory_search(
+    registry: ToolRegistry,
+    *,
+    profile: str | None = None,
+    allowlist: list[str] | None = None,
+) -> None:
+    """装上按调用者归属的 ``memory_search`` · Register the caller-bound tool.
+
+    Args:
+        registry: 正在装配的注册表（原地加装）。
+        profile: 调用者归属 —— ``scope=own`` 的缺省与唯一范围；空 ⇒ 不装（无法定范围）。
+        allowlist: ``capabilities.allowed_tools`` 的解析结果（``None`` = 不限制）。
+            给了名单而名单里没有 ``memory_search`` ⇒ 不装（与 ``session_search``
+            同一条：避免「声明落地、注册被摘」的不一致）。
+    """
+    if allowlist is not None and "memory_search" not in allowlist:
+        return
+
+    caller = str(profile or "").strip()
+    if not caller:
+        # 没有归属 ⇒ 范围无从判定（宁缺勿错，且吭声）
+        print(
+            "[memory-search] ⚠️ 本次装配没有归属 Profile（profile=空）——"
+            " 本进程不装 memory_search（可见范围不可定）",
+            file=sys.stderr, flush=True,
+        )
+        return
+
+    from ..tools._memory_backend import default_backend_getter
+    from ..tools.memory_search import create_memory_search_tool
+
+    registry.register(create_memory_search_tool(default_backend_getter("memory-search"), caller))
+
+
 def resolve_allowed_tools(config: dict[str, Any]) -> list[str] | None:
     """解析 Profile 的工具白名单 · Resolve ``capabilities.allowed_tools``.
 
@@ -671,6 +714,9 @@ def _apply_tool_visibility(
     )
     _register_session_search(
         registry, config, profile=profile, allowlist=visibility.legacy_names()
+    )
+    _register_memory_search(
+        registry, profile=profile, allowlist=visibility.legacy_names()
     )
 
     known = [str(t.get("name")) for t in registry.tool_defs()]

@@ -547,6 +547,22 @@ def test_the_review_only_memory_tool_is_declared_conditional():
     assert not [p for p in problems if p.startswith("memory:")], problems
 
 
+def test_memory_search_is_declared_conditional_read_only():
+    """``memory_search`` 与 ``session_search`` 同形：conditional + 只读 + 汇总回合给，基座里没有它。"""
+    ms = importlib.import_module("shepherd.tools.memory_search")
+    decl = ms.MEMORY_SEARCH_TOOL_DEF_TEMPLATE["policy"]
+
+    assert decl.get("conditional") is True
+    assert decl["actions"]["*"]["risk"] == "read_only"
+    assert decl["actions"]["*"]["summary_turn"] is True
+
+    loop = importlib.import_module("shepherd.core.loop")
+    tool_defs = loop.build_registry().tool_defs()
+    assert "memory_search" not in {t["name"] for t in tool_defs}
+    problems = TP.validate(tool_defs)
+    assert not [p for p in problems if p.startswith("memory_search:")], problems
+
+
 def test_drift_guard_actually_runs_at_registry_assembly(monkeypatch):
     """守卫**真的接在生产装配路径上**（只在测试里跑 = 没跑）。
 

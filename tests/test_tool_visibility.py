@@ -282,6 +282,32 @@ class TestAssembly:
         assert "session_search" not in {str(t.get("name")) for t in registry.tool_defs()}
         assert "session_search" not in _visible(registry)
 
+    def test_memory_search_mirrors_the_session_search_visibility_rules(self):
+        """memory_search 与 session_search 同一族：默认可见、可切、白名单点名才装、无归属不装。"""
+        assert "memory_search" in _visible(
+            _apply_tool_visibility(_build_registry(), _cfg(), profile="probe")
+        )
+        assert "memory_search" not in _visible(
+            _apply_tool_visibility(_build_registry(), _cfg(), profile=None)
+        )
+        assert "memory_search" not in _visible(
+            _apply_tool_visibility(
+                _build_registry(), _cfg(disabled_tools=["memory_search"]), profile="probe"
+            )
+        )
+        assert "memory_search" not in _visible(
+            _apply_tool_visibility(
+                _build_registry(), _cfg(allowed_tools=["read_file"]), profile="probe"
+            )
+        )
+        assert "memory_search" in _visible(
+            _apply_tool_visibility(
+                _build_registry(),
+                _cfg(allowed_tools=["read_file", "memory_search"]),
+                profile="probe",
+            )
+        )
+
     def test_narrowing_is_loud_and_says_why(self, capsys):
         """工具莫名消失最难查 ⇒ 生效时必须留一行可定位的 stderr（隐了谁、为什么）。"""
         _apply_tool_visibility(

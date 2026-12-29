@@ -750,6 +750,25 @@
 - **0.9.0**：compaction / reflection 边界 / expiration / lineage（#538，§3.5）；per-turn prefetch
   （#534 P4，仅在通过缓存与成本评估后）。
 
+### 7.5 落地记录（0.8.2 · M1a–M1c，随实现 PR 补记）
+
+- **M1a** `src/shepherd/tools/memory_search.py`（`MEMORY_SEARCH_TOOL_DEF_TEMPLATE` +
+  `create_memory_search_tool`）；装配点 `core/loop.py::_register_memory_search`（在
+  `_apply_tool_visibility` 里紧跟 `_register_session_search`）；共享后端 getter 抽到
+  `src/shepherd/tools/_memory_backend.py`，`tools/remember.py::default_backend_getter`
+  只是薄封装（同一份 `_BACKENDS_BY_PATH`，不复制第二份）；排序键为
+  `memory_backend.MEMORY_ORDER_BY` 单一常量，`retrieve_by_tier`、注入器共享长期段与
+  `memory_search` 三处引用同一常量。
+- **M1b** `context/injector.py::_format_tier_block`：`hidden > 0` 时把指针句**追加在同一行**
+  （`另有 N 条未注入 → 用 memory_search(query=…) 检索`），`hidden == 0` 块字节不变。
+- **M1c** `memory_backend.py::ImprintBackend.update_evidence`：`decay_started_at` 列存在时
+  同一 UPDATE 里重置为 `datetime('now','localtime')`；缺列 ⇒ 跳过该列，仍递增
+  `evidence_count`，不崩。
+- **零迁移 / 零新配置键 / 零新依赖**；回归路径 `capabilities.disabled_tools: ["memory_search"]`。
+- 文档同步：`docs/README.md`（映射行补 `tools/memory_search.py`）、
+  `memory-write-channel.md` §5.1（截断指针行）、`session-and-memory.md` §4.4
+  （`update_evidence` 重置衰减钟）、`configuration-facts.md`（新增两文件 / 行号重生成）。
+
 ---
 
 ## 八、测试清单

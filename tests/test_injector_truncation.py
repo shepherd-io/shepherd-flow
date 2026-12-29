@@ -16,10 +16,12 @@ Design: docs/design/memory-write-channel.md §5.1（默认上限 8/段 · 块尾
 from __future__ import annotations
 
 import copy
+import sqlite3
 
 import pytest
 
 from shepherd.config_loader import DEFAULT_CONFIG, load_profile_config
+from shepherd.context.budget import TokenBudget
 from shepherd.context.injection_config import resolve_injection_limits
 from shepherd.context.injector import MemoryInjector
 from shepherd.memory_backend import ImprintBackend, MemoryRecord
@@ -212,3 +214,79 @@ async def test_truncation_count_respects_agent_profile_isolation(backend):
     assert "另有 2 条未注入" in own
     assert "long_term_v" in own
     assert "agent-beta" not in block
+
+
+# ── 6. 截断指针行（M1b · 0.8.2）─────────────────
+
+
+@pytest.mark.asyncio
+async def test_pointer_line_appears_only_when_truncated(backend):
+    """hidden > 0 ⇒ 块尾同时有「另有 N 条未注入」与 memory_search 指针句。"""
+    await _seed_tier(backend, "long_term", 12)
+
+    block = await MemoryInjector(backend).build_injection(USER, AGENT_A)
+    own = _block_for(block, "自有长期记忆")
+
+    assert "另有 4 条未注入" in own
+    assert "memory_search(query=…)" in own
+    # 指针句与旧句在同一行：旧 substring 断言继续成立
+    assert "另有 4 条未注入 → 用 memory_search(query=…) 检索" in own
+
+
+@pytest.mark.asyncio
+async def test_no_pointer_line_when_not_truncated(backend):
+    """hidden == 0（含恰好等于上限）⇒ 不出现指针句，块字节与改动前一致。"""
+    await _seed_tier(backend, "long_term", 8)
+    await _seed_tier(backend, "short_term", 3)
+    await _seed_tier(backend, "decay", 3)
+    await _seed_tier(backend, "long_term", 5, shared=True, agent=AGENT_B)
+
+    block = await MemoryInjector(backend).build_injection(USER, AGENT_A)
+
+    assert "memory_search" not in block
+    assert "未注入" not in block
+    # 逐字节快照：无截断的块就是「标题 + 条目」，没有多出来的行
+    own = _block_for(block, "自有长期记忆")
+    lines = own.splitlines()
+    assert lines[0].startswith("## ")
+    assert all(line.startswith("- ") for line in lines[1:])
+    assert len(lines) == 9  # 标题 + 8 条
+
+
+@pytest.mark.asyncio
+async def test_injection_block_is_byte_stable_and_does_not_touch(backend):
+    """同一会话、记忆集合不变 ⇒ 连续两次 build_injection 逐字节相等；无写库。"""
+    await _seed_tier(backend, "short_term", 5)
+    await _seed_tier(backend, "long_term", 10)
+    injector = MemoryInjector(backend)
+
+    first = await injector.build_injection(USER, AGENT_A)
+    second = await injector.build_injection(USER, AGENT_A)
+
+    assert first == second
+    assert first
+    # 注入不 touch last_accessed（#535 的写手语义：只有显式使用才更新）
+    with sqlite3.connect(backend.db_path) as conn:
+        touched = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE last_accessed IS NOT NULL"
+        ).fetchone()[0]
+    assert touched == 0
+
+
+@pytest.mark.asyncio
+async def test_worst_case_injection_block_stays_under_4000_tokens(backend):
+    """预算守卫：条数上限 × 500 字符 object 的最坏块 ≤ 4000 tokens（estimate_tokens 口径）。"""
+    await _seed_tier(backend, "short_term", 3)
+    await _seed_tier(backend, "decay", 3)
+    await _seed_tier(backend, "long_term", 5, shared=True, agent=AGENT_B)
+    await _seed_tier(backend, "long_term", 8, agent=AGENT_A)
+    # 把已写入的 object 全换成 500 字符的「最坏长度」
+    with sqlite3.connect(backend.db_path) as conn:
+        conn.execute("UPDATE memories SET object = ?", ("w" * 500,))
+        conn.commit()
+
+    block = await MemoryInjector(backend).build_injection(USER, AGENT_A)
+
+    assert "另有" not in block  # 恰好等于上限，不截断
+    assert len(block.splitlines()) >= 19
+    assert TokenBudget.estimate_tokens(block) <= 4000
