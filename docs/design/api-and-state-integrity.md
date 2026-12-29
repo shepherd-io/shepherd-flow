@@ -768,7 +768,7 @@ payload 恒带 `subscriber_uid / mode / state / epoch`）：
 16. 同一 Issue 第二次绑定 `binding_role=primary` 被拒 `primary_flow_conflict`；未绑定主 Flow 的 Issue 进入 `assigned` / `in_progress` 被拒 `primary_flow_required`
 17. `binding_role=sub` 绑定到 `issue` 作用域被拒 `sub_flow_scope_invalid`；同一 Phase 绑定第二个 active Sub Flow 被拒 `sub_flow_conflict`
 18. 0.4.0 门禁全部关闭（默认）时，`resolved -> done` 行为与既有完成确认一致；开启 Review / QA 时，未过门禁（也未按策略跳过）不能写 `done`；返工后旧快照的 `pass` 失效，必须重新按顺序过门
-19. 首个 Task claim 仅在 Issue 无 `assignee` 时写 `assignee` 与 `first_owner_uid` / `first_owner_at_ms`；不改变 Issue 状态、不阻断其他 Task claim；已有经办人不被覆盖
+19. 首个 Task claim 仅在 Issue 无 `assignee` 时写 `assignee` 与 `first_owner_uid` / `first_owner_at_ms`；不改变 Issue 状态、不阻断其他 Task claim；已有经办人不被覆盖（0.8.2 · #540 起同一 claim 事务里的 Issue 状态投影另由投影写手写入 `in_progress`，见 [工作项状态与角色](work-item-status-and-roles.md) §8.16）
 
 ---
 

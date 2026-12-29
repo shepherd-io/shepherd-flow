@@ -1356,6 +1356,126 @@ def _task_key_value(row: sqlite3.Row | None) -> str:
     return str(row["task_key"] or "") if "task_key" in keys else ""
 
 
+# ── 0.8.2 · #540 · Issue 层 ``assigned`` 状态的唯一投影写手 ──────────────────
+#
+# 设计依据：docs/design/issue-assigned-and-request-audit.md §一 / §1.6。
+# ``assigned`` = **有主未开工**：Issue 下有已指派任务（``assigned`` + assignee 非空），
+# 但没有任何任务处于 ``in_progress``。它是**投影结果**，不是一条用户迁移边
+# （默认策略里没有 open → assigned 的边）——能写它的只有这里 + 管理员纠错
+# ``correct_status``（运维例外，走 audit 事件 ``issue.status_corrected``）。
+#
+# 公式（每次按库里的事实重算，不信任调用方传「应该是什么」）：
+#   任一任务 in_progress                      ⇒ in_progress
+#   否则任一任务 assigned 且 assignee 非空     ⇒ assigned
+#   否则                                       ⇒ open
+# 只对 ``open / assigned / in_progress`` 三个受管态生效；终态（resolved / reviewed /
+# accepted / done）、``reopen``、``archived`` 以及自定义状态**一律不碰**（读原值返回）。
+#
+# 防震荡（硬条件，两条）：
+#   ① 只在状态**真的变化**时写 + 发事件（同态返回，不 bump revision）；
+#   ② ``in_progress → open/assigned`` 是**降级**，默认不做 —— 只有“最后一个执行任务
+#      确实离开执行态”的路径（释放 claim / 租约过期 / 撤销账号 / cancel / refuse /
+#      move 源 Issue）才传 ``allow_downgrade_from_in_progress=True``。resolve 任务、
+#      accept/review 等**不允许**把 Issue 从 in_progress 打回 open；
+#      要回落 in_progress 走生命周期动作（reopen 等）。
+#
+# 并发：UPDATE 自带 ``AND status = ? AND revision = ?`` 乐观条件（0 行 ⇒ 并发已改，
+# 静默返回原值，不重试不抛错）；``issues.revision + 1``，事件带 before/after_rev。
+
+ACTION_ISSUE_STATUS_PROJECTED = "issue.status_projected"
+_PROJECTED_ISSUE_STATUSES: tuple[str, ...] = ("open", "assigned", "in_progress")
+
+
+def _project_issue_status(
+    conn: sqlite3.Connection,
+    *,
+    issue_id: str,
+    subject: subjects.Subject,
+    project_id: str = "",
+    trigger: str = "",
+    task_id: str = "",
+    task_key: str = "",
+    allow_downgrade_from_in_progress: bool = False,
+    request_id: str = "",
+    idempotency_key: str = "",
+    now_ms: int = 0,
+) -> tuple[str, int]:
+    """按任务事实重算 Issue 受管态（open / assigned / in_progress），变化才写。
+
+    返回 ``(current_status, revision)``（投影后；未变化即原值）。
+    每次写都记一条 ``issue.status_projected`` 事件（payload 带 trigger / from / to /
+    task_id / task_key），供订阅与审计追溯「为什么它变成了 assigned」。
+    """
+    issue_s = str(issue_id or "").strip()
+    if not issue_s:
+        return "", 0
+    try:
+        row = conn.execute(
+            "SELECT id, status, revision FROM issues WHERE id = ?", (issue_s,)
+        ).fetchone()
+    except sqlite3.Error:
+        return "", 0
+    if row is None:
+        return "", 0
+    status_now = str(row["status"] or "").strip().lower()
+    revision = int(row["revision"] or 0)
+    if status_now not in _PROJECTED_ISSUE_STATUSES:
+        return status_now, revision
+    try:
+        agg = conn.execute(
+            "SELECT"
+            " COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) = 'in_progress'),"
+            " COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) = 'assigned'"
+            "   AND TRIM(COALESCE(assignee, '')) <> '')"
+            " FROM flow_tasks WHERE issue_id = ?",
+            (issue_s,),
+        ).fetchone()
+    except sqlite3.Error:
+        return status_now, revision
+    in_progress_n = int(agg[0] or 0)
+    assigned_n = int(agg[1] or 0)
+    if in_progress_n > 0:
+        target = "in_progress"
+    elif assigned_n > 0:
+        target = "assigned"
+    else:
+        target = "open"
+    if target == status_now:
+        return status_now, revision
+    if status_now == "in_progress" and not allow_downgrade_from_in_progress:
+        return status_now, revision
+    updated = conn.execute(
+        "UPDATE issues SET status = ?, revision = revision + 1,"
+        " updated_at = datetime('now', 'localtime')"
+        " WHERE id = ? AND status = ? AND revision = ?",
+        (target, issue_s, status_now, revision),
+    )
+    if int(updated.rowcount or 0) == 0:
+        return status_now, revision
+    project_s = str(project_id or "") or subjects.project_of_story(conn, issue_s)
+    _emit(
+        conn,
+        ACTION_ISSUE_STATUS_PROJECTED,
+        "issue",
+        issue_s,
+        subject=subject,
+        project_id=project_s,
+        before_rev=revision,
+        after_rev=revision + 1,
+        payload={
+            "trigger": str(trigger or ""),
+            "from_status": status_now,
+            "to_status": target,
+            "task_id": str(task_id or ""),
+            "task_key": str(task_key or ""),
+        },
+        request_id=request_id,
+        idempotency_key=idempotency_key,
+        now_ms=now_ms,
+    )
+    return target, revision + 1
+
+
 def _read_story_ref(
     conn: sqlite3.Connection, story_id: str
 ) -> tuple[sqlite3.Row | None, str]:
@@ -2375,6 +2495,13 @@ def create_issue(
 
             story_id = f"story-{uuid.uuid4().hex[:8]}"
             owner_s = str(story_owner or "").strip() or subject.uid
+            # 0.8.2 · #540 · 出生态 = 投影公式的直接求值（有主未开工 ⇒ ``assigned``，
+            # 否则 ``open``）；任一 Task 带 assignee（显式 / Issue 级级联 / 角色预设）即
+            # 有主。同时修 #539 漏网：任务行不再一律落 ``open``，与 Issue 状态同一口径。
+            born_assigned = any(
+                str(a or "").strip() for _role_key, a in task_assignments.values()
+            )
+            initial_status = "assigned" if born_assigned else "open"
             conn.execute(
                 "INSERT INTO issues "
                 "(id, title, content, status, assignee, user_id, source_type, source_ref,"
@@ -2382,13 +2509,14 @@ def create_issue(
                 " created_at, updated_at, revision, project_id, type, parent_issue_id,"
                 " completion_policy, verifier_uid, reviewer_uid, qa_uid,"
                 " business_line_key, business_line_digest) "
-                "VALUES (?, ?, ?, 'open', ?, ?, ?, ?, '', ?, 'api', ?, ?,"
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, 'api', ?, ?,"
                 " datetime('now', 'localtime'), datetime('now', 'localtime'), 0, ?, ?, ?, ?, ?, ?, ?,"
                 " ?, ?)",
                 (
                     story_id,
                     title_s,
                     str(content or ""),
+                    initial_status,
                     str(assignee or ""),
                     subject.uid,
                     str(source_type or ""),
@@ -2494,11 +2622,13 @@ def create_issue(
                     # 052（0.4.0 · #246/#283）：建 Task 的同事务取号（失败随整笔回滚不占号）；
                     # 项目 task_key_mode=off 时只不发号（不建 sequence 行），仍照常建 Task。
                     task_key = task_key_store.allocate_task_key(conn, project_s)
+                    # 0.8.2 · #540 · #539 漏网：带 assignee 的任务行出生态 = ``assigned``（有主未开工）
+                    task_status = "assigned" if str(task_assignee or "").strip() else "open"
                     conn.execute(
                         "INSERT INTO flow_tasks "
                         "(id, phase_id, issue_id, title, sequence, assignee, task_key, project_id,"
-                        " role_key) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " role_key, status) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             task_id,
                             phase_id,
@@ -2509,6 +2639,7 @@ def create_issue(
                             task_key or None,
                             project_s,
                             task_role_key,
+                            task_status,
                         ),
                     )
                     task_ids[(phase_index - 1, task_index - 1)] = task_id
@@ -2518,7 +2649,7 @@ def create_issue(
                         "phase_id": phase_id,
                         "title": task["title"],
                         "sequence": task_index,
-                        "status": "open",
+                        "status": task_status,
                         "assignee": task_assignee,
                         "role_key": task_role_key,
                         "task_key": task_key,
@@ -2641,7 +2772,7 @@ def create_issue(
                     # 与写入一致地回显正文（#251：写进去的 content 必须读得出来）。
                     # 取的是真正落库的那个值 ``str(content or "")``，不是入参原样。
                     "content": str(content or ""),
-                    "status": "open",
+                    "status": initial_status,
                     "story_owner": owner_s,
                     "type": type_s,
                     "parent_issue_id": parent_s,
@@ -7139,6 +7270,19 @@ def dispatch(
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            # 0.8.2 · #540：任务指派变化 ⇒ 按聚合重算 Issue 受管态（open → assigned）。
+            _project_issue_status(
+                conn,
+                issue_id=str(task["issue_id"] or ""),
+                subject=subject,
+                project_id=project,
+                trigger="dispatch",
+                task_id=task_s,
+                task_key=_task_key_value(task),
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
             result = CommandResult(
                 True,
                 "",
@@ -8764,6 +8908,19 @@ def reassign(
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            # 0.8.2 · #540：改派 / 撤回 ⇒ 按聚合重算 Issue 受管态（open ↔ assigned）。
+            _project_issue_status(
+                conn,
+                issue_id=str(task["issue_id"] or ""),
+                subject=subject,
+                project_id=project,
+                trigger="reassign",
+                task_id=task_s,
+                task_key=_task_key_value(task),
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
             result = CommandResult(
                 True,
                 "",
@@ -8905,6 +9062,19 @@ def decline(
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            # 0.8.2 · #540：拒绝 ⇒ 任务回到无主 open，Issue 按聚合重算（assigned → open）。
+            _project_issue_status(
+                conn,
+                issue_id=str(task["issue_id"] or ""),
+                subject=subject,
+                project_id=project,
+                trigger="decline",
+                task_id=task_s,
+                task_key=_task_key_value(task),
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
             result = CommandResult(
                 True,
                 "",
@@ -8943,8 +9113,10 @@ def _record_first_owner(
     * **无 assignee 才补 assignee**：写 ``assignee`` / ``assigner_uid`` /
       ``assigned_at_ms``（与 ``assign_issue`` 同一组列）并补发
       ``issue.assigned``；Issue 已有经办人时**不覆盖**，只记 first_owner；
-    * **不改 status**：不隐式 ``open -> in_progress`` —— 进入执行仍走显式
-      生命周期动作与主 Flow 守卫（裸写会绕过 ``primary_flow_required``）。
+    * **不改 status**：First Owner 投影只写 assignee / first_owner 列，不自己写状态
+      （0.8.2 · #540 起同一 claim 事务里的任务聚合投影另由
+      :func:`_project_issue_status` 写 ``open`` / ``assigned`` -> ``in_progress``；
+      ``require_primary_flow`` 那道守卫只守 ``db.update_story_status`` 的显式迁移路）。
 
     ``responsible_uid``（0.5.1 · #378）：任务责任单位 —— ``claim_identity=owner``
     时是 owner uid（责任主体），缺省 / 空串 = ``subject.uid``（agent 模式 = 旧行为）。
@@ -9414,6 +9586,23 @@ def append_task(
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            # 0.8.2 · #540：新任务（带 assignee）⇒ Issue 的 open 投影为 assigned；
+            # ``reopen`` / 终态不在受管态里（投影读原值返回，不改既有 reopen 分支）。
+            projected_status, projected_rev = _project_issue_status(
+                work,
+                issue_id=issue_s,
+                subject=subject,
+                project_id=project,
+                trigger="append_task",
+                task_id=task_id,
+                task_key=task_key,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            if not reopened and projected_rev != issue_rev:
+                after_rev = projected_rev
+                status_now = projected_status
             # 0.7.1 · #260 M3 · 自定义字段：显式 ``custom_fields`` + 默认值 + ``required_at=create``
             # 守卫，全在同一事务（失败整笔回滚，Task 不落库）。
             task_fields, field_error = _create_field_values(
@@ -9817,6 +10006,33 @@ def move_task(
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            # 0.8.2 · #540：任务换 Issue ⇒ 源失去（允许降级：in_progress → assigned / open）
+            # 与目标获得（open → assigned）各重算一次；目标处于 reopen / 终态时投影不动它。
+            _project_issue_status(
+                work,
+                issue_id=from_issue_id,
+                subject=subject,
+                project_id=project,
+                trigger="move_task_source",
+                task_id=task_s,
+                task_key=_task_key_value(task),
+                allow_downgrade_from_in_progress=True,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            _project_issue_status(
+                work,
+                issue_id=to_issue_id,
+                subject=subject,
+                project_id=to_project,
+                trigger="move_task_target",
+                task_id=task_s,
+                task_key=_task_key_value(task),
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
             result = CommandResult(
                 True,
                 "",
@@ -9946,6 +10162,25 @@ def _stop_task(
                 before_rev=current_rev,
                 after_rev=current_rev + 1,
                 payload=payload,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            # 0.8.2 · #540：任务进终态（cancel / refuse）⇒ 按剩余任务重算 Issue 受管态；
+            # 被停任务可能正是唯一执行中的那个 ⇒ 允许降级（in_progress → assigned / open）。
+            _project_issue_status(
+                work,
+                issue_id=issue_s,
+                subject=subject,
+                project_id=project,
+                trigger=(
+                    "cancel_task"
+                    if target_status == task_lifecycle_store.TASK_STATUS_CANCELLED
+                    else "refuse_task"
+                ),
+                task_id=task_s,
+                task_key=_task_key_value(task),
+                allow_downgrade_from_in_progress=True,
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 now_ms=now,
@@ -10543,9 +10778,10 @@ def _maybe_auto_resolve_issue(
 
     判据（缺一即跳过，**不报错**、保持 ``in_progress``）：
 
-    1. Issue 当前是 ``in_progress``（``open``/``assigned``/``resolved``… 都不动）；
+    1. Issue 当前是 ``in_progress`` 或 ``assigned``（0.8.2 · #540：有 ``resolve_assigned``
+       边后 ``assigned`` 也能直接收口；``open``/``resolved``… 都不动）；
     2. 项目开关 ``auto_resolve_on_last_task`` 为 ON（默认 ON）；
-    3. ``require_resolution_ready()`` 通过（不发号 / 不绕过 gate：被阻塞就保持 ``in_progress``）。
+    3. ``require_resolution_ready()`` 通过（不发号 / 不绕过 gate：被阻塞就保持原状）。
 
     触发者不是任何凭据持有者 ⇒ 事件 actor 写 ``system``，payload 带
     ``reason="auto_resolve_on_last_task"``。
@@ -10559,7 +10795,10 @@ def _maybe_auto_resolve_issue(
         return outcome
     status_now = str(row["status"] or "").strip().lower()
     outcome["status"] = status_now
-    if status_now != flow_completion.STATUS_IN_PROGRESS:
+    if status_now not in (
+        flow_completion.STATUS_IN_PROGRESS,
+        flow_completion.STATUS_ASSIGNED,
+    ):
         outcome["skipped"] = "issue_not_in_progress"
         return outcome
     if not task_lifecycle_store.project_auto_resolves(conn, project):
@@ -10749,6 +10988,20 @@ def record_task_resolved(
         )
         outcome["auto_resolved"] = bool(auto.get("auto_resolved"))
         outcome["auto_resolve_skipped"] = str(auto.get("skipped") or "")
+        # 0.8.2 · #540：任务 resolved ⇒ 对 open / assigned 的 Issue 重算（最后一个已指派
+        # 任务收口 ⇒ assigned → open）；**不降级 in_progress**（等自动 / 手动 resolve）。
+        _project_issue_status(
+            work,
+            issue_id=issue_s,
+            subject=subject,
+            project_id=project,
+            trigger="record_task_resolved",
+            task_id=task_s,
+            task_key=_task_key_value(row),
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            now_ms=now,
+        )
         outcome["revision"] = before_rev + 1 if has_revision else before_rev
         outcome["previous_status"] = prev
         return outcome
@@ -11183,7 +11436,8 @@ def claim(
                 now_ms=now,
             )
             # 首次领取的 Issue 级投影（同事务）：First Owner + 无经办人时补 assignee。
-            # 不改 status（不隐式 open -> in_progress）；已有 first_owner / assignee 不覆盖。
+            # 本投影不改 status（0.8.2 · #540 的 Issue 状态投影是下面单独一步）；
+            # 已有 first_owner / assignee 不覆盖。
             _record_first_owner(
                 conn,
                 issue_id=str(task["issue_id"] or ""),
@@ -11194,6 +11448,20 @@ def claim(
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 responsible_uid=responsible_uid,
+            )
+            # 0.8.2 · #540：任务进入执行态 ⇒ Issue 的 open / assigned 投影为 in_progress。
+            # ``reopen`` 不在受管态里（读原值返回），走生命周期动作推进。
+            _project_issue_status(
+                conn,
+                issue_id=str(task["issue_id"] or ""),
+                subject=subject,
+                project_id=project,
+                trigger="claim",
+                task_id=task_s,
+                task_key=_task_key_value(task),
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
             )
             result = CommandResult(
                 True,
@@ -12624,6 +12892,21 @@ def _expire_claims(
                 payload={"claim_id": str(row["claim_id"]), "expired_uid": str(row["uid"])},
                 now_ms=now,
             )
+            # 0.8.2 · #540：租约过期把任务放回待领 ⇒ Issue 允许降级（in_progress → assigned / open）。
+            trow = conn.execute(
+                "SELECT issue_id, task_key FROM flow_tasks WHERE id = ?", (str(task_id),)
+            ).fetchone()
+            _project_issue_status(
+                conn,
+                issue_id=str((trow["issue_id"] if trow is not None else "") or ""),
+                subject=subject,
+                project_id=project,
+                trigger="expire_claims",
+                task_id=str(task_id),
+                task_key=_task_key_value(trow),
+                allow_downgrade_from_in_progress=True,
+                now_ms=now,
+            )
     return expired
 
 
@@ -13052,6 +13335,20 @@ def _decide_acceptance(
             now=now,
             request_id=request_id,
             idempotency_key=idempotency_key,
+        )
+        # 0.8.2 · #540：验收通过 ⇒ 任务 resolved ⇒ 对 open / assigned 的 Issue 重算
+        # （不降级 in_progress；已自动收口成 resolved 的 Issue 投影不动它）。
+        _project_issue_status(
+            conn,
+            issue_id=str((task["issue_id"] if task is not None else "") or ""),
+            subject=subject,
+            project_id=project,
+            trigger="decide_acceptance",
+            task_id=task_s,
+            task_key=_task_key_value(task),
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            now_ms=now,
         )
     return CommandResult(
         True,
@@ -14691,6 +14988,21 @@ def release_claim(
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            # 0.8.2 · #540：释放 claim ⇒ 最后一个执行任务离开 in_progress ⇒ Issue 允许降级
+            # （in_progress → assigned（还有其它已指派任务）/ open（没有））。
+            _project_issue_status(
+                conn,
+                issue_id=str(task["issue_id"] or "") if task is not None else "",
+                subject=subject,
+                project_id=project,
+                trigger="release_claim",
+                task_id=task_s,
+                task_key=_task_key_value(task),
+                allow_downgrade_from_in_progress=True,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
             result = CommandResult(
                 True,
                 "",
@@ -14737,6 +15049,7 @@ def revoke_claims(
                 (target,),
             ).fetchall()
             revoked: list[dict[str, Any]] = []
+            revoker = subjects.Subject(uid=str(actor_uid or target), handle="ops")
             for row in rows:
                 conn.execute(
                     "UPDATE task_claims SET state = 'revoked', released_at_ms = ?, "
@@ -14754,13 +15067,30 @@ def revoke_claims(
                     "claim.revoked",
                     "task",
                     str(row["task_id"]),
-                    subject=subjects.Subject(uid=str(actor_uid or target), handle="ops"),
+                    subject=revoker,
                     fence=int(row["fence"] or 0),
                     payload={
                         "claim_id": str(row["claim_id"]),
                         "holder_uid": target,
                         "note": str(note or ""),
                     },
+                    now_ms=now,
+                )
+                # 0.8.2 · #540：撤活跃 claim ⇒ 任务放回待领 ⇒ Issue 可降级（in_progress → assigned / open）。
+                trow = conn.execute(
+                    "SELECT issue_id, task_key FROM flow_tasks WHERE id = ?",
+                    (str(row["task_id"]),),
+                ).fetchone()
+                issue_s = str((trow["issue_id"] if trow is not None else "") or "")
+                _project_issue_status(
+                    conn,
+                    issue_id=issue_s,
+                    subject=revoker,
+                    project_id=subjects.project_of_story(conn, issue_s),
+                    trigger="revoke_claims",
+                    task_id=str(row["task_id"]),
+                    task_key=_task_key_value(trow),
+                    allow_downgrade_from_in_progress=True,
                     now_ms=now,
                 )
                 revoked.append(
@@ -18987,7 +19317,7 @@ def decide_story_switch(
 #     revision（乐观锁；``expected_revision`` 与当前不符 ⇒ 409 ``version_conflict``）。
 #   * **失败关闭**：校验失败一律 400 ``invalid_workflow_config``（不落库）。
 #   * **同值重放**：``changed=false``，不涨 revision、不写事件。
-#   * **内置不可删**：7 个内置状态 / 5 个内置角色 / 内置 ``default`` 策略。
+#   * **内置不可删**：8 个内置状态（含 0.8.2 · #540 的 ``assigned``）/ 5 个内置角色 / 内置 ``default`` 策略。
 
 
 

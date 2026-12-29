@@ -713,7 +713,14 @@ def test_pilot_a_new_issue_sets_target_version(world: World) -> None:
 
 
 def test_pilot_b_task_claimed_starts_issue(world: World) -> None:
-    """试点 B：Task claimed 后 Issue 从 open 进入 in_progress。"""
+    """试点 B：Task claimed 的 ``task.claimed`` 事件触发自动化把 Issue 推进 ``in_progress``。
+
+    ⚠️ 契约变更（0.8.2 · #540）：claim 同一事务的 Issue 状态投影已把受管态
+    （``open`` / ``assigned``）的 Issue 推到 ``in_progress`` ⇒ 「open 收到 task.claimed
+    再 transition」的规则无事可做。投影对 ``reopen`` 刻意不动（保守口径，见
+    docs/design/work-item-status-and-roles.md §8.16）——``reopen -> in_progress`` 仍由
+    显式迁移（人工 start 或本自动化规则）推进，试点 B 用它验证。
+    """
     _runner(world).run_once()
     issue_id = _create_issue(world, "试点 B")
     appended = commands.append_task(
@@ -725,6 +732,9 @@ def test_pilot_b_task_claimed_starts_issue(world: World) -> None:
     )
     assert appended.ok, appended.data
     task_id = appended.data["task_id"]
+    assert _status(world, issue_id) == "assigned"  # 带 assignee 的任务 ⇒ Issue 生来 assigned
+    world.conn.execute("UPDATE issues SET status = 'reopen' WHERE id = ?", (issue_id,))
+    world.conn.commit()
     _rule(
         world,
         name="Task claimed 开工",
@@ -732,14 +742,14 @@ def test_pilot_b_task_claimed_starts_issue(world: World) -> None:
         condition={
             "all": [
                 {"path": "event.event_type", "op": "eq", "value": "task.claimed"},
-                {"path": "issue.status", "op": "eq", "value": "open"},
+                {"path": "issue.status", "op": "eq", "value": "reopen"},
             ]
         },
         actions=[{"type": "transition", "to_status": "in_progress", "reason": "任务已认领"}],
     )
     claimed = commands.claim(_dev(), task_id=task_id, lease_seconds=120)
     assert claimed.ok, claimed.data
-    assert _status(world, issue_id) == "open"  # claim 本身不改 Issue 状态
+    assert _status(world, issue_id) == "reopen"  # claim 的投影不碰 reopen
 
     stats = _runner(world).run_once()
     assert stats["runs_succeeded"] == 1, _runs(world)

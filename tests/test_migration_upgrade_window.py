@@ -390,10 +390,11 @@ def _assert_seeded_rows_preserved(db_path: str) -> None:
         "WHERE acceptance_id = 'acc-upgrade-1'",
     ) == ("dm-upgrade-1", "uid-reviewer", "open")
     # 062：升级路径同样落地 seed（7 状态 / 5 角色 / 14 条默认迁移）并回填默认值；
+    # 073（0.8.2 · #540）：再加第 8 个内置状态 assigned + 2 条边（16 条默认迁移）；
     # 存量 Issue 没有责任槽位 ⇒ 不伪造 issue_roles 行。
-    assert _row(db_path, "SELECT count(*) FROM workflow_statuses") == (7,)
+    assert _row(db_path, "SELECT count(*) FROM workflow_statuses") == (8,)
     assert _row(db_path, "SELECT count(*) FROM workflow_roles") == (5,)
-    assert _row(db_path, "SELECT count(*) FROM workflow_transitions") == (14,)
+    assert _row(db_path, "SELECT count(*) FROM workflow_transitions") == (16,)
     assert _row(
         db_path, "SELECT workflow_policy_key FROM issues WHERE id = 'iss-upgrade-1'"
     ) == ("default",)

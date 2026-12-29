@@ -13,8 +13,12 @@
    归档 / 撤回指派 / 再 claim 都不清空、不改写 first_owner；
 5. 读面 / 事件：Issue 详情投影 first_owner；``issue.first_owner_set`` 事件带
    ``first_owner_uid`` / ``first_owner_at_ms`` / ``task_id``，在 Issue 事件流里可读；
-6. 首次 claim **不改 Issue 状态**：不隐式 ``open -> in_progress`` —— 进入执行仍走显式
-   生命周期动作与主 Flow 守卫（裸写会绕过 ``primary_flow_required``）。
+6. 首次 claim **不改写** Issue 状态（First Owner 投影本身只写 assignee / first_owner 列）——
+   但 0.8.2 · #540 起，**同一个 claim 事务**里的任务聚合投影写手会把受管态
+   （``open`` / ``assigned``）的 Issue 推到 ``in_progress``（``issue.status_projected``）：
+   那是投影写入，不走 ``require_primary_flow``（该守卫只守 ``db.update_story_status``
+   这条 legacy 显式迁移路）；``reopen`` / 终态不被投影改动。
+   设计口径见 docs/design/work-item-status-and-roles.md §2.1 / §3.0.1 / §8.16。
 
 定向测试（不跑全量、不起网关）。
 """
@@ -256,8 +260,18 @@ def test_first_claim_on_unassigned_issue_sets_assignee_and_first_owner(world):
     assert row["assigned_at_ms"] == NOW_MS
     assert row["first_owner_uid"] == DEV
     assert row["first_owner_at_ms"] == NOW_MS
-    assert row["revision"] == before["revision"] + 1
-    assert row["status"] == "open", "首次 claim 不改 Issue 状态（不隐式 open -> in_progress）"
+    # revision +2（0.8.2 · #540）：First Owner 投影 +1，同一事务里的 Issue 状态投影 +1
+    assert row["revision"] == before["revision"] + 2
+    assert row["status"] == "in_progress", (
+        "0.8.2 · #540：claim ⇔ 任务 in_progress ⇒ Issue 按聚合同步投影到 in_progress"
+    )
+    projected = world.events(issue_id, "issue.status_projected")
+    assert len(projected) == 1
+    assert projected[0].payload["trigger"] == "claim"
+    assert (projected[0].payload["from_status"], projected[0].payload["to_status"]) == (
+        "open",
+        "in_progress",
+    )
 
     first = world.events(issue_id, "issue.first_owner_set")
     assert len(first) == 1
@@ -460,44 +474,59 @@ def test_each_issue_has_its_own_first_owner(world):
 # E. 守卫：不绕生命周期 / 主 Flow 守卫
 # ══════════════════════════════════════════════════════════════════════════
 
-def test_first_claim_without_primary_flow_does_not_enter_in_progress(world):
-    """无主 Flow 的 Issue：领取只写 first_owner / assignee，状态仍 ``open``。"""
+def test_first_claim_projects_in_progress_without_primary_flow(world):
+    """⚠️ 契约变更（0.8.2 · #540）：claim 同事务的 Issue 状态投影把 ``open`` 推到
+    ``in_progress``，**不走** ``primary_flow_required`` —— 投影不是人迁移，守卫只守
+    ``db.update_story_status`` 这条 legacy 显式迁移路（docs/design/work-item-status-and-roles.md
+    §3.0.1 / §8.16）。First Owner 投影本身仍只写 assignee / first_owner 列。
+    """
     issue_id = world.issue(flow="")
     assert flow_db.get_primary_flow(issue_id, conn=world.conn) is None
 
-    task_id = world.task_ids(issue_id)[0]
-    assert world.claim(DEV, task_id).ok
-
-    row = world.row(issue_id)
-    assert row["status"] == "open", "不隐式 open -> in_progress（不绕过 primary_flow_required）"
-    assert row["first_owner_uid"] == DEV
-    assert row["assignee"] == DEV
-
-    # 裸写状态仍被主 Flow 守卫拒绝：守卫没被绕开，也没被拆掉
+    # legacy 裸写状态仍被主 Flow 守卫拒绝：守卫没被绕开，也没被拆掉
     with pytest.raises(FlowBindingError) as excinfo:
         flow_db.update_story_status(issue_id, "in_progress")
     assert excinfo.value.code == "primary_flow_required"
     assert world.row(issue_id)["status"] == "open"
 
+    task_id = world.task_ids(issue_id)[0]
+    assert world.claim(DEV, task_id).ok
+
+    row = world.row(issue_id)
+    assert row["status"] == "in_progress", "任务进入执行态 ⇒ Issue 按聚合同步投影"
+    assert row["first_owner_uid"] == DEV
+    assert row["assignee"] == DEV
+    projected = world.events(issue_id, "issue.status_projected")
+    assert len(projected) == 1
+    assert projected[0].payload["trigger"] == "claim"
+    assert (projected[0].payload["from_status"], projected[0].payload["to_status"]) == (
+        "open",
+        "in_progress",
+    )
+
     # 显式 start（生命周期动作）照旧走权限判定：无关 developer 403
     started = commands.start(world.cred[DEV3], story_id=issue_id)
     assert not started.ok and started.http_status == 403
-    assert world.row(issue_id)["status"] == "open"
+    assert world.row(issue_id)["status"] == "in_progress"
 
 
-def test_first_claim_with_primary_flow_still_leaves_status_open(world):
-    """有主 Flow 也不在 claim 里推状态：进入 in_progress 必须由显式 start 发起。"""
+def test_first_claim_with_primary_flow_projects_in_progress(world):
+    """有主 Flow：claim 直接投影到 in_progress（0.8.2 · #540）⇒ 显式 start 退化为幂等 no-op。"""
     issue_id = world.issue(flow="coding-flow")
     assert flow_db.get_primary_flow(issue_id, conn=world.conn) is not None
     task_id = world.task_ids(issue_id)[0]
 
     assert world.claim(DEV, task_id).ok
-    assert world.row(issue_id)["status"] == "open"
+    assert world.row(issue_id)["status"] == "in_progress"
 
-    # 显式 lifecycle 动作才推进状态（current assignee 经 own 条件层）
+    # 已是目标态：start 200 + changed=false，不写库、不写事件（与 resolve 的幂等口径一致）
+    revision = world.row(issue_id)["revision"]
     started = commands.start(world.cred[DEV], story_id=issue_id)
     assert started.ok, started.to_dict()
+    assert started.data["changed"] is False
     assert world.row(issue_id)["status"] == "in_progress"
+    assert world.row(issue_id)["revision"] == revision
+    assert world.events(issue_id, "issue.started") == []
     assert world.row(issue_id)["first_owner_uid"] == DEV
 
 
@@ -520,7 +549,8 @@ def test_issue_detail_and_event_stream_expose_first_owner(world):
     assert detail["first_owner_uid"] == DEV
     assert detail["first_owner_at_ms"] == NOW_MS
     assert detail["assignee"] == DEV
-    assert detail["status"] == "open"
+    # 0.8.2 · #540：claim 同事务的 Issue 状态投影把 open → in_progress
+    assert detail["status"] == "in_progress"
 
     # 列表投影同口径
     listed = reads.list_issues(world.conn, PRJ, DEV)["items"]
@@ -585,7 +615,8 @@ def test_http_claim_then_detail_and_events_show_first_owner(api_world):
     assert detail.payload["first_owner_uid"] == "uid-ho"
     assert detail.payload["first_owner_at_ms"] > 0
     assert detail.payload["assignee"] == "uid-ho"
-    assert detail.payload["status"] == "open"
+    # 0.8.2 · #540：claim 同事务的 Issue 状态投影把 open → in_progress
+    assert detail.payload["status"] == "in_progress"
 
     events = api_world.get(f"/v1/issues/{story}/events", token=token)
     assert events.status == 200, events.payload

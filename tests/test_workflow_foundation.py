@@ -53,6 +53,7 @@ NEW_TABLES = (
 #: 内置状态：key -> (category, semantic)
 BUILTIN_STATUSES = {
     "open": ("todo", "open"),
+    "assigned": ("todo", "assigned"),
     "in_progress": ("in_progress", "in_progress"),
     "resolved": ("in_progress", "resolved"),
     "reviewed": ("in_progress", "reviewed"),
@@ -67,7 +68,9 @@ BUILTIN_ROLES = {"handler", "reviewer", "qa", "pm", "issue_owner"}
 #: transition_key -> (from_status, to_status, effect, allow_any_developer, require_reason)
 DEFAULT_TRANSITIONS = {
     "start_open": ("open", "in_progress", "start", 0, 0),
+    "start_assigned": ("assigned", "in_progress", "start", 0, 0),
     "resolve_open": ("open", "resolved", "resolve", 0, 0),
+    "resolve_assigned": ("assigned", "resolved", "resolve", 0, 0),
     "resolve_in_progress": ("in_progress", "resolved", "resolve", 0, 0),
     "start_reopen": ("reopen", "in_progress", "start", 0, 0),
     "resolve_reopen": ("reopen", "resolved", "resolve", 0, 0),
@@ -85,7 +88,9 @@ DEFAULT_TRANSITIONS = {
 #: 默认迁移权限矩阵（角色 OR 语义）
 DEFAULT_TRANSITION_ROLES = {
     "start_open": {"handler"},
+    "start_assigned": {"handler"},
     "resolve_open": {"handler"},
+    "resolve_assigned": {"handler"},
     "resolve_in_progress": {"handler"},
     "start_reopen": {"handler"},
     "resolve_reopen": {"handler"},
@@ -151,6 +156,7 @@ def _downgrade_to_pre_062(db_path) -> None:
         for table in NEW_TABLES:
             conn.execute(f"DROP TABLE {table}")
         conn.execute("DELETE FROM schema_flags WHERE name = 'workflow_foundation_v1'")
+        conn.execute("DELETE FROM schema_flags WHERE name = 'issue_assigned_status_v1'")
         conn.commit()
     finally:
         conn.close()
@@ -224,14 +230,14 @@ def test_fresh_db_seeds_builtin_statuses_roles_policy_and_matrix(tmp_path):
     assert flow_db.missing_runtime_schema(db_path)["missing_tables"] == []
     assert flow_db.missing_runtime_schema(db_path)["missing_columns"] == []
 
-    # 内置状态 7：semantic 同名、builtin=1、无删除标记
+    # 内置状态 8（含 0.8.2 · #540 的 assigned）：semantic 同名、builtin=1、无删除标记
     statuses = _rows(
         db_path,
         "SELECT key, category, semantic, builtin, deleted_at_ms, revision"
         " FROM workflow_statuses ORDER BY rowid",
     )
     assert {row[0] for row in statuses} == set(BUILTIN_STATUSES)
-    assert len(statuses) == 7
+    assert len(statuses) == 8
     for key, category, semantic, builtin, deleted_at_ms, revision in statuses:
         assert (category, semantic) == BUILTIN_STATUSES[key]
         assert builtin == 1
@@ -255,7 +261,7 @@ def test_fresh_db_seeds_builtin_statuses_roles_policy_and_matrix(tmp_path):
     )
     assert policies == [("default", "Default", "open", 1, 1)]
 
-    # 默认迁移矩阵：14 条边；any_developer 全部 0；reopen 类 require_reason=1
+    # 默认迁移矩阵：16 条边（含 073 的 start_assigned / resolve_assigned）；any_developer 全部 0；reopen 类 require_reason=1
     transitions = _rows(
         db_path,
         "SELECT transition_key, from_status, to_status, effect,"
@@ -264,7 +270,7 @@ def test_fresh_db_seeds_builtin_statuses_roles_policy_and_matrix(tmp_path):
     )
     actual = {row[0]: tuple(row[1:]) for row in transitions}
     assert actual == DEFAULT_TRANSITIONS
-    assert len(transitions) == 14
+    assert len(transitions) == 16
     assert all(row[4] == 0 for row in transitions)  # allow_any_developer 默认全关
     for row in transitions:
         if row[3] == "reopen":
@@ -347,9 +353,9 @@ def test_legacy_db_self_heals_and_backfills_without_touching_status(tmp_path):
     # 补列 + seed
     assert "workflow_policy_key" in {r[1] for r in _rows(db_path, "PRAGMA table_info(issues)")}
     assert "role_key" in {r[1] for r in _rows(db_path, "PRAGMA table_info(flow_tasks)")}
-    assert _rows(db_path, "SELECT count(*) FROM workflow_statuses") == [(7,)]
+    assert _rows(db_path, "SELECT count(*) FROM workflow_statuses") == [(8,)]
     assert _rows(db_path, "SELECT count(*) FROM workflow_roles") == [(5,)]
-    assert _rows(db_path, "SELECT count(*) FROM workflow_transitions") == [(14,)]
+    assert _rows(db_path, "SELECT count(*) FROM workflow_transitions") == [(16,)]
 
     # 既有 Issue / Task 回填默认值；issues.status 逐字不变
     assert _rows(
@@ -411,18 +417,19 @@ def test_second_ensure_schema_is_idempotent_and_preserves_custom_rows(tmp_path):
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("DELETE FROM schema_flags WHERE name = 'workflow_foundation_v1'")
+        conn.execute("DELETE FROM schema_flags WHERE name = 'issue_assigned_status_v1'")
         conn.commit()
     finally:
         conn.close()
     flow_db.ensure_schema(db_path)
 
     assert _rows(db_path, "SELECT label FROM workflow_statuses WHERE key='open'") == [("待处理",)]
-    assert _rows(db_path, "SELECT count(*) FROM workflow_statuses") == [(8,)]
+    assert _rows(db_path, "SELECT count(*) FROM workflow_statuses") == [(9,)]
     assert _rows(db_path, "SELECT business_line_key FROM workflow_roles WHERE key='tester'") == [("pay",)]
     assert _rows(db_path, "SELECT count(*) FROM workflow_roles") == [(6,)]
     assert _rows(db_path, "SELECT count(*) FROM workflow_policies") == [(2,)]
     assert _rows(db_path, "SELECT count(*) FROM issue_roles") == [(5,)]
-    assert _rows(db_path, "SELECT count(*) FROM workflow_transitions") == [(14,)]
+    assert _rows(db_path, "SELECT count(*) FROM workflow_transitions") == [(16,)]
 
 
 # ── ④ 迁移 062 自身幂等 / 升级窗口安全 ──────────────────────────────────
@@ -519,3 +526,234 @@ def test_existing_issue_lifecycle_is_unchanged_with_seeded_workflow_tables(tmp_p
     ]
     assert task_roles and set(task_roles) == {"handler"}
     conn.close()
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑥ 0.8.2 · #540 · Issue 层 assigned 状态（迁移 073 + 常量 + 语义字典）
+# ══════════════════════════════════════════════════════════════════════════
+
+MIGRATION_073 = MIGRATIONS / "073_issue_assigned_status.sql"
+
+
+def _apply_migration_073(db_path: str) -> None:
+    runner = MigrationRunner(db_path)
+    runner.ensure_schema_version_table()
+    pending = [m for m in runner.get_pending_migrations() if m.version == 73]
+    assert len(pending) == 1, pending
+    runner.apply(pending[0])
+
+
+def _strip_073(db_path: str) -> None:
+    """把库降到「073 之前」形态：撤掉 073 的三类 seed 行 + 运行时标记。"""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "DELETE FROM workflow_transition_roles"
+            " WHERE transition_key IN ('start_assigned', 'resolve_assigned')"
+        )
+        conn.execute(
+            "DELETE FROM workflow_transitions"
+            " WHERE transition_key IN ('start_assigned', 'resolve_assigned')"
+        )
+        conn.execute("DELETE FROM workflow_statuses WHERE key = 'assigned'")
+        conn.execute("DELETE FROM schema_flags WHERE name = 'issue_assigned_status_v1'")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_073_builtin_catalog_constants_match_seeded_rows(tmp_path):
+    """内置常量（不依赖库）与 fresh 库 seed 同一口径：8 状态 / 16 条边 / 2 条 handler 角色行。"""
+    from shepherd.flow import status_policy, workflow_config
+
+    assert "assigned" in workflow_config.BUILTIN_STATUS_KEYS
+    assert len(workflow_config.BUILTIN_STATUS_KEYS) == 8
+    builtin = status_policy._builtin_policy()
+    edges = {t.transition_key: (t.from_status, t.to_status, t.effect, t.roles) for t in builtin.transitions}
+    assert len(builtin.transitions) == 16
+    assert edges["start_assigned"] == ("assigned", "in_progress", "start", ("handler",))
+    assert edges["resolve_assigned"] == ("assigned", "resolved", "resolve", ("handler",))
+
+    db_path = str(tmp_path / "fresh-073.db")
+    flow_db.ensure_schema(db_path)
+    assert _rows(
+        db_path,
+        "SELECT builtin FROM workflow_statuses WHERE key = 'assigned'",
+    ) == [(1,)]
+    assert _rows(
+        db_path,
+        "SELECT transition_key, role_key FROM workflow_transition_roles"
+        " WHERE transition_key IN ('start_assigned', 'resolve_assigned') ORDER BY transition_key",
+    ) == [("resolve_assigned", "handler"), ("start_assigned", "handler")]
+
+
+def test_migration_073_backfills_and_is_idempotent(tmp_path):
+    db_path = str(tmp_path / "migrate73.db")
+    flow_db.ensure_schema(db_path)
+    _strip_073(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("INSERT INTO projects (id, name, project_key) VALUES ('prj-73', 'P73', 'P73')")
+        # i-open：#539 漏网的 open + assignee 任务 ⇒ 073 把任务扶正 + Issue 变 assigned
+        conn.execute(
+            "INSERT INTO issues (id, title, status, project_id) VALUES ('i-open', 'o', 'open', 'prj-73')"
+        )
+        conn.execute(
+            "INSERT INTO flow_phases (id, issue_id, title, sequence) VALUES ('ph-73a', 'i-open', 'P', 1)"
+        )
+        conn.execute(
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status, assignee)"
+            " VALUES ('tk-open', 'ph-73a', 'i-open', 'a', 1, 'open', 'u-a')"
+        )
+        # i-prog：open + in_progress 任务 ⇒ 迁移不猜执行态，Issue 保持 open
+        conn.execute(
+            "INSERT INTO issues (id, title, status, project_id) VALUES ('i-prog', 'p', 'open', 'prj-73')"
+        )
+        conn.execute(
+            "INSERT INTO flow_phases (id, issue_id, title, sequence) VALUES ('ph-73b', 'i-prog', 'P', 1)"
+        )
+        conn.execute(
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status)"
+            " VALUES ('tk-prog', 'ph-73b', 'i-prog', 'b', 1, 'in_progress')"
+        )
+        # i-plain：open + 无主任务 ⇒ 保持 open
+        conn.execute(
+            "INSERT INTO issues (id, title, status, project_id) VALUES ('i-plain', 'q', 'open', 'prj-73')"
+        )
+        conn.execute(
+            "INSERT INTO flow_phases (id, issue_id, title, sequence) VALUES ('ph-73c', 'i-plain', 'P', 1)"
+        )
+        conn.execute(
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status)"
+            " VALUES ('tk-plain', 'ph-73c', 'i-plain', 'c', 1, 'open')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _apply_migration_073(db_path)
+
+    assert _rows(db_path, "SELECT builtin FROM workflow_statuses WHERE key = 'assigned'") == [(1,)]
+    assert _rows(
+        db_path,
+        "SELECT transition_key, from_status, to_status, effect FROM workflow_transitions"
+        " WHERE transition_key IN ('start_assigned', 'resolve_assigned') ORDER BY transition_key",
+    ) == [
+        ("resolve_assigned", "assigned", "resolved", "resolve"),
+        ("start_assigned", "assigned", "in_progress", "start"),
+    ]
+    assert _rows(
+        db_path,
+        "SELECT transition_key, role_key FROM workflow_transition_roles"
+        " WHERE transition_key IN ('start_assigned', 'resolve_assigned') ORDER BY transition_key",
+    ) == [("resolve_assigned", "handler"), ("start_assigned", "handler")]
+    # 回填结果与 revision
+    assert _rows(db_path, "SELECT id, status, revision FROM issues ORDER BY id") == [
+        ("i-open", "assigned", 1),
+        ("i-plain", "open", 0),
+        ("i-prog", "open", 0),
+    ]
+    assert _rows(db_path, "SELECT id, status FROM flow_tasks ORDER BY id") == [
+        ("tk-open", "assigned"),
+        ("tk-plain", "open"),
+        ("tk-prog", "in_progress"),
+    ]
+    # 回填不发事件（迁移没有 actor）
+    assert _rows(
+        db_path, "SELECT count(*) FROM domain_events WHERE action = 'issue.status_projected'"
+    ) == [(0,)]
+
+    # 重放 073（删掉账本行）：幂等 —— 行数不变、revision 不再涨
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM schema_version WHERE version = 73")
+        conn.commit()
+    finally:
+        conn.close()
+    _apply_migration_073(db_path)
+    assert _rows(db_path, "SELECT id, status, revision FROM issues ORDER BY id") == [
+        ("i-open", "assigned", 1),
+        ("i-plain", "open", 0),
+        ("i-prog", "open", 0),
+    ]
+
+
+def test_runtime_self_heal_073_backfills_without_migration_runner(tmp_path):
+    """生产 flow.db 不跑 MigrationRunner：ensure_schema 的幂等自愈也要落地 073 的回填。"""
+    db_path = str(tmp_path / "selfheal73.db")
+    flow_db.ensure_schema(db_path)
+    _strip_073(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("INSERT INTO projects (id, name, project_key) VALUES ('prj-73', 'P73', 'P73')")
+        conn.execute(
+            "INSERT INTO issues (id, title, status, project_id) VALUES ('i-legacy', 'l', 'open', 'prj-73')"
+        )
+        conn.execute(
+            "INSERT INTO flow_phases (id, issue_id, title, sequence) VALUES ('ph-73', 'i-legacy', 'P', 1)"
+        )
+        conn.execute(
+            "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status, assignee)"
+            " VALUES ('tk-legacy', 'ph-73', 'i-legacy', 't', 1, 'open', 'u-a')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    flow_db.ensure_schema(db_path)
+
+    assert _rows(db_path, "SELECT status, revision FROM issues WHERE id = 'i-legacy'") == [
+        ("assigned", 1)
+    ]
+    assert _rows(db_path, "SELECT status FROM flow_tasks WHERE id = 'tk-legacy'") == [("assigned",)]
+    assert _rows(
+        db_path, "SELECT 1 FROM schema_flags WHERE name = 'issue_assigned_status_v1'"
+    ) == [(1,)]
+
+
+def test_status_semantics_story_dictionary_has_assigned():
+    from shepherd.api import status_semantics
+
+    story = status_semantics.RESOURCES["story"]["values"]
+    assert "assigned" in story
+    assert story["assigned"]["terminal"] is False
+    assert "assigned" in story["assigned"]["meaning"] or "分配" in story["assigned"]["meaning"]
+    assert status_semantics.SEMANTICS_VERSION == "2026-12-29"
+
+
+def test_540_projection_edge_keeps_default_policy_reachable(tmp_path):
+    """0.8.2 · #540：默认策略**没有** open → assigned 的人迁移边（投影写入）⇒
+    可达性 / 重绑资格判定必须把 ``status_policy.PROJECTION_EDGES`` 算进图里。
+
+    否则 ``assigned`` 在 default 里永远「不可达」：克隆 default 会 400
+    ``unreachable_status``，存量 ``assigned`` Issue 也无法重绑到任何策略
+    （``policy_status_nodes`` 不含它）。没引用 ``assigned`` 的策略不受投影边影响。
+    """
+    from shepherd.flow import status_policy, workflow_config
+
+    db_path = str(tmp_path / "proj-edge.db")
+    flow_db.ensure_schema(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        policy = status_policy.load_policy(conn, "default")
+        nodes = workflow_config.policy_status_nodes(policy)
+        assert "assigned" in nodes
+        assert set(workflow_config.BUILTIN_STATUS_KEYS) <= nodes
+        # 默认策略矩阵里确实**没有** open → assigned 这条人迁移边
+        assert not any(
+            t.from_status == "open" and t.to_status == "assigned" for t in policy.transitions
+        )
+        # 同一支可达性校验对 default 必须放行（克隆 / 改策略前置）
+        workflow_config.validate_reachability(
+            policy.initial_status, [t.to_dict() for t in policy.transitions]
+        )
+    finally:
+        conn.close()
+
+    # 没引用 assigned 的策略：投影边不生效（节点集不会被偷偷塞进 assigned）
+    short = workflow_config.reachable_statuses(
+        "open", [{"from_status": "open", "to_status": "in_progress"}]
+    )
+    assert short == {"open", "in_progress"}
+

@@ -968,7 +968,13 @@ paths:
           schema: {type: string}
         - name: status
           in: query
-          schema: {type: string, description: 原值透传，不做映射}
+          schema:
+            type: string
+            description: >-
+              原值透传，不做映射（等值过滤，空 = 不过滤）。取值含 `open` / `assigned` /
+              `in_progress` / `resolved` / `archived` 等当前写入状态，以及历史 `done`；
+              `assigned`（0.8.2 · #540）是 Task 聚合的投影态，`?status=assigned` 只含
+              「有已指派任务、无 in_progress 任务」的 Issue（`?status=open` 不含它们）。
         - name: type
           in: query
           schema: {type: string, enum: [story, bug], description: 按工作项类型过滤}
@@ -1052,6 +1058,10 @@ paths:
     post:
       tags: [delivery]
       summary: 建 Issue（工作项；type=story|bug）
+      description: >-
+        建工作项（0.8.2 · #540）：一次带 `assignee` 任务的创建会让 Issue 生来就是
+        `assigned`（投影按任务聚合直接落盘，201 响应体 `status` 即 `assigned`，任务行
+        同行落 `status='assigned'`）；没有已指派任务 ⇒ `open`。
       parameters:
         - name: projectId
           in: path
@@ -2842,8 +2852,11 @@ paths:
         `first_owner_uid` / `first_owner_at_ms`（不可变，只写一次），并在 Issue
         还没有 `assignee` 时顺带把 `assignee` 设成领取者（事件
         `issue.first_owner_set`，另发 `issue.assigned` 且 `authz_action=task:claim`）。
-        Issue 已有 `assignee` 时不覆盖。**不改 Issue `status`**（不隐式
-        `open -> in_progress`；进入执行仍走生命周期迁移接口与主 Flow 守卫）。
+        Issue 已有 `assignee` 时不覆盖。First Owner 投影本身不改 Issue `status`；
+        但同一事务里 Issue 状态按任务聚合投影（0.8.2 · #540）：`open` / `assigned`
+        的 Issue 在还有 Task 被领取时投影为 `in_progress`（`reopen` / `resolved` /
+        `reviewed` / `accepted` / `done` / `archived` 不动；投影不要求主 Flow，与显式
+        `/transitions/{actionKey}` 的 `primary_flow_required` 守卫分属两条路）。
         Issue 的经办人 / 第一责任人不阻断其他成员领取该 Issue 的其它 Task ——
         claim 冲突只看 Task 的 active claim 与租约。
       parameters:
@@ -2931,6 +2944,11 @@ paths:
     delete:
       tags: [claim]
       summary: 释放 / 撤回领取
+      description: >-
+        释放（或撤销 / 过期）后任务回到可领取态；同一事务按剩余任务聚合重投影 Issue 状态
+        （0.8.2 · #540）：无 `in_progress` 任务 ⇒ 仍有已指派任务为 `assigned`，否则
+        `open`（`in_progress` 的降级只在这条「放回待领」路径发生；终态 / `reopen` /
+        其它非受管状态不动）。
       parameters:
         - name: claimId
           in: path
@@ -3511,9 +3529,10 @@ paths:
           `reporter` / `developer` ⇒ 403；自动化主体（`automation:`）⇒ 403
           `automation_principal_denied` —— 自动化窄表里没有这个动作。
         - `reason` **必填**（缺 ⇒ 400 `reason_required`）。
-        - `target_status` 必须是项目当前有效状态目录里的 key（内置 7 个状态（不含
-          `archived`）+ 未软删自定义状态）⇒ 否则 400 `invalid_status`；`archived` 不是
-          状态目录项、永远不是纠错目标（归档 / 恢复走既有 archive / reopen 语义）。
+        - `target_status` 必须是项目当前有效状态目录里的 key（内置 8 个状态（不含
+          `archived`，含 0.8.2 · #540 的 `assigned`）+ 未软删自定义状态）⇒ 否则 400
+          `invalid_status`；`archived` 不是状态目录项、永远不是纠错目标（归档 / 恢复走
+          既有 archive / reopen 语义）。
         - 目标状态 == 当前状态 ⇒ 200 `changed=false`：不写库、不写事件、不前进快照。
         - 状态真的变化：`status = target_status`、`reopen_count += 1`（交付快照
           `cycle:N -> cycle:N+1`，旧 `skipped` / `pass` 结论不套到新状态上）、
@@ -3800,8 +3819,10 @@ paths:
         单值、只能由人类转让）；`assignee` 是**当前干活的人**（可换、可空）。
         本操作只改后者，绝不碰 `owner`。
 
-        不改 `status`：`open + assignee` 在读面派生为 `assigned`，
-        状态机仍归 `/transitions/{actionKey}` 推。事件 `issue.assigned` /
+        不改 `status`：`issues.assignee` 是**跟进人**，不驱动状态；Issue 状态机仍归
+        `/transitions/{actionKey}` 推。`assigned`（0.8.2 · #540）只由 Issue 的任务聚合
+        投影写入（见 Issue `status` 字段描述），与这里的 `assignee_uid` 无关。
+        事件 `issue.assigned` /
         `issue.unassigned` 落 `domain_events`，`assigner_uid` / `assigned_at_ms`
         同步写入（撤销时时间归零、`assigner_uid` 保留）。
 
@@ -3881,6 +3902,10 @@ paths:
         （有主未开工 = 已分配，与 `POST /v1/issues/{issueId}/tasks` 同源）；`to_uid=""`
         撤回时 `assigned` 回 `open`；`in_progress` / 其它终态不动（状态机仍归
         claim / release / verdict 推）。
+
+        **Issue 状态**（0.8.2 · #540）：同一事务按任务聚合重投影 —— 指派后
+        `open → assigned`；撤回到无主时（无其它已指派 / `in_progress` 任务）`assigned → open`；
+        不降级 `in_progress`，终态 / `reopen` 不动。
       parameters:
         - $ref: "#/components/parameters/TaskId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -3941,6 +3966,8 @@ paths:
           `DELETE /v1/claims/{claimId}` 再拒）；已过期的租约先落 `expired`，不挡拒绝。
         - 效果：`assignee=''`、`revision + 1`、写一条 `task.declined` 事件（payload 带 reason）；
           四态规则下 `assigned` 回 `open`（回到可领取），`in_progress` / 终态不动。
+        - Issue 状态（0.8.2 · #540）：同一事务按剩余任务聚合重投影（无其它已指派 /
+          `in_progress` 任务 ⇒ `assigned → open`；不降级 `in_progress`，终态 / `reopen` 不动）。
         - 拒绝**不删任何历史**：领取行、交付、验收、事件全部留账。
         - 拒绝后任务回到「无主可领取」：任何满足项目角色的主体都可 claim。
       parameters:
@@ -4004,6 +4031,9 @@ paths:
         - Task 编号走项目级 `task_key` 取号（同事务；`task_key_mode=off` ⇒ 空串）。
         - 事件 `task.appended`（payload 带 issue / task / phase / assignee / depends_on /
           issue_status_before / issue_reopened / authz_action）。
+        - Issue 状态（0.8.2 · #540）：`open` Issue 因带 `assignee` 的新 Task 投影为
+          `assigned`（无 `in_progress` 时按聚合为 `assigned` / `open`）；`reopen` / 终态不被
+          投影改写。
       parameters:
         - name: issueId
           in: path
@@ -4062,6 +4092,8 @@ paths:
         - 权限：`task:update_status`（maintainer）或 `task:cancel_own`
           （当前 Issue Assignee / 持有该 Issue 下任一活跃 Task claim 的 holder）。
         - 事件 `task.cancelled`（payload 带 reason / previous_status / revoked_claims）。
+        - Issue 状态（0.8.2 · #540）：同一事务按剩余任务聚合重投影（无 `in_progress` 任务
+          ⇒ 视剩余已指派任务为 `assigned` 或 `open`；终态 / `reopen` 不动）。
       parameters:
         - $ref: "#/components/parameters/TaskId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -4114,6 +4146,7 @@ paths:
           （当前 Issue Assignee / 持有该 Issue 下任一活跃 Task claim 的 holder）。
         - 事件 `task.refused`（payload 带 reason / evidence / previous_status /
           revoked_claims）。
+        - Issue 状态（0.8.2 · #540）：同一事务按剩余任务聚合重投影（同 `cancel`）。
       parameters:
         - $ref: "#/components/parameters/TaskId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -4175,7 +4208,9 @@ paths:
           `drop_dependencies=true` 时只删跨 Issue 的依赖边，并在事件里记
           `dropped_dependencies`）。
         - **一致性**：同事务更新 `flow_progress_log.issue_id` 副本；`agent_branches.issue_id`
-          是来源快照，不改；源 Issue 状态 / revision 不变（移走最后一个 Task 也不自动收口）。
+          是来源快照，不改。源 Issue 不自动收口（移走最后一个 Task 不触发 Issue resolve）；
+          但源 / 目标两侧都按剩余任务聚合重投影状态（0.8.2 · #540；源侧允许
+          `in_progress → assigned/open` 降级），并各写一条 `issue.status_projected`。
         - **幂等 / 版本**：`Idempotency-Key` 必填；`If-Match: "rev=N"` 可选，给了且与当前
           Task revision 不符 ⇒ 409 `version_conflict`；同值（同 Issue 同 Phase）⇒ 200
           `changed=false`（不涨 revision、不写事件）。
@@ -4319,6 +4354,8 @@ paths:
         - **不**新增 `acceptance_required` 开关；不替代 Issue 级 Review / QA 与
           `resolved -> done` 完成确认。旧 delivery / acceptance 路径仅为**可选证据链**，
           不是 Task 验收层。
+        - Issue 状态（0.8.2 · #540）：只对 `open` / `assigned` 的 Issue 按任务聚合重投影，
+          **不降级** `in_progress`（等自动 / 手动 resolve）；终态 / `reopen` 不动。
       parameters:
         - $ref: "#/components/parameters/TaskId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -7021,7 +7058,7 @@ paths:
       description: >-
         全局配置**读面**（任意已认证调用者；配置是全局公共目录，不是某个项目的数据）。
         返回状态目录、Issue 角色目录、角色预设与迁移策略（各带 `builtin` 标记）。
-        策略/状态表缺失的老库 ⇒ 回落内置 7 状态 / 5 角色 / 内置默认策略。
+        策略/状态表缺失的老库 ⇒ 回落内置 8 状态（含 0.8.2 · #540 的 `assigned`）/ 5 角色 / 内置默认策略。
       responses:
         "200":
           description: ok
@@ -7506,7 +7543,8 @@ paths:
       tags: [lifecycle]
       summary: 新增自定义工作流状态（maintainer / owner；0.6.0 · #407 M1c）
       description: >-
-        新增**自定义**中间状态（`builtin=false`，`semantic=""`）。内置 7 状态 key 保留，
+        新增**自定义**中间状态（`builtin=false`，`semantic=""`）。内置 8 状态 key 保留
+        （含 0.8.2 · #540 的 `assigned`），
         不可重建（400 `invalid_workflow_config` / `details.reason=builtin_status_immutable`）。
         key 形态 `^[a-z][a-z0-9_]{1,39}$`；`category` ∈ `todo` / `in_progress`
         （`done` 不开放给自定义状态）。权限 `workflow:manage` = maintainer / owner
@@ -10216,10 +10254,15 @@ components:
         status:
           type: string
           description: >-
-            原值透传。`open` / `in_progress` / `resolved` / `archived` 为当前写入取值；
-            `done` 是历史值（读侧仍当完成态，不再有新写入）。**执行完成收口在 `resolved`**
-            （Task 全完成 + 必需联调 Gate 全 `pass`）；`resolved -> done` 属生命周期完成
-            确认，尚未落地。
+            原值透传。`open` / `assigned` / `in_progress` / `resolved` / `archived` 为当前
+            写入取值；`done` 是历史值（读侧仍当完成态，不再有新写入）。**执行完成收口在
+            `resolved`**（Task 全完成 + 必需联调 Gate 全 `pass`）；`resolved -> done` 属
+            生命周期完成确认，尚未落地。`assigned`（0.8.2 · #540）是 Task 聚合的**投影态**
+            （有已指派任务且无 `in_progress` 任务 =「有主、未开工」）：由服务端投影写手随
+            任务指派 / 领取 / 释放 / 移动 / 收口自动维护（`open ↔ assigned ↔ in_progress`，
+            `in_progress > assigned > open`），**不是**人类手工迁移的边，也不由
+            `issues.assignee`（跟进人）驱动；不在受管态的 Issue（`resolved` / `reviewed` /
+            `accepted` / `done` / `reopen` / `archived`）不被投影改写。
         revision: {type: integer}
         story_owner: {type: string, description: 派发权归属，与项目 owner 角色无关}
         assignee: {type: string}

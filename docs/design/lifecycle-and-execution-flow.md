@@ -462,7 +462,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
 - `resolved` / `reviewed` / `accepted` 分别等待 Review / QA / 完成确认；返工后旧快照的 `pass` 失效，重新按顺序过门。
 - PR 是 Issue 级集成产物，不是 Task / Flow 步骤 / 门禁状态：`resolved` 时 ready，Review 通过后合并，QA 验证合并后的集成产物 / staging；默认一个 Issue 一个集成 PR，可多 PR；PR 级 review 不能替代 Issue 级门禁。
 - 项目级 `review_required` / `qa_required` 默认关闭；Issue 级 `inherit` / `require` / `skip`；已通过 / 已跳过的门禁不回溯；`skip` 记 `skipped` 且不进入对应 pass 状态；状态只表示最后通过的 Gate；策略变更写事件。
-- First Owner：首个领取该 Issue 任意 Task 的人写 `first_owner_uid` / `first_owner_at_ms`（不可变）；Issue 无 assignee 时自动写 assignee；改派不改第一责任人；不阻断其他 Task claim；不改 Issue 状态；不是 `ROLE_ORDER` 角色，不授予权限。
+- First Owner：首个领取该 Issue 任意 Task 的人写 `first_owner_uid` / `first_owner_at_ms`（不可变）；Issue 无 assignee 时自动写 assignee；改派不改第一责任人；不阻断其他 Task claim；不改 Issue 状态（0.8.2 · #540 起同一 claim 事务里的任务聚合投影另由投影写手写入 `in_progress`，见 [工作项状态与角色](work-item-status-and-roles.md) §8.16）；不是 `ROLE_ORDER` 角色，不授予权限。
 - 需求样例中的 `需求验收` 落成 Flow 的联调验收阶段；最终完成确认（0.4.0 门禁生效时在 `accepted` 之后）仍由 Lifecycle 完成。
 - Flow 不能写 Issue `done`，也不能定义最终完成确认人；联调验收人只是 Flow 角色。最终完成确认只由 Lifecycle 迁移完成。
 - 现有 15 个 Flow 全部注册为执行 Flow；不新增 15 套生命周期。

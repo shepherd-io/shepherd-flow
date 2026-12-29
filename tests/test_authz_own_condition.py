@@ -100,6 +100,16 @@ class World:
         assert result.ok and result.http_status == 201, result.to_dict()
         return str(result.data["claim_id"])
 
+    def reopen(self, issue_id: str) -> None:
+        """把 Issue 置为 ``reopen``。
+
+        0.8.2 · #540 的 Issue 状态投影只写 ``open`` / ``assigned`` / ``in_progress``；
+        ``reopen`` 不在受管态里，claim 后仍是 ``reopen`` ⇒ 显式 ``start`` 还是真实迁移，
+        可以测「活跃 claim 经 ``issue:start_own`` 通道」这条路径。
+        """
+        self.conn.execute("UPDATE issues SET status = 'reopen' WHERE id = ?", (issue_id,))
+        self.conn.commit()
+
     def expire(self, task_id: str) -> None:
         self.conn.execute(
             "UPDATE task_claims SET lease_expires_at_ms = 1 "
@@ -296,12 +306,22 @@ def test_own_condition_fails_closed_on_unknown_action_missing_issue_and_wrong_pr
 # ══════════════════════════════════════════════════════════════════════════
 
 def test_developer_with_active_claim_can_start_own_issue(world):
+    """活跃 claim 持有者经 ``issue:start_own`` 通道 start 自己的 Issue。
+
+    ⚠️ 契约变更（0.8.2 · #540）：``claim`` 同事务的 Issue 状态投影已把受管态
+    （``open`` / ``assigned``）的 Issue 推到 ``in_progress`` ⇒ 受管态上再 start 只是幂等
+    no-op（``changed=false``、不写 ``issue.started``）。claim-own 通道的 ``start`` 在
+    ``reopen`` 上仍是真实迁移（投影不碰 ``reopen``）——本用例从那里验证该通道。
+    """
     issue_id = world.issue()
+    world.reopen(issue_id)
     world.claim(DEV, world.task_of(issue_id))
+    assert world.row(issue_id)["status"] == "reopen", "投影不碰 reopen"
 
     result = world.start(DEV, issue_id)
     assert result.ok, result.to_dict()
     assert result.data["status"] == "in_progress"
+    assert result.data["changed"] is True
     assert world.row(issue_id)["status"] == "in_progress"
 
     started = world.events(issue_id, "issue.started")
@@ -335,10 +355,13 @@ def test_developer_without_claim_is_denied_and_nothing_changes(world):
 def test_other_developers_claim_does_not_authorize_start(world):
     issue_id = world.issue()
     world.claim(DEV2, world.task_of(issue_id))
+    # 0.8.2 · #540：别人 claim 的同一事务把 Issue 投影到 in_progress（无 issue.started 事件）
+    assert world.row(issue_id)["status"] == "in_progress"
 
     result = world.start(DEV, issue_id)
     assert not result.ok and result.http_status == 403
-    assert world.row(issue_id)["status"] == "open"
+    assert world.row(issue_id)["status"] == "in_progress"
+    assert world.events(issue_id, "issue.started") == []
 
 
 def test_expired_claim_does_not_authorize_start(world):
@@ -347,11 +370,14 @@ def test_expired_claim_does_not_authorize_start(world):
     world.conn.commit()
     task_id = world.task_of(issue_id)
     world.claim(DEV, task_id)
+    # 0.8.2 · #540：claim 已把 Issue 投影到 in_progress；租约过期是惰性判定（只在下一个
+    # 投影触发点才回落），所以此刻状态仍是 in_progress，与「无权 start」不矛盾。
     world.expire(task_id)
 
     result = world.start(DEV, issue_id)
     assert not result.ok and result.http_status == 403
-    assert world.row(issue_id)["status"] == "open"
+    assert world.row(issue_id)["status"] == "in_progress"
+    assert world.events(issue_id, "issue.started") == []
 
 
 def test_claim_on_other_issue_does_not_authorize_start(world):
@@ -414,7 +440,9 @@ def test_developer_without_claim_cannot_resolve(world):
 
     result = world.complete(DEV, issue_id)
     assert not result.ok and result.http_status == 403
-    assert world.row(issue_id)["status"] == "in_progress"
+    # 0.8.2 · #540：release_claim 是「放回待领」类触发（allow_downgrade）⇒ 唯一 claim
+    # 释放后没有 in_progress / assigned 任务，Issue 按聚合降回 open。
+    assert world.row(issue_id)["status"] == "open"
 
 
 def test_resolve_own_still_enforces_resolution_guard(world):
@@ -556,6 +584,7 @@ def test_developer_with_default_grants_only_can_start_via_own_condition(world):
         "agent-d", key_label="k-d", authz_revision=1, owner_uid=OWNER
     )
     issue_id = world.issue()
+    world.reopen(issue_id)  # 0.8.2 · #540：受管态上 claim 已直接投影 in_progress，start 无迁移可做
     task_id = world.task_of(issue_id)
     claimed = commands.claim(cred, task_id=task_id, lease_seconds=120)
     assert claimed.ok, claimed.to_dict()
@@ -563,6 +592,7 @@ def test_developer_with_default_grants_only_can_start_via_own_condition(world):
     started = commands.start(cred, story_id=issue_id)
     assert started.ok, started.to_dict()
     assert started.data["status"] == "in_progress"
+    assert started.data["changed"] is True
     assert world.events(issue_id, "issue.started")[0].payload["authz_action"] == (
         "issue:start_own"
     )
@@ -584,6 +614,7 @@ def test_maintainer_without_high_tier_grant_can_use_own_channel_with_claim(world
         "agent-m2", key_label="k-m2", authz_revision=1, owner_uid=OWNER
     )
     issue_id = world.issue()
+    world.reopen(issue_id)  # 0.8.2 · #540：claim 后 Issue 留在 reopen ⇒ start 仍走 own 通道
     task_id = world.task_of(issue_id)
     claimed = commands.claim(cred, task_id=task_id, lease_seconds=120)
     assert claimed.ok, claimed.to_dict()
@@ -591,6 +622,7 @@ def test_maintainer_without_high_tier_grant_can_use_own_channel_with_claim(world
     started = commands.start(cred, story_id=issue_id)
     assert started.ok, started.to_dict()
     assert started.data["status"] == "in_progress"
+    assert started.data["changed"] is True
     assert world.events(issue_id, "issue.started")[0].payload["authz_action"] == (
         "issue:start_own"
     )
@@ -605,16 +637,18 @@ def test_owner_role_without_high_tier_grant_can_use_own_channel_with_claim(world
         "agent-o2", key_label="k-o2", authz_revision=1, owner_uid=OWNER
     )
     issue_id = world.issue()
+    world.reopen(issue_id)  # 0.8.2 · #540：claim 后 Issue 留在 reopen ⇒ start 仍走 own 通道
     task_id = world.task_of(issue_id)
     claimed = commands.claim(cred, task_id=task_id, lease_seconds=120)
     assert claimed.ok, claimed.to_dict()
 
     started = commands.start(cred, story_id=issue_id)
     assert started.ok, started.to_dict()
+    assert started.data["status"] == "in_progress"
+    assert started.data["changed"] is True
     assert world.events(issue_id, "issue.started")[0].payload["authz_action"] == (
         "issue:start_own"
     )
-
 
 def test_maintainer_without_grant_and_without_claim_is_still_denied(world):
     """层级放宽只放宽「角色够不够格进 own 通道」—— 条件层照旧把关。

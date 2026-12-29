@@ -252,6 +252,12 @@ ISSUE_STATUS_WRITERS: set[tuple[str, str]] = {
     #    domain_events（issue.status_corrected）不写 issue_gate_results、不伪造门禁结论；
     #    状态真变化时同语句 reopen_count += 1（交付快照前进 cycle:N -> N+1）。
     ("flow/lifecycle_actions.py", "correct_status"),
+    # 0.8.2 · #540 · Issue 层 ``assigned`` 状态的唯一投影写手（**不是用户迁移**）：
+    # 只写 open ↔ assigned 与 open/assigned → in_progress（in_progress 的降级必须显式
+    # ``allow_downgrade_from_in_progress=True``，只由「放回待领」类触发传）；写库自带
+    # ``AND status = ? AND revision = ?`` 乐观条件；不要求主 Flow（``require_primary_flow``
+    # 只守 ``db.update_story_status`` 那条 legacy 路）。
+    ("flow/commands.py", "_project_issue_status"),
 }
 
 _ISSUE_STATUS_SQL = re.compile(r"UPDATE issues SET status\s*=")
@@ -279,6 +285,19 @@ def test_issue_status_writers_match_registry():
         f"未登记的 issues.status 写入口: {sorted(seen - ISSUE_STATUS_WRITERS)}；"
         f"登记但已不存在: {sorted(ISSUE_STATUS_WRITERS - seen)}"
     )
+
+
+def test_540_projection_writer_is_registered_and_guard_catches_drift():
+    """0.8.2 · #540 · 反证：投影写手在源码里存在且已登记；拿掉登记项时守卫判据必红。"""
+    seen: set[tuple[str, str]] = set()
+    for path in sorted(SRC.rglob("*.py")):
+        for fn in _writers(path):
+            seen.add((path.relative_to(SRC).as_posix(), fn))
+    entry = ("flow/commands.py", "_project_issue_status")
+    assert entry in seen  # 源码里确实有这个写手
+    assert seen == ISSUE_STATUS_WRITERS  # 已登记 ⇒ 守卫绿
+    unregistered = ISSUE_STATUS_WRITERS - {entry}
+    assert seen != unregistered  # 未登记 ⇒ 守卫判据（seen == registry）必红
 
 
 def test_execution_state_writers_are_guarded():

@@ -209,6 +209,7 @@ def test_catalog_defaults_for_any_authenticated_caller(world: World):
     payload = response.payload
     assert [s["key"] for s in payload["statuses"]] == [
         "open",
+        "assigned",
         "in_progress",
         "resolved",
         "reviewed",
@@ -230,7 +231,7 @@ def test_catalog_defaults_for_any_authenticated_caller(world: World):
     default = payload["policies"][0]
     assert default["builtin"] is True
     assert default["initial_status"] == "open"
-    assert len(default["transitions"]) == 14
+    assert len(default["transitions"]) == 16
 
 
 def test_catalog_requires_authentication(world: World):
