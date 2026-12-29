@@ -304,12 +304,20 @@ def _parse_args():
     )
     cron_renew.add_argument("job_id", help="Job ID")
     cron_renew.add_argument(
-        "--kind", choices=("extend", "persistent"), default="extend",
-        help="续期种类：extend 追加执行次数 / persistent 持久排班（无上限，带复核日期）",
+        "--kind", choices=("extend", "persistent", "until"), default="extend",
+        help="续期种类：extend 追加执行次数 / persistent 持久排班（无上限，带复核日期）"
+             " / until 推后时间上限（需 --until）",
     )
     cron_renew.add_argument(
         "--add-runs", dest="add_runs", type=int, default=None,
         help="追加执行次数（kind=extend 必填，正整数）",
+    )
+    cron_renew.add_argument(
+        "--until", default=None,
+        help=(
+            "新的时间上限（kind=until 必填；绝对值，必须严格晚于当前 until；"
+            "YYYY-MM-DD ⇒ 当天 23:59:59，或 YYYY-MM-DD HH:MM[:SS]，本地朴素时间）"
+        ),
     )
     cron_renew.add_argument(
         "--review-days", dest="review_days", type=int, default=None,
@@ -1449,6 +1457,7 @@ def _handle_cron(args) -> int:
                 f"next={job['next_run_at'] or 'N/A':19s} "
                 f"runs={job['run_count'] or 0} fails={job['fail_count'] or 0}{running} "
                 f"remaining={rem_txt} stops={job.get('stop_reason') or '-'} "
+                f"until={job.get('until') or '-'} "
                 f"run_id={last_run_id}"
             )
         return 0
@@ -1467,6 +1476,9 @@ def _handle_cron(args) -> int:
         print(
             f"  {'est_exhaustion':16s} {limits.estimated_exhaustion_at(job) or ''}"
         )
+        view = limits.limit_view(job)
+        print(f"  {'estimated_stop_at':16s} {view['estimated_stop_at'] or ''}")
+        print(f"  {'stop_basis':16s} {view['stop_basis'] or ''}")
         grants = limits.list_grants(job["id"])
         print(f"  {'grants':16s} {len(grants)}")
         for g in grants:
@@ -1474,6 +1486,7 @@ def _handle_cron(args) -> int:
             print(
                 f"    {g['id']} {g['kind']:10s} {g['status']:8s} request={g['request_id']} "
                 f"added={g.get('added_runs') if g.get('added_runs') is not None else '-'} "
+                f"new_until={g.get('new_until') or '-'} "
                 f"review_at={g.get('review_at') or '-'}{review_due} "
                 f"by={g.get('approved_by_name') or g.get('approved_by') or '-'} "
                 f"revoked={g.get('revoked_at') or '-'}"
@@ -1679,13 +1692,15 @@ def _handle_cron(args) -> int:
         return 0
 
     if action == "renew":
-        # 人类续期入口（#120）：人就是批准人 → 直接落地，并把批准记录写进 cron_grants
+        # 人类续期入口（#120 / #521）：人就是批准人 → 直接落地，并把批准记录写进 cron_grants
         job = cron_mod.get_job(args.job_id)
         if job is None:
             print(f"Error: cron job not found: {args.job_id}", file=sys.stderr)
             return 1
         kind = args.kind
         add_runs = getattr(args, "add_runs", None)
+        until_raw = getattr(args, "until", None)
+        new_until: str | None = None
         if kind == limits.GRANT_EXTEND:
             if add_runs is None or add_runs <= 0:
                 print(
@@ -1693,8 +1708,46 @@ def _handle_cron(args) -> int:
                     file=sys.stderr,
                 )
                 return 2
-        elif add_runs is not None:
-            print("Error: --add-runs only applies to --kind extend", file=sys.stderr)
+            if until_raw is not None:
+                print("Error: --until only applies to --kind until", file=sys.stderr)
+                return 2
+        elif kind == limits.GRANT_UNTIL:
+            if add_runs is not None:
+                print("Error: --add-runs only applies to --kind extend", file=sys.stderr)
+                return 2
+            if until_raw is None or not str(until_raw).strip():
+                print("Error: --until is required for --kind until", file=sys.stderr)
+                return 2
+            current_until = job.get("until")
+            if not current_until:
+                print(
+                    f"Error: cron job {args.job_id} has no time bound to renew "
+                    "(set one first with `shepherd cron update --until`)",
+                    file=sys.stderr,
+                )
+                return 2
+            from .cron import time_bounds
+
+            try:
+                new_until = time_bounds.normalize_until(until_raw)
+                if new_until is None:
+                    raise time_bounds.UntilError(
+                        time_bounds.CODE_INVALID,
+                        f"until 非法 · invalid until: {until_raw!r}",
+                    )
+                time_bounds.ensure_future(new_until)
+            except time_bounds.UntilError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            if new_until <= str(current_until):
+                print(
+                    f"Error: --until must be strictly later than the current until "
+                    f"({current_until})",
+                    file=sys.stderr,
+                )
+                return 2
+        elif until_raw is not None:
+            print("Error: --until only applies to --kind until", file=sys.stderr)
             return 2
         review_days = args.review_days if args.review_days is not None else limits.REVIEW_DAYS_DEFAULT
         if review_days <= 0 or review_days > limits.REVIEW_DAYS_MAX:
@@ -1709,6 +1762,7 @@ def _handle_cron(args) -> int:
         try:
             grant, created = limits.claim_request(
                 job_id=args.job_id, request_id=rid, kind=kind, added_runs=add_runs,
+                new_until=new_until,
                 review_days=review_days, review_at=limits.review_date(review_days),
                 requested_by=by, requested_reason=args.reason or "",
             )
@@ -1726,14 +1780,28 @@ def _handle_cron(args) -> int:
             return 2
         fresh = (applied or {}).get("job") or {}
         grant = (applied or {}).get("grant") or grant
-        print(
-            f"Renewed cron job {args.job_id} (grant={grant['id']}, request_id={rid}, "
-            f"kind={grant['kind']}): max_runs={fresh.get('max_runs')} "
-            f"status={fresh.get('status')} review_at={grant.get('review_at')} "
-            f"by={by}"
-        )
+        if kind == limits.GRANT_UNTIL:
+            print(
+                f"Renewed cron job {args.job_id} (grant={grant['id']}, request_id={rid}, "
+                f"kind=until): until={fresh.get('until')} "
+                f"(was {grant.get('previous_until') or '-'}) "
+                f"status={fresh.get('status')} review_at={grant.get('review_at')} "
+                f"by={by}"
+            )
+        else:
+            print(
+                f"Renewed cron job {args.job_id} (grant={grant['id']}, request_id={rid}, "
+                f"kind={grant['kind']}): max_runs={fresh.get('max_runs')} "
+                f"status={fresh.get('status')} review_at={grant.get('review_at')} "
+                f"by={by}"
+            )
         if (applied or {}).get("reactivated"):
             print(f"  job reactivated · 已恢复调度: next run {fresh.get('next_run_at')}")
+        elif str(fresh.get("status") or "") != "active":
+            print(
+                f"  job stays {fresh.get('status')} "
+                f"(stop_reason={fresh.get('stop_reason') or '-'})"
+            )
         return 0
 
     if action == "revoke":
@@ -1746,10 +1814,12 @@ def _handle_cron(args) -> int:
         job = out["job"]
         print(
             f"Revoked grant {args.grant_id} (job {job['id']}): max_runs={job.get('max_runs')} "
-            f"status={job.get('status')} stop_reason={job.get('stop_reason') or '-'}"
+            f"until={job.get('until') or '-'} status={job.get('status')} "
+            f"stop_reason={job.get('stop_reason') or '-'}"
         )
         if out.get("stopped"):
-            print("  job stopped: run allowance re-capped below run_count (stop_reason=grant_revoked)")
+            stop_reason = job.get("stop_reason") or out.get("stop_reason") or "-"
+            print(f"  job stopped: stop_reason={stop_reason}")
         return 0
 
     if action == "grants":
@@ -1762,6 +1832,8 @@ def _handle_cron(args) -> int:
                 f"  {g['id']}  job={g['job_id']}  {g['kind']:10s} {g['status']:8s} "
                 f"request={g['request_id']}  added={g.get('added_runs')} "
                 f"prev={g.get('previous_max_runs')} new={g.get('new_max_runs')} "
+                f"prev_until={g.get('previous_until') or '-'} "
+                f"new_until={g.get('new_until') or '-'} "
                 f"review_at={g.get('review_at')}  by={g.get('approved_by') or '-'} "
                 f"at={g.get('approved_at') or '-'}  revoked={g.get('revoked_at') or '-'}"
             )

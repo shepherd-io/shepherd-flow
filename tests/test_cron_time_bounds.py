@@ -20,15 +20,18 @@ import logging
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
+from shepherd import cli
 from shepherd.cron import delivery as D
 from shepherd.cron import limits as L
 from shepherd.cron import scheduler as S
 from shepherd.cron import storage as ST
 from shepherd.cron import time_bounds as TB
+from shepherd.cron.executor import CRON_CONTEXT_ENV
 from shepherd.migration_runner import Migration, MigrationRunner
 from shepherd.tools import cron_tool as C
 
@@ -997,3 +1000,493 @@ class TestRunOnceIgnoresExpiry:
         fresh = _job(job_id)
         assert fresh["status"] == "disabled" and fresh["stop_reason"] == L.STOP_EXPIRED
         assert notified == []            # 已停用任务人工触发：不重复发到期通知
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# §5.2–§5.4 / §6 / §十一 M3 · renew kind=until · revoke 重算 · CLI / 展示面
+# T17–T22 + A18
+# ══════════════════════════════════════════════════════════════════════════
+
+#: 审批卡决策人 ``ou_user`` 在身份账本里的 uid（#405 契约：cron_grants.approved_by
+#: 与审计 changed_by='human:<uid>' 写规范人类 uid，不是渠道键）。
+APPROVER_UID = "0000000000000042"
+
+
+class _ApprovalAdapter:
+    """最小审批适配器替身（记录出站审批卡，不真发飞书）."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple] = []
+
+    async def send_approval_request(self, chat_id, req):
+        self.sent.append((chat_id, req))
+        return True
+
+    async def send_approval_resolved(self, chat_id, req):
+        pass
+
+
+@pytest.fixture
+def approval(monkeypatch, tmp_path):
+    """真审批引擎 + 替身适配器 + 身份账本（ou_user → APPROVER_UID）."""
+    from shepherd.approval.engine import ApprovalEngine
+    from shepherd.identity_store import IdentityStore
+
+    monkeypatch.delenv(CRON_CONTEXT_ENV, raising=False)
+    identity_path = str(tmp_path / "identity.db")
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", identity_path)
+    with IdentityStore(identity_path) as store:
+        store.create_identity("human", uid=APPROVER_UID, handle="renew-approver")
+        store.bind("feishu", "open_id", "ou_user", APPROVER_UID)
+    engine = ApprovalEngine(db_path=str(tmp_path / "approval.db"))
+    adapter = _ApprovalAdapter()
+    monkeypatch.setattr(C, "_engine", engine)
+    monkeypatch.setattr(C, "_adapter", adapter)
+    monkeypatch.setattr(C, "_chat_id", "oc_owner")
+    monkeypatch.setattr(C, "_agent_profile", CALLER)
+    return SimpleNamespace(engine=engine, adapter=adapter)
+
+
+async def _wait_approval_card(adapter) -> str:
+    for _ in range(200):
+        if adapter.sent:
+            return adapter.sent[0][1].id
+        await asyncio.sleep(0.01)
+    raise AssertionError("approval card was not sent")
+
+
+async def _approve_renew(task, approval, decision: str = "approve") -> dict:
+    approval_id = await _wait_approval_card(approval.adapter)
+    approval.adapter.sent.clear()
+    await approval.engine.resolve(approval_id, decision, decided_by="ou_user")
+    out = await task
+    out["approval_id"] = approval_id
+    return out
+
+
+def _stop_as(job_id: str, stop_reason: str) -> None:
+    """把任务拨成「disabled + 指定 stop_reason」（模拟到期 / 耗尽后的落点）."""
+    with S._tx() as conn:
+        conn.execute(
+            "UPDATE cron_jobs SET status = 'disabled', stop_reason = ? WHERE id = ?",
+            (stop_reason, job_id),
+        )
+
+
+class TestRenewUntil:
+
+    async def test_t17_approve_pushes_until_records_grant_and_audits(self, approval):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        task = asyncio.create_task(_call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-until-1", reason="work continues",
+        ))
+        out = await _approve_renew(task, approval)
+        assert out["status"] == "renewed", out
+
+        job = _job(job_id)
+        assert job["until"] == "2027-06-30 23:59:59"
+        assert job["base_until"] == "2027-03-31 23:59:59"   # 基线不动
+        assert job["status"] == "active" and job["max_runs"] == 5
+
+        grant = out["grant"]
+        assert grant["kind"] == "until" and grant["status"] == "active"
+        assert grant["previous_until"] == "2027-03-31 23:59:59"
+        assert grant["new_until"] == "2027-06-30 23:59:59"
+        assert grant["added_runs"] is None and grant["new_max_runs"] is None
+        assert grant["approved_by"] == APPROVER_UID
+        req = approval.engine.get(out["approval_id"])
+        assert req.action == "cron.renew" and req.risk_level == "P0"
+
+        audits = [a for a in S.audit_trail(job_id) if a["field"] == "until"]
+        assert audits and audits[0]["old_value"] == "2027-03-31 23:59:59"
+        assert audits[0]["new_value"] == "2027-06-30 23:59:59"
+        assert audits[0]["changed_by"] == f"human:{APPROVER_UID}"
+
+    async def test_t17_expired_job_is_reactivated_by_later_until(self, approval):
+        job_id = await _create(max_runs=5)
+        _set_until(job_id, "2026-01-02 00:00:00")
+        _stop_as(job_id, L.STOP_EXPIRED)
+        task = asyncio.create_task(_call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-until-revive",
+        ))
+        out = await _approve_renew(task, approval)
+        assert out["status"] == "renewed" and out["reactivated"] is True
+        fresh = _job(job_id)
+        assert fresh["status"] == "active" and fresh["stop_reason"] is None
+        assert fresh["next_run_at"]
+        assert fresh["until"] == "2027-06-30 23:59:59"
+        assert fresh["base_until"] == "2026-01-02 00:00:00"   # base 不动
+        assert fresh["max_runs"] == 5 and fresh["run_count"] == 0
+
+    async def test_renew_until_requires_an_existing_bound(self, approval):
+        job_id = await _create(max_runs=5)          # 没有 until
+        out = await _call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-until-nobound",
+        )
+        assert out["status"] == "rejected"
+        assert out["error"] == "renew_until_no_bound"
+        assert L.list_grants(job_id) == []
+        assert approval.adapter.sent == []
+        assert _job(job_id)["until"] is None
+
+    async def test_renew_until_without_until_argument_is_invalid(self, approval):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        out = await _call(
+            action="renew", job_id=job_id, kind="until", until="",
+            request_id="req-until-missing",
+        )
+        assert out["status"] == "rejected" and out["error"] == "until_invalid"
+        assert L.list_grants(job_id) == []
+        assert approval.adapter.sent == []
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+
+    @pytest.mark.parametrize("target", ["2027-03-31", "2027-03-01"])
+    async def test_renew_until_must_be_strictly_later(self, approval, target):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        out = await _call(
+            action="renew", job_id=job_id, kind="until", until=target,
+            request_id="req-until-notlater",
+        )
+        assert out["status"] == "rejected"
+        assert out["error"] == "renew_until_not_later"
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+        assert L.list_grants(job_id) == []
+        assert approval.adapter.sent == []
+
+    @pytest.mark.parametrize(
+        ("raw", "code"),
+        [("3d", "until_invalid"), ("2027-03-31T18:00:00+08:00", "until_invalid"),
+         ("2020-01-01", "until_in_past")],
+    )
+    async def test_renew_until_validates_input(self, approval, raw, code):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        out = await _call(
+            action="renew", job_id=job_id, kind="until", until=raw,
+            request_id="req-until-bad",
+        )
+        assert out["status"] == "rejected" and out["error"] == code
+        assert L.list_grants(job_id) == []
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+
+    async def test_renew_extend_does_not_accept_until(self, approval):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        out = await _call(
+            action="renew", job_id=job_id, kind="extend", add_runs=5,
+            until="2027-06-30", request_id="req-extend-until",
+        )
+        assert out["status"] == "rejected" and out["error"] == "until_not_applicable"
+        assert L.list_grants(job_id) == [] and approval.adapter.sent == []
+
+
+class TestRenewUntilIdempotencyAndApproval:
+
+    async def test_t18_same_request_id_applies_until_once(self, approval):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        task = asyncio.create_task(_call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-until-dup",
+        ))
+        first = await _approve_renew(task, approval)
+        assert first["status"] == "renewed"
+        assert _job(job_id)["until"] == "2027-06-30 23:59:59"
+
+        second = await _call(
+            action="renew", job_id=job_id, kind="until", until="2027-12-31",
+            request_id="req-until-dup",
+        )
+        assert second["status"] == "renewed" and second.get("idempotent") is True
+        assert _job(job_id)["until"] == "2027-06-30 23:59:59"   # 没有第二次推后
+        assert len(L.list_grants(job_id)) == 1
+        assert approval.adapter.sent == []                      # 没有第二张卡
+
+    async def test_t19_reject_leaves_until_and_records_denied(self, approval):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        task = asyncio.create_task(_call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-until-rej",
+        ))
+        out = await _approve_renew(task, approval, decision="reject")
+        assert out["status"] == "renew_rejected"
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+        assert [g["status"] for g in L.list_grants(job_id)] == ["denied"]
+
+    async def test_t19_timeout_leaves_until_and_records_timeout(self, approval, monkeypatch):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+
+        class _TimeoutGuard:
+            def __init__(self, **kw):
+                self.kw = kw
+
+            async def __aenter__(self):
+                return SimpleNamespace(
+                    id="ap-timeout", approved=lambda: False, rejected=lambda: False,
+                    decided_by="", decided_by_name="",
+                )
+
+            async def __aexit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(C, "approval_guard", lambda **kw: _TimeoutGuard(**kw))
+        out = await _call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-until-to",
+        )
+        assert out["status"] == "renew_timeout", out
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+        assert [g["status"] for g in L.list_grants(job_id)] == ["timeout"]
+
+    async def test_t20_approval_landing_after_new_until_does_not_reactivate(self):
+        """批准拖过了期限（new_until <= now）⇒ 落地但不放行（fail-closed）."""
+        job_id = await _create(max_runs=5)
+        _set_until(job_id, "2026-01-02 00:00:00")
+        _stop_as(job_id, L.STOP_EXPIRED)
+        grant, created = L.claim_request(
+            job_id=job_id, request_id="req-until-expired", kind=L.GRANT_UNTIL,
+            added_runs=None, new_until="2026-01-03 00:00:00",
+            review_days=30, review_at=L.review_date(30),
+            requested_by=f"agent:{CALLER}",
+        )
+        assert created
+        applied = L.apply_grant(grant["id"], approval_id="ap-x", approved_by=APPROVER_UID)
+        assert applied is not None
+        assert applied["reactivated"] is False
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == L.STOP_EXPIRED
+        assert fresh["until"] == "2026-01-03 00:00:00"
+        assert applied["grant"]["status"] == "active"
+        assert applied["grant"]["new_until"] == "2026-01-03 00:00:00"
+        audits = [a for a in S.audit_trail(job_id) if a["field"] == "until"]
+        assert audits and "已落地但不放行" in (audits[0]["reason"] or "")
+
+    async def test_t20_until_grant_cannot_revive_exhausted_runs(self, approval):
+        job_id = await _create(max_runs=1, until="2027-03-31")
+        _set_run_count(job_id, 1)
+        _stop_as(job_id, L.STOP_EXPIRED)
+        task = asyncio.create_task(_call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-until-exhausted",
+        ))
+        out = await _approve_renew(task, approval)
+        assert out["status"] == "renewed" and out["reactivated"] is False
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled"
+        assert fresh["stop_reason"] == L.STOP_MAX_RUNS   # 仍被次数约束
+        assert "max_runs_exhausted" in out["message"]
+
+
+class TestRevokeUntil:
+
+    async def test_t21_revoke_restores_base_until(self, approval):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        task = asyncio.create_task(_call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-u-base",
+        ))
+        out = await _approve_renew(task, approval)
+        assert _job(job_id)["until"] == "2027-06-30 23:59:59"
+
+        res = L.revoke_grant(out["grant"]["id"], revoked_by="cli:ubuntu", reason="done")
+        assert res["stopped"] is False
+        fresh = _job(job_id)
+        assert fresh["until"] == "2027-03-31 23:59:59"
+        assert fresh["base_until"] == "2027-03-31 23:59:59"
+        assert fresh["status"] == "active"
+        audits = [a for a in S.audit_trail(job_id) if a["field"] == "until"]
+        assert audits[0]["old_value"] == "2027-06-30 23:59:59"
+        assert audits[0]["new_value"] == "2027-03-31 23:59:59"
+        assert "grant revoked" in (audits[0]["reason"] or "")
+
+    async def test_t21_revoke_takes_max_of_remaining_active_until(self, approval):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        grants = []
+        for rid, target in (("req-u-a", "2027-06-30"), ("req-u-b", "2028-01-01")):
+            task = asyncio.create_task(_call(
+                action="renew", job_id=job_id, kind="until", until=target,
+                request_id=rid,
+            ))
+            grants.append(await _approve_renew(task, approval))
+        assert _job(job_id)["until"] == "2028-01-01 23:59:59"
+
+        # 撤销更晚的那条 → 取剩余 active until 批准（2027-06-30）
+        res = L.revoke_grant(grants[-1]["grant"]["id"], revoked_by="cli:ubuntu", reason="shorter")
+        assert res["stopped"] is False
+        assert _job(job_id)["until"] == "2027-06-30 23:59:59"
+        assert _job(job_id)["status"] == "active"
+
+        # 再撤剩下那条 → 回到 base_until
+        L.revoke_grant(grants[0]["grant"]["id"], revoked_by="cli:ubuntu", reason="done")
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+
+    async def test_t21_revoke_until_into_the_past_disables_with_expired(self):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        grant, created = L.claim_request(
+            job_id=job_id, request_id="req-u-past", kind=L.GRANT_UNTIL,
+            added_runs=None, new_until="2027-06-30 23:59:59",
+            review_days=30, review_at=L.review_date(30), requested_by="cli:ubuntu",
+        )
+        assert created
+        L.apply_grant(grant["id"], approved_by="cli:ubuntu")
+        assert _job(job_id)["until"] == "2027-06-30 23:59:59"
+        # 把基线拨回过去：撤销会把 until 拉回到已过期的值
+        with S._tx() as conn:
+            conn.execute(
+                "UPDATE cron_jobs SET base_until = '2026-01-02 00:00:00' WHERE id = ?",
+                (job_id,),
+            )
+        res = L.revoke_grant(grant["id"], revoked_by="cli:ubuntu", reason="revert")
+        assert res["stopped"] is True and res["stop_reason"] == L.STOP_EXPIRED
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == L.STOP_EXPIRED
+        assert fresh["until"] == "2026-01-02 00:00:00"
+        audits = [a for a in S.audit_trail(job_id) if a["field"] == "status"]
+        assert audits and "expired" in (audits[0]["reason"] or "")
+
+    async def test_cli_revoke_until_output(self, approval, capsys):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        task = asyncio.create_task(_call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-cli-until-rev",
+        ))
+        out = await _approve_renew(task, approval)
+        rc = cli._handle_cron(SimpleNamespace(
+            cron_action="revoke", grant_id=out["grant"]["id"],
+            reason="revert", revoked_by="cli:ubuntu",
+        ))
+        assert rc == 0
+        text = capsys.readouterr().out
+        assert "Revoked grant" in text and "until=2027-03-31 23:59:59" in text
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+
+
+class TestUpdateDirection:
+
+    async def test_t22_agent_can_only_tighten_and_cannot_clear(self):
+        job_id = await _create(until="2027-06-30")
+        tighten = await _call(action="update", job_id=job_id, until="2027-03-31", reason="narrow")
+        assert tighten["status"] == "updated"
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+
+        raise_out = await _call(action="update", job_id=job_id, until="2027-12-31")
+        assert raise_out["status"] == "rejected" and raise_out["error"] == "until_raise_denied"
+        clear_out = await _call(action="update", job_id=job_id, clear_until=True)
+        assert clear_out["status"] == "rejected" and clear_out["error"] == "until_clear_denied"
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+
+    @staticmethod
+    def _update_args(job_id: str, **over) -> SimpleNamespace:
+        base = dict(
+            cron_action="update", job_id=job_id, name=None, schedule=None,
+            script_command=None, prompt=None, skills=None, flow=None,
+            story_binding=None, story_window=None, steps=None, max_runs=None,
+            timeout=None, participation=None, agent_segment=None, handoff_format=None,
+            delivery_target=None, origin=None, reaction=None, wake_budget=None,
+            until=None, clear_until=False, changed_by="cli:ubuntu", reason="human edit",
+        )
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    async def test_t22_human_cli_can_push_later_and_clear_with_audit(self, capsys):
+        job_id = await _create(until="2027-03-31")
+
+        rc = cli._handle_cron(self._update_args(job_id, until="2027-06-30", reason="later"))
+        assert rc == 0
+        assert _job(job_id)["until"] == "2027-06-30 23:59:59"
+        audits = [a for a in S.audit_trail(job_id) if a["field"] == "until"]
+        assert audits[0]["changed_by"] == "cli:ubuntu"
+        assert audits[0]["new_value"] == "2027-06-30 23:59:59"
+
+        rc = cli._handle_cron(self._update_args(job_id, clear_until=True, reason="no deadline"))
+        assert rc == 0
+        fresh = _job(job_id)
+        assert fresh["until"] is None and fresh["base_until"] is None
+        audits = [a for a in S.audit_trail(job_id) if a["field"] == "until"]
+        assert audits[0]["new_value"] is None
+
+    async def test_cli_renew_until_validates_flags(self, capsys):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        base = dict(
+            cron_action="renew", job_id=job_id, kind="until", add_runs=None,
+            until=None, review_days=None, request_id="", reason="",
+            approved_by="cli:ubuntu", approved_by_name="Ubuntu",
+        )
+        # kind=until 缺 --until ⇒ 退出码 2
+        assert cli._handle_cron(SimpleNamespace(**base)) == 2
+        capsys.readouterr()
+        # kind=extend 给 --until ⇒ 退出码 2
+        bad = dict(base, kind="extend", add_runs=5, until="2027-06-30")
+        assert cli._handle_cron(SimpleNamespace(**bad)) == 2
+        capsys.readouterr()
+        # --until 必须严格晚于当前 until
+        not_later = dict(base, until="2027-03-31")
+        assert cli._handle_cron(SimpleNamespace(**not_later)) == 2
+        capsys.readouterr()
+        assert _job(job_id)["until"] == "2027-03-31 23:59:59"
+        assert L.list_grants(job_id) == []
+
+    async def test_cli_renew_until_pushes_and_prints_prev(self, capsys):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        args = SimpleNamespace(
+            cron_action="renew", job_id=job_id, kind="until", add_runs=None,
+            until="2027-06-30", review_days=None, request_id="cli-until-1",
+            reason="extend window", approved_by="cli:ubuntu", approved_by_name="Ubuntu",
+        )
+        assert cli._handle_cron(args) == 0
+        out = capsys.readouterr().out
+        assert "Renewed cron job" in out and "until=2027-06-30 23:59:59" in out
+        assert _job(job_id)["until"] == "2027-06-30 23:59:59"
+        grant = L.list_grants(job_id)[0]
+        assert grant["kind"] == "until"
+        assert grant["previous_until"] == "2027-03-31 23:59:59"
+        assert grant["new_until"] == "2027-06-30 23:59:59"
+
+
+class TestDisplaySurfaceA18:
+
+    async def test_a18_summary_carries_until_and_derived_fields(self):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        shown = (await _call(action="show", job_id=job_id))["job"]
+        assert shown["until"] == "2027-03-31 23:59:59"
+        assert shown["estimated_stop_at"] == shown["estimated_exhaustion_at"]
+        assert shown["stop_basis"] == "runs"
+
+        listed = (await _call(action="list"))["jobs"][0]
+        assert listed["until"] == "2027-03-31 23:59:59"
+        assert listed["estimated_stop_at"] == shown["estimated_stop_at"]
+        assert listed["stop_basis"] == "runs"
+
+        # 把下一个槽位推到 until 之后 ⇒ 次数耗尽预估晚于 until ⇒ stop_basis=until
+        with S._tx() as conn:
+            conn.execute(
+                "UPDATE cron_jobs SET next_run_at = '2027-04-01 09:00:00' WHERE id = ?",
+                (job_id,),
+            )
+        shown2 = (await _call(action="show", job_id=job_id))["job"]
+        assert shown2["estimated_stop_at"] == "2027-03-31 23:59:59"
+        assert shown2["stop_basis"] == "until"
+
+    async def test_a18_cli_show_list_grants_render_until_columns(self, approval, capsys):
+        job_id = await _create(max_runs=5, until="2027-03-31")
+        task = asyncio.create_task(_call(
+            action="renew", job_id=job_id, kind="until", until="2027-06-30",
+            request_id="req-a18",
+        ))
+        await _approve_renew(task, approval)
+
+        assert cli._handle_cron(SimpleNamespace(cron_action="show", job_id=job_id)) == 0
+        shown = capsys.readouterr().out
+        assert "until" in shown and "estimated_stop_at" in shown and "stop_basis" in shown
+        assert "2027-06-30 23:59:59" in shown
+
+        assert cli._handle_cron(SimpleNamespace(cron_action="list")) == 0
+        listed = capsys.readouterr().out
+        assert "until=2027-06-30 23:59:59" in listed
+
+        assert cli._handle_cron(
+            SimpleNamespace(cron_action="grants", job_id=job_id, limit=10)
+        ) == 0
+        grants_out = capsys.readouterr().out
+        assert "prev_until=2027-03-31 23:59:59" in grants_out
+        assert "new_until=2027-06-30 23:59:59" in grants_out
