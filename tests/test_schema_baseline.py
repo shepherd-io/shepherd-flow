@@ -113,7 +113,10 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # `workflow_policies` 加 review_decider_mode / qa_decider_mode（默认 independent）+
     # `issue_gate_results` 加 decider_source / decider_mode / self_decided（默认
     # slot / independent / 0）；纯加列、零回填 ⇒ latest 73 → 74。基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 74  # 074_gate_decider_modes.sql
+    # ⚠️ 契约变更（0.8.3 · #434 M1 · 迁移 075）：075_gate_late_verdicts.sql 为
+    # `issue_gate_results` 加 verdict_origin（gate | late，默认 gate = 老行仍是真实门禁
+    # 结论）；纯加列、零回填 ⇒ latest 74 → 75。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 75  # 075_gate_late_verdicts.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():
