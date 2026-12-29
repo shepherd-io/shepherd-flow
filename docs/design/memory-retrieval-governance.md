@@ -1,0 +1,894 @@
+# memory 检索与治理（0.8.2 · #534–#538 评估设计）
+
+> **一句话**：五个 issue 指向同一道缝 —— 记忆**写得多、读得少**：常驻注入是配额固定的静态
+> top-N，按需召回没有入口；写侧有三条「有实现、无调用方」的断头路（画像构建、冲突仲裁、
+> shared 标志）。本设计不一次修完，而是把读路径与写路径**切成阶段**：0.8.2 只补「按需召回」
+> 这一个最小面（`memory_search` 工具 + 注入块截断指针行）与一行真值修复（`update_evidence`
+> 重置衰减钟）；其余留给 0.8.3（冲突/去重/forget、FTS5、`last_accessed` 语义）与 0.9.0
+> （**P2**：压缩 / 过期 / 血缘）。
+>
+> **面向读者**：修改 `src/shepherd/memory_backend.py`、`src/shepherd/context/injector.py`、
+> `src/shepherd/tools/`、`src/shepherd/core/loop.py`、`src/shepherd/memory/`、
+> `src/shepherd/learning/conflict_detector.py` 的贡献者。
+>
+> **前置阅读**：[会话、上下文与记忆](session-and-memory.md)（§四 记忆系统 · §4.4 三层与衰减 ·
+> §4.5 闸门）、[记忆写入通道](memory-write-channel.md)（§3.1 工具契约 · §5.1 注入上限与截断信号 ·
+> §6 来源取值与冲突仲裁）、[工具系统](tool-system.md)（§5.2 动作级策略）、
+> [学习审查：基于证据的改进决策](learning-review-evidence.md)（比较后六动作）。
+>
+> 状态：**设计定稿（docs-only）** —— 本文只评估与拍板，不改代码、契约与迁移；0.8.2 实现拆
+> M1a–M1c（§七），测试清单见 §八，验收见 §九。
+
+---
+
+## 零、结论（TL;DR）
+
+1. **0.8.2 是读路径补丁，不是记忆大版本**（§七）：纳入三件事 —— `memory_search` 工具
+   （#534 M1）、注入块截断指针行（#534 P2）、`update_evidence()` 重置 `decay_started_at`
+   （#536 一行真值修复）。**零迁移 / 零新配置键 / 零新依赖**。
+2. **`memory_search` 是只读、窄面、调用者绑定的检索工具**（§2.2）：参数只有
+   `query`（必填）/ `scope`（`own`|`shared`，缺省 `own`）/ `tier`（`any`|`short_term`|`decay`|
+   `long_term`）/ `limit`（缺省 5、上限 20）；**没有** `agent_profile` 参数 —— 归属由装配闭包
+   持有（与 `session_search` / `remember` 同一条归属锁定纪律）；不接受 SQL 面。
+3. **共享读面只有一档语义**（§2.2.2）：`scope=own` 只查 `agent_profile = 调用者` 的 active 行
+   （排除 `category='signal'` 的信号行）；`scope=shared` 只查
+   `tier='long_term' AND is_shared=1 AND status='active'`（复用注入器共享长期段的同一过滤
+   函数）。**跨 profile 检索** v1 不做（不新增 allow-list 配置键）——需要时按 `session_search`
+   同形增补。
+4. **读路径是两级：常驻注入 + 按需召回**（§2.1）。**per-turn prefetch 不做**：它要求每轮按
+   query 检索 ⇒ 常驻块逐轮变化 ⇒ 击穿 Zone 2 稳定前缀的 prompt 缓存；将来若做，必须默认关、
+   独立 token 预算、追加在稳定前缀之后（§2.5.2）。
+5. **注入排序 0.8.2 不动**（#535 只定稿，§2.3）：`last_accessed` 今天的写手是**副作用读**
+   （群聊感知注入的 `retrieve()`、curator 溢出扫描的 `retrieve()` 都会 touch）——把它抬成排序
+   键等于把扫描噪声写进 prompt 前缀；query 相关性又需要 FTS5。⇒ 与 FTS5、写手清理一起在
+   0.8.3 设计。
+6. **FTS5 不进 0.8.2**（§2.5.1）：active 表 500 行量级 `LIKE` 亚毫秒；而 FTS5 需要新 memory
+   载体迁移文件 + `MEMORY_SCHEMA_MAX` 上调 + 首启基线测试 + **既有账本（停在 015）运行期不回跑
+   迁移** ⇒ 还得在 `ImprintBackend._init_db()` 做幂等自愈建表/触发器。那是独立决策，不是
+   patch 的内容。
+7. **#537 的「两套 shared 表示」是命名冲突，不是双写**（§3.3）：`is_shared=1` 是跨 Agent
+   共享的**长期记忆**标志（注入器读它、`extract_process` 写它）；`layer='shared'` 是**信号行**
+   标记（`write_signal` 的 legacy 写入、`category='signal'`、由游标读模型投递，不进注入块）。
+   定稿：`is_shared` 是唯一共享长期标志；`layer` 不作共享长期过滤条件。0.8.2 不改代码与数据。
+8. **#537 的 `user_profiles` 休眠不定罪**（§3.2）：读路径每轮跑（`context/builder.py`），写路径
+   `ProfileBuilder.build_or_update` / `ProfileCurator` 无生产调用方；表内若已有行，其 `layer`
+   词表也不在读路径的 `layer IN ('shared','agent_facet')` 里。0.8.2 **不接线也不删**；
+   「接线 vs 退役」留 0.8.3 独立设计。
+9. **#536 的冲突闭环不进 0.8.2**（§3.4）：`ConflictDetector` / `ConflictResolver` /
+   `ContradictionDetector` 零生产调用方；去重是精确字符串相等；工具面只有 `remember(add)`。
+   0.8.2 只修 `update_evidence()` 不重置衰减钟（与 §4.4 的承诺相悖）。归一化去重 → 冲突仲裁 →
+   supersede → `remember(action='forget')` 拆到 0.8.3（`forget` 在 `memory-write-channel.md`
+   §3.1 已是承诺契约）。
+10. **#538（P2）只出设计骨架、不进 0.8.2**（§3.5）：compaction / reflection / expiration /
+    lineage 四项都需要 memory 载体迁移，最早 0.9.0；`MemoryGate(pattern_threshold=3)` 是存而
+    不用的参数 —— compaction 若不用它，就删掉（不留假开关）。
+11. **诚实边界**（§6.1）：`db_query` 的 `memory` 库白名单已含 `memories` 表 ⇒ 有 `db_query`
+    的模型今天就能 SQL 读整张表。`memory_search` **不是**新的隔离边界，它补的是可发现性 +
+    caller 绑定默认 + 有界输出；收紧 `db_query` 的 memory 面是另一张 issue。
+12. **零新配置键的回退手段**（§6.3）：要临时关掉某个 profile 的 `memory_search`，用现有减法键
+    `capabilities.disabled_tools: [memory_search]` 即可。
+
+---
+
+## 一、问题与现状基线
+
+### 1.1 五个 issue，两条路径
+
+| issue | 一句话 | 路径 | 0.8.2 建议 |
+|---|---|---|---|
+| #534 | 主 Agent 没有 `memory_search`，~90% active 记忆永不被注入 | 读 · 按需召回 | **部分进**（M1：工具 + 截断指针行） |
+| #535 | 注入排序不看 query，`last_accessed` 写了不用于排序/衰减 | 读 · 常驻注入 | **不进**（只定稿，0.8.3） |
+| #536 | `ConflictDetector` 零调用方、append-only、无 forget/edit | 写 · 冲突/工具面 | **最小进**（1 行：`update_evidence` 重置衰减钟） |
+| #537 | `user_profiles` 零行；shared 两套表示 | 写 · 画像/shared | **不进**（只定稿） |
+| #538 | 无 compaction / reflection / expiration / lineage（P2） | 写 · 整理 | **不进**（只出骨架，0.9.0 最早） |
+
+### 1.2 现状基线（0.8.1，读代码可核对）
+
+#### 读路径
+
+- **常驻注入**：`context/injector.py::MemoryInjector.build_injection` 四段（短期 → 衰减 →
+  共享长期 → 自有长期）。条数上限唯一真源 `config_loader.DEFAULT_CONFIG["memory"]["injection"]`：
+  `short_term 3 / decay 3 / shared_long_term 5 / own_long_term 8`（群聊感知另有 `group_user 3 /
+  group_agent 3`）。超限时该段块尾追加 `另有 N 条未注入`（`_format_tier_block`）。
+- **注入排序**：`memory_backend.py::retrieve_by_tier` →
+  `ORDER BY confidence DESC, evidence_count DESC, updated_at DESC`；共享长期段在注入器内自己
+  拼 `ORDER BY confidence DESC, evidence_count DESC`。共享长期过滤
+  `_shared_long_filter` → `tier='long_term' AND is_shared=1 AND status='active'`
+  （给了 `user_id` 时再加 `AND (user_id = ? OR scope = 'agent')`）。
+- **按需召回**：`core/loop.py::_build_registry` 的基座注册表**没有**记忆检索工具。现有的两个
+  读工具是 `session_search`（读会话）与 `db_query`（白名单只读 SQL；`memory` 库白名单列了
+  `memories, context_signals, profile_registry`）。
+- **后端检索**：`ImprintBackend.search()` 是 `predicate LIKE ? OR object LIKE ?`（无 FTS；
+  `memory_archive_fts` 只建在归档表上）。`retrieve()` 会 touch `last_accessed`；
+  `retrieve_by_tier()` 不 touch。
+- **`last_accessed` 的写手带副作用**：`context/group_aware.py` 的群聊注入与
+  `memory/curator.py::_archive_overflow` 都经 `retrieve()` 触发 touch —— 它是「被扫过」的记录，
+  不只是「被用过」的记录。
+
+#### 写路径
+
+- **闸门**（`memory/gate.py`）：重复 = `predicate` 与 `object` 字符串相等 ⇒
+  `update_evidence()`；否则 `store()`。无冲突检测、无 supersede、无归一化。
+  `extract_process` 会给流程记忆设 `is_shared=True`（tier 仍是 `short_term`）。
+- **冲突/矛盾检测器**：`ConflictDetector` / `ConflictResolver` / `ContradictionDetector` 只在
+  `learning/__init__.py` 导出与各自模块 docstring 里出现，**零生产调用方**。
+  `backend.set_superseded_by` / `set_contradiction_flag` 也只有定义与 `Resolution.apply`。
+- **画像**：`ProfileBuilder.build_or_update` / `ProfileCurator` 零调用方；
+  `context/builder.py` 只构造 `ProfileBuilder` 调只读的 `get_profile_injection()`（该读方法
+  不读 `_llm`，每轮只花两条 SQL）。
+- **shared**：`backend.mark_shared()` 零调用方；`is_shared` 的唯一直接写手是
+  `gate.extract_process`。
+- **整理器**：`memory/curator.py::MemoryCurator.run_weekly`（cron 每周调用）做晋升/衰减/归档，
+  **不写新行**（无压缩、无反思）。`learning/curator_reflector.py` 接在
+  `gateway/learning_task.py`，产出**报告**，不写 `memories` 行。
+- **表结构**：`memories` 有 `tier/decay_started_at/decay_stopped_at/confirmed_*/is_shared/
+  challenged`（迁移 015）、`contradiction_flag/superseded_by`（012）、
+  `target_agent/signal_type/layer/perceived_by`（013）、`last_accessed`（002）；**没有**
+  `expires_at`，没有血缘列。
+
+#### 脱敏复核数据（0.8.1 基线，单部署，仅计数与分布）
+
+- active `memories` 524（`short_term` 468 / `long_term` 56 / `decay` 0）；`is_shared=1` **0**；
+  `layer='shared'` 20（全部是 `category='signal'` 的信号行：active 6 + archived 14）；`contradiction_flag=1` 0；
+  `superseded_by` 非空 0。
+- `user_profiles` 18 行，`layer` 取值是 {identity, decision, communication, pm, expectation,
+  open_source} —— **不在**读路径的 `'shared'` / `'agent_facet'` 两档里 ⇒ 画像是「有行但永不渲染」。
+- `evidence_count`：510 条为 1，11 条为 2，3–5 各 1 条。`last_accessed` 非空 478。
+- `object` 平均长度 ≈ 49 字符、最长 527。
+- `memory_archive` 926（`capacity_overflow` 924 / `decay_bottom` 2）。
+- `category` 分布：fact 316 / preference 120 / pattern 55 / lesson 27 / signal 6。
+
+> 与 issue 数据的差异来自版本时间差：#533 已修「短期→衰减晋升先于衰减」（`curator.py::run_weekly`
+> 的步骤 1/2 对调），`decay` 段要在下一次周整理后才有行；issue 里的 0 行是 v0.7.3 时点。
+
+### 1.3 共同根因
+
+1. **读侧**：注入是「配额固定的静态 top-N」—— 能看见多少由配额决定，能看见谁由与问题无关的
+   排序决定；「另有 N 条未注入」之后没有入口，是一句 dead end。
+2. **写侧**：三条「有实现、无调用方」的断头路（画像构建、冲突仲裁、shared 标志）让记忆只增
+   不改：0 条 superseded、0 条 contradiction、0 条 is_shared。
+3. **命名**：`layer='shared'` 与 `is_shared=1` 共用一个词但语义不同（信号行 vs 共享长期记忆）；
+   按字面读会得「两套表示」的结论，其实两者各有一个读手，互不相通。
+
+### 1.4 本设计的边界
+
+- **不改**：三层记忆模型与衰减/晋升规则（#533 刚改完）、闸门的提取/置信度/规则筛、
+  `remember` 现有 `add` 契约、审批体系、`session_search` / `db_query` 现有语义。
+- **不新增**：迁移文件、配置键、依赖。
+- **不触碰**：任何 `memory.db` 现有数据的回填与迁移。
+
+---
+
+## 二、读路径：常驻注入 + 按需召回
+
+### 2.1 两级读模型（D1）
+
+```
+读路径
+├─ 常驻注入（每轮 · query 无关 · 确定 · 稳定前缀）
+│    四段 tier 块（条数上限） + 截断行「另有 N 条未注入 → 用 memory_search(query=…) 检索」
+└─ 按需召回（回合内显式 · query 相关）
+     memory_search(query, scope, tier, limit)          ← 0.8.2 新增（M1a）
+```
+
+- 常驻块的性质是**稳定**：与 prompt 前缀缓存共存 —— 同一会话、记忆集合不变时，注入块逐字节
+  稳定（`context/builder.py` 把块追加进 `ctx.system_parts`，位于 Zone 2 稳定前缀）。
+- 按需召回的性质是**相关**：模型拿问题里的关键词主动查；命中数有界、输出有界、一次会话想起
+  来就一次成本。
+- 二者**不混**：相关排序（query 相关性）**不进**常驻块（§2.3 / §2.5.2）。
+
+### 2.2 `memory_search` 工具契约（#534 · D2–D7）
+
+#### 2.2.1 参数与校验
+
+| 参数 | 类型 | 缺省 | 约束 | 语义 |
+|---|---|---|---|---|
+| `query` | string | **必填** | 去空白后 1..200 字符；按空白切词 ≤ 8 个 | 多词 **AND**：每个词必须命中 `predicate` 或 `object`（`LIKE`，ASCII 不区分大小写）；`%` / `_` / `\` 按**字面**转义（`ESCAPE '\'`） |
+| `scope` | enum | `own` | `own` / `shared` | 见 §2.2.2 |
+| `tier` | enum | `any` | `any` / `short_term` / `decay` / `long_term` | 仅 `scope=own` 生效；`scope=shared` 给非 `any`/`long_term` ⇒ **明确报错**（不静默忽略） |
+| `limit` | int | `5` | 1..20 | 越界**明确报错**（不静默夹取 —— 与 `remember` 的 confidence 越界同纪律） |
+
+- 不接受 SQL 文本 / 库路径 / 表名；查询由工具自己拼且全部占位符绑定（与 `session_search`
+  同纪律）。
+- `input_schema` 里**没有** `agent_profile`（归属闭包持有，模型不能扩权）。
+- 非法参数一律「明确报错 + 可用取值」，不降级成「无过滤」。
+
+#### 2.2.2 可见范围
+
+| scope | WHERE（概念） | 为什么这样收 |
+|---|---|---|
+| `own`（缺省） | `status='active' AND agent_profile = <caller> AND category <> 'signal'`（再按 `tier` 可选收窄） | 与注入器对「自有经验」的收窄同口径（`agent_profile` 限定，覆盖 `scope='user'` 与 `scope='agent'` 两种行）；信号行不进召回 —— 它们由游标读模型投递 |
+| `shared` | `status='active' AND tier='long_term' AND is_shared=1 AND category <> 'signal'` | 与注入器共享长期段**同一过滤函数**（`MemoryInjector._shared_long_filter(user_id=None)` 的既有分支）；刻意只看 `tier='long_term'`，与「共享长期」语义一致 |
+| 跨 profile | **不做**（v1） | 没有 allow-list 配置键；需要时按 `session_search` 的 `capabilities.session_search_allow` 同形增补（默认最小、名单闭包持有） |
+
+- `scope=shared` 是**故意的跨 profile 读**（与注入器一致）：`is_shared=1` 的行任何 profile 都该
+  看得见。
+- 两个 scope 都**排除** `category='signal'` 的信号行：`write_signal` 的行是广播信封不是可召回
+  的知识；把 JSON 信封召回给模型是噪声。
+
+#### 2.2.3 排序（与注入器同源）
+
+- 排序键**与注入器当前排序一致**（单一真源，两处引用同一个常量/表达式）：
+  `confidence DESC, evidence_count DESC, updated_at DESC, id DESC`（`id` 是确定性兜底）。
+- 0.8.2 **不改**这个键（#535 只定稿，§2.3）；将来改排序时注入器与 `memory_search` 一起改。
+- 多词 AND 之后命中集通常只有几条，排序只影响「超过 limit 时截掉谁」——所以 `limit` 截断时
+  必须明说「还有 N 条命中」。
+
+#### 2.2.4 输出形状与裁剪（D6）
+
+每条命中一行（紧凑、带 id 可引用），示意：
+
+```
+🔎 memory_search · query="deploy 目标" · scope=own · tier=any · 命中 3 条（另有 12 条命中未列出）
+1. [own · long_term · fact · id=457] deploy_target: 生产发布走蓝绿…（conf 0.91 · ev 2 · 2026-12-20）
+2. [own · short_term · preference · id=512] release_checklist: 先看…（conf 0.80 · ev 1 · 2026-12-27）
+↳ 可收窄：换关键词 / scope=shared / 调小 limit
+```
+
+- 每条 `object` 截 **200 字符**并标「（已截断）」；单次总输出 ≤ **4,000 字符**（≈1K tokens）。
+- 命中数 > `limit` ⇒ 明说「另有 N 条命中未列出」；**无命中** ⇒ 明确回「无命中 + 建议」
+  （换关键词 / `scope=shared` / 去掉 tier），不返回空字符串冒充成功。
+- 命中行带 `agent_profile`（`own` 恒为调用者；`shared` 时是拥有者，回答「谁写的」）。
+- 每条字段：`id` / `predicate` / `object`（片段）/ `tier` / `category` / `confidence` /
+  `evidence_count` / `updated_at` / 所属 `agent_profile` / `is_shared`。
+
+#### 2.2.5 注册、权限与策略声明
+
+- 新模块 `src/shepherd/tools/memory_search.py`：`MEMORY_SEARCH_TOOL_DEF` +
+  `create_memory_search_tool(backend_getter, agent_profile)`（与 `session_search` 同形）。
+- 策略声明：`declare(tool="memory_search", sole={"risk": RISK_READ_ONLY, "summary_turn": True,
+  "class": CLASS_READ}, conditional=True)` —— 只读 ⇒ 不触发审批；`conditional=True`（声明出现
+  在进程级表是设计而非漂移，同 `session_search` / `remember`）。
+- **注册点唯一**：`core/loop.py::_register_memory_search(registry, *, profile, allowlist)`，在
+  `_apply_allowed_tools` 里紧跟 `_register_session_search` 调用（唯一同时拿得到「调用者归属」
+  与「Profile 配置」的装配处）。没有归属（`profile` 空）⇒ 不装 + stderr 吭声；`allowed_tools`
+  白名单未点名 ⇒ 不装（与 `session_search` 同一条）。
+- **无新配置键**：每个 profile 默认拿到 `memory_search`（与 `session_search` 同理由 —— 查自己
+  这件事每个成员都该有，收窄的是**范围**不是**有无**）。要切掉某 profile：现有减法键
+  `capabilities.disabled_tools`。
+- **后端 getter 不要抄第二份**：现在「按统一库路径出口 + 进程内按路径复用后端 + 失败打 stderr
+  返回 `None`」的 getter 在 `tools/remember.py::default_backend_getter`。实现时把它抽成共享
+  helper（例如 `tools/_memory_backend.py`）或两处 import 同一个函数 —— **禁止复制**（否则
+  「两个工具各连各的库」）。
+- 内核路径（`core/kernel.py::build_tool_registry`）不装（没有归属可绑）—— 与
+  `remember` / `session_search` 同一已知限制，文档写明。
+
+#### 2.2.6 为什么不是 `db_query`（诚实边界）
+
+- 事实：`tools/db_query.py` 的白名单**含** `memory` 库，且 `memories` 表在列表中 ⇒ 有
+  `db_query` 的模型今天就能 `SELECT` 整张表（包括别的 profile 的私有记忆）。
+- 所以 `memory_search` **不是**新的隐私/隔离边界。它带来的是：模型可发现的自然入口（无 SQL）、
+  caller 绑定默认、确定排序、有界输出、与注入块同源的过滤语义，以及「另有 N 条未注入」这条
+  dead end 的**出口**。
+- 要把「跨 profile 读」变成硬边界，需要另开 issue 收紧 `db_query` 的 memory 库面（例如对
+  `memories` 走审批或移出白名单）——**不在本设计内**，列入未决（§10.2）。
+
+### 2.3 注入排序（#535 · D8 / D9）—— 0.8.2 不动
+
+#### 2.3.1 为什么现在不能直接改
+
+1. **`last_accessed` 被副作用读污染**：它只在 `retrieve()` 里 touch，而 `retrieve()` 的两个
+   生产调用方是**群聊感知注入**（`context/group_aware.py`）与 **curator 溢出扫描**
+   （`memory/curator.py::_archive_overflow`，按 user 取 101 条）—— 把它们当「使用过」写进排序，
+   等于把「被扫过」的噪声写进 prompt 前缀。
+2. **query 相关性进常驻块 = 击穿稳定前缀**：同一会话里每轮 query 不同 ⇒ 注入块每轮不同 ⇒
+   prompt 缓存前缀失效，成本与「稳定前缀」的设计相悖（`context/builder.py` zone 划分）。
+3. **`importance` 项在当前数据上没有区分度**：`evidence_count` 524 条里 510 条是 1；
+   `log1p(evidence_count)` 近似常数。
+4. **衰减用 `last_accessed` 是衰减语义变更**：#533 刚改完 curator 步序，一个 release 内再改
+   衰减速率会让归因困难。
+
+#### 2.3.2 0.8.3 的设计骨架（不在 0.8.2 实现）
+
+1. **先修写手，再谈排序**：`last_accessed` 只由「被显式使用」的路径更新（`memory_search` 命中、
+   未来的 prefetch 命中、注入器不做）；把 `_archive_overflow` 的扫描改成不 touch 的只读查询
+   （新增 `peek` 或在 `retrieve` 上加 `touch=False`）；群聊注入是否算「使用」要显式拍板并写在
+   文档里。
+2. **排序键**（候选）：`confidence DESC, evidence_count DESC, COALESCE(last_accessed, updated_at)
+   DESC, id DESC` —— 仍把置信度放在第一序，`last_accessed` 只做回退键；query 相关性不进常驻块。
+3. **相关性只用于按需召回**：`memory_search` 在 FTS5 落地后可换 `MATCH … ORDER BY bm25`，
+   但常驻块不读 query。
+4. **衰减用 `last_accessed`**：单独决策 + 灰度（会改变长期记忆量级）。
+
+**不变量（0.8.2 就要钉住）**：同一会话、记忆集合不变时，连续两次 `build_injection` 逐字节
+相等（保证前缀稳定）。
+
+### 2.4 注入 token 预算（D10）
+
+#### 2.4.1 现状
+
+- **只有条数上限**（`memory.injection.*` 六个正整数键），没有 token 上限。
+- `context/builder.py` 把记忆块追加进 `ctx.system_parts`，`build_snapshot(..., memory_block="")`
+  显式传空串 —— 所以 `BudgetSnapshot.memory_tokens` 恒 0，记忆块**计入 `system_tokens`**。
+  ⇒ 0.8.2 **不新增第二本账**（不把 memory 单列进预算快照；那会与 `system_tokens` 双算）。
+- 实测：注入块 ≈ 1.7–2.6K tokens（占 17–24K prompt 基线 5–13%）；`object` 平均 49 字符、
+  最长 527。
+
+#### 2.4.2 0.8.2 的预算规则
+
+- **控制面不变**：条数上限仍是唯一旋钮（`memory.injection.*`）；不新增 `max_tokens` 键。
+- **确定性上界**：`Σ 条数上限 × 单条渲染长度`。四段 + 群聊两段最坏 25 条 × ≈(500 + 80) 字符
+  ≈ 14.5K 字符 ⇒ `TokenBudget.estimate_tokens`（`len // 4` 口径）≈ 3.6K tokens；实测 1.7–2.6K。
+- **测试守卫**：新增一条「最坏情形（条数上限 × 500 字符 object）注入块
+  `TokenBudget.estimate_tokens` ≤ 4,000」的断言（与 `context/budget.py` 的同一口径，不另写
+  估算器）。以后任何新增注入段 / 放宽单条长度，必须先过这道断言。
+- **`memory_search` 输出预算**：单次 ≤ 4,000 字符（≈1K tokens）、`limit` ≤ 20 —— 属回合内成本，
+  不进常驻前缀。
+- **未来 per-turn prefetch**：若做，独立预算 ≤ 500 tokens 且默认关（§2.5.2）。
+
+### 2.5 按需召回的后续选项（不进 0.8.2）
+
+#### 2.5.1 FTS5（#534 P3 `memories_fts`）
+
+- 0.8.2 用 `LIKE`：活跃 500 行量级、归档 900 行量级，全表扫可忽略（`search()` 今天就是这么
+  干的）。
+- FTS5 的真实成本不在 SQL，在**载体迁移**：
+  1. 新 memory 载体迁移文件（含 `-- carrier-db: memory` 头）+ 虚拟表 `memories_fts` +
+     `ai/ad/au` 三个触发器（参照 `memory_archive_fts` 的 015 写法）；
+  2. `migration_runner.MEMORY_SCHEMA_MAX`（当前 15）上调 + `tests/test_memory_db_first_start.py`
+     的基线断言同步；
+  3. **既有账本（`schema_version` 停在 015）运行期不回跑迁移** ⇒ 还得在
+     `ImprintBackend._init_db()` 做幂等自愈（补虚拟表 + 触发器；先例：
+     `memory_archive.archived_at`、`memory_cursors.last_read_id`）；
+  4. fresh 与 ledger-015 两条路径各一组测试。
+- 决定：作为独立设计（0.8.3+），与「归档表按需检索」一起做（`memory_archive_fts` 已有，
+  但没有工具入口 —— `session-and-memory.md` §4.4「按需全文检索」的承诺至今没有兑现路径）。
+
+#### 2.5.2 per-turn prefetch（#534 P4）
+
+- **0.8.2 不做**，0.8.3 也不默认做。三条理由：
+  1. 击穿稳定前缀（每轮按 query 变）⇒ prompt 缓存成本；
+  2. 每轮固定成本（FTS + rerank）与「按需一次」的成本模型相反；
+  3. 与 `memory_search` 功能重叠 —— 模型自己会查。
+- 若将来要做，硬约束先写死：配置键 `memory.prefetch.enabled` 默认 `false`；候选 ≤ 5 且与常驻
+  块去重；独立 token 预算 ≤ 500；**追加在稳定前缀之后**（Zone 3），不夹进 Zone 2；写
+  `last_accessed` 之前必须先定稿 §2.3.2 的写手语义。
+
+---
+
+## 三、写路径：画像 / shared / 冲突 / 压缩
+
+### 3.1 写路径全图与阶段边界
+
+| 写通道 | 当前写手 | 0.8.2 | 0.8.3 候选 | 0.9.0 候选 |
+|---|---|---|---|---|
+| 闸门提取（短期） | `memory/gate.py` | 不变（`update_evidence` 重置衰减钟） | 归一化去重、冲突仲裁、supersede | — |
+| 显式自有长期 | `tools/remember.py`（仅 `add`） | 不变 | `action="forget"` | — |
+| 共享信号 | `tools/write_signal.py` | 不变 | — | — |
+| 用户画像 | `ProfileBuilder`（无调用方） | 休眠（不接线不删） | 接线 or 退役（独立设计） | — |
+| 共享长期标志 | `gate.extract_process` 设 `is_shared`；`mark_shared()` 无调用方 | 不变 | 删 or 接 `mark_shared` | — |
+| 周期整理 | `memory/curator.py`（每周） | 不变 | — | compaction / expiration / lineage（#538） |
+| 复盘报告 | `learning/curator_reflector.py`（只出报告） | 不变 | 不写记忆行（保持） | — |
+
+### 3.2 #537 · `user_profiles` 零行与画像休眠（D11）
+
+**现状（读代码可核对）**
+
+- 读路径：`context/builder.py` 每轮构造 `ProfileBuilder(self._llm, self.backend)` 并调
+  `get_profile_injection(user_id, agent_profile)`：查 `layer='shared'`（≤10 条）与
+  `layer='agent_facet'`（且 `agent_profile` 匹配，≤5 条），两处都带 90 天新鲜度过滤，带
+  `user_id`（无则整个块跳过）。
+- 写路径：`ProfileBuilder.build_or_update(user_id, agent_profile)` —— 拉 `backend.export` →
+  一次 LLM 归纳 → `INSERT INTO user_profiles (… layer='agent_facet' …)`；**生产零调用方**。
+  `ProfileCurator.run`（共享层升级/降级）零调用方。
+- 复核数据：表内 18 行，`layer` 是 {identity, decision, communication, pm, expectation,
+  open_source} —— 读路径只认 `'shared'` / `'agent_facet'` ⇒ 即使有行也**永不渲染**。
+- 附带的写侧缺陷（说明它从未真正跑过）：`build_or_update` 用裸 `INSERT`，而 002 迁移在
+  `(user_id, layer, agent_profile, trait_key) WHERE layer='agent_facet'` 上有唯一索引 ⇒ 第二次
+  写入同一 trait 会 `IntegrityError`，被 `except` 吞成一行 warning，函数**仍然返回** `written`
+  （假成功）。
+
+**目标**：要么画像真的被构建并注入，要么明确休眠 / 退役 —— 不允许「每轮查两张永远为空的表」
+假装有画像。
+
+**方案（0.8.2）**：**不改代码、不动数据、不加迁移**；本文定稿当前状态与判断；把「接线 vs 退役」
+列为 0.8.3 的独立设计。若走接线，必须一次回答：周调度槽位（curator 内）、LLM 成本预算、trait
+词表与现存 18 行词表如何对齐/迁移、用户手写行如何不被覆盖、默认关的灰度键
+（`memory.profile.enabled: false`）、以及 upsert（`ON CONFLICT … DO UPDATE`）替代裸 `INSERT`。
+若走退役，则删读路径 + 表（需迁移与 90 天观察期）。
+
+**工作量**：0.8.2 = 0；接线条目 ≈ 1–2 人日 + 每用户每周一次 LLM 成本。
+
+**风险**：接线会引入常驻 LLM 成本与「用户画像被机器改写」的信任风险；词表冲突若不迁移会写
+出第三套 layer 取值。**0.8.2 结论：不进（仅定稿）。**
+
+### 3.3 #537 · shared 是一词两义（D12）
+
+| 名称 | 写手 | 读手 | 语义 | 复核数据 |
+|---|---|---|---|---|
+| `memories.is_shared=1` | `gate.extract_process` 设 `True`（`tier` 仍是 `short_term`）；`backend.mark_shared()` 无调用方 | 注入器共享长期段（`tier='long_term' AND is_shared=1 AND status='active'`）；本设计的 `memory_search(scope='shared')` | 跨 Agent 共享的**长期记忆**标志 | 0 行 |
+| `memories.layer='shared'` | `backend.write_signal()`（信号写入） | 共享信号游标读模型（`context/builder.py::_inject_shared_signals` 的 legacy 读源） | **信号行**标记（`category='signal'`、`signal_type` 非空，object 是 JSON 信封） | 20 行（全是 `category='signal'`） |
+
+**定稿**：
+
+1. **`is_shared` 是共享长期的唯一标志**；`layer` 只作信号行标记，**不**作为共享长期过滤条件
+   （不要把 `layer='shared'` 加进注入器或 `memory_search` 的过滤 —— 那会把 JSON 信封塞进
+   记忆块）。
+2. **`shared_long_term` 段当前 0 行是数据事实，不是过滤器 bug**：要进这一段必须同时
+   `tier='long_term'` 且 `is_shared=1`；`extract_process` 写出的 `is_shared` 行仍是
+   `short_term`，需经 7 天 → `decay` → 30 天 + `evidence_count≥5` + `confidence≥0.8` 的
+   auto-stabilize 才到 `long_term`；而复核数据里 `evidence_count` 几乎全是 1。**不要改过滤器
+   「修」它**。
+3. **`mark_shared()` 是死辅助**（零调用方）：0.8.3 决定删或接；接的前提是先回答「谁有权把
+   某条记忆标成跨 Agent 共享」（工作流/审批问题），不是一行接线。
+4. **0.8.2 不改代码、不改数据、不加迁移**；加一条测试把语义钉住：`memory_search(scope='shared')`
+   不返回 `category='signal'` 的行；`is_shared=1` 但 `tier='short_term'` 的行不出现在 shared
+   结果里。
+
+**工作量**：0.8.2 = 0。**风险**：低（纯定稿 + 测试）。**0.8.2 结论：不进（仅定稿）。**
+
+### 3.4 #536 · 冲突 / 去重 / forget（D13）
+
+#### 3.4.1 0.8.2：一行真值修复
+
+`memory_backend.py::ImprintBackend.update_evidence` 目前只做
+`evidence_count + 1, updated_at = now`。按 `session-and-memory.md` §4.4「衰减记忆……每次被新的
+对话证据验证则重置衰减计时」，被 `update_evidence` 命中的行应同时把 `decay_started_at` 置为
+当前时刻（与 `promote_tier` / `apply_decay` 同一时间格式）。旧库缺列（迁移前）⇒ no-op（与
+`set_contradiction_flag` 同口径），不崩。
+
+注意这一步会让 `_decay_short_term` / `_promote_short_to_decay` 的 7 天窗口从「最后一次被验证」
+起算 —— 与设计一致；对现有行的最早一次行为变化发生在下一次周整理。
+
+#### 3.4.2 0.8.3 设计骨架（不在 0.8.2 实现）
+
+1. **归一化只做保守三件**：`strip` + `casefold` + 空白折叠（`" ".join(s.split())`）。归一化
+   **只用于比较**，不改写落库原文；不做标点/同义词归一（语义风险）。
+2. **去重键与冲突判定**：同一 `(user_id, scope='user')` 下、同一 `predicate`（归一化后）：
+   - `object` 也归一化相等 ⇒ 重复 ⇒ `update_evidence()`（现有行为 + §3.4.1 的衰减钟重置）；
+   - `object` 不同 ⇒ **冲突候选** ⇒ 交给 `ConflictResolver.resolve(conflict)`：置信度差
+     > 0.3 ⇒ 高者胜；否则按 `SOURCE_RANK`；再否则保留旧条 + `contradiction_flag=1`
+     （`Resolution.action='keep_old'`）。
+3. **仲裁范围限定同一 `agent_profile`**：`search_by_predicate` / 冲突检测都带
+   `agent_profile` 收窄；跨 profile 的分歧交给 `ContradictionDetector`（**只报告，不自动改**）
+   —— 否则一个 agent 能悄悄替另一个 agent 改「事实」。
+4. **落败条 `supersede`**：先落 winner 拿到 id，再对 loser `status='archived'` +
+   `superseded_by=winner.id`（`Resolution.apply` 现在直接用 `winner.id`，新记录未落库时是
+   `None` ⇒ 必须先 store 再 supersede）；不物理删除（可检索、可回滚）。
+5. **旧库缺列降级**：`set_superseded_by` / `set_contradiction_flag` 在缺列时静默 no-op ⇒
+   新流程要显式处理「列缺失 ⇒ 只 append + 打日志」（不假装已 supersede）。
+6. **工具面**：不新造 `memory_edit` —— `remember` 的 `add` 已经是「同 predicate 归档旧条 +
+   写新条」的幂等替换（= edit）。缺的是 `action="forget"`：按 `predicate` 把**本 profile** 的
+   active 条置 `status='archived'`（不物理删），返回归档条数与 id 列表；`memory-write-channel.md`
+   §3.1 已把它写成契约（`action: add | forget`），工具里目前明确回「forget 尚未开放」。
+   实现时**声明与 `input_schema` 的 `enum` 同增同减**（防漂移守卫会查）。
+7. **前置卫生（接线前必须做）**：
+   - `ImprintBackend.search_by_predicate` 在类体里有**两处同名定义**（第二处覆盖第一处，丢掉
+     `limit` 参数）⇒ 合并成一个（`predicate, user_id=None, agent_profile=None, limit=10`）；
+   - `ConflictResolver.SOURCE_RANK` 只有 4 项（stated/observed/deduced/curator）：
+     `memory-write-channel.md` §6 写了 `agent=3`、`inbound=2`「已登记」，**代码里没有**；
+     `gate.extract_process` 写的 `source="process_execution"` 也没登记（默认 0，静默降级）⇒
+     补表 + 加一条测试「每个写手会写的 `source` 都有档位」；
+   - 与 [学习审查：基于证据的改进决策](learning-review-evidence.md) 的「比较后六动作」
+     （create/update/merge/reference/supersede/decline）对齐：写入前的比对建议走那套提案层，
+     本节的冲突仲裁只管闸门直写路径。
+
+**工作量**：0.8.2 = 1 行 + 1 测试（≈0.1 人日）；0.8.3 完整闭环 ≈ 2–3 人日 + 测试重写。
+**风险**：自动 supersede 有「吞掉旧记忆」的风险（尤其 source rank 有未登记值时）——所以放
+0.8.3 并在合并前补 rank 测试。**0.8.2 结论：最小进（只做 §3.4.1 的一行）。**
+
+### 3.5 #538 · compaction / reflection / expiration / lineage（P2，只出设计 · D14）
+
+四项拆开、各自独立（不捆绑成大版本）；**四项都需要 memory 载体迁移 ⇒ 最早 0.9.0**，0.8.2 与
+0.8.3 都不做。骨架：
+
+1. **compaction（反思/压缩）**：`MemoryCurator.run_weekly` 末尾新增一步：把 `short_term` /
+   `decay` 的观测按 `predicate` 的前缀（或 `category`）聚类；簇 ≥ `pattern_threshold`（默认 3）
+   条 ⇒ upsert **一条** `tier='long_term'`、`category='pattern'`、`source='curator'`、
+   固定 `predicate` 命名空间（如 `pattern.<root>`）的行，`evidence_count` 记簇大小，并把成员
+   列表写入 lineage（§4）。幂等键 = 该 predicate（重复运行 upsert 同一条，不新增）。默认关的
+   灰度键 `memory.compaction.enabled: false`。
+   - 与闸门 LLM 自选的 `category='pattern'` 行（复核数据里 55 行，`source='stated'`）区分：
+     compaction 产物带 `source='curator'` + 固定 predicate 前缀，**不覆盖**闸门行。
+2. **reflection**：**不写记忆行**。`learning/curator_reflector.py` 继续只出报告（它的
+   `store()` 从未被调用 —— 是设计不是缺陷）；把 LLM 反思直接写回记忆库风险高于收益。
+3. **expiration**：`expires_at` 列（`NULL` = 永不）；谁设置：显式
+   `remember(expires_at=…)` 与 curator 派生的短期条目；扫除在周整理里做，过期行走
+   `archive_to_external(reason='expired')`（不物理删）；需要迁移 + `archived_reason` 枚举
+   同步（`decay_bottom | capacity_overflow | manual | expired`）。
+4. **lineage**：`memory_links(child_id, parent_id, relation)` 表（或 `derived_from` JSON
+   列）；supersede / expire / delete 级联 = 下游一并归档并标原因（`reason='parent_superseded'`），
+   不物理删。
+5. **清理假开关**：`MemoryGate(pattern_threshold=3)` 存而不用 —— compaction 若不用它，
+   0.8.3 顺手删参数（不留「看起来能调」的旋钮）。
+
+**工作量**：设计 ≈ 0.5 人日；实现 ≈ 3–5 人日 + 迁移 + 首启/自愈两路径测试。
+**风险**：高（自动写长期行会被当作「已验证」记忆注入；聚类质量无 ground truth）⇒ 必须默认关
++ 灰度。**0.8.2 结论：不进（只出骨架）。**
+
+---
+
+## 四、逐项结论（现状 / 目标 / 方案 / 工作量 / 风险 / 是否进 0.8.2）
+
+### 4.1 汇总
+
+| issue | 结论 | 工作量（估算） | 风险 | 进 0.8.2？ |
+|---|---|---|---|---|
+| #534 | 新增 `memory_search` v1 + 注入块截断指针行 | 0.5–1 人日（≈1 新文件 + 注册 + 测试） | 低–中 | **部分进**（M1；FTS5 / prefetch 不进） |
+| #535 | 排序不动；只定稿 + 钉稳定不变量 | 0.8.2 = 0（测试 0.1 人日） | 低 | **不进**（0.8.3 与 FTS5 / 写手清理同批） |
+| #536 | 只修 `update_evidence` 重置衰减钟 | 0.8.2 = 0.1 人日；完整闭环 2–3 人日 | 写语义变更（中–高） | **最小进**（一行；闭环 0.8.3） |
+| #537 | 定稿两套 shared 命名；`user_profiles` 休眠 | 0.8.2 = 0；接线/退役 1–2 人日 | 中（LLM 成本/覆盖风险） | **不进**（只定稿） |
+| #538 | P2 只出设计骨架 | 设计 0.5；实现 3–5 人日 | 高 | **不进**（最早 0.9.0） |
+
+### 4.2 #537（`user_profiles` + shared 两套表示）
+
+- **现状**：读路径每轮跑、写路径无调用方；表内 18 行用读路径不认的 `layer` 词表；`is_shared=0`
+  行、`layer='shared'` 20 行全是信号行；`mark_shared()` 零调用方。
+- **目标**：shared 一名一义；画像要么真存在要么明确休眠；不误导后人去「修」没坏的东西。
+- **方案**：定稿 `is_shared` = 共享长期唯一标志、`layer` = 信号行标记；`user_profiles` 0.8.2
+  不接线不删，0.8.3 独立设计「接线 vs 退役」；加测试钉住 shared scope 不返回信号行。
+- **工作量**：0.8.2 = 0（文档 + 1 测试）。
+- **风险**：低（不动代码/数据）；不接线无风险。
+- **是否进 0.8.2**：**否**。
+
+### 4.3 #536（冲突检测 / 去重 / forget）
+
+- **现状**：`ConflictDetector` / `ConflictResolver` / `ContradictionDetector` 零调用方；
+  去重 = 精确字符串相等；`search_by_predicate` 有重复定义；`SOURCE_RANK` 漏登记
+  (`agent`/`inbound`/`process_execution`)；`update_evidence` 不重置 `decay_started_at`；
+  `remember` 只有 `add`。
+- **目标**：写入前能比对（同 predicate 不同 object ⇒ 判定并留痕），能忘、能改；不丢历史。
+- **方案**：0.8.2 只做 `update_evidence` 重置衰减钟（对齐 §4.4）；归一化、冲突仲裁、
+  supersede、`forget` 的完整骨架见 §3.4.2，0.8.3 交付。
+- **工作量**：0.8.2 = 0.1 人日；完整 = 2–3 人日。
+- **风险**：中–高（自动 supersede 的「谁赢」规则若配错会吞记忆；source rank 有未登记值）。
+- **是否进 0.8.2**：**是（最小：仅一行）**；冲突闭环 **否**。
+
+### 4.4 #535（注入排序与 `last_accessed`）
+
+- **现状**：`retrieve_by_tier` 排序只看 `confidence/evidence/updated_at`；`last_accessed` 只由
+  `retrieve()` touch，而它的生产调用方含群聊注入与 curator 溢出扫描（副作用读）；无 FTS。
+- **目标**：常驻块能体现「最近被用过的」；但不得击穿稳定前缀。
+- **方案**：0.8.2 不动排序；0.8.3 先清理 `last_accessed` 写手（扫描不 touch），再把
+  `COALESCE(last_accessed, updated_at)` 作为回退键；query 相关性只用于 `memory_search`。
+- **工作量**：0.8.2 = 0；0.8.3 ≈ 0.5 人日 + 测试。
+- **风险**：改排序 = 所有会话的注入块一次性变动（缓存一次性击穿）；用被污染的字段排序会让
+  prompt 前缀带噪声。
+- **是否进 0.8.2**：**否**（只定稿 + 稳定不变量测试）。
+
+### 4.5 #534（按需召回 / FTS5 / prefetch）
+
+- **现状**：注入是静态 top-N（配置 19 槽，实测常驻 11 条）；主 Agent 无记忆检索工具；
+  `memory_archive_fts` 存在但无入口；`search()` 是 `LIKE`。
+- **目标**：模型能对「另有 N 条未注入」追问；按需检索有界、可解释、不破坏稳定前缀。
+- **方案**：0.8.2 上 `memory_search` v1（own/shared、LIKE、caller 绑定、只读）+ 注入块截断
+  指针行；FTS5 与 per-turn prefetch 留 0.8.3+。
+- **工作量**：0.5–1 人日（新工具 ~300 行 + 注册 ~40 行 + 测试 ~400 行）。
+- **风险**：低–中（新只读工具，需要正确声明 policy 与 conditional；`db_query` 已能读全表 ⇒
+  不产生新的隐私假设）。
+- **是否进 0.8.2**：**部分进**（M1 进；P3 FTS5、P4 prefetch 不进）。
+
+### 4.6 #538（compaction / reflection / expiration / lineage · P2）
+
+- **现状**：curator 只搬 tier，不写新行；`pattern` 只由闸门 LLM 自选或流程完成写入；
+  `pattern_threshold` 存而不用；无 `expires_at`、无血缘；归档 100% `capacity_overflow` /
+  少量 `decay_bottom`。
+- **目标**：把「压缩」从「丢最弱」换成「归纳成更强的一条」；短期操作事实能过期；取代能级联。
+- **方案**：见 §3.5 骨架；需要 memory 载体迁移，**只出设计**。
+- **工作量**：设计 0.5；实现 3–5 人日 + 迁移。
+- **风险**：高（自动生成的长期记忆被当已验证事实；聚类质量）。
+- **是否进 0.8.2**：**否**（P2，最早 0.9.0）。
+
+---
+
+## 五、迁移与旧库兼容
+
+### 5.1 0.8.2：零迁移 / 零配置键 / 零依赖
+
+- 不加迁移文件、不改 `memory.db` / `runtime.db` / `flow.db` 结构、不动
+  `migration_runner.MEMORY_SCHEMA_MAX`、不新增配置键（`capabilities.*` 与
+  `memory.*` 都不动）、不加依赖。
+- 0.8.2 的 SQL 全部落在**已有列**上（§5.2），与注入器今天已有假设同级。
+
+### 5.2 依赖的列与旧库假设
+
+| 列 | 来源迁移 | 0.8.2 谁用 |
+|---|---|---|
+| `id / predicate / object / category / confidence / evidence_count / status / agent_profile / scope / created_at / updated_at / last_accessed` | 002 | `memory_search`、注入器、`update_evidence` |
+| `contradiction_flag / superseded_by` | 012 | 不在 0.8.2 用 |
+| `tier / decay_started_at / decay_stopped_at / confirmed_* / is_shared / challenged` | 015 | `memory_search`（`tier` / `is_shared`）、`update_evidence`（`decay_started_at`） |
+| `target_agent / signal_type / layer / perceived_by` | 013 | `memory_search` 只用 `category <> 'signal'` 排除信号行 |
+
+- **旧库兼容姿态**：memory 载体基线 = 015，新建库与账本停在 015 的既有库都有上表全部列 ⇒
+  不需要额外兼容分支（与注入器 `SELECT … WHERE tier = ?` 同一条假设）。
+- `update_evidence` 对 `decay_started_at` 做**列存在预检**（`PRAGMA table_info`）再写，缺列
+  no-op —— 与 `set_contradiction_flag` / `set_superseded_by` 的既有写法同口径。
+- 若某库缺表/缺列（非标准库）⇒ `memory_search` 捕获 `sqlite3.Error` 回明确错误（§6.3），不崩
+  会话。
+
+### 5.3 将来加 memory 载体迁移的清单（FTS5 / expires_at / lineage 共用）
+
+1. 新迁移文件（下一个可用号），文件头 `-- carrier-db: memory`，含创建对象与触发器；
+2. `migration_runner.MEMORY_SCHEMA_MAX` 上调 + `tests/test_memory_db_first_start.py` 的基线
+   断言同步（新装库应恰好跑到新基线）；
+3. **既有库（账本已过 015）运行期不回跑迁移** ⇒ 在 `ImprintBackend._init_db()` 写幂等自愈
+   （补表/触发器/列；先例：`memory_archive.archived_at`、`memory_cursors.last_read_id`）；
+   「迁移文件 = 新装契约」与「自愈 = 旧库补列」两处必须同步改（`014` 文件头已把这写成纪律）；
+4. fresh + ledger-015 两条路径的测试；`check-docs.sh` 与 `docs/design/migration-baseline.md`
+   的相关表述同步。
+
+### 5.4 旧数据事实（0.8.2 不做自动回填）
+
+- `is_shared=0` 全表：不把 `layer='shared'` 的 20 行「升格」成 `is_shared=1`（它们是信号行，
+  升格就是把 JSON 信封塞进长期记忆块）。
+- `user_profiles` 18 行：不删、不改 `layer`、不重写（属于用户的既有数据；接线前先设计迁移）。
+- `contradiction_flag` / `superseded_by` 全为 0：不回填（历史无法判定谁该被取代）。
+
+---
+
+## 六、权限 · 预算 · 失败与回退
+
+### 6.1 权限矩阵（`memory_search`）
+
+| 面 | 规则 |
+|---|---|
+| 工具风险档 | `RISK_READ_ONLY` / `CLASS_READ` / `summary_turn: True` ⇒ 不触发审批 |
+| 归属 | 装配闭包持有 `agent_profile`，**不进** `input_schema`；`profile` 空 ⇒ 不装 + stderr 吭声 |
+| 默认可见性 | 每个 profile 都装（与 `session_search` 同理由）；可用 `capabilities.disabled_tools` 切掉；`allowed_tools` 白名单未点名则不装 |
+| 跨 profile 读 | v1 不可（无参数、无 allow-list）；`scope=shared` 只读 `is_shared=1` 的共享长期行（设计上就是跨 profile 可见） |
+| 与其他读工具的边界 | `db_query` 仍是「白名单库 + 任意只读 SQL」的通用面（`memory` 库含 `memories`）⇒ **不是**新边界；收紧它另开 issue（§10.2） |
+| 只读语义 | 不写任何列（0.8.2 连 `last_accessed` 也不 touch —— 写手语义见 §2.3.2） |
+
+### 6.2 token 预算表
+
+| 面 | 控制 | 0.8.2 上限 | 备注 |
+|---|---|---|---|
+| 常驻注入块 | 条数（`memory.injection.*`，唯一真源） | 最坏 ≤ 4,000 tokens（`estimate_tokens` 口径，测试断言） | 实测 ≈1.7–2.6K；`memory_tokens` 字段不另立账（计入 `system_tokens`） |
+| `memory_search` 单次返回 | `limit` ≤ 20、每条 object ≤ 200 字符、总 ≤ 4,000 字符 | ≈ ≤1K tokens | 回合内成本，不进前缀 |
+| 截断指针行 | 仅当 `hidden > 0` 出现，固定一句 | ≈ 15 tokens | 未截断时块字节不变 |
+| 未来 prefetch（不做） | `memory.prefetch.enabled: false` 默认关 | ≤ 500 tokens | 追加在 Zone 3 |
+
+### 6.3 失败语义与回退
+
+| 情形 | 行为 |
+|---|---|
+| 后端未接线 / 建库失败 | handler 返回 `[memory_search] ❌ 后端不可用 · backend not initialized`（复用共享 getter 的 stderr 日志）；**不**返回「无命中」冒充成功 |
+| 记忆库缺表/缺列/`sqlite3.Error` | 捕获 → 明确错误文案（「记忆库不可用或结构不匹配：…」）+ stderr 一行；不崩会话 |
+| 参数非法（空 query / 超长 / 未知 scope·tier / limit 越界 / `scope=shared` + 非 any·long_term 的 tier） | 明确报错并列出可用取值；不静默降级成「无过滤」 |
+| 无命中 | 明确「无命中」+ 建议（换关键词 / `scope=shared` / 去掉 tier） |
+| `update_evidence` 缺列 | no-op（与 `set_contradiction_flag` 同口径） |
+| 回退（发布后要撤） | 无迁移、无新配置键 ⇒ 回滚代码即可；热关某 profile：`capabilities.disabled_tools: [memory_search]`（现有减法键） |
+| 隐藏字段的边界 | `memory_search` 不返回 `status='archived'` 行；归档表检索不在 v1（见 §10.2） |
+
+### 6.4 可观测性
+
+- 工具返回自带「命中数 / 另有 N 条 / 被裁剪」三个数（可被模型看见，也可被日志看到）。
+- 注入块截断行沿用 `另有 N 条未注入`（精确值），只在 `hidden>0` 时出现。
+- 无需新增指标表：`[injector] … short=?/? decay=?/? shared_long=?/? own_long=?/?` 的 stderr
+  行已有（`build_injection` 末尾）；`memory_search` 成功/拒绝各打一行 stderr（与
+  `remember` 同风格）。
+
+---
+
+## 七、0.8.2 推荐纳入范围与实现拆分
+
+### 7.1 纳入 / 不纳入
+
+**纳入（M1，读路径补丁）**
+
+- **M1a** `memory_search` 工具 v1（§2.2；#534 M1）。
+- **M1b** 注入块截断指针行（§2.4.2；#534 P2）。
+- **M1c** `update_evidence()` 重置 `decay_started_at`（§3.4.1；#536 一行）。
+
+**不纳入**
+
+- #534 P3 FTS5、P4 per-turn prefetch（§2.5）；
+- #535 排序变更（§2.3）；
+- #536 归一化去重 / 冲突仲裁 / supersede / `remember(forget)`（§3.4.2）；
+- #537 `user_profiles` 接线、`mark_shared` 删/接（§3.2 / §3.3）；
+- #538 全部（§3.5）。
+
+### 7.2 改动清单（文件级）
+
+**M1a — `memory_search`**
+
+- 新增 `src/shepherd/tools/memory_search.py`：
+  - `MEMORY_SEARCH_TOOL_DEF`（`declare(... sole={read_only, summary_turn, class=read} conditional=True)`）；
+  - `create_memory_search_tool(backend_getter, agent_profile)` → 闭包持有 `agent_profile`；
+  - 参数校验（§2.2.1）、SQL 组装（§2.2.2 的 `own` / `shared` 两条 + 选 `shared` 时复用
+    `MemoryInjector._shared_long_filter(None)` 的谓词）、排序常量（与注入器同源）、输出格式化
+    + 裁剪（§2.2.4）。
+- 改 `src/shepherd/core/loop.py`：
+  - 新增 `_register_memory_search(registry, *, profile, allowlist)`（照 `_register_session_search`）；
+  - `_apply_allowed_tools` 中紧跟 `_register_session_search` 调用一次；无归属 ⇒ 不装 + 打 stderr；
+  - `memory_search` 的 `conditional=True` 声明由 `tool_policy.validate` 放行（与
+    `session_search` 同一条例外）。
+- 抽出共享后端 getter（`tools/remember.py::default_backend_getter` → 共享 helper 或两处 import
+  同一函数）—— **不要复制第二份**。
+
+**M1b — 截断指针行**
+
+- 改 `src/shepherd/context/injector.py::_format_tier_block`：`hidden > 0` 时在
+  `另有 {hidden} 条未注入` 之后**追加**一句 `→ 用 memory_search(query=…) 检索`。
+  只追加不改旧句（`tests/test_injector_truncation.py` 的 substring 断言继续成立）；`hidden == 0`
+  时块字节不变。
+
+**M1c — `update_evidence` 重置衰减钟**
+
+- 改 `src/shepherd/memory_backend.py::ImprintBackend.update_evidence`：`decay_started_at` 列存在
+  时同时 `decay_started_at = datetime('now','localtime')`；缺列 no-op。
+
+**文档**
+
+- 本文件 `docs/design/memory-retrieval-governance.md`；
+- `docs/README.md`：推荐阅读顺序追加一条 + 「文档 ↔ 代码映射」加一行（指向 `src/shepherd/tools/remember.py`、
+  `src/shepherd/context/injector.py`、`src/shepherd/context/injection_config.py`、
+  `src/shepherd/context/builder.py`、`src/shepherd/memory_backend.py`、
+  `src/shepherd/memory/profile_builder.py`、`src/shepherd/memory/curator.py`、
+  `src/shepherd/learning/conflict_detector.py`、`src/shepherd/core/loop.py`）；
+- 实现 PR 时同步补一句到 `memory-write-channel.md` §5.1（截断信号 → 指针行）与
+  `session-and-memory.md` §4.4（`update_evidence` 重置衰减钟）——**本 D0 不改它们**。
+
+**测试（M1 同批）**
+
+- 新增 `tests/test_memory_search.py`；扩展 `tests/test_injector_truncation.py`
+  （指针行 + 稳定不变量 + 最坏 token 上界）与 `tests/test_memory_backend.py`
+  （`update_evidence` 重置衰减钟）；镜像 `session_search` 的可见性/白名单用例到
+  `memory_search`（`tests/test_tool_visibility.py`、`tests/test_tool_allowlist.py`）。
+  完整清单见 §八。
+
+### 7.3 实现时的同步点（漏一条就红）
+
+1. **`tool_policy.validate`**：声明与 `input_schema` 同增同减；`conditional=True` 必须有，否则
+   每轮一条声明漂移告警（`_build_registry` 被装配多次）。
+2. **`tests/test_tool_visibility.py`**：`session_search` 一族的用例要镜像到 `memory_search`
+   （默认可见、可被 `disabled_tools` 切掉、`allowed_tools` 未点名不装、无归属不装）。若开
+   `SHEPHERD_VISIBILITY_SNAPSHOT` 对拍，需重新生成快照（新增可见工具是「只少不多」规则的硬失败）。
+3. **`tests/test_tool_allowlist.py`**：默认可见面 = 全量 − 全 dangerous 的断言可能计数/名单变化。
+4. **`tests/test_injector_truncation.py`**：既有 substring 断言保持；新增「指针行只在 hidden>0
+   出现」与「未截断块字节不变」。
+5. **`tests/test_memory_backend.py`**：`update_evidence` 新断言（`evidence_count` 仍 +1、
+   `decay_started_at` 被置新、缺列 no-op）。
+6. **`tests/test_memory_search.py`**（新）—— §八。
+
+### 7.4 0.8.3 / 0.9.0 候选池（不在 0.8.2）
+
+- **0.8.3**：归一化去重 + 冲突仲裁 + supersede（#536 闭环，§3.4.2）；`remember(action='forget')`；
+  `last_accessed` 写手清理 + 排序回退键（#535，§2.3.2）；`search_by_predicate` 重复定义合并；
+  `SOURCE_RANK` 补表 + 写手覆盖测试；FTS5（#534 P3，含归档表检索入口）；
+  `user_profiles` 接线 vs 退役（#537，独立设计）；`mark_shared` 删/接。
+- **0.9.0**：compaction / reflection 边界 / expiration / lineage（#538，§3.5）；per-turn prefetch
+  （#534 P4，仅在通过缓存与成本评估后）。
+
+---
+
+## 八、测试清单
+
+> 0.8.2 只跑定向测试（新增/改动的文件 + `-k "memory or injector or tool_visibility or tool_policy"`），
+> 不在本地跑全量。
+
+### 8.1 `tests/test_memory_search.py`（新增）
+
+1. **参数契约**：缺 `query` / 空白 `query` / >200 字符 / >8 个词 ⇒ 明确报错；未知 `scope` /
+   `tier` ⇒ 明确报错；`limit` 0 / 21 / 非整数 ⇒ 明确报错（不静默夹取）；缺省 `limit=5`；
+   `scope=shared` + `tier=short_term` ⇒ 报错。
+2. **own 可见范围**：A 的行只被 A 查到；B 写同 predicate 的行不在 A 的 `scope=own` 结果里
+   （阴性对照）；`scope='user'` 与 `scope='agent'` 两种行都能查到。
+3. **own 排除信号**：`category='signal'` 的行（含 `layer='shared'` 的 20 行形态）不出现在
+   `scope=own` 结果里。
+4. **shared 可见范围**：`tier='long_term' AND is_shared=1 AND status='active'` 跨 profile 可见；
+   `is_shared=1` 但 `tier='short_term'` 不可见（与注入器同 WHERE）；`layer='shared'` 的信号行
+   不可见；archived 的 `is_shared` 行不可见。
+5. **关键词语义**：多词 AND（两个词分别在 predicate 与 object 也能命中）；仅命中其一的词不
+   命中；ASCII 大小写不敏感；`%` / `_` / `\` 按字面匹配（`query="%"` 不会命中所有行）；无命中
+   明确文案。
+6. **排序**：同一数据下，`memory_search` 返回顺序 == 注入器 `retrieve_by_tier` 的顺序（同一
+   排序键单一真源）；`id` 兜底确定性。
+7. **输出裁剪**：`object` 200 字符截断并带「已截断」；总长 ≤ 4,000 字符；命中数 > limit 时
+   「另有 N 条命中未列出」且 N 精确。
+8. **只读事实**：调用前后 DB 的 `last_accessed` / `updated_at` / `evidence_count` 不变
+   （`memory_search` 不写任何列）。
+9. **失败语义**：后端 `None` ⇒ 「后端不可用」文案（不是「无命中」）；DB 抛 `sqlite3.Error`
+   ⇒ 明确错误；空结果 ≠ 错误。
+10. **装配**：`input_schema` 不含 `agent_profile`；`profile` 空 ⇒ 不装 + stderr 吭声；
+    `allowed_tools` 未点名 ⇒ 不装；`capabilities.disabled_tools: ["memory_search"]` ⇒ 不可见；
+    `tool_policy.validate` 不报漂移；`_apply_tool_visibility` 后可见。
+
+### 8.2 注入排序与预算（扩展 `tests/test_injector_truncation.py` 或新建）
+
+1. **指针行**：`hidden > 0` 时块尾同时有 `另有 N 条未注入` 与 `memory_search` 指针句；
+   `hidden == 0` / 恰好等于上限时两者都不出现（块字节与改动前一致）。
+2. **稳定不变量**：同一记忆集合连续两次 `build_injection` 输出相等；无写库（`last_accessed`
+   不变——注入不 touch）。
+3. **预算守卫**：按配置条数上限 × 500 字符 object 构造最坏块，`TokenBudget.estimate_tokens`
+   ≤ 4,000。
+4. 既有四段上限 / 精确 N / 配置抬高断言全部保持绿。
+
+### 8.3 后端 / 工具 / 回归
+
+1. `tests/test_memory_backend.py` 增：`update_evidence` → `evidence_count+1`、`updated_at` 更新、
+   `decay_started_at` 置新；缺列库 no-op 不崩。
+2. `tests/test_tool_policy.py`：`memory_search` 声明通过校验（与 `session_search` 同形）。
+3. `tests/test_tool_visibility.py`：镜像 `session_search` 的 4 条用例到 `memory_search`。
+4. 回归：`tests/test_memory_injector_isolation.py`（注入隔离不变）、
+   `tests/test_memory_injection_config.py`、`tests/test_remember_tool.py`、
+   `tests/test_remember_wiring.py`、`tests/test_conflict_detection.py`（未接线状态不变）。
+
+### 8.4 文档与门禁
+
+- `bash scripts/check-docs.sh`（相对链接零死链 / 文档 ↔ 代码映射可解析 / 反向指针）。
+- `bash scripts/dev-preflight.sh commit`（暂存 diff 红线）→ 提交；`bash scripts/dev-preflight.sh push`
+  （未推送范围 + 提交信息）。
+- 单 commit、docs-only、类型 `docs(design)`、body 带 `Refs #534`–`#538`。
+
+---
+
+## 九、验收标准
+
+**本文档（D0）**
+
+1. #534–#538 每项都有：现状 / 目标 / 方案 / 工作量 / 风险 / 是否进 0.8.2 的明确结论（§四）。
+2. 读路径（注入 + 按需召回）与写路径（画像 / shared / 冲突 / 压缩）的阶段边界写清（§二 / §三 /
+   §3.1 / §7.4）。
+3. 迁移与旧库兼容（§五）、注入 token 预算（§2.4）、失败与回退（§6.3）各有一节。
+4. 0.8.2 推荐纳入范围与实现拆分（§七）+ 测试清单（§八）。
+5. `bash scripts/check-docs.sh` 通过；单 commit docs-only PR；`dev-preflight` 通过。
+6. P2（#538）没有被塞进 0.8.2。
+
+**0.8.2 实现（M1a–M1c 交付时的验收）**
+
+1. 主 Agent 在注入块出现「另有 N 条未注入」时能调 `memory_search` 把未注入的记忆查回来；
+   `scope=own` 查不到别的 profile 的私有行（阴性对照）；`scope=shared` 只返回 `is_shared=1` 的
+   长期行。
+2. 未截断时注入块与 0.8.1 逐字节相同；截断时只多一句指针。
+3. `memory_search` 调用前后 `memories` 表无任何列被写（只读）。
+4. `update_evidence` 命中后 `decay_started_at` 更新；`evidence_count` 仍 +1。
+5. 零迁移 / 零新配置键 / 零新依赖；`check-docs.sh` 与定向测试绿。
+6. 回退路径可用：`capabilities.disabled_tools: ["memory_search"]` 立即对该 profile 隐藏工具。
+
+---
+
+## 十、风险、未决与明确不做
+
+### 10.1 风险
+
+- **R1 prompt 缓存**：0.8.2 不动排序 ⇒ 常驻块字节不变，缓存无影响（指针行只在截断时出现，
+  而截断状态不随轮次变化）。0.8.3 若把 `last_accessed` 放进排序键，每次主动召回会让下一轮
+  注入块顺序变化一次（一次性缓存失效）—— 可接受，但要有意为之。
+- **R2 模型高频调用 `memory_search`**：每次输出 ≤ 4,000 字符；在工具 description 里写明
+  「先看注入块；`另有 N 条未注入` 时再查，一次 1–2 个查询」。
+- **R3 `db_query` 绕过**：`memory_search` 不提供隔离（§2.2.6）；若团队把它当权限边界会误判。
+  在文档与工具 description 里写明「caller 绑定是默认不是边界；`db_query` 仍可读整表」。
+- **R4 工具可见性/漂移守卫**：新工具必须带 `policy` 声明且 `conditional=True`；否则每轮告警
+  或测试红（§7.3）。
+- **R5 `update_evidence` 重置衰减钟**：被反复验证的行衰减变慢 ⇒ active 行数上升，周整理归档
+  的压力变大（容量上限 100/用户仍兜底）。属设计承诺，可接受。
+- **R6 `user_profiles` 既有数据**：0.8.2 不碰；将来接线前必须先设计「词表对齐 + 不覆盖手写行
+  + upsert」。
+- **R7 #536 若提前自动 supersede**：source rank 有未登记值（`process_execution` 等）时判定会
+  静默偏向旧值或噪声 ⇒ 必须先补表再接线。
+- **R8 FTS5 若仓促上**：memory 载体迁移 + 账本不回跑 = 最容易「新装能跑、老库 `no such table`」
+  的形态（`session-and-memory.md` §4.9 已记过一次教训）⇒ 必须两路径测试。
+
+### 10.2 未决（留后续）
+
+1. 是否给 `memory_search` 增加跨 profile 的 allow-list（`capabilities.memory_search_allow`）——
+   需真实需求出现再按 `session_search` 同形加。
+2. 是否收紧 `db_query` 的 `memory` 库面（移出 `memories` 或对 memory 库读走审批）—— 另一张
+   issue，涉及现有依赖方。
+3. `user_profiles`：0.8.3 选「接线」还是「退役」。
+4. `mark_shared`：删还是接（要「谁能把记忆标成共享」的工作流）。
+5. 归档表按需检索（`memory_archive_fts` 无工具入口）是否与 FTS5 同批做。
+6. `memory_search` 是否要支持 `since`/`until` 时间过滤（`session_search` 有；v1 不做）。
+7. 冲突仲裁里「同 predicate 不同 object」是否要考虑 `category` 差异（`preference` vs `fact`）。
+
+### 10.3 明确不做
+
+- 不做 per-turn prefetch（§2.5.2）。
+- 不改注入排序（0.8.2）。
+- 不新增配置键 / 迁移 / 依赖。
+- 不物理删除任何记忆（归档是 `status='archived'` 或 `archive_to_external`）。
+- 不把 `layer='shared'` 当共享长期过滤条件。
+- 不做知识图谱 / 实体链接（行数几百级，稀疏词法够用；`#538` 里也不做）。
+- 不做 embeddings / 向量检索（同上）。
+
+---
+
+## 十一、待确认（设计定稿时已按本节结论拍板）
+
+- [`memory_search` 的 scope 档位](#22-memory_search-工具契约534--d2d7)：`own` + `shared` 两档、
+  无跨 profile（§2.2.2）—— 已拍板。
+- [0.8.2 的边界](#71-纳入--不纳入)：只 M1a–M1c；P2 不进 —— 已拍板。
+- [shared 语义](#33-537--shared-是一词两义d12)：`is_shared` 唯一；`layer` 只标信号行 —— 已拍板。
+- [排序](#23-注入排序535--d8--d9-082-不动)：0.8.2 不动、0.8.3 与写手清理/FTS5 同批 —— 已拍板。
+- [`user_profiles`](#32-537--user_profiles-零行与画像休眠d11)：0.8.2 不接线不删 —— 已拍板。
