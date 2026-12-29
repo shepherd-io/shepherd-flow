@@ -510,8 +510,16 @@ def validate_role_key(key: Any, *, field: str = "key") -> str:
     return value
 
 
-def validate_policy_key(key: Any, *, field: str = "policy_key") -> str:
-    value = str(key or "").strip().lower()
+def validate_policy_key(
+    key: Any, *, field: str = "policy_key", enforce_lowercase: bool = False
+) -> str:
+    """策略 key 形态校验。
+
+    ``enforce_lowercase=True``：要求调用方**原样**给出小写形态（不静默
+    ``lower()`` 放行「大写 key 被改写成另一个 key」的语义）。
+    """
+    raw = str(key or "").strip()
+    value = raw if enforce_lowercase else raw.lower()
     if not value or not _KEY_RE.match(value):
         raise ConfigError(
             "invalid_policy_key",

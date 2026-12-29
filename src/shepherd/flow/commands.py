@@ -313,6 +313,7 @@ _IDEM_PATH = {
     "update_workflow_role": "flow.commands.update_workflow_role",
     "delete_workflow_role": "flow.commands.delete_workflow_role",
     "create_workflow_policy": "flow.commands.create_workflow_policy",
+    "clone_workflow_policy": "flow.commands.clone_workflow_policy",
     "update_workflow_policy": "flow.commands.update_workflow_policy",
     "set_workflow_role_preset": "flow.commands.set_workflow_role_preset",
     "set_project_workflow_binding": "flow.commands.set_project_workflow_binding",
@@ -474,6 +475,14 @@ _REQUIRED_TABLES = {
         "domain_events",
     ),
     "create_workflow_policy": (
+        "workflow_policies",
+        "workflow_statuses",
+        "workflow_roles",
+        "workflow_transitions",
+        "workflow_transition_roles",
+        "domain_events",
+    ),
+    "clone_workflow_policy": (
         "workflow_policies",
         "workflow_statuses",
         "workflow_roles",
@@ -20382,6 +20391,170 @@ def create_workflow_policy(
         )
 
 
+def clone_workflow_policy(
+    credential: subjects.Credential | None,
+    *,
+    source_policy_key: str,
+    policy_key: str,
+    name: str,
+    reason: str = "",
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """克隆一份全局策略成新策略（201；``If-Match: rev=0``；源含内置 ``default``）。
+
+    忠实拷贝源策略当前的 ``initial_status`` 与全部迁移边（``transition_key`` /
+    角色矩阵逐字照抄），新行 ``builtin=0`` / ``revision=1``；不拷绑定 / Issue /
+    角色预设，源策略一字不改（连源 ``revision`` 都不动）。拷贝前用同一支
+    :func:`_validate_policy_payload` 复核源 —— 坏源 400，不洗成干净新行。
+    """
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    if expected_revision is not None and int(expected_revision) != 0:
+        return _fail(
+            CODE_VERSION_CONFLICT,
+            f"克隆新建策略必须用 If-Match: rev=0（收到 rev={expected_revision}）",
+            current_revision=0,
+        )
+    try:
+        # 新 key 必须**原样**就是小写形态（不静默 lowercase 后放行同名冲突）。
+        key_s = workflow_config.validate_policy_key(policy_key, enforce_lowercase=True)
+        if key_s == status_policy.DEFAULT_POLICY_KEY:
+            raise workflow_config.ConfigError(
+                "builtin_policy_immutable",
+                f"内置策略 key 保留，不可作为新策略 key：{key_s}",
+                policy_key=key_s,
+            )
+    except workflow_config.ConfigError as exc:
+        return _workflow_config_fail(exc)
+    source_s = str(source_policy_key or "").strip()
+    body = {
+        "policy_key": key_s,
+        "name": name,
+        "reason": reason_s,
+        "source_policy_key": source_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "clone_workflow_policy")
+            if broken is not None:
+                return broken
+            subject, denied = _verify_workflow_manage(credential, work, now_ms=now)
+            if denied is not None:
+                return denied
+            idem, early, fail = _idem_guard(
+                work, credential, "clone_workflow_policy", body, idempotency_key
+            )
+            if early is not None:
+                return early
+            source_row = workflow_config.record_stat(
+                work, "workflow_policies", "policy_key", source_s
+            )
+            if source_row is None:
+                return fail(
+                    _fail(
+                        CODE_WORKFLOW_NOT_FOUND,
+                        f"源策略不存在：{source_s}",
+                        policy_key=source_s,
+                    )
+                )
+            existing = workflow_config.record_stat(
+                work, "workflow_policies", "policy_key", key_s
+            )
+            if existing is not None:
+                return fail(
+                    _fail(
+                        CODE_VERSION_CONFLICT,
+                        f"策略 key 已存在：{key_s}",
+                        current_revision=_revision_of(existing),
+                        reason="duplicate_key",
+                        policy_key=key_s,
+                    )
+                )
+            source = workflow_config.policy_view(work, source_row)
+            source_revision = int(source.get("revision") or 0)
+            try:
+                normalized = _validate_policy_payload(
+                    work,
+                    name=name,
+                    initial_status=source["initial_status"],
+                    transitions=source["transitions"],
+                )
+            except workflow_config.ConfigError as exc:
+                if exc.reason in ("label_required", "label_too_long"):
+                    # 新 name 自己不合法（调用方给错），不是源策略的问题。
+                    return fail(_workflow_config_fail(exc))
+                return fail(
+                    _fail(
+                        CODE_INVALID_WORKFLOW_CONFIG,
+                        f"源策略校验失败：{exc}",
+                        reason=exc.reason,
+                        source_policy_key=source_s,
+                        **exc.detail,
+                    )
+                )
+            work.execute(
+                "INSERT INTO workflow_policies"
+                " (policy_key, name, initial_status, builtin, revision) VALUES (?, ?, ?, 0, 1)",
+                (key_s, normalized["name"], normalized["initial_status"]),
+            )
+            _write_policy_transitions(work, key_s, normalized["transitions"])
+            after = {
+                "policy_key": key_s,
+                "name": normalized["name"],
+                "initial_status": normalized["initial_status"],
+                "builtin": False,
+                "revision": 1,
+                "transitions": normalized["transitions"],
+            }
+            _workflow_event(
+                work,
+                "workflow.policy_changed",
+                "workflow_policy",
+                key_s,
+                subject=subject,
+                operation="clone",
+                before=None,
+                after=after,
+                revision=1,
+                reason=reason_s,
+                extra={
+                    "cloned_from": source_s,
+                    "cloned_from_revision": source_revision,
+                },
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+                now_ms=now,
+            )
+            result = CommandResult(
+                True,
+                "",
+                201,
+                {
+                    "policy": after,
+                    "revision": 1,
+                    "changed": True,
+                    "cloned_from": source_s,
+                    "cloned_from_revision": source_revision,
+                },
+                revision=1,
+            )
+            _idem_finish(work, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+    except sqlite3.IntegrityError as exc:
+        return _fail(
+            CODE_INVALID_WORKFLOW_CONFIG, f"写入被存储层拒绝：{exc}", reason="integrity_error"
+        )
+
+
 def update_workflow_policy(
     credential: subjects.Credential | None,
     *,
@@ -25205,6 +25378,7 @@ __all__ = [
     "CODE_WORKFLOW_NOT_FOUND",
     "WORKFLOW_ACTION_MANAGE",
     "create_automation_rule",
+    "clone_workflow_policy",
     "create_workflow_policy",
     "create_workflow_role",
     "create_workflow_status",

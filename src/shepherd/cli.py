@@ -1115,6 +1115,32 @@ def _parse_args():
     a_status.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
     a_status.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
 
+    # workflow subcommand —— 工作流配置（0.8.2 · #511 M1）：``policy clone``。
+    # 设计 · Design: docs/design/workflow-policy-clone-rebind.md §3.7
+    workflow_parser = subparsers.add_parser(
+        "workflow",
+        help="工作流配置（policy clone）· Workflow config",
+    )
+    workflow_sub = workflow_parser.add_subparsers(dest="workflow_action")
+
+    wf_policy = workflow_sub.add_parser(
+        "policy", help="全局迁移策略（clone）· Workflow policies"
+    )
+    wf_policy_sub = wf_policy.add_subparsers(dest="policy_action")
+
+    wf_clone = wf_policy_sub.add_parser(
+        "clone", help="克隆一份策略成新策略（源含内置 default）· Clone a policy"
+    )
+    wf_clone.add_argument("source_key", help="源策略 key（含 default）· Source policy key")
+    wf_clone.add_argument("--key", dest="policy_key", required=True, help="新策略 key")
+    wf_clone.add_argument("--name", required=True, help="新策略名称 · New policy name")
+    wf_clone.add_argument("--reason", required=True, help="理由 · Reason")
+    wf_clone.add_argument(
+        "--as", dest="actor", default=None, help="操作者 uid（必填）· Acting uid"
+    )
+    wf_clone.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+    wf_clone.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+
     # approval subcommand —— 审批作用域 grant 运维入口（0.8.0 · #213 · M4）。
     # 设计 · Design: docs/design/approval-scope.md §7.2 / §7.4。
     # 只有 always 落库（flow.db::approval_grants）；session 在网关进程内存里（CLI 撤不了）。
@@ -3894,6 +3920,62 @@ def _handle_automation(args) -> int:
     return 2
 
 
+def _handle_workflow(args) -> int:
+    """``workflow`` 子命令 —— 0.8.2 · #511 M1：``policy clone``。
+
+    设计 · Design: docs/design/workflow-policy-clone-rebind.md §3.7。
+    写路径走 :mod:`shepherd.flow.commands`（与 API 同一套授权 / 校验 / 审计 / 幂等）。
+
+    退出码 · Exit codes:
+      0 成功 / 1 命令失败（权限不足、key 冲突、源不存在…）/ 2 参数非法（未落库）
+    """
+    from .flow import commands as flow_commands
+    from .flow import subjects as flow_subjects
+
+    action = getattr(args, "workflow_action", None)
+    policy_action = getattr(args, "policy_action", None)
+    if action != "policy" or policy_action != "clone":
+        print("Error: 缺少工作流动作（policy clone）", file=sys.stderr)
+        return 2
+
+    actor = (getattr(args, "actor", None) or "").strip()
+    if not actor:
+        print(
+            "Error: 需要 --as <uid>（全局策略写没有项目上下文可猜操作者） · pass --as <uid>",
+            file=sys.stderr,
+        )
+        return 2
+    credential = flow_subjects.Credential(uid=actor)
+    db = (getattr(args, "db", None) or "").strip() or None
+    result = flow_commands.clone_workflow_policy(
+        credential,
+        source_policy_key=str(getattr(args, "source_key", "") or ""),
+        policy_key=str(getattr(args, "policy_key", "") or ""),
+        name=str(getattr(args, "name", "") or ""),
+        reason=str(getattr(args, "reason", "") or ""),
+        expected_revision=0,
+        idempotency_key=f"cli:{uuid.uuid4().hex}",
+        path=db,
+    )
+    if not result.ok:
+        payload = result.data if isinstance(result.data, dict) else {}
+        detail = str(payload.get("message") or payload.get("reason") or "")
+        reason = str(payload.get("reason") or "")
+        extra = f" (reason={reason})" if reason and reason != detail else ""
+        print(f"Error: [{result.code or 'unknown'}] {detail}{extra}", file=sys.stderr)
+        return 1
+    data = dict(result.data or {})
+    if getattr(args, "as_json", False):
+        print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+        return 0
+    policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    print(
+        f"cloned policy {policy.get('policy_key')} from {data.get('cloned_from')} "
+        f"(source rev={data.get('cloned_from_revision')}) → rev={data.get('revision')}"
+    )
+    return 0
+
+
 def _handle_identity(args) -> int:
     """``identity`` 子命令 · Identity attributes / app scopes（#442 · M6）。
 
@@ -5106,6 +5188,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_gate(args)
     if args.command == "automation":
         return _handle_automation(args)
+    if args.command == "workflow":
+        return _handle_workflow(args)
     if args.command == "ownership":
         return _handle_ownership(args)
     if args.command == "identity":
