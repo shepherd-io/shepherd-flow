@@ -145,6 +145,9 @@ REQUIRED_LATEST_COLUMNS = {
     ("issue_gate_results", "decider_source"),
     ("issue_gate_results", "decider_mode"),
     ("issue_gate_results", "self_decided"),
+    # 075 · 0.8.3 · #434 M1：门禁结论 provenance（gate | late；默认 gate = 老行仍是
+    # 真实门禁结论，绝不当成 late）
+    ("issue_gate_results", "verdict_origin"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。

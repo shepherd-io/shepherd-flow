@@ -1,0 +1,28 @@
+-- 075: 0.8.3 / #434 M1 · gate verdict provenance (issue_gate_results.verdict_origin)
+-- Late gate verdicts: queryable provenance column so a backfilled pass is never
+-- indistinguishable from a gate-position pass
+--
+-- 对应设计：docs/design/work-item-status-and-roles.md §8.18（0.8.3 · #434 M1 写入面）
+-- 对应代码：src/shepherd/flow/db.py（_RUNTIME_COLUMN_DDL 同列同序）
+--           src/shepherd/flow/issue_gates.py（append_result verdict_origin / _results_item）
+--           src/shepherd/flow/lifecycle_actions.py（backfill_gate_verdict 写 'late'）
+--           src/shepherd/flow/commands.py（record_late_gate_verdict）
+--
+-- requires-table: issue_gate_results
+--
+-- 为什么需要：
+--   * 「done 之后补记一条 pass」与「门禁位置上真的判过 pass」逐字段不可区分的话，
+--     任何按行统计（decision='pass'）的消费者都会把事后补记算成当时过门。
+--     把 provenance 做成**可查询的显式列**（verdict_origin ∈ gate | late），
+--     raw consumer 可以直接 filter，而不是把关键语义埋在 evidence_json 里。
+--   * 只允许 pass 补记；正常门禁链与 record_skips 的写入一律 'gate'。
+--
+-- 幂等 / 升级窗口安全：
+--   * 只 ADD COLUMN，NOT NULL + DEFAULT（存量行天然 = 'gate' = 今天的真实门禁结论，
+--     零回填、零新表、零 seed）；与 append-only 触发器不冲突（触发器只拒 UPDATE / DELETE）。
+--   * 无 CHECK：枚举合法性由写侧校验、读侧 fail closed（缺列 / 脏值 ⇒ gate），
+--     与既有 ALTER 只补列的纪律一致。
+--   * 🔴 生产 flow.db 不跑 MigrationRunner：运行时由 flow/db.py::ensure_schema() 自愈
+--     （_RUNTIME_COLUMN_DDL），本文件与它逐列同序 —— **改一处要改两处**。
+
+ALTER TABLE issue_gate_results ADD COLUMN verdict_origin TEXT NOT NULL DEFAULT 'gate';

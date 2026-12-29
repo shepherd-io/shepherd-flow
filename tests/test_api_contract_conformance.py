@@ -73,6 +73,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         # 054 · Issue 级 Review / QA 门禁判定（0.4.0）
         "POST /v1/issues/{issueId}/review",
         "POST /v1/issues/{issueId}/qa",
+        # 0.8.3 · #434 M1 · done Issue 事后门禁 verdict 补记（late verdict；只 pass）
+        "POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts",
         # Issue 负责人（需求 / 缺陷）：空串 = 撤销指派
         "POST /v1/issues/{issueId}/assign",
         "POST /v1/tasks/{taskId}/reassign",
@@ -367,6 +369,17 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/issues/issue-1/qa",
         {"decision": "pass"},
+    ),
+    # 0.8.3 · #434 M1 · late verdict（样例 Issue 不存在 ⇒ 404，只证明「不是 501」；
+    # 正面语义由 tests/test_gate_late_verdict.py 覆盖）
+    "POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts": (
+        "POST",
+        "/v1/issues/issue-1/gates/review/late-verdicts",
+        {
+            "decision": "pass",
+            "reason": "事后补记样例",
+            "evidence": {"url": "https://ci.example/pipeline/1"},
+        },
     ),
     # 批次 E：改派（task-1 不存在 ⇒ 404，只证明「不是 501」；继承语义由
     # test_api_ops_write.py 正面覆盖）

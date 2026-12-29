@@ -703,6 +703,10 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     ("issue_gate_results", "decider_source", "TEXT NOT NULL DEFAULT 'slot'"),
     ("issue_gate_results", "decider_mode", "TEXT NOT NULL DEFAULT 'independent'"),
     ("issue_gate_results", "self_decided", "INTEGER NOT NULL DEFAULT 0"),
+    # 075 · 0.8.3 / #434 M1 · 门禁结论 provenance：'gate'（门禁位置上的真实判定，
+    #   含 skipped）/ 'late'（done 之后经 late-verdicts 端点补记的 pass）。存量行
+    #   默认 'gate' = 今天的真实结论；读侧缺列 / 脏值 fail closed ⇒ gate。
+    ("issue_gate_results", "verdict_origin", "TEXT NOT NULL DEFAULT 'gate'"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：

@@ -532,6 +532,8 @@ _REQUIRED_TABLES = {
     ),
     # 0.7.0 · #434 M5 · Issue 状态纠错：不改表 / 不新增迁移；状态目录表可缺（回落内置 7 个）
     "correct_issue_status": ("issues", "project_members", "domain_events"),
+    # 0.8.3 · #434 M1 · done Issue 事后门禁 verdict 补记（late verdict）
+    "late_gate_verdict": ("issues", "project_members", "issue_gate_results", "domain_events"),
     # 0.4.0（054）· Issue 级 Review / QA 门禁判定：结论表必须已迁出
     "gate_decision": ("issues", "project_members", "issue_gate_results"),
     # Issue 编辑：读 / 写 ``issues`` 本体 + 项目角色判定 + 审计流水
@@ -14663,6 +14665,184 @@ def gate_decision(
 
 
 _GATE_DECISIONS: tuple[str, ...] = ("pass", "rework")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# ⑦c 0.8.3 · #434 M1 · done Issue 事后门禁 verdict 补记（late verdict）
+# ══════════════════════════════════════════════════════════════════════════
+
+#: late verdict 请求体的合法字段（未知字段 400 ``unknown_body_field``；app 层白名单）。
+LATE_GATE_VERDICT_BODY_FIELDS: tuple[str, ...] = (
+    "decision",
+    "reason",
+    "evidence",
+    "expected_revision",
+)
+
+
+def record_late_gate_verdict(
+    credential: subjects.Credential | None,
+    *,
+    issue_id: str,
+    gate_key: str,
+    decision: str = "",
+    reason: str = "",
+    evidence: Any = None,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """``POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts`` —— 事后门禁判定补记。
+
+    判定与写入都在 :func:`shepherd.flow.lifecycle_actions.backfill_gate_verdict`
+    （本函数不写业务 SQL）：对已 ``done`` 的交付快照**现在**做一次 ``pass`` 判定，
+    落一条 ``verdict_origin='late'`` 的结论行 + ``revision + 1`` + 一条
+    ``issue.gate_verdict_backfilled`` 事件；不改状态 / 快照 / 时间戳。
+
+    形状面（400，鉴权前）：``gate_key ∈ review | qa``；``decision`` 必填且 == ``pass``；
+    ``reason`` 非空（``reason_required``）；``evidence`` **必填非空**（复核 P1：不能空口
+    盖章），且不得自带保留键 ``late_verdict``（``reason=reserved_evidence_key``）。
+
+    权限面与 :func:`gate_decision` 对称：maintainer 及以上走 ``issue:gate_decide``；
+    developer 走责任槽位条件动作（``issue:review_own`` / ``issue:qa_own``，策略引擎
+    按 ``review_pass`` / ``qa_pass`` 的角色并集判）；自动化主体 ⇒ 403。
+    """
+    issue_s = str(issue_id or "").strip()
+    if not issue_s:
+        return _fail(CODE_INVALID_ARGUMENT, "issue_id 必填")
+    key = str(gate_key or "").strip().lower()
+    if key not in ("review", "qa"):
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"gate_key 只能是 review / qa，收到 {gate_key!r}",
+            gate_key=gate_key,
+            allowed=["review", "qa"],
+        )
+    verdict = str(decision or "").strip().lower()
+    if verdict != "pass":
+        return _fail(
+            CODE_INVALID_ARGUMENT,
+            f"late verdict 只允许 decision=pass，收到 {decision!r}",
+            decision=decision,
+            allowed=["pass"],
+        )
+    reason_s = str(reason or "").strip()
+    if not reason_s:
+        return _fail(
+            CODE_REASON_REQUIRED, "late verdict 必须给出原因（reason）", field="reason"
+        )
+    try:
+        issue_gates.require_evidence(evidence)
+        issue_gates.reject_reserved_evidence_key(evidence)
+    except issue_gates.IssueGateError as exc:
+        return _fail(exc.code, str(exc), **exc.detail)
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as conn:
+            broken = _precondition(conn, "late_gate_verdict")
+            if broken is not None:
+                return broken
+            story, outcome = _read_story_ref(conn, issue_s)
+            if story is None:
+                return _fail(
+                    CODE_STORY_NOT_FOUND,
+                    f"story={_story_not_found_text(issue_s, outcome)}",
+                )
+            story_s = str(story["id"] or issue_s)
+            project = subjects.project_of_story(conn, story_s)
+            if project:
+                # 与 gate_decision 逐字同一套授权面：maintainer / owner 走
+                # issue:gate_decide；developer 回落责任槽位条件动作（策略引擎判角色矩阵）。
+                subject, authz_action = _verify_role_or_own(
+                    credential,
+                    conn,
+                    now_ms=now,
+                    project_id=project,
+                    issue_id=story_s,
+                    role_action="issue:gate_decide",
+                    own_action=f"issue:{key}_own",
+                    policy_effect=(
+                        status_policy.EFFECT_REVIEW_PASS
+                        if key == "review"
+                        else status_policy.EFFECT_QA_PASS
+                    ),
+                    policy_to_status="reviewed" if key == "review" else "accepted",
+                )
+            else:
+                subject, authz_action = _verify(
+                    credential,
+                    conn,
+                    now_ms=now,
+                    project_id=project,
+                    action="issue:read",
+                ), "issue:gate_decide"
+            if not subject.verified:
+                return _from_subject(subject)
+
+            idem, early = _idem_begin(
+                conn,
+                credential,
+                f"late_gate_verdict:{key}",
+                {
+                    "issue_id": story_s,
+                    "gate_key": key,
+                    "decision": verdict,
+                    "reason": reason_s,
+                    "evidence": evidence,
+                },
+                idempotency_key,
+            )
+            if early is not None:
+                return early
+
+            current = _revision_of(story)
+            expected = current if expected_revision is None else int(expected_revision)
+            if expected != current:
+                return _fail(
+                    CODE_VERSION_CONFLICT,
+                    f"revision {expected} != {current}",
+                    current_revision=current,
+                )
+
+            try:
+                data = flow_lifecycle.backfill_gate_verdict(
+                    conn,
+                    story_s,
+                    gate_key=key,
+                    decision=verdict,
+                    reason=reason_s,
+                    evidence=evidence,
+                    actor_uid=subject.uid,
+                    actor_owner_uid=subject.owner_uid,
+                    actor_kind=subject.kind,
+                    actor_audit_uid=subject.audit_uid,
+                    project_role=subject.project_role,
+                    effective_uid=_effective_uid(subject),
+                    authz_action=authz_action,
+                    expected_revision=current,
+                    now_ms=now,
+                )
+            except flow_lifecycle.LifecycleError as exc:
+                return _fail(exc.code, str(exc), **exc.detail)
+
+            data = dict(data)
+            data["issue_id"] = story_s
+            data["story_id"] = story_s
+            data["request_id"] = request_id
+            result = CommandResult(
+                True,
+                "",
+                200,
+                data,
+                revision=int(data.get("revision") or current),
+            )
+            _idem_finish(conn, credential, idem, result)
+            return result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
 # ══════════════════════════════════════════════════════════════════════════
