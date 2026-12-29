@@ -66,6 +66,13 @@ EFFECT_TARGET_STATUS: dict[str, str] = {
 #: category）。终态不可作为任何迁移边的 ``from_status``（所有 effect 都拒）。
 TERMINAL_STATUS_CATEGORY = "done"
 
+#: 0.8.2 · #540：**投影边** —— 不是人做的迁移，由唯一投影写手
+#: ``flow/commands.py::_project_issue_status`` 按任务聚合写入（有主未开工 ⇒
+#: ``open → assigned``）。默认策略**不配** ``open → assigned`` 的人迁移边（策略矩阵
+#: 只记「人做的迁移」）；但可达性 / 重绑资格判定必须把投影边算进图里（仅当策略
+#: 自身引用了目标状态），否则 ``assigned`` 在默认策略里永远「不可达」。
+PROJECTION_EDGES: tuple[tuple[str, str], ...] = (("open", "assigned"),)
+
 #: 内置角色（迁移 062 seed 的 5 个）。
 ROLE_HANDLER = "handler"
 ROLE_REVIEWER = "reviewer"
@@ -165,7 +172,9 @@ _BUILTIN_DEFAULT_TRANSITIONS: tuple[
     tuple[str, str, str, str, int, int, tuple[str, ...]], ...
 ] = (
     ("start_open", "open", "in_progress", EFFECT_START, 0, 0, (ROLE_HANDLER,)),
+    ("start_assigned", "assigned", "in_progress", EFFECT_START, 0, 0, (ROLE_HANDLER,)),
     ("resolve_open", "open", "resolved", EFFECT_RESOLVE, 0, 0, (ROLE_HANDLER,)),
+    ("resolve_assigned", "assigned", "resolved", EFFECT_RESOLVE, 0, 0, (ROLE_HANDLER,)),
     ("resolve_in_progress", "in_progress", "resolved", EFFECT_RESOLVE, 0, 0, (ROLE_HANDLER,)),
     ("start_reopen", "reopen", "in_progress", EFFECT_START, 0, 0, (ROLE_HANDLER,)),
     ("resolve_reopen", "reopen", "resolved", EFFECT_RESOLVE, 0, 0, (ROLE_HANDLER,)),

@@ -591,7 +591,12 @@ def test_start_run_creates_a_running_row(world: World):
     # runs 之外零变化（run.started 事件是契约要求的那一条，单独断言）
     assert _table_counts(world) == before
     # claimed + first_owner_set + assigned（首次 claim 自动指派）+ started
-    assert _count(world, "SELECT COUNT(*) FROM domain_events") == 4
+    # + issue.status_projected（0.8.2 · #540：同一 claim 事务把 Issue 投影到 in_progress）
+    assert _count(world, "SELECT COUNT(*) FROM domain_events") == 5
+    projected = _one(world, "SELECT payload_json FROM domain_events WHERE action = 'issue.status_projected'")
+    projected_payload = json.loads(projected["payload_json"])
+    assert projected_payload["trigger"] == "claim"
+    assert projected_payload["to_status"] == "in_progress"
 
 
 def test_start_run_with_old_fence_is_409_and_writes_no_run(world: World):

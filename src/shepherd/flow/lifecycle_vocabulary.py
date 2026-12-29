@@ -27,6 +27,8 @@ ACTION_REVIEW = "review"
 ACTION_QA = "qa"
 
 STATUS_OPEN = "open"
+#: 0.8.2 · #540：有主未开工（Issue 下有已指派任务、无 in_progress 任务）。
+STATUS_ASSIGNED = "assigned"
 STATUS_IN_PROGRESS = "in_progress"
 #: 0.5.4 · #406：打回待返工（Review / QA rework、完成确认打回、append_task 自动重开）。
 STATUS_REOPEN = "reopen"
@@ -65,6 +67,22 @@ _TRANSITIONS: dict[str, tuple[dict[str, Any], ...]] = {
         },
     ),
     STATUS_REOPEN: (
+        {
+            "action": ACTION_START,
+            "to_status": STATUS_IN_PROGRESS,
+            "requires_reason": False,
+            "requires_evidence": False,
+        },
+        {
+            "action": ACTION_RESOLVE,
+            "to_status": STATUS_RESOLVED,
+            "requires_reason": False,
+            "requires_evidence": False,
+        },
+    ),
+    # 0.8.2 · #540：``assigned`` 与 ``open`` 对称（start / resolve 两条边，
+    # 默认策略里是 start_assigned / resolve_assigned）—— 有主只是「谁来做」已定。
+    STATUS_ASSIGNED: (
         {
             "action": ACTION_START,
             "to_status": STATUS_IN_PROGRESS,

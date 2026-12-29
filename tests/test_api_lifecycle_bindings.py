@@ -364,8 +364,10 @@ def test_available_actions_follow_status(world: World):
 
     # 0.5.4 · #406：open 直接收口（direct resolve）进词表。
     assert actions() == ["start", "resolve"]
+    # ⚠️ 契约变更（0.8.2 · #540）：assigned 成为第 8 个内置状态并带上
+    # start_assigned / resolve_assigned 两条 handler 迁移边 ⇒ 不再是空词表。
     _set_issue(world, status="assigned")
-    assert actions() == []
+    assert actions() == ["start", "resolve"]
     _set_issue(world, status="reopen")
     # 0.5.4 · #406：独立 reopen 状态 —— 可 start（回 in_progress）或直接 resolve。
     assert actions() == ["start", "resolve"]
@@ -437,18 +439,23 @@ def test_resolve_from_open_is_allowed(world: World):
     assert after["revision"] == before["revision"] + 1
 
 
-def test_resolve_from_assigned_is_rejected_without_writing(world: World):
-    """``assigned`` 没有 resolve 动作（词表没承诺）⇒ 409 且不写库。"""
+def test_resolve_from_assigned_is_allowed(world: World):
+    """``assigned`` 可直接收口（完成守卫照旧）。
+
+    ⚠️ 契约变更（0.8.2 · #540）：默认策略新增 ``resolve_assigned``
+    （``assigned -> resolved``，effect=resolve，handler）⇒ 与 ``resolve_open`` 对称，
+    不再 409 ``invalid_transition``。
+    """
     maintainer = _token(world, MAINTAINER)
     _set_issue(world, status="assigned")
     before = _rows(world, "SELECT status, revision FROM issues WHERE id = ?", (STORY,))[0]
 
     response = _transition(world, maintainer, "resolve")
-    assert response.status == 409, response.payload
-    assert response.payload["code"] == "invalid_transition"
+    assert response.status == 200, response.payload
+    assert response.payload["status"] == "resolved"
     after = _rows(world, "SELECT status, revision FROM issues WHERE id = ?", (STORY,))[0]
-    assert after["status"] == before["status"] == "assigned"
-    assert after["revision"] == before["revision"]
+    assert after["status"] == "resolved"
+    assert after["revision"] == before["revision"] + 1
 
 
 def test_resolve_confirm_reopen_round_trip(world: World):

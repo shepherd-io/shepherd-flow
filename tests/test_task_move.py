@@ -4,8 +4,10 @@
 
 1. 移动成功：``issue_id`` / ``phase_id`` / ``sequence``（目标 Phase MAX+1）改写、
    ``revision + 1``；``task_key`` / ``role_key`` / ``assignee`` / ``title`` / ``status``
-   一律不动；源 Issue 的 status / revision 不动；事件 ``task.moved`` 带 from/to
-   issue、from/to phase、previous/新 sequence、reason、role_key、assignee、revision。
+   一律不动；源 Issue 按任务聚合重算受管态（0.8.2 · #540：唯一 in_progress 任务移走 ⇒
+   ``in_progress -> open``，``revision + 1`` + ``issue.status_projected`` 事件）；事件
+   ``task.moved`` 带 from/to issue、from/to phase、previous/新 sequence、reason、
+   role_key、assignee、revision。
 2. 同项目 only：跨项目 ⇒ 409 ``cross_project_move_unsupported``。
 3. 目标 Issue 终态（``done`` / ``closed`` / ``archived``）⇒ 409 ``issue_terminal``；
    ``resolved`` / ``reviewed`` / ``accepted`` ⇒ 同事务重开为 ``reopen``（``reopen_count + 1``、
@@ -267,10 +269,25 @@ def test_move_task_to_other_issue_happy_path(world: World):
     assert row["status"] == task_before["status"]
     assert row["completed_at"] == task_before["completed_at"]
 
-    # 源 Issue 状态 / revision 不动
+    # 源 Issue 按聚合同步重算（0.8.2 · #540）：唯一 in_progress 任务移走 ⇒ in_progress → open
+    # （源侧 allow_downgrade=True），revision + 1；不凭空改别的列。
     src_after = _issue(world, SRC)
-    assert src_after["status"] == src_before["status"]
-    assert int(src_after["revision"]) == int(src_before["revision"])
+    assert src_after["status"] == "open"
+    assert src_before["status"] == "in_progress"
+    assert int(src_after["revision"]) == int(src_before["revision"]) + 1
+    projected = _query(
+        world,
+        "SELECT payload_json FROM domain_events WHERE action = 'issue.status_projected'"
+        " AND resource_id = ? ORDER BY id DESC LIMIT 1",
+        (SRC,),
+    )
+    assert projected, "源 Issue 的状态重算要留 issue.status_projected 事件"
+    projected_payload = json.loads(projected[0]["payload_json"])
+    assert projected_payload["trigger"] == "move_task_source"
+    assert (projected_payload["from_status"], projected_payload["to_status"]) == (
+        "in_progress",
+        "open",
+    )
 
     events = _events(world, "task.moved")
     assert len(events) == 1

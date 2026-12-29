@@ -8,10 +8,10 @@
 本模块**只描述**库里真实存在的取值，不发明新状态：
 
 - ``issues.status`` / ``flow_phases.status`` / ``flow_tasks.status``：
-  建表默认 ``open``，代码只会写 ``open`` / ``in_progress`` / ``resolved``（036 起执行
-  完成的落点是 ``resolved``）/ ``done``（仅历史值，读侧仍当完成）/ ``archived``
-  （Story 专有），见 ``flow/db.py``、``flow/completion.py`` 与 ``flow/commands.py``
-  的 ``SET status = …``。
+  建表默认 ``open``，代码只会写 ``open`` / ``assigned``（0.8.2 · #540：有主未开工的
+  投影态）/ ``in_progress`` / ``resolved``（036 起执行完成的落点是 ``resolved``）/
+  ``done``（仅历史值，读侧仍当完成）/ ``archived``（Story 专有），见 ``flow/db.py``、
+  ``flow/completion.py`` 与 ``flow/commands.py`` 的 ``SET status = …``。
 - 领取 / Run / 交付 / 验收的取值来自迁移 ``023_state_integrity.sql`` 的 CHECK 约束 ——
   约束就是字典的**真源**，这里只是把它翻成人话。
 """
@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from typing import Any
 
-SEMANTICS_VERSION = "2026-11-25"
+SEMANTICS_VERSION = "2026-12-29"
 SEMANTICS_KIND = "descriptive"  # 只描述，不做映射（接口层不改写 status）
 
 
@@ -36,6 +36,10 @@ RESOURCES: dict[str, dict[str, Any]] = {
         "source": "issues.status",
         "values": {
             "open": _value("可开工（尚未有人接手）"),
+            "assigned": _value(
+                "已分配（有主，尚未开工）",
+                note="0.8.2 · #540：投影结果 —— 有已指派任务且无 in_progress 任务",
+            ),
             "in_progress": _value("进行中"),
             "reopen": _value(
                 "打回待返工（0.5.4 起的独立状态：Review / QA rework、完成确认打回、追加 Task 自动重开）"

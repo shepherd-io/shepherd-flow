@@ -205,16 +205,21 @@ def _default_policy(world: World, token: str) -> dict[str, Any]:
 
 
 def test_clone_default_copies_initial_status_and_all_edges(world: World):
-    """清单 1：克隆内置 default ⇒ 14 条迁移边 / 16 条角色行逐字相等，源零改动。"""
+    """清单 1：克隆内置 default ⇒ 16 条迁移边 / 18 条角色行逐字相等，源零改动。
+
+    ⚠️ 契约变更（0.8.2 · #540 · 迁移 073）：默认策略添第 8 个内置状态 `assigned` 与
+    `start_assigned` / `resolve_assigned` 两条边 + 两条 `handler` 角色行（062 的 14 / 16
+    → 16 / 18）。
+    """
     tokens = _seed(world)
     source = _default_policy(world, tokens["developer"])
-    assert len(source["transitions"]) == 14
+    assert len(source["transitions"]) == 16
     source_roles = _raw(
         world,
         "SELECT transition_key, role_key FROM workflow_transition_roles"
         " WHERE policy_key = 'default' ORDER BY transition_key, role_key",
     )
-    assert len(source_roles) == 16
+    assert len(source_roles) == 18
 
     response = _clone(world, tokens["maintainer"], "default", key="idem-clone-01")
     assert response.status == 201, response.payload
@@ -224,7 +229,7 @@ def test_clone_default_copies_initial_status_and_all_edges(world: World):
     assert created["builtin"] is False
     assert created["revision"] == 1
     assert created["initial_status"] == source["initial_status"]
-    # 14 条迁移边逐字节相等（含 transition_key / effect / allow_any_developer /
+    # 16 条迁移边逐字节相等（含 transition_key / effect / allow_any_developer /
     # require_reason / allowed_roles 的顺序与内容）
     assert created["transitions"] == source["transitions"]
     new_roles = _raw(
@@ -242,7 +247,7 @@ def test_clone_default_copies_initial_status_and_all_edges(world: World):
     assert _raw(
         world,
         "SELECT COUNT(*) AS n FROM workflow_transitions WHERE policy_key = 'default'",
-    )[0]["n"] == 14
+    )[0]["n"] == 16
 
 
 def test_clone_custom_policy_preserves_roles_allow_any_and_normal_edge(world: World):

@@ -8,7 +8,7 @@
 
 口径（与设计逐条对应）：
 
-* 内置状态 7 个 / 内置角色 5 个：`不可删除`、`不可改 key`；自定义状态只允许
+* 内置状态 8 个（含 0.8.2 · #540 的 `assigned`）/ 内置角色 5 个：`不可删除`、`不可改 key`；自定义状态只允许
   ``category`` ∈ ``todo`` / ``in_progress``（不得自定义终态，``done`` 是唯一完成终态）。
 * 非法配置一律 ``invalid_workflow_config``（400，写侧 fail closed，不落库）；
   读侧坏策略由 :func:`shepherd.flow.status_policy.load_policy` 抛
@@ -32,9 +32,10 @@ from . import role_selection, status_policy
 
 # ── 稳定标识 ────────────────────────────────────────────────────────────────
 
-#: 内置状态（迁移 062 seed 的 7 个；不可删除、不可改 key）。
+#: 内置状态（062 seed 的 7 个 + 073 的 `assigned` = 8 个；不可删除、不可改 key）。
 BUILTIN_STATUS_KEYS: tuple[str, ...] = (
     "open",
+    "assigned",
     "in_progress",
     "resolved",
     "reviewed",
@@ -172,6 +173,7 @@ def tables_present(conn: sqlite3.Connection | None) -> bool:
 def _builtin_statuses() -> list[dict[str, Any]]:
     seeds = (
         ("open", "Open", "todo", "open"),
+        ("assigned", "Assigned", "todo", "assigned"),
         ("in_progress", "In progress", "in_progress", "in_progress"),
         ("resolved", "Resolved", "in_progress", "resolved"),
         ("reviewed", "Reviewed", "in_progress", "reviewed"),
@@ -225,7 +227,7 @@ def _builtin_policy_view() -> dict[str, Any]:
 
 
 def list_statuses(conn: sqlite3.Connection | None) -> list[dict[str, Any]]:
-    """状态目录（不含已软删行；缺表 ⇒ 内置 7 个）。"""
+    """状态目录（不含已软删行；缺表 ⇒ 内置 8 个）。"""
     if not guard.has_table(conn, "workflow_statuses"):
         return _builtin_statuses()
     rows = conn.execute(
@@ -951,6 +953,14 @@ def reachable_statuses(
         for t in transitions
     ]
     start = str(initial_status or "").strip().lower()
+    # 0.8.2 · #540：投影边（``open → assigned``，由唯一投影写手写入，不是人迁移）也算
+    # 可达路径 —— 但**只当策略自身引用了目标状态**时生效（默认策略引用了 ``assigned``
+    # 的 start/resolve 两条边；没引用 ``assigned`` 的自定义策略不受影响，也不因此把
+    # ``assigned`` 算进它的节点集）。
+    known = {start} | {f for f, _ in edges} | {t for _, t in edges}
+    for from_status, to_status in status_policy.PROJECTION_EDGES:
+        if to_status in known:
+            edges.append((from_status, to_status))
     frontier = {start}
     expanded: set[str] = set()
     while frontier:

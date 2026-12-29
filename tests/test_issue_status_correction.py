@@ -318,10 +318,24 @@ def test_after_correction_normal_review_and_confirm_flow_works(world: World):
 
 
 def test_correction_reaches_every_builtin_catalog_status(world: World):
+    """内置目录里的每个状态都能被 `correct_status` 纠错到达。
+
+    ⚠️ 契约变更（0.8.2 · #540 · 迁移 073）：内置目录新增第 8 个状态 `assigned`
+    （有主未开工的投影态）⇒ 集合从 7 个变成 8 个；`archived` / `closed` 仍不在目录里。
+    """
     catalog = lifecycle_actions.valid_status_catalog(world.conn)
     assert "archived" not in catalog
     assert "closed" not in catalog
-    assert set(catalog) == {"open", "in_progress", "resolved", "reviewed", "accepted", "reopen", "done"}
+    assert set(catalog) == {
+        "open",
+        "assigned",
+        "in_progress",
+        "resolved",
+        "reviewed",
+        "accepted",
+        "reopen",
+        "done",
+    }
 
     for target in catalog:
         iid = world.issue(status="open", reopen_count=1)

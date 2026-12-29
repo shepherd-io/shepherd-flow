@@ -51,12 +51,20 @@ from .lifecycle_actions import CODE_INVALID_TRANSITION
 #: 执行完成的常驻前置状态。
 STATUS_IN_PROGRESS = "in_progress"
 #: 0.5.4 · #406：``open`` 也可以直接收口到 ``resolved``（仍是「direct resolve」，
-#: 但完成守卫一字不放宽 —— Task 未完成 / 联调 Gate 未过照样拒）。``assigned`` 不在内。
+#: 但完成守卫一字不放宽 —— Task 未完成 / 联调 Gate 未过照样拒）。
 STATUS_OPEN = "open"
+#: 0.8.2 · #540：``assigned``（有主未开工）也能直接收口 —— 默认策略有
+#: ``resolve_assigned`` 边（与 resolve_open 对称），守卫仍是同一套。
+STATUS_ASSIGNED = "assigned"
 #: 0.5.4 · #406：库中若存在独立的 ``reopen`` 状态（历史 / 自定义生命周期），按
 #: ``in_progress`` 同语义处理 —— 也能被 assignee / claim 持有人 / maintainer 收口。
 STATUS_REOPEN = "reopen"
-_RESOLVE_FROM_STATUSES: tuple[str, ...] = (STATUS_IN_PROGRESS, STATUS_OPEN, STATUS_REOPEN)
+_RESOLVE_FROM_STATUSES: tuple[str, ...] = (
+    STATUS_IN_PROGRESS,
+    STATUS_OPEN,
+    STATUS_ASSIGNED,
+    STATUS_REOPEN,
+)
 #: 执行完成的落点（**不是** ``done``）。
 STATUS_RESOLVED = "resolved"
 #: 历史完成态：只读保留，本模块不再写它。
@@ -233,8 +241,9 @@ def _resolve_body(
             legacy=current == STATUS_LEGACY_DONE,
         )
 
-    # 0.6.0 · #407 M1b：能收口的状态**只问策略引擎**（默认矩阵 = open/in_progress/reopen；
-    # `assigned` 等其它状态没有 resolve 边 ⇒ invalid_transition）。坏配置 fail closed。
+    # 0.6.0 · #407 M1b：能收口的状态**只问策略引擎**（默认矩阵 = open / assigned /
+    # in_progress / reopen；不在矩阵里的状态没有 resolve 边 ⇒ invalid_transition）。
+    # 坏配置 fail closed。
     try:
         status_policy.require_transition(
             conn,

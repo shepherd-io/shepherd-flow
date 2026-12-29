@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing as mp
 import sqlite3
 
@@ -856,3 +857,326 @@ def test_decline_on_an_in_progress_task_keeps_the_status(world):
     assert declined.ok, declined.to_dict()
     row = world.one("SELECT status, assignee FROM flow_tasks WHERE id = ?", (task_id,))
     assert (row["status"], row["assignee"]) == ("in_progress", "")
+
+
+# ── 0.8.2 · #540 · Issue 层 assigned 状态（投影写手 + 触发点）──────────────
+
+
+def _mk_issue(world, tasks, **kwargs):
+    """真实命令建 Issue + 一个 Phase + 若干 Task（tasks 形如 ``[(title, assignee)]``）。"""
+    created = commands.create_issue(
+        world.cred["agent-b"],
+        project_id=PRJ,
+        title="A",
+        content="c",
+        phases=[{"title": "P1", "tasks": [{"title": t, "assignee": a} for t, a in tasks]}],
+        **kwargs,
+    )
+    assert created.ok, created.to_dict()
+    iid = str(created.data["issue_id"])
+    return created, iid, [str(row["task_id"]) for row in created.data["tasks"]]
+
+
+def _issue_status(world, iid: str) -> str:
+    return str(world.one("SELECT status FROM issues WHERE id = ?", (iid,))["status"])
+
+
+def _task_status(world, tid: str) -> str:
+    return str(world.one("SELECT status FROM flow_tasks WHERE id = ?", (tid,))["status"])
+
+
+def _projected(world, iid: str) -> list[dict]:
+    return [
+        json.loads(row["payload_json"])
+        for row in world.conn.execute(
+            "SELECT payload_json FROM domain_events WHERE action = 'issue.status_projected'"
+            " AND resource_id = ? ORDER BY id",
+            (iid,),
+        ).fetchall()
+    ]
+
+
+def test_540_create_issue_born_assigned_when_task_has_assignee(world):
+    created, iid, tids = _mk_issue(world, [("T1", "agent-a")])
+    assert created.data["status"] == "assigned"
+    assert _issue_status(world, iid) == "assigned"
+    assert _task_status(world, tids[0]) == "assigned"
+    assert created.data["tasks"][0]["status"] == "assigned"
+    # 出生态直接按聚合算 ⇒ 不经过投影写手，不产生 issue.status_projected 事件
+    assert _projected(world, iid) == []
+
+    # issue 级 assignee 级联到任务 ⇒ 同样 born assigned
+    created2 = commands.create_issue(
+        world.cred["agent-b"],
+        project_id=PRJ,
+        title="B",
+        content="c",
+        assignee="agent-a",
+        phases=[{"title": "P1", "tasks": [{"title": "T1"}]}],
+    )
+    assert created2.ok, created2.to_dict()
+    assert created2.data["status"] == "assigned"
+    assert _task_status(world, str(created2.data["tasks"][0]["task_id"])) == "assigned"
+
+
+def test_540_create_issue_without_assignee_stays_open(world):
+    created, iid, tids = _mk_issue(world, [("T1", "")])
+    assert created.data["status"] == "open"
+    assert _issue_status(world, iid) == "open"
+    assert _task_status(world, tids[0]) == "open"
+
+
+def test_540_append_task_with_assignee_projects_open_to_assigned(world):
+    sid = world.story()
+    r = commands.append_task(world.cred["agent-b"], issue_id=sid, title="T", assignee="agent-a")
+    assert r.ok, r.to_dict()
+    assert r.data["status"] == "assigned"
+    assert r.data["issue_status"] == "assigned"
+    assert _issue_status(world, sid) == "assigned"
+    assert _projected(world, sid) == [
+        {
+            "trigger": "append_task",
+            "from_status": "open",
+            "to_status": "assigned",
+            "task_id": r.data["task_id"],
+            "task_key": r.data["task_key"],
+        }
+    ]
+
+    sid2 = world.story()
+    r2 = commands.append_task(world.cred["agent-b"], issue_id=sid2, title="T")
+    assert r2.ok, r2.to_dict()
+    assert r2.data["issue_status"] == "open"
+    assert _issue_status(world, sid2) == "open"
+
+
+def test_540_append_task_on_reopen_issue_keeps_reopen(world):
+    sid = world.story()
+    world.conn.execute("UPDATE issues SET status = 'reopen' WHERE id = ?", (sid,))
+    world.conn.commit()
+    r = commands.append_task(world.cred["agent-b"], issue_id=sid, title="T", assignee="agent-a")
+    assert r.ok, r.to_dict()
+    assert r.data["issue_status"] == "reopen"
+    assert _issue_status(world, sid) == "reopen"
+    assert _projected(world, sid) == []
+
+
+def test_540_reassign_and_dispatch_project_open_to_assigned(world):
+    sid = world.story()
+    tid = world.task(sid)
+    r = commands.reassign(world.cred["agent-b"], task_id=tid, to_uid="agent-a")
+    assert r.ok, r.to_dict()
+    assert _task_status(world, tid) == "assigned"
+    assert _issue_status(world, sid) == "assigned"
+    assert _projected(world, sid)[-1]["trigger"] == "reassign"
+
+    sid2 = world.story()
+    tid2 = world.task(sid2)
+    d = commands.dispatch(world.cred["agent-b"], task_id=tid2, to_uid="agent-a")
+    assert d.ok, d.to_dict()
+    assert _task_status(world, tid2) == "assigned"
+    assert _issue_status(world, sid2) == "assigned"
+    assert _projected(world, sid2)[-1]["trigger"] == "dispatch"
+
+
+def test_540_withdraw_and_decline_project_back_by_aggregate(world):
+    _, iid, tids = _mk_issue(world, [("T1", "agent-a"), ("T2", "agent-a")])
+    assert _issue_status(world, iid) == "assigned"
+
+    # 撤回其中一个：还有另一个 assigned ⇒ issue 仍 assigned
+    w = commands.reassign(world.cred["agent-b"], task_id=tids[0], to_uid="")
+    assert w.ok, w.to_dict()
+    assert _task_status(world, tids[0]) == "open"
+    assert _issue_status(world, iid) == "assigned"
+
+    # 剩余一个被 decline ⇒ issue 回 open
+    d = commands.decline(world.cred["agent-a"], task_id=tids[1], reason="nope")
+    assert d.ok, d.to_dict()
+    assert _task_status(world, tids[1]) == "open"
+    assert _issue_status(world, iid) == "open"
+    last = _projected(world, iid)[-1]
+    assert (last["trigger"], last["from_status"], last["to_status"]) == (
+        "decline",
+        "assigned",
+        "open",
+    )
+
+
+def test_540_claim_projects_to_in_progress_from_open_and_assigned(world):
+    sid = world.story()
+    tid = world.task(sid)
+    c = world.claim("agent-a", tid)
+    assert c.ok, c.to_dict()
+    assert _task_status(world, tid) == "in_progress"
+    assert _issue_status(world, sid) == "in_progress"
+    assert _projected(world, sid)[-1]["trigger"] == "claim"
+
+    _, iid, tids = _mk_issue(world, [("T1", "agent-a")])
+    assert _issue_status(world, iid) == "assigned"
+    c2 = world.claim("agent-a", tids[0])
+    assert c2.ok, c2.to_dict()
+    assert _issue_status(world, iid) == "in_progress"
+    assert _projected(world, iid)[-1]["to_status"] == "in_progress"
+
+
+def test_540_claim_on_reopen_issue_keeps_reopen(world):
+    _, iid, tids = _mk_issue(world, [("T1", "agent-a")])
+    world.conn.execute("UPDATE issues SET status = 'reopen' WHERE id = ?", (iid,))
+    world.conn.commit()
+    c = world.claim("agent-a", tids[0])
+    assert c.ok, c.to_dict()
+    assert _task_status(world, tids[0]) == "in_progress"
+    assert _issue_status(world, iid) == "reopen"
+    assert _projected(world, iid) == []
+
+
+def test_540_release_claim_projects_back_by_aggregate(world):
+    # 唯一 claim ⇒ 回 open
+    sid = world.story()
+    tid = world.task(sid)
+    c = world.claim("agent-a", tid)
+    assert c.ok, c.to_dict()
+    rel = commands.release_claim(world.cred["agent-a"], claim_id=c.data["claim_id"])
+    assert rel.ok, rel.to_dict()
+    assert _task_status(world, tid) == "open"
+    assert _issue_status(world, sid) == "open"
+    assert _projected(world, sid)[-1]["trigger"] == "release_claim"
+
+    # 另有 assigned 任务 ⇒ 回 assigned
+    _, iid, tids = _mk_issue(world, [("T1", "agent-a"), ("T2", "agent-b")])
+    c2 = world.claim("agent-a", tids[0])
+    assert c2.ok, c2.to_dict()
+    assert _issue_status(world, iid) == "in_progress"
+    rel2 = commands.release_claim(world.cred["agent-a"], claim_id=c2.data["claim_id"])
+    assert rel2.ok, rel2.to_dict()
+    assert _issue_status(world, iid) == "assigned"
+    last = _projected(world, iid)[-1]
+    assert (last["from_status"], last["to_status"]) == ("in_progress", "assigned")
+
+
+def test_540_expiry_and_revoke_project_back_like_release(world):
+    world.lease_expiry("lazy")
+    _, iid, tids = _mk_issue(world, [("T1", "agent-a")])
+    c = commands.claim(
+        world.cred["agent-a"], task_id=tids[0], lease_seconds=60, now_ms=1_000_000
+    )
+    assert c.ok, c.to_dict()
+    assert _issue_status(world, iid) == "in_progress"
+
+    late = commands.claim(
+        world.cred["agent-a"], task_id=tids[0], lease_seconds=60, now_ms=1_060_001
+    )
+    assert late.ok, late.to_dict()
+    expired = [p for p in _projected(world, iid) if p["trigger"] == "expire_claims"]
+    assert expired and (expired[-1]["from_status"], expired[-1]["to_status"]) == (
+        "in_progress",
+        "open",
+    )
+    assert _issue_status(world, iid) == "in_progress"
+
+    rev = commands.revoke_claims(
+        "agent-a", actor_uid="human-h1", note="bye", now_ms=1_120_000
+    )
+    assert rev.ok, rev.to_dict()
+    assert _task_status(world, tids[0]) == "open"
+    assert _issue_status(world, iid) == "open"
+    revoked = [p for p in _projected(world, iid) if p["trigger"] == "revoke_claims"]
+    assert revoked and (revoked[-1]["from_status"], revoked[-1]["to_status"]) == (
+        "in_progress",
+        "open",
+    )
+
+
+def test_540_cancel_refuse_aggregate_and_resolve_does_not_downgrade(world):
+    # 取消最后一个任务（它正在执行）⇒ open
+    _, iid, tids = _mk_issue(world, [("T1", "agent-a")])
+    c = world.claim("agent-a", tids[0])
+    assert c.ok, c.to_dict()
+    cancelled = commands.cancel_task(world.cred["agent-b"], task_id=tids[0], reason="no")
+    assert cancelled.ok, cancelled.to_dict()
+    assert _issue_status(world, iid) == "open"
+    assert _projected(world, iid)[-1]["trigger"] == "cancel_task"
+
+    # 两个任务：cancel 一个 ⇒ 仍 assigned；refuse 最后一个 ⇒ open
+    _, iid2, tids2 = _mk_issue(world, [("T1", "agent-a"), ("T2", "agent-b")])
+    ok1 = commands.cancel_task(world.cred["agent-b"], task_id=tids2[0], reason="no")
+    assert ok1.ok, ok1.to_dict()
+    assert _issue_status(world, iid2) == "assigned"
+    ok2 = commands.refuse_task(world.cred["agent-b"], task_id=tids2[1], reason="no")
+    assert ok2.ok, ok2.to_dict()
+    assert _issue_status(world, iid2) == "open"
+    assert _projected(world, iid2)[-1]["trigger"] == "refuse_task"
+
+    # 任务被 resolve（issue 在 in_progress）⇒ **不**降级
+    sid = world.story()
+    tid = world.task(sid, assignee="agent-a")
+    c2 = world.claim("agent-a", tid)
+    assert c2.ok, c2.to_dict()
+    assert _issue_status(world, sid) == "in_progress"
+    out = commands.record_task_resolved(
+        issue_id=sid, task_id=tid, actor_uid="agent-a", source="progress"
+    )
+    assert out["auto_resolved"] is False
+    assert _issue_status(world, sid) == "in_progress"
+
+
+def test_540_move_task_recomputes_source_and_target(world):
+    _, src, tids = _mk_issue(world, [("T1", "agent-a")])
+    dst = world.story()
+    assert _issue_status(world, src) == "assigned"
+    assert _issue_status(world, dst) == "open"
+
+    moved = commands.move_task(world.cred["agent-b"], task_id=tids[0], issue_id=dst, reason="move")
+    assert moved.ok, moved.to_dict()
+    assert _issue_status(world, src) == "open"
+    assert _issue_status(world, dst) == "assigned"
+    assert [p["trigger"] for p in _projected(world, src)] == ["move_task_source"]
+    assert [p["trigger"] for p in _projected(world, dst)] == ["move_task_target"]
+
+
+@pytest.mark.parametrize(
+    "protected", ["resolved", "reviewed", "accepted", "done", "archived", "reopen"]
+)
+def test_540_projection_never_touches_protected_statuses(world, protected):
+    _, iid, tids = _mk_issue(world, [("T1", "agent-a")])
+    world.conn.execute("UPDATE issues SET status = ? WHERE id = ?", (protected, iid))
+    world.conn.commit()
+    d = commands.dispatch(world.cred["agent-b"], task_id=tids[0], to_uid="agent-b")
+    assert d.ok, d.to_dict()
+    assert _issue_status(world, iid) == protected
+    assert _projected(world, iid) == []
+
+
+def test_540_auto_resolve_works_on_assigned_issue(world):
+    world.conn.execute(
+        "UPDATE projects SET auto_resolve_on_last_task = 1 WHERE id = ?", (PRJ,)
+    )
+    world.conn.commit()
+    _, iid, tids = _mk_issue(world, [("T1", "agent-a")])
+    assert _issue_status(world, iid) == "assigned"
+
+    out = commands.record_task_resolved(
+        issue_id=iid, task_id=tids[0], actor_uid="agent-a", source="progress"
+    )
+    assert out["auto_resolved"] is True, out
+    assert _issue_status(world, iid) == "resolved"
+    assert _task_status(world, tids[0]) == "resolved"
+
+
+def test_540_failed_claim_leaves_no_projection(world):
+    _, iid, tids = _mk_issue(world, [("T1", "agent-a")])
+    rev_before = world.one("SELECT revision FROM issues WHERE id = ?", (iid,))["revision"]
+
+    denied = world.claim("agent-b", tids[0])  # 任务属于 agent-a ⇒ 403
+    assert not denied.ok
+    assert _issue_status(world, iid) == "assigned"
+    assert world.one("SELECT revision FROM issues WHERE id = ?", (iid,))["revision"] == rev_before
+    assert _projected(world, iid) == []
+
+    ok = world.claim("agent-a", tids[0])
+    assert ok.ok, ok.to_dict()
+    dup = world.claim("agent-a", tids[0])
+    assert not dup.ok and dup.code == "already_claimed"
+    assert _issue_status(world, iid) == "in_progress"
+    assert len(_projected(world, iid)) == 1
+

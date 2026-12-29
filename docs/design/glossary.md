@@ -48,7 +48,7 @@ Project（项目）
 - **Reviewer（评审人）** —— Issue 级 Review 门禁的判定人，槽位 `issues.reviewer_uid`（0.4.0 设计基线）；不是 Flow `assignee_role`，不进入 `ROLE_ORDER`，不是通用 `issue_roles`；只判 Review 的 `pass` / `rework`，不能写 `done`
 - **QA（质量门禁人）** —— Issue 级 QA 门禁的判定人，槽位 `issues.qa_uid`（0.4.0 设计基线）；排在 Review 之后，只判 QA 的 `pass` / `rework`，不能写 `done`
 - **Issue Gate（Issue 级门禁）** —— 生命周期层的顺序门禁 `review -> qa`（0.4.0 设计基线）；`pass` 分别进入 `reviewed` / `accepted`，`rework` 进 `reopen`；结论只追加、绑定交付快照，返工后旧 `pass` 失效。区别于 Flow Gate（联调验收）
-- **First Owner（第一责任人）** —— 首个领取该 Issue 任意 Task 的人；记录 `first_owner_uid` / `first_owner_at_ms`，不可变（0.4.0 设计基线）；Issue 无 `assignee` 时自动设 `assignee`，转交不改第一责任人；不阻断其他 Task claim、不改变 Issue 状态、不进 `ROLE_ORDER`、不授予权限
+- **First Owner（第一责任人）** —— 首个领取该 Issue 任意 Task 的人；记录 `first_owner_uid` / `first_owner_at_ms`，不可变（0.4.0 设计基线）；Issue 无 `assignee` 时自动设 `assignee`，转交不改第一责任人；不阻断其他 Task claim、不改变 Issue 状态（0.8.2 · #540 起同一 claim 事务里的 Issue 状态投影另算，见[工作项状态与角色](work-item-status-and-roles.md) §8.16）、不进 `ROLE_ORDER`、不授予权限
 - **PR（集成 PR）** —— Issue 级集成产物，不是 Task / Flow 步骤 / 门禁状态（0.4.0 设计基线）；`resolved` 时 ready，Review 通过后合并，QA 验证合并后的集成产物 / staging；默认一个 Issue 一个集成 PR，可多 PR
 - **Gate switch（门禁开关）** —— 项目级 `review_required` / `qa_required`（默认关闭）+ Issue 级 `inherit` / `require` / `skip`（默认 `inherit`）（0.4.0 设计基线）；有效值以 Issue 覆盖优先；已通过 / 已跳过的门禁不回溯，跳过不进状态
 - **Current responsible（当前负责人）** —— 由状态与角色派生的只读投影，不是第六种角色；`resolved` / `reviewed` / `accepted` 分别投影到下一道生效门禁的判定人（Reviewer / QA）或 Verifier

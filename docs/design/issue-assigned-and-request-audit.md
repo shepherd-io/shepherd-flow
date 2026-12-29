@@ -532,3 +532,57 @@ CREATE INDEX IF NOT EXISTS idx_rej_actor        ON api_rejections(project_id, ac
 - `bash scripts/check-docs.sh .` 通过（本文件已在 `docs/README.md` 登记，链接可解析）；
 - 卡 A / B / C 各自的验收见 §1.8 / §5.2，逐条可测；
 - 单 commit docs-only（本卡）。
+
+---
+
+## 八、落地记录（0.8.2 · 卡 A，随实现 PR 补记）
+
+- **迁移 073** `src/shepherd/migrations/073_issue_assigned_status.sql`：第 8 个内置状态 `assigned`
+  （`workflow_statuses`，`builtin=1`）+ `start_assigned` / `resolve_assigned` 两条默认边 + 两条 `handler`
+  角色行 + 两份回填（`flow_tasks` `open + assignee` 扶正、`issues` `open` → `assigned`）；`INSERT OR IGNORE`
+  + `WHERE status = 'open'` ⇒ 幂等。运行时由 `flow/db.py::_ensure_issue_assigned_status()`
+  （`schema_flags.issue_assigned_status_v1` 一次性标记）自愈，生产 flow.db 不跑 `MigrationRunner`；
+  `_WORKFLOW_FOUNDATION_SEED_SQL` 同步 seed（8 状态 / 16 边）。
+- **同步清单**：`flow/workflow_config.py::BUILTIN_STATUS_KEYS`（7 → 8，`_builtin_statuses()` 也补行）/
+  `flow/status_policy.py::_BUILTIN_DEFAULT_TRANSITIONS`（14 → 16）/ `flow/lifecycle_vocabulary.py`
+  （`STATUS_ASSIGNED` + 回落动作 start / resolve）/ `api/status_semantics.py`（story 字典补 `assigned`，
+  `SEMANTICS_VERSION` 2026-11-25 → 2026-12-29）/ `flow/completion.py`（`STATUS_ASSIGNED` 进
+  `_RESOLVE_FROM_STATUSES`）。
+- **投影写手** `flow/commands.py::_project_issue_status(conn, *, issue_id, subject, project_id, trigger,
+  task_id, task_key, allow_downgrade_from_in_progress, request_id, idempotency_key, now_ms)`：
+  只对 `open / assigned / in_progress` 生效；聚合口径 `in_progress > assigned(assignee 非空) > open`；
+  `UPDATE … AND status = ? AND revision = ?` 乐观条件 + `revision + 1`；0 行静默返回；发
+  `issue.status_projected`（payload `trigger / from_status / to_status / task_id / task_key`）。
+  已登记 `tests/test_flow_reopen_guard.py::ISSUE_STATUS_WRITERS`。
+- **触发点接线**（§1.3 表）：`create_issue`（出生态直接按聚合算 + 任务行写 `status` + 响应回显，D-540-4）/
+  `append_task` / `reassign` / `decline` / `dispatch` / `claim` / `release_claim` / `revoke_claims` /
+  `_expire_claims` / `move_task`（源 `allow_downgrade=True` + 目标各一次）/ `_stop_task`（cancel / refuse，
+  `allow_downgrade=True`）/ `record_task_resolved` / `_decide_acceptance`（均不降 `in_progress`）。
+  `_maybe_auto_resolve_issue` 硬判由 `in_progress` 放宽为 `in_progress | assigned`。
+- **归档提示**：`gateway/run_feishu.py::_unfinished_archive_note` 枚举补 `assigned`。
+- **可达性 / 重绑资格（设计补记）**：默认策略**没有** `open → assigned` 的人迁移边（§1.2），
+  但 `workflow_config.reachable_statuses` 原本只沿迁移边走 BFS ⇒ `assigned` 在 default 里
+  「不可达」：克隆 default 会在源策略校验上 400 `unreachable_status`，存量 `assigned` Issue
+  也无法重绑（`policy_status_nodes` 不含它）。补法：`status_policy.PROJECTION_EDGES =
+  (("open", "assigned"),)`（**投影边**，唯一投影写手写入，不是人迁移），`reachable_statuses`
+  在策略**自身引用了目标状态**时把投影边算进图里（没引用 `assigned` 的自定义策略不受影响）。
+  校验器与重绑判据仍共用同一支 `reachable_statuses`，默认策略节点集 = 8 个内置状态。
+- **迁移基线** `docs/design/migration-baseline.md`：补 0.8.2 · #540 条目，`latest_schema_version()` 口径
+  072 → 073（runtime latest 仍 038、基线 043）；§五 验证清单不变。
+- **生产库副本演练**（`scripts/flow-db-migration-rehearsal.py`，只读源 + 副本，不改生产）：源库 3.9 MB
+  `mode=ro` 复制 → 副本连跑两次 `ensure_schema()` ⇒ 第 2 次逐表零变化（幂等），源库 size / mtime / sha256
+  未变；副本上 Issue `open → assigned` 1 条（`revision` 0 → 1）、任务行 `open + assignee` 0 条（生产无此形态）。
+  脚本同步两处：`_ALLOWED_ISSUE_STATUS_TRANSITIONS` 记 `open → assigned` 为合法 Issue 机械改写（此前的
+  「分布变化即失败」判据会把 073 的回填误报）；`schema_flags` 既有标记判据由「前缀逐字相同」改为
+  「既有标记仍在」（按 name 排序读回时新标记插在中间，旧判据会把任何新 flag 误报成删除）。
+  遗留：演练脚本的「legacy 绑定 origin 回填」判据对生产存量仍报 1 条（`legacy 31 / native 3`，期望 34）——
+  该断言在基线提交上同样报红（生产本来就有 3 条 native 绑定），与本迁移无关，未改。
+- **演练观察（按设计字面执行）**：副本里那 1 条变 `assigned` 的 Issue 同时带着一个 `in_progress` 任务
+  （0.8.2 之前 Issue 状态不随任务投影，故它一直是 `open`）。按 §1.6 SQL 字面，回填只做 `open → assigned`；
+  该 Issue 在下一次投影触发（claim / release / resolve 等）会按聚合升到 `in_progress`。
+  若希望回填直接按聚合（`in_progress` 优先），属于设计变更，另行评估。
+- **测试**：`tests/test_flow_commands.py`（§5.1 1–14，`test_540_*` 15 条）/ `tests/test_workflow_foundation.py`
+  （§5.1 18–22：fresh / legacy 自愈 / 迁移 073 回填与幂等 / 语义字典）/ `tests/test_flow_reopen_guard.py`
+  （登记 + 反证）/ `tests/test_status_policy.py` / `tests/test_workflow_config_api.py` /
+  `tests/test_schema_baseline.py` / `tests/test_migration_upgrade_window.py`（数量断言同步）。
+  §5.1 15–17（读面 / 过滤 / 纠错）与 `api-v1.yaml`、`work-item-status-and-roles.md`、release notes 属卡 B。

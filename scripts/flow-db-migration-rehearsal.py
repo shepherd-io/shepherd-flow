@@ -63,6 +63,10 @@ _ALLOWED_TASK_TRANSITIONS: frozenset[tuple[str, str]] = frozenset(
     {("done", "legacy_done"), ("open", "assigned")}
 )
 
+#: 0.8.2 · #540 · 允许出现的 Issue 状态机械改写（迁移 073 回填：open → assigned；
+#: 其余一览即失败）。只做 open → assigned，不做 open → in_progress（执行态，迁移不猜）。
+_ALLOWED_ISSUE_STATUS_TRANSITIONS: frozenset[tuple[str, str]] = frozenset({("open", "assigned")})
+
 
 def _sha256(path: str) -> str:
     h = hashlib.sha256()
@@ -157,6 +161,11 @@ def snapshot(path: str) -> dict:
                 if "flow_tasks" in tables
                 else {}
             ),
+            "issue_states": (
+                {r[0]: r[1] for r in conn.execute("SELECT id, status FROM issues")}
+                if "issues" in tables
+                else {}
+            ),
             "unbound_issues": unbound,
             "row_digests": row_digests,
             "schema_flags": (
@@ -195,10 +204,14 @@ def reconcile(before: dict, after: dict, after2: dict) -> list[str]:
         problems.append(
             f"无绑定 Issue 数变化: {before['unbound_issues']} -> {after['unbound_issues']}"
         )
-    if after["issues_status"] != before["issues_status"]:
-        problems.append(
-            f"issues.status 分布变化: {before['issues_status']} -> {after['issues_status']}"
-        )
+    # 0.8.2 · #540：Issue 状态只允许声明过的机械改写（迁移 073 回填 open → assigned）；
+    # 其余逐条列为问题（分布变化由状态迁移逐条解释，不再单看分布）。
+    for issue_id, state in after.get("issue_states", {}).items():
+        prev = before.get("issue_states", {}).get(issue_id)
+        if prev == state:
+            continue
+        if (prev, state) not in _ALLOWED_ISSUE_STATUS_TRANSITIONS:
+            problems.append(f"规则外 Issue 状态迁移: {issue_id} {prev} -> {state}")
 
     # 2) 除目标表与迁移标记表外，其它表行数不变
     for table, b in before["counts"].items():
@@ -210,9 +223,9 @@ def reconcile(before: dict, after: dict, after2: dict) -> list[str]:
 
     # 3) 迁移标记只允许追加，不允许改写既有标记
     added = sorted(set(after["schema_flags"]) - set(before["schema_flags"]))
-    if before["schema_flags"] and after["schema_flags"][: len(before["schema_flags"])] != before[
-        "schema_flags"
-    ]:
+    # 标记表按 name 排序读回 ⇒ 新标记可能插在中间：判据必须是「既有标记仍在」，
+    # 不是「前缀逐字相同」（后者会把任何新 flag 误报成删除）。
+    if not set(before["schema_flags"]) <= set(after["schema_flags"]):
         problems.append("schema_flags 既有标记被改动/删除")
     if "flow_tasks" in before["counts"] and "task_four_state_v1" not in after["schema_flags"]:
         problems.append(f"缺少 Task 四态迁移标记，新增标记={added}")
@@ -315,6 +328,13 @@ def main(argv: list[str] | None = None) -> int:
         if prev != state:
             transitions[f"{prev} -> {state}"] = transitions.get(f"{prev} -> {state}", 0) + 1
 
+    issue_transitions: dict[str, int] = {}
+    for issue_id, state in after.get("issue_states", {}).items():
+        prev = before.get("issue_states", {}).get(issue_id)
+        if prev != state:
+            key = f"{prev} -> {state}"
+            issue_transitions[key] = issue_transitions.get(key, 0) + 1
+
     report = {
         "src": src,
         "dst": dst,
@@ -341,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
             "new_tables": sorted(set(after["tables"]) - set(before["tables"])),
         },
         "task_transitions": transitions,
+        "issue_transitions": issue_transitions,
         "idempotent": not [
             t for t, d in after["row_digests"].items() if after2["row_digests"].get(t) != d
         ],

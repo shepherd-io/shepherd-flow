@@ -1602,6 +1602,8 @@ def ensure_schema(path: str | None = None, *, check_baseline: bool = True) -> No
     _migrate_project_workspace_mode(conn)
     # 062：全局状态 / 角色 / 迁移策略 seed + 存量回填（一次性，schema_flags 标记）。
     _ensure_workflow_foundation(conn)
+    # 073（0.8.2 · #540）：第 8 个内置状态 assigned + 两条边 + 回填（一次性，独立标记）。
+    _ensure_issue_assigned_status(conn)
     # 068：legacy ``project_field_defs`` 按 key 全局合并进 ``field_defs`` + 项目选择回填
     # （一次性，schema_flags.custom_fields_v1 守住；同 key 语义冲突 fail-closed）。
     _ensure_custom_fields(conn)
@@ -1779,7 +1781,8 @@ def _migrate_task_four_state(conn: sqlite3.Connection) -> None:
 # 依据：0.6.0 设计《可编辑的状态、角色与迁移策略》(issue #407)
 #       migrations/062_workflow_foundation.sql（可审阅契约，**改一处要改两处**）
 #
-# 本层只做**数据**：seed 内置状态（7）/ 角色（5）/ 默认策略 + 默认迁移矩阵（14 条边），
+# 本层只做**数据**：seed 内置状态（8）/ 角色（5）/ 默认策略 + 默认迁移矩阵（16 条边，
+# 含 0.8.2 · #540 迁移 073 的 `assigned` 状态与 start_assigned / resolve_assigned 两条边），
 # 回填存量 issues.workflow_policy_key / flow_tasks.role_key / issue_roles。
 # 运行时判定与配置 API 不在本层（M1b / M1c）。
 
@@ -1788,12 +1791,14 @@ WORKFLOW_DEFAULT_INITIAL_STATUS = "open"
 WORKFLOW_DEFAULT_TASK_ROLE_KEY = "handler"
 
 # jscpd:ignore-start
-# ↑ 有意副本：与 migrations/062_workflow_foundation.sql 的 seed / 回填逐行一致
+# ↑ 有意副本：与 migrations/062_workflow_foundation.sql 的 seed / 回填逐行一致（+ 迁移 073
+#   的 `assigned` 状态 / 两条边 / 两条角色行，fresh 运行时库不跑 MigrationRunner 也要有）
 #   （迁移文件是可审阅的契约与 repair 基线，这里是运行时的幂等落地）。
 _WORKFLOW_FOUNDATION_SEED_SQL = """
     INSERT OR IGNORE INTO workflow_statuses
       (key, label, category, semantic, builtin, revision) VALUES
       ('open',        'Open',        'todo',        'open',        1, 1),
+      ('assigned',    'Assigned',    'todo',        'assigned',    1, 1),
       ('in_progress', 'In progress', 'in_progress', 'in_progress', 1, 1),
       ('resolved',    'Resolved',    'in_progress', 'resolved',    1, 1),
       ('reviewed',    'Reviewed',    'in_progress', 'reviewed',    1, 1),
@@ -1817,7 +1822,9 @@ _WORKFLOW_FOUNDATION_SEED_SQL = """
       (policy_key, transition_key, from_status, to_status, effect,
        allow_any_developer, require_reason) VALUES
       ('default', 'start_open',            'open',        'in_progress', 'start',       0, 0),
+      ('default', 'start_assigned',        'assigned',    'in_progress', 'start',       0, 0),
       ('default', 'resolve_open',          'open',        'resolved',    'resolve',     0, 0),
+      ('default', 'resolve_assigned',      'assigned',    'resolved',    'resolve',     0, 0),
       ('default', 'resolve_in_progress',   'in_progress', 'resolved',    'resolve',     0, 0),
       ('default', 'start_reopen',          'reopen',      'in_progress', 'start',       0, 0),
       ('default', 'resolve_reopen',        'reopen',      'resolved',    'resolve',     0, 0),
@@ -1835,7 +1842,9 @@ _WORKFLOW_FOUNDATION_SEED_SQL = """
     INSERT OR IGNORE INTO workflow_transition_roles
       (policy_key, transition_key, role_key) VALUES
       ('default', 'start_open',          'handler'),
+      ('default', 'start_assigned',      'handler'),
       ('default', 'resolve_open',        'handler'),
+      ('default', 'resolve_assigned',    'handler'),
       ('default', 'resolve_in_progress', 'handler'),
       ('default', 'start_reopen',        'handler'),
       ('default', 'resolve_reopen',      'handler'),
@@ -1902,6 +1911,81 @@ def _ensure_workflow_foundation(conn: sqlite3.Connection) -> None:
         return
     conn.executescript(_WORKFLOW_FOUNDATION_SEED_SQL)
     conn.execute("INSERT INTO schema_flags(name) VALUES ('workflow_foundation_v1')")
+
+
+#: 0.8.2 · #540 · 迁移 073 的运行时落地标记（一次性；与 workflow_foundation_v1 独立）。
+ISSUE_ASSIGNED_STATUS_FLAG = "issue_assigned_status_v1"
+
+# jscpd:ignore-start
+# ↑ 有意副本：与 migrations/073_issue_assigned_status.sql 逐行一致（改一处要改两处）。
+_ISSUE_ASSIGNED_STATUS_SQL = """
+    INSERT OR IGNORE INTO workflow_statuses
+      (key, label, category, semantic, builtin, revision) VALUES
+      ('assigned', 'Assigned', 'todo', 'assigned', 1, 1);
+
+    INSERT OR IGNORE INTO workflow_transitions
+      (policy_key, transition_key, from_status, to_status, effect,
+       allow_any_developer, require_reason) VALUES
+      ('default', 'start_assigned',   'assigned', 'in_progress', 'start',   0, 0),
+      ('default', 'resolve_assigned', 'assigned', 'resolved',    'resolve', 0, 0);
+
+    INSERT OR IGNORE INTO workflow_transition_roles
+      (policy_key, transition_key, role_key) VALUES
+      ('default', 'start_assigned',   'handler'),
+      ('default', 'resolve_assigned', 'handler');
+
+    UPDATE flow_tasks SET status = 'assigned'
+     WHERE status = 'open' AND TRIM(COALESCE(assignee, '')) <> '';
+
+    UPDATE issues SET status = 'assigned', revision = revision + 1,
+           updated_at = datetime('now', 'localtime')
+     WHERE status = 'open'
+       AND id IN (SELECT DISTINCT issue_id FROM flow_tasks WHERE status = 'assigned');
+"""
+# jscpd:ignore-end
+
+
+def _ensure_issue_assigned_status(conn: sqlite3.Connection) -> None:
+    """一次性落地迁移 073（第 8 个内置状态 ``assigned`` + 两条边 + 回填；幂等）。
+
+    - 幂等靠 ``schema_flags`` 标记（``issue_assigned_status_v1``）：跑过一次之后每次
+      ``ensure_schema()`` 只读一行标记，不再在每个读写路径上抢写锁。
+    - seed 用 ``INSERT OR IGNORE``（按主键去重）；回填 ``UPDATE`` 带 WHERE
+      ``status = 'open'`` 条件（重跑零变化）。回填**不发事件**（迁移没有 actor），
+      只 bump ``issues.revision`` 让持 If-Match 的客户端看到变化。
+    - 依赖表缺失（064 之前的老库 / 未跑 062 的库）⇒ 跳过且**不写标记**（与迁移 073 的
+      ``requires-table`` 整文件跳过同口径），下次建表后重跑。
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_flags ("
+        " name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))"
+    )
+    done = conn.execute(
+        "SELECT 1 FROM schema_flags WHERE name = ?", (ISSUE_ASSIGNED_STATUS_FLAG,)
+    ).fetchone()
+    if done is not None:
+        return
+    required = (
+        "workflow_statuses",
+        "workflow_transitions",
+        "workflow_transition_roles",
+        "issues",
+        "flow_tasks",
+    )
+    present = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (%s)"
+            % ",".join("?" for _ in required),
+            required,
+        ).fetchall()
+    }
+    if any(name not in present for name in required):
+        return
+    conn.executescript(_ISSUE_ASSIGNED_STATUS_SQL)
+    conn.execute(
+        "INSERT INTO schema_flags(name) VALUES (?)", (ISSUE_ASSIGNED_STATUS_FLAG,)
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════

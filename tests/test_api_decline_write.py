@@ -366,8 +366,18 @@ def test_decline_keeps_claim_and_event_history(world: World):
         _count(world, "SELECT COUNT(*) FROM task_claims WHERE task_id = ?", (TASK,))
         == claims_before
     )
-    # 只多了一条 task.declined，原来的 task.claimed / claim.released 一条不少
-    assert _count(world, "SELECT COUNT(*) FROM domain_events") == events_before + 1
+    # 只多了一条 task.declined 与一条 issue.status_projected（0.8.2 · #540：任务回到无主
+    # open ⇒ Issue 按聚合同步降回 open），原来的 task.claimed / claim.released 一条不少
+    assert _count(world, "SELECT COUNT(*) FROM domain_events") == events_before + 2
+    assert _count(world, "SELECT COUNT(*) FROM domain_events WHERE action = 'task.declined'") == 1
+    projected = _one(
+        world,
+        "SELECT payload_json FROM domain_events WHERE action = 'issue.status_projected'"
+        " ORDER BY id DESC LIMIT 1",
+    )
+    projected_payload = json.loads(projected["payload_json"])
+    assert projected_payload["trigger"] == "decline"
+    assert projected_payload["to_status"] == "open"
     assert _count(world, "SELECT COUNT(*) FROM domain_events WHERE action = 'task.claimed'") == 1
     assert (
         _count(world, "SELECT COUNT(*) FROM domain_events WHERE action = 'claim.released'") == 1

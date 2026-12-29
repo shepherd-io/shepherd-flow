@@ -46,7 +46,7 @@
 - **定义**：首个成功领取该 Issue 下任意 Task 的人（人或智能体）成为这条 Issue 的第一责任人。
 - **写入时机**：首次 Task claim 成功的同一事务里写入 `first_owner_uid` / `first_owner_at_ms`。两个字段一旦写入**不可变**；后续改派、撤回、返工、再 claim 都不改写。
 - **与 Assignee 的关系**：仅当 `issues.assignee` 为空时，自动把 `assignee` 设为 claim 者，并按现有分配路径写 `assigner_uid` / `assigned_at_ms` 与 `assignee` 角色事件；Issue 已有经办人时**不覆盖**。之后转交（reassign）只改 `assignee`，不改第一责任人。
-- **不改状态**：该投影只写 assignee 与第一责任人字段，**不触发** Issue 状态迁移（不隐式 `open -> in_progress`）；进入 `assigned` / `in_progress` 仍必须走显式生命周期动作与主 Flow 守卫（见 [Flow 绑定主次模型](flow-binding-roles.md) §6.3）。
+- **不改状态（First Owner 这一投影本身）**：只写 assignee 与第一责任人字段，不直接写 Issue `status`。注意 0.8.2 · #540 起**同一个 claim 事务**里 Issue 状态会按任务聚合投影（`open` / `assigned` ⇒ `in_progress`，§8.16）—— 那是投影写手写的，不要求主 Flow（`require_primary_flow` 只守显式生命周期迁移的旧路径，见 [Flow 绑定主次模型](flow-binding-roles.md) §6.3）。
 - **不阻断**：第一责任人与已存在的 `assignee` 都不阻断其他人在同一 Issue 的其它 Task 上 claim；claim 冲突只由 Task 的 claim / 租约语义决定（不因「Issue 已被认领」返回 409）。
 - **不是权限角色**：First Owner 不是 `ROLE_ORDER` 角色，不是项目成员角色，也不进入 `issue_role_events` 的 `role` 枚举；不因第一责任人身份自动授予任何权限（能否 start / resolve 仍由角色门槛与 `own/assignee` 条件层判定，见 §七）。
 - **读面与事件**：`GET /v1/issues/{issueId}` 投影 `first_owner_uid` / `first_owner_at_ms`；写入时发 `issue.first_owner_set` 事件（含 `first_owner_uid`、`first_owner_at_ms`、触发 claim 的 `task_id`）。
@@ -65,6 +65,8 @@
 
 以下十个状态是 `story-default` 和 `bug-default` 两个生命周期家族的默认状态 schema。两份定义目前内容相同，但分别版本化、分别编辑；需求以后可以加「待评审」，Bug 可以加「待复现」，互不影响。状态按「已经通过的 Gate」递增：`open -> assigned -> in_progress -> resolved -> reviewed -> accepted -> done`；保留 `reopen` / `refused` / `closed`。`reviewed` / `accepted` 属 0.4.0 已落地状态（迁移 `054_issue_review_qa_gates.sql`）；两道门禁默认关闭，缺省路径仍是 `resolved -> done`。
 
+**实现现状（0.8.2 口径，读代码可核对）**：当前落地的内置状态目录是 **8 态**（`workflow_statuses`，`builtin=1`）—— `open` / `assigned` / `in_progress` / `resolved` / `reviewed` / `accepted` / `reopen` / `done`（`flow/workflow_config.py::BUILTIN_STATUS_KEYS`）。上文十态里的 **`refused` / `closed` 尚未落地**：不在内置目录、不是迁移目标、不在状态纠错目录（当前终态只有 `done`）；`archived` 是历史兼容值，不是状态目录项（§3.1）。默认策略 `default` 有 16 条迁移边（0.8.2 · #540 新增 `start_assigned` / `resolve_assigned` 两条），**没有**人工的 `open -> assigned` 边 —— `assigned` 由任务聚合的投影写手写入（§8.16），语义是「有已指派任务、且没有任何 `in_progress` 任务」（有主、未开工），与 `issues.assignee`（跟进人）无关；投影只在 `open` / `assigned` / `in_progress` 三种状态下生效。
+
 ### 3.0 状态来自生命周期版本
 
 - `issues.status` 存状态的 `state_key`，状态的中文名、顺序、颜色、责任角色都从 `lifecycle_states` 读取。
@@ -72,13 +74,15 @@
 - 当前负责人从 `lifecycle_states.responsibility_role` 派生，不按状态名硬编码。
 - 已创建的工作项固定在其 `lifecycle_version_id`；编辑生命周期不会改变在途工作项的可用动作。
 
+**实现现状（0.8.2）**：`lifecycle_states` / `lifecycle_transitions` / `lifecycle_versions` 表族尚未落地；状态目录实际读 `workflow_statuses`，允许的迁移读 `workflow_transitions` + `workflow_transition_roles`（0.6.0 · #407，`flow/workflow_config.py` / `flow/status_policy.py`）。状态与角色按策略行（`workflow_policy_key`）解析，不按 `lifecycle_version_id`；`issues.lifecycle_version_id` 保留为空串（未版本化，读面如实返回）。
+
 ### 3.0.1 主 Flow 与子 Flow
 
 - 每个进入执行的 Issue **恰好一个** active 主 Flow：`binding_role=primary`、`scope_kind=issue`。主 Flow 负责生成初始 Phase / Task 切分，是执行阶段划分的唯一来源。
 - 一个 Issue 可以有 0..n 个 Sub Flow：`binding_role=sub`、`scope_kind=phase|task`；只负责该阶段/任务内部的做法，不改变 Issue 生命周期，也不改变主 Flow 已切好的阶段边界。
 - 每个 Phase / Task 作用域最多一个 active Sub Flow；不要用多个 Sub Flow 抢同一个作用域。
 - 业务线只提供候选集与默认值，最终必须收敛到一个主 Flow；`flow-selector` 多命中时由人选择，不自动并绑多个主 Flow。
-- 允许先创建未绑定主 Flow 的裸 Issue，但它只能停留在 `open`；进入 `assigned` / `in_progress` 前必须绑定主 Flow，否则返回 `primary_flow_required`。
+- 允许先创建未绑定主 Flow 的裸 Issue，但它只能停留在 `open`；显式生命周期迁移（`start`）进入 `in_progress` 前必须绑定主 Flow，否则返回 `primary_flow_required`。0.8.2 · #540 的任务聚合投影写入 `assigned` / `in_progress` 不走这条守卫（投影不是人迁移，§8.16）。
 - 更换主 Flow 必须新增绑定并把旧绑定标 `superseded`；未开始执行时可直接切换，已开始执行时必须带阶段/任务迁移方案，不原地改历史。
 - `GET /v1/issues/{issueId}` 的 `flow_bindings` 必须返回 `binding_role`、`scope_kind`、`scope_id`、`state`；读面同时给出 `primary_flow` 投影，避免调用方自己猜主次。
 
@@ -347,6 +351,9 @@
 - `transitions` 的 `actionKey` 目前有 `start` / `resolve` / `confirm` / `reopen` 四个，分派到
   `start` / `complete` / `verify` 三个既有命令，没有另写一套判定。0.5.4 起 `open` 上
   多一个 `resolve`（直接收口，守卫照旧），见 §七「责任身份」。
+- **`assigned`（0.8.2 · #540）**：不是写接口手动迁移出来的状态（默认策略无 `open -> assigned`
+  人工边）；由任务聚合投影写手写入（§8.16），只有 `start_assigned` / `resolve_assigned` 两条
+  人迁移边。`POST /v1/issues/{issueId}/status-corrections` 可纠错到 `assigned`（有效目录含它）。
 - `GET` 读面的 `available_actions` 是状态级清单（`action` / `to_status` /
   `requires_reason` / `requires_evidence`），不含授权结论。
 - **0.4.0 设计基线落地现状（全量已落地）**：`reviewed` / `accepted` 状态与
@@ -441,7 +448,7 @@ Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局
 - `owner_unknown`：完成确认时无法解析某一方的责任主体（`owner_uid`），独立性无法证明 ⇒ 按失败**拒绝**，不退化到 `uid` 级比较。
 - `already_terminal`：对 `done` 做常规状态迁移（`closed` 当前不可达，已从终态集合移除）。
 - `lifecycle_version_retired`：工作项绑定的生命周期版本已停用。
-- `primary_flow_required`：Issue 没有 active 主 Flow，不能进入 `assigned` / `in_progress`。
+- `primary_flow_required`：Issue 没有 active 主 Flow，显式生命周期迁移不能进入 `assigned` / `in_progress`（0.8.2 · #540 起的任务聚合投影不走这条守卫）。
 - `primary_flow_conflict`：Issue 已有 active 主 Flow，又试图再绑一个主 Flow。
 - `primary_flow_scope_invalid`：主 Flow 的作用域不是 `issue`，或 Flow 不具备 `bootstrap_capability=issue|any`。
 - `sub_flow_scope_invalid`：Sub Flow 绑定到了 `issue` 作用域，或 Flow 不具备 Phase / Task 能力。
@@ -455,7 +462,7 @@ Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局
 - `review_not_passed`：QA 判定时 Review 既未 `pass` 也未按策略 `skip`。
 - `self_review`：`reviewer_uid` 与经办人同一责任主体。
 - `self_qa`：`qa_uid` 与经办人同一责任主体。
-- `invalid_status`（0.7.0 · #434 M5）：状态纠错的 `target_status` 不在项目当前有效状态目录里（内置 7 个状态，不含 `archived` + 未软删自定义状态），或试图纠错到 `archived`（`archived` 不是状态目录项、永远不是 target）。`allowed` 列出当前有效目录。
+- `invalid_status`（0.7.0 · #434 M5）：状态纠错的 `target_status` 不在项目当前有效状态目录里（内置 8 个状态，不含 `archived` + 未软删自定义状态；0.8.2 · #540 起含 `assigned`），或试图纠错到 `archived`（`archived` 不是状态目录项、永远不是 target）。`allowed` 列出当前有效目录。
 - `field_required`（0.7.1 · #260 设计基线）：`required_at` 检查点上必填自定义字段缺失；`details.missing_fields` 列出缺失 key，同事务回滚（§3.6）。
 
 ---
@@ -1013,8 +1020,8 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
   （自动化窄表）里没有这个动作 ⇒ 合法自动化凭据也 403（`automation_principal_denied`
   / `reason=action_not_allowed`），伪造的 `automation:` 凭据 ⇒ `grant_missing`。
 - **守卫**：`reason` 必填（缺 ⇒ 400 `reason_required`）；`target_status` 必须是项目当前
-  有效状态目录里的 key（内置 7 个状态（不含 `archived`）+ 未软删自定义状态；`deleted_at_ms`
-  非空的不算）⇒ 否则 400 `invalid_status`（`allowed` 列出当前目录）。`archived` 不是状态
+  有效状态目录里的 key（内置 8 个状态（不含 `archived`，0.8.2 · #540 起含 `assigned`）+
+  未软删自定义状态；`deleted_at_ms` 非空的不算）⇒ 否则 400 `invalid_status`（`allowed` 列出当前目录）。`archived` 不是状态
   目录项、永远不是纠错目标 —— 归档 / 出归档走既有 archive / reopen 语义。
 - **幂等 / 乐观锁**：目标 == 当前状态 ⇒ 200 `changed=false`：不写库、不写事件、不前进快照、
   不涨 `revision`。否则同一 UPDATE 里 `status = target`、`reopen_count = reopen_count + 1`
@@ -1087,6 +1094,61 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
   CLI `shepherd workflow policy rebind-issues`、绑定漂移块 `existing_issues`）；契约操作数
   `196 → 197 → 198 → 199`，同步点见设计文档 §8.3。
 
+### 8.16 Issue 层 `assigned` 投影（0.8.2 · #540 已落地，迁移 073）
+
+**问题**：Task 层 0.8.1 起有四态（`open` / `assigned` / `in_progress` / `resolved`，见 §8.9），
+但 Issue 层 `status` 不随任务动 —— 一个「有已指派任务、没人开工」的 Issue 仍是 `open`，
+列表 / 看板读不出「有主未开工」。（设计全文见
+[issue-assigned-and-request-audit.md](issue-assigned-and-request-audit.md) §一。）
+
+**状态与策略**：
+
+- 迁移 `073_issue_assigned_status.sql` 把 `assigned` 落为第 8 个内置状态
+  （`workflow_statuses`，`builtin=1`、`category='todo'`、`semantic='assigned'`）；
+  默认策略 `default` 新增两条**人迁移**边 `start_assigned`（`assigned -> in_progress`，
+  `effect=start`）与 `resolve_assigned`（`assigned -> resolved`，`effect=resolve`），
+  角色都是 `handler`。**没有** `open -> assigned` 人工边 —— `assigned` 不是人推出来的。
+- **唯一写手**：`flow/commands.py::_project_issue_status`（已登记
+  `tests/test_flow_reopen_guard.py::ISSUE_STATUS_WRITERS`）。聚合口径
+  `in_progress > assigned（assignee 非空）> open`；只对 `open` / `assigned` /
+  `in_progress` 生效（`resolved` / `reviewed` / `accepted` / `done` / `reopen` /
+  `archived` 一律不动）；`in_progress` 的降级只在「放回待领」类触发
+  （`release_claim` / 租约过期 / `revoke` / `cancel_task` / `refuse_task` / `move_task`
+  源侧）发生。写库自带 `AND status = ? AND revision = ?` + `revision + 1`，0 行静默返回
+  （投影不是用户请求，不抛 409）。
+- **触发点**：`create_issue`（生来按聚合直接落 `assigned`）、`append_task`、`reassign`
+  （含撤回）、`decline`、`dispatch`、`claim`、`release_claim`、`_expire_claims`、
+  `revoke_claims`、`move_task`（源 + 目标各一次）、`cancel_task` / `refuse_task`、
+  `record_task_resolved` / `_decide_acceptance`（只对 `open` / `assigned` 重算，
+  **不降级** `in_progress`）。
+- **不影响**：`issues.assignee`（跟进人）仍由 `assign` / `update_issue` /
+  `_record_first_owner` 管，与状态解耦；`_maybe_auto_resolve_issue` 的硬判放宽为
+  `in_progress | assigned`。
+- **回填（迁移 073）**：`flow_tasks` 的 `open + assignee` 不一致行扶正为 `assigned`；
+  Issue 只做 `open -> assigned`（有 assigned 任务的行），不猜 `in_progress`；`revision + 1`；
+  重跑幂等。运行时由 `flow/db.py::_ensure_issue_assigned_status()` 自愈（`schema_flags`
+  一次性标记，生产 flow.db 不跑 `MigrationRunner`），与迁移同构。
+- **事件**：新 action `issue.status_projected`（payload `trigger` / `from_status` /
+  `to_status` / `task_id` / `task_key`）；**不进**自动化触发器目录（0.8.2 不扩自动化面），
+  但 `project_events` / `*.*` 订阅方会收到。
+
+**读面与契约**：
+
+- `GET /v1/issues/{issueId}` 的 `status` / `available_actions` 直接来自投影值 + 策略表；
+  `GET /v1/projects/{projectId}/issues?status=assigned` 走同一 `status_filter` 等值条件，
+  `?status=assigned` 只含这些 Issue、`?status=open` 不含它们。
+- 状态纠错 `target_status` 的有效目录含 `assigned`（`valid_status_catalog` = 内置 8 + 未软删
+  自定义）；`GET /v1/meta/status-semantics` 的 `story` 字典补 `assigned`
+  （`已分配（有主，尚未开工）`），`SEMANTICS_VERSION` → `2026-12-29`；
+  `GET /v1/workflow` 的内置目录与回落都是 8 态。
+- 契约 `docs/contracts/api-v1.yaml`：Issue `status` 字段、Issue 列表 `status` 查询参数与
+  相关任务 / 纠错端点描述已同步（无 enum、无新操作、无破坏性变更）。
+
+**验证方式**：`tests/test_flow_commands.py::test_540_*`（投影触发点 / 负向状态）、
+`tests/test_workflow_foundation.py`（8 态 / 迁移边 / 语义字典）、
+`tests/test_issues_api.py` / `tests/test_api_ops_write.py`（读面过滤与纠错）、
+`tests/test_flow_reopen_guard.py`（写手登记 + 反证）。
+
 ## 九、验收标准
 
 - 需求与 Bug 各自绑定独立生命周期家族；修改需求生命周期不影响 Bug。
@@ -1108,7 +1170,7 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 - Review 生效时必须由当前 `reviewer_uid` 判 `pass` 才能进 `reviewed`；QA 生效时必须由当前 `qa_uid` 判 `pass` 才能进 `accepted`；越权判门禁返回 `not_reviewer` / `not_qa`。
 - Review / QA 判 `rework`（必须带原因）或完成确认打回 ⇒ `reopen`，旧快照上的门禁 `pass` 结论全部失效；修复后必须重新按 Review → QA 顺序过门。
 - 门禁被跳过时写 `decision=skipped`（含 actor / reason），状态不进入对应 pass 状态；已通过 / 已跳过的门禁不因后续关闭而撤销；策略变更只影响尚未判定的门禁。
-- 首个领取该 Issue 任意 Task 的人写入 `first_owner_uid` / `first_owner_at_ms`（不可变）；Issue 无 `assignee` 时自动写 `assignee`，已有经办人不覆盖；改派不改第一责任人；不阻断其他 Task claim；不改变 Issue 状态。
+- 首个领取该 Issue 任意 Task 的人写入 `first_owner_uid` / `first_owner_at_ms`（不可变）；Issue 无 `assignee` 时自动写 `assignee`，已有经办人不覆盖；改派不改第一责任人；不阻断其他 Task claim；First Owner 投影本身不写 Issue 状态（0.8.2 · #540 的 Issue 状态投影由同一 claim 事务里的投影写手负责，§8.16）。
 - Reviewer / QA 用显式槽位 `reviewer_uid` / `qa_uid`；不引入通用 `issue_roles`，不进入 `ROLE_ORDER`，不自动授予权限。
 - 个人模式下没有人类确认时不能完成；智能体不能代确认。
 - 经办人不能最终完成确认自己；同一 owner 的两个智能体也不能互相完成确认。

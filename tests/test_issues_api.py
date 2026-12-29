@@ -86,6 +86,90 @@ def test_list_issues_filters_by_type(world):
     assert len(bugs) == 1 and bugs[0]["title"] == "缺陷一"
 
 
+def test_create_issue_with_assigned_task_is_born_assigned(world):
+    """0.8.2 · #540（§5.1 15）：带 `assignee` 任务的 POST /issues ⇒ 201 体 `status='assigned'`。
+
+    契约变更：0.8.1 及之前 Issue 永远生来 `open`（任务行也不写 status，落库默认 `open`）；
+    #540 起带已指派任务的新 Issue 按任务聚合直接落 `assigned`（任务行同落 `assigned`），
+    无已指派任务才留 `open`。
+    """
+    token = _token(world)
+    created = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={
+            "title": "生来已分配",
+            "type": "bug",
+            "phases": [
+                {"title": "执行", "tasks": [{"title": "修", "assignee": "uid-r"}]}
+            ],
+        },
+    )
+    assert created.status == 201, created.payload
+    assert created.payload["status"] == "assigned"
+    assert [t["status"] for t in created.payload["tasks"]] == ["assigned"]
+
+    detail = _call(world, "GET", f"/v1/issues/{created.payload['issue_id']}", token=token)
+    assert detail.status == 200, detail.payload
+    assert detail.payload["status"] == "assigned"
+
+    plain = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={
+            "title": "还没人接",
+            "type": "story",
+            "phases": [{"title": "执行", "tasks": [{"title": "等"}]}],
+        },
+    )
+    assert plain.status == 201, plain.payload
+    assert plain.payload["status"] == "open"
+    assert [t["status"] for t in plain.payload["tasks"]] == ["open"]
+
+
+def test_list_issues_filters_by_assigned_status(world):
+    """0.8.2 · #540（§5.1 16）：`?status=assigned` 只返回 assigned Issue；`?status=open` 不含它们。"""
+    token = _token(world)
+    assigned = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={
+            "title": "有主未开工",
+            "type": "story",
+            "phases": [
+                {"title": "执行", "tasks": [{"title": "做", "assignee": "uid-r"}]}
+            ],
+        },
+    ).payload
+    opened = _call(
+        world,
+        "POST",
+        f"/v1/projects/{PRJ}/issues",
+        token=token,
+        body={
+            "title": "还没分配",
+            "type": "story",
+            "phases": [{"title": "执行", "tasks": [{"title": "待领"}]}],
+        },
+    ).payload
+    assert (assigned["status"], opened["status"]) == ("assigned", "open")
+
+    assigned_items = _call(
+        world, "GET", f"/v1/projects/{PRJ}/issues?status=assigned", token=token
+    ).payload["items"]
+    open_items = _call(
+        world, "GET", f"/v1/projects/{PRJ}/issues?status=open", token=token
+    ).payload["items"]
+    assert [item["issue_id"] for item in assigned_items] == [assigned["issue_id"]]
+    assert [item["issue_id"] for item in open_items] == [opened["issue_id"]]
+
+
 def test_legacy_story_paths_still_work(world):
     token = _token(world)
     created = _call(world, "POST", f"/v1/projects/{PRJ}/issues",

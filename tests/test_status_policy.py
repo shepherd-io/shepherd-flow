@@ -214,10 +214,10 @@ def test_policy_key_empty_falls_back_to_default():
     assert status_policy.policy_key_of({"workflow_policy_key": "custom"}) == "custom"
 
 
-def test_default_policy_has_fourteen_transitions(world: World):
+def test_default_policy_has_sixteen_transitions(world: World):
     policy = status_policy.load_policy(world.conn, "default")
     assert policy.policy_key == "default"
-    assert len(policy.transitions) == 14
+    assert len(policy.transitions) == 16  # 062 的 14 + 073 的 start_assigned / resolve_assigned
     assert policy.for_effect(status_policy.EFFECT_REOPEN)[-1].roles == ()
 
 

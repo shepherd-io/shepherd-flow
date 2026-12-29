@@ -105,7 +105,11 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # 作用域授权表 `approval_grants`（(profile_id, pattern_key) 唯一索引）并为
     # `approval_requests` 加 `scope`（once / session / always，默认 once、无回填）
     # ⇒ latest 71 → 72。基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 72  # 072_approval_grants.sql
+    # ⚠️ 契约变更（0.8.2 · #540 · 迁移 073）：073_issue_assigned_status.sql 为
+    # `workflow_statuses` 加第 8 个内置状态 `assigned`（seed）+ `workflow_transitions`
+    # 新增 start_assigned / resolve_assigned 两条边 + 两条 handler 角色行，并回填存量
+    # `open + 有主任务` 的 Issue / 任务行 ⇒ latest 72 → 73。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 73  # 073_issue_assigned_status.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():

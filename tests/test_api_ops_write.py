@@ -583,3 +583,29 @@ def test_reassign_does_not_move_non_open_states(world: World, status: str):
     assert response.status == 200, response.payload
     task = _one(world, "SELECT status, assignee FROM flow_tasks WHERE id = ?", (TASK,))
     assert (task["status"], task["assignee"]) == (status, DEVELOPER2)
+
+
+def test_status_correction_accepts_assigned_as_target(world: World):
+    """0.8.2 · #540（§5.1 17）：状态纠错的有效目录含新内置状态 `assigned` ⇒ 200。
+
+    契约变更：0.8.1 及之前 `target_status='assigned'` 是 400 `invalid_status`（内置 7 态
+    不含它）；迁移 073 后 `valid_status_catalog` 含 `assigned`，读面同步可见。
+    """
+    _project(world)
+    maintainer = _token(world, MAINTAINER, role="maintainer")
+
+    response = _call(
+        world,
+        "POST",
+        f"/v1/issues/{STORY}/status-corrections",
+        token=maintainer,
+        body={"target_status": "assigned", "reason": "补登记：任务已指派未开工"},
+    )
+
+    assert response.status == 200, response.payload
+    assert response.payload["status"] == "assigned"
+    assert response.payload["previous_status"] == "open"
+    assert response.payload["changed"] is True
+    read = _call(world, "GET", f"/v1/issues/{STORY}", token=maintainer)
+    assert read.status == 200, read.payload
+    assert read.payload["status"] == "assigned"
