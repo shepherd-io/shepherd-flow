@@ -848,6 +848,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     ),
     # 0.6.0 · #407 M1c · 全局工作流配置：迁移策略（新增 / 改）
     RouteSpec("POST", "/v1/workflow/policies", "create_workflow_policy", body_required=True),
+    # 0.8.2 · #511 M1 · 克隆全局策略成新策略（源在路径；含内置 default）
+    RouteSpec(
+        "POST",
+        "/v1/workflow/policies/{policyKey}/clone",
+        "clone_workflow_policy",
+        body_required=True,
+    ),
     RouteSpec(
         "PATCH",
         "/v1/workflow/policies/{policyKey}",
@@ -1865,6 +1872,37 @@ class ApiApp:
         )
         return self._command_result(
             request, credential, result, _WORKFLOW_POLICY_RESULT_FIELDS
+        )
+
+    def _clone_workflow_policy(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/workflow/policies/{policyKey}/clone``（201）—— 克隆一份策略。
+
+        ``{policyKey}`` 是**源**（含内置 ``default``）；body 只描述**新**策略
+        （``policy_key`` / ``name`` / ``reason``，未知字段 400 ``unknown_field``）。
+        """
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        unknown = sorted(
+            str(key) for key in body if str(key) not in _WORKFLOW_POLICY_CLONE_BODY_FIELDS
+        )
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        result = flow_commands.clone_workflow_policy(
+            credential,
+            source_policy_key=request.path_params.get("policyKey", ""),
+            policy_key=_optional_text(body, "policy_key") or "",
+            name=_optional_text(body, "name") or "",
+            reason=_optional_text(body, "reason") or "",
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_POLICY_CLONE_RESULT_FIELDS
         )
 
     def _update_workflow_policy(
@@ -9253,6 +9291,18 @@ _WORKFLOW_ROLE_DELETE_FIELDS: tuple[str, ...] = (
 )
 #: 策略写操作的 200 schema（含整张迁移表）。
 _WORKFLOW_POLICY_RESULT_FIELDS: tuple[str, ...] = ("policy", "revision", "changed")
+#: 0.8.2 · #511 M1 · 策略克隆 body 闭集（``transitions`` / ``initial_status`` 不接受）。
+_WORKFLOW_POLICY_CLONE_BODY_FIELDS: frozenset[str] = frozenset(
+    {"policy_key", "name", "reason"}
+)
+#: 0.8.2 · #511 M1 · 策略克隆 201 schema（多 cloned_from / cloned_from_revision）。
+_WORKFLOW_POLICY_CLONE_RESULT_FIELDS: tuple[str, ...] = (
+    "policy",
+    "revision",
+    "changed",
+    "cloned_from",
+    "cloned_from_revision",
+)
 #: 角色预设 upsert 的 200 schema。
 _WORKFLOW_ROLE_PRESET_RESULT_FIELDS: tuple[str, ...] = (
     "role_preset",
@@ -10249,6 +10299,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "update_workflow_role": ApiApp._update_workflow_role,
     "delete_workflow_role": ApiApp._delete_workflow_role,
     "create_workflow_policy": ApiApp._create_workflow_policy,
+    "clone_workflow_policy": ApiApp._clone_workflow_policy,
     "update_workflow_policy": ApiApp._update_workflow_policy,
     "set_workflow_role_preset": ApiApp._set_workflow_role_preset,
     "set_project_workflow_binding": ApiApp._set_project_workflow_binding,

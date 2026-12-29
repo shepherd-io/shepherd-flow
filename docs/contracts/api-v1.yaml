@@ -7835,6 +7835,66 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/workflow/policies/{policyKey}/clone:
+    post:
+      tags: [lifecycle]
+      summary: 克隆一份全局迁移策略成新策略（源含内置 default；0.8.2 · #511 M1）
+      description: >-
+        以路径上的源策略 ``policyKey``（可为内置 ``default``）为底稿，忠实拷贝它的
+        ``initial_status`` 与全部迁移边（``transition_key`` / ``from_status`` /
+        ``to_status`` / ``effect`` / ``allow_any_developer`` / ``require_reason`` /
+        ``allowed_roles`` 逐字照抄）成一份新策略：新行 ``builtin=false``、
+        ``revision=1``。**不**拷 ``revision``、``project_workflow_bindings``、
+        任何 Issue、``workflow_role_presets``；源策略一字不改（连 *revision* 都不动）。
+        拷贝前用同一支策略校验复核源（fail closed）：坏源 ⇒ 400
+        ``invalid_workflow_config``（带源策略的 ``reason`` + ``source_policy_key``），
+        不产生新行。body 只描述新策略（``policy_key`` / ``name`` / ``reason`` 必填；
+        未知字段含 ``transitions`` / ``initial_status`` ⇒ 400 ``invalid_argument`` /
+        ``reason=unknown_field``）。``policy_key`` 必须匹配
+        ``^[a-z][a-z0-9_]{1,39}$``（400 ``invalid_policy_key``）、不能是保留的
+        ``default``（400 ``builtin_policy_immutable``）、已存在 ⇒ 409
+        ``version_conflict``（``details.reason=duplicate_key`` +
+        ``current_revision``）。头：``If-Match: "rev=0"``（新建目标，不钉源版本）、
+        ``Idempotency-Key`` 必填；幂等命令名 ``clone_workflow_policy``。写入一条
+        ``workflow.policy_changed``（``operation="clone"`` + ``cloned_from`` +
+        ``cloned_from_revision``，源策略不写事件）。权限 ``workflow:manage``
+        （全局口径：任一项目 maintainer / owner）。
+      parameters:
+        - name: policyKey
+          in: path
+          required: true
+          description: 源策略 key（含内置 `default`）
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowPolicyCloneInput"}
+      responses:
+        "201":
+          description: 已克隆·新建策略（`builtin=false`、`revision=1`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowPolicyCloneResult"}
+        "400":
+          description: 校验失败（`invalid_workflow_config` / `invalid_argument` / `reason_required`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 源策略不存在（`workflow_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: key 冲突或 If-Match 版本冲突（`version_conflict`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/workflow/role-presets/{businessLineKey}/{roleKey}:
     put:
       tags: [lifecycle]
@@ -13411,6 +13471,27 @@ components:
         policy: {$ref: "#/components/schemas/WorkflowPolicy"}
         revision: {type: integer}
         changed: {type: boolean}
+
+    WorkflowPolicyCloneInput:
+      type: object
+      additionalProperties: false
+      required: [policy_key, name, reason]
+      properties:
+        policy_key:
+          type: string
+          description: 新策略 key（`^[a-z][a-z0-9_]{1,39}$`；不得是保留的 `default`）
+        name: {type: string, description: 新策略名称（必填，不沿用源名）}
+        reason: {type: string, minLength: 1}
+
+    WorkflowPolicyCloneResult:
+      type: object
+      required: [policy, revision, changed, cloned_from, cloned_from_revision]
+      properties:
+        policy: {$ref: "#/components/schemas/WorkflowPolicy"}
+        revision: {type: integer, description: 新策略 revision（恒 1）}
+        changed: {type: boolean}
+        cloned_from: {type: string, description: 源策略 key}
+        cloned_from_revision: {type: integer, description: 读源那一刻的源策略 revision}
 
     WorkflowRolePresetInput:
       type: object
