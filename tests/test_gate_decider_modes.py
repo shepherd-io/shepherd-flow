@@ -768,8 +768,9 @@ def test_migration_074_columns_and_defaults_on_old_db(world: World):
 
 
 def test_contract_operations_unchanged_and_schema_extended():
-    """清单 11：操作数仍 199；WorkflowPolicy.required 含 gate_deciders；枚举值闭集。"""
-    assert len(app_module.contract_operations()) == 199
+    """清单 11：#510 本身不新增操作（199 基线）；#434 M1 的 late-verdicts 端点 +1 ⇒ 200。
+    WorkflowPolicy.required 含 gate_deciders；枚举值闭集。"""
+    assert len(app_module.contract_operations()) == 200
     contract = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
     schemas = contract["components"]["schemas"]
     assert "gate_deciders" in schemas["WorkflowPolicy"]["required"]
@@ -784,7 +785,8 @@ def test_contract_operations_unchanged_and_schema_extended():
     update_props = schemas["WorkflowPolicyUpdateInput"]["properties"]
     assert "gate_deciders" in create_props
     assert "gate_deciders" in update_props
-    # 操作数没有新增：契约里的操作集合与基线一致（199）
+    # 操作数没有新增（#510 M1/M2 本身）：契约里的操作集合与基线一致；#434 M1 之后
+    # 总数 200（本断言只看实现 ⊆ 契约，不钉总数）。
     assert len(app_module.served_operations() - app_module.contract_operations()) >= 0
 
 
