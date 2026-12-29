@@ -575,11 +575,52 @@ A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适�
 审批类（`APPROVAL_TOOLS`）走 `force=True`：**文本行照旧发**（「状态先于授权卡可见」
 不可失），**并同时**写 CoT（若已创建）。这条通道不受显示模式影响。
 
+### 2.14 失败回合：一条系统提示（`turn_failed`）
+
+模型调用失败（内置重试耗尽）时，出口原本有两个且互不知情：状态层的
+「错误: Agent <profile>: API 502: {…}」和响应回落的「(Agent error: …)」——
+用户一次收到两条近似错误，原始 provider JSON 还被写进会话历史，下一轮又被
+当成上下文回放。
+
+**唯一 owner 在状态层**：`StatusReporter.turn_failed(error) -> bool` 的返回值就是
+「是否已送到用户通道」。
+
+- 飞书实现（`FeishuStatusReporter.turn_failed`）发一条 markdown 提示，送到 ⇒ `True`
+- 基类（CLI / 日志面）只打日志，返回 `False`
+- 没有适配器 / 没有会话 / 发送失败 / A2A 回合（对端是智能体）⇒ `False`，交回响应回落
+- `False` ⇒ 原有响应回落 `(Agent error: …)` 照旧（非飞书平台因此零回归）
+- `True` ⇒ 核心把该轮 `response` 置空并打 `error_notice_delivered=True`；响应回落、
+  空回复解释句、`abnormal_exit_envelope`、`run_feishu` 的空回复兜底通知都先看这个
+  标记 ⇒ **一个失败回合只有一条用户可见消息**
+
+提示文本由 `shepherd.gateway.error_notice.format_run_error_notice` 生成：
+
+- 一行 ⚠️ 结论：分类话术 ＋（有重试时）「已自动重试 N 次」＋「本轮已中止」
+- 一行可行动建议（稍后重发 / 认证问题重发无效 / 上下文超限开新会话）
+- 「技术详情」＋ **围栏代码块** 装原始异常
+
+分类由 `classify_run_error`：`upstream_http` / `upstream_timeout` /
+`upstream_network` / `auth` / `context_length` / `generic`；全部文案在
+`locales` 的 `error.turn_failed.*`（zh/en 同 key）。
+
+两条边界：详情进围栏前把连续反引号拆开（防止它提前闭合围栏）、超 1200 字符截断；
+守卫自查重试后再失败也走同一个回合标记，不会补第二条提示。
+
+**历史不被原始异常污染**：`messages` 表的 assistant 行写规范标记
+`(Agent error: turn aborted; details were not kept)`（保留 `(Agent error:` 前缀 ⇒
+既有判据 `_is_agent_error_text` 照旧成立）；存量库里的原始错误行在
+`load_messages` 读出口径换成同一标记，不改库。
+
+失败提示照常登 `system_message_log`（`kind=framework_event`），不再是台账外的直发。
+
 ## 三、关键决策与理由
 
 | 决策 | 理由 |
 |---|---|
 | 用钩子方法存在性做能力协商 | 新增平台零改动编排层；缺省即降级，天然安全 |
+| 失败提示由状态层唯一 owner、以「送达」决定是否抑制回落（§2.14） | 两个出口各自为政就各发一条；用返回值判送达 ⇒ 送不出去时消息不丢、非飞书平台零回归 |
+| 技术详情进围栏代码块、历史只落规范标记（§2.14） | 原始 provider JSON 进历史会在下一轮上下文反复回放；围栏防 markdown 破版 |
+| 失败分类只做粗粒度 + 可行动的五类（§2.14） | 分类太细会与 provider 文案耦合；太粗则给不出「重发 / 改配置 / 开新会话」的指引 |
 | 钩子异常静默吞掉 | 反馈是增强体验，不能成为消息通路的新故障点 |
 | `try/finally` 保证 exactly-once | 否则异常路径会残留「正在输入」标记，用户以为永远在处理 |
 | 完成标识用文本前缀而非表情徽章 | 平台无关；避免徽章刷屏 |
@@ -605,9 +646,10 @@ A2A 才有；人发来的 chat 根本没有这一段）不是一回事 ⇒ 适�
 
 - `src/shepherd/gateway/adapter_base.py` — 钩子契约（`on_processing_start` / `on_processing_complete`）与 outcome 常量；**消息编辑钩子 `edit_message`**（基类默认不支持 ⇒ 能力探测）
 - `src/shepherd/gateway/feishu_adapter.py` — reaction 收发（`send_reaction` / `remove_reaction`）、待移除句柄表（有界 LRU）、钩子实现；**消息编辑实现（含 3 次重试）**
-- `src/shepherd/gateway/core.py` — 管线编排（`_run_processing_pipeline` 的 `try/finally`）、完成前缀注入（`_ensure_done_prefix`、`_is_agent_error_text`）
+- `src/shepherd/gateway/core.py` — 管线编排（`_run_processing_pipeline` 的 `try/finally`）、完成前缀注入（`_ensure_done_prefix`、`_is_agent_error_text`）、失败回合的单次提示（`_failure_response`、`AGENT_ERROR_HISTORY_MARKER`、`_assistant_history_text`，§2.14）
+- `src/shepherd/gateway/error_notice.py` — 失败提示的分类与本地化文本（§2.14：`classify_run_error`、`format_run_error_notice`）
 - `src/shepherd/gateway/run_feishu.py` — 回执策略分发（reaction 探测 → 文本降级）、硬超时补 `complete(failure)` 与成员守卫
-- `src/shepherd/gateway/status.py` — 状态报告器（含长任务心跳）；**工具进度的工具组状态（组消息 id / 累积行 / 编辑节流）与封组判定**
+- `src/shepherd/gateway/status.py` — 状态报告器（含长任务心跳）；**工具进度的工具组状态（组消息 id / 累积行 / 编辑节流）与封组判定**；**`turn_failed`（§2.14：飞书唯一 owner，返回是否送达）**
 - `src/shepherd/config_loader.py` — `runtime.ack` 默认值
 - `src/shepherd/gateway/delivery.py` — 投递层：`kind=tool_progress` ＋ 适配器声明
   `report_tool_progress` ⇒ 交给它（§2.10，`DeliveryEngine._report_tool_progress`）
@@ -656,6 +698,10 @@ python3 -m pytest tests/test_flute_status_reporter.py -q
 # 原生思考过程（§2.13）：开关两值 / txt 零回归 / cot 事件顺序 / 群大厅 /
 #   话题零输出 / 创建失败回落 / 收尾三路 + 孤儿 / 隐私裁剪 / 适配器假 HTTP
 python3 -m pytest tests/test_feishu_cot.py -q
+
+# 失败回合单条提示（§2.14）：分类与本地化文本 / 飞书唯一 owner / 一个回合一条 /
+#   历史不落原始异常（存量行读时归一） / 台账登记
+python3 -m pytest tests/test_turn_failed_notice.py -q
 ```
 
 ---
@@ -677,3 +723,5 @@ python3 -m pytest tests/test_feishu_cot.py -q
   本仓取**更严的 2000**，超限按「缩预览」处理（不整条丢事件）
 - **`reason` 取值只用到 `done` / `error`**：平台可能还接受其它收尾原因，
   但未文档化 ⇒ 不猜（多了只会让排错更难）
+- **失败提示的「已送达」以平台返回 message_id 为准**：平台若返回成功但消息实际
+  未送达（被撤回 / 拒收），框架不会补发响应回落 —— 同一时刻无法区分这两种情况

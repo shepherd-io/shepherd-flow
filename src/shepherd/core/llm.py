@@ -460,6 +460,9 @@ class LLMError(Exception):
       429 / 5xx）
     - ``retry_after`` —— 服务端 ``Retry-After`` 解析出的秒数（无 / 解析失败为 ``None``）
     - ``kind``        —— 错误类别（``http`` / ``timeout`` / ``network``；其余为 ``unknown``）
+    - ``retries``     —— 抛出前**已用掉的重试次数**（``_post_main`` 重试预算耗尽时回填；
+      其余路径默认 ``0``）—— 面向用户的错误提示据此说「已自动重试 N 次仍失败」
+      （GitHub #555）
 
     所有新参数均有默认值 ⇒ 旧的 ``LLMError("...")`` 调用保持兼容。
     """
@@ -472,12 +475,14 @@ class LLMError(Exception):
         retryable: bool = False,
         retry_after: float | None = None,
         kind: str = "unknown",
+        retries: int = 0,
     ):
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
         self.retry_after = retry_after
         self.kind = kind
+        self.retries = int(retries or 0)
 
 
 class LLM:
@@ -1021,6 +1026,8 @@ class LLM:
                 return await self._post_once(url, payload)
             except LLMError as err:
                 if not err.retryable or attempt >= self.max_retries:
+                    # 已用掉的重试次数（GitHub #555）：上层错误提示说「已自动重试 N 次」
+                    err.retries = attempt
                     raise
                 delay = _retry_delay(
                     attempt, err, self.retry_base_delay, self.retry_max_delay
@@ -1066,6 +1073,9 @@ class LLM:
                     fb_err.kind,
                     fb_err.status_code,
                 )
+        # 主模型已用掉的预算记在最终错误上（GitHub #555）：提示里的重试次数说的是
+        # 「主模型自动重试了几次」（fallback 每个候选只做一次初始尝试，不计重试）。
+        last_err.retries = getattr(primary_err, "retries", 0) or 0
         raise last_err
 
     async def _post_once(self, url, payload):

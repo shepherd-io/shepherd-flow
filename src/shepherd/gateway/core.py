@@ -296,6 +296,29 @@ def _is_agent_error_text(text: str) -> bool:
     return t.startswith("(Agent error:") or t.startswith("(Agent retry error:")
 
 
+#: 失败回合写入会话历史的**规范化标记**（GitHub #555 P2）· Normalized history marker.
+#:
+#: 原始 ``(Agent error: …)`` 文本**不再**进 ``messages``：那段原始异常带着 provider
+#: 的 JSON、不是给模型看的对话，回灌下一轮只会给它一个「错误文本当回答」的样本，
+#: 还会跟着压缩 / 摘要一路传下去。标记是短的、稳定的，且保留 ``(Agent error:`` 前缀
+#: ⇒ :func:`_is_agent_error_text` 的既有判据（不补 ✅ / 不再发回落）对它照旧成立
+#: —— 库里**存量**的原始错误行（#555 之前落库的）读出来也映射成它（见
+#: :meth:`SessionManager.load_messages`）。
+AGENT_ERROR_HISTORY_MARKER = "(Agent error: turn aborted; details were not kept)"
+
+
+def _assistant_history_text(result: dict[str, Any]) -> str:
+    """本轮 assistant 消息的**落库正文**（GitHub #555 P2）.
+
+    正常回复 ⇒ 原文；异常回落文本 / 提示已由 status 层送达（``response`` 为空）
+    ⇒ 规范化标记（:data:`AGENT_ERROR_HISTORY_MARKER`）。
+    """
+    text = str(result.get("response") or "")
+    if text and not _is_agent_error_text(text):
+        return text
+    return AGENT_ERROR_HISTORY_MARKER
+
+
 def _extract_flute_story_id(msg) -> str | None:
     """Extract story_id from a Flute InboundMessage's raw_payload.
 
@@ -2377,7 +2400,14 @@ class SessionManager:
         return [
             {
                 "role": r["role"],
-                "content": r["content"],
+                # 存量兼容（GitHub #555 P2）：老行里是原始 ``(Agent error: …)`` 文本
+                # ⇒ 读出时换成规范化标记 —— 不再把一段 provider 异常 JSON 当答案
+                # 回灌进模型上下文（新行落库时就已经规范化，见 ``_finalize_profile_session``）。
+                "content": (
+                    AGENT_ERROR_HISTORY_MARKER
+                    if r["role"] == "assistant" and _is_agent_error_text(r["content"])
+                    else r["content"]
+                ),
                 "sender_id": r["sender_id"] if "sender_id" in r.keys() else "",
                 "sender_name": r["sender_name"] if "sender_name" in r.keys() else "",
                 "sender_type": r["sender_type"] if "sender_type" in r.keys() else "",
@@ -4391,15 +4421,22 @@ class GatewayCore:
         # Save assistant response and trigger Gate on session end
         sealed = self.session_manager.maybe_end(session_id)
 
-        if isinstance(result, dict) and result.get("response"):
+        # GitHub #555：失败回合也落一行 assistant（``error_notice_delivered`` ⇒
+        # response 为空；或响应回落文本），但正文是**规范化标记**而不是原始异常
+        # —— 明细不进历史、不回灌下一轮上下文（见 :func:`_assistant_history_text`）。
+        if isinstance(result, dict) and (
+            result.get("response") or result.get("error_notice_delivered")
+        ):
             # Save assistant response to DB
             # 发言人 = 本 profile（本体）：共享会话里「智能体的话」与「成员的话」
             # 必须一眼可分，否则回读历史时会把回复当成某个成员说的。
             self.session_manager.save_message(
-                session_id, "assistant", result["response"], origin=msg.platform,
+                session_id, "assistant", _assistant_history_text(result),
+                origin=msg.platform,
                 sender_id=profile_id, sender_name=profile_id, sender_type="bot",
             )
-            self.reporter.response_ready(chars=len(result["response"]))
+            if result.get("response"):
+                self.reporter.response_ready(chars=len(result["response"]))
 
         # ── Gate: extract memories after each response ────
         # 回执的**回落落点**（docs/design/gateway.md §8.2）：记忆闸门 / 审查回执在跨平台入站时
@@ -4945,6 +4982,36 @@ class GatewayCore:
         #: 本轮的结构化结局（投递层按它的 exit_reason 分流）· Structured run outcome.
         _outcome: Any = None
 
+        # ── 失败回合的**单条**用户可见出口（GitHub #555）─────────────────────
+        # 一个失败的回合只发一条用户可见消息：status 层（飞书人类回合）把友好提示
+        # 送到会话 ⇒ 本层抑制 ``(Agent error: …)`` 响应回落；status 层没送到
+        # （CLI / 牧笛 / A2A 回合 / 发送失败）⇒ 回落照旧（非飞书平台仍有响应）。
+        # 同一回合里重复失败（守卫重试后再挂）**不重复发提示**。
+        _failure_noticed = False
+
+        def _failure_response(exc: BaseException, *, retry: bool = False) -> str:
+            """失败回合的响应回落文本（提示已送达 ⇒ ``""``）· Fallback response text."""
+            nonlocal _failure_noticed
+            if not _failure_noticed:
+                try:
+                    # 严格判定 ``is True``：只有状态层明确回「送到了」才抑制回落。
+                    # 替身/桩返回真值对象（如 MagicMock）不算送到 —— 宁可多一条回落，
+                    # 也不让用户「什么都收不到」。
+                    _failure_noticed = self.reporter.turn_failed(exc) is True
+                except Exception as notify_exc:  # noqa: BLE001 - 提示层坏掉不得掩盖原错误
+                    logger.warning(
+                        "GatewayCore: failure notice failed (fallback to response): %s",
+                        notify_exc,
+                    )
+                if _failure_noticed:
+                    logger.info(
+                        "GatewayCore: failure notice delivered by status layer — "
+                        "response fallback suppressed (profile=%s)", profile_id,
+                    )
+            if _failure_noticed:
+                return ""
+            return f"(Agent retry error: {exc})" if retry else f"(Agent error: {exc})"
+
         if manifests:
             # 使用审计追踪模式 · Audited mode
             try:
@@ -4959,8 +5026,7 @@ class GatewayCore:
                 logger.error(
                     "GatewayCore: audited agent run failed for %s: %s", profile_id, exc
                 )
-                self.reporter.error_occurred(f"Agent {profile_id}: {exc}")
-                response_text = f"(Agent error: {exc})"
+                response_text = _failure_response(exc)
 
             # ── ⑤.5 Post-Loop Guard ──
             retry_used = False
@@ -5045,8 +5111,7 @@ class GatewayCore:
                     logger.error(
                         "GatewayCore: agent retry failed for %s: %s", profile_id, exc
                     )
-                    self.reporter.error_occurred(f"Agent retry {profile_id}: {exc}")
-                    response_text = f"(Agent retry error: {exc})"
+                    response_text = _failure_response(exc, retry=True)
                     _retry_outcome = None
 
                 # 重试轮的结局**接管**本轮结局：投递层按最后一次 run 的退出原因分流，
@@ -5108,8 +5173,7 @@ class GatewayCore:
                 logger.error(
                     "GatewayCore: agent run failed for %s: %s", profile_id, exc
                 )
-                self.reporter.error_occurred(f"Agent {profile_id}: {exc}")
-                result["response"] = f"(Agent error: {exc})"
+                result["response"] = _failure_response(exc)
                 _outcome = None
 
             # ── 覆盖面：未命中流程的普通对话也进「引用物核验」（复盘 §五 P0-B 第 1 条）──
@@ -5149,6 +5213,13 @@ class GatewayCore:
                 logger.warning(
                     "PostLoopGuard: 普通对话引用核验失败（不影响回复）: %s", exc
                 )
+
+        # ── 失败提示已送达 ⇒ 本层不再产出任何响应文本（GitHub #555）────────────
+        # 标在 ``result`` 上给下游看（投递层 / run_feishu 的空回复兜底 / 收尾落库）：
+        # 「这一轮没有响应」是**失败提示已经说过了**，不是「模型返回了空内容」——
+        # 后面不得再补「空返回解释句 / 异常信封 / ✅ 前缀」，否则同一回合又冒出一条。
+        if _failure_noticed:
+            result["error_notice_delivered"] = True
 
         # ── 汇总回合收口（docs/design/story-authority.md §6.3）─────────────────────
         # 一次汇总 run 跑完 ⇒ 三条退出路径的落点：
@@ -5208,7 +5279,12 @@ class GatewayCore:
         # 「这一轮什么都没有」在用户侧不能是**空白**：空白既说不出病因，也让人没法
         # 决定下一步。文案走**唯一真源** ``empty_reply_text``（三种病因分开说：
         # 轮次预算耗尽 / 输出预算耗尽 / 真·空）—— 症状与病因不得再对不上。
-        if not (result.get("response") or "").strip():
+        # ⚠️ 失败提示已由 status 层送达（``error_notice_delivered``）⇒ 空响应是
+        #    **预期**（提示已经说过这一轮挂了），不得再补一句「空回复解释」
+        #    —— 那就是又一个第二条消息（GitHub #555）。
+        if not (result.get("response") or "").strip() and not result.get(
+            "error_notice_delivered"
+        ):
             _empty_note = empty_reply_text(
                 _exit_reason,
                 getattr(_outcome, "finish_reason", "") or "",
@@ -5233,7 +5309,7 @@ class GatewayCore:
             _tool_counts,
             max_turns=_outcome_max_turns,
         )
-        if _envelope:
+        if _envelope and not result.get("error_notice_delivered"):
             result["response"] = _envelope
             logger.info(
                 "GatewayCore: abnormal exit %s delivered with envelope "
