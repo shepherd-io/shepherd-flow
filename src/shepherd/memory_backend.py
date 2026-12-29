@@ -40,6 +40,22 @@ MEMORY_ORDER_BY = (
     "confidence DESC, evidence_count DESC, COALESCE(last_accessed, updated_at) DESC, id DESC"
 )
 
+
+def norm(text: Optional[str]) -> str:
+    """记忆比对用的**保守归一化** · Conservative comparison key.
+
+    只做三件事：``strip`` + ``casefold`` + 空白折叠（``" ".join(s.split())``）。
+
+    - **只用于比较**，不改写落库原文（库里存什么就是什么）。
+    - 不做标点 / 同义词归一（语义风险：把「喜欢 A」和「不喜欢 A」归成同一条是事故）。
+    - 去重键 / 冲突键（predicate + object）都走这一个函数；两处各写一份归一化就是下一次
+      「大小写变体判不重」的漂移。
+
+    docs/design/memory-retrieval-governance.md §3.4.2；docs/design/memory-write-channel.md §6。
+    """
+    return " ".join((text or "").split()).casefold()
+
+
 @dataclass
 class MemoryRecord:
     """单条记忆记录 — 三层记忆模型 v1.2。"""
@@ -51,7 +67,9 @@ class MemoryRecord:
     predicate: str
     object: str
     confidence: float = 0.5
-    source: str = "stated"  # 'stated' | 'observed' | 'deduced' | 'curator'
+    #: 来源：冲突仲裁的输入（``ConflictResolver.SOURCE_RANK`` 必须有档位）。
+    #: 已登记取值：stated / agent / observed / inbound / deduced / process_execution / curator。
+    source: str = "stated"
     evidence_count: int = 1
     status: str = "active"
     contradiction_flag: bool = False
@@ -166,13 +184,8 @@ class MemoryBackend(ABC):
         ...
 
     @abstractmethod
-    async def search_by_predicate(
-        self,
-        predicate: str,
-        user_id: Optional[str] = None,
-        limit: int = 10,
-    ) -> list[MemoryRecord]:
-        """查找相同 predicate 但可能不同 object 的所有 active 记忆。"""
+    async def update_evidence_by_id(self, record_id: int) -> int:
+        """按 id 递增 evidence_count 并重置衰减钟（归一化去重命中时用）。返回 updated 数量。"""
         ...
 
     @abstractmethod
@@ -180,8 +193,25 @@ class MemoryBackend(ABC):
         self,
         predicate: str,
         user_id: Optional[str] = None,
+        agent_profile: Optional[str] = None,
+        limit: int = 10,
     ) -> list[MemoryRecord]:
-        """精确 predicate 查找 active 记录。"""
+        """精确 predicate 查找 active 记录（可按 ``agent_profile`` 收窄）。"""
+        ...
+
+    @abstractmethod
+    async def list_active(
+        self,
+        scope: str,
+        user_id: Optional[str] = None,
+        agent_profile: Optional[str] = None,
+    ) -> list[MemoryRecord]:
+        """列出某 scope（+ user_id / agent_profile）下的全部 active 行。
+
+        归一化去重 / 冲突比对要在**内存**里按 ``norm(predicate)`` / ``norm(object)`` 比较
+        （大小写 / 空白变体在 SQL 里精确匹配不到）⇒ 闸门一次性取该用户的 active 行。
+        ``agent_profile=None`` ⇒ 不按 profile 收窄（跨 profile 分歧只报告用）。
+        """
         ...
 
     @abstractmethod
@@ -818,13 +848,10 @@ class ImprintBackend(MemoryBackend):
             ).fetchall()
         return self._rows_to_records(rows)
 
-    async def update_evidence(
-        self,
-        predicate: str,
-        object: str,
-        user_id: Optional[str] = None,
+    def _bump_evidence(
+        self, where_sql: str, params: tuple,
     ) -> int:
-        """递增 evidence_count（已有相同记录时）。返回 updated 数量。
+        """``evidence_count + 1`` + ``updated_at`` + 重置 ``decay_started_at`` 的唯一实现。
 
         命中即「被新的对话证据验证」⇒ 同时把 ``decay_started_at`` 重置为当前时刻
         （docs/design/session-and-memory.md §4.4；docs/design/memory-retrieval-governance.md
@@ -841,72 +868,99 @@ class ImprintBackend(MemoryBackend):
             )
             if "decay_started_at" in columns:
                 assignments += ", decay_started_at = datetime('now', 'localtime')"
-            if user_id:
-                cur = conn.execute(
-                    f"""UPDATE memories
-                       SET {assignments}
-                       WHERE predicate = ? AND object = ?
-                         AND user_id = ? AND scope = 'user' AND status = 'active'""",
-                    (predicate, object, user_id),
-                )
-            else:
-                cur = conn.execute(
-                    f"""UPDATE memories
-                       SET {assignments}
-                       WHERE predicate = ? AND object = ?
-                         AND scope = 'agent' AND status = 'active'""",
-                    (predicate, object),
-                )
+            cur = conn.execute(
+                f"UPDATE memories SET {assignments} WHERE {where_sql}", params,
+            )
             return cur.rowcount
 
+    async def update_evidence(
+        self,
+        predicate: str,
+        object: str,
+        user_id: Optional[str] = None,
+    ) -> int:
+        """递增 evidence_count（已有相同记录时）。返回 updated 数量。
+
+        精确 (predicate, object) 匹配 —— 大小写 / 空白变体命不中（闸门的归一化去重走
+        ``update_evidence_by_id``）。命中即验证 ⇒ 衰减钟重置，见 ``_bump_evidence``。
+        """
+        if user_id:
+            return self._bump_evidence(
+                "predicate = ? AND object = ? AND user_id = ? "
+                "AND scope = 'user' AND status = 'active'",
+                (predicate, object, user_id),
+            )
+        return self._bump_evidence(
+            "predicate = ? AND object = ? AND scope = 'agent' AND status = 'active'",
+            (predicate, object),
+        )
+
+    async def update_evidence_by_id(self, record_id: int) -> int:
+        """按 id 递增 evidence_count 并重置衰减钟（归一化去重命中时用）。
+
+        归一化命中的行，其库内原文可能与候选的大小写 / 空白不同 ⇒ 精确 UPDATE 会打空，
+        所以按 id 命中。返回 updated 行数（命中 0 行的唯一情形是该行已不是 active）。
+        """
+        return self._bump_evidence("id = ? AND status = 'active'", (record_id,))
+
     async def search_by_predicate(
         self,
         predicate: str,
         user_id: Optional[str] = None,
+        agent_profile: Optional[str] = None,
         limit: int = 10,
     ) -> list[MemoryRecord]:
-        """查找相同 predicate 的 active 记忆（用于冲突检测）。"""
+        """查找相同 predicate 的 active 记忆（按 confidence DESC，可取 ``agent_profile`` 收窄）。
+
+        精确 predicate 匹配（SQL 层）；归一化比较（大小写 / 空白变体）由调用方在内存里做
+        （见 ``norm`` 与 ``list_active``）。
+        """
+        where = ["predicate = ?", "status = 'active'"]
+        params: list = [predicate]
+        if user_id:
+            where.append("user_id = ?")
+            params.append(user_id)
+        if agent_profile:
+            where.append("agent_profile = ?")
+            params.append(agent_profile)
+        params.append(limit)
         with self._connect() as conn:
-            if user_id:
-                rows = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE predicate = ? AND user_id = ? AND status = 'active'
-                       ORDER BY confidence DESC
-                       LIMIT ?""",
-                    (predicate, user_id, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE predicate = ? AND status = 'active'
-                       ORDER BY confidence DESC
-                       LIMIT ?""",
-                    (predicate, limit),
-                ).fetchall()
+            rows = conn.execute(
+                f"""SELECT * FROM memories
+                    WHERE {' AND '.join(where)}
+                    ORDER BY confidence DESC
+                    LIMIT ?""",
+                tuple(params),
+            ).fetchall()
         return self._rows_to_records(rows)
 
-    # ── predicate search ──────────────
-
-    async def search_by_predicate(
+    async def list_active(
         self,
-        predicate: str,
+        scope: str,
         user_id: Optional[str] = None,
+        agent_profile: Optional[str] = None,
     ) -> list[MemoryRecord]:
-        """Exact-match search on predicate column, active records only."""
+        """列出某 scope（+ user_id / agent_profile）下的全部 active 行（按 id 升序）。
+
+        闸门写入前的一次性取数：归一化去重与冲突仲裁都要**在内存里**比较
+        ``norm(predicate)`` / ``norm(object)``（SQL 精确匹配抓不到大小写 / 空白变体）。
+        当前规模（数百行）不建 norm 列、不加迁移。
+        """
+        where = ["scope = ?", "status = 'active'"]
+        params: list = [scope]
+        if user_id is not None:
+            where.append("user_id = ?")
+            params.append(user_id)
+        if agent_profile is not None:
+            where.append("agent_profile = ?")
+            params.append(agent_profile)
         with self._connect() as conn:
-            if user_id:
-                rows = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE predicate = ? AND user_id = ?
-                         AND status = 'active'""",
-                    (predicate, user_id),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE predicate = ? AND status = 'active'""",
-                    (predicate,),
-                ).fetchall()
+            rows = conn.execute(
+                f"""SELECT * FROM memories
+                    WHERE {' AND '.join(where)}
+                    ORDER BY id ASC""",
+                tuple(params),
+            ).fetchall()
         return self._rows_to_records(rows)
 
     # ── 冲突标记 ─────────────────────

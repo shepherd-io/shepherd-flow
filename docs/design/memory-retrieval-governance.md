@@ -487,42 +487,24 @@
 注意这一步会让 `_decay_short_term` / `_promote_short_to_decay` 的 7 天窗口从「最后一次被验证」
 起算 —— 与设计一致；对现有行的最早一次行为变化发生在下一次周整理。
 
-#### 3.4.2 0.8.3 设计骨架（不在 0.8.2 实现）
+#### 3.4.2 0.8.3 实现（#536 M1 已落地）
 
-1. **归一化只做保守三件**：`strip` + `casefold` + 空白折叠（`" ".join(s.split())`）。归一化
-   **只用于比较**，不改写落库原文；不做标点/同义词归一（语义风险）。
-2. **去重键与冲突判定**：同一 `(user_id, scope='user')` 下、同一 `predicate`（归一化后）：
-   - `object` 也归一化相等 ⇒ 重复 ⇒ `update_evidence()`（现有行为 + §3.4.1 的衰减钟重置）；
-   - `object` 不同 ⇒ **冲突候选** ⇒ 交给 `ConflictResolver.resolve(conflict)`：置信度差
-     > 0.3 ⇒ 高者胜；否则按 `SOURCE_RANK`；再否则保留旧条 + `contradiction_flag=1`
-     （`Resolution.action='keep_old'`）。
-3. **仲裁范围限定同一 `agent_profile`**：`search_by_predicate` / 冲突检测都带
-   `agent_profile` 收窄；跨 profile 的分歧交给 `ContradictionDetector`（**只报告，不自动改**）
-   —— 否则一个 agent 能悄悄替另一个 agent 改「事实」。
-4. **落败条 `supersede`**：先落 winner 拿到 id，再对 loser `status='archived'` +
-   `superseded_by=winner.id`（`Resolution.apply` 现在直接用 `winner.id`，新记录未落库时是
-   `None` ⇒ 必须先 store 再 supersede）；不物理删除（可检索、可回滚）。
-5. **旧库缺列降级**：`set_superseded_by` / `set_contradiction_flag` 在缺列时静默 no-op ⇒
-   新流程要显式处理「列缺失 ⇒ 只 append + 打日志」（不假装已 supersede）。
-6. **工具面**：不新造 `memory_edit` —— `remember` 的 `add` 已经是「同 predicate 归档旧条 +
-   写新条」的幂等替换（= edit）。缺的是 `action="forget"`：按 `predicate` 把**本 profile** 的
-   active 条置 `status='archived'`（不物理删），返回归档条数与 id 列表；`memory-write-channel.md`
-   §3.1 已把它写成契约（`action: add | forget`），工具里目前明确回「forget 尚未开放」。
-   实现时**声明与 `input_schema` 的 `enum` 同增同减**（防漂移守卫会查）。
-7. **前置卫生（接线前必须做）**：
-   - `ImprintBackend.search_by_predicate` 在类体里有**两处同名定义**（第二处覆盖第一处，丢掉
-     `limit` 参数）⇒ 合并成一个（`predicate, user_id=None, agent_profile=None, limit=10`）；
-   - `ConflictResolver.SOURCE_RANK` 只有 4 项（stated/observed/deduced/curator）：
-     `memory-write-channel.md` §6 写了 `agent=3`、`inbound=2`「已登记」，**代码里没有**；
-     `gate.extract_process` 写的 `source="process_execution"` 也没登记（默认 0，静默降级）⇒
-     补表 + 加一条测试「每个写手会写的 `source` 都有档位」；
-   - 与 [学习审查：基于证据的改进决策](learning-review-evidence.md) 的「比较后六动作」
-     （create/update/merge/reference/supersede/decline）对齐：写入前的比对建议走那套提案层，
-     本节的冲突仲裁只管闸门直写路径。
+归一化去重、闸门写入前的冲突仲裁、来源档位与 provenance 落库已经落地；`remember(action='forget')` 属同议题的 M2（`tools/remember.py` 仍只开放 `add`）。实现要点：
 
-**工作量**：0.8.2 = 1 行 + 1 测试（≈0.1 人日）；0.8.3 完整闭环 ≈ 2–3 人日 + 测试重写。
-**风险**：自动 supersede 有「吞掉旧记忆」的风险（尤其 source rank 有未登记值时）——所以放
-0.8.3 并在合并前补 rank 测试。**0.8.2 结论：最小进（只做 §3.4.1 的一行）。**
+1. **归一化只做保守三件**：`memory_backend.norm(s)` = `strip` + `casefold` + 空白折叠（`" ".join(s.split())`）。归一化**只用于比较**，不改写落库原文；不做标点/同义词归一。去重键与冲突键共用这一个函数（`memory_backend.py`）。
+2. **闸门写入前比对**（`memory/gate.py::MemoryGate._write_candidate`）：一次 `list_active(scope='user', user_id=…)` 取该用户全部 active 行，在**内存**里按 `(norm(predicate), norm(object))` 比较（数百行规模，不建 norm 列、不加迁移）：
+   - 两者都相等 ⇒ 重复 ⇒ `update_evidence_by_id(id)`（原文大小写 / 空白差异会让精确 UPDATE 打空，故按 id 命中）+ 重置 `decay_started_at`，不新增行；
+   - `norm(predicate)` 相等、`norm(object)` 不同 ⇒ 冲突 ⇒ `ConflictDetector.detect(existing=…)` 判定 + `ConflictResolver.resolve` 裁决（置信度差 > 0.3 高者胜 ⇒ 新条来源档位更高 ⇒ 旧条来源档位更高 ⇒ 平票保留旧条并标矛盾）；
+   - 同一批里先写进去的条目也进内存表，同批变体同样判重。
+3. **仲裁范围限定同一 `agent_profile`**：跨 profile 的分歧只计数（`GateResult.cross_profile_conflicts`）+ 一行 warning，**不自动改**别人的记忆（报告交给 `ContradictionDetector`）。`search_by_predicate` 的两处重复定义已合并为一个（`predicate, user_id=None, agent_profile=None, limit=10`），收窄参数真的被用。
+4. **落败条 `supersede` 不物理删除**：先落 winner 拿到 id，再处理 loser。新条胜 ⇒ 旧条 `status='archived'` + `superseded_by=新条 id`；旧条胜（含平票）⇒ 旧条保持 active、新条落库后归档 + `superseded_by=旧条 id`，平票时新条 `contradiction_flag=1`。`Resolution.apply` 对未落库的 winner / 未解析的 `loser_id` 直接抛 `ValueError`（禁止 `superseded_by=0` / `loser_id=-1`）。
+5. **档位只增不减**：`ConflictResolver.SOURCE_RANK` = `stated 3 / agent 3 / observed 2 / inbound 2 / deduced 1 / process_execution 1 / curator 0`；未登记来源走 `source_rank()` ⇒ 一行 warning 后按 0（不再静默降级）。已知未登记项是审查智能体 `memory` 工具的 `source='review_agent'`（独立通道，按 0 + warning）。
+6. **`GateResult` 新计数**：`conflicts` / `superseded` / `cross_profile_conflicts`（都写进 `[memory]` 那行 stderr 摘要），旧字段语义不变。
+
+验证：`tests/test_memory_dedup_arbitration.py`（24 例：归一化、变体判重、原文不改写、衰减钟重置、三分支 status / `superseded_by` / `contradiction_flag` 精确断言、跨 profile 只报告、`SOURCE_RANK` 全表与写手覆盖、未知来源 warning、`apply` 的 id 护栏、`list_active` / `search_by_predicate` 收窄）与 `tests/test_conflict_detection.py`（检测/裁决单测，含 0.8.3 契约变更两处）。
+
+**工作量**：M1 ≈ 1 人日 + 测试（M2 `forget` 另计）。
+**风险**：自动 supersede 有「吞掉旧记忆」的风险（尤其 source rank 有未登记值时）—— 已用归档保留可检索 / 可回滚，平票默认保留旧条并标矛盾。**0.8.2 结论：最小进（只做 §3.4.1 的一行）；0.8.3：M1 已落地，M2 `forget` 待做。**
 
 ### 3.5 #538 · compaction / reflection / expiration / lineage（P2，只出设计 · D14）
 
