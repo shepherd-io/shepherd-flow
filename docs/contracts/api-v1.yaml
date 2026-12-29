@@ -4228,9 +4228,11 @@ paths:
         最后一条 Task 条件完全一致）。
 
         - 权限：`task:update_status`（maintainer，可完成任意 Task）**或** 该 Task 当前
-          assignee（developer 走 `task:claim` / `task:work` 授权 + `task.assignee`
-          校验）；同一 owner 下的 sibling agent、Issue assignee 都不算权限。
-          两者都不满足 ⇒ 403 `forbidden_role`。
+          assignee（角色 `>= developer` 走 `task:claim` / `task:work` 授权 +
+          `task.assignee` 校验；0.8.1 · #506 起按 `ROLE_ORDER` 层级判，缺 opt-in
+          `task:manage` 授权的 maintainer / owner 仍能完成自己名下的 Task）；同一 owner
+          下的 sibling agent、Issue assignee 都不算权限。两者都不满足 ⇒ 403
+          `forbidden_role`。
         - `If-Match: rev=N` 可选；给出且与当前 revision 不符 ⇒ 409 `version_conflict`
           （**先于**幂等读回判定：Task 已 `resolved` 但带过期 `If-Match` 仍是 409，
           不是 200 `changed=false`）。
