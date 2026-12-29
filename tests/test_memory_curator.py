@@ -230,3 +230,19 @@ class TestExistingTierBehaviour:
         row = _row(backend, rid)
         assert row["tier"] == "long_term"
         assert row["confidence"] == pytest.approx(0.9)
+
+
+class TestOverflowScanIsReadOnly:
+    """#535：容量溢出扫描（``retrieve()``）只是「扫到」不是「被使用」—— 不写 last_accessed."""
+
+    async def test_weekly_run_overflow_scan_leaves_last_accessed_null(self, backend, curator):
+        ids = [
+            await _seed(backend, confidence=0.9, tier="long_term", created_days_ago=120)
+            for _ in range(3)
+        ]
+
+        report = await curator.run_weekly()
+
+        assert report.errors == []
+        rows = [_row(backend, rid) for rid in ids]
+        assert [r["last_accessed"] for r in rows] == [None, None, None]

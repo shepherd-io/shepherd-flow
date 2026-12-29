@@ -29,7 +29,8 @@
 1. **0.8.2 是读路径补丁，不是记忆大版本**（§七）：纳入三件事 —— `memory_search` 工具
    （#534 M1）、注入块截断指针行（#534 P2）、`update_evidence()` 重置 `decay_started_at`
    （#536 一行真值修复）。**零迁移 / 零新配置键 / 零新依赖**。
-2. **`memory_search` 是只读、窄面、调用者绑定的检索工具**（§2.2）：参数只有
+2. **`memory_search` 是只读、窄面、调用者绑定的检索工具**（§2.2；0.8.3 起口径为
+   「**记忆内容只读 + 使用计量写入**」，见 §2.3.3）：参数只有
    `query`（必填）/ `scope`（`own`|`shared`，缺省 `own`）/ `tier`（`any`|`short_term`|`decay`|
    `long_term`）/ `limit`（缺省 5、上限 20）；**没有** `agent_profile` 参数 —— 归属由装配闭包
    持有（与 `session_search` / `remember` 同一条归属锁定纪律）；不接受 SQL 面。
@@ -41,10 +42,11 @@
 4. **读路径是两级：常驻注入 + 按需召回**（§2.1）。**per-turn prefetch 不做**：它要求每轮按
    query 检索 ⇒ 常驻块逐轮变化 ⇒ 击穿 Zone 2 稳定前缀的 prompt 缓存；将来若做，必须默认关、
    独立 token 预算、追加在稳定前缀之后（§2.5.2）。
-5. **注入排序 0.8.2 不动**（#535 只定稿，§2.3）：`last_accessed` 今天的写手是**副作用读**
+5. **注入排序 0.8.2 不动**（#535 只定稿，§2.3）：`last_accessed` 当时的写手是**副作用读**
    （群聊感知注入的 `retrieve()`、curator 溢出扫描的 `retrieve()` 都会 touch）——把它抬成排序
    键等于把扫描噪声写进 prompt 前缀；query 相关性又需要 FTS5。⇒ 与 FTS5、写手清理一起在
-   0.8.3 设计。
+   0.8.3 设计。**0.8.3 已落地（§2.3.3）**：`retrieve()` 不再 touch、`memory_search` 命中后
+   显式计量写入、`MEMORY_ORDER_BY` 加 `COALESCE(last_accessed, updated_at)` 回退键。
 6. **FTS5 不进 0.8.2**（§2.5.1）：active 表 500 行量级 `LIKE` 亚毫秒；而 FTS5 需要新 memory
    载体迁移文件 + `MEMORY_SCHEMA_MAX` 上调 + 首启基线测试 + **既有账本（停在 015）运行期不回跑
    迁移** ⇒ 还得在 `ImprintBackend._init_db()` 做幂等自愈建表/触发器。那是独立决策，不是
@@ -103,10 +105,10 @@
   `memories, context_signals, profile_registry`）。
 - **后端检索**：`ImprintBackend.search()` 是 `predicate LIKE ? OR object LIKE ?`（无 FTS；
   `memory_archive_fts` 只建在归档表上）。`retrieve()` 会 touch `last_accessed`；
-  `retrieve_by_tier()` 不 touch。
+  `retrieve_by_tier()` 不 touch。（0.8.3 已改：两者都不 touch，见 §2.3.3）
 - **`last_accessed` 的写手带副作用**：`context/group_aware.py` 的群聊注入与
   `memory/curator.py::_archive_overflow` 都经 `retrieve()` 触发 touch —— 它是「被扫过」的记录，
-  不只是「被用过」的记录。
+  不只是「被用过」的记录。（0.8.3 已改：读路径不再 touch）
 
 #### 写路径
 
@@ -211,9 +213,20 @@
 
 #### 2.2.3 排序（与注入器同源）
 
-- 排序键**与注入器当前排序一致**（单一真源，两处引用同一个常量/表达式）：
-  `confidence DESC, evidence_count DESC, updated_at DESC, id DESC`（`id` 是确定性兜底）。
-- 0.8.2 **不改**这个键（#535 只定稿，§2.3）；将来改排序时注入器与 `memory_search` 一起改。
+- 排序键**与注入器当前排序一致**（单一真源，两处引用同一个常量）：0.8.3 起
+  `memory_backend.MEMORY_ORDER_BY` =
+  `confidence DESC, evidence_count DESC, COALESCE(last_accessed, updated_at) DESC, id DESC`
+  （`id` 是确定性兜底）。`COALESCE(last_accessed, updated_at)` 是**回退键**：同 confidence、
+  同 evidence_count 时才看「最近被显式用过」，从未被用过（NULL）就退回 `updated_at` ——
+  置信度 / 证据数的优先级不变（§2.3.3）。
+- 0.8.2 落地时该常量还是 `confidence DESC, evidence_count DESC, updated_at DESC, id DESC`；
+  0.8.3 只改这一处常量 ⇒ `retrieve_by_tier`、注入器共享长期段、`memory_search` 与
+  `retrieve()` 一起变（同源）。**排序不读 `now`**（没有任何 `datetime('now', …)` 参与排序）：
+  同一记忆集合两次构建必须逐字节相等；query 相关性也不进这个键（FTS/BM25 只留给按需召回，
+  §2.5.1）。
+- `memory_search` 命中后会把命中行的 `last_accessed` 写成当前时间（使用计量，§2.3.3）——
+  所以「同 confidence / 同 evidence_count」的命中在**下一次**调用里会按「刚被用过」的顺序排；
+  这是一次性的顺序变化，不是每轮击穿（且不涉及 query 相关性）。
 - 多词 AND 之后命中集通常只有几条，排序只影响「超过 limit 时截掉谁」——所以 `limit` 截断时
   必须明说「还有 N 条命中」。
 
@@ -266,9 +279,11 @@
 - 要把「跨 profile 读」变成硬边界，需要另开 issue 收紧 `db_query` 的 memory 库面（例如对
   `memories` 走审批或移出白名单）——**不在本设计内**，列入未决（§10.2）。
 
-### 2.3 注入排序（#535 · D8 / D9）—— 0.8.2 不动
+### 2.3 注入排序与 `last_accessed` 写手（#535 · D8 / D9）
 
-#### 2.3.1 为什么现在不能直接改
+> 0.8.2 只定稿不动代码；**0.8.3（#535 M1）已落地，见 §2.3.3**。
+
+#### 2.3.1 0.8.2 时的现状与根因
 
 1. **`last_accessed` 被副作用读污染**：它只在 `retrieve()` 里 touch，而 `retrieve()` 的两个
    生产调用方是**群聊感知注入**（`context/group_aware.py`）与 **curator 溢出扫描**
@@ -281,12 +296,12 @@
 4. **衰减用 `last_accessed` 是衰减语义变更**：#533 刚改完 curator 步序，一个 release 内再改
    衰减速率会让归因困难。
 
-#### 2.3.2 0.8.3 的设计骨架（不在 0.8.2 实现）
+#### 2.3.2 0.8.2 的设计骨架（**已由 §2.3.3 落地取代**）
 
 1. **先修写手，再谈排序**：`last_accessed` 只由「被显式使用」的路径更新（`memory_search` 命中、
    未来的 prefetch 命中、注入器不做）；把 `_archive_overflow` 的扫描改成不 touch 的只读查询
-   （新增 `peek` 或在 `retrieve` 上加 `touch=False`）；群聊注入是否算「使用」要显式拍板并写在
-   文档里。
+   （骨架里提的 `peek` / `retrieve(touch=False)` 两个选项最终都没用 —— 直接删掉 `retrieve()`
+   的自动 touch 就够了，见 §2.3.3）。
 2. **排序键**（候选）：`confidence DESC, evidence_count DESC, COALESCE(last_accessed, updated_at)
    DESC, id DESC` —— 仍把置信度放在第一序，`last_accessed` 只做回退键；query 相关性不进常驻块。
 3. **相关性只用于按需召回**：`memory_search` 在 FTS5 落地后可换 `MATCH … ORDER BY bm25`，
@@ -295,6 +310,37 @@
 
 **不变量（0.8.2 就要钉住）**：同一会话、记忆集合不变时，连续两次 `build_injection` 逐字节
 相等（保证前缀稳定）。
+
+#### 2.3.3 落地（0.8.3 · #535 M1）
+
+- **读路径去副作用**：`ImprintBackend.retrieve()` 删掉自动 `_touch_accessed` 的循环，**不保留
+  隐式默认写入**（也没有 `touch=False` 开关）。两个生产调用方 —— `context/group_aware.py`
+  的群聊感知注入（`_inject_for_user` / `_inject_agent_memory`）与
+  `memory/curator.py::_archive_overflow` 的溢出扫描 —— 因此成为纯读。
+  `retrieve_by_tier()` 与注入器共享长期段本来就是纯读。
+- **唯一显式计量写手**：`memory_search` 命中后（有命中行时）调用
+  `ImprintBackend.touch_accessed(ids)`：只 `UPDATE memories SET last_accessed =
+  datetime('now','localtime') WHERE id IN (…)` —— `predicate` / `object` / `confidence` /
+  `evidence_count` / `status` / `updated_at` 都不写，也**不重置衰减钟**。走自己的写连接
+  （`_connect()`），与查询的 `mode=ro` 连接分开；`memory_search` 侧包成 best-effort
+  （`_touch_hits`）：失败（含后端没有 `touch_accessed`）只打一条 stderr warning、召回结果
+  照常返回；无命中不写。
+- **排序键**：`MEMORY_ORDER_BY` = `confidence DESC, evidence_count DESC,
+  COALESCE(last_accessed, updated_at) DESC, id DESC`。三处既有读者（`retrieve_by_tier`、
+  注入器共享长期段、`memory_search`）与 `retrieve()` 都引用同一常量（`retrieve()` 原来的两条
+  `ORDER BY` 是手抄的旧串，已收敛到常量）。不新增 confidence 下限过滤（避免空槽）。
+- **常驻块不做 query 相关性、不读 `now`**：recency 只做回退键（不做加权分数）；同一会话、
+  记忆集合不变时连续两次 `build_injection` 逐字节相等（`tests/test_injector_truncation.py`）。
+- **衰减仍用 `decay_started_at`**：本轮不用 `last_accessed` 改衰减速率（该变更另设计 + 灰度）。
+- **口径变更**：`memory_search` 从「连 `last_accessed` 都不 touch 的只读」改为
+  「**记忆内容只读 + 使用计量写入**」—— 工具 `description` / policy 注释与 §6.1 的只读语义行、
+  §8.1 第 8 条测试口径一并更新。风险档仍是 `RISK_READ_ONLY` / `CLASS_READ` /
+  `summary_turn: True`：只读指**内容**只读，使用计量不是内容写、也不该挡掉汇总回合。
+- **落地文件**：`src/shepherd/memory_backend.py`（排序常量 / `retrieve()` / `touch_accessed`）、
+  `src/shepherd/tools/memory_search.py`（`_touch_hits` + handler 第 4 步 + description）、
+  `tests/test_memory_search.py`、`tests/test_memory_backend.py`、
+  `tests/test_injector_truncation.py`、`tests/test_context_intelligence.py`、
+  `tests/test_memory_curator.py`。**无迁移 / 无新配置键 / 无新依赖**。
 
 ### 2.4 注入 token 预算（D10）
 
@@ -345,7 +391,8 @@
   3. 与 `memory_search` 功能重叠 —— 模型自己会查。
 - 若将来要做，硬约束先写死：配置键 `memory.prefetch.enabled` 默认 `false`；候选 ≤ 5 且与常驻
   块去重；独立 token 预算 ≤ 500；**追加在稳定前缀之后**（Zone 3），不夹进 Zone 2；写
-  `last_accessed` 之前必须先定稿 §2.3.2 的写手语义。
+  `last_accessed` 之前必须先定稿 §2.3.3 的写手语义（0.8.3 已定稿：只有 `memory_search` 的
+  显式使用计量写；prefetch 若落地也归这一写手）。
 
 ---
 
@@ -547,7 +594,7 @@
 - **工作量**：0.8.2 = 0；0.8.3 ≈ 0.5 人日 + 测试。
 - **风险**：改排序 = 所有会话的注入块一次性变动（缓存一次性击穿）；用被污染的字段排序会让
   prompt 前缀带噪声。
-- **是否进 0.8.2**：**否**（只定稿 + 稳定不变量测试）。
+- **是否进 0.8.2**：**否**（只定稿 + 稳定不变量测试）。**0.8.3 已落地**（§2.3.3）。
 
 ### 4.5 #534（按需召回 / FTS5 / prefetch）
 
@@ -630,7 +677,7 @@
 | 默认可见性 | 每个 profile 都装（与 `session_search` 同理由）；可用 `capabilities.disabled_tools` 切掉；`allowed_tools` 白名单未点名则不装 |
 | 跨 profile 读 | v1 不可（无参数、无 allow-list）；`scope=shared` 只读 `is_shared=1` 的共享长期行（设计上就是跨 profile 可见） |
 | 与其他读工具的边界 | `db_query` 仍是「白名单库 + 任意只读 SQL」的通用面（`memory` 库含 `memories`）⇒ **不是**新边界；收紧它另开 issue（§10.2） |
-| 只读语义 | 不写任何列（0.8.2 连 `last_accessed` 也不 touch —— 写手语义见 §2.3.2） |
+| 只读语义 | **记忆内容只读 + 使用计量写入**（0.8.3 · #535 → §2.3.3）：查询连接 `mode=ro`，`predicate`/`object`/`confidence`/`evidence_count`/`status`/`updated_at` 一律不写；命中后只把命中行 `last_accessed` 交给后端 `touch_accessed(ids)`（独立写连接、best-effort、失败只记 warning、不影响召回结果） |
 
 ### 6.2 token 预算表
 
@@ -747,7 +794,7 @@
 ### 7.4 0.8.3 / 0.9.0 候选池（不在 0.8.2）
 
 - **0.8.3**：归一化去重 + 冲突仲裁 + supersede（#536 闭环，§3.4.2）；`remember(action='forget')`；
-  `last_accessed` 写手清理 + 排序回退键（#535，§2.3.2）；`search_by_predicate` 重复定义合并；
+  `last_accessed` 写手清理 + 排序回退键（#535，§2.3.3，**0.8.3 已落地**）；`search_by_predicate` 重复定义合并；
   `SOURCE_RANK` 补表 + 写手覆盖测试；FTS5（#534 P3，含归档表检索入口）；
   `user_profiles` 接线 vs 退役（#537，独立设计）；`mark_shared` 删/接。
 - **0.9.0**：compaction / reflection 边界 / expiration / lineage（#538，§3.5）；per-turn prefetch
@@ -798,8 +845,10 @@
    排序键单一真源）；`id` 兜底确定性。
 7. **输出裁剪**：`object` 200 字符截断并带「已截断」；总长 ≤ 4,000 字符；命中数 > limit 时
    「另有 N 条命中未列出」且 N 精确。
-8. **只读事实**：调用前后 DB 的 `last_accessed` / `updated_at` / `evidence_count` 不变
-   （`memory_search` 不写任何列）。
+8. **记忆内容只读 + 使用计量写入**（0.8.3 · #535 改写）：调用前后 `predicate` / `object` /
+   `updated_at` / `evidence_count` / `confidence` / `status` 不变，**只有命中行的
+   `last_accessed`** 被写成当前时间（未命中行不动）；查询连接仍是 `mode=ro`、计量走独立写连接；
+   计量失败（含后端缺 `touch_accessed`）只记 warning 且召回结果照常返回（§2.3.3）。
 9. **失败语义**：后端 `None` ⇒ 「后端不可用」文案（不是「无命中」）；DB 抛 `sqlite3.Error`
    ⇒ 明确错误；空结果 ≠ 错误。
 10. **装配**：`input_schema` 不含 `agent_profile`；`profile` 空 ⇒ 不装 + stderr 吭声；
@@ -810,8 +859,10 @@
 
 1. **指针行**：`hidden > 0` 时块尾同时有 `另有 N 条未注入` 与 `memory_search` 指针句；
    `hidden == 0` / 恰好等于上限时两者都不出现（块字节与改动前一致）。
-2. **稳定不变量**：同一记忆集合连续两次 `build_injection` 输出相等；无写库（`last_accessed`
-   不变——注入不 touch）。
+2. **稳定不变量与排序回退键**：同一记忆集合连续两次 `build_injection` 输出相等；无写库
+   （`last_accessed` 不变——注入不 touch）；同 confidence / 同 evidence_count 时按
+   `COALESCE(last_accessed, updated_at) DESC` 再 `id DESC` 排序（`last_accessed` 有值就不看
+   `updated_at`；NULL 才回退）。
 3. **预算守卫**：按配置条数上限 × 500 字符 object 构造最坏块，`TokenBudget.estimate_tokens`
    ≤ 4,000。
 4. 既有四段上限 / 精确 N / 配置抬高断言全部保持绿。
@@ -866,7 +917,8 @@
 
 - **R1 prompt 缓存**：0.8.2 不动排序 ⇒ 常驻块字节不变，缓存无影响（指针行只在截断时出现，
   而截断状态不随轮次变化）。0.8.3 若把 `last_accessed` 放进排序键，每次主动召回会让下一轮
-  注入块顺序变化一次（一次性缓存失效）—— 可接受，但要有意为之。
+  注入块顺序变化一次（一次性缓存失效）—— 可接受，但要有意为之。（0.8.3 已按**回退键**落地：
+  只在同 confidence / 同 evidence_count 时才影响顺序，见 §2.3.3。）
 - **R2 模型高频调用 `memory_search`**：每次输出 ≤ 4,000 字符；在工具 description 里写明
   「先看注入块；`另有 N 条未注入` 时再查，一次 1–2 个查询」。
 - **R3 `db_query` 绕过**：`memory_search` 不提供隔离（§2.2.6）；若团队把它当权限边界会误判。

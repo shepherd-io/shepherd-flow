@@ -16,6 +16,7 @@ import json as _json
 import os
 import sqlite3
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
@@ -25,13 +26,19 @@ from typing import Optional
 # Data model
 # ═══════════════════════════════════════════════
 
-#: 记忆检索/注入的**唯一**排序键（置信度 → 证据数 → 新近 → id 兜底）·
+#: 记忆检索/注入的**唯一**排序键（置信度 → 证据数 → 最近被用 → id 兜底）·
 #: Single source of the memory ranking order: confidence, evidence, recency, id.
 #:
 #: 注入器（``retrieve_by_tier`` / 共享长期段）与 ``tools/memory_search.py`` 都引用
 #: 这一个常量 —— 两处各写一份 ``ORDER BY`` 就是下一次「注入块顺序 ≠ 召回顺序」的
 #: 漂移（docs/design/memory-retrieval-governance.md §2.2.3）。改排序时两边一起变。
-MEMORY_ORDER_BY = "confidence DESC, evidence_count DESC, updated_at DESC, id DESC"
+#:
+#: ``COALESCE(last_accessed, updated_at)`` 是**回退键**（#535）：同 confidence、同
+#: evidence_count 时才看「最近被显式用过」，从未被用过（NULL）就退回 ``updated_at``；
+#: ``id`` 兜底保证确定性。排序**不读** ``now`` —— 同一记忆集合两次构建必须逐字节相等。
+MEMORY_ORDER_BY = (
+    "confidence DESC, evidence_count DESC, COALESCE(last_accessed, updated_at) DESC, id DESC"
+)
 
 @dataclass
 class MemoryRecord:
@@ -93,7 +100,17 @@ class MemoryBackend(ABC):
         agent_profile: Optional[str] = None,
         limit: int = 5,
     ) -> list[MemoryRecord]:
-        """取出 top-N 记忆，按 confidence DESC, evidence_count DESC, updated_at DESC。"""
+        """取出 top-N 记忆（``MEMORY_ORDER_BY`` 排序）。**纯读**：不写 ``last_accessed``。"""
+        ...
+
+    @abstractmethod
+    async def touch_accessed(self, record_ids: Sequence[int]) -> int:
+        """使用计量：只更新 ``last_accessed`` 一列，返回更新行数。
+
+        唯一的写手是 ``memory_search`` 命中后的 best-effort 调用（#535）——
+        改的是「最近被显式用过」的计量，不是记忆内容（content / evidence /
+        status 一律不动），也不进衰减速率计算。
+        """
         ...
 
     @abstractmethod
@@ -604,31 +621,35 @@ class ImprintBackend(MemoryBackend):
         agent_profile: Optional[str] = None,
         limit: int = 5,
     ) -> list[MemoryRecord]:
-        """取出 top-N 记忆，按置信度+证据数+时间排序。"""
+        """取出 top-N 记忆（``MEMORY_ORDER_BY`` 排序）。
+
+        🔴 **纯读**（#535）：不再自动 touch ``last_accessed``。本方法的生产调用方
+        （群聊感知注入、curator 溢出扫描）只是「看到/扫到」，不是「被使用」——
+        把扫描噪声写进 last_accessed 会让下一轮注入排序被副作用污染
+        （docs/design/memory-retrieval-governance.md §2.3）。
+        使用计量只由 ``memory_search`` 命中后的 :meth:`touch_accessed` 显式写入。
+        """
+        order = MEMORY_ORDER_BY
         with self._connect() as conn:
             if scope == "user" and user_id:
                 rows = conn.execute(
-                    """SELECT * FROM memories
+                    f"""SELECT * FROM memories
                        WHERE scope = 'user' AND user_id = ? AND status = 'active'
-                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                       ORDER BY {order}
                        LIMIT ?""",
                     (user_id, limit),
                 ).fetchall()
             elif scope == "agent":
                 profile_filter = agent_profile if agent_profile else "%"
                 rows = conn.execute(
-                    """SELECT * FROM memories
+                    f"""SELECT * FROM memories
                        WHERE scope = 'agent' AND agent_profile LIKE ? AND status = 'active'
-                       ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                       ORDER BY {order}
                        LIMIT ?""",
                     (profile_filter, limit),
                 ).fetchall()
             else:
                 rows = []
-
-        # Touch last_accessed
-        for row in rows:
-            self._touch_accessed(row["id"])
 
         return self._rows_to_records(rows)
 
@@ -892,15 +913,34 @@ class ImprintBackend(MemoryBackend):
                 (superseded_by_id, record_id),
             )
 
-    # ── 内部辅助 ─────────────────────────────────
+    # ── 使用计量（#535）─────────────────────────
 
-    def _touch_accessed(self, record_id: int) -> None:
-        """更新 last_accessed。"""
+    async def touch_accessed(self, record_ids: Sequence[int]) -> int:
+        """使用计量写入（#535）—— ``last_accessed`` 的**唯一**显式写手。
+
+        只写 ``last_accessed`` 一列：content / evidence_count / status /
+        updated_at 都不动（不是内容写，也不重置衰减钟）。走自己的写连接
+        （``_connect()``），与 ``memory_search`` 的 ``mode=ro`` 查询连接分开；
+        调用方（``memory_search``）把它当 best-effort —— 失败只记 warning。
+
+        Args:
+            record_ids: 要计量的记忆 id（空集合 ⇒ 不连库，返回 0）。
+
+        Returns:
+            实际更新的行数。
+        """
+        ids = [int(rid) for rid in record_ids if rid is not None]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE memories SET last_accessed = datetime('now', 'localtime') WHERE id = ?",
-                (record_id,),
+            cur = conn.execute(
+                f"UPDATE memories SET last_accessed = datetime('now', 'localtime') "
+                f"WHERE id IN ({placeholders})",
+                ids,
             )
+            conn.commit()
+            return int(cur.rowcount or 0)
 
     # ── 共享信号层 ─────────────────────
 
@@ -1041,7 +1081,7 @@ class ImprintBackend(MemoryBackend):
         agent_profile: Optional[str] = None,
         limit: int = 5,
     ) -> list[MemoryRecord]:
-        """按 tier 取出 top-N 记忆，按置信度+证据数+时间排序。"""
+        """按 tier 取出 top-N 记忆（``MEMORY_ORDER_BY`` 排序；纯读，不写 last_accessed）。"""
         where, params = self._tier_filter(tier, user_id, agent_profile)
         with self._connect() as conn:
             rows = conn.execute(
