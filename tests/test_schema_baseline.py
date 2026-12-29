@@ -109,7 +109,11 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # `workflow_statuses` 加第 8 个内置状态 `assigned`（seed）+ `workflow_transitions`
     # 新增 start_assigned / resolve_assigned 两条边 + 两条 handler 角色行，并回填存量
     # `open + 有主任务` 的 Issue / 任务行 ⇒ latest 72 → 73。基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 73  # 073_issue_assigned_status.sql
+    # ⚠️ 契约变更（0.8.3 · #510 M1 · 迁移 074）：074_gate_decider_modes.sql 为
+    # `workflow_policies` 加 review_decider_mode / qa_decider_mode（默认 independent）+
+    # `issue_gate_results` 加 decider_source / decider_mode / self_decided（默认
+    # slot / independent / 0）；纯加列、零回填 ⇒ latest 73 → 74。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 74  # 074_gate_decider_modes.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():

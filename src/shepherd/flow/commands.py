@@ -20574,19 +20574,33 @@ def delete_workflow_role(
 # ── 策略：新增 / 修改 ───────────────────────────────────────────────────────
 
 
+def _policy_config_fail(exc: workflow_config.ConfigError) -> CommandResult:
+    """策略正文校验失败 ⇒ 结构错误 400 ``invalid_argument``，其余 ``invalid_workflow_config``。"""
+    if exc.reason in workflow_config.GATE_DECIDER_ARGUMENT_REASONS:
+        return _fail(CODE_INVALID_ARGUMENT, str(exc), reason=exc.reason, **exc.detail)
+    return _workflow_config_fail(exc)
+
+
 def _validate_policy_payload(
     conn: sqlite3.Connection,
     *,
     name: Any,
     initial_status: Any,
     transitions: Any,
+    gate_deciders: Any,
 ) -> dict[str, Any]:
-    """策略正文校验（fail closed）：名称 / 初始状态 / 迁移边 / 可达性。"""
+    """策略正文校验（fail closed）：名称 / 初始状态 / 迁移边 / 可达性 / 门禁判定人模式。"""
     name_s = workflow_config.validate_label(name, field="name")
     initial_s = workflow_config.validate_initial_status(conn, initial_status)
     edges = workflow_config.validate_transitions(conn, transitions)
     workflow_config.validate_reachability(initial_s, edges)
-    return {"name": name_s, "initial_status": initial_s, "transitions": edges}
+    deciders = workflow_config.validate_gate_deciders(gate_deciders)
+    return {
+        "name": name_s,
+        "initial_status": initial_s,
+        "transitions": edges,
+        "gate_deciders": deciders,
+    }
 
 
 def _write_policy_transitions(
@@ -20624,6 +20638,7 @@ def create_workflow_policy(
     name: str,
     transitions: Any,
     initial_status: str = "open",
+    gate_deciders: Any = None,
     reason: str = "",
     expected_revision: int | None = None,
     request_id: str = "",
@@ -20657,6 +20672,7 @@ def create_workflow_policy(
         "name": name,
         "initial_status": initial_status,
         "transitions": transitions,
+        "gate_deciders": gate_deciders,
         "reason": reason_s,
     }
     now = _now(now_ms)
@@ -20686,14 +20702,29 @@ def create_workflow_policy(
                 )
             try:
                 normalized = _validate_policy_payload(
-                    work, name=name, initial_status=initial_status, transitions=transitions
+                    work,
+                    name=name,
+                    initial_status=initial_status,
+                    transitions=transitions,
+                    gate_deciders=(
+                        workflow_config.default_gate_deciders()
+                        if gate_deciders is None
+                        else gate_deciders
+                    ),
                 )
             except workflow_config.ConfigError as exc:
-                return _workflow_config_fail(exc)
+                return _policy_config_fail(exc)
             work.execute(
                 "INSERT INTO workflow_policies"
-                " (policy_key, name, initial_status, builtin, revision) VALUES (?, ?, ?, 0, 1)",
-                (key_s, normalized["name"], normalized["initial_status"]),
+                " (policy_key, name, initial_status, builtin, revision,"
+                " review_decider_mode, qa_decider_mode) VALUES (?, ?, ?, 0, 1, ?, ?)",
+                (
+                    key_s,
+                    normalized["name"],
+                    normalized["initial_status"],
+                    normalized["gate_deciders"]["review"]["mode"],
+                    normalized["gate_deciders"]["qa"]["mode"],
+                ),
             )
             _write_policy_transitions(work, key_s, normalized["transitions"])
             after = {
@@ -20703,6 +20734,7 @@ def create_workflow_policy(
                 "builtin": False,
                 "revision": 1,
                 "transitions": normalized["transitions"],
+                "gate_deciders": normalized["gate_deciders"],
             }
             _workflow_event(
                 work,
@@ -20826,6 +20858,7 @@ def clone_workflow_policy(
                     name=name,
                     initial_status=source["initial_status"],
                     transitions=source["transitions"],
+                    gate_deciders=source["gate_deciders"],
                 )
             except workflow_config.ConfigError as exc:
                 if exc.reason in ("label_required", "label_too_long"):
@@ -20842,8 +20875,15 @@ def clone_workflow_policy(
                 )
             work.execute(
                 "INSERT INTO workflow_policies"
-                " (policy_key, name, initial_status, builtin, revision) VALUES (?, ?, ?, 0, 1)",
-                (key_s, normalized["name"], normalized["initial_status"]),
+                " (policy_key, name, initial_status, builtin, revision,"
+                " review_decider_mode, qa_decider_mode) VALUES (?, ?, ?, 0, 1, ?, ?)",
+                (
+                    key_s,
+                    normalized["name"],
+                    normalized["initial_status"],
+                    normalized["gate_deciders"]["review"]["mode"],
+                    normalized["gate_deciders"]["qa"]["mode"],
+                ),
             )
             _write_policy_transitions(work, key_s, normalized["transitions"])
             after = {
@@ -20853,6 +20893,7 @@ def clone_workflow_policy(
                 "builtin": False,
                 "revision": 1,
                 "transitions": normalized["transitions"],
+                "gate_deciders": normalized["gate_deciders"],
             }
             _workflow_event(
                 work,
@@ -21331,6 +21372,7 @@ def update_workflow_policy(
     name: str | None = None,
     initial_status: str | None = None,
     transitions: Any = None,
+    gate_deciders: Any = None,
     reason: str = "",
     expected_revision: int | None = None,
     request_id: str = "",
@@ -21339,7 +21381,11 @@ def update_workflow_policy(
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """改策略（name / initial_status / transitions 整表替换）。内置策略只读（400）。"""
+    """改策略（name / initial_status / transitions / gate_deciders）。
+
+    ``gate_deciders`` 给了就**整对象替换**（两个门禁两个 mode 必填），不给保持现值；
+    其它字段语义同前。内置策略只读（400）。
+    """
     reason_s, broken_reason = _require_reason(reason)
     if broken_reason is not None:
         return broken_reason
@@ -21349,6 +21395,7 @@ def update_workflow_policy(
         "name": name,
         "initial_status": initial_status,
         "transitions": transitions,
+        "gate_deciders": gate_deciders,
         "reason": reason_s,
     }
     now = _now(now_ms)
@@ -21392,13 +21439,17 @@ def update_workflow_policy(
                     transitions=(
                         before["transitions"] if transitions is None else transitions
                     ),
+                    gate_deciders=(
+                        before["gate_deciders"] if gate_deciders is None else gate_deciders
+                    ),
                 )
             except workflow_config.ConfigError as exc:
-                return _workflow_config_fail(exc)
+                return _policy_config_fail(exc)
             if (
                 normalized["name"] == before["name"]
                 and normalized["initial_status"] == before["initial_status"]
                 and normalized["transitions"] == before["transitions"]
+                and normalized["gate_deciders"] == before["gate_deciders"]
             ):
                 result = CommandResult(
                     True,
@@ -21411,12 +21462,15 @@ def update_workflow_policy(
                 return result
             new_revision = current + 1
             work.execute(
-                "UPDATE workflow_policies SET name = ?, initial_status = ?, revision = ?"
+                "UPDATE workflow_policies SET name = ?, initial_status = ?, revision = ?,"
+                " review_decider_mode = ?, qa_decider_mode = ?"
                 " WHERE policy_key = ? AND revision = ?",
                 (
                     normalized["name"],
                     normalized["initial_status"],
                     new_revision,
+                    normalized["gate_deciders"]["review"]["mode"],
+                    normalized["gate_deciders"]["qa"]["mode"],
                     key_s,
                     current,
                 ),
@@ -21429,6 +21483,7 @@ def update_workflow_policy(
                 "builtin": False,
                 "revision": new_revision,
                 "transitions": normalized["transitions"],
+                "gate_deciders": normalized["gate_deciders"],
             }
             _workflow_event(
                 work,
