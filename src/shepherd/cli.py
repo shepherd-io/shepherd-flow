@@ -1159,6 +1159,68 @@ def _parse_args():
     wf_clone.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
     wf_clone.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
 
+    wf_rebind = wf_policy_sub.add_parser(
+        "rebind-issues",
+        help="把存量 Issue 重绑到目标策略（可 dry-run）· Rebind existing issues",
+    )
+    wf_rebind.add_argument("target_key", help="目标策略 key · Target policy key")
+    wf_rebind.add_argument("--reason", required=True, help="理由 · Reason")
+    wf_rebind.add_argument(
+        "--project",
+        dest="project_ref",
+        default=None,
+        help="项目 id 或项目名（过滤模式必填）· Project ref (filter mode)",
+    )
+    wf_rebind.add_argument(
+        "--from-policy",
+        dest="from_policy_key",
+        default=None,
+        help="源策略 key：只重绑当前停在它上面的 Issue（过滤模式必填）",
+    )
+    wf_rebind.add_argument(
+        "--issue-id",
+        dest="issue_ids",
+        action="append",
+        default=None,
+        metavar="ISSUE_ID",
+        help="显式 Issue id（可重复；与 --project 二选一）",
+    )
+    wf_rebind.add_argument(
+        "--status",
+        dest="statuses",
+        default=None,
+        help="状态过滤（逗号分隔，仅过滤模式）· Status filter",
+    )
+    wf_rebind.add_argument(
+        "--issue-type",
+        dest="issue_type",
+        default=None,
+        help="Issue 类型过滤 story|bug（仅过滤模式）· Issue type filter",
+    )
+    wf_rebind.add_argument(
+        "--business-line",
+        dest="business_line_key",
+        default=None,
+        help="业务线过滤（仅过滤模式）· Business line filter",
+    )
+    wf_rebind.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="只打印计划，不写库 · Plan only, no writes",
+    )
+    wf_rebind.add_argument(
+        "--if-match",
+        dest="if_match",
+        default=None,
+        help="目标策略 revision（省略则读当前值）· Target policy revision",
+    )
+    wf_rebind.add_argument(
+        "--as", dest="actor", default=None, help="操作者 uid（必填）· Acting uid"
+    )
+    wf_rebind.add_argument("--db", default=None, help="flow.db 路径（默认按部署解析）")
+    wf_rebind.add_argument("--json", dest="as_json", action="store_true", help="打印 JSON")
+
     # approval subcommand —— 审批作用域 grant 运维入口（0.8.0 · #213 · M4）。
     # 设计 · Design: docs/design/approval-scope.md §7.2 / §7.4。
     # 只有 always 落库（flow.db::approval_grants）；session 在网关进程内存里（CLI 撤不了）。
@@ -3547,17 +3609,6 @@ def _handle_automation(args) -> int:
         found = project_mod.resolve_project_ref(ref, conn=conn).project
         return found.id if found is not None else None
 
-    def _sole_owner_uid_on(conn, project_id: str) -> str:
-        """同一个库里的唯一 owner uid（0 个或多个 ⇒ 空串，不猜谁在操作）。"""
-        from .flow import authz as authz_mod
-
-        try:
-            members = authz_mod.list_members(project_id, conn=conn)
-        except Exception:  # noqa: BLE001 - 读不到成员 ⇒ 当作没有唯一 owner
-            return ""
-        owners = [m["uid"] for m in members if m.get("role") == "owner"]
-        return owners[0] if len(owners) == 1 else ""
-
     def _emit(payload: dict, text: str) -> int:
         if getattr(args, "as_json", False):
             print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
@@ -3946,23 +3997,50 @@ def _handle_automation(args) -> int:
     return 2
 
 
-def _handle_workflow(args) -> int:
-    """``workflow`` 子命令 —— 0.8.2 · #511 M1：``policy clone``。
+def _sole_owner_uid_on(conn, project_id: str) -> str:
+    """同一个库里的唯一 owner uid（0 个或多个 ⇒ 空串，不猜谁在操作）。"""
+    from .flow import authz as authz_mod
 
-    设计 · Design: docs/design/workflow-policy-clone-rebind.md §3.7。
+    try:
+        members = authz_mod.list_members(project_id, conn=conn)
+    except Exception:  # noqa: BLE001 - 读不到成员 ⇒ 当作没有唯一 owner
+        return ""
+    owners = [m["uid"] for m in members if m.get("role") == "owner"]
+    return owners[0] if len(owners) == 1 else ""
+
+
+def _handle_workflow(args) -> int:
+    """``workflow`` 子命令 —— 0.8.2 · #511：``policy clone`` / ``policy rebind-issues``。
+
+    设计 · Design: docs/design/workflow-policy-clone-rebind.md §3.7 / §4.9。
     写路径走 :mod:`shepherd.flow.commands`（与 API 同一套授权 / 校验 / 审计 / 幂等）。
 
     退出码 · Exit codes:
       0 成功 / 1 命令失败（权限不足、key 冲突、源不存在…）/ 2 参数非法（未落库）
     """
-    from .flow import commands as flow_commands
-    from .flow import subjects as flow_subjects
-
     action = getattr(args, "workflow_action", None)
     policy_action = getattr(args, "policy_action", None)
-    if action != "policy" or policy_action != "clone":
-        print("Error: 缺少工作流动作（policy clone）", file=sys.stderr)
+    if action != "policy":
+        print(
+            "Error: 缺少工作流动作（policy clone | policy rebind-issues）",
+            file=sys.stderr,
+        )
         return 2
+    if policy_action == "clone":
+        return _handle_workflow_policy_clone(args)
+    if policy_action == "rebind-issues":
+        return _handle_workflow_policy_rebind_issues(args)
+    print(
+        "Error: 缺少工作流动作（policy clone | policy rebind-issues）",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def _handle_workflow_policy_clone(args) -> int:
+    """``workflow policy clone`` —— 0.8.2 · #511 M1（源策略在位置参数上）。"""
+    from .flow import commands as flow_commands
+    from .flow import subjects as flow_subjects
 
     actor = (getattr(args, "actor", None) or "").strip()
     if not actor:
@@ -3999,6 +4077,160 @@ def _handle_workflow(args) -> int:
         f"cloned policy {policy.get('policy_key')} from {data.get('cloned_from')} "
         f"(source rev={data.get('cloned_from_revision')}) → rev={data.get('revision')}"
     )
+    return 0
+
+
+def _handle_workflow_policy_rebind_issues(args) -> int:
+    """``workflow policy rebind-issues`` —— 0.8.2 · #511 M2（目标策略在位置参数上）。
+
+    设计 · Design: docs/design/workflow-policy-clone-rebind.md §4.9。
+
+    退出码 · Exit codes:
+      0 成功（含 ``--dry-run``）/ 1 命令失败（权限不足、策略不存在、版本冲突…）/
+      2 参数非法（选择器混用、缺项、``--if-match`` 非整数 · 未落库）
+    """
+    from .flow import _sqlite_guard as guard
+    from .flow import commands as flow_commands
+    from .flow import subjects as flow_subjects
+
+    db = (getattr(args, "db", None) or "").strip() or None
+    target = str(getattr(args, "target_key", "") or "").strip()
+    if not target:
+        print("Error: 目标策略 key 必填 · target policy key is required", file=sys.stderr)
+        return 2
+
+    issue_ids = [
+        item.strip()
+        for item in (getattr(args, "issue_ids", None) or [])
+        if str(item).strip()
+    ]
+    project_ref = str(getattr(args, "project_ref", None) or "").strip()
+    from_key = str(getattr(args, "from_policy_key", None) or "").strip()
+    statuses_raw = getattr(args, "statuses", None)
+    issue_type = str(getattr(args, "issue_type", None) or "").strip()
+    business_line = str(getattr(args, "business_line_key", None) or "").strip()
+    filters_given = statuses_raw is not None or bool(issue_type) or bool(business_line)
+
+    if issue_ids and project_ref:
+        print(
+            "Error: --project 与 --issue-id 不能同时给出（选择器二选一） · "
+            "selectors are exclusive",
+            file=sys.stderr,
+        )
+        return 2
+    if not issue_ids and not project_ref:
+        print(
+            "Error: 需要 --project <ref> --from-policy <key>，或 --issue-id <id>（可重复）",
+            file=sys.stderr,
+        )
+        return 2
+    if issue_ids and filters_given:
+        print(
+            "Error: --issue-id 模式不接受 --status / --issue-type / --business-line",
+            file=sys.stderr,
+        )
+        return 2
+    if project_ref and not from_key:
+        print("Error: 过滤模式需要 --from-policy <key>", file=sys.stderr)
+        return 2
+
+    statuses: list[str] | None = None
+    if statuses_raw is not None:
+        statuses = [item.strip() for item in str(statuses_raw).split(",") if item.strip()]
+        if not statuses:
+            print("Error: --status 不能为空（逗号分隔的状态 key）", file=sys.stderr)
+            return 2
+
+    expected_revision: int | None = None
+    if_match_raw = getattr(args, "if_match", None)
+    if if_match_raw is not None and str(if_match_raw).strip() != "":
+        text = str(if_match_raw).strip()
+        if not text.isdigit():
+            print("Error: --if-match 必须是目标策略 revision 整数", file=sys.stderr)
+            return 2
+        expected_revision = int(text)
+
+    def _fail(result) -> int:
+        payload = result.data if isinstance(result.data, dict) else {}
+        detail = str(payload.get("message") or payload.get("reason") or "")
+        reason = str(payload.get("reason") or "")
+        extra = f" (reason={reason})" if reason and reason != detail else ""
+        print(f"Error: [{result.code or 'unknown'}] {detail}{extra}", file=sys.stderr)
+        return 2 if result.http_status in (400, 415, 422) else 1
+
+    actor = (getattr(args, "actor", None) or "").strip()
+    project_id = ""
+    if project_ref:
+        conn = guard.connect_existing(db or guard.flow_db_path())
+        if conn is None:
+            print("Error: flow.db 不可用 · flow.db not available", file=sys.stderr)
+            return 1
+        try:
+            from .flow import projects as project_mod
+
+            found = project_mod.resolve_project_ref(project_ref, conn=conn).project
+            if found is None:
+                print(f"Error: 项目不存在：{project_ref}", file=sys.stderr)
+                return 1
+            project_id = found.id
+            if not actor:
+                actor = _sole_owner_uid_on(conn, project_id)
+        finally:
+            guard.close_quietly(conn)
+        if not actor:
+            print(
+                "Error: 项目里没有唯一 owner，请显式给 --as <uid>",
+                file=sys.stderr,
+            )
+            return 2
+    elif not actor:
+        print(
+            "Error: 显式 --issue-id 模式必填 --as <uid>（跨项目没有唯一可猜的操作者）",
+            file=sys.stderr,
+        )
+        return 2
+
+    result = flow_commands.rebind_issue_policies(
+        flow_subjects.Credential(uid=actor),
+        policy_key=target,
+        issue_ids=issue_ids if issue_ids else None,
+        project_id=project_id,
+        from_policy_key=from_key,
+        statuses=statuses,
+        issue_type=issue_type,
+        business_line_key=business_line,
+        reason=str(getattr(args, "reason", "") or ""),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        expected_revision=expected_revision,
+        idempotency_key=f"cli:{uuid.uuid4().hex}",
+        path=db,
+    )
+    if not result.ok:
+        return _fail(result)
+    data = dict(result.data or {})
+    if getattr(args, "as_json", False):
+        print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+        return 0
+    counts = data.get("skipped_counts") or {}
+    skip_text = ", ".join(f"{key} {value}" for key, value in counts.items())
+    skipped_total = sum(int(value or 0) for value in counts.values())
+    skipped_tail = f"skipped {skipped_total}" + (f" ({skip_text})" if skip_text else "")
+    if data.get("dry_run"):
+        print(
+            f"dry-run: matched {data.get('matched')}, planned {data.get('planned')} → "
+            f"{data.get('policy_key')} (policy rev {data.get('policy_revision')}); "
+            f"{skipped_tail}"
+        )
+        for item in (data.get("items") or [])[:10]:
+            print(
+                f"  {item.get('issue_id')} {item.get('status')} "
+                f"{item.get('from_policy_key')} → {item.get('to_policy_key')}"
+            )
+    else:
+        print(
+            f"rebound {data.get('applied')} issues → {data.get('policy_key')} "
+            f"(policy rev {data.get('policy_revision')}); {skipped_tail}"
+        )
     return 0
 
 

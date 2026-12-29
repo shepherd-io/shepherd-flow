@@ -205,6 +205,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "POST /v1/workflow/policies",
         # 0.8.2 · #511 M1：克隆一份全局策略成新策略（源含内置 default）
         "POST /v1/workflow/policies/{policyKey}/clone",
+        # 0.8.2 · #511 M2：存量 Issue 重绑到目标策略
+        "POST /v1/workflow/policies/{policyKey}/rebind-issues",
         "PATCH /v1/workflow/policies/{policyKey}",
         "PUT /v1/workflow/role-presets/{businessLineKey}/{roleKey}",
         "PUT /v1/projects/{projectId}/workflow-bindings",
@@ -903,6 +905,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "POST",
         "/v1/workflow/policies/default/clone",
         {"policy_key": "p1_copy", "name": "P1 Copy", "reason": "sample"},
+    ),
+    # 0.8.2 · #511 M2 · 存量 Issue 重绑：样例不带 If-Match ⇒ 400 if_match_required（不是 501）；
+    # 正面语义由 tests/test_workflow_policy_clone_rebind.py 覆盖
+    "POST /v1/workflow/policies/{policyKey}/rebind-issues": (
+        "POST",
+        "/v1/workflow/policies/default/rebind-issues",
+        {"issue_ids": ["iss-1"], "reason": "sample"},
     ),
     "PATCH /v1/workflow/policies/{policyKey}": (
         "PATCH",

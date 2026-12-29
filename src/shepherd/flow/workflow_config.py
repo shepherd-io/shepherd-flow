@@ -371,6 +371,37 @@ def binding_priority(issue_type: str, business_line_key: str) -> list[tuple[str,
     return pairs
 
 
+def resolve_binding_row(
+    conn: sqlite3.Connection | None,
+    project_id: str,
+    issue_type: str,
+    business_line_key: str,
+) -> dict[str, Any] | None:
+    """按优先级选出**胜出的那一行绑定**（没有匹配 ⇒ ``None``）。
+
+    优先级与判定唯一真源：``exact×exact > exact×* > *×exact > *×*``；空
+    ``policy_key`` 的行不算命中（继续往下一档找，与旧实现逐字同义）。返回
+    :func:`binding_view` 形状的整行 —— 绑定漂移块要靠它比对 ``(issue_type,
+    business_line_key, policy_key)``，只回 ``policy_key`` 会把「哪一行胜出」丢掉。
+    """
+    if not guard.has_table(conn, "project_workflow_bindings"):
+        return None
+    assert conn is not None  # noqa: S101 - has_table 为真蕴含连接可用
+    for type_key, bl_key in binding_priority(issue_type, business_line_key):
+        row = conn.execute(
+            "SELECT project_id, issue_type, business_line_key, policy_key, bound_by,"
+            " bound_at_ms, revision FROM project_workflow_bindings"
+            " WHERE project_id = ? AND issue_type = ? AND business_line_key = ?",
+            (str(project_id or ""), type_key, bl_key),
+        ).fetchone()
+        if row is None:
+            continue
+        view = binding_view(row)
+        if view["policy_key"]:
+            return view
+    return None
+
+
 def resolve_policy_key(
     conn: sqlite3.Connection | None,
     project_id: str,
@@ -378,19 +409,99 @@ def resolve_policy_key(
     business_line_key: str,
 ) -> str:
     """按 ``issue_type × business_line_key`` 选全局策略；没有匹配 ⇒ 内置 ``default``。"""
-    if not guard.has_table(conn, "project_workflow_bindings"):
+    row = resolve_binding_row(conn, project_id, issue_type, business_line_key)
+    if row is None:
         return status_policy.DEFAULT_POLICY_KEY
-    for type_key, bl_key in binding_priority(issue_type, business_line_key):
-        row = conn.execute(
-            "SELECT policy_key FROM project_workflow_bindings"
-            " WHERE project_id = ? AND issue_type = ? AND business_line_key = ?",
-            (str(project_id or ""), type_key, bl_key),
-        ).fetchone()
-        if row is not None:
-            key = str(row[0] or "").strip()
+    return str(row["policy_key"] or "").strip() or status_policy.DEFAULT_POLICY_KEY
+
+
+def binding_drift(
+    conn: sqlite3.Connection | None,
+    project_id: str,
+    binding_row: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """绑定漂移块 ``existing_issues`` —— **派生快照，不落库**。
+
+    回答「这条绑定改完之后，本项目还有多少存量 Issue 留在别的 key 上」：
+    对项目里**非归档** Issue 逐条按 :func:`binding_priority` 的四档候选解析胜出行，
+    「胜出行 == 本行 ``(issue_type, business_line_key, policy_key)``」的计进 ``matched``；
+    其中 ``workflow_policy_key`` 已等于本行 ``policy_key`` 的计进 ``on_policy``，其余
+    计进 ``on_other_policy``；``by_policy`` 按 ``count`` 降序、``policy_key`` 升序。
+
+    随 Issue 的状态 / 策略变化而变，不是账本；``on_other_policy > 0`` 就是
+    「绑定是 forward-only」的可观测证据（重绑是显式动作，见重绑命令）。
+    """
+    blank: dict[str, Any] = {
+        "matched": 0,
+        "on_policy": 0,
+        "on_other_policy": 0,
+        "by_policy": [],
+    }
+    if binding_row is None or not guard.has_table(conn, "issues"):
+        return blank
+    assert conn is not None  # noqa: S101 - has_table 为真蕴含连接可用
+    columns = set(guard.table_columns(conn, "issues") or ())
+    if "workflow_policy_key" not in columns:
+        return blank
+    type_s = str(binding_row.get("issue_type") or WILDCARD).strip() or WILDCARD
+    bl_s = str(binding_row.get("business_line_key") or WILDCARD).strip() or WILDCARD
+    policy_s = str(binding_row.get("policy_key") or "").strip()
+    has_archived_at = "archived_at" in columns
+    fields = ["id", "type", "business_line_key", "workflow_policy_key", "status"]
+    if has_archived_at:
+        fields.append("archived_at")
+    table: dict[tuple[str, str], str] = {}
+    if guard.has_table(conn, "project_workflow_bindings"):
+        for row in conn.execute(
+            "SELECT issue_type, business_line_key, policy_key FROM project_workflow_bindings"
+            " WHERE project_id = ?",
+            (str(project_id or ""),),
+        ).fetchall():
+            key = str(row[2] or "").strip()
             if key:
-                return key
-    return status_policy.DEFAULT_POLICY_KEY
+                table[
+                    (
+                        str(row[0] or WILDCARD).strip() or WILDCARD,
+                        str(row[1] or WILDCARD).strip() or WILDCARD,
+                    )
+                ] = key
+    matched = on_policy = 0
+    counts: dict[str, int] = {}
+    rows = conn.execute(
+        f"SELECT {', '.join(fields)} FROM issues WHERE project_id = ?",  # noqa: S608
+        (str(project_id or ""),),
+    ).fetchall()
+    for row in rows:
+        if has_archived_at and str(row["archived_at"] or "").strip():
+            continue
+        if str(row["status"] or "").strip().lower() == "archived":
+            continue
+        issue_type = str(row["type"] or "").strip().lower() or WILDCARD
+        bl_value = str(row["business_line_key"] or "").strip()
+        winner: tuple[str, str] | None = None
+        for candidate in binding_priority(issue_type, bl_value):
+            if candidate in table:
+                winner = candidate
+                break
+        if winner != (type_s, bl_s):
+            continue
+        matched += 1
+        current = (
+            str(row["workflow_policy_key"] or "").strip()
+            or status_policy.DEFAULT_POLICY_KEY
+        )
+        if current == policy_s:
+            on_policy += 1
+        counts[current] = counts.get(current, 0) + 1
+    return {
+        "matched": matched,
+        "on_policy": on_policy,
+        "on_other_policy": matched - on_policy,
+        "by_policy": [
+            {"policy_key": key, "count": count}
+            for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        ],
+    }
 
 
 # ── Issue 角色 / 预设 ───────────────────────────────────────────────────────
@@ -822,6 +933,53 @@ def validate_initial_status(conn: sqlite3.Connection | None, value: Any) -> str:
     return status
 
 
+def reachable_statuses(
+    initial_status: str, transitions: list[dict[str, Any]] | tuple[Any, ...]
+) -> set[str]:
+    """从 ``initial_status`` 出发沿 ``from → to`` 做 BFS 得到的节点集（含起点）。
+
+    策略校验（:func:`validate_reachability`）与存量 Issue 重绑的可迁移判据
+    （:func:`policy_status_nodes`）**共用这一支实现** —— 判据与校验分家就会漂。
+    ``transitions`` 的元素可以是 dict（``from_status`` / ``to_status`` 键），
+    也可以是 :class:`shepherd.flow.status_policy.Transition`（同名属性）。
+    """
+    edges = [
+        (
+            str(_transition_field(t, "from_status") or "").strip().lower(),
+            str(_transition_field(t, "to_status") or "").strip().lower(),
+        )
+        for t in transitions
+    ]
+    start = str(initial_status or "").strip().lower()
+    frontier = {start}
+    expanded: set[str] = set()
+    while frontier:
+        current = frontier.pop()
+        if current in expanded:
+            continue
+        expanded.add(current)
+        for from_status, to_status in edges:
+            if from_status == current and to_status not in expanded:
+                frontier.add(to_status)
+    return expanded
+
+
+def _transition_field(transition: Any, name: str) -> Any:
+    if isinstance(transition, dict):
+        return transition.get(name, "")
+    return getattr(transition, name, "")
+
+
+def policy_status_nodes(policy: status_policy.Policy) -> set[str]:
+    """目标策略的**可达节点集**（从 ``policy.initial_status`` 出发的 BFS，含起点）。
+
+    存量 Issue 的可迁移判据唯一一条：``issue.status ∈ policy_status_nodes(target)``。
+    目标策略经 ``status_policy.load_policy`` 校验过（引用到的状态都必须可达）⇒
+    节点集 = 被引用的状态集 ∪ ``{initial_status}``。
+    """
+    return reachable_statuses(policy.initial_status, tuple(policy.transitions))
+
+
 def validate_reachability(initial_status: str, transitions: list[dict[str, Any]]) -> None:
     """从 ``initial_status`` 出发：至少一条边；引用到的状态都必须可达。"""
     if not any(t["from_status"] == initial_status for t in transitions):
@@ -830,16 +988,7 @@ def validate_reachability(initial_status: str, transitions: list[dict[str, Any]]
             f"从 initial_status={initial_status} 没有可达路径",
             initial_status=initial_status,
         )
-    frontier = {initial_status}
-    expanded: set[str] = set()
-    while frontier:
-        current = frontier.pop()
-        if current in expanded:
-            continue
-        expanded.add(current)
-        for transition in transitions:
-            if transition["from_status"] == current and transition["to_status"] not in expanded:
-                frontier.add(transition["to_status"])
+    expanded = reachable_statuses(initial_status, transitions)
     referenced = {t["from_status"] for t in transitions} | {
         t["to_status"] for t in transitions
     }

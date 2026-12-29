@@ -314,6 +314,7 @@ _IDEM_PATH = {
     "delete_workflow_role": "flow.commands.delete_workflow_role",
     "create_workflow_policy": "flow.commands.create_workflow_policy",
     "clone_workflow_policy": "flow.commands.clone_workflow_policy",
+    "rebind_issue_policies": "flow.commands.rebind_issue_policies",
     "update_workflow_policy": "flow.commands.update_workflow_policy",
     "set_workflow_role_preset": "flow.commands.set_workflow_role_preset",
     "set_project_workflow_binding": "flow.commands.set_project_workflow_binding",
@@ -488,6 +489,16 @@ _REQUIRED_TABLES = {
         "workflow_roles",
         "workflow_transitions",
         "workflow_transition_roles",
+        "domain_events",
+    ),
+    "rebind_issue_policies": (
+        "workflow_policies",
+        "workflow_statuses",
+        "workflow_roles",
+        "workflow_transitions",
+        "workflow_transition_roles",
+        "project_workflow_bindings",
+        "issues",
         "domain_events",
     ),
     "update_workflow_policy": (
@@ -20555,6 +20566,434 @@ def clone_workflow_policy(
         )
 
 
+# ── 0.8.2 · #511 M2 · 存量 Issue 重绑（POST …/{policyKey}/rebind-issues）─────
+
+#: 显式名单模式的上限（请求体大小护栏，不是业务限制；过滤模式不设上限）。
+MAX_REBIND_ISSUE_IDS = 500
+
+_REBIND_SKIP_ARCHIVED = "archived"
+_REBIND_SKIP_ALREADY = "already_on_target_policy"
+_REBIND_SKIP_NOT_IN_TARGET = "status_not_in_target_policy"
+#: 跳过原因的**判定顺序**（先命中先得）与输出顺序。
+_REBIND_SKIP_ORDER = (
+    _REBIND_SKIP_ARCHIVED,
+    _REBIND_SKIP_ALREADY,
+    _REBIND_SKIP_NOT_IN_TARGET,
+)
+
+
+def _rebind_invalid(reason: str, **extra: Any) -> CommandResult:
+    """选择器 / 参数非法 ⇒ 400 ``invalid_argument`` + 机读 ``reason``。"""
+    return _fail(CODE_INVALID_ARGUMENT, f"重绑参数非法：{reason}", reason=reason, **extra)
+
+
+def _rebind_issue_id_list(raw: Any) -> tuple[list[str], CommandResult | None]:
+    """校验显式 ``issue_ids``：1..500、不重复、每项是非空字符串。"""
+    if not isinstance(raw, (list, tuple)):
+        return [], _rebind_invalid("invalid_issue_id", field="issue_ids")
+    if len(raw) == 0:
+        return [], _rebind_invalid("issue_ids_empty")
+    if len(raw) > MAX_REBIND_ISSUE_IDS:
+        return [], _rebind_invalid(
+            "issue_ids_too_many", max=MAX_REBIND_ISSUE_IDS, count=len(raw)
+        )
+    ids: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            return [], _rebind_invalid("invalid_issue_id", field=f"issue_ids[{index}]")
+        value = item.strip()
+        if value in seen:
+            return [], _rebind_invalid("duplicate_issue_id", issue_id=value)
+        seen.add(value)
+        ids.append(value)
+    return ids, None
+
+
+def _rebind_status_filter(raw: Any) -> tuple[list[str], CommandResult | None]:
+    """校验过滤器 ``status`` 的**形状**（目录存在性要在事务里对着库里查）。"""
+    if not isinstance(raw, (list, tuple)):
+        return [], _rebind_invalid("invalid_status_filter")
+    statuses: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            return [], _rebind_invalid("invalid_status_filter")
+        key = item.strip().lower()
+        if key not in seen:
+            seen.add(key)
+            statuses.append(key)
+    if not statuses:
+        return [], _rebind_invalid("invalid_status_filter")
+    return statuses, None
+
+
+def rebind_issue_policies(
+    credential: subjects.Credential | None,
+    *,
+    policy_key: str,
+    issue_ids: Any = None,
+    project_id: str = "",
+    from_policy_key: str = "",
+    statuses: Any = None,
+    issue_type: str = "",
+    business_line_key: str = "",
+    reason: str = "",
+    dry_run: bool = False,
+    expected_revision: int | None = None,
+    request_id: str = "",
+    idempotency_key: str = "",
+    conn: sqlite3.Connection | None = None,
+    path: str | None = None,
+    now_ms: int | None = None,
+) -> CommandResult:
+    """把存量 Issue 的 ``workflow_policy_key`` 重绑到目标策略（200，无新建资源）。
+
+    依据：``docs/design/workflow-policy-clone-rebind.md`` §四（M2）。
+
+    - **选择器二选一**（混用 / 缺项 / 空数组 / 超限 ⇒ 400 ``invalid_argument``）：
+      显式 ``issue_ids``（1..500、不重复、可跨项目）或
+      ``project_id + from_policy_key``（+ 可选 ``status[]`` / ``issue_type`` /
+      ``business_line_key`` 过滤）。
+    - **可迁移判据唯一**：``issue.status ∈ workflow_config.policy_status_nodes(target)``
+      （与 ``validate_reachability`` 同一支 BFS）。不查门禁 / 角色 / assignee。
+    - **跳过并报告**（200）：``archived`` > ``already_on_target_policy`` >
+      ``status_not_in_target_policy``；整批拒绝（4xx 零写入）：id 不存在 / 权限不足 /
+      目标策略缺失或坏 / 头或选择器非法。
+    - **原子性**：整批一个 ``BEGIN IMMEDIATE`` 事务 + 行级 ``revision`` CAS；任一写落空
+      ⇒ 整笔回滚（``_BackfillAbort``）。只改 ``workflow_policy_key`` / ``revision`` /
+      ``updated_at``，其余列一字不动。
+    - **权限逐项目** ``workflow:manage``（显式名单跨项目时每个 project 各判一次）。
+    - **审计**：每个被改 Issue 一条 ``issue.workflow_policy_changed``（不写批级事件）。
+    - **``dry_run`` 走同一段代码、不登记幂等**（D14）；真跑按 ``idempotency_key`` 幂等。
+    """
+    reason_s, broken_reason = _require_reason(reason)
+    if broken_reason is not None:
+        return broken_reason
+    target_s = str(policy_key or "").strip().lower()
+    project_s = str(project_id or "").strip()
+    from_s = str(from_policy_key or "").strip().lower()
+    dry = bool(dry_run)
+    ids_provided = issue_ids is not None
+    type_raw = str(issue_type or "").strip().lower()
+    bl_raw = str(business_line_key or "").strip()
+    filters_provided = statuses is not None or bool(type_raw) or bool(bl_raw)
+
+    if ids_provided and project_s:
+        return _rebind_invalid("selector_mode_conflict")
+    if ids_provided and filters_provided:
+        return _rebind_invalid("filter_without_project")
+    if not ids_provided and not project_s:
+        if filters_provided:
+            return _rebind_invalid("filter_without_project")
+        return _rebind_invalid("selector_required")
+
+    ids: list[str] = []
+    status_list: list[str] = []
+    type_s = ""
+    bl_s = ""
+    if ids_provided:
+        ids, ids_broken = _rebind_issue_id_list(issue_ids)
+        if ids_broken is not None:
+            return ids_broken
+    else:
+        if not from_s:
+            return _rebind_invalid("from_policy_key_required")
+        if statuses is not None:
+            status_list, status_broken = _rebind_status_filter(statuses)
+            if status_broken is not None:
+                return status_broken
+        if type_raw:
+            if type_raw not in workflow_config.VALID_ISSUE_TYPES:
+                return _rebind_invalid("invalid_issue_type", issue_type=issue_type)
+            type_s = type_raw
+        if bl_raw:
+            if bl_raw == workflow_config.WILDCARD:
+                return _rebind_invalid("invalid_business_line_key", business_line_key=bl_raw)
+            try:
+                bl_s = workflow_config.validate_business_line_ref(
+                    bl_raw, allow_wildcard=False
+                )
+            except workflow_config.ConfigError:
+                return _rebind_invalid("invalid_business_line_key", business_line_key=bl_raw)
+
+    body = {
+        "policy_key": target_s,
+        "issue_ids": list(ids) if ids_provided else None,
+        "project_id": project_s,
+        "from_policy_key": from_s,
+        "status": list(status_list),
+        "issue_type": type_s,
+        "business_line_key": bl_s,
+        "dry_run": dry,
+        "reason": reason_s,
+    }
+    now = _now(now_ms)
+    try:
+        with _transaction(conn, path=path) as work:
+            broken = _precondition(work, "rebind_issue_policies")
+            if broken is not None:
+                return broken
+            if "workflow_policy_key" not in guard.table_columns(work, "issues"):
+                return _fail(
+                    CODE_INTERNAL_ERROR,
+                    "issues.workflow_policy_key 不存在 —— 迁移 062 未装",
+                    missing_columns=["workflow_policy_key"],
+                )
+            target_row = workflow_config.record_stat(
+                work, "workflow_policies", "policy_key", target_s
+            )
+            if target_row is None:
+                return _fail(
+                    CODE_WORKFLOW_NOT_FOUND,
+                    f"目标策略不存在：{target_s}",
+                    policy_key=target_s,
+                )
+            target_revision = int(target_row["revision"] or 0)
+            _expected, conflict = _expected_revision_or(expected_revision, target_revision)
+            if conflict is not None:
+                return conflict
+            try:
+                policy = status_policy.load_policy(work, target_s)
+            except status_policy.PolicyError as exc:
+                return _fail(
+                    CODE_INVALID_WORKFLOW_CONFIG,
+                    f"目标策略配置非法：{exc}",
+                    **{"reason": exc.code, **exc.detail},
+                )
+            nodes = workflow_config.policy_status_nodes(policy)
+
+            subject: subjects.Subject | None = None
+            if ids_provided:
+                rows: list[sqlite3.Row] = []
+                for issue_id in ids:
+                    row = work.execute(
+                        "SELECT id, project_id, status, type, business_line_key,"
+                        " workflow_policy_key, revision, archived_at, updated_at"
+                        " FROM issues WHERE id = ?",
+                        (issue_id,),
+                    ).fetchone()
+                    if row is None:
+                        return _fail(
+                            CODE_STORY_NOT_FOUND,
+                            f"issue 不存在：{issue_id}",
+                            issue_id=issue_id,
+                        )
+                    rows.append(row)
+                seen_projects: list[str] = []
+                for row in rows:
+                    pid = str(row["project_id"] or "")
+                    if pid and pid not in seen_projects:
+                        seen_projects.append(pid)
+                for pid in seen_projects:
+                    checked, denied = _verify_workflow_manage(
+                        credential, work, now_ms=now, project_id=pid
+                    )
+                    if denied is not None:
+                        if denied.code == subjects.CODE_FORBIDDEN_PROJECT:
+                            # 非成员：与「查无此 Issue」同口径 404（不泄露项目存在）
+                            hidden_id = next(
+                                str(r["id"])
+                                for r in rows
+                                if str(r["project_id"] or "") == pid
+                            )
+                            return _fail(
+                                CODE_STORY_NOT_FOUND,
+                                f"issue 不存在或不可见：{hidden_id}",
+                                issue_id=hidden_id,
+                            )
+                        return denied
+                    if subject is None:
+                        subject = checked
+            else:
+                if not _project_exists(work, project_s):
+                    return _fail(
+                        CODE_PROJECT_NOT_FOUND, f"project={project_s}", project_id=project_s
+                    )
+                checked, denied = _verify_workflow_manage(
+                    credential, work, now_ms=now, project_id=project_s
+                )
+                if denied is not None:
+                    return denied
+                subject = checked
+                from_row = workflow_config.record_stat(
+                    work, "workflow_policies", "policy_key", from_s
+                )
+                if from_row is None:
+                    return _fail(
+                        CODE_WORKFLOW_NOT_FOUND,
+                        f"from_policy_key 不存在：{from_s}",
+                        policy_key=from_s,
+                        source="filter",
+                    )
+                allowed = [
+                    str(item.get("key") or "")
+                    for item in workflow_config.list_statuses(work)
+                ]
+                unknown = [key for key in status_list if key not in set(allowed)]
+                if unknown:
+                    return _rebind_invalid(
+                        "invalid_status_filter", allowed=allowed, unknown=unknown
+                    )
+                sql = (
+                    "SELECT id, project_id, status, type, business_line_key,"
+                    " workflow_policy_key, revision, archived_at, updated_at"
+                    " FROM issues WHERE project_id = ?"
+                    " AND COALESCE(NULLIF(TRIM(workflow_policy_key), ''), 'default') = ?"
+                )
+                params: list[Any] = [project_s, from_s]
+                if status_list:
+                    marks = ",".join("?" for _ in status_list)
+                    sql += f" AND LOWER(TRIM(status)) IN ({marks})"
+                    params.extend(status_list)
+                if type_s:
+                    sql += " AND LOWER(TRIM(type)) = ?"
+                    params.append(type_s)
+                if bl_s:
+                    sql += " AND TRIM(business_line_key) = ?"
+                    params.append(bl_s)
+                sql += " ORDER BY id"
+                rows = list(work.execute(sql, tuple(params)).fetchall())
+
+            idem = ""
+            if not dry:
+                idem, early, _abort = _idem_guard(
+                    work, credential, "rebind_issue_policies", body, idempotency_key
+                )
+                if early is not None:
+                    return early
+
+            assert subject is not None  # noqa: S101 - 上面两条分支都拿到或已返回
+            skipped: list[dict[str, Any]] = []
+            planned: list[tuple[sqlite3.Row, int, str, str]] = []
+            for row in rows:
+                issue_id = str(row["id"] or "")
+                pid = str(row["project_id"] or "")
+                raw_status = str(row["status"] or "")
+                status_key = raw_status.strip().lower()
+                current = (
+                    str(row["workflow_policy_key"] or "").strip()
+                    or status_policy.DEFAULT_POLICY_KEY
+                )
+                archived = bool(str(row["archived_at"] or "").strip()) or (
+                    status_key == "archived"
+                )
+                if archived:
+                    skip_reason = _REBIND_SKIP_ARCHIVED
+                elif current == target_s:
+                    skip_reason = _REBIND_SKIP_ALREADY
+                elif status_key not in nodes:
+                    skip_reason = _REBIND_SKIP_NOT_IN_TARGET
+                else:
+                    planned.append((row, int(row["revision"] or 0), current, raw_status))
+                    continue
+                skipped.append(
+                    {
+                        "issue_id": issue_id,
+                        "project_id": pid,
+                        "status": raw_status,
+                        "current_policy_key": current,
+                        "reason": skip_reason,
+                    }
+                )
+
+            items: list[dict[str, Any]] = []
+            for row, current_rev, current_key, raw_status in planned:
+                issue_id = str(row["id"] or "")
+                pid = str(row["project_id"] or "")
+                if dry:
+                    items.append(
+                        {
+                            "issue_id": issue_id,
+                            "project_id": pid,
+                            "status": raw_status,
+                            "from_policy_key": current_key,
+                            "to_policy_key": target_s,
+                            "revision": current_rev,
+                        }
+                    )
+                    continue
+                cursor = work.execute(
+                    "UPDATE issues SET workflow_policy_key = ?, revision = revision + 1,"
+                    " updated_at = datetime('now', 'localtime')"
+                    " WHERE id = ? AND revision = ?",
+                    (target_s, issue_id, current_rev),
+                )
+                if cursor.rowcount != 1:
+                    raise _BackfillAbort(
+                        _fail(
+                            CODE_VERSION_CONFLICT,
+                            f"Issue 在判定后被改动：{issue_id}",
+                            issue_id=issue_id,
+                            current_revision=current_rev,
+                            reason="issue_revision_conflict",
+                        )
+                    )
+                new_rev = current_rev + 1
+                items.append(
+                    {
+                        "issue_id": issue_id,
+                        "project_id": pid,
+                        "status": raw_status,
+                        "from_policy_key": current_key,
+                        "to_policy_key": target_s,
+                        "revision": new_rev,
+                    }
+                )
+                _workflow_event(
+                    work,
+                    "issue.workflow_policy_changed",
+                    "issue",
+                    issue_id,
+                    subject=subject,
+                    operation="rebind",
+                    before={"status": raw_status, "policy_key": current_key},
+                    after={"status": raw_status, "policy_key": target_s},
+                    revision=new_rev,
+                    reason=reason_s,
+                    project_id=pid,
+                    extra={
+                        "from_policy_key": current_key,
+                        "to_policy_key": target_s,
+                        "status": raw_status,
+                    },
+                    request_id=request_id,
+                    idempotency_key=idempotency_key,
+                    now_ms=now,
+                )
+
+            skipped_counts: dict[str, int] = {}
+            for reason_key in _REBIND_SKIP_ORDER:
+                count = sum(1 for entry in skipped if entry["reason"] == reason_key)
+                if count:
+                    skipped_counts[reason_key] = count
+            applied = 0 if dry else len(items)
+            result = CommandResult(
+                True,
+                "",
+                200,
+                {
+                    "policy_key": target_s,
+                    "policy_revision": target_revision,
+                    "dry_run": dry,
+                    "matched": len(rows),
+                    "planned": len(planned),
+                    "applied": applied,
+                    "changed": applied > 0,
+                    "skipped_counts": skipped_counts,
+                    "skipped": skipped,
+                    "items": items,
+                },
+            )
+            if not dry:
+                _idem_finish(work, credential, idem, result)
+            return result
+    except _BackfillAbort as exc:
+        return exc.result
+    except _Unavailable as exc:
+        return _fail(CODE_INTERNAL_ERROR, str(exc))
+
+
 def update_workflow_policy(
     credential: subjects.Credential | None,
     *,
@@ -20928,11 +21367,17 @@ def set_project_workflow_binding(
             if conflict is not None:
                 return conflict
             if existing is not None and existing["policy_key"] == policy_s:
+                drift = workflow_config.binding_drift(work, project_s, existing)
                 result = CommandResult(
                     True,
                     "",
                     200,
-                    {"binding": existing, "revision": current, "changed": False},
+                    {
+                        "binding": {**existing, "existing_issues": drift},
+                        "revision": current,
+                        "changed": False,
+                        "existing_issues": drift,
+                    },
                     revision=current,
                 )
                 _idem_finish(work, credential, idem, result)
@@ -20972,11 +21417,17 @@ def set_project_workflow_binding(
                 idempotency_key=idempotency_key,
                 now_ms=now,
             )
+            drift = workflow_config.binding_drift(work, project_s, after)
             result = CommandResult(
                 True,
                 "",
                 200,
-                {"binding": after, "revision": new_revision, "changed": True},
+                {
+                    "binding": {**after, "existing_issues": drift},
+                    "revision": new_revision,
+                    "changed": True,
+                    "existing_issues": drift,
+                },
                 revision=new_revision,
             )
             _idem_finish(work, credential, idem, result)
@@ -25379,6 +25830,7 @@ __all__ = [
     "WORKFLOW_ACTION_MANAGE",
     "create_automation_rule",
     "clone_workflow_policy",
+    "rebind_issue_policies",
     "create_workflow_policy",
     "create_workflow_role",
     "create_workflow_status",

@@ -7895,6 +7895,64 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/workflow/policies/{policyKey}/rebind-issues:
+    post:
+      tags: [lifecycle]
+      summary: 把存量 Issue 重绑到目标策略（200；dry_run 只读；0.8.2 · #511 M2）
+      description: >-
+        把存量 Issue 的 ``workflow_policy_key`` 重绑到路径上的**目标**策略
+        ``policyKey``（必须存在且过 ``load_policy``）。选择器**二选一**（混用 / 缺项 /
+        空数组 / 超限 ⇒ 400 ``invalid_argument``，``details.reason`` 点名）：
+        显式 ``issue_ids``（1..500、不重复、可跨项目）或 ``project_id`` +
+        ``from_policy_key``（+ 可选 ``status[]`` / ``issue_type`` /
+        ``business_line_key`` 过滤）。可迁移判据唯一：``issue.status`` ∈ 目标策略的
+        可达节点集（``workflow_config.policy_status_nodes``，与策略校验同一支 BFS）；
+        **不**查门禁 / 角色 / ``reviewer_uid`` / ``qa_uid`` / ``assignee``。
+        跳过并报告（200）：``archived`` > ``already_on_target_policy`` >
+        ``status_not_in_target_policy``；整批拒绝（4xx 零写入）：id 不存在 /
+        权限不足 / 目标策略缺失或坏 / 头或选择器非法。整批一个 ``BEGIN IMMEDIATE``
+        事务 + 行级 ``revision`` CAS，任一写落空整笔回滚。只改
+        ``workflow_policy_key`` / ``revision`` / ``updated_at``。权限逐项目
+        ``workflow:manage``。审计：每个被改 Issue 一条
+        ``issue.workflow_policy_changed``（不写批级事件）。``if_match`` 钉目标策略
+        revision。``dry_run=true`` 走同一段代码、不写库、不登记幂等；
+        真跑按 ``Idempotency-Key`` 幂等（重放回原响应，含原 ``applied``）。
+      parameters:
+        - name: policyKey
+          in: path
+          required: true
+          description: 目标策略 key
+          schema: {type: string}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkflowIssuePolicyRebindInput"}
+      responses:
+        "200":
+          description: 计划 / 已重绑（`applied == 0` ⇒ `changed=false`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkflowIssuePolicyRebindResult"}
+        "400":
+          description: 校验失败（`invalid_argument` / `invalid_workflow_config` / `reason_required`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: 目标策略 / 源策略 / Issue / 项目不存在（`workflow_not_found` / `story_not_found` / `project_not_found`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: If-Match 版本冲突或幂等键冲突（`version_conflict` / `idempotency_mismatch`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/workflow/role-presets/{businessLineKey}/{roleKey}:
     put:
       tags: [lifecycle]
@@ -13186,6 +13244,27 @@ components:
         bound_by: {type: string}
         bound_at_ms: {type: integer}
         revision: {type: integer}
+        existing_issues: {$ref: "#/components/schemas/WorkflowBindingDrift"}
+
+    WorkflowBindingDrift:
+      type: object
+      description: >-
+        派生快照（不落库）：本项目非归档 Issue 里按当前绑定解析「胜出的是本行」的
+        数量与分布；随 Issue 状态 / 策略变化而变，不是账本。
+      required: [matched, on_policy, on_other_policy, by_policy]
+      properties:
+        matched: {type: integer, description: 胜出行就是本行的 Issue 数}
+        on_policy: {type: integer, description: 其中 `workflow_policy_key` 已等于本行 policy_key 的}
+        on_other_policy: {type: integer, description: 其中仍停在别的 policy_key 上的（绑定是 forward-only 的可观测证据）}
+        by_policy:
+          type: array
+          description: 按 `count` 降序、`policy_key` 升序
+          items:
+            type: object
+            required: [policy_key, count]
+            properties:
+              policy_key: {type: string}
+              count: {type: integer}
 
     ProjectWorkflowBindings:
       type: object
@@ -13493,6 +13572,82 @@ components:
         cloned_from: {type: string, description: 源策略 key}
         cloned_from_revision: {type: integer, description: 读源那一刻的源策略 revision}
 
+    WorkflowIssuePolicyRebindInput:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      description: >-
+        选择器二选一：``issue_ids``（显式名单，跨项目）或 ``project_id`` +
+        ``from_policy_key``（过滤；可选 ``status`` / ``issue_type`` /
+        ``business_line_key``）。混用 / 缺项 / 空数组 / 超过 500 个 id ⇒ 400
+        ``invalid_argument``。
+      properties:
+        issue_ids:
+          type: array
+          description: 显式 Issue id 名单（1..500、不重复、可跨项目）
+          items: {type: string}
+        project_id: {type: string, description: 过滤模式：项目 id}
+        from_policy_key: {type: string, description: 过滤模式：只重绑当前停在该 key 上的 Issue}
+        status:
+          type: array
+          description: 过滤模式：状态过滤（目录里存在的 key，去重保序；空数组 ⇒ 400）
+          items: {type: string}
+        issue_type: {type: string, description: '过滤模式：`story` | `bug`（`*` ⇒ 400）'}
+        business_line_key: {type: string, description: 过滤模式：已定义业务线 key（`*` ⇒ 400）}
+        reason: {type: string, minLength: 1}
+        dry_run: {type: boolean, description: 只算计划不写库、不登记幂等（缺省 false）}
+
+    WorkflowIssuePolicyRebindResult:
+      type: object
+      required:
+        - policy_key
+        - policy_revision
+        - dry_run
+        - matched
+        - planned
+        - applied
+        - changed
+        - skipped_counts
+        - skipped
+        - items
+      properties:
+        policy_key: {type: string, description: 目标策略 key}
+        policy_revision: {type: integer, description: 目标策略当前 revision}
+        dry_run: {type: boolean}
+        matched: {type: integer, description: 选择器命中的 Issue 数}
+        planned: {type: integer, description: 其中可迁的（= matched - len(skipped)）}
+        applied: {type: integer, description: 实际写入数（dry-run 恒 0）}
+        changed: {type: boolean, description: 恒等于 `applied > 0`}
+        skipped_counts:
+          type: object
+          description: 按跳过原因的计数（空集给 `{}`）
+          additionalProperties: {type: integer}
+        skipped:
+          type: array
+          items:
+            type: object
+            required: [issue_id, project_id, status, current_policy_key, reason]
+            properties:
+              issue_id: {type: string}
+              project_id: {type: string}
+              status: {type: string}
+              current_policy_key: {type: string}
+              reason:
+                type: string
+                enum: [archived, already_on_target_policy, status_not_in_target_policy]
+        items:
+          type: array
+          items:
+            type: object
+            required: [issue_id, project_id, status, from_policy_key, to_policy_key, revision]
+            properties:
+              issue_id: {type: string}
+              project_id: {type: string}
+              status: {type: string}
+              from_policy_key: {type: string}
+              to_policy_key: {type: string}
+              revision: {type: integer, description: 写入后的 Issue revision（dry-run 为当前值）}
+
     WorkflowRolePresetInput:
       type: object
       additionalProperties: false
@@ -13526,6 +13681,7 @@ components:
         binding: {$ref: "#/components/schemas/ProjectWorkflowBinding"}
         revision: {type: integer}
         changed: {type: boolean}
+        existing_issues: {$ref: "#/components/schemas/WorkflowBindingDrift"}
 
     # 0.6.0 · #419 · 项目 × 全局自定义 Issue 角色的启用选择
     ProjectRoleSelection:
