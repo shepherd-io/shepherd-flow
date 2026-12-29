@@ -25,6 +25,20 @@ Design: docs/design/flute-adapter.md（本仓适配器侧实现，§3.1–§3.5�
 ⚠️ 状态是**进程内、回合级**的：一轮 = 一条入站消息被网关处理的那一段
 （flute 入站回调串行 ⇒ 同一进程内**牧笛**回合不重叠；跨通道见下）。
 
+## 声明的持久性（GitHub #306 · 中断回合的收尾补投）
+
+回合边界前进程被 SIGTERM / 硬杀时，模块级声明表会随进程消失 ⇒ 对端永远等不到
+回执，新进程的可见面也是空的。**声明是持久意图**：网关的回合上下文绑定了本轮
+``turn_id`` / ``profile_id`` / ``runtime.db``（:func:`bind_turn`）时，
+:func:`declare_closure` 额外把**最后一次声明**写进 ``runtime.db`` 的
+``flute_closure_outbox`` 表（:class:`ClosureOutbox`，按 ``(profile, 规范对端键,
+会话)`` 唯一，与内存声明表同键同语义）。回合边界写出成功 ⇒ 行标 ``delivered``；
+没写成就保持 ``pending`` + 记一次失败。启动时
+:func:`replay_pending_closures` 对**回合被标为 ``interrupted``** 的 ``pending``
+行用**同一把** :func:`stable_msg_id` 幂等补投（服务端同键只处理一次，重投安全）。
+旧库/旧行兼容：表是纯增量（``CREATE TABLE IF NOT EXISTS``），没有 outbox 行的
+旧中断回合不受影响；无回合绑定（单测 / 非网关调用）时纯内存行为逐字不变。
+
 ## 声明的有效范围 = 声明者所在回合（投递归属的前提）
 
 收尾只有一个写者：**牧笛回合的回合边界**（``run_feishu._on_flute_message`` 的
@@ -67,7 +81,10 @@ Hermes v4.7 §①「会话键带 `conversation_id`」在本仓的落点：出站
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
+import os
+import sqlite3
 import threading
 import time
 from typing import Any, Awaitable, Callable, Optional
@@ -130,6 +147,273 @@ _round_open: dict[tuple, dict] = {}
 _written: set[tuple] = set()
 _awaiting: dict[tuple, dict] = {}
 _unclosed: dict[tuple, dict] = {}
+
+#: 声明的持久 outbox（runtime.db）· Durable declaration outbox.
+#: 一行 = 一个 (profile, 规范对端键, 会话) 的**最后一次**声明，与内存声明表同键同语义。
+#: 网关在回合开始把 ``(turn_id, profile_id, db_path)`` 绑定到上下文
+#: （:func:`bind_turn`）⇒ `declare_closure` 才落库；没有绑定（单测 / 非网关调用）时
+#: 纯内存行为逐字不变。
+_TURN_BINDING: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "flute_closure_turn_binding", default=None
+)
+
+#: 启动补投的最大尝试次数（超限 ⇒ ``abandoned``，留痕并进未闭合可见面）· Max replay attempts.
+OUTBOX_MAX_ATTEMPTS = 5
+
+#: 已终结 outbox 行保留时长（天）· Retention for delivered/abandoned rows.
+OUTBOX_RETENTION_DAYS = 7
+
+#: runtime.db 表 DDL · Single source of truth (mirrored by migrations-runtime/037).
+CLOSURE_OUTBOX_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS flute_closure_outbox (
+        profile_id       TEXT NOT NULL DEFAULT '',
+        peer_key         TEXT NOT NULL,
+        conversation_id  TEXT NOT NULL DEFAULT '',
+        target           TEXT NOT NULL DEFAULT '',
+        closure_type     TEXT NOT NULL DEFAULT 'deliver',
+        body             TEXT NOT NULL DEFAULT '',
+        story_id         TEXT NOT NULL DEFAULT '',
+        msg_id           TEXT NOT NULL DEFAULT '',
+        turn_id          TEXT NOT NULL DEFAULT '',
+        status           TEXT NOT NULL DEFAULT 'pending',
+        attempts         INTEGER NOT NULL DEFAULT 0,
+        last_error       TEXT NOT NULL DEFAULT '',
+        created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+        updated_at       TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+        delivered_at     TEXT,
+        PRIMARY KEY (profile_id, peer_key, conversation_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_flute_closure_outbox_status "
+    "ON flute_closure_outbox(profile_id, status)",
+)
+
+
+def bind_turn(turn_id: str, *, db_path: str, profile_id: str):
+    """把本轮台账信息绑进回合上下文（返回 token，供 :func:`reset_turn`）· Bind a turn.
+
+    由网关在回合开始（``GatewayCore._process_for_profile``，拿到 ``turn_id`` 之后）
+    调用。绑定只对**本回合上下文**生效（ContextVar，随执行线程的 ``copy_context()``
+    交接）—— 并发的另一条通道覆盖不了本回合的归属。
+    """
+    record = {
+        "turn_id": _clean(turn_id),
+        "db_path": _clean(db_path),
+        "profile_id": _clean(profile_id),
+    }
+    return _TURN_BINDING.set(record if record["turn_id"] and record["db_path"] else None)
+
+
+def reset_turn(token) -> None:
+    """清掉本回合的台账绑定（与 :func:`bind_turn` 成对）· Reset the turn binding."""
+    try:
+        _TURN_BINDING.reset(token)
+    except ValueError:  # 已在别的上下文里复位过 —— 不炸
+        pass
+
+
+def _turn_binding() -> Optional[dict]:
+    return _TURN_BINDING.get()
+
+
+class ClosureOutbox:
+    """牧笛收尾声明的持久 outbox（``runtime.db`` · ``flute_closure_outbox``）.
+
+    正常路径：声明 → ``pending``；回合边界写出成功 → ``delivered``（失败 → ``attempts+1``）。
+    进程在边界前被杀 ⇒ 行留 ``pending``，启动时 :func:`replay_pending_closures`
+    只对**回合 ``interrupted``** 的行补投（同一把 ``msg_id``，服务端去重）。
+    """
+
+    def __init__(self, db_path: str):
+        self.db_path = os.path.expanduser(str(db_path or ""))
+        self._lock = threading.Lock()
+        self.ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=2.0)
+        conn.execute("PRAGMA busy_timeout=2000")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def ensure_schema(self) -> None:
+        if not self.db_path:
+            raise sqlite3.OperationalError("closure outbox: db_path is empty")
+        conn = self._connect()
+        try:
+            for statement in CLOSURE_OUTBOX_DDL:
+                conn.execute(statement)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def record_pending(
+        self,
+        *,
+        profile_id: str,
+        peer_key: str,
+        target: str,
+        conversation_id: str,
+        closure_type: str,
+        body: str,
+        story_id: str,
+        msg_id: str,
+        turn_id: str,
+    ) -> None:
+        """写入/覆盖一条声明（同键最后一次为准，重置 attempts / status）· Upsert pending."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO flute_closure_outbox ("
+                    " profile_id, peer_key, conversation_id, target, closure_type,"
+                    " body, story_id, msg_id, turn_id, status, attempts, last_error,"
+                    " created_at, updated_at, delivered_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, '',"
+                    " datetime('now','localtime'), datetime('now','localtime'), NULL) "
+                    "ON CONFLICT(profile_id, peer_key, conversation_id) DO UPDATE SET "
+                    " target=excluded.target, closure_type=excluded.closure_type,"
+                    " body=excluded.body, story_id=excluded.story_id,"
+                    " msg_id=excluded.msg_id, turn_id=excluded.turn_id,"
+                    " status='pending', attempts=0, last_error='',"
+                    " updated_at=datetime('now','localtime'), delivered_at=NULL",
+                    (
+                        str(profile_id or ""), str(peer_key or ""),
+                        str(conversation_id or ""), str(target or ""),
+                        str(closure_type or ""), str(body or ""), str(story_id or ""),
+                        str(msg_id or ""), str(turn_id or ""),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def mark_delivered(
+        self, *, profile_id: str, peer_key: str, conversation_id: str, msg_id: str
+    ) -> bool:
+        """写出成功：只有当行仍是**这把 msg_id** 时才标 ``delivered``（防陈旧覆盖新声明）."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE flute_closure_outbox SET status = 'delivered',"
+                    " last_error = '', updated_at = datetime('now','localtime'),"
+                    " delivered_at = datetime('now','localtime') "
+                    "WHERE profile_id = ? AND peer_key = ? AND conversation_id = ? "
+                    "AND msg_id = ? AND status = 'pending'",
+                    (str(profile_id or ""), str(peer_key or ""),
+                     str(conversation_id or ""), str(msg_id or "")),
+                )
+                conn.commit()
+                return bool(cur.rowcount)
+            finally:
+                conn.close()
+
+    def note_failure(
+        self,
+        *,
+        profile_id: str,
+        peer_key: str,
+        conversation_id: str,
+        msg_id: str,
+        error: str,
+        max_attempts: Optional[int] = None,
+    ) -> dict:
+        """一次写出失败：``attempts+1`` ＋ 记下错误；达到上限则标 ``abandoned``.
+
+        Returns: ``{"attempts": int, "status": str}``（找不到/不匹配 ⇒ ``attempts=0``）。
+        """
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE flute_closure_outbox SET attempts = attempts + 1,"
+                    " last_error = ?, updated_at = datetime('now','localtime') "
+                    "WHERE profile_id = ? AND peer_key = ? AND conversation_id = ? "
+                    "AND msg_id = ? AND status = 'pending'",
+                    (
+                        str(error or "")[:500], str(profile_id or ""),
+                        str(peer_key or ""), str(conversation_id or ""),
+                        str(msg_id or ""),
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT attempts, status FROM flute_closure_outbox "
+                    "WHERE profile_id = ? AND peer_key = ? AND conversation_id = ? "
+                    "AND msg_id = ?",
+                    (str(profile_id or ""), str(peer_key or ""),
+                     str(conversation_id or ""), str(msg_id or "")),
+                ).fetchone()
+                attempts = int(row["attempts"]) if row else 0
+                status = str(row["status"]) if row else ""
+                if (
+                    row is not None
+                    and max_attempts is not None
+                    and attempts >= int(max_attempts)
+                    and status == "pending"
+                ):
+                    conn.execute(
+                        "UPDATE flute_closure_outbox SET status = 'abandoned',"
+                        " updated_at = datetime('now','localtime') "
+                        "WHERE profile_id = ? AND peer_key = ? AND conversation_id = ? "
+                        "AND msg_id = ?",
+                        (str(profile_id or ""), str(peer_key or ""),
+                         str(conversation_id or ""), str(msg_id or "")),
+                    )
+                    status = "abandoned"
+                conn.commit()
+                return {"attempts": attempts, "status": status}
+            finally:
+                conn.close()
+
+    def mark_abandoned(
+        self, *, profile_id: str, peer_key: str, conversation_id: str, msg_id: str
+    ) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE flute_closure_outbox SET status = 'abandoned',"
+                    " updated_at = datetime('now','localtime') "
+                    "WHERE profile_id = ? AND peer_key = ? AND conversation_id = ? "
+                    "AND msg_id = ? AND status = 'pending'",
+                    (str(profile_id or ""), str(peer_key or ""),
+                     str(conversation_id or ""), str(msg_id or "")),
+                )
+                conn.commit()
+                return bool(cur.rowcount)
+            finally:
+                conn.close()
+
+    def pending_for_interrupted_turns(self, profile_id: str) -> list[dict]:
+        """本 profile 的 ``pending`` 声明，且其回合是 ``interrupted``（或行已不存在）."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT o.* FROM flute_closure_outbox o "
+                "LEFT JOIN turn_journal t ON t.turn_id = o.turn_id "
+                "WHERE o.profile_id = ? AND o.status = 'pending' "
+                "AND (t.turn_id IS NULL OR t.status = 'interrupted') "
+                "ORDER BY o.rowid",
+                (str(profile_id or ""),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def prune(self, retention_days: int = OUTBOX_RETENTION_DAYS) -> int:
+        """清掉已终结（delivered / abandoned）的陈旧行 · Housekeeping."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM flute_closure_outbox "
+                    "WHERE status IN ('delivered', 'abandoned') AND updated_at < "
+                    "datetime('now','localtime', ?)",
+                    (f"-{int(retention_days)} days",),
+                )
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
 
 
 def _now() -> float:
@@ -493,6 +777,15 @@ def declare_closure(
     key = _state_key(target, conv)
     if not key[0]:
         raise ValueError("target 不能为空（收尾要有目标会话）")
+    binding = _turn_binding()
+    persist = None
+    if binding:
+        persist = {
+            "db_path": binding["db_path"],
+            "profile_id": binding["profile_id"],
+            "turn_id": binding["turn_id"],
+            "peer_key": key[0],
+        }
     with _LOCK:
         # 「每目标至多一条」在 F7 之后判据变成「每**会话**至多一条」—— 同一对端
         # 两路会话各有各的收尾，互相不覆盖（旧口径会把第一路的声明顶掉）。
@@ -510,8 +803,13 @@ def declare_closure(
             "declarations": count,
             "since": _now(),
         }
+        if persist is not None:
+            # 私有台账信息：回合边界写出时据此更新 outbox（不出现在给模型看的字段里）。
+            record["_persist"] = persist
         _declarations[key] = record
-        return dict(record)
+    if persist is not None:
+        _persist_declaration(record)
+    return dict(record)
 
 
 def pending_declarations() -> list[dict]:
@@ -644,6 +942,73 @@ def _result_ok(result: Any) -> tuple[bool, str]:
     return bool(getattr(result, "success", False)), str(getattr(result, "error", "") or "")
 
 
+def _persist_declaration(record: dict) -> None:
+    """把一条声明写进 outbox（失败只留痕，不挡声明生效）· Persist a pending declaration."""
+    info = record.get("_persist") or {}
+    if not info:
+        return
+    try:
+        ClosureOutbox(info["db_path"]).record_pending(
+            profile_id=info["profile_id"],
+            peer_key=info["peer_key"],
+            target=record.get("target", ""),
+            conversation_id=record.get("conversation_id", ""),
+            closure_type=record.get("closure_type", ""),
+            body=record.get("body", ""),
+            story_id=record.get("story_id", ""),
+            msg_id=record.get("msg_id", ""),
+            turn_id=info["turn_id"],
+        )
+    except Exception as exc:  # noqa: BLE001 - 落库失败不改变内存里的声明
+        print(
+            f"[flute-closure] ⚠️ 收尾声明落库失败（内存声明照旧成立；本回合被中断将无法补投）: "
+            f"{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+
+
+def _persist_outcome(record: dict, *, ok: bool, error: str) -> None:
+    """回合边界写出的结局回写 outbox（成功 ⇒ delivered；失败 ⇒ attempts+1）· Write back."""
+    info = record.get("_persist") or {}
+    if not info:
+        return
+    try:
+        outbox = ClosureOutbox(info["db_path"])
+        kwargs = {
+            "profile_id": info["profile_id"],
+            "peer_key": info["peer_key"],
+            "conversation_id": record.get("conversation_id", ""),
+            "msg_id": record.get("msg_id", ""),
+        }
+        if ok:
+            outbox.mark_delivered(**kwargs)
+        else:
+            outbox.note_failure(**kwargs, error=error or "delivery failed")
+    except Exception as exc:  # noqa: BLE001 - 状态回写失败不改变本轮投递结局
+        print(
+            f"[flute-closure] ⚠️ 收尾声明状态回写 outbox 失败（内存结局照旧）: "
+            f"{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+
+
+def _note_unclosed(key: tuple, reason: str) -> None:
+    """把会话放回未闭合可见面（补投失败时让下一回合看得见）· Mark visible unclosed."""
+    with _LOCK:
+        _unclosed[key] = {
+            "target": key[0],
+            "conversation_id": key[1],
+            "since": _now(),
+            "reason": reason,
+        }
+
+
+def _clear_unclosed(key: tuple) -> None:
+    with _LOCK:
+        _unclosed.pop(key, None)
+        _awaiting.pop(key, None)
+
+
 async def write_declared_closures(
     deliver: Callable[[dict], Awaitable[Any]],
 ) -> list[dict]:
@@ -673,6 +1038,7 @@ async def write_declared_closures(
             ok, error = False, f"{type(exc).__name__}: {exc}"
         if ok:
             mark_written(record["target"], conversation_id=record["conversation_id"])
+            _persist_outcome(record, ok=True, error="")
             print(
                 f"[flute-closure] 收尾已写出 type={record['closure_type']} "
                 f"→ {record['target']} msg_id={record['msg_id']} "
@@ -680,6 +1046,7 @@ async def write_declared_closures(
                 flush=True,
             )
         else:
+            _persist_outcome(record, ok=False, error=error or "delivery failed")
             print(
                 f"[flute-closure] ⛔ 收尾写出失败（**不标已写**，会话仍未闭合）"
                 f" type={record['closure_type']} → {record['target']} "
@@ -687,6 +1054,123 @@ async def write_declared_closures(
                 flush=True,
             )
         outcomes.append({**record, "ok": ok, "error": error})
+    return outcomes
+
+
+# ── 启动补投 · Replay after restart (GitHub #306) ─────────────────────
+
+async def replay_pending_closures(
+    deliver: Callable[[dict], Awaitable[Any]],
+    *,
+    db_path: str,
+    profile_id: str,
+    max_attempts: int = OUTBOX_MAX_ATTEMPTS,
+) -> list[dict]:
+    """启动时补投「被中断回合」里已声明但没写出的收尾 · Replay interrupted closures.
+
+    判据（逐条）:
+
+      - **只补 ``interrupted`` 回合**：outbox 行经 ``turn_journal`` 关联到本轮
+        ``turn_id``；``completed`` 的行属于「边界已跑过」的历史，不重放；
+        ``in_flight`` 的行由既有启动对账（GitHub #301 作用域 + 陈旧窗口）决定
+        何时标 ``interrupted``。
+      - **同一把幂等键**：补投沿用 outbox 里存的 ``msg_id``（= :func:`stable_msg_id`），
+        与回合边界写出时的那一把**逐字相同** ⇒ 服务端同键只处理一次，重投安全。
+      - **重试有界**：每次补投失败 ⇒ ``attempts+1`` + 记 ``last_error``，行留
+        ``pending``（下次启动再试）；达到 ``max_attempts`` ⇒ ``abandoned``，
+        会话进**未闭合可见面**（下一回合模型看得见「还欠一条收尾」）。
+      - **成功即闭合**：写成功 ⇒ ``delivered``，从可见面撤下；再跑一次不会重复发。
+
+    Args:
+        deliver: 与回合边界同一个异步出口（本仓 = ``_deliver_out_async``，带
+            ``platform_payload`` 的协议事实）。
+        db_path: ``runtime.db`` 路径（outbox 表所在库）。
+        profile_id: 本进程负责的 profile（共享 runtime.db 时只补自己的行）。
+        max_attempts: 补投次数上限。
+
+    Returns:
+        每行一条结果 ``{...声明, ok, error}``（供留痕与测试断言）。
+    """
+    profile = _clean(profile_id)
+    if not db_path or not profile:
+        return []
+    outbox = ClosureOutbox(db_path)
+    try:
+        outbox.prune()
+    except sqlite3.Error:
+        pass
+    outcomes: list[dict] = []
+    for row in outbox.pending_for_interrupted_turns(profile):
+        conv = str(row.get("conversation_id") or "")
+        peer_key = str(row.get("peer_key") or "")
+        msg_id = str(row.get("msg_id") or "")
+        key = (peer_key, conv)
+        record = {
+            "target": str(row.get("target") or ""),
+            "closure_type": str(row.get("closure_type") or ""),
+            "body": str(row.get("body") or ""),
+            "conversation_id": conv,
+            "story_id": str(row.get("story_id") or ""),
+            "msg_id": msg_id,
+            "declarations": 1,
+            "since": _now(),
+            "replayed": True,
+        }
+        attempts = int(row.get("attempts") or 0)
+        if attempts >= int(max_attempts):
+            outbox.mark_abandoned(
+                profile_id=profile, peer_key=peer_key,
+                conversation_id=conv, msg_id=msg_id,
+            )
+            _note_unclosed(key, "replay-abandoned")
+            print(
+                f"[flute-closure] ⛔ 启动补投放弃（{attempts}/{max_attempts} 次均失败）"
+                f" type={record['closure_type']} → {record['target']} msg_id={msg_id}"
+                f" conv={conv or '-'}",
+                flush=True,
+            )
+            outcomes.append({
+                **record, "ok": False,
+                "error": str(row.get("last_error") or "max attempts reached"),
+                "attempts": attempts, "status": "abandoned",
+            })
+            continue
+        try:
+            result = await deliver(record)
+            ok, error = _result_ok(result)
+        except Exception as exc:  # noqa: BLE001 - 单条补投炸了不影响其余
+            ok, error = False, f"{type(exc).__name__}: {exc}"
+        if ok:
+            outbox.mark_delivered(
+                profile_id=profile, peer_key=peer_key,
+                conversation_id=conv, msg_id=msg_id,
+            )
+            _clear_unclosed(key)
+            print(
+                f"[flute-closure] ♻️ 启动补投成功：被中断回合的收尾已写出"
+                f" type={record['closure_type']} → {record['target']} msg_id={msg_id}"
+                f" conv={conv or '-'}",
+                flush=True,
+            )
+            outcomes.append({**record, "ok": True, "error": ""})
+            continue
+        state = outbox.note_failure(
+            profile_id=profile, peer_key=peer_key, conversation_id=conv,
+            msg_id=msg_id, error=error or "delivery failed",
+            max_attempts=max_attempts,
+        )
+        _note_unclosed(key, "replay-failed")
+        print(
+            f"[flute-closure] ⛔ 启动补投失败（会话仍未闭合，留在未闭合可见面）"
+            f" type={record['closure_type']} → {record['target']} msg_id={msg_id}"
+            f" attempts={state['attempts']}/{max_attempts} status={state['status']}"
+            f" error={error or 'delivery failed'}",
+            flush=True,
+        )
+        outcomes.append({
+            **record, "ok": False, "error": error,
+            "attempts": state["attempts"], "status": state["status"],
+        })
     return outcomes
 
 
@@ -743,4 +1227,5 @@ def reset_state() -> None:
         _written.clear()
         _awaiting.clear()
         _unclosed.clear()
+    _TURN_BINDING.set(None)
     _end_round_inbound()
