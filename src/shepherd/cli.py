@@ -1163,6 +1163,45 @@ def _parse_args():
         "--json", dest="as_json", action="store_true", help="以 JSON 输出读面 · JSON output"
     )
 
+    # audit subcommand —— 拒绝审计的本地运维入口（0.8.2 · #541）。
+    # 设计 · Design: docs/design/issue-assigned-and-request-audit.md §2.5 / §10。
+    # 只读写 ``api_audit.db``（**不碰 flow.db、不碰 HTTP**）：``list`` 是本机维护者
+    # 的直查面（等价剪枝掉权限校验的读接口；权限只由能登本机的运维身份隐含），
+    # ``prune`` 是显式清理（进程内也会每 200 次写自动 prune 一次）。
+    audit_parser = subparsers.add_parser(
+        "audit", help="拒绝审计运维（rejections list|prune）· Rejection audit"
+    )
+    audit_sub = audit_parser.add_subparsers(dest="audit_action")
+    audit_rej = audit_sub.add_parser(
+        "rejections", help="业务 4xx 拒绝记录（api_rejections）· Business-4xx rejections"
+    )
+    rej_sub = audit_rej.add_subparsers(dest="rejections_action")
+    rej_list = rej_sub.add_parser("list", help="按项目 / 时间 / 拒绝码查询")
+    rej_list.add_argument("--project", default="", help="项目 id（缺省全项目）· Project id")
+    rej_list.add_argument(
+        "--since", default="", help="起始：epoch ms 或 7d / 12h（缺省 7d）· Since"
+    )
+    rej_list.add_argument("--until", default="", help="结束：epoch ms（缺省不限）· Until")
+    rej_list.add_argument("--code", default="", help="拒绝码精确过滤 · Rejection code")
+    rej_list.add_argument(
+        "--request-id", dest="request_id", default="", help="请求号精确过滤 · Request id"
+    )
+    rej_list.add_argument("--cursor", default="", help="续页游标 · Cursor")
+    rej_list.add_argument("--limit", type=int, default=50, help="最多条数（1–200）· Limit")
+    rej_list.add_argument(
+        "--json", dest="as_json", action="store_true", help="以 JSON 输出 · JSON"
+    )
+    rej_prune = rej_sub.add_parser("prune", help="清理过期 / 超上限的行")
+    rej_prune.add_argument(
+        "--days", type=int, default=None, help="TTL 天数（1–90，缺省 14 / env）· TTL days"
+    )
+    rej_prune.add_argument(
+        "--max-rows", dest="max_rows", type=int, default=None, help="行数上限（缺省 100000）"
+    )
+    rej_prune.add_argument(
+        "--json", dest="as_json", action="store_true", help="以 JSON 输出 · JSON"
+    )
+
     # learning subcommand —— 证据化学习提案的本地运维入口（0.8.0 · #134 · M5）。
     # 设计 · Design: docs/design/learning-review-evidence.md §9.4。
     # 只有本地库（memory.db）读写，**不碰 HTTP**、不写任何记忆 / 技能 / KB：
@@ -4746,6 +4785,96 @@ def _handle_approval(args) -> int:
         return 1
 
 
+def _parse_audit_time(raw: str, *, now_ms: int) -> int | None:
+    """``--since`` / ``--until``：epoch ms 整数，或 ``12h`` / ``7d`` 相对当前时刻。"""
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    if text[:-1].isdigit() and text[-1] in {"h", "d"}:
+        unit = 3_600_000 if text[-1] == "h" else 86_400_000
+        return max(0, int(now_ms) - int(text[:-1]) * unit)
+    if text.isdigit():
+        return int(text)
+    raise ValueError(raw)
+
+
+def _handle_audit(args) -> int:
+    """``shepherd audit rejections list|prune`` —— 拒绝审计本地入口（0.8.2 · #541）。
+
+    只读写 ``api_audit.db``（**不碰 flow.db、不碰 HTTP**）：
+
+    - ``list [--project P] [--since 7d] [--until MS] [--code C] [--request-id R]
+      [--cursor C] [--limit N] [--json]``
+      按 ``occurred_at_ms DESC, id DESC`` 列拒绝行（缺省看最近 7 天；``--project``
+      缺省全项目）。库 / 表不存在 ⇒ 空列表（不建库）。
+    - ``prune [--days N] [--max-rows M] [--json]``
+      显式清理：先删过 TTL 的，再删超行上限的最旧行。
+
+    退出码 · Exit codes: 0 成功 / 2 参数非法。
+    """
+    import time as _time
+
+    from .api import audit as audit_sink
+
+    action = getattr(args, "audit_action", None)
+    sub = getattr(args, "rejections_action", None)
+    if action != "rejections" or sub not in {"list", "prune"}:
+        print("Error: usage: shepherd audit rejections {list|prune} ...", file=sys.stderr)
+        return 2
+    if sub == "list":
+        now_ms = int(_time.time() * 1000)
+        try:
+            since = _parse_audit_time(args.since, now_ms=now_ms)
+            until = _parse_audit_time(args.until, now_ms=now_ms)
+        except ValueError:
+            print(
+                "Error: [invalid_argument] --since/--until 需为 epoch ms 整数或 7d / 12h",
+                file=sys.stderr,
+            )
+            return 2
+        if since is None:
+            since = now_ms - audit_sink.REJECTION_READ_SINCE_DAYS * 86_400_000
+        if until is not None and since > until:
+            print("Error: [invalid_argument] --since 晚于 --until", file=sys.stderr)
+            return 2
+        payload = audit_sink.list_rejections(
+            project_id=(args.project or "").strip(),
+            since_ms=since,
+            until_ms=until,
+            code=(args.code or "").strip(),
+            request_id=(args.request_id or "").strip(),
+            cursor=(args.cursor or "").strip(),
+            limit=int(args.limit),
+        )
+        if getattr(args, "as_json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        items = payload["items"]
+        if not items:
+            print("(no rejections)")
+            return 0
+        for item in items:
+            print(
+                f"{item['occurred_at_ms']}  {item['response_status']} {item['code']}  "
+                f"{item['method']} {item['endpoint']}  actor={item['actor_uid']}  "
+                f"project={item['project_id']}  "
+                f"resource={item['resource_type']}:{item['resource_id']}  "
+                f"req={item['request_id']}"
+            )
+        if payload.get("next_cursor"):
+            print(f"next_cursor: {payload['next_cursor']}")
+        return 0
+    result = audit_sink.prune_rejections(days=args.days, max_rows=args.max_rows)
+    if getattr(args, "as_json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"pruned: deleted_by_age={result['deleted_by_age']} "
+            f"deleted_by_rows={result['deleted_by_rows']} remaining={result['remaining']}"
+        )
+    return 0
+
+
 def _handle_learning(args) -> int:
     """``shepherd learning proposals …`` —— 证据化学习提案的本地运维入口。
 
@@ -4989,6 +5118,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_approval(args)
     if args.command == "learning":
         return _handle_learning(args)
+    if args.command == "audit":
+        return _handle_audit(args)
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli

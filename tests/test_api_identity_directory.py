@@ -358,8 +358,8 @@ def test_contract_ledger_has_the_directory_operation():
     assert operation in app_module.routed_operations()
     assert operation not in app_module.pending_operations()
     assert operation not in app_module.implemented_write_operations()
-    # 契约操作总数 195 → 196
-    assert len(app_module.contract_operations()) == 196
+    # 契约操作总数 196 → 197（0.8.2 · #541 新增 GET /v1/projects/{projectId}/audit/rejections）
+    assert len(app_module.contract_operations()) == 197
 
     document = yaml.safe_load(app_module.contract_path().read_text(encoding="utf-8"))
     spec = document["paths"][ROUTE]["get"]

@@ -2212,6 +2212,77 @@ paths:
         "400": {$ref: "#/components/responses/BadRequest"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /v1/projects/{projectId}/audit/rejections:
+    get:
+      tags: [read]
+      summary: 项目内的业务 4xx 拒绝（拒绝审计读面；maintainer+）
+      description: >-
+        列出项目内**已认证写请求**被业务规则拒绝的 4xx 记录（`api_rejections`，
+        落在 `api_audit.db`——与 `domain_events` 里记身份 / 角色族的 `write.denied` /
+        `read.denied` 分开：那两族不进本表，**无重复**）。闭集：400 / 403 / 404 /
+        409 / 412 / 415 / 422；不记 401、未路由 404/405、5xx、读请求 4xx。每条 =
+        列 + `details` 对象（白名单标量：`reason` / `field` / `expected_revision` /
+        `current_revision` / `current_fence` / `task_id` / `issue_id` / `allowed` /
+        `hint`；不含请求体 / 凭据 / 响应体）。`endpoint` 是路由模板（不含真实 id），
+        `resource_id` 才放具体 id；`request_id` 与错误信封里的 `X-Request-Id` 逐字
+        相等（用它反查「为什么被拒」）。
+
+        权限为项目 **maintainer / owner**（`audit:read`）：非成员 / 项目不存在 ⇒
+        404 `project_not_found`（不泄露存在性）；成员但角色不足 ⇒ 403
+        `forbidden_role`；两者都落 `read.denied`。查询参数闭集（未知参数 400
+        `invalid_argument`，`offset` 400 `offset_not_supported`）：`since`（epoch ms，
+        缺省 `now - 7d`）、`until`、`code`、`actor_uid`、`resource_type`、
+        `resource_id`、`request_id`、`cursor`、`limit`（缺省 50、上限 200，超限收敛）。
+        `since > until` ⇒ 400 `invalid_argument`。排序 `occurred_at_ms DESC,
+        id DESC`，keyset 游标 scope 绑定项目与全部过滤条件（跨项目 / 换过滤复用
+        游标 ⇒ 400 `invalid_cursor`）。保留：TTL 默认 14 天（可配 1–90）+ 10 万行
+        上限（风暴下保留窗口自然缩短）。读连接只读打开 `api_audit.db`；库 / 表
+        不存在 ⇒ 200 + 空 items（不建库）。
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: since
+          in: query
+          description: 起始时间（epoch ms，含）；缺省 `now - 7d`
+          schema: {type: integer, minimum: 0}
+        - name: until
+          in: query
+          description: 结束时间（epoch ms，含）；缺省不限；`since > until` ⇒ 400
+          schema: {type: integer, minimum: 0}
+        - name: code
+          in: query
+          description: 拒绝码精确过滤（如 `already_claimed` / `version_conflict`）
+          schema: {type: string}
+        - name: actor_uid
+          in: query
+          description: 真实操作者 uid 精确过滤
+          schema: {type: string}
+        - name: resource_type
+          in: query
+          description: 资源类型精确过滤（task / issue / delivery / project …）
+          schema: {type: string}
+        - name: resource_id
+          in: query
+          description: 资源 id 精确过滤
+          schema: {type: string}
+        - name: request_id
+          in: query
+          description: 请求号精确过滤（与错误信封里的 `X-Request-Id` 逐字相等）
+          schema: {type: string}
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RejectionPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /v1/projects/{projectId}/subscriptions:
     get:
       tags: [read]
@@ -11275,6 +11346,38 @@ components:
           type: array
           items: {$ref: "#/components/schemas/Event"}
         next_after: {type: integer}
+
+    Rejection:
+      type: object
+      description: >-
+        一条业务 4xx 拒绝（`api_rejections` 行 + 解析后的 `details` 对象；不含请求体 /
+        凭据 / 响应体）。`endpoint` 是路由模板，`resource_id` 是具体资源 id。
+      properties:
+        id: {type: integer}
+        occurred_at_ms: {type: integer}
+        request_id: {type: string}
+        method: {type: string}
+        endpoint: {type: string}
+        operation: {type: string}
+        actor_uid: {type: string}
+        actor_agent: {type: string}
+        project_id: {type: string}
+        resource_type: {type: string}
+        resource_id: {type: string}
+        response_status: {type: integer}
+        code: {type: string}
+        level: {type: string}
+        details: {type: object, additionalProperties: true}
+
+    RejectionPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Rejection"}
+        next_cursor:
+          type: [string, "null"]
 
     TaskExecutionSummary:
       type: object

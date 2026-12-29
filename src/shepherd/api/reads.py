@@ -56,6 +56,9 @@ ACTION_ISSUE_READ = "issue:read"
 ACTION_VERSION_READ = "version:read"
 #: 0.7.2 · 迁移 070 · Sprint 读（§8.7）：与 version:read 同档（reporter 及以上）
 ACTION_SPRINT_READ = "sprint:read"
+#: 0.8.2 · #541 · 拒绝审计读面（``GET /v1/projects/{projectId}/audit/rejections``）：
+#: 维护者档（maintainer / owner），developer / reporter 不足。
+ACTION_AUDIT_READ = "audit:read"
 ACTION_STORY_READ = ACTION_ISSUE_READ  # 兼容别名（deprecated）
 
 
@@ -3381,6 +3384,7 @@ __all__ = [
     "ACTION_PROJECT_READ",
     "ACTION_STORY_READ",
     "ACTION_ISSUE_READ",
+    "ACTION_AUDIT_READ",
     "authorized_project_ids",
     "decode_keyset",
     "get_agent_branch",

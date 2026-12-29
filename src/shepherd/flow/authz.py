@@ -107,6 +107,9 @@ ACTION_MIN_ROLE: dict[str, str] = {
     "issue:qa_own": "developer",
     # maintainer
     "task:read": "maintainer",
+    # 0.8.2 · #541 · 拒绝审计读面：与派发 / 验收同档（maintainer / owner）——
+    # 账本里有 uid 与业务冲突细节，比「看板」更敏感，只给管理面角色。
+    "audit:read": "maintainer",
     "task:dispatch": "maintainer",
     # Issue 负责人：与派发同档（换人 = 调度动作，不是编辑内容）
     "issue:assign": "maintainer",

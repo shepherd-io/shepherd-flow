@@ -1564,5 +1564,77 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8767/ready     # 期�
 python -m compileall -q src
 pytest tests/test_mcp_client_e2e.py tests/test_mcp_client_transports.py \
        tests/test_mcp_client_oauth.py tests/test_config_facts_table.py -q
+bash scripts/check-docs.sh . 
+```
+
+---
+
+## 12. 拒绝审计（0.8.2 · #541）：`api_rejections` 表与读面
+
+> 设计 · Design: `docs/design/issue-assigned-and-request-audit.md` §2.3–§2.7。
+
+### 12.1 两张表、两种生命周期（同一个 `api_audit.db`）
+
+- `domain_events`（既有，**未改**）：身份 / 角色族拒绝（`write.denied` / `read.denied`，
+  404 `project_hidden` / 403 `forbidden_role` 等），带 `trg_de_no_update` /
+  `trg_de_no_delete`，**追加写、删不掉**。
+- `api_rejections`（新增）：**已认证写请求**被业务规则拒绝的 4xx（400 / 403 / 404 /
+  409 / 412 / 415 / 422），**不带** `audit_details.reason`（身份 / 角色族不进本表 ⇒ 无重复）。
+  不记 401、未路由 404/405、5xx、读请求 4xx。**没有 DELETE 触发器** —— 按 TTL / 行上限
+  清理是它的设计前提。
+- 库仍是 `SHEPHERD_API_AUDIT_DB`（缺省 `$SHEPHERD_HOME/api_audit.db`，0600）。**不写 flow.db**
+  —— 只读部署形态（API 用户只读 `flow.db`）下仍然工作。
+- 一行 = 列 + `details`（白名单标量：`reason` / `field` / `expected_revision` /
+  `current_revision` / `current_fence` / `task_id` / `issue_id` / `allowed` / `hint`；
+  序列化 > 1024 字符截断并加 `"truncated": true`）。**不存**请求体 / 凭据 / 响应体。
+  `endpoint` 是路由模板（如 `/v1/tasks/{taskId}/claims`），`resource_id` 才是具体 id。
+
+### 12.2 保留与清理
+
+- TTL：`SHEPHERD_API_AUDIT_REJECTION_TTL_DAYS`（默认 **14**，夹在 1–90）。
+- 行上限：`100_000`；超过时按 `id` 从旧到新删到 `≤` 上限（风暴下保留窗口自然缩短）。
+- 自动：写入路径每 200 次拒绝顺带 prune 一次（摊销在写里，不另起线程）。
+- 手动：
+
+```bash
+# 看最近 7 天（可 --project / --code / --request-id / --since / --until / --cursor / --limit）
+shepherd audit rejections list --project project-1a2b3c4d --json
+# 显式清理（缺省 --days 走 env / 14，--max-rows 缺省 100000）
+shepherd audit rejections prune --days 14 --max-rows 100000
+```
+
+### 12.3 读面（HTTP）
+
+`GET /v1/projects/{projectId}/audit/rejections` —— 项目 **maintainer / owner**
+（动作 `audit:read`，所需 scope `project:read`）：
+
+- 非成员 / 项目不存在 ⇒ 404 `project_not_found`（不泄露存在性）；成员但角色不足 ⇒
+  403 `forbidden_role`；两者都按读侧既有口径落 `read.denied`（`domain_events`）。
+- 参数（白名单，未知 400 `invalid_argument`，`offset` 400 `offset_not_supported`）：
+  `since`（epoch ms，缺省 `now - 7d`）、`until`、`code`、`actor_uid`、`resource_type`、
+  `resource_id`、`request_id`、`cursor`、`limit`（缺省 50、上限 200，超限收敛不报错）。
+  `since > until` ⇒ 400 `invalid_argument`。
+- 排序 `occurred_at_ms DESC, id DESC`；游标 scope 绑定项目与全部过滤条件（跨项目 /
+  换过滤复用游标 ⇒ 400 `invalid_cursor`）。
+- 读连接以 `mode=ro` 打开 `api_audit.db`；库 / 表不存在 ⇒ 200 + 空 `items`（不建库）。
+- 记 5xx 与读侧 4xx（`invalid_cursor` 等）留待后续版本（§2.10 后续池）。
+
+### 12.4 排障：用 `X-Request-Id` 反查
+
+业务 409（如 `already_claimed`）现在**有痕**：让调用方把错误信封里的 `request_id`
+（响应头 `X-Request-Id` 同值）报过来，然后：
+
+```bash
+shepherd audit rejections list --request-id <request_id> --json
+# 或维护者直接调读接口
+curl -sS "$BASE/v1/projects/$PROJECT_ID/audit/rejections?request_id=<request_id>" \
+     -H "Authorization: Bearer ***"
+```
+
+### 12.5 验证（定向，不跑全量）
+
+```bash
+pytest tests/test_api_write_denial_audit.py tests/test_api_audit_rejections.py \
+       tests/test_api_identity_directory.py tests/test_api_contract_conformance.py -q
 bash scripts/check-docs.sh .
 ```
