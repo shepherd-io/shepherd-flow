@@ -897,6 +897,36 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
    ```
 
+### 2.27 升级到 0.8.2
+
+0.8.2 是 0.8.1 之上的功能版本，六项变更：**业务 4xx 拒绝留痕**（#541，`api_audit.db` 新表 `api_rejections` 记已认证写请求的 400 / 403 / 404 / 409 / 412 / 415 / 422，TTL 14 天 / 10 万行上限，读面 `GET /v1/projects/{projectId}/audit/rejections` + 本地 CLI `shepherd audit rejections list|prune`，用 `X-Request-Id` 反查，详见本文 **§12**）；**cron 时间上限与可配置次数上限**（#521，任务级 `until` + `cron_jobs.base_until` + `cron_grants.previous_until` / `new_until` + 索引 `idx_cj_until`，到期 `status='disabled'` + `stop_reason='expired'`、含端点不补跑、先到先停、`renew kind=until` 走既有 P0 审批、`revoke` 重算，`cron show` 带 `until` / `estimated_stop_at` / `stop_basis`，新配置键 `tools.cron.max_runs_limit` 默认 60 取代模块常量）；**workflow 策略克隆与存量 Issue 重绑**（#511，`POST /v1/workflow/policies/{policyKey}/clone` 与 `POST /v1/workflow/policies/{policyKey}/rebind-issues`，`dry_run`、结构性不可迁跳过并报告、整批一个事务、逐项目 `workflow:manage`，本地 CLI `shepherd workflow policy clone|rebind-issues`）；**memory 读路径补丁**（#534 / #536，只读且调用者绑定的 `memory_search` 工具 `query` / `scope` / `tier` / `limit`，注入块截断时追加 `→ 用 memory_search(query=…) 检索` 指针句，`update_evidence()` 重置 `decay_started_at`）；**Issue 层 `assigned` 投影态**（#540，第 8 个内置状态 + 两条默认策略边 `start_assigned` / `resolve_assigned` + 两份回填，唯一投影写手 `_project_issue_status`，`?status=open` 不再包含它、`GET /v1/meta/status-semantics` 的 `SEMANTICS_VERSION` 为 `2026-12-29`）；以及 **失败回合单条友好提示**（#555，状态层 `StatusReporter.turn_failed` 为唯一 owner，飞书发一条本地化 markdown 提示并抑制响应回落，assistant 历史只落规范标记而不存原始 provider 异常）。**有 schema 增量（两个新迁移，无破坏性变更）**：runtime.db 新增 **038**（`038_cron_time_bounds.sql`，只加列与索引，无 backfill）、flow.db 新增 **073**（`073_issue_assigned_status.sql`，第 8 个内置状态 + 两条策略边 + 两条角色行 + 两份幂等回填）；flow latest **072 → 073**、runtime latest **037 → 038**，升级支持基线仍是 **043**（0.2.0）。新增 1 个配置键（`tools.cron.max_runs_limit`）、1 个环境变量（`SHEPHERD_API_AUDIT_REJECTION_TTL_DAYS`，默认 14）；不新增 Python 依赖；HTTP 契约 **196 → 199** 个操作（`info.version` 为 `0.8.2`，无新错误码 / 新权限档）。完整说明见 [releases/v0.8.2.md](releases/v0.8.2.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.8.0 = 072，0.8.1 = flow 072 / runtime 037，0.8.2 = flow **073** / runtime **038**。043 / 049 两个冻结快照 → latest 的路径仍由 PR 门禁 `migration-window` 验证；`schema_baseline` 与冻结快照零改动。
+2. **备份照旧。** 换包前备份 `flow.db`、`identity.db`、`memory.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚 = 停进程 → 换回 0.8.1 包与备份，WAL 文件一并处理）。#540 若要换回旧二进制，先跑设计文档 §1.6 的回滚 SQL（旧二进制遇 `assigned` 会报 `invalid_transition`）。
+3. **两个迁移，都是加列 / 加行。**
+   - **runtime 038（#521）：** `cron_jobs` 加 `until` / `base_until`，`cron_grants` 加 `previous_until` / `new_until`，加索引 `idx_cj_until` —— 无新表、无 `UPDATE`、无回填、无 CHECK。`runtime.db` 启动不跑 `MigrationRunner`：同一份 schema 由 `cron/storage.py::ensure_schema()` 幂等自愈（补列循环 + `IF NOT EXISTS` 建索引），存量任务 `until = NULL`（不限期 ⇒ 行为逐字不变）。
+   - **flow 073（#540）：** 第 8 个内置状态 `assigned` + 两条默认策略边 `start_assigned`（`assigned → in_progress`，effect `start`）/ `resolve_assigned`（`assigned → resolved`，effect `resolve`）+ 两条 `handler` 角色行 + 两份回填（`flow_tasks` 里 `status='open'` 且 `assignee` 非空的任务行扶正为 `assigned`；`issues` 里 `status='open'` 且存在 `assigned` 任务的行改 `assigned`，`revision + 1`、不发事件、不猜 `in_progress`）。seed 全 `INSERT OR IGNORE`、回填带 `WHERE status = 'open'` ⇒ 重跑幂等；运行时由 `flow/db.py::_ensure_issue_assigned_status()`（`schema_flags.issue_assigned_status_v1`）自愈。
+   - 没有要手跑的迁移步骤；换包重启即自愈。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.8.2`。
+5. **配置面：新增 1 个键（可不改）。** `tools.cron.max_runs_limit`（默认 **60**，`1..10000`，`reload: live`，`writable_by: human`）取代 `cron_tool.MAX_RUNS_LIMIT` 常量；被拒留痕的 TTL 是环境变量 `SHEPHERD_API_AUDIT_REJECTION_TTL_DAYS`（默认 14，夹在 1–90），不是配置键；无新 Python 依赖；`docs/design/configuration-facts.md` 已重新生成（`scripts/gen-config-table.py --check` 绿）。
+6. **新 API 面：3 个新操作（196 → 199），无新错误码 / 新权限档。** `GET /v1/projects/{projectId}/audit/rejections`（项目 maintainer / owner，既有 `audit:read`）、`POST /v1/workflow/policies/{policyKey}/clone`、`POST /v1/workflow/policies/{policyKey}/rebind-issues`（`workflow:manage`，重绑按项目逐个判）。`info.version` 为 `0.8.2`。
+7. **行为变化：**
+   - **拒绝留痕（#541）**：业务 4xx 不在 `domain_events` 留痕，现在进 `api_rejections`（读面见 §12）；身份 / 角色族拒绝仍只写 `write.denied`（无重复）；401、未路由 404/405、5xx、读侧 4xx 不记；响应体 / 响应头逐字不变，审计写失败不会把 4xx 变 500。
+   - **cron `until`（#521）**：设了 `until` 的任务过了 `now <= until` 这一刻就停成 `disabled` + `expired`（不补跑已逾期槽位，正在跑的那一轮跑完再停），并向归属人发一条 `final_status=cancelled` 的通知；Agent 侧 `update` 只能收紧（`until_raise_denied` / `until_clear_denied`），放宽 / 清除走人 CLI 或 `renew kind=until` 的 P0 审批；未设 `until` 的存量任务行为不变。
+   - **`assigned` 投影（#540）**：`?status=open` 的 Issue 列表不再包含「有已指派任务」的 Issue（用 `?status=assigned`）；按聚合投影的 Issue 状态在 claim / release / reassign 等事务里同步变化；看板列映射 / 过滤白名单 / 枚举要留出 `assigned` 这一格；`issue.status_projected` 事件会出现在 `project_events` 订阅里。
+   - **策略重绑（#511）**：每个被改 Issue 的 `revision + 1`，持旧 `If-Match` 的并发编辑者会拿到 409 `version_conflict`；绑定的变更仍**不**自动追溯存量 Issue，重绑是显式动作（先 `dry_run` 数数）。
+   - **memory 补丁（#534 / #536）**：`memory_search` 默认可见（与 `session_search` 同装配），可用 `capabilities.disabled_tools: ["memory_search"]` 关掉；注入块截断时多一句指针；`update_evidence()` 重置衰减钟。
+   - **失败提示（#555）**：模型调用失败后只发**一条**提示（分类话术 + 可行动建议 + 围栏代码块里的技术详情），不再同时出现 `(Agent error: …)` 回落；assistant 历史只写规范标记 `(Agent error: turn aborted; details were not kept)`，存量原始错误行**读时归一**、不改库；非飞书平台 / A2A 回合 / 发送失败仍走原回落。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.8.2；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   python3 scripts/adr.py check
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
