@@ -269,6 +269,18 @@ def _issue_lifecycle_select(conn: sqlite3.Connection) -> str:
     return ", ".join(parts)
 
 
+def _workflow_policy_key_select(conn: sqlite3.Connection) -> str:
+    """``issues.workflow_policy_key`` 的 SELECT 片段（老库缺列 ⇒ 常量 ``default``）。
+
+    0.8.3 · #510 M2：详情 / 列表投影的行也要带这一列 —— 门禁判定人模式按 Issue 行上的
+    策略 key 解析（``decider_modes_for_row``），缺列时回落到 ``default`` 而不是
+    拼几条 SQL 再查一遍。
+    """
+    if "workflow_policy_key" in guard.table_columns(conn, "issues"):
+        return " s.workflow_policy_key AS workflow_policy_key"
+    return " '' AS workflow_policy_key"
+
+
 def _issue_row(
     row: Any,
     primary_flow: dict[str, Any] | None = None,
@@ -458,6 +470,10 @@ def _gate_view_fields(
     ``gate_projection`` 在缺表时给空历史，``current_responsible`` 只读行上字段。
     """
     view = _gate_row_view(row)
+    if not str(view.get("workflow_policy_key") or "").strip():
+        # 0.8.3 · #510 M2：投影行没带 policy key（老 SELECT / 老调用方）⇒ 按库读一次；
+        # 判定人模式取决于 Issue 绑定的策略，缺这个键会静默回落成 independent。
+        view["workflow_policy_key"] = _workflow_policy_key_of(conn, issue_id)
     try:
         projection = issue_gate_store.gate_projection(conn, issue_id, view)
     except sqlite3.Error:  # pragma: no cover - 读面不因投影炸掉
@@ -1457,6 +1473,7 @@ def list_issues(
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.parent_issue_id AS parent_issue_id,"
         f"{_issue_lifecycle_select(conn)},"
+        f"{_workflow_policy_key_select(conn)},"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         f"{select_extra}"
         " FROM issues s"
@@ -1622,7 +1639,7 @@ def resolve_issues(
     marks = ",".join("?" for _ in requested)
     issue_columns = guard.table_columns(conn, "issues")
     policy_select = (
-        " s.workflow_policy_key AS workflow_policy_key,"
+        _workflow_policy_key_select(conn).lstrip() + ","
         if "workflow_policy_key" in issue_columns
         else " '' AS workflow_policy_key,"
     )
@@ -1840,6 +1857,7 @@ def get_issue(
         " s.issue_key AS issue_key, s.issue_number AS issue_number,"
         " s.parent_issue_id AS parent_issue_id,"
         f"{_issue_lifecycle_select(conn)},"
+        f"{_workflow_policy_key_select(conn)},"
         " s.updated_at AS updated_at, s.created_at AS created_at"
         " FROM issues s"
         " WHERE (s.id = ? OR s.issue_key = ?)"

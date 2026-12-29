@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from pathlib import Path
 from typing import Any
 
+import _flow_foundation_db as fx
 import pytest
 import yaml
 from _api_world import World
@@ -34,8 +36,12 @@ from _api_world import World
 from shepherd.api import app as app_module
 from shepherd.flow import _schema_cache
 from shepherd.flow import _sqlite_guard as guard
+from shepherd.flow import commands
 from shepherd.flow import db as flow_db
+from shepherd.flow import issue_gates as ig
+from shepherd.flow import lifecycle_policy
 from shepherd.flow import status_policy, workflow_config
+from shepherd.flow import subjects
 
 PRJ = "prj-gdm"
 BL = "ops-check"
@@ -904,3 +910,853 @@ def test_load_policy_reads_decider_columns_from_schema_cache(world: World):
     assert any("FROM workflow_policies" in sql for sql in statements)
     hits = [sql for sql in statements if "pragma table_info" in sql.lower()]
     assert hits == [], f"load_policy 热路径仍在做 schema introspection：{hits}"
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# M2 段（§八 14–36）· 判定执行 / 读面 / 审计
+# ══════════════════════════════════════════════════════════════════════════
+
+M2_A = "human-m2-a"
+M2_B = "human-m2-b"
+M2_DEV = "agent-m2-dev"
+M2_DEV2 = "agent-m2-dev2"
+M2_REV = "agent-m2-rev"
+M2_QA = "agent-m2-qa"
+M2_MAINT = "agent-m2-maint"
+M2_REP = "agent-m2-rep"
+
+_M2_OWNER_OF = {
+    M2_DEV: M2_A,
+    M2_DEV2: M2_A,
+    M2_REV: M2_B,
+    M2_QA: M2_B,
+    M2_MAINT: M2_B,
+    M2_REP: M2_A,
+}
+
+
+class CmdEnv:
+    """命令层（fixture 直连临时库）：真实调 commands.*，不绕判定层。"""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    # ── 主体 / 凭据 ────────────────────────────────────────────────────
+    def cred(self, uid: str) -> subjects.Credential:
+        return subjects.Credential(
+            uid, key_label=f"k-{uid}", authz_revision=1, owner_uid=_M2_OWNER_OF.get(uid, "")
+        )
+
+    # ── 策略：克隆内置 default 的迁移边 + 写两列判定人模式 ──────────────
+    def policy(self, key: str, *, review: str = "independent", qa: str = "independent") -> str:
+        exists = self.conn.execute(
+            "SELECT 1 FROM workflow_policies WHERE policy_key = ?", (key,)
+        ).fetchone()
+        if exists is None:
+            self.conn.execute(
+                "INSERT INTO workflow_policies (policy_key, name, initial_status, builtin, revision)"
+                " VALUES (?, ?, 'open', 0, 1)",
+                (key, key),
+            )
+            for row in self.conn.execute(
+                "SELECT transition_key, from_status, to_status, effect,"
+                " allow_any_developer, require_reason FROM workflow_transitions"
+                " WHERE policy_key = 'default'"
+            ).fetchall():
+                self.conn.execute(
+                    "INSERT INTO workflow_transitions (policy_key, transition_key,"
+                    " from_status, to_status, effect, allow_any_developer, require_reason)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (key, *tuple(row)),
+                )
+            for row in self.conn.execute(
+                "SELECT transition_key, role_key FROM workflow_transition_roles"
+                " WHERE policy_key = 'default'"
+            ).fetchall():
+                self.conn.execute(
+                    "INSERT INTO workflow_transition_roles (policy_key, transition_key, role_key)"
+                    " VALUES (?, ?, ?)",
+                    (key, *tuple(row)),
+                )
+        self.set_modes(key, review=review, qa=qa)
+        return key
+
+    def set_modes(self, key: str, *, review: str | None = None, qa: str | None = None) -> None:
+        sets: list[str] = []
+        params: list[Any] = []
+        if review is not None:
+            sets.append("review_decider_mode = ?")
+            params.append(review)
+        if qa is not None:
+            sets.append("qa_decider_mode = ?")
+            params.append(qa)
+        if sets:
+            self.conn.execute(
+                f"UPDATE workflow_policies SET {', '.join(sets)} WHERE policy_key = ?",
+                (*params, key),
+            )
+        self.conn.commit()
+
+    # ── 造 Issue ────────────────────────────────────────────────────────
+    def issue(
+        self,
+        *,
+        status: str = "resolved",
+        assignee: str = M2_DEV,
+        owner: str | None = None,
+        reviewer: str = "",
+        qa: str = "",
+        review_policy: str = "inherit",
+        qa_policy: str = "inherit",
+        policy_key: str = "default",
+        verifier: str = "",
+        completion_policy: str = lifecycle_policy.COMPLETION_POLICY_INDEPENDENT,
+    ) -> str:
+        iid = f"m2-{uuid.uuid4().hex[:8]}"
+        self.conn.execute(
+            "INSERT INTO issues (id, title, status, assignee, owner, project_id,"
+            " completion_policy, verifier_uid, review_policy, qa_policy, reviewer_uid,"
+            " qa_uid, workflow_policy_key, revision, reopen_count)"
+            " VALUES (?, 'm2', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
+            (
+                iid,
+                status,
+                assignee,
+                assignee if owner is None else owner,
+                PRJ,
+                completion_policy,
+                verifier,
+                review_policy,
+                qa_policy,
+                reviewer,
+                qa,
+                policy_key,
+            ),
+        )
+        self.conn.commit()
+        return iid
+
+    def row(self, iid: str) -> sqlite3.Row:
+        row = self.conn.execute("SELECT * FROM issues WHERE id = ?", (iid,)).fetchone()
+        assert row is not None, iid
+        return row
+
+    def status(self, iid: str) -> str:
+        return str(self.row(iid)["status"])
+
+    def results(self, iid: str, gate: str | None = None) -> list[dict[str, Any]]:
+        return ig.results_for(self.conn, iid, gate)
+
+    def events(self, iid: str, action: str = "") -> list[dict[str, Any]]:
+        sql = "SELECT action, actor_uid, payload_json FROM domain_events WHERE resource_id = ?"
+        params: list[Any] = [iid]
+        if action:
+            sql += " AND action = ?"
+            params.append(action)
+        rows = self.conn.execute(sql + " ORDER BY id", tuple(params)).fetchall()
+        return [json.loads(r["payload_json"] or "{}") for r in rows]
+
+    # ── 走命令层 ────────────────────────────────────────────────────────
+    def resolve(self, uid: str, iid: str, **kw: Any):
+        return commands.complete(self.cred(uid), story_id=iid, **kw)
+
+    def review(self, uid: str, iid: str, gate: str = "review", decision: str = "pass", **kw: Any):
+        kw.setdefault("reason", "ok" if decision == "pass" else "返工")
+        return commands.gate_decision(
+            self.cred(uid), story_id=iid, gate_key=gate, decision=decision, **kw
+        )
+
+    def verify(self, uid: str, iid: str, decision: str = "pass", **kw: Any):
+        kw.setdefault("evidence", {"cmd": "pytest"})
+        return commands.verify(self.cred(uid), story_id=iid, decision=decision, **kw)
+
+    def reopen(self, uid: str, iid: str, **kw: Any):
+        kw.setdefault("reason", "打回重做")
+        return commands.verify(self.cred(uid), story_id=iid, decision="reopen", **kw)
+
+
+@pytest.fixture()
+def cmd(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHEPHERD_IDENTITY_DB", str(tmp_path / "absent-identity.db"))
+    conn = fx.make_db(tmp_path / "flow-m2.db")
+    fx.add_project(conn, PRJ)
+    fx.add_account(conn, M2_A, kind="human")
+    fx.add_account(conn, M2_B, kind="human")
+    for uid, owner in _M2_OWNER_OF.items():
+        fx.add_account(conn, uid, owner_uid=owner)
+        fx.bind_agent(uid, owner)
+    for uid, role in (
+        (M2_DEV, "developer"),
+        (M2_DEV2, "developer"),
+        (M2_REV, "developer"),
+        (M2_QA, "developer"),
+        (M2_MAINT, "maintainer"),
+        (M2_REP, "reporter"),
+        (M2_A, "owner"),
+    ):
+        fx.add_member(conn, uid, role, project_id=PRJ)
+    try:
+        yield CmdEnv(conn)
+    finally:
+        conn.close()
+
+
+def _ok(result) -> dict[str, Any]:
+    assert result.ok, result.to_dict()
+    return result.data
+
+
+def _fail(result, code: str) -> dict[str, Any]:
+    assert not result.ok, result.to_dict()
+    assert result.code == code, result.to_dict()
+    return result.data
+
+
+# ── ⑧ 默认回归（#510 基线逐字不变）────────────────────────────────────────
+
+def test_m2_14_default_independent_baseline_unchanged(cmd: CmdEnv):
+    # 门禁生效 + 无槽位 ⇒ reviewer_uid_required（details 带 decider_mode / assignee_present）
+    iid = cmd.issue(status="in_progress", reviewer="", review_policy="require")
+    data = _fail(cmd.resolve(M2_DEV, iid), "reviewer_uid_required")
+    assert data["decider_mode"] == "independent"
+    assert data["assignee_present"] is True
+    assert cmd.status(iid) == "in_progress"
+
+    # 显式 reviewer == assignee ⇒ self_review
+    same = cmd.issue(status="resolved", reviewer=M2_DEV, review_policy="require")
+    _fail(cmd.review(M2_DEV, same), "self_review")
+    assert cmd.status(same) == "resolved"
+    assert cmd.results(same, "review") == []
+
+    # 显式 reviewer 不同主体 ⇒ 正常通过
+    other = cmd.issue(status="resolved", reviewer=M2_REV, review_policy="require")
+    passed = _ok(cmd.review(M2_REV, other))
+    assert passed["status"] == "reviewed"
+    assert passed["decided_by"] == M2_REV
+    assert passed["decider_source"] == "slot"
+    assert passed["decider_mode"] == "independent"
+    assert passed["self_decided"] is False
+
+
+# ── ⑨ self_ok 判定语义 ─────────────────────────────────────────────────────
+
+def test_m2_15_self_ok_empty_slot_assignee_fallback_full_pass(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok")
+    iid = cmd.issue(status="in_progress", review_policy="require", policy_key="p_self")
+    _ok(cmd.resolve(M2_DEV, iid))
+    assert cmd.status(iid) == "resolved"
+
+    data = _ok(cmd.review(M2_DEV, iid, "review", "pass"))
+    assert data["status"] == "reviewed"
+    assert data["decided_by"] == M2_DEV
+    assert data["decider_source"] == "assignee_fallback"
+    assert data["decider_mode"] == "self_ok"
+    assert data["self_decided"] is True
+    assert cmd.status(iid) == "reviewed"
+
+    row = cmd.results(iid, "review")[0]
+    assert row["decided_by"] == M2_DEV
+    assert row["decider_source"] == "assignee_fallback"
+    assert row["decider_mode"] == "self_ok"
+    assert row["self_decided"] is True
+
+    passed = cmd.events(iid, "issue.review_passed")[-1]
+    assert passed["decider_source"] == "assignee_fallback"
+    assert passed["decider_mode"] == "self_ok"
+    assert passed["self_decided"] is True
+    reviewed = cmd.events(iid, "issue.reviewed")[-1]
+    assert reviewed["decider_source"] == "assignee_fallback"
+    assert reviewed["decider_mode"] == "self_ok"
+    assert reviewed["self_decided"] is True
+
+
+def test_m2_16_self_ok_explicit_slot_preferred(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok")
+    iid = cmd.issue(status="resolved", reviewer=M2_REV, review_policy="require", policy_key="p_self")
+    data = _ok(cmd.review(M2_REV, iid))
+    assert data["decided_by"] == M2_REV
+    assert data["decider_source"] == "slot"
+    assert data["decider_mode"] == "self_ok"
+    assert data["self_decided"] is False
+
+    other = cmd.issue(status="resolved", reviewer=M2_REV, review_policy="require", policy_key="p_self")
+    denied = cmd.review(M2_DEV2, other)
+    assert not denied.ok
+    assert denied.http_status == 403
+    assert denied.code in ("not_reviewer", "forbidden_role")
+
+    # 显式槽位存在时经办人自己也不能判（槽位不被兜底覆盖）
+    assignee_try = cmd.review(M2_DEV, other)
+    assert not assignee_try.ok
+    assert assignee_try.http_status == 403
+    assert cmd.status(other) == "resolved"
+
+
+def test_m2_17_self_ok_explicit_slot_equals_assignee(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok")
+    iid = cmd.issue(status="resolved", reviewer=M2_DEV, review_policy="require", policy_key="p_self")
+    data = _ok(cmd.review(M2_DEV, iid))
+    assert data["status"] == "reviewed"
+    assert data["decided_by"] == M2_DEV
+    assert data["decider_source"] == "slot"
+    assert data["decider_mode"] == "self_ok"
+    assert data["self_decided"] is True
+
+
+def test_m2_18_self_ok_empty_slot_and_assignee_still_uid_required(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok")
+    iid = cmd.issue(status="in_progress", assignee="", review_policy="require", policy_key="p_self")
+    data = _fail(cmd.resolve(M2_MAINT, iid), "reviewer_uid_required")
+    assert data["decider_mode"] == "self_ok"
+    assert data["assignee_present"] is False
+    assert cmd.status(iid) == "in_progress"
+
+    resolved = cmd.issue(status="resolved", assignee="", review_policy="require", policy_key="p_self")
+    gate = _fail(cmd.review(M2_MAINT, resolved), "reviewer_uid_required")
+    assert gate["decider_mode"] == "self_ok"
+    assert gate["assignee_present"] is False
+
+
+def test_m2_19_self_ok_same_owner_different_uid_allowed(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok")
+    iid = cmd.issue(
+        status="resolved", assignee=M2_DEV, reviewer=M2_DEV2, review_policy="require", policy_key="p_self"
+    )
+    data = _ok(cmd.review(M2_DEV2, iid))
+    assert data["decided_by"] == M2_DEV2
+    assert data["decider_source"] == "slot"
+    assert data["self_decided"] is True
+    assert cmd.results(iid, "review")[0]["self_decided"] is True
+
+
+def test_m2_20_independent_same_owner_and_same_uid_still_self_review(cmd: CmdEnv):
+    same_owner = cmd.issue(
+        status="resolved", assignee=M2_DEV, reviewer=M2_DEV2, review_policy="require"
+    )
+    _fail(cmd.review(M2_DEV2, same_owner), "self_review")
+    assert cmd.results(same_owner, "review") == []
+
+    same_uid = cmd.issue(status="resolved", assignee=M2_DEV, reviewer=M2_DEV, review_policy="require")
+    _fail(cmd.review(M2_DEV, same_uid), "self_review")
+    assert cmd.results(same_uid, "review") == []
+
+
+def test_m2_21_owner_unknown_both_modes_including_same_uid(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok")
+
+    # self_ok：显式槽位但 assignee 空 ⇒ owner_unknown（不是 reviewer_uid_required）
+    no_assignee = cmd.issue(
+        status="resolved", assignee="", reviewer=M2_REV, review_policy="require", policy_key="p_self"
+    )
+    _fail(cmd.review(M2_REV, no_assignee), "owner_unknown")
+
+    # independent 同判
+    no_assignee_ind = cmd.issue(status="resolved", assignee="", reviewer=M2_REV, review_policy="require")
+    _fail(cmd.review(M2_REV, no_assignee_ind), "owner_unknown")
+
+    # 同 uid 但 owner 解析不出：self_ok 不能被 acceptance_independence 的 same-uid
+    # 短路掩盖成 self_review —— 必须仍是 owner_unknown
+    ghost = cmd.issue(
+        status="resolved", assignee="ghost-uid", reviewer="ghost-uid", review_policy="require",
+        policy_key="p_self",
+    )
+    row = cmd.row(ghost)
+    with pytest.raises(ig.IssueGateError) as info:
+        ig.authorize_decider(cmd.conn, row, "review", actor_uid="ghost-uid", role_authorized=True)
+    assert info.value.code == "owner_unknown"
+
+    # 对照：independent 下同 uid 走既有短路 ⇒ self_review
+    cmd.set_modes("p_self", review="independent")
+    with pytest.raises(ig.IssueGateError) as info2:
+        ig.authorize_decider(cmd.conn, row, "review", actor_uid="ghost-uid", role_authorized=True)
+    assert info2.value.code == "self_review"
+
+
+def test_m2_22_mode_is_per_gate_symmetry(cmd: CmdEnv):
+    cmd.policy("p_mix", review="self_ok", qa="independent")
+    iid = cmd.issue(
+        status="resolved", review_policy="require", qa_policy="require", policy_key="p_mix"
+    )
+    _ok(cmd.review(M2_DEV, iid, "review", "pass"))
+    assert cmd.status(iid) == "reviewed"
+    # QA 仍 independent：槽位空 ⇒ qa_uid_required（maintainer 过角色门槛后撞上判定人前置）
+    _fail(cmd.review(M2_MAINT, iid, "qa", "pass"), "qa_uid_required")
+    # 显式 qa 槽位 == 经办人 ⇒ self_qa 仍可能
+    iid2 = cmd.issue(
+        status="resolved", qa=M2_DEV, review_policy="require", qa_policy="require", policy_key="p_mix"
+    )
+    _ok(cmd.review(M2_DEV, iid2, "review", "pass"))
+    _fail(cmd.review(M2_DEV, iid2, "qa", "pass"), "self_qa")
+
+    # 反向：review 独立 / qa 自评
+    cmd.policy("p_rev", review="independent", qa="self_ok")
+    iid3 = cmd.issue(
+        status="resolved", reviewer=M2_REV, review_policy="require", qa_policy="require",
+        policy_key="p_rev",
+    )
+    _ok(cmd.review(M2_REV, iid3, "review", "pass"))
+    data = _ok(cmd.review(M2_DEV, iid3, "qa", "pass"))
+    assert data["status"] == "accepted"
+    assert data["decided_by"] == M2_DEV
+    assert data["decider_source"] == "assignee_fallback"
+    assert data["decider_mode"] == "self_ok"
+    assert data["self_decided"] is True
+
+
+def test_m2_23_role_assignee_matrix(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok", qa="self_ok")
+    iid = cmd.issue(
+        status="resolved", assignee=M2_DEV, reviewer=M2_REV, qa=M2_QA, policy_key="p_self"
+    )
+    row = cmd.row(iid)
+
+    # 旧列回落（槽位非空）
+    assert status_policy.role_assignee(cmd.conn, row, "reviewer") == M2_REV
+    assert status_policy.role_assignee(cmd.conn, row, "qa") == M2_QA
+
+    # issue_roles 优先于旧列
+    status_policy.set_role(cmd.conn, iid, "reviewer", M2_DEV2)
+    cmd.conn.commit()
+    assert status_policy.role_assignee(cmd.conn, row, "reviewer") == M2_DEV2
+
+    # 清掉 issue_roles 行 ⇒ 回到旧列
+    status_policy.set_role(cmd.conn, iid, "reviewer", "")
+    cmd.conn.commit()
+    assert status_policy.role_assignee(cmd.conn, row, "reviewer") == M2_REV
+
+    # 两者皆空 + self_ok ⇒ 兜底 assignee
+    empty = cmd.issue(status="resolved", assignee=M2_DEV, policy_key="p_self")
+    erow = cmd.row(empty)
+    assert status_policy.role_assignee(cmd.conn, erow, "reviewer") == M2_DEV
+    assert status_policy.role_assignee(cmd.conn, erow, "qa") == M2_DEV
+
+    # 两者皆空 + independent ⇒ 空串
+    cmd.set_modes("p_self", review="independent", qa="independent")
+    assert status_policy.role_assignee(cmd.conn, erow, "reviewer") == ""
+    assert status_policy.role_assignee(cmd.conn, erow, "qa") == ""
+
+    # handler / owner / pm / 自定义角色不受 mode 影响
+    assert status_policy.role_assignee(cmd.conn, erow, "handler") == M2_DEV
+    assert status_policy.role_assignee(cmd.conn, erow, "issue_owner") == M2_DEV
+    assert status_policy.role_assignee(cmd.conn, erow, "pm") == ""
+    assert status_policy.role_assignee(cmd.conn, erow, "tester") == ""
+    cmd.set_modes("p_self", review="self_ok", qa="self_ok")
+    assert status_policy.role_assignee(cmd.conn, erow, "handler") == M2_DEV
+    assert status_policy.role_assignee(cmd.conn, erow, "issue_owner") == M2_DEV
+    assert status_policy.role_assignee(cmd.conn, erow, "pm") == ""
+    assert status_policy.role_assignee(cmd.conn, erow, "tester") == ""
+
+
+def test_m2_24_holds_role_matrix(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok", qa="independent")
+    iid = cmd.issue(status="resolved", assignee=M2_DEV, policy_key="p_self")
+    row = cmd.row(iid)
+    assert status_policy.holds_role(cmd.conn, row, "reviewer", M2_DEV) is True
+    assert status_policy.holds_role(cmd.conn, row, "qa", M2_DEV) is False
+    assert status_policy.holds_role(cmd.conn, row, "reviewer", M2_DEV2) is False
+
+    # issue_roles 优先于旧列
+    legacy = cmd.issue(status="resolved", assignee=M2_DEV, reviewer=M2_REV, policy_key="p_self")
+    status_policy.set_role(cmd.conn, legacy, "reviewer", M2_DEV2)
+    cmd.conn.commit()
+    lrow = cmd.row(legacy)
+    assert status_policy.holds_role(cmd.conn, lrow, "reviewer", M2_DEV2) is True
+    assert status_policy.holds_role(cmd.conn, lrow, "reviewer", M2_REV) is False
+
+    # 活跃 Task claim 只影响 handler，不影响 reviewer 兜底
+    claimed = cmd.issue(status="resolved", assignee=M2_DEV, policy_key="p_self")
+    cmd.conn.execute(
+        "INSERT INTO flow_phases (id, issue_id, title, sequence, status)"
+        " VALUES (?, ?, 'p', 1, 'open')",
+        (f"ph-{claimed}", claimed),
+    )
+    cmd.conn.execute(
+        "INSERT INTO flow_tasks (id, phase_id, issue_id, title, sequence, status)"
+        " VALUES (?, ?, ?, 't', 1, 'open')",
+        (f"tk-{claimed}", f"ph-{claimed}", claimed),
+    )
+    cmd.conn.execute(
+        "INSERT INTO task_claims (claim_id, task_id, uid, fence, state, lease_expires_at_ms,"
+        " created_at_ms) VALUES (?, ?, ?, 1, 'active', 0, 1)",
+        (f"c-{claimed}", f"tk-{claimed}", M2_DEV2),
+    )
+    cmd.conn.commit()
+    crow = cmd.row(claimed)
+    assert status_policy.holds_role(cmd.conn, crow, "handler", M2_DEV2) is True
+    assert status_policy.holds_role(cmd.conn, crow, "reviewer", M2_DEV2) is False
+    assert status_policy.holds_role(cmd.conn, crow, "qa", M2_DEV2) is False
+
+
+def test_m2_25_self_ok_overflow_reopen_transitions(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok", qa="self_ok")
+    iid = cmd.issue(
+        status="resolved", review_policy="require", qa_policy="require", policy_key="p_self"
+    )
+    _ok(cmd.reopen(M2_DEV, iid))
+    assert cmd.status(iid) == "reopen"
+
+    # independent 下同操作拒（developer 走不到责任身份分支 ⇒ 落 Verifier 路径的 verifier_required）
+    ind = cmd.issue(status="resolved", review_policy="require", qa_policy="require")
+    denied = cmd.reopen(M2_DEV, ind)
+    assert not denied.ok
+    assert denied.code == "verifier_required"
+    assert cmd.status(ind) == "resolved"
+
+    # reopen_reviewed（qa）同构
+    reviewed = cmd.issue(
+        status="reviewed", review_policy="require", qa_policy="require", policy_key="p_self"
+    )
+    _ok(cmd.reopen(M2_DEV, reviewed))
+    assert cmd.status(reviewed) == "reopen"
+
+    reviewed_ind = cmd.issue(status="reviewed", review_policy="require", qa_policy="require")
+    denied2 = cmd.reopen(M2_DEV, reviewed_ind)
+    assert not denied2.ok
+    assert denied2.code == "verifier_required"
+    assert cmd.status(reviewed_ind) == "reviewed"
+
+
+# ── ⑩ 读面 / 历史 / skip / 中途改策略 / 权限 / 改派 / 事务 ────────────────
+
+
+def _api_issue(
+    world: World,
+    iid: str,
+    *,
+    status: str = "resolved",
+    assignee: str = DEVELOPER_UID,
+    reviewer: str = "",
+    qa: str = "",
+    review_policy: str = "inherit",
+    qa_policy: str = "inherit",
+    policy_key: str = "default",
+) -> str:
+    _exec(
+        world,
+        "INSERT INTO issues (id, title, status, assignee, owner, project_id, completion_policy,"
+        " verifier_uid, review_policy, qa_policy, reviewer_uid, qa_uid, workflow_policy_key,"
+        " revision) VALUES (?, 'gd', ?, ?, ?, ?, 'independent', '', ?, ?, ?, ?, ?, 0)",
+        (
+            iid, status, assignee, assignee, PRJ, review_policy, qa_policy, reviewer, qa,
+            policy_key,
+        ),
+    )
+    return iid
+
+
+def _policy_self(world: World, tokens: dict[str, str], key: str, mode: str = "self_ok") -> None:
+    response = _create_policy(
+        world,
+        tokens["maintainer"],
+        _policy_body(key, {"review": {"mode": mode}, "qa": {"mode": mode}}),
+        f"idem-{key}",
+    )
+    assert response.status == 201, response.payload
+
+
+def test_m2_26_gate_policy_read_surface_reflects_effective_decider(world: World):
+    tokens = _seed(world)
+    _policy_self(world, tokens, "p_self")
+    iid = _api_issue(
+        world, "story-m2-26", assignee=DEVELOPER_UID, review_policy="require", policy_key="p_self"
+    )
+    detail = _call(world, "GET", f"/v1/issues/{iid}", token=tokens["developer"])
+    assert detail.status == 200, detail.payload
+    gp = detail.payload["gate_policy"]["review"]
+    assert gp["required"] is True
+    assert gp["skipped"] is False
+    assert gp["policy"] == "require"
+    assert gp["decider_uid"] == DEVELOPER_UID
+    assert gp["decider_source"] == "assignee_fallback"
+    assert gp["decider_mode"] == "self_ok"
+    assert detail.payload["reviewer_uid"] == ""
+
+    ind = _api_issue(world, "story-m2-26b", assignee=DEVELOPER_UID, review_policy="require")
+    d2 = _call(world, "GET", f"/v1/issues/{ind}", token=tokens["developer"])
+    assert d2.status == 200, d2.payload
+    gp2 = d2.payload["gate_policy"]["review"]
+    assert gp2["decider_uid"] == ""
+    assert gp2["decider_source"] == "none"
+    assert gp2["decider_mode"] == "independent"
+    assert d2.payload["reviewer_uid"] == ""
+
+
+def test_m2_27_current_responsible_uses_effective_decider(world: World):
+    tokens = _seed(world)
+    _policy_self(world, tokens, "p_self")
+
+    iid = _api_issue(
+        world, "story-m2-27", assignee=DEVELOPER_UID, review_policy="require", qa_policy="require",
+        policy_key="p_self",
+    )
+    d = _call(world, "GET", f"/v1/issues/{iid}", token=tokens["developer"])
+    assert d.status == 200, d.payload
+    assert d.payload["current_responsible"] == {
+        "kind": "user", "uid": DEVELOPER_UID, "role": "reviewer",
+    }
+
+    ind = _api_issue(
+        world, "story-m2-27b", assignee=DEVELOPER_UID, review_policy="require", qa_policy="require"
+    )
+    d2 = _call(world, "GET", f"/v1/issues/{ind}", token=tokens["developer"])
+    assert d2.status == 200, d2.payload
+    assert d2.payload["current_responsible"] == {"kind": "role", "role": "reviewer"}
+
+    # reviewed 的 qa 同构
+    _policy_self(world, tokens, "p_self_qa")
+    reviewed = _api_issue(
+        world, "story-m2-27c", status="reviewed", assignee=DEVELOPER_UID,
+        review_policy="require", qa_policy="require", policy_key="p_self_qa",
+    )
+    d3 = _call(world, "GET", f"/v1/issues/{reviewed}", token=tokens["developer"])
+    assert d3.status == 200, d3.payload
+    assert d3.payload["current_responsible"] == {
+        "kind": "user", "uid": DEVELOPER_UID, "role": "qa",
+    }
+
+
+def test_m2_28_batch_list_surface_per_policy_cache(world: World):
+    tokens = _seed(world)
+    _policy_self(world, tokens, "p_self")
+    a = _api_issue(
+        world, "story-m2-28a", assignee=DEVELOPER_UID, review_policy="require", policy_key="p_self"
+    )
+    b = _api_issue(world, "story-m2-28b", assignee=DEVELOPER_UID, review_policy="require")
+    # a 的显式 issue_roles reviewer 行优先于 self_ok 兜底
+    _exec(
+        world,
+        "INSERT INTO issue_roles (issue_id, role_key, assignee_uid, source, assigned_by,"
+        " assigned_at_ms) VALUES (?, 'reviewer', ?, 'explicit', 'test', 1)",
+        (a, MAINTAINER_UID),
+    )
+
+    resp = _call(world, "GET", f"/v1/projects/{PRJ}/issues?limit=50", token=tokens["developer"])
+    assert resp.status == 200, resp.payload
+    items = {item["id"]: item for item in resp.payload["items"]}
+    a_gp = items[a]["gate_policy"]["review"]
+    assert a_gp["decider_uid"] == MAINTAINER_UID
+    assert a_gp["decider_source"] == "slot"
+    assert a_gp["decider_mode"] == "self_ok"
+    b_gp = items[b]["gate_policy"]["review"]
+    assert b_gp["decider_uid"] == ""
+    assert b_gp["decider_source"] == "none"
+    assert b_gp["decider_mode"] == "independent"
+
+
+def test_m2_29_decisions_history_reads_new_fields(world: World):
+    tokens = _seed(world)
+    iid = "story-m2-29"
+    world.add_story(iid, PRJ)
+    conn = world.writer()
+    try:
+        ig.append_result(
+            conn,
+            iid,
+            "review",
+            decision="pass",
+            decided_by=DEVELOPER_UID,
+            reason="self pass",
+            snapshot_ref="cycle:0",
+            now_ms=1000,
+            decider_source="assignee_fallback",
+            decider_mode="self_ok",
+            self_decided=True,
+        )
+        conn.execute(
+            "INSERT INTO issue_gate_results (gate_result_id, issue_id, gate_key, decision,"
+            " decided_by, reason, evidence_json, snapshot_ref, created_at_ms)"
+            " VALUES ('igr-old-m2', ?, 'review', 'rework', 'uid-old', 'legacy', '{}',"
+            " 'cycle:0', 500)",
+            (iid,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    resp = _call(world, "GET", f"/v1/issues/{iid}/gates/review/decisions", token=tokens["developer"])
+    assert resp.status == 200, resp.payload
+    items = resp.payload["items"]
+    assert len(items) == 2
+    newest, oldest = items
+    assert newest["decider_source"] == "assignee_fallback"
+    assert newest["decider_mode"] == "self_ok"
+    assert newest["self_decided"] is True
+    assert oldest["gate_result_id"] == "igr-old-m2"
+    assert oldest["decider_source"] == "slot"
+    assert oldest["decider_mode"] == "independent"
+    assert oldest["self_decided"] is False
+
+
+def test_m2_30_skip_path_unaffected_by_mode(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok", qa="self_ok")
+    iid = cmd.issue(
+        status="in_progress", review_policy="skip", qa_policy="skip", policy_key="p_self"
+    )
+    _ok(cmd.resolve(M2_DEV, iid))
+    assert cmd.status(iid) == "resolved"
+    rows = {r["gate_key"]: r for r in cmd.results(iid)}
+    assert rows["review"]["decision"] == "skipped"
+    assert rows["qa"]["decision"] == "skipped"
+    assert rows["review"]["decider_source"] == "slot"
+    assert rows["review"]["decider_mode"] == "independent"
+
+
+def test_m2_31_policy_change_applies_to_next_decision_only(cmd: CmdEnv):
+    cmd.policy("p_flip", review="independent", qa="independent")
+    iid = cmd.issue(
+        status="resolved", assignee=M2_DEV, reviewer=M2_REV, review_policy="require",
+        qa_policy="require", policy_key="p_flip",
+    )
+    _ok(cmd.review(M2_REV, iid, "review", "pass"))
+    first = cmd.results(iid, "review")[0]
+    assert first["decider_mode"] == "independent"
+    assert first["decided_by"] == M2_REV
+    assert first["self_decided"] is False
+    event_before = cmd.events(iid, "issue.review_passed")[-1]
+
+    # 中途改 qa=self_ok ⇒ 下一次（QA）判定按新 mode
+    cmd.set_modes("p_flip", qa="self_ok")
+    data = _ok(cmd.review(M2_DEV, iid, "qa", "pass"))
+    assert cmd.status(iid) == "accepted"
+    assert data["decider_source"] == "assignee_fallback"
+    assert data["decider_mode"] == "self_ok"
+    assert data["self_decided"] is True
+    # 已写结论行与事件不变
+    assert cmd.results(iid, "review")[0] == first
+    assert cmd.events(iid, "issue.review_passed")[-1] == event_before
+
+    # 反向：self_ok 下判过 review，策略改回 independent ⇒ 下一次判定按新 mode
+    cmd.policy("p_flip2", review="self_ok", qa="self_ok")
+    iid2 = cmd.issue(
+        status="resolved", review_policy="require", qa_policy="require", policy_key="p_flip2"
+    )
+    passed = _ok(cmd.review(M2_DEV, iid2, "review", "pass"))
+    assert passed["decider_mode"] == "self_ok"
+    cmd.set_modes("p_flip2", qa="independent")
+    _fail(cmd.review(M2_MAINT, iid2, "qa", "pass"), "qa_uid_required")
+
+
+def test_m2_32_min_role_and_maintainer_bypass_unchanged(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok", qa="self_ok")
+
+    # reporter 即使 self_ok 下兜底为自己，也 403 forbidden_role
+    rep = cmd.issue(status="resolved", assignee=M2_REP, review_policy="require", policy_key="p_self")
+    denied = cmd.review(M2_REP, rep, "review", "pass")
+    assert not denied.ok
+    assert denied.http_status == 403
+    assert denied.code == "forbidden_role"
+
+    # developer 非 assignee 非槽位 ⇒ 拒
+    other = cmd.issue(status="resolved", assignee=M2_DEV, review_policy="require", policy_key="p_self")
+    denied2 = cmd.review(M2_DEV2, other)
+    assert not denied2.ok
+    assert denied2.http_status == 403
+
+    # maintainer 仍可旁路（self_ok 槽位空）：decided_by 记 maintainer 本人
+    via_maint = _ok(cmd.review(M2_MAINT, other))
+    assert via_maint["decided_by"] == M2_MAINT
+    assert via_maint["authz_action"] == "issue:gate_decide"
+    assert via_maint["decider_source"] == "assignee_fallback"
+    assert via_maint["decider_mode"] == "self_ok"
+    assert via_maint["self_decided"] is False
+
+    # maintainer 在 independent 空槽位下仍 *_uid_required
+    ind = cmd.issue(status="resolved", assignee=M2_DEV, review_policy="require")
+    _fail(cmd.review(M2_MAINT, ind), "reviewer_uid_required")
+
+    # independent 显式槽位：maintainer 旁路，decided_by 记自己；独立性仍对 maintainer 生效
+    slot = cmd.issue(status="resolved", assignee=M2_DEV, reviewer=M2_REV, review_policy="require")
+    via_slot = _ok(cmd.review(M2_MAINT, slot))
+    assert via_slot["decided_by"] == M2_MAINT
+    assert via_slot["decider_source"] == "slot"
+    assert via_slot["self_decided"] is False
+
+
+def test_m2_33_completion_confirmation_boundary_unchanged(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok", qa="self_ok")
+
+    # verifier == assignee ⇒ self_acceptance 仍拒（self_ok 不作用到完成确认）
+    iid = cmd.issue(
+        status="resolved", review_policy="skip", qa_policy="skip", verifier=M2_DEV,
+        policy_key="p_self",
+    )
+    _fail(cmd.verify(M2_DEV, iid), "self_acceptance")
+    assert cmd.status(iid) == "resolved"
+
+    iid2 = cmd.issue(
+        status="resolved", review_policy="skip", qa_policy="skip", verifier=M2_REV,
+        policy_key="p_self",
+    )
+    _ok(cmd.verify(M2_REV, iid2))
+    assert cmd.status(iid2) == "done"
+
+    # 个人模式人类确认不受 self_ok 影响
+    solo = cmd.issue(
+        status="resolved", assignee=M2_DEV, owner=M2_A, review_policy="skip", qa_policy="skip",
+        completion_policy=lifecycle_policy.COMPLETION_POLICY_HUMAN_CONFIRM, policy_key="p_self",
+    )
+    _ok(cmd.verify(M2_A, solo))
+    assert cmd.status(solo) == "done"
+
+
+def test_m2_34_self_ok_fallback_follows_reassignment(cmd: CmdEnv):
+    cmd.policy("p_self", review="self_ok")
+    iid = cmd.issue(status="resolved", assignee=M2_DEV, review_policy="require", policy_key="p_self")
+    cmd.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (M2_DEV2, iid))
+    cmd.conn.commit()
+
+    denied = cmd.review(M2_DEV, iid)
+    assert not denied.ok
+    assert denied.http_status == 403
+
+    data = _ok(cmd.review(M2_DEV2, iid))
+    assert data["decided_by"] == M2_DEV2
+    assert data["decider_source"] == "assignee_fallback"
+    assert data["self_decided"] is True
+
+    # 显式槽位不受改派影响
+    explicit = cmd.issue(
+        status="resolved", assignee=M2_DEV, reviewer=M2_REV, review_policy="require",
+        policy_key="p_self",
+    )
+    cmd.conn.execute("UPDATE issues SET assignee = ? WHERE id = ?", (M2_DEV2, explicit))
+    cmd.conn.commit()
+    data2 = _ok(cmd.review(M2_REV, explicit))
+    assert data2["decided_by"] == M2_REV
+    assert data2["decider_source"] == "slot"
+    assert data2["self_decided"] is False
+
+
+def test_m2_35_failure_rollback_idempotency_and_append_only(cmd: CmdEnv):
+    iid = cmd.issue(status="resolved", assignee=M2_DEV, reviewer=M2_REV, review_policy="require")
+
+    # 越权者判 ⇒ 失败并回滚，不留结论行
+    denied = cmd.review(M2_DEV2, iid)
+    assert not denied.ok
+    assert cmd.results(iid) == []
+    assert cmd.status(iid) == "resolved"
+
+    # 同 Idempotency-Key 重放不产生第二条结论
+    first = commands.gate_decision(
+        cmd.cred(M2_REV), story_id=iid, gate_key="review", decision="pass",
+        idempotency_key="idem-m2-35",
+    )
+    assert first.ok, first.to_dict()
+    replay = commands.gate_decision(
+        cmd.cred(M2_REV), story_id=iid, gate_key="review", decision="pass",
+        idempotency_key="idem-m2-35",
+    )
+    assert replay.ok, replay.to_dict()
+    assert replay.replayed is True
+    rows = cmd.results(iid, "review")
+    assert len(rows) == 1
+
+    # append-only 触发器仍生效
+    rid = rows[0]["gate_result_id"]
+    with pytest.raises(sqlite3.Error):
+        cmd.conn.execute("UPDATE issue_gate_results SET decision = 'rework' WHERE gate_result_id = ?", (rid,))
+    cmd.conn.rollback()
+    with pytest.raises(sqlite3.Error):
+        cmd.conn.execute("DELETE FROM issue_gate_results WHERE gate_result_id = ?", (rid,))
+    cmd.conn.rollback()
+    assert len(cmd.results(iid, "review")) == 1

@@ -608,7 +608,7 @@ Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局
 
 **落地形态（迁移 `054_issue_review_qa_gates.sql`）**：`issues` 增 `reviewer_uid` / `qa_uid`（`TEXT NOT NULL DEFAULT ''`）与 `review_policy` / `qa_policy`（`TEXT NOT NULL DEFAULT 'inherit'`，无 CHECK，合法值由 `flow/issue_gates.py` 写侧校验、读侧兜底为 `inherit`）；新表 `issue_gate_results` + 索引 `idx_igr_lookup(issue_id, gate_key, created_at_ms)` + 两只拒 UPDATE/DELETE 的只追加触发器；`snapshot_ref` 取 `cycle:<reopen_count>`（返工 / 重开让快照前进 ⇒ 旧 `pass` 自动失效，行不删）。`flow/db.py` 的运行时自愈（`_RUNTIME_COLUMN_DDL` / `RUNTIME_REQUIRED_TABLES` + 同构 DDL）与迁移逐列一致（**改一处要改两处**）。
 
-**审计快照（0.8.3 · #510 M1 · 迁移 074 加列）**：`issue_gate_results` 增 `decider_source`（`slot` | `assignee_fallback`，默认 `slot`）/ `decider_mode`（`independent` | `self_ok`，默认 `independent`）/ `self_decided`（0/1，默认 0）—— 结论行是 append-only 的历史真源，判定当时的模式 / 来源 / 是否同一责任主体随结论一起落库；老行按显式槽位 + `independent` 解释（零回填）。写入与读面透传（`append_result` / `results_for` / 门禁事件 payload）随 M2 落地，详见 §8.17。
+**审计快照（0.8.3 · #510 · 迁移 074 加列）**：`issue_gate_results` 增 `decider_source`（`slot` | `assignee_fallback`，默认 `slot`）/ `decider_mode`（`independent` | `self_ok`，默认 `independent`）/ `self_decided`（0/1，默认 0）—— 结论行是 append-only 的历史真源，判定当时的模式 / 来源 / 是否同一责任主体随结论一起落库；老行按显式槽位 + `independent` 解释（零回填）。写入与读面透传（`append_result` / `results_for` / 门禁事件 payload）随 M2 落地，详见 §8.17。
 
 ---
 
@@ -1156,7 +1156,7 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 `tests/test_issues_api.py` / `tests/test_api_ops_write.py`（读面过滤与纠错）、
 `tests/test_flow_reopen_guard.py`（写手登记 + 反证）。
 
-### 8.17 门禁判定人模式 `gate_deciders`（0.8.3 · #510，M1 配置面）
+### 8.17 门禁判定人模式 `gate_deciders`（0.8.3 · #510，M1 配置面 + M2 执行面）
 
 **问题**：门禁判定人不变式（必须显式 `reviewer_uid` / `qa_uid` 槽位、判定人与经办人必须
 不同责任主体）是代码常量。小团队单人 / 智能体自评场景没有合法出口，「谁能点」（迁移
@@ -1235,6 +1235,47 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 PATCH 修订与同值 / 内置只读 / clone 逐字拷贝 / 幂等 body 哈希 / 迁移 074 与老库自愈 /
 契约 / 权限 / 脏值 fail closed）+ `tests/test_schema_baseline.py`（latest 74）+
 `tests/test_migration_upgrade_window.py`（074 五列）。
+
+**M2 执行面（0.8.3 · #510）**：
+
+- 判定人解析单一真源 `issue_gates.effective_decider(conn, row, gate)` →
+  `(uid, source)`：`issue_roles` 显式行（非空）> 旧列 `reviewer_uid` / `qa_uid`（非空）
+  > （仅 `self_ok` 且 `assignee` 非空）`assignee` + `assignee_fallback` > `("", "none")`。
+  `require_deciders`（空 ⇒ `*_uid_required`，details 带 `decider_mode` /
+  `assignee_present`）、`authorize_decider`（返回 `{decider, decider_source,
+  decider_mode, self_decided}`）、`gate_plan` / `_projection_from_plan` /
+  `batch_gate_projections` / `current_responsible_from` 全部走它；
+  `gate_plan[gate]` 与 `IssueDetail.gate_policy[gate]` 每项带
+  `decider_uid`（有效）/ `decider_source`（`slot` | `assignee_fallback` | `none`）/
+  `decider_mode`；`IssueDetail.reviewer_uid` / `qa_uid` 顶层仍是显式槽位原文。
+- `status_policy.role_assignee` / `holds_role`（`reviewer` / `qa`）：显式槽位为空且该
+  Issue 所绑策略对应门禁 `self_ok` ⇒ 兜底到 `issues.assignee`（`handler` / `owner` /
+  `pm` / 自定义角色不参与；兜底只发生在解析时，不落库）。`evaluate_transition` /
+  `decide_developer` 新增关键字参数 `policy=None`（已加载策略透传，不再重复加载；
+  签名向后兼容）。策略里所有 `allowed_roles` 含 `reviewer` / `qa` 的迁移（含
+  `reopen_resolved` / `reopen_reviewed`）在 `self_ok` 下对该 Issue 的经办人开放。
+- `authorize_decider` 的 `self_ok`：跳过 `self_review` / `self_qa` 拒绝，但**显式**
+  解析双方 `owner_uid`（`authz.owner_uid_of`，不调 `acceptance_independence`，避免
+  「同 uid」在查 owner 前就返回 `SELF_ACCEPTANCE_DENIED` 掩盖 `owner_unknown`）——
+  任一方解析不出 ⇒ `owner_unknown`（与 `independent` 同判）；都解析得出 ⇒
+  `self_decided = (decider == assignee) or (assignee_owner == decider_owner)`。
+  项目角色门槛（`>= developer`）、maintainer 旁路、`decided_by` 记实际下判人、
+  完成确认（`verifier`）独立性全部不变。
+- 审计三字段：`append_result` 新增关键字 `decider_source` / `decider_mode` /
+  `self_decided`（默认 `slot` / `independent` / `0`，老调用点不破）；`_results_item` /
+  `results_for` 读回（老行默认值）；门禁判定回执、`issue.review_passed` /
+  `issue.review_rework` / `issue.qa_passed` / `issue.qa_rework` 与 `issue.reviewed` /
+  `issue.accepted` 事件 payload 带同名字段。
+- 批量读面 `_batch_gate_inputs` 整批 4 条 `IN` SQL（项目开关 / 门禁结论 / 策略模式 /
+  `issue_roles` 角色行），按 `policy_key` 缓存模式，不逐行 `load_policy`。
+- 脏策略值：判定路径（`decider_mode_for_row` / `decider_modes_for_row`）容错读按
+  `independent` 处理（绝不放宽成 `self_ok`）；显式读面（`GET /v1/issues/{id}/workflow`）
+  仍 fail closed（409 `workflow_config_invalid`）。
+- M2 验证：`tests/test_gate_decider_modes.py`（14–36：默认回归 / `self_ok` 兜底与
+  显式槽位 / `owner_unknown` 两模式 / 对称性 / `role_assignee` / `holds_role` /
+  迁移外溢面 / 读面 `gate_policy` / `current_responsible` / 批量读面 / 结论历史 /
+  skip 路径 / 中途改策略 / min-role 与 maintainer 旁路 / 完成确认边界 / 改派 /
+  事务与幂等 / 全量回归）。
 
 ## 九、验收标准
 
