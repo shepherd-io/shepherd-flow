@@ -527,7 +527,7 @@ cron_jobs.id
 
 - **归属自锁**——`owner` 默认恒为调用者（`security/roles.py` 的 `current_profile_id()`），杜绝代他人登记；**唯一例外**是显式 `owner` 且 `owner != 调用者`（#173）——此时先经人类审批（P0，`cron.create.cross_owner`），批准后才由调度层放行并记审计（见 §3.3）
 - **执行体白名单**——`FORBIDDEN_JOB_TYPES` 禁 `backup` / `cleanup` / `curator` 等会删数据的维护类
-- **上限强制**——`max_runs` 必填且 ≤ 60（`MAX_RUNS_LIMIT`）、`timeout_seconds` ≤ 1800
+- **上限强制**——`max_runs` 必填且 ≤ `tools.cron.max_runs_limit`（默认 60，可配置 1..10000）、`timeout_seconds` ≤ 1800；可选的时间上限 `until` 见 §9.1
 - **投递目标**——复用既有闸门（`cron/delivery.py` 的 `validate_delivery_target`），不在工具层另造一套
 - **递归防护**——定时执行上下文内（`cron/executor.py` 的 `CRON_CONTEXT_ENV` 非空）不得再登记任务
 - **表达式校验**——复用 `cron/scheduler.py` 的 `validate_schedule`，解析失败明确报错、不落库
@@ -552,10 +552,12 @@ cron_jobs.id
 
 **不变式**：
 
-1. **bounded 是默认**——智能体创建任务必须显式给出 `max_runs`（≤ 60）。既有 bounded 任务保留其上限。
+1. **bounded 是默认**——智能体创建任务必须显式给出 `max_runs`（≤ `tools.cron.max_runs_limit`，默认 60）。
+   既有 bounded 任务保留其上限。可再叠加一个时间上限 `until`（见本节的「时间维度」）。
 2. **额度变更必须人类批准**——续期（追加 `max_runs`）或改持久排班（`max_runs = NULL`）走既有审批引擎
    （`action='cron.renew'`，P0 发卡等待；拒绝 / 超时 fail-closed）。批准记录 = `cron_grants` 一行：
-   审批 ID / 审批人 / 理由 / review 日期 / 撤销，一样不少。
+   审批 ID / 审批人 / 理由 / review 日期 / 撤销，一样不少。续期种类 `kind`：`extend`（追加次数）/
+   `persistent`（持久排班）/ `until`（推后时间上限，见 cron-time-bounds.md §5.2）。
 3. **幂等**——`UNIQUE(job_id, request_id)`：同一 `request_id` 重试只落一行、只应用一次；
    续期不动 `job_id` / `run_count` / 运行历史 / 审批轨迹。
 4. **拒绝自续期**——由定时任务唤起的智能体运行（`SHEPHERD_CRON_CONTEXT` 非空）不得 `renew`；
@@ -565,15 +567,15 @@ cron_jobs.id
 **数据**（runtime.db）：
 
 - `cron_jobs.base_max_runs`——创建时的 bounded 上限（撤销时据此重算）
-- `cron_jobs.stop_reason`——停止原因：`max_runs_exhausted` / `grant_revoked`
+- `cron_jobs.stop_reason`——停止原因：`max_runs_exhausted` / `grant_revoked` / `expired`
 - `cron_jobs.exhaustion_notified_at`——耗尽前提醒已发（只提醒一次）
 - `cron_grants`——批准记录（`request_id` / `kind` / `approval_id` / `approved_by` / `review_at` /
   `status` / `revoked_at` / `revoke_reason` …）；状态机 `pending → active → revoked`，
   或 `pending → denied / timeout`
 
-**可见性**：`cron show` / `cron list`（工具与 CLI）返回 `runs_remaining` 与
-`estimated_exhaustion_at`（从 `next_run_at` 起再推 `剩余-1` 个周期）；`stop_reason` 说明为什么停。
-`show` 附带审批轨迹 `grants`。
+**可见性**：`cron show` / `cron list`（工具与 CLI）返回 `runs_remaining` / `estimated_exhaustion_at`
+与 `until` / `estimated_stop_at` / `stop_basis`（两个上限里先到的是哪个：`runs` / `until`）；
+`stop_reason` 说明为什么停。`show` 附带审批轨迹 `grants`（`kind=until` 的行显示 `prev_until` / `new_until`）。
 
 **通知**（`cron/delivery.py`，走既有统一交付入口 `_hub_deliver`）：
 
@@ -581,18 +583,23 @@ cron_jobs.id
 - 用尽 ⇒ 任务 `disabled` + `stop_reason=max_runs_exhausted` ⇒ 通知 owner 说明**为什么停**（`final_status=cancelled`）
 
 **撤销**：`shepherd cron revoke <grant_id> --reason …`——`active` 的批准才可撤销；撤销后按剩余生效批准
-重算上限（`base_max_runs + Σactive extend` / 有 active persistent ⇒ 无上限）；若 `run_count` 已达重算后的
-上限 ⇒ `disabled` + `stop_reason=grant_revoked`。撤销不撤回已发生的执行（累计计数保留）。
+重算上限（`base_max_runs + Σactive extend` / 有 active persistent ⇒ 无上限；时间侧同构：
+`until = max(base_until, active until 批准)`）；若 `run_count` 已达重算后的上限 ⇒ `disabled` +
+`stop_reason=grant_revoked`，或时间被拉回过去 ⇒ `disabled` + `stop_reason=expired`。
+撤销不撤回已发生的执行（累计计数保留）。
 
-**代码位置**：`src/shepherd/cron/limits.py`（额度/批准记录/状态机）、`cron/storage.py`
-（schema 自愈 + `cron_grants`）、`cron/scheduler.py`（`_finish_job` 的 stop_reason 与通知）、
-`cron/delivery.py`（`build_exhausting_notice` / `build_exhausted_notice`）、`tools/cron_tool.py`
-（`renew` 动作 · 边界 8）、`cli.py`（`cron renew|revoke|grants`）、
-`migrations-runtime/036_cron_execution_limits.sql`。
+**代码位置**：`src/shepherd/cron/limits.py`（额度/批准记录/状态机）、`cron/time_bounds.py`
+（`until` 归一化与到期谓词，唯一判定点）、`cron/storage.py`
+（schema 自愈 + `cron_grants`）、`cron/scheduler.py`（`_expire_jobs` 到期扫除、`_finish_job`
+的 stop_reason 与通知）、`cron/delivery.py`（`build_exhausting_notice` / `build_exhausted_notice` /
+`build_expired_notice`）、`tools/cron_tool.py`（`renew` 动作 · 边界 8）、`cli.py`
+（`cron renew|revoke|grants`、`--until` / `--clear-until`）、
+`migrations-runtime/036_cron_execution_limits.sql` + `migrations-runtime/038_cron_time_bounds.sql`。
 
-**时间维度与上限阈值（0.8.2 · #521 设计）**：本节的上限只有「次数」一个维度，且 Agent 侧阈值是模块常量。
-任务级时间上限 `until`（到期 `stop_reason='expired'`）、与次数的「先到先停」、以及可配置键
-`tools.cron.max_runs_limit`（默认 60）的设计见 [cron-time-bounds.md](cron-time-bounds.md)。
+**时间维度与上限阈值（0.8.2 · #521 已落地 M1–M3）**：本节原先只有「次数」一个维度，且 Agent 侧阈值是
+模块常量。现已加入任务级时间上限 `until`（到期 `stop_reason='expired'`）、与次数的「先到先停」
+（`estimated_stop_at` / `stop_basis`）、`renew kind=until`（P0 人类批准推后日期）与可配置键
+`tools.cron.max_runs_limit`（默认 60）。完整设计见 [cron-time-bounds.md](cron-time-bounds.md)。
 
 ---
 
@@ -737,6 +744,8 @@ cron_jobs.id
 | 非正常结果先由归属智能体自主处理，需要人的决策时才升级 | 把不确定性在能自行吸收的层级吸收掉，不把可自处理的失败推给人 |
 | 自主重试必须有上限（单次/重试次数/唤醒频率） | 无上限的自我改进会变成资源黑洞，且掩盖"这件事需要人看"的事实 |
 | 任务定义变更需审计 | 反复修补会让定义偏离原意，且无人能说清现状从何而来 |
+| **上限是「次数 + 时间」两个维度，先到先停** | 有的任务寿命天然由日期描述（「做到项目结束」），有的由次数描述；两者并存时由被触达更早的那个决定 `stop_reason`（并列 ⇒ 次数，因为 `until` 含端点），`estimated_stop_at` / `stop_basis` 回答「哪个先到」 |
+| **`update` 只收紧，`renew kind=until` 才放宽** | 与 `max_runs` 对称：放宽权限必须人类批准（P0 发卡）；推后日期是绝对值、不累加，重放天然幂等 |
 
 ---
 
@@ -744,6 +753,7 @@ cron_jobs.id
 
 - `src/shepherd/cron/scheduler.py` — 周期任务调度（cron 解析、生命周期、检查间隔、租约）
 - `src/shepherd/cron/storage.py` — runtime.db 访问原语与 cron schema 自愈（`list_run_records` / `latest_run_records`，读取结果稳定含 `run_id`）
+- `src/shepherd/cron/time_bounds.py` — 时间上限 `until` 的归一化、含端点谓词与到期判定（唯一判定点）
 - `src/shepherd/cron/agent_run_link.py` — cron 执行 ↔ `agent_runs` 的桥（flow.db 连接 / `BEGIN IMMEDIATE` 事务 / 稳定错误码；字段映射与状态机在 `flow/agent_run_lifecycle.py`）
 - `src/shepherd/cron/read_view.py` — cron 日志只读投影（`cron_run_log` → `agent_runs` / `agent_attempts`；只读 flow.db、不放宽 API 权限，见 §6.3）
 - `src/shepherd/cron/delegate.py` — 父子同步委派（轮询、超时）
@@ -774,6 +784,12 @@ python3 -m pytest tests/test_cron_zombie_reconcile.py -q
 
 # cron run 读取面与端到端回归（旧行 run_id=NULL / run 权威 / flow 降级 / owner 隔离）
 python3 -m pytest tests/test_cron_run_read_surface.py -q
+
+# 时间上限 until（归一化 / 到期扫除 / 先到先停 / renew kind=until / revoke 重算 / 展示面）
+python3 -m pytest tests/test_cron_time_bounds.py -q
+
+# 执行额度与续期（#120 不回归）
+python3 -m pytest tests/test_cron_execution_limits.py -q
 
 # 全量
 python3 -m pytest tests/ -q

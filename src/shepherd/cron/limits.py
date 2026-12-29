@@ -47,7 +47,8 @@ from . import storage as _storage
 # ── 批准种类 · Grant kinds ───────────────────────────────────────────
 GRANT_EXTEND = "extend"          # 追加 max_runs（额度续期）
 GRANT_PERSISTENT = "persistent"  # 持久排班（无上限）
-GRANT_KINDS = (GRANT_EXTEND, GRANT_PERSISTENT)
+GRANT_UNTIL = "until"            # 推后时间上限 until（#521）
+GRANT_KINDS = (GRANT_EXTEND, GRANT_PERSISTENT, GRANT_UNTIL)
 
 # ── 批准记录状态 · Grant statuses ───────────────────────────────────
 STATUS_PENDING = "pending"
@@ -244,12 +245,17 @@ def claim_request(
     review_at: str,
     requested_by: str,
     requested_reason: str = "",
+    new_until: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """受理一次续期请求（幂等）→ ``(grant_row, created)``。
 
     ``UNIQUE(job_id, request_id)`` 是唯一裁判：第一次调用落一行 ``pending``；
     同一 ``(job_id, request_id)`` 的重试**不会**产生第二行，返回既有行
     （``created=False``，调用方据其状态给出同一结果）。
+
+    ``new_until``（#521）只在 ``kind='until'`` 时给出 —— 目标值是**绝对值**
+    （不是累加量），重放天然无副作用。``previous_until`` 与 ``previous_max_runs``
+    一样在落地（:func:`apply_grant`）时按当时的 ``until`` 记（批准前可能已变）。
     """
     _storage.ensure_schema()
     grant_id = f"gr-{uuid.uuid4().hex[:8]}"
@@ -258,14 +264,14 @@ def claim_request(
         cur = conn.execute(
             """INSERT OR IGNORE INTO cron_grants
                (id, job_id, request_id, kind, approval_action, previous_max_runs,
-                added_runs, review_days, review_at, requested_by, requested_reason,
-                status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                added_runs, new_until, review_days, review_at, requested_by,
+                requested_reason, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 grant_id, job_id, request_id, kind, "cron.renew",
                 None,  # previous_max_runs 在落地时按当时的 max_runs 记（批准前可能已变）
-                added_runs, review_days, review_at, requested_by, requested_reason,
-                STATUS_PENDING, now, now,
+                added_runs, new_until, review_days, review_at, requested_by,
+                requested_reason, STATUS_PENDING, now, now,
             ),
         )
         if cur.rowcount == 1:
@@ -328,6 +334,26 @@ def _effective_limit(job: dict[str, Any], active_grants: list[dict[str, Any]]) -
     return int(base) + added
 
 
+def _effective_until(job: dict[str, Any], active_grants: list[dict[str, Any]]) -> str | None:
+    """按生效的批准记录重算时间上限（#521 §5.4）· Effective ``until`` from active grants.
+
+    ``max([base_until] + [g.new_until for active until grants])``；全空 ⇒ ``None``
+    （不限期）。时间侧与次数侧同构：撤销一条 ``kind=until`` 批准后据此写回。
+    """
+    values = [
+        str(g.get("new_until"))
+        for g in active_grants
+        if str(g.get("kind")) == GRANT_UNTIL and g.get("new_until")
+    ]
+    base = job.get("base_until")
+    if base:
+        values.append(str(base))
+    elif not values:
+        raw = job.get("until")
+        return str(raw) if raw else None
+    return max(values) if values else None
+
+
 def apply_grant(
     grant_id: str,
     *,
@@ -336,10 +362,17 @@ def apply_grant(
     approved_by_name: str = "",
     approved_at: str | None = None,
 ) -> dict[str, Any] | None:
-    """批准通过 → 落地（幂等：非 pending 原样返回，**不会**重复加额度）。
+    """批准通过 → 落地（幂等：非 pending 原样返回，**不会**重复加额度 / 推后期限）。
 
     返回 ``{"grant": <row>, "job": <job row>, "reactivated": bool}``；
     grant 不存在 → ``None``；任务不存在 → :class:`storage.CronError`（不静默留脏行）。
+
+    ``kind=until``（#521 §5.3）：写 ``cron_jobs.until = new_until``（``base_until`` 不动），
+    审计 ``field="until"``。复活判定按「剩余约束是否允许继续跑」——``disabled`` 且
+    停用原因是上限触达（``max_runs_exhausted`` / ``grant_revoked`` / ``expired``）时，
+    只有次数与日期**都**允许才复活（``active`` + 重算 ``next_run_at``）；否则保持停用并
+    把 ``stop_reason`` 归为仍然约束它的那一个（fail-closed：``new_until <= now`` 的批准
+    照落 grant ``active``，但不放行）。
     """
     _storage.ensure_schema()
     now = _now_str()
@@ -347,12 +380,17 @@ def apply_grant(
 
     reactivated = False
     old_max: Any = None
+    old_until: Any = None
+    applied_new_until: str | None = None
+    applied_expired = False
     audit_reason = ""
+    kind = ""
     with _storage._tx() as conn:
         row = conn.execute("SELECT * FROM cron_grants WHERE id = ?", (grant_id,)).fetchone()
         if row is None:
             return None
         grant = dict(row)
+        kind = str(grant.get("kind") or "")
         if grant["status"] != STATUS_PENDING:
             job_row = conn.execute(
                 "SELECT * FROM cron_jobs WHERE id = ?", (grant["job_id"],)
@@ -368,11 +406,20 @@ def apply_grant(
             )
         job = dict(job_row)
         old_max = job.get("max_runs")
+        old_until = job.get("until")
         old_status = str(job.get("status") or "")
         old_stop = str(job.get("stop_reason") or "")
+        run_count = int(job.get("run_count") or 0)
 
-        if str(grant["kind"]) == GRANT_PERSISTENT:
-            new_max: int | None = None
+        if kind == GRANT_UNTIL:
+            applied_new_until = str(grant.get("new_until") or "")
+            if not applied_new_until:
+                raise _storage.CronError(
+                    "kind=until 的批准记录缺少 new_until · until grant has no new_until"
+                )
+            new_max: int | None = old_max
+        elif kind == GRANT_PERSISTENT:
+            new_max = None
         else:
             if old_max is None:
                 raise _storage.CronError(
@@ -380,31 +427,63 @@ def apply_grant(
                 )
             new_max = int(old_max) + int(grant.get("added_runs") or 0)
 
-        # 续期让「因额度耗尽 / 批准被撤销而停用」的任务继续跑（保留 job id 与累计计数）
+        # 落地后的生效上限（用于「剩余约束是否允许继续跑」的判定）
+        effective_max = new_max
+        effective_until = applied_new_until if kind == GRANT_UNTIL else (
+            str(old_until) if old_until else None
+        )
+
+        # 续期让「因额度耗尽 / 批准被撤销 / 时间到期而停用」的任务继续跑
+        # （保留 job id 与累计计数）。任何一个仍约束的上限不允许 ⇒ fail-closed 保持停用。
         status, next_run = old_status, job.get("next_run_at")
-        run_count = int(job.get("run_count") or 0)
-        if old_status == "disabled" and old_stop in (STOP_MAX_RUNS, STOP_GRANT_REVOKED):
-            if new_max is None or run_count < new_max:
+        stop_reason = None          # 与既有行为一致：落地续期即清掉旧的停用原因
+        if old_status == "disabled" and old_stop in (
+            STOP_MAX_RUNS, STOP_GRANT_REVOKED, STOP_EXPIRED,
+        ):
+            runs_ok = effective_max is None or run_count < int(effective_max)
+            until_ok = not (effective_until and effective_until <= now)
+            if runs_ok and until_ok:
                 status = "active"
                 next_run = compute_next_run(str(job.get("schedule") or ""))
+                stop_reason = None
                 reactivated = True
+            elif not runs_ok:
+                # 续期日期救不了次数用尽的任务（#521 §5.3）· which bound still constrains
+                stop_reason = STOP_MAX_RUNS
+            else:
+                stop_reason = STOP_EXPIRED
+                applied_expired = kind == GRANT_UNTIL
 
-        conn.execute(
-            """UPDATE cron_jobs
-               SET max_runs = ?, status = ?, next_run_at = ?, stop_reason = NULL,
-                   exhaustion_notified_at = NULL, updated_at = ?
-               WHERE id = ?""",
-            (new_max, status, next_run, now, grant["job_id"]),
-        )
+        if kind == GRANT_UNTIL:
+            conn.execute(
+                """UPDATE cron_jobs
+                   SET until = ?, status = ?, next_run_at = ?, stop_reason = ?,
+                       exhaustion_notified_at = NULL, updated_at = ?
+                   WHERE id = ?""",
+                (applied_new_until, status, next_run, stop_reason, now, grant["job_id"]),
+            )
+        else:
+            conn.execute(
+                """UPDATE cron_jobs
+                   SET max_runs = ?, status = ?, next_run_at = ?, stop_reason = ?,
+                       exhaustion_notified_at = NULL, updated_at = ?
+                   WHERE id = ?""",
+                (new_max, status, next_run, stop_reason, now, grant["job_id"]),
+            )
         conn.execute(
             """UPDATE cron_grants
                SET status = ?, approval_id = COALESCE(NULLIF(?, ''), approval_id),
-                   previous_max_runs = ?, new_max_runs = ?, approved_by = ?,
-                   approved_by_name = ?, approved_at = ?, updated_at = ?
+                   previous_max_runs = ?, new_max_runs = ?,
+                   previous_until = ?, new_until = COALESCE(NULLIF(?, ''), new_until),
+                   approved_by = ?, approved_by_name = ?, approved_at = ?, updated_at = ?
                WHERE id = ?""",
             (
-                STATUS_ACTIVE, approval_id, old_max, new_max, approved_by,
-                approved_by_name, approved_at or now, now, grant_id,
+                STATUS_ACTIVE, approval_id,
+                old_max if kind != GRANT_UNTIL else None,
+                new_max if kind != GRANT_UNTIL else None,
+                old_until if kind == GRANT_UNTIL else None,
+                applied_new_until or "",
+                approved_by, approved_by_name, approved_at or now, now, grant_id,
             ),
         )
         fresh_grant = dict(
@@ -419,12 +498,21 @@ def apply_grant(
             f"human-approved {grant['kind']} grant {grant_id} "
             f"(approval {approval_id or '-'}): {grant.get('requested_reason') or ''}"
         )
+        if applied_expired:
+            # 审计如实写「已落地但不放行」（#521 §5.3 · fail-closed）
+            audit_reason += " · 已落地但不放行（new_until 已过期）"
 
     approver = f"human:{approved_by}" if approved_by else "system:renewal"
-    _storage.record_job_audit(
-        grant["job_id"], changed_by=approver, field="max_runs",
-        old_value=old_max, new_value=fresh_job.get("max_runs"), reason=audit_reason,
-    )
+    if kind == GRANT_UNTIL:
+        _storage.record_job_audit(
+            grant["job_id"], changed_by=approver, field="until",
+            old_value=old_until, new_value=fresh_job.get("until"), reason=audit_reason,
+        )
+    else:
+        _storage.record_job_audit(
+            grant["job_id"], changed_by=approver, field="max_runs",
+            old_value=old_max, new_value=fresh_job.get("max_runs"), reason=audit_reason,
+        )
     if reactivated:
         _storage.record_job_audit(
             grant["job_id"], changed_by=approver, field="status",
@@ -444,8 +532,11 @@ def revoke_grant(
 
     - 只允许撤销 ``active`` 的批准（pending 的请走审批拒绝；已撤销的幂等返回）。
     - 撤销后按剩余生效批准重算上限（``base_max_runs + Σactive extend`` / 持久 ⇒ None）；
-      若 ``run_count`` 已达重算后的上限 ⇒ 任务 ``disabled`` + ``stop_reason='grant_revoked'``。
-    - 返回 ``{"grant": ..., "job": ..., "stopped": bool}``。
+      时间侧同构：``until = max(base_until, Σactive until grants)``（#521 §5.4）。
+      若 ``run_count`` 已达重算后的次数上限 ⇒ ``disabled`` + ``stop_reason='grant_revoked'``；
+      若重算后的 ``until`` 已过去且任务当时是 ``active`` ⇒ ``disabled`` + ``stop_reason='expired'``。
+    - 撤销不动 ``base_until`` / ``base_max_runs`` / ``run_count`` / 已发生的执行。
+    - 返回 ``{"grant": ..., "job": ..., "stopped": bool, "stop_reason": str | None}``。
     """
     _storage.ensure_schema()
     now = _now_str()
@@ -464,7 +555,7 @@ def revoke_grant(
                 f"任务不存在 · cron job not found: {grant['job_id']}"
             )
         if grant["status"] == STATUS_REVOKED:
-            return {"grant": grant, "job": dict(job_row), "stopped": False}
+            return {"grant": grant, "job": dict(job_row), "stopped": False, "stop_reason": None}
         if grant["status"] != STATUS_ACTIVE:
             raise _storage.CronError(
                 f"只能撤销生效中的批准（当前状态 {grant['status']}）· only an active grant "
@@ -473,9 +564,11 @@ def revoke_grant(
 
         job = dict(job_row)
         old_max = job.get("max_runs")
+        old_until = job.get("until")
         old_status = str(job.get("status") or "")
         remaining_active = _active_grants(conn, grant["job_id"], exclude=grant_id)
         new_max = _effective_limit(job, remaining_active)
+        new_until = _effective_until(job, remaining_active)
 
         status = old_status
         stop_reason = job.get("stop_reason")
@@ -485,6 +578,12 @@ def revoke_grant(
             if old_status == "active":
                 status = "disabled"
                 stop_reason = STOP_GRANT_REVOKED
+                stopped = True
+        elif new_until is not None and new_until < now:
+            # 撤销把时间上限拉回到了过去（#521 §5.4）—— 约束它的是日期而不是批准本身
+            if old_status == "active":
+                status = "disabled"
+                stop_reason = STOP_EXPIRED
                 stopped = True
 
         conn.execute(
@@ -496,10 +595,10 @@ def revoke_grant(
         )
         conn.execute(
             """UPDATE cron_jobs
-               SET max_runs = ?, status = ?, stop_reason = ?, exhaustion_notified_at = NULL,
-                   updated_at = ?
+               SET max_runs = ?, until = ?, status = ?, stop_reason = ?,
+                   exhaustion_notified_at = NULL, updated_at = ?
                WHERE id = ?""",
-            (new_max, status, stop_reason, now, grant["job_id"]),
+            (new_max, new_until, status, stop_reason, now, grant["job_id"]),
         )
         fresh_grant = dict(
             conn.execute("SELECT * FROM cron_grants WHERE id = ?", (grant_id,)).fetchone()
@@ -510,22 +609,36 @@ def revoke_grant(
             ).fetchone()
         )
 
-    _storage.record_job_audit(
-        grant["job_id"], changed_by=revoked_by, field="max_runs",
-        old_value=old_max, new_value=fresh_job.get("max_runs"),
-        reason=f"grant revoked {grant_id}: {reason}",
-    )
+    if str(grant.get("kind")) == GRANT_UNTIL:
+        _storage.record_job_audit(
+            grant["job_id"], changed_by=revoked_by, field="until",
+            old_value=old_until, new_value=fresh_job.get("until"),
+            reason=f"grant revoked {grant_id}: {reason}",
+        )
+    else:
+        _storage.record_job_audit(
+            grant["job_id"], changed_by=revoked_by, field="max_runs",
+            old_value=old_max, new_value=fresh_job.get("max_runs"),
+            reason=f"grant revoked {grant_id}: {reason}",
+        )
     if stopped:
+        stop_note = (
+            f"批准撤销后已过时间上限 · {STOP_EXPIRED}"
+            if stop_reason == STOP_EXPIRED
+            else f"批准撤销后已达执行上限 · {STOP_GRANT_REVOKED}"
+        )
         _storage.record_job_audit(
             grant["job_id"], changed_by=revoked_by, field="status",
-            old_value=old_status, new_value="disabled",
-            reason=f"批准撤销后已达执行上限 · {STOP_GRANT_REVOKED}",
+            old_value=old_status, new_value="disabled", reason=stop_note,
         )
-    return {"grant": fresh_grant, "job": fresh_job, "stopped": stopped}
+    return {
+        "grant": fresh_grant, "job": fresh_job,
+        "stopped": stopped, "stop_reason": stop_reason if stopped else None,
+    }
 
 
 __all__ = [
-    "GRANT_EXTEND", "GRANT_PERSISTENT", "GRANT_KINDS", "GRANT_STATUSES",
+    "GRANT_EXTEND", "GRANT_PERSISTENT", "GRANT_UNTIL", "GRANT_KINDS", "GRANT_STATUSES",
     "STATUS_PENDING", "STATUS_ACTIVE", "STATUS_DENIED", "STATUS_TIMEOUT", "STATUS_REVOKED",
     "STOP_MAX_RUNS", "STOP_GRANT_REVOKED", "STOP_EXPIRED", "BASIS_RUNS", "BASIS_UNTIL",
     "REVIEW_DAYS_DEFAULT", "REVIEW_DAYS_MAX", "EXHAUSTION_WARN_RUNS", "MAX_REQUEST_ID_LEN",

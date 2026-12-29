@@ -339,6 +339,9 @@ def _summary(job: dict[str, Any], *, latest_run_id: str | None = None) -> dict[s
 
     #120 追加额度字段：``runs_remaining`` / ``estimated_exhaustion_at`` /
     ``stop_reason``（为什么停了 —— 耗尽 / 批准被撤销）。
+    #521 追加时间侧字段：``until``（原始上限）/ ``estimated_stop_at``（两个上限中更早者）/
+    ``stop_basis``（``runs`` | ``until`` | ``None`` —— 先到先停到底是哪个先到）。
+    既有键保持原位不动。
     """
     view = _limits.limit_view(job)
     return {
@@ -358,6 +361,9 @@ def _summary(job: dict[str, Any], *, latest_run_id: str | None = None) -> dict[s
         "timeout_seconds": job.get("timeout_seconds"),
         "delivery_target": job.get("delivery_target"),
         "latest_run_id": latest_run_id,
+        "until": view["until"],
+        "estimated_stop_at": view["estimated_stop_at"],
+        "stop_basis": view["stop_basis"],
     }
 
 
@@ -420,11 +426,14 @@ async def handler(
         story_window: Story 窗口粒度
         max_runs: 最大执行次数（create 必填，不超过生效上限 tools.cron.max_runs_limit，默认 60）
         timeout_seconds: 单次超时秒数（默认 600，≤ 1800）
-        until: 时间上限（create / update）：授权窗口右端点，归一化为 YYYY-MM-DD HH:MM:SS
-            （'2027-03-31' ⇒ 当天 23:59:59；含端点）。到期任务停用。create 可选；
-            update 只能收紧（推后 / 清除被拒 —— 推后要人类批准）
+        until: 时间上限（create / update / renew）：授权窗口右端点，归一化为
+            YYYY-MM-DD HH:MM:SS（'2027-03-31' ⇒ 当天 23:59:59；含端点）。到期任务停用。
+            create 可选；update 只能收紧（推后 / 清除被拒 —— 推后要人类批准）；
+            renew + kind=until 必填，且必须严格晚于当前 until（绝对值）
         clear_until: 清除时间上限（**仅人类 CLI**；智能体调用一律被拒）
         reason: 变更理由（审计留痕）
+        kind: 续期种类（renew）：extend 追加 max_runs / persistent 持久排班 /
+            until 推后时间上限（需 until；其余两种不接受 until）
         owner: 目标归属 profile（**仅 create**；省略 / 等于调用者 ⇒ 原路径无审批；
             跨归属 ⇒ 需人类审批，批准后才落库，见边界 8）
 
@@ -593,6 +602,7 @@ async def handler(
             caller=caller,
             kind=kind,
             add_runs=add_runs,
+            until=until,
             review_days=review_days,
             request_id=request_id,
             reason=reason,
@@ -996,16 +1006,25 @@ async def _renew(
     caller: str,
     kind: str,
     add_runs: int | None,
+    until: str = "",
     review_days: int | None,
     request_id: str,
     reason: str,
 ) -> str:
-    """续期申请（#120）—— 只能**申请**：批准归人（P0 审批卡），拒绝 / 超时 fail-closed。
+    """续期申请（#120 / #521）—— 只能**申请**：批准归人（P0 审批卡），拒绝 / 超时 fail-closed。
+
+    三种批准种类（``GRANT_KINDS``）：
+      - ``extend``：追加 ``max_runs``（需 ``add_runs``；``until`` 必须为空）。
+      - ``persistent``：持久排班（``max_runs = NULL``，带 review 日期）。
+      - ``until``（#521 §5.2）：把时间上限推后到 ``until``（绝对值，必须严格晚于当前
+        ``until`` 且在未来）。任务必须已有 ``until``（没有 ⇒ ``renew_until_no_bound``；
+        首次设置用 ``update``，那是收紧）。
 
     边界 8 · 自续期拒绝：
       - 由定时任务唤起的智能体运行（``SHEPHERD_CRON_CONTEXT`` 非空）一律拒绝 ——
         调度里的智能体不得给自己的任务续期（命令行 ``shepherd cron renew`` 由 SelfGuard 拦）。
-      - 幂等：request_id 相同 → 重放既有结果（同一 request 只落地一次、不重复加额度）。
+      - 幂等：request_id 相同 → 重放既有结果（同一 request 只落地一次、不重复加额度 /
+        不重复推后期限）。
     """
     launched_by = _cron_invoked_by()
     if launched_by:
@@ -1023,7 +1042,13 @@ async def _renew(
         )
 
     added: int | None = None
+    new_until: str | None = None
     if renewal_kind == _limits.GRANT_EXTEND:
+        if _provided(until):
+            return _reject(
+                "until_not_applicable",
+                _t("until_not_applicable", kind=renewal_kind),
+            )
         limit, cap_reject = _cap_or_reject()
         if cap_reject:
             return cap_reject
@@ -1034,6 +1059,42 @@ async def _renew(
                 "add_runs_out_of_range",
                 _t("add_runs_out_of_range", value=add_runs, limit=limit),
             )
+    elif renewal_kind == _limits.GRANT_UNTIL:
+        if not _provided(until):
+            # kind=until 必须给绝对值；缺参数按「非法」报，不落 grant
+            return _reject(
+                "until_invalid",
+                _t("until_invalid", value="", fmt=_time_bounds.INPUT_FORMAT_HINT),
+            )
+        current_until = existing.get("until")
+        if not current_until:
+            # 没有时间上限就无从「续」—— 首次设置是收紧，走 update（#521 §5.2）
+            return _reject(
+                "renew_until_no_bound",
+                _t("renew_until_no_bound", job_id=job_id),
+                job_id=job_id,
+            )
+        new_until, until_reject = _until_or_reject(until)
+        if until_reject:
+            return until_reject
+        assert new_until is not None
+        if new_until <= str(current_until):
+            return _reject(
+                "renew_until_not_later",
+                _t(
+                    "renew_until_not_later",
+                    job_id=job_id, current=current_until, requested=new_until,
+                ),
+                job_id=job_id,
+                current=current_until,
+                requested=new_until,
+            )
+    elif _provided(until):
+        # kind=persistent 同样不接受 until（参数与种类必须匹配）
+        return _reject(
+            "until_not_applicable",
+            _t("until_not_applicable", kind=renewal_kind),
+        )
 
     if review_days is None:
         days = _limits.REVIEW_DAYS_DEFAULT
@@ -1060,6 +1121,7 @@ async def _renew(
         request_id=rid,
         kind=renewal_kind,
         added_runs=added,
+        new_until=new_until,
         review_days=days,
         review_at=_limits.review_date(days),
         requested_by=f"agent:{caller}",
@@ -1081,6 +1143,7 @@ async def _renew(
                 "owner": existing.get("owner") or "",
                 "kind": renewal_kind,
                 "add_runs": added,
+                "until": new_until,
                 "review_days": days,
                 "request_id": rid,
                 "reason": reason,
@@ -1176,14 +1239,34 @@ def _renew_approval_unavailable() -> str | None:
 
 
 def _renew_detail(applied: dict[str, Any]) -> str:
+    """续期结果的一句话摘要（供 ``renewed`` 文案的 ``{detail}`` 占位符）."""
     grant = applied.get("grant") or {}
     job = applied.get("job") or {}
-    if grant.get("kind") == _limits.GRANT_PERSISTENT:
+    grant_kind = grant.get("kind")
+    if grant_kind == _limits.GRANT_PERSISTENT:
         detail = f"kind=persistent (max_runs=None, review {grant.get('review_at')})"
+    elif grant_kind == _limits.GRANT_UNTIL:
+        detail = (
+            f"kind=until until={job.get('until')} "
+            f"(was {grant.get('previous_until') or '-'}, review {grant.get('review_at')})"
+        )
     else:
         detail = f"+{grant.get('added_runs')} runs → max_runs={job.get('max_runs')}"
     if applied.get("reactivated"):
         detail += " · 已恢复调度 · reactivated"
+    elif grant_kind == _limits.GRANT_UNTIL and str(job.get("status") or "") == "disabled":
+        # 已落地但不放行（#521 §5.3）：说明是哪一个上限仍在约束
+        stop_reason = str(job.get("stop_reason") or "")
+        if stop_reason == _limits.STOP_MAX_RUNS:
+            detail += (
+                " · 已落地但未恢复：执行次数已耗尽（stop_reason=max_runs_exhausted）"
+                " · applied but still stopped: run allowance exhausted"
+            )
+        elif stop_reason == _limits.STOP_EXPIRED:
+            detail += (
+                " · 已落地但未放行：新期限已过期（stop_reason=expired）"
+                " · applied but still stopped: the new bound is already past"
+            )
     return detail
 
 
@@ -1281,7 +1364,7 @@ CRON_TOOL_DEF: dict[str, Any] = {
         "默认 60）；timeout_seconds <= 1800（默认 600）\n"
         "  - 可选时间上限 until（'2027-03-31' ⇒ 当天 23:59:59，含端点，本地朴素时间，"
         "不接受时区偏移 / 相对词）：到期任务停用。create 可不给；update 只能收紧"
-        "（推后 / 清除被拒）\n"
+        "（推后 / 清除被拒）；推后时间上限走 action=renew kind=until（需人类批准）\n"
         "  - 由定时任务唤起的智能体不得再创建任务（防递归）\n"
         "  - 调度表达式非法 → 明确报错且不落库\n"
         "  - remove 需用户审批：发飞书授权卡并等待，approve 才移除，"
@@ -1289,8 +1372,9 @@ CRON_TOOL_DEF: dict[str, Any] = {
         "  - 执行额度默认有上限；update 只能**下调** max_runs（提高被拒）。"
         "续期 / 改持久排班用 action=renew：发审批卡、人类批准才生效（P0，拒绝/超时 fail-closed）；"
         "由定时任务唤起的运行不得续期（自续期被拒）。同 request_id 重放只落地一次。\n"
-        "  - show / list 返回 runs_remaining 与 estimated_exhaustion_at；"
-        "stop_reason 说明为什么停（max_runs_exhausted / grant_revoked）\n"
+        "  - show / list 返回 runs_remaining / estimated_exhaustion_at / until / "
+        "estimated_stop_at / stop_basis；stop_reason 说明为什么停"
+        "（max_runs_exhausted / grant_revoked / expired）\n"
         "  - 跨归属登记（create 可选 owner）：不传 / 等于调用者 = 原路径（无审批）；"
         "owner != 调用者 → 必须先经人类审批（不能自批），批准后才落库并记审计，"
         "reject / 超时 fail-closed 不落库\n"
@@ -1374,10 +1458,11 @@ CRON_TOOL_DEF: dict[str, Any] = {
             "until": {
                 "type": "string",
                 "description": (
-                    "时间上限 · Time bound (create optional / update tighten-only): "
-                    "'YYYY-MM-DD' ⇒ end of that day (23:59:59), 'YYYY-MM-DD HH:MM[:SS]' "
-                    "(T separator ok). Local naive time; no timezone offset / relative words. "
-                    "Inclusive: now <= until still runs"
+                    "时间上限 · Time bound (create optional / update tighten-only / "
+                    "renew + kind=until required, must be strictly later than the current "
+                    "until): 'YYYY-MM-DD' ⇒ end of that day (23:59:59), "
+                    "'YYYY-MM-DD HH:MM[:SS]' (T separator ok). Local naive time; no "
+                    "timezone offset / relative words. Inclusive: now <= until still runs"
                 ),
             },
             "clear_until": {
@@ -1393,7 +1478,8 @@ CRON_TOOL_DEF: dict[str, Any] = {
                 "enum": list(_limits.GRANT_KINDS),
                 "description": (
                     "续期种类 · Renewal kind (renew only): extend = 追加执行次数；"
-                    "persistent = 持久排班（无上限，带 review 日期）"
+                    "persistent = 持久排班（无上限，带 review 日期）；"
+                    "until = 推后时间上限（绝对值，需 until，且必须晚于当前 until）"
                 ),
             },
             "add_runs": {
