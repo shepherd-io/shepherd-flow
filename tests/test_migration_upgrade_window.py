@@ -138,6 +138,13 @@ REQUIRED_LATEST_COLUMNS = {
     ("approval_requests", "decided_by_uid"),
     # 072 · 0.8.0 · #213 M2：审批作用域（once / session / always；老行默认 once、不回填）
     ("approval_requests", "scope"),
+    # 074 · 0.8.3 · #510 M1：门禁判定人模式（策略级两列，默认 independent）+ 门禁结论
+    # 审计快照三列（来源 / 当时模式 / 是否同一责任主体；默认 slot / independent / 0）
+    ("workflow_policies", "review_decider_mode"),
+    ("workflow_policies", "qa_decider_mode"),
+    ("issue_gate_results", "decider_source"),
+    ("issue_gate_results", "decider_mode"),
+    ("issue_gate_results", "self_decided"),
 }
 
 #: latest 必须具备的索引（含 050 的 `idx_ar_source_job`、052 的 `idx_ft_task_key`）。
@@ -402,6 +409,12 @@ def _assert_seeded_rows_preserved(db_path: str) -> None:
         "handler",
     )
     assert _row(db_path, "SELECT count(*) FROM issue_roles") == (0,)
+    # 074（0.8.3 · #510 M1）：存量策略行升级后两个 mode 列 = 默认 independent（不回填）；
+    assert _row(
+        db_path,
+        "SELECT review_decider_mode, qa_decider_mode FROM workflow_policies"
+        " WHERE policy_key = 'default'",
+    ) == ("independent", "independent")
     # 063：存量项目升级后 claim_lease_expiry='off'（默认 —— 租约到期不作为隐式过期依据）
     assert _row(
         db_path, "SELECT claim_lease_expiry FROM projects WHERE id = 'prj-upgrade'"

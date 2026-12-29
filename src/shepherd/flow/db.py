@@ -694,6 +694,15 @@ _RUNTIME_COLUMN_DDL: tuple[tuple[str, str, str], ...] = (
     #   claim_lease_expiry：合法值由 flow/sprints.py 写侧校验、读侧 sprint_mode_of 兜底，
     #   缺列 / 脏值 ⇒ off）。本清单与迁移 070 逐列一致（新鲜库与老库列序一致）。
     ("projects", "sprint_mode", "TEXT NOT NULL DEFAULT 'off'"),
+    # 074 · 0.8.3 / #510 M1 · 门禁判定人模式（策略级两列：review / qa，
+    #   默认 independent = 今天行为）+ 门禁结论审计快照三列（来源 / 当时模式 / 是否同一
+    #   责任主体；默认 slot / independent / 0 = 老结论行按显式槽位解释）。只加列零回填，
+    #   与迁移 074 逐列同序一致（新鲜库与老库列序一致）。
+    ("workflow_policies", "review_decider_mode", "TEXT NOT NULL DEFAULT 'independent'"),
+    ("workflow_policies", "qa_decider_mode", "TEXT NOT NULL DEFAULT 'independent'"),
+    ("issue_gate_results", "decider_source", "TEXT NOT NULL DEFAULT 'slot'"),
+    ("issue_gate_results", "decider_mode", "TEXT NOT NULL DEFAULT 'independent'"),
+    ("issue_gate_results", "self_decided", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 #: 044 泛化列（``delivery_manifests`` / ``acceptance_tasks``）—— **不**走 ALTER：
@@ -2856,7 +2865,6 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         if columns and column not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             added.add(f"{table}.{column}")
-
     # 034：项目 KEY / Issue 编号（索引与序号表；列在上面已补）
     conn.executescript(
         """
@@ -3939,6 +3947,15 @@ def _ensure_state_integrity_schema(conn: sqlite3.Connection) -> None:
         """
     )
     # jscpd:ignore-end
+
+    # 第二轮补列：上面的 executescript 会首次创建一部分表（``issue_gate_results`` 等）——
+    # 第一轮循环跑在这些表存在之前会被 ``if columns`` 闸门跳过（074 起新增的
+    # ``issue_gate_results`` 三列就靠这一轮补上）。只补仍缺的列，幂等。
+    for table, column, ddl in _RUNTIME_COLUMN_DDL:
+        columns = _table_columns(conn, table)
+        if columns and column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            added.add(f"{table}.{column}")
 
     # 036 阶段 4：Task 四态的一次性数据回填（``done`` → ``legacy_done``、
     # ``open+assignee`` → ``assigned``）。由 schema_flags 保证只跑一次 ——

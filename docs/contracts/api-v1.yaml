@@ -13239,9 +13239,33 @@ components:
           description: Issue 角色 key 数组（OR 语义）
           items: {type: string}
 
+    WorkflowGateDeciderPolicy:
+      type: object
+      additionalProperties: false
+      description: >-
+        0.8.3 · #510 · 单个门禁的判定人模式（`review` / `qa` 各一个，语义见
+        `docs/design/work-item-status-and-roles.md` §8.17）。`independent`（默认）=
+        必须显式槽位且判定人与经办人不同责任主体；`self_ok` = 槽位为空时兜底到经办人、
+        免除同一责任主体拒绝（身份可证明性 `owner_unknown` 与项目角色门槛不变）。
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [independent, self_ok]
+          description: independent（默认）| self_ok
+
+    WorkflowGateDeciders:
+      type: object
+      additionalProperties: false
+      description: 两道门禁的判定人模式（恒返回两个键；写侧给了就整对象替换）
+      required: [review, qa]
+      properties:
+        review: {$ref: "#/components/schemas/WorkflowGateDeciderPolicy"}
+        qa: {$ref: "#/components/schemas/WorkflowGateDeciderPolicy"}
+
     WorkflowPolicy:
       type: object
-      required: [policy_key, name, initial_status, builtin, revision, transitions]
+      required: [policy_key, name, initial_status, builtin, revision, transitions, gate_deciders]
       properties:
         policy_key: {type: string}
         name: {type: string}
@@ -13251,6 +13275,7 @@ components:
         transitions:
           type: array
           items: {$ref: "#/components/schemas/WorkflowTransition"}
+        gate_deciders: {$ref: "#/components/schemas/WorkflowGateDeciders"}
 
     WorkflowCatalog:
       type: object
@@ -13571,6 +13596,9 @@ components:
         transitions:
           type: array
           items: {$ref: "#/components/schemas/WorkflowTransition"}
+        gate_deciders:
+          allOf: [{$ref: "#/components/schemas/WorkflowGateDeciders"}]
+          description: 可选；缺省 = 两个门禁都是 independent；给了则 review / qa 都必须给
         reason: {type: string, minLength: 1}
 
     WorkflowPolicyUpdateInput:
@@ -13584,6 +13612,9 @@ components:
           type: array
           description: 给了就整表替换
           items: {$ref: "#/components/schemas/WorkflowTransition"}
+        gate_deciders:
+          allOf: [{$ref: "#/components/schemas/WorkflowGateDeciders"}]
+          description: 可选；给了就整对象替换（两个门禁两个 mode 必填），不给保持现值
         reason: {type: string, minLength: 1}
 
     WorkflowPolicyResult:

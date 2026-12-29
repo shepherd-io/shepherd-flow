@@ -81,10 +81,10 @@
 12. **零迁移 / 零新配置 / 零新依赖**（§六）：不加表、不加列、不新增 schema 版本、不加配置
     键；旧库与旧 Issue 零改动（不自动回填、不自动迁移）。
 13. **与 #510 是两条线**（§七）：本设计**不**触碰 gate decider 硬编码
-    （`require_deciders` / `authorize_decider` / `role_assignee`），克隆不拷门禁配置，重绑
-    不判门禁、不补 `reviewer_uid` / `qa_uid`、不改状态；判据是纯结构判据。`#510` 要动的是
-    门禁判定层的可配置化，若将来要在策略上表达门禁参数，那是**另一次**对策略 schema 的
-    扩展（那时才需要迁移）。
+    （`require_deciders` / `authorize_decider` / `role_assignee`），克隆不拷门禁**开关**
+    配置，重绑不判门禁、不补 `reviewer_uid` / `qa_uid`、不改状态；判据是纯结构判据。
+    `#510` 要动的是门禁判定层的可配置化 —— 0.8.3 已另行落地门禁判定人模式
+    （`gate_deciders`，迁移 074；克隆随之**逐字拷贝**该策略字段，见 §七「0.8.3 更新」）。
 
 ---
 
@@ -243,8 +243,10 @@ POST /v1/workflow/policies/{policyKey}/clone
 - 不动任何 `issues.workflow_policy_key`（存量 Issue 的迁移走 §四 的重绑，不是克隆的副作用）；
 - 不动 `workflow_role_presets`（预设按 `(business_line_key, role)` 分，不是按策略分）；
 - 不动源策略行、源迁移边、源角色行（连源 `revision` 都不涨）；
-- **不拷门禁**：源策略上没有门禁字段（`review_required` / `qa_required` / `issue_gates` 都是
-  项目 / Issue 级的，见 §七）。
+- **不拷门禁开关**：源策略上没有门禁 on/off 字段（`review_required` / `qa_required` /
+  `issue_gates` 都是项目 / Issue 级的，见 §七）。策略上的**门禁判定人模式**
+  （`workflow_policies` 的 `review_decider_mode` / `qa_decider_mode`，0.8.3 · #510 M1 起）
+  不是 on/off 开关，属于策略本体 ⇒ **逐字拷贝源**（源 `self_ok` 就拷 `self_ok`）。
 
 ### 3.3 校验与错误码（逐条）
 
@@ -696,6 +698,19 @@ existing_issues = {
    本设计的克隆语义（新字段要不要拷）与重绑判据（新判据要不要筛）—— 那两条规则在本文里是
    明写的，照着扩展即可。
 
+**0.8.3 更新（#510 M1 落地）**：`#510` 采用「配置落在 workflow policy」方案，迁移 074 给
+`workflow_policies` 加了 `review_decider_mode` / `qa_decider_mode`（默认 `independent`
+= 0.8.2 行为）与 `issue_gate_results` 的三个审计列。因此：
+
+- **克隆语义更新**：克隆现在**逐字拷贝**源的 `gate_deciders`（`self_ok` 拷成 `self_ok`；
+  缺列老库读 `independent`）。上面 §3.2 的「不拷门禁」只指门禁 **on/off** 开关
+  （`review_required` / `qa_required` / `issue_gates` 仍不在策略 schema 里）；策略自身的
+  门禁判定人模式属于策略内容，克隆不拷就是静默丢配置。
+- **重绑判据不变**：仍是「当前状态 ∈ 目标策略可达节点集」的纯结构判据，不判门禁 / 不补
+  槽位 / 不改状态；重绑到 `self_ok` 策略只改变该 Issue 后续未判定门禁的判定人语义
+  （详见 `work-item-status-and-roles.md` §8.17）。
+- **操作数不变**：仍 199（只扩 schema，不新增 HTTP 操作）。
+
 ---
 
 ## 八、实现拆分（M1 / M2）与改动清单
@@ -954,7 +969,8 @@ existing_issues = {
 - 不做自动克隆 / 自动绑定 / 自动重绑（全部显式动作 + 审计）；
 - 不做 `workflow` CLI 的其它动词（`policy list` / `status` / `role` / `preset` 的 CLI 面
   留给另一张卡）；
-- 不做 `#510` 的 gate decider 可配置化，不在策略 schema 上预留门禁字段；
+- 不做 `#510` 的 gate decider 可配置化，不在策略 schema 上预留门禁字段（0.8.3 起由 #510
+  另行扩展：迁移 074 + `gate_deciders`，见 §七「0.8.3 更新」）；
 - 不做策略删除 / 归档；不做 Issue 列表的 `workflow_policy_key` 过滤；
 - 不改任何既有读面字段语义、不改 `resolve_policy_key` 的结果（只抽出 `resolve_binding_row`
   并让薄封装等价）。

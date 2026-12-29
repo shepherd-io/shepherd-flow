@@ -223,6 +223,9 @@ def _builtin_policy_view() -> dict[str, Any]:
         "builtin": True,
         "revision": policy.revision,
         "transitions": [t.to_dict() for t in policy.transitions],
+        "gate_deciders": {
+            gate: {"mode": policy.decider_mode(gate)} for gate in GATE_DECIDER_KEYS
+        },
     }
 
 
@@ -260,7 +263,7 @@ def list_presets(conn: sqlite3.Connection | None) -> list[dict[str, Any]]:
 
 
 def policy_view(conn: sqlite3.Connection | None, policy_row: Any) -> dict[str, Any]:
-    """一份策略的完整投影（含迁移边与角色矩阵；读原始行，不做 fail closed 校验）。"""
+    """一份策略的完整投影（含迁移边 / 角色矩阵 / 门禁判定人模式；读原始行，不做 fail closed 校验）。"""
     policy_key = _text(policy_row, "policy_key")
     transitions: list[dict[str, Any]] = []
     if guard.has_table(conn, "workflow_transitions"):
@@ -288,6 +291,7 @@ def policy_view(conn: sqlite3.Connection | None, policy_row: Any) -> dict[str, A
         "builtin": bool(_int(policy_row["builtin"] if "builtin" in _keys(policy_row) else 0)),
         "revision": _int(policy_row["revision"] if "revision" in _keys(policy_row) else 0),
         "transitions": transitions,
+        "gate_deciders": gate_deciders_for_row(policy_row),
     }
 
 
@@ -296,8 +300,7 @@ def list_policies(conn: sqlite3.Connection | None) -> list[dict[str, Any]]:
     if not guard.has_table(conn, "workflow_policies"):
         return [_builtin_policy_view()]
     rows = conn.execute(
-        "SELECT policy_key, name, initial_status, builtin, revision FROM workflow_policies"
-        " ORDER BY builtin DESC, rowid"
+        "SELECT * FROM workflow_policies ORDER BY builtin DESC, rowid"
     ).fetchall()
     return [policy_view(conn, row) for row in rows]
 
@@ -916,6 +919,110 @@ def validate_transitions(
     return out
 
 
+#: 0.8.3 · #510：门禁判定人模式（与 ``status_policy`` 同值；写侧复用的合法集合）。
+GATE_DECIDER_KEYS: tuple[str, ...] = status_policy.DECIDER_GATE_KEYS
+VALID_DECIDER_MODES: tuple[str, ...] = status_policy.VALID_DECIDER_MODES
+
+#: 结构错误（不是对象 / 含未知字段）—— 命令层映射为 400 ``invalid_argument``
+#: （与克隆 / 重绑 body 闭集的 ``unknown_field`` 同口径），不是 ``invalid_workflow_config``。
+GATE_DECIDER_ARGUMENT_REASONS: frozenset[str] = frozenset(
+    {"invalid_gate_deciders", "unknown_field"}
+)
+
+
+def default_gate_deciders() -> dict[str, dict[str, str]]:
+    """缺省判定人模式：两道门禁都是 ``independent``（= 今天行为）。"""
+    return {
+        gate: {"mode": status_policy.DECIDER_MODE_INDEPENDENT}
+        for gate in GATE_DECIDER_KEYS
+    }
+
+
+def validate_gate_deciders(raw: Any) -> dict[str, dict[str, str]]:
+    """校验策略的 ``gate_deciders``（写侧 fail closed；返回归一化后的对象）。
+
+    规则（设计 §3.3）：
+
+    1. 必须是对象；顶层与每个门禁项都不接受未知字段（例如 ``decider_fallback`` /
+       ``independence``）⇒ ``invalid_argument`` / ``unknown_field``。
+    2. 两个门禁 ``review`` / ``qa`` **必须都给**（整对象语义，不做静默半合并）⇒
+       缺项 ``missing_gate_decider_mode`` + ``gate_key``。
+    3. 每个门禁项的 ``mode`` 只能是 ``independent`` / ``self_ok``（大小写严格；``any``、
+       空串等一律拒）⇒ ``invalid_decider_mode`` + ``gate_key`` / ``field``。
+    """
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            "invalid_gate_deciders",
+            "gate_deciders 必须是对象",
+            field="gate_deciders",
+        )
+    unknown = sorted(str(key) for key in raw if str(key) not in GATE_DECIDER_KEYS)
+    if unknown:
+        raise ConfigError(
+            "unknown_field",
+            f"gate_deciders 含未知字段：{unknown[0]}",
+            field=unknown[0],
+        )
+    out: dict[str, dict[str, str]] = {}
+    for gate in GATE_DECIDER_KEYS:
+        item = raw.get(gate)
+        if item is None:
+            raise ConfigError(
+                "missing_gate_decider_mode",
+                f"gate_deciders 缺少门禁 {gate} 的 mode",
+                gate_key=gate,
+                field=f"gate_deciders.{gate}.mode",
+            )
+        if not isinstance(item, dict):
+            raise ConfigError(
+                "invalid_gate_deciders",
+                f"gate_deciders.{gate} 必须是对象",
+                gate_key=gate,
+                field=f"gate_deciders.{gate}",
+            )
+        extra = sorted(str(key) for key in item if str(key) != "mode")
+        if extra:
+            raise ConfigError(
+                "unknown_field",
+                f"gate_deciders.{gate} 含未知字段：{extra[0]}",
+                gate_key=gate,
+                field=extra[0],
+            )
+        mode = item.get("mode")
+        if not isinstance(mode, str) or mode not in VALID_DECIDER_MODES:
+            raise ConfigError(
+                "invalid_decider_mode",
+                f"gate_deciders.{gate}.mode 非法：{mode!r}",
+                gate_key=gate,
+                field=f"gate_deciders.{gate}.mode",
+                allowed=list(VALID_DECIDER_MODES),
+            )
+        out[gate] = {"mode": mode}
+    return out
+
+
+def gate_deciders_for_row(row: Any) -> dict[str, dict[str, str]]:
+    """从策略行容错读 ``gate_deciders``（展示 / 投影用）。
+
+    缺列（老库未迁移）/ 缺值 / 脏值一律回落 ``independent`` —— 展示路径**绝不**
+    因脏值放宽；写路径的严格校验在 :func:`validate_gate_deciders` 与
+    ``status_policy.load_policy``（fail closed）。
+    """
+    keys = _keys(row)
+    out: dict[str, dict[str, str]] = {}
+    for gate in GATE_DECIDER_KEYS:
+        column = status_policy.DECIDER_MODE_COLUMNS[gate]
+        raw = ""
+        if column in keys:
+            try:
+                raw = str(row[column] or "").strip()
+            except (IndexError, KeyError, TypeError):
+                raw = ""
+        mode = raw if raw in VALID_DECIDER_MODES else status_policy.DECIDER_MODE_INDEPENDENT
+        out[gate] = {"mode": mode}
+    return out
+
+
 def validate_initial_status(conn: sqlite3.Connection | None, value: Any) -> str:
     """策略初始状态：必须存在、未删除、且不是终态（``done``）。"""
     status = str(value or "open").strip().lower() or "open"
@@ -1131,6 +1238,9 @@ def issue_workflow_view(
             "builtin": policy.builtin,
             "revision": policy.revision,
             "transitions": [t.to_dict() for t in policy.transitions],
+            "gate_deciders": {
+                gate: {"mode": policy.decider_mode(gate)} for gate in GATE_DECIDER_KEYS
+            },
         },
         "available_transitions": transitions,
         "available_actions": status_policy.actions_for_row(conn, issue_row),

@@ -250,6 +250,8 @@
 4. **不追溯开启**：已越过的门禁后续再开启不追溯；只对新 Issue 或显式 `reopen` 之后的流程生效。
 5. **事件留痕**：策略变更写 domain event（actor、old/new、reason、effective policy）：项目级 `project.gate_policy_changed`，Issue 级 `issue.gate_policy_changed`，跳过写 `issue.gate_skipped`。
 
+**门禁判定人模式（0.8.3 · #510）**：本节的 on/off 层（项目开关 + Issue 覆盖）**不变**；判定人不变式（槽位必填 / 独立性）改为随策略配置 —— 落在 `workflow_policies` 的 `gate_deciders`（`review` / `qa` 各一个 `mode`：`independent` 默认 = 今天行为 / `self_ok` = 经办人可当判定人），细则见 §8.17。`self_ok` 只在门禁**生效**时决定怎么判、谁来判，不改变「生效 / 跳过」的判定。
+
 ### 3.6 自定义字段 `required_at` 的迁移 effect 接点（0.7.1 · #260 设计基线）
 
 自定义字段的必填时点绑定**迁移 effect**，不绑定内置状态名 —— 因此自定义工作流把状态改名或加中间状态后语义仍成立。字段模型见 [自定义字段（v3）](custom-fields.md) §五。
@@ -396,6 +398,7 @@ Issue 级门禁判定能力（0.4.0 · 已落地）：
 - Review 判定：当前 `reviewer_uid` 可以 `pass` / `rework`（否则 `not_reviewer`）；0.5.4 起项目 `maintainer` / `owner` 不受责任身份限制（见下「责任身份」）。
 - QA 判定：当前 `qa_uid` 可以 `pass` / `rework`（否则 `not_qa`）；0.5.4 起项目 `maintainer` / `owner` 不受责任身份限制。
 - 两者都必须在有效策略下与经办人**不同责任主体**（与 `acceptance_independence` 同判据，owner 级），否则 `self_review` / `self_qa`。
+  （0.8.3 · #510：这条不变式改为**策略级**可配 —— `workflow_policies.gate_deciders` 的 `mode`，默认 `independent` 即上面两条；`self_ok` = 槽位为空兜底到经办人并免除同一责任主体拒绝，见 §8.17。身份不可证明 `owner_unknown`、项目角色门槛与上述权限边界不变。）
 - 设置 `reviewer_uid` / `qa_uid`、修改项目级或 Issue 级门禁策略、跳过门禁：仅项目管理员（`maintainer` / `owner`）；普通经办人 403 `forbidden_role`；`skip` 必须带 `reason`。
 - 完成确认仍只由 Verifier / 人类 Issue owner 执行；Reviewer / QA 不能代确认，门禁 `pass` 不等于 `done`。
 - First Owner 不授予任何权限；能否 start / resolve 仍由角色门槛与 `own/assignee` 条件层判定。
@@ -455,13 +458,13 @@ Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局
 - `sub_flow_conflict`：同一个 Phase / Task 作用域已有 active Sub Flow。
 - `flow_binding_superseded`：操作的绑定已被新版本取代。
 - `task_acceptance_not_supported`：试图对 Task 做独立验收。
-- `reviewer_uid_required`：有效 Review 策略需要判定人，但 `reviewer_uid` 为空（`in_progress -> resolved` 时检查）。
-- `qa_uid_required`：有效 QA 策略需要判定人，但 `qa_uid` 为空（`in_progress -> resolved` 时检查）。
+- `reviewer_uid_required`：有效 Review 策略需要判定人，但 `reviewer_uid` 为空（`in_progress -> resolved` 时检查）。0.8.3 · #510 起判据为「有效判定人为空」：`self_ok` 且经办人非空 ⇒ 兜底不再报（§8.17）。
+- `qa_uid_required`：有效 QA 策略需要判定人，但 `qa_uid` 为空（`in_progress -> resolved` 时检查）；同上。
 - `not_reviewer`：操作人不是当前 `reviewer_uid`。
 - `not_qa`：操作人不是当前 `qa_uid`。
 - `review_not_passed`：QA 判定时 Review 既未 `pass` 也未按策略 `skip`。
-- `self_review`：`reviewer_uid` 与经办人同一责任主体。
-- `self_qa`：`qa_uid` 与经办人同一责任主体。
+- `self_review`：`reviewer_uid` 与经办人同一责任主体（`independent` 下；`self_ok` 下不再出现，结论记 `self_decided=1`）。
+- `self_qa`：`qa_uid` 与经办人同一责任主体（同上）。
 - `invalid_status`（0.7.0 · #434 M5）：状态纠错的 `target_status` 不在项目当前有效状态目录里（内置 8 个状态，不含 `archived` + 未软删自定义状态；0.8.2 · #540 起含 `assigned`），或试图纠错到 `archived`（`archived` 不是状态目录项、永远不是 target）。`allowed` 列出当前有效目录。
 - `field_required`（0.7.1 · #260 设计基线）：`required_at` 检查点上必填自定义字段缺失；`details.missing_fields` 列出缺失 key，同事务回滚（§3.6）。
 
@@ -604,6 +607,8 @@ Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局
 - 与 `flow_gate_results` 的关系：后者是 Flow 层（联调验收，按 `binding_id + gate_key`）；`issue_gate_results` 是生命周期层（Issue 级 `review` / `qa`），两者不合并、不互相代替。
 
 **落地形态（迁移 `054_issue_review_qa_gates.sql`）**：`issues` 增 `reviewer_uid` / `qa_uid`（`TEXT NOT NULL DEFAULT ''`）与 `review_policy` / `qa_policy`（`TEXT NOT NULL DEFAULT 'inherit'`，无 CHECK，合法值由 `flow/issue_gates.py` 写侧校验、读侧兜底为 `inherit`）；新表 `issue_gate_results` + 索引 `idx_igr_lookup(issue_id, gate_key, created_at_ms)` + 两只拒 UPDATE/DELETE 的只追加触发器；`snapshot_ref` 取 `cycle:<reopen_count>`（返工 / 重开让快照前进 ⇒ 旧 `pass` 自动失效，行不删）。`flow/db.py` 的运行时自愈（`_RUNTIME_COLUMN_DDL` / `RUNTIME_REQUIRED_TABLES` + 同构 DDL）与迁移逐列一致（**改一处要改两处**）。
+
+**审计快照（0.8.3 · #510 M1 · 迁移 074 加列）**：`issue_gate_results` 增 `decider_source`（`slot` | `assignee_fallback`，默认 `slot`）/ `decider_mode`（`independent` | `self_ok`，默认 `independent`）/ `self_decided`（0/1，默认 0）—— 结论行是 append-only 的历史真源，判定当时的模式 / 来源 / 是否同一责任主体随结论一起落库；老行按显式槽位 + `independent` 解释（零回填）。写入与读面透传（`append_result` / `results_for` / 门禁事件 payload）随 M2 落地，详见 §8.17。
 
 ---
 
@@ -1086,9 +1091,11 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
   真源抽出 `workflow_config.resolve_binding_row()`。
 - **零迁移、零新配置键、零新依赖**：复用 062 已有的表与 `domain_events` / 幂等表；绑定变更
   **不**自动重绑（重绑是显式动作 + 审计）；旧库缺表走 `_precondition` 结构化失败。
-- **与 #510 的边界**：不触碰 gate decider（`require_deciders` / `authorize_decider` /
+- **与 #510 的边界**：本设计不触碰 gate decider（`require_deciders` / `authorize_decider` /
   `role_assignee`），不在策略 schema 上预留门禁字段；重绑不补 `reviewer_uid` / `qa_uid`、
-  不重跑门禁。
+  不重跑门禁。（0.8.3 起 #510 的 M1 已另行落地 `gate_deciders`：迁移 074，克隆随之逐字
+  拷贝该策略字段；重绑判据仍纯结构 —— 见 §8.17 与
+  [workflow-policy-clone-rebind.md](workflow-policy-clone-rebind.md) §七「0.8.3 更新」。）
 - **落地状态**：已落地（0.8.2）：M1 克隆（`POST …/policies/{policyKey}/clone`、CLI
   `shepherd workflow policy clone`）与 M2 重绑（`POST …/policies/{policyKey}/rebind-issues`、
   CLI `shepherd workflow policy rebind-issues`、绑定漂移块 `existing_issues`）；契约操作数
@@ -1148,6 +1155,86 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 `tests/test_workflow_foundation.py`（8 态 / 迁移边 / 语义字典）、
 `tests/test_issues_api.py` / `tests/test_api_ops_write.py`（读面过滤与纠错）、
 `tests/test_flow_reopen_guard.py`（写手登记 + 反证）。
+
+### 8.17 门禁判定人模式 `gate_deciders`（0.8.3 · #510，M1 配置面）
+
+**问题**：门禁判定人不变式（必须显式 `reviewer_uid` / `qa_uid` 槽位、判定人与经办人必须
+不同责任主体）是代码常量。小团队单人 / 智能体自评场景没有合法出口，「谁能点」（迁移
+角色矩阵，已数据化）与「谁能判」（门禁判定人，写死）被拆成两层。
+
+**方案**：把判定人不变式放进 **workflow policy**（与迁移角色矩阵同一对象），每道门禁
+一个**语义字段**（不是两个正交开关）：
+
+- `gate_deciders = {"review": {"mode": ...}, "qa": {"mode": ...}}`，`mode ∈
+  {`independent`, `self_ok`}`，**默认 `independent` = 今天的行为**（显式槽位必填 + 责任
+  主体必须不同）。
+- `self_ok` —— **经办人可当判定人**：槽位为空时判定人兜底到当前 `issues.assignee`，并
+  免除「与经办人同一责任主体」的拒绝（显式槽位仍优先；`decided_by` 永远记实际下判人；
+  `owner_unknown`（身份不可证明）与项目角色门槛 `>= developer` 不变；`self_ok` 也记录
+  `self_decided` 供审计）。
+- 传播：`issues.workflow_policy_key` 快照的是 key 不是内容 ⇒ 改策略立刻影响该 key 的
+  所有 Issue，只对**尚未判定**的门禁生效；内置 `default` 只读 ⇒ 存量用 #511 的
+  clone → PATCH mode → rebind-issues。
+
+**存储（迁移 074，只加列、零回填）**：
+
+- `workflow_policies.review_decider_mode` / `qa_decider_mode`（`TEXT NOT NULL DEFAULT
+  'independent'`）；
+- `issue_gate_results.decider_source`（`slot` | `assignee_fallback`）/
+  `decider_mode`（`independent` | `self_ok`）/ `self_decided`（0/1）—— 门禁结论是
+  append-only 的历史真源，判定当时的模式 / 来源 / 是否同一责任主体随结论落库。
+- `flow/db.py::_RUNTIME_COLUMN_DDL` 与迁移 074 逐列同序（**改一处要改两处**）。无 CHECK：
+  写侧校验、读侧 fail closed。
+
+**API 形状**：`WorkflowPolicy` 读面**恒返回** `gate_deciders`（含内置 `default`）；
+`GET /v1/workflow` 的 `policies[]`、`GET /v1/issues/{id}/workflow` 的 `policy` 同形。
+`POST /v1/workflow/policies` 可选 `gate_deciders`（缺省 = 全 `independent`；给了则
+`review` / `qa` 都必须给）；`PATCH /v1/workflow/policies/{policyKey}` 给了就**整对象
+替换**、不给保持现值、同值 200 `changed=false`（revision 不涨、不写事件、无新事件）；
+`POST …/{policyKey}/clone` **逐字拷贝源**（0.8.2 #511 的「不拷门禁」口径随本迁移作废 ——
+见 [workflow-policy-clone-rebind.md](workflow-policy-clone-rebind.md) §七）。
+写侧仍 `workflow:manage`；**不新增权限档、不新增 HTTP 操作、不新增 CLI 动词**。
+
+**写侧校验与错误**（无新增错误码）：
+
+- `gate_deciders` 不是对象 / 含未知字段（例如 `decider_fallback` / `independence`）⇒ 400
+  `invalid_argument`（`reason="unknown_field"` 或 `field=...`）；
+- 缺 `review` / `qa` ⇒ 400 `invalid_workflow_config` /
+  `reason="missing_gate_decider_mode"` + `gate_key`；
+- `mode` 不在 `{independent, self_ok}`（含大小写不规范 / `any` / 空串）⇒ 400
+  `invalid_workflow_config` / `reason="invalid_decider_mode"` + `gate_key` + `field`；
+- 内置 `default` 的 update ⇒ 400 `builtin_policy_immutable`（既有）；策略不存在 ⇒ 404
+  `workflow_not_found`（既有）。
+
+**读侧对脏值的态度（两类）**：
+
+- 显式读面 / 策略引擎（`status_policy.load_policy`、`GET /v1/issues/{id}/workflow`）：
+  坏 mode ⇒ `PolicyError` / 409 `workflow_config_invalid`（`reason="invalid_decider_mode"`，
+  fail closed，不回落更宽松默认）；**缺列 / 缺值**（老库未迁移）⇒ `independent`。
+- 纯展示投影 `workflow_config.policy_view` / `gate_deciders_for_row`：缺列 / 脏值一律按
+  `independent` 展示（绝不放宽）。
+
+**判定语义（M1 不改判定；下表的执行面由 M2 落地）**：
+
+- 有效判定人单一真源 `effective_decider(conn, row, gate)`：`issue_roles` 对应角色行（非空）
+  > 旧列 `issues.reviewer_uid` / `qa_uid`（非空）> （仅 `self_ok`）`issues.assignee` > 空。
+  `require_deciders` / `authorize_decider` / `role_assignee` / 读面 `gate_policy` /
+  `current_responsible` 全部走它（同时关掉 `decider_of` 只读旧列与 `role_assignee` 优先
+  `issue_roles` 的现有分叉）。
+- `self_ok` 下 `status_policy.role_assignee("reviewer" | "qa")` 槽位为空时兜底到
+  `issues.assignee`，`holds_role` 同步 ⇒ 策略里**所有**引用 `reviewer` / `qa` 的迁移
+  （含 `reopen_resolved` / `reopen_reviewed`）对该策略的经办人开放（正式拍板：这是
+  Issue 级 reviewer / qa 角色的整体语义，不窄化为「仅门禁 pass」）。
+- `independent`（默认）下既有行为、错误码（`reviewer_uid_required` / `qa_uid_required` /
+  `self_review` / `self_qa` / `owner_unknown` / `not_reviewer` / `not_qa`）逐字不变。
+
+**兼容与验证**：老库缺列读 `independent`；旧 `issue_gate_results` 行读
+`slot` / `independent` / `0`；契约操作数不变（199），只扩 schema
+（`WorkflowGateDeciderPolicy` / `WorkflowGateDeciders`）。M1 验证：
+`tests/test_gate_decider_modes.py`（1–13：缺省 / 显式 / 非法 mode / 缺门禁 / 未知字段 /
+PATCH 修订与同值 / 内置只读 / clone 逐字拷贝 / 幂等 body 哈希 / 迁移 074 与老库自愈 /
+契约 / 权限 / 脏值 fail closed）+ `tests/test_schema_baseline.py`（latest 74）+
+`tests/test_migration_upgrade_window.py`（074 五列）。
 
 ## 九、验收标准
 

@@ -1871,12 +1871,15 @@ class ApiApp:
     ) -> Response:
         self._require_workflow_write_headers(request)
         body = dict(request.body or {})
+        if "gate_deciders" in body and body["gate_deciders"] is None:
+            raise errors.invalid_argument("invalid_gate_deciders", field="gate_deciders")
         result = flow_commands.create_workflow_policy(
             credential,
             policy_key=_optional_text(body, "policy_key") or "",
             name=_optional_text(body, "name") or "",
             initial_status=_optional_text(body, "initial_status") or "open",
             transitions=body.get("transitions"),
+            gate_deciders=body.get("gate_deciders"),
             reason=_optional_text(body, "reason") or "",
             expected_revision=request.expected_revision,
             request_id=request.request_id,
@@ -1964,6 +1967,8 @@ class ApiApp:
     ) -> Response:
         self._require_workflow_write_headers(request)
         body = dict(request.body or {})
+        if "gate_deciders" in body and body["gate_deciders"] is None:
+            raise errors.invalid_argument("invalid_gate_deciders", field="gate_deciders")
         result = flow_commands.update_workflow_policy(
             credential,
             policy_key=request.path_params.get("policyKey", ""),
@@ -1974,6 +1979,7 @@ class ApiApp:
                 else None
             ),
             transitions=body.get("transitions"),
+            gate_deciders=body.get("gate_deciders"),
             reason=_optional_text(body, "reason") or "",
             expected_revision=request.expected_revision,
             request_id=request.request_id,

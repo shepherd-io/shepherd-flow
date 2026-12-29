@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
 
 from . import _sqlite_guard as guard
 from . import authz, role_selection
@@ -100,6 +100,30 @@ REASON_ALLOWED_ROLES_UNAVAILABLE = "allowed_roles_unavailable"
 #: 固定原路径的迁移：``accepted -> reopen`` 不读取配置角色/any_developer（安全边界）。
 FIXED_REOPEN_ACCEPTED = "reopen_accepted"
 
+#: 0.8.3 · #510：门禁判定人模式（策略级，按门禁各一个）。
+#: - ``independent``（默认，= 今天行为）：门禁生效必须显式槽位，且判定人与经办人不同
+#:   责任主体（owner 级）。
+#: - ``self_ok``：槽位为空时判定人兜底到当前经办人，并免除「同一责任主体」拒绝；
+#:   身份可证明性（``owner_unknown``）与项目角色门槛不变。
+DECIDER_GATE_KEYS: tuple[str, ...] = ("review", "qa")
+DECIDER_MODE_INDEPENDENT = "independent"
+DECIDER_MODE_SELF_OK = "self_ok"
+VALID_DECIDER_MODES: tuple[str, ...] = (
+    DECIDER_MODE_INDEPENDENT,
+    DECIDER_MODE_SELF_OK,
+)
+
+#: 门禁 → ``workflow_policies`` 列名（迁移 074 / ``flow/db.py::_RUNTIME_COLUMN_DDL``）。
+DECIDER_MODE_COLUMNS: dict[str, str] = {
+    "review": "review_decider_mode",
+    "qa": "qa_decider_mode",
+}
+
+#: 默认 / 回落的判定人模式（两道门禁都 ``independent`` = 今天行为）。
+_DEFAULT_DECIDER_MODES: dict[str, str] = {
+    gate: DECIDER_MODE_INDEPENDENT for gate in DECIDER_GATE_KEYS
+}
+
 
 class PolicyError(Exception):
     """策略/配置层的拒绝（稳定错误码 + 机器可读 detail）。"""
@@ -146,9 +170,15 @@ class Policy:
     builtin: bool
     revision: int
     transitions: tuple[Transition, ...] = ()
+    #: 门禁 → 判定人模式（``review`` / ``qa``，默认全 ``independent`` = 今天行为）。
+    decider_modes: Mapping[str, str] = field(default_factory=lambda: dict(_DEFAULT_DECIDER_MODES))
 
     def for_effect(self, effect: str) -> tuple[Transition, ...]:
         return tuple(t for t in self.transitions if t.effect == effect)
+
+    def decider_mode(self, gate_key: str) -> str:
+        """某道门禁的判定人模式（未知门禁 / 缺值 ⇒ ``independent``，绝不放宽）。"""
+        return self.decider_modes.get(str(gate_key or ""), DECIDER_MODE_INDEPENDENT)
 
 
 @dataclass(frozen=True)
@@ -212,6 +242,7 @@ def _builtin_policy() -> Policy:
         builtin=True,
         revision=1,
         transitions=transitions,
+        decider_modes=dict(_DEFAULT_DECIDER_MODES),
     )
 
 
@@ -481,6 +512,37 @@ def _load_transitions(
     return tuple(transitions)
 
 
+def _decider_modes_from_row(
+    row: Any, columns: set[str], policy_key: str
+) -> dict[str, str]:
+    """从策略行读两道门禁的判定人模式并校验（缺列 / 缺值 ⇒ independent；脏值 fail closed）。"""
+    modes: dict[str, str] = {}
+    for offset, gate in enumerate(DECIDER_GATE_KEYS):
+        column = DECIDER_MODE_COLUMNS[gate]
+        if column not in columns:
+            modes[gate] = DECIDER_MODE_INDEPENDENT
+            continue
+        # SELECT 列表固定把两列追加在 5 / 6 位（policy_key..revision 之后）⇒ 按位置取，
+        # 不依赖传入连接的 row_factory（tuple 行 / Row 行都能读）。
+        index = 5 + offset
+        raw = str(row[index] or "").strip() if index < len(row) else ""
+        if not raw:
+            modes[gate] = DECIDER_MODE_INDEPENDENT
+            continue
+        if raw not in VALID_DECIDER_MODES:
+            raise _config_invalid(
+                "invalid_decider_mode",
+                f"策略 {policy_key} 的 {column} 非法：{raw!r}",
+                policy_key=policy_key,
+                gate_key=gate,
+                field=f"gate_deciders.{gate}.mode",
+                value=raw,
+                allowed=list(VALID_DECIDER_MODES),
+            )
+        modes[gate] = raw
+    return modes
+
+
 def load_policy(conn: sqlite3.Connection | None, policy_key: str) -> Policy:
     """读并校验一份策略。坏配置 ⇒ :class:`PolicyError`（fail closed）。
 
@@ -498,9 +560,18 @@ def load_policy(conn: sqlite3.Connection | None, policy_key: str) -> Policy:
         )
     assert conn is not None
     try:
+        # 列集合走 guard.table_columns（#353 的静态 schema 缓存）：``load_policy`` 在读
+        # 热路径上（``/v1/issues/{id}`` 每次调用），现跑 ``PRAGMA table_info`` 会被
+        # ``test_api_read_concurrency`` 的「热路径零 schema introspection」判据拦住。
+        # 不可缓存（内存库 / 事务中 / 假连接）时 guard 自行回退直接查询，语义不变。
+        policy_columns = guard.table_columns(conn, "workflow_policies")
+        select_columns = ["policy_key", "name", "initial_status", "builtin", "revision"]
+        for gate in DECIDER_GATE_KEYS:
+            column = DECIDER_MODE_COLUMNS[gate]
+            # 老库缺列（074 之前）⇒ 空值 = 内置默认 independent（今天行为）。
+            select_columns.append(column if column in policy_columns else f"'' AS {column}")
         policy_row = conn.execute(
-            "SELECT policy_key, name, initial_status, builtin, revision"
-            " FROM workflow_policies WHERE policy_key = ?",
+            "SELECT " + ", ".join(select_columns) + " FROM workflow_policies WHERE policy_key = ?",
             (key,),
         ).fetchone()
     except sqlite3.Error as exc:
@@ -562,6 +633,7 @@ def load_policy(conn: sqlite3.Connection | None, policy_key: str) -> Policy:
         builtin=bool(policy_row[3]),
         revision=_int(policy_row[4]),
         transitions=transitions,
+        decider_modes=_decider_modes_from_row(policy_row, policy_columns, key),
     )
 
 
