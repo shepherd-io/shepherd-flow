@@ -320,7 +320,7 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
   无结论 ⇒ 发框架事件（四要素）。超时提示属**框架级事件**（`post+md`，见
   `design-message-visual-tiers-v1.0` §二/§三），不是灰字工具进度。
   超时不把该消息标记为已处理（允许平台重投后重新处理）
-- **超时提示里的两个数字必须如实**（GitHub #532）：
+- **超时提示里的两个数字必须如实**（0.8.1 · #532 已落地）：
   - **阈值** = 真正命中的那个判据：`stall` ⇒ 无进展窗口 `gateway_timeout`；
     `hard_cap` ⇒ 绝对上限 `gateway_timeout × _GW_HARD_CAP_FACTOR`。撞上限时不许再
     把 stall 窗口（600s）印成「阈值」。

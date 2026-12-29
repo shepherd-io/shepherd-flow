@@ -870,6 +870,33 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
    ```
 
+### 2.26 升级到 0.8.1
+
+0.8.1 是 0.8.0 之上的快修版本，六项修复：畸形文本守卫补上 Anthropic 风格冒号伪调用 `<terminal: invoke name="terminal">`（#513，剥掉冒号后缀再按已知工具名匹配，且冒号后缀本身算开标签畸形 ⇒ `pseudo_tool_call:<terminal>`）；`complete_task` 与 own/assignee 兜底闸门按 `ROLE_ORDER` **层级**判（#506，`>= developer`），缺 opt-in `task:manage` 的 `maintainer` / `owner` 仍能完成自己名下的 Task，`reporter` 及以下仍被拒；牧笛收尾声明落**持久 outbox**（#306，runtime 迁移 **037** `flute_closure_outbox`，回合绑定 `turn_id` 后声明落库 `pending`，边界回写 `delivered` / `attempts+1`，启动只对 `interrupted` 回合用同一 `msg_id` 幂等补投、失败有界到 `abandoned`）；hard-timeout 提示如实打印真正命中的判据阈值（`hard_cap` = `gateway_timeout × _GW_HARD_CAP_FACTOR`，不再是 stall 窗口）与整轮墙钟用时 / 判据命中读数两个数字，心跳线程活到 pipeline 真正结束（#532）；memory curator 周整理先晋升 >7 天短期记忆（confidence > 0.3）到衰减档再衰减（#533）；`reassign` / `dispatch` / `decline` 遵循 Task 四态规则（#539，派到人 `open -> assigned`，撤回 / 拒绝 `assigned -> open`，`in_progress` / 终态不动）。**有 schema 增量（一个 runtime 迁移，无破坏性迁移）**：runtime.db 新增迁移 **037**（`037_flute_closure_outbox.sql`，只新建 `flute_closure_outbox` 表 + 索引 `idx_flute_closure_outbox_status(profile_id, status)`，`CREATE TABLE/INDEX IF NOT EXISTS`，无 `ALTER`、无回填、无 CHECK、无外键、无数据变更）；flow.db **无新迁移**（latest 仍是 **072**），升级支持基线仍是 **043**（0.2.0）。不新增 `config.yaml` 键、环境变量或 Python 依赖；HTTP 契约仍 **196** 个操作（`info.version` 为 `0.8.1`，无新路由 / 新权限 / 新错误码）。完整说明见 [releases/v0.8.1.md](releases/v0.8.1.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.8.0 = 072，0.8.1 = flow 072 / runtime 037。043 / 049 两个冻结快照 → latest（072）的路径仍由 PR 门禁 `migration-window` 验证；`schema_baseline`、冻结快照与 `flow/db.py` 零改动。
+2. **备份照旧。** 换包前备份 `flow.db`、`identity.db`、`memory.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚 = 停进程 → 换回 0.8.0 包与备份，WAL 文件一并处理）。
+3. **只有 runtime 迁移 037，且无破坏性变更。** `037_flute_closure_outbox.sql` 只加一张纯增量表 `flute_closure_outbox`（主键 `(profile_id, peer_key, conversation_id)`，与内存声明表同键同语义）与一个索引；不 `ALTER` 任何既有表、不回填、不 seed、不删列。`runtime.db` 启动不跑 `MigrationRunner`：表由 `flute_closure.py::ClosureOutbox.ensure_schema()` 执行同一份 DDL（`CLOSURE_OUTBOX_DDL`）幂等自愈，**老 runtime.db 首次使用时自动补出空表**；既有中断回合（无 outbox 行）不被重放，行为不变。flow.db **无迁移要跑**（latest 仍 072）。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.8.1`。
+5. **配置面：无新键（无需改配置）。** 没有新环境变量或 Python 依赖；`docs/design/configuration-facts.md` 仅因源码行号漂移重新生成（`scripts/gen-config-table.py --check` 绿）。
+6. **新 API 面 / 新权限：无。** HTTP 契约仍 **196** 个操作（`info.version` 为 `0.8.1`），无新路由、无新错误码、无新权限档；`docs/contracts/api-v1.yaml` 只在既有 `complete_task` / `reassign` / `decline` 描述里补了行为口径。
+7. **行为变化：**
+   - **畸形文本守卫（#513）**：冒号后缀伪调用（如 `<terminal: invoke name="terminal">`）现在被判 `pseudo_tool_call:<tool>`（框架提醒 / 重试语义，与既有畸形守卫同出口），不再当最终答复发给用户；普通 `<terminal>` / `<terminal …>` 形状、代码块、行内代码不受影响。
+   - **`complete_task` / own 兜底按层级（#506）**：有效角色 `>= developer` 且满足经办人 / 活跃 claim 条件即可走兜底（`task:claim` 授权 + `task.assignee` 校验），缺 opt-in 高档授权的 `maintainer` / `owner` 不再因升角色丢权限；`reporter` 及以下仍进不了兜底通道；非经办人的高角色仍 403 `forbidden_role`。
+   - **牧笛收尾 outbox（#306）**：回合被 SIGTERM / 硬杀中断时，声明的收尾在下次启动时用同一 `msg_id` 幂等补投（只对 `turn_journal.status='interrupted'` 的回合；`OUTBOX_MAX_ATTEMPTS = 5` 后标 `abandoned` 并回到「未闭合」可见面）；无回合绑定的调用方（单测 / 非网关）纯内存行为逐字不变。
+   - **hard-timeout 文案与心跳（#532）**：超时提示的阈值 = 真正命中的判据（`hard_cap` = 绝对上限，`stall` = 无进展窗口）；`GatewayHardTimeout.elapsed` 是线程池 join 后的整轮墙钟，判据命中读数移到 `criterion_elapsed`，提示两个数都印；心跳在独立守护线程上活到 pipeline 真正结束。zh / en 文案有改。
+   - **记忆衰减档（#533）**：`run_weekly()` 先晋升 >7 天且 confidence > 0.3 的短期记忆到衰减档再走 `_decay_short_term()`；晋升行保留置信度、14 天衰减时钟从晋升时刻起算；其余短期行仍走 ×0.70；`long_term` 不动；二次运行幂等。
+   - **Task 四态跟随 assignee（#539）**：`reassign` / `dispatch`（非空 `to_uid`）把 `open` 任务置 `assigned`（重复派同一人会把遗留 `open + assignee` 行治好）；撤回（`to_uid=""`）与 `decline` 把 `assigned` 回 `open`；`in_progress` / `resolved` / 终态不动；claim / release / verdict 语义与权限不变。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.8.1；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   python3 scripts/adr.py check
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
