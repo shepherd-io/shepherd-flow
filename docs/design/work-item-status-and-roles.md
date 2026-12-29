@@ -332,7 +332,7 @@
 - 项目级 `PATCH /v1/projects/{projectId}` 扩展：可设 `review_required` / `qa_required`（布尔，默认 `false`），仅 `maintainer` / `owner`；写 `project.gate_policy_changed`。
 - `POST /v1/issues/{issueId}/status-corrections`（0.7.0 · #434 M5 · 已落地）：**管理员状态纠错** —— 任意来源状态（含 `done`、含 `archived`）→ 项目当前有效状态目录里的任意状态。body 必填 `target_status` + `reason`，可选 `evidence`；仅 `maintainer` / `owner`（`issue:correct_status`，与 `issue:gate_decide` 同档），`developer` / `reporter` ⇒ 403，自动化主体 ⇒ 403 `automation_principal_denied`。**不是 `reopen`**：不走迁移矩阵、不复用任何正常迁移入口；`archived` 永不是目标（`invalid_status`）；目标 == 当前 ⇒ 200 `changed=false`。状态真变化 ⇒ `reopen_count + 1`（快照 `cycle:N -> N+1`）、`revision + 1`、只追加 `issue.status_corrected` 事件 + 一条同名结构化应用日志；不写 `issue_gate_results`、不伪造 pass / rework、不动 `resolved_at_ms` / `verified_at_ms`。详见 §8.14。
 - `PATCH /v1/tasks/{taskId}` / `PATCH /v1/phases/{phaseId}`（0.5.3 · 已落地）：只改 `title`（body 白名单只认它）；`Idempotency-Key` 与 `If-Match` 必填；同值 ⇒ 200 `changed=false`（不涨版本、不写事件）、有变化 ⇒ `revision+1` + `task.updated` / `phase.updated`。Task 权限 = `task:update_status`（maintainer）或 `task:update_own`（own 条件层）；Phase 权限 = `issue:update`（developer 并集创建者本人）。详见 §8.10。
-- `POST /v1/workflow/policies/{policyKey}/clone` 与 `POST /v1/workflow/policies/{policyKey}/rebind-issues`（0.8.2 · #511 设计基线，未实现）：前者以既有策略（含内置 `default`）为底稿克隆一份新策略；后者把**存量 Issue** 的 `workflow_policy_key` 改绑到目标策略（选择器二选一、`dry_run`、跳过并报告）。绑定变更**仍不自动追溯**已有 Issue —— 重绑是显式动作。详见 §8.15 与 [workflow-policy-clone-rebind.md](workflow-policy-clone-rebind.md)。
+- `POST /v1/workflow/policies/{policyKey}/clone` 与 `POST /v1/workflow/policies/{policyKey}/rebind-issues`（0.8.2 · #511，已落地）：前者以既有策略（含内置 `default`）为底稿克隆一份新策略；后者把**存量 Issue** 的 `workflow_policy_key` 改绑到目标策略（选择器二选一、`dry_run`、跳过并报告）。绑定变更**仍不自动追溯**已有 Issue —— 重绑是显式动作。详见 §8.15 与 [workflow-policy-clone-rebind.md](workflow-policy-clone-rebind.md)。
 
 旧的具体动作端点可以保留为 `transitions` 的别名；新客户端只依赖 `available_actions`。
 
@@ -1082,8 +1082,10 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
 - **与 #510 的边界**：不触碰 gate decider（`require_deciders` / `authorize_decider` /
   `role_assignee`），不在策略 schema 上预留门禁字段；重绑不补 `reviewer_uid` / `qa_uid`、
   不重跑门禁。
-- **落地状态**：设计定稿（docs-only），拆 M1（克隆）/ M2（重绑 + 漂移 + CLI + 文档），
-  契约操作数 `196 → 197 → 198`，同步点见设计文档 §8.3。
+- **落地状态**：已落地（0.8.2）：M1 克隆（`POST …/policies/{policyKey}/clone`、CLI
+  `shepherd workflow policy clone`）与 M2 重绑（`POST …/policies/{policyKey}/rebind-issues`、
+  CLI `shepherd workflow policy rebind-issues`、绑定漂移块 `existing_issues`）；契约操作数
+  `196 → 197 → 198 → 199`，同步点见设计文档 §8.3。
 
 ## 九、验收标准
 

@@ -855,6 +855,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "clone_workflow_policy",
         body_required=True,
     ),
+    # 0.8.2 · #511 M2 · 存量 Issue 重绑到目标策略（目标在路径）
+    RouteSpec(
+        "POST",
+        "/v1/workflow/policies/{policyKey}/rebind-issues",
+        "rebind_issue_policies",
+        body_required=True,
+    ),
     RouteSpec(
         "PATCH",
         "/v1/workflow/policies/{policyKey}",
@@ -1567,12 +1574,19 @@ class ApiApp:
         return _json(200, workflow_config.catalog(conn))
 
     def _workflow_bindings(self, conn: sqlite3.Connection, project_id: str) -> Response:
-        """``GET /v1/projects/{projectId}/workflow-bindings`` —— 项目策略绑定清单。"""
+        """``GET /v1/projects/{projectId}/workflow-bindings`` —— 项目策略绑定清单。
+
+        每行带派生**漂移块** ``existing_issues``（不落库）：本项目非归档 Issue 里
+        按当前绑定解析、胜出的是本行的有多少、其中有多少仍停在别的 policy_key 上。
+        """
+        bindings = workflow_config.list_bindings(conn, project_id)
+        for row in bindings:
+            row["existing_issues"] = workflow_config.binding_drift(conn, project_id, row)
         return _json(
             200,
             {
                 "project_id": project_id,
-                "bindings": workflow_config.list_bindings(conn, project_id),
+                "bindings": bindings,
             },
         )
 
@@ -1903,6 +1917,46 @@ class ApiApp:
         )
         return self._command_result(
             request, credential, result, _WORKFLOW_POLICY_CLONE_RESULT_FIELDS
+        )
+
+    def _rebind_issue_policies(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/workflow/policies/{policyKey}/rebind-issues``（200）—— 存量 Issue 重绑。
+
+        ``{policyKey}`` 是**目标**策略；body 选择器二选一（``issue_ids`` 或
+        ``project_id`` + ``from_policy_key`` + 可选过滤），未知字段 400
+        ``unknown_field``。``dry_run`` 走同一段代码只读不写（不登记幂等）。
+        """
+        self._require_workflow_write_headers(request)
+        body = dict(request.body or {})
+        unknown = sorted(
+            str(key) for key in body if str(key) not in _WORKFLOW_ISSUE_REBIND_BODY_FIELDS
+        )
+        if unknown:
+            raise errors.invalid_argument("unknown_field", field=unknown[0])
+        raw_dry = body.get("dry_run", False)
+        if not isinstance(raw_dry, bool):
+            raise errors.invalid_argument("invalid_dry_run", field="dry_run")
+        result = flow_commands.rebind_issue_policies(
+            credential,
+            policy_key=request.path_params.get("policyKey", ""),
+            issue_ids=body["issue_ids"] if "issue_ids" in body else None,
+            project_id=_optional_text(body, "project_id") or "",
+            from_policy_key=_optional_text(body, "from_policy_key") or "",
+            statuses=body["status"] if "status" in body else None,
+            issue_type=_optional_text(body, "issue_type") or "",
+            business_line_key=_optional_text(body, "business_line_key") or "",
+            reason=_optional_text(body, "reason") or "",
+            dry_run=raw_dry,
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+            now_ms=self._now(),
+        )
+        return self._command_result(
+            request, credential, result, _WORKFLOW_ISSUE_REBIND_RESULT_FIELDS
         )
 
     def _update_workflow_policy(
@@ -9303,6 +9357,32 @@ _WORKFLOW_POLICY_CLONE_RESULT_FIELDS: tuple[str, ...] = (
     "cloned_from",
     "cloned_from_revision",
 )
+#: 0.8.2 · #511 M2 · 存量 Issue 重绑 body 闭集（选择器 + 可选过滤 + reason/dry_run）。
+_WORKFLOW_ISSUE_REBIND_BODY_FIELDS: frozenset[str] = frozenset(
+    {
+        "issue_ids",
+        "project_id",
+        "from_policy_key",
+        "status",
+        "issue_type",
+        "business_line_key",
+        "reason",
+        "dry_run",
+    }
+)
+#: 0.8.2 · #511 M2 · 存量 Issue 重绑 200 schema（matched / planned / applied / skipped / items）。
+_WORKFLOW_ISSUE_REBIND_RESULT_FIELDS: tuple[str, ...] = (
+    "policy_key",
+    "policy_revision",
+    "dry_run",
+    "matched",
+    "planned",
+    "applied",
+    "changed",
+    "skipped_counts",
+    "skipped",
+    "items",
+)
 #: 角色预设 upsert 的 200 schema。
 _WORKFLOW_ROLE_PRESET_RESULT_FIELDS: tuple[str, ...] = (
     "role_preset",
@@ -9316,7 +9396,12 @@ _PROJECT_ROLE_SELECTION_RESULT_FIELDS: tuple[str, ...] = (
     "changed",
 )
 #: 项目策略绑定 upsert 的 200 schema。
-_WORKFLOW_BINDING_RESULT_FIELDS: tuple[str, ...] = ("binding", "revision", "changed")
+_WORKFLOW_BINDING_RESULT_FIELDS: tuple[str, ...] = (
+    "binding",
+    "revision",
+    "changed",
+    "existing_issues",
+)
 #: 0.7.1 · #260 M2 · 自定义字段定义写操作（创建 / 修改）的 200 schema。
 _CUSTOM_FIELD_RESULT_FIELDS: tuple[str, ...] = ("field", "revision", "changed")
 #: 0.7.1 · #260 M2 · 自定义字段归档的 200 schema（多带被清理的项目选择 revision）。
@@ -10300,6 +10385,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     "delete_workflow_role": ApiApp._delete_workflow_role,
     "create_workflow_policy": ApiApp._create_workflow_policy,
     "clone_workflow_policy": ApiApp._clone_workflow_policy,
+    "rebind_issue_policies": ApiApp._rebind_issue_policies,
     "update_workflow_policy": ApiApp._update_workflow_policy,
     "set_workflow_role_preset": ApiApp._set_workflow_role_preset,
     "set_project_workflow_binding": ApiApp._set_project_workflow_binding,
