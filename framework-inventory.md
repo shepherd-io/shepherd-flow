@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-12-26 15:02 | 模块 25 | 工具 25 | 技能 34
+> 生成时间：2026-12-29 15:17 | 模块 25 | 工具 26 | 技能 35
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -14,21 +14,25 @@
 - api/branch_audit.py: `sanitize`、`sanitize_fingerprint`、`sanitize_route_snapshot`、`sanitize_context_manifest`、`audit_branch`、`audit_run`、`audit_handoff`、`audit_acceptance`、`audit_merge`、`audit_event`、`page_branch_events`、`latest_discard_record`
 - api/db.py: `local_ms`、`connect_readonly`、`close_quietly`、`missing_surface`、`shipped_migration_versions`、`applied_versions`、`agent_key_owner_report`、`gate_report`、`readiness`
 - api/errors.py: `ApiError`、`unauthorized`、`account_disabled`、`token_expired`、`project_hidden`、`forbidden_role`、`ownership_denied`、`grant_denied`、`acting_as_denied`、`grant_exceeds_owner`、`expected_revision_required`、`acting_as_invalid`、`acting_as_not_owner`、`acting_as_not_supported`、`from_ownership_error`、`from_ownership_store_error`、`story_hidden`、`invalid_argument`、`identity_not_found`、`project_name_immutable`、`invalid_cursor`、`offset_not_supported`、`unsupported_media_type`、`not_implemented`、`method_not_allowed`、`operation_not_found`、`internal_error`、`schema_unsupported`、`identity_lookup_error`、`from_subject_code`
-- api/reads.py: `roles_at_least`、`decode_keyset`、`authorized_project_ids`、`role_in_project`、`project_of_story`、`issue_exists`、`list_projects`、`list_members`、`get_member`、`member_events`、`project_events`、`list_subscriptions`、`get_subscription`、`list_versions`、`get_version`、`list_issues`、`issue_task_counts`、`get_issue`、`resolve_issue_id`、`get_issue_by_project_number`、`get_story_flow`、`story_events`、`issue_gate_decisions`、`operation_result`、`list_agent_branches`、`get_agent_branch`、`list_agent_branch_acceptances`、`list_agent_branch_merges`、`get_agent_branch_audit`、`list_agent_runs`、`get_agent_run_handoff`、`get_agent_run`、`get_agent_run_tree`、`get_agent_branch_tree`、`task_execution_access_info`、`get_task_execution`
+- api/reads.py: `roles_at_least`、`decode_keyset`、`authorized_project_ids`、`role_in_project`、`project_of_story`、`issue_exists`、`list_projects`、`list_members`、`get_member`、`list_project_identities`、`list_directory_identities`、`member_events`、`project_events`、`list_subscriptions`、`get_subscription`、`list_versions`、`get_version`、`list_sprints`、`get_sprint`、`list_issues`、`issue_task_counts`、`resolve_issues`、`get_issue`、`resolve_issue_id`、`get_issue_by_project_number`、`get_story_flow`、`story_events`、`issue_gate_decisions`、`operation_result`、`list_agent_branches`、`get_agent_branch`、`list_agent_branch_acceptances`、`list_agent_branch_merges`、`get_agent_branch_audit`、`list_agent_runs`、`get_agent_run_handoff`、`get_agent_run`、`get_agent_run_tree`、`get_agent_branch_tree`、`task_execution_access_info`、`get_task_execution`、`issue_field_context`
 - api/server.py: `ApiServer`、`ApiRequestHandler`、`serve`
 - api/status_semantics.py: `payload`
 
 ### approval — 审批模块 · Approval package — 引擎 + 适配器 + 守卫.
 - approval/adapters.py: `default_home_channel`、`ApprovalCallback`、`ApprovalAdapter`、`cache_body_main`、`cached_body_main`、`clear_body_main_cache`、`build_approval_body`、`build_approval_intent`、`intent_digest_text`、`FeishuApprovalAdapter`
-- approval/engine.py: `ApprovalStorageError`、`default_db_path`、`ApprovalRequest`、`ensure_schema`、`ensure_schema_on`、`ApprovalEngine`、`migrate_story_approvals`
+- approval/decider_identity.py: `DeciderIdentity`、`resolve_decider`、`ApprovalActor`、`resolve_approval_actor`
+- approval/engine.py: `ApprovalStorageError`、`default_db_path`、`ApprovalRequest`、`ensure_schema`、`ensure_schema_on`、`effective_scope_for`、`ApprovalEngine`、`migrate_story_approvals`
+- approval/grants.py: `Grant`、`ensure_schema`、`add_always`、`lookup`、`revoke`、`list_active`、`list_by_use_count`、`grant_usage_by_scope`、`prune`、`session_add`、`session_lookup`、`touch_session`、`forget_session`、`clear_session_grants`、`session_grant_count`
 - approval/guard.py: `configure`、`ApprovalDenied`、`approval_guard`
+- approval/identity_repair.py: `RepairError`、`inventory`、`repair_approval_ownership`
+- approval/pattern.py: `ScopeHint`、`derive_scope_hint`
 - approval/project_actions.py: `ApprovalError`、`requires_owner_approval`、`get_request`、`list_requests`、`requester_status`、`account_name`、`active_human_owner_uids`、`has_active_human_owner`、`decider_check`、`build_snapshot`、`create_request`、`decide_request`
 
 ### context — Context management — Builder, Budget, Compressor, Injector, SkillIndex,
 - context/agents_md.py: `load_agents_md`
 - context/append_only.py: `AppendOnlyPrefix`
 - context/budget.py: `BudgetSnapshot`、`TokenBudget`
-- context/builder.py: `LegacySignal`、`AgentContext`、`ContextBuilder`
+- context/builder.py: `LegacySignal`、`render_date_anchor`、`AgentContext`、`ContextBuilder`
 - context/checker.py: `ContextChecker`、`create_context_checker`
 - context/comparator.py: `CheckResult`、`normalize_content`、`is_tool_chain_msg`、`is_framework_injection`、`is_non_logged_msg`、`fingerprint`、`hash_system_prompt`、`check_rule_a`、`check_rule_b`、`check_turn_step_pairing`、`check_rule_c`、`run_all_checks`、`summarize`
 - context/compressor.py: `split_message_turns`、`tail_token_budget`、`tail_turn_count`、`CompressionResult`、`ContextCompressor`
@@ -58,6 +62,7 @@
 - cron/read_view.py: `project_run_record`、`project_run_records`、`list_run_view`、`latest_run_view`
 - cron/scheduler.py: `lease_name_for`、`validate_schedule`、`compute_next_run`、`CronLease`、`get_job`、`list_jobs`、`create_job`、`update_job`、`set_job_status`、`remove_job`、`run_trigger_source`、`result_preview`、`format_run_trace`、`CronScheduler`、`start_cron_scheduler`
 - cron/storage.py: `CronError`、`normalize_trigger_kind`、`ensure_schema`、`record_job_audit`、`audit_trail`、`get_story_binding`、`put_story_binding`、`touch_story_binding`、`list_story_bindings`、`open_run_log`、`list_run_records`、`latest_run_records`
+- cron/time_bounds.py: `UntilError`、`normalize_until`、`ensure_future`、`is_expired`
 
 ### deploy — 部署供给 · Deployment provisioning.
 - deploy/agent_provisioning.py: `AgentProvisioningError`、`validate_suffix`、`read_handle_suffix`、`ensure_handle_suffix`、`build_parser`、`main`
@@ -86,15 +91,15 @@
 - flow/agent_wake_inbox.py: `is_wake_state`、`sanitize_payload`、`visible_run`、`deliver_for_run`、`backfill_for_parent`、`inbox`、`ack`、`mark_consumed`
 - flow/authz.py: `AuthzError`、`Decision`、`role_of`、`has_role`、`may`、`own_condition`、`may_own`、`owner_uid_of`、`is_sub_agent`、`owns_agent`、`role_exceeds_owner`、`acceptance_independence`、`permitted_actions_for_role`、`list_members`、`revoke_member`、`bootstrap_members`、`bootstrap_owner`、`grant`、`propose_grant`、`approve_grant`、`repair_owner`
 - flow/automation_actions.py: `ParamSpec`、`ActionSpec`、`get_action_spec`、`action_specs`、`validate_action`、`validate_actions`、`referenced_status_keys`、`referenced_role_keys`
-- flow/automation_condition.py: `ConditionContext`、`validate_path`、`role_key_of_path`、`custom_field_key_of_path`、`validate_condition`、`evaluate`、`evaluate_with_reason`、`condition_paths`
+- flow/automation_condition.py: `ConditionContext`、`validate_path`、`role_key_of_path`、`custom_field_ref_of_path`、`custom_field_key_of_path`、`validate_condition`、`custom_field_value_type`、`validate_custom_field_literal`、`evaluate`、`evaluate_with_reason`、`condition_leaves`、`condition_paths`
 - flow/automation_config.py: `list_rules`、`read_rule_row`、`get_rule`、`event_catalog`
 - flow/automation_context.py: `EventContext`、`read_issue_row`、`read_task_row`、`issue_projection`、`task_projection`、`project_projection`、`resolve_resource`、`build_event_context`
-- flow/automation_doctor.py: `automation_config_view`、`automation_inventory`
+- flow/automation_doctor.py: `tick_stale_ms`、`automation_config_view`、`automation_inventory`
 - flow/automation_errors.py: `AutomationRuleError`、`dumps_canonical`、`loads_json`、`is_scalar`、`scalar_of`
 - flow/automation_events.py: `PayloadField`、`EventType`、`list_event_types`、`get_event_type`、`is_registered`、`catalog`、`matching_event_types`、`normalize_event`、`is_automation_actor`、`payload_field_names`、`actions_matching`
 - flow/automation_exec.py: `ActionError`、`ActionContext`、`register_action`、`handler_for`、`registered_actions`、`resolve_transition_edge`、`execute_action`、`plan_action`
 - flow/automation_principal.py: `AutomationGrant`、`is_automation_uid`、`rule_id_of`、`principal_uid`、`credential_for`、`is_automation_credential`、`verify`、`denial_details`
-- flow/automation_refs.py: `ReferenceChecker`、`ProjectReferenceChecker`、`referenced_status_keys`、`referenced_role_keys`、`referenced_custom_field_keys`、`validate_references`、`find_rule_ids_referencing`、`reference_conflict_error`
+- flow/automation_refs.py: `ReferenceChecker`、`ProjectReferenceChecker`、`referenced_status_keys`、`referenced_role_keys`、`referenced_custom_field_keys`、`referenced_custom_field_refs`、`FieldReferenceScanError`、`find_field_rule_references`、`action_entity_type`、`validate_references`、`find_rule_ids_referencing`、`reference_conflict_error`
 - flow/automation_rules.py: `new_rule_id`、`new_run_id`、`is_rule_id`、`is_run_id`、`validate_trigger`、`ValidatedRule`、`validate_rule_input`、`merge_rule_patch`、`is_enable_transition`、`rule_from_row`、`dumps_trigger`、`dumps_condition`、`dumps_actions`、`dumps_rule_components`、`loads_trigger`、`loads_condition`、`loads_actions`、`activate_cursor`
 - flow/automation_runner.py: `RunnerSettings`、`default_owner`、`acquire_lease`、`release_lease`、`lease_holder`、`read_cursor`、`ensure_cursor`、`runner_state`、`fetch_events_after`、`fetch_event_by_id`、`trigger_matches`、`AutomationRunner`、`runner_settings_from_config`、`start_automation_runner`、`dry_run_rule`
 - flow/avatar.py: `AvatarIncarnation`、`avatar_name`、`is_avatar_name`、`host_of`、`number_of`、`display_name`、`allocate`、`release`、`release_session`、`get`、`lookup`、`list_incarnations`、`AvatarLimits`、`load_limits`、`load_enabled`、`QuotaDecision`、`count_active`、`count_suspended`、`quota_snapshot`、`acquire`、`suspend`、`resume`、`set_locale`
@@ -108,12 +113,16 @@
 - flow/business_line_store.py: `BusinessLineRecord`、`upsert`、`register`、`register_all`、`get`、`list_all`、`delete`、`Diagnosis`、`diagnose`、`report`、`main`
 - flow/claim_identity.py: `ClaimIdentityError`、`normalize_claim_identity`、`claim_identity_of`、`project_claim_identity`
 - flow/claim_lease_expiry.py: `ClaimLeaseExpiryError`、`normalize_claim_lease_expiry`、`claim_lease_expiry_of`、`project_claim_lease_expiry`、`is_lazy`、`project_lease_expires_implicitly`、`issue_lease_expires_implicitly`、`task_lease_expires_implicitly`、`lazy_task_ids`、`active_claim_where`、`effective_claim_state`
-- flow/commands.py: `http_status_for`、`CommandResult`、`create_issue`、`update_project`、`update_task_settings`、`set_project_display_name`、`create_version`、`update_version`、`start_version`、`archive_version`、`release_version`、`set_target_version`、`clear_target_version`、`batch_delete_issues`、`delete_project`、`create_subscription`、`update_subscription`、`pause_subscription`、`resume_subscription`、`reset_subscription_cursor`、`delete_subscription`、`put_project_member`、`delete_project_member`、`dispatch`、`assign_issue`、`update_issue`、`update_task_title`、`update_phase_title`、`update_issue_gate_policy`、`reassign`、`decline`、`append_task`、`move_task`、`cancel_task`、`refuse_task`、`rekey_task`、`backfill_task_keys`、`record_task_resolved`、`complete_task`、`claim`、`start_run`、`takeover_silence_ms`、`heartbeat`、`block_run`、`request_stop`、`confirm_stop`、`submit_delivery`、`create_acceptance`、`record_verdict`、`record_gate_decision`、`accept`、`start`、`complete`、`verify`、`gate_decision`、`archive`、`release_claim`、`revoke_claims`、`bind_flow`、`supersede_binding`、`transition_issue`、`create_agent_run`、`create_agent_branch`、`verify_agent_branch_env`、`cleanup_agent_branch_env`、`rebaseline_agent_branch_env`、`preview_agent_run`、`preview_agent_run_context`、`attach_agent_run_context`、`claim_agent_run`、`heartbeat_agent_run`、`finish_agent_run`、`cancel_agent_run`、`create_agent_checkpoint`、`verify_agent_checkpoint`、`invalidate_agent_checkpoint`、`record_agent_effect`、`resolve_agent_effect`、`reconcile_agent_effect`、`pause_agent_run`、`resume_agent_run`、`record_agent_progress`、`ack_agent_wake_inbox`、`create_agent_message`、`ack_agent_messages`、`submit_agent_handoff`、`create_agent_branch_acceptance`、`review_agent_branch`、`rework_agent_branch`、`merge_agent_branch`、`discard_agent_branch`、`send_agent_branch_message`、`pause_agent_branch`、`resume_agent_branch`、`cancel_agent_branch`、`request_story_switch`、`decide_story_switch`、`create_workflow_status`、`update_workflow_status`、`delete_workflow_status`、`create_workflow_role`、`update_workflow_role`、`delete_workflow_role`、`create_workflow_policy`、`update_workflow_policy`、`set_workflow_role_preset`、`set_project_workflow_binding`、`set_project_role_selection`、`normal_transition`、`create_automation_rule`、`update_automation_rule`、`delete_automation_rule`
+- flow/commands.py: `http_status_for`、`CommandResult`、`create_issue`、`update_project`、`update_task_settings`、`set_project_display_name`、`create_version`、`update_version`、`start_version`、`archive_version`、`release_version`、`set_target_version`、`clear_target_version`、`create_sprint`、`update_sprint`、`start_sprint`、`close_sprint`、`set_issue_sprint`、`clear_issue_sprint`、`batch_delete_issues`、`delete_project`、`create_subscription`、`update_subscription`、`pause_subscription`、`resume_subscription`、`reset_subscription_cursor`、`delete_subscription`、`put_project_member`、`delete_project_member`、`dispatch`、`assign_issue`、`update_issue`、`update_task_title`、`update_phase_title`、`update_issue_gate_policy`、`reassign`、`decline`、`append_task`、`move_task`、`cancel_task`、`refuse_task`、`rekey_task`、`backfill_task_keys`、`record_task_resolved`、`complete_task`、`claim`、`start_run`、`takeover_silence_ms`、`heartbeat`、`block_run`、`request_stop`、`confirm_stop`、`submit_delivery`、`create_acceptance`、`record_verdict`、`record_gate_decision`、`accept`、`start`、`complete`、`verify`、`correct_issue_status`、`gate_decision`、`archive`、`release_claim`、`revoke_claims`、`bind_flow`、`supersede_binding`、`transition_issue`、`create_agent_run`、`create_agent_branch`、`verify_agent_branch_env`、`cleanup_agent_branch_env`、`rebaseline_agent_branch_env`、`preview_agent_run`、`preview_agent_run_context`、`attach_agent_run_context`、`claim_agent_run`、`heartbeat_agent_run`、`finish_agent_run`、`cancel_agent_run`、`create_agent_checkpoint`、`verify_agent_checkpoint`、`invalidate_agent_checkpoint`、`record_agent_effect`、`resolve_agent_effect`、`reconcile_agent_effect`、`pause_agent_run`、`resume_agent_run`、`record_agent_progress`、`ack_agent_wake_inbox`、`create_agent_message`、`ack_agent_messages`、`submit_agent_handoff`、`create_agent_branch_acceptance`、`review_agent_branch`、`rework_agent_branch`、`merge_agent_branch`、`discard_agent_branch`、`send_agent_branch_message`、`pause_agent_branch`、`resume_agent_branch`、`cancel_agent_branch`、`request_story_switch`、`decide_story_switch`、`create_workflow_status`、`update_workflow_status`、`delete_workflow_status`、`create_workflow_role`、`update_workflow_role`、`delete_workflow_role`、`create_workflow_policy`、`update_workflow_policy`、`set_workflow_role_preset`、`set_project_workflow_binding`、`set_project_role_selection`、`normal_transition`、`create_automation_rule`、`update_automation_rule`、`delete_automation_rule`、`create_custom_field`、`update_custom_field`、`archive_custom_field`、`set_project_field_selection`、`set_custom_field_values`、`clear_custom_field_value`、`set_issue_custom_field`、`set_task_custom_field`、`require_workflow_manage`、`set_identity_attributes`、`emit_identity_link_event`、`set_identity_app_scopes`
 - flow/completion.py: `CompletionError`、`GateTokenConsumeError`、`resolve_issue`
 - flow/credentials.py: `CredentialRecord`、`hash_api_key`、`connect_for_write`、`ensure_schema`、`mint_key`、`mint_enrollment_key`、`revoke_enrollment_keys`、`consume_enrollment_key`、`revoke_key`、`read_credential`、`rotate_key`、`owner_uid_for`、`list_keys`、`mint_for_portal`、`build_parser`、`main`
+- flow/custom_fields.py: `CustomFieldError`、`CustomFieldLegacyConflict`、`resolve_enum_options`、`enum_options_by_label`、`legacy_enum_json_to_options`、`validate_and_encode`、`decode`、`canonical_filter_value`、`validate_source`、`is_valid_field_key`、`validate_definition_invariants`、`new_field_id`、`new_option_id`、`build_enum_options`、`definition_view`、`definition_snapshot`
 - flow/db.py: `Issue`、`FlowPhase`、`FlowTask`、`ProgressReport`、`StoryApproval`、`incarnation_ref`、`normalize_creator`、`is_incarnation_creator`、`auto_archive_reason`、`auto_archive_delivered_story`、`table_columns`、`missing_runtime_schema`、`ensure_task_key_rekey_schema`、`ensure_schema`、`FlowBindingError`、`ResolutionBlocked`、`FlowBindingMigrationConflict`、`migrate_flow_binding_roles`、`truncate_title`、`create_issue`、`set_story_owner`、`set_story_flow`、`set_issue_business_line`、`record_flow_binding`、`list_flow_bindings`、`get_primary_flow`、`require_primary_flow`、`supersede_flow_binding`、`record_story_trigger`、`find_issue_by_trigger`、`list_issues`、`resolve_issue_ref`、`issue_ref_missing_detail`、`get_issue`、`get_issue_opt`、`update_story_status`、`archive_story`、`forget_story_anchors`、`reopen_story`、`reopen_story_detail`、`create_phase`、`get_phase`、`get_story_phases`、`create_task`、`ensure_task_key_columns`、`get_task`、`update_task_status`、`get_phase_tasks`、`check_phase_done`、`check_phase_has_progress_logs`、`check_story_complete`、`refresh_phase_statuses`、`refresh_phase_statuses_on`、`record_phase_edge`、`get_phase_edges`、`apply_phase_rework`、`write_progress_log`、`recent_progress_logs`、`current_phase`、`StoryDeleteRefused`、`story_has_delivery`、`delete_issue`、`create_approval`、`get_approval`、`update_approval_status`、`record_gate_decision`、`list_gate_decisions`、`get_gate_summary`、`get_resolution_projection`
 - flow/delivery.py: `normalize_status`、`Delivery`、`DeliveryOutcome`、`owner_target`、`resolve_targets`、`delivery_dedup_key`、`find_delivery`、`list_deliveries`、`find_delivery_safe`、`record_delivery_safe`、`delivery_title`、`delivery_body`、`deliver`、`story_delivery`、`flow_pending_delivery`、`make_deliverer`
 - flow/events.py: `DomainEvent`、`append`、`list_after`、`list_member_events`、`parse_action_patterns`、`list_for_project`、`list_for_resources`、`latest_id`
+- flow/field_query.py: `FieldQueryError`、`FieldCondition`、`FieldSort`、`FieldQueryPlan`、`parse_filters`、`parse_sort`、`parse_sort_param`、`filter_fingerprint`、`build_plan`、`sort_keyset_sql`、`sort_key_of_row`
+- flow/field_selection.py: `tables_present`、`read_selection`、`field_def_rows`、`field_def_by_id`、`active_field_by_key`、`selected_field_ids`、`field_enabled`、`selection_revision`、`enabled_field_rows`、`reference_reason`、`unavailable_references`、`fields_in_use`、`all_mode_projects`、`selected_projects`、`values_count`、`automation_references`、`project_view`、`definitions_list`、`usage_view`
+- flow/field_values.py: `tables_present`、`editable_roles`、`can_edit`、`field_visible`、`source_for_subject`、`field_def_for_key`、`usable_field`、`visible_value_fields`、`value_rows_for_entities`、`value_rows_for_entity`、`value_map_for_entities`、`value_map_for_entity`、`values_with_revision`、`read_values`、`history`、`missing_required`、`write_values`、`clear_value`、`history_events`
 - flow/flute_identity.py: `FluteAccount`、`lookup`、`FluteRejected`、`require_usable`、`sync_bindings`
 - flow/gate.py: `Blocker`、`GateResult`、`GateBlocked`、`policy_enabled`、`story_project_id`、`release_gate`、`override_gate`、`policy_snapshot`、`GatePolicyError`、`PolicyRow`、`PolicyChange`、`normalize_project_id`、`project_label`、`list_policies`、`policy_view`、`resolve_project_id`、`set_policy`
 - flow/gate_results.py: `GateDecisionError`、`has_gate_table`、`get_binding`、`list_decisions`、`latest_decisions`、`latest_decision`、`record_decision`、`required_gates`、`pending_tasks`、`refused_tasks`、`cancelled_tasks`、`all_tasks_cancelled`、`require_resolution_ready`、`resolution_projection`
@@ -121,10 +130,11 @@
 - flow/grant_policy.py: `parse_acting_as`、`acting_as_agent_header_value`、`normalize_acting_as`、`scope_for_action`、`min_role_for_scope`、`lookup_dimension`、`implied_probes`、`has_scope`、`has_action_grant`、`owner_delegation_covers`、`role_meets_action`、`required_scopes_for_role`、`grants_set_command`、`RoleScopeHint`、`role_scope_hint`、`missing_scopes_for_role`
 - flow/human_archive.py: `HumanArchiveResult`、`archive_as_human`
 - flow/idempotency.py: `IdempotencyOutcome`、`hash_body`、`begin`、`finish`、`lookup`、`purge_expired`
-- flow/issue_gates.py: `IssueGateError`、`normalize_policy`、`normalize_project_switch`、`policy_column`、`slot_column`、`policy_of`、`decider_of`、`snapshot_ref_of`、`project_switch_on`、`project_switch_of`、`effective_gate`、`gate_plan`、`require_deciders`、`authorize_decider`、`serialize_evidence`、`append_result`、`results_for`、`current_decision`、`extract_pr_refs`、`record_skips`、`gate_projection`
+- flow/identity_attributes.py: `AttributeChange`、`AttributeWriteError`、`parse_scopes`、`scope_source`、`app_scopes`、`is_identity_owner`、`derive_write_source`、`last_seen_visible`、`visible_identity_fields`、`read_attributes`、`attribute_value_maps`、`resolve_attribute_field`、`write_attributes`
+- flow/issue_gates.py: `IssueGateError`、`normalize_policy`、`normalize_project_switch`、`policy_column`、`slot_column`、`policy_of`、`decider_of`、`snapshot_ref_of`、`project_switch_on`、`project_switch_of`、`effective_gate`、`gate_plan`、`require_deciders`、`authorize_decider`、`serialize_evidence`、`append_result`、`results_for`、`current_decision`、`extract_pr_refs`、`record_skips`、`gate_projection`、`batch_gate_projections`
 - flow/issue_owner.py: `owner_model_enabled`、`creation_guard_enabled`、`human_only_transfer_enabled`、`Actor`、`current_actor`、`is_host_form`、`normalize_owner`、`derive_owner_from_creator`、`Decision`、`events`、`owner_of`、`claim_owner`、`record_creation`、`may_create_story`、`may_dispatch`、`awaiting_closure`、`mark_awaiting_closure`、`expire_awaiting_closure`、`may_transfer`、`transfer_owner`、`uniqueness_report`、`refusal_payload`、`status`
 - flow/issues.py: `ProjectKeyMissing`、`normalize_type`、`ensure_project_key`、`next_issue_number`、`assign_issue_key`
-- flow/lifecycle_actions.py: `LifecycleError`、`is_human_uid`、`effective_completion_policy`、`confirmation_responsibility`、`start_issue`、`confirm_done`、`reopen_responsibility`、`reopen_resolved`、`gate_decision`、`current_responsible`、`current_responsible_for`、`legacy_archived`、`archive_issue`
+- flow/lifecycle_actions.py: `LifecycleError`、`is_human_uid`、`effective_completion_policy`、`confirmation_responsibility`、`start_issue`、`confirm_done`、`reopen_responsibility`、`reopen_resolved`、`gate_decision`、`valid_status_catalog`、`correct_status`、`current_responsible_from`、`current_responsible`、`current_responsible_for`、`legacy_archived`、`archive_issue`
 - flow/lifecycle_policy.py: `resolve_completion_policy`、`is_valid_completion_policy`
 - flow/lifecycle_vocabulary.py: `actions_for_status`、`is_known_action`
 - flow/owner_claim.py: `OwnerClaimError`、`ClaimResult`、`claim_owner_breakglass`
@@ -133,12 +143,13 @@
 - flow/phase_graph.py: `FlowPhaseGraphError`、`has_edge_table`、`list_edges`、`dependency_map`、`would_create_cycle`、`record_edge`、`record_edges`、`record_task_dependency`、`record_task_dependencies`、`topological_order`、`task_statuses`、`derived_statuses`、`sync_phase_statuses`、`phase_blockers`、`task_blockers`、`unmet_task_dependencies`、`reopen_task`、`reopen_phase`、`apply_rework`
 - flow/project_context.py: `suspend_project_scope`、`restore_project_scope`、`project_scope_suspended`、`set_story_id_provider`、`current_story_id`、`resolve_context`、`context_dict`、`Resolution`、`resolve_paths`、`scope_suffix`、`annotate`、`audit_db_path`、`list_scope_events`
 - flow/project_store.py: `ProjectStoreError`、`AgentRole`、`ProjectKnowledgeBase`、`normalize_role`、`set_role`、`remove_role`、`list_roles`、`resolve_role`、`set_kb`、`get_kb`
-- flow/projects.py: `ProjectError`、`ProjectNotFound`、`StoryNotFound`、`ProjectConflict`、`ProjectKeyInvalid`、`ProjectOwnerUnknown`、`BindingConflict`、`Project`、`ProjectPath`、`StoryProjectBinding`、`StoryProjectContext`、`normalize_path`、`normalize_operating_mode`、`operating_mode_of`、`normalize_workspace_mode`、`workspace_mode_of`、`normalize_rebase_revalidation`、`rebase_revalidation_of`、`display_name_of`、`normalize_project_key`、`create_project`、`get_project_opt`、`get_project`、`list_projects`、`update_project`、`get_project_home`、`get_project_manifest_path`、`project_manifest`、`ensure_project_home`、`sync_project_home`、`list_paths`、`add_path`、`remove_path`、`primary_path`、`bind_story`、`unbind_story`、`active_binding`、`list_bindings`、`resolve_story_project`
+- flow/projects.py: `ProjectError`、`ProjectNotFound`、`StoryNotFound`、`ProjectConflict`、`ProjectKeyInvalid`、`ProjectOwnerUnknown`、`BindingConflict`、`Project`、`ProjectPath`、`StoryProjectBinding`、`StoryProjectContext`、`normalize_path`、`normalize_operating_mode`、`operating_mode_of`、`normalize_workspace_mode`、`workspace_mode_of`、`normalize_rebase_revalidation`、`rebase_revalidation_of`、`display_name_of`、`normalize_project_key`、`create_project`、`ProjectRefResolution`、`resolve_project_ref`、`get_project_opt`、`get_project`、`list_projects`、`update_project`、`get_project_home`、`get_project_manifest_path`、`project_manifest`、`ensure_project_home`、`sync_project_home`、`list_paths`、`add_path`、`remove_path`、`primary_path`、`bind_story`、`unbind_story`、`active_binding`、`list_bindings`、`resolve_story_project`
 - flow/role_selection.py: `tables_present`、`role_rows`、`read_selection`、`effective_roles`、`effective_role_keys`、`role_state`、`split_transition_roles`、`unavailable_references`、`issue_roles_in_use`、`project_view`
 - flow/schema_inventory.py: `audit_carrier_schema`、`carrier_schema_state`、`carrier_schema_summary`
-- flow/status_policy.py: `PolicyError`、`Transition`、`Policy`、`AccessDecision`、`policy_key_of`、`load_policy`、`load_policy_for_row`、`find_transition`、`require_transition`、`transitions_for_effect`、`transition_by_key`、`role_assignee`、`holds_role`、`set_role`、`sync_created_issue_roles`、`evaluate_transition`、`decide_developer`、`actions_for_row`
+- flow/sprints.py: `SprintModeError`、`normalize_sprint_mode`、`sprint_mode_of`、`project_sprint_mode`、`empty_counts`、`progress_of`、`sprint_row`、`issue_sprint_projection`、`sprints_for`、`sprint_for`、`counts_for`、`unassigned_count`
+- flow/status_policy.py: `PolicyError`、`Transition`、`Policy`、`AccessDecision`、`policy_key_of`、`load_policy`、`load_policy_for_row`、`find_transition`、`require_transition`、`transitions_for_effect`、`transition_by_key`、`role_assignee`、`holds_role`、`set_role`、`sync_created_issue_roles`、`evaluate_transition`、`decide_developer`、`actions_for_policy`、`actions_for_row`
 - flow/story_switch.py: `StorySwitchError`、`BindingStore`、`coordination_mode`、`assert_session_level_context`、`evaluate_resolved`、`options_for`、`default_option_for`
-- flow/subjects.py: `Credential`、`build_credential`、`derive_agent_credential`、`profile_binding_facts`、`credential_for_profile`、`Account`、`Check`、`Subject`、`AuthzSubject`、`resolve_account`、`IdentityResolution`、`resolve_identity`、`resolve_member_identity`、`canonical_uid`、`resolve_owner`、`active_claim`、`project_of_story`、`verified_subject`
+- flow/subjects.py: `Credential`、`build_credential`、`derive_agent_credential`、`profile_binding_facts`、`credential_for_profile`、`Account`、`Check`、`Subject`、`AuthzSubject`、`resolve_accounts`、`resolve_account`、`IdentityResolution`、`resolve_identity`、`resolve_member_identity`、`canonical_uid`、`same_human`、`resolve_owner`、`active_claim`、`project_of_story`、`verified_subject`
 - flow/subscription_cursor.py: `project_head_at`、`init_cursor`、`reset_cursor_from_reset_event`
 - flow/subscriptions.py: `SubscriptionValidationError`、`normalize_event_types`、`normalize_filters`、`dumps_filters`、`loads_filters`、`dumps_event_types`、`loads_event_types`、`pattern_matches`、`matches_filters`、`row_to_subscription`
 - flow/summary_mode.py: `enabled`、`narrow_tools_enabled`、`turn_timeout_seconds`、`wake_from_payload`、`mark_wake`、`describe_wake`、`allowed`、`action_allowed`、`summary_turn_allows`、`summary_allowed_tools`、`dispatch_tools`、`execution_tools`、`tool_category`、`allowlist_not_registered`、`target_channel`、`allows_outbound`、`outbound_target_rule`、`dispatch_binding_rule`、`record_refusal`、`refusals`、`clear_refusals`、`lifecycle`、`clear_lifecycle`、`SummaryTurn`、`chat_from_payload`、`human_sender`、`inbound_kind`、`enter_turn`、`active_turn`、`touch`、`mark_reported`、`exit_turn`、`exit_for_story`、`sweep`、`open_turns`、`reset_turns`、`story_is_final`、`dispatch_binding`、`SummaryPolicy`、`set_locale`、`policy_for`、`policy_if_active`、`block_home_reroute`、`reroute_blocked`、`note_reroute_refused`、`on_inbound`、`on_run_finished`
@@ -184,7 +195,7 @@
 - gateway/project_binding.py: `Binding`、`db_path`、`ensure_schema`、`get_binding`、`resolve`、`bind`、`unbind`、`audit_event`
 - gateway/queue_ack.py: `QueueAck`、`note_queued`、`note_started`、`note_finished`、`get_ack`
 - gateway/report_card.py: `set_sinks`、`sinks_wired`、`wait_for_turn_end`、`report_title`、`report_body`、`present_report`
-- gateway/review_agent.py: `ReviewResult`、`ReviewAgent`、`create_review_agent`
+- gateway/review_agent.py: `ReviewResult`、`evidence_proposal_mode`、`ReviewAgent`、`create_review_agent`
 - gateway/review_insight_inbox.py: `ensure_schema`、`item_fingerprint`、`duplicate_count`、`normalize_items`、`deliver`、`take_pending`、`pending_count`、`lookup`、`prune`
 - gateway/router.py: `AgentRouter`
 - gateway/run_feishu.py: `GatewayHardTimeout`、`on_card_action`、`on_msg`
@@ -219,8 +230,12 @@
 - learning/conflict_detector.py: `Conflict`、`Resolution`、`ConflictDetector`、`ConflictResolver`
 - learning/contradiction_detector.py: `Contradiction`、`ContradictionDetector`
 - learning/curator_reflector.py: `SessionPattern`、`SkillEvaluation`、`DuplicateGroup`、`ReflectionReport`、`CuratorReflector`、`archive_stale_memories_for_profile`、`archive_stale_memories_cross_profile`、`archive_legacy_unattributed_memories`
+- learning/evidence_review.py: `normalize_versions`、`validate_evidence_ref`、`normalize_evidence`、`validate_counterexample`、`normalize_counterexamples`、`normalize_recheck_condition`、`Claim`、`classify_claim_kind`、`split_claims`、`ClaimReview`、`derive_verification`、`review_claim`、`ValueScore`、`evidence_quality_score`、`default_value_dims`、`score_value`、`prefers_deterministic_check`、`resolve_destination`、`build_candidate`、`rank_proposals`、`ReviewResult`、`review`、`Ref`、`memory_ref`、`skill_ref`、`kb_ref`、`task_ref`、`check_ref_for`、`proposal_ref`、`parse_ref`、`validate_ref`、`infer_destination`、`VisibleIndex`、`make_visible_index`、`collect_visible`、`lexical_tokens`、`lexical_similarity`、`Match`、`find_matches`、`choose_canonical`、`redact_for_shared`、`public_evidence_item`、`Comparison`、`compare`、`version_satisfies`、`RecheckDue`、`RecheckOutcome`、`recheck_due`、`evaluate_recheck`、`recheck`
+- learning/evidence_signals.py: `normalize_signal_kind`、`normalize_subject_kind`、`evidence_anchor_digest`、`observation_key`、`observation_key_for`、`threshold_for`、`SignalVerdict`、`assess`、`SignalObservation`、`observe_signal`、`outcome_dicts`
+- learning/evidence_wiring.py: `EvidenceSettings`、`load_settings`、`evidence_enabled`、`collect_signals`、`suggestion_text`、`run_evidence_step`、`record_review_agent_proposal`
 - learning/handoff_candidate_delta.py: `delta_digest`、`enqueue_handoff_delta`、`enqueue_state`、`list_delta_items`、`list_failed_enqueues`
 - learning/profile_scope.py: `ProfileScopeError`、`clean_profile_id`、`is_platform_admin`、`record_scope_audit`、`list_scope_audits`、`require_cross_profile_authorization`
+- learning/proposal_store.py: `ensure_schema`、`claim_fingerprint_of`、`evidence_digest_of`、`proposal_fingerprint_of`、`record_observation`、`count_observations`、`ProposalResult`、`create_proposal`、`get_proposal`、`list_proposals`、`decide`、`append_event`、`list_events`、`suppression_lookup`、`is_suppressed`、`mark_retrieved`、`mark_applied`、`record_outcome`、`expire_proposal`、`mark_superseded`、`supersede_chain`、`aggregate_metrics`
 - learning/skill_autocreator.py: `SkillCandidate`、`TrajectorySession`、`SkillAutoCreator`、`TrajectoryStore`
 - learning/skill_candidates.py: `SkillCandidateDraft`、`SkillCandidateRecord`、`SkillPatternExtractor`、`session_digest`、`SkillCandidateQueue`
 - learning/skill_promoter.py: `PromotionOutcome`、`PromotionReport`、`SkillPromoter`
@@ -269,7 +284,7 @@
 
 ### plugins — 插件骨架 · Plugin skeleton —— 平台**登记自己**，核心**不认识平台名**。
 - plugins/manifest.py: `ManifestError`、`ManifestConfigError`、`ConfigField`、`PluginManifest`、`plugin_dir`、`load_manifest`、`parse_manifest`、`read_platform_config`
-- plugins/platforms/flute/adapter.py: `token_cache_path`、`read_cached_token`、`write_cached_token`、`device_id_path`、`sync_cursors_path`、`ensure_device_id`、`read_sync_cursors`、`write_sync_cursors`、`suppress_reply_for`、`note_inbound_receipt`、`FluteAdapter`、`create_flute_adapter`
+- plugins/platforms/flute/adapter.py: `token_cache_path`、`read_cached_token`、`write_cached_token`、`device_id_path`、`sync_cursors_path`、`ensure_device_id`、`read_sync_cursors`、`write_sync_cursors`、`suppress_reply_for`、`note_inbound_receipt`、`sender_uid_of`、`FluteAdapter`、`create_flute_adapter`
 - plugins/platforms/flute/transport.py: `FluteTransport`
 - plugins/platforms/web/accounts.py: `main`
 - plugins/platforms/web/adapter.py: `WebBus`、`WebAdapter`
@@ -295,14 +310,13 @@
 - profile_cli/curator.py: `register_curator_subparser`、`handle_curator_command`
 - profile_cli/derived.py: `DerivedFact`、`derived_facts`、`find_derived`、`derived_under`
 - profile_cli/facts.py: `iter_leaves`、`lookup`、`type_name`、`format_value`、`redact_entry`、`KeyFact`、`alias_keys_of`、`build_fact`、`subtree_keys`、`schema_keys_under`、`all_schema_keys`、`default_value`
-- profile_cli/filesystem.py: `resolve_home`、`profiles_root`、`config_path`、`profile_exists`、`ProfileDir`、`scan_dirs`、`identity_dirs`、`device_dirs`、`load_yaml`、`ProfileIdentity`
 - profile_cli/get.py: `run`
 - profile_cli/operator.py: `Operator`、`Decision`、`is_tty`、`cgroup_text`、`unit_from_cgroup`、`resolve_operator`、`platform_admin_profiles`、`platform_admin_hint`、`judge`、`record_admin_action`
 - profile_cli/profile.py: `register_subparser`、`handle_command`
-- profile_cli/registry_sync.py: `read_registry_records`、`PlannedInsert`、`plan`、`run`
+- profile_cli/registry.py: `run`
 - profile_cli/restart.py: `run`
 - profile_cli/set.py: `Assignment`、`run`
-- profile_cli/validate.py: `ProfileResult`、`validate_profile`、`Hygiene`、`registry_hygiene`、`result_lines`、`hygiene_lines`、`run`
+- profile_cli/validate.py: `ProfileResult`、`validate_profile`、`registry_hygiene`、`result_lines`、`hygiene_lines`、`run`
 - profile_cli/yaml_edit.py: `EditRefused`、`parse_document`、`render_leaf`、`set_path`、`delete_path`
 
 ### providers — Provider package — registry, adapters, dialects, and cache monitoring.
@@ -316,8 +330,8 @@
 ### security — Shepherd Security — approval engine, audit logging, and SelfGuard.
 - security/approval.py: `RiskLevel`、`ApprovalMode`、`classify_tool_risk`、`is_workspace_bounded`、`ApprovalEngine`
 - security/audit.py: `AuditLogger`、`create_audit_logger`
-- security/roles.py: `env_profile_id`、`current_profile_id`、`profile_id_is_explicit`、`read_declared_role_at`、`read_profile_name_at`、`get_profile_role`、`can_publish_skills`、`get_profile_developer_mode`、`is_admin_role`、`list_admin_profile_ids`
-- security/self_guard.py: `SelfIdentity`、`GuardResult`、`classify_code_exec`、`CodeExecEvidence`、`check_command`、`check_path`、`audit_db_path`、`audit_block`、`audit_allow`、`list_events`、`approval_action_name`、`set_approval_deps`、`set_session`、`session_chat_id`、`session_agent_profile`、`suppress_approval_requests`、`restore_approval_requests`、`approval_requests_suppressed`、`request_code_modify_approval`、`format_block_message`、`summarize`
+- security/roles.py: `env_profile_id`、`current_profile_id`、`profile_id_is_explicit`、`read_declared_role_at`、`get_profile_role`、`can_publish_skills`、`get_profile_developer_mode`、`is_admin_role`、`list_admin_profile_ids`
+- security/self_guard.py: `SelfIdentity`、`GuardResult`、`classify_code_exec`、`CodeExecEvidence`、`ScopeProbe`、`scope_probe`、`check_command`、`check_path`、`audit_db_path`、`audit_block`、`audit_allow`、`audit_grant_event`、`list_events`、`approval_action_name`、`set_approval_deps`、`set_session`、`session_chat_id`、`session_agent_profile`、`set_session_id`、`session_id`、`suppress_approval_requests`、`restore_approval_requests`、`approval_requests_suppressed`、`request_code_modify_approval`、`format_block_message`、`summarize`
 
 ### skills — Skills system — load, match, and inject skill content into agent context.
 - skills/contract_validator.py: `KnowledgeContract`、`CapabilityContract`、`ProcessContract`、`SkillUsageTracker`、`ValidationIssue`、`ValidationReport`、`ContractValidator`
@@ -330,15 +344,17 @@
 - skills/usage_tracker.py: `UsageTracker`
 
 ### tools — Built-in tools for Shepherd agents.
-- tools/concurrency.py: `read_file_is_concurrency_safe`、`search_files_is_concurrency_safe`、`web_search_is_concurrency_safe`、`session_search_is_concurrency_safe`
-- tools/cron_tool.py: `set_approval_deps`、`set_cron_remove_context`、`set_locale`、`handler`
+- tools/concurrency.py: `read_file_is_concurrency_safe`、`search_files_is_concurrency_safe`、`list_dir_is_concurrency_safe`、`git_is_concurrency_safe`、`web_search_is_concurrency_safe`、`session_search_is_concurrency_safe`
+- tools/cron_tool.py: `set_approval_deps`、`set_cron_remove_context`、`set_locale`、`MaxRunsLimitConfigError`、`max_runs_limit`、`handler`
 - tools/db_query.py: `db_name_for_path`、`is_framework_db_location`、`db_map_block`、`validate_sql`、`format_table`、`db_query`
 - tools/gen_inventory.py: `InventoryResult`、`collect_modules`、`collect_tools`、`collect_skills`、`collect_migrations`、`generate_inventory`、`build_compact_summary`、`run_cli`、`main`
+- tools/git_tool.py: `git`
 - tools/issue.py: `normalize_acting_as`、`create_handler`、`list_handler`、`view_handler`、`set_bind_callbacks`、`set_bind_context`、`bind_handler`、`set_locale`、`flow_bind_handler`、`owner_handler`、`assign_handler`、`update_handler`、`handler`、`create_story_tool`
 - tools/issue_approval.py: `set_locale`、`handler`
 - tools/issue_archive.py: `set_archive_callbacks`、`set_bind_context`、`set_approval_deps`、`set_approval_context`、`set_locale`、`story_age_minutes`、`archive_status_class`、`archive_gate`、`handler`
 - tools/issue_delete.py: `set_approval_deps`、`set_delete_context`、`set_locale`、`handler`
 - tools/issue_flow.py: `start_handler`、`progress_handler`、`set_approval_deps`、`set_approval_context`、`request_acceptance_card`、`apply_acceptance_decision`、`set_profile`、`set_advance_callbacks`、`set_resolve_callbacks`、`advance_handler`、`complete_handler`、`handler`、`create_story_flow_tool`
+- tools/list_dir.py: `list_dir`
 - tools/memory.py: `create_memory_tool`
 - tools/patch_tool.py: `patch`
 - tools/proc_notify.py: `set_sink`、`get_sink`、`emit`、`HitState`、`Notifier`、`finish_notification`、`get_notifier`、`set_notifier`、`reset_notifier`、`note_hit`、`notify_finish`、`note_trace`
@@ -349,7 +365,7 @@
 - tools/remember.py: `create_remember_tool`、`default_backend_getter`
 - tools/search_tool.py: `reset_unbound_scope_hints`、`unbound_scope_hint`、`search_files`
 - tools/send_message.py: `set_delivery_sink`、`delivery_sink`、`anchor_ttl_seconds`、`note_story_anchor`、`story_anchor`、`forget_story_anchor`、`note_round_inbound`、`end_round`、`round_origin`、`note_round_feishu_outbound`、`round_feishu_outbound_sent`、`round_conversation_for`、`round_conversation`、`active_conversation`、`inbound_type_for`、`clear_pending_query`、`query_awaiting_answer`、`reset_refusal_streaks`
-- tools/session_search.py: `reject_sql_text`、`build_query`、`format_results`、`create_session_search_tool`
+- tools/session_search.py: `reject_sql_text`、`build_query`、`build_sessions_query`、`format_results`、`format_sessions`、`create_session_search_tool`
 - tools/skill.py: `skill_handler`、`create_skill_tool`
 - tools/skill_manage.py: `create_skill_manage_tool`
 - tools/subagent.py: `set_run_context`、`reset_run_context`、`get_run_context`、`handler`
@@ -366,16 +382,19 @@
 - workspace/lifecycle.py: `LifecycleError`、`Event`、`SweepReport`、`parse_time`、`sha256_of`、`move_file`、`append_event`、`read_events`、`latest_events`、`entry_state`、`owners_for`、`check`、`write`、`promote`、`discard`、`defer`、`duplicates`、`ttl_settings`、`sweep`
 - workspace/tool.py: `set_locale`
 
-## 工具 · Tools（25）
+## 工具 · Tools（26）
 
 ### cron（cron_tool.py）
 - 登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own periodic jobs. action: list | show | create | update | enable | disable | remove | renew. 创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制： - 归属 = 调用者自己（
 
 ### db_query（db_query.py）
-- Use this instead of sqlite3 in terminal. 只读数据库查询 · Read-only SQLite query against whitelisted framework databases (flow/memory/runtime/audit/identity/web/registry; bare names only — never a path; regi
+- Use this instead of sqlite3 in terminal. 只读数据库查询 · Read-only SQLite query against whitelisted framework databases (flow/memory/runtime/audit/identity/web; bare names only — never a path; all live unde
 
 ### declare_closure（declare_closure.py）
 - 声明一条**收尾**（deliver / answer）交给框架在**回合边界写出一次** —— 收尾是**回合级**的：先声明完接着干活也行，多次声明以**最后一次为准**。 · deliver → 交付本次协作的产出（含失败），对话闭合 · answer → 答复对端的一次性咨询（query），对话闭合 🚫 收尾**不能**用 send_message 直发（本地会拒绝）—— 直发的收尾进不了
+
+### list_dir（list_dir.py）
+- Use this instead of ls / ls -la / find in terminal. 列目录 · List what is in a directory (single action, read-only, no approval). Parameter to flag mapping: `show_hidden=true` ↔ `ls -a`; `kind='dirs'` / 
 
 ### list_flute_agents（list_flute_agents.py）
 - 列出牧笛 Agent 目录 · List Flute agent directory — Query all registered agents in the Flute Post system. Returns agent_id, display_name, framework, and online status for each agent. Use optional `name` para
@@ -399,13 +418,13 @@
 - 写一条属于你自己的长期记忆（锁衰减，只你可见）。 WHEN TO USE: - 你凭自己的判断得出了可复用的结论 / 教训 - 你想在往后的回合里把这条经验当作前提 NOT FOR： - 用户偏好 / 环境事实 —— 那是会话闸门的活 - 要通知其他 Agent —— 用 write_signal（那会进共享层） PREDICATE：蛇形短标签，比如 deploy_target。它同时是**去重键
 
 ### search_files（search_tool.py）
-- Use this instead of grep/rg/find in terminal. 搜索文件内容或文件名 · Search file contents or find files by name. `path` may be a directory OR a single file: passing a file searches that file only (the result sa
+- Use this instead of grep/rg/find in terminal. Use this instead of grep / grep -rn / grep -i / grep -F / grep -C in terminal. 搜索文件内容或文件名 · Search file contents or find files by name. `path` may be a di
 
 ### send_message（send_message.py）
 - Send a message. Use target='flute:agent_id' for Flute (牧笛) agents, or target='feishu:chat_id' for Feishu chats. For Flute: flute_type=chat (FYI), task (multi-round), query (one-shot ask), feedback (as
 
 ### session_search（session_search.py）
-- 检索历史会话（只读）· Read-only session history search. WHEN TO USE: - 周期性回看自己最近的会话做归纳（定期巡检） - 需要引用「之前某次对话里说过什么」时先查，而不是猜 SCOPE（默认最小）: - 缺省只能查**你自己**；profile 参数只在调用者的 capabilities.session_search_allow 显式授权时才生效，否
+- 检索历史会话（只读）· Read-only session history search. WHEN TO USE: - 周期性回看自己最近的会话做归纳（定期巡检） - 需要引用「之前某次对话里说过什么」时先查，而不是猜 - 先列会话再读消息：mode=sessions 看会话摘要，再按 session_id 读该会话的消息 SCOPE（默认最小）: - 缺省只能查**你自己**；profile 
 
 ### skill（skill.py）
 - 读写技能集 · Read and write the skill set (one tool, five actions). ACTIONS: - view: 加载某个技能的 SKILL.md 全文（按 L3 实例 → L2 共享 → L1 内置 逐层查找）· load one skill's full text - list: 列出技能集（按 L3 实例 → L2 共享 → L1 内置全层发现，
@@ -443,7 +462,7 @@
 ### write_signal（write_signal.py）
 - 向共享层写入一条信号，供其他 Agent 通过共享感知发现。用于 Agent 间协作。
 
-## 技能 · Skills（34）
+## 技能 · Skills（35）
 
 ### architecture-review-flow · process
 - 架构巡检 · Architecture Review (Side B). 只分析不修改，输出改进建议清单。用户说「架构」「代码质量」「巡检」时触发。 Read-only analysis. Outputs a review report with prioritized recommendations.
@@ -499,6 +518,9 @@
 ### migrate-agent-flow · process
 - 把已有智能体（Hermes/其他框架）完整迁移到 Shepherd 的流程：资产盘点 → profile 就绪 → 切换 → 收尾。 Migrate an existing agent (Hermes/other framework) into Shepherd as a full migration: inventory → profile → cutover → wrap-up. 当用户说「迁
 
+### model-config-guide · capability
+- Agent-facing quick reference for Shepherd's model / provider configuration: provider registry (providers.<id>.type / base_url / api_key_env), model.* keys (model.provider, model.default, model.api_key
+
 ### ops-check-linux-checklist · capability
 - Linux 环境运维检查清单。使用场景：系统巡检、服务/端口/磁盘/内存核查、 日志异常定位。配合 ops-flow 骨架使用（同一骨架的 Windows 清单见 ops-check-windows-checklist）。 Use when running an ops check on a Linux host — services, ports, disk, memory, logs. Che
 
@@ -547,7 +569,7 @@
 ### test-flow · process
 - 独立测试与验证 · Independent Testing & Verification. 验证已有功能是否按预期工作，只报告不修改生产代码。用户说「测试」「验证」「验收」「回归」时触发。 Verify existing functionality against expectations. Report only — never change production code.
 
-## 迁移 · Migrations（61）
+## 迁移 · Migrations（66）
 
 > 载体 · Carrier: `memory.db` / `flow.db`（默认迁移目录 `src/shepherd/migrations/`）
 
@@ -612,8 +634,13 @@
 - 065_task_key_rekey.sql
 - 066_project_role_selection.sql
 - 067_automation_foundation.sql
+- 068_custom_fields.sql
+- 069_avatar_gateway_session_id.sql
+- 070_project_sprints.sql
+- 071_approval_decided_by_uid.sql
+- 072_approval_grants.sql
 
-## 运行时迁移 · Runtime Migrations（10）
+## 运行时迁移 · Runtime Migrations（12）
 
 > 载体 · Carrier: `runtime.db` 专属（`src/shepherd/migrations-runtime/`，文件头 `-- carrier-db: runtime`；在其他已知载体库上整文件跳过）
 
@@ -627,3 +654,5 @@
 - 034_turn_journal.sql
 - 035_cron_run_log_run_id.sql
 - 036_cron_execution_limits.sql
+- 037_flute_closure_outbox.sql
+- 038_cron_time_bounds.sql

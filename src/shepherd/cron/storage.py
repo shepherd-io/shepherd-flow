@@ -5,7 +5,7 @@
 若都从 ``scheduler.py`` 取会形成循环导入。本模块只依赖标准库，谁都可以依赖它。
 
 schema 口径与 ``migrations/010 + 017 + 018 + 019`` 及 ``migrations-runtime/035``
-保持同步：版本化迁移是「新鲜安装与测试」
+/ ``036`` / ``038`` 保持同步：版本化迁移是「新鲜安装与测试」
 的权威，``ensure_schema()`` 让生产 runtime.db（可随时重建、不走 MigrationRunner）
 在网关重启时自愈 —— 否则新增列在未迁移的库上会直接报错。
 
@@ -224,6 +224,8 @@ CREATE TABLE IF NOT EXISTS cron_grants (
     previous_max_runs INTEGER,
     added_runs        INTEGER,
     new_max_runs      INTEGER,
+    previous_until    TEXT,                          -- 批准落地前的 until（时间侧）
+    new_until         TEXT,                          -- kind=until 的目标值（时间侧）
     review_days       INTEGER,
     review_at         TEXT,
     requested_by      TEXT NOT NULL DEFAULT '',
@@ -246,6 +248,8 @@ CREATE TABLE IF NOT EXISTS cron_grants (
 # 执行额度（#120）：``base_max_runs`` = 创建时的 bounded 上限（批准只改 ``max_runs``，
 # 撤销时据此重算）；``stop_reason`` = 停止原因（max_runs_exhausted / grant_revoked）；
 # ``exhaustion_notified_at`` = 耗尽前通知已发（只提醒一次）。
+# 时间上限（#521）：``until`` = 生效上限（归一化本地时间，NULL = 不限期）；
+# ``base_until`` = 基线（创建 / update 写；撤销批准时据此重算）。
 _ADDED_JOB_COLUMNS = {
     "base_max_runs": "INTEGER",
     "stop_reason": "TEXT",
@@ -269,6 +273,16 @@ _ADDED_JOB_COLUMNS = {
     "story_binding": "TEXT NOT NULL DEFAULT 'none'",
     "story_window": "TEXT",
     "steps": "TEXT",
+    "until": "TEXT",
+    "base_until": "TEXT",
+}
+
+# 038 追加的 ``cron_grants`` 列（时间侧批准：``previous_until`` / ``new_until``）。
+# 老库的 ``cron_grants`` 表已存在 ⇒ ``CREATE TABLE IF NOT EXISTS`` 不会补列，
+# 必须按 ``PRAGMA table_info`` 逐个 ALTER，否则一续期就 ``no column named new_until``。
+_ADDED_GRANT_COLUMNS = {
+    "previous_until": "TEXT",
+    "new_until": "TEXT",
 }
 
 _CRON_INDEXES = (
@@ -284,6 +298,7 @@ _CRON_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_csb_story ON cron_story_bindings(issue_id)",
     "CREATE INDEX IF NOT EXISTS idx_cg_job ON cron_grants(job_id)",
     "CREATE INDEX IF NOT EXISTS idx_cg_approval ON cron_grants(approval_id)",
+    "CREATE INDEX IF NOT EXISTS idx_cj_until ON cron_jobs(until)",
 )
 
 
@@ -325,6 +340,15 @@ def ensure_schema() -> None:
         for col, decl in _ADDED_JOB_COLUMNS.items():
             if col not in cols:
                 conn.execute(f"ALTER TABLE cron_jobs ADD COLUMN {col} {decl}")
+
+        # 038（#521）：老库的 cron_grants 已存在 ⇒ CREATE TABLE IF NOT EXISTS 不补列。
+        # 时间侧批准列按同一套 PRAGMA 模式逐个补齐（幂等）。
+        grant_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(cron_grants)")
+        }
+        for col, decl in _ADDED_GRANT_COLUMNS.items():
+            if col not in grant_cols:
+                conn.execute(f"ALTER TABLE cron_grants ADD COLUMN {col} {decl}")
 
         # 执行额度（#120）：老库缺 ``base_max_runs`` → 以**当前** ``max_runs`` 回填。
         # 只填空值：新建任务在 INSERT 里直接写 base；已批准过的任务 base 非空 ⇒ 不再覆盖。

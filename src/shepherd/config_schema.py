@@ -1028,6 +1028,14 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     "tools.file_read.range_max_limit": _S(
         "int", min=1, reload="live", writable_by="human", note="同上"
     ),
+    "tools.cron.max_runs_limit": _S(
+        "int", min=1, max=10000, reload="live", writable_by="human",
+        note=(
+            "Agent 侧 cron 工具的 max_runs 硬上限（边界 4）；"
+            "tools/cron_tool.py::max_runs_limit 每次现读 loader（不缓存）"
+            "⇒ 改 profile.yaml 即生效"
+        ),
+    ),
 
     # ── 内核工具钩子 · Kernel tool hooks ──
     "hooks.enabled": _S(

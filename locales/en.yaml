@@ -653,6 +653,12 @@ cron:
   renew_kind_invalid: "Unknown renewal kind: {kind} (valid: {valid})"
   renew_approver_identity_unresolved: "Renewal approver identity could not be resolved ({outcome}: {detail}); nothing was renewed"
   add_runs_out_of_range: "add_runs out of range: {value} (must be a positive integer <= {limit})"
+  # 时间上限（#521）· time bound `until`
+  until_invalid: "Invalid time bound: {value} (expects {fmt}, local naive time; no timezone offset, no relative words)"
+  until_in_past: "Time bound must be in the future: {value} (use disable to stop the job now)"
+  until_raise_denied: "Cannot move the time bound later: job {job_id} is bounded at {current} (update may only tighten); moving it later needs human approval (cron renew --kind until) or a human running cron update --until"
+  until_clear_denied: "Cannot clear the time bound (job {job_id}): clearing is a relaxation, human-only via cron update --clear-until"
+  config_invalid: "Invalid config value for {config_key}: {value} (must be an integer in {min}..{max})"
   review_days_out_of_range: "review_days out of range: {value} (must be a positive integer <= {limit})"
   request_id_invalid: "Invalid request_id: max length is {limit}"
   renewed: "Renewed job {job_id}: {detail}"

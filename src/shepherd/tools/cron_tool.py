@@ -61,12 +61,16 @@ from . import tool_policy
 from .tool_policy import CLASS_EXECUTE, RISK_READ_ONLY, RISK_RISKY_WRITE, declare
 
 import json
+import logging
 import os
 import uuid
 from typing import Any
 
+from .. import config_loader as _config_loader
 from ..approval.guard import approval_guard
+from ..config_schema import CONFIG_SCHEMA as _CONFIG_SCHEMA
 from ..cron import limits as _limits
+from ..cron import time_bounds as _time_bounds
 from ..cron.cross_owner import (
     CROSS_OWNER_APPROVAL_ACTION,
     CROSS_OWNER_RISK_LEVEL,
@@ -86,6 +90,8 @@ from ..cron.scheduler import (
 )
 from ..locales import LocaleManager
 
+logger = logging.getLogger(__name__)
+
 # ── 边界常量（单一事实源，测试直接引用）· Boundary constants ──────────
 ACTIONS = ("list", "show", "create", "update", "enable", "disable", "remove", "renew")
 MUTATING_ACTIONS = ("create", "update", "enable", "disable", "remove", "renew")
@@ -100,7 +106,13 @@ FORBIDDEN_JOB_TYPES = ("backup", "cleanup", "curator")
 DEFAULT_DELIVERY_TARGET = "home"
 
 # 边界 4：上限
-MAX_RUNS_LIMIT = 60
+# ``max_runs`` 的硬上限走**配置键**（默认值唯一真源 = ``config_loader.DEFAULT_CONFIG``；
+# 本模块不保留常量副本 —— 两处各写一个数字，迟早漂移）。取值域与
+# ``config_schema.CONFIG_SCHEMA`` 同一份（min / max 从这里取，不另抄）。
+CRON_MAX_RUNS_LIMIT_KEY = "tools.cron.max_runs_limit"
+_CRON_MAX_RUNS_LIMIT_SPEC = _CONFIG_SCHEMA[CRON_MAX_RUNS_LIMIT_KEY]
+MAX_RUNS_LIMIT_MIN = int(_CRON_MAX_RUNS_LIMIT_SPEC.min or 1)
+MAX_RUNS_LIMIT_MAX = int(_CRON_MAX_RUNS_LIMIT_SPEC.max or 10000)
 TIMEOUT_LIMIT = 1800
 DEFAULT_TIMEOUT_SECONDS = 600
 
@@ -207,15 +219,92 @@ def _owned(job: dict[str, Any] | None, job_id: str, caller: str) -> str | None:
     return None
 
 
-def _check_limits(max_runs: Any, timeout_seconds: Any) -> str | None:
-    """边界 4：max_runs 必填且 ≤ 上限；timeout ≤ 上限。返回拒绝消息或 None。"""
+class MaxRunsLimitConfigError(ValueError):
+    """``tools.cron.max_runs_limit`` 的值非法（非整数 / 越界）· Invalid configured cap.
+
+    **不静默换成 60**：手改进文件的错数字必须响亮地报出来（否则实际生效的是
+    另一个数，正是要消灭的静默失败）。
+    """
+
+    def __init__(self, value: Any) -> None:
+        super().__init__(
+            f"invalid config: {CRON_MAX_RUNS_LIMIT_KEY}={value!r} "
+            f"(expects an int in {MAX_RUNS_LIMIT_MIN}..{MAX_RUNS_LIMIT_MAX})"
+        )
+        self.value = value
+
+
+def _validated_max_runs_limit(value: Any) -> int:
+    """取值域校验（非 int / 越界 ⇒ 抛 :class:`MaxRunsLimitConfigError`）."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise MaxRunsLimitConfigError(value)
+    if value < MAX_RUNS_LIMIT_MIN or value > MAX_RUNS_LIMIT_MAX:
+        raise MaxRunsLimitConfigError(value)
+    return value
+
+
+def max_runs_limit() -> int:
+    """当前生效的 Agent 侧 ``max_runs`` 上限（现读配置，不缓存）。
+
+    层级：实例层 → Profile 层（``load_config_value``，按调用者 profile 灰度）；
+    读的是 ``tools.cron.max_runs_limit``（默认值唯一真源 = ``DEFAULT_CONFIG``）。
+
+    配置层**整体读不到**（YAML 损坏 / 文件权限）⇒ 退回内置默认并告警 —— 配置坏了
+    不该让工具连上限都判不了；但**单个非法值**（手改出来的 ``0`` / ``"abc"`` /
+    ``20000``）⇒ 抛 :class:`MaxRunsLimitConfigError`，由调用方报 ``config_invalid``。
+    """
+    try:
+        raw = _config_loader.load_config_value(CRON_MAX_RUNS_LIMIT_KEY, agent=_caller())
+    except Exception as exc:  # 配置层整体不可用（YAML 损坏等）
+        logger.warning("cron cap: 配置层读取失败，退回内置默认 · %s", exc)
+        return int(_config_loader.DEFAULT_CONFIG["tools"]["cron"]["max_runs_limit"])
+    return _validated_max_runs_limit(raw)
+
+
+def _cap_or_reject() -> tuple[int | None, str | None]:
+    """取生效上限；配置值非法 ⇒ 直接给出 ``config_invalid`` 拒绝报文。"""
+    try:
+        return max_runs_limit(), None
+    except MaxRunsLimitConfigError as exc:
+        return None, _reject(
+            "config_invalid",
+            _t(
+                "config_invalid",
+                config_key=CRON_MAX_RUNS_LIMIT_KEY,
+                value=exc.value,
+                min=MAX_RUNS_LIMIT_MIN,
+                max=MAX_RUNS_LIMIT_MAX,
+            ),
+            config_key=CRON_MAX_RUNS_LIMIT_KEY,
+            config_value=exc.value,
+        )
+
+
+def _until_or_reject(value: Any) -> tuple[str | None, str | None]:
+    """归一化 ``until`` 参数；非法 / 已过去 ⇒ 给出拒绝报文（不落库）."""
+    try:
+        normalized = _time_bounds.normalize_until(value)
+        if normalized is None:
+            return None, None
+        _time_bounds.ensure_future(normalized)
+        return normalized, None
+    except _time_bounds.UntilError as exc:
+        return None, _reject(
+            exc.code,
+            _t(exc.code, value=value, fmt=_time_bounds.INPUT_FORMAT_HINT),
+            value=value,
+        )
+
+
+def _check_limits(max_runs: Any, timeout_seconds: Any, limit: int) -> str | None:
+    """边界 4：max_runs 必填且 ≤ 生效上限；timeout ≤ 上限。返回拒绝消息或 None。"""
     runs = _as_int(max_runs)
     if runs is None:
-        return _reject("max_runs_required", _t("max_runs_required", limit=MAX_RUNS_LIMIT))
-    if runs <= 0 or runs > MAX_RUNS_LIMIT:
+        return _reject("max_runs_required", _t("max_runs_required", limit=limit))
+    if runs < MAX_RUNS_LIMIT_MIN or runs > limit:
         return _reject(
             "max_runs_out_of_range",
-            _t("max_runs_out_of_range", value=max_runs, limit=MAX_RUNS_LIMIT),
+            _t("max_runs_out_of_range", value=max_runs, limit=limit),
         )
     timeout = _as_int(timeout_seconds)
     if timeout is None or timeout <= 0 or timeout > TIMEOUT_LIMIT:
@@ -299,6 +388,8 @@ async def handler(
     story_window: str = "",
     max_runs: int | None = None,
     timeout_seconds: int | None = None,
+    until: str = "",
+    clear_until: bool = False,
     reason: str = "",
     kind: str = "",
     add_runs: int | None = None,
@@ -327,8 +418,12 @@ async def handler(
         flow: Flow 模板名（Story 触发）
         story_binding: Story 绑定模式
         story_window: Story 窗口粒度
-        max_runs: 最大执行次数（create 必填，≤ 60）
+        max_runs: 最大执行次数（create 必填，不超过生效上限 tools.cron.max_runs_limit，默认 60）
         timeout_seconds: 单次超时秒数（默认 600，≤ 1800）
+        until: 时间上限（create / update）：授权窗口右端点，归一化为 YYYY-MM-DD HH:MM:SS
+            （'2027-03-31' ⇒ 当天 23:59:59；含端点）。到期任务停用。create 可选；
+            update 只能收紧（推后 / 清除被拒 —— 推后要人类批准）
+        clear_until: 清除时间上限（**仅人类 CLI**；智能体调用一律被拒）
         reason: 变更理由（审计留痕）
         owner: 目标归属 profile（**仅 create**；省略 / 等于调用者 ⇒ 原路径无审批；
             跨归属 ⇒ 需人类审批，批准后才落库，见边界 8）
@@ -353,6 +448,11 @@ async def handler(
     # （放在读分支之前：带了 owner 的读请求同样拒，规则只认动作，不看先后）
     if action != "create" and _provided(owner):
         return _reject("owner_only_for_create", _t("owner_only_for_create", action=action))
+
+    # ``clear_until`` 只属于 update 的人类路径：智能体在任何动作上都不能清除时间上限
+    # （清除 = 放宽，见设计 §5.1；改期请用 update 收紧或让人类走 CLI）
+    if clear_until:
+        return _reject("until_clear_denied", _t("until_clear_denied", job_id=job_id or "-"))
 
     # ── 只读：list / show（读不受归属限制 —— 读操作永远放行）─────────
     if action == "list":
@@ -438,6 +538,7 @@ async def handler(
             story_window=story_window,
             max_runs=max_runs,
             timeout_seconds=timeout_seconds,
+            until=until,
             reason=reason,
         )
 
@@ -462,6 +563,7 @@ async def handler(
             story_window=story_window,
             max_runs=max_runs,
             timeout_seconds=timeout_seconds,
+            until=until,
             reason=reason,
         )
 
@@ -599,6 +701,7 @@ async def _create(
     story_window: str,
     max_runs: int | None,
     timeout_seconds: int | None,
+    until: str,
     reason: str,
 ) -> str:
     """create 分支 —— 边界逐条前置，全部通过才落库。
@@ -621,11 +724,20 @@ async def _create(
             job_type=jt,
         )
 
-    # 边界 4：上限
+    # 边界 4：上限（读取点唯一 = max_runs_limit()；配置值非法 ⇒ config_invalid 拒绝）
     timeout = DEFAULT_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
-    limited = _check_limits(max_runs, timeout)
+    limit, cap_reject = _cap_or_reject()
+    if cap_reject:
+        return cap_reject
+    assert limit is not None  # cap_reject 已在上面返回
+    limited = _check_limits(max_runs, timeout, limit)
     if limited:
         return limited
+
+    # 时间上限（#521）：可选；非法 / 已过去 ⇒ 拒绝且不落库
+    until_norm, until_reject = _until_or_reject(until)
+    if until_reject:
+        return until_reject
 
     # 边界 6：表达式前置校验（复用 scheduler.validate_schedule）
     try:
@@ -670,6 +782,7 @@ async def _create(
                 "schedule": expr,
                 "job_type": jt,
                 "max_runs": _as_int(max_runs),
+                "until": until_norm or "",
                 "change_reason": reason,
             },
             timeout=APPROVAL_TTL_SECONDS,
@@ -716,6 +829,8 @@ async def _create(
             steps=None,                    # 静态编排不在工具通道（§九 双通道能力差异）
             max_runs=_as_int(max_runs),
             timeout_seconds=_as_int(timeout) or DEFAULT_TIMEOUT_SECONDS,
+            until=until_norm,
+            max_runs_limit=limit,
             reason=reason or AUDIT_REASON,
         )
     except CronError as exc:
@@ -763,6 +878,7 @@ def _update(
     story_window: str,
     max_runs: int | None,
     timeout_seconds: int | None,
+    until: str,
     reason: str,
 ) -> str:
     """update 分支 —— 只改显式给出的字段；上限与投递目标边界同样适用。"""
@@ -794,11 +910,15 @@ def _update(
         changes["delivery_target"] = delivery_target.strip()
 
     if max_runs is not None:
+        limit, cap_reject = _cap_or_reject()
+        if cap_reject:
+            return cap_reject
+        assert limit is not None
         runs = _as_int(max_runs)
-        if runs is None or runs <= 0 or runs > MAX_RUNS_LIMIT:
+        if runs is None or runs < MAX_RUNS_LIMIT_MIN or runs > limit:
             return _reject(
                 "max_runs_out_of_range",
-                _t("max_runs_out_of_range", value=max_runs, limit=MAX_RUNS_LIMIT),
+                _t("max_runs_out_of_range", value=max_runs, limit=limit),
             )
         # 边界 8：智能体 update 只能**下调**上限 —— 提高 = 给自己续期，
         # 必须走 action=renew（人类批准）。已停用的耗尽任务也不能借此复活。
@@ -812,6 +932,25 @@ def _update(
                 requested=runs,
             )
         changes["max_runs"] = runs
+
+    # 时间上限（#521 · §5.1）：智能体**只能收紧** —— 原来没有时设置 / 提前；
+    # 推后（放宽 = 给自己续期）⇒ until_raise_denied；清除 ⇒ until_clear_denied
+    # （清除已在入口处拦下，这里留一条防御性判据）。
+    if _provided(until):
+        until_norm, until_reject = _until_or_reject(until)
+        if until_reject:
+            return until_reject
+        assert until_norm is not None
+        current_until = existing.get("until")
+        if current_until and until_norm > str(current_until):
+            return _reject(
+                "until_raise_denied",
+                _t("until_raise_denied", job_id=job_id, current=current_until),
+                job_id=job_id,
+                current=current_until,
+                requested=until_norm,
+            )
+        changes["until"] = until_norm
 
     if timeout_seconds is not None:
         timeout = _as_int(timeout_seconds)
@@ -885,11 +1024,15 @@ async def _renew(
 
     added: int | None = None
     if renewal_kind == _limits.GRANT_EXTEND:
+        limit, cap_reject = _cap_or_reject()
+        if cap_reject:
+            return cap_reject
+        assert limit is not None
         added = _as_int(add_runs)
-        if added is None or added <= 0 or added > MAX_RUNS_LIMIT:
+        if added is None or added < MAX_RUNS_LIMIT_MIN or added > limit:
             return _reject(
                 "add_runs_out_of_range",
-                _t("add_runs_out_of_range", value=add_runs, limit=MAX_RUNS_LIMIT),
+                _t("add_runs_out_of_range", value=add_runs, limit=limit),
             )
 
     if review_days is None:
@@ -1134,7 +1277,11 @@ CRON_TOOL_DEF: dict[str, Any] = {
         "  - job_type 仅 script / hybrid / agent（禁 backup / cleanup / curator 维护类）\n"
         "  - delivery_target 默认 home；可用范围由归属 profile.yaml 的 "
         "deployment.delivery_allowlist 决定，越权明确拒绝\n"
-        "  - create 必须显式给出 max_runs（<= 60）；timeout_seconds <= 1800（默认 600）\n"
+        "  - create 必须显式给出 max_runs（不超过生效上限 tools.cron.max_runs_limit，"
+        "默认 60）；timeout_seconds <= 1800（默认 600）\n"
+        "  - 可选时间上限 until（'2027-03-31' ⇒ 当天 23:59:59，含端点，本地朴素时间，"
+        "不接受时区偏移 / 相对词）：到期任务停用。create 可不给；update 只能收紧"
+        "（推后 / 清除被拒）\n"
         "  - 由定时任务唤起的智能体不得再创建任务（防递归）\n"
         "  - 调度表达式非法 → 明确报错且不落库\n"
         "  - remove 需用户审批：发飞书授权卡并等待，approve 才移除，"
@@ -1215,11 +1362,30 @@ CRON_TOOL_DEF: dict[str, Any] = {
             "story_window": {"type": "string", "description": "Story 窗口粒度 · Story window"},
             "max_runs": {
                 "type": "integer",
-                "description": "最大执行次数 · Max runs (required for create, <= 60)",
+                "description": (
+                    "最大执行次数 · Max runs (required for create; must not exceed the "
+                    "effective cap tools.cron.max_runs_limit, default 60)"
+                ),
             },
             "timeout_seconds": {
                 "type": "integer",
                 "description": "单次超时秒数 · Per-run timeout seconds (default 600, <= 1800)",
+            },
+            "until": {
+                "type": "string",
+                "description": (
+                    "时间上限 · Time bound (create optional / update tighten-only): "
+                    "'YYYY-MM-DD' ⇒ end of that day (23:59:59), 'YYYY-MM-DD HH:MM[:SS]' "
+                    "(T separator ok). Local naive time; no timezone offset / relative words. "
+                    "Inclusive: now <= until still runs"
+                ),
+            },
+            "clear_until": {
+                "type": "boolean",
+                "description": (
+                    "清除时间上限 · Clear the time bound (human CLI only; always rejected "
+                    "for agents)"
+                ),
             },
             "reason": {"type": "string", "description": "变更理由 · Reason (audited)"},
             "kind": {

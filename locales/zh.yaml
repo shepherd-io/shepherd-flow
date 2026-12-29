@@ -648,6 +648,12 @@ cron:
   renew_kind_invalid: "续期种类非法：{kind}（可选：{valid}）"
   renew_approver_identity_unresolved: "续期批准人身份无法解析（{outcome}：{detail}）；续期未落地"
   add_runs_out_of_range: "追加执行次数非法：{value}（需为正整数且不超过 {limit}）"
+  # 时间上限（#521）· time bound `until`
+  until_invalid: "时间上限非法：{value}（格式 {fmt}，本地朴素时间；不接受时区偏移与相对词）"
+  until_in_past: "时间上限必须是未来时刻：{value}（要立刻停用请用停用操作）"
+  until_raise_denied: "不能推后时间上限：任务 {job_id} 当前上限为 {current}（更新只能收紧）；推后需人类批准续期，或由人类在命令行改期"
+  until_clear_denied: "不能清除时间上限（任务 {job_id}）：清除属放宽，只能由人类在命令行执行"
+  config_invalid: "配置项 {config_key} 的值非法：{value}（需为 {min}..{max} 的整数）"
   review_days_out_of_range: "复核天数非法：{value}（需为正整数且不超过 {limit}）"
   request_id_invalid: "请求编号非法：长度不得超过 {limit}"
   renewed: "已续期任务 {job_id}：{detail}"

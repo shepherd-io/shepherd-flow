@@ -198,6 +198,13 @@ def _parse_args():
     )
     cron_create.add_argument("--max-runs", type=int, default=None, help="Max executions (then disabled)")
     cron_create.add_argument("--timeout", type=int, default=600, help="Per-run timeout seconds")
+    cron_create.add_argument(
+        "--until", default=None,
+        help=(
+            "时间上限 · Time bound (YYYY-MM-DD ⇒ 23:59:59, or YYYY-MM-DD HH:MM[:SS]; "
+            "local naive time, inclusive; no timezone offset / relative words)"
+        ),
+    )
     cron_create.add_argument("--reason", default=None,
                              help="变更原因 · Reason recorded in the change audit trail")
 
@@ -227,6 +234,17 @@ def _parse_args():
     )
     cron_update.add_argument("--max-runs", dest="max_runs", type=int, default=None)
     cron_update.add_argument("--timeout", dest="timeout", type=int, default=None)
+    cron_update.add_argument(
+        "--until", default=None,
+        help=(
+            "时间上限 · Time bound (YYYY-MM-DD ⇒ 23:59:59, or YYYY-MM-DD HH:MM[:SS]; "
+            "local naive time, inclusive; humans may move it later or clear it)"
+        ),
+    )
+    cron_update.add_argument(
+        "--clear-until", dest="clear_until", action="store_true",
+        help="清除时间上限（与 --until 二选一）· Clear the time bound",
+    )
     cron_update.add_argument("--participation", default=None)
     cron_update.add_argument("--agent-segment", dest="agent_segment", default=None)
     cron_update.add_argument("--handoff-format", dest="handoff_format", default=None)
@@ -1411,6 +1429,7 @@ def _handle_cron(args) -> int:
                 steps=steps,
                 max_runs=args.max_runs,
                 timeout_seconds=args.timeout,
+                until=args.until,
                 reason=args.reason,
             )
         except cron_mod.CronError as exc:
@@ -1454,8 +1473,15 @@ def _handle_cron(args) -> int:
             "origin": args.origin,
             "reaction": args.reaction,
             "wake_budget_per_hour": args.wake_budget,
+            "until": args.until,
         }
         changes = {k: v for k, v in changes.items() if v is not None}
+        if args.clear_until:
+            # 清除时间上限（#521）：人可放宽 —— 与 --until 互斥
+            if args.until is not None:
+                print("Error: --until 与 --clear-until 必须二选一", file=sys.stderr)
+                return 2
+            changes["until"] = None
         if not changes:
             print("Error: 未提供任何变更 · no changes given", file=sys.stderr)
             return 2
