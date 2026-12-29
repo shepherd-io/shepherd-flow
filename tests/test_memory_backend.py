@@ -207,6 +207,73 @@ class TestRetrieve:
         results = await backend.retrieve("ou_limit", "user", limit=3)
         assert len(results) == 3
 
+    async def test_retrieve_does_not_touch_last_accessed(self, backend):
+        """#535：读路径纯化 —— retrieve()（user / agent 两分支）都不写 last_accessed."""
+        for i in range(3):
+            await backend.store(MemoryRecord(
+                scope="user",
+                user_id="ou_no_touch",
+                agent_profile="test",
+                category="fact",
+                predicate=f"nt_{i}",
+                object=f"v_{i}",
+                confidence=0.8,
+                source="stated",
+            ))
+        await backend.store(MemoryRecord(
+            scope="agent",
+            user_id=None,
+            agent_profile="agent-nt",
+            category="lesson",
+            predicate="nt_agent",
+            object="v",
+            confidence=0.8,
+            source="deduced",
+        ))
+
+        user_rows = await backend.retrieve("ou_no_touch", "user", limit=5)
+        agent_rows = await backend.retrieve(None, "agent", agent_profile="agent-nt", limit=5)
+        assert len(user_rows) == 3 and len(agent_rows) == 1
+
+        conn = sqlite3.connect(backend.db_path)
+        touched = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE last_accessed IS NOT NULL"
+        ).fetchone()[0]
+        conn.close()
+        assert touched == 0
+
+    async def test_touch_accessed_writes_only_last_accessed(self, backend, sample_record):
+        """#535：``touch_accessed(ids)`` 是使用计量唯一写手 —— 只写 last_accessed."""
+        rid = sample_record.id
+        columns = (
+            "predicate, object, confidence, evidence_count, status,"
+            " updated_at, last_accessed"
+        )
+        conn = sqlite3.connect(backend.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            before = dict(conn.execute(
+                f"SELECT {columns} FROM memories WHERE id = ?", (rid,)
+            ).fetchone())
+            assert before["last_accessed"] is None
+
+            assert await backend.touch_accessed([rid]) == 1
+
+            after = dict(conn.execute(
+                f"SELECT {columns} FROM memories WHERE id = ?", (rid,)
+            ).fetchone())
+        finally:
+            conn.close()
+
+        assert after["last_accessed"]
+        for col, value in before.items():
+            if col == "last_accessed":
+                continue
+            assert after[col] == value, col
+
+        # 空集合 ⇒ 不写任何行、不报错
+        assert await backend.touch_accessed([]) == 0
+
 
 # ── search ─────────────────────────────────────
 class TestSearch:

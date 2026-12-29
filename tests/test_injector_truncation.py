@@ -290,3 +290,58 @@ async def test_worst_case_injection_block_stays_under_4000_tokens(backend):
     assert "另有" not in block  # 恰好等于上限，不截断
     assert len(block.splitlines()) >= 19
     assert TokenBudget.estimate_tokens(block) <= 4000
+
+
+# ── 6. 排序回退键：last_accessed → updated_at → id（#535）──────────────────
+
+
+def _own_predicates(block: str) -> list[str]:
+    """按出现顺序抽出「自有长期记忆」段里的 predicate."""
+    own = _block_for(block, "自有长期记忆")
+    return [line.split("**")[1] for line in own.splitlines() if line.startswith("- **")]
+
+
+@pytest.mark.asyncio
+async def test_own_long_order_uses_last_accessed_fallback_and_is_byte_stable(backend):
+    """同 confidence/evidence ⇒ ``COALESCE(last_accessed, updated_at) DESC`` 再 ``id DESC``.
+
+    - 回退键：``last_accessed`` 有值就只看它（不看更新的 ``updated_at``）；
+      为 NULL 才回退 ``updated_at``；两者相同 ⇒ ``id DESC`` 兜底。
+    - 排序**不读 now** ⇒ 连续两次 ``build_injection`` 逐字节相等。
+    - 注入是纯读：已写入的 ``last_accessed`` 值不被刷新（含 NULL）。
+    """
+    old_seen = await backend.store(_record("ord_old_seen", "v1", "long_term", confidence=0.8))
+    mid_seen = await backend.store(_record("ord_mid_seen", "v2", "long_term", confidence=0.8))
+    never = await backend.store(_record("ord_never", "v3", "long_term", confidence=0.8))
+    same = await backend.store(_record("ord_same", "v4", "long_term", confidence=0.8))
+    stamps = {
+        old_seen: ("2026-12-01 10:00:00", "2026-12-28 10:00:00"),
+        mid_seen: ("2026-12-10 10:00:00", "2026-12-02 10:00:00"),
+        never: (None, "2026-12-25 10:00:00"),
+        same: ("2026-12-10 10:00:00", "2026-12-02 10:00:00"),
+    }
+    with sqlite3.connect(backend.db_path) as conn:
+        for rid, (accessed, updated) in stamps.items():
+            conn.execute(
+                "UPDATE memories SET last_accessed = ?, updated_at = ? WHERE id = ?",
+                (accessed, updated, rid),
+            )
+        conn.commit()
+
+    injector = MemoryInjector(backend)
+    first = await injector.build_injection(USER, AGENT_A)
+    second = await injector.build_injection(USER, AGENT_A)
+
+    assert first == second                                     # 逐字节稳定
+    assert _own_predicates(first) == [
+        "ord_never", "ord_same", "ord_mid_seen", "ord_old_seen",
+    ]
+
+    with sqlite3.connect(backend.db_path) as conn:
+        after = {
+            rid: conn.execute(
+                "SELECT last_accessed FROM memories WHERE id = ?", (rid,)
+            ).fetchone()[0]
+            for rid in stamps
+        }
+    assert after == {rid: accessed for rid, (accessed, _) in stamps.items()}

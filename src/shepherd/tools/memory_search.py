@@ -1,6 +1,6 @@
-"""memory_search — 按调用者归属、只读的记忆检索 · Caller-bound read-only memory search.
+"""memory_search — 按调用者归属、内容只读的记忆检索 · Caller-bound content-read-only memory search.
 
-Design: docs/design/memory-retrieval-governance.md §2.2（#534 · D2–D7）
+Design: docs/design/memory-retrieval-governance.md §2.2（#534 · D2–D7）/ §2.3.2（#535）
 
 两级读模型（§2.1）的第二级：常驻注入块是「稳定前缀」，本工具是回合内显式召回的
 出口 —— 注入块出现 ``另有 N 条未注入`` 时，模型用关键词把未注入的记忆查回来。
@@ -10,8 +10,11 @@ Design: docs/design/memory-retrieval-governance.md §2.2（#534 · D2–D7）
 ① **归属闭包持有** —— ``agent_profile`` 不进 ``input_schema``，模型不能给自己扩权；
    ``scope=own`` 只查自己（``scope='user'`` 与 ``scope='agent'`` 两种行都算），
    ``scope=shared`` 只读 ``is_shared=1`` 的共享长期行（设计上就是跨 profile 可见）。
-② **只读** —— 连接 ``mode=ro``；``last_accessed`` / ``updated_at`` /
-   ``evidence_count`` 一概不写（连 touch 都不做，写手语义见 §2.3.2）。
+② **记忆内容只读 + 使用计量写入**（#535）—— 查询连接 ``mode=ro``；
+   ``content`` / ``predicate`` / ``object`` / ``confidence`` / ``evidence_count`` /
+   ``updated_at`` / ``status`` 一概不写。唯一的写入是命中后 best-effort 的
+   :func:`_touch_hits` → ``backend.touch_accessed(ids)``：**只更新命中行的
+   ``last_accessed``**，走后端独立写连接，失败只记一条 warning、不影响召回结果。
 ③ **过滤与排序与注入器同源** —— 排序键引用 ``MEMORY_ORDER_BY`` 单一常量；共享长期段
    直接复用 ``MemoryInjector._shared_long_filter(None)``；两个 scope 都排除
    ``category='signal'`` 的广播信封（JSON 信封不是可召回的知识）。
@@ -115,6 +118,7 @@ def _fetch_sync(
     """只读连接（``mode=ro``）跑计数 + 命中 · Read-only fetch.
 
     🔴 连接级只读：即使查询拼错，这个连接也写不了任何列（只读是连接事实，不是承诺）。
+    使用计量写入（``last_accessed``）不走这条连接 —— 见 :func:`_touch_hits`。
     """
     uri = f"file:{Path(db_path).as_posix()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=2)
@@ -126,6 +130,31 @@ def _fetch_sync(
         return total, [dict(row) for row in fetched]
     finally:
         conn.close()
+
+
+async def _touch_hits(backend: Any, hit_ids: Sequence[int]) -> None:
+    """使用计量：命中后 best-effort 更新命中行的 ``last_accessed``（#535）.
+
+    只有这一处写库 —— 只写 ``last_accessed`` 一列（内容 / 证据 / 状态不动），
+    走后端自己的写连接（查询连接仍是 ``mode=ro``）。**失败只记 warning**：
+    计量失败不能影响已经拿到的召回结果。
+    """
+    touch = getattr(backend, "touch_accessed", None)
+    if touch is None:
+        print(
+            "[memory-search] ⚠️ 使用计量跳过：后端没有 touch_accessed "
+            "（召回结果不受影响）",
+            file=sys.stderr, flush=True,
+        )
+        return
+    try:
+        await touch(list(hit_ids))
+    except Exception as exc:  # noqa: BLE001
+        # best-effort：计量失败 ≠ 召回失败
+        print(
+            f"[memory-search] ⚠️ 使用计量写入失败（召回结果不受影响）: {exc}",
+            file=sys.stderr, flush=True,
+        )
 
 
 # ── 输出 · Formatting ───────────────────────────────────────────────────
@@ -257,7 +286,7 @@ def create_memory_search_tool(
         tier: str = DEFAULT_TIER,
         limit: int = DEFAULT_LIMIT,
     ) -> str:
-        """按关键词检索你自己的记忆（只读）。
+        """按关键词检索你自己的记忆（记忆内容只读 + 使用计量写入）。
 
         Args:
             query: 关键词（必填；多词空白分隔 = AND）
@@ -343,6 +372,11 @@ def create_memory_search_tool(
                 " · memory db unavailable / schema mismatch"
             )
 
+        # ── 4. 使用计量（best-effort，只在命中后；只动 last_accessed）────
+        hit_ids = [row["id"] for row in rows]
+        if hit_ids:
+            await _touch_hits(backend, hit_ids)
+
         return format_hits(
             caller=owner, query=text, scope=scope_text, tier=tier_text,
             rows=rows, total=total,
@@ -361,6 +395,10 @@ MEMORY_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
     "name": "memory_search",
     # ── 动作级策略 · Per-action policy ────────────────────────────────────
     # 单动作（关键词检索）· 只读 ⇒ 汇总回合也给。
+    # 🔴 风险档仍是 ``read_only``（#535）：只读的是**记忆内容**（predicate / object /
+    #    confidence / evidence_count / status 一律不写）；命中后唯一写入是
+    #    ``last_accessed`` 使用计量（best-effort、独立写连接、失败不影响结果）——
+    #    计量不是内容写，也不该挡掉汇总回合。
     # 🔴 ``conditional=True``：本工具按 Profile 装配（要在装配处绑定调用者归属），
     #    基座注册表里没有它 —— 声明先于注册出现在进程里是**设计**，不是漂移
     #    （同 ``session_search`` / ``remember``；防漂移守卫判据 ④）。
@@ -370,7 +408,7 @@ MEMORY_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
         conditional=True,
     ),
     "description": (
-        "按关键词检索记忆（只读）· Read-only memory search.\\n\\n"
+        "按关键词检索记忆（**记忆内容只读** + 使用计量写入）· Read-only memory content search with usage metering.\\n\\n"
         "WHEN TO USE:\\n"
         "- 注入块末尾出现「另有 N 条未注入 → 用 memory_search(query=…) 检索」时，"
         "用关键词把未注入的记忆查回来\\n"
@@ -395,6 +433,10 @@ MEMORY_SEARCH_TOOL_DEF_TEMPLATE: dict[str, Any] = {
         "「已截断」\\n"
         "- 单次总输出 ≤ 4000 字符；命中数超过 limit 时明说「另有 N 条命中未列出」\\n"
         "- 无命中也明确回「无命中 + 建议」；后端未接线 / 库结构不匹配一律明确报错\\n\\n"
+        "USAGE METERING:\\n"
+        "- 命中后**只**把命中行的 last_accessed 更新为当前时间（使用计量，best-effort）；"
+        "记忆内容（predicate / object / confidence / evidence_count / status）"
+        "与其 updated_at 一律不改\\n\\n"
         "NOT FOR:\\n"
         "- 任意 SQL —— 用 db_query（memory 库在它的白名单里）\\n"
         "- 找历史对话 —— 用 session_search\\n"

@@ -481,6 +481,38 @@ class TestGroupAwareInjector:
         assert "## Agent 记忆" in block
         assert "knows" in block
 
+    @pytest.mark.asyncio
+    async def test_group_injection_does_not_touch_last_accessed(self, backend):
+        """#535：群聊注入是「看到」不是「被使用」—— 注入后 last_accessed 仍为 NULL.
+
+        写手语义：读路径（``retrieve()``）不再自动 touch；使用计量只由
+        ``memory_search`` 命中后的 ``touch_accessed`` 写入。
+        """
+        await backend.store(MemoryRecord(
+            scope="user", user_id="ou_readonly", agent_profile="test-agent",
+            category="preference", predicate="prefers", object="Python",
+            confidence=0.9, source="stated",
+        ))
+        await backend.store(MemoryRecord(
+            scope="agent", user_id=None, agent_profile="test-agent",
+            category="lesson", predicate="learned", object="X",
+            confidence=0.8, source="observed",
+        ))
+
+        block = await GroupAwareInjector(backend).inject_for_mentions(
+            ["ou_readonly"], "test-agent",
+        )
+        assert "Python" in block and "## Agent 记忆" in block
+
+        conn = sqlite3.connect(backend.db_path)
+        try:
+            touched = conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE last_accessed IS NOT NULL"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert touched == 0
+
 
 # ═══════════════════════════════════════════════
 # 7. ContextBuilder — 二次重构集成
