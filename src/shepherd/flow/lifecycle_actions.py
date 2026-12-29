@@ -1807,16 +1807,12 @@ def correct_status(
 # ── ②b3 done Issue 事后门禁 verdict 补记（0.8.3 · #434 M1）─────────────────
 
 def _late_previous_of(item: Mapping[str, Any] | None) -> str:
-    """已有结论行里服务端注入的 ``late_verdict.previous_decision``（没有 ⇒ 空串）。"""
-    if not item:
-        return ""
-    evidence = item.get("evidence")
-    if not isinstance(evidence, Mapping):
-        return ""
-    marker = evidence.get(issue_gates.RESERVED_EVIDENCE_KEY)
-    if not isinstance(marker, Mapping):
-        return ""
-    return str(marker.get("previous_decision") or "")
+    """已有结论行里服务端注入的 ``late_verdict.previous_decision``（没有 ⇒ 空串）。
+
+    0.8.3 · #434 M2：与读面 ``late_previous_decision`` 同源 —— 委托
+    :func:`issue_gates.late_previous_decision_of`（只认 ``verdict_origin='late'`` 行）。
+    """
+    return issue_gates.late_previous_decision_of(item)
 
 
 def backfill_gate_verdict(

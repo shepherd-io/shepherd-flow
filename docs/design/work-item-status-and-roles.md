@@ -176,6 +176,8 @@
 - 跳过 `refused` 直接从 `in_progress` 到 `closed`。
 - 由经办人自己把 `resolved` / `reviewed` / `accepted` 推到 `done`，或自己把 `refused` 推到 `closed`。
 
+事后判定（late verdict）**不是迁移**：`POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts` 只对已冻结的 `done` 交付快照追加一条 `verdict_origin='late'` 的 `pass` 结论，不改 `status` / `reopen_count` / 快照 / 时间戳 —— 不产生迁移边，也不给 `done` 开出口（§8.18）。
+
 ### 3.2.1 返工与门禁失效（0.4.0 设计基线）
 
 - **结论绑定当前交付快照**：Issue 级门禁结论记录 `snapshot_ref`（当前 Issue revision + 集成产物引用：PR 合并提交 / 交付摘要 / staging 标识）。门禁只对写入时声明的快照有效。
@@ -249,6 +251,7 @@
 3. **跳过不进状态**：门禁被跳过时写一条 `decision=skipped`（记录 actor、reason、当时有效策略来源 `project` / `issue`），状态**不**进入对应 pass 状态（`reviewed` / `accepted`），停留在最后一个已通过的 Gate。例如 Review 跳过、QA 生效时，Issue 留在 `resolved` 等 QA，QA `pass` 后直接进 `accepted`；两道都跳过时留在 `resolved`，由 Verifier 确认到 `done`。
 4. **不追溯开启**：已越过的门禁后续再开启不追溯；只对新 Issue 或显式 `reopen` 之后的流程生效。
 5. **事件留痕**：策略变更写 domain event（actor、old/new、reason、effective policy）：项目级 `project.gate_policy_changed`，Issue 级 `issue.gate_policy_changed`，跳过写 `issue.gate_skipped`。
+6. **显式事后判定不是追溯开启（0.8.3 · #434）**：已 `done` 的快照上，持判定权的人可以显式调 late-verdicts 端点补一条 `pass`（`verdict_origin='late'`，`reason` + `evidence` 必填非空）。这是**现在**发生的一次判定，不是「当时已过门」：它会令该门禁的 `configured_required` 生效，并把当前快照的投影从 `decision=skipped` / `required=false` / `skipped=true` 变成 `decision=pass` / `required=true` / `skipped=false`（读面 `late=true` + `late_previous_decision=skipped`）；`skipped` 行**不改写、不删除**，仍是可读历史。它也不解除版本发布守卫。开关打开本身依旧不追溯 —— 只有显式调用才产生新结论（§8.18）。
 
 **门禁判定人模式（0.8.3 · #510）**：本节的 on/off 层（项目开关 + Issue 覆盖）**不变**；判定人不变式（槽位必填 / 独立性）改为随策略配置 —— 落在 `workflow_policies` 的 `gate_deciders`（`review` / `qa` 各一个 `mode`：`independent` 默认 = 今天行为 / `self_ok` = 经办人可当判定人），细则见 §8.17。`self_ok` 只在门禁**生效**时决定怎么判、谁来判，不改变「生效 / 跳过」的判定。
 
@@ -301,8 +304,8 @@
 
 - `GET /v1/lifecycles?type=bug&project_id=...`：可用生命周期家族列表。
 - `GET /v1/lifecycles/{lifecycleId}/versions/{version}`：状态、迁移、角色、完成策略。
-- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`lifecycle_version`、`flow_bindings`、`primary_flow`、`archived_at`、`roles`、`current_responsible`、`available_actions`；0.4.0 起追加投影 `first_owner_uid`、`first_owner_at_ms`、`reviewer_uid`、`qa_uid`、`review_policy`、`qa_policy`、`gate_policy`（含每道门禁的有效策略与来源）、`issue_gates`（每道门禁当前快照上的最新有效结论 + 历史摘要）；另追加 `business_line_key` / `business_line_digest`（Issue 侧业务线分类单值 + 绑定时刻定义摘要，见 [业务线](business-line.md) §4.4）。
-- `GET /v1/issues/{issueId}/gates/{gateKey}/decisions`：Issue 级门禁结论历史（只追加、倒序）；`gateKey ∈ review | qa`。
+- `GET /v1/issues/{issueId}`：返回 `status`、`status_name`、`lifecycle_version`、`flow_bindings`、`primary_flow`、`archived_at`、`roles`、`current_responsible`、`available_actions`；0.4.0 起追加投影 `first_owner_uid`、`first_owner_at_ms`、`reviewer_uid`、`qa_uid`、`review_policy`、`qa_policy`、`gate_policy`（含每道门禁的有效策略与来源；0.8.3 · #434 起另带 `configured_required` = 配置层是否生效）、`issue_gates`（每道门禁当前快照上的最新有效结论 + 历史摘要；0.8.3 · #434 起另带 `late` / `late_previous_decision` / `missing_verdict` 三个派生字段，见 §8.18）；另追加 `business_line_key` / `business_line_digest`（Issue 侧业务线分类单值 + 绑定时刻定义摘要，见 [业务线](business-line.md) §4.4）。
+- `GET /v1/issues/{issueId}/gates/{gateKey}/decisions`：Issue 级门禁结论历史（只追加、倒序）；`gateKey ∈ review | qa`。每项带 `verdict_origin`（`gate` | `late`）与派生 `late` / `late_previous_decision`（0.8.3 · #434）。
 - `GET /v1/projects/{projectId}/issues`：支持 `status`、`assignee_uid`、`verifier_uid`、`reviewer_uid`、`qa_uid`、`include_archived` 过滤。
 - `GET /v1/issues/{issueId}/events`：状态和角色变更历史。
 
@@ -610,6 +613,8 @@ Issue 状态迁移的**责任身份**判定（0.5.4 · #406，已实现；全局
 **落地形态（迁移 `054_issue_review_qa_gates.sql`）**：`issues` 增 `reviewer_uid` / `qa_uid`（`TEXT NOT NULL DEFAULT ''`）与 `review_policy` / `qa_policy`（`TEXT NOT NULL DEFAULT 'inherit'`，无 CHECK，合法值由 `flow/issue_gates.py` 写侧校验、读侧兜底为 `inherit`）；新表 `issue_gate_results` + 索引 `idx_igr_lookup(issue_id, gate_key, created_at_ms)` + 两只拒 UPDATE/DELETE 的只追加触发器；`snapshot_ref` 取 `cycle:<reopen_count>`（返工 / 重开让快照前进 ⇒ 旧 `pass` 自动失效，行不删）。`flow/db.py` 的运行时自愈（`_RUNTIME_COLUMN_DDL` / `RUNTIME_REQUIRED_TABLES` + 同构 DDL）与迁移逐列一致（**改一处要改两处**）。
 
 **审计快照（0.8.3 · #510 · 迁移 074 加列）**：`issue_gate_results` 增 `decider_source`（`slot` | `assignee_fallback`，默认 `slot`）/ `decider_mode`（`independent` | `self_ok`，默认 `independent`）/ `self_decided`（0/1，默认 0）—— 结论行是 append-only 的历史真源，判定当时的模式 / 来源 / 是否同一责任主体随结论一起落库；老行按显式槽位 + `independent` 解释（零回填）。写入与读面透传（`append_result` / `results_for` / 门禁事件 payload）随 M2 落地，详见 §8.17。
+
+**provenance（0.8.3 · #434 · 迁移 075 加列）**：`issue_gate_results` 增 `verdict_origin`（`gate` | `late`，`NOT NULL DEFAULT 'gate'`）—— 正常门禁判定与 `record_skips` 写 `gate`；`done` 之后经 late-verdicts 端点补记的 `pass` 写 `late`。raw consumer 用 `WHERE decision='pass' AND verdict_origin='gate'` 即可过滤补记（不必解析 `evidence_json`）；老行缺列读回 `gate`（fail closed，绝不当成 late）。读面派生 `late` / `late_previous_decision` 只认这一列，详见 §8.18。
 
 ---
 
@@ -1053,6 +1058,11 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
   记录（只记不拦）。纠错后的新迁移仍按正常 effect 守卫。
 - **写入者登记**：`lifecycle_actions.correct_status` 已登记进
   `tests/test_flow_reopen_guard.py::ISSUE_STATUS_WRITERS`（带守卫四条理由）。
+- **与 late verdict 的边界（0.8.3 · #434）**：`status-corrections` 是**改状态**
+  （`reopen_count + 1`、快照前进，旧结论不套到新状态）；late verdict（§8.18）**不改状态**、
+  只对当前 `done` 快照补一条 `verdict_origin='late'` 的 `pass` 结论。两者可级联使用
+  （先纠错到 `resolved` 走正常门禁 / 或对 `done` 补记），但绝不互相替代；
+  `archived` 不接受 late verdict（历史冻结，要补先纠错出归档）。
 
 ### 8.15 策略克隆与存量 Issue 重绑（0.8.2 · #511 设计基线）
 
@@ -1278,7 +1288,7 @@ PATCH 修订与同值 / 内置只读 / clone 逐字拷贝 / 幂等 body 哈希 /
   skip 路径 / 中途改策略 / min-role 与 maintainer 旁路 / 完成确认边界 / 改派 /
   事务与幂等 / 全量回归）。
 
-### 8.18 done Issue 事后门禁 verdict 补记（0.8.3 · #434 M1 写入面）
+### 8.18 done Issue 事后门禁 verdict 补记（0.8.3 · #434：M1 写入面 + M2 读面）
 
 **问题**：`done` 是唯一终态（§3.2），门禁结论的唯一写入口 `gate_decision` 同时绑定
 「状态迁移」与「判定」—— `done` 上没有迁移边，所以「现在想对已 done 的交付做一次真实
@@ -1310,7 +1320,8 @@ PATCH 修订与同值 / 内置只读 / clone 逐字拷贝 / 幂等 body 哈希 /
   `review_not_passed`）。
 - **已有 `skipped` 允许追加 `pass`**：不改写、不删除 skipped 行（append-only 触发器
   保持）；`current_decision` 取当前快照最新一行 ⇒ 读面投影 `decision=pass`
-  （`late=true` / `previous_decision=skipped` 的读面派生字段见 M2）。「开关事后打开
+  （`late=true` / `previous_decision=skipped` 的读面派生字段见本节末「读面（M2）」）。
+  「开关事后打开
   不追溯」仍成立：只有持判定权的人**显式**提交才产生新结论。
 - **权限与 `gate_decision` 对称**：`maintainer` / `owner` 走 `issue:gate_decide`；
   `developer` 仅在是当前判定人槽位时走 `issue:review_own` / `issue:qa_own`（策略引擎
@@ -1362,9 +1373,35 @@ M5 边界 / #406 cross_gate / #510 `self_ok` 联调 / 版本发布与归档 / �
 `tests/test_gate_decider_modes.py` 的契约操作数断言更新为 200；迁移 075 与
 `tests/test_schema_baseline.py` / `tests/test_migration_upgrade_window.py` 同步。
 
-**M2（读面派生字段）待落地**：`gate_policy[gate].configured_required`、
-`issue_gates[gate].{late, late_previous_decision, missing_verdict}`、决策历史项
-`late` / `late_previous_decision`（M1 已有 `verdict_origin` 与派生 `late`）。
+**读面（M2 · 0.8.3 · 已落地）** —— 只加派生字段，**无新 DB 列**，既有字段语义一字不变：
+
+- `gate_policy[gate].configured_required`：**配置层**是否生效（`require`，或 `inherit` + 项目
+  开关；不看 skipped 历史覆盖）。`required` 仍含覆盖 —— 当前快照已有 `skipped` 时
+  `required=false` 而 `configured_required` 仍可 `true`（两者并列，命名自解释）。
+- `issue_gates[gate]`：`late`（当前快照最新结论是事后补记 —— **只认 `verdict_origin` 列**，
+  不解析 `evidence_json`）/ `late_previous_decision`（补记前该快照上该门禁的结论
+  `skipped` | `none` | `""`；非 late 行 / 老行 / 缺标记 ⇒ `""`）/ `missing_verdict`
+  （`status=done` 且未归档 + `configured_required` + 当前快照无任何结论 —— 用来发现
+  「门禁事后开启但还没人补判」的缺口；`skipped` 算已有结论，所以 S1 补记前不标）。
+- `GET /v1/issues/{issueId}/gates/{gateKey}/decisions` 每项：`verdict_origin`（M1）+
+  `late` / `late_previous_decision`（M2）；老行缺列 / 缺标记读回 `gate` / `false` / `""`。
+- 单条读面（`gate_projection`）与列表批读面（`batch_gate_projections`）**同一投影函数**
+  （`_projection_from_plan`）⇒ 两条路径逐字段同值；`_results_item` 一个解析器供决策历史与
+  当前结论共用。
+- 既有字段 `required / source / policy / skipped / decider_uid / decision / decided_by /
+  reason / evidence / history` 语义不变；不加列表过滤参数（筛选由调用方按派生字段做，
+  等价 raw 断言：`issue_gate_results WHERE decision='pass' AND verdict_origin='gate'`
+  即「不经补记的真实 pass」）。
+
+**验证（M2）**：`tests/test_gate_late_verdict.py` M2 段（读面四格 S1 / S2 · `missing_verdict`
+只对 done 未归档 + 配置层生效 + 无结论成立 · 决策历史 `late` / `late_previous_decision` ·
+`late` 只认 `verdict_origin` 列（伪造 evidence 标记不算数）· raw SQL 按 `verdict_origin`
+过滤 · 列表批读面与单条同值 · 缺 075 列的老库读回 `gate` / `false` · 同键不同体冲突与
+失败不占位 · 多门禁顺序与混合历史 · 契约操作数 200 / 请求必填 / 响应 schema / 零新错误码 ·
+无新迁移文件 + `_RUNTIME_COLUMN_DDL` 只多 075 那一列 · 重复调用与失败路径不改历史）＋
+回归 `test_review_qa_switches.py` / `test_issue_status_correction.py` /
+`test_issue_status_responsibility.py` / `test_issue_gates.py` / `test_status_policy.py` /
+`test_flow_reopen_guard.py` / `test_api_contract_conformance.py` / `test_flow_commands.py`。
 
 ## 九、验收标准
 
@@ -1399,6 +1436,7 @@ M5 边界 / #406 cross_gate / #510 `self_ok` 联调 / 版本发布与归档 / �
 - 历史 `done`、`archived` 不被新校验误伤。
 - 管理员（`maintainer` / `owner`）可通过 `POST /v1/issues/{issueId}/status-corrections` 把任意状态（含 `done` / `archived`）纠错到有效状态目录里的任意状态：`reason` 必填、`target_status` 非法 ⇒ `invalid_status`、目标 == 当前 ⇒ `changed=false`、状态真变化 ⇒ `reopen_count + 1` + `revision + 1` + 一条 `issue.status_corrected` 事件（不动门禁结论、不动 `resolved_at_ms` / `verified_at_ms`）；`developer` / `reporter` / 自动化 ⇒ 403；`done` 上 `transitions/reopen` 仍 `already_terminal`。
 - 0.7.1 · #260：自定义字段 `required_at` 在 `create` / `start` / `resolve` / `confirm` 四个 effect 点生效（绑定 effect，不绑状态名），失败 `400 field_required` + `details.missing_fields` 且同事务回滚；历史数据不追溯；管理员状态纠错不被阻断；归档 / `reopen` 不做检查，`reopen` 后的新迁移仍按 effect 守卫；其它 effect（`normal` / `review_pass` / `qa_pass` / `reopen`）不上报 `required_at`（§3.6）。
+- done Issue 事后门禁判定（0.8.3 · #434，§8.18）：`POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts` 只对未归档的 `done` 快照补一条 `decision=pass`、`verdict_origin='late'` 的结论行（`reason` 与 `evidence` 必填非空、只接受 `pass`）；门禁配置层生效（`configured_required`，忽略 skipped 覆盖）且 `qa` 在 review 配置层生效时要求当前快照 review 已 `pass`；权限与 `/review` `/qa` 对称；不改状态 / `reopen_count` / 快照 / 时间戳，只 `revision + 1` + 一条 `issue.gate_verdict_backfilled`；读面加法 `gate_policy[gate].configured_required`、`issue_gates[gate].{late, late_previous_decision, missing_verdict}`（单条与列表批读面同值）、决策历史项 `verdict_origin` / `late` / `late_previous_decision`（`late` 只认 `verdict_origin` 列，老行读回 `gate` / `false` / `""`）；已有 `skipped` 可补记但不改写跳过行，开关打开本身不追溯，不是「当时已过门」，不解除版本发布守卫。
 
 ---
 

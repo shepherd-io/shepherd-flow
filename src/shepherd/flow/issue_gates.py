@@ -79,6 +79,10 @@ VERDICT_ORIGINS: tuple[str, ...] = (VERDICT_ORIGIN_GATE, VERDICT_ORIGIN_LATE)
 #: 落库值只作审计补充 —— provenance 判定的唯一真源是 ``verdict_origin`` 列。
 RESERVED_EVIDENCE_KEY = "late_verdict"
 
+#: 0.8.3 · #434 M2：late 行审计标记里 ``previous_decision`` 的合法取值
+#: （``none`` = 补记前该快照上无结论）。读面 ``late_previous_decision`` 只在这集合内取值。
+LATE_PREVIOUS_DECISIONS: tuple[str, ...] = ("skipped", "none")
+
 POLICY_INHERIT = "inherit"
 POLICY_REQUIRE = "require"
 POLICY_SKIP = "skip"
@@ -88,6 +92,8 @@ POLICIES: tuple[str, ...] = (POLICY_INHERIT, POLICY_REQUIRE, POLICY_SKIP)
 STATUS_RESOLVED = "resolved"
 STATUS_REVIEWED = "reviewed"
 STATUS_ACCEPTED = "accepted"
+#: 唯一终态（0.8.3 · #434 M2：只在 ``missing_verdict`` 派生里读，不写）。
+STATUS_DONE = "done"
 
 #: 门禁判定能出现的前置状态（判定入口的 ``invalid_transition`` 判据）。
 GATE_ENTRY_STATUSES: dict[str, tuple[str, ...]] = {
@@ -433,6 +439,9 @@ def _effective_gate_from(
         "required": is_required,
         "source": source,
         "policy": policy,
+        # 0.8.3 · #434 M2：**配置层**是否生效（`require`，或 `inherit` + 项目开关）——
+        # 纯策略口径，不看 skipped 历史覆盖（`required` 仍含覆盖，语义一字不变）。
+        "configured_required": is_required,
     }
     info["skipped"] = False
     if latest is not None and latest.get("decision") == DECISION_SKIPPED:
@@ -915,6 +924,10 @@ def _results_item(row: sqlite3.Row) -> dict[str, Any]:
 
     0.8.3 · #434 M1：带 ``verdict_origin``（``gate`` | ``late``；老行缺列 / 脏值
     读回 ``gate``，绝不当成 late）与派生 ``late`` 布尔。
+
+    0.8.3 · #434 M2：带 ``late_previous_decision``（``skipped`` | ``none``；非 late
+    行 / 老行 / 缺标记 ⇒ ``""``）—— ``late`` 只认 ``verdict_origin`` **列**（不解析
+    evidence），标记里的 ``previous_decision`` 只在这行确实是 late 时才读。
     """
     try:
         evidence = json.loads(row["evidence_json"] or "{}")
@@ -924,7 +937,7 @@ def _results_item(row: sqlite3.Row) -> dict[str, Any]:
     if source not in DECIDER_SOURCES:
         source = DECIDER_SOURCE_SLOT
     origin = normalize_verdict_origin(_text(row, "verdict_origin"))
-    return {
+    item = {
         "gate_result_id": str(row["gate_result_id"] or ""),
         "gate_key": str(row["gate_key"] or ""),
         "decision": str(row["decision"] or ""),
@@ -939,6 +952,43 @@ def _results_item(row: sqlite3.Row) -> dict[str, Any]:
         "verdict_origin": origin,
         "late": origin == VERDICT_ORIGIN_LATE,
     }
+    item["late_previous_decision"] = late_previous_decision_of(item)
+    return item
+
+
+def late_previous_decision_of(item: Mapping[str, Any] | None) -> str:
+    """结论行「补记前该快照上该门禁的结论」：``skipped`` | ``none``（其余 ⇒ ``""``）。
+
+    只认 **late 行**（``late=True``，来源是 ``verdict_origin`` 列）里服务端注入的
+    ``evidence.late_verdict.previous_decision``；普通门禁结论 / 老行 / 缺标记一律
+    ``""`` —— evidence 里的同名键不是 provenance 判据。
+    """
+    if not item or not item.get("late"):
+        return ""
+    evidence = item.get("evidence")
+    if not isinstance(evidence, Mapping):
+        return ""
+    marker = evidence.get(RESERVED_EVIDENCE_KEY)
+    if not isinstance(marker, Mapping):
+        return ""
+    value = str(marker.get("previous_decision") or "").strip().lower()
+    return value if value in LATE_PREVIOUS_DECISIONS else ""
+
+
+def _result_extra_columns(conn: sqlite3.Connection) -> str:
+    """结论行读面共用的追加列（``results_for`` / 批量读面同源）：缺列 ⇒ 常量默认值。
+
+    ``decider_*`` / ``self_decided`` 是 074（#510）的审计列，``verdict_origin`` 是
+    075（#434 M1）的 provenance 列 —— 老库读回 ``slot`` / ``independent`` / ``0`` /
+    ``gate``（绝不把缺列当成 late）。
+    """
+    columns = guard.table_columns(conn, "issue_gate_results")
+    extra = [
+        name if name in columns else f"'' AS {name}"
+        for name in ("decider_source", "decider_mode", "verdict_origin")
+    ]
+    extra.append("self_decided" if "self_decided" in columns else "0 AS self_decided")
+    return ", ".join(extra)
 
 
 def results_for(
@@ -947,19 +997,10 @@ def results_for(
     """该 Issue 的门禁结论历史（**倒序**：最新在前）；表不在 ⇒ 空表。"""
     if not _has_table(conn):
         return []
-    columns = guard.table_columns(conn, "issue_gate_results")
-    extra = [
-        name if name in columns else f"'' AS {name}"
-        for name in ("decider_source", "decider_mode", "verdict_origin")
-    ]
-    if "self_decided" in columns:
-        extra.append("self_decided")
-    else:
-        extra.append("0 AS self_decided")
     sql = (
         "SELECT gate_result_id, issue_id, gate_key, decision, decided_by, reason,"
-        " evidence_json, snapshot_ref, created_at_ms, " + ", ".join(extra) + ""
-        " FROM issue_gate_results WHERE issue_id = ?"
+        " evidence_json, snapshot_ref, created_at_ms, " + _result_extra_columns(conn)
+        + " FROM issue_gate_results WHERE issue_id = ?"
     )
     params: list[Any] = [str(issue_id or "")]
     if gate_key:
@@ -1171,17 +1212,32 @@ def _projection_from_plan(
     latest_of: Callable[[str], Mapping[str, Any] | None],
     history_of: Callable[[str], int],
 ) -> dict[str, Any]:
-    """``gate_projection`` 的纯计算部分（单条与批量读面共用同一投影形状）。"""
+    """``gate_projection`` 的纯计算部分（单条与批量读面共用同一投影形状）。
+
+    0.8.3 · #434 M2：派生读面加法（既有字段语义一字不变）——
+
+    - ``gate_policy[gate].configured_required``：**配置层**是否生效（``require``，或
+      ``inherit`` + 项目开关；不看 skipped 历史覆盖）。``required`` 仍含 skipped 覆盖。
+    - ``issue_gates[gate].late`` / ``late_previous_decision``：当前快照最新结论是不是
+      事后补记（``late`` 只认 ``verdict_origin`` 列）。
+    - ``issue_gates[gate].missing_verdict``：``done`` 未归档 + 配置层生效 + 当前快照
+      无任何结论 —— 只读派生，用来发现「门禁事后开启但还没人补判」的缺口。
+    """
     snapshot = str(plan["snapshot_ref"])
+    unsettled_done = (
+        _text(row, "status").lower() == STATUS_DONE and not _text(row, "archived_at")
+    )
     policy: dict[str, Any] = {}
     gates: dict[str, Any] = {}
     for gate_key in GATE_KEYS:
         info = plan[gate_key]
+        configured = bool(info.get("configured_required", info["required"]))
         policy[gate_key] = {
             "required": bool(info["required"]),
             "source": info["source"],
             "policy": info["policy"],
             "skipped": bool(info.get("skipped")),
+            "configured_required": configured,
             # 0.8.3 · #510：有效判定人（Issue 级角色 > 旧列 > self_ok 经办人 > 空）
             # 与它的来源 / 策略模式；全部取自 plan，不再各自调 decider_of。
             "decider_uid": str(info.get("decider_uid") or ""),
@@ -1198,6 +1254,9 @@ def _projection_from_plan(
             "decided_at_ms": (latest or {}).get("created_at_ms", 0),
             "evidence": (latest or {}).get("evidence", {}) if latest else {},
             "history": history_of(gate_key),
+            "late": bool((latest or {}).get("late")),
+            "late_previous_decision": late_previous_decision_of(latest),
+            "missing_verdict": bool(unsettled_done and configured and latest is None),
         }
     return {
         "snapshot_ref": snapshot,
@@ -1276,16 +1335,10 @@ def _batch_gate_inputs(
     results: dict[str, dict[str, list[dict[str, Any]]]] = {}
     if issue_ids and _has_table(conn):
         marks = ",".join("?" for _ in issue_ids)
-        columns = guard.table_columns(conn, "issue_gate_results")
-        extra = [
-            name if name in columns else f"'' AS {name}"
-            for name in ("decider_source", "decider_mode", "verdict_origin")
-        ]
-        extra.append("self_decided" if "self_decided" in columns else "0 AS self_decided")
         try:
             raw_rows = conn.execute(
                 "SELECT gate_result_id, issue_id, gate_key, decision, decided_by, reason,"
-                " evidence_json, snapshot_ref, created_at_ms, " + ", ".join(extra)
+                " evidence_json, snapshot_ref, created_at_ms, " + _result_extra_columns(conn)
                 + f" FROM issue_gate_results WHERE issue_id IN ({marks})"
                 " ORDER BY created_at_ms DESC, rowid DESC",
                 tuple(issue_ids),
@@ -1438,6 +1491,8 @@ __all__ = [
     "GATE_QA",
     "GATE_REVIEW",
     "IssueGateError",
+    "LATE_PREVIOUS_DECISIONS",
+    "late_previous_decision_of",
     "MAX_EVIDENCE_CHARS",
     "MAX_PR_REFS",
     "POLICIES",

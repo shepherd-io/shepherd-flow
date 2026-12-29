@@ -931,3 +931,449 @@ def test_runtime_ddl_matches_migration_075():
     assert ddl == [
         ("issue_gate_results", "verdict_origin", "TEXT NOT NULL DEFAULT 'gate'")
     ]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 0.8.3 · #434 M2：读面派生字段 / 契约一致性 / 收尾（§六 测试 11–12、19、21–24）
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _detail(world: World, issue_id: str, token: str):
+    resp = _call(world, "GET", f"/v1/issues/{issue_id}", token=token)
+    assert resp.status == 200, resp.payload
+    return resp.payload
+
+
+def _decisions(world: World, issue_id: str, token: str, gate: str = "review"):
+    resp = _call(world, "GET", f"/v1/issues/{issue_id}/gates/{gate}/decisions", token=token)
+    assert resp.status == 200, resp.payload
+    return resp.payload.get("items") or resp.payload.get("gate_results") or []
+
+
+# ── ⑨ 读面四格：S1（skipped → late）/ S2（缺结论 → late）────────────────────
+
+
+def test_m2_read_face_s1_skipped_then_late_four_grid(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="inherit")
+    _gate_row(world, iid, decision="skipped", reason="当时开关关着")
+    _set_project_switches(world, review=True)  # 开关事后打开：不追溯，只标记 configured_required
+
+    before = _detail(world, iid, tokens["maintainer"])
+    gp = before["gate_policy"]["review"]
+    gate = before["issue_gates"]["review"]
+    assert gp["policy"] == "inherit" and gp["source"] == "project"
+    assert gp["required"] is False and gp["skipped"] is True  # skipped 覆盖仍在，语义不变
+    assert gp["configured_required"] is True  # 配置层：inherit + 项目开关开
+    assert gate["decision"] == "skipped"
+    assert gate["late"] is False
+    assert gate["late_previous_decision"] == ""
+    assert gate["missing_verdict"] is False  # skipped 也算「有结论」
+    assert gate["history"] == 1
+
+    assert _late(world, iid, tokens["maintainer"]).status == 200
+
+    after = _detail(world, iid, tokens["maintainer"])
+    gp2 = after["gate_policy"]["review"]
+    gate2 = after["issue_gates"]["review"]
+    assert gp2["required"] is True and gp2["skipped"] is False
+    assert gp2["configured_required"] is True
+    assert gate2["decision"] == "pass"
+    assert gate2["late"] is True
+    assert gate2["late_previous_decision"] == "skipped"
+    assert gate2["missing_verdict"] is False
+    assert gate2["history"] == 2
+
+
+def test_m2_read_face_s2_missing_verdict_then_late(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="require")
+
+    before = _detail(world, iid, tokens["maintainer"])
+    gp = before["gate_policy"]["review"]
+    gate = before["issue_gates"]["review"]
+    assert gp["required"] is True and gp["configured_required"] is True
+    assert gate["decision"] is None
+    assert gate["late"] is False
+    assert gate["late_previous_decision"] == ""
+    assert gate["missing_verdict"] is True  # done + 配置层生效 + 无结论
+    assert gate["history"] == 0
+
+    assert _late(world, iid, tokens["maintainer"]).status == 200
+
+    after = _detail(world, iid, tokens["maintainer"])
+    gate2 = after["issue_gates"]["review"]
+    assert gate2["decision"] == "pass"
+    assert gate2["late"] is True
+    assert gate2["late_previous_decision"] == "none"
+    assert gate2["missing_verdict"] is False
+    assert after["gate_policy"]["review"]["configured_required"] is True
+
+
+def test_m2_missing_verdict_only_when_done_and_configured_and_unsettled(world: World):
+    tokens = _seed(world)
+    # 1) archived：历史冻结 ⇒ 不标缺口
+    archived = _issue(world, status="archived", review_policy="require", archived_at="2026-12-01")
+    # 2) 前终态：还没走到门禁 ⇒ 不标
+    resolved = _issue(world, status="resolved", review_policy="require")
+    # 3) 配置层不生效（policy=skip）⇒ 不标
+    skipped_policy = _issue(world, review_policy="skip")
+    # 4) 配置层不生效（inherit + 开关关）⇒ 不标
+    off = _issue(world, review_policy="inherit")
+    # 5) done 但已归档（archived_at 有值）⇒ 不标
+    done_archived = _issue(world, review_policy="require", archived_at="2026-12-02")
+
+    cases = {
+        archived: False,
+        resolved: False,
+        skipped_policy: False,
+        off: False,
+        done_archived: False,
+    }
+    for iid, expected in cases.items():
+        payload = _detail(world, iid, tokens["maintainer"])
+        gate = payload["issue_gates"]["review"]
+        assert gate["decision"] is None, iid
+        assert gate["missing_verdict"] is expected, (iid, gate["missing_verdict"])
+
+    assert _detail(world, skipped_policy, tokens["maintainer"])["gate_policy"]["review"][
+        "configured_required"
+    ] is False
+    assert _detail(world, off, tokens["maintainer"])["gate_policy"]["review"][
+        "configured_required"
+    ] is False
+
+    # 对照：done + 配置层生效 + 无结论 ⇒ true
+    fresh = _issue(world, review_policy="require")
+    assert _detail(world, fresh, tokens["maintainer"])["issue_gates"]["review"][
+        "missing_verdict"
+    ] is True
+
+
+def test_m2_decisions_history_carries_late_and_late_previous(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="require")
+    _gate_row(world, iid, decision="skipped", reason="当时跳过")
+    assert _late(world, iid, tokens["maintainer"]).status == 200
+
+    items = _decisions(world, iid, tokens["maintainer"])
+    assert len(items) == 2
+    newest, oldest = items[0], items[1]
+    assert newest["verdict_origin"] == "late"
+    assert newest["late"] is True
+    assert newest["late_previous_decision"] == "skipped"
+    assert oldest["verdict_origin"] == "gate"
+    assert oldest["late"] is False
+    assert oldest["late_previous_decision"] == ""
+
+    # 老行（无 evidence 标记）默认 false / ""
+    other = _issue(world, review_policy="require")
+    _gate_row(world, other, decision="pass", reason="门禁位置上真判过")
+    legacy = _decisions(world, other, tokens["maintainer"])
+    assert legacy[0]["late"] is False
+    assert legacy[0]["late_previous_decision"] == ""
+
+
+def test_m2_late_flag_reads_verdict_origin_column_not_evidence(world: World):
+    """late 的唯一真源是 ``verdict_origin`` 列：伪造的 evidence 标记不算数字。"""
+    tokens = _seed(world)
+    forged = _issue(world, review_policy="require")
+    _gate_row(
+        world,
+        forged,
+        decision="pass",
+        origin="gate",
+        evidence={"late_verdict": {"previous_decision": "skipped", "late_verdict": True}},
+    )
+    payload = _detail(world, forged, tokens["maintainer"])
+    gate = payload["issue_gates"]["review"]
+    assert gate["late"] is False
+    assert gate["late_previous_decision"] == ""
+    assert gate["decision"] == "pass"
+
+    bare = _issue(world, review_policy="require")
+    _gate_row(world, bare, decision="pass", origin="late", evidence={})
+    gate2 = _detail(world, bare, tokens["maintainer"])["issue_gates"]["review"]
+    assert gate2["late"] is True  # 列说 late 就 late（fail closed 方向只对「缺」）
+    assert gate2["late_previous_decision"] == ""  # 标记缺 ⇒ 不知道上一结论，不猜
+
+
+def test_m2_raw_sql_can_filter_late_by_verdict_origin(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="require")
+    _gate_row(world, iid, decision="skipped", reason="当时跳过")
+    assert _late(world, iid, tokens["maintainer"]).status == 200
+
+    gate_pass = _rows(
+        world,
+        "SELECT COUNT(*) AS n FROM issue_gate_results"
+        " WHERE issue_id = ? AND decision = 'pass' AND verdict_origin = 'gate'",
+        (iid,),
+    )[0]["n"]
+    late_pass = _rows(
+        world,
+        "SELECT COUNT(*) AS n FROM issue_gate_results"
+        " WHERE issue_id = ? AND decision = 'pass' AND verdict_origin = 'late'",
+        (iid,),
+    )[0]["n"]
+    assert gate_pass == 0
+    assert late_pass == 1
+
+
+def test_m2_list_batch_read_face_matches_detail(world: World):
+    tokens = _seed(world)
+    late_one = _issue(world, review_policy="require")
+    assert _late(world, late_one, tokens["maintainer"]).status == 200
+    missing_one = _issue(world, review_policy="require")
+    skipped_one = _issue(world, review_policy="inherit")
+    _gate_row(world, skipped_one, decision="skipped", reason="当时开关关着")
+    _set_project_switches(world, review=True)
+
+    resp = _call(world, "GET", f"/v1/projects/{PRJ}/issues?limit=50", token=tokens["maintainer"])
+    assert resp.status == 200, resp.payload
+    items = {item["id"]: item for item in resp.payload["items"]}
+    for iid in (late_one, missing_one, skipped_one):
+        assert iid in items
+        detail = _detail(world, iid, tokens["maintainer"])
+        assert items[iid]["gate_policy"] == detail["gate_policy"]
+        assert items[iid]["issue_gates"] == detail["issue_gates"]
+
+    assert items[late_one]["issue_gates"]["review"]["late"] is True
+    assert items[late_one]["issue_gates"]["review"]["late_previous_decision"] == "none"
+    assert items[missing_one]["issue_gates"]["review"]["missing_verdict"] is True
+    assert items[skipped_one]["gate_policy"]["review"]["configured_required"] is True
+    assert items[skipped_one]["issue_gates"]["review"]["missing_verdict"] is False
+
+
+def test_m2_old_db_without_verdict_origin_column_fails_closed_to_gate():
+    """075 之前的老库（缺 provenance 列）：读面按 ``gate`` / ``late=False``。"""
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(
+            "CREATE TABLE issue_gate_results (gate_result_id TEXT, issue_id TEXT,"
+            " gate_key TEXT, decision TEXT, decided_by TEXT, reason TEXT,"
+            " evidence_json TEXT, snapshot_ref TEXT, created_at_ms INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO issue_gate_results VALUES ('igr-old', 'i1', 'review', 'pass',"
+            " 'uid-x', '老行', '{}', 'cycle:0', 1)"
+        )
+        conn.commit()
+        items = ig.results_for(conn, "i1")
+    finally:
+        conn.close()
+    assert len(items) == 1
+    old = items[0]
+    assert old["verdict_origin"] == "gate"
+    assert old["late"] is False
+    assert old["late_previous_decision"] == ""
+    assert old["decider_source"] == "slot"
+    assert old["self_decided"] is False
+
+
+# ── ⑩ 幂等补口（测试 12）：同键不同体 / 失败不占位 ───────────────────────────
+
+
+def test_m2_idempotency_key_same_key_different_body_conflicts(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="require")
+    key = f"idem-late-{uuid.uuid4().hex[:8]}"
+    first = _late(world, iid, tokens["maintainer"], key=key, reason="第一次判定")
+    assert first.status == 200, first.payload
+    second = _late(world, iid, tokens["maintainer"], key=key, reason="同键但换了原因")
+    assert second.status == 409, second.payload
+    assert second.payload["code"] == "idempotency_mismatch"
+    assert len(_gate_rows(world, iid)) == 1
+    assert len(_events(world, iid)) == 1
+
+
+def test_m2_failed_attempt_does_not_reserve_idempotency_key(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="require")
+    key = f"idem-late-{uuid.uuid4().hex[:8]}"
+    denied = _late(world, iid, tokens["developer"], key=key)  # 非槽位 ⇒ 403
+    assert denied.status == 403, denied.payload
+    assert _gate_rows(world, iid) == []
+    assert _issue_row(world, iid)["revision"] == 0
+
+    ok = _late(world, iid, tokens["maintainer"], key=key)
+    assert ok.status == 200, ok.payload
+    assert ok.payload["changed"] is True
+    assert len(_gate_rows(world, iid)) == 1
+    assert len(_events(world, iid)) == 1
+
+
+# ── ⑪ 多门禁顺序 + 混合历史（测试 21）──────────────────────────────────────
+
+
+def test_m2_review_policy_skip_then_qa_late_pass(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="skip", qa_policy="inherit")
+    _set_project_switches(world, qa=True)
+
+    before = _detail(world, iid, tokens["maintainer"])
+    assert before["gate_policy"]["review"]["configured_required"] is False
+    assert before["gate_policy"]["qa"]["configured_required"] is True
+
+    resp = _late(world, iid, tokens["maintainer"], gate="qa")
+    assert resp.status == 200, resp.payload
+    assert resp.payload["gate_key"] == "qa"
+    assert resp.payload["previous_decision"] == "none"
+
+    after = _detail(world, iid, tokens["maintainer"])
+    assert after["issue_gates"]["qa"]["decision"] == "pass"
+    assert after["issue_gates"]["qa"]["late"] is True
+    assert after["issue_gates"]["review"]["decision"] is None
+    assert after["issue_gates"]["review"]["missing_verdict"] is False
+    assert _gate_rows(world, iid) and _gate_rows(world, iid)[0]["gate_key"] == "qa"
+
+
+def test_m2_review_gate_pass_history_then_qa_late_pass(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="require", qa_policy="require")
+    _gate_row(world, iid, gate_key="review", decision="pass", reason="门禁位置上真判过")
+
+    resp = _late(world, iid, tokens["maintainer"], gate="qa")
+    assert resp.status == 200, resp.payload
+    assert resp.payload["previous_decision"] == "none"
+
+    after = _detail(world, iid, tokens["maintainer"])
+    assert after["issue_gates"]["review"]["decision"] == "pass"
+    assert after["issue_gates"]["review"]["late"] is False
+    assert after["issue_gates"]["qa"]["late"] is True
+    assert after["issue_gates"]["qa"]["late_previous_decision"] == "none"
+
+
+def test_m2_review_late_pass_leaves_qa_unconfigured_untouched(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="require", qa_policy="inherit")  # qa 项目开关关
+
+    assert _late(world, iid, tokens["maintainer"], gate="review").status == 200
+    qa = _late(world, iid, tokens["maintainer"], gate="qa")
+    assert qa.status == 409, qa.payload
+    assert qa.payload["code"] == "invalid_transition"
+
+    after = _detail(world, iid, tokens["maintainer"])
+    assert after["gate_policy"]["qa"]["configured_required"] is False
+    assert after["issue_gates"]["qa"]["decision"] is None
+    assert after["issue_gates"]["qa"]["missing_verdict"] is False
+    assert after["issue_gates"]["review"]["late"] is True
+    assert [r["gate_key"] for r in _gate_rows(world, iid)] == ["review"]
+
+
+# ── ⑫ 契约一致性（测试 19）──────────────────────────────────────────────────
+
+
+def test_m2_contract_declares_late_verdict_and_read_face_fields():
+    from shepherd.api import app as app_module
+
+    ops = app_module.contract_operations()
+    assert len(ops) == 200
+    assert "POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts" in ops
+
+    doc = app_module.openapi_document()
+    post = doc["paths"]["/v1/issues/{issueId}/gates/{gateKey}/late-verdicts"]["post"]
+    body = post["requestBody"]["content"]["application/json"]["schema"]
+    assert body["required"] == ["decision", "reason", "evidence"]
+    assert body["properties"]["decision"]["enum"] == ["pass"]
+    ok = post["responses"]["200"]["content"]["application/json"]["schema"]
+    assert ok["$ref"].endswith("/IssueGateLateVerdict")
+
+    # 零新错误码：Error.code 枚举里没有 late / verdict / backfill 相关新码，
+    # 且本端点用到的错误码全部是既有码
+    codes = doc["components"]["schemas"]["Error"]["properties"]["code"]["enum"]
+    assert not any(
+        code.startswith("late") or "verdict" in code or "backfill" in code for code in codes
+    )
+    for code in (
+        "invalid_argument",
+        "reason_required",
+        "invalid_transition",
+        "review_not_passed",
+        "version_conflict",
+        "reviewer_uid_required",
+        "qa_uid_required",
+        "workflow_config_invalid",
+        "idempotency_mismatch",
+    ):
+        assert code in codes, code
+
+    # 决策历史项：late / late_previous_decision / verdict_origin
+    item = doc["components"]["schemas"]["IssueGateDecisionList"]["properties"]["items"][
+        "items"
+    ]["properties"]
+    for key in ("late", "late_previous_decision", "verdict_origin"):
+        assert key in item, key
+
+    # Issue（IssueDetail = Issue + 详情扩展）读面说明覆盖 M2 派生字段
+    issue_fields = doc["components"]["schemas"]["Issue"]["properties"]
+    assert "configured_required" in issue_fields["gate_policy"]["description"]
+    for key in ("late_previous_decision", "missing_verdict"):
+        assert key in issue_fields["issue_gates"]["description"], key
+
+
+# ── ⑬ 无迁移断言（测试 23）──────────────────────────────────────────────────
+
+
+def test_m2_no_new_migration_and_runtime_ddl_only_grows_075():
+    mig_dir = REPO_ROOT / "src" / "shepherd" / "migrations"
+    names = sorted(p.name for p in mig_dir.glob("*.sql"))
+    assert names[-1] == "075_gate_late_verdicts.sql"
+    assert sum(1 for name in names if name.startswith("075_")) == 1
+
+    cols = {
+        column
+        for table, column, _ddl in flow_db._RUNTIME_COLUMN_DDL
+        if table == "issue_gate_results"
+    }
+    assert cols == {"decider_source", "decider_mode", "self_decided", "verdict_origin"}
+
+
+# ── ⑭ 失败路径 / 重复调用不改历史（测试 24）─────────────────────────────────
+
+
+def test_m2_repeat_after_skipped_backfill_is_changed_false_and_history_intact(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="require")
+    skipped_id = _gate_row(world, iid, decision="skipped", reason="当时跳过")
+    first = _late(world, iid, tokens["maintainer"])
+    assert first.status == 200 and first.payload["changed"] is True
+    rev = first.payload["revision"]
+
+    second = _late(world, iid, tokens["maintainer"], key=f"again-{uuid.uuid4().hex[:6]}")
+    assert second.status == 200, second.payload
+    assert second.payload["changed"] is False
+    assert second.payload["revision"] == rev
+    assert second.payload["late"] is True
+    assert second.payload["previous_decision"] == "skipped"
+    assert second.payload["gate_result_id"] == first.payload["gate_result_id"]
+
+    rows = _gate_rows(world, iid)
+    assert [r["decision"] for r in rows] == ["skipped", "pass"]
+    assert rows[0]["gate_result_id"] == skipped_id
+    assert rows[0]["verdict_origin"] == "gate"
+    assert rows[1]["verdict_origin"] == "late"
+    assert len(_events(world, iid)) == 1
+    assert _issue_row(world, iid)["revision"] == rev
+
+
+def test_m2_late_on_gate_origin_pass_does_not_touch_history_or_read_face(world: World):
+    tokens = _seed(world)
+    iid = _issue(world, review_policy="require")
+    existing = _gate_row(world, iid, decision="pass", reason="门禁位置上真判过")
+
+    resp = _late(world, iid, tokens["maintainer"])
+    assert resp.status == 200, resp.payload
+    assert resp.payload["changed"] is False
+    assert resp.payload["late"] is False
+    assert resp.payload["previous_decision"] == ""
+    assert resp.payload["gate_result_id"] == existing
+
+    assert len(_gate_rows(world, iid)) == 1
+    assert _events(world, iid) == []
+    assert _issue_row(world, iid)["revision"] == 0
+    gate = _detail(world, iid, tokens["maintainer"])["issue_gates"]["review"]
+    assert gate["late"] is False
+    assert gate["late_previous_decision"] == ""
+    assert gate["decision"] == "pass"
