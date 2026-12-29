@@ -142,6 +142,8 @@ ACTION_GRANT_SCOPE: dict[str, str | None] = {
     # 0.7.2 · Sprint 读：与 version:read 同档（读 Sprint 归 project:read；
     # sprint:manage 管的是建 / 改 / 启动 / 关闭，不是读）。
     "sprint:read": "project:read",
+    # 0.8.2 · #541 · 拒绝审计读面：只读项目元数据（账本本身），归 project:read
+    "audit:read": "project:read",
     # ── developer 档：领活 / 交付 ──
     "task:read_own": "task:read_own",
     # 领任务与交交付都是「干活」本身
@@ -254,6 +256,7 @@ ACTION_OWNER_GRANT_SCOPE: dict[str, str | None] = {
     "project:read": "project:read",
     "version:read": "project:read",
     "sprint:read": "project:read",
+    "audit:read": "project:read",
     "task:read": "task:manage",
     "task:dispatch": "task:manage",
     "issue:assign": "task:manage",

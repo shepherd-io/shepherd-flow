@@ -13,8 +13,9 @@
 1. 非成员写操作 ⇒ **404 且审计恰好一行**，``code`` / ``failed_level`` / ``project_id`` 正确；
 2. 参数化覆盖四类写入入口（claim / delivery / verdict / reassign）—— 不是只补 claim 一处；
 3. 读侧拒绝行为不变，**不重复记两次**（读一条 + 写一条 = 两行，各一条）；
-4. 业务冲突（409）与「资源不存在」（404 ``task_not_found``）**不进拒绝账本** ——
-   账本只记「拒绝」，不记「没东西」；
+4. 业务冲突（409）与「资源不存在」（404 ``task_not_found``）**不进 ``domain_events``**，
+   而进**另一张表** ``api_rejections``（0.8.2 · #541 契约变更：身份 / 角色族仍只写
+   ``write.denied``，业务 4xx 由新表留痕，用 ``X-Request-Id`` 反查）；
 5. **成员但角色不足** ⇒ 403 ``forbidden_role``（不是 404）且也进拒绝账本 ——
    ``project_id`` 在任务归属确定时非空，按项目聚合拒绝事件不会漏掉写侧。
 
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import sqlite3
 from typing import Any
 
 import pytest
@@ -126,11 +128,33 @@ def _mint(world: World, uid: str, *, owner: str, role: str | None = None) -> str
 def _audit(world: World) -> list[dict[str, Any]]:
     """审计账本 ⇒ 行字典列表（``payload_json`` 解析开，便于断言）。"""
     rows: list[dict[str, Any]] = []
-    for row in world.audit_events():
+    try:
+        events = world.audit_events()
+    except sqlite3.OperationalError:
+        return []  # 只建了拒绝表（``api_rejections``）还没建 ``domain_events``
+    for row in events:
         item = dict(row)
         item["payload"] = json.loads(item.get("payload_json") or "{}")
         rows.append(item)
     return rows
+
+
+def _rejections(world: World) -> list[dict[str, Any]]:
+    """业务 4xx 拒绝账本（``api_rejections``）⇒ 行字典列表（``details_json`` 解析开）。"""
+    conn = sqlite3.connect(world.audit_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT * FROM api_rejections ORDER BY id").fetchall()
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["details"] = json.loads(item.pop("details_json") or "{}")
+        items.append(item)
+    return items
 
 
 def _seed_acceptance(world: World) -> tuple[str, str]:
@@ -256,6 +280,8 @@ def test_member_with_low_role_is_403_and_audited_with_project_id(world: World) -
     assert row["payload"]["level"] == "project_authorized", row
     assert row["payload"]["response_status"] == 403, row
     assert row["payload"]["audit_status"] == 403, row
+    # 身份 / 角色族只进 domain_events：新表零行（不重复记）
+    assert _rejections(world) == []
 
 
 # ── ③ 读侧拒绝行为不变，且不与写侧重复记两次 ──────────────────────────────
@@ -283,10 +309,16 @@ def test_read_and_write_denials_do_not_double_record(world: World) -> None:
     assert len(after_write) == 2, after_write
 
 
-# ── ③ 业务冲突 / 资源不存在不进拒绝账本 ───────────────────────────────────
+# ── ④ 业务冲突 4xx ⇒ api_rejections 一行（0.8.2 · #541 契约变更）────────────
 
-def test_business_conflict_is_not_audited(world: World) -> None:
-    """成员二次领取 ⇒ 409 already_claimed：人没问题，账本不该长行。"""
+def test_business_conflict_is_recorded_in_rejections(world: World) -> None:
+    """**契约变更（0.8.2 · #541）**：成员二次领取 ⇒ 409 ``already_claimed``。
+
+    旧契约（0.8.1）：业务冲突不记任何拒绝账本。
+    新契约（0.8.2）：身份 / 角色族仍只进 ``domain_events``（``write.denied``）；
+    业务冲突 4xx 进 ``api_rejections``（同一个 ``api_audit.db`` 的另一张表，可按
+    TTL / 行上限清理）—— ``domain_events`` 零行、``api_rejections`` **一行**。
+    """
     _project(world)
     insider = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
 
@@ -295,14 +327,33 @@ def test_business_conflict_is_not_audited(world: World) -> None:
     )
     assert first.status == 201, first.payload
     second = _call(
-        world, "POST", f"/v1/tasks/{TASK}/claims", token=insider, body={"lease_seconds": 120}
+        world,
+        "POST",
+        f"/v1/tasks/{TASK}/claims",
+        token=insider,
+        body={"lease_seconds": 120},
+        headers={"X-Request-Id": "req-409-001"},
     )
     assert second.status == 409, second.payload
-    assert _audit(world) == []
+    assert _audit(world) == []  # domain_events：零行
+    rows = _rejections(world)
+    assert len(rows) == 1, rows
+    row = rows[0]
+    assert row["request_id"] == "req-409-001"
+    assert row["code"] == "already_claimed"
+    assert row["actor_uid"] == UID_INSIDER
+    assert row["actor_agent"] == "agent"
+    assert row["method"] == "POST"
+    assert row["resource_type"] == "task"
+    assert row["resource_id"] == TASK
+    assert row["project_id"] == PRJ  # 任务归属在拒绝时解得出来（读面按项目过滤）
+    assert row["endpoint"] == "/v1/tasks/{taskId}/claims"
+    assert row["operation"] == "claim_task"
+    assert row["response_status"] == 409
 
 
-def test_unknown_task_is_not_audited(world: World) -> None:
-    """任务不存在 ⇒ 404 task_not_found：没有拒绝发生，只是没有东西（与读侧同一口径）。"""
+def test_unknown_task_is_recorded_as_rejection_not_domain_event(world: World) -> None:
+    """任务不存在 ⇒ 404 ``task_not_found``：调用方打错 id 也要查得到 ⇒ 新表一行。"""
     _project(world)
     insider = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
 
@@ -312,10 +363,177 @@ def test_unknown_task_is_not_audited(world: World) -> None:
         "/v1/tasks/task-ghost/claims",
         token=insider,
         body={"lease_seconds": 120},
+        headers={"X-Request-Id": "req-404-001"},
     )
     assert response.status == 404, response.payload
     assert response.payload["code"] == "task_not_found", response.payload
     assert _audit(world) == []
+    rows = _rejections(world)
+    assert len(rows) == 1, rows
+    row = rows[0]
+    assert row["code"] == "task_not_found"
+    assert row["response_status"] == 404
+    assert row["resource_type"] == "task"
+    assert row["resource_id"] == "task-ghost"
+    assert row["project_id"] == ""  # 不存在的任务解不出归属
+    assert row["request_id"] == "req-404-001"
+
+
+def test_version_conflict_records_one_rejection_row(world: World) -> None:
+    """``If-Match`` 过期 ⇒ 409 ``version_conflict`` ⇒ 新表一行（细节走白名单）。"""
+    _project(world)
+    insider = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
+    claim = _call(
+        world, "POST", f"/v1/tasks/{TASK}/claims", token=insider, body={"lease_seconds": 120}
+    )
+    assert claim.status == 201, claim.payload
+
+    stale = _call(
+        world,
+        "POST",
+        f"/v1/tasks/{TASK}/complete",
+        token=insider,
+        body={"summary": "done"},
+        headers={
+            "If-Match": '"rev=999"',
+            "Idempotency-Key": "idem-541-vc-01",
+            "X-Request-Id": "req-412-001",
+        },
+    )
+    assert stale.status == 409, stale.payload
+    assert stale.payload["code"] == "version_conflict", stale.payload
+    rows = _rejections(world)
+    assert len(rows) == 1, rows
+    row = rows[0]
+    assert row["request_id"] == "req-412-001"
+    assert row["code"] == "version_conflict"
+    assert row["response_status"] == 409
+    assert row["resource_type"] == "task"
+    assert row["resource_id"] == TASK
+    assert row["endpoint"] == "/v1/tasks/{taskId}/complete"
+    assert row["project_id"] == PRJ
+    # 白名单细节：current_revision 是标量，留；非白名单字段（如 claim 细节）丢弃
+    assert "current_revision" in row["details"]
+
+
+def test_transport_failure_before_body_parse_is_recorded(world: World) -> None:
+    """415 ``Content-Type``（body 还没解析，``request`` 为 None）⇒ 仍记一行。"""
+    _project(world)
+    insider = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
+
+    response = world.app.handle(
+        "POST",
+        f"/v1/tasks/{TASK}/claims",
+        {
+            "Authorization": f"Bearer {insider}",
+            "Content-Type": "text/plain",
+            "X-Request-Id": "req-415-001",
+        },
+        b'{"lease_seconds": 120}',
+    )
+    assert response.status == 415, response.payload
+    rows = _rejections(world)
+    assert len(rows) == 1, rows
+    row = rows[0]
+    assert row["code"] == "invalid_argument"
+    assert row["response_status"] == 415
+    assert row["request_id"] == "req-415-001"
+    assert row["actor_uid"] == UID_INSIDER
+    assert row["endpoint"] == "/v1/tasks/{taskId}/claims"
+    assert row["resource_type"] == "task"
+    assert row["resource_id"] == TASK
+    assert row["project_id"] == PRJ
+
+
+def test_unauthorized_and_unrouted_do_not_write_rejections(world: World) -> None:
+    """401（无主体）与未路由的 404 / 405 ⇒ 闭集之外 ⇒ ``api_rejections`` 零行。"""
+    _project(world)
+    insider = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
+
+    unauth = _call(
+        world, "POST", f"/v1/tasks/{TASK}/claims", token=None, body={"lease_seconds": 120}
+    )
+    assert unauth.status == 401, unauth.payload
+
+    unknown = _call(world, "POST", "/v1/no-such-route", token=insider, body={})
+    assert unknown.status == 404, unknown.payload
+
+    wrong_method = _call(world, "GET", f"/v1/tasks/{TASK}/claims", token=insider)
+    assert wrong_method.status == 405, wrong_method.payload
+
+    assert _rejections(world) == []
+    assert _audit(world) == []
+
+
+def test_unwritable_audit_db_does_not_break_the_409(world: World, tmp_path, caplog) -> None:
+    """审计库打不开 ⇒ 响应仍是原 409（不变成 500），只留 WARNING。"""
+    import logging
+
+    _project(world)
+    insider = _mint(world, UID_INSIDER, owner=OWNER_INSIDER, role="developer")
+    first = _call(
+        world, "POST", f"/v1/tasks/{TASK}/claims", token=insider, body={"lease_seconds": 120}
+    )
+    assert first.status == 201, first.payload
+
+    blocked = tmp_path / "not-a-db"
+    blocked.mkdir()
+    import dataclasses
+
+    world.app.config = dataclasses.replace(world.app.config, audit_path=str(blocked))
+
+    with caplog.at_level(logging.WARNING):
+        second = _call(
+            world, "POST", f"/v1/tasks/{TASK}/claims", token=insider, body={"lease_seconds": 120}
+        )
+    assert second.status == 409, second.payload
+    assert second.payload["code"] == "already_claimed"
+    assert any("拒绝记录未能落账" in record.message for record in caplog.records)
+
+
+def test_rejected_request_replays_with_the_same_idempotency_key(world: World) -> None:
+    """§5.2-8 · 审计只是旁路写：被拒请求**不留幂等占位**，同 key 重放仍能成功。
+
+    走 ``_idem_guard`` 的命令（全局自定义字段新建）：首次带过期 ``If-Match`` ⇒
+    409 ``version_conflict``（记一行拒绝）；随后同 body、同 ``Idempotency-Key``
+    带 ``rev=0`` 重放 ⇒ 201；成功面**不**进 ``api_rejections``（只记拒绝）。
+    """
+    _project(world)
+    maint = _mint(world, "uid-cf-maint", owner="human-cf", role="maintainer")
+    body = {
+        "key": "impact_541",
+        "label": "影响面",
+        "value_type": "string",
+        "applies_to": "issue",
+        "reason": "测试新增字段",
+    }
+    key = {"Idempotency-Key": "idem-541-replay-01"}
+
+    rejected = _call(
+        world,
+        "POST",
+        "/v1/custom-fields",
+        token=maint,
+        body=body,
+        headers={**key, "If-Match": '"rev=3"', "X-Request-Id": "req-idem-409"},
+    )
+    assert rejected.status == 409, rejected.payload
+    assert rejected.payload["code"] == "version_conflict", rejected.payload
+    rows = _rejections(world)
+    assert len(rows) == 1, rows
+    assert rows[0]["request_id"] == "req-idem-409"
+
+    replayed = _call(
+        world,
+        "POST",
+        "/v1/custom-fields",
+        token=maint,
+        body=body,
+        headers={**key, "If-Match": '"rev=0"', "X-Request-Id": "req-idem-201"},
+    )
+    assert replayed.status == 201, replayed.payload
+    # 成功不记拒绝：仍是那一条
+    assert len(_rejections(world)) == 1
 
 
 # ── ④ 结构性不变量：每个写 handler 都必须走记账那条路 ──────────────────────

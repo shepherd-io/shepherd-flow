@@ -93,6 +93,10 @@ PROJECT_IDENTITY_KINDS: tuple[str, ...] = ("human", "agent")
 #: OpenAPI ``paths`` 下允许出现的方法键（用来从契约里枚举操作）。
 _HTTP_METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 
+#: 时间戳查询参数（``since`` / ``until``，epoch ms）的上界：只用于挡住明显非法的
+#: 巨值（``_query_int`` 的越界 400），不设业务含义。
+_MAX_EPOCH_MS = 2**62
+
 
 def _compile_template(template: str) -> re.Pattern[str]:
     """``/v1/tasks/{taskId}/claims`` ⇒ 锚定正则（占位符只吃一段，不吃 ``/``）。"""
@@ -313,6 +317,11 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
     RouteSpec("GET", "/v1/tasks/{taskId}/execution", "task_execution"),
     # 0.5.0 · #317 4A · 项目级事件流（跨 Issue 的全部 project_id 事件；只读）
     RouteSpec("GET", "/v1/projects/{projectId}/events", "project_events"),
+    #: 0.8.2 · #541 · 项目内的业务 4xx 拒绝（``api_rejections``；只读、维护者档
+    #: ``audit:read``）：把错误信封里的 ``X-Request-Id`` 变成可反查的账本行。
+    RouteSpec(
+        "GET", "/v1/projects/{projectId}/audit/rejections", "project_audit_rejections"
+    ),
     # 0.5.0 · #317 4B · 内核事件订阅定义读面（只投影策略字段；`subscription_not_found`）
     RouteSpec(
         "GET", "/v1/projects/{projectId}/subscriptions", "project_subscriptions"
@@ -1100,7 +1109,9 @@ class ApiApp:
             if write is None:
                 # 路径在表里、方法不对 ⇒ 405；连路径都不认识 ⇒ 404（不泄露存在性）。
                 raise _unrouted(method, path)
-            return self._write_operation(write[0], path, headers, body, request_id)
+            # ``write[1]`` 是已匹配的路径参数：拒绝时要拿它们算 project_id / resource_id
+            # （今天在这里被丢掉，拒绝路径就只能靠猜）。
+            return self._write_operation(write[0], write[1], path, headers, body, request_id)
 
         spec, params = read
         if spec.public:
@@ -1207,6 +1218,21 @@ class ApiApp:
                 )
                 return self._project_events(
                     conn, query, project_id=params.get("projectId", "")
+                )
+            if spec.handler == "project_audit_rejections":
+                # 0.8.2 · #541 · 维护者档（``audit:read``）：非成员 / 项目不存在 ⇒ 404
+                # ``project_not_found``；成员但角色不足 ⇒ 403 ``forbidden_role``
+                # （两者都按读侧口径落 ``read.denied``，见 ``_authenticate_project``）。
+                self._authenticate_project(
+                    conn,
+                    headers,
+                    params.get("projectId", ""),
+                    path=path,
+                    request_id=request_id,
+                    action=reads.ACTION_AUDIT_READ,
+                )
+                return self._project_audit_rejections(
+                    query, project_id=params.get("projectId", "")
                 )
             if spec.handler in ("project_subscriptions", "project_subscription_detail"):
                 # 权限为项目成员读（``project:read``）：非成员 / 项目不存在 ⇒ 404，
@@ -3271,6 +3297,7 @@ class ApiApp:
     def _write_operation(
         self,
         spec: RouteSpec,
+        params: Mapping[str, str],
         path: str,
         headers: Mapping[str, str] | None,
         body: bytes | None,
@@ -3284,6 +3311,13 @@ class ApiApp:
 
         🔴 本层**没有一条 SQL**：这里的连接只用于解析凭据，且以 ``mode=ro`` 打开；
         写库发生在 :mod:`shepherd.flow.commands` 的 ``BEGIN IMMEDIATE`` 事务里。
+
+        🔴 业务 4xx 的**唯一记账点**（设计 §2.4）：鉴权通过之后，把
+        「``build_write_request`` + handler 分派」整段包进 ``try / except ApiError``
+        —— 记一条 ``api_rejections``（旁路写，永不抛）后原样 ``raise``，响应与头
+        逐字不变。身份 / 角色族（带 ``audit_details.reason``）已由既有
+        ``write.denied`` 记过，这里跳过 ⇒ 不重复。401 在鉴权层就抛了，天然不记；
+        501 / 5xx 不在记录的闭集里，同样不记。
         """
         conn, _readonly = db_access.connect_readonly(self.config.resolved_db_path())
         if conn is None:
@@ -3295,24 +3329,108 @@ class ApiApp:
                 check_ownership=spec.check_ownership,
                 audiences=self._audiences(spec),
             )
+        finally:
+            db_access.close_quietly(conn)
+        request: WriteRequest | None = None
+        try:
             request = build_write_request(
                 spec.method, path, headers, body, request_id=request_id
             )
-        finally:
-            db_access.close_quietly(conn)
-        handler = _WRITE_HANDLERS.get(request.operation)
-        if handler is None:
-            # 归属类写操作**不进命令服务**（它们写的是身份账本，不是 flow.db），
-            # 所以单独一张表；它们要 ``Authenticated``（含 kind），不是 ``Credential``。
-            ownership_handler = _OWNERSHIP_WRITE_HANDLERS.get(request.operation)
-            if ownership_handler is not None:
-                return ownership_handler(self, request, who)
-            approval_handler = _APPROVAL_WRITE_HANDLERS.get(request.operation)
-            if approval_handler is not None:
-                return approval_handler(self, request, who)
-            # 批次 A 的占位：路由在、动作未落地（501，不是 404）
-            raise errors.not_implemented(request.route, operation=request.operation)
-        return handler(self, request, _credential_of(who))
+            handler = _WRITE_HANDLERS.get(request.operation)
+            if handler is None:
+                # 归属类写操作**不进命令服务**（它们写的是身份账本，不是 flow.db），
+                # 所以单独一张表；它们要 ``Authenticated``（含 kind），不是 ``Credential``。
+                ownership_handler = _OWNERSHIP_WRITE_HANDLERS.get(request.operation)
+                if ownership_handler is not None:
+                    return ownership_handler(self, request, who)
+                approval_handler = _APPROVAL_WRITE_HANDLERS.get(request.operation)
+                if approval_handler is not None:
+                    return approval_handler(self, request, who)
+                # 批次 A 的占位：路由在、动作未落地（501，不是 404）
+                raise errors.not_implemented(request.route, operation=request.operation)
+            return handler(self, request, _credential_of(who))
+        except errors.ApiError as exc:
+            self._record_write_rejection(
+                exc,
+                who=who,
+                spec=spec,
+                params=params,
+                request=request,
+                request_id=request_id,
+            )
+            raise
+
+    def _record_write_rejection(
+        self,
+        error: errors.ApiError,
+        *,
+        who: auth.Authenticated,
+        spec: RouteSpec,
+        params: Mapping[str, str],
+        request: WriteRequest | None,
+        request_id: str,
+    ) -> None:
+        """业务 4xx 拒绝 ⇒ 一条 ``api_rejections``（**旁路写，不改响应**；设计 §2.4）。
+
+        只记闭集 :data:`_REJECTION_HTTP_STATUSES`；带 ``audit_details.reason`` 的
+        身份 / 角色族已由 ``write.denied`` 记过 ⇒ 跳过（无重复）。``request`` 在
+        传输解析阶段就失败时是 ``None``（415/400/422），字段改从 ``spec`` /
+        ``params`` / ``who`` 取。审计失败只留 WARNING（``insert_rejection`` 自己降级）。
+        """
+        status = int(error.http_status)
+        if status not in _REJECTION_HTTP_STATUSES:
+            return
+        if str(error.audit_details.get("reason") or ""):
+            return
+        path_params = dict(params or {})
+        if request is not None and request.path_params:
+            path_params = {**path_params, **request.path_params}
+        resource_type, resource_id = _write_resource_from_params(path_params)
+        project_id = str(path_params.get("projectId") or "")
+        if not project_id:
+            project_id = str(
+                error.audit_details.get("project_id")
+                or error.details.get("project_id")
+                or ""
+            )
+        if not project_id and resource_id:
+            # 业务冲突（409 / 400 / 403 非身份族）的命令层 ``_fail`` 不回传 project_id，
+            # 响应体又不许改 ⇒ 记账这一侧在只读连接上按路径参数查一次归属（解不出 ⇒ ""）。
+            project_id = self._rejection_project_id(path_params)
+        audit_sink.insert_rejection(
+            occurred_at_ms=self._now(),
+            request_id=request_id,
+            method=spec.method,
+            endpoint=spec.template,
+            operation=spec.handler,
+            actor_uid=_audit_actor_uid(who),
+            actor_agent=str(who.kind or ""),
+            project_id=project_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            response_status=status,
+            code=str(error.code or ""),
+            level=str(error.audit_details.get("failed_level") or ""),
+            details=dict(error.details or {}),
+            path=self.config.resolved_audit_path(),
+        )
+
+    def _rejection_project_id(self, params: Mapping[str, str]) -> str:
+        """拒绝记账用：按路径参数解析项目归属（只读连接、解不出 ⇒ ``""``、从不抛）。
+
+        只在「业务冲突」这一族走（``projectId`` 路径之外的任务 / Issue / 交付 / 验收
+        等资源）；身份 / 角色族不进本表，命令层已回传 ``project_id``。
+        """
+        try:
+            conn, _readonly = db_access.connect_readonly(self.config.resolved_db_path())
+            if conn is None:
+                return ""
+            try:
+                return _rejection_project_from_params(conn, params)
+            finally:
+                db_access.close_quietly(conn)
+        except Exception:  # noqa: BLE001 - 记账辅助不得影响响应
+            return ""
 
     def _audiences(self, spec: RouteSpec) -> tuple[str, ...] | None:
         """路由允许的受众集合：缺省 ``None``（只认服务端受众）；bootstrap 例外路由
@@ -3357,13 +3475,18 @@ class ApiApp:
         request_id: str,
         action: str = reads.ACTION_ISSUE_READ,
     ) -> auth.Authenticated:
-        """项目级认证 + **非成员探测的 403 审计**（响应仍是 404，不泄露存在性）。"""
+        """项目级认证 + **项目级拒绝的审计**（非成员 404 / 角色不足 403 都落 ``read.denied``）。
+
+        对外仍是原样两种状态码：非成员 / 项目不存在 ⇒ 404（不泄露存在性）；成员但
+        角色不足 ⇒ 403 ``forbidden_role``。既有读动作都是 reporter 级（任何成员都过）
+        ⇒ 403 这一格今天只有 ``audit:read``（maintainer+）够得到。
+        """
         try:
             return self._authenticate(
                 conn, headers, project_id=project_id, action=action
             )
         except errors.ApiError as exc:
-            if exc.http_status == 404:
+            if exc.http_status in (403, 404):
                 audit_sink.record_denial(
                     action="read.denied",
                     resource_type="project",
@@ -3373,7 +3496,7 @@ class ApiApp:
                     request_id=request_id,
                     code=str(exc.audit_details.get("reason", "")),
                     endpoint=path,
-                    http_status=404,
+                    http_status=int(exc.http_status),
                     audit_status=403,
                     level=str(exc.audit_details.get("failed_level", "project_authorized")),
                     path=self.config.resolved_audit_path(),
@@ -4864,6 +4987,57 @@ class ApiApp:
             after=_single(query, "after") or 0,
             limit=_single(query, "limit"),
             types=_single(query, "types"),
+        )
+        return _json(200, payload)
+
+    def _project_audit_rejections(
+        self,
+        query: dict[str, list[str]],
+        *,
+        project_id: str,
+    ) -> Response:
+        """``GET /v1/projects/{projectId}/audit/rejections`` —— 业务 4xx 拒绝读面（#541）。
+
+        权限在调用方按项目 ``audit:read``（maintainer+）校验。参数全部白名单；未知
+        参数 400 ``invalid_argument``。``since`` 缺省 ``now - 7d``；``since > until``
+        ⇒ 400。游标 keyset ``(occurred_at_ms DESC, id DESC)``，scope 绑定项目与
+        全部过滤条件（换项目 / 换过滤复用游标 ⇒ 400 ``invalid_cursor``）。
+        """
+        _reject_unknown(
+            query,
+            (
+                "since",
+                "until",
+                "code",
+                "actor_uid",
+                "resource_type",
+                "resource_id",
+                "request_id",
+                "cursor",
+                "limit",
+            ),
+        )
+        now = self._now()
+        since_default = now - audit_sink.REJECTION_READ_SINCE_DAYS * 86_400_000
+        since_ms = _query_int(query, "since", since_default, low=0, high=_MAX_EPOCH_MS)
+        until_ms: int | None = None
+        if _single(query, "until").strip():
+            until_ms = _query_int(query, "until", 0, low=0, high=_MAX_EPOCH_MS)
+        if until_ms is not None and since_ms > until_ms:
+            raise errors.invalid_argument("since_after_until", param="since")
+        payload = audit_sink.list_rejections(
+            project_id=project_id,
+            since_ms=since_ms,
+            until_ms=until_ms,
+            code=_single(query, "code").strip(),
+            actor_uid=_single(query, "actor_uid").strip(),
+            resource_type=_single(query, "resource_type").strip(),
+            resource_id=_single(query, "resource_id").strip(),
+            request_id=_single(query, "request_id").strip(),
+            cursor=_single(query, "cursor"),
+            limit=pagination.clamp_limit(_single(query, "limit")),
+            secret=self.config.cursor_secret,
+            path=self.config.resolved_audit_path(),
         )
         return _json(200, payload)
 
@@ -9878,7 +10052,23 @@ _WRITE_RESOURCE_PARAMS: tuple[tuple[str, str], ...] = (
     # 0.6.0 · #407 M1c · 全局工作流配置的资源键（路径参数 `key` / `policyKey`）
     ("policyKey", "workflow_policy"),
     ("key", "workflow_config"),
+    # 0.8.2 · #541 · 项目级写路由（`/v1/projects/{projectId}*`）：主资源是项目本身。
+    # 排在所有更具体的资源之后 —— 一条路径上只取第一个命中的参数（任务级写操作
+    # 即使挂在项目路径下也记到 task 上）。
+    ("projectId", "project"),
 )
+
+#: 业务 4xx 拒绝的闭集（设计 §2.2）：401（无主体）/ 未路由 404/405 / 5xx / 读请求 4xx 不记。
+_REJECTION_HTTP_STATUSES: frozenset[int] = frozenset({400, 403, 404, 409, 412, 415, 422})
+
+
+def _write_resource_from_params(path_params: Mapping[str, str]) -> tuple[str, str]:
+    """路径参数 ⇒ ``(resource_type, resource_id)``（只从路径参数取名，不查库）。"""
+    for param, resource_type in _WRITE_RESOURCE_PARAMS:
+        value = str(path_params.get(param) or "")
+        if value:
+            return resource_type, value
+    return "request", ""
 
 
 def _write_resource(request: WriteRequest) -> tuple[str, str]:
@@ -9887,11 +10077,92 @@ def _write_resource(request: WriteRequest) -> tuple[str, str]:
     拒绝发生时项目可能压根解析不到（``project_not_found``），所以不能指望命令层
     回传资源 id —— 路径参数是唯一在拒绝之前就确定的事实。
     """
-    for param, resource_type in _WRITE_RESOURCE_PARAMS:
-        value = str(request.path_params.get(param) or "")
+    return _write_resource_from_params(request.path_params)
+
+
+def _rejection_scalar(conn: sqlite3.Connection, sql: str, value: str) -> str:
+    """``SELECT <one col> FROM … WHERE … = ?`` ⇒ 字符串（查不到 / 出错 ⇒ ``""``）。"""
+    try:
+        row = conn.execute(sql, (value,)).fetchone()
+    except sqlite3.Error:
+        return ""
+    return str(row[0] or "") if row is not None else ""
+
+
+def _rejection_project_of(conn: sqlite3.Connection, kind: str, value: str) -> str:
+    """按资源类型沿归属链找到 ``issues.project_id``（只读；解不出 ⇒ ``""``）。
+
+    业务冲突记账专用（#541）：命令层的 ``_fail`` 不带 ``project_id``（响应体不许改），
+    所以这一侧按路径参数查一次 —— 任务 → issue、阶段 → issue、运行 / 领取 / 交付 →
+    任务、验收 → 交付 → 任务，任一环查不到就停。
+    """
+    if not value:
+        return ""
+    try:
+        if kind == "issue":
+            return reads.project_of_story(conn, value)
+        if kind == "phase":
+            issue_id = _rejection_scalar(
+                conn, "SELECT issue_id FROM flow_phases WHERE id = ?", value
+            )
+            return reads.project_of_story(conn, issue_id) if issue_id else ""
+        if kind == "task":
+            issue_id = _rejection_scalar(
+                conn, "SELECT issue_id FROM flow_tasks WHERE id = ?", value
+            )
+            return reads.project_of_story(conn, issue_id) if issue_id else ""
+        if kind == "run":
+            task_id = _rejection_scalar(conn, "SELECT task_id FROM runs WHERE run_id = ?", value)
+            return _rejection_project_of(conn, "task", task_id)
+        if kind == "claim":
+            task_id = _rejection_scalar(
+                conn, "SELECT task_id FROM task_claims WHERE claim_id = ?", value
+            )
+            return _rejection_project_of(conn, "task", task_id)
+        if kind == "delivery":
+            task_id = _rejection_scalar(
+                conn,
+                "SELECT task_id FROM delivery_manifests WHERE delivery_id = ?",
+                value,
+            )
+            return _rejection_project_of(conn, "task", task_id)
+        if kind == "acceptance":
+            delivery_id = _rejection_scalar(
+                conn,
+                "SELECT delivery_id FROM acceptance_tasks WHERE acceptance_id = ?",
+                value,
+            )
+            return _rejection_project_of(conn, "delivery", delivery_id)
+    except sqlite3.Error:
+        return ""
+    return ""
+
+
+#: 路径参数 → 归属解析的输入种类（按具体程度排序；命中第一个非空参数即停）。
+_REJECTION_PROJECT_PARAMS: tuple[tuple[str, str], ...] = (
+    ("taskId", "task"),
+    ("runId", "run"),
+    ("claimId", "claim"),
+    ("deliveryId", "delivery"),
+    ("acceptanceId", "acceptance"),
+    ("phaseId", "phase"),
+    ("issueId", "issue"),
+    ("storyId", "issue"),
+)
+
+
+def _rejection_project_from_params(
+    conn: sqlite3.Connection, params: Mapping[str, str]
+) -> str:
+    """路径参数 ⇒ 项目 id（业务冲突记账用；``projectId`` 直接返回，查不到 ⇒ ``""``）。"""
+    project_id = str((params or {}).get("projectId") or "")
+    if project_id:
+        return project_id
+    for param, kind in _REJECTION_PROJECT_PARAMS:
+        value = str((params or {}).get(param) or "")
         if value:
-            return resource_type, value
-    return "request", ""
+            return _rejection_project_of(conn, kind, value)
+    return ""
 
 
 def _record_write_denial(
