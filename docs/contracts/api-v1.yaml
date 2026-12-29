@@ -3805,6 +3805,11 @@ paths:
         静默超过窗口再改派。静默超窗时放行，事件 `task.reassigned` 的 payload 记
         `takeover_silent_for_ms`（「凭什么认为它停了」的唯一证据）。
         没有 run、run 已结束、或 run 已 stop-confirm ⇒ 不拦。
+
+        **状态**：按 Task 四态规则跟着 assignee 走 —— `open` 且被派到人 ⇒ `assigned`
+        （有主未开工 = 已分配，与 `POST /v1/issues/{issueId}/tasks` 同源）；`to_uid=""`
+        撤回时 `assigned` 回 `open`；`in_progress` / 其它终态不动（状态机仍归
+        claim / release / verdict 推）。
       parameters:
         - $ref: "#/components/parameters/TaskId"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -3863,8 +3868,9 @@ paths:
           不满足 ⇒ 403 `not_task_assignee`。
         - 任务仍有未过期的 active 领取 ⇒ 409 `already_claimed`（先
           `DELETE /v1/claims/{claimId}` 再拒）；已过期的租约先落 `expired`，不挡拒绝。
-        - 效果：`assignee=''`、`revision + 1`、写一条 `task.declined` 事件（payload 带 reason）。
-        - 拒绝**不删任何历史**：领取行、交付、验收、事件全部留账；`status` 不动。
+        - 效果：`assignee=''`、`revision + 1`、写一条 `task.declined` 事件（payload 带 reason）；
+          四态规则下 `assigned` 回 `open`（回到可领取），`in_progress` / 终态不动。
+        - 拒绝**不删任何历史**：领取行、交付、验收、事件全部留账。
         - 拒绝后任务回到「无主可领取」：任何满足项目角色的主体都可 claim。
       parameters:
         - $ref: "#/components/parameters/TaskId"
