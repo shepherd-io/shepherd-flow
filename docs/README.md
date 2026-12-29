@@ -30,7 +30,7 @@
 12. [design/memory-write-channel.md](design/memory-write-channel.md) — Agent 的自我长期记忆（写入通道 / 注入保障 / 容量闸）
 13. [design/kanban-collaboration.md](design/kanban-collaboration.md) — 多智能体协作（⚠️ **已废弃**：看板未接线；任务派发走 Story → Task → 牧笛，见 [design/flow-engine.md](design/flow-engine.md)）
 14. [design/perception.md](design/perception.md) — 跨智能体的相关信息分发
-15. [design/scheduling.md](design/scheduling.md) — 定时与自主调度（周期任务 / 委派）
+15. [design/scheduling.md](design/scheduling.md) — 定时与自主调度（周期任务 / 委派）；任务级时间上限 `until` 与可配置的 `max_runs` 上限见 [design/cron-time-bounds.md](design/cron-time-bounds.md)
 16. [design/learning-loop.md](design/learning-loop.md) — 从执行中沉淀能力（冲突 / 自举 / 复盘）
 17. [design/review-agent.md](design/review-agent.md) — 独立审查智能体（补记忆 / 改技能）
 18. [design/approval.md](design/approval.md) — 审批与风险分级
@@ -161,6 +161,7 @@
 | [design/learning-loop.md](design/learning-loop.md) | `src/shepherd/learning/`、`src/shepherd/memory_backend.py` |
 | [design/review-agent.md](design/review-agent.md) | `src/shepherd/gateway/review_agent.py`、`src/shepherd/tools/memory.py`、`skill_manage.py` |
 | [design/scheduling.md](design/scheduling.md) | `src/shepherd/cron/`、`src/shepherd/kanban/` |
+| [design/cron-time-bounds.md](design/cron-time-bounds.md) | `src/shepherd/cron/`、`src/shepherd/tools/cron_tool.py`、`src/shepherd/config_loader.py`、`src/shepherd/config_schema.py`、`src/shepherd/cli.py` |
 | [design/configuration.md](design/configuration.md) | `src/shepherd/config_loader.py`、`src/shepherd/config_schema.py`、`config_consumers.py`、`config_validator.py`、`profiles.py`、`profile_cli/`、`paths.py`、`src/shepherd/providers/model_catalog.py` |
 | [design/configuration-facts.md](design/configuration-facts.md) | `src/shepherd/config_consumers.py`、`scripts/gen-config-table.py`（生成物：键 / 类型 / 默认值 / 消费者 / 生效时机） |
 | [design/workspace-scratch-lifecycle.md](design/workspace-scratch-lifecycle.md) | `src/shepherd/workspace/`、`src/shepherd/tools/issue_flow.py`、`src/shepherd/kanban/tools.py`、`src/shepherd/kanban/worker.py`、`src/shepherd/core/loop.py`、`src/shepherd/cli.py` |

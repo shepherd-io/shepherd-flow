@@ -590,6 +590,10 @@ cron_jobs.id
 （`renew` 动作 · 边界 8）、`cli.py`（`cron renew|revoke|grants`）、
 `migrations-runtime/036_cron_execution_limits.sql`。
 
+**时间维度与上限阈值（0.8.2 · #521 设计）**：本节的上限只有「次数」一个维度，且 Agent 侧阈值是模块常量。
+任务级时间上限 `until`（到期 `stop_reason='expired'`）、与次数的「先到先停」、以及可配置键
+`tools.cron.max_runs_limit`（默认 60）的设计见 [cron-time-bounds.md](cron-time-bounds.md)。
+
 ---
 
 ## 十、结果交付与智能体反应
