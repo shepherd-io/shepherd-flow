@@ -26,10 +26,11 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from ..locales import LocaleManager
-from ..message_form import CONTENT_MARKDOWN, RichForm
+from ..message_form import CONTENT_MARKDOWN, CONTENT_PLAIN, RichForm
 from . import card_topic, chat_policy, feishu_cot, group_topic, story_card
 from .adapter_base import edit_limit_per_message, has_edit_capability
-from .delivery import MAX_MSG_LEN
+from .delivery import KIND_FRAMEWORK_EVENT, MAX_MSG_LEN
+from .error_notice import format_run_error_notice
 
 logger = logging.getLogger(__name__)
 
@@ -1170,6 +1171,25 @@ class StatusReporter(ABC):
     def error_occurred(self, error: str) -> None:
         self.emit("error", self.locales.t("error.occurred", error=error))
 
+    def turn_failed(self, error: BaseException) -> bool:
+        """失败回合的用户可见提示 —— 单一 owner（GitHub #555）.
+
+        一次失败的回合**只发一条**用户可见消息：本方法把「友好、分类、本地化的
+        系统提示」（:func:`shepherd.gateway.error_notice.format_run_error_notice`）
+        送到用户看得见的会话。**返回值 = 这条提示是否已经送达用户通道**：
+
+        - ``True``  ⇒ 调用方**不得**再发 ``(Agent error: …)`` 响应回落
+          （否则同一回合两条消息 —— 这正是 #555 报的现象）；
+        - ``False`` ⇒ 本层没送到（没有用户通道 / 发送失败 / A2A 回合无人类观众
+          / 牧笛回合人类在牧笛那一侧）⇒ 调用方照旧交回响应回落 ——
+          **非飞书平台仍然有响应**。
+
+        基类（CLI / journald / null）：只走既有 status 输出（日志面），不占用
+        用户会话 ⇒ 恒 ``False``（响应回落照旧）。
+        """
+        self.emit("error", format_run_error_notice(error, self.locales))
+        return False
+
     def warning_issue(self, message: str) -> None:
         self.emit("warn", self.locales.t("warning.issue", message=message))
 
@@ -1467,6 +1487,67 @@ class FeishuStatusReporter(StatusReporter):
             )
         return True
 
+    def turn_failed(self, error: BaseException) -> bool:
+        """失败回合的系统提示 —— **飞书单一 owner**（GitHub #555）.
+
+        与基类的差别：本层**真的往会话里发一条消息**（``form=markdown`` ⇒ 围栏
+        代码块在飞书渲染成代码块），发成功 ⇒ 返回 ``True``（核心据此抑制
+        ``(Agent error: …)`` 响应回落 ⇒ 一个失败回合只有这一条消息）。
+
+        不发（返回 ``False``）的三种情形 —— 响应回落照旧，消息绝不丢：
+
+        - 没有会话 / 没有适配器 / 发送失败（拿不到 message_id）；
+        - **A2A 回合**（对端是另一个智能体）：没有人类观众（issue #107 同一闸门）；
+        - **牧笛回合**：人类观众在牧笛那一侧，提示由响应回落交回原通道。
+
+        不受节流窗口约束：失败提示**必达**（旧路径的 ``错误: …`` 曾可能被节流吞掉）。
+        与其它框架通知同一台账口径（``kind=framework_event``，见 :meth:`_record_notice`）。
+        """
+        chat_id = self._current_chat_id()
+        if not chat_id or not self.adapter:
+            return False
+        if current_turn_origin().platform == "flute" or chat_id.startswith("flute:"):
+            return False
+        if self._a2a_gate("error"):
+            return False
+        self.break_tool_group("level:error")
+        text = format_run_error_notice(error, self.locales)
+        msg_id = self._send_line(text, form=CONTENT_MARKDOWN)
+        if not msg_id:
+            return False
+        self._record_notice(msg_id, text)
+        return True
+
+    def _record_notice(self, message_id: str, text: str) -> None:
+        """失败提示登记进出站台账（GitHub #555 P3）· Tag the notice outbound.
+
+        与其它框架通知同类（``kind=framework_event``）—— 台账（``system_message_log``）
+        里「我们跟用户说了什么」不再少一半（此前只有响应回落落行；状态层那条直发
+        只到适配器，不进台账）。登记是旁路：失败静默，绝不影响提示投递。
+        """
+        try:
+            from shepherd.gateway.system_message_log import record_outbound
+
+            # 归属 = 本体｜署名 = {本体名}·N号 —— 与投递层 `_note_system_message`
+            # 同一口径（开关关 ⇒ 两列留空，回到接线前形态）。
+            owner = by = ""
+            try:
+                from shepherd.flow import avatar_handoff as _handoff_mod
+                from shepherd.gateway import outbound_identity as _oi
+
+                if _handoff_mod.enabled(_oi.owner()):
+                    owner, by = _oi.owner(), _oi.by()
+            except Exception:  # noqa: BLE001 - 取不到开关按「关」登记
+                owner = by = ""
+            record_outbound(
+                self._current_chat_id(), [message_id],
+                kind=KIND_FRAMEWORK_EVENT, text=text, owner=owner, by=by,
+            )
+        except Exception:  # noqa: BLE001 - 登记失败绝不影响提示投递
+            logger.debug(
+                "FeishuStatusReporter: turn-failed notice record failed", exc_info=True
+            )
+
     # ── 框架事件：创建 / 归档 / 恢复走**卡片**（设计 §5.3）· Story cards ──────
     # 只覆写飞书：其他平台没有「卡片」这个概念（形态由各自适配器决定），
     # 基类的文本事件路径**逐字不动**。
@@ -1743,11 +1824,20 @@ class FeishuStatusReporter(StatusReporter):
                 return card
         return group_topic.current_anchor()
 
-    def _send_line(self, text: str, *, state: _ToolGroupState | None = None) -> str:
+    def _send_line(
+        self,
+        text: str,
+        *,
+        state: _ToolGroupState | None = None,
+        form: str = CONTENT_PLAIN,
+    ) -> str:
         """经**通道协议**发一条新消息 ⇒ 返回 ``message_id``（``""`` = 没句柄/失败）.
 
         - 形态由**适配器**决定（本层只说「发一条文本」）—— 出站路径统一，编辑同理：
           编辑也走适配器，**上层不出现平台特有知识、不新增直发点**。
+        - ``form`` 是**内容格式**（平台无关，``text`` / ``markdown``）—— 默认
+          ``text`` 与接线前逐字一致；失败回合的系统提示要渲染围栏代码块 ⇒
+          ``markdown``（GitHub #555）。
         - **话题隔离**：锚点已置位 ⇒ 工具行也投进本轮话题（与结论同处一处，
           不与人类会话混在一起）。锚点为空（DM / 无话题）⇒ 逐字走主线。
           话题回复失败 ⇒ **回落主线**（状态上报失败不得丢内容）。
@@ -1761,16 +1851,19 @@ class FeishuStatusReporter(StatusReporter):
         if not self.adapter or not chat_id or not text:
             return ""
         try:
+            # 默认形态与接线前**逐字一致**：不传 ``form``（调用形状不变 ⇒ 既有
+            # 断言 `"form" not in kwargs` 照旧成立）；只有显式换形态（markdown）才传。
+            kwargs: dict[str, str] = {} if form == CONTENT_PLAIN else {"form": form}
             result = None
             anchor = state.anchor
             if anchor and hasattr(self.adapter, "reply_text_sync"):
                 result = self.adapter.reply_text_sync(
-                    anchor, text, reply_in_thread=True
+                    anchor, text, reply_in_thread=True, **kwargs
                 )
                 if not getattr(result, "success", False):
                     result = None  # 话题回复没成 ⇒ 回落主线（绝不丢内容）
             if result is None:
-                result = self.adapter.send_text_sync(chat_id, text)
+                result = self.adapter.send_text_sync(chat_id, text, **kwargs)
         except Exception:
             return ""  # Don't crash the gateway just because status reporting fails
         state.last_sent = time.time()

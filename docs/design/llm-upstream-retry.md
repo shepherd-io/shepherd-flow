@@ -21,6 +21,9 @@
 - `retryable` —— 是否属于可重试的上游错误
 - `retry_after` —— `Retry-After` 解析出的秒数（缺失 / 解析失败为 `None`）
 - `kind` —— `http` / `timeout` / `network`
+- `retries` —— 这次失败前**已消耗的重试次数**（默认 0；耗尽预算抛出时由 `_post_main`
+  回填，`model.fallback` 全失败时沿用主模型的次数）。只用作给用户的说明
+  （「已自动重试 N 次仍失败」，见 [回执与状态表达](ack-and-status.md) §2.14），不参与重试决策
 
 分类表：
 
@@ -97,3 +100,5 @@
   `fallback=[]` 行为不变；日志无 key/payload 泄漏。
 - `python scripts/gen-config-table.py` ⇒ `docs/design/configuration-facts.md`
   同步更新，`--check` 干净。
+- `tests/test_turn_failed_notice.py` 覆盖「重试耗尽后的用户可见表述」：
+  `retries` 计数随分类话术呈现（失败提示在 §2.14）。

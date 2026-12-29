@@ -264,6 +264,26 @@ gate:
   extracted: "{count} gate extractions"
 error:
   occurred: "Error: {error}"
+  # Failed-turn system notice (GitHub #555): one message per failed turn —
+  # classified wording + retry count + technical detail (raw exception in a
+  # fenced code block). Keys must stay in lockstep with zh.yaml.
+  turn_failed:
+    http_status: " (HTTP {status})"
+    headline: "⚠️ {cause}{status_suffix}; this turn was aborted."
+    headline_retried: "⚠️ {cause}{status_suffix}; retried {retries} times without success — this turn was aborted."
+    cause:
+      upstream_http: "Upstream model service is temporarily unavailable"
+      upstream_timeout: "The upstream model service timed out"
+      upstream_network: "Could not reach the upstream model service"
+      auth: "Model service authentication failed or credentials are missing"
+      context_length: "This conversation exceeded the model's context window"
+      generic: "An internal error occurred while handling this turn"
+    hint:
+      upstream: "This turn did not run to completion; existing changes are unaffected — just resend later."
+      auth: "Resending will not fix authentication — ask the administrator to check the model credentials."
+      context_length: "Start a new session (/new) and resend."
+      generic: "You can resend later; if it keeps failing, ask the administrator to check the gateway logs."
+    detail_header: "Technical details:"
 warning:
   issue: "Warning: {message}"
 commands:

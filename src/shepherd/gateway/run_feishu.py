@@ -5582,11 +5582,15 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
             if r.get("response"):
                 has_response = True
                 print(f"Response: {r['response'][:80]}...")
-        if not has_response and results:
+        if not has_response and results and not any(
+            isinstance(r, dict) and r.get("error_notice_delivered") for r in results
+        ):
             # Agent 正常跑完但 response 为空（非时间超时）→ 明确告知，避免与「硬超时」混淆。
             # 文案走**唯一真源** ``empty_reply_text``（三种病因：轮次预算耗尽 /
             # 输出预算耗尽 / 真·空）—— 判据是网关回填的 ``exit_reason``，不是
             # 「模型返回空内容」这个笼统说法（归因错误会让用户走错下一步）。
+            # ⚠️ 失败提示已由状态层送达（``error_notice_delivered``）⇒ 空响应是预期，
+            #    不得再补一条「空回复解释」—— 一个失败回合只发一条消息（GitHub #555）。
             try:
                 from shepherd.core.loop import empty_reply_text
 
@@ -6744,7 +6748,8 @@ def _consume_handoff(record: dict) -> None:
             timeout=_gw_timeout,
         )
         answered = any(
-            (r or {}).get("response") for r in (results or []) if isinstance(r, dict)
+            (r or {}).get("response") or (r or {}).get("error_notice_delivered")
+            for r in (results or []) if isinstance(r, dict)
         )
         print(
             f"[handoff] 接续完成 id={hid} · 本体{'已' if answered else '未'}产出汇报"
