@@ -16,7 +16,8 @@
 数据（runtime.db · 与 ``cron/storage.py::ensure_schema`` 同一份 schema 自愈）:
 
   - ``cron_jobs.base_max_runs``       创建时的 bounded 上限（撤销时据此重算）
-  - ``cron_jobs.stop_reason``         停止原因：``max_runs_exhausted`` / ``grant_revoked``
+  - ``cron_jobs.stop_reason``         停止原因：``max_runs_exhausted`` / ``grant_revoked`` /
+                                      ``expired``（时间上限到期 · #521）
   - ``cron_jobs.exhaustion_notified_at``  耗尽前通知已发（只提醒一次）
   - ``cron_grants``                   批准记录（request_id / approval_id / 审批人 /
                                       review 日期 / 状态 / 撤销）
@@ -61,6 +62,11 @@ GRANT_STATUSES = (
 # ── 停止原因 · Stop reasons（cron_jobs.stop_reason 的取值集合）──────
 STOP_MAX_RUNS = "max_runs_exhausted"  # 执行次数用尽（bounded 上限）
 STOP_GRANT_REVOKED = "grant_revoked"  # 批准被撤销后重算上限，已达上限
+STOP_EXPIRED = "expired"              # 时间上限到期（until 已过 · #521）
+
+# ── 先到先停：哪个上限先到 · Which bound stops first（#521 §6.3）──────
+BASIS_RUNS = "runs"
+BASIS_UNTIL = "until"
 
 # ── 阈值 · Thresholds ────────────────────────────────────────────────
 REVIEW_DAYS_DEFAULT = 30
@@ -129,11 +135,46 @@ def estimated_exhaustion_at(
         return None
 
 
+def _until_of(job: dict[str, Any]) -> str | None:
+    """任务行的 ``until``（归一化本地时间字符串）；空 ⇒ ``None``（不限期）."""
+    raw = job.get("until")
+    return str(raw) if raw else None
+
+
+def _stop_projection(
+    job: dict[str, Any], *, exhaustion: str | None
+) -> tuple[str | None, str | None]:
+    """两维上限 → ``(estimated_stop_at, stop_basis)``（#521 §6.3 · 先到先停）.
+
+    - 只在 ``status == 'active'`` 时预测（停机了看 ``stop_reason``，不预测）；
+    - ``estimated_stop_at`` = ``min(次数耗尽预估, until)``：只有一个就用那个，都没有 ⇒ ``None``；
+    - ``stop_basis`` = 哪个上限先到（``runs`` / ``until``）；并列 ⇒ ``runs``
+      （``until`` 含端点：这一秒的运算被允许，是次数把它停下的）。
+    """
+    if str(job.get("status") or "") != "active":
+        return None, None
+    until = _until_of(job)
+    if exhaustion is None and until is None:
+        return None, None
+    if exhaustion is None:
+        return until, BASIS_UNTIL
+    if until is None:
+        return exhaustion, BASIS_RUNS
+    if exhaustion <= until:
+        return exhaustion, BASIS_RUNS
+    return until, BASIS_UNTIL
+
+
 def limit_view(job: dict[str, Any]) -> dict[str, Any]:
-    """额度展示字段：剩余 runs / 预计耗尽时间。"""
+    """额度展示字段：剩余 runs / 预计耗尽时间 / 时间上限 / 预计停止时刻 / 先到先停依据."""
+    exhaustion = estimated_exhaustion_at(job)
+    estimated_stop_at, stop_basis = _stop_projection(job, exhaustion=exhaustion)
     return {
         "runs_remaining": runs_remaining(job),
-        "estimated_exhaustion_at": estimated_exhaustion_at(job),
+        "estimated_exhaustion_at": exhaustion,
+        "until": _until_of(job),
+        "estimated_stop_at": estimated_stop_at,
+        "stop_basis": stop_basis,
     }
 
 
@@ -486,7 +527,7 @@ def revoke_grant(
 __all__ = [
     "GRANT_EXTEND", "GRANT_PERSISTENT", "GRANT_KINDS", "GRANT_STATUSES",
     "STATUS_PENDING", "STATUS_ACTIVE", "STATUS_DENIED", "STATUS_TIMEOUT", "STATUS_REVOKED",
-    "STOP_MAX_RUNS", "STOP_GRANT_REVOKED",
+    "STOP_MAX_RUNS", "STOP_GRANT_REVOKED", "STOP_EXPIRED", "BASIS_RUNS", "BASIS_UNTIL",
     "REVIEW_DAYS_DEFAULT", "REVIEW_DAYS_MAX", "EXHAUSTION_WARN_RUNS", "MAX_REQUEST_ID_LEN",
     "runs_remaining", "estimated_exhaustion_at", "limit_view", "review_due",
     "get_grant", "get_grant_by_request", "list_grants",

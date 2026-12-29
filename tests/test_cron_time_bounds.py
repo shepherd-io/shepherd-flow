@@ -14,6 +14,7 @@ M1 只做**数据面与校验**（不改调度停止行为 —— 扫除 / 占�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -23,6 +24,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from shepherd.cron import delivery as D
+from shepherd.cron import limits as L
 from shepherd.cron import scheduler as S
 from shepherd.cron import storage as ST
 from shepherd.cron import time_bounds as TB
@@ -581,3 +584,416 @@ class TestRuntimeMigration038:
         _apply_migration(db, MIGRATION_038, 38)
         assert 38 in _ledger_versions(db)
         assert "until" not in _columns(db, "cron_jobs")
+
+
+# ══ M2 · 调度停止 + 通知（T4–T16 · T23）════════════════════════════════════
+#
+# Design: docs/design/cron-time-bounds.md §四（判定与停止语义）/ §4.6（通知）
+
+
+def _set_home(tmp_path: Path) -> None:
+    """给归属 profile 配主频道 —— 到期通知才有投递目标."""
+    _write_profile(
+        tmp_path,
+        {"deployment": {"home_channel": {"feishu_chat_id": "oc_owner"}}},
+    )
+
+
+def _set_until(job_id: str, until: str) -> None:
+    """直接改库：把 until 拨到过去 / 精确时刻（创建路径拒绝已过期的期限）."""
+    with S._tx() as conn:
+        conn.execute(
+            "UPDATE cron_jobs SET until = ?, base_until = ? WHERE id = ?",
+            (until, until, job_id),
+        )
+
+
+def _never_due(job_id: str) -> None:
+    with S._tx() as conn:
+        conn.execute(
+            "UPDATE cron_jobs SET next_run_at = '2099-01-01 00:00:00' WHERE id = ?",
+            (job_id,),
+        )
+
+
+def _set_running(job_id: str, started_at: str) -> None:
+    with S._tx() as conn:
+        conn.execute(
+            "UPDATE cron_jobs SET running_since = ? WHERE id = ?", (started_at, job_id)
+        )
+
+
+def _set_run_count(job_id: str, count: int) -> None:
+    with S._tx() as conn:
+        conn.execute("UPDATE cron_jobs SET run_count = ? WHERE id = ?", (count, job_id))
+
+
+def _run_log(job_id: str) -> list[dict]:
+    with S._tx() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cron_run_log WHERE job_id = ? ORDER BY id", (job_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+class FakeChannel:
+    """伪造投递通道：记录 host（归属）收到什么 —— 不真发飞书."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    async def deliver(self, target, **kwargs):
+        self.sent.append({"target": target, **kwargs})
+        return D.DeliveryResult(ok=True, target=target, form="markdown")
+
+
+class BoomChannel:
+    """投递必炸的通道（T15：通知失败不影响状态）."""
+
+    async def deliver(self, target, **kwargs):
+        raise RuntimeError("delivery transport down")
+
+
+async def _wait_sent(channel, count: int = 1, timeout: float = 2.0) -> None:
+    """等后台通知任务落地（``notify_*_now`` 在事件循环里是 ``create_task``）."""
+    for _ in range(max(1, int(timeout / 0.01))):
+        if len(channel.sent) >= count:
+            return
+        await asyncio.sleep(0.01)
+
+
+# ── §4.2 ② 占位守卫（T4 / T5 / T10）───────────────────────────────────────
+
+
+class TestClaimGuard:
+
+    async def test_t4_claim_is_inclusive_at_until(self):
+        job_id = await _create()
+        _set_until(job_id, "2027-03-31 09:00:00")
+        sched = S.CronScheduler()
+        # now == until ⇒ 放行（含端点）
+        assert sched._claim_job(job_id, "2027-03-31 09:00:00") is True
+        with S._tx() as conn:  # 放开占位，验证另一侧
+            conn.execute("UPDATE cron_jobs SET running_since = NULL WHERE id = ?", (job_id,))
+        # now = until + 1s ⇒ 占不到位（数据库层原子判定）
+        assert sched._claim_job(job_id, "2027-03-31 09:00:01") is False
+        assert _job(job_id)["running_since"] is None
+
+    async def test_t5_claim_compares_same_fixed_width_format(self):
+        """``until`` 与 ``_fmt(now)`` 同一口径（定长 19 字符）⇒ 字符串比较即时间序."""
+        job_id = await _create()
+        _set_until(job_id, "2027-03-31 09:00:00")
+        sched = S.CronScheduler()
+        earlier = TB.normalize_until("2027-03-31 08:59") or ""   # 分钟粒度 ⇒ 08:59:59
+        assert earlier == "2027-03-31 08:59:59" and len(earlier) == 19
+        assert sched._claim_job(job_id, earlier) is True
+
+    async def test_t10_claim_guard_unbounded_job_unchanged(self):
+        job_id = await _create()           # until IS NULL
+        sched = S.CronScheduler()
+        assert sched._claim_job(job_id, "2099-01-01 00:00:00") is True
+        assert sched._claim_job(job_id, "2099-01-01 00:00:00") is False   # 占位已持有
+
+
+# ── §4.2 ① 扫除 / §2.4 逾期不补跑（T7 / T8 / T9 / T13）───────────────────
+
+
+class TestExpireSweep:
+
+    async def test_t7_overdue_slot_is_not_backfilled(self):
+        """槽位在窗口内（next_run_at <= until）但 now 已越过 until ⇒ 不补跑，直接到期停用."""
+        job_id = await _create()
+        _set_until(job_id, "2026-01-02 00:00:00")
+        with S._tx() as conn:
+            conn.execute(
+                "UPDATE cron_jobs SET next_run_at = '2026-01-02 00:00:00' WHERE id = ?",
+                (job_id,),
+            )
+        r = await S.CronScheduler(owner="host:1").tick()
+        assert r["executed"] == 0 and r["expired"] == 1
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == L.STOP_EXPIRED
+        assert _run_log(job_id) == []
+
+    async def test_t8_sweep_disables_and_audits_without_waiting_for_slot(self, monkeypatch):
+        job_id = await _create(until="2027-03-31")
+        # 下一个槽位仍在未来（不等它）；now 刚越过 until
+        with S._tx() as conn:
+            conn.execute(
+                "UPDATE cron_jobs SET next_run_at = '2027-04-01 09:00:00' WHERE id = ?",
+                (job_id,),
+            )
+        monkeypatch.setattr(S, "_now", lambda: datetime(2027, 4, 1, 0, 0, 1))
+        monkeypatch.setattr(S._delivery, "notify_expired_now", lambda job, **kw: True)
+        r = await S.CronScheduler(owner="host:1").tick()
+        assert r["expired"] == 1 and r["executed"] == 0
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == "expired"
+        assert fresh["next_run_at"] == "2027-04-01 09:00:00"   # 未到槽位也停
+        audits = [a for a in S.audit_trail(job_id) if a["field"] == "status"]
+        assert len(audits) == 1
+        assert audits[0]["changed_by"] == "system:cron"
+        assert audits[0]["old_value"] == "active" and audits[0]["new_value"] == "disabled"
+        assert "until=2027-03-31 23:59:59" in (audits[0]["reason"] or "")
+
+    async def test_t9_sweep_skips_running_job_then_finish_closes_it(self, monkeypatch):
+        notified: list[dict] = []
+        monkeypatch.setattr(
+            S._delivery, "notify_expired_now",
+            lambda job, **kw: notified.append(kw) or True,
+        )
+        job_id = await _create()
+        _set_until(job_id, "2026-01-02 00:00:00")
+        _set_running(job_id, S._fmt(S._now()))          # 正在跑（不是僵尸）
+        _never_due(job_id)
+        sched = S.CronScheduler(owner="host:1")
+        r = await sched.tick()
+        assert r["expired"] == 0
+        assert _job(job_id)["status"] == "active" and _job(job_id)["running_since"]
+        # 那一轮跑完：completed_at（now）> until ⇒ 收尾停用 expired
+        sched._finish_job(_job(job_id), {"status": "ok"}, "2026-01-02 00:00:00", 5)
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == "expired"
+        assert notified and notified[-1]["until"] == "2026-01-02 00:00:00"
+
+    async def test_t13_legacy_job_without_until_is_untouched(self):
+        job_id = await _create()
+        _never_due(job_id)
+        before = _job(job_id)
+        r = await S.CronScheduler(owner="host:1").tick()
+        after = _job(job_id)
+        assert r["expired"] == 0 and r["executed"] == 0
+        for field in ("status", "stop_reason", "run_count", "fail_count", "max_runs",
+                      "until", "base_until", "running_since", "next_run_at"):
+            assert after[field] == before[field], field
+
+
+# ── §4.3 先到先停 · §4.2 ③ 收尾（T11 / T12）──────────────────────────────
+
+
+class TestFinishJobExpiry:
+
+    async def test_t11_expired_when_completed_after_until(self, monkeypatch):
+        notified: list[dict] = []
+        monkeypatch.setattr(
+            S._delivery, "notify_expired_now",
+            lambda job, **kw: notified.append(kw) or True,
+        )
+        job_id = await _create(max_runs=5, until="2027-03-31 09:00:00")
+        monkeypatch.setattr(S, "_now", lambda: datetime(2027, 3, 31, 9, 0, 1))
+        S.CronScheduler()._finish_job(
+            _job(job_id), {"status": "ok"}, "2027-03-31 09:00:00", 7,
+        )
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == L.STOP_EXPIRED
+        assert fresh["run_count"] == 1 and fresh["max_runs"] == 5   # 次数未到
+        assert len(notified) == 1
+
+    async def test_t11_tie_completed_at_equals_until_is_runs_exhausted(self, monkeypatch):
+        monkeypatch.setattr(S._delivery, "notify_exhausted_now", lambda job, **kw: True)
+        monkeypatch.setattr(S._delivery, "notify_exhausting_now", lambda job, **kw: True)
+        job_id = await _create(max_runs=2, until="2027-03-31 09:00:00")
+        _set_run_count(job_id, 1)
+        monkeypatch.setattr(S, "_now", lambda: datetime(2027, 3, 31, 9, 0, 0))
+        S.CronScheduler()._finish_job(
+            _job(job_id), {"status": "ok"}, "2027-03-31 08:59:00", 7,
+        )
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled"
+        assert fresh["stop_reason"] == L.STOP_MAX_RUNS   # until 含端点 ⇒ 这一秒被允许
+
+
+class TestCombinationMatrix:
+    """§5.5 组合矩阵：两个上限并存时的判定（逐行）· T12."""
+
+    @staticmethod
+    def _job(**over):
+        base = {
+            "id": "j", "status": "active", "max_runs": 5, "run_count": 0,
+            "schedule": "* * * * *", "next_run_at": "2027-01-01 10:00:00",
+            "until": None,
+        }
+        base.update(over)
+        return base
+
+    def test_runs_only_projects_runs(self):
+        view = L.limit_view(self._job(max_runs=3))
+        assert view["runs_remaining"] == 3
+        assert view["estimated_exhaustion_at"] == "2027-01-01 10:02:00"
+        assert view["estimated_stop_at"] == "2027-01-01 10:02:00"
+        assert view["stop_basis"] == "runs"
+        assert view["until"] is None
+
+    def test_persistent_with_until_projects_until(self):
+        view = L.limit_view(self._job(max_runs=None, until="2027-03-31 23:59:59"))
+        assert view["runs_remaining"] is None
+        assert view["estimated_stop_at"] == "2027-03-31 23:59:59"
+        assert view["stop_basis"] == "until"
+
+    def test_both_bounds_earlier_date_wins(self):
+        view = L.limit_view(self._job(max_runs=5, until="2027-01-01 10:01:00"))
+        assert view["estimated_exhaustion_at"] == "2027-01-01 10:04:00"
+        assert view["estimated_stop_at"] == "2027-01-01 10:01:00"
+        assert view["stop_basis"] == "until"
+
+    def test_both_bounds_earlier_runs_wins(self):
+        view = L.limit_view(self._job(max_runs=5, until="2027-01-01 10:09:00"))
+        assert view["estimated_stop_at"] == "2027-01-01 10:04:00"
+        assert view["stop_basis"] == "runs"
+
+    def test_both_bounds_tie_counts_as_runs(self):
+        view = L.limit_view(self._job(max_runs=5, until="2027-01-01 10:04:00"))
+        assert view["estimated_stop_at"] == "2027-01-01 10:04:00"
+        assert view["stop_basis"] == "runs"
+
+    @pytest.mark.parametrize("status", ["disabled", "suspended"])
+    def test_inactive_job_has_no_projection(self, status):
+        view = L.limit_view(self._job(status=status, until="2027-03-31 23:59:59"))
+        assert view["estimated_stop_at"] is None and view["stop_basis"] is None
+        assert view["until"] == "2027-03-31 23:59:59"   # 原始字段照读
+
+    async def test_matrix_runs_reached_within_window(self, monkeypatch):
+        monkeypatch.setattr(S._delivery, "notify_exhausted_now", lambda job, **kw: True)
+        monkeypatch.setattr(S._delivery, "notify_exhausting_now", lambda job, **kw: True)
+        job_id = await _create(max_runs=1, until="2027-03-31 23:59:59")
+        monkeypatch.setattr(S, "_now", lambda: datetime(2027, 1, 1, 9, 0, 0))
+        S.CronScheduler()._finish_job(
+            _job(job_id), {"status": "ok"}, "2027-01-01 09:00:00", 3,
+        )
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == L.STOP_MAX_RUNS
+
+    async def test_matrix_expired_before_runs(self, monkeypatch):
+        monkeypatch.setattr(S._delivery, "notify_expired_now", lambda job, **kw: True)
+        job_id = await _create(max_runs=5, until="2027-03-31 23:59:59")
+        monkeypatch.setattr(S, "_now", lambda: datetime(2027, 4, 1, 0, 0, 1))
+        S.CronScheduler()._finish_job(
+            _job(job_id), {"status": "ok"}, "2027-03-31 23:59:58", 3,
+        )
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == L.STOP_EXPIRED
+
+    async def test_matrix_both_reached_sweep_reports_expired(self, monkeypatch):
+        monkeypatch.setattr(S._delivery, "notify_expired_now", lambda job, **kw: True)
+        job_id = await _create(max_runs=1, until="2027-03-31 23:59:59")
+        _set_run_count(job_id, 1)                     # 次数也已到
+        _never_due(job_id)
+        monkeypatch.setattr(S, "_now", lambda: datetime(2027, 4, 1, 0, 0, 1))
+        r = await S.CronScheduler(owner="host:1").tick()
+        assert r["expired"] == 1
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == L.STOP_EXPIRED
+
+    async def test_matrix_manual_disable_keeps_null_stop_reason(self):
+        job_id = await _create(until="2027-03-31")
+        assert S.set_job_status(job_id, "disabled", changed_by="human:cli")
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and not fresh["stop_reason"]
+
+
+# ── §4.6 通知（旁路 + 幂等）· T14 / T15 / T16 ────────────────────────────
+
+
+class TestExpiredNotice:
+
+    async def test_t14_notice_sent_once_to_owner(self, tmp_path):
+        _set_home(tmp_path)
+        job_id = await _create()
+        _set_until(job_id, "2026-01-02 00:00:00")
+        _never_due(job_id)
+        channel = FakeChannel()
+        sched = S.CronScheduler(owner="host:1", delivery=channel)
+
+        r = await sched.tick()
+        assert r["expired"] == 1
+        await _wait_sent(channel, 1)
+        assert len(channel.sent) == 1
+        sent = channel.sent[0]
+        assert sent["target"] == "feishu:oc_owner"
+        assert sent["status"] == "cancelled"                  # final_status=cancelled
+        assert "到期停用" in sent["title"]
+        assert "stop_reason=expired" in sent["markdown"]
+        assert "until=2026-01-02 00:00:00" in sent["markdown"]
+        assert "run_count=0 max_runs=5" in sent["markdown"]
+        assert sent["fields"]["停止原因 · Stop reason"] == "expired"
+        assert sent["fields"]["时间上限 · until"] == "2026-01-02 00:00:00"
+
+        # 再 tick 一次：任务已 disabled，不重发
+        await sched.tick()
+        await asyncio.sleep(0.02)
+        assert len(channel.sent) == 1
+        # 同一 until 的重复通知也幂等（交付去重键含 subject_marker=limit-expired-<until>）
+        fresh = _job(job_id)
+        await D.notify_expired(
+            fresh, until="2026-01-02 00:00:00", run_count=fresh["run_count"],
+            max_runs=fresh["max_runs"], delivery=channel,
+        )
+        await asyncio.sleep(0.02)
+        assert len(channel.sent) == 1
+
+    async def test_t15_notice_failure_leaves_state_disabled(self, tmp_path):
+        _set_home(tmp_path)
+        job_id = await _create()
+        _set_until(job_id, "2026-01-02 00:00:00")
+        _never_due(job_id)
+        sched = S.CronScheduler(owner="host:1", delivery=BoomChannel())
+        r = await sched.tick()
+        await asyncio.sleep(0.05)
+        assert r["expired"] == 1
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == "expired"
+
+    async def test_t16_no_target_skips_and_logs(self, caplog):
+        job_id = await _create()            # 归属 profile 未配 home_channel
+        _set_until(job_id, "2026-01-02 00:00:00")
+        _never_due(job_id)
+        channel = FakeChannel()
+        with caplog.at_level(logging.INFO, logger="shepherd.cron.delivery"):
+            r = await S.CronScheduler(owner="host:1", delivery=channel).tick()
+            await asyncio.sleep(0.02)
+        assert r["expired"] == 1
+        assert channel.sent == []
+        assert _job(job_id)["stop_reason"] == "expired"
+        assert any("无投递目标" in rec.message for rec in caplog.records)
+
+    def test_notice_body_explains_reason_bound_and_recovery_paths(self):
+        title, body, fields = D.build_expired_notice(
+            {"id": "j1", "name": "n", "owner": CALLER,
+             "last_run_at": "2026-01-01 09:00:00"},
+            until="2026-01-02 00:00:00", run_count=3, max_runs=5,
+        )
+        assert "stop_reason=expired" in body and "2026-01-02 00:00:00" in body
+        assert "3/5" in body
+        assert "shepherd cron renew" in body and "--kind until" in body
+        assert "shepherd cron update" in body and "--until" in body
+        assert "shepherd cron grants" in body
+        assert fields["停止原因 · Stop reason"] == "expired"
+        assert fields["时间上限 · until"] == "2026-01-02 00:00:00"
+
+
+# ── §4.4 人工显式触发不受 until 限制 · T23 ───────────────────────────────
+
+
+class TestRunOnceIgnoresExpiry:
+
+    async def test_t23_run_once_executes_expired_job(self, tmp_path, monkeypatch):
+        _set_home(tmp_path)
+        notified: list[dict] = []
+        monkeypatch.setattr(
+            S._delivery, "notify_expired_now",
+            lambda job, **kw: notified.append(kw) or True,
+        )
+        job_id = await _create(max_runs=5)
+        _set_until(job_id, "2026-01-02 00:00:00")
+        with S._tx() as conn:
+            conn.execute(
+                "UPDATE cron_jobs SET status = 'disabled', stop_reason = ? WHERE id = ?",
+                (L.STOP_EXPIRED, job_id),
+            )
+        sched = S.CronScheduler(owner="host:1")
+        result = await sched.run_job_once(job_id)
+        assert result["status"] == "ok", result
+        assert len(_run_log(job_id)) == 1
+        fresh = _job(job_id)
+        assert fresh["status"] == "disabled" and fresh["stop_reason"] == L.STOP_EXPIRED
+        assert notified == []            # 已停用任务人工触发：不重复发到期通知

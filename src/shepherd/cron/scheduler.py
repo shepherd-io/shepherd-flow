@@ -1018,7 +1018,7 @@ class CronScheduler:
         logger.info("Cron scheduler stopped (owner=%s)", self.lease.owner)
 
     async def tick(self) -> dict[str, Any]:
-        """一个调度周期：取租约 → 清僵尸 → 取到期任务 → 原子占位 → 执行。
+        """一个调度周期：取租约 → 清僵尸 → 到期扫除 → 取到期任务 → 原子占位 → 执行。
 
         未持有租约的实例不查询不执行（多实例排他）。有 ``profile`` 时只执行归属自己的
         到期任务（系统维护任务除外），别家到期的任务计入 ``deferred`` —— 它们留在
@@ -1028,9 +1028,12 @@ class CronScheduler:
             logger.debug(
                 "Cron tick skipped — lease held by %s", self.lease.holder()
             )
-            return {"lease": False, "zombies": 0, "due": 0, "executed": 0}
+            return {"lease": False, "zombies": 0, "expired": 0, "due": 0, "executed": 0}
 
         zombies = self._cleanup_zombies()
+        # 时间上限扫除（#521 §4.2 ①）：在「取到期任务」之前 —— 已过 until 的任务
+        # 先停掉，不再进入执行（逾期槽位不补跑）；不等它下一个槽位。
+        expired = self._expire_jobs(_now())
         executed, due = await self._execute_due_jobs()
         deferred = self._deferred_due_count()
         if deferred:
@@ -1040,11 +1043,11 @@ class CronScheduler:
                 deferred, self.profile,
             )
         logger.info(
-            "Cron tick: due=%d executed=%d zombies=%d deferred=%d lease=%s",
-            due, executed, zombies, deferred, self.lease.owner,
+            "Cron tick: due=%d executed=%d zombies=%d expired=%d deferred=%d lease=%s",
+            due, executed, zombies, expired, deferred, self.lease.owner,
         )
         return {
-            "lease": True, "zombies": zombies, "due": due,
+            "lease": True, "zombies": zombies, "expired": expired, "due": due,
             "executed": executed, "deferred": deferred,
         }
 
@@ -1344,6 +1347,70 @@ class CronScheduler:
             )
             released = cur_job.rowcount == 1
         return repaired or released
+
+    # ── 时间上限到期扫除（#521 §4.2 ①）─────────────────────────
+
+    def _expire_jobs(self, now: datetime | None = None) -> int:
+        """扫除已过 ``until`` 的 active 任务 → ``disabled`` + ``stop_reason='expired'``。
+
+        设计 §4.2 ①（``docs/design/cron-time-bounds.md``）：
+
+        - **不等下一个槽位**：`until=03-31` 的任务在第一个 tick 就被停掉，而不是等到
+          04-01 的槽位才发现（期间 ``cron list`` 里看着还是 active）；
+        - **全局、不按 owner 过滤**（与 :meth:`_cleanup_zombies` 同款：租约是全库唯一的，
+          只有持租约的实例执行；停用不是执行）。被停任务的通知走它自己的投递目标与
+          归属凭据，不越界；
+        - **跳过 ``running_since IS NOT NULL``**（正在跑的那一轮不打断、不抢控制态，
+          跑完由 :meth:`_finish_job` 收尾 —— §4.5）；
+        - 命中一条写一条审计：扫除没有 run 日志，审计行（``field='status'``）是它唯一
+          的痕迹；
+        - 通知挂在**状态迁移**上：条件更新 ``rowcount == 1`` 的那次才是赢家（与
+          :meth:`_finish_job` 的 expired 分支共用「同一 ``until`` 只通知一次」的判据）.
+
+        Returns:
+            本次停用的任务数.
+        """
+        moment = _now() if now is None else now
+        now_str = _fmt(moment)
+        with _tx() as conn:
+            rows = conn.execute(
+                """SELECT * FROM cron_jobs
+                   WHERE status = 'active' AND until IS NOT NULL AND until < ?
+                     AND running_since IS NULL""",
+                (now_str,),
+            ).fetchall()
+        candidates = [dict(r) for r in rows]
+        swept = 0
+        for job in candidates:
+            job_id = str(job["id"])
+            until = str(job.get("until") or "")
+            with _tx() as conn:
+                cur = conn.execute(
+                    """UPDATE cron_jobs
+                       SET status = 'disabled', stop_reason = ?, updated_at = ?
+                       WHERE id = ? AND status = 'active' AND running_since IS NULL
+                         AND until IS NOT NULL AND until < ?""",
+                    (_limits.STOP_EXPIRED, now_str, job_id, now_str),
+                )
+                transitioned = cur.rowcount == 1
+            if not transitioned:
+                continue
+            swept += 1
+            try:
+                record_job_audit(
+                    job_id, changed_by="system:cron", field="status",
+                    old_value="active", new_value="disabled",
+                    reason=f"until reached · 到期停用 until={until}",
+                )
+            except Exception:  # noqa: BLE001 - 审计写入失败不得掀翻扫除
+                logger.exception("Cron job %s 到期审计写入失败 · expire audit failed", job_id)
+            try:
+                self._notify_expired(job, until=until)
+            except Exception:  # noqa: BLE001 - 通知是旁路
+                logger.exception("Cron job %s 到期通知失败 · expiry notice failed", job_id)
+        if swept:
+            logger.info("Cron expired %d job(s) past until · 到期停用", swept)
+        return swept
 
     # ── 执行 ──────────────────────────────────────────────────
 
@@ -1776,13 +1843,19 @@ class CronScheduler:
                 )
 
     def _claim_job(self, job_id: str, started_at: str) -> bool:
-        """原子占位：``running_since IS NULL`` 是唯一成功的条件。"""
+        """原子占位：``running_since IS NULL`` + 未过时间上限是唯一成功的条件。
+
+        时间上限（#521 §4.2 ②）：到期即**占不到位** —— ``until`` 在数据库层原子判定
+        （不靠应用层时序）；**含端点**：恰好落在 ``until`` 那一秒（``until >= now``）
+        的槽位/运行照常放行。``until IS NULL`` 的任务行为逐字不变。
+        """
         with _tx() as conn:
             cur = conn.execute(
                 """UPDATE cron_jobs
                    SET running_since = ?, last_run_at = ?, updated_at = ?
-                   WHERE id = ? AND status = 'active' AND running_since IS NULL""",
-                (started_at, started_at, started_at, job_id),
+                   WHERE id = ? AND status = 'active' AND running_since IS NULL
+                     AND (until IS NULL OR until >= ?)""",
+                (started_at, started_at, started_at, job_id, started_at),
             )
             return cur.rowcount == 1
 
@@ -1830,9 +1903,17 @@ class CronScheduler:
 
         max_runs = job.get("max_runs")
         exhausted = max_runs is not None and run_count >= int(max_runs)
-        if exhausted:
+        # 时间上限（#521 §4.3 先到先停）：先算 expired —— 日期被触达的时刻（``until``）
+        # 严格早于本轮完成时刻 ⇒ 是日期把它停下的；并列（``until == completed_at``）⇒
+        # 次数胜（``until`` 含端点：这一秒的运算是被允许的，是次数把它停下的）。
+        until = str(job.get("until") or "")
+        expired_now = bool(until) and completed_at > until
+        if expired_now:
             control = "disabled"
-            stop_reason: str | None = _limits.STOP_MAX_RUNS
+            stop_reason: str | None = _limits.STOP_EXPIRED
+        elif exhausted:
+            control = "disabled"
+            stop_reason = _limits.STOP_MAX_RUNS
         elif status not in ("ok", "skipped") and fail_count >= self.max_consecutive_failures:
             control = "suspended"
             stop_reason = None
@@ -1909,9 +1990,16 @@ class CronScheduler:
                  completed_at, stop_reason, exhaustion_notified_at, job_id),
             )
 
-        # 额度通知（#120）：耗尽前提醒（只一次）+ 耗尽时通知 —— 走既有交付通道，
-        # 失败只记日志：通知是旁路，不许掀翻任务自身状态。
-        if warn_limit or exhausted:
+        # 到期 / 额度通知（#521 §4.6 / #120）：到期停用通知挂在**状态迁移**上（原本不是
+        # disabled 才发 —— 人工 run-once 对已停用任务不重复通知）；耗尽前提醒 / 耗尽
+        # 通知照旧。走既有交付通道，失败只记日志：通知是旁路，不许掀翻任务自身状态。
+        previously_disabled = str(job.get("status") or "") == "disabled"
+        if expired_now and not previously_disabled:
+            try:
+                self._notify_expired(job, until=until)
+            except Exception:  # noqa: BLE001 - 旁路
+                logger.exception("Cron job %s 到期通知失败 · expiry notice failed", job_id)
+        elif warn_limit or exhausted:
             try:
                 self._notify_execution_limit(
                     job, run_count=run_count, max_runs=max_runs,
@@ -1954,6 +2042,17 @@ class CronScheduler:
                 estimated_exhaustion_at=_limits.estimated_exhaustion_at(fresh),
                 channel=self.delivery,
             )
+
+    def _notify_expired(self, job: dict[str, Any], *, until: str) -> None:
+        """到期停用通知（#521 §4.6）—— 走既有交付通道（与耗尽通知同一条投递链）。"""
+        fresh = get_job(str(job.get("id") or "")) or job
+        _delivery.notify_expired_now(
+            fresh,
+            until=until,
+            run_count=int(fresh.get("run_count") or 0),
+            max_runs=fresh.get("max_runs"),
+            channel=self.delivery,
+        )
 
     # ── 执行体分发（§二 执行体分级）────────────────────────────
 

@@ -864,6 +864,118 @@ def notify_exhausted_now(
         return False
 
 
+# ── 时间上限到期通知（#521 §4.6 · 状态通知）—— 为什么停 / 停在哪一刻 / 怎么继续
+
+
+def _until_action_hint(job_id: str) -> list[str]:
+    """到期后的两条人走的路（推后日期 / 清除上限 —— 都要人批准，智能体不能给自己续期）."""
+    return [
+        "",
+        "续期 / 改期 · Renew（需**人类批准**，智能体不能给自己续期）:",
+        f"  `shepherd cron renew {job_id} --kind until --until <更晚的日期> --reason \"…\"`",
+        f"  `shepherd cron update {job_id} --until <更晚的日期> --reason \"…\"`",
+        f"审批轨迹 · Approval trail: `shepherd cron grants {job_id}`",
+    ]
+
+
+def build_expired_notice(
+    job: dict[str, Any], *, until: str, run_count: int, max_runs: Any
+) -> tuple[str, str, dict]:
+    """到期停用通知 —— 说明**为什么停**（``stop_reason=expired``）、**停在哪一刻**（``until``）、
+    **已执行多少**（``run_count/max_runs``），并给出两条人走的路。"""
+    job_id = str(job.get("id") or "")
+    title = f"⌛ 定时任务到期停用 · Cron job stopped: time bound reached — {job_id}"
+    runs_txt = f"{run_count}/{max_runs if max_runs is not None else '-'}"
+    lines = [
+        f"任务 · Job: `{job_id}` {job.get('name')}",
+        f"归属 · Owner: `{job.get('owner')}`",
+        f"时间上限 · until: {until}",
+        f"已执行 / 上限 · Runs: {runs_txt}",
+        "控制态 · Control state: `disabled`",
+        "停止原因 · Stop reason: `expired`（时间上限到期 · `stop_reason=expired`）",
+        f"上一轮 · Last run: {job.get('last_run_at') or '-'}",
+        "",
+        "任务**已停用**，不再自动触发；任务 id、累计执行次数、运行历史与审批轨迹全部保留。",
+        "这是一条**状态通知**：它说明为什么停了 —— 到期是授权窗口关闭，不是失败、不是被删。",
+    ]
+    lines += _until_action_hint(job_id)
+    fields = {
+        "任务 · Job": job_id,
+        "归属 · Owner": str(job.get("owner")),
+        "时间上限 · until": until,
+        "已执行 / 上限 · Runs": runs_txt,
+        "控制态 · State": "disabled",
+        "停止原因 · Stop reason": "expired",
+    }
+    return title, "\n".join(lines), fields
+
+
+async def notify_expired(
+    job: dict[str, Any],
+    *,
+    until: str,
+    run_count: int,
+    max_runs: Any,
+    delivery: CronDelivery | None = None,
+) -> DeliveryResult:
+    """到期停用通知 —— 走既有统一交付入口（``_hub_deliver``）."""
+    title, markdown, fields = build_expired_notice(
+        job, until=until, run_count=run_count, max_runs=max_runs
+    )
+    dl, _target, _err = await _hub_deliver(
+        job,
+        title=title,
+        markdown=markdown,
+        fields=fields,
+        status="expired",
+        final_status="cancelled",
+        summary=(
+            f"定时任务 {job.get('id')} 时间上限到期并停用（stop_reason=expired, until={until}）"
+            " · time bound reached"
+        ),
+        detail=f"until={until} run_count={run_count} max_runs={max_runs}",
+        subject_marker=f"limit-expired-{until}",
+        channel=delivery,
+    )
+    return dl
+
+
+def notify_expired_now(
+    job: dict[str, Any],
+    *,
+    until: str,
+    run_count: int,
+    max_runs: Any,
+    channel: CronDelivery | None = None,
+) -> bool:
+    """同步上下文里的到期停用通知（有事件循环 → 调度任务；无 → ``asyncio.run``）."""
+    async def _run() -> DeliveryResult:
+        return await notify_expired(
+            job, until=until, run_count=run_count, max_runs=max_runs, delivery=channel,
+        )
+
+    target, target_error = resolve_delivery_target(job)
+    if not target:
+        logger.info(
+            "到期通知无投递目标，跳过 · expiry notice skipped (no target): job=%s (%s)",
+            job.get("id"), target_error,
+        )
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    try:
+        if loop is not None:
+            loop.create_task(_run())
+        else:
+            asyncio.run(_run())
+        return True
+    except Exception as exc:  # noqa: BLE001 - 通知失败不影响任务状态
+        logger.warning("到期通知投递失败 · expiry notice failed: %s", exc)
+        return False
+
+
 def _result_body(job: dict[str, Any], result: dict[str, Any]) -> str:
     lines = [
         f"任务 · Job: `{job.get('id')}` {job.get('name')}",
