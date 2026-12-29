@@ -241,7 +241,7 @@ F4 / F5 / F6）：
 - 顺序不变：`connected` / `protocol_status` → 控制帧与未知事件 → 形状校验 →
   `is_self_sender` → 收据 → 路由。self-echo 判据仍在收据之前、仍在合法消息上判定。
 
-### 3.10 中断回合的收尾补投：声明的持久 outbox（#306）
+### 3.10 中断回合的收尾补投：声明的持久 outbox（#306 · 0.8.1 已落地）
 
 **问题**：声明状态在 `flute_closure.py` 的模块级 dict 里（进程内、回合级）。
 回合边界（唯一写者 `write_declared_closures`）还没跑，进程就被 SIGTERM / 硬杀 ⇒

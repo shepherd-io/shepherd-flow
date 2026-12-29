@@ -770,6 +770,19 @@ maintainer；body 白名单六字段，未知字段 400 `unknown_body_field`，�
   `previous_status` / `from` / `to` / `revoked_claims` / `authz_action`，拒绝另带
   `evidence`）。
 
+**指派变化跟随四态（0.8.1 · #539 · 已落地）** —— `reassign` / `dispatch` / `decline`
+原先只改「现在归谁」，任务刚派到人仍是 `open`，与 Task 四态规则（`open` + assignee ⇒
+`assigned`）和 `create_task()` 矛盾，且当时没有别的路进 `assigned`：
+
+- `reassign` / `dispatch` 给出非空 `to_uid`：`open` ⇒ `assigned`；把同一个人再派一次不再
+  是 no-op —— 同时把遗留 `open` + assignee 行治好。
+- 撤回（`reassign` 传 `to_uid=""`）与 `decline`：`assigned` ⇒ `open`（回到可领取）。
+- `in_progress` / `resolved` / 终态不动（仍由 claim / release / verdict 推）；claim /
+  release / verdict 的语义与权限逐字不变。
+- 文档 / 契约同步：`docs/api/接入指南.md` §7、`docs/contracts/api-v1.yaml` 的
+  `reassign` / `decline` 描述；测试：`tests/test_api_decline_write.py`、
+  `tests/test_api_ops_write.py`、`tests/test_flow_commands.py`。
+
 **项目开关 `auto_resolve_on_last_task`**（默认 **ON**；`projects` 列 INTEGER NOT NULL
 DEFAULT 1，`task-settings` 第五字段）：
 
