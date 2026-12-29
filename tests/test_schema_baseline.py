@@ -116,7 +116,10 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # ⚠️ 契约变更（0.8.3 · #434 M1 · 迁移 075）：075_gate_late_verdicts.sql 为
     # `issue_gate_results` 加 verdict_origin（gate | late，默认 gate = 老行仍是真实门禁
     # 结论）；纯加列、零回填 ⇒ latest 74 → 75。基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 75  # 075_gate_late_verdicts.sql
+    # ⚠️ 契约变更（0.8.3 · #537 M1 · 迁移 076）：076_user_profiles_origin.sql 为
+    # `user_profiles` 加 origin（builder | legacy | manual，默认 legacy = 老行只读）；
+    # 纯加列、零回填、零新表 ⇒ latest 75 → 76。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 76  # 076_user_profiles_origin.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():

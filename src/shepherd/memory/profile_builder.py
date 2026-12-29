@@ -94,21 +94,43 @@ class ProfileBuilder:
         traits = await builder.build_or_update("ou_xxx", "<agent-profile>")
     """
 
-    def __init__(self, llm_callable: Callable, backend: MemoryBackend):
+    def __init__(self, llm_callable: Callable | None, backend: MemoryBackend):
         self._llm = llm_callable
         self.backend = backend
+        #: 最近一次 build_or_update 的失败原因（成功 / 无变化 ⇒ None）。
+        #: 读路径（get_profile_injection）不需要 LLM，构建方据它区分「失败」与「没产出」。
+        self.last_error: str | None = None
 
     async def build_or_update(
         self,
         user_id: str,
         agent_profile: str,
     ) -> list[str]:
-        """扫描 memories 表新记忆 → LLM 归纳 → 写入 user_profiles。
+        """扫描 user×profile 的用户记忆 → LLM 归纳 → upsert ``user_profiles``。
 
-        Returns 新创建或更新的 trait_key 列表。
+        读源头（docs/design/session-and-memory.md §4.8）：
+        - **只读** ``scope='user'`` + 同 ``user_id`` + 同 ``agent_profile`` + active +
+          ``category<>'signal'`` 的记忆；
+        - 不读 ``scope='agent'`` 的 Agent 自身记忆，不跨 user、不跨 profile。
+
+        写入：
+        - ``agent_facet`` 用 upsert（``ON CONFLICT … DO UPDATE``），**只更新
+          ``origin='builder'`` 的行**；legacy / manual 行只读保留、不覆盖、不删除；
+        - 事务写入；返回**实际写入**的 trait_key 列表；失败写 warning + 记
+          :attr:`last_error` 并返回 ``[]``（不谎报成功）。
         """
-        # 1. 获取用户的所有 active 记忆
-        memories = await self.backend.export(user_id)
+        self.last_error = None
+        if not self._llm:
+            self.last_error = "no LLM callable injected"
+            return []
+
+        # 1. 只取该 user × 该 profile 的用户记忆（不读自身记忆 / 不跨 user / 不跨 profile）
+        memories = await self.backend.export(
+            user_id,
+            scope="user",
+            agent_profile=agent_profile,
+            exclude_category="signal",
+        )
         if not memories:
             return []
 
@@ -124,6 +146,7 @@ class ProfileBuilder:
                 system="你是用户画像分析引擎。只输出有证据支持的结论。",
             )
         except Exception as exc:
+            self.last_error = f"LLM call failed: {type(exc).__name__}: {exc}"
             logger.warning("ProfileBuilder LLM call failed: %s", exc)
             return []
 
@@ -132,31 +155,69 @@ class ProfileBuilder:
         if not traits:
             return []
 
-        # 5. 写入 user_profiles
-        written: list[str] = []
+        # 5. 事务 upsert user_profiles（只动 origin='builder' 的行）
+        return self._upsert_traits(user_id, agent_profile, traits)
+
+    def _upsert_traits(
+        self, user_id: str, agent_profile: str, traits: list[ProfileTrait],
+    ) -> list[str]:
+        """在单个事务里 upsert ``agent_facet`` 行；返回实际写入的 trait_key。
+
+        - 冲突目标必须带部分唯一索引的谓词（``WHERE layer = 'agent_facet'``），
+          否则 SQLite 匹配不到 ``idx_up_unique``；
+        - ``DO UPDATE … WHERE user_profiles.origin = 'builder'`` 是第二道防线：
+          即便漏了前置判读，legacy / manual 行也不会被覆盖；
+        - 任何一步失败 ⇒ 事务整体回滚、返回 ``[]``、``last_error`` 记录原因。
+        """
         import sqlite3
 
+        written: list[str] = []
         conn = sqlite3.connect(self.backend.db_path)
         try:
-            for t in traits:
-                conn.execute(
-                    """INSERT INTO user_profiles
-                       (user_id, layer, agent_profile, trait_key, trait_value,
-                        confidence, evidence_ids)
-                       VALUES (?, 'agent_facet', ?, ?, ?, ?, ?)""",
-                    (
-                        user_id,
-                        agent_profile,
-                        t.trait_key,
-                        t.trait_value,
-                        t.confidence,
-                        json.dumps(t.evidence_ids),
-                    ),
-                )
-                written.append(t.trait_key)
-            conn.commit()
+            with conn:  # 事务：全成或全回滚
+                for t in traits:
+                    existing = conn.execute(
+                        """SELECT origin FROM user_profiles
+                           WHERE user_id = ? AND layer = 'agent_facet'
+                             AND agent_profile = ? AND trait_key = ?""",
+                        (user_id, agent_profile, t.trait_key),
+                    ).fetchone()
+                    if existing is not None and (existing[0] or "legacy") != "builder":
+                        logger.info(
+                            "ProfileBuilder 跳过非 builder 行 · skip trait_key=%s "
+                            "(user=%s, profile=%s, origin=%s)",
+                            t.trait_key, user_id, agent_profile, existing[0],
+                        )
+                        continue
+                    conn.execute(
+                        """INSERT INTO user_profiles
+                           (user_id, layer, agent_profile, trait_key, trait_value,
+                            confidence, evidence_ids, origin, updated_at)
+                           VALUES (?, 'agent_facet', ?, ?, ?, ?, ?, 'builder',
+                                   datetime('now', 'localtime'))
+                           ON CONFLICT (user_id, layer, agent_profile, trait_key)
+                           WHERE layer = 'agent_facet'
+                           DO UPDATE SET
+                               trait_value = excluded.trait_value,
+                               confidence = excluded.confidence,
+                               evidence_ids = excluded.evidence_ids,
+                               origin = 'builder',
+                               updated_at = datetime('now', 'localtime')
+                           WHERE user_profiles.origin = 'builder'""",
+                        (
+                            user_id,
+                            agent_profile,
+                            t.trait_key,
+                            t.trait_value,
+                            t.confidence,
+                            json.dumps(t.evidence_ids),
+                        ),
+                    )
+                    written.append(t.trait_key)
         except Exception as exc:
+            self.last_error = f"DB write failed: {type(exc).__name__}: {exc}"
             logger.warning("ProfileBuilder DB write failed: %s", exc)
+            return []
         finally:
             conn.close()
 
@@ -323,7 +384,11 @@ class ProfileCurator:
         return result
 
     def _check_upgrade(self, user_id: str) -> list[dict]:
-        """检测可升级到共享层的 traits（≥2 切面有 same trait）。"""
+        """检测可升级到共享层的 traits（同一 user 内 ≥2 切面有 same trait）。
+
+        只统计 / 只删除 ``origin='builder'`` 的切面行：legacy / manual 行只读保留
+        （#537 纪律：写路径只动 builder 产出的行），也不参与「共识」计数。
+        """
         import sqlite3
 
         conn = sqlite3.connect(self.backend.db_path)
@@ -333,6 +398,7 @@ class ProfileCurator:
                 """SELECT trait_key, trait_value, COUNT(DISTINCT agent_profile) as cnt
                    FROM user_profiles
                    WHERE user_id = ? AND layer = 'agent_facet'
+                     AND origin = 'builder'
                    GROUP BY trait_key, trait_value
                    HAVING cnt >= ?""",
                 (user_id, self.upgrade_threshold),
@@ -341,18 +407,19 @@ class ProfileCurator:
             upgraded: list[dict] = []
             for row in rows:
                 key, value, cnt = row["trait_key"], row["trait_value"], row["cnt"]
-                # 升级：删除 agent_facet 条目，写入 shared 条目
+                # 升级：删除 builder 的 agent_facet 条目，写入 shared 条目
                 conn.execute(
                     """DELETE FROM user_profiles
                        WHERE user_id = ? AND layer = 'agent_facet'
+                         AND origin = 'builder'
                          AND trait_key = ? AND trait_value = ?""",
                     (user_id, key, value),
                 )
                 conn.execute(
                     """INSERT OR REPLACE INTO user_profiles
                        (user_id, layer, agent_profile, trait_key, trait_value,
-                        confidence, evidence_ids, updated_at)
-                       VALUES (?, 'shared', NULL, ?, ?, 0.8, '[]',
+                        confidence, evidence_ids, origin, updated_at)
+                       VALUES (?, 'shared', NULL, ?, ?, 0.8, '[]', 'builder',
                                datetime('now', 'localtime'))""",
                     (user_id, key, value),
                 )
@@ -364,7 +431,10 @@ class ProfileCurator:
             conn.close()
 
     def _check_downgrade(self, user_id: str) -> list[dict]:
-        """检测共享层中 stale 的 traits（90天仅1切面有新证据 → 降级）。"""
+        """检测共享层中 stale 的 traits（90天仅 <2 切面有新证据 → 降级删除）。
+
+        只降级 ``origin='builder'`` 的 shared 行；legacy / manual 行只读保留。
+        """
         import sqlite3
 
         conn = sqlite3.connect(self.backend.db_path)
@@ -373,6 +443,7 @@ class ProfileCurator:
             rows = conn.execute(
                 """SELECT * FROM user_profiles
                    WHERE user_id = ? AND layer = 'shared'
+                     AND origin = 'builder'
                      AND (julianday('now') - julianday(updated_at)) > ?""",
                 (user_id, self.downgrade_days),
             ).fetchall()
@@ -387,6 +458,7 @@ class ProfileCurator:
                     """SELECT COUNT(DISTINCT agent_profile) as cnt
                        FROM user_profiles
                        WHERE user_id = ? AND layer = 'agent_facet'
+                         AND origin = 'builder'
                          AND trait_key = ?
                          AND (julianday('now') - julianday(updated_at)) <= ?""",
                     (user_id, key, self.downgrade_days),

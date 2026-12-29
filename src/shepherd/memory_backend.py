@@ -63,7 +63,7 @@ class MemoryRecord:
     decay_stopped_at: Optional[str] = None
     confirmed_by_user: bool = False
     confirmed_at: Optional[str] = None
-    is_shared: bool = False         # 跨 Agent 去重检测标记
+    is_shared: bool = False         # 流程来源的共享标记（gate.extract_process 写入；共享长期 = tier='long_term' AND is_shared=1）
     challenged: bool = False        # 矛盾检测标记
     id: Optional[int] = None
     created_at: str = ""
@@ -144,8 +144,15 @@ class MemoryBackend(ABC):
         ...
 
     @abstractmethod
-    async def export(self, user_id: Optional[str] = None) -> list[MemoryRecord]:
-        """批量导出 active 记忆。"""
+    async def export(
+        self,
+        user_id: str | None = None,
+        *,
+        scope: str | None = None,
+        agent_profile: str | None = None,
+        exclude_category: str | None = None,
+    ) -> list[MemoryRecord]:
+        """批量导出 active 记忆（可选按 scope / agent_profile / category 收窄）。"""
         ...
 
     @abstractmethod
@@ -297,11 +304,6 @@ class MemoryBackend(ABC):
         ...
 
     @abstractmethod
-    async def mark_shared(self, record_id: int) -> None:
-        """标记记忆为 is_shared=1（跨 Agent 去重检测到）。"""
-        ...
-
-    @abstractmethod
     async def confirm_memory(self, record_id: int) -> None:
         """人工确认记忆：晋升为长期记忆并锁定衰减。
 
@@ -438,6 +440,18 @@ class ImprintBackend(MemoryBackend):
                     created_at          TEXT DEFAULT (datetime('now', 'localtime'))
                 )
             """)
+            # ── user_profiles.origin 幂等补列（迁移 076 的运行期同构副本）──
+            # 建表由 002 负责（memory 载体基线内），补列由这里负责：生产 memory.db
+            # 的账本停在载体基线 015，运行期不回跑 076 ⇒ 由这里按 PRAGMA 判列补齐，
+            # 与 migrations/076_user_profiles_origin.sql 列名 / 默认值逐字一致。
+            up_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(user_profiles)")
+            }
+            if up_columns and "origin" not in up_columns:
+                conn.execute(
+                    "ALTER TABLE user_profiles "
+                    "ADD COLUMN origin TEXT NOT NULL DEFAULT 'legacy'"
+                )
             # 老库的自愈补列 · Self-heal the missing column on pre-existing tables.
             # 旧版本方法的 DDL 没有 archived_at，而 015 的 idx_ma_agent / idx_ma_user
             # 挂在它上面 ⇒ 「有账本 ⇒ 运行期不跑迁移」的库（生产形态）只能靠这里补。
@@ -768,22 +782,40 @@ class ImprintBackend(MemoryBackend):
             by_category={r["category"]: r["cnt"] for r in by_cat_rows},
         )
 
-    async def export(self, user_id: Optional[str] = None) -> list[MemoryRecord]:
-        """批量导出 active 记忆。"""
+    async def export(
+        self,
+        user_id: str | None = None,
+        *,
+        scope: str | None = None,
+        agent_profile: str | None = None,
+        exclude_category: str | None = None,
+    ) -> list[MemoryRecord]:
+        """批量导出 active 记忆（可选按 scope / agent_profile / category 收窄）。
+
+        缺省行为与历史一致：只按 ``user_id`` 过滤（``None`` / 空串 ⇒ 不按用户过滤）。
+        画像构建（``ProfileBuilder``）用 ``scope="user"`` + ``agent_profile`` +
+        ``exclude_category="signal"`` 收窄到「同一 user × 同一 profile 的用户记忆」。
+        """
+        clauses = ["status = 'active'"]
+        params: list = []
+        if user_id:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        if scope is not None:
+            clauses.append("scope = ?")
+            params.append(scope)
+        if agent_profile is not None:
+            clauses.append("agent_profile = ?")
+            params.append(agent_profile)
+        if exclude_category is not None:
+            clauses.append("category <> ?")
+            params.append(exclude_category)
+        where = " AND ".join(clauses)
         with self._connect() as conn:
-            if user_id:
-                rows = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE user_id = ? AND status = 'active'
-                       ORDER BY updated_at DESC""",
-                    (user_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """SELECT * FROM memories
-                       WHERE status = 'active'
-                       ORDER BY updated_at DESC"""
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM memories WHERE {where} ORDER BY updated_at DESC",
+                params,
+            ).fetchall()
         return self._rows_to_records(rows)
 
     async def update_evidence(
@@ -1197,16 +1229,6 @@ class ImprintBackend(MemoryBackend):
                 ),
             )
             conn.execute("DELETE FROM memories WHERE id = ?", (record_id,))
-            conn.commit()
-
-    async def mark_shared(self, record_id: int) -> None:
-        """标记记忆为 is_shared=1。"""
-        now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE memories SET is_shared = 1, updated_at = ? WHERE id = ?",
-                (now, record_id),
-            )
             conn.commit()
 
     async def confirm_memory(self, record_id: int) -> None:

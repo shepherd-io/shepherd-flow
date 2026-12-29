@@ -401,6 +401,21 @@ DEFAULT_CONFIG: dict = {
             "group_user": 3,
             "group_agent": 3,
         },
+        # ── 用户画像 · User profile（#537 M1）──
+        # 依据：docs/design/session-and-memory.md §4.8。
+        # 周整理（MemoryCurator）在记忆整理之后跑一个画像阶段：为「本周有变化的
+        #   (user_id, agent_profile)」重建画像（ProfileBuilder 读该 user × 该 profile
+        #   的 scope='user' 记忆 → LLM 归纳 → upsert user_profiles），再按同一 user
+        #   做 shared 升级 / 90 天降级（ProfileCurator）。
+        # 消费方：memory/curator.py::_run_profile_stage 每轮经 load_feature_flag /
+        #   load_config_value 读 ⇒ 改配置即时生效（不重启）。
+        "profile": {
+            # 总开关（默认开）。关 ⇒ 周整理不跑画像阶段；注入读路径与既有数据不变。
+            "enabled": True,
+            # 每轮周整理里 (user_id, agent_profile) 的 LLM 归纳调用上限（成本护栏）：
+            # 0 = 不调用；默认 3 ⇒ 每轮最多 3 个 user×profile 调 LLM。
+            "max_llm_calls": 3,
+        },
     },
     # ── 业务线成长闭环 · Business-line growth loop ──
     # 归因分析器（采集 → 归因 → 建议 → 人工确认 → 回写 → 验证 的第 ②③⑥ 步）。
