@@ -19,8 +19,11 @@
 > 0.6.0 的 `#407` 设计（迁移 062 的数据模型，见
 > [迁移基线](migration-baseline.md) 与 `docs/releases/v0.6.0.md`）。
 >
-> 状态：**设计定稿（docs-only）** —— 本文只拍板，不改代码、契约与迁移；实现拆 M1 / M2
-> （§八），测试清单见 §九，验收见 §十。
+> 状态：**已落地（0.8.2 · M1 / M2）** —— 设计于 0.8.2 拍板并沉淀为本文；M1
+> （`POST /v1/workflow/policies/{policyKey}/clone` + `shepherd workflow policy clone`）与
+> M2（`POST /v1/workflow/policies/{policyKey}/rebind-issues` + `shepherd workflow policy
+> rebind-issues`）均已合入，契约 196 → **199** 个操作（含 #541 的拒绝审计读面）。
+> 测试清单见 §九，验收见 §十。
 
 ---
 

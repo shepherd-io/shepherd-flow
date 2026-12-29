@@ -16,7 +16,7 @@
 > [flow-phase-graph](flow-phase-graph.md)（`blocked` 派生态的先例）、[api-deploy.md](../api-deploy.md)、
 > [API 接入指南](../api/接入指南.md)。
 >
-> 状态：**设计定稿（docs-only）** —— 本文只评估与拍板，不改代码、契约与迁移；实现拆解见 §六，测试清单见 §五。
+> 状态：**已落地（0.8.2 · #540 卡 A / 卡 B + #541 卡 C）** —— 设计于 0.8.2 拍板并沉淀为本文；flow 迁移 **073**（`assigned` 投影态 + 两条策略边 + 两份回填）、`api_audit.db` 的 `api_rejections` 拒绝账本与其读面 / CLI / 契约（196 → 199 个操作）均已合入（#540 落地记录见 §八）。测试清单见 §五。
 
 ---
 
