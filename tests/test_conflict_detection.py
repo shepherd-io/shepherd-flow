@@ -144,13 +144,33 @@ def test_resolve_source_reliability():
 
 
 def test_resolve_keep_old_default():
-    """Rule 3: insufficient evidence → keep old, flag contradiction."""
+    """旧条来源档位更高 ⇒ keep_old，不标矛盾（0.8.3 契约变更：见下）。
+
+    ⚠️ 契约变更（0.8.3 · #536）：旧版 Rule 3 把「旧条来源更高」与「平票」合并成同一个
+    ``keep_old + flag_contradiction=True`` 分支；设计定稿要求「仍相同（平票）才标矛盾」，
+    所以拆成 Rule 3（旧条来源更高 ⇒ 旧条胜，flag=False）与 Rule 4（平票 ⇒ flag=True）。
+    平票分支见 ``test_resolve_tie_flags_contradiction``。
+    """
     resolver = ConflictResolver()
     old = _record(predicate="lang", object="Python", confidence=0.7, source="stated")
     new = _record(predicate="lang", object="Rust", confidence=0.6, source="observed")
     conflict = Conflict(predicate="lang", old=old, new=new)
     resolution = resolver.resolve(conflict)
     assert resolution.action == "keep_old"
+    assert resolution.winner is old
+    assert resolution.flag_contradiction is False
+    assert resolution.reason.startswith("old_source_reliability")
+
+
+def test_resolve_tie_flags_contradiction():
+    """Rule 4：置信度差 ≤ 0.3 且来源档位相同（平票）⇒ 保留旧条 + 标矛盾。"""
+    resolver = ConflictResolver()
+    old = _record(predicate="lang", object="Python", confidence=0.7, source="stated")
+    new = _record(predicate="lang", object="Rust", confidence=0.65, source="stated")
+    conflict = Conflict(predicate="lang", old=old, new=new)
+    resolution = resolver.resolve(conflict)
+    assert resolution.action == "keep_old"
+    assert resolution.winner is old
     assert resolution.flag_contradiction is True
     assert resolution.reason == "insufficient_evidence"
 
@@ -185,12 +205,19 @@ async def test_apply_replace_archives_loser(backend):
 
 @pytest.mark.asyncio
 async def test_apply_keep_old_flags_contradiction(backend):
-    """keep_old + flag_contradiction sets the flag on loser."""
+    """旧条胜（含平票）：新条归档 + superseded_by=旧条 id + contradiction_flag=1。
+
+    ⚠️ 契约变更（0.8.3 · #536）：旧版 ``keep_old`` 只打矛盾标记、不归档落后条；
+    设计定稿要求「旧条保持 active，新条落库后 archived + superseded_by=旧条 id
+    （平票时 contradiction_flag=1）」，且禁止 ``superseded_by=0`` ⇒ winner 必须是
+    已落库的真实行（本用例原先用 ``id=100`` 的悬空 id，现在会撞外键约束）。
+    """
+    old_id = await backend.store(_record(predicate="lang", object="Python"))
     new_id = await backend.store(_record(predicate="lang", object="Rust"))
 
     resolution = Resolution(
         action="keep_old",
-        winner=_record(predicate="lang", object="Python", id=100),
+        winner=_record(predicate="lang", object="Python", id=old_id),
         loser_id=new_id,
         reason="insufficient_evidence",
         flag_contradiction=True,
@@ -201,7 +228,14 @@ async def test_apply_keep_old_flags_contradiction(backend):
     # Verify contradiction_flag was set on loser
     with backend._connect() as conn:
         row = conn.execute(
-            "SELECT contradiction_flag FROM memories WHERE id = ?", (new_id,)
+            "SELECT status, contradiction_flag, superseded_by FROM memories WHERE id = ?",
+            (new_id,),
         ).fetchone()
         assert row is not None
         assert row["contradiction_flag"] == 1
+        assert row["status"] == "archived"
+        assert row["superseded_by"] == old_id
+        old_row = conn.execute(
+            "SELECT status FROM memories WHERE id = ?", (old_id,)
+        ).fetchone()
+        assert old_row["status"] == "active"

@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Optional
 
-from ..memory_backend import MemoryBackend, MemoryRecord
+from ..learning.conflict_detector import ConflictDetector, ConflictResolver
+from ..memory_backend import MemoryBackend, MemoryRecord, norm
 from .prefilter import ImprintPrefilter, PrefilterDecision
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,10 @@ class GateResult:
     low_confidence: int = 0                   # 低置信度被拦掉条数
     malformed: int = 0                        # 解析不合法被丢弃条数
     truncated: int = 0                        # 被 max_candidates 截断条数
+    # ── 写入前比对（归一化去重 + 冲突仲裁）· Pre-write arbitration ──
+    conflicts: int = 0                        # 进入冲突裁决的候选条数（同 profile、同 predicate 不同 object）
+    superseded: int = 0                       # 被归档并写 superseded_by 的条数（新败 / 旧败都算）
+    cross_profile_conflicts: int = 0          # 跨 profile 分歧条数（**只报告**，不自动改别人的记忆）
 
 
 class MemoryGate:
@@ -115,6 +120,9 @@ class MemoryGate:
         # 规则前置筛：不给就建一个默认（开）；prefilter_enabled=False 则不调用
         self.prefilter = prefilter if prefilter is not None else ImprintPrefilter()
         self.prefilter_enabled = bool(prefilter_enabled)
+        # 写入前比对：判断逻辑只在 ConflictDetector / ConflictResolver 里（不在这里再写第二份）
+        self._detector = ConflictDetector(backend)
+        self._resolver = ConflictResolver(backend)
 
     @classmethod
     def from_profile_config(
@@ -233,52 +241,28 @@ class MemoryGate:
         # filtered = 真正被拦掉的条数（低置信 + 格式不合法）
         result.filtered = result.low_confidence + result.malformed
 
-        # 5. 去重 + 写入
+        # 5. 去重 + 冲突仲裁 + 写入（归一化比对；docs/design/memory-retrieval-governance.md §3.4.2）
         kept = candidates[: self.max_candidates]
         result.truncated = max(0, len(candidates) - len(kept))
-        stored = 0
-        dupes = 0
+        # 一次性取该用户的全部 active 行（跨 profile 也要 —— 跨 profile 分歧只报告）
+        rows = await self.backend.list_active(scope="user", user_id=user_id)
         for c in kept:
-            # 精确重复检查：分别搜索 predicate 和 object
-            pred_matches = await self.backend.search(
-                c.predicate, user_id=user_id, limit=5
-            )
-            is_duplicate = any(
-                e.predicate == c.predicate and e.object == c.object
-                for e in pred_matches
-            )
-            if is_duplicate:
-                # 递增 evidence_count
-                await self.backend.update_evidence(
-                    predicate=c.predicate,
-                    object=c.object,
-                    user_id=user_id,
-                )
-                dupes += 1
-                continue
-
-            # 新记录写入
-            record = MemoryRecord(
-                scope="user",
+            await self._write_candidate(
+                c,
+                profile_id=profile_id,
                 user_id=user_id,
-                agent_profile=profile_id,
-                category=c.category,
-                predicate=c.predicate,
-                object=c.object,
-                confidence=c.confidence,
-                source=c.source,
+                rows=rows,
+                result=result,
             )
-            await self.backend.store(record)
-            stored += 1
-
-        result.stored = stored
-        result.duplicates = dupes
+        stored = result.stored
+        dupes = result.duplicates
 
         # 状态输出：记忆提取结果（filtered/truncated 均为真实计数）
         if candidates or result.filtered or result.truncated:
             print(
                 f"[memory] 💾 提取 {len(candidates)} 条候选记忆 → "
-                f"写入 {stored}, 重复 {dupes}, 过滤 {result.filtered} "
+                f"写入 {stored}, 重复 {dupes}, 冲突 {result.conflicts}"
+                f"（归档 {result.superseded}）, 过滤 {result.filtered} "
                 f"（低置信 {result.low_confidence} + 格式 {result.malformed}）"
                 f", 截断 {result.truncated}",
                 file=sys.stderr, flush=True,
@@ -367,54 +351,149 @@ class MemoryGate:
 
         result.candidates = candidates
 
-        # 写入记忆（去重检查）
-        stored = 0
-        dupes = 0
+        # 写入记忆（归一化去重 + 冲突仲裁；流程记忆带 tier/decay/is_shared 契约）
+        rows = await self.backend.list_active(scope="user", user_id=user_id)
+        extra = {
+            "tier": "short_term",
+            "decay_started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "is_shared": True,
+        }
         for c in candidates:
-            pred_matches = await self.backend.search(
-                c.predicate, user_id=user_id, limit=3
-            )
-            is_duplicate = any(
-                e.predicate == c.predicate and e.object == c.object
-                for e in pred_matches
-            )
-            if is_duplicate:
-                await self.backend.update_evidence(
-                    predicate=c.predicate,
-                    object=c.object,
-                    user_id=user_id,
-                )
-                dupes += 1
-                continue
-
-            record = MemoryRecord(
-                scope="user",
+            await self._write_candidate(
+                c,
+                profile_id=profile_id,
                 user_id=user_id,
-                agent_profile=profile_id,
-                category=c.category,
-                predicate=c.predicate,
-                object=c.object,
-                confidence=c.confidence,
-                source=c.source,
-                tier="short_term",
-                decay_started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                rows=rows,
+                result=result,
+                extra=extra,
             )
-            # 流程记忆标记为共享
-            record.is_shared = True
-            await self.backend.store(record)
-            stored += 1
-
-        result.stored = stored
-        result.duplicates = dupes
+        stored = result.stored
+        dupes = result.duplicates
 
         if candidates:
             print(
                 f"[memory:process] 从流程 '{process_name}' 提取 {len(candidates)} 条 → "
-                f"写入 {stored}, 重复 {dupes}",
+                f"写入 {stored}, 重复 {dupes}, 冲突 {result.conflicts}"
+                f"（归档 {result.superseded}）",
                 file=sys.stderr, flush=True,
             )
 
         return result
+
+    # ── 写入前比对：归一化去重 + 同 profile 冲突仲裁 ──────────────
+
+    async def _write_candidate(
+        self,
+        candidate: GateCandidate,
+        *,
+        profile_id: str,
+        user_id: str,
+        rows: list[MemoryRecord],
+        result: GateResult,
+        extra: Optional[dict[str, Any]] = None,
+    ) -> str:
+        """写入一条候选：归一化判重 → 同 profile 冲突仲裁 → 落库。返回 outcome 标签。
+
+        ``rows`` 是 ``list_active(scope='user', user_id=...)`` 一次性取来的全部 active 行
+        （**含其他 profile**，跨 profile 只报告）。比较键一律走 ``norm``（strip + casefold +
+        空白折叠），**只用于比较，不改写落库原文**。
+
+        - 归一化后 ``(predicate, object)`` 都相等 ⇒ 重复：按命中行 id ``update_evidence_by_id``
+          （库里原文可能与候选大小写 / 空白不同 ⇒ 精确 UPDATE 会打空），衰减钟重置，不新增行。
+        - ``predicate`` 相等但 ``object`` 不同 ⇒ 冲突：交给 ``ConflictDetector`` 判定、
+          ``ConflictResolver`` 裁决（confidence 差 > 0.3 高者胜；否则 ``SOURCE_RANK``；
+          仍相同保留旧条 + 标矛盾）。**先落 winner 拿 id，再处理 loser**，不物理删除：
+          新条胜 ⇒ 旧条 archived + ``superseded_by=新条 id``；
+          旧条胜（含平票）⇒ 旧条 active，新条落库后 archived + ``superseded_by=旧条 id``
+          （平票时新条 ``contradiction_flag=1``）。
+        - 只有同一 ``agent_profile`` 才自动仲裁；跨 profile 分歧只记数 + warning，不碰别人的行。
+        """
+        pred_key, obj_key = norm(candidate.predicate), norm(candidate.object)
+
+        same_profile = [r for r in rows if (r.agent_profile or "") == profile_id]
+        same_pred = [r for r in same_profile if norm(r.predicate) == pred_key]
+
+        # 跨 profile 分歧：只报告（不自动改别人的记忆）
+        for other in rows:
+            if (other.agent_profile or "") == profile_id:
+                continue
+            if norm(other.predicate) == pred_key and norm(other.object) != obj_key:
+                result.cross_profile_conflicts += 1
+                logger.warning(
+                    "MemoryGate: 跨 profile 分歧 path=report_only predicate=%r "
+                    "profile=%s other_profile=%s other_object=%r",
+                    candidate.predicate, profile_id, other.agent_profile, other.object,
+                )
+
+        # 1) 重复：归一化后 (predicate, object) 都相等
+        dupes = [r for r in same_pred if norm(r.object) == obj_key]
+        if dupes:
+            hit = max(dupes, key=lambda r: (r.confidence, r.evidence_count, r.id or 0))
+            if hit.id is not None:
+                await self.backend.update_evidence_by_id(hit.id)
+            result.duplicates += 1
+            return "duplicate"
+
+        new_record = MemoryRecord(
+            scope="user",
+            user_id=user_id,
+            agent_profile=profile_id,
+            category=candidate.category,
+            predicate=candidate.predicate,
+            object=candidate.object,
+            confidence=candidate.confidence,
+            source=candidate.source,
+            **(extra or {}),
+        )
+
+        # 2) 冲突：同 profile、同 predicate、不同 object —— 判断逻辑只在 ConflictDetector 里
+        conflicts = []
+        if same_pred:
+            conflicts = await self._detector.detect(
+                [new_record],
+                user_id=user_id,
+                agent_profile=profile_id,
+                existing=same_pred,
+            )
+
+        if not conflicts:
+            new_record.id = await self.backend.store(new_record)
+            rows.append(new_record)
+            result.stored += 1
+            return "stored"
+
+        result.conflicts += 1
+        archived_ids: set[int] = set()
+        outcome = "stored"
+        # 旧条按 confidence DESC / id 升序逐条裁决（首条即最高优先级的对手）
+        conflicts.sort(key=lambda c: (-c.old.confidence, c.old.id or 0))
+        for conflict in conflicts:
+            decision = self._resolver.resolve(conflict)
+            old_winner = decision.winner is not conflict.new
+            if new_record.id is None:
+                # 先落库拿到 id（无论谁赢，superseded_by 都要落到真实 id 上）
+                new_record.id = await self.backend.store(new_record)
+                result.stored += 1
+                if not old_winner:
+                    rows.append(new_record)
+            if old_winner:
+                # 旧条胜（含平票）：新条落库后 archived + superseded_by=旧条 id
+                outcome = "superseded_by_old"
+                # 落库后新条才有 id ⇒ 重新裁决取到带真实 loser_id 的 Resolution
+                applied = self._resolver.resolve(conflict)
+            else:
+                outcome = "new_wins"
+                if conflict.old.id is not None:
+                    archived_ids.add(conflict.old.id)
+                # winner 就是已落库的 new_record（id 已回填）⇒ 原裁决即可 apply
+                applied = decision
+            await applied.apply(self.backend)
+            result.superseded += 1
+            if old_winner:
+                break
+        if archived_ids:
+            rows[:] = [r for r in rows if r.id not in archived_ids]
+        return outcome
 
     # ── 解析 ──────────────────────────────────────
 

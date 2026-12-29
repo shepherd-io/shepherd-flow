@@ -190,16 +190,36 @@ memory:
 
 ## 六、来源取值与冲突仲裁
 
-`source` 是冲突仲裁的输入：`src/shepherd/learning/conflict_detector.py` 的 `SOURCE_RANK` 用来源可靠性决定「新条替换旧条」还是「保留旧条 + 标矛盾」。**未登记的取值会取到默认 0**（与最低可靠性并列），且不报错 —— 新来源会被静默降级成「最不可靠」。
+`source` 是冲突仲裁的输入：`src/shepherd/learning/conflict_detector.py` 的 `SOURCE_RANK` 用来源可靠性决定「新条替换旧条」还是「保留旧条 + 标矛盾」。冲突仲裁在**闸门写入前**执行（`memory/gate.py::MemoryGate._write_candidate`），判断逻辑只有一份 —— 就在 `ConflictDetector` / `ConflictResolver` 里，别处不再写第二份「同 predicate 不同 object」的比较。
 
-⇒ 新增 `source` 取值必须**同步登记可靠性档位**：
+### 6.1 归一化与比较键
 
-- `agent` — Agent 显式声明（3）
-- `inbound` — 来自外部输入的声明（2）
+`memory_backend.norm(s)`：只做 `strip` + `casefold` + 空白折叠（`" ".join(s.split())`），**只用于比较、不改写落库原文**；不做标点 / 同义词归一（语义风险）。当前规模（数百行 active）在**内存**比对：`ImprintBackend.list_active(scope='user', user_id=…)` 一次性取该用户的 active 行，不建 norm 列、不加迁移。
 
-（本通道只写 `agent`；`inbound` 供「外部消息中的事实」走同一张表时使用。）
+- `(norm(predicate), norm(object))` 都相等 ⇒ **重复**：按命中行 id 调 `update_evidence_by_id`（库里原文与候选的大小写 / 空白可能不同 ⇒ 精确 UPDATE 会打空），`decay_started_at` 重置，不新增行。
+- `norm(predicate)` 相等但 `norm(object)` 不同 ⇒ **冲突**：`ConflictResolver` 按顺序裁决 —— ① 置信度差 > 0.3 高者胜；② `SOURCE_RANK` 新条更高 ⇒ 新条胜；③ 旧条更高 ⇒ 旧条胜（不标矛盾）；④ 仍相同（平票）⇒ 保留旧条 + 新条 `contradiction_flag=1`。
+- **只在同一 `agent_profile` 内自动仲裁**。跨 profile 的分歧只报告（`GateResult.cross_profile_conflicts` + 一行 warning），不碰别的 Agent 的行 —— 交给 `ContradictionDetector` 报告。
 
----
+### 6.2 落库顺序与 supersede
+
+**先落 winner 拿到 id，再处理 loser**（`Resolution.apply` 在 winner 没有 id / loser 未解析时直接抛 `ValueError`，禁止写出 `superseded_by=0` / `loser_id=-1`）。**不物理删除**：
+
+- 新条胜：新条 `active`，旧条 `status='archived'` + `superseded_by=新条 id`。
+- 旧条胜（含平票）：旧条保持 `active`；新条先落库再归档，`superseded_by=旧条 id`；平票时新条 `contradiction_flag=1`。
+
+### 6.3 来源档位表（`SOURCE_RANK`）
+
+- `stated` — 闸门从对话提取（3）
+- `agent` — Agent 显式声明 / `remember`（3）
+- `observed` — 观测到的行为（2，预留）
+- `inbound` — 外部输入的声明（2，预留）
+- `deduced` — 推断（1，预留）
+- `process_execution` — 流程执行结果（闸门 `extract_process`，1）
+- `curator` — 整理器派生（0）
+
+未登记的取值 ⇒ `ConflictResolver.source_rank()` **打一行 warning 后按 0 处理**（与最低档并列），不再静默降级。已知未登记项：独立审查智能体的 `memory` 工具写 `source='review_agent'`（`tools/memory.py`，独立通道），按 0 + warning 处理；要提升它得先登记档位。
+
+验证：`tests/test_memory_dedup_arbitration.py`（归一化变体判重 / 原文不改写 / 衰减钟重置 / 三分支精确断言 / 跨 profile 只报告 / `SOURCE_RANK` 全表与写手 source 覆盖 / 未知来源 warning / `apply` 的 id 护栏）与 `tests/test_conflict_detection.py`（检测与裁决单测）。
 
 ## 七、不变量与非目标
 
