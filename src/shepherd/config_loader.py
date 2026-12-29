@@ -740,6 +740,13 @@ DEFAULT_CONFIG: dict = {
             "range_default_limit": 500,
             "range_max_limit": 2000,
         },
+        # Agent 侧 ``max_runs`` 的硬上限（边界 4）· Agent-side max_runs cap.
+        # 默认 60 = 与旧常量同值（缺省行为零变化）。取值 1..10000；每次调用现读
+        # （``reload: live``）⇒ 改 profile.yaml 即生效，不必重启网关。
+        # 消费方：``tools/cron_tool.py::max_runs_limit()``（现读，不缓存）。
+        "cron": {
+            "max_runs_limit": 60,
+        },
     },
     # ── 内核工具钩子 · Kernel tool hooks（docs/design/agent-hooks.md）──
     # 🔴 默认关闭 ⇒ 未配置的 Profile 行为与接线前逐字一致。

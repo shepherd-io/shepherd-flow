@@ -322,10 +322,10 @@ class TestCaps:
         )
         assert out["status"] == "rejected"
         assert out["error"] == "max_runs_required"
-        assert str(C.MAX_RUNS_LIMIT) in out["message"]
+        assert str(C.max_runs_limit()) in out["message"]
         assert _jobs() == []
 
-    @pytest.mark.parametrize("max_runs", [0, -1, C.MAX_RUNS_LIMIT + 1, 9999])
+    @pytest.mark.parametrize("max_runs", [0, -1, C.max_runs_limit() + 1, 9999])
     async def test_max_runs_out_of_range(self, max_runs):
         out = await _call(
             action="create", name="bad cap", schedule=CONTRACT, job_type="script",
@@ -360,9 +360,14 @@ class TestCaps:
         assert _jobs()[0]["timeout_seconds"] == C.TIMEOUT_LIMIT
 
     def test_limits_are_the_user_confirmed_values(self):
-        """用户拍板的确认值：1800s / 60 次（不再是任务书里的旧默认 3600/100）。"""
+        """用户拍板的确认值：1800s / 60 次（不再是任务书里的旧默认 3600/100）。
+
+        次数上限自 #521 起是**配置键** ``tools.cron.max_runs_limit``（默认 60，
+        与旧模块常量同值 ⇒ 缺省行为不变）；模块常量 ``MAX_RUNS_LIMIT`` 已去掉。
+        """
         assert C.TIMEOUT_LIMIT == 1800
-        assert C.MAX_RUNS_LIMIT == 60
+        assert C.max_runs_limit() == 60
+        assert not hasattr(C, "MAX_RUNS_LIMIT")  # 配置键是唯一事实源
 
     async def test_max_runs_at_cap_allowed(self):
         out = await _call(
@@ -391,11 +396,17 @@ class TestCaps:
         assert _jobs() == []
 
     def test_docs_mention_the_confirmed_limits(self):
-        """硬编码文案必须与常量同轨（否则文档与行为脱节）。"""
+        """文案必须与生效值同轨（否则文档与行为脱节）。
+
+        次数上限是可配置的（``tools.cron.max_runs_limit``）⇒ 文案说的是「默认 N」
+        而不是写死 ``<= 60``；测试按**当前生效值**断言。
+        """
+        cap = C.max_runs_limit()
         description = C.CRON_TOOL_DEF["description"]
         props = C.CRON_TOOL_DEF["input_schema"]["properties"]
-        assert "<= 60" in description and "<= 1800" in description
-        assert "<= 60" in props["max_runs"]["description"]
+        assert "<= 1800" in description
+        assert str(cap) in description
+        assert str(cap) in props["max_runs"]["description"]
         assert "<= 1800" in props["timeout_seconds"]["description"]
         assert "100" not in props["max_runs"]["description"]
         assert "3600" not in props["timeout_seconds"]["description"]
@@ -587,7 +598,7 @@ class TestOwnJobLifecycle:
 
     async def test_update_caps_still_enforced(self):
         job_id = await self._create()
-        out = await _call(action="update", job_id=job_id, max_runs=C.MAX_RUNS_LIMIT + 1)
+        out = await _call(action="update", job_id=job_id, max_runs=C.max_runs_limit() + 1)
         assert out["status"] == "rejected"
         assert out["error"] == "max_runs_out_of_range"
 
@@ -872,3 +883,45 @@ class TestRegistration:
         import shepherd.tools as tools
 
         assert tools.CRON_TOOL_DEF["name"] == "cron"
+
+
+# ── 时间上限 until 的边界（#521）──────────────────────────────
+#
+# M1 的完整用例在 tests/test_cron_time_bounds.py；这里只补工具通道上最容易
+# 回退的三条：非法不落库 / 只能收紧 / 不能清除。
+
+class TestUntilBoundaries:
+
+    async def test_invalid_until_rejected_and_not_stored(self):
+        out = await _call(
+            action="create", name="bad until", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=1, until="3d",
+        )
+        assert out["status"] == "rejected"
+        assert out["error"] == "until_invalid"
+        assert _jobs() == []
+
+    async def test_agent_update_can_only_tighten_until(self):
+        created = await _call(
+            action="create", name="bounded", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=1, until="2027-06-30",
+        )
+        job_id = created["job"]["job_id"]
+        assert created["status"] == "created", created
+        assert _jobs()[0]["until"] == "2027-06-30 23:59:59"
+
+        tight = await _call(action="update", job_id=job_id, until="2027-03-31")
+        assert tight["status"] == "updated", tight
+        wider = await _call(action="update", job_id=job_id, until="2027-12-31")
+        assert wider["status"] == "rejected"
+        assert wider["error"] == "until_raise_denied"
+        assert _jobs()[0]["until"] == "2027-03-31 23:59:59"
+
+    async def test_agent_cannot_clear_until(self):
+        created = await _call(
+            action="create", name="bounded", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=1, until="2027-06-30",
+        )
+        out = await _call(action="update", job_id=created["job"]["job_id"], clear_until=True)
+        assert out["status"] == "rejected"
+        assert out["error"] == "until_clear_denied"

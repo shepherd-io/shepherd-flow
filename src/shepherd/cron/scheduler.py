@@ -67,6 +67,7 @@ from . import orchestration as _orchestration
 from . import issue_carrier as _carrier
 from . import agent_run_link as _runlink
 from . import cross_owner as _cross_owner
+from . import time_bounds as _time_bounds
 from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模块取这些名字）
     RUNTIME_DB_PATH,
     _TS_FMT,
@@ -449,6 +450,8 @@ def create_job(
     steps: Any = None,
     max_runs: int | None = None,
     timeout_seconds: int = 600,
+    until: str | None = None,
+    max_runs_limit: int | None = None,
     reason: str | None = None,
     cross_owner_approval: str | None = None,
 ) -> dict[str, Any]:
@@ -461,6 +464,11 @@ def create_job(
       :mod:`shepherd.cron.cross_owner`）
     - Story 触发声明（§2.3）：Flow 模板 + 绑定模式 + 窗口期粒度必须自洽
     - 静态编排（§五）：steps 声明「步骤 + 承接者」，仅智能体参与的任务可声明
+    - 时间上限（#521）：``until`` 可选；归一化为本地朴素时间并同时写 ``base_until``；
+      归一化后必须 > 现在（否则 ``until_in_past``），不合法的写法 ``until_invalid``
+    - ``max_runs_limit``：调用方（工具层）的生效上限。``max_runs`` 超过内置默认时
+      在 ``(created)`` 审计行追加 ``/max_runs_limit=<上限>``，让审计链能回答
+      「这条额度更高的任务为什么被放行」
     """
     ensure_schema()
 
@@ -484,6 +492,17 @@ def create_job(
         raise CronError("--max-runs 必须为正整数 · --max-runs must be a positive integer")
     if int(timeout_seconds) <= 0:
         raise CronError("--timeout 必须为正整数 · --timeout must be a positive integer")
+
+    # 时间上限（#521）：归一化 + 必须是未来（工具层已校过一次，这里再校 —— 与
+    # ``schedule`` 同款双保险：直接调 scheduler 的路径同样不得落库一个非法期限）
+    until_norm: str | None = None
+    if until is not None and str(until).strip():
+        try:
+            until_norm = _time_bounds.normalize_until(until)
+            if until_norm is not None:
+                _time_bounds.ensure_future(until_norm)
+        except _time_bounds.UntilError as exc:
+            raise CronError(str(exc)) from None
 
     # ── 归属（§三）──
     who = _normalize_created_by(created_by)
@@ -545,15 +564,16 @@ def create_job(
                 participation, agent_segment, handoff_format, delivery_target, origin,
                 reaction, wake_budget_per_hour, flow, story_binding, story_window, steps,
                 status, next_run_at, run_count, max_runs, base_max_runs, timeout_seconds,
-                created_at, updated_at)
+                until, base_until, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        ?, ?, ?, ?,
-                       'active', ?, 0, ?, ?, ?, ?, ?)""",
+                       'active', ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
             (jid, name.strip(), expr, job_type, owner, who, skills, prompt,
              (command or "").strip() or None, mode, segment, handoff, delivery_target,
              (origin or os.environ.get("SHEPHERD_ORIGIN") or None), reaction, budget,
              flow_name, binding, window, steps_json,
-             next_run, max_runs, max_runs, int(timeout_seconds), now_str, now_str),
+             next_run, max_runs, max_runs, int(timeout_seconds),
+             until_norm, until_norm, now_str, now_str),
         )
 
     record_job_audit(
@@ -561,11 +581,29 @@ def create_job(
         new_value=f"{job_type}/{mode}/owner={owner}"
                   + (f"/flow={flow_name}/story={binding}" if binding != "none" else "")
                   + (f"/steps={len(_orchestration.parse_steps(steps_json))}" if steps_json else "")
-                  + (f"/approval={cross_owner_proof['approval_id']}" if cross_owner_proof else ""),
+                  + (f"/approval={cross_owner_proof['approval_id']}" if cross_owner_proof else "")
+                  + _max_runs_limit_audit(max_runs, max_runs_limit),
         reason=reason,
     )
     logger.info("Cron job created: %s (%s, %s, owner=%s)", jid, expr, job_type, owner)
     return get_job(jid)  # type: ignore[return-value]
+
+
+def _max_runs_limit_audit(max_runs: Any, max_runs_limit: int | None) -> str:
+    """``(created)`` 审计段 ``/max_runs_limit=<生效上限>``（仅在超额放行时写）。
+
+    判据：给了生效上限**且** ``max_runs`` 超过内置默认 —— 只有这时才需要回答
+    「这条额度更高的任务为什么被放行」。缺省额度（<= 内置默认）或人类 CLI
+    （未传生效上限）不追加。
+    """
+    if max_runs is None or max_runs_limit is None:
+        return ""
+    from ..config_loader import DEFAULT_CONFIG
+
+    builtin = int(DEFAULT_CONFIG["tools"]["cron"]["max_runs_limit"])
+    if int(max_runs) <= builtin:
+        return ""
+    return f"/max_runs_limit={int(max_runs_limit)}"
 
 
 # 允许通过 update_job 修改的字段（白名单）
@@ -573,7 +611,7 @@ UPDATABLE_FIELDS = (
     "name", "schedule", "command", "prompt", "skills", "max_runs", "timeout_seconds",
     "participation", "agent_segment", "handoff_format",
     "delivery_target", "origin", "reaction", "wake_budget_per_hour",
-    "flow", "story_binding", "story_window", "steps",
+    "flow", "story_binding", "story_window", "steps", "until",
 )
 
 
@@ -656,6 +694,20 @@ def update_job(
             f"非法反应策略 · invalid reaction: {changes['reaction']!r} "
             f"(valid: {', '.join(_delivery.REACTIONS)})"
         )
+    if "until" in changes:
+        # 时间上限（#521）：None / 空串 = 清除（人类 CLI 的 --clear-until）；
+        # 非空 = 归一化 + 必须未来（工具层已校过一次，调度层再校 —— 双保险）
+        raw_until = changes["until"]
+        if raw_until is None or not str(raw_until).strip():
+            changes["until"] = None
+        else:
+            try:
+                normalized_until = _time_bounds.normalize_until(raw_until)
+                if normalized_until is not None:
+                    _time_bounds.ensure_future(normalized_until)
+            except _time_bounds.UntilError as exc:
+                raise CronError(str(exc)) from None
+            changes["until"] = normalized_until
 
     now_str = _fmt(_now())
     with _tx() as conn:
@@ -679,6 +731,14 @@ def update_job(
                 "stop_reason = CASE WHEN run_count < ? THEN NULL ELSE stop_reason END, "
                 "updated_at = ? WHERE id = ?",
                 (changes["max_runs"], changes["max_runs"], now_str, job_id),
+            )
+        if "until" in changes:
+            # 时间上限的定义变更（人 / 命令行，或智能体收紧）：基线跟着走
+            # （正如 max_runs 同时写 base_max_runs）—— 已生效的批准仍留在
+            # cron_grants 轨迹里，但不再抬高上限。
+            conn.execute(
+                "UPDATE cron_jobs SET base_until = ?, updated_at = ? WHERE id = ?",
+                (changes["until"], now_str, job_id),
             )
 
     for field, value in changes.items():

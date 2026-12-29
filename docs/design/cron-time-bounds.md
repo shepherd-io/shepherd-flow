@@ -330,6 +330,7 @@ until_eff = max( [base_until] + [g.new_until for g in active until grants if g.n
 ### 6.2 Agent 工具（`tools/cron_tool.py`，工具名 `cron`）
 
 - `handler(...)` 新增可选参数 `until: str = ""`（沿用现有「空串 = 未提供」的约定，`_provided()` 判定）；docstring 同步。
+- `handler(...)` 另加 `clear_until: bool = False` —— 智能体侧「清除」的表达：空串按约定等于「未提供」，若不给开关就永远走不到 `until_clear_denied`。任何动作上一律 `until_clear_denied`（清除 = 放宽，只有人类 `cron update --clear-until` 能做；见 5.1）。
 - `create`：`until` 可选。**`max_runs` 依然必填** —— 不变式 1「bounded 是默认」不动：加日期不替代次数上限，只是多一个更早的停止条件。到期时间在 `until_in_past` / `until_invalid` 时拒绝且不落库。
 - `update`：`until` 只能收紧（5.1）。
 - `renew`：`kind="until"` 时需要 `until`（绝对值）；`kind="extend"` 时 `until` 必须为空。
