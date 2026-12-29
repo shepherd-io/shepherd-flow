@@ -3140,6 +3140,11 @@ def _prepend_user_message(raw: dict, prefix_parts: list[str]) -> None:
 #: 单一真源 / 文档三处 —— 留作后续议题，先写常量并在此注明。
 _GW_HARD_CAP_FACTOR = 3
 
+#: 心跳间隔（秒）· Heartbeat interval.
+#: 与「无进展窗口」无关：心跳只说明「这一轮还活着」，判据命中后只要 pipeline 还在跑
+#: 就继续发（GitHub #532 ⇒ 判据命中不是停止心跳的理由，pipeline 真正结束才是）。
+_HEARTBEAT_INTERVAL_SECONDS = 180
+
 
 class GatewayHardTimeout(concurrent.futures.TimeoutError):
     """到达硬超时判据而**停止等待**整条 pipeline · Hard-timeout signal.
@@ -3153,7 +3158,12 @@ class GatewayHardTimeout(concurrent.futures.TimeoutError):
       调用方据此**交付已有成果**，而不是把整轮工作丢掉（缺陷②）。
     - ``reason``：``"stall"`` 连续无进展 ／ ``"hard_cap"`` 撞绝对上限 ／
       ``"timeout"`` 旧式墙钟超时（未开启进展感知的调用方）。
-    - ``elapsed``：本次等待实际耗时（秒）。
+    - ``elapsed``：**整轮墙钟用时**（秒）—— ``_run_async`` 在线程池 join（pipeline
+      真正结束）之后才测量（GitHub #532：判据命中 ⇒ 停止等待，但 pipeline 可能还在
+      跑好几分钟；那一刻的读数 ≠ 整轮用时，不许当整轮用时告诉用户）。
+    - ``criterion_elapsed``：判据命中（停止等待）那一刻的等待时长（秒）。
+      ``_await_with_progress`` 抛出时两者相同；``_run_async`` 重新抛出时把
+      ``elapsed`` 换成最终用时、把判据时刻留在本字段。
     """
 
     def __init__(
@@ -3163,11 +3173,15 @@ class GatewayHardTimeout(concurrent.futures.TimeoutError):
         reason: str = "timeout",
         result: Any = None,
         elapsed: float = 0.0,
+        criterion_elapsed: float | None = None,
     ):
         super().__init__(message)
         self.reason = reason
         self.result = result
         self.elapsed = elapsed
+        self.criterion_elapsed = (
+            float(elapsed) if criterion_elapsed is None else float(criterion_elapsed)
+        )
 
 
 def _await_with_progress(
@@ -3254,7 +3268,9 @@ def _run_async(
 
     If heartbeat_chat_id and heartbeat_adapter are provided, sends a progress
     message every 3 minutes — but only when no tool activity has occurred
-    recently (tools are already visible to the user).
+    recently (tools are already visible to the user). 心跳**不随判据命中断**：
+    判据只停止「等」，线程池 join 期间 pipeline 仍在跑（可能好几分钟）⇒ 心跳线程
+    一直活到 pipeline 真正结束（GitHub #532）。
 
     ``progress_stamp``（可选）：进展时钟回调。**给了它** ⇒ ``timeout`` 的语义从
     「墙钟总时长」变为「**连续无进展**的容忍窗口」（见 :func:`_await_with_progress`），
@@ -3265,9 +3281,10 @@ def _run_async(
     ⚠️ 超时后**不再丢弃成果**：``with ThreadPoolExecutor`` 退出时会等目标线程
     跑完，因此抛出的 :class:`GatewayHardTimeout` 里带着 ``result``（= pipeline 已
     产出的结果）。调用方据此交付，而不是当「整轮失败」处理（卡片缺陷②）。
+    抛出的 ``elapsed`` = **整轮墙钟用时**（join 之后才测）；判据命中时刻另记在
+    ``criterion_elapsed``（GitHub #532）。
     """
     start_time = time.time()
-    done = threading.Event()
 
     # 🔇 ``cot`` + 话题锚点 ⇒ 心跳也静默（设计「有话题锚点零输出」第 3 条）。
     #    判据必须在**调用线程**算：锚点是 ContextVar，心跳线程里读不到
@@ -3298,9 +3315,9 @@ def _run_async(
         return _session_ctx.run(asyncio.run, coro)
 
     def _heartbeat():
-        while not done.wait(180):
+        while not _hb_stop.wait(_HEARTBEAT_INTERVAL_SECONDS):
             # Check again: might have finished while waiting
-            if done.is_set():
+            if _hb_stop.is_set():
                 break
             # Skip if tool activity happened in last 2 minutes
             if time.time() - _last_activity < 120:
@@ -3316,30 +3333,48 @@ def _run_async(
 
     _fut: Any = None
     _raised: Any = None
+    _hb: Any = None
     _reason = "timeout"
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        if heartbeat_chat_id and heartbeat_adapter:
-            hb = pool.submit(_heartbeat)
-        _fut = pool.submit(_target)
-        try:
-            if progress_stamp is not None:
-                return _await_with_progress(
-                    _fut,
-                    started_at=start_time,
-                    stall_timeout=timeout,
-                    hard_cap=(
-                        hard_cap
-                        if hard_cap
-                        else timeout * _GW_HARD_CAP_FACTOR
-                    ),
-                    progress_stamp=progress_stamp,
+    _outcome: Any = None
+    # 心跳线程的生杀开关：**pipeline 真正结束**（线程池 join 返回）才 set（GitHub #532）。
+    # 判据命中只是「停止等待」，不是「整轮结束」——那段收尾时间（事故里 1084s）用户
+    # 同样在看，心跳必须继续发。⚠️ 心跳跑在**独立守护线程**里而不是线程池：线程池
+    # 退出要 join 所有 worker，心跳若在池里就会和 join 互等（或反过来被提前停）。
+    _hb_stop = threading.Event()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            if heartbeat_chat_id and heartbeat_adapter:
+                _hb = threading.Thread(
+                    target=_heartbeat, name="feishu-heartbeat", daemon=True
                 )
-            return _fut.result(timeout=timeout)
-        except (concurrent.futures.TimeoutError, TimeoutError) as exc:
-            _reason = getattr(exc, "reason", "timeout")
-            _raised = exc
-        finally:
-            done.set()
+                _hb.start()
+            _fut = pool.submit(_target)
+            try:
+                if progress_stamp is not None:
+                    _outcome = _await_with_progress(
+                        _fut,
+                        started_at=start_time,
+                        stall_timeout=timeout,
+                        hard_cap=(
+                            hard_cap
+                            if hard_cap
+                            else timeout * _GW_HARD_CAP_FACTOR
+                        ),
+                        progress_stamp=progress_stamp,
+                    )
+                else:
+                    _outcome = _fut.result(timeout=timeout)
+            except (concurrent.futures.TimeoutError, TimeoutError) as exc:
+                _reason = getattr(exc, "reason", "timeout")
+                _raised = exc
+    finally:
+        # 走到这里 = 线程池已退出（``shutdown(wait=True)`` 等目标线程跑完）
+        # ⇒ pipeline 真正结束 ⇒ 心跳收工。等它在途投递落地（有界 1s，绝不拖住收尾）。
+        _hb_stop.set()
+        if _hb is not None:
+            _hb.join(timeout=1.0)
+    if _raised is None:
+        return _outcome
     # ⚠️ 走到这里 = 线程池已退出（``shutdown(wait=True)`` **等目标线程跑完**）
     #    ⇒ pipeline 必然已结束 ⇒ 它的成果就在 future 里，**不是「丢在半路」**。
     #    ⇒ 停止的是「等」，不是「用」：把成果取出来交给调用方（卡片缺陷②）。
@@ -3349,16 +3384,20 @@ def _run_async(
             _captured = _fut.result()
     except Exception:  # pragma: no cover - 取成果失败绝不再抛一次
         _captured = None
-    # ``elapsed`` = **判据命中时**的等待时长（不是 join 之后的总时长）——
-    # 文案里说的是「我什么时候停止等待」，不该被线程池收尾时间污染。
-    _elapsed = float(getattr(_raised, "elapsed", 0.0) or 0.0)
-    if not _elapsed:
-        _elapsed = time.time() - start_time
+    # ``elapsed`` = **整轮墙钟用时**（pipeline 真正结束才测，GitHub #532）：
+    # 判据命中时读到的是「停止等待那一刻」，事故里 1800s 被当成「整轮用时」，
+    # 而整轮实际 2884s（剩下 1084s 在 join）。那个读数留在 ``criterion_elapsed``，
+    # 两个数都如实带给调用方 —— 文案里「整轮用时」只能是前者。
+    _criterion_elapsed = float(getattr(_raised, "elapsed", 0.0) or 0.0)
+    _final_elapsed = time.time() - start_time
+    if not _criterion_elapsed:
+        _criterion_elapsed = _final_elapsed
     raise GatewayHardTimeout(
         str(_raised) if _raised else "hard timeout",
         reason=_reason,
         result=_captured,
-        elapsed=_elapsed,
+        elapsed=_final_elapsed,
+        criterion_elapsed=_criterion_elapsed,
     ) from _raised
 
 
@@ -4354,6 +4393,8 @@ def _timeout_outcome(
     turns: int,
     tools: int,
     reason: str = "timeout",
+    hard_cap: float | None = None,
+    criterion_elapsed: float | None = None,
 ) -> "tuple[str, str]":
     """硬超时收尾要交付什么？· What to deliver when the hard timeout fires.
 
@@ -4361,15 +4402,27 @@ def _timeout_outcome(
         captured: ``GatewayHardTimeout.result`` —— pipeline 已产出的结果
             （列表，元素含 ``response`` / ``warnings``）；取不到给 ``None``。
         t: 文案函数（``reporter.locales.t``）。
-        seconds: 配置的 ``gateway_timeout``（无进展容忍窗口）。
-        elapsed: 本次等待实际耗时（秒）。
+        seconds: 配置的 ``gateway_timeout``（无进展容忍窗口）—— 只对 ``stall``
+            判据成立。``reason == "hard_cap"`` 时命中阈值是绝对上限 ``hard_cap``
+            （= ``gateway_timeout × _GW_HARD_CAP_FACTOR``，如 1800s 而非 600s），
+            模板里打印的阈值必须是**真正命中的那个**（GitHub #532）。
+        elapsed: **整轮墙钟用时**（秒）—— pipeline 真正结束后测量（GitHub #532：
+            旧实现把判据命中时的读数当整轮用时，1800s 说成「整轮」实际 2884s）。
         turns / tools: 已跑轮次 / 已执行工具次数（四要素的「关键事实」）。
         reason: ``"stall"`` / ``"hard_cap"`` / ``"timeout"``。
+        hard_cap: 绝对上限（秒）。``reason == "hard_cap"`` 时作为阈值打印。
+        criterion_elapsed: 判据命中（停止等待）时刻的耗时（秒）；缺省 = ``elapsed``。
 
     Returns:
         ``(kind, text)`` —— ``kind`` 直接喂 :func:`_deliver_out`（**形态由投递层定**，
         本函数不选 msg_type）。
     """
+    # 命中的阈值：撞绝对上限 ⇒ 打上限（1800s），不是 stall 窗口（600s）
+    _threshold = int(seconds)
+    if reason == "hard_cap" and hard_cap:
+        _threshold = int(hard_cap)
+    _elapsed = int(elapsed)
+    _criterion = _elapsed if criterion_elapsed is None else int(criterion_elapsed)
     final_text = ""
     delivered = False
     for _r in (captured or []):
@@ -4385,14 +4438,15 @@ def _timeout_outcome(
     if final_text and not delivered:
         # 成果在手上但没发出去（投递失败 / 被掐在投递前）⇒ 补发，成果不丢
         return KIND_RESPONSE, final_text + "\n\n" + t(
-            "commands.hard_timeout_note", seconds=int(seconds)
+            "commands.hard_timeout_note", seconds=_threshold
         )
     if final_text:
         # 已经交付过 ⇒ 只报事实（框架事件），**不再发第二遍结论**
         return KIND_FRAMEWORK_EVENT, t(
             "commands.hard_timeout_event_delivered",
-            seconds=int(seconds),
-            elapsed=int(elapsed),
+            seconds=_threshold,
+            elapsed=_elapsed,
+            criterion_elapsed=_criterion,
             turns=int(turns),
             tools=int(tools),
         )
@@ -4404,8 +4458,9 @@ def _timeout_outcome(
     )
     return KIND_FRAMEWORK_EVENT, t(
         _key,
-        seconds=int(seconds),
-        elapsed=int(elapsed),
+        seconds=_threshold,
+        elapsed=_elapsed,
+        criterion_elapsed=_criterion,
         turns=int(turns),
         tools=int(tools),
     )
@@ -5583,12 +5638,16 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
         # 不标记 seen + 从 in_flight 移除 → 飞书重投后该消息会被重新处理（消息不丢失）
         _t_reason = getattr(_to, "reason", "timeout")
         _t_elapsed = float(getattr(_to, "elapsed", 0.0) or 0.0)
+        _t_criterion = float(getattr(_to, "criterion_elapsed", 0.0) or 0.0)
+        if not _t_criterion:
+            _t_criterion = _t_elapsed
         _t_captured = getattr(_to, "result", None)
         _facts = _task_facts()
         print(f"Gateway hard timeout after {_gw_timeout}s", flush=True)
         print(
             f"[gateway] ⏱️ hard timeout detail: reason={_t_reason} "
-            f"elapsed={_t_elapsed:.0f}s hard_cap={_gw_hard_cap}s "
+            f"elapsed={_t_elapsed:.0f}s criterion_elapsed={_t_criterion:.0f}s "
+            f"hard_cap={_gw_hard_cap}s "
             f"turns={_facts['turns']} tools={_facts['tools']} "
             f"captured={'yes' if _t_captured else 'no'}",
             flush=True,
@@ -5603,7 +5662,9 @@ def _process_message(raw: dict, message_id: str, chat_id: str, sender: dict) -> 
                 _t_captured,
                 t=reporter.locales.t,
                 seconds=_gw_timeout,
+                hard_cap=_gw_hard_cap,
                 elapsed=_t_elapsed,
+                criterion_elapsed=_t_criterion,
                 turns=_facts["turns"],
                 tools=_facts["tools"],
                 reason=_t_reason,

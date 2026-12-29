@@ -37,6 +37,7 @@ import concurrent.futures
 import contextvars
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -94,12 +95,14 @@ def _seg(name: str) -> str:
     return ast.get_source_segment(SOURCE, _node(name)) or ""
 
 
-def _const(name: str) -> Any:
+def _const(name: str, default: Any = None) -> Any:
     for node in TREE.body:
         if isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == name for t in node.targets
         ):
             return ast.literal_eval(node.value)
+    if default is not None:
+        return default
     raise AssertionError(f"module-level constant {name} not found")
 
 
@@ -126,6 +129,7 @@ def _namespace(*, run_async_override=None) -> dict:
         "KIND_RESPONSE": KIND_RESPONSE,
         "KIND_FRAMEWORK_EVENT": KIND_FRAMEWORK_EVENT,
         "_GW_HARD_CAP_FACTOR": _const("_GW_HARD_CAP_FACTOR"),
+        "_HEARTBEAT_INTERVAL_SECONDS": _const("_HEARTBEAT_INTERVAL_SECONDS", 180),
         # 模块级状态（与源码同形）
         "_TASK_STATE": {
             "started_at": 0.0,
@@ -234,7 +238,11 @@ class TestProgressAwareWait:
         err = exc.value
         # 仍是 TimeoutError（既有 except 调用方零改动）+ 多带的诊断字段
         assert getattr(err, "reason", "") == "stall"
-        assert float(getattr(err, "elapsed", 0.0)) < 0.4, "判据应在窗口处命中"
+        assert float(getattr(err, "criterion_elapsed", 0.0)) < 0.4, "判据应在窗口处命中"
+        # GitHub #532：``elapsed`` 是**整轮墙钟用时**（join 之后才测），不是判据命中读数
+        assert float(getattr(err, "elapsed", 0.0)) >= 0.45, (
+            f"elapsed 应是整轮用时（含 join，约 0.5s），实测 {getattr(err, 'elapsed', 0.0)}"
+        )
         # 🔴 关键：停止等待 ≠ 丢弃成果 —— 线程池退出时 pipeline 已跑完
         assert getattr(err, "result", None) == [
             {"response": "已经做完但还没来得及发的工作"}
@@ -261,7 +269,11 @@ class TestProgressAwareWait:
             )
         err = exc.value
         assert getattr(err, "reason", "") == "hard_cap"
-        assert float(getattr(err, "elapsed", 0.0)) < 0.5
+        assert float(getattr(err, "criterion_elapsed", 0.0)) < 0.5, "判据在绝对上限处命中"
+        # GitHub #532：判据 0.2s 命中，pipeline 1.0s 才结束 ⇒ elapsed 是 1.0s 而不是 0.2s
+        assert float(getattr(err, "elapsed", 0.0)) >= 0.9, (
+            f"elapsed 应是整轮用时（含 join，约 1.0s），实测 {getattr(err, 'elapsed', 0.0)}"
+        )
         assert getattr(err, "result", None) == "太晚了"   # 成果仍被取回
 
     def test_legacy_callers_without_progress_stamp_behave_as_before(self):
@@ -364,6 +376,160 @@ class TestTimeoutOutcome:
         ns = _namespace()
         ns["_TASK_STATE"].update({"iteration": 41, "tools": 65})
         assert ns["_task_facts"]() == {"turns": 41, "tools": 65}
+
+
+# ══════════════════════════════════════════════════════════════════════
+# GitHub #532 —— 阈值如实 / 用时如实 / 心跳活到 pipeline 真正结束
+# ══════════════════════════════════════════════════════════════════════
+
+
+class TestHardTimeoutFidelity532:
+    """事故（2026-12-28）：整轮 2884s，硬上限 1800s 命中，提示却印「600 秒阈值 /
+    整轮用时 1800 秒」，且心跳在判据命中（21:51 之后）静默 27 分钟。
+
+    三个缺陷逐条钉住：
+
+    1. ``reason == "hard_cap"`` 时模板里的阈值 = 绝对上限（``gateway_timeout × 3``），
+       不是 stall 窗口（``gateway_timeout``）。
+    2. 提示里的「整轮用时」= 整轮墙钟用时（join 之后），判据命中读数另印。
+    3. 判据命中不是停止心跳的理由：pipeline 仍在跑就一直心跳，真正结束才停。
+    """
+
+    def test_hard_cap_threshold_is_the_absolute_cap_not_the_stall_window(self):
+        """⭐ 撞绝对上限 ⇒ 模板拿到的 ``seconds`` 是 1800（600×3），不是 600。"""
+        ns = _namespace()
+        t = _FakeT()
+        kind, text = ns["_timeout_outcome"](
+            [{"response": "✅ 结论", "warnings": []}],
+            t=t, seconds=600, hard_cap=1800,
+            elapsed=2884, criterion_elapsed=1800,
+            turns=84, tools=93, reason="hard_cap",
+        )
+        assert kind == KIND_FRAMEWORK_EVENT
+        assert "hard_timeout_event_delivered" in text
+        assert dict(t.calls[0][1])["seconds"] == 1800, "撞上限时阈值必须打 1800"
+        assert dict(t.calls[0][1])["elapsed"] == 2884, "整轮用时必须是最终用时"
+        assert dict(t.calls[0][1])["criterion_elapsed"] == 1800, "判据时刻另记"
+
+    def test_stall_threshold_stays_the_stall_window(self):
+        """回归：stall 判据的阈值仍是无进展窗口（600），不是绝对上限。"""
+        ns = _namespace()
+        t = _FakeT()
+        ns["_timeout_outcome"](
+            None, t=t, seconds=600, hard_cap=1800,
+            elapsed=604, criterion_elapsed=600, turns=4, tools=2, reason="stall",
+        )
+        kwargs = dict(t.calls[0][1])
+        assert kwargs["seconds"] == 600
+        assert kwargs["criterion_elapsed"] == 600
+
+    def test_capped_branch_prints_the_cap(self):
+        """无成果 + hard_cap ⇒ 模板要印出真正的上限（1800），不是 600。"""
+        ns = _namespace()
+        t = _FakeT()
+        kind, text = ns["_timeout_outcome"](
+            None, t=t, seconds=600, hard_cap=1800,
+            elapsed=2884, criterion_elapsed=1800, turns=84, tools=93,
+            reason="hard_cap",
+        )
+        assert kind == KIND_FRAMEWORK_EVENT
+        assert "hard_timeout_event_capped" in text
+        assert dict(t.calls[0][1])["seconds"] == 1800
+
+    def test_undelivered_note_uses_the_fired_threshold(self):
+        """补发正文时附的说明同样要打真正命中的阈值（hard_cap ⇒ 1800）。"""
+        ns = _namespace()
+        t = _FakeT()
+        kind, text = ns["_timeout_outcome"](
+            [{"response": "✅ 结论", "warnings": ["Delivery failed: 500"]}],
+            t=t, seconds=600, hard_cap=1800,
+            elapsed=2884, criterion_elapsed=1800, turns=84, tools=93,
+            reason="hard_cap",
+        )
+        assert kind == KIND_RESPONSE
+        assert "hard_timeout_note" in text
+        assert dict(t.calls[0][1])["seconds"] == 1800
+
+    def test_zh_copy_reports_cap_and_final_elapsed_truthfully(self):
+        """真文案（zh）：阈值 1800 / 整轮 2884 / 判据 1800 三个数都要落地。"""
+        ns = _namespace()
+        kind, text = ns["_timeout_outcome"](
+            [{"response": "✅ **结论**：全做完了", "warnings": []}],
+            t=LocaleManager("zh").t, seconds=600, hard_cap=1800,
+            elapsed=2884, criterion_elapsed=1800, turns=84, tools=93,
+            reason="hard_cap",
+        )
+        assert kind == KIND_FRAMEWORK_EVENT
+        assert "超过了 1800 秒阈值" in text, f"阈值必须如实（1800）\n{text}"
+        assert "整轮用时 2884 秒" in text, f"整轮用时必须如实（2884）\n{text}"
+        assert "判据在第 1800 秒触发" in text
+        assert "600" not in text, "stall 窗口 600 不许再出现在撞上限的提示里"
+        assert "{" not in text and "}" not in text
+
+    def test_en_copy_reports_cap_and_final_elapsed_truthfully(self):
+        ns = _namespace()
+        kind, text = ns["_timeout_outcome"](
+            [{"response": "done", "warnings": []}],
+            t=LocaleManager("en").t, seconds=600, hard_cap=1800,
+            elapsed=2884, criterion_elapsed=1800, turns=84, tools=93,
+            reason="hard_cap",
+        )
+        assert kind == KIND_FRAMEWORK_EVENT
+        assert "exceeded the 1800s threshold" in text
+        assert "took 2884s" in text
+        assert "criterion fired at 1800s" in text
+        assert "{" not in text and "}" not in text
+
+    def test_heartbeat_keeps_ticking_after_criterion_fire_until_pipeline_ends(self):
+        """⭐ 判据命中（停止等待）不是停止心跳的理由：pipeline 还在跑就继续心跳。"""
+        ns = _namespace()
+        ns["PROFILE"] = "test-profile"
+        ns["feishu_cot"] = types.SimpleNamespace(
+            suppress_heartbeat=lambda *a, **k: False
+        )
+        ns["_HEARTBEAT_INTERVAL_SECONDS"] = 0.03   # 真实值 180s，测试缩短
+        ns["_last_activity"] = 0.0                  # 「最近 2 分钟无工具活动」⇒ 允许心跳
+        beats: list[tuple[float, str, dict]] = []
+        ns["_deliver_out"] = lambda chat_id, text, **kw: beats.append(
+            (time.time(), chat_id, kw)
+        )
+        tick = {"n": 0}
+
+        async def work():
+            for _ in range(20):          # 0.4s：判据 0.08s 命中，之后 pipeline 还要跑 0.32s
+                tick["n"] += 1
+                await asyncio.sleep(0.02)
+            return [{"response": "结论"}]
+
+        t0 = time.time()
+        with pytest.raises(concurrent.futures.TimeoutError) as exc:
+            ns["_run_async"](
+                work(),
+                timeout=0.05,
+                hard_cap=0.08,
+                progress_stamp=lambda: tick["n"],
+                heartbeat_chat_id="oc_hb_chat",
+                heartbeat_adapter=object(),
+            )
+        err = exc.value
+        fired_at = t0 + float(err.criterion_elapsed)
+        after_fire = [b for b in beats if b[0] > fired_at]
+
+        assert err.reason == "hard_cap"
+        assert float(err.criterion_elapsed) < 0.2, "判据在硬上限处命中"
+        assert float(err.elapsed) >= 0.35, "elapsed = 整轮用时（含 join）"
+        assert beats, "心跳根本没发过"
+        assert after_fire, (
+            f"判据命中后心跳必须继续（命中于 {fired_at - t0:.2f}s，"
+            f"心跳时刻 {[round(b[0] - t0, 2) for b in beats]}）"
+        )
+        assert all(kw.get("kind") == KIND_TOOL_PROGRESS for _, _, kw in beats)
+        assert all(cid == "oc_hb_chat" for _, cid, _ in beats)
+
+        # 收尾之后心跳必须停（否则会无限刷屏）：等 3 个心跳间隔再看计数
+        n = len(beats)
+        time.sleep(0.15)
+        assert len(beats) == n, f"pipeline 结束后心跳未停：{n} → {len(beats)}"
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -520,6 +686,28 @@ class TestWiring:
         assert 'getattr(_to, "result", None)' in seg
         assert 'getattr(_to, "reason", "timeout")' in seg
 
+    def test_timeout_handler_passes_fired_threshold_and_criterion_elapsed(self):
+        """调用点断言：撞上限的阈值（hard_cap）与判据时刻都从异常带到 `_timeout_outcome`。"""
+        seg = _timeout_handler_seg()
+        assert "hard_cap=_gw_hard_cap" in seg, "阈值要按真正命中的判据传"
+        assert "criterion_elapsed=_t_criterion" in seg
+        assert 'getattr(_to, "criterion_elapsed"' in seg
+        assert 'getattr(_to, "elapsed"' in seg
+
+    def test_heartbeat_thread_survives_criterion_fire_until_pool_join(self):
+        """`_run_async` 的接线：心跳跑独立守护线程，停止开关在**线程池 join 之后**才 set。"""
+        seg = _seg("_run_async")
+        assert "pool.submit(_heartbeat)" not in seg, "心跳不许进线程池（join 会与它互等）"
+        assert "threading.Thread(" in seg and "daemon=True" in seg
+        assert "_hb_stop.wait(_HEARTBEAT_INTERVAL_SECONDS)" in seg
+        assert seg.count("_hb_stop.set()") == 1, "只能有一个停止开关"
+        # set() 必须在 `with ThreadPoolExecutor` 块之外（块内 = 判据命中就停心跳，事故本身）
+        with_at = seg.index("with concurrent.futures.ThreadPoolExecutor")
+        set_at = seg.index("_hb_stop.set()")
+        finally_at = seg.index("finally:", with_at)
+        assert set_at > finally_at, "停止开关要挂在 with 的 finally 上（join 之后）"
+        assert "done.set()" not in seg, "旧的判据命中即停心跳开关已下线"
+
     def test_legacy_hard_timeout_copy_is_gone(self):
         """旧文案（「处理超时…请重试」）连同其 locale key 一起下线。"""
         assert 't("commands.hard_timeout"' not in SOURCE
@@ -583,7 +771,10 @@ class TestTimeoutCopy:
     def test_event_copy_has_four_elements(self, lang):
         t = LocaleManager(lang).t
         for key in self.KEYS:
-            text = t(key, seconds=600, elapsed=611, turns=41, tools=65)
+            text = t(
+                key, seconds=600, elapsed=611, criterion_elapsed=600,
+                turns=41, tools=65,
+            )
             assert "{" not in text and "}" not in text, f"{key} 有未替换的占位符"
             assert text.count("\n") == 4, f"{key} 应是「标题 + 四要素」四行"
             assert text.count("· ") == 4, f"{key} 缺要素行"

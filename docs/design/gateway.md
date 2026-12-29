@@ -320,6 +320,17 @@ Agent 循环结束后，`post_loop_guard.py` 对产出做校验：
   无结论 ⇒ 发框架事件（四要素）。超时提示属**框架级事件**（`post+md`，见
   `design-message-visual-tiers-v1.0` §二/§三），不是灰字工具进度。
   超时不把该消息标记为已处理（允许平台重投后重新处理）
+- **超时提示里的两个数字必须如实**（GitHub #532）：
+  - **阈值** = 真正命中的那个判据：`stall` ⇒ 无进展窗口 `gateway_timeout`；
+    `hard_cap` ⇒ 绝对上限 `gateway_timeout × _GW_HARD_CAP_FACTOR`。撞上限时不许再
+    把 stall 窗口（600s）印成「阈值」。
+  - **用时** = `GatewayHardTimeout.elapsed` 是**整轮墙钟用时**（线程池 join 之后才测）；
+    判据命中（停止等待）那一刻的读数另记在 `criterion_elapsed`，文案两个都印。
+    旧实现把命中时读数当「整轮用时」（事故：整轮 2884s 说成 1800s）。
+- **心跳不随判据命中断**：`stop waiting` ≠ `turn finished`。判据命中后线程池 join
+  仍可能在等 pipeline 跑好几分钟（事故里 1084s）⇒ 心跳线程（独立守护线程，
+  `_HEARTBEAT_INTERVAL_SECONDS`）一直活到 pipeline 真正结束才收工。
+  心跳线程不许进线程池：池退出要 join 所有 worker，会与心跳互等或被提前停。
 - **适配器错误隔离**：适配器内的异常不向核心传播；发送失败进入投递结果告警
 
 ---
