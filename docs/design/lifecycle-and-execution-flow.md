@@ -150,6 +150,7 @@ Flow 技能记录的是「一件事该怎么做」，不是「这件事现在在
 - Reviewer / QA 是 Issue 级门禁角色（显式槽位 `reviewer_uid` / `qa_uid`），属于 Lifecycle 层，不是 Flow `assignee_role`，不进入 `ROLE_ORDER`，不写 `done`。
 - 完成确认人（Verifier）是 Lifecycle 角色；协作模式必须独立于经办人，个人模式投影为**人类提出者 / 人类 Issue owner**（agent 不能验收）。
 - 多个检查点（主美评审、策划配置确认、QA 回归）都可以是 Flow Gate；最终只有一个 Lifecycle 迁移。
+- **事后门禁判定（late verdict，0.8.3 · #434）**：`resolved -> reviewed` / `reviewed -> accepted` 仍是门禁写状态的唯一路径；`done` 之后要「现在」对冻结快照做一次真实判定，走专用端点 `POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts`，只追加一条 `verdict_origin='late'` 的 `pass` 结论（不改状态 / 快照 / 时间戳）。它是显式的事后判定 —— 不是「当时已过门」，不解除版本发布守卫（见 [工作项状态与角色](work-item-status-and-roles.md) §8.18）。
 
 Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 不能替 Flow 做联调判断，只能要求“联调 Gate 已通过”这一证据。
 
@@ -180,6 +181,7 @@ Flow 不能直接写 `done`，也不能把 `resolved` 当成 `done`；Lifecycle 
   - 尚未判定的门禁遇有效策略为不生效 ⇒ 写 `decision=skipped`（actor、reason、策略来源 `project` / `issue`），**不进入对应 pass 状态**；
   - 状态只表示**最后通过的 Gate**：Review 跳过、QA 生效时 Issue 留在 `resolved` 等 QA，QA `pass` 后直接到 `accepted`；两道都跳过时留在 `resolved`，由 Verifier 确认到 `done`；
   - 已越过的门禁后续再开启不追溯；只对新 Issue 或显式 `reopen` 后生效；
+  - 显式事后判定也不是追溯：late verdict 是持判定权的人**现在**做的一次新判定，会令当前快照该门禁的配置层生效（`configured_required`）并改变读面 `required` / `skipped` 投影（`skipped` 行不改写、仍是历史），见 §3.5 与 [工作项状态与角色](work-item-status-and-roles.md) §8.18；
   - 策略变更写 domain event：actor、old/new、reason、effective policy（见 [工作项状态与角色](work-item-status-and-roles.md) §3.5）。
 
 ---

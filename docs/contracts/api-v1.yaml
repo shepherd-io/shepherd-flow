@@ -10422,16 +10422,29 @@ components:
           type: object
           description: >-
             每道门禁的**生效**策略与来源（`review` / `qa`）。每项含 `required` /
-            `source`（`issue` | `project`）/ `policy` / `skipped` / `decider_uid`
+            `source`（`issue` | `project`）/ `policy` / `skipped` / `configured_required`
+            （0.8.3 · #434 M2：**配置层**是否生效 —— `require`，或 `inherit` + 项目开关；
+            **不看** skipped 历史覆盖；`required` 仍含覆盖：当前快照已有 `skipped` ⇒
+            `required=false` 而 `configured_required` 可以仍是 `true`）/ `decider_uid`
             （**有效**判定人：`issue_roles` 显式行 > 旧列 `reviewer_uid` / `qa_uid`
             > 策略 `self_ok` 时兜底到 `assignee` > `""`）/ `decider_source`
             （`slot` | `assignee_fallback` | `none`）/ `decider_mode`
             （`independent` | `self_ok`）；`skipped=true` 表示当前交付快照上该门禁已被
             跳过（`decision=skipped`，历史事实 —— 后续打开项目开关或改成 `require`
-            都不追溯）。
+            都不追溯；唯一的例外是持判定权的人**显式**调 late-verdicts 端点做一次事后
+            判定，那不是追溯，是现在新落一条 `verdict_origin='late'` 的结论）。
         issue_gates:
           type: object
-          description: 每道门禁在当前交付快照上的最新有效结论 + 历史摘要。
+          description: >-
+            每道门禁在当前交付快照上的最新有效结论 + 历史摘要。每项含 `required` /
+            `snapshot_ref` / `decision`（`pass` | `rework` | `skipped` | null）/
+            `decided_by` / `reason` / `decided_at_ms` / `evidence` / `history`，另有
+            0.8.3 · #434 M2 的三个派生字段（只读加法，不改既有字段语义）：`late`
+            （当前快照最新结论是事后补记，即该行 `verdict_origin='late'`）/
+            `late_previous_decision`（补记前该快照上该门禁的最新结论：`skipped` |
+            `none` | `""`；非 late 结论 / 老行 ⇒ `""`）/ `missing_verdict`
+            （`status=done` 且未归档 + `configured_required`
+            + 当前快照无任何结论 —— 用来发现「门禁事后开启但还没人补判」的缺口）。
         gate_snapshot_ref:
           type: string
           description: 当前交付快照（`cycle:<reopen_count>`）；返工 / 重开前进 ⇒ 旧 pass 失效。
@@ -11597,6 +11610,18 @@ components:
                   0.8.3 · #434 M1：结论 provenance（`gate` = 门禁位置上的真实判定，含
                   `skipped`；`late` = done 之后经 late-verdicts 端点补记的 `pass`）。
                   旧行缺列读回 `gate`。
+              late:
+                type: boolean
+                description: >-
+                  0.8.3 · #434 M2：是否事后补记 —— 只由 `verdict_origin` **列**派生
+                  （`late` ⇔ `verdict_origin='late'`），不解析 `evidence_json`；旧行读回 `false`。
+              late_previous_decision:
+                type: string
+                enum: ["", skipped, none]
+                description: >-
+                  0.8.3 · #434 M2：补记前该快照上该门禁的最新结论（`skipped` | `none`）；
+                  取自该 late 行服务端注入的 `evidence.late_verdict.previous_decision`。
+                  非 late 行 / 老行 / 缺标记 ⇒ `""`。
               reason: {type: string}
               evidence:
                 oneOf:
