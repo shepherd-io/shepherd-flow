@@ -453,6 +453,14 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
     # pass ⇒ reviewed / accepted；rework ⇒ reopen（reopen_count + 1，旧 pass 失效）。
     RouteSpec("POST", "/v1/issues/{issueId}/review", "issue_review", body_required=True),
     RouteSpec("POST", "/v1/issues/{issueId}/qa", "issue_qa", body_required=True),
+    # 0.8.3 · #434 M1 · done Issue 事后门禁 verdict 补记（late verdict）：只允许
+    # decision=pass、status=done 且未归档；追加 verdict_origin='late' 结论行（不改状态）。
+    RouteSpec(
+        "POST",
+        "/v1/issues/{issueId}/gates/{gateKey}/late-verdicts",
+        "issue_gate_late_verdict",
+        body_required=True,
+    ),
     # 0.4.0 · 卡 7：Issue 级门禁策略覆盖（review_policy / qa_policy + reason；maintainer）
     RouteSpec(
         "PATCH",
@@ -5684,6 +5692,51 @@ class ApiApp:
             path=self.config.resolved_db_path(),
         )
 
+    # ── 写操作 · done Issue 事后门禁 verdict 补记（0.8.3 · #434 M1）───────────
+    def _issue_gate_late_verdict(
+        self, request: WriteRequest, credential: flow_subjects.Credential
+    ) -> Response:
+        """``POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts`` —— late verdict（200）。
+
+        body 白名单：``decision`` / ``reason`` / ``evidence`` / ``expected_revision``；
+        未知字段 ⇒ 400 ``unknown_body_field``（不静默忽略）。
+        """
+        body = dict(request.body or {})
+        allowed = flow_commands.LATE_GATE_VERDICT_BODY_FIELDS
+        unknown = sorted(str(key) for key in body if str(key) not in allowed)
+        if unknown:
+            raise errors.invalid_argument(
+                "unknown_body_field", field=unknown[0], allowed=list(allowed)
+            )
+        # 条件版本：If-Match 或 body expected_revision（都可选；都给必须一致）——
+        # 与 ``_correct_issue_status`` 逐字同一口径。
+        body_rev = _optional_int(body, "expected_revision") if "expected_revision" in body else None
+        if body_rev is not None and body_rev < 0:
+            raise errors.invalid_argument(
+                "expected_revision_invalid", field="expected_revision"
+            )
+        if request.if_match and request.expected_revision is None:
+            raise errors.invalid_argument("if_match_invalid", header="If-Match")
+        header_rev = request.expected_revision if request.if_match else None
+        if body_rev is not None and header_rev is not None and body_rev != header_rev:
+            raise errors.invalid_argument(
+                "expected_revision_mismatch", field="expected_revision"
+            )
+        expected_revision = body_rev if body_rev is not None else header_rev
+        result = flow_commands.record_late_gate_verdict(
+            credential,
+            issue_id=request.path_params.get("issueId", ""),
+            gate_key=request.path_params.get("gateKey", ""),
+            decision=_optional_text(body, "decision"),
+            reason=_optional_text(body, "reason"),
+            evidence=_optional_evidence(body, "evidence"),
+            expected_revision=expected_revision,
+            request_id=request.request_id,
+            idempotency_key=request.idempotency_key,
+            path=self.config.resolved_db_path(),
+        )
+        return self._command_result(request, credential, result, _GATE_LATE_VERDICT_FIELDS)
+
     # ── 写操作 · Issue 负责人（需求 / 缺陷指派）──────────────────────────────
     def _assign_issue(
         self, request: WriteRequest, credential: flow_subjects.Credential
@@ -9041,6 +9094,32 @@ _ISSUE_GATE_FIELDS: tuple[str, ...] = (
     "self_decided",
 )
 
+#: 0.8.3 · #434 M1 · late verdict（``POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts``）
+#: 的 200 schema —— ``IssueGateLateVerdict``（契约同名）：既有门禁回执 + ``late`` /
+#: ``previous_decision`` / ``verdict_origin``（状态仍是 done，没有 to_status）。
+_GATE_LATE_VERDICT_FIELDS: tuple[str, ...] = (
+    "issue_id",
+    "story_id",
+    "status",
+    "previous_status",
+    "changed",
+    "gate_key",
+    "decision",
+    "decided_by",
+    "authz_action",
+    "snapshot_ref",
+    "gate_result_id",
+    "reason",
+    "late",
+    "previous_decision",
+    "verdict_origin",
+    "reopen_count",
+    "revision",
+    "decider_source",
+    "decider_mode",
+    "self_decided",
+)
+
 #: ``POST /v1/tasks/{taskId}/reassign`` 的 200 schema（批次 E）：三样事实，
 #: 一个不多一个不少 —— ``assignee`` / ``revision`` 是命令层给接口层自用的，
 #: 契约这一小节没声明，就不许外泄。``previous_workspace_id`` 是接管事实：
@@ -10418,6 +10497,7 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     # 054（0.4.0）· Issue 级 Review / QA 门禁判定
     "issue_review": ApiApp._issue_review,
     "issue_qa": ApiApp._issue_qa,
+    "issue_gate_late_verdict": ApiApp._issue_gate_late_verdict,
     "assign_issue": ApiApp._assign_issue,
     "reassign_task": ApiApp._reassign_task,
     "decline_task": ApiApp._decline_task,

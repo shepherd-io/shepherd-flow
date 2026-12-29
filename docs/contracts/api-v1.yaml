@@ -3772,6 +3772,97 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  /v1/issues/{issueId}/gates/{gateKey}/late-verdicts:
+    post:
+      tags: [lifecycle]
+      summary: done Issue 事后门禁 verdict 补记（0.8.3 · #434 M1）
+      description: |
+        **事后判定（late verdict）**：对已冻结的 `done` 交付快照（当前 `snapshot_ref`）
+        **现在**做一次真实判定，追加一条 `decision=pass` 的结论行。它不是「倒签回过去」，
+        也不改状态：`status` / `reopen_count` / 快照 / 时间戳全部不动，只 `revision + 1`。
+
+        - 准入（全部满足）：`status = done` 且未归档（`archived` ⇒ 409
+          `invalid_transition`）；该门禁**配置层**生效（`require`，或 `inherit` +
+          项目开关开；**忽略** skipped 历史覆盖，否则 409 `invalid_transition`）；
+          `qa` 在 review 当前配置层生效时要求当前快照 review 已 `pass`（否则 409
+          `review_not_passed`）。
+        - 只接受 `decision = pass`（`rework` / `skipped` ⇒ 400 `invalid_argument`）；
+          `reason` 必填（400 `reason_required`）；`evidence` **必填非空**（400
+          `invalid_argument`，`reason=evidence_required`），且不得自带保留键
+          `late_verdict`（400，`reason=reserved_evidence_key`）。
+        - 权限与 `/review` `/qa` 对称：maintainer 及以上走 `issue:gate_decide`；
+          developer 仅在是当前判定人槽位时走 `issue:review_own` / `issue:qa_own`
+          （策略引擎按 `review_pass` / `qa_pass` 角色矩阵判）；槽位存在性、owner 级
+          独立性（`self_review` / `self_qa` / `owner_unknown`）不变；自动化主体 ⇒ 403。
+        - 落库：新结论行 `decision=pass`、`verdict_origin='late'`（provenance 列；
+          正常门禁与跳过写 `gate`）、`created_at_ms=now`、`evidence.late_verdict`
+          由服务端注入审计标记（`recorded_at_status` / `previous_decision` / `policy` /
+          `source` / `configured_required`）。
+        - 当前快照最新已 `pass` ⇒ 200 `changed=false`（零写入、零事件、不涨 revision）。
+        - 审计：一条 `issue.gate_verdict_backfilled`（`resource_type=issue`）+ 一条同源
+          结构化日志；不写 `issue.reviewed` / `issue.accepted` / `issue.done`。
+        - 已有 `skipped` 的快照允许追加 `pass`（skipped 行不改写、不删除）；「开关事后
+          打开不追溯」仍成立 —— 只有显式调用本端点才产生新结论。
+      parameters:
+        - name: issueId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: gateKey
+          in: path
+          required: true
+          schema: {type: string, enum: [review, qa]}
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision, reason, evidence]
+              properties:
+                decision: {type: string, enum: [pass], description: 只接受 pass}
+                reason: {type: string, description: 判定原因（必填；缺 ⇒ 400 reason_required）}
+                evidence:
+                  oneOf:
+                    - type: object
+                      additionalProperties: true
+                    - type: string
+                  description: 证据引用 / 摘要（必填非空；不得含保留键 late_verdict）
+                expected_revision:
+                  type: integer
+                  minimum: 0
+                  description: 可选 · 条件版本（与 `If-Match` 等价；冲突 ⇒ 409 version_conflict）
+      responses:
+        "200":
+          description: 判定已落库（或 `changed=false` / 幂等重放）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IssueGateLateVerdict"}
+        "400":
+          description: 参数非法 / 缺原因 / 缺证据 / 保留证据键 / 未知 body 字段（invalid_argument / reason_required；含 `unknown_body_field`、`evidence_required`、`reserved_evidence_key`、`expected_revision_invalid`、`expected_revision_mismatch`）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "403":
+          description: 不是当前判定人 / 自评 / 角色不足 / 自动化主体（not_reviewer / not_qa / self_review / self_qa / owner_unknown / forbidden_role / automation_principal_denied）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: Issue 不存在（story_not_found）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: >-
+            状态不是 done / 门禁未生效 / QA 顺序未满足 / 槽位为空 / 版本冲突
+            （invalid_transition / review_not_passed / reviewer_uid_required / qa_uid_required / version_conflict / workflow_config_invalid）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/issues/{issueId}/gate-policy:
     patch:
       tags: [lifecycle]
@@ -11415,6 +11506,42 @@ components:
         reopen_count: {type: integer}
         revision: {type: integer}
 
+    IssueGateLateVerdict:
+      type: object
+      description: >-
+        事后门禁 verdict 补记（`POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts`，
+        0.8.3 · #434 M1）的回执。状态仍是 `done`（没有 `to_status`）；`changed=false`
+        表示当前快照最新已 `pass`（零写入、零事件、不涨 revision）。
+      properties:
+        issue_id: {type: string}
+        story_id: {type: string}
+        status: {type: string, description: 恒为 `done`（补记不改状态）}
+        previous_status: {type: string, description: 恒为 `done`}
+        changed: {type: boolean}
+        gate_key: {type: string, enum: [review, qa]}
+        decision: {type: string, enum: [pass]}
+        decided_by: {type: string, description: 实际下判人 uid}
+        authz_action:
+          type: string
+          description: 本次授权动作（`issue:gate_decide` 或 `issue:review_own` / `issue:qa_own`）
+        snapshot_ref: {type: string, description: 结论绑定的交付快照（cycle:<reopen_count>）}
+        gate_result_id: {type: string}
+        reason: {type: string}
+        late: {type: boolean, description: 是否为事后补记（late 行 `true`；已 pass 的历史行回读其 provenance）}
+        previous_decision:
+          type: string
+          enum: ["", none, skipped]
+          description: 补记前该快照上该门禁的最新结论（`none` = 无结论 / `skipped` = 已有跳过行）
+        verdict_origin:
+          type: string
+          enum: [gate, late]
+          description: 0.8.3 · #434 M1：该结论行的 provenance（本次补记恒为 `late`）
+        reopen_count: {type: integer}
+        revision: {type: integer}
+        decider_source: {type: string, enum: [slot, assignee_fallback]}
+        decider_mode: {type: string, enum: [independent, self_ok]}
+        self_decided: {type: boolean}
+
     IssueStatusCorrection:
       type: object
       description: >-
@@ -11463,6 +11590,13 @@ components:
               self_decided:
                 type: boolean
                 description: 0.8.3 · #510：判定人与经办人同一责任主体（旧行读回 `false`）。
+              verdict_origin:
+                type: string
+                enum: [gate, late]
+                description: >-
+                  0.8.3 · #434 M1：结论 provenance（`gate` = 门禁位置上的真实判定，含
+                  `skipped`；`late` = done 之后经 late-verdicts 端点补记的 `pass`）。
+                  旧行缺列读回 `gate`。
               reason: {type: string}
               evidence:
                 oneOf:

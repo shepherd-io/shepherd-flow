@@ -117,6 +117,10 @@ ACTION_REVIEWED = "issue.reviewed"
 ACTION_ACCEPTED = "issue.accepted"
 #: 0.7.0 · #434 M5 · 管理员状态纠错（maintainer+ 任意状态 → 项目有效状态；强制 reason + 审计）。
 ACTION_STATUS_CORRECTED = "issue.status_corrected"
+#: 0.8.3 · #434 M1 · done Issue 事后门禁 verdict 补记（late verdict）：
+#: 只追加一条结论行（``verdict_origin='late'``）+ 本事件 + 一条同源结构化日志；
+#: **不写** ``issue.reviewed`` / ``issue.accepted`` / ``issue.done``（状态没变）。
+ACTION_GATE_VERDICT_BACKFILLED = "issue.gate_verdict_backfilled"
 #: 状态纠错唯一授权的动作（maintainer 及以上；记进事件 payload 的 ``authz_action``）。
 AUTHZ_CORRECT_STATUS = "issue:correct_status"
 
@@ -1771,6 +1775,368 @@ def correct_status(
     }
 
 
+# ── ②b3 done Issue 事后门禁 verdict 补记（0.8.3 · #434 M1）─────────────────
+
+def _late_previous_of(item: Mapping[str, Any] | None) -> str:
+    """已有结论行里服务端注入的 ``late_verdict.previous_decision``（没有 ⇒ 空串）。"""
+    if not item:
+        return ""
+    evidence = item.get("evidence")
+    if not isinstance(evidence, Mapping):
+        return ""
+    marker = evidence.get(issue_gates.RESERVED_EVIDENCE_KEY)
+    if not isinstance(marker, Mapping):
+        return ""
+    return str(marker.get("previous_decision") or "")
+
+
+def backfill_gate_verdict(
+    conn: sqlite3.Connection,
+    story_id: str,
+    *,
+    gate_key: str,
+    decision: str = issue_gates.DECISION_PASS,
+    reason: str = "",
+    evidence: Any = None,
+    actor_uid: str,
+    actor_owner_uid: str = "",
+    actor_kind: str = "",
+    actor_audit_uid: str = "",
+    project_role: str = "",
+    effective_uid: str = "",
+    authz_action: str = "",
+    expected_revision: int | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """**事后门禁判定（late verdict）**：对已冻结的 ``done`` 交付快照现在做一次判定。
+
+    0.8.3 · #434 M1 的唯一写入口（HTTP：``POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts``）。
+    它是「迟到但真实的判定」，**不是**把 pass 倒签回过去，也不改状态：
+
+    - 只允许 ``decision=pass``（``rework`` 走状态纠错 + 正常门禁；``skipped`` 只由策略跳过写）；
+    - 只允许 ``status='done'`` 且未归档（``archived`` 历史冻结，先 ``status-corrections`` 离开）；
+    - 门禁**配置层**生效（:func:`issue_gates.configured_required`；**忽略** skipped 历史覆盖）
+      才可补 —— 「开关事后打开不追溯」仍成立，只有持判定权的人显式提交才产生新结论；
+    - QA 顺序：review 当前配置层生效时，当前快照 review 必须已 ``pass``（否则 ``review_not_passed``）；
+    - 当前快照最新已 ``pass`` ⇒ ``changed=False``（零写入 / 零事件 / 不涨 revision）；
+    - 权限与 :func:`gate_decision` 对称（maintainer 旁路 / developer 槽位 / 槽位存在性 /
+      owner 级独立性），``decided_by`` 记实际下判人；
+    - 落库：新结论行 ``decision=pass`` + ``verdict_origin='late'`` + ``created_at_ms=now`` +
+      ``snapshot_ref`` 当前快照 + 服务端注入 ``evidence.late_verdict`` 审计标记；
+    - 事务内 ``revision + 1`` CAS（``WHERE … AND status='done'``）与 append / 事件同事务；
+    - **不**改 ``status`` / ``reopen_count`` / 快照 / 时间戳；**不**写 ``issue.reviewed`` /
+      ``issue.accepted`` / ``issue.done``；只写一条 ``issue.gate_verdict_backfilled`` +
+      一条同源结构化日志。
+
+    Raises:
+        LifecycleError: ``story_not_found`` / ``invalid_argument`` / ``reason_required`` /
+            ``invalid_transition`` / ``review_not_passed`` / ``version_conflict``，以及
+            门禁权限与独立性码（``reviewer_uid_required`` / ``qa_uid_required`` /
+            ``not_reviewer`` / ``not_qa`` / ``self_review`` / ``self_qa`` / ``owner_unknown``）。
+    """
+    key = str(gate_key or "").strip().lower()
+    if key not in issue_gates.GATE_KEYS:
+        raise LifecycleError(
+            CODE_INVALID_ARGUMENT,
+            f"未知门禁：{gate_key!r}",
+            allowed=list(issue_gates.GATE_KEYS),
+        )
+    verdict = str(decision or "").strip().lower()
+    if verdict != issue_gates.DECISION_PASS:
+        raise LifecycleError(
+            CODE_INVALID_ARGUMENT,
+            f"late verdict 只允许 decision=pass，收到 {decision!r}",
+            allowed=[issue_gates.DECISION_PASS],
+        )
+    sid = str(story_id or "").strip()
+    if not sid:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "story_id 必填")
+    actor = str(actor_uid or "").strip()
+    if not actor:
+        raise LifecycleError(CODE_INVALID_ARGUMENT, "actor_uid 必填（门禁判定必须有主体）")
+    why = str(reason or "").strip()
+    act_authz = str(authz_action or "").strip()
+    label = "Review" if key == issue_gates.GATE_REVIEW else "QA"
+    if not why:
+        raise LifecycleError(CODE_REASON_REQUIRED, f"{label} late verdict 必须给出原因（reason）")
+    try:
+        issue_gates.reject_reserved_evidence_key(evidence)
+        issue_gates.require_evidence(evidence)
+        pr_refs = issue_gates.extract_pr_refs(evidence)
+    except issue_gates.IssueGateError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+
+    row = _require_row(conn, sid)
+    status = _status_of(row)
+    if status != STATUS_DONE or _text(row, "archived_at"):
+        raise LifecycleError(
+            CODE_INVALID_TRANSITION,
+            f"late verdict 只能对未归档的 done Issue 使用（当前 status={status or '-'}）",
+            gate_key=key,
+            status=status,
+            required_status=[STATUS_DONE],
+        )
+    project_id = _text(row, "project_id")
+    is_required, policy, source = issue_gates.configured_required(
+        row, key, switch_on=lambda g: issue_gates.project_switch_on(conn, project_id, g)
+    )
+    if not is_required:
+        raise LifecycleError(
+            CODE_INVALID_TRANSITION,
+            f"{label} 门禁未生效（policy={policy} source={source}）：没有可补的判定",
+            gate_key=key,
+            policy=policy,
+            source=source,
+        )
+    snapshot = issue_gates.snapshot_ref_of(row)
+    if key == issue_gates.GATE_QA:
+        review_on, _review_policy, _review_source = issue_gates.configured_required(
+            row,
+            issue_gates.GATE_REVIEW,
+            switch_on=lambda g: issue_gates.project_switch_on(conn, project_id, g),
+        )
+        if review_on:
+            review_latest = issue_gates.current_decision(
+                conn, sid, issue_gates.GATE_REVIEW, snapshot
+            )
+            if (review_latest or {}).get("decision") != issue_gates.DECISION_PASS:
+                raise LifecycleError(
+                    issue_gates.CODE_REVIEW_NOT_PASSED,
+                    "Review 门禁尚未 pass：QA 只能对已通过 Review 的交付判定",
+                    gate_key=key,
+                    review_decision=(review_latest or {}).get("decision"),
+                )
+
+    latest = issue_gates.current_decision(conn, sid, key, snapshot)
+    current_rev = _check_expected_revision(row, expected_revision, sid=sid)
+    when = int(now_ms if now_ms is not None else guard.now_ms())
+
+    if latest is not None and latest.get("decision") == issue_gates.DECISION_PASS:
+        # 自然幂等：当前快照最新已 pass ⇒ 200 changed=false（零写入 / 零事件 / 不涨 revision）。
+        return {
+            "story_id": sid,
+            "issue_id": sid,
+            "status": status,
+            "previous_status": status,
+            "changed": False,
+            "gate_key": key,
+            "decision": issue_gates.DECISION_PASS,
+            "decided_by": str(latest.get("decided_by") or ""),
+            "authz_action": act_authz,
+            "snapshot_ref": snapshot,
+            "gate_result_id": str(latest.get("gate_result_id") or ""),
+            "reason": why,
+            "late": bool(latest.get("late")),
+            "previous_decision": _late_previous_of(latest),
+            "verdict_origin": str(
+                latest.get("verdict_origin") or issue_gates.VERDICT_ORIGIN_GATE
+            ),
+            "decider_source": str(
+                latest.get("decider_source") or issue_gates.DECIDER_SOURCE_SLOT
+            ),
+            "decider_mode": str(
+                latest.get("decider_mode") or status_policy.DECIDER_MODE_INDEPENDENT
+            ),
+            "self_decided": bool(latest.get("self_decided")),
+            "reopen_count": _int(row, "reopen_count"),
+            "revision": current_rev,
+        }
+    if latest is not None and latest.get("decision") != issue_gates.DECISION_SKIPPED:
+        raise LifecycleError(
+            CODE_INVALID_TRANSITION,
+            f"当前快照上该门禁已有结论 {latest.get('decision')!r}：不能再补记",
+            gate_key=key,
+            decision=str(latest.get("decision") or ""),
+        )
+    previous_decision = "skipped" if latest is not None else "none"
+
+    gate_effect = (
+        status_policy.EFFECT_REVIEW_PASS
+        if key == issue_gates.GATE_REVIEW
+        else status_policy.EFFECT_QA_PASS
+    )
+    gate_target = STATUS_REVIEWED if key == issue_gates.GATE_REVIEW else STATUS_ACCEPTED
+    try:
+        # 责任身份比对的是**生效身份**（acting_as=owner ⇒ 归属人），审计 actor 仍是原主体。
+        responder = str(effective_uid or "").strip() or actor
+        role_authorized: bool | None = None
+        maintainer_bypass = False
+        if str(project_role or "").strip():
+            # done 上没有该 effect 的迁移边 ⇒ union_on_missing 按同 effect 边并集判角色矩阵
+            # （坏策略 fail closed ``workflow_config_invalid``）。
+            try:
+                access = status_policy.decide_developer(
+                    conn,
+                    row,
+                    effect=gate_effect,
+                    to_status=gate_target,
+                    effective_uid=responder,
+                    project_role=project_role,
+                    now_ms=when,
+                    union_on_missing=True,
+                )
+            except status_policy.PolicyError as exc:
+                raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+            if not access.allowed:
+                deny_code = (
+                    CODE_NOT_REVIEWER if key == issue_gates.GATE_REVIEW else CODE_NOT_QA
+                )
+                raise LifecycleError(
+                    access.code or deny_code,
+                    access.message or "当前 Issue 角色不允许这道门禁判定",
+                    gate_key=key,
+                    **access.detail,
+                )
+            role_authorized = True
+            if not act_authz:
+                act_authz = access.authz_action
+            maintainer_bypass = access.via == "maintainer"
+        auth = issue_gates.authorize_decider(
+            conn,
+            row,
+            key,
+            actor_uid=responder,
+            actor_owner_uid=actor_owner_uid,
+            maintainer_bypass=maintainer_bypass,
+            role_authorized=role_authorized,
+        )
+    except issue_gates.IssueGateError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+    decider = str(auth.get("decider") or "")
+    decider_source = str(auth.get("decider_source") or issue_gates.DECIDER_SOURCE_SLOT)
+    decider_mode = str(auth.get("decider_mode") or status_policy.DECIDER_MODE_INDEPENDENT)
+    self_decided = bool(auth.get("self_decided"))
+
+    marker = {
+        "recorded_at_status": status,
+        "previous_decision": previous_decision,
+        "policy": policy,
+        "source": source,
+        "configured_required": True,
+    }
+    try:
+        merged = issue_gates.attach_late_marker(evidence, marker)
+        evidence_ref = issue_gates.serialize_evidence(merged)
+    except issue_gates.IssueGateError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+
+    columns = guard.table_columns(conn, "issues")
+    new_rev = current_rev + 1 if "revision" in columns else current_rev
+    if "revision" in columns:
+        # 只涨 revision（不写 status / reopen_count / 快照 / 时间戳）：CAS 谓词自带
+        # status='done'，0 行 ⇒ 并发冲突。语句不匹配 UPDATE issues SET status 的
+        # 写入口扫描 ⇒ ISSUE_STATUS_WRITERS 不新增条目。
+        statement = (
+            "UPDATE issues SET revision = revision + 1,"
+            " updated_at = datetime('now', 'localtime')"
+            " WHERE id = ? AND revision = ? AND status = 'done'"
+        )
+        values: list[Any] = [sid, current_rev]
+        if "deleted_at_ms" in columns:
+            statement += " AND deleted_at_ms IS NULL"
+        if int(conn.execute(statement, values).rowcount or 0) == 0:
+            raise LifecycleError(
+                CODE_VERSION_CONFLICT,
+                "Issue 在判定期间被改动，请重读后重试",
+                story_id=sid,
+            )
+
+    try:
+        result_id = issue_gates.append_result(
+            conn,
+            sid,
+            key,
+            decision=issue_gates.DECISION_PASS,
+            decided_by=decider,
+            reason=why,
+            evidence=merged,
+            snapshot_ref=snapshot,
+            now_ms=when,
+            decider_source=decider_source,
+            decider_mode=decider_mode,
+            self_decided=self_decided,
+            verdict_origin=issue_gates.VERDICT_ORIGIN_LATE,
+        )
+    except issue_gates.IssueGateError as exc:
+        raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+
+    payload = {
+        "gate_key": key,
+        "decision": issue_gates.DECISION_PASS,
+        "decided_by": decider,
+        "authz_action": act_authz,
+        "snapshot_ref": snapshot,
+        "reason": why,
+        "evidence_ref": evidence_ref,
+        "gate_result_id": result_id,
+        "previous_decision": previous_decision,
+        "late_verdict": True,
+        "status": status,
+        "policy": {"policy": policy, "source": source, "configured_required": True},
+        "revision": new_rev,
+        "previous_revision": current_rev,
+        "decider_source": decider_source,
+        "decider_mode": decider_mode,
+        "self_decided": self_decided,
+        "verdict_origin": issue_gates.VERDICT_ORIGIN_LATE,
+    }
+    event_id = _emit(
+        conn,
+        action=ACTION_GATE_VERDICT_BACKFILLED,
+        sid=sid,
+        actor_uid=actor,
+        actor_kind=actor_kind,
+        owner_uid=str(actor_owner_uid or "").strip(),
+        project_id=project_id,
+        before_rev=current_rev,
+        after_rev=new_rev,
+        payload=payload,
+        now_ms=when,
+        audit_actor_uid=actor_audit_uid,
+    )
+    # 结构化应用日志（运维检索用）：一条 JSON 行，字段与事件 payload 同源。
+    logger.info(
+        "%s %s",
+        ACTION_GATE_VERDICT_BACKFILLED,
+        json.dumps(
+            {
+                "action": ACTION_GATE_VERDICT_BACKFILLED,
+                "issue_id": sid,
+                "project_id": project_id,
+                **payload,
+                "pr_refs": pr_refs,
+                "event_id": event_id,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
+    return {
+        "story_id": sid,
+        "issue_id": sid,
+        "status": status,
+        "previous_status": status,
+        "changed": True,
+        "gate_key": key,
+        "decision": issue_gates.DECISION_PASS,
+        "decided_by": decider,
+        "authz_action": act_authz,
+        "snapshot_ref": snapshot,
+        "gate_result_id": result_id,
+        "reason": why,
+        "late": True,
+        "previous_decision": previous_decision,
+        "verdict_origin": issue_gates.VERDICT_ORIGIN_LATE,
+        "reopen_count": _int(row, "reopen_count"),
+        "decider_source": decider_source,
+        "decider_mode": decider_mode,
+        "self_decided": self_decided,
+        "revision": new_rev,
+        "event_id": event_id,
+    }
+
+
 # ── ②c 当前负责人（只读投影，不落独立表）──────────────────────────────────
 
 def _slot_projection(uid: str, role: str) -> dict[str, Any]:
@@ -2153,6 +2519,7 @@ __all__ = [
     "ACTION_ACCEPTED",
     "ACTION_ARCHIVED",
     "ACTION_DONE",
+    "ACTION_GATE_VERDICT_BACKFILLED",
     "ACTION_REOPENED",
     "ACTION_REVIEWED",
     "ACTION_STARTED",
@@ -2186,6 +2553,7 @@ __all__ = [
     "STATUS_REVIEWED",
     "TERMINAL_STATUSES",
     "archive_issue",
+    "backfill_gate_verdict",
     "confirm_done",
     "correct_status",
     "current_responsible",

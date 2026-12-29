@@ -68,6 +68,17 @@ DECISION_REWORK = "rework"
 DECISION_SKIPPED = "skipped"
 DECISIONS: tuple[str, ...] = (DECISION_PASS, DECISION_REWORK, DECISION_SKIPPED)
 
+#: 0.8.3 · #434 M1：结论 provenance（落 ``issue_gate_results.verdict_origin``）。
+#: ``gate`` = 门禁位置上的真实判定（含 ``skipped``）；``late`` = ``done`` 之后经
+#: late-verdicts 端点补记的 ``pass``。老行缺列 / 脏值 fail closed ⇒ ``gate``。
+VERDICT_ORIGIN_GATE = "gate"
+VERDICT_ORIGIN_LATE = "late"
+VERDICT_ORIGINS: tuple[str, ...] = (VERDICT_ORIGIN_GATE, VERDICT_ORIGIN_LATE)
+
+#: 服务端注入的保留证据键（0.8.3 · #434 M1）：客户端不得自带（400），
+#: 落库值只作审计补充 —— provenance 判定的唯一真源是 ``verdict_origin`` 列。
+RESERVED_EVIDENCE_KEY = "late_verdict"
+
 POLICY_INHERIT = "inherit"
 POLICY_REQUIRE = "require"
 POLICY_SKIP = "skip"
@@ -383,6 +394,24 @@ def project_switch_of(row: Any, gate_key: str) -> bool:
     return bool(_int(row, column)) if column in _keys(row) else False
 
 
+def configured_required(
+    row: Any, gate_key: str, *, switch_on: Callable[[str], bool]
+) -> tuple[bool, str, str]:
+    """该门禁**配置层**是否生效 → ``(required, policy, source)``（0.8.3 · #434 M1）。
+
+    只看策略：``require`` ⇒ 生效（source=issue）；``skip`` ⇒ 不生效（source=issue）；
+    ``inherit`` ⇒ 取项目开关（source=project）。**不看** skipped 历史覆盖 ——
+    「当前快照上已 skipped」是历史事实（:func:`effective_gate` 的 ``required``
+    会被它覆盖成 False），而 late verdict 的准入判的是「这道门现在还被要求吗」。
+    """
+    policy = policy_of(row, gate_key)
+    if policy == POLICY_REQUIRE:
+        return True, policy, "issue"
+    if policy == POLICY_SKIP:
+        return False, policy, "issue"
+    return bool(switch_on(gate_key)), policy, "project"
+
+
 def _effective_gate_from(
     row: Any,
     gate_key: str,
@@ -398,16 +427,13 @@ def _effective_gate_from(
     0.8.3 · #510：每道门禁 info 同时带**有效判定人**三字段（``decider_uid`` /
     ``decider_source`` / ``decider_mode``）—— 读面与判定同源，不再各自调 ``decider_of``。
     """
-    policy = policy_of(row, gate_key)
-    if policy == POLICY_REQUIRE:
-        info: dict[str, Any] = {
-            "gate_key": gate_key, "required": True, "source": "issue", "policy": policy,
-        }
-    elif policy == POLICY_SKIP:
-        info = {"gate_key": gate_key, "required": False, "source": "issue", "policy": policy}
-    else:
-        on = bool(switch_on(gate_key))
-        info = {"gate_key": gate_key, "required": on, "source": "project", "policy": policy}
+    is_required, policy, source = configured_required(row, gate_key, switch_on=switch_on)
+    info: dict[str, Any] = {
+        "gate_key": gate_key,
+        "required": is_required,
+        "source": source,
+        "policy": policy,
+    }
     info["skipped"] = False
     if latest is not None and latest.get("decision") == DECISION_SKIPPED:
         info["required"] = False
@@ -740,6 +766,70 @@ def serialize_evidence(evidence: Any) -> str:
     return _evidence_json(evidence)
 
 
+def reject_reserved_evidence_key(evidence: Any) -> None:
+    """客户端 evidence 不得自带服务端保留键 ``late_verdict``（0.8.3 · #434 M1）。
+
+    provenance 的判定真源是 ``issue_gate_results.verdict_origin`` 列；``late_verdict``
+    只是服务端写入的审计补充。客户端自带该键 ⇒ 400 ``invalid_argument``
+    （``reason=reserved_evidence_key``）—— 不允许伪造 provenance。
+    """
+    payload: Any = evidence
+    if isinstance(evidence, str) and evidence.strip():
+        try:
+            payload = json.loads(evidence.strip())
+        except (TypeError, ValueError):
+            payload = None
+    if isinstance(payload, Mapping) and RESERVED_EVIDENCE_KEY in payload:
+        raise IssueGateError(
+            CODE_INVALID_ARGUMENT,
+            f"evidence 不能自带保留键 {RESERVED_EVIDENCE_KEY}（由服务端注入）",
+            field="evidence",
+            reason="reserved_evidence_key",
+        )
+
+
+def require_evidence(evidence: Any) -> None:
+    """late verdict 的 ``evidence`` 必填非空（对象非空 / 字符串非空白）。
+
+    Raises:
+        IssueGateError: ``invalid_argument``（``field=evidence`` /
+            ``reason=evidence_required``）。
+    """
+    if isinstance(evidence, Mapping):
+        if evidence:
+            return
+    elif isinstance(evidence, str) and evidence.strip():
+        return
+    raise IssueGateError(
+        CODE_INVALID_ARGUMENT,
+        "late verdict 必须给出 evidence（PR / URL / 说明引用，不能空口盖章）",
+        field="evidence",
+        reason="evidence_required",
+    )
+
+
+def attach_late_marker(evidence: Any, marker: Mapping[str, Any]) -> dict[str, Any]:
+    """把服务端 ``late_verdict`` 审计标记合入证据对象（不改调用方对象）。"""
+    base: dict[str, Any] = {}
+    if isinstance(evidence, Mapping):
+        base = dict(evidence)
+    elif isinstance(evidence, str) and evidence.strip():
+        text = evidence.strip()
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            parsed = None
+        base = dict(parsed) if isinstance(parsed, dict) else {"ref": text}
+    base[RESERVED_EVIDENCE_KEY] = dict(marker)
+    return base
+
+
+def normalize_verdict_origin(value: Any) -> str:
+    """provenance 归一（缺值 / 脏值一律 ``gate`` —— fail closed，绝不当成 late）。"""
+    text = str(value or "").strip().lower()
+    return text if text in VERDICT_ORIGINS else VERDICT_ORIGIN_GATE
+
+
 def append_result(
     conn: sqlite3.Connection,
     issue_id: str,
@@ -755,6 +845,7 @@ def append_result(
     decider_source: str = DECIDER_SOURCE_SLOT,
     decider_mode: str = status_policy.DECIDER_MODE_INDEPENDENT,
     self_decided: bool | int = False,
+    verdict_origin: str = VERDICT_ORIGIN_GATE,
 ) -> str:
     """追加一条门禁结论（**只 INSERT**）；返回 ``gate_result_id``。
 
@@ -763,6 +854,9 @@ def append_result(
     0.8.3 · #510 审计三列（默认 = 老行为，老调用点不破）：
     ``decider_source``（``slot`` | ``assignee_fallback``）、
     ``decider_mode``（``independent`` | ``self_ok``）、``self_decided``（0/1）。
+
+    0.8.3 · #434 M1：``verdict_origin``（``gate`` | ``late``，默认 ``gate``）——
+    正常门禁判定与 ``record_skips`` 保持 ``gate``；late-verdicts 端点写 ``late``。
     """
     key = str(gate_key or "").strip().lower()
     if key not in GATE_KEYS:
@@ -771,6 +865,12 @@ def append_result(
     if verdict not in DECISIONS:
         raise IssueGateError(
             CODE_INVALID_ARGUMENT, f"门禁判定只能是 {list(DECISIONS)}，收到 {decision!r}"
+        )
+    origin = str(verdict_origin or VERDICT_ORIGIN_GATE).strip().lower()
+    if origin not in VERDICT_ORIGINS:
+        raise IssueGateError(
+            CODE_INVALID_ARGUMENT,
+            f"verdict_origin 只能是 {list(VERDICT_ORIGINS)}，收到 {verdict_origin!r}",
         )
     if not _has_table(conn):
         raise IssueGateError(
@@ -786,8 +886,8 @@ def append_result(
     conn.execute(
         "INSERT INTO issue_gate_results (gate_result_id, issue_id, gate_key, decision,"
         " decided_by, reason, evidence_json, snapshot_ref, created_at_ms,"
-        " decider_source, decider_mode, self_decided)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " decider_source, decider_mode, self_decided, verdict_origin)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             rid,
             str(issue_id or ""),
@@ -801,6 +901,7 @@ def append_result(
             source,
             mode,
             1 if self_decided else 0,
+            origin,
         ),
     )
     return rid
@@ -811,6 +912,9 @@ def _results_item(row: sqlite3.Row) -> dict[str, Any]:
 
     0.8.3 · #510：带 ``decider_source`` / ``decider_mode`` / ``self_decided``；
     老行（074 之前）读回 ``slot`` / ``independent`` / ``false``。
+
+    0.8.3 · #434 M1：带 ``verdict_origin``（``gate`` | ``late``；老行缺列 / 脏值
+    读回 ``gate``，绝不当成 late）与派生 ``late`` 布尔。
     """
     try:
         evidence = json.loads(row["evidence_json"] or "{}")
@@ -819,6 +923,7 @@ def _results_item(row: sqlite3.Row) -> dict[str, Any]:
     source = _text(row, "decider_source") or DECIDER_SOURCE_SLOT
     if source not in DECIDER_SOURCES:
         source = DECIDER_SOURCE_SLOT
+    origin = normalize_verdict_origin(_text(row, "verdict_origin"))
     return {
         "gate_result_id": str(row["gate_result_id"] or ""),
         "gate_key": str(row["gate_key"] or ""),
@@ -831,6 +936,8 @@ def _results_item(row: sqlite3.Row) -> dict[str, Any]:
         "decider_source": source,
         "decider_mode": normalize_decider_mode(_text(row, "decider_mode")),
         "self_decided": bool(_int(row, "self_decided")),
+        "verdict_origin": origin,
+        "late": origin == VERDICT_ORIGIN_LATE,
     }
 
 
@@ -843,7 +950,7 @@ def results_for(
     columns = guard.table_columns(conn, "issue_gate_results")
     extra = [
         name if name in columns else f"'' AS {name}"
-        for name in ("decider_source", "decider_mode")
+        for name in ("decider_source", "decider_mode", "verdict_origin")
     ]
     if "self_decided" in columns:
         extra.append("self_decided")
@@ -1172,7 +1279,7 @@ def _batch_gate_inputs(
         columns = guard.table_columns(conn, "issue_gate_results")
         extra = [
             name if name in columns else f"'' AS {name}"
-            for name in ("decider_source", "decider_mode")
+            for name in ("decider_source", "decider_mode", "verdict_origin")
         ]
         extra.append("self_decided" if "self_decided" in columns else "0 AS self_decided")
         try:
@@ -1316,6 +1423,16 @@ __all__ = [
     "DECISION_PASS",
     "DECISION_REWORK",
     "DECISION_SKIPPED",
+    "RESERVED_EVIDENCE_KEY",
+    "VERDICT_ORIGINS",
+    "VERDICT_ORIGIN_GATE",
+    "VERDICT_ORIGIN_LATE",
+    "append_result",
+    "attach_late_marker",
+    "configured_required",
+    "normalize_verdict_origin",
+    "reject_reserved_evidence_key",
+    "require_evidence",
     "GATE_ENTRY_STATUSES",
     "GATE_KEYS",
     "GATE_QA",
