@@ -1610,7 +1610,7 @@ def _verify_role_or_own(
     原动作（``task:update_status`` / ``issue:assign``）的判定**逐字不变**：
     通过就按原路径放行（maintainer 及以上权限、owner 天花板、授权都不动）。
     只有失败是「高档动作你不够格」（见 ``_OWN_FALLBACK_CODES``）时才走回落：
-    ``own_action`` 再验一次主体（凭据 / 账号 / 归属 / 授权 / developer 档角色），
+    ``own_action`` 再验一次主体（凭据 / 账号 / 归属 / 授权 / 角色 ``>= developer``），
     通过后由 :func:`shepherd.flow.authz.own_condition` 判业务条件（当前经办人或
     活跃 Task claim）。条件不过 ⇒ 拒，拒绝码仍是 ``forbidden_role``（403）。
 
@@ -1633,11 +1633,14 @@ def _verify_role_or_own(
     )
     if not own.verified:
         return subject, ""
-    # 「maintainer 及以上原有权限不变」：只有**有效角色恰好是 developer** 才走
-    # own 通道（``own.project_role`` 是实际用于授权的那个身份的角色：``self`` ⇒
-    # 智能体自己的，``owner`` ⇒ owner 的）。maintainer 及以上的失败（哪怕只是
-    # 缺授权 / owner 天花板不足）原样返回，不因持 claim 被改判。
-    if authz.ROLE_ORDER.get(str(own.project_role or ""), 0) != authz.ROLE_ORDER["developer"]:
+    # 0.8.1 · #506：按 ``ROLE_ORDER`` **层级**判（``>= developer``），不再要求「有效
+    # 角色恰好是 developer」。原相等判断让「升角色」变成「丢权限」：maintainer /
+    # owner 缺 opt-in 的 ``task:manage`` 授权时报 ``grant_missing``，本该在 own 通道
+    # 里凭「当前经办人 / 活跃 claim」放行，却被原样打回。reporter（低于 developer）
+    # 仍不得使用 own 通道 —— 不扩大权限。
+    # ``own.project_role`` 是实际用于授权的那个身份的角色：``self`` ⇒ 智能体自己的，
+    # ``owner`` ⇒ owner 的。
+    if authz.ROLE_ORDER.get(str(own.project_role or ""), 0) < authz.ROLE_ORDER["developer"]:
         return subject, ""
     # 条件按**本次实际授权的那个身份**判：``self`` ⇒ 智能体自己；``owner`` ⇒
     # 它的责任主体（owner 模式下经办人 / claim 落在人身上，不落在智能体上）。
@@ -10707,6 +10710,10 @@ def _verify_task_complete(
 ) -> tuple[subjects.Subject, str]:
     """``complete_task`` 的权限判定：maintainer 任意 Task；developer 只能完成**自己的** Task。
 
+    0.8.1 · #506：回落通道按 ``ROLE_ORDER`` **层级**判（``>= developer``）—— maintainer /
+    owner 缺 opt-in 的 ``task:manage`` 授权时，同样可以凭「该 Task 的当前 assignee」
+    完成自己的 Task（不再被「恰好 developer」的相等判断打回）；reporter 仍进不来。
+
     两条通道都先走 :func:`_verify`（凭据 / 账号 / 归属 / 授权 / 项目角色 / owner 天花板），
     不靠字符串比较当权限：
 
@@ -10743,9 +10750,10 @@ def _verify_task_complete(
     )
     if not own.verified:
         return role_subject, ""
-    # 只有**有效角色恰好是 developer** 才走 assignee 通道（maintainer 及以上的
-    # 失败原样返回，不因「这条任务派给了我」被改判）—— 与 _verify_role_or_own 同口径。
-    if authz.ROLE_ORDER.get(str(own.project_role or ""), 0) != authz.ROLE_ORDER["developer"]:
+    # 0.8.1 · #506：按 ``ROLE_ORDER`` 层级判（``>= developer``）—— maintainer / owner
+    # 缺 opt-in ``task:manage`` 授权时同样走这条 assignee 通道（条件仍是
+    # ``assignee == 自己``）；reporter 及以下仍进不来。与 _verify_role_or_own 同口径。
+    if authz.ROLE_ORDER.get(str(own.project_role or ""), 0) < authz.ROLE_ORDER["developer"]:
         return role_subject, ""
     assignee = str(task["assignee"] or "").strip()
     allowed = bool(assignee) and assignee == own.uid

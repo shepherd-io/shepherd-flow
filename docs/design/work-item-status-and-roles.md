@@ -397,7 +397,7 @@ Issue 级门禁判定能力（0.4.0 · 已落地）：
 - `authz` 在原有角色门槛之上增加一层很薄的 `own` 条件检查，动作仍是「角色门槛 + 条件」双判；新增 `issue:start_own`、`issue:resolve_own`、`issue:assign_own`（最低角色 `developer`，授权作用域 `task:work`；不进入 `ROLE_ORDER`）。
 - 条件口径：`issue:start_own` / `issue:resolve_own` = 当前 Assignee，或持有该 Issue 下任一活跃 Task claim（`task_claims.state='active'` 且租约未过期）；`issue:assign_own` = 当前 Assignee（转交）。
 - `maintainer` 及以上原有权限不变；无关的 `developer` 仍 403 `forbidden_role`。
-- `POST .../transitions/start`、`resolve` 与 `POST .../assign` 的命令层先走原动作（`task:update_status` / `issue:assign`），**只有有效角色恰好是 `developer`** 时才回落到对应 own 动作 + 条件；回落失败的拒绝码同样是 `forbidden_role`，且在审计 `checks` 里带 `condition=own_or_assignee`。
+- `POST .../transitions/start`、`resolve` 与 `POST .../assign` 的命令层先走原动作（`task:update_status` / `issue:assign`），只有**有效角色 `>= developer`**（`ROLE_ORDER` 层级，0.8.1 · #506 起由「恰好是 `developer`」的相等判断改为层级比较）时才回落到对应 own 动作 + 条件 —— 缺 opt-in 高档授权（如 `task:manage`）的 `maintainer` / `owner` 因此仍能凭「当前经办人 / 活跃 claim」做自己名下的事，不会因为升角色丢权限；`reporter` 及以下仍进不了 own 通道。回落失败的拒绝码同样是 `forbidden_role`，且在审计 `checks` 里带 `condition=own_or_assignee`。
 - 撤销指派（`assignee_uid=""`）仍归 `maintainer`：`issue:assign_own` 只允许转交给项目成员。
 - 不绕过任何守卫：start 仍判生命周期迁移，resolve 仍要求 Task 全部 `resolved` + 必需联调 Gate `pass`，archive / done 等动作不接受 own 通道。
 - 审计：`issue.started` / `issue.resolved` / `issue.assigned` 事件的 payload 带 `authz_action`，标明这一次是哪条动作授权的（`task:update_status` / `issue:assign` 角色通道，或 `issue:start_own` / `issue:resolve_own` / `issue:assign_own` own 条件通道）。
@@ -788,7 +788,9 @@ DEFAULT 1，`task-settings` 第五字段）：
   `complete` 只表示执行完成（**不**走交付 / 验收，也**不**新增 `acceptance_required`
   开关；`acceptance_independence` 与交付 / 验收路径逐字不变）。
   - 权限：`task:update_status`（maintainer，任意 Task）或该 Task **当前 assignee**
-    （developer 走 `task:claim` 授权 + `task.assignee` 校验）；同 owner 的 sibling agent、
+    （角色 `>= developer` 走 `task:claim` 授权 + `task.assignee` 校验；0.8.1 · #506 起
+    按 `ROLE_ORDER` 层级判，缺 opt-in `task:manage` 的 `maintainer` / `owner` 仍能完成
+    自己名下的 Task，`reporter` 及以下仍被拒）；同 owner 的 sibling agent、
     Issue assignee 都不算权限 ⇒ 403 `forbidden_role`。两条通道都走既有凭据 / 归属 /
     授权 / owner 天花板核验。
   - Task 不存在 ⇒ 404 `task_not_found`；`If-Match: rev=N` 给了且与当前 revision 不符 ⇒

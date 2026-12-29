@@ -20,6 +20,10 @@
 9. 现有 ``create_acceptance`` owner 级独立性（同 owner 分身自验仍 403
    ``self_acceptance_denied``）与交付 / 验收路径不回归；
 10. 契约一致性（路由 / 覆盖）由 ``test_api_contract_conformance.py`` 同批断言。
+11. 0.8.1 · #506：assignee 兜底通道按 ``ROLE_ORDER`` **层级**判（``>= developer``），
+    不再要求「有效角色恰好是 developer」—— maintainer / owner 缺 opt-in
+    ``task:manage`` 授权时仍能完成**自己名下**的 Task（``authz_action=task:claim``）；
+    非 assignee 的 maintainer / owner 仍被拒（``grant_missing``）；reporter 仍被拒。
 
 定向测试，不跑全量 pytest。
 """
@@ -585,3 +589,97 @@ def test_delivery_and_acceptance_path_unchanged_and_self_acceptance_still_denied
     assert _count(world, "SELECT COUNT(*) FROM acceptance_tasks") == 1
     # 验收路径的对外留痕仍是 acceptance.decided（不混入 task.resolved）
     assert _events(world, "task.resolved") == []
+
+
+# ── ⑩ 0.8.1 · #506：兜底通道按 ROLE_ORDER 层级（>= developer） ────────────
+
+
+def _default_grant_token(world: World, uid: str, *, role: str) -> str:
+    """只持 ``DEFAULT_SELF_GRANTS``（**无** opt-in ``task:manage``）的角色凭据。
+
+    夹具缺省「按角色补全全部 self 作用域」会把 ``task:manage`` 也铺上 —— 那样高档
+    通道直接通过，``task:update_status`` 失败后回落到 assignee 通道的那条路径就走不到。
+    关掉补全，得到与 ``ownership.confirm`` 同语义的默认授权集合。
+    """
+    world.grant_scopes_for_role = False
+    return _token(world, uid, role=role)
+
+
+def _grants_of(world: World, uid: str) -> set[str]:
+    from shepherd.identity_store import get_identity_db_path
+
+    conn = sqlite3.connect(get_identity_db_path())
+    try:
+        rows = conn.execute(
+            "SELECT scope FROM agent_permission_grants WHERE agent_uid = ?", (uid,)
+        ).fetchall()
+    finally:
+        conn.close()
+    return {str(row[0]) for row in rows}
+
+
+@pytest.mark.parametrize("role", ["maintainer", "owner"])
+def test_role_at_or_above_developer_without_task_manage_completes_own_task(
+    world: World, role: str
+):
+    """#506：升角色不该丢权限 —— 缺 opt-in ``task:manage`` 时仍能完成自己名下的 Task。
+
+    ⚠️ 契约变更（0.8.1）：assignee 兜底通道原按「有效角色**恰好**是 developer」的相等
+    判断放行；maintainer / owner 缺 ``task:manage`` 时 ``task:update_status`` 报
+    ``grant_missing``，回头走 assignee 通道又被相等判断打回 ⇒ 403 ``grant_missing``。
+    现在按 ``ROLE_ORDER`` 层级判（``>= developer``）—— 授权条件仍是 ``assignee == 自己``。
+    """
+    uid = f"uid-{role}-own"
+    _seed(world, assignee=uid)
+    token = _default_grant_token(world, uid, role=role)
+    grants = _grants_of(world, uid)
+    assert "task:manage" not in grants, grants  # 高档通道确实是缺授权的那一档
+    assert "task:work" in grants and "task:read_own" in grants, grants
+
+    response = _complete(world, token, key=f"idem-own-{role}")
+    assert response.status == 200, response.payload
+    assert response.payload["status"] == "resolved"
+    assert response.payload["changed"] is True
+    ev = json.loads(_events(world, "task.resolved")[0]["payload_json"])
+    assert ev["authz_action"] == "task:claim"
+    assert ev["actor"] == uid
+
+
+@pytest.mark.parametrize("role", ["maintainer", "owner"])
+def test_role_at_or_above_developer_without_task_manage_cannot_complete_others_task(
+    world: World, role: str
+):
+    """层级放宽只对「自己的」Task 生效：非 assignee 仍被拒（403 forbidden_role）。
+
+    失效码从 ``grant_missing``（高档动作缺授权）变成 ``forbidden_role``（assignee 条件
+    不过）—— 这是「进了兜底通道但条件不满足」的正常外观，与 ``_verify_role_or_own``
+    的回落失败同码。
+    """
+    _seed(world, assignee=DEV)  # 派给了别人
+    uid = f"uid-{role}-other"
+    token = _default_grant_token(world, uid, role=role)
+    assert "task:manage" not in _grants_of(world, uid)
+
+    response = _complete(world, token, key=f"idem-other-{role}")
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == "forbidden_role"
+    assert _events(world, "task.resolved") == []
+    assert _one(world, "SELECT status FROM flow_tasks WHERE id = ?", (TASK,))["status"] == "in_progress"
+
+
+def test_reporter_with_default_grants_is_still_denied_on_own_task(world: World):
+    """不扩大 reporter 权限：即使 assignee 是自己 + 持默认授权，也进不了兜底通道。
+
+    拒绝码是高档动作那条（``grant_missing``，原有口径）：reporter 在兜底动作
+    ``task:claim`` 的**角色门槛**（最低 developer）就被拦下，进不到 assignee 条件层。
+    """
+    uid = "uid-reporter-own"
+    _seed(world, assignee=uid)
+    token = _default_grant_token(world, uid, role="reporter")
+    assert "task:work" in _grants_of(world, uid)
+
+    response = _complete(world, token, key="idem-reporter-own")
+    assert response.status == 403, response.payload
+    assert response.payload["code"] == "grant_missing"
+    assert _events(world, "task.resolved") == []
+    assert _one(world, "SELECT status FROM flow_tasks WHERE id = ?", (TASK,))["status"] == "in_progress"

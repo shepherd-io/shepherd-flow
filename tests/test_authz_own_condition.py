@@ -568,8 +568,15 @@ def test_developer_with_default_grants_only_can_start_via_own_condition(world):
     )
 
 
-def test_maintainer_without_grant_does_not_get_own_fallback(world):
-    """maintainer 及以上原有权限不变：仅缺高档授权时不因持 claim 改走 own 通道。"""
+def test_maintainer_without_high_tier_grant_can_use_own_channel_with_claim(world):
+    """#506：maintainer 缺 opt-in 高档授权时，回落 own 通道按 ROLE_ORDER 层级判。
+
+    ⚠️ 契约变更（0.8.1）：原实现要求有效角色**恰好** developer
+    （``ROLE_ORDER.get(role, 0) != ROLE_ORDER["developer"]``），maintainer / owner
+    缺 ``task:manage`` 时 ``task:update_status`` 报 ``grant_missing`` 之后被原样打回 ——
+    效果是「升角色反而丢权限」。现在改为层级比较 ``>= developer``：条件层照旧
+    （当前经办人 / 活跃 claim），reporter 仍进不来。
+    """
     fx.add_member(world.conn, "agent-m2", "maintainer", project_id=PRJ)
     fx.add_account(world.conn, "agent-m2", owner_uid=OWNER)
     fx.bind_agent("agent-m2", OWNER)  # DEFAULT_SELF_GRANTS：无 task:manage
@@ -581,10 +588,59 @@ def test_maintainer_without_grant_does_not_get_own_fallback(world):
     claimed = commands.claim(cred, task_id=task_id, lease_seconds=120)
     assert claimed.ok, claimed.to_dict()
 
+    started = commands.start(cred, story_id=issue_id)
+    assert started.ok, started.to_dict()
+    assert started.data["status"] == "in_progress"
+    assert world.events(issue_id, "issue.started")[0].payload["authz_action"] == (
+        "issue:start_own"
+    )
+
+
+def test_owner_role_without_high_tier_grant_can_use_own_channel_with_claim(world):
+    """#506：owner 角色同样按层级（>= developer）进 own 通道（缺 task:manage）。"""
+    fx.add_member(world.conn, "agent-o2", "owner", project_id=PRJ)
+    fx.add_account(world.conn, "agent-o2", owner_uid=OWNER)
+    fx.bind_agent("agent-o2", OWNER)  # DEFAULT_SELF_GRANTS：无 task:manage
+    cred = subjects.Credential(
+        "agent-o2", key_label="k-o2", authz_revision=1, owner_uid=OWNER
+    )
+    issue_id = world.issue()
+    task_id = world.task_of(issue_id)
+    claimed = commands.claim(cred, task_id=task_id, lease_seconds=120)
+    assert claimed.ok, claimed.to_dict()
+
+    started = commands.start(cred, story_id=issue_id)
+    assert started.ok, started.to_dict()
+    assert world.events(issue_id, "issue.started")[0].payload["authz_action"] == (
+        "issue:start_own"
+    )
+
+
+def test_maintainer_without_grant_and_without_claim_is_still_denied(world):
+    """层级放宽只放宽「角色够不够格进 own 通道」—— 条件层照旧把关。
+
+    untrained 的 maintainer（无 task:manage、既不是经办人也没 claim）仍被拒：403
+    ``forbidden_role``，且拒绝落在 own/assignee 条件层。
+    """
+    fx.add_member(world.conn, "agent-m3", "maintainer", project_id=PRJ)
+    fx.add_account(world.conn, "agent-m3", owner_uid=OWNER)
+    fx.bind_agent("agent-m3", OWNER)  # DEFAULT_SELF_GRANTS：无 task:manage
+    cred = subjects.Credential(
+        "agent-m3", key_label="k-m3", authz_revision=1, owner_uid=OWNER
+    )
+    issue_id = world.issue()
+
     result = commands.start(cred, story_id=issue_id)
     assert not result.ok
-    assert result.code == "grant_missing"
+    assert result.http_status == 403
+    assert result.code == "forbidden_role"
     assert world.row(issue_id)["status"] == "open"
+    assert world.events(issue_id, "issue.started") == []
+    denied_checks = [
+        c for c in result.data["checks"]
+        if not c["ok"] and c["details"].get("condition") == "own_or_assignee"
+    ]
+    assert len(denied_checks) == 1
 
 
 def test_non_member_gets_project_level_denial_not_role(world):
