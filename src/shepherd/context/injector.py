@@ -21,7 +21,7 @@ import sys
 from datetime import datetime
 from typing import Optional
 
-from ..memory_backend import MemoryBackend, MemoryRecord
+from ..memory_backend import MEMORY_ORDER_BY, MemoryBackend, MemoryRecord
 from .injection_config import MemoryInjectionLimits, resolve_injection_limits
 
 
@@ -160,7 +160,7 @@ class MemoryInjector:
             rows = conn.execute(
                 f"""SELECT * FROM memories
                     {where}
-                    ORDER BY confidence DESC, evidence_count DESC
+                    ORDER BY {MEMORY_ORDER_BY}
                     LIMIT ?""",
                 (*params, limit),
             ).fetchall()
@@ -216,5 +216,9 @@ class MemoryInjector:
                     pass
             lines.append(f"- **{m.predicate}**: {m.object} (置信度 {m.confidence:.1f}){ts_suffix}")
         if hidden > 0:
-            lines.append(f"另有 {hidden} 条未注入")
+            # 截断指针行：只追加一句出口（旧句保持不动；hidden == 0 时块字节不变）。
+            # docs/design/memory-retrieval-governance.md §2.4.2 / §7.2 M1b
+            lines.append(
+                f"另有 {hidden} 条未注入 → 用 memory_search(query=…) 检索"
+            )
         return "\n".join(lines)

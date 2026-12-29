@@ -415,6 +415,67 @@ class TestUpdateEvidence:
         results = await backend.retrieve("ou_ev", "user")
         assert results[0].evidence_count >= 2  # 1 + 1 increment
 
+    async def test_update_evidence_resets_decay_clock(self, backend):
+        """被新对话证据验证 ⇒ decay_started_at 重置为当前时刻（§4.4）。"""
+        rid = await backend.store(MemoryRecord(
+            scope="user",
+            user_id="ou_ev",
+            agent_profile="test",
+            category="fact",
+            predicate="ev_decay",
+            object="ev_obj_decay",
+            confidence=0.7,
+            source="observed",
+            tier="decay",
+            decay_started_at="2026-01-01 00:00:00",
+        ))
+        with sqlite3.connect(backend.db_path) as conn:
+            conn.execute(
+                "UPDATE memories SET updated_at = '2026-01-01 00:00:00' WHERE id = ?",
+                (rid,),
+            )
+            conn.commit()
+
+        updated = await backend.update_evidence("ev_decay", "ev_obj_decay", "ou_ev")
+
+        assert updated == 1
+        with sqlite3.connect(backend.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = dict(conn.execute(
+                "SELECT evidence_count, updated_at, decay_started_at FROM memories WHERE id = ?",
+                (rid,),
+            ).fetchone())
+        assert row["evidence_count"] == 2
+        assert row["updated_at"] > "2026-01-01 00:00:00"
+        assert row["decay_started_at"] is not None
+        assert row["decay_started_at"] > "2026-01-01 00:00:00"
+
+    async def test_update_evidence_without_decay_column_is_noop_not_crash(self, backend):
+        """旧库缺 decay_started_at 列 ⇒ 跳过该列（no-op），仍递增，不崩。"""
+        rid = await backend.store(MemoryRecord(
+            scope="agent",
+            user_id=None,
+            agent_profile="test",
+            category="fact",
+            predicate="ev_old",
+            object="ev_obj_old",
+            confidence=0.7,
+            source="observed",
+        ))
+        with sqlite3.connect(backend.db_path) as conn:
+            conn.execute("DROP INDEX IF EXISTS idx_memories_decay")
+            conn.execute("ALTER TABLE memories DROP COLUMN decay_started_at")
+            conn.commit()
+
+        updated = await backend.update_evidence("ev_old", "ev_obj_old")
+
+        assert updated == 1
+        with sqlite3.connect(backend.db_path) as conn:
+            count = conn.execute(
+                "SELECT evidence_count FROM memories WHERE id = ?", (rid,)
+            ).fetchone()[0]
+        assert count == 2
+
 
 # ── abstract interface ──────────────────────────
 

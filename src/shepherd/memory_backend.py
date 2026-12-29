@@ -25,6 +25,14 @@ from typing import Optional
 # Data model
 # ═══════════════════════════════════════════════
 
+#: 记忆检索/注入的**唯一**排序键（置信度 → 证据数 → 新近 → id 兜底）·
+#: Single source of the memory ranking order: confidence, evidence, recency, id.
+#:
+#: 注入器（``retrieve_by_tier`` / 共享长期段）与 ``tools/memory_search.py`` 都引用
+#: 这一个常量 —— 两处各写一份 ``ORDER BY`` 就是下一次「注入块顺序 ≠ 召回顺序」的
+#: 漂移（docs/design/memory-retrieval-governance.md §2.2.3）。改排序时两边一起变。
+MEMORY_ORDER_BY = "confidence DESC, evidence_count DESC, updated_at DESC, id DESC"
+
 @dataclass
 class MemoryRecord:
     """单条记忆记录 — 三层记忆模型 v1.2。"""
@@ -763,22 +771,35 @@ class ImprintBackend(MemoryBackend):
         object: str,
         user_id: Optional[str] = None,
     ) -> int:
-        """递增 evidence_count（已有相同记录时）。返回 updated 数量。"""
+        """递增 evidence_count（已有相同记录时）。返回 updated 数量。
+
+        命中即「被新的对话证据验证」⇒ 同时把 ``decay_started_at`` 重置为当前时刻
+        （docs/design/session-and-memory.md §4.4；docs/design/memory-retrieval-governance.md
+        §3.4.1；时间格式与 ``promote_tier`` / ``apply_decay`` 一致）。旧库缺列 ⇒
+        跳过该列（no-op），仍递增 evidence_count，不崩。
+        """
         with self._connect() as conn:
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            assignments = (
+                "evidence_count = evidence_count + 1,"
+                " updated_at = datetime('now', 'localtime')"
+            )
+            if "decay_started_at" in columns:
+                assignments += ", decay_started_at = datetime('now', 'localtime')"
             if user_id:
                 cur = conn.execute(
-                    """UPDATE memories
-                       SET evidence_count = evidence_count + 1,
-                           updated_at = datetime('now', 'localtime')
+                    f"""UPDATE memories
+                       SET {assignments}
                        WHERE predicate = ? AND object = ?
                          AND user_id = ? AND scope = 'user' AND status = 'active'""",
                     (predicate, object, user_id),
                 )
             else:
                 cur = conn.execute(
-                    """UPDATE memories
-                       SET evidence_count = evidence_count + 1,
-                           updated_at = datetime('now', 'localtime')
+                    f"""UPDATE memories
+                       SET {assignments}
                        WHERE predicate = ? AND object = ?
                          AND scope = 'agent' AND status = 'active'""",
                     (predicate, object),
@@ -1026,7 +1047,7 @@ class ImprintBackend(MemoryBackend):
             rows = conn.execute(
                 f"""SELECT * FROM memories
                     {where}
-                    ORDER BY confidence DESC, evidence_count DESC, updated_at DESC
+                    ORDER BY {MEMORY_ORDER_BY}
                     LIMIT ?""",
                 (*params, limit),
             ).fetchall()
