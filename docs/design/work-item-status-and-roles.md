@@ -332,6 +332,7 @@
 - 项目级 `PATCH /v1/projects/{projectId}` 扩展：可设 `review_required` / `qa_required`（布尔，默认 `false`），仅 `maintainer` / `owner`；写 `project.gate_policy_changed`。
 - `POST /v1/issues/{issueId}/status-corrections`（0.7.0 · #434 M5 · 已落地）：**管理员状态纠错** —— 任意来源状态（含 `done`、含 `archived`）→ 项目当前有效状态目录里的任意状态。body 必填 `target_status` + `reason`，可选 `evidence`；仅 `maintainer` / `owner`（`issue:correct_status`，与 `issue:gate_decide` 同档），`developer` / `reporter` ⇒ 403，自动化主体 ⇒ 403 `automation_principal_denied`。**不是 `reopen`**：不走迁移矩阵、不复用任何正常迁移入口；`archived` 永不是目标（`invalid_status`）；目标 == 当前 ⇒ 200 `changed=false`。状态真变化 ⇒ `reopen_count + 1`（快照 `cycle:N -> N+1`）、`revision + 1`、只追加 `issue.status_corrected` 事件 + 一条同名结构化应用日志；不写 `issue_gate_results`、不伪造 pass / rework、不动 `resolved_at_ms` / `verified_at_ms`。详见 §8.14。
 - `PATCH /v1/tasks/{taskId}` / `PATCH /v1/phases/{phaseId}`（0.5.3 · 已落地）：只改 `title`（body 白名单只认它）；`Idempotency-Key` 与 `If-Match` 必填；同值 ⇒ 200 `changed=false`（不涨版本、不写事件）、有变化 ⇒ `revision+1` + `task.updated` / `phase.updated`。Task 权限 = `task:update_status`（maintainer）或 `task:update_own`（own 条件层）；Phase 权限 = `issue:update`（developer 并集创建者本人）。详见 §8.10。
+- `POST /v1/workflow/policies/{policyKey}/clone` 与 `POST /v1/workflow/policies/{policyKey}/rebind-issues`（0.8.2 · #511 设计基线，未实现）：前者以既有策略（含内置 `default`）为底稿克隆一份新策略；后者把**存量 Issue** 的 `workflow_policy_key` 改绑到目标策略（选择器二选一、`dry_run`、跳过并报告）。绑定变更**仍不自动追溯**已有 Issue —— 重绑是显式动作。详见 §8.15 与 [workflow-policy-clone-rebind.md](workflow-policy-clone-rebind.md)。
 
 旧的具体动作端点可以保留为 `transitions` 的别名；新客户端只依赖 `available_actions`。
 
@@ -1026,6 +1027,50 @@ Task 状态是数据不是 schema，`flow_tasks.status` 无 CHECK，不重建表
   记录（只记不拦）。纠错后的新迁移仍按正常 effect 守卫。
 - **写入者登记**：`lifecycle_actions.correct_status` 已登记进
   `tests/test_flow_reopen_guard.py::ISSUE_STATUS_WRITERS`（带守卫四条理由）。
+
+### 8.15 策略克隆与存量 Issue 重绑（0.8.2 · #511 设计基线）
+
+**问题**：0.6.0 起策略矩阵是数据（`workflow_policies` / `workflow_transitions`），但只有
+「从零写」一条入口，且 `issues.workflow_policy_key` 只在**创建时**被咨询一次 —— 加了 /
+改绑定的项目，存量 Issue 永远留在 `default`，没有任何 API / CLI 能改这一列。
+
+**方案**（完整决策与判定表见 [workflow-policy-clone-rebind.md](workflow-policy-clone-rebind.md)）：
+
+- **克隆** `POST /v1/workflow/policies/{policyKey}/clone`（`{policyKey}` = 源，`default`
+  合法）：body 只给 `{policy_key, name, reason}`；忠实拷贝 `initial_status` 与全部迁移边
+  （含 `allowed_roles` / `allow_any_developer` / `require_reason`，`transition_key` 照抄），
+  新行 `builtin=0` / `revision=1`；不拷 `revision`、不拷绑定 / Issue / 角色预设。源用同一支
+  `_validate_policy_payload` 复核（坏源 ⇒ 400，不洗坏配置）。`If-Match: rev=0`；重复 key
+  ⇒ 409 `version_conflict` / `duplicate_key`；`default` 保留 ⇒ 400 `builtin_policy_immutable`；
+  审计复用 `workflow.policy_changed`（`operation="clone"` + `cloned_from` +
+  `cloned_from_revision`），不新增 action 名。
+- **重绑** `POST /v1/workflow/policies/{policyKey}/rebind-issues`（`{policyKey}` = 目标）：
+  选择器二选一 —— `issue_ids`（1..500、不重复、可跨项目）或 `project_id + from_policy_key`
+  （+ 可选 `status[]` / `issue_type` / `business_line_key`）；混用 / 缺项 / 空数组 / 超限 ⇒
+  400 `invalid_argument`。可迁判据只有一条：**当前状态 ∈ 目标策略可达节点集**（与
+  `validate_reachability` 同一支 `reachable_statuses`），不查门禁 / 角色 / assignee。
+  `archived` / `already_on_target_policy` / `status_not_in_target_policy` ⇒ **跳过并报告**
+  （200，`skipped[]`）；id 不存在 / 权限不足 / 目标策略缺失或坏 / 头或选择器非法 ⇒ **整批
+  拒绝、零写入**。整批单事务 + 行级 `revision` CAS；只改 `workflow_policy_key` + `revision`
+  + `updated_at`，状态 / 角色 / assignee / 归档列一字不动。`dry_run` 走同一段代码、**不登记
+  幂等**。`If-Match` = 目标策略 revision。
+- **权限**：克隆沿用全局 `workflow:manage` 口径；重绑**逐项目** `workflow:manage`
+  （显式名单跨项目时每个 project 各判一次，任一不足 ⇒ 403、零写入）—— 全局配置的「任意项目
+  maintainer」不能用来改别的项目的 Issue。
+- **审计**：每被改 Issue 一条 `issue.workflow_policy_changed`（`resource_type=issue`，
+  payload 带 `from_policy_key` / `to_policy_key` / `status` / `reason` / `actor`）；不写批级
+  事件，按 `request_id` / `idempotency_key` 分组即一批；`applied == 0` / `dry_run` 不写事件。
+- **读面**：`GET /v1/issues/{issueId}/workflow` 与 Issue / 项目事件流自动反映新策略；绑定读面
+  新增派生**漂移块** `existing_issues{matched, on_policy, on_other_policy, by_policy}`
+  （`PUT` 与 `GET /v1/projects/{projectId}/workflow-bindings` 每行同形、不落库），解析唯一
+  真源抽出 `workflow_config.resolve_binding_row()`。
+- **零迁移、零新配置键、零新依赖**：复用 062 已有的表与 `domain_events` / 幂等表；绑定变更
+  **不**自动重绑（重绑是显式动作 + 审计）；旧库缺表走 `_precondition` 结构化失败。
+- **与 #510 的边界**：不触碰 gate decider（`require_deciders` / `authorize_decider` /
+  `role_assignee`），不在策略 schema 上预留门禁字段；重绑不补 `reviewer_uid` / `qa_uid`、
+  不重跑门禁。
+- **落地状态**：设计定稿（docs-only），拆 M1（克隆）/ M2（重绑 + 漂移 + CLI + 文档），
+  契约操作数 `196 → 197 → 198`，同步点见设计文档 §8.3。
 
 ## 九、验收标准
 
