@@ -45,12 +45,16 @@ class MemoryCurator:
     """每周记忆整理器。
 
     执行顺序：
-    1. 短期记忆衰减 (>7天 → ×0.70)
-    2. 短期→衰减 晋升 (>7天 + confidence still > 0.3)
+    1. 短期→衰减 晋升 (>7天 + confidence > 0.3)
+    2. 短期记忆衰减 (>7天 → ×0.70)
     3. 衰减记忆衰减 (>14天 → ×0.85)
     4. 衰减→长期 自动稳定 (evidence≥5 + 30天≥0.8 + ≥2 Agent)
     5. 衰减到底归档 (confidence < 0.2)
     6. 容量溢出归档 (active memories > 100 per user)
+
+    第 1 步必须先于第 2 步：衰减（apply_decay）会把 decay_started_at 写成 now，
+    而晋升判据读的正是 decay_started_at or created_at —— 先衰减会把同一轮的
+    >7 天条件抹掉，decay tier 永远为空。
     """
 
     # 衰减因子（对齐设计 v1.2）
@@ -76,11 +80,11 @@ class MemoryCurator:
         report = CuratorReport()
 
         try:
-            # 1. 短期记忆衰减
-            report.short_decayed = await self._decay_short_term()
-
-            # 2. 短期→衰减 晋升
+            # 1. 短期→衰减 晋升（必须先于衰减：衰减会重置 decay_started_at）
             report.short_to_decay = await self._promote_short_to_decay()
+
+            # 2. 短期记忆衰减（仅剩未晋升的低置信短期记忆）
+            report.short_decayed = await self._decay_short_term()
 
             # 3. 衰减记忆衰减
             report.decay_decayed = await self._decay_decay()
@@ -107,28 +111,14 @@ class MemoryCurator:
         )
         return report
 
-    # ── 1. 短期记忆衰减 ─────────────────────────
-
-    async def _decay_short_term(self) -> int:
-        """短期记忆 >7天未验证 → confidence × 0.70。"""
-        candidates = await self.backend.get_decay_candidates(days_since=7, limit=200)
-        count = 0
-        for m in candidates:
-            if m.tier != "short_term":
-                continue
-            # 检查是否真的 >7天
-            if not self._days_since(m.decay_started_at or m.created_at, 7):
-                continue
-            new_conf = await self.backend.apply_decay(m.id, self.SHORT_TERM_DECAY)
-            logger.debug("Short-term decay: id=%d '%s' %.4f→%.4f",
-                         m.id, m.predicate, m.confidence, new_conf)
-            count += 1
-        return count
-
-    # ── 2. 短期→衰减 晋升 ────────────────────────
+    # ── 1. 短期→衰减 晋升 ────────────────────────
 
     async def _promote_short_to_decay(self) -> int:
-        """短期记忆 >7天 + confidence > 0.3 → 晋升为衰减。"""
+        """短期记忆 >7天 + confidence > 0.3 → 晋升为衰减。
+
+        必须先于 ``_decay_short_term`` 执行：晋升判据读 ``decay_started_at or
+        created_at``，而衰减会把 ``decay_started_at`` 重置为 now。
+        """
         candidates = await self.backend.get_decay_candidates(days_since=7, limit=200)
         count = 0
         for m in candidates:
@@ -141,6 +131,24 @@ class MemoryCurator:
             await self.backend.promote_tier(m.id, "decay")
             logger.debug("Short→Decay: id=%d '%s' conf=%.4f",
                          m.id, m.predicate, m.confidence)
+            count += 1
+        return count
+
+    # ── 2. 短期记忆衰减 ─────────────────────────
+
+    async def _decay_short_term(self) -> int:
+        """短期记忆 >7天未验证（且未晋升）→ confidence × 0.70。"""
+        candidates = await self.backend.get_decay_candidates(days_since=7, limit=200)
+        count = 0
+        for m in candidates:
+            if m.tier != "short_term":
+                continue
+            # 检查是否真的 >7天
+            if not self._days_since(m.decay_started_at or m.created_at, 7):
+                continue
+            new_conf = await self.backend.apply_decay(m.id, self.SHORT_TERM_DECAY)
+            logger.debug("Short-term decay: id=%d '%s' %.4f→%.4f",
+                         m.id, m.predicate, m.confidence, new_conf)
             count += 1
         return count
 
