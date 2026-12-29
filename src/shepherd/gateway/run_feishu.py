@@ -6149,6 +6149,53 @@ async def _finalize_flute_round(flute_adapter, inbound_msg) -> None:
     )
 
 
+async def _replay_pending_closure_deliveries(flute_adapter) -> list:
+    """启动补投：被中断回合里已声明但没写出的收尾（GitHub #306）· Replay closures.
+
+    与 :func:`_finalize_flute_round` 的 ``_deliver`` 同一投递口径（同一协议事实透传：
+    类型 / 幂等键 / 会话 / 脉络锚点），只是待写的行来自 ``runtime.db`` 的 outbox。
+    """
+    async def _deliver(record: dict):
+        return await _deliver_out_async(
+            record["target"],
+            record["body"],
+            kind=KIND_RESPONSE,
+            adapter=flute_adapter,
+            sender="",
+            platform_payload={
+                "msg_type": record["closure_type"],
+                "msg_id": record["msg_id"],
+                "conversation_id": record["conversation_id"],
+                "story_id": record["story_id"],
+            },
+        )
+
+    return await flute_closure.replay_pending_closures(
+        _deliver, db_path=RUNTIME_DB_PATH, profile_id=PROFILE
+    )
+
+
+def _replay_pending_closures_on_startup(flute_adapter) -> None:
+    """尽力而为的启动补投（独立线程；失败绝不拦启动）· Best-effort replay on boot."""
+    try:
+        outcomes = asyncio.run(_replay_pending_closure_deliveries(flute_adapter))
+    except Exception as exc:  # noqa: BLE001 - 补投是旁路，绝不拦启动
+        print(
+            f"[flute-closure] ⚠️ 启动补投异常（已吞掉，网关照常启动）: "
+            f"{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        return
+    if not outcomes:
+        return
+    sent = sum(1 for outcome in outcomes if outcome.get("ok"))
+    print(
+        f"[flute-closure] 启动补投结算：{sent}/{len(outcomes)} 条写出"
+        f"（其余留在 pending / abandoned，见上方逐条日志）",
+        flush=True,
+    )
+
+
 if _flute_enabled:
     # 组装归**插件工厂**（接口 I1）：网关不再字面量 import 具体适配器、不再逐键
     # 解析本平台配置、不再手工 ``new``。配置按插件清单（``plugin.yaml`` 的
@@ -6375,6 +6422,14 @@ if _flute_enabled:
     #    铁律要求「收到即留痕」，抢在收据路径之前置停止意图会让关停窗口内的入站帧
     #    无痕丢弃（见适配器 ``stop()`` 的说明）。
     _flute_thread = run_adapter_in_thread(flute_adapter, name="flute-poll")
+    # 启动补投（GitHub #306）：上一进程在回合边界前被 SIGTERM / 硬杀 ⇒ outbox 里
+    # 还留着已声明没写出的收尾。独立线程 + 失败只留痕（旁路，绝不拦启动）。
+    threading.Thread(
+        target=_replay_pending_closures_on_startup,
+        args=(flute_adapter,),
+        daemon=True,
+        name="flute-closure-replay",
+    ).start()
     print(f"[flute] Started — endpoint: {_flute_endpoint}, channels: {_flute_channels}", flush=True)
     # Report startup status with Flute connectivity
     reporter.emit("gateway", reporter.locales.t("gateway.start",

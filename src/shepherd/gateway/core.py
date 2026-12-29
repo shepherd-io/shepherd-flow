@@ -4710,6 +4710,19 @@ class GatewayCore:
                 logger.warning("GatewayCore: turn journal begin failed: %s", exc)
                 _turn_id = ""
 
+        # 收尾声明持久化（GitHub #306）：把本轮台账信息绑进回合上下文 ——
+        # `declare_closure` 只有看到绑定才会把声明写进 outbox（runtime.db），
+        # 回合边界前被 SIGTERM / 硬杀时启动补投据此用同一把 msg_id 幂等补发。
+        # 绑定失败不挡消息（声明仍在本回合内存里，行为与打分前逐字一致）。
+        _turn_binding_token: Any = None
+        if _journal is not None and _turn_id and getattr(_journal, "db_path", None):
+            try:
+                _turn_binding_token = flute_closure.bind_turn(
+                    _turn_id, db_path=_journal.db_path, profile_id=profile_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("GatewayCore: flute closure turn binding failed: %s", exc)
+
         # Build context — load session history from DB
         session_history = self.session_manager.load_messages(session_id)
         # 共享会话（项目域群话题）：一句混着多人的对话 ⇒ 逐条补发言人前缀，
@@ -5309,6 +5322,12 @@ class GatewayCore:
                     _journal.mark_surfaced(_interrupted_turn_id)
             except Exception as exc:  # noqa: BLE001 - 台账失败不挡返回
                 logger.debug("GatewayCore: turn journal complete failed: %s", exc)
+
+        if _turn_binding_token is not None:
+            try:
+                flute_closure.reset_turn(_turn_binding_token)
+            except Exception:  # noqa: BLE001 - 清绑定失败不影响返回
+                pass
 
         return result
 

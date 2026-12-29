@@ -241,6 +241,37 @@ F4 / F5 / F6）：
 - 顺序不变：`connected` / `protocol_status` → 控制帧与未知事件 → 形状校验 →
   `is_self_sender` → 收据 → 路由。self-echo 判据仍在收据之前、仍在合法消息上判定。
 
+### 3.10 中断回合的收尾补投：声明的持久 outbox（#306）
+
+**问题**：声明状态在 `flute_closure.py` 的模块级 dict 里（进程内、回合级）。
+回合边界（唯一写者 `write_declared_closures`）还没跑，进程就被 SIGTERM / 硬杀 ⇒
+声明随进程消失、对端永远等不到回执，新进程的可见面也看不到该会话欠一条收尾。
+`turn_journal`（runtime 迁移 034）只记回合本体（用户消息 / 工具轨迹 / 部分输出），
+不含 `closure_type` / `target` / `body`，从中恢复不出要写什么。
+
+**做法（最小增量）**：runtime 迁移 `037_flute_closure_outbox.sql` 新增
+`flute_closure_outbox` 表（`flute_closure.py::CLOSURE_OUTBOX_DDL` 同源自愈，逐句一致），
+主键 `(profile_id, peer_key, conversation_id)` —— 与内存声明表同键同语义（同会话最后
+一次声明为准）：
+
+- **声明时落库**：网关在回合开始（`GatewayCore._process_for_profile`，拿到 `turn_id`
+  之后）把 `(turn_id, profile_id, runtime.db)` 绑进回合上下文（ContextVar，随执行
+  线程的 `copy_context()` 交接）；`declare_closure` 看到绑定后把最后一次声明 upsert
+  成 `pending`（`attempts=0`、含 `msg_id`）。没有绑定（单测 / 非网关调用）⇒ 纯内存
+  行为逐字不变。
+- **边界回写**：`write_declared_closures` 写出成功 ⇒ 行标 `delivered`（`msg_id` 必须
+  对上，防陈旧边界把新声明标已写）；失败 ⇒ `attempts+1` + `last_error`，行留 `pending`。
+- **启动补投**：`flute_closure.replay_pending_closures(deliver, db_path, profile_id)`
+  只挑**回合 `interrupted`**（`turn_journal` 联查；回合行缺失也视为可补）的 `pending`
+  行，用**同一把** `msg_id`（= `stable_msg_id`，会话＋收尾类型＋正文）幂等补投 ——
+  服务端同键只处理一次，重投安全。`run_feishu` 在牧笛适配器启动后起独立线程调用
+  （`_replay_pending_closures_on_startup`，失败只留痕，绝不拦启动）。
+- **重试有界**：每次补投失败 `attempts+1`；达到 `OUTBOX_MAX_ATTEMPTS`（5）⇒
+  `abandoned`，会话放回**未闭合可见面**（下一回合模型看得见还欠收尾）。成功 ⇒ 从可见面
+  撤下并标 `delivered`；再跑一次不会重复发。
+- **旧数据兼容**：表是纯增量 `CREATE TABLE IF NOT EXISTS`；老 runtime.db 直接补表，
+  既有中断回合（无 outbox 行）不被重放、行为不变。已终结行保留 7 天后清理。
+
 ---
 
 ## 四、边界与不变量
