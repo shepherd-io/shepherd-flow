@@ -526,3 +526,60 @@ def test_operation_lookup_requires_a_credential(world: World):
     response = _call(world, "GET", "/v1/operations/whatever-key")
     assert response.status == 401, response.payload
     assert response.payload["code"] == "unauthorized"
+
+
+# ── ⑥ 四态跟随 assignee（#539）：open → assigned / assigned → open ──────────
+
+
+def test_reassign_moves_an_open_task_to_assigned(world: World):
+    """``open`` 无主 + reassign 到人 ⇒ ``status='assigned'``（不再停在 ``open``）。"""
+    _project(world)
+    maintainer = _token(world, MAINTAINER, role="maintainer")
+    before = _one(world, "SELECT status, assignee FROM flow_tasks WHERE id = ?", (TASK,))
+    assert (before["status"], before["assignee"]) == ("open", "")
+
+    response = _reassign(world, maintainer)
+
+    assert response.status == 200, response.payload
+    task = _one(world, "SELECT status, assignee FROM flow_tasks WHERE id = ?", (TASK,))
+    assert (task["status"], task["assignee"]) == ("assigned", DEVELOPER2)
+
+
+def test_withdrawing_a_task_resets_assigned_back_to_open(world: World):
+    """``to_uid=""`` 撤回 ⇒ ``assignee=''`` 且 ``assigned`` 回 ``open``（回到可领取）。"""
+    _project(world)
+    maintainer = _token(world, MAINTAINER, role="maintainer")
+    assigned = _reassign(world, maintainer)
+    assert assigned.status == 200, assigned.payload
+    assert (
+        _one(world, "SELECT status FROM flow_tasks WHERE id = ?", (TASK,))["status"]
+        == "assigned"
+    )
+
+    withdrawn = _reassign(world, maintainer, to_uid="", reason="withdraw", key="idem-withdraw-01")
+
+    assert withdrawn.status == 200, withdrawn.payload
+    task = _one(world, "SELECT status, assignee FROM flow_tasks WHERE id = ?", (TASK,))
+    assert (task["status"], task["assignee"]) == ("open", "")
+
+
+@pytest.mark.parametrize("status", ["in_progress", "resolved"])
+def test_reassign_does_not_move_non_open_states(world: World, status: str):
+    """``in_progress`` / 终态只换人，状态原样 —— 状态机仍归 claim / release / verdict 推。"""
+    _project(world)
+    maintainer = _token(world, MAINTAINER, role="maintainer")
+    conn = world.writer()
+    try:
+        conn.execute(
+            "UPDATE flow_tasks SET status = ?, assignee = ? WHERE id = ?",
+            (status, DEVELOPER, TASK),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    response = _reassign(world, maintainer)
+
+    assert response.status == 200, response.payload
+    task = _one(world, "SELECT status, assignee FROM flow_tasks WHERE id = ?", (TASK,))
+    assert (task["status"], task["assignee"]) == (status, DEVELOPER2)

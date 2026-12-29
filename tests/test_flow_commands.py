@@ -780,3 +780,79 @@ def test_start_run_by_another_subject_is_denied(world):
     assert denied.code == subjects.CODE_NOT_TASK_RESPONSIBLE
     assert denied.http_status == 403
     assert world.count("SELECT COUNT(*) FROM runs") == 0
+
+
+# ── 四态跟随 assignee（#539）：open → assigned / assigned → open / in_progress 不动 ──
+
+
+def test_dispatch_moves_an_open_task_to_assigned_and_keeps_in_progress(world):
+    story_id = world.story()
+    world.start(story_id)
+    task_id = world.task(story_id)
+
+    dispatched = commands.dispatch(world.cred["agent-b"], task_id=task_id, to_uid="agent-a")
+    assert dispatched.ok, dispatched.to_dict()
+    assert dispatched.data["changed"] is True
+    row = world.one("SELECT status, assignee FROM flow_tasks WHERE id = ?", (task_id,))
+    assert (row["status"], row["assignee"]) == ("assigned", "agent-a")
+
+    # 同一个人再派一次、状态已一致 ⇒ 幂等 no-op（不涨 revision）
+    again = commands.dispatch(world.cred["agent-b"], task_id=task_id, to_uid="agent-a")
+    assert again.ok and again.data["changed"] is False
+    assert again.revision == dispatched.revision
+
+    # in_progress：只换人，不推状态机
+    world.conn.execute("UPDATE flow_tasks SET status = 'in_progress' WHERE id = ?", (task_id,))
+    world.conn.commit()
+    switched = commands.dispatch(world.cred["agent-b"], task_id=task_id, to_uid="agent-a2")
+    assert switched.ok, switched.to_dict()
+    row = world.one("SELECT status, assignee FROM flow_tasks WHERE id = ?", (task_id,))
+    assert (row["status"], row["assignee"]) == ("in_progress", "agent-a2")
+
+
+def test_dispatch_heals_a_legacy_open_task_that_already_has_an_assignee(world):
+    """旧数据里 ``open + assignee`` 的不一致行：再派同一个人 ⇒ 扶正成 ``assigned``。"""
+    story_id = world.story()
+    world.start(story_id)
+    task_id = world.task(story_id)
+    world.conn.execute(
+        "UPDATE flow_tasks SET status = 'open', assignee = 'agent-a' WHERE id = ?", (task_id,)
+    )
+    world.conn.commit()
+
+    healed = commands.dispatch(world.cred["agent-b"], task_id=task_id, to_uid="agent-a")
+
+    assert healed.ok and healed.data["changed"] is True
+    row = world.one("SELECT status, assignee FROM flow_tasks WHERE id = ?", (task_id,))
+    assert (row["status"], row["assignee"]) == ("assigned", "agent-a")
+
+
+def test_decline_clears_an_assigned_task_back_to_open(world):
+    story_id = world.story()
+    world.start(story_id)
+    task_id = world.task(story_id)
+    dispatched = commands.dispatch(world.cred["agent-b"], task_id=task_id, to_uid="agent-a")
+    assert dispatched.ok, dispatched.to_dict()
+
+    declined = commands.decline(world.cred["agent-a"], task_id=task_id, reason="not mine")
+
+    assert declined.ok, declined.to_dict()
+    row = world.one("SELECT status, assignee FROM flow_tasks WHERE id = ?", (task_id,))
+    assert (row["status"], row["assignee"]) == ("open", "")
+
+
+def test_decline_on_an_in_progress_task_keeps_the_status(world):
+    story_id = world.story()
+    world.start(story_id)
+    task_id = world.task(story_id)
+    world.conn.execute(
+        "UPDATE flow_tasks SET status = 'in_progress', assignee = 'agent-a' WHERE id = ?",
+        (task_id,),
+    )
+    world.conn.commit()
+
+    declined = commands.decline(world.cred["agent-a"], task_id=task_id, reason="not mine")
+
+    assert declined.ok, declined.to_dict()
+    row = world.one("SELECT status, assignee FROM flow_tasks WHERE id = ?", (task_id,))
+    assert (row["status"], row["assignee"]) == ("in_progress", "")

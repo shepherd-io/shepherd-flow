@@ -7000,6 +7000,26 @@ def delete_project_member(
         return _fail(CODE_INTERNAL_ERROR, str(exc))
 
 
+def _status_after_assignee(task_status: object, assignee: object) -> str:
+    """按 Task 四态规则推导「设置 / 清空 ``assignee`` 之后」的状态。
+
+    规则与一次性迁移 ``_migrate_task_four_state``（``open`` + 有主 ⇒ ``assigned``）
+    以及 ``create_task``（建任务时就按有无 assignee 落 ``assigned`` / ``open``）同源：
+
+    - ``open`` + 有主 ⇒ ``assigned``：有主未开工 = 已分配；
+    - ``assigned`` + 无主 ⇒ ``open``：撤回 / 拒绝后回到可领取；
+    - ``in_progress`` / ``resolved`` / 终态一律原样返回 —— 改派只换人，不越权推状态机。
+    """
+    current = str(task_status or "").strip()
+    has_owner = bool(str(assignee or "").strip())
+    lowered = current.lower()
+    if lowered == "open" and has_owner:
+        return "assigned"
+    if lowered == "assigned" and not has_owner:
+        return "open"
+    return current
+
+
 def dispatch(
     credential: subjects.Credential | None,
     *,
@@ -7013,7 +7033,13 @@ def dispatch(
     path: str | None = None,
     now_ms: int | None = None,
 ) -> CommandResult:
-    """把任务派给 ``to_uid``（``task:dispatch`` = maintainer）。"""
+    """把任务派给 ``to_uid``（``task:dispatch`` = maintainer）。
+
+    ``open`` 且有主的任务落 ``assigned``（有主未开工 = 已分配，与 ``create_task`` 同源，
+    见 :func:`_status_after_assignee`）；``in_progress`` / 终态不动。同一个人再派一次
+    且状态已一致 ⇒ 200 ``changed=false``（不涨 revision、不写事件）；旧数据里
+    ``open + assignee`` 的不一致行在这一次里被顺手扶正成 ``assigned``。
+    """
     task_s = str(task_id or "").strip()
     target = str(to_uid or "").strip()
     if not task_s or not target:
@@ -7056,7 +7082,12 @@ def dispatch(
                     f"revision {expected} != {current}",
                     current_revision=current,
                 )
-            if str(task["assignee"] or "").strip() == target:
+            # 四态规则：open + 有主 ⇒ assigned（与 create_task / 迁移同源）；其余状态原样。
+            next_status = _status_after_assignee(task["status"], target)
+            if (
+                str(task["assignee"] or "").strip() == target
+                and next_status == str(task["status"] or "").strip()
+            ):
                 result = CommandResult(
                     True,
                     "",
@@ -7068,9 +7099,9 @@ def dispatch(
                 return result
 
             updated = conn.execute(
-                "UPDATE flow_tasks SET assignee = ?, revision = revision + 1 "
+                "UPDATE flow_tasks SET assignee = ?, status = ?, revision = revision + 1 "
                 "WHERE id = ? AND revision = ?",
-                (target, task_s, current),
+                (target, next_status, task_s, current),
             )
             if int(updated.rowcount or 0) == 0:
                 return _fail(CODE_VERSION_CONFLICT, "任务在判定后被改动", current_revision=current)
@@ -8572,7 +8603,10 @@ def reassign(
     继承基点的落点是**上一条领取行**的 ``handoff_commit``（该列的用途就是
     「撤权/改派时的继承基点」）；一条历史领取行都没有时，只体现在事件与响应里。
 
-    不改 ``status``：改派只换人，任务状态机仍归 claim / release / verdict 推。
+    不改 ``in_progress`` / 终态：改派只换人，任务状态机仍归 claim / release / verdict 推；
+    只有四态规则里的那一对机械转换跟着 assignee 走（见 :func:`_status_after_assignee`）——
+    ``open`` 且被派到人 ⇒ ``assigned``（有主未开工 = 已分配），``to_uid=""`` 撤回时
+    ``assigned`` 回 ``open``（回到可领取）。两者都是既有规则，不引入新状态或新权限。
     """
     task_s = str(task_id or "").strip()
     target = str(to_uid or "").strip()
@@ -8660,10 +8694,11 @@ def reassign(
                 handoff_fence = int(handoff["fence"] or 0) if "fence" in handoff.keys() else None
 
             current = _revision_of(task)
+            next_status = _status_after_assignee(task["status"], target)
             updated = conn.execute(
-                "UPDATE flow_tasks SET assignee = ?, revision = revision + 1 "
+                "UPDATE flow_tasks SET assignee = ?, status = ?, revision = revision + 1 "
                 "WHERE id = ? AND revision = ?",
-                (target, task_s, current),
+                (target, next_status, task_s, current),
             )
             if int(updated.rowcount or 0) == 0:
                 return _fail(CODE_VERSION_CONFLICT, "任务在判定后被改动", current_revision=current)
@@ -8766,7 +8801,9 @@ def decline(
     （payload 带 ``reason`` / ``from_uid`` / ``expired_claims``）。
     **不删任何历史**：claim 行、交付、验收、事件全部留在账上 ——
     拒绝只改「现在归谁」，不改「曾经发生过什么」。
-    ``status`` 不动（状态机仍归 claim / release / verdict 推）。
+    ``status`` 只在四态规则要求时跟着走：``assigned`` ⇒ ``open``（回到可领取，见
+    :func:`_status_after_assignee`）；``in_progress`` / 终态不动（状态机仍归
+    claim / release / verdict 推）。
     """
     task_s = str(task_id or "").strip()
     reason_s = str(reason or "").strip()
@@ -8821,10 +8858,11 @@ def decline(
                 )
 
             current = _revision_of(task)
+            next_status = _status_after_assignee(task["status"], "")
             updated = conn.execute(
-                "UPDATE flow_tasks SET assignee = '', revision = revision + 1 "
+                "UPDATE flow_tasks SET assignee = '', status = ?, revision = revision + 1 "
                 "WHERE id = ? AND revision = ?",
-                (task_s, current),
+                (next_status, task_s, current),
             )
             if int(updated.rowcount or 0) == 0:
                 return _fail(CODE_VERSION_CONFLICT, "任务在判定后被改动", current_revision=current)

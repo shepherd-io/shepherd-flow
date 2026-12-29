@@ -442,3 +442,54 @@ def test_reassign_still_requires_the_to_uid_field(world: World):
     assert _one(world, "SELECT assignee FROM flow_tasks WHERE id = ?", (TASK,))[
         "assignee"
     ] == ASSIGNEE
+
+
+# ── ⑥ 四态跟随 assignee（#539）：assigned → open，in_progress 不动 ───────────
+
+
+def _set_status(world: World, status: str) -> None:
+    conn = world.writer()
+    try:
+        conn.execute("UPDATE flow_tasks SET status = ? WHERE id = ?", (status, TASK))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_declining_an_assigned_task_returns_it_to_open(world: World):
+    """``assigned`` 上被派人拒绝 ⇒ ``assignee=''`` 且 ``status='open'``（回到可领取）。"""
+    _seed(world)
+    _set_status(world, "assigned")
+    assignee = _token(world, ASSIGNEE)
+
+    response = _decline(world, assignee, key="idem-decline-assigned")
+
+    assert response.status == 200, response.payload
+    task = _one(world, "SELECT status, assignee FROM flow_tasks WHERE id = ?", (TASK,))
+    assert (task["status"], task["assignee"]) == ("open", "")
+
+
+def test_declining_an_in_progress_task_keeps_the_status(world: World):
+    """``in_progress`` 上拒绝只退人、不改状态（状态机仍归 claim / release / verdict 推）。"""
+    _seed(world)
+    _set_status(world, "in_progress")
+    assignee = _token(world, ASSIGNEE)
+
+    response = _decline(world, assignee, key="idem-decline-in-progress")
+
+    assert response.status == 200, response.payload
+    task = _one(world, "SELECT status, assignee FROM flow_tasks WHERE id = ?", (TASK,))
+    assert (task["status"], task["assignee"]) == ("in_progress", "")
+
+
+def test_reassign_withdrawal_from_assigned_returns_to_open(world: World):
+    """``to_uid=""`` 撤回时 ``assigned`` 回 ``open``（与拒绝同一口径）。"""
+    _seed(world)
+    _set_status(world, "assigned")
+    maintainer = _token(world, MAINTAINER, role="maintainer")
+
+    response = _reassign(world, maintainer, to_uid="", key="idem-withdraw-assigned")
+
+    assert response.status == 200, response.payload
+    task = _one(world, "SELECT status, assignee FROM flow_tasks WHERE id = ?", (TASK,))
+    assert (task["status"], task["assignee"]) == ("open", "")
