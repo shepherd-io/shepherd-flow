@@ -44,6 +44,7 @@ from typing import Any, Callable, Mapping
 from . import _sqlite_guard as guard
 from . import authz
 from . import events
+from . import status_policy
 from . import subjects
 
 # ── 门禁键 / 判定 / 策略 ──────────────────────────────────────────────────
@@ -51,6 +52,16 @@ from . import subjects
 GATE_REVIEW = "review"
 GATE_QA = "qa"
 GATE_KEYS: tuple[str, ...] = (GATE_REVIEW, GATE_QA)
+
+#: 0.8.3 · #510：判定人来源（落 ``issue_gate_results.decider_source`` 与门禁事件）。
+DECIDER_SOURCE_SLOT = "slot"
+DECIDER_SOURCE_ASSIGNEE_FALLBACK = "assignee_fallback"
+DECIDER_SOURCE_NONE = "none"
+DECIDER_SOURCES: tuple[str, ...] = (
+    DECIDER_SOURCE_SLOT,
+    DECIDER_SOURCE_ASSIGNEE_FALLBACK,
+    DECIDER_SOURCE_NONE,
+)
 
 DECISION_PASS = "pass"
 DECISION_REWORK = "rework"
@@ -187,8 +198,143 @@ def policy_of(row: Any, gate_key: str) -> str:
 
 
 def decider_of(row: Any, gate_key: str) -> str:
-    """该门禁的判定人槽位（空串 = 未指定）。"""
+    """该门禁的判定人槽位（空串 = 未指定）。纯旧列读取（低层 / 兼容用）。
+
+    0.8.3 · #510：判定与投影不再直接用它 —— 有效判定人走 :func:`effective_decider`
+    （``issue_roles`` 优先 + ``self_ok`` 经办人兜底）。
+    """
     return _text(row, slot_column(gate_key))
+
+
+# ── 有效判定人（0.8.3 · #510，单一真源）──────────────────────────────────────
+
+def decider_role_key(gate_key: str) -> str:
+    """门禁 → Issue 级角色 key（``review``→``reviewer``，``qa``→``qa``）。"""
+    return status_policy.ROLE_REVIEWER if gate_key == GATE_REVIEW else status_policy.ROLE_QA
+
+
+def normalize_decider_mode(value: Any) -> str:
+    """判定人模式归一（展示 / 投影用：缺值 / 脏值一律 ``independent``，绝不放宽）。"""
+    text = str(value or "").strip()
+    return text if text in status_policy.VALID_DECIDER_MODES else status_policy.DECIDER_MODE_INDEPENDENT
+
+
+def _policy_gate_modes(conn: sqlite3.Connection | None, policy_key: str) -> dict[str, str]:
+    """按策略 key 读两列判定人模式（**展示用容错读**：缺表 / 缺行 / 缺列 / 脏值 ⇒ ``independent``）。"""
+    modes: dict[str, str] = {
+        gate: status_policy.DECIDER_MODE_INDEPENDENT for gate in GATE_KEYS
+    }
+    if conn is None or not guard.has_table(conn, "workflow_policies"):
+        return modes
+    try:
+        columns = guard.table_columns(conn, "workflow_policies")
+        wanted = [
+            (gate, status_policy.DECIDER_MODE_COLUMNS[gate])
+            for gate in GATE_KEYS
+            if status_policy.DECIDER_MODE_COLUMNS[gate] in columns
+        ]
+        if not wanted:
+            return modes
+        select = ", ".join(column for _gate, column in wanted)
+        found = conn.execute(
+            f"SELECT {select} FROM workflow_policies WHERE policy_key = ?",
+            (str(policy_key or ""),),
+        ).fetchone()
+    except sqlite3.Error:
+        return modes
+    if found is None:
+        return modes
+    for index, (gate, _column) in enumerate(wanted):
+        try:
+            raw = str(found[index] or "").strip()
+        except (IndexError, KeyError):
+            raw = ""
+        modes[gate] = normalize_decider_mode(raw)
+    return modes
+
+
+def decider_modes_for_row(
+    conn: sqlite3.Connection | None,
+    row: Any,
+    *,
+    cache: dict[str, dict[str, str]] | None = None,
+) -> dict[str, str]:
+    """该 Issue 所绑策略（``workflow_policy_key``，空 ⇒ ``default``）的两道门禁模式。
+
+    ``cache``（关键字可选，按 ``policy_key`` 缓存，批量读面共用一份）给了就复用 ——
+    绝不逐行 ``load_policy``（策略配置校验重）；容错读，缺列 / 脏值 ⇒ ``independent``。
+    """
+    key = status_policy.policy_key_of(row) or status_policy.DEFAULT_POLICY_KEY
+    if cache is not None and key in cache:
+        return cache[key]
+    modes = _policy_gate_modes(conn, key)
+    if cache is not None:
+        cache[key] = modes
+    return modes
+
+
+def _decider_from_parts(
+    row: Any, gate_key: str, *, mode: str, issue_role_uid: str = ""
+) -> tuple[str, str]:
+    """有效判定人的纯计算：``issue_roles`` 显式行 > 旧列 >（仅 ``self_ok``）经办人 > 空。"""
+    slot = str(issue_role_uid or "").strip() or decider_of(row, gate_key)
+    if slot:
+        return slot, DECIDER_SOURCE_SLOT
+    if normalize_decider_mode(mode) == status_policy.DECIDER_MODE_SELF_OK:
+        assignee = _text(row, "assignee")
+        if assignee:
+            return assignee, DECIDER_SOURCE_ASSIGNEE_FALLBACK
+    return "", DECIDER_SOURCE_NONE
+
+
+def _issue_role_slots(
+    conn: sqlite3.Connection | None, row: Any
+) -> dict[str, str]:
+    """两道门禁角色的**显式**负责人（``issue_roles`` 优先 → 旧列；不兜底）。"""
+    iid = _text(row, "id")
+    out: dict[str, str] = {}
+    for gate_key in GATE_KEYS:
+        role_key = decider_role_key(gate_key)
+        out[role_key] = status_policy.explicit_role_assignee(
+            conn, row, role_key, issue_id=iid
+        )
+    return out
+
+
+def effective_decider(
+    conn: sqlite3.Connection | None,
+    row: Any,
+    gate_key: str,
+    *,
+    modes: Mapping[str, str] | None = None,
+    role_slots: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """该门禁的**有效**判定人 ``(uid, source)``（0.8.3 · #510 单一真源）。
+
+    解析顺序（设计 §4.1）：
+
+    1. ``issue_roles`` 对应角色行（非空）⇒ ``(uid, "slot")``；
+    2. 旧列 ``issues.reviewer_uid`` / ``qa_uid``（非空）⇒ ``(uid, "slot")``；
+    3. 两者都空、且策略该门禁 ``mode == self_ok``、且 ``issues.assignee`` 非空
+       ⇒ ``(assignee, "assignee_fallback")``；
+    4. 否则 ``("", "none")``。
+
+    ``modes`` / ``role_slots``（关键字可选）：调用方（``gate_plan`` / 批量读面）已备好
+    的缓存，避免逐行查库；不给 ⇒ 按 Issue 行现读。
+    """
+    key = str(gate_key or "").strip().lower()
+    if key not in GATE_KEYS:
+        return "", DECIDER_SOURCE_NONE
+    mode_map = modes if modes is not None else decider_modes_for_row(conn, row)
+    mode = normalize_decider_mode(mode_map.get(key))
+    role_key = decider_role_key(key)
+    if role_slots is not None:
+        issue_role_uid = str(role_slots.get(role_key) or "").strip()
+    else:
+        issue_role_uid = status_policy.explicit_role_assignee(
+            conn, row, role_key, issue_id=_text(row, "id")
+        )
+    return _decider_from_parts(row, key, mode=mode, issue_role_uid=issue_role_uid)
 
 
 def snapshot_ref_of(row: Any) -> str:
@@ -243,8 +389,15 @@ def _effective_gate_from(
     *,
     switch_on: Callable[[str], bool],
     latest: Mapping[str, Any] | None,
+    decider_uid: str = "",
+    decider_source: str = DECIDER_SOURCE_NONE,
+    decider_mode: str = status_policy.DECIDER_MODE_INDEPENDENT,
 ) -> dict[str, Any]:
-    """``effective_gate`` 的纯计算部分（数据由调用方备好：批量读面复用同一份口径）。"""
+    """``effective_gate`` 的纯计算部分（数据由调用方备好：批量读面复用同一份口径）。
+
+    0.8.3 · #510：每道门禁 info 同时带**有效判定人**三字段（``decider_uid`` /
+    ``decider_source`` / ``decider_mode``）—— 读面与判定同源，不再各自调 ``decider_of``。
+    """
     policy = policy_of(row, gate_key)
     if policy == POLICY_REQUIRE:
         info: dict[str, Any] = {
@@ -260,11 +413,21 @@ def _effective_gate_from(
         info["required"] = False
         info["skipped"] = True
         info["skip_reason"] = str(latest.get("reason") or "")
+    info["decider_uid"] = str(decider_uid or "")
+    info["decider_source"] = str(decider_source or DECIDER_SOURCE_NONE)
+    info["decider_mode"] = normalize_decider_mode(decider_mode)
     return info
 
 
-def effective_gate(conn: sqlite3.Connection, row: Any, gate_key: str) -> dict[str, Any]:
-    """这一道门禁**现在**是否生效 + 来源（``issue`` / ``project``）。
+def effective_gate(
+    conn: sqlite3.Connection,
+    row: Any,
+    gate_key: str,
+    *,
+    modes: Mapping[str, str] | None = None,
+    role_slots: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """这一道门禁**现在**是否生效 + 来源（``issue`` / ``project``）+ 有效判定人。
 
     ``require`` ⇒ 生效；``skip`` ⇒ 不生效；``inherit`` ⇒ 取项目开关。
 
@@ -272,16 +435,28 @@ def effective_gate(conn: sqlite3.Connection, row: Any, gate_key: str) -> dict[st
     ``decision=skipped`` ⇒ 该门禁对本快照不再生效 —— 后续把项目开关打开、把 Issue
     覆盖改成 ``require`` 都**不追溯**（只对新 Issue 或显式 reopen 之后的快照生效）。
     ``skipped`` 标记由 :func:`record_skips` 写入（门禁被越过的那一刻）。
+
+    ``modes`` / ``role_slots``（关键字可选）：调用方批量复用时的缓存（见
+    :func:`decider_modes_for_row` / :func:`_issue_role_slots`）。
     """
     issue_id = _text(row, "id")
     latest: dict[str, Any] | None = None
     if issue_id and _has_table(conn):
         latest = current_decision(conn, issue_id, gate_key, snapshot_ref_of(row))
+    key = str(gate_key or "").strip().lower()
+    mode_map = modes if modes is not None else decider_modes_for_row(conn, row)
+    mode = normalize_decider_mode(mode_map.get(key))
+    uid, source = effective_decider(
+        conn, row, key, modes=mode_map, role_slots=role_slots
+    )
     return _effective_gate_from(
         row,
         gate_key,
-        switch_on=lambda key: project_switch_on(conn, _text(row, "project_id"), key),
+        switch_on=lambda g: project_switch_on(conn, _text(row, "project_id"), g),
         latest=latest,
+        decider_uid=uid,
+        decider_source=source,
+        decider_mode=mode,
     )
 
 
@@ -290,44 +465,68 @@ def _gate_plan_from(
     *,
     switch_on_of: Callable[[str], bool],
     latest_of: Callable[[str], Mapping[str, Any] | None],
+    modes: Mapping[str, str] | None = None,
+    role_slots: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """``gate_plan`` 的纯计算部分：项目开关与快照结论由调用方提供。"""
-    return {
-        "snapshot_ref": snapshot_ref_of(row),
-        "review": _effective_gate_from(
-            row, GATE_REVIEW, switch_on=switch_on_of, latest=latest_of(GATE_REVIEW)
-        ),
-        "qa": _effective_gate_from(
-            row, GATE_QA, switch_on=switch_on_of, latest=latest_of(GATE_QA)
-        ),
-    }
+    """``gate_plan`` 的纯计算部分：项目开关 / 快照结论 / 策略模式由调用方备好。"""
+    mode_map = modes or {}
+    slots = role_slots or {}
+    plan: dict[str, Any] = {"snapshot_ref": snapshot_ref_of(row)}
+    for gate_key in GATE_KEYS:
+        mode = normalize_decider_mode(mode_map.get(gate_key))
+        uid, source = _decider_from_parts(
+            row,
+            gate_key,
+            mode=mode,
+            issue_role_uid=str(slots.get(decider_role_key(gate_key)) or ""),
+        )
+        plan[gate_key] = _effective_gate_from(
+            row,
+            gate_key,
+            switch_on=switch_on_of,
+            latest=latest_of(gate_key),
+            decider_uid=uid,
+            decider_source=source,
+            decider_mode=mode,
+        )
+    return plan
 
 
 def gate_plan(conn: sqlite3.Connection, row: Any) -> dict[str, Any]:
-    """两道门禁的有效策略 + 当前交付快照。"""
+    """两道门禁的有效策略 + 当前交付快照 + 有效判定人（读面 / 判定同一真源）。"""
     issue_id = _text(row, "id")
     table_ok = bool(issue_id and _has_table(conn))
     snapshot = snapshot_ref_of(row)
+    modes = decider_modes_for_row(conn, row)
+    role_slots = _issue_role_slots(conn, row)
     return _gate_plan_from(
         row,
         switch_on_of=lambda key: project_switch_on(conn, _text(row, "project_id"), key),
         latest_of=lambda key: (
             current_decision(conn, issue_id, key, snapshot) if table_ok else None
         ),
+        modes=modes,
+        role_slots=role_slots,
     )
 
 
 def require_deciders(conn: sqlite3.Connection, row: Any) -> None:
-    """``in_progress -> resolved`` 的前置：生效的门禁必须有判定人。
+    """``in_progress -> resolved`` 的前置：生效的门禁必须有**有效**判定人。
+
+    0.8.3 · #510：判据从「槽位非空」改为「:func:`effective_decider` 非空」——
+    ``self_ok`` 且经办人非空时由经办人兜底，不再报 ``*_uid_required``。
 
     Raises:
-        IssueGateError: ``reviewer_uid_required`` / ``qa_uid_required``。
+        IssueGateError: ``reviewer_uid_required`` / ``qa_uid_required``
+            （details 带 ``decider_mode`` 与 ``assignee_present``）。
     """
+    modes = decider_modes_for_row(conn, row)
+    role_slots = _issue_role_slots(conn, row)
     for gate_key in GATE_KEYS:
-        info = effective_gate(conn, row, gate_key)
+        info = effective_gate(conn, row, gate_key, modes=modes, role_slots=role_slots)
         if not info["required"]:
             continue
-        if decider_of(row, gate_key):
+        if info.get("decider_uid"):
             continue
         code = CODE_REVIEWER_UID_REQUIRED if gate_key == GATE_REVIEW else CODE_QA_UID_REQUIRED
         label = "Review" if gate_key == GATE_REVIEW else "QA"
@@ -336,6 +535,8 @@ def require_deciders(conn: sqlite3.Connection, row: Any) -> None:
             f"{label} 门禁生效但没有指定判定人（{slot_column(gate_key)} 为空）",
             gate_key=gate_key,
             snapshot_ref=snapshot_ref_of(row),
+            decider_mode=info.get("decider_mode", status_policy.DECIDER_MODE_INDEPENDENT),
+            assignee_present=bool(_text(row, "assignee")),
         )
 
 
@@ -350,8 +551,8 @@ def authorize_decider(
     actor_owner_uid: str = "",
     maintainer_bypass: bool = False,
     role_authorized: bool | None = None,
-) -> str:
-    """判「这个人能不能判这道门禁」；返回该门禁的判定人 uid。
+) -> dict[str, Any]:
+    """判「这个人能不能判这道门禁」；返回本次判定事实（0.8.3 · #510）。
 
     ``maintainer_bypass``（0.5.4 · #406）：调用方已确认 actor 在项目里是
     **maintainer / owner 角色** —— 门禁判定的责任身份对维护者及以上不设限
@@ -364,19 +565,46 @@ def authorize_decider(
     maintainer 旁路）。给 ``None`` = 没有策略上下文（直接调用生命周期服务的老
     调用点）⇒ 逐字保持 0.5.4 口径：只认槽位持有人（或 ``maintainer_bypass``）。
 
+    0.8.3 · #510 判定人模式（``workflow_policies.gate_deciders``）：
+
+    - 判定人槽位走 :func:`effective_decider`（``issue_roles`` > 旧列 > （仅
+      ``self_ok``）经办人 > 空）；空 ⇒ ``*_uid_required``（details 带
+      ``decider_mode`` / ``assignee_present``）。
+    - ``independent``（默认）：逐字保持既有独立性判据 —— ``authz.acceptance_independence``
+      （owner 级）不通过 ⇒ ``self_review`` / ``self_qa`` 或 ``owner_unknown``。
+    - ``self_ok``：**显式解析**双方 ``owner_uid``（不调 ``acceptance_independence``，
+      避免它的「同 uid 先返回 denied」短路把 ``owner_unknown`` 吞掉）；任一方解析不出
+      ⇒ ``owner_unknown``（与 ``independent`` 同判、不放宽）；都解析得出 ⇒ 免除「同一
+      责任主体」拒绝，``self_decided = (decider == assignee) or (owner 相同)``。
+    - 项目角色门槛（``>= developer``）、maintainer 旁路、``decided_by`` 记实际下判人
+      全部不变。
+
+    Returns:
+        ``{"decider": str, "decider_source": "slot" | "assignee_fallback",
+        "decider_mode": "independent" | "self_ok", "self_decided": bool}``
+        —— ``decider`` 是实际下判人（= ``decided_by`` 落库值）。
+
     Raises:
         IssueGateError: ``reviewer_uid_required`` / ``qa_uid_required`` /
             ``not_reviewer`` / ``not_qa`` / ``self_review`` / ``self_qa`` /
             ``owner_unknown``。
     """
     actor = str(actor_uid or "").strip()
-    slot = decider_of(row, gate_key)
+    key = str(gate_key or "").strip().lower()
+    mode = status_policy.DECIDER_MODE_INDEPENDENT
+    source = DECIDER_SOURCE_NONE
+    slot = ""
+    if key in GATE_KEYS:
+        mode = normalize_decider_mode(decider_modes_for_row(conn, row).get(key))
+        slot, source = effective_decider(conn, row, key)
     if not slot:
         code = CODE_REVIEWER_UID_REQUIRED if gate_key == GATE_REVIEW else CODE_QA_UID_REQUIRED
         raise IssueGateError(
             code,
             f"门禁没有指定判定人（{slot_column(gate_key)} 为空）",
             gate_key=gate_key,
+            decider_mode=mode,
+            assignee_present=bool(_text(row, "assignee")),
         )
     if role_authorized is None:
         allowed = bool(maintainer_bypass) or slot == actor
@@ -386,7 +614,12 @@ def authorize_decider(
         code = CODE_NOT_REVIEWER if gate_key == GATE_REVIEW else CODE_NOT_QA
         label = "Review" if gate_key == GATE_REVIEW else "QA"
         raise IssueGateError(
-            code, f"只有当前 {label} 判定人能判这道门禁", gate_key=gate_key, decider_uid=slot
+            code,
+            f"只有当前 {label} 判定人能判这道门禁",
+            gate_key=gate_key,
+            decider_uid=slot,
+            decider_mode=mode,
+            decider_source=source,
         )
     # 谁在判：策略引擎放行（角色持有人 / 维护者旁路）记 actor 本人 —— 默认矩阵里
     # 角色持有人就是槽位持有人，与 0.5.4 的 ``slot`` 逐字相同；不冒用别人的身份。
@@ -399,9 +632,41 @@ def authorize_decider(
             "Issue 没有经办人登记，无法证明门禁判定的独立性",
             gate_key=gate_key,
             missing="assignee",
+            decider_mode=mode,
+            decider_source=source,
         )
     submitter_owner = authz.owner_uid_of(assignee_uid, conn=conn)
     decider_owner = str(actor_owner_uid or "").strip() or authz.owner_uid_of(decider, conn=conn)
+
+    if mode == status_policy.DECIDER_MODE_SELF_OK:
+        # 身份可证明性硬失败（与 independent 同判）：显式解析，绝不被同 uid 短路吞掉。
+        if not submitter_owner or not decider_owner:
+            missing = [
+                f"{label}={uid}"
+                for label, uid, owner in (
+                    ("assignee", assignee_uid, submitter_owner),
+                    ("decider", decider, decider_owner),
+                )
+                if not owner
+            ]
+            raise IssueGateError(
+                CODE_OWNER_UNKNOWN,
+                "无法解析经办人或判定人的责任主体，独立性不可证明",
+                gate_key=gate_key,
+                assignee_uid=assignee_uid,
+                decider_uid=decider,
+                decider_mode=mode,
+                decider_source=source,
+                reason="owner_uid 不可得: " + ",".join(missing),
+            )
+        self_decided = (decider == assignee_uid) or (submitter_owner == decider_owner)
+        return {
+            "decider": decider,
+            "decider_source": source,
+            "decider_mode": mode,
+            "self_decided": bool(self_decided),
+        }
+
     decision = authz.acceptance_independence(
         subjects.AuthzSubject(assignee_uid, submitter_owner),
         subjects.AuthzSubject(decider, decider_owner),
@@ -419,9 +684,16 @@ def authorize_decider(
             gate_key=gate_key,
             assignee_uid=assignee_uid,
             decider_uid=decider,
+            decider_mode=mode,
+            decider_source=source,
             reason=decision.detail,
         )
-    return decider
+    return {
+        "decider": decider,
+        "decider_source": source,
+        "decider_mode": mode,
+        "self_decided": False,
+    }
 
 
 # ── 结论存储（只追加）────────────────────────────────────────────────────
@@ -480,10 +752,17 @@ def append_result(
     snapshot_ref: str = "",
     now_ms: int = 0,
     gate_result_id: str = "",
+    decider_source: str = DECIDER_SOURCE_SLOT,
+    decider_mode: str = status_policy.DECIDER_MODE_INDEPENDENT,
+    self_decided: bool | int = False,
 ) -> str:
     """追加一条门禁结论（**只 INSERT**）；返回 ``gate_result_id``。
 
     库层触发器拒 UPDATE / DELETE（应用层不假设触发器在，触发器也不假设应用层先查过）。
+
+    0.8.3 · #510 审计三列（默认 = 老行为，老调用点不破）：
+    ``decider_source``（``slot`` | ``assignee_fallback``）、
+    ``decider_mode``（``independent`` | ``self_ok``）、``self_decided``（0/1）。
     """
     key = str(gate_key or "").strip().lower()
     if key not in GATE_KEYS:
@@ -500,10 +779,15 @@ def append_result(
             gate_key=key,
         )
     rid = str(gate_result_id or "").strip() or f"igr-{uuid.uuid4().hex[:16]}"
+    source = str(decider_source or DECIDER_SOURCE_SLOT).strip()
+    if source not in DECIDER_SOURCES:
+        source = DECIDER_SOURCE_SLOT
+    mode = normalize_decider_mode(decider_mode)
     conn.execute(
         "INSERT INTO issue_gate_results (gate_result_id, issue_id, gate_key, decision,"
-        " decided_by, reason, evidence_json, snapshot_ref, created_at_ms)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " decided_by, reason, evidence_json, snapshot_ref, created_at_ms,"
+        " decider_source, decider_mode, self_decided)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             rid,
             str(issue_id or ""),
@@ -514,17 +798,27 @@ def append_result(
             _evidence_json(evidence),
             str(snapshot_ref or ""),
             int(now_ms or guard.now_ms()),
+            source,
+            mode,
+            1 if self_decided else 0,
         ),
     )
     return rid
 
 
 def _results_item(row: sqlite3.Row) -> dict[str, Any]:
-    """``issue_gate_results`` 一行的投影（单条与批量读面共用同一解析）。"""
+    """``issue_gate_results`` 一行的投影（单条与批量读面共用同一解析）。
+
+    0.8.3 · #510：带 ``decider_source`` / ``decider_mode`` / ``self_decided``；
+    老行（074 之前）读回 ``slot`` / ``independent`` / ``false``。
+    """
     try:
         evidence = json.loads(row["evidence_json"] or "{}")
     except (TypeError, ValueError):
         evidence = {}
+    source = _text(row, "decider_source") or DECIDER_SOURCE_SLOT
+    if source not in DECIDER_SOURCES:
+        source = DECIDER_SOURCE_SLOT
     return {
         "gate_result_id": str(row["gate_result_id"] or ""),
         "gate_key": str(row["gate_key"] or ""),
@@ -534,6 +828,9 @@ def _results_item(row: sqlite3.Row) -> dict[str, Any]:
         "evidence": evidence,
         "snapshot_ref": str(row["snapshot_ref"] or ""),
         "created_at_ms": _int(row, "created_at_ms"),
+        "decider_source": source,
+        "decider_mode": normalize_decider_mode(_text(row, "decider_mode")),
+        "self_decided": bool(_int(row, "self_decided")),
     }
 
 
@@ -543,10 +840,19 @@ def results_for(
     """该 Issue 的门禁结论历史（**倒序**：最新在前）；表不在 ⇒ 空表。"""
     if not _has_table(conn):
         return []
+    columns = guard.table_columns(conn, "issue_gate_results")
+    extra = [
+        name if name in columns else f"'' AS {name}"
+        for name in ("decider_source", "decider_mode")
+    ]
+    if "self_decided" in columns:
+        extra.append("self_decided")
+    else:
+        extra.append("0 AS self_decided")
     sql = (
         "SELECT gate_result_id, issue_id, gate_key, decision, decided_by, reason,"
-        " evidence_json, snapshot_ref, created_at_ms FROM issue_gate_results"
-        " WHERE issue_id = ?"
+        " evidence_json, snapshot_ref, created_at_ms, " + ", ".join(extra) + ""
+        " FROM issue_gate_results WHERE issue_id = ?"
     )
     params: list[Any] = [str(issue_id or "")]
     if gate_key:
@@ -769,7 +1075,11 @@ def _projection_from_plan(
             "source": info["source"],
             "policy": info["policy"],
             "skipped": bool(info.get("skipped")),
-            "decider_uid": decider_of(row, gate_key),
+            # 0.8.3 · #510：有效判定人（Issue 级角色 > 旧列 > self_ok 经办人 > 空）
+            # 与它的来源 / 策略模式；全部取自 plan，不再各自调 decider_of。
+            "decider_uid": str(info.get("decider_uid") or ""),
+            "decider_source": str(info.get("decider_source") or DECIDER_SOURCE_NONE),
+            "decider_mode": normalize_decider_mode(info.get("decider_mode")),
         }
         latest = latest_of(gate_key)
         gates[gate_key] = {
@@ -804,12 +1114,24 @@ def gate_projection(conn: sqlite3.Connection, issue_id: str, row: Any) -> dict[s
 
 def _batch_gate_inputs(
     conn: sqlite3.Connection, rows: list[Any]
-) -> tuple[dict[str, dict[str, bool]], dict[str, dict[str, list[dict[str, Any]]]]]:
-    """整批预取：项目门禁开关（1 条 SQL）+ 整批门禁结论（1 条 SQL）。"""
+) -> dict[str, Any]:
+    """整批预取（每条都只 1 条 SQL，不随 Issue 条数增长）：
+
+    - 项目门禁开关（``projects``）；
+    - 整批门禁结论（``issue_gate_results``）；
+    - 策略门禁判定人模式（``workflow_policies``，按 ``workflow_policy_key``）；
+    - Issue 级显式门禁角色（``issue_roles`` 的 ``reviewer`` / ``qa`` 行）。
+
+    0.8.3 · #510：后两项供 :func:`_gate_plan_from` 计算有效判定人（与单条
+    ``gate_plan`` 同源），绝不逐行 ``load_policy``；缺表 / 缺列 / 脏值 ⇒ 与单条读面
+    同一口径（模式按 ``independent``、角色按旧列）。
+    """
     project_ids: list[str] = []
     seen_projects: set[str] = set()
     issue_ids: list[str] = []
     seen_issues: set[str] = set()
+    policy_keys: list[str] = []
+    seen_policies: set[str] = set()
     for row in rows:
         pid = _text(row, "project_id")
         if pid and pid not in seen_projects:
@@ -819,6 +1141,10 @@ def _batch_gate_inputs(
         if issue_id and issue_id not in seen_issues:
             seen_issues.add(issue_id)
             issue_ids.append(issue_id)
+        policy_key = status_policy.policy_key_of(row) or status_policy.DEFAULT_POLICY_KEY
+        if policy_key not in seen_policies:
+            seen_policies.add(policy_key)
+            policy_keys.append(policy_key)
 
     switches: dict[str, dict[str, bool]] = {}
     if project_ids and guard.has_table(conn, "projects"):
@@ -843,11 +1169,17 @@ def _batch_gate_inputs(
     results: dict[str, dict[str, list[dict[str, Any]]]] = {}
     if issue_ids and _has_table(conn):
         marks = ",".join("?" for _ in issue_ids)
+        columns = guard.table_columns(conn, "issue_gate_results")
+        extra = [
+            name if name in columns else f"'' AS {name}"
+            for name in ("decider_source", "decider_mode")
+        ]
+        extra.append("self_decided" if "self_decided" in columns else "0 AS self_decided")
         try:
             raw_rows = conn.execute(
                 "SELECT gate_result_id, issue_id, gate_key, decision, decided_by, reason,"
-                " evidence_json, snapshot_ref, created_at_ms FROM issue_gate_results"
-                f" WHERE issue_id IN ({marks})"
+                " evidence_json, snapshot_ref, created_at_ms, " + ", ".join(extra)
+                + f" FROM issue_gate_results WHERE issue_id IN ({marks})"
                 " ORDER BY created_at_ms DESC, rowid DESC",
                 tuple(issue_ids),
             ).fetchall()
@@ -857,7 +1189,57 @@ def _batch_gate_inputs(
             iid = str(raw["issue_id"] or "")
             gate_key = str(raw["gate_key"] or "")
             results.setdefault(iid, {}).setdefault(gate_key, []).append(_results_item(raw))
-    return switches, results
+
+    modes: dict[str, dict[str, str]] = {
+        key: {gate: status_policy.DECIDER_MODE_INDEPENDENT for gate in GATE_KEYS}
+        for key in policy_keys
+    }
+    if policy_keys and guard.has_table(conn, "workflow_policies"):
+        try:
+            columns = guard.table_columns(conn, "workflow_policies")
+            wanted_modes = [
+                (gate, status_policy.DECIDER_MODE_COLUMNS[gate])
+                for gate in GATE_KEYS
+                if status_policy.DECIDER_MODE_COLUMNS[gate] in columns
+            ]
+            if wanted_modes:
+                marks = ",".join("?" for _ in policy_keys)
+                select = ", ".join(["policy_key", *(column for _g, column in wanted_modes)])
+                for raw in conn.execute(
+                    f"SELECT {select} FROM workflow_policies WHERE policy_key IN ({marks})",
+                    tuple(policy_keys),
+                ).fetchall():
+                    key = str(raw[0] or "")
+                    modes[key] = {
+                        gate: normalize_decider_mode(raw[index + 1])
+                        for index, (gate, _column) in enumerate(wanted_modes)
+                    }
+        except sqlite3.Error:
+            pass
+
+    role_slots: dict[str, dict[str, str]] = {}
+    if issue_ids and guard.has_table(conn, "issue_roles"):
+        marks = ",".join("?" for _ in issue_ids)
+        try:
+            for raw in conn.execute(
+                "SELECT issue_id, role_key, assignee_uid FROM issue_roles"
+                f" WHERE issue_id IN ({marks}) AND role_key IN (?, ?)",
+                (*issue_ids, status_policy.ROLE_REVIEWER, status_policy.ROLE_QA),
+            ).fetchall():
+                iid = str(raw[0] or "")
+                role_key = str(raw[1] or "")
+                uid = str(raw[2] or "").strip()
+                if iid and role_key and uid:
+                    role_slots.setdefault(iid, {})[role_key] = uid
+        except sqlite3.Error:
+            role_slots = {}
+
+    return {
+        "switches": switches,
+        "results": results,
+        "modes": modes,
+        "role_slots": role_slots,
+    }
 
 
 def batch_gate_projections(
@@ -865,11 +1247,15 @@ def batch_gate_projections(
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """整批 ``gate_projection``（同形状）+ 有效策略计划（供 ``current_responsible`` 复用）。
 
-    查询次数不随 Issue 条数增长：项目开关 1 条 SQL + 门禁结论 1 条 SQL（两条都按
-    整批 id 列表 ``IN`` 一次取全）。缺表 / 缺列 / 脏库 ⇒ 与单条读面同一口径（空结论、
-    开关按关）。
+    查询次数不随 Issue 条数增长：项目开关 / 门禁结论 / 策略模式 / 门禁角色 各 1 条
+    ``IN`` SQL 一次取全。缺表 / 缺列 / 脏库 ⇒ 与单条读面同一口径（空结论、开关按关、
+    模式按 ``independent``）。
     """
-    switches, results = _batch_gate_inputs(conn, list(rows))
+    batch = _batch_gate_inputs(conn, list(rows))
+    switches = batch["switches"]
+    results = batch["results"]
+    modes_by_key = batch["modes"]
+    role_slots_by_issue = batch["role_slots"]
     plans: dict[str, dict[str, Any]] = {}
     projections: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -877,6 +1263,11 @@ def batch_gate_projections(
         project_id = _text(row, "project_id")
         found = results.get(issue_id, {})
         snapshot = snapshot_ref_of(row)
+        policy_key = status_policy.policy_key_of(row) or status_policy.DEFAULT_POLICY_KEY
+        row_modes = modes_by_key.get(policy_key) or {
+            gate: status_policy.DECIDER_MODE_INDEPENDENT for gate in GATE_KEYS
+        }
+        row_slots = role_slots_by_issue.get(issue_id, {})
         plan = _gate_plan_from(
             row,
             switch_on_of=lambda gate_key, _pid=project_id: bool(
@@ -885,6 +1276,8 @@ def batch_gate_projections(
             latest_of=lambda gate_key, _found=found, _snapshot=snapshot: _latest_in(
                 _found.get(gate_key, []), _snapshot
             ),
+            modes=row_modes,
+            role_slots=row_slots,
         )
         plans[issue_id] = plan
         projections[issue_id] = _projection_from_plan(
@@ -915,6 +1308,10 @@ __all__ = [
     "CODE_REVIEW_NOT_PASSED",
     "CODE_SELF_QA",
     "CODE_SELF_REVIEW",
+    "DECIDER_SOURCES",
+    "DECIDER_SOURCE_ASSIGNEE_FALLBACK",
+    "DECIDER_SOURCE_NONE",
+    "DECIDER_SOURCE_SLOT",
     "DECISIONS",
     "DECISION_PASS",
     "DECISION_REWORK",
@@ -938,11 +1335,15 @@ __all__ = [
     "authorize_decider",
     "batch_gate_projections",
     "current_decision",
+    "decider_modes_for_row",
     "decider_of",
+    "decider_role_key",
+    "effective_decider",
     "effective_gate",
     "extract_pr_refs",
     "gate_plan",
     "gate_projection",
+    "normalize_decider_mode",
     "normalize_policy",
     "normalize_project_switch",
     "policy_of",

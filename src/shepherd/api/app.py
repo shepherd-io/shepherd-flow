@@ -9035,6 +9035,10 @@ _ISSUE_GATE_FIELDS: tuple[str, ...] = (
     "reason",
     "reopen_count",
     "revision",
+    # 0.8.3 · #510：判定人来源 / 策略模式 / 是否同一责任主体（审计三字段）
+    "decider_source",
+    "decider_mode",
+    "self_decided",
 )
 
 #: ``POST /v1/tasks/{taskId}/reassign`` 的 200 schema（批次 E）：三样事实，

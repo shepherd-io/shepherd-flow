@@ -1311,7 +1311,7 @@ def gate_decision(
         else:
             # 老调用点（拿不到 project_role）：逐字保持 0.5.4 口径 —— 只认槽位持有人。
             maintainer_bypass = _is_maintainer_role(project_role)
-        decider = issue_gates.authorize_decider(
+        auth = issue_gates.authorize_decider(
             conn,
             row,
             key,
@@ -1322,6 +1322,11 @@ def gate_decision(
         )
     except issue_gates.IssueGateError as exc:
         raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
+    # 0.8.3 · #510：实际下判人 + 判定人来源 / 策略模式 / 是否同一责任主体（审计留痕）。
+    decider = str(auth.get("decider") or "")
+    decider_source = str(auth.get("decider_source") or issue_gates.DECIDER_SOURCE_SLOT)
+    decider_mode = str(auth.get("decider_mode") or status_policy.DECIDER_MODE_INDEPENDENT)
+    self_decided = bool(auth.get("self_decided"))
 
     try:
         evidence_ref = issue_gates.serialize_evidence(evidence)
@@ -1336,6 +1341,9 @@ def gate_decision(
             evidence=evidence,
             snapshot_ref=snapshot,
             now_ms=when,
+            decider_source=decider_source,
+            decider_mode=decider_mode,
+            self_decided=self_decided,
         )
     except issue_gates.IssueGateError as exc:
         raise LifecycleError(exc.code, str(exc), **exc.detail) from exc
@@ -1397,6 +1405,9 @@ def gate_decision(
             "previous_status": status,
             "to_status": target,
             "pr_refs": pr_refs,
+            "decider_source": decider_source,
+            "decider_mode": decider_mode,
+            "self_decided": self_decided,
         }
         _emit(
             conn,
@@ -1438,6 +1449,9 @@ def gate_decision(
             "authz_action": act_authz,
             "snapshot_ref": snapshot,
             "gate_result_id": result_id,
+            "decider_source": decider_source,
+            "decider_mode": decider_mode,
+            "self_decided": self_decided,
             "revision": new_rev,
         }
 
@@ -1472,6 +1486,9 @@ def gate_decision(
         "snapshot_after": f"cycle:{reopen_count}",
         "gates_invalidated": True,
         "pr_refs": pr_refs,
+        "decider_source": decider_source,
+        "decider_mode": decider_mode,
+        "self_decided": self_decided,
     }
     _emit(
         conn,
@@ -1526,6 +1543,9 @@ def gate_decision(
         "gate_result_id": result_id,
         "reason": why,
         "reopen_count": reopen_count,
+        "decider_source": decider_source,
+        "decider_mode": decider_mode,
+        "self_decided": self_decided,
         "revision": new_rev,
     }
 
@@ -1777,6 +1797,17 @@ def _verifier_projection(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str
     return _verifier_projection_from(row, lambda uid: is_human_uid(uid, conn=conn))
 
 
+def _plan_decider_uid(row: Any, gate_info: Mapping[str, Any], gate_key: str) -> str:
+    """``gate_plan`` 里的**有效**判定人（0.8.3 · #510）。
+
+    0.8.3 · #510：``current_responsible`` 不再自己调 ``decider_of`` —— 有效判定人
+    （含 ``self_ok`` 经办人兜底）取自 plan；手工构造、缺该字段的 plan 回落显式槽位
+    （与 0.8.2 及之前逐字同形）。
+    """
+    uid = str(gate_info.get("decider_uid") or "").strip()
+    return uid or issue_gates.decider_of(row, gate_key)
+
+
 def current_responsible_from(
     row: Any,
     *,
@@ -1798,15 +1829,22 @@ def current_responsible_from(
         plan = gate_plan_of(row)
         if plan[issue_gates.GATE_REVIEW]["required"]:
             return _slot_projection(
-                issue_gates.decider_of(row, issue_gates.GATE_REVIEW), "reviewer"
+                _plan_decider_uid(row, plan[issue_gates.GATE_REVIEW], issue_gates.GATE_REVIEW),
+                "reviewer",
             )
         if plan[issue_gates.GATE_QA]["required"]:
-            return _slot_projection(issue_gates.decider_of(row, issue_gates.GATE_QA), "qa")
+            return _slot_projection(
+                _plan_decider_uid(row, plan[issue_gates.GATE_QA], issue_gates.GATE_QA),
+                "qa",
+            )
         return _verifier_projection_from(row, human_of)
     if status == STATUS_REVIEWED:
         plan = gate_plan_of(row)
         if plan[issue_gates.GATE_QA]["required"]:
-            return _slot_projection(issue_gates.decider_of(row, issue_gates.GATE_QA), "qa")
+            return _slot_projection(
+                _plan_decider_uid(row, plan[issue_gates.GATE_QA], issue_gates.GATE_QA),
+                "qa",
+            )
         return _verifier_projection_from(row, human_of)
     if status in (STATUS_ACCEPTED, "refused"):
         return _verifier_projection_from(row, human_of)

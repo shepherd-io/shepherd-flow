@@ -10331,9 +10331,13 @@ components:
           type: object
           description: >-
             每道门禁的**生效**策略与来源（`review` / `qa`）。每项含 `required` /
-            `source`（`issue` | `project`）/ `policy` / `skipped` / `decider_uid`；
-            `skipped=true` 表示当前交付快照上该门禁已被跳过（`decision=skipped`，
-            历史事实 —— 后续打开项目开关或改成 `require` 都不追溯）。
+            `source`（`issue` | `project`）/ `policy` / `skipped` / `decider_uid`
+            （**有效**判定人：`issue_roles` 显式行 > 旧列 `reviewer_uid` / `qa_uid`
+            > 策略 `self_ok` 时兜底到 `assignee` > `""`）/ `decider_source`
+            （`slot` | `assignee_fallback` | `none`）/ `decider_mode`
+            （`independent` | `self_ok`）；`skipped=true` 表示当前交付快照上该门禁已被
+            跳过（`decision=skipped`，历史事实 —— 后续打开项目开关或改成 `require`
+            都不追溯）。
         issue_gates:
           type: object
           description: 每道门禁在当前交付快照上的最新有效结论 + 历史摘要。
@@ -11382,13 +11386,29 @@ components:
         decided_by:
           type: string
           description: >-
-            生效的判定人 uid：责任身份槽位持有人（reviewer_uid / qa_uid），或
-            `maintainer` / `owner` 旁路判定时的实际下判人（0.5.4 · #406）。
+            生效的判定人 uid：有效判定人（`issue_roles` 显式行 > 旧列槽位 >
+            `self_ok` 时兜底到 `assignee`），或 `maintainer` / `owner` 旁路判定时的
+            实际下判人（0.5.4 · #406）。
         authz_action:
           type: string
           description: >-
             本次判定授权的动作（0.5.4 · #406）：`issue:gate_decide`（`maintainer` / `owner`
             不受责任身份限制）或 `issue:review_own` / `issue:qa_own`（当前责任槽位持有人）。
+        decider_source:
+          type: string
+          enum: [slot, assignee_fallback]
+          description: >-
+            0.8.3 · #510：判定人来源（`slot` = 显式槽位 / 角色表；`assignee_fallback`
+            = 槽位为空且策略该门禁 `self_ok` 时兜底到经办人）。
+        decider_mode:
+          type: string
+          enum: [independent, self_ok]
+          description: 0.8.3 · #510：本次判定生效的策略模式（该 Issue 所绑策略的 `gate_deciders[gate].mode`）。
+        self_decided:
+          type: boolean
+          description: >-
+            0.8.3 · #510：判定人与经办人是否同一责任主体（同 uid 或同 `owner_uid`）。
+            `self_ok` 下允许且记为 `true`；`independent` 下恒为 `false`（否则已被拒）。
         snapshot_ref: {type: string, description: 结论绑定的交付快照（cycle:<reopen_count>）}
         gate_result_id: {type: string}
         reason: {type: string}
@@ -11432,6 +11452,17 @@ components:
               gate_key: {type: string, enum: [review, qa]}
               decision: {type: string, enum: [pass, rework, skipped]}
               decided_by: {type: string}
+              decider_source:
+                type: string
+                enum: [slot, assignee_fallback]
+                description: 0.8.3 · #510：判定人来源（旧行读回 `slot`）。
+              decider_mode:
+                type: string
+                enum: [independent, self_ok]
+                description: 0.8.3 · #510：判定时的策略模式（旧行读回 `independent`）。
+              self_decided:
+                type: boolean
+                description: 0.8.3 · #510：判定人与经办人同一责任主体（旧行读回 `false`）。
               reason: {type: string}
               evidence:
                 oneOf:

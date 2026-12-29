@@ -124,6 +124,13 @@ _DEFAULT_DECIDER_MODES: dict[str, str] = {
     gate: DECIDER_MODE_INDEPENDENT for gate in DECIDER_GATE_KEYS
 }
 
+#: Issue 级角色 → 门禁：``self_ok`` 槽位兜底只适用于这两个角色
+#: （``handler`` / ``owner`` / ``pm`` / 自定义角色不参与兜底）。
+DECIDER_ROLE_GATE: dict[str, str] = {
+    ROLE_REVIEWER: "review",
+    ROLE_QA: "qa",
+}
+
 
 class PolicyError(Exception):
     """策略/配置层的拒绝（稳定错误码 + 机器可读 detail）。"""
@@ -642,6 +649,29 @@ def load_policy_for_row(conn: sqlite3.Connection | None, row: Any) -> Policy:
     return load_policy(conn, policy_key_of(row))
 
 
+def decider_mode_for_row(
+    conn: sqlite3.Connection | None,
+    row: Any,
+    gate_key: str,
+    *,
+    policy: Policy | None = None,
+) -> str:
+    """该 Issue 绑定的策略在某道门禁上的判定人模式（0.8.3 · #510）。
+
+    给了 ``policy``（调用方已 :func:`load_policy_for_row`）就直接复用，不再重复读库；
+    未给时按 Issue 行的 ``workflow_policy_key`` 加载（坏配置抛 :class:`PolicyError`，
+    fail closed —— 与 ``load_policy`` 同一口径）。未知门禁 / 不认识的值一律
+    ``independent``（唯一的保守默认：读不出绝不放宽成 ``self_ok``）。
+    """
+    gate = str(gate_key or "").strip().lower()
+    if gate not in DECIDER_GATE_KEYS:
+        return DECIDER_MODE_INDEPENDENT
+    if policy is None:
+        policy = load_policy_for_row(conn, row)
+    mode = str(policy.decider_mode(gate) or "").strip()
+    return mode if mode in VALID_DECIDER_MODES else DECIDER_MODE_INDEPENDENT
+
+
 # ── 迁移查找 ────────────────────────────────────────────────────────────────
 
 
@@ -764,10 +794,10 @@ def _issue_id_of(row: Any, issue_id: str = "") -> str:
     return _text(row, "id")
 
 
-def role_assignee(
+def explicit_role_assignee(
     conn: sqlite3.Connection | None, row: Any, role_key: str, *, issue_id: str = ""
 ) -> str:
-    """该 Issue 上某个角色的人员（``issue_roles`` 优先，回落旧列）。
+    """该 Issue 上某角色的**显式**负责人（``issue_roles`` 优先，回落旧列；不兜底）。
 
     - ``issue_roles`` 有该角色且 ``assignee_uid`` 非空 ⇒ 用它（优先）；
     - 否则回落到旧列：handler→``assignee``、reviewer→``reviewer_uid``、
@@ -796,6 +826,42 @@ def role_assignee(
     return _text(row, column)
 
 
+def role_assignee(
+    conn: sqlite3.Connection | None,
+    row: Any,
+    role_key: str,
+    *,
+    issue_id: str = "",
+    policy: Policy | None = None,
+) -> str:
+    """该 Issue 上某个角色的人员（``issue_roles`` 优先，回落旧列；``self_ok`` 兜底）。
+
+    - ``issue_roles`` 有该角色且 ``assignee_uid`` 非空 ⇒ 用它（优先）；
+    - 否则回落到旧列：handler→``assignee``、reviewer→``reviewer_uid``、
+      qa→``qa_uid``、issue_owner→``owner``；``pm`` 没有旧列 ⇒ 空串；
+    - 0.8.3 · #510：``reviewer`` / ``qa`` 的显式槽位为空、且该 Issue 绑定的策略对应
+      门禁 ``mode == self_ok`` ⇒ 兜底到当前经办人（``issues.assignee``）；``independent``
+      ⇒ 空串。``handler`` / ``owner`` / ``pm`` / 自定义角色**不**参与兜底
+      （``issue_roles`` 显式行永远优先；兜底只发生在解析时，**不**落库）；
+    - ``policy``（关键字可选）：调用方已加载 / 校验过策略时直接传入，避免每次重新
+      ``load_policy``（``evaluate_transition`` 会把同一份策略透传给 ``holds_role``）；
+      不给 ⇒ 按 Issue 行策略懒加载（坏配置 fail closed 抛 :class:`PolicyError`）；
+    - 读不到 / 表缺失 ⇒ 空串（fail closed，不猜谁在角色上）。
+    """
+    key = str(role_key or "").strip()
+    if not key:
+        return ""
+    found_uid = explicit_role_assignee(conn, row, key, issue_id=issue_id)
+    if found_uid:
+        return found_uid
+    gate = DECIDER_ROLE_GATE.get(key)
+    if not gate:
+        return ""
+    if decider_mode_for_row(conn, row, gate, policy=policy) != DECIDER_MODE_SELF_OK:
+        return ""
+    return _text(row, "assignee")
+
+
 def holds_role(
     conn: sqlite3.Connection | None,
     row: Any,
@@ -804,17 +870,19 @@ def holds_role(
     *,
     now_ms: int | None = None,
     issue_id: str = "",
+    policy: Policy | None = None,
 ) -> bool:
     """``uid`` 是否持有该 Issue 的 ``role_key``。
 
     ``handler`` 额外覆盖「持有该 Issue 下任一活跃 Task claim」的人（0.5.4 的经办人
-    语义延续）；其余角色只看单负责人槽位。
+    语义延续）；其余角色只看单负责人槽位。0.8.3 · #510：``policy``（关键字可选）原样
+    透传给 :func:`role_assignee`，已加载的策略不重复读库（签名向后兼容）。
     """
     target = str(uid or "").strip()
     key = str(role_key or "").strip()
     if not target or not key:
         return False
-    if role_assignee(conn, row, key, issue_id=issue_id) == target:
+    if role_assignee(conn, row, key, issue_id=issue_id, policy=policy) == target:
         return True
     if key == ROLE_HANDLER:
         iid = _issue_id_of(row, issue_id)
@@ -979,6 +1047,7 @@ def evaluate_transition(
     effective_uid: str,
     project_role: str,
     now_ms: int | None = None,
+    policy: Policy | None = None,
 ) -> AccessDecision:
     """角色矩阵判定（只判「谁可以做这条迁移」，不判门禁/独立性/完成策略）。
 
@@ -988,6 +1057,10 @@ def evaluate_transition(
     3. ``transition.roles`` 按 **OR** 匹配当前 Issue 角色（``issue_roles`` 优先，
        兼容旧列 / 活跃 claim）。
     4. ``allow_any_developer=1`` 且 developer ⇒ 放行（不继承任何跨门禁豁免）。
+
+    ``policy``（关键字可选，0.8.3 · #510）：调用方已加载策略时传入，``holds_role``
+    直接复用（``self_ok`` 的 ``reviewer`` / ``qa`` 槽位兜底要看该策略的
+    ``gate_deciders``）；不给 ⇒ 仅在需要兜底时懒加载一次（同一次调用内复用）。
     """
     role = str(project_role or "").strip().lower()
     if _role_rank(role) >= authz.ROLE_ORDER["maintainer"]:
@@ -1022,8 +1095,17 @@ def evaluate_transition(
     # 0.6.0 · #419：有效迁移角色 = 策略 allowed_roles ∩ 项目可用角色 ∩ 业务线适用范围。
     # 选择只做过滤：被剔掉的角色不自动放宽、也不静默忽略（拒绝细节带原因）。
     effective_roles, unavailable_roles = _transition_effective_roles(conn, row, transition)
+    loaded_policy = policy
     for role_key in effective_roles:
-        if holds_role(conn, row, role_key, target, now_ms=now_ms):
+        # 0.8.3 · #510：``reviewer`` / ``qa`` 槽位为空时要看策略的 ``self_ok`` 兜底 ⇒
+        # 同一轮循环内懒加载一次并复用（显式槽位存在 / 非门禁角色不读策略）。
+        if (
+            loaded_policy is None
+            and role_key in DECIDER_ROLE_GATE
+            and not explicit_role_assignee(conn, row, role_key)
+        ):
+            loaded_policy = load_policy_for_row(conn, row)
+        if holds_role(conn, row, role_key, target, now_ms=now_ms, policy=loaded_policy):
             return AccessDecision(
                 True,
                 authz_action=_role_action(transition, role_key),
@@ -1120,6 +1202,7 @@ def decide_developer(
             effective_uid=effective_uid,
             project_role=project_role,
             now_ms=now_ms,
+            policy=policy,
         )
     if not union_on_missing:
         raise PolicyError(
@@ -1146,6 +1229,7 @@ def decide_developer(
             effective_uid=effective_uid,
             project_role=project_role,
             now_ms=now_ms,
+            policy=policy,
         )
         if decision.allowed:
             return decision
@@ -1230,6 +1314,11 @@ __all__ = [
     "CODE_FORBIDDEN_ROLE",
     "CODE_INVALID_TRANSITION",
     "CODE_WORKFLOW_CONFIG_INVALID",
+    "DECIDER_GATE_KEYS",
+    "DECIDER_MODE_COLUMNS",
+    "DECIDER_MODE_INDEPENDENT",
+    "DECIDER_MODE_SELF_OK",
+    "DECIDER_ROLE_GATE",
     "DEFAULT_POLICY_KEY",
     "EFFECT_CONFIRM",
     "EFFECT_NORMAL",
@@ -1247,6 +1336,7 @@ __all__ = [
     "ROLE_QA",
     "ROLE_REVIEWER",
     "TERMINAL_STATUS_CATEGORY",
+    "VALID_DECIDER_MODES",
     "VALID_EFFECTS",
     "AccessDecision",
     "Policy",
@@ -1255,7 +1345,9 @@ __all__ = [
     "actions_for_row",
     "actions_for_policy",
     "decide_developer",
+    "decider_mode_for_row",
     "evaluate_transition",
+    "explicit_role_assignee",
     "find_transition",
     "holds_role",
     "load_policy",
