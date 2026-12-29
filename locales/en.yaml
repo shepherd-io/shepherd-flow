@@ -206,7 +206,11 @@ tool:
     list_flute_agents: "list agents"
     write_signal: "write {signal_type}"
     declare_closure: "declare {closure_type}"
-    remember: "{predicate}"
+    # memory write channel — two actions (add writes/replaces, forget archives) ·
+    # 记忆写入通道：两个动作（add 写 / 替换，forget 归档）
+    remember:
+      add: "{predicate}"
+      forget: "forget {predicate}"
     session_search: "{query}"
     cron:                            # multi-action tool · 单工具多动作（按 args[action] 分支）
       list: "list jobs"

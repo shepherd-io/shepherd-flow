@@ -14,7 +14,8 @@
 归属锁定（§3.2）：``agent_profile`` **不在** ``input_schema`` 里，由装配时注入、
 handler 闭包持有 —— 模型不能指定「替谁写」。
 
-本片（S1）只暴露 ``action='add'``；``forget`` 与容量闸由后续片加入。
+两个动作（§3.1）：``add``（写入 / 同 predicate 替换旧条）与 ``forget``（归档本 profile
+同 predicate 的 active 条 —— 只归档、不物理删除；幂等）。
 """
 
 from __future__ import annotations
@@ -34,13 +35,44 @@ from ..memory_backend import MemoryBackend, MemoryRecord
 #: content 长度上限（超长截断，且把「已截断」写进返回值 —— 不静默）
 CONTENT_LIMIT = 500
 
-#: 本片唯一开放的动作（forget 由后续片加入）
+#: 本工具的动作面（``input_schema`` 的 enum 与 policy 的 actions 必须同增同减）
 _ADD = "add"
+_FORGET = "forget"
+_ACTIONS = (_ADD, _FORGET)
 
 
 def _now() -> str:
     """写入时刻字符串（与 ``promote_tier`` / ``confirm_memory`` 同格式）。"""
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+async def _forget_active(
+    backend: MemoryBackend, predicate: str, agent_profile: str,
+) -> str:
+    """归档本 profile 同（归一化）predicate 的全部 active 条 · Archive own active rows.
+
+    - 覆盖 ``scope='agent'`` 与 ``scope='user'`` 中归属该 profile 的行（§3.1）
+    - 比对走与去重同一份 ``norm``（见 ``memory_backend.norm``）：大小写 / 空白变体同样命中
+    - **只归档、不物理删除**：行仍在库里（``status='archived'``），可检索 / 可回滚
+    - **幂等**：没有可归档的行 ⇒ 归档 0 条、``ids=[]``，不报错
+    """
+    hits = await backend.find_active_by_agent_predicate(
+        predicate, agent_profile, limit=None,
+    )
+    archived_ids: list[int] = []
+    for record in hits:
+        if record.id is not None:
+            await backend.archive(record.id)
+            archived_ids.append(record.id)
+    if not archived_ids:
+        return (
+            f"[remember] ✅ 已归档 0 条 (ids=[]) · predicate={predicate}"
+            "（本 profile 没有同 predicate 的 active 记忆）"
+        )
+    return (
+        f"[remember] ✅ 已归档 {len(archived_ids)} 条 (ids={archived_ids})"
+        f" · predicate={predicate}"
+    )
 
 
 def _build_handler(
@@ -57,16 +89,16 @@ def _build_handler(
     async def _handler(
         action: str,
         predicate: str,
-        content: str,
+        content: str = "",
         confidence: float = 0.9,
     ) -> str:
-        """写一条自有长期记忆。
+        """写一条自有长期记忆，或按 predicate 遗忘（归档）。
 
         Args:
-            action: 本版本仅支持 ``add``
-            predicate: 蛇形短标签 —— 去重键 + 注入块标题
-            content: 记忆内容（≤ 500 字符，超长截断）
-            confidence: 0.9（默认）；越界直接拒绝，不夹取
+            action: ``add``（写入 / 替换旧条）| ``forget``（归档本 profile 同 predicate 的 active 条）
+            predicate: 蛇形短标签 —— 去重键 + 注入块标题（比对走 ``norm``）
+            content: 记忆内容（``add`` 必填；``forget`` 不需要）· ≤ 500 字符，超长截断
+            confidence: 0.9（默认）；越界直接拒绝，不夹取（仅 ``add`` 使用）
         """
         backend = backend_getter()
         if backend is None:
@@ -74,17 +106,21 @@ def _build_handler(
 
         action = (action or "").strip().lower()
         predicate = (predicate or "").strip()
-        content = content or ""
 
-        if action != _ADD:
+        if action not in _ACTIONS:
             return (
-                f"[remember] ❌ 无效 action: '{action}' · 本版本仅支持 add"
-                "（forget 尚未开放）"
+                f"[remember] ❌ 无效 action: '{action}' · 本版本仅支持 "
+                f"{' / '.join(_ACTIONS)}"
             )
 
         if not predicate:
             return "[remember] ❌ predicate 不能为空 · predicate is required"
 
+        # ── forget：按归一化 predicate 归档本 profile 的 active 条（不物理删除）──
+        if action == _FORGET:
+            return await _forget_active(backend, predicate, agent_profile)
+
+        content = content or ""
         if not content.strip():
             return "[remember] ❌ content 不能为空 · content is required"
 
@@ -106,7 +142,8 @@ def _build_handler(
         truncated = len(content) > CONTENT_LIMIT
         stored_content = content[:CONTENT_LIMIT]
 
-        # ── 幂等：先按 (agent_profile, predicate) 查 active 旧条 ──────
+        # ── 幂等：按归一化 predicate 查本 profile 的 active 旧条 ────────
+        #    比对键与去重 / 冲突同一份 norm（大小写 / 空白变体同样命中），原文不改写。
         existing = await backend.find_active_by_agent_predicate(
             predicate, agent_profile,
         )
@@ -149,9 +186,11 @@ def _build_handler(
 REMEMBER_TOOL_DEF_TEMPLATE: dict[str, Any] = {
     "name": "remember",
     # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
-    # 单动作（本片只有 add）· 写自己的长期记忆 ⇒ 安全写 · 汇总回合不给。
-    # S2 注册进 registry 时，防漂移守卫（tool_policy.validate）要求声明与
-    # input_schema 的 enum 同增同减 —— 本片先声明 add，S4 加 forget 时同步补。
+    # 双动作（add / forget）· 写 / 归档自己的长期记忆 ⇒ 安全写 · 汇总回合不给。
+    # forget 只归档（status='archived'）不物理删除，可回滚 ⇒ 与 add 同档，不新增权限档；
+    # 两个动作都走 ``capabilities.remember`` 这一个授予开关。
+    # 防漂移守卫（tool_policy.validate）要求声明与 input_schema 的 enum 同增同减 ——
+    # 声明 add + forget 与 enum 逐字一致（tests/test_remember_forget.py 钉住）。
     # 🔴 条件工具（``conditional=True``）：本工具**不是**所有 Profile 的基座能力，
     #    而是按 Profile 授予的通道（``capabilities.remember``）—— 授予开关是**灰度**：
     #    先给一个实例开，跑稳再全量。⇒「声明先于注册出现在进程里」是设计，不是漂移，
@@ -171,31 +210,45 @@ REMEMBER_TOOL_DEF_TEMPLATE: dict[str, Any] = {
                 "class": CLASS_EXECUTE,
                 "hint": "write-memory",
             },
+            "forget": {
+                "risk": RISK_SAFE_WRITE,
+                "summary_turn": False,
+                "class": CLASS_EXECUTE,
+                "hint": "write-memory",
+            },
         },
         conditional=True,
     ),
     "description": (
-        "写一条属于你自己的长期记忆（锁衰减，只你可见）。\n\n"
+        "写一条属于你自己的长期记忆（锁衰减，只你可见），或按 predicate 遗忘。\n\n"
         "WHEN TO USE:\n"
-        "- 你凭自己的判断得出了可复用的结论 / 教训\n"
-        "- 你想在往后的回合里把这条经验当作前提\n\n"
+        "- 你凭自己的判断得出了可复用的结论 / 教训（action=add）\n"
+        "- 你想在往后的回合里把这条经验当作前提（action=add）\n"
+        "- 某条经验已经不再成立、要忘掉它（action=forget）\n\n"
         "NOT FOR：\n"
         "- 用户偏好 / 环境事实 —— 那是会话闸门的活\n"
         "- 要通知其他 Agent —— 用 write_signal（那会进共享层）\n\n"
+        "ACTIONS：\n"
+        "- add：写一条（content 必填；≤ 500 字符，超长会截断并在返回值里说明）\n"
+        "- forget：按 predicate 归档你自己的 active 记忆（本 profile 的 agent / user "
+        "两 scope 都算；只归档不物理删除；幂等，重复调用返回 0 条）\n\n"
         "PREDICATE：蛇形短标签，比如 deploy_target。它同时是**去重键**与注入块里的"
-        "**标题** —— 同一 predicate 再写一次 = 替换旧条（旧条归档、新条 active）。"
+        "**标题** —— 同一 predicate 再写一次 = 替换旧条（旧条归档、新条 active）；"
+        "比对按归一化键（去空白、不区分大小写），原文照原样存。"
         "键一变，去重就失效，请用稳定的短标签而不是整句话。\n"
-        "CONTENT：≤ 500 字符，超长会截断并在返回值里说明。\n"
-        "CONFIDENCE：0~1，缺省 0.9；越界直接拒绝。\n\n"
-        "注意：这条记忆只属于你自己，不会写进共享层。"
+        "CONFIDENCE：0~1，缺省 0.9；越界直接拒绝（仅 add 用）。\n\n"
+        "注意：这条记忆只属于你自己，不会写进共享层；forget 不能跨 profile。"
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["add"],
-                "description": "操作类型 · Action type（本版本仅 add）",
+                "enum": ["add", "forget"],
+                "description": (
+                    "操作类型 · Action type：add（写入 / 同 predicate 替换旧条）| "
+                    "forget（归档本 profile 同 predicate 的 active 条）"
+                ),
             },
             "predicate": {
                 "type": "string",
@@ -206,15 +259,18 @@ REMEMBER_TOOL_DEF_TEMPLATE: dict[str, Any] = {
             },
             "content": {
                 "type": "string",
-                "description": "记忆内容（≤ 500 字符，超长截断）· Memory content",
+                "description": (
+                    "记忆内容（add 必填，forget 不需要；≤ 500 字符，超长截断）· "
+                    "Memory content (required for add)"
+                ),
             },
             "confidence": {
                 "type": "number",
                 "default": 0.9,
-                "description": "置信度 0~1（缺省 0.9，越界拒绝）· Confidence",
+                "description": "置信度 0~1（缺省 0.9，越界拒绝；仅 add 用）· Confidence",
             },
         },
-        "required": ["action", "predicate", "content"],
+        "required": ["action", "predicate"],
     },
 }
 

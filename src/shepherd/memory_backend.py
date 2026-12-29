@@ -357,13 +357,19 @@ class MemoryBackend(ABC):
 
     @abstractmethod
     async def find_active_by_agent_predicate(
-        self, predicate: str, agent_profile: str, limit: int = 10,
+        self, predicate: str, agent_profile: str, limit: Optional[int] = 10,
     ) -> list[MemoryRecord]:
-        """按 (agent_profile, predicate) 查 active 记录（自有长期记忆去重键）。
+        """按 (agent_profile, **归一化** predicate) 查 active 记录（自有长期记忆去重键）。
 
-        只读。供 ``remember`` 的幂等替换使用：同一 predicate 二次写入时，
-        用它在**本 Agent 自己的** active 条目里定位旧条，
-        然后归档旧条 + 写新条（见 docs/design/memory-write-channel.md §3.4）。
+        只读。供 ``remember`` 的两条路径定位旧条：
+
+        - ``action='add'``：同一 predicate 二次写入时归档旧条 + 写新条；
+        - ``action='forget'``：按 predicate 归样本 profile 的 active 条。
+
+        比较键走 ``norm``（strip + casefold + 空白折叠）—— 大小写 / 空白变体同样命中，
+        但**不改写落库原文**（docs/design/memory-write-channel.md §3.4 / §3.1）。
+        覆盖 ``scope='agent'`` 与 ``scope='user'`` 中归属该 profile 的行；
+        ``limit=None`` ⇒ 不截断。返回按 confidence / updated_at 降序。
         """
         ...
 
@@ -1335,19 +1341,25 @@ class ImprintBackend(MemoryBackend):
         return self._rows_to_records(rows)
 
     async def find_active_by_agent_predicate(
-        self, predicate: str, agent_profile: str, limit: int = 10,
+        self, predicate: str, agent_profile: str, limit: Optional[int] = 10,
     ) -> list[MemoryRecord]:
-        """按 (agent_profile, predicate) 查 active 记忆（自有长期记忆去重键）。
+        """按 (agent_profile, **归一化** predicate) 查 active 记忆（自有长期记忆去重键）。
 
-        只读查询：限定**同一个 Agent** 的 active 条目，供 ``remember`` 的幂等替换
-        定位旧条。排序按 confidence DESC, updated_at DESC。
+        只读查询：限定**同一个 Agent** 的 active 条目，供 ``remember`` 的幂等替换与
+        ``forget`` 定位旧条。比对键走 :func:`norm`（大小写 / 空白变体同样命中，原文不改写）；
+        SQL 层的精确 ``predicate = ?`` 抓不到变体，所以这里取该 profile 两个 scope 的
+        active 行在内存里比较（与 ``list_active`` 同口径，数百行规模）。
+        排序：confidence DESC, updated_at DESC；``limit=None`` ⇒ 不截断。
         """
-        with self._connect() as conn:
-            rows = conn.execute(
-                """SELECT * FROM memories
-                   WHERE predicate = ? AND agent_profile = ? AND status = 'active'
-                   ORDER BY confidence DESC, updated_at DESC
-                   LIMIT ?""",
-                (predicate, agent_profile, limit),
-            ).fetchall()
-        return self._rows_to_records(rows)
+        key = norm(predicate)
+        rows: list[MemoryRecord] = []
+        for scope in ("agent", "user"):
+            rows.extend(await self.list_active(scope, agent_profile=agent_profile))
+        hits = [r for r in rows if norm(r.predicate) == key]
+        hits.sort(
+            key=lambda r: (r.confidence, r.updated_at or "", r.id or 0),
+            reverse=True,
+        )
+        if limit is not None:
+            hits = hits[:limit]
+        return hits
