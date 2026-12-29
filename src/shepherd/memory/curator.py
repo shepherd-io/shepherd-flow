@@ -31,6 +31,14 @@ class CuratorReport:
     archived_bottom: int = 0         # 衰减到底归档数
     archived_overflow: int = 0       # 容量溢出归档数
     errors: list[str] = field(default_factory=list)
+    # ── 用户画像阶段（#537）────────────────────────────
+    profile_calls: int = 0           # 实际发生的 LLM 归纳调用数（按 user×profile）
+    profiles_built: int = 0          # 成功写入画像的 user×profile 数
+    profiles_skipped: int = 0        # 无变化 / 无产出 跳过的 user×profile 数
+    profiles_failed: int = 0         # LLM / 写入失败的 user×profile 数
+    profiles_upgraded: int = 0       # 升级为 shared 的 trait 数
+    profiles_downgraded: int = 0     # 90 天降级的 shared trait 数
+    profile_errors: list[str] = field(default_factory=list)
 
     @property
     def total_actions(self) -> int:
@@ -48,9 +56,11 @@ class MemoryCurator:
     1. 短期→衰减 晋升 (>7天 + confidence > 0.3)
     2. 短期记忆衰减 (>7天 → ×0.70)
     3. 衰减记忆衰减 (>14天 → ×0.85)
-    4. 衰减→长期 自动稳定 (evidence≥5 + 30天≥0.8 + ≥2 Agent)
+    4. 衰减→长期 自动稳定 (evidence≥5 + 30天≥0.8 + 流程来源共享标记 is_shared)
     5. 衰减到底归档 (confidence < 0.2)
     6. 容量溢出归档 (active memories > 100 per user)
+    7. 用户画像重建 (#537)：本周有变化的 user×profile → ProfileBuilder →
+       ProfileCurator 升级/降级（LLM callable 未注入或开关关闭 ⇒ 跳过）
 
     第 1 步必须先于第 2 步：衰减（apply_decay）会把 decay_started_at 写成 now，
     而晋升判据读的正是 decay_started_at or created_at —— 先衰减会把同一轮的
@@ -66,14 +76,20 @@ class MemoryCurator:
     AUTO_PROMOTE_MIN_EVIDENCE = 5
     AUTO_PROMOTE_STABLE_DAYS = 30
     AUTO_PROMOTE_MIN_CONFIDENCE = 0.8
-    AUTO_PROMOTE_MIN_AGENTS = 2
 
     # 容量限制
     MAX_ACTIVE_PER_USER = 100
 
-    def __init__(self, backend: MemoryBackend, db_path: str = "~/.shepherd/data/memory.db"):
+    def __init__(
+        self,
+        backend: MemoryBackend,
+        db_path: str = "~/.shepherd/data/memory.db",
+        llm_callable=None,
+    ):
         self.backend = backend
         self.db_path: str = db_path
+        # 用户画像阶段（#537）用的 LLM callable；None ⇒ 该阶段跳过（记忆整理照常）。
+        self._llm = llm_callable
 
     async def run_weekly(self) -> CuratorReport:
         """执行一次完整的每周整理。返回报告。"""
@@ -102,12 +118,22 @@ class MemoryCurator:
             logger.exception("Curator weekly run failed")
             report.errors.append(str(e))
 
+        # 7. 用户画像阶段（#537）：失败只进 profile_errors，不阻塞上面的记忆整理
+        try:
+            await self._run_profile_stage(report)
+        except Exception as e:  # noqa: BLE001 — 画像阶段整体失败也不阻塞
+            logger.warning("Curator profile stage failed: %s", e)
+            report.profile_errors.append(f"{type(e).__name__}: {e}"[:300])
+
         logger.info(
             "Curator weekly: short→decay=%d decay→long=%d "
-            "short_decayed=%d decay_decayed=%d archived_bottom=%d archived_overflow=%d",
+            "short_decayed=%d decay_decayed=%d archived_bottom=%d archived_overflow=%d "
+            "profile_calls=%d profiles_built=%d profiles_skipped=%d profiles_failed=%d",
             report.short_to_decay, report.decay_to_long,
             report.short_decayed, report.decay_decayed,
             report.archived_bottom, report.archived_overflow,
+            report.profile_calls, report.profiles_built,
+            report.profiles_skipped, report.profiles_failed,
         )
         return report
 
@@ -176,8 +202,11 @@ class MemoryCurator:
 
         条件（同时满足）：
         - evidence_count ≥ 5
-        - 最近 30 天 confidence ≥ 0.8
-        - 至少被 2 个不同 agent 验证过
+        - confidence ≥ 0.8
+        - decay_started_at / created_at 距今 > 30 天（稳定窗口）
+        - ``is_shared = 1``：**流程来源的共享标记**（``gate.extract_process`` 在新流程
+          记忆写入时打的标），**不是**「已由 ≥2 个 agent 验证过」的证据
+          （docs/design/memory-retrieval-governance.md §3.3）
         """
         candidates = await self.backend.retrieve_by_tier(
             None, "decay", limit=200,
@@ -191,10 +220,9 @@ class MemoryCurator:
             # 检查稳定性：decay_started_at 距今 >30天 且 confidence 未跌破 0.8
             if not self._days_since(m.decay_started_at or m.created_at, self.AUTO_PROMOTE_STABLE_DAYS):
                 continue
-            # 跨 Agent 验证检查：is_shared 为 True 表示至少 2 个 agent
+            # is_shared 是「流程来源的共享标记」（gate.extract_process 写入时打的标），
+            # 与「被几个 agent 验证过」无关 —— 这里只按该标记放行，与既有行为一致。
             if not m.is_shared:
-                # 也检查是否有其他 agent 的记忆被标记为 shared
-                # is_shared 是在 Gate 写入时通过 cross-agent dedup 设置的
                 continue
 
             await self.backend.promote_tier(m.id, "long_term", lock_confidence=True)
@@ -255,6 +283,116 @@ class MemoryCurator:
         ).fetchall()
         conn.close()
         return [r["user_id"] for r in rows]
+
+    # ── 7. 用户画像阶段（#537）────────────────────
+
+    async def _run_profile_stage(self, report: CuratorReport) -> None:
+        """为「本周有变化的 (user_id, agent_profile)」重建画像并做 shared 升级/降级。
+
+        纪律（docs/design/session-and-memory.md §4.8）：
+        - 开关 ``memory.profile.enabled``（默认 true）；每轮 LLM 归纳调用上限
+          ``memory.profile.max_llm_calls``（默认 3，按 user×profile 计，0 = 不调用）。
+          两者都经 ``config_loader`` 读，改配置即生效（不重启）。
+        - **无变化的 (user×profile) 跳过**：该用户记忆的 ``MAX(updated_at)`` 不晚于
+          该 profile 画像行的 ``MAX(updated_at)`` ⇒ 不调 LLM。
+        - LLM / 写入失败只记 ``report.profiles_failed`` + ``report.profile_errors``，
+          不影响 `run_weekly` 的记忆整理（也不进 ``report.errors``）。
+        - 构建完对同一 user 调 ``ProfileCurator.run(user_id)``：≥2 个 agent_profile
+          共识的 ``agent_facet`` 升级为 shared（agent_profile=NULL）；90 天不新鲜的
+          shared trait 且新鲜 facet < 2 才降级。**全程带 user_id，不跨用户**。
+        """
+        if self._llm is None:
+            return
+        from .. import config_loader
+
+        if not config_loader.load_feature_flag("memory.profile.enabled"):
+            return
+        raw_max = config_loader.load_config_value("memory.profile.max_llm_calls")
+        try:
+            max_calls = int(raw_max)
+        except (TypeError, ValueError):
+            logger.warning("memory.profile.max_llm_calls 非整数（%r）⇒ 跳过画像", raw_max)
+            return
+        if max_calls <= 0:
+            return
+
+        from .profile_builder import ProfileBuilder, ProfileCurator
+
+        built_users: set[str] = set()
+        for user_id, agent_profile, mem_updated, profile_updated in self._profile_candidates():
+            # 无变化：画像已是最新（且该 profile 有画像行）⇒ 不花 LLM
+            if profile_updated and profile_updated >= mem_updated:
+                report.profiles_skipped += 1
+                continue
+            if report.profile_calls >= max_calls:
+                break
+            report.profile_calls += 1
+            builder = ProfileBuilder(self._llm, self.backend)
+            try:
+                written = await builder.build_or_update(user_id, agent_profile)
+            except Exception as exc:  # noqa: BLE001 — 单个 user×profile 失败不拖垮整轮
+                report.profiles_failed += 1
+                report.profile_errors.append(
+                    f"{user_id}/{agent_profile}: {type(exc).__name__}: {exc}"[:300]
+                )
+                continue
+            if builder.last_error:
+                report.profiles_failed += 1
+                report.profile_errors.append(
+                    f"{user_id}/{agent_profile}: {builder.last_error}"[:300]
+                )
+                continue
+            if written:
+                report.profiles_built += 1
+                built_users.add(user_id)
+            else:
+                report.profiles_skipped += 1
+
+        for user_id in sorted(built_users):
+            try:
+                result = await ProfileCurator(self.backend).run(user_id)
+            except Exception as exc:  # noqa: BLE001
+                report.profile_errors.append(
+                    f"curator/{user_id}: {type(exc).__name__}: {exc}"[:300]
+                )
+                continue
+            report.profiles_upgraded += len(result.upgraded)
+            report.profiles_downgraded += len(result.downgraded)
+
+    def _profile_candidates(self) -> list[tuple[str, str, str, str]]:
+        """返回 ``(user_id, agent_profile, 记忆最新更新时间, 画像最新更新时间)``。
+
+        候选取自 ``memories``：``scope='user'`` + active + 非 signal + 有 user_id 与
+        agent_profile；按记忆最新更新时间倒序（新近活跃的优先占 LLM 名额），时间并列
+        再按 user_id / agent_profile 排序（确定性）。
+        """
+        import os
+        import sqlite3
+
+        conn = sqlite3.connect(os.path.expanduser(self.db_path))
+        try:
+            rows = conn.execute(
+                """SELECT m.user_id, m.agent_profile, MAX(m.updated_at) AS mem_u
+                   FROM memories m
+                   WHERE m.scope = 'user'
+                     AND m.status = 'active'
+                     AND m.category <> 'signal'
+                     AND m.user_id IS NOT NULL AND m.user_id <> ''
+                     AND m.agent_profile IS NOT NULL AND m.agent_profile <> ''
+                   GROUP BY m.user_id, m.agent_profile
+                   ORDER BY mem_u DESC, m.user_id, m.agent_profile"""
+            ).fetchall()
+            out: list[tuple[str, str, str, str]] = []
+            for uid, prof, mem_u in rows:
+                row = conn.execute(
+                    "SELECT MAX(updated_at) FROM user_profiles "
+                    "WHERE user_id = ? AND agent_profile = ?",
+                    (uid, prof),
+                ).fetchone()
+                out.append((uid, prof, mem_u or "", (row[0] if row else None) or ""))
+            return out
+        finally:
+            conn.close()
 
     # ── 7. 确认候选收集 ──────────────────────────
 

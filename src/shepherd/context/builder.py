@@ -702,7 +702,9 @@ class ContextBuilder:
 
         # [7] C3: 辩证用户画像注入——————
         #     Zone 2 位置 7，紧贴 memories 之后
-        if user_id and agent_profile and self._llm:
+        #     读路径不需要 LLM（ProfileBuilder.get_profile_injection 只读 SQL）——
+        #     不因 ``self._llm`` 缺省而跳过：画像接线且默认开启（#537）。
+        if user_id and agent_profile:
             try:
                 from ..memory.profile_builder import ProfileBuilder
                 builder = ProfileBuilder(self._llm, self.backend)

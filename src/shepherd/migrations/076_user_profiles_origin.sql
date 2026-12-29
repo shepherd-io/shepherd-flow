@@ -1,0 +1,23 @@
+-- 076: 0.8.3 / #537 M1 · user_profiles 来源列（origin）
+-- Provenance column for user_profiles: 'builder' (profile builder / curator
+-- derived), 'legacy' (rows that predate this migration), 'manual' (hand-written).
+-- The builder upsert only updates origin='builder' rows; legacy/manual rows stay
+-- read-only (never overwritten, never deleted).
+--
+-- 对应设计：docs/design/session-and-memory.md §4.8；docs/design/memory-retrieval-governance.md §3.2
+-- 对应代码：src/shepherd/memory/profile_builder.py（ProfileBuilder upsert / ProfileCurator）
+--           src/shepherd/memory_backend.py（ImprintBackend._init_db 幂等补列，同列同默认）
+--
+-- carrier-db: memory
+-- requires-table: user_profiles
+--
+-- 幂等 / 升级窗口安全：
+--   * 只 ADD COLUMN，NOT NULL + DEFAULT（存量行天然 = 'legacy'，零回填、零新表、
+--     零 seed）；重复执行由 MigrationRunner 的存在性预检跳过。
+--   * 与 runtime.db 的关系：user_profiles 由 002 建在 memory 载体上，本文件属于
+--     memory.db。生产 memory.db 的账本停在载体基线 015，运行期不回跑 016+ ⇒ 该列由
+--     memory_backend.ImprintBackend._init_db() 幂等自愈补上，与本文列名 / 默认值
+--     逐字一致（改一处要改两处）。
+--   * 既有旧词表行（layer 取值不在读路径词表内）不猜映射、不改写，默认 origin='legacy'。
+
+ALTER TABLE user_profiles ADD COLUMN origin TEXT NOT NULL DEFAULT 'legacy';

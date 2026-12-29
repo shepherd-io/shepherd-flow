@@ -793,6 +793,22 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         note="GroupAwareInjector Agent 本体记忆条数上限（默认 3）；同上",
     ),
 
+    # ── 用户画像 · User profile（#537 M1 · docs/design/session-and-memory.md §4.8）──
+    "memory.profile.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note=(
+            "周画像阶段总开关（默认 true）；memory/curator.py::_run_profile_stage "
+            "每轮经 load_feature_flag 读，关 ⇒ 周整理不重建 user_profiles（注入读路径不变）"
+        ),
+    ),
+    "memory.profile.max_llm_calls": _S(
+        "int", min=0, writable_by="agent",
+        note=(
+            "每轮周整理里 (user_id, agent_profile) 的 LLM 归纳调用上限（默认 3，0 = 不调用）；"
+            "memory/curator.py::_run_profile_stage 每轮经 load_config_value 读"
+        ),
+    ),
+
     # ── 业务线成长闭环 · Business-line analyzer ──
     "business_line.analyzer.enabled": _S(
         "bool", reload="live", writable_by="agent",

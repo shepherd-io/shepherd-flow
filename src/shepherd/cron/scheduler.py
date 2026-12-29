@@ -2297,7 +2297,11 @@ class CronScheduler:
         }
 
     async def _run_curator(self, job: dict[str, Any] | None = None) -> dict[str, Any]:
-        """记忆整理（每周）：调用真实的 MemoryCurator 跑一轮。"""
+        """记忆整理（每周）：调用真实的 MemoryCurator 跑一轮。
+
+        用户画像阶段（#537）需要 LLM callable —— 这里按本实例的 profile 配置构建
+        （``LLM.from_merged_config``），构建失败只让画像阶段跳过，记忆整理照常。
+        """
         from ..memory.curator import MemoryCurator
         from ..memory_backend import ImprintBackend
         from ..paths import get_memory_db_path
@@ -2305,9 +2309,19 @@ class CronScheduler:
         db_path = get_memory_db_path()
         if not os.path.isfile(db_path):
             return {"status": "error", "reason": f"memory.db 不存在 · not found: {db_path}"}
+        llm_callable = None
+        try:
+            llm_callable = self._curator_llm_callable()
+        except Exception as exc:  # noqa: BLE001 — 无 LLM 只跳过画像，不失败
+            logger.warning(
+                "curator: LLM callable unavailable (%s: %s) — profile stage skipped",
+                type(exc).__name__, exc,
+            )
         try:
             backend = ImprintBackend(db_path=db_path)
-            report = await MemoryCurator(backend, db_path=db_path).run_weekly()
+            report = await MemoryCurator(
+                backend, db_path=db_path, llm_callable=llm_callable,
+            ).run_weekly()
         except Exception as exc:
             return {"status": "error", "reason": f"curator failed: {exc}"[:500]}
         if report.errors:
@@ -2318,7 +2332,30 @@ class CronScheduler:
             "actions": report.total_actions,
             "short_to_decay": report.short_to_decay,
             "decay_to_long": report.decay_to_long,
+            "profile_calls": report.profile_calls,
+            "profiles_built": report.profiles_built,
+            "profiles_skipped": report.profiles_skipped,
+            "profiles_failed": report.profiles_failed,
+            "profiles_upgraded": report.profiles_upgraded,
+            "profiles_downgraded": report.profiles_downgraded,
+            "profile_errors": report.profile_errors[:3],
         }
+
+    def _curator_llm_callable(self):
+        """为周画像阶段构建 LLM callable；无 profile 上下文 ⇒ None（画像跳过）。"""
+        profile_id = self.profile or os.environ.get("SHEPHERD_PROFILE") or ""
+        if not profile_id:
+            return None
+        from ..config_loader import load_profile_config
+        from ..core.llm import LLM
+
+        merged = load_profile_config(profile_id)
+        llm = LLM.from_merged_config(merged, profile_id)
+
+        async def _call(messages, system=None, tools=None):
+            return await llm.chat(messages, system=system, tools=tools)
+
+        return _call
 
     async def _run_backup(self) -> dict[str, Any]:
         """备份 **memory.db + flow.db** 到 ``<data>/backups/``（各留最近 7 份）。

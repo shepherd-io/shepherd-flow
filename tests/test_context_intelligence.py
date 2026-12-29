@@ -73,6 +73,7 @@ def tmp_db():
             agent_profile TEXT, trait_key TEXT NOT NULL,
             trait_value TEXT NOT NULL, confidence REAL DEFAULT 0.5,
             evidence_ids TEXT,
+            origin TEXT NOT NULL DEFAULT 'legacy',
             created_at TEXT DEFAULT (datetime('now', 'localtime')),
             updated_at TEXT DEFAULT (datetime('now', 'localtime'))
         )
@@ -212,14 +213,14 @@ class TestProfileCurator:
         # 写入两个 agent_facet 条目
         conn.execute(
             """INSERT INTO user_profiles
-               (user_id, layer, agent_profile, trait_key, trait_value, confidence)
-               VALUES (?, 'agent_facet', ?, ?, ?, ?)""",
+               (user_id, layer, agent_profile, trait_key, trait_value, confidence, origin)
+               VALUES (?, 'agent_facet', ?, ?, ?, ?, 'builder')""",
             ("ou_test", "agent-a", "technical_level", "advanced", 0.8),
         )
         conn.execute(
             """INSERT INTO user_profiles
-               (user_id, layer, agent_profile, trait_key, trait_value, confidence)
-               VALUES (?, 'agent_facet', ?, ?, ?, ?)""",
+               (user_id, layer, agent_profile, trait_key, trait_value, confidence, origin)
+               VALUES (?, 'agent_facet', ?, ?, ?, ?, 'builder')""",
             ("ou_test", "agent-b", "technical_level", "advanced", 0.7),
         )
         conn.commit()
@@ -255,7 +256,7 @@ class TestProfileCurator:
         import sqlite3
         conn = sqlite3.connect(backend.db_path)
         conn.execute(
-            "INSERT INTO user_profiles (user_id, layer, agent_profile, trait_key, trait_value) VALUES (?, 'agent_facet', ?, ?, ?)",
+            "INSERT INTO user_profiles (user_id, layer, agent_profile, trait_key, trait_value, origin) VALUES (?, 'agent_facet', ?, ?, ?, 'builder')",
             ("ou_test", "agent-a", "prefers_brevity", "true"),
         )
         conn.commit()
@@ -273,8 +274,8 @@ class TestProfileCurator:
         # 写入一个旧的 shared trait（手动设旧日期）
         conn.execute(
             """INSERT INTO user_profiles
-               (user_id, layer, trait_key, trait_value, updated_at)
-               VALUES (?, 'shared', ?, ?, datetime('now', '-100 days'))""",
+               (user_id, layer, trait_key, trait_value, origin, updated_at)
+               VALUES (?, 'shared', ?, ?, 'builder', datetime('now', '-100 days'))""",
             ("ou_test", "active_hours", "late_night"),
         )
         conn.commit()

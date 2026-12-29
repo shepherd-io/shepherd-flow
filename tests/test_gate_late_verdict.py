@@ -1319,8 +1319,13 @@ def test_m2_contract_declares_late_verdict_and_read_face_fields():
 def test_m2_no_new_migration_and_runtime_ddl_only_grows_075():
     mig_dir = REPO_ROOT / "src" / "shepherd" / "migrations"
     names = sorted(p.name for p in mig_dir.glob("*.sql"))
-    assert names[-1] == "075_gate_late_verdicts.sql"
+    # ⚠️ 契约变更（0.8.3 · #537 M1 · 迁移 076）：本用例原先断言「最新迁移就是 075」
+    # （水位指纹），但 076_user_profiles_origin.sql 是合法新增 ⇒ 每一次新迁移都会把
+    # 这条断言变成下一位作者的回归。判据改回真实意图：M2 没有插队新增迁移
+    # （075 仍在位且唯一），迁移序号只增不倒退。
+    assert "075_gate_late_verdicts.sql" in names
     assert sum(1 for name in names if name.startswith("075_")) == 1
+    assert int(names[-1].split("_", 1)[0]) >= 75
 
     cols = {
         column

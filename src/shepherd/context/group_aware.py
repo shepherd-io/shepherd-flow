@@ -143,10 +143,11 @@ class GroupAwareInjector:
         return "\n".join(lines)
 
     async def _get_shared_profile(self, user_id: str) -> list[dict]:
-        """获取用户的共享层画像 traits。"""
+        """获取用户的共享层画像 traits（只读该 user 的 ``layer='shared'`` 行）。"""
         import sqlite3
 
         conn = sqlite3.connect(self.backend.db_path)
+        conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
                 """SELECT trait_key, trait_value FROM user_profiles

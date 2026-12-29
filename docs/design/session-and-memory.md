@@ -409,6 +409,40 @@ Today: 2026-12-27 (Sun) · Asia/Shanghai (UTC+08:00)
 
 画像不是简单聚合，而是持续被新证据修正的模型。
 
+**落地（0.8.3 · #537 M1）**：
+
+- **表** `user_profiles`（002 建表）：`layer IN ('shared','agent_facet')`，shared 行
+  `agent_profile IS NULL`；部分唯一索引
+  `idx_up_unique(user_id, layer, agent_profile, trait_key) WHERE layer='agent_facet'`。
+  迁移 **076** 加 `origin TEXT NOT NULL DEFAULT 'legacy'`（`builder` | `legacy` | `manual`）。
+- **构建** `memory/profile_builder.py::ProfileBuilder.build_or_update(user_id, agent_profile)`：
+  读源头单一 —— 只读 `memories` 里 `scope='user'` + 同 `user_id` + 同 `agent_profile` +
+  `status='active'` + `category<>'signal'`；不读 `scope='agent'` 的自身记忆、不跨 user、
+  不跨 profile。LLM 归纳 → 事务 upsert `agent_facet`（`ON CONFLICT … DO UPDATE`），
+  **只更新 `origin='builder'` 的行**；legacy / manual 行只读保留（不覆盖、不删、不参与
+  共识计数）。LLM / DB 失败写 warning、记 `last_error`、返回 `[]`（不谎报成功）。
+- **整理** `ProfileCurator.run(user_id)`：同一 user 内 ≥2 个 `agent_profile` 共识的
+  builder 切面 → 升级为 shared（`agent_profile=NULL`、`origin='builder'`）；90 天不新鲜的
+  builder shared 且新鲜 builder 切面 < 2 → 降级删除。全程带 `user_id`，不跨用户。
+- **调度**：周整理 `MemoryCurator.run_weekly()` 第 7 步 `_run_profile_stage` —— 只处理
+  「有变化的 (user_id, agent_profile)」（记忆 `MAX(updated_at)` 晚于画像行才调 LLM）；
+  开关 `memory.profile.enabled`（默认 **true**）与上限 `memory.profile.max_llm_calls`
+  （默认 3，0 = 不调）每轮经 `config_loader` 读；LLM callable 由
+  `cron/scheduler.py::_run_curator` 的 `_curator_llm_callable()` 注入（`LLM.from_merged_config`；
+  无 profile / 构建失败 ⇒ `None` ⇒ 画像跳过，记忆整理照常）；画像失败只进
+  `report.profile_errors`，不入 `report.errors`。
+- **注入读路径**：`context/builder.py` 位置 7 调 `get_profile_injection(user_id, agent_profile)`
+  （只读 SQL，不需要 LLM ⇒ 不再因 `llm_callable` 缺省跳过）：shared ≤10 + 当前切面 ≤5、
+  90 天窗口、按 confidence DESC；`context/group_aware.py::_get_shared_profile` 只读该
+  user 的 `layer='shared'` 行。
+- **迁移自愈**：`076_user_profiles_origin.sql`（`carrier-db: memory`）＋
+  `ImprintBackend._init_db()` 按 `PRAGMA table_info(user_profiles)` 幂等补列（生产
+  `memory.db` 账本停在载体基线 015，运行期不回跑 016+，两处同改）。
+- **既有 18 行旧词表**（`layer` 不在读路径词表内）不猜映射、不改写 ⇒ 默认 `origin='legacy'`，
+  读路径仍不渲染。
+- **`memories.is_shared`**：是「流程来源的共享标记」（`gate.extract_process` 写入），不是
+  「≥2 个 agent 验证」的证据；过时辅助 `mark_shared()` 已删除。
+
 ### 4.9 库结构首启（memory.db bootstrap）
 
 `memory.db` 的表有两个来源：**版本化迁移**（`src/shepherd/migrations/`，新鲜安装的权威）与

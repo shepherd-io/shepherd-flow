@@ -442,6 +442,8 @@
 **风险**：接线会引入常驻 LLM 成本与「用户画像被机器改写」的信任风险；词表冲突若不迁移会写
 出第三套 layer 取值。**0.8.2 结论：不进（仅定稿）。**
 
+**0.8.3 落地（#537 M1，走接线）**：见 §7.6。
+
 ### 3.3 #537 · shared 是一词两义（D12）
 
 | 名称 | 写手 | 读手 | 语义 | 复核数据 |
@@ -466,6 +468,11 @@
    结果里。
 
 **工作量**：0.8.2 = 0。**风险**：低（纯定稿 + 测试）。**0.8.2 结论：不进（仅定稿）。**
+
+**0.8.3 落地（#537 M1）**：`mark_shared()` 已删除（抽象 + 实装；零调用方）；
+`_auto_stabilize` 的注释改为「`is_shared` = 流程来源共享标记，不是 ≥2 agent 验证」；
+`is_shared` 单一标志与 `memory_search(scope='shared')` 过滤器**未改**；语义钉住测试见
+`tests/test_memory_profile_wiring.py`。
 
 ### 3.4 #536 · 冲突 / 去重 / forget（D13）
 
@@ -818,6 +825,46 @@
 - 文档同步：`docs/README.md`（映射行补 `tools/memory_search.py`）、
   `memory-write-channel.md` §5.1（截断指针行）、`session-and-memory.md` §4.4
   （`update_evidence` 重置衰减钟）、`configuration-facts.md`（新增两文件 / 行号重生成）。
+
+---
+
+### 7.6 落地记录（0.8.3 · #537 M1 / #535 项一并落地）
+
+- **迁移 076** `src/shepherd/migrations/076_user_profiles_origin.sql`：`user_profiles` 加
+  `origin TEXT NOT NULL DEFAULT 'legacy'`（`builder` | `legacy` | `manual`）；纯加列、零回填、
+  零新表；`carrier-db: memory` / `requires-table: user_profiles`（ADR-A044）。
+  生产 `memory.db` 账本停在载体基线 015、运行期不回跑 016+ ⇒ 同列同默认由
+  `memory_backend.py::ImprintBackend._init_db()` 按 `PRAGMA table_info(user_profiles)`
+  幂等补列（两处同改，`tests/test_memory_profile_wiring.py` 钉住）。
+- **构建接线** `memory/profile_builder.py`：`build_or_update(user_id, agent_profile)` 只读
+  `memories` 的 `scope='user'` + 同 `user_id` + 同 `agent_profile` + active + 非 signal
+  （经 `ImprintBackend.export(user_id, scope=…, agent_profile=…, exclude_category=…)`）；
+  `agent_facet` 改成事务 upsert（`ON CONFLICT (user_id, layer, agent_profile, trait_key)
+  WHERE layer='agent_facet' DO UPDATE … WHERE user_profiles.origin='builder'`），
+  只更新 / 读取 `origin='builder'` 行；legacy / manual 行只读保留、不参与共识计数；
+  LLM / DB 失败记 `last_error` + warning 并返回 `[]`（不再「假成功」）。
+- **整理器** `ProfileCurator.run(user_id)`：同一 user 内 ≥2 个 builder 切面共识 → 升级
+  shared（`agent_profile=NULL`、`origin='builder'`）；90 天不新鲜的 builder shared 且新鲜
+  builder 切面 < 2 → 降级删除；全程 `user_id` 限定，不跨用户。
+- **周调度** `memory/curator.py::MemoryCurator`：构造加 `llm_callable`（默认 `None` ⇒ 跳过）；
+  `run_weekly()` 第 7 步 `_run_profile_stage(report)` 只处理「本周有变化」的
+  (user_id, agent_profile)（比较记忆 `MAX(updated_at)` 与画像 `MAX(updated_at)`）；
+  `memory.profile.enabled`（默认 **true**）/ `memory.profile.max_llm_calls`（默认 3，0 = 不调）
+  每轮经 `config_loader` 读；画像失败只进 `report.profile_errors`，**不入** `report.errors`。
+  `cron/scheduler.py::_run_curator` → `_curator_llm_callable()`（`LLM.from_merged_config`，
+  无 profile / 构建失败 ⇒ `None` ⇒ 画像跳过，记忆整理照常）。
+- **注入读路径** `context/builder.py` 位置 7：不再因 `llm_callable` 缺省跳过
+  （`get_profile_injection` 只读 SQL）；`context/group_aware.py::_get_shared_profile` 保持
+  只读该 user 的 `layer='shared'` 行。共享层 ≤10 + 切面 ≤5、90 天窗口、`user_id` 过滤逐字不变。
+- **#535 同卡落地的 truth 修正**：删 `mark_shared()`（抽象 + 实装）；`MemoryRecord.is_shared`
+  与 `_auto_stabilize` 的注释明确 `is_shared` 是流程来源共享标记；删未用的
+  `AUTO_PROMOTE_MIN_AGENTS`。「shared 长期段 0 行是数据事实」的过滤器**未改**。
+- **配置面**新增 2 键：`memory.profile.enabled`（bool，默认 true，live，agent）、
+  `memory.profile.max_llm_calls`（int，min 0，默认 3，agent）；`configuration-facts.md`
+  已重生成；`tests/test_schema_baseline.py` latest 75 → **76**。
+- **既有数据**：18 行旧词表（`layer` 不在读路径词表内）不猜映射、不改写 ⇒ 默认
+  `origin='legacy'`、读路径仍不渲染。
+- 文档同步：`docs/design/session-and-memory.md` §4.8、`migration-baseline.md`（076 条目）。
 
 ---
 
