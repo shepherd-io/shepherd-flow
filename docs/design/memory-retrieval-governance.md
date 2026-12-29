@@ -487,9 +487,10 @@
 注意这一步会让 `_decay_short_term` / `_promote_short_to_decay` 的 7 天窗口从「最后一次被验证」
 起算 —— 与设计一致；对现有行的最早一次行为变化发生在下一次周整理。
 
-#### 3.4.2 0.8.3 实现（#536 M1 已落地）
+#### 3.4.2 0.8.3 实现（#536 M1 / M2 已落地）
 
-归一化去重、闸门写入前的冲突仲裁、来源档位与 provenance 落库已经落地；`remember(action='forget')` 属同议题的 M2（`tools/remember.py` 仍只开放 `add`）。实现要点：
+归一化去重、闸门写入前的冲突仲裁、来源档位与 provenance 落库已经落地（M1）；
+`remember(action='forget')` 与 `add` 的归一化替换已落地（M2，`tools/remember.py`）。实现要点：
 
 1. **归一化只做保守三件**：`memory_backend.norm(s)` = `strip` + `casefold` + 空白折叠（`" ".join(s.split())`）。归一化**只用于比较**，不改写落库原文；不做标点/同义词归一。去重键与冲突键共用这一个函数（`memory_backend.py`）。
 2. **闸门写入前比对**（`memory/gate.py::MemoryGate._write_candidate`）：一次 `list_active(scope='user', user_id=…)` 取该用户全部 active 行，在**内存**里按 `(norm(predicate), norm(object))` 比较（数百行规模，不建 norm 列、不加迁移）：
@@ -500,11 +501,12 @@
 4. **落败条 `supersede` 不物理删除**：先落 winner 拿到 id，再处理 loser。新条胜 ⇒ 旧条 `status='archived'` + `superseded_by=新条 id`；旧条胜（含平票）⇒ 旧条保持 active、新条落库后归档 + `superseded_by=旧条 id`，平票时新条 `contradiction_flag=1`。`Resolution.apply` 对未落库的 winner / 未解析的 `loser_id` 直接抛 `ValueError`（禁止 `superseded_by=0` / `loser_id=-1`）。
 5. **档位只增不减**：`ConflictResolver.SOURCE_RANK` = `stated 3 / agent 3 / observed 2 / inbound 2 / deduced 1 / process_execution 1 / curator 0`；未登记来源走 `source_rank()` ⇒ 一行 warning 后按 0（不再静默降级）。已知未登记项是审查智能体 `memory` 工具的 `source='review_agent'`（独立通道，按 0 + warning）。
 6. **`GateResult` 新计数**：`conflicts` / `superseded` / `cross_profile_conflicts`（都写进 `[memory]` 那行 stderr 摘要），旧字段语义不变。
+7. **`remember` 的 `forget` 与归一化替换（M2）**：`action='forget'` 按 `norm(predicate)` 归档调用者本 profile 的 active 记忆（`scope='agent'` 与 `scope='user'` 中归属该 profile 的行），**只归档不物理删除**、**幂等**（重复调用归档 0 条）、**不跨 profile**，返回归档条数与 id 列表；查找入口 `find_active_by_agent_predicate` 改成归一化比较（内存比对两 scope 的 active 行，`limit=None` 不截断）。`action='add'` 继续承担 edit —— 同一归一化键命中旧条就归档旧条 + 写新条，避免大小写 / 空白变体造成旧条未替换；不新增 `memory_edit`。`input_schema` 的 `action` enum 增 `forget`、`required` 改成 `["action","predicate"]`（`content` 由 handler 对 `add` 单独校验非空）；policy actions 同增 `forget`（安全写，不新增权限档，沿用 `capabilities.remember`）；工具描述与 locale 动作模板同步。
 
-验证：`tests/test_memory_dedup_arbitration.py`（24 例：归一化、变体判重、原文不改写、衰减钟重置、三分支 status / `superseded_by` / `contradiction_flag` 精确断言、跨 profile 只报告、`SOURCE_RANK` 全表与写手覆盖、未知来源 warning、`apply` 的 id 护栏、`list_active` / `search_by_predicate` 收窄）与 `tests/test_conflict_detection.py`（检测/裁决单测，含 0.8.3 契约变更两处）。
+验证：`tests/test_memory_dedup_arbitration.py`（24 例：归一化、变体判重、原文不改写、衰减钟重置、三分支 status / `superseded_by` / `contradiction_flag` 精确断言、跨 profile 只报告、`SOURCE_RANK` 全表与写手覆盖、未知来源 warning、`apply` 的 id 护栏、`list_active` / `search_by_predicate` 收窄）、`tests/test_conflict_detection.py`（检测/裁决单测，含 0.8.3 契约变更两处）与 `tests/test_remember_forget.py`（forget 只归档不删除 / 归一化命中 / 跨 profile 隔离 / 幂等 / 返回 ids 与条数 / `add` 归一化替换 / schema enum 与 policy actions 同步）。
 
-**工作量**：M1 ≈ 1 人日 + 测试（M2 `forget` 另计）。
-**风险**：自动 supersede 有「吞掉旧记忆」的风险（尤其 source rank 有未登记值时）—— 已用归档保留可检索 / 可回滚，平票默认保留旧条并标矛盾。**0.8.2 结论：最小进（只做 §3.4.1 的一行）；0.8.3：M1 已落地，M2 `forget` 待做。**
+**工作量**：M1 ≈ 1 人日 + 测试；M2 ≈ 0.5 人日 + 测试。
+**风险**：自动 supersede 有「吞掉旧记忆」的风险（尤其 source rank 有未登记值时）—— 已用归档保留可检索 / 可回滚，平票默认保留旧条并标矛盾。**0.8.2 结论：最小进（只做 §3.4.1 的一行）；0.8.3：M1 / M2 均已落地。**
 
 ### 3.5 #538 · compaction / reflection / expiration / lineage（P2，只出设计 · D14）
 

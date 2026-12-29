@@ -44,13 +44,24 @@
 
 ### 3.1 工具契约
 
-`remember(action, predicate, content, confidence=0.9)`
+`remember(action, predicate, content, confidence=0.9)`，`required = ["action", "predicate"]`
 
-- `action`：`add`（写入）| `forget`（遗忘）
-- `predicate`：蛇形短标签，**同时是去重键与注入块里的标题**
-- `content`：≤ 500 字符
-- `confidence`：缺省 0.9，越界**直接拒绝**，不静默夹取
+- `action`：`add`（写入 / 同 predicate 替换旧条）| `forget`（遗忘）
+- `predicate`：蛇形短标签，**同时是去重键与注入块里的标题**；两个动作都按**归一化键**比对（`norm`：去空白、不区分大小写，原文不改写）
+- `content`：≤ 500 字符；**`add` 必填**（handler 单独校验非空），`forget` 不需要
+- `confidence`：缺省 0.9，越界**直接拒绝**，不静默夹取（仅 `add` 使用）
 - **没有 `agent_profile` 参数** —— 归属由运行时注入（§3.2）
+- 策略：`add` 与 `forget` 两个动作都声明为安全写（不触发审批），共用 `capabilities.remember` 这一个授予开关，**不新增权限档**；`input_schema` 的 `enum` 与 policy 的 `actions` 同增同减（防漂移守卫 `tool_policy.validate`）
+
+**`action='forget'`（0.8.3 · #536 M2）**：
+
+- 按**归一化** `predicate` 归档调用者本 profile 的 active 记忆 —— `scope='agent'` 与
+  `scope='user'` 中归属该 `agent_profile` 的行都算；比对键与去重同一份 `norm`
+  （大小写 / 空白变体同样命中，落库原文不改写）
+- **只归档、不物理删除**：行仍在库里（`status='archived'`），可检索 / 可回滚
+- **幂等**：没有可归档的行 ⇒ 归档 0 条、`ids=[]`，不报错（重复调用同一 predicate 返回 0）
+- **不跨 profile**：别的 `agent_profile` 的同名 predicate 行不受影响
+- 返回归档条数与 id 列表（`已归档 N 条 (ids=[...])`）
 
 ### 3.2 归属锁定：模型不能指定「替谁写」
 
@@ -73,6 +84,12 @@
 
 同一 `predicate` 二次 `add` ⇒ **旧条 `status='archived'`，新条 active**，`active` 计数不增。
 
+比对按**归一化键**（`memory_backend.norm`：strip + casefold + 空白折叠）—— 大小写 / 空白
+变体同样判为同一条（`Deploy_Target` 与 `Deploy  Target` 都能替换 `deploy_target`），
+**落库原文不改写**（库里存的就是调用方写的那串）。同一键还覆盖本 profile 的
+`scope='user'` 行（归属该 `agent_profile` 的行同样被归档）。`forget` 走同一个查找入口
+（`find_active_by_agent_predicate`），只是不写新条、只归档。
+
 选择「归档旧条 + 写新条」而不是「原地改旧条」，有两个理由：
 
 - **留痕**：旧条仍可检索，能回答「这个结论之前是什么」——原地覆盖会把这层历史抹掉
@@ -91,9 +108,14 @@
 
 与既有 `CapacityManager` 的分工：后者是**软保护**（到上限 90% 时归档一批最低置信度），面向闸门产出的批量记忆；新闸是**硬闸**，面向显式声明。两者不互相替代。
 
-### 3.6 返回值：四种情形都有明确文字
+### 3.6 返回值：各情形都有明确文字
 
-未接线 / 触顶 / 被替换 / 新增成功 —— 每种情形返回不同的、可被调用方判断的文字，不出现「看起来成功但什么也没发生」的返回值。
+未接线 / 触顶 / 被替换 / 新增成功 / 已归档（含幂等 0 条）—— 每种情形返回不同的、可被调用方判断的文字，不出现「看起来成功但什么也没发生」的返回值。
+
+- `add` 新增：`已新增 (id=…)`
+- `add` 替换：`已替换 (id=…, 旧条 id=… 已归档)`
+- `forget` 命中：`已归档 N 条 (ids=[…])`（ids 为刚被归档的行 id）
+- `forget` 幂等：`已归档 0 条 (ids=[])`
 
 ---
 
@@ -259,6 +281,9 @@ memory:
 ```bash
 # 工具契约：新增 / 幂等替换 / confidence 越界 / 未接线报错
 python3 -m pytest tests/test_remember_tool.py -q
+
+# forget 语义：只归档不删除 / 归一化命中 / 跨 profile 隔离 / 幂等 / schema-policy 同步
+python3 -m pytest tests/test_remember_forget.py -q
 
 # 接线：不设全局默认值 / 授予即装上 / 归属锁定 / 经注册表落库 / 两个注册表都不漂移
 python3 -m pytest tests/test_remember_wiring.py -q
