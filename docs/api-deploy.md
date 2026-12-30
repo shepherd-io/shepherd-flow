@@ -927,6 +927,40 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
    ```
 
+### 2.28 升级到 0.8.3
+
+0.8.3 是 0.8.2 之上的功能版本，七项变更：**门禁判定人模式可配**（#510，workflow policy 新增 `gate_deciders` —— `review` / `qa` 各一个 `mode`：`independent` 默认 = 既有不变式 / `self_ok` = 经办人可当判定人，槽位为空兜底到 `issues.assignee` 并免除同一责任主体拒绝，写 `issue_gate_results.decider_source` / `decider_mode` / `self_decided` 审计列，策略读面恒返回 `gate_deciders`、`clone` 逐字拷贝）；**done Issue 事后门禁 verdict 补记**（#434，`POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts` 只追加一条 `decision=pass`、`verdict_origin='late'` 的结论行，`reason` 与 `evidence` 必填非空、只接受 `pass`，不改 `status` / `reopen_count` / 快照 / 时间戳，只 `revision + 1` + `issue.gate_verdict_backfilled`；读面 `gate_policy[gate].configured_required`、`issue_gates[gate].{late, late_previous_decision, missing_verdict}`、决策历史 `verdict_origin` / `late` / `late_previous_decision`）；**memory 读路径纯度与使用计量**（#535，`retrieve()` 不再 touch `last_accessed`，`touch_accessed(ids)` 是唯一写手、由 `memory_search` 命中后 best-effort 调用；`MEMORY_ORDER_BY` 改为 `confidence DESC, evidence_count DESC, COALESCE(last_accessed, updated_at) DESC, id DESC`）；**用户画像接线与周画像阶段**（#537，`user_profiles.origin` + `ProfileBuilder` 只写 `origin='builder'` 行、`MemoryCurator.run_weekly()` 第 7 步画像阶段、`context/builder.py` 注入不再要求 `llm_callable`；新配置键 `memory.profile.enabled` 默认 true、`memory.profile.max_llm_calls` 默认 3）；**归一化去重 / 冲突裁决 / `remember` forget**（#536，`memory_backend.norm()` 比对键、同键重复只加 `evidence_count`、同谓词异宾语交 `ConflictDetector` 并把输家归档 `superseded_by`、`remember action=forget` 归档不删）；**SelfGuard 批准提示随工具结果返回**（#572，`terminal` / `write_file` / `patch` 批准后把 `format_approval_note` 的提示 prepend 到所有返回分支，`audit_block` 行与审批卡不变）；**牧笛会话状态持久面与只读 CLI**（#307，runtime 新表 `flute_conversation_surface`，`flute_closure` 七处写穿、网关启动回灌（残留 `open` → `unclosed` + `process-restart`），新命令 `shepherd flute status [--profile] [--json]`）。**有 schema 增量（四个新迁移，全部纯加列 / 纯新表，无破坏性变更）**：flow.db 新增 **074**（`074_gate_decider_modes.sql`，五列）、**075**（`075_gate_late_verdicts.sql`，一列），memory 载体新增 **076**（`076_user_profiles_origin.sql`，`user_profiles.origin` 一列），runtime.db 新增 **039**（`039_flute_conversation_surface.sql`，新表 + 索引）；flow latest **073 → 076**、runtime latest **038 → 039**，升级支持基线仍是 **043**（0.2.0）。新增 2 个配置键（`memory.profile.enabled`、`memory.profile.max_llm_calls`）；不新增环境变量、不新增 Python 依赖；HTTP 契约 **199 → 200** 个操作（`info.version` 为 `0.8.3`，无新错误码 / 新权限档）。完整说明见 [releases/v0.8.3.md](releases/v0.8.3.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.8.1 = flow 072 / runtime 037，0.8.2 = flow 073 / runtime 038，0.8.3 = flow **076** / runtime **039**。043 / 049 两个冻结快照 → latest 的路径仍由 PR 门禁 `migration-window` 验证；`schema_baseline` 与冻结快照零改动。
+2. **备份照旧。** 换包前备份 `flow.db`、`identity.db`、`memory.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚 = 停进程 → 换回 0.8.2 包与备份，WAL 文件一并处理）。
+3. **四个迁移，全部是加列 / 加表，没有要手跑的步骤。**
+   - **flow 074（#510）：** `workflow_policies` 加 `review_decider_mode` / `qa_decider_mode`（`TEXT NOT NULL DEFAULT 'independent'`），`issue_gate_results` 加 `decider_source`（默认 `slot`）/ `decider_mode`（默认 `independent`）/ `self_decided`（默认 0）—— 只 `ADD COLUMN`，无回填、无新表、无 `CHECK`；`flow/db.py::_RUNTIME_COLUMN_DDL` 同五列同序，`ensure_schema()` 幂等自愈。
+   - **flow 075（#434）：** `issue_gate_results` 加 `verdict_origin TEXT NOT NULL DEFAULT 'gate'` —— 一列、无回填；`_RUNTIME_COLUMN_DDL` 同列。
+   - **076（#537，`carrier-db: memory`）：** `user_profiles` 加 `origin TEXT NOT NULL DEFAULT 'legacy'` —— 一列、无回填；生产 `memory.db` 账本停在载体基线 015、运行期不回跑 016+ ⇒ `ImprintBackend._init_db()` 按 `PRAGMA table_info` 幂等补列。
+   - **runtime 039（#307）：** 新表 `flute_conversation_surface`（主键 `(profile_id, peer_key, conversation_id)`、`state` CHECK 三态）+ 索引 `idx_flute_conversation_surface_state`，无 `ALTER`、无回填、无 seed；`runtime.db` 启动不跑 `MigrationRunner`：同一份 DDL 由 `flute_surface.py::SurfaceStore.ensure_schema()` 幂等自愈，老库首次写穿时补出空表。
+   - 换包重启即自愈；不触碰存量行。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.8.3`。
+5. **配置面：新增 2 个键（可不改）。** `memory.profile.enabled`（bool，默认 **true**，`reload: live`，`writable_by: agent`）与 `memory.profile.max_llm_calls`（int，最小值 0，默认 **3**，`writable_by: agent`，0 = 不调 LLM）；无新环境变量；无新 Python 依赖；`docs/design/configuration-facts.md` 已重新生成（登记键 158 → 160、扫描文件 391 → 392，`scripts/gen-config-table.py --check` 绿）。
+6. **新 API 面：1 个新操作（199 → 200），无新错误码 / 新权限档。** `POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts`（权限与 `/review` `/qa` 对称：`issue:gate_decide` / `issue:review_own` / `issue:qa_own`）；策略上的 `gate_deciders` 写入仍 `workflow:manage`；`info.version` 为 `0.8.3`。
+7. **行为变化：**
+   - **`gate_deciders`（#510）**：存量策略读回 `independent` ⇒ 既有不变式（显式判定人槽位必填、判定人与经办人不同责任主体）逐字不变；要放开单人 / 自评场景须 clone `default` → `PATCH` 改 `mode` 为 `self_ok` → `rebind-issues`（内置 `default` 只读）；`self_ok` 下 `reviewer` / `qa` 槽位为空兜底到 `issues.assignee`，结论行记 `decider_source='assignee_fallback'` + `self_decided=1`；`owner_unknown`、项目角色门槛（`>= developer`）与完成确认的独立性不变。
+   - **late verdicts（#434）**：`done` Issue 可以显式补一条 `pass`（`verdict_origin='late'`）；它是**现在**做的判定，不回溯、不改状态、不解除版本发布守卫；`GET /v1/issues/{issueId}`（及列表 / 批量投影）的读面新增 `late` / `late_previous_decision` / `missing_verdict` 与 `configured_required`，老行读回 `gate` / `false` / `""`；`skipped` 历史行不被改写。
+   - **memory 排序与计量（#535）**：群聊注入与 curator 溢出扫描不再更新 `last_accessed`（它现在只表示「经 `memory_search` 召回过」）；排序回退键变为 `updated_at` → `id`；已有重复记忆不追溯合并。
+   - **画像（#537）**：周整理会为「有变化的 `(user, agent_profile)`」重建 `user_profiles`，每对最多 `memory.profile.max_llm_calls`（默认 3）次 LLM 调用；不想要就设 `memory.profile.enabled: false`；`origin='builder'` 之外的行（`legacy` / `manual`）对 builder 只读。
+   - **`remember`（#536）**：新增 `action: "forget"`（按归一化 predicate 归档本 profile 的 active 行，不物理删除，返回 count + id 列表，幂等、不跨 profile）；`action: "add"` 的归一化键让大小写 / 空白变体归档旧行；schema 的 `required` 变为 `[action, predicate]`；工具 label 拆成 `tool.label.remember.add` / `.forget`。
+   - **批准提示（#572）**：经人工批准的 `terminal` / `write_file` / `patch` 结果文本开头多一段批准提示（含动作名与身份），文件内容与命令输出不变；拒绝 / 超时分支逐字不变。
+   - **牧笛会话面（#307）**：新命令 `shepherd flute status [--profile NAME] [--json]`（只读 `mode=ro`、不建表；空结果打印 `no open conversations` 退 0，库或表缺失非零退出）；网关启动在补投回放之后回灌 —— `awaiting_feedback` / `unclosed` 回内存，残留 `open` 变 `unclosed`（`reason=process-restart`）。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.8.3；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   python3 scripts/adr.py check
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
+   sudo -u shepherd shepherd flute status
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
