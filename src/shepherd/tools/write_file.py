@@ -23,6 +23,7 @@ from ..security.self_guard import (
     audit_block,
     check_path,
     format_block_message,
+    prepend_approval_note,
     request_code_modify_approval,
 )
 from .syntax_check import check_syntax, error_fingerprints
@@ -55,13 +56,17 @@ async def _handler(path: str = "", content: str = "") -> str:
 
     # ── SelfGuard 路径保护 · SelfGuard protected-dir check ──
     guard = check_path(str(resolved), "write_file")
+    # 批准提示（#572）：批准后 prepend 到**本次调用的最终结果**（写入成功 / 权限失败 /
+    # 目录 / 语法告警 都拼）。以前批准分支什么都不说 ⇒ 模型以为「没弹审批卡」。
+    approval_note = ""
     if guard.blocked:
         audit_block("write_file", str(resolved), guard)
         if guard.decision == "approval":
             approved = await request_code_modify_approval("write_file", str(resolved), guard)
             if not approved:
                 return format_block_message(guard, approved=False)
-            # 审批通过 → 继续写入
+            # 审批通过 → 继续写入；批准提示随结果带回给模型
+            approval_note = format_block_message(guard, approved=True)
         else:
             return format_block_message(guard)
 
@@ -75,11 +80,17 @@ async def _handler(path: str = "", content: str = "") -> str:
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
     except PermissionError:
-        return project_context.annotate(f"Error: permission denied: {path}", res)
+        return prepend_approval_note(
+            approval_note, project_context.annotate(f"Error: permission denied: {path}", res)
+        )
     except IsADirectoryError:
-        return project_context.annotate(f"Error: path is a directory: {path}", res)
+        return prepend_approval_note(
+            approval_note, project_context.annotate(f"Error: path is a directory: {path}", res)
+        )
     except Exception as exc:
-        return project_context.annotate(f"Error writing {path}: {exc}", res)
+        return prepend_approval_note(
+            approval_note, project_context.annotate(f"Error writing {path}: {exc}", res)
+        )
 
     size = resolved.stat().st_size
 
@@ -88,8 +99,9 @@ async def _handler(path: str = "", content: str = "") -> str:
     new_errors = error_fingerprints(result["errors"]) - old_errors
 
     if not new_errors:
-        return project_context.annotate(
-            f"✅ 已写入 · Written: {path} ({size} bytes)", res
+        return prepend_approval_note(
+            approval_note,
+            project_context.annotate(f"✅ 已写入 · Written: {path} ({size} bytes)", res),
         )
 
     # Surface new errors without blocking
@@ -105,7 +117,9 @@ async def _handler(path: str = "", content: str = "") -> str:
     for e in err_list:
         lines.append(f"   Line {e.get('line', '?')}: {e.get('error', 'unknown')}")
     lines.append("   文件已保存，请修正上述错误 · File saved but fix errors above")
-    return project_context.annotate("\n".join(lines), res)
+    return prepend_approval_note(
+        approval_note, project_context.annotate("\n".join(lines), res)
+    )
 
 
 write_file: dict[str, Any] = {
