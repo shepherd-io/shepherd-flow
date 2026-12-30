@@ -6250,13 +6250,40 @@ def _replay_pending_closures_on_startup(flute_adapter) -> None:
             f"{type(exc).__name__}: {exc}",
             flush=True,
         )
+    else:
+        if outcomes:
+            sent = sum(1 for outcome in outcomes if outcome.get("ok"))
+            print(
+                f"[flute-closure] 启动补投结算：{sent}/{len(outcomes)} 条写出"
+                f"（其余留在 pending / abandoned，见上方逐条日志）",
+                flush=True,
+            )
+    # 会话状态读面回灌（GitHub #307）—— 在补投**之后**：补投成功 / 失败的会话义务
+    # 已经写穿进表，回灌读到的就是最新事实。
+    _hydrate_flute_surface_on_startup()
+
+
+def _hydrate_flute_surface_on_startup() -> None:
+    """会话义务状态回灌（GitHub #307；旁路，失败绝不拦启动）· Hydrate on boot.
+
+    读 ``runtime.db`` 的 ``flute_conversation_surface``：``awaiting_feedback`` /
+    ``unclosed`` 回灌内存（``surface_notice()`` 重启后仍可见）；残留 ``open``
+    （上次进程在回合中中断）转 ``unclosed`` ＋ ``reason='process-restart'``。
+    """
+    try:
+        summary = flute_closure.hydrate_surface(PROFILE, RUNTIME_DB_PATH)
+    except Exception as exc:  # noqa: BLE001 - 回灌是旁路，绝不拦启动
+        print(
+            f"[flute-closure] ⚠️ 会话状态回灌失败（已吞掉，网关照常启动）: "
+            f"{type(exc).__name__}: {exc}",
+            flush=True,
+        )
         return
-    if not outcomes:
+    if not any(summary.values()):
         return
-    sent = sum(1 for outcome in outcomes if outcome.get("ok"))
     print(
-        f"[flute-closure] 启动补投结算：{sent}/{len(outcomes)} 条写出"
-        f"（其余留在 pending / abandoned，见上方逐条日志）",
+        f"[flute-closure] 会话状态回灌：待答 {summary['awaiting']} 条 · "
+        f"未闭合 {summary['unclosed']} 条（其中启动中断转未闭合 {summary['restarted']} 条）",
         flush=True,
     )
 
@@ -6486,9 +6513,23 @@ if _flute_enabled:
     #    ``os._exit``），与接线前逐字一致；**不**在这里调 ``stop()`` —— 入站收据
     #    铁律要求「收到即留痕」，抢在收据路径之前置停止意图会让关停窗口内的入站帧
     #    无痕丢弃（见适配器 ``stop()`` 的说明）。
+    # 会话义务状态写穿（GitHub #307）：写穿要显式 ``runtime.db`` ＋ ``profile_id``；
+    # 回合边界（``note_open`` / ``finalize_round`` / ``mark_written``）与牧笛入站线程
+    # （``clear_awaiting``）都没有回合绑定（ContextVar 是每线程一份）⇒ 进程级置位一次
+    # （本进程只服务 ``PROFILE`` 这一个 profile）。位置在适配器线程启动**之前**：
+    # 收到第一条入站帧时写穿目标已经就位。失败只留痕：写穿是旁路，绝不拦启动。
+    try:
+        flute_closure.configure_runtime(db_path=RUNTIME_DB_PATH, profile_id=PROFILE)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[flute-closure] ⚠️ 会话状态写穿配置失败（会话状态读面不可用，"
+            f"网关照常启动）: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
     _flute_thread = run_adapter_in_thread(flute_adapter, name="flute-poll")
     # 启动补投（GitHub #306）：上一进程在回合边界前被 SIGTERM / 硬杀 ⇒ outbox 里
     # 还留着已声明没写出的收尾。独立线程 + 失败只留痕（旁路，绝不拦启动）。
+    # 同一线程在补投之后做会话状态回灌（GitHub #307）。
     threading.Thread(
         target=_replay_pending_closures_on_startup,
         args=(flute_adapter,),

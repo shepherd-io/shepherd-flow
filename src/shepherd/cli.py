@@ -1398,6 +1398,24 @@ def _parse_args():
     lp_recheck.add_argument("proposal_id", type=int, help="提案 id · Proposal id")
     lp_recheck.add_argument("--profile", default=None, help="档案 · Profile")
 
+    flute_parser = subparsers.add_parser(
+        "flute",
+        help="牧笛会话状态（只读）· Flute conversation surface (read-only)",
+    )
+    flute_sub = flute_parser.add_subparsers(dest="flute_action")
+    flute_status = flute_sub.add_parser(
+        "status",
+        help="列出会话义务状态：当前谁欠下一步 · List conversation obligations",
+    )
+    flute_status.add_argument(
+        "--profile", default=None,
+        help="Profile 名（缺省 SHEPHERD_PROFILE / default）· Profile name",
+    )
+    flute_status.add_argument(
+        "--json", action="store_true", dest="as_json",
+        help="JSON 输出 · JSON output",
+    )
+
     return p.parse_args()
 
 
@@ -5495,6 +5513,55 @@ def _handle_learning(args) -> int:
         return 1
 
 
+def _handle_flute(args) -> int:
+    """``shepherd flute status [--profile NAME] [--json]`` —— 会话义务只读面（#307）。
+
+    **只读**：``sqlite3`` 以 ``mode=ro`` 打开 ``runtime.db``，**不建表、不自愈、不写**；
+    只输出 peer / conversation_id / state / next_speaker / since / updated_at / story_id
+    / reason，**不输出消息正文**；不解析 ``flute.db``（不是消息库）。
+
+    退出码 · Exit codes:
+      0 成功（含空结果「没有欠着的会话」）/ 1 读面不可用（表缺失、库不在、读失败）
+      / 2 参数用法错
+    """
+    from . import flute_surface, paths
+
+    action = getattr(args, "flute_action", None)
+    if action != "status":
+        print(
+            "Error: usage: shepherd flute status [--profile NAME] [--json]",
+            file=sys.stderr,
+        )
+        return 2
+    profile = paths.resolve_workspace_profile(getattr(args, "profile", None))
+    db_path = paths.get_runtime_db_path()
+    try:
+        rows = flute_surface.read_surface(profile, db_path)
+    except flute_surface.SurfaceUnavailable as exc:
+        print(f"Error: [flute_surface_unavailable] {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "as_json", False):
+        print(
+            json.dumps(
+                {"profile": profile, "conversations": rows},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    if not rows:
+        print("no open conversations")
+        return 0
+    for row in rows:
+        print(
+            f"  {row['peer']:24s} conv={row['conversation_id'] or '-':14s} "
+            f"state={row['state']:17s} next={row['next_speaker']:4s} "
+            f"since={row['since'] or '-'} updated_at={row['updated_at'] or '-'} "
+            f"story={row['story_id'] or '-'} reason={row['reason'] or '-'}"
+        )
+    return 0
+
+
 def _handle_subcommand(args) -> int | None:
     """Handle subcommands that don't need the agent event loop.
 
@@ -5534,6 +5601,8 @@ def _handle_subcommand(args) -> int | None:
         return _handle_learning(args)
     if args.command == "audit":
         return _handle_audit(args)
+    if args.command == "flute":
+        return _handle_flute(args)
     if args.command == "inventory":
         # 惰性导入：生成器只在 inventory 子命令时加载
         from .tools.gen_inventory import run_cli
