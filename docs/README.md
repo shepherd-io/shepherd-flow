@@ -179,7 +179,7 @@
 | [security/git-destructive-gate.md](security/git-destructive-gate.md) | `src/shepherd/security/self_guard.py`、`src/shepherd/tools/terminal.py` |
 | [contracts/adapter-contract.md](contracts/adapter-contract.md) | `src/shepherd/gateway/adapter_base.py`、`src/shepherd/providers/`、`src/shepherd/plugins/` |
 | [contracts/a2a-contract.md](contracts/a2a-contract.md) | `src/shepherd/plugins/platforms/flute/adapter.py` |
-| [design/flute-adapter.md](design/flute-adapter.md) | `src/shepherd/plugins/platforms/flute/`、`src/shepherd/flute_closure.py`、`src/shepherd/flute_target.py`、`src/shepherd/gateway/run_feishu.py` |
+| [design/flute-adapter.md](design/flute-adapter.md) | `src/shepherd/plugins/platforms/flute/`、`src/shepherd/flute_closure.py`、`src/shepherd/flute_surface.py`、`src/shepherd/flute_target.py`、`src/shepherd/gateway/run_feishu.py` |
 | [design/account-identity.md](design/account-identity.md) | `src/shepherd/plugins/platforms/flute/`、`src/shepherd/tools/send_message.py` |
 | [design/unified-uid.md](design/unified-uid.md) | `src/shepherd/identity.py`、`src/shepherd/gateway/run_feishu.py`、`src/shepherd/plugins/platforms/web/`、`src/shepherd/gateway/core.py` |
 | [runbooks/identity-rollout.md](runbooks/identity-rollout.md) | `scripts/identity_rollout.py`、`src/shepherd/identity.py` |

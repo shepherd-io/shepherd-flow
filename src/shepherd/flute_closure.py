@@ -39,6 +39,26 @@ Design: docs/design/flute-adapter.md（本仓适配器侧实现，§3.1–§3.5�
 旧库/旧行兼容：表是纯增量（``CREATE TABLE IF NOT EXISTS``），没有 outbox 行的
 旧中断回合不受影响；无回合绑定（单测 / 非网关调用）时纯内存行为逐字不变。
 
+## 会话义务状态的持久读面（GitHub #307）
+
+内存状态表（``_awaiting`` / ``_unclosed`` / ``_round_open``）**重启即丢** ⇒
+「该会话还欠一条收尾 / 在等对端回话」在重启后看不见。写穿（write-through）：
+状态迁移时**同时**更新 ``runtime.db`` 的 ``flute_conversation_surface``
+（:mod:`shepherd.flute_surface`，迁移 039），一行 = 一个会话当前由谁欠下一步。
+
+  · **热路径不变**：内存仍是判定来源；写穿失败只打印 warning，不改内存语义、
+    不阻塞会话（与 ``_persist_declaration`` 同纪律）。
+  · **运行时目标**：回合绑定（:func:`bind_turn` 的 ContextVar）优先，其次进程级
+    ``configure_runtime(db_path, profile_id)``（网关启动时置位 —— 回合边界的
+    ``note_open`` / ``finalize_round`` / ``mark_written`` 与入站线程的
+    ``clear_awaiting`` 跑在**没有**回合上下文的线程里）；两者都没有（单测 / 非网关）
+    ⇒ 纯内存行为逐字不变。
+  · **启动回灌**：:func:`hydrate_surface` 把 ``awaiting_feedback`` / ``unclosed``
+    读回内存（``surface_notice()`` 重启后仍可见）；残留 ``open`` 视为上次进程在回合
+    中中断 ⇒ 转 ``unclosed``，``reason='process-restart'``。
+  · 键沿用 ``(规范对端键, 会话号)``（:func:`_state_key`）；``note_open`` **不覆盖**
+    ``awaiting_feedback``（等对端 reply 的会话不变）。
+
 ## 声明的有效范围 = 声明者所在回合（投递归属的前提）
 
 收尾只有一个写者：**牧笛回合的回合边界**（``run_feishu._on_flute_message`` 的
@@ -89,7 +109,7 @@ import threading
 import time
 from typing import Any, Awaitable, Callable, Optional
 
-from . import flute_target
+from . import flute_surface, flute_target
 
 # ══════════════════════════════════════════════════════════════════════
 # 类型口径 · Type vocabulary（**唯一一处**，工具层与适配器都从这里读）
@@ -162,6 +182,29 @@ OUTBOX_MAX_ATTEMPTS = 5
 
 #: 已终结 outbox 行保留时长（天）· Retention for delivered/abandoned rows.
 OUTBOX_RETENTION_DAYS = 7
+
+#: 进程级运行时目标（``runtime.db`` + ``profile_id``）—— 写穿的兜底来源 ·
+#: Process-level runtime target for surface write-through.
+#:
+#: 为什么需要：回合边界的 ``note_open`` / ``finalize_round`` / ``mark_written`` 与
+#: 牧笛入站线程的 ``clear_awaiting`` 跑在**没有** :func:`bind_turn` 绑定（ContextVar
+#: 是每线程/每上下文一份，子线程里的绑定不回传调用方）的上下文里；而它们同样要更新
+#: 会话状态读面。网关启动时用 :func:`configure_runtime` 置位一次（一个网关进程只服务
+#: 一个 profile ⇒ 进程级常量，不是「本回合归属」）。回合级绑定（含 ``turn_id``）优先。
+_RUNTIME_SCOPE: Optional[dict] = None
+
+
+def configure_runtime(*, db_path: str, profile_id: str) -> None:
+    """置位进程级运行时目标（写穿兜底）· Configure the process-level runtime target.
+
+    由网关在牧笛启用时调用一次（``run_feishu`` 启动段）；未调用（单测 / 非网关）⇒
+    没有运行时目标 ⇒ 纯内存行为逐字不变。
+    """
+    global _RUNTIME_SCOPE
+    db = _clean(db_path)
+    _RUNTIME_SCOPE = (
+        {"db_path": db, "profile_id": _clean(profile_id)} if db else None
+    )
 
 #: runtime.db 表 DDL · Single source of truth (mirrored by migrations-runtime/037).
 CLOSURE_OUTBOX_DDL: tuple[str, ...] = (
@@ -457,6 +500,121 @@ def _label(key: tuple) -> str:
     return f"{target}@{conv}" if conv else str(target)
 
 
+# ── 会话状态写穿（#307 只读面）· Surface write-through ─────────────────
+
+def _surface_binding(binding: Optional[dict] = None) -> Optional[dict]:
+    """写穿用的运行时目标（显式 > 回合绑定 > 进程运行时范围）· Where to write through.
+
+    Returns: ``{"db_path", "profile_id", "turn_id"}`` 或 ``None``（无运行时目标 ⇒
+    纯内存行为，与 #307 之前逐字一致）。
+    """
+    def _from(info: Optional[dict]) -> Optional[dict]:
+        if not info:
+            return None
+        db = _clean(info.get("db_path"))
+        if not db:
+            return None
+        return {
+            "db_path": db,
+            "profile_id": _clean(info.get("profile_id")),
+            "turn_id": _clean(info.get("turn_id")),
+        }
+
+    return _from(binding) or _from(_turn_binding()) or _from(_RUNTIME_SCOPE)
+
+
+def _write_surface(
+    action: str,
+    apply: Callable[[Any, str], Any],
+    *,
+    binding: Optional[dict] = None,
+) -> None:
+    """把一个状态迁移写穿进 ``flute_conversation_surface`` · Write one transition through.
+
+    **失败只 warning**：不改变内存判定、不抛出、不阻塞 A2A 会话（与
+    :func:`_persist_declaration` 同纪律）—— 读面因此可能少一行，但日志留痕、不静默。
+
+    Args:
+        action: 留痕用的动作名（``open`` / ``awaiting`` / ``unclosed`` / ``delete`` ...）。
+        apply: ``apply(store, turn_id)`` —— 实际写库动作。
+        binding: 显式运行时目标（启动补投路径用）；缺省走 :func:`_surface_binding`。
+    """
+    info = _surface_binding(binding)
+    if not info:
+        return
+    try:
+        store = flute_surface.SurfaceStore(
+            info["db_path"], profile_id=info["profile_id"]
+        )
+        apply(store, info["turn_id"])
+    except Exception as exc:  # noqa: BLE001 - 写穿失败不改变内存语义、不阻塞会话
+        print(
+            f"[flute-closure] ⚠️ 会话状态写穿失败 action={action}（内存语义照旧，"
+            f"读面可能少一行）: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+
+
+def _surface_delete(
+    store: Any, key: tuple, *, states: Optional[tuple[str, ...]] = None
+) -> int:
+    """按状态键删行（会话未知 ⇒ 该对端全部会话，与内存的按对端兜底同口径）."""
+    return store.delete(
+        peer_key=key[0],
+        conversation_id=key[1],
+        all_conversations=not key[1],
+        states=states,
+    )
+
+
+def hydrate_surface(profile_id: str, db_path: str) -> dict:
+    """启动回灌：把持久读面读回内存（残留 ``open`` 转 ``unclosed``）· Hydrate memory.
+
+    由网关在启动（迁移 / 收尾补投之后）调用一次：
+
+      · ``awaiting_feedback`` ⇒ 回灌 ``_awaiting``（``surface_notice()`` 仍可见）；
+      · ``unclosed`` ⇒ 回灌 ``_unclosed``（带持久化的 ``reason``）；
+      · 残留 ``open`` ⇒ 上次进程在回合中中断 ⇒ 转 ``unclosed``
+        （``reason='process-restart'``），避免读面永远显示「进行中」。
+
+    多 profile 共用 ``runtime.db``：只读/只改 ``profile_id`` 这个 profile 的行。
+
+    Returns:
+        ``{"awaiting": int, "unclosed": int, "restarted": int}``（回灌计数）。
+    """
+    profile = _clean(profile_id)
+    if not profile or not _clean(db_path):
+        return {"awaiting": 0, "unclosed": 0, "restarted": 0}
+    store = flute_surface.SurfaceStore(db_path, profile_id=profile)
+    data = store.hydrate()
+    with _LOCK:
+        for rec in data["awaiting"]:
+            key = (rec["peer"], rec["conversation_id"])
+            if not key[0]:
+                continue
+            _awaiting[key] = {
+                "target": key[0],
+                "conversation_id": key[1],
+                "story_id": rec.get("story_id", ""),
+                "since": _now(),
+            }
+        for rec in data["unclosed"]:
+            key = (rec["peer"], rec["conversation_id"])
+            if not key[0]:
+                continue
+            _unclosed[key] = {
+                "target": key[0],
+                "conversation_id": key[1],
+                "since": _now(),
+                "reason": rec.get("reason", ""),
+            }
+    return {
+        "awaiting": len(data["awaiting"]),
+        "unclosed": len(data["unclosed"]),
+        "restarted": len(data["restarted"]),
+    }
+
+
 # ── 回合边界 · Round boundary ─────────────────────────────────────────
 
 def begin_round(peer: str = "", conversation_id: str = "") -> None:
@@ -613,6 +771,22 @@ def note_open(target: str, *, conversation_id: str = "") -> None:
             "since": _now(),
         }
 
+    # 写穿（#307）：`open`＝回合进行中。**不覆盖** `awaiting_feedback`（等对端 reply
+    # 的会话在 read 面上仍显示「等对端」，不被本回合的 open 顶掉）。
+    def _apply(store: Any, turn_id: str) -> None:
+        existing = store.get(peer_key=key[0], conversation_id=key[1])
+        if existing is not None and existing.get("state") == "awaiting_feedback":
+            return
+        store.upsert(
+            peer_key=key[0],
+            conversation_id=key[1],
+            state="open",
+            target=target,
+            turn_id=turn_id,
+        )
+
+    _write_surface("open", _apply)
+
 
 def finalize_round() -> dict:
     """回合结算：算出**未闭合**面，清掉回合级状态 · Settle the round.
@@ -627,14 +801,19 @@ def finalize_round() -> dict:
         （同一对端多路会话时形如 ``peer@conv-x``，见 :func:`_label`）。
     """
     with _LOCK:
-        written = sorted(_label(k) for k in _written)
-        awaiting = sorted(_label(k) for k in _awaiting)
+        written_keys = sorted(_written)
+        awaiting_keys = sorted(_awaiting)
+        written = sorted(_label(k) for k in written_keys)
+        awaiting = sorted(_label(k) for k in awaiting_keys)
         unclosed_keys = sorted(
             k for k in _round_open if k not in _written and k not in _awaiting
         )
+        newly_unclosed: list[tuple] = []
         for key in unclosed_keys:
             entry = dict(_round_open[key])
             entry["reason"] = "no-declaration"
+            if key not in _unclosed:
+                newly_unclosed.append(key)
             _unclosed.setdefault(key, entry)
         # 已写出 / 已转待答 ⇒ 从未闭合面撤下（可见面必须跟着事实走）
         for key in list(_unclosed):
@@ -643,6 +822,28 @@ def finalize_round() -> dict:
         _round_open.clear()
         _written.clear()
     _end_round_inbound()
+
+    # 写穿（#307）：本轮没闭合的会话 ⇒ `unclosed`（reason=no-declaration）；
+    # 已写出 / 已转待答 ⇒ 撤下 `open` 与旧 `unclosed` 行（`awaiting_feedback`
+    # 行由 note_awaiting 写、由 clear_awaiting 删，这里不碰）。
+    for key in newly_unclosed:
+        _write_surface(
+            "unclosed",
+            lambda store, turn_id, k=key: store.upsert(
+                peer_key=k[0],
+                conversation_id=k[1],
+                state="unclosed",
+                reason="no-declaration",
+                turn_id=turn_id or "",
+            ),
+        )
+    for key in written_keys + awaiting_keys:
+        _write_surface(
+            "settled",
+            lambda store, turn_id, k=key: _surface_delete(
+                store, k, states=("open", "unclosed")
+            ),
+        )
     return {
         "written": written,
         "awaiting": awaiting,
@@ -849,6 +1050,10 @@ def mark_written(target: str, *, conversation_id: str = "") -> None:
             for table in (_unclosed, _awaiting):
                 for k in [k for k in table if k[0] == key[0]]:
                     table.pop(k, None)
+    # 写穿（#307）：闭合成功 ⇒ 删行（会话未知 ⇒ 该对端全部会话，与内存同口径）
+    _write_surface(
+        "written", lambda store, turn_id: _surface_delete(store, key)
+    )
     # F5（卡片 t_xxxxxxxx）：收尾**真的写出** ⇒ 工具侧「欠答案」标记随之清除。
     # 「拒绝时一行状态都不改」的纪律在工具层（``tools/send_message._send_flute``）——
     # 那里已**不再**提前 discard；本函数（只在投递成功后调用）才是「真写出」那一刻。
@@ -886,6 +1091,19 @@ def note_awaiting(
         }
         _unclosed.pop(key, None)
 
+    # 写穿（#307）：`feedback` 已发出 ⇒ `awaiting_feedback`（覆盖 open / unclosed）
+    _write_surface(
+        "awaiting",
+        lambda store, turn_id: store.upsert(
+            peer_key=key[0],
+            conversation_id=key[1],
+            state="awaiting_feedback",
+            target=target,
+            story_id=_clean(story_id),
+            turn_id=turn_id,
+        ),
+    )
+
 
 def clear_awaiting(target: str, *, conversation_id: str = "") -> bool:
     """对端 `reply` 到达 ⇒ 解除「待答」（下一回合继续）· The reply arrived.
@@ -902,11 +1120,22 @@ def clear_awaiting(target: str, *, conversation_id: str = "") -> bool:
         return False
     with _LOCK:
         if key[1]:
-            return _awaiting.pop(key, None) is not None
-        dropped = [k for k in _awaiting if k[0] == key[0]]
-        for k in dropped:
-            _awaiting.pop(k, None)
-        return bool(dropped)
+            dropped = _awaiting.pop(key, None) is not None
+        else:
+            removed = [k for k in _awaiting if k[0] == key[0]]
+            for k in removed:
+                _awaiting.pop(k, None)
+            dropped = bool(removed)
+    if dropped:
+        # 写穿（#307）：待答解除 ⇒ 删 `awaiting_feedback` 行（`unclosed` 行不动 ——
+        # 内存也只弹 `_awaiting`，同一口径）
+        _write_surface(
+            "awaiting-cleared",
+            lambda store, turn_id: _surface_delete(
+                store, key, states=("awaiting_feedback",)
+            ),
+        )
+    return dropped
 
 
 def awaiting_sessions() -> list[dict]:
@@ -992,7 +1221,9 @@ def _persist_outcome(record: dict, *, ok: bool, error: str) -> None:
         )
 
 
-def _note_unclosed(key: tuple, reason: str) -> None:
+def _note_unclosed(
+    key: tuple, reason: str, *, binding: Optional[dict] = None
+) -> None:
     """把会话放回未闭合可见面（补投失败时让下一回合看得见）· Mark visible unclosed."""
     with _LOCK:
         _unclosed[key] = {
@@ -1001,12 +1232,30 @@ def _note_unclosed(key: tuple, reason: str) -> None:
             "since": _now(),
             "reason": reason,
         }
+    # 写穿（#307）—— 补投路径没有回合上下文 ⇒ 由调用方显式给运行时目标
+    _write_surface(
+        "unclosed",
+        lambda store, turn_id: store.upsert(
+            peer_key=key[0],
+            conversation_id=key[1],
+            state="unclosed",
+            reason=reason,
+            turn_id=turn_id,
+        ),
+        binding=binding,
+    )
 
 
-def _clear_unclosed(key: tuple) -> None:
+def _clear_unclosed(key: tuple, *, binding: Optional[dict] = None) -> None:
     with _LOCK:
         _unclosed.pop(key, None)
         _awaiting.pop(key, None)
+    # 写穿（#307）：补投成功 ⇒ 该会话闭合（删行）
+    _write_surface(
+        "closed",
+        lambda store, turn_id: _surface_delete(store, key),
+        binding=binding,
+    )
 
 
 async def write_declared_closures(
@@ -1094,6 +1343,10 @@ async def replay_pending_closures(
     profile = _clean(profile_id)
     if not db_path or not profile:
         return []
+    # 写穿（#307）：补投路径跑在启动线程（无回合上下文）⇒ 显式给出运行时目标
+    replay_binding = {
+        "db_path": db_path, "profile_id": profile, "turn_id": "",
+    }
     outbox = ClosureOutbox(db_path)
     try:
         outbox.prune()
@@ -1122,7 +1375,7 @@ async def replay_pending_closures(
                 profile_id=profile, peer_key=peer_key,
                 conversation_id=conv, msg_id=msg_id,
             )
-            _note_unclosed(key, "replay-abandoned")
+            _note_unclosed(key, "replay-abandoned", binding=replay_binding)
             print(
                 f"[flute-closure] ⛔ 启动补投放弃（{attempts}/{max_attempts} 次均失败）"
                 f" type={record['closure_type']} → {record['target']} msg_id={msg_id}"
@@ -1145,7 +1398,7 @@ async def replay_pending_closures(
                 profile_id=profile, peer_key=peer_key,
                 conversation_id=conv, msg_id=msg_id,
             )
-            _clear_unclosed(key)
+            _clear_unclosed(key, binding=replay_binding)
             print(
                 f"[flute-closure] ♻️ 启动补投成功：被中断回合的收尾已写出"
                 f" type={record['closure_type']} → {record['target']} msg_id={msg_id}"
@@ -1159,7 +1412,7 @@ async def replay_pending_closures(
             msg_id=msg_id, error=error or "delivery failed",
             max_attempts=max_attempts,
         )
-        _note_unclosed(key, "replay-failed")
+        _note_unclosed(key, "replay-failed", binding=replay_binding)
         print(
             f"[flute-closure] ⛔ 启动补投失败（会话仍未闭合，留在未闭合可见面）"
             f" type={record['closure_type']} → {record['target']} msg_id={msg_id}"
@@ -1229,3 +1482,4 @@ def reset_state() -> None:
         _unclosed.clear()
     _TURN_BINDING.set(None)
     _end_round_inbound()
+    configure_runtime(db_path="", profile_id="")

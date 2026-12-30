@@ -272,6 +272,69 @@ F4 / F5 / F6）：
 - **旧数据兼容**：表是纯增量 `CREATE TABLE IF NOT EXISTS`；老 runtime.db 直接补表，
   既有中断回合（无 outbox 行）不被重放、行为不变。已终结行保留 7 天后清理。
 
+### 3.11 会话义务状态的持久读面：谁欠下一步（#307 · 0.8.3）
+
+**问题**：`flute_closure` 的 `_awaiting` / `_unclosed` / `_round_open` 都是模块级 dict
+（进程内），`visible_surface()` 只读内存 ⇒ 进程重启即丢：「该会话还欠一条收尾 /
+在等对端回话」这件事重启后看不见。迁移 037 的 `flute_closure_outbox` 保存的是**收尾
+声明**（`pending` / `delivered` / `abandoned`），没有 `open` / `awaiting_feedback` 这两个
+义务状态 —— 不能直接当读面。
+
+**做法（最小增量）**：runtime 迁移 `039_flute_conversation_surface.sql` 新增
+`flute_conversation_surface` 表（`flute_surface.py::SURFACE_DDL` 同源自愈，逐句一致），
+主键 `(profile_id, peer_key, conversation_id)`（与内存状态表同键同语义 —— 键空间只有
+`flute_target.state_key` 一份），索引 `(profile_id, state, updated_at)`。
+**一行 = 一个会话当前由谁欠下一步**；状态迁移覆盖 / 删除，不保存历史流水；**不存消息正文**。
+
+- **状态域（三个，唯一一处）**：`open`（回合进行中）、`unclosed`（本方欠收尾）、
+  `awaiting_feedback`（已发 `feedback`，等对端 `reply`）；`state` 列带 `CHECK`。
+- **写穿（write-through）**：内存仍是热路径与判定来源；状态迁移同时 upsert / delete
+  本表 —— `note_open` ⇒ `open`（**不覆盖** `awaiting_feedback`）、`note_awaiting` ⇒
+  `awaiting_feedback`（覆盖 `open` / `unclosed`）、`finalize_round` ⇒ 本轮未闭合
+  `unclosed`（`reason='no-declaration'`）＋ 已写出 / 已待答的 `open` / 旧 `unclosed` 撤下、
+  `mark_written` ⇒ 删行、`clear_awaiting` ⇒ 删 `awaiting_feedback` 行（`unclosed` 不动）、
+  `_note_unclosed` / `_clear_unclosed`（启动补投失败 / 成功）⇒ upsert `unclosed` / 删行。
+- **`since` / `updated_at` 的口径**：`since` = 进入**当前状态**的时间（同状态重复写不重置，
+  状态迁移才重置）；`updated_at` = 最近一次状态迁移时间 —— **不是**精确的
+  `last_message_at`（v1 不伪造精确最后消息时间；要审计精确时间另接消息事件源）。
+  `story_id` / `reason` 属于**当前状态**（迁移时按新状态取值，不沿用旧状态的原因）。
+- **运行时目标（显式，不猜）**：写穿的 `(profile_id, runtime.db)` 来自
+  `flute_closure._surface_binding()` —— 显式传入（启动补投路径）> 回合绑定
+  （`bind_turn` 的 ContextVar，含 `turn_id`）> 进程级 `configure_runtime(db_path, profile_id)`
+  （网关在牧笛启用时置位一次：回合边界的 `note_open` / `finalize_round` / `mark_written`
+  与牧笛入站线程的 `clear_awaiting` 都**没有**回合绑定 —— ContextVar 是每线程一份，
+  子线程里的绑定不回传调用方）。三者皆无（单测 / 非网关）⇒ 纯内存行为逐字不变。
+  `SurfaceStore` 只接受显式 `db_path` ＋ 关键字 `profile_id`，不读全局默认路径。
+- **写穿失败只 warning**：不改内存语义、不抛、不阻塞 A2A 会话（与 `_persist_declaration`
+  同纪律）；读面可能因此少一行，但日志留痕、不静默。
+- **启动回灌**：网关在收尾补投**之后**（同一启动线程）调
+  `flute_closure.hydrate_surface(profile_id, db_path)`：`awaiting_feedback` / `unclosed`
+  回灌内存（`surface_notice()` 重启后仍可见）；残留 `open` 表示上次进程在回合中中断 ⇒
+  转 `unclosed` ＋ `reason='process-restart'`（读面不该永远显示「进行中」）。失败只留痕，
+  绝不拦启动。
+- **只读 CLI**：`python -m shepherd.cli flute status [--profile NAME] [--json]` ——
+  `mode=ro` 打开 `runtime.db`，**不建表、不自愈、不写**；默认 profile =
+  `SHEPHERD_PROFILE` / `default`，`--profile` 显式指定；不提供跨 profile 聚合。
+  输出 `peer` / `conversation_id` / `state` / `next_speaker` / `since` / `updated_at` /
+  `story_id` / `reason`（`updated_at` 升序，最久的义务在前）；`next_speaker` 派生：
+  `awaiting_feedback` ⇒ `peer`，`unclosed` / `open` ⇒ `self`。空结果打印
+  `no open conversations` 并退 0；表缺失 / 库不在 / 读失败 ⇒ `[flute_surface_unavailable]`
+  ＋ 非零退出（不静默当空）。不输出消息正文、不解析 `flute.db`。
+- **v1 不做**：HTTP endpoint、模型工具、解析 `flute.db`、自动过期（长时间静默的
+  `awaiting_feedback` 保留可见性，CLI 显示 `since` 供判断）、精确 `last_message_at`；
+  `surface_notice()` 注入行为逐字不变。
+- **旧数据兼容**：表是纯增量 `CREATE TABLE IF NOT EXISTS`；老 runtime.db 首次写穿时
+  补表；既有进程内存行为不变。
+
+**验收（`tests/test_flute_conversation_surface.py`）**：状态迁移后行状态 / 时间 / 原因正确；
+`mark_written` / `clear_awaiting` 后行删除；重启回灌（含 `open → unclosed` ＋
+`process-restart`）后 CLI 仍能读到、`surface_notice()` 仍显示；多 profile 隔离（A 的行
+不出现在 B 的读面 / 回灌里）；CLI 的 JSON 字段与排序、空结果、表缺失、只读连接、
+不输出消息正文；迁移 039 与自愈 DDL 逐句一致 ＋ 版本序列连续断言；写穿失败只 warning、
+不改内存语义；网关启动接线（`configure_runtime` → 补投 → 回灌的次序）；既有
+`tests/test_flute_closure_durability.py` / `tests/test_flute_conversation_scope.py` /
+`tests/test_flute_target_key.py` 不回归。
+
 ---
 
 ## 四、边界与不变量
@@ -343,6 +406,10 @@ python -m pytest tests/test_flute_control_frames.py -q
 - 回合边界写者：`src/shepherd/gateway/run_feishu.py` 的 `_finalize_flute_round`（在 `process()` 返回后调一次）
 - 投递透传：`src/shepherd/gateway/delivery.py` 的 `platform_payload`（能力探测后透传，适配器不支持 ⇒ 不传）
 - 适配器：`src/shepherd/plugins/platforms/flute/adapter.py` 的 `send_message(platform_payload=…)`（**声明路径：不推断**）
+- 会话状态读面（#307）：`src/shepherd/flute_surface.py`（表自愈 DDL ／ `SurfaceStore` 写穿仓库 ／ `read_surface` 只读查询）
+  ＋ `src/shepherd/flute_closure.py`（写穿 / `hydrate_surface` 回灌）
+  ＋ `src/shepherd/migrations-runtime/039_flute_conversation_surface.sql`
+  ＋ `src/shepherd/cli.py` 的 `flute status` 子命令
 
 对照设计（§三）逐条：
 
@@ -356,6 +423,7 @@ python -m pytest tests/test_flute_control_frames.py -q
 | 3.6 摘除清单 | **保留但冻结**：适配器的「入站类型推断」与旧回投判据一行未加、一行未改（守门用例见下） |
 | 3.7 拒绝纪律（F4 / F5 / F6） | F4：`_authority_refusal` 注释与代码一致（只判开新会话 / 派发，不判 target）；F5：`_pending_query_reply` 只在 `flute_closure.mark_written`（真写出）清除；F6：每处本地拒绝经 `_refusal(cause, text)`，同因连续第 2 次起加强指引，计数器由 `begin_round` 清零 |
 | 3.5.2 会话维度（F7） | 状态键 = `(规范对端键, 会话号)`（`flute_target.state_key` / `conversation_key`）；回合开始 `begin_round(peer=…, conversation_id=…)` 置位归属，出站经 `active_conversation` 取本回合会话（不落最后写入者）；「只发交付」闸与「欠答案」按 `inbound_type_for` / `query_awaiting_answer` 读本会话；`conv-` 形状只有 `CONVERSATION_ID_PREFIX` 一处 |
+| 3.11 会话义务状态读面（#307） | `flute_conversation_surface`（迁移 039 ＋ `flute_surface.py::SURFACE_DDL` 同源自愈）写穿 `note_open` / `note_awaiting` / `finalize_round` / `mark_written` / `clear_awaiting` / `_note_unclosed` / `_clear_unclosed`；网关启动补投后 `hydrate_surface` 回灌（残留 `open` 转 `unclosed` ＋ `process-restart`）；只读 CLI `shepherd flute status [--profile] [--json]`（`mode=ro`，不建表） |
 
 可见面（可查 ＋ 注入）：`flute_closure.visible_surface()`（待答 / 未闭合两张表）＋
 适配器 `closure_notice()`（入站解析时一行注入，同一份可见面只注入一次）。
@@ -415,6 +483,24 @@ python -m pytest tests/test_flute_delivery_ownership.py tests/test_flute_closure
 当自己的写出）；**归属校验** —— 另一条通道（另一线程）开人类回合**翻不掉**本轮的
 牧笛回合判定、跨线程 `copy_context()` 交接后判据仍读本上下文、牧笛回合里调
 `begin_human_round` 是**空操作**（那正是网关管线与执行内核两处**无条件**调它的前提）。
+
+**会话义务状态的持久读面（#307 · §3.11）**：`tests/test_flute_conversation_surface.py`
+
+```
+python -m pytest tests/test_flute_conversation_surface.py \
+                 tests/test_flute_closure_durability.py \
+                 tests/test_flute_conversation_scope.py \
+                 tests/test_flute_target_key.py -q
+```
+
+覆盖：写穿的状态迁移（`open` / `awaiting_feedback` / `unclosed`）与删除（`mark_written`
+/ `clear_awaiting`）、`note_open` 不覆盖 `awaiting_feedback`、`since` 只在状态迁移时重置；
+重启回灌（`awaiting_feedback` / `unclosed` 回灌后 `surface_notice()` 仍显示；残留 `open`
+转 `unclosed` ＋ `reason='process-restart'`）；多 profile 隔离；只读 CLI（JSON 字段与
+`updated_at` 升序、`next_speaker` 派生、空结果退 0、表缺失 / 库不在非零退出、只读连接
+不建表、不输出消息正文、不碰 `flute.db`）；迁移 039 与 `SURFACE_DDL` 逐句一致 ＋ 版本
+序列连续断言；写穿失败只 warning（内存语义不变、收尾照常投递）；网关启动接线
+（`configure_runtime` → 补投 → 回灌的次序，回灌失败不拦启动）。
 
 ### 8.1 跨实现一致性向量：vendored 快照与刷新流程
 
