@@ -28,6 +28,7 @@ from ..security.self_guard import (
     audit_block,
     check_path,
     format_block_message,
+    prepend_approval_note,
     request_code_modify_approval,
 )
 from .syntax_check import check_syntax, error_fingerprints
@@ -237,26 +238,34 @@ async def patch(
 
     # ── SelfGuard 路径保护 · SelfGuard protected-dir check ──
     guard = check_path(target, "patch")
+    # 批准提示（#572）：批准后 prepend 到**本次调用的最终结果**（修改成功 / 文件不存在 /
+    # 读失败 / 匹配不唯一 / 写失败 / 未找到 都拼）。以前批准分支什么都不说。
+    approval_note = ""
     if guard.blocked:
         audit_block("patch", target, guard)
         if guard.decision == "approval":
             approved = await request_code_modify_approval("patch", target, guard)
             if not approved:
                 return format_block_message(guard, approved=False)
-            # 审批通过 → 继续编辑
+            # 审批通过 → 继续编辑；批准提示随结果带回给模型
+            approval_note = format_block_message(guard, approved=True)
         else:
             return format_block_message(guard)
 
     p = Path(target)
     if not p.exists():
-        return project_context.annotate(
-            f"❌ 文件不存在 · File not found: {path}", res
+        return prepend_approval_note(
+            approval_note,
+            project_context.annotate(f"❌ 文件不存在 · File not found: {path}", res),
         )
 
     try:
         content = p.read_text(encoding="utf-8")
     except Exception as exc:
-        return project_context.annotate(f"❌ 读取失败 · Read error: {exc}", res)
+        return prepend_approval_note(
+            approval_note,
+            project_context.annotate(f"❌ 读取失败 · Read error: {exc}", res),
+        )
 
     # Record pre-existing syntax errors
     old_errors = error_fingerprints(check_syntax(target)["errors"])
@@ -269,9 +278,10 @@ async def patch(
 
         if matches:
             if len(matches) > 1 and not replace_all:
-                return (
+                return prepend_approval_note(
+                    approval_note,
                     f"❌ 匹配不唯一（{len(matches)} 处）· Multiple matches ({len(matches)})\n"
-                    f"   请使用 replace_all=True 或提供更多上下文 · Use replace_all=True or add more context"
+                    f"   请使用 replace_all=True 或提供更多上下文 · Use replace_all=True or add more context",
                 )
 
             # Apply replacements (descending order to preserve positions)
@@ -288,7 +298,10 @@ async def patch(
             try:
                 p.write_text(new_content, encoding="utf-8")
             except Exception as exc:
-                return project_context.annotate(f"❌ 写入失败 · Write error: {exc}", res)
+                return prepend_approval_note(
+                    approval_note,
+                    project_context.annotate(f"❌ 写入失败 · Write error: {exc}", res),
+                )
 
             # Syntax check: only report NEW errors
             new_errors = error_fingerprints(check_syntax(target)["errors"])
@@ -304,15 +317,20 @@ async def patch(
                     f"⚠️ 语法检查未通过 · Syntax check failed\n"
                     + "\n".join(f"   {e}" for e in sorted(new_only))
                 )
-            # 越界 / 别名标注（无话可说 ⇒ 原样返回）
-            return project_context.annotate("\n".join(result_lines), res)
+            # 越界 / 别名标注（无话可说 ⇒ 原样返回）；批准提示拼在最前
+            return prepend_approval_note(
+                approval_note, project_context.annotate("\n".join(result_lines), res)
+            )
 
     # No strategy matched
-    return project_context.annotate(
-        f"❌ 未找到匹配文本 · No match found\n"
-        f"   已尝试策略 · Strategies tried: {' → '.join(tried)}\n"
-        f"   提示 · Hint: 请使用 read_file 确认文件内容 · Use read_file to verify file content",
-        res,
+    return prepend_approval_note(
+        approval_note,
+        project_context.annotate(
+            f"❌ 未找到匹配文本 · No match found\n"
+            f"   已尝试策略 · Strategies tried: {' → '.join(tried)}\n"
+            f"   提示 · Hint: 请使用 read_file 确认文件内容 · Use read_file to verify file content",
+            res,
+        ),
     )
 
 

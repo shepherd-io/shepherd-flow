@@ -4908,13 +4908,61 @@ async def request_code_modify_approval(
     return approved
 
 
-# ── 拦截消息构建 · Block message builder ────────────────────────────
+# ── 拦截 / 批准消息构建 · Block & approval message builder ──────────
+
+#: 批准后的那一句 —— 批准提示与 `format_block_message(approved=True)` 共用（#572）。
+#: 只维护一份：两条路各写一句迟早会分叉。
+APPROVAL_NOTE_SENTENCE = (
+    "✅ 已获用户批准，本次执行 · User approved, executing this time"
+)
+
+
+def format_approval_note(result: GuardResult) -> str:
+    """构建「已获用户批准」提示（随工具结果 prepend 给模型）· Build the approval note.
+
+    #572：``decision="approval"`` 的调用被用户批准后，工具结果**自己要说清**
+    「这次是用户点头放行的」—— 只留在 ``self_guard_events`` / ``approval_requests``
+    里，模型看不到，于是回答用户「没弹审批卡」（拒绝 / 超时那条路本来就有
+    :func:`format_block_message`，批准这条路以前什么都不说 —— 不对称）。
+
+    标题**不写**「🚫 SelfGuard 拦截」：本次是**放行**，不是拦截。
+    调用方只把它 prepend 到工具返回文本里，不写进文件内容 / 命令输出本身。
+    """
+    meta = _CATEGORY_META.get(result.category, {})
+    label = meta.get("label", result.category)
+    lines = [
+        "✅ 用户已批准本次 SelfGuard 审批请求 · SelfGuard request approved by user",
+        f"📂 类别 · Category: {label}",
+    ]
+    if result.operator:
+        lines.append(
+            f"👤 身份 · Identity: {result.operator} ({result.operator_role or 'no-role'})"
+        )
+    lines.append(f"🤖 动作 · Action: {approval_action_name(result)}")
+    lines.append(APPROVAL_NOTE_SENTENCE)
+    return "\n".join(lines)
+
+
+def prepend_approval_note(note: str, text: str) -> str:
+    """把批准提示拼在工具结果**前面** · Prepend the approval note to a tool result.
+
+    空 note（没走审批 / 未批准）⇒ ``text`` 原样返回（逐字不变）。
+    写在这一处是为了三条工具路径（terminal / write_file / patch）共用同一条拼法。
+    """
+    return f"{note}\n{text}" if note else text
+
 
 def format_block_message(result: GuardResult, *, approved: bool = False) -> str:
     """构建返回给 LLM 的双语拦截提示 · Build bilingual block message for LLM.
 
     v2.5：审批分支由 **decision（身份 × 开发者模式 × 目标判据的结论）** 决定。
+
+    ``approved=True`` ⇒ 交回 :func:`format_approval_note`（#572）：那条路的结果是
+    **放行后真的执行**，再拿「🚫 SelfGuard 拦截」当标题会误导模型与读者。
+    ``approved=False`` 的输出**逐字不变**。
     """
+    if approved:
+        return format_approval_note(result)
     meta = _CATEGORY_META.get(result.category, {})
     label = meta.get("label", result.category)
     lines = [
@@ -4931,14 +4979,12 @@ def format_block_message(result: GuardResult, *, approved: bool = False) -> str:
     #（`process(action="kill", proc_id=…)`：有句柄 ⇒ 范围已限定）。
     if result.replacement:
         lines.append(f"✅ 替代操作 · Instead: {result.replacement}")
-    if result.decision == "approval" and not approved:
+    if result.decision == "approval":
         lines.extend([
             f"⏳ 已发送审批卡等待用户决策（{approval_action_name(result)} P0）"
             f"· Approval card sent, waiting",
             f"   批准后才执行 · Execute only after approval",
         ])
-    elif approved:
-        lines.append(f"✅ 已获用户批准，本次执行 · User approved, executing this time")
     return "\n".join(lines)
 
 

@@ -461,6 +461,16 @@ coding-flow 推断。**v2.5 起该机制整体移除**：豁免判据改由「�
 
 完整规格见 [审批作用域](../design/approval-scope.md)。
 
+### 7.4 批准后的工具返回契约（0.8.3 · #572）
+
+审批档（`decision="approval"`）被人工批准后，`terminal` / `write_file` / `patch` 三个工具把**批准提示** prepend 到本次调用的最终结果文本里：
+
+- 提示由 `security/self_guard.py::format_approval_note(guard)` 构建，至少含：中英双语「已获用户批准，本次执行 · User approved, executing this time」＋ **动作名**（`approval_action_name(guard)`，如 `self.process` / `code.modify`），并随附类别与操作者身份（有则带）。
+- `format_block_message(guard, approved=True)` 交回**同一段**提示 —— 那条路的结果是放行后真的执行，再拿「🚫 SelfGuard 拦截」当标题会误导；`approved=False`（拒绝 / 超时）的输出**逐字不变**。共用的一句话只维护一处（`APPROVAL_NOTE_SENTENCE`）。
+- 拼法只有一处：`prepend_approval_note(note, text)`；**每条 return 路径都拼** —— 成功、失败、退出码非 0、后台启动、workdir 不存在。
+- 提示只进**工具返回文本**，不写进文件内容或命令输出本身；`audit_block` 既有的两行留痕（审批前一行 + 批准后一行）不变，也不改审批卡 UX 与门禁判据。
+- **为什么**：留痕只在 `self_guard_events` / `approval_requests` 里，模型看不到 ⇒ 批准后模型仍回答用户「没弹审批卡」（拒绝 / 超时的路本来就有等待文案 —— 以前批准这条路什么都不说，两边不对称）。
+
 ---
 
 ## 八、代码位置
@@ -507,6 +517,9 @@ python3 -m pytest tests/ -k approval -q
 
 # 会话上下文跨线程 + 归因身份 + 无会话回落（本节约定的机检）
 python3 -m pytest tests/test_approval_session_context.py -q
+
+# 批准提示随工具结果返回（批准分支带提示 / 拒绝分支文案不回归 / approved=True 不是死分支）
+python3 -m pytest tests/test_self_guard_approval_note.py -q
 
 # 全量
 python3 -m pytest tests/ -q

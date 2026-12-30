@@ -29,6 +29,7 @@ from ..security.self_guard import (
     audit_block,
     check_command,
     format_block_message,
+    prepend_approval_note,
     request_code_modify_approval,
 )
 from . import proc_registry
@@ -373,13 +374,18 @@ async def _handler(
 
     # ── SelfGuard 检查 · SelfGuard check before execution ──
     guard = check_command(command)
+    # 批准提示（#572）：`decision == "approval"` 且用户批准 ⇒ 把它 prepend 到**本次
+    # 调用的最终结果**（成功 / 失败 / 非零退出 / 后台启动 都在下面各 return 前面拼）。
+    # 以前批准分支只是「继续执行」，模型看不到「已获批准」⇒ 回答用户「没弹审批卡」。
+    approval_note = ""
     if guard.blocked:
         audit_block("terminal", command, guard)
         if guard.decision == "approval":
             approved = await request_code_modify_approval("terminal", command, guard)
             if approved:
                 audit_block("terminal", command, guard)  # 审批通过也留痕（decision=approval）
-                # 审批通过 → 继续执行
+                # 审批通过 → 继续执行；批准提示随结果带回给模型
+                approval_note = format_block_message(guard, approved=True)
             else:
                 return _with_soft_prompts(
                     format_block_message(guard, approved=False), _refusal_hints(command)
@@ -392,21 +398,28 @@ async def _handler(
     res = project_context.resolve_paths(workdir, tool="terminal", anchor=str(ws_dir))
     ws = res.target
     if not Path(ws).is_dir():
-        return f"Error: workdir is not a directory: {workdir or ws}"
+        return prepend_approval_note(
+            approval_note, f"Error: workdir is not a directory: {workdir or ws}"
+        )
     # ── 后台分支 · Background branch（§5.2 长任务的三个承诺）──
     # 位置在 SelfGuard 与 workdir 解析**之后**：后台**不是**绕过审批的旁路 ——
     # 拦截规则、审批路径、越界标注对后台任务一字不改（不同的只是「等不等它」）。
     # 软提示（read_file / write_file / db_query 的建议）不追加：后台任务是一条
     # 完整命令，指引已经在下面的跟进清单里，再叠一层提示只是噪音。
     if background:
-        return _start_background(command, str(ws), res, budget_note, watch=watch)
+        return prepend_approval_note(
+            approval_note, _start_background(command, str(ws), res, budget_note, watch=watch)
+        )
 
     # ── 软提示前置检查 · Soft-prompt pre-check (non-blocking) ──
     # （`soft_prompts` 已在函数入口算好：拒绝路径也要用同一条）
     try:
         stdout, stderr, returncode, timed_out = _run_bounded(command, str(ws), budget)
     except Exception as exc:                    # 兜底：起进程就失败（cwd 不存在等）
-        return _with_soft_prompts(f"Error running command '{command}': {exc}", soft_prompts)
+        return prepend_approval_note(
+            approval_note,
+            _with_soft_prompts(f"Error running command '{command}': {exc}", soft_prompts),
+        )
 
     output_parts: list[str] = []
     if watch_note:
@@ -445,8 +458,8 @@ async def _handler(
         output_parts.append("\n".join(soft_prompts))
 
     text = "\n".join(output_parts) if output_parts else "(no output)"
-    # 越界 / 别名标注（无话可说 ⇒ 原样返回）
-    return project_context.annotate(text, res)
+    # 越界 / 别名标注（无话可说 ⇒ 原样返回）；批准提示拼在最前
+    return prepend_approval_note(approval_note, project_context.annotate(text, res))
 
 
 #: 给模型看的**时间预算**说明 —— 边界必须可见（写死在代码里的上限 = 没人能规划）
