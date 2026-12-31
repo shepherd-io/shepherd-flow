@@ -44,18 +44,19 @@ class MemoryInjector:
         # 无显式参数 ⇒ 从默认配置（DEFAULT_CONFIG）解析，不另写一份数字。
         self.limits = limits if limits is not None else resolve_injection_limits()
 
-    async def build_injection(
+    #: 四段的固定注入顺序（与 ``build_injection`` 的块顺序一一对应）.
+    _SEGMENTS: tuple[str, ...] = ("short", "decay", "shared_long", "own_long")
+
+    async def _collect_segments(
         self,
         user_id: Optional[str],
         agent_profile: str,
-    ) -> str:
-        """构建三层记忆注入块（Markdown 格式）。
+    ) -> dict[str, tuple[list[MemoryRecord], int]]:
+        """四段检索 + 计数的**唯一实现**（``build_injection`` 与 ``resident_ids`` 共用）.
 
-        Returns 空字符串当没有任何记忆可注入时。
+        Returns ``{段名: (本次注入的行, 该段总量)}``。
         """
         limits = self.limits
-        parts: list[str] = []
-        total_count = 0
 
         # ── 1. 短期记忆 ──
         # agent_profile 必传：不传会落到后端的 `elif user_id:` 分支，SQL 里
@@ -67,13 +68,6 @@ class MemoryInjector:
         short_total = await self.backend.count_by_tier(
             user_id, "short_term", agent_profile=agent_profile,
         )
-        if short:
-            parts.append(self._format_tier_block(
-                "📝 短期记忆 · Short-term", short, with_ts=True,
-                hidden=max(0, short_total - len(short)),
-            ))
-            total_count += len(short)
-
         # ── 2. 衰减记忆 ──
         # 同短期段：衰减记忆也是「自有经验」，必须按 agent_profile 收窄。
         decay = await self.backend.retrieve_by_tier(
@@ -83,25 +77,11 @@ class MemoryInjector:
         decay_total = await self.backend.count_by_tier(
             user_id, "decay", agent_profile=agent_profile,
         )
-        if decay:
-            parts.append(self._format_tier_block(
-                "⏳ 衰减记忆 · Decay", decay, with_ts=False,
-                hidden=max(0, decay_total - len(decay)),
-            ))
-            total_count += len(decay)
-
         # ── 3. 共享长期记忆 (is_shared=1) ──
         shared_long = await self._retrieve_shared_long(
             user_id, limit=limits.shared_long_term,
         )
         shared_total = await self._count_shared_long(user_id)
-        if shared_long:
-            parts.append(self._format_tier_block(
-                "🔗 共享长期记忆 · Shared Long-term", shared_long, with_ts=False,
-                hidden=max(0, shared_total - len(shared_long)),
-            ))
-            total_count += len(shared_long)
-
         # ── 4. 自有长期记忆 ──
         own_long = await self.backend.retrieve_by_tier(
             user_id, "long_term", agent_profile=agent_profile,
@@ -110,19 +90,68 @@ class MemoryInjector:
         own_total = await self.backend.count_by_tier(
             user_id, "long_term", agent_profile=agent_profile,
         )
-        if own_long:
+        return {
+            "short": (short, short_total),
+            "decay": (decay, decay_total),
+            "shared_long": (shared_long, shared_total),
+            "own_long": (own_long, own_total),
+        }
+
+    async def resident_ids(
+        self,
+        user_id: Optional[str],
+        agent_profile: str,
+    ) -> set[int]:
+        """常驻注入块**会出现的** memory id 集（0.9.0 M5 去重用）.
+
+        与 ``build_injection`` 共用 :meth:`_collect_segments`（同一查询条件、同一上限）
+        —— 不按文本猜、也不另抄一份 WHERE。逐轮预取拿它剔除「已经在常驻块里」的事实。
+        """
+        segments = await self._collect_segments(user_id, agent_profile)
+        ids: set[int] = set()
+        for records, _total in segments.values():
+            for record in records:
+                record_id = getattr(record, "id", None)
+                if record_id is not None:
+                    ids.add(int(record_id))
+        return ids
+
+    async def build_injection(
+        self,
+        user_id: Optional[str],
+        agent_profile: str,
+    ) -> str:
+        """构建三层记忆注入块（Markdown 格式）。
+
+        Returns 空字符串当没有任何记忆可注入时。
+        """
+        titles = {
+            "short": ("📝 短期记忆 · Short-term", True),
+            "decay": ("⏳ 衰减记忆 · Decay", False),
+            "shared_long": ("🔗 共享长期记忆 · Shared Long-term", False),
+            "own_long": ("💎 自有长期记忆 · Own Long-term", False),
+        }
+        segments = await self._collect_segments(user_id, agent_profile)
+        parts: list[str] = []
+        total_count = 0
+        for key in self._SEGMENTS:
+            records, total = segments[key]
+            if not records:
+                continue
+            title, with_ts = titles[key]
             parts.append(self._format_tier_block(
-                "💎 自有长期记忆 · Own Long-term", own_long, with_ts=False,
-                hidden=max(0, own_total - len(own_long)),
+                title, records, with_ts=with_ts,
+                hidden=max(0, total - len(records)),
             ))
-            total_count += len(own_long)
+            total_count += len(records)
 
         if total_count > 0:
             print(
-                f"[injector] 🧠 三层记忆注入: short={len(short)}/{short_total} "
-                f"decay={len(decay)}/{decay_total} "
-                f"shared_long={len(shared_long)}/{shared_total} "
-                f"own_long={len(own_long)}/{own_total}",
+                f"[injector] 🧠 三层记忆注入: "
+                f"short={len(segments['short'][0])}/{segments['short'][1]} "
+                f"decay={len(segments['decay'][0])}/{segments['decay'][1]} "
+                f"shared_long={len(segments['shared_long'][0])}/{segments['shared_long'][1]} "
+                f"own_long={len(segments['own_long'][0])}/{segments['own_long'][1]}",
                 file=sys.stderr, flush=True,
             )
 

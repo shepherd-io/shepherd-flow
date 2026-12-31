@@ -3,7 +3,11 @@
 三区注入管线（按稳定度递减）：
   Zone 1 · Identity（★★★★★）: soul → tool_use_enforcement → output_rules → 边界 → agents_md
   Zone 2 · Environment（★★★☆☆）: skill_index → tool_defs → db_map → memories → user_profile → shared_memory
-  Zone 3 · Task（★☆☆☆☆）: date_anchor → perceived_signals → flow_instructions
+  Zone 3 · Task（★☆☆☆☆）: date_anchor → semantic_prefetch → perceived_signals
+
+``semantic_prefetch`` 是逐轮变化的事实预取块（0.9.0 M5 · ``memory/prefetch.py``）——
+只落易变区 Zone 3；空串（关闭 / 无命中 / 跳过）⇒ 一个字节都不加。
+（``flow_instructions`` 仍在 Zone 2 的既有位置：关掉预取时组装结果要与 0.8.3 逐字节一致。）
 
 设计文档 · Design: 三区框架 (Three-Zone Architecture)
 
@@ -545,6 +549,9 @@ class ContextBuilder:
                                         # （唯一来源：profile.yaml developer_mode 开关 · v2.5）
         agents_md: str = "",            # 团队规范（instance/profile/project AGENTS.md 已装配好）
                                         # 由 context/agents_md.load_agents_md() 产出，空串 ⇒ 不加
+        semantic_prefetch: str = "",    # 逐轮事实预取块（0.9.0 M5）—— 由
+                                        # ContextAssembler 在 assemble() 前算好递进来；
+                                        # 空串 ⇒ 一个字节都不加（关闭时与 0.8.3 逐字节一致）
     ) -> tuple[AgentContext]:
         """构建完整 Agent 上下文。
 
@@ -553,7 +560,7 @@ class ContextBuilder:
         三区注入管线（按稳定度递减）：
         Zone 1 · Identity: soul → tool_use_enforcement → output_rules → 边界 → agents_md
         Zone 2 · Environment: skill_index → tool_defs → db_map → memories → user_profile → shared_memory
-        Zone 3 · Task: date_anchor → perceived_signals → flow_instructions
+        Zone 3 · Task: date_anchor → semantic_prefetch → perceived_signals
         非注入区: mode_classify → history → token_budget/compress
         """
         ctx = AgentContext()
@@ -755,6 +762,13 @@ class ContextBuilder:
         #      这里放的是**日**粒度：「今天几号」是模型自己拿不到的那一个数，
         #      同一天内逐字节稳定，跨日翻转。
         ctx.system_parts.append(render_date_anchor(self._clock()))
+
+        # [10.5] 逐轮事实预取 · Semantic prefetch（0.9.0 M5 · Zone 3 易变区）──
+        #        位置即语义：每轮按用户这句话变的块只能落易变区；放 Zone 1/2 会
+        #        击穿 prompt-cache 的稳定前缀。空串 ⇒ 一个字节都不加（关闭时与
+        #        0.8.3 逐字节一致，无空标题、无额外分隔）。不写回 history。
+        if semantic_prefetch:
+            ctx.system_parts.append(semantic_prefetch)
 
         # [11] 共享感知信号──────────────
         if self._perceived_signals_text:

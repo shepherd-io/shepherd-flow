@@ -154,21 +154,19 @@ def _retrieve_calls(func: ast.AST) -> list[ast.Call]:
     ]
 
 
-def test_every_tier_retrieval_in_build_injection_passes_agent_profile():
-    """``build_injection`` 里每一处 ``retrieve_by_tier`` 都必须带 ``agent_profile``.
+def test_every_tier_retrieval_passes_agent_profile():
+    """``injector.py`` 里每一处 ``retrieve_by_tier`` 都必须带 ``agent_profile``.
 
     「函数存在 / 参数有默认值」挡不住回归 —— 漏传时后端会静默走
     ``(user_id=? OR scope='agent')`` 分支。这里直接盯调用点。
+
+    0.9.0 M5 起四段检索集中在 ``_collect_segments``（``build_injection`` 与
+    ``resident_ids`` 共用同一查询条件）⇒ 扫全模块，不只盯 ``build_injection``。
     """
     tree = ast.parse(INJECTOR_SRC.read_text(encoding="utf-8"))
-    build = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "build_injection"
-    )
 
-    calls = _retrieve_calls(build)
-    assert len(calls) >= 3, f"build_injection 里应有三段 tier 检索，实际 {len(calls)} 处"
+    calls = _retrieve_calls(tree)
+    assert len(calls) >= 3, f"应有三段 tier 检索，实际 {len(calls)} 处"
     missing = [
         call.lineno
         for call in calls

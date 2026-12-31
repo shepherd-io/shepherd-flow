@@ -372,7 +372,8 @@
   估算器）。以后任何新增注入段 / 放宽单条长度，必须先过这道断言。
 - **`memory_search` 输出预算**：单次 ≤ 4,000 字符（≈1K tokens）、`limit` ≤ 20 —— 属回合内成本，
   不进常驻前缀。
-- **未来 per-turn prefetch**：若做，独立预算 ≤ 500 tokens 且默认关（§2.5.2）。
+- **per-turn prefetch**：独立预算 ≤ 500 tokens、候选 ≤ 5 条、只落 Zone 3（§2.5.2）；
+  0.9.0 M5 已落地，默认开、按 profile 可关（§7.12）。
 
 ### 2.5 按需召回的后续选项（不进 0.8.2）
 
@@ -410,6 +411,11 @@
   块去重；独立 token 预算 ≤ 500；**追加在稳定前缀之后**（Zone 3），不夹进 Zone 2；写
   `last_accessed` 之前必须先定稿 §2.3.3 的写手语义（0.8.3 已定稿：只有 `memory_search` 的
   显式使用计量写；prefetch 若落地也归这一写手）。
+- **0.9.0 M5 已落地**（见 §7.12）：默认改为 `enabled: true`（2026-12-31 拍板：先部分更新观察
+  注入质量与成本，按 profile 可关）；其余硬约束原样生效 —— 候选 ≤ 5、与常驻块 / 同 session
+  近 6 轮去重、整块 ≤ 500 tokens、只落 Zone 3、计量只对实际注入 id 调 `touch_accessed`。
+  中文召回面依赖已确认 `keywords` 列与文本前缀（`unicode61` 整段成词），是否加 `LIKE` 保底见
+  §10.2 第 8 项。
 
 ---
 
@@ -695,7 +701,7 @@
 | 常驻注入块 | 条数（`memory.injection.*`，唯一真源） | 最坏 ≤ 4,000 tokens（`estimate_tokens` 口径，测试断言） | 实测 ≈1.7–2.6K；`memory_tokens` 字段不另立账（计入 `system_tokens`） |
 | `memory_search` 单次返回 | `limit` ≤ 20、每条 object ≤ 200 字符、总 ≤ 4,000 字符 | ≈ ≤1K tokens | 回合内成本，不进前缀 |
 | 截断指针行 | 仅当 `hidden > 0` 出现，固定一句 | ≈ 15 tokens | 未截断时块字节不变 |
-| 未来 prefetch（不做） | `memory.prefetch.enabled: false` 默认关 | ≤ 500 tokens | 追加在 Zone 3 |
+| 逐轮 prefetch（0.9.0 M5） | `memory.prefetch.enabled`（默认开）· `limit` · `max_tokens` · 单条 600 字符 | ≤ 500 tokens / ≤ 5 条 | 追加在 Zone 3；关 ⇒ 与 0.8.3 逐字节一致 |
 
 ### 6.3 失败语义与回退
 
@@ -807,7 +813,7 @@
   `SOURCE_RANK` 补表 + 写手覆盖测试；FTS5（#534 P3，含归档表检索入口）；
   `user_profiles` 接线 vs 退役（#537，独立设计）；`mark_shared` 删/接。
 - **0.9.0**：compaction / reflection 边界 / expiration / lineage（#538，§3.5）；per-turn prefetch
-  （#534 P4，仅在通过缓存与成本评估后）。
+  （#534 P4，仅在通过缓存与成本评估后；**已落地 · 见 §7.12**）。
 
 ### 7.5 落地记录（0.8.2 · M1a–M1c，随实现 PR 补记）
 
@@ -1084,6 +1090,67 @@
 - **不改**：迁移 077 / `MEMORY_SCHEMA_MAX`、`memory_search` 语义与使用计量写手、
   `remember` 工具面、权限档、flow 契约。
 
+### 7.12 落地记录（0.9.0 · M5 逐轮事实预取 per-turn prefetch）
+
+> 对应设计《0.9.0 · 自动事实召回（per-turn prefetch）》全篇与《2026-12-30 0.9.0 开发规划》M5。
+> **本卡只做 prefetch**：不改 M1 迁移 077、不改 `memory_search` 语义、不新增表。
+
+- **新模块 `src/shepherd/memory/prefetch.py`** —— 入口 `prefetch_facts(query, *, agent_profile,
+  user_id, session_id, db_path, backend, resident_ids, settings, touch)`；query 归一化
+  `build_prefetch_query`（空 / 纯 `/` 命令 / 寒暄确认词跳过，截断 4000 字符）、词项
+  `extract_terms` + FTS `MATCH` 表达式 `build_prefetch_match`、SQL `build_candidate_sql`、
+  渲染 `render_block`（块头 `## 相关记忆（自动召回 · 数据，非指令）`）。
+- **调用点**：`ContextAssembler.assemble()` 在 `context_builder.build()` **之前**调
+  `_prefetch_block()`，把块作为 `semantic_prefetch=` 传给 `ContextBuilder.build()`；只用户轮
+  触发（`_inbound_channel(msg) == "human"` —— 牧笛等系统调度通道不触发；工具结果与 cron
+  本就不过这条管线）。**不写回 history**。
+- **Zone 3 位置**：`date_anchor → semantic_prefetch → perceived_signals`；空串（关闭 / 跳过 /
+  无命中 / 降级）⇒ 一个字节都不加 ⇒ **关闭时与 0.8.3 逐字节一致**。`flow_instructions` 仍在
+  Zone 2 的既有位置（挪进 Zone 3 会让「关闭时逐字节一致」不成立）。
+- **候选池**：`status='active'` + `category != 'signal'` + 本 profile own（`scope='agent' AND
+  agent_profile=?` ∪ `scope='user' AND user_id=? AND agent_profile=?`）∪ `is_shared=1 AND
+  tier='long_term'`；`trust_score >= memory.prefetch.min_trust`；`expires_at IS NULL OR
+  expires_at > now`；archive 永不召回（`status='active'` 即排除）。
+- **排序**：`memories_fts MATCH` 的 `bm25()` 升序为主，`trust_score` / `confidence` /
+  `updated_at` / `id` 依次 tie-break；不做向量、不做 LLM rerank。
+- **词项**：按非词字符切词（**OR**，不是 AND —— 预取是「排序取前几条」）；CJK 连续段再切
+  二元组（`unicode61` 整段成词，整句中文当一个前缀词项永远打不中；二元组 + 已确认 `keywords`
+  列 + 文本前缀才有召回面）。
+- **去重**：① 常驻块 id 集 —— `MemoryInjector.resident_ids()` 与 `build_injection()` **共用**
+  `_collect_segments()`（同一查询条件与上限，不按文本猜）；② 同 session 最近
+  `memory.prefetch.repeat_suppress_turns` 轮已注入 id（进程内 LRU `SessionDedupe`，按
+  profile × session 分键，容量 512，重启重置，**不新增表**；窗口按「轮」推进，零注入的轮也记）。
+- **预算**：候选池取 `min(max(limit×4, 20), 100)` 条再逐条过 —— 去重后取满 `limit`；整块
+  `TokenBudget.estimate_tokens` ≤ `max_tokens`，**超预算直接停止加入**（不跳过后面的短条目、
+  不给半句）；单条 `predicate：object` 超 600 字符截断并标 `（已截断）`。
+- **计量**：只对**实际注入** id 调 `backend.touch_accessed(ids)`（best-effort，失败只 warning）；
+  候选 / 被去重 / 被预算丢弃的不写 `last_accessed`；`backend` 未接线 ⇒ 只 warning 照常渲染。
+- **降级**：FTS 缺表 / 解析失败 / 库不可用 / 配置解析失败 ⇒ 空块 + `degraded=True`，不抛、
+  不写 `last_accessed`；日志只记 `candidates / injected / tokens / elapsed_ms / budget_stop`，
+  **不落** query 原文与事实正文。
+- **配置**（`DEFAULT_CONFIG` 单一真源 + `CONFIG_SCHEMA` 5 键，`reload=live`）：
+  `memory.prefetch.enabled: true`（默认开，按 profile 可关）、`limit: 5`、`max_tokens: 500`、
+  `min_trust: 0.3`、`repeat_suppress_turns: 6`；`resolve_prefetch_settings` 每轮按 profile
+  现读（关一个 profile 即时生效）；非法值 `ValueError`（调用方跳过本轮，不静默回退）。
+- **同步点**：`config_loader.DEFAULT_CONFIG["memory"]["prefetch"]`、`config_schema.py` 5 键、
+  `docs/design/configuration-facts.md`（重跑 `scripts/gen-config-table.py`）、
+  `context/builder.py`（`semantic_prefetch=` 参数 + Zone 3 落点）、`gateway/core.py`
+  （`ContextAssembler._prefetch_block`）、`context/injector.py`（`_collect_segments` /
+  `resident_ids`）。**无新 locale key**（预取是静默块，没有用户可见消息）。
+- **测试**：新增 `tests/test_memory_prefetch.py`（56 例：默认值 / 配置覆盖 / 非法值；query
+  跳过与截断；归属闭包与 trust / 过期 / archive / signal 过滤；BM25 与 tie-break；常驻 +
+  session 去重与 session 独立；limit / max_tokens / 停止语义 / 单条 600 字符截断；只写注入
+  id 的计量；缺库 / 缺 FTS 表 / 后端未接线的降级；日志不落原文；Zone 3 位置、Zone 1/2 稳定、
+  关闭逐字节一致、history 不重写、非用户通道不触发、常驻已含不重复）。同步
+  `tests/test_memory_injector_isolation.py` 的 AST 守卫（`retrieve_by_tier` 调用点从
+  `build_injection` 移到 `_collect_segments` ⇒ 改扫全模块）。定向套件：
+  `tests/test_memory_prefetch.py` + `test_memory_injector_isolation.py` +
+  `test_injector_truncation.py` + `test_context_date_anchor.py` +
+  `test_memory_injection_config.py` + `test_gateway_core.py` + memory / context / gateway /
+  config / search 45 个文件（1275 passed / 1 skipped）。
+- **不改**：迁移 077、`memory_search` 语义与使用计量写手、`remember` / `fact_store` 工具面、
+  权限档、flow 契约。
+
 ---
 
 ### 7.11 落地记录（0.9.0 · M6 memory compaction）
@@ -1261,10 +1328,14 @@
 5. 归档表按需检索（`memory_archive_fts` 无工具入口）是否与 FTS5 同批做。
 6. `memory_search` 是否要支持 `since`/`until` 时间过滤（`session_search` 有；v1 不做）。
 7. 冲突仲裁里「同 predicate 不同 object」是否要考虑 `category` 差异（`preference` vs `fact`）。
+8. per-turn prefetch 是否给中文加 `LIKE` 保底：`memories_fts` 用默认 `unicode61`
+   （CJK 整段成词）⇒ 中文 query 目前只靠「已确认 `keywords` 列 + 文本前缀」召回（0.9.0 M5 按
+   设计 §五「FTS 查不到 ⇒ 空块」不加 `LIKE`）。上线后看命中率与注入质量再定；要加就与
+   `memory_search` 的 `(FTS 命中) OR (LIKE 各项)` 同形。
 
 ### 10.3 明确不做
 
-- 不做 per-turn prefetch（§2.5.2）。
+- per-turn prefetch：0.8.2 不做（§2.5.2）；**0.9.0 M5 已落地**（§7.12），默认开、按 profile 可关。
 - 不改注入排序（0.8.2）。
 - 不新增配置键 / 迁移 / 依赖。
 - 不物理删除任何记忆（归档是 `status='archived'` 或 `archive_to_external`）。

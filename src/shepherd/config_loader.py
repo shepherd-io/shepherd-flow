@@ -445,6 +445,27 @@ DEFAULT_CONFIG: dict = {
             # 只看最近 N 天内更新过的观测（MAX(updated_at, created_at)）
             "window_days": 28,
         },
+        # ── 逐轮事实预取 · Per-turn fact prefetch（0.9.0 M5 · #534 P4）──
+        # 依据：docs/design/memory-retrieval-governance.md §2.5.2（硬约束）· §7.12（落地）
+        #       + 设计《0.9.0 · 自动事实召回（per-turn prefetch）》§四。
+        # 每轮用户消息进入后、ContextAssembler.assemble() 前做一次有界 FTS 预取，
+        # 结果作为独立块追加在 Zone 3（易变区），不写回 history。
+        #   · enabled：默认开（2026-12-31 拍板；按 profile 可关）；关 ⇒ 组装结果
+        #     与 0.8.3 逐字节一致（无空标题、无额外分隔）。
+        #   · limit：单轮最多注入条数（硬上限，默认 5）。
+        #   · max_tokens：整块 token 预算（默认 500；超预算直接停止加入，不截半句）。
+        #   · min_trust：候选最低 trust_score（默认 0.3）。
+        #   · repeat_suppress_turns：同 session 最近多少轮已注入的 id 不再重复
+        #     （默认 6；进程内 LRU，重启重置，不新增表）。
+        # 消费方：memory/prefetch.py::resolve_prefetch_settings —— 每轮经
+        #   load_feature_flag / load_config_value 现读 ⇒ 改配置即时生效（不重启）。
+        "prefetch": {
+            "enabled": True,
+            "limit": 5,
+            "max_tokens": 500,
+            "min_trust": 0.3,
+            "repeat_suppress_turns": 6,
+        },
     },
     # ── 业务线成长闭环 · Business-line growth loop ──
     # 归因分析器（采集 → 归因 → 建议 → 人工确认 → 回写 → 验证 的第 ②③⑥ 步）。
