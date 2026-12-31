@@ -12,8 +12,10 @@
 - **archive 可检索 / active 不再命中**（``memory_search(source='archive')`` 找得到，
   ``source='active'`` 找不到）；
 - **失败隔离**：单条归档失败只记 ``errors``，其余行照常归档；
-- **lineage 占位**：归档不删 ``memory_links`` 边、active 子行**不被** M7 级联归档
-  （级联归 M8），``cascade_candidates`` 记到数；
+- **lineage 占位**：归档不删 ``memory_links`` 边、``cascade_candidates`` 记到数；M7 自己
+  不级联归档子行 —— M8 落地后级联就挂在同一条 ``archive_to_external('expired')`` 路径上，
+  真跑 sweep 时 ``category='pattern'`` 子行会被级联归档（reason ``parent_expired``，
+  见 ``TestLineagePlaceholder``）；
 - **旧库兼容**：ledger-015 老库（未自愈 ⇒ 缺列缺表）响亮报错不静默；自愈后老行不动；
 - **配置**：``memory.expiration.enabled``（默认 true，live，agent）；关掉 ⇒ 等价 0.8.3 行为；
   schema / 事实表 / 消费者扫描（非死键）；
@@ -346,8 +348,15 @@ def _links(db_path: str) -> list[dict]:
 
 class TestLineagePlaceholder:
 
-    async def test_edges_survive_and_pattern_child_is_not_cascaded(self, backend, db_path):
-        """父行过期：边保留、归档副本带 original_id+reason；**子行归 M8 级联，M7 不动**。"""
+    async def test_edges_survive_and_pattern_child_cascades_after_m8(self, backend, db_path):
+        """父行过期：边保留；M8 合入后同一条归档路径触发级联 ⇒ pattern 子行随父归档。
+
+        ⚠️ 契约变更（0.9.0 M7 + M8 合并后）：M7 单卡时本用例断言「pattern 子行仍 active」
+        —— M7 自己不级联（判定条件与原因名归 M8）。M8 的级联恰好挂在同一条
+        ``archive_to_external(reason='expired')`` 路径上，因此合并后 sweep 会让 pattern 子行
+        被级联归档（``archived_reason='parent_expired'``）；边原样保留、不物理删除
+        （归档副本仍在 ``memory_archive``）。
+        """
         parent = await _seed(backend, expires_at=_ts(-60), predicate="obs.one")
         pattern = await _seed(
             backend, expires_at=None, predicate="pattern.obs", obj="归纳", category="pattern",
@@ -363,10 +372,13 @@ class TestLineagePlaceholder:
         assert _links(db_path) == [
             {"child_id": pattern, "parent_id": parent, "relation": "derived_from"},
         ]
-        # 子行不被 M7 归档（级联判定归 M8）
-        child = _rows(db_path, "SELECT * FROM memories WHERE id = ?", (pattern,))[0]
-        assert child["status"] == "active"
-        assert _archives(db_path)[0]["original_id"] == parent
+        # M8 级联：父行 expired ⇒ pattern 子行也被归档（归档副本，不物理删）
+        assert _rows(
+            db_path, "SELECT * FROM memories WHERE id IN (?, ?)", (parent, pattern),
+        ) == []
+        archives = {r["original_id"]: r for r in _archives(db_path)}
+        assert archives[parent]["archived_reason"] == EXPIRED_REASON
+        assert archives[pattern]["archived_reason"] == "parent_expired"
 
     async def test_supersedes_edge_is_kept_and_counted(self, backend, db_path):
         old = await _seed(backend, expires_at=_ts(-60), predicate="p.old")

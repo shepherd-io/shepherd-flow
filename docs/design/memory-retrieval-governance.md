@@ -1224,6 +1224,7 @@
 - **不改**：迁移 077 与自愈 DDL、flow 契约、权限档、locale、`MEMORY_SCHEMA_MAX`、
   `MemoryBackend` 接口；无新环境变量、无新 Python 依赖。
 
+
 ---
 
 ### 7.13 落地记录（0.9.0 · M7 memory expiration）
@@ -1282,6 +1283,57 @@
 - **不改**：迁移 077 与自愈 DDL、`MEMORY_SCHEMA_MAX`、flow 契约、权限档、locale（无新增用户可见
   文案）、`MemoryBackend` 抽象接口（只更新 `archive_to_external` 的 `reason` 文档列出 `expired`）、
   M6 compaction。
+
+---
+
+### 7.14 落地记录（0.9.0 · M8 lineage 级联与 fact 关系）
+
+> 对应 0.9.0 设计《记忆生命周期（#538）》§四。**本卡只做 lineage**（边的读写守卫 + 级联归档
+> + `fact_store` 读到边）：**不**重复实现 expiration（M7 · `memory/expiration.py`），**不**改
+> M1 的 077 迁移、不改 M6 的 compaction。复用 M1 已合入的 `memory_links` 表（`relation` 的
+> CHECK 已含四类边）：**无新迁移、无新配置键、无新权限档**。
+
+- **边读写守卫** `memory_backend.py::ImprintBackend.add_memory_link`：四类
+  `derived_from` / `supersedes` / `contradicts` / `relates_to` 可写；拒绝非法 relation、
+  自环（`child == parent`）、反向成环（沿 child→parent 方向做可达性检查，跨 relation 一律算环）、
+  **跨 profile**（两端都能查到归属且 `agent_profile` 不同 ⇒ 拒绝；任一端查不到归属时不判定，
+  保持历史裸 id 调用兼容）。幂等：已存在的边不重复插入。
+  `list_memory_links(memory_id=None)` 读回边（`memory_id` 给出时只取相邻边）。
+- **级联** `memory/lineage.py::cascade_from_parent` / `cascade_from_parents`：父行因
+  `expired` 或 `superseded` 归档后，沿 `memory_links` 的 `derived_from` / `supersedes` 向下找
+  **仍 active 的子行**；仅当子行 `category='pattern'` **且其全部 `derived_from` 父行都非
+  active** 时归档，reason = `parent_expired` / `parent_superseded`（父原因 → 子原因，其余原因
+  `decay_bottom` / `capacity_overflow` / `manual` **不**触发级联）。用户经验（非 pattern）**不**
+  因父过期自动归档（只保留边）；多跳用 `visited` 集合防环；单条失败只进
+  `LineageCascadeResult.errors`，不阻塞其余子行。父行仍 active 时调用 ⇒ `ValueError`（误用）。
+- **触发点（与 M6 / M7 的写入调用对齐）**：
+  - `ImprintBackend.archive_to_external(record_id, reason)`：`reason ∈ {expired, superseded}`
+    归档提交后直接调 `cascade_from_parent`（M7 的 expiration sweep 就是走这条归档路径 ——
+    它归档前 `mark_lineage` 写好的边正是本模块的输入，**无需改 M7 的代码**）；返回值改为
+    `LineageCascadeResult`（其余 reason / 级联异常 ⇒ `None`；级联失败只 warning，不影响已提交
+    的归档）。
+  - `tools/remember.py`（同 predicate 替换旧条）：写完 `supersedes` 边后调
+    `cascade_from_parents(..., parent_reason='superseded')`；有子行被级联归档时返回值追加
+    `cascade_archived=N`。
+- **归档不物理删**：子行走 `archive_to_external` ⇒ `memory_archive` 留副本（`original_id` +
+  `archived_reason`），行移出 `memories`；`memory_links` 的边**原样保留**（归档路径不删边）。
+- **可观测**：`LineageCascadeResult`（`archived` / `archived_ids` / `skipped_non_pattern` /
+  `skipped_active_parents` / `errors`）由 `cascade_from_parent(s)` 与 `archive_to_external`
+  返回；每次级联归档打一条 `logger.info`（子行 id / reason / 父行 id），单条失败打 warning。
+  M7 的 `ExpirationResult.cascade_candidates` 仍统计归档前的 active 子行数（不变）。
+  重复执行幂等：已归档子行不再 active ⇒ 第二轮 0 条。
+- **`fact_store related/history`**：M4 已按 `memory_links` 读 1 层边 + `memory_archive` 归档
+  副本 ⇒ 本卡只补测试钉住（`--derived_from--> parent`、级联后的 `reason=parent_expired` +
+  归档副本 + lineage 仍可见），**不重复实现 M4**。
+- **测试**：新增 `tests/test_memory_lineage.py`（23 例：四类边读写 / 自环 / 跨 relation 成环 /
+  跨 profile / 未归属端点兼容 / 读回 / expired 级联 pattern / 用户经验不级联 / 多父部分活跃 /
+  `supersedes` 边也级联 / 其余原因不级联 / 父行仍 active 误用被拒 / 重复执行幂等 / 多跳 +
+  visited / 菱形多父（未归档子行在最后一个父行归档后重新评估）/ 手写环不死循环 /
+  单条失败隔离 / 级联异常不影响归档 / 多父行 /
+  `remember` 替换级联 `parent_superseded` / `fact_store related`·`history` 读到边 /
+  触发原因集合与 lineage 同源）。
+- **不改**：迁移 077 与自愈 DDL、`MEMORY_SCHEMA_MAX`、`MemoryCurator` 既有步骤与配置键、
+  flow 契约、权限档、locale、M4 的 `fact_store` 实现。
 
 ---
 
