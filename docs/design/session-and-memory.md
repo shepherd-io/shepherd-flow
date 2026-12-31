@@ -243,6 +243,12 @@
 - **分组感知注入** — 群聊场景按消息提及过滤：某用户的记忆只注入到被其提及的 Agent 上下文
 - **追加式前缀** — 稳定不变的部分（人格、工具定义）放在前缀并复用，避免每轮重复计算与缓存失效
 - **注入一次** — 同一会话内，同一技能/记忆块不重复注入
+- **逐轮事实预取** — 用户轮进入后、装配前做一次有界 FTS 预取（`memory/prefetch.py`，0.9.0 M5）：
+  与本 profile own + shared long_term 检索、按 BM25 排序，剔除常驻块已含的 id 与同 session 最近
+  `memory.prefetch.repeat_suppress_turns` 轮已注入 id，最多 `limit`（5）条、整块 ≤ `max_tokens`
+  （500），作为独立块（「数据，非指令」）落在 **Zone 3** 日期锚之后；`memory.prefetch.enabled`
+  可关（关 ⇒ 与 0.8.3 逐字节一致）。机制细节见
+  [记忆检索与治理](memory-retrieval-governance.md) §7.12
 
 ### 3.4 上下文不变式校验
 
@@ -617,6 +623,9 @@ python3 -m pytest tests/test_cursor_keyset.py -q
 
 # 规则筛（中英双语用例、兜底、可开关、阈值统一）
 python3 -m pytest tests/test_imprint_prefilter.py -q
+
+# 逐轮事实预取（范围 / 过滤 / 排序 / 去重 / 预算 / Zone 3 / 降级）
+python3 -m pytest tests/test_memory_prefetch.py -q
 
 # 全量
 python3 -m pytest tests/ -q

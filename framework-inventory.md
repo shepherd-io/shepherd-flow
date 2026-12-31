@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-12-31 23:05 | 模块 25 | 工具 28 | 技能 35
+> 生成时间：2026-12-31 23:45 | 模块 25 | 工具 28 | 技能 35
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -262,6 +262,7 @@
 - memory/cursor.py: `legacy_cursor_key`、`UnreadCursor`
 - memory/gate.py: `parse_keywords_segment`、`GateCandidate`、`GateResult`、`MemoryGate`
 - memory/knock.py: `scope_for`、`target_from_scope`、`build_envelope`、`normalize_envelope`、`write_knock`、`list_knocks`、`already_delivered`、`claim_knock`、`release_knock`、`consume_knock`、`reclaim_stale_claims`、`render_knock_message`
+- memory/prefetch.py: `PrefetchSettings`、`settings_from_config`、`resolve_prefetch_settings`、`build_prefetch_query`、`extract_terms`、`build_prefetch_match`、`SessionDedupe`、`reset_prefetch_state`、`PrefetchHit`、`PrefetchResult`、`render_hit_line`、`render_block`、`build_candidate_sql`、`prefetch_facts`
 - memory/prefilter.py: `Rule`、`is_pure_pleasantry`、`PrefilterDecision`、`PrefilterStats`、`ImprintPrefilter`、`skip_lines`
 - memory/profile_builder.py: `ProfileTrait`、`CuratorResult`、`ProfileBuilder`、`ProfileCurator`
 - memory/shared.py: `DuplicateError`、`InvalidScopeError`、`SharedMemory`、`SharedMemoryManager`

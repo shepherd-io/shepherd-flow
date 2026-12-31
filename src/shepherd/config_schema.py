@@ -850,6 +850,41 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         ),
     ),
 
+    # ── 逐轮事实预取 · Per-turn fact prefetch（0.9.0 M5 · #534 P4 · §7.12）──
+    "memory.prefetch.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note=(
+            "逐轮事实预取总开关（默认 true，按 profile 可关）；"
+            "memory/prefetch.py::resolve_prefetch_settings 每轮经 load_feature_flag 读，"
+            "关 ⇒ 组装结果与 0.8.3 逐字节一致（Zone 3 不出现该块）"
+        ),
+    ),
+    "memory.prefetch.limit": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note=(
+            "单轮最多注入条数（默认 5，硬上限）；同 resolve_prefetch_settings 每轮经 "
+            "load_config_value 读"
+        ),
+    ),
+    "memory.prefetch.max_tokens": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note=(
+            "预取整块 token 预算（默认 500，TokenBudget.estimate_tokens 口径）；"
+            "超预算直接停止加入（不截半句）"
+        ),
+    ),
+    "memory.prefetch.min_trust": _S(
+        "float", min=0.0, max=1.0, reload="live", writable_by="agent",
+        note="候选最低 trust_score（默认 0.3）；低于此值的行不进候选池",
+    ),
+    "memory.prefetch.repeat_suppress_turns": _S(
+        "int", min=0, reload="live", writable_by="agent",
+        note=(
+            "同一 session 最近多少轮已注入的 id 不再重复（默认 6，0 = 不去重）；"
+            "进程内 LRU，重启重置，不新增表"
+        ),
+    ),
+
     # ── 业务线成长闭环 · Business-line analyzer ──
     "business_line.analyzer.enabled": _S(
         "bool", reload="live", writable_by="agent",

@@ -6,8 +6,8 @@
 
 ## 摘要
 
-- 扫描文件: 394（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 165（有消费者 155 / 死键 10）
+- 扫描文件: 395（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 登记键: 170（有消费者 160 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -102,7 +102,7 @@
 | `hooks.post_tool_call` | list | — | src/shepherd/core/hooks.py:542 | startup | human | 钩子 id 列表（管理员注册表内） |
 | `hooks.pre_tool_call` | list | — | src/shepherd/core/hooks.py:541 | startup | human | 钩子 id 列表（管理员注册表内） |
 | `knowledge.enabled` | bool | false | src/shepherd/rollout.py:181 | live | agent | rollout.py::knowledge_enabled 每次经 load_feature_flag 读；关 ⇒ scaffold/search 受门禁入口零副作用（不建目录、不检索），knowledge 工具入口返回 knowledge_disabled（不读文件） |
-| `language` | str | — | src/shepherd/gateway/core.py:3249 | startup | human | 缺省 zh |
+| `language` | str | — | src/shepherd/gateway/core.py:3334 | startup | human | 缺省 zh |
 | `mcp.connect_timeout_seconds` | float | 30 | src/shepherd/mcp/config.py:572 | live | human | mcp/client.py::MCPManager 每次建连现读（连接 + 握手超时，默认 30 秒） |
 | `mcp.idle_timeout_seconds` | float | 300 | src/shepherd/mcp/config.py:566 | live | human | mcp/client.py::MCPManager 每次连接/进入空闲时经 config_provider 现读；run 租约归零才计时，超过即关闭 stdio 子进程 / HTTP 会话 |
 | `mcp.servers` | dict | {} | src/shepherd/mcp/config.py:578, src/shepherd/mcp/tool_registration.py:193 | startup | human | per-profile 外部 MCP server 映射（server 名 → 配置）；条目字段由 mcp/config.py::check_mcp_config 校验并挂进 validate 的 MCP_CONFIG_INVALID 档（server 名动态 ⇒ mcp.servers. 属豁免命名空间，UNKNOWN_KEY 不判它） |
@@ -126,6 +126,11 @@
 | `memory.injection.short_term` | int | 3 | src/shepherd/context/injection_config.py:81 | startup | agent | 短期记忆段条数上限（默认 3）；context/injection_config.py::resolve_injection_limits 在构造期解析，ContextBuilder 交给 MemoryInjector；超限时块尾追加「另有 N 条未注入」 |
 | `memory.keywords.auto_promote_after` | int | 2 | src/shepherd/memory/gate.py:195 | startup | agent | 候选关键词被刻印看到多少次才转正进 memories.keywords（默认 2）；MemoryGate.from_profile_config 在构造期读（网关导入期快照），改后需重启网关 |
 | `memory.keywords.max` | int | 12 | src/shepherd/memory/gate.py:199, src/shepherd/tools/fact_store.py:125, src/shepherd/tools/remember.py:60 | live | agent | 单条记忆已确认关键词上限（默认 12，显式 hard cap 与自动转正共用）；remember 每次经 load_config_value 现读（即时生效），刻印侧同属构造期快照 |
+| `memory.prefetch.enabled` | bool | true | src/shepherd/memory/prefetch.py:144 | live | agent | 逐轮事实预取总开关（默认 true，按 profile 可关）；memory/prefetch.py::resolve_prefetch_settings 每轮经 load_feature_flag 读，关 ⇒ 组装结果与 0.8.3 逐字节一致（Zone 3 不出现该块） |
+| `memory.prefetch.limit` | int | 5 | src/shepherd/memory/prefetch.py:145 | live | agent | 单轮最多注入条数（默认 5，硬上限）；同 resolve_prefetch_settings 每轮经 load_config_value 读 |
+| `memory.prefetch.max_tokens` | int | 500 | src/shepherd/memory/prefetch.py:146 | live | agent | 预取整块 token 预算（默认 500，TokenBudget.estimate_tokens 口径）；超预算直接停止加入（不截半句） |
+| `memory.prefetch.min_trust` | float | 0.3 | src/shepherd/memory/prefetch.py:147 | live | agent | 候选最低 trust_score（默认 0.3）；低于此值的行不进候选池 |
+| `memory.prefetch.repeat_suppress_turns` | int | 6 | src/shepherd/memory/prefetch.py:148 | live | agent | 同一 session 最近多少轮已注入的 id 不再重复（默认 6，0 = 不去重）；进程内 LRU，重启重置，不新增表 |
 | `memory.profile.enabled` | bool | true | src/shepherd/memory/curator.py:330 | live | agent | 周画像阶段总开关（默认 true）；memory/curator.py::_run_profile_stage 每轮经 load_feature_flag 读，关 ⇒ 周整理不重建 user_profiles（注入读路径不变） |
 | `memory.profile.max_llm_calls` | int | 3 | src/shepherd/memory/curator.py:332 | startup | agent | 每轮周整理里 (user_id, agent_profile) 的 LLM 归纳调用上限（默认 3，0 = 不调用）；memory/curator.py::_run_profile_stage 每轮经 load_config_value 读 |
 | `model.api_key_env` | str | — | src/shepherd/config_validator.py:1173, src/shepherd/core/llm.py:604, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
@@ -151,7 +156,7 @@
 | `providers.doubao.base_url` | str | https://ark.cn-beijing.volces.com/api/v3 | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `providers.doubao.type` | str | openai_chat | （块级变量键动态读取，无精确行号） | startup | human | providers.* 动态命名空间 |
 | `role` | str | — | src/shepherd/profile_files.py:271, src/shepherd/security/roles.py:137 | startup | human | security/roles.py::_declared_role_in 现读 profile.yaml 顶层（未知值不扩权） |
-| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:5334 | startup | agent | gateway/core.py 启动期读 |
+| `runtime.ack.done_prefix` | bool | true | src/shepherd/gateway/core.py:5419 | startup | agent | gateway/core.py 启动期读 |
 | `runtime.ack.mode` | str | reaction | src/shepherd/gateway/run_feishu.py:3434 | startup | agent | gateway 启动期读（回执策略） |
 | `runtime.ack.text_fallback` | bool | true | src/shepherd/gateway/run_feishu.py:3457 | startup | agent | gateway 启动期读 |
 | `runtime.clarify_timeout` | int | 300 | **—（无消费者）** | never | agent | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |

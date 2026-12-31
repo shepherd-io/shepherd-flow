@@ -3200,6 +3200,20 @@ class ContextAssembler:
                         profile_id, exc,
                     )
 
+                # ── 逐轮事实预取（0.9.0 M5）─────────────────────────────
+                # 用户消息进入后、build() 之前算好（设计《0.9.0 自动事实召回》§一）；
+                # 空串 ⇒ build 侧一个字节都不加（关闭时与 0.8.3 逐字节一致）。
+                # 失败只 warning，不挡本轮（imprint 写穿失败同一原则）。
+                semantic_prefetch = ""
+                try:
+                    semantic_prefetch = await self._prefetch_block(
+                        msg, session_id, profile_id
+                    )
+                except Exception as exc:  # noqa: BLE001 - 预取失败不得挡回合
+                    logger.warning(
+                        "ContextAssembler: semantic prefetch failed: %s", exc
+                    )
+
                 ctx = await self.context_builder.build(
                     soul_md=soul_md,
                     output_rules="",
@@ -3213,6 +3227,7 @@ class ContextAssembler:
                     language=self._get_language(profile_id),
                     mode=self._get_mode(profile_id),
                     agents_md=agents_md,
+                    semantic_prefetch=semantic_prefetch,
                 )
                 return ctx
             except Exception as exc:
@@ -3229,6 +3244,76 @@ class ContextAssembler:
             history=session_history or [],
             tool_defs=tool_defs or [],
         )
+
+    async def _prefetch_block(
+        self,
+        msg: InboundMessage,
+        session_id: str,
+        profile_id: str,
+    ) -> str:
+        """逐轮事实预取块（0.9.0 M5）—— 返回空串 = 跳过 / 关闭 / 无命中 / 降级.
+
+        设计《0.9.0 · 自动事实召回（per-turn prefetch）》§一–§三：
+        query = 最新用户文本（截断 4000 字符）；空 / 纯 ``/`` 命令 / 寒暄确认词
+        跳过；**只用户轮**触发（牧笛等系统调度通道不触发）。检索与渲染都在
+        :mod:`shepherd.memory.prefetch`，这里只负责「取 query → 算常驻 id 集 →
+        调入口函数」三件事，任何失败都返回空串（调用方再兜一层 try/except）。
+        """
+        builder = self.context_builder
+        db_path = getattr(builder, "db_path", "") if builder is not None else ""
+        if not db_path:
+            # 无 ContextBuilder（fallback 路径 / 测试替身）⇒ 不预取
+            return ""
+
+        from ..memory.prefetch import (
+            build_prefetch_query,
+            prefetch_facts,
+            resolve_prefetch_settings,
+        )
+
+        query = build_prefetch_query(getattr(msg, "content", ""))
+        if not query:
+            return ""
+
+        # 只用户轮：牧笛 / 系统调度通道不触发（工具结果与 cron 本就不过这条管线）
+        if _inbound_channel(msg) != "human":
+            return ""
+
+        try:
+            settings = resolve_prefetch_settings(profile_id)
+        except Exception as exc:  # noqa: BLE001 - 配置读失败 ⇒ 跳过（不挡回合）
+            logger.warning(
+                "ContextAssembler: prefetch settings 解析失败（本轮跳过）: %s", exc
+            )
+            return ""
+        if not settings.enabled:
+            return ""
+
+        # 常驻注入块 id 集：按注入器同一查询条件重算（不按文本猜）
+        resident: set[int] = set()
+        injector = getattr(builder, "injector", None)
+        if injector is not None and hasattr(injector, "resident_ids"):
+            try:
+                resident = set(
+                    await injector.resident_ids(msg.user_id, profile_id)
+                )
+            except Exception as exc:  # noqa: BLE001 - 去重降级成空集，不挡预取
+                logger.warning(
+                    "ContextAssembler: prefetch 常驻 id 集重算失败（按空集继续）: %s",
+                    exc,
+                )
+
+        result = await prefetch_facts(
+            query,
+            agent_profile=profile_id,
+            user_id=msg.user_id,
+            session_id=session_id,
+            db_path=db_path,
+            backend=getattr(builder, "backend", None),
+            resident_ids=resident,
+            settings=settings,
+        )
+        return result.block
 
     def estimate_tokens(self, ctx: Any) -> int:
         """Estimate token count for *ctx*."""
