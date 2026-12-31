@@ -11,7 +11,9 @@ docs/design/memory-lifecycle（#538）§一（``expires_at``）。
    重复命中 → ``seen_count=2`` 转正进 ``memories.keywords`` 且只转正一次
 3. ``seen_count`` 与 ``evidence_count`` 各自准确（互不串台）
 4. 显式 keywords 立即生效（``source='explicit'`` / ``promoted=1``）、可删除、可再补；
-   上限 ``memory.keywords.max`` 生效（超限进 rejected，不静默丢）
+   上限 ``memory.keywords.max`` 生效（超限进 rejected，不静默丢）；
+   **显式删除是 sticky 的**：``source='explicit'`` 的行只由 ``confirm_explicit_keywords``
+   改写 ``promoted`` / ``memories.keywords``，刻印自动转正对它们不生效
 5. 非法 keywords / entities / expires_at 直接拒绝且不落库
 6. 替换旧条写 ``supersedes`` 边；``forget`` 语义不变
 7. ``MemoryRecord`` / ``ImprintBackend.store`` 新列默认值兼容旧调用
@@ -380,6 +382,129 @@ class TestExplicitKeywords:
         assert "已新增" in out, out
         rec = (await backend.list_active("agent", agent_profile=AGENT_A))[0]
         assert rec.keywords.split() == terms
+
+
+class TestExplicitDeletionIsSticky:
+    """显式优先级的硬约束：``source='explicit'`` 的行只由 ``confirm_explicit_keywords`` 改写。
+
+    回归点（0.9.0 M2 review）：显式 add → 显式 remove 之后候选行停在
+    ``source='explicit' / promoted=0``，而 ``record_keyword_candidates`` 的阈值分支
+    （``seen_count >= auto_promote_after``）会把它**重新自动转正** ⇒
+    「显式删除的关键词被刻印加回来」。显式删除必须是 sticky 的，只有再次显式 add 才恢复。
+    """
+
+    LINE = "deploy_style | 用 Helm 发布到集群 | fact | 0.9 | kube"
+
+    async def _seed_with_removed_explicit(
+        self, backend, gate,
+    ) -> tuple[int, int]:
+        """刻印首见 → 显式 add(kube) → 显式 remove(kube)。返回 (memory_id, seen_count)。"""
+        await _extract(gate)
+        rec = (await backend.list_active("user", user_id=USER))[0]
+        assert await backend.confirm_explicit_keywords(rec.id, add=["kube"]) == {
+            "keywords": ["kube"], "added": ["kube"], "removed": [], "rejected": [],
+        }
+        removed = await backend.confirm_explicit_keywords(rec.id, remove=["kube"])
+        assert removed["keywords"] == [] and removed["removed"] == ["kube"]
+        cand = {
+            c["term_norm"]: c for c in await backend.list_keyword_candidates(rec.id)
+        }["kube"]
+        assert cand["source"] == "explicit" and cand["promoted"] is False
+        return rec.id, int(cand["seen_count"])
+
+    @pytest.mark.asyncio
+    async def test_explicit_removal_is_not_undone_by_repeated_imprint(
+        self, backend, memory_db,
+    ):
+        gate = _gate(backend, [self.LINE] * 4)
+        rec_id, seen_before = await self._seed_with_removed_explicit(backend, gate)
+
+        # 刻印再看到 3 次：seen_count 一路涨过默认阈值 2，但不得自动转正
+        for i in range(3):
+            result = await _extract(gate)
+            assert result.duplicates == 1 and result.stored == 0
+            assert result.keywords_promoted == 0, f"第 {i + 2} 次刻印仍不得自动转正显式行"
+
+        after = (await backend.list_active("user", user_id=USER))[0]
+        assert after.id == rec_id
+        assert after.keywords == "", "memories.keywords 不得被刻印自己加回来"
+        assert _fts_hits(memory_db, "kube") == [], "未转正 ⇒ 不进 FTS"
+        cand = {
+            c["term_norm"]: c for c in await backend.list_keyword_candidates(rec_id)
+        }["kube"]
+        assert cand["promoted"] is False and cand["source"] == "explicit"
+        assert cand["seen_count"] == seen_before + 3, "seen_count 照旧累加（观察计量只增不减）"
+
+    @pytest.mark.asyncio
+    async def test_explicit_readd_restores_removed_keyword_immediately(
+        self, backend, memory_db,
+    ):
+        gate = _gate(backend, [self.LINE] * 3)
+        rec_id, _ = await self._seed_with_removed_explicit(backend, gate)
+        await _extract(gate)                      # 刻印又看到一次，仍不转正
+        assert (await backend.list_active("user", user_id=USER))[0].keywords == ""
+
+        readded = await backend.confirm_explicit_keywords(rec_id, add=["kube"])
+        assert readded["added"] == ["kube"] and readded["keywords"] == ["kube"]
+        after = (await backend.list_active("user", user_id=USER))[0]
+        assert after.keywords == "kube", "显式 add 立即恢复，不等刻印阈值"
+        assert _fts_hits(memory_db, "kube") == [rec_id]
+        cand = {
+            c["term_norm"]: c for c in await backend.list_keyword_candidates(rec_id)
+        }["kube"]
+        assert cand["promoted"] is True and cand["source"] == "explicit"
+
+    @pytest.mark.asyncio
+    async def test_imprint_siblings_still_promote_while_explicit_removed_stays_out(
+        self, backend, memory_db,
+    ):
+        """同一条记忆里：imprint 旁支照旧自动转正，显式删除的那一个不受影响。"""
+        line = "deploy_style | 用 Helm 发布到集群 | fact | 0.9 | kube,helm"
+        gate = _gate(backend, [line, line, line])
+        await _extract(gate)                      # kube/helm 首见（均 imprint/promoted=0）
+        rec = (await backend.list_active("user", user_id=USER))[0]
+        await backend.confirm_explicit_keywords(rec.id, add=["kube"])
+        await backend.confirm_explicit_keywords(rec.id, remove=["kube"])
+
+        second = await _extract(gate)             # kube seen=3(explicit) · helm seen=2(imprint)
+        assert second.keywords_promoted == 1, "只转正 imprint 旁支 helm"
+        third = await _extract(gate)
+        assert third.keywords_promoted == 0
+
+        row = (await backend.list_active("user", user_id=USER))[0]
+        assert row.keywords == "helm"
+        cands = {
+            c["term_norm"]: c for c in await backend.list_keyword_candidates(rec.id)
+        }
+        assert cands["helm"]["promoted"] is True and cands["helm"]["source"] == "imprint"
+        assert cands["kube"]["promoted"] is False and cands["kube"]["source"] == "explicit"
+        assert _fts_hits(memory_db, "helm") == [row.id]
+        assert _fts_hits(memory_db, "kube") == []
+
+    @pytest.mark.asyncio
+    async def test_backend_explicit_candidate_never_auto_promotes(self, backend):
+        """后端层契约：``source='explicit'`` 的候选行即使阈值=1 也不自动转正。"""
+        rec_id = await backend.store(MemoryRecord(
+            scope="agent",
+            user_id=None,
+            agent_profile=AGENT_A,
+            category="fact",
+            predicate="p_kw_sticky",
+            object="o",
+            source="stated",
+        ))
+        await backend.confirm_explicit_keywords(rec_id, add=["kube"])
+        await backend.confirm_explicit_keywords(rec_id, remove=["kube"])
+
+        out = await backend.record_keyword_candidates(
+            rec_id, ["kube"], auto_promote_after=1,
+        )
+        assert out["promoted"] == [] and out["keywords"] == []
+        cand = out["candidates"][0]
+        assert cand["promoted"] is False and cand["source"] == "explicit"
+        assert cand["seen_count"] == 2, "显式 add 记 1 次 + 本次刻印 1 次"
+        row = (await backend.list_active("agent", agent_profile=AGENT_A))[0]
+        assert row.keywords == ""
 
 
 # ═══════════════════════════════════════════════
