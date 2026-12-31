@@ -20,6 +20,7 @@ handler 闭包持有 —— 模型不能指定「替谁写」。
 
 from __future__ import annotations
 
+import logging
 import sys
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -42,6 +43,8 @@ from ..memory_backend import (
 
 #: content 长度上限（超长截断，且把「已截断」写进返回值 —— 不静默）
 CONTENT_LIMIT = 500
+
+logger = logging.getLogger(__name__)
 
 #: 本工具的动作面（``input_schema`` 的 enum 与 policy 的 actions 必须同增同减）
 _ADD = "add"
@@ -90,6 +93,32 @@ async def _forget_active(
         f"[remember] ✅ 已归档 {len(archived_ids)} 条 (ids={archived_ids})"
         f" · predicate={predicate}"
     )
+
+
+async def _cascade_superseded(backend: MemoryBackend, archived_ids: list[int]) -> int:
+    """同 predicate 替换后的 lineage 级联（0.9.0 M8 · #538-c）。
+
+    旧条已 ``status='archived'`` + 新条写上 ``supersedes`` 边 ⇒ 沿边向下找 active 子行：
+    仅 ``category='pattern'`` 且全部 ``derived_from`` 父行非 active 的子行被级联归档
+    （reason=``parent_superseded``）。失败只 warning，返回被级联归档的条数。
+    """
+    db_path = getattr(backend, "db_path", None)
+    if not db_path:
+        return 0
+    try:
+        from ..memory.lineage import cascade_from_parents
+
+        result = await cascade_from_parents(
+            str(db_path), archived_ids, parent_reason="superseded", backend=backend,
+        )
+    except Exception as exc:  # noqa: BLE001 — 级联失败不影响 remember 的写入结果
+        logger.warning(
+            "remember: lineage cascade failed: %s: %s", type(exc).__name__, exc,
+        )
+        return 0
+    for err in result.errors:
+        logger.warning("remember: lineage cascade error: %s", err)
+    return result.archived
 
 
 def _build_handler(
@@ -236,6 +265,12 @@ def _build_handler(
         # 替换旧条：写 supersedes 边（child = 新条 → parent = 被替换的旧条）
         for old_id in archived_ids:
             await backend.add_memory_link(rid, old_id, "supersedes")
+        # 父行因 superseded 归档 ⇒ lineage 级联（0.9.0 M8 · #538-c）：只归档「全部
+        # derived_from 父行都非 active 的 pattern 子行」（reason=parent_superseded），
+        # 用户经验不级联；失败只 warning，不影响本条写入结果。
+        cascade_archived = (
+            await _cascade_superseded(backend, archived_ids) if archived_ids else 0
+        )
 
         extras: list[str] = []
         if kw_terms:
@@ -244,6 +279,8 @@ def _build_handler(
             extras.append(f"entities={entity_terms}")
         if expires_stored:
             extras.append(f"expires_at={expires_stored}")
+        if cascade_archived:
+            extras.append(f"cascade_archived={cascade_archived}")
         suffix = (" · " + " · ".join(extras)) if extras else ""
 
         note = (

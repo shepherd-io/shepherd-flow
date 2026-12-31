@@ -13,6 +13,7 @@ Design: docs/design/session-and-memory.md
 from __future__ import annotations
 
 import json as _json
+import logging
 import os
 import sqlite3
 from abc import ABC, abstractmethod
@@ -20,6 +21,12 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+#: 归档原因里会触发 lineage 级联的两个取值（0.9.0 M8 · #538-c）——
+#: 与 ``shepherd.memory.lineage.CASCADE_REASON_FOR`` 同一集合。
+_CASCADE_ARCHIVE_REASONS: tuple[str, ...] = ("expired", "superseded")
 
 
 # ═══════════════════════════════════════════════
@@ -520,11 +527,16 @@ class MemoryBackend(ABC):
     @abstractmethod
     async def archive_to_external(
         self, record_id: int, reason: str,
-    ) -> None:
+    ) -> Optional[Any]:
         """将记忆归档到 memory_archive 并从 memories 删除。
 
         Args:
-            reason: 'decay_bottom' | 'capacity_overflow' | 'manual' | 'expired'
+            reason: 'decay_bottom' | 'capacity_overflow' | 'manual' |
+                'expired'（M7）| 'superseded'
+
+        Returns:
+            ``reason`` 为 ``'expired'`` / ``'superseded'`` 且级联跑过时返回
+            ``LineageCascadeResult``（0.9.0 M8 · #538-c），其余 ⇒ ``None``。
         """
         ...
 
@@ -630,10 +642,16 @@ class MemoryBackend(ABC):
         """
         raise NotImplementedError
 
+    async def list_memory_links(
+        self, memory_id: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """读 ``memory_links`` 边（child → parent）；``memory_id`` 给出时只取相邻边。"""
+        raise NotImplementedError
+
     async def add_memory_link(
         self, child_id: int, parent_id: int, relation: str,
     ) -> bool:
-        """写一条 ``memory_links`` 边（child → parent）；拒绝自环与成环。幂等。"""
+        """写一条 ``memory_links`` 边（child → parent）；拒绝自环、成环与跨 profile。幂等。"""
         raise NotImplementedError
 
     async def link_memory_entities(
@@ -1698,11 +1716,18 @@ class ImprintBackend(MemoryBackend):
 
     async def archive_to_external(
         self, record_id: int, reason: str,
-    ) -> None:
+    ) -> Optional[Any]:
         """归档到 memory_archive，然后从 memories 删除。
 
         ``archived_at`` **显式写入**当前时间：老库的表由自愈补列而来，那一列没有
         DEFAULT（补列不伪造历史时间），不写就会落 NULL。
+
+        ``reason`` 为 ``'expired'`` / ``'superseded'`` 时（0.9.0 M8 · #538-c lineage 级联）：
+        归档提交后沿 ``memory_links`` 的 ``derived_from`` / ``supersedes`` 向下找 active 子行 ——
+        仅 ``category='pattern'`` 且其全部 ``derived_from`` 父行都非 active 的子行被级联归档
+        （reason ``parent_expired`` / ``parent_superseded``）；用户经验不级联；边留在
+        ``memory_links``。返回 ``LineageCascadeResult``（其余 reason / 级联异常 ⇒ ``None``，
+        级联失败只 warning，不影响本条已提交的归档）。
         """
         now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
@@ -1710,7 +1735,7 @@ class ImprintBackend(MemoryBackend):
                 "SELECT * FROM memories WHERE id = ?", (record_id,)
             ).fetchone()
             if not row:
-                return
+                return None
 
             d = dict(row)
             conn.execute(
@@ -1729,6 +1754,27 @@ class ImprintBackend(MemoryBackend):
             )
             conn.execute("DELETE FROM memories WHERE id = ?", (record_id,))
             conn.commit()
+
+        if reason in _CASCADE_ARCHIVE_REASONS:
+            return await self._cascade_lineage_children(record_id, reason)
+        return None
+
+    async def _cascade_lineage_children(
+        self, record_id: int, parent_reason: str,
+    ) -> Optional[Any]:
+        """lineage 级联（归档提交之后跑）；任何异常只 warning，不向上抛。"""
+        from .memory import lineage
+
+        try:
+            return await lineage.cascade_from_parent(
+                self.db_path, record_id, parent_reason=parent_reason, backend=self,
+            )
+        except Exception as exc:  # noqa: BLE001 — 级联失败不影响已提交的归档
+            logger.warning(
+                "lineage cascade failed for id=%s (%s): %s: %s",
+                record_id, parent_reason, type(exc).__name__, exc,
+            )
+            return None
 
     async def confirm_memory(self, record_id: int) -> None:
         """人工确认记忆：晋升为长期记忆并锁定衰减。"""
@@ -2126,19 +2172,86 @@ class ImprintBackend(MemoryBackend):
                     stack.append(nxt)
         return False
 
+    @staticmethod
+    def _link_endpoint_profiles(
+        conn: sqlite3.Connection, ids: Sequence[int],
+    ) -> dict[int, str]:
+        """端点的 ``agent_profile`` —— 先查 ``memories``，再查 ``memory_archive.original_id``。
+
+        查不到的端点不入表（调用方据此判「无法确认归属」）。
+        """
+        out: dict[int, str] = {}
+        for mid in ids:
+            row = conn.execute(
+                "SELECT agent_profile FROM memories WHERE id = ?", (int(mid),),
+            ).fetchone()
+            if row is None:
+                try:
+                    row = conn.execute(
+                        "SELECT agent_profile FROM memory_archive"
+                        " WHERE original_id = ? ORDER BY id DESC LIMIT 1",
+                        (int(mid),),
+                    ).fetchone()
+                except sqlite3.Error:
+                    row = None
+            if row is not None:
+                out[int(mid)] = str(row["agent_profile"] or "")
+        return out
+
+    async def list_memory_links(
+        self, memory_id: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """读 ``memory_links`` 边（child → parent）；``memory_id`` 给出时只取相邻边。"""
+        with self._connect() as conn:
+            if memory_id is None:
+                rows = conn.execute(
+                    "SELECT child_id, parent_id, relation, created_at"
+                    "  FROM memory_links ORDER BY child_id, parent_id, relation",
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT child_id, parent_id, relation, created_at"
+                    "  FROM memory_links WHERE child_id = ? OR parent_id = ?"
+                    " ORDER BY child_id, parent_id, relation",
+                    (int(memory_id), int(memory_id)),
+                ).fetchall()
+        return [
+            {
+                "child_id": int(r["child_id"]),
+                "parent_id": int(r["parent_id"]),
+                "relation": str(r["relation"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
     async def add_memory_link(
         self, child_id: int, parent_id: int, relation: str,
     ) -> bool:
         """写一条 ``memory_links`` 边（child → parent）。
 
         拒绝：``relation`` 非法 / 自环（``child == parent``）/ 成环（parent 已能走到
-        child）。幂等：已存在的边返回 ``True`` 不重复插入。
+        child）/ **跨 profile**（两端都存在且 ``agent_profile`` 不同 —— 0.9.0 M8；
+        任一端查不到归属时不判定，保持历史调用兼容）。幂等：已存在的边返回 ``True``
+        不重复插入。
         """
         if relation not in self.MEMORY_LINK_RELATIONS:
             return False
         if child_id == parent_id:
             return False
         with self._connect() as conn:
+            profiles = self._link_endpoint_profiles(conn, (child_id, parent_id))
+            if (
+                child_id in profiles and parent_id in profiles
+                and profiles[child_id] != profiles[parent_id]
+            ):
+                logger.warning(
+                    "memory_links: cross-profile edge refused"
+                    " (child=%s profile=%r, parent=%s profile=%r, relation=%s)",
+                    child_id, profiles[child_id], parent_id,
+                    profiles[parent_id], relation,
+                )
+                return False
             if self._memory_link_path_exists(conn, parent_id, child_id):
                 return False
             conn.execute(

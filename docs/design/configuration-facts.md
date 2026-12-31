@@ -6,7 +6,7 @@
 
 ## 摘要
 
-- 扫描文件: 396（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 扫描文件: 397（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
 - 登记键: 171（有消费者 161 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
@@ -126,7 +126,7 @@
 | `memory.injection.shared_long_term` | int | 5 | src/shepherd/context/injection_config.py:84 | startup | agent | 共享长期记忆段条数上限（默认 5，is_shared=1）；同上下限解析，超限块尾带截断信号 |
 | `memory.injection.short_term` | int | 3 | src/shepherd/context/injection_config.py:81 | startup | agent | 短期记忆段条数上限（默认 3）；context/injection_config.py::resolve_injection_limits 在构造期解析，ContextBuilder 交给 MemoryInjector；超限时块尾追加「另有 N 条未注入」 |
 | `memory.keywords.auto_promote_after` | int | 2 | src/shepherd/memory/gate.py:195 | startup | agent | 候选关键词被刻印看到多少次才转正进 memories.keywords（默认 2）；MemoryGate.from_profile_config 在构造期读（网关导入期快照），改后需重启网关 |
-| `memory.keywords.max` | int | 12 | src/shepherd/memory/gate.py:199, src/shepherd/tools/fact_store.py:125, src/shepherd/tools/remember.py:60 | live | agent | 单条记忆已确认关键词上限（默认 12，显式 hard cap 与自动转正共用）；remember 每次经 load_config_value 现读（即时生效），刻印侧同属构造期快照 |
+| `memory.keywords.max` | int | 12 | src/shepherd/memory/gate.py:199, src/shepherd/tools/fact_store.py:125, src/shepherd/tools/remember.py:63 | live | agent | 单条记忆已确认关键词上限（默认 12，显式 hard cap 与自动转正共用）；remember 每次经 load_config_value 现读（即时生效），刻印侧同属构造期快照 |
 | `memory.prefetch.enabled` | bool | true | src/shepherd/memory/prefetch.py:144 | live | agent | 逐轮事实预取总开关（默认 true，按 profile 可关）；memory/prefetch.py::resolve_prefetch_settings 每轮经 load_feature_flag 读，关 ⇒ 组装结果与 0.8.3 逐字节一致（Zone 3 不出现该块） |
 | `memory.prefetch.limit` | int | 5 | src/shepherd/memory/prefetch.py:145 | live | agent | 单轮最多注入条数（默认 5，硬上限）；同 resolve_prefetch_settings 每轮经 load_config_value 读 |
 | `memory.prefetch.max_tokens` | int | 500 | src/shepherd/memory/prefetch.py:146 | live | agent | 预取整块 token 预算（默认 500，TokenBudget.estimate_tokens 口径）；超预算直接停止加入（不截半句） |
