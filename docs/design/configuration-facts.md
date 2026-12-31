@@ -6,8 +6,8 @@
 
 ## 摘要
 
-- 扫描文件: 393（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 162（有消费者 152 / 死键 10）
+- 扫描文件: 394（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 登记键: 165（有消费者 155 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -41,7 +41,7 @@
 | `deployment.automation.enabled` | bool | true | src/shepherd/flow/automation_doctor.py:180, src/shepherd/flow/automation_runner.py:1067 | startup | human | gateway 内事件自动化 runner 开关（缺省开）；flow/automation_runner.py::start_automation_runner 启动期读（后台守护线程随网关进程生灭） |
 | `deployment.automation.mode` | str | embedded | src/shepherd/flow/automation_doctor.py:191, src/shepherd/flow/automation_runner.py:1069 | startup | human | runner 宿主：embedded=网关内嵌线程 / standalone=shepherd automation run 常驻进程；两种模式共用同一 lease，standalone 下网关不起内嵌线程 |
 | `deployment.automation.poll_interval` | float | 2.0 | src/shepherd/flow/automation_doctor.py:206, src/shepherd/flow/automation_runner.py:1071 | startup | human | runner 轮询间隔秒（缺省 2.0）；start_automation_runner 启动期读 |
-| `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:2583 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
+| `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:2588 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
 | `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:556, src/shepherd/config_validator.py:597, src/shepherd/profile_files.py:270 | startup | human | 启动期读（决定部署形态） |
@@ -106,6 +106,9 @@
 | `mcp.connect_timeout_seconds` | float | 30 | src/shepherd/mcp/config.py:572 | live | human | mcp/client.py::MCPManager 每次建连现读（连接 + 握手超时，默认 30 秒） |
 | `mcp.idle_timeout_seconds` | float | 300 | src/shepherd/mcp/config.py:566 | live | human | mcp/client.py::MCPManager 每次连接/进入空闲时经 config_provider 现读；run 租约归零才计时，超过即关闭 stdio 子进程 / HTTP 会话 |
 | `mcp.servers` | dict | {} | src/shepherd/mcp/config.py:578, src/shepherd/mcp/tool_registration.py:193 | startup | human | per-profile 外部 MCP server 映射（server 名 → 配置）；条目字段由 mcp/config.py::check_mcp_config 校验并挂进 validate 的 MCP_CONFIG_INVALID 档（server 名动态 ⇒ mcp.servers. 属豁免命名空间，UNKNOWN_KEY 不判它） |
+| `memory.compaction.enabled` | bool | false | src/shepherd/memory/curator.py:437 | live | agent | 周整理第 8 步 compaction 总开关（默认 false，灰度）；memory/curator.py::_run_compaction_stage 每轮经 load_feature_flag 读，关 ⇒ 周整理与 0.8.3 逐字一致 |
+| `memory.compaction.min_observations` | int | 3 | src/shepherd/memory/curator.py:441 | live | agent | compaction 生成 pattern 的最少观测数（默认 3；另需至少 2 个不同 object）；memory/curator.py::_run_compaction_stage 每轮经 load_config_value 读，非法 / 低于下限 ⇒ 回默认值 + warning |
+| `memory.compaction.window_days` | int | 28 | src/shepherd/memory/curator.py:447 | live | agent | compaction 只看最近 N 天内更新过的观测（默认 28，按 MAX(updated_at, created_at)）；memory/curator.py::_run_compaction_stage 每轮经 load_config_value 读 |
 | `memory.imprint.enabled` | bool | true | src/shepherd/gateway/imprint_async.py:121 | live | agent | gateway/imprint_async.py 每次经 load_feature_flag 读（上线保险开关） |
 | `memory.imprint.grace_seconds` | float | 0.25 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
 | `memory.imprint.max_candidates` | int | 3 | （块级变量键动态读取，无精确行号） | startup | agent | 同上（_imprint_settings 构造期快照） |
@@ -121,10 +124,10 @@
 | `memory.injection.own_long_term` | int | 8 | src/shepherd/context/injection_config.py:86 | startup | agent | 自有长期记忆段条数上限（默认 8，与 docs/design/memory-write-channel.md §5.1 一致）；同上（构造期解析成 MemoryInjectionLimits） |
 | `memory.injection.shared_long_term` | int | 5 | src/shepherd/context/injection_config.py:84 | startup | agent | 共享长期记忆段条数上限（默认 5，is_shared=1）；同上下限解析，超限块尾带截断信号 |
 | `memory.injection.short_term` | int | 3 | src/shepherd/context/injection_config.py:81 | startup | agent | 短期记忆段条数上限（默认 3）；context/injection_config.py::resolve_injection_limits 在构造期解析，ContextBuilder 交给 MemoryInjector；超限时块尾追加「另有 N 条未注入」 |
-| `memory.keywords.auto_promote_after` | int | 2 | src/shepherd/memory/gate.py:194 | startup | agent | 候选关键词被刻印看到多少次才转正进 memories.keywords（默认 2）；MemoryGate.from_profile_config 在构造期读（网关导入期快照），改后需重启网关 |
-| `memory.keywords.max` | int | 12 | src/shepherd/memory/gate.py:198, src/shepherd/tools/fact_store.py:125, src/shepherd/tools/remember.py:60 | live | agent | 单条记忆已确认关键词上限（默认 12，显式 hard cap 与自动转正共用）；remember 每次经 load_config_value 现读（即时生效），刻印侧同属构造期快照 |
-| `memory.profile.enabled` | bool | true | src/shepherd/memory/curator.py:308 | live | agent | 周画像阶段总开关（默认 true）；memory/curator.py::_run_profile_stage 每轮经 load_feature_flag 读，关 ⇒ 周整理不重建 user_profiles（注入读路径不变） |
-| `memory.profile.max_llm_calls` | int | 3 | src/shepherd/memory/curator.py:310 | startup | agent | 每轮周整理里 (user_id, agent_profile) 的 LLM 归纳调用上限（默认 3，0 = 不调用）；memory/curator.py::_run_profile_stage 每轮经 load_config_value 读 |
+| `memory.keywords.auto_promote_after` | int | 2 | src/shepherd/memory/gate.py:195 | startup | agent | 候选关键词被刻印看到多少次才转正进 memories.keywords（默认 2）；MemoryGate.from_profile_config 在构造期读（网关导入期快照），改后需重启网关 |
+| `memory.keywords.max` | int | 12 | src/shepherd/memory/gate.py:199, src/shepherd/tools/fact_store.py:125, src/shepherd/tools/remember.py:60 | live | agent | 单条记忆已确认关键词上限（默认 12，显式 hard cap 与自动转正共用）；remember 每次经 load_config_value 现读（即时生效），刻印侧同属构造期快照 |
+| `memory.profile.enabled` | bool | true | src/shepherd/memory/curator.py:330 | live | agent | 周画像阶段总开关（默认 true）；memory/curator.py::_run_profile_stage 每轮经 load_feature_flag 读，关 ⇒ 周整理不重建 user_profiles（注入读路径不变） |
+| `memory.profile.max_llm_calls` | int | 3 | src/shepherd/memory/curator.py:332 | startup | agent | 每轮周整理里 (user_id, agent_profile) 的 LLM 归纳调用上限（默认 3，0 = 不调用）；memory/curator.py::_run_profile_stage 每轮经 load_config_value 读 |
 | `model.api_key_env` | str | — | src/shepherd/config_validator.py:1173, src/shepherd/core/llm.py:604, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
 | `model.base_url` | str | — | src/shepherd/config_validator.py:383 | startup | human | 端点覆盖（缺省走 providers 注册表） |
 | `model.compress_threshold` | float | — | src/shepherd/config_validator.py:1042, src/shepherd/context/window.py:438 | startup | none | 只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set |

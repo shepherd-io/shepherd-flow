@@ -358,6 +358,13 @@ Today: 2026-12-27 (Sun) · Asia/Shanghai (UTC+08:00)
 
 - 容量是**软保护**：达到上限时给出压力信号并触发整理，而非硬性拒绝写入
 - **周期整理（Curator）**：扫描记忆做衰减/晋升/去重/归档，产出整理报告
+- **compaction（0.9.0 M6 · #538-a）**：`run_weekly()` 第 8 步（画像阶段之后）仅在
+  `memory.compaction.enabled=true`（默认 **关**，灰度）时把短期 / 衰减观测按
+  `(agent_profile, scope, predicate 根段, category)` 簇归纳成 `category='pattern'` +
+  `source='curator'` + `predicate='pattern.<root>'` 的长期行（幂等原地更新 + `derived_from`
+  边；不删源行、不覆盖 gate 行）；阈值 `memory.compaction.min_observations`（默认 3，且至少 2 个
+  不同 object）、窗口 `memory.compaction.window_days`（默认 28）；失败只 warning 进
+  `report.compaction_errors`。详见[记忆检索与治理](memory-retrieval-governance.md) §7.11
 
 ### 4.7 共享记忆
 
