@@ -445,6 +445,17 @@ DEFAULT_CONFIG: dict = {
             # 只看最近 N 天内更新过的观测（MAX(updated_at, created_at)）
             "window_days": 28,
         },
+        # ── 记忆过期 · Memory expiration（#538-b · 0.9.0 M7）──
+        # 依据：docs/design/memory-retrieval-governance.md §3.5 / §7.13。
+        # 周整理第 0 步（放最前）：扫 status='active' AND expires_at IS NOT NULL
+        #   AND expires_at <= now → 逐条 archive_to_external(reason='expired')
+        #   （副本进 memory_archive，不物理删除；不追溯旧行、不按 tier 推算）。
+        # 消费方：memory/curator.py::_run_expiration_stage 每轮经 load_feature_flag 读
+        #   ⇒ 改配置即时生效（不重启）。
+        "expiration": {
+            # 总开关（默认**开**：sweep 只处理显式 expires_at 的行，无值行行为不变）
+            "enabled": True,
+        },
         # ── 逐轮事实预取 · Per-turn fact prefetch（0.9.0 M5 · #534 P4）──
         # 依据：docs/design/memory-retrieval-governance.md §2.5.2（硬约束）· §7.12（落地）
         #       + 设计《0.9.0 · 自动事实召回（per-turn prefetch）》§四。

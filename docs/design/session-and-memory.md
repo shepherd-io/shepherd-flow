@@ -373,6 +373,12 @@ Today: 2026-12-27 (Sun) · Asia/Shanghai (UTC+08:00)
   不互相覆盖）；阈值 `memory.compaction.min_observations`（默认 3，且至少 2 个
   不同 object）、窗口 `memory.compaction.window_days`（默认 28）；失败只 warning 进
   `report.compaction_errors`。详见[记忆检索与治理](memory-retrieval-governance.md) §7.11
+- **expiration（0.9.0 M7 · #538-b）**：`run_weekly()` 第 **0** 步（衰减 / 晋升之前）、默认
+  `memory.expiration.enabled=true` 时扫 `status='active' AND expires_at IS NOT NULL AND
+  expires_at <= now` → 逐条 `archive_to_external(reason='expired')`（副本进 `memory_archive`，
+  `memory_search(source='archive')` 可检索；不物理删除、不追溯旧行、不按 tier 推算）；幂等、
+  单条失败不阻塞其余，失败只进 `report.expiration_errors`。详见
+  [记忆检索与治理](memory-retrieval-governance.md) §7.13
 
 ### 4.7 共享记忆
 

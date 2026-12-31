@@ -850,6 +850,16 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         ),
     ),
 
+    # ── 记忆过期 · Memory expiration（#538-b · 0.9.0 M7 · docs/design/memory-retrieval-governance.md §3.5）──
+    "memory.expiration.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note=(
+            "周整理第 0 步过期 sweep 总开关（默认 true：只处理显式 expires_at 的行，"
+            "NULL 行行为不变）；memory/curator.py::_run_expiration_stage 每轮经 "
+            "load_feature_flag 读，关 ⇒ 不扫任何行（等价 0.8.3 行为）"
+        ),
+    ),
+
     # ── 逐轮事实预取 · Per-turn fact prefetch（0.9.0 M5 · #534 P4 · §7.12）──
     "memory.prefetch.enabled": _S(
         "bool", reload="live", writable_by="agent",

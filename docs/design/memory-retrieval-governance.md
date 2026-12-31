@@ -553,6 +553,8 @@
    `remember(expires_at=…)` 与 curator 派生的短期条目；扫除在周整理里做，过期行走
    `archive_to_external(reason='expired')`（不物理删）；需要迁移 + `archived_reason` 枚举
    同步（`decay_bottom | capacity_overflow | manual | expired`）。
+   **0.9.0 M7 已落地**：`memory/expiration.py::sweep_expired` 作 `run_weekly()` 第 0 步，
+   `memory.expiration.enabled` 默认开、只处理显式 `expires_at` 的行（见 §7.13）。
 4. **lineage**：`memory_links(child_id, parent_id, relation)` 表（或 `derived_from` JSON
    列）；supersede / expire / delete 级联 = 下游一并归档并标原因（`reason='parent_superseded'`），
    不物理删。
@@ -1221,6 +1223,65 @@
   `pattern.<category>.<root>` 行，旧行走既有归档路径清理）。
 - **不改**：迁移 077 与自愈 DDL、flow 契约、权限档、locale、`MEMORY_SCHEMA_MAX`、
   `MemoryBackend` 接口；无新环境变量、无新 Python 依赖。
+
+---
+
+### 7.13 落地记录（0.9.0 · M7 memory expiration）
+
+> 对应 0.9.0 设计《记忆生命周期（#538）》§三（expiration）+ 《2026-12-30 0.9.0 开发规划》M7。
+> **本卡只做 expiration sweep**：不做 lineage 级联（归 M8）、不改 M6 compaction、不再新增迁移
+> （复用 M1 已合入的 077 的 `expires_at` / `memory_links` / `archived_reason`）。
+>
+> ⚠️ **审阅注记（M8 尚未落地，本卡无 M8 依赖）**：本卡前置检查确认主线**没有** lineage / 级联代码，
+> 因此按卡面「若 M8 尚未就绪」的分支执行 —— 用既有 `memory_links` 表写占位（不新增迁移），
+> 级联判定与 `parent_expired` / `parent_superseded` 原因名留给 M8。
+
+- **新模块 `src/shepherd/memory/expiration.py`** —— 入口 `sweep_expired(db_path, *, backend,
+  now=None, limit=200)`；候选 `fetch_expired` 判据**逐字对齐设计 §三**：`status='active' AND
+  expires_at IS NOT NULL AND expires_at <= now`（本地时间串比较，与 prefetch 的
+  `expires_at > datetime('now','localtime')` 同一口径），`ORDER BY expires_at, id` 确定性；
+  `limit` 缺省 200（与 curator 其余步骤同量级，超出的下一轮再扫）。
+- **归档路径**：逐条 `backend.archive_to_external(record_id, 'expired')` —— 与 curator 既有
+  `decay_bottom` / `capacity_overflow` **同一条路径**：副本写入 `memory_archive`
+  （`archived_reason='expired'` + `original_id` 指回原行），行移出 `memories`。设计 §三 写作
+  `archive(reason='expired')`、§3.5 写作 `archive_to_external(reason='expired')`，指同一件事；
+  实现取后者，因为**归档检索读的是 `memory_archive`**（`memory_search(source='archive')`）。
+  「不物理删除」= 数据留在归档副本里（可检索 / `fact_store(action='history')` 仍按 `original_id`
+  查得到），不是留在 `memories`；无 `expires_at` 的行一律不动（旧行不追溯、不按 tier 推算过期）。
+- **lineage 占位（不新增迁移）**：归档前 `mark_lineage(conn, parent_id)` 读 `memory_links` 里指向
+  该父行的 `derived_from` / `supersedes` 边、命中 **active** 子行的 id 列表，并把边幂等重写一遍
+  （`INSERT OR IGNORE`）；归档路径**不删边**。归档副本的 `original_id` + `archived_reason='expired'`
+  就是 M8 `parent_expired` 级联需要的两样输入。**M7 不归档子行**（`category='pattern'` 判定、
+  多父「全部非 active」判定、原因名归 M8）—— `ExpirationResult.cascade_candidates` 记下命中到的
+  active 子行数（观测 + 给 M8 接线留的钩子）。
+- **接线** `memory/curator.py`：`run_weekly()` 第 **0** 步 `_run_expiration_stage(report)` ——
+  **放在衰减 / 晋升之前**（到期行不再参与本轮衰减 / 晋升）；开关
+  `memory.expiration.enabled`（默认 **true**）每轮经 `config_loader.load_feature_flag` 现读
+  （live）；关 ⇒ 不扫任何行（等价 0.8.3 行为）。紧跟周整理既有节奏（`sys-curator` 每周一次），
+  **不新增 cron 任务**。
+- **可观测**：`CuratorReport` 增 `archived_expired` / `expiration_errors`；`cron/scheduler.py::
+  _run_curator` 返回值透传 `archived_expired` + `expiration_errors[:3]`；日志行追加
+  `archived_expired=` / `expired_errors=`。**单条失败不阻塞其余**：一条异常只记一条
+  `expiration_errors`（`id=<id>: <异常>`）+ warning，继续下一条；整阶段异常（缺列 / 缺表 / 库不存在）
+  只进 `expiration_errors`，**不入 `report.errors`**、不影响记忆整理 / 画像 / compaction（scheduler
+  仍返回 `status=ok`）。**幂等**：候选带 `status='active'` ⇒ 已归档行不再选中，重复 sweep 得 0。
+- **配置键**（`DEFAULT_CONFIG['memory']['expiration']` 单一真源）：`memory.expiration.enabled`
+  （bool，默认 **true**，live，agent）；`configuration-facts.md` 已重生成（登记键 170 → 171、
+  扫描文件 395 → 396，含 compaction 三键的行号偏移）。
+- **不改 `memory_search` / `prefetch` 读路径**：过期行是靠「移出 `memories`」自动退出 active 检索
+  与 prefetch 候选池（两者本就只读 `status='active'`；prefetch 另有 `expires_at` 兜底过滤），
+  不新增 SQL 条件 —— 语义与 M3 / M5 一致。`memory_archive.archived_reason` 是 TEXT（无 CHECK），
+  迁移与自愈 DDL 都不需要改。
+- **测试**：新增 `tests/test_memory_expiration.py`（28 例：到期归档与计数 / 未到期不动 / `NULL`
+  不动 / 边界 `expires_at == now` / 已 archived 不选 / 重复 sweep 幂等 / 到期行 active 检索不再命中
+  且 archive 检索可查（`memory_search` 的 `parse_search_args` + `fetch_search_hits`）/ 单条失败不阻塞
+  其余 + 失败行下轮可重试 / 边不删 · 子行不被级联 · `cascade_candidates` 计数 · `supersedes` 边 /
+  已归档子行不计候选 / `mark_lineage` 幂等 / ledger-015 未自愈响亮报错 · 自愈后老行不动 ·
+  库不存在报错不建空库 / 候选排序 / curator 周整理计数 · 关闭开关不动行 · 阶段失败只 warning /
+  scheduler 输出计数 / 配置默认值与 schema / 非死键 / profile 覆盖）。
+- **不改**：迁移 077 与自愈 DDL、`MEMORY_SCHEMA_MAX`、flow 契约、权限档、locale（无新增用户可见
+  文案）、`MemoryBackend` 抽象接口（只更新 `archive_to_external` 的 `reason` 文档列出 `expired`）、
+  M6 compaction。
 
 ---
 
