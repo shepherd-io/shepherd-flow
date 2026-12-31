@@ -433,6 +433,13 @@ def _detail_line(row: dict) -> str:
     return f"   keywords: {keywords} · entities: {entities}"
 
 
+#: 工具名 → 输出图标（``fact_store(action='search')`` 复用同一格式化器）。
+TOOL_ICONS: dict[str, str] = {
+    "memory_search": "🔎",
+    "fact_store": "🧠",
+}
+
+
 def _header(
     *,
     caller: str,
@@ -442,11 +449,13 @@ def _header(
     shown: int,
     total: int,
     source: str = DEFAULT_SOURCE,
+    tool_name: str = "memory_search",
 ) -> str:
     """首行：参数回显 + 命中数（截断时带精确的「另有 N 条命中未列出」）· Lead line."""
     source_part = " · source=archive" if source == "archive" else ""
+    icon = TOOL_ICONS.get(tool_name, "🔎")
     head = (
-        f'🔎 memory_search · caller={caller} · query="{query}"'
+        f'{icon} {tool_name} · caller={caller} · query="{query}"'
         f" · scope={scope} · tier={tier}{source_part} · 命中 {shown} 条"
     )
     hidden = max(0, total - shown)
@@ -464,8 +473,14 @@ def format_hits(
     rows: list[dict],
     total: int,
     source: str = DEFAULT_SOURCE,
+    tool_name: str = "memory_search",
+    tail: Optional[str] = None,
 ) -> str:
-    """组装最终输出（总长 ≤ 4000 字符；裁剪一律明说）· Compose the output."""
+    """组装最终输出（总长 ≤ 4000 字符；裁剪一律明说）· Compose the output.
+
+    ``tool_name`` / ``tail`` 供 ``fact_store(action='search')`` 复用同一渲染
+    （缺省逐字保持 ``memory_search`` 的输出）。
+    """
     if not rows:
         hint = (
             "（无命中 · no matches —— 换关键词 / 去掉 tier 过滤 / 试试 source=active）"
@@ -475,13 +490,14 @@ def format_hits(
         return "\n".join([
             _header(
                 caller=caller, query=query, scope=scope, tier=tier,
-                shown=0, total=0, source=source,
+                shown=0, total=0, source=source, tool_name=tool_name,
             ),
             hint,
         ])
 
     blocks = [_hit_line(i, row, scope, source) for i, row in enumerate(rows, start=1)]
-    tail = "↳ 可收窄：换关键词 / scope=shared / 调小 limit"
+    if tail is None:
+        tail = "↳ 可收窄：换关键词 / scope=shared / 调小 limit"
     kept = list(blocks)
     cut = False
     while True:
@@ -494,7 +510,7 @@ def format_hits(
         notes.append(tail)
         head = _header(
             caller=caller, query=query, scope=scope, tier=tier,
-            shown=len(kept), total=total, source=source,
+            shown=len(kept), total=total, source=source, tool_name=tool_name,
         )
         text = "\n".join([head, *kept, *notes])
         if len(text) <= MAX_OUTPUT_CHARS:
@@ -523,6 +539,140 @@ def _parse_limit(limit: Any) -> Optional[int]:
         if text.isdigit():
             return int(limit.strip())
     return None
+
+
+def parse_search_args(
+    query: Any = "",
+    scope: Any = DEFAULT_SCOPE,
+    tier: Any = DEFAULT_TIER,
+    limit: Any = DEFAULT_LIMIT,
+    source: Any = DEFAULT_SOURCE,
+    *,
+    tool: str = "memory_search",
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """校验 search 的五个入参（``memory_search`` / ``fact_store(action='search')`` 共用）.
+
+    Returns ``(parsed, error)``：``error`` 非空时 ``parsed=None``；非法一律明确报错，
+    不静默降级成「无过滤」、也不静默夹取 ``limit``（``tool`` 只换报错前缀）。
+    """
+    text = str(query or "").strip()
+    if not text:
+        return None, (
+            f"[{tool}] ❌ query 不能为空 · query is required"
+            '（用法：query="关键词1 关键词2"，多词 AND；scope=own|shared）'
+        )
+    if len(text) > QUERY_MAX_CHARS:
+        return None, (
+            f"[{tool}] ❌ query 过长（{len(text)} 字符）—— 上限 "
+            f"{QUERY_MAX_CHARS} 字符，已拒绝 · query too long"
+        )
+    terms = text.split()
+    if len(terms) > MAX_TERMS:
+        return None, (
+            f"[{tool}] ❌ query 切出 {len(terms)} 个词 —— 上限 {MAX_TERMS} 个"
+            "（多词之间是 AND），已拒绝 · too many terms"
+        )
+    refusal = reject_sql_text(text)
+    if refusal:
+        return None, f"[{tool}] {refusal}"
+
+    scope_text = str(scope or DEFAULT_SCOPE).strip().lower()
+    if scope_text not in SCOPE_VALUES:
+        return None, (
+            f"[{tool}] ❌ 非法 scope: {scope!r}（可用：{'/'.join(SCOPE_VALUES)}；"
+            f"缺省 {DEFAULT_SCOPE}）· invalid scope"
+        )
+    tier_text = str(tier or DEFAULT_TIER).strip().lower()
+    if tier_text not in TIER_VALUES:
+        return None, (
+            f"[{tool}] ❌ 非法 tier: {tier!r}（可用：{'/'.join(TIER_VALUES)}；"
+            f"缺省 {DEFAULT_TIER}）· invalid tier"
+        )
+    if scope_text == "shared" and tier_text not in ("any", "long_term"):
+        return None, (
+            f"[{tool}] ❌ scope=shared 只覆盖共享长期记忆（tier='long_term'）—— "
+            f"tier={tier_text} 不适用；只接受 any / long_term（不静默忽略）· shared "
+            "scope only serves long_term"
+        )
+    source_text = str(source or DEFAULT_SOURCE).strip().lower()
+    if source_text not in SOURCE_VALUES:
+        return None, (
+            f"[{tool}] ❌ 非法 source: {source!r}（可用：{'/'.join(SOURCE_VALUES)}；"
+            f"缺省 {DEFAULT_SOURCE}）· invalid source"
+        )
+    if source_text == "archive" and scope_text != "own":
+        return None, (
+            f"[{tool}] ❌ source=archive 只允许 own profile（scope=own）—— "
+            f"scope={scope_text} 不支持归档检索 · archive search is own-profile only"
+        )
+
+    wanted = _parse_limit(limit)
+    if wanted is None:
+        return None, f"[{tool}] ❌ limit 必须是整数，得到 {limit!r}"
+    if wanted < 1 or wanted > MAX_LIMIT:
+        return None, (
+            f"[{tool}] ❌ limit 越界（{wanted}）—— 必须在 1..{MAX_LIMIT} 之间，"
+            "已拒绝，未夹取 · out of range, rejected"
+        )
+    return {
+        "query": text,
+        "terms": terms,
+        "scope": scope_text,
+        "tier": tier_text,
+        "limit": wanted,
+        "source": source_text,
+    }, None
+
+
+def fetch_search_hits(
+    db_path: str,
+    agent_profile: str,
+    parsed: dict[str, Any],
+    *,
+    log_tag: str = "memory-search",
+) -> tuple[int, list[dict]]:
+    """只读执行一次 search（FTS 主索引 + LIKE 回退）· Shared by both search entrypoints.
+
+    只读连接 ``mode=ro``，不写任何列。FTS 表缺失 / 表达式解析失败 ⇒ 整段回退纯 LIKE
+    并在 stderr 留痕（``[log_tag]`` 前缀）；真正的库结构错误往外冒（由调用方报错）。
+    """
+    def _run(use_fts: bool) -> tuple[int, list[dict]]:
+        _, count_sql, rows_sql, params = build_search_sql(
+            agent_profile, scope=parsed["scope"], tier=parsed["tier"],
+            terms=parsed["terms"], limit=parsed["limit"],
+            source=parsed["source"], use_fts=use_fts,
+        )
+        fts_check = None
+        if use_fts:
+            fts_table, columns = _fts_target(parsed["source"])
+            fts_check = (fts_table, build_fts_match_expression(parsed["terms"], columns))
+        return _fetch_sync(
+            db_path, count_sql, rows_sql, params, parsed["limit"],
+            source=parsed["source"], fts_check=fts_check,
+        )
+
+    try:
+        return _run(True)
+    except FtsUnavailable as exc:
+        # FTS 解析失败 / 无 FTS 表 / 无 fts5 模块 ⇒ 回退现有 LIKE（留痕），不崩。
+        print(
+            f"[{log_tag}] ⚠️ FTS 查询失败，回退现有 LIKE: {exc}",
+            file=sys.stderr, flush=True,
+        )
+        try:
+            return _run(False)
+        except sqlite3.Error as exc2:
+            print(
+                f"[{log_tag}] ⚠️ 记忆库不可用或结构不匹配: {exc2}",
+                file=sys.stderr, flush=True,
+            )
+            raise
+    except sqlite3.Error as exc:
+        print(
+            f"[{log_tag}] ⚠️ 记忆库不可用或结构不匹配: {exc}",
+            file=sys.stderr, flush=True,
+        )
+        raise
 
 
 def create_memory_search_tool(
@@ -554,66 +704,12 @@ def create_memory_search_tool(
             limit: 返回条数 1..20（缺省 5），越界直接拒绝
             source: ``active``（缺省，现役 memories）| ``archive``（已归档副本，仅 own）
         """
-        # ── 1. 输入闸门 · Input gates ──────────────────────────────────
-        text = str(query or "").strip()
-        if not text:
-            return (
-                "[memory_search] ❌ query 不能为空 · query is required"
-                '（用法：query="关键词1 关键词2"，多词 AND；scope=own|shared）'
-            )
-        if len(text) > QUERY_MAX_CHARS:
-            return (
-                f"[memory_search] ❌ query 过长（{len(text)} 字符）—— 上限 "
-                f"{QUERY_MAX_CHARS} 字符，已拒绝 · query too long"
-            )
-        terms = text.split()
-        if len(terms) > MAX_TERMS:
-            return (
-                f"[memory_search] ❌ query 切出 {len(terms)} 个词 —— 上限 {MAX_TERMS} 个"
-                "（多词之间是 AND），已拒绝 · too many terms"
-            )
-        refusal = reject_sql_text(text)
-        if refusal:
-            return f"[memory_search] {refusal}"
-
-        scope_text = str(scope or DEFAULT_SCOPE).strip().lower()
-        if scope_text not in SCOPE_VALUES:
-            return (
-                f"[memory_search] ❌ 非法 scope: {scope!r}（可用：{'/'.join(SCOPE_VALUES)}；"
-                f"缺省 {DEFAULT_SCOPE}）· invalid scope"
-            )
-        tier_text = str(tier or DEFAULT_TIER).strip().lower()
-        if tier_text not in TIER_VALUES:
-            return (
-                f"[memory_search] ❌ 非法 tier: {tier!r}（可用：{'/'.join(TIER_VALUES)}；"
-                f"缺省 {DEFAULT_TIER}）· invalid tier"
-            )
-        if scope_text == "shared" and tier_text not in ("any", "long_term"):
-            return (
-                "[memory_search] ❌ scope=shared 只覆盖共享长期记忆（tier='long_term'）—— "
-                f"tier={tier_text} 不适用；只接受 any / long_term（不静默忽略）· shared "
-                "scope only serves long_term"
-            )
-        source_text = str(source or DEFAULT_SOURCE).strip().lower()
-        if source_text not in SOURCE_VALUES:
-            return (
-                f"[memory_search] ❌ 非法 source: {source!r}（可用：{'/'.join(SOURCE_VALUES)}；"
-                f"缺省 {DEFAULT_SOURCE}）· invalid source"
-            )
-        if source_text == "archive" and scope_text != "own":
-            return (
-                "[memory_search] ❌ source=archive 只允许 own profile（scope=own）—— "
-                f"scope={scope_text} 不支持归档检索 · archive search is own-profile only"
-            )
-
-        wanted = _parse_limit(limit)
-        if wanted is None:
-            return f"[memory_search] ❌ limit 必须是整数，得到 {limit!r}"
-        if wanted < 1 or wanted > MAX_LIMIT:
-            return (
-                f"[memory_search] ❌ limit 越界（{wanted}）—— 必须在 1..{MAX_LIMIT} 之间，"
-                "已拒绝，未夹取 · out of range, rejected"
-            )
+        # ── 1. 输入闸门（与 fact_store(action='search') 共用 parse_search_args）──
+        parsed, error = parse_search_args(
+            query, scope=scope, tier=tier, limit=limit, source=source,
+        )
+        if error is not None or parsed is None:
+            return error or "[memory_search] ❌ 参数校验失败"
 
         # ── 2. 后端 · Backend（未接线 ≠ 无命中）─────────────────────────
         backend = backend_getter()
@@ -628,44 +724,9 @@ def create_memory_search_tool(
             return "[memory_search] ❌ 后端不可用 · backend has no db_path"
 
         # ── 3. 查询（只读连接；全部占位符绑定；FTS 主索引 + LIKE 回退）──────
-        def _run(use_fts: bool) -> tuple[int, list[dict]]:
-            _, count_sql, rows_sql, params = build_search_sql(
-                owner, scope=scope_text, tier=tier_text, terms=terms, limit=wanted,
-                source=source_text, use_fts=use_fts,
-            )
-            fts_check = None
-            if use_fts:
-                fts_table, columns = _fts_target(source_text)
-                fts_check = (fts_table, build_fts_match_expression(terms, columns))
-            return _fetch_sync(
-                db_path, count_sql, rows_sql, params, wanted,
-                source=source_text, fts_check=fts_check,
-            )
-
         try:
-            total, rows = _run(True)
-        except FtsUnavailable as exc:
-            # FTS 解析失败 / 无 FTS 表 / 无 fts5 模块 ⇒ 回退现有 LIKE（留痕），不崩。
-            print(
-                f"[memory-search] ⚠️ FTS 查询失败，回退现有 LIKE: {exc}",
-                file=sys.stderr, flush=True,
-            )
-            try:
-                total, rows = _run(False)
-            except sqlite3.Error as exc2:
-                print(
-                    f"[memory-search] ⚠️ 记忆库不可用或结构不匹配: {exc2}",
-                    file=sys.stderr, flush=True,
-                )
-                return (
-                    f"[memory_search] ❌ 记忆库不可用或结构不匹配：{exc2}"
-                    " · memory db unavailable / schema mismatch"
-                )
+            total, rows = fetch_search_hits(db_path, owner, parsed)
         except sqlite3.Error as exc:
-            print(
-                f"[memory-search] ⚠️ 记忆库不可用或结构不匹配: {exc}",
-                file=sys.stderr, flush=True,
-            )
             return (
                 f"[memory_search] ❌ 记忆库不可用或结构不匹配：{exc}"
                 " · memory db unavailable / schema mismatch"
@@ -673,14 +734,14 @@ def create_memory_search_tool(
 
         # ── 4. 使用计量（best-effort；只对 active 命中；只动 last_accessed）──
         # archive 命中绝不写 last_accessed（也不重新激活归档行）。
-        if source_text == "active":
+        if parsed["source"] == "active":
             hit_ids = [int(row["id"]) for row in rows]
             if hit_ids:
                 await _touch_hits(backend, hit_ids)
 
         return format_hits(
-            caller=owner, query=text, scope=scope_text, tier=tier_text,
-            rows=rows, total=total, source=source_text,
+            caller=owner, query=parsed["query"], scope=parsed["scope"],
+            tier=parsed["tier"], rows=rows, total=total, source=parsed["source"],
         )
 
     tool = dict(MEMORY_SEARCH_TOOL_DEF_TEMPLATE)

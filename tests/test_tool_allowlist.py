@@ -155,13 +155,14 @@ class TestApplyAtAssembly:
             assert name not in _visible(registry)
 
     def test_profile_assembly_adds_the_caller_bound_search_tools(self):
-        """有归属 ⇒ 默认面多出 session_search / memory_search（无归属不装，白名单照旧收窄）。"""
+        """有归属 ⇒ 默认面多出 session_search / memory_search / fact_store（无归属不装，白名单照旧收窄）。"""
         with_profile = _apply_allowed_tools(_build_registry(), _cfg(), profile="probe")
         without_profile = _apply_allowed_tools(_build_registry(), _cfg())
 
         assert _visible(with_profile) - _visible(without_profile) == {
             "session_search",
             "memory_search",
+            "fact_store",
         }
 
         narrowed = _apply_allowed_tools(

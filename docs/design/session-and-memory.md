@@ -514,6 +514,15 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 显式 keywords 立即确认（`source='explicit'`）。替换旧条写 `memory_links(relation='supersedes')`，
 `forget` 不变。细节见 [memory-retrieval-governance.md](memory-retrieval-governance.md) §7.8。
 
+**0.9.0 M4（`fact_store` 工具 + 事实反馈）的形态**：`fact_store` 是 caller-bound、按 Profile
+装配的读/写入口（`agent_profile` 不进 `input_schema`）：只读动作 `search` / `probe` / `related` /
+`history` / `entities` 走 `mode=ro` 连接、**零写入**（使用计量仍归 `memory_search`）；安全写动作
+`feedback`（`record_feedback` 同一事务追加 `memory_feedback` + 调 `trust_score` ±0.1 clamp，
+不动 `confidence` / `evidence_count` / `status` / `updated_at`）、`keywords`（显式确认 / 删除，
+立即生效）与 `add` / `update` / `forget`（委托 `remember` 同一 handler，不复制 SQL）。
+可见性 = 本 profile own + `is_shared=1 AND tier='long_term'` shared，排除 `category='signal'`。
+细节见 [memory-retrieval-governance.md](memory-retrieval-governance.md) §7.10。
+
 **并发**：两个进程同时首启会都读到「没有账本」⇒ 一起从 001 跑。因此整个首启在
 `<db>.migrate.lock` 的 `flock` 内完成（独立锁文件，不锁 db 本体；锁随 fd 关闭由内核
 释放，不存在死锁）。后到者等前一个跑完，再读到账本 ⇒ 直接跳过。
