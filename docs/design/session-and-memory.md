@@ -505,6 +505,13 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 `_ensure_memory_fact_store()` 逐句同构自愈（`rebuild` 只在 `memories_fts` 本次新建时执行 ——
 老库已有存量行，每次构造 backend 都扫全表不可接受）。
 
+**0.9.0 M2（`remember` 扩展 + 刻印关键词双通道）的形态**：`remember(action='add')` 支持可选
+`entities` / `keywords` / `expires_at`（非法直接拒绝、不落库）；刻印提取的第 5 段 `keywords` 只写
+`memory_keyword_candidates`（观察层，不进 FTS/检索），`seen_count >= memory.keywords.auto_promote_after`
+（默认 2）才转正进 `memories.keywords`（`memory.keywords.max` 默认 12 封顶，超限留观察层）；
+显式 keywords 立即确认（`source='explicit'`）。替换旧条写 `memory_links(relation='supersedes')`，
+`forget` 不变。细节见 [memory-retrieval-governance.md](memory-retrieval-governance.md) §7.8。
+
 **并发**：两个进程同时首启会都读到「没有账本」⇒ 一起从 001 跑。因此整个首启在
 `<db>.migrate.lock` 的 `flock` 内完成（独立锁文件，不锁 db 本体；锁随 fd 关闭由内核
 释放，不存在死锁）。后到者等前一个跑完，再读到账本 ⇒ 直接跳过。

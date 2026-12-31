@@ -793,6 +793,22 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         note="GroupAwareInjector Agent 本体记忆条数上限（默认 3）；同上",
     ),
 
+    # ── 事实关键词双通道 · Fact keywords（0.9.0 M2 · memory-retrieval-governance §7.8）──
+    "memory.keywords.auto_promote_after": _S(
+        "int", min=1, reload="startup", writable_by="agent",
+        note=(
+            "候选关键词被刻印看到多少次才转正进 memories.keywords（默认 2）；"
+            "MemoryGate.from_profile_config 在构造期读（网关导入期快照），改后需重启网关"
+        ),
+    ),
+    "memory.keywords.max": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note=(
+            "单条记忆已确认关键词上限（默认 12，显式 hard cap 与自动转正共用）；"
+            "remember 每次经 load_config_value 现读（即时生效），刻印侧同属构造期快照"
+        ),
+    ),
+
     # ── 用户画像 · User profile（#537 M1 · docs/design/session-and-memory.md §4.8）──
     "memory.profile.enabled": _S(
         "bool", reload="live", writable_by="agent",

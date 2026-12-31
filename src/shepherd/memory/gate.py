@@ -6,12 +6,18 @@ import json
 import logging
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Optional
 
 from ..learning.conflict_detector import ConflictDetector, ConflictResolver
-from ..memory_backend import MemoryBackend, MemoryRecord, norm
+from ..memory_backend import (
+    MemoryBackend,
+    MemoryRecord,
+    keyword_policy_defaults,
+    norm,
+    normalize_keywords,
+)
 from .prefilter import ImprintPrefilter, PrefilterDecision
 
 logger = logging.getLogger(__name__)
@@ -28,7 +34,10 @@ GATE_SYSTEM_PROMPT = f"""你是一个记忆提取器。从以下对话中提取�
 
 规则：
 1. 只提取明确陈述或强暗示的信息。不要推测。
-2. 每条记忆格式：predicate | object | category | confidence
+2. 每条记忆格式：predicate | object | category | confidence | keywords
+   - keywords 是可选的第 5 段：2-6 个逗号分隔的单词（不含空格），写用户可能的其他说法 /
+     同义词 / 场景词，用来补召回（例：object=「用 k8s 部署」→ keywords=k8s,容器,上线）。
+   - 没有合适的词就省略第 5 段（只写 4 段也可以）；关键词不是新事实，不要复述 object。
 3. category 只能是：fact（事实）、preference（偏好）、lesson（教训）、pattern（模式）
 4. confidence 0.0-1.0，低于 {MIN_CONFIDENCE:g} 的不要输出。
 5. 只提取真的有用的——宁缺毋滥。没有任何值得记住的，就输出"无"。
@@ -41,6 +50,27 @@ GATE_SYSTEM_PROMPT = f"""你是一个记忆提取器。从以下对话中提取�
    - 操作行为（如"检查状态""清理数据"） — 不是偏好
    - 区分"用户是什么样的人"和"用户让你做了什么" — 只记前者"""
 
+#: 刻印第 5 段 keywords 的条数上限（prompt 写 2-6 个；解析时按此截断）· Max gate keywords.
+GATE_KEYWORDS_MAX = 6
+
+#: 关键词候选的观测来源字面量（观察层 ``memory_keyword_candidates.source``）。
+#: 独立常量：它不是记忆本体的 ``source``（不参与 SOURCE_RANK）；
+#: 也避免被「写手 source 字面量」静态扫描误认成 memory source。
+KEYWORD_SOURCE_IMPRINT = "imprint"
+
+
+def parse_keywords_segment(raw: str) -> list[str]:
+    """解析第 5 段 keywords（逗号分隔，中英文逗号都认）。
+
+    宽容口径（观测路径）：丢非法项（空 / 超 64 字符 / 含空白），按 ``norm`` 去重，
+    最多 :data:`GATE_KEYWORDS_MAX` 个 —— 一个坏词不该让整条候选作废。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return []
+    pieces = re.split(r"[,，]", text)
+    return normalize_keywords(pieces, limit=GATE_KEYWORDS_MAX)
+
 
 @dataclass
 class GateCandidate:
@@ -51,6 +81,9 @@ class GateCandidate:
     category: str      # fact | preference | lesson | pattern
     confidence: float
     source: str = "stated"
+    #: 可选第 5 段（0.9.0 M2）：刻印 LLM 顺带提出的候选检索词 —— 只进观察层
+    #: （``memory_keyword_candidates``），重复达阈值才转正进 ``memories.keywords``。
+    keywords: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -79,6 +112,9 @@ class GateResult:
     conflicts: int = 0                        # 进入冲突裁决的候选条数（同 profile、同 predicate 不同 object）
     superseded: int = 0                       # 被归档并写 superseded_by 的条数（新败 / 旧败都算）
     cross_profile_conflicts: int = 0          # 跨 profile 分歧条数（**只报告**，不自动改别人的记忆）
+    # ── 关键词观察层（0.9.0 M2）· Keyword candidates ──
+    keyword_candidates: int = 0               # 本次写入/累加的关键词候选观测条数（seen_count 次数）
+    keywords_promoted: int = 0                # 本次因达阈值转正进 memories.keywords 的词数
 
 
 class MemoryGate:
@@ -111,12 +147,23 @@ class MemoryGate:
         pattern_threshold: int = 3,
         prefilter: Optional[ImprintPrefilter] = None,
         prefilter_enabled: bool = True,
+        keyword_auto_promote_after: Optional[int] = None,
+        keyword_max: Optional[int] = None,
     ):
         self._llm = llm_callable
         self.backend = backend
         self.max_candidates = max_candidates
         self.min_confidence = min_confidence
         self.pattern_threshold = pattern_threshold
+        # 关键词策略（0.9.0 M2）：默认值来自 DEFAULT_CONFIG['memory']['keywords']
+        default_after, default_max = keyword_policy_defaults()
+        self.keyword_auto_promote_after = max(
+            1, int(keyword_auto_promote_after
+                   if keyword_auto_promote_after is not None else default_after)
+        )
+        self.keyword_max = max(
+            1, int(keyword_max if keyword_max is not None else default_max)
+        )
         # 规则前置筛：不给就建一个默认（开）；prefilter_enabled=False 则不调用
         self.prefilter = prefilter if prefilter is not None else ImprintPrefilter()
         self.prefilter_enabled = bool(prefilter_enabled)
@@ -137,9 +184,20 @@ class MemoryGate:
         读 ``memory.prefilter.*``（``enabled`` / ``threshold`` / ``floor_every`` /
         ``cooldown_seconds`` / ``min_turns``）。``memory.prefilter.enabled: false``
         ⇒ 规则筛单独关掉，回落「每次都抽」（逐字回到原行为）。
+
+        也读 ``memory.keywords.*``（``auto_promote_after`` / ``max``，0.9.0 M2）。
         """
         opts = (((config or {}).get("memory") or {}).get("prefilter") or {})
         enabled = bool(opts.get("enabled", True))
+        keyword_opts = (((config or {}).get("memory") or {}).get("keywords") or {})
+        if "keyword_auto_promote_after" not in overrides:
+            after = keyword_opts.get("auto_promote_after")
+            if after is not None:
+                overrides["keyword_auto_promote_after"] = after
+        if "keyword_max" not in overrides:
+            cap = keyword_opts.get("max")
+            if cap is not None:
+                overrides["keyword_max"] = cap
         return cls(
             llm_callable,
             backend,
@@ -216,7 +274,11 @@ class MemoryGate:
         # 2. 调用 LLM 提取
         try:
             raw = await self._llm(
-                [{"role": "user", "content": f"对话：\n{dialogue_text}\n\n输出格式（每行一条）：\npredicate | object | category | confidence"}],
+                [{"role": "user", "content": (
+                    f"对话：\n{dialogue_text}\n\n输出格式（每行一条）：\n"
+                    "predicate | object | category | confidence | keywords"
+                    "（第 5 段可选：2-6 个逗号分隔的单词，没有就省略）"
+                )}],
                 system=GATE_SYSTEM_PROMPT,
             )
             # LLM may return dict or string; normalize to string
@@ -264,7 +326,8 @@ class MemoryGate:
                 f"写入 {stored}, 重复 {dupes}, 冲突 {result.conflicts}"
                 f"（归档 {result.superseded}）, 过滤 {result.filtered} "
                 f"（低置信 {result.low_confidence} + 格式 {result.malformed}）"
-                f", 截断 {result.truncated}",
+                f", 截断 {result.truncated}, 关键词观测 {result.keyword_candidates}"
+                f"（转正 {result.keywords_promoted}）",
                 file=sys.stderr, flush=True,
             )
 
@@ -380,6 +443,35 @@ class MemoryGate:
 
         return result
 
+    # ── 关键词观察（0.9.0 M2）：候选词只进观察层，达阈值才转正 ──────────
+
+    async def _absorb_keywords(
+        self,
+        memory_id: Optional[int],
+        candidate: GateCandidate,
+        result: GateResult,
+    ) -> None:
+        """把候选的第 5 段 keywords 交给观察层（``record_keyword_candidates``）。
+
+        - **不额外调 LLM**：词是本次刻印那次调用顺带产出的（复用已有调用）；
+        - 写入的是观察层（``memory_keyword_candidates``）—— 未转正的词**不进 FTS、
+          不返回给检索**；重复看到 ≥ ``keyword_auto_promote_after`` 次才合并进
+          ``memories.keywords``；
+        - 没有词 / 没有 id ⇒ no-op（旧 4 段输出逐字不变）。
+        """
+        terms = normalize_keywords(candidate.keywords)
+        if memory_id is None or not terms:
+            return
+        outcome = await self.backend.record_keyword_candidates(
+            memory_id,
+            terms,
+            source=KEYWORD_SOURCE_IMPRINT,
+            auto_promote_after=self.keyword_auto_promote_after,
+            max_keywords=self.keyword_max,
+        )
+        result.keyword_candidates += len(outcome.get("candidates", []))
+        result.keywords_promoted += len(outcome.get("promoted", []))
+
     # ── 写入前比对：归一化去重 + 同 profile 冲突仲裁 ──────────────
 
     async def _write_candidate(
@@ -431,6 +523,9 @@ class MemoryGate:
             hit = max(dupes, key=lambda r: (r.confidence, r.evidence_count, r.id or 0))
             if hit.id is not None:
                 await self.backend.update_evidence_by_id(hit.id)
+                # 重复命中同样累加候选词（seen_count +1；达阈值才转正）——
+                # 否则「同一事实被反复提到」永远不会产生同义词。
+                await self._absorb_keywords(hit.id, candidate, result)
             result.duplicates += 1
             return "duplicate"
 
@@ -460,6 +555,7 @@ class MemoryGate:
             new_record.id = await self.backend.store(new_record)
             rows.append(new_record)
             result.stored += 1
+            await self._absorb_keywords(new_record.id, candidate, result)
             return "stored"
 
         result.conflicts += 1
@@ -476,6 +572,7 @@ class MemoryGate:
                 result.stored += 1
                 if not old_winner:
                     rows.append(new_record)
+                await self._absorb_keywords(new_record.id, candidate, result)
             if old_winner:
                 # 旧条胜（含平票）：新条落库后 archived + superseded_by=旧条 id
                 outcome = "superseded_by_old"
@@ -515,7 +612,7 @@ class MemoryGate:
             if not line:
                 continue
 
-            # 支持 | 分隔
+            # 支持 | 分隔；第 5 段 keywords 可选（旧 4 段输出照样解析）
             parts = [p.strip() for p in line.split("|")]
             if len(parts) < 4:
                 dropped += 1
@@ -535,11 +632,14 @@ class MemoryGate:
                 dropped += 1
                 continue
 
+            keywords = parse_keywords_segment(parts[4]) if len(parts) >= 5 else []
+
             candidates.append(GateCandidate(
                 predicate=predicate,
                 object=obj,
                 category=category,
                 confidence=confidence,
+                keywords=keywords,
             ))
 
         return candidates, dropped
