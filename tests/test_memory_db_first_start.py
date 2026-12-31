@@ -36,6 +36,7 @@ from shepherd.memory.shared import SharedMemoryManager
 from shepherd.memory_backend import ImprintBackend
 from shepherd.migration_runner import (
     MEMORY_SCHEMA_MAX,
+    Migration,
     MigrationRunner,
     bootstrap_memory_db,
 )
@@ -63,6 +64,14 @@ REQUIRED_TABLES = (
     "learning_events",
     "context_signals",
     "capability_matrix",
+    # 0.9.0 M1（迁移 077 + `_init_db` 运行期同构自愈）：Fact Store 旁表。
+    "memories_fts",
+    "memory_entities",
+    "memory_entity_aliases",
+    "memory_entity_links",
+    "memory_links",
+    "memory_feedback",
+    "memory_keyword_candidates",
 )
 
 
@@ -306,14 +315,29 @@ class TestBootstrapLock:
 
 
 def _tables_created_above_baseline() -> set[str]:
-    """016+ 的迁移文件建出来的表 —— 它们归 runtime.db / flow.db，首启不该建。"""
+    """016+ 的**别的载体**迁移文件建出来的表 —— 它们归 runtime.db / flow.db，首启不该建。
+
+    文件头声明 ``-- carrier-db: memory`` 的**不算**：那是 memory 载体自己的迁移
+    （0.9.0 M1 的 ``077``），载体判据见 ``migration_runner._db_carrier`` / ADR 2026-11-26。
+    它们的表由 ``ImprintBackend._init_db()`` 的运行期自愈建进 memory.db（账本停在基线
+    015 的老库与新装库同构），不是「别的载体的对象漏进了 memory.db」。
+    """
     pattern = re.compile(
         r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[A-Za-z_][\w$]*)",
         re.IGNORECASE,
     )
     names: set[str] = set()
     for path in sorted((_SRC / "migrations").glob("*.sql")):
-        if int(path.name[:3]) <= MEMORY_SCHEMA_MAX:
+        version = int(path.name[:3])
+        if version <= MEMORY_SCHEMA_MAX:
+            continue
+        migration = Migration(
+            version=version,
+            name=path.stem.split("_", 1)[1],
+            path=str(path),
+            description=path.stem,
+        )
+        if MigrationRunner._declared_carrier(migration) == "memory":
             continue
         names.update(pattern.findall(path.read_text(encoding="utf-8")))
     return names
@@ -392,7 +416,9 @@ def test_014_tables_have_no_self_heal_writer(table):
 
 # ── 新装 vs 生产副本：表集合关系 ────────────────────────────────
 
-_REAL_TABLE_SANITIZER = ("memory_archive_fts", "sqlite_sequence")
+#: 比较「承载对象」时排除的派生表前缀：FTS5 虚拟表与它的影子表（索引实现细节，由触发器
+#: 维护，不是独立承载对象）以及 SQLite 自己的序列表。
+_DERIVED_TABLE_PREFIXES = ("memory_archive_fts", "memories_fts", "sqlite_")
 
 
 def _readonly_tables(path: Path) -> set[str]:
@@ -402,9 +428,37 @@ def _readonly_tables(path: Path) -> set[str]:
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     finally:
         conn.close()
-    return {t for t in names if not t.startswith(_REAL_TABLE_SANITIZER[0])} - {
-        _REAL_TABLE_SANITIZER[1]
-    }
+    return {t for t in names if not t.startswith(_DERIVED_TABLE_PREFIXES)}
+
+
+_CREATE_TABLE_RE = re.compile(
+    r"CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[A-Za-z_][\w$]*)",
+    re.IGNORECASE,
+)
+
+
+def _memory_carrier_tables() -> set[str]:
+    """**memory 载体自己有权建**的表：``_init_db`` 自愈 DDL + ``carrier-db: memory`` 迁移。
+
+    与「别的载体的表漏进 memory.db」互为镜像 —— 只有这两个来源的表才允许出现在
+    memory.db 里。生产 ``memory.db`` 的账本停在载体基线 015，新载体迁移（0.9.0 M1 的
+    077）的表由运行期自愈补上，所以「新装已有、本机生产库还没有」是预期过渡态。
+    """
+    names: set[str] = set(
+        _CREATE_TABLE_RE.findall((_SRC / "memory_backend.py").read_text(encoding="utf-8"))
+    )
+    for path in sorted((_SRC / "migrations").glob("*.sql")):
+        version = int(path.name[:3])
+        migration = Migration(
+            version=version,
+            name=path.stem.split("_", 1)[1],
+            path=str(path),
+            description=path.stem,
+        )
+        if MigrationRunner._declared_carrier(migration) == "memory":
+            names.update(_CREATE_TABLE_RE.findall(path.read_text(encoding="utf-8")))
+    return names
+
 
 
 def _production_carriers() -> dict[str, set[str]] | None:
@@ -455,13 +509,22 @@ class TestFreshVsProductionShape:
         fresh = self._fresh(tmp_path)
 
         known: set[str] = set().union(*carriers.values())
+        writers = _memory_carrier_tables()
         orphans = sorted(fresh - known)
-        assert orphans == [], f"新装建出了生产任何载体都没有的表: {orphans}"
+        # 「凭空」= 任何载体都没有、memory 载体自己也没有 DDL 写手的表。有写手的新表
+        # （0.9.0 M1 的 077 + `_init_db` 自愈）是**预期过渡态**：生产 memory.db 的账本
+        # 停在载体基线 015，要等 0.9.0 代码在它上面跑一次自愈才会出现这批表。
+        unexplained = [t for t in orphans if t not in writers]
+        assert unexplained == [], (
+            "新装建出了任何载体都没有、memory 载体也没有 DDL 写手的表: "
+            f"{unexplained}"
+        )
 
-        # 差异逐张标注载体归属，失败信息/报告都能直接读
+        # 差异逐张标注载体归属（有 memory 载体写手的新表单独归类，不参与载体归属判定）
+        pending_new = {t for t in orphans if t in writers}
         owner = {
             t: [name for name, tables in carriers.items() if t in tables]
-            for t in sorted(fresh - carriers["memory"])
+            for t in sorted(fresh - carriers["memory"] - pending_new)
         }
         assert all(owner.values()), f"有表在任何载体里都找不到归属: {owner}"
 

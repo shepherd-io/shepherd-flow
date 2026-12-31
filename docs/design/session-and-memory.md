@@ -446,15 +446,19 @@ Today: 2026-12-27 (Sun) · Asia/Shanghai (UTC+08:00)
 ### 4.9 库结构首启（memory.db bootstrap）
 
 `memory.db` 的表有两个来源：**版本化迁移**（`src/shepherd/migrations/`，新鲜安装的权威）与
-**幂等自愈 DDL**（`ImprintBackend._init_db()` 只兜 `memories` / `memory_archive`，
-`learning/skill_candidates.py` 只兜 `skill_candidates`）。014 的 `shared_memories` /
-`memory_cursors` **没有自愈建表 DDL**，只能由迁移建出来 —— 所以容器启动 / 源码直跑 / 灾备
-重建这类「没有人先跑迁移」的路径，以前会运行期 `no such table`。
+**幂等自愈 DDL**（`ImprintBackend._init_db()` 兜 `memories` / `memory_archive`，以及 0.9.0 M1
+起由 `_ensure_memory_fact_store()` 同口径兜 Fact Store 的 6 张旁表 + `memories_fts` + 三只
+同步触发器；`learning/skill_candidates.py` 只兜 `skill_candidates`）。014 的
+`shared_memories` / `memory_cursors` **没有自愈建表 DDL**，只能由迁移建出来 —— 所以容器启动 /
+源码直跑 / 灾备重建这类「没有人先跑迁移」的路径，以前会运行期 `no such table`。
 
 **建表 vs 补列（两者纪律不同）**：
 
-- **建表**只有 `migrations/014` 一个写手（`tests/test_memory_db_first_start.py` 会抓
-  「运行时再补第三个 schema 写手」，口径不变）；
+- **建表**的写手只有两类，判据在 `tests/test_memory_db_first_start.py`（「别的载体的表漏进
+  memory.db」立刻抓）：memory 载体自己的迁移（`carrier-db: memory` —— 014 建 `shared_memories` /
+  `memory_cursors`，0.9.0 M1 的 077 建 Fact Store 旁表 / `memories_fts` / 触发器）与
+  `_init_db()` 的自愈 DDL。**新增载体迁移必须同构一份自愈 DDL**：生产库账本停在 015，运行期
+  永不重跑 016+（§4.9 上文），只有自愈能让老库长出同一套表 / 列（076 的 `origin`、077 的三列）；
 - **补列**走幂等自愈：`memory_cursors.last_read_id`（§4.7.1 的 keyset 游标）是后加的，
   生产库账本已过 014 ⇒ 运行期**不会**重跑 014 ⇒ 由
   `src/shepherd/memory/cursor.py::UnreadCursor._ensure_keyset_column` 在首次连接时补
@@ -493,6 +497,13 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 挂在 `sessions` 上）。运行期不猜结构归属；要升级走 doctor / install 的显式路径。
 同理运行期也**不再刷**「17 条未应用」这类 WARN：016+ 不是「生产库落后」，而是**归属
 不同** —— 噪音会让人误判库状态。
+
+**0.9.0 M1（迁移 077）的形态**：`memories` 加三列（`keywords` / `trust_score` / `expires_at`）+
+6 张 Fact Store 旁表 + `memories_fts`（FTS5，`content='memories'`）+ `memories_ai` / `memories_ad` /
+`memories_au` 三只同步触发器，细节见
+[memory-retrieval-governance.md](memory-retrieval-governance.md) §2.5.1 / §7.7。运行期由
+`_ensure_memory_fact_store()` 逐句同构自愈（`rebuild` 只在 `memories_fts` 本次新建时执行 ——
+老库已有存量行，每次构造 backend 都扫全表不可接受）。
 
 **并发**：两个进程同时首启会都读到「没有账本」⇒ 一起从 001 跑。因此整个首启在
 `<db>.migrate.lock` 的 `flock` 内完成（独立锁文件，不锁 db 本体；锁随 fd 关闭由内核

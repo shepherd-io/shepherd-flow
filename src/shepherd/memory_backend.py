@@ -375,6 +375,122 @@ class MemoryBackend(ABC):
 
 
 # ═══════════════════════════════════════════════
+# 0.9.0 M1 · memory 载体 · 事实检索 / Fact Store 基础结构
+# ═══════════════════════════════════════════════
+#
+# 与 ``src/shepherd/migrations/077_memory_fact_store.sql`` **逐句同构**：
+# 迁移文件是「新装 / 测试」的权威，本组常量是「已有账本（生产 memory.db 停在载体基线
+# 015，运行期不回跑 016+）」的幂等自愈副本。两处 DDL 出现分叉时以迁移文件为准，
+# ``tests/test_memory_fact_store_schema.py`` 逐句比对两处文本（改一处必须改两处）。
+#
+# Design: docs/design/memory-retrieval-governance.md §2.5.1、§3.5。
+
+#: ``memories`` 上后加的三列 —— ``(列名, ADD COLUMN 片段)``，顺序即迁移里的顺序。
+#: keywords：检索词（空格分隔）；trust_score：反馈信任分（与 confidence 原义分离）；
+#: expires_at：ISO-8601 过期时间（NULL = 不过期）。
+MEMORY_FACT_STORE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("keywords", "keywords TEXT NOT NULL DEFAULT ''"),
+    ("trust_score", "trust_score REAL NOT NULL DEFAULT 0.5"),
+    ("expires_at", "expires_at TEXT"),
+)
+
+#: Fact Store 旁表 + 索引 + ``memories_fts`` 虚拟表与三只同步触发器。
+#: **不含** ``INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')`` —— 重建只在
+#: 「虚拟表是本次新建的」时做（见 :meth:`ImprintBackend._ensure_memory_fact_store`），
+#: 否则每次构造 backend 都要扫一遍整张 ``memories``。
+MEMORY_FACT_STORE_DDL: tuple[str, ...] = (
+    # ── 实体（profile 内命名空间；唯一键按 (agent_profile, …) 复合，不跨 profile 合并）──
+    """CREATE TABLE IF NOT EXISTS memory_entities (
+    entity_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_profile   TEXT NOT NULL DEFAULT '',
+    canonical_name  TEXT NOT NULL,
+    norm_name       TEXT NOT NULL,
+    kind            TEXT NOT NULL DEFAULT 'thing',
+    created_at      TEXT DEFAULT (datetime('now', 'localtime')),
+    updated_at      TEXT DEFAULT (datetime('now', 'localtime'))
+)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS idx_me_profile_norm
+    ON memory_entities(agent_profile, norm_name)""",
+    """CREATE TABLE IF NOT EXISTS memory_entity_aliases (
+    entity_id     INTEGER NOT NULL,
+    alias         TEXT NOT NULL,
+    norm_alias    TEXT NOT NULL,
+    agent_profile TEXT NOT NULL DEFAULT '',
+    created_at    TEXT DEFAULT (datetime('now', 'localtime')),
+    PRIMARY KEY (entity_id, norm_alias)
+)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS idx_mea_profile_norm
+    ON memory_entity_aliases(agent_profile, norm_alias)""",
+    """CREATE TABLE IF NOT EXISTS memory_entity_links (
+    memory_id INTEGER NOT NULL,
+    entity_id INTEGER NOT NULL,
+    relation  TEXT NOT NULL DEFAULT 'about',
+    PRIMARY KEY (memory_id, entity_id)
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_mel_entity ON memory_entity_links(entity_id)",
+    # ── 事实关系边（Fact Store 的 related 与 #538 的 lineage 共用）──
+    """CREATE TABLE IF NOT EXISTS memory_links (
+    child_id   INTEGER NOT NULL,
+    parent_id  INTEGER NOT NULL,
+    relation   TEXT NOT NULL CHECK (
+        relation IN ('derived_from', 'supersedes', 'contradicts', 'relates_to')
+    ),
+    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+    PRIMARY KEY (child_id, parent_id, relation)
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_ml_parent ON memory_links(parent_id)",
+    # ── 反馈（每次反馈留一行；trust_score 由同一事务更新）──
+    """CREATE TABLE IF NOT EXISTS memory_feedback (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id     INTEGER NOT NULL,
+    actor_profile TEXT NOT NULL DEFAULT '',
+    actor_kind    TEXT NOT NULL DEFAULT '',
+    helpful       INTEGER NOT NULL DEFAULT 0,
+    reason        TEXT NOT NULL DEFAULT '',
+    created_at    TEXT DEFAULT (datetime('now', 'localtime'))
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_mfb_memory ON memory_feedback(memory_id)",
+    # ── 关键词观察层（候选未转正不进 memories.keywords，也不进 FTS）──
+    """CREATE TABLE IF NOT EXISTS memory_keyword_candidates (
+    memory_id     INTEGER NOT NULL,
+    term          TEXT NOT NULL,
+    term_norm     TEXT NOT NULL,
+    seen_count    INTEGER NOT NULL DEFAULT 1,
+    source        TEXT NOT NULL DEFAULT 'imprint' CHECK (source IN ('imprint', 'explicit')),
+    promoted      INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT DEFAULT (datetime('now', 'localtime')),
+    last_seen_at  TEXT DEFAULT (datetime('now', 'localtime')),
+    PRIMARY KEY (memory_id, term_norm)
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_mkc_term ON memory_keyword_candidates(term_norm)",
+    # ── 全文检索索引（外部内容表，rowid = memories.id）──
+    """CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    predicate, object, keywords, category, agent_profile,
+    content='memories',
+    content_rowid='id'
+)""",
+    # 触发器：与 memory_archive_fts（015）同款，另补 au（UPDATE 先删旧值再插新值）
+    """CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, predicate, object, keywords, category, agent_profile)
+    VALUES (new.id, new.predicate, new.object, new.keywords, new.category, new.agent_profile);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, predicate, object, keywords, category, agent_profile)
+    VALUES ('delete', old.id, old.predicate, old.object, old.keywords, old.category, old.agent_profile);
+END""",
+    """CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, predicate, object, keywords, category, agent_profile)
+    VALUES ('delete', old.id, old.predicate, old.object, old.keywords, old.category, old.agent_profile);
+    INSERT INTO memories_fts(rowid, predicate, object, keywords, category, agent_profile)
+    VALUES (new.id, new.predicate, new.object, new.keywords, new.category, new.agent_profile);
+END""",
+)
+
+#: 索引重建语句：**只在** ``memories_fts`` 本次新建时执行（老库里已有存量行 ⇒ 索引为空）。
+MEMORY_FTS_REBUILD_SQL = "INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')"
+
+
+# ═══════════════════════════════════════════════
 # SQLite implementation
 # ═══════════════════════════════════════════════
 
@@ -426,6 +542,10 @@ class ImprintBackend(MemoryBackend):
                     confirmed_at    TEXT,
                     is_shared       INTEGER DEFAULT 0,
                     challenged      INTEGER DEFAULT 0,
+                    -- 0.9.0 M1（迁移 077 同构）：检索词 / 反馈信任分 / 过期时间
+                    keywords        TEXT NOT NULL DEFAULT '',
+                    trust_score     REAL NOT NULL DEFAULT 0.5,
+                    expires_at      TEXT,
                     created_at      TEXT DEFAULT (datetime('now', 'localtime')),
                     updated_at      TEXT DEFAULT (datetime('now', 'localtime'))
                 )
@@ -504,7 +624,39 @@ class ImprintBackend(MemoryBackend):
             self._ensure_index(
                 conn, "idx_ma_user", "memory_archive", ("user_id", "archived_at")
             )
+            # ── 0.9.0 M1：memories 三列 + memories_fts + 六张旁表（迁移 077 的运行期同构）──
+            self._ensure_memory_fact_store(conn)
             conn.commit()
+
+    def _ensure_memory_fact_store(self, conn: sqlite3.Connection) -> None:
+        """0.9.0 M1 · 事实检索 / Fact Store 基础结构（迁移 077 的幂等自愈副本）。
+
+        生产 ``memory.db`` 的账本停在载体基线 015，运行期**不回跑** 016+ ⇒ 新列与新表
+        只能由这里按实际库状态补齐；新装库同样走这里（``bootstrap_memory_db`` 只建到
+        015）。三条纪律：
+
+        1. **补列按 ``PRAGMA table_info`` 判列**（与 076 的 ``origin`` 同口径）：列已在
+           就跳过，``ALTER TABLE … ADD COLUMN`` 只跑一次；
+        2. **建表 / 索引 / 触发器 / 虚拟表一律 ``IF NOT EXISTS``**，DDL 文本与迁移 077
+           逐句一致（``MEMORY_FACT_STORE_DDL``，改一处要改两处）；
+        3. **索引重建只在 ``memories_fts`` 本次新建时做**：账本停在 015 的老库里已有存量
+           行，新建的外部内容表索引是空的 ⇒ 必须 ``rebuild`` 一次；否则每次构造
+           backend 都要扫一遍整张 ``memories``（无谓开销）。
+        """
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+        for column, ddl in MEMORY_FACT_STORE_COLUMNS:
+            if column not in columns:
+                conn.execute(f"ALTER TABLE memories ADD COLUMN {ddl}")
+        fts_existed = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'"
+            ).fetchone()
+            is not None
+        )
+        for statement in MEMORY_FACT_STORE_DDL:
+            conn.execute(statement)
+        if not fts_existed:
+            conn.execute(MEMORY_FTS_REBUILD_SQL)
 
     @staticmethod
     def _ensure_index(

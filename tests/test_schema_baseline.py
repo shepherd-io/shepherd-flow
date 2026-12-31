@@ -119,7 +119,11 @@ def test_min_supported_schema_is_043_and_not_above_latest():
     # ⚠️ 契约变更（0.8.3 · #537 M1 · 迁移 076）：076_user_profiles_origin.sql 为
     # `user_profiles` 加 origin（builder | legacy | manual，默认 legacy = 老行只读）；
     # 纯加列、零回填、零新表 ⇒ latest 75 → 76。基线 MIN_SUPPORTED 不动（仍 043）。
-    assert latest == 76  # 076_user_profiles_origin.sql
+    # ⚠️ 契约变更（0.9.0 · M1 · 迁移 077）：077_memory_fact_store.sql（carrier-db:
+    # memory）为 `memories` 加 keywords / trust_score / expires_at，并新建 6 张 Fact Store
+    # 旁表 + `memories_fts`（FTS5，content='memories'）+ ai/ad/au 三只触发器和相关索引；
+    # 纯加列 / 加表、零回填 ⇒ latest 76 → 77。基线 MIN_SUPPORTED 不动（仍 043）。
+    assert latest == 77  # 077_memory_fact_store.sql
 
 
 def test_snapshot_headers_match_tags_and_baseline():
