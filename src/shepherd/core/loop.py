@@ -493,6 +493,44 @@ def _register_memory_search(
     registry.register(create_memory_search_tool(default_backend_getter("memory-search"), caller))
 
 
+# ── 按调用者归属的 Fact Store 工具 · Caller-bound fact store ─────────────
+# 与 ``memory_search`` 同一族：**每个 Profile 都有**（收窄的是可见边界不是有无），
+# 归属必须在装配处绑定（模型不能指定 ``agent_profile``）。只读与安全写按**动作级**
+# 策略区分（``tools/fact_store.py::declare``），不新增权限档。
+# 🔴 懒 import + ``conditional=True``：声明与注册压进同一个动作，避免漂移告警。
+# 🔴 后端 getter 与 ``remember`` / ``memory_search`` **同一份**（``_memory_backend``）。
+def _register_fact_store(
+    registry: ToolRegistry,
+    *,
+    profile: str | None = None,
+    allowlist: list[str] | None = None,
+) -> None:
+    """装上按调用者归属的 ``fact_store`` · Register the caller-bound tool.
+
+    Args:
+        registry: 正在装配的注册表（原地加装）。
+        profile: 调用者归属 —— 可见边界 = 本 profile own + shared long_term；空 ⇒ 不装。
+        allowlist: ``capabilities.allowed_tools`` 的解析结果（``None`` = 不限制）。
+            给了名单而名单里没有 ``fact_store`` ⇒ 不装（与 memory_search 同一条）。
+    """
+    if allowlist is not None and "fact_store" not in allowlist:
+        return
+
+    caller = str(profile or "").strip()
+    if not caller:
+        # 没有归属 ⇒ 可见边界无从判定（宁缺勿错，且吭声）
+        print(
+            "[fact-store] ⚠️ 本次装配没有归属 Profile（profile=空）——"
+            " 本进程不装 fact_store（可见边界不可定）",
+            file=sys.stderr, flush=True,
+        )
+        return
+
+    from ..tools.fact_store import create_fact_store_tool, default_backend_getter
+
+    registry.register(create_fact_store_tool(default_backend_getter(), caller))
+
+
 def resolve_allowed_tools(config: dict[str, Any]) -> list[str] | None:
     """解析 Profile 的工具白名单 · Resolve ``capabilities.allowed_tools``.
 
@@ -716,6 +754,9 @@ def _apply_tool_visibility(
         registry, config, profile=profile, allowlist=visibility.legacy_names()
     )
     _register_memory_search(
+        registry, profile=profile, allowlist=visibility.legacy_names()
+    )
+    _register_fact_store(
         registry, profile=profile, allowlist=visibility.legacy_names()
     )
 
