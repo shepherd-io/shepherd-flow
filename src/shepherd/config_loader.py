@@ -401,6 +401,19 @@ DEFAULT_CONFIG: dict = {
             "group_user": 3,
             "group_agent": 3,
         },
+        # ── 事实关键词双通道 · Fact keywords dual channel（0.9.0 M2）──
+        # 依据：docs/design/memory-retrieval-governance.md §二·补 / §7.8。
+        # 观察层（memory_keyword_candidates）与显式确认（remember keywords / fact_store
+        # keywords）共用这一组上限：
+        #   · auto_promote_after：同一候选词要被刻印看到多少次才转正进 memories.keywords
+        #     （默认 2 —— 一次出现的词会污染检索，观察两遍再收）；
+        #   · max：一条记忆最多几个已确认关键词（默认 12，显式 hard cap 与自动转正共用）。
+        # 🔴 默认值**只写在这里**（单一真源）—— 消费方 memory_backend 经
+        #    keyword_policy_defaults() 取、MemoryGate.from_profile_config 读 profile 合并值。
+        "keywords": {
+            "auto_promote_after": 2,
+            "max": 12,
+        },
         # ── 用户画像 · User profile（#537 M1）──
         # 依据：docs/design/session-and-memory.md §4.8。
         # 周整理（MemoryCurator）在记忆整理之后跑一个画像阶段：为「本周有变化的

@@ -16,10 +16,10 @@ import json as _json
 import os
 import sqlite3
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 
 # ═══════════════════════════════════════════════
@@ -56,6 +56,189 @@ def norm(text: Optional[str]) -> str:
     return " ".join((text or "").split()).casefold()
 
 
+# ═══════════════════════════════════════════════
+# 0.9.0 M2 · 关键词 / 实体 / 过期时间的校验与归一化
+# ═══════════════════════════════════════════════
+#
+# Design: docs/design/memory-retrieval-governance.md §7.8（事实关键词双通道 / expires_at）。写入层（``ImprintBackend``）与
+# 两条入口（``remember`` 显式 / ``MemoryGate`` 刻印）共用这里的**唯一**校验与归一化实现。
+
+#: 单个关键词的字符上限（设计：单个 ≤64 字符）· Max chars of one keyword term.
+KEYWORD_MAX_CHARS = 64
+
+#: 单个实体名的字符上限 · Max chars of one entity name.
+ENTITY_MAX_CHARS = 100
+
+#: 单次显式写入的实体条数上限 · Max entities per explicit write.
+ENTITY_MAX_COUNT = 12
+
+
+def keyword_policy_defaults() -> tuple[int, int]:
+    """关键词策略的**代码默认值**：``(auto_promote_after, max)``。
+
+    🔴 单一真源 = ``config_loader.DEFAULT_CONFIG['memory']['keywords']`` —— 本函数不在
+    这里另写数字，只负责取（函数内 import：本模块顶层不引 shepherd 包内模块，避免导入环）。
+    """
+    from .config_loader import DEFAULT_CONFIG
+
+    block = ((DEFAULT_CONFIG.get("memory") or {}).get("keywords") or {})
+    return int(block.get("auto_promote_after", 2)), int(block.get("max", 12))
+
+
+def parse_keywords(text: Optional[str]) -> list[str]:
+    """``memories.keywords`` 列（空格分隔）→ 词表 · Parse the space-separated column."""
+    return [term for term in (text or "").split() if term]
+
+
+def _coerce_keyword_term(raw: Any) -> Optional[str]:
+    """单个关键词的**宽松**归一化（非法返回 ``None``，由调用方决定丢还是拒）。
+
+    合法 = 非空字符串、去空白后 ≤ :data:`KEYWORD_MAX_CHARS`、**不含空白**（列是空格分隔
+    词表：带空格的词存进去会被读回成两个词，静默变形 ⇒ 一律不认）。
+    """
+    if not isinstance(raw, str):
+        return None
+    term = raw.strip()
+    if not term or len(term) > KEYWORD_MAX_CHARS:
+        return None
+    if any(ch.isspace() for ch in term):
+        return None
+    return term
+
+
+def normalize_keywords(
+    terms: Optional[Iterable[Any]], *, limit: Optional[int] = None,
+) -> list[str]:
+    """宽松归一化：丢弃非法项，去重（按 ``norm``，忽略大小写），保留首次出现的原文形态。
+
+    用于**观测**路径（刻印 LLM 输出的第 5 段 / 已有列读回）：一个坏词不该让整条候选作废。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in terms or ():
+        term = _coerce_keyword_term(raw)
+        if term is None:
+            continue
+        key = norm(term)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(term)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
+def validate_keywords(
+    terms: Any, *, max_keywords: Optional[int] = None,
+) -> list[str]:
+    """显式 ``keywords`` 参数校验 —— **非法直接拒绝**（``ValueError``），不静默夹取。
+
+    规则（设计 §二·补）：必须是字符串列表、每项非空且 ≤ :data:`KEYWORD_MAX_CHARS`、
+    不含空白、按 ``norm`` 去重后 1–``max_keywords``（缺省 = ``memory.keywords.max``）个。
+    """
+    if not isinstance(terms, (list, tuple)):
+        raise ValueError("keywords 必须是字符串列表 · must be a list of strings")
+    if max_keywords is None:
+        max_keywords = keyword_policy_defaults()[1]
+    limit = max(1, int(max_keywords))
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in terms:
+        if not isinstance(raw, str):
+            raise ValueError(f"keywords 每项必须是字符串，得到 {raw!r}")
+        term = raw.strip()
+        if not term:
+            raise ValueError("keywords 不能有空项 · empty keyword")
+        if len(term) > KEYWORD_MAX_CHARS:
+            raise ValueError(
+                f"关键词过长（{len(term)} > {KEYWORD_MAX_CHARS} 字符）: {term[:24]!r}…"
+            )
+        if any(ch.isspace() for ch in term):
+            raise ValueError(
+                f"关键词不能含空白（存储为空格分隔词表）: {term!r}"
+            )
+        key = norm(term)
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(term)
+    if not cleaned:
+        raise ValueError("keywords 至少 1 个 · at least one keyword required")
+    if len(cleaned) > limit:
+        raise ValueError(
+            f"keywords 最多 {limit} 个，得到 {len(cleaned)} 个 · too many keywords"
+        )
+    return cleaned
+
+
+def normalize_entities(terms: Optional[Iterable[Any]]) -> list[str]:
+    """宽松归一化实体名：折叠空白、去重（``norm``），保留首次出现的形态。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in terms or ():
+        if not isinstance(raw, str):
+            continue
+        name = " ".join(raw.split())
+        if not name or len(name) > ENTITY_MAX_CHARS:
+            continue
+        key = norm(name)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+    return out
+
+
+def validate_entities(
+    terms: Any, *, max_count: int = ENTITY_MAX_COUNT,
+) -> list[str]:
+    """显式 ``entities`` 参数校验 —— 非法直接拒绝（``ValueError``）。"""
+    if not isinstance(terms, (list, tuple)):
+        raise ValueError("entities 必须是字符串列表 · must be a list of strings")
+    cleaned = normalize_entities(terms)
+    if not cleaned:
+        raise ValueError("entities 至少 1 个非空名称 · at least one entity required")
+    if len(cleaned) > max_count:
+        raise ValueError(
+            f"entities 最多 {max_count} 个，得到 {len(cleaned)} 个 · too many entities"
+        )
+    return cleaned
+
+
+def normalize_expires_at(raw: Any, *, now: Optional[datetime] = None) -> str:
+    """校验并归一化 ``expires_at`` —— 入参必须 ISO-8601 且**晚于当前时间**。
+
+    非法直接拒绝（``ValueError``），不夹取（与 ``confidence`` 越界同风格）。
+    返回值统一写成**本地时间** ``%Y-%m-%d %H:%M:%S``：与库内其余时间列同格式，
+    ``expires_at`` 的到期判定（sweep）用 ``expires_at <= datetime('now','localtime')``
+    字符串比较 —— 带 ``T`` / 时区偏移的 ISO 串在这种比较下会错序，所以落库前归一化。
+    """
+    if not isinstance(raw, str):
+        raise ValueError(f"expires_at 必须是 ISO-8601 字符串，得到 {raw!r}")
+    text = raw.strip()
+    if not text:
+        raise ValueError("expires_at 不能为空串 · empty expires_at")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(
+            f"expires_at 不是合法的 ISO-8601 时间: {raw!r}"
+        ) from None
+    current = now or datetime.now().astimezone()
+    tz = current.tzinfo
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=tz)
+    else:
+        parsed = parsed.astimezone(tz)
+    if parsed <= current:
+        raise ValueError(
+            "expires_at 必须晚于当前时间"
+            f"（{current.strftime('%Y-%m-%d %H:%M:%S')}）: {raw!r}"
+        )
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
 @dataclass
 class MemoryRecord:
     """单条记忆记录 — 三层记忆模型 v1.2。"""
@@ -86,6 +269,13 @@ class MemoryRecord:
     id: Optional[int] = None
     created_at: str = ""
     updated_at: str = ""
+    # ── 0.9.0 M2（迁移 077 的三列；默认值兼容旧调用）· Fact store columns ──
+    # keywords：已确认的检索词（空格分隔词表，见 ``parse_keywords``）；
+    # trust_score：反馈信任分（与 ``confidence`` 原义分离，不许互相顶替）；
+    # expires_at：过期时间（本地时间 "%Y-%m-%d %H:%M:%S"；None = 不过期）。
+    keywords: str = ""
+    trust_score: float = 0.5
+    expires_at: Optional[str] = None
 
 
 @dataclass
@@ -107,7 +297,12 @@ class MemoryBackend(ABC):
 
     @abstractmethod
     async def store(self, record: MemoryRecord) -> int:
-        """存储记忆。返回 id。"""
+        """存储记忆。返回 id。
+
+        0.9.0 M2 起同时落三列：``keywords``（空格分隔已确认检索词）、``trust_score``
+        （反馈信任分，默认 0.5）、``expires_at``（过期时间，默认 ``None`` = 不过期）。
+        三者都有默认值 ⇒ **不传这三列的旧调用照常工作**。
+        """
         ...
 
     @abstractmethod
@@ -372,6 +567,61 @@ class MemoryBackend(ABC):
         ``limit=None`` ⇒ 不截断。返回按 confidence / updated_at 降序。
         """
         ...
+
+    # ── 0.9.0 M2 · 关键词观察层 / 显式确认 / 关系边 / 实体（非抽象，旧实现可不动）──
+
+    async def record_keyword_candidates(
+        self,
+        memory_id: int,
+        terms: Sequence[str],
+        *,
+        source: str = "imprint",
+        auto_promote_after: Optional[int] = None,
+        max_keywords: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """刻印观察：候选词 upsert 进 ``memory_keyword_candidates``（``seen_count`` 累加），
+        达 ``auto_promote_after`` 且未超 ``max_keywords`` 时转正进 ``memories.keywords``。
+
+        返回 ``{"keywords": [...], "promoted": [...], "candidates": [...]}``。
+        """
+        raise NotImplementedError
+
+    async def confirm_explicit_keywords(
+        self,
+        memory_id: int,
+        *,
+        add: Sequence[str] = (),
+        remove: Sequence[str] = (),
+        max_keywords: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """显式确认 / 删除关键词：立即改写 ``memories.keywords``，候选行标
+        ``source='explicit'`` + ``promoted=1``（删除后 ``promoted=0``，行保留）。
+
+        返回 ``{"keywords": [...], "added": [...], "removed": [...], "rejected": [...]}``。
+        """
+        raise NotImplementedError
+
+    async def list_keyword_candidates(
+        self, memory_id: int, *, promoted: Optional[bool] = None,
+    ) -> list[dict[str, Any]]:
+        """读该记忆的关键词候选行（可按 promoted 过滤）。"""
+        raise NotImplementedError
+
+    async def add_memory_link(
+        self, child_id: int, parent_id: int, relation: str,
+    ) -> bool:
+        """写一条 ``memory_links`` 边（child → parent）；拒绝自环与成环。幂等。"""
+        raise NotImplementedError
+
+    async def link_memory_entities(
+        self,
+        memory_id: int,
+        entities: Sequence[str],
+        agent_profile: str,
+        relation: str = "about",
+    ) -> list[str]:
+        """解析 / 创建本 profile 的实体并写 ``memory_entity_links``。返回实体规范名列表。"""
+        raise NotImplementedError
 
 
 # ═══════════════════════════════════════════════
@@ -721,6 +971,12 @@ class ImprintBackend(MemoryBackend):
             challenged=bool(d.get("challenged", 0)),
             created_at=d.get("created_at", ""),
             updated_at=d.get("updated_at", ""),
+            # 0.9.0 M2：三列（旧库缺列时按默认值回落）
+            keywords=d.get("keywords") or "",
+            trust_score=(
+                0.5 if d.get("trust_score") is None else float(d["trust_score"])
+            ),
+            expires_at=d.get("expires_at"),
         )
 
     @staticmethod
@@ -748,7 +1004,11 @@ class ImprintBackend(MemoryBackend):
                 raise
 
     async def store(self, record: MemoryRecord) -> int:
-        """INSERT INTO memories。返回 id。写入后检查 short_term 配额（50 条上限）。"""
+        """INSERT INTO memories。返回 id。写入后检查 short_term 配额（50 条上限）。
+
+        0.9.0 M2：同时落 ``keywords`` / ``trust_score`` / ``expires_at``（``MemoryRecord``
+        的默认值 = 旧调用形态：``''`` / ``0.5`` / ``NULL``）。
+        """
         now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
         record_id = self._write_with_retry(
             """INSERT INTO memories
@@ -756,8 +1016,9 @@ class ImprintBackend(MemoryBackend):
                 predicate, object, confidence, source,
                 evidence_count, contradiction_flag, superseded_by, last_accessed,
                 tier, decay_started_at, decay_stopped_at, confirmed_by_user,
-                confirmed_at, is_shared, challenged)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                confirmed_at, is_shared, challenged,
+                keywords, trust_score, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 record.scope, record.user_id, record.agent_profile,
                 record.category, record.predicate, record.object,
@@ -772,6 +1033,9 @@ class ImprintBackend(MemoryBackend):
                 record.confirmed_at,
                 1 if record.is_shared else 0,
                 1 if record.challenged else 0,
+                record.keywords or "",
+                float(record.trust_score),
+                record.expires_at,
             ),
         )
 
@@ -1515,3 +1779,347 @@ class ImprintBackend(MemoryBackend):
         if limit is not None:
             hits = hits[:limit]
         return hits
+
+    # ═══════════════════════════════════════════════
+    # 0.9.0 M2 · 关键词双通道 / 关系边 / 实体（迁移 077 的旁表写手）
+    # ═══════════════════════════════════════════════
+
+    async def record_keyword_candidates(
+        self,
+        memory_id: int,
+        terms: Sequence[str],
+        *,
+        source: str = "imprint",
+        auto_promote_after: Optional[int] = None,
+        max_keywords: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """刻印观察层写入：候选 upsert + ``seen_count`` 累加 + 达阈值转正。
+
+        - 候选词先落 ``memory_keyword_candidates``（观察层，**不进 FTS**）：一次出现的词
+          直接进 ``memories.keywords`` 会污染检索 ⇒ 重复
+          ≥ ``memory.keywords.auto_promote_after``（默认 2）次才转正；
+        - 转正 = 合并进 ``memories.keywords``（空格分隔，上限 ``memory.keywords.max``
+          默认 12）+ 该候选行 ``promoted=1``；已在 ``memories.keywords`` 里的词直接标已转正；
+        - 上限满时后续词**留在观察层**（``promoted=0``），不丢、也不溢出；
+        - ``source='explicit'`` 的行不被刻印覆盖成 imprint（显式优先）。
+
+        返回 ``{"keywords": [...], "promoted": [...], "candidates": [...]}``。
+        """
+        default_after, default_max = keyword_policy_defaults()
+        threshold = max(
+            1, int(auto_promote_after if auto_promote_after is not None else default_after)
+        )
+        cap = max(1, int(max_keywords if max_keywords is not None else default_max))
+        batch = normalize_keywords(terms)
+        empty: dict[str, Any] = {"keywords": [], "promoted": [], "candidates": []}
+        if not batch:
+            return empty
+        if source not in ("imprint", "explicit"):
+            source = "imprint"
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT keywords FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+            if row is None:
+                return empty
+            confirmed = parse_keywords(row["keywords"])
+            confirmed_keys = {norm(t) for t in confirmed}
+            promoted: list[str] = []
+            candidates: list[dict[str, Any]] = []
+            changed = False
+            for term in batch:
+                key = norm(term)
+                conn.execute(
+                    """INSERT INTO memory_keyword_candidates
+                       (memory_id, term, term_norm, seen_count, source, promoted,
+                        first_seen_at, last_seen_at)
+                       VALUES (?, ?, ?, 1, ?, 0,
+                               datetime('now', 'localtime'), datetime('now', 'localtime'))
+                       ON CONFLICT(memory_id, term_norm) DO UPDATE SET
+                         seen_count = memory_keyword_candidates.seen_count + 1,
+                         term = excluded.term,
+                         source = CASE WHEN memory_keyword_candidates.source = 'explicit'
+                                       THEN 'explicit' ELSE excluded.source END,
+                         last_seen_at = datetime('now', 'localtime')""",
+                    (memory_id, term, key, source),
+                )
+                cand = conn.execute(
+                    "SELECT seen_count, promoted, source FROM memory_keyword_candidates "
+                    "WHERE memory_id = ? AND term_norm = ?",
+                    (memory_id, key),
+                ).fetchone()
+                seen_count = int(cand["seen_count"])
+                is_promoted = bool(cand["promoted"])
+                if not is_promoted:
+                    if key in confirmed_keys:
+                        is_promoted = True
+                    elif seen_count >= threshold and len(confirmed) < cap:
+                        confirmed.append(term)
+                        confirmed_keys.add(key)
+                        promoted.append(term)
+                        is_promoted = True
+                        changed = True
+                    if is_promoted:
+                        conn.execute(
+                            "UPDATE memory_keyword_candidates SET promoted = 1 "
+                            "WHERE memory_id = ? AND term_norm = ?",
+                            (memory_id, key),
+                        )
+                candidates.append({
+                    "term": term,
+                    "term_norm": key,
+                    "seen_count": seen_count,
+                    "source": cand["source"],
+                    "promoted": is_promoted,
+                })
+            if changed:
+                conn.execute(
+                    "UPDATE memories SET keywords = ?, "
+                    "updated_at = datetime('now', 'localtime') WHERE id = ?",
+                    (" ".join(confirmed), memory_id),
+                )
+            conn.commit()
+            return {"keywords": confirmed, "promoted": promoted, "candidates": candidates}
+
+    async def confirm_explicit_keywords(
+        self,
+        memory_id: int,
+        *,
+        add: Sequence[str] = (),
+        remove: Sequence[str] = (),
+        max_keywords: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """显式确认 / 删除关键词 —— 立即生效（不等观察阈值）。
+
+        - ``add``：写入 ``memories.keywords``（按 ``norm`` 去重）并 upsert 候选行为
+          ``source='explicit'`` + ``promoted=1``；已到上限 ⇒ 进 ``rejected``，不静默丢；
+        - ``remove``：从 ``memories.keywords`` 删除，候选行 ``promoted=0``（行保留，
+          ``seen_count`` 不归零 —— 「只增不减」）；
+        - 改 ``memories.keywords`` 会触发 ``memories_au``（FTS 随之更新）⇒ 显式词立刻可检索；
+        - 顺序：先 remove 后 add（同一个词两边都给 ⇒ 以 add 为准）。
+
+        返回 ``{"keywords": [...], "added": [...], "removed": [...], "rejected": [...]}``。
+        """
+        _, default_max = keyword_policy_defaults()
+        cap = max(1, int(max_keywords if max_keywords is not None else default_max))
+        to_add = normalize_keywords(add)
+        to_remove = normalize_keywords(remove)
+        empty: dict[str, Any] = {
+            "keywords": [], "added": [], "removed": [], "rejected": [],
+        }
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT keywords FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+            if row is None:
+                return empty
+            current = parse_keywords(row["keywords"])
+            index = {norm(t): i for i, t in enumerate(current)}
+            removed: list[str] = []
+            added: list[str] = []
+            rejected: list[str] = []
+            changed = False
+
+            for term in to_remove:
+                key = norm(term)
+                if key in index:
+                    removed.append(current[index[key]])
+                    current = [t for t in current if norm(t) != key]
+                    index = {norm(t): i for i, t in enumerate(current)}
+                    changed = True
+                conn.execute(
+                    """INSERT INTO memory_keyword_candidates
+                       (memory_id, term, term_norm, seen_count, source, promoted,
+                        first_seen_at, last_seen_at)
+                       VALUES (?, ?, ?, 0, 'explicit', 0,
+                               datetime('now', 'localtime'), datetime('now', 'localtime'))
+                       ON CONFLICT(memory_id, term_norm) DO UPDATE SET
+                         promoted = 0,
+                         last_seen_at = datetime('now', 'localtime')""",
+                    (memory_id, term, key),
+                )
+
+            for term in to_add:
+                key = norm(term)
+                already = key in index
+                if not already and len(current) >= cap:
+                    rejected.append(term)
+                    continue
+                if not already:
+                    current.append(term)
+                    index[key] = len(current) - 1
+                    changed = True
+                added.append(term)
+                conn.execute(
+                    """INSERT INTO memory_keyword_candidates
+                       (memory_id, term, term_norm, seen_count, source, promoted,
+                        first_seen_at, last_seen_at)
+                       VALUES (?, ?, ?, 1, 'explicit', 1,
+                               datetime('now', 'localtime'), datetime('now', 'localtime'))
+                       ON CONFLICT(memory_id, term_norm) DO UPDATE SET
+                         seen_count = memory_keyword_candidates.seen_count + 1,
+                         term = excluded.term,
+                         source = 'explicit',
+                         promoted = 1,
+                         last_seen_at = datetime('now', 'localtime')""",
+                    (memory_id, term, key),
+                )
+
+            if changed:
+                conn.execute(
+                    "UPDATE memories SET keywords = ?, "
+                    "updated_at = datetime('now', 'localtime') WHERE id = ?",
+                    (" ".join(current), memory_id),
+                )
+            conn.commit()
+            return {
+                "keywords": current,
+                "added": added,
+                "removed": removed,
+                "rejected": rejected,
+            }
+
+    async def list_keyword_candidates(
+        self, memory_id: int, *, promoted: Optional[bool] = None,
+    ) -> list[dict[str, Any]]:
+        """读该记忆的关键词候选行（``promoted=None`` ⇒ 全部）。"""
+        sql = (
+            "SELECT memory_id, term, term_norm, seen_count, source, promoted, "
+            "first_seen_at, last_seen_at FROM memory_keyword_candidates "
+            "WHERE memory_id = ?"
+        )
+        params: list[Any] = [memory_id]
+        if promoted is not None:
+            sql += " AND promoted = ?"
+            params.append(1 if promoted else 0)
+        sql += " ORDER BY seen_count DESC, term_norm ASC"
+        with self._connect() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [
+            {
+                "memory_id": int(r["memory_id"]),
+                "term": r["term"],
+                "term_norm": r["term_norm"],
+                "seen_count": int(r["seen_count"]),
+                "source": r["source"],
+                "promoted": bool(r["promoted"]),
+                "first_seen_at": r["first_seen_at"],
+                "last_seen_at": r["last_seen_at"],
+            }
+            for r in rows
+        ]
+
+    #: ``memory_links.relation`` 合法取值（与迁移 077 的 CHECK 约束一致）
+    MEMORY_LINK_RELATIONS: tuple[str, ...] = (
+        "derived_from", "supersedes", "contradicts", "relates_to",
+    )
+
+    @staticmethod
+    def _memory_link_path_exists(
+        conn: sqlite3.Connection, start: int, target: int,
+    ) -> bool:
+        """``memory_links`` 里是否存在 start → … → target 的路径（child→parent 方向）。
+
+        用于加边前**防环**：再加 ``target → start`` 就成环了（§四 防环）。
+        """
+        if start == target:
+            return True
+        seen: set[int] = {start}
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            rows = conn.execute(
+                "SELECT parent_id FROM memory_links WHERE child_id = ?", (node,),
+            ).fetchall()
+            for r in rows:
+                nxt = int(r["parent_id"])
+                if nxt == target:
+                    return True
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return False
+
+    async def add_memory_link(
+        self, child_id: int, parent_id: int, relation: str,
+    ) -> bool:
+        """写一条 ``memory_links`` 边（child → parent）。
+
+        拒绝：``relation`` 非法 / 自环（``child == parent``）/ 成环（parent 已能走到
+        child）。幂等：已存在的边返回 ``True`` 不重复插入。
+        """
+        if relation not in self.MEMORY_LINK_RELATIONS:
+            return False
+        if child_id == parent_id:
+            return False
+        with self._connect() as conn:
+            if self._memory_link_path_exists(conn, parent_id, child_id):
+                return False
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_links (child_id, parent_id, relation) "
+                "VALUES (?, ?, ?)",
+                (child_id, parent_id, relation),
+            )
+            conn.commit()
+            return True
+
+    async def link_memory_entities(
+        self,
+        memory_id: int,
+        entities: Sequence[str],
+        agent_profile: str,
+        relation: str = "about",
+    ) -> list[str]:
+        """解析 / 创建**本 profile** 的实体并写 ``memory_entity_links``。
+
+        - 命名空间按 ``agent_profile`` 隔离（唯一键 ``(agent_profile, norm_name)``），
+          不跨 profile 合并实体；
+        - 先按 ``norm_name`` 找 canonical，再按 ``norm_alias`` 找别名归属；都没有才新建；
+        - 幂等：同一 (memory_id, entity_id) 只一条 link。
+
+        返回本次命中的实体规范名列表（按入参顺序、去重）。
+        """
+        names = normalize_entities(entities)
+        linked: list[str] = []
+        seen_ids: set[int] = set()
+        if not names:
+            return linked
+        with self._connect() as conn:
+            for name in names:
+                key = norm(name)
+                row = conn.execute(
+                    "SELECT entity_id, canonical_name FROM memory_entities "
+                    "WHERE agent_profile = ? AND norm_name = ?",
+                    (agent_profile, key),
+                ).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        "SELECT e.entity_id, e.canonical_name "
+                        "FROM memory_entity_aliases a "
+                        "JOIN memory_entities e ON e.entity_id = a.entity_id "
+                        "WHERE a.agent_profile = ? AND a.norm_alias = ?",
+                        (agent_profile, key),
+                    ).fetchone()
+                if row is None:
+                    cur = conn.execute(
+                        "INSERT INTO memory_entities "
+                        "(agent_profile, canonical_name, norm_name, kind) "
+                        "VALUES (?, ?, ?, 'thing')",
+                        (agent_profile, name, key),
+                    )
+                    entity_id, canonical = int(cur.lastrowid or 0), name
+                else:
+                    entity_id = int(row["entity_id"])
+                    canonical = row["canonical_name"]
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_entity_links "
+                    "(memory_id, entity_id, relation) VALUES (?, ?, ?)",
+                    (memory_id, entity_id, relation),
+                )
+                if entity_id not in seen_ids:
+                    seen_ids.add(entity_id)
+                    linked.append(canonical)
+            conn.commit()
+        return linked

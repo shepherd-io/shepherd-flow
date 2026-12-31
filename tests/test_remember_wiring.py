@@ -101,7 +101,13 @@ def test_grant_registers_the_tool_without_an_agent_profile_parameter(memory_db):
     assert "agent_profile" not in props, (
         "agent_profile 不能进 input_schema —— 模型不能指定「替谁写」"
     )
-    assert props == {"action", "predicate", "content", "confidence"}
+    # ⚠️ 契约变更（0.9.0 M2）：add 新增三个可选参数 entities / keywords / expires_at
+    # （事实关键词双通道 + 实体 + 到期时间，见 memory-retrieval-governance §7.8）。
+    # 只增不改：原有四个键与归属锁定都不动。
+    assert props == {
+        "action", "predicate", "content", "confidence",
+        "entities", "keywords", "expires_at",
+    }
 
 
 # ── ③ 经注册表落库：契约逐项 ────────────────────
