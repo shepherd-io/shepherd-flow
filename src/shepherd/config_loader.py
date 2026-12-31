@@ -432,9 +432,9 @@ DEFAULT_CONFIG: dict = {
         # ── 记忆压缩 · Memory compaction（#538-a · 0.9.0 M6）──
         # 依据：docs/design/memory-retrieval-governance.md §3.5 / §7.11。
         # 周整理第 8 步（画像阶段之后）：把短期 / 衰减观测按
-        #   (agent_profile, scope, predicate 根段, category) 簇归纳成
+        #   (agent_profile, scope, user_id, predicate 根段, category) 簇归纳成
         #   tier='long_term' + category='pattern' + source='curator' +
-        #   predicate='pattern.<root>' 的长期行（幂等、不删源行、不覆盖 gate 行）。
+        #   predicate='pattern.<category>.<root>' 的长期行（幂等、不删源行、不覆盖 gate 行）。
         # 消费方：memory/curator.py::_run_compaction_stage 每轮经 load_feature_flag /
         #   load_config_value 读 ⇒ 改配置即时生效（不重启）。
         "compaction": {

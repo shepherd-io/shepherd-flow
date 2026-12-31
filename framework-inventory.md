@@ -257,7 +257,7 @@
 
 ### memory — 刻印引擎 — Gate + 容量管理 + 画像 + 三层记忆整理器 + 共享信号层 + 共享记忆作用域.
 - memory/capacity.py: `CapacityManager`
-- memory/compaction.py: `CompactionResult`、`predicate_root`、`render_pattern_object`、`compact_patterns`
+- memory/compaction.py: `CompactionResult`、`predicate_root`、`pattern_predicate`、`render_pattern_object`、`compact_patterns`
 - memory/curator.py: `CuratorReport`、`MemoryCurator`
 - memory/cursor.py: `legacy_cursor_key`、`UnreadCursor`
 - memory/gate.py: `parse_keywords_segment`、`GateCandidate`、`GateResult`、`MemoryGate`
