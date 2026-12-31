@@ -188,10 +188,11 @@
 
 | 参数 | 类型 | 缺省 | 约束 | 语义 |
 |---|---|---|---|---|
-| `query` | string | **必填** | 去空白后 1..200 字符；按空白切词 ≤ 8 个 | 多词 **AND**：每个词必须命中 `predicate` 或 `object`（`LIKE`，ASCII 不区分大小写）；`%` / `_` / `\` 按**字面**转义（`ESCAPE '\'`） |
+| `query` | string | **必填** | 去空白后 1..200 字符；按空白切词 ≤ 8 个 | 多词 **AND**。0.9.0 M3 起先走 FTS5（`memories_fts MATCH`，每词加引号转义 + 前缀通配；命中面 `predicate` / `object` / `keywords`），并在同一条 SQL 里并上原有子串 `LIKE` 保底（`predicate` / `object`，ASCII 不区分大小写；`%` / `_` / `\` 按**字面**转义 `ESCAPE '\'`）；FTS 不可用/解析失败 ⇒ 整段回退纯 `LIKE`（§7.9） |
 | `scope` | enum | `own` | `own` / `shared` | 见 §2.2.2 |
 | `tier` | enum | `any` | `any` / `short_term` / `decay` / `long_term` | 仅 `scope=own` 生效；`scope=shared` 给非 `any`/`long_term` ⇒ **明确报错**（不静默忽略） |
 | `limit` | int | `5` | 1..20 | 越界**明确报错**（不静默夹取 —— 与 `remember` 的 confidence 越界同纪律） |
+| `source` | enum | `active` | `active` / `archive` | 0.9.0 M3：`active` 查 `memories`，`archive` 查 `memory_archive` 归档副本（`memory_archive_fts`）；**`archive` 只允许 `scope=own`**（给 `shared` ⇒ 明确报错），命中带 `original_id` / `archived_reason` / `archived_at`，不重新激活、不写 `last_accessed`（§7.9） |
 
 - 不接受 SQL 文本 / 库路径 / 表名；查询由工具自己拼且全部占位符绑定（与 `session_search`
   同纪律）。
@@ -236,8 +237,10 @@
 
 ```
 🔎 memory_search · query="deploy 目标" · scope=own · tier=any · 命中 3 条（另有 12 条命中未列出）
-1. [own · long_term · fact · id=457] deploy_target: 生产发布走蓝绿…（conf 0.91 · ev 2 · 2026-12-20）
-2. [own · short_term · preference · id=512] release_checklist: 先看…（conf 0.80 · ev 1 · 2026-12-27）
+1. [own · long_term · fact · id=457 · profile=agent-x] deploy_target: 生产发布走蓝绿…（conf 0.91 · trust 0.50 · ev 2 · 2026-12-20）
+   keywords: 蓝绿、发布 · entities: k8s-prod
+2. [own · short_term · preference · id=512 · profile=agent-x] release_checklist: 先看…（conf 0.80 · trust 0.50 · ev 1 · 2026-12-27）
+   keywords: - · entities: -
 ↳ 可收窄：换关键词 / scope=shared / 调小 limit
 ```
 
@@ -246,7 +249,13 @@
   （换关键词 / `scope=shared` / 去掉 tier），不返回空字符串冒充成功。
 - 命中行带 `agent_profile`（`own` 恒为调用者；`shared` 时是拥有者，回答「谁写的」）。
 - 每条字段：`id` / `predicate` / `object`（片段）/ `tier` / `category` / `confidence` /
-  `evidence_count` / `updated_at` / 所属 `agent_profile` / `is_shared`。
+  `trust_score` / `evidence_count` / `updated_at` / 所属 `agent_profile` / `is_shared`；
+  0.9.0 M3 起第二行是 `keywords`（已确认关键词，空 = 未确认/未转正）与 `entities`
+  （`memory_entity_links` 关联实体名，空列表写 `-`）。
+- `source=archive` 的命中行方括号里改带 `archive` / `original_id=`，`（…）` 里改带
+  `archived <时间> · reason=<archived_reason>`；首行多一段 ` · source=archive`。
+  archive 副本（迁移 015 形状）没有 `keywords` / `trust_score` 列 ⇒ `keywords: -`、
+  `trust_score` 取缺省 0.5，`entities` 按 `original_id` best-effort 查。
 
 #### 2.2.5 注册、权限与策略声明
 
@@ -385,6 +394,11 @@
 - **0.9.0 M1 已落地**（见 §7.7）：迁移 `077_memory_fact_store.sql` + `_init_db()` 自愈。
   上面第 2 条的「`MEMORY_SCHEMA_MAX` 上调」按 076 的先例**不适用**——载体基线仍 15，
   生产账本停在 015 不回跑 016+，新形态一律由运行期自愈补齐。
+- **0.9.0 M3 已落地**（见 §7.9）：`memory_search` 的 active 查询走 `memories_fts MATCH`
+  （列过滤 `{predicate object keywords}`、词项引号转义 + 前缀通配、多词 AND），
+  `source=archive` 走 `memory_archive_fts`（本节的「归档表按需检索入口」由此兑现）。
+  默认 `unicode61` 分词没有子串语义 ⇒ SQL 里并上原 LIKE 保底、FTS 解析失败/缺表整段
+  回退 LIKE（stderr 留痕）。
 
 #### 2.5.2 per-turn prefetch（#534 P4）
 
@@ -900,6 +914,59 @@
   `MemoryRecord` / `MemoryBackend.store` 签名（M2 才扩，见 §7.8）、配置键（本卡无新增）、
   `migration_runner.MEMORY_SCHEMA_MAX`。
 - 文档同步：`docs/design/session-and-memory.md` §4.9、`migration-baseline.md`（077 条目）。
+
+### 7.9 落地记录（0.9.0 · M3 记忆检索：FTS5 召回 + 归档检索入口）
+
+> 对应 0.9.0 设计《记忆检索与 Fact Store》§三（显式召回升级）。**本卡只做 `memory_search`**：
+> 不实现 `fact_store` 工具 / prefetch / `remember` 扩展 / 任何新迁移。
+
+- **active 查询走 FTS5**（`src/shepherd/tools/memory_search.py`）：
+  - MATCH 表达式 = `build_fts_match_expression(terms, columns)` →
+    `{predicate object keywords} : ("词1"* AND "词2"*)`：词项**加引号**（`"` 双写成 `""`）
+    + **前缀通配**（`"deploy"*` 才能命中 `deploy_target` 这种更长的词元）+ 多词 **AND**；
+    **列过滤**把 `category` / `agent_profile` 列排除在可命中面之外（否则查 profile 名
+    会把整个 profile 的行都命中）。`keywords`（0.9.0 M2 起有值）因此可被召回。
+  - SQL 形态：`WITH fts_hit AS MATERIALIZED (SELECT rowid AS id FROM memories_fts WHERE
+    memories_fts MATCH ? AND rowid IN (SELECT id FROM memories WHERE <scope 过滤>))` +
+    外层 `WHERE <scope 过滤> AND (memories.id IN (SELECT id FROM fts_hit) OR (<原 LIKE 各项>))`。
+    **先按 profile / scope / status / category≠signal 收窄，再 MATCH**（`rowid IN` 子查询），
+    禁止跨 profile。
+  - **为什么并上 LIKE 保底**：M1 的 `memories_fts` 用默认 `unicode61` 分词（CJK 整段成一个
+    词元、没有子串语义；`%` / `_` 等纯符号词元化为零 token）⇒ 只走 FTS 会丢
+    `预发`（`先看预发` 的词元中段）、`mydeployment`（`deploy` 的词元中段）这类 0.8.x
+    命中的行。SQL 取「FTS 命中 ∪ 原 LIKE 命中」，**子串 / ASCII 大小写 / `%` `_` `\` 字面
+    逐条与 0.8.x 一致**（`tests/test_memory_search_fts.py::test_fts_path_matches_like_path_on_the_same_corpus`
+    用同一实现的 `use_fts=False` 纯 LIKE 基线逐查询对拍）。
+  - **回退留痕**：`_fetch_sync(..., fts_check=(虚表名, 表达式))` 先在同一只读连接上跑
+    `SELECT 1 … MATCH ? LIMIT 1` 预检 —— FTS 表缺失 / 无 fts5 模块 / 表达式解析失败在预检
+    处**确定性**抛 `FtsUnavailable`（主查询的 `OR` 会短路把 FTS 错误吞成「无命中」，不能等它），
+    调用方整段去掉 FTS 分支跑纯 LIKE，并在 stderr 打
+    `[memory-search] ⚠️ FTS 查询失败，回退现有 LIKE: …`。真正的库结构错误（缺表 / 缺列）
+    仍由外层报「记忆库不可用或结构不匹配」。
+- **`source` 参数**（`active` 缺省 | `archive`）：`archive` 查 `memory_archive` +
+  `memory_archive_fts`（列过滤 `{predicate object}` —— 归档副本没有 `keywords` 列），
+  过滤 `agent_profile = <caller> AND category <> 'signal'`（+ 可选 `tier`），
+  **只允许 `scope=own`**（`scope=shared` ⇒ 明确报错）；排序键 `ARCHIVE_ORDER_BY`
+  （`confidence DESC, evidence_count DESC, archived_at DESC, id DESC`，归档表没有
+  `updated_at` / `last_accessed`）；命中行带 `original_id` / `archived_reason` / `archived_at`；
+  只读不改任何列（**不重新激活**），且**绝不调用 `touch_accessed`**。
+- **输出新字段**：`trust_score`（`memories.trust_score`，archive 缺省 0.5）；第二行
+  `keywords`（`memories.keywords` 空格分隔 → 列表，空写 `-`）与 `entities`
+  （`memory_entity_links ⋈ memory_entities.canonical_name`，按 `ORDER BY canonical_name`；
+  archive 命中按 `original_id` 查；实体表缺失/损坏只打 warning、`entities` 置空，不让召回失败）。
+  `object` 200 字符截断标记、4000 字符总预算、「另有 N 条命中未列出」全部不变。
+- **使用计量**：仅 `source=active` 命中后 `_touch_hits` → `touch_accessed`（best-effort）；
+  `source=archive` 走独立分支，不调用。
+- **工具定义同步**：`input_schema` 增 `source`（enum / default），description 增
+  `SOURCE:` 段并改写 `QUERY:` / `OUTPUT:` / `USAGE METERING:`；`agent_profile` 仍不在 schema。
+- **测试**：新增 `tests/test_memory_search_fts.py`（25 例）：MATCH 表达式（引号转义 / 列过滤 /
+  多词 AND / archive 列集）、keywords 可召回（多词 AND 跨 predicate+keywords）、FTS 列过滤不命中
+  profile/category、FTS↔LIKE 逐查询对拍、特殊字符字面、profile/scope/status/signal 先收窄、
+  FTS 缺表 / 解析失败回退 + stderr 留痕、库结构错误仍报错、archive（provenance / 只 own /
+  shared 拒绝 / tier+signal 过滤 / token+子串 / FTS 回退 / 不写计量不重新激活 / 预算与 limit）、
+  trust/keywords/entities 渲染与空值、实体表缺失只 warning、schema 与 description 同步。
+- **不改**：M1 迁移 `077_memory_fact_store.sql`、`MEMORY_SCHEMA_MAX` / 迁移基线、flow 契约、
+  权限档（仍 `read_only` + `conditional`）、配置键（无新增）、`MemoryBackend` 接口。
 
 ---
 
