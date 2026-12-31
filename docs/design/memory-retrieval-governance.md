@@ -897,9 +897,65 @@
   排除 `carrier-db: memory` 的迁移；新装 vs 生产形状判据改为「新装独有的表必须有 memory
   载体写手」）；`tests/test_schema_baseline.py` latest 76 → **77**。
 - **不改**：flow 契约（`docs/contracts/`）、权限档、`confidence` / `evidence_count` 原义、
-  `MemoryRecord` / `MemoryBackend.store` 签名（M2 才扩）、配置键（本卡无新增）、
+  `MemoryRecord` / `MemoryBackend.store` 签名（M2 才扩，见 §7.8）、配置键（本卡无新增）、
   `migration_runner.MEMORY_SCHEMA_MAX`。
 - 文档同步：`docs/design/session-and-memory.md` §4.9、`migration-baseline.md`（077 条目）。
+
+---
+
+### 7.8 落地记录（0.9.0 · M2 `remember` 扩展 + 刻印关键词双通道）
+
+> 对应 0.9.0 设计《记忆检索与 Fact Store》§一·「事实关键词双通道」与《记忆生命周期（#538）》
+> §一（`expires_at`）。**复用 M1 已合入的 077 schema / 自愈**：本卡**不新增迁移、不改 077**。
+> 不做：复述型候选识别提示词、事实召回 prefetch、`memory_search` 走 FTS、compaction / expiration 调度。
+
+- **配置键**（`DEFAULT_CONFIG['memory']['keywords']` 是唯一真源，`memory_backend.keyword_policy_defaults()`
+  读它，`MemoryGate.__init__` / `from_profile_config` 与 `remember` 工具都从这里取默认，不在别处重复字面量）：
+  - `memory.keywords.auto_promote_after`（int，min 1，默认 **2**，`reload="startup"`，agent）——
+    候选词被刻印看到多少次才转正；
+  - `memory.keywords.max`（int，min 1，默认 **12**，`reload="live"`，agent）—— 单条记忆已确认关键词上限
+    （显式 hard cap 与自动转正共用）。`configuration-facts.md` 已重生成。
+- **`remember` 扩展**（`tools/remember.py`，纯 additive：旧 4 键 `action/predicate/content/confidence`
+  与旧调用行为逐字不变，`input_schema` 仍不含 `agent_profile`）：
+  - `keywords: list[str]` —— 1–12 个（上限取 `memory.keywords.max`）、单个 ≤64 字符（`KEYWORD_MAX_CHARS`）、
+    不得含空白；空白折叠 + 按 `norm` 去重（大小写不敏感、保留首次形态）；**立即确认**，不等刻印阈值；
+  - `entities: list[str]` —— 1–12 个（`ENTITY_MAX_COUNT`）、单个 ≤100 字符（`ENTITY_MAX_CHARS`），
+    写入 `memory_entities` + `memory_entity_links`（`relation='about'`），实体按 `agent_profile` 隔离；
+  - `expires_at` —— ISO-8601（带时区或按本地时间解释），必须**晚于当前时间**；落库归一化为本地
+    `"%Y-%m-%d %H:%M:%S"`，`None` = 永不过期；
+  - 三类新参数任一非法 ⇒ 整条写入**直接拒绝**（返回 `❌ ... 非法`、不落库、不静默丢弃/夹取）。
+- **替换边**：`add` 归档同键旧条时写 `memory_links(child=新, parent=旧, relation='supersedes')`
+  （防自环 / 防成环 / 非法 relation 拒绝 / 幂等）；旧条 `status='archived'`，
+  **不写 `superseded_by`**（`supersedes` 只走关系表）；`forget` 语义与返回文案不变、不写边。
+- **后端**（`memory_backend.py`）：
+  - `MemoryRecord` 增 `keywords=""` / `trust_score=0.5` / `expires_at=None` 默认值 ⇒ 旧 3 字段构造照常；
+    `store()` 的 INSERT 扩到 22 列；`_row_to_record` 读新列并对缺列老库兜底；
+  - 基类新增两个**非抽象**方法（旧后端无需改）：`record_keyword_candidates(...)`、
+    `confirm_explicit_keywords(...)`（默认 `NotImplementedError`）；
+  - `record_keyword_candidates`：候选 upsert 进 `memory_keyword_candidates`（按 `norm` 累计 `seen_count`，
+    `source='imprint'`）→ `seen_count >= auto_promote_after` 者按首次出现顺序合并进 `memories.keywords`
+    （`max` 封顶，已存在的词补标 `promoted=1`，**超上限的词留在观察层 `promoted=0`**，不丢）；
+  - `confirm_explicit_keywords(add=, remove=)`：立刻重写 `memories.keywords`，候选行标
+    `source='explicit'`；`add` 置 `promoted=1`、`remove` 置 `promoted=0`（行保留、`seen_count` 不归零）；
+    超 `max` 的 add 进返回值 `rejected`，不静默丢；
+  - 辅助：`validate_keywords` / `validate_entities` / `normalize_expires_at` / `normalize_keywords`；
+  - **未转正候选不进 FTS**、也进不了检索（`memories_fts` 只索引 `memories` 行，转正 → `memories_au`
+    触发器同步；显式确认经同一条 UPDATE 路径进索引）。
+- **刻印双通道**（`memory/gate.py`）：`GATE_SYSTEM_PROMPT` 增可选第 5 段
+  `predicate | object | category | confidence | keywords`（2–6 个逗号分隔词，明确「不要重复 object 的原话」）；
+  `parse_keywords_segment()` 兼容中英文逗号、按 `norm` 去重、坏词丢弃、上限 `GATE_KEYWORDS_MAX=6`；
+  **不新增任何 LLM 调用**（第 5 段搭现有刻印提取的同一轮输出）；`len(parts) >= 4` 照旧、有第 5 段才解析，
+  **旧 4 段输出 `keywords=[]`、零回归**。候选累加挂在三条落点：新写、重复命中（`update_evidence_by_id` 之后）、
+  冲突归档后写入；`GateResult` 增 `keyword_candidates` / `keywords_promoted` 计数，日志行追加
+  `关键词观测 N（转正 M）`。`memory.keywords.*` 在 `__init__` 时读一次（网关导入期快照）。
+- **测试**：新增 `tests/test_memory_keywords_dual_channel.py`（54 例：旧 4 段解析不回归 / 第 5 段解析与上限 /
+  首见留观察层且不进 FTS / 重复转正且只转正一次 / `seen_count` 与 `evidence_count` 互不串台 /
+  阈值与上限可配置 / 超限留观察层 / 显式立即生效·可删·可补·去重 / 12 个词可收 / 非法 keywords·entities·
+  `expires_at` 拒绝且不落库 / `expires_at` 归一化落库 / 旧调用默认值 / `supersedes` 边与 `forget` 不变 /
+  实体 profile 隔离 / `memory_links` 防环幂等 / 配置键与 schema 声明）；
+  `tests/test_remember_wiring.py` 的 props 断言同步为新 7 键（标注 additive）。
+- **不改**：迁移 077 与自愈 DDL（消费 M1 已合入 schema）、`confidence` / `evidence_count` 原义、
+  flow 契约、权限档、locale（remember 工具无本地化描述键，无新增 action）。
 
 ---
 

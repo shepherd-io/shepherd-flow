@@ -7,7 +7,7 @@
 ## 摘要
 
 - 扫描文件: 392（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 160（有消费者 150 / 死键 10）
+- 登记键: 162（有消费者 152 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -121,6 +121,8 @@
 | `memory.injection.own_long_term` | int | 8 | src/shepherd/context/injection_config.py:86 | startup | agent | 自有长期记忆段条数上限（默认 8，与 docs/design/memory-write-channel.md §5.1 一致）；同上（构造期解析成 MemoryInjectionLimits） |
 | `memory.injection.shared_long_term` | int | 5 | src/shepherd/context/injection_config.py:84 | startup | agent | 共享长期记忆段条数上限（默认 5，is_shared=1）；同上下限解析，超限块尾带截断信号 |
 | `memory.injection.short_term` | int | 3 | src/shepherd/context/injection_config.py:81 | startup | agent | 短期记忆段条数上限（默认 3）；context/injection_config.py::resolve_injection_limits 在构造期解析，ContextBuilder 交给 MemoryInjector；超限时块尾追加「另有 N 条未注入」 |
+| `memory.keywords.auto_promote_after` | int | 2 | src/shepherd/memory/gate.py:194 | startup | agent | 候选关键词被刻印看到多少次才转正进 memories.keywords（默认 2）；MemoryGate.from_profile_config 在构造期读（网关导入期快照），改后需重启网关 |
+| `memory.keywords.max` | int | 12 | src/shepherd/memory/gate.py:198, src/shepherd/tools/remember.py:60 | live | agent | 单条记忆已确认关键词上限（默认 12，显式 hard cap 与自动转正共用）；remember 每次经 load_config_value 现读（即时生效），刻印侧同属构造期快照 |
 | `memory.profile.enabled` | bool | true | src/shepherd/memory/curator.py:308 | live | agent | 周画像阶段总开关（默认 true）；memory/curator.py::_run_profile_stage 每轮经 load_feature_flag 读，关 ⇒ 周整理不重建 user_profiles（注入读路径不变） |
 | `memory.profile.max_llm_calls` | int | 3 | src/shepherd/memory/curator.py:310 | startup | agent | 每轮周整理里 (user_id, agent_profile) 的 LLM 归纳调用上限（默认 3，0 = 不调用）；memory/curator.py::_run_profile_stage 每轮经 load_config_value 读 |
 | `model.api_key_env` | str | — | src/shepherd/config_validator.py:1173, src/shepherd/core/llm.py:604, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
