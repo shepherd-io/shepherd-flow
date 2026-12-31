@@ -382,6 +382,9 @@
   4. fresh 与 ledger-015 两条路径各一组测试。
 - 决定：作为独立设计（0.8.3+），与「归档表按需检索」一起做（`memory_archive_fts` 已有，
   但没有工具入口 —— `session-and-memory.md` §4.4「按需全文检索」的承诺至今没有兑现路径）。
+- **0.9.0 M1 已落地**（见 §7.7）：迁移 `077_memory_fact_store.sql` + `_init_db()` 自愈。
+  上面第 2 条的「`MEMORY_SCHEMA_MAX` 上调」按 076 的先例**不适用**——载体基线仍 15，
+  生产账本停在 015 不回跑 016+，新形态一律由运行期自愈补齐。
 
 #### 2.5.2 per-turn prefetch（#534 P4）
 
@@ -849,6 +852,54 @@
 - **既有数据**：18 行旧词表（`layer` 不在读路径词表内）不猜映射、不改写 ⇒ 默认
   `origin='legacy'`、读路径仍不渲染。
 - 文档同步：`docs/design/session-and-memory.md` §4.8、`migration-baseline.md`（076 条目）。
+
+---
+
+### 7.7 落地记录（0.9.0 · M1 记忆载体 schema / FTS5 / 自愈）
+
+> 对应 0.9.0 设计《记忆检索与 Fact Store》§一（数据模型）与《记忆生命周期（#538）》§一
+> （共用契约）。**本卡只做 schema / 自愈 / FTS5**：不实现 `remember` 扩展、`fact_store`
+> 工具、`memory_search` 走 FTS、prefetch、compaction / expiration / lineage 的业务逻辑。
+
+- **迁移 077** `src/shepherd/migrations/077_memory_fact_store.sql`
+  （`carrier-db: memory` / `requires-table: memories`，ADR-A044）：
+  - `memories` 加 `keywords TEXT NOT NULL DEFAULT ''`、`trust_score REAL NOT NULL DEFAULT 0.5`、
+    `expires_at TEXT`（纯 `ADD COLUMN`、零回填 —— 存量行天然等于默认值）；
+  - 新表 `memory_entities` / `memory_entity_aliases` / `memory_entity_links` /
+    `memory_links` / `memory_feedback` / `memory_keyword_candidates` + 索引
+    （`idx_me_profile_norm` / `idx_mea_profile_norm` / `idx_mel_entity` / `idx_ml_parent` /
+    `idx_mfb_memory` / `idx_mkc_term`）；
+  - `memories_fts` FTS5 虚拟表（`predicate, object, keywords, category, agent_profile`，
+    `content='memories'`）与 `memories_ai` / `memories_ad` / `memories_au` 三只同步触发器
+    （参照 015 的 `memory_archive_fts` 写法，另补 `au`：改过的 predicate / object / keywords
+    不留陈旧索引项）；文件末尾 `INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')`
+    把老库存量行补进索引。
+- **实体按 profile 隔离**（设计 §一的「实体表需带 profile 归属列」）：`memory_entities` /
+  `memory_entity_aliases` 带 `agent_profile TEXT NOT NULL DEFAULT ''`，唯一键一律是复合键
+  `(agent_profile, norm_name)` / `(agent_profile, norm_alias)`（设计的字面「`norm_name`
+  全局 UNIQUE」会让两个 profile 的同名实体被合并成同一行 ⇒ 按该条的**意图**取复合唯一）。
+- **运行期自愈** `memory_backend.py::ImprintBackend._ensure_memory_fact_store()`（由
+  `_init_db()` 调用）：生产 `memory.db` 的账本停在载体基线 015、运行期不回跑 016+ ⇒ 新列按
+  `PRAGMA table_info(memories)` 判列补齐、新表 / 索引 / 触发器 / 虚拟表 `IF NOT EXISTS`；
+  **`rebuild` 只在 `memories_fts` 本次新建时执行**（老库里已有存量行；否则每次构造 backend
+  都要扫一遍整张 `memories`）。DDL 文本与迁移 077 逐句一致：
+  `memory_backend.MEMORY_FACT_STORE_COLUMNS` / `MEMORY_FACT_STORE_DDL` 是唯一副本，
+  `tests/test_memory_fact_store_schema.py` 逐句比对两处（改一处要改两处）。
+- **`MEMORY_SCHEMA_MAX` 保持 15（不上调）**：§2.5.1 第 2 条写的「上调 + 基线断言同步」是
+  0.8.2 时的口径（当时 `migrations/` 里 016+ 还没有载体声明）；076 已给出正式先例 ——
+  新 memory 载体迁移**不**上调脚本基线，改由 `_init_db()` 运行期自愈，`migrations/` 的新装
+  路径由 077 文件本身体现（`bootstrap_memory_db` 仍只建到 015；`requires-table: memories`
+  让别的载体上的整文件跳过）。
+- **测试**：新增 `tests/test_memory_fact_store_schema.py`（迁移声明 / ledger-015 应用 /
+  缺表跳过 / 载体错配跳过 / fresh 路径 / ledger-015 自愈 / 二次初始化幂等 / 触发器
+  insert·update·delete + `integrity-check` / 旧字段读与旧调用兼容 / DDL 逐句一致）；
+  `tests/test_memory_db_first_start.py` 同步（`REQUIRED_TABLES` 补新表；「016+ 建表」守卫
+  排除 `carrier-db: memory` 的迁移；新装 vs 生产形状判据改为「新装独有的表必须有 memory
+  载体写手」）；`tests/test_schema_baseline.py` latest 76 → **77**。
+- **不改**：flow 契约（`docs/contracts/`）、权限档、`confidence` / `evidence_count` 原义、
+  `MemoryRecord` / `MemoryBackend.store` 签名（M2 才扩）、配置键（本卡无新增）、
+  `migration_runner.MEMORY_SCHEMA_MAX`。
+- 文档同步：`docs/design/session-and-memory.md` §4.9、`migration-baseline.md`（077 条目）。
 
 ---
 

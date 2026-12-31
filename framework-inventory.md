@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-12-30 07:12 | 模块 25 | 工具 27 | 技能 35
+> 生成时间：2026-12-31 19:17 | 模块 25 | 工具 27 | 技能 35
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -332,7 +332,7 @@
 - security/approval.py: `RiskLevel`、`ApprovalMode`、`classify_tool_risk`、`is_workspace_bounded`、`ApprovalEngine`
 - security/audit.py: `AuditLogger`、`create_audit_logger`
 - security/roles.py: `env_profile_id`、`current_profile_id`、`profile_id_is_explicit`、`read_declared_role_at`、`get_profile_role`、`can_publish_skills`、`get_profile_developer_mode`、`is_admin_role`、`list_admin_profile_ids`
-- security/self_guard.py: `SelfIdentity`、`GuardResult`、`classify_code_exec`、`CodeExecEvidence`、`ScopeProbe`、`scope_probe`、`check_command`、`check_path`、`audit_db_path`、`audit_block`、`audit_allow`、`audit_grant_event`、`list_events`、`approval_action_name`、`set_approval_deps`、`set_session`、`session_chat_id`、`session_agent_profile`、`set_session_id`、`session_id`、`suppress_approval_requests`、`restore_approval_requests`、`approval_requests_suppressed`、`request_code_modify_approval`、`format_block_message`、`summarize`
+- security/self_guard.py: `SelfIdentity`、`GuardResult`、`classify_code_exec`、`CodeExecEvidence`、`ScopeProbe`、`scope_probe`、`check_command`、`check_path`、`audit_db_path`、`audit_block`、`audit_allow`、`audit_grant_event`、`list_events`、`approval_action_name`、`set_approval_deps`、`set_session`、`session_chat_id`、`session_agent_profile`、`set_session_id`、`session_id`、`suppress_approval_requests`、`restore_approval_requests`、`approval_requests_suppressed`、`request_code_modify_approval`、`format_approval_note`、`prepend_approval_note`、`format_block_message`、`summarize`
 
 ### skills — Skills system — load, match, and inject skill content into agent context.
 - skills/contract_validator.py: `KnowledgeContract`、`CapabilityContract`、`ProcessContract`、`SkillUsageTracker`、`ValidationIssue`、`ValidationReport`、`ContractValidator`
@@ -406,7 +406,7 @@
 - 保存持久记忆。主动判断，不要等被要求。 WHEN TO SAVE: - 用户纠正了你 - 用户分享了偏好/习惯/个人信息 - 你发现了环境事实（OS、工具、路径） - 你学到了新的工作流或API用法 - 用户说'记住' PRIORITY: 用户纠正 > 偏好 > 环境事实 > 流程知识 ACTION: add(新增), update(更新已有), remove(删除)
 
 ### memory_search（memory_search.py）
-- 按关键词检索记忆（只读）· Read-only memory search.\n\nWHEN TO USE:\n- 注入块末尾出现「另有 N 条未注入 → 用 memory_search(query=…) 检索」时，用关键词把未注入的记忆查回来\n- 需要引用「我之前记过的某条经验」时先查，而不是猜\n- 先看常驻注入块；一次 1–2 个查询，不要每轮反复刷\n\nSCOPE:\n- scope=
+- 按关键词检索记忆（**记忆内容只读** + 使用计量写入）· Read-only memory content search with usage metering.\n\nWHEN TO USE:\n- 注入块末尾出现「另有 N 条未注入 → 用 memory_search(query=…) 检索」时，用关键词把未注入的记忆查回来\n- 需要引用「我之前记过的某条经验」时先查，而不是猜\n- 先
 
 ### patch（patch_tool.py）
 - Use this instead of sed/awk in terminal. Targeted find-and-replace edits in files. Uses fuzzy matching (4 strategies) so minor whitespace/indentation differences won't break it. 项目上下文 · Project contex
@@ -421,7 +421,7 @@
 - Use this instead of cat/head/tail in terminal. Read the contents of a file in the workspace. Returns the file content as a string, or an error message. 三层访问分层 · Three-tier access: ① ≤100 KB is returne
 
 ### remember（remember.py）
-- 写一条属于你自己的长期记忆（锁衰减，只你可见）。 WHEN TO USE: - 你凭自己的判断得出了可复用的结论 / 教训 - 你想在往后的回合里把这条经验当作前提 NOT FOR： - 用户偏好 / 环境事实 —— 那是会话闸门的活 - 要通知其他 Agent —— 用 write_signal（那会进共享层） PREDICATE：蛇形短标签，比如 deploy_target。它同时是**去重键
+- 写一条属于你自己的长期记忆（锁衰减，只你可见），或按 predicate 遗忘。 WHEN TO USE: - 你凭自己的判断得出了可复用的结论 / 教训（action=add） - 你想在往后的回合里把这条经验当作前提（action=add） - 某条经验已经不再成立、要忘掉它（action=forget） NOT FOR： - 用户偏好 / 环境事实 —— 那是会话闸门的活 - 要通知其他 A
 
 ### search_files（search_tool.py）
 - Use this instead of grep/rg/find in terminal. Use this instead of grep / grep -rn / grep -i / grep -F / grep -C in terminal. 搜索文件内容或文件名 · Search file contents or find files by name. `path` may be a di
@@ -575,7 +575,7 @@
 ### test-flow · process
 - 独立测试与验证 · Independent Testing & Verification. 验证已有功能是否按预期工作，只报告不修改生产代码。用户说「测试」「验证」「验收」「回归」时触发。 Verify existing functionality against expectations. Report only — never change production code.
 
-## 迁移 · Migrations（70）
+## 迁移 · Migrations（71）
 
 > 载体 · Carrier: `memory.db` / `flow.db`（默认迁移目录 `src/shepherd/migrations/`）
 
@@ -649,8 +649,9 @@
 - 074_gate_decider_modes.sql
 - 075_gate_late_verdicts.sql
 - 076_user_profiles_origin.sql
+- 077_memory_fact_store.sql
 
-## 运行时迁移 · Runtime Migrations（12）
+## 运行时迁移 · Runtime Migrations（13）
 
 > 载体 · Carrier: `runtime.db` 专属（`src/shepherd/migrations-runtime/`，文件头 `-- carrier-db: runtime`；在其他已知载体库上整文件跳过）
 
@@ -666,3 +667,4 @@
 - 036_cron_execution_limits.sql
 - 037_flute_closure_outbox.sql
 - 038_cron_time_bounds.sql
+- 039_flute_conversation_surface.sql
