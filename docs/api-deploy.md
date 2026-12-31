@@ -961,6 +961,43 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    sudo -u shepherd shepherd flute status
    ```
 
+### 2.29 升级到 0.9.0
+
+0.9.0 是 0.8.3 之上的**记忆（memory）版本**，八项变更：**fact store schema + FTS5 索引 + 自愈**（#534 M1，迁移 **077** 给 `memories` 加 `keywords` / `trust_score` / `expires_at`，六张 Fact Store 旁表 + 六个索引，`memories_fts` FTS5 虚表 + `memories_ai` / `memories_ad` / `memories_au` 三只同步触发器 + 末尾 `rebuild`；生产 `memory.db` 账本停在载体基线 015 ⇒ `ImprintBackend._init_db()` 经 `_ensure_memory_fact_store()` 幂等自愈，`MEMORY_SCHEMA_MAX` 仍 15）；**`remember` 扩展 + 刻印关键词双通道**（#534 / #538 M2，`add` 接受可选 `keywords` / `entities` / `expires_at`，三类新参数任一非法整条拒绝；刻印第 5 段关键词写观察层 `memory_keyword_candidates`，`seen_count` 达 `memory.keywords.auto_promote_after`（默认 2）才转正进 `memories.keywords`（上限 `memory.keywords.max` 默认 12），显式 add 立即确认、显式 remove 之后刻印不再自动转正；同键替换写 `memory_links(relation='supersedes')`）；**`memory_search` 走 FTS5 + `source=archive`**（#534 M3，`memories_fts MATCH` 并上原有子串 `LIKE` 保底、FTS 缺表 / 解析失败确定性回退纯 `LIKE` 并在 stderr 留痕；`source=active|archive`，archive 只 own profile、只读不重新激活、不写使用计量；输出新增 `trust_score` / `keywords` / `entities`）；**新工具 `fact_store`**（#534 / #538 M4，caller-bound、按 Profile 装配、`conditional=True`，只读 `search` / `probe` / `related` / `history` / `entities` + 安全写 `feedback` / `keywords` / `add` / `update` / `forget`；`feedback` 同事务追加 `memory_feedback` 并让 `trust_score` ±0.1 clamp `[0,1]`，不动 `confidence` / `evidence_count` / `status` / `updated_at`）；**逐轮事实预取 per-turn prefetch**（#534 M5，`ContextAssembler.assemble()` 在 build 前算块，落 Zone 3 `date_anchor → semantic_prefetch → perceived_signals`，只用户轮触发、不写回 history、关闭时与 0.8.3 逐字节一致；bm25 排序、CJK 二元组、常驻 id + 同 session 最近 N 轮去重（进程内 LRU）、`limit` / `max_tokens` 硬预算、只对实际注入 id 调 `touch_accessed`）；**周整理 compaction**（#538 M6，`MemoryCurator.run_weekly()` 第 8 步，**默认关**；把 short_term / decay 观测按 `(agent_profile, scope, user_id, predicate 根段, category)` 簇归纳成 `tier='long_term'` + `category='pattern'` + `source='curator'` + `predicate='pattern.<category>.<root>'` 的长期行并写 `derived_from` 边，幂等原地更新、不删源行、不覆盖 gate 行；v1 不调 LLM）；**memory expiration**（#538 M7，`memory/expiration.py::sweep_expired` 是周整理第 **0** 步，**默认开**；只扫 `status='active' AND expires_at IS NOT NULL AND expires_at <= now` 的行，逐条 `archive_to_external(reason='expired')` 进 `memory_archive`，无 `expires_at` 的行一律不动、不追溯、不按 tier 推算）；**lineage 级联与链接守卫**（#538 M8，`add_memory_link` 拒非法 relation / 自环 / 成环 / 跨 profile；父行因 `expired` / `superseded` 归档后沿 `memory_links`（`derived_from` / `supersedes`）向下级联归档「`category='pattern'` 且全部 `derived_from` 父行非 active」的子行，reason = `parent_expired` / `parent_superseded`，用户经验行不级联、只留边）。**有 schema 增量（一个新迁移，纯加列 / 加表 / 加虚表，无破坏性变更）**：memory 载体新增 **077**（`077_memory_fact_store.sql`，`carrier-db: memory` / `requires-table: memories`）；flow latest **076 → 077**（077 为 memory 载体迁移）、runtime latest 仍 **039**，升级支持基线仍是 **043**（0.2.0）。新增 **11 个**配置键（`memory.keywords.auto_promote_after` 默认 2 / `memory.keywords.max` 默认 12 / `memory.compaction.enabled` 默认 false / `memory.compaction.min_observations` 默认 3 / `memory.compaction.window_days` 默认 28 / `memory.expiration.enabled` 默认 true / `memory.prefetch.enabled` 默认 true / `memory.prefetch.limit` 默认 5 / `memory.prefetch.max_tokens` 默认 500 / `memory.prefetch.min_trust` 默认 0.3 / `memory.prefetch.repeat_suppress_turns` 默认 6）；不新增环境变量、不新增 Python 依赖；HTTP 契约**不变（仍 200 个操作，`info.version` 为 `0.9.0`，无新错误码 / 新权限档）**；新增一个条件工具 `fact_store` 与双语 locale 新增（`tool.label.fact_store` + 10 条 `tool.action.fact_store.*`）。完整说明见 [releases/v0.9.0.md](releases/v0.9.0.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.8.2 = flow 073 / runtime 038，0.8.3 = flow 076 / runtime 039，0.9.0 = flow **077** / runtime **039**。043 / 049 两个冻结快照 → latest 的路径仍由 PR 门禁 `migration-window` 验证；`schema_baseline` 与冻结快照零改动。
+2. **备份照旧。** 换包前备份 `flow.db`、`identity.db`、`memory.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚 = 停进程 → 换回 0.8.3 包与备份，WAL 文件一并处理）。
+3. **只有一个迁移，且纯增量、没有要手跑的步骤。**
+   - **077（#534 M1，`carrier-db: memory` / `requires-table: memories`）：** `memories` 加 `keywords TEXT NOT NULL DEFAULT ''` / `trust_score REAL NOT NULL DEFAULT 0.5` / `expires_at TEXT` —— 只 `ADD COLUMN`；新建 6 张旁表（`memory_entities` / `memory_entity_aliases` / `memory_entity_links` / `memory_links` / `memory_feedback` / `memory_keyword_candidates`）+ 6 个索引；`memories_fts`（FTS5，`content='memories'`）+ `memories_ai` / `memories_ad` / `memories_au`；文件末尾 `'rebuild'` 把老库存量行补进索引。零回填、零 seed、无 `UPDATE`、不改写存量行。
+   - **生产 `memory.db` 不需要跑这个迁移文件**：账本停在载体基线 015、运行期不回跑 016+ ⇒ 同一份 DDL 由 `ImprintBackend._init_db()` 的 `_ensure_memory_fact_store()` 按 `PRAGMA table_info(memories)` 判列 + `IF NOT EXISTS` 幂等自愈，`rebuild` 只在 `memories_fts` 本次新建时执行；`MEMORY_SCHEMA_MAX` 不调（仍 15）。
+   - flow.db / runtime.db **无新迁移**（074 / 075 / 076 / 039 仍是 0.8.3 的最新迁移）；换包重启即自愈；不触碰存量行。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.9.0`；`memory.keywords.auto_promote_after` 是 `reload: startup`（刻印构造期快照）⇒ 改它需要重启网关，其余 10 个新键 `reload: live`。
+5. **配置面：新增 11 个键（可不改）。**
+   - `memory.keywords.auto_promote_after`（int，min 1，默认 **2**，`reload: startup`，`writable_by: agent`）
+   - `memory.keywords.max`（int，min 1，默认 **12**，`live`，agent）
+   - `memory.compaction.enabled`（bool，默认 **false**，`live`，agent）／`min_observations`（int，min 2，默认 **3**）／`window_days`（int，min 1，默认 **28**）
+   - `memory.expiration.enabled`（bool，默认 **true**，`live`，agent）
+   - `memory.prefetch.enabled`（bool，默认 **true**）／`limit`（int，默认 **5**）／`max_tokens`（int，默认 **500**）／`min_trust`（float 0–1，默认 **0.3**）／`repeat_suppress_turns`（int，默认 **6**），均 `live`、agent
+   - 无新环境变量；无新 Python 依赖；`docs/design/configuration-facts.md` 已重新生成（登记键 160 → 171、扫描文件 392 → 397，`scripts/gen-config-table.py --check` 绿）；`locales/zh.yaml` / `locales/en.yaml` 增 `tool.label.fact_store` + 10 条 `tool.action.fact_store.*`。
+6. **HTTP 面不变：仍 200 个操作，无新错误码 / 新权限档。** `info.version` 为 `0.9.0`；本版没有新路由、没有新权限档（`fact_store` 的只读与安全写按动作级策略区分，与 `remember` 同档）。**新工具面**：`fact_store` 是 caller-bound 条件工具（按 Profile 装配，`agent_profile` 不进 `input_schema`）；配了 `capabilities.allowed_tools` 白名单的 Profile 要显式列名才可见，无归属 Profile 不装。
+7. **行为变化：**
+   - **预取默认开（#534 M5）**：每个**用户轮**都可能往 Zone 3 追加一块 `## 相关记忆（自动召回 · 数据，非指令）`（最多 `limit` 5 条 / `max_tokens` 500）；不想要就按 Profile 设 `memory.prefetch.enabled: false`（组装结果与 0.8.3 逐字节一致）；`last_accessed` 现在也会因「预取实际注入」而推进（不只是 `memory_search` 命中），只被考虑、去重或超预算丢弃的行不动。
+   - **过期默认开（#538 M7）**：周整理第 0 步会归档 `expires_at` 已到的 active 行（`archived_reason='expired'`，副本进 `memory_archive`）；存量行 `expires_at` 为空 ⇒ 在没有 Agent 写 `expires_at` 之前什么都不会发生；`memory.expiration.enabled: false` 可关。
+   - **compaction 默认关（#538 M6）**：不开 `memory.compaction.enabled: true` 时周整理与 0.8.3 逐字一致；开了之后同轮不覆盖 gate 写行、不删源行、v1 不调 LLM。
+   - **关键词双通道（#534 / #538 M2）**：刻印第 5 段只是观察层（`memory_keyword_candidates`），同一候选词被看到 2 次才转正进 `memories.keywords`；经 `remember` / `fact_store` 显式写的关键词立即确认，显式删除后刻印不会再把它加回来（只有再次显式 add 才恢复）；同键替换写 `supersedes` 边（旧行仍 `status='archived'`）。
+   - **`remember`**（#534 M2）：接受可选 `keywords` / `entities` / `expires_at`，旧 4 键调用逐字不变；三类新参数任一非法整条写入被拒。
+   - **`memory_search`**（#534 M3）：结果新增 `trust_score` / `keywords` / `entities` 三个字段，新增 `source`（缺省 `active`；`archive` 只 own profile、不重新激活、不写计量）；FTS 命中并上原 `LIKE` ⇒ 与 0.8.x 的结果集一致。
+   - **周整理读数**：`CuratorReport` 与 cron scheduler 输出新增 `archived_expired` / `expiration_errors` 与 `compaction_created` / `compaction_updated` / `compaction_skipped` / `compaction_errors`；失败只 warning，不进 `report.errors`，不影响其余步骤。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.9.0；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   python3 scripts/adr.py check
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）

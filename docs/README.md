@@ -11,7 +11,7 @@
 - **复盘** `postmortem/`：事故根因、修复与防复发
 - **维护** `maintenance/`：仓库级策略（提交历史规则等）
 - **Runbook** `runbooks/`：需要按步骤执行的运维动作（切换 / 回滚 / 观察期判据）
-- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.8.3.md](releases/v0.8.3.md)；上一版 [releases/v0.8.2.md](releases/v0.8.2.md)）
+- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.9.0.md](releases/v0.9.0.md)；上一版 [releases/v0.8.3.md](releases/v0.8.3.md)）
 - **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）——**一文件一决策 + 索引**（条目在 `docs/adr/ADR-<ID>-<slug>.md`，`ADR.md` 是索引与写作规范）
 
 ## 推荐阅读顺序
@@ -62,7 +62,7 @@
 44. [design/agents-md.md](design/agents-md.md) — 团队规范 `AGENTS.md`：五个发现域（instance / profile / repo / nested / project）、管理员层高于仓库层、64/128 KiB 预算按优先级分配（0.8.0 · #296 设计：项目层接上线 + 仓库 / 嵌套发现；0.8.0 已落地 M1–M4）
 45. [design/adr-stable-id.md](design/adr-stable-id.md) — ADR 稳定 ID（`ADR-A001`…`Z999`，4 字符宽）与一文件一决策（0.8.0 · #339 设计）：`docs/adr/ADR-<ID>-<slug>.md`、ID 冻结与进位规则、取代链（`Supersedes` / `Superseded by` / `Related`）、最老优先确定性迁移与 mapping、`scripts/adr.py`（`next` / `check` / `index` / `migrate`）、`check-docs.sh` [D] 改写、`docs/ADR.md` 退役为索引（0.8.0 已落地 M1–M5，111 条迁移）
 46. [design/workflow-policy-clone-rebind.md](design/workflow-policy-clone-rebind.md) — workflow 策略克隆与存量 Issue 重绑（0.8.2 · #511 设计）：`POST /v1/workflow/policies/{policyKey}/clone`（源在路径、`If-Match: rev=0`、忠实拷贝 14 条迁移边 + 16 条角色行、坏源 fail closed）与 `POST /v1/workflow/policies/{policyKey}/rebind-issues`（两种选择器：`issue_ids` ≤500 或 `project_id + from_policy_key` + 过滤；可迁判据 = 当前状态 ∈ 目标策略可达节点集，与 `validate_reachability` 同一支；跳过并报告 vs 整批拒绝的判定表；单事务 + 行级 revision CAS；权限逐项目 `workflow:manage`）、绑定漂移块 `existing_issues`（派生不落库，`PUT` / `GET` 同形）、审计（`workflow.policy_changed` 带 `operation="clone"` / 每 Issue 一条 `issue.workflow_policy_changed`）、CLI `shepherd workflow policy clone|rebind-issues`、零迁移与 M1 / M2 拆分
-47. [design/memory-retrieval-governance.md](design/memory-retrieval-governance.md) — memory 检索与治理（0.8.2 · #534–#538 评估设计）：常驻注入 + 按需召回两级读模型、`memory_search` v1（`own`/`shared` 两档 scope、caller 绑定、内容只读——0.8.3 起命中后使用计量写 `last_accessed`、有界输出）、注入块截断指针行、注入 token 预算与最坏上界守卫、`update_evidence` 重置衰减钟；冲突/去重/forget、FTS5、`last_accessed` 排序语义与 `user_profiles` 画像接线只定稿或留后续（0.8.2 纳入 M1a–M1c，零迁移 / 零新配置键；0.9.0 M4 落地 `fact_store`：search/probe/related/history/entities + feedback/keywords/add/update/forget）
+47. [design/memory-retrieval-governance.md](design/memory-retrieval-governance.md) — memory 检索与治理（0.8.2 · #534–#538 评估设计）：常驻注入 + 按需召回两级读模型、`memory_search` v1（`own`/`shared` 两档 scope、caller 绑定、内容只读——0.8.3 起命中后使用计量写 `last_accessed`、有界输出）、注入块截断指针行、注入 token 预算与最坏上界守卫、`update_evidence` 重置衰减钟；冲突/去重/forget、FTS5、`last_accessed` 排序语义与 `user_profiles` 画像接线只定稿或留后续（0.8.2 纳入 M1a–M1c，零迁移 / 零新配置键；0.9.0 M4 落地 `fact_store`：search/probe/related/history/entities + feedback/keywords/add/update/forget；M5 逐轮 prefetch（Zone 3 事实块，默认 5 条 / 500 token）、M6 周整理 compaction 折成 pattern 行（默认关）、M7 到期扫描归档、M8 lineage 级联与边守卫，落地记录见 §7.9–§7.14）
 48. [design/cron-time-bounds.md](design/cron-time-bounds.md) — cron 时间上限 `until` 与可配置 `max_runs` 上限（0.8.2 · #521 设计）：次数 + 日期两个维度「先到先停」、到期 `stop_reason='expired'` 与通知、`update` 只收紧 / `renew kind=until` 人类批准推后、`revoke` 按 `base_until` 重算、`tools.cron.max_runs_limit` 配置键与迁移 038（0.8.2 已落地 M1–M3）
 
 ## 对外接口与状态完整性
@@ -82,7 +82,7 @@
 - [design/takeover.md](design/takeover.md) — 接管安全：租约过期 ≠ 进程停止（前置检查 `takeover_unconfirmed` / 静默窗口 / 工作区标识 / 服务端能力边界）
 - [design/release-gate.md](design/release-gate.md) — 门禁 fail-closed 细则：判不了 = 不放行（`check_error`）、三种「判不了」的处置、可观测性与 doctor F4
 - [contracts/release-gate.md](contracts/release-gate.md) — 门禁契约：release_gate / gate_token / 触发器兜底 / 代码托管钩子契约
-- [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，200 个操作；0.8.2 新增拒绝审计读面与 #511 策略克隆 / 存量 Issue 重绑操作；0.8.3 新增 #434 M1 late-verdicts 端点）
+- [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，200 个操作；0.8.2 新增拒绝审计读面与 #511 策略克隆 / 存量 Issue 重绑操作；0.8.3 新增 #434 M1 late-verdicts 端点；0.9.0 无新增操作，仅 `info.version` → 0.9.0）
 - [contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql) — **历史基线（023）**：Issue 化重构前落地的核心层增量，表/列名已由运行时迁移改为 `issues` / `issue_id`；当前 schema 以 `flow/db.py::ensure_schema()` 为准
 - [contracts/release-gate-schema.sql](contracts/release-gate-schema.sql) — **历史基线（024）**：门禁层（`gate_policy` 空表时完全不生效），表/列名同上已 Issue 化
 - [api-deploy.md](api-deploy.md) — 部署只读接口：独立用户 + 只读 `flow.db` + 内网反代（权限台账 / `/ready` 排障 / 回滚）
