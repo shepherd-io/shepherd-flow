@@ -144,7 +144,6 @@ class MemoryGate:
         *,
         max_candidates: int = 5,
         min_confidence: float = MIN_CONFIDENCE,
-        pattern_threshold: int = 3,
         prefilter: Optional[ImprintPrefilter] = None,
         prefilter_enabled: bool = True,
         keyword_auto_promote_after: Optional[int] = None,
@@ -154,7 +153,9 @@ class MemoryGate:
         self.backend = backend
         self.max_candidates = max_candidates
         self.min_confidence = min_confidence
-        self.pattern_threshold = pattern_threshold
+        # 注：旧的 ``pattern_threshold`` 是「存而不用」的假旋钮（只赋值、无消费者）——
+        # 0.9.0 M6 已删除；compaction 的聚类阈值走 ``memory.compaction.min_observations``
+        # （config_loader / curator），不在闸门上另留一个能调却不生效的参数。
         # 关键词策略（0.9.0 M2）：默认值来自 DEFAULT_CONFIG['memory']['keywords']
         default_after, default_max = keyword_policy_defaults()
         self.keyword_auto_promote_after = max(

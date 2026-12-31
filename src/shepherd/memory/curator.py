@@ -39,6 +39,11 @@ class CuratorReport:
     profiles_upgraded: int = 0       # 升级为 shared 的 trait 数
     profiles_downgraded: int = 0     # 90 天降级的 shared trait 数
     profile_errors: list[str] = field(default_factory=list)
+    # ── 记忆压缩阶段（#538-a · 0.9.0 M6）─────────────────
+    compaction_created: int = 0      # 新插入的 curator pattern 行数
+    compaction_updated: int = 0      # 原地更新的 active curator pattern 数
+    compaction_skipped: int = 0      # 未达阈值 / 内容未变的簇数
+    compaction_errors: list[str] = field(default_factory=list)
 
     @property
     def total_actions(self) -> int:
@@ -61,6 +66,11 @@ class MemoryCurator:
     6. 容量溢出归档 (active memories > 100 per user)
     7. 用户画像重建 (#537)：本周有变化的 user×profile → ProfileBuilder →
        ProfileCurator 升级/降级（LLM callable 未注入或开关关闭 ⇒ 跳过）
+    8. compaction（#538-a · 0.9.0 M6）：仅 ``memory.compaction.enabled=true`` 时执行；
+       把短期 / 衰减观测按 ``(agent_profile, scope, predicate 根段, category)`` 簇归纳成
+       ``category='pattern'`` + ``source='curator'`` + ``predicate='pattern.<root>'`` 的
+       长期行（幂等更新 + ``derived_from`` 边）。**放在画像阶段之后**，避免同一轮
+       profile 读取刚生成的 pattern；失败只进 ``report.compaction_errors``。
 
     第 1 步必须先于第 2 步：衰减（apply_decay）会把 decay_started_at 写成 now，
     而晋升判据读的正是 decay_started_at or created_at —— 先衰减会把同一轮的
@@ -125,15 +135,27 @@ class MemoryCurator:
             logger.warning("Curator profile stage failed: %s", e)
             report.profile_errors.append(f"{type(e).__name__}: {e}"[:300])
 
+        # 8. compaction（#538-a）：仅在 memory.compaction.enabled=true 时执行；
+        #    放在 profile 更新之后（避免同轮反馈）；失败只进 compaction_errors，
+        #    不影响上面的记忆整理 / 画像结果。
+        try:
+            await self._run_compaction_stage(report)
+        except Exception as e:  # noqa: BLE001 — compaction 失败只 warning，不阻塞其余步骤
+            logger.warning("Curator compaction stage failed: %s", e)
+            report.compaction_errors.append(f"{type(e).__name__}: {e}"[:300])
+
         logger.info(
             "Curator weekly: short→decay=%d decay→long=%d "
             "short_decayed=%d decay_decayed=%d archived_bottom=%d archived_overflow=%d "
-            "profile_calls=%d profiles_built=%d profiles_skipped=%d profiles_failed=%d",
+            "profile_calls=%d profiles_built=%d profiles_skipped=%d profiles_failed=%d "
+            "compaction_created=%d compaction_updated=%d compaction_skipped=%d",
             report.short_to_decay, report.decay_to_long,
             report.short_decayed, report.decay_decayed,
             report.archived_bottom, report.archived_overflow,
             report.profile_calls, report.profiles_built,
             report.profiles_skipped, report.profiles_failed,
+            report.compaction_created, report.compaction_updated,
+            report.compaction_skipped,
         )
         return report
 
@@ -393,6 +415,81 @@ class MemoryCurator:
             return out
         finally:
             conn.close()
+
+    # ── 8. 记忆压缩阶段（#538-a · 0.9.0 M6）────────────
+
+    async def _run_compaction_stage(self, report: CuratorReport) -> None:
+        """把短期 / 衰减观测按簇归纳成 curator pattern 行（docs §二 / §3.5 / §7.11）。
+
+        纪律：
+        - 开关 ``memory.compaction.enabled``（默认 **false**，灰度）与阈值
+          ``memory.compaction.min_observations``（默认 3，最小 2）、
+          ``memory.compaction.window_days``（默认 28）每轮经 ``config_loader`` 现读 ⇒
+          改配置即生效（不重启）；开关关 ⇒ 本阶段直接返回，0.8.3 行为逐字不变。
+        - 放在画像阶段**之后**：同轮 profile 不读本轮刚生成的 pattern（避免反馈环）。
+        - v1 不做 LLM 生成：object 是成员 object 按频次去重拼接（``memory/compaction.py``），
+          **不把 LLM 反思写回记忆**（``learning/curator_reflector.py`` 仍只出报告）。
+        - 失败只进 ``report.compaction_errors`` + warning：不入 ``report.errors``、
+          不影响上面的记忆整理 / 画像阶段。
+        """
+        from .. import config_loader
+
+        if not config_loader.load_feature_flag("memory.compaction.enabled"):
+            return
+
+        defaults = ((config_loader.DEFAULT_CONFIG.get("memory") or {}).get("compaction") or {})
+        min_observations = self._int_setting(
+            "memory.compaction.min_observations",
+            defaults.get("min_observations", 3),
+            minimum=2,
+            report=report,
+        )
+        window_days = self._int_setting(
+            "memory.compaction.window_days",
+            defaults.get("window_days", 28),
+            minimum=1,
+            report=report,
+        )
+
+        from .compaction import compact_patterns
+
+        result = await compact_patterns(
+            self.db_path,
+            min_observations=min_observations,
+            window_days=window_days,
+        )
+        report.compaction_created += result.created
+        report.compaction_updated += result.updated
+        report.compaction_skipped += result.skipped
+        report.compaction_errors.extend(result.errors)
+        if result.errors:
+            logger.warning(
+                "Curator compaction: %d cluster(s) failed (first: %s)",
+                len(result.errors), result.errors[0],
+            )
+
+    @staticmethod
+    def _int_setting(path: str, default: int, *, minimum: int, report: CuratorReport) -> int:
+        """读非负整数配置；非法 / 过小 ⇒ 回落默认值 + warning（不失败）。"""
+        from .. import config_loader
+
+        try:
+            raw = config_loader.load_config_value(path)
+        except Exception as exc:  # noqa: BLE001 — 读配置失败不影响其余步骤
+            logger.warning("%s 读取失败（%s）⇒ 用默认值 %r", path, exc, default)
+            report.compaction_errors.append(f"{path}: {type(exc).__name__}: {exc}"[:300])
+            return int(default)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            logger.warning("%s 非整数（%r）⇒ 用默认值 %r", path, raw, default)
+            report.compaction_errors.append(f"{path}: not an int ({raw!r})"[:300])
+            return int(default)
+        if isinstance(raw, bool) or value < minimum:
+            logger.warning("%s=%r 低于下限 %d ⇒ 用默认值 %r", path, raw, minimum, default)
+            report.compaction_errors.append(f"{path}: {raw!r} < {minimum}"[:300])
+            return int(default)
+        return value
 
     # ── 7. 确认候选收集 ──────────────────────────
 

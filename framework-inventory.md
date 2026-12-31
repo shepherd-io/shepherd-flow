@@ -1,6 +1,6 @@
 # 框架库存清单 · Framework Inventory
 
-> 生成时间：2026-12-31 19:17 | 模块 25 | 工具 27 | 技能 35
+> 生成时间：2026-12-31 23:05 | 模块 25 | 工具 28 | 技能 35
 
 > 本文件由 `shepherd inventory --refresh` 自动生成（代码的派生物），是生成时刻的代码快照（非实时）。代码是唯一事实源，代码变了重跑生成器即可刷新；请勿手改。
 
@@ -257,9 +257,10 @@
 
 ### memory — 刻印引擎 — Gate + 容量管理 + 画像 + 三层记忆整理器 + 共享信号层 + 共享记忆作用域.
 - memory/capacity.py: `CapacityManager`
+- memory/compaction.py: `CompactionResult`、`predicate_root`、`render_pattern_object`、`compact_patterns`
 - memory/curator.py: `CuratorReport`、`MemoryCurator`
 - memory/cursor.py: `legacy_cursor_key`、`UnreadCursor`
-- memory/gate.py: `GateCandidate`、`GateResult`、`MemoryGate`
+- memory/gate.py: `parse_keywords_segment`、`GateCandidate`、`GateResult`、`MemoryGate`
 - memory/knock.py: `scope_for`、`target_from_scope`、`build_envelope`、`normalize_envelope`、`write_knock`、`list_knocks`、`already_delivered`、`claim_knock`、`release_knock`、`consume_knock`、`reclaim_stale_claims`、`render_knock_message`
 - memory/prefilter.py: `Rule`、`is_pure_pleasantry`、`PrefilterDecision`、`PrefilterStats`、`ImprintPrefilter`、`skip_lines`
 - memory/profile_builder.py: `ProfileTrait`、`CuratorResult`、`ProfileBuilder`、`ProfileCurator`
@@ -349,6 +350,7 @@
 - tools/concurrency.py: `read_file_is_concurrency_safe`、`search_files_is_concurrency_safe`、`list_dir_is_concurrency_safe`、`git_is_concurrency_safe`、`web_search_is_concurrency_safe`、`session_search_is_concurrency_safe`
 - tools/cron_tool.py: `set_approval_deps`、`set_cron_remove_context`、`set_locale`、`MaxRunsLimitConfigError`、`max_runs_limit`、`handler`
 - tools/db_query.py: `db_name_for_path`、`is_framework_db_location`、`db_map_block`、`validate_sql`、`format_table`、`db_query`
+- tools/fact_store.py: `create_fact_store_tool`、`default_backend_getter`
 - tools/gen_inventory.py: `InventoryResult`、`collect_modules`、`collect_tools`、`collect_skills`、`collect_migrations`、`generate_inventory`、`build_compact_summary`、`run_cli`、`main`
 - tools/git_tool.py: `git`
 - tools/issue.py: `normalize_acting_as`、`create_handler`、`list_handler`、`view_handler`、`set_bind_callbacks`、`set_bind_context`、`bind_handler`、`set_locale`、`flow_bind_handler`、`owner_handler`、`assign_handler`、`update_handler`、`handler`、`create_story_tool`
@@ -358,7 +360,7 @@
 - tools/issue_flow.py: `start_handler`、`progress_handler`、`set_approval_deps`、`set_approval_context`、`request_acceptance_card`、`apply_acceptance_decision`、`set_profile`、`set_advance_callbacks`、`set_resolve_callbacks`、`advance_handler`、`complete_handler`、`handler`、`create_story_flow_tool`
 - tools/list_dir.py: `list_dir`
 - tools/memory.py: `create_memory_tool`
-- tools/memory_search.py: `build_search_sql`、`format_hits`、`create_memory_search_tool`
+- tools/memory_search.py: `build_fts_match_expression`、`build_search_sql`、`FtsUnavailable`、`format_hits`、`parse_search_args`、`fetch_search_hits`、`create_memory_search_tool`
 - tools/patch_tool.py: `patch`
 - tools/proc_notify.py: `set_sink`、`get_sink`、`emit`、`HitState`、`Notifier`、`finish_notification`、`get_notifier`、`set_notifier`、`reset_notifier`、`note_hit`、`notify_finish`、`note_trace`
 - tools/proc_registry.py: `ProcHandleError`、`HandleExpired`、`UnknownHandle`、`InvalidHandle`、`IdentityMismatch`、`TooManyProcs`、`ProcRecord`、`LogSlice`、`ProcRegistry`、`get_registry`、`set_registry`、`reset_registry`
@@ -385,7 +387,7 @@
 - workspace/lifecycle.py: `LifecycleError`、`Event`、`SweepReport`、`parse_time`、`sha256_of`、`move_file`、`append_event`、`read_events`、`latest_events`、`entry_state`、`owners_for`、`check`、`write`、`promote`、`discard`、`defer`、`duplicates`、`ttl_settings`、`sweep`
 - workspace/tool.py: `set_locale`
 
-## 工具 · Tools（27）
+## 工具 · Tools（28）
 
 ### cron（cron_tool.py）
 - 登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own periodic jobs. action: list | show | create | update | enable | disable | remove | renew. 创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制： - 归属 = 调用者自己（
@@ -395,6 +397,9 @@
 
 ### declare_closure（declare_closure.py）
 - 声明一条**收尾**（deliver / answer）交给框架在**回合边界写出一次** —— 收尾是**回合级**的：先声明完接着干活也行，多次声明以**最后一次为准**。 · deliver → 交付本次协作的产出（含失败），对话闭合 · answer → 答复对端的一次性咨询（query），对话闭合 🚫 收尾**不能**用 send_message 直发（本地会拒绝）—— 直发的收尾进不了
+
+### fact_store（fact_store.py）
+- Fact Store：记忆事实的检索 / 实体探测 / 关系 / 历史 / 反馈 / 关键词入口；写入委托 remember（同一写路径）。 WHEN TO USE: - 按关键词找事实 → action=search（FTS5；scope=own 缺省 | shared 共享长期；tier；source=active | archive） - 只知道实体（人 / 项目 / 系统名）想找它相关的事
 
 ### list_dir（list_dir.py）
 - Use this instead of ls / ls -la / find in terminal. 列目录 · List what is in a directory (single action, read-only, no approval). Parameter to flag mapping: `show_hidden=true` ↔ `ls -a`; `kind='dirs'` / 

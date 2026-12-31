@@ -2339,6 +2339,11 @@ class CronScheduler:
             "profiles_upgraded": report.profiles_upgraded,
             "profiles_downgraded": report.profiles_downgraded,
             "profile_errors": report.profile_errors[:3],
+            # compaction（#538-a）：开关关 ⇒ 三项恒 0（0.8.3 输出逐字不变的定义域）
+            "compaction_created": report.compaction_created,
+            "compaction_updated": report.compaction_updated,
+            "compaction_skipped": report.compaction_skipped,
+            "compaction_errors": report.compaction_errors[:3],
         }
 
     def _curator_llm_callable(self):

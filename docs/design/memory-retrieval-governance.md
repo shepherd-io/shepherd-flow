@@ -548,7 +548,8 @@
    列）；supersede / expire / delete 级联 = 下游一并归档并标原因（`reason='parent_superseded'`），
    不物理删。
 5. **清理假开关**：`MemoryGate(pattern_threshold=3)` 存而不用 —— compaction 若不用它，
-   0.8.3 顺手删参数（不留「看起来能调」的旋钮）。
+   0.8.3 顺手删参数（不留「看起来能调」的旋钮）。**0.9.0 M6 已删除该参数与属性**；compaction
+   的阈值走 `memory.compaction.min_observations`（见 §7.11）。
 
 **工作量**：设计 ≈ 0.5 人日；实现 ≈ 3–5 人日 + 迁移 + 首启/自愈两路径测试。
 **风险**：高（自动写长期行会被当作「已验证」记忆注入；聚类质量无 ground truth）⇒ 必须默认关
@@ -1082,6 +1083,57 @@
   `test_tool_visibility.py` + `test_summary_turn.py` + `test_tool_allowlist.py` 等全绿。
 - **不改**：迁移 077 / `MEMORY_SCHEMA_MAX`、`memory_search` 语义与使用计量写手、
   `remember` 工具面、权限档、flow 契约。
+
+---
+
+### 7.11 落地记录（0.9.0 · M6 memory compaction）
+
+> 对应 0.9.0 设计《记忆生命周期（#538）》§二。**本卡只做 compaction**（归纳成 pattern +
+> `derived_from` 边）：不做 expiration / lineage 级联 / 反思写回。复用 M1 已合入的 077 schema
+> （`memory_links` / `keywords` / `trust_score`）：**本卡不新增迁移、不改 077**。
+
+- **入口与顺序** `memory/curator.py`：`MemoryCurator.run_weekly()` 第 8 步
+  `_run_compaction_stage(report)` —— 在画像阶段（第 7 步）**之后**，避免同一轮 profile 读取刚
+  生成的 pattern；仅 `memory.compaction.enabled=true` 时执行（默认 **false**，灰度）。开关 / 阈值
+  每轮经 `config_loader` 现读（live）；关 ⇒ 周整理与 0.8.3 逐字一致。
+- **聚类** `memory/compaction.py::compact_patterns`：候选 = `status='active'` +
+  `tier IN ('short_term','decay')` + `category NOT IN ('signal','pattern')` + 最近
+  `memory.compaction.window_days`（默认 28）天内更新（按 `MAX(updated_at, created_at)` 判）。
+  聚类键 = `(agent_profile, scope, predicate 根段, category)`；根段 = `.` 前第一段（无点则全串，
+  按 `norm` 归一化）；至少 `memory.compaction.min_observations`（默认 3，最小 2）条**且至少 2 个
+  不同 object** 才生成（全部同 object 的簇 skip —— 否则只是把同一句话再念一遍）。空根段不入簇。
+- **pattern 行**：`tier='long_term'`、`category='pattern'`、`source='curator'`、
+  `predicate='pattern.<root>'`、`scope` / `agent_profile` 同源；`user_id` 只在成员同为同一非空
+  user 时带上（混合用户 / `scope='agent'` ⇒ NULL，注入按 `user_id` 过滤 ⇒ 不会被错注入给别的
+  用户）；`object` = 成员 object 按频次降序（并列按首次出现）去重取前 5 条拼接
+  `归纳 · N 条观测：a；b；c`（≤500 字符，空白折叠，超长截断最后一条加 `…`；N = 成员数）；
+  `confidence` / `trust_score` = 成员平均（4 位小数）；`evidence_count` = 成员数；`keywords` =
+  成员 keywords 去重取前 `memory.keywords.max`（默认 12）条。**v1 不做 LLM 生成**，也不把 LLM
+  反思写回记忆（`learning/curator_reflector.py` 仍只出报告）。
+- **幂等 / 更新**：同 `(agent_profile, scope, predicate)` 已存在 active `source='curator'` +
+  `category='pattern'` 行 ⇒ **原地更新**（不新建、不堆叠；内容与成员集合都没变 ⇒ 跳过且不写库）；
+  多个重叠行时取最小 id。`derived_from` 边（pattern → 成员）对齐到当前成员集合（不在簇里的父边
+  删掉，成员边 `INSERT OR IGNORE`）；**不删源行**；**不覆盖 gate 写入行**（gate 的
+  `category='pattern'` 行 `source='stated'` 等只读不碰，且不进候选）。
+- **配置键**（`DEFAULT_CONFIG['memory']['compaction']` 单一真源）：`memory.compaction.enabled`
+  （bool，默认 **false**，live，agent）、`memory.compaction.min_observations`（int，min 2，默认 3，
+  live，agent）、`memory.compaction.window_days`（int，min 1，默认 28，live，agent）；
+  `configuration-facts.md` 已重生成（登记键 162 → 165、扫描文件 393 → 394）。非法 / 低于下限的
+  整数值回落默认 + warning（进 `report.compaction_errors`），不因配置写坏而炸掉周整理。
+- **可观测**：`CuratorReport` 增 `compaction_created` / `compaction_updated` /
+  `compaction_skipped` / `compaction_errors`；`cron/scheduler.py::_run_curator` 返回值透传同名键
+  （+ `compaction_errors[:3]`，关时三项恒 0）；日志行追加三项计数。失败只 warning：单簇事务回滚记
+  一条 error 不阻塞其余簇；整阶段异常只进 `compaction_errors`，**不入 `report.errors`**、不影响
+  记忆整理 / 画像阶段（scheduler 仍返回 `status=ok`）。
+- **假旋钮清理**：`MemoryGate(pattern_threshold=3)` 存而不用 → **删除该参数与属性**（compaction
+  的阈值走 `memory.compaction.min_observations`）；见 §3.5 第 5 条。
+- **测试**：新增 `tests/test_memory_compaction.py`（34 例：根段归一化 / 渲染标记·top-K·≤500 截断 /
+  配置默认值与 schema / 假旋钮已删 / 关闭时 0.8.3 一致 / 开启生成全字段 / 幂等重跑 / 成员变化原地
+  更新 / 阈值与窗口（含配置覆盖）/ gate pattern 行不覆盖·不进候选 / 既有 curator pattern 不被短簇
+  改写 / signal·pattern 排除 / profile·scope 隔离 / 混合用户得 NULL user_id / 类别不混簇 /
+  整阶段失败只 warning / 单簇失败不阻塞其余簇 / 非法配置回落默认 / scheduler 输出计数（开·关））。
+- **不改**：迁移 077 与自愈 DDL、flow 契约、权限档、locale、`MEMORY_SCHEMA_MAX`、
+  `MemoryBackend` 接口；无新环境变量、无新 Python 依赖。
 
 ---
 

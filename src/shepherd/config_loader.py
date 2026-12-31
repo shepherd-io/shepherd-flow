@@ -429,6 +429,22 @@ DEFAULT_CONFIG: dict = {
             # 0 = 不调用；默认 3 ⇒ 每轮最多 3 个 user×profile 调 LLM。
             "max_llm_calls": 3,
         },
+        # ── 记忆压缩 · Memory compaction（#538-a · 0.9.0 M6）──
+        # 依据：docs/design/memory-retrieval-governance.md §3.5 / §7.11。
+        # 周整理第 8 步（画像阶段之后）：把短期 / 衰减观测按
+        #   (agent_profile, scope, predicate 根段, category) 簇归纳成
+        #   tier='long_term' + category='pattern' + source='curator' +
+        #   predicate='pattern.<root>' 的长期行（幂等、不删源行、不覆盖 gate 行）。
+        # 消费方：memory/curator.py::_run_compaction_stage 每轮经 load_feature_flag /
+        #   load_config_value 读 ⇒ 改配置即时生效（不重启）。
+        "compaction": {
+            # 总开关（默认**关**，灰度）：关 ⇒ 周整理与 0.8.3 逐字一致
+            "enabled": False,
+            # 一簇至少几条观测才生成 pattern（且至少 2 个不同 object）
+            "min_observations": 3,
+            # 只看最近 N 天内更新过的观测（MAX(updated_at, created_at)）
+            "window_days": 28,
+        },
     },
     # ── 业务线成长闭环 · Business-line growth loop ──
     # 归因分析器（采集 → 归因 → 建议 → 人工确认 → 回写 → 验证 的第 ②③⑥ 步）。

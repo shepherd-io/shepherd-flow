@@ -825,6 +825,31 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         ),
     ),
 
+    # ── 记忆压缩 · Memory compaction（#538-a · 0.9.0 M6 · docs/design/memory-retrieval-governance.md §3.5）──
+    "memory.compaction.enabled": _S(
+        "bool", reload="live", writable_by="agent",
+        note=(
+            "周整理第 8 步 compaction 总开关（默认 false，灰度）；"
+            "memory/curator.py::_run_compaction_stage 每轮经 load_feature_flag 读，"
+            "关 ⇒ 周整理与 0.8.3 逐字一致"
+        ),
+    ),
+    "memory.compaction.min_observations": _S(
+        "int", min=2, reload="live", writable_by="agent",
+        note=(
+            "compaction 生成 pattern 的最少观测数（默认 3；另需至少 2 个不同 object）；"
+            "memory/curator.py::_run_compaction_stage 每轮经 load_config_value 读，"
+            "非法 / 低于下限 ⇒ 回默认值 + warning"
+        ),
+    ),
+    "memory.compaction.window_days": _S(
+        "int", min=1, reload="live", writable_by="agent",
+        note=(
+            "compaction 只看最近 N 天内更新过的观测（默认 28，按 MAX(updated_at, created_at)）；"
+            "memory/curator.py::_run_compaction_stage 每轮经 load_config_value 读"
+        ),
+    ),
+
     # ── 业务线成长闭环 · Business-line analyzer ──
     "business_line.analyzer.enabled": _S(
         "bool", reload="live", writable_by="agent",
