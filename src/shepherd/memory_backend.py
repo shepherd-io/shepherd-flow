@@ -607,6 +607,25 @@ class MemoryBackend(ABC):
         """读该记忆的关键词候选行（可按 promoted 过滤）。"""
         raise NotImplementedError
 
+    async def record_feedback(
+        self,
+        memory_id: int,
+        *,
+        actor_profile: str,
+        helpful: bool,
+        reason: str = "",
+        actor_kind: str = "agent",
+    ) -> Optional[dict[str, Any]]:
+        """记录一次事实反馈（``memory_feedback`` + 同事务更新 ``trust_score``）。
+
+        只接受本 profile 的 active 行（``agent_profile = actor_profile`` ·
+        ``status='active'`` · ``category <> 'signal'``），否则返回 ``None``。
+        ``trust_score += 0.1``（helpful）/ ``-= 0.1``，clamp ``[0, 1]``；
+        **不改** ``confidence`` / ``evidence_count`` / ``status`` / ``updated_at``。
+        返回 ``{"fact_id", "helpful", "trust_before", "trust_after", "feedback_id"}``。
+        """
+        raise NotImplementedError
+
     async def add_memory_link(
         self, child_id: int, parent_id: int, relation: str,
     ) -> bool:
@@ -2015,6 +2034,59 @@ class ImprintBackend(MemoryBackend):
     MEMORY_LINK_RELATIONS: tuple[str, ...] = (
         "derived_from", "supersedes", "contradicts", "relates_to",
     )
+
+    #: 单次 feedback 对 ``trust_score`` 的步长 · Trust step per feedback.
+    FEEDBACK_TRUST_STEP = 0.1
+
+    async def record_feedback(
+        self,
+        memory_id: int,
+        *,
+        actor_profile: str,
+        helpful: bool,
+        reason: str = "",
+        actor_kind: str = "agent",
+    ) -> Optional[dict[str, Any]]:
+        """``fact_store(action='feedback')`` 的写入端（同一事务：追加行 + 改 trust）.
+
+        - 归属锁：只接受 ``agent_profile = actor_profile``、``status='active'``、
+          ``category <> 'signal'`` 的行 ⇒ 别人的 / 共享的 / 归档的 / 信号行一律
+          ``None``（调用方明确报错，不静默改别人的信任分）；
+        - ``trust_score`` 步长 ±:data:`FEEDBACK_TRUST_STEP`，clamp ``[0, 1]``
+          （四舍五入到 6 位小数，避免 0.1 的浮点漂移）；
+        - 只写 ``memory_feedback`` 一行与 ``memories.trust_score`` 一列 ——
+          ``confidence`` / ``evidence_count`` / ``status`` / ``updated_at`` 都不动。
+        """
+        delta = self.FEEDBACK_TRUST_STEP if helpful else -self.FEEDBACK_TRUST_STEP
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, trust_score FROM memories WHERE id = ? AND agent_profile = ?"
+                " AND status = 'active' AND category <> 'signal'",
+                (memory_id, actor_profile),
+            ).fetchone()
+            if row is None:
+                return None
+            raw = row["trust_score"]
+            before = 0.5 if raw is None else float(raw)
+            after = round(min(1.0, max(0.0, before + delta)), 6)
+            cur = conn.execute(
+                "INSERT INTO memory_feedback"
+                " (memory_id, actor_profile, actor_kind, helpful, reason, created_at)"
+                " VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'))",
+                (memory_id, actor_profile, actor_kind, 1 if helpful else 0, reason),
+            )
+            conn.execute(
+                "UPDATE memories SET trust_score = ? WHERE id = ?",
+                (after, memory_id),
+            )
+            conn.commit()
+            return {
+                "fact_id": int(memory_id),
+                "helpful": bool(helpful),
+                "trust_before": before,
+                "trust_after": after,
+                "feedback_id": int(cur.lastrowid or 0),
+            }
 
     @staticmethod
     def _memory_link_path_exists(

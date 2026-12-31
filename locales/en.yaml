@@ -211,6 +211,18 @@ tool:
     remember:
       add: "{predicate}"
       forget: "forget {predicate}"
+    # Fact Store (0.9.0 M4) — action-level preview · Fact Store 动作级预览
+    fact_store:
+      search: "{query}"
+      probe: "{entity}"
+      related: "related {fact_id}"
+      history: "history {fact_id}"
+      entities: "list entities"
+      feedback: "feedback {fact_id}"
+      keywords: "keywords {fact_id}"
+      add: "{predicate}"
+      update: "{predicate}"
+      forget: "forget {predicate}"
     session_search: "{query}"
     cron:                            # multi-action tool · 单工具多动作（按 args[action] 分支）
       list: "list jobs"

@@ -1024,6 +1024,60 @@
 - **不改**：迁移 077 与自愈 DDL（消费 M1 已合入 schema）、`confidence` / `evidence_count` 原义、
   flow 契约、权限档、locale（remember 工具无本地化描述键，无新增 action）。
 
+### 7.10 落地记录（0.9.0 · M4 `fact_store` 工具 + 事实反馈）
+
+> 对应 0.9.0 设计《记忆检索与 Fact Store》§二（工具面 / 动作 / 可见性）与
+> 《2026-12-30 0.9.0 开发规划》M4。**本卡只做 `fact_store` 工具 + `record_feedback`**：
+> 不做 prefetch，不再改迁移（消费 M1 的 077 形状）。
+
+- **新工具** `src/shepherd/tools/fact_store.py` —— caller-bound、**按 Profile 装配**
+  （policy `conditional=True`；`core/loop.py::_register_fact_store` 懒 import + 注册，
+  与 `session_search` / `memory_search` 同一条；无归属 / 白名单没点名 ⇒ 不装）。
+  `agent_profile` 不进 `input_schema`；`add / update / forget` 委托 `remember` 的
+  **同一个 handler**（不复制 SQL；`forget` 只归档不物理删除）。
+- **动作面**（10 个，一次定稿）：
+  - 只读（`mode=ro` 连接、**零写入**、`read_only` / `summary_turn: true` / `class=read`）：
+    `search`（复用 `memory_search` 的 `parse_search_args` + `fetch_search_hits` +
+    `format_hits`，只换 `TOOL_ICONS` 图标 `🧠` 与报错前缀）、`probe`（实体规范名 / 别名
+    `norm` 精确匹配，不做模糊；按 `trust_score → confidence → updated_at → id` 排）、
+    `related`（当前行 + `memory_links` 1 层 parents/children + 同实体其他可见 active facts）、
+    `history`（当前行 + 本 profile `memory_archive` 同 `original_id` 副本 + lineage 边；
+    v1 无字段级 diff；行被 `archive_to_external` 移走后仅凭归档副本也能查）、
+    `entities`（本 profile 实体列表 + alias / fact 计数）。
+  - 安全写（`safe_write` / `summary_turn: false` / `class=execute`，**不新增权限档**）：
+    `feedback`、`keywords`、`add`、`update`、`forget`。
+- **可见性**：本 profile own（`agent_profile = caller`）+ `is_shared=1 AND tier='long_term'`
+  的 shared；一律排除 `category='signal'`；shared 要显式 `scope=shared`。archive 副本只本 profile。
+- **`record_feedback`**（`memory_backend.py::ImprintBackend`）：同一事务
+  `INSERT memory_feedback` + `UPDATE memories.trust_score`；步长 `FEEDBACK_TRUST_STEP = 0.1`
+  （±，clamp `[0,1]`、四舍五入 6 位）；归属锁 `agent_profile = actor_profile AND
+  status='active' AND category <> 'signal'`（不匹配 ⇒ `None`，工具明确报错）；
+  `confidence` / `evidence_count` / `status` / `updated_at` **不动**。
+- **`keywords`**：`validate_keywords(max_keywords=memory.keywords.max)` 先校验（非法 / 超限
+  拒绝或进 `rejected`，不静默）；只本 profile active 行；调用
+  `confirm_explicit_keywords(add=…, remove=…)` 立即生效（写 `memories.keywords` + 候选行
+  `source='explicit'` / `promoted=0|1`，立刻可被 FTS 命中 / 失焦）。
+- **输出**：`search` 与 `memory_search` 同形（首行回显 + 命中数 + 每条两行 + 4,000 字符上限
+  `MAX_OUTPUT_CHARS` 裁剪明说）；`probe / related / history / entities` 统一
+  `_compose` 预算截断（`总输出已达 4000 字符上限，已截断：仅显示前 N 条 · output truncated`）；
+  `keywords: -` = 缺失 / 未确认，模型用 `action='keywords'` 补写。
+- **同步点**：`TOOL_ICONS`（`gateway/status.py`）加 `fact_store: 🧠`；`locales/en.yaml` /
+  `locales/zh.yaml` 加 `tool.label.fact_store`（`事实` / `fact_store`）与
+  `tool.action.fact_store.*` 10 个动作模板；`core/loop.py` 装配调用；`tests/test_tool_allowlist.py`
+  的 caller-bound 集合断言加入 `fact_store`。
+- **测试**：新增 `tests/test_fact_store.py`（21 例：schema/policy/图标/locale/装配绑定 +
+  allowlist 收窄；只读动作全表快照零写入；search 字段与 own/shared/archive 可见性；
+  probe 规范名/别名/大小写空白变体/无命中/隔离；related 1 层边与同实体 facts；
+  history 当前行 + 归档副本 + lineage；entities 计数与隔离；feedback ±0.1 / clamp /
+  四字段不动 / 拒绝非布尔·超长·别人的·共享·归档·signal；keywords 立即生效·可删·
+  上限 rejected·归属拒绝；add/update/forget 与 remember 行形状一致·supersedes 边·
+  fact_id 反查 predicate·幂等；后端未接线报错）。定向套件：
+  `tests/test_fact_store.py` + `test_memory_search.py` + `test_memory_search_fts.py` +
+  `test_tool_policy.py` + `test_remember_wiring.py` + `test_remember_tool.py` +
+  `test_tool_visibility.py` + `test_summary_turn.py` + `test_tool_allowlist.py` 等全绿。
+- **不改**：迁移 077 / `MEMORY_SCHEMA_MAX`、`memory_search` 语义与使用计量写手、
+  `remember` 工具面、权限档、flow 契约。
+
 ---
 
 ## 八、测试清单

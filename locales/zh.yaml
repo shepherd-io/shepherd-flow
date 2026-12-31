@@ -205,6 +205,18 @@ tool:
     remember:
       add: "{predicate}"
       forget: "遗忘 {predicate}"
+    # Fact Store（0.9.0 M4）· 动作级预览
+    fact_store:
+      search: "{query}"
+      probe: "{entity}"
+      related: "关系 {fact_id}"
+      history: "历史 {fact_id}"
+      entities: "查看实体"
+      feedback: "反馈 {fact_id}"
+      keywords: "关键词 {fact_id}"
+      add: "{predicate}"
+      update: "{predicate}"
+      forget: "遗忘 {predicate}"
     session_search: "{query}"
     cron:                            # 单工具多动作（按 args[action] 分支）· multi-action tool
       list: "查看列表"
