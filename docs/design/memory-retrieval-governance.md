@@ -1005,6 +1005,10 @@
   - `confirm_explicit_keywords(add=, remove=)`：立刻重写 `memories.keywords`，候选行标
     `source='explicit'`；`add` 置 `promoted=1`、`remove` 置 `promoted=0`（行保留、`seen_count` 不归零）；
     超 `max` 的 add 进返回值 `rejected`，不静默丢；
+  - **显式优先（显式删除 sticky）**：自动转正只作用于 `source='imprint'` 的候选行 ——
+    `source='explicit'` 的行（显式 add 的行、以及显式 remove 后留下的 `promoted=0` 行）此后被刻印
+    再看到时**只累加 `seen_count`**（`source` 仍保持 `explicit`），`promoted` 与 `memories.keywords`
+    一律不动 ⇒ 显式删除不会被刻印「加回来」，只有智能体再次显式 `add` 才恢复；
   - 辅助：`validate_keywords` / `validate_entities` / `normalize_expires_at` / `normalize_keywords`；
   - **未转正候选不进 FTS**、也进不了检索（`memories_fts` 只索引 `memories` 行，转正 → `memories_au`
     触发器同步；显式确认经同一条 UPDATE 路径进索引）。
@@ -1015,9 +1019,10 @@
   **旧 4 段输出 `keywords=[]`、零回归**。候选累加挂在三条落点：新写、重复命中（`update_evidence_by_id` 之后）、
   冲突归档后写入；`GateResult` 增 `keyword_candidates` / `keywords_promoted` 计数，日志行追加
   `关键词观测 N（转正 M）`。`memory.keywords.*` 在 `__init__` 时读一次（网关导入期快照）。
-- **测试**：新增 `tests/test_memory_keywords_dual_channel.py`（54 例：旧 4 段解析不回归 / 第 5 段解析与上限 /
+- **测试**：新增 `tests/test_memory_keywords_dual_channel.py`（58 例：旧 4 段解析不回归 / 第 5 段解析与上限 /
   首见留观察层且不进 FTS / 重复转正且只转正一次 / `seen_count` 与 `evidence_count` 互不串台 /
-  阈值与上限可配置 / 超限留观察层 / 显式立即生效·可删·可补·去重 / 12 个词可收 / 非法 keywords·entities·
+  阈值与上限可配置 / 超限留观察层 / 显式立即生效·可删·可补·去重 / **显式删除 sticky（刻印反复观测不自动转正、
+  再次显式 add 立即恢复、同条记忆的 imprint 旁支照旧转正）** / 12 个词可收 / 非法 keywords·entities·
   `expires_at` 拒绝且不落库 / `expires_at` 归一化落库 / 旧调用默认值 / `supersedes` 边与 `forget` 不变 /
   实体 profile 隔离 / `memory_links` 防环幂等 / 配置键与 schema 声明）；
   `tests/test_remember_wiring.py` 的 props 断言同步为新 7 键（标注 additive）。

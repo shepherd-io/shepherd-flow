@@ -582,6 +582,10 @@ class MemoryBackend(ABC):
         """刻印观察：候选词 upsert 进 ``memory_keyword_candidates``（``seen_count`` 累加），
         达 ``auto_promote_after`` 且未超 ``max_keywords`` 时转正进 ``memories.keywords``。
 
+        自动转正只作用于 ``source='imprint'`` 的候选行；``source='explicit'`` 的行
+        （显式确认 / 显式删除留下的行）只由 ``confirm_explicit_keywords`` 改写
+        ``promoted`` 与 ``memories.keywords`` —— 显式删除是 sticky 的。
+
         返回 ``{"keywords": [...], "promoted": [...], "candidates": [...]}``。
         """
         raise NotImplementedError
@@ -1820,7 +1824,11 @@ class ImprintBackend(MemoryBackend):
         - 转正 = 合并进 ``memories.keywords``（空格分隔，上限 ``memory.keywords.max``
           默认 12）+ 该候选行 ``promoted=1``；已在 ``memories.keywords`` 里的词直接标已转正；
         - 上限满时后续词**留在观察层**（``promoted=0``），不丢、也不溢出；
-        - ``source='explicit'`` 的行不被刻印覆盖成 imprint（显式优先）。
+        - ``source='explicit'`` 的行不被刻印覆盖成 imprint（显式优先）；
+        - **自动转正只作用于 ``source='imprint'`` 的候选行**：显式行（含显式删除后留下的
+          ``promoted=0`` 行）照旧累加 ``seen_count``，但**不改** ``promoted``、
+          **不改** ``memories.keywords`` ⇒ 「显式删除」是 sticky 的，只有智能体再次显式
+          ``confirm_explicit_keywords(add=...)`` 才恢复。
 
         返回 ``{"keywords": [...], "promoted": [...], "candidates": [...]}``。
         """
@@ -1870,7 +1878,10 @@ class ImprintBackend(MemoryBackend):
                 ).fetchone()
                 seen_count = int(cand["seen_count"])
                 is_promoted = bool(cand["promoted"])
-                if not is_promoted:
+                # 显式行（显式 add / 显式 remove 留下的行）只由 confirm_explicit_keywords
+                # 改写 promoted 与 memories.keywords ⇒ 刻印的自动转正对它们一律不生效，
+                # 「显式删除」才是 sticky 的；seen_count 照旧累加（观察计量只增不减）。
+                if not is_promoted and cand["source"] != "explicit":
                     if key in confirmed_keys:
                         is_promoted = True
                     elif seen_count >= threshold and len(confirmed) < cap:
@@ -1914,7 +1925,8 @@ class ImprintBackend(MemoryBackend):
         - ``add``：写入 ``memories.keywords``（按 ``norm`` 去重）并 upsert 候选行为
           ``source='explicit'`` + ``promoted=1``；已到上限 ⇒ 进 ``rejected``，不静默丢；
         - ``remove``：从 ``memories.keywords`` 删除，候选行 ``promoted=0``（行保留，
-          ``seen_count`` 不归零 —— 「只增不减」）；
+          ``seen_count`` 不归零 —— 「只增不减」）；**删除是 sticky 的**：候选行留在
+          ``source='explicit'``，此后刻印再次看到该词只累加 ``seen_count``，不会自动转正；
         - 改 ``memories.keywords`` 会触发 ``memories_au``（FTS 随之更新）⇒ 显式词立刻可检索；
         - 顺序：先 remove 后 add（同一个词两边都给 ⇒ 以 add 为准）。
 

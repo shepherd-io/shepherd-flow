@@ -510,8 +510,10 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 **0.9.0 M2（`remember` 扩展 + 刻印关键词双通道）的形态**：`remember(action='add')` 支持可选
 `entities` / `keywords` / `expires_at`（非法直接拒绝、不落库）；刻印提取的第 5 段 `keywords` 只写
 `memory_keyword_candidates`（观察层，不进 FTS/检索），`seen_count >= memory.keywords.auto_promote_after`
-（默认 2）才转正进 `memories.keywords`（`memory.keywords.max` 默认 12 封顶，超限留观察层）；
-显式 keywords 立即确认（`source='explicit'`）。替换旧条写 `memory_links(relation='supersedes')`，
+（默认 2）才转正进 `memories.keywords`（`memory.keywords.max` 默认 12 封顶，超限留观察层）——
+自动转正只看 `source='imprint'` 的候选行；显式 keywords 立即确认（`source='explicit'`，`promoted=1`），
+显式删除后该行回到 `promoted=0` 但**仍是 explicit**，此后刻印再看到只累加 `seen_count`、不会自动转正
+（显式删除 sticky，只有再次显式 add 才恢复）。替换旧条写 `memory_links(relation='supersedes')`，
 `forget` 不变。细节见 [memory-retrieval-governance.md](memory-retrieval-governance.md) §7.8。
 
 **0.9.0 M4（`fact_store` 工具 + 事实反馈）的形态**：`fact_store` 是 caller-bound、按 Profile
