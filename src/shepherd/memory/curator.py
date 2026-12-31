@@ -67,10 +67,11 @@ class MemoryCurator:
     7. 用户画像重建 (#537)：本周有变化的 user×profile → ProfileBuilder →
        ProfileCurator 升级/降级（LLM callable 未注入或开关关闭 ⇒ 跳过）
     8. compaction（#538-a · 0.9.0 M6）：仅 ``memory.compaction.enabled=true`` 时执行；
-       把短期 / 衰减观测按 ``(agent_profile, scope, predicate 根段, category)`` 簇归纳成
-       ``category='pattern'`` + ``source='curator'`` + ``predicate='pattern.<root>'`` 的
-       长期行（幂等更新 + ``derived_from`` 边）。**放在画像阶段之后**，避免同一轮
-       profile 读取刚生成的 pattern；失败只进 ``report.compaction_errors``。
+       把短期 / 衰减观测按 ``(agent_profile, scope, user_id, predicate 根段, category)``
+       簇归纳成 ``category='pattern'`` + ``source='curator'`` +
+       ``predicate='pattern.<category>.<root>'`` 的长期行（幂等更新 + ``derived_from`` 边）。
+       **放在画像阶段之后**，避免同一轮 profile 读取刚生成的 pattern；失败只进
+       ``report.compaction_errors``。
 
     第 1 步必须先于第 2 步：衰减（apply_decay）会把 decay_started_at 写成 now，
     而晋升判据读的正是 decay_started_at or created_at —— 先衰减会把同一轮的

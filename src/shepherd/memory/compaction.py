@@ -1,9 +1,17 @@
 """记忆压缩（compaction）— 0.9.0 · #538-a。
 
-把同一 ``(agent_profile, scope, predicate 根段, category)`` 簇内的短期 / 衰减观测
+把同一 ``(agent_profile, scope, user_id, predicate 根段, category)`` 簇内的短期 / 衰减观测
 归纳成**一条** ``tier='long_term'`` · ``category='pattern'`` · ``source='curator'``
-· ``predicate='pattern.<root>'`` 的长期行，并写 ``memory_links`` 的
+· ``predicate='pattern.<category>.<root>'`` 的长期行，并写 ``memory_links`` 的
 ``derived_from`` 边（pattern → 源观测）。
+
+隔离边界（两条命名空间纪律，缺一条就会串数据）：
+
+- **user 是簇键的一部分**：``scope='user'`` 下每个 ``user_id`` 独立成簇，pattern 的
+  ``user_id`` 恒为该簇的真实 ``user_id``（不再出现「多用户混簇 ⇒ NULL」）；``scope='agent'``
+  的行强制按空 user 聚类且 pattern ``user_id=NULL``；
+- **category 是 predicate 命名空间的一部分**：``pattern.<category>.<root>`` —— 同一
+  profile / scope / user 下 ``fact`` 与 ``lesson`` 同根各占一行，不互相覆盖。
 
 v1 **不做 LLM 生成**（设计 §二）：``object`` 是成员 object 按出现频次去重拼接，
 长度 ≤ 500 字符，前缀标 ``归纳 · N 条观测``；``confidence`` / ``trust_score`` 取成员
@@ -18,10 +26,10 @@ v1 **不做 LLM 生成**（设计 §二）：``object`` 是成员 object 按出�
   ``category='pattern'`` 的 pattern 行，gate（``source='stated'`` 等）写的
   ``category='pattern'`` 行只读不碰；
 - pattern 不参与下一轮 compaction（``category='pattern'`` 被排除在候选之外）；
-- 幂等：同 ``(agent_profile, scope, predicate='pattern.<root>')`` 已有 active
-  curator pattern ⇒ 原地更新（内容与成员集合都没变 ⇒ 跳过、不写库）；不重复堆叠；
-- 跨 profile 不聚类（``agent_profile`` 在聚类键里）；单簇失败只进
-  ``CompactionResult.errors``，不阻塞其余簇。
+- 幂等：同 ``(agent_profile, scope, user_id, predicate='pattern.<category>.<root>')``
+  已有 active curator pattern ⇒ 原地更新（内容与成员集合都没变 ⇒ 跳过、不写库）；不重复堆叠；
+- 跨 profile / 跨 user 不聚类（``agent_profile`` 与归一化 ``user_id`` 都在聚类键里）；
+  单簇失败只进 ``CompactionResult.errors``，不阻塞其余簇。
 """
 
 from __future__ import annotations
@@ -81,12 +89,23 @@ class CompactionResult:
 def predicate_root(predicate: str) -> str:
     """``predicate`` 的根段：``.`` 前第一段（无点则全串），按 ``norm`` 归一化。
 
-    归一化只用于**聚类键**（``Deploy.a`` 与 ``deploy.b`` 同簇）；落库的
-    ``predicate`` 用归一化后的根段 → ``pattern.deploy``，大小写变体不会开出
-    两条 pattern。空 predicate / 空根段 ⇒ ``""``（该行不参与聚类）。
+    归一化只用于**聚类键 / 落库命名空间**（``Deploy.a`` 与 ``deploy.b`` 同簇）；落库的
+    ``predicate`` 由 :func:`pattern_predicate` 用归一化后的根段拼
+    ``pattern.<category>.<root>`` → 大小写变体不会开出两条 pattern。
+    空 predicate / 空根段 ⇒ ``""``（该行不参与聚类）。
     """
     head = (predicate or "").split(".", 1)[0]
     return norm(head)
+
+
+def pattern_predicate(category: str, root: str) -> str:
+    """pattern 行的 ``predicate``：``pattern.<category>.<root>``（两段都按 ``norm`` 归一化）。
+
+    聚类按 ``category`` 分簇，落库 predicate 也必须带 category —— 否则同一
+    profile / scope / user 下 ``fact`` 与 ``lesson`` 同根的两簇会命中同一行，后者覆盖前者。
+    ``category`` 已排除 ``'pattern'`` / ``'signal'``，不会再嵌一层 ``pattern.``。
+    """
+    return f"{PATTERN_PREDICATE_PREFIX}{norm(category)}.{root}"
 
 
 def render_pattern_object(
@@ -164,12 +183,29 @@ def _mean(values: Sequence[float]) -> float:
     return round(sum(values) / len(values), 4)
 
 
-def _common_user_id(members: Sequence[dict[str, Any]]) -> Optional[str]:
-    """成员同为同一非空 ``user_id`` 时才带；否则 ``None``（设计 §二）。"""
-    ids = {str(r.get("user_id") or "") for r in members}
-    if len(ids) == 1:
-        only = next(iter(ids))
-        return only or None
+def _user_key(scope: str, user_id: Any) -> str:
+    """聚类键里的 user 段：``scope='user'`` 取归一化 ``user_id``（空 ⇒ ``""``），否则强制 ``""``。
+
+    ``scope='agent'`` 的 pattern ``user_id`` 恒为 ``NULL`` ⇒ 它的簇键也必须固定为空，
+    否则同一簇会被拆成多行抢同一个 ``user_id=NULL`` 的槽位。
+    """
+    if scope != "user":
+        return ""
+    return norm(str(user_id or ""))
+
+
+def _cluster_user_id(scope: str, members: Sequence[dict[str, Any]]) -> Optional[str]:
+    """pattern 的 ``user_id``：同簇成员的真实值（簇键保证同簇同 user），无值 / agent ⇒ ``None``。
+
+    落库保留成员原始形态（只折叠空白，不做 casefold —— 值要和成员行的 ``user_id``
+    逐字相等，注入按 ``user_id`` 过滤才不会漏）。
+    """
+    if scope != "user":
+        return None
+    for row in members:
+        raw = " ".join(str(row.get("user_id") or "").split())
+        if raw:
+            return raw
     return None
 
 
@@ -216,39 +252,62 @@ def _as_float(value: Any, default: float) -> float:
         return default
 
 
-def _cluster_members(rows: Sequence[dict[str, Any]]) -> dict[tuple[str, str, str, str], list[dict[str, Any]]]:
-    """按 ``(agent_profile, scope, predicate 根段, category)`` 聚类。"""
-    clusters: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+def _cluster_members(
+    rows: Sequence[dict[str, Any]],
+) -> dict[tuple[str, str, str, str, str], list[dict[str, Any]]]:
+    """按 ``(agent_profile, scope, user_id, predicate 根段, category)`` 聚类。
+
+    ``user_id`` 段经 :func:`_user_key` 归一化（空值归 ``""``，非 user scope 强制 ``""``）；
+    ``category`` 段按 ``norm`` 归一化，与 :func:`pattern_predicate` 的命名空间一致。
+    空根段 / 空 category 的行不入簇（落不出稳定的 predicate）。
+    """
+    clusters: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = {}
     for row in rows:
         root = predicate_root(row.get("predicate") or "")
-        if not root:
+        category = norm(row.get("category"))
+        if not root or not category:
             continue
+        scope = str(row.get("scope") or "")
         key = (
             str(row.get("agent_profile") or ""),
-            str(row.get("scope") or ""),
+            scope,
+            _user_key(scope, row.get("user_id")),
             root,
-            str(row.get("category") or ""),
+            category,
         )
         clusters.setdefault(key, []).append(row)
     return clusters
 
 
 def _find_existing_pattern(
-    conn: sqlite3.Connection, agent_profile: str, scope: str, predicate: str,
+    conn: sqlite3.Connection,
+    agent_profile: str,
+    scope: str,
+    user_id: Optional[str],
+    predicate: str,
 ) -> Optional[dict[str, Any]]:
-    """同 (profile, scope, predicate) 的 active curator pattern（多行时取最小 id）。"""
+    """同 (profile, scope, user, predicate) 的 active curator pattern（多行时取最小 id）。
+
+    ``user_id`` 按 ``COALESCE(user_id, '')`` 比较：``NULL`` 与 ``""`` 同属「无 user」槽，
+    不同 user 各自一行、互不命中。category / source 固定为 curator pattern ⇒ 查重等价于
+    按 profile + scope + user_id + predicate + category + source 唯一。
+    """
     row = conn.execute(
         """SELECT id, user_id, object, confidence, evidence_count, keywords, trust_score
            FROM memories
            WHERE COALESCE(agent_profile, '') = ?
              AND scope = ?
+             AND COALESCE(user_id, '') = ?
              AND predicate = ?
              AND category = ?
              AND source = ?
              AND status = 'active'
            ORDER BY id ASC
            LIMIT 1""",
-        (agent_profile, scope, predicate, PATTERN_CATEGORY, PATTERN_SOURCE),
+        (
+            agent_profile, scope, (user_id or ""), predicate,
+            PATTERN_CATEGORY, PATTERN_SOURCE,
+        ),
     ).fetchone()
     return dict(row) if row is not None else None
 
@@ -286,16 +345,18 @@ def _sync_derived_from(
         )
 
 
-def _plan_pattern(cluster_key: tuple[str, str, str, str], members: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def _plan_pattern(
+    cluster_key: tuple[str, str, str, str, str], members: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
     """簇 → pattern 行字段（纯计算，不写库）。"""
-    agent_profile, scope, root, _category = cluster_key
+    agent_profile, scope, _user_key_seg, root, category = cluster_key
     keyword_limit = max(1, int(keyword_policy_defaults()[1]))
     objects = _ordered_distinct_objects(members)
     return {
         "scope": scope,
         "agent_profile": agent_profile,
-        "user_id": _common_user_id(members),
-        "predicate": f"{PATTERN_PREDICATE_PREFIX}{root}",
+        "user_id": _cluster_user_id(scope, members),
+        "predicate": pattern_predicate(category, root),
         "object": render_pattern_object(objects, len(members)),
         "confidence": _mean([r["confidence"] for r in members]),
         "trust_score": _mean([r["trust_score"] for r in members]),
@@ -314,7 +375,7 @@ def _apply_cluster(
     """写一簇 pattern（单事务）。返回 ``"created"`` / ``"updated"`` / ``"skipped"``。"""
     with conn:  # 事务：全成或全回滚（单簇失败不影响其余簇）
         existing = _find_existing_pattern(
-            conn, plan["agent_profile"], plan["scope"], plan["predicate"],
+            conn, plan["agent_profile"], plan["scope"], plan["user_id"], plan["predicate"],
         )
         if existing is None:
             cur = conn.execute(
@@ -411,6 +472,7 @@ async def compact_patterns(
 
         for key in sorted(clusters):
             members = clusters[key]
+            label = f"{key[0]}/{key[1]}/{pattern_predicate(key[4], key[3])}"
             try:
                 distinct_objects = {
                     norm(r.get("object")) for r in members if norm(r.get("object"))
@@ -422,13 +484,8 @@ async def compact_patterns(
                 outcome = _apply_cluster(conn, plan, plan["member_ids"], now_str)
             except sqlite3.Error as exc:
                 # 单簇失败：事务已回滚，记错误、继续其余簇
-                logger.warning(
-                    "compaction cluster failed (profile=%s scope=%s root=%s): %s",
-                    key[0], key[1], key[2], exc,
-                )
-                result.errors.append(
-                    f"{key[0]}/{key[1]}/pattern.{key[2]}: {type(exc).__name__}: {exc}"[:300]
-                )
+                logger.warning("compaction cluster failed (%s): %s", label, exc)
+                result.errors.append(f"{label}: {type(exc).__name__}: {exc}"[:300])
                 continue
             if outcome == "created":
                 result.created += 1

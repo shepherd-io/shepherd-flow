@@ -537,11 +537,14 @@
 0.8.3 都不做。骨架：
 
 1. **compaction（反思/压缩）**：`MemoryCurator.run_weekly` 末尾新增一步：把 `short_term` /
-   `decay` 的观测按 `predicate` 的前缀（或 `category`）聚类；簇 ≥ `pattern_threshold`（默认 3）
-   条 ⇒ upsert **一条** `tier='long_term'`、`category='pattern'`、`source='curator'`、
-   固定 `predicate` 命名空间（如 `pattern.<root>`）的行，`evidence_count` 记簇大小，并把成员
-   列表写入 lineage（§4）。幂等键 = 该 predicate（重复运行 upsert 同一条，不新增）。默认关的
-   灰度键 `memory.compaction.enabled: false`。
+   `decay` 的观测按 `(agent_profile, scope, user_id, predicate 根段, category)` 聚类 ——
+   **user 与 category 都是簇键的一部分**（user 隔离：`scope='user'` 下每个 `user_id` 独立成簇，
+   pattern 的 `user_id` 恒为该簇真实值；category 命名空间：`fact` 与 `lesson` 同根各占一行）；
+   簇 ≥ `memory.compaction.min_observations`（默认 3）条 ⇒ upsert **一条** `tier='long_term'`、
+   `category='pattern'`、`source='curator'`、固定 `predicate` 命名空间
+   `pattern.<category>.<root>` 的行，`evidence_count` 记簇大小，并把成员列表写入 lineage（§4）。
+   幂等键 = `(agent_profile, scope, user_id, predicate)`（重复运行 upsert 同一条，不新增）。
+   默认关的灰度键 `memory.compaction.enabled: false`。
    - 与闸门 LLM 自选的 `category='pattern'` 行（复核数据里 55 行，`source='stated'`）区分：
      compaction 产物带 `source='curator'` + 固定 predicate 前缀，**不覆盖**闸门行。
 2. **reflection**：**不写记忆行**。`learning/curator_reflector.py` 继续只出报告（它的
@@ -1166,20 +1169,31 @@
 - **聚类** `memory/compaction.py::compact_patterns`：候选 = `status='active'` +
   `tier IN ('short_term','decay')` + `category NOT IN ('signal','pattern')` + 最近
   `memory.compaction.window_days`（默认 28）天内更新（按 `MAX(updated_at, created_at)` 判）。
-  聚类键 = `(agent_profile, scope, predicate 根段, category)`；根段 = `.` 前第一段（无点则全串，
-  按 `norm` 归一化）；至少 `memory.compaction.min_observations`（默认 3，最小 2）条**且至少 2 个
-  不同 object** 才生成（全部同 object 的簇 skip —— 否则只是把同一句话再念一遍）。空根段不入簇。
+  聚类键 = `(agent_profile, scope, user_id, predicate 根段, category)`：根段 = `.` 前第一段
+  （无点则全串，按 `norm` 归一化）；`user_id` 归一化（空值归 `""`，`scope<>'user'` 强制 `""`）；
+  `category` 按 `norm` 归一化。至少 `memory.compaction.min_observations`（默认 3，最小 2）条
+  **且至少 2 个不同 object** 才生成（全部同 object 的簇 skip —— 否则只是把同一句话再念一遍）。
+  空根段 / 空 category 的行不入簇。
+  - **user 隔离**（0.9.0 发布前修正）：`scope='user'` 下每个 `user_id` 独立成簇，pattern 的
+    `user_id` 恒为该簇的真实 `user_id`（落库保留成员原形态、只折叠空白）—— 不再出现「多用户
+    混簇 ⇒ `user_id=NULL`」；`scope='agent'` 强制按空 user 聚类且 pattern `user_id=NULL`。
+  - **category 命名空间**（0.9.0 发布前修正）：落库 `predicate='pattern.<category>.<root>'`
+    （category 归一化；`pattern` / `signal` 已排除不会嵌套）。缺 category 时 `fact` 与 `lesson`
+    同根的两簇会命中同一行、后者覆盖前者 —— category 进 predicate 后每
+    `(profile, scope, user, category, root)` 唯一。
 - **pattern 行**：`tier='long_term'`、`category='pattern'`、`source='curator'`、
-  `predicate='pattern.<root>'`、`scope` / `agent_profile` 同源；`user_id` 只在成员同为同一非空
-  user 时带上（混合用户 / `scope='agent'` ⇒ NULL，注入按 `user_id` 过滤 ⇒ 不会被错注入给别的
-  用户）；`object` = 成员 object 按频次降序（并列按首次出现）去重取前 5 条拼接
+  `predicate='pattern.<category>.<root>'`、`scope` / `agent_profile` / `user_id` 同源
+  （`scope='user'` ⇒ 该簇真实 `user_id`；`scope='agent'` ⇒ `NULL`）；`object` = 成员 object
+  按频次降序（并列按首次出现）去重取前 5 条拼接
   `归纳 · N 条观测：a；b；c`（≤500 字符，空白折叠，超长截断最后一条加 `…`；N = 成员数）；
   `confidence` / `trust_score` = 成员平均（4 位小数）；`evidence_count` = 成员数；`keywords` =
   成员 keywords 去重取前 `memory.keywords.max`（默认 12）条。**v1 不做 LLM 生成**，也不把 LLM
   反思写回记忆（`learning/curator_reflector.py` 仍只出报告）。
-- **幂等 / 更新**：同 `(agent_profile, scope, predicate)` 已存在 active `source='curator'` +
-  `category='pattern'` 行 ⇒ **原地更新**（不新建、不堆叠；内容与成员集合都没变 ⇒ 跳过且不写库）；
-  多个重叠行时取最小 id。`derived_from` 边（pattern → 成员）对齐到当前成员集合（不在簇里的父边
+- **幂等 / 更新**：同 `(agent_profile, scope, user_id, predicate)` 已存在 active
+  `source='curator'` + `category='pattern'` 行 ⇒ **原地更新**（不新建、不堆叠；内容与成员集合都没变
+  ⇒ 跳过且不写库）；查重按 `profile + scope + COALESCE(user_id,'') + predicate + category + source`
+  （`NULL` 与 `""` 同属无 user 槽；不同 user / 不同 category 各自一行、互不命中）；多个重叠行时取
+  最小 id。`derived_from` 边（pattern → 成员）对齐到当前成员集合（不在簇里的父边
   删掉，成员边 `INSERT OR IGNORE`）；**不删源行**；**不覆盖 gate 写入行**（gate 的
   `category='pattern'` 行 `source='stated'` 等只读不碰，且不进候选）。
 - **配置键**（`DEFAULT_CONFIG['memory']['compaction']` 单一真源）：`memory.compaction.enabled`
@@ -1194,11 +1208,17 @@
   记忆整理 / 画像阶段（scheduler 仍返回 `status=ok`）。
 - **假旋钮清理**：`MemoryGate(pattern_threshold=3)` 存而不用 → **删除该参数与属性**（compaction
   的阈值走 `memory.compaction.min_observations`）；见 §3.5 第 5 条。
-- **测试**：新增 `tests/test_memory_compaction.py`（34 例：根段归一化 / 渲染标记·top-K·≤500 截断 /
-  配置默认值与 schema / 假旋钮已删 / 关闭时 0.8.3 一致 / 开启生成全字段 / 幂等重跑 / 成员变化原地
-  更新 / 阈值与窗口（含配置覆盖）/ gate pattern 行不覆盖·不进候选 / 既有 curator pattern 不被短簇
-  改写 / signal·pattern 排除 / profile·scope 隔离 / 混合用户得 NULL user_id / 类别不混簇 /
-  整阶段失败只 warning / 单簇失败不阻塞其余簇 / 非法配置回落默认 / scheduler 输出计数（开·关））。
+- **测试**：新增 `tests/test_memory_compaction.py`（40 例：根段归一化 / `pattern.<category>.<root>`
+  命名空间 / 渲染标记·top-K·≤500 截断 / 配置默认值与 schema / 假旋钮已删 / 关闭时 0.8.3 一致 /
+  开启生成全字段 / 幂等重跑 / 成员变化原地更新 / 阈值与窗口（含配置覆盖）/ gate pattern 行不覆盖·
+  不进候选 / 既有 curator pattern 不被短簇改写 / signal·pattern 排除 / profile·scope 隔离 /
+  同 profile 两个 user 各自成簇（user_id 正确、成员不交叉）/ 同 user 多 object 仍归一条 /
+  user_id 变体归同簇 / 同根不同 category 各出一条且 predicate 可区分 / 更新一簇不覆盖同根另一簇 /
+  category 归一化 / 类别不混簇 / 整阶段失败只 warning / 单簇失败不阻塞其余簇 / 非法配置回落默认 /
+  scheduler 输出计数（开·关））。
+- **旧格式 pattern 行**：修正前写法 `predicate='pattern.<root>'` 的 curator 行不再被新命名空间命中
+  （无迁移 —— 0.9.0 发布前 `memory.compaction.enabled` 默认关，无存量；灰度期遗留行重跑后会另起
+  `pattern.<category>.<root>` 行，旧行走既有归档路径清理）。
 - **不改**：迁移 077 与自愈 DDL、flow 契约、权限档、locale、`MEMORY_SCHEMA_MAX`、
   `MemoryBackend` 接口；无新环境变量、无新 Python 依赖。
 
