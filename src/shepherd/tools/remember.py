@@ -30,7 +30,15 @@ from ._memory_backend import (
 )
 from .tool_policy import CLASS_EXECUTE, RISK_SAFE_WRITE, declare
 
-from ..memory_backend import MemoryBackend, MemoryRecord
+from ..config_loader import load_config_value
+from ..memory_backend import (
+    MemoryBackend,
+    MemoryRecord,
+    keyword_policy_defaults,
+    normalize_expires_at,
+    validate_entities,
+    validate_keywords,
+)
 
 #: content 长度上限（超长截断，且把「已截断」写进返回值 —— 不静默）
 CONTENT_LIMIT = 500
@@ -44,6 +52,15 @@ _ACTIONS = (_ADD, _FORGET)
 def _now() -> str:
     """写入时刻字符串（与 ``promote_tier`` / ``confirm_memory`` 同格式）。"""
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _keyword_limit(agent_profile: str) -> int:
+    """显式 ``keywords`` 的条数上限 —— 唯一真源 ``memory.keywords.max``（默认 12）。"""
+    try:
+        value = int(load_config_value("memory.keywords.max", agent=agent_profile))
+    except (ValueError, TypeError):
+        value = keyword_policy_defaults()[1]
+    return max(1, value)
 
 
 async def _forget_active(
@@ -91,6 +108,9 @@ def _build_handler(
         predicate: str,
         content: str = "",
         confidence: float = 0.9,
+        entities: Optional[list[str]] = None,
+        keywords: Optional[list[str]] = None,
+        expires_at: Optional[str] = None,
     ) -> str:
         """写一条自有长期记忆，或按 predicate 遗忘（归档）。
 
@@ -99,6 +119,13 @@ def _build_handler(
             predicate: 蛇形短标签 —— 去重键 + 注入块标题（比对走 ``norm``）
             content: 记忆内容（``add`` 必填；``forget`` 不需要）· ≤ 500 字符，超长截断
             confidence: 0.9（默认）；越界直接拒绝，不夹取（仅 ``add`` 使用）
+            entities: 可选 —— 这条事实「关于谁 / 什么」（身份）。解析 / 创建本 profile 的
+                实体并写 ``memory_entity_links``；1–12 个、单个 ≤ 100 字符。
+            keywords: 可选 —— 显式确认的检索词（用户可能的其他说法 / 同义词 / 场景词）。
+                **立即生效**（直接写 ``memories.keywords``，候选行标 explicit + promoted）；
+                1–12 个（上限 ``memory.keywords.max``）、单个 ≤ 64 字符、不含空白。
+            expires_at: 可选 —— ISO-8601 时间且**晚于当前时刻**（非法直接拒绝）；
+                不传 = 不过期。落库归一化为本地 ``%Y-%m-%d %H:%M:%S``。
         """
         backend = backend_getter()
         if backend is None:
@@ -138,6 +165,30 @@ def _build_handler(
                 "已拒绝，未写入 · out of range, rejected"
             )
 
+        # ── keywords / entities / expires_at（0.9.0 M2）：非法**直接拒绝**，未写入 ──
+        kw_terms: list[str] = []
+        if keywords is not None:
+            try:
+                kw_terms = validate_keywords(
+                    keywords, max_keywords=_keyword_limit(agent_profile),
+                )
+            except ValueError as exc:
+                return f"[remember] ❌ keywords 非法: {exc} · rejected, not written"
+
+        entity_terms: list[str] = []
+        if entities is not None:
+            try:
+                entity_terms = validate_entities(entities)
+            except ValueError as exc:
+                return f"[remember] ❌ entities 非法: {exc} · rejected, not written"
+
+        expires_stored: Optional[str] = None
+        if expires_at is not None:
+            try:
+                expires_stored = normalize_expires_at(expires_at)
+            except ValueError as exc:
+                return f"[remember] ❌ expires_at 非法: {exc} · rejected, not written"
+
         # ── content：超长截断，且把「已截断」写进返回值（不静默）──────
         truncated = len(content) > CONTENT_LIMIT
         stored_content = content[:CONTENT_LIMIT]
@@ -148,10 +199,12 @@ def _build_handler(
             predicate, agent_profile,
         )
         replaced_id: Optional[int] = None
+        archived_ids: list[int] = []
         if existing:
             for old in existing:
                 if old.id is not None:
                     await backend.archive(old.id)
+                    archived_ids.append(old.id)
             replaced_id = existing[0].id
 
         # ── 落库契约（逐项固定 · 见设计文档 §3.3）─────────────────────
@@ -167,8 +220,31 @@ def _build_handler(
             predicate=predicate,
             object=stored_content,
             confidence=confidence,
+            keywords=" ".join(kw_terms),
+            expires_at=expires_stored,
         )
         rid = await backend.store(record)
+
+        # 显式关键词立即确认：候选行标 explicit + promoted=1（不等观察阈值）
+        if kw_terms:
+            await backend.confirm_explicit_keywords(
+                rid, add=kw_terms, max_keywords=_keyword_limit(agent_profile),
+            )
+        # 实体：解析 / 创建（本 profile 命名空间）+ memory_entity_links
+        if entity_terms:
+            await backend.link_memory_entities(rid, entity_terms, agent_profile)
+        # 替换旧条：写 supersedes 边（child = 新条 → parent = 被替换的旧条）
+        for old_id in archived_ids:
+            await backend.add_memory_link(rid, old_id, "supersedes")
+
+        extras: list[str] = []
+        if kw_terms:
+            extras.append(f"keywords={kw_terms}")
+        if entity_terms:
+            extras.append(f"entities={entity_terms}")
+        if expires_stored:
+            extras.append(f"expires_at={expires_stored}")
+        suffix = (" · " + " · ".join(extras)) if extras else ""
 
         note = (
             f"（content 超长，已截断至 {CONTENT_LIMIT} 字符）" if truncated else ""
@@ -176,9 +252,9 @@ def _build_handler(
         if replaced_id is not None:
             return (
                 f"[remember] ✅ 已替换 (id={rid}, 旧条 id={replaced_id} 已归档) "
-                f"· predicate={predicate}{note}"
+                f"· predicate={predicate}{suffix}{note}"
             )
-        return f"[remember] ✅ 已新增 (id={rid}) · predicate={predicate}{note}"
+        return f"[remember] ✅ 已新增 (id={rid}) · predicate={predicate}{suffix}{note}"
 
     return _handler
 
@@ -229,14 +305,21 @@ REMEMBER_TOOL_DEF_TEMPLATE: dict[str, Any] = {
         "- 用户偏好 / 环境事实 —— 那是会话闸门的活\n"
         "- 要通知其他 Agent —— 用 write_signal（那会进共享层）\n\n"
         "ACTIONS：\n"
-        "- add：写一条（content 必填；≤ 500 字符，超长会截断并在返回值里说明）\n"
+        "- add：写一条（content 必填；≤ 500 字符，超长会截断并在返回值里说明）。"
+        "可选 entities（关于谁/什么）· keywords（检索词，立即生效）· expires_at（ISO-8601，"
+        "必须晚于现在）\n"
         "- forget：按 predicate 归档你自己的 active 记忆（本 profile 的 agent / user "
         "两 scope 都算；只归档不物理删除；幂等，重复调用返回 0 条）\n\n"
         "PREDICATE：蛇形短标签，比如 deploy_target。它同时是**去重键**与注入块里的"
-        "**标题** —— 同一 predicate 再写一次 = 替换旧条（旧条归档、新条 active）；"
+        "**标题** —— 同一 predicate 再写一次 = 替换旧条（旧条归档、新条 active，"
+        "并记一条 supersedes 关系边）；"
         "比对按归一化键（去空白、不区分大小写），原文照原样存。"
         "键一变，去重就失效，请用稳定的短标签而不是整句话。\n"
-        "CONFIDENCE：0~1，缺省 0.9；越界直接拒绝（仅 add 用）。\n\n"
+        "CONFIDENCE：0~1，缺省 0.9；越界直接拒绝（仅 add 用）。\n"
+        "KEYWORDS：显式确认的检索词（用户可能的其他说法 / 同义词 / 场景词），1~12 个、"
+        "单个 ≤ 64 字符、不含空白；写入即生效（不等观察阈值）。非法直接拒绝。\n"
+        "ENTITIES：这条事实关于谁 / 什么（人、项目、系统名），1~12 个；按本 profile 建实体。\n"
+        "EXPIRES_AT：ISO-8601 时间且晚于当前时刻；不传 = 不过期；非法直接拒绝。\n\n"
         "注意：这条记忆只属于你自己，不会写进共享层；forget 不能跨 profile。"
     ),
     "input_schema": {
@@ -268,6 +351,29 @@ REMEMBER_TOOL_DEF_TEMPLATE: dict[str, Any] = {
                 "type": "number",
                 "default": 0.9,
                 "description": "置信度 0~1（缺省 0.9，越界拒绝；仅 add 用）· Confidence",
+            },
+            "entities": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "可选（add）：这条事实关于谁 / 什么（身份：人、项目、系统名）· "
+                    "1~12 个、单个 ≤ 100 字符；解析 / 创建本 profile 的实体并关联"
+                ),
+            },
+            "keywords": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "可选（add）：显式确认的检索词（其他说法 / 同义词 / 场景词），"
+                    "1~12 个、单个 ≤ 64 字符、不含空白；写入即生效（不等观察阈值）"
+                ),
+            },
+            "expires_at": {
+                "type": "string",
+                "description": (
+                    "可选（add）：ISO-8601 过期时间，必须晚于当前时刻；不传 = 不过期；"
+                    "非法直接拒绝"
+                ),
             },
         },
         "required": ["action", "predicate"],
