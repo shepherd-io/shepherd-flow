@@ -1233,9 +1233,18 @@
 > **本卡只做 expiration sweep**：不做 lineage 级联（归 M8）、不改 M6 compaction、不再新增迁移
 > （复用 M1 已合入的 077 的 `expires_at` / `memory_links` / `archived_reason`）。
 >
-> ⚠️ **审阅注记（M8 尚未落地，本卡无 M8 依赖）**：本卡前置检查确认主线**没有** lineage / 级联代码，
-> 因此按卡面「若 M8 尚未就绪」的分支执行 —— 用既有 `memory_links` 表写占位（不新增迁移），
-> 级联判定与 `parent_expired` / `parent_superseded` 原因名留给 M8。
+> ⚠️ **审阅注记（M7 单卡时期的历史口径 · M8 已落地）**：M7 落地时前置检查确认主线**没有**
+> lineage / 级联代码，因此按卡面「若 M8 尚未就绪」的分支执行 —— 用既有 `memory_links` 表写
+> 占位（不新增迁移），级联判定与 `parent_expired` / `parent_superseded` 原因名留给 M8。
+> **M8 后的实际契约（见 §7.14）**：级联挂在同一条 `archive_to_external(record_id, 'expired'
+> | 'superseded')` 归档路径上，所以真跑 sweep 时 `category='pattern'` 且全部 `derived_from`
+> 父行非 active 的子行会被级联归档（`archived_reason='parent_expired'`）；下文「M7 不归档子行」
+> 描述的是 M7 自己那段代码的职责边界，不是 0.9.0 的最终发布语义。
+> `tests/test_memory_expiration.py::TestLineagePlaceholder::test_edges_survive_and_pattern_child_cascades_after_m8`
+> 已按 M8 后口径钉住这条交叉点。**可观测**：M7 的 `sweep_expired` 不读
+> `archive_to_external` 返回的 `LineageCascadeResult`，`CuratorReport` 只报 `archived_expired` /
+> `expiration_errors` —— 级联归档的子行数只进 `memory/lineage.py` 的日志（每条级联一行
+> `logger.info`，级联异常一行 warning），报表里没有单独计数（发布文档「已知边界」已写明）。
 
 - **新模块 `src/shepherd/memory/expiration.py`** —— 入口 `sweep_expired(db_path, *, backend,
   now=None, limit=200)`；候选 `fetch_expired` 判据**逐字对齐设计 §三**：`status='active' AND
@@ -1252,8 +1261,8 @@
 - **lineage 占位（不新增迁移）**：归档前 `mark_lineage(conn, parent_id)` 读 `memory_links` 里指向
   该父行的 `derived_from` / `supersedes` 边、命中 **active** 子行的 id 列表，并把边幂等重写一遍
   （`INSERT OR IGNORE`）；归档路径**不删边**。归档副本的 `original_id` + `archived_reason='expired'`
-  就是 M8 `parent_expired` 级联需要的两样输入。**M7 不归档子行**（`category='pattern'` 判定、
-  多父「全部非 active」判定、原因名归 M8）—— `ExpirationResult.cascade_candidates` 记下命中到的
+  就是 M8 `parent_expired` 级联需要的两样输入。**M7 的 sweep 自己不归档子行**（`category='pattern'` 判定、
+  多父「全部非 active」判定、原因名归 M8；M8 落地后级联挂在同一条归档路径上，见本节顶部审阅注记）—— `ExpirationResult.cascade_candidates` 记下命中到的
   active 子行数（观测 + 给 M8 接线留的钩子）。
 - **接线** `memory/curator.py`：`run_weekly()` 第 **0** 步 `_run_expiration_stage(report)` ——
   **放在衰减 / 晋升之前**（到期行不再参与本轮衰减 / 晋升）；开关
@@ -1276,7 +1285,8 @@
 - **测试**：新增 `tests/test_memory_expiration.py`（28 例：到期归档与计数 / 未到期不动 / `NULL`
   不动 / 边界 `expires_at == now` / 已 archived 不选 / 重复 sweep 幂等 / 到期行 active 检索不再命中
   且 archive 检索可查（`memory_search` 的 `parse_search_args` + `fetch_search_hits`）/ 单条失败不阻塞
-  其余 + 失败行下轮可重试 / 边不删 · 子行不被级联 · `cascade_candidates` 计数 · `supersedes` 边 /
+  其余 + 失败行下轮可重试 / 边不删 · active 子行在 M8 后由同一条归档路径级联（`parent_expired`，
+  `..._cascades_after_m8` 钉住交叉点） · `cascade_candidates` 计数 · `supersedes` 边 /
   已归档子行不计候选 / `mark_lineage` 幂等 / ledger-015 未自愈响亮报错 · 自愈后老行不动 ·
   库不存在报错不建空库 / 候选排序 / curator 周整理计数 · 关闭开关不动行 · 阶段失败只 warning /
   scheduler 输出计数 / 配置默认值与 schema / 非死键 / profile 覆盖）。
