@@ -44,6 +44,9 @@ class CuratorReport:
     compaction_updated: int = 0      # 原地更新的 active curator pattern 数
     compaction_skipped: int = 0      # 未达阈值 / 内容未变的簇数
     compaction_errors: list[str] = field(default_factory=list)
+    # ── 记忆过期阶段（#538-b · 0.9.0 M7）─────────────────
+    archived_expired: int = 0        # 到期归档数（移入 memory_archive · reason='expired'）
+    expiration_errors: list[str] = field(default_factory=list)
 
     @property
     def total_actions(self) -> int:
@@ -58,6 +61,11 @@ class MemoryCurator:
     """每周记忆整理器。
 
     执行顺序：
+    0. 记忆过期（#538-b · 0.9.0 M7）：仅 ``memory.expiration.enabled=true``（默认 **开**）时
+       扫 ``status='active' AND expires_at IS NOT NULL AND expires_at <= now`` → 逐条
+       ``archive_to_external(reason='expired')``（移入 ``memory_archive`` 副本；不物理删除）。
+       只处理显式 ``expires_at``，``NULL`` 行行为不变；**放最前** ⇒ 到期行不再参与本轮衰减 /
+       晋升；失败只进 ``report.expiration_errors``，不阻塞其余步骤。
     1. 短期→衰减 晋升 (>7天 + confidence > 0.3)
     2. 短期记忆衰减 (>7天 → ×0.70)
     3. 衰减记忆衰减 (>14天 → ×0.85)
@@ -106,6 +114,14 @@ class MemoryCurator:
         """执行一次完整的每周整理。返回报告。"""
         report = CuratorReport()
 
+        # 0. 记忆过期（#538-b · 0.9.0 M7）：默认开启，只处理显式 expires_at 的行；
+        #    放最前 ⇒ 到期行不再参与本轮衰减 / 晋升；失败只进 expiration_errors。
+        try:
+            await self._run_expiration_stage(report)
+        except Exception as e:  # noqa: BLE001 — 过期阶段整体失败也不阻塞其余步骤
+            logger.warning("Curator expiration stage failed: %s", e)
+            report.expiration_errors.append(f"{type(e).__name__}: {e}"[:300])
+
         try:
             # 1. 短期→衰减 晋升（必须先于衰减：衰减会重置 decay_started_at）
             report.short_to_decay = await self._promote_short_to_decay()
@@ -149,7 +165,8 @@ class MemoryCurator:
             "Curator weekly: short→decay=%d decay→long=%d "
             "short_decayed=%d decay_decayed=%d archived_bottom=%d archived_overflow=%d "
             "profile_calls=%d profiles_built=%d profiles_skipped=%d profiles_failed=%d "
-            "compaction_created=%d compaction_updated=%d compaction_skipped=%d",
+            "compaction_created=%d compaction_updated=%d compaction_skipped=%d "
+            "archived_expired=%d expired_errors=%d",
             report.short_to_decay, report.decay_to_long,
             report.short_decayed, report.decay_decayed,
             report.archived_bottom, report.archived_overflow,
@@ -157,8 +174,43 @@ class MemoryCurator:
             report.profiles_skipped, report.profiles_failed,
             report.compaction_created, report.compaction_updated,
             report.compaction_skipped,
+            report.archived_expired, len(report.expiration_errors),
         )
         return report
+
+    # ── 0. 记忆过期阶段（#538-b · 0.9.0 M7）───────────────
+
+    async def _run_expiration_stage(self, report: CuratorReport) -> None:
+        """把到期的 active 行归档到 ``memory_archive``（``reason='expired'``）。
+
+        纪律（设计《记忆生命周期（#538）》§三 / docs §3.5 / §7.13）：
+
+        - 开关 ``memory.expiration.enabled``（默认 **true**）每轮经 ``config_loader`` 现读
+          ⇒ 改配置即生效（不重启）；关 ⇒ 不扫任何行（等价 0.8.3 行为）。
+        - **只处理显式 ``expires_at``**：``NULL`` 不选、旧行不追溯；不按 tier 推算寿命
+          （短 / 衰减仍走既有 decay / promote）。
+        - 走 ``archive_to_external(reason='expired')``：副本进 ``memory_archive``
+          （``memory_search(source='archive')`` 可检索）、**不物理删除**；行移出 ``memories``
+          ⇒ 不再参与 active 检索 / prefetch。
+        - 单条失败只进 ``report.expiration_errors`` + warning：不入 ``report.errors``，
+          不阻塞其余行与其余 curator 步骤。
+        - **不级联归档子行**：lineage 边保留，级联（``parent_expired``）归 M8。
+        """
+        from .. import config_loader
+
+        if not config_loader.load_feature_flag("memory.expiration.enabled"):
+            return
+
+        from .expiration import sweep_expired
+
+        result = await sweep_expired(self.db_path, backend=self.backend)
+        report.archived_expired += result.archived_expired
+        report.expiration_errors.extend(result.errors)
+        if result.errors:
+            logger.warning(
+                "Curator expiration: %d row(s) failed (first: %s)",
+                len(result.errors), result.errors[0],
+            )
 
     # ── 1. 短期→衰减 晋升 ────────────────────────
 

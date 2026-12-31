@@ -2344,6 +2344,9 @@ class CronScheduler:
             "compaction_updated": report.compaction_updated,
             "compaction_skipped": report.compaction_skipped,
             "compaction_errors": report.compaction_errors[:3],
+            # expiration（#538-b）：默认开，只处理显式 expires_at 的行 ⇒ 无到期行时恒 0
+            "archived_expired": report.archived_expired,
+            "expiration_errors": report.expiration_errors[:3],
         }
 
     def _curator_llm_callable(self):

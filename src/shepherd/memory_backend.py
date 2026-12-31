@@ -524,7 +524,7 @@ class MemoryBackend(ABC):
         """将记忆归档到 memory_archive 并从 memories 删除。
 
         Args:
-            reason: 'decay_bottom' | 'capacity_overflow' | 'manual'
+            reason: 'decay_bottom' | 'capacity_overflow' | 'manual' | 'expired'
         """
         ...
 
