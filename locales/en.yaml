@@ -24,6 +24,16 @@ gateway:
   message_received: "Message received: {preview}"
   routing_to: "Routing to: {profile}"
   context_ready: "Context ready: {tokens} tokens ({pct}% budget)"
+  # ── User-visible compression notice (0.9.2 · #601) ────────────────────
+  # Structured counters only (batch id / before-after estimated tokens /
+  # counts / turn range) — NEVER the summary text, the action-ledger body,
+  # tool arguments or tool results (design §3.7).
+  # Channels: Feishu = framework event (delivery layer post+md, not tool
+  # progress, never enters `messages`); CLI / journald = status line;
+  # no human audience / unsupported channel = no-op.
+  # Code: gateway/status.py::StatusReporter.context_compressed (emitted from the
+  # core/loop.py _InLoopCompressor applied branch, same point as _record_batch)
+  context_compressed: "🗜️ Context compressed\n- Batch: {compression_id}\n- Estimated tokens: {before_tokens} → {after_tokens}\n- Dropped messages: {dropped_messages}\n- Current-turn tool calls: {dropped_tool_calls} dropped, {accounted_tool_calls} in the action ledger (ledger total {ledger_entries})\n- Turn range: {turn_range}"
   # ── Startup readiness notice ──────────────────────────────────────────
   # 🔴 The semantics are "**the gateway is READY**" (platforms connected), not
   #    "the process was spawned": the main path is sent by the gateway itself

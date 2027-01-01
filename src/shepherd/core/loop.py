@@ -2354,6 +2354,12 @@ class _InLoopCompressor:
             「当前回合边界」：该消息所在的 span 及其后的所有 span 都属于当前
             用户回合。传 ``None`` ⇒ 没有边界信息 ⇒ 所有候选按历史处理（0.9.1
             行为，向后兼容直接构造的调用方）。
+        reporter: 可选的 :class:`~shepherd.gateway.status.StatusReporter`（0.9.2 ·
+            #601）。每次**确认应用**的压缩批次成功后经
+            ``reporter.context_compressed(...)`` 发**一条**用户可见提示（飞书 =
+            框架事件 post+md；CLI / journald = 状态行）。传 ``None`` ⇒ 不发
+            （0.9.1 行为不变）；没有该方法 / 抛异常的 reporter 一律吞掉，绝不
+            影响压缩结果、消息或回合（提示是旁路）。
     """
 
     def __init__(
@@ -2367,6 +2373,7 @@ class _InLoopCompressor:
         ctx: Any = None,
         protected_ids: set[int] | None = None,
         current_turn_msg: dict[str, Any] | None = None,
+        reporter: Any = None,
     ) -> None:
         self._llm = llm
         self._budget = budget
@@ -2374,6 +2381,7 @@ class _InLoopCompressor:
         self._session_id = session_id
         self._model_name = model_name
         self._ctx = ctx
+        self._reporter = reporter
         self._protected_ids: set[int] = set(protected_ids or ())
         #: run 起始用户消息（强引用持有 ⇒ 它的 ``id()`` 不会被回收复用）。
         self._current_turn_msg: dict[str, Any] | None = current_turn_msg
@@ -2490,6 +2498,62 @@ class _InLoopCompressor:
             )
         except Exception:  # noqa: BLE001
             pass
+
+    def _notify_compressed(
+        self,
+        batch_result: Any,
+        *,
+        before_tokens: int,
+        after_tokens: int,
+        dropped_messages: int,
+        dropped_tool_calls: int,
+        accounted_tool_calls: int,
+        ledger_entries: int,
+    ) -> bool:
+        """用户可见的「上下文已压缩」提示（0.9.2 · #601）· User-visible notice.
+
+        **只**在确认应用之后调用（与 :meth:`_record_batch` 同点：messages / 摘要 /
+        账本已提交）⇒ 每次成功压缩批次**恰好一条**；``no-gain`` / 摘要失败 / 账本
+        构造异常 / 跳过 / 未达阈值都走不到这里。
+
+        提示内容 = 结构化计数（批次 id / 前后估算词元 / 被裁消息数 / 被裁回合内
+        工具调用数 / 账本条目数 / 轮次范围）；**不含**摘要正文、账本正文、工具
+        参数或结果原文。
+
+        旁路纪律：
+        - 没有 reporter（``None``）⇒ 不发（0.9.1 行为不变）；
+        - reporter 没有 ``context_compressed`` 方法（旧 / 自定义报告器）⇒ 不发；
+        - reporter 抛异常 ⇒ 吞掉（提示发不出去，**绝不**影响已提交的压缩结果与
+          回合）。
+
+        Returns:
+            ``True`` = 已交给 reporter 出口；``False`` = 没发 / 发出时抛了异常。
+        """
+        reporter = self._reporter
+        if reporter is None:
+            return False
+        notify = getattr(reporter, "context_compressed", None)
+        if not callable(notify):
+            return False
+        try:
+            notify(
+                compression_id=str(getattr(batch_result, "compression_id", "") or ""),
+                before_tokens=int(before_tokens),
+                after_tokens=int(after_tokens),
+                dropped_messages=int(dropped_messages),
+                dropped_tool_calls=int(dropped_tool_calls),
+                accounted_tool_calls=int(accounted_tool_calls),
+                ledger_entries=int(ledger_entries),
+                turn_range=str(getattr(batch_result, "turn_range", "") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001 - 提示是旁路：绝不影响压缩结果 / 回合
+            print(
+                f"[loop] ⚠️ compression notice not delivered: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            return False
+        return True
 
     def _record_decision(self, turn: int, summary: str, meta: dict[str, Any]) -> None:
         """审计决策（失败 / 无收益 / 封口等可观测记录）."""
@@ -2782,6 +2846,18 @@ class _InLoopCompressor:
             accounted_calls=accounted_calls,
         )
         self._record_batch(batch_result)
+        # 0.9.2 · #601：确认应用后发**一条**用户可见提示（与 _record_batch 同点）。
+        # 旁路：reporter 缺失 / 抛异常都不影响已提交的压缩结果与回合；no-gain /
+        # 摘要失败 / 账本构造异常 / 跳过 / 未达阈值走不到这里（发不出的一条都不发）。
+        self._notify_compressed(
+            batch_result,
+            before_tokens=estimated,
+            after_tokens=after,
+            dropped_messages=len(drop_idx),
+            dropped_tool_calls=dropped_calls,
+            accounted_tool_calls=accounted_calls,
+            ledger_entries=len(candidate_ledger),
+        )
         print(
             f"[loop] 🗜️ in-loop compression #{self.count} at turn {turn}: "
             f"before={estimated} → after={after} tokens "
@@ -3466,6 +3542,9 @@ async def _agent_loop_outcome_impl(
         ctx=ctx,
         protected_ids=_protected_ids,
         current_turn_msg=_current_user_msg,
+        # 0.9.2 · #601：确认应用压缩后经既有 StatusReporter 发一条用户可见提示
+        # （飞书 framework_event → post+md；CLI/journald 状态行；无受众 no-op）
+        reporter=_reporter,
     )
     _system_prompt_base: str = system_prompt or ""
     _history_summary: str = ""
