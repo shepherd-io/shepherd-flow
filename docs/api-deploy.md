@@ -1002,7 +1002,7 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
 
 ### 2.30 升级到 0.9.1
 
-0.9.1 是 0.9.0 之上的**身份开通（provisioning）版本**，三项变更：**三个 owner 侧写端点**（`POST /v1/identities` 由 active human 创建 `kind=agent` 身份并自动成为其 active owner，#593 M2；`POST /v1/agents/{agentUid}/keys` 由当前 active owner 为自有 agent 追加铸造长期 kernel key，`ttl_seconds=None`、明文只返回一次，#593 M3；`POST /v1/agents/{agentUid}/keys/rotate` **不需要旧 key** 的重置 / 重新生成入口，作废该 agent 全部 active 凭据再铸一把新的，#593 M3）；**凭据纪元 `credential_revision`**（#593 M1，`identity.db` 的 `agent_ownership` 加一列：`revision` 只作归属 / 授权 CAS 版本，凭据侧改比 `credential_revision` ⇒ **改授权不再使长期 key 失效**，只有 revoke / 换绑 / owner 变更 / owner 手动重置才失效）；**旧链路全部保留**（邀请码 / `POST /v1/agent-enrollments` / `request → confirm` / bootstrap exchange 判定一行未改，新入口是第二入口，见 [ADR-A112](adr/ADR-A112-provisioning-agent-identity-http.md)）。**无 flow / runtime / memory 迁移**（flow latest 仍 **077**、runtime latest 仍 **039**、升级支持基线仍 **043**（0.2.0））；`identity.db` 由写侧 `IdentityStore._ensure_schema()` 幂等自愈加列 `agent_ownership.credential_revision INTEGER NOT NULL DEFAULT 1`（老库 `ADD COLUMN ... DEFAULT 0` + `UPDATE ... SET credential_revision = revision WHERE credential_revision = 0`，并发 `duplicate column name` 吞掉；只读连接不 ALTER，缺列按 `revision` 兜底）；**不新增配置键**（`docs/design/configuration-facts.md` 未变，`scripts/gen-config-table.py --check` 绿）、无新环境变量、无新 Python 依赖；HTTP 契约 **200 → 203** 个操作（无新错误码 / 新权限档 / 新请求头 / 新角色；`info.version` 在发布准备卡统一抬到 `0.9.1`）。完整说明见 [releases/v0.9.1.md](releases/v0.9.1.md)。
+0.9.1 是 0.9.0 之上的**身份开通（provisioning）版本**，三项变更：**三个 owner 侧写端点**（`POST /v1/identities` 由 active human 创建 `kind=agent` 身份并自动成为其 active owner，#593 M2；`POST /v1/agents/{agentUid}/keys` 由当前 active owner 为自有 agent 追加铸造长期 kernel key，`ttl_seconds=None`、明文只返回一次，#593 M3；`POST /v1/agents/{agentUid}/keys/rotate` **不需要旧 key** 的重置 / 重新生成入口，作废该 agent 全部 active 凭据再铸一把新的，#593 M3）；**凭据纪元 `credential_revision`**（#593 M1，`identity.db` 的 `agent_ownership` 加一列：`revision` 只作归属 / 授权 CAS 版本，凭据侧改比 `credential_revision` ⇒ **改授权不再使长期 key 失效**，只有 revoke / 换绑 / owner 变更 / owner 手动重置才失效）；**旧链路全部保留**（邀请码 / `POST /v1/agent-enrollments` / `request → confirm` / bootstrap exchange 判定一行未改，新入口是第二入口，见 [ADR-A112](adr/ADR-A112-provisioning-agent-identity-http.md)）。**无 flow / runtime / memory 迁移**（flow latest 仍 **077**、runtime latest 仍 **039**、升级支持基线仍 **043**（0.2.0））；`identity.db` 由写侧 `IdentityStore._ensure_schema()` 幂等自愈加列 `agent_ownership.credential_revision INTEGER NOT NULL DEFAULT 1`（老库 `ADD COLUMN ... DEFAULT 0` + `UPDATE ... SET credential_revision = revision WHERE credential_revision = 0`，并发 `duplicate column name` 吞掉；只读连接不 ALTER，缺列按 `revision` 兜底）；**不新增配置键**（`docs/design/configuration-facts.md` 未变，`scripts/gen-config-table.py --check` 绿）、无新环境变量、无新 Python 依赖；HTTP 契约 **200 → 203** 个操作（无新错误码 / 新权限档 / 新请求头 / 新角色；`info.version` 为 `0.9.1`）。完整说明见 [releases/v0.9.1.md](releases/v0.9.1.md)。
 
 1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.8.3 = flow 076 / runtime 039，0.9.0 = flow **077** / runtime **039**，0.9.1 = flow **077** / runtime **039**（两者**都不动**）。043 / 049 两个冻结快照 → latest 的路径仍由 PR 门禁 `migration-window` 验证；`schema_baseline` 与冻结快照零改动。
 2. **备份照旧。** 换包前备份 `flow.db`、`identity.db`、`memory.db` 与 `runtime.db`；没有回滚迁移，备份是回滚路径（回滚 = 停进程 → 换回 0.9.0 包与备份，WAL 文件一并处理）。
@@ -1010,7 +1010,7 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    - `agent_ownership` 加 `credential_revision INTEGER NOT NULL DEFAULT 1`（新库 DDL 带列）；老库在写侧首次打开走 `IdentityStore._ensure_schema()`：缺列则 `ALTER TABLE agent_ownership ADD COLUMN credential_revision INTEGER NOT NULL DEFAULT 0`，再 `UPDATE agent_ownership SET credential_revision = revision WHERE credential_revision = 0`（并发 `duplicate column name` 按既有惯例吞掉，其它错误照抛）。
    - **只读连接不 ALTER**：读面读到缺列 / 0 时按 `revision` 兜底（`Ownership.effective_credential_revision`），不因缺列 500。**只读的 API 进程不会补这列**，要等写侧（CLI / 网关 / 写侧进程）打开一次账本。
    - flow.db / runtime.db / memory.db **无新迁移**（074 / 075 / 076 / 077 / 039 仍是各自的最新迁移）；换包重启即自愈；不触碰存量行。`agent_keys.authz_revision` **列名与形状不变、语义改为凭据纪元**（见第 7 条）。
-4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 在发布准备卡抬到 `0.9.1` 之后变为 `0.9.1`（本卡不动 `pyproject` / `info.version`）。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.9.1`。
 5. **配置面：无新增键。** 无新环境变量、无新 Python 依赖；`docs/design/configuration-facts.md` 与 `scripts/gen-config-table.py --check` 均为 unchanged。
 6. **新 API 面：3 个新操作（200 → 203），无新错误码 / 新权限档。**
    - `POST /v1/identities`（201）：active human 创建 `kind=agent` 身份 + active 归属（owner = 调用者、`revision=1`、`credential_revision=1`）+ 默认 self 七项授权 + 一条 `action='provision'` 事件，全在 `identity.db` 一个事务里；请求体严格白名单（`kind` 必须为 `"agent"`，可选 `display_name` / `framework`；`uid` / `owner_uid` / `grants` 等出现即 400 `unknown_body_field`）；agent / app / 带 `agent:<uid>` 代理身份的调用方 ⇒ 403 `kind_not_human`；响应与 `GET /v1/identities/{uid}` 同形状，无 key 明文。
@@ -1029,7 +1029,7 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
 8. **验证。**
    ```bash
    sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
-   # 期望 ready: true；schema_baseline.state 为 fresh/supported、error_code 为空
+   # 期望 ready: true、version: 0.9.1；schema_baseline.state 为 fresh/supported、error_code 为空
    bash scripts/check-docs.sh .
    python3 scripts/adr.py check
    /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
