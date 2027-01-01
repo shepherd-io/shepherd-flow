@@ -15,6 +15,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .comparator import normalize_content
+
 COMPRESSION_SYSTEM_PROMPT = """将以下对话压缩为结构化摘要。保留：
 1. 关键决策和结论
 2. 用户表达的偏好和需求
@@ -196,15 +198,20 @@ def tail_turn_count(
 
 @dataclass
 class CompressionResult:
-    """一次压缩的产出。"""
+    """一次压缩的产出（0.9.2 起带回合内动作账本的守恒计数）。"""
 
     compression_id: str                          # 压缩批次 ID
     turn_range: str                               # 如 "1-5"
     original_tokens: int
     compressed_tokens: int
     compression_ratio: float
-    summary: str                                  # LLM 生成的摘要
+    summary: str                                  # LLM 生成的摘要（仅历史轮次）
     original_message_ids: list[int] = field(default_factory=list)
+    #: 本批次被裁掉的**回合内** tool_use 数量（0.9.2 · #582）。
+    #: checker 的 ``in_turn_tool_accounting`` 用它做守恒校验（M2）。
+    dropped_tool_calls: int = 0
+    #: 实际写入动作账本的条目数量（与被裁调用一一对应；去重后仍覆盖旧条目）。
+    accounted_tool_calls: int = 0
 
 
 class ContextCompressor:
@@ -483,3 +490,372 @@ class ContextCompressor:
         except Exception:
             pass
         return 0.0
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 回合内动作账本 · Current-turn action ledger（0.9.2 · #582）
+# ══════════════════════════════════════════════════════════════════════
+#
+# 为什么需要它：#582 的现场是「单个用户回合里 86 次工具调用，压缩后只剩 6 对，
+# 模型忘了自己刚做过什么，甚至误报有两个并发执行流」。病因是**当前回合的工具
+# 轮次也被当成早期对话**交给文本摘要器 —— 而 :meth:`ContextCompressor._turns_to_text`
+# 按 ADR-A089 只取 ``content`` 文本，工具为主的一轮摘要接近空、还被打上
+# ``[早期对话]`` 标签。
+#
+# 0.9.2 的二分：**历史轮次**继续走 LLM 文本摘要（行为不变）；**当前用户回合**里
+# 被裁掉的工具轮次改走这份**确定性**动作账本 —— 一行一次调用（序号 / 工具名 /
+# 关键参数摘要 / ok-error-missing / 短结果摘要），注入 system 提示尾段的独立区块。
+# 它不喂给摘要模型，也不与「历史摘要」正文混在一起（否则模型仍会把当前动作
+# 当成旧会话）。
+
+#: 动作账本区块的标题（system 提示尾段的独立区块）。
+ACTION_LEDGER_HEADER = "## 本轮已执行动作 · Current-turn action ledger\n"
+
+#: 动作账本的开场白 —— 明说「不是早期对话」。
+ACTION_LEDGER_INTRO = (
+    "以下动作在本轮内已经执行，是压缩后保留的动作记录，不是早期对话：\n"
+)
+
+#: 单个参数字段的截断长度（约 200 字符）· Per-field args cap.
+LEDGER_FIELD_MAX_CHARS = 200
+#: 短结果摘要的截断长度（约 160 字符）· Result summary cap.
+LEDGER_RESULT_MAX_CHARS = 160
+#: 单行账本的长度上限（约 400 字符）· Per-line cap.
+LEDGER_LINE_MAX_CHARS = 400
+#: 脱敏占位符 · Placeholder substituted for redacted values.
+LEDGER_REDACTED = "<redacted>"
+
+#: 框架合成「执行失败」串的前缀 —— 与 ``core/loop.py::_tool_result_status``
+#: 同一判据（唯一真源在 loop，这里只用同一字面量做状态归类）。
+TOOL_ERROR_TEXT_PREFIX = "Error executing tool "
+
+#: 参数 key 命中即脱敏（归一成小写 + 下划线后做子串匹配）。
+LEDGER_SENSITIVE_KEY_HINTS = (
+    "token", "secret", "password", "passwd", "authorization",
+    "cookie", "api_key", "apikey", "credential",
+)
+
+#: ``Bearer <credential>`` 形态的值 ⇒ 只留占位符。
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=:-]{8,}")
+#: ``token=…`` / ``Authorization: …`` 形态的赋值 ⇒ 值换成占位符。
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)\b(authorization|cookie|set_cookie|set-cookie|api_key|apikey|api-key"
+    r"|access_token|refresh_token|auth_token|token|secret|password|passwd)"
+    r"\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^\s,;\"'&]+)"
+)
+
+
+class ActionLedgerError(ValueError):
+    """动作账本构造异常（消息形状异常）· Raised when the ledger cannot be built.
+
+    调用方（``core/loop.py::_InLoopCompressor``）据此**不裁剪**回合内候选、
+    保持原 messages 与原账本 —— 绝不静默丢条目后继续。
+    """
+
+
+@dataclass
+class ActionLedgerEntry:
+    """一条回合内动作账本条目 · One action-ledger line.
+
+    Attributes:
+        tool_use_id: 配对键（assistant ``tool_use.id`` == user ``tool_result.tool_use_id``）。
+        tool: 工具名。
+        args: 关键参数摘要（JSON 紧凑形式、key 排序、单字段约 200 字符）。
+        status: ``ok`` / ``error`` / ``missing``（找不到配对结果，不臆造）。
+        result: 短结果摘要（首 160 字符、已去换行、已脱敏）。
+        seq: 本轮序号（``#1`` 起，提交账本时分配；多次压缩连续编号）。
+    """
+
+    tool_use_id: str
+    tool: str
+    args: str
+    status: str
+    result: str
+    seq: int = 0
+
+    def render(self) -> str:
+        """渲染成一行账本（上限约 400 字符，不丢弃条目）· Render one ledger line."""
+        tool = _clip_line(_redact_text(self.tool), 80)
+        prefix = f"- #{self.seq} {tool} · args="
+        middle = f" · {self.status} · "
+        room = LEDGER_LINE_MAX_CHARS - len(prefix) - len(middle)
+        if room < 40:
+            # 工具名/序号极端长 ⇒ 整行截断（条目仍在，只是变短）
+            return _clip_line(
+                f"{prefix}{self.args}{middle}{self.result}", LEDGER_LINE_MAX_CHARS
+            )
+        args = _clip_line(
+            self.args,
+            min(len(self.args), max(LEDGER_FIELD_MAX_CHARS, room // 2), room),
+        )
+        result = _clip_line(self.result, room - len(args))
+        if not result:
+            return _clip_line(
+                f"{prefix}{args} · {self.status}", LEDGER_LINE_MAX_CHARS
+            )
+        return f"{prefix}{args}{middle}{result}"
+
+
+def _clip_line(text: str, limit: int) -> str:
+    """按字符上限截断（超长加 ``…``，不静默丢整条）· Clip to *limit* chars."""
+    text = "" if text is None else str(text)
+    limit = max(0, int(limit))
+    if len(text) <= limit:
+        return text
+    if limit <= 0:
+        return ""
+    if limit == 1:
+        return "…"
+    return text[: limit - 1] + "…"
+
+
+def _is_sensitive_ledger_key(key: Any) -> bool:
+    """参数 key 是否敏感（命中敏感词表即脱敏）· Is this arg key sensitive?"""
+    normalized = re.sub(r"[^a-z0-9]", "_", str(key or "").lower())
+    return any(hint in normalized for hint in LEDGER_SENSITIVE_KEY_HINTS)
+
+
+def _redact_text(text: Any) -> str:
+    """把凭据从文本里抹掉（Bearer / ``token=…`` 形态）· Scrub credentials."""
+    out = _BEARER_RE.sub(f"Bearer {LEDGER_REDACTED}", "" if text is None else str(text))
+    return _SECRET_ASSIGN_RE.sub(lambda m: f"{m.group(1)}={LEDGER_REDACTED}", out)
+
+
+def _stringify_ledger_value(value: Any) -> str:
+    """把参数值转成字符串（结构化的用 JSON 紧凑形式）· Stringify one arg value."""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            default=str,
+        )
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _sanitize_ledger_value(
+    value: Any, depth: int = 0, leaf_limit: int = LEDGER_FIELD_MAX_CHARS
+) -> Any:
+    """递归脱敏 + 叶子截断（保留 JSON 结构，不把嵌套对象拍平成字符串）.
+
+    · 敏感 key（任意层级）⇒ 值换成 ``<redacted>``；
+    · 字符串叶子 ⇒ ``_redact_text`` + 截断到 ``leaf_limit``；
+    · 数字/布尔/``None`` ⇒ 原样保留（账本是给人看的，``{"limit":5}`` 比
+      ``{"limit":"5"}`` 更诚实）；
+    · 其余对象 ⇒ 字符串化后再脱敏截断。深度上限防畸形自引用结构。
+    """
+    if depth > 4:
+        return _clip_line(_redact_text(_stringify_ledger_value(value)), leaf_limit)
+    if isinstance(value, dict):
+        return {
+            str(k): (
+                LEDGER_REDACTED
+                if _is_sensitive_ledger_key(k)
+                else _sanitize_ledger_value(v, depth + 1, leaf_limit)
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_ledger_value(v, depth + 1, leaf_limit) for v in value[:50]]
+    if isinstance(value, str):
+        return _clip_line(_redact_text(value), leaf_limit)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _clip_line(_redact_text(_stringify_ledger_value(value)), leaf_limit)
+
+
+def _summarize_ledger_args(raw: Any) -> str:
+    """关键参数摘要：JSON 紧凑、key 排序、整串 ≤ 200 字符、敏感值脱敏.
+
+    超长时**先缩叶子字符串**（反复减半）而不是把 JSON 拦腰截断 —— 账本条目
+    因此始终是合法 JSON、key 名不丢；只有 key 极多（连 key 名都放不下）才
+    退化成硬截断。
+    """
+    if raw is None:
+        return "{}"
+    if not isinstance(raw, dict):
+        return _clip_line(
+            _redact_text(_stringify_ledger_value(raw)), LEDGER_FIELD_MAX_CHARS
+        )
+    text = ""
+    leaf_limit = LEDGER_FIELD_MAX_CHARS
+    for _ in range(8):
+        parts: dict[str, Any] = {}
+        for key in sorted(raw, key=lambda k: str(k)):
+            name = str(key)
+            if _is_sensitive_ledger_key(name):
+                parts[name] = LEDGER_REDACTED
+                continue
+            parts[name] = _sanitize_ledger_value(raw[key], leaf_limit=leaf_limit)
+        try:
+            text = json.dumps(
+                parts, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                default=str,
+            )
+        except (TypeError, ValueError):  # pragma: no cover - 兜底：不因参数形状炸账本
+            return _clip_line(_redact_text(str(parts)), LEDGER_FIELD_MAX_CHARS)
+        if len(text) <= LEDGER_FIELD_MAX_CHARS or leaf_limit <= 16:
+            break
+        leaf_limit = max(16, leaf_limit // 2)
+    if len(text) > LEDGER_FIELD_MAX_CHARS:  # pragma: no cover - key 极多才走到
+        return _clip_line(text, LEDGER_FIELD_MAX_CHARS)
+    return text
+
+
+def _iter_ledger_blocks(msg: dict[str, Any]) -> list[dict[str, Any]]:
+    """消息的 content block 列表（与 comparator 的 block 遍历同形）."""
+    content = msg.get("content")
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    if content is None or isinstance(content, str):
+        return []
+    raise ActionLedgerError(f"unsupported message content type: {type(content).__name__}")
+
+
+def _ledger_result_text(block: dict[str, Any]) -> str:
+    """tool_result block 的正文（复用 comparator 的模块化取文本）."""
+    return normalize_content(block.get("content", ""))
+
+
+def _ledger_result_status(block: dict[str, Any]) -> str:
+    """结果状态：``is_error`` 或框架合成失败前缀 ⇒ error，其余 ok."""
+    if block.get("is_error") is True:
+        return "error"
+    if _ledger_result_text(block).startswith(TOOL_ERROR_TEXT_PREFIX):
+        return "error"
+    return "ok"
+
+
+def _ledger_result_summary(block: dict[str, Any] | None) -> str:
+    """短结果摘要：去换行、脱敏、截断到 ~160 字符."""
+    if block is None:
+        return "(no tool_result)"
+    text = _redact_text(_ledger_result_text(block))
+    text = " ".join(str(text).split())
+    return _clip_line(text, LEDGER_RESULT_MAX_CHARS)
+
+
+def build_action_ledger_entry(
+    *,
+    tool_use_id: str,
+    tool: str,
+    raw_input: Any,
+    result_block: dict[str, Any] | None = None,
+) -> ActionLedgerEntry:
+    """构造一条账本条目 · Build one ledger entry (deterministic, no LLM)."""
+    return ActionLedgerEntry(
+        tool_use_id=str(tool_use_id),
+        tool=str(tool or "unknown"),
+        args=_summarize_ledger_args(raw_input),
+        status="missing" if result_block is None else _ledger_result_status(result_block),
+        result=_ledger_result_summary(result_block),
+    )
+
+
+def build_in_turn_action_ledger(
+    turns: list[list[dict[str, Any]]],
+) -> tuple[list[ActionLedgerEntry], list[str]]:
+    """从被裁的回合内轮次提取确定性动作账本 · Deterministic action ledger.
+
+    从 assistant 的 ``tool_use`` 块与 user 的 ``tool_result`` 块按 ``tool_use_id``
+    配对，按 ``tool_use`` 的出现顺序（= 执行顺序）排列；找不到配对结果写
+    ``missing``（不臆造）。
+
+    Args:
+        turns: 被裁掉的回合内轮次（:func:`split_message_turns` 的产物，保持原顺序）。
+
+    Returns:
+        ``(entries, dropped_ids)`` —— ``entries`` 尚未分配 ``seq``（提交账本时按
+        账本已有条目数续编）；``dropped_ids`` 是被裁的 ``tool_use`` id 列表
+        （与 ``entries`` 同序，重复 id 原样保留，供 checker 的守恒计数）。
+
+    Raises:
+        ActionLedgerError: 消息形状异常（block 缺 id / 缺 name / content 类型不认识）。
+    """
+    calls: list[tuple[str, str, Any]] = []      # (id, name, input) 按出现顺序
+    seen_calls: set[str] = set()
+    results: dict[str, dict[str, Any]] = {}
+    for turn in turns or []:
+        for msg in turn:
+            if not isinstance(msg, dict):
+                raise ActionLedgerError(
+                    f"message is not a dict: {type(msg).__name__}"
+                )
+            role = msg.get("role", "")
+            for block in _iter_ledger_blocks(msg):
+                btype = block.get("type")
+                if role == "assistant" and btype == "tool_use":
+                    call_id = block.get("id")
+                    if not isinstance(call_id, str) or not call_id:
+                        raise ActionLedgerError("tool_use block missing id")
+                    name = str(block.get("name") or "").strip()
+                    if not name:
+                        raise ActionLedgerError(
+                            f"tool_use block missing name (id={call_id})"
+                        )
+                    if call_id in seen_calls:
+                        # 重复 id：只记一次（与账本按 tool_use_id 去重同一口径）
+                        continue
+                    seen_calls.add(call_id)
+                    calls.append((call_id, name, block.get("input")))
+                elif role == "user" and btype == "tool_result":
+                    rid = block.get("tool_use_id")
+                    if not isinstance(rid, str) or not rid:
+                        raise ActionLedgerError("tool_result block missing tool_use_id")
+                    results.setdefault(rid, block)
+
+    entries: list[ActionLedgerEntry] = []
+    dropped_ids: list[str] = []
+    for call_id, name, raw_input in calls:
+        dropped_ids.append(call_id)
+        entries.append(
+            build_action_ledger_entry(
+                tool_use_id=call_id,
+                tool=name,
+                raw_input=raw_input,
+                result_block=results.get(call_id),
+            )
+        )
+    return entries, dropped_ids
+
+
+def render_action_ledger(entries: list[ActionLedgerEntry] | None) -> str:
+    """把账本条目渲染成 system 提示尾段的独立区块 · Render the ledger block.
+
+    没有条目 ⇒ 空串（调用方据此**不注入任何新内容**，system 提示与 0.9.1
+    逐字一致）。
+    """
+    items = [e for e in (entries or []) if isinstance(e, ActionLedgerEntry)]
+    if not items:
+        return ""
+    body = "\n".join(e.render() for e in items)
+    return f"{ACTION_LEDGER_HEADER}{ACTION_LEDGER_INTRO}{body}"
+
+
+def make_ledger_batch_result(
+    *,
+    original_tokens: int,
+    compressed_tokens: int,
+    dropped_tool_calls: int,
+    accounted_tool_calls: int,
+) -> CompressionResult:
+    """只有回合内候选时（不调 LLM）的批次结果 · Deterministic ledger-only batch.
+
+    ``summary`` 为空是**如实**：这一批没有文本摘要，只有动作账本（账本在
+    system 提示的独立区块里）。
+    """
+    import uuid as _uuid
+
+    original = max(1, int(original_tokens or 0))
+    compressed = max(1, int(compressed_tokens or 0))
+    return CompressionResult(
+        compression_id=f"cmp_{_uuid.uuid4().hex[:12]}",
+        turn_range=f"in-turn:{int(dropped_tool_calls)}",
+        original_tokens=original,
+        compressed_tokens=compressed,
+        compression_ratio=round(compressed / original, 3),
+        summary="",
+        dropped_tool_calls=int(dropped_tool_calls),
+        accounted_tool_calls=int(accounted_tool_calls),
+    )
