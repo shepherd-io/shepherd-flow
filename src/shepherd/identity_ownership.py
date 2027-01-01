@@ -1193,6 +1193,68 @@ class OwnershipStore:
         )
         return identity_row, binding
 
+    # ── owner 重置凭据纪元（0.9.1 · #593 · M3）────────────────────
+
+    def rotate_credential_revision(self, agent_uid: str, owner_uid: str) -> int:
+        """当前 owner 手动重置该 agent 的凭据纪元 · Bump the credential epoch.
+
+        只动 ``identity.db``（单事务 ``BEGIN IMMEDIATE``）：校验 active 绑定且
+        ``owner_uid`` 仍是传入的那个 owner，然后把 ``credential_revision`` 抬一
+        （``effective_credential_revision + 1``）+ 盖 ``updated_at``；CAS
+        （``WHERE agent_uid=? AND status='active' AND credential_revision=?``）必须
+        恰好命中一行，否则整笔回滚（:func:`_require_single_row` ⇒ ``revision_conflict``）。
+
+        三条**不做**（「owner 手动重置」不是归属 / 授权变更）：
+
+        - 不抬 ``revision``（``expected_revision`` 的 CAS 版本不变，客户端不用重读）；
+        - 不改 grants（授权集合原样保留）；
+        - 不写 ``agent_ownership_events``（key 层面的操作不留归属事件）。
+
+        提交后旧凭据在下一次业务请求即 ``authz_stale`` —— 真正的撤销在 ``flow.db``
+        由调用方（``identity_provisioning.rotate_agent_key``）完成；本函数先抬纪元
+        是刻意的 fail-safe 顺序：任何后续失败都不会让旧 key 继续可用。
+
+        Args:
+            agent_uid: 被重置的智能体。
+            owner_uid: 服务端从认证身份得到的期望 owner（不是请求体值）。
+
+        Returns:
+            新的凭据纪元（``credential_revision`` 的新值）。
+
+        Raises:
+            OwnershipError: ``agent_not_bound``（没有 active 绑定）/
+                ``not_owner``（绑定在、但 owner 不是传入的这个）/ ``revision_conflict``
+                （读到的那一版在写之前被别的事务改掉了；整笔回滚）。
+        """
+        agent = _uid(agent_uid, "agent_uid")
+        owner = _uid(owner_uid, "owner_uid")
+        with self.store.transaction() as conn:
+            current = _ownership_row(conn, agent)
+            if current is None or current.status != "active":
+                raise OwnershipError(CODE_AGENT_NOT_BOUND, f"智能体 {agent} 没有 active 归属绑定")
+            if current.owner_uid != owner:
+                raise OwnershipError(
+                    CODE_NOT_OWNER,
+                    f"凭据重置只允许绑定的 owner 本人（{current.owner_uid}）触发",
+                )
+            now = _now()
+            expected = current.effective_credential_revision
+            revision = int(expected) + 1
+            cursor = conn.execute(
+                "UPDATE agent_ownership SET credential_revision = ?, updated_at = ?"
+                " WHERE agent_uid = ? AND status = 'active' AND credential_revision = ?",
+                (revision, now, agent, int(expected)),
+            )
+            _require_single_row(
+                cursor, agent_uid=agent, revision=int(expected), action="重置凭据"
+            )
+        logger.info(
+            "[ownership] 凭据纪元已重置 agent=%s credential_revision=%s",
+            agent,
+            revision,
+        )
+        return revision
+
     # ── 请求 / 确认 / 拒绝 ────────────────────────────────────────
 
     def request_binding(

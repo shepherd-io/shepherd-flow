@@ -769,9 +769,9 @@ def test_migration_074_columns_and_defaults_on_old_db(world: World):
 
 def test_contract_operations_unchanged_and_schema_extended():
     """清单 11：#510 本身不新增操作（199 基线）；#434 M1 的 late-verdicts 端点 +1 ⇒ 200；
-    0.9.1 · #593 M2 的 POST /v1/identities +1 ⇒ 201。
+    0.9.1 · #593 M2 的 POST /v1/identities +1 ⇒ 201；M3 的 owner key 两个端点 +2 ⇒ 203。
     WorkflowPolicy.required 含 gate_deciders；枚举值闭集。"""
-    assert len(app_module.contract_operations()) == 201
+    assert len(app_module.contract_operations()) == 203
     contract = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
     schemas = contract["components"]["schemas"]
     assert "gate_deciders" in schemas["WorkflowPolicy"]["required"]

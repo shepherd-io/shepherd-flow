@@ -364,10 +364,10 @@ def test_contract_ledger_has_the_directory_operation():
     assert operation in app_module.routed_operations()
     assert operation not in app_module.pending_operations()
     assert operation not in app_module.implemented_write_operations()
-    # 契约操作总数 196 → 197 → 198 → 199 → 200 → 201（0.8.2 · #541 拒绝审计读面 + #511
-    # M1/M2 策略克隆与重绑 + 0.8.3 · #434 M1 late-verdicts 端点 + 0.9.1 · #593 M2
-    # POST /v1/identities 身份开通）
-    assert len(app_module.contract_operations()) == 201
+    # 契约操作总数 196 → 197 → 198 → 199 → 200 → 201 → 203（0.8.2 · #541 拒绝审计读面 +
+    # #511 M1/M2 策略克隆与重绑 + 0.8.3 · #434 M1 late-verdicts 端点 + 0.9.1 · #593
+    # M2 POST /v1/identities 身份开通 + M3 owner key 铸造 / 重置两个端点）
+    assert len(app_module.contract_operations()) == 203
 
     document = yaml.safe_load(app_module.contract_path().read_text(encoding="utf-8"))
     spec = document["paths"][ROUTE]["get"]
