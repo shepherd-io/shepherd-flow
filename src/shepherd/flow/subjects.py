@@ -193,10 +193,12 @@ class Credential:
     生产 ``flow.db`` 没有 ``accounts`` 表 ⇒ 这是归属的**唯一**可用载体；
     空串 = 未登记，需要归属的判定一律 fail closed（``owner_unknown``），不猜。
 
-    ``authz_revision`` 是**签发时**的 ``agent_ownership.revision``（040 起，与
-    ``owner_uid`` 同层读取）。``kind=agent`` 的每次请求都要拿它跟绑定当前版本比：
-    不相等 ⇒ ``authz_stale``（撤销 / 换绑 / 改授权之后，旧凭据的下一次请求即失效，
-    不必批量吊销 key）。存量凭据这一列如实为 ``0``（本列存在之前签发），
+    ``authz_revision`` 是**签发时**的**凭据纪元** ``agent_ownership.credential_revision``
+    （040 起，与 ``owner_uid`` 同层读取；0.9.1 · B1 起与 ``revision`` 分两轴 ——
+    授权变更只抬 ``revision``，不动纪元）。``kind=agent`` 的每次请求都要拿它跟绑定
+    当前纪元比：不相等 ⇒ ``authz_stale``（撤销 / 换绑 / owner 重置之后，旧凭据的
+    下一次请求即失效，不必批量吊销 key；改授权**不**使长期 key 失效）。
+    存量凭据这一列如实为 ``0``（本列存在之前签发），
     它同时是 **legacy 放行** 的判据之一（见 :func:`_check_ownership`）。
 
     ``acting_as`` 是这次调用**以谁的身份**行动（``self`` / ``owner``，#51 P5a）：
@@ -315,8 +317,8 @@ def derive_agent_credential(
 
     1. 目标在账上且 ``kind == 'agent'``；
     2. 该智能体有一条 ``active`` 归属绑定，且绑定的 owner 就是真实调用者；
-    3. 用**当前 active 绑定**的版本构造 effective 凭据：``uid = agent``、
-       ``owner_uid = 真实调用者``、``authz_revision = 绑定版本``、
+    3. 用**当前 active 绑定**的凭据纪元构造 effective 凭据：``uid = agent``、
+       ``owner_uid = 真实调用者``、``authz_revision = effective_credential_revision``、
        ``acting_as = self``（不做嵌套）、``actor_uid = 真实调用者``。
 
     目标账号**停用**不在这里拒：effective 凭据照常进六级 gate，第二级
@@ -341,7 +343,7 @@ def derive_agent_credential(
         uid=target,
         verified=True,
         owner_uid=actor,
-        authz_revision=int(binding.revision or 0),
+        authz_revision=binding.effective_credential_revision,
         acting_as=grant_policy.ACTING_AS_SELF,
         actor_uid=actor,
     )
@@ -355,7 +357,8 @@ def profile_binding_facts(profile_id: str | None = None) -> tuple[str, str, int]
       按身份账本解析成 uid）。**不**把 profile 名或存量回落 ``shepherd:<profile>``
       当 uid —— 回落串查不到任何归属绑定。
     - ``owner_uid`` / ``authz_revision``：从 ``identity_ownership.binding_of(uid)``
-      取账本事实；没有可用绑定时如实给空串 / 0（调用方按 fail closed 判定，
+      取账本事实（第三项是**凭据纪元** ``effective_credential_revision``，不是授权 CAS
+      的 ``revision``）；没有可用绑定时如实给空串 / 0（调用方按 fail closed 判定，
       这里不猜 owner、不回填版本）。
 
     不解析 profile 名的鉴权也不在这里 —— 归属判定（``_check_ownership``）只认 ledger uid。
@@ -373,7 +376,7 @@ def profile_binding_facts(profile_id: str | None = None) -> tuple[str, str, int]
     return (
         uid,
         str(binding.owner_uid or "").strip(),
-        int(binding.revision or 0),
+        int(binding.effective_credential_revision or 0),
     )
 
 
@@ -1308,14 +1311,14 @@ def _check_ownership(
             False,
         )
 
-    binding_revision = int(binding.revision or 0)
+    binding_revision = int(binding.effective_credential_revision or 0)
     if binding_revision != revision:
         return (
             Check(
                 LEVEL_OWNERSHIP,
                 False,
                 CODE_AUTHZ_STALE,
-                f"凭据版本 {revision} ≠ 绑定版本 {binding_revision}"
+                f"凭据纪元 {revision} ≠ 绑定凭据纪元 {binding_revision}"
                 + ("（存量凭据，重新铸造后再用）" if revision == 0 else "（重新铸造后再用）"),
             ),
             revision,

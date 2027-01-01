@@ -175,6 +175,7 @@ def bind_agent(
     *,
     status: str = "active",
     revision: int = 1,
+    credential_revision: int | None = None,
     owner_kind: str = "human",
     owner_status: str = "active",
     grants: tuple[str, ...] | None = None,
@@ -208,6 +209,8 @@ def bind_agent(
         owner_uid: owner uid；空 ⇒ ``<uid>-owner``。
         status: 绑定状态（``active`` / ``revoked``）。
         revision: 绑定版本（撤销后重新绑定要 +1，模拟真源的状态机）。
+        credential_revision: 凭据纪元；缺省 = ``revision``（老库回填后的等价形态，
+            0.9.1 · B1 起与授权 CAS 版本分两轴）。
         owner_kind: owner 的主体类型（``human`` / ``app`` / ``agent``）。
         owner_status: owner 的状态（``active`` / ``disabled`` …）。
         grants: 授权集合（缺省 ``DEFAULT_SELF_GRANTS`` = ``confirm`` 的基线；
@@ -234,14 +237,15 @@ def bind_agent(
                 )
             conn.execute(
                 "INSERT OR REPLACE INTO agent_ownership"
-                " (agent_uid, owner_uid, status, revision, created_at, confirmed_at,"
-                "  revoked_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, '', ?)",
+                " (agent_uid, owner_uid, status, revision, credential_revision,"
+                "  created_at, confirmed_at, revoked_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)",
                 (
                     agent,
                     owner,
                     status,
                     int(revision),
+                    int(credential_revision if credential_revision is not None else revision),
                     now,
                     now if status == "active" else "",
                     now,

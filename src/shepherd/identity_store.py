@@ -1406,6 +1406,7 @@ _SCHEMA = (
         owner_uid    TEXT NOT NULL,
         status       TEXT NOT NULL DEFAULT 'active',
         revision     INTEGER NOT NULL DEFAULT 1,
+        credential_revision INTEGER NOT NULL DEFAULT 1,
         created_at   TEXT NOT NULL,
         confirmed_at TEXT NOT NULL DEFAULT '',
         revoked_at   TEXT NOT NULL DEFAULT '',
@@ -1601,6 +1602,28 @@ class IdentityStore:
                 # 其他 DB 错误（锁超时 / 磁盘满 / 只读库）照旧抛出，不吞。
                 if "duplicate column name" not in str(exc).lower():
                     raise
+        # 老库自愈（0.9.1 · B1）：``agent_ownership`` 的**凭据纪元**列。
+        # ``revision`` 是归属关系与授权的 CAS 版本（``expected_revision`` 继续用它）；
+        # ``credential_revision`` 只表达「哪些凭据还有效」—— 授权变更不抬它，撤销 /
+        # 换绑 / owner 重置才抬。老库缺列 ⇒ 按默认值 0 加列，再把 0 回填成当前
+        # ``revision``（升级前按旧规则仍然有效的 key 升级后照样有效）。
+        ownership_columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(agent_ownership)")
+        }
+        if "credential_revision" not in ownership_columns:
+            try:
+                conn.execute(
+                    "ALTER TABLE agent_ownership ADD COLUMN"
+                    " credential_revision INTEGER NOT NULL DEFAULT 0"
+                )
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+        # 回填幂等（只补 0，不覆盖既有纪元）；重复执行是空操作。
+        conn.execute(
+            "UPDATE agent_ownership SET credential_revision = revision"
+            " WHERE credential_revision = 0"
+        )
 
     def close(self) -> None:
         """关闭连接（数据已落盘，重开仍在）· Close & flush."""

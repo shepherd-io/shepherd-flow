@@ -32,12 +32,16 @@ API 进程永远只读。
 ``owner_uid`` 与 ``authz_revision`` 是**归属的投影**，不是调用方的输入（#28 P1a）：
 
 - 主体是智能体（身份账本 ``kind='agent'``）⇒ owner 从 ``agent_ownership`` 的 active
-  绑定派生，``authz_revision`` 记下签发时的绑定版本；没有绑定就**拒签**
+  绑定派生，``authz_revision`` 记下签发时的**凭据纪元**
+  （``agent_ownership.credential_revision``，0.9.1 · B1）；没有绑定就**拒签**
   （``OwnershipRequired`` / ``agent_not_bound``）。
 - 主体是人类 / app ⇒ 沿用「登记归属」的老路径（``--owner-uid``），运行时不判它的归属。
 
-撤销 / 换绑 / 改授权都会让 ``agent_ownership.revision += 1``；旧凭据带着旧 revision，
-下一次请求即被判 ``authz_stale``（P1b）—— 不需要在撤销时批量吊销该 agent 的所有 key。
+撤销 / 换绑 / owner 手动重置会让 ``agent_ownership.credential_revision += 1``；
+旧凭据带着旧纪元，下一次请求即被判 ``authz_stale``（P1b）—— 不需要在撤销时批量吊销
+该 agent 的所有 key。**授权变更**（``set_grants`` / ``set_default_authorization``）
+只抬 ``agent_ownership.revision``（授权 CAS 版本），不动凭据纪元 ⇒ 长期 key 继续有效，
+权限集合每请求实时读取（提权立即生效、回收立即拒绝）。
 """
 
 from __future__ import annotations
@@ -74,8 +78,9 @@ STATUS_REVOKED = "revoked"
 
 #: 归属列（030 起）。旧库靠 :func:`ensure_schema` 幂等自愈补上。
 OWNER_COLUMN = "owner_uid"
-#: 授权版本列（040 起）：签发时读到的 ``agent_ownership.revision``。
-#: 运行时 gate（P1b）比对它判「这把凭据是不是签发于当前绑定/授权状态」。
+#: 授权版本列（040 起，0.9.1 · B1 起语义收窄为**凭据纪元**）：签发时读到的
+#: ``agent_ownership.credential_revision``（缺列 / 0 时按 ``revision`` 兜底）。
+#: 运行时 gate（P1b）比对它判「这把凭据是不是签发于当前凭据纪元」。
 REVISION_COLUMN = "authz_revision"
 
 
@@ -154,11 +159,15 @@ def ensure_schema(conn: sqlite3.Connection | None) -> bool:
 
 
 def _derive_owner(subject: str, kind: str, requested: str) -> tuple[str, int]:
-    """签发时的归属与版本：智能体从绑定**派生**，人类/app 沿用登记值。
+    """签发时的归属与纪元：智能体从绑定**派生**，人类/app 沿用登记值。
 
     这条规则就是「签发 gate」：凭据上的 ``owner_uid`` 不再是「谁铸了这把钥匙」，
     而是「这个 agent 当前归谁」（``agent_ownership`` 的 active 绑定）。没有 active
     绑定 ⇒ :class:`~shepherd.identity_ownership.OwnershipRequired`（``agent_not_bound``）。
+
+    返回值第二项是**凭据纪元**（``Ownership.effective_credential_revision``）：它不是
+    ``revision`` 的同义词 —— 授权变更只抬 ``revision``，不动纪元，所以改授权不会让
+    已在跑的长期 key 失效；撤销 / 换绑 / owner 重置才抬纪元（0.9.1 · B1）。
 
     为什么智能体不接受调用方传 ``owner_uid``：那正是 #28 要消灭的形态 ——
     签发人随手写一个 owner，归属就成了自述。传了**且与绑定不一致** ⇒ ``ValueError``
@@ -185,7 +194,7 @@ def _derive_owner(subject: str, kind: str, requested: str) -> tuple[str, int]:
             f"智能体 {subject} 的 owner 由归属绑定派生（{binding.owner_uid}），"
             f"不接受调用方指定 {wanted}"
         )
-    return binding.owner_uid, int(binding.revision)
+    return binding.owner_uid, binding.effective_credential_revision
 
 
 def mint_key(
@@ -524,8 +533,8 @@ def rotate_key(
 
     - ``uid`` / ``authz_epoch`` / ``aud`` 一律继承（换人就该重新铸，不是轮换）；
     - ``owner_uid`` 继承（未登记归属的旧令牌轮换后仍然是「未登记」，**不猜**）；
-      智能体不继承 —— 轮换即重新派生当前绑定（顺手把 ``authz_revision`` 抬到新值，
-      所以「撤销 → 重新绑定 → 轮换」就能拿到一把可用凭据）；绑定已撤销 ⇒ 拒签。
+      智能体不继承 —— 轮换即重新派生当前绑定（顺手把 ``authz_revision`` 抬到当前
+      **凭据纪元**，所以「撤销 → 重新绑定 → 轮换」就能拿到一把可用凭据）；绑定已撤销 ⇒ 拒签。
     - ``label`` 继承，可覆盖（换机器时用 ``label`` 区分，便于定点吊销）；
     - **有效期继承剩余时长**：旧令牌有 ``expires_at_ms`` 而没显式给 ``ttl_seconds``
       ⇒ 新令牌不因轮换而变长（轮换不能悄悄续命）；旧令牌已过期 ⇒ ``ValueError``

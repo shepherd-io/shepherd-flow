@@ -1069,7 +1069,8 @@ def test_confirm_revision_conflict_maps_to_409(world: World, monkeypatch) -> Non
 # 3. **PUT 幂等**：同一份清单重复发 ⇒ 200、``revision`` 不变、不写第二条 ``grant`` 事件；
 # 4. **owner 天花板**：授不出去的项 ⇒ 403 ``grant_exceeds_owner`` + ``details.scope``；
 #    没有共享项目时只允许默认七项；``initial_grants`` 走同一条判据（不再有旁路）；
-# 5. 改完授权 ⇒ 旧 revision 的凭据下一次请求即 ``authz_stale``。
+# 5. 改完授权只抬 ``revision``（授权 CAS），**不抬凭据纪元** ⇒ 旧凭据继续有效，
+#    权限集合每请求实时读取（回收立即拒绝、提权立即生效）—— 契约变更见 0.9.1 · B1。
 
 
 def _put_grants(
@@ -1281,19 +1282,43 @@ def test_grants_put_empty_array_clears_the_set(world: World) -> None:
     assert _events_of(AGENT)[-1]["reason"] == "none"
 
 
-def test_old_credential_is_stale_after_grants_change(world: World) -> None:
-    """改授权 = 抬 revision ⇒ 旧凭据下一次业务请求 403 ``authz_stale``（不必逐一吊销）。"""
+def test_grants_change_keeps_old_credential_working(world: World) -> None:
+    """契约变更（0.9.1 · B1）：改授权只抬 ``revision``，**不抬凭据纪元**。
+
+    旧断言是「改授权后旧凭据下一次业务请求 403 ``authz_stale``」。B1 起
+    ``revision`` 只做授权 CAS（``expected_revision``），凭据侧读的是
+    ``credential_revision`` ⇒ 长期 key 继续有效，权限集合每请求实时读取：
+    回收立即拒绝（``grant_missing``）、加回立即放行（同一把 key、无需重铸）。
+    """
     agent_token, owner_token, revision = _confirmed_binding(world)
-    assert world.get("/v1/projects", token=agent_token).status == 200
+    _shared_project(world, owner_role="maintainer")
+    assert world.get(f"/v1/projects/{PROJECT}/issues", token=agent_token).status == 200
 
-    changed = _put_grants(
-        world, owner_token, body={"grants": ["issue:read"], "expected_revision": revision}
+    # 回收全部 self 授权 ⇒ revision + 1、凭据纪元不变
+    narrowed = _put_grants(
+        world, owner_token, body={"grants": [], "expected_revision": revision}
     )
-    assert changed.status == 200, changed.payload
+    assert narrowed.status == 200, narrowed.payload
+    assert narrowed.payload["revision"] == revision + 1
 
-    response = world.get("/v1/projects", token=agent_token)
-    assert response.status == 403, response.payload
-    assert response.payload["code"] == errors.CODE_AUTHZ_STALE
+    # 凭据仍通过归属级（不是 authz_stale），只是授权集合已清空 ⇒ 403 grant_missing
+    denied = world.get(f"/v1/projects/{PROJECT}/issues", token=agent_token)
+    assert denied.status == 403, denied.payload
+    assert denied.payload["code"] == errors.CODE_GRANT_MISSING
+
+    # 提权（授回 read）⇒ 同一把旧 key 立刻可用（无需重铸）
+    widened = _put_grants(
+        world,
+        owner_token,
+        body={
+            "grants": ["issue:read", "project:read"],
+            "expected_revision": revision + 1,
+        },
+    )
+    assert widened.status == 200, widened.payload
+    assert widened.payload["revision"] == revision + 2
+    allowed = world.get(f"/v1/projects/{PROJECT}/issues", token=agent_token)
+    assert allowed.status == 200, allowed.payload
 
 
 # ── 10.1 owner 天花板（#51 P5b）────────────────────────────────────────────
@@ -1845,8 +1870,13 @@ def test_default_authorization_respects_the_owner_ceiling(world: World) -> None:
     assert DELEGATE not in _grants_of(world)
 
 
-def test_default_authorization_bumps_the_credential_revision(world: World) -> None:
-    """开关变 = 授权变 ⇒ 抬 revision，旧凭据下一次业务请求即 ``authz_stale``（可撤销的硬保证）。"""
+def test_default_authorization_bumps_revision_but_not_credential_epoch(world: World) -> None:
+    """契约变更（0.9.1 · B1）：开关变 = 授权变 ⇒ 只抬 ``revision``，不抬凭据纪元。
+
+    旧断言是「开关变后旧凭据下一次业务请求即 ``authz_stale``」。B1 起关掉开关只是
+    回收 ``owner:delegate`` 这项授权（每请求实时读取）⇒ 旧 key 不被判过期；
+    它原有的 self 授权照常可用，而被回收的 owner 维度能力立刻拒绝。
+    """
     agent_token, owner_token, revision = _confirmed_binding(world)
     _shared_project(world, owner_role="owner")
     assert world.get("/v1/projects", token=agent_token).status == 200
@@ -1854,7 +1884,12 @@ def test_default_authorization_bumps_the_credential_revision(world: World) -> No
     enabled = _put_default_authorization(world, owner_token, body={"enabled": True})
     assert enabled.status == 200, enabled.payload
     assert enabled.payload["revision"] == revision + 1
+    # 凭据纪元不动：开关变更不是撤销 / 换绑
+    with ownership.OwnershipStore() as store:
+        binding = store.get_binding(AGENT)
+    assert binding is not None
+    assert binding.revision == revision + 1
+    assert binding.credential_revision == revision
 
     response = world.get("/v1/projects", token=agent_token)
-    assert response.status == 403, response.payload
-    assert response.payload["code"] == errors.CODE_AUTHZ_STALE
+    assert response.status == 200, response.payload

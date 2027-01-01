@@ -145,6 +145,7 @@ class World:
         *,
         status: str = "active",
         revision: int = 1,
+        credential_revision: int | None = None,
         owner_kind: str = "human",
         owner_status: str = "active",
         grants: tuple[str, ...] | None = None,
@@ -153,12 +154,14 @@ class World:
 
         ``grants`` 缺省 = ``DEFAULT_SELF_GRANTS``（与真源 ``confirm`` 同语义）；
         传 ``()`` 造「有绑定但零授权」的 ``grant_missing`` 负例。
+        ``credential_revision`` 缺省 = ``revision``（老库回填后的等价形态）。
         """
         return foundation.bind_agent(
             uid,
             owner_uid,
             status=status,
             revision=revision,
+            credential_revision=credential_revision,
             owner_kind=owner_kind,
             owner_status=owner_status,
             grants=grants,

@@ -3296,9 +3296,10 @@ class ApiApp:
         - ``aud=shepherd-ownership-bootstrap``（绑定前 bootstrap）：要求归属绑定已
           active；成功后**原子消费**这次出示的那把 bootstrap 凭据；
         - 普通内核受众的现有 agent 凭据：要求归属 active 且凭据
-          ``authz_revision == 当前 binding.revision``（旧版本的票不能换新）。
+          ``authz_revision == 当前 binding.effective_credential_revision``（**凭据纪元**；
+          旧纪元的票不能换新。授权变更只抬 ``revision`` 不动纪元 ⇒ 改授权不影响换票）。
 
-        只认 ``kind=agent`` 且账号 active；按当前 revision 用普通 ``mint_key`` 铸造
+        只认 ``kind=agent`` 且账号 active；按当前凭据纪元用普通 ``mint_key`` 铸造
         短 TTL（缺省 900 秒，夹在 [60, 3600]）内核受众凭据。不自动授予 owner/grants，
         不接受任何 scope 提权参数。
         """
@@ -3363,7 +3364,9 @@ class ApiApp:
                     # 并发出示同一把 bootstrap：只有赢家能换到票。
                     raise errors.unauthorized("key_revoked")
             else:
-                if int(credential.authz_revision or 0) != int(binding.revision or 0):
+                if int(credential.authz_revision or 0) != int(
+                    binding.effective_credential_revision or 0
+                ):
                     raise errors.ownership_denied(errors.CODE_AUTHZ_STALE)
                 registered_owner = str(credential.owner_uid or "").strip()
                 if registered_owner != str(binding.owner_uid or "").strip():

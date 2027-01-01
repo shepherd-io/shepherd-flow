@@ -106,8 +106,16 @@ def _grants(store: OwnershipStore, agent: str = AGENT) -> set[tuple[str, str]]:
 
 
 def _credential_usable(binding, authz_revision: int) -> bool:
-    """P1 gate 的判据（这里只复刻归属那一级）：绑定有效 ∧ revision 未过期。"""
-    return bool(binding and binding.status == "active" and binding.revision == authz_revision)
+    """P1 gate 的判据（这里只复刻归属那一级）：绑定有效 ∧ 凭据纪元未过期。
+
+    0.9.1 · B1 起凭据侧比对 ``effective_credential_revision``（凭据纪元），
+    不是授权 CAS 的 ``revision`` —— 改授权不再让长期凭据失效。
+    """
+    return bool(
+        binding
+        and binding.status == "active"
+        and binding.effective_credential_revision == authz_revision
+    )
 
 
 # ── 建表 ────────────────────────────────────────────────────────────
@@ -1015,14 +1023,17 @@ def test_backfill_skips_revoked_bindings(owned):
 
 
 def test_backfill_does_not_bump_revision(owned):
-    """不动 revision：回填不是授权变更，抬版本会让在跑的凭据立刻 ``authz_stale``。"""
+    """不动 revision / 凭据纪元：回填不是授权变更，不该让任何在跑的凭据失效。"""
     binding = _zero_grant_binding(owned)
     assert binding.revision == 2  # request(1) → confirm(1) → set_grants([]) 抬到 2
+    assert binding.credential_revision == 1  # 改授权只抬 revision，不抬凭据纪元
 
     owned.backfill_default_grants()
 
-    assert owned.get_binding(AGENT).revision == 2
-    assert _credential_usable(owned.get_binding(AGENT), 2) is True
+    after = owned.get_binding(AGENT)
+    assert after is not None
+    assert (after.revision, after.credential_revision) == (2, 1)
+    assert _credential_usable(after, 1) is True
 
 
 def test_backfill_never_adds_owner_scopes(owned):
