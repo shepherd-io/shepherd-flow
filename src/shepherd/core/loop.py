@@ -19,7 +19,12 @@ from typing import Any
 
 from ..context.builder import AgentContext
 from ..context.compressor import (
+    ActionLedgerEntry,
+    CompressionResult,
     _is_tool_result_msg,
+    build_in_turn_action_ledger,
+    make_ledger_batch_result,
+    render_action_ledger,
     split_message_turns,
     tail_token_budget,
     tail_turn_count,
@@ -2206,6 +2211,17 @@ def context_budget_unresolved_text(budget: RunContextBudget) -> str:
 #     ``protect_last_n`` 轮（**整轮**保留 ⇒ tool_call / tool_result 配对不被拆散，
 #     comparator 的 compression_legality / reverse_completeness 不变量不变）；
 #   · 每次成功的压缩落 ``compression_batches`` 台账（规则 B 的合法裁剪证据）。
+#
+# 0.9.2 · #582（回合内动作账本）：候选按**当前用户回合边界**二分 ——
+#   · **历史候选**照旧走 LLM 文本摘要（上面这些口径一条不变）；
+#   · **回合内候选**（当前用户回合的工具轮次）**不**走文本摘要 —— 文本摘要按
+#     ADR-A089 只取 content，工具为主的一轮摘要接近空、还被打上 ``[早期对话]``
+#     标签，模型于是忘了自己刚做过的动作。改为**确定性动作账本**（一行一次调用：
+#     序号 / 工具名 / 关键参数摘要 / ok-error-missing / 短结果摘要），注入
+#     system 提示尾段的独立区块（``## 本轮已执行动作 · Current-turn action
+#     ledger``），与「历史摘要」分别成段；没有账本时 system 提示与 0.9.1 逐字一致。
+#   · 账本按 ``tool_use_id`` 去重、保持首次出现顺序，**只在预算检查通过、确认
+#     应用之后**才提交（no-gain / 失败 / 构造异常 ⇒ 原 messages 与原账本）。
 
 #: 压缩后保留的头部轮数（与 ContextBuilder 的 ``head=3`` 同口径）。
 IN_LOOP_COMPRESS_HEAD_TURNS = 3
@@ -2226,19 +2242,30 @@ _HISTORY_SUMMARY_HEADER = "## 历史摘要 · History summary\n"
 _COMPRESSOR_NOOP_SUMMARIES = ("(too short to compress)", "(no turns to compress)")
 
 
-def _compose_history_summary(base_prompt: str | None, summary: str) -> str | None:
-    """把单一「历史摘要」区拼到 system 提示**尾段** · Summary tail.
+def _compose_history_summary(
+    base_prompt: str | None, summary: str, ledger: str = ""
+) -> str | None:
+    """把单一「历史摘要」区 + 当前回合动作账本拼到 system 提示**尾段** · Tail.
 
-    ``summary`` 为空 ⇒ 原样返回 ``base_prompt``（空串归一成 ``None``，保持
-    「没有 system 提示就传 ``system=None``」的既有形态）。多次压缩只改这一段，
-    基础 system 提示一个字节都不动（前缀缓存友好）。
+    ``summary``（历史轮次的 LLM 文本摘要）与 ``ledger``（当前回合的确定性动作
+    账本，0.9.2 · #582）**分别成段**，按「历史摘要 → 本轮动作账本」顺序排列；
+    两者都为空 ⇒ 原样返回 ``base_prompt``（空串归一成 ``None``，保持「没有
+    system 提示就传 ``system=None``」的既有形态 —— 没有回合内账本时输出与
+    0.9.1 **逐字一致**）。多次压缩只改这一段，基础 system 提示一个字节都不动
+    （前缀缓存友好）。
     """
     base = base_prompt or ""
-    if not summary:
+    parts: list[str] = []
+    if summary:
+        parts.append(f"{_HISTORY_SUMMARY_HEADER}{summary}")
+    if ledger:
+        parts.append(str(ledger).rstrip("\n"))
+    if not parts:
         return base or None
+    tail = "\n\n".join(parts)
     if base:
-        return f"{base}\n\n{_HISTORY_SUMMARY_HEADER}{summary}"
-    return f"{_HISTORY_SUMMARY_HEADER}{summary}"
+        return f"{base}\n\n{tail}"
+    return tail
 
 
 def _latest_user_message_text(
@@ -2308,6 +2335,12 @@ def _protected_log_tail_start(
 class _InLoopCompressor:
     """run 级 in-loop 压缩器 —— 每个 run 一个实例，状态只活在本次 run 内.
 
+    0.9.2 · #582：被裁掉的候选按**当前用户回合边界**二分 —— **历史候选**
+    （prior-turn）继续走 LLM 文本摘要（:meth:`ContextCompressor.compress_turns`）；
+    **回合内候选**（in-turn）不走文本摘要，改为从被裁消息里确定性提取**动作
+    账本**（:func:`build_in_turn_action_ledger`），与历史摘要分别成段注入 system
+    提示尾段。
+
     Args:
         llm: 本 run 的 LLM 实例（摘要调用走它的 ``chat`` 接口，不另建客户端）。
         budget: :class:`RunContextBudget`（阈值 / 开关 / 保留轮次都来自它）。
@@ -2317,6 +2350,10 @@ class _InLoopCompressor:
         ctx: AgentContext（有则把压缩结果挂到 ``ctx.compression``，供 checker 落账）。
         protected_ids: 受保护区消息的对象 id 集合（checker 规则 C 的保护区：
             最近 5 轮日志消息 + 当前用户消息）；裁轮时**绝不丢弃**它们。
+        current_turn_msg: run 起始那条用户消息（对象本身）。它的 ``id()`` 即
+            「当前回合边界」：该消息所在的 span 及其后的所有 span 都属于当前
+            用户回合。传 ``None`` ⇒ 没有边界信息 ⇒ 所有候选按历史处理（0.9.1
+            行为，向后兼容直接构造的调用方）。
     """
 
     def __init__(
@@ -2329,6 +2366,7 @@ class _InLoopCompressor:
         model_name: str = "",
         ctx: Any = None,
         protected_ids: set[int] | None = None,
+        current_turn_msg: dict[str, Any] | None = None,
     ) -> None:
         self._llm = llm
         self._budget = budget
@@ -2337,6 +2375,12 @@ class _InLoopCompressor:
         self._model_name = model_name
         self._ctx = ctx
         self._protected_ids: set[int] = set(protected_ids or ())
+        #: run 起始用户消息（强引用持有 ⇒ 它的 ``id()`` 不会被回收复用）。
+        self._current_turn_msg: dict[str, Any] | None = current_turn_msg
+        #: 当前回合边界锚点（run 起始用户消息的对象 id；``None`` = 无边界信息）。
+        self._current_turn_msg_id: int | None = (
+            id(current_turn_msg) if current_turn_msg is not None else None
+        )
         #: 成功压缩次数（写进日志行 / 审计）。
         self.count: int = 0
         #: 压缩器尝试次数（含无收益 / 跳过）。
@@ -2345,9 +2389,23 @@ class _InLoopCompressor:
         self.blocked: bool = False
         #: 累积的「历史摘要」（多次压缩合并，不冲掉旧摘要）。
         self.summary: str = ""
+        #: 已提交的回合内动作账本（按 tool_use_id 去重、保持首次出现顺序）。
+        self._ledger: list[ActionLedgerEntry] = []
+        #: 账本渲染文本（无账本 ⇒ 空串；system 提示据此决定是否注入新区块）。
+        self._ledger_text: str = ""
         #: 上一次尝试时的估算（增长闸门锚点）。
         self._anchor_estimate: int | None = None
         self._compressor: Any = None
+
+    @property
+    def ledger_text(self) -> str:
+        """已提交的动作账本渲染文本（无账本 ⇒ 空串）· Committed ledger block."""
+        return self._ledger_text
+
+    @property
+    def ledger_entries(self) -> list[ActionLedgerEntry]:
+        """已提交的动作账本条目（只读副本）· Committed ledger entries."""
+        return list(self._ledger)
 
     # ── 判定 ─────────────────────────────────
 
@@ -2437,6 +2495,69 @@ class _InLoopCompressor:
         except Exception:  # noqa: BLE001
             pass
 
+    # ── 当前回合边界（0.9.2 · #582）──────────
+
+    def _in_turn_span_index(
+        self, spans: list[tuple[int, int, list[dict[str, Any]]]]
+    ) -> int | None:
+        """当前用户回合的第一个 span 下标 · First span of the current user turn.
+
+        run 起始用户消息所在 span 及其后的**所有** span 都属于当前回合（run 中途
+        注入的 nudge / steer 也是 user 角色，但**不能**把同一用户回合切成两半 ——
+        所以边界只认 run 起始那条消息的对象标识，不认「最后一条 user 文本」）。
+        没有边界信息（或那条消息已不在 messages 里）⇒ ``None``：所有候选按历史
+        处理（0.9.1 行为；直接构造压缩器的调用方不受影响）。
+        """
+        if self._current_turn_msg_id is None:
+            return None
+        for idx, (_start, _end, turn_msgs) in enumerate(spans):
+            if any(id(m) == self._current_turn_msg_id for m in turn_msgs):
+                return idx
+        return None
+
+    # ── 账本 / 批次结果 ──────────────────────
+
+    def _commit_ledger(
+        self, fresh: list[ActionLedgerEntry]
+    ) -> tuple[list[ActionLedgerEntry], str]:
+        """把本次新裁掉的条目按 tool_use_id 去重后追加并续编序号（**不落库**）.
+
+        只返回候选账本、不修改 ``self`` —— 调用方在预算检查通过、确认应用之后才
+        提交（no-gain / 失败 / 异常时保持原账本，不能「messages 没变账本变了」）。
+        去重口径：保持首次出现顺序，旧条目不动、新条目续编 ``#n``。
+        """
+        known = {e.tool_use_id for e in self._ledger}
+        candidate: list[ActionLedgerEntry] = list(self._ledger)
+        for entry in fresh:
+            if entry.tool_use_id in known:
+                continue
+            known.add(entry.tool_use_id)
+            entry.seq = len(candidate) + 1
+            candidate.append(entry)
+        return candidate, render_action_ledger(candidate)
+
+    def _batch_result(
+        self,
+        *,
+        compress_result: Any,
+        dropped_msgs: list[dict[str, Any]],
+        ledger_text: str,
+        dropped_calls: int,
+        accounted_calls: int,
+    ) -> CompressionResult:
+        """本批次的压缩结果（含回合内账本守恒计数）· Batch result with counts."""
+        if isinstance(compress_result, CompressionResult):
+            # 历史候选走过 LLM 摘要 ⇒ 复用它的结果，只补上两个守恒计数
+            compress_result.dropped_tool_calls = int(dropped_calls)
+            compress_result.accounted_tool_calls = int(accounted_calls)
+            return compress_result
+        return make_ledger_batch_result(
+            original_tokens=_estimate_serialized_tokens(dropped_msgs),
+            compressed_tokens=_estimate_serialized_tokens(ledger_text),
+            dropped_tool_calls=dropped_calls,
+            accounted_tool_calls=accounted_calls,
+        )
+
     # ── 主入口 ───────────────────────────────
 
     async def maybe_compress(
@@ -2451,9 +2572,18 @@ class _InLoopCompressor:
     ) -> tuple[list[dict[str, Any]], str, ContextBudgetCheck | None]:
         """本回合尝试一次回合内压缩 · Try one in-loop compression this turn.
 
+        候选按当前用户回合边界二分（0.9.2 · #582）：
+
+        * **历史候选**（prior-turn）⇒ 继续走 :meth:`ContextCompressor.compress_turns`
+          的 LLM 文本摘要（0.9.1 行为不变）；
+        * **回合内候选**（in-turn）⇒ 不走文本摘要，改为确定性**动作账本**；只有
+          回合内候选时**跳过摘要 LLM 调用**（不得因为 ``new_summary`` 为空就放弃
+          压缩）。
+
         Returns:
             ``(messages, summary, post_check)``：未压缩 ⇒ ``post_check=None`` 且
-            ``messages`` 原样；压缩生效 ⇒ 新的 messages / 新摘要 / 压缩后估算。
+            ``messages`` 原样（账本也不动）；压缩生效 ⇒ 新的 messages / 新摘要 /
+            压缩后估算。账本渲染文本走 :attr:`ledger_text`。
         """
         estimated = int(check.estimated_tokens or 0)
         if not self.should_attempt(estimated):
@@ -2479,46 +2609,120 @@ class _InLoopCompressor:
         # 头尾策略（整轮保留 ⇒ tool_call/tool_result 成对不拆）；唯一附加：
         # **含日志保护区消息的轮次一律不裁**（checker 规则 C
         # reverse_completeness 要求最近 5 轮日志消息仍在请求里）。
-        candidates: list[list[dict[str, Any]]] = []
+        in_turn_start = self._in_turn_span_index(spans)
+        prior_candidates: list[list[dict[str, Any]]] = []
+        in_turn_candidates: list[list[dict[str, Any]]] = []
         drop_idx: set[int] = set()
-        for start, end, turn_msgs in spans[IN_LOOP_COMPRESS_HEAD_TURNS : len(spans) - tail]:
+        for idx in range(IN_LOOP_COMPRESS_HEAD_TURNS, len(spans) - tail):
+            start, end, turn_msgs = spans[idx]
             if any(id(m) in self._protected_ids for m in turn_msgs):
                 continue
-            candidates.append(turn_msgs)
             drop_idx.update(range(start, end))
-        if not candidates:
+            if in_turn_start is not None and idx >= in_turn_start:
+                in_turn_candidates.append(turn_msgs)
+            else:
+                prior_candidates.append(turn_msgs)
+        if not prior_candidates and not in_turn_candidates:
             # 轮次还不足 head+tail（或可裁区全在保护区内）⇒ 压了也删不掉任何
             # 消息：不调用压缩器；锚点已挪到今天，下次需 +25% 增长再试。
             return messages, self.summary, None
 
+        # ── 回合内候选 → 确定性动作账本（**不过** LLM 文本摘要）──────────────
+        # 先建账本（纯确定性、不花 token）：形状异常就当场停手，**不调用**摘要
+        # 模型，也不裁剪任何候选。
+        fresh_entries: list[ActionLedgerEntry] = []
+        dropped_ids: list[str] = []
+        dropped_calls = 0
+        accounting = False
+        if in_turn_candidates:
+            try:
+                fresh_entries, dropped_ids = build_in_turn_action_ledger(in_turn_candidates)
+            except Exception as exc:  # noqa: BLE001 - 形状异常：不裁剪、不丢条目
+                print(
+                    f"[loop] ⚠️ in-turn action ledger build failed at turn {turn}: "
+                    f"{type(exc).__name__}: {exc} — in-turn turns kept, no compression",
+                    flush=True,
+                )
+                self._record_decision(
+                    turn,
+                    f"Turn {turn}: in-turn action ledger build failed "
+                    f"({type(exc).__name__}) — in-turn candidates kept, messages unchanged",
+                    {
+                        "turn": turn,
+                        "error": type(exc).__name__,
+                        "in_turn_candidates": len(in_turn_candidates),
+                        "estimated_tokens": estimated,
+                    },
+                )
+                return messages, self.summary, None
+            dropped_calls = len(dropped_ids)
+            accounting = True
+
+        # ── 历史候选 → 既有 LLM 文本摘要（唯一会调用摘要模型的路径）────────
+        new_summary = ""
+        compress_result: Any = None
+        if prior_candidates:
+            try:
+                compress_result = await self._get_compressor().compress_turns(
+                    prior_candidates,
+                    _latest_user_message_text(messages, fallback_latest),
+                )
+            except Exception as exc:  # noqa: BLE001 - 压缩失败不挡主流程，也不重试
+                self.blocked = True
+                print(
+                    f"[loop] ⚠️ in-loop compression failed at turn {turn}: "
+                    f"{type(exc).__name__}: {exc} — no retry this run",
+                    flush=True,
+                )
+                self._record_decision(
+                    turn,
+                    f"Turn {turn}: in-loop compression failed "
+                    f"({type(exc).__name__}) — blocked for the rest of the run",
+                    {"turn": turn, "error": type(exc).__name__, "estimated_tokens": estimated},
+                )
+                return messages, self.summary, None
+
+            new_summary = str(getattr(compress_result, "summary", "") or "").strip()
+            if new_summary in _COMPRESSOR_NOOP_SUMMARIES:
+                new_summary = ""
+            if not new_summary:
+                # 历史候选没有被摘要覆盖 ⇒ 不能丢它们（保持 0.9.1 行为）
+                return messages, self.summary, None
+
         trimmed = [m for i, m in enumerate(messages) if i not in drop_idx]
+        candidate_ledger, candidate_ledger_text = self._commit_ledger(fresh_entries)
+        # 被裁的回合内调用里，账本真的覆盖到的数量（供 checker 守恒校验）
+        ledgered_ids = {e.tool_use_id for e in candidate_ledger}
+        accounted_calls = (
+            sum(1 for call_id in dropped_ids if call_id in ledgered_ids)
+            if accounting
+            else 0
+        )
 
-        try:
-            compress_result = await self._get_compressor().compress_turns(
-                candidates,
-                _latest_user_message_text(messages, fallback_latest),
-            )
-        except Exception as exc:  # noqa: BLE001 - 压缩失败不挡主流程，也不重试
-            self.blocked = True
-            print(
-                f"[loop] ⚠️ in-loop compression failed at turn {turn}: "
-                f"{type(exc).__name__}: {exc} — no retry this run",
-                flush=True,
-            )
-            self._record_decision(
-                turn,
-                f"Turn {turn}: in-loop compression failed "
-                f"({type(exc).__name__}) — blocked for the rest of the run",
-                {"turn": turn, "error": type(exc).__name__, "estimated_tokens": estimated},
-            )
+        if not new_summary and not candidate_ledger_text:
+            # 既没有历史摘要也没有任何动作可记 ⇒ 丢掉这些消息就是无声丢记忆。
+            if in_turn_candidates:
+                self._record_decision(
+                    turn,
+                    f"Turn {turn}: in-turn candidates produced neither summary "
+                    f"nor action ledger — messages unchanged",
+                    {
+                        "turn": turn,
+                        "in_turn_turns": len(in_turn_candidates),
+                        "estimated_tokens": estimated,
+                    },
+                )
             return messages, self.summary, None
 
-        new_summary = str(getattr(compress_result, "summary", "") or "").strip()
-        if not new_summary or new_summary in _COMPRESSOR_NOOP_SUMMARIES:
-            return messages, self.summary, None
-
-        merged = f"{self.summary}\n\n{new_summary}" if self.summary else new_summary
-        candidate_system = _compose_history_summary(system_base, merged)
+        merged = (
+            f"{self.summary}\n\n{new_summary}"
+            if (self.summary and new_summary)
+            else (new_summary or self.summary)
+        )
+        # 历史摘要 → 本轮动作账本，分别成段（没有账本时与 0.9.1 逐字一致）
+        candidate_system = _compose_history_summary(
+            system_base, merged, candidate_ledger_text
+        )
         after_check = check_context_budget(
             trimmed,
             candidate_system,
@@ -2529,7 +2733,8 @@ class _InLoopCompressor:
         )
         after = int(after_check.estimated_tokens or 0)
         if after >= estimated:
-            # 无收益（摘要 + 保留的头尾不比原文小）⇒ 不应用、封口、记录。
+            # 无收益（摘要 + 账本 + 保留的头尾不比原文小）⇒ 不应用、封口、记录。
+            # 账本**不提交**（保持原账本；不能「messages 没变但账本变了」）。
             self.blocked = True
             print(
                 f"[loop] ⚠️ in-loop compression at turn {turn} yielded no gain "
@@ -2545,19 +2750,38 @@ class _InLoopCompressor:
                     "before": estimated,
                     "after": after,
                     "threshold": int(self._budget.threshold_tokens),
+                    "in_turn_calls": dropped_calls,
+                    "ledger_entries": len(candidate_ledger),
                 },
             )
             return messages, self.summary, None
 
+        # ── 确认应用：messages / 摘要 / 账本 / 批次台账一起提交 ─────────────
         self.count += 1
         self.summary = merged
+        self._ledger = candidate_ledger
+        self._ledger_text = candidate_ledger_text
         self._anchor_estimate = after
-        self._record_batch(compress_result)
+        batch_result = self._batch_result(
+            compress_result=compress_result,
+            dropped_msgs=[messages[i] for i in sorted(drop_idx)],
+            ledger_text=candidate_ledger_text,
+            dropped_calls=dropped_calls,
+            accounted_calls=accounted_calls,
+        )
+        self._record_batch(batch_result)
         print(
             f"[loop] 🗜️ in-loop compression #{self.count} at turn {turn}: "
             f"before={estimated} → after={after} tokens "
             f"(threshold={self._budget.threshold_tokens}, "
-            f"protect_last_n={tail}, messages={len(messages)}→{len(trimmed)})",
+            f"protect_last_n={tail}, messages={len(messages)}→{len(trimmed)}"
+            + (
+                f", in_turn_calls={dropped_calls}, "
+                f"ledger_entries={len(candidate_ledger)}"
+                if dropped_calls
+                else ""
+            )
+            + ")",
             flush=True,
         )
         self._record_decision(
@@ -2573,7 +2797,10 @@ class _InLoopCompressor:
                 "compression_count": self.count,
                 "messages_before": len(messages),
                 "messages_after": len(trimmed),
-                "turn_range": str(getattr(compress_result, "turn_range", "") or ""),
+                "turn_range": str(getattr(batch_result, "turn_range", "") or ""),
+                "in_turn_calls": dropped_calls,
+                "accounted_tool_calls": accounted_calls,
+                "ledger_entries": len(candidate_ledger),
             },
         )
         return trimmed, self.summary, after_check
@@ -3115,6 +3342,11 @@ async def _agent_loop_outcome_impl(
     messages.append(
         {"role": "user", "content": [{"type": "text", "text": user_message}]},
     )
+    # ── 当前用户回合的边界锚点（0.9.2 · #582）─────────────────────────────
+    # 记下 run 起始这条用户消息**对象本身**：回合内压缩用它定位「当前回合从
+    # 哪个 span 开始」（该 span 及其后的所有 span 都属于当前回合）。不能用
+    # 「最后一条 user 文本」当边界 —— 中途注入的 nudge / steer 也是 user 角色。
+    _current_user_msg: dict[str, Any] = messages[-1]
 
     # ── 回合内压缩不可裁的「日志保护区」（GitHub #333 · checker 规则 C）──────
     # run 开始时的 messages = history（已落库）+ 当前用户消息。最近 5 轮日志
@@ -3221,6 +3453,7 @@ async def _agent_loop_outcome_impl(
         model_name=model_name,
         ctx=ctx,
         protected_ids=_protected_ids,
+        current_turn_msg=_current_user_msg,
     )
     _system_prompt_base: str = system_prompt or ""
     _history_summary: str = ""
@@ -3402,7 +3635,9 @@ async def _agent_loop_outcome_impl(
                 messages = _comp_messages
                 _history_summary = _comp_summary
                 system_prompt = _compose_history_summary(
-                    _system_prompt_base, _history_summary
+                    _system_prompt_base,
+                    _history_summary,
+                    _in_loop_compressor.ledger_text,
                 )
                 _budget_check = _comp_post
                 _last_estimate_logged = _budget_check.estimated_tokens
