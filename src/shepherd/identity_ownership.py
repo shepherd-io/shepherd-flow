@@ -40,8 +40,13 @@ request + confirm（revision 继续递增），不存在「原地换绑」。
 - 本模块只读写上面四张表，**不碰** ``identities`` / ``account_bindings`` / ``subjects``
   / ``agent_keys``（那是 P1 的运行时 gate）。
 - 不做 HTTP：请求 / 确认 / 撤销的对外端点属 P2，actor 一律由调用方从凭据解析后传入。
-- ``revision`` 是**绑定、授权、撤销共用的一条版本线**：撤销 +1、换绑再 +1，
-  永不回退 —— 凭据只要记住签发时的 revision，旧版本的下一次请求就能被识别（P1）。
+- ``revision`` 是**归属关系与授权的 CAS 版本线**：撤销 +1、换绑再 +1、授权变更 +1，
+  永不回退 —— ``expected_revision`` 与每个写方法的条件更新都认它。
+- ``credential_revision``（0.9.1 · B1）是**凭据纪元**：只有撤销 / 换绑 / owner 手动
+  重置才 +1；授权变更（:meth:`OwnershipStore.set_grants` /
+  :meth:`set_default_authorization`）**不抬**它 —— 长期 key 在改授权后仍有效，
+  权限集合每请求实时读取（提权立即生效、回收立即拒绝）。凭据侧统一消费
+  :attr:`Ownership.effective_credential_revision`。
   每个写方法都在**事务内**读出现状、用 ``revision``（必要时再加 ``status``）做
   ``WHERE`` 条件更新，并检查命中行数：命中 0 行 ⇒ ``revision_conflict`` 且整笔回滚
   （一行不写、一条事件不写）。这条 CAS 是给「读后写之间被人插了一脚」留的显式失败，
@@ -250,7 +255,15 @@ class OwnershipRequired(OwnershipError):
 
 @dataclass(frozen=True)
 class Ownership:
-    """一条归属事实（``agent_ownership`` 一行）· One binding row."""
+    """一条归属事实（``agent_ownership`` 一行）· One binding row.
+
+    两轴版本（0.9.1 · B1）：
+
+    - ``revision``：归属关系与授权的 CAS 版本（``expected_revision`` 认它）。
+    - ``credential_revision``：**凭据纪元** —— 撤销 / 换绑 / owner 重置才抬；
+      授权变更不抬。``0`` = 老库缺列或未回填，消费方一律读
+      :attr:`effective_credential_revision`（= ``credential_revision or revision``）。
+    """
 
     agent_uid: str
     owner_uid: str
@@ -260,10 +273,17 @@ class Ownership:
     confirmed_at: str
     revoked_at: str
     updated_at: str
+    #: 凭据纪元（0.9.1 · B1）。缺省 0 ⇒ 读面按 ``revision`` 兜底（老库只读路径）。
+    credential_revision: int = 0
 
     @property
     def active(self) -> bool:
         return self.status == "active"
+
+    @property
+    def effective_credential_revision(self) -> int:
+        """凭据侧该用的纪元：``credential_revision or revision``（缺列 / 0 兜底）。"""
+        return int(self.credential_revision or self.revision or 0)
 
 
 @dataclass(frozen=True)
@@ -312,6 +332,20 @@ class Grant:
     granted_at: str
 
 
+def _credential_revision_of_row(row: sqlite3.Row) -> int:
+    """``credential_revision`` 列的安全读取（老库 ``SELECT *`` 行可能没有这列）。
+
+    只读路径**不 ALTER**（:func:`load_binding` / :func:`bindings_of` /
+    :func:`agents_of` 拿到的可能是升级前的账本）⇒ 缺列按 0，消费方再用
+    :attr:`Ownership.effective_credential_revision` 以 ``revision`` 兜底。
+    """
+    try:
+        raw = row["credential_revision"]
+    except (IndexError, KeyError):
+        return 0
+    return int(raw or 0)
+
+
 def _ownership_from_row(row: sqlite3.Row) -> Ownership:
     return Ownership(
         agent_uid=str(row["agent_uid"]),
@@ -322,6 +356,7 @@ def _ownership_from_row(row: sqlite3.Row) -> Ownership:
         confirmed_at=str(row["confirmed_at"] or ""),
         revoked_at=str(row["revoked_at"] or ""),
         updated_at=str(row["updated_at"] or ""),
+        credential_revision=_credential_revision_of_row(row),
     )
 
 
@@ -1291,12 +1326,13 @@ class OwnershipStore:
             revision = 1
             conn.execute(
                 "INSERT INTO agent_ownership"
-                " (agent_uid, owner_uid, status, revision, created_at, confirmed_at,"
-                "  revoked_at, updated_at)"
-                " VALUES (?, ?, 'active', ?, ?, ?, '', ?)",
+                " (agent_uid, owner_uid, status, revision, credential_revision,"
+                "  created_at, confirmed_at, revoked_at, updated_at)"
+                " VALUES (?, ?, 'active', ?, ?, ?, ?, '', ?)",
                 (
                     request.agent_uid,
                     request.target_owner_uid,
+                    revision,
                     revision,
                     now,
                     now,
@@ -1305,20 +1341,23 @@ class OwnershipStore:
             )
             action = "confirm"
         else:
-            # 换绑：撤销后再确认。revision **只增不减** —— 撤销前的旧凭据
-            # 记着老 revision，永远追不上新值（P1 靠这条判失效）。
+            # 换绑：撤销后再确认。revision 与 credential_revision **都只增不减** ——
+            # 撤销前的旧凭据记着老纪元，永远追不上新值（旧 key 全部失效）。
             revision = int(current.revision) + 1
+            credential_revision = current.effective_credential_revision + 1
             # 条件更新（CAS）：状态与版本都取**事务内读到的值**。这条 UPDATE 是
             # 本分支的第一笔写，命中 0 行 ⇒ 抛错让整笔事务回滚（授权行、请求状态、
             # 事件一条都不写）。
             cursor = conn.execute(
                 "UPDATE agent_ownership"
-                " SET owner_uid = ?, status = 'active', revision = ?, confirmed_at = ?,"
+                " SET owner_uid = ?, status = 'active', revision = ?,"
+                "     credential_revision = ?, confirmed_at = ?,"
                 "     revoked_at = '', updated_at = ?"
                 " WHERE agent_uid = ? AND status = ? AND revision = ?",
                 (
                     request.target_owner_uid,
                     revision,
+                    credential_revision,
                     now,
                     now,
                     request.agent_uid,
@@ -1431,7 +1470,8 @@ class OwnershipStore:
         """撤销归属绑定 · Revoke a binding.
 
         撤销权：**owner 本人** 或 ``actor_kind='admin'``（管理员只能撤销，不能建立
-        绑定或授予权限）。``revision += 1`` ⇒ 旧 revision 的凭据下一次请求即失败。
+        绑定或授予权限）。``revision += 1`` 且 ``credential_revision += 1`` ⇒
+        旧纪元的凭据下一次请求即失败（``binding_revoked`` / ``authz_stale``）。
 
         Raises:
             OwnershipError: ``agent_not_bound``（没有绑定）/
@@ -1458,13 +1498,15 @@ class OwnershipStore:
             self._require_owner_or_admin(current, actor, kind, action="撤销")
             now = _now()
             revision = int(current.revision) + 1
+            credential_revision = current.effective_credential_revision + 1
             # 条件更新（CAS）：``status`` / ``revision`` 都是**事务内读到的值** ——
             # 两者一起进 WHERE，才谈得上「撤销的是我刚判断过的那一版」。
             cursor = conn.execute(
                 "UPDATE agent_ownership"
-                " SET status = 'revoked', revision = ?, revoked_at = ?, updated_at = ?"
+                " SET status = 'revoked', revision = ?, credential_revision = ?,"
+                "     revoked_at = ?, updated_at = ?"
                 " WHERE agent_uid = ? AND status = 'active' AND revision = ?",
-                (revision, now, now, agent, current.revision),
+                (revision, credential_revision, now, now, agent, current.revision),
             )
             # 命中 0 行 ⇒ 事务回滚（事件也不写）：见 :func:`_require_single_row`。
             _require_single_row(
@@ -1554,12 +1596,12 @@ class OwnershipStore:
         """**完整替换**授权集合 · Replace the whole grant set.
 
         为什么是完整集合而不是增量：增量在并发勾选时会丢权限，也难做审计快照
-        （设计 §六）。改动时 ``revision += 1``（授权与撤销共用一条版本线）。
+        （设计 §六）。改动时 ``revision += 1``（授权 CAS 版本；``credential_revision``
+        **不抬** —— 长期凭据继续有效，权限集合每请求实时读取）。
 
         **幂等（#51 P5b）**：新集合与现状**逐条相同** ⇒ 原样返回现状，不抬
         ``revision``、不写事件。HTTP 侧是 ``PUT``：同一份请求重复发不该有副作用 ——
-        抬版本会让所有在跑的凭据在下一次请求立刻 ``authz_stale``，一次重复提交
-        不该有这种代价。
+        抬版本会让调用方的 ``expected_revision`` 立刻作废，一次重复提交不该有这种代价。
 
         **条件更新（CAS，P3 + P5b）**：
 
@@ -1649,6 +1691,9 @@ class OwnershipStore:
         ``set_grants`` 与 ``set_default_authorization`` 的**唯一**共同尾部 —— 版本线、
         条件更新、事件形状必须逐字同源（两条入口各写一份，迟早会在其中一条上漂）。
         调用方持有事务，并负责权限、``expected_revision`` 与幂等判定。
+
+        只抬 ``revision``（授权 CAS 版本）；``credential_revision``（凭据纪元）不动 ⇒
+        长期凭据继续有效，新增 / 回收的权限在下一次请求的实时授权判定里立刻生效。
         """
         revision = int(current.revision) + 1
         now = _now()
@@ -1698,12 +1743,13 @@ class OwnershipStore:
         变体）原样保留 —— 开关不复制、也不清理逐项授权。
 
         **幂等**：开关状态已经是目标值 ⇒ 原样返回现状，不抬 ``revision``、不写事件
-        （与 :meth:`set_grants` 同一条 PUT 语义：重复提交不该让在跑的凭据全部
-        ``authz_stale``）。
+        （与 :meth:`set_grants` 同一条 PUT 语义：重复提交不该让调用方的
+        ``expected_revision`` 无端作废）。
 
         状态真变了 ⇒ 按**现有 grant 变更规则**走：``revision += 1`` + 一条 ``grant``
         事件（``actor_uid`` 是切换的人、``actor_kind`` 记 ``human``，``reason`` 里
-        带授权摘要与 ``default_authorization=enabled|disabled`` 说明）。
+        带授权摘要与 ``default_authorization=enabled|disabled`` 说明）。``credential_revision``
+        不抬 —— 关掉开关只是回收授权，权限判定每请求实时读取，长期凭据照常有效。
 
         Args:
             enabled: 目标开关状态（布尔值；别的类型 ⇒ ``invalid_enabled``）。
@@ -1801,8 +1847,8 @@ class OwnershipStore:
            confirm，届时按当时的授权基线重写）。
         3. **只补「零授权」的**：已有任何一行授权的 agent 一律跳过 —— 空集合与
            「被刻意收窄到一个子集」在库里看起来一样，但后者是人的决定，不该被覆盖。
-        4. **不动 revision**：回填不是授权变更（不是 ``set_grants``）。抬 revision 会让
-           所有在跑的凭据立刻 ``authz_stale`` —— 那正好是这次升级要避免的事故。
+        4. **不动 revision / credential_revision**：回填不是授权变更（不是
+           ``set_grants``），也不该让任何在跑的凭据失效 —— 那正好是这次升级要避免的事故。
            审计照样写一条 ``grant`` 事件（``actor_kind=system``），带当前 revision。
 
         幂等：``INSERT OR IGNORE`` + 「零授权才补」两条一起保证重复执行不新增行、

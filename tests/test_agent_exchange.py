@@ -5,8 +5,9 @@
 覆盖：
 - enrollment → bootstrap 提交归属申请 POST → bootstrap 读取申请 GET → owner confirm
   → bootstrap exchange 得短票；bootstrap 成功兑换后被消费；
-- 普通业务凭据 exchange 仅在 ``authz_revision == binding.revision`` 时可用；
-  改授权后旧票 exchange / 业务调用均 ``authz_stale``；
+- 普通业务凭据 exchange 仅在 ``authz_revision == binding.effective_credential_revision``
+  时可用（0.9.1 · B1 起是**凭据纪元**，不再是授权 CAS 的 ``revision``）；
+  改授权不影响长期票；撤销 / 换绑抬纪元后旧票 exchange / 业务调用均 ``authz_stale``；
 - bootstrap 不能调普通业务端点 / grants / confirm / 绑定读出（401 audience_mismatch）；
 - 撤销绑定回收未过期 enrollment bootstrap 凭据（「撤销 → 重新绑定」后旧 bootstrap
   不能再兑换）；confirm 不回收 bootstrap；
@@ -426,7 +427,12 @@ def _mint_business(world: World, uid: str, *, label: str = "business") -> str:
         conn.close()
 
 
-def test_normal_credential_exchange_requires_matching_revision(world, env):
+def test_normal_credential_exchange_tracks_credential_epoch(world, env):
+    """契约变更（0.9.1 · B1）：改授权只抬 ``revision``，不抬凭据纪元。
+
+    旧断言是「改授权后旧票 exchange / 业务调用均 ``authz_stale``」。B1 起凭据侧读
+    ``effective_credential_revision`` ⇒ 改授权不影响长期 key；撤销 / 换绑才抬纪元。
+    """
     uid, owner_uid, bootstrap, owner_token = _confirmed_agent(world)
 
     business = _mint_business(world, uid)
@@ -435,7 +441,7 @@ def test_normal_credential_exchange_requires_matching_revision(world, env):
     assert refreshed.payload["aud"] == AUDIENCE
     assert refreshed.payload["uid"] == uid
 
-    # 改授权 ⇒ revision += 1；旧票（旧 revision）不能再换新
+    # 改授权 ⇒ revision += 1（授权 CAS）；凭据纪元不变
     changed = call(
         world,
         "PUT",
@@ -446,21 +452,58 @@ def test_normal_credential_exchange_requires_matching_revision(world, env):
     assert changed.status == 200, changed.payload
     assert changed.payload["revision"] == 2
 
-    stale_exchange = exchange(world, business)
-    assert stale_exchange.status == 403, stale_exchange.payload
-    assert stale_exchange.payload["code"] == "authz_stale"
+    still_exchange = exchange(world, business)
+    assert still_exchange.status == 200, still_exchange.payload
+    still_business = call(world, "GET", f"/v1/agents/{uid}/ownership", token=business)
+    assert still_business.status == 200, still_business.payload
+    assert still_business.payload["revision"] == 2
 
-    # 旧票的业务调用同样下一次即 authz_stale
-    stale_business = call(world, "GET", f"/v1/agents/{uid}/ownership", token=business)
-    assert stale_business.status == 403, stale_business.payload
-    assert stale_business.payload["code"] == "authz_stale"
-
-    # bootstrap 仍未被消费（上面没有成功兑换）；它兑出来的新票带当前 revision=2
+    # bootstrap 仍未被消费（上面没有 bootstrap 兑换）；它兑出来的新票可用
     fresh = exchange(world, bootstrap)
     assert fresh.status == 200, fresh.payload
     ok = call(world, "GET", f"/v1/agents/{uid}/ownership", token=fresh.payload["token"])
     assert ok.status == 200, ok.payload
     assert ok.payload["revision"] == 2
+
+
+def test_credential_exchange_is_stale_after_revoke_and_rebind(world, env):
+    """撤销与换绑都抬凭据纪元 ⇒ 旧纪元的票不能换新，下一次业务调用即 ``authz_stale``。"""
+    uid, owner_uid, bootstrap, owner_token = _confirmed_agent(world)
+    business = _mint_business(world, uid)
+    assert exchange(world, business).status == 200
+
+    revoked = call(
+        world, "DELETE", f"/v1/agents/{uid}/ownership", token=owner_token, body={}
+    )
+    assert revoked.status == 200, revoked.payload
+
+    # 撤销 ⇒ revision 与 credential_revision 都 +1（1 → 2）；没有 active 绑定
+    unbound = exchange(world, business)
+    assert unbound.status == 403, unbound.payload
+    assert unbound.payload["code"] == "agent_not_bound"
+
+    # 换绑（revoked 后重新 confirm）再抬一次（2 → 3）⇒ 旧纪元票下一次即 authz_stale
+    created = post_request(world, business, uid, owner_uid, key="idem-091-b1-rebind")
+    assert created.status == 202, created.payload
+    reconfirmed = confirm(world, created.payload["request_id"], owner_token)
+    assert reconfirmed.status == 200, reconfirmed.payload
+    assert reconfirmed.payload["revision"] == 3
+
+    stale_exchange = exchange(world, business)
+    assert stale_exchange.status == 403, stale_exchange.payload
+    assert stale_exchange.payload["code"] == "authz_stale"
+
+    stale_business = call(world, "GET", f"/v1/agents/{uid}/ownership", token=business)
+    assert stale_business.status == 403, stale_business.payload
+    assert stale_business.payload["code"] == "authz_stale"
+
+    # 新纪元（3）签出的 key 才可用；库里记的 authz_revision 也是 3
+    fresh_token = _mint_business(world, uid)
+    fresh_row = _key_row(world, fresh_token)
+    assert fresh_row is not None and fresh_row["authz_revision"] == 3
+    ok = call(world, "GET", f"/v1/agents/{uid}/ownership", token=fresh_token)
+    assert ok.status == 200, ok.payload
+    assert ok.payload["revision"] == 3
 
 
 def test_no_grants_blocks_business_call(world, env):
