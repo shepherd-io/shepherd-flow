@@ -24,10 +24,12 @@
      ``list`` 只列当前父 run 的子 run（别人的 / 别的父 run 的看不到）。
 
 调用上下文 · Call context
-    「当前父 run」由执行侧写进 ``contextvars``（:func:`set_run_context`）：网关 / worker
-    在真正驱动某个 run 的 agent loop 之前调用它。**模型不能指定**父 run（参数里没有
-    ``run_id`` 以外的入口，且 ``run_id`` 也必须是该父 run 的子 run）。没有上下文
-    ⇒ ``subagent_run_context_missing``（fail closed，绝不猜一个父 run 出来）。
+    「当前父 run」由执行侧写进 ``contextvars``：生产入口用 token-safe 的
+    :func:`run_context_scope`（网关聊天回合的根 run / cron 调度器的现有 cron run /
+    subagent worker 驱动 claim 到的 run 时绑定；``set_run_context`` 保留给测试与兼容）。
+    **模型不能指定**父 run（参数里没有 ``run_id`` 以外的入口，且 ``run_id`` 也必须是
+    该父 run 的子 run）。没有上下文 ⇒ ``subagent_run_context_missing``
+    （fail closed，绝不猜一个父 run 出来）。
 
 不做的 · Deliberately absent
     - 不执行子任务（worker 在 ``gateway/subagent_worker.py``；本工具只建 run + 落
@@ -43,7 +45,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from contextvars import ContextVar
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from typing import Any
 
 from .tool_policy import CLASS_EXECUTE, RISK_READ_ONLY, RISK_SAFE_WRITE, declare
@@ -106,6 +110,45 @@ def set_run_context(
 def reset_run_context() -> None:
     """清空当前父 run 上下文（测试 / 进程生命周期用）。"""
     _RUN_CONTEXT.set(None)
+
+
+@contextmanager
+def run_context_scope(
+    *,
+    run_id: str,
+    owner_uid: str,
+    owner_profile: str = "",
+    project_id: str | None = None,
+) -> Iterator[dict[str, Any]]:
+    """生产入口用的**父 run 上下文作用域**（token-safe）：``set`` + ``finally: reset(token)``。
+
+    网关 / cron 调度器 / subagent worker 在**真正驱动某个 run 的 agent loop** 之前
+    进入本作用域；tools handler（含并行工具任务）从该上下文继承 ``_RUN_CONTEXT``。
+
+    与 :func:`set_run_context` 的关系：产出**同一个**上下文形状，但按 ``ContextVar``
+    token 在 ``finally`` 精确恢复（``reset(token)``）—— 离开作用域不会把外层 / 上层
+    的上下文抹成 ``None``，嵌套与并发任务互不干扰。``set_run_context`` /
+    ``reset_run_context`` 原样保留（测试与兼容入口）。
+
+    ``run_id`` / ``owner_uid`` 必须非空：它们是归属判据，**只能**来自网关 / 调度器
+    已校验的身份（**绝不**取模型参数或工具入参）。空 ⇒ ``ValueError``（fail closed）。
+    """
+    rid = str(run_id or "").strip()
+    uid = str(owner_uid or "").strip()
+    if not rid or not uid:
+        raise ValueError("run_context_scope 需要非空的 run_id 与 owner_uid（不伪造父 run）")
+    pid = str(project_id or "").strip() or None
+    payload: dict[str, Any] = {
+        "run_id": rid,
+        "owner_uid": uid,
+        "owner_profile": str(owner_profile or "").strip(),
+        "project_id": pid,
+    }
+    token: Token[dict[str, Any] | None] = _RUN_CONTEXT.set(payload)
+    try:
+        yield payload
+    finally:
+        _RUN_CONTEXT.reset(token)
 
 
 def get_run_context() -> dict[str, Any] | None:

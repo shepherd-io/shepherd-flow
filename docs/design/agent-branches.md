@@ -1508,3 +1508,103 @@ dirty}`（`lifecycle.record_run_branch_outcome` / `read_run_branch_outcome`）�
   失败 run 保留 worktree。
 - `tests/test_subagent_tool.py` / `tests/test_subagent_worker.py` —— 原有「executor 未开放」
   的断言改为「已开放」并加 `ROUTES` 与 `lifecycle.SUBAGENT_ROUTES` 同源守卫。
+
+## 22. 网关聊天回合的根 run（0.10.0 · #610）
+
+`subagent` 工具在生产路径上不可达（GitHub #610）：`tools/subagent.py` 的
+`_RUN_CONTEXT` 在 `src/` 里**零调用**，Feishu / Flute 聊天回合与 cron 执行都不建
+parent run ⇒ 真实聊天里的 `subagent(spawn/list/wait/result/cancel)` 一律返回
+`subagent_run_context_missing`。本节把「回合根 run」的生命周期与上下文绑定钉死。
+
+### 22.1 粒度与身份
+
+- **粒度**：每个**真实入站聊天回合**一条根 run（= 一次 `_process_for_profile` 执行）。
+  不是 session 级，也不是每个 tool call 一条。
+- **属性**：`kind=manual`、`trigger_kind=manual`、`depth=0`、`root_run_id=self`
+  （沿用既有 `create_run` 的生成逻辑，不新增迁移 / 列 / 表）。
+- **owner_uid** 只取网关**校验后**的发送者身份（`msg.user_id` → `user.user_id`
+  回落，适配器已规范化）；空 / 占位值（`unknown` 等）**不算身份** ⇒ fail closed：
+  不建根 run、记 warning，聊天照常继续，`subagent` 仍返回
+  `subagent_run_context_missing`。绝不拿 profile / 默认 uid 伪造 owner，也不读模型参数
+  或工具入参。
+- **owner_profile** = 当前运行 profile；**project_id** = 本回合
+  `_turn_project_scope` 解析出的项目（无 ⇒ `None`）。
+- **request_id**（可重放键）：`chat-turn:<turn_id>`（`_turn_id` 来自 journal）；无
+  journal ⇒ `chat-turn:<session_id>:<message_id>`；两者都无 ⇒ 空串（不幂等，但回合照常）。
+- **重复投递 / 重放命中已终态根 run** ⇒ 记 warning + 降级为「无 run context」，
+  **不再** claim 已终态 run（终态不可改是既有不变量）。
+
+### 22.2 生命周期（短事务，不持锁跨 agent loop）
+
+`src/shepherd/gateway/turn_root_run.py::turn_scope` 包住 `_process_for_profile` 的
+agent loop 段：
+
+1. `create_run(viewer_uid=owner_uid, owner_profile=profile_id, project_id=…,
+   kind=manual, trigger_kind=manual, request_id=…)` —— 同 owner + request_id 幂等
+   （返回既有 run 且 `created=False`）；
+2. `claim_run(…, worker_id=f"gateway:{profile_id}:{pid}")` —— CAS + 唯一 active attempt
+   （lease 90s / 心跳 30s，`HEARTBEAT_INTERVAL_SECONDS` 取生命周期真源）；
+3. `run_context_scope(run_id, owner_uid, owner_profile, project_id)` 进入上下文，驱动
+   agent loop（含 PostLoopGuard 重试 —— 一个回合只建一次根 run）；
+4. 离开作用域：先停心跳、**reset contextvar**，再 `finish_attempt` —— 正常结局
+   `succeeded`；agent loop 抛异常 / guard 重试也失败 / 非 `completed` 的
+   `exit_reason`（`context_overflow` / `max_turns_exhausted` / `interrupted` …）⇒
+   `failed`，`error_code` 用稳定短码（`gateway_turn_agent_error` /
+   `gateway_turn_abnormal_exit`），`error_summary` 只放脱敏摘要（异常类型 / exit_reason）。
+
+- **每个函数各自短事务**（`flow.commands._transaction`）：agent loop 执行期间**不**持有
+  flow.db 写锁；本模块**不**写 SQL。
+- **降级**：create / claim / finish / 心跳失败只记 warning，**绝不**挡聊天（ledger 坏了
+  不能把普通对话拖死）；此时没有 run context，`subagent` 仍 fail closed，不会静默成功。
+- **未 `wait` 的子 run**：回合结束不取消 / 不删除（run 行独立，由 worker 继续跑）；
+  「回合结束后把结果回推同一聊天」另立项，不在本卡。
+- **异常不吞**：`__aexit__` 返回 `False`，body 的异常继续传播（收尾失败也不掩盖它）。
+
+### 22.3 上下文绑定（`contextvars`，token-safe）
+
+- `tools/subagent.py::run_context_scope(...)` 是**生产入口**：`token =
+  _RUN_CONTEXT.set({...})`，`finally: _RUN_CONTEXT.reset(token)` —— 离开作用域**精确
+  恢复外层上下文**（不是抹成 `None`），嵌套 / 并发任务互不干扰。`run_id` /
+  `owner_uid` 为空 ⇒ `ValueError`（fail closed：不伪造父 run）。
+- `set_run_context` / `reset_run_context` 原样保留（测试与兼容入口，语义不变）。
+- 工具 handler 与并行工具任务从调用栈继承 `_RUN_CONTEXT`；跨线程路径沿用
+  `_send_message` 的 `copy_context()` 机制。
+
+### 22.4 其它生产入口
+
+- **cron**（`cron/scheduler.py::_run_declared_with_run_context`）：cron 已建好并 claim
+  了 `kind=cron` 的 run ⇒ 驱动 `_run_declared` 时把**同一条** run 绑进
+  `run_context_scope`（owner 是服务主体 `cron:<job_id>`，`agent_run_link.cron_owner_uid`
+  转发），**不**另造 manual 根 run。`job["id"]` 缺失 ⇒ 不绑上下文，只降级。
+- **subagent worker**（`gateway/subagent_worker.py::_default_runner_factory`）：默认
+  runner 在真正驱动 `agent_loop_outcome` 时把本 run（`SubagentJob.run_id` /
+  `owner_uid` / `owner_profile` / `project_id`）绑成父上下文。当前 depth 规则禁止子 run
+  再派子 run（服务端 `subagent_depth_exceeded` 兜底，工具白名单也不注册 `subagent`）
+  ⇒ 绑定是 future-proof，**不**放开 depth。测试替身 runner 不绑（父方上下文在测试里
+  可照常模拟）。
+- **CLI / 其它 agent loop 入口**：没有可信 owner 身份 ⇒ 保持 fail closed（不建根 run）。
+
+### 22.5 模块与验证
+
+- `src/shepherd/gateway/turn_root_run.py` —— `turn_scope` / `TurnScope` /
+  `start_turn_root_run` / `heartbeat_turn_root_run` / `finish_turn_root_run` /
+  `turn_owner_uid` / `turn_request_id` / `CODE_TURN_AGENT_ERROR` /
+  `CODE_TURN_ABNORMAL_EXIT` / `EXIT_REASON_COMPLETED`（与 `core/loop.py::EXIT_COMPLETED`
+  同源，测试钉住；本模块不 import `core.loop`，免得网关被拖进 LLM 依赖链）。
+- `src/shepherd/gateway/core.py::_process_for_profile` —— agent loop 段包进
+  `turn_scope`：owner 由 `turn_owner_uid(msg, user)` 取；三处 except 分支
+  `mark_failed`，guard 重试成功 `clear_failed`，作用域尾部 `note_outcome`。
+- `src/shepherd/tools/subagent.py` —— `run_context_scope`（token-safe）。
+- `src/shepherd/cron/scheduler.py`、`src/shepherd/cron/agent_run_link.py` —— cron 侧绑定
+  已有 cron run。
+- `src/shepherd/gateway/subagent_worker.py` —— 默认 runner 绑本 run 上下文。
+- `tests/test_gateway_turn_root_run.py` —— 20 条定向测试：身份只取校验后发送者（占位值
+  fail closed）、`EXIT_REASON_COMPLETED` 与 `core.loop` 同源、根 run 生命周期
+  （manual / depth 0 / succeeded / failed / 非 completed 结局 / mark_failed +
+  clear_failed）、无身份不建 run 且 `subagent` 仍 `subagent_run_context_missing`、
+  create / claim / finish 失败只降级、重放终态 run 不再 claim、contextvar 精确复位、
+  作用域内真 spawn / list 且 `parent_run_id` 指向根 run、owner / 回合归属隔离、
+  `GatewayCore.process` 生产路径回归（不手工 `set_run_context`）、worker claim 后
+  `wait` succeeded + summary / `result` 快照、worker 默认 runner 绑定。
+- `tests/test_cron_agent_run_lifecycle.py` —— 2 条：cron 执行看到的是**已 claim 的 cron
+  run**（不另造 manual 根 run），job 无 id 时只降级不挡执行。

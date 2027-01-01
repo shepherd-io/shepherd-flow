@@ -1738,6 +1738,42 @@ class CronScheduler:
             }
             return err, "error"
 
+    async def _run_declared_with_run_context(
+        self,
+        job: dict[str, Any],
+        *,
+        trigger_kind: str,
+        run_id: str,
+        job_id: str,
+    ) -> dict[str, Any]:
+        """在**当前 cron run 的 run context** 里驱动 ``_run_declared``（GitHub #610）。
+
+        cron 已由 :meth:`_execute_round` 建好并 claim 了 ``kind=cron`` 的 run（owner 是
+        服务主体 ``cron:<job_id>``）⇒ 这里把**同一条** run 绑进
+        ``run_context_scope``，**不**另造 manual 根 run。缺这一步，cron agent 里的
+        ``subagent`` 一律 ``subagent_run_context_missing``（cron 的 ``core/kernel.py``
+        默认装配同样注册 subagent）。
+
+        run context 随 ``asyncio.create_task`` 的上下文拷贝进入本任务（绑定点在这里，
+        工具 handler 从任务上下文继承）；owner 只来自已 claim 的 cron run 身份。
+        """
+        from ..tools.subagent import run_context_scope
+
+        owner_profile = str(job.get("owner") or "").strip()
+        try:
+            owner_uid = _runlink.cron_owner_uid(job_id)
+        except Exception:  # noqa: BLE001 - 拿不到服务主体身份 ⇒ 不绑上下文（保持 fail closed）
+            owner_uid = ""
+        if not owner_uid:
+            return await self._run_declared(job, trigger_kind=trigger_kind)
+        with run_context_scope(
+            run_id=run_id,
+            owner_uid=owner_uid,
+            owner_profile=owner_profile,
+            project_id=None,
+        ):
+            return await self._run_declared(job, trigger_kind=trigger_kind)
+
     async def _run_with_run_lease(
         self,
         job: dict[str, Any],
@@ -1758,7 +1794,9 @@ class CronScheduler:
         """
         job_id = str(job.get("id") or "")
         exec_task = asyncio.create_task(
-            self._run_declared(job, trigger_kind=trigger_kind)
+            self._run_declared_with_run_context(
+                job, trigger_kind=trigger_kind, run_id=run_id, job_id=job_id
+            )
         )
         lease_lost = asyncio.Event()
         hb_task = asyncio.create_task(

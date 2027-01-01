@@ -42,6 +42,7 @@ from shepherd.gateway.markdown_compat import MarkdownCompat
 from shepherd.gateway import chat_policy
 from shepherd.gateway import group_topic
 from shepherd.gateway import outbound_identity
+from shepherd.gateway import turn_root_run as _turn_root_run
 from shepherd.gateway.turn_journal import (
     TURN_JOURNAL_DDL,
     TurnJournal,
@@ -5097,207 +5098,239 @@ class GatewayCore:
                 return ""
             return f"(Agent retry error: {exc})" if retry else f"(Agent error: {exc})"
 
-        if manifests:
-            # 使用审计追踪模式 · Audited mode
-            try:
-                _outcome, audit_trail = await self._run_agent_with_audit(
-                    user_message, profile_id, session_id, ctx=ctx,
-                    steer_text=steer_text, steer_provider=steer_provider,
-                    interrupt_provider=interrupt_provider,
-                    summary_wake=_summary_wake,
-                )
-                response_text = _outcome_text(_outcome)
-            except Exception as exc:
-                logger.error(
-                    "GatewayCore: audited agent run failed for %s: %s", profile_id, exc
-                )
-                response_text = _failure_response(exc)
-
-            # ── ⑤.5 Post-Loop Guard ──
-            retry_used = False
-            from shepherd.gateway.post_loop_guard import (
-                GuardDecision,
-                PostLoopGuard,
-                get_audit_logger,
-            )
-
-            # 🔴 中断（用户显式 /stop）与**预算耗尽**（max_turns 用尽）都是**合法提前退出**，
-            #    不是「声称完成却没做」：两者交回来的都是**中间态 / 部分结果**文字，绝不能走
-            #    自查重试 / 追加提醒 —— 重试会用第二份输出**整体覆盖**刚生成的回复，等于把
-            #    「已按你的要求停下 / 已跑到预算上限」变成「另一份回复」。
-            #    判据来自**结构化结局**（``RunOutcome.exit_reason``，设计 docs/design/core-loop.md
-            #    §十一）：不再读模块级 ``last_exit_reason()`` —— 那在同进程并发下会串台。
-            #    判定照跑（记录进审计），只是**不据此改动回复** = 降级而非跳过。
-            from shepherd.core.loop import EXIT_INTERRUPTED, EXIT_MAX_TURNS_EXHAUSTED
-
-            _exit_reason = getattr(_outcome, "exit_reason", "") or ""
-            _interrupted_run = _exit_reason == EXIT_INTERRUPTED
-            _exhausted_run = _exit_reason == EXIT_MAX_TURNS_EXHAUSTED
-
-            # 审计器：判定必须落 ``tool_call_audit``（复盘 §三③「测得 0 行」/ §七）。
-            # 装配失败**不得**让消息流挂掉 —— 退化成「无审计的守卫」。
-            try:
-                guard = PostLoopGuard(audit_logger=get_audit_logger())
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "PostLoopGuard: 审计器装配失败（守卫照跑、判定不落库）: %s", exc
-                )
-                guard = PostLoopGuard()
-            # 使用第一个 manifest（最常见场景：一条消息触发一个流程）
-            manifest = manifests[0] if manifests else None
-
-            guard_result = guard.check(
-                response_text=response_text,
-                manifest=manifest,
-                audit_trail=audit_trail,
+        # ── 回合根 run（GitHub #610 · docs/design/agent-branches.md §22）──────────
+        # 每个**真实入站聊天回合**一条 `kind=manual` / `trigger_kind=manual` 根 run：
+        # 驱动 agent loop 之前建 / 领（`create_run` → `claim_run`），离开作用域时收尾
+        # （`finish_attempt`）。`subagent` 工具据此把子 run 挂在本回合的根 run 下。
+        # owner 只取网关校验后的发送者身份（绝不取模型参数 / 工具入参）；建 / 领 /
+        # 收尾失败只记 warning —— 普通聊天照常继续，此时没有 run context，
+        # `subagent` 仍 fail closed（不会静默成功）。
+        async with _turn_root_run.turn_scope(
+            owner_uid=_turn_root_run.turn_owner_uid(msg, user),
+            owner_profile=profile_id,
+            project_id=_project_id or None,
+            request_id=_turn_root_run.turn_request_id(
+                turn_id=_turn_id,
                 session_id=session_id,
-            )
-
-            if (
-                guard_result.decision == GuardDecision.RETRY
-                and not retry_used
-                and not _interrupted_run
-                and not _exhausted_run
-            ):
-                retry_used = True
-
-                # ── Step A: 发送审计消息 · Send audit message ──
-                # 走**通道协议**的文本形态（``send_text``）—— 形态由平台适配器决定
-                # （调用方只说「这是一段文本」）；不再直调适配器原语 ``send_message``
-                # （用户原则 2026-09-25：所有出站途径必须统一）。形态与接线前一致
-                # （text），失败仍然只告警不抛出。
+                message_id=str(getattr(msg, "message_id", "") or ""),
+            ),
+            worker_id=f"gateway:{profile_id}:{os.getpid()}",
+        ) as _turn:
+            if manifests:
+                # 使用审计追踪模式 · Audited mode
                 try:
-                    await self.adapter.send_text(
-                        msg.chat_id, guard_result.audit_message,
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to send audit message: %s", exc)
-
-                # ── Step B: 注入 retry_context 到系统提示词 · Inject retry feedback ──
-                retry_ctx = guard_result.retry_context
-                if hasattr(ctx, 'system_parts'):
-                    ctx.system_parts.append(retry_ctx)
-                    logger.debug("PostLoopGuard: injected retry_context into system_parts")
-                elif hasattr(ctx, 'system_prompt') and ctx.system_prompt:
-                    ctx.system_prompt = ctx.system_prompt + "\n\n" + retry_ctx
-                else:
-                    logger.warning("PostLoopGuard: ctx has no full_system or system_prompt to inject retry_context")
-
-                # ── Step C: 重试 · Retry ──
-                try:
-                    _retry_outcome, _retry_trail = await self._run_agent_with_audit(
+                    _outcome, audit_trail = await self._run_agent_with_audit(
                         user_message, profile_id, session_id, ctx=ctx,
                         steer_text=steer_text, steer_provider=steer_provider,
                         interrupt_provider=interrupt_provider,
                         summary_wake=_summary_wake,
                     )
-                    response_text = _outcome_text(_retry_outcome)
+                    response_text = _outcome_text(_outcome)
                 except Exception as exc:
                     logger.error(
-                        "GatewayCore: agent retry failed for %s: %s", profile_id, exc
+                        "GatewayCore: audited agent run failed for %s: %s", profile_id, exc
                     )
-                    response_text = _failure_response(exc, retry=True)
-                    _retry_outcome = None
+                    _turn.mark_failed(
+                        _turn_root_run.CODE_TURN_AGENT_ERROR,
+                        f"agent loop raised {type(exc).__name__}",
+                    )
+                    response_text = _failure_response(exc)
 
-                # 重试轮的结局**接管**本轮结局：投递层按最后一次 run 的退出原因分流，
-                # 否则「首次预算耗尽 → 重试正常收尾」会被错误的信封盖住。
-                if _retry_outcome is not None:
-                    _outcome = _retry_outcome
+                # ── ⑤.5 Post-Loop Guard ──
+                retry_used = False
+                from shepherd.gateway.post_loop_guard import (
+                    GuardDecision,
+                    PostLoopGuard,
+                    get_audit_logger,
+                )
 
-                # ── Step D: 重试后再次 Guard 检查 · Retry guard check ──
-                retry_guard_result = guard.check(
+                # 🔴 中断（用户显式 /stop）与**预算耗尽**（max_turns 用尽）都是**合法提前退出**，
+                #    不是「声称完成却没做」：两者交回来的都是**中间态 / 部分结果**文字，绝不能走
+                #    自查重试 / 追加提醒 —— 重试会用第二份输出**整体覆盖**刚生成的回复，等于把
+                #    「已按你的要求停下 / 已跑到预算上限」变成「另一份回复」。
+                #    判据来自**结构化结局**（``RunOutcome.exit_reason``，设计 docs/design/core-loop.md
+                #    §十一）：不再读模块级 ``last_exit_reason()`` —— 那在同进程并发下会串台。
+                #    判定照跑（记录进审计），只是**不据此改动回复** = 降级而非跳过。
+                from shepherd.core.loop import EXIT_INTERRUPTED, EXIT_MAX_TURNS_EXHAUSTED
+
+                _exit_reason = getattr(_outcome, "exit_reason", "") or ""
+                _interrupted_run = _exit_reason == EXIT_INTERRUPTED
+                _exhausted_run = _exit_reason == EXIT_MAX_TURNS_EXHAUSTED
+
+                # 审计器：判定必须落 ``tool_call_audit``（复盘 §三③「测得 0 行」/ §七）。
+                # 装配失败**不得**让消息流挂掉 —— 退化成「无审计的守卫」。
+                try:
+                    guard = PostLoopGuard(audit_logger=get_audit_logger())
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "PostLoopGuard: 审计器装配失败（守卫照跑、判定不落库）: %s", exc
+                    )
+                    guard = PostLoopGuard()
+                # 使用第一个 manifest（最常见场景：一条消息触发一个流程）
+                manifest = manifests[0] if manifests else None
+
+                guard_result = guard.check(
                     response_text=response_text,
                     manifest=manifest,
-                    audit_trail=locals().get('_retry_trail', []),
+                    audit_trail=audit_trail,
                     session_id=session_id,
                 )
 
-                # 重试轮若同样是**预算耗尽**收尾，交回来的还是中间态 ⇒ 不再硬拦截覆盖
-                # （同一条纪律：拿中间态当最终回复判定是范围失配）。
-                _retry_exhausted = (
-                    getattr(_retry_outcome, "exit_reason", None) == EXIT_MAX_TURNS_EXHAUSTED
-                )
+                if (
+                    guard_result.decision == GuardDecision.RETRY
+                    and not retry_used
+                    and not _interrupted_run
+                    and not _exhausted_run
+                ):
+                    retry_used = True
 
-                if retry_guard_result.decision == GuardDecision.PASS or _retry_exhausted:
-                    pass  # response_text stays as-is · 保持不变
-                elif retry_guard_result.decision == GuardDecision.APPEND:
-                    response_text = response_text + "\n" + retry_guard_result.appendix
-                else:
-                    # RETRY or BLOCKED after retry → hard intercept · 硬拦截
-                    violations_text = "\n".join(
-                        f"- {v.rule_id}: {v.detail}" for v in retry_guard_result.violations
+                    # ── Step A: 发送审计消息 · Send audit message ──
+                    # 走**通道协议**的文本形态（``send_text``）—— 形态由平台适配器决定
+                    # （调用方只说「这是一段文本」）；不再直调适配器原语 ``send_message``
+                    # （用户原则 2026-09-25：所有出站途径必须统一）。形态与接线前一致
+                    # （text），失败仍然只告警不抛出。
+                    try:
+                        await self.adapter.send_text(
+                            msg.chat_id, guard_result.audit_message,
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to send audit message: %s", exc)
+
+                    # ── Step B: 注入 retry_context 到系统提示词 · Inject retry feedback ──
+                    retry_ctx = guard_result.retry_context
+                    if hasattr(ctx, 'system_parts'):
+                        ctx.system_parts.append(retry_ctx)
+                        logger.debug("PostLoopGuard: injected retry_context into system_parts")
+                    elif hasattr(ctx, 'system_prompt') and ctx.system_prompt:
+                        ctx.system_prompt = ctx.system_prompt + "\n\n" + retry_ctx
+                    else:
+                        logger.warning("PostLoopGuard: ctx has no full_system or system_prompt to inject retry_context")
+
+                    # ── Step C: 重试 · Retry ──
+                    try:
+                        _retry_outcome, _retry_trail = await self._run_agent_with_audit(
+                            user_message, profile_id, session_id, ctx=ctx,
+                            steer_text=steer_text, steer_provider=steer_provider,
+                            interrupt_provider=interrupt_provider,
+                            summary_wake=_summary_wake,
+                        )
+                        response_text = _outcome_text(_retry_outcome)
+                        _turn.clear_failed()
+                    except Exception as exc:
+                        logger.error(
+                            "GatewayCore: agent retry failed for %s: %s", profile_id, exc
+                        )
+                        response_text = _failure_response(exc, retry=True)
+                        _retry_outcome = None
+                        _turn.mark_failed(
+                            _turn_root_run.CODE_TURN_AGENT_ERROR,
+                            f"agent retry raised {type(exc).__name__}",
+                        )
+
+                    # 重试轮的结局**接管**本轮结局：投递层按最后一次 run 的退出原因分流，
+                    # 否则「首次预算耗尽 → 重试正常收尾」会被错误的信封盖住。
+                    if _retry_outcome is not None:
+                        _outcome = _retry_outcome
+
+                    # ── Step D: 重试后再次 Guard 检查 · Retry guard check ──
+                    retry_guard_result = guard.check(
+                        response_text=response_text,
+                        manifest=manifest,
+                        audit_trail=locals().get('_retry_trail', []),
+                        session_id=session_id,
                     )
-                    response_text = (
-                        "⚠️ 流程验证失败（2次重试未通过）· Flow Verification Failed (2 retries)\n\n"
-                        f"违规项 · Violations:\n{violations_text}\n\n"
-                        f"原回复（截断）· Original reply (truncated):\n{response_text[:500]}\n\n"
-                        "请手动判断是否继续 · Please manually determine whether to continue."
+
+                    # 重试轮若同样是**预算耗尽**收尾，交回来的还是中间态 ⇒ 不再硬拦截覆盖
+                    # （同一条纪律：拿中间态当最终回复判定是范围失配）。
+                    _retry_exhausted = (
+                        getattr(_retry_outcome, "exit_reason", None) == EXIT_MAX_TURNS_EXHAUSTED
                     )
 
-            elif (
-                guard_result.decision == GuardDecision.APPEND
-                and not _interrupted_run
-                and not _exhausted_run
-            ):
-                # R3 警告：追加提醒信息 · Append reminder
-                response_text = response_text + "\n" + guard_result.appendix
+                    if retry_guard_result.decision == GuardDecision.PASS or _retry_exhausted:
+                        pass  # response_text stays as-is · 保持不变
+                    elif retry_guard_result.decision == GuardDecision.APPEND:
+                        response_text = response_text + "\n" + retry_guard_result.appendix
+                    else:
+                        # RETRY or BLOCKED after retry → hard intercept · 硬拦截
+                        violations_text = "\n".join(
+                            f"- {v.rule_id}: {v.detail}" for v in retry_guard_result.violations
+                        )
+                        response_text = (
+                            "⚠️ 流程验证失败（2次重试未通过）· Flow Verification Failed (2 retries)\n\n"
+                            f"违规项 · Violations:\n{violations_text}\n\n"
+                            f"原回复（截断）· Original reply (truncated):\n{response_text[:500]}\n\n"
+                            "请手动判断是否继续 · Please manually determine whether to continue."
+                        )
 
-            result["response"] = response_text
-        else:
-            # 无 manifest — 标准执行 · Standard execution
-            try:
-                _outcome = await self._run_agent(
-                    user_message, profile_id, session_id,
-                    ctx=ctx,
-                    steer_text=steer_text, steer_provider=steer_provider,
-                    interrupt_provider=interrupt_provider,
-                    summary_wake=_summary_wake,
-                )
-                result["response"] = _outcome_text(_outcome)
-            except Exception as exc:
-                logger.error(
-                    "GatewayCore: agent run failed for %s: %s", profile_id, exc
-                )
-                result["response"] = _failure_response(exc)
-                _outcome = None
+                elif (
+                    guard_result.decision == GuardDecision.APPEND
+                    and not _interrupted_run
+                    and not _exhausted_run
+                ):
+                    # R3 警告：追加提醒信息 · Append reminder
+                    response_text = response_text + "\n" + guard_result.appendix
 
-            # ── 覆盖面：未命中流程的普通对话也进「引用物核验」（复盘 §五 P0-B 第 1 条）──
-            # 本轮**没有 Flow Manifest** ⇒ 只跑**结构化引用核验**（不碰 R1/R2/R3 的
-            # 流程声明检查）。**轨迹三态**（GitHub #366）—— 标准执行的循环同样带回
-            # 本轮的调用轨迹（``RunOutcome.tool_call_records``）：
-            #   · ``[]`` = 本轮确实零工具调用（**空轨迹**，可证伪 ⇒ 未解析引用物判 MISSING）；
-            #   · 非空 = 本轮真实轨迹（与引用物做覆盖比对）；
-            #   · ``None`` = 轨迹来源不可得（run 抛异常 / 注入的旧签名替身）⇒ 只记录。
-            # 判定照落 ``tool_call_audit``（复盘 §三③：判定必须能复盘）；普通对话的
-            # 判定**不改写已生成的回复**（复盘 §七「拦截的代价必须被计价」），只留
-            # 一条 warning 让「拦截级判定被记录」在现网看得见。
-            _std_trail: list[Any] | None = getattr(_outcome, "tool_call_records", None)
-            try:
-                from shepherd.gateway.post_loop_guard import (
-                    GuardDecision as _StdDecision,
-                    PostLoopGuard as _StdGuard,
-                    get_audit_logger as _get_audit_logger,
-                )
+                result["response"] = response_text
+            else:
+                # 无 manifest — 标准执行 · Standard execution
+                try:
+                    _outcome = await self._run_agent(
+                        user_message, profile_id, session_id,
+                        ctx=ctx,
+                        steer_text=steer_text, steer_provider=steer_provider,
+                        interrupt_provider=interrupt_provider,
+                        summary_wake=_summary_wake,
+                    )
+                    result["response"] = _outcome_text(_outcome)
+                except Exception as exc:
+                    logger.error(
+                        "GatewayCore: agent run failed for %s: %s", profile_id, exc
+                    )
+                    result["response"] = _failure_response(exc)
+                    _outcome = None
+                    _turn.mark_failed(
+                        _turn_root_run.CODE_TURN_AGENT_ERROR,
+                        f"agent loop raised {type(exc).__name__}",
+                    )
 
-                _std_result = _StdGuard(audit_logger=_get_audit_logger()).check(
-                    response_text=result["response"],
-                    manifest=None,
-                    audit_trail=_std_trail,
-                    session_id=session_id,
-                )
-                if _std_result.decision is _StdDecision.RETRY:
+                # ── 覆盖面：未命中流程的普通对话也进「引用物核验」（复盘 §五 P0-B 第 1 条）──
+                # 本轮**没有 Flow Manifest** ⇒ 只跑**结构化引用核验**（不碰 R1/R2/R3 的
+                # 流程声明检查）。**轨迹三态**（GitHub #366）—— 标准执行的循环同样带回
+                # 本轮的调用轨迹（``RunOutcome.tool_call_records``）：
+                #   · ``[]`` = 本轮确实零工具调用（**空轨迹**，可证伪 ⇒ 未解析引用物判 MISSING）；
+                #   · 非空 = 本轮真实轨迹（与引用物做覆盖比对）；
+                #   · ``None`` = 轨迹来源不可得（run 抛异常 / 注入的旧签名替身）⇒ 只记录。
+                # 判定照落 ``tool_call_audit``（复盘 §三③：判定必须能复盘）；普通对话的
+                # 判定**不改写已生成的回复**（复盘 §七「拦截的代价必须被计价」），只留
+                # 一条 warning 让「拦截级判定被记录」在现网看得见。
+                _std_trail: list[Any] | None = getattr(_outcome, "tool_call_records", None)
+                try:
+                    from shepherd.gateway.post_loop_guard import (
+                        GuardDecision as _StdDecision,
+                        PostLoopGuard as _StdGuard,
+                        get_audit_logger as _get_audit_logger,
+                    )
+
+                    _std_result = _StdGuard(audit_logger=_get_audit_logger()).check(
+                        response_text=result["response"],
+                        manifest=None,
+                        audit_trail=_std_trail,
+                        session_id=session_id,
+                    )
+                    if _std_result.decision is _StdDecision.RETRY:
+                        logger.warning(
+                            "PostLoopGuard: 普通对话引用核验命中拦截级判定（记录级，不改写回复）"
+                            "· intercept-grade verdict on a non-flow turn: %s",
+                            "; ".join(
+                                f"{v.rule_id}:{v.evidence or v.tool_name}"
+                                for v in _std_result.violations
+                            )[:300],
+                        )
+                except Exception as exc:  # noqa: BLE001 - 核验层坏掉不得影响回复
                     logger.warning(
-                        "PostLoopGuard: 普通对话引用核验命中拦截级判定（记录级，不改写回复）"
-                        "· intercept-grade verdict on a non-flow turn: %s",
-                        "; ".join(
-                            f"{v.rule_id}:{v.evidence or v.tool_name}"
-                            for v in _std_result.violations
-                        )[:300],
+                        "PostLoopGuard: 普通对话引用核验失败（不影响回复）: %s", exc
                     )
-            except Exception as exc:  # noqa: BLE001 - 核验层坏掉不得影响回复
-                logger.warning(
-                    "PostLoopGuard: 普通对话引用核验失败（不影响回复）: %s", exc
-                )
+            _turn.note_outcome(getattr(_outcome, "exit_reason", "") or "")
 
         # ── 失败提示已送达 ⇒ 本层不再产出任何响应文本（GitHub #555）────────────
         # 标在 ``result`` 上给下游看（投递层 / run_feishu 的空回复兜底 / 收尾落库）：
