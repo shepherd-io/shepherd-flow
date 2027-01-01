@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import time
@@ -534,3 +535,63 @@ class TestStateMapping:
         logs = _run_log("map-weird")
         assert logs[0]["status"] == "exploded"  # 原始状态保留在日志
         assert "exploded" in (logs[0]["output"] or "")
+
+
+# ── #610 · cron 执行把**已 claim 的 cron run** 绑成父 run 上下文 ────────
+
+
+class TestCronRunContextBinding:
+    """cron 入口的 ``subagent`` 可达性（GitHub #610 · 设计 §4.4）。
+
+    cron 已建好并 claim 了 ``kind=cron`` 的 run ⇒ 驱动 agent loop 时把**同一条**
+    run 绑进 ``run_context_scope``，**不**另造 manual 根 run；owner 是服务主体
+    ``cron:<job_id>``（不是模型入参）。
+    """
+
+    async def test_run_declared_sees_cron_run_context(self, monkeypatch):
+        from shepherd.tools import subagent
+
+        _script_job("ctx-bind", "echo hi")
+        _set_due("ctx-bind")
+        sched = S.CronScheduler(owner="host:1")
+        seen: dict = {}
+
+        async def _probe(job, **kwargs):
+            seen["ctx"] = subagent.get_run_context()
+            seen["list"] = await subagent.handler(action="list")
+            return {"status": "ok"}
+
+        monkeypatch.setattr(sched, "_run_declared", _probe)
+        await sched.tick()
+
+        runs = _runs("ctx-bind")
+        assert len(runs) == 1
+        assert runs[0]["kind"] == "cron"  # 没有另造 manual 根 run
+        ctx = seen["ctx"]
+        assert ctx is not None, "cron 执行必须绑定 run context"
+        assert ctx["run_id"] == runs[0]["run_id"]
+        assert ctx["owner_uid"] == "cron:ctx-bind"
+        assert ctx["owner_profile"] == OWNER
+        # 工具面对账：不是 subagent_run_context_missing
+        assert json.loads(seen["list"]).get("error") != subagent.CODE_RUN_CONTEXT_MISSING
+        # 执行结束上下文复位（不泄漏给下一次 tick）
+        assert subagent.get_run_context() is None
+
+    async def test_run_declared_without_job_id_still_runs(self, monkeypatch):
+        """拿不到服务主体身份（job 无 id）⇒ 只降级为无上下文，**不**挡执行。"""
+        from shepherd.tools import subagent
+
+        sched = S.CronScheduler(owner="host:1")
+        seen: dict = {}
+
+        async def _probe(job, **kwargs):
+            seen["ctx"] = subagent.get_run_context()
+            return {"status": "ok"}
+
+        monkeypatch.setattr(sched, "_run_declared", _probe)
+        out = await sched._run_declared_with_run_context(
+            {"job_type": "agent", "owner": OWNER}, trigger_kind="scheduled",
+            run_id="ar_x", job_id="",
+        )
+        assert out == {"status": "ok"}
+        assert seen["ctx"] is None

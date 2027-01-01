@@ -56,6 +56,8 @@ HEARTBEAT_INTERVAL_SECONDS = lifecycle.HEARTBEAT_INTERVAL_MS / 1000.0
 #: 生命周期错误类型 / 判定码的转发（cron 侧不直接依赖 flow 模块的内部命名）。
 LifecycleError = lifecycle.LifecycleError
 CODE_STALE_ATTEMPT = lifecycle.CODE_STALE_ATTEMPT
+#: cron 服务主体 uid（``cron:<job_id>``）—— 与生命周期同真源（run context 绑定用）。
+cron_owner_uid = lifecycle.cron_owner_uid
 
 
 def is_stale_attempt(exc: BaseException) -> bool:
@@ -357,6 +359,7 @@ __all__ = [
     "cancel_run",
     "claim_run",
     "create_run",
+    "cron_owner_uid",
     "finish_run",
     "heartbeat",
     "is_stale_attempt",

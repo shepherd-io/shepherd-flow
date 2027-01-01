@@ -68,6 +68,7 @@ import logging
 import os
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable
 
@@ -561,10 +562,18 @@ def _worktree_state(path: str) -> tuple[bool, str]:
 
 
 def _default_runner_factory() -> Callable[[SubagentJob, RunHooks], Awaitable[Any]]:
-    """默认 runner：用现有 agent loop 以独立空白上下文跑子 run。"""
+    """默认 runner：用现有 agent loop 以独立空白上下文跑子 run。
+
+    本 run 的 run context 就绑在 **这里**（GitHub #610 · ``tools/subagent.py::
+    run_context_scope``）：真正驱动 agent loop 的地方才绑 ``job.run_id`` /
+    ``job.owner_uid``（身份来自已 claim 的 run 行，绝不取模型入参）。当前 depth 规则
+    禁止子 run 再派子 run（服务端 ``subagent_depth_exceeded`` 兜底，工具面也不注册
+    ``subagent``）⇒ 绑定是 future-proof，**不**放开 depth。
+    """
 
     async def _run(job: SubagentJob, hooks: RunHooks) -> RunnerResult:
         from ..core.loop import agent_loop_outcome
+        from ..tools.subagent import run_context_scope
 
         config = build_run_config(job.owner_profile, job.llm_model)
         # #231-c：绑了 branch 的 run ⇒ 写类工具套工作区围栏（不得写到 worktree 外）。
@@ -574,16 +583,28 @@ def _default_runner_factory() -> Callable[[SubagentJob, RunHooks], Awaitable[Any
             workspace_root=job.workspace_root if job.branch_id else "",
         )
         ctx = build_fresh_context(job.route, job.route_description)
-        outcome = await agent_loop_outcome(
-            job.prompt,
-            config,
-            registry=registry,
-            ctx=ctx,
-            reporter=StepReporter(hooks),
-            profile=job.owner_profile or None,
-            session_id="",
-            interrupt_provider=hooks.interrupt_reason,
+        # 身份来自已 claim 的 run 行；缺任一 ⇒ 不绑上下文（保持 fail closed）。
+        run_scope = (
+            run_context_scope(
+                run_id=job.run_id,
+                owner_uid=job.owner_uid,
+                owner_profile=job.owner_profile,
+                project_id=job.project_id or None,
+            )
+            if job.run_id and job.owner_uid
+            else nullcontext()
         )
+        with run_scope:
+            outcome = await agent_loop_outcome(
+                job.prompt,
+                config,
+                registry=registry,
+                ctx=ctx,
+                reporter=StepReporter(hooks),
+                profile=job.owner_profile or None,
+                session_id="",
+                interrupt_provider=hooks.interrupt_reason,
+            )
         return RunnerResult(text=str(outcome.text or ""), exit_reason=str(outcome.exit_reason))
 
     return _run
@@ -971,6 +992,10 @@ class SubagentWorker:
 
         三个都是 ``contextvars``（随 asyncio 任务 / 线程传播），**不改进程环境变量** ——
         gateway 里多个 worker 并发跑在同一进程，进程级 env 会串号。
+
+        父 run 上下文（GitHub #610）**不**在这里绑：见 :func:`_default_runner_factory`
+        —— 只有真正驱动 agent loop 的 runner 才绑本 run 的身份，测试替身 runner 不绑，
+        这样「父回合自己的上下文」在测试里可以照常模拟父方取消。
         """
         from ..paths import set_run_workspace_override
         from ..security.self_guard import suppress_approval_requests
