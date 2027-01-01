@@ -2,6 +2,8 @@
 
 > 范围：可信 issuer 注册入口 + 幂等原子身份/映射 + 绑定前 bootstrap 凭据；
 > bootstrap 最小权限路径 + 绑定后短票换取 + 撤销回收；MCP 侧对新旧映射的解析兼容。
+>
+> 🔗 **另有 0.9.1 owner HTTP 开通 / 重置入口（[ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md)）**：active human 可以直接 `POST /v1/identities` 建 agent 身份、`POST /v1/agents/{agentUid}/keys` 铸长期 key、`.../keys/rotate` 无旧 key 重置（见 [agent-ownership.md](agent-ownership.md) §6.5）。**本文件的邀请码 / `POST /v1/agent-enrollments` / request→confirm / bootstrap exchange 链路不变** —— 是「既有 agent 自助注册」那一条，两条入口并存。
 
 ## 一、为什么需要这条入口
 
