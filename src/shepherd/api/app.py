@@ -638,6 +638,13 @@ _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
         "set_default_authorization",
         body_required=True,
     ),
+    # 0.9.1 · #593 · M3 · owner 为自有 agent 铸造长期 kernel key（追加语义）。
+    # 请求体可选（``{"label": "..."}``）⇒ ``body_required=False``；明文只回一次。
+    # 排在 ``/keys/rotate`` 之前无所谓：路由是锚定正则（占位符只吃一段），两者不遮蔽。
+    RouteSpec("POST", "/v1/agents/{agentUid}/keys", "create_agent_key"),
+    # 0.9.1 · #593 · M3 · owner 重置 / 重新生成（lost-key reset）：**不需要旧 key**，
+    # 撤销该 agent 全部 active 凭据（含 bootstrap）再铸一把新的。
+    RouteSpec("POST", "/v1/agents/{agentUid}/keys/rotate", "rotate_agent_key"),
     # #128 项目成员管理（owner 直通；maintainer+ 非 owner 走 202 审批）
     RouteSpec(
         "PUT",
@@ -6430,6 +6437,166 @@ class ApiApp:
         )[0]
         return _json(201, projection)
 
+    # ── 写操作 · owner key（0.9.1 · #593 · M3）──────────────────────────────
+
+    @staticmethod
+    def _agent_key_label(request: WriteRequest) -> str:
+        """两个 key 端点的请求体校验：白名单只认 ``label``（可选字符串）。
+
+        ``label`` 缺省 ``""``；非字符串 ⇒ 400 ``label_not_string``；trim 后超 128 ⇒
+        400 ``label_too_long``。**其它任何字段**（``ttl_seconds`` / ``owner_uid`` /
+        ``aud`` / ``expires_at_ms`` / ``key`` / ``token`` / ``old_key`` …）⇒ 400
+        ``unknown_body_field`` + ``field=<第一个未知字段>`` —— 有效期永远是「不过期」、
+        受众由服务端给、owner 只来自凭据、重置端点**不需要**旧 key 材料。
+        """
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _AGENT_KEY_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        label = body.get("label", "")
+        if not isinstance(label, str):
+            raise errors.invalid_argument("label_not_string", field="label")
+        label = label.strip()
+        if len(label) > _AGENT_KEY_LABEL_MAX:
+            raise errors.invalid_argument("label_too_long", field="label")
+        return label
+
+    def _require_key_owner_agent(self, agent_uid: str, who: auth.Authenticated) -> str:
+        """两个 key 端点的**共同判据**（每步独立报错，不泄漏他人身份存在性）。
+
+        顺序（与 ``PUT .../ownership/grants`` 同款，调用方已经做完 human 本人与
+        请求体两步）：
+
+        1. 路径 agent 没有 active 绑定 ⇒ 404 ``agent_not_bound``（不存在 / 已撤销 /
+           形状不合格 / 非 agent 一律同一个 404，不区分）；
+        2. 绑定在、但不是本人在操作 ⇒ 403 ``not_owner`` —— 必须**早于**任何 mint /
+           撤销，否则第三方能从 201 / 错误差异里探测别人的 agent；
+        3. 目标主体必须是 **active agent**：disabled ⇒ 403 ``account_disabled``；
+           非 agent / 账本里没有 ⇒ 404 ``agent_not_bound``（正常路径不会出现）。
+
+        Returns: 归一化后的 agent uid（服务层与身份账本都用同一串）。
+        """
+        with ownership.OwnershipStore() as store:
+            try:
+                current = _ownership_call(store.get_binding, agent_uid)
+            except errors.ApiError as exc:
+                if str(exc.details.get("reason") or "") != ownership.CODE_INVALID_UID:
+                    raise
+                current = None
+        if current is None or current.status != "active":
+            raise _agent_not_bound()
+        if current.owner_uid != who.uid:
+            raise errors.ApiError(
+                code=errors.CODE_NOT_OWNER,
+                http_status=403,
+                details={"reason": "not_owner"},
+            )
+        ident = self._identity_row(current.agent_uid)
+        if ident is None or str(ident.kind or "").strip().lower() != "agent":
+            raise _agent_not_bound()
+        if str(ident.status or "").strip().lower() != "active":
+            raise errors.ApiError(
+                code=errors.CODE_ACCOUNT_DISABLED,
+                http_status=403,
+                details={"reason": f"identity_{ident.status}"},
+            )
+        return current.agent_uid
+
+    @staticmethod
+    def _identity_row(uid: str) -> Any:
+        """只读取一行身份（**绝不建库**；账本 / 表不存在 ⇒ ``None``）。"""
+        from shepherd import identity_store as id_store
+
+        conn = id_store.open_ledger_readonly()
+        try:
+            return id_store.read_identities(conn, [uid]).get(uid)
+        finally:
+            if conn is not None:
+                guard.close_quietly(conn)
+
+    def _create_agent_key(self, request: WriteRequest, who: auth.Authenticated) -> Response:
+        """``POST /v1/agents/{agentUid}/keys`` —— owner 为自有 agent 铸造长期 kernel key。
+
+        判据顺序（两个 key 端点共用，每步独立报错）：
+
+        1. human 本人（``kind == "human"`` 且 ``audit_actor_uid == uid``，否则 403
+           ``forbidden`` / ``kind_not_human``；agent / app / 人类带 ``agent:<uid>``
+           代理身份同理）；
+        2. 请求体形状（白名单只认 ``label``）⇒ 400；
+        3. active 绑定（无 / 非 active ⇒ 404 ``agent_not_bound``）；
+        4. owner 匹配（⇒ 403 ``not_owner``）；
+        5. 目标 active agent（disabled ⇒ 403 ``account_disabled``）；
+        6. 服务层 :func:`shepherd.identity_provisioning.mint_agent_key`：flow.db
+           ``BEGIN IMMEDIATE`` 里 ``mint_key(... ttl_seconds=None)`` + commit。
+
+        语义 = **追加一把**：不撤销该 agent 已有的 key（要多把并行、或想作废旧的全部
+        走 ``POST .../keys/rotate``）。201 ``{"key": "...", "expires_at_ms": null}``，
+        明文只出现在本次响应（``Cache-Control: no-store``；不写日志 / 事件 / 审计）。
+        """
+        if who.kind != "human" or who.audit_actor_uid != who.uid:
+            raise _forbidden("kind_not_human")
+        label = self._agent_key_label(request)
+        agent_uid = self._require_key_owner_agent(request.path_params.get("agentUid", ""), who)
+
+        from shepherd import identity_provisioning
+
+        token = self._call_key_service(
+            identity_provisioning.mint_agent_key,
+            agent_uid,
+            owner_uid=who.uid,
+            label=label,
+        )
+        return _json(201, _agent_key_payload(token))
+
+    def _rotate_agent_key(self, request: WriteRequest, who: auth.Authenticated) -> Response:
+        """``POST /v1/agents/{agentUid}/keys/rotate`` —— owner 重置（lost-key reset）。
+
+        不需要旧 key / 旧 secret / token（请求体带 ``key`` / ``token`` / ``old_key`` ⇒
+        400 ``unknown_body_field``）。判据顺序与 :meth:`_create_agent_key` 逐条相同。
+
+        效果：该 agent 名下**全部** active 凭据（含 enrollment bootstrap、换票短票
+        与其它长期 key）作废，再铸一把新的长期 kernel key；uid / owner / grants /
+        ``revision`` 不变，``credential_revision += 1``。没有 active key 时也成功
+        （撤销 0 行，仍铸新 key）—— 丢了 key 的 owner 反复重试也能恢复。200 +
+        ``{"key": "...", "expires_at_ms": null}``（no-store）。
+        """
+        if who.kind != "human" or who.audit_actor_uid != who.uid:
+            raise _forbidden("kind_not_human")
+        label = self._agent_key_label(request)
+        agent_uid = self._require_key_owner_agent(request.path_params.get("agentUid", ""), who)
+
+        from shepherd import identity_provisioning
+
+        token = self._call_key_service(
+            identity_provisioning.rotate_agent_key,
+            agent_uid,
+            owner_uid=who.uid,
+            label=label,
+        )
+        return _json(200, _agent_key_payload(token))
+
+    def _call_key_service(self, fn: Callable[..., str], agent_uid: str, **kwargs: Any) -> str:
+        """调 key 服务层：受众取本服务配置、flow.db 取本服务路径，并统一翻译失败。
+
+        - ``OwnershipRequired`` / ``OwnershipError`` ⇒ 走 :func:`_ownership_call`
+          的既有映射（``agent_not_bound`` 404 / ``not_owner`` 403 / ``revision_conflict`` 409）；
+        - :class:`~shepherd.identity_provisioning.FlowDbUnavailable` ⇒ 500
+          ``flow_db_unavailable``（与 ``POST /v1/auth/agent-exchange`` 同一映射）；
+        - 明文不写任何日志 / 审计（返回值直接进响应体）。
+        """
+        from shepherd import identity_provisioning
+
+        try:
+            return _ownership_call(
+                fn,
+                agent_uid,
+                flow_db_path=self.config.resolved_db_path(),
+                aud=self.config.resolved_audience(),
+                **kwargs,
+            )
+        except identity_provisioning.FlowDbUnavailable as exc:
+            raise errors.internal_error("flow_db_unavailable") from exc
+
     # ── 写操作 · owner 自管授权（#51 P5b）──────────────────────────────────
 
     def _set_ownership_grants(self, request: WriteRequest, who: auth.Authenticated) -> Response:
@@ -9297,6 +9464,17 @@ _CREATE_AGENT_IDENTITY_BODY_FIELDS: frozenset[str] = frozenset(
 #: 与 ``identity_store._FIELD_MAX`` 同值（身份账本字段上限；那边未公开导出）。
 _CREATE_AGENT_IDENTITY_FIELD_MAX = 512
 
+# ── 0.9.1 · #593 · M3 · owner key 端点 ──────────────────────────────────────
+
+#: 两个 key 端点（``POST /v1/agents/{agentUid}/keys`` 与 ``.../keys/rotate``）的
+#: 请求体白名单：**只有** ``label``（可选字符串，默认 ``""``，trim 后 ≤128）。
+#: 🔴 ``ttl_seconds`` / ``owner_uid`` / ``aud`` / ``expires_at_ms`` / ``key`` /
+#: ``token`` / ``old_key`` 出现即 400 ``unknown_body_field`` —— 有效期恒为「不过期」、
+#: 受众由服务端给、owner 只来自凭据，重置端点**不需要**任何旧 key 材料。
+_AGENT_KEY_BODY_FIELDS: frozenset[str] = frozenset({"label"})
+#: ``label`` 是机器标识（仅落 ``agent_keys.label``），与凭据标签的既有上限一致。
+_AGENT_KEY_LABEL_MAX = 128
+
 # ── #51 P5b · owner 自管授权（``PUT /v1/agents/{agentUid}/ownership/grants``）──────
 
 #: 授权替换端点的请求体白名单：``grants`` / ``expected_revision`` / ``reason``。
@@ -9387,6 +9565,16 @@ def _grant_payload(grants: list[Any]) -> list[dict[str, str]]:
     return [
         {"scope": str(grant.scope), "acting_as": str(grant.acting_as)} for grant in grants
     ]
+
+
+def _agent_key_payload(token: str) -> dict[str, Any]:
+    """owner key 端点的一次性响应体：``{"key": "<明文>", "expires_at_ms": null}``。
+
+    ``expires_at_ms`` 恒为 ``null``：两个端点的 ``ttl_seconds`` 一律 ``None``
+    （不过期），键恒定存在（与 ``POST /v1/auth/agent-exchange`` 的
+    ``expires_at_ms`` 同形）—— 客户端不必区分「键缺失」与「不过期」。
+    """
+    return {"key": str(token), "expires_at_ms": None}
 
 
 def _binding_payload(binding: Any, grants: list[Any]) -> dict[str, Any]:
@@ -10677,6 +10865,11 @@ _OWNERSHIP_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
     # 0.9.1 · #593 · M2 · 身份开通（``POST /v1/identities``）：写身份账本的
     # 归属 / 授权 / 事件（不经过 ``flow/commands.py``），需要 ``Authenticated``。
     "create_agent_identity": ApiApp._create_agent_identity,
+    # 0.9.1 · #593 · M3 · owner key 端点（``POST /v1/agents/{agentUid}/keys`` /
+    # ``.../keys/rotate``）：owner 判据是身份账本语义，跨库写入交给
+    # ``identity_provisioning``（本层一条 SQL 都不写）。
+    "create_agent_key": ApiApp._create_agent_key,
+    "rotate_agent_key": ApiApp._rotate_agent_key,
     "request_ownership": ApiApp._request_ownership,
     "confirm_ownership": ApiApp._confirm_ownership,
     "reject_ownership": ApiApp._reject_ownership,

@@ -365,6 +365,41 @@ def revoke_enrollment_keys(
     return int(cursor.rowcount or 0)
 
 
+def revoke_agent_keys(
+    conn: sqlite3.Connection,
+    uid: str,
+    *,
+    now_ms: int | None = None,
+) -> int:
+    """吊销某 agent 名下**全部** active 的业务凭据（owner 重置 · lost-key reset）。
+
+    与 :func:`revoke_enrollment_keys` 的分工：那一个只收 ``label='enrollment'`` 的
+    bootstrap（归属撤销时用），本函数按 **agent 维度**收干净 —— 不区分 ``aud`` /
+    ``label``（enrollment bootstrap、换票短票、其它长期 key 都在内），因为「owner
+    重置」的语义就是「让我手里所有旧凭据立刻作废」（否则丢了 key 的人还留着旧票）。
+
+    - 只动 ``status='active'`` 且未吊销的行；**排除已过期**的行（它们本来就过不去）。
+    - 只置状态与时间（``revoked_at_ms``），**不删行** —— 审计要留痕。
+    - 不 commit；事务归调用方（与 :func:`mint_key` 同一笔 ``BEGIN IMMEDIATE``）。
+    - 现有的 :func:`rotate_key` / :func:`revoke_key` / :func:`revoke_enrollment_keys`
+      行为不变：它们各自按旧凭据或按 enrollment 那一档收，不碰别的行。
+
+    Returns: 本次实际吊销的条数（0 = 该 uid 名下没有仍有效的凭据）。
+    """
+    subject = str(uid or "").strip()
+    if not subject:
+        return 0
+    ensure_schema(conn)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    cursor = conn.execute(
+        f"UPDATE {TABLE} SET status = ?, revoked_at_ms = ?"
+        " WHERE uid = ? AND status = ? AND revoked_at_ms IS NULL"
+        " AND (expires_at_ms IS NULL OR expires_at_ms > ?)",
+        (STATUS_REVOKED, now, subject, STATUS_ACTIVE, now),
+    )
+    return int(cursor.rowcount or 0)
+
+
 def consume_enrollment_key(
     conn: sqlite3.Connection,
     token_or_hash: str,
@@ -830,6 +865,7 @@ __all__ = [
     "mint_key",
     "owner_uid_for",
     "read_credential",
+    "revoke_agent_keys",
     "revoke_enrollment_keys",
     "revoke_key",
     "rotate_key",

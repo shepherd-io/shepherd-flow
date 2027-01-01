@@ -1269,8 +1269,9 @@ def test_m2_contract_declares_late_verdict_and_read_face_fields():
     from shepherd.api import app as app_module
 
     ops = app_module.contract_operations()
-    # 0.8.3 基线 200；0.9.1 · #593 M2 新增 POST /v1/identities ⇒ 201
-    assert len(ops) == 201
+    # 0.8.3 基线 200；0.9.1 · #593 M2 新增 POST /v1/identities ⇒ 201；M3 的 owner key
+    # 两个端点（POST .../keys 与 .../keys/rotate）⇒ 203
+    assert len(ops) == 203
     assert "POST /v1/issues/{issueId}/gates/{gateKey}/late-verdicts" in ops
 
     doc = app_module.openapi_document()

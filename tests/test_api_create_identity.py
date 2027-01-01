@@ -369,7 +369,8 @@ def test_contract_ledger_records_create_identity_operation() -> None:
     assert OPERATION in app_module.routed_operations()
     assert OPERATION in app_module.implemented_write_operations()
     assert OPERATION not in app_module.pending_operations()
-    assert len(app_module.contract_operations()) == 201
+    # 0.9.1 · #593 · M3 新增两个 owner key 端点 ⇒ 201 → 203
+    assert len(app_module.contract_operations()) == 203
 
     document = yaml.safe_load(app_module.contract_path().read_text(encoding="utf-8"))
     assert document["paths"][ROUTE]["get"]["tags"] == ["read"], "GET 目录定义不变"

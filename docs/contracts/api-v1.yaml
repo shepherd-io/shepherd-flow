@@ -4856,6 +4856,136 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
 
+  # 0.9.1 · #593 · M3 · owner key 端点（铸造 / 重置）。
+  /v1/agents/{agentUid}/keys:
+    post:
+      tags: [ownership]
+      summary: owner 为自有 agent 铸造长期 kernel key（追加语义；明文只返回一次）
+      description: |
+        0.9.1 · #593：当前 active owner（human 本人）为自己的 agent 铸造一把长期
+        kernel key（`ttl_seconds=None`，不过期）。**追加语义** —— 不撤销该 agent 已有
+        的 key；owner 可多次调用得到多把（多台机器 / 多个客户端；无每 agent 数量上限）。
+        想让旧 key 全部失效走 `POST /v1/agents/{agentUid}/keys/rotate`。
+
+        - **调用者**：active human 本人 —— `who.kind != "human"` 或
+          `who.audit_actor_uid != who.uid`（agent / app / 人类带
+          `X-Shepherd-Acting-As: agent:<uid>` 的代理身份）⇒ 403 `forbidden` /
+          `details.reason=kind_not_human`。无凭据 ⇒ 401。
+        - **请求体（严格白名单，可省略）**：只认 `label`（可选字符串，默认 `""`，
+          trim 后 ≤128：非字符串 `label_not_string` / 超长 `label_too_long`）。
+          其它任何字段（`ttl_seconds` / `owner_uid` / `aud` / `expires_at_ms` …）⇒
+          400 `invalid_argument` / `details.reason=unknown_body_field`、
+          `details.field=<第一个未知字段>` —— 有效期恒为「不过期」、受众由服务端给。
+        - **判据顺序**（每步独立报错，不泄漏他人身份存在性）：human 本人 → 请求体 →
+          active 绑定（无 / 非 active / 形状不合格 ⇒ 404 `agent_not_bound`）→
+          owner 匹配（⇒ 403 `not_owner`，早于任何 mint）→ 目标 active agent
+          （disabled ⇒ 403 `account_disabled`；非 agent ⇒ 404 `agent_not_bound`）→
+          服务层 (`BEGIN IMMEDIATE` + `mint_key` + commit)。
+        - **竞态**：owner 检查之后被撤销 ⇒ 404 `agent_not_bound`；owner 换成别人 ⇒
+          403 `not_owner` —— 不签出属于别人的 key（服务层从 `identity.db` 重新派生）。
+        - **响应 201**：`{"key": "<一次性明文>", "expires_at_ms": null}`；
+          `Cache-Control: no-store`。明文只出现在本次响应 —— 库里只落 `key_hash`，
+          不写日志 / 事件 / 审计摘要，不回读明文。
+      parameters:
+        - $ref: "#/components/parameters/AgentUid"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CreateAgentKeyRequest"}
+      responses:
+        "201":
+          description: 已铸造（一次性明文；no-store）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentKeySecret"}
+        "400":
+          description: 请求体形状不对（invalid_argument：unknown_body_field / label_not_string / label_too_long）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 非 active human 本人（forbidden / kind_not_human）、不是当前 owner（not_owner）、目标身份已停用（account_disabled）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 没有 active 归属绑定 / 目标不是 agent（agent_not_bound）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "500":
+          description: 业务库不可写（internal_error；details.reason=flow_db_unavailable）或存储失败
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  # 0.9.1 · #593 · owner 重置（lost-key reset）：不需要旧 key。
+  /v1/agents/{agentUid}/keys/rotate:
+    post:
+      tags: [ownership]
+      summary: owner 重置 agent 的 key（lost-key reset；不需要旧 key，撤销全部 active 凭据后铸新）
+      description: |
+        0.9.1 · #593：owner 的**重置 / 重新生成**入口 —— 「智能体的 key 丢了，人类
+        owner 像重置密码一样给原身份重新生成 key」。**不需要旧 key / 旧 secret / token**；
+        请求体带 `key` / `token` / `old_key` 等字段 ⇒ 400 `unknown_body_field`。
+
+        成功效果：该 `agentUid` 名下**所有 active 的 `agent_keys` 行**置 `revoked`
+        （不区分 `aud` / `label`；包括 enrollment bootstrap、换票短票与其它长期 key），
+        然后插入一把新的 `aud=shepherd-kernel-api`、`ttl_seconds=None` 的 key。
+        `uid` / owner / status / grants / `revision` 不变，`credential_revision += 1`。
+
+        - **调用者与判据顺序**：与 `POST /v1/agents/{agentUid}/keys` 完全相同、错误码
+          相同（human 本人 → 请求体 → active 绑定 → owner → active agent → 服务）。
+        - **跨库顺序（无分布式事务，fail-safe）**：先 `identity.db` 单事务抬凭据纪元
+          （提交后旧凭据立即 `authz_stale`），再 `flow.db` 一笔 `BEGIN IMMEDIATE`
+          撤销旧 key + 铸新 key。任何一步失败旧 key 都不可用；owner 再调一次即可恢复
+          （已提交的纪元不会回退）。
+        - **无 active key 时也成功**（撤销 0 行，仍铸一把新 key）；连续 rotate 只有最后
+          一把有效；响应丢失后重试也能恢复 —— 不会把 owner 锁死。
+        - **响应 200**：`{"key": "<一次性明文>", "expires_at_ms": null}`；
+          `Cache-Control: no-store`。
+      parameters:
+        - $ref: "#/components/parameters/AgentUid"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CreateAgentKeyRequest"}
+      responses:
+        "200":
+          description: 已重置（一次性明文；no-store）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentKeySecret"}
+        "400":
+          description: 请求体形状不对（invalid_argument：unknown_body_field / label_not_string / label_too_long）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 非 active human 本人（forbidden / kind_not_human）、不是当前 owner（not_owner）、目标身份已停用（account_disabled）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          description: 没有 active 归属绑定 / 目标不是 agent（agent_not_bound）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: 并发改绑（revision_conflict；本笔未抬纪元，可重试）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "500":
+          description: 业务库不可写（internal_error；details.reason=flow_db_unavailable）或存储失败
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
   /v1/agent-ownership/requests/{requestId}:
     get:
       tags: [ownership]
@@ -9701,6 +9831,39 @@ components:
           maxLength: 512
           default: ""
           description: 可选；trim 后 ≤512 字符（非字符串 ⇒ framework_not_string；超长 ⇒ framework_too_long）
+
+    CreateAgentKeyRequest:
+      type: object
+      additionalProperties: false
+      description: |
+        0.9.1 · #593 · 两个 owner key 端点（`POST /v1/agents/{agentUid}/keys` 与
+        `.../keys/rotate`）的请求体（严格白名单，整体可省略）。只接受 `label`；
+        任何其它字段（`ttl_seconds` / `owner_uid` / `aud` / `expires_at_ms` /
+        `key` / `token` / `old_key` …）⇒ 400 `invalid_argument` /
+        `details.reason=unknown_body_field`。有效期恒为不过期、受众由服务端给、
+        owner 只来自凭据；重置端点**不需要**任何旧 key 材料。
+      properties:
+        label:
+          type: string
+          maxLength: 128
+          default: ""
+          description: 可选机器标识（只落 `agent_keys.label`）；trim 后 ≤128（非字符串 ⇒ label_not_string；超长 ⇒ label_too_long）
+
+    AgentKeySecret:
+      type: object
+      additionalProperties: false
+      required: [key, expires_at_ms]
+      description: |
+        0.9.1 · #593 · owner key 端点的一次性响应体。`key` 明文**只出现在本次响应**
+        （`Cache-Control: no-store`）：库里只落 `key_hash`，不写日志 / 事件 / 审计摘要。
+        `expires_at_ms` 恒为 `null`（长期 key，不过期）；键恒定存在。
+      properties:
+        key:
+          type: string
+          description: 一次性明文凭据（`shepk_…`）
+        expires_at_ms:
+          type: [integer, "null"]
+          description: 恒为 null —— 两个端点的 key 都不过期（`ttl_seconds=None`）
 
     IdentityProjection:
       type: object
