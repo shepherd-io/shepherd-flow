@@ -637,6 +637,14 @@ async def test_checker_sees_compressed_context_without_false_alarm(tmp_path, mon
     # 压缩批次台账落账（规则 B 的合法裁剪证据）
     batches = audit.get_compression_batches("s-333")
     assert len(batches) >= 1
+    # 0.9.2 · #582：两个守恒计数与批次同一次落账（checker 有记录就一定有计数）
+    assert "dropped_tool_calls" in batches[0]
+    assert "accounted_tool_calls" in batches[0]
+    accounting_rows = [
+        r for r in rows if r["check_type"] == "in_turn_tool_accounting"
+    ]
+    assert accounting_rows, "每请求都落 in_turn_tool_accounting 行"
+    assert all(r["status"] == "ok" for r in accounting_rows)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -1339,5 +1347,8 @@ async def test_ledger_only_batch_skips_summary_llm_and_exposes_counts():
     assert batch.dropped_tool_calls == 2 and batch.accounted_tool_calls == 2
     assert batch.summary == "", "账本批次的 summary 如实为空（无文本摘要）"
     assert audit.batches and audit.decisions
+    # 0.9.2 · #582：批次的守恒计数随落账一起写入（checker 据此判等）
+    assert audit.batches[-1]["dropped_tool_calls"] == 2
+    assert audit.batches[-1]["accounted_tool_calls"] == 2
     assert audit.decisions[-1]["summary"].startswith("Turn 1: in-loop compression #1")
 

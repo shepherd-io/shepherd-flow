@@ -446,6 +446,172 @@ def check_turn_step_pairing(
     )
 
 
+# ── 当前回合工具调用守恒（0.9.2 · #582）──────────────────
+#
+# #582 的现场：单个用户回合里 86 次工具调用被压缩裁掉 80 次，剩下的 6 对仍
+# 配对完整，于是 ``turn_step_pairing`` 给的是**假绿**（它只数剩余 messages 里
+# 的 call/result 配对，看不见「已经消失的 80 次」）。0.9.2 用确定性**动作账本**
+# （``context.compressor.build_in_turn_action_ledger``）逐条记录被裁的回合内调用，
+# 并在这里加一道**独立**不变量：被裁的回合内调用必须在账本里有交代。
+#
+# 本校验**不改** ``turn_step_pairing`` 的原职责（它继续只看 messages 内的配对）。
+
+#: 动作账本区块的稳定标记（必须在 system 提示里找到它）。
+#: 唯一真源是 ``shepherd.context.compressor.ACTION_LEDGER_HEADER``；comparator 是
+#: 纯函数模块，而 compressor 反向依赖本模块的 ``normalize_content``，所以这里只
+#: 保留标题的稳定标记子串（不整段复写）；两者一致由单测钉住。
+ACTION_LEDGER_MARKER = "本轮已执行动作 · Current-turn action ledger"
+
+#: 历史摘要区块的稳定标记（用于判断「本次请求是否真的带着压缩产物」）。
+#: 与 ``shepherd.core.loop._HISTORY_SUMMARY_HEADER`` 同一字面量。
+HISTORY_SUMMARY_MARKER = "## 历史摘要 · History summary"
+
+#: 校验 detail 里的两个 mismatch 标识（对外契约，勿改字面量）。
+IN_TURN_DROPPED_KIND = "in_turn_tool_history_dropped"
+IN_TURN_LEDGER_MISSING_KIND = "in_turn_ledger_missing"
+
+
+def _batch_count(value: Any) -> int:
+    """把批次计数归一成非负整数（缺列 / NULL / 脏值 ⇒ 0）· Non-negative int."""
+    if value is None or isinstance(value, bool):
+        return int(value) if isinstance(value, bool) else 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def check_in_turn_tool_accounting(
+    compression_batches: list[dict[str, Any]] | None,
+    *,
+    system_prompt: str | None = None,
+    current_compression_id: str | None = None,
+) -> CheckResult:
+    """当前回合工具调用守恒：被裁的回合内调用必须在动作账本里有交代。
+
+    纯函数，不触碰 DB。判定（0.9.2 · #582 设计 §3.5）：
+
+    1. 批次 ``dropped_tool_calls > 0`` 且 ``accounted_tool_calls < dropped_tool_calls``
+       ⇒ ``mismatch``，mismatch kind / detail 标识 ``in_turn_tool_history_dropped``
+       （回合内动作被裁却没进账本 = #582 的病根，不许再假绿）。**所有批次**（含
+       旧 run 的旧批次）都照查计数守恒。
+    2. **当前批次**有回合内丢弃、但本次请求的 system 提示里找不到动作账本区块
+       标记（:data:`ACTION_LEDGER_MARKER`）⇒ ``mismatch``，标识
+       ``in_turn_ledger_missing``。「当前批次」由 ``current_compression_id``
+       （本次 run 的 ``ctx.compression`` 的 ``compression_id``）指定：账本只活在
+       当前 run（设计 §9.3），只有**当前批次** ``dropped_tool_calls > 0`` 时才
+       要求账本标记 —— 旧批次留在 ``compression_batches`` 里（跨 run 累积），
+       拿它要求当前 run 的账本标记会在「run A 回合内压缩 + run B 纯历史压缩」
+       时常驻误报（run B 的新批次 dropped=0，当前 run 根本没有账本）。
+       ``current_compression_id=None``（调用方未声明当前批次，历史调用形态）⇒
+       沿用「任一 in-turn 批次都算当前批次」的旧口径；``""``（本次 run 没有
+       压缩批次）⇒ 不判账本缺失。判定同样要求该请求**确实带着压缩产物**
+       （system 提示里有历史摘要区块或动作账本区块）；``system_prompt=None``
+       （调用方没传）不判账本区块。
+    3. ``dropped_tool_calls = 0`` 的纯历史批次、以及旧审计行（缺列 ⇒ 按 0）不新增
+       告警 —— forward-compatible。
+    """
+    batches = [b for b in (compression_batches or []) if isinstance(b, dict)]
+    in_turn: list[tuple[dict[str, Any], int, int]] = []
+    for batch in batches:
+        dropped = _batch_count(batch.get("dropped_tool_calls"))
+        if dropped <= 0:
+            continue  # 纯历史批次 / 旧审计行（缺列按 0）→ 不新增告警
+        accounted = _batch_count(batch.get("accounted_tool_calls"))
+        in_turn.append((batch, dropped, accounted))
+
+    if not in_turn:
+        return CheckResult(
+            check_type="in_turn_tool_accounting",
+            status="ok",
+            detail=(
+                f"无回合内工具调用被裁（{len(batches)} 个批次均为纯历史 / 缺列按 0）"
+            ),
+        )
+
+    total_dropped = sum(d for _b, d, _a in in_turn)
+    total_accounted = sum(a for _b, _d, a in in_turn)
+    mismatches: list[dict[str, Any]] = []
+
+    # ── 检查 1：计数守恒（被裁的回合内调用 ≤ 实际入账条目）──
+    for batch, dropped, accounted in in_turn:
+        if accounted < dropped:
+            mismatches.append({
+                "kind": IN_TURN_DROPPED_KIND,
+                "compression_id": batch.get("compression_id", ""),
+                "turn_range": batch.get("turn_range", ""),
+                "dropped_tool_calls": dropped,
+                "accounted_tool_calls": accounted,
+                "missing": dropped - accounted,
+            })
+
+    # ── 检查 2：**当前批次**的账本区块必须出现在本次请求的 system 提示里 ──
+    # 当前批次范围：明确给了 current_compression_id ⇒ 只认它；None（历史调用
+    # 形态）⇒ 沿用旧口径（任一 in-turn 批次都算当前批次）。
+    if current_compression_id is None:
+        current_scope = list(in_turn)
+    else:
+        current_id = str(current_compression_id)
+        current_scope = [
+            item for item in in_turn
+            if str(item[0].get("compression_id") or "") == current_id
+        ]
+    scope_dropped = sum(d for _b, d, _a in current_scope)
+    scope_accounted = sum(a for _b, _d, a in current_scope)
+
+    prompt = system_prompt or ""
+    ledger_present = ACTION_LEDGER_MARKER in prompt
+    compression_injected = ledger_present or (HISTORY_SUMMARY_MARKER in prompt)
+    ledger_missing = False
+    if (
+        system_prompt is not None
+        and not ledger_present
+        and compression_injected
+        and current_scope
+    ):
+        ledger_missing = True
+        mismatches.append({
+            "kind": IN_TURN_LEDGER_MISSING_KIND,
+            "compression_id": str(
+                current_scope[0][0].get("compression_id", "") or ""
+            ),
+            "dropped_tool_calls": scope_dropped,
+            "accounted_tool_calls": scope_accounted,
+            "batches": len(current_scope),
+            "system_prompt_has_summary": HISTORY_SUMMARY_MARKER in prompt,
+        })
+
+    if mismatches:
+        kinds = sorted({m["kind"] for m in mismatches})
+        parts: list[str] = []
+        if any(m["kind"] == IN_TURN_DROPPED_KIND for m in mismatches):
+            parts.append(
+                f"{IN_TURN_DROPPED_KIND}: 回合内被裁 {total_dropped} 次工具调用，"
+                f"动作账本只交代 {total_accounted} 条"
+            )
+        if ledger_missing:
+            parts.append(
+                f"{IN_TURN_LEDGER_MISSING_KIND}: system 提示缺少动作账本区块标记"
+                f"「{ACTION_LEDGER_MARKER}」（当前批次回合内被裁 {scope_dropped} 次）"
+            )
+        return CheckResult(
+            check_type="in_turn_tool_accounting",
+            status="mismatch",
+            detail=f"{'；'.join(parts)} [{', '.join(kinds)}]",
+            mismatches=mismatches,
+        )
+
+    return CheckResult(
+        check_type="in_turn_tool_accounting",
+        status="ok",
+        detail=(
+            f"回合内被裁 {total_dropped} 次工具调用全部入账"
+            f"（accounted={total_accounted}，"
+            f"{'账本区块可见' if ledger_present else '当前批次无需账本区块'}）"
+        ),
+    )
+
+
 # ── 规则 C：反向完备性（可选）────────────────────────────
 
 def check_rule_c(
@@ -516,8 +682,23 @@ def run_all_checks(
     protected_recent_turns: int = 5,
     enable_rule_c: bool = True,
     enable_turn_step_pairing: bool = True,
+    system_prompt: str | None = None,
+    enable_in_turn_tool_accounting: bool = True,
+    current_compression_id: str | None = None,
 ) -> list[CheckResult]:
-    """运行规则 A + B（+ 可选 C / Turn-Step 配对），返回全部结果。"""
+    """运行规则 A + B（+ 可选 C / Turn-Step 配对 / 回合内动作账本守恒）。
+
+    Args:
+        system_prompt: 本次请求的 system 提示全文 —— 供
+            :func:`check_in_turn_tool_accounting` 判定「动作账本区块是否可见」。
+            必须传原文，不能只靠 ``summary_preview`` 的截断文本（设计 §3.5）。
+        enable_in_turn_tool_accounting: 是否启用 0.9.2 · #582 的回合内工具调用
+            守恒校验（默认开；与 ``turn_step_pairing`` 是两个独立职责）。
+        current_compression_id: 本次 run 的当前压缩批次 id（``ctx.compression``
+            的 ``compression_id``）—— 供 :func:`check_in_turn_tool_accounting`
+            判定「是不是当前批次」；``None`` 表示调用方未声明（历史口径：任一
+            in-turn 批次都算当前批次），``""`` 表示本次 run 没有压缩批次。
+    """
     results = [
         check_rule_a(
             model_messages,
@@ -541,6 +722,14 @@ def run_all_checks(
         )
     if enable_turn_step_pairing:
         results.append(check_turn_step_pairing(model_messages))
+    if enable_in_turn_tool_accounting:
+        results.append(
+            check_in_turn_tool_accounting(
+                compression_batches or [],
+                system_prompt=system_prompt,
+                current_compression_id=current_compression_id,
+            )
+        )
     return results
 
 

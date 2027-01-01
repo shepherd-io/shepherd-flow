@@ -19,6 +19,21 @@ import time
 from typing import Any, Optional
 
 
+def _non_negative_int(value: Any) -> int:
+    """把计数值归一成「非负整数」（None / 非法 / 负数 ⇒ 0）· Non-negative int.
+
+    0.9.2 · #582 的两个守恒计数（``dropped_tool_calls`` / ``accounted_tool_calls``）
+    只接受非负整数：旧行（缺列 / NULL）、老调用方（不传）一律归 0 = 纯历史批次，
+    checker 不会因缺列或脏值误报。
+    """
+    if value is None or isinstance(value, bool):
+        return int(value) if isinstance(value, bool) else 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 class AuditLogger:
     """SQLite-backed three-tier audit logger.
 
@@ -119,12 +134,21 @@ class AuditLogger:
 
             -- Compression batch ledger — 压缩批次记录（规则 B 校验依据）
             -- 每次压缩发生 1 条：turn_range + compression_id 证明被裁剪轮次确实被摘要化
+            --
+            -- 0.9.2 · #582 新增两列（checker 的 ``in_turn_tool_accounting`` 守恒依据）：
+            --   dropped_tool_calls   = 本批次被裁掉的**回合内** tool_use 数量
+            --   accounted_tool_calls = 实际写入动作账本的条目数量
+            -- 老库（无这两列）走 :meth:`_self_heal_compression_batch_columns` 的
+            -- 幂等 ``ALTER TABLE ADD COLUMN`` 补列；旧行按 0 处理（纯历史批次）。
+            -- 不占 flow / runtime 迁移号：audit.db 一直用自愈 DDL。
             CREATE TABLE IF NOT EXISTS compression_batches (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL DEFAULT '',
                 compression_id TEXT NOT NULL DEFAULT '',
                 turn_range TEXT DEFAULT '',
                 summary_preview TEXT DEFAULT '',
+                dropped_tool_calls INTEGER NOT NULL DEFAULT 0,
+                accounted_tool_calls INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_compression_batches_session
@@ -154,8 +178,32 @@ class AuditLogger:
             CREATE INDEX IF NOT EXISTS idx_hook_audit_hook
                 ON hook_audit(hook_id, created_at);
         """)
+        self._self_heal_compression_batch_columns(conn)
         conn.commit()
         conn.close()
+
+    def _self_heal_compression_batch_columns(self, conn: sqlite3.Connection) -> None:
+        """老库自愈：``compression_batches`` 补 0.9.2 的两个守恒计数列（幂等）.
+
+        audit.db 不用迁移号，一律「建表带列 + ``PRAGMA table_info`` 检测后
+        ``ALTER TABLE ADD COLUMN``」。带 ``DEFAULT 0`` ⇒ 旧行自动视为
+        「没有回合内丢弃」的纯历史批次，checker 不会因缺列误报
+        （0.9.2 · #582）。
+        """
+        columns = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(compression_batches)").fetchall()
+        }
+        if "dropped_tool_calls" not in columns:
+            conn.execute(
+                "ALTER TABLE compression_batches "
+                "ADD COLUMN dropped_tool_calls INTEGER NOT NULL DEFAULT 0"
+            )
+        if "accounted_tool_calls" not in columns:
+            conn.execute(
+                "ALTER TABLE compression_batches "
+                "ADD COLUMN accounted_tool_calls INTEGER NOT NULL DEFAULT 0"
+            )
 
     # ── Tier 1: Security Audit ───────────────────────────────────────
 
@@ -469,18 +517,30 @@ class AuditLogger:
         compression_id: str = "",
         turn_range: str = "",
         summary_preview: str = "",
+        dropped_tool_calls: int = 0,
+        accounted_tool_calls: int = 0,
     ) -> int:
-        """Record a compression batch (ledger for Rule B)."""
+        """Record a compression batch (ledger for Rule B + 0.9.2 ledger accounting).
+
+        Args:
+            dropped_tool_calls: 本批次被裁掉的**回合内** tool_use 数量
+                （纯历史批次为 0）。负数 / 非整数按 0 处理。
+            accounted_tool_calls: 实际写入动作账本的条目数量（与 dropped 一一
+                对应才算守恒；checker 的 ``in_turn_tool_accounting`` 用它判等）。
+        """
         conn = sqlite3.connect(self.db_path)
         cursor = conn.execute(
             """INSERT INTO compression_batches
-               (session_id, compression_id, turn_range, summary_preview, created_at)
-               VALUES (?, ?, ?, ?, ?)""",
+               (session_id, compression_id, turn_range, summary_preview,
+                dropped_tool_calls, accounted_tool_calls, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 session_id,
                 compression_id,
                 turn_range,
                 summary_preview[:500] if summary_preview else "",
+                _non_negative_int(dropped_tool_calls),
+                _non_negative_int(accounted_tool_calls),
                 time.time(),
             ),
         )
@@ -492,7 +552,11 @@ class AuditLogger:
     def get_compression_batches(
         self, session_id: str = "", limit: int = 100
     ) -> list[dict]:
-        """Get compression batch ledger records (oldest first)."""
+        """Get compression batch ledger records (oldest first).
+
+        旧行缺 ``dropped_tool_calls`` / ``accounted_tool_calls`` 时按 0 返回
+        （forward-compatible：0.9.1 及更早的审计行 = 纯历史批次，不告警）。
+        """
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         if session_id:
@@ -508,7 +572,13 @@ class AuditLogger:
                 (limit,),
             ).fetchall()
         conn.close()
-        return [dict(r) for r in rows]
+        out: list[dict] = []
+        for r in rows:
+            row = dict(r)
+            for col in ("dropped_tool_calls", "accounted_tool_calls"):
+                row[col] = _non_negative_int(row.get(col))
+            out.append(row)
+        return out
 
     # ── Hook audit (kernel pre/post tool hooks) ───────────────────────
 
