@@ -118,7 +118,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 );
 
 -- 触发器：与 memory_archive_fts（015）同款写法，另补 au（UPDATE 先删旧值再插新值，
--- 否则改过的 predicate / object / keywords 会留下陈旧索引项）
+-- 否则改过的 predicate / object / keywords 会留下陈旧索引项）。
+-- au 只随可索引列变化重建：last_accessed / trust_score / confidence 等非索引列的 UPDATE
+-- （memory_search 的使用计量、decay、feedback）不再触发 FTS delete+insert。
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
     INSERT INTO memories_fts(rowid, predicate, object, keywords, category, agent_profile)
     VALUES (new.id, new.predicate, new.object, new.keywords, new.category, new.agent_profile);
@@ -129,7 +131,7 @@ CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
     VALUES ('delete', old.id, old.predicate, old.object, old.keywords, old.category, old.agent_profile);
 END;
 
-CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF predicate, object, keywords, category, agent_profile ON memories BEGIN
     INSERT INTO memories_fts(memories_fts, rowid, predicate, object, keywords, category, agent_profile)
     VALUES ('delete', old.id, old.predicate, old.object, old.keywords, old.category, old.agent_profile);
     INSERT INTO memories_fts(rowid, predicate, object, keywords, category, agent_profile)

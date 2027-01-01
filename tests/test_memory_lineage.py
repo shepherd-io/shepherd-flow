@@ -381,6 +381,14 @@ async def test_single_child_failure_does_not_block_others(backend, db_path, monk
 
 
 async def test_cascade_error_does_not_break_parent_archive(backend, db_path, monkeypatch):
+    """级联整体异常：主归档照常提交，但级联错误**可观测**（不再吞成 ``None``）。
+
+    ⚠️ 契约变更（0.9.3 快修）：旧行为是级联抛异常时 ``archive_to_external`` 返回
+    ``None`` —— 与「这条路根本不触发级联（``decay_bottom`` 等）」长得一模一样，
+    调用方（``sweep_expired`` / ``remember``）分不清「没级联」和「级联炸了」。
+    现在返回带 ``errors`` 的 ``LineageCascadeResult``；「级联失败不阻塞主归档」的
+    语义不变（父行照旧已归档、子行原样 active）。
+    """
     obs = await _add(backend, predicate="deploy.step", obj="a")
     pattern = await _add_pattern(backend)
     await backend.add_memory_link(pattern, obs, "derived_from")
@@ -390,7 +398,11 @@ async def test_cascade_error_does_not_break_parent_archive(backend, db_path, mon
 
     monkeypatch.setattr(lineage_mod, "cascade_from_parent", boom)
     result = await backend.archive_to_external(obs, "expired")
-    assert result is None, "级联异常只 warning，不影响已提交的归档"
+    assert isinstance(result, LineageCascadeResult), "级联异常必须可观测，不得返回 None"
+    assert result.archived == 0 and result.archived_ids == []
+    assert len(result.errors) == 1
+    assert "cascade expired failed" in result.errors[0]
+    assert "cascade exploded" in result.errors[0]
     assert [c["archived_reason"] for c in _archive_rows(db_path, obs)] == ["expired"]
     assert _rows(db_path, "SELECT status FROM memories WHERE id = ?", (pattern,)) == [
         {"status": "active"},
