@@ -656,6 +656,87 @@ class StatusReporter(ABC):
         pct = (tokens / budget * 100) if budget > 0 else 0
         self.emit("info", self.locales.t("gateway.context_ready", tokens=tokens, pct=pct))
 
+    def context_compressed(
+        self,
+        *,
+        compression_id: str = "",
+        before_tokens: int = 0,
+        after_tokens: int = 0,
+        dropped_messages: int = 0,
+        dropped_tool_calls: int = 0,
+        accounted_tool_calls: int = 0,
+        ledger_entries: int = 0,
+        turn_range: str = "",
+    ) -> bool:
+        """用户可见的「上下文已压缩」提示（0.9.2 · #601）· Compression notice.
+
+        只在 in-loop 压缩**确认应用**后发（``core/loop.py`` 的
+        ``_InLoopCompressor`` 确认应用分支，与 ``_record_batch`` 同点）；每次成功
+        压缩批次**恰好一条**。
+
+        内容 = **结构化计数**（批次 id / 压缩前后估算词元 / 被裁消息数 / 被裁回合
+        内工具调用数 / 账本条目数 / 轮次范围）—— 绝不带摘要正文、动作账本正文、
+        工具参数或结果原文，也不含密钥：这是给人看的进度信号，不是上下文转储。
+
+        通道口径（设计 §3.7）：
+
+        * 飞书（:class:`FeishuStatusReporter` 覆写）：``emit(...,
+          framework_event=True)`` ⇒ 走既有统一投递层（``kind=framework_event``
+          ⇒ post+md，可见、不受节流、不占模型 ``messages``）；无会话 / 无适配器 /
+          A2A 回合 / 牧笛回合 ⇒ no-op；
+        * CLI / journald（本基类）：普通状态行（``level="gateway"``）；
+        * 牧笛 / null / 不支持该能力的通道：no-op（**不回落**成模型消息 ——
+          no-op 就是 no-op，绝不把提示塞进对话）。
+
+        Returns:
+            ``True`` = 已交给报告器出口（不代表平台一定送达）；``False`` = 本通道
+            没发（无人类受众 / 不支持该能力，no-op）。
+        """
+        self.emit(
+            "gateway",
+            self._context_compressed_text(
+                compression_id=compression_id,
+                before_tokens=before_tokens,
+                after_tokens=after_tokens,
+                dropped_messages=dropped_messages,
+                dropped_tool_calls=dropped_tool_calls,
+                accounted_tool_calls=accounted_tool_calls,
+                ledger_entries=ledger_entries,
+                turn_range=turn_range,
+            ),
+            framework_event=True,
+        )
+        return True
+
+    def _context_compressed_text(
+        self,
+        *,
+        compression_id: str = "",
+        before_tokens: int = 0,
+        after_tokens: int = 0,
+        dropped_messages: int = 0,
+        dropped_tool_calls: int = 0,
+        accounted_tool_calls: int = 0,
+        ledger_entries: int = 0,
+        turn_range: str = "",
+    ) -> str:
+        """渲染压缩提示正文（只含结构化计数）· Render the notice text.
+
+        文案唯一真源是 ``locales/*.yaml`` 的 ``gateway.context_compressed``；
+        空字段按 ``"-"`` 呈现（不发明数字）。
+        """
+        return self.locales.t(
+            "gateway.context_compressed",
+            compression_id=str(compression_id or "-"),
+            before_tokens=int(before_tokens or 0),
+            after_tokens=int(after_tokens or 0),
+            dropped_messages=int(dropped_messages or 0),
+            dropped_tool_calls=int(dropped_tool_calls or 0),
+            accounted_tool_calls=int(accounted_tool_calls or 0),
+            ledger_entries=int(ledger_entries or 0),
+            turn_range=str(turn_range or "-"),
+        )
+
     def memory_injected(self, user_count: int, agent_count: int) -> None:
         self.emit("memory", self.locales.t("memory.injected", user_count=user_count, agent_count=agent_count))
 
@@ -1486,6 +1567,31 @@ class FeishuStatusReporter(StatusReporter):
                 flush=True,
             )
         return True
+
+    def context_compressed(self, **kwargs: Any) -> bool:
+        """飞书：压缩提示走**框架事件**（post+md）· Feishu compression notice.
+
+        （0.9.2 · #601）与 :meth:`turn_failed` 同一套闸门口径：
+
+        - 没会话 / 没适配器 ⇒ 不发（``False``）；
+        - **牧笛回合**（``platform == "flute"`` 或 ``chat_id`` 带 ``flute:``）：
+          人类在牧笛那一侧，本提示在牧笛没有形态 ⇒ no-op；
+        - **A2A 回合**（对端是另一个智能体，issue #107）：没有人类观众 ⇒ no-op。
+
+        发得出去 ⇒ ``emit(level="gateway", framework_event=True)`` —— 走既有
+        统一投递层（``kind=framework_event`` ⇒ post+md，不受 ``show_tools`` 与节流
+        窗口影响，**不占模型 messages**）。任何情形都**不回落**成模型消息。
+        """
+        chat_id = self._current_chat_id()
+        if not chat_id or not self.adapter:
+            return False
+        if current_turn_origin().platform == "flute" or chat_id.startswith("flute:"):
+            return False
+        if self._a2a_gate("context_compressed"):
+            return False
+        # 文案渲染 + ``emit(level="gateway", framework_event=True)`` 复用基类
+        # （emit 走本类的重写 ⇒ 框架事件分支：封组 → 统一投递层 post+md）。
+        return super().context_compressed(**kwargs)
 
     def turn_failed(self, error: BaseException) -> bool:
         """失败回合的系统提示 —— **飞书单一 owner**（GitHub #555）.
@@ -2370,6 +2476,14 @@ class FluteStatusReporter(StatusReporter):
 
     # ── 过程面出口 · Process-lane egress ──────────
 
+    def context_compressed(self, **kwargs: Any) -> bool:
+        """牧笛通道**没有**压缩提示的形态 ⇒ no-op（0.9.2 · #601）.
+
+        牧笛的过程面只有「工具进度事件」一条：硬塞会把一条状态提示伪装成工具行；
+        更不得回落成模型消息。返回 ``False``（本通道没发）。
+        """
+        return False
+
     def emit(self, level: str, message: str, **kwargs: Any) -> None:
         """只认 ``tool`` 这一层 · Only the tool lane exists on Flute.
 
@@ -2611,6 +2725,10 @@ class NullStatusReporter(StatusReporter):
 
     def __init__(self, locale: str = "en"):
         super().__init__(locale=locale)
+
+    def context_compressed(self, **kwargs: Any) -> bool:
+        """静默报告器 ⇒ 一律 no-op（0.9.2 · #601）."""
+        return False
 
     def emit(self, level: str, message: str, **kwargs: Any) -> None:
         pass

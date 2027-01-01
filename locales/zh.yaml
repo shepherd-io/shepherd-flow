@@ -24,6 +24,14 @@ gateway:
   message_received: "收到消息: {preview}"
   routing_to: "路由到: {profile}"
   context_ready: "上下文就绪: {tokens} 词元 ({pct}% 预算)"
+  # ── 用户可见的压缩提示（0.9.2 · #601）· User-visible compression notice ──
+  # 只带**结构化计数**（批次 id / 前后估算词元 / 计数字段 / 轮次范围）——
+  # **绝不**带摘要正文、动作账本正文、工具参数或结果原文（设计 §3.7）。
+  # 通道：飞书 = 框架事件（投递层 post+md，不走工具进度、不占 messages）；
+  # CLI / journald = 状态行；无人类受众 / 不支持的通道 = no-op。
+  # 代码：gateway/status.py::StatusReporter.context_compressed（发出点 = core/loop.py
+  # _InLoopCompressor 确认应用分支，与 _record_batch 同点）
+  context_compressed: "🗜️ 上下文已压缩\n- 批次：{compression_id}\n- 估算词元：{before_tokens} → {after_tokens}\n- 被裁消息：{dropped_messages} 条\n- 本轮工具调用：被裁 {dropped_tool_calls} 次，入账 {accounted_tool_calls} 条（动作账本累计 {ledger_entries} 条）\n- 轮次范围：{turn_range}"
   # ── 启动就绪播报 · Startup readiness notice ───────────────────────────
   # 🔴 语义是「**网关已就绪**」（平台已连上），不是「进程已拉起」：
   #    主路径由网关自己在就绪后发，兜底脚本只负责超时告警。
