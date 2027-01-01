@@ -11,4 +11,5 @@
   4. **尾部 token 预算封顶**：保护窗口额外受 `2.5% × context_length`（10K–25K）预算约束；最后一条消息所在轮次永远保留。
   5. **摘要注入 system 提示**：多次压缩合并旧摘要，不追加到 messages；`context_overflow` 记为 `interrupt_reason` 而非 `completed`。
 - **Consequences**：摘要不再被巨型工具输出撑爆，且评估口径回到人类意图与 AI 结论；长工具 run 能在进入溢出闸前压缩。代价：纯工具回合默认摘要信息很少（只保留工具轮次的结构与尾部窗口），工具过程细节依赖 messages 裁剪与 `turn_journal`；工具回合不占 `protect_last_n` 名额，因此保护量按有效对话消息计算，与旧版“每条消息都计数”的直觉不同。
-- **Related**：[配置](../design/configuration.md) `context.compression`、`src/shepherd/context/compressor.py`、`src/shepherd/context/builder.py`、`src/shepherd/core/loop.py`、`tests/test_in_loop_compression.py`、GitHub #333
+- **Related**：[配置](../design/configuration.md) `context.compression`、`src/shepherd/context/compressor.py`、`src/shepherd/context/builder.py`、`src/shepherd/core/loop.py`、`tests/test_in_loop_compression.py`、GitHub #333、[ADR-A113](ADR-A113-in-turn-compression-action-ledger.md)（0.9.2 回合内动作账本）
+- **补记（0.9.2 · [ADR-A113](ADR-A113-in-turn-compression-action-ledger.md)，交叉引用，不改本文件结论）**：本文件的「摘要只读 `text`、工具消息不参与摘要」继续**只适用于早期历史轮次**。当前用户回合里被裁掉的工具轮次**不靠文本摘要器**记录，改由确定性的**动作账本**逐条入账（tool name / 关键参数摘要 / ok-error-missing / 短结果摘要，脱敏、按 `tool_use_id` 去重保序），以独立区块注入 system 提示尾段，并由 checker 的 `in_turn_tool_accounting` 计数守恒校验；账本是动作元数据投影，不是把 `tool_use` 入参 / `tool_result` 正文送进摘要模型，本文件第 1 条的限制仍然成立。工具为主的历史轮次摘要信息少这条既有代价同样不变（覆盖缺口见 ADR-A113 后续评估）。
