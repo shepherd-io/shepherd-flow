@@ -71,6 +71,7 @@ from typing import Any, Self
 
 from . import identity
 from .identity_store import (
+    Identity,
     IdentityStore,
     IdentityStoreError,
     _now,
@@ -106,6 +107,8 @@ EVENT_ACTIONS = (
     "revoke",
     "grant",
     "regrant",
+    # 0.9.1 · #593：人类 owner 直接开通（HTTP provisioning）——没有 request/confirm。
+    "provision",
 )
 
 #: 以智能体身份（self）可选的全部授权（12 项）。
@@ -1119,6 +1122,76 @@ class OwnershipStore:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+    # ── 开通（HTTP provisioning，0.9.1 · #593）────────────────────
+
+    def provision_agent(
+        self,
+        owner_uid: str,
+        *,
+        display_name: str = "",
+        framework: str = "",
+    ) -> tuple[Identity, Ownership]:
+        """人类 owner 直接开通一个 agent 身份 · Provision a new agent identity.
+
+        同一个 ``identity.db`` 事务（``IdentityStore.transaction``，``BEGIN IMMEDIATE``）
+        里写四件事，任一步失败整笔回滚（不留无绑定 agent）：
+
+        1. ``identities``：``kind='agent'``；uid 由内核 ``mint_uid()`` 铸造（不接受指定）。
+        2. ``agent_ownership``：active、``owner_uid=owner_uid``、``revision=1``、
+           ``credential_revision=1``。
+        3. ``agent_permission_grants``：默认 self 七项（``DEFAULT_SELF_GRANTS``；
+           **不**加 ``owner:delegate``），``granted_by=owner_uid``。
+        4. ``agent_ownership_events``：``action='provision'``、actor human=``owner_uid``、
+           ``request_id=''``、``revision=1``、``reason=_scope_summary(grants)``。
+
+        不建 Flute / ``account_bindings`` / 凭据（长期 key 走 M3 的 owner key 端点）。
+
+        Returns:
+            ``(identity, ownership)``：新建的身份行与 active 绑定。
+
+        Raises:
+            OwnershipError: ``invalid_uid``（``owner_uid`` 形状不合格）。
+            IdentityStoreError: 身份行写不进去（字段超长 / 存储错误）—— 整笔已回滚。
+        """
+        owner = _uid(owner_uid, "owner_uid")
+        with self.store.transaction() as conn:
+            identity_row = self.store.create_identity(
+                kind="agent",
+                uid=None,
+                display_name=display_name,
+                framework=framework,
+            )
+            now = _now()
+            conn.execute(
+                "INSERT INTO agent_ownership"
+                " (agent_uid, owner_uid, status, revision, credential_revision,"
+                "  created_at, confirmed_at, revoked_at, updated_at)"
+                " VALUES (?, ?, 'active', 1, 1, ?, ?, '', ?)",
+                (identity_row.uid, owner, now, now, now),
+            )
+            grants = normalize_grants(DEFAULT_SELF_GRANTS)
+            _replace_grants(conn, identity_row.uid, grants, granted_by=owner, now=now)
+            _event(
+                conn,
+                agent_uid=identity_row.uid,
+                owner_uid=owner,
+                action="provision",
+                actor_uid=owner,
+                actor_kind="human",
+                request_id="",
+                revision=1,
+                reason=_scope_summary(grants),
+            )
+            binding = _ownership_row(conn, identity_row.uid)
+        assert binding is not None
+        logger.info(
+            "[ownership] 已开通 agent=%s owner=%s grants=%d",
+            identity_row.uid,
+            owner,
+            len(grants),
+        )
+        return identity_row, binding
 
     # ── 请求 / 确认 / 拒绝 ────────────────────────────────────────
 

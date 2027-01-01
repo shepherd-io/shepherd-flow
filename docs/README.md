@@ -82,7 +82,7 @@
 - [design/takeover.md](design/takeover.md) — 接管安全：租约过期 ≠ 进程停止（前置检查 `takeover_unconfirmed` / 静默窗口 / 工作区标识 / 服务端能力边界）
 - [design/release-gate.md](design/release-gate.md) — 门禁 fail-closed 细则：判不了 = 不放行（`check_error`）、三种「判不了」的处置、可观测性与 doctor F4
 - [contracts/release-gate.md](contracts/release-gate.md) — 门禁契约：release_gate / gate_token / 触发器兜底 / 代码托管钩子契约
-- [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，200 个操作；0.8.2 新增拒绝审计读面与 #511 策略克隆 / 存量 Issue 重绑操作；0.8.3 新增 #434 M1 late-verdicts 端点；0.9.0 无新增操作，仅 `info.version` → 0.9.0）
+- [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，201 个操作；0.8.2 新增拒绝审计读面与 #511 策略克隆 / 存量 Issue 重绑操作；0.8.3 新增 #434 M1 late-verdicts 端点；0.9.0 无新增操作，仅 `info.version` → 0.9.0；0.9.1 新增 `POST /v1/identities` 身份开通端点）
 - [contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql) — **历史基线（023）**：Issue 化重构前落地的核心层增量，表/列名已由运行时迁移改为 `issues` / `issue_id`；当前 schema 以 `flow/db.py::ensure_schema()` 为准
 - [contracts/release-gate-schema.sql](contracts/release-gate-schema.sql) — **历史基线（024）**：门禁层（`gate_policy` 空表时完全不生效），表/列名同上已 Issue 化
 - [api-deploy.md](api-deploy.md) — 部署只读接口：独立用户 + 只读 `flow.db` + 内网反代（权限台账 / `/ready` 排障 / 回滚）
@@ -146,7 +146,7 @@
 | [design/access-and-membership.md](design/access-and-membership.md) | `src/shepherd/flow/authz.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/db.py`、`src/shepherd/flow/commands.py`、`src/shepherd/identity_lookup.py` |
 | [design/agent-enrollment.md](design/agent-enrollment.md) | `src/shepherd/agent_enrollment.py`、`src/shepherd/identity_store.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/app.py`、`src/shepherd/api/errors.py` |
 | [design/email-invitations.md](design/email-invitations.md) | `src/shepherd/identity_invitations.py`、`src/shepherd/identity_store.py`、`src/shepherd/uid_res.py`、`src/shepherd/cli.py`、`src/shepherd/plugins/platforms/web/embed.py` |
-| [design/agent-ownership.md](design/agent-ownership.md) | `src/shepherd/identity_ownership.py`、`src/shepherd/identity_store.py`、`src/shepherd/identity_migration.py` |
+| [design/agent-ownership.md](design/agent-ownership.md) | `src/shepherd/identity_ownership.py`、`src/shepherd/identity_provisioning.py`、`src/shepherd/identity_store.py`、`src/shepherd/identity_migration.py` |
 | [design/mcp-access.md](design/mcp-access.md) | `src/shepherd/mcp/` |
 | [design/mcp-client.md](design/mcp-client.md) | `src/shepherd/mcp/client.py`、`src/shepherd/mcp/config.py`、`src/shepherd/mcp/errors.py`、`src/shepherd/mcp/oauth.py`、`src/shepherd/mcp/tool_registration.py` |
 | [design/identity-federation.md](design/identity-federation.md) | `src/shepherd/flow/flute_identity.py`、`src/shepherd/flow/credentials.py`、`src/shepherd/api/auth.py` |

@@ -256,7 +256,7 @@ paths:
           认证 / 被解析为身份的露面时刻（**5 分钟节流粒度，不代表在线**）；`null` 不区分
           「不可见」与「从未记录」（键恒定存在）。持 `identity:directory:read` 的调用方
           对 active 目标恒可见；停用目标为 `null`。不参与任何授权判定。
-        - 写方法（`POST` / `PUT` / `PATCH` / `DELETE /v1/identities`）⇒ 405（只读路由）。
+        - 写方法（`POST` 见下方 `post` 身份开通操作；`PUT` / `PATCH` / `DELETE /v1/identities`）⇒ 405（只读路由）。
       parameters:
         - name: kind
           in: query
@@ -278,6 +278,62 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403":
           description: 未持 identity:directory:read 的 app 能力标签（forbidden；details.reason=identity_directory_scope_required）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+    post:
+      tags: [ownership]
+      summary: 开通 agent 身份（仅 active human 本人；同一 identity.db 事务建身份 + active owner 绑定 + 默认 self 授权）
+      description: |
+        0.9.1 · #593：人类 owner 通过 HTTP 一次性开通一个智能体身份，并自动成为其
+        active owner（同一 `identity.db` 事务；没有 request→confirm 往返）。
+
+        - **调用者**：active human 本人 —— `who.kind != "human"` 或
+          `who.audit_actor_uid != who.uid`（人类带 `X-Shepherd-Acting-As: agent:<uid>`
+          的代理身份）⇒ 403 `forbidden` / `details.reason=kind_not_human`；
+          agent / app 凭据同理。无凭据 ⇒ 401。
+        - **请求体（严格白名单）**：只认 `kind` / `display_name` / `framework`。
+          `kind` 必填且必须精确等于 `"agent"`（缺 ⇒ `kind_required`；非字符串 ⇒
+          `kind_not_string`；其它值 ⇒ `kind_must_be_agent`）；`display_name` /
+          `framework` 可选字符串，trim 后 ≤512（`*_not_string` / `*_too_long`）。
+          任何其它字段（含 `uid` / `owner_uid` / `authz_revision` / `status` /
+          `grants` / `handle` / `nickname`）⇒ 400 `invalid_argument` /
+          `details.reason=unknown_body_field`、`details.field=<第一个未知字段>`。
+        - **写入（一个 identity.db 事务，任一步失败整笔回滚）**：
+          `identities`（`kind='agent'`，uid 由内核铸造）；`agent_ownership`
+          （active、owner = 调用者、`revision=1`、`credential_revision=1`）；
+          `agent_permission_grants`（`DEFAULT_SELF_GRANTS` 默认 self 七项，
+          `granted_by = 调用者`；**不**含 `owner:delegate`）；一条
+          `agent_ownership_events`（`action='provision'`、actor human = 调用者、
+          `request_id=''`、`revision=1`）。不建 Flute / 账号绑定 / 凭据。
+        - **响应 201**：与 `GET /v1/identities/{uid}` 同形状的 `IdentityProjection`
+          （`kind="agent"`、`status="active"`、`owner_uid` = 调用者等）；**不含任何 key
+          明文**（长期 key 走之后的 owner key 端点）。
+        - 不读 `Idempotency-Key`：重复提交会创建多个 agent（无幂等语义）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CreateAgentIdentityRequest"}
+      responses:
+        "201":
+          description: 已开通（与 GET /v1/identities/{uid} 同形状的 IdentityProjection）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IdentityProjection"}
+        "400":
+          description: 请求体形状不对（invalid_argument：unknown_body_field / kind_required / kind_not_string / kind_must_be_agent / display_name_not_string / display_name_too_long / framework_not_string / framework_too_long）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: 仅 active human 本人可调用（forbidden；details.reason=kind_not_human）
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "500":
+          description: 身份账本存储失败（internal_error；整笔事务已回滚，无残留）
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -9619,6 +9675,32 @@ components:
           enum: [active, never_provisioned]
         handle: {type: string}
         display_name: {type: string}
+
+    CreateAgentIdentityRequest:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: |
+        0.9.1 · #593 · `POST /v1/identities` 的请求体（严格白名单）。只接受 `kind` /
+        `display_name` / `framework`；任何其它字段（含 `uid` / `owner_uid` /
+        `authz_revision` / `status` / `grants` / `handle` / `nickname`）⇒ 400
+        `invalid_argument` / `details.reason=unknown_body_field`。`owner_uid` 永远取自
+        调用者凭据（active human 本人），不接受客户端指定。
+      properties:
+        kind:
+          type: string
+          enum: [agent]
+          description: 必填；必须精确等于 "agent"（缺 ⇒ kind_required；非字符串 ⇒ kind_not_string；其它值 ⇒ kind_must_be_agent）
+        display_name:
+          type: string
+          maxLength: 512
+          default: ""
+          description: 可选；trim 后 ≤512 字符（非字符串 ⇒ display_name_not_string；超长 ⇒ display_name_too_long）
+        framework:
+          type: string
+          maxLength: 512
+          default: ""
+          description: 可选；trim 后 ≤512 字符（非字符串 ⇒ framework_not_string；超长 ⇒ framework_too_long）
 
     IdentityProjection:
       type: object

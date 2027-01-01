@@ -384,6 +384,10 @@ _READ_ROUTES: tuple[RouteSpec, ...] = (
 #: 指派三态补齐：拒绝一个）。
 #: 命中后：鉴权 → 传输解析 → ``flow/commands.py``（事务与 SQL 全在那边）。
 _IMPLEMENTED_WRITE_ROUTES: tuple[RouteSpec, ...] = (
+    # 0.9.1 · #593 · M2：active human 本人开通 agent 身份（写 identity.db，
+    # 归属类 handler：``_OWNERSHIP_WRITE_HANDLERS``）。静态路径 ``/v1/identities``
+    # 与 ``POST /v1/identities/resolve``（多一段）不互相遮蔽；GET 目录照旧。
+    RouteSpec("POST", "/v1/identities", "create_agent_identity", body_required=True),
     # #386 · 身份昵称（用户自选展示名）：本人或 active owner 可改；只写
     # ``identities.nickname``，不碰 ``display_name`` / ``handle``。
     RouteSpec("PATCH", "/v1/identities/{uid}", "update_identity_nickname",
@@ -6363,6 +6367,69 @@ class ApiApp:
         finally:
             guard.close_quietly(conn)
 
+    # ── 写操作 · 身份开通（0.9.1 · #593）─────────────────────────────────
+
+    def _create_agent_identity(
+        self, request: WriteRequest, who: auth.Authenticated
+    ) -> Response:
+        """``POST /v1/identities`` —— active human 本人开通一个 agent 身份（0.9.1 · #593）。
+
+        判据顺序：
+
+        1. ``who.kind != "human"`` 或 ``who.audit_actor_uid != who.uid``（人类带
+           ``X-Shepherd-Acting-As: agent:<uid>`` 的代理身份）⇒ 403 ``forbidden`` /
+           ``details.reason=kind_not_human``。agent / app 凭据同理。
+        2. 请求体严格白名单：``kind`` 必填且必须精确等于 ``"agent"``；
+           ``display_name`` / ``framework`` 可选字符串（trim 后 ≤512）。
+           未知字段（含 ``uid`` / ``owner_uid`` / ``grants`` …）⇒ 400
+           ``unknown_body_field``。不读 ``Idempotency-Key``（重复提交建多个 agent）。
+        3. 服务层 :func:`shepherd.identity_provisioning.provision_agent_identity`：
+           identity.db 单事务建身份 + active 绑定（owner=调用者、``revision=1``、
+           ``credential_revision=1``）+ 默认 self 七项 + 一条 ``provision`` 事件。
+        4. 201 + 复用 ``GET /v1/identities/{uid}`` 的 ``IdentityProjection`` 投影
+           （不手拼第二形状）；响应不含任何 key 明文。
+
+        🔴 本层不写 SQL：身份 / 归属 / 授权的写入全在 ``identity_ownership``。
+        """
+        if who.kind != "human" or who.audit_actor_uid != who.uid:
+            raise _forbidden("kind_not_human")
+        body = dict(request.body or {})
+        extra = sorted(set(body) - _CREATE_AGENT_IDENTITY_BODY_FIELDS)
+        if extra:
+            raise errors.invalid_argument("unknown_body_field", field=extra[0])
+        if "kind" not in body:
+            raise errors.invalid_argument("kind_required", field="kind")
+        kind = body.get("kind")
+        if not isinstance(kind, str):
+            raise errors.invalid_argument("kind_not_string", field="kind")
+        if kind != "agent":
+            raise errors.invalid_argument("kind_must_be_agent", field="kind")
+        display_name = body.get("display_name", "")
+        if not isinstance(display_name, str):
+            raise errors.invalid_argument("display_name_not_string", field="display_name")
+        display_name = display_name.strip()
+        if len(display_name) > _CREATE_AGENT_IDENTITY_FIELD_MAX:
+            raise errors.invalid_argument("display_name_too_long", field="display_name")
+        framework = body.get("framework", "")
+        if not isinstance(framework, str):
+            raise errors.invalid_argument("framework_not_string", field="framework")
+        framework = framework.strip()
+        if len(framework) > _CREATE_AGENT_IDENTITY_FIELD_MAX:
+            raise errors.invalid_argument("framework_too_long", field="framework")
+
+        from shepherd import identity_provisioning
+
+        identity_row, _binding = _ownership_call(
+            identity_provisioning.provision_agent_identity,
+            who.uid,
+            display_name=display_name,
+            framework=framework,
+        )
+        projection = self._identity_projections(
+            [identity_row.uid], caller_uid=who.uid, caller_kind=who.kind
+        )[0]
+        return _json(201, projection)
+
     # ── 写操作 · owner 自管授权（#51 P5b）──────────────────────────────────
 
     def _set_ownership_grants(self, request: WriteRequest, who: auth.Authenticated) -> Response:
@@ -9217,6 +9284,19 @@ _CONFIRM_BODY_FIELDS: frozenset[str] = frozenset({"initial_grants"})
 #: ``actor_uid`` / ``admin`` 之类「谁能撤」的字段出现即 400 —— 撤销权只来自凭据。
 _REVOKE_BODY_FIELDS: frozenset[str] = frozenset({"reason"})
 
+# ── 0.9.1 · #593 · 身份开通（``POST /v1/identities``）────────────────────────
+
+#: 身份开通端点的请求体白名单：``kind``（必填 "agent"）/ ``display_name`` /
+#: ``framework``（后两者可选，trim 后 ≤ ``_CREATE_AGENT_IDENTITY_FIELD_MAX``）。
+#: 🔴 ``uid`` / ``owner_uid`` / ``authz_revision`` / ``status`` / ``grants`` /
+#: ``handle`` / ``nickname`` 出现即 400 ``unknown_body_field`` —— 身份、owner 与
+#: 授权都只由服务端决定（owner = 调用者凭据本人）。
+_CREATE_AGENT_IDENTITY_BODY_FIELDS: frozenset[str] = frozenset(
+    {"kind", "display_name", "framework"}
+)
+#: 与 ``identity_store._FIELD_MAX`` 同值（身份账本字段上限；那边未公开导出）。
+_CREATE_AGENT_IDENTITY_FIELD_MAX = 512
+
 # ── #51 P5b · owner 自管授权（``PUT /v1/agents/{agentUid}/ownership/grants``）──────
 
 #: 授权替换端点的请求体白名单：``grants`` / ``expected_revision`` / ``reason``。
@@ -10594,6 +10674,9 @@ _WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
 #: （要 ``kind`` 区分 agent / human），而不是命令层要的 ``Credential``。
 #: 🔴 身份一律来自凭据：请求体不参与身份判定（``credential`` 就是唯一来源）。
 _OWNERSHIP_WRITE_HANDLERS: dict[str, Callable[..., Response]] = {
+    # 0.9.1 · #593 · M2 · 身份开通（``POST /v1/identities``）：写身份账本的
+    # 归属 / 授权 / 事件（不经过 ``flow/commands.py``），需要 ``Authenticated``。
+    "create_agent_identity": ApiApp._create_agent_identity,
     "request_ownership": ApiApp._request_ownership,
     "confirm_ownership": ApiApp._confirm_ownership,
     "reject_ownership": ApiApp._reject_ownership,

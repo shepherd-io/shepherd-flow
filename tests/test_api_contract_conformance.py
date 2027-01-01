@@ -106,6 +106,8 @@ IMPLEMENTED_WRITE_OPS: frozenset[str] = frozenset(
         "DELETE /v1/projects/{projectId}",
         # #386 · 身份昵称（用户自选展示名）
         "PATCH /v1/identities/{uid}",
+        # 0.9.1 · #593 · M2 · 身份开通（active human 本人开通 agent 身份）
+        "POST /v1/identities",
         # 0.7.1 · #442 M6 · identity 全局属性写面（D2 登记的契约草案已销账；
         # 读面 GET 走 `_READ_ROUTES`，在 `served_operations()` 里，不计入本集合）
         "PUT /v1/identities/{uid}/attributes",
@@ -271,6 +273,13 @@ IMPLEMENTED_SAMPLES: dict[str, tuple[str, str, dict[str, Any] | None]] = {
         "PATCH",
         "/v1/identities/GHSTYA0000000001",
         {"nickname": "样例"},
+    ),
+    # 0.9.1 · #593 · M2 · 身份开通（样例 token 是 agent 凭据 ⇒ 403 kind_not_human，
+    # 不是 501；正面语义由 tests/test_api_create_identity.py 覆盖）
+    "POST /v1/identities": (
+        "POST",
+        "/v1/identities",
+        {"kind": "agent", "display_name": "样例"},
     ),
     "POST /v1/projects/{projectId}/issues": (
         "POST",

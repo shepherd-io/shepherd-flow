@@ -1334,3 +1334,89 @@ def test_default_authorization_respects_expected_revision(owned):
 
     assert excinfo.value.code == CODE_REVISION_CONFLICT
     assert ownership_module.default_authorization_enabled(owned.list_grants(AGENT)) is True
+
+
+# ── 0.9.1 · #593 · provision_agent（HTTP 开通 · M2）────────────────────────
+
+
+def test_provision_agent_writes_identity_binding_default_grants_and_event(owned):
+    identity_row, binding = owned.provision_agent(
+        OWNER, display_name="  文档助手  ", framework="shepherd"
+    )
+
+    assert identity_row.kind == "agent"
+    assert identity_row.status == "active"
+    assert identity_row.display_name == "文档助手"
+    assert identity_row.framework == "shepherd"
+    assert len(identity_row.uid) == 16
+
+    assert binding.agent_uid == identity_row.uid
+    assert binding.owner_uid == OWNER
+    assert binding.status == "active"
+    assert binding.revision == 1
+    assert binding.credential_revision == 1
+    assert binding.effective_credential_revision == 1
+    assert binding.revoked_at == ""
+
+    grants = owned.list_grants(identity_row.uid)
+    assert _grants(owned, identity_row.uid) == {
+        (scope, "self") for scope in DEFAULT_SELF_GRANTS
+    }
+    assert len(grants) == len(DEFAULT_SELF_GRANTS) == 7
+    assert all(grant.granted_by == OWNER for grant in grants)
+    assert ("owner:delegate", "owner") not in _grants(owned, identity_row.uid)
+
+    events = owned.list_events(identity_row.uid)
+    assert len(events) == 1
+    event = events[0]
+    assert event["action"] == "provision"
+    assert event["actor_uid"] == OWNER
+    assert event["actor_kind"] == "human"
+    assert event["owner_uid"] == OWNER
+    assert event["request_id"] == ""
+    assert event["revision"] == 1
+    assert event["reason"] == ownership_module._scope_summary(
+        ownership_module.normalize_grants(DEFAULT_SELF_GRANTS)
+    )
+
+
+def test_provision_agent_rejects_a_malformed_owner_uid(owned):
+    with pytest.raises(OwnershipError) as excinfo:
+        owned.provision_agent("not-a-uid")
+
+    assert excinfo.value.code == CODE_INVALID_UID
+
+
+def test_provision_agent_rolls_back_every_table_when_a_step_fails(owned, monkeypatch):
+    def _boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ownership_module, "_event", _boom)
+    before = {
+        table: owned.store.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        for table in TABLES
+    }
+    identities_before = owned.store.connection.execute(
+        "SELECT COUNT(*) FROM identities"
+    ).fetchone()[0]
+
+    with pytest.raises(RuntimeError):
+        owned.provision_agent(OWNER, display_name="失败", framework="shepherd")
+
+    assert owned.store.connection.execute(
+        "SELECT COUNT(*) FROM identities"
+    ).fetchone()[0] == identities_before
+    for table, count in before.items():
+        assert owned.store.connection.execute(
+            f"SELECT COUNT(*) FROM {table}"
+        ).fetchone()[0] == count
+
+
+def test_provision_agent_is_not_idempotent_two_calls_two_identities(owned):
+    first, first_binding = owned.provision_agent(OWNER, display_name="一号")
+    second, second_binding = owned.provision_agent(OWNER, display_name="二号")
+
+    assert first.uid != second.uid
+    assert first_binding.agent_uid == first.uid
+    assert second_binding.agent_uid == second.uid
+    assert {b.agent_uid for b in owned.list_agents_of(OWNER)} >= {first.uid, second.uid}

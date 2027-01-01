@@ -328,7 +328,9 @@ def test_item_shape_equals_the_detail_projection(world):
 
 def test_write_methods_are_405_read_only(world):
     tokens = _seed(world)
-    for method in ("POST", "PUT", "PATCH", "DELETE"):
+    # 0.9.1 · #593 · M2 起 ``POST /v1/identities`` 是已实现的「身份开通」路由，
+    # 不再走只读 405；PUT / PATCH / DELETE 仍是只读路由 ⇒ 405 read_only。
+    for method in ("PUT", "PATCH", "DELETE"):
         response = _call(world, method, ROUTE, token=tokens["app"], body={})
         assert response.status == 405, (method, response.payload)
         assert response.payload["details"] == {
@@ -336,6 +338,10 @@ def test_write_methods_are_405_read_only(world):
             "method": method,
             "read_only": True,
         }
+    # POST 现在是身份开通端点：app 凭据被 403 kind_not_human 拒（不是 405）
+    post = _call(world, "POST", ROUTE, token=tokens["app"], body={"kind": "agent"})
+    assert post.status == 403, post.payload
+    assert post.payload["details"]["reason"] == "kind_not_human"
 
 
 def test_lookup_and_detail_routes_are_not_swallowed_by_the_directory(world):
@@ -358,9 +364,10 @@ def test_contract_ledger_has_the_directory_operation():
     assert operation in app_module.routed_operations()
     assert operation not in app_module.pending_operations()
     assert operation not in app_module.implemented_write_operations()
-    # 契约操作总数 196 → 197 → 198 → 199 → 200（0.8.2 · #541 拒绝审计读面 + #511 M1/M2
-    # 策略克隆与重绑 + 0.8.3 · #434 M1 late-verdicts 端点）
-    assert len(app_module.contract_operations()) == 200
+    # 契约操作总数 196 → 197 → 198 → 199 → 200 → 201（0.8.2 · #541 拒绝审计读面 + #511
+    # M1/M2 策略克隆与重绑 + 0.8.3 · #434 M1 late-verdicts 端点 + 0.9.1 · #593 M2
+    # POST /v1/identities 身份开通）
+    assert len(app_module.contract_operations()) == 201
 
     document = yaml.safe_load(app_module.contract_path().read_text(encoding="utf-8"))
     spec = document["paths"][ROUTE]["get"]
