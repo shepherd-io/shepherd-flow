@@ -11,4 +11,5 @@
   4. **错误映射**：非 owner / 已撤销 / 未知 / 非 agent / 人类目标一律 403 `not_owner`（不区分，避免探测）；智能体用 `agent:<uid>` 与人类用 `owner` 一律 400 `acting_as_not_supported`。
   5. **无迁移、无新配置键、无新端点**：claim 写 effective uid（智能体之后仍可 `start_run`），`claim_identity=owner` 语义不变。
 - **Consequences**：人类所有者可以代替自己绑定的智能体做任务 / Issue 状态操作，同时智能体的授权与项目角色仍是硬天花板（owner 关系不提升它）。代价：审计读面要同时看 `actor_uid` 与 payload 的 `effective_uid` 才知道「谁以谁的身份做的」；`commands` / `lifecycle_actions` / `issue_gates` / `completion` 的事件发射多带一个 `audit_actor_uid`，漏传会把代理调用记成智能体自己做的（默认缺省不改变既有行为）。
-- **Related**：[agent-ownership](../design/agent-ownership.md)、[api-v1.yaml](../contracts/api-v1.yaml)、`tests/test_acting_as_agent.py`
+- **Related**：[agent-ownership](../design/agent-ownership.md)、[api-v1.yaml](../contracts/api-v1.yaml)、[ADR-A112](ADR-A112-provisioning-agent-identity-http.md)、`tests/test_acting_as_agent.py`
+- **补记（0.9.1 · [ADR-A112](ADR-A112-provisioning-agent-identity-http.md)，交叉引用，不改本文件结论）**：0.9.1 的 HTTP 开通入口（`POST /v1/identities` / `POST /v1/agents/{agentUid}/keys` / `.../keys/rotate`）里，owner 看一次的那个明文是**给那个智能体**配的 provisioning secret，只落 `key_hash`、只出现一次；它与本文件禁止的「人类客户端持 agent key 冒充 agent」是两回事 —— 后者仍然禁止，人类 owner 以智能体身份行动只走 `X-Shepherd-Acting-As: agent:<uid>` 的服务端派生。0.9.1 只把凭据代际拆成 `credential_revision` 一轴（`revision` 仍管归属 / 授权 CAS），`agent:<uid>` 派生凭据继续用 active 绑定的当前纪要与 grant 天花板，本文件第 1–5 条判据逐字不变。

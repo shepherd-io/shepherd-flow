@@ -652,6 +652,15 @@ Authorization: Bearer <持 identity:directory:read 的 app 凭据>
   且 alias 仍是 active owner」的审批误铸项目；歧义只报告不改。
 - 规格、判定表、测试与风险见 [审批人规范身份](approval-identity.md)。
 
+### 6.9 HTTP 开通入口（内核 API，0.9.1 · [ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md)）
+
+内核 API（[contracts/api-v1.yaml](../contracts/api-v1.yaml)）0.9.1 新增三个 owner 侧写端点，让 active human 直接开通一个 agent 身份并拿到它的长期 key（与上面 §六 的「平台注册 / 邀请码接管」是**两套**入口，互不替代）：
+
+- `POST /v1/identities`（201）—— 只建 `kind=agent` 身份 + active 归属（owner = 调用者）+ 默认 self 七项授权，同一 `identity.db` 事务，事件 `provision`；响应与 `GET /v1/identities/{uid}` 同形状，**不含 key 明文**。
+- `POST /v1/agents/{agentUid}/keys`（201）与 `POST /v1/agents/{agentUid}/keys/rotate`（200）—— owner 为自有 agent 铸造 / 重置长期 kernel key（`ttl_seconds=None`，受众由服务端取）；重置**不需要旧 key**（lost-key reset），作废该 agent 全部 active 凭据后铸一把新的。
+
+**明文一次性边界**：`{"key": "<一次性明文>", "expires_at_ms": null}` 只出现在这两类写端点的响应里（`Cache-Control: no-store`），库里只落 `key_hash`，不进日志 / 事件 / 审计；`GET /v1/identities/{uid}`、`POST /v1/identities/resolve`、`GET /v1/owners/{ownerUid}/agents` 等任何读面都不回显明文。这三个端点不建 Flute 账号 / `account_bindings` / profile（Flute 注册仍是单独步骤）。判据顺序、错误码与 `credential_revision` 两轴见 [ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md) 与 [agent-ownership.md](agent-ownership.md) §6.5。
+
 ---
 
 ## 七、客户端
