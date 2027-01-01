@@ -1074,6 +1074,43 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
      tests/test_in_turn_tool_accounting.py tests/test_context_compressed_notice.py -q
    ```
 
+### 2.32 升级到 0.9.3
+
+0.9.3 是 0.9.2 之上的**修复版本**，两组快修：**记忆子系统**（#607 —— `sweep_expired` 不再丢弃 `archive_to_external('expired')` 返回的 `LineageCascadeResult`：`ExpirationResult` 新增 `cascade_archived`，级联 `errors` 逐条加 `parent id=<父id>: ` 前缀合并进 `ExpirationResult.errors` 并落 warning；级联整体异常不再吞成 `None`，改为返回带 `errors` 的 `LineageCascadeResult`，**不阻塞已提交的主归档**的语义不变）与 `memories_au` 触发器收窄为 `AFTER UPDATE OF predicate, object, keywords, category, agent_profile`（非索引列 UPDATE 不再 delete+insert 重建 FTS 项；老库打开时由 `_ensure_fts_triggers` 按 `sqlite_master` 实际定义比对并 drop / recreate，幂等）；**工程门禁与测试卫生**（#608 —— `prepush-redline-check.sh --tree` 按文本 / 二进制分流，不再跳过 >1 MiB 的已跟踪文本：二进制只探头部 `REDLINE_BIN_PROBE_BYTES`（默认 8 KiB），文本上限 `REDLINE_TREE_TEXT_MAX_BYTES`（默认 16 MiB），两者是**脚本环境变量**不是 app 配置键；`test_install_doctor.py` 两条明文凭据用例改用 `_checkout_with_venv` + `--dir`，不再依赖运行者本仓的 `.venv`）。**无 flow / runtime / memory 迁移**（flow latest 仍 **077**、runtime latest 仍 **039**、memory carrier 仍 **077**、升级支持基线仍 **043**（0.2.0）；触发器定义变更由打开时自愈，不占迁移号）；**不新增配置键**（`docs/design/configuration-facts.md` 零改动，`scripts/gen-config-table.py --check` 绿）、无新环境变量、无新 Python 依赖、无新 locale 键；HTTP 契约**不变（仍 203 个操作**，无新错误码 / 新权限档 / 新请求头 / 新角色；`info.version` 为 `0.9.3`）。完整说明见 [releases/v0.9.3.md](releases/v0.9.3.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.9.0 = flow **077** / runtime **039**，0.9.1 = flow **077** / runtime **039**，0.9.2 = flow **077** / runtime **039**，0.9.3 = flow **077** / runtime **039**（均**不动**）。043 / 049 两个冻结快照 → latest 的路径仍由 PR 门禁 `migration-window` 验证；`schema_baseline` 与冻结快照零改动。
+2. **备份照旧。** 换包前备份 `flow.db`、`identity.db`、`memory.db`、`runtime.db` 与 `audit.db`；没有回滚迁移，备份是回滚路径（回滚 = 停进程 → 换回 0.9.2 包与备份，WAL 文件一并处理）。
+3. **没有迁移文件；唯一的结构变化是既有触发器的定义。**
+   - `memories_fts` 的 `memories_au` 改为 `AFTER UPDATE OF predicate, object, keywords, category, agent_profile ON memories`（索引列集合 = `memories_fts` 的 FTS 列集合；`memories_ai` / `memories_ad` 不变）。迁移 `077_memory_fact_store.sql` 与 `memory_backend.py::MEMORY_FACT_STORE_DDL` 同改，`MEMORY_SCHEMA_MAX` 仍 15。
+   - 老库不会因 `CREATE TRIGGER IF NOT EXISTS` 自动换定义：`ImprintBackend._ensure_fts_triggers()` 在 backend 打开时按 `sqlite_master` 里的实际定义（去 `IF NOT EXISTS` + 空白折叠后比对）逐只校准 `memories_ai` / `memories_ad` / `memories_au`，不一致就 `DROP TRIGGER` + 重建，一致则一条 DDL 都不发（幂等、不碰任何行、不触发 FTS rebuild）。
+   - 不占 flow / runtime 迁移号；flow.db / runtime.db / identity.db / memory.db 无新迁移（`migrations/` 最新仍是 077、`migrations-runtime/` 最新仍是 039）。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.9.3`。
+5. **配置面：无新增键。** 无新环境变量、无新 Python 依赖、无新 locale 键；`REDLINE_BIN_PROBE_BYTES` / `REDLINE_TREE_TEXT_MAX_BYTES` 只是 `prepush-redline-check.sh` 的脚本环境变量（见 `scripts/README.md`），不是 `config.yaml` 键；0.9.2 的压缩行为与阈值不变。
+6. **API 面：不变（仍 203 个操作），无新错误码 / 新权限档。** 仅 `info.version` → `0.9.3`。
+7. **行为变化：**
+   - **过期 sweep 可观测**：`ExpirationResult` 新增 `cascade_archived`（本轮经 lineage 级联归档的 `pattern` 子行数，取自 `LineageCascadeResult.archived`；缺失 / `None` / 非整数按 0），级联 `errors` 带 `parent id=<父id>: ` 前缀并入 `ExpirationResult.errors`（子归档失败仍带子 id；级联整体异常消息为 `cascade <reason> failed: <异常类型>: <消息>`）。
+   - **级联整体异常不再吞成 `None`**：返回带 `errors` 的 `LineageCascadeResult`；`None` 只表示该 `reason` 不触发级联。主归档已提交、级联失败不回滚不阻塞不向上抛的语义不变。
+   - **`memories` 非索引列写入不再重建 FTS**：`last_accessed` / `trust_score` / `confidence` / decay / feedback 的 UPDATE 不再触发 FTS delete+insert；改写五个索引列仍重建，检索结果不变（`UPDATE OF` 是语句级语义：把索引列 UPDATE 成相同值仍会触发）。
+   - **红线全树审计覆盖面变大**：`--tree` 扫已跟踪文本文件至 16 MiB（二进制仅探头部 8 KiB 跳过）；超过 16 MiB 的文本仍会提示「跳过超大文本文件」。`--worktree` 里未跟踪文件的 1 MiB 阈值（`REDLINE_WT_MAX_BYTES`）不变。
+   - **边界**：`cascade_archived` 只记级联实际归档数，`cascade_candidates` 仍是归档前看到的 active 子行数；级联失败不重试、退回下次 sweep / curator；doctor 修复仅测试侧，doctor 对外部检出无解释器时的降级行为不变。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.9.3；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   python3 scripts/adr.py check
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
+   # 写侧自愈后确认触发器定义（只读查询）：
+   sqlite3 /var/lib/shepherd/data/memory.db "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name='memories_au';"
+   # 定向测试（不跑全量）：
+   .venv/bin/python -m pytest tests/test_version_consistency.py \
+     tests/test_api_contract_conformance.py tests/test_memory_expiration.py \
+     tests/test_memory_lineage.py tests/test_memory_fact_store_schema.py \
+     tests/test_install_doctor.py -q
+   bash scripts/prepush-redline-check.sh --selftest
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
