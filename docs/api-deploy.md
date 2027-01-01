@@ -1040,6 +1040,42 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
 
 ---
 
+### 2.31 升级到 0.9.2
+
+0.9.2 是 0.9.1 之上的**回合内压缩修复版本**，两条主线：**回合内压缩动作账本**（#582 M1 / M2 —— 当前用户回合与早期历史二分：被裁的当前回合工具调用不再送文本摘要模型，改为确定性动作账本，一行一次调用：工具名 / 关键参数摘要 / `ok`·`error`·`missing` / 短结果摘要，脱敏、按 `tool_use_id` 去重保序，以独立标题 `## 本轮已执行动作 · Current-turn action ledger` 注入 system 提示尾段；`audit.db::compression_batches` 经自愈 DDL 新增 `dropped_tool_calls` / `accounted_tool_calls`；checker 新增独立校验 `in_turn_tool_accounting`：计数不足报 `in_turn_tool_history_dropped`，**当前批次**有回合内丢弃但 system 提示里找不到账本区块报 `in_turn_ledger_missing`，跨 run 的旧批次只查计数守恒）与**用户可见压缩提示**（#601 M4 —— 每次成功应用压缩经 `StatusReporter.context_compressed` 发一条只带 8 个结构化字段的提示：飞书 `framework_event` 走既有统一投递层 post+md，CLI / journald 状态行，牧笛 / A2A / Null / 无会话 no-op，**绝不进入** messages / system / 摘要 / 账本）。**无 flow / runtime / memory 迁移**（flow latest 仍 **077**、runtime latest 仍 **039**、memory carrier 仍 **077**、升级支持基线仍 **043**（0.2.0）；两列审计计数由 `audit.db` 自愈 DDL 补列，不占迁移号）；**不新增配置键**（`docs/design/configuration-facts.md` 仅消费方行号漂移，`scripts/gen-config-table.py --check` 绿）、无新环境变量、无新 Python 依赖；locale 新增 `gateway.context_compressed`（中英并轨）；HTTP 契约**不变（仍 203 个操作**，无新错误码 / 新权限档 / 新请求头 / 新角色；`info.version` 为 `0.9.2`）。完整说明见 [releases/v0.9.2.md](releases/v0.9.2.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.9.0 = flow **077** / runtime **039**，0.9.1 = flow **077** / runtime **039**，0.9.2 = flow **077** / runtime **039**（均**不动**）。043 / 049 两个冻结快照 → latest 的路径仍由 PR 门禁 `migration-window` 验证；`schema_baseline` 与冻结快照零改动。
+2. **备份照旧。** 换包前备份 `flow.db`、`identity.db`、`memory.db`、`runtime.db` 与 `audit.db`；没有回滚迁移，备份是回滚路径（回滚 = 停进程 → 换回 0.9.1 包与备份，WAL 文件一并处理）。
+3. **没有迁移文件；唯一的结构增量是 `audit.db` 的两列，靠写侧自愈。**
+   - `compression_batches` 加 `dropped_tool_calls INTEGER NOT NULL DEFAULT 0` 与 `accounted_tool_calls INTEGER NOT NULL DEFAULT 0`（新库建表语句带两列）；老库由写侧自愈 DDL 按 `PRAGMA table_info` 检测后幂等 `ALTER TABLE … ADD COLUMN` 补列，**旧行按 0**（= 纯历史批次，不新增告警）。
+   - 不占 flow / runtime 迁移号；flow.db / runtime.db / identity.db / memory.db 无新迁移（`migrations/` 最新仍是 077、`migrations-runtime/` 最新仍是 039）。
+4. **换包重启。** 重启 API、MCP server 与网关进程；`--check` / `/ready` 的 `version` 变为 `0.9.2`。
+5. **配置面：无新增键。** 无新环境变量、无新 Python 依赖；`gateway.context_compressed` 是 locale 键，不是配置键；压缩阈值 / head·tail 条数 / 增长闸门（`1.25×`）/ attempt 上限（50）/ `compression.enabled` 语义均不变。
+6. **API 面：不变（仍 203 个操作），无新错误码 / 新权限档。** 仅 `info.version` → `0.9.2`。
+7. **行为变化：**
+   - **回合内工具调用不再被文本摘要吞掉**：被裁的当前回合 `tool_use` 逐条进入动作账本区块（system 提示尾段），按 `tool_use_id` 去重保序、脱敏（敏感 key 与 `Bearer …` / `token=…` 形态值换 `<redacted>`）、单行约 400 字符、**不设静默丢弃条目的总数上限**；**未压缩与纯历史压缩的 system 提示与 0.9.1 逐字一致**。
+   - **账本只在预算检查通过、确认应用压缩之后提交**：`no-gain` / 摘要失败 / 账本构造异常（`ActionLedgerError`）时保持原 messages 与原账本（异常不裁剪回合内候选、不调用摘要模型），不会出现「messages 没变但账本变了」。
+   - **checker 不再假绿**：`in_turn_tool_accounting` 与 `turn_step_pairing` 各自独立；当前批次由 `ctx.compression.compression_id` 限定，跨 run 的旧 in-turn 批次只查计数守恒；`dropped_tool_calls = 0` 的纯历史批次与缺列旧行不新增告警。
+   - **用户看得见压缩**：每次成功应用恰好一条结构化提示（批次 id / 前后估算词元 / 被裁消息数 / 被裁回合内工具调用数 / 账本条目数 / 轮次范围），不含摘要正文 / 账本正文 / 工具参数或结果原文；不追加到 messages、不改 system / 摘要 / 账本；reporter 缺失或不支持该方法 ⇒ 不发，reporter 抛异常 ⇒ 吞掉，不影响已提交的压缩结果与回合。
+   - **边界**：账本守恒只保证「每条调用有一行」，**不是语义无损**（200 / 160 字符截断可能丢关键 ID，checker 照样通过）；账本只活在当前 run，下一个用户回合开启后上一回合的工具动作仍退回历史 text-only 摘要口径；账本本身占预算，极端超长回合仍可能走既有 `no-gain` 封口。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.9.2；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   python3 scripts/adr.py check
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
+   # 写侧自愈后确认审计列（只读查询）：
+   sqlite3 /var/lib/shepherd/data/audit.db "PRAGMA table_info(compression_batches);" | grep tool_calls
+   # 定向测试（不跑全量）：
+   .venv/bin/python -m pytest tests/test_version_consistency.py \
+     tests/test_api_contract_conformance.py tests/test_in_loop_compression.py \
+     tests/test_in_turn_tool_accounting.py tests/test_context_compressed_notice.py -q
+   ```
+
+---
+
 ## 3. 用户、组与权限（照抄）
 
 ```bash
