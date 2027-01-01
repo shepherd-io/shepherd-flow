@@ -85,6 +85,7 @@
 <!-- ADR-INDEX:START -->
 | ID | 日期 | 标题 | 状态 |
 |---|---|---|---|
+| [ADR-A113](adr/ADR-A113-in-turn-compression-action-ledger.md) | <a id="d-2027-01-01-2"></a>2027-01-01 | 回合内压缩动作账本 —— 当前用户回合与早期历史二分，确定性账本 + 计数守恒 | accepted |
 | [ADR-A112](adr/ADR-A112-provisioning-agent-identity-http.md) | <a id="d-2027-01-01"></a>2027-01-01 | HTTP 开通智能体身份与长期 key（owner 创建 / mint / 无旧 key 重置 + B1 credential_revision） | accepted |
 | [ADR-A111](adr/ADR-A111-adr-stable-id-one-file.md) | <a id="d-2026-12-28-9"></a>2026-12-28 | #339 D0 —— ADR 改用稳定 ID（ADR-A001…Z999）与一文件一决策；旧条目最老优先映射，`docs/ADR.md` 退役为索引 | accepted |
 | [ADR-A110](adr/ADR-A110-learning-review-evidence.md) | <a id="d-2026-12-28-8"></a>2026-12-28 | #134 D0 —— 学习审查走证据化决策：信号 ≠ 结论、意图 ≠ 事实、先比较后建议、评估只排序不越权 | accepted |

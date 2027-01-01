@@ -276,10 +276,12 @@ runtime:
 - **in-loop 压缩先于溢出闸（GitHub #333）**：每次 `llm.chat()` 前（收尾轮同样，在
   nudge 注入之后、预算闸判定之前）先按同一份估算检查 `estimated_tokens > threshold_tokens`；
   策略允许（`compression.enabled` 且 `disabled_reason` 为空）时，run 级
-  `_InLoopCompressor` 把中段轮次交给 `ContextCompressor` 生成摘要，摘要进 system 提示
-  尾段的单一「历史摘要」区（多次压缩合并旧摘要，不追加到 messages），messages 只保留
-  头部轮次 + 受保护尾部整轮（`tool_call` / `tool_result` 成对不拆散；`protect_last_n`
-  只数人类消息 + AI 文本结论，另受尾部 token 预算封顶：窗口 2.5%、10K–25K）。
+  `_InLoopCompressor` 把中段轮次**按当前用户回合边界二分**：历史轮次交给
+  `ContextCompressor` 生成摘要，摘要进 system 提示尾段的「历史摘要」区（多次压缩合并
+  旧摘要，不追加到 messages）；当前回合被裁的工具轮次改走**确定性动作账本**（见 ③之三）。
+  messages 只保留头部轮次 + 受保护尾部整轮（`tool_call` / `tool_result` 成对不拆散；
+  `protect_last_n` 只数人类消息 + AI 文本结论，另受尾部 token 预算封顶：窗口 2.5%、
+  10K–25K）。
   两次尝试之间要求估算增长 ≥ `1.25×`，单 run 最多 50 次；压缩无收益即封口，不重复重试。
   压缩批次记 `compression_batches` 台账，`compression_legality` /
   `reverse_completeness` 不变量不变。
@@ -294,6 +296,89 @@ runtime:
 schemas、收尾轮同样检查、显式窗口来源优先、解析失败 fail closed、旧签名包装）与
 `tests/test_in_loop_compression.py`（阈值触发、摘要进 system、多次合并、无收益封口、
 工具配对、overflow 记中断、尾部保护口径）。
+
+### ③之三 回合内压缩：当前回合动作账本（0.9.2 · GitHub #582 / #601）
+
+决策记录见 [ADR-A113](../adr/ADR-A113-in-turn-compression-action-ledger.md)；本节是执行口径。
+
+**边界（#582 的病根）**：in-loop 压缩把「当前用户回合自己的工具调用历史」当成早期对话
+裁掉。`_turn_spans()` 按「用户文本 / tool_result 后的 assistant」切轮次，同一用户回合的
+多次工具循环因此被当成多个 turn，`maybe_compress()` 只保护最近 5 条日志消息与当前用户
+消息，同一回合后续的工具 span 不在保护区内。0.9.2 起 `_InLoopCompressor` 记下 run 起始
+那条用户消息的**对象标识**（`current_turn_msg`），每次压缩定位其所在 span：该 span 及
+其后所有 span 属于**当前回合**，之前的属于**早期历史**。边界只认 run 起始消息、不认
+「最后一条 user 文本」（run 中途的 nudge / steer 也是 user 角色，不能把同一回合切成两半）。
+当前用户消息所在 span 继续受 `_protected_ids` 保护；head / tail 策略、阈值、增长闸门
+（`1.25×`）、attempt 上限（50）与 `compression.enabled` 语义均不变。
+
+- **历史候选** → 继续走 `ContextCompressor.compress_turns()` 的 LLM 文本摘要
+  （[ADR-A089](../adr/ADR-A089-context-compress-human-ai-text.md)：只读 text，工具消息
+  不参与摘要），多次压缩合并旧摘要、不追加到 messages。
+- **回合内候选** → **不送摘要模型**，改走确定性动作账本；只有回合内候选时跳过摘要 LLM
+  调用（不为空摘要提前返回）。**未压缩与纯历史压缩的 system 提示与 0.9.1 逐字一致**。
+
+**动作账本区块**：从被裁的 assistant `tool_use` 与 user `tool_result` 按 `tool_use_id`
+配对、按执行顺序排列；一行一次调用：
+
+- `#n`（提交账本时分配，多次压缩连续编号）· 工具名 · `args={...}` · 状态 · 短结果；
+- 关键参数摘要：JSON 紧凑、key 排序、单字段约 200 字符，超长先缩叶子字符串（保持合法 JSON，
+  key 名不丢）；敏感 key（`token` / `secret` / `password` / `authorization` / `cookie` /
+  `api_key` / `credential` 等）与 `Bearer …` / `token=…` 形态值换成 `<redacted>`；
+- 状态：`ok` / `error`（`is_error` 或框架失败前缀 `Error executing tool `）/ `missing`
+  （找不到配对结果，不臆造）；
+- 短结果摘要：去换行、脱敏、首约 160 字符；
+- 单行上限约 400 字符；**不设静默丢弃条目的总数上限**（账本过大导致无收益 ⇒ 走既有
+  no-gain 封口并保留可重试语义，不为压下去少记动作）；
+- 账本按 `tool_use_id` 去重、保持首次出现顺序；多次压缩只追加新裁掉的调用；
+- 以独立标题 `## 本轮已执行动作 · Current-turn action ledger` 注入 system 提示尾段
+  （「历史摘要 → 本轮动作账本」分别成段，`_compose_history_summary`）；**不得**写成
+  `[早期对话]` 或混进历史摘要正文。没有账本时不注入新区块。
+
+**失败安全**：
+
+- 账本更新只在**预算检查通过、确认应用之后**提交（与 `_record_batch` 同点）——
+  `no-gain` / 摘要失败 / 异常时保持原 messages 与原账本，不出现「messages 没变但账本变了」；
+- 账本构造失败（消息形状异常 ⇒ `ActionLedgerError`）时本次不裁剪回合内候选、不调用摘要
+  模型，记录审计决策（`decision_type="in_loop_compression"`）并保持原 messages；
+- 无历史摘要且无账本可记时不丢候选；历史摘要失败 / 无收益沿用既有封口（`blocked=True`，
+  本 run 不再重试）。
+
+**checker 审计列与检查**：
+
+- `compression_batches` 经 audit.db 自愈 DDL 新增两列（旧库 `ALTER` 补列、旧行按 0，不占
+  flow / runtime 迁移号）：`dropped_tool_calls`（本批次被裁的回合内 `tool_use` 数）、
+  `accounted_tool_calls`（实际入账条目数）。loop 的 `_record_batch` 与 checker 落账同点
+  带上两个计数。
+- comparator 新增独立校验 `in_turn_tool_accounting`（不改 `turn_step_pairing` 原职责）：
+  - 任一 in-turn 批次 `accounted_tool_calls < dropped_tool_calls` ⇒ `mismatch`，
+    detail 标识 `in_turn_tool_history_dropped`；
+  - **当前批次**有回合内丢弃、但本次请求 system 提示里找不到账本区块标记（且该请求确实带
+    压缩产物：历史摘要或账本区块）⇒ `mismatch`，detail 标识 `in_turn_ledger_missing`；
+    「当前批次」由 `ctx.compression.compression_id` 指定（跨 run 的旧 in-turn 批次只查计数
+    守恒，不拿它要求当前 run 的账本）；
+  - `dropped_tool_calls = 0` 的纯历史批次与缺列旧行不新增告警（forward-compatible）；
+  - system prompt 由 `ContextChecker.check()` 传入 comparator，不靠 `summary_preview`
+    的截断文本；每次 LLM 请求各落一条 `check_type="in_turn_tool_accounting"` 审计行。
+
+**用户可见提示（#601）**：压缩成功必须让**人**看得见，且**永不进入模型上下文**。
+
+- 仅在 `_InLoopCompressor` **确认应用**分支发出（与 `_record_batch` 同点），每次成功批次
+  恰好一条；`no-gain` / 摘要失败 / 账本构造异常 / 跳过 / 未达阈值不发；
+- 经 `StatusReporter.context_compressed` 专用方法，只带 8 个结构化字段：
+  `compression_id`、`before_tokens`、`after_tokens`、`dropped_messages`、
+  `dropped_tool_calls`、`accounted_tool_calls`、`ledger_entries`、`turn_range` ——
+  **不含**摘要正文、账本正文、工具参数或结果原文；
+- 通道：飞书 `framework_event=True` 走既有统一投递层（post+md，不受节流与 `show_tools`
+  影响）；CLI / journald 走状态行；无会话 / 无适配器 / A2A 回合 / 牧笛回合 / Null 报告器
+  ⇒ no-op，**不回落**成模型消息；
+- 不向 `messages` 追加任何内容，不修改 system prompt / 摘要 / 账本；reporter 缺失 /
+  不支持该方法 ⇒ 不发，reporter 抛异常 ⇒ 吞掉，不影响已提交的压缩结果与回合；
+- 文案 `gateway.context_compressed`（zh / en 并轨），不新增配置键。
+
+测试：`tests/test_in_loop_compression.py`（回合内账本、边界、脱敏、失败安全、多次压缩）、
+`tests/test_in_turn_tool_accounting.py`（checker 计数守恒、当前批次范围、旧审计行）、
+`tests/test_context_compressed_notice.py`（提示恰好一条 / 不发分支 / 不污染上下文 / 飞书
+post+md / 无受众 no-op）。
 
 ### ④ 空回复只有一个真源
 
