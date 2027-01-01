@@ -20,6 +20,11 @@
   级联归档子行（判定条件与原因名归 M8，见设计 §四）；本模块在归档前做一次「lineage 占位
   标记」（:func:`mark_lineage`）并把命中到的 active 子行数记进
   :attr:`ExpirationResult.cascade_candidates`，供 M8 接线时直接消费。
+- **消费级联结果**（0.9.3 快修）：``archive_to_external('expired')`` 返回的
+  ``LineageCascadeResult`` 不再丢弃 —— 级联归档的 ``archived`` 累计进
+  :attr:`ExpirationResult.cascade_archived`，级联 ``errors`` 带父 id 前缀合并进
+  :attr:`ExpirationResult.errors`（子归档失败与级联整体异常都可见，归因不会混在
+  一条没有父行的报错里）。
 """
 
 from __future__ import annotations
@@ -49,11 +54,16 @@ class ExpirationResult:
     """单次 sweep 的可观测结果。
 
     - ``archived_expired``：本轮归档（``reason='expired'``）的条数
+    - ``cascade_archived``：本轮经 lineage 级联（``reason='parent_expired'``）被归档的
+      ``category='pattern'`` 子行数（消费 ``archive_to_external`` 返回的
+      ``LineageCascadeResult.archived``；0.9.3 起才消费，之前被丢弃）
     - ``cascade_candidates``：指向本轮过期父行的 **active** 子行数（M8 级联输入；M7 不动它们）
-    - ``errors``：单条失败（每条形如 ``id=<id>: <异常>``），不影响其余行
+    - ``errors``：单条失败（每条形如 ``id=<id>: <异常>`` / ``parent id=<父id>: <级联错误>``），
+      不影响其余行
     """
 
     archived_expired: int = 0
+    cascade_archived: int = 0
     cascade_candidates: int = 0
     errors: list[str] = field(default_factory=list)
 
@@ -145,6 +155,31 @@ def mark_lineage(conn: sqlite3.Connection, parent_id: int) -> list[int]:
     return sorted({int(r["child_id"]) for r in rows})
 
 
+def _consume_cascade_result(
+    parent_id: int, cascade: object | None,
+) -> tuple[int, list[str]]:
+    """消费 ``archive_to_external`` 返回的 ``LineageCascadeResult``（其余 reason ⇒ ``None``）。
+
+    - **计数**：``cascade.archived`` —— 本轮因该父行过期被级联归档的 ``pattern`` 子行数；
+      返回值缺失 / ``None`` / 非整数 ⇒ 按 0（不因为「级联没返回」而把整条算失败）。
+    - **错误**：``cascade.errors`` 逐条加 ``parent id=<父id>: `` 前缀 —— 子归档失败只带子 id
+      （``id=<child>: …``），级联整体异常只带原因，不前缀就分不清是哪条过期父行的事件。
+      每条都落 warning，供现网日志核对。
+    """
+    if cascade is None:
+        return 0, []
+    try:
+        count = max(0, int(getattr(cascade, "archived", 0) or 0))
+    except (TypeError, ValueError):
+        count = 0
+    errors: list[str] = []
+    for raw in getattr(cascade, "errors", ()) or ():
+        message = f"parent id={parent_id}: {raw}"[:300]
+        logger.warning("expiration: lineage cascade error (%s)", message)
+        errors.append(message)
+    return count, errors
+
+
 async def sweep_expired(
     db_path: str,
     *,
@@ -161,7 +196,8 @@ async def sweep_expired(
         limit: 本轮最多处理多少条（缺省 200，与 curator 其余步骤同量级；``None`` 不限）
 
     Returns:
-        :class:`ExpirationResult` —— ``archived_expired`` / ``cascade_candidates`` / ``errors``。
+        :class:`ExpirationResult` —— ``archived_expired`` / ``cascade_archived`` /
+        ``cascade_candidates`` / ``errors``。
     """
     result = ExpirationResult()
     path = os.path.expanduser(db_path)
@@ -178,7 +214,7 @@ async def sweep_expired(
             record_id = int(row["id"])
             try:
                 children = mark_lineage(conn, record_id)
-                await backend.archive_to_external(record_id, EXPIRED_REASON)
+                cascade = await backend.archive_to_external(record_id, EXPIRED_REASON)
             except Exception as exc:  # noqa: BLE001 — 单条失败不阻塞其余行
                 message = f"id={record_id}: {type(exc).__name__}: {exc}"[:300]
                 logger.warning(
@@ -188,10 +224,13 @@ async def sweep_expired(
                 continue
             result.archived_expired += 1
             result.cascade_candidates += len(children)
+            cascaded, cascade_errors = _consume_cascade_result(record_id, cascade)
+            result.cascade_archived += cascaded
+            result.errors.extend(cascade_errors)
             logger.info(
                 "expired: id=%d expires_at=%s → memory_archive (reason=%s)"
-                " · active_children=%d",
-                record_id, row["expires_at"], EXPIRED_REASON, len(children),
+                " · active_children=%d cascade_archived=%d",
+                record_id, row["expires_at"], EXPIRED_REASON, len(children), cascaded,
             )
         return result
     finally:

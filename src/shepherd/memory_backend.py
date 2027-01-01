@@ -536,7 +536,8 @@ class MemoryBackend(ABC):
 
         Returns:
             ``reason`` 为 ``'expired'`` / ``'superseded'`` 且级联跑过时返回
-            ``LineageCascadeResult``（0.9.0 M8 · #538-c），其余 ⇒ ``None``。
+            ``LineageCascadeResult``（0.9.0 M8 · #538-c；级联整体异常也返回携带
+            ``errors`` 的结果，不再返回 ``None``），其余 ``reason`` ⇒ ``None``。
         """
         ...
 
@@ -760,7 +761,12 @@ MEMORY_FACT_STORE_DDL: tuple[str, ...] = (
     content='memories',
     content_rowid='id'
 )""",
-    # 触发器：与 memory_archive_fts（015）同款，另补 au（UPDATE 先删旧值再插新值）
+    # 触发器：与 memory_archive_fts（015）同款写入形态，另补 au（UPDATE 先删旧值再插新值，
+    # 否则改过的 predicate / object / keywords 会留下陈旧索引项）。
+    # au 只随 **可索引列** 变化重建（``UPDATE OF predicate, object, keywords, category,
+    # agent_profile``）：``last_accessed`` / ``trust_score`` / ``confidence`` 等
+    # 非索引列每次写入都会 UPDATE 整行（memory_search 的 touch_accessed、decay、
+    # feedback）—— 不限列就是每次都 delete+insert 一次 FTS，写放大 + 拿写锁。
     """CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
     INSERT INTO memories_fts(rowid, predicate, object, keywords, category, agent_profile)
     VALUES (new.id, new.predicate, new.object, new.keywords, new.category, new.agent_profile);
@@ -769,7 +775,7 @@ END""",
     INSERT INTO memories_fts(memories_fts, rowid, predicate, object, keywords, category, agent_profile)
     VALUES ('delete', old.id, old.predicate, old.object, old.keywords, old.category, old.agent_profile);
 END""",
-    """CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    """CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF predicate, object, keywords, category, agent_profile ON memories BEGIN
     INSERT INTO memories_fts(memories_fts, rowid, predicate, object, keywords, category, agent_profile)
     VALUES ('delete', old.id, old.predicate, old.object, old.keywords, old.category, old.agent_profile);
     INSERT INTO memories_fts(rowid, predicate, object, keywords, category, agent_profile)
@@ -777,8 +783,30 @@ END""",
 END""",
 )
 
+#: ``memories_fts`` 的三只同步触发器（老库定义可能与 ``MEMORY_FACT_STORE_DDL`` 不一致 ——
+#: ``CREATE TRIGGER IF NOT EXISTS`` 不会更新已存在的定义 ⇒ 见 :meth:`ImprintBackend._ensure_fts_triggers`）。
+MEMORY_FTS_TRIGGER_NAMES: tuple[str, ...] = ("memories_ai", "memories_ad", "memories_au")
+
 #: 索引重建语句：**只在** ``memories_fts`` 本次新建时执行（老库里已有存量行 ⇒ 索引为空）。
 MEMORY_FTS_REBUILD_SQL = "INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')"
+
+
+def _trigger_ddl_signature(statement: str) -> str:
+    """触发器 DDL 的比对指纹：去 ``IF NOT EXISTS`` + 空白折叠。
+
+    SQLite 把 ``CREATE TRIGGER IF NOT EXISTS x …`` 落进 ``sqlite_master`` 时会去掉
+    ``IF NOT EXISTS``（其余文本按原样保留）⇒ 直接字符串比较恒不相等。
+    """
+    return " ".join((statement or "").replace("IF NOT EXISTS ", "", 1).split())
+
+
+def _fts_trigger_ddl(name: str) -> str:
+    """从 :data:`MEMORY_FACT_STORE_DDL` 取名为 ``name`` 的触发器 DDL（唯一真源）。"""
+    prefix = f"CREATE TRIGGER IF NOT EXISTS {name} "
+    for statement in MEMORY_FACT_STORE_DDL:
+        if statement.startswith(prefix):
+            return statement
+    raise KeyError(f"unknown FTS trigger: {name}")
 
 
 # ═══════════════════════════════════════════════
@@ -929,7 +957,8 @@ class ImprintBackend(MemoryBackend):
         1. **补列按 ``PRAGMA table_info`` 判列**（与 076 的 ``origin`` 同口径）：列已在
            就跳过，``ALTER TABLE … ADD COLUMN`` 只跑一次；
         2. **建表 / 索引 / 触发器 / 虚拟表一律 ``IF NOT EXISTS``**，DDL 文本与迁移 077
-           逐句一致（``MEMORY_FACT_STORE_DDL``，改一处要改两处）；
+           逐句一致（``MEMORY_FACT_STORE_DDL``，改一处要改两处）；触发器**另做定义校准**
+           （:meth:`_ensure_fts_triggers`）—— ``IF NOT EXISTS`` 不会替换老库里的旧定义；
         3. **索引重建只在 ``memories_fts`` 本次新建时做**：账本停在 015 的老库里已有存量
            行，新建的外部内容表索引是空的 ⇒ 必须 ``rebuild`` 一次；否则每次构造
            backend 都要扫一遍整张 ``memories``（无谓开销）。
@@ -946,8 +975,32 @@ class ImprintBackend(MemoryBackend):
         )
         for statement in MEMORY_FACT_STORE_DDL:
             conn.execute(statement)
+        self._ensure_fts_triggers(conn)
         if not fts_existed:
             conn.execute(MEMORY_FTS_REBUILD_SQL)
+
+    @staticmethod
+    def _ensure_fts_triggers(conn: sqlite3.Connection) -> None:
+        """按 ``sqlite_master`` 里的**实际定义**校准 ``memories_fts`` 三只同步触发器。
+
+        ``CREATE TRIGGER IF NOT EXISTS`` 遇到同名触发器直接跳过 ⇒ 老库（已带旧定义，例如
+        0.9.0 的 ``memories_au AFTER UPDATE ON memories``：任意列 UPDATE 都 delete+insert
+        一次 FTS）永远不会被升级。这里逐只比对归一化后的 DDL（SQLite 落盘会丢掉
+        ``IF NOT EXISTS``，故按去该串 + 空白折叠比对），不一致就 drop 再建；对得上就
+        一条 DDL 都不发（幂等，不触碰任何行）。
+        """
+        for name in MEMORY_FTS_TRIGGER_NAMES:
+            desired = _fts_trigger_ddl(name)
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+                (name,),
+            ).fetchone()
+            if row is not None and (
+                _trigger_ddl_signature(row["sql"]) == _trigger_ddl_signature(desired)
+            ):
+                continue
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            conn.execute(desired)
 
     @staticmethod
     def _ensure_index(
@@ -1726,8 +1779,9 @@ class ImprintBackend(MemoryBackend):
         归档提交后沿 ``memory_links`` 的 ``derived_from`` / ``supersedes`` 向下找 active 子行 ——
         仅 ``category='pattern'`` 且其全部 ``derived_from`` 父行都非 active 的子行被级联归档
         （reason ``parent_expired`` / ``parent_superseded``）；用户经验不级联；边留在
-        ``memory_links``。返回 ``LineageCascadeResult``（其余 reason / 级联异常 ⇒ ``None``，
-        级联失败只 warning，不影响本条已提交的归档）。
+        ``memory_links``。返回 ``LineageCascadeResult``（其余 reason ⇒ ``None``；级联整体
+        异常 ⇒ 带 ``errors`` 的 ``LineageCascadeResult``，**不再吞成 ``None``** —— 0.9.3
+        快修，级联失败仍然不阻塞本条已提交的归档，调用方也能看到发生了什么）。
         """
         now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
@@ -1762,7 +1816,11 @@ class ImprintBackend(MemoryBackend):
     async def _cascade_lineage_children(
         self, record_id: int, parent_reason: str,
     ) -> Optional[Any]:
-        """lineage 级联（归档提交之后跑）；任何异常只 warning，不向上抛。"""
+        """lineage 级联（归档提交之后跑）；异常**可观测**，不向上抛、也不吞成 ``None``。
+
+        级联失败不得阻塞已提交的主归档（既有语义），但必须让调用方看得见 —— 返回带
+        ``errors`` 的 ``LineageCascadeResult``（消息写明是哪个原因 / 哪类异常）。
+        """
         from .memory import lineage
 
         try:
@@ -1770,11 +1828,14 @@ class ImprintBackend(MemoryBackend):
                 self.db_path, record_id, parent_reason=parent_reason, backend=self,
             )
         except Exception as exc:  # noqa: BLE001 — 级联失败不影响已提交的归档
+            message = (
+                f"cascade {parent_reason} failed: {type(exc).__name__}: {exc}"
+            )[:300]
             logger.warning(
                 "lineage cascade failed for id=%s (%s): %s: %s",
                 record_id, parent_reason, type(exc).__name__, exc,
             )
-            return None
+            return lineage.LineageCascadeResult(errors=[message])
 
     async def confirm_memory(self, record_id: int) -> None:
         """人工确认记忆：晋升为长期记忆并锁定衰减。"""

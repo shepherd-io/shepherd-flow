@@ -430,6 +430,126 @@ class TestLineagePlaceholder:
 
 
 # ═══════════════════════════════════════════════
+# ④-bis 0.9.3 快修 · sweep 消费 LineageCascadeResult
+# ═══════════════════════════════════════════════
+
+
+class _ChildArchiveFailingBackend(ImprintBackend):
+    """级联子行归档（``reason='parent_expired'``）在指定 id 上失败，父行与其余照常。"""
+
+    def __init__(self, db_path: str, fail_ids: set[int]):
+        super().__init__(db_path=db_path)
+        self.fail_ids = set(fail_ids)
+
+    async def archive_to_external(self, record_id: int, reason: str):
+        if reason == "parent_expired" and int(record_id) in self.fail_ids:
+            raise sqlite3.OperationalError("child archive forced failure")
+        return await super().archive_to_external(record_id, reason)
+
+
+class TestCascadeResultConsumption:
+    """``sweep_expired`` 不再丢弃 ``archive_to_external`` 返回的级联结果。"""
+
+    async def test_cascade_archived_counts_cascaded_pattern_children(self, backend, db_path):
+        parent = await _seed(backend, expires_at=_ts(-60), predicate="obs.one")
+        pattern = await _seed(
+            backend, expires_at=None, predicate="pattern.obs", obj="归纳",
+            category="pattern", tier="long_term",
+        )
+        lesson = await _seed(
+            backend, expires_at=None, predicate="lesson.obs", obj="用户经验",
+            category="lesson", tier="long_term",
+        )
+        _insert_link(db_path, pattern, parent, "derived_from")
+        _insert_link(db_path, lesson, parent, "derived_from")
+
+        result = await sweep_expired(db_path, backend=backend, now=NOW)
+
+        assert (result.archived_expired, result.cascade_candidates) == (1, 2)
+        assert result.cascade_archived == 1, "级联归档的 pattern 子行数要进结果"
+        assert result.errors == []
+        reasons = {a["original_id"]: a["archived_reason"] for a in _archives(db_path)}
+        assert reasons == {parent: EXPIRED_REASON, pattern: "parent_expired"}
+        # 用户经验（非 pattern）不级联，仍在 memories
+        assert _ids(db_path, "SELECT id FROM memories WHERE status = 'active'") == [lesson]
+
+    async def test_child_archive_failure_is_merged_with_parent_prefix(self, db_path):
+        healthy = ImprintBackend(db_path=db_path)
+        parent = await _seed(healthy, expires_at=_ts(-60), predicate="obs.bad")
+        bad = await _seed(
+            healthy, expires_at=None, predicate="pattern.bad", obj="归纳1",
+            category="pattern", tier="long_term",
+        )
+        good = await _seed(
+            healthy, expires_at=None, predicate="pattern.good", obj="归纳2",
+            category="pattern", tier="long_term",
+        )
+        _insert_link(db_path, bad, parent, "derived_from")
+        _insert_link(db_path, good, parent, "derived_from")
+        backend = _ChildArchiveFailingBackend(db_path, fail_ids={bad})
+
+        result = await sweep_expired(db_path, backend=backend, now=NOW)
+
+        assert result.archived_expired == 1
+        assert result.cascade_archived == 1, "失败的子行不计数，成功的照计"
+        assert len(result.errors) == 1
+        assert f"parent id={parent}" in result.errors[0], "必须带父 id 前缀（归因）"
+        assert f"id={bad}" in result.errors[0], "子行错误原文保留（哪条子行）"
+        assert "child archive forced failure" in result.errors[0]
+        assert _ids(db_path, "SELECT id FROM memories WHERE status = 'active'") == [bad]
+
+    async def test_cascade_exception_is_merged_with_parent_prefix(
+        self, backend, db_path, monkeypatch,
+    ):
+        parent = await _seed(backend, expires_at=_ts(-60), predicate="obs.boom")
+        pattern = await _seed(
+            backend, expires_at=None, predicate="pattern.boom", obj="归纳",
+            category="pattern", tier="long_term",
+        )
+        _insert_link(db_path, pattern, parent, "derived_from")
+
+        async def boom(*a, **kw):
+            raise RuntimeError("cascade exploded")
+
+        monkeypatch.setattr("shepherd.memory.lineage.cascade_from_parent", boom)
+        result = await sweep_expired(db_path, backend=backend, now=NOW)
+
+        assert result.archived_expired == 1
+        assert result.cascade_archived == 0
+        assert len(result.errors) == 1
+        assert result.errors[0].startswith(f"parent id={parent}: ")
+        assert "cascade exploded" in result.errors[0]
+        # 级联失败不阻塞主归档：父行已归档，子行原样 active
+        assert [a["original_id"] for a in _archives(db_path)] == [parent]
+        assert _ids(db_path, "SELECT id FROM memories WHERE status = 'active'") == [pattern]
+
+    async def test_multi_parent_sweep_aggregates_cascade_counts(self, backend, db_path):
+        p1 = await _seed(backend, expires_at=_ts(-120), predicate="obs.p1")
+        p2 = await _seed(backend, expires_at=_ts(-60), predicate="obs.p2")
+        c1 = await _seed(
+            backend, expires_at=None, predicate="pattern.p1", obj="归纳1",
+            category="pattern", tier="long_term",
+        )
+        c2 = await _seed(
+            backend, expires_at=None, predicate="pattern.p2", obj="归纳2",
+            category="pattern", tier="long_term",
+        )
+        _insert_link(db_path, c1, p1, "derived_from")
+        _insert_link(db_path, c2, p2, "derived_from")
+
+        result = await sweep_expired(db_path, backend=backend, now=NOW)
+
+        assert (result.archived_expired, result.cascade_candidates) == (2, 2)
+        assert result.cascade_archived == 2, "多条过期父行的级联计数要汇总"
+        assert result.errors == []
+        reasons = {a["original_id"]: a["archived_reason"] for a in _archives(db_path)}
+        assert reasons == {
+            p1: EXPIRED_REASON, p2: EXPIRED_REASON,
+            c1: "parent_expired", c2: "parent_expired",
+        }
+
+
+# ═══════════════════════════════════════════════
 # ⑤ 旧库兼容 / 缺列缺表
 # ═══════════════════════════════════════════════
 

@@ -523,10 +523,12 @@ runtime.db —— 补跑 016 会立刻 `no such table: main.sessions`（`story_s
 
 **0.9.0 M1（迁移 077）的形态**：`memories` 加三列（`keywords` / `trust_score` / `expires_at`）+
 6 张 Fact Store 旁表 + `memories_fts`（FTS5，`content='memories'`）+ `memories_ai` / `memories_ad` /
-`memories_au` 三只同步触发器，细节见
+`memories_au` 三只同步触发器（0.9.3 起 `au` 限定列 `UPDATE OF predicate, object, keywords,
+category, agent_profile` —— 非索引列 UPDATE 不再重建 FTS），细节见
 [memory-retrieval-governance.md](memory-retrieval-governance.md) §2.5.1 / §7.7。运行期由
 `_ensure_memory_fact_store()` 逐句同构自愈（`rebuild` 只在 `memories_fts` 本次新建时执行 ——
-老库已有存量行，每次构造 backend 都扫全表不可接受）。
+老库已有存量行，每次构造 backend 都扫全表不可接受；触发器定义另由 `_ensure_fts_triggers()`
+按 `sqlite_master` 校准，旧定义会被 drop + 重建）。
 
 **0.9.0 M2（`remember` 扩展 + 刻印关键词双通道）的形态**：`remember(action='add')` 支持可选
 `entities` / `keywords` / `expires_at`（非法直接拒绝、不落库）；刻印提取的第 5 段 `keywords` 只写

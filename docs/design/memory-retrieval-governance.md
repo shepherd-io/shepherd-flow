@@ -898,8 +898,9 @@
   - `memories_fts` FTS5 虚拟表（`predicate, object, keywords, category, agent_profile`，
     `content='memories'`）与 `memories_ai` / `memories_ad` / `memories_au` 三只同步触发器
     （参照 015 的 `memory_archive_fts` 写法，另补 `au`：改过的 predicate / object / keywords
-    不留陈旧索引项）；文件末尾 `INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')`
-    把老库存量行补进索引。
+    不留陈旧索引项；**0.9.3 起 `au` 限定列** `AFTER UPDATE OF predicate, object, keywords,
+    category, agent_profile`，非索引列 UPDATE 不再重建 FTS，见 §7.15）；文件末尾
+    `INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')` 把老库存量行补进索引。
 - **实体按 profile 隔离**（设计 §一的「实体表需带 profile 归属列」）：`memory_entities` /
   `memory_entity_aliases` 带 `agent_profile TEXT NOT NULL DEFAULT ''`，唯一键一律是复合键
   `(agent_profile, norm_name)` / `(agent_profile, norm_alias)`（设计的字面「`norm_name`
@@ -1344,6 +1345,44 @@
   触发原因集合与 lineage 同源）。
 - **不改**：迁移 077 与自愈 DDL、`MEMORY_SCHEMA_MAX`、`MemoryCurator` 既有步骤与配置键、
   flow 契约、权限档、locale、M4 的 `fact_store` 实现。
+
+---
+
+### 7.15 落地记录（0.9.3 · 记忆子系统快修）
+
+> 两项快修，**无新迁移、无新配置键、无 locale 变更**：① expiration sweep 消费级联结果；
+> ② `memories_au` 触发器限定列 + 老库定义校准。
+
+- **① `sweep_expired` 消费 `LineageCascadeResult`**（`memory/expiration.py`）：
+  `ExpirationResult` 新增 `cascade_archived: int = 0`；逐条归档后把
+  `archive_to_external(record_id, 'expired')` 的返回值累计 `archived` 进 `cascade_archived`，
+  并把级联 `errors` 逐条加 `parent id=<父id>: ` 前缀合并进 `ExpirationResult.errors`
+  （子归档失败原文是 `id=<child>: …`、级联整体异常是 `cascade <reason> failed: …`，不前缀
+  就分不清是哪条过期父行的事件）。`CuratorReport.expiration_errors` 经既有透传即可见。
+- **级联异常不再吞成 `None`**（`memory_backend.py::_cascade_lineage_children`）：级联整体抛异常时
+  返回带 `errors` 的 `LineageCascadeResult`（`cascade <reason> failed: <异常类型>: <消息>`），
+  而不是 `None` —— `None` 只表示「这条 reason 不触发级联」。**「级联失败不阻塞主归档」的语义
+  不变**（归档已提交、子行原样 active）；非级联原因（`decay_bottom` / `capacity_overflow` /
+  `manual`）仍返回 `None`。`remember` 的 `_cascade_superseded` 行为不变（只报 `archived`）。
+- **② `memories_au` 只随可索引列重建**：迁移 077 与 `MEMORY_FACT_STORE_DDL` 同为
+  `AFTER UPDATE OF predicate, object, keywords, category, agent_profile ON memories`
+  （列集合以 `memories_fts` 的 FTS 列为准，一列不漏）。旧定义 `AFTER UPDATE` 对任意列
+  UPDATE（`last_accessed` 使用计量、`apply_decay`、`record_feedback`）都 delete+insert 一次
+  FTS ⇒ 写放大 + 拿写锁。
+- **老库升级路径**：`CREATE TRIGGER IF NOT EXISTS` 不会替换同名旧定义 ⇒
+  `ImprintBackend._ensure_fts_triggers()` 在每次 `_ensure_memory_fact_store()` 末尾按
+  `sqlite_master` 里的**实际定义**（去 `IF NOT EXISTS` + 空白折叠后比对，SQLite 落盘会丢掉
+  `IF NOT EXISTS`）逐只校准三只触发器，不一致就 `DROP TRIGGER` + 重建；对得上则一条 DDL 都不发
+  （幂等、不碰数据）。因此老库（生产 `memory.db` 账本停在 015、由运行期自愈补触发器；
+  或已带旧定义的库）在 backend 打开后 `sqlite_master` 里已是新定义，无需新迁移、不动
+  `MEMORY_SCHEMA_MAX`。
+- **测试**：`tests/test_memory_expiration.py` 新增 `TestCascadeResultConsumption`（级联成功计数 /
+  子归档失败带父 id 前缀 / 级联整体异常带父 id 前缀 / 多条过期父行汇总）；
+  `tests/test_memory_lineage.py::test_cascade_error_does_not_break_parent_archive`
+  同步契约（旧断言 `result is None` → 带 `errors` 的 `LineageCascadeResult`）；
+  `tests/test_memory_fact_store_schema.py` 新增 `TestMemoriesAuTriggerScoping`（触发器列集合 ==
+  FTS 列集合 / 非索引列 UPDATE 不触发（`total_changes == 1`）/ 五个索引列 UPDATE 仍重建 FTS /
+  老库旧定义打开即被替换 + 二次打开指纹不变）。
 
 ---
 

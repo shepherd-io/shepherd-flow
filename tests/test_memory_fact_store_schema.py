@@ -90,6 +90,35 @@ def _triggers(db_path: str) -> set[str]:
         conn.close()
 
 
+def _trigger_sql(db_path: str, name: str) -> str:
+    """``sqlite_master`` 里该触发器的**实际**定义（SQLite 落盘会去掉 ``IF NOT EXISTS``）。"""
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else ""
+
+
+def _update_changes(db_path: str, sql: str, params: tuple = ()) -> int:
+    """跑一条 UPDATE 的 ``total_changes`` 增量。
+
+    触发器体内的写入也计入 ``total_changes`` ⇒ 「触发器有没有真跑」一眼可见：
+    只改 ``memories`` 一行 = 1；``memories_au`` 真跑了（写 FTS5 虚表及其影子表）会明显
+    大于 1（本机实测 9 —— 具体数字随 FTS5 内部写入形状变，判据只用 ``== 1`` / ``> 1``）。
+    """
+    conn = _connect(db_path)
+    try:
+        before = conn.total_changes
+        conn.execute(sql, params)
+        conn.commit()
+        return conn.total_changes - before
+    finally:
+        conn.close()
+
+
 def _fingerprint(db_path: str) -> list[tuple[str, str, str]]:
     """库结构指纹（类型 / 名字 / DDL，含索引与触发器）—— 用来断言「0 变更」。"""
     conn = _connect(db_path)
@@ -306,6 +335,8 @@ class TestLedger015SelfHeal:
             assert table in tables, table
         assert "memories_fts" in tables
         assert set(NEW_TRIGGERS) <= _triggers(db)
+        # ledger-015 老库（原本没有触发器）自愈出来的 au 已是限定列的新定义
+        assert "AFTER UPDATE OF " in " ".join(_trigger_sql(db, "memories_au").split())
         # 存量行原样保留（不补列改写、不重启行），新列取默认值
         conn = _connect(db)
         try:
@@ -424,6 +455,125 @@ class TestMemoriesFtsTriggers:
         assert _match(db, "oolong") == []
         assert _match(db, "latte") == [keep]
         _fts_integrity_ok(db)
+
+
+# ── ④-bis memories_au 只随可索引列变化重建（0.9.3 快修）────────────────
+
+
+class TestMemoriesAuTriggerScoping:
+    """``memories_au`` 限定列：非索引列 UPDATE（``last_accessed`` 等）不再重建 FTS。
+
+    0.9.0 的 ``memories_au AFTER UPDATE ON memories`` 对**任意列**都 delete+insert 一次
+    FTS —— ``memory_search`` / prefetch 的 ``touch_accessed``、``apply_decay``、
+    ``record_feedback`` 都要 UPDATE 整行 ⇒ 写放大 + 拿写锁。
+    """
+
+    @pytest.fixture
+    def db(self, tmp_path) -> str:
+        db_path = str(tmp_path / "memory.db")
+        ImprintBackend(db_path=db_path)
+        return db_path
+
+    def test_trigger_is_scoped_to_exactly_the_fts_columns(self, db):
+        sql = " ".join(_trigger_sql(db, "memories_au").split())
+        assert "AFTER UPDATE OF " in sql, "au 必须限定列，而不是任意列 UPDATE"
+        scoped = sql.split("AFTER UPDATE OF ", 1)[1].split(" ON memories", 1)[0]
+        scoped_cols = {c.strip() for c in scoped.split(",")}
+        conn = _connect(db)
+        try:
+            fts_cols = {r[1] for r in conn.execute("PRAGMA table_info(memories_fts)")}
+        finally:
+            conn.close()
+        assert scoped_cols == fts_cols, "按 FTS 列为准，一列都不能漏"
+
+    @pytest.mark.parametrize(
+        ("column", "value"),
+        [
+            ("last_accessed", "'2026-12-31 10:00:00'"),
+            ("trust_score", "0.9"),
+            ("confidence", "0.8"),
+            ("updated_at", "'2026-12-31 10:00:00'"),
+        ],
+    )
+    def test_non_indexed_column_update_does_not_fire_the_fts_trigger(self, db, column, value):
+        mem_id = _insert_memory(db, predicate="prefers_tea", object_="oolong")
+
+        delta = _update_changes(
+            db, f"UPDATE memories SET {column} = {value} WHERE id = ?", (mem_id,),
+        )
+
+        assert delta == 1, "非索引列 UPDATE 不得触发 memories_au（否则就是 delete+insert FTS）"
+        assert _match(db, "oolong") == [mem_id]
+        _fts_integrity_ok(db)
+
+    @pytest.mark.parametrize(
+        ("column", "old", "new"),
+        [
+            ("predicate", "predold", "prednew"),
+            ("object", "objold", "objnew"),
+            ("keywords", "kwold", "kwnew"),
+            ("category", "catold", "catnew"),
+            ("agent_profile", "profone", "proftwo"),
+        ],
+    )
+    def test_indexed_column_update_still_rebuilds_the_fts_entry(self, db, column, old, new):
+        mem_id = _insert_memory(
+            db, predicate="predold", object_="objold", keywords="kwold",
+            category="catold", agent_profile="profone",
+        )
+        assert _match(db, old) == [mem_id]
+
+        delta = _update_changes(
+            db, f"UPDATE memories SET {column} = ? WHERE id = ?", (new, mem_id),
+        )
+
+        assert delta > 1, "索引列 UPDATE 仍要触发 memories_au（FTS 被 delete+insert）"
+        assert _match(db, new) == [mem_id]
+        assert _match(db, old) == [], "旧值不留陈旧索引项"
+        _fts_integrity_ok(db)
+
+    def test_legacy_trigger_definition_is_replaced_when_the_db_is_opened(self, tmp_path):
+        """老库（0.9.0 的 ``memories_au AFTER UPDATE``）打开后必须已被替换成新定义。"""
+        db = str(tmp_path / "memory.db")
+        ImprintBackend(db_path=db)
+        conn = _connect(db)
+        try:  # 模拟老库：把 memories_au 换回不限列的旧定义
+            conn.execute("DROP TRIGGER memories_au")
+            conn.execute(
+                "CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN"
+                " INSERT INTO memories_fts(memories_fts, rowid, predicate, object, keywords,"
+                " category, agent_profile) VALUES ('delete', old.id, old.predicate,"
+                " old.object, old.keywords, old.category, old.agent_profile);"
+                " INSERT INTO memories_fts(rowid, predicate, object, keywords, category,"
+                " agent_profile) VALUES (new.id, new.predicate, new.object, new.keywords,"
+                " new.category, new.agent_profile);"
+                " END"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        mem_id = _insert_memory(db, predicate="prefers_tea", object_="oolong")
+        # 旧定义确实生效（反证）：非索引列 UPDATE 也写 FTS ⇒ 增量 > 1（只改 memories 才是 1）
+        assert _update_changes(
+            db, "UPDATE memories SET last_accessed = ? WHERE id = ?",
+            ("2026-12-31 10:00:00", mem_id),
+        ) > 1
+
+        ImprintBackend(db_path=db)  # 重新打开 ⇒ 自愈校准触发器定义（drop + recreate）
+
+        sql = " ".join(_trigger_sql(db, "memories_au").split())
+        assert "AFTER UPDATE OF " in sql, "sqlite_master 里必须已是新定义"
+        assert "AFTER UPDATE ON memories" not in sql
+        assert _update_changes(
+            db, "UPDATE memories SET last_accessed = ? WHERE id = ?",
+            ("2026-12-31 11:00:00", mem_id),
+        ) == 1
+        assert _match(db, "oolong") == [mem_id]
+        _fts_integrity_ok(db)
+        # 已对齐后再次打开 ⇒ 结构指纹不变（幂等，不发多余 DDL）
+        before = _fingerprint(db)
+        ImprintBackend(db_path=db)
+        assert _fingerprint(db) == before
 
 
 # ── ⑤ 旧字段读 / 旧调用兼容 ────────────────────────────────────────────
