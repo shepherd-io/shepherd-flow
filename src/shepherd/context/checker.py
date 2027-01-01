@@ -43,6 +43,8 @@ class ContextChecker:
         protected_recent_turns: 保护区轮数（规则 C）。
         enable_rule_c: 是否启用反向完备性（默认开）。
         enable_turn_step_pairing: 是否启用 Turn/Step 配对校验（P2，默认开）。
+        enable_in_turn_tool_accounting: 是否启用回合内工具调用守恒校验
+            （0.9.2 · #582，默认开；与 ``turn_step_pairing`` 相互独立）。
     """
 
     def __init__(
@@ -53,6 +55,7 @@ class ContextChecker:
         protected_recent_turns: int = 5,
         enable_rule_c: bool = True,
         enable_turn_step_pairing: bool = True,
+        enable_in_turn_tool_accounting: bool = True,
     ) -> None:
         self._audit = audit_logger
         if runtime_db_path is None:
@@ -64,6 +67,7 @@ class ContextChecker:
         self.protected_recent_turns = protected_recent_turns
         self.enable_rule_c = enable_rule_c
         self.enable_turn_step_pairing = enable_turn_step_pairing
+        self.enable_in_turn_tool_accounting = enable_in_turn_tool_accounting
 
     # ── 主入口（loop.py 捕获点调用）────────────────────
 
@@ -108,6 +112,14 @@ class ContextChecker:
                     # 避免重复记录同一批次（loop 内多次 llm.chat 同一次压缩）
                     existing_ids = {b.get("compression_id") for b in compression_batches}
                     if comp.compression_id not in existing_ids:
+                        # 0.9.2 · #582：两个守恒计数与批次**同一次落账**，不能只写
+                        # 计数到内存（否则检查器有记录却没计数 = 遗漏）。
+                        dropped_calls = int(
+                            getattr(comp, "dropped_tool_calls", 0) or 0
+                        )
+                        accounted_calls = int(
+                            getattr(comp, "accounted_tool_calls", 0) or 0
+                        )
                         self._audit.log_compression_batch(
                             session_id=session_id,
                             compression_id=comp.compression_id,
@@ -115,15 +127,32 @@ class ContextChecker:
                             summary_preview=(
                                 getattr(comp, "summary", "") or ""
                             )[:200],
+                            dropped_tool_calls=dropped_calls,
+                            accounted_tool_calls=accounted_calls,
                         )
                         compression_batches.append(
                             {
                                 "compression_id": comp.compression_id,
                                 "turn_range": getattr(comp, "turn_range", ""),
+                                "dropped_tool_calls": dropped_calls,
+                                "accounted_tool_calls": accounted_calls,
                             }
                         )
             except Exception as exc:  # pragma: no cover
                 logger.debug("compression batch record failed: %s", exc)
+
+        # 0.9.2 · #582-fix：本次 run 的「当前批次」id（ctx.compression）
+        # —— 动作账本只活当前 run：只有**当前批次**有回合内丢弃才要求 system
+        # 提示带账本区块；旧批次（前几个 run 留在 compression_batches 里）只
+        # 查计数守恒，不得拿它要求当前 run 的账本（防跨 run 误报）。
+        # ctx 由调用方传了但没有压缩 ⇒ ""（本次 run 没有压缩批次）。
+        current_compression_id: str | None = None
+        if ctx is not None:
+            _cur_comp = getattr(ctx, "compression", None)
+            current_compression_id = (
+                str(getattr(_cur_comp, "compression_id", "") or "")
+                if _cur_comp is not None else ""
+            )
 
         # 1. 读 runtime.db 日志消息（只读）
         log_messages: list[dict[str, Any]] = []
@@ -164,6 +193,11 @@ class ContextChecker:
                 protected_recent_turns=self.protected_recent_turns,
                 enable_rule_c=self.enable_rule_c,
                 enable_turn_step_pairing=self.enable_turn_step_pairing,
+                # 0.9.2 · #582：动作账本区块是否可见只能看 system 提示原文，
+                # 不能靠 summary_preview 的截断文本（设计 §3.5）。
+                system_prompt=system_prompt,
+                enable_in_turn_tool_accounting=self.enable_in_turn_tool_accounting,
+                current_compression_id=current_compression_id,
             )
         except Exception as exc:  # pragma: no cover
             # 对比逻辑自身异常 → 记录 error，不阻断
@@ -215,6 +249,26 @@ class ContextChecker:
                 except Exception as exc:  # pragma: no cover
                     logger.warning(
                         "[context-check] pairing record failed: %s", exc
+                    )
+
+        # 3c. 0.9.2 · #582：回合内工具调用守恒单独落账（check_type='in_turn_tool_accounting'）
+        # 与 turn_step_pairing 相互独立（不改它的原职责）：每次 LLM 请求各 1 条。
+        accounting_results = [
+            r for r in results if r.check_type == "in_turn_tool_accounting"
+        ]
+        if self.enable_in_turn_tool_accounting and accounting_results:
+            for ar in accounting_results:
+                try:
+                    self._audit.log_context_check(
+                        session_id=session_id,
+                        turn_number=turn,
+                        check_type=ar.check_type,
+                        status=ar.status,
+                        detail=ar.detail,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 落账失败不影响校验
+                    logger.warning(
+                        "[context-check] in-turn accounting record failed: %s", exc
                     )
 
         # 4. 告警（不阻断）

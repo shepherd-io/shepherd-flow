@@ -2460,7 +2460,13 @@ class _InLoopCompressor:
     # ── 记账 ─────────────────────────────────
 
     def _record_batch(self, compress_result: Any) -> None:
-        """把压缩批次落 ``compression_batches`` 台账（规则 B 的合法裁剪证据）."""
+        """把压缩批次落 ``compression_batches`` 台账（规则 B 的合法裁剪证据）.
+
+        0.9.2 · #582：同一次落账带上动作账本的**两个守恒计数**
+        （``dropped_tool_calls`` / ``accounted_tool_calls``），checker 的
+        ``in_turn_tool_accounting`` 据此判等 —— 批次记录与计数不能分开写，
+        否则 checker 有记录却读不到计数。
+        """
         try:
             if self._ctx is not None:
                 self._ctx.compression = compress_result
@@ -2475,6 +2481,12 @@ class _InLoopCompressor:
                 compression_id=str(getattr(compress_result, "compression_id", "") or ""),
                 turn_range=str(getattr(compress_result, "turn_range", "") or ""),
                 summary_preview=str(getattr(compress_result, "summary", "") or "")[:200],
+                dropped_tool_calls=int(
+                    getattr(compress_result, "dropped_tool_calls", 0) or 0
+                ),
+                accounted_tool_calls=int(
+                    getattr(compress_result, "accounted_tool_calls", 0) or 0
+                ),
             )
         except Exception:  # noqa: BLE001
             pass
