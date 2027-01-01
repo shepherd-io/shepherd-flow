@@ -2,7 +2,7 @@
 
 > 面向读者：改身份层、签发凭据、做门户权限页的贡献者 · 前置阅读：[统一身份](unified-uid.md)、[账号身份](account-identity.md)、[接入与成员](access-and-membership.md)
 >
-> 状态：**P0（数据与领域层）、P1a/P1b（凭据派生 + 运行时 gate）、P1c（运维 CLI）、P2a（申请 / 查询 / 确认 / 拒绝五个端点）、P2b（撤销 + owner 反查）、P3（写路径条件更新 + 快照边界）已实现**。**P4（门户）不在内核交付范围**：通用 Web 只服务个人，多人协作由集成方基于 API 自建（见 ADR 2026-12-12）。本文只描述已落地的那一层。
+> 状态：**P0（数据与领域层）、P1a/P1b（凭据派生 + 运行时 gate）、P1c（运维 CLI）、P2a（申请 / 查询 / 确认 / 拒绝五个端点）、P2b（撤销 + owner 反查）、P3（写路径条件更新 + 快照边界）已实现**。**0.9.1 增补（[ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md)）**：owner HTTP 开通 / key 铸造 / 无旧 key 重置（§6.5）与 B1 `credential_revision` 两轴（§2 / §3）。**P4（门户）不在内核交付范围**：通用 Web 只服务个人，多人协作由集成方基于 API 自建（见 ADR 2026-12-12）。本文只描述已落地的那一层。
 
 一句话定位：**「这个智能体归谁」是一条有状态的绑定关系，不是凭据上的一个字段** —— 人在自己的身份下确认，之后撤销 / 换绑 / 改授权都留痕，旧凭据按版本线自然失效。
 
@@ -23,7 +23,7 @@
 
 ## 二、数据模型（`identity.db`）
 
-四张表与既有身份表**同库、同初始化入口**（`src/shepherd/identity_store.py::_ensure_schema` 的语句元组），老库重复执行即自愈。
+四张表与既有身份表**同库、同初始化入口**（`src/shepherd/identity_store.py::_ensure_schema` 的语句元组），老库重复执行即自愈。**归属四张表都在 `identity.db`；凭据表 `agent_keys` 仍在 `flow.db`** —— 归属与凭据是**分库**的，跨二者的写（发 key / 重置 key）没有单事务，只能按 fail-safe 顺序编排（§6.5）。
 
 ### `agent_ownership` —— 当前事实
 
@@ -32,7 +32,8 @@
 | `agent_uid` | TEXT **PK** | 智能体 uid；主键 ⇒ **一个 agent 只有一个 owner** |
 | `owner_uid` | TEXT NOT NULL | 绑定的人类 uid |
 | `status` | TEXT NOT NULL | `active` / `revoked` |
-| `revision` | INTEGER NOT NULL DEFAULT 1 | **绑定、授权、撤销共用的一条版本线**，只增不减 |
+| `revision` | INTEGER NOT NULL DEFAULT 1 | **归属与授权的 CAS 版本线**（`expected_revision` 的判据），只增不减；0.9.1 起**不再**表达凭据代际（见下行的 `credential_revision`） |
+| `credential_revision` | INTEGER NOT NULL DEFAULT 1 | **凭据纪元**（0.9.1 · [ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md)）：只有 revoke / 换绑 / owner 重置才 +1；`agent_keys.authz_revision` 与它比较。老库自愈回填 `= revision`，只读缺列按 `revision` 兜底（`Ownership.effective_credential_revision`） |
 | `created_at` | TEXT NOT NULL | 行的出生时间（换绑不改） |
 | `confirmed_at` | TEXT NOT NULL DEFAULT '' | 最近一次确认时间 |
 | `revoked_at` | TEXT NOT NULL DEFAULT '' | 最近一次撤销时间（重新绑定时清空） |
@@ -64,7 +65,7 @@
 | `event_id` | INTEGER PK AUTOINCREMENT | 追加序 |
 | `agent_uid` | TEXT NOT NULL | 主体 |
 | `owner_uid` | TEXT NOT NULL DEFAULT '' | 请求 / 确认时的目标 owner |
-| `action` | TEXT NOT NULL | `request` / `confirm` / `reject` / `expire` / `revoke` / `grant` / `regrant` |
+| `action` | TEXT NOT NULL | `request` / `confirm` / `reject` / `expire` / `revoke` / `grant` / `regrant` / `provision`（0.9.1 · owner HTTP 开通，[ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md)） |
 | `actor_uid` | TEXT NOT NULL | 操作人（惰性过期为 `''`） |
 | `actor_kind` | TEXT NOT NULL | `agent` / `human` / `admin`（惰性过期写 `system`） |
 | `request_id` | TEXT NOT NULL DEFAULT '' | 关联请求 |
@@ -105,14 +106,25 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 
 ### `revision` 的语义（P1 的判依据）
 
-| 时刻 | revision |
-|---|---|
-| 首次确认 | `1` |
-| 每次 `set_grants` | `+1` |
-| 每次 `revoke` | `+1` |
-| 撤销后重新确认（`regrant`） | `+1` |
+| 时刻 | `revision` | `credential_revision` |
+|---|---|---|
+| 首次确认 / `provision`（0.9.1） | `1` | `1` |
+| 每次 `set_grants` | `+1` | 不变 |
+| 每次 `set_default_authorization`（状态真变） | `+1` | 不变 |
+| 每次 `revoke` | `+1` | `+1` |
+| 撤销后重新确认（`regrant`，换绑） | `+1` | `+1` |
+| owner 手动重置（0.9.1 · `POST .../keys/rotate`） | 不变 | `+1` |
+| `backfill_default_grants`（存量回填） | 不变 | 不变 |
+| `mint_key`（追加一把 key） | 不变 | 不变 |
 
-凭据记录**签发时**读到的 revision；请求时若 `binding.revision != credential.authz_revision`，即判 `authz_stale`。因为只增不减，撤销前的旧凭据永远追不上新值 —— 不需要全量吊销该 agent 的其他 key。
+**两轴的分工（0.9.1 · [ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md)）**：
+
+- `revision` = **归属与授权变更的 CAS 版本**。`expected_revision`（`PUT .../grants` / default-authorization）与条件更新的 `WHERE revision = ?` 都看它；每次归属 / 授权变更都只增不减。
+- `credential_revision` = **凭据纪元**，只表达「哪些凭据还有效」。只有**撤销 / 换绑 / owner 变更 / owner 重置**才抬它；授权变更（`set_grants` / `set_default_authorization`）只抬 `revision`，**不再使长期 key 失效**。
+
+凭据记录**签发时**读到的凭据纪元（`agent_keys.authz_revision`）；请求时若 `binding.effective_credential_revision != credential.authz_revision`，即判 `authz_stale`。授权是否放行仍是**每请求 live 读**授权集合 ⇒ 改授权之后旧 key 依然有效，但权限集合立刻是新集合（提权立刻可用、回收立刻拒绝）。因为只增不减，撤销前的旧凭据永远追不上新值 —— 仍不需要全量吊销该 agent 的其他 key。
+
+**老库自愈与兜底**：`IdentityStore._ensure_schema` 在 `agent_ownership` 缺 `credential_revision` 时 `ALTER TABLE ... ADD COLUMN credential_revision INTEGER NOT NULL DEFAULT 0` 并 `UPDATE ... SET credential_revision = revision WHERE credential_revision = 0`（并发 `duplicate column name` 按既有惯例吞掉）；`_ownership_from_row` 读 `SELECT *` 行时缺列 / 0 一律按 `revision` 兜底，只读连接**不 ALTER**（`Ownership.effective_credential_revision = credential_revision or revision`）。已 stale 的 key 不会因回填变成有效。
 
 ---
 
@@ -185,8 +197,8 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 | `request_binding(agent_uid, target_owner_uid, *, idempotency_key, ttl_seconds=600)` | 发起请求，返回 `(request_id, claim_token)`；token 只返回一次。同键重放：未过期的请求返回同一 `request_id` + 空 token；**已过期的请求签一条新请求**（#320：旧请求落 `expired` 并让出幂等键） | `ownership_exists`（已绑定，须先 revoke）、`invalid_target_owner`（自己认领自己）、`invalid_uid`、`invalid_ttl` |
 | `confirm(request_id, actor_uid, *, initial_grants=None)` | 目标 owner 本人确认；同事务写 active 绑定 + 默认 self 授权 ∪ `initial_grants` + 事件（`initial_grants` 超出基线的部分由接口层/CLI 先过 owner 天花板） | `request_not_found`、`not_target_owner`、`request_expired`、`already_decided` |
 | `reject(request_id, actor_uid)` | 目标 owner 本人拒绝 | 同上 |
-| `revoke(agent_uid, actor_uid, actor_kind, *, reason)` | owner 本人或 `admin` 撤销；`revision += 1` | `agent_not_bound`、`not_owner`、`invalid_actor_kind` |
-| `set_grants(agent_uid, actor_uid, grants, *, expected_revision=None, reason="", actor_kind="human")` | **完整替换**授权集合；集合有变 ⇒ `revision += 1` + 一条 `grant` 事件；集合一字不差 ⇒ 幂等原样返回；`expected_revision` 与事务内读到的版本不符 ⇒ 整笔回滚 | `agent_not_bound`、`not_owner`、`unknown_scope`、`scope_not_grantable`、`acting_as_mismatch`、`revision_conflict`（含非整数 `expected_revision`，fail closed） |
+| `revoke(agent_uid, actor_uid, actor_kind, *, reason)` | owner 本人或 `admin` 撤销；`revision += 1` 且 `credential_revision += 1`（0.9.1 · ADR-A112：旧 key 全部失效） | `agent_not_bound`、`not_owner`、`invalid_actor_kind` |
+| `set_grants(agent_uid, actor_uid, grants, *, expected_revision=None, reason="", actor_kind="human")` | **完整替换**授权集合；集合有变 ⇒ `revision += 1` + 一条 `grant` 事件（**`credential_revision` 不变 ⇒ 长期 key 不失效**，0.9.1 · ADR-A112）；集合一字不差 ⇒ 幂等原样返回；`expected_revision` 与事务内读到的版本不符 ⇒ 整笔回滚 | `agent_not_bound`、`not_owner`、`unknown_scope`、`scope_not_grantable`、`acting_as_mismatch`、`revision_conflict`（含非整数 `expected_revision`，fail closed） |
 | `get_binding(agent_uid)` / `list_agents_of(owner_uid, *, include_revoked=False)` | 读事实（任何状态都返回；调用方自己判 `status`） | — |
 | `get_request(request_id)` / `list_events(agent_uid)` | 读请求行与审计轨迹 | — |
 | `has_grant(agent_uid, scope, acting_as="self", *, imply_write=True)` | **只看授权表**，不判绑定状态 | 未知作用域返回 `False`（不抛错） |
@@ -206,7 +218,7 @@ revoked --request--> pending --confirm--> active   (rebind，revision 继续递�
 ### 6.1 HTTP 端点（P2a 申请 / 查询 / 确认 / 拒绝 + P2b 撤销 / owner 反查）
 
 P2a 落前五条（申请 / 查询绑定 / 查询请求 / 确认 / 拒绝），P2b 落后两条
-（撤销 / owner 反查）。一条一 PR。
+（撤销 / owner 反查）。一条一 PR。**0.9.1 另加三行**（`POST /v1/identities`、`POST /v1/agents/{agentUid}/keys`、`POST /v1/agents/{agentUid}/keys/rotate`，见 [§6.5](#65-owner-开通--铸造--重置-key091--adr-a112)）。
 
 | 方法与路径 | 凭据 | 谁能调 | 成功 | 关键失败码 |
 |---|---|---|---|---|
@@ -304,8 +316,8 @@ P5b 一条的语义（owner 自管授权）：
   （清空必须显式 `--clear`，否则「什么也没给」与「刻意清空」在命令行上长得一样）。
 - 🔴 **不开放管理员改授权**：API 没有 admin 凭据种类，管理员通道只有 CLI；请求体里出现
   `actor_uid` / `owner_uid` / `admin` 之类字段即 400 `unknown_body_field`。
-- 改授权 = 抬 `revision` ⇒ 旧 revision 的凭据下一次业务请求即 `authz_stale`（不必逐一
-  吊销 key，与撤销同一套口径）。
+- 改授权 = 抬 `revision`（**不抬 `credential_revision`**）⇒ 长期 key **继续有效**，
+  授权集合每请求 live 读 ⇒ 提权立即生效、回收立即拒绝（0.9.1 · [ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md)）。使旧 key 失效的是 `credential_revision`：**revoke / 换绑 / owner 变更 / owner 手动重置** 才抬它（旧语义「改授权抬 revision ⇒ 旧 key `authz_stale`」已作废）。
 
 默认授权开关一条的语义（#395 · `PUT /v1/agents/{agentUid}/ownership/default-authorization`）：
 
@@ -319,7 +331,7 @@ P5b 一条的语义（owner 自管授权）：
   `grant_exceeds_owner` + `details.scope`。
 - **幂等**：开关已是目标状态 ⇒ 200、`revision` 不变、不写事件。状态真变了 ⇒
   `revision += 1` + 一条 `grant` 事件（`actor` = 本次 owner，`reason` 带
-  `default_authorization=enabled|disabled`）。
+  `default_authorization=enabled|disabled`）；`credential_revision` 不变 ⇒ 长期 key 不失效（0.9.1 · ADR-A112）。
 - **不另造返回形状**：成功 200 与 `GET /v1/agents/{agentUid}/ownership` 同投影
   （`OwnershipBinding`），其中 `default_authorization_enabled` 即开关当前状态 —— 它就是
   `grants` 里有没有那一行，不另存一列。
@@ -361,6 +373,8 @@ P1b 的 `subjects.verified_subject()` 对**没有绑定**的 agent 返回 `agent
 它不铸凭据。第一把凭据仍按下面 6.4 的顺序（CLI request → confirm → mint）产生 ——
 把 mint 也开放给 HTTP，等于让「任意持票主体」能给自己造出一个受信任身份，
 这不是归属端点该管的事。
+
+> 🔁 **0.9.1 起本节的「HTTP 不开放 mint」已被 [ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md) 取代**（新增 owner 开通 / 铸造 / 无旧 key 重置三个 HTTP 端点，见 §6.5）。本节与 §6.4 的流程描述**原样保留**，作为「旧的邀请码 / enrollment 入口」口径：`request → confirm → mint`、bootstrap 例外只开在申请端点、enrollment bootstrap 都仍然有效、判定一行未改。现行的两个入口：owner 直接开通（§6.5，主动建新 agent）与邀请码 / enrollment（§6.4，既有 agent 自助申请）。
 
 ### 6.3 运维 CLI（排障与离线入口，P2a 之后仍保留）
 
@@ -416,6 +430,7 @@ CLI **只做转接**：解析参数 → 调领域层 → 上屏，不写一行 S
    `authz_revision` 从绑定**派生**（不再接受调用方自述 owner）。当前没有 mint 的 CLI
    入口，由宿主进程 / 部署脚本调用。🔴 **P2 不提供 mint 端点**：归属端点管的是
    「关系」，不是「发证」；申请端点关归属级只为解开死锁，签发 gate 一行未动。
+   > 🔁 **0.9.1 起本条已被 [ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md) 取代**：owner 可以通过 HTTP 铸造（`POST /v1/agents/{agentUid}/keys`）与无旧 key 重置（`.../keys/rotate`），**第一把凭据不再只能靠 CLI**；上面 1–4 步仍然是邀请码 / enrollment 入口的现行流程（不变），不是唯一入口。两入口并存见 §6.5。
 5. **验收**：`shepherd ownership show --agent <agent_uid>` 看得到 `status=active`、
    `revision=1` 与授权集合；随便调一个受保护命令，401 / 403 应为 `0` 且不再出现
    `agent_not_bound`。
@@ -424,13 +439,42 @@ CLI **只做转接**：解析参数 → 调领域层 → 上屏，不写一行 S
 **重新铸凭据**。撤销不会吊销已有的 key，它们在下一次请求时以 `authz_stale` 被拒
 （见 §八）。
 
+### 6.5 owner 开通 / 铸造 / 重置 key（0.9.1 · [ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md)）
+
+这三个端点是「人类 owner 的工作台入口」：主动建一个 agent、给它发 key、丢了 key 再把它
+救回来。**不需要预置身份、不需要邀请码、不需要旧 key**。判据顺序与 `PUT .../grants`
+同款（`who.kind != "human"` 或人类带 `agent:<uid>` 代理身份 ⇒ 403 `kind_not_human` →
+请求体白名单 ⇒ 400 → 无 active 绑定 ⇒ 404 `agent_not_bound` → 非 owner ⇒ 403
+`not_owner` → 目标 disabled ⇒ 403 `account_disabled` → 服务层）。
+
+| 方法与路径 | 凭据 | 谁能调 | 成功 | 关键失败码 |
+|---|---|---|---|---|
+| `POST /v1/identities` | human | active human 本人 | `201` `IdentityProjection`（与 `GET /v1/identities/{uid}` 同形状；无 key 明文） | `kind_not_human`（403，agent / app / 代理身份）、`invalid_argument`（400，`kind_required` / `kind_not_string` / `kind_must_be_agent` / `display_name_*` / `framework_*` / `unknown_body_field`） |
+| `POST /v1/agents/{agentUid}/keys` | human | **当前 active owner 本人** | `201 {key, expires_at_ms: null}`（追加一把，不撤销已有 key；`Cache-Control: no-store`） | `not_owner`（403）、`kind_not_human`（403）、`agent_not_bound`（**404**）、`account_disabled`（403）、`invalid_argument`（400，`label_not_string` / `label_too_long` / `unknown_body_field`） |
+| `POST /v1/agents/{agentUid}/keys/rotate` | human | **当前 active owner 本人** | `200 {key, expires_at_ms: null}`（**lost-key reset**，不需要旧 key） | 同上（顺序与码完全相同） |
+
+- **owner 丢失 key 重置（lost-key reset）**：`POST .../keys/rotate` 是「忘记密码」的
+  入口 —— **先抬凭据纪元、再作废旧 key、铸一把新的**。uid 不变、归属不变、授权集合不变、
+  `revision` 不变；`credential_revision += 1`；该 agent 名下**全部** active 凭据（长期
+  key、enrollment bootstrap、换票短票，不区分 `aud` / `label`）置 `revoked`，随后铸一把
+  `aud` 取自服务端配置、`ttl_seconds=None` 的新 key。当前一把 active key 都没有时仍成功
+  （撤销 0 行，照样铸新 key）⇒ **反复重试始终能恢复，不会锁死**。明文只在本次响应里
+  （`Cache-Control: no-store`；不写日志 / 事件 / 审计，只落 `key_hash`）。
+- **跨库顺序（fail-safe，无分布式事务）**：归属表在 `identity.db`、`agent_keys` 在
+  `flow.db`。步骤 1：`identity.db` 单事务内校验 active 绑定 + owner 仍是本人，`credential_revision = effective + 1`，CAS `WHERE agent_uid=? AND status='active' AND credential_revision=?` 命中 1 行，提交（`OwnershipStore.rotate_credential_revision`，**不写归属事件、不动 `revision` 与 grants**）。步骤 2：`flow.db` 一个 `BEGIN IMMEDIATE` 事务里 `credentials.revoke_agent_keys(conn, uid)` + `mint_key(..., owner_uid=本人, ttl_seconds=None)` + 提交（`identity_provisioning.rotate_agent_key`）。任一步失败或响应丢失 ⇒ **旧 key 已不可用**（纪元已抬或行已撤销），owner 再调一次即可恢复；不会留下「失败后旧 key 还能用」的状态。`flow.db` 打不开 / 不可写 ⇒ 500 `flow_db_unavailable`（与 `POST /v1/auth/agent-exchange` 同一映射，**不建库**）。
+- **请求体白名单只有 `label`**（可选字符串，trim 后 ≤128）：`ttl_seconds` / `owner_uid` / `aud` / `expires_at_ms` / `key` / `token` / `old_key` 一律 400 `unknown_body_field` —— 有效期恒「不过期」、受众由服务端给、owner 只来自凭据、重置端点不需要旧 key 材料。
+- **身份保留**：重置只换钥匙，不换身份 —— `agent_ownership.owner_uid` / `revision` / 授权集合、`identities` 行、`agent_ownership_events` 都不动；agent 记在项目成员 / 任务 / Issue 上的引用全部照旧，只是旧 key 下一次请求即被拒（`key_revoked` 或 `authz_stale`，fail closed）。
+- **不改旧链路**：邀请码 / enrollment（`POST /v1/agent-enrollments`）/ `request → confirm` / bootstrap exchange 判定一行不改；`credentials.rotate_key(old_token)`（已知旧 key 时旋那一把的 CLI 语义）保持不动，本端点不调用它。`POST /v1/identities` 只建 kernel-native 身份（不自动建 Flute 绑定 / `account_bindings` / profile）。
+- **非幂等与无上限**：三个端点都没有 `Idempotency-Key`（重复提交会建出多个 agent / 多把 key，并发 rotate 最后写入者生效）；不设 owner 级 agent 数量上限，也不设每 agent key 数量上限。
+- **部署前提**：这三个端点写 `identity.db` 与 `flow.db` ⇒ 默认只读的 `api-render` 部署用不了，需要可写部署（`--writable`，见 [api-deploy.md](../api-deploy.md) §4.2）。
+
 ---
 
 ## 七、本层不做什么
 
 - ~~不改运行时判定~~：**#28 P1b 已接入**、**#51 P5a 再接入授权级**，`subjects.verified_subject` 从四级变六级（见下一节）；
-- ~~不动凭据~~：**#28 P1a/P1b 已接入** —— `agent_keys` 增加 `authz_revision`，`mint_key()` 对智能体从绑定派生 owner / revision（不再接受自述），`subjects.verified_subject` 第三级按 revision 判定；人类 / app 路径一行未改；
-- ~~不提供 HTTP~~：**#28 P2a 已接入 5 个端点、P2b 已接入撤销与 owner 反查 2 个端点**（见 §6.1）；HTTP 层不写一条 SQL —— 七条路由全部走 `identity_ownership.OwnershipStore`（撤销与反查也一样）。
+- ~~不动凭据~~：**#28 P1a/P1b 已接入** —— `agent_keys` 增加 `authz_revision`，`mint_key()` 对智能体从绑定派生 owner / 凭据纪元（不再接受自述），`subjects.verified_subject` 第三级按凭据纪元判定；人类 / app 路径一行未改；**0.9.1 起凭据纪元 = `agent_ownership.credential_revision`**（[ADR-A112](../adr/ADR-A112-provisioning-agent-identity-http.md)：授权变更不再使 key 失效，只有 revoke / 换绑 / owner 重置才抬纪元）；
+- ~~不提供 HTTP~~：**#28 P2a 已接入 5 个端点、P2b 已接入撤销与 owner 反查 2 个端点**（见 §6.1）；HTTP 层不写一条 SQL —— 七条路由全部走 `identity_ownership.OwnershipStore`（撤销与反查也一样）。**0.9.1 另接入 3 个 owner 开通 / key 端点**（§6.5：`POST /v1/identities`、`POST /v1/agents/{agentUid}/keys`、`.../keys/rotate`），跨库编排在 `identity_provisioning`，handler 同样不写 SQL；
 - **不实现并发条件更新**：写方法已在 `BEGIN IMMEDIATE` 里，但「撤销与确认竞争」的显式用例与 `WHERE revision = ...` 的全面收紧属 P3；
 - **不碰 `identities` / `account_bindings`**：身份账本与渠道绑定维持原语义 —— 归属是**人与人之间的关系**，不是渠道绑定。
 - **不消费身份链接（0.8.0 · #405）**：显式身份链 `identity_links`（[审批人规范身份](approval-identity.md)）只影响**审批归属解析**与**同人比较**；本层的 `owner_uid`、`authz_revision`、授权集合与 `acting_as=owner` 一律按 uid 字面判定，**不跟随链接**。`agent_ownership.owner_uid` 是链接的 alias 时不会自动改写 —— 归属变更仍走显式 `ownership request → confirm`。
@@ -465,8 +509,8 @@ authenticated → account_active → ownership → grant → project_authorized 
    存量凭据也照样不走这次升级而失效。
 2. **绑定不是 active** ⇒ `binding_revoked`（「还没申请」与「被收回过」分开报，
    处理动作不同：一个去申请，一个先谈清楚再重新确认）。
-3. **版本不相等** ⇒ `authz_stale`（`credential.authz_revision != binding.revision`）。
-   先比版本再比 owner：版本不对说明这把 key 是旧授权下签的，owner 也可能已经换人 ——
+3. **版本不相等** ⇒ `authz_stale`（`credential.authz_revision != binding.effective_credential_revision`；0.9.1 起比的是凭据纪元，不是 `revision`）。
+   先比版本再比 owner：版本不对说明这把 key 是旧凭据纪元下签的（撤销 / 换绑 / owner 重置之后），owner 也可能已经换人 ——
    先让人重铸，比先扣一顶 `owner_mismatch` 的帽子准确。
 4. **绑定 owner ≠ 凭据 owner** ⇒ `owner_mismatch`。
    🔴 **不静默改成绑定的 owner**：那就是「凭据属性的 owner 漂移」这个老毛病。
@@ -561,7 +605,7 @@ payload 另带 `effective_uid`（一条事件就能还原「谁实际做的、�
    不是智能体 / 不是你的 / 已撤销」，分开报等于把「某个 uid 是不是 agent、归谁」
    变成可探测查询；
 5. 用**当前 active 绑定**派生 effective 凭据：`uid=agent`、`owner_uid=真实调用者`、
-   `authz_revision=绑定版本`、`acting_as=self`（**不做嵌套**）、`actor_uid=真实调用者`；
+   `authz_revision=绑定当前凭据纪元`、`acting_as=self`（**不做嵌套**）、`actor_uid=真实调用者`；
 6. 派生出来的凭据走**同一套**六级 gate：归属 → 账号 → 授权 → 项目角色 → owner
    天花板。effective agent 的授权集合与项目角色就是天花板，人类 owner 关系**不**提升
    它（也不要求人类自己在项目里有成员行 —— 能力来源是「他授予这个智能体的」）。
@@ -835,6 +879,11 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_acting_as_agent.py -q
 PYTHONPATH=$PWD/src python -m pytest tests/test_grant_policy.py tests/test_grant_ceiling.py \
   tests/test_subjects_ownership_gate.py tests/test_identity_ownership.py \
   tests/test_api_ownership.py tests/test_api_ownership_errors.py -q
+# 0.9.1 开通 API + B1 凭据纪元（POST /v1/identities 创建 / key mint / lost-key 重置 /
+# 授权变更不使 key 失效 / 老库自愈回填 / 契约 203 个操作）
+PYTHONPATH=$PWD/src python -m pytest tests/test_api_create_identity.py \
+  tests/test_api_agent_keys.py tests/test_api_identity_directory.py \
+  tests/test_api_contract_conformance.py -q
 ```
 
 测试覆盖（`tests/test_identity_ownership.py`）：请求幂等、token 不落明文（逐表逐列 + 库文件与 WAL 原始字节）、惰性过期拒绝、非目标 owner 拒绝、重复 confirm 幂等、撤销后 revision 递增与旧 revision 判据失效、授权完整替换与事件条数、授权清单边界（未知 / 永不授予 / 身份维度不符）、老库重复初始化。
@@ -848,6 +897,8 @@ PYTHONPATH=$PWD/src python -m pytest tests/test_grant_policy.py tests/test_grant
 测试覆盖（`tests/test_api_ownership.py` / `tests/test_api_ownership_errors.py`，P3）：撤销与确认两处的 `revision_conflict` ⇒ 409（不是 500 / 403）、`details.reason` 同名、领域文案（含 uid）不搬运；命令层状态表 `http_status_for` 与接口层映射同口径，且该码已登记进 `ENVELOPE_CODES` 与契约 enum。
 
 测试覆盖（`tests/test_cli_ownership.py`，P1c）：request → confirm → show → list → revoke 全链路的真实上屏、`--admin` 撤销与幂等撤销、同键重放不重显 token、非目标 owner / 未知作用域退出码 2 + 稳定 code、`show` / `list` 不建账本、`reconcile` 前后两个库字节不变（含 WAL 边车）。
+
+测试覆盖（0.9.1 · #593 开通 API + B1 凭据纪元）：`tests/test_api_create_identity.py`（active human → 201、`kind=agent`、active 绑定 owner=调用者、默认 self 七项、事件 `provision`、无 key 泄漏；agent / app / 代理身份 403 `kind_not_human`；body 白名单与 `unknown_body_field`；事务失败无残留；`POST /v1/identities` 不被 `/identities/resolve` 遮蔽）；`tests/test_api_agent_keys.py`（`POST .../keys` 与 `.../keys/rotate` 判据顺序与全部错误码、`expires_at_ms: null`、第二把 key 追加语义、rotate 不需要旧 key 且作废全部 active 凭据含 bootstrap、无 active key 时可重试、uid / owner / grants / `revision` 不变而 `credential_revision += 1`、响应 `no-store`、明文不落库 / 日志 / 事件、`flow_db_unavailable`）；`tests/test_identity_ownership.py`（`credential_revision` 老库自愈回填 `= revision`、只读缺列兜底、授权变更只抬 `revision` 而不使 key 失效、revoke / 换绑抬两轴、`rotate_credential_revision` 的 CAS）。
 
 人工核对清单（P1 接入前）：
 
