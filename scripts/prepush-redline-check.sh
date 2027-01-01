@@ -20,6 +20,10 @@
 #     --all           = 未推送提交 + 未提交工作区（全量）
 #   注意: `git diff` **不含 untracked**，未跟踪文件由 `git status --porcelain -z`
 #         枚举后逐个读取内容（超大文件跳过并提示；阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）
+#   --tree 的边界与未跟踪文件**不同**: 已跟踪文件按「文本 / 二进制」分流 ——
+#         二进制只探文件头部（REDLINE_BIN_PROBE_BYTES，默认 8 KiB）即跳过，不整读巨型非文本；
+#         文本照扫，上限 REDLINE_TREE_TEXT_MAX_BYTES（默认 16 MiB）—— **不再**用未跟踪的
+#         1 MiB 阈值（单文件 >1 MiB 的源码/文档不能被阈值挡在扫描外）
 #   范围参数互斥，同时传多个 -> 退出码 2；输出中的步骤序号按所选范围动态编号
 #
 # 退出码: 0 = 通过（且已扫 N > 0 行）; 1 = 发现红线;
@@ -108,7 +112,10 @@ usage() {
   --tree      全部已跟踪文件（全树审计；用于查已提交/已推送的存量）
   --all       未推送提交 + 未提交工作区（全量）
   说明: git diff 不含 untracked，未跟踪文件单独读取内容（超大文件跳过并提示，
-        阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）。--worktree / --staged / --tree 不需要 base-ref。
+        阈值 REDLINE_WT_MAX_BYTES，默认 1 MiB）。
+        --tree 按「文本 / 二进制」分流: 二进制只探头部即跳过（REDLINE_BIN_PROBE_BYTES，
+        默认 8 KiB），文本照扫（上限 REDLINE_TREE_TEXT_MAX_BYTES，默认 16 MiB）。
+        --worktree / --staged / --tree 不需要 base-ref。
 
 词表分层:
   通用层  内置于本脚本（凭据/长 ID/调试残留/实例迁移记录/绝对 home 路径/占位符白名单）
@@ -261,16 +268,33 @@ untracked_added() {
 
 # tracked_added -> 逐行 "文件:行号: 内容"（全部已跟踪文本文件）
 #   用于 --tree 全树审计：查已提交/已推送的存量，不依赖 diff 范围
+#
+#   边界（与 untracked_added 的 1 MiB 阈值不同）:
+#     · 二进制 ⇒ 跳过，但**只探文件头部**（REDLINE_BIN_PROBE_BYTES，默认 8 KiB 判 NUL 字节）
+#       —— 绝不整读巨型非文本文件；
+#     · 文本   ⇒ 照扫，上限 REDLINE_TREE_TEXT_MAX_BYTES（默认 16 MiB）。
+#       文本源码/文档不因 1 MiB 阈值被漏扫（单文件 ~1.1 MB 的源码此前正被漏掉）。
+TREE_BIN_PROBE_BYTES="${REDLINE_BIN_PROBE_BYTES:-8192}"
+TREE_TEXT_MAX_BYTES="${REDLINE_TREE_TEXT_MAX_BYTES:-16777216}"
+
+# is_binary_file <文件> -> 0 = 二进制（跳过）, 1 = 文本
+#   只读头部一段做 NUL 字节判定；与扩展名无关（编译产物 / 无后缀可执行文件同样识别）
+is_binary_file() {
+  local f="$1" nuls
+  nuls=$(head -c "$TREE_BIN_PROBE_BYTES" -- "$f" 2>/dev/null | LC_ALL=C tr -dc '\000' | wc -c)
+  [ "${nuls:-0}" -gt 0 ]
+}
+
 tracked_added() {
   local f size
   while IFS= read -r -d '' f; do
     [ -f "$f" ] || continue
+    is_binary_file "$f" && continue            # 二进制: 只看头部，不整读
     size=$(wc -c < "$f" 2>/dev/null || printf '0')
-    if [ "${size:-0}" -gt "$WT_MAX_BYTES" ]; then
-      printf '[!] 跳过超大已跟踪文件（%s 字节 > %s）: %s\n' "$size" "$WT_MAX_BYTES" "$f" >&2
+    if [ "${size:-0}" -gt "$TREE_TEXT_MAX_BYTES" ]; then
+      printf '[!] 跳过超大文本文件（%s 字节 > %s）: %s\n' "$size" "$TREE_TEXT_MAX_BYTES" "$f" >&2
       continue
     fi
-    grep -Iq . "$f" 2>/dev/null || continue   # 跳过二进制
     awk -v f="$f" '{ printf "%s:%d: %s\n", f, NR, $0 }' "$f"
   done < <(git ls-files -z 2>/dev/null)
 }
@@ -499,6 +523,46 @@ run_selftest() {
       ok '身份红线: 作者=提交人且非占位身份 -> 不误报'
     else bad "身份红线误报: 同身份提交被判红（退出码 $rc）"; fi
     git -C "$WR" reset -q --hard "$H0"
+
+    # ── 全树审计（--tree）· 大文件边界: 文本照扫 / 二进制跳过 ──
+    # 回归点: tracked_added() 曾对 > WT_MAX_BYTES（1 MiB）的已跟踪文件直接跳过 ⇒ 单文件
+    # 超过 1 MiB 的源码/文档被挡在「零红线」结论之外。现在按文本/二进制分流:
+    #   · 文本  ⇒ 照扫（阈值 TREE_TEXT_MAX_BYTES，远高于 1 MiB）
+    #   · 二进制 ⇒ 只探文件头部的 NUL ⇒ 跳过（不整读巨型非文本）
+    # 夹具造两份 > 1 MiB 的已跟踪文件: 文本（干净）+ 二进制（内含同一个注入串）。
+    local BIG BIGBIG biglines=20000
+    BIG="$WR/docs/big-text.md"
+    BIGBIG="$WR/docs/big-binary.bin"
+    awk -v n="$biglines" 'BEGIN { for (i = 1; i <= n; i++) printf "filler line %05d abcdefghijklmnopqrstuvwxyz0123456789\n", i }' > "$BIG"
+    { printf '%s\n' "$INJ"; head -c 1200000 /dev/zero; } > "$BIGBIG"
+    git -C "$WR" add docs/big-text.md docs/big-binary.bin >/dev/null 2>&1
+    local bigsize binsize
+    bigsize=$(wc -c < "$BIG"); binsize=$(wc -c < "$BIGBIG")
+    if [ "${bigsize:-0}" -gt "$WT_MAX_BYTES" ] && [ "${binsize:-0}" -gt "$WT_MAX_BYTES" ]; then
+      ok "大文件夹具: 文本 ${bigsize}B / 二进制 ${binsize}B 均 > 旧 1 MiB 阈值 ${WT_MAX_BYTES}B（= 过去会被跳过的那一档）"
+    else
+      bad "大文件夹具没造出「超旧阈值」形态: 文本 ${bigsize:-0}B / 二进制 ${binsize:-0}B / 阈值 ${WT_MAX_BYTES}B"
+    fi
+
+    # 文本照扫 + 二进制跳过: 注入串只在 big-binary.bin 里（第 1 行）⇒ 仍应零命中，
+    # 且不得再出现「跳过超大已跟踪文件」的提示
+    wt_expect 0 '全树审计: >1 MiB 文本照扫、>1 MiB 二进制跳过（注入串在二进制里 -> 零命中）' '扫描行数: [1-9][0-9]*' --tree "$WR"
+    out=$(REDLINE_PRIVATE_PATTERNS="$TMPD/priv.patterns" bash "$SELF" --tree "$WR" 2>&1); rc=$?
+    if ! printf '%s' "$out" | grep -q '跳过超大'; then
+      ok '全树审计: 大文本文件不再出现「跳过超大」提示'
+    else
+      bad '全树审计: 仍在跳过超大已跟踪文件（文本文件被阈值挡在扫描外）'
+    fi
+    if ! printf '%s' "$out" | grep -q 'big-binary\.bin:'; then
+      ok '全树审计: 二进制大文件未被当作文本扫描（零命中）'
+    else
+      bad '全树审计: 二进制大文件被当文本扫了（NUL 判定失效）'
+    fi
+
+    # 文本文件**尾部**注入 -> 必须命中（行号 = 真实行号 ⇒ 全文件被扫到，不是只看头部）
+    printf '%s\n' "$INJ" >> "$BIG"
+    wt_expect 1 "全树审计: >1 MiB 文本尾部注入红线 -> 命中且行号为真实行号（第 $((biglines + 1)) 行）" "big-text\\.md:$((biglines + 1)):" --tree "$WR"
+    git -C "$WR" reset -q --hard "$H0"
   else
     bad '临时 git 仓库 fixture 创建失败（工作区模式用例无法运行）'
   fi
@@ -506,7 +570,7 @@ run_selftest() {
 
   rm -rf "$TMPD"
   if [ "$SF" -eq 0 ]; then
-    echo "=== 自测通过: 共 ${T_OK} 项（通用层样本 / 私有层样本 / 中文名接续字排除 / 编号型位数下限 / 分层正确性 / 豁免 / 模板 / 工作区范围 / 零待扫内容门禁）==="
+    echo "=== 自测通过: 共 ${T_OK} 项（通用层样本 / 私有层样本 / 中文名接续字排除 / 编号型位数下限 / 分层正确性 / 豁免 / 模板 / 工作区范围 / 零待扫内容门禁 / 全树大文件边界）==="
     return 0
   fi
   echo "=== 自测失败: ${T_BAD} 项不达标（通过 ${T_OK} 项），词表或范围逻辑不达标，禁止用于判定 ==="

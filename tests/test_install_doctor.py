@@ -971,11 +971,21 @@ def _plant_plaintext_token(shepherd_home: Path, profile: str) -> Path:
 
 
 def test_plaintext_credential_is_warn_and_value_is_never_printed(tmp_path):
-    """命中 ⇒ WARN，只报 profile 名 + 键路径；**值一个字都不许出现**（D14）."""
+    """命中 ⇒ WARN，只报 profile 名 + 键路径；**值一个字都不许出现**（D14）.
+
+    落点用 :func:`_checkout_with_venv` + ``--dir``：**点分键路径**（``deployment.flute.
+    flute_token``）只有「落点自带框架解释器」那一路才会报（反序列化后逐叶子拼路径）；
+    取不到解释器时 doctor 走降级行扫描，只报叶子键名 ``flute_token``。用例原先没给
+    ``--dir`` ⇒ 落点 = 脚本自己所在的检出，断言成不成立取决于**运行者本仓有没有
+    ``.venv``**（CI 不建 ``.venv``、本地也未必有 —— 历史上本地恒红、CI 恒绿）。
+    """
+    checkout = _checkout_with_venv(tmp_path)
     home, shepherd_home, unit_dir = _healthy_world(tmp_path)
     _plant_plaintext_token(shepherd_home, "demo")
 
-    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
     line = _line(proc, "C11 明文凭据")
 
     assert line.startswith("[WARN]"), line
@@ -1003,12 +1013,19 @@ def test_reference_keys_are_not_mistaken_for_plaintext(tmp_path):
 
 
 def test_plaintext_scan_also_covers_other_profiles(tmp_path):
-    """泄漏面跨 profile：扫**所有** ``profiles/*/profile.yaml``，不只本身份."""
+    """泄漏面跨 profile：扫**所有** ``profiles/*/profile.yaml``，不只本身份.
+
+    落点同上一条（:func:`_checkout_with_venv` + ``--dir``）：点分键路径只由有框架
+    解释器那一路报出，不给 ``--dir`` 时断言取决于运行者本仓有没有 ``.venv``。
+    """
+    checkout = _checkout_with_venv(tmp_path)
     home, shepherd_home, unit_dir = _healthy_world(tmp_path)
     _write_profile_yaml(shepherd_home, "other")
     _plant_plaintext_token(shepherd_home, "other")
 
-    proc, _ = _run_doctor(tmp_path, "--profile", "demo", "--unit-dir", unit_dir, home=home)
+    proc, _ = _run_doctor(
+        tmp_path, "--profile", "demo", "--dir", checkout, "--unit-dir", unit_dir, home=home
+    )
     line = _line(proc, "C11 明文凭据")
 
     assert line.startswith("[WARN]"), line
