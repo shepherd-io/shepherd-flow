@@ -23,6 +23,7 @@ from typing import Optional
 
 from ..memory_backend import MEMORY_ORDER_BY, MemoryBackend, MemoryRecord
 from .injection_config import MemoryInjectionLimits, resolve_injection_limits
+from .signal_payload import unwrap_signal_object
 
 
 class MemoryInjector:
@@ -243,7 +244,10 @@ class MemoryInjector:
                         ts_suffix = f" ({days_ago}天前)"
                 except Exception:
                     pass
-            lines.append(f"- **{m.predicate}**: {m.object} (置信度 {m.confidence:.1f}){ts_suffix}")
+            lines.append(
+                f"- **{m.predicate}**: {unwrap_signal_object(m.object)} "
+                f"(置信度 {m.confidence:.1f}){ts_suffix}"
+            )
         if hidden > 0:
             # 截断指针行：只追加一句出口（旧句保持不动；hidden == 0 时块字节不变）。
             # docs/design/memory-retrieval-governance.md §2.4.2 / §7.2 M1b
