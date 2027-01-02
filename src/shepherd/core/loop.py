@@ -3101,6 +3101,8 @@ def sweep_background_notifications() -> str:
         return ""
     if not texts:
         return ""
+    # 前缀与 ``shepherd.context.comparator.BACKGROUND_TASK_NOTIFICATION_PREFIX`` 同源
+    # （规则 A 靠它把这条注入认成框架注入 —— 不落 messages 表、也不误报）；改文案须两处同步。
     return (
         "🔔 后台任务通知 · background task notifications\n"
         "（这些任务由你之前用 `terminal(background=True)` 起，现已结束 —— "

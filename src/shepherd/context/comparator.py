@@ -10,7 +10,8 @@
     2. 工具链消息（content 含 tool_use / tool_result block）——P0 设计决定
        tool 链不进 messages 表，属合法例外
     3. 压缩产生的摘要（位于 system prompt，不在 messages 中）
-    4. 框架注入消息（带 :data:`FRAMEWORK_INJECTION_PREFIX` 文本前缀）——
+    4. 框架注入消息（带 :data:`FRAMEWORK_INJECTION_PREFIXES` 之一文本前缀：
+       末段提醒 ``[framework-reminder]`` / 后台任务通知）——
        见下方「框架注入标记」
 - 规则 B（压缩合法性）: 日志中「模型请求没有」的消息（被裁剪轮次）必须有
   压缩批次记录（compression_batches 表），否则视为异常丢失。
@@ -41,6 +42,20 @@ from typing import Any, Optional
 # 若不跳过，规则 A 会把每一条提醒都报成「模型看到但日志没有」的上下文泄漏
 # （误报）。生产侧见 ``shepherd.core.loop.reminder_text``。
 FRAMEWORK_INJECTION_PREFIX = "[framework-reminder]"
+
+#: 后台任务通知的文本前缀（`core.loop.sweep_background_notifications` 每轮边界注入）。
+#:
+#: 该 user 消息同样**不落** messages 表（只注入给模型看当前轮），属框架注入
+#: （#620）—— 规则 A 必须跳过，否则每轮多报一条「模型看到但日志没有」。生产
+#: 文本前缀的唯一真源在 ``shepherd.core.loop.sweep_background_notifications``；
+#: 两侧一致由单测钉住。
+BACKGROUND_TASK_NOTIFICATION_PREFIX = "🔔 后台任务通知"
+
+#: 识别为框架注入的文本前缀集合（新增此类例外只改这里）。
+FRAMEWORK_INJECTION_PREFIXES: tuple[str, ...] = (
+    FRAMEWORK_INJECTION_PREFIX,
+    BACKGROUND_TASK_NOTIFICATION_PREFIX,
+)
 
 
 # ── 结果模型 ─────────────────────────────────────────────
@@ -96,20 +111,20 @@ def is_tool_chain_msg(msg: dict[str, Any]) -> bool:
 
 
 def is_framework_injection(msg: dict[str, Any]) -> bool:
-    """判断消息是否为框架注入（带 :data:`FRAMEWORK_INJECTION_PREFIX` 前缀）。
+    """判断消息是否为框架注入（带 :data:`FRAMEWORK_INJECTION_PREFIXES` 之一前缀）。
 
-    框架注入消息（如末段提醒）同样不落 messages 表，规则 A 对比时必须跳过，
-    否则会被误报为「模型看到但日志没有」的上下文泄漏。兼容两种 content 形态：
-    纯字符串，或 ``[{"type": "text", "text": ...}]`` block 列表。
+    框架注入消息（末段提醒 / 后台任务通知）同样不落 messages 表，规则 A 对比时
+    必须跳过，否则会被误报为「模型看到但日志没有」的上下文泄漏。兼容两种
+    content 形态：纯字符串，或 ``[{"type": "text", "text": ...}]`` block 列表。
     """
     content = msg.get("content")
     if isinstance(content, str):
-        return content.startswith(FRAMEWORK_INJECTION_PREFIX)
+        return content.startswith(FRAMEWORK_INJECTION_PREFIXES)
     if isinstance(content, list):
         return any(
             isinstance(b, dict)
             and b.get("type") == "text"
-            and str(b.get("text", "")).startswith(FRAMEWORK_INJECTION_PREFIX)
+            and str(b.get("text", "")).startswith(FRAMEWORK_INJECTION_PREFIXES)
             for b in content
         )
     return False
