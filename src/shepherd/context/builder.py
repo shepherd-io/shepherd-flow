@@ -330,14 +330,13 @@ class ContextBuilder:
         # ── Flow Enforcer instructions (set by Gateway before each build) ──
         self._flow_instructions_text: str = ""
 
-        # ContextCompressor 需要 llm_callable；保留条数与尾部比例来自压缩策略
+        # ContextCompressor 需要 llm_callable；保留条数来自压缩策略
         self._compressor = None
         if llm_callable:
             from .compressor import ContextCompressor
             self._compressor = ContextCompressor(
                 llm_callable,
                 protected_recent_turns=compression.protect_last_n,
-                target_ratio=compression.target_ratio,
             )
 
     def set_perceived_signals(self, text: str) -> None:

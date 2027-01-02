@@ -242,11 +242,9 @@ class ContextCompressor:
         self,
         llm_callable,              # async fn(messages, system) → str
         protected_recent_turns: int = 5,
-        target_ratio: float = 0.20,
     ):
         self._llm = llm_callable
         self.protected_recent_turns = protected_recent_turns
-        self.target_ratio = target_ratio
 
         import uuid
         self._uuid = uuid  # 用于生成 compression_id

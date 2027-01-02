@@ -65,10 +65,10 @@ SOURCE_CATALOG = "catalog"
 SOURCE_FAMILY = "family"
 SOURCE_FALLBACK = "fallback"
 
-#: 压缩块的三个「声明了才算冲突」的键 · Keys that conflict with ``enabled: false``.
+#: 压缩块的「声明了才算冲突」的键 · Keys that conflict with ``enabled: false``.
+#: ``context.compression.target_ratio`` 已退役（#616）：谁都不读，也就不算调参键。
 COMPRESSION_TUNING_KEYS: tuple[str, ...] = (
     "context.compression.threshold",
-    "context.compression.target_ratio",
     "context.compression.protect_last_n",
 )
 
@@ -315,7 +315,6 @@ class CompressionPolicy:
         threshold: 声明的阈值（配置里写的那个数）。
         effective_threshold: 生效阈值（小窗口 raise-only 上调后的值）。
         threshold_tokens: 绝对触发点（扣掉输出预算后算出的 token 数）。
-        target_ratio: 压缩后保留的近期尾部比例。
         protect_last_n: 至少保留的近期消息条数。
         max_tokens: 输出预算（从窗口里先扣掉的那部分）。
         context_length: 生效窗口。
@@ -334,7 +333,6 @@ class CompressionPolicy:
     threshold: float
     effective_threshold: float
     threshold_tokens: int
-    target_ratio: float
     protect_last_n: int
     max_tokens: int
     context_length: int
@@ -371,7 +369,6 @@ class CompressionPolicy:
             "threshold": self.threshold,
             "effective_threshold": self.effective_threshold,
             "threshold_tokens": self.threshold_tokens,
-            "target_ratio": self.target_ratio,
             "protect_last_n": self.protect_last_n,
             "max_tokens": self.max_tokens,
             "context_length": self.context_length,
@@ -426,7 +423,6 @@ def compression_policy(
     compression_block = _compression_block(config)
     enabled_raw = _as_enabled(compression_block.get("enabled"), True)
     threshold = _as_float(compression_block.get("threshold"), 0.50)
-    target_ratio = _as_float(compression_block.get("target_ratio"), 0.20)
     protect_last_n = _as_int(compression_block.get("protect_last_n")) or 20
     output_budget = (
         max_tokens
@@ -499,7 +495,6 @@ def compression_policy(
         threshold=threshold,
         effective_threshold=effective,
         threshold_tokens=trigger_tokens(resolved.context_length, output_budget, effective),
-        target_ratio=target_ratio,
         protect_last_n=protect_last_n,
         max_tokens=output_budget,
         context_length=resolved.context_length,

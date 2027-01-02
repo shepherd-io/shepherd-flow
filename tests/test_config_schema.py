@@ -278,15 +278,23 @@ def test_deprecated_key_points_to_existing_target():
     - ``alias_of``：**值别名**（新键承担同一份值，读面装配时旧值顶替新键）
     - ``replaced_by``：**语义替换**（新键代替本键，但值语义不同，例如「明文令牌」→
       「环境变量引用」）—— 这种键**不能**做值别名，否则读面会把旧值当成新键的值来报
+
+    例外：**已退役**（无任何效果，ignored，如 ``context.compression.target_ratio``）
+    —— 没有「新键」可以指，故不设替换目标；但必须只读（``writable_by="none"``）、
+    ``reload="never"``，且 note 写明「已退役」。
     """
     for path, spec in CONFIG_SCHEMA.items():
         if not spec.deprecated:
             continue
-        assert spec.alias_of or spec.replaced_by, f"{path}: deprecated 但没给替换目标"
         assert not (spec.alias_of and spec.replaced_by), (
             f"{path}: alias_of 与 replaced_by 互斥（值别名 vs 语义替换）"
         )
         target = spec.alias_of or spec.replaced_by
+        if target is None:
+            assert spec.writable_by == "none", f"{path}: 退役键必须只读"
+            assert spec.reload == "never", f"{path}: 退役键改了不生效（reload=never）"
+            assert "已退役" in spec.note, f"{path}: 退役键的 note 必须写明已退役"
+            continue
         assert target in CONFIG_SCHEMA, f"{path}: 替换目标 {target} 不在 schema 里"
 
 

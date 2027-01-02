@@ -310,7 +310,7 @@ DEFAULT_CONFIG: dict = {
         },
     },
     # ── 上下文默认值 ──
-    # 压缩四键是**唯一真源**（消费方：gateway/run_feishu.py、plugins/platforms/web/runner.py
+    # 压缩键（target_ratio 已于 #616 退役）是**唯一真源**（消费方：gateway/run_feishu.py、plugins/platforms/web/runner.py
     # 导入期读 ⇒ reload: startup）。设计：docs/design/configuration.md §2.3
     "context": {
         "compression": {
@@ -319,7 +319,8 @@ DEFAULT_CONFIG: dict = {
             "enabled": True,
             # 声明阈值；窗口 < 512_000 时生效阈值 raise-only 上调到 0.75。
             "threshold": 0.50,
-            # 压缩后保留的近期尾部比例 / 至少保留的近期消息条数
+            # 压缩后保留的近期尾部比例 —— 已退役（#616，无任何效果，ignored）。
+            # 默认值保留只为存量配置的合并形态稳定；请删掉这个键。
             "target_ratio": 0.20,
             "protect_last_n": 20,
             # 显式 opt-in：true ⇒ 需要 reasoning replay 的模型族（DeepSeek V4.1 /

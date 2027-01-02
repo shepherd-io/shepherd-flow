@@ -76,7 +76,6 @@ _BUDGET = RunContextBudget(
     threshold_tokens=64000,
     compression_enabled=True,
     protect_last_n=3,
-    target_ratio=0.2,
 )
 
 

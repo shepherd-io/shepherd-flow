@@ -198,15 +198,17 @@ memory:
 
 `model_catalog.ModelEntry` 因此带三个字段：`context_window` / `source` / `verified_at`。数据维护沿用既有惯例：条目上方写**出处与核验日期**，加载期只校结构、不做硬校验（硬报错会卡住「来补名单的人」，名单只会更补不全）。
 
-**压缩的五个键**统一在 `context.compression.*`：
+**压缩的五个键**统一在 `context.compression.*`（其中 `target_ratio` 已退役，见下）：
 
 | 键 | 默认 | 语义 |
 |---|---|---|
 | `enabled` | `true` | 关闭 = 完全不压缩（上下文溢出风险由部署侧承担） |
 | `threshold` | `0.50` | 声明阈值；**有效阈值**见下 |
-| `target_ratio` | `0.20` | 压缩后保留的近期尾部比例 |
+| `target_ratio` | `0.20` | **已退役（无任何效果，ignored）**：已从读取链拆除（#616），保留条目只为存量配置不变未知键；请删除本键 |
 | `protect_last_n` | `20` | 至少保留的近期人类消息 + AI 文本结论条数（工具消息不计入；按整轮对齐；另受尾部 token 预算封顶：窗口 2.5%，10K..25K） |
 | `preserve_reasoning_history` | `false` | 显式 opt-in：true ⇒ reasoning-replay 模型族跳过破坏性历史压缩（见下） |
+
+`target_ratio` 的退役口径：`validate` 对显式声明它的配置报 `DEPRECATED_KEY`（info，不阻断）；它不再参与 `COMPRESSION_CONFLICT`，也不进入 `CompressionPolicy` / `RunContextBudget` / `ContextCompressor`（配置 `0.1` 与 `0.4` 的运行结果完全一致）。目标压缩行为实际由 head / 摘要 / `protect_last_n` / `tail_token_budget` 决定。
 
 **有效阈值 ≠ 声明阈值**（这一条必须显式建模，否则又是一个双份真相）：
 
@@ -216,7 +218,7 @@ memory:
 
 **三个数都要能查**：`threshold`（声明）/ `effective_threshold`（生效）/ `threshold_tokens`（绝对触发点）。只显示 `0.5` 而实际 0.75，就是在制造下一个「看起来对、其实不对」的配置。`profile get <id> context.compression` 与 `install.sh doctor`（`C9 模型窗口` / `C10 压缩触发点`）都从 `context/window.py` 取同一份结论，不在别处重算。
 
-**意图冲突不猜**：`enabled: false` 与 `threshold` / `target_ratio` / `protect_last_n` **并存**（只算配置文件里真写了的键）⇒ `validate` 报 `COMPRESSION_CONFLICT`（warning），运行时**保守地保持压缩开** —— 改了不生效比改了生效更安全，等人拍。
+**意图冲突不猜**：`enabled: false` 与 `threshold` / `protect_last_n` **并存**（只算配置文件里真写了的键）⇒ `validate` 报 `COMPRESSION_CONFLICT`（warning），运行时**保守地保持压缩开** —— 改了不生效比改了生效更安全，等人拍。已退役的 `target_ratio` 不算调参键（不参与本判据）。
 
 **reasoning replay 保护是显式 opt-in，压缩默认不变（#151e / #167）**：需要回放 reasoning 项的模型族（DeepSeek V4.1：`deepseek-flash` / `deepseek-v4.1*`；GPT-6.x：`gpt-6*`）在压缩时会由 `_keep_head_tail_turns` 摘掉中段并 splice 摘要 —— 这会丢 reasoning 项、破坏 DeepSeek prefix cache（issue §5）。**但压缩是默认标配，不能因为模型族就悄悄关掉**（0.2.3 / #167 修正 #165 的错误默认）：判据唯一真源在 `providers/provider_dialect.py::requires_reasoning_history_preserved(model)`（复用 `detect_model_family`，不新增正则），`compression_policy` 只在用户显式选择时跳过：
 

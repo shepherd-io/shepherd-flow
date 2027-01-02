@@ -7,7 +7,7 @@
 ## 摘要
 
 - 扫描文件: 406（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
-- 登记键: 172（有消费者 162 / 死键 10）
+- 登记键: 172（有消费者 161 / 死键 11）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
 ## 键事实
@@ -28,11 +28,11 @@
 | `capabilities.session_search_allow` | list | [] | src/shepherd/core/loop.py:406 | live | human | core/loop.py::_register_session_search 会话构造期读（跨 profile 只读会话检索的可见范围：缺省 [] = 只能查自己；列出的 profile 名才可被查，不支持通配符） |
 | `capabilities.skills_dirs` | list | ["skills/"] | **—（无消费者）** | startup | human | 扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取 |
 | `capabilities.toolsets` | list | ["file", "terminal", "web", "messaging"] | **—（无消费者）** | never | human | 本仓 grep 零命中（历史形状声明；工具面由 disabled_tools / enabled_tools 决定） |
-| `context.compression.enabled` | bool | true | src/shepherd/config_validator.py:1110, src/shepherd/context/window.py:427, src/shepherd/context/window.py:468 | startup | agent | context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；false ⇒ 完全不压缩（不是换阈值）；默认 true（reasoning-replay 模型族默认同样开，只有显式 context.compression.preserve_reasoning_history: true 才跳过压缩）；与 threshold/target_ratio/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，运行时保守保持开（preserve_reasoning_history: true + reasoning 模型族会跳过压缩）；preserve_reasoning_history: true 时显式 true 仍优先 |
-| `context.compression.preserve_reasoning_history` | bool | false | src/shepherd/config_validator.py:1119, src/shepherd/context/window.py:459 | startup | agent | 显式 opt-in（默认 false）：true ⇒ 需要 reasoning replay 的模型族（DeepSeek V4.1 / GPT-6.x，判据 providers/provider_dialect.py::requires_reasoning_history_preserved）在未显式声明 enabled: true 时跳过破坏性历史压缩，策略暴露 reasoning_history_preserved=True / disabled_reason="reasoning_replay"；显式 enabled: true 优先；非 reasoning 模型族不受影响（不报错） |
-| `context.compression.protect_last_n` | int | 20 | src/shepherd/context/window.py:430 | startup | agent | 至少保留的近期人类消息 + AI 文本结论条数（工具消息不计入；按整轮对齐；context/builder.py 与 core/loop.py 回合内压缩共用 tail_turn_count；尾部另受 2.5% 窗口、10K..25K token 预算封顶） |
-| `context.compression.target_ratio` | float | 0.2 | src/shepherd/context/window.py:429 | startup | agent | context/builder.py 构造期传给 ContextCompressor(target_ratio) |
-| `context.compression.threshold` | float | 0.5 | src/shepherd/context/window.py:428 | startup | agent | 声明阈值；生效阈值见 context/window.py::effective_threshold（窗口 <512000 时 raise-only 上调到 0.75）；旧键 model.compress_threshold 为只读别名 |
+| `context.compression.enabled` | bool | true | src/shepherd/config_validator.py:1111, src/shepherd/context/window.py:424, src/shepherd/context/window.py:464 | startup | agent | context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；false ⇒ 完全不压缩（不是换阈值）；默认 true（reasoning-replay 模型族默认同样开，只有显式 context.compression.preserve_reasoning_history: true 才跳过压缩）；与 threshold/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，运行时保守保持开（preserve_reasoning_history: true + reasoning 模型族会跳过压缩）；preserve_reasoning_history: true 时显式 true 仍优先 |
+| `context.compression.preserve_reasoning_history` | bool | false | src/shepherd/config_validator.py:1120, src/shepherd/context/window.py:455 | startup | agent | 显式 opt-in（默认 false）：true ⇒ 需要 reasoning replay 的模型族（DeepSeek V4.1 / GPT-6.x，判据 providers/provider_dialect.py::requires_reasoning_history_preserved）在未显式声明 enabled: true 时跳过破坏性历史压缩，策略暴露 reasoning_history_preserved=True / disabled_reason="reasoning_replay"；显式 enabled: true 优先；非 reasoning 模型族不受影响（不报错） |
+| `context.compression.protect_last_n` | int | 20 | src/shepherd/context/window.py:426 | startup | agent | 至少保留的近期人类消息 + AI 文本结论条数（工具消息不计入；按整轮对齐；context/builder.py 与 core/loop.py 回合内压缩共用 tail_turn_count；尾部另受 2.5% 窗口、10K..25K token 预算封顶） |
+| `context.compression.target_ratio` | float | 0.2 | **—（无消费者）** | never | none | 已退役：无任何效果（ignored），请删除 —— 目标压缩行为由 head / 摘要 / protect_last_n / tail_token_budget 决定（#616）；保留条目只是让存量配置不变成未知键；任何身份都不许 set |
+| `context.compression.threshold` | float | 0.5 | src/shepherd/context/window.py:425 | startup | agent | 声明阈值；生效阈值见 context/window.py::effective_threshold（窗口 <512000 时 raise-only 上调到 0.75）；旧键 model.compress_threshold 为只读别名 |
 | `context.prompt_caching.cache_ttl` | str | 5m | **—（无消费者）** | never | human | 同上：本仓 grep 零命中 |
 | `context.prompt_caching.enabled` | bool | true | **—（无消费者）** | never | human | context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `curator.agent` | str\|null | null | src/shepherd/knowledge/curator.py:257 | live | agent | knowledge/curator.py::resolve_curator_agent 每次读；null ⇒ 无整理者（知识只进不出，不兜底到主智能体；此时单开 curator.enabled 是 no-op）；项目角色 curator 优先于本键 |
@@ -134,15 +134,15 @@
 | `memory.prefetch.repeat_suppress_turns` | int | 6 | src/shepherd/memory/prefetch.py:148 | live | agent | 同一 session 最近多少轮已注入的 id 不再重复（默认 6，0 = 不去重）；进程内 LRU，重启重置，不新增表 |
 | `memory.profile.enabled` | bool | true | src/shepherd/memory/curator.py:383 | live | agent | 周画像阶段总开关（默认 true）；memory/curator.py::_run_profile_stage 每轮经 load_feature_flag 读，关 ⇒ 周整理不重建 user_profiles（注入读路径不变） |
 | `memory.profile.max_llm_calls` | int | 3 | src/shepherd/memory/curator.py:385 | startup | agent | 每轮周整理里 (user_id, agent_profile) 的 LLM 归纳调用上限（默认 3，0 = 不调用）；memory/curator.py::_run_profile_stage 每轮经 load_config_value 读 |
-| `model.api_key_env` | str | — | src/shepherd/config_validator.py:1173, src/shepherd/core/llm.py:604, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
+| `model.api_key_env` | str | — | src/shepherd/config_validator.py:1174, src/shepherd/core/llm.py:604, src/shepherd/deploy/enable_preflight.py:77, src/shepherd/deploy/env_skeleton.py:128 | startup | none | 凭据**引用**（只写变量名，值永远在 profile.env） |
 | `model.base_url` | str | — | src/shepherd/config_validator.py:383 | startup | human | 端点覆盖（缺省走 providers 注册表） |
-| `model.compress_threshold` | float | — | src/shepherd/config_validator.py:1042, src/shepherd/context/window.py:438 | startup | none | 只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set |
-| `model.context_length` | int\|null | null | src/shepherd/config_validator.py:1058, src/shepherd/context/window.py:245 | startup | human | 内置默认 null（窗口是模型属性，不由框架编一个数）；消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析 |
-| `model.context_length_verified` | bool | — | src/shepherd/config_validator.py:1057, src/shepherd/context/window.py:244 | startup | human | 人工核验标记；context/window.py::resolve_context_window 只认显式 true，为 true 时 validate 把窗口提示降为 info 并注明「人工声明」 |
-| `model.default` | str | — | src/shepherd/config_validator.py:1078, src/shepherd/config_validator.py:1090, src/shepherd/config_validator.py:1122, src/shepherd/config_validator.py:283（另 11 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
+| `model.compress_threshold` | float | — | src/shepherd/config_validator.py:1043, src/shepherd/context/window.py:434 | startup | none | 只读别名：读兼容（窗口/压缩策略在**新键未被显式声明时**才回看它）；validate 报 DEPRECATED_KEY 并给出替换命令；任何身份都不许 set |
+| `model.context_length` | int\|null | null | src/shepherd/config_validator.py:1059, src/shepherd/context/window.py:245 | startup | human | 内置默认 null（窗口是模型属性，不由框架编一个数）；消费方为 context/window.py::resolve_context_window ⇒ gateway/web 导入期解析 |
+| `model.context_length_verified` | bool | — | src/shepherd/config_validator.py:1058, src/shepherd/context/window.py:244 | startup | human | 人工核验标记；context/window.py::resolve_context_window 只认显式 true，为 true 时 validate 把窗口提示降为 info 并注明「人工声明」 |
+| `model.default` | str | — | src/shepherd/config_validator.py:1079, src/shepherd/config_validator.py:1091, src/shepherd/config_validator.py:1123, src/shepherd/config_validator.py:283（另 11 处） | startup | human | 模型名不写进内置默认（部署信息不入库）；core/llm.py 构造期读，缺 key ⇒ 硬失败 |
 | `model.fallback` | list | [] | src/shepherd/core/llm.py:662, src/shepherd/providers/model_catalog.py:697 | startup | human | core/llm.py 构造期读：同 provider / endpoint / api_key 下的 fallback 模型 id 列表（主模型可重试错误耗尽重试预算后按序各尝试一次；显式 model= 调用不走 fallback）；providers/model_catalog.py 亦作候选来源 |
 | `model.max_retries` | int | 3 | src/shepherd/core/llm.py:649 | startup | human | core/llm.py 构造期读（额外重试次数；0 = 完全不重试，行为与改动前一致） |
-| `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:434, src/shepherd/core/llm.py:642 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
+| `model.max_tokens` | int | 4096 | src/shepherd/context/window.py:430, src/shepherd/core/llm.py:642 | startup | human | core/llm.py::_coerce_max_tokens 构造期读 |
 | `model.provider` | str | deepseek | src/shepherd/config_validator.py:377, src/shepherd/context/window.py:241, src/shepherd/process/execution_body.py:368, src/shepherd/profile_files.py:269（另 1 处） | startup | human | core/llm.py 构造期解析 provider |
 | `model.reasoning_effort` | str | medium | src/shepherd/core/llm.py:646 | startup | human | core/llm.py 构造期读；只有 GPT-6.x / DeepSeek V4.1 发送 reasoning_effort（DeepSeek none = 关闭 thinking），映射在 providers/provider_dialect.py；其余模型忽略 |
 | `model.retry_base_delay` | float | 2.0 | src/shepherd/core/llm.py:652 | startup | human | core/llm.py 构造期读（指数退避基数秒） |
@@ -165,11 +165,11 @@
 | `runtime.gateway_timeout` | int | 600 | src/shepherd/config_validator.py:475, src/shepherd/gateway/run_feishu.py:5559, src/shepherd/gateway/run_feishu.py:6411, src/shepherd/gateway/run_feishu.py:6786 | startup | agent | gateway 启动期读 |
 | `runtime.length_continuation_max` | int | 1 | src/shepherd/core/loop.py:920 | startup | agent | core/loop.py 每会话读 |
 | `runtime.max_parallel_tool_calls` | int | 4 | src/shepherd/config_validator.py:455, src/shepherd/core/loop.py:1010 | startup | agent | core/loop.py 每轮调度读（并行工具组滚动池上限；1 = 串行） |
-| `runtime.max_turns` | int | 120 | src/shepherd/config_validator.py:1160, src/shepherd/config_validator.py:407, src/shepherd/core/loop.py:898, src/shepherd/core/loop.py:899 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
+| `runtime.max_turns` | int | 120 | src/shepherd/config_validator.py:1161, src/shepherd/config_validator.py:407, src/shepherd/core/loop.py:898, src/shepherd/core/loop.py:899 | startup | agent | core/loop.py 每会话从合并配置取值（会话开始后不再变） |
 | `runtime.streaming` | bool | true | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `runtime.temperature` | float\|null | null | **—（无消费者）** | never | agent | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `runtime.tool_result_max_chars` | int | 65536 | src/shepherd/config_validator.py:436, src/shepherd/core/loop.py:975 | startup | agent | core/loop.py 每会话读（单个 tool_result 进入 messages 前的字符上限） |
-| `security.approval_mode` | str | smart | src/shepherd/config_validator.py:1151 | startup | human | config_validator 启动/校验期读（off ⇒ 告警） |
+| `security.approval_mode` | str | smart | src/shepherd/config_validator.py:1152 | startup | human | config_validator 启动/校验期读（off ⇒ 告警） |
 | `security.command_allowlist` | list | [] | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `security.dangerous_tools_require_approval` | bool | true | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `security.tool_safety_level` | str | standard | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
@@ -193,6 +193,7 @@
 |---|---|---|---|
 | `capabilities.skills_dirs` | ["skills/"] | startup | 扫描确认无配置读取点：curator_reflector 的 dirs 由调用方传入，没人从本键取 |
 | `capabilities.toolsets` | ["file", "terminal", "web", "messaging"] | never | 本仓 grep 零命中（历史形状声明；工具面由 disabled_tools / enabled_tools 决定） |
+| `context.compression.target_ratio` | 0.2 | never | 已退役：无任何效果（ignored），请删除 —— 目标压缩行为由 head / 摘要 / protect_last_n / tail_token_budget 决定（#616）；保留条目只是让存量配置不变成未知键；任何身份都不许 set |
 | `context.prompt_caching.cache_ttl` | 5m | never | 同上：本仓 grep 零命中 |
 | `context.prompt_caching.enabled` | true | never | context_prompt_caching 块在本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `runtime.clarify_timeout` | 300 | never | 本仓 grep 零命中（clarify 工具不在本仓 ⇒ 该死键待复核） |
