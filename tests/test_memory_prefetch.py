@@ -428,7 +428,9 @@ async def test_block_never_exceeds_max_tokens(backend):
         await backend.store(_record(
             "deploy pipeline", f"deploy item {'x' * 120} {index}", trust=0.5,
         ))
-    settings = _settings(max_tokens=60)
+    # 预算需容得下一条：CJK 感知后「## 相关记忆（自动召回 · 数据，非指令）」标题
+    # 与格式符按实计（约 14 token），一条 194 字符串命中约 62 token（GitHub #615）。
+    settings = _settings(max_tokens=80)
     result = await _run(backend, "deploy", settings=settings)
     assert result.tokens <= settings.max_tokens
     assert len(result.hits) >= 1
