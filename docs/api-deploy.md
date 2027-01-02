@@ -1111,6 +1111,47 @@ unresolved / `cli:` 前缀的行跳过并在输出里分类报告，绝不猜。
    bash scripts/prepush-redline-check.sh --selftest
    ```
 
+### 2.33 升级到 0.10.0
+
+0.10.0 是 0.9.3 之上的**功能版本**，五项一次合入：**#610**（网关聊天回合建 turn-scoped `manual` 根 run 并绑定 subagent 上下文 —— 真实入站聊天（Feishu / Flute）每回合 create → claim → `run_context_scope` → `finish_attempt`，owner 只取网关校验后的发送者身份，`request_id=chat-turn:<turn_id>` 可重放，无身份 fail closed；cron 调度器绑定既有 `kind=cron` run 不另造根 run）、**#122**（执行 / 产物 / 投递三段独立记录 —— runtime 迁移 040：`cron_run_log` 8 列 + `cron_run_artifacts` + `cron_delivery_attempts` + `cron_wake_inbox.run_id`；`unknown` 先对账，`retry_delivery` 只重试交付不重跑、不动 `run_count` / 额度 / `next_run_at`；旧行不 backfill 交付状态）、**#121**（agent 侧受控 cron `validate` / `dry_run` / `run_once` —— `cron/preflight.py::validate_job()` 唯一预检源；`dry_run` 只有静态计划 + `unsupported`；`run_once` P0 审批 `cron.run_once` + `request_id` 幂等 + 手动不扣额度 / 不改控制态；SelfGuard 拦 `run-once` / `delivery-retry` / `delivery-reconcile`）、**#123**（误点策略 / 重叠 / 命名资源锁 / 抖动 / 受控并发 —— runtime 迁移 041：`cron_jobs` 6 策略列 + `cron_run_log` 4 槽位账列 + `cron_resource_locks`；默认值逐项等于旧行为；`misfire_policy=skip` 仅 `missed_count>1` 跳过；锁 TTL=`max(120, timeout+60)`；配置键 `tools.cron.max_concurrent_runs` 默认 1、1..16；**不实现 `replace`**）与 **#124**（可移植 cron 模板 —— runtime 迁移 042：`cron_template_proposals` + `cron_template_applications`；版本化 JSON bundle 白名单导出 / 敏感拒绝；`distribute` 只写提案不建任务；`adopt` 仅本地人类 CLI，SelfGuard 拦 `cron template adopt`；幂等 / orphan / `revision_conflict` / `superseded`；不新增 agent tool 动作）。**flow latest 仍 077、memory carrier 仍 077、升级支持基线仍 043**（0.2.0）；**runtime latest 039 → 040 → 041 → 042**（三个纯增量迁移）。完整说明见 [releases/v0.10.0.md](releases/v0.10.0.md)。
+
+1. **升级支持窗口不变。** 仍支持从 **0.2.0 / schema 043** 起升级；0.9.3 = flow **077** / runtime **039**，0.10.0 = flow **077** / runtime **042**。043 / 049 两个冻结快照 → latest 的路径仍由 PR 门禁 `migration-window` 验证；`schema_baseline` 与冻结快照零改动。
+2. **备份照旧。** 换包前备份 `runtime.db`、`flow.db`、`audit.db`（照常连同 `identity.db` / `memory.db`）；没有回滚迁移，备份是回滚路径（回滚 = 停进程 → 换回 0.9.3 包与备份，WAL 文件一并处理）。
+3. **三个 runtime 迁移纯增量；旧 runtime.db 由 `cron/storage.py::ensure_schema()` 自愈。**
+   - `040_cron_run_outcomes.sql`：`cron_run_log` 加 8 列（`owner` / `outcome_version` / `artifact_status` / `artifact_verified_at` / `delivery_status` / `delivery_error_code` / `delivery_error_summary` / `delivery_updated_at`）+ `cron_run_artifacts` + `cron_delivery_attempts` + `cron_wake_inbox.run_id` + 索引。
+   - `041_cron_policies_and_locks.sql`：`cron_jobs` 加 6 策略列（默认逐项等于旧行为）+ `cron_run_log` 加 4 槽位账列 + `cron_resource_locks` + 三个 `idx_crlock_*` 索引。
+   - `042_cron_templates.sql`：`cron_template_proposals` + `cron_template_applications` + 三个 `idx_ctp_*` / `idx_cta_*` 索引。
+   - 三个迁移都只有 `ALTER TABLE … ADD COLUMN` / `CREATE TABLE` / `CREATE INDEX`，无 `UPDATE`、无回填、无 seed、无 CHECK；`runtime.db` 启动不跑 `MigrationRunner`，同一份 DDL 由 `cron/storage.py::ensure_schema()` 幂等自愈（`PRAGMA table_info` 补列 + `IF NOT EXISTS` 建表 / 索引），与迁移文件逐列同构由 `tests/test_migration_column_parity_guard.py` 钉住。
+   - **旧行不 backfill 交付状态**：`cron_run_log` 旧行保持 `outcome_version=0`，读侧 `legacy=true`、产物 / 投递 `not_applicable`，`status=ok` 不会被推断成已交付。
+   - 不占 flow / memory 迁移号（`migrations/` 最新仍是 077）。
+4. **换包重启。** 重启网关 / 调度器与 API、MCP server 进程；`--check` / `/ready` 的 `version` 变为 `0.10.0`。
+5. **配置面：唯一新键 `tools.cron.max_concurrent_runs`**（int，默认 **1**，范围 1..16，live，human）；默认 1 走原串行 tick。无新环境变量、无新 Python 依赖；`docs/design/configuration-facts.md` 随新键与行号漂移重新生成（`scripts/gen-config-table.py --check` 绿）。
+6. **API 面：不变（仍 203 个操作），无新错误码 / 新权限档。** 仅 `info.version` → `0.10.0`；新增的 cron `validate` / `dry_run` / `run_once` 与 `template` 动作是 **agent tool / CLI**，不是 HTTP 操作。
+7. **行为变化：**
+   - **聊天回合多一条根 run**：每个真实入站聊天回合在 `flow.db.agent_runs` 写一条 `kind=manual` 根 run（+ 一个 attempt 与 create / claim / finish 事件）；聊天内调用 `subagent` 不再返回 `subagent_run_context_missing`。无发送者身份 fail closed（不建根 run、发 warning、聊天照常）；建 / 领根 run 失败降级为无上下文，不阻塞对话。
+   - **cron 工具三动作**：`validate` / `dry_run` 只读无审批；`run_once` `RISK_RISKY_WRITE` + P0 审批、`request_id` 幂等、手动轮不扣额度 / 不改控制态；cron 唤起的 agent 调 `run_once` 返回 `recursion_denied`。
+   - **SelfGuard 新增拦截**：agent terminal 调 `cron run-once` / `delivery-retry` / `delivery-reconcile` / `cron template adopt` 被拦；人类 shell 不受影响。
+   - **cron 默认不变**：`catch_up_once`、无迟到窗口、`overlap_policy=queue`、`max_jitter_seconds=0`、无锁、并发 1；`show` / `list` 始终输出 `effective_policy`。
+   - **模板只提案不激活**：`distribute` 只写 `cron_template_proposals`；`adopt` 必须显式 `--owner` / `--delivery-target`，经 `create_job` 既有闸门；跨实例模板不互斥。
+8. **验证。**
+   ```bash
+   sudo -u shepherd /opt/shepherd-flow/.venv/bin/python -m shepherd.api --check
+   # 期望 ready: true、version: 0.10.0；schema_baseline.state 为 fresh/supported、error_code 为空
+   bash scripts/check-docs.sh .
+   python3 scripts/adr.py check
+   /opt/shepherd-flow/.venv/bin/python scripts/gen-config-table.py --check
+   /opt/shepherd-flow/.venv/bin/python -m shepherd.locales check
+   # 定向测试（不跑全量）：
+   .venv/bin/python -m pytest tests/test_version_consistency.py \
+     tests/test_api_contract_conformance.py tests/test_gateway_turn_root_run.py \
+     tests/test_cron_run_outcomes.py tests/test_cron_preflight.py \
+     tests/test_cron_policy.py tests/test_cron_resource_locks.py \
+     tests/test_cron_scheduler_policies.py tests/test_cron_templates.py \
+     tests/test_cron_agent_run_lifecycle.py \
+     tests/test_migration_column_parity_guard.py -q
+   bash scripts/prepush-redline-check.sh --tree
+   ```
+
 ---
 
 ## 3. 用户、组与权限（照抄）
