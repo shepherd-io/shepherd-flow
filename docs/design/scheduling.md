@@ -533,7 +533,7 @@ cron_jobs.id
 - **表达式校验**——复用 `cron/scheduler.py` 的 `validate_schedule`，解析失败明确报错、不落库
 - **移除需审批**——`remove` 经审批引擎发卡，拒绝 / 超时 fail-closed 不删
 - **跨归属登记需审批**——`create` 带 `owner != 调用者` 时先发人类审批卡（`action='cron.create.cross_owner'`，P0），拒绝 / 超时 fail-closed 不落库；批准后 `created_by=agent:<caller>` + `owner=<他人>` 才被调度层接受，审批单 id 记入 cron 变更审计（一次性消费）
-- **CLI 绕过后门已堵**——`terminal` 直调 `shepherd cron create/update/remove/renew/revoke/run-once/delivery-retry/delivery-reconcile` 由 `src/shepherd/security/self_guard.py` 同步拦截（只读的 `list` / `show` / `audit` / `wakes` / `stories` 放行）
+- **CLI 绕过后门已堵**——`terminal` 直调 `shepherd cron create/update/remove/renew/revoke/run-once/delivery-retry/delivery-reconcile/template adopt` 由 `src/shepherd/security/self_guard.py` 同步拦截（只读的 `list` / `show` / `audit` / `wakes` / `stories` 与只写提案的 `template export` / `preview` / `proposals` / `distribute` 放行；见 §10.8）
 
 **智能体侧的权限边界**（重要）：智能体创建任务等于获得**持续执行权**——一次性动作变成会重复发生的动作。因此：
 
@@ -938,7 +938,89 @@ _execute_job:
 - `misfire_policy=catch_up_once` + `max_lateness_seconds=NULL` + `overlap_policy=queue` + 抖动 0 + 无锁 + 并发 1 ⇒ 错过的槽位只补跑一次（被跳过的 N-1 个槽位才开始有记录，此前根本没记）、占位失败仍排下个 tick、`next_run_at` 与旧实现逐字相同。
 - `run_once` 行为、额度、审批、投递与 #121 / #122 逐条不变。
 
+### 10.8 可移植 cron 模板：导出 / 提案 / 本地接管（0.10.0 · #124）
 
+任务定义要跨安装、跨 profile 搬动时，「把定义抄一遍」会同时带来两类事故：带走本机绑定（归属 / 投递目标 / 运行态），以及把凭据随 `command` / `prompt` 抄出去。本节把**可移植部分**收成一个版本化声明式文件，其余全部留在本地显式选择。
+
+**三条不变式**（实现与测试都以它们为准）：
+
+1. **导出只含可移植字段白名单** —— 归属 / 投递目标 / 运行态 / 审批 / 运行历史**结构上排除**（不是靠过滤）；字符串字段再做敏感扫描，命中即拒绝（不提供覆盖开关）。**导出物视同公开级别**。
+2. **提案与任务彻底分表** —— 分发只写提案表，不写任务表、不触发调度；缺依赖时提案保持 `proposed`。
+3. **接管只能由本地人类 CLI 显式执行** —— 接管必须显式给本机归属 / 投递目标 / 承接者映射，并走 `scheduler.create_job` 既有闸门；智能体侧工具不暴露本模块任何动作，SelfGuard 拦 `shepherd cron template adopt`。
+
+#### 10.8.1 bundle 文件形态
+
+```json
+{
+  "format": "cron-template-bundle",
+  "schema_version": 1,
+  "templates": [
+    {"template_id": "nightly-backup", "revision": "…16 hex…", "definition": { … }}
+  ]
+}
+```
+
+- `format` / `schema_version` 逐字匹配，不兼容直接拒（`format_unsupported` / `schema_unsupported`）。
+- `template_id`：`^[a-z0-9][a-z0-9._-]{3,63}$`（全局稳定名，不含归属）；导出时缺省由 job id 派生（`job-<job_id>`），可 `--template-id` 覆盖。
+- `revision` = `sha256(canonical_json(definition))` 前 16 hex —— **可重算**、确定性（同定义永远同修订号，改任一字段即变）；导入时重算不符 ⇒ `revision_mismatch`。
+- `definition` 只允许 `PORTABLE_FIELDS` 白名单：`name` / `schedule` / `job_type` / `participation` / `agent_segment` / `handoff_format` / `prompt` / `command` / `skills` / `flow` / `steps` / `story_binding` / `story_declaration` / `reaction` / `max_runs` / `timeout_seconds` + #123 策略字段（`misfire_policy` / `max_lateness_seconds` / `overlap_policy` / `max_jitter_seconds` / `resource_locks`）。出现白名单外字段（`owner` / `created_by` / `delivery_target` / `origin` / `status` / `next_run_at` / `run_count` / `until` / `attention_required` …）⇒ `non_portable_field`（不静默丢弃：模板文件里残留本机绑定说明它来自别处，必须让人看见）。
+
+#### 10.8.2 导出（`cron template export`）
+
+- 从 `cron_jobs` 读定义 → 只取白名单字段 → 规范化（`resource_locks` 排序去重、`skills` 归一）→ 算修订号。
+- **敏感扫描**：`command` / `prompt` / `steps[].body` 逐个过 `cron/redact.py` 的既有凭据模式（同一套与展示面脱敏同源：`has_secret()`）；命中 ⇒ 导出拒绝（exit 2，`sensitive_content_detected` + 字段路径），**不产出文件**，输出**不回显值**。
+- 绝对路径（`has_home_path()`）**只提醒不阻断**（`non_portable_path` 警告）——本机脚本路径是可移植性的弱点而非凭据泄漏。
+- 只读：导出不写 `cron_jobs` / 审计表。
+- 导出物**视同公开**：CLI 写出时返回 `public_export: true` 与 locale 提醒（`cron.template_public_export`）。**不要**把带凭据的命令写进模板 —— 凭据留本机环境（`profile.env`），模板只描述「做什么」。
+
+#### 10.8.3 导入前预览（`cron template preview`，零副作用）
+
+解析 bundle → 校验版本 / 白名单 / 修订号 → 按本机现状解析一切「本地才有的东西」，全部写成稳定错误码（`ok=false`，`errors[]` 带 `code` / `field` / `message`）：
+
+- 文件与模板：`bundle_invalid` / `format_unsupported` / `schema_unsupported` / `template_id_invalid` / `template_required`（多模板未选）/ `template_ambiguous` / `template_not_found` / `duplicate_template` / `revision_mismatch` / `definition_invalid` / `non_portable_field` / `sensitive_content_detected`
+- 本机身份：`owner_missing`（没给）/ `owner_invalid`（名字不合法）/ `owner_not_found`（本机无此 profile）/ `delivery_target_required`（**不默认 home**）/ `delivery_target_not_allowed`（复用 `cron/delivery.py` 的既有白名单校验）
+- 能力依赖：`skill_missing`（归属 profile 没装该技能）/ `flow_missing` / `story_declaration_invalid` / `step_limit_exceeded` / `step_invalid` / `assignee_unresolved`（步骤承接者在本机不存在且没给 `--map-assignee`）/ `policy_invalid` / `max_runs_invalid` / `timeout_invalid`
+- 其余走 `cron/preflight.py` 的 `validate_job`（唯一源，不另造一套：`schedule_invalid` / `command_not_found` …）
+
+预览返回 `resolved`（归属 / 投递目标 / 每个技能是否找到 / 步骤承接者 / `effective_policy` / `next_runs`），**不写任何表**（`cron_jobs` / 提案表 / 接管表 / 审计表行数不变）。
+
+#### 10.8.4 分发（`cron template distribute`）—— 只写提案
+
+- 对每个接收方 owner × 每条待分发模板 `INSERT INTO cron_template_proposals`；**不写 `cron_jobs`、不触发调度、不建 Story**。
+- **多模板 bundle 可直接批量分发**：不带 `--template-id` ⇒ 分发 bundle 内**全部**模板（每个接收方各收全部模板，不报 `template_required`）；只有显式 `--template-id` 时才单选那一条（其余模板忽略）。`preview` / `adopt` 仍是一次一条，多模板未选维持 `template_required`。
+- 建议同 bundle 重发幂等：`batch_id` 由模板集合（template_id + revision）稳定派生（`batch-…`），表级 `UNIQUE (batch_id, template_id, revision, recipient_owner)` 兜底 ⇒ 重发返回 `existing` 不增行；显式 `--batch-id` 可另起一批。
+- 接收方无效（`owner_invalid`）或 bundle 敏感/非法 ⇒ 整批拒绝（`TemplateError`），不写半批。
+- 提案字段：`template_id` / `revision` / `definition_json` / `recipient_owner` / `batch_id` / `note` / `proposed_by` / `proposed_at` / `status ∈ proposed|adopted` / `resolved_job_id` / `resolved_at`。
+- 缺依赖时提案**保持 `proposed`**：分发不做本机解析（接收方环境未必和分发方一样）；补齐后由接收方自己 `preview` → `adopt`。
+
+#### 10.8.5 本地接管（`cron template adopt`）
+
+- **必须显式**：`--owner`（本机 profile）、`--delivery-target`（不默认 `home`）、步骤承接者不一致时 `--map-assignee OLD=NEW`。**绝不沿用源 owner / 源投递目标**（模板里根本没有这些字段）。
+- 闸门复用：预览通过后调 `scheduler.create_job(...)`（既有上限 / 投递校验 / 归属校验 / 审计），**不直写 `cron_jobs`**；`created_by = cli:<user>`（本机人类身份）。
+- 落 `cron_template_applications(template_id, revision, owner, job_id, status, applied_by, applied_at, source_batch_id)`，`UNIQUE (template_id, revision, owner)`：
+    - 成功 ⇒ `adopted`，记录 `status=active`，并写一条 `cron_job_audit`（`field='template'`，`new_value='<template_id>@<revision>'`，`reason='adopted via cli'`）
+    - 同修订重放 ⇒ `already_adopted`（exit 0，不新建；记录与任务状态不符时自愈记 `active`）
+    - 记录在、任务已被删 ⇒ `orphaned_application`（记录标 `orphaned`，**不静默重建**）；显式 `--recreate` 才重建并回到 `adopted`
+    - 同 `template_id` 新修订、旧任务仍 `active` ⇒ `revision_conflict`（给出 `conflicting_job_id`）；旧任务停用/删除后再 adopt ⇒ 新任务生效，旧记录标 `superseded`（`superseded_by` 指向新记录）
+    - 任何校验未过 ⇒ `rejected`（不落接管记录、不建任务）；`create_job` 抛错 ⇒ `create_failed` 且回滚刚插入的 `pending` 记录
+- 从提案接管：`cron template adopt --proposal <id>` —— 用提案里的定义走同一套预览 + 接管，成功后提案 `status=adopted`、`resolved_job_id` / `resolved_at` 回填。
+
+#### 10.8.6 边界：人类 CLI / SelfGuard / 智能体工具
+
+- CLI：`shepherd cron template export|preview|adopt|distribute|proposals`（`cli.py::_handle_cron_template`）。退出码：0 成功（含 `already_adopted`）/ 1 未找到（job / proposal / 模板）/ 2 参数非法、校验未过或操作被拒。
+- SelfGuard（`src/shepherd/security/self_guard.py`）：`shepherd cron template adopt` 视同 `cron bypass` 拦截（两段式 token 解析，深度 3，覆盖 `python -m shepherd` / `bash -c` / 管道喂 shell / `sudo` 前缀）；**只读动作放行** `export` / `preview` / `proposals`，`distribute` 只写提案不建任务也放行。
+- 智能体侧 `tools/cron_tool.py`：`ACTIONS` **不新增**任何模板动作（`export` / `import` / `adopt` / `distribute` 都没有）—— 接管 = 授予持续执行权，只能由人类在本机命令行显式执行。
+
+#### 10.8.7 迁移与自愈
+
+- `src/shepherd/migrations-runtime/042_cron_templates.sql`（`carrier-db: runtime`、`requires-table: cron_jobs`，纯新增表）：`cron_template_proposals` / `cron_template_applications` + 索引 `idx_ctp_owner` / `idx_cta_owner` / `idx_cta_job`。
+- `cron/storage.py` 的 `ensure_schema()` 同步建两表（老库首次使用即自愈），与 042 迁移逐列一致（parity 守卫覆盖）。
+- 新增 locale 文案：`cron.template_action_missing` / `cron.template_no_proposals` / `cron.template_public_export`（中英并轨）。
+
+#### 10.8.8 默认行为回归清单
+
+- 不导出/不导入/不分发 ⇒ 现有 cron 行为逐字不变；`cron_jobs` / `cron_run_log` / 审计表无新增写入。
+- 分发的 bundle 里没有依赖 ⇒ 只有提案行，没有任务行。
 
 ---
 
@@ -1009,6 +1091,10 @@ _execute_job:
 | 任务定义变更需审计 | 反复修补会让定义偏离原意，且无人能说清现状从何而来 |
 | **上限是「次数 + 时间」两个维度，先到先停** | 有的任务寿命天然由日期描述（「做到项目结束」），有的由次数描述；两者并存时由被触达更早的那个决定 `stop_reason`（并列 ⇒ 次数，因为 `until` 含端点），`estimated_stop_at` / `stop_basis` 回答「哪个先到」 |
 | **`update` 只收紧，`renew kind=until` 才放宽** | 与 `max_runs` 对称：放宽权限必须人类批准（P0 发卡）；推后日期是绝对值、不累加，重放天然幂等 |
+| **模板不收归属 / 投递目标 / 运行态** | 可移植性是定义本身的属性；带上本机绑定就会在异地静默「继承了别人的身份」。结构上排除比事后过滤可靠 |
+| **导出物视同公开，命中凭据即拒绝** | 「导出时顺手带上密钥」是最容易发生也最难撤回的泄漏；不提供覆盖开关，避免压力下被绕过 |
+| **分发只写提案表，与任务分表** | 提案不执行、不占额度、不受上限约束；分表让「收到别人的建议」和「我名下有这个任务」在数据上就无法混淆 |
+| **接管只能本地人类 CLI 显式执行** | 接管 = 授予持续执行权；与 `cron create` 同级敏感，必须带本机身份（归属 / 投递目标）走既有闸门 |
 
 ---
 
@@ -1022,7 +1108,8 @@ _execute_job:
 - `src/shepherd/cron/run_outcomes.py` — 三阶段状态模型（产物校验/冻结、交付 attempt 状态机、对账、汇总、重试门禁；§10.6）
 - `src/shepherd/cron/policy.py` — 调度策略纯函数（误点槽位回推 / 决策、抖动、策略字段校验与生效策略、锁名规范化；§10.7）
 - `src/shepherd/cron/resource_locks.py` — 命名资源锁（单事务全有或全无获取、TTL 续期、按 holder 释放、过期回收；§10.7.4）
-- `src/shepherd/cron/redact.py` — `redact_secrets()`（历史读面的唯一脱敏出口：凭据模式 + home 路径归一 + 截断 ≤300）
+- `src/shepherd/cron/templates.py` — 可移植 cron 模板（导出白名单 / 修订号 / 敏感扫描 / 零副作用预览 / 分发只写提案 / 接管幂等与孤儿、冲突处理；§10.8）
+- `src/shepherd/cron/redact.py` — `redact_secrets()`（历史读面的唯一脱敏出口：凭据模式 + home 路径归一 + 截断 ≤300）；`has_secret()` / `has_home_path()` 供导出侧判定（同源正则）
 - `src/shepherd/cron/delegate.py` — 父子同步委派（轮询、超时）
 - `src/shepherd/cron/executor.py` — 执行体分级与归属环境加载；**不再自造执行现场**（改为调 `flow/avatar_wake.py` 的 `wake`，跑完 `deliver`）
 - `src/shepherd/cron/story_carrier.py` — Story 载体（`singleton` / `per_run` / `window` 绑定模式 + 轮次记录 + `trigger_kind`）
@@ -1031,10 +1118,10 @@ _execute_job:
 - `src/shepherd/flow/avatar_wake_tree.py` — **唤醒源树**（深度 / 宽度 / 轮次三个维度的上限；阈值取自 `config_loader` 的 `max_wake_tree_depth` / `max_wake_tree_width` / `max_wake_tree_rounds`，超限明确拒绝且可查）
 - `src/shepherd/tools/cron_tool.py` — 智能体侧任务通道（工具名 `cron`，边界在工具内强制；见 §九、§9.2）
 - `src/shepherd/cron/preflight.py` — cron 预检的唯一源（`validate` / `dry_run` / `run_once` 共用；稳定错误码 + 不回显凭据；§9.2）
-- `src/shepherd/security/self_guard.py` — 拦 `shepherd cron create/update/remove/renew/revoke/run-once/delivery-retry/delivery-reconcile` 的 CLI 绕过（保护上一条通道的门禁）
+- `src/shepherd/security/self_guard.py` — 拦 `shepherd cron create/update/remove/renew/revoke/run-once/delivery-retry/delivery-reconcile` 与 `cron template adopt` 的 CLI 绕过（保护上一条通道的门禁）
 - `src/shepherd/kanban/` — 委派任务落入的协作数据面
 - `src/shepherd/gateway/run_feishu.py` — 调度器随网关启动
-- `src/shepherd/cli.py` — 任务的命令行操作
+- `src/shepherd/cli.py` — 任务的命令行操作（含 `cron template export|preview|adopt|distribute|proposals`，人类专用路径）
 
 ---
 
@@ -1074,6 +1161,9 @@ python3 -m pytest tests/test_cron_resource_locks.py -q
 # 误点 / 重叠 / 资源锁 / 抖动 / 受控并发（调度器层，#123）
 python3 -m pytest tests/test_cron_scheduler_policies.py -q
 
+# 可移植 cron 模板（导出白名单 / 凭据拒绝 / 预览零副作用 / 分发只写提案 / 接管幂等·孤儿·冲突 / 迁移 042 / SelfGuard）
+python3 -m pytest tests/test_cron_templates.py -q
+
 # 全量
 python3 -m pytest tests/ -q
 ```
@@ -1108,3 +1198,7 @@ python3 -m pytest tests/ -q
 - **降级会损失交互能力**：降级为文本后，富形态特有的交互（如卡片按钮）无法呈现——需要人点按确认的场景在降级后无法完成，只能退回文字沟通
 - **唤醒智能体有成本**：每次唤醒都是一次完整的智能体轮次。非正常结果频繁发生时，即使有频率上限，也会消耗可观的预算——这也是"正常完成默认不唤醒"的原因之一
 - **自主修复的效果依赖智能体能力**：归属智能体能否真正修好（而非反复调整表面参数），取决于它对任务的理解与可用工具；因此变更审计是必要的兜底观察面
+- **模板不携带凭据与本机环境**：`command` / `prompt` / `steps[].body` 命中凭据形态直接拒绝导出，所以模板只能描述「做什么」；用到的密钥 / 令牌必须在目标机 `profile.env` 里另行配置，否则接管后首次执行才暴露缺失（预览会给 `credentials_absent` 提醒）
+- **孤儿接管不自动重建**：接管的记录在、任务已被删时只报 `orphaned_application`，需显式 `--recreate`；这是刻意的——自动重建会让「我删掉的任务」被一次无关的重放悄悄复活
+- **分发的提案不做跨机确认**：提案只存在于接收方本机的 `cron_template_proposals` 表，没有已读回执 / 拒绝回传通道；分发方只能看到自己写了哪些行
+- **模板接管不跨实例互斥**：同一模板可在多个实例各自被接管并各自执行（没有跨实例锁）；需要全局唯一的任务只能在一处接管

@@ -752,6 +752,10 @@ cron:
   max_jitter_invalid: "Invalid jitter bound: {value} (expects 0..{max} seconds)"
   resource_locks_invalid: "Invalid resource locks: {error}"
   run_once_lock_conflict: "Job {job_id} needs named resource locks that are held right now ({locks}); not executed"
+  # 可移植 cron 模板 · portable cron templates (042 · #124; human CLI only)
+  template_action_missing: "Missing cron template action (export | preview | adopt | distribute | proposals)"
+  template_no_proposals: "No template proposals for owner {owner}"
+  template_public_export: "Exported template {template_id}@{revision} — treat the exported file as public"
 # Flute protocol negotiation alerts
 flute:
   negotiation:
