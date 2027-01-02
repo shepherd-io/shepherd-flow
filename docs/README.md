@@ -11,7 +11,7 @@
 - **复盘** `postmortem/`：事故根因、修复与防复发
 - **维护** `maintenance/`：仓库级策略（提交历史规则等）
 - **Runbook** `runbooks/`：需要按步骤执行的运维动作（切换 / 回滚 / 观察期判据）
-- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.9.3.md](releases/v0.9.3.md)；上一版 [releases/v0.9.2.md](releases/v0.9.2.md)）
+- **发布说明** `releases/`：每个版本的能力说明、配置增补与升级步骤（当前 [releases/v0.10.0.md](releases/v0.10.0.md)；上一版 [releases/v0.9.3.md](releases/v0.9.3.md)）
 - **决策** [ADR.md](ADR.md)：架构决策记录（Architecture Decision Records）——**一文件一决策 + 索引**（条目在 `docs/adr/ADR-<ID>-<slug>.md`，`ADR.md` 是索引与写作规范）
 
 ## 推荐阅读顺序
@@ -82,7 +82,7 @@
 - [design/takeover.md](design/takeover.md) — 接管安全：租约过期 ≠ 进程停止（前置检查 `takeover_unconfirmed` / 静默窗口 / 工作区标识 / 服务端能力边界）
 - [design/release-gate.md](design/release-gate.md) — 门禁 fail-closed 细则：判不了 = 不放行（`check_error`）、三种「判不了」的处置、可观测性与 doctor F4
 - [contracts/release-gate.md](contracts/release-gate.md) — 门禁契约：release_gate / gate_token / 触发器兜底 / 代码托管钩子契约
-- [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，203 个操作；0.8.2 新增拒绝审计读面与 #511 策略克隆 / 存量 Issue 重绑操作；0.8.3 新增 #434 M1 late-verdicts 端点；0.9.0 无新增操作，仅 `info.version` → 0.9.0；0.9.1 新增 `POST /v1/identities` 身份开通端点与两个 owner key 端点 `POST /v1/agents/{agentUid}/keys`、`POST /v1/agents/{agentUid}/keys/rotate`，`info.version` → 0.9.1；0.9.2 无新增操作，仅 `info.version` → 0.9.2；0.9.3 无新增操作，仅 `info.version` → 0.9.3）
+- [contracts/api-v1.yaml](contracts/api-v1.yaml) — 对外 API v1（OpenAPI 3.1，203 个操作；0.8.2 新增拒绝审计读面与 #511 策略克隆 / 存量 Issue 重绑操作；0.8.3 新增 #434 M1 late-verdicts 端点；0.9.0 无新增操作，仅 `info.version` → 0.9.0；0.9.1 新增 `POST /v1/identities` 身份开通端点与两个 owner key 端点 `POST /v1/agents/{agentUid}/keys`、`POST /v1/agents/{agentUid}/keys/rotate`，`info.version` → 0.9.1；0.9.2 无新增操作，仅 `info.version` → 0.9.2；0.9.3 无新增操作，仅 `info.version` → 0.9.3；0.10.0 无新增操作，仅 `info.version` → 0.10.0，新增的 cron validate / dry_run / run_once 是 agent tool 动作不是 HTTP 操作）
 - [contracts/state-integrity-schema.sql](contracts/state-integrity-schema.sql) — **历史基线（023）**：Issue 化重构前落地的核心层增量，表/列名已由运行时迁移改为 `issues` / `issue_id`；当前 schema 以 `flow/db.py::ensure_schema()` 为准
 - [contracts/release-gate-schema.sql](contracts/release-gate-schema.sql) — **历史基线（024）**：门禁层（`gate_policy` 空表时完全不生效），表/列名同上已 Issue 化
 - [api-deploy.md](api-deploy.md) — 部署只读接口：独立用户 + 只读 `flow.db` + 内网反代（权限台账 / `/ready` 排障 / 回滚）
