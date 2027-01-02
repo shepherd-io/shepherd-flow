@@ -112,15 +112,26 @@ def tail_token_budget(context_length: int) -> int:
 
 
 def _message_estimate_tokens(msg: dict[str, Any]) -> int:
-    """单条消息的粗估 token（与 TokenBudget 同一估算器，失败退回字符数/4）."""
+    """单条消息的粗估 token（与 TokenBudget 唯一估算器同源，见 GitHub #615）.
+
+    ``ensure_ascii=False``：中文消息不再转义成 uXXXX（那会把每字抬到约 1.5 token，
+    尾部预算被高估）；序列化失败退回同一估算器，不再养 ``len // 4`` 副本。
+    """
     try:
         from .budget import TokenBudget
-
-        return TokenBudget.estimate_tokens(
-            json.dumps(msg, ensure_ascii=True, sort_keys=True, default=str)
+    except Exception:  # noqa: BLE001 - 估算失败不能挡压缩
+        return 1
+    try:
+        serialized = json.dumps(
+            msg,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
         )
     except Exception:  # noqa: BLE001 - 估算失败不能挡压缩
-        return max(1, len(str(msg)) // 4)
+        serialized = str(msg)
+    return TokenBudget.estimate_tokens(serialized)
 
 
 def _is_meaningful_message(msg: dict[str, Any]) -> bool:

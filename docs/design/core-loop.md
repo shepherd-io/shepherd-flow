@@ -260,8 +260,10 @@ runtime:
 
 - **口径**：`check_context_budget()` = system prompt + 整份 messages（含
   `tool_result` / `tool_calls` 等嵌套 block）+ 本次实际携带的 tool schemas，
-  `json.dumps` serialize 后用 `TokenBudget.estimate_tokens`（len/4）—— **上界近似**，
-  不是精确 tokenizer（`ensure_ascii=True`，非 ASCII 按转义计更保守）。
+  `json.dumps`（`ensure_ascii=False`）serialize 后用 `TokenBudget.estimate_tokens`
+  （CJK 感知：ASCII 4 字符/token、CJK 1 字/token、其余 UTF-8 字节/4 向上取整）
+  —— **上界近似**，不是精确 tokenizer（不转义中文，避免每字约 1.5 token 的虚高，
+  GitHub #615）。
 - **判据**：`estimated_tokens + max_tokens > context_length` 即 overflow（输出预算先
   从窗口里扣；`.threshold_tokens` 是压缩触发点，**不是**硬闸）。
 - **窗口来源**：`resolve_run_context_budget()` 每个 run 只调一次

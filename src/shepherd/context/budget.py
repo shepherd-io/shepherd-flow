@@ -9,12 +9,22 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from .window import effective_threshold, trigger_tokens
 
 #: 未显式给输出预算时的历史默认值 · Legacy default output budget.
 DEFAULT_OUTPUT_BUDGET = 4096
+
+#: CJK / 全角字符区（与 Hermes ``estimate_tokens_rough`` 同思路的字符类）：
+#: 谚文 Jamo + 音节、CJK 部首与汉字（含扩展 A）、彝文、全角标点与全角形式。
+#: CJK 字符在 BPE 里约 1 token/字，不能按「4 字符 = 1 token」折算。
+CJK_CHAR_CLASS = (
+    r"[\u1100-\u11ff\u2e80-\u9fff\ua960-\ua97f"
+    r"\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]"
+)
+_CJK_RE = re.compile(CJK_CHAR_CLASS)
 
 
 # ── budget snapshot ──────────────────────────
@@ -116,8 +126,28 @@ class TokenBudget:
 
     @staticmethod
     def estimate_tokens(text: str) -> int:
-        """简易估算：字符数 / 4。英语场景误差 < 10%。"""
-        return max(1, len(text) // 4)
+        """CJK 感知的粗估 token —— **全框架唯一估算真源**（GitHub #615）.
+
+        口径（**上界近似**，不是精确 tokenizer；宁可略高估不可低估）：
+
+        - 纯 ASCII 快路径：``max(1, (len + 3) // 4)``（旧的 ``len // 4`` 向上取整）；
+          空串仍返回 1。
+        - 非 ASCII：CJK 区字符（:data:`CJK_CHAR_CLASS`）每个算 1 token，
+          其余部分按 UTF-8 字节数 ``len(stripped.encode("utf-8", "replace"))``
+          除以 4 向上取整，总计 ``max(1, dense + ascii_tokens)``。
+          ``errors="replace"`` 让孤立代理项不抛异常。
+
+        为什么不再靠 ``ensure_ascii=False`` 一个开关：JSON 转义把中文写成
+        ``\\uXXXX``（6 字符）⇒ 每字约 1.5 token，而真实 BPE 约 0.6–1.0 token/字，
+        压缩会提前约 1.3× 触发；反过来只关转义、仍按 ``len // 4`` 折算又会低估约
+        3×（请求可能越过真实窗口）—— 所以数字符本身，不新增依赖/配置。
+        """
+        if text.isascii():
+            return max(1, (len(text) + 3) // 4)
+        stripped = _CJK_RE.sub("", text)
+        dense = len(text) - len(stripped)
+        ascii_tokens = (len(stripped.encode("utf-8", "replace")) + 3) // 4
+        return max(1, dense + ascii_tokens)
 
     # ── 快照构建 ─────────────────────────────────
 

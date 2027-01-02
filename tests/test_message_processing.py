@@ -107,8 +107,8 @@ class TestTokenBudget:
         assert TokenBudget.estimate_tokens("") == 1
 
     def test_estimate_tokens_english(self):
-        # "hello world" = 11 chars → 11//4 = 2
-        assert TokenBudget.estimate_tokens("hello world") == 2
+        # "hello world" = 11 chars → ceil(11/4) = 3（旧 len//4 = 2，向上取整差 1）
+        assert TokenBudget.estimate_tokens("hello world") == 3
 
     def test_should_compress_below_threshold(self):
         budget = TokenBudget(context_limit=262144, threshold=0.50)

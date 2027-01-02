@@ -1280,7 +1280,8 @@ EXIT_TOOL_LOOP_REPEATED = "tool_loop_repeated"
 #: 退出原因：**LLM 调用前的上下文预算闸**判定 overflow —— 这次请求**没有发给
 #: provider**（估算输入 + 输出预算 > 解析出的上下文窗口）。与 provider HTTP 400
 #: 刻意分开：那会把 session 毒掉，而且错误发生在「已经花了钱之后」。
-#: 判据是**上界估算**（serialize 后 len/4），宁可早拒绝也不静默放过。
+#: 判据是**上界估算**（serialize 后 ``TokenBudget.estimate_tokens``，CJK 感知），
+#: 宁可早拒绝也不静默放过。
 EXIT_CONTEXT_OVERFLOW = "context_overflow"
 
 
@@ -1978,10 +1979,12 @@ def tool_summary_text(tool_counts: dict[str, int] | None) -> str:
 #  本闸**之前**按同一份估算与阈值压历史；本闸保持 fail-closed —— 压不动 /
 #  策略关 / 仍超限时依旧拒绝调用并结构化退出，绝不静默吞掉溢出。）
 #
-# 估算口径：``TokenBudget.estimate_tokens``（len/4），对 system prompt + 整份
-# messages（含 tool_result / tool_calls 等嵌套 block）+ tool schemas **serialize**
-# 后取字符数 —— 是**上界近似**（JSON 键名/转义都计入，不会漏算嵌套字段），
-# 不是精确 tokenizer。宁可早拒绝，不静默放过（窗口解析失败也 fail closed）。
+# 估算口径：``TokenBudget.estimate_tokens``（CJK 感知：ASCII 4 字符/token、
+# CJK 1 字/token、其余 UTF-8 字节/4 向上取整 —— GitHub #615），对 system prompt
+# + 整份 messages（含 tool_result / tool_calls 等嵌套 block）+ tool schemas
+# **serialize**（``ensure_ascii=False``，不把中文转义成 uXXXX 抬高估算）后估算
+# —— 是**上界近似**（JSON 键名/结构都计入，不会漏算嵌套字段），不是精确
+# tokenizer。宁可早拒绝，不静默放过（窗口解析失败也 fail closed）。
 
 
 @dataclass(frozen=True)
@@ -2059,7 +2062,12 @@ class RunContextBudget:
 
 
 def _estimate_serialized_tokens(value: Any) -> int:
-    """serialize 后用既有 estimator 估算（上界近似）· Serialize then len/4."""
+    """serialize 后用唯一 estimator 估算（上界近似）· Serialize then estimate.
+
+    ``ensure_ascii=False``：中文原样保留，交给 CJK 感知的
+    ``TokenBudget.estimate_tokens`` 计数（转义成 uXXXX 会把每字抬到约 1.5 token，
+    压缩 / 闸门提前触发 —— GitHub #615）。序列化失败退回同一估算器。
+    """
     if value is None or value == "" or value == [] or value == {}:
         return 0
     from ..context.budget import TokenBudget
@@ -2067,7 +2075,7 @@ def _estimate_serialized_tokens(value: Any) -> int:
     try:
         serialized = json.dumps(
             value,
-            ensure_ascii=True,
+            ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
             default=str,
