@@ -311,6 +311,28 @@ FRAMEWORK_EVENT_CALLBACK_TOOLS: frozenset[str] = frozenset(
     {"story_flow"}
 )
 
+
+def _canonical_event_tool(tool_name: str) -> str:
+    """把工具名折算成本层认的**规范名**（别名 → 声明名）· Canonicalize an alias.
+
+    ``issue*`` 是 ``story*`` 的新名字（真源 :data:`shepherd.tools.tool_policy.TOOL_ALIASES`）：
+    别名描述宣称「参数与行为完全一致」⇒ 框架事件层必须**逐字等价**。所以入口统一
+    折算成规范名，事件表 / 信号表 / 卡片意图表仍只登记**一份**规范名（不抄第二套键表）。
+
+    ⚠️ 惰性 import —— 与 :func:`approval_tools` 同一个理由：模块导入期不得把整个
+       ``tools`` 包拉进 ``cron`` 的初始化链条（那会闭合导入环）。
+
+    Args:
+        tool_name: 工具名（模型实际调用名，可能是别名）。
+
+    Returns:
+        规范名（``issue*`` ⇒ ``story*``）；未登记的别名原样返回（不影响其他工具）。
+    """
+    from ..tools import tool_policy
+
+    return tool_policy.canonical_tool(tool_name)
+
+
 #: 各工具的「持久变更」信号 · Persistent-change signals per tool.
 #: 命中 ⇒ **系统持久对象已变更** ⇒ 框架事件；未命中 ⇒ 不成事件
 #: （回落路径由适配器定：逐行输出型照打印完成行；飞书不发非 force 完成行）。
@@ -345,6 +367,7 @@ def is_persistent_change(tool_name: str, data: dict | None) -> bool:
     """
     if not isinstance(data, dict) or data.get("error"):
         return False
+    tool_name = _canonical_event_tool(tool_name)
     for field, expected in _PERSISTENT_CHANGE_SIGNALS.get(tool_name, ()):
         value = data.get(field)
         for candidate in expected:
@@ -374,7 +397,7 @@ def callback_notified(tool_name: str, data: dict | None) -> bool:
     """
     if not isinstance(data, dict):
         return False
-    if tool_name == "story_flow":
+    if _canonical_event_tool(tool_name) == "story_flow":
         # ``story_flow._notify``：advance 成 / 败两分支都发
         #   （advanced（含 all_done） / advance_rejected）；complete 仅成功分支发
         #   （completed）—— complete 的**硬拒绝**不发事件 ⇒ 回落进度行（拒绝要看得见）。
@@ -1074,6 +1097,7 @@ class StatusReporter(ABC):
             （含「事件已由工具回调发出」的静默情形）。
             ``False`` —— 未造成持久变更 / 非持久化工具 ⇒ 回落普通进度行。
         """
+        tool_name = _canonical_event_tool(tool_name)
         if tool_name not in FRAMEWORK_EVENT_TOOLS:
             return False
         data = parse_tool_json(result)
@@ -1094,6 +1118,7 @@ class StatusReporter(ABC):
         全部取自 ``locales``（运行时单语言，禁止代码内硬编码双语）；未登记文案
         ⇒ ``None``（调用方回落进度行，绝不因缺文案丢事件内容）。
         """
+        tool_name = _canonical_event_tool(tool_name)
         if tool_name == "story":
             flow = data.get("flow") or ""
             flow_line = (
@@ -1673,6 +1698,7 @@ class FeishuStatusReporter(StatusReporter):
         """
         if self._a2a_gate("framework_tool_event"):
             return True
+        tool_name = _canonical_event_tool(tool_name)
         if tool_name in FRAMEWORK_EVENT_TOOLS and tool_name not in FRAMEWORK_EVENT_CALLBACK_TOOLS:
             data = parse_tool_json(result)
             if is_persistent_change(tool_name, data):
@@ -1693,6 +1719,7 @@ class FeishuStatusReporter(StatusReporter):
 
         ``story_id`` 拿不到 ⇒ ``None``（无从去重，也无从回落 —— 交给文本事件）。
         """
+        tool_name = _canonical_event_tool(tool_name)
         locale = self.locales.lang
         operator = self.operator_name
         if tool_name == "story":
@@ -2258,7 +2285,8 @@ class FeishuStatusReporter(StatusReporter):
             if wrote:
                 return
             # 创建失败 ⇒ 落到下面 txt 路径（群聊仍受 show_tool_progress 门禁）
-        if tool_name in FRAMEWORK_EVENT_TOOLS and tool_name not in approval_tools():
+        canon = _canonical_event_tool(tool_name)
+        if canon in FRAMEWORK_EVENT_TOOLS and canon not in approval_tools():
             return
         super().tool_called(tool_name, args, force=force)
 
@@ -2298,8 +2326,14 @@ class FeishuStatusReporter(StatusReporter):
         """
         if self._a2a_gate("tool_done"):
             return
+        # 别名折算在**入口**做一次（``issue*`` ⇒ ``story*``）—— 门禁与分支一律判
+        # 规范名，事件表 / 信号表因此只保留一份规范键（不抄第二套键表）。
+        # 展示名另存：model 调的是 ``issue_flow``，locales 里它有**自己的文案**
+        # （``tool.label_plain.issue_flow`` = 工作项流程）⇒ CoT / force 完成行
+        # 仍用实际调用名，不被折算改写成 ``story_flow`` 的文案。
+        called_name, tool_name = tool_name, _canonical_event_tool(tool_name)
         if self._display_mode() == feishu_cot.MODE_COT and not self._topic_anchor():
-            self._cot_write_done(tool_name, result, call_id)
+            self._cot_write_done(called_name, result, call_id)
         # ① 框架事件优先（非 force 也要发）· framework events first
         if tool_name in FRAMEWORK_EVENT_TOOLS and self.framework_tool_event(
             tool_name, args, result=result
@@ -2308,13 +2342,13 @@ class FeishuStatusReporter(StatusReporter):
         if self._display_mode() == feishu_cot.MODE_COT:
             # cot：没有文本工具组 ⇒ 只有审批 force 的完成行照旧（§2.13 第 5 条）
             if force:
-                super().tool_done(tool_name, args, elapsed_ms=elapsed_ms, result=result, force=True)
+                super().tool_done(called_name, args, elapsed_ms=elapsed_ms, result=result, force=True)
             return
         # ② 非 force 的完成行不发（方案 B）· no completion line without force
         if not force:
             return
         # ③ force=True（审批类）⇒ 逐字保留 · approval path unchanged
-        super().tool_done(tool_name, args, elapsed_ms=elapsed_ms, result=result, force=force)
+        super().tool_done(called_name, args, elapsed_ms=elapsed_ms, result=result, force=force)
 
     def _emit_framework_event(self, message: str) -> None:
         """框架事件出站 —— **统一投递层**（``kind=framework_event`` ⇒ post+md）.
