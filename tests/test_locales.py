@@ -169,6 +169,63 @@ class TestPathToolActionKeys:
         assert LocaleManager("en").t("tool.action.story_flow.complete") == "complete {story_id}"
 
 
+class TestSubagentActionKeys:
+    """智能体工具（subagent）动作级缺键补齐（#632）.
+
+    运行时日志实证：``subagent`` 可用了之后，每次调用刷多条
+    ``[locales] missing key 'tool.action.subagent*'`` —— 父键与五个动作键在
+    两个语言文件里都不存在 ⇒ 工具行预览回落成裸参数、中文短名还是旧称。
+
+    判据两条：① 键集合与 ``tools/subagent.py`` 声明的动作集合同源（不手抄五个名字）；
+    ② 渲染五个动作**零** missing-key 告警（告警消失 = 补齐生效）。
+    """
+
+    @staticmethod
+    def _actions() -> tuple[str, ...]:
+        from shepherd.tools.subagent import SUBAGENT_TOOL_DEF
+        return tuple(SUBAGENT_TOOL_DEF["input_schema"]["properties"]["action"]["enum"])
+
+    def test_actions_match_declared_policy(self):
+        """动作集合同增同减：schema enum ↔ policy actions ↔ ACTIONS 常量."""
+        from shepherd.tools.subagent import ACTIONS, SUBAGENT_TOOL_DEF
+        assert tuple(ACTIONS) == self._actions()
+        assert sorted(SUBAGENT_TOOL_DEF["policy"]["actions"]) == sorted(ACTIONS)
+
+    def test_every_action_has_template_in_both_languages(self):
+        for lang in ("en", "zh"):
+            lm = LocaleManager(lang)
+            for action in self._actions():
+                key = f"tool.action.subagent.{action}"
+                assert lm.t(key) != key, f"{lang} 缺 {key}（会回落裸参数 + 刷告警）"
+
+    def test_zh_wording_has_no_legacy_zi(self):
+        """中文称谓统一「智能体」：短名与动作模板都不出现旧称."""
+        lm = LocaleManager("zh")
+        assert lm.t("tool.label.subagent") == "智能体"
+        for action in self._actions():
+            assert "子" not in lm.t(f"tool.action.subagent.{action}"), action
+        assert LocaleManager("en").t("tool.label.subagent") == "subagent"
+
+    def test_object_bearing_actions_carry_their_object(self):
+        """除静态 list 外都带占位符（§2.8.3 工具行的可判别性）."""
+        zh, en = LocaleManager("zh"), LocaleManager("en")
+        assert "{" not in zh.t("tool.action.subagent.list")
+        assert "{" not in en.t("tool.action.subagent.list")
+        for action in ("spawn", "wait", "result", "cancel"):
+            assert "{" in zh.t(f"tool.action.subagent.{action}"), action
+            assert "{" in en.t(f"tool.action.subagent.{action}"), action
+
+    def test_rendering_all_actions_logs_no_missing_key(self, caplog):
+        import logging
+        with caplog.at_level(logging.WARNING, logger="shepherd.locales"):
+            for lang in ("en", "zh"):
+                lm = LocaleManager(lang)
+                lm.t("tool.action.subagent")  # 父键（dict）不再告警
+                for action in self._actions():
+                    lm.t(f"tool.action.subagent.{action}")
+        assert "missing key" not in caplog.text, caplog.text
+
+
 # ═══════════════════════════════════════════════════════
 # 插值 · Interpolation
 # ═══════════════════════════════════════════════════════

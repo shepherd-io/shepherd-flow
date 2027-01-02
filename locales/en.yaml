@@ -275,6 +275,15 @@ tool:
       show: "show {ref:HEAD}"
       branch_list: "branches"
       rev_parse: "rev-parse {ref:HEAD}"
+    # agent (delegated-run) tool (#632): five actions — one template each.
+    # The label already says "subagent" ⇒ templates carry no repeated noun;
+    # every action but the static list carries its object (tool-row discriminability).
+    subagent:                        # multi-action tool · 单工具多动作（按 args[action] 分支）
+      spawn: "spawn {route}"
+      wait: "wait for {run_id}"
+      result: "view result {run_id}"
+      cancel: "cancel {run_id}"
+      list: "list agents"
   arg_list_count: "{n} items"            # list arg summary · list 参数摘要
   # Semantic words for argument values (docs/design/ack-and-status.md §2.8.3): humans read intent,
   # not field names. **Empty label = that value IS the default ⇒ not shown**
