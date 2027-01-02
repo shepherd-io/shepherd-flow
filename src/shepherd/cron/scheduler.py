@@ -68,6 +68,7 @@ from . import issue_carrier as _carrier
 from . import agent_run_link as _runlink
 from . import cross_owner as _cross_owner
 from . import time_bounds as _time_bounds
+from . import run_outcomes as _outcomes
 from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模块取这些名字）
     RUNTIME_DB_PATH,
     _TS_FMT,
@@ -1499,12 +1500,15 @@ class CronScheduler:
             return "skipped"
 
         # 调度周期发现任务到期 → 这一轮的触发方式是**定时**（默认值，v1.7 §二②）
+        sink: dict[str, Any] = {}
         result, status = await self._execute_round(
             job,
             started_at=started_at,
             trigger_kind=_carrier.TRIGGER_SCHEDULED,
             reschedule=True,
+            run_id_sink=sink,
         )
+        run_id = str(sink.get("run_id") or "").strip()
 
         # 结果交付与智能体反应（§十）：正常完成默认不唤醒，非正常结束把结果投递给归属。
         # 连续失败达阈值 → 走升级路径（§十一 11.2），不再走常规唤醒。
@@ -1529,6 +1533,7 @@ class CronScheduler:
             try:
                 reaction = await _delivery.deliver_result(
                     job, result, delivery=self.delivery, wake_handler=self.wake_handler,
+                    run_id=run_id,
                 )
             except Exception:  # noqa: BLE001 - 反应通道失败不得影响任务自身状态
                 logger.exception("Cron job %s 结果反应失败 · reaction failed", job_id)
@@ -1650,13 +1655,14 @@ class CronScheduler:
             }
             return result, finish(result, run_id=run_id)
 
-        # ④ 写运行日志占位行（status=running + run_id）—— 失败不执行，取消 run
+        # ④ 写运行日志占位行（status=running + run_id + owner 快照）—— 失败不执行，取消 run
         try:
             placeholder_id = open_run_log(
                 job_id=job_id,
                 run_id=run_id,
                 trigger_kind=trigger,
                 started_at=started_at,
+                owner=owner,
             )
         except Exception as exc:  # noqa: BLE001
             logger.error("Cron job %s 写运行日志占位失败 · cron_run_log_failed: %s", job_id, exc)
@@ -1690,17 +1696,36 @@ class CronScheduler:
         if reschedule:
             result["duration_ms"] = elapsed_ms()
 
+        def freeze_artifact_now(result_obj: dict[str, Any]) -> None:
+            """产物校验与冻结（#122）。
+
+            独立于执行终态：应交付但产物缺失/空/不可读 ⇒ ``artifact_status=failed``；
+            ``reaction=never`` / 手工执行 ⇒ ``not_applicable``。**不改写执行状态**，
+            自身失败也不得掀翻执行收尾（只记日志）。
+            """
+            try:
+                _outcomes.freeze_artifact(
+                    job, result_obj, run_id=run_id, run_marker=run_marker, trigger_kind=trigger,
+                )
+            except Exception:  # noqa: BLE001 - 产物冻结是旁路事实，不许掀翻执行收尾
+                logger.exception("Cron job %s 产物冻结失败 · freeze artifact failed", job_id)
+
         # ⑤' 心跳发现 run 租约丢失：不再写 run 终态（可能已被接管），只落 error 日志 + 释放占位
         if lease_lost:
             result = {
                 "status": "error",
                 "reason": f"{_runlink.CODE_LEASE_LOST}: run lease lost during execution",
             }
+            freeze_artifact_now(result)
             try:
                 return result, finish(result, placeholder_id=placeholder_id, run_id=run_id)
             except Exception:  # noqa: BLE001
                 logger.exception("Cron job %s lease_lost 收尾失败（保留占位待对账）", job_id)
                 return result, "error"
+
+        # ⑤'' 产物校验并冻结（#122）：在 run 终态 / 日志终态**之前**落库，
+        # 之后 ``deliver_result`` 只读这份冻结产物（重试交付不重跑执行）。
+        freeze_artifact_now(result)
 
         # ⑥ run 终态写入（flow.db）—— **提交点**；失败则不更新日志、不清 running_since
         run_status, run_code = self._cron_run_outcome(result, run_error_code)

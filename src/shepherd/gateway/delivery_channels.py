@@ -32,6 +32,7 @@ Design: docs/design/scheduling.md, docs/design/gateway.md（出站分层 · 唯�
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol, cast
@@ -99,6 +100,147 @@ def is_permission_error(exc: BaseException | str) -> bool:
     return any(m in text for m in _PERMISSION_MARKERS)
 
 
+# ── 投递分类（#122 · 三阶段状态模型）────────────────────────────
+#
+# 「ok / 不 ok」表达不了「平台收下了但没回执」「请求发出后超时不知道到没到」。
+# 三分类（+ confirmed）：
+#   accepted  平台明确接受并返回 message_id（飞书上限 = provider_accepted）
+#   confirmed 仅通道声明回执能力且响应带确认标记
+#   rejected  确定的未发出/被拒（目标非法、凭据缺失、可判定的 4xx）
+#   unknown   请求已发出后结果不可判定（超时、响应前断开、5xx）
+# 铁律：**宁可 unknown，不冒充 failed**（unknown 误当 failed 会导致重复打扰）。
+KIND_ACCEPTED = "accepted"
+KIND_CONFIRMED = "confirmed"
+KIND_REJECTED = "rejected"
+KIND_UNKNOWN = "unknown"
+
+# 明确的拒绝特征（文案面）：出现即「没发出去」
+_REJECT_MARKERS = (
+    "permission",
+    "forbidden",
+    "access denied",
+    "invalid",
+    "not allowed",
+    "no delivery target",
+    "missing target id",
+    "transport unavailable",
+    "credential",
+    "no external target",
+    "缺少",
+    "不可用",
+    "权限",
+    "凭证",
+)
+
+
+def _is_unknown_error(exc: BaseException) -> bool:
+    """异常是否属于「结果不可判定」（超时 / 断开 / 5xx / 连接类）。"""
+    for mod_name in ("httpx",):
+        mod = None
+        try:
+            import importlib
+
+            mod = importlib.import_module(mod_name)
+        except Exception:  # noqa: BLE001 - 可选依赖
+            mod = None
+        if mod is not None:
+            timeout_cls = getattr(mod, "TimeoutException", None)
+            transport_cls = getattr(mod, "TransportError", None)
+            if timeout_cls is not None and isinstance(exc, timeout_cls):
+                return True
+            if transport_cls is not None and isinstance(exc, transport_cls):
+                return True
+            status_cls = getattr(mod, "HTTPStatusError", None)
+            if status_cls is not None and isinstance(exc, status_cls):
+                try:
+                    return int(getattr(getattr(exc, "response", None), "status_code", 0)) >= 500
+                except Exception:  # noqa: BLE001
+                    return True
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    text = str(exc).lower()
+    if any(m in text for m in ("timeout", "timed out", "connection reset", "broken pipe",
+                               "remote end closed", "connection aborted", "temporarily unavailable")):
+        return True
+    # 异常链里任一环属于 unknown ⇒ 整体 unknown
+    nxt = exc.__cause__ or exc.__context__
+    if nxt is not None and nxt is not exc:
+        return _is_unknown_error(nxt)
+    return False
+
+
+def classify_send_error(exc: BaseException) -> str:
+    """发送异常 → 投递分类（``rejected`` / ``unknown``）。
+
+    - 超时 / 连接断开 / 5xx ⇒ ``unknown``（请求可能已到达平台）
+    - 明确的拒绝文案 / 飞书返回 code != 0 ⇒ ``rejected``
+    - 其余无法判定的情况偏保守 ⇒ ``unknown``（宁可 unknown，不冒充 failed）
+    """
+    if _is_unknown_error(exc):
+        return KIND_UNKNOWN
+    text = str(exc).lower()
+    if "feishu" in text and "code" in text:
+        return KIND_REJECTED
+    if any(m in text for m in _REJECT_MARKERS):
+        return KIND_REJECTED
+    return KIND_UNKNOWN
+
+
+def _receipt_confirmed(transport: Any, resp: Any) -> bool:
+    """是否拿到「已确认送达」回执 —— 仅通道声明 ``supports_receipt`` 才可能为真。
+
+    飞书普通消息没有回执 ⇒ ``FeishuTransport.supports_receipt = False`` ⇒ 恒 False。
+    """
+    if not bool(getattr(transport, "supports_receipt", False)):
+        return False
+    if resp is None:
+        return False
+    if isinstance(resp, dict):
+        for key in ("confirmed", "delivered", "receipt"):
+            val = resp.get(key)
+            if val is True:
+                return True
+            if isinstance(val, dict) and str(val.get("status") or "").lower() in (
+                "delivered", "confirmed",
+            ):
+                return True
+        return False
+    return bool(getattr(resp, "confirmed", False) or getattr(resp, "delivered", False))
+
+
+def _idem_kwargs(transport: Any, method: str, key: str) -> dict[str, Any]:
+    """若通道方法接受 ``idempotency_key`` 则透传；否则返回空（能力记在结果里）。"""
+    if not key:
+        return {}
+    fn = getattr(transport, method, None)
+    if fn is None:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "idempotency_key" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return {"idempotency_key": key}
+    return {}
+
+
+def _mark_accepted(result: "DeliveryResult", transport: Any, resp: Any) -> None:
+    """成功响应 → 记 ``provider_message_id`` / ``confirmed`` / ``error_kind``。"""
+    if not result.ok:
+        return
+    mid = ""
+    try:
+        mid = str(card_trace.message_id_of(resp) or "")
+    except Exception:  # noqa: BLE001 - 响应结构异常不影响成功判定
+        mid = ""
+    result.provider_message_id = mid
+    confirmed = _receipt_confirmed(transport, resp)
+    result.confirmed = confirmed
+    result.error_kind = KIND_CONFIRMED if confirmed else KIND_ACCEPTED
+
+
 def parse_target(target: str) -> tuple[str, str]:
     """拆解投递目标 → ``(platform, id)``；无前缀视为飞书会话 id。"""
     raw = (target or "").strip()
@@ -122,6 +264,8 @@ class DeliveryTransport(Protocol):
 
     platform: str
     supports_rich: bool
+    #: 通道是否提供「已确认送达」回执（飞书普通消息 = False ⇒ 上限只是 accepted）
+    supports_receipt: bool
 
     async def send_rich(self, ident: str, form: Any) -> dict[str, Any]: ...
 
@@ -142,6 +286,8 @@ class FeishuTransport:
 
     platform = "feishu"
     supports_rich = True
+    #: 飞书普通消息 / 卡片都**没有**送达回执 ⇒ 可确认的上限 = provider_accepted
+    supports_receipt = False
 
     def __init__(self, credentials: object | None = None):
         self.credentials = credentials
@@ -231,7 +377,19 @@ def default_transport_factory(target: str) -> DeliveryTransport:
 
 @dataclass
 class DeliveryResult:
-    """一次交付的结果：形态 / 降级原因 / 成败（降级不静默）。"""
+    """一次交付的结果：形态 / 降级原因 / 成败（降级不静默）。
+
+    #122 追加的投递分类字段（增量，默认值保持旧行为）：
+
+    - ``provider_message_id``：平台 API 明确接受并返回的消息 id（飞书 = ``message_id``）。
+      有 id 只说明**平台收下了**（``provider_accepted``），不宣称「已送达」。
+    - ``confirmed``：仅当通道声明回执能力（``supports_receipt = True``）且响应里带
+      确认标记时为真 —— 飞书普通消息**没有**回执，永远为 False。
+    - ``error_kind``：``accepted`` / ``confirmed`` / ``rejected`` / ``unknown``。
+      ``rejected`` = 确定的未发出（目标非法 / 凭据缺失 / 可判定的 4xx）；
+      ``unknown`` = 请求已发出后结果不可判定（超时 / 响应前断开 / 5xx）。
+      **宁可 unknown，不冒充 failed**。
+    """
 
     ok: bool = False
     target: str = ""
@@ -239,6 +397,9 @@ class DeliveryResult:
     degrade_reason: str = ""
     error: str = ""
     fields: dict[str, Any] = field(default_factory=dict)
+    provider_message_id: str = ""
+    confirmed: bool = False
+    error_kind: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -247,6 +408,9 @@ class DeliveryResult:
             "form": self.form,
             "degrade_reason": self.degrade_reason,
             "error": self.error,
+            "provider_message_id": self.provider_message_id,
+            "confirmed": self.confirmed,
+            "error_kind": self.error_kind,
         }
 
 
@@ -277,9 +441,18 @@ class ChannelDelivery:
         form: Any | None = None,
         reply_to: str = "",
         owner: str = "",
+        idempotency_key: str = "",
     ) -> DeliveryResult:
+        """按目标投递一次。
+
+        ``idempotency_key``（#122）：稳定幂等键（cron = ``cron-delivery:<run_id>:<target>``）。
+        通道签名接受 ``idempotency_key`` 就透传（平台侧 uuid / client_token）；不接受则
+        把能力记在 ``result.fields["idempotency"] = "local_only"``，只依赖本地 attempt 闸门。
+        """
         fields = fields or {}
         result = DeliveryResult(target=target)
+        # 提前返回的三种情况都是「确定没发出去」⇒ rejected
+        result.error_kind = KIND_REJECTED
         if not target:
             result.error = "无投递目标 · no delivery target"
             return result
@@ -301,6 +474,14 @@ class ChannelDelivery:
             result.error = f"投递通道不可用 · transport unavailable: {exc}"[:300]
             return result
 
+        # 幂等键透传能力（#122）：通道签名接受就透传，否则记 local_only（只靠本地 attempt 闸门）
+        if idempotency_key:
+            supported = bool(
+                _idem_kwargs(transport, "send_text", idempotency_key)
+                or _idem_kwargs(transport, "send_rich", idempotency_key)
+            )
+            result.fields["idempotency"] = "supported" if supported else "local_only"
+
         # 富形态**意图**（平台无关）—— 渲染由平台侧完成（飞书 = 交互卡片）。
         # 调用方可传已完成语义化的 form（生命周期卡）；否则按交付字段现拼一个。
         if form is None:
@@ -312,8 +493,11 @@ class ChannelDelivery:
                 if reply_to and hasattr(transport, "send_rich_reply"):
                     resp = await transport.send_rich_reply(ident, form, reply_to)
                 else:
-                    resp = await transport.send_rich(ident, form)
+                    resp = await transport.send_rich(
+                        ident, form, **_idem_kwargs(transport, "send_rich", idempotency_key)
+                    )
                 result.ok, result.form = True, "card"
+                _mark_accepted(result, transport, resp)
                 _note_card_trace(
                     target=target, card_id=card_trace.message_id_of(resp),
                     body=f"{title}\n{markdown}", result=card_trace.RESULT_OK,
@@ -336,10 +520,16 @@ class ChannelDelivery:
 
         # ② 降级为 Markdown 文本（信息不丢）
         try:
-            await transport.send_text(ident, f"{title}\n\n{markdown}"[:15000])
+            resp = await transport.send_text(
+                ident, f"{title}\n\n{markdown}"[:15000],
+                **_idem_kwargs(transport, "send_text", idempotency_key),
+            )
             result.ok, result.form = True, "markdown"
+            _mark_accepted(result, transport, resp)
         except Exception as exc:  # noqa: BLE001
             result.error = f"文本投递失败 · markdown send failed: {exc}"[:300]
+            # 分类：明确拒绝 ⇒ rejected；超时/断开/5xx ⇒ unknown（宁可 unknown 不冒充 failed）
+            result.error_kind = classify_send_error(exc)
             logger.warning("降级投递同样失败 · markdown delivery failed: %s", exc)
             if transport.supports_rich:
                 # 卡片路径存在、而最终**一条都没送到** ⇒ 必须留痕（绝不静默）

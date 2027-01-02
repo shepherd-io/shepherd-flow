@@ -50,6 +50,8 @@ class FluteTransport:
 
     platform = "flute"
     supports_rich = False
+    #: 牧笛是 A2A 投递，没有送达回执 ⇒ 上限 = provider_accepted（#122）
+    supports_receipt = False
 
     def __init__(self, endpoint: str | None = None):
         # 端点解析**只有一处**（``identity.flute_api_base``）：显式参数 → env

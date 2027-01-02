@@ -5,7 +5,7 @@
 若都从 ``scheduler.py`` 取会形成循环导入。本模块只依赖标准库，谁都可以依赖它。
 
 schema 口径与 ``migrations/010 + 017 + 018 + 019`` 及 ``migrations-runtime/035``
-/ ``036`` / ``038`` 保持同步：版本化迁移是「新鲜安装与测试」
+/ ``036`` / ``038`` / ``040`` 保持同步：版本化迁移是「新鲜安装与测试」
 的权威，``ensure_schema()`` 让生产 runtime.db（可随时重建、不走 MigrationRunner）
 在网关重启时自愈 —— 否则新增列在未迁移的库上会直接报错。
 
@@ -149,7 +149,79 @@ CREATE TABLE IF NOT EXISTS cron_run_log (
     error TEXT,
     output TEXT,
     trigger_kind TEXT NOT NULL DEFAULT 'scheduled',
-    run_id TEXT
+    run_id TEXT,
+    owner TEXT,
+    outcome_version INTEGER NOT NULL DEFAULT 0,
+    artifact_status TEXT NOT NULL DEFAULT 'not_applicable',
+    artifact_verified_at TEXT,
+    delivery_status TEXT NOT NULL DEFAULT 'not_applicable',
+    delivery_error_code TEXT,
+    delivery_error_summary TEXT,
+    delivery_updated_at TEXT
+)
+"""
+
+# 040 追加的 ``cron_run_log`` 列（#122）。老库（010 / 035 形态）缺列 ⇒
+# ``CREATE TABLE IF NOT EXISTS`` 不会补列，必须按 ``PRAGMA table_info`` 逐个 ALTER
+# —— 否则新写路径一写 ``owner`` / ``outcome_version`` 就 ``no column named …``。
+# 与 ``migrations-runtime/040_cron_run_outcomes.sql`` 逐列同构（声明文本一致）。
+_ADDED_RUN_LOG_COLUMNS = {
+    "owner": "TEXT",
+    "outcome_version": "INTEGER NOT NULL DEFAULT 0",
+    "artifact_status": "TEXT NOT NULL DEFAULT 'not_applicable'",
+    "artifact_verified_at": "TEXT",
+    "delivery_status": "TEXT NOT NULL DEFAULT 'not_applicable'",
+    "delivery_error_code": "TEXT",
+    "delivery_error_summary": "TEXT",
+    "delivery_updated_at": "TEXT",
+}
+
+# 040（#122）：一轮可交付的产物快照 —— 首次落库后不覆盖，重试只读它。
+# ``status``：pending / verified / failed；``kind``：inline / file / none。
+_CRON_RUN_ARTIFACTS_DDL = """
+CREATE TABLE IF NOT EXISTS cron_run_artifacts (
+    run_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    owner TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT,
+    digest TEXT,
+    size_bytes INTEGER,
+    snapshot_json TEXT,
+    verified_at TEXT,
+    error_code TEXT,
+    error_summary TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+)
+"""
+
+# 040（#122）：每个目标每一次发送一行（不覆盖旧行，除对账字段）。
+# 部分唯一索引 ``idx_cda_active_dedupe`` 兜底「同一 dedupe_key 同时最多一个活跃 /
+# 已接受 attempt」—— 并发双发被数据库约束挡住。
+_CRON_DELIVERY_ATTEMPTS_DDL = """
+CREATE TABLE IF NOT EXISTS cron_delivery_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    owner TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT '',
+    dedupe_key TEXT NOT NULL,
+    attempt_no INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    provider_message_id TEXT,
+    error_code TEXT,
+    error_summary TEXT,
+    reconcile_outcome TEXT,
+    reconcile_note TEXT,
+    reconciled_by TEXT,
+    reconciled_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    accepted_at TEXT,
+    confirmed_at TEXT,
+    updated_at TEXT,
+    UNIQUE (run_id, target, attempt_no)
 )
 """
 
@@ -192,7 +264,8 @@ CREATE TABLE IF NOT EXISTS cron_wake_inbox (
     escalation      INTEGER DEFAULT 0,
     created_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     consumed_at     TEXT,
-    consumed_by     TEXT
+    consumed_by     TEXT,
+    run_id          TEXT
 )
 """
 
@@ -299,6 +372,12 @@ _CRON_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_cg_job ON cron_grants(job_id)",
     "CREATE INDEX IF NOT EXISTS idx_cg_approval ON cron_grants(approval_id)",
     "CREATE INDEX IF NOT EXISTS idx_cj_until ON cron_jobs(until)",
+    "CREATE INDEX IF NOT EXISTS idx_crl_owner_id ON cron_run_log(owner, id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_cda_active_dedupe "
+    "ON cron_delivery_attempts(dedupe_key) "
+    "WHERE status IN ('pending', 'provider_accepted', 'confirmed')",
+    "CREATE INDEX IF NOT EXISTS idx_cda_run ON cron_delivery_attempts(run_id, target, attempt_no)",
+    "CREATE INDEX IF NOT EXISTS idx_cda_job ON cron_delivery_attempts(job_id, id)",
 )
 
 
@@ -316,6 +395,9 @@ def ensure_schema() -> None:
         conn.execute(_CRON_WAKE_INBOX_DDL)
         conn.execute(_CRON_STORY_BINDINGS_DDL)
         conn.execute(_CRON_GRANTS_DDL)
+        # 040（#122）：产物快照 + 投递 attempt 两张新表（幂等建表；老库首次写穿时补出）
+        conn.execute(_CRON_RUN_ARTIFACTS_DDL)
+        conn.execute(_CRON_DELIVERY_ATTEMPTS_DDL)
 
         # 019 的列名收口（幂等）：老库的绑定表仍是 ``story_id``，而 DDL/INSERT 已写
         # ``issue_id`` —— ``CREATE TABLE IF NOT EXISTS`` 不补列也不改列，于是
@@ -371,6 +453,16 @@ def ensure_schema() -> None:
         # 同 run_id 不可插两行，多个 NULL 可共存）。
         if "run_id" not in run_cols:
             conn.execute("ALTER TABLE cron_run_log ADD COLUMN run_id TEXT")
+        # 040（#122）：三阶段状态列（owner / outcome_version / artifact_* / delivery_*）。
+        # 老库缺列 ⇒ 逐个 ALTER；旧行天然 outcome_version=0（= legacy，读侧不推断交付）。
+        for col, decl in _ADDED_RUN_LOG_COLUMNS.items():
+            if col not in run_cols:
+                conn.execute(f"ALTER TABLE cron_run_log ADD COLUMN {col} {decl}")
+
+        # 040（#122）：cron_wake_inbox.run_id（可空，旧行保持 NULL 不伪造）
+        wake_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cron_wake_inbox)")}
+        if "run_id" not in wake_cols:
+            conn.execute("ALTER TABLE cron_wake_inbox ADD COLUMN run_id TEXT")
 
         for ddl in _CRON_INDEXES:
             conn.execute(ddl)
@@ -516,19 +608,24 @@ def open_run_log(
     run_id: str,
     trigger_kind: str,
     started_at: str,
+    owner: str = "",
 ) -> int:
     """插入 ``cron_run_log`` 占位行（``status='running'``），返回行 id。
 
     ``completed_at`` / ``duration_ms`` / ``output`` 留空待收尾时写入。调用方保证
     cron schema 已就绪（刚 ``_claim_job`` 成功 ⇒ cron_jobs 表存在）。
+
+    ``owner``（040 · #122）：本轮归属**快照** —— 写侧落当时 ``job.owner``，读侧
+    owner-scoped 历史据此过滤（旧行 NULL ⇒ 回退 ``cron_jobs.owner``）。
+    ``outcome_version=1`` 标记「新写路径写入，具三阶段语义」（旧行默认 0 = legacy）。
     """
     kind = normalize_trigger_kind(trigger_kind)
     with _tx() as conn:
         cur = conn.execute(
             """INSERT INTO cron_run_log
-               (job_id, status, started_at, trigger_kind, run_id)
-               VALUES (?, 'running', ?, ?, ?)""",
-            (job_id, started_at, kind, run_id),
+               (job_id, status, started_at, trigger_kind, run_id, owner, outcome_version)
+               VALUES (?, 'running', ?, ?, ?, ?, 1)""",
+            (job_id, started_at, kind, run_id, str(owner or "")),
         )
         return int(cur.lastrowid or 0)
 

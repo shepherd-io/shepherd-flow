@@ -155,15 +155,19 @@ def record_wake(
     payload: dict[str, Any] | None = None,
     delivery: DeliveryResult | None = None,
     escalation: bool = False,
+    run_id: str = "",
 ) -> int:
-    """把结果写入归属智能体的唤醒收件箱（结果作为一条消息投递）。"""
+    """把结果写入归属智能体的唤醒收件箱（结果作为一条消息投递）。
+
+    ``run_id``（040 · #122）：回链本轮 run（可空；旧行保持 NULL，不伪造对应关系）。
+    """
     _storage.ensure_schema()
     with _storage._tx() as conn:
         cur = conn.execute(
             """INSERT INTO cron_wake_inbox
                (job_id, owner, status, reason, title, body, payload, form,
-                degrade_reason, delivery_target, delivery_error, escalation)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                degrade_reason, delivery_target, delivery_error, escalation, run_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 str(job.get("id") or ""),
                 str(job.get("owner") or ""),
@@ -177,6 +181,7 @@ def record_wake(
                 (delivery.target if delivery else None),
                 (delivery.error if delivery else None),
                 1 if escalation else 0,
+                (str(run_id) if run_id else None),
             ),
         )
         return int(cur.lastrowid or 0)
@@ -350,6 +355,9 @@ async def _hub_deliver(
     subject_marker: str = "",
     extra_targets: list[str] | None = None,
     channel: CronDelivery | None = None,
+    targets: list[str] | None = None,
+    dedup_suffix: str = "",
+    idempotency_key: str = "",
 ) -> tuple[DeliveryResult, str, str]:
     """终态交付**统一走** ``flow.delivery.deliver()``（唯一入口）+ 映射回 cron 口径。
 
@@ -359,15 +367,22 @@ async def _hub_deliver(
 
     幂等口径：cron 每次执行都是一次**独立的结果**，所以 ``subject_id`` 带上运行标记
     （``job_id#<run>``）—— 同一次运行重复投递只交付一次，不同运行各自交付。
+    ``dedup_suffix``（#122）用于按 attempt 的交付：同一次运行的重试各留一条 delivery_log，
+    否则首投那条会把重试永久判成 duplicate 跳过。
 
     Returns:
         (DeliveryResult, target, target_error)
     """
     from ..flow import delivery as hub
 
-    target, target_error = resolve_delivery_target(job)
     job_id = str(job.get("id") or "")
-    targets = ([target] if target else []) + list(extra_targets or [])
+    if targets is None:
+        target, target_error = resolve_delivery_target(job)
+        targets = ([target] if target else []) + list(extra_targets or [])
+    else:
+        # 调用方已选定目标（显式 --target）：以它为准 —— 默认解析为空（无 home_channel /
+        # 无 origin）时也不得把已过 allowlist 的显式目标覆盖回空，否则发出去的会被记成拒绝
+        target, target_error = (targets[0] if targets else ""), ""
 
     d = hub.Delivery(
         subject_type=hub.SUBJECT_TASK,
@@ -381,17 +396,23 @@ async def _hub_deliver(
         fields=fields,
         title=title,
         owner=str(job.get("owner") or ""),
+        dedup_suffix=dedup_suffix,
+        idempotency_key=idempotency_key,
     )
     try:
         outcome = await hub.deliver(d, channel=channel)
     except Exception as exc:  # noqa: BLE001 - 交付通道异常不得影响任务自身状态
         logger.warning("统一交付失败 · unified deliver failed: %s", exc)
-        return DeliveryResult(target=target, form="none", error=str(exc)[:300]), target, target_error
+        dl = DeliveryResult(target=target, form="none", error=str(exc)[:300])
+        # 异常发生在发送链路中 ⇒ 结果不可判定（宁可 unknown，不冒充 failed）
+        dl.error_kind = "unknown"
+        return dl, target, target_error
 
     dl = DeliveryResult(target=target)
     if not target:
         dl.form = "none"
         dl.error = target_error
+        dl.error_kind = "rejected"
         return dl, target, target_error
     dl.ok = outcome.delivered
     dl.form = next((r.get("form") for r in outcome.results if r.get("form")), "markdown")
@@ -399,7 +420,134 @@ async def _hub_deliver(
         (r.get("degrade_reason") for r in outcome.results if r.get("degrade_reason")), ""
     )
     dl.error = outcome.error
+    # 把通道分类字段映射回来（#122）：取本目标那条结果
+    entry = next(
+        (r for r in outcome.results if str(r.get("target") or "") == target), None,
+    ) or next((r for r in outcome.results if "target" in r), None) or {}
+    dl.provider_message_id = str(entry.get("provider_message_id") or "")
+    dl.confirmed = bool(entry.get("confirmed"))
+    dl.error_kind = str(entry.get("error_kind") or ("" if dl.ok else "rejected"))
     return dl, target, target_error
+
+
+async def _deliver_via_attempt(
+    job: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    run_id: str,
+    artifact: dict[str, Any] | None,
+    title: str,
+    body: str,
+    fields: dict[str, Any],
+    status: str,
+    final_status: str,
+    summary: str,
+    detail: str,
+    run_marker: str,
+    delivery: CronDelivery | None,
+    target: str,
+    target_error: str,
+    explicit_targets: list[str] | None = None,
+) -> tuple[DeliveryResult, str, str]:
+    """按「产物闸门 → attempt 建行 → 发送 → 落终态」执行一次投递（#122）。
+
+    - 产物未验证 / 无需交付 ⇒ **不建 attempt**，run 级 ``delivery_status='failed'``
+    - 无目标 ⇒ 不建 attempt，run 级 ``delivery_target_unavailable``
+    - 同一 ``dedupe_key`` 已有活跃/已接受 attempt ⇒ 拒绝（不重发）
+    """
+    from . import run_outcomes as ro
+
+    def _reject(code: str, message: str, *, form: str = "none") -> tuple[DeliveryResult, str, str]:
+        dl = DeliveryResult(target=target, form=form, error=message or code)
+        dl.error_kind = "rejected"
+        return dl, target, target_error
+
+    if not target:
+        ro.set_run_delivery(
+            run_id, ro.DELIVERY_FAILED,
+            error_code=ro.ERROR_DELIVERY_TARGET_UNAVAILABLE,
+            error_summary=target_error or "no delivery target",
+        )
+        return _reject(ro.ERROR_DELIVERY_TARGET_UNAVAILABLE, target_error or "no delivery target")
+
+    rec = artifact if artifact is not None else ro.get_artifact(run_id)
+    if rec is None:
+        code, msg = ro.ERROR_ARTIFACT_UNVERIFIED, "本轮没有冻结的产物 · no frozen artifact"
+    elif str(rec.get("status") or "") == ro.ARTIFACT_NOT_APPLICABLE:
+        code, msg = ro.ERROR_ARTIFACT_NOT_APPLICABLE, "本轮无需交付 · artifact not applicable"
+    elif str(rec.get("status") or "") != ro.ARTIFACT_VERIFIED:
+        code, msg = ro.ERROR_ARTIFACT_UNVERIFIED, (
+            f"产物未通过校验 · artifact status={rec.get('status')}"
+            + (f" ({rec.get('error_code')})" if rec.get("error_code") else "")
+        )
+    else:
+        code, msg = "", ""
+    if code:
+        if code == ro.ERROR_ARTIFACT_NOT_APPLICABLE:
+            ro.set_run_delivery(run_id, ro.DELIVERY_NOT_APPLICABLE)
+        else:
+            ro.set_run_delivery(run_id, ro.DELIVERY_FAILED, error_code=code, error_summary=msg)
+        return _reject(code, msg)
+
+    job_id = str(job.get("id") or "")
+    owner = str(job.get("owner") or "")
+    dedupe_key = ro.compute_dedupe_key(run_id, target)
+    try:
+        attempt = ro.create_attempt(
+            job_id=job_id, run_id=run_id, target=target, owner=owner,
+            channel=str(job.get("delivery_channel") or ""), dedupe_key=dedupe_key,
+        )
+    except ro.OutcomeError as exc:
+        # 已在途 / 已交付：**不再发送**（run 级汇总保持不变，不覆盖成 failed）
+        logger.info("交付 attempt 被拒 · attempt rejected: run=%s %s", run_id, exc.code)
+        return _reject(exc.code, exc.message)
+
+    dl, target, target_error = await _hub_deliver(
+        job,
+        title=title,
+        markdown=body,
+        fields=fields,
+        status=status,
+        final_status=final_status,
+        summary=summary,
+        detail=detail,
+        subject_marker=run_marker,
+        channel=delivery,
+        targets=explicit_targets,
+        dedup_suffix=f"a{attempt['attempt_no']}",
+        idempotency_key=dedupe_key,
+    )
+
+    attempt_status = ro.classify_delivery(
+        dl.ok, confirmed=dl.confirmed, error_kind=dl.error_kind,
+    )
+    err_code, err_summary = ro.attempt_error_fields(attempt_status, dl.error)
+    try:
+        ro.finish_attempt(
+            int(attempt["id"]), status=attempt_status,
+            provider_message_id=dl.provider_message_id,
+            error_code=err_code, error_summary=err_summary,
+        )
+    except Exception as exc:  # noqa: BLE001 - 收尾失败不得让交付结果消失
+        logger.warning("attempt 收尾失败 · finish_attempt failed: %s", exc)
+    return dl, target, target_error
+
+
+def _result_message(job: dict[str, Any], result: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+    """按 job/result 现拼交付的标题 / 字段 / 正文（首投与重试共用同一份渲染）。"""
+    status = str(result.get("status") or "error")
+    title = f"🔔 定时任务结果 · Cron result — {job.get('id')}"
+    if is_abnormal(status):
+        title = f"⚠️ 定时任务异常 · Cron job {status} — {job.get('id')}"
+    fields = {
+        "任务 · Job": f"{job.get('id')} {job.get('name')}",
+        "归属 · Owner": str(job.get("owner")),
+        "结果 · Status": status,
+        "耗时 · Duration": f"{result.get('duration_ms')}ms" if result.get("duration_ms") else "-",
+        "原因 · Reason": str(result.get("reason") or "-")[:200],
+        "时间 · Time": _storage._fmt(_storage._now()),
+    }
+    return title, fields, _result_body(job, result)
 
 
 async def deliver_result(
@@ -408,8 +556,13 @@ async def deliver_result(
     *,
     delivery: CronDelivery | None = None,
     wake_handler: Callable[[dict[str, Any]], Any] | None = None,
+    run_id: str = "",
+    artifact: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """按反应策略处理一次执行结果（§十 10.3）。
+
+    传 ``run_id``（#122）⇒ 走「产物闸门 + 按目标 attempt」的独立投递记录；
+    不传 ⇒ 保持旧口径（兼容既有调用点与测试）。
 
     返回处理摘要（用于运行日志）：是否唤醒 / 是否升级 / 形态与降级原因 / 投递错误。
     """
@@ -432,6 +585,13 @@ async def deliver_result(
 
     if over_budget:
         summary["over_budget"] = True
+        if run_id:
+            from . import run_outcomes as ro
+
+            ro.set_run_delivery(
+                run_id, ro.DELIVERY_FAILED, error_code=ro.ERROR_WAKE_BUDGET_EXCEEDED,
+                error_summary=f"唤醒频率超上限（{budget}/小时）",
+            )
         summary.update(await escalate(
             job, reason=f"唤醒频率超上限（{budget}/小时）· wake rate limit exceeded",
             delivery=delivery,
@@ -439,18 +599,7 @@ async def deliver_result(
         return summary
 
     target, target_error = resolve_delivery_target(job)
-    title = f"🔔 定时任务结果 · Cron result — {job.get('id')}"
-    if is_abnormal(status):
-        title = f"⚠️ 定时任务异常 · Cron job {status} — {job.get('id')}"
-    fields = {
-        "任务 · Job": f"{job.get('id')} {job.get('name')}",
-        "归属 · Owner": str(job.get("owner")),
-        "结果 · Status": status,
-        "耗时 · Duration": f"{result.get('duration_ms')}ms" if result.get("duration_ms") else "-",
-        "原因 · Reason": str(result.get("reason") or "-")[:200],
-        "时间 · Time": _storage._fmt(_storage._now()),
-    }
-    body = _result_body(job, result)
+    title, fields, body = _result_message(job, result)
 
     # 终态交付走统一入口（唯一路径）：状态口径统一为 final_status
     # 运行标记 = 本次执行的唯一身份（任务 + 第几次 + 触发时刻）。缺失时用当前时刻兜底
@@ -459,22 +608,32 @@ async def deliver_result(
         job.get("run_marker") or result.get("run_marker")
         or f"run:{_storage._fmt(_storage._now())}"
     )
-    dl, target, target_error = await _hub_deliver(
-        job,
-        title=title,
-        markdown=body,
-        fields=fields,
-        status=status,
-        final_status=status,
-        summary=f"定时任务 {job.get('id')} 结果：{status}",
-        detail=str(result.get("reason") or ""),
-        subject_marker=run_marker,
-        channel=delivery,
-    )
+    if run_id:
+        dl, target, target_error = await _deliver_via_attempt(
+            job, result, run_id=run_id, artifact=artifact,
+            title=title, body=body, fields=fields, status=status, final_status=status,
+            summary=f"定时任务 {job.get('id')} 结果：{status}",
+            detail=str(result.get("reason") or ""), run_marker=run_marker,
+            delivery=delivery, target=target, target_error=target_error,
+        )
+    else:
+        dl, target, target_error = await _hub_deliver(
+            job,
+            title=title,
+            markdown=body,
+            fields=fields,
+            status=status,
+            final_status=status,
+            summary=f"定时任务 {job.get('id')} 结果：{status}",
+            detail=str(result.get("reason") or ""),
+            subject_marker=run_marker,
+            channel=delivery,
+        )
 
     wake_id = record_wake(
         job, status=status, reason=str(result.get("reason") or ""), title=title, body=body,
-        payload={"result": _jsonable(result), "target_error": target_error}, delivery=dl,
+        payload={"result": _jsonable(result), "target_error": target_error},
+        delivery=dl, run_id=run_id,
     )
     summary.update({
         "woken": True,
@@ -484,6 +643,13 @@ async def deliver_result(
         "delivery_error": dl.error,
         "target": dl.target,
     })
+    if run_id:
+        from . import run_outcomes as ro
+
+        run_row = ro.get_run_outcome(run_id) or {}
+        summary["delivery_status"] = run_row.get("delivery_status")
+        summary["provider_message_id"] = dl.provider_message_id
+        summary["confirmed"] = dl.confirmed
 
     # 同进程的归属（网关自己的 profile）→ 直接交给注入的处理器，免等轮询
     if wake_handler is not None:
@@ -496,6 +662,174 @@ async def deliver_result(
         except Exception:  # noqa: BLE001 - 处理器失败不影响记录
             logger.exception("内联唤醒处理失败 · inline wake handler failed")
     return summary
+
+
+# ── 只重试交付（#122 · design §4.4）────────────────────────────
+
+
+async def retry_delivery(
+    run_id: str,
+    target: str = "",
+    *,
+    delivery: CronDelivery | None = None,
+) -> dict[str, Any]:
+    """只重发交付，**不重跑执行**（执行成功 / 产物验证 / 通知送达是三个独立事实）。
+
+    读冻结产物 → 再核对 digest → 过门禁 → 建新 attempt（同 ``dedupe_key``、
+    ``attempt_no + 1``）→ 发送 → 落终态 + run 级汇总。
+
+    不调用执行体、不改 ``agent_runs``、不改 ``run_count`` / 额度 / ``next_run_at``。
+    """
+    from . import run_outcomes as ro
+
+    rid = str(run_id or "").strip()
+    out: dict[str, Any] = {
+        "ok": False, "run_id": rid, "code": "", "message": "", "target": str(target or ""),
+    }
+    run_row = ro.get_run_outcome(rid)
+    if run_row is None:
+        out.update(code=ro.ERROR_RUN_NOT_FOUND, message=f"找不到 run: {rid}")
+        return out
+
+    rec = ro.get_artifact(rid)
+    if rec is None:
+        out.update(
+            code=ro.ERROR_ARTIFACT_UNVERIFIED,
+            message="本轮没有冻结的产物 · no frozen artifact",
+        )
+        return out
+    if str(rec.get("status") or "") == ro.ARTIFACT_NOT_APPLICABLE:
+        out.update(
+            code=ro.ERROR_ARTIFACT_NOT_APPLICABLE,
+            message="本轮无需交付 · artifact not applicable",
+        )
+        return out
+    vok, vcode, vmsg = ro.verify_frozen_artifact(rec)
+    if not vok:
+        # 不覆盖旧产物；只把 run 级标成失败（读面可见原因）
+        ro.mark_artifact_failure(rid, vcode, vmsg)
+        out.update(code=vcode, message=vmsg)
+        return out
+
+    job_id = str(run_row.get("job_id") or "")
+    job: dict[str, Any] | None = None
+    try:
+        from . import scheduler as _scheduler
+
+        job = _scheduler.get_job(job_id)
+    except Exception:  # noqa: BLE001 - 读不到 job 就按找不到处理
+        job = None
+    if job is None:
+        out.update(code=ro.ERROR_RUN_NOT_FOUND, message=f"job {job_id} 不存在 · job not found")
+        return out
+
+    resolved, target_error = resolve_delivery_target(job)
+    target = (target or "").strip() or resolved
+    if not target:
+        ro.set_run_delivery(
+            rid, ro.DELIVERY_FAILED,
+            error_code=ro.ERROR_DELIVERY_TARGET_UNAVAILABLE,
+            error_summary=target_error or "no delivery target",
+        )
+        out.update(
+            code=ro.ERROR_DELIVERY_TARGET_UNAVAILABLE,
+            message=target_error or "no delivery target",
+        )
+        return out
+    if target != resolved:
+        # 显式指定别的目标（含默认解析为空 —— 无 home_channel / 无 origin）⇒
+        # 过归属 allowlist（不得投递到归属无权访问的会话；空解析不是放行理由）
+        try:
+            validate_delivery_target(str(job.get("owner") or ""), target)
+        except Exception as exc:  # noqa: BLE001 - CronError / 非法目标
+            out.update(
+                code=ro.ERROR_DELIVERY_TARGET_UNAVAILABLE, message=str(exc)[:300],
+            )
+            return out
+
+    out["target"] = target
+    allowed, gate_code = ro.retry_gate(rid, target)
+    if not allowed:
+        current = ro.get_run_outcome(rid) or {}
+        out.update(
+            code=gate_code,
+            message=f"门禁拒绝重试 · retry gate: {gate_code}",
+            delivery_status=current.get("delivery_status"),
+        )
+        return out
+
+    snap = ro.snapshot_of(rec) or {}
+    snap_job = dict(snap.get("job") or {})
+    snap_result = dict(snap.get("result") or {}) or {
+        "status": str(run_row.get("status") or "ok"),
+    }
+    # 渲染字段以**冻结快照**为准（正文必须与首投一致）；投递归属用当前 job（归属化凭据）
+    render_job = {
+        **job, **snap_job,
+        "owner": str(job.get("owner") or snap_job.get("owner") or ""),
+    }
+    status = str(snap_result.get("status") or run_row.get("status") or "ok")
+    title, fields, body = _result_message(render_job, snap_result)
+    run_marker = str(
+        snap.get("run_marker")
+        or f"run:{run_row.get('started_at') or _storage._fmt(_storage._now())}"
+    )
+    dedupe_key = ro.compute_dedupe_key(rid, target)
+
+    try:
+        attempt = ro.create_attempt(
+            job_id=job_id, run_id=rid, target=target,
+            owner=str(job.get("owner") or ""), dedupe_key=dedupe_key,
+        )
+    except ro.OutcomeError as exc:
+        out.update(code=exc.code, message=exc.message)
+        return out
+
+    dl, _, _ = await _hub_deliver(
+        job,
+        title=title,
+        markdown=body,
+        fields=fields,
+        status=status,
+        final_status=status,
+        summary=f"定时任务 {job_id} 结果（重发 · resend）",
+        detail=str(snap_result.get("reason") or ""),
+        subject_marker=run_marker,
+        channel=delivery,
+        targets=[target],
+        dedup_suffix=f"a{attempt['attempt_no']}",
+        idempotency_key=dedupe_key,
+    )
+
+    attempt_status = ro.classify_delivery(
+        dl.ok, confirmed=dl.confirmed, error_kind=dl.error_kind,
+    )
+    err_code, err_summary = ro.attempt_error_fields(attempt_status, dl.error)
+    done = attempt
+    try:
+        done = ro.finish_attempt(
+            int(attempt["id"]), status=attempt_status,
+            provider_message_id=dl.provider_message_id,
+            error_code=err_code, error_summary=err_summary,
+        )
+    except Exception as exc:  # noqa: BLE001 - 收尾失败不得抹掉交付结果
+        logger.warning("attempt 收尾失败 · finish_attempt failed: %s", exc)
+
+    after = ro.get_run_outcome(rid) or {}
+    out.update({
+        "ok": attempt_status in (ro.ATTEMPT_PROVIDER_ACCEPTED, ro.ATTEMPT_CONFIRMED),
+        "code": err_code,
+        "message": dl.error or "",
+        "attempt_status": attempt_status,
+        "attempt_id": done.get("id"),
+        "attempt_no": done.get("attempt_no"),
+        "attempts": ro.attempts_used(rid, target),
+        "delivery_status": after.get("delivery_status"),
+        "provider_message_id": dl.provider_message_id,
+        "degrade_reason": dl.degrade_reason,
+        "error": dl.error,
+    })
+    return out
 
 
 async def escalate(

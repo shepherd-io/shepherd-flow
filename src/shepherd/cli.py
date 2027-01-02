@@ -283,7 +283,28 @@ def _parse_args():
     cron_runs.add_argument("job_id", nargs="?", default=None, help="Job ID (omit for all)")
     cron_runs.add_argument("--trigger-kind", dest="trigger_kind", default=None,
                            help="Filter by trigger kind (scheduled | manual)")
+    cron_runs.add_argument("--owner", default=None,
+                           help="Owner-scoped history (omit = local full view)")
+    cron_runs.add_argument("--before-id", dest="before_id", type=int, default=None,
+                           help="Cursor pagination: only rows with id < N (needs --owner)")
     cron_runs.add_argument("--limit", type=int, default=20)
+
+    # delivery-retry / delivery-reconcile —— 只重试交付 / 对账（#122）
+    cron_retry = cron_sub.add_parser(
+        "delivery-retry", help="Resend delivery for a run (does NOT re-run the job)"
+    )
+    cron_retry.add_argument("run_id", help="Run ID (run_id column of cron_run_log)")
+    cron_retry.add_argument("--target", default="",
+                            help="Delivery target override (default: resolved target)")
+    cron_reconcile = cron_sub.add_parser(
+        "delivery-reconcile", help="Reconcile an unknown delivery attempt"
+    )
+    cron_reconcile.add_argument("attempt_id", type=int, help="Delivery attempt id")
+    cron_reconcile.add_argument("--outcome", required=True,
+                                choices=["delivered", "not_delivered", "unknown"],
+                                help="Observed outcome")
+    cron_reconcile.add_argument("--note", default="", help="Free-form note")
+    cron_reconcile.add_argument("--by", default=None, help="操作者 · Who reconciled (default: cli)")
 
     for _action, _help in (("enable", "Enable a cron job"),
                            ("disable", "Disable a cron job"),
@@ -1448,7 +1469,7 @@ def _handle_cron(args) -> int:
         print(
             "Error: missing cron action "
             "(list|show|runs|create|update|enable|disable|remove|run-once|audit|wakes|"
-            "stories|renew|revoke|grants)",
+            "stories|renew|revoke|grants|delivery-retry|delivery-reconcile)",
             file=sys.stderr,
         )
         return 2
@@ -1667,10 +1688,21 @@ def _handle_cron(args) -> int:
     if action == "runs":
         from .cron import read_view
 
+        owner_mode = bool(getattr(args, "owner", None))
+        page: dict[str, Any] = {}
         try:
-            rows = read_view.list_run_view(
-                args.job_id, trigger_kind=args.trigger_kind, limit=args.limit
-            )
+            if owner_mode:
+                page = read_view.list_run_history(
+                    args.owner,
+                    job_id=args.job_id,
+                    before_id=getattr(args, "before_id", None),
+                    limit=args.limit,
+                )
+                rows = page["items"]
+            else:
+                rows = read_view.list_run_view(
+                    args.job_id, trigger_kind=args.trigger_kind, limit=args.limit
+                )
         except cron_mod.CronError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -1682,14 +1714,79 @@ def _handle_cron(args) -> int:
                 f"  #{row['id']:<4} {row['started_at']} "
                 f"job={row['job_id']:22s} "
                 f"trigger={str(row.get('trigger_kind') or '-'):9s} "
-                f"status={str(row.get('status') or '-'):11s} "
+                f"status={str(row.get('status') or row.get('effective_status') or '-'):11s} "
                 f"run_id={row.get('run_id') or '-'} "
                 f"run_state={row.get('run_state') or '-'} "
                 f"run_status={row.get('run_status') or '-'} "
                 f"attempt={row.get('attempt_status') or '-'}"
+                + (f" owner={row.get('owner') or '-'}" if owner_mode else "")
+                + f" artifact={row.get('artifact_status') or '-'} "
+                f"delivery={row.get('delivery_status') or '-'}"
+                + (" legacy" if row.get("legacy") else "")
             )
+            if row.get("delivery_error_code"):
+                print(
+                    f"       delivery_error: {row['delivery_error_code']} "
+                    f"{row.get('delivery_error_summary') or ''}".rstrip()
+                )
+            for att in row.get("delivery_attempts") or []:
+                print(
+                    f"       attempt#{att.get('attempt_no')} "
+                    f"status={att.get('status')} target={att.get('target')} "
+                    f"msg_id={att.get('provider_message_id') or '-'} "
+                    f"code={att.get('error_code') or '-'} "
+                    f"reconcile={att.get('reconcile_outcome') or '-'}"
+                )
             if row.get("error"):
                 print(f"       error: {str(row['error'])}")
+        if owner_mode and page.get("has_more"):
+            print(
+                f"  … more rows: add --before-id {page.get('next_before_id')} "
+                f"(has_more=true, limit={page.get('limit')})"
+            )
+        return 0
+
+    if action == "delivery-retry":
+        import asyncio as _asyncio
+
+        from .cron import delivery as cron_delivery
+
+        result = _asyncio.run(
+            cron_delivery.retry_delivery(args.run_id, args.target or "")
+        )
+        print(
+            f"  run_id={result.get('run_id') or '-'} "
+            f"target={result.get('target') or '-'} "
+            f"ok={result.get('ok')} "
+            f"attempt_no={result.get('attempt_no') or '-'} "
+            f"attempt_status={result.get('attempt_status') or '-'} "
+            f"delivery_status={result.get('delivery_status') or '-'} "
+            f"code={result.get('code') or '-'}"
+        )
+        if result.get("provider_message_id"):
+            print(f"  provider_message_id={result['provider_message_id']}")
+        if result.get("message"):
+            print(f"  message: {result['message']}")
+        return 0 if result.get("ok") else 1
+
+    if action == "delivery-reconcile":
+        from .cron import run_outcomes as outcomes
+
+        try:
+            attempt = outcomes.reconcile_attempt(
+                args.attempt_id, outcome=args.outcome, note=args.note or "",
+                actor=str(getattr(args, "by", "") or "cli"),
+            )
+        except outcomes.OutcomeError as exc:
+            print(f"Error: {exc.code} — {exc.message}", file=sys.stderr)
+            return 1
+        print(
+            f"  attempt#{attempt.get('attempt_no')} id={attempt.get('id')} "
+            f"status={attempt.get('status')} "
+            f"reconcile_outcome={attempt.get('reconcile_outcome')} "
+            f"reconciled_by={attempt.get('reconciled_by')} "
+            f"reconciled_at={attempt.get('reconciled_at')}"
+        )
         return 0
 
     if action in ("enable", "disable"):
