@@ -595,6 +595,49 @@ class TestCronCli:
         assert r.returncode == 0
         assert S.get_job("cli-job") is None
 
+    def test_cli_create_update_policy_flags(self):
+        """#123：CLI 策略参数（--misfire-policy / --max-lateness-seconds / --overlap-policy /
+        --max-jitter-seconds / --resource-locks）落到 cron_jobs 并在 show 可见。"""
+        r = _cli(
+            "create", "--id", "cli-policy", "--name", "策略任务",
+            "--schedule", "*/5 * * * *", "--command", "echo cli",
+            "--misfire-policy", "skip", "--max-lateness-seconds", "300",
+            "--overlap-policy", "skip", "--max-jitter-seconds", "30",
+            "--resource-locks", "gpu,db",
+        )
+        assert r.returncode == 0, r.stderr
+        row = S.get_job("cli-policy")
+        assert row["misfire_policy"] == "skip"
+        assert row["max_lateness_seconds"] == 300
+        assert row["overlap_policy"] == "skip"
+        assert row["max_jitter_seconds"] == 30
+        assert row["resource_locks"] == '["db", "gpu"]'
+        assert 0 <= row["next_run_jitter_seconds"] <= 30
+
+        shown = _cli("show", "cli-policy")
+        assert shown.returncode == 0, shown.stderr
+        assert "misfire=skip" in shown.stdout and "overlap=skip" in shown.stdout
+        assert "db,gpu" in shown.stdout
+
+        listed = _cli("list")
+        assert "misfire=skip" in listed.stdout and "locks=db,gpu" in listed.stdout
+
+        upd = _cli(
+            "update", "cli-policy", "--max-jitter-seconds", "0",
+            "--resource-locks", "", "--max-lateness-seconds", "0",
+            "--reason", "clear policy",
+        )
+        assert upd.returncode == 0, upd.stderr
+        row = S.get_job("cli-policy")
+        assert row["max_jitter_seconds"] == 0
+        assert row["resource_locks"] == "[]"
+        assert row["max_lateness_seconds"] is None
+
+        bad = _cli("create", "--id", "cli-bad-policy", "--name", "坏", "--schedule", "*/5 * * * *",
+                   "--command", "echo x", "--max-jitter-seconds", "999")
+        assert bad.returncode == 2
+        assert S.get_job("cli-bad-policy") is None
+
     def test_invalid_expression_fails_and_does_not_insert(self):
         r = _cli("create", "--id", "bad-cli", "--name", "坏", "--schedule", "not a cron",
                  "--command", "echo x")

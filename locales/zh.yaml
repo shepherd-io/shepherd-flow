@@ -736,6 +736,13 @@ cron:
   run_once_failed: "任务 {job_id} 的手动执行未成功（执行编号 {run_id}）；排期与额度未变"
   run_once_deduplicated: "请求已处理过（幂等命中）：返回既有执行编号 {run_id}，未重复执行"
   run_once_in_progress: "同一请求的执行仍在进行中（任务 {job_id}），未重复执行"
+  # 调度策略 / 命名资源锁（041 · #123）· scheduling policies & named resource locks
+  misfire_policy_invalid: "误点策略非法：{value}（可选：{valid}）"
+  overlap_policy_invalid: "重叠策略非法：{value}（可选：{valid}）"
+  max_lateness_invalid: "最大迟到窗口非法：{value}（需为 0..{max} 秒；0 表示不限）"
+  max_jitter_invalid: "抖动上限非法：{value}（需为 0..{max} 秒）"
+  resource_locks_invalid: "命名资源锁非法：{error}"
+  run_once_lock_conflict: "任务 {job_id} 需要的命名资源锁正被占用（{locks}），未执行"
 # 牧笛协议协商告警 · Flute protocol negotiation alerts
 flute:
   negotiation:

@@ -745,6 +745,13 @@ cron:
   run_once_failed: "Manual run of job {job_id} did not succeed (run {run_id}); schedule and quota unchanged"
   run_once_deduplicated: "Request already handled (idempotent hit): returned existing run {run_id}, no re-execution"
   run_once_in_progress: "The run for this request is still in progress (job {job_id}); no re-execution"
+  # 调度策略 / 命名资源锁（041 · #123）· scheduling policies & named resource locks
+  misfire_policy_invalid: "Invalid misfire policy: {value} (valid: {valid})"
+  overlap_policy_invalid: "Invalid overlap policy: {value} (valid: {valid})"
+  max_lateness_invalid: "Invalid max lateness window: {value} (expects 0..{max} seconds; 0 = unlimited)"
+  max_jitter_invalid: "Invalid jitter bound: {value} (expects 0..{max} seconds)"
+  resource_locks_invalid: "Invalid resource locks: {error}"
+  run_once_lock_conflict: "Job {job_id} needs named resource locks that are held right now ({locks}); not executed"
 # Flute protocol negotiation alerts
 flute:
   negotiation:

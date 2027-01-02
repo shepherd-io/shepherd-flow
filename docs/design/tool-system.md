@@ -813,6 +813,11 @@ Profile 只在「有理由」时出手：要拿掉用 `disabled_tools`，要额�
   [terminal 的分类与替代工具](terminal-alternatives.md) §4.3 / §7 M4）
 - `src/shepherd/tools/skill.py` — **`skill` 工具**（单工具五动作：`view` / `list` / `create` /
   `patch` / `archive`；§3.4 合并实例 —— 读无门禁，发布动作走工具内角色门禁 + 审计留痕）
+- `src/shepherd/tools/cron_tool.py` — **`cron` 工具**（任务定义与操作；0.10.0 · #123 给 `create` / `update`
+  追加调度策略参数 `misfire_policy` / `max_lateness_seconds` / `overlap_policy` / `max_jitter_seconds` /
+  `resource_locks` —— **只加参数、不加动作**，动作级策略声明因此不变；校验与拒绝码在
+  `src/shepherd/cron/policy.py`，`run_once` 撞命名资源锁映射 `rejected / lock_conflict`；
+  [scheduling.md](scheduling.md) §10.7）
 - `src/shepherd/tools/proc_notify.py` — **通知与事件限速**（完成通知的组装、命中冷却与降级、
   sink 注入；**不 import 投递层** —— 投递由网关注入，§5.2 纪律 2、5）
 - `src/shepherd/tools/` — 具体工具实现（文件系统 / 执行 / 通信 / 框架内置 / 需求与看板操作）

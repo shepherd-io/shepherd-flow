@@ -917,6 +917,7 @@ RUNTIME_MIGRATION_DIR = (
     Path(__file__).resolve().parents[1] / "src" / "shepherd" / "migrations-runtime"
 )
 MIGRATION_040 = RUNTIME_MIGRATION_DIR / "040_cron_run_outcomes.sql"
+MIGRATION_041 = RUNTIME_MIGRATION_DIR / "041_cron_policies_and_locks.sql"
 
 
 def test_migration_040_exists_and_declares_runtime_carrier():
@@ -974,6 +975,21 @@ def test_migration_040_is_idempotent_and_matches_selfheal(tmp_path):
         conn.close()
     runner.apply(migration)
 
+    # 041（#123）：策略列 + 槽位账 + cron_resource_locks —— 同一份 legacy 库上接着跑
+    migration_041 = Migration(
+        version=41, name=MIGRATION_041.stem, path=str(MIGRATION_041),
+        description="041_cron_policies_and_locks",
+    )
+    assert MigrationRunner._declared_carrier(migration_041) == "runtime"
+    runner.apply(migration_041)
+    conn = sqlite3.connect(str(legacy))
+    try:
+        conn.execute("DELETE FROM schema_version WHERE version = 41")
+        conn.commit()
+    finally:
+        conn.close()
+    runner.apply(migration_041)
+
     conn = sqlite3.connect(str(legacy))
     conn.row_factory = sqlite3.Row
     try:
@@ -983,7 +999,7 @@ def test_migration_040_is_idempotent_and_matches_selfheal(tmp_path):
         wake_cols = [r[1] for r in conn.execute("PRAGMA table_info(cron_wake_inbox)")]
         assert "run_id" in wake_cols
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert {"cron_run_artifacts", "cron_delivery_attempts"} <= tables
+        assert {"cron_run_artifacts", "cron_delivery_attempts", "cron_resource_locks"} <= tables
         legacy_shape = {
             (r[1], r[2], r[3], r[5])
             for r in conn.execute("PRAGMA table_info(cron_run_log)")

@@ -1138,6 +1138,14 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
             "⇒ 改 profile.yaml 即生效"
         ),
     ),
+    "tools.cron.max_concurrent_runs": _S(
+        "int", min=1, max=16, reload="live", writable_by="human",
+        note=(
+            "一个调度 tick 内并发执行的到期任务数上限（#123）；默认 1 = 串行（现状）；"
+            "cron/scheduler.py::CronScheduler._max_concurrent_runs 每 tick 现读"
+            "（不缓存）⇒ 改 profile.yaml 即生效；越界 / 非法回退默认 1"
+        ),
+    ),
 
     # ── 内核工具钩子 · Kernel tool hooks ──
     "hooks.enabled": _S(

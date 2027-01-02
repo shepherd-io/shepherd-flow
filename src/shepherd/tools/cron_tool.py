@@ -71,7 +71,9 @@ from .. import config_loader as _config_loader
 from ..approval.guard import approval_guard
 from ..config_schema import CONFIG_SCHEMA as _CONFIG_SCHEMA
 from ..cron import limits as _limits
+from ..cron import policy as _policy
 from ..cron import preflight as _preflight
+from ..cron import resource_locks as _resource_locks
 from ..cron import time_bounds as _time_bounds
 from ..cron.agent_run_link import find_run_by_request_id as _find_run_by_request_id
 from ..cron.cross_owner import (
@@ -85,6 +87,7 @@ from ..cron.redact import redact_secrets as _redact_secrets
 from ..cron.scheduler import (
     CronError,
     CronJobRunningError,
+    CronResourceLockedError,
     CronScheduler,
     create_job,
     get_job,
@@ -121,6 +124,9 @@ DRAFT_FIELDS = (
     "name", "schedule", "job_type", "participation", "agent_segment", "handoff_format",
     "command", "prompt", "skills", "delivery_target", "reaction", "wake_budget_per_hour",
     "flow", "story_binding", "story_window", "max_runs", "timeout_seconds", "until",
+    # 041（#123）：调度策略字段
+    "misfire_policy", "max_lateness_seconds", "overlap_policy",
+    "max_jitter_seconds", "resource_locks",
 )
 
 # 边界 2：智能体可登记的执行体类型（维护类不在内）
@@ -323,6 +329,71 @@ def _until_or_reject(value: Any) -> tuple[str | None, str | None]:
         )
 
 
+def _policy_or_reject(
+    *,
+    misfire_policy: Any = None,
+    max_lateness_seconds: Any = None,
+    overlap_policy: Any = None,
+    max_jitter_seconds: Any = None,
+    resource_locks: Any = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """校验并规范化调度策略字段（#123）；非法 ⇒ 拒绝报文（不落库）。"""
+    try:
+        normalized = _policy.normalize_policy_fields(
+            misfire_policy=misfire_policy,
+            max_lateness_seconds=max_lateness_seconds,
+            overlap_policy=overlap_policy,
+            max_jitter_seconds=max_jitter_seconds,
+            resource_locks=resource_locks,
+        )
+    except _policy.PolicyError as exc:
+        if exc.code == _policy.CODE_MISFIRE_POLICY_INVALID:
+            message = _t(
+                "misfire_policy_invalid",
+                value=misfire_policy, valid="/".join(_policy.MISFIRE_POLICIES),
+            )
+        elif exc.code == _policy.CODE_OVERLAP_POLICY_INVALID:
+            message = _t(
+                "overlap_policy_invalid",
+                value=overlap_policy, valid="/".join(_policy.OVERLAP_POLICIES),
+            )
+        elif exc.code == _policy.CODE_MAX_LATENESS_INVALID:
+            message = _t(
+                "max_lateness_invalid",
+                value=max_lateness_seconds, max=_policy.MAX_LATENESS_SECONDS_MAX,
+            )
+        elif exc.code == _policy.CODE_MAX_JITTER_INVALID:
+            message = _t(
+                "max_jitter_invalid",
+                value=max_jitter_seconds, max=_policy.MAX_JITTER_SECONDS_MAX,
+            )
+        else:
+            message = _t("resource_locks_invalid", error=str(exc))
+        return None, _reject(exc.code, message)
+    return normalized, None
+
+
+def _active_locks(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """该任务声明的锁名当前被谁持有（只读；锁表不可用 ⇒ 空列表，不掀翻 show）。"""
+    names = _policy.effective_policy(job)["resource_locks"]
+    if not names:
+        return []
+    try:
+        rows = _resource_locks.active_for(names)
+    except Exception:  # noqa: BLE001 - 只读展示，查不到不等于坏
+        return []
+    return [
+        {
+            "name": row.get("name"),
+            "job_id": row.get("job_id"),
+            "holder_run_id": row.get("holder_run_id"),
+            "acquired_at": row.get("acquired_at"),
+            "expires_at": row.get("expires_at"),
+        }
+        for row in rows
+    ]
+
+
 def _check_limits(max_runs: Any, timeout_seconds: Any, limit: int) -> str | None:
     """边界 4：max_runs 必填且 ≤ 生效上限；timeout ≤ 上限。返回拒绝消息或 None。"""
     runs = _as_int(max_runs)
@@ -391,6 +462,9 @@ def _summary(job: dict[str, Any], *, latest_run_id: str | None = None) -> dict[s
         "until": view["until"],
         "estimated_stop_at": view["estimated_stop_at"],
         "stop_basis": view["stop_basis"],
+        # 041（#123）：生效调度策略 + 本次已加抖动（show / list 都读它）
+        "next_run_jitter_seconds": int(job.get("next_run_jitter_seconds") or 0),
+        "effective_policy": _policy.effective_policy(job),
     }
 
 
@@ -429,6 +503,11 @@ async def handler(
     review_days: int | None = None,
     request_id: str = "",
     owner: str = "",
+    misfire_policy: str = "",
+    max_lateness_seconds: int | None = None,
+    overlap_policy: str = "",
+    max_jitter_seconds: int | None = None,
+    resource_locks: str = "",
 ) -> str:
     """登记 / 管理本智能体自己的周期任务 · Manage this agent's own periodic jobs.
 
@@ -514,6 +593,9 @@ async def handler(
             return _reject("not_found", _t("not_found", job_id=job_id))
         payload_job = dict(job)
         payload_job.update(_limits.limit_view(payload_job))
+        # 041（#123）：生效策略 + 该任务声明的锁当前被谁持有
+        payload_job["effective_policy"] = _policy.effective_policy(job)
+        payload_job["active_locks"] = _active_locks(job)
         payload_job["grants"] = [
             {**g, "review_due": _limits.review_due(job, g)}
             for g in _limits.list_grants(job["id"])
@@ -528,6 +610,10 @@ async def handler(
                 "attempt_status": latest.get("attempt_status"),
                 "trigger_kind": latest.get("trigger_kind"),
                 "started_at": latest.get("started_at"),
+                "missed_count": int(latest.get("missed_count") or 0),
+                "skipped_count": int(latest.get("skipped_count") or 0),
+                "skip_reason": latest.get("skip_reason"),
+                "scheduled_for": latest.get("scheduled_for"),
             }
         return _ok("ok", _t("show_ok", job_id=job.get("id")), job=payload_job)
 
@@ -555,6 +641,11 @@ async def handler(
             max_runs=max_runs,
             timeout_seconds=timeout_seconds,
             until=until,
+            misfire_policy=misfire_policy,
+            max_lateness_seconds=max_lateness_seconds,
+            overlap_policy=overlap_policy,
+            max_jitter_seconds=max_jitter_seconds,
+            resource_locks=resource_locks,
         )
 
     # ── 边界 5：递归防护 —— 由定时任务唤起的智能体不得再登记新任务 ──
@@ -602,6 +693,11 @@ async def handler(
             timeout_seconds=timeout_seconds,
             until=until,
             reason=reason,
+            misfire_policy=misfire_policy,
+            max_lateness_seconds=max_lateness_seconds,
+            overlap_policy=overlap_policy,
+            max_jitter_seconds=max_jitter_seconds,
+            resource_locks=resource_locks,
         )
 
     if action == "update":
@@ -627,6 +723,11 @@ async def handler(
             timeout_seconds=timeout_seconds,
             until=until,
             reason=reason,
+            misfire_policy=misfire_policy,
+            max_lateness_seconds=max_lateness_seconds,
+            overlap_policy=overlap_policy,
+            max_jitter_seconds=max_jitter_seconds,
+            resource_locks=resource_locks,
         )
 
     if action in ("enable", "disable"):
@@ -780,6 +881,11 @@ async def _create(
     timeout_seconds: int | None,
     until: str,
     reason: str,
+    misfire_policy: Any = None,
+    max_lateness_seconds: Any = None,
+    overlap_policy: Any = None,
+    max_jitter_seconds: Any = None,
+    resource_locks: Any = None,
 ) -> str:
     """create 分支 —— 边界逐条前置，全部通过才落库。
 
@@ -815,6 +921,18 @@ async def _create(
     until_norm, until_reject = _until_or_reject(until)
     if until_reject:
         return until_reject
+
+    # 调度策略（#123）：可选；非法 ⇒ 拒绝且不落库
+    policy_fields, policy_reject = _policy_or_reject(
+        misfire_policy=_provided(misfire_policy) and str(misfire_policy).strip() or None,
+        max_lateness_seconds=max_lateness_seconds,
+        overlap_policy=_provided(overlap_policy) and str(overlap_policy).strip() or None,
+        max_jitter_seconds=max_jitter_seconds,
+        resource_locks=resource_locks if _provided(resource_locks) else None,
+    )
+    if policy_reject:
+        return policy_reject
+    assert policy_fields is not None
 
     # 边界 6：表达式前置校验（复用 scheduler.validate_schedule）
     try:
@@ -909,6 +1027,11 @@ async def _create(
             until=until_norm,
             max_runs_limit=limit,
             reason=reason or AUDIT_REASON,
+            misfire_policy=policy_fields.get("misfire_policy"),
+            max_lateness_seconds=policy_fields.get("max_lateness_seconds"),
+            overlap_policy=policy_fields.get("overlap_policy"),
+            max_jitter_seconds=policy_fields.get("max_jitter_seconds"),
+            resource_locks=policy_fields.get("resource_locks"),
         )
     except CronError as exc:
         return _reject("cron_error", str(exc))
@@ -957,6 +1080,11 @@ def _update(
     timeout_seconds: int | None,
     until: str,
     reason: str,
+    misfire_policy: Any = None,
+    max_lateness_seconds: Any = None,
+    overlap_policy: Any = None,
+    max_jitter_seconds: Any = None,
+    resource_locks: Any = None,
 ) -> str:
     """update 分支 —— 只改显式给出的字段；上限与投递目标边界同样适用。"""
     changes: dict[str, Any] = {}
@@ -1046,6 +1174,20 @@ def _update(
                 _t("wake_budget_invalid", value=wake_budget_per_hour),
             )
         changes["wake_budget_per_hour"] = budget
+
+    # 调度策略（#123）：只改显式给出的字段；未给保持原值
+    policy_given = {
+        "misfire_policy": misfire_policy if _provided(misfire_policy) else None,
+        "max_lateness_seconds": max_lateness_seconds,
+        "overlap_policy": overlap_policy if _provided(overlap_policy) else None,
+        "max_jitter_seconds": max_jitter_seconds,
+        "resource_locks": resource_locks if _provided(resource_locks) else None,
+    }
+    if any(v is not None for v in policy_given.values()):
+        policy_fields, policy_reject = _policy_or_reject(**policy_given)
+        if policy_reject:
+            return policy_reject
+        changes.update(policy_fields or {})
 
     if not changes:
         return _reject("no_changes", _t("no_changes"))
@@ -1415,6 +1557,11 @@ def _draft_candidate(
     max_runs: Any,
     timeout_seconds: Any,
     until: str,
+    misfire_policy: Any = None,
+    max_lateness_seconds: Any = None,
+    overlap_policy: Any = None,
+    max_jitter_seconds: Any = None,
+    resource_locks: Any = None,
 ) -> dict[str, Any]:
     """按 create 的字段口径拼一份**未落库**的 draft 候选（只供预检，绝不写库）。"""
     return {
@@ -1439,6 +1586,16 @@ def _draft_candidate(
         "max_runs": max_runs,
         "timeout_seconds": DEFAULT_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds,
         "until": (until or "").strip() or None,
+        # 041（#123）：策略字段（未给 ⇒ None，预检按缺省值给生效策略）
+        "misfire_policy": (
+            str(misfire_policy).strip() if _provided(misfire_policy) else None
+        ),
+        "max_lateness_seconds": max_lateness_seconds,
+        "overlap_policy": str(overlap_policy).strip() if _provided(overlap_policy) else None,
+        "max_jitter_seconds": max_jitter_seconds,
+        "resource_locks": (
+            resource_locks if _provided(resource_locks) or (isinstance(resource_locks, (list, tuple)) and resource_locks) else None
+        ),
     }
 
 
@@ -1460,6 +1617,7 @@ def _preflight_view(result: dict[str, Any]) -> dict[str, Any]:
             "cron_enabled": resolved.get("cron_enabled"),
             "home_exists": resolved.get("home_exists"),
             "credentials_loaded": resolved.get("credentials_loaded"),
+            "effective_policy": resolved.get("effective_policy") or {},
         },
         "unsupported": result.get("unsupported") or [],
     }
@@ -1488,6 +1646,11 @@ async def _validate(
     max_runs: Any,
     timeout_seconds: Any,
     until: str,
+    misfire_policy: Any = None,
+    max_lateness_seconds: Any = None,
+    overlap_policy: Any = None,
+    max_jitter_seconds: Any = None,
+    resource_locks: Any = None,
 ) -> str:
     """``validate``（#121）—— 只读预检：本人 job_id 或草稿字段二选一，不落库、不审批。"""
     draft_given = any(
@@ -1496,6 +1659,8 @@ async def _validate(
             name, schedule, job_type, participation, agent_segment, handoff_format,
             command, prompt, skills, delivery_target, reaction, wake_budget_per_hour,
             flow, story_binding, story_window, max_runs, timeout_seconds, until,
+            misfire_policy, max_lateness_seconds, overlap_policy, max_jitter_seconds,
+            resource_locks,
         )
     )
     has_job = _provided(job_id)
@@ -1521,6 +1686,9 @@ async def _validate(
             wake_budget_per_hour=wake_budget_per_hour, flow=flow,
             story_binding=story_binding, story_window=story_window,
             max_runs=max_runs, timeout_seconds=timeout_seconds, until=until,
+            misfire_policy=misfire_policy, max_lateness_seconds=max_lateness_seconds,
+            overlap_policy=overlap_policy, max_jitter_seconds=max_jitter_seconds,
+            resource_locks=resource_locks,
         )
         result = _preflight.validate_job(candidate, caller_owner=caller)
 
@@ -1564,6 +1732,8 @@ def _dry_run(*, job: dict[str, Any], job_id: str) -> str:
         "command": (resolved.get("command") or {}).get("text") or _redact_secrets(
             str(job.get("command") or ""), _preflight.MESSAGE_LIMIT
         ),
+        # 041（#123）：生效调度策略（next_runs 已按 max_jitter_seconds 加确定性抖动）
+        "effective_policy": resolved.get("effective_policy") or _policy.effective_policy(job),
     }
     return _ok(
         "ok",
@@ -1764,6 +1934,25 @@ async def _run_once(
             approval_id=approval_id,
             next_run_at=(get_job(job_id) or fresh_job).get("next_run_at"),
         )
+    except CronResourceLockedError as exc:
+        # 041（#123）：命名资源锁被占用 —— 只回锁名 / 持有 job，不回调用栈
+        locks = [str(c.get("name")) for c in (exc.conflicts or [])]
+        return _reject(
+            "lock_conflict",
+            _t("run_once_lock_conflict", job_id=job_id, locks=", ".join(locks) or "-"),
+            job_id=job_id,
+            request_id=rid,
+            approval_id=approval_id,
+            conflicts=[
+                {
+                    "name": c.get("name"),
+                    "job_id": c.get("job_id"),
+                    "holder_run_id": c.get("holder_run_id"),
+                    "expires_at": c.get("expires_at"),
+                }
+                for c in (exc.conflicts or [])
+            ],
+        )
     except CronError as exc:
         return _reject(
             "cron_error", str(exc), job_id=job_id, request_id=rid, approval_id=approval_id
@@ -1879,6 +2068,13 @@ CRON_TOOL_DEF: dict[str, Any] = {
         "  - show / list 返回 runs_remaining / estimated_exhaustion_at / until / "
         "estimated_stop_at / stop_basis；stop_reason 说明为什么停"
         "（max_runs_exhausted / grant_revoked / expired）\n"
+        "  - 调度策略（#123，create / update 可选；缺省 = 现状）：misfire_policy"
+        "（catch_up_once 默认 / skip，停机或迟到后是补跑一次还是放弃）、max_lateness_seconds"
+        "（0 = 不限迟到，超出则按 misfire_window_exceeded 跳过）、overlap_policy"
+        "（queue 默认 / skip，上一轮仍占位时排队还是放弃槽位）、max_jitter_seconds"
+        "（0..300，确定性抖动）、resource_locks（逗号分隔或 JSON 数组，最多 8 个，跨任务互斥；"
+        "update 传 \"[]\" 清空）；show / list 返回 effective_policy / "
+        "next_run_jitter_seconds；show 另带 active_locks；run_once 撞锁 ⇒ rejected lock_conflict\n"
         "  - 跨归属登记（create 可选 owner）：不传 / 等于调用者 = 原路径（无审批）；"
         "owner != 调用者 → 必须先经人类审批（不能自批），批准后才落库并记审计，"
         "reject / 超时 fail-closed 不落库\n"
@@ -2011,6 +2207,44 @@ CRON_TOOL_DEF: dict[str, Any] = {
                     "目标归属 profile · Target owner profile (create only; omit or pass the "
                     "caller = normal path with no approval; a different owner requires a "
                     "human approval first and is recorded in the cron audit)"
+                ),
+            },
+            "misfire_policy": {
+                "type": "string",
+                "enum": list(_policy.MISFIRE_POLICIES),
+                "description": (
+                    "误点策略 · Misfire policy (create / update; default catch_up_once): "
+                    "catch_up_once = 停机 / 迟到后只补跑一次（现状）；skip = 放弃并推进"
+                ),
+            },
+            "max_lateness_seconds": {
+                "type": "integer",
+                "description": (
+                    "最大迟到窗口（秒）· Max lateness window in seconds (0 = unlimited, "
+                    "0..2592000). Lateness beyond the window ⇒ skip (misfire_window_exceeded)"
+                ),
+            },
+            "overlap_policy": {
+                "type": "string",
+                "enum": list(_policy.OVERLAP_POLICIES),
+                "description": (
+                    "重叠策略 · Overlap policy (create / update; default queue): "
+                    "queue = 占位被占 ⇒ 下个 tick 再试（现状）；skip = 放弃当前槽位并推进"
+                ),
+            },
+            "max_jitter_seconds": {
+                "type": "integer",
+                "description": (
+                    "抖动上限（秒）· Max jitter in seconds (0..300, default 0 = no jitter). "
+                    "Deterministic offset sha256(job_id:base_slot) applied to next_run_at"
+                ),
+            },
+            "resource_locks": {
+                "type": "string",
+                "description": (
+                    "命名资源锁 · Named resource locks: comma-separated (or JSON array) names "
+                    "matched ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$, at most 8; cross-job "
+                    "mutual exclusion. Pass \"[]\" on update to clear"
                 ),
             },
         },

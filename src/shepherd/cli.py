@@ -207,6 +207,29 @@ def _parse_args():
     )
     cron_create.add_argument("--reason", default=None,
                              help="变更原因 · Reason recorded in the change audit trail")
+    # 041（#123）：调度策略 —— misfire / 重叠 / 抖动 / 命名资源锁
+    cron_create.add_argument(
+        "--misfire-policy", dest="misfire_policy", default=None,
+        choices=("catch_up_once", "skip"),
+        help="误点策略 · Misfire policy (default catch_up_once): catch_up_once | skip",
+    )
+    cron_create.add_argument(
+        "--max-lateness-seconds", dest="max_lateness_seconds", type=int, default=None,
+        help="最大迟到窗口秒数 · Max lateness seconds (0 = unlimited; 1..2592000)",
+    )
+    cron_create.add_argument(
+        "--overlap-policy", dest="overlap_policy", default=None,
+        choices=("queue", "skip"),
+        help="重叠策略 · Overlap policy (default queue): queue | skip",
+    )
+    cron_create.add_argument(
+        "--max-jitter-seconds", dest="max_jitter_seconds", type=int, default=None,
+        help="抖动上限秒数 · Max jitter seconds (0..300; default 0)",
+    )
+    cron_create.add_argument(
+        "--resource-locks", dest="resource_locks", default=None,
+        help="命名资源锁 · Named resource locks (comma-separated or JSON array; ≤8 names)",
+    )
 
     # update —— 任务定义变更（留痕：谁改的 / 何时 / 改了什么 / 为什么）
     cron_update = cron_sub.add_parser("update", help="Update a cron job definition (audited)")
@@ -256,6 +279,29 @@ def _parse_args():
                              help="变更者 · Who changed it (default: $SHEPHERD_PROFILE / cli)")
     cron_update.add_argument("--reason", required=True,
                              help="变更原因 · Why (mandatory — the audit trail needs a reason)")
+    # 041（#123）：调度策略
+    cron_update.add_argument(
+        "--misfire-policy", dest="misfire_policy", default=None,
+        choices=("catch_up_once", "skip"),
+        help="误点策略 · Misfire policy: catch_up_once | skip",
+    )
+    cron_update.add_argument(
+        "--max-lateness-seconds", dest="max_lateness_seconds", type=int, default=None,
+        help="最大迟到窗口秒数 · Max lateness seconds (0 = unlimited; 1..2592000)",
+    )
+    cron_update.add_argument(
+        "--overlap-policy", dest="overlap_policy", default=None,
+        choices=("queue", "skip"),
+        help="重叠策略 · Overlap policy: queue | skip",
+    )
+    cron_update.add_argument(
+        "--max-jitter-seconds", dest="max_jitter_seconds", type=int, default=None,
+        help="抖动上限秒数 · Max jitter seconds (0..300)",
+    )
+    cron_update.add_argument(
+        "--resource-locks", dest="resource_locks", default=None,
+        help="命名资源锁 · Named resource locks (comma-separated / JSON array; empty string ⇒ clear)",
+    )
 
     # audit —— 任务定义变更审计
     cron_audit = cron_sub.add_parser("audit", help="Show the job-definition change audit trail")
@@ -1462,6 +1508,7 @@ def _handle_cron(args) -> int:
       0 成功 / 1 未找到或执行失败 / 2 参数或表达式非法（**不入库**）
     """
     from .cron import limits
+    from .cron import policy as policy_mod
     from .cron import scheduler as cron_mod
 
     action = getattr(args, "cron_action", None)
@@ -1490,6 +1537,7 @@ def _handle_cron(args) -> int:
             last_run_id = (latest.get(job["id"]) or {}).get("run_id") or "-"
             remaining = limits.runs_remaining(job)
             rem_txt = "unbounded" if remaining is None else f"{remaining}"
+            eff = policy_mod.effective_policy(job)
             print(
                 f"  {job['id']:22s} {job['name']:18s} {job['job_type']:8s} "
                 f"{job['schedule']:15s} {job['status']:9s} "
@@ -1497,6 +1545,10 @@ def _handle_cron(args) -> int:
                 f"runs={job['run_count'] or 0} fails={job['fail_count'] or 0}{running} "
                 f"remaining={rem_txt} stops={job.get('stop_reason') or '-'} "
                 f"until={job.get('until') or '-'} "
+                f"misfire={eff['misfire_policy']} overlap={eff['overlap_policy']} "
+                f"lateness={eff['max_lateness_seconds'] if eff['max_lateness_seconds'] is not None else 'unlimited'} "
+                f"jitter={eff['max_jitter_seconds']} "
+                f"locks={','.join(eff['resource_locks']) or '-'} "
                 f"run_id={last_run_id}"
             )
         return 0
@@ -1529,6 +1581,21 @@ def _handle_cron(args) -> int:
                 f"review_at={g.get('review_at') or '-'}{review_due} "
                 f"by={g.get('approved_by_name') or g.get('approved_by') or '-'} "
                 f"revoked={g.get('revoked_at') or '-'}"
+            )
+        # 041（#123）：生效策略 + 声明锁的当前持有者
+        eff = policy_mod.effective_policy(job)
+        print(f"  {'effective_policy':16s} "
+              f"misfire={eff['misfire_policy']} overlap={eff['overlap_policy']} "
+              f"lateness={eff['max_lateness_seconds'] if eff['max_lateness_seconds'] is not None else 'unlimited'} "
+              f"jitter={eff['max_jitter_seconds']}")
+        print(f"  {'next_run_jitter':16s} {eff.get('next_run_jitter_seconds') or 0}")
+        print(f"  {'resource_locks':16s} {','.join(eff['resource_locks']) or '-'}")
+        from .cron import resource_locks as locks_mod
+
+        for row in locks_mod.active_for(eff["resource_locks"]) if eff["resource_locks"] else []:
+            print(
+                f"    lock={row['name']:24s} job={row.get('job_id') or '-':22s} "
+                f"run={row.get('holder_run_id') or '-'} expires={row.get('expires_at') or '-'}"
             )
         # 最新一轮的只读投影（旧行 run_id 为空时原样留空；不报错、不伪造）
         latest = read_view.latest_run_view([job["id"]])
@@ -1571,6 +1638,13 @@ def _handle_cron(args) -> int:
                 timeout_seconds=args.timeout,
                 until=args.until,
                 reason=args.reason,
+                # 041（#123）：调度策略（校验在 create_job 内；非法 ⇒ CronError ⇒ 退出码 2）
+                # getattr 兜底：旧调用方 / SimpleNamespace 不带这些新参数 ⇒ 等价「未给 = 用默认」
+                misfire_policy=getattr(args, "misfire_policy", None),
+                max_lateness_seconds=getattr(args, "max_lateness_seconds", None),
+                overlap_policy=getattr(args, "overlap_policy", None),
+                max_jitter_seconds=getattr(args, "max_jitter_seconds", None),
+                resource_locks=getattr(args, "resource_locks", None),
             )
         except cron_mod.CronError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -1614,6 +1688,13 @@ def _handle_cron(args) -> int:
             "reaction": args.reaction,
             "wake_budget_per_hour": args.wake_budget,
             "until": args.until,
+            # 041（#123）：调度策略（未给 = 保持原值；0 / "" / "[]" 是清空信号，不能用真值判）
+            # getattr 兜底：旧调用方 / SimpleNamespace 不带这些新参数 ⇒ 等价「未给 = 保持原值」
+            "misfire_policy": getattr(args, "misfire_policy", None),
+            "max_lateness_seconds": getattr(args, "max_lateness_seconds", None),
+            "overlap_policy": getattr(args, "overlap_policy", None),
+            "max_jitter_seconds": getattr(args, "max_jitter_seconds", None),
+            "resource_locks": getattr(args, "resource_locks", None),
         }
         changes = {k: v for k, v in changes.items() if v is not None}
         if args.clear_until:
@@ -1723,6 +1804,11 @@ def _handle_cron(args) -> int:
                 + f" artifact={row.get('artifact_status') or '-'} "
                 f"delivery={row.get('delivery_status') or '-'}"
                 + (" legacy" if row.get("legacy") else "")
+                # 041（#123）：槽位账（普通轮 1/0；跳过轮带原因与原定槽位）
+                + f" missed={row.get('missed_count', 0)} "
+                f"skipped={row.get('skipped_count', 0)}"
+                + (f" reason={row.get('skip_reason')}" if row.get("skip_reason") else "")
+                + (f" scheduled_for={row.get('scheduled_for')}" if row.get("scheduled_for") else "")
             )
             if row.get("delivery_error_code"):
                 print(

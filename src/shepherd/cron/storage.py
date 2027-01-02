@@ -174,7 +174,26 @@ _ADDED_RUN_LOG_COLUMNS = {
     "delivery_error_code": "TEXT",
     "delivery_error_summary": "TEXT",
     "delivery_updated_at": "TEXT",
+    # 041（#123）：一轮的槽位账 —— 误点数 / 被放弃数 / 原因 / 原定槽位。
+    "missed_count": "INTEGER NOT NULL DEFAULT 0",
+    "skipped_count": "INTEGER NOT NULL DEFAULT 0",
+    "skip_reason": "TEXT",
+    "scheduled_for": "TEXT",
 }
+
+# 041（#123）：命名资源锁（跨任务互斥）—— DB 持令牌 + TTL（重启后仍正确）。
+# 一行 = 一个锁名当前持有者；过期行由 ``acquire`` / ``cleanup`` 条件回收。
+_CRON_RESOURCE_LOCKS_DDL = """
+CREATE TABLE IF NOT EXISTS cron_resource_locks (
+    name           TEXT PRIMARY KEY,
+    holder         TEXT NOT NULL,
+    holder_run_id  TEXT,
+    job_id         TEXT NOT NULL,
+    acquired_at    TEXT NOT NULL,
+    expires_at     REAL NOT NULL,
+    updated_at     TEXT NOT NULL
+)
+"""
 
 # 040（#122）：一轮可交付的产物快照 —— 首次落库后不覆盖，重试只读它。
 # ``status``：pending / verified / failed；``kind``：inline / file / none。
@@ -348,6 +367,14 @@ _ADDED_JOB_COLUMNS = {
     "steps": "TEXT",
     "until": "TEXT",
     "base_until": "TEXT",
+    # 041（#123）：调度策略列 —— 默认值逐项等于现状（catch_up_once / 不限迟到 /
+    # queue / 0 抖动 / 无锁）⇒ 存量任务行为逐字不变。
+    "misfire_policy": "TEXT NOT NULL DEFAULT 'catch_up_once'",
+    "max_lateness_seconds": "INTEGER",
+    "overlap_policy": "TEXT NOT NULL DEFAULT 'queue'",
+    "max_jitter_seconds": "INTEGER NOT NULL DEFAULT 0",
+    "next_run_jitter_seconds": "INTEGER NOT NULL DEFAULT 0",
+    "resource_locks": "TEXT NOT NULL DEFAULT '[]'",
 }
 
 # 038 追加的 ``cron_grants`` 列（时间侧批准：``previous_until`` / ``new_until``）。
@@ -378,6 +405,10 @@ _CRON_INDEXES = (
     "WHERE status IN ('pending', 'provider_accepted', 'confirmed')",
     "CREATE INDEX IF NOT EXISTS idx_cda_run ON cron_delivery_attempts(run_id, target, attempt_no)",
     "CREATE INDEX IF NOT EXISTS idx_cda_job ON cron_delivery_attempts(job_id, id)",
+    # 041（#123）：命名资源锁 —— 索引名避开既有 ``idx_crl_job``（那是 cron_run_log 的）。
+    "CREATE INDEX IF NOT EXISTS idx_crlock_holder ON cron_resource_locks(holder)",
+    "CREATE INDEX IF NOT EXISTS idx_crlock_expires ON cron_resource_locks(expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_crlock_job ON cron_resource_locks(job_id)",
 )
 
 
@@ -398,6 +429,8 @@ def ensure_schema() -> None:
         # 040（#122）：产物快照 + 投递 attempt 两张新表（幂等建表；老库首次写穿时补出）
         conn.execute(_CRON_RUN_ARTIFACTS_DDL)
         conn.execute(_CRON_DELIVERY_ATTEMPTS_DDL)
+        # 041（#123）：命名资源锁表（幂等建表；老库首次写穿时补出）
+        conn.execute(_CRON_RESOURCE_LOCKS_DDL)
 
         # 019 的列名收口（幂等）：老库的绑定表仍是 ``story_id``，而 DDL/INSERT 已写
         # ``issue_id`` —— ``CREATE TABLE IF NOT EXISTS`` 不补列也不改列，于是
@@ -609,6 +642,10 @@ def open_run_log(
     trigger_kind: str,
     started_at: str,
     owner: str = "",
+    missed_count: int = 0,
+    skipped_count: int = 0,
+    skip_reason: str | None = None,
+    scheduled_for: str | None = None,
 ) -> int:
     """插入 ``cron_run_log`` 占位行（``status='running'``），返回行 id。
 
@@ -618,14 +655,28 @@ def open_run_log(
     ``owner``（040 · #122）：本轮归属**快照** —— 写侧落当时 ``job.owner``，读侧
     owner-scoped 历史据此过滤（旧行 NULL ⇒ 回退 ``cron_jobs.owner``）。
     ``outcome_version=1`` 标记「新写路径写入，具三阶段语义」（旧行默认 0 = legacy）。
+
+    ``missed_count`` / ``skipped_count`` / ``skip_reason`` / ``scheduled_for``
+    （041 · #123）：本轮槽位账 —— 占位时即落，收尾覆盖为最终值。
     """
     kind = normalize_trigger_kind(trigger_kind)
     with _tx() as conn:
         cur = conn.execute(
             """INSERT INTO cron_run_log
-               (job_id, status, started_at, trigger_kind, run_id, owner, outcome_version)
-               VALUES (?, 'running', ?, ?, ?, ?, 1)""",
-            (job_id, started_at, kind, run_id, str(owner or "")),
+               (job_id, status, started_at, trigger_kind, run_id, owner, outcome_version,
+                missed_count, skipped_count, skip_reason, scheduled_for)
+               VALUES (?, 'running', ?, ?, ?, ?, 1, ?, ?, ?, ?)""",
+            (
+                job_id,
+                started_at,
+                kind,
+                run_id,
+                str(owner or ""),
+                int(missed_count or 0),
+                int(skipped_count or 0),
+                skip_reason,
+                scheduled_for,
+            ),
         )
         return int(cur.lastrowid or 0)
 
