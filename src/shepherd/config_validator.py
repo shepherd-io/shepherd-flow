@@ -1030,9 +1030,10 @@ def _check_window_and_compression(
        ``CONTEXT_EXCEEDS_WINDOW`` error（请求必被拒或静默截断：晚失败比早失败贵）；
        模型窗口**未知且未声明** ⇒ 一条 warning（``context_length_verified: true``
        时降为 info 并注明「人工声明」—— 压得掉告警，但要留痕）。
-    3. **压缩意图冲突** —— ``enabled: false`` 与 ``threshold`` / ``target_ratio`` /
+    3. **压缩意图冲突** —— ``enabled: false`` 与 ``threshold`` /
        ``protect_last_n`` **并存**（只算配置文件里真的写了的键）⇒ ``COMPRESSION_CONFLICT``：
        运行时保守地**保持压缩开**（改了不生效比改了生效安全），等人拍。
+       （``target_ratio`` 已退役：#616 起不参与本判据。）
     """
     errors: list[ValidationError] = []
     model = config.get("model", {}) or {}

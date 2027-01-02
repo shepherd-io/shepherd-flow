@@ -72,17 +72,24 @@ def test_tool_visibility_keys_left_the_dead_section(generator):
 
 
 def test_compression_keys_left_the_dead_section(generator):
-    """压缩四键已接线 ⇒ 它们必须**离开**死键段（事实表不能说谎）。"""
+    """已接线的压缩键必须**离开**死键段（事实表不能说谎）."""
     text = generator.render()
     dead_section = text.split("## 死键（无消费者，改了不生效）", 1)[1].split("## 进程矩阵", 1)[0]
     for key in (
         "context.compression.enabled",
         "context.compression.preserve_reasoning_history",
         "context.compression.threshold",
-        "context.compression.target_ratio",
         "context.compression.protect_last_n",
     ):
         assert f"`{key}`" not in dead_section, key
+
+
+def test_retired_target_ratio_is_listed_in_dead_section(generator):
+    """``target_ratio`` 已退役（#616）：无消费者 ⇒ 必须**留在**死键段且注明已退役."""
+    text = generator.render()
+    dead_section = text.split("## 死键（无消费者，改了不生效）", 1)[1].split("## 进程矩阵", 1)[0]
+    assert "`context.compression.target_ratio`" in dead_section
+    assert "已退役" in dead_section
 
 
 def test_consumers_are_files_with_lines(generator):

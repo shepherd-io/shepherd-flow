@@ -534,7 +534,6 @@ async def test_no_gain_blocks_and_does_not_retry(capsys):
         threshold_tokens=64000,
         compression_enabled=True,
         protect_last_n=3,
-        target_ratio=0.2,
     )
     messages = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
     for i in range(8):
@@ -827,7 +826,8 @@ def test_run_context_budget_carries_compression_policy():
     assert budget.threshold_tokens > 0
     assert budget.compression_enabled is True
     assert budget.protect_last_n == 7
-    assert budget.target_ratio == pytest.approx(0.3)
+    # target_ratio 已退役（#616）：预算对象上不再有这个字段（声明了也没效果）
+    assert not hasattr(budget, "target_ratio")
     assert not budget.disabled_reason
 
     disabled = resolve_run_context_budget(_cfg(compression={"enabled": False}))
@@ -1179,7 +1179,6 @@ async def test_no_gain_does_not_commit_ledger(capsys):
     budget = RunContextBudget(
         ok=True, context_length=600000, max_tokens=4096, window_source="explicit",
         threshold_tokens=64000, compression_enabled=True, protect_last_n=3,
-        target_ratio=0.2,
     )
     messages = _stream(["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"])
     comp = _InLoopCompressor(
@@ -1210,7 +1209,6 @@ async def test_ledger_build_failure_keeps_messages_and_ledger(capsys):
     budget = RunContextBudget(
         ok=True, context_length=600000, max_tokens=4096, window_source="explicit",
         threshold_tokens=64000, compression_enabled=True, protect_last_n=3,
-        target_ratio=0.2,
     )
     messages = _stream(["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"])
     # 把候选区里的一次 tool_use 打成畸形（缺 name）⇒ 账本构造必须抛错
@@ -1265,7 +1263,6 @@ async def test_repeated_compression_dedupes_ledger_by_tool_use_id():
     budget = RunContextBudget(
         ok=True, context_length=600000, max_tokens=4096, window_source="explicit",
         threshold_tokens=64000, compression_enabled=True, protect_last_n=3,
-        target_ratio=0.2,
     )
     anchor = {"role": "user", "content": [{"type": "text", "text": "go"}]}
     messages = _stream(["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"], anchor=anchor)
@@ -1325,7 +1322,6 @@ async def test_ledger_only_batch_skips_summary_llm_and_exposes_counts():
     budget = RunContextBudget(
         ok=True, context_length=600000, max_tokens=4096, window_source="explicit",
         threshold_tokens=64000, compression_enabled=True, protect_last_n=3,
-        target_ratio=0.2,
     )
     messages = _stream(["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"])
     comp = _InLoopCompressor(

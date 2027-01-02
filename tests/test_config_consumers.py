@@ -165,12 +165,13 @@ def test_real_repo_scan_is_grounded():
 
 
 def test_real_repo_scan_sees_wired_compression_keys():
-    """压缩四键接线后必须被扫描看见（否则事实表会把活键报成死键）。"""
+    """压缩键接线后必须被扫描看见（否则事实表会把活键报成死键）."""
     scan = scan_consumers(package_root())
     for key in (
         "context.compression.enabled",
         "context.compression.threshold",
-        "context.compression.target_ratio",
         "context.compression.protect_last_n",
     ):
         assert scan.refs_for(key), key
+    # target_ratio 已退役（#616）：全仓无读取点（schema 的弃用说明不算读取）
+    assert scan.refs_for("context.compression.target_ratio") == []

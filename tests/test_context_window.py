@@ -250,7 +250,65 @@ def test_policy_reports_three_numbers():
     assert policy.effective_threshold == 0.5
     assert policy.threshold_tokens == 497_952
     assert policy.protect_last_n == 7
-    assert policy.target_ratio == pytest.approx(0.2)
+    # target_ratio 已退役（#616）：策略上不再有这个字段，to_json 也不再输出
+    assert not hasattr(policy, "target_ratio")
+    assert "target_ratio" not in policy.to_json()
+
+
+def _with_compression(compression: dict):
+    config = _minimal(context_length=1_000_000)
+    config["context"] = {"compression": dict(compression)}
+    return config
+
+
+def test_retired_target_ratio_is_deprecated_info_and_never_conflicts():
+    """已退役键（#616）：声明它 ⇒ ``DEPRECATED_KEY``（info，不阻断），不触发冲突."""
+    issues = validate_config(
+        _with_compression({"target_ratio": 0.2}),
+        declared_keys={"context.compression.target_ratio"},
+        environ={"K": "test"},
+    )
+    deprecated = [i for i in issues if i.code == "DEPRECATED_KEY"]
+    assert len(deprecated) == 1
+    assert deprecated[0].path == "context.compression.target_ratio"
+    assert deprecated[0].severity == "info"
+    assert "COMPRESSION_CONFLICT" not in {i.code for i in issues}
+    assert not [i for i in issues if i.severity == "error"]
+
+    # enabled:false 与 target_ratio 并存 ⇒ 也不冲突（退役键不算调参键）
+    config = _with_compression({"enabled": False, "target_ratio": 0.2})
+    declared = {"context.compression.enabled", "context.compression.target_ratio"}
+    issues = validate_config(config, declared_keys=declared, environ={"K": "test"})
+    codes = {i.code for i in issues}
+    assert "COMPRESSION_CONFLICT" not in codes
+    assert any(i.code == "DEPRECATED_KEY" and i.severity == "info" for i in issues)
+    assert not [i for i in issues if i.severity == "error"]
+
+    policy = compression_policy(config, declared_paths=declared)
+    assert policy.enabled is False
+    assert policy.conservative is False
+
+
+def test_target_ratio_01_and_04_behave_identically():
+    """``target_ratio: 0.1`` 与 ``0.4`` 的策略结论/序列化完全一致（已退役 = 无任何效果）."""
+    def _policy(ratio: float):
+        return compression_policy(
+            {
+                "model": {"default": "deepseek-flash"},
+                "context": {
+                    "compression": {
+                        "threshold": 0.5,
+                        "target_ratio": ratio,
+                        "protect_last_n": 7,
+                    }
+                },
+            },
+            declared_paths={"context.compression.target_ratio"},
+        )
+
+    low, high = _policy(0.1), _policy(0.4)
+    assert low.to_json() == high.to_json()
+    assert low == high
 
 
 def test_disabled_means_no_compression_at_any_usage():

@@ -675,7 +675,7 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     ),
 
     # ── 上下文默认值 · Context ──
-    # 🔴 压缩四键的唯一消费者是窗口/压缩策略（context/window.py），两个平台在**导入期**
+    # 🔴 压缩键（target_ratio 已于 #616 退役）的唯一消费者是窗口/压缩策略（context/window.py），两个平台在**导入期**
     #    解析一次 ⇒ reload: startup（改完要重启网关/网页端）。
     "context.compression.enabled": _S(
         "bool", writable_by="agent",
@@ -683,7 +683,7 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
             "context/builder.py 构造期取（gateway/run_feishu.py、web/runner.py 导入期解析）；"
             "false ⇒ 完全不压缩（不是换阈值）；默认 true（reasoning-replay 模型族默认同样开，"
             "只有显式 context.compression.preserve_reasoning_history: true 才跳过压缩）；"
-            "与 threshold/target_ratio/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，"
+            "与 threshold/protect_last_n 并存 ⇒ COMPRESSION_CONFLICT，"
             "运行时保守保持开（preserve_reasoning_history: true + reasoning 模型族会跳过压缩）；"
             "preserve_reasoning_history: true 时显式 true 仍优先"
         ),
@@ -706,8 +706,13 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
         ),
     ),
     "context.compression.target_ratio": _S(
-        "float", min=0.0, max=1.0, writable_by="agent",
-        note="context/builder.py 构造期传给 ContextCompressor(target_ratio)",
+        "float", min=0.0, max=1.0, deprecated=True, reload="never",
+        writable_by="none",
+        note=(
+            "已退役：无任何效果（ignored），请删除 —— 目标压缩行为由 head / 摘要 / "
+            "protect_last_n / tail_token_budget 决定（#616）；保留条目只是让存量配置"
+            "不变成未知键；任何身份都不许 set"
+        ),
     ),
     "context.compression.protect_last_n": _S(
         "int", min=0, writable_by="agent",

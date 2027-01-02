@@ -2043,7 +2043,6 @@ class RunContextBudget:
             ``enabled:false`` 与调参键并存的 conservative 口径）。``False`` ⇒
             回合内压缩一次都不调用。
         protect_last_n: 压缩至少要保留的近期轮次。
-        target_ratio: 压缩后保留的近期尾部比例。
         disabled_reason: 策略被压掉的**原因码**（如 ``reasoning_replay``）；
             非空 ⇒ 回合内压缩绝不介入（保持原行为）。
     """
@@ -2057,7 +2056,6 @@ class RunContextBudget:
     threshold_tokens: int = 0
     compression_enabled: bool = False
     protect_last_n: int = 20
-    target_ratio: float = 0.20
     disabled_reason: str | None = None
 
 
@@ -2162,7 +2160,6 @@ def resolve_run_context_budget(config: dict[str, Any] | None) -> RunContextBudge
             threshold_tokens=int(policy.threshold_tokens),
             compression_enabled=bool(policy.enabled),
             protect_last_n=int(policy.protect_last_n),
-            target_ratio=float(policy.target_ratio),
             disabled_reason=policy.disabled_reason,
         )
     except Exception as exc:  # noqa: BLE001 - fail closed：解析失败 ⇒ 拒绝并说明
@@ -2469,7 +2466,6 @@ class _InLoopCompressor:
             self._compressor = ContextCompressor(
                 _summarize,
                 protected_recent_turns=max(1, int(self._budget.protect_last_n)),
-                target_ratio=float(self._budget.target_ratio),
             )
         return self._compressor
 

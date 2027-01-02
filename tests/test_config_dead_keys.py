@@ -42,11 +42,11 @@ CONFIRMED_DEAD = (
     "capabilities.toolsets",
 )
 
-#: 已经接线的压缩四键（``context/window.py::compression_policy``）· Wired keys.
+#: 已经接线的压缩键（``context/window.py::compression_policy``）· Wired keys.
+#: ``context.compression.target_ratio`` 已退役（#616）：没有消费者，不再是接线键。
 COMPRESSION_KEYS = (
     "context.compression.enabled",
     "context.compression.threshold",
-    "context.compression.target_ratio",
     "context.compression.protect_last_n",
 )
 
