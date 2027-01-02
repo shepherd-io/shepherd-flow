@@ -364,6 +364,11 @@ def list_run_history(
             "run_state": row.get("run_state"),
             "artifact_digest": row.get("artifact_digest"),
             "artifact_kind": row.get("artifact_kind"),
+            # 041（#123）：槽位账（普通轮 1/0/None/原槽位；跳过轮带原因）
+            "missed_count": int(row.get("missed_count") or 0),
+            "skipped_count": int(row.get("skipped_count") or 0),
+            "skip_reason": row.get("skip_reason"),
+            "scheduled_for": row.get("scheduled_for"),
         }
         item.update(outcome_fields(row))
         attempts = _outcomes.list_attempts(run_id, limit=20) if run_id else []

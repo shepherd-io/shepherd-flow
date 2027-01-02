@@ -67,6 +67,8 @@ from . import orchestration as _orchestration
 from . import issue_carrier as _carrier
 from . import agent_run_link as _runlink
 from . import cross_owner as _cross_owner
+from . import policy as _policy
+from . import resource_locks as _locks
 from . import time_bounds as _time_bounds
 from . import run_outcomes as _outcomes
 from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模块取这些名字）
@@ -94,6 +96,19 @@ class CronJobRunningError(CronError):
     ``CronError`` 的子类：CLI / 既有调用方按 ``CronError`` 捕获的行为不变，
     工具层可以按这个更精确的类给出 ``rejected / job_running``。
     """
+
+
+class CronResourceLockedError(CronError):
+    """手动 run-once 撞上命名资源锁（041 · #123）—— 被别的任务持有。
+
+    ``conflicts``：``[{name, job_id, holder_run_id, acquired_at, expires_at}]``。
+    工具层按它返回 ``rejected / lock_conflict``（带冲突锁名 / 持有 job）。
+    """
+
+    def __init__(self, conflicts: list[dict[str, Any]], message: str | None = None) -> None:
+        self.conflicts = conflicts
+        names = ", ".join(str(c.get("name")) for c in conflicts) or "?"
+        super().__init__(message or f"resource lock busy: {names}")
 
 
 def _dedup_run_result(run: dict[str, Any], *, request_id: str) -> dict[str, Any]:
@@ -484,6 +499,11 @@ def create_job(
     max_runs_limit: int | None = None,
     reason: str | None = None,
     cross_owner_approval: str | None = None,
+    misfire_policy: str | None = None,
+    max_lateness_seconds: int | None = None,
+    overlap_policy: str | None = None,
+    max_jitter_seconds: int | None = None,
+    resource_locks: Any = None,
 ) -> dict[str, Any]:
     """登记一条任务。任一声明不自洽 → 抛 CronError 且不入库。
 
@@ -571,7 +591,24 @@ def create_job(
     if budget < 0:
         raise CronError("--wake-budget 不得为负 · --wake-budget must be >= 0")
 
-    next_run = compute_next_run(expr)
+    # ── 调度策略（#123）：校验 + 缺省补齐（缺省值逐项等于现状）──
+    policy_fields: dict[str, Any] = dict(_policy.DEFAULT_POLICY)
+    try:
+        policy_fields.update(
+            _policy.normalize_policy_fields(
+                misfire_policy=misfire_policy,
+                max_lateness_seconds=max_lateness_seconds,
+                overlap_policy=overlap_policy,
+                max_jitter_seconds=max_jitter_seconds,
+                resource_locks=resource_locks,
+            )
+        )
+    except _policy.PolicyError as exc:
+        raise CronError(str(exc)) from None
+
+    next_run, applied_jitter = _policy.next_run_with_policy(
+        {"id": jid, "schedule": expr, **policy_fields}
+    )
     now_str = _fmt(_now())
 
     with _tx() as conn:
@@ -593,17 +630,23 @@ def create_job(
                (id, name, schedule, job_type, owner, created_by, skills, prompt, command,
                 participation, agent_segment, handoff_format, delivery_target, origin,
                 reaction, wake_budget_per_hour, flow, story_binding, story_window, steps,
-                status, next_run_at, run_count, max_runs, base_max_runs, timeout_seconds,
-                until, base_until, created_at, updated_at)
+                status, next_run_at, run_count, max_runs, base_max_runs,
+                timeout_seconds, until, base_until, created_at, updated_at,
+                misfire_policy, max_lateness_seconds, overlap_policy, max_jitter_seconds,
+                next_run_jitter_seconds, resource_locks)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                        ?, ?, ?, ?,
-                       'active', ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
+                       'active', ?, 0, ?, ?, ?, ?, ?, ?, ?,
+                       ?, ?, ?, ?, ?, ?)""",
             (jid, name.strip(), expr, job_type, owner, who, skills, prompt,
              (command or "").strip() or None, mode, segment, handoff, delivery_target,
              (origin or os.environ.get("SHEPHERD_ORIGIN") or None), reaction, budget,
              flow_name, binding, window, steps_json,
              next_run, max_runs, max_runs, int(timeout_seconds),
-             until_norm, until_norm, now_str, now_str),
+             until_norm, until_norm, now_str, now_str,
+             policy_fields["misfire_policy"], policy_fields["max_lateness_seconds"],
+             policy_fields["overlap_policy"], policy_fields["max_jitter_seconds"],
+             int(applied_jitter), policy_fields["resource_locks"]),
         )
 
     record_job_audit(
@@ -642,6 +685,9 @@ UPDATABLE_FIELDS = (
     "participation", "agent_segment", "handoff_format",
     "delivery_target", "origin", "reaction", "wake_budget_per_hour",
     "flow", "story_binding", "story_window", "steps", "until",
+    # 041（#123）：调度策略（校验与规范化见 update_job）
+    "misfire_policy", "max_lateness_seconds", "overlap_policy",
+    "max_jitter_seconds", "resource_locks",
 )
 
 
@@ -739,12 +785,45 @@ def update_job(
                 raise CronError(str(exc)) from None
             changes["until"] = normalized_until
 
+    # 调度策略（#123）：给出即校验并规范化；未出现在 changes 里的字段保持原值。
+    if any(k in changes for k in _policy.POLICY_FIELDS):
+        try:
+            normalized_policy = _policy.normalize_policy_fields(
+                misfire_policy=changes.get("misfire_policy") if "misfire_policy" in changes else None,
+                max_lateness_seconds=(
+                    changes.get("max_lateness_seconds")
+                    if "max_lateness_seconds" in changes else None
+                ),
+                overlap_policy=changes.get("overlap_policy") if "overlap_policy" in changes else None,
+                max_jitter_seconds=(
+                    changes.get("max_jitter_seconds") if "max_jitter_seconds" in changes else None
+                ),
+                resource_locks=changes.get("resource_locks") if "resource_locks" in changes else None,
+            )
+        except _policy.PolicyError as exc:
+            raise CronError(str(exc)) from None
+        changes = {**changes, **normalized_policy}
+        merged.update(normalized_policy)
+
     now_str = _fmt(_now())
+    next_run_after_update: str | None = None
+    applied_jitter: int = 0
+    if "schedule" in changes or "max_jitter_seconds" in changes:
+        # 下次触发（含抖动；#123）—— 与 create / 收尾 / 跳过推进同一入口
+        next_run_after_update, applied_jitter = _policy.next_run_with_policy(
+            merged, base=_now()
+        )
     with _tx() as conn:
         if "schedule" in changes:
             conn.execute(
-                "UPDATE cron_jobs SET schedule = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
-                (merged["schedule"], compute_next_run(str(merged["schedule"])), now_str, job_id),
+                "UPDATE cron_jobs SET schedule = ?, updated_at = ? WHERE id = ?",
+                (merged["schedule"], now_str, job_id),
+            )
+        if next_run_after_update is not None:
+            conn.execute(
+                "UPDATE cron_jobs SET next_run_at = ?, next_run_jitter_seconds = ?, "
+                "updated_at = ? WHERE id = ?",
+                (next_run_after_update, int(applied_jitter or 0), now_str, job_id),
             )
         for field, value in changes.items():
             if field == "schedule":
@@ -1061,6 +1140,8 @@ class CronScheduler:
             return {"lease": False, "zombies": 0, "expired": 0, "due": 0, "executed": 0}
 
         zombies = self._cleanup_zombies()
+        # 041（#123）：回收过期命名资源锁（持有者崩溃 / 进程被杀留给 TTL 收口）
+        self._cleanup_expired_locks()
         # 时间上限扫除（#521 §4.2 ①）：在「取到期任务」之前 —— 已过 until 的任务
         # 先停掉，不再进入执行（逾期槽位不补跑）；不等它下一个槽位。
         expired = self._expire_jobs(_now())
@@ -1120,6 +1201,22 @@ class CronScheduler:
         if not claimed:
             raise CronJobRunningError(f"任务正在执行中 · job is already running: {job_id}")
 
+        # 041（#123）命名资源锁（手动路径）：撞锁 ⇒ 释放 running_since 并抛
+        # :class:`CronResourceLockedError`（工具层按 rejected / lock_conflict 回报）。
+        lock_names = _policy.effective_policy(job)["resource_locks"]
+        lock_holder = f"lock:{job_id}:{uuid.uuid4().hex[:12]}" if lock_names else ""
+        if lock_names:
+            try:
+                _locks.acquire(
+                    job_id, lock_names, lock_holder, _locks.lock_ttl_seconds(job.get("timeout_seconds"))
+                )
+            except _locks.ResourceLockBusy as busy:
+                self._release_claim(job_id)
+                raise CronResourceLockedError(busy.conflicts) from None
+            except Exception:  # noqa: BLE001 - 锁表不可用 ⇒ 无锁不执行
+                self._release_claim(job_id)
+                raise
+
         # 人工触发（run-once）是这一轮的**触发方式**，显式声明（v1.7 §二②）：
         # 与调度周期发现到期不同 —— 排查时要能分辨「这次是我手动跑的」。
         # S3-b：与定时路径共用同一个「run 身份 + 日志占位 + 心跳」的执行轮次。
@@ -1127,14 +1224,22 @@ class CronScheduler:
         # 只加字段到返回副本，不改执行体结果语义（投递 / 唤醒在 _execute_job 侧）。
         # #121：request_id 贯穿建 run（幂等）；命中既有 run ⇒ 不执行、不扣额度。
         sink: dict[str, Any] = {}
-        result, _status = await self._execute_round(
-            job,
-            started_at=started_at,
-            trigger_kind=_carrier.TRIGGER_MANUAL,
-            reschedule=False,
-            run_id_sink=sink,
-            request_id=rid,
-        )
+        try:
+            result, _status = await self._execute_round(
+                job,
+                started_at=started_at,
+                trigger_kind=_carrier.TRIGGER_MANUAL,
+                reschedule=False,
+                run_id_sink=sink,
+                request_id=rid,
+                lock_holder=lock_holder or None,
+            )
+        finally:
+            if lock_holder:
+                try:
+                    _locks.release(lock_holder)
+                except Exception:  # noqa: BLE001 - 释放失败留给 TTL / tick cleanup
+                    logger.exception("Cron job %s 释放资源锁失败 · lock release failed", job_id)
         if result.get("_deduplicated"):
             return _dedup_run_result(
                 {"run_id": result.get("run_id"), "status": result.get("run_status")},
@@ -1363,7 +1468,15 @@ class CronScheduler:
                 "WHERE id = ? AND running_since = ?",
                 (_fmt(now), job_id, observed_running_since),
             )
-            return cur.rowcount == 1
+            released = cur.rowcount == 1
+        if released:
+            # 041（#123）：旧占位（无 run_id）没有绑定 run —— 条件删该任务遗留的锁行
+            # （事务外调用：另开连接，不能与上面的写事务嵌套）
+            try:
+                _locks.release_for_job(job_id, holder_run_id=None)
+            except Exception:  # noqa: BLE001 - 清锁失败留给 TTL / tick cleanup
+                logger.exception("Cron job %s 僵尸清理释放资源锁失败", job_id)
+        return released
 
     @staticmethod
     def _repair_zombie_placeholder(
@@ -1398,6 +1511,12 @@ class CronScheduler:
                 (completed_at, job_id, observed_running_since),
             )
             released = cur_job.rowcount == 1
+        if repaired or released:
+            # 041（#123）：本僵尸轮绑定的资源锁按 run 条件清理（不误删新持有者）
+            try:
+                _locks.release_for_job(job_id, holder_run_id=run_id)
+            except Exception:  # noqa: BLE001 - 清锁失败留给 TTL / tick cleanup
+                logger.exception("Cron job %s 僵尸修复释放资源锁失败", job_id)
         return repaired or released
 
     # ── 时间上限到期扫除（#521 §4.2 ①）─────────────────────────
@@ -1494,8 +1613,44 @@ class CronScheduler:
             ).fetchone()
         return int(row["n"] or 0) if row else 0
 
+    def _max_concurrent_runs(self) -> int:
+        """本 tick 的并发执行上限（``tools.cron.max_concurrent_runs``，1..16；非法回退 1）。"""
+        default = 1
+        try:
+            from ..config_loader import DEFAULT_CONFIG, load_config_value
+        except Exception:  # noqa: BLE001 - 配置层不可用 ⇒ 串行（现状）
+            return default
+        try:
+            default = int(DEFAULT_CONFIG["tools"]["cron"]["max_concurrent_runs"])
+        except Exception:  # noqa: BLE001
+            default = 1
+        try:
+            raw = load_config_value("tools.cron.max_concurrent_runs", agent=self.profile or "")
+            value = int(raw)
+        except Exception:  # noqa: BLE001 - 未声明 / 读不到 / 类型不符 ⇒ 默认
+            return default
+        if value < 1 or value > 16:
+            return default
+        return value
+
+    def _lease_keepalive_interval(self) -> float:
+        """并发 tick 的租约续约周期：``max(30, lease.ttl_seconds / 3)``（#123）。"""
+        return max(30.0, float(self.lease.ttl_seconds) / 3.0)
+
+    def _cleanup_expired_locks(self) -> int:
+        """回收过期命名资源锁（tick 每轮调；幂等）。失败只记日志，不掀翻调度。"""
+        try:
+            return _locks.cleanup()
+        except Exception:  # noqa: BLE001
+            logger.exception("Cron: 过期资源锁清理失败 · lock cleanup failed")
+            return 0
+
     async def _execute_due_jobs(self) -> tuple[int, int]:
-        """找出到期任务并逐个执行；返回（执行数, 到期数）。"""
+        """找出到期任务并执行；返回（执行数, 到期数）。
+
+        #123：``tools.cron.max_concurrent_runs > 1`` ⇒ 并发执行（信号量限并发）；
+        缺省 1 走串行路径（与历史逐字一致）。
+        """
         now = _now()
         scope_sql, scope_params = self._due_scope()
         with _tx() as conn:
@@ -1507,27 +1662,196 @@ class CronScheduler:
             ).fetchall()
 
         jobs = [dict(r) for r in due]
-        executed = 0
-        for job in jobs:
-            # 每条任务执行前续约：租约在长任务执行期间过期会让接管者与本实例交错
-            if not self.lease.acquire():
-                logger.warning(
-                    "Cron: lease lost (%s) — 本轮剩余任务交给接管者 · stop this tick",
-                    self.lease.holder(),
-                )
-                break
-            outcome = await self._execute_job(job, now)
-            if outcome != "skipped":
-                executed += 1
+        if not jobs:
+            return 0, 0
+        limit = self._max_concurrent_runs()
+        if limit <= 1:
+            executed = 0
+            for job in jobs:
+                # 每条任务执行前续约：租约在长任务执行期间过期会让接管者与本实例交错
+                if not self.lease.acquire():
+                    logger.warning(
+                        "Cron: lease lost (%s) — 本轮剩余任务交给接管者 · stop this tick",
+                        self.lease.holder(),
+                    )
+                    break
+                outcome = await self._execute_due_job(job, now)
+                if outcome != "skipped":
+                    executed += 1
+            return executed, len(jobs)
+        return await self._execute_due_jobs_concurrently(jobs, now, limit)
+
+    async def _execute_due_jobs_concurrently(
+        self, jobs: list[dict[str, Any]], now: datetime, limit: int
+    ) -> tuple[int, int]:
+        """并发执行到期任务（#123）：信号量限并发；租约丢失 ⇒ 后续不再占位、已在跑的收尾。"""
+        sem = asyncio.Semaphore(int(limit))
+        lease_lost = asyncio.Event()
+        keepalive = asyncio.create_task(self._tick_lease_keepalive(lease_lost))
+
+        async def _one(job: dict[str, Any]) -> str:
+            if lease_lost.is_set():
+                return "skipped"
+            async with sem:
+                if lease_lost.is_set():
+                    return "skipped"
+                if not self.lease.acquire():
+                    lease_lost.set()
+                    logger.warning(
+                        "Cron: lease lost (%s) — 本轮剩余任务交给接管者 · stop this tick",
+                        self.lease.holder(),
+                    )
+                    return "skipped"
+                try:
+                    return await self._execute_due_job(job, now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - 单条异常不得拖垮同批其余任务
+                    logger.exception(
+                        "Cron job %s 并发执行异常 · concurrent job failed", job.get("id")
+                    )
+                    return "skipped"
+
+        try:
+            results = await asyncio.gather(*(_one(j) for j in jobs), return_exceptions=True)
+        finally:
+            keepalive.cancel()
+            try:
+                await asyncio.wait({keepalive}, timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+        executed = sum(1 for r in results if isinstance(r, str) and r != "skipped")
         return executed, len(jobs)
 
-    async def _execute_job(self, job: dict[str, Any], now: datetime) -> str:
-        """执行单条任务：原子占位 → run 身份 → 执行 → 写 run 终态 → 写日志/控制态。"""
+    async def _tick_lease_keepalive(self, lease_lost: asyncio.Event) -> None:
+        """并发 tick 期间的租约续约循环：失去租约 ⇒ 置 ``lease_lost`` 并退出。"""
+        interval = max(0.001, float(self._lease_keepalive_interval()))
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                if not self.lease.acquire():
+                    lease_lost.set()
+                    logger.warning(
+                        "Cron: lease lost during concurrent tick (%s)", self.lease.holder()
+                    )
+                    return
+            except Exception:  # noqa: BLE001 - 瞬时 DB 错误：下一周期重试
+                logger.warning("Cron: tick 租约续约失败（下一周期重试）")
+
+    async def _execute_due_job(self, job: dict[str, Any], now: datetime) -> str:
+        """到期决策（#123 误点策略）→ 执行或跳过留痕；返回 status / ``"skipped"``。"""
+        try:
+            decision = _policy.decide_misfire(job, now, job.get("next_run_at"))
+        except Exception:  # noqa: BLE001 - 决策失败 ⇒ 按普通执行（不让异常吞掉这次到期）
+            logger.exception(
+                "Cron job %s 误点决策失败 · misfire decision failed", job.get("id")
+            )
+            decision = None
+        if decision is not None and decision.get("action") == "skip":
+            reason = str(decision.get("skip_reason") or _policy.REASON_MISFIRE_SKIP)
+            recorded = self._record_skipped_tick(
+                job,
+                now=now,
+                reason=reason,
+                missed_count=int(decision.get("missed_count") or 0),
+                skipped_count=int(decision.get("skipped_count") or 0),
+                decision=decision,
+            )
+            logger.info(
+                "Cron job %s 误点跳过 · skipped (%s, missed=%s, recorded=%s)",
+                job.get("id"), reason, decision.get("missed_count"), recorded,
+            )
+            return "skipped"
+        return await self._execute_job(job, now, misfire=decision)
+
+    def _record_skipped_tick(
+        self,
+        job: dict[str, Any],
+        *,
+        now: datetime,
+        reason: str,
+        missed_count: int = 1,
+        skipped_count: int = 1,
+        decision: dict[str, Any] | None = None,
+    ) -> bool:
+        """记录一次「本该跑但被放弃」的槽位推进（#123 §5.2）。
+
+        单事务：CAS 推进 ``next_run_at``（含抖动）→ 插入聚合 ``skipped`` 行。
+
+        - **不动** ``run_count`` / ``fail_count`` / 控制态 / ``last_result`` / ``last_error``；
+        - **不建** run、不冻结产物、不投递、不唤醒；
+        - CAS 未命中（已被别的实例推进 / 任务已非 active）⇒ 返回 ``False``，不写重复行。
+        """
+        job_id = str(job.get("id") or "")
+        scheduled_for = str(job.get("next_run_at") or "")
+        now_str = _fmt(now)
+        try:
+            next_run, jitter = _policy.next_run_with_policy(job, base=now)
+        except Exception:  # noqa: BLE001 - 重算失败：不推进（下个 tick 重试）
+            logger.exception("Cron job %s 跳过推进重算 next_run 失败", job_id)
+            return False
+        payload: dict[str, Any] = {
+            "reason": reason,
+            "missed_count": int(missed_count),
+            "skipped_count": int(skipped_count),
+            "scheduled_for": scheduled_for or None,
+            "next_run_at": next_run,
+        }
+        if decision:
+            payload["lateness_seconds"] = decision.get("lateness_seconds")
+            payload["capped"] = bool(decision.get("capped"))
+        owner = str(job.get("owner") or "")
+        with _tx() as conn:
+            cur = conn.execute(
+                """UPDATE cron_jobs
+                   SET next_run_at = ?, next_run_jitter_seconds = ?, updated_at = ?
+                   WHERE id = ? AND next_run_at = ? AND status = 'active'""",
+                (next_run, int(jitter), now_str, job_id, scheduled_for),
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute(
+                """INSERT INTO cron_run_log
+                   (job_id, status, started_at, completed_at, duration_ms, error, output,
+                    trigger_kind, run_id, owner, outcome_version, artifact_status,
+                    delivery_status, missed_count, skipped_count, skip_reason, scheduled_for)
+                   VALUES (?, 'skipped', ?, ?, 0, ?, ?, ?, NULL, ?, 1, 'not_applicable',
+                           'not_applicable', ?, ?, ?, ?)""",
+                (
+                    job_id, now_str, now_str, reason, str(payload),
+                    _carrier.TRIGGER_SCHEDULED, owner,
+                    int(missed_count), int(skipped_count), reason,
+                    scheduled_for or None,
+                ),
+            )
+        return True
+
+    async def _execute_job(
+        self,
+        job: dict[str, Any],
+        now: datetime,
+        *,
+        misfire: dict[str, Any] | None = None,
+    ) -> str:
+        """执行单条任务：原子占位 →（重叠策略 / 命名资源锁）→ run 身份 → 执行 → 收尾。"""
         job_id = job["id"]
         started_at = _fmt(now)
+        policy = _policy.effective_policy(job)
 
         # 原子占位：只有把 running_since 从 NULL 置位成功的实例才执行
         if not self._claim_job(job_id, started_at):
+            if policy["overlap_policy"] == _policy.OVERLAP_SKIP:
+                # #123 重叠策略 skip：放弃当前槽位并推进 next_run（不建 run、不投递、
+                # 不动 run_count / fail_count / 控制态）
+                recorded = self._record_skipped_tick(
+                    job, now=now, reason=_policy.REASON_OVERLAP_SKIP,
+                    missed_count=1, skipped_count=1,
+                )
+                logger.info(
+                    "Cron job %s 重叠 → 跳过并推进 (overlap_policy=skip, recorded=%s)",
+                    job_id, recorded,
+                )
+                return "skipped"
             logger.debug("Cron job %s already claimed — skip", job_id)
             # 跳过也是「这次执行」的一次留痕（§1.3 第 2 条：跳过 / 被取消都算）——
             # 否则「本该跑但被占位挡下」在日志里同样看不见。
@@ -1550,15 +1874,52 @@ class CronScheduler:
                 logger.exception("Cron job %s 跳过留痕失败 · skip trace failed", job_id)
             return "skipped"
 
-        # 调度周期发现任务到期 → 这一轮的触发方式是**定时**（默认值，v1.7 §二②）
-        sink: dict[str, Any] = {}
-        result, status = await self._execute_round(
-            job,
-            started_at=started_at,
-            trigger_kind=_carrier.TRIGGER_SCHEDULED,
-            reschedule=True,
-            run_id_sink=sink,
-        )
+        # 041（#123）命名资源锁：占位成功后、建 run 之前占锁（拿到锁才建 run）
+        lock_names = list(policy["resource_locks"])
+        lock_holder = f"lock:{job_id}:{uuid.uuid4().hex[:12]}" if lock_names else ""
+        if lock_names:
+            ttl = _locks.lock_ttl_seconds(job.get("timeout_seconds"))
+            try:
+                _locks.acquire(job_id, lock_names, lock_holder, ttl)
+            except _locks.ResourceLockBusy as busy:
+                # 定时轮锁冲突：释放本次 running_since → 记录 skip（lock_conflict）→ 推进
+                # 槽位账：本次拒绝的是整轮到期（catch-up 时 missed_count 可 > 1），
+                # 故 skipped_count 等于本轮 missed_count，而不是固定的 1。
+                self._release_claim(job_id)
+                missed = int((misfire or {}).get("missed_count") or 1)
+                self._record_skipped_tick(
+                    job, now=now, reason=_policy.REASON_LOCK_CONFLICT,
+                    missed_count=missed,
+                    skipped_count=missed,
+                )
+                logger.warning(
+                    "Cron job %s 资源锁冲突 → 跳过并推进 · lock_conflict: %s",
+                    job_id, [c.get("name") for c in busy.conflicts],
+                )
+                return "skipped"
+            except Exception:  # noqa: BLE001 - 锁表不可用 ⇒ 无锁不执行（fail closed）
+                logger.exception("Cron job %s 获取资源锁失败 · lock acquire error", job_id)
+                self._release_claim(job_id)
+                return "skipped"
+
+        try:
+            # 调度周期发现任务到期 → 这一轮的触发方式是**定时**（默认值，v1.7 §二②）
+            sink: dict[str, Any] = {}
+            result, status = await self._execute_round(
+                job,
+                started_at=started_at,
+                trigger_kind=_carrier.TRIGGER_SCHEDULED,
+                reschedule=True,
+                run_id_sink=sink,
+                misfire=misfire,
+                lock_holder=lock_holder or None,
+            )
+        finally:
+            if lock_holder:
+                try:
+                    _locks.release(lock_holder)
+                except Exception:  # noqa: BLE001 - 释放失败留给 TTL / tick cleanup
+                    logger.exception("Cron job %s 释放资源锁失败 · lock release failed", job_id)
         run_id = str(sink.get("run_id") or "").strip()
 
         if status == "deduplicated":
@@ -1631,6 +1992,8 @@ class CronScheduler:
         reschedule: bool,
         run_id_sink: dict[str, Any] | None = None,
         request_id: str = "",
+        misfire: dict[str, Any] | None = None,
+        lock_holder: str | None = None,
     ) -> tuple[dict[str, Any], str]:
         """一轮**已占位成功**的执行：返回 ``(result, status)``。
 
@@ -1642,11 +2005,20 @@ class CronScheduler:
 
         ``request_id`` 非空（#121）时：建 run 按它幂等；命中既有 run（``created=False``）
         ⇒ **释放占位、不执行**，返回带 ``_deduplicated`` 标记的结果（调用方按既有 run 回报）。
+
+        ``misfire``（041 · #123）：误点决策（``missed_count`` / ``skipped_count`` /
+        ``skip_reason`` / ``scheduled_for``）—— 落占位行与终态行；``None`` ⇒ 普通轮
+        （定时轮 1/0/None/原槽位，手动轮 0/0/None/None）。
+
+        ``lock_holder``（041 · #123）：已持有的命名资源锁令牌 —— 建 run 后绑定
+        ``holder_run_id``，执行期间随 run 心跳续期，续不到 ⇒ 走 ``lease_lost`` 路径。
         """
         job_id = str(job["id"])
         trigger = _carrier.normalize_trigger_kind(trigger_kind)
         started_ms = int(time.time() * 1000)
         timeout = float(job.get("timeout_seconds") or 600)
+        slot = self._slot_metrics(job, misfire, reschedule)
+        lock_names = _policy.effective_policy(job)["resource_locks"] if lock_holder else []
 
         def elapsed_ms() -> int:
             return int(time.time() * 1000) - started_ms
@@ -1656,7 +2028,7 @@ class CronScheduler:
                 job, result, started_at, elapsed_ms(),
                 reschedule=reschedule, trigger_kind=trigger,
                 # #121：手动轮（reschedule=False）不扣调度额度；定时轮行为不变
-                track_quota=bool(reschedule), **kw,
+                track_quota=bool(reschedule), slot=slot, **kw,
             )
 
         # ① owner 闸门：缺失则不建 run（不落匿名身份），按 error 收尾
@@ -1706,6 +2078,15 @@ class CronScheduler:
                 "_deduplicated": True,
             }, "deduplicated"
 
+        # ②'' 命名资源锁绑定到本轮 run（041 · #123）—— 排障视图 / 僵尸清理按 run 条件删
+        if lock_holder:
+            try:
+                _locks.bind_holder(lock_holder, run_id)
+            except Exception:  # noqa: BLE001 - 绑定失败只影响排障视图（续期/释放按 holder）
+                logger.exception(
+                    "Cron job %s 资源锁绑定 run 失败 (run=%s) · lock bind failed", job_id, run_id
+                )
+
         # ③ claim run（建 active attempt，lease 90s）—— 失败取消刚建的 queued run，不执行
         try:
             claimed = _runlink.claim_run(
@@ -1740,6 +2121,10 @@ class CronScheduler:
                 trigger_kind=trigger,
                 started_at=started_at,
                 owner=owner,
+                missed_count=slot["missed_count"],
+                skipped_count=slot["skipped_count"],
+                skip_reason=slot["skip_reason"],
+                scheduled_for=slot["scheduled_for"],
             )
         except Exception as exc:  # noqa: BLE001
             logger.error("Cron job %s 写运行日志占位失败 · cron_run_log_failed: %s", job_id, exc)
@@ -1769,6 +2154,8 @@ class CronScheduler:
             timeout=timeout,
             run_id=run_id,
             attempt_id=attempt_id,
+            lock_holder=lock_holder,
+            lock_expected=len(lock_names),
         )
         if reschedule:
             result["duration_ms"] = elapsed_ms()
@@ -1884,6 +2271,8 @@ class CronScheduler:
         timeout: float,
         run_id: str,
         attempt_id: str,
+        lock_holder: str | None = None,
+        lock_expected: int = 0,
     ) -> tuple[dict[str, Any], str, bool]:
         """执行 ``_run_declared`` 并在 run 上保持心跳（设计 §五）。
 
@@ -1893,8 +2282,12 @@ class CronScheduler:
           被取消、有界等待清理；调用方**不再写 run 终态**；
         - ``error_code`` 非空：超时 ``cron_timeout`` / 执行体抛异常 ``cron_execution_failed``；
         - 心跳遇瞬时 DB 错误只记日志，下一周期重试。
+
+        ``lock_holder`` / ``lock_expected``（041 · #123）：命名资源锁随同一心跳续期；
+        续到的行数 < 应持数量 ⇒ 按 ``lease_lost`` 走取消 / 对账路径（锁已被别人拿走）。
         """
         job_id = str(job.get("id") or "")
+        lock_ttl = _locks.lock_ttl_seconds(job.get("timeout_seconds")) if lock_holder else 0.0
         exec_task = asyncio.create_task(
             self._run_declared_with_run_context(
                 job, trigger_kind=trigger_kind, run_id=run_id, job_id=job_id
@@ -1908,6 +2301,9 @@ class CronScheduler:
                 job_id=job_id,
                 run_id=run_id,
                 attempt_id=attempt_id,
+                lock_holder=lock_holder,
+                lock_ttl=lock_ttl,
+                lock_expected=int(lock_expected),
             )
         )
         result: Any
@@ -1953,11 +2349,18 @@ class CronScheduler:
         job_id: str,
         run_id: str,
         attempt_id: str,
+        lock_holder: str | None = None,
+        lock_ttl: float = 0.0,
+        lock_expected: int = 0,
     ) -> None:
         """run 租约心跳循环：每 ``heartbeat_interval`` 续租一次（默认 30s / lease 90s）。
 
         ``stale_attempt`` ⇒ 已失去 run 租约：置 ``lease_lost`` 并取消本地执行；
         其它异常（瞬时 DB 错误）只记日志，下一周期重试；执行结束由调用方取消本任务。
+
+        ``lock_holder`` 给出时（041 · #123）同一心跳里给命名资源锁续期；续到的行数
+        < ``lock_expected`` ⇒ 锁已丢失（被回收 / 被他人拿走）⇒ 同样按 ``lease_lost``
+        取消本地执行（不能以为还持锁继续跑）。
         """
         interval = max(float(self.heartbeat_interval), 0.001)
         while True:
@@ -1981,6 +2384,23 @@ class CronScheduler:
                 logger.warning(
                     "Cron job %s run 心跳失败（下一周期重试）· heartbeat error: %s", job_id, exc,
                 )
+            if lock_holder:
+                try:
+                    renewed = _locks.renew(lock_holder, lock_ttl)
+                except Exception as exc:  # noqa: BLE001 - 瞬时 DB 错误：下一周期重试
+                    logger.warning(
+                        "Cron job %s 资源锁续期失败（下一周期重试）· lock renew error: %s",
+                        job_id, exc,
+                    )
+                else:
+                    if renewed < int(lock_expected):
+                        logger.error(
+                            "Cron job %s 失去命名资源锁 · cron_lock_lost (run=%s renewed=%d/%d)",
+                            job_id, run_id, renewed, int(lock_expected),
+                        )
+                        lease_lost.set()
+                        exec_task.cancel()
+                        return
 
     def _release_claim(self, job_id: str) -> None:
         """释放占位（``running_since = NULL``），**不碰任何控制态**（#121 · 幂等命中用）。"""
@@ -2007,6 +2427,38 @@ class CronScheduler:
             )
             return cur.rowcount == 1
 
+    @staticmethod
+    def _slot_metrics(
+        job: dict[str, Any], misfire: dict[str, Any] | None, reschedule: bool
+    ) -> dict[str, Any]:
+        """一轮的槽位账 · Per-round slot accounting (041 · #123).
+
+        - 有误点决策 ⇒ 取决策（``missed_count`` / ``skipped_count`` / ``skip_reason`` /
+          ``scheduled_for``）；
+        - 无决策 + 定时轮 ⇒ 普通轮（``1 / 0 / None / job.next_run_at``）；
+        - 无决策 + 手动轮 ⇒ ``0 / 0 / None / None``（人工触发不占槽位）。
+        """
+        if misfire:
+            return {
+                "missed_count": int(misfire.get("missed_count") or 0),
+                "skipped_count": int(misfire.get("skipped_count") or 0),
+                "skip_reason": misfire.get("skip_reason"),
+                "scheduled_for": misfire.get("scheduled_for"),
+            }
+        if reschedule:
+            return {
+                "missed_count": 1,
+                "skipped_count": 0,
+                "skip_reason": None,
+                "scheduled_for": str(job.get("next_run_at") or "") or None,
+            }
+        return {
+            "missed_count": 0,
+            "skipped_count": 0,
+            "skip_reason": None,
+            "scheduled_for": None,
+        }
+
     def _finish_job(
         self,
         job: dict[str, Any],
@@ -2019,6 +2471,7 @@ class CronScheduler:
         placeholder_id: int | None = None,
         run_id: str | None = None,
         track_quota: bool = True,
+        slot: dict[str, Any] | None = None,
     ) -> str:
         """写运行日志并把任务放回控制态，按结果更新失败计数/自动暂停/下次触发。
 
@@ -2038,6 +2491,9 @@ class CronScheduler:
         S3-b · 占位行：``placeholder_id`` 给出时**更新**该占位行（``status='running'``
         → 最终状态，并回填 ``run_id``）；缺省保持旧行为（INSERT 新行，兼容无占位的
         调用）。``run_id`` 也用于无占位路径（claim 失败时记录被取消的那个 run）。
+
+        ``slot``（041 · #123）：槽位账（``missed_count`` / ``skipped_count`` /
+        ``skip_reason`` / ``scheduled_for``）—— 落占位行 / 日志行；缺省按普通定时轮。
         """
         job_id = job["id"]
         status = str(result.get("status") or "error")
@@ -2045,6 +2501,7 @@ class CronScheduler:
         completed_at = _fmt(_now())
         error = result.get("reason") if status not in ("ok", "skipped") else None
         rid = str(run_id or "").strip() or None
+        slot_fields = slot or self._slot_metrics(job, None, bool(reschedule))
 
         run_count = int(job.get("run_count") or 0) + 1
         fail_count = int(job.get("fail_count") or 0)
@@ -2088,8 +2545,12 @@ class CronScheduler:
         )
 
         next_run = job.get("next_run_at") if not reschedule else None
+        applied_jitter: int | None = None
         if not next_run:
-            next_run = compute_next_run(job["schedule"])
+            # 041（#123）：下次触发 = 基准槽 + 确定性抖动（max_jitter_seconds=0 时逐字同旧）
+            next_run, applied_jitter = _policy.next_run_with_policy(job, base=_now())
+            if not reschedule:
+                applied_jitter = None  # 手动轮不写 next_run / 抖动列
 
         # ── 执行留痕（可观测性 · §1.3 第 2 条）─────────────────────────
         # 两条触发路径（定时 / 人工 run-once）都汇到这里 ⇒ 一行覆盖全部执行。
@@ -2121,19 +2582,25 @@ class CronScheduler:
                 conn.execute(
                     """UPDATE cron_run_log
                        SET status = ?, completed_at = ?, duration_ms = ?, error = ?,
-                           output = ?, trigger_kind = ?, run_id = COALESCE(?, run_id)
+                           output = ?, trigger_kind = ?, run_id = COALESCE(?, run_id),
+                           missed_count = ?, skipped_count = ?, skip_reason = ?, scheduled_for = ?
                        WHERE id = ?""",
                     (status, completed_at, duration_ms, error, str(result), kind,
-                     rid, int(placeholder_id)),
+                     rid, int(slot_fields["missed_count"]), int(slot_fields["skipped_count"]),
+                     slot_fields["skip_reason"], slot_fields["scheduled_for"],
+                     int(placeholder_id)),
                 )
             else:
                 conn.execute(
                     """INSERT INTO cron_run_log
                        (job_id, status, started_at, completed_at, duration_ms, error, output,
-                        trigger_kind, run_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        trigger_kind, run_id, missed_count, skipped_count, skip_reason,
+                        scheduled_for)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (job_id, status, started_at, completed_at, duration_ms,
-                     error, str(result), kind, rid),
+                     error, str(result), kind, rid,
+                     int(slot_fields["missed_count"]), int(slot_fields["skipped_count"]),
+                     slot_fields["skip_reason"], slot_fields["scheduled_for"]),
                 )
             if track_quota:
                 conn.execute(
@@ -2141,10 +2608,12 @@ class CronScheduler:
                        SET status = ?, next_run_at = ?, last_result = ?, last_error = ?,
                            run_count = ?, fail_count = ?, running_since = NULL, updated_at = ?,
                            stop_reason = COALESCE(?, stop_reason),
-                           exhaustion_notified_at = ?
+                           exhaustion_notified_at = ?,
+                           next_run_jitter_seconds = COALESCE(?, next_run_jitter_seconds)
                        WHERE id = ?""",
                     (control, next_run, status, error, run_count, fail_count,
-                     completed_at, stop_reason, exhaustion_notified_at, job_id),
+                     completed_at, stop_reason, exhaustion_notified_at,
+                     None if applied_jitter is None else int(applied_jitter), job_id),
                 )
             else:
                 # #121 手动轮：只清运行态 —— 控制态 / 额度计数 / 排期 / 最后结果一律不动

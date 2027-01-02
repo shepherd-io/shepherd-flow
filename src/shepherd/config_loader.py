@@ -822,6 +822,11 @@ DEFAULT_CONFIG: dict = {
         # 消费方：``tools/cron_tool.py::max_runs_limit()``（现读，不缓存）。
         "cron": {
             "max_runs_limit": 60,
+            # 041（#123）：一个调度 tick 里并发执行的到期任务数上限。默认 1 = 串行
+            # （= 现状，逐字不变）；2..16 ⇒ 信号量限并发 + 租约保活。每次 tick 现读
+            # （``reload: live``）⇒ 改 profile.yaml 即生效。
+            # 消费方：``cron/scheduler.py::CronScheduler._max_concurrent_runs``。
+            "max_concurrent_runs": 1,
         },
     },
     # ── 内核工具钩子 · Kernel tool hooks（docs/design/agent-hooks.md）──

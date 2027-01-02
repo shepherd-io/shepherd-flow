@@ -318,7 +318,7 @@ profile，而不是 `agent:unknown`（kernel 路径不继承任何对话会话�
 
 - **系统级维护任务**（`created_by='system'`，curator / backup / cleanup）是实例共享的：任一 profile 的调度器都可原子占位执行（不因最初 seed 它的 profile 停用而集体停摆）；其归属仍是 `owner` 字段（决定投递目标与凭据）。
 - **无 profile 的调用**（CLI `run-once` / 测试 / 单机）：沿用全局租约名 `scheduler` 与全量到期任务 —— 行为与历史一致。
-- **归属 profile 的网关停用时任务不静默丢失**：别家到期的任务留在原处（`next_run_at` 不动），计入 tick 结果的 `deferred` 并打 WARNING 日志；归属网关醒来后的首个 tick 按「逾期只补跑一次」执行。
+- **归属 profile 的网关停用时任务不静默丢失**：别家到期的任务留在原处（`next_run_at` 不动），计入 tick 结果的 `deferred` 并打 WARNING 日志；归属网关醒来后的首个 tick 按「逾期只补跑一次」执行。（0.10.0 · #123 起这是默认策略 `catch_up_once`；`misfire_policy=skip`（错过的槽位 > 1 时）/ 超出 `max_lateness_seconds` 窗口则放弃，见 §10.7）
 - **僵尸占位对账**仍全局进行（只清超时的 `running_since`，不改控制态），任何实例都能回收崩溃实例留下的占位。
 
 ### 6.1 执行轮次与运行身份：cron ↔ `agent_runs`
@@ -865,6 +865,80 @@ _execute_job:
 - 不新增 HTTP API、不做 UI、不做清理任务（留待后续）、不泛化为通用事件交付。
 - agent 工具的审批化动作留给 #121。
 
+### 10.7 误点策略、重叠、命名资源锁与调度抖动（0.10.0 · #123）
+
+旧实现只有**一种**写法：`next_run_at` 翻过去就补跑一次、占位失败就排到下一个 tick、所有到点任务在同一个 tick 里串行起跑。本节把这三件事拆成**可配置的策略**，并加上**跨任务命名资源锁**与**有界调度抖动** —— 默认值逐项等于旧行为，因此不配置任何新字段的存量任务逐字不变。
+
+#### 10.7.1 策略字段（`cron_jobs`，runtime 迁移 `041_cron_policies_and_locks.sql`，纯增量）
+
+| 列 | 取值 | 默认（= 现状） |
+| --- | --- | --- |
+| `misfire_policy` | `catch_up_once` / `skip` | `catch_up_once` |
+| `max_lateness_seconds` | 正整数 ≤ 2592000（30 天）；`NULL` = 不限 | `NULL` |
+| `overlap_policy` | `queue` / `skip` | `queue` |
+| `max_jitter_seconds` | `0..300` | `0` |
+| `next_run_jitter_seconds` | 本次 `next_run_at` 实际加的抖动秒数（展示 / 审计） | `0` |
+| `resource_locks` | JSON 字符串数组（去重、字典序、≤8 个；名字 `^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`） | `'[]'` |
+
+`cron_run_log` 追加**槽位账**四列（普通轮 = `1 / 0 / NULL / 原槽位`；手动轮 = `0 / 0 / NULL / NULL`）：
+
+- `missed_count` —— 本轮涉及的到期槽位数（含补跑的那一个）
+- `skipped_count` —— 被放弃的槽位数（`catch_up_once` 时 = `missed_count - 1`；`misfire_policy=skip` 放弃 / 窗口外时 = `missed_count`；定时轮 `lock_conflict` 时 = 本轮 `missed_count`）
+- `skip_reason` —— `misfire_catch_up` / `misfire_skip` / `misfire_window_exceeded` / `overlap_skip` / `lock_conflict`
+- `scheduled_for` —— 原定槽位（`cron_jobs.next_run_at` 的旧值）
+
+新表 `cron_resource_locks`：`name` 主键 + `holder`（锁令牌 `lock:<job_id>:<nonce>`）+ `holder_run_id`（拿到 run 后回填）+ `job_id` + `acquired_at` + `expires_at`（epoch 秒，便于原子过期判断）+ `updated_at`；索引 `idx_crlock_holder` / `idx_crlock_expires` / `idx_crlock_job`（索引名避开既有 `idx_crl_job`）。
+
+#### 10.7.2 误点决策（占位**之前**）
+
+`_execute_due_jobs` 对每条到期任务先算 `decide_misfire(job, now, due_at)`（纯函数，不读时钟 / 不碰 DB）：
+
+1. `missed_slots(schedule, due_at, now)` **逐槽回推**到 `≤ now`（**不用除法**：月 / 日 / 5 / 6 段表达式用周期除法会错）；最老槽位就是 `due_at`；超过 `cap=1000` 截断并标 `capped=true`，不无限循环。
+2. `lateness = now - due_at`（最早到期槽的年龄）。
+3. 判定顺序：`max_lateness_seconds` 非空且 `lateness >` 窗口 ⇒ 跳过（`misfire_window_exceeded`，`skipped_count = missed_count`）；`misfire_policy=skip` **且 `missed_count > 1`** ⇒ 跳过（`misfire_skip`，`skipped_count = missed_count`）；否则**补跑一次**（`misfire_catch_up`，`skipped_count = missed_count - 1`）。**`missed_count=1` 是正常按时到期**（`due_at` 含在计数里）—— 不因 `misfire_policy=skip` 跳过，但仍受 `max_lateness_seconds` 窗口约束；`missed_count<=0` 按普通 exec 处理（`skipped_count=0`）。
+
+跳过不占位、不建 `agent_runs`、不扣额度、不投递 —— 由 `_record_skipped_tick` 单事务完成 **CAS 推进 `next_run_at`（带抖动）+ 插一条聚合 `cron_run_log`**（`status='skipped'`、`run_id=NULL`、`outcome_version=1`、产物 / 投递 `not_applicable`）。CAS 未命中 ⇒ 已被别的实例 / 操作推进，不写重复行。**不动** `status` / `run_count` / `fail_count` / `last_result` / `last_error` / `stop_reason`。一次连续错过 N 个槽位只写 1 行（聚合）。
+
+#### 10.7.3 重叠策略（`_claim_job` 失败时）
+
+- `queue`（默认）：`next_run_at` **不动**，下个 tick 再试 —— 与旧实现逐字一致（只在 trace 里留一行，不写 run log，避免每 tick 刷一条）。
+- `skip`：记一条 `overlap_skip`（`missed_count=1 / skipped_count=1`）并推进 `next_run_at`；不建 run、不扣额度。
+
+#### 10.7.4 命名资源锁（`cron/resource_locks.py`）
+
+- **互斥**：`acquire(job_id, names, holder, ttl, now)` 在**单个事务**里按名字**字典序**逐把 `INSERT … ON CONFLICT(name) DO UPDATE … WHERE expires_at <= now`；任一名被活跃持有 ⇒ 抛 `ResourceLockBusy(conflicts=[...])`、**事务回滚（全有或全无）**。排序 + 单事务 ⇒ 不出现交叉半持的死锁与部分持锁。
+- **重启安全**：令牌 + `expires_at` 在 DB，**不靠进程内状态**；持有者被 kill -9 后靠 TTL 过期条件回收（`tick()` 每轮 `cleanup(now)`；`_cleanup_zombies` 释放占位后按 `job_id` 条件清该任务遗留的锁，不误删新持有者）。
+- **TTL** = `max(120, timeout_seconds + 60)`；执行期间随 run 心跳（默认 30s）`renew`；续到的行数 < 应持数量 ⇒ 按 `lease_lost` 走既有取消 / 对账路径，**绝不无声继续并发**。正常结束 / 异常 / 取消都在 `finally` 释放。
+- **获取时机**：占位成功后、`_execute_round` 之前（**先拿锁再建 run**）；建 run 后 `bind_holder(holder, run_id)`。
+- 定时轮撞锁 ⇒ 释放占位、记 `lock_conflict`（`missed_count` = 本轮决策的槽位数、`skipped_count` = 同值 —— catch-up 前已错过 N 槽被拒 ⇒ `N / N`；普通轮 `missed_count=1` ⇒ `1 / 1`）并推进；手动 `run_once` 撞锁 ⇒ 释放占位、抛 `CronResourceLockedError`，#121 工具层映射 `rejected / lock_conflict`（带冲突锁名 / 持有 job，不建 run、不执行）。
+- 跨主机不支持（沿用单 `runtime.db` 语义）。
+
+#### 10.7.5 有界抖动
+
+`jitter_offset(job_id, base_slot, max_jitter)` = `sha256(f"{job_id}:{base_slot}")` 前 4 字节取模 `max_jitter+1` —— **确定性**、同一 job / 槽位可复算（`show` 可复现）；`max_jitter=0` 时恒为 0。`next_run_with_policy(job, base)` = `compute_next_run` 基准槽 + 偏移 → `(next_run_at, jitter_seconds)`；`create_job` / `update_job` / `_finish_job` / 跳过推进 / `dry_run` 的 `next_runs` **全部走它**（默认 0 与旧值逐字相同）。`next_run_jitter_seconds` 落库可查。
+
+#### 10.7.6 受控并发
+
+- 新配置键 `tools.cron.max_concurrent_runs`：`int`，默认 **1**，范围 **1..16**（越界 / 非法回退 1）；每 tick 现读（`reload: live`）。
+- 默认 1 ⇒ 走原串行循环（顺序与错误行为逐字不变）。
+- `>1` ⇒ `asyncio.Semaphore(n)` + `asyncio.gather(return_exceptions=True)`：单条异常只记日志并计 skipped，不影响同批其余任务；`executed` 只计非 skipped；`due` 总数不变。并发路径启动一个 tick 级租约保活任务（每 `max(30, lease.ttl_seconds/3)` 调 `lease.acquire()`），失去租约置 `lease_lost` ⇒ 后续任务不再占位、已在跑的收尾；`finally` 取消保活。锁续期（按 holder 令牌）与调度租约（按进程 owner）是两套。
+- 不新增进程内等待队列、不实现 `replace` 语义。
+
+#### 10.7.7 配置面与可观测性
+
+- 工具 `cron create` / `update` 与 CLI `shepherd cron create` / `update` 新增 `--misfire-policy` / `--max-lateness-seconds`（0 = 不限）/ `--overlap-policy` / `--max-jitter-seconds` / `--resource-locks`（逗号分隔或 JSON 数组；`update` 未给字段保持原值，`0` / `[]` / 空串清空）。非法值返回稳定拒绝码（`misfire_policy_invalid` / `max_lateness_invalid` / `overlap_policy_invalid` / `max_jitter_invalid` / `resource_locks_invalid`）且不落库。
+- `show` / `list` 返回 `effective_policy`（含默认值，永远不是「没配置」）+ `next_run_jitter_seconds`；`show` 另带 `active_locks`（该任务声明的锁名当前被谁持有；只读）。
+- `validate` / `dry_run` 共用 `normalize_policy_fields` 校验，返回 `effective_policy`；「next_runs」按抖动计算。
+- `cron runs` / `list_run_history` 透出 `missed_count` / `skipped_count` / `skip_reason` / `scheduled_for`；skipped 行 `run_state='none'`、`legacy=false`、产物 / 投递 `not_applicable`。
+- `update_job` 对策略字段变更写 `cron_job_audit`（field = 列名，old/new = 规范化值）。
+- 新增 locale 文案：`cron.misfire_policy_invalid` / `cron.overlap_policy_invalid` / `cron.max_lateness_invalid` / `cron.max_jitter_invalid` / `cron.resource_locks_invalid` / `cron.run_once_lock_conflict`（中英并轨）。
+
+#### 10.7.8 默认行为回归清单（不配置任何新字段时必须成立）
+
+- `misfire_policy=catch_up_once` + `max_lateness_seconds=NULL` + `overlap_policy=queue` + 抖动 0 + 无锁 + 并发 1 ⇒ 错过的槽位只补跑一次（被跳过的 N-1 个槽位才开始有记录，此前根本没记）、占位失败仍排下个 tick、`next_run_at` 与旧实现逐字相同。
+- `run_once` 行为、额度、审批、投递与 #121 / #122 逐条不变。
+
+
 
 ---
 
@@ -946,6 +1020,8 @@ _execute_job:
 - `src/shepherd/cron/agent_run_link.py` — cron 执行 ↔ `agent_runs` 的桥（flow.db 连接 / `BEGIN IMMEDIATE` 事务 / 稳定错误码；字段映射与状态机在 `flow/agent_run_lifecycle.py`）
 - `src/shepherd/cron/read_view.py` — cron 日志只读投影（`cron_run_log` → `agent_runs` / `agent_attempts`；只读 flow.db、不放宽 API 权限，见 §6.3）
 - `src/shepherd/cron/run_outcomes.py` — 三阶段状态模型（产物校验/冻结、交付 attempt 状态机、对账、汇总、重试门禁；§10.6）
+- `src/shepherd/cron/policy.py` — 调度策略纯函数（误点槽位回推 / 决策、抖动、策略字段校验与生效策略、锁名规范化；§10.7）
+- `src/shepherd/cron/resource_locks.py` — 命名资源锁（单事务全有或全无获取、TTL 续期、按 holder 释放、过期回收；§10.7.4）
 - `src/shepherd/cron/redact.py` — `redact_secrets()`（历史读面的唯一脱敏出口：凭据模式 + home 路径归一 + 截断 ≤300）
 - `src/shepherd/cron/delegate.py` — 父子同步委派（轮询、超时）
 - `src/shepherd/cron/executor.py` — 执行体分级与归属环境加载；**不再自造执行现场**（改为调 `flow/avatar_wake.py` 的 `wake`，跑完 `deliver`）
@@ -989,6 +1065,15 @@ python3 -m pytest tests/test_cron_preflight.py -q
 # 三阶段状态模型（产物冻结 / attempt 分类 / 对账 / 只重试交付 / 历史读面脱敏 / 迁移 040）
 python3 -m pytest tests/test_cron_run_outcomes.py -q
 
+# 调度策略纯函数（#123）
+python3 -m pytest tests/test_cron_policy.py -q
+
+# 命名资源锁（#123）
+python3 -m pytest tests/test_cron_resource_locks.py -q
+
+# 误点 / 重叠 / 资源锁 / 抖动 / 受控并发（调度器层，#123）
+python3 -m pytest tests/test_cron_scheduler_policies.py -q
+
 # 全量
 python3 -m pytest tests/ -q
 ```
@@ -1013,7 +1098,7 @@ python3 -m pytest tests/ -q
 ## 十五、已知限制
 
 - **精度受检查间隔约束**：默认 60 秒轮询意味着触发有分钟级抖动，不适合秒级精度需求
-- **调度与网关同生命周期**：网关停机期间到期的任务不会补跑（必要时任务需自己实现补偿）。长时间停机后恢复时，对逾期任务的策略是"只补跑一次"而非逐周期补齐
+- **调度与网关同生命周期**：网关停机期间到期的槽位由 `misfire_policy` 决定 —— 默认 `catch_up_once` + 不限迟到窗口 ⇒ 恢复后的首个 tick **只补跑一次**、其余槽位记 `skipped`（`skip_reason='misfire_catch_up'`）；设了 `max_lateness_seconds` 且迟到超出窗口 ⇒ 一次也不补（`misfire_window_exceeded`）；`misfire_policy=skip` ⇒ 放弃全部错过的槽位（`misfire_skip`；仅当 `missed_count > 1`，`missed_count=1` 是正常到期照常执行）。无论哪种，`next_run_at` 都会被推进到未来，不会每 tick 重复跳过（§10.7）
 - **自动暂停需要人来恢复**：设计如此——但如果没有配套的告警，任务可能长期停在 suspended
 - **同步委派会占用调用方**：并发委派多个子任务时，调用方的轮次预算会被显著消耗
 - **智能体参与引入不确定性**：智能体接管的环节越宽，任务的可复现性越弱。这是"部分脚本 + 部分智能体"存在的理由——把不确定性限制在必要的环节内

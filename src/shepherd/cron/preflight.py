@@ -64,6 +64,15 @@ MESSAGE_LIMIT = 300
 #: ``tools.cron.max_runs_limit``（与 cron_tool 同键、同 schema 取值域）。
 CRON_MAX_RUNS_LIMIT_KEY = "tools.cron.max_runs_limit"
 
+#: 策略拒绝码 → 错误条目里的字段名（041 · #123）—— 校验失败时指回具体字段。
+_POLICY_FIELD_BY_CODE = {
+    "misfire_policy_invalid": "misfire_policy",
+    "max_lateness_invalid": "max_lateness_seconds",
+    "overlap_policy_invalid": "overlap_policy",
+    "max_jitter_invalid": "max_jitter_seconds",
+    "resource_locks_invalid": "resource_locks",
+}
+
 #: shell 元字符 —— 出现即视为「无法静态证明」的复合命令（只给 warning，**绝不执行**）。
 _SHELL_META_CHARS = frozenset("|&;<>()$`\\\n")
 
@@ -124,8 +133,19 @@ def _max_runs_limit(owner: str) -> int:
     return raw
 
 
-def _next_runs(schedule: str, count: int = NEXT_RUNS_COUNT) -> list[str]:
-    """按表达式连算接下来 ``count`` 次触发（解析失败 ⇒ 空列表）。"""
+def _next_runs(
+    schedule: str,
+    count: int = NEXT_RUNS_COUNT,
+    *,
+    job_id: str = "",
+    max_jitter: int = 0,
+) -> list[str]:
+    """按表达式连算接下来 ``count`` 次触发（解析失败 ⇒ 空列表）。
+
+    041（#123）：每槽加上**确定性抖动**（``jitter_offset(job_id, 基准槽, max_jitter)``）——
+    ``max_jitter=0`` 时逐字等于旧实现；下一槽的基准仍取**未抖动**槽位（保持槽位对齐）。
+    """
+    from . import policy as _policy
     from . import storage as _storage
     from .scheduler import CronError, compute_next_run
 
@@ -133,12 +153,13 @@ def _next_runs(schedule: str, count: int = NEXT_RUNS_COUNT) -> list[str]:
     base = _storage._now()
     for _ in range(count):
         try:
-            nxt = compute_next_run(schedule, base=base)
+            slot = compute_next_run(schedule, base=base)
         except CronError:
             return []
-        out.append(nxt)
+        offset = _policy.jitter_offset(str(job_id or ""), slot, int(max_jitter or 0))
+        out.append(_policy.shift_slot(slot, offset) if offset else slot)
         try:
-            base = datetime.strptime(nxt, _storage._TS_FMT)
+            base = datetime.strptime(slot, _storage._TS_FMT)
         except (TypeError, ValueError):
             return out
     return out
@@ -288,6 +309,8 @@ def validate_job(job: dict[str, Any], *, caller_owner: str | None = None) -> dic
         "cron_enabled": None,
         "home_exists": False,
         "credentials_loaded": False,
+        # 041（#123）：生效调度策略（show / list / validate / dry_run 永远读它）
+        "effective_policy": {},
     }
 
     # ① 归属环境（owner / profile / home / 凭据 / 技能目录）
@@ -407,7 +430,30 @@ def validate_job(job: dict[str, Any], *, caller_owner: str | None = None) -> dic
         except Exception as exc:  # noqa: BLE001 - CronError 及其它解析错误都按非法处理
             errors.append(_err("schedule_invalid", "schedule", f"调度表达式非法：{exc}"))
     if schedule_ok:
-        resolved["next_runs"] = _next_runs(schedule)
+        # 041（#123）：生效策略（枚举 / 范围 / 锁名先校验）→ ``next_runs`` 含确定性抖动
+        from . import policy as _policy
+
+        try:
+            _policy.normalize_policy_fields(
+                misfire_policy=data.get("misfire_policy"),
+                max_lateness_seconds=data.get("max_lateness_seconds"),
+                overlap_policy=data.get("overlap_policy"),
+                max_jitter_seconds=data.get("max_jitter_seconds"),
+                resource_locks=(
+                    data.get("resource_locks")
+                    if data.get("resource_locks") not in (None, "") else None
+                ),
+            )
+        except _policy.PolicyError as exc:
+            field = _POLICY_FIELD_BY_CODE.get(exc.code, "misfire_policy")
+            errors.append(_err(exc.code, field, str(exc)))
+        effective = _policy.effective_policy(data)
+        resolved["effective_policy"] = effective
+        resolved["next_runs"] = _next_runs(
+            schedule,
+            job_id=str(data.get("id") or ""),
+            max_jitter=int(effective.get("max_jitter_seconds") or 0),
+        )
 
     # ④ 技能名解析（只报技能名，不带路径）
     skill_dirs = list(owner_env.skill_dirs) if owner_env is not None else []

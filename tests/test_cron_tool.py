@@ -31,6 +31,7 @@ import yaml
 
 from shepherd.approval.engine import ApprovalEngine
 from shepherd.cron import executor as _executor
+from shepherd.cron import resource_locks as RL
 from shepherd.cron import scheduler as S
 from shepherd.migration_runner import MigrationRunner
 from shepherd.security.self_guard import check_command
@@ -930,3 +931,196 @@ class TestUntilBoundaries:
         out = await _call(action="update", job_id=created["job"]["job_id"], clear_until=True)
         assert out["status"] == "rejected"
         assert out["error"] == "until_clear_denied"
+
+
+# ── 边界 9：调度策略（#123）—— 配置面 / 可观测性 ──────────────
+
+class TestPolicySurface:
+
+    @staticmethod
+    def _ensure_owner_home() -> None:
+        """预检要求归属 home 存在（脚本段 HOME 的落点）。"""
+        pdir = Path(os.environ["SHEPHERD_HOME"]) / "profiles" / CALLER
+        (pdir / "home").mkdir(parents=True, exist_ok=True)
+
+    async def _create(self, **kw) -> dict:
+        params = dict(
+            action="create", name="policy job", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=5,
+        )
+        params.update(kw)
+        return await _call(**params)
+
+    async def test_create_defaults_to_legacy_policy(self):
+        out = await self._create()
+        assert out["status"] == "created", out
+        eff = out["job"]["effective_policy"]
+        assert eff["misfire_policy"] == "catch_up_once"
+        assert eff["max_lateness_seconds"] is None
+        assert eff["overlap_policy"] == "queue"
+        assert eff["max_jitter_seconds"] == 0
+        assert eff["resource_locks"] == []
+        assert out["job"]["next_run_jitter_seconds"] == 0
+        row = _jobs()[0]
+        assert row["misfire_policy"] == "catch_up_once"
+        assert row["overlap_policy"] == "queue"
+        assert row["max_lateness_seconds"] is None
+        assert row["max_jitter_seconds"] == 0
+        assert row["resource_locks"] == "[]"
+
+    async def test_create_persists_policy_fields(self):
+        out = await self._create(
+            misfire_policy="skip",
+            max_lateness_seconds=300,
+            overlap_policy="skip",
+            max_jitter_seconds=30,
+            resource_locks="gpu, db ,gpu",
+        )
+        assert out["status"] == "created", out
+        row = _jobs()[0]
+        assert row["misfire_policy"] == "skip"
+        assert row["max_lateness_seconds"] == 300
+        assert row["overlap_policy"] == "skip"
+        assert row["max_jitter_seconds"] == 30
+        assert row["resource_locks"] == '["db", "gpu"]'
+        assert 0 <= row["next_run_jitter_seconds"] <= 30
+
+        eff = out["job"]["effective_policy"]
+        assert eff["resource_locks"] == ["db", "gpu"]
+        assert eff["max_jitter_seconds"] == 30
+        assert out["job"]["next_run_jitter_seconds"] == row["next_run_jitter_seconds"]
+
+    async def test_create_rejects_invalid_policy_without_persisting(self):
+        out = await self._create(misfire_policy="catchup")
+        assert out["status"] == "rejected"
+        assert out["error"] == "misfire_policy_invalid"
+        assert _jobs() == []
+
+        out = await self._create(overlap_policy="replace")
+        assert out["error"] == "overlap_policy_invalid"
+        assert _jobs() == []
+
+        out = await self._create(max_jitter_seconds=9999)
+        assert out["error"] == "max_jitter_invalid"
+        assert _jobs() == []
+
+        out = await self._create(max_lateness_seconds=99999999)
+        assert out["error"] == "max_lateness_invalid"
+        assert _jobs() == []
+
+        out = await self._create(resource_locks="bad name")
+        assert out["error"] == "resource_locks_invalid"
+        assert _jobs() == []
+
+    async def test_show_reports_effective_policy_and_active_locks(self):
+        out = await self._create(resource_locks="gpu")
+        job_id = out["job"]["job_id"]
+
+        shown = await _call(action="show", job_id=job_id)
+        assert shown["status"] == "ok"
+        job = shown["job"]
+        assert job["effective_policy"]["resource_locks"] == ["gpu"]
+        assert job["effective_policy"]["misfire_policy"] == "catch_up_once"
+        assert job["next_run_jitter_seconds"] == 0
+        assert job["active_locks"] == []
+
+        RL.acquire("other-job", ["gpu"], "lock:other:1", 300)
+        shown = await _call(action="show", job_id=job_id)
+        locks = shown["job"]["active_locks"]
+        assert [lk["name"] for lk in locks] == ["gpu"]
+        assert locks[0]["job_id"] == "other-job"
+        assert locks[0]["expires_at"] > 0
+
+    async def test_list_includes_effective_policy_and_jitter(self):
+        await self._create(max_jitter_seconds=20)
+        out = await _call(action="list")
+        assert out["status"] == "ok" and out["count"] == 1
+        job = out["jobs"][0]
+        assert job["effective_policy"]["max_jitter_seconds"] == 20
+        assert job["effective_policy"]["overlap_policy"] == "queue"
+        assert 0 <= job["next_run_jitter_seconds"] <= 20
+
+    async def test_update_policy_fields_is_audited(self):
+        out = await self._create()
+        job_id = out["job"]["job_id"]
+        before_count = len(_audit())
+
+        upd = await _call(
+            action="update", job_id=job_id,
+            misfire_policy="skip", max_jitter_seconds=15, resource_locks="db",
+        )
+        assert upd["status"] == "updated", upd
+        row = [j for j in _jobs() if j["id"] == job_id][0]
+        assert row["misfire_policy"] == "skip"
+        assert row["max_jitter_seconds"] == 15
+        assert row["resource_locks"] == '["db"]'
+        assert row["overlap_policy"] == "queue"       # 未给出的字段保持原值
+        assert row["max_lateness_seconds"] is None
+
+        audited = {(a["field"], a["new_value"]) for a in _audit()[before_count:]}
+        assert ("misfire_policy", "skip") in audited
+        assert ("max_jitter_seconds", "15") in audited
+        assert ("resource_locks", '["db"]') in audited
+
+    async def test_update_can_clear_policy_fields(self):
+        out = await self._create(max_lateness_seconds=120, resource_locks="gpu,db")
+        job_id = out["job"]["job_id"]
+        upd = await _call(
+            action="update", job_id=job_id, max_lateness_seconds=0, resource_locks="[]",
+        )
+        assert upd["status"] == "updated", upd
+        row = [j for j in _jobs() if j["id"] == job_id][0]
+        assert row["max_lateness_seconds"] is None
+        assert row["resource_locks"] == "[]"
+
+    async def test_update_rejects_invalid_policy_value(self):
+        out = await self._create()
+        job_id = out["job"]["job_id"]
+        upd = await _call(action="update", job_id=job_id, overlap_policy="replace")
+        assert upd["status"] == "rejected"
+        assert upd["error"] == "overlap_policy_invalid"
+        row = [j for j in _jobs() if j["id"] == job_id][0]
+        assert row["overlap_policy"] == "queue"
+
+    async def test_validate_draft_reports_policy_and_jittered_next_runs(self):
+        self._ensure_owner_home()
+        out = await _call(
+            action="validate", name="draft", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=5, misfire_policy="skip", max_jitter_seconds=45,
+            resource_locks="gpu",
+        )
+        assert out["status"] == "ok" and out["valid"] is True, out.get("errors")
+        eff = out["resolved"]["effective_policy"]
+        assert eff["misfire_policy"] == "skip"
+        assert eff["max_jitter_seconds"] == 45
+        assert eff["resource_locks"] == ["gpu"]
+        assert len(out["resolved"]["next_runs"]) == 3
+
+    async def test_validate_rejects_invalid_policy_field(self):
+        self._ensure_owner_home()
+        out = await _call(
+            action="validate", name="draft", schedule=CONTRACT, job_type="script",
+            command="echo hi", max_runs=5, misfire_policy="nope",
+        )
+        assert out["status"] == "ok"
+        assert out["valid"] is False
+        codes = [e["code"] for e in out["errors"]]
+        assert "misfire_policy_invalid" in codes
+
+    async def test_validate_existing_job_exposes_effective_policy(self):
+        self._ensure_owner_home()
+        out = await self._create(overlap_policy="skip")
+        job_id = out["job"]["job_id"]
+        res = await _call(action="validate", job_id=job_id)
+        assert res["valid"] is True, res.get("errors")
+        assert res["resolved"]["effective_policy"]["overlap_policy"] == "skip"
+
+    async def test_dry_run_plan_includes_effective_policy(self):
+        out = await self._create(max_jitter_seconds=30, resource_locks="db")
+        job_id = out["job"]["job_id"]
+        res = await _call(action="dry_run", job_id=job_id)
+        assert res["status"] == "ok" and res["dry_run"] is True
+        plan = res["plan"]
+        assert plan["effective_policy"]["max_jitter_seconds"] == 30
+        assert plan["effective_policy"]["resource_locks"] == ["db"]
+        assert len(plan["next_runs"]) == 3

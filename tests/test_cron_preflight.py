@@ -32,6 +32,7 @@ from shepherd.approval.engine import ApprovalEngine
 from shepherd.cron import agent_run_link as LINK
 from shepherd.cron import executor as _executor
 from shepherd.cron import preflight as P
+from shepherd.cron import resource_locks as RL
 from shepherd.cron import scheduler as S
 from shepherd.migration_runner import MigrationRunner
 from shepherd.security.self_guard import check_command
@@ -737,3 +738,47 @@ class TestSelfGuardCronBypass:
     ])
     def test_narrative_forms_not_flagged(self, cmd):
         assert check_command(cmd).blocked is False
+
+
+# ── 7. run_once 撞命名资源锁（041 · #123）────────────────────
+
+class TestRunOnceLockConflict:
+
+    async def test_lock_conflict_maps_to_rejected_without_run(self, approval):
+        """#121 工具层映射：锁冲突 ⇒ rejected / lock_conflict（带锁名，不建 run）。"""
+        _direct_job("job-lock", resource_locks="gpu")
+        RL.acquire("other-job", ["gpu"], "lock:other:1", 300)
+
+        task = asyncio.create_task(
+            _call(action="run_once", job_id="job-lock", request_id=VALID_RID)
+        )
+        approval_id = await _wait_card(approval.adapter)
+        await approval.engine.resolve(approval_id, "approve", decided_by="ou")
+        out = await task
+
+        assert out["status"] == "rejected"
+        assert out["error"] == "lock_conflict"
+        assert "gpu" in out["message"]
+        assert [c["name"] for c in out["conflicts"]] == ["gpu"]
+        assert out["conflicts"][0]["job_id"] == "other-job"
+        assert _run_log("job-lock") == []
+        assert _agent_runs() == []
+        row = [j for j in _jobs() if j["id"] == "job-lock"][0]
+        assert row["running_since"] is None
+        assert row["run_count"] == 0
+        assert row["next_run_at"] is not None
+
+    async def test_lock_conflict_does_not_consume_other_jobs_lock(self, approval):
+        _direct_job("job-lock2", resource_locks=["gpu", "db"])
+        RL.acquire("other-job", ["gpu"], "lock:other:1", 300)
+
+        task = asyncio.create_task(
+            _call(action="run_once", job_id="job-lock2", request_id=VALID_RID)
+        )
+        approval_id = await _wait_card(approval.adapter)
+        await approval.engine.resolve(approval_id, "approve", decided_by="ou")
+        out = await task
+        assert out["error"] == "lock_conflict"
+        # 全有或全无：db 没有被本次请求拿走
+        assert RL.active_for(["db", "gpu"])[0]["name"] == "gpu"
+        assert RL.active_for_job("job-lock2") == []
