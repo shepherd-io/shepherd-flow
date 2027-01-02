@@ -1072,9 +1072,17 @@ _SQLITE3_ARG_OPTIONS = frozenset(
 # ``grep "shepherd cron create" docs/`` 这类只读/叙述形态**不拦**。
 # 已知残留 · Known gap: ``python -c`` 内拼接调用、heredoc 注入（与 sqlite3 直连写
 # 检测的残留同类，后续加固方向）。
-_CRON_BYPASS_ACTIONS = frozenset({"create", "update", "remove", "renew", "revoke"})
+_CRON_BYPASS_ACTIONS = frozenset(
+    {
+        "create", "update", "remove", "renew", "revoke",
+        # #121：会触发真实副作用的 CLI 动作 —— 让它们只能走工具审批，不能从 terminal 绕过
+        "run-once", "delivery-retry", "delivery-reconcile",
+    }
+)
 _CRON_BYPASS_DEPTH = 3
-_CRON_SHAPE_ANYWHERE = re.compile(r"\bshepherd\s+cron\s+(?:create|update|remove|renew|revoke)\b")
+_CRON_SHAPE_ANYWHERE = re.compile(
+    r"\bshepherd\s+cron\s+(?:create|update|remove|renew|revoke|run-once|delivery-retry|delivery-reconcile)\b"
+)
 _SHELL_VERBS = frozenset({"bash", "sh", "zsh", "dash"})
 
 

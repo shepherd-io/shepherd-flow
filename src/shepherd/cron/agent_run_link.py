@@ -212,8 +212,14 @@ def create_run(
     trigger_kind: str,
     run_marker: str,
     now_ms: int | None = None,
+    request_id: str = "",
 ) -> dict[str, Any]:
-    """创建 cron run（``kind=cron`` / ``status=queued``）；返回 run 投影。"""
+    """创建 cron run（``kind=cron`` / ``status=queued``）；返回 run 投影。
+
+    ``request_id`` 非空时按 ``(owner_uid=cron:<job_id>, request_id)`` 幂等（复用
+    ``lifecycle.create_cron_run`` 已有判据）—— 投影里带 ``created``：
+    ``False`` = 命中既有 run（**本次没有新建**，调用方不得重复执行）。
+    """
     stamp = int(now_ms if now_ms is not None else guard.now_ms())
     with _flow_tx() as conn:
         outcome = lifecycle.create_cron_run(
@@ -223,8 +229,38 @@ def create_run(
             trigger_kind=trigger_kind,
             run_marker=run_marker,
             now_ms=stamp,
+            request_id=request_id,
         )
-    return dict(outcome["run"])
+    return {**dict(outcome["run"]), "created": bool(outcome.get("created", True))}
+
+
+def find_run_by_request_id(
+    *,
+    job_id: str,
+    request_id: str,
+) -> dict[str, Any] | None:
+    """只读幂等预查：该 owner 下同 ``request_id`` 的既有 run（无则 ``None``）。
+
+    **不建库、不 DDL、不占位**：flow.db 不存在 / 缺 ``agent_runs`` 表 / schema 不支持
+    ⇒ 一律 ``None``（没有可复用的 run，由随后的创建路径按自己的失败语义处理）。
+    """
+    rid = str(request_id or "").strip()
+    jid = str(job_id or "").strip()
+    if not rid or not jid:
+        return None
+    try:
+        uid = lifecycle.cron_owner_uid(jid)
+    except Exception:  # noqa: BLE001 - job_id 非法由调用方先行校验
+        return None
+    found: dict[str, Any] | None = None
+    try:
+        with _flow_tx(_open_existing_flow_connection) as conn:
+            # 判定口径与 lifecycle.create_cron_run 的幂等判据同一处（不另写一份 SQL）
+            run = lifecycle._find_by_request_id(conn, uid, rid)  # noqa: SLF001
+            found = dict(run) if run is not None else None
+    except Exception:  # noqa: BLE001 - 预查不可用（缺库 / 旧 schema / 锁）⇒ 视为无既有 run
+        return None
+    return found
 
 
 def claim_run(

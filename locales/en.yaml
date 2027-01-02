@@ -418,6 +418,7 @@ approval:
     story_archive: "Archive story"
     cron_remove: "Delete scheduled job"
     cron_renew: "Renew scheduled job (more runs / persistent schedule)"
+    cron_run_once: "Run scheduled job once now"
     cron_create_cross_owner: "Create scheduled job for another owner"
     self_process: "Stop a process"
   # Generic card title: subject · object (object = first segment of target, <=60 chars)
@@ -726,6 +727,24 @@ cron:
   cross_owner_rejected: "User rejected the cross-owner registration request; no job created (owner {owner})."
   cross_owner_timeout: "Cross-owner registration approval timed out; no job created (owner {owner})."
   cross_owner_card_reason: "Agent {caller} asks to register scheduled job \"{name}\" owned by {owner} — that places recurring execution rights under another profile's name (beyond the caller's own boundary) and needs your approval."
+  # preflight / dry_run / run_once (#121)
+  validate_ok: "Preflight passed: no blocking problems ({warnings} warnings)"
+  validate_invalid: "Preflight failed: {errors} blocking problem(s), {warnings} warning(s)"
+  job_id_or_draft: "validate takes either a job id (registered job) or create-style draft fields — not both"
+  validate_requires_job_or_draft: "validate needs a job id or draft fields (same names as create)"
+  dry_run_ok: "Static execution plan for job {job_id} (dry_run: plan only, nothing runs, no model call)"
+  run_once_recursion_denied: "Denied: this agent run was launched by cron job {job_id}; a cron-launched run may not trigger manual execution (recursion guard)"
+  run_once_invalid_request_id: "Invalid request id: {request_id} (format [A-Za-z0-9][A-Za-z0-9._-]{7,63}, 8–64 chars)"
+  run_once_preflight_failed: "Job {job_id} failed preflight ({errors} blocking problem(s)): no approval card sent, nothing executed"
+  run_once_approval_unavailable: "Approval channel unavailable: job {job_id} was not executed"
+  run_once_duplicate_pending: "Job {job_id} already has a pending run-once approval request; do not send it twice."
+  run_once_rejected: "The user declined the run-once request; job {job_id} was not executed."
+  run_once_timeout: "Approval timed out; job {job_id} was not executed."
+  run_once_job_running: "Job {job_id} is already running (a round is in flight); manual execution cannot overlap"
+  run_once_done: "Job {job_id} ran once manually (run {run_id}); schedule and quota unchanged"
+  run_once_failed: "Manual run of job {job_id} did not succeed (run {run_id}); schedule and quota unchanged"
+  run_once_deduplicated: "Request already handled (idempotent hit): returned existing run {run_id}, no re-execution"
+  run_once_in_progress: "The run for this request is still in progress (job {job_id}); no re-execution"
 # Flute protocol negotiation alerts
 flute:
   negotiation:

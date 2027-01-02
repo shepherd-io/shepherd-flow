@@ -777,14 +777,19 @@ class TestSurface:
         assert out["error"] == "invalid_action"
 
     def test_no_run_once_steps_or_diagnostics(self):
-        assert "run-once" not in C.ACTIONS
+        # #121：run_once 已进入工具通道（受控：递归门禁 + preflight + P0 审批 + 幂等）；
+        # 仍只在命令行通道的能力：steps（静态编排）与 audit（审计读面）。
+        assert "run-once" not in C.ACTIONS       # 连字符形态不是动作名（动作名用下划线）
         props = C.CRON_TOOL_DEF["input_schema"]["properties"]
         assert "steps" not in props
         # ``owner`` 是可选参数（边界 8 / #173：跨归属需人类审批），身份参数仍不可伪造
         assert "created_by" not in props
         assert "changed_by" not in props
         assert sorted(C.ACTIONS) == sorted(
-            ["list", "show", "create", "update", "enable", "disable", "remove", "renew"]
+            [
+                "list", "show", "create", "update", "enable", "disable", "remove", "renew",
+                "validate", "dry_run", "run_once",
+            ]
         )
 
     async def test_locale_switch_changes_message_language(self):

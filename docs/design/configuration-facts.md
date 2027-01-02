@@ -6,7 +6,7 @@
 
 ## 摘要
 
-- 扫描文件: 401（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
+- 扫描文件: 402（`src/shepherd/**/*.py`，不含 `profile_cli/`——展示层不是消费者）
 - 登记键: 171（有消费者 161 / 死键 10）
 - 判据: 某键没有读取点、也不在「块级变量键」的读取范围内 ⇒ 死键；豁免命名空间（`providers.*` / `profile.*` / `deployment.<platform>.*` / `custom.*` / `x-*` / `mcp.servers.*`）按动态键查找，扫描看不见消费者 ⇒ **不判死**
 
@@ -41,7 +41,7 @@
 | `deployment.automation.enabled` | bool | true | src/shepherd/flow/automation_doctor.py:180, src/shepherd/flow/automation_runner.py:1067 | startup | human | gateway 内事件自动化 runner 开关（缺省开）；flow/automation_runner.py::start_automation_runner 启动期读（后台守护线程随网关进程生灭） |
 | `deployment.automation.mode` | str | embedded | src/shepherd/flow/automation_doctor.py:191, src/shepherd/flow/automation_runner.py:1069 | startup | human | runner 宿主：embedded=网关内嵌线程 / standalone=shepherd automation run 常驻进程；两种模式共用同一 lease，standalone 下网关不起内嵌线程 |
 | `deployment.automation.poll_interval` | float | 2.0 | src/shepherd/flow/automation_doctor.py:206, src/shepherd/flow/automation_runner.py:1071 | startup | human | runner 轮询间隔秒（缺省 2.0）；start_automation_runner 启动期读 |
-| `deployment.cron_enabled` | bool | true | src/shepherd/cron/scheduler.py:2654 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
+| `deployment.cron_enabled` | bool | true | src/shepherd/cron/preflight.py:337, src/shepherd/cron/scheduler.py:2765 | startup | human | cron/scheduler.py::start_cron_scheduler 启动期读 |
 | `deployment.flute.flute_token` | str | — | — | startup | none | 已弃用：明文令牌入库会随备份 / git diff / cat profile.yaml 外泄；读兼容仍然生效（__init__.py::_resolve_flute_token 命中时打一次性 deprecation 警告到 journal），迁移路径 = 把值搬进 profile.env 后删本键；任何身份都不许 set。🔴 用 replaced_by 而不是 alias_of：两者**值语义不同**（明文令牌 vs 变量名），照抄 alias_of 会让读面把明文当成引用键的值来报 |
 | `deployment.flute.flute_token_env` | str | — | — | startup | human | 牧笛令牌的**引用**（只写变量名，值在 profiles/<id>/profile.env 600，unit 的 EnvironmentFile 已加载）；plugins/platforms/flute/__init__.py::_resolve_flute_token 在网关**导入期**解析 ⇒ 改完要重启；变量名非法 / 变量缺失 ⇒ 启动期硬失败（不回落运行期自动登记） |
 | `deployment.gateway_mode` | str | shared | src/shepherd/config_validator.py:556, src/shepherd/config_validator.py:597, src/shepherd/profile_files.py:270 | startup | human | 启动期读（决定部署形态） |
@@ -173,7 +173,7 @@
 | `security.command_allowlist` | list | [] | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `security.dangerous_tools_require_approval` | bool | true | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
 | `security.tool_safety_level` | str | standard | **—（无消费者）** | never | human | 本仓 grep 零命中（该死键待 DEAD_CONFIG 基线） |
-| `tools.cron.max_runs_limit` | int | 60 | src/shepherd/tools/cron_tool.py:257 | live | human | Agent 侧 cron 工具的 max_runs 硬上限（边界 4）；tools/cron_tool.py::max_runs_limit 每次现读 loader（不缓存）⇒ 改 profile.yaml 即生效 |
+| `tools.cron.max_runs_limit` | int | 60 | src/shepherd/cron/preflight.py:119, src/shepherd/tools/cron_tool.py:284 | live | human | Agent 侧 cron 工具的 max_runs 硬上限（边界 4）；tools/cron_tool.py::max_runs_limit 每次现读 loader（不缓存）⇒ 改 profile.yaml 即生效 |
 | `tools.file_read.direct_max_bytes` | int | 102400 | （块级变量键动态读取，无精确行号） | live | human | tools/read_file.py::_read_limits 每次现读 loader（不缓存） |
 | `tools.file_read.direct_max_chars` | int | 100000 | （块级变量键动态读取，无精确行号） | live | human | 同上 |
 | `tools.file_read.range_default_limit` | int | 500 | （块级变量键动态读取，无精确行号） | live | human | 同上 |
