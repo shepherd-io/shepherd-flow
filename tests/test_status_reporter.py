@@ -2285,6 +2285,79 @@ class TestToolGroupFlushPolicy:
         assert "工具组封组" not in capsys.readouterr().out
 
 
+class TestSubagentToolLabels:
+    """``subagent``（智能体工具）的图标 / 中英词 / 五动作渲染行（#632）.
+
+    缺 ``tool.action.subagent.*`` 时这一族的播报行回落成裸参数
+    （``🤝 子智能体: reviewer``）⇒ 看不出在做什么、也分不清哪个动作。
+    判据与 ``TestMemoryChannelToolLabels`` 同源：图标存在且不与人撞车、
+    中英词齐、**真实渲染行**逐字可判别。
+    """
+
+    ICON = "🤖"
+    ZH = {
+        "spawn": "派发 reviewer",
+        "wait": "等待 run_ab12cd34",
+        "result": "查看结果 run_ab12cd34",
+        "cancel": "取消 run_ab12cd34",
+        "list": "查看列表",
+    }
+    EN = {
+        "spawn": "spawn reviewer",
+        "wait": "wait for run_ab12cd34",
+        "result": "view result run_ab12cd34",
+        "cancel": "cancel run_ab12cd34",
+        "list": "list agents",
+    }
+
+    @staticmethod
+    def _args(action: str) -> dict:
+        if action == "spawn":
+            return {"action": "spawn", "route": "reviewer"}
+        if action == "list":
+            return {"action": "list"}
+        return {"action": action, "run_id": "run_ab12cd34"}
+
+    def test_icon_registered_and_not_shared(self):
+        # 旧图标 🤝 与 delegate_task 共用 ⇒ 两行播报分不清是哪个工具
+        assert TOOL_ICONS.get("subagent") == self.ICON
+        sharers = sorted(t for t, i in TOOL_ICONS.items() if i == self.ICON and t != "subagent")
+        assert sharers == [], f"subagent 的 {self.ICON} 与 {sharers} 撞车"
+
+    def test_no_action_level_icons(self):
+        # 图标口径：动作级只登记查看类例外 —— subagent 不登记 ⇒ 五动作回落 🤖
+        assert "subagent" not in TOOL_ACTION_ICONS
+
+    def test_rendered_lines_zh_and_en(self):
+        for lang, expected, label in (
+            ("zh", self.ZH, "智能体"),
+            ("en", self.EN, "subagent"),
+        ):
+            stream = io.StringIO()
+            r = CLIStatusReporter(lang, enabled=True, stream=stream)
+            for action, text in expected.items():
+                r.tool_called("subagent", self._args(action))
+                assert r.tool_digest_line("subagent", self._args(action)) == (
+                    f"{self.ICON} {label}: {text}"
+                ), (lang, action)
+            out = stream.getvalue()
+            for action, text in expected.items():
+                assert f"{self.ICON} {label}: {text}" in out, (lang, action)
+            if lang == "zh":
+                assert "子" not in out, out
+
+    def test_zh_wording_drops_legacy_zi(self):
+        zh = LocaleManager("zh")
+        assert zh.t("tool.label.subagent") == "智能体"
+        for action in ("spawn", "wait", "result", "cancel", "list"):
+            assert "子" not in zh.t(f"tool.action.subagent.{action}"), action
+
+    def test_missing_route_falls_back_without_dangling_colon(self):
+        # spawn 缺 route ⇒ 模板缺必填占位符 ⇒ 回落通用扫描，只剩 label（不留悬空冒号）
+        r = CLIStatusReporter("zh", enabled=True, stream=io.StringIO())
+        assert r.tool_digest_line("subagent", {"action": "spawn"}) == f"{self.ICON} 智能体"
+
+
 # ═══════════════════════════════════════════════════════
 # 记忆通道两个工具的展示层补齐（remember / session_search）
 # ═══════════════════════════════════════════════════════

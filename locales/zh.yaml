@@ -169,7 +169,7 @@ tool:
     session_search: "查会话"
     workspace: "工作区"
     knowledge: "知识库"
-    subagent: "子智能体"
+    subagent: "智能体"
   label_plain:                           # 无图标 label（审批工具用）· icon-free labels for approval tools
     story_delete: "需求"
     story_archive: "归档需求"
@@ -266,6 +266,15 @@ tool:
       show: "查看 {ref:最新提交}"
       branch_list: "查看分支"
       rev_parse: "解析 {ref:最新提交}"
+    # 智能体工具（#632）：五动作各一条 —— 缺键曾让每次调用刷 4 条 missing key 告警。
+    # 短名已说「智能体」⇒ 模板不重复名词；称谓统一用「智能体」（旧称不再出现）。
+    # 除静态的 list 外都带对象（§2.8.3 工具行的可判别性：同动作不同参数必须可区分）。
+    subagent:                        # 单工具多动作（按 args[action] 分支）· multi-action tool
+      spawn: "派发 {route}"
+      wait: "等待 {run_id}"
+      result: "查看结果 {run_id}"
+      cancel: "取消 {run_id}"
+      list: "查看列表"
   arg_list_count: "{n} 项"                # list 参数摘要 · list arg summary
   # 参数取值的语义词 · semantic words for argument values (docs/design/ack-and-status.md §2.8.3):
   # 人类读的是意图，不是字段名 ⇒ 技术值先查这张表，未登记才按原值显示。
