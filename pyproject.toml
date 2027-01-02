@@ -33,7 +33,7 @@ dependencies = [
     # MCP Client 是智能体必备能力（不是 optional extra）：核心依赖，SDK 延迟导入。
     # 版本钉死：客户端行为（协议版本协商 / 传输 / 静态类型）随 SDK 大版本漂移。
     # 设计：docs/design/mcp-client.md
-    "mcp==2.0.0",
+    "mcp==2.4.1",
 ]
 
 [project.scripts]
