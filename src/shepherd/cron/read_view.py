@@ -28,6 +28,11 @@ from shepherd.flow import _sqlite_guard as guard
 from shepherd.paths import get_flow_db_path
 
 from . import storage as _storage
+from . import run_outcomes as _outcomes
+from .redact import redact_secrets
+
+#: 旧行 / 无需交付时的「不适用」字面量（与 run_outcomes 词表一致）
+_OUTCOME_NOT_APPLICABLE = _outcomes.ARTIFACT_NOT_APPLICABLE
 
 # ── 投影取值（稳定字符串；CLI / 测试按字面量引用）───────────────────────────
 
@@ -221,7 +226,12 @@ def list_run_view(
     records = _storage.list_run_records(
         job_id=job_id, trigger_kind=trigger_kind, limit=limit
     )
-    return project_run_records(records, flow_db_path=flow_db_path)
+    projected = project_run_records(records, flow_db_path=flow_db_path)
+    # 三阶段状态（#122）：旧行由 outcome_fields 标 legacy + not_applicable
+    for row in projected:
+        # 读面必须过脱敏：直接 update（不能 setdefault，否则原始摘要会漏出去）
+        row.update(outcome_fields(row))
+    return projected
 
 
 def latest_run_view(
@@ -232,6 +242,144 @@ def latest_run_view(
     return project_run_records(records, flow_db_path=flow_db_path)
 
 
+# ── 运行历史读面（#122 · owner-scoped + 游标分页 + 脱敏）──────────────
+
+
+def outcome_fields(record: dict[str, Any]) -> dict[str, Any]:
+    """把一条 ``cron_run_log`` 行投影成「三阶段状态」读面字段（旧行标 ``legacy``）。
+
+    旧行（``outcome_version=0``）**固定**读出 ``legacy=True`` + 产物/投递均
+    ``not_applicable`` —— **绝不**从 ``status=ok`` 推断「已交付」。这是 design
+    写死的口径：迁移前的历史没有产物/投递事实，推断等于编造。
+    """
+    legacy = int(record.get("outcome_version") or 0) <= 0
+    artifact_status = (
+        _OUTCOME_NOT_APPLICABLE if legacy else str(record.get("artifact_status") or _OUTCOME_NOT_APPLICABLE)
+    )
+    delivery_status = (
+        _OUTCOME_NOT_APPLICABLE if legacy else str(record.get("delivery_status") or _OUTCOME_NOT_APPLICABLE)
+    )
+    return {
+        "legacy": legacy,
+        "artifact_status": artifact_status,
+        "artifact_verified_at": None if legacy else record.get("artifact_verified_at"),
+        "delivery_status": delivery_status,
+        "delivery_updated_at": None if legacy else record.get("delivery_updated_at"),
+        "delivery_error_code": None if legacy else record.get("delivery_error_code"),
+        "delivery_error_summary": (
+            None if legacy else (
+                redact_secrets(record.get("delivery_error_summary"), 300)
+                if record.get("delivery_error_summary") else None
+            )
+        ),
+    }
+
+
+def _attempt_summary(row: dict[str, Any]) -> dict[str, Any]:
+    """读面上的 attempt 摘要（不返回正文/凭据）。"""
+    return {
+        "id": row.get("id"),
+        "attempt_no": row.get("attempt_no"),
+        "target": row.get("target"),
+        "channel": row.get("channel"),
+        "status": row.get("status"),
+        "effective_status": row.get("effective_status"),
+        "provider_message_id": row.get("provider_message_id"),
+        "error_code": row.get("error_code"),
+        "error_summary": (
+            redact_secrets(row.get("error_summary"), 300) if row.get("error_summary") else None
+        ),
+        "created_at": row.get("created_at"),
+        "reconcile_outcome": row.get("reconcile_outcome"),
+        "reconciled_at": row.get("reconciled_at"),
+    }
+
+
+def list_run_history(
+    owner: str,
+    *,
+    job_id: str | None = None,
+    before_id: int | None = None,
+    limit: int = 20,
+    flow_db_path: str | None = None,
+) -> dict[str, Any]:
+    """owner-scoped 运行历史（``id DESC`` 游标分页）—— CLI ``cron runs --owner`` 用。
+
+    ``owner`` **必填**：只返回 ``cron_run_log.owner`` 命中的轮次；旧行（``owner`` 为
+    NULL/空）回退 ``cron_jobs.owner``。跨 owner 的轮次一律不返回。
+
+    不返回 ``output`` 全文、不返回 ``snapshot_json``、不返回凭据；错误摘要统一过
+    :func:`shepherd.cron.redact.redact_secrets` 并截断到 300 字符。
+
+    Returns:
+        ``{"owner", "items", "has_more", "next_before_id", "limit"}``
+    """
+    who = str(owner or "").strip()
+    if not who:
+        raise _storage.CronError("owner 必填 · owner is required")
+    size = max(1, int(limit or 20))
+    _storage.ensure_schema()
+
+    where = ["COALESCE(NULLIF(r.owner, ''), j.owner, '') = ?"]
+    params: list[Any] = [who]
+    if job_id:
+        where.append("r.job_id = ?")
+        params.append(str(job_id))
+    if before_id is not None:
+        where.append("r.id < ?")
+        params.append(int(before_id))
+    sql = (
+        "SELECT r.*, j.name AS job_name, j.owner AS job_owner, a.digest AS artifact_digest, "
+        "a.kind AS artifact_kind "
+        "FROM cron_run_log r LEFT JOIN cron_jobs j ON j.id = r.job_id "
+        "LEFT JOIN cron_run_artifacts a ON a.run_id = r.run_id "
+        f"WHERE {' AND '.join(where)} ORDER BY r.id DESC LIMIT ?"
+    )
+    params.append(size + 1)
+    conn = _storage._connect()
+    try:
+        rows = [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
+    finally:
+        conn.close()
+
+    has_more = len(rows) > size
+    rows = rows[:size]
+    projected = project_run_records(rows, flow_db_path=flow_db_path)
+
+    items: list[dict[str, Any]] = []
+    for row in projected:
+        run_id = str(row.get("run_id") or "")
+        item: dict[str, Any] = {
+            "id": row.get("id"),
+            "run_id": row.get("run_id"),
+            "job_id": row.get("job_id"),
+            "job_name": row.get("job_name"),
+            "owner": row.get("owner") or row.get("job_owner") or "",
+            "trigger_kind": row.get("trigger_kind"),
+            "started_at": row.get("started_at"),
+            "completed_at": row.get("completed_at"),
+            "duration_ms": row.get("duration_ms"),
+            "effective_status": row.get("effective_status"),
+            "status_source": row.get("status_source"),
+            "run_state": row.get("run_state"),
+            "artifact_digest": row.get("artifact_digest"),
+            "artifact_kind": row.get("artifact_kind"),
+        }
+        item.update(outcome_fields(row))
+        attempts = _outcomes.list_attempts(run_id, limit=20) if run_id else []
+        item["delivery_attempts"] = [_attempt_summary(a) for a in attempts]
+        items.append(item)
+
+    next_before_id = int(items[-1]["id"]) if (has_more and items) else None
+    return {
+        "owner": who,
+        "items": items,
+        "has_more": has_more,
+        "next_before_id": next_before_id,
+        "limit": size,
+    }
+
+
 __all__ = [
     "RUN_STATE_LINKED",
     "RUN_STATE_MISSING",
@@ -240,7 +388,9 @@ __all__ = [
     "STATUS_SOURCE_LOG",
     "STATUS_SOURCE_RUN",
     "latest_run_view",
+    "list_run_history",
     "list_run_view",
+    "outcome_fields",
     "project_run_record",
     "project_run_records",
 ]

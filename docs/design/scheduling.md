@@ -677,6 +677,107 @@ cron_jobs.id
 
 判据是：**这件事的解决需不需要人的决策？**不需要就自己做完，需要就明确地找人——而不是把每一条能自动处理的失败都推给人。
 
+### 10.6 三阶段状态模型：执行 / 产物 / 投递（0.10.0 · #122）
+
+**问题**：旧模型只有一张 `cron_run_log` —— `status=ok` 既当「执行结果」又当「可以交付」的依据。于是「执行成功但通知没发出去」时唯一的补救是**重跑整个任务**（副作用重复、额度白烧），而首投失败后的重发又被 `flow.delivery` 的幂等键当成 duplicate 跳过。
+
+**结论**：**执行成功、产物已验证、通知已送达是三个独立事实**，各有一份独立记录，互不改写。
+
+- **执行**：`agent_runs.status`（flow.db）/ `cron_run_log.status` —— 既有 S3-b 生命周期，本机制**不改写它**
+- **产物**：`cron_run_log.artifact_status` + `cron_run_artifacts`（runtime.db · 迁移 040）
+- **投递**：`cron_run_log.delivery_status` + `cron_delivery_attempts`（runtime.db · 迁移 040）
+
+**唯一锚点仍是 `run_id`**：`agent_runs.run_id`（flow.db）↔ `cron_run_log.run_id`（runtime.db）已 1:1 关联（迁移 035），#122 不再造第二套 run id，也不新增 flow.db 迁移。
+
+#### 10.6.1 数据字典
+
+`cron_run_log`（增量列，旧行**不** backfill）：
+
+- `owner TEXT` —— 本轮归属**快照**（写 `job.owner`）。旧行为 NULL ⇒ 读侧回退 `cron_jobs.owner`（owner-scoped 历史用它过滤）。
+- `outcome_version INTEGER NOT NULL DEFAULT 0` —— `0` = 旧行 / 无三阶段语义，`1` = 新写路径写入。
+- `artifact_status TEXT NOT NULL DEFAULT 'not_applicable'` —— `not_applicable / pending / verified / failed`。
+- `artifact_verified_at TEXT`
+- `delivery_status TEXT NOT NULL DEFAULT 'not_applicable'` —— `not_applicable / pending / provider_accepted / confirmed / unknown / failed / partial`。
+- `delivery_error_code TEXT`、`delivery_error_summary TEXT`（脱敏、≤300 字符）、`delivery_updated_at TEXT`。
+
+`cron_run_artifacts`（一行对一个 run，**首次落库后不覆盖**）：`run_id` 主键、`job_id`、`owner`、`status`（`pending / verified / failed`）、`kind`（`inline / file / none`）、`ref`（inline 文本或文件路径）、`digest`（sha256：inline = canonical JSON 快照，file = 文件内容）、`size_bytes`、`snapshot_json`（冻结的渲染快照，≤64 KiB）、`verified_at`、`error_code`、`error_summary`、`created_at`。
+
+`cron_delivery_attempts`（每目标每次发送一行，**不覆盖旧行**，除对账字段）：`id` 自增、`job_id`、`run_id`、`owner`、`target`、`channel`、`dedupe_key`（`cron-delivery:<run_id>:<target>`，重试**复用同一键**）、`attempt_no`（1 起，`UNIQUE(run_id, target, attempt_no)`）、`status`（`pending / provider_accepted / confirmed / unknown / failed`）、`provider_message_id`、`error_code`、`error_summary`、`reconcile_outcome`（`delivered / not_delivered / unknown`，NULL = 未对账）、`reconcile_note`、`reconciled_by`、`reconciled_at`、`created_at`、`accepted_at`、`confirmed_at`、`updated_at`。
+
+索引与约束：`idx_crl_owner_id(owner, id)`；`idx_cda_run(run_id, target, attempt_no)`、`idx_cda_job(job_id, id)`；**部分唯一索引** `idx_cda_active_dedupe(dedupe_key) WHERE status IN ('pending','provider_accepted','confirmed')` —— 同一 `dedupe_key` 同时最多一个活跃 / 已接受 attempt，并发双发被数据库约束挡住。
+
+`cron_wake_inbox` 增 `run_id TEXT` 可空列：新写入带 run_id，历史行 NULL（不伪造对应关系）。
+
+#### 10.6.2 产物校验
+
+生成时机：`_execute_round` 拿到 `result` / `run_id` 之后、`_finish_job` 写执行终态**之前**或同一段收尾流程内（`cron/run_outcomes.py::freeze_artifact`）。
+
+- `not_applicable`：本轮不需要交付（`reaction=never`、手工执行 `trigger_kind=manual`、或正常完成且 `reaction=on_failure`）。**不要**把「没产物」一律判 failed。
+- `verified`：`agent` ⇒ `response` 非空；`script` ⇒ `stdout` 非空且退出码 0；`hybrid` ⇒ `handoff` 文件存在、可读、`size_bytes > 0` 并记文件 sha256；inline 结果 ⇒ canonical JSON 快照 + digest 落库。
+- `failed`：应交付但产物缺失 / 空 / 不可读 / digest 不匹配 / 落库失败。稳定短码：`artifact_missing`、`artifact_empty`、`artifact_unreadable`、`artifact_digest_mismatch`、`artifact_persist_failed`。
+- `failed` 时**不建 attempt**；run 级 `delivery_status='failed'` + `delivery_error_code='artifact_unverified'`。**执行状态不被改写**（`status=ok` 可以伴随产物失败）。
+- `verified` 后产物不可变；`retry_delivery` 前重新核对 file 类产物的 digest / 可读性，不一致 ⇒ 拒绝并标 `artifact_digest_mismatch`（**不覆盖旧产物**）。
+
+`snapshot_json` 冻结「交付渲染所需」的输入：`_result_body` 会渲染的 `result` 字段（status / reason / stdout / response / handoff / story* / path …）、`job` 渲染字段（id / name / owner / participation / agent_segment / reaction）与 `run_marker`。不存凭据、不存完整会话、不存大文件正文；文本字段按展示上限（1500 字符）截断，总量再受 64 KiB 约束；`digest` 对 canonical JSON（`sort_keys=True, ensure_ascii=False`）计算。重试时**从快照重渲染正文**，与首投逐字一致。
+
+#### 10.6.3 交付确认口径（一 attempt 一终态）
+
+1. `dedupe_key = cron-delivery:<run_id>:<target>`（目标解析一次；无目标 ⇒ run 级 `failed` + `delivery_target_unavailable`，不建 attempt）。
+2. `BEGIN IMMEDIATE` 短事务：确认没有活跃 attempt（唯一索引兜底）→ 取 `attempt_no = max+1` → 插入 `pending`。**网络调用期间不持 DB 事务**。
+3. 调既有交付通道（`flow.delivery` + `ChannelDelivery`，归属化凭据不变）。稳定 `dedupe_key` 作为幂等键透传：通道签名接受 `idempotency_key` 就透传（平台 uuid / client_token）；不接受则把能力记在 `DeliveryResult.fields["idempotency"] = "local_only"`，只依赖本地 attempt 闸门。`delivery_log` 的幂等键加 `dedup_suffix = a<attempt_no>`，让同一次 run 的重试各自留痕（否则首投那条会把重试永久判成 duplicate）。
+4. 唯一终态：
+   - `confirmed` —— 仅当通道**声明并返回**回执能力（`supports_receipt`）。**飞书普通消息与卡片都没有回执 ⇒ 永远不能写 confirmed**
+   - `provider_accepted` —— 平台 API 明确接受并返回 `message_id`（写 `provider_message_id`）。**这是飞书可确认的上限，不宣称「已送达」**
+   - `failed` —— 确定的未发出 / 被拒（目标非法、凭据缺失、allowlist 拒绝、可判定的 4xx）
+   - `unknown` —— 请求已发出后结果不可判定（超时、响应前断开、5xx、进程崩溃后读到超时的 `pending`）。**宁可 unknown，不冒充 failed**
+5. 同一事务更新 attempt 终态 + run 级汇总 + `delivery_updated_at`；旧 attempt 不改（对账字段除外）。
+6. `pending` 超过租约（`PENDING_LEASE_SECONDS = 300`）⇒ 读侧按 `unknown` 处理，**不自动重发**。
+7. 单 run 每目标最多 5 次 attempt（常量 `MAX_ATTEMPTS_PER_TARGET`，不新增配置键），超限 `delivery_retry_limit`。
+
+run 级 `delivery_status` 汇总（按所有 target 的最新 attempt）：无 attempt ⇒ `not_applicable`；任意 `pending` ⇒ `pending`；全部 `confirmed` ⇒ `confirmed`；全部 `confirmed` + `provider_accepted` ⇒ `provider_accepted`；只有 `unknown`（无成功无 failed）⇒ `unknown`；`failed` 且无其他成功 ⇒ `failed`；混合成功与失败 / 未知 ⇒ `partial`；`failed` 与 `unknown` 并存且无成功 ⇒ `failed`。
+
+对账结论对汇总的折算（读侧口径，**不改写 attempt 行**）：`unknown` + `reconcile_outcome='not_delivered'` 视作 `failed`（已知没送到 ⇒ 可重试）；`unknown` + `'delivered'` 视作 `provider_accepted`（仍**不写** `confirmed` —— 平台确认才叫 confirmed）。
+
+#### 10.6.4 对账与只重试交付
+
+- 对账：`cron/run_outcomes.py::reconcile_attempt(attempt_id, outcome, note, actor)`；CLI `shepherd cron delivery-reconcile <attempt_id> --outcome delivered|not_delivered|unknown [--note …] [--by …]`。仅 `unknown`（含超时 `pending`）可对账，其余 `delivery_not_reconcilable`；写 `reconcile_outcome / reconcile_note / reconciled_by / reconciled_at`，**不把 `unknown` 改写成 `confirmed`**。
+- 重试门禁：`provider_accepted` / `confirmed` ⇒ `delivery_already_delivered`；`pending` ⇒ `delivery_in_progress`；`unknown` 未对账（或对账 `unknown`）⇒ `delivery_reconcile_required`；对账 `delivered` ⇒ `delivery_already_delivered`；`failed` 或对账 `not_delivered` 或无 attempt ⇒ 允许新建 attempt（同 `dedupe_key`、`attempt_no+1`）。
+- 只重试交付：`cron/delivery.py::retry_delivery(run_id, target="")`；CLI `shepherd cron delivery-retry <run_id> [--target T]`。读 `cron_run_log` + `cron_run_artifacts` → 校验产物 digest → 过门禁 → 新 attempt → 发送 → 落终态 + 汇总。**不调用执行体、不改 `agent_runs`、不改 `run_count` / 额度 / `next_run_at` / job 控制态**。首版**不自动重试**：每次调用只生成一轮新 attempt。
+- 显式 `--target T` 与解析目标不同（**含默认解析为空 —— 无 `home_channel` / 无 `origin`**）⇒ 过归属 allowlist（`validate_delivery_target`），不允许投到归属无权访问的会话；被拒 ⇒ `delivery_target_unavailable`，不建 attempt、不发送；通过后投递目标以该显式 `T` 为准（不被空解析覆盖）。
+
+#### 10.6.5 历史读面（owner-scoped + 游标分页 + 脱敏）
+
+- `cron/read_view.py::list_run_history(owner, job_id=None, before_id=None, limit=20)`：`owner` **必填**；只返回 `cron_run_log.owner = ?` 的轮次，旧行（owner 为 NULL / 空）回退 `cron_jobs.owner`；跨 owner 不返回。游标 `id DESC` + `WHERE id < before_id`，取 `limit+1` 判 `has_more`，返回 `next_before_id`。
+- 每行字段：`id`、`run_id`、`job_id`、`job_name`、`owner`、`trigger_kind`、`started_at`、`completed_at`、`duration_ms`、`effective_status`（run 权威；沿用 `run_state` / `status_source`）、`artifact_status`、`artifact_verified_at`、`artifact_digest`、`delivery_status`、`delivery_updated_at`、`delivery_error_code`、`delivery_error_summary`、`legacy`、`delivery_attempts`（摘要列表：`id / attempt_no / target / channel / status / effective_status / provider_message_id / error_code / error_summary / created_at / reconcile_outcome / reconciled_at`）。
+- **不返回** `output` 全文、`snapshot_json`、凭据；错误摘要统一 `cron/redact.py::redact_secrets(text, limit=300)`（Bearer / token / secret / key / Authorization / password 模式 → `[redacted]`；绝对 home 路径归一 `~`；截断 ≤300）。
+- CLI：`shepherd cron runs [job_id] [--owner X] [--before-id N] [--limit N]`（不传 `--owner` 保持人类全量视图；传则 owner-scoped）；输出含 `artifact=` / `delivery=` / `legacy` 与 attempt 摘要。**不新增 HTTP API**（agent 工具的动作面与审批留给 #121）。
+- **legacy 读语义（写死）**：`outcome_version = 0` 的行读出 `legacy=true`，`artifact_status` / `delivery_status` 一律 `not_applicable` —— **绝不**从 `status=ok` 推断「已交付」。迁移前的历史没有产物 / 投递事实，推断等于编造。
+
+#### 10.6.6 写入顺序（与 S3-b 生命周期对齐）
+
+```
+_execute_round:
+  create_run → claim_run → open_run_log(run_id, owner, outcome_version=1)
+  → _run_declared(result)
+  → freeze_artifact(runtime tx: cron_run_artifacts + cron_run_log.artifact_status)
+  → _finish_job(result)   # agent_runs 终态 + cron_run_log 执行终态；不改写 artifact/delivery
+_execute_job:
+  deliver_result(job, result, run_id=...)   # artifact 闸门 → attempt 建行 → 发送 → 终态 + 汇总
+  → record_wake(..., run_id=...)           # cron_wake_inbox 带 run_id
+```
+
+- 不跨网络调用持 runtime 事务；不跨 flow / runtime 两库大事务。
+- 执行 / finish 失败语义保持既有 S3-b；产物校验或交付失败**不回写**执行状态。`cron_run_finish_failed` / lease lost 的对账路径不变。
+- 不传 `run_id` 的 `deliver_result` 调用保持旧口径（无 attempt，只写 `cron_wake_inbox`）。
+
+#### 10.6.7 边界（明确不做）
+
+- 不自动重试（任何把 `unknown` 当 `failed` 的自动重试都禁止）。
+- 不宣称「已送达」：`provider_accepted` 是飞书上限；读面文案不得把 accepted 写成 delivered。
+- 不新增 HTTP API、不做 UI、不做清理任务（留待后续）、不泛化为通用事件交付。
+- agent 工具的审批化动作留给 #121。
+
+
 ---
 
 ## 十一、兜底与升级
@@ -756,6 +857,8 @@ cron_jobs.id
 - `src/shepherd/cron/time_bounds.py` — 时间上限 `until` 的归一化、含端点谓词与到期判定（唯一判定点）
 - `src/shepherd/cron/agent_run_link.py` — cron 执行 ↔ `agent_runs` 的桥（flow.db 连接 / `BEGIN IMMEDIATE` 事务 / 稳定错误码；字段映射与状态机在 `flow/agent_run_lifecycle.py`）
 - `src/shepherd/cron/read_view.py` — cron 日志只读投影（`cron_run_log` → `agent_runs` / `agent_attempts`；只读 flow.db、不放宽 API 权限，见 §6.3）
+- `src/shepherd/cron/run_outcomes.py` — 三阶段状态模型（产物校验/冻结、交付 attempt 状态机、对账、汇总、重试门禁；§10.6）
+- `src/shepherd/cron/redact.py` — `redact_secrets()`（历史读面的唯一脱敏出口：凭据模式 + home 路径归一 + 截断 ≤300）
 - `src/shepherd/cron/delegate.py` — 父子同步委派（轮询、超时）
 - `src/shepherd/cron/executor.py` — 执行体分级与归属环境加载；**不再自造执行现场**（改为调 `flow/avatar_wake.py` 的 `wake`，跑完 `deliver`）
 - `src/shepherd/cron/story_carrier.py` — Story 载体（`singleton` / `per_run` / `window` 绑定模式 + 轮次记录 + `trigger_kind`）
@@ -790,6 +893,9 @@ python3 -m pytest tests/test_cron_time_bounds.py -q
 
 # 执行额度与续期（#120 不回归）
 python3 -m pytest tests/test_cron_execution_limits.py -q
+
+# 三阶段状态模型（产物冻结 / attempt 分类 / 对账 / 只重试交付 / 历史读面脱敏 / 迁移 040）
+python3 -m pytest tests/test_cron_run_outcomes.py -q
 
 # 全量
 python3 -m pytest tests/ -q

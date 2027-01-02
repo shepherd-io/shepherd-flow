@@ -144,6 +144,13 @@ class Delivery:
     reply_to: str = ""           # 话题锚点（message id）；空 ⇒ 普通发送
     reply_chat: str = ""         # 话题锚点所属会话（只有该目标按话题回复）
 
+    # ── 幂等留痕细分（#122 · 按 attempt 的交付）──
+    # ``dedup_suffix``：附加在 dedup_key 末尾，让「同一 run 的重试交付」各自留痕，
+    # 而不被首投那条 delivery_log 永久当成 duplicate 跳过。空 ⇒ 键与历史完全一致。
+    # ``idempotency_key``：透传给通道（平台 uuid/client_token）；通道不支持时只作本地闸门。
+    dedup_suffix: str = ""
+    idempotency_key: str = ""
+
 
 @dataclass
 class DeliveryOutcome:
@@ -276,8 +283,14 @@ def _ensure_schema() -> None:
 
 
 def delivery_dedup_key(d: Delivery) -> str:
-    """幂等键：同一 ``(subject_type, subject_id, final_status)`` 只交付一次。"""
-    return f"{d.subject_type}:{d.subject_id}:{normalize_status(d.final_status)}"
+    """幂等键：同一 ``(subject_type, subject_id, final_status)`` 只交付一次。
+
+    ``dedup_suffix``（#122）非空时追加在末尾（``…:a2`` 之类），用于 cron 按 attempt
+    留痕 —— 默认空 ⇒ 键与历史逐字一致，不影响其他 subject 的幂等语义。
+    """
+    base = f"{d.subject_type}:{d.subject_id}:{normalize_status(d.final_status)}"
+    suffix = (getattr(d, "dedup_suffix", "") or "").strip()
+    return f"{base}:{suffix}" if suffix else base
 
 
 def find_delivery(dedup_key: str) -> dict | None:
@@ -459,6 +472,7 @@ async def deliver(
             target, title=title, markdown=body, fields=fields, status=status,
             form=d.form, reply_to=reply_to,
             **({"owner": d.owner} if d.owner else {}),
+            **({"idempotency_key": d.idempotency_key} if d.idempotency_key else {}),
         )
         entry = res.as_dict()
         entry["target"] = target

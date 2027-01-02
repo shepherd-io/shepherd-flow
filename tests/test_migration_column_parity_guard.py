@@ -41,7 +41,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from shepherd.cron.storage import _ADDED_JOB_COLUMNS
+from shepherd.cron.storage import _ADDED_JOB_COLUMNS, _ADDED_RUN_LOG_COLUMNS
 
 #: 迁移真源目录（版本化迁移文件）：合并视图目录 + 运行时载体专属目录
 MIGRATIONS_ROOT = Path(__file__).resolve().parent.parent / "src" / "shepherd"
@@ -194,3 +194,39 @@ def test_guard_sees_runtime_carrier_migrations(tmp_path: Path) -> None:
     assert any("cron_jobs" in p.read_text(encoding="utf-8") for p in runtime_dir.glob("*.sql"))
     issues = column_drift(pristine, _ADDED_JOB_COLUMNS)
     assert not issues, issues
+
+
+#: ``cron_run_log`` 的自愈声明（#122）：040 的 8 列 + 035 的 ``run_id``（历史列，同样
+#: 由 ``ensure_schema()`` 幂等补列）—— 两处同改，任何一边单独漂移本用例变红。
+RUN_LOG_SELFHEAL_DECLARED: dict[str, str] = {**_ADDED_RUN_LOG_COLUMNS, "run_id": "TEXT"}
+
+
+def test_run_log_selfheal_declarations_agree_with_migrations() -> None:
+    """``cron_run_log`` 的三阶段列：迁移 040 / 035 ↔ ``_ADDED_RUN_LOG_COLUMNS`` 逐列一致。"""
+    issues = column_drift(MIGRATIONS_DIRS, RUN_LOG_SELFHEAL_DECLARED, table="cron_run_log")
+    assert not issues, (
+        "迁移文件与 cron/storage.py::_ADDED_RUN_LOG_COLUMNS 对 cron_run_log 的声明已漂移：\n  "
+        + "\n  ".join(issues)
+        + "\n修法：迁移文件 + `_ADDED_RUN_LOG_COLUMNS` 两边同时改（或两边一起删）。"
+    )
+
+
+def test_run_log_guard_detects_planted_drift(tmp_path: Path) -> None:
+    """自证有效：把 040 里一列的声明改掉 ⇒ 必红；还原 ⇒ 必绿。"""
+    pristine = _copy_migrations(tmp_path)
+    assert column_drift(pristine, RUN_LOG_SELFHEAL_DECLARED, table="cron_run_log") == []
+
+    victim = pristine[1] / "040_cron_run_outcomes.sql"
+    original = victim.read_text(encoding="utf-8")
+    victim.write_text(
+        original.replace(
+            "ALTER TABLE cron_run_log ADD COLUMN owner TEXT;",
+            "ALTER TABLE cron_run_log ADD COLUMN owner BLOB;",
+        ),
+        encoding="utf-8",
+    )
+    issues = column_drift(pristine, RUN_LOG_SELFHEAL_DECLARED, table="cron_run_log")
+    assert any("cron_run_log.owner 声明不一致" in issue for issue in issues), issues
+
+    victim.write_text(original, encoding="utf-8")
+    assert column_drift(pristine, RUN_LOG_SELFHEAL_DECLARED, table="cron_run_log") == []
