@@ -410,6 +410,90 @@ def _parse_args():
     cron_grants.add_argument("job_id", nargs="?", default=None, help="Job ID (omit for all)")
     cron_grants.add_argument("--limit", type=int, default=100)
 
+    # template —— 可移植 cron 模板：导出 / 预览 / 接管 / 分发 / 提案（#124 · 人类 CLI 专用）
+    cron_template = cron_sub.add_parser(
+        "template",
+        help="Portable cron templates: export / preview / adopt / distribute / proposals",
+    )
+    tpl_sub = cron_template.add_subparsers(dest="template_action")
+
+    tpl_export = tpl_sub.add_parser(
+        "export", help="Export a job as a versioned template bundle (read-only)"
+    )
+    tpl_export.add_argument("job_id", help="Job ID")
+    tpl_export.add_argument(
+        "--template-id", dest="template_id", default=None,
+        help="模板 id · Template id (default: the job's existing template id, else job-<job_id>)",
+    )
+    tpl_export.add_argument(
+        "--out", default=None, help="写入路径 · Write bundle JSON here (default: stdout)"
+    )
+
+    def _add_template_source(sp) -> None:
+        sp.add_argument("--file", dest="file", default=None, help="模板文件 · Bundle JSON file")
+        sp.add_argument("--proposal", dest="proposal", type=int, default=None,
+                        help="提案编号 · Proposal id (see `cron template proposals`)")
+        sp.add_argument("--template-id", dest="template_id", default=None,
+                        help="模板 id · Template id (required for multi-template bundles)")
+
+    tpl_preview = tpl_sub.add_parser(
+        "preview", help="Read-only preview: resolve owner / skills / flow / steps / target"
+    )
+    _add_template_source(tpl_preview)
+    tpl_preview.add_argument("--owner", required=True,
+                             help="本地归属 · Local owner profile to adopt as (never inherited)")
+    tpl_preview.add_argument(
+        "--delivery-target", dest="delivery_target", default=None,
+        help="投递目标（必填，不默认 home）· Explicit delivery target (mandatory)",
+    )
+    tpl_preview.add_argument(
+        "--map-assignee", dest="map_assignee", action="append", default=[], metavar="OLD=NEW",
+        help="承接者映射 · Map a template step assignee to a local profile (repeatable)",
+    )
+
+    tpl_adopt = tpl_sub.add_parser(
+        "adopt", help="Adopt a template locally (human CLI only — agents are blocked by SelfGuard)"
+    )
+    _add_template_source(tpl_adopt)
+    tpl_adopt.add_argument("--owner", required=True,
+                           help="本地归属 · Local owner profile to adopt as (never inherited)")
+    tpl_adopt.add_argument(
+        "--delivery-target", dest="delivery_target", default=None,
+        help="投递目标（必填，不默认 home）· Explicit delivery target (mandatory)",
+    )
+    tpl_adopt.add_argument(
+        "--map-assignee", dest="map_assignee", action="append", default=[], metavar="OLD=NEW",
+        help="承接者映射 · Map a template step assignee to a local profile (repeatable)",
+    )
+    tpl_adopt.add_argument(
+        "--recreate", action="store_true",
+        help="接管记录存在但任务已不存在时，用同一修订重建 · Recreate an orphaned application",
+    )
+    tpl_adopt.add_argument("--by", dest="applied_by", default=None,
+                           help="操作者 · Who adopted it (default: cli:<OS user>)")
+
+    tpl_distribute = tpl_sub.add_parser(
+        "distribute", help="Write proposals for recipients (creates no jobs, triggers no schedule)"
+    )
+    tpl_distribute.add_argument("bundle", help="模板文件 · Bundle JSON file")
+    tpl_distribute.add_argument("--to", dest="recipients", required=True,
+                                help="接收归属 · Comma-separated recipient owner names")
+    tpl_distribute.add_argument("--batch-id", dest="batch_id", default=None,
+                                help="批次号 · Batch id (default: batch-<sha256(templates)[:12]>)")
+    tpl_distribute.add_argument("--note", default=None, help="随提案附言 · Free-form note")
+    tpl_distribute.add_argument("--template-id", dest="template_id", default=None,
+                                help="只分发指定模板（默认分发全部） · Only this template id "
+                                     "(default: every template in the bundle)")
+    tpl_distribute.add_argument("--by", dest="proposed_by", default=None,
+                                help="分发人 · Who proposed it (default: cli:<OS user>)")
+
+    tpl_proposals = tpl_sub.add_parser(
+        "proposals", help="List template proposals for an owner (read-only)"
+    )
+    tpl_proposals.add_argument("--owner", required=True, help="接收归属 · Recipient owner")
+    tpl_proposals.add_argument("--status", default=None, help="Filter by status (proposed | adopted)")
+    tpl_proposals.add_argument("--limit", type=int, default=50)
+
     # project subcommand — 「项目路径」的人用入口（§13.5 缺口）
     # 智能体侧的对应入口是 tools/project_tool.py（project_create 需人类授权）；
     # 这里给**人**用：人建项目**不需要**再走审批（他自己就是授权方）。
@@ -1501,6 +1585,261 @@ def _load_json_arg(raw: str | None) -> Any:
     return json.loads(text)
 
 
+def _parse_assignee_map(raw: list[str] | None) -> tuple[dict[str, str], list[str]]:
+    """解析 ``--map-assignee OLD=NEW`` 列表 → ``({old: new}, bad[])``（非法项不静默）。"""
+    mapping: dict[str, str] = {}
+    bad: list[str] = []
+    for item in raw or []:
+        text = str(item or "")
+        if "=" not in text:
+            bad.append(text)
+            continue
+        old, new = (part.strip() for part in text.split("=", 1))
+        if not old or not new:
+            bad.append(text)
+            continue
+        mapping[old] = new
+    return mapping, bad
+
+
+def _print_json(payload: Any) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _handle_cron_template(args) -> int:
+    """``cron template`` 子命令 —— 可移植 cron 模板（导出 / 预览 / 接管 / 分发 / 提案）。
+
+    只给人用：接管（adopt）必须由本机人类 CLI 显式执行（agent 侧由 SelfGuard 拦
+    ``shepherd cron template adopt``）；只读的 export / preview / proposals 不拦。
+
+    退出码 · Exit codes:
+      0 成功（含 already_adopted）/ 1 未找到（任务 / 提案 / 文件）/ 2 非法、校验未过或被拒
+    """
+    from .cron import scheduler as cron_mod
+    from .cron import templates as tpl
+    from .locales import LocaleManager
+
+    lm = LocaleManager()
+    action = getattr(args, "template_action", None)
+    if action is None:
+        print(f"Error: {lm.t('cron.template_action_missing')}", file=sys.stderr)
+        return 2
+
+    def _read_bundle(path: str) -> tuple[dict | None, int, list[dict[str, Any]]]:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except FileNotFoundError:
+            return None, 1, [
+                {"code": "bundle_not_found", "field": "file", "message": f"文件不存在 · no such file: {path}"}
+            ]
+        except (OSError, ValueError) as exc:
+            return None, 2, [
+                {"code": "bundle_invalid", "field": "file", "message": f"模板文件无法解析 · invalid bundle JSON: {exc}"}
+            ]
+        return data, 0, []
+
+    def _source(
+        want_file: str | None, want_proposal: int | None
+    ) -> tuple[dict | None, dict[str, Any] | None, int, list[dict[str, Any]]]:
+        """解析（--file | --proposal）二选一来源 → ``(bundle, proposal_row, exit, errors)``。"""
+        if bool(want_file) == (want_proposal is not None):
+            return None, None, 2, [
+                {
+                    "code": "source_required",
+                    "field": "--file",
+                    "message": "必须且只能给 --file 或 --proposal 之一 · pass exactly one of --file / --proposal",
+                }
+            ]
+        if want_file:
+            data, exit_code, errs = _read_bundle(want_file)
+            return data, None, exit_code, errs
+        if want_proposal is None:  # 上面已排他判定；仅为类型收窄
+            return None, None, 2, []
+        row = tpl.get_proposal(int(want_proposal))
+        if row is None:
+            return None, None, 1, [
+                {"code": "proposal_not_found", "field": "proposal", "message": f"提案不存在：{want_proposal}"}
+            ]
+        return tpl._proposal_bundle(row), row, 0, []
+
+    if action == "export":
+        job = cron_mod.get_job(args.job_id)
+        if job is None:
+            print(f"Error: cron job not found: {args.job_id}", file=sys.stderr)
+            return 1
+        template_id = args.template_id
+        if template_id is None:
+            row = tpl._application_by_job(str(job["id"]))
+            template_id = (row or {}).get("template_id") or None
+        try:
+            bundle = tpl.build_bundle_from_job(
+                job, template_id=template_id, exported_by=_operator_identity()
+            )
+        except tpl.TemplateError as exc:
+            _print_json({"ok": False, "errors": exc.errors})
+            return 2
+        text = json.dumps(bundle, ensure_ascii=False, indent=2) + "\n"
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            tpl_info = bundle["templates"][0]
+            _print_json(
+                {
+                    "ok": True,
+                    "out": args.out,
+                    "public_export": True,
+                    "message": lm.t(
+                        "cron.template_public_export",
+                        template_id=tpl_info["template_id"],
+                        revision=tpl_info["revision"],
+                    ),
+                    "templates": [
+                        {"template_id": t["template_id"], "revision": t["revision"]}
+                        for t in bundle["templates"]
+                    ],
+                }
+            )
+        else:
+            print(text, end="")
+        return 0
+
+    if action == "preview":
+        mapping, bad = _parse_assignee_map(getattr(args, "map_assignee", None))
+        if bad:
+            _print_json(
+                {
+                    "ok": False,
+                    "errors": [
+                        {
+                            "code": "assignee_map_invalid",
+                            "field": "--map-assignee",
+                            "message": "映射写法非法（需 OLD=NEW）：" + ", ".join(repr(b) for b in bad),
+                        }
+                    ],
+                }
+            )
+            return 2
+        bundle, _row, code, errors = _source(getattr(args, "file", None), getattr(args, "proposal", None))
+        if bundle is None:
+            _print_json({"ok": False, "errors": errors})
+            return code
+        result = tpl.preview_bundle(
+            bundle,
+            owner=args.owner,
+            delivery_target=getattr(args, "delivery_target", None) or "",
+            map_assignee=mapping,
+            template_id=getattr(args, "template_id", None),
+        )
+        _print_json(
+            {
+                "ok": result["ok"],
+                "template_id": result["template_id"],
+                "revision": result["revision"],
+                "errors": result["errors"],
+                "warnings": result["warnings"],
+                "resolved": result["resolved"],
+            }
+        )
+        return 0 if result["ok"] else 2
+
+    if action == "adopt":
+        mapping, bad = _parse_assignee_map(getattr(args, "map_assignee", None))
+        if bad:
+            _print_json(
+                {
+                    "ok": False,
+                    "status": "rejected",
+                    "errors": [
+                        {
+                            "code": "assignee_map_invalid",
+                            "field": "--map-assignee",
+                            "message": "映射写法非法（需 OLD=NEW）：" + ", ".join(repr(b) for b in bad),
+                        }
+                    ],
+                }
+            )
+            return 2
+        bundle, row, code, errors = _source(getattr(args, "file", None), getattr(args, "proposal", None))
+        if bundle is None:
+            _print_json({"ok": False, "status": "rejected", "errors": errors})
+            return code
+        applied_by = getattr(args, "applied_by", None) or _operator_identity()
+        target = getattr(args, "delivery_target", None) or ""
+        if row is not None:
+            result = tpl.adopt_proposal(
+                int(args.proposal),
+                owner=args.owner,
+                delivery_target=target,
+                map_assignee=mapping,
+                recreate=bool(getattr(args, "recreate", False)),
+                applied_by=applied_by,
+            )
+        else:
+            result = tpl.adopt_bundle(
+                bundle,
+                owner=args.owner,
+                delivery_target=target,
+                map_assignee=mapping,
+                recreate=bool(getattr(args, "recreate", False)),
+                applied_by=applied_by,
+                template_id=getattr(args, "template_id", None),
+            )
+        payload = {
+            "ok": result.get("status") in ("adopted", "already_adopted"),
+            "status": result.get("status"),
+            "job_id": result.get("job_id") or "",
+            "template_id": result.get("template_id") or "",
+            "revision": result.get("revision") or "",
+            "errors": result.get("errors") or [],
+            "warnings": result.get("warnings") or [],
+        }
+        for extra in ("conflicting_revision", "conflicting_job_id"):
+            if extra in result:
+                payload[extra] = result[extra]
+        _print_json(payload)
+        return 0 if payload["ok"] else 2
+
+    if action == "distribute":
+        bundle, code, errors = _read_bundle(args.bundle)
+        if bundle is None:
+            _print_json({"ok": False, "errors": errors})
+            return code
+        recipients = [part.strip() for part in str(args.recipients or "").split(",")]
+        try:
+            result = tpl.distribute_bundle(
+                bundle,
+                [r for r in recipients if r],
+                batch_id=getattr(args, "batch_id", None),
+                note=getattr(args, "note", None),
+                proposed_by=getattr(args, "proposed_by", None) or _operator_identity(),
+                template_id=getattr(args, "template_id", None),
+            )
+        except tpl.TemplateError as exc:
+            _print_json({"ok": False, "errors": exc.errors})
+            return 2
+        _print_json(result)
+        return 0
+
+    if action == "proposals":
+        rows = tpl.list_proposals(args.owner, status=args.status, limit=args.limit)
+        if not rows:
+            print(lm.t("cron.template_no_proposals", owner=args.owner))
+            return 0
+        for row in rows:
+            print(
+                f"  #{row['id']:<4} batch={row['batch_id']} "
+                f"template={row['template_id']}@{row['revision']} "
+                f"status={row['status']} by={row['proposed_by']} at={row['proposed_at']} "
+                f"job={row.get('resolved_job_id') or '-'}"
+                + (f" note={row['note']}" if row.get("note") else "")
+            )
+        return 0
+
+    print(f"Error: unknown cron template action: {action}", file=sys.stderr)
+    return 2
+
+
 def _handle_cron(args) -> int:
     """cron 子命令 —— 任务的创建、列出、修改、启用、停用、移除、立即执行一次、审计。
 
@@ -1516,10 +1855,12 @@ def _handle_cron(args) -> int:
         print(
             "Error: missing cron action "
             "(list|show|runs|create|update|enable|disable|remove|run-once|audit|wakes|"
-            "stories|renew|revoke|grants|delivery-retry|delivery-reconcile)",
+            "stories|renew|revoke|grants|delivery-retry|delivery-reconcile|template)",
             file=sys.stderr,
         )
         return 2
+    if action == "template":
+        return _handle_cron_template(args)
 
     if action == "list":
         from .cron import read_view

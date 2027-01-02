@@ -16,7 +16,8 @@ Shepherd 框架安全审计：防止智能体擅自修改框架代码或重启�
      - F 命令通道绕过后门（v2.1）→ 绝对拦截（deny）：
        ``shepherd cron create/update/remove`` 直调 —— 智能体侧周期任务登记只能走
        ``cron`` 工具（边界在工具层强制），CLI 直调会绕过归属/上限/白名单/递归门禁；
-       只读的 ``cron list/show/audit/wakes/stories`` 放行
+       两段式的 ``cron template adopt``（接管模板 = 授予持续执行权）同样拦下；
+       只读的 ``cron list/show/audit/wakes/stories`` 与 ``cron template export/preview/proposals`` 放行
      - 其他         → 放行（read/grep/查询查 bug 不设限）
   3. 路径保护（write_file / patch）: resolve 后命中保护目录 → 按判据 D 分类处置
   4. 判据 D（v2.6 · ``_self_modify_result``）—— 三个输入**两个维度正交**：操作者角色
@@ -1079,9 +1080,14 @@ _CRON_BYPASS_ACTIONS = frozenset(
         "run-once", "delivery-retry", "delivery-reconcile",
     }
 )
+#: 两段式动作（``shepherd cron template <act>``）：只拦**接管**（adopt = 授予持续执行权，
+#: 只能由本地人类 CLI 显式执行，见 docs/design/scheduling.md §10.8）；只读的
+#: ``export`` / ``preview`` / ``proposals`` 与只写提案、不建任务的 ``distribute`` 不拦。
+_CRON_BYPASS_TEMPLATE_ACTIONS = frozenset({"adopt"})
 _CRON_BYPASS_DEPTH = 3
 _CRON_SHAPE_ANYWHERE = re.compile(
-    r"\bshepherd\s+cron\s+(?:create|update|remove|renew|revoke|run-once|delivery-retry|delivery-reconcile)\b"
+    r"\bshepherd\s+cron\s+(?:(?:create|update|remove|renew|revoke|run-once|delivery-retry|delivery-reconcile)\b"
+    r"|template\s+(?:adopt)\b)"
 )
 _SHELL_VERBS = frozenset({"bash", "sh", "zsh", "dash"})
 
@@ -1105,9 +1111,12 @@ def _shepherd_cron_action(tokens: list[str]) -> Optional[str]:
             prev = _token_basename(tokens[i - 1])
             if prev not in ("sudo", "env") and tokens[i - 1] != "-m":
                 continue
-        rest = [_token_basename(t) for t in tokens[i + 1 : i + 3]]
-        if len(rest) == 2 and rest[0] == "cron" and rest[1] in _CRON_BYPASS_ACTIONS:
-            return f"shepherd cron {rest[1]}"
+        rest = [_token_basename(t) for t in tokens[i + 1 : i + 4]]
+        if len(rest) >= 2 and rest[0] == "cron":
+            if rest[1] in _CRON_BYPASS_ACTIONS:
+                return f"shepherd cron {rest[1]}"
+            if len(rest) >= 3 and rest[1] == "template" and rest[2] in _CRON_BYPASS_TEMPLATE_ACTIONS:
+                return f"shepherd cron template {rest[2]}"
     return None
 
 
@@ -1407,13 +1416,14 @@ _CATEGORY_META: dict[str, dict[str, str]] = {
         "label": "任务登记绕过后门 · Cron CLI bypass",
         "reason": (
             "禁止用命令行直调 shepherd cron create/update/remove/renew/revoke —— 该通道绕过"
-            "智能体侧边界（归属 / 上限 / 执行体白名单 / 投递目标 / 递归 / 续期审批）"
+            "智能体侧边界（归属 / 上限 / 执行体白名单 / 投递目标 / 递归 / 续期审批）；"
+            "template adopt（接管模板 = 授予持续执行权）同样只能由人类在本机命令行显式执行"
             " · Direct CLI task registration bypasses the agent-side boundaries"
         ),
         "replacement": (
             "请改用 cron 工具（action=create/update/remove/renew）· Use the `cron` tool "
             "instead — it enforces owner / max_runs / timeout / job_type / "
-            "delivery_target / recursion / renewal approval"
+            "delivery_target / recursion / renewal approval；模板接管请让人类在本机执行"
         ),
     },
 }

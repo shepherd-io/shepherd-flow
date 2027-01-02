@@ -76,4 +76,23 @@ def redact_secrets(text: Any, limit: int = DEFAULT_LIMIT) -> str:
     return out
 
 
-__all__ = ["DEFAULT_LIMIT", "REDACTED", "redact_secrets"]
+def has_secret(text: Any) -> bool:
+    """文本是否命中凭据**形态**（``redact_secrets`` 的判定式，不含路径归一与截断）。
+
+    模板敏感扫描（``cron/templates.py::scan_sensitive``）用它判「是否含疑似凭据」——
+    与展示面脱敏共用同一组正则，不另立一套密钥模式。
+    """
+    raw = "" if text is None else str(text)
+    out = _BEARER_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", raw)
+    out = _AUTH_RE.sub(_mask_value, out)
+    out = _SECRET_KV_RE.sub(_mask_value, out)
+    return out != raw
+
+
+def has_home_path(text: Any) -> bool:
+    """文本是否含宿主绝对 home 路径（``redact_secrets`` 会归一成 ``~`` 的那一类）。"""
+    raw = "" if text is None else str(text)
+    return bool(_HOME_PATH_RE.search(raw))
+
+
+__all__ = ["DEFAULT_LIMIT", "REDACTED", "has_home_path", "has_secret", "redact_secrets"]

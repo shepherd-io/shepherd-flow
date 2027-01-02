@@ -5,7 +5,7 @@
 若都从 ``scheduler.py`` 取会形成循环导入。本模块只依赖标准库，谁都可以依赖它。
 
 schema 口径与 ``migrations/010 + 017 + 018 + 019`` 及 ``migrations-runtime/035``
-/ ``036`` / ``038`` / ``040`` 保持同步：版本化迁移是「新鲜安装与测试」
+/ ``036`` / ``038`` / ``040`` / ``041`` / ``042`` 保持同步：版本化迁移是「新鲜安装与测试」
 的权威，``ensure_schema()`` 让生产 runtime.db（可随时重建、不走 MigrationRunner）
 在网关重启时自愈 —— 否则新增列在未迁移的库上会直接报错。
 
@@ -192,6 +192,42 @@ CREATE TABLE IF NOT EXISTS cron_resource_locks (
     acquired_at    TEXT NOT NULL,
     expires_at     REAL NOT NULL,
     updated_at     TEXT NOT NULL
+)
+"""
+
+# 042（#124）：可移植 cron 模板 —— 提案表（批量分发，**未接管**）+ 应用记录表
+# （本机已接管；`(template_id, revision, owner)` 唯一 ⇒ 幂等 / 孤儿检测 / 新修订冲突）。
+# 提案与任务彻底分表：`distribute` 只写提案，`cron_jobs` 一行都不多。
+_CRON_TEMPLATE_PROPOSALS_DDL = """
+CREATE TABLE IF NOT EXISTS cron_template_proposals (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id         TEXT NOT NULL,
+    template_id      TEXT NOT NULL,
+    revision         TEXT NOT NULL,
+    definition_json  TEXT NOT NULL,
+    recipient_owner  TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'proposed',
+    proposed_by      TEXT NOT NULL DEFAULT '',
+    proposed_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    resolved_at      TEXT,
+    resolved_job_id  TEXT,
+    note             TEXT,
+    UNIQUE (batch_id, template_id, revision, recipient_owner)
+)
+"""
+
+_CRON_TEMPLATE_APPLICATIONS_DDL = """
+CREATE TABLE IF NOT EXISTS cron_template_applications (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    template_id      TEXT NOT NULL,
+    revision         TEXT NOT NULL,
+    owner            TEXT NOT NULL,
+    job_id           TEXT,
+    status           TEXT NOT NULL,
+    applied_by       TEXT NOT NULL DEFAULT '',
+    applied_at       TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    source_batch_id  TEXT,
+    UNIQUE (template_id, revision, owner)
 )
 """
 
@@ -409,6 +445,10 @@ _CRON_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_crlock_holder ON cron_resource_locks(holder)",
     "CREATE INDEX IF NOT EXISTS idx_crlock_expires ON cron_resource_locks(expires_at)",
     "CREATE INDEX IF NOT EXISTS idx_crlock_job ON cron_resource_locks(job_id)",
+    # 042（#124）：可移植 cron 模板 —— 提案（按接收归属 + 状态列提案）与接管记录。
+    "CREATE INDEX IF NOT EXISTS idx_ctp_owner ON cron_template_proposals(recipient_owner, status, id)",
+    "CREATE INDEX IF NOT EXISTS idx_cta_owner ON cron_template_applications(owner, status)",
+    "CREATE INDEX IF NOT EXISTS idx_cta_job ON cron_template_applications(job_id)",
 )
 
 
@@ -431,6 +471,9 @@ def ensure_schema() -> None:
         conn.execute(_CRON_DELIVERY_ATTEMPTS_DDL)
         # 041（#123）：命名资源锁表（幂等建表；老库首次写穿时补出）
         conn.execute(_CRON_RESOURCE_LOCKS_DDL)
+        # 042（#124）：可移植 cron 模板的两张表（幂等建表；老库首次使用时补出）
+        conn.execute(_CRON_TEMPLATE_PROPOSALS_DDL)
+        conn.execute(_CRON_TEMPLATE_APPLICATIONS_DDL)
 
         # 019 的列名收口（幂等）：老库的绑定表仍是 ``story_id``，而 DDL/INSERT 已写
         # ``issue_id`` —— ``CREATE TABLE IF NOT EXISTS`` 不补列也不改列，于是

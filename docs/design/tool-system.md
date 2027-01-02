@@ -817,7 +817,9 @@ Profile 只在「有理由」时出手：要拿掉用 `disabled_tools`，要额�
   追加调度策略参数 `misfire_policy` / `max_lateness_seconds` / `overlap_policy` / `max_jitter_seconds` /
   `resource_locks` —— **只加参数、不加动作**，动作级策略声明因此不变；校验与拒绝码在
   `src/shepherd/cron/policy.py`，`run_once` 撞命名资源锁映射 `rejected / lock_conflict`；
-  [scheduling.md](scheduling.md) §10.7）
+  [scheduling.md](scheduling.md) §10.7；0.10.0 · #124 的可移植 cron 模板（`export` / `preview` /
+  `adopt` / `distribute`）**不进本工具**——接管即授予持续执行权，只能由人类在本机 CLI 显式执行，
+  见 [scheduling.md](scheduling.md) §10.8 与 `src/shepherd/cron/templates.py`）
 - `src/shepherd/tools/proc_notify.py` — **通知与事件限速**（完成通知的组装、命中冷却与降级、
   sink 注入；**不 import 投递层** —— 投递由网关注入，§5.2 纪律 2、5）
 - `src/shepherd/tools/` — 具体工具实现（文件系统 / 执行 / 通信 / 框架内置 / 需求与看板操作）
