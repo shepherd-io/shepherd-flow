@@ -5,7 +5,7 @@
 ``threshold`` / ``effective_threshold`` / ``threshold_tokens`` 是三个数，但只有第一个
 写在配置里 —— 另外两个是**算出来的**（窗口 × 声明阈值，再扣输出预算）。
 
-只显示 ``0.5`` 而实际按 ``0.75`` 触发，就是在制造下一个「看起来对、其实不对」的配置。
+只显示 ``0.5`` 而实际按 ``0.70`` 触发，就是在制造下一个「看起来对、其实不对」的配置。
 所以派生值必须与配置值**并列可查**，而且必须标出来源（哪个窗口、哪个来源层）。
 
 🔴 这里不发明任何数字：窗口来自 :func:`shepherd.context.window.resolve_context_window`，
@@ -93,7 +93,7 @@ def derived_facts(
         DerivedFact(
             "context.compression.effective_threshold",
             policy.effective_threshold,
-            f"声明 {policy.threshold:.2f} · 窗口 <512000 时 raise-only 上调到 0.75",
+            f"声明 {policy.threshold:.2f} · 窗口 ≤512K（512,000）时 raise-only 上调到 0.70",
         )
     )
     rows.append(

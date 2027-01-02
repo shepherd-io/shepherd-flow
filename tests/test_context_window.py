@@ -42,11 +42,13 @@ REPO = Path(__file__).resolve().parents[1]
     ("window", "max_tokens", "threshold", "expect_eff", "expect_tokens"),
     [
         (1_000_000, 4096, 0.50, 0.50, 497_952),
-        (524_288, 4096, 0.50, 0.50, 260_096),
-        (262_144, 4096, 0.50, 0.75, 193_536),
-        (256_000, 4096, 0.50, 0.75, 188_928),
-        (131_072, 4096, 0.50, 0.75, 95_232),
-        (65_536, 4096, 0.50, 0.75, 52_224),  # 下限绑定 + 85% 封顶
+        (524_288, 4096, 0.50, 0.50, 260_096),  # 512 KiB 属大窗口 ⇒ 不放保底
+        (512_001, 4096, 0.50, 0.50, 253_952),  # 严格大于 512K ⇒ 不放保底
+        (512_000, 4096, 0.50, 0.70, 355_532),  # 512K（含边界，十进制口径）⇒ 小窗口
+        (262_144, 4096, 0.50, 0.70, 180_633),
+        (256_000, 4096, 0.50, 0.70, 176_332),
+        (131_072, 4096, 0.50, 0.70, 88_883),
+        (65_536, 4096, 0.50, 0.70, 52_224),  # 85% 封顶
     ],
 )
 def test_trigger_vectors(window, max_tokens, threshold, expect_eff, expect_tokens):
@@ -55,23 +57,34 @@ def test_trigger_vectors(window, max_tokens, threshold, expect_eff, expect_token
     assert trigger_tokens(window, max_tokens, eff) == expect_tokens
 
 
-def test_large_window_keeps_declared_threshold():
-    """半窗空闲就压缩是浪费 ⇒ 只有小窗口才 raise-only 上调。"""
-    assert effective_threshold(0.50, 512_000) == 0.50
-    assert effective_threshold(0.50, 511_999) == 0.75
+def test_small_window_boundary_is_512k_inclusive():
+    """边界按厂商十进制口径 512K = 512,000 且**包含本值**：512,001 起没有保底（#617）。"""
+    assert effective_threshold(0.50, 512_000) == 0.70
+    assert effective_threshold(0.50, 512_001) == 0.50
+    assert effective_threshold(0.50, 524_288) == 0.50
+    assert effective_threshold(0.50, 1_000_000) == 0.50
+
+
+def test_default_threshold_is_070():
+    """缺省阈值与保底统一 0.70：未写 threshold 的配置声明值 / 生效值都是 0.70（#617）。"""
+    assert DEFAULT_CONFIG["context"]["compression"]["threshold"] == pytest.approx(0.70)
+    policy = compression_policy({"model": {"default": "deepseek-flash"}})
+    assert policy.threshold == pytest.approx(0.70)
+    assert policy.effective_threshold == pytest.approx(0.70)
 
 
 def test_declared_threshold_above_floor_is_not_lowered():
-    """raise-only：声明 0.9 的小窗口仍是 0.9（不下调）。"""
-    assert effective_threshold(0.90, 131_072) == 0.90
+    """raise-only：声明 0.8 / 0.9 的小窗口仍是原值（不下调）。"""
+    assert effective_threshold(0.80, 131_072) == 0.80
+    assert effective_threshold(0.90, 512_000) == 0.90
 
 
 def test_trigger_respects_floor_and_cap():
     """下限 64,000 生效，但绑定时封顶 85%（否则小窗口永远压不了）。"""
-    # (65536 − 4096) × 0.75 = 46,080 < 64,000 ⇒ 取 64,000；再被 85% 封顶到 52,224
-    assert trigger_tokens(65_536, 4096, 0.75) == 52_224
+    # (65536 − 4096) × 0.70 = 43,008 < 64,000 ⇒ 取 64,000；再被 85% 封顶到 52,224
+    assert trigger_tokens(65_536, 4096, 0.70) == 52_224
     # 窗口足够大时下限不绑定
-    assert trigger_tokens(131_072, 4096, 0.75) == 95_232
+    assert trigger_tokens(131_072, 4096, 0.70) == 88_883
 
 
 # ── 2. 窗口解析顺序 ───────────────────────────────────────────

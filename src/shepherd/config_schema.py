@@ -701,8 +701,9 @@ CONFIG_SCHEMA: dict[str, KeySpec] = {
     "context.compression.threshold": _S(
         "float", min=0.0, max=1.0, writable_by="agent",
         note=(
-            "声明阈值；生效阈值见 context/window.py::effective_threshold（窗口 <512000 时 "
-            "raise-only 上调到 0.75）；旧键 model.compress_threshold 为只读别名"
+            "声明阈值（缺省 0.70）；生效阈值见 context/window.py::effective_threshold"
+            "（窗口 ≤512K = 512000 时 raise-only 上调到 0.70，含边界）；"
+            "旧键 model.compress_threshold 为只读别名"
         ),
     ),
     "context.compression.target_ratio": _S(
