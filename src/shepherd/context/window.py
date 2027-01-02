@@ -18,14 +18,15 @@
 
 有效阈值（raise-only · 声明值与生效值必须分开）
 ------------------------------------------------
-- 窗口 ``< 512_000`` ⇒ ``effective = max(threshold, 0.75)``：半窗空闲就压缩是纯浪费
-  （一次压缩 = 一次摘要调用 + 缓存前缀失效），小窗口**只能上调**阈值。
+- 窗口 ``<= 512K``（``SMALL_WINDOW_MAX = 512_000``，按厂商十进制口径）⇒
+  ``effective = max(threshold, 0.70)``：半窗空闲就压缩是纯浪费（一次压缩 = 一次摘要调用 +
+  缓存前缀失效），小窗口**只能上调**阈值。边界含本值（512,000 有保底，512,001 起没有）。
 - 触发点 = ``(context_length − max_tokens) × effective``：输出预算是从同一个窗口里扣的，
   不先扣就会在「声明了大输出预算」的实例上算早。
 - 下限 ``64_000``；下限绑定时封顶 ``85%``（否则小窗口的触发点会等于整个窗口，永远压不了）。
 
 三个数都要能查：``threshold``（声明）/ ``effective_threshold``（生效）/
-``threshold_tokens``（绝对触发点）。只显示 ``0.5`` 而实际 ``0.75``，就是在制造下一个
+``threshold_tokens``（绝对触发点）。只显示 ``0.5`` 而实际 ``0.70``，就是在制造下一个
 「看起来对、其实不对」的配置。
 """
 
@@ -47,11 +48,13 @@ WINDOW_MIN = 64_000
 #: 未知模型的兜底窗口 · Fallback window for unknown models（**会告警**）。
 WINDOW_FALLBACK = 256_000
 
-#: 大窗口分界 · Above this the declared threshold is used as-is.
-LARGE_WINDOW = 512_000
+#: 小窗口上限（**含本值**）· Small-window ceiling, inclusive: 512K = 512,000 tokens.
+#: 按模型厂商的十进制口径（512K = 512,000，同 128K=128,000 / 200K=200,000）；
+#: 512,000 有保底、512,001 起没有；524,288（512 KiB）属大窗口（#617）。
+SMALL_WINDOW_MAX = 512_000
 
 #: 小窗口的有效阈值下界（只上调，不下调）· Raise-only floor for small windows.
-SMALL_WINDOW_THRESHOLD = 0.75
+SMALL_WINDOW_THRESHOLD = 0.70
 
 #: 触发点下限 · Absolute trigger floor (tokens).
 TRIGGER_FLOOR = 64_000
@@ -379,9 +382,9 @@ class CompressionPolicy:
 
 
 def effective_threshold(threshold: float, context_length: int) -> float:
-    """生效阈值：小窗口 raise-only 上调到 0.75 · Effective threshold (raise-only)."""
-    value = _as_float(threshold, 0.50)
-    if context_length < LARGE_WINDOW:
+    """生效阈值：小窗口（≤512K = 512,000）raise-only 上调到 0.70 · Effective threshold (raise-only)."""
+    value = _as_float(threshold, 0.70)
+    if context_length <= SMALL_WINDOW_MAX:
         value = max(value, SMALL_WINDOW_THRESHOLD)
     return value
 
@@ -422,7 +425,7 @@ def compression_policy(
     model_block = _model_block(config)
     compression_block = _compression_block(config)
     enabled_raw = _as_enabled(compression_block.get("enabled"), True)
-    threshold = _as_float(compression_block.get("threshold"), 0.50)
+    threshold = _as_float(compression_block.get("threshold"), 0.70)
     protect_last_n = _as_int(compression_block.get("protect_last_n")) or 20
     output_budget = (
         max_tokens
@@ -528,7 +531,7 @@ __all__ = [
     "COMPRESSION_TUNING_KEYS",
     "DEPRECATED_THRESHOLD_KEY",
     "DISABLED_REASON_REASONING_REPLAY",
-    "LARGE_WINDOW",
+    "SMALL_WINDOW_MAX",
     "SMALL_WINDOW_THRESHOLD",
     "SOURCE_CATALOG",
     "SOURCE_EXPLICIT",

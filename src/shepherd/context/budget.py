@@ -72,7 +72,7 @@ class TokenBudget:
     def __init__(
         self,
         context_limit: int,
-        threshold: float = 0.50,
+        threshold: float = 0.70,
         system_reserve: int = 16000,
         *,
         max_tokens: int = DEFAULT_OUTPUT_BUDGET,

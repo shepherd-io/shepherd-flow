@@ -246,8 +246,8 @@ def test_get_derived_key_single_lookup(home, capsys):
     assert _get(home, "context.compression.threshold_tokens") == 0
     out = capsys.readouterr().out
     assert "threshold_tokens" in out
-    # 500000 窗口（<512000 ⇒ 生效阈值上调 0.75）：(500000 − 4096) × 0.75 = 371,928
-    assert "371,928" in out
+    # 500000 窗口（≤512 KiB ⇒ 生效阈值上调 0.70）：(500000 − 4096) × 0.70 = 347,132
+    assert "347,132" in out
 
 
 def test_get_only_alive_filters_dead_keys(home, capsys):
@@ -343,7 +343,7 @@ def test_registry_rebuild_apply_writes_the_index(home, capsys):
 # ── 4. 旧键别名（弃用键）在 get 上不说反话 ─────────────────────────
 #
 # 现象（本卡）：profile 只写了 ``model.compress_threshold: 0.35`` 时，
-# ``get context.compression.threshold`` 报的是 L0 的 0.5，而运行时按 0.35 压缩 ——
+# ``get context.compression.threshold`` 报的是 L0 的 0.7，而运行时按 0.35 压缩 ——
 # 唯一的取证入口在两个数之间自说自话。三种态都要一致：
 #   只有旧键 / 只有新键 / 两者都有（新键赢，旧键 deprecated 且被 shadowed 收录）。
 
@@ -393,7 +393,7 @@ def test_get_new_key_from_alias_json_contract(tmp_path, capsys):
     assert payload["deprecated_alias"] == "model.compress_threshold"
     # 被别名压掉的是新键自己的 L0 默认值 —— 留在 shadowed 里可核对
     assert payload["shadowed"] == [
-        {"layer": "L0", "path": "DEFAULT_CONFIG", "env": None, "value": 0.5}
+        {"layer": "L0", "path": "DEFAULT_CONFIG", "env": None, "value": 0.7}
     ]
     # 新键自己没被弃用（弃用的是它指向的旧键）
     assert payload["deprecated"] is False
@@ -407,7 +407,7 @@ def test_get_new_key_and_derived_line_agree(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "context.compression.threshold = 0.35 [L3 profiles/alp/profile.yaml]" in out
     assert "context.compression.effective_threshold = 0.35（派生）" in out
-    assert "= 0.5 [L0 DEFAULT_CONFIG]" not in out
+    assert "= 0.7 [L0 DEFAULT_CONFIG]" not in out
 
 
 def test_get_new_key_alone_has_no_alias(tmp_path, capsys):
@@ -419,7 +419,7 @@ def test_get_new_key_alone_has_no_alias(tmp_path, capsys):
     assert payload["origin"]["layer"] == "L3"
     assert payload["deprecated_alias"] is None
     assert payload["shadowed"] == [
-        {"layer": "L0", "path": "DEFAULT_CONFIG", "env": None, "value": 0.5}
+        {"layer": "L0", "path": "DEFAULT_CONFIG", "env": None, "value": 0.7}
     ]
 
 

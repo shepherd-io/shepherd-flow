@@ -112,15 +112,15 @@ class TestTokenBudget:
 
     def test_should_compress_below_threshold(self):
         budget = TokenBudget(context_limit=262144, threshold=0.50)
-        # 小窗口（<512000）生效阈值 raise-only 上调到 0.75：
-        # 触发点 = (262144 − 4096) × 0.75 = 193536（**不是** 131072）
-        assert budget.effective_threshold == 0.75
-        assert budget.threshold_tokens == 193536
-        assert budget.should_compress(193536) is False
+        # 小窗口（≤512 KiB）生效阈值 raise-only 上调到 0.70：
+        # 触发点 = (262144 − 4096) × 0.70 = 180633（**不是** 131072，也不是旧的 0.75 值）
+        assert budget.effective_threshold == 0.70
+        assert budget.threshold_tokens == 180633
+        assert budget.should_compress(180633) is False
 
     def test_should_compress_above_threshold(self):
         budget = TokenBudget(context_limit=262144, threshold=0.50)
-        assert budget.should_compress(193537) is True
+        assert budget.should_compress(180634) is True
 
     def test_should_compress_disabled_never_fires(self):
         budget = TokenBudget(context_limit=262144, threshold=0.50, compression_enabled=False)
