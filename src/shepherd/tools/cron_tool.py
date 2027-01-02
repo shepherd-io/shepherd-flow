@@ -63,6 +63,7 @@ from .tool_policy import CLASS_EXECUTE, RISK_READ_ONLY, RISK_RISKY_WRITE, declar
 import json
 import logging
 import os
+import re
 import uuid
 from typing import Any
 
@@ -70,7 +71,9 @@ from .. import config_loader as _config_loader
 from ..approval.guard import approval_guard
 from ..config_schema import CONFIG_SCHEMA as _CONFIG_SCHEMA
 from ..cron import limits as _limits
+from ..cron import preflight as _preflight
 from ..cron import time_bounds as _time_bounds
+from ..cron.agent_run_link import find_run_by_request_id as _find_run_by_request_id
 from ..cron.cross_owner import (
     CROSS_OWNER_APPROVAL_ACTION,
     CROSS_OWNER_RISK_LEVEL,
@@ -78,12 +81,16 @@ from ..cron.cross_owner import (
     is_valid_owner as _valid_owner_name,
 )
 from ..cron.executor import CRON_CONTEXT_ENV
+from ..cron.redact import redact_secrets as _redact_secrets
 from ..cron.scheduler import (
     CronError,
+    CronJobRunningError,
+    CronScheduler,
     create_job,
     get_job,
     list_jobs,
     remove_job,
+    result_preview,
     set_job_status,
     update_job,
     validate_schedule,
@@ -93,8 +100,28 @@ from ..locales import LocaleManager
 logger = logging.getLogger(__name__)
 
 # ── 边界常量（单一事实源，测试直接引用）· Boundary constants ──────────
-ACTIONS = ("list", "show", "create", "update", "enable", "disable", "remove", "renew")
-MUTATING_ACTIONS = ("create", "update", "enable", "disable", "remove", "renew")
+ACTIONS = (
+    "list", "show", "create", "update", "enable", "disable", "remove", "renew",
+    # #121：只读预检 / 静态计划 / 受控立即执行
+    "validate", "dry_run", "run_once",
+)
+#: 写入型动作（写库或触发真实执行）；``validate`` / ``dry_run`` 只读、不在内。
+MUTATING_ACTIONS = (
+    "create", "update", "enable", "disable", "remove", "renew", "run_once",
+)
+
+#: ``run_once`` 的审批动作名（P0；与 remove / renew 同一条审批链路）
+RUN_ONCE_APPROVAL_ACTION = "cron.run_once"
+
+#: ``run_once`` 的 request_id 规范：``[A-Za-z0-9][A-Za-z0-9._-]{7,63}``（8–64 字符）
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
+
+#: validate 的「草稿字段」（与 create 同名；给任一 = 走 draft 路径）
+DRAFT_FIELDS = (
+    "name", "schedule", "job_type", "participation", "agent_segment", "handoff_format",
+    "command", "prompt", "skills", "delivery_target", "reaction", "wake_budget_per_hour",
+    "flow", "story_binding", "story_window", "max_runs", "timeout_seconds", "until",
+)
 
 # 边界 2：智能体可登记的执行体类型（维护类不在内）
 AGENT_JOB_TYPES = ("script", "hybrid", "agent")
@@ -504,6 +531,32 @@ async def handler(
             }
         return _ok("ok", _t("show_ok", job_id=job.get("id")), job=payload_job)
 
+    # ── validate（#121）：只读预检 —— 支持本人 job_id 或 draft（不落库、不审批）──
+    if action == "validate":
+        return await _validate(
+            caller=caller,
+            changed_by=changed_by,
+            job_id=job_id,
+            name=name,
+            schedule=schedule,
+            job_type=job_type,
+            participation=participation,
+            agent_segment=agent_segment,
+            handoff_format=handoff_format,
+            command=command,
+            prompt=prompt,
+            skills=skills,
+            delivery_target=delivery_target,
+            reaction=reaction,
+            wake_budget_per_hour=wake_budget_per_hour,
+            flow=flow,
+            story_binding=story_binding,
+            story_window=story_window,
+            max_runs=max_runs,
+            timeout_seconds=timeout_seconds,
+            until=until,
+        )
+
     # ── 边界 5：递归防护 —— 由定时任务唤起的智能体不得再登记新任务 ──
     if action == "create":
         launched_by = _cron_invoked_by()
@@ -604,6 +657,20 @@ async def handler(
             add_runs=add_runs,
             until=until,
             review_days=review_days,
+            request_id=request_id,
+            reason=reason,
+        )
+
+    # ── dry_run（#121）：只接受本人 job_id —— 静态计划 + 固定 unsupported ──
+    if action == "dry_run":
+        return _dry_run(job=existing or {}, job_id=job_id)
+
+    # ── run_once（#121）：递归门禁 → request_id → 幂等预查 → preflight → P0 审批 → 执行 ──
+    if action == "run_once":
+        return await _run_once(
+            job=existing or {},
+            job_id=job_id,
+            caller=caller,
             request_id=request_id,
             reason=reason,
         )
@@ -1321,6 +1388,423 @@ def _renew_replay(grant: dict[str, Any], *, job_id: str) -> str:
     )
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# #121 · 预检（validate）/ 静态计划（dry_run）/ 受控立即执行（run_once）
+# 设计：docs/design/scheduling.md §九（预检、dry_run 与受控 run-once）
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def _draft_candidate(
+    *,
+    caller: str,
+    name: str,
+    schedule: str,
+    job_type: str,
+    participation: str,
+    agent_segment: str,
+    handoff_format: str,
+    command: str,
+    prompt: str,
+    skills: str,
+    delivery_target: str,
+    reaction: str,
+    wake_budget_per_hour: Any,
+    flow: str,
+    story_binding: str,
+    story_window: str,
+    max_runs: Any,
+    timeout_seconds: Any,
+    until: str,
+) -> dict[str, Any]:
+    """按 create 的字段口径拼一份**未落库**的 draft 候选（只供预检，绝不写库）。"""
+    return {
+        "_draft": True,
+        "id": _preflight.DRAFT_ID,
+        "name": (name or "").strip(),
+        "schedule": (schedule or "").strip(),
+        "job_type": (job_type or "").strip().lower(),
+        "participation": (participation or job_type or "").strip().lower(),
+        "agent_segment": (agent_segment or "").strip() or None,
+        "handoff_format": (handoff_format or "").strip() or None,
+        "command": (command or "").strip() or None,
+        "prompt": (prompt or "").strip() or None,
+        "skills": (skills or "").strip() or None,
+        "delivery_target": (delivery_target or DEFAULT_DELIVERY_TARGET).strip(),
+        "reaction": (reaction or "on_failure").strip(),
+        "wake_budget_per_hour": wake_budget_per_hour,
+        "flow": (flow or "").strip() or None,
+        "story_binding": (story_binding or "").strip() or None,
+        "story_window": (story_window or "").strip() or None,
+        "owner": caller,
+        "max_runs": max_runs,
+        "timeout_seconds": DEFAULT_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds,
+        "until": (until or "").strip() or None,
+    }
+
+
+def _preflight_view(result: dict[str, Any]) -> dict[str, Any]:
+    """预检结果 ⇒ 工具返回字段（errors / warnings / resolved 白名单化）。"""
+    resolved = result.get("resolved") or {}
+    return {
+        "errors": result.get("errors") or [],
+        "warnings": result.get("warnings") or [],
+        "resolved": {
+            "owner": resolved.get("owner", ""),
+            "job_type": resolved.get("job_type", ""),
+            "participation": resolved.get("participation", ""),
+            "skills": resolved.get("skills") or [],
+            "command": resolved.get("command") or {},
+            "delivery_target": resolved.get("delivery_target", ""),
+            "delivery_target_resolved": resolved.get("delivery_target_resolved", ""),
+            "next_runs": resolved.get("next_runs") or [],
+            "cron_enabled": resolved.get("cron_enabled"),
+            "home_exists": resolved.get("home_exists"),
+            "credentials_loaded": resolved.get("credentials_loaded"),
+        },
+        "unsupported": result.get("unsupported") or [],
+    }
+
+
+async def _validate(
+    *,
+    caller: str,
+    changed_by: str,
+    job_id: str,
+    name: str,
+    schedule: str,
+    job_type: str,
+    participation: str,
+    agent_segment: str,
+    handoff_format: str,
+    command: str,
+    prompt: str,
+    skills: str,
+    delivery_target: str,
+    reaction: str,
+    wake_budget_per_hour: Any,
+    flow: str,
+    story_binding: str,
+    story_window: str,
+    max_runs: Any,
+    timeout_seconds: Any,
+    until: str,
+) -> str:
+    """``validate``（#121）—— 只读预检：本人 job_id 或草稿字段二选一，不落库、不审批。"""
+    draft_given = any(
+        _provided(v)
+        for v in (
+            name, schedule, job_type, participation, agent_segment, handoff_format,
+            command, prompt, skills, delivery_target, reaction, wake_budget_per_hour,
+            flow, story_binding, story_window, max_runs, timeout_seconds, until,
+        )
+    )
+    has_job = _provided(job_id)
+    if has_job and draft_given:
+        return _reject("job_id_or_draft", _t("job_id_or_draft"))
+    if not has_job and not draft_given:
+        return _reject("job_id_required", _t("validate_requires_job_or_draft"))
+
+    if has_job:
+        job = get_job(job_id.strip())
+        if job is None:
+            return _reject("not_found", _t("not_found", job_id=job_id))
+        denied = _owned(job, job_id.strip(), caller)
+        if denied:
+            return denied
+        result = _preflight.validate_job(job)
+    else:
+        candidate = _draft_candidate(
+            caller=caller, name=name, schedule=schedule, job_type=job_type,
+            participation=participation, agent_segment=agent_segment,
+            handoff_format=handoff_format, command=command, prompt=prompt, skills=skills,
+            delivery_target=delivery_target, reaction=reaction,
+            wake_budget_per_hour=wake_budget_per_hour, flow=flow,
+            story_binding=story_binding, story_window=story_window,
+            max_runs=max_runs, timeout_seconds=timeout_seconds, until=until,
+        )
+        result = _preflight.validate_job(candidate, caller_owner=caller)
+
+    view = _preflight_view(result)
+    ok = bool(result.get("ok"))
+    message = _t(
+        "validate_ok" if ok else "validate_invalid",
+        errors=len(view["errors"]),
+        warnings=len(view["warnings"]),
+    )
+    # 设计 §4.1：validate 自身执行成功但发现错误 ⇒ 仍是 status="ok" + valid=false
+    # （错误在 errors 里，不伪装成 tool rejection）
+    return _ok(
+        "ok",
+        message,
+        valid=ok,
+        job_id=(job_id.strip() if has_job else _preflight.DRAFT_ID),
+        **view,
+    )
+
+
+def _dry_run(*, job: dict[str, Any], job_id: str) -> str:
+    """``dry_run``（#121）—— 只读静态计划：**绝不执行**任何段（unsupported 固定）。"""
+    job = job or {}
+    pre = _preflight.validate_job(job)
+    view = _preflight_view(pre)
+    resolved = pre.get("resolved") or {}
+    participation = resolved.get("participation") or job.get("participation") or job.get("job_type") or ""
+    plan = {
+        "job_id": job.get("id") or job_id,
+        "owner": job.get("owner") or "",
+        "job_type": job.get("job_type") or "",
+        "participation": participation,
+        "schedule": job.get("schedule") or "",
+        "next_runs": resolved.get("next_runs") or [],
+        "timeout_seconds": job.get("timeout_seconds"),
+        "max_runs": job.get("max_runs"),
+        "reaction": job.get("reaction") or "on_failure",
+        "delivery_target": job.get("delivery_target") or DEFAULT_DELIVERY_TARGET,
+        "skills": [s.get("name") for s in (resolved.get("skills") or [])],
+        "command": (resolved.get("command") or {}).get("text") or _redact_secrets(
+            str(job.get("command") or ""), _preflight.MESSAGE_LIMIT
+        ),
+    }
+    return _ok(
+        "ok",
+        _t("dry_run_ok", job_id=job.get("id") or job_id),
+        dry_run=True,
+        job_id=job.get("id") or job_id,
+        valid=bool(pre.get("ok")),
+        plan=plan,
+        unsupported=_preflight.unsupported_segments(participation),
+        errors=view["errors"],
+        warnings=view["warnings"],
+    )
+
+
+def _run_once_view(
+    *, job: dict[str, Any], status: str, message: str, **extra: Any
+) -> str:
+    """run_once 的统一返回骨架（job_id / 触发方式 / 额度影响 / 排期不动）。"""
+    return _ok(
+        status,
+        message,
+        job_id=job.get("id") or "",
+        trigger_kind=_carrier_safe_trigger(),
+        quota_effect="none",
+        next_run_at=job.get("next_run_at"),
+        **extra,
+    )
+
+
+def _carrier_safe_trigger() -> str:
+    """人工触发标记（``manual``）—— 取自 scheduler 同一常量，缺失时退回字面量。"""
+    try:
+        from ..cron.storage import TRIGGER_MANUAL
+
+        return str(TRIGGER_MANUAL)
+    except Exception:  # noqa: BLE001 - 取不到就退回字面量（与 storage 同值）
+        return "manual"
+
+
+def _dedup_reply(
+    *, job: dict[str, Any], run_id: str, run_status: str, request_id: str, approval_id: str = ""
+) -> str:
+    """幂等命中既有 run ⇒ 按原 run 的状态回报（不再审批、不再执行）。"""
+    status = str(run_status or "")
+    if status in ("queued", "running", "waiting"):
+        return _run_once_view(
+            job=job, status="in_progress",
+            message=_t("run_once_in_progress", job_id=job.get("id")),
+            run_id=run_id, run_status=status, request_id=request_id,
+            approval_id=approval_id, deduplicated=True,
+        )
+    ok = status == "succeeded"
+    return _run_once_view(
+        job=job, status="ok" if ok else "error",
+        message=_t("run_once_deduplicated", job_id=job.get("id"), run_id=run_id),
+        run_id=run_id, run_status=status, request_id=request_id,
+        approval_id=approval_id, deduplicated=True,
+    )
+
+
+async def _run_once(
+    *, job: dict[str, Any], job_id: str, caller: str, request_id: str, reason: str
+) -> str:
+    """``run_once``（#121）—— 受控立即执行：递归门禁 → request_id → 幂等 → preflight → P0 审批 → 执行。"""
+    job = job or {}
+    launched_by = _cron_invoked_by()
+    if launched_by:
+        return _reject(
+            "recursion_denied",
+            _t("run_once_recursion_denied", job_id=job_id, invoked_by=launched_by),
+            invoked_by=launched_by,
+        )
+
+    rid = (request_id or "").strip()
+    if rid and not REQUEST_ID_RE.match(rid):
+        return _reject(
+            "invalid_request_id",
+            _t("run_once_invalid_request_id", request_id=rid),
+        )
+    if not rid:
+        rid = uuid.uuid4().hex
+
+    # 幂等键进 flow.db：与网关侧经 MCP 的调用共用同一个命名空间 —— 只是前缀不同
+    flow_key = f"tool:{rid}"
+    existing_run = _find_run_by_request_id(job_id=job_id, request_id=flow_key)
+    if existing_run is not None:
+        return _dedup_reply(
+            job=job,
+            run_id=str(existing_run.get("run_id") or ""),
+            run_status=str(existing_run.get("status") or ""),
+            request_id=rid,
+        )
+
+    # 只读预检：不过 ⇒ 不弹卡、不执行（错误码原样回给调用方）
+    pre = _preflight.validate_job(job)
+    if not pre.get("ok"):
+        view = _preflight_view(pre)
+        return _reject(
+            "preflight_failed",
+            _t("run_once_preflight_failed", job_id=job_id, errors=len(view["errors"])),
+            job_id=job_id,
+            request_id=rid,
+            errors=view["errors"],
+            warnings=view["warnings"],
+        )
+
+    if _engine is None or _adapter is None or not _chat_id:
+        return _reject(
+            "approval_context_unavailable",
+            _t("run_once_approval_unavailable", job_id=job_id),
+            job_id=job_id,
+            request_id=rid,
+        )
+
+    target = f"cron job {job_id}"
+    if _engine.has_pending(RUN_ONCE_APPROVAL_ACTION, target):
+        return _reject(
+            "duplicate_pending",
+            _t("run_once_duplicate_pending", job_id=job_id),
+            job_id=job_id,
+            request_id=rid,
+        )
+
+    approval_id = ""
+    async with approval_guard(
+        action=RUN_ONCE_APPROVAL_ACTION,
+        target=target,
+        risk_level=tool_policy.approval_level("cron", action="run_once"),
+        requester=_agent_profile or f"agent:{caller}",
+        chat_id=_chat_id,
+        # 审批卡只列风险摘要；**不回显 command / prompt / 凭据**
+        context={
+            "job_id": job_id,
+            "job_name": job.get("name") or "",
+            "owner": job.get("owner") or "",
+            "schedule": job.get("schedule") or "",
+            "job_type": job.get("job_type") or "",
+            "participation": job.get("participation") or "",
+            "max_runs": job.get("max_runs"),
+            "run_count": job.get("run_count"),
+            "request_id": rid,
+            "trigger_kind": "manual",
+            "reason": reason,
+        },
+        timeout=APPROVAL_TTL_SECONDS,
+        engine=_engine,
+        adapter=_adapter,
+    ) as req:
+        if req.rejected():
+            return _ok(
+                "run_once_rejected",
+                _t("run_once_rejected", job_id=job_id),
+                job_id=job_id,
+                request_id=rid,
+                approval_id=req.id,
+                executed=False,
+                quota_effect="none",
+                trigger_kind=_carrier_safe_trigger(),
+                next_run_at=job.get("next_run_at"),
+            )
+        if not req.approved():
+            return _ok(
+                "run_once_timeout",
+                _t("run_once_timeout", job_id=job_id),
+                job_id=job_id,
+                request_id=rid,
+                approval_id=req.id,
+                executed=False,
+                quota_effect="none",
+                trigger_kind=_carrier_safe_trigger(),
+                next_run_at=job.get("next_run_at"),
+            )
+        approval_id = req.id
+
+    # 批准后再跑一次只读预检：批准窗口期间任务被改坏 ⇒ 不执行（fail-closed）
+    fresh_job = get_job(job_id) or job
+    recheck = _preflight.validate_job(fresh_job)
+    if not recheck.get("ok"):
+        view = _preflight_view(recheck)
+        return _reject(
+            "preflight_failed",
+            _t("run_once_preflight_failed", job_id=job_id, errors=len(view["errors"])),
+            job_id=job_id,
+            request_id=rid,
+            approval_id=approval_id,
+            errors=view["errors"],
+            warnings=view["warnings"],
+        )
+
+    try:
+        result = await CronScheduler().run_job_once(job_id, request_id=flow_key)
+    except CronJobRunningError:
+        return _reject(
+            "job_running",
+            _t("run_once_job_running", job_id=job_id),
+            job_id=job_id,
+            request_id=rid,
+            approval_id=approval_id,
+            next_run_at=(get_job(job_id) or fresh_job).get("next_run_at"),
+        )
+    except CronError as exc:
+        return _reject(
+            "cron_error", str(exc), job_id=job_id, request_id=rid, approval_id=approval_id
+        )
+    except Exception as exc:  # noqa: BLE001 - 框架侧异常 ⇒ 明确报错，不假装成功
+        return _dumps(
+            {"status": "error", "error": type(exc).__name__, "message": str(exc)[:300]}
+        )
+
+    after = get_job(job_id) or fresh_job
+    run_id = str(result.get("run_id") or "")
+    if result.get("deduplicated"):
+        return _dedup_reply(
+            job=after,
+            run_id=run_id,
+            run_status=str(result.get("run_status") or ""),
+            request_id=rid,
+            approval_id=approval_id,
+        )
+
+    out_status = "ok" if str(result.get("status") or "") == "ok" else "error"
+    summary = _redact_secrets(result_preview(result), _preflight.MESSAGE_LIMIT)
+    return _ok(
+        out_status,
+        _t(
+            "run_once_done" if out_status == "ok" else "run_once_failed",
+            job_id=job_id,
+            run_id=run_id or "-",
+        ),
+        job_id=job_id,
+        run_id=run_id,
+        request_id=rid,
+        approval_id=approval_id,
+        trigger_kind=_carrier_safe_trigger(),
+        quota_effect="none",
+        next_run_at=after.get("next_run_at"),
+        deduplicated=False,
+        result=summary,
+    )
+
+
 CRON_TOOL_DEF: dict[str, Any] = {
     "name": "cron",
     # ── 动作级策略（工具 × 动作 · docs/design/tool-system.md §5.2）───────
@@ -1349,12 +1833,32 @@ CRON_TOOL_DEF: dict[str, Any] = {
                 "risk": RISK_RISKY_WRITE, "approval": "P0", "summary_turn": False,
                 "class": CLASS_EXECUTE,
             },
+            # #121：validate / dry_run 只读（不写库、不审批、不执行）—— 与 list / show 同档
+            "validate": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_EXECUTE},
+            "dry_run": {"risk": RISK_READ_ONLY, "summary_turn": False, "class": CLASS_EXECUTE},
+            # #121：run_once 触发真实执行 —— 无条件 P0（与 remove / renew 同一条审批链路）
+            "run_once": {
+                "risk": RISK_RISKY_WRITE, "approval": "P0", "summary_turn": False,
+                "class": CLASS_EXECUTE,
+            },
         },
     ),
     "description": (
         "登记 / 管理本智能体自己的周期任务 · Register and manage this agent's own "
         "periodic jobs.\n"
-        "action: list | show | create | update | enable | disable | remove | renew.\n"
+        "action: list | show | create | update | enable | disable | remove | renew | "
+        "validate | dry_run | run_once.\n"
+        "  - validate（#121，只读）：给 job_id 预检已登记任务，或给 create 同名字段当草稿预检 —— "
+        "返回 ok / errors（稳定错误码）/ warnings；不落库、不审批；\n"
+        "  - dry_run（#121，只读）：给本人 job_id —— 返回静态计划（schedule 的 next_runs、"
+        "command 静态解析、skills 解析、delivery_target）+ 固定 unsupported（任何段都是 "
+        "static_only，不执行、不调模型）；\n"
+        "  - run_once（#121）：立即执行本人任务一次。递归门禁（定时唤起的运行被拒）→ "
+        "request_id 幂等（同 id 重放只执行一次；格式 [A-Za-z0-9][A-Za-z0-9._-]{7,63}）→ "
+        "只读 preflight（不通过 ⇒ 不弹卡不执行）→ 人类审批（P0，approve 才跑；reject / 超时 "
+        "fail-closed）→ 执行（不改 next_run_at、不扣 run_count/max_runs 额度；任务正忙 ⇒ "
+        "rejected job_running；不重复投递 / 不触发唤醒）。审批卡只列风险摘要（job / owner / "
+        "schedule / request_id），不回显命令与凭据。\n"
         "创建周期任务等于获得持续执行权（一次动作会重复发生），因此边界在工具层强制：\n"
         "  - 归属 = 调用者自己（不得代他人登记）；created_by = agent:<profile>\n"
         "  - job_type 仅 script / hybrid / agent（禁 backup / cleanup / curator 维护类）\n"
@@ -1379,8 +1883,8 @@ CRON_TOOL_DEF: dict[str, Any] = {
         "owner != 调用者 → 必须先经人类审批（不能自批），批准后才落库并记审计，"
         "reject / 超时 fail-closed 不落库\n"
         "命令行绕过后门已被 SelfGuard 拦截 —— 请用本工具，不要用 terminal 直调 "
-        "`shepherd cron create/update/remove/renew`。\n"
-        "No run-once / steps / audit actions (CLI-only by design)."
+        "`shepherd cron create/update/remove/renew/run-once/delivery-retry/delivery-reconcile`。\n"
+        "No steps / audit actions (CLI-only by design)."
     ),
     "input_schema": {
         "type": "object",
@@ -1389,13 +1893,15 @@ CRON_TOOL_DEF: dict[str, Any] = {
                 "type": "string",
                 "enum": list(ACTIONS),
                 "description": (
-                    "操作 · Action (list/show/create/update/enable/disable/remove/renew)"
+                    "操作 · Action (list/show/create/update/enable/disable/remove/renew/"
+                    "validate/dry_run/run_once)"
                 ),
             },
             "job_id": {
                 "type": "string",
                 "description": (
-                    "任务 id · Job id (required for show/update/enable/disable/remove/renew)"
+                    "任务 id · Job id (required for show/update/enable/disable/remove/renew/"
+                    "dry_run/run_once; validate accepts it as an alternative to a draft)"
                 ),
             },
             "name": {"type": "string", "description": "任务名称 · Job name (create)"},
@@ -1493,8 +1999,10 @@ CRON_TOOL_DEF: dict[str, Any] = {
             "request_id": {
                 "type": "string",
                 "description": (
-                    "幂等键 · Idempotency key (renew): same request_id replays the same "
-                    "result and applies at most one extension"
+                    "幂等键 · Idempotency key (renew / run_once): same request_id replays "
+                    "the same result and applies at most one extension / one execution. "
+                    "For run_once the format is [A-Za-z0-9][A-Za-z0-9._-]{7,63} (omit ⇒ "
+                    "generated server-side)"
                 ),
             },
             "owner": {

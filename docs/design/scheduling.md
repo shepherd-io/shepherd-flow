@@ -533,7 +533,7 @@ cron_jobs.id
 - **表达式校验**——复用 `cron/scheduler.py` 的 `validate_schedule`，解析失败明确报错、不落库
 - **移除需审批**——`remove` 经审批引擎发卡，拒绝 / 超时 fail-closed 不删
 - **跨归属登记需审批**——`create` 带 `owner != 调用者` 时先发人类审批卡（`action='cron.create.cross_owner'`，P0），拒绝 / 超时 fail-closed 不落库；批准后 `created_by=agent:<caller>` + `owner=<他人>` 才被调度层接受，审批单 id 记入 cron 变更审计（一次性消费）
-- **CLI 绕过后门已堵**——`terminal` 直调 `shepherd cron create/update/remove` 由 `src/shepherd/security/self_guard.py` 同步拦截（只读的 `list` / `show` / `audit` / `wakes` / `stories` 放行）
+- **CLI 绕过后门已堵**——`terminal` 直调 `shepherd cron create/update/remove/renew/revoke/run-once/delivery-retry/delivery-reconcile` 由 `src/shepherd/security/self_guard.py` 同步拦截（只读的 `list` / `show` / `audit` / `wakes` / `stories` 放行）
 
 **智能体侧的权限边界**（重要）：智能体创建任务等于获得**持续执行权**——一次性动作变成会重复发生的动作。因此：
 
@@ -600,6 +600,94 @@ cron_jobs.id
 模块常量。现已加入任务级时间上限 `until`（到期 `stop_reason='expired'`）、与次数的「先到先停」
 （`estimated_stop_at` / `stop_basis`）、`renew kind=until`（P0 人类批准推后日期）与可配置键
 `tools.cron.max_runs_limit`（默认 60）。完整设计见 [cron-time-bounds.md](cron-time-bounds.md)。
+
+### 9.2 预检、dry_run 与受控 run-once（0.10.0 · #121）
+
+**问题**：任务登记完之后，智能体与人都缺一个「不产生副作用地先问一句」的通道。缺的技能、不存在的
+命令、解析不了的表达式、没配的 `home_channel`、未授权的投递目标，都要等到某个深夜的调度里静默失败
+才发现；而「现在立刻跑一次看看」只能走命令行 `shepherd cron run-once`，既无审批也不幂等，还会
+**扣掉调度额度**（把任务跑成 `disabled`）。
+
+**设计（D1 定稿）**：
+
+1. **`cron/preflight.py::validate_job()` 是唯一预检源** —— `validate` / `dry_run` / `run_once`
+   三条路径共用同一份判定与同一组稳定错误码（见下）。**只读**：不写任何库、不弹审批、不跑子进程、
+   不加载模型、不发送消息。**不回显凭据**：只给存在性 / 解析结果（布尔、名字、解析出的目标），
+   所有 message 过 `redact_secrets()`，并把归属 `profile.env` 里的**凭据值**做字面替换
+   （返回 JSON 不含 profile.env 的任何值）。
+   - blocking（`ok=False`）：`owner_missing` / `owner_not_found` / `home_missing` /
+     `schedule_invalid` / `job_type_invalid` / `participation_invalid` / `command_missing` /
+     `prompt_missing` / `agent_segment_missing` / `handoff_format_missing` / `skill_not_found` /
+     `command_not_found` / `delivery_target_unresolved` / `delivery_target_not_allowed` /
+     `max_runs_invalid` / `timeout_invalid` / `until_invalid`（后三者仅草稿）
+   - warning（仍 `ok=True`）：`credentials_absent` / `command_not_fully_verified`（含管道 / 重定向 /
+     shell 内建 / 变量展开等无法静态证明的语法，**绝不执行**）/ `delivery_disabled`（`reaction=never`）/
+     `cron_disabled`（归属 `deployment.cron_enabled=false`）
+   - `resolved`：`owner` / `job_type` / `participation` / `skills[{name,found}]` /
+     `command{text,executable,verified}` / `delivery_target` / `delivery_target_resolved` /
+     `next_runs[3]` / `cron_enabled` / `home_exists` / `credentials_loaded`
+2. **`validate`（只读，无审批）** —— `job_id`（本人任务）或 create 同名草稿字段**二选一**：
+   两者都给 ⇒ `job_id_or_draft`；都不给 ⇒ `job_id_required`；非本人 ⇒ `not_owned`。
+   自身执行成功但发现错误时仍 `status="ok"` + `valid=false`（错误在 `errors` 里，不伪装成 tool rejection）。
+   cron 唤起的运行（`SHEPHERD_CRON_CONTEXT` 非空）**可以**调 `validate` / `dry_run`（只读）。
+3. **`dry_run`（只读，无审批）** —— 只接受本人 `job_id`。返回 `dry_run: true` + `plan`
+   （schedule 的 `next_runs[3]`、command 静态解析、skills、delivery_target、timeout/max_runs/reaction）
+   + **固定非空 `unsupported`**：script 任务 `[{step:"script",reason:"dry_run_static_only"}]`；
+   hybrid ⇒ `script` + `agent`；agent ⇒ `agent`。**不跑模型、不跑子进程、不写 `agent_runs`**
+   （早先规划里的 `agent_runs.mode='dry_run'` 记录作废：静态计划已经可解释，写运行库反而模糊
+   「有无副作用」的边界）。
+4. **`run_once`（受控立即执行 · P0 审批）** —— 入口顺序（全过才执行）：
+   1. 归属门禁（只能自己的任务）；
+   2. **递归门禁**：`SHEPHERD_CRON_CONTEXT` 非空 ⇒ `rejected / recursion_denied`；
+   3. `request_id`：可选，空 ⇒ `uuid4().hex`；格式 `[A-Za-z0-9][A-Za-z0-9._-]{7,63}`，
+      不合法 ⇒ `invalid_request_id`；内部 flow 键 `tool:<request_id>`（与调度键
+      `cron:<job>:<marker>` 不冲突）；
+   4. **幂等预查**（只读 `find_run_by_request_id`）：已有同键 run ⇒ 终态回原 `run_id` /
+      `run_status` + `deduplicated: true`；非终态 ⇒ `status: "in_progress"` + `deduplicated: true`。
+      **不再审批、不再执行**；
+   5. **执行前 preflight**（失败 ⇒ `rejected / preflight_failed` + errors/warnings，**不弹卡**）；
+   6. **审批**：动作 `cron.run_once`，target `cron job <job_id>`，`risk_level=P0`
+      （`tool_policy.approval_level("cron", action="run_once")`）；`_chat_id` / 引擎 / 适配器
+      任一缺失 ⇒ `approval_context_unavailable`（fail-closed，不等待）；已有同 action+target 未决 ⇒
+      `duplicate_pending`；拒绝 / 超时 ⇒ `run_once_rejected` / `run_once_timeout`（不执行）；
+      审批卡只列风险摘要（job / owner / schedule / participation / request_id），**不回显 command / prompt / 凭据**；
+   7. **批准后再跑一次 preflight**（防批准窗口期间任务被改坏 ⇒ `preflight_failed`）；
+   8. **执行** `scheduler.run_job_once(job_id, request_id="tool:<rid>")`：任务被占用
+      （`running_since` 非空）⇒ `rejected / job_running`（不排队、不并发）；
+      响应含 `run_id` / `request_id` / `trigger_kind:"manual"` / `quota_effect:"none"` /
+      `next_run_at`（未变）/ `approval_id` / `deduplicated:false` / `result` 摘要。
+5. **额度语义修正（这是修 bug）** —— `_finish_job(..., track_quota=False)` 用于手动轮：
+   `run_count` / `fail_count` / `status` / `next_run_at` / `stop_reason` / `last_result` /
+   `last_error` / `exhaustion_notified_at` **全部保持原值**，只把 `running_since=NULL`、
+   `updated_at=now` 并写运行日志（占位行由 `running` 更新为终态）。scheduled 路径行为**完全不变**。
+   手动轮不投递、不唤醒（既有 `trigger_kind=manual` 语义）。
+   连带修正：`per_run` Story 绑定的 `run_marker` 原先靠 `run_count + 1` 保证同秒唯一 ——
+   手动轮不再扣 `run_count` ⇒ 序数不再单调，`run_marker` 补一段短随机后缀（同秒两次手动执行也各自唯一）。
+6. **推翻「run-once CLI-only」的决定（ADR 级）** —— #九 原先写「No run-once / steps / audit
+   actions (CLI-only by design)」。理由变了：`run-once` 是**唯一会触发真实副作用**的缺口 ——
+   只给 CLI 等于 agent 要么没有这个能力、要么走 terminal 绕开审批。现在它进了工具通道，并且
+   走的是**更严**的路径（P0 人类审批 + preflight + 幂等 + 无额度副作用）。`steps`（静态编排）与
+   `audit`（审计读面）仍然 CLI-only。
+7. **策略表**（`CRON_TOOL_DEF["policy"]["actions"]`）：`validate` / `dry_run` =
+   `RISK_READ_ONLY` + `CLASS_EXECUTE` + 无审批（与 list / show 同档）；`run_once` =
+   `RISK_RISKY_WRITE` + `approval: "P0"` + `CLASS_EXECUTE`。`MUTATING_ACTIONS` 只把 `run_once`
+   视作写动作。不新增权限档、不新增配置键、不新增迁移、不新增 HTTP API。
+8. **SelfGuard 名单（红线）** —— `security/self_guard.py` 的 `_CRON_BYPASS_ACTIONS` 与
+   `_CRON_SHAPE_ANYWHERE` 加入 `run-once`，并补齐 #122 的 `delivery-retry` /
+   `delivery-reconcile`（都会触发真实副作用）。只拦 agent 进程的 terminal 调用，人类本地 CLI 不受影响；
+   只读子命令（`list` / `show` / `audit` / `wakes` / `stories`）与叙述形态（`grep "shepherd cron run-once"`
+   这类）不误伤。
+
+**代码位置**：`src/shepherd/cron/preflight.py`（唯一预检源）、`src/shepherd/cron/scheduler.py`
+（`run_job_once(request_id=…)` / `_execute_round(request_id=…)` / `_finish_job(track_quota=…)` /
+`_release_claim` / `_dedup_run_result` / `CronJobRunningError`）、
+`src/shepherd/cron/agent_run_link.py`（`create_run(request_id=…)` 回 `created`、
+`find_run_by_request_id` 只读预查）、`src/shepherd/tools/cron_tool.py`（`validate` / `dry_run` /
+`run_once` 三动作 + policy + schema）、`src/shepherd/security/self_guard.py`（旁路名单）、
+`src/shepherd/approval/adapters.py`（`cron.run_once` 人话标签）、`locales/{zh,en}.yaml`。
+
+**验证**：`tests/test_cron_preflight.py`（preflight 单测 + validate / dry_run / run_once 工具路径 +
+调度器手动轮 + SelfGuard 名单），外加既有 `tests/test_cron_*.py` 不回归。
 
 ---
 
@@ -865,8 +953,9 @@ _execute_job:
 - `src/shepherd/cron/` — 任务定义、归属解析与执行体分发
 - `src/shepherd/flow/avatar_wake.py` — **唤醒入口**（具现模块的唯一产生路径：`wake` / `deliver`；现场 id 由此生成，不接受调用方传入）
 - `src/shepherd/flow/avatar_wake_tree.py` — **唤醒源树**（深度 / 宽度 / 轮次三个维度的上限；阈值取自 `config_loader` 的 `max_wake_tree_depth` / `max_wake_tree_width` / `max_wake_tree_rounds`，超限明确拒绝且可查）
-- `src/shepherd/tools/cron_tool.py` — 智能体侧任务通道（工具名 `cron`，边界在工具内强制；见 §九）
-- `src/shepherd/security/self_guard.py` — 拦 `shepherd cron create/update/remove` 的 CLI 绕过（保护上一条通道的门禁）
+- `src/shepherd/tools/cron_tool.py` — 智能体侧任务通道（工具名 `cron`，边界在工具内强制；见 §九、§9.2）
+- `src/shepherd/cron/preflight.py` — cron 预检的唯一源（`validate` / `dry_run` / `run_once` 共用；稳定错误码 + 不回显凭据；§9.2）
+- `src/shepherd/security/self_guard.py` — 拦 `shepherd cron create/update/remove/renew/revoke/run-once/delivery-retry/delivery-reconcile` 的 CLI 绕过（保护上一条通道的门禁）
 - `src/shepherd/kanban/` — 委派任务落入的协作数据面
 - `src/shepherd/gateway/run_feishu.py` — 调度器随网关启动
 - `src/shepherd/cli.py` — 任务的命令行操作
@@ -893,6 +982,9 @@ python3 -m pytest tests/test_cron_time_bounds.py -q
 
 # 执行额度与续期（#120 不回归）
 python3 -m pytest tests/test_cron_execution_limits.py -q
+
+# 预检 / dry_run / 受控 run-once（#121）
+python3 -m pytest tests/test_cron_preflight.py -q
 
 # 三阶段状态模型（产物冻结 / attempt 分类 / 对账 / 只重试交付 / 历史读面脱敏 / 迁移 040）
 python3 -m pytest tests/test_cron_run_outcomes.py -q

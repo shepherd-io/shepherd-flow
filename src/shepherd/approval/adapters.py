@@ -439,6 +439,7 @@ _ACTION_LABEL_KEYS: dict[str, str] = {
     "story.archive": "approval.action_labels.story_archive",
     "cron.remove": "approval.action_labels.cron_remove",
     "cron.renew": "approval.action_labels.cron_renew",
+    "cron.run_once": "approval.action_labels.cron_run_once",
     "cron.create.cross_owner": "approval.action_labels.cron_create_cross_owner",
     "self.process": "approval.action_labels.self_process",
 }

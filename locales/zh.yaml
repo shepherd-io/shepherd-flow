@@ -412,6 +412,7 @@ approval:
     story_archive: "归档 Story"
     cron_remove: "删除定时任务"
     cron_renew: "续期定时任务（追加执行额度 / 持久排班）"
+    cron_run_once: "立即执行定时任务一次"
     cron_create_cross_owner: "跨归属创建定时任务"
     self_process: "终止进程"
   # 通用审批卡标题：主语 · 对象（对象 = target 第一段，<=60 字符）
@@ -717,6 +718,24 @@ cron:
   cross_owner_rejected: "用户拒绝了跨归属登记请求，任务未创建（归属 {owner}）。"
   cross_owner_timeout: "跨归属登记审批超时，任务未创建（归属 {owner}）。"
   cross_owner_card_reason: "智能体 {caller} 申请以 {owner} 的归属登记定时任务「{name}」—— 这会把持续执行权登记在他人名下（超出自己名下的边界），需要你批准。"
+  # 预检 / dry_run / run_once（#121）· preflight, dry_run and controlled run-once
+  validate_ok: "预检通过：没有阻断问题（{warnings} 条提醒）"
+  validate_invalid: "预检未通过：{errors} 条阻断问题、{warnings} 条提醒"
+  job_id_or_draft: "预检只能二选一：给任务编号预检已登记任务，或给与新建同名的字段当草稿预检"
+  validate_requires_job_or_draft: "预检需要任务编号或草稿字段（与新建同名）之一"
+  dry_run_ok: "任务 {job_id} 的静态执行计划（只出计划，不执行、不调模型）"
+  run_once_recursion_denied: "拒绝：本智能体运行由定时任务 {job_id} 唤起，定时任务唤起的运行不得再手动触发执行（防递归）"
+  run_once_invalid_request_id: "请求编号非法：{request_id}（需 8–64 位，仅字母、数字、点、下划线和连字符，首字符为字母或数字）"
+  run_once_preflight_failed: "任务 {job_id} 预检未通过（{errors} 条阻断问题）：未弹审批、未执行"
+  run_once_approval_unavailable: "审批通道不可用：任务 {job_id} 未执行"
+  run_once_duplicate_pending: "任务 {job_id} 已有待审批的立即执行请求，请勿重复操作。"
+  run_once_rejected: "用户拒绝了立即执行请求，任务 {job_id} 未执行。"
+  run_once_timeout: "审批超时，任务 {job_id} 未执行。"
+  run_once_job_running: "任务 {job_id} 正在执行中（已有进行中的一轮），不能并发手动执行"
+  run_once_done: "任务 {job_id} 已手动执行一次（执行编号 {run_id}）；排期与额度未变"
+  run_once_failed: "任务 {job_id} 的手动执行未成功（执行编号 {run_id}）；排期与额度未变"
+  run_once_deduplicated: "请求已处理过（幂等命中）：返回既有执行编号 {run_id}，未重复执行"
+  run_once_in_progress: "同一请求的执行仍在进行中（任务 {job_id}），未重复执行"
 # 牧笛协议协商告警 · Flute protocol negotiation alerts
 flute:
   negotiation:

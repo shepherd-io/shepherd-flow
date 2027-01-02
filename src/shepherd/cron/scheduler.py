@@ -87,6 +87,35 @@ from .storage import (  # noqa: F401 - 兼容既有引用（tests/CLI 从本模�
 
 logger = logging.getLogger("shepherd.cron")
 
+
+class CronJobRunningError(CronError):
+    """任务正被占用（``running_since`` 非空）—— 手动 run-once 不能与定时 / 另一轮并发。
+
+    ``CronError`` 的子类：CLI / 既有调用方按 ``CronError`` 捕获的行为不变，
+    工具层可以按这个更精确的类给出 ``rejected / job_running``。
+    """
+
+
+def _dedup_run_result(run: dict[str, Any], *, request_id: str) -> dict[str, Any]:
+    """幂等命中既有 run 时的返回（#121）—— 不再审批、不再执行、不扣额度。
+
+    终态（``succeeded`` / ``failed`` / ``cancelled`` / ``interrupted``）⇒ 按原 run 的结果
+    回 ``ok`` / ``error``；仍在跑（``queued`` / ``running`` / ``waiting``）⇒ ``in_progress``。
+    """
+    run_status = str(run.get("status") or "")
+    if run_status in ("queued", "running", "waiting"):
+        status = "in_progress"
+    else:
+        status = "ok" if run_status == "succeeded" else "error"
+    return {
+        "status": status,
+        "run_id": str(run.get("run_id") or ""),
+        "run_status": run_status,
+        "request_id": str(request_id or ""),
+        "deduplicated": True,
+    }
+
+
 #: 批次 1/2 加进 flow.db 的**状态完整性新表**（14 张 = 023 的 12 + 024 的 2）。
 #: 备份脚本逐张核对：只拷贝文件不足以说明「装全了」，缺表要响亮地说出来。
 NEW_STATE_TABLES: tuple[str, ...] = (
@@ -1054,18 +1083,31 @@ class CronScheduler:
 
     # ── 立即执行一次 ──────────────────────────────────────────
 
-    async def run_job_once(self, job_id: str) -> dict[str, Any]:
-        """立即执行一条任务一次（不改变控制态与下次触发时间）。
+    async def run_job_once(self, job_id: str, *, request_id: str = "") -> dict[str, Any]:
+        """立即执行一条任务一次（不改变控制态与下次触发时间 / **不扣调度额度**）。
 
-        用于 ``shepherd cron run-once`` 与人工排障：suspended / disabled 的任务
-        也可以手动跑一次看结果。返回执行体结果 dict（含 status）。
+        用于 ``shepherd cron run-once``、工具 ``cron(action="run_once")`` 与人工排障：
+        suspended / disabled 的任务也可以手动跑一次看结果。返回执行体结果 dict（含 status）。
 
         **不触发智能体反应**：人工触发不产生「需要唤醒」的语义（§十 10.3 的唤醒
         针对自动调度产生的非正常结果），结果只落运行日志。
+
+        幂等（#121）：``request_id`` 非空时 —— 先只读预查既有 run，命中就直接返回它
+        （**不占位、不执行**）；占位成功后把 request_id 交给 ``_execute_round`` 建 run，
+        与审批窗口的并发重复（``created=False``）由 ``_execute_round`` 释放占位并返回既有 run。
+
+        并发（#121）：``running_since IS NULL`` 原子占位冲突 ⇒ 抛
+        :class:`CronJobRunningError`（``CronError`` 子类；不排队、不并发）。
         """
         job = get_job(job_id)
         if job is None:
             raise CronError(f"任务不存在 · cron job not found: {job_id}")
+
+        rid = str(request_id or "").strip()
+        if rid:
+            existing = _runlink.find_run_by_request_id(job_id=job_id, request_id=rid)
+            if existing is not None:
+                return _dedup_run_result(existing, request_id=rid)
 
         started_at = _fmt(_now())
         with _tx() as conn:
@@ -1076,13 +1118,14 @@ class CronScheduler:
             )
             claimed = cur.rowcount == 1
         if not claimed:
-            raise CronError(f"任务正在执行中 · job is already running: {job_id}")
+            raise CronJobRunningError(f"任务正在执行中 · job is already running: {job_id}")
 
         # 人工触发（run-once）是这一轮的**触发方式**，显式声明（v1.7 §二②）：
         # 与调度周期发现到期不同 —— 排查时要能分辨「这次是我手动跑的」。
         # S3-b：与定时路径共用同一个「run 身份 + 日志占位 + 心跳」的执行轮次。
         # S3-d：把本轮 ``run_id`` 带给调用方（CLI / 排障读面可跳 run / attempt）；
         # 只加字段到返回副本，不改执行体结果语义（投递 / 唤醒在 _execute_job 侧）。
+        # #121：request_id 贯穿建 run（幂等）；命中既有 run ⇒ 不执行、不扣额度。
         sink: dict[str, Any] = {}
         result, _status = await self._execute_round(
             job,
@@ -1090,10 +1133,18 @@ class CronScheduler:
             trigger_kind=_carrier.TRIGGER_MANUAL,
             reschedule=False,
             run_id_sink=sink,
+            request_id=rid,
         )
-        rid = str(sink.get("run_id") or "").strip()
+        if result.get("_deduplicated"):
+            return _dedup_run_result(
+                {"run_id": result.get("run_id"), "status": result.get("run_status")},
+                request_id=rid,
+            )
+        run_id = str(sink.get("run_id") or "").strip()
+        if run_id:
+            result = {**result, "run_id": run_id}
         if rid:
-            result = {**result, "run_id": rid}
+            result = {**result, "request_id": rid, "deduplicated": False}
         return result
 
     # ── seed system jobs ──────────────────────────────────────
@@ -1510,6 +1561,10 @@ class CronScheduler:
         )
         run_id = str(sink.get("run_id") or "").strip()
 
+        if status == "deduplicated":
+            # #121：幂等命中既有 run（仅带 request_id 的手动路径会走到）—— 这一轮没有执行，不投递
+            return "skipped"
+
         # 结果交付与智能体反应（§十）：正常完成默认不唤醒，非正常结束把结果投递给归属。
         # 连续失败达阈值 → 走升级路径（§十一 11.2），不再走常规唤醒。
         fresh = get_job(job_id) or job
@@ -1575,6 +1630,7 @@ class CronScheduler:
         trigger_kind: str,
         reschedule: bool,
         run_id_sink: dict[str, Any] | None = None,
+        request_id: str = "",
     ) -> tuple[dict[str, Any], str]:
         """一轮**已占位成功**的执行：返回 ``(result, status)``。
 
@@ -1583,6 +1639,9 @@ class CronScheduler:
 
         ``run_id_sink`` 给出时，一旦 run 建好就把 ``run_id`` 填进去（CLI 输出 /
         诊断读面用；不写日志、不改结果语义）。
+
+        ``request_id`` 非空（#121）时：建 run 按它幂等；命中既有 run（``created=False``）
+        ⇒ **释放占位、不执行**，返回带 ``_deduplicated`` 标记的结果（调用方按既有 run 回报）。
         """
         job_id = str(job["id"])
         trigger = _carrier.normalize_trigger_kind(trigger_kind)
@@ -1595,7 +1654,9 @@ class CronScheduler:
         def finish(result: dict[str, Any], **kw: Any) -> str:
             return self._finish_job(
                 job, result, started_at, elapsed_ms(),
-                reschedule=reschedule, trigger_kind=trigger, **kw,
+                reschedule=reschedule, trigger_kind=trigger,
+                # #121：手动轮（reschedule=False）不扣调度额度；定时轮行为不变
+                track_quota=bool(reschedule), **kw,
             )
 
         # ① owner 闸门：缺失则不建 run（不落匿名身份），按 error 收尾
@@ -1617,6 +1678,7 @@ class CronScheduler:
                 trigger_kind=trigger,
                 run_marker=run_marker,
                 now_ms=now_ms,
+                request_id=request_id,
             )
             run_id = str(run["run_id"])
             if run_id_sink is not None:
@@ -1628,6 +1690,21 @@ class CronScheduler:
                 "reason": f"{_runlink.CODE_RUN_CREATE_FAILED}: {type(exc).__name__}: {exc}"[:500],
             }
             return result, finish(result)
+
+        # ②' 幂等命中既有 run（#121：与审批窗口的并发重复）—— 释放占位、不执行、不扣额度
+        if run.get("created") is False:
+            self._release_claim(job_id)
+            logger.info(
+                "Cron job %s 手动执行命中既有 run（request_id=%s）· deduplicated run=%s",
+                job_id, request_id, run_id,
+            )
+            return {
+                "status": "in_progress" if str(run.get("status") or "") in ("queued", "running", "waiting")
+                else ("ok" if str(run.get("status") or "") == "succeeded" else "error"),
+                "run_id": run_id,
+                "run_status": str(run.get("status") or ""),
+                "_deduplicated": True,
+            }, "deduplicated"
 
         # ③ claim run（建 active attempt，lease 90s）—— 失败取消刚建的 queued run，不执行
         try:
@@ -1905,6 +1982,14 @@ class CronScheduler:
                     "Cron job %s run 心跳失败（下一周期重试）· heartbeat error: %s", job_id, exc,
                 )
 
+    def _release_claim(self, job_id: str) -> None:
+        """释放占位（``running_since = NULL``），**不碰任何控制态**（#121 · 幂等命中用）。"""
+        with _tx() as conn:
+            conn.execute(
+                "UPDATE cron_jobs SET running_since = NULL, updated_at = ? WHERE id = ?",
+                (_fmt(_now()), job_id),
+            )
+
     def _claim_job(self, job_id: str, started_at: str) -> bool:
         """原子占位：``running_since IS NULL`` + 未过时间上限是唯一成功的条件。
 
@@ -1933,11 +2018,19 @@ class CronScheduler:
         trigger_kind: str = _carrier.TRIGGER_SCHEDULED,
         placeholder_id: int | None = None,
         run_id: str | None = None,
+        track_quota: bool = True,
     ) -> str:
         """写运行日志并把任务放回控制态，按结果更新失败计数/自动暂停/下次触发。
 
         ``reschedule=False``（手动 run-once）不动 ``next_run_at`` —— 人工触发不改变
         任务自身的节律。
+
+        ``track_quota``（#121）：定时轮（默认 True）完全不变 —— 计 ``run_count`` /
+        ``fail_count``、可能置 ``disabled`` / ``suspended``、重排 ``next_run_at``、发到期 /
+        耗尽通知。**手动轮传 False**：只写 run 日志 + 清 ``running_since`` + 更新
+        ``updated_at``，``status / next_run_at / run_count / fail_count / stop_reason /
+        last_result / last_error / exhaustion_notified_at`` 一律保持原值（手动执行不扣
+        调度额度、不因手动耗尽把任务停掉）。
 
         ``trigger_kind`` 落进运行日志（cron_run_log）的这一轮：轮次记录因而齐备
         「轮次标识 / 触发方式 / 起止 / 结果」四项。缺省 ``scheduled``。
@@ -2042,16 +2135,33 @@ class CronScheduler:
                     (job_id, status, started_at, completed_at, duration_ms,
                      error, str(result), kind, rid),
                 )
-            conn.execute(
-                """UPDATE cron_jobs
-                   SET status = ?, next_run_at = ?, last_result = ?, last_error = ?,
-                       run_count = ?, fail_count = ?, running_since = NULL, updated_at = ?,
-                       stop_reason = COALESCE(?, stop_reason),
-                       exhaustion_notified_at = ?
-                   WHERE id = ?""",
-                (control, next_run, status, error, run_count, fail_count,
-                 completed_at, stop_reason, exhaustion_notified_at, job_id),
-            )
+            if track_quota:
+                conn.execute(
+                    """UPDATE cron_jobs
+                       SET status = ?, next_run_at = ?, last_result = ?, last_error = ?,
+                           run_count = ?, fail_count = ?, running_since = NULL, updated_at = ?,
+                           stop_reason = COALESCE(?, stop_reason),
+                           exhaustion_notified_at = ?
+                       WHERE id = ?""",
+                    (control, next_run, status, error, run_count, fail_count,
+                     completed_at, stop_reason, exhaustion_notified_at, job_id),
+                )
+            else:
+                # #121 手动轮：只清运行态 —— 控制态 / 额度计数 / 排期 / 最后结果一律不动
+                conn.execute(
+                    """UPDATE cron_jobs
+                       SET running_since = NULL, updated_at = ?
+                       WHERE id = ?""",
+                    (completed_at, job_id),
+                )
+
+        if not track_quota:
+            # 手动轮不触发任何到期 / 耗尽 / 额度通知（额度没动，也就没有状态迁移）
+            if status == "ok":
+                logger.info("Cron job %s manual round completed: %s (next: %s)", job_id, status, next_run)
+            else:
+                logger.warning("Cron job %s manual round finished with %s: %s", job_id, status, error)
+            return status
 
         # 到期 / 额度通知（#521 §4.6 / #120）：到期停用通知挂在**状态迁移**上（原本不是
         # disabled 才发 —— 人工 run-once 对已停用任务不重复通知）；耗尽前提醒 / 耗尽
@@ -2144,14 +2254,15 @@ class CronScheduler:
         静态编排（§五）：steps 声明时，智能体段由多个智能体接力完成（见
         :meth:`_run_agent_segment`）。
         """
-        # 运行标记 = 本次执行的唯一身份（任务 + 第几次 + 触发时刻）。
+        # 运行标记 = 本次执行的唯一身份（任务 + 第几次 + 触发时刻 + 短随机段）。
         # 必须**逐次唯一**：``per_run`` 绑定模式以它为 Story 实例的坐标，若两次执行
         # 落在同一秒（``* * * * *`` + 手动 run-once 撞车）就会复用同一条 Story，
         # 「每次执行产生一条新 Story」的契约随之失效。执行序数由 run_count 提供
-        # （并发执行已被 running_since 占位排除，序数单调递增）。
+        # （并发执行已被 running_since 占位排除）—— 但 #121 起**手动轮不扣 run_count**，
+        # 序数在手动轮上不再单调 ⇒ 补一段随机后缀兜底，同秒两次手动执行也各自唯一。
         run_marker = (
             f"{job.get('id')}-run{int(job.get('run_count') or 0) + 1}"
-            f"-{_now().strftime('%Y%m%d%H%M%S')}"
+            f"-{_now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
         )
         run_job = dict(job)
         run_job["run_marker"] = run_marker
