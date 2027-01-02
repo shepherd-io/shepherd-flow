@@ -58,6 +58,13 @@ from shepherd.gateway.status import (
 )
 from shepherd.origin import set_origin, resolve_origin, build_origin_injection
 from shepherd import rollout as rollout_flags
+# 历史错误标记的共享实现（网关与 context.checker 同一读视图）——
+# 旧名 ``AGENT_ERROR_HISTORY_MARKER`` / ``_is_agent_error_text`` 保留为本模块的导入别名。
+from shepherd.context.history_marker import (
+    AGENT_ERROR_HISTORY_MARKER,
+    is_agent_error_text as _is_agent_error_text,
+    normalize_history_content,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -291,21 +298,9 @@ def _outcome_text(value: Any) -> str:
     return str(getattr(value, "text", value))
 
 
-def _is_agent_error_text(text: str) -> bool:
-    """Agent 异常 fallback 判定：异常回复不加 ✅（错误消息带打勾是语义错误）。"""
-    t = (text or "").lstrip()
-    return t.startswith("(Agent error:") or t.startswith("(Agent retry error:")
-
-
-#: 失败回合写入会话历史的**规范化标记**（GitHub #555 P2）· Normalized history marker.
-#:
-#: 原始 ``(Agent error: …)`` 文本**不再**进 ``messages``：那段原始异常带着 provider
-#: 的 JSON、不是给模型看的对话，回灌下一轮只会给它一个「错误文本当回答」的样本，
-#: 还会跟着压缩 / 摘要一路传下去。标记是短的、稳定的，且保留 ``(Agent error:`` 前缀
-#: ⇒ :func:`_is_agent_error_text` 的既有判据（不补 ✅ / 不再发回落）对它照旧成立
-#: —— 库里**存量**的原始错误行（#555 之前落库的）读出来也映射成它（见
-#: :meth:`SessionManager.load_messages`）。
-AGENT_ERROR_HISTORY_MARKER = "(Agent error: turn aborted; details were not kept)"
+# 历史错误标记的常量与判据已迁到 ``shepherd.context.history_marker``（见文件顶部导入）：
+# 网关与 context.checker 走同一读视图，不再各自维护一份实现。
+# 旧名 ``AGENT_ERROR_HISTORY_MARKER`` / ``_is_agent_error_text`` 作为导入别名原样可用。
 
 
 def _assistant_history_text(result: dict[str, Any]) -> str:
@@ -2401,14 +2396,11 @@ class SessionManager:
         return [
             {
                 "role": r["role"],
-                # 存量兼容（GitHub #555 P2）：老行里是原始 ``(Agent error: …)`` 文本
+                # 存量兼容（GitHub #555 P2 / #620）：老行里是原始 ``(Agent error: …)`` 文本
                 # ⇒ 读出时换成规范化标记 —— 不再把一段 provider 异常 JSON 当答案
                 # 回灌进模型上下文（新行落库时就已经规范化，见 ``_finalize_profile_session``）。
-                "content": (
-                    AGENT_ERROR_HISTORY_MARKER
-                    if r["role"] == "assistant" and _is_agent_error_text(r["content"])
-                    else r["content"]
-                ),
+                # 归一化与 context.checker 的日志读视图同一个函数（同一读视图才可比）。
+                "content": normalize_history_content(r["role"], r["content"]),
                 "sender_id": r["sender_id"] if "sender_id" in r.keys() else "",
                 "sender_name": r["sender_name"] if "sender_name" in r.keys() else "",
                 "sender_type": r["sender_type"] if "sender_type" in r.keys() else "",

@@ -26,6 +26,7 @@ from .comparator import (
     run_all_checks,
     summarize,
 )
+from .history_marker import normalize_history_content
 
 logger = logging.getLogger("shepherd.context.checker")
 
@@ -308,6 +309,11 @@ class ContextChecker:
 
         只读：不改 messages 表。tool 链（P0 设计决定）不在 messages 表中，
         因此这里读到的就是「日志中的完整会话文本」。
+
+        读视图与 ``gateway.core.SessionManager.load_messages`` 同源（#620）：
+        每行 ``content`` 走 :func:`normalize_history_content` —— 存量原始
+        ``(Agent error: …)`` 行归一成 ``AGENT_ERROR_HISTORY_MARKER``，与模型
+        请求里的标记可比；普通正文逐字不变。
         """
         if not os.path.exists(self._runtime_db_path):
             return []
@@ -321,7 +327,12 @@ class ContextChecker:
                    ORDER BY id ASC""",
                 (session_id,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                row = dict(r)
+                row["content"] = normalize_history_content(row["role"], row["content"])
+                out.append(row)
+            return out
         finally:
             conn.close()
 
