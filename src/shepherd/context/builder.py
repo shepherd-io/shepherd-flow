@@ -50,6 +50,7 @@ from .compressor import (
 from .group_aware import GroupAwareInjector
 from .injection_config import MemoryInjectionLimits, resolve_injection_limits
 from .injector import MemoryInjector
+from .signal_payload import unwrap_signal_object
 from .skill_index import SkillIndexBuilder
 from .window import (
     DISABLED_REASON_REASONING_REPLAY,
@@ -474,7 +475,6 @@ class ContextBuilder:
            half is compared numerically (``CAST`` keeps the parameter from being
            read as text by a numeric-affinity column).
         """
-        import json
         import logging
         import os
         import sqlite3
@@ -504,14 +504,8 @@ class ContextBuilder:
 
             results = []
             for row in rows:
-                obj = row["object"]
                 # 解包 JSON 包裹：{"s": "summary", "p": "..."} → summary
-                try:
-                    parsed = json.loads(obj)
-                    if isinstance(parsed, dict) and "s" in parsed:
-                        obj = parsed["s"]
-                except (json.JSONDecodeError, TypeError):
-                    pass
+                obj = unwrap_signal_object(row["object"])
 
                 if obj in seen_objects:
                     continue
